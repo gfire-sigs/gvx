@@ -51,10 +51,12 @@ func init() {
 // or an unpinned MM, and every request posts one CQE under Invariant I5.
 //
 // Lifetime invariant: no request keeps alive, directly or through its chain,
-// the address space of a thread group with no live task. When the last task of
-// a thread group exits, cancelTaskRequests cancels every request on every ring
-// whose chain holds that thread group's MemoryManager or FDTable regardless of
-// ownerTask.
+// the address space of a thread group with no live task, except for an active
+// request in another live thread group transiently borrowing a fixed buffer
+// registered by the exiting group (CLONE_BUFFERS), which releases bufMM upon
+// request completion. When the last task of a thread group exits,
+// cancelTaskRequests cancels every request on every ring whose chain holds
+// that thread group's MemoryManager or FDTable regardless of ownerTask.
 //
 // Callers:
 //   - kernel.Task.runTaskExitHooks (pkg/sentry/kernel/task_run.go)

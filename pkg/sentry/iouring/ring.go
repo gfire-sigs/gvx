@@ -606,14 +606,17 @@ func (r *Ring) chainPinsThreadGroupLocked(req *Request, tg *kernel.ThreadGroup) 
 // exit (cancelAll == false).
 //
 // Lifetime invariant: no request keeps alive, directly or through its chain,
-// the address space of a thread group with no live task. When the last task of
-// a thread group exits (tgAlive == false), any request whose chain holds an
-// address-space (hasMM) or descriptor-table (hasFD) reference must be
-// cancelled so it cannot form a Ring <-> MM or Ring <-> FDTable cycle. While a
-// sibling task remains alive (tgAlive == true), standalone timeouts, regular-
-// file worker requests (bounded by I/O completion), non-ring POLL_ADD requests,
-// link timeouts attached to a surviving master, and non-tracked DEFER_TASKRUN
-// requests survive normal thread exit (matching Linux
+// the address space of a thread group with no live task, except for an active
+// request in another live thread group transiently borrowing a fixed buffer
+// registered by the exiting group (CLONE_BUFFERS), which drops bufMM upon
+// request completion. When the last task of a thread group exits
+// (tgAlive == false), any request whose chain holds an address-space (hasMM)
+// or descriptor-table (hasFD) reference for that group cancels so it cannot
+// form a Ring to MM or Ring to FDTable cycle. While a sibling task remains
+// alive (tgAlive == true), standalone timeouts, regular-file worker requests
+// (bounded by I/O completion), non-ring POLL_ADD requests, link timeouts
+// attached to a surviving master, and non-tracked DEFER_TASKRUN requests
+// survive normal thread exit (matching Linux
 // io_uring_cancel_generic(cancel_all=false), io_uring/io_uring.c:3149-3229).
 //
 // +checklocks:r.mu
