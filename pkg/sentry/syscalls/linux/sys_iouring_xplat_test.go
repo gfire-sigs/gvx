@@ -4808,3 +4808,89 @@ func TestIOUringReadvBufferSelect(t *testing.T) {
 		return nil
 	})
 }
+
+// TestIOUringKnownNonEngineDivergencesPlainSyscalls proves with plain Linux
+// syscalls (no io_uring) that the guest behaviors causing liburing poll (#12)
+// and connect-rep to fail live outside io_uring.
+func TestIOUringKnownNonEngineDivergencesPlainSyscalls(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-plain-syscall-proof")
+	h.run(t, func(task *kernel.Task) error {
+		// 1. Plain AF_UNIX SOCK_STREAM SO_SNDBUF=1 + 2-byte send + poll(POLLOUT):
+		//    pkg/sentry/socket/unix/transport/unix.go clamps SO_SNDBUF to 4096
+		//    with payload-only accounting, so POLLOUT remains set (Linux clears
+		//    POLLOUT via sk_buff truesize overhead).
+		svAddr := h.scratch + 0x400
+		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+			{Value: linux.AF_UNIX},
+			{Value: uintptr(linux.SOCK_STREAM)},
+			{Value: 0},
+			{Value: uintptr(svAddr)},
+		}); err != nil {
+			return fmt.Errorf("socketpair: %w", err)
+		}
+		var svBuf [8]byte
+		if _, err := task.CopyInBytes(svAddr, svBuf[:]); err != nil {
+			return err
+		}
+		sp0 := int32(hostarch.ByteOrder.Uint32(svBuf[0:4]))
+		sp1 := int32(hostarch.ByteOrder.Uint32(svBuf[4:8]))
+		defer func() {
+			if f := task.FDTable().Remove(task, sp0); f != nil {
+				f.DecRef(task)
+			}
+			if f := task.FDTable().Remove(task, sp1); f != nil {
+				f.DecRef(task)
+			}
+		}()
+
+		optAddr := h.scratch + 0x410
+		if err := putUserU32(task, optAddr, 1); err != nil {
+			return err
+		}
+		if _, _, err := SetSockOpt(task, 0, arch.SyscallArguments{
+			{Value: uintptr(sp0)},
+			{Value: linux.SOL_SOCKET},
+			{Value: linux.SO_SNDBUF},
+			{Value: uintptr(optAddr)},
+			{Value: 4},
+		}); err != nil {
+			return fmt.Errorf("setsockopt(SO_SNDBUF=1): %w", err)
+		}
+		payloadAddr := h.scratch + 0x420
+		if _, err := task.CopyOutBytes(payloadAddr, []byte{0x41, 0x42}); err != nil {
+			return err
+		}
+		if n, _, err := SendTo(task, 0, arch.SyscallArguments{
+			{Value: uintptr(sp0)},
+			{Value: uintptr(payloadAddr)},
+			{Value: 2},
+			{Value: 0},
+			{Value: 0},
+			{Value: 0},
+		}); err != nil || n != 2 {
+			return fmt.Errorf("send(2 bytes) = (%d, %v), want (2, nil)", n, err)
+		}
+		pfdAddr := h.scratch + 0x430
+		var pfd [8]byte
+		hostarch.ByteOrder.PutUint32(pfd[0:4], uint32(sp0))
+		hostarch.ByteOrder.PutUint16(pfd[4:6], uint16(linux.POLLIN|linux.POLLOUT))
+		if _, err := task.CopyOutBytes(pfdAddr, pfd[:]); err != nil {
+			return err
+		}
+		if n, _, err := Poll(task, 0, arch.SyscallArguments{
+			{Value: uintptr(pfdAddr)},
+			{Value: 1},
+			{Value: 0},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("plain poll(sp0) = (%d, %v), want (1, nil)", n, err)
+		}
+		if _, err := task.CopyInBytes(pfdAddr, pfd[:]); err != nil {
+			return err
+		}
+		revents := hostarch.ByteOrder.Uint16(pfd[6:8])
+		if revents&linux.POLLOUT == 0 {
+			return fmt.Errorf("plain poll(sp0) revents = %#x, expected POLLOUT set due to 4096-byte payload-only unix transport queue", revents)
+		}
+		return nil
+	})
+}
