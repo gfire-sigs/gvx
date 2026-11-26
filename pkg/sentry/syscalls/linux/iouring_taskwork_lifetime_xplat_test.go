@@ -27,11 +27,12 @@ import (
 	"z.gfire.dev/gvx/pkg/usermem"
 )
 
-// TestB1TaskWorkDropLastRingRefWithPendingCountTimeout exercises B-1 on the
+// TestIOUringTaskWorkDropLastRingRefWithPendingCountTimeout exercises the
 // task-work entry point (runQueuedTaskWork) with a real task, real pipe wake,
-// real unshared FDTable holding the ring FD, and a pending count=1 TIMEOUT.
-func TestB1TaskWorkDropLastRingRefWithPendingCountTimeout(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-b1-taskwork")
+// closed ring FD, and a pending count=1 TIMEOUT so Ring.Release does not
+// deadlock.
+func TestIOUringTaskWorkDropLastRingRefWithPendingCountTimeout(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-taskwork-last-ref")
 	var wFile *vfs.FileDescription
 	h.run(t, func(task *kernel.Task) error {
 		ring, err := newTaskRingHelper(task, h.scratch, 16, 0)
@@ -81,7 +82,7 @@ func TestB1TaskWorkDropLastRingRefWithPendingCountTimeout(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("B-1 task work deadlocked after pipe wake with closed ringFD")
+		t.Fatalf("task work deadlocked after pipe wake with closed ringFD")
 	}
 	_ = linuxerr.ECANCELED
 }

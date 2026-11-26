@@ -29,11 +29,11 @@ import (
 	"z.gfire.dev/gvx/pkg/usermem"
 )
 
-// TestM3SpliceWaitsOnBlockingNonPipeEnd verifies that SPLICE between a
+// TestIOUringSpliceWaitsOnBlockingNonPipeEnd verifies that SPLICE between a
 // non-pipe pollable file (eventfd or unix socket) and a pipe waits on the end
 // that actually returned EWOULDBLOCK, not blindly on the pipe end.
-func TestM3SpliceWaitsOnBlockingNonPipeEnd(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-m3-splice-nonpipe")
+func TestIOUringSpliceWaitsOnBlockingNonPipeEnd(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-splice-nonpipe")
 	var (
 		ring   *taskRingHelper
 		evFile *vfs.FileDescription
@@ -83,14 +83,14 @@ func TestM3SpliceWaitsOnBlockingNonPipeEnd(t *testing.T) {
 	h.run(t, func(task *kernel.Task) error {
 		_, err := enterWithTimeout(task, ring.ringFD, h.scratch+2200, 0, 1, 500*time.Millisecond)
 		if err != nil {
-			return fmt.Errorf("M-3 eventfd->pipe splice did not wake: %w", err)
+			return fmt.Errorf("eventfd-to-pipe splice did not wake: %w", err)
 		}
 		cqe, err := getUserCQE(task, ring.ringsAddr, ring.params, ring.cqHead)
 		if err != nil {
 			return err
 		}
 		if cqe.UserData != 300 || cqe.Res != 8 {
-			return fmt.Errorf("M-3 cqe = %+v, want {300 8}", cqe)
+			return fmt.Errorf("eventfd-to-pipe cqe = %+v, want {300 8}", cqe)
 		}
 		rf := task.GetFile(rPipe)
 		defer rf.DecRef(task)
@@ -177,24 +177,24 @@ func TestM3SpliceWaitsOnBlockingNonPipeEnd(t *testing.T) {
 	h.run(t, func(task *kernel.Task) error {
 		_, err := enterWithTimeout(task, ring.ringFD, h.scratch+2400, 0, 1, 500*time.Millisecond)
 		if err != nil {
-			return fmt.Errorf("M-3 pipe->full-socket splice did not wake: %w", err)
+			return fmt.Errorf("pipe-to-full-socket splice did not wake: %w", err)
 		}
 		cqe, err := getUserCQE(task, ring.ringsAddr, ring.params, ring.cqHead)
 		if err != nil {
 			return err
 		}
 		if cqe.UserData != 301 || cqe.Res != 8 {
-			return fmt.Errorf("M-3 pipe->socket cqe = %+v, want {301 8}", cqe)
+			return fmt.Errorf("pipe-to-socket cqe = %+v, want {301 8}", cqe)
 		}
 		return nil
 	})
 }
 
-// TestMinor2HardlinkPreservedAcrossLinkTimeout verifies Linux 6.12
-// io_uring/io_uring.c: A(HARDLINK) -> LINK_TIMEOUT(IO_LINK) -> B keeps B alive
-// when LINK_TIMEOUT expires A.
-func TestMinor2HardlinkPreservedAcrossLinkTimeout(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-minor2-hardlink-lt")
+// TestIOUringHardlinkPreservedAcrossLinkTimeout verifies Linux 6.12
+// io_uring/io_uring.c: A(HARDLINK) linked to LINK_TIMEOUT(IO_LINK) linked to B
+// keeps B alive when LINK_TIMEOUT expires A.
+func TestIOUringHardlinkPreservedAcrossLinkTimeout(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-hardlink-lt")
 	h.run(t, func(task *kernel.Task) error {
 		ring, err := newTaskRingHelper(task, h.scratch, 16, 0)
 		if err != nil {
@@ -226,16 +226,16 @@ func TestMinor2HardlinkPreservedAcrossLinkTimeout(t *testing.T) {
 			seen[c.UserData] = c.Res
 		}
 		if seen[1] != -int32(linuxerr.ECANCELED.Errno()) || seen[2] != -int32(linuxerr.ETIME.Errno()) || seen[3] != 0 {
-			return fmt.Errorf("Minor-2: got %+v, want 1:-ECANCELED 2:-ETIME 3:0", seen)
+			return fmt.Errorf("hardlink across LINK_TIMEOUT: got %+v, want 1:-ECANCELED 2:-ETIME 3:0", seen)
 		}
 		return nil
 	})
 }
 
-// TestMinor7CloseFixedFileReturnsEBADF verifies Linux 6.12
+// TestIOUringCloseFixedFileReturnsEBADF verifies Linux 6.12
 // io_uring/openclose.c:io_close_prep returns -EBADF when IOSQE_FIXED_FILE is set.
-func TestMinor7CloseFixedFileReturnsEBADF(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-minor7-close-fixed")
+func TestIOUringCloseFixedFileReturnsEBADF(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-close-fixed")
 	h.run(t, func(task *kernel.Task) error {
 		ring, err := newTaskRingHelper(task, h.scratch, 16, 0)
 		if err != nil {
@@ -251,17 +251,17 @@ func TestMinor7CloseFixedFileReturnsEBADF(t *testing.T) {
 			return err
 		}
 		if cqe.Res != -int32(linuxerr.EBADF.Errno()) {
-			return fmt.Errorf("Minor-7: CLOSE|IOSQE_FIXED_FILE Res = %d, want %d (-EBADF)", cqe.Res, -int32(linuxerr.EBADF.Errno()))
+			return fmt.Errorf("CLOSE|IOSQE_FIXED_FILE Res = %d, want %d (-EBADF)", cqe.Res, -int32(linuxerr.EBADF.Errno()))
 		}
 		return nil
 	})
 }
 
-// TestMinor8SCMRightsRejectsRingFD verifies Linux 6.12
+// TestIOUringSCMRightsRejectsRingFD verifies Linux 6.12
 // net/core/scm.c:scm_fp_copy refuses io_uring file descriptors in SCM_RIGHTS
 // with -EINVAL.
-func TestMinor8SCMRightsRejectsRingFD(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-minor8-scm-rights")
+func TestIOUringSCMRightsRejectsRingFD(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-scm-rights")
 	h.run(t, func(task *kernel.Task) error {
 		ring, err := newTaskRingHelper(task, h.scratch, 8, 0)
 		if err != nil {
@@ -321,7 +321,7 @@ func TestMinor8SCMRightsRejectsRingFD(t *testing.T) {
 			{Value: 0},
 		})
 		if !linuxerr.Equals(linuxerr.EINVAL, sendErr) {
-			return fmt.Errorf("Minor-8: sendmsg(SCM_RIGHTS, ringFD) err = %v, want EINVAL", sendErr)
+			return fmt.Errorf("sendmsg(SCM_RIGHTS, ringFD) err = %v, want EINVAL", sendErr)
 		}
 		return nil
 	})

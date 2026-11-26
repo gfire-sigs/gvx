@@ -26,11 +26,11 @@ import (
 	"z.gfire.dev/gvx/pkg/usermem"
 )
 
-// TestM2PollAddSingleOwnerUnderConcurrentUpdate reproduces M-2: racing
-// issuePollAdd (returning from parkPollRequest) against POLL_UPDATE must never
-// let the original issuer see reqIssuing and post a spurious Res=0 CQE.
-func TestM2PollAddSingleOwnerUnderConcurrentUpdate(t *testing.T) {
-	ctx, k, _, _ := newTestEnv(t, "iouring-m2-poll-owners")
+// TestPollAddSingleOwnerUnderConcurrentUpdate verifies that racing
+// issuePollAdd (returning from parkPollRequest) against POLL_UPDATE never lets
+// the original issuer see reqIssuing and post a spurious Res=0 CQE.
+func TestPollAddSingleOwnerUnderConcurrentUpdate(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-poll-single-owner")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 32, &params)
 	if err != nil {
@@ -114,34 +114,34 @@ func TestM2PollAddSingleOwnerUnderConcurrentUpdate(t *testing.T) {
 		}
 		wg.Wait()
 
-		// Deterministic M-2 check: even if an updater moves req back to
+		// Deterministic ownership check: even if an updater moves req back to
 		// reqIssuing right after parkPollRequest, res.Parked is true so the
-		// issuer never treats reqIssuing as "still mine".
+		// issuer never treats reqIssuing as still owned.
 		if !res.Parked {
-			t.Fatalf("M-2 round %d: issuePollAdd parked req without setting Result.Parked", round)
+			t.Fatalf("round %d: issuePollAdd parked req without setting Result.Parked", round)
 		}
 
 		// No CQE should have been posted yet (eventfd is silent), and cancelling
-		// must produce exactly 1 -ECANCELED CQE (never a spurious Res=0 CQE!).
+		// must produce exactly 1 -ECANCELED CQE (never a spurious Res=0 CQE).
 		early := readAllCQEs(t, r, g)
 		if len(early) != 0 {
-			t.Fatalf("M-2 round %d: spurious CQE posted while silent: %+v", round, early)
+			t.Fatalf("round %d: spurious CQE posted while silent: %+v", round, early)
 		}
 		if !req.cancel(ctx) {
-			t.Fatalf("M-2 round %d: cancel returned false (poll already completed spuriously)", round)
+			t.Fatalf("round %d: cancel returned false (poll already completed spuriously)", round)
 		}
 		cqes := waitForCQEs(t, r, g, 1, time.Second)
 		if cqes[0].Res != -int32(linuxerr.ECANCELED.Errno()) {
-			t.Fatalf("M-2 round %d: cqe = %+v, want -ECANCELED", round, cqes[0])
+			t.Fatalf("round %d: cqe = %+v, want -ECANCELED", round, cqes[0])
 		}
 	}
 }
 
-// TestM4TimeoutEtimeSuccessPostsEtimeAndKeepsLinkAlive verifies Linux 6.12
+// TestTimeoutEtimeSuccessPostsEtimeAndKeepsLinkAlive verifies Linux 6.12
 // io_uring/timeout.c:io_timeout_fn and liburing test/timeout.c:test_not_failing_links:
 // IORING_TIMEOUT_ETIME_SUCCESS posts -ETIME (not 0) and keeps the link alive.
-func TestM4TimeoutEtimeSuccessPostsEtimeAndKeepsLinkAlive(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-m4-etime-success")
+func TestTimeoutEtimeSuccessPostsEtimeAndKeepsLinkAlive(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-etime-success")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 16, &params)
 	if err != nil {
@@ -152,7 +152,7 @@ func TestM4TimeoutEtimeSuccessPostsEtimeAndKeepsLinkAlive(t *testing.T) {
 	attachTestClocks(r)
 	g := mapGuestRingView(t, ctx, ringFD, params)
 
-	// Build a linked chain: TIMEOUT(ETIME_SUCCESS, 5ms, IO_LINK) -> NOP.
+	// Build a linked chain: TIMEOUT(ETIME_SUCCESS, 5ms, IO_LINK) linked to NOP.
 	if err := r.registry.tryReserveInflight(); err != nil {
 		t.Fatalf("reserve 1: %v", err)
 	}
@@ -196,19 +196,19 @@ func TestM4TimeoutEtimeSuccessPostsEtimeAndKeepsLinkAlive(t *testing.T) {
 	// Linux io_uring/timeout.c:io_timeout_fn posts -ETIME even with ETIME_SUCCESS;
 	// liburing test/timeout.c:test_not_failing_links asserts the linked NOP gets 0.
 	if seen[10] != -int32(linuxerr.ETIME.Errno()) {
-		t.Fatalf("M-4: TIMEOUT(ETIME_SUCCESS) Res = %d, want %d (-ETIME)", seen[10], -int32(linuxerr.ETIME.Errno()))
+		t.Fatalf("TIMEOUT(ETIME_SUCCESS) Res = %d, want %d (-ETIME)", seen[10], -int32(linuxerr.ETIME.Errno()))
 	}
 	if seen[11] != 0 {
-		t.Fatalf("M-4: linked NOP after TIMEOUT(ETIME_SUCCESS) Res = %d, want 0", seen[11])
+		t.Fatalf("linked NOP after TIMEOUT(ETIME_SUCCESS) Res = %d, want 0", seen[11])
 	}
 }
 
-// TestMinor1CQESkipSuccessSuppressesCancelledLinkCQEs verifies Linux 6.12
+// TestCQESkipSuccessSuppressesCancelledLinkCQEs verifies Linux 6.12
 // io_uring/io_uring.h:req_set_fail (REQ_F_SKIP_LINK_CQES) and io_fail_links:
 // when a failing request has IOSQE_CQE_SKIP_SUCCESS, cancelled successors post
 // no CQEs.
-func TestMinor1CQESkipSuccessSuppressesCancelledLinkCQEs(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-minor1-skip-link-cqes")
+func TestCQESkipSuccessSuppressesCancelledLinkCQEs(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-skip-link-cqes")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 16, &params)
 	if err != nil {
@@ -218,8 +218,8 @@ func TestMinor1CQESkipSuccessSuppressesCancelledLinkCQEs(t *testing.T) {
 	r, _ := FromFile(ringFD)
 	g := mapGuestRingView(t, ctx, ringFD, params)
 
-	// 1. Runtime failure (ASYNC_CANCEL -> ENOENT) with CQE_SKIP_SUCCESS | IO_LINK
-	// linked to NOP -> NOP suppresses cancelled successor CQEs.
+	// 1. Runtime failure (ASYNC_CANCEL returning ENOENT) with CQE_SKIP_SUCCESS
+	// and IO_LINK suppresses cancelled successor CQEs.
 	g.writeSQE(0, linux.IOUringSqe{
 		Opcode:          linux.IORING_OP_ASYNC_CANCEL,
 		Flags:           linux.IOSQE_CQE_SKIP_SUCCESS | linux.IOSQE_IO_LINK,
@@ -241,7 +241,7 @@ func TestMinor1CQESkipSuccessSuppressesCancelledLinkCQEs(t *testing.T) {
 	}
 	cqes := readAllCQEs(t, r, g)
 	if len(cqes) != 1 || cqes[0].UserData != 100 || cqes[0].Res != -int32(linuxerr.ENOENT.Errno()) {
-		t.Fatalf("Minor-1 runtime: got CQEs %+v, want only failing head {100 -ENOENT} (REQ_F_SKIP_LINK_CQES)", cqes)
+		t.Fatalf("runtime fail: got CQEs %+v, want only failing head {100 -ENOENT} (REQ_F_SKIP_LINK_CQES)", cqes)
 	}
 
 	// 2. Prep failure on head with CQE_SKIP_SUCCESS | IO_LINK also suppresses
@@ -262,15 +262,15 @@ func TestMinor1CQESkipSuccessSuppressesCancelledLinkCQEs(t *testing.T) {
 	}
 	cqes = readAllCQEs(t, r, g)
 	if len(cqes) != 1 || cqes[0].UserData != 110 || cqes[0].Res != -int32(linuxerr.EINVAL.Errno()) {
-		t.Fatalf("Minor-1 prep: got CQEs %+v, want only failing head {110 -EINVAL}", cqes)
+		t.Fatalf("prep fail: got CQEs %+v, want only failing head {110 -EINVAL}", cqes)
 	}
 }
 
-// TestMinor3PollUpdatePreservesMultishotAndEdge verifies Linux 6.12
+// TestPollUpdatePreservesMultishotAndEdge verifies Linux 6.12
 // io_uring/poll.c:io_poll_update and liburing test/poll-mshot-update: updating
 // events replaces only the low 16 bits and preserves multishot and edge state.
-func TestMinor3PollUpdatePreservesMultishotAndEdge(t *testing.T) {
-	ctx, k, _, _ := newTestEnv(t, "iouring-minor3-poll-mshot-update")
+func TestPollUpdatePreservesMultishotAndEdge(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-poll-mshot-update")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 16, &params)
 	if err != nil {
@@ -321,17 +321,17 @@ func TestMinor3PollUpdatePreservesMultishotAndEdge(t *testing.T) {
 	}
 	cqes := waitForCQEs(t, r, g, 1, time.Second)
 	if cqes[0].Flags&linux.IORING_CQE_F_MORE == 0 {
-		t.Fatalf("Minor-3: updated multishot poll lost IORING_CQE_F_MORE: %+v", cqes[0])
+		t.Fatalf("updated multishot poll lost IORING_CQE_F_MORE: %+v", cqes[0])
 	}
 	req.cancel(ctx)
 }
 
-// TestMinor4LinkTimeoutNotCancellableAndPostsEALREADY verifies Linux 6.12
+// TestLinkTimeoutNotCancellableAndPostsEALREADY verifies Linux 6.12
 // io_uring/cancel.c and io_uring/timeout.c: LINK_TIMEOUT is not cancelled by
 // ASYNC_CANCEL (returns -ENOENT and excluded from ANY count), and posts
 // -EALREADY when racing with an already-completed master.
-func TestMinor4LinkTimeoutNotCancellableAndPostsEALREADY(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-minor4-lt-cancel")
+func TestLinkTimeoutNotCancellableAndPostsEALREADY(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-lt-cancel-ealready")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 16, &params)
 	if err != nil {
@@ -380,13 +380,13 @@ func TestMinor4LinkTimeoutNotCancellableAndPostsEALREADY(t *testing.T) {
 	// 1. ASYNC_CANCEL targeting LINK_TIMEOUT by user_data must return -ENOENT.
 	res := r.tryCancel(ctx, nil, &cancelCriteria{userData: 401})
 	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
-		t.Fatalf("Minor-4: ASYNC_CANCEL(lt user_data) = %+v, want -ENOENT", res)
+		t.Fatalf("ASYNC_CANCEL(lt user_data) = %+v, want -ENOENT", res)
 	}
 
 	// 2. ASYNC_CANCEL(ANY) must count only master (Res=1), not LINK_TIMEOUT.
 	res = r.tryCancel(ctx, nil, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY})
 	if res.Err != nil || res.Res != 1 {
-		t.Fatalf("Minor-4: ASYNC_CANCEL(ANY) = %+v, want {Res:1}", res)
+		t.Fatalf("ASYNC_CANCEL(ANY) = %+v, want {Res:1}", res)
 	}
 	_ = waitForCQEs(t, r, g, 2, time.Second)
 
@@ -413,15 +413,15 @@ func TestMinor4LinkTimeoutNotCancellableAndPostsEALREADY(t *testing.T) {
 
 	cqes := waitForCQEs(t, r, g, 1, time.Second)
 	if cqes[0].UserData != 411 || cqes[0].Res != -int32(linuxerr.EALREADY.Errno()) {
-		t.Fatalf("Minor-4: LINK_TIMEOUT on completed master = %+v, want {411 -EALREADY}", cqes[0])
+		t.Fatalf("LINK_TIMEOUT on completed master = %+v, want {411 -EALREADY}", cqes[0])
 	}
 }
 
-// TestMinor6MultishotTimeoutPostsOneCQEPerFire verifies Linux 6.12
+// TestMultishotTimeoutPostsOneCQEPerFire verifies Linux 6.12
 // io_uring/timeout.c:io_timeout_fn: a multishot timeout posts one CQE per
 // timer fire, not exp catch-up CQEs.
-func TestMinor6MultishotTimeoutPostsOneCQEPerFire(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-minor6-mshot-1cqe")
+func TestMultishotTimeoutPostsOneCQEPerFire(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-mshot-1cqe")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 16, &params)
 	if err != nil {
@@ -438,14 +438,14 @@ func TestMinor6MultishotTimeoutPostsOneCQEPerFire(t *testing.T) {
 
 	cqes := readAllCQEs(t, r, g)
 	if len(cqes) != 1 || cqes[0].Flags&linux.IORING_CQE_F_MORE == 0 {
-		t.Fatalf("Minor-6: NotifyTimer(5) posted %d CQEs (%+v), want exactly 1 CQE with F_MORE", len(cqes), cqes)
+		t.Fatalf("NotifyTimer(5) posted %d CQEs (%+v), want exactly 1 CQE with F_MORE", len(cqes), cqes)
 	}
 	req.cancel(ctx)
 }
 
-// TestMinor7PollAddRejectsOffAndAddr verifies Linux 6.12
+// TestPollAddRejectsNonzeroOffAndAddr verifies Linux 6.12
 // io_uring/poll.c:io_poll_add_prep rejects nonzero sqe.off or sqe.addr with EINVAL.
-func TestMinor7PollAddRejectsOffAndAddr(t *testing.T) {
+func TestPollAddRejectsNonzeroOffAndAddr(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		sqe  linux.IOUringSqe
@@ -455,15 +455,15 @@ func TestMinor7PollAddRejectsOffAndAddr(t *testing.T) {
 	} {
 		req := &Request{SQE: tc.sqe}
 		if err := prepPollAdd(nil, &req.SQE, req); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			t.Fatalf("Minor-7 %s: prepPollAdd err = %v, want EINVAL", tc.name, err)
+			t.Fatalf("%s: prepPollAdd err = %v, want EINVAL", tc.name, err)
 		}
 	}
 }
 
-// TestMinor10PollRingFDInitRacesCancelFD verifies poll.go:265 mutates req.file
-// and pa.targetRing under r.mu so concurrent ASYNC_CANCEL_FD has zero data race.
-func TestMinor10PollRingFDInitRacesCancelFD(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-minor10-ring-poll-race")
+// TestPollRingFDInitConcurrentCancelFD verifies poll.go mutates req.file and
+// pa.targetRing under r.mu so concurrent ASYNC_CANCEL_FD has zero data race.
+func TestPollRingFDInitConcurrentCancelFD(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-ring-poll-cancel-race")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ring1FD, err := New(ctx, 16, &params)
 	if err != nil {

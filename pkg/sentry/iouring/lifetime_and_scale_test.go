@@ -42,12 +42,12 @@ func (a *releaseRingOnDropArgs) Release(ctx context.Context) {
 	}
 }
 
-// TestB1WorkerDropLastRingRefWithPendingCountTimeout reproduces B-1 on a worker
-// goroutine: a pending count=1 TIMEOUT is claimed into reqIssuing by the
-// worker's finalizeCollect; dropping the request's external reference releases
-// the last Ring FD ref and must NOT deadlock in Ring.Release -> inflightWG.Wait.
-func TestB1WorkerDropLastRingRefWithPendingCountTimeout(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-b1-worker")
+// TestWorkerDropLastRingRefWithPendingCountTimeout verifies that a worker
+// goroutine claiming a pending count=1 TIMEOUT during finalizeCollect and
+// releasing the last Ring FD reference completes Ring.Release without
+// deadlocking on Ring.inflightWG.Wait.
+func TestWorkerDropLastRingRefWithPendingCountTimeout(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-worker-last-ref")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 16, &params)
 	if err != nil {
@@ -101,18 +101,18 @@ func TestB1WorkerDropLastRingRefWithPendingCountTimeout(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	if got := r.registry.ringCount(); got != 0 {
-		t.Fatalf("B-1 worker deadlock: ringCount = %d after 2s, want 0", got)
+		t.Fatalf("worker last-ref deadlock: ringCount = %d after 2s, want 0", got)
 	}
 	if got := r.registry.inflightCount(); got != 0 {
 		t.Fatalf("inflightCount = %d, want 0", got)
 	}
 }
 
-// TestB1TimerCallbackDropLastRingRefWithPendingCountTimeout exercises B-1 on
-// the timer callback entry point (LINK_TIMEOUT expiring a master that owns the
-// last ring ref while a count=1 TIMEOUT is pending).
-func TestB1TimerCallbackDropLastRingRefWithPendingCountTimeout(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-b1-timer")
+// TestTimerCallbackDropLastRingRefWithPendingCountTimeout verifies the timer
+// callback entry point when a LINK_TIMEOUT expires a master holding the last
+// ring reference while a count TIMEOUT is pending.
+func TestTimerCallbackDropLastRingRefWithPendingCountTimeout(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-timer-last-ref")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 16, &params)
 	if err != nil {
@@ -167,14 +167,15 @@ func TestB1TimerCallbackDropLastRingRefWithPendingCountTimeout(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	if got := r.registry.ringCount(); got != 0 {
-		t.Fatalf("B-1 timer deadlock: ringCount = %d after 2s, want 0", got)
+		t.Fatalf("timer last-ref deadlock: ringCount = %d after 2s, want 0", got)
 	}
 }
 
-// TestB1CancelGoroutineDropLastRingRefWithPendingCountTimeout exercises B-1 on
-// the async cancel goroutine entry point spawned from taskCtx.enqueue.
-func TestB1CancelGoroutineDropLastRingRefWithPendingCountTimeout(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-b1-cancel")
+// TestCancelGoroutineDropLastRingRefWithPendingCountTimeout verifies the async
+// cancel goroutine entry point spawned from taskCtx.enqueue when it drops the
+// last ring reference while a count TIMEOUT is pending.
+func TestCancelGoroutineDropLastRingRefWithPendingCountTimeout(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-cancel-last-ref")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 16, &params)
 	if err != nil {
@@ -217,16 +218,16 @@ func TestB1CancelGoroutineDropLastRingRefWithPendingCountTimeout(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	if got := r.registry.ringCount(); got != 0 {
-		t.Fatalf("B-1 cancel goroutine deadlock: ringCount = %d after 2s, want 0", got)
+		t.Fatalf("cancel goroutine last-ref deadlock: ringCount = %d after 2s, want 0", got)
 	}
 }
 
-// TestB2ArmTimeoutConcurrentDestroyNoPanic stresses armTimeout and
+// TestArmTimeoutConcurrentDestroyNoPanic stresses armTimeout and
 // armLinkTimeout against concurrent count-fire, cancel, TIMEOUT_REMOVE,
 // TIMEOUT_UPDATE, and Ring.Release to ensure ktime.SampledTimer.Set never
 // races with Destroy and panics.
-func TestB2ArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-b2-arm-destroy")
+func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-arm-destroy-race")
 	for round := range 200 {
 		params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 		ringFD, err := New(ctx, 32, &params)
@@ -320,11 +321,11 @@ func TestB2ArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 	}
 }
 
-// TestB3TaskExitDoesNotWriteReleasedRingMemory verifies that cancelling/closing
+// TestTaskExitDoesNotWriteReleasedRingMemory verifies that cancelling/closing
 // a ring with queued task work removes the stale entry from taskCtx and that a
 // released ring never writes IORING_SQ_TASKRUN into a freed MemoryFile range.
-func TestB3TaskExitDoesNotWriteReleasedRingMemory(t *testing.T) {
-	ctx, k, mf, _ := newTestEnv(t, "iouring-b3-mem-corrupt")
+func TestTaskExitDoesNotWriteReleasedRingMemory(t *testing.T) {
+	ctx, k, mf, _ := newTestEnv(t, "iouring-released-mem-guard")
 	params := linux.IOUringParams{
 		Flags: linux.IORING_SETUP_NO_SQARRAY | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG,
 	}
@@ -397,22 +398,22 @@ func TestB3TaskExitDoesNotWriteReleasedRingMemory(t *testing.T) {
 	}
 
 	if len(drained) != 0 {
-		t.Errorf("B-3/M-1: tc still held %d stale entries after ring Release, want 0", len(drained))
+		t.Errorf("tc still held %d stale entries after ring Release, want 0", len(drained))
 	}
 	if reusedFR == ringsFR {
 		blk := reusedSeq.Head().DropFirst(int(flagsOff)).TakeFirst(4)
 		got, _ := safemem.LoadUint32(blk)
 		if got != 0xffffffff {
-			t.Fatalf("B-3: freed ring page corrupted from 0xffffffff to %#x", got)
+			t.Fatalf("freed ring page corrupted from 0xffffffff to %#x", got)
 		}
 	}
 }
 
-// TestM1DeferTaskrunCancelBoundsTaskCtx verifies that cancelling armed/woken
+// TestDeferTaskrunCancelBoundsTaskCtx verifies that cancelling armed/woken
 // requests on a DEFER_TASKRUN ring without calling GETEVENTS removes them from
 // tc.deferred so tc.deferred returns to 0.
-func TestM1DeferTaskrunCancelBoundsTaskCtx(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-m1-defer-bound")
+func TestDeferTaskrunCancelBoundsTaskCtx(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-defer-cancel-bound")
 	params := linux.IOUringParams{
 		Flags: linux.IORING_SETUP_NO_SQARRAY | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN,
 	}
@@ -459,15 +460,15 @@ func TestM1DeferTaskrunCancelBoundsTaskCtx(t *testing.T) {
 	gotLen := len(tc.deferred)
 	tc.mu.Unlock()
 	if gotLen != 0 {
-		t.Fatalf("M-1: len(tc.deferred) = %d after 32 cancels, want 0", gotLen)
+		t.Fatalf("len(tc.deferred) = %d after 32 cancels, want 0", gotLen)
 	}
 }
 
-// TestMinor5TimeoutUpdate1nsNotLost verifies that updating an armed timeout to
-// 1ns via IORING_TIMEOUT_UPDATE never loses a synchronous expiry before
+// TestTimeoutUpdateOneNanosecondNotLost verifies that updating an armed timeout
+// to 1ns via IORING_TIMEOUT_UPDATE never loses a synchronous expiry before
 // tryWaitFromIssuing publishes reqWaiting.
-func TestMinor5TimeoutUpdate1nsNotLost(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "iouring-minor5-1ns-update")
+func TestTimeoutUpdateOneNanosecondNotLost(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-1ns-timeout-update")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	ringFD, err := New(ctx, 16, &params)
 	if err != nil {
@@ -498,10 +499,10 @@ func TestMinor5TimeoutUpdate1nsNotLost(t *testing.T) {
 	}
 }
 
-// TestMinor9MaxInflightAndCountTimeoutsNoQuadraticBlowup verifies O(1)/O(log n)
+// TestMaxInflightAndCountTimeoutsReleaseScale verifies O(1)/O(log n)
 // removal on r.inflight and r.countTimeouts under the maximum inflight cap.
-func TestMinor9MaxInflightAndCountTimeoutsNoQuadraticBlowup(t *testing.T) {
-	ctx, k, _, _ := newTestEnv(t, "iouring-minor9-max-scale")
+func TestMaxInflightAndCountTimeoutsReleaseScale(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-max-inflight-scale")
 	const nReqs = 65536
 	if err := SetLimits(k, Limits{MaxInflight: nReqs + 64}); err != nil {
 		t.Fatalf("SetLimits: %v", err)
@@ -573,6 +574,6 @@ func TestMinor9MaxInflightAndCountTimeoutsNoQuadraticBlowup(t *testing.T) {
 	ringFD.DecRef(ctx)
 	elapsed := time.Since(start)
 	if elapsed > 1500*time.Millisecond {
-		t.Fatalf("Minor-9 quadratic blowup: Ring.Release of %d inflight+count timeouts took %v (> 1.5s)", nReqs, elapsed)
+		t.Fatalf("Ring.Release of %d inflight+count timeouts took %v (> 1.5s)", nReqs, elapsed)
 	}
 }
