@@ -4016,3 +4016,97 @@ func TestIOUringRWIOPrioValidationAndSubmitAll(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringLinkTimeoutAfterTimeout(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-timeout-ltimeout")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		ts1Addr := h.scratch + 0x400
+		ts2Addr := h.scratch + 0x420
+		var tsBuf [16]byte
+		ts1 := linux.Timespec{Sec: 0, Nsec: int64(10 * time.Millisecond)}
+		ts1.MarshalBytes(tsBuf[:])
+		if _, err := task.CopyOutBytes(ts1Addr, tsBuf[:]); err != nil {
+			return err
+		}
+		ts2 := linux.Timespec{Sec: 1, Nsec: 0}
+		ts2.MarshalBytes(tsBuf[:])
+		if _, err := task.CopyOutBytes(ts2Addr, tsBuf[:]); err != nil {
+			return err
+		}
+
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT,
+			Flags:           linux.IOSQE_IO_LINK,
+			AddrOrSpliceOff: uint64(ts1Addr),
+			Len:             1,
+			UserData:        7401,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_LINK_TIMEOUT,
+			AddrOrSpliceOff: uint64(ts2Addr),
+			Len:             1,
+			UserData:        7402,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("submit TIMEOUT -> LINK_TIMEOUT: %w", err)
+		}
+		got := make(map[uint64]int32, 2)
+		for i := range uint32(2) {
+			cqe, err := getUserCQE(task, ringsAddr, params, i)
+			if err != nil {
+				return err
+			}
+			got[cqe.UserData] = cqe.Res
+		}
+		wantETIME := -int32(linuxerr.ETIME.Errno())
+		wantCanceled := -int32(linuxerr.ECANCELED.Errno())
+		if got[7401] != wantETIME || got[7402] != wantCanceled {
+			return fmt.Errorf("cqes = %v, want 7401:%d 7402:%d", got, wantETIME, wantCanceled)
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 2); err != nil {
+			return err
+		}
+
+		// Update a missing LINK_TIMEOUT with IORING_TIMEOUT_UPDATE | IORING_LINK_TIMEOUT_UPDATE
+		// (liburing io_uring_prep_timeout_update); must reach lookup (-ENOENT), not -EINVAL.
+		updSQE := linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_TIMEOUT_REMOVE,
+			AddrOrSpliceOff:  9999,
+			OffOrAddrOrCmdOp: uint64(ts1Addr),
+			UserData:         7403,
+		}
+		var rawUpd [64]byte
+		updSQE.MarshalBytes(rawUpd[:])
+		hostarch.ByteOrder.PutUint32(rawUpd[28:32], linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE)
+		if _, err := task.CopyOutBytes(sqesAddr+2*64, rawUpd[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("submit LINK_TIMEOUT_UPDATE: %w", err)
+		}
+		cqe2, err := getUserCQE(task, ringsAddr, params, 2)
+		if err != nil {
+			return err
+		}
+		if cqe2.UserData != 7403 || cqe2.Res != -int32(linuxerr.ENOENT.Errno()) {
+			return fmt.Errorf("update cqe = %+v, want UserData=7403 Res=-ENOENT", cqe2)
+		}
+		return nil
+	})
+}

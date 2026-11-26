@@ -271,9 +271,6 @@ func prepTimeoutRemove(pc PrepContext, sqe *linux.IOUringSqe, req *Request) erro
 	}
 	flags := sqe.OpFlags()
 	updateFlags := flags & linux.IORING_TIMEOUT_UPDATE_MASK
-	if updateFlags == linux.IORING_TIMEOUT_UPDATE_MASK {
-		return linuxerr.EINVAL
-	}
 	if updateFlags == 0 {
 		if flags != 0 || sqe.OffOrAddrOrCmdOp != 0 {
 			return linuxerr.EINVAL

@@ -479,8 +479,7 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 		if idx == 0 {
 			return nil, linuxerr.EINVAL
 		}
-		prevOp := prev[idx-1].SQE.Opcode
-		if prevOp == linux.IORING_OP_TIMEOUT || prevOp == linux.IORING_OP_LINK_TIMEOUT {
+		if prev[idx-1].SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT {
 			return nil, linuxerr.EINVAL
 		}
 	}
