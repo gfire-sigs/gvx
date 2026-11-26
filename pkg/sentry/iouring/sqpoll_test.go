@@ -1,0 +1,395 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"errors"
+	"math/rand/v2"
+	"runtime"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+)
+
+func TestSQPollIdleSetsNeedWakeup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "sqpoll-idle")
+
+		params := linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 10, // 10 ms
+		}
+		fd, err := New(ctx, 4, &params)
+		if err != nil {
+			t.Fatalf("New(SQPOLL): %v", err)
+		}
+		defer fd.DecRef(ctx)
+
+		if params.Features&linux.IORING_FEAT_SQPOLL_NONFIXED == 0 {
+			t.Fatalf("Features = %#x, missing IORING_FEAT_SQPOLL_NONFIXED", params.Features)
+		}
+
+		ring, _ := FromFile(fd)
+		view := mapGuestRingView(t, ctx, fd, params)
+
+		// Advance fake time past the 10 ms idle duration; synctest.Wait then
+		// waits until the poller sets NEED_WAKEUP and blocks durably on wakeCh.
+		time.Sleep(15 * time.Millisecond)
+		synctest.Wait()
+
+		flags := view.loadWord(params.SqOff.Flags)
+		if flags&linux.IORING_SQ_NEED_WAKEUP == 0 {
+			t.Fatalf("sq_flags after idle = %#x, want IORING_SQ_NEED_WAKEUP set", flags)
+		}
+
+		// Push a NOP while the poller sleeps; without SQ_WAKEUP it stays pending.
+		view.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 77})
+		view.storeWord(params.SqOff.Tail, 1)
+		time.Sleep(5 * time.Millisecond)
+		synctest.Wait()
+		if gotTail := view.loadWord(params.CqOff.Tail); gotTail != 0 {
+			t.Fatalf("cq.tail while sleeping without wakeup = %d, want 0", gotTail)
+		}
+
+		// Send SQ_WAKEUP; EnterSQPoll returns to_submit without consuming on caller.
+		n, err := ring.EnterSQPoll(nil, 1, linux.IORING_ENTER_SQ_WAKEUP)
+		if err != nil || n != 1 {
+			t.Fatalf("EnterSQPoll(SQ_WAKEUP) = (%d, %v), want (1, nil)", n, err)
+		}
+		synctest.Wait()
+
+		if gotTail := view.loadWord(params.CqOff.Tail); gotTail != 1 {
+			t.Fatalf("cq.tail after SQ_WAKEUP = %d, want 1", gotTail)
+		}
+		cqe := view.readCQE(0)
+		if cqe.UserData != 77 || cqe.Res != 0 {
+			t.Fatalf("cqe = %+v, want UserData=77 Res=0", cqe)
+		}
+		if gotFlags := view.loadWord(params.SqOff.Flags); gotFlags&linux.IORING_SQ_NEED_WAKEUP != 0 {
+			t.Fatalf("sq_flags right after wakeup = %#x, want NEED_WAKEUP cleared", gotFlags)
+		}
+
+		// Verify QuiesceForSave refuses while the SQPOLL ring is open.
+		if err := QuiesceForSave(ctx, k, time.Second); err != ErrBusy {
+			t.Fatalf("QuiesceForSave with open SQPOLL ring = %v, want ErrBusy", err)
+		}
+	})
+}
+
+func TestSQPollIdleClampsAndDefaults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "sqpoll-clamp")
+		if err := SetLimits(k, Limits{SQPollIdleMax: 20 * time.Millisecond}); err != nil {
+			t.Fatalf("SetLimits: %v", err)
+		}
+
+		// sq_thread_idle=5000 ms must clamp to SQPollIdleMax (20 ms).
+		params := linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 5000,
+		}
+		fd, err := New(ctx, 4, &params)
+		if err != nil {
+			t.Fatalf("New(SQPOLL): %v", err)
+		}
+		defer fd.DecRef(ctx)
+
+		view := mapGuestRingView(t, ctx, fd, params)
+
+		// Before 20 ms elapses, poller must still be polling (NEED_WAKEUP unset).
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		if flags := view.loadWord(params.SqOff.Flags); flags&linux.IORING_SQ_NEED_WAKEUP != 0 {
+			t.Fatalf("sq_flags at 10ms = %#x, want NEED_WAKEUP still clear", flags)
+		}
+
+		// After 20 ms elapses, clamped idle expires and sets NEED_WAKEUP.
+		time.Sleep(15 * time.Millisecond)
+		synctest.Wait()
+		if flags := view.loadWord(params.SqOff.Flags); flags&linux.IORING_SQ_NEED_WAKEUP == 0 {
+			t.Fatalf("sq_flags at 25ms = %#x, want NEED_WAKEUP set after SQPollIdleMax clamp", flags)
+		}
+	})
+}
+
+func TestSQPollMaxSQPollRingsPerSandbox(t *testing.T) {
+	ctx1, k1, _, _ := newTestEnv(t, "sqpoll-cap-1")
+	ctx2, k2, _, _ := newTestEnv(t, "sqpoll-cap-2")
+
+	if err := SetLimits(k1, Limits{MaxSQPollRings: 2}); err != nil {
+		t.Fatalf("SetLimits(k1): %v", err)
+	}
+
+	openOne := func(c *testContext, flags uint32) (*Ring, func()) {
+		t.Helper()
+		p := linux.IOUringParams{Flags: flags, SqThreadIdle: 5}
+		fd, err := New(c, 4, &p)
+		if err != nil {
+			t.Fatalf("New(flags=%#x): %v", flags, err)
+		}
+		r, _ := FromFile(fd)
+		return r, func() { fd.DecRef(c) }
+	}
+
+	// Open 2 SQPOLL rings on k1 (one normal, one R_DISABLED).
+	_, close1 := openOne(ctx1, linux.IORING_SETUP_SQPOLL|linux.IORING_SETUP_NO_SQARRAY)
+	_, close2 := openOne(ctx1, linux.IORING_SETUP_SQPOLL|linux.IORING_SETUP_R_DISABLED)
+
+	// 3rd SQPOLL ring on k1 must fail with EPERM.
+	p3 := linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL}
+	if fd3, err := New(ctx1, 4, &p3); !linuxerr.Equals(linuxerr.EPERM, err) {
+		if fd3 != nil {
+			fd3.DecRef(ctx1)
+		}
+		t.Fatalf("3rd SQPOLL ring on k1 err = %v, want EPERM", err)
+	}
+
+	// Concurrent sandbox k2 retains its independent default cap.
+	_, closeK2 := openOne(ctx2, linux.IORING_SETUP_SQPOLL)
+	closeK2()
+
+	// Closing the R_DISABLED ring releases its cap slot immediately.
+	close2()
+	_, close3 := openOne(ctx1, linux.IORING_SETUP_SQPOLL)
+	close3()
+	close1()
+
+	reg1 := registryFor(k1)
+	if got := reg1.sqPollRingCount(); got != 0 {
+		t.Fatalf("k1 sqPollRingCount = %d, want 0", got)
+	}
+	if got := reg1.sqPollActiveCount(); got != 0 {
+		t.Fatalf("k1 sqPollActiveCount = %d, want 0", got)
+	}
+	if err := QuiesceForSave(ctx1, k1, time.Second); err != nil {
+		t.Fatalf("QuiesceForSave after closing all rings = %v, want nil", err)
+	}
+	if err := QuiesceForSave(ctx2, k2, time.Second); err != nil {
+		t.Fatalf("QuiesceForSave(k2) = %v, want nil", err)
+	}
+}
+
+func TestSQPollSetupCombinations(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "sqpoll-combos")
+
+	invalid := []struct {
+		name   string
+		params linux.IOUringParams
+		want   error
+	}{
+		{
+			name:   "SQPOLL with DEFER_TASKRUN",
+			params: linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN},
+			want:   linuxerr.EINVAL,
+		},
+		{
+			name:   "SQPOLL with COOP_TASKRUN",
+			params: linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_COOP_TASKRUN},
+			want:   linuxerr.EINVAL,
+		},
+		{
+			name:   "SQPOLL with TASKRUN_FLAG",
+			params: linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_TASKRUN_FLAG},
+			want:   linuxerr.EINVAL,
+		},
+		{
+			name:   "SQ_AFF out of range CPU",
+			params: linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_SQ_AFF, SqThreadCPU: 99},
+			want:   linuxerr.EINVAL,
+		},
+		{
+			name:   "ATTACH_WQ without task",
+			params: linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_ATTACH_WQ, WqFd: 3},
+			want:   linuxerr.EBADF,
+		},
+	}
+
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.params
+			fd, err := New(ctx, 4, &p)
+			if fd != nil {
+				fd.DecRef(ctx)
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("New(%s) err = %v, want %v", tc.name, err, tc.want)
+			}
+		})
+	}
+
+	// SQPOLL with SINGLE_ISSUER and SQ_AFF on CPU 0 must succeed.
+	valid := linux.IOUringParams{
+		Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_SQ_AFF | linux.IORING_SETUP_NO_SQARRAY,
+		SqThreadCPU:  0,
+		SqThreadIdle: 5,
+	}
+	fd, err := New(ctx, 4, &valid)
+	if err != nil {
+		t.Fatalf("New(SQPOLL|SINGLE_ISSUER|SQ_AFF cpu=0): %v", err)
+	}
+	fd.DecRef(ctx)
+}
+
+func TestSQPollUntrustedTailAndBacklogFullStopCleanly(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "sqpoll-untrusted")
+	if err := SetLimits(k, Limits{MaxInflight: 4}); err != nil {
+		t.Fatalf("SetLimits: %v", err)
+	}
+
+	params := linux.IOUringParams{
+		Flags:        linux.IORING_SETUP_SQPOLL,
+		SqThreadIdle: 5,
+	}
+	fd, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New(SQPOLL): %v", err)
+	}
+	view := mapGuestRingView(t, ctx, fd, params)
+
+	// Fill SQ array with out-of-range indices and set sq.tail far ahead of head.
+	for i := range uint32(4) {
+		view.storeWord(params.SqOff.Array+i*4, 999)
+	}
+	view.storeWord(params.SqOff.Tail, 0x0010_0000)
+
+	// Wait briefly until at least one invalid entry is dropped.
+	deadline := time.Now().Add(2 * time.Second)
+	for view.loadWord(params.SqOff.Dropped) == 0 {
+		if time.Now().After(deadline) {
+			fd.DecRef(ctx)
+			t.Fatal("timed out waiting for sq_dropped to advance")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Ring Release must terminate promptly even while untrusted sq.tail stays far ahead.
+	closeDone := make(chan struct{})
+	go func() {
+		fd.DecRef(ctx)
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Ring.Release hung against untrusted sq.tail")
+	}
+	if got := registryFor(k).sqPollActiveCount(); got != 0 {
+		t.Fatalf("sqPollActiveCount after Release = %d, want 0", got)
+	}
+}
+
+func TestSQPollIdleTransitionNoLostSubmission(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "sqpoll-stress")
+	// Clamp idle timeout to 1ns so the poller transitions into Idle right after
+	// its active spin, hitting the flag-store / tail-retest boundary every cycle.
+	if err := SetLimits(k, Limits{SQPollIdleMax: time.Nanosecond}); err != nil {
+		t.Fatalf("SetLimits: %v", err)
+	}
+
+	params := linux.IOUringParams{
+		Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+		SqThreadIdle: 1,
+	}
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New(SQPOLL): %v", err)
+	}
+	defer fd.DecRef(ctx)
+
+	ring, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+	rng := rand.New(rand.NewPCG(12, 34))
+
+	const iterations = 1500
+	var tail uint32
+	for i := range iterations {
+		// Busy-wait across the active-spin exit (0..80us) so submissions land
+		// right inside the Idle flag-store / tail-retest window.
+		target := time.Now().Add(time.Duration(rng.IntN(80)) * time.Microsecond)
+		for time.Now().Before(target) {
+		}
+
+		slot := tail & (params.SqEntries - 1)
+		view.writeSQE(slot, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: uint64(i + 1),
+		})
+		tail++
+		// Guest protocol: store sq.tail first, then read sq_flags.
+		view.storeWord(params.SqOff.Tail, tail)
+		if view.loadWord(params.SqOff.Flags)&linux.IORING_SQ_NEED_WAKEUP != 0 {
+			if _, err := ring.EnterSQPoll(nil, 1, linux.IORING_ENTER_SQ_WAKEUP); err != nil {
+				t.Fatalf("iter %d: EnterSQPoll(SQ_WAKEUP): %v", i, err)
+			}
+		}
+
+		// Wait for this exact CQE without oversleeping past the next activeSpin.
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for view.loadWord(params.CqOff.Tail) < tail {
+			if time.Now().After(deadline) {
+				t.Fatalf("iter %d: lost submission across idle transition (sqTail=%d sqHead=%d cqTail=%d sqFlags=%#x)",
+					i, tail, view.loadWord(params.SqOff.Head), view.loadWord(params.CqOff.Tail), view.loadWord(params.SqOff.Flags))
+			}
+			runtime.Gosched()
+		}
+
+		cqe := view.readCQE((tail - 1) & (params.CqEntries - 1))
+		if cqe.UserData != uint64(i+1) || cqe.Res != 0 {
+			t.Fatalf("iter %d: cqe = %+v, want UserData=%d Res=0", i, cqe, i+1)
+		}
+		view.storeWord(params.CqOff.Head, tail)
+	}
+}
+
+func TestSQPollDataAccessWithoutMMReturnsEFAULT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, _, _, _ := newTestEnv(t, "sqpoll-no-mm")
+
+		params := linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 10,
+		}
+		fd, err := New(ctx, 4, &params)
+		if err != nil {
+			t.Fatalf("New(SQPOLL): %v", err)
+		}
+		defer fd.DecRef(ctx)
+
+		view := mapGuestRingView(t, ctx, fd, params)
+		// IORING_OP_TIMEOUT copies a 16-byte timespec from Addr via PrepContext.
+		// Without an active creator MemoryManager, Prep must post an -EFAULT CQE.
+		view.writeSQE(0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT,
+			AddrOrSpliceOff: 0x2000,
+			Len:             1,
+			UserData:        888,
+		})
+		view.storeWord(params.SqOff.Tail, 1)
+		time.Sleep(5 * time.Millisecond)
+		synctest.Wait()
+
+		if gotTail := view.loadWord(params.CqOff.Tail); gotTail != 1 {
+			t.Fatalf("cq.tail = %d, want 1", gotTail)
+		}
+		cqe := view.readCQE(0)
+		wantErr := -int32(linuxerr.EFAULT.Errno())
+		if cqe.UserData != 888 || cqe.Res != wantErr {
+			t.Fatalf("cqe = %+v, want UserData=888 Res=%d (-EFAULT)", cqe, wantErr)
+		}
+	})
+}

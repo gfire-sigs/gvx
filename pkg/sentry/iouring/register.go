@@ -48,8 +48,8 @@ func registerEnableRings(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint
 		return 0, linuxerr.EINVAL
 	}
 	r.submitMu.Lock()
-	defer r.submitMu.Unlock()
 	if !r.disabled {
+		r.submitMu.Unlock()
 		return 0, linuxerr.EBADFD
 	}
 	if r.singleIssuer && r.issuerTask == nil {
@@ -57,6 +57,8 @@ func registerEnableRings(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint
 	}
 	r.enableRestrictionsLocked()
 	r.disabled = false
+	r.submitMu.Unlock()
+	r.startSQPoll()
 	return 0, nil
 }
 

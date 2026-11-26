@@ -636,6 +636,7 @@ func (reg *Registry) StateFields() []string {
 		"pbufLegacyBuffers",
 		"pbufRingEntries",
 		"registeredBufferBytes",
+		"sqPollRings",
 		"tasks",
 	}
 }
@@ -654,7 +655,8 @@ func (reg *Registry) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(6, &reg.pbufLegacyBuffers)
 	stateSinkObject.SaveInt(7, &reg.pbufRingEntries)
 	stateSinkObject.SaveUint64(8, &reg.registeredBufferBytes)
-	stateSinkObject.Save(9, &reg.tasks)
+	stateSinkObject.SaveInt(9, &reg.sqPollRings)
+	stateSinkObject.Save(10, &reg.tasks)
 }
 
 // +checklocksignore
@@ -668,7 +670,8 @@ func (reg *Registry) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.LoadInt(6, &reg.pbufLegacyBuffers)
 	stateSourceObject.LoadInt(7, &reg.pbufRingEntries)
 	stateSourceObject.LoadUint64(8, &reg.registeredBufferBytes)
-	stateSourceObject.Load(9, &reg.tasks)
+	stateSourceObject.LoadInt(9, &reg.sqPollRings)
+	stateSourceObject.Load(10, &reg.tasks)
 	stateSourceObject.AfterLoadTo(reg)
 }
 
@@ -844,6 +847,8 @@ func (r *Ring) StateFields() []string {
 		"linkTimeouts",
 		"syncCancelQueue",
 		"workerCap",
+		"sqPollIdleMS",
+		"sqPollCPU",
 		"cqQueue",
 	}
 }
@@ -901,7 +906,9 @@ func (r *Ring) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(45, &r.linkTimeouts)
 	stateSinkObject.Save(46, &r.syncCancelQueue)
 	stateSinkObject.Save(47, &r.workerCap)
-	stateSinkObject.Save(48, &r.cqQueue)
+	stateSinkObject.SaveUint32(48, &r.sqPollIdleMS)
+	stateSinkObject.SaveUint32(49, &r.sqPollCPU)
+	stateSinkObject.Save(50, &r.cqQueue)
 }
 
 // +checklocksignore
@@ -954,7 +961,9 @@ func (r *Ring) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(45, &r.linkTimeouts)
 	stateSourceObject.Load(46, &r.syncCancelQueue)
 	stateSourceObject.Load(47, &r.workerCap)
-	stateSourceObject.Load(48, &r.cqQueue)
+	stateSourceObject.LoadUint32(48, &r.sqPollIdleMS)
+	stateSourceObject.LoadUint32(49, &r.sqPollCPU)
+	stateSourceObject.Load(50, &r.cqQueue)
 	stateSourceObject.AfterLoadTo(r)
 }
 

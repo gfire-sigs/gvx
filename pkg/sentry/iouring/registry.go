@@ -19,6 +19,7 @@ import (
 	"math"
 	"time"
 
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sync"
@@ -147,7 +148,12 @@ type Registry struct {
 	registeredBufferBytes uint64
 
 	// +checklocks:mu
+	sqPollRings int
+
+	// +checklocks:mu
 	tasks map[*kernel.Task]*taskCtx
+
+	sqPollActive atomicbitops.Int32 `state:"nosave"`
 
 	workers *workerPool `state:"nosave"`
 }
@@ -696,4 +702,65 @@ func (reg *Registry) pbufCounts() (groups, legacy, ringEntries int, mappedBytes 
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	return reg.pbufGroups, reg.pbufLegacyBuffers, reg.pbufRingEntries, reg.registeredBufferBytes
+}
+
+// tryAcquireSQPollRing reserves one SQPOLL ring slot against MaxSQPollRings.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryAcquireSQPollRing() error {
+	if reg == nil {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if reg.sqPollRings >= reg.limits.MaxSQPollRings {
+		return linuxerr.EPERM
+	}
+	reg.sqPollRings++
+	return nil
+}
+
+// releaseSQPollRing returns one SQPOLL ring slot to the sandbox budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releaseSQPollRing() {
+	if reg == nil {
+		return
+	}
+	reg.mu.Lock()
+	if reg.sqPollRings > 0 {
+		reg.sqPollRings--
+	}
+	reg.mu.Unlock()
+}
+
+// sqPollRingCount returns the number of open SQPOLL rings in this sandbox.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) sqPollRingCount() int {
+	if reg == nil {
+		return 0
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.sqPollRings
+}
+
+func (reg *Registry) incSQPollActive() {
+	if reg != nil {
+		reg.sqPollActive.Add(1)
+	}
+}
+
+func (reg *Registry) decSQPollActive() {
+	if reg != nil {
+		reg.sqPollActive.Add(-1)
+	}
+}
+
+func (reg *Registry) sqPollActiveCount() int {
+	if reg == nil {
+		return 0
+	}
+	return int(reg.sqPollActive.Load())
 }

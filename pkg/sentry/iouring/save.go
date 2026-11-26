@@ -33,7 +33,7 @@ func QuiesceForSave(_ context.Context, k *kernel.Kernel, _ time.Duration) error 
 		return nil
 	}
 	reg := registryFor(k)
-	if reg.ringCount() > 0 || reg.workerCount() > 0 {
+	if reg.ringCount() > 0 || reg.workerCount() > 0 || reg.sqPollActiveCount() > 0 {
 		return ErrBusy
 	}
 	return nil

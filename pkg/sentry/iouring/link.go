@@ -320,15 +320,15 @@ func shouldSkipCQE(req *Request, res Result, cqe linux.IOUringCqe) bool {
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
-func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sqes []linux.IOUringSqe, baseSeq uint64, needDrain bool, drainTarget uint64) (wroteToCQ bool, failed bool) {
+func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBatch, sqes []linux.IOUringSqe, baseSeq uint64, needDrain bool, drainTarget uint64) (wroteToCQ bool, failed bool) {
 	k := len(sqes)
 	reqs := make([]*Request, k)
 
 	for i := range k {
 		sqe := sqes[i]
-		req, prepErr := r.prepareChainMember(ctx, t, sqe, baseSeq+uint64(i), i, reqs)
+		req, prepErr := r.prepareChainMember(ctx, t, sub, sqe, baseSeq+uint64(i), i, reqs)
 		if prepErr != nil {
-			wrote := r.failChainPrep(ctx, sqes, reqs, i, prepErr, baseSeq)
+			wrote := r.failChainPrep(ctx, sub, sqes, reqs, i, prepErr, baseSeq)
 			return wrote, true
 		}
 		reqs[i] = req
@@ -376,7 +376,7 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sqes []linux.I
 			continue
 		}
 		req.state.Store(reqDeferred)
-		if err := r.captureDeferredIdentity(ctx, t, req); err != nil {
+		if err := r.captureDeferredIdentity(ctx, t, sub, req); err != nil {
 			req.issueErr = err
 		}
 	}
@@ -387,10 +387,25 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sqes []linux.I
 		if r.closed {
 			r.mu.Unlock()
 			dropped, readyDrain, firedTimeouts, wrote := r.cancelDeferredChain(ctx, head, false)
-			for i := range dropped {
-				dropped[i].release(ctx)
+			if sub != nil {
+				for i := range dropped {
+					sub.deferDrop(dropped[i])
+				}
+				if len(firedTimeouts) > 0 || len(readyDrain) > 0 {
+					var fq followUpQueue
+					fq.appendFrom(firedTimeouts, readyDrain, nil)
+					hasRef := r.vfsfd.TryIncRef()
+					go r.runFollowUpsAndDrop(nil, hasRef, fq)
+				}
+			} else {
+				var fq followUpQueue
+				fq.appendFrom(firedTimeouts, readyDrain, nil)
+				fq.appendDroppedSlice(dropped)
+				if !fq.empty() || fq.hasDrops() {
+					hasRef := r.vfsfd.TryIncRef()
+					r.runFollowUpsAndDrop(ctx, hasRef, fq)
+				}
 			}
-			r.runFollowUps(ctx, firedTimeouts, readyDrain, nil)
 			return wrote, false
 		}
 		if r.seqLowWater < drainTarget {
@@ -405,14 +420,14 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sqes []linux.I
 
 	// Execute synchronously from the submitter, looping across inline linked
 	// successors without recursion.
-	return r.issueChainFromSubmitter(ctx, t, head), false
+	return r.issueChainFromSubmitterBatch(ctx, t, sub, head), false
 }
 
 // prepareChainMember validates and prepares one SQE in a chain. Descriptor
 // lookup failures (EBADF, ring-fd EINVAL) are recorded as req.issueErr so
 // HARDLINK chains still execute successors and standalone bad-fd batches keep
 // submitting without SUBMIT_ALL.
-func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux.IOUringSqe, seq uint64, idx int, prev []*Request) (*Request, error) {
+func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPollBatch, sqe linux.IOUringSqe, seq uint64, idx int, prev []*Request) (*Request, error) {
 	if sqe.Flags&^supportedSQEFlags != 0 {
 		return nil, linuxerr.EINVAL
 	}
@@ -455,14 +470,23 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux
 	req.seqAccounted.Store(1)
 
 	if desc.Prep != nil {
-		pc := taskPrepContext{
-			Context: contextWithCreds(ctx, reqCreds),
-			task:    t,
-			creds:   reqCreds,
+		var pc PrepContext
+		if sub != nil {
+			pc = sub.prepContext()
+		} else {
+			pc = taskPrepContext{
+				Context: contextWithCreds(ctx, reqCreds),
+				task:    t,
+				creds:   reqCreds,
+			}
 		}
 		if err := desc.Prep(pc, &req.SQE, req); err != nil {
 			if req.args != nil {
-				req.args.Release(ctx)
+				if sub != nil {
+					sub.deferDrop(droppedRefs{args: req.args})
+				} else {
+					req.args.Release(ctx)
+				}
 				req.args = nil
 			}
 			return nil, err
@@ -478,14 +502,21 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux
 				req.rsrcNode = node
 				req.file = node.file
 			}
-		} else if t == nil {
-			req.issueErr = linuxerr.EBADF
 		} else {
-			file := t.GetFile(sqe.Fd)
+			var file *vfs.FileDescription
+			if t != nil {
+				file = t.GetFile(sqe.Fd)
+			} else if sub != nil && sub.fdTable != nil {
+				file, _ = sub.fdTable.Get(sqe.Fd)
+			}
 			if file == nil {
 				req.issueErr = linuxerr.EBADF
 			} else if _, isRing := FromFile(file); isRing && desc.Caps&OpCapAllowRingFD == 0 {
-				file.DecRef(ctx)
+				if sub != nil {
+					sub.deferDrop(droppedRefs{file: file})
+				} else {
+					file.DecRef(ctx)
+				}
 				req.issueErr = linuxerr.EINVAL
 			} else {
 				req.file = file
@@ -499,7 +530,7 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux
 // captureDeferredIdentity snapshots submitter credentials, memory manager,
 // file table, FSContext, and taskCtx for a request that may execute outside
 // Submit (linked successor, drain-queued request, or attached link timeout).
-func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, req *Request) error {
+func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, sub *sqPollBatch, req *Request) error {
 	if req.idCaptured {
 		return nil
 	}
@@ -509,6 +540,10 @@ func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, req 
 	needMM := req.desc.Caps&OpCapNeedDataIO != 0
 	needFS := req.desc.Caps&OpCapNeedPath != 0
 	needFD := site == siteWorker || req.desc.Caps&OpCapNeedFDTable != 0
+
+	if sub != nil {
+		return r.captureSQPollIdentity(sub, req, needMM, needFD, needFS)
+	}
 
 	id, err := captureIdentityWithCreds(ctx, t, req.id.creds, needMM, needFD, needFS)
 	if err != nil {
@@ -527,12 +562,26 @@ func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, req 
 // failing SQE posts prepErr and every other SQE in the chain posts ECANCELED.
 //
 // +checklocksexclude:r.mu
-func (r *Ring) failChainPrep(ctx context.Context, sqes []linux.IOUringSqe, reqs []*Request, failIdx int, prepErr error, baseSeq uint64) bool {
+func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []linux.IOUringSqe, reqs []*Request, failIdx int, prepErr error, baseSeq uint64) bool {
 	var wroteAny bool
 	// Release resources of earlier prepared members.
 	for i := range failIdx {
 		req := reqs[i]
 		if req == nil {
+			continue
+		}
+		if sub != nil {
+			d, nodes := req.detachExternalRefs()
+			for _, node := range nodes {
+				nodeFile, posted := r.detachRsrcNode(node)
+				if posted {
+					wroteAny = true
+				}
+				if nodeFile != nil {
+					d.extraFiles = append(d.extraFiles, nodeFile)
+				}
+			}
+			sub.deferDrop(d)
 			continue
 		}
 		if req.args != nil {
@@ -578,7 +627,14 @@ func (r *Ring) failChainPrep(ctx context.Context, sqes []linux.IOUringSqe, reqs 
 
 	r.registry.releaseInflight(totalReleased)
 	if len(firedTimeouts) > 0 || len(readyDrain) > 0 {
-		r.runFollowUps(ctx, firedTimeouts, readyDrain, nil)
+		var fq followUpQueue
+		fq.appendFrom(firedTimeouts, readyDrain, nil)
+		hasRef := r.vfsfd.TryIncRef()
+		if sub != nil {
+			go r.runFollowUpsAndDrop(nil, hasRef, fq)
+		} else {
+			r.runFollowUpsAndDrop(ctx, hasRef, fq)
+		}
 	}
 	return wroteAny
 }
@@ -588,6 +644,11 @@ func (r *Ring) failChainPrep(ctx context.Context, sqes []linux.IOUringSqe, reqs 
 //
 // +checklocksexclude:r.mu
 func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head *Request) bool {
+	return r.issueChainFromSubmitterBatch(ctx, t, nil, head)
+}
+
+// +checklocksexclude:r.mu
+func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task, sub *sqPollBatch, head *Request) bool {
 	wroteAny := false
 	cur := head
 	for cur != nil {
@@ -597,7 +658,7 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 
 		// Descriptor lookup failure (EBADF / ring-fd EINVAL) recorded at prep.
 		if cur.issueErr != nil {
-			next, wrote := r.completeInlineSubmitter(ctx, t, cur, Result{Err: cur.issueErr})
+			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: cur.issueErr})
 			if wrote {
 				wroteAny = true
 			}
@@ -613,11 +674,57 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 
 		issueCtx := contextWithCreds(ctx, cur.id.creds)
 
+		// Task-bound opcodes under SQPOLL never run with a nil task; route
+		// them to the creator task (or next entering task) via task work.
+		if cur.desc.NeedsTask && t == nil {
+			if sub == nil {
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: linuxerr.EINVAL})
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
+				continue
+			}
+			if !cur.idCaptured {
+				needFD := cur.desc.Caps&OpCapNeedFDTable != 0
+				if err := r.captureSQPollIdentity(sub, cur, needMM, needFD, needFS); err != nil {
+					next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: err})
+					if wrote {
+						wroteAny = true
+					}
+					cur = next
+					continue
+				}
+			}
+			if !r.registerInflight(cur) {
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: linuxerr.ECANCELED})
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
+				continue
+			}
+			if cur.linkTimeout != nil {
+				r.armLinkTimeout(ctx, cur.linkTimeout)
+			}
+			sub.sp.enqueueTaskBound(cur)
+			break
+		}
+
 		// Fast inline path: run directly on the submitter without registering
 		// on Ring.inflight.
 		if site == siteInline {
-			if needMM && !cur.idCaptured && t != nil {
-				cur.id.mm = t.MemoryManager()
+			if !cur.idCaptured {
+				if needMM {
+					if t != nil {
+						cur.id.mm = t.MemoryManager()
+					} else if sub != nil {
+						cur.id.mm = sub.mm
+					}
+				}
+				if sub != nil && cur.desc.Caps&OpCapNeedFDTable != 0 {
+					cur.id.fdTable = sub.fdTable
+				}
 			}
 			ic := &IssueContext{
 				Ctx:       issueCtx,
@@ -628,11 +735,12 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 			res := cur.desc.Issue(ic, cur)
 			if !cur.idCaptured {
 				cur.id.mm = nil
+				cur.id.fdTable = nil
 			}
 			if ic.WroteToCQ {
 				wroteAny = true
 			}
-			next, wrote := r.completeInlineSubmitter(ctx, t, cur, res)
+			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, res)
 			if wrote {
 				wroteAny = true
 			}
@@ -646,8 +754,17 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 			pollMask waiter.EventMask
 		)
 		if site == sitePoll && !asyncFlag {
-			if needMM && !cur.idCaptured && t != nil {
-				cur.id.mm = t.MemoryManager()
+			if !cur.idCaptured {
+				if needMM {
+					if t != nil {
+						cur.id.mm = t.MemoryManager()
+					} else if sub != nil {
+						cur.id.mm = sub.mm
+					}
+				}
+				if sub != nil && cur.desc.Caps&OpCapNeedFDTable != 0 {
+					cur.id.fdTable = sub.fdTable
+				}
 			}
 			ic := &IssueContext{
 				Ctx:       issueCtx,
@@ -658,12 +775,13 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 			res := cur.desc.Issue(ic, cur)
 			if !cur.idCaptured {
 				cur.id.mm = nil
+				cur.id.fdTable = nil
 			}
 			if ic.WroteToCQ {
 				wroteAny = true
 			}
 			if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
-				next, wrote := r.completeInlineSubmitter(ctx, t, cur, res)
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, res)
 				if wrote {
 					wroteAny = true
 				}
@@ -678,25 +796,33 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 		// identity if not already captured and register on Ring.inflight.
 		if !cur.idCaptured {
 			needFD := site == siteWorker || cur.desc.Caps&OpCapNeedFDTable != 0
-			id, err := captureIdentityWithCreds(ctx, t, cur.id.creds, needMM, needFD, needFS)
+			var err error
+			if sub != nil {
+				err = r.captureSQPollIdentity(sub, cur, needMM, needFD, needFS)
+			} else {
+				var id capturedIdentity
+				id, err = captureIdentityWithCreds(ctx, t, cur.id.creds, needMM, needFD, needFS)
+				if err == nil {
+					cur.id = id
+					cur.idCaptured = true
+					if t != nil {
+						cur.ownerTask = t
+						cur.ownerTaskCtx = r.registry.acquireTaskCtx(t)
+					}
+				}
+			}
 			if err != nil {
-				next, wrote := r.completeInlineSubmitter(ctx, t, cur, Result{Err: err})
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: err})
 				if wrote {
 					wroteAny = true
 				}
 				cur = next
 				continue
 			}
-			cur.id = id
-			cur.idCaptured = true
-			if t != nil {
-				cur.ownerTask = t
-				cur.ownerTaskCtx = r.registry.acquireTaskCtx(t)
-			}
 		}
 
 		if !r.registerInflight(cur) {
-			next, wrote := r.completeInlineSubmitter(ctx, t, cur, Result{Err: linuxerr.ECANCELED})
+			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: linuxerr.ECANCELED})
 			if wrote {
 				wroteAny = true
 			}
@@ -723,7 +849,11 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 				}
 				res := cur.desc.Issue(ic, cur)
 				if !res.Parked {
-					if cur.finishFromIssuing(ctx, res, false) {
+					if sub != nil {
+						// Offload any external ref drops (such as a ring-target
+						// POLL_ADD completing inline) off the SQPOLL busy section.
+						cur.finishFromIssuingTimer(ctx, res)
+					} else if cur.finishFromIssuing(ctx, res, false) {
 						wroteAny = true
 					}
 				} else if ic.WroteToCQ {
@@ -735,7 +865,7 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 				if cur.ownerTaskCtx == nil {
 					cur.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
 				} else if cur.tryEnqueueFromIssuing() {
-					cur.ownerTaskCtx.enqueue(cur, true)
+					cur.ownerTaskCtx.enqueue(cur, t != nil)
 				}
 			} else {
 				cur.armPollTarget(ctx, pollFile, pollMask)
@@ -753,7 +883,12 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 // unused linkTimeout and returning the next linked request to run (if any).
 //
 // +checklocksexclude:r.mu
-func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req *Request, res Result) (*Request, bool) {
+func (r *Ring) completeInlineSubmitter(ctx context.Context, t *kernel.Task, req *Request, res Result) (*Request, bool) {
+	return r.completeInlineSubmitterBatch(ctx, t, nil, req, res)
+}
+
+// +checklocksexclude:r.mu
+func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task, sub *sqPollBatch, req *Request, res Result) (*Request, bool) {
 	// An attached LINK_TIMEOUT never armed because req finished synchronously.
 	lt := req.linkTimeout
 	req.linkTimeout = nil
@@ -810,7 +945,8 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 	r.registry.releaseInflight(released)
 
 	// Detach req and unused linkTimeout resources, deferring external ref drops
-	// until after any follow-ups drain (Invariant B-1 / B2).
+	// until after any follow-ups drain (Invariant B-1 / B2) and off the SQPOLL
+	// busy section when sub != nil.
 	var q followUpQueue
 	detachInline := func(target *Request) {
 		d, nodes := target.detachExternalRefs()
@@ -826,7 +962,11 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 		if tc := target.ownerTaskCtx; tc != nil {
 			tc.release(r.registry)
 		}
-		q.appendDropped(d)
+		if sub != nil {
+			sub.deferDrop(d)
+		} else {
+			q.appendDropped(d)
+		}
 		target.state.Store(reqDone)
 	}
 	detachInline(req)
@@ -842,14 +982,24 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 		}
 		readyDrain = append(readyDrain, extraDrain...)
 		firedTimeouts = append(firedTimeouts, extraTimeouts...)
-		q.appendDroppedSlice(dropped)
+		if sub != nil {
+			for i := range dropped {
+				sub.deferDrop(dropped[i])
+			}
+		} else {
+			q.appendDroppedSlice(dropped)
+		}
 		nextLink = nil
 	}
 
 	q.appendFrom(firedTimeouts, readyDrain, nil)
 	if !q.empty() || q.hasDrops() {
 		hasRef := r.vfsfd.TryIncRef()
-		r.runFollowUpsAndDrop(ctx, hasRef, q)
+		if sub != nil {
+			go r.runFollowUpsAndDrop(nil, hasRef, q)
+		} else {
+			r.runFollowUpsAndDrop(ctx, hasRef, q)
+		}
 	}
 	return nextLink, wroteToCQ
 }
@@ -1028,13 +1178,21 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	}
 
 	// Task-bound opcodes must run on their owner task goroutine.
-	if req.desc.NeedsTask && ownerTask == nil && req.ownerTaskCtx != nil {
+	if req.desc.NeedsTask && ownerTask == nil {
 		if req.linkTimeout != nil {
 			r.armLinkTimeout(ctx, req.linkTimeout)
 		}
-		if req.tryEnqueueFromIssuing() {
-			req.ownerTaskCtx.enqueue(req, false)
+		if req.ownerTaskCtx != nil {
+			if req.tryEnqueueFromIssuing() {
+				req.ownerTaskCtx.enqueue(req, false)
+			}
+			return
 		}
+		if r.sqPoll != nil {
+			r.sqPoll.enqueueTaskBound(req)
+			return
+		}
+		req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, q)
 		return
 	}
 

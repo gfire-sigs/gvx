@@ -122,6 +122,39 @@ func main() {
 			fmt.Fprintf(os.Stderr, "identity-exec-stage2: %v\n", err)
 			os.Exit(1)
 		}
+	case "max-sqpoll":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: iouringprobe max-sqpoll <eperm|ok>")
+			os.Exit(2)
+		}
+		if !runMaxSQPoll(os.Args[2]) {
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
+	case "sqpoll-exit-child":
+		if err := runSQPollExitChild(); err != nil {
+			fmt.Fprintf(os.Stderr, "sqpoll-exit-child: %v\n", err)
+			os.Exit(1)
+		}
+	case "sqpoll-exec-stage1":
+		if err := runSQPollExecStage1(); err != nil {
+			fmt.Fprintf(os.Stderr, "sqpoll-exec-stage1: %v\n", err)
+			os.Exit(1)
+		}
+	case "sqpoll-exec-stage2":
+		if err := runSQPollExecStage2(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "sqpoll-exec-stage2: %v\n", err)
+			os.Exit(1)
+		}
+	case "sqpoll-hold":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: iouringprobe sqpoll-hold <idle|busy>")
+			os.Exit(2)
+		}
+		if err := runSQPollHold(os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "sqpoll-hold: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		area := os.Args[1]
 		if !runArea(area) {

@@ -98,7 +98,7 @@ func (r *Ring) Submit(t *kernel.Task, n uint32) (int, error) {
 	if t != nil {
 		ctx = t
 	}
-	return r.submitWithContext(ctx, t, n)
+	return r.submitInternal(ctx, t, nil, n)
 }
 
 // popSQELocked pops one SQE from the SQ ring under r.submitMu, reserving one
@@ -188,6 +188,13 @@ func (r *Ring) popChainLocked(maxCount uint32) (sqes []linux.IOUringSqe, baseSeq
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) submitWithContext(ctx context.Context, t *kernel.Task, n uint32) (int, error) {
+	return r.submitInternal(ctx, t, nil, n)
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) submitInternal(ctx context.Context, t *kernel.Task, sub *sqPollBatch, n uint32) (int, error) {
 	r.submitMu.Lock()
 	if r.disabled {
 		r.submitMu.Unlock()
@@ -209,7 +216,7 @@ func (r *Ring) submitWithContext(ctx context.Context, t *kernel.Task, n uint32) 
 		r.submitMu.Unlock()
 		if flushed > 0 {
 			r.wakeCQWaiters()
-			r.flushEventFDSignal(ctx, false)
+			r.flushEventFDSignal(ctx, sub != nil)
 		}
 		return 0, nil
 	}
@@ -224,6 +231,9 @@ func (r *Ring) submitWithContext(ctx context.Context, t *kernel.Task, n uint32) 
 	backlogFull := false
 	for consumed < toSubmit {
 		if consumed > 0 && t != nil && t.Interrupted() {
+			break
+		}
+		if sub != nil && sub.sp.isStopping() {
 			break
 		}
 
@@ -254,7 +264,7 @@ func (r *Ring) submitWithContext(ctx context.Context, t *kernel.Task, n uint32) 
 
 		// Execute Prep, file resolution, classification, and Issue with zero
 		// engine locks held.
-		wrote, failed := r.dispatchChain(ctx, t, sqes, baseSeq, needDrain, drainTarget)
+		wrote, failed := r.dispatchChain(ctx, t, sub, sqes, baseSeq, needDrain, drainTarget)
 		if wrote {
 			wroteToCQ = true
 		}
@@ -280,7 +290,7 @@ func (r *Ring) submitWithContext(ctx context.Context, t *kernel.Task, n uint32) 
 	}
 	r.wakeWaiters(notifyMask)
 	if wroteToCQ {
-		r.flushEventFDSignal(ctx, false)
+		r.flushEventFDSignal(ctx, sub != nil)
 	}
 	if submitted == 0 && backlogFull {
 		return 0, linuxerr.EBUSY

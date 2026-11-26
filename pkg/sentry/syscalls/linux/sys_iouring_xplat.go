@@ -24,7 +24,11 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
-const supportedIOUringEnterFlags = linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG | linux.IORING_ENTER_REGISTERED_RING
+const supportedIOUringEnterFlags = linux.IORING_ENTER_GETEVENTS |
+	linux.IORING_ENTER_SQ_WAKEUP |
+	linux.IORING_ENTER_SQ_WAIT |
+	linux.IORING_ENTER_EXT_ARG |
+	linux.IORING_ENTER_REGISTERED_RING
 
 // ioUringSetupXplat implements Linux syscall io_uring_setup(2) using
 // pkg/sentry/iouring.
@@ -104,7 +108,13 @@ func ioUringEnterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments) (u
 	}
 
 	var submitted int
-	if toSubmit > 0 {
+	if ring.IsSQPoll() {
+		n, err := ring.EnterSQPoll(t, toSubmit, flags)
+		if err != nil {
+			return 0, nil, err
+		}
+		submitted = n
+	} else if toSubmit > 0 {
 		n, err := ring.Submit(t, toSubmit)
 		if err != nil && n == 0 {
 			return 0, nil, err

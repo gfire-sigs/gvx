@@ -155,6 +155,10 @@ type Ring struct {
 
 	workerCap ringWorkerCap
 
+	sqPoll       *sqPoll `state:"nosave"`
+	sqPollIdleMS uint32
+	sqPollCPU    uint32
+
 	cqQueue waiter.Queue
 }
 
@@ -256,7 +260,17 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 
 	reg := registryFor(k)
 	reg.cleanupExecedTask(kernel.TaskFromContext(ctx))
+	sqPollState, err := validateAndInitSQPoll(ctx, k, reg, params)
+	if err != nil {
+		return nil, err
+	}
+	releaseSQPollCap := func() {
+		if sqPollState != nil {
+			reg.releaseSQPollRing()
+		}
+	}
 	if err := reg.tryAcquireRing(); err != nil {
+		releaseSQPollCap()
 		return nil, err
 	}
 
@@ -264,6 +278,7 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 	cqesOffset, ok := hostarch.CacheLineRoundUp(uint64((*linux.IORings)(nil).SizeBytes()))
 	if !ok {
 		reg.releaseRing()
+		releaseSQPollCap()
 		return nil, linuxerr.EOVERFLOW
 	}
 	cqesEnd := cqesOffset + uint64(numCqEntries)*cqeByteSize
@@ -274,6 +289,7 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 		arrayOffset, ok = hostarch.CacheLineRoundUp(cqesEnd)
 		if !ok {
 			reg.releaseRing()
+			releaseSQPollCap()
 			return nil, linuxerr.EOVERFLOW
 		}
 		ringsEnd = arrayOffset + uint64(numSqEntries)*sqIdxByteSize
@@ -281,11 +297,13 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 	ringsSize, ok := hostarch.Addr(ringsEnd).RoundUp()
 	if !ok {
 		reg.releaseRing()
+		releaseSQPollCap()
 		return nil, linuxerr.EOVERFLOW
 	}
 	sqesSize, ok := hostarch.Addr(uint64(numSqEntries) * sqeByteSize).RoundUp()
 	if !ok {
 		reg.releaseRing()
+		releaseSQPollCap()
 		return nil, linuxerr.EOVERFLOW
 	}
 
@@ -293,12 +311,14 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 	ringsFR, err := mf.Allocate(uint64(ringsSize), pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID})
 	if err != nil {
 		reg.releaseRing()
+		releaseSQPollCap()
 		return nil, linuxerr.ENOMEM
 	}
 	sqesFR, err := mf.Allocate(uint64(sqesSize), pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID})
 	if err != nil {
 		mf.DecRef(ringsFR)
 		reg.releaseRing()
+		releaseSQPollCap()
 		return nil, linuxerr.ENOMEM
 	}
 
@@ -344,12 +364,19 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 		deferTaskrun: params.Flags&linux.IORING_SETUP_DEFER_TASKRUN != 0,
 		disabled:     disabled,
 		issuerTask:   issuerTask,
+		sqPoll:       sqPollState,
+		sqPollIdleMS: params.SqThreadIdle,
+		sqPollCPU:    params.SqThreadCPU,
+	}
+	if sqPollState != nil {
+		sqPollState.ring = r
 	}
 	r.mem.bindHostWriteNoter()
 
 	if err := r.mem.mapInternal(); err != nil {
 		r.mem.release()
 		reg.releaseRing()
+		releaseSQPollCap()
 		return nil, err
 	}
 	r.mem.initHeaderWords(numSqEntries, numCqEntries)
@@ -364,10 +391,14 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 	}); err != nil {
 		r.mem.release()
 		reg.releaseRing()
+		releaseSQPollCap()
 		return nil, err
 	}
 
 	reg.registerRing(r)
+	if sqPollState != nil && !disabled {
+		r.startSQPoll()
+	}
 
 	params.SqEntries = numSqEntries
 	params.CqEntries = numCqEntries
@@ -435,6 +466,8 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 // +checklocksexclude:r.mu
 // +checklocksexclude:r.taskrunMu
 func (r *Ring) Release(ctx gvisorctx.Context) {
+	r.stopSQPoll()
+
 	r.mu.Lock()
 	r.closed = true
 	inflight := append([]*Request(nil), r.inflight...)
@@ -458,7 +491,7 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 
 	r.registry.releaseInflight(remainingOverflow)
 	r.syncCancelQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
-	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
+	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents | waiter.WritableEvents)
 	r.clearEventFD(ctx)
 	r.clearFiles(ctx)
 	r.clearPersonalities()
@@ -466,6 +499,7 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.submitMu.Lock()
 	r.mem.release()
 	r.submitMu.Unlock()
+	r.releaseSQPollResources()
 	r.registry.unregisterRing(r)
 	r.registry.releaseRing()
 }
