@@ -334,12 +334,12 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 
 | Bundle File | Producer / Consumer | Wire Format and Bounds |
 | :--- | :--- | :--- |
-| `manifest.json` | `pkg/gvx` (`CheckpointManifest` v1..v3) | JSON recording version (`1`..`3`), targets, `layer_digests`, `mounts`, `net_mode`, `eth0`, `memory_limit_bytes` (`1 MiB` max). |
+| `manifest.json` | `pkg/gvx` (`CheckpointManifest` v1..v4) | JSON recording version (`1`..`4`), targets, `layer_digests`, `mounts`, `net_mode`, `io_uring`, `eth0`, `memory_limit_bytes` (`1 MiB` max). |
 | `state.img` | `pkg/state/statefile`, `pkg/sentry/state` | 8-byte `"gVisorSF"` magic, `uint64` metadata length, and `compressio` stream holding `cpuid.FeatureSet` and `kernel.Kernel`. |
 | `pages.meta` | `pkg/sentry/pgalloc` | `uint64` length + `MemoryFileMetadataProto` + private metadata keyed by `ResourceID` (`256 MiB` or `131,072` chunks max). |
 | `pages.img` | `pkg/sentry/pgalloc`, `stateio` | Non-zero 4 KiB ranges scanned with `SEEK_DATA`/`SEEK_HOLE` via `AsyncMFLoader` (`2 * memoryLimit + 1 GiB` max). |
 
-During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and WireGuard workers, and rejects open `io_uring` rings with `ErrCheckpointIOUringBusy`. It then captures `stackExtState`, stages unlinked `hostfs` files (`.gvx_tmp_*`), and commits `ext4lite` JBD2 journals. Post-pause failures resume the guest (except post-NIC-teardown `LeaveRunning: false`, exiting `137`). During restore, `gvx.Restore` verifies manifest and `IOUring.Enabled` equality, opens backing handles before `hostlockdown.Apply()`, and rebinds mounts, stdio, and Netstack inside lockdown.
+During save, `Sandbox.Checkpoint` runs phase-1 `io_uring` worker pre-quiesce (`iouring.PreQuiesceForSave`), pauses guest tasks, runs phase-2 `iouring.QuiesceForSave` strictly before network and `rpcfs` quiescers, then quiesces NAT relays, WireGuard workers, and `rpcfs` mounts. It captures `stackExtState`, stages unlinked `hostfs` files (`.gvx_tmp_*`), and commits `ext4lite` JBD2 journals. Post-pause failures resume the guest (except post-NIC-teardown `LeaveRunning: false`, exiting `137`). During restore, `gvx.Restore` validates manifest version 4 and `IOUring.Enabled` equality, opens backing handles before `hostlockdown.Apply()`, rebinds mounts, stdio, and Netstack inside lockdown, and runs split `io_uring` restore (`PrepareAfterRestore` before `Kernel.Start`, `StartAfterRestore` while paused after `Kernel.Start`, then `Kernel.Unpause`). On exit and `Sandbox.Close`, `iouring.Shutdown` drains all rings before `MemoryFile.Destroy()`.
 
 ### 3.14 Android Host Runtime and Packaging
 

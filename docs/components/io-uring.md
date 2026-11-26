@@ -461,23 +461,49 @@ func (r *Ring) notifyCompletions(ctx context.Context)
 
 ## 9. Checkpoint and Restore
 
-The plan selects "quiesce and save". Refusing to save with requests in flight would block checkpoint for every event-loop program. A multishot accept stays armed for the life of a server. Until M13 lands, `QuiesceForSave` refuses whenever the sandbox holds a ring, and `Sandbox.Checkpoint` returns `ErrCheckpointIOUringBusy`.
+`gvx` saves and restores live `io_uring` state through a two-phase quiesce on save and a split activation around `Kernel.Start` on restore. Event-loop workloads holding open rings, armed requests, timers, futex waits, and `SQPOLL` rings checkpoint without closing descriptors.
 
-`Sandbox.Checkpoint` calls `iouring.QuiesceForSave(ctx, k, 5*time.Second)` after `Kernel.Pause` and `ReceiveTaskStatesChecked`, and before `SaveTo`. Quiesce closes the worker dispatch gate, parks SQPOLL goroutines, and waits for running workers. A deadline miss returns `iouring.ErrBusy`, wrapped as `ErrCheckpointIOUringBusy`, and the guest resumes. The deferred resume path calls `ResumeAfterSave`. Restore calls `ResumeAfterRestore` from `applyInitialKernelLimits`, before restored tasks run.
+> [!IMPORTANT]
+> Run `iouring.QuiesceForSave` strictly before network (`NATForwarder`, `WireGuardEndpoint`, `PortForwarder`) and `rpcfs` quiescers. Reversing this order can stall an in-flight `io_uring` socket or `rpcfs` operation against a paused backend.
 
-| Request State | At Quiesce | In the Image | After Restore |
+### 9.1 Two-Phase Quiesce and Foreign Callback Exclusion
+
+1. Before `Kernel.Pause`, `Sandbox.Checkpoint` calls `iouring.PreQuiesceForSave(ctx, k, 5*time.Second)`. It closes the worker dispatch gate, interrupts restart-safe blocking workers (`OpCapCheckpointRestartable`), and waits up to 5 s so a stuck host call fails before stalling guest vCPUs.
+2. After `Kernel.Pause` and `Kernel.ReceiveTaskStatesChecked`, `Sandbox.Checkpoint` calls `iouring.QuiesceForSave(ctx, k, 500*time.Millisecond)` strictly before network and `rpcfs` quiescers.
+3. `QuiesceForSave` sets the atomic quiesce bit in `Registry.cbState` and joins every mid-flight foreign `pollCallback.NotifyEvent` call so no netstack or `fdnotifier` goroutine mutates ring or request state during save.
+4. It pauses live `SQPOLL` pollers (`pauseSQPoll`), drains running workers, pauses armed `ktime.SampledTimer` instances, joins in-flight `timeoutListener.NotifyTimer` callbacks (`timerCbMu`), stops and joins every `ParkFutexWait` watcher goroutine (`Registry.futexWatchers`), and drains all `runTaskWorkNotify` and `spawnAsync` goroutines.
+5. For each stopped futex watcher, `QuiesceForSave` unqueues all waiters via `fm.WaitComplete` (keeping `futex.Manager` buckets empty for `state:"zerovalue"`) and probes every waiter channel non-blockingly so a delivered `FUTEX_WAKE` completes immediately (`Res: 0` or `wokenIdx`) rather than turning into a re-wait.
+6. Before `Kernel.SaveTo`, `QuiesceForSave` verifies that unsavable waiter queues are empty (`unsavableCQWaiters`, `syncCancelWaiters`, `syncCancelQueue`, `workerBlockWaiters`), that zero parked requests hold an uncommitted provided buffer (`req.pbuf.active == false`), and that dead or torn-down `SQPOLL` pollers clear non-owning `creatorMM`, `creatorFDTable`, and `ownerTask` pointers. Any failed validation rolls back cleanly and returns `ErrCheckpointIOUringBusy`.
+7. `QuiesceForSave` stamps 1-based FIFO order onto `Request.workerQueueSeq` so `Registry.StateFields` remains wire-compatible with pre-M13 bundles.
+
+Restart-safe `ClassWorker` opcodes marked `OpCapCheckpointRestartable` unwind cleanly on quiesce interruption (`ErrInterrupted`, `EINTR`, `ERESTARTSYS`, `ERESTARTNOINTR`, or `ERESTARTNOHAND`) with zero partial progress and requeue for save and restore: `OPENAT`, `OPENAT2`, `STATX`, `FGETXATTR`, `GETXATTR`, `READ`, `READV`, `READ_FIXED`, `READV_FIXED`, `WRITE`, `WRITEV`, `WRITE_FIXED`, `WRITEV_FIXED`, `FSYNC`, and `SYNC_FILE_RANGE`. A worker that already made partial progress completes with its partial result. A worker blocked in a non-interruptible host call (such as a stalled `hostfs` or `rpcfs` filesystem syscall) remains the only runtime veto and fails checkpoint with `ErrCheckpointIOUringBusy`, resuming the guest cleanly. If a guest task is simultaneously blocked uninterruptibly inside `Ring.Release` or `stopSQPoll` waiting on such a host worker, `Kernel.Pause` waits until that host call returns.
+
+| Request State | At Quiesce | In the Image | After Resume or Restore |
 | :--- | :--- | :--- | :--- |
-| Armed readiness | Unchanged | `waiter.Entry` saved in the target queue | Resumes without action. |
-| Timer | Unchanged | `ktime` timer saved | Resumes. |
-| Pending task work | Unchanged | `Task.taskWork` and `taskCtx` list saved | Runs at next return to user space. |
-| Worker running | Waited for, up to 5 s | Absent | Not applicable. |
-| Worker queued | Gate closed | Saved as `Queued` | Dispatched by `ResumeAfterRestore`. |
-| Futex wait | Unchanged | Request saved; `futex.Manager` buckets reset (`state:"zerovalue"`) | Re-armed; a changed futex word completes the request with `0`, a permitted spurious wake. |
-| `WAITID` wait | Unchanged | Entry saved on the thread group queue | Resumes. |
-| SQPOLL goroutine | Parked | Parameters saved | Restarted by `ResumeAfterRestore`. |
-| Ring memory | Not applicable | `MemoryFile` pages | Internal mappings rebuilt on first access. |
+| Armed readiness | Foreign `NotifyEvent` gated and joined | `waiter.Entry` and `pollCallback` saved in target queue | Full rescan enqueues every `reqArmed` request (guarding non-ready exited-owner survivors). |
+| Timer | `SampledTimer.Pause()` and `NotifyTimer` joined | `ktime.SampledTimer` saved | `SampledTimer.Resume()` in `ResumeAfterSave` or `StartAfterRestore`. |
+| Pending task work | Tasks stopped by `Kernel.Pause` | `Task.taskWork` and `taskCtx` queues saved | `PrepareAfterRestore` rebuilds `pendingTaskWork` and `IORING_SQ_TASKRUN`; runs on next return or `GETEVENTS`. |
+| Worker running (restart-safe) | Interrupted and requeued with zero partial progress | Saved as `reqQueued` with `workerQueueSeq` | Restored in FIFO order; dispatched when gate opens. |
+| Worker running (non-interruptible) | Waited for up to 5 s pre-pause, 500 ms post-pause | Absent (`ErrCheckpointIOUringBusy` if still blocked) | Guest resumes on rollback. |
+| Worker queued | Dispatch gate closed; `workerQueueSeq` stamped | Saved as `reqQueued` | Rebuilt in FIFO order in `PrepareAfterRestore`; dispatched in `StartAfterRestore`. |
+| Futex wait | Watcher stopped and joined; delivered wake completes immediately | `futexPaused=true`; `futex.Manager` empty (`zerovalue`) | Re-armed; a changed word completes with `0` (`FUTEX_WAIT`) or exact changed index `idx` (`FUTEX_WAITV`). |
+| `WAITID` wait | Foreign `NotifyEvent` gated and joined | Entry saved on thread group queue | Rescanned in `ResumeAfterSave` and `StartAfterRestore`. |
+| `SQPOLL` goroutine | Paused and joined; dead creator pointers cleared | Parameters and live creator refs saved | Live pollers restarted by `StartAfterRestore`; dead pollers stay `EOWNERDEAD`. |
+| Ring memory | Internal mappings quiescent | `MemoryFile` pages; offsets recomputed on load | Internal mappings rebuilt lazily on first access. |
 
-The checkpoint manifest gains `io_uring` (`omitempty`) as manifest version 4, written only when the engine is enabled. `Restore` verifies that `Config.IOUring.Enabled` agrees with the restored kernel state (and manifest once v4 lands), returning `ErrInvalidConfig` on mismatch, and applies `Config.IOUring.Limits` from the restore configuration through `applyInitialKernelLimits`. `Sandbox.Close` calls `iouring.Shutdown`, which cancels all requests and waits for workers before the `MemoryFile` is destroyed.
+### 9.2 Manifest Version 4, Split Restore, and Tighter Limits
+
+Checkpoint bundles written with `Config.IOUring.Enabled == true` use manifest version `4` with `"io_uring": true` and explicit `"nat_policy_required"`. Bundles written with `Config.IOUring.Enabled == false` keep versions `1`, `2`, and `3` unchanged; pre-M13 bundles with `io_uring` disabled restore cleanly because `Registry.StateFields` is unchanged. `gvx.Restore` validates the manifest preflight (returning `ErrCheckpointManifest` on corrupt version-4 metadata and `ErrInvalidConfig` when `Config.IOUring.Enabled` disagrees with the bundle) and re-verifies `k.IOUringEnabled` after `Kernel.LoadFrom`.
+
+Restoring with tighter `Config.IOUring.Limits` than saved usage never refuses restore: `applyInitialKernelLimits` installs the new bounds while keeping all saved objects alive, blocks new allocations until usage drops below the cap, and releases counters without underflow.
+
+Restore splits `io_uring` activation around `Kernel.Start` so no `Task.Interrupt` call ever runs before `Task.Start` initializes every task's `platform.Context`:
+
+1. Call `iouring.PrepareAfterRestore(ctx, k)` before `Kernel.Start` to rebuild cross-object slot indices, `inflightWG`, `pendingTaskWork`, `IORING_SQ_TASKRUN`, `sqPoll` contexts, and global worker FIFO order (`afterLoad` methods mutate only their own object fields).
+2. Call `k.Pause()` before `k.Start()` so restored tasks initialize their platform contexts and park at `Task.doStop()`.
+3. Call `iouring.StartAfterRestore(ctx, k)` after `k.Start()` to resume timers, re-arm futex waits, rescan every armed request, open worker dispatch, and restart live `SQPOLL` pollers.
+4. Call `k.Unpause()` so guest tasks resume execution.
+5. On sandbox exit and `Sandbox.Close`, call `iouring.Shutdown(k.SupervisorContext(), k)` before `MemoryFile.Destroy()`.
 
 ---
 
@@ -772,6 +798,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | `ASYNC_CANCEL` and `REGISTER_SYNC_CANCEL` with `CANCEL_ALL` or `CANCEL_ANY` | Returns the exact count `N` of cancelled requests across poll, timeout, futex, waitid, and worker targets. | Linux v6.12 `__io_async_cancel` counts `io_try_cancel` calls rather than individual requests and returns `1` for `N` cancelled futex or waitid waiters. |
 | Cross-process fixed-buffer borrow across registering group exit | An active fixed-buffer request in a live thread group retains a transient `MemoryManager` reference (`bufMM`) on the exiting registering group until that request completes, preserving `CLONE_BUFFERS` semantics. | Pinned physical pages outlive the registering `mm_struct` without holding an `mm_users` reference. |
 | Multishot `POLL_ADD` on an `epoll` fd watching the ring's own `eventfd` | `vfs.EpollInstance` drops `eventUringWake`, so multishot re-fires until `cq_entries` fills and stops; the guest consumes only its own CPU. | Linux forwards `EPOLL_URING_WAKE` through `ep_poll_callback` and switches the poll to one-shot on the first self-wakeup. |
+| Checkpoint with a worker blocked in a non-interruptible host call | `PreQuiesceForSave` interrupts and requeues restart-safe blocking workers (`OpCapCheckpointRestartable`), while non-interruptible host calls fail checkpoint with `ErrCheckpointIOUringBusy` after the timeout and resume the guest. If a task waits uninterruptibly in `Ring.Release` or `stopSQPoll` on such a worker, `Kernel.Pause` waits until that host call returns. | CRIU freezes user threads and cannot checkpoint active `io_uring` instances natively. |
 
 ---
 
@@ -1011,7 +1038,7 @@ func BuildIOUringProbe(tb testing.TB, goarch string) string
 | `TestE2EIOUringDisabledReturnsENOSYS` | Without the flag, all three syscalls return `ENOSYS` on every backend. |
 | `TestE2EIOUringCore` | Subtests `setup-params`, `single-mmap`, `nop`, `probe-exact`, `cq-overflow-nodrop`, `enter-timeout-etime`, `enter-sigmask-eintr`, `eventfd`, `eventfd-disabled`, `no-sqarray`, `sq-dropped`, `r-disabled-ebadfd` pass. |
 | `TestE2EIOUringLimitsArePerSandbox` | Two concurrent sandboxes: `MaxRings=1` refuses a second ring with `ENOMEM` while the default sandbox opens two. |
-| `TestE2EIOUringCheckpointRefusedWhileRingOpen` | `Checkpoint` returns `ErrCheckpointIOUringBusy` and the guest keeps running. |
+| `TestE2EIOUringCheckpointOpenRingLeaveRunning` | `Checkpoint(LeaveRunning=true)` succeeds with an open ring and the guest continues using it. |
 
 #### M3: Execution Model and Read/Write Opcodes
 
@@ -1226,25 +1253,29 @@ M12 implements Section 7.
 | `TestSQPollIdleSetsNeedWakeup` | After the idle period, the goroutine sets `NEED_WAKEUP` and blocks (`synctest`). |
 | `TestE2EIOUringSQPoll` | Subtests `submit-without-enter`, `need-wakeup`, `sq-wait`, `nonfixed-file`, `socket-op`, `attach-wq`, `sq-aff`, `limit-eperm` pass. |
 
-#### M13: Checkpoint and Restore
+#### M13: Checkpoint and Restore (Implemented)
 
-M13 replaces the interim refusal with quiesce and save (Section 9).
+M13 replaces the interim refusal with two-phase quiesce, split restore around `Kernel.Start`, manifest version 4, and full state persistence (Section 9).
 
-- **Files**: edit `pkg/sentry/iouring/save.go` and `registry.go`; edit `pkg/gvx/checkpoint.go`, `kernel_runner.go`, `sandbox.go`; create `iouringprobe/checkpoint.go` and `e2e/iouring_checkpoint_e2e_test.go`; remove `TestE2EIOUringCheckpointRefusedWhileRingOpen`. Upstream cost: 0.
-- **Estimate**: 600 lines.
+- **Files**: `pkg/sentry/iouring/{save,registry,ring,request,mem,timeout,msgring,arm,worker,sqpoll,pbuf,taskwork}.go`, `pkg/sentry/mm/pinned_xplat.go`, `pkg/gvx/{checkpoint,restore,kernel_runner,sandbox}.go`, `pkg/gvx/iouring_{checkpoint,kernel_checkpoint}_test.go`, `internal/acceptprog/iouringprobe/checkpoint.go`, and `e2e/iouring_checkpoint_e2e_test.go`. Upstream cost: 0.
 
 ```go
-func ResumeAfterRestore(ctx context.Context, k *kernel.Kernel) error
+func PreQuiesceForSave(ctx context.Context, k *kernel.Kernel, timeout time.Duration) error
+func QuiesceForSave(ctx context.Context, k *kernel.Kernel, timeout time.Duration) error
+func ResumeAfterSave(k *kernel.Kernel)
+func PrepareAfterRestore(ctx context.Context, k *kernel.Kernel) error
+func StartAfterRestore(ctx context.Context, k *kernel.Kernel) error
 func Shutdown(ctx context.Context, k *kernel.Kernel)
 ```
 
 | Test | Proves |
 | :--- | :--- |
-| `TestQuiesceWaitsForRunningWorkers` | Quiesce returns after running workers finish (`synctest`). |
-| `TestQuiesceTimesOutWithErrBusy` | A blocked worker makes quiesce return `ErrBusy` at the deadline. |
-| `TestE2EIOUringCheckpointRestore` | An armed multishot accept, a timeout, a pipe read, a futex wait, and an SQPOLL ring complete correctly after restore. |
-| `TestE2EIOUringCheckpointBusyResumes` | A worker blocked in a FIFO open fails checkpoint with `ErrCheckpointIOUringBusy`; the guest continues. |
-| `TestE2EIOUringRestoreRejectsConfigMismatch` | Restoring with `IOUring.Enabled` flipped returns `ErrInvalidConfig`. |
+| `TestQuiesceWaitsForRunningWorkers`, `TestQuiesceTimesOutWithErrBusyAndRollbacks` | Worker gate waits, `ErrBusy` and context-cancel rollbacks (`synctest`). |
+| `TestQuiesceInterruptsAndRequeuesRestartableWorker`, `TestQuiescePreservesDeliveredFutexWake` | Restart-safe worker requeue and delivered `FUTEX_WAKE` preservation under `-race`. |
+| `TestQuiesceStressConcurrentTimersPollsFutexesWorkers` | `liveEngineGoroutines() == 0` after quiesce against concurrent timers, polls, futexes, and workers. |
+| `TestIOUringReadyBetweenQuiesceAndSaveAllArmedClasses`, `TestIOUringCheckpointRestoreReferenceAuditAndExitLeak` | Ready-between-quiesce-and-save for all 5 armed classes (`LeaveRunning` and restore) and pre/post reference audit + L-1 exit cleanup. |
+| `TestCheckpointManifestIOUringValidation`, `TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds`, `TestRestorePreM13BundleIOUringDisabled` | Manifest v4 validation, post-save rollback + retry, and pre-M13 v1 restore compatibility. |
+| `TestE2EIOUringCheckpointRestoreArmedAllClasses`, `TestE2EIOUringCheckpointDeferTaskrunPendingLocalWork`, `TestE2EIOUringCheckpointFreshProcessSQPoll`, `TestE2EIOUringCheckpointDeadSQPoll`, `TestE2EIOUringCheckpointFIFOWorkerRequeue`, `TestE2EIOUringCheckpointTighterRestoreLimits`, `TestE2EIOUringCheckpointConcurrentSandboxes` | Full end-to-end checkpoint and restore across all armed classes, `DEFER_TASKRUN`, fresh-process `SQPOLL`, dead `SQPOLL`, FIFO worker requeue, tighter restore limits, and concurrent sandboxes. |
 
 #### M14: Conformance Gate and Documentation (Implemented)
 
