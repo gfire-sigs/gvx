@@ -316,44 +316,72 @@ func TestIOUringFallocateFtruncateAndRLimitFSize(t *testing.T) {
 			return fmt.Errorf("ftruncate(ro) = (%+v, %v), want -EINVAL", cqe, err)
 		}
 
-		// Enforce RLIMIT_FSIZE=1024: FALLOCATE (and off-task IOSQE_ASYNC
-		// FTRUNCATE) must return -EFBIG without delivering SIGXFSZ to the user
-		// task (Linux io_uring/sync.c:105 runs fallocate on PF_IO_WORKER), while
-		// inline on-task FTRUNCATE still delivers SIGXFSZ.
+		// Enforce RLIMIT_FSIZE=1024 across all three Linux v6.12 SIGXFSZ cases:
+		// (b) FALLOCATE and FTRUNCATE force async (REQ_F_FORCE_ASYNC in
+		// sync.c:95 and truncate.c:33) so neither delivers SIGXFSZ even without
+		// IOSQE_ASYNC; (c) IOSQE_ASYNC WRITE and SQPOLL WRITE run on
+		// PF_IO_WORKER threads (fork.c:2215-2219, sqpoll.c:488) and suppress
+		// SIGXFSZ; (a) inline WRITE on the submitter delivers SIGXFSZ.
 		task.Limits().SetUnchecked(limits.FileSize, limits.Limit{Cur: 1024, Max: limits.Infinity})
 
-		// Leave SIGXFSZ unblocked so delivering it would interrupt io_uring_enter
-		// or kill the task; FALLOCATE must return -EFBIG cleanly.
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode: linux.IORING_OP_FALLOCATE, flags: linux.IOSQE_ASYNC, fd: fd, off: 0, addr: 2048, userData: 6,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
-			return fmt.Errorf("fallocate > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
-		}
-		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) != 0 {
-			return fmt.Errorf("SIGXFSZ unexpectedly pending after off-task FALLOCATE EFBIG")
-		}
-
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode: linux.IORING_OP_FTRUNCATE, flags: linux.IOSQE_ASYNC, fd: fd, off: 2048, userData: 7,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
-			return fmt.Errorf("async ftruncate > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
-		}
-		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) != 0 {
-			return fmt.Errorf("SIGXFSZ unexpectedly pending after off-task FTRUNCATE EFBIG")
+		// Case (b): FALLOCATE and FTRUNCATE without and with IOSQE_ASYNC.
+		for _, tc := range []struct {
+			name string
+			sqe  rawIOUringSQE
+		}{
+			{"fallocate", rawIOUringSQE{opcode: linux.IORING_OP_FALLOCATE, fd: fd, off: 0, addr: 2048, userData: 6}},
+			{"fallocate-async", rawIOUringSQE{opcode: linux.IORING_OP_FALLOCATE, flags: linux.IOSQE_ASYNC, fd: fd, off: 0, addr: 2048, userData: 7}},
+			{"ftruncate", rawIOUringSQE{opcode: linux.IORING_OP_FTRUNCATE, fd: fd, off: 2048, userData: 8}},
+			{"ftruncate-async", rawIOUringSQE{opcode: linux.IORING_OP_FTRUNCATE, flags: linux.IOSQE_ASYNC, fd: fd, off: 2048, userData: 9}},
+		} {
+			cqe, err = ring.submitAndWait(tc.sqe)
+			if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
+				return fmt.Errorf("%s > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", tc.name, cqe, err)
+			}
+			if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) != 0 {
+				return fmt.Errorf("SIGXFSZ unexpectedly pending after %s EFBIG", tc.name)
+			}
 		}
 
-		// Inline on-task FTRUNCATE exceeding RLIMIT_FSIZE still delivers SIGXFSZ.
+		// Case (c): IOSQE_ASYNC WRITE and SQPOLL WRITE suppress SIGXFSZ.
+		bufAddr := h.scratch + 512
+		if _, err := task.CopyOutBytes(bufAddr, []byte("0123456789abcdef")); err != nil {
+			return err
+		}
+		cqe, err = ring.submitAndWait(rawIOUringSQE{
+			opcode: linux.IORING_OP_WRITE, flags: linux.IOSQE_ASYNC, fd: fd, off: 1024, addr: uint64(bufAddr), length: 16, userData: 10,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
+			return fmt.Errorf("async write > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
+		}
+		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) != 0 {
+			return fmt.Errorf("SIGXFSZ unexpectedly pending after IOSQE_ASYNC WRITE EFBIG")
+		}
+
+		sqRing, err := newTaskRingHelper(task, h.scratch+1024, 8, linux.IORING_SETUP_SQPOLL)
+		if err != nil {
+			return err
+		}
+		cqe, err = sqRing.submitAndWait(rawIOUringSQE{
+			opcode: linux.IORING_OP_WRITE, fd: fd, off: 1024, addr: uint64(bufAddr), length: 16, userData: 11,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
+			return fmt.Errorf("sqpoll write > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
+		}
+		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) != 0 {
+			return fmt.Errorf("SIGXFSZ unexpectedly pending after SQPOLL WRITE EFBIG")
+		}
+
+		// Case (a): Inline WRITE on submitter delivers SIGXFSZ and returns -EFBIG.
 		task.SetSignalMask(linux.SignalSetOf(linux.SIGXFSZ))
 		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode: linux.IORING_OP_FTRUNCATE, fd: fd, off: 2048, userData: 8,
+			opcode: linux.IORING_OP_WRITE, fd: fd, off: 1024, addr: uint64(bufAddr), length: 16, userData: 12,
 		})
 		if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
-			return fmt.Errorf("inline ftruncate > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
+			return fmt.Errorf("inline write > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
 		}
 		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) == 0 {
-			return fmt.Errorf("SIGXFSZ not pending after inline FTRUNCATE EFBIG")
+			return fmt.Errorf("SIGXFSZ not pending after inline WRITE EFBIG")
 		}
 		return nil
 	})
@@ -777,8 +805,11 @@ func TestIOUringSpliceAndTeeAndPipeWaitTargets(t *testing.T) {
 		if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
 			return fmt.Errorf("splice(>RLIMIT_FSIZE) = (%+v, %v), want -EFBIG", cqe, err)
 		}
-		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) == 0 {
-			return fmt.Errorf("SIGXFSZ not pending after SPLICE EFBIG")
+		// Linux v6.12 io_uring/splice.c:37,97 sets REQ_F_FORCE_ASYNC on
+		// io_splice_prep so splice executes on a PF_IO_WORKER thread where
+		// SIGXFSZ is blocked (kernel/fork.c:2215-2219).
+		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) != 0 {
+			return fmt.Errorf("SIGXFSZ unexpectedly pending after SPLICE EFBIG")
 		}
 		return nil
 	})

@@ -25,9 +25,14 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/state"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -1066,6 +1071,77 @@ func TestIsRWNowaitClassifiesRegularReadInline(t *testing.T) {
 	nopSQE := linux.IOUringSqe{Opcode: linux.IORING_OP_NOP}
 	if isRWNowait(&nopSQE) {
 		t.Fatalf("isRWNowait(NOP) = true, want false")
+	}
+}
+
+type realtimeClockCtx struct {
+	context.Context
+	clock ktime.Clock
+}
+
+func (c realtimeClockCtx) Value(key any) any {
+	if key == ktime.CtxRealtimeClock {
+		return c.clock
+	}
+	return c.Context.Value(key)
+}
+
+func TestRegularWriteAtFSizeLimitClassifiesInline(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-write-fsize-inline")
+	tctx := realtimeClockCtx{Context: ctx, clock: &wallSampledClock{}}
+	k.VFS().MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	mnt, err := k.VFS().MountDisconnected(tctx, creds, "", tmpfs.Name, &vfs.MountOptions{})
+	if err != nil {
+		t.Fatalf("MountDisconnected(tmpfs): %v", err)
+	}
+	defer mnt.DecRef(tctx)
+	f, err := tmpfs.NewMemfd(tctx, creds, mnt, false, "fsize-test")
+	if err != nil {
+		t.Fatalf("NewMemfd: %v", err)
+	}
+	defer f.DecRef(tctx)
+
+	ls := limits.NewLimitSet()
+	ls.SetUnchecked(limits.FileSize, limits.Limit{Cur: 16, Max: limits.Infinity})
+	limCtx := newWorkerContext(&capturedIdentity{k: k, limits: ls})
+
+	for _, op := range []uint8{
+		linux.IORING_OP_WRITE,
+		linux.IORING_OP_WRITEV,
+		linux.IORING_OP_WRITE_FIXED,
+		linux.IORING_OP_WRITEV_FIXED,
+	} {
+		atLimit := linux.IOUringSqe{Opcode: op, OffOrAddrOrCmdOp: 16}
+		if !isRegularWriteAtFSizeLimit(limCtx, f, &atLimit) {
+			t.Fatalf("op %d at RLIMIT_FSIZE = false, want true", op)
+		}
+		belowLimit := linux.IOUringSqe{Opcode: op, OffOrAddrOrCmdOp: 8}
+		if isRegularWriteAtFSizeLimit(limCtx, f, &belowLimit) {
+			t.Fatalf("op %d below RLIMIT_FSIZE = true, want false", op)
+		}
+	}
+
+	// Current-offset write (-1) checks the file's current seek position.
+	if _, err := f.Seek(tctx, 16, linux.SEEK_SET); err != nil {
+		t.Fatalf("Seek(16): %v", err)
+	}
+	curPosSQE := linux.IOUringSqe{Opcode: linux.IORING_OP_WRITE, OffOrAddrOrCmdOp: ^uint64(0)}
+	if !isRegularWriteAtFSizeLimit(limCtx, f, &curPosSQE) {
+		t.Fatalf("WRITE at current offset 16 = false, want true")
+	}
+
+	readSQE := linux.IOUringSqe{Opcode: linux.IORING_OP_READ, OffOrAddrOrCmdOp: 16}
+	if isRegularWriteAtFSizeLimit(limCtx, f, &readSQE) {
+		t.Fatalf("READ at RLIMIT_FSIZE = true, want false")
+	}
+
+	unlim := limits.NewLimitSet()
+	unlim.SetUnchecked(limits.FileSize, limits.Limit{Cur: limits.Infinity, Max: limits.Infinity})
+	unlimCtx := newWorkerContext(&capturedIdentity{k: k, limits: unlim})
+	atLimit := linux.IOUringSqe{Opcode: linux.IORING_OP_WRITE, OffOrAddrOrCmdOp: 16}
+	if isRegularWriteAtFSizeLimit(unlimCtx, f, &atLimit) {
+		t.Fatalf("WRITE with RLIM_INFINITY = true, want false")
 	}
 }
 

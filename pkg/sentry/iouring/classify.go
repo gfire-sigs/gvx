@@ -17,6 +17,7 @@ package iouring
 import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
@@ -129,14 +130,63 @@ func isRWNowait(sqe *linux.IOUringSqe) bool {
 	}
 }
 
+// isWriteOp reports whether sqe is a write opcode subject to RLIMIT_FSIZE.
+func isWriteOp(sqe *linux.IOUringSqe) bool {
+	if sqe == nil {
+		return false
+	}
+	switch sqe.Opcode {
+	case linux.IORING_OP_WRITE, linux.IORING_OP_WRITEV,
+		linux.IORING_OP_WRITE_FIXED, linux.IORING_OP_WRITEV_FIXED:
+		return true
+	default:
+		return false
+	}
+}
+
+// isRegularWriteAtFSizeLimit reports whether sqe writes to a regular file at or
+// beyond RLIMIT_FSIZE. Linux v6.12 io_write (io_uring/rw.c:1036-1083) executes
+// buffered writes inline on FOP_BUFFER_WASYNC filesystems (tmpfs, ext4,
+// overlayfs), so generic_write_check_limits (fs/read_write.c:1747) sends
+// SIGXFSZ to the submitting task. Promoting writes at or beyond RLIMIT_FSIZE to
+// siteInline preserves on-task SIGXFSZ delivery across overlay, ext4lite, and
+// hostfs while keeping IOSQE_ASYNC and SQPOLL off-task.
+func isRegularWriteAtFSizeLimit(ctx context.Context, file *vfs.FileDescription, sqe *linux.IOUringSqe) bool {
+	if !isWriteOp(sqe) || file == nil {
+		return false
+	}
+	limSet := limits.FromContext(ctx)
+	if limSet == nil {
+		return false
+	}
+	lim := limSet.Get(limits.FileSize).Cur
+	if lim == limits.Infinity {
+		return false
+	}
+	if file.StatusFlags()&linux.O_APPEND != 0 {
+		st, err := file.Stat(ctx, vfs.StatOptions{
+			Mask: linux.STATX_SIZE,
+			Sync: linux.AT_STATX_DONT_SYNC,
+		})
+		return err == nil && st.Size >= lim
+	}
+	if sqe.OffOrAddrOrCmdOp == ^uint64(0) || file.Options().DenyPWrite {
+		pos, err := file.Seek(ctx, 0, linux.SEEK_CUR)
+		return err == nil && pos >= 0 && uint64(pos) >= lim
+	}
+	pos := int64(sqe.OffOrAddrOrCmdOp)
+	return pos >= 0 && uint64(pos) >= lim
+}
+
 // classifyRequest selects the execution site for req, promoting regular-file
-// RWF_NOWAIT reads and writes (without IOSQE_ASYNC) to siteInline so
-// non-blocking regular-file I/O completes synchronously before io_uring_submit
-// returns (matching Linux v6.12 io_uring/io_uring.c:1924 REQ_F_NOWAIT).
+// RWF_NOWAIT reads and writes (without IOSQE_ASYNC) and regular-file writes at
+// or beyond RLIMIT_FSIZE to siteInline so non-blocking regular-file I/O
+// completes synchronously before io_uring_submit returns (matching Linux v6.12
+// io_uring/io_uring.c:1924 REQ_F_NOWAIT and io_uring/rw.c:1036-1083).
 func classifyRequest(ctx context.Context, file *vfs.FileDescription, desc OpDesc, sqe *linux.IOUringSqe) (site execSite, isRegular bool, isSocket bool) {
 	asyncFlag := sqe != nil && sqe.Flags&linux.IOSQE_ASYNC != 0
 	site, isRegular, isSocket = classifyWithMode(ctx, file, desc, asyncFlag)
-	if site == siteWorker && isRegular && !asyncFlag && isRWNowait(sqe) {
+	if site == siteWorker && isRegular && !asyncFlag && (isRWNowait(sqe) || isRegularWriteAtFSizeLimit(ctx, file, sqe)) {
 		site = siteInline
 	}
 	return site, isRegular, isSocket

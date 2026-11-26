@@ -316,7 +316,11 @@ func issueIOUringFtruncate(ic *iouring.IssueContext, req *iouring.Request) iouri
 		ClearPrivs: true,
 	})
 	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-		sendIOUringSignal(ic, linux.SIGXFSZ)
+		// Linux v6.12 io_uring/truncate.c:33,42 sets REQ_F_FORCE_ASYNC on
+		// io_ftruncate_prep so do_ftruncate runs on a PF_IO_WORKER thread
+		// (kernel/fork.c:2215-2219). inode_newsize_ok (fs/attr.c:268) sends
+		// SIGXFSZ to current (PIDTYPE_PID), where it is blocked and never
+		// delivered to the user task.
 		return iouring.Result{Err: linuxerr.EFBIG}
 	}
 	if err != nil {
@@ -583,7 +587,9 @@ func issueIOUringSpliceOrTee(ic *iouring.IssueContext, req *iouring.Request, isT
 		return iouring.Result{Res: 0, ShortIO: args.Count > 0}
 	}
 	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-		sendIOUringSignal(ic, linux.SIGXFSZ)
+		// Linux v6.12 io_uring/splice.c:37,97 sets REQ_F_FORCE_ASYNC on
+		// io_splice_prep so splice runs on a PF_IO_WORKER thread where
+		// SIGXFSZ is blocked (kernel/fork.c:2215-2219).
 		return iouring.Result{Err: linuxerr.EFBIG}
 	}
 	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
@@ -632,7 +638,8 @@ func selectSpliceWaitTarget(
 		return nil, 0, iouring.Result{Res: 0, ShortIO: requested > 0}, true
 	}
 	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-		sendIOUringSignal(ic, linux.SIGXFSZ)
+		// Linux v6.12 io_uring/splice.c:37,97 sets REQ_F_FORCE_ASYNC so
+		// SIGXFSZ targets the PF_IO_WORKER thread (kernel/fork.c:2215-2219).
 		return nil, 0, iouring.Result{Err: linuxerr.EFBIG}, true
 	}
 	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
