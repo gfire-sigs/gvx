@@ -447,9 +447,7 @@ func TestIOUringFixedBufferInflightUpdateUnregisterAndTags(t *testing.T) {
 		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("inflight-01")), vfs.WriteOptions{}); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter(wait 2 CQEs): %w", err)
 		}
 		cqe0, err := getUserCQE(task, ringsAddr, params, cqHead)
@@ -508,9 +506,7 @@ func TestIOUringFixedBufferInflightUpdateUnregisterAndTags(t *testing.T) {
 		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("inflight-02")), vfs.WriteOptions{}); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter(wait 2 CQEs after unregister): %w", err)
 		}
 		cqe0, err = getUserCQE(task, ringsAddr, params, cqHead)

@@ -123,9 +123,7 @@ func TestIOUringSendZCFixedBufferAndTagLifetime(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter(SEND_ZC fixed): %w", err)
 		}
 		cqe1, err := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -188,9 +186,7 @@ func TestIOUringSendZCFixedBufferAndTagLifetime(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 2}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter(linked prep fail): %w", err)
 		}
 		cqeFail0, err := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -270,9 +266,7 @@ func TestIOUringSendZCFixedBufferAndTagLifetime(t *testing.T) {
 			}
 		}
 
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 3}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter(GETEVENTS=3): %w", err)
 		}
 		var sawResult, sawNotif, sawTag bool
@@ -435,9 +429,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			if _, err := wF1.Write(task, usermem.BytesIOSequence([]byte("alive")), vfs.WriteOptions{}); err != nil {
 				return err
 			}
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-			}); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
 				return err
 			}
 			cqe1, err := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -504,9 +496,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)}, {Value: 2}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
-			}); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
 				return err
 			}
 			cqeClose, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -600,9 +590,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			if _, err := wFA.Write(task, usermem.BytesIOSequence([]byte("old-pipe")), vfs.WriteOptions{}); err != nil {
 				return err
 			}
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)}, {Value: 0}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
-			}); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0, defaultTestEnterTimeout); err != nil {
 				return err
 			}
 			gotTag := make(map[uint64]int32)
@@ -647,9 +635,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)}, {Value: 2}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
-			}); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
 				return err
 			}
 			cqeUpd, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -740,9 +726,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 				return err
 			}
 
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)}, {Value: 0}, {Value: 3}, {Value: linux.IORING_ENTER_GETEVENTS},
-			}); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0, defaultTestEnterTimeout); err != nil {
 				return err
 			}
 			got := make(map[uint64]int32)

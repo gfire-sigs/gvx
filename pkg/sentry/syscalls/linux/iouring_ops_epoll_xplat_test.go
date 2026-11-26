@@ -157,8 +157,13 @@ func TestIOUringPollAddOneshotAndMultishotOnRealPipe(t *testing.T) {
 		if _, err := enterWithTimeout(task, ringFD, h.scratch, 0, 1, 5*time.Second); err != nil {
 			return fmt.Errorf("wait oneshot: %w", err)
 		}
-		if werr := <-doneWr; werr != nil {
-			return fmt.Errorf("pipe write: %w", werr)
+		select {
+		case werr := <-doneWr:
+			if werr != nil {
+				return fmt.Errorf("pipe write: %w", werr)
+			}
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("timed out waiting for pipe write goroutine")
 		}
 		cqe, err := getUserCQE(task, ringsAddr, params, 0)
 		if err != nil {
@@ -626,9 +631,7 @@ func TestIOUringPollRingFDCloseNotifiesHUp(t *testing.T) {
 		if err := putUserU32(task, ringsB+hostarch.Addr(paramsB.SqOff.Tail), 1); err != nil {
 			return err
 		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringBFD)}, {Value: 1}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil || n != 1 {
+		if n, err := ioUringEnterBounded(task, ringBFD, 1, 1, 0, defaultTestEnterTimeout); err != nil || n != 1 {
 			return fmt.Errorf("ringB NOP = (%d, %v)", n, err)
 		}
 		return nil
@@ -861,8 +864,13 @@ func TestIOUringEpollCtlAndWait(t *testing.T) {
 		if _, err := enterWithTimeout(task, ringFD, h.scratch, 0, 1, 5*time.Second); err != nil {
 			return fmt.Errorf("wait armed EPOLL_WAIT: %w", err)
 		}
-		if werr := <-doneWr; werr != nil {
-			return fmt.Errorf("pipe write for epoll: %w", werr)
+		select {
+		case werr := <-doneWr:
+			if werr != nil {
+				return fmt.Errorf("pipe write for epoll: %w", werr)
+			}
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("timed out waiting for pipe write for epoll goroutine")
 		}
 		cqe, err = getUserCQE(task, ringsAddr, params, cqSeq)
 		if err != nil {

@@ -726,7 +726,12 @@ func TestIOUringMsgRingBidirectionalAndSQPoll(t *testing.T) {
 			}
 		}))
 		harness.pctx.Interrupt()
-		<-done
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			errCh <- fmt.Errorf("msg_ring peer worker timed out after 10s")
+			return
+		}
 		if runErr != nil {
 			errCh <- runErr
 		}

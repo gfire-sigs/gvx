@@ -183,9 +183,7 @@ func TestIOUringRegisterFilesAndFixedIO(t *testing.T) {
 		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
 			return err
 		}
-		n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 3}, {Value: 3}, {Value: linux.IORING_ENTER_GETEVENTS},
-		})
+		n, err := ioUringEnterBounded(task, ringFD, 3, 3, 0, defaultTestEnterTimeout)
 		if err != nil || n != 3 {
 			return fmt.Errorf("enter = (%d, %v), want (3, nil)", n, err)
 		}
@@ -392,9 +390,7 @@ func TestIOUringFilesUpdateAllocRangeCloseAndInstall(t *testing.T) {
 		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		cqe, err := getUserCQE(task, ringAddr, params, 0)
@@ -450,9 +446,7 @@ func TestIOUringFilesUpdateAllocRangeCloseAndInstall(t *testing.T) {
 		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 3}, {Value: 3}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 3, 3, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		got := map[uint64]int32{}
@@ -558,9 +552,7 @@ func TestIOUringRsrcTagsDeferredWhileInflight(t *testing.T) {
 		}
 		wFile.DecRef(task)
 
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter wait(2): %w", err)
 		}
 		c0, err := getUserCQE(task, ringAddr, params, 0)
@@ -653,9 +645,7 @@ func TestIOUringConcurrentUpdateAndSubmitRace(t *testing.T) {
 				wg.Wait()
 				return err
 			}
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)}, {Value: 1}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-			}); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
 				wg.Wait()
 				return err
 			}
@@ -768,9 +758,7 @@ func TestIOUringConcurrentUnregisterAndSubmitRace(t *testing.T) {
 		wg.Wait()
 
 		// Ensure at least the armed request (or all submitted) complete cleanly.
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("wait after unregister race: %w", err)
 		}
 		return nil
@@ -829,9 +817,7 @@ func TestIOUringFilesUpdatePartialProgressAndAsyncOps(t *testing.T) {
 		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		c0, err := getUserCQE(task, ringAddr, params, 0)
@@ -851,9 +837,7 @@ func TestIOUringFilesUpdatePartialProgressAndAsyncOps(t *testing.T) {
 		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		c1, err := getUserCQE(task, ringAddr, params, 1)

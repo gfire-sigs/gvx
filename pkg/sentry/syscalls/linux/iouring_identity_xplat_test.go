@@ -316,12 +316,7 @@ func TestIOUringPersonalityCredentialsAndIsolation(t *testing.T) {
 			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), seq+1); err != nil {
 				return linux.IOUringCqe{}, err
 			}
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(fd)},
-				{Value: 1},
-				{Value: 1},
-				{Value: linux.IORING_ENTER_GETEVENTS},
-			}); err != nil {
+			if _, err := ioUringEnterBounded(task, fd, 1, 1, 0, defaultTestEnterTimeout); err != nil {
 				return linux.IOUringCqe{}, err
 			}
 			cqe, err := getUserCQEByMask(task, ringsAddr, params, seq)
@@ -539,9 +534,7 @@ func TestIOUringPersonalityCredentialsAndIsolation(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), seq+1); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(r1FD)}, {Value: 1}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, r1FD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		cqe, err := getUserCQEByMask(task, ringsAddr, params, seq)
@@ -830,18 +823,13 @@ func TestIOUringRestrictionsEnforcementAndImmutability(t *testing.T) {
 			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), seq+uint32(len(sqes))); err != nil {
 				return err
 			}
-			fdArg := uintptr(ringFD)
-			flags := uintptr(linux.IORING_ENTER_GETEVENTS)
+			fdArg := ringFD
+			var flags uint32
 			if useReg {
-				fdArg = uintptr(regIdx)
+				fdArg = int32(regIdx)
 				flags |= linux.IORING_ENTER_REGISTERED_RING
 			}
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: fdArg},
-				{Value: uintptr(len(sqes))},
-				{Value: uintptr(len(sqes))},
-				{Value: flags},
-			}); err != nil {
+			if _, err := ioUringEnterBounded(task, fdArg, uint32(len(sqes)), uint32(len(sqes)), flags, defaultTestEnterTimeout); err != nil {
 				return err
 			}
 			for i, want := range wantRes {
@@ -1040,12 +1028,7 @@ func TestIOUringRegisteredRingFDsIsolationAndLifecycle(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
 			return err
 		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(regIdx)},
-			{Value: 1},
-			{Value: 1},
-			{Value: linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_REGISTERED_RING},
-		}); err != nil || n != 1 {
+		if n, err := ioUringEnterBounded(task, int32(regIdx), 1, 1, linux.IORING_ENTER_REGISTERED_RING, defaultTestEnterTimeout); err != nil || n != 1 {
 			return fmt.Errorf("enter via registered ring = (%d, %v), want (1, nil)", n, err)
 		}
 		cqe, err := getUserCQEByMask(task, ringsAddr, params, 0)

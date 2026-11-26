@@ -554,7 +554,11 @@ func TestLinkTimeoutInterruptsRunningWorkerWithEINTR(t *testing.T) {
 	master.linkTimeout = lt
 
 	master.dispatchWorker(ctx)
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for link-timeout master worker to start")
+	}
 	r.armLinkTimeout(ctx, lt)
 
 	cqes := waitForCQEs(t, r, g, 2, 2*time.Second)

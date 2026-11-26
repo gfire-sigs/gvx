@@ -85,13 +85,14 @@ func init() {
 // Callers of sqPoll lifecycle helpers:
 //   - validateAndInitSQPoll: New (ring.go)
 //   - Ring.startSQPoll: New (ring.go), registerEnableRings (register.go)
-//   - Ring.stopSQPoll: Ring.Release (ring.go), stopSQPollAndCancelPending (sqpoll.go)
+//   - Ring.stopSQPoll: Ring.Release (ring.go), onSQPollTaskExit,
+//     onSQPollTaskExec, EnterSQPoll, waitSQSpace (sqpoll.go)
 //   - Ring.releaseSQPollResources: Ring.Release (ring.go)
 //   - Ring.onSQPollTaskExit: onTaskExit (exit.go)
 //   - Ring.onSQPollTaskExec: onTaskExec (exit.go)
 //   - Ring.EnterSQPoll: ioUringEnterXplat (sys_iouring_xplat.go)
-//   - sqPoll.enqueueTaskBound / removePendingTaskBound: issueChainFromSubmitterBatch,
-//     issueDeferredFollowUp (link.go), finalizeCollect (request.go)
+//   - sqPoll.enqueueTaskBound: issueChainFromSubmitterBatch,
+//     issueDeferredFollowUp (link.go)
 type sqPoll struct {
 	ring    *Ring
 	idleDur time.Duration
@@ -125,7 +126,7 @@ type sqPoll struct {
 	busyWG sync.WaitGroup
 
 	// mu is a leaf lock guarding started, stopped, stopClosed, capReleased,
-	// ownerTask, and pendingTaskBound.
+	// and ownerTask.
 	mu sync.Mutex
 	// +checklocks:mu
 	started bool
@@ -137,8 +138,6 @@ type sqPoll struct {
 	capReleased bool
 	// +checklocks:mu
 	ownerTask *kernel.Task
-	// +checklocks:mu
-	pendingTaskBound []*Request
 }
 
 type sqPollDropCtxKey struct{}
@@ -441,20 +440,14 @@ func (r *Ring) stopSQPoll(ctx context.Context) {
 	}
 }
 
-// releaseSQPollResources clears pending task-bound entries and releases the
-// sandbox MaxSQPollRings cap slot once during Ring.Release.
+// releaseSQPollResources clears ownerTask and releases the sandbox
+// MaxSQPollRings cap slot once during Ring.Release.
 func (r *Ring) releaseSQPollResources() {
 	sp := r.sqPoll
 	if sp == nil {
 		return
 	}
 	sp.mu.Lock()
-	for _, req := range sp.pendingTaskBound {
-		if req != nil {
-			req.sqPollSlot = 0
-		}
-	}
-	sp.pendingTaskBound = nil
 	sp.ownerTask = nil
 	releaseCap := !sp.capReleased
 	sp.capReleased = true
@@ -491,7 +484,7 @@ func (r *Ring) onSQPollTaskExit(ctx context.Context, t *kernel.Task) {
 
 	// Stop the poller once the creator thread group has exited.
 	if sp.creatorTG != nil && t.ThreadGroup() == sp.creatorTG && !sp.creatorTG.HasNonExitingTasks() {
-		r.stopSQPollAndCancelPending(ctx)
+		r.stopSQPoll(ctx)
 	}
 }
 
@@ -507,34 +500,7 @@ func (r *Ring) onSQPollTaskExec(ctx context.Context, t *kernel.Task) {
 		return
 	}
 	if sp.creatorTG != nil && t.ThreadGroup() == sp.creatorTG {
-		r.stopSQPollAndCancelPending(ctx)
-	}
-}
-
-// stopSQPollAndCancelPending stops the SQPOLL goroutine, marks it dead so
-// subsequent io_uring_enter calls return EOWNERDEAD, and cancels any queued
-// task-bound requests that have not yet been adopted.
-//
-// +checklocksexclude:r.submitMu
-// +checklocksexclude:r.tableMu
-// +checklocksexclude:r.mu
-func (r *Ring) stopSQPollAndCancelPending(ctx context.Context) {
-	r.stopSQPoll(ctx)
-	sp := r.sqPoll
-	if sp == nil {
-		return
-	}
-	sp.mu.Lock()
-	pending := sp.pendingTaskBound
-	for _, req := range pending {
-		if req != nil {
-			req.sqPollSlot = 0
-		}
-	}
-	sp.pendingTaskBound = nil
-	sp.mu.Unlock()
-	for _, req := range pending {
-		req.cancel(ctx)
+		r.stopSQPoll(ctx)
 	}
 }
 
@@ -690,9 +656,8 @@ func (sp *sqPoll) resolveOwnerTask() *kernel.Task {
 }
 
 // adoptOwnerTask installs t as the task-bound owner only when t shares the
-// creator's MemoryManager and FDTable. When no compatible live owner remains,
-// queued task-bound requests are cancelled with ECANCELED rather than run
-// against a foreign address space or descriptor table (MJ-1).
+// creator's MemoryManager and FDTable (MJ-1). A foreign task never becomes the
+// owner for task-bound SQPOLL requests.
 func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 	if sp == nil || t == nil {
 		return
@@ -709,155 +674,78 @@ func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 
 	ownerValid := owner != nil && owner.ExitState() == kernel.TaskExitNone &&
 		((owner == t && compatible) || (owner != t && sp.taskMatchesCreatorOther(owner)))
+	if ownerValid {
+		return
+	}
 
 	var fallback *kernel.Task
-	if !ownerValid {
-		if compatible {
-			fallback = t
-		} else {
-			fallback = sp.findLiveTGTaskExcluding(nil)
-		}
+	if compatible {
+		fallback = t
+	} else {
+		fallback = sp.findLiveTGTaskExcluding(nil)
 	}
 
-	var (
-		pending      []*Request
-		targetOwner  *kernel.Task
-		cancelOrphan bool
-	)
 	sp.mu.Lock()
-	if sp.stopped {
-		sp.mu.Unlock()
-		return
-	}
-	if !ownerValid && sp.ownerTask == owner {
+	if !sp.stopped && sp.ownerTask == owner {
 		sp.ownerTask = fallback
 	}
-	curOwner := sp.ownerTask
-	if len(sp.pendingTaskBound) > 0 {
-		if curOwner != nil && curOwner.ExitState() == kernel.TaskExitNone {
-			pending = sp.pendingTaskBound
-			for _, req := range pending {
-				if req != nil {
-					req.sqPollSlot = 0
-				}
-			}
-			sp.pendingTaskBound = nil
-			targetOwner = curOwner
-		} else if !compatible {
-			pending = sp.pendingTaskBound
-			for _, req := range pending {
-				if req != nil {
-					req.sqPollSlot = 0
-				}
-			}
-			sp.pendingTaskBound = nil
-			cancelOrphan = true
-		}
-	}
 	sp.mu.Unlock()
-
-	if len(pending) == 0 {
-		return
-	}
-	if cancelOrphan {
-		for _, req := range pending {
-			req.cancel(t)
-		}
-		return
-	}
-	reg := sp.ring.registry
-	for _, req := range pending {
-		if req.cancelled.Load() != 0 {
-			req.cancel(t)
-			continue
-		}
-		if !req.tryEnterIssuingFromQueued() {
-			continue
-		}
-		if req.ownerTaskCtx != nil {
-			req.ownerTaskCtx.release(reg)
-		}
-		req.ownerTask = targetOwner
-		req.ownerTaskCtx = reg.acquireTaskCtx(targetOwner)
-		if req.tryEnqueueFromIssuing() {
-			req.ownerTaskCtx.enqueue(req, targetOwner == t)
-		}
-	}
 }
 
 // enqueueTaskBound routes a task-bound SQPOLL request (in reqIssuing state) to
-// the creator task's task work, or parks it in pendingTaskBound until a task
-// enters the ring.
+// a live compatible task sharing the creator's MemoryManager and FDTable.
+//
+// Rule (no ownerless park):
+// A task-bound SQPOLL request never parks waiting for a future io_uring_enter
+// caller to adopt it. When no live compatible owner exists (the creator thread
+// group is exiting, execed, or unshared its FDTable, or no task created the
+// ring), enqueueTaskBound completes the request immediately with ECANCELED off
+// the SQPOLL busy section (Invariant B-1a). Parking an unadoptable request
+// would race with an entering foreign peer that checks before the poller parks
+// it, stranding the peer in Ring.Wait indefinitely.
 func (sp *sqPoll) enqueueTaskBound(req *Request) {
 	r := sp.ring
-	owner := sp.resolveOwnerTask()
-	if owner != nil {
-		if req.ownerTask != owner || req.ownerTaskCtx == nil {
-			if req.ownerTaskCtx != nil {
-				req.ownerTaskCtx.release(r.registry)
-			}
-			req.ownerTask = owner
-			req.ownerTaskCtx = r.registry.acquireTaskCtx(owner)
-		}
-		if req.tryEnqueueFromIssuing() {
-			req.ownerTaskCtx.enqueue(req, false)
-		}
-		return
-	}
-
-	sp.mu.Lock()
-	if sp.stopped {
-		sp.mu.Unlock()
+	if sp.dead.Load() != 0 || req.cancelled.Load() != 0 {
 		req.finishFromIssuingTimer(sp.sctx, Result{Err: linuxerr.ECANCELED})
 		return
 	}
-	if sp.ownerTask != nil && sp.ownerTask.ExitState() == kernel.TaskExitNone {
-		owner = sp.ownerTask
+	owner := sp.resolveOwnerTask()
+	if owner == nil {
+		sp.mu.Lock()
+		if !sp.stopped && sp.ownerTask != nil && sp.ownerTask.ExitState() == kernel.TaskExitNone {
+			owner = sp.ownerTask
+		}
 		sp.mu.Unlock()
-		if req.ownerTask != owner || req.ownerTaskCtx == nil {
-			if req.ownerTaskCtx != nil {
-				req.ownerTaskCtx.release(r.registry)
-			}
+		if owner != nil && !sp.taskMatchesCreatorOther(owner) {
+			owner = nil
+		}
+	}
+	if owner == nil || sp.dead.Load() != 0 {
+		req.finishFromIssuingTimer(sp.sctx, Result{Err: linuxerr.ECANCELED})
+		return
+	}
+	if req.ownerTask != owner || req.ownerTaskCtx == nil {
+		oldTC := req.ownerTaskCtx
+		newTC := r.registry.acquireTaskCtx(owner)
+		r.mu.Lock()
+		closed := r.closed
+		if !closed {
 			req.ownerTask = owner
-			req.ownerTaskCtx = r.registry.acquireTaskCtx(owner)
 		}
-		if req.tryEnqueueFromIssuing() {
-			req.ownerTaskCtx.enqueue(req, false)
+		r.mu.Unlock()
+		if closed {
+			newTC.release(r.registry)
+			req.finishFromIssuingTimer(sp.sctx, Result{Err: linuxerr.ECANCELED})
+			return
 		}
-		return
-	}
-	if !req.tryQueueFromIssuing() {
-		sp.mu.Unlock()
-		return
-	}
-	sp.pendingTaskBound = append(sp.pendingTaskBound, req)
-	req.sqPollSlot = len(sp.pendingTaskBound)
-	sp.mu.Unlock()
-}
-
-// removePendingTaskBound removes req from sp.pendingTaskBound in O(1) when req
-// is cancelled before an entering task adopts it.
-//
-// +checklocksexclude:sp.mu
-func (sp *sqPoll) removePendingTaskBound(req *Request) {
-	if sp == nil || req == nil {
-		return
-	}
-	sp.mu.Lock()
-	slot := req.sqPollSlot
-	if slot > 0 && slot <= len(sp.pendingTaskBound) && sp.pendingTaskBound[slot-1] == req {
-		idx := slot - 1
-		last := len(sp.pendingTaskBound) - 1
-		if idx != last {
-			moved := sp.pendingTaskBound[last]
-			sp.pendingTaskBound[idx] = moved
-			moved.sqPollSlot = slot
+		req.ownerTaskCtx = newTC
+		if oldTC != nil {
+			oldTC.release(r.registry)
 		}
-		sp.pendingTaskBound[last] = nil
-		sp.pendingTaskBound = sp.pendingTaskBound[:last]
-		req.sqPollSlot = 0
 	}
-	sp.mu.Unlock()
+	if req.tryEnqueueFromIssuing() {
+		req.ownerTaskCtx.enqueue(req, false)
+	}
 }
 
 // borrowBatch acquires temporary references to the creator's MemoryManager and
@@ -1333,7 +1221,7 @@ func (r *Ring) EnterSQPoll(t *kernel.Task, toSubmit uint32, flags uint32) (int, 
 	sp.adoptOwnerTask(t)
 
 	if sp.creatorExeced() {
-		r.stopSQPollAndCancelPending(t)
+		r.stopSQPoll(t)
 		return 0, linuxerr.EOWNERDEAD
 	}
 	if sp.dead.Load() != 0 {
@@ -1373,7 +1261,7 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 			return true, linuxerr.EBADF
 		}
 		if sp.creatorExeced() {
-			r.stopSQPollAndCancelPending(t)
+			r.stopSQPoll(t)
 			return true, linuxerr.EOWNERDEAD
 		}
 		if sp.dead.Load() != 0 {

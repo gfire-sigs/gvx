@@ -212,13 +212,72 @@ func (h *ioUringTaskHarness) run(t *testing.T, fn func(*kernel.Task) error) {
 		runErr = fn(task)
 	}))
 	h.pctx.Interrupt()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("ioUringTaskHarness.run timed out after 30s waiting for task work")
+	}
 	if panicVal != nil {
 		t.Fatalf("task goroutine panicked: %v", panicVal)
 	}
 	if runErr != nil {
 		t.Fatal(runErr)
 	}
+}
+
+const defaultTestEnterTimeout = 5 * time.Second
+
+// ioUringEnterBounded invokes io_uring_enter with IORING_ENTER_EXT_ARG and a
+// bounded Timespec deadline so a missing completion fails with ETIME instead
+// of hanging until the test binary timeout.
+func ioUringEnterBounded(task *kernel.Task, ringFD int32, toSubmit, minComplete, flags uint32, d time.Duration) (uintptr, error) {
+	if d <= 0 {
+		d = defaultTestEnterTimeout
+	}
+	// Hint a low-mid address away from the top-down mmap allocator so a
+	// temporary EXT_ARG page never reuses a virtual address that a test just
+	// munmapped to assert EFAULT.
+	page, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
+		Addr:     0x6f00_0000,
+		Length:   uint64(hostarch.PageSize),
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("ioUringEnterBounded mmap: %w", err)
+	}
+	defer func() {
+		_ = task.MemoryManager().MUnmap(task, page, uint64(hostarch.PageSize))
+	}()
+	tsAddr := page
+	argAddr := page + 64
+	ts := linux.Timespec{
+		Sec:  int64(d / time.Second),
+		Nsec: int64(d % time.Second),
+	}
+	if _, err := ts.CopyOut(task, tsAddr); err != nil {
+		return 0, err
+	}
+	extArg := linux.IOUringGeteventsArg{Ts: uint64(tsAddr)}
+	var argBuf [24]byte
+	extArg.MarshalBytes(argBuf[:])
+	if _, err := task.CopyOutBytes(argAddr, argBuf[:]); err != nil {
+		return 0, err
+	}
+	rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(ringFD)},
+		{Value: uintptr(toSubmit)},
+		{Value: uintptr(minComplete)},
+		{Value: uintptr(flags | linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG)},
+		{Value: uintptr(argAddr)},
+		{Value: 24},
+	})
+	if linuxerr.Equals(linuxerr.ETIME, err) {
+		return rval, fmt.Errorf("io_uring_enter(fd=%d, toSubmit=%d, minComplete=%d, flags=%#x) timed out after %v: %w",
+			ringFD, toSubmit, minComplete, flags, d, err)
+	}
+	return rval, err
 }
 
 func bootIOUringTestTask(t *testing.T, name string) *ioUringTaskHarness {
@@ -485,14 +544,7 @@ func TestIOUringEnterOrderAndShortSubmit(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
 			return err
 		}
-		rval, _, err = ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 2},
-			{Value: 2},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-			{Value: 0},
-			{Value: 0},
-		})
+		rval, err = ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout)
 		if err != nil || rval != 1 {
 			return fmt.Errorf("short submit with GETEVENTS = (%d, %v), want (1, nil)", rval, err)
 		}
@@ -1053,12 +1105,7 @@ func TestIOUringEnterSubmitWithPendingInterrupt(t *testing.T) {
 			return err
 		}
 		task.Interrupt()
-		rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 1},
-			{Value: 2},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		})
+		rval, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout)
 		if err != nil || rval != 1 {
 			return fmt.Errorf("enter(to_submit=1) with pending interrupt = (%d, %v), want (1, nil)", rval, err)
 		}
@@ -1209,9 +1256,7 @@ func TestIOUringRWAndCurPosSerialization(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
 			return err
 		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 4}, {Value: 4}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil || n != 4 {
+		if n, err := ioUringEnterBounded(task, ringFD, 4, 4, 0, defaultTestEnterTimeout); err != nil || n != 4 {
 			return fmt.Errorf("enter 4 async writes = (%d, %v), want (4, nil)", n, err)
 		}
 		for i := range uint32(4) {
@@ -1250,9 +1295,7 @@ func TestIOUringRWAndCurPosSerialization(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 5); err != nil {
 			return err
 		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil || n != 1 {
+		if n, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil || n != 1 {
 			return fmt.Errorf("enter read = (%d, %v), want (1, nil)", n, err)
 		}
 		cqe, err := getUserCQE(task, ringsAddr, params, 4)
@@ -1287,9 +1330,7 @@ func TestIOUringRWAndCurPosSerialization(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 6); err != nil {
 			return err
 		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil || n != 1 {
+		if n, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil || n != 1 {
 			return fmt.Errorf("enter fsync = (%d, %v), want (1, nil)", n, err)
 		}
 		cqe, err = getUserCQE(task, ringsAddr, params, 5)
@@ -1388,9 +1429,7 @@ func TestIOUringArmedPipeDeferTaskrunAndInflightCap(t *testing.T) {
 		}
 
 		// Enter with GETEVENTS drains deferred task work and clears TASKRUN.
-		if rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil || rval != 0 {
+		if rval, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil || rval != 0 {
 			return fmt.Errorf("enter(GETEVENTS) = (%d, %v), want (0, nil)", rval, err)
 		}
 		cqe, err := getUserCQE(task, ringsAddr, params, 0)
@@ -2030,9 +2069,7 @@ func TestIOUringDeferAndCoopWithEpollAndEventFD(t *testing.T) {
 				}
 
 				// Drain completion via GETEVENTS and confirm data.
-				if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-					{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-				}); err != nil {
+				if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
 					return fmt.Errorf("enter(GETEVENTS): %w", err)
 				}
 				cqe, err := getUserCQE(task, ringsAddr, params, 0)
@@ -2173,9 +2210,7 @@ func TestIOUringNonblockPipeArmsAndRWFNowaitReturnsEAGAIN(t *testing.T) {
 		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("nonblock")), vfs.WriteOptions{}); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		cqe0, err := getUserCQE(task, ringsAddr, params, 0)
@@ -2358,9 +2393,7 @@ func TestIOUringRLimitFSizeEISDIRWriteOnlyAndRingTarget(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
 			return err
 		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 4}, {Value: 4}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil || n != 4 {
+		if n, err := ioUringEnterBounded(task, ringFD, 4, 4, 0, defaultTestEnterTimeout); err != nil || n != 4 {
 			return fmt.Errorf("submit 4 error cases = (%d, %v), want (4, nil)", n, err)
 		}
 
@@ -2474,13 +2507,16 @@ func TestIOUringCurPosConcurrentWithReadWriteSyscalls(t *testing.T) {
 			errCh <- nil
 		}()
 
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 8}, {Value: 8}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil || n != 8 {
+		if n, err := ioUringEnterBounded(task, ringFD, 8, 8, 0, defaultTestEnterTimeout); err != nil || n != 8 {
 			return fmt.Errorf("enter 8 async writes = (%d, %v), want (8, nil)", n, err)
 		}
-		if err := <-errCh; err != nil {
-			return err
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return err
+			}
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("timed out waiting for concurrent file.Write goroutine")
 		}
 		pos, err := file.Seek(task, 0, linux.SEEK_CUR)
 		if err != nil {
@@ -2527,13 +2563,16 @@ func TestIOUringCurPosConcurrentWithReadWriteSyscalls(t *testing.T) {
 			}
 			errCh <- nil
 		}()
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 8}, {Value: 8}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil || n != 8 {
+		if n, err := ioUringEnterBounded(task, ringFD, 8, 8, 0, defaultTestEnterTimeout); err != nil || n != 8 {
 			return fmt.Errorf("enter 8 async reads = (%d, %v), want (8, nil)", n, err)
 		}
-		if err := <-errCh; err != nil {
-			return err
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return err
+			}
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("timed out waiting for concurrent file.Read goroutine")
 		}
 		pos, err = file.Seek(task, 0, linux.SEEK_CUR)
 		if err != nil {
@@ -2884,9 +2923,7 @@ func TestIOUringCoopWakesBlockedOwnerWithReaperAndEventFD(t *testing.T) {
 		// 2. About-to-block (RunningSys) case: arm a second read, write from a
 		// goroutine while owner is in RunningSys (before calling Block), and
 		// verify the subsequent BlockWithDeadline returns ErrInterrupted immediately.
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 1); err != nil {
@@ -2916,7 +2953,11 @@ func TestIOUringCoopWakesBlockedOwnerWithReaperAndEventFD(t *testing.T) {
 			_, _ = wFile.Write(sctx, usermem.BytesIOSequence([]byte("sys-wake")), vfs.WriteOptions{})
 			close(wrote)
 		}()
-		<-wrote
+		select {
+		case <-wrote:
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("timed out waiting for pipe write goroutine")
+		}
 		deadline = h.k.MonotonicClock().Now().Add(2 * time.Second)
 		if err := task.BlockWithDeadline(neverCh, true, deadline); !linuxerr.Equals(linuxerr.ErrInterrupted, err) {
 			return fmt.Errorf("about-to-block COOP owner err = %v, want ErrInterrupted", err)
@@ -3290,8 +3331,13 @@ func TestIOUringTaskExitHookCancelsArmedAndKeepsOtherOwner(t *testing.T) {
 		childDone <- nil
 	}))
 	childTask.Interrupt()
-	if err := <-childDone; err != nil {
-		t.Fatalf("child setup: %v", err)
+	select {
+	case err := <-childDone:
+		if err != nil {
+			t.Fatalf("child setup: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for child setup task work")
 	}
 	// Terminate the child task so Task.run hits runState==nil and fires TaskExitHook.
 	_ = h.k.SendExternalSignalThreadGroup(childTG, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
@@ -3391,10 +3437,7 @@ func TestIOUringLinkTimeoutAndMultishotAndSyncCancel(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
 			return err
 		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 4},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil || n != 1 {
+		if n, err := ioUringEnterBounded(task, ringFD, 1, 4, 0, defaultTestEnterTimeout); err != nil || n != 1 {
 			return fmt.Errorf("enter multishot = (%d, %v), want (1, nil)", n, err)
 		}
 

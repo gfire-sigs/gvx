@@ -473,3 +473,92 @@ func TestSQPollBacklogParkedCounterLifecycle(t *testing.T) {
 		}
 	})
 }
+
+// TestSQPollTaskBoundWithoutOwnerCancelsImmediately verifies the no-ownerless-
+// park rule: a task-bound SQPOLL request with no live compatible owner must
+// complete immediately with -ECANCELED (and break any linked follow-up) rather
+// than parking indefinitely waiting for a future io_uring_enter caller.
+func TestSQPollTaskBoundWithoutOwnerCancelsImmediately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "sqpoll-taskbound-no-owner")
+
+		params := linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 5,
+		}
+		fd, err := New(ctx, 4, &params)
+		if err != nil {
+			t.Fatalf("New(SQPOLL): %v", err)
+		}
+		defer fd.DecRef(ctx)
+
+		ring, _ := FromFile(fd)
+		view := mapGuestRingView(t, ctx, fd, params)
+		reg := registryFor(k)
+
+		if err := reg.tryReserveInflight(); err != nil {
+			t.Fatalf("tryReserveInflight(1): %v", err)
+		}
+		if err := reg.tryReserveInflight(); err != nil {
+			t.Fatalf("tryReserveInflight(2): %v", err)
+		}
+
+		ring.mu.Lock()
+		baseSeq := ring.nextSubmitSeq
+		ring.nextSubmitSeq += 2
+		ring.mu.Unlock()
+
+		follow := &Request{
+			SQE: linux.IOUringSqe{
+				Opcode:   linux.IORING_OP_NOP,
+				UserData: 602,
+			},
+			ring:      ring,
+			desc:      opTable[linux.IORING_OP_NOP],
+			submitSeq: baseSeq + 1,
+		}
+		follow.state.Store(reqDeferred)
+		follow.seqAccounted.Store(1)
+
+		head := &Request{
+			SQE: linux.IOUringSqe{
+				Opcode:   linux.IORING_OP_NOP,
+				Flags:    linux.IOSQE_IO_LINK,
+				UserData: 601,
+			},
+			ring: ring,
+			desc: OpDesc{
+				Name:      "TEST_TASK_BOUND",
+				Class:     ClassInline,
+				NeedsTask: true,
+			},
+			submitSeq: baseSeq,
+			linkNext:  follow,
+		}
+		head.state.Store(reqIssuing)
+		head.seqAccounted.Store(1)
+		if !ring.registerInflight(head) {
+			t.Fatal("registerInflight(head) failed")
+		}
+
+		// No live compatible owner exists on this ring; enqueueTaskBound must
+		// cancel head and its linked follow-up immediately without requiring
+		// any io_uring_enter call.
+		ring.sqPoll.enqueueTaskBound(head)
+		synctest.Wait()
+
+		if gotTail := view.loadWord(params.CqOff.Tail); gotTail != 2 {
+			t.Fatalf("cq.tail = %d, want 2 (immediate -ECANCELED for head and linked follow-up)", gotTail)
+		}
+		wantErr := -int32(linuxerr.ECANCELED.Errno())
+		for i, wantUD := range []uint64{601, 602} {
+			cqe := view.readCQE(uint32(i))
+			if cqe.UserData != wantUD || cqe.Res != wantErr {
+				t.Fatalf("cqe[%d] = %+v, want UserData=%d Res=%d (-ECANCELED)", i, cqe, wantUD, wantErr)
+			}
+		}
+		if got := reg.inflightCount(); got != 0 {
+			t.Fatalf("inflightCount = %d, want 0", got)
+		}
+	})
+}

@@ -78,7 +78,10 @@ func TestWorkerDropLastRingRefWithPendingCountTimeout(t *testing.T) {
 			Class: ClassWorker,
 			Issue: func(_ *IssueContext, _ *Request) Result {
 				close(started)
-				<-unblock
+				select {
+				case <-unblock:
+				case <-time.After(5 * time.Second):
+				}
 				return Result{Res: 0}
 			},
 		},
@@ -92,7 +95,12 @@ func TestWorkerDropLastRingRefWithPendingCountTimeout(t *testing.T) {
 	}
 
 	req.dispatchWorker(ctx)
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		close(unblock)
+		t.Fatal("timed out waiting for worker request to start")
+	}
 	// Ownership of the sole ringFD ref now sits exclusively in req.args.
 	close(unblock)
 

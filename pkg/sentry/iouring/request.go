@@ -95,7 +95,6 @@ type Request struct {
 	timeoutSlot   int   `state:"nosave"`
 	countHeapSlot int   `state:"nosave"`
 	drainSlot     int   `state:"nosave"`
-	sqPollSlot    int   `state:"nosave"`
 	twQueueKind   uint8 `state:"nosave"`
 	twSlot        int   `state:"nosave"`
 
@@ -602,7 +601,7 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //     probes touch no external refs and stay inside busyWG.
 //   - SQPOLL and CQ offloaded follow-ups (failChainPrep,
 //     completeInlineSubmitterBatch, cancelDeferredChain, enqueueTaskBound
-//     stopped, PostMultishotCQE, postResourceTag): acquire r.vfsfd.TryIncRef
+//     without owner, PostMultishotCQE, postResourceTag): acquire r.vfsfd.TryIncRef
 //     before spawning go runFollowUpsAndDrop or finishFromIssuingTimer.
 //   - Worker non-blocking inline ops (dispatchWorker for ClassInline with
 //     IOSQE_ASYNC): acquires r.vfsfd.TryIncRef after tryStartWorkerFromQueued
@@ -810,12 +809,8 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	tc := req.ownerTaskCtx
 	reg := r.registry
 
-	// Remove req from taskCtx and any pending SQPOLL task-bound queue before
-	// inflightWG.Done so cancelled/released requests never linger in tc or
-	// sqPoll queues (B-3 / M-1).
-	if r.sqPoll != nil && req.sqPollSlot > 0 {
-		r.sqPoll.removePendingTaskBound(req)
-	}
+	// Remove req from taskCtx before inflightWG.Done so cancelled or released
+	// requests never linger in tc queues (B-3 / M-1).
 	if tc != nil {
 		if tc.removeQueued(req) {
 			r.decPendingTaskWork()

@@ -420,8 +420,13 @@ func TestIOUringSCMRightsRejectsRingFD(t *testing.T) {
 		}(name)
 	}
 	for range 2 {
-		if err := <-errs; err != nil {
-			t.Fatal(err)
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for concurrent sandbox goroutine")
 		}
 	}
 }

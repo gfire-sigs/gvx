@@ -65,12 +65,7 @@ func submitBatchAndWait(r *taskRingHelper, sqes []rawIOUringSQE, wantCQEs int) (
 	if err := putUserU32(r.task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), r.sqTail); err != nil {
 		return nil, err
 	}
-	n, _, err := ioUringEnterXplat(r.task, ioUringEnterNo, arch.SyscallArguments{
-		{Value: uintptr(r.ringFD)},
-		{Value: uintptr(len(sqes))},
-		{Value: uintptr(wantCQEs)},
-		{Value: linux.IORING_ENTER_GETEVENTS},
-	})
+	n, err := ioUringEnterBounded(r.task, r.ringFD, uint32(len(sqes)), uint32(wantCQEs), 0, defaultTestEnterTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("io_uring_enter(%d,%d): %w", len(sqes), wantCQEs, err)
 	}
@@ -1352,7 +1347,11 @@ func TestIOUringPathBlockedWorkerCancelRingCloseAndTaskExit(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 				done <- nil
 			}()
-			<-done
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				return fmt.Errorf("timed out waiting for FIFO open setup goroutine")
+			}
 			if _, _, err := Close(task, 3, arch.SyscallArguments{{Value: uintptr(ring.ringFD)}}); err != nil {
 				return fmt.Errorf("close(ringFD): %w", err)
 			}
@@ -1489,12 +1488,7 @@ func TestIOUringPathSQPoll(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), uint32(len(sqes))); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 0},
-			{Value: uintptr(len(sqes))},
-			{Value: linux.IORING_ENTER_SQ_WAKEUP | linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, uint32(len(sqes)), linux.IORING_ENTER_SQ_WAKEUP, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("SQPOLL enter: %w", err)
 		}
 

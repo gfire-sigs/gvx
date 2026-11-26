@@ -42,12 +42,7 @@ func submitRawOne(task *kernel.Task, ringFD int32, params linux.IOUringParams, r
 	if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), *sqTail); err != nil {
 		return linux.IOUringCqe{}, err
 	}
-	if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-		{Value: uintptr(ringFD)},
-		{Value: 1},
-		{Value: 1},
-		{Value: linux.IORING_ENTER_GETEVENTS},
-	}); err != nil {
+	if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
 		return linux.IOUringCqe{}, err
 	}
 	cqe, err := readTaskCQE(task, ringsAddr, params, *cqHead)
@@ -76,12 +71,7 @@ func popOneCQE(task *kernel.Task, ringFD int32, params linux.IOUringParams, ring
 		return linux.IOUringCqe{}, err
 	}
 	if cqTail == *cqHead {
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 0},
-			{Value: 1},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
 			return linux.IOUringCqe{}, err
 		}
 	}
@@ -243,12 +233,7 @@ func TestIOUringNetSocketBindListenConnectAcceptShutdown(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)},
-				{Value: 1},
-				{Value: 2},
-				{Value: linux.IORING_ENTER_GETEVENTS},
-			}); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
 				return fmt.Errorf("enter connect %d: %w", i, err)
 			}
 
@@ -287,12 +272,7 @@ func TestIOUringNetSocketBindListenConnectAcceptShutdown(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 1},
-			{Value: 2},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("cancel multishot accept: %w", err)
 		}
 		var sawCancelOK, sawAcceptCanceled bool
@@ -453,12 +433,7 @@ func TestIOUringNetSendZCRecvMultishotAndWaitall(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 2},
-			{Value: 3},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 3, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter SEND_ZC link: %w", err)
 		}
 		c1, err := popOneCQE(task, ringFD, params, ringsAddr, &cqHead)
@@ -622,12 +597,7 @@ func TestIOUringNetSendZCRecvMultishotAndWaitall(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 1},
-			{Value: 3},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter RECV multishot: %w", err)
 		}
 
@@ -788,12 +758,7 @@ func TestIOUringNetRecvMsgMultishotHeaderAndSCMRights(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 1},
-			{Value: 1},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter RECVMSG multishot: %w", err)
 		}
 		cqe, err = popOneCQE(task, ringFD, params, ringsAddr, &cqHead)

@@ -141,12 +141,7 @@ func submitAndWaitOne(task *kernel.Task, ringFD int32, params linux.IOUringParam
 	if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), *sqTail); err != nil {
 		return linux.IOUringCqe{}, err
 	}
-	if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-		{Value: uintptr(ringFD)},
-		{Value: 1},
-		{Value: 1},
-		{Value: linux.IORING_ENTER_GETEVENTS},
-	}); err != nil {
+	if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
 		return linux.IOUringCqe{}, err
 	}
 	cqe, err := readTaskCQE(task, ringsAddr, params, *cqHead)
@@ -507,12 +502,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		if _, err := wFile.Write(task, writeBytesIOSeq("hello-pbuf"), vfsWriteOpts()); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 0},
-			{Value: 1},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		cqe, err = readTaskCQE(task, ringsAddr, params, cqHead)
@@ -619,12 +609,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		if _, err := wFile.Write(task, writeBytesIOSeq("0123456789abcdefghij"), vfsWriteOpts()); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 0},
-			{Value: 3},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		var combined bytes.Buffer
@@ -657,12 +642,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		if _, err := wFile.Write(task, writeBytesIOSeq("more"), vfsWriteOpts()); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 0},
-			{Value: 1},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 		cqe, err = readTaskCQE(task, ringsAddr, params, cqHead)
@@ -784,12 +764,7 @@ func TestIOUringReadMultishotStopsOnCQFullAndCancelRace(t *testing.T) {
 			return err
 		}
 		// Trigger task work through enter(GETEVENTS).
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 0},
-			{Value: 4},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 4, 0, defaultTestEnterTimeout); err != nil {
 			return err
 		}
 
@@ -900,12 +875,7 @@ func TestIOUringReadMultishotStopsOnCQFullAndCancelRace(t *testing.T) {
 			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
 				return err
 			}
-			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)},
-				{Value: 1},
-				{Value: 2},
-				{Value: linux.IORING_ENTER_GETEVENTS},
-			}); err != nil && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
+			if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
 				wg.Wait()
 				return err
 			}
@@ -920,12 +890,7 @@ func TestIOUringReadMultishotStopsOnCQFullAndCancelRace(t *testing.T) {
 					return err
 				}
 				if cqHead == tail {
-					if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-						{Value: uintptr(ringFD)},
-						{Value: 0},
-						{Value: 1},
-						{Value: linux.IORING_ENTER_GETEVENTS},
-					}); err != nil && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
+					if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
 						return err
 					}
 					continue
@@ -1106,9 +1071,7 @@ func TestIOUringPbufLinuxFidelityAndForkedSharerSelect(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 3}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter(READ_MULTISHOT classic): %w", err)
 		}
 		var gotBytes []byte

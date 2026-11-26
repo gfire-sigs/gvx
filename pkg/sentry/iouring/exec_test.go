@@ -319,7 +319,11 @@ func TestReleaseCancelsInflightAndFreesAllResources(t *testing.T) {
 	}
 	req.dispatchWorker(ctx)
 
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker request to start")
+	}
 
 	// Also place one armed request on the ring.
 	if err := ring.registry.tryReserveInflight(); err != nil {
@@ -521,7 +525,11 @@ func TestWorkerPoolCapThroughRealRing(t *testing.T) {
 
 	// Exactly 2 workers may start while the release gate stays closed.
 	for range 2 {
-		<-started
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for worker request to start")
+		}
 	}
 	time.Sleep(15 * time.Millisecond)
 	if got := ring.registry.workers.runningCount(); got != 2 {

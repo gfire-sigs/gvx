@@ -180,12 +180,7 @@ func TestIOUringSQPollPersonalityInlineAsyncAndLinked(t *testing.T) {
 		if err := sqPollPushTail(task, ringsAddr, params, 6); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: 0},
-			{Value: 6},
-			{Value: uintptr(linux.IORING_ENTER_SQ_WAKEUP | linux.IORING_ENTER_GETEVENTS)},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 6, linux.IORING_ENTER_SQ_WAKEUP, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("io_uring_enter(SQ_WAKEUP|GETEVENTS): %w", err)
 		}
 
@@ -327,12 +322,7 @@ func TestIOUringSQPollRestrictionsAndRegisteredRingFD(t *testing.T) {
 		if err := sqPollPushTail(task, ringsAddr, params, 3); err != nil {
 			return err
 		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: 0}, // registered ring index 0
-			{Value: 0},
-			{Value: 3},
-			{Value: uintptr(linux.IORING_ENTER_REGISTERED_RING | linux.IORING_ENTER_SQ_WAKEUP | linux.IORING_ENTER_GETEVENTS)},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, 0, 0, 3, linux.IORING_ENTER_REGISTERED_RING|linux.IORING_ENTER_SQ_WAKEUP, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter(REGISTERED_RING|SQ_WAKEUP|GETEVENTS): %w", err)
 		}
 

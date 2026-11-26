@@ -385,10 +385,13 @@ func TestIOUringSQPollRDisabledAndAttachWQ(t *testing.T) {
 }
 
 func enterWaitEvents(task *kernel.Task, ringFD int32, minComplete uint32) error {
+	deadline := time.Now().Add(defaultTestEnterTimeout)
 	for {
-		_, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: uintptr(minComplete)}, {Value: linux.IORING_ENTER_GETEVENTS},
-		})
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return fmt.Errorf("enterWaitEvents(fd=%d, minComplete=%d) timed out after %v", ringFD, minComplete, defaultTestEnterTimeout)
+		}
+		_, err := ioUringEnterBounded(task, ringFD, 0, minComplete, 0, rem)
 		if err == linuxerr.ERESTART_RESTARTBLOCK {
 			continue
 		}
@@ -774,7 +777,7 @@ func TestIOUringSQPollForeignFDTableCannotAdoptSplice(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
 			return err
 		}
-		// Wait until SQPOLL consumes the SQE into pendingTaskBound.
+		// Wait until SQPOLL consumes the SPLICE SQE.
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			head, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Head))
@@ -795,9 +798,7 @@ func TestIOUringSQPollForeignFDTableCannotAdoptSplice(t *testing.T) {
 	// Foreign peer enters the ring. It must NOT adopt SPLICE or read targetInFD
 	// from its own FDTable; SPLICE must complete with -ECANCELED.
 	peer.run(t, func(task *kernel.Task) error {
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(peerRingFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, peerRingFD, 0, 1, 0, 2*time.Second); err != nil {
 			return fmt.Errorf("peer enter(GETEVENTS): %w", err)
 		}
 		if err := waitUserCQTail(task, peerRingsAddr, params, 1, 2*time.Second); err != nil {
@@ -909,9 +910,7 @@ func TestIOUringSQPollEBUSYBacklogWakesOnReleaseInflight(t *testing.T) {
 			return err
 		}
 		// Drain task work once so the 2 POLL_ADD completions post CQEs and release inflight slots.
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter(GETEVENTS for polls): %w", err)
 		}
 		// Advance CQ head past the 2 poll CQEs and wait for the 2 NOPs to complete
@@ -1049,17 +1048,20 @@ type blockingReleaseFile struct {
 
 func (f *blockingReleaseFile) Release(context.Context) {
 	f.once.Do(func() { close(f.inRelease) })
-	<-f.allowDone
+	select {
+	case <-f.allowDone:
+	case <-time.After(15 * time.Second):
+	}
 }
 
 // TestIOUringSQPollExitingCreatorForeignPeerCannotAdoptSplice verifies N-2 /
-// MJ-1 through the real adoption path: while the creator thread group is
+// MJ-1 and the no-ownerless-park rule: while the creator thread group is
 // exiting (TaskExitInitiated, before onSQPollTaskExit stops SQPOLL), SQPOLL
-// parks a task-bound SPLICE in pendingTaskBound; a foreign peer sharing the
-// ring then enters the ring. Before MJ-1 (d73ef81a), adoptOwnerTask adopted
-// the peer and spliced the peer's secret descriptor into the creator's pipe.
-// With MJ-1, the request completes with -ECANCELED and the peer's descriptor
-// remains untouched.
+// consumes a task-bound SPLICE and finds no live compatible creator task; a
+// foreign peer sharing the ring then enters the ring. Before MJ-1 (d73ef81a),
+// adoptOwnerTask adopted the peer and spliced the peer's secret descriptor
+// into the creator's pipe. Now SQPOLL cancels the ownerless request
+// immediately with -ECANCELED, and the peer's descriptor remains untouched.
 func TestIOUringSQPollExitingCreatorForeignPeerCannotAdoptSplice(t *testing.T) {
 	h := bootIOUringTestTask(t, "sqpoll-exiting-creator-adopt")
 	sctx := h.k.SupervisorContext()
@@ -1215,8 +1217,9 @@ func TestIOUringSQPollExitingCreatorForeignPeerCannotAdoptSplice(t *testing.T) {
 	}
 
 	// Submit SPLICE(fd_out=fixed slot 0, fd_in=targetInFD) into the shared SQ
-	// ring. SQPOLL consumes it, finds no live creator task, and parks it in
-	// pendingTaskBound. Peer then enters the ring to trigger adoptOwnerTask.
+	// ring. SQPOLL consumes it, finds no live compatible creator task, and
+	// cancels it immediately with -ECANCELED. Peer then enters the ring with a
+	// bounded timeout and verifies the CQE and untouched secret pipe.
 	peer.run(t, func(task *kernel.Task) error {
 		raw := (rawIOUringSQE{
 			opcode:   linux.IORING_OP_SPLICE,
@@ -1235,7 +1238,7 @@ func TestIOUringSQPollExitingCreatorForeignPeerCannotAdoptSplice(t *testing.T) {
 			return err
 		}
 
-		// Wait until SQPOLL consumes the SQE into pendingTaskBound.
+		// Wait until SQPOLL consumes the SPLICE SQE.
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			head, err := sqPollGetUserU32(task, peerRingsAddr+hostarch.Addr(params.SqOff.Head))
@@ -1251,9 +1254,7 @@ func TestIOUringSQPollExitingCreatorForeignPeerCannotAdoptSplice(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(peerRingFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, peerRingFD, 0, 1, 0, 2*time.Second); err != nil {
 			return fmt.Errorf("peer enter(GETEVENTS): %w", err)
 		}
 		if err := waitUserCQTail(task, peerRingsAddr, params, 1, 2*time.Second); err != nil {
@@ -1402,9 +1403,7 @@ func TestIOUringArmedSpliceAndDeferredCloseSurviveOwnerUnshareFiles(t *testing.T
 			return err
 		}
 
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 3}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0, defaultTestEnterTimeout); err != nil {
 			return fmt.Errorf("enter(GETEVENTS=3): %w", err)
 		}
 

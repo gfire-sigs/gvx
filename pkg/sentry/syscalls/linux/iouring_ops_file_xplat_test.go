@@ -121,9 +121,7 @@ func (r *taskRingHelper) submitOnly(sqe rawIOUringSQE) error {
 }
 
 func (r *taskRingHelper) waitOne() (linux.IOUringCqe, error) {
-	if _, _, err := ioUringEnterXplat(r.task, ioUringEnterNo, arch.SyscallArguments{
-		{Value: uintptr(r.ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-	}); err != nil {
+	if _, err := ioUringEnterBounded(r.task, r.ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
 		return linux.IOUringCqe{}, fmt.Errorf("io_uring_enter(GETEVENTS): %w", err)
 	}
 	cqe, err := getUserCQE(r.task, r.ringsAddr, r.params, r.cqHead)
