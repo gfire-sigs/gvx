@@ -8,6 +8,93 @@ import (
 	"z.gfire.dev/gvx/pkg/state"
 )
 
+func (c *closeArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.closeArgs"
+}
+
+func (c *closeArgs) StateFields() []string {
+	return []string{
+		"FD",
+		"FileSlot",
+	}
+}
+
+func (c *closeArgs) beforeSave() {}
+
+// +checklocksignore
+func (c *closeArgs) StateSave(stateSinkObject state.Sink) {
+	c.beforeSave()
+	stateSinkObject.SaveInt32(0, &c.FD)
+	stateSinkObject.SaveUint32(1, &c.FileSlot)
+}
+
+func (c *closeArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (c *closeArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &c.FD)
+	stateSourceObject.LoadUint32(1, &c.FileSlot)
+}
+
+func (f *filesUpdateArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.filesUpdateArgs"
+}
+
+func (f *filesUpdateArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"Offset",
+		"NrArgs",
+		"Alloc",
+	}
+}
+
+func (f *filesUpdateArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *filesUpdateArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Addr)
+	stateSinkObject.SaveUint32(1, &f.Offset)
+	stateSinkObject.SaveUint32(2, &f.NrArgs)
+	stateSinkObject.SaveBool(3, &f.Alloc)
+}
+
+func (f *filesUpdateArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *filesUpdateArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Addr)
+	stateSourceObject.LoadUint32(1, &f.Offset)
+	stateSourceObject.LoadUint32(2, &f.NrArgs)
+	stateSourceObject.LoadBool(3, &f.Alloc)
+}
+
+func (f *fixedFDInstallArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.fixedFDInstallArgs"
+}
+
+func (f *fixedFDInstallArgs) StateFields() []string {
+	return []string{
+		"NoCloexec",
+	}
+}
+
+func (f *fixedFDInstallArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *fixedFDInstallArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveBool(0, &f.NoCloexec)
+}
+
+func (f *fixedFDInstallArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fixedFDInstallArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadBool(0, &f.NoCloexec)
+}
+
 func (r *rwArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.rwArgs"
 }
@@ -65,6 +152,9 @@ func (f *fsyncArgs) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 }
 
 func init() {
+	state.RegisterNoHooks((*closeArgs)(nil))
+	state.RegisterNoHooks((*filesUpdateArgs)(nil))
+	state.RegisterNoHooks((*fixedFDInstallArgs)(nil))
 	state.RegisterNoHooks((*rwArgs)(nil))
 	state.RegisterNoHooks((*fsyncArgs)(nil))
 }

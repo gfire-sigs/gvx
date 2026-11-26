@@ -33,6 +33,7 @@ type Limits struct {
 	MaxInflight              int
 	MaxWorkers               int
 	MaxSQPollRings           int
+	MaxFixedFiles            int
 	MaxRegisteredBufferBytes uint64
 	SQPollIdleMax            time.Duration
 }
@@ -44,13 +45,14 @@ func DefaultLimits() Limits {
 		MaxInflight:              65536,
 		MaxWorkers:               64,
 		MaxSQPollRings:           4,
+		MaxFixedFiles:            65536,
 		MaxRegisteredBufferBytes: 1 << 30,
 		SQPollIdleMax:            time.Second,
 	}
 }
 
 func normalizeLimits(l Limits) (Limits, error) {
-	if l.MaxRings < 0 || l.MaxInflight < 0 || l.MaxWorkers < 0 || l.MaxSQPollRings < 0 || l.SQPollIdleMax < 0 {
+	if l.MaxRings < 0 || l.MaxInflight < 0 || l.MaxWorkers < 0 || l.MaxSQPollRings < 0 || l.MaxFixedFiles < 0 || l.SQPollIdleMax < 0 {
 		return Limits{}, linuxerr.EINVAL
 	}
 	def := DefaultLimits()
@@ -65,6 +67,9 @@ func normalizeLimits(l Limits) (Limits, error) {
 	}
 	if l.MaxSQPollRings == 0 {
 		l.MaxSQPollRings = def.MaxSQPollRings
+	}
+	if l.MaxFixedFiles == 0 {
+		l.MaxFixedFiles = def.MaxFixedFiles
 	}
 	if l.MaxRegisteredBufferBytes == 0 {
 		l.MaxRegisteredBufferBytes = def.MaxRegisteredBufferBytes
@@ -94,6 +99,9 @@ type Registry struct {
 
 	// +checklocks:mu
 	inflight int
+
+	// +checklocks:mu
+	fixedFiles int
 
 	// +checklocks:mu
 	tasks map[*kernel.Task]*taskCtx
@@ -387,4 +395,61 @@ func (reg *Registry) inflightCount() int {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	return reg.inflight
+}
+
+// addInflight increments inflight without rejecting so auxiliary CQEs such as
+// resource release tags stay balanced with postCQELocked releases.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) addInflight(n int) {
+	if reg == nil || n <= 0 {
+		return
+	}
+	reg.mu.Lock()
+	reg.inflight += n
+	reg.mu.Unlock()
+}
+
+// tryReserveFixedFiles reserves n fixed file slots against MaxFixedFiles.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryReserveFixedFiles(n int) error {
+	if reg == nil || n <= 0 {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if n > reg.limits.MaxFixedFiles || reg.fixedFiles > reg.limits.MaxFixedFiles-n {
+		return linuxerr.ENFILE
+	}
+	reg.fixedFiles += n
+	return nil
+}
+
+// releaseFixedFiles returns n fixed file slots to the sandbox budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releaseFixedFiles(n int) {
+	if reg == nil || n <= 0 {
+		return
+	}
+	reg.mu.Lock()
+	reg.fixedFiles -= n
+	if reg.fixedFiles < 0 {
+		reg.fixedFiles = 0
+	}
+	reg.mu.Unlock()
+}
+
+// fixedFileCount returns the total registered fixed file slots across all
+// rings in this sandbox.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) fixedFileCount() int {
+	if reg == nil {
+		return 0
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.fixedFiles
 }

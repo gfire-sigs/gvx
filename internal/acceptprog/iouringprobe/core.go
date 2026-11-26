@@ -221,8 +221,11 @@ func testProbeExact() error {
 			i == ioRingOpTimeoutRemove ||
 			i == ioRingOpAsyncCancel ||
 			i == ioRingOpLinkTimeout ||
+			i == ioRingOpClose ||
+			i == ioRingOpFilesUpdate ||
 			i == ioRingOpRead ||
-			i == ioRingOpWrite
+			i == ioRingOpWrite ||
+			i == ioRingOpFixedFDInstall
 		gotSupported := op.Flags&ioUringOpSupported != 0
 		if gotSupported != wantSupported {
 			return fmt.Errorf("ops[%d].Flags = %#x, want supported=%v", i, op.Flags, wantSupported)

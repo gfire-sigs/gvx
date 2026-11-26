@@ -85,6 +85,8 @@ type Ring struct {
 
 	tableMu sync.RWMutex `state:"nosave"`
 	// +checklocks:tableMu
+	files fileTable
+	// +checklocks:tableMu
 	eventFDFile *vfs.FileDescription
 	// +checklocks:tableMu
 	eventFD *eventfd.EventFileDescription
@@ -415,6 +417,7 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.syncCancelQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.clearEventFD(ctx)
+	r.clearFiles(ctx)
 	r.mem.release()
 	r.registry.unregisterRing(r)
 	r.registry.releaseRing()

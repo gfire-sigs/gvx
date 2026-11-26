@@ -539,6 +539,7 @@ Revisit the default after the liburing gate (M14) passes on all five targets for
 | CQ entries | 65,536 (`IORING_MAX_CQ_ENTRIES`) | Ring | `EINVAL`, or clamp with `IORING_SETUP_CLAMP`. |
 | `MaxInflight` | 65,536 | Sandbox | Bounds active requests and queued overflow CQEs; submission stops, returning `EBUSY` when nothing was submitted. |
 | `MaxWorkers` | 64 | Sandbox | Requests wait in the FIFO worker queue. |
+| `MaxFixedFiles` | 65,536 | Sandbox | Registration returns `ENFILE`; per-ring `RLIMIT_NOFILE` and 1,048,576 caps return `EMFILE`. |
 | `MaxRegisteredBufferBytes` | 1 GiB | Sandbox | `ENOMEM`; `RLIMIT_MEMLOCK` also applies without `CAP_IPC_LOCK`. |
 | `MaxSQPollRings` | 4 | Sandbox | `io_uring_setup` returns `EPERM`. |
 | `SQPollIdleMax` | 1 s | Ring | `sq_thread_idle` clamps to it. |

@@ -1,0 +1,112 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/atomicbitops"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+)
+
+// rsrcNode owns one registered file entry and tracks its active references
+// plus an optional release CQE tag.
+//
+// +stateify savable
+type rsrcNode struct {
+	file *vfs.FileDescription
+	tag  uint64
+	refs atomicbitops.Int64
+}
+
+func newFileRsrcNode(file *vfs.FileDescription, tag uint64) *rsrcNode {
+	return &rsrcNode{
+		file: file,
+		tag:  tag,
+		refs: atomicbitops.FromInt64(1),
+	}
+}
+
+func (n *rsrcNode) incRef() {
+	n.refs.Add(1)
+}
+
+// decRef decrements the reference count and reports whether it reached zero.
+func (n *rsrcNode) decRef() bool {
+	return n.refs.Add(-1) == 0
+}
+
+// postTagCQE posts one zero-result release CQE with UserData set to tag.
+// It reserves one inflight unit first so postCQELocked accounting stays exact.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) postTagCQE(tag uint64) bool {
+	r.registry.addInflight(1)
+	return r.postCQE(linux.IOUringCqe{UserData: tag})
+}
+
+// detachRsrcNode drops one reference on node. When that reference was the
+// last, it posts any non-zero tag CQE on r and returns the owned file so the
+// caller drops the file reference after releasing ring state.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) detachRsrcNode(node *rsrcNode) (*vfs.FileDescription, bool) {
+	if node == nil || !node.decRef() {
+		return nil, false
+	}
+	postedTag := false
+	if node.tag != 0 && r != nil {
+		postedTag = r.postTagCQE(node.tag)
+	}
+	f := node.file
+	node.file = nil
+	return f, postedTag
+}
+
+// releaseRsrcNodes drops table references on nodes outside all engine locks,
+// posting any resulting tag CQEs, waking waiters once, and releasing file
+// descriptions.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) releaseRsrcNodes(ctx context.Context, nodes []*rsrcNode) {
+	if len(nodes) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		dropFiles []*vfs.FileDescription
+		postedAny bool
+	)
+	for _, node := range nodes {
+		f, posted := r.detachRsrcNode(node)
+		if posted {
+			postedAny = true
+		}
+		if f != nil {
+			dropFiles = append(dropFiles, f)
+		}
+	}
+	if postedAny {
+		r.wakeCQWaiters()
+		r.flushEventFDSignal(ctx, false)
+	}
+	for _, f := range dropFiles {
+		f.DecRef(ctx)
+	}
+}

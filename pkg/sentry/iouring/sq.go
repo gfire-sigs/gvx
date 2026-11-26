@@ -26,7 +26,8 @@ import (
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
-const supportedSQEFlags = linux.IOSQE_IO_DRAIN |
+const supportedSQEFlags = linux.IOSQE_FIXED_FILE |
+	linux.IOSQE_IO_DRAIN |
 	linux.IOSQE_IO_LINK |
 	linux.IOSQE_IO_HARDLINK |
 	linux.IOSQE_ASYNC |

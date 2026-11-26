@@ -364,7 +364,15 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux
 	}
 
 	if desc.Caps&OpCapNeedFile != 0 {
-		if t == nil {
+		if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+			node, err := r.getFixedFile(sqe.Fd)
+			if err != nil {
+				req.issueErr = err
+			} else {
+				req.rsrcNode = node
+				req.file = node.file
+			}
+		} else if t == nil {
 			req.issueErr = linuxerr.EBADF
 		} else {
 			file := t.GetFile(sqe.Fd)
@@ -414,6 +422,7 @@ func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, req 
 //
 // +checklocksexclude:r.mu
 func (r *Ring) failChainPrep(ctx context.Context, sqes []linux.IOUringSqe, reqs []*Request, failIdx int, prepErr error, baseSeq uint64) bool {
+	var wroteAny bool
 	// Release resources of earlier prepared members.
 	for i := range failIdx {
 		req := reqs[i]
@@ -424,13 +433,11 @@ func (r *Ring) failChainPrep(ctx context.Context, sqes []linux.IOUringSqe, reqs 
 			req.args.Release(ctx)
 			req.args = nil
 		}
-		if req.file != nil {
-			req.file.DecRef(ctx)
-			req.file = nil
+		if req.releaseFile(ctx) {
+			wroteAny = true
 		}
 	}
 
-	var wroteAny bool
 	var totalReleased int
 	var firedTimeouts []*Request
 	var readyDrain []*Request
@@ -648,10 +655,14 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 	r.registry.releaseInflight(released)
 
 	// Release req and unused linkTimeout resources.
-	req.releaseOwnedRefs(ctx)
+	if req.releaseOwnedRefs(ctx) {
+		wroteToCQ = true
+	}
 	req.state.Store(reqDone)
 	if lt != nil {
-		lt.releaseOwnedRefs(ctx)
+		if lt.releaseOwnedRefs(ctx) {
+			wroteToCQ = true
+		}
 		lt.state.Store(reqDone)
 	}
 
@@ -682,6 +693,7 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped []droppedRefs, readyDrain []*Request, firedTimeouts []*Request, wroteAny bool) {
 	var totalReleased int
 	var tcs []*taskCtx
+	var nodes []*rsrcNode
 
 	r.mu.Lock()
 	for cur := head; cur != nil; {
@@ -703,7 +715,11 @@ func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped 
 		if cur.seqAccounted.Swap(0) == 1 {
 			r.completeSeqLocked(cur.submitSeq)
 		}
-		dropped = append(dropped, cur.detachExternalRefs())
+		curDrop, curNode := cur.detachExternalRefs()
+		dropped = append(dropped, curDrop)
+		if curNode != nil {
+			nodes = append(nodes, curNode)
+		}
 		if cur.ownerTaskCtx != nil {
 			tcs = append(tcs, cur.ownerTaskCtx)
 		}
@@ -721,7 +737,11 @@ func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped 
 			if lt.seqAccounted.Swap(0) == 1 {
 				r.completeSeqLocked(lt.submitSeq)
 			}
-			dropped = append(dropped, lt.detachExternalRefs())
+			ltDrop, ltNode := lt.detachExternalRefs()
+			dropped = append(dropped, ltDrop)
+			if ltNode != nil {
+				nodes = append(nodes, ltNode)
+			}
 			if lt.ownerTaskCtx != nil {
 				tcs = append(tcs, lt.ownerTaskCtx)
 			}
@@ -733,6 +753,15 @@ func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped 
 	r.mu.Unlock()
 
 	r.registry.releaseInflight(totalReleased)
+	for _, node := range nodes {
+		nodeFile, postedTag := r.detachRsrcNode(node)
+		if postedTag {
+			wroteAny = true
+		}
+		if nodeFile != nil {
+			dropped = append(dropped, droppedRefs{file: nodeFile})
+		}
+	}
 	for _, tc := range tcs {
 		tc.release(r.registry)
 	}
