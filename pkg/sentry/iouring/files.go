@@ -826,3 +826,69 @@ func (r *Ring) InstallDirectPipe(ctx context.Context, uio usermem.IO, addr hosta
 	}
 	return nil
 }
+
+// InstallDirectFileForRequest installs file into the ring's fixed file table
+// using the Linux file_index encoding while obeying the off-task file drop
+// invariant (B-1 / B2): any replaced file description drops via
+// req.DeferFileDrop rather than synchronously on a worker goroutine.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) InstallDirectFileForRequest(ctx context.Context, req *Request, file *vfs.FileDescription, fileIndex uint32) (int32, error) {
+	if fileIndex == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if file == nil {
+		return 0, linuxerr.EBADF
+	}
+	if _, isRing := FromFile(file); isRing {
+		return 0, linuxerr.EBADF
+	}
+
+	if fileIndex == linux.IORING_FILE_INDEX_ALLOC {
+		node := newFileRsrcNode(file, 0)
+		r.tableMu.Lock()
+		slot, err := r.allocFreeSlotLocked(node)
+		if err == nil {
+			file.IncRef()
+		}
+		r.tableMu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+		return int32(slot), nil
+	}
+
+	slot := fileIndex - 1
+	node := newFileRsrcNode(file, 0)
+	r.tableMu.Lock()
+	if !r.files.registered {
+		r.tableMu.Unlock()
+		return 0, linuxerr.ENXIO
+	}
+	if uint64(slot) >= uint64(len(r.files.slots)) {
+		r.tableMu.Unlock()
+		return 0, linuxerr.EINVAL
+	}
+	file.IncRef()
+	oldNode := r.files.slots[slot]
+	r.files.slots[slot] = node
+	r.tableMu.Unlock()
+
+	if oldNode != nil {
+		oldFile, posted := r.detachRsrcNode(oldNode)
+		if posted {
+			r.wakeCQWaiters()
+			r.flushEventFDSignal(ctx, true)
+		}
+		if oldFile != nil {
+			if req != nil {
+				req.DeferFileDrop(oldFile)
+			} else {
+				oldFile.DecRef(ctx)
+			}
+		}
+	}
+	return 0, nil
+}

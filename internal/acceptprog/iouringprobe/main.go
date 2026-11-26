@@ -179,6 +179,16 @@ func main() {
 			fmt.Fprintf(os.Stderr, "buffers-fork-child: %v\n", err)
 			os.Exit(1)
 		}
+	case "path-personality-child":
+		if err := runPathPersonalityChild(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "path-personality-child: %v\n", err)
+			os.Exit(1)
+		}
+	case "path-sharer-child":
+		if err := runPathSharerChild(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "path-sharer-child: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		area := os.Args[1]
 		if !runArea(area) {

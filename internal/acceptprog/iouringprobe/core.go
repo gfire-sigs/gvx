@@ -245,7 +245,19 @@ func testProbeExact() error {
 			i == ioRingOpEpollWait ||
 			i == ioRingOpReadvFixed ||
 			i == ioRingOpWritevFixed ||
-			i == ioRingOpPipe
+			i == ioRingOpPipe ||
+			i == ioRingOpOpenat ||
+			i == ioRingOpStatx ||
+			i == ioRingOpOpenat2 ||
+			i == ioRingOpRenameat ||
+			i == ioRingOpUnlinkat ||
+			i == ioRingOpMkdirat ||
+			i == ioRingOpSymlinkat ||
+			i == ioRingOpLinkat ||
+			i == ioRingOpFsetxattr ||
+			i == ioRingOpSetxattr ||
+			i == ioRingOpFgetxattr ||
+			i == ioRingOpGetxattr
 		gotSupported := op.Flags&ioUringOpSupported != 0
 		if gotSupported != wantSupported {
 			return fmt.Errorf("ops[%d].Flags = %#x, want supported=%v", i, op.Flags, wantSupported)

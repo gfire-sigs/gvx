@@ -763,6 +763,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | SQPOLL task-bound opcodes | Run as task work on the creator or a sibling sharing its address space and descriptor table; otherwise complete with `ECANCELED`. | Run on the SQPOLL kernel thread. |
 | `execve` | Surviving requests cancel when task work runs. | Cancelled during `execve`. |
 | Worker and SQPOLL CPU time | Not charged to guest `cpu.max`. | Charged to the `io-wq` and SQPOLL threads. |
+| `OPENAT2` with `RESOLVE_CACHED` | Rejects `O_CREAT`, `O_TRUNC`, and `O_TMPFILE` with `EAGAIN`; otherwise resolves normally without dentry-cache refusal. | Returns `EAGAIN` whenever any path component misses the dentry cache. |
 
 ---
 

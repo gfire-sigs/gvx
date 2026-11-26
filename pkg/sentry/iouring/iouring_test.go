@@ -372,6 +372,7 @@ func TestNewParamsDescribeMappableRegions(t *testing.T) {
 				linux.IORING_FEAT_NATIVE_WORKERS |
 				linux.IORING_FEAT_RSRC_TAGS |
 				linux.IORING_FEAT_CQE_SKIP |
+				linux.IORING_FEAT_LINKED_FILE |
 				linux.IORING_FEAT_REG_REG_RING)
 			if params.Features != wantFeats {
 				t.Errorf("Features = %#x, want %#x", params.Features, wantFeats)

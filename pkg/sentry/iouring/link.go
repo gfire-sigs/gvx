@@ -25,7 +25,7 @@ import (
 )
 
 func init() {
-	AdvertiseFeatures(linux.IORING_FEAT_CQE_SKIP)
+	AdvertiseFeatures(linux.IORING_FEAT_CQE_SKIP | linux.IORING_FEAT_LINKED_FILE)
 }
 
 // droppedRefs holds external kernel references detached from a cancelled
@@ -502,38 +502,70 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 		}
 	}
 
-	if desc.Caps&OpCapNeedFile != 0 {
-		if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-			node, err := r.getFixedFile(sqe.Fd)
-			if err != nil {
-				req.issueErr = err
-			} else {
-				req.rsrcNode = node
-				req.file = node.file
-			}
-		} else {
-			var file *vfs.FileDescription
-			if t != nil {
-				file = t.GetFile(sqe.Fd)
-			} else if sub != nil && sub.fdTable != nil {
-				file, _ = sub.fdTable.Get(sqe.Fd)
-			}
-			if file == nil {
-				req.issueErr = linuxerr.EBADF
-			} else if _, isRing := FromFile(file); isRing && desc.Caps&OpCapAllowRingFD == 0 {
-				if sub != nil {
-					sub.deferDrop(droppedRefs{file: file})
-				} else {
-					file.DecRef(ctx)
-				}
-				req.issueErr = linuxerr.EINVAL
-			} else {
-				req.file = file
-			}
+	return req, nil
+}
+
+// resolveRequestFile resolves sqe.Fd into req.file (and req.rsrcNode for fixed
+// descriptors) at issue time so linked successors and drained requests observe
+// descriptors installed by predecessors (IORING_FEAT_LINKED_FILE).
+//
+// When inInflight is true, req is already visible in Ring.inflight, so
+// req.rsrcNode and req.file are written under r.mu to synchronize with
+// concurrent cancelCriteria.matches.
+//
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPollBatch, req *Request, inInflight bool) error {
+	if req.desc.Caps&OpCapNeedFile == 0 || req.file != nil {
+		return nil
+	}
+	if req.SQE.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		node, err := r.getFixedFile(req.SQE.Fd)
+		if err != nil {
+			return err
 		}
+		if inInflight {
+			r.mu.Lock()
+			req.rsrcNode = node
+			req.file = node.file
+			r.mu.Unlock()
+		} else {
+			req.rsrcNode = node
+			req.file = node.file
+		}
+		return nil
 	}
 
-	return req, nil
+	var file *vfs.FileDescription
+	switch {
+	case req.id.fdTable != nil:
+		file, _ = req.id.fdTable.Get(req.SQE.Fd)
+	case t != nil:
+		file = t.GetFile(req.SQE.Fd)
+	case sub != nil && sub.fdTable != nil:
+		file, _ = sub.fdTable.Get(req.SQE.Fd)
+	}
+	if file == nil {
+		return linuxerr.EBADF
+	}
+	if _, isRing := FromFile(file); isRing && req.desc.Caps&OpCapAllowRingFD == 0 {
+		if sub != nil {
+			sub.deferDrop(droppedRefs{file: file})
+		} else if inInflight || t == nil {
+			req.DeferFileDrop(file)
+		} else {
+			file.DecRef(ctx)
+		}
+		return linuxerr.EINVAL
+	}
+	if inInflight {
+		r.mu.Lock()
+		req.file = file
+		r.mu.Unlock()
+	} else {
+		req.file = file
+	}
+	return nil
 }
 
 // captureDeferredIdentity snapshots submitter credentials, memory manager,
@@ -548,7 +580,8 @@ func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, sub 
 	req.isRegular = isRegular
 	needMM := req.desc.Caps&OpCapNeedDataIO != 0
 	needFS := req.desc.Caps&OpCapNeedPath != 0
-	needFD := site == siteWorker || req.desc.Caps&OpCapNeedFDTable != 0
+	needFD := site == siteWorker || req.desc.Caps&OpCapNeedFDTable != 0 ||
+		(req.desc.Caps&OpCapNeedFile != 0 && req.SQE.Flags&linux.IOSQE_FIXED_FILE == 0)
 
 	if sub != nil {
 		return r.captureSQPollIdentity(sub, req, needMM, needFD, needFS)
@@ -665,9 +698,18 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			break
 		}
 
-		// Descriptor lookup failure (EBADF / ring-fd EINVAL) recorded at prep.
+		// Descriptor lookup failure (EBADF / ring-fd EINVAL) or deferred
+		// identity capture failure recorded before issue.
 		if cur.issueErr != nil {
 			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: cur.issueErr})
+			if wrote {
+				wroteAny = true
+			}
+			cur = next
+			continue
+		}
+		if err := r.resolveRequestFile(ctx, t, sub, cur, false); err != nil {
+			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: err})
 			if wrote {
 				wroteAny = true
 			}
@@ -1183,15 +1225,20 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		return
 	}
 
-	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
-	site, isRegular := classify(ctx, req.file, req.desc, asyncFlag)
-	req.isRegular = isRegular
-
 	// Determine whether we are executing on the request's owner task goroutine.
 	var ownerTask *kernel.Task
 	if t, ok := ctx.(*kernel.Task); ok && t != nil && t == req.ownerTask {
 		ownerTask = t
 	}
+
+	if err := r.resolveRequestFile(ctx, ownerTask, nil, req, true); err != nil {
+		req.finishFromIssuingCollect(ctx, Result{Err: err}, true, q)
+		return
+	}
+
+	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
+	site, isRegular := classify(ctx, req.file, req.desc, asyncFlag)
+	req.isRegular = isRegular
 
 	// Task-bound opcodes must run on their owner task goroutine.
 	if req.desc.NeedsTask && ownerTask == nil {

@@ -193,6 +193,7 @@ func (id *capturedIdentity) StateFields() []string {
 		"futexMgr",
 		"memCgID",
 		"tgid",
+		"umask",
 		"hasMM",
 		"hasFD",
 		"hasFS",
@@ -217,10 +218,11 @@ func (id *capturedIdentity) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(9, &id.futexMgr)
 	stateSinkObject.SaveUint32(10, &id.memCgID)
 	stateSinkObject.SaveInt32(11, &id.tgid)
-	stateSinkObject.SaveBool(12, &id.hasMM)
-	stateSinkObject.SaveBool(13, &id.hasFD)
-	stateSinkObject.SaveBool(14, &id.hasFS)
-	stateSinkObject.SaveBool(15, &id.hasMntNS)
+	stateSinkObject.SaveUint32(12, &id.umask)
+	stateSinkObject.SaveBool(13, &id.hasMM)
+	stateSinkObject.SaveBool(14, &id.hasFD)
+	stateSinkObject.SaveBool(15, &id.hasFS)
+	stateSinkObject.SaveBool(16, &id.hasMntNS)
 }
 
 func (id *capturedIdentity) afterLoad(context.Context) {}
@@ -239,10 +241,11 @@ func (id *capturedIdentity) StateLoad(ctx context.Context, stateSourceObject sta
 	stateSourceObject.Load(9, &id.futexMgr)
 	stateSourceObject.LoadUint32(10, &id.memCgID)
 	stateSourceObject.LoadInt32(11, &id.tgid)
-	stateSourceObject.LoadBool(12, &id.hasMM)
-	stateSourceObject.LoadBool(13, &id.hasFD)
-	stateSourceObject.LoadBool(14, &id.hasFS)
-	stateSourceObject.LoadBool(15, &id.hasMntNS)
+	stateSourceObject.LoadUint32(12, &id.umask)
+	stateSourceObject.LoadBool(13, &id.hasMM)
+	stateSourceObject.LoadBool(14, &id.hasFD)
+	stateSourceObject.LoadBool(15, &id.hasFS)
+	stateSourceObject.LoadBool(16, &id.hasMntNS)
 }
 
 func (m *regionMappable) StateTypeName() string {

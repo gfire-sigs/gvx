@@ -50,6 +50,7 @@ type capturedIdentity struct {
 	futexMgr *futex.Manager
 	memCgID  uint32
 	tgid     int32
+	umask    uint32
 
 	hasMM    bool
 	hasFD    bool
@@ -144,6 +145,7 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 		if fsCtx := t.FSContext(); fsCtx != nil {
 			id.root = fsCtx.RootDirectory()
 			id.wd = fsCtx.WorkingDirectory()
+			id.umask = uint32(fsCtx.Umask())
 			id.hasFS = true
 		}
 		if mntns := vfs.MountNamespaceFromContext(t); mntns != nil {
@@ -403,4 +405,12 @@ func copyIovecsFromTask(t *kernel.Task, addr hostarch.Addr, iovcnt int) ([]hosta
 		return nil, nil
 	}
 	return t.CopyInIovecsAsSlice(addr, iovcnt)
+}
+
+// Umask returns the submitter's captured file mode creation mask.
+func (req *Request) Umask() uint {
+	if req == nil || !req.id.hasFS {
+		return 0
+	}
+	return uint(req.id.umask)
 }

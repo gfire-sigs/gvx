@@ -977,6 +977,7 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 		if sp.creatorFSContext != nil && sp.creatorFSContext.TryIncRef() {
 			id.root = sp.creatorFSContext.RootDirectory()
 			id.wd = sp.creatorFSContext.WorkingDirectory()
+			id.umask = uint32(sp.creatorFSContext.Umask())
 			id.hasFS = true
 			// Drop the temporary FSContext reference through deferredDrops so
 			// busyWG is never held across an external DecRef.

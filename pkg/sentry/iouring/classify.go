@@ -94,6 +94,9 @@ func classifyTarget(mode uint16, fsName string, desc OpDesc, asyncFlag bool) exe
 	case ClassWait:
 		return siteWait
 	case ClassWorker:
+		if desc.Caps&OpCapNeedPath != 0 {
+			return siteWorker
+		}
 		if desc.PollMask != 0 && !isBlockingFileType(mode) {
 			return sitePoll
 		}
