@@ -45,6 +45,10 @@ func TestXplatSyscallTableBindings(t *testing.T) {
 		{"arm64 io_uring_enter", ARM64, ioUringEnterNo, "io_uring_enter", ioUringEnterXplat, kernel.SupportPartial, false},
 		{"amd64 io_uring_register", AMD64, ioUringRegisterNo, "io_uring_register", ioUringRegisterXplat, kernel.SupportPartial, false},
 		{"arm64 io_uring_register", ARM64, ioUringRegisterNo, "io_uring_register", ioUringRegisterXplat, kernel.SupportPartial, false},
+		{"amd64 sendmsg", AMD64, 46, "sendmsg", SendMsg, kernel.SupportFull, false},
+		{"arm64 sendmsg", ARM64, 211, "sendmsg", SendMsg, kernel.SupportFull, false},
+		{"amd64 sendmmsg", AMD64, 307, "sendmmsg", SendMMsg, kernel.SupportFull, false},
+		{"arm64 sendmmsg", ARM64, 269, "sendmmsg", SendMMsg, kernel.SupportFull, false},
 	}
 
 	for _, tc := range cases {

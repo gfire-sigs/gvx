@@ -259,72 +259,171 @@ func TestIOUringCloseFixedFileReturnsEBADF(t *testing.T) {
 
 // TestIOUringSCMRightsRejectsRingFD verifies Linux 6.12
 // net/core/scm.c:scm_fp_copy refuses io_uring file descriptors in SCM_RIGHTS
-// with -EINVAL.
+// with -EINVAL at the single resolution point (control.NewSCMRights) across
+// sendmsg, sendmmsg, and IORING_OP_SENDMSG, while allowing normal descriptors
+// and keeping two concurrent sandboxes independent.
 func TestIOUringSCMRightsRejectsRingFD(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-scm-rights")
-	h.run(t, func(task *kernel.Task) error {
-		ring, err := newTaskRingHelper(task, h.scratch, 8, 0)
-		if err != nil {
-			return err
-		}
-		svAddr := h.scratch + 2048
-		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
-			{Value: linux.AF_UNIX},
-			{Value: uintptr(linux.SOCK_DGRAM)},
-			{Value: 0},
-			{Value: uintptr(svAddr)},
-		}); err != nil {
-			return fmt.Errorf("socketpair: %w", err)
-		}
-		sv, err := getInt32Slice(task, svAddr, 2)
-		if err != nil {
-			return err
-		}
+	runOneSandbox := func(name string) error {
+		h := bootIOUringTestTask(t, name)
+		var testErr error
+		h.run(t, func(task *kernel.Task) error {
+			ring, err := newTaskRingHelper(task, h.scratch, 8, 0)
+			if err != nil {
+				testErr = err
+				return err
+			}
+			svAddr := h.scratch + 2048
+			if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+				{Value: linux.AF_UNIX},
+				{Value: uintptr(linux.SOCK_DGRAM)},
+				{Value: 0},
+				{Value: uintptr(svAddr)},
+			}); err != nil {
+				testErr = fmt.Errorf("socketpair: %w", err)
+				return testErr
+			}
+			sv, err := getInt32Slice(task, svAddr, 2)
+			if err != nil {
+				testErr = err
+				return err
+			}
 
-		// Build a 1-byte iovec + SCM_RIGHTS cmsg containing ring.ringFD.
-		dataAddr := h.scratch + 2100
-		if _, err := task.CopyOutBytes(dataAddr, []byte("x")); err != nil {
-			return err
-		}
-		iovAddr := h.scratch + 2112
-		var iovBuf [16]byte
-		hostarch.ByteOrder.PutUint64(iovBuf[0:8], uint64(dataAddr))
-		hostarch.ByteOrder.PutUint64(iovBuf[8:16], 1)
-		if _, err := task.CopyOutBytes(iovAddr, iovBuf[:]); err != nil {
-			return err
-		}
+			rPipe, wPipe, err := makeFileOpsPipeFDs(task, h.scratch+2064, 0)
+			if err != nil {
+				testErr = fmt.Errorf("pipe: %w", err)
+				return testErr
+			}
+			_ = wPipe
 
-		cmsgAddr := h.scratch + 2144
-		// cmsghdr (16 bytes on 64-bit) + 1 int32 FD = 20 bytes (aligned 24).
-		var cmsgBuf [24]byte
-		hostarch.ByteOrder.PutUint64(cmsgBuf[0:8], 20) // cmsg_len
-		hostarch.ByteOrder.PutUint32(cmsgBuf[8:12], linux.SOL_SOCKET)
-		hostarch.ByteOrder.PutUint32(cmsgBuf[12:16], linux.SCM_RIGHTS)
-		hostarch.ByteOrder.PutUint32(cmsgBuf[16:20], uint32(ring.ringFD))
-		if _, err := task.CopyOutBytes(cmsgAddr, cmsgBuf[:]); err != nil {
-			return err
-		}
+			dataAddr := h.scratch + 2100
+			if _, err := task.CopyOutBytes(dataAddr, []byte("x")); err != nil {
+				testErr = err
+				return err
+			}
+			iovAddr := h.scratch + 2112
+			var iovBuf [16]byte
+			hostarch.ByteOrder.PutUint64(iovBuf[0:8], uint64(dataAddr))
+			hostarch.ByteOrder.PutUint64(iovBuf[8:16], 1)
+			if _, err := task.CopyOutBytes(iovAddr, iovBuf[:]); err != nil {
+				testErr = err
+				return err
+			}
 
-		msgAddr := h.scratch + 2200
-		var msg MessageHeader64
-		msg.Iov = uint64(iovAddr)
-		msg.IovLen = 1
-		msg.Control = uint64(cmsgAddr)
-		msg.ControlLen = 20
-		if _, err := msg.CopyOut(task, msgAddr); err != nil {
-			return err
-		}
+			cmsgAddr := h.scratch + 2144
+			msgAddr := h.scratch + 2200
+			mmsgAddr := h.scratch + 2300
+			writeMsgWithFD := func(fd int32) error {
+				var cmsgBuf [24]byte
+				hostarch.ByteOrder.PutUint64(cmsgBuf[0:8], 20)
+				hostarch.ByteOrder.PutUint32(cmsgBuf[8:12], linux.SOL_SOCKET)
+				hostarch.ByteOrder.PutUint32(cmsgBuf[12:16], linux.SCM_RIGHTS)
+				hostarch.ByteOrder.PutUint32(cmsgBuf[16:20], uint32(fd))
+				if _, err := task.CopyOutBytes(cmsgAddr, cmsgBuf[:]); err != nil {
+					return err
+				}
+				var msg MessageHeader64
+				msg.Iov = uint64(iovAddr)
+				msg.IovLen = 1
+				msg.Control = uint64(cmsgAddr)
+				msg.ControlLen = 20
+				if _, err := msg.CopyOut(task, msgAddr); err != nil {
+					return err
+				}
+				var mmsg multipleMessageHeader64
+				mmsg.msgHdr = msg
+				if _, err := mmsg.CopyOut(task, mmsgAddr); err != nil {
+					return err
+				}
+				return nil
+			}
 
-		_, _, sendErr := sendMsgXplat(task, 0, arch.SyscallArguments{
-			{Value: uintptr(sv[0])},
-			{Value: uintptr(msgAddr)},
-			{Value: 0},
+			// 1. Plain sendmsg with ring FD returns EINVAL.
+			if err := writeMsgWithFD(ring.ringFD); err != nil {
+				testErr = err
+				return err
+			}
+			_, _, sendErr := SendMsg(task, 0, arch.SyscallArguments{
+				{Value: uintptr(sv[0])},
+				{Value: uintptr(msgAddr)},
+				{Value: 0},
+			})
+			if !linuxerr.Equals(linuxerr.EINVAL, sendErr) {
+				testErr = fmt.Errorf("SendMsg(SCM_RIGHTS, ringFD) err = %v, want EINVAL", sendErr)
+				return testErr
+			}
+
+			// 2. Plain sendmmsg with ring FD returns EINVAL.
+			_, _, msendErr := SendMMsg(task, 0, arch.SyscallArguments{
+				{Value: uintptr(sv[0])},
+				{Value: uintptr(mmsgAddr)},
+				{Value: 1},
+				{Value: 0},
+			})
+			if !linuxerr.Equals(linuxerr.EINVAL, msendErr) {
+				testErr = fmt.Errorf("SendMMsg(SCM_RIGHTS, ringFD) err = %v, want EINVAL", msendErr)
+				return testErr
+			}
+
+			// 3. IORING_OP_SENDMSG with ring FD returns -EINVAL.
+			cqe, err := ring.submitAndWait(rawIOUringSQE{
+				opcode:   linux.IORING_OP_SENDMSG,
+				fd:       sv[0],
+				addr:     uint64(msgAddr),
+				userData: 801,
+			})
+			if err != nil {
+				testErr = err
+				return err
+			}
+			if cqe.Res != -int32(linuxerr.EINVAL.Errno()) {
+				testErr = fmt.Errorf("IORING_OP_SENDMSG(ringFD) Res = %d, want -EINVAL", cqe.Res)
+				return testErr
+			}
+
+			// 4. Normal pipe FD succeeds over both plain sendmsg and IORING_OP_SENDMSG.
+			if err := writeMsgWithFD(rPipe); err != nil {
+				testErr = err
+				return err
+			}
+			if n, _, err := SendMsg(task, 0, arch.SyscallArguments{
+				{Value: uintptr(sv[0])},
+				{Value: uintptr(msgAddr)},
+				{Value: 0},
+			}); err != nil || n != 1 {
+				testErr = fmt.Errorf("SendMsg(SCM_RIGHTS, pipeFD) = (%d, %v), want (1, nil)", n, err)
+				return testErr
+			}
+			cqe, err = ring.submitAndWait(rawIOUringSQE{
+				opcode:   linux.IORING_OP_SENDMSG,
+				fd:       sv[0],
+				addr:     uint64(msgAddr),
+				userData: 802,
+			})
+			if err != nil {
+				testErr = err
+				return err
+			}
+			if cqe.Res != 1 {
+				testErr = fmt.Errorf("IORING_OP_SENDMSG(pipeFD) Res = %d, want 1", cqe.Res)
+				return testErr
+			}
+			return nil
 		})
-		if !linuxerr.Equals(linuxerr.EINVAL, sendErr) {
-			return fmt.Errorf("sendmsg(SCM_RIGHTS, ringFD) err = %v, want EINVAL", sendErr)
+		return testErr
+	}
+
+	// Run two independent sandboxes concurrently in the same host process.
+	errs := make(chan error, 2)
+	for _, name := range []string{"iouring-scm-rights-a", "iouring-scm-rights-b"} {
+		go func(sb string) {
+			errs <- runOneSandbox(sb)
+		}(name)
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
 		}
-		return nil
-	})
+	}
 }
 
 // TestIOUringSubmitFullBatchWithPendingNonFatalSignal verifies Linux v6.12

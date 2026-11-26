@@ -20,19 +20,15 @@ import (
 )
 
 const (
-	amd64SendMsg         = 46
 	amd64Sysinfo         = 99
 	amd64Syslog          = 103
 	amd64InotifyAddWatch = 254
 	amd64Fallocate       = 285
-	amd64SendMMsg        = 307
 
 	arm64InotifyAddWatch = 27
 	arm64Fallocate       = 47
 	arm64Syslog          = 116
 	arm64Sysinfo         = 179
-	arm64SendMsg         = 211
-	arm64SendMMsg        = 269
 
 	ioUringSetupNo    = 425
 	ioUringEnterNo    = 426
@@ -57,8 +53,6 @@ func init() {
 	replaceSyscallFn(amd64Sysinfo, arm64Sysinfo, sysinfoXplat)
 	replaceSyscallFn(amd64InotifyAddWatch, arm64InotifyAddWatch, inotifyAddWatchXplat)
 	replaceSyscallFn(amd64Fallocate, arm64Fallocate, fallocateXplat)
-	replaceSyscallFn(amd64SendMsg, arm64SendMsg, sendMsgXplat)
-	replaceSyscallFn(amd64SendMMsg, arm64SendMMsg, sendMMsgXplat)
 	AMD64.Table[ioUringSetupNo] = syscalls.PartiallySupported("io_uring_setup", ioUringSetupXplat, "See docs/components/io-uring.md.", nil)
 	ARM64.Table[ioUringSetupNo] = AMD64.Table[ioUringSetupNo]
 	AMD64.Table[ioUringEnterNo] = syscalls.PartiallySupported("io_uring_enter", ioUringEnterXplat, "See docs/components/io-uring.md.", nil)

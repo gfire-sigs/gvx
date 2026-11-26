@@ -357,6 +357,9 @@ func testNetSendMsgRecvMsgSCMRights() error {
 	if cqes[0].Res != -int32(unix.EINVAL) {
 		return fmt.Errorf("SENDMSG(SCM_RIGHTS, ringFD) res = %d, want -EINVAL", cqes[0].Res)
 	}
+	if err := unix.Sendmsg(sv[0], badData, badCmsg, nil, 0); err != unix.EINVAL {
+		return fmt.Errorf("sendmsg(SCM_RIGHTS, ringFD) err = %v, want EINVAL", err)
+	}
 
 	// Passing a normal pipe fd over SCM_RIGHTS succeeds and transfers the open file.
 	var pfd [2]int

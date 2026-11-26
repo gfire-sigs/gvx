@@ -421,3 +421,8 @@ seam pkg/sentry/kernel/shm/shm_state_autogen.go
 # ioctls to pkg/sentry/fsimpl/devpts/vmin_xplat.go.
 seam pkg/sentry/fsimpl/devpts/master.go
 seam pkg/sentry/fsimpl/devpts/replica.go
+
+# Content seam: NewSCMRights consults registered SCM_RIGHTS file filters at the single
+# descriptor resolution point (pkg/sentry/socket/control/scm_rights_filter_xplat.go),
+# refusing io_uring descriptors with EINVAL without a second user-memory fetch.
+seam pkg/sentry/socket/control/control.go

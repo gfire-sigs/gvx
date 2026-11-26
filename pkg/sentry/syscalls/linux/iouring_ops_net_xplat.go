@@ -1115,9 +1115,6 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 
 	var controlMessages socket.ControlMessages
 	if len(args.ControlData) > 0 && !args.ControlSent {
-		if err := CheckSCMRightsNoRingFD(ic.Task, args.ControlData); err != nil {
-			return iouring.Result{Err: err}
-		}
 		controlMessages, err = control.Parse(ic.Task, s, args.ControlData, ic.Task.Arch().Width())
 		if err != nil {
 			return iouring.Result{Err: err}
