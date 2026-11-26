@@ -1176,7 +1176,7 @@ func testBatchIssueErrorAndErrnos() error {
 	}
 	r.setCQHead(4)
 
-	// 3. RLIMIT_FSIZE posts -EFBIG and delivers SIGXFSZ.
+	// 3. Inline RWF_NOWAIT write exceeding RLIMIT_FSIZE posts -EFBIG and delivers SIGXFSZ.
 	fsizeFile, err := os.CreateTemp("", "iouring-fsize-*")
 	if err != nil {
 		return err
@@ -1204,6 +1204,7 @@ func testBatchIssueErrorAndErrnos() error {
 		Off:      16,
 		Addr:     uint64(uintptr(unsafe.Pointer(&payload[0]))),
 		Len:      uint32(len(payload)),
+		OpFlags:  rwfNowait,
 		UserData: 144,
 	})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {

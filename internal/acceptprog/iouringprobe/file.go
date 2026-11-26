@@ -175,7 +175,7 @@ func testFileFallocate() error {
 		return fmt.Errorf("fallocate(unused opFlags) = %d, want -EINVAL", cqe.Res)
 	}
 
-	// Verify RLIMIT_FSIZE returns -EFBIG and delivers SIGXFSZ.
+	// Verify off-task RLIMIT_FSIZE returns -EFBIG without delivering SIGXFSZ.
 	var origLim unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_FSIZE, &origLim); err != nil {
 		return fmt.Errorf("getrlimit: %w", err)
@@ -205,9 +205,9 @@ func testFileFallocate() error {
 		return fmt.Errorf("fallocate(>RLIMIT_FSIZE) = %d, want -EFBIG", cqe.Res)
 	}
 	select {
-	case <-sigCh:
-	case <-time.After(2 * time.Second):
-		return fmt.Errorf("SIGXFSZ not delivered on FALLOCATE EFBIG")
+	case sig := <-sigCh:
+		return fmt.Errorf("unexpected %v delivered on off-task FALLOCATE EFBIG", sig)
+	default:
 	}
 	return nil
 }
@@ -296,7 +296,7 @@ func testFileFtruncate() error {
 		return fmt.Errorf("ftruncate(unused len) = %d, want -EINVAL", cqe.Res)
 	}
 
-	// Verify RLIMIT_FSIZE returns -EFBIG and delivers SIGXFSZ.
+	// Verify off-task RLIMIT_FSIZE returns -EFBIG without delivering SIGXFSZ.
 	var origLim unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_FSIZE, &origLim); err != nil {
 		return err
@@ -325,9 +325,9 @@ func testFileFtruncate() error {
 		return fmt.Errorf("ftruncate(>RLIMIT_FSIZE) = %d, want -EFBIG", cqe.Res)
 	}
 	select {
-	case <-sigCh:
-	case <-time.After(2 * time.Second):
-		return fmt.Errorf("SIGXFSZ not delivered on FTRUNCATE EFBIG")
+	case sig := <-sigCh:
+		return fmt.Errorf("unexpected %v delivered on off-task FTRUNCATE EFBIG", sig)
+	default:
 	}
 	return nil
 }

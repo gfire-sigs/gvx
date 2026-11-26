@@ -763,21 +763,34 @@ func testIntExitPollSpliceFixed() error {
 		return err
 	}
 
-	if errno := waitCQETimeout(r, 3, 5*time.Second); errno != 0 {
-		return fmt.Errorf("wait 3 ECANCELED after exit: %v", errno)
+	// Thread exit cancels task-bound SPLICE (5002) and READ (5003) with -ECANCELED,
+	// while non-ring POLL_ADD (5001) survives and fires when pipe data arrives.
+	if errno := waitCQETimeout(r, 2, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait 2 ECANCELED after exit: %v", errno)
 	}
 	head := r.cqHead()
 	seen := map[uint64]int32{}
-	for i := uint32(0); i < 3; i++ {
+	for i := uint32(0); i < 2; i++ {
 		c := r.readCQE(head + i)
 		seen[c.UserData] = c.Res
 	}
-	r.setCQHead(head + 3)
+	r.setCQHead(head + 2)
 	wantCancel := -int32(unix.ECANCELED)
-	for _, id := range []uint64{5001, 5002, 5003} {
+	for _, id := range []uint64{5002, 5003} {
 		if seen[id] != wantCancel {
 			return fmt.Errorf("exit CQE %d = %d, want -ECANCELED (%+v)", id, seen[id], seen)
 		}
+	}
+	if _, err := unix.Write(w1, []byte("x")); err != nil {
+		return fmt.Errorf("write pipe to wake surviving poll: %v", err)
+	}
+	if errno := waitCQETimeout(r, 1, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait surviving POLL_ADD after exit: %v", errno)
+	}
+	c := r.readCQE(head + 2)
+	r.setCQHead(head + 3)
+	if c.UserData != 5001 || c.Res&pollIn == 0 {
+		return fmt.Errorf("surviving poll CQE = %+v, want UserData=5001 POLLIN", c)
 	}
 	return nil
 }

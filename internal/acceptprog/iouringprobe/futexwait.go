@@ -422,8 +422,8 @@ func testFutexCancelAndExit() error {
 			}
 			sawTgt = true
 		case 202:
-			if c.Res != 0 {
-				return fmt.Errorf("cancel cqe = %+v, want Res=0", c)
+			if c.Res != 1 {
+				return fmt.Errorf("cancel cqe = %+v, want Res=1", c)
 			}
 			sawCancel = true
 		}
@@ -842,8 +842,8 @@ func testWaitidCancel() error {
 			}
 			sawTgt = true
 		case 702:
-			if c.Res != 0 {
-				return fmt.Errorf("cancel cqe = %+v, want Res=0", c)
+			if c.Res != 1 {
+				return fmt.Errorf("cancel cqe = %+v, want Res=1", c)
 			}
 			sawCancel = true
 		}

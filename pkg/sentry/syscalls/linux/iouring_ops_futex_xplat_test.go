@@ -501,8 +501,8 @@ func TestIOUringFutexCancelTimeoutExitAndClose(t *testing.T) {
 				}
 				sawTarget = true
 			case 302:
-				if c.Res != 0 {
-					return fmt.Errorf("cancel op cqe = %+v, want Res=0", c)
+				if c.Res != 1 {
+					return fmt.Errorf("cancel op cqe = %+v, want Res=1", c)
 				}
 				sawCancel = true
 			default:
@@ -567,8 +567,8 @@ func TestIOUringFutexCancelTimeoutExitAndClose(t *testing.T) {
 				}
 				sawTimedOut = true
 			case 402:
-				if c.Res != -int32(linuxerr.ETIME.Errno()) {
-					return fmt.Errorf("LINK_TIMEOUT cqe = %+v, want -ETIME", c)
+				if c.Res != 1 {
+					return fmt.Errorf("LINK_TIMEOUT cqe = %+v, want Res=1", c)
 				}
 				sawLT = true
 			default:
