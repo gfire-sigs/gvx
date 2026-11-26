@@ -4595,3 +4595,69 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringFixedFDInstallRejectsPersonality(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-fd-install-creds")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		if err := pipe2(task, h.scratch+0x400, 0); err != nil {
+			return err
+		}
+		var pBuf [8]byte
+		if _, err := task.CopyInBytes(h.scratch+0x400, pBuf[:]); err != nil {
+			return err
+		}
+		rFD := int32(hostarch.ByteOrder.Uint32(pBuf[0:4]))
+		wFD := int32(hostarch.ByteOrder.Uint32(pBuf[4:8]))
+		defer task.FDTable().Remove(task, rFD)
+		defer task.FDTable().Remove(task, wFD)
+
+		fdArrAddr := h.scratch + 0x420
+		if err := putUserU32(task, fdArrAddr, uint32(rFD)); err != nil {
+			return err
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_FILES}, {Value: uintptr(fdArrAddr)}, {Value: 1},
+		}); err != nil {
+			return fmt.Errorf("REGISTER_FILES: %w", err)
+		}
+		credID, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_PERSONALITY}, {Value: 0}, {Value: 0},
+		})
+		if err != nil || credID == 0 {
+			return fmt.Errorf("REGISTER_PERSONALITY = (%d, %v)", credID, err)
+		}
+
+		var rawSQE [64]byte
+		sqe := linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_FIXED_FD_INSTALL,
+			Flags:    linux.IOSQE_FIXED_FILE,
+			Fd:       0,
+			UserData: 7901,
+		}
+		sqe.MarshalBytes(rawSQE[:])
+		hostarch.ByteOrder.PutUint16(rawSQE[42:44], uint16(credID))
+		if _, err := task.CopyOutBytes(sqesAddr, rawSQE[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("enter FIXED_FD_INSTALL with personality: %w", err)
+		}
+		cqe, err := getUserCQE(task, ringsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != 7901 || cqe.Res != -int32(linuxerr.EPERM.Errno()) {
+			return fmt.Errorf("cqe = %+v, want UserData=7901 Res=-EPERM", cqe)
+		}
+		return nil
+	})
+}

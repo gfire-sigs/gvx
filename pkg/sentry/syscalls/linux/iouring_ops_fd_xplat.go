@@ -212,6 +212,11 @@ func prepIOUringFixedFDInstall(_ iouring.PrepContext, sqe *linux.IOUringSqe, req
 	if flags&^uint32(linux.IORING_FIXED_FD_NO_CLOEXEC) != 0 {
 		return linuxerr.EINVAL
 	}
+	// Linux v6.12 io_uring/openclose.c:280-282 rejects registered
+	// personalities when installing a fixed file descriptor.
+	if sqe.Personality() != 0 {
+		return linuxerr.EPERM
+	}
 	req.SetArgs(&fixedFDInstallArgs{
 		NoCloexec: flags&linux.IORING_FIXED_FD_NO_CLOEXEC != 0,
 	})
