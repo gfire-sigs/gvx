@@ -184,11 +184,35 @@ type Registry struct {
 
 	sqPollActive        atomicbitops.Int32  `state:"nosave"`
 	sqPollBacklogParked atomicbitops.Int32  `state:"nosave"`
-	quiescing           atomicbitops.Uint32 `state:"nosave"`
 	restoredPending     atomicbitops.Uint32 `state:"nosave"`
 	restoredPrepared    atomicbitops.Uint32 `state:"nosave"`
 	workerBlockWaiters  atomicbitops.Int32  `state:"nosave"`
-	asyncWG             sync.WaitGroup      `state:"nosave"`
+
+	// cbState packs the quiescing flag in bit 63 (cbQuiescingBit) and the
+	// count of in-flight foreign pollCallback.NotifyEvent calls in bits 0..62.
+	// enterForeignCallback acquires no locks and returns false once bit 63 is
+	// set; beginQuiesceCallbacks sets bit 63 and waits on cbIdleCh until the
+	// count reaches 0, joining every callback that passed before quiesce began.
+	cbState atomicbitops.Uint64 `state:"nosave"`
+	cbMu    sync.Mutex          `state:"nosave"`
+	// +checklocks:cbMu
+	cbIdleCh chan struct{} `state:"nosave"`
+
+	// timerCbMu tracks in-flight ktime.Listener.NotifyTimer callbacks so
+	// QuiesceForSave joins every timer expiry that fired before tm.Pause().
+	timerCbMu sync.Mutex `state:"nosave"`
+	// +checklocks:timerCbMu
+	timerCbActive int `state:"nosave"`
+	// +checklocks:timerCbMu
+	timerCbIdleCh chan struct{} `state:"nosave"`
+
+	// asyncMu tracks short-lived off-task helper goroutines spawned via
+	// spawnAsync without sync.WaitGroup Add-vs-Wait reuse races.
+	asyncMu sync.Mutex `state:"nosave"`
+	// +checklocks:asyncMu
+	asyncActive int `state:"nosave"`
+	// +checklocks:asyncMu
+	asyncIdleCh chan struct{} `state:"nosave"`
 
 	workers *workerPool `state:"nosave"`
 
@@ -200,6 +224,8 @@ type Registry struct {
 	// +checklocks:futexMu
 	futexWatchers map[*futexWatchState]struct{} `state:"nosave"`
 }
+
+const cbQuiescingBit uint64 = 1 << 63
 
 func (reg *Registry) afterLoad(_ context.Context) {
 	reg.mu.Lock()
@@ -213,24 +239,237 @@ func (reg *Registry) afterLoad(_ context.Context) {
 	reg.mu.Unlock()
 	reg.workers = newWorkerPool(maxW)
 	reg.workers.closeGate()
-	reg.quiescing.Store(1)
+	reg.cbState.Store(cbQuiescingBit)
 	reg.restoredPending.Store(1)
 }
 
 func (reg *Registry) isQuiescing() bool {
-	return reg != nil && reg.quiescing.Load() != 0
+	return reg != nil && reg.cbState.Load()&cbQuiescingBit != 0
 }
 
+// enterForeignCallback attempts to enter a foreign pollCallback.NotifyEvent
+// callback without blocking. Returns false once checkpoint quiesce begins.
+func (reg *Registry) enterForeignCallback() bool {
+	if reg == nil {
+		return true
+	}
+	for {
+		cur := reg.cbState.Load()
+		if cur&cbQuiescingBit != 0 {
+			return false
+		}
+		if reg.cbState.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+// exitForeignCallback pairs with a true return from enterForeignCallback.
+//
+// +checklocksexclude:reg.cbMu
+func (reg *Registry) exitForeignCallback() {
+	if reg == nil {
+		return
+	}
+	if reg.cbState.Add(^uint64(0)) == cbQuiescingBit {
+		reg.cbMu.Lock()
+		if reg.cbIdleCh != nil {
+			close(reg.cbIdleCh)
+			reg.cbIdleCh = nil
+		}
+		reg.cbMu.Unlock()
+	}
+}
+
+// beginQuiesceCallbacks sets cbQuiescingBit so future NotifyEvent calls return
+// immediately without touching Request/Ring/taskCtx state, and waits for every
+// mid-flight NotifyEvent that entered earlier to exit.
+//
+// +checklocksexclude:reg.cbMu
+func (reg *Registry) beginQuiesceCallbacks() {
+	if reg == nil {
+		return
+	}
+	for {
+		cur := reg.cbState.Load()
+		if cur&cbQuiescingBit != 0 {
+			break
+		}
+		if reg.cbState.CompareAndSwap(cur, cur|cbQuiescingBit) {
+			break
+		}
+	}
+	for {
+		if reg.cbState.Load() == cbQuiescingBit {
+			return
+		}
+		reg.cbMu.Lock()
+		if reg.cbState.Load() == cbQuiescingBit {
+			reg.cbMu.Unlock()
+			return
+		}
+		ch := reg.cbIdleCh
+		if ch == nil {
+			ch = make(chan struct{})
+			reg.cbIdleCh = ch
+		}
+		reg.cbMu.Unlock()
+		<-ch
+	}
+}
+
+// endQuiesceCallbacks clears cbQuiescingBit so foreign callbacks resume.
+func (reg *Registry) endQuiesceCallbacks() {
+	if reg == nil {
+		return
+	}
+	for {
+		cur := reg.cbState.Load()
+		if cur&cbQuiescingBit == 0 {
+			return
+		}
+		if reg.cbState.CompareAndSwap(cur, cur&^cbQuiescingBit) {
+			return
+		}
+	}
+}
+
+// enterTimerCallback records an active ktime.Listener.NotifyTimer invocation.
+//
+// +checklocksexclude:reg.timerCbMu
+func (reg *Registry) enterTimerCallback() {
+	if reg == nil {
+		return
+	}
+	reg.timerCbMu.Lock()
+	reg.timerCbActive++
+	reg.timerCbMu.Unlock()
+}
+
+// exitTimerCallback pairs with enterTimerCallback.
+//
+// +checklocksexclude:reg.timerCbMu
+func (reg *Registry) exitTimerCallback() {
+	if reg == nil {
+		return
+	}
+	reg.timerCbMu.Lock()
+	reg.timerCbActive--
+	if reg.timerCbActive == 0 && reg.timerCbIdleCh != nil {
+		close(reg.timerCbIdleCh)
+		reg.timerCbIdleCh = nil
+	}
+	reg.timerCbMu.Unlock()
+}
+
+// waitTimerCallbacksIdle blocks until all in-flight NotifyTimer calls return.
+//
+// +checklocksexclude:reg.timerCbMu
+func (reg *Registry) waitTimerCallbacksIdle() {
+	if reg == nil {
+		return
+	}
+	for {
+		reg.timerCbMu.Lock()
+		if reg.timerCbActive == 0 {
+			reg.timerCbMu.Unlock()
+			return
+		}
+		ch := reg.timerCbIdleCh
+		if ch == nil {
+			ch = make(chan struct{})
+			reg.timerCbIdleCh = ch
+		}
+		reg.timerCbMu.Unlock()
+		<-ch
+	}
+}
+
+// spawnAsync counts the helper goroutine on the spawning side before launch.
+//
+// +checklocksexclude:reg.asyncMu
 func (reg *Registry) spawnAsync(fn func()) {
 	if reg == nil {
 		go fn()
 		return
 	}
-	reg.asyncWG.Add(1)
+	reg.asyncMu.Lock()
+	reg.asyncActive++
+	reg.asyncMu.Unlock()
 	go func() {
-		defer reg.asyncWG.Done()
+		defer func() {
+			reg.asyncMu.Lock()
+			reg.asyncActive--
+			if reg.asyncActive == 0 && reg.asyncIdleCh != nil {
+				close(reg.asyncIdleCh)
+				reg.asyncIdleCh = nil
+			}
+			reg.asyncMu.Unlock()
+		}()
 		fn()
 	}()
+}
+
+// waitAsyncIdle blocks until every goroutine started by spawnAsync has exited.
+//
+// +checklocksexclude:reg.asyncMu
+func (reg *Registry) waitAsyncIdle() {
+	if reg == nil {
+		return
+	}
+	for {
+		reg.asyncMu.Lock()
+		if reg.asyncActive == 0 {
+			reg.asyncMu.Unlock()
+			return
+		}
+		ch := reg.asyncIdleCh
+		if ch == nil {
+			ch = make(chan struct{})
+			reg.asyncIdleCh = ch
+		}
+		reg.asyncMu.Unlock()
+		<-ch
+	}
+}
+
+// liveEngineGoroutines returns the total count of active engine goroutines and
+// in-flight foreign callbacks tracked by reg. After QuiesceForSave returns nil,
+// this count must be 0.
+func (reg *Registry) liveEngineGoroutines() int {
+	if reg == nil {
+		return 0
+	}
+	n := int(reg.sqPollActive.Load())
+	if reg.workers != nil {
+		n += reg.workers.runningCount()
+	}
+	n += int(reg.cbState.Load() &^ cbQuiescingBit)
+
+	reg.timerCbMu.Lock()
+	n += reg.timerCbActive
+	reg.timerCbMu.Unlock()
+
+	reg.asyncMu.Lock()
+	n += reg.asyncActive
+	reg.asyncMu.Unlock()
+
+	reg.futexMu.Lock()
+	n += len(reg.futexWatchers)
+	reg.futexMu.Unlock()
+
+	reg.mu.Lock()
+	rings := make([]*Ring, 0, len(reg.ringSet))
+	for r := range reg.ringSet {
+		if r != nil {
+			rings = append(rings, r)
+		}
+	}
+	reg.mu.Unlock()
+	for _, r := range rings {
+		n += r.notifyActiveCount()
+	}
+	return n
 }
 
 func newRegistry() *Registry {

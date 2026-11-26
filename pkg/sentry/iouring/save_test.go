@@ -837,7 +837,7 @@ func TestPrepareAndStartAfterRestoreDerivedState(t *testing.T) {
 		r.pendingTaskWork = 0
 		r.mem.andNotSQFlags(linux.IORING_SQ_TASKRUN)
 		r.taskrunMu.Unlock()
-		reg.quiescing.Store(1)
+		reg.cbState.Store(cbQuiescingBit)
 		reg.restoredPending.Store(1)
 		reg.workers.closeGate()
 
@@ -957,5 +957,160 @@ func TestStateSaveRoundTripCoreTypes(t *testing.T) {
 	}
 	if loadedPA != *origPA {
 		t.Fatalf("loaded pollArgs = %+v, want %+v", loadedPA, *origPA)
+	}
+}
+
+// TestQuiesceStressConcurrentTimersPollsFutexesWorkers hammers QuiesceForSave
+// and ResumeAfterSave in a loop against concurrent timer expiries, foreign
+// pollCallback.NotifyEvent wakes, FUTEX_WAKE races, and ClassWorker
+// completions, asserting liveEngineGoroutines() == 0 after every quiesce.
+func TestQuiesceStressConcurrentTimersPollsFutexesWorkers(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-quiesce-stress")
+	params := linux.IOUringParams{
+		Flags: linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG,
+	}
+	rfd, err := New(ctx, 32, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+	attachTestClocks(r)
+	reg := r.registry
+
+	fm := futex.NewManager()
+	target := &fakeFutexTarget{Context: ctx, val: 1}
+	const addr hostarch.Addr = 0x2000
+
+	tc := newTaskCtx(&kernel.Task{}, reg)
+	tc.mu.Lock()
+	tc.refs = 1
+	tc.mu.Unlock()
+
+	for iter := range 32 {
+		// 1. Short timer racing quiesce.
+		treq := &Request{
+			SQE:         linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT, UserData: uint64(10000 + iter)},
+			ring:        r,
+			skipSuccess: true,
+			desc:        OpDesc{Name: "TIMEOUT", Class: ClassWait},
+		}
+		treq.SetArgs(&timeoutArgs{TS: linux.DurationToTimespec(time.Millisecond)})
+		treq.state.Store(reqIssuing)
+		if err := reg.tryReserveInflight(); err != nil {
+			t.Fatalf("iter %d reserve timeout: %v", iter, err)
+		}
+		if !r.registerInflight(treq) {
+			t.Fatalf("iter %d register timeout failed", iter)
+		}
+		treq.armTimeout(ctx)
+
+		// 2. Armed poll request hammered by a foreign NotifyEvent goroutine.
+		preq := &Request{
+			SQE:          linux.IOUringSqe{Opcode: linux.IORING_OP_POLL_ADD, UserData: uint64(20000 + iter)},
+			ring:         r,
+			ownerTaskCtx: tc,
+			desc:         OpDesc{Name: "POLL_ADD", Class: ClassPoll},
+		}
+		preq.waitCB.req = preq
+		preq.state.Store(reqArmed)
+		if !r.registerInflight(preq) {
+			t.Fatalf("iter %d register poll failed", iter)
+		}
+		pollDone := make(chan struct{})
+		go func() {
+			defer close(pollDone)
+			preq.waitCB.NotifyEvent(waiter.ReadableEvents)
+		}()
+
+		// 3. Futex waiter racing FUTEX_WAKE.
+		freq := &Request{
+			SQE:         linux.IOUringSqe{Opcode: linux.IORING_OP_FUTEX_WAIT, UserData: uint64(30000 + iter)},
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Name:  "FUTEX_WAIT",
+				Class: ClassWait,
+				Issue: func(ic *IssueContext, rq *Request) Result {
+					w := futex.NewWaiter()
+					if err := fm.WaitPrepare(w, target, addr, true, 1, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+						return Result{Res: 0}
+					}
+					return rq.ParkFutexWait(ic.Ctx, false, fm, target, []*futex.Waiter{w}, false)
+				},
+			},
+		}
+		freq.state.Store(reqIssuing)
+		if err := reg.tryReserveInflight(); err != nil {
+			t.Fatalf("iter %d reserve futex: %v", iter, err)
+		}
+		if !r.registerInflight(freq) {
+			t.Fatalf("iter %d register futex failed", iter)
+		}
+		w := futex.NewWaiter()
+		if err := fm.WaitPrepare(w, target, addr, true, 1, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+			t.Fatalf("iter %d WaitPrepare: %v", iter, err)
+		}
+		freq.ParkFutexWait(ctx, false, fm, target, []*futex.Waiter{w}, false)
+		wakeDone := make(chan struct{})
+		go func() {
+			defer close(wakeDone)
+			_, _ = fm.Wake(target, addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1)
+		}()
+
+		// 4. Short ClassWorker completion racing quiesce.
+		wreq := &Request{
+			SQE:         linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(40000 + iter)},
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Name:  "WORKER_STRESS",
+				Class: ClassWorker,
+				Caps:  OpCapCheckpointRestartable,
+				Issue: func(ic *IssueContext, _ *Request) Result {
+					time.Sleep(500 * time.Microsecond)
+					return Result{Res: 0}
+				},
+			},
+		}
+		wreq.state.Store(reqIssuing)
+		if err := reg.tryReserveInflight(); err != nil {
+			t.Fatalf("iter %d reserve worker: %v", iter, err)
+		}
+		if !r.registerInflight(wreq) {
+			t.Fatalf("iter %d register worker failed", iter)
+		}
+		wreq.dispatchWorker(ctx)
+
+		// Quiesce concurrently against all four event sources.
+		if err := QuiesceForSave(context.Background(), k, 2*time.Second); err != nil {
+			t.Fatalf("iter %d QuiesceForSave: %v", iter, err)
+		}
+		if live := reg.liveEngineGoroutines(); live != 0 {
+			t.Fatalf("iter %d: liveEngineGoroutines = %d after QuiesceForSave returned nil, want 0", iter, live)
+		}
+		<-pollDone
+		<-wakeDone
+
+		ResumeAfterSave(k)
+
+		// Cancel synthetic inflight requests and drain deferred queue so next
+		// iteration starts cleanly.
+		treq.cancel(ctx)
+		freq.cancel(ctx)
+		r.mu.Lock()
+		if r.removeInflightLocked(preq) {
+			r.inflightWG.Done()
+		}
+		r.mu.Unlock()
+		tc.mu.Lock()
+		for _, rq := range tc.deferred {
+			rq.twQueueKind = twQueueNone
+			rq.twSlot = 0
+			rq.inTaskQueue.Store(0)
+			r.decPendingTaskWork()
+		}
+		tc.deferred = nil
+		tc.mu.Unlock()
 	}
 }

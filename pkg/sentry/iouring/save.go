@@ -72,11 +72,11 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 	}
 	deadline := time.Now().Add(timeout)
 
-	// Suppress new pollCallback.NotifyEvent -> taskCtx.enqueue transitions
-	// before pausing SQPOLL, workers, timers, and futexes. Late wakes from
-	// netstack or fdnotifier before SaveTo pauses them still record req.woken
-	// and are rescanned on resume/restore (M-1, M-2).
-	reg.quiescing.Store(1)
+	// Block new foreign pollCallback.NotifyEvent callbacks and wait until every
+	// mid-flight NotifyEvent that passed before quiesce began has exited. Late
+	// readiness changes while quiesced are caught by the full armed rescan on
+	// resume and restore (M-1, M-2).
+	reg.beginQuiesceCallbacks()
 
 	sctx := k.SupervisorContext()
 	rings := reg.snapshotRings()
@@ -90,11 +90,11 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 		return err
 	}
 
-	// Fixed-point pass: pause all armed ktime.SampledTimers, stop and join
-	// every live ParkFutexWait watcher goroutine (preserving any delivered
-	// wake per M-3 and leaving futex.Manager buckets empty for
-	// state:"zerovalue"), and drain all short-lived off-task helper goroutines
-	// (asyncWG and Ring.notifyWG).
+	// Fixed-point pass: pause all armed ktime.SampledTimers, join any
+	// in-flight NotifyTimer callbacks, stop and join every live ParkFutexWait
+	// watcher goroutine (preserving any delivered wake per M-3 and leaving
+	// futex.Manager buckets empty for state:"zerovalue"), and drain all
+	// short-lived off-task helper goroutines (asyncActive and notifyActive).
 	pausedTimers := make(map[*ktime.SampledTimer]struct{})
 	for range 16 {
 		didWork := false
@@ -124,16 +124,18 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 				pausedTimers[tm] = struct{}{}
 				didWork = true
 			}
-			r.notifyWG.Wait()
+			r.waitTaskWorkNotifyIdle()
 			r.vfsfd.DecRef(sctx)
 		}
+
+		reg.waitTimerCallbacksIdle()
 
 		for _, ws := range reg.snapshotFutexWatchers() {
 			pauseFutexWatcherForSave(sctx, ws)
 			didWork = true
 		}
 
-		reg.asyncWG.Wait()
+		reg.waitAsyncIdle()
 
 		if reg.workers.runningCount() > 0 {
 			if err := waitWorkersQuiesced(ctx, reg, deadline); err != nil {
@@ -142,7 +144,7 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 			}
 			didWork = true
 		}
-		if !didWork {
+		if !didWork && reg.liveEngineGoroutines() == 0 {
 			break
 		}
 	}
@@ -342,7 +344,7 @@ func ResumeAfterSave(k *kernel.Kernel) {
 	}
 	sctx := k.SupervisorContext()
 	reg.workers.clearQueuedTags()
-	reg.quiescing.Store(0)
+	reg.endQuiesceCallbacks()
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
@@ -527,7 +529,7 @@ func StartAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 	sctx := k.SupervisorContext()
 	reg.restoredPending.Store(0)
 	reg.restoredPrepared.Store(0)
-	reg.quiescing.Store(0)
+	reg.endQuiesceCallbacks()
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
@@ -675,7 +677,7 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 	}
 
 	sctx := k.SupervisorContext()
-	reg.quiescing.Store(0)
+	reg.endQuiesceCallbacks()
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
@@ -687,7 +689,7 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 			req.cancel(sctx)
 		}
 		r.inflightWG.Wait()
-		r.notifyWG.Wait()
+		r.waitTaskWorkNotifyIdle()
 		r.vfsfd.DecRef(sctx)
 	}
 
@@ -706,5 +708,6 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 	for _, ws := range reg.snapshotFutexWatchers() {
 		<-ws.finishCh
 	}
-	reg.asyncWG.Wait()
+	reg.waitTimerCallbacksIdle()
+	reg.waitAsyncIdle()
 }

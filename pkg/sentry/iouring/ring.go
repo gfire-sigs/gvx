@@ -83,8 +83,10 @@ type Ring struct {
 	deferNotifyEventFD bool `state:"nosave"`
 	// +checklocks:taskrunMu
 	notifyClosed bool `state:"nosave"`
-
-	notifyWG sync.WaitGroup `state:"nosave"`
+	// +checklocks:taskrunMu
+	notifyActive int `state:"nosave"`
+	// +checklocks:taskrunMu
+	notifyIdleCh chan struct{} `state:"nosave"`
 
 	submitMu sync.Mutex `state:"nosave"`
 	// +checklocks:submitMu
@@ -508,7 +510,7 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.taskrunMu.Lock()
 	r.notifyClosed = true
 	r.taskrunMu.Unlock()
-	r.notifyWG.Wait()
+	r.waitTaskWorkNotifyIdle()
 
 	r.registry.releaseInflight(remainingOverflow + remainingDeferred)
 	r.syncCancelQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
@@ -796,9 +798,35 @@ func (r *Ring) scheduleTaskWorkNotifyMode(signalEventFD bool) {
 		return
 	}
 	r.deferNotifyPending = true
-	r.notifyWG.Add(1)
+	r.notifyActive++
 	r.taskrunMu.Unlock()
 	go r.runTaskWorkNotify()
+}
+
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) waitTaskWorkNotifyIdle() {
+	for {
+		r.taskrunMu.Lock()
+		if r.notifyActive == 0 {
+			r.taskrunMu.Unlock()
+			return
+		}
+		ch := r.notifyIdleCh
+		if ch == nil {
+			ch = make(chan struct{})
+			r.notifyIdleCh = ch
+		}
+		r.taskrunMu.Unlock()
+		<-ch
+	}
+}
+
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) notifyActiveCount() int {
+	r.taskrunMu.Lock()
+	n := r.notifyActive
+	r.taskrunMu.Unlock()
+	return n
 }
 
 // +checklocksexclude:r.submitMu
@@ -806,7 +834,15 @@ func (r *Ring) scheduleTaskWorkNotifyMode(signalEventFD bool) {
 // +checklocksexclude:r.mu
 // +checklocksexclude:r.taskrunMu
 func (r *Ring) runTaskWorkNotify() {
-	defer r.notifyWG.Done()
+	defer func() {
+		r.taskrunMu.Lock()
+		r.notifyActive--
+		if r.notifyActive == 0 && r.notifyIdleCh != nil {
+			close(r.notifyIdleCh)
+			r.notifyIdleCh = nil
+		}
+		r.taskrunMu.Unlock()
+	}()
 	ctx := gvisorctx.Background()
 	if r.k != nil {
 		ctx = r.k.SupervisorContext()

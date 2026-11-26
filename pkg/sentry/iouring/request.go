@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -885,19 +886,6 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 		hasRef = r.vfsfd.TryIncRef()
 	}
 
-	// Stop and destroy any ktime.SampledTimer with Ring.mu released (Section 8).
-	if req.timeout != nil && req.timeout.timer != nil {
-		timer := req.timeout.timer
-		req.timeout.timer = nil
-		var reg *Registry
-		if r != nil {
-			reg = r.registry
-		}
-		if reg == nil || reg.restoredPending.Load() == 0 {
-			destroyTimer(reg, timer, fromTimer)
-		}
-	}
-
 	// Disarm any attached LINK_TIMEOUT outside Ring.mu.
 	if lt := req.linkTimeout; lt != nil {
 		req.linkTimeout = nil
@@ -928,8 +916,13 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	if req.drainSlot > 0 {
 		r.removeDrainLocked(req)
 	}
+	var timerToDestroy *ktime.SampledTimer
 	armedTimeout := req.timeout != nil && !req.timeout.isLink
 	if req.timeout != nil {
+		if req.timeout.timer != nil {
+			timerToDestroy = req.timeout.timer
+			req.timeout.timer = nil
+		}
 		if req.timeout.isLink {
 			r.removeLinkTimeoutLocked(req)
 		} else {
@@ -970,6 +963,14 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	}
 	readyDrain = r.popReadyDrainLocked()
 	r.mu.Unlock()
+
+	// Destroy any detached ktime.SampledTimer with Ring.mu released (Section 8).
+	if timerToDestroy != nil {
+		reg := r.registry
+		if reg == nil || reg.restoredPending.Load() == 0 {
+			destroyTimer(reg, timerToDestroy, fromTimer)
+		}
+	}
 
 	r.registry.releaseInflight(released)
 
@@ -1145,9 +1146,14 @@ func (req *Request) runOnWorker() {
 		return
 	}
 	// Checkpoint quiesce requeues restart-safe blocking workers that unwound
-	// with ErrInterrupted and zero partial progress instead of failing the
-	// checkpoint with ErrBusy (C-1).
-	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) {
+	// with ErrInterrupted or a VFS-translated EINTR/ERESTART* and zero partial
+	// progress instead of failing the checkpoint with ErrBusy (C-1).
+	isQuiesceInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||
+		linuxerr.Equals(linuxerr.EINTR, res.Err) ||
+		linuxerr.Equals(linuxerr.ERESTARTSYS, res.Err) ||
+		linuxerr.Equals(linuxerr.ERESTARTNOINTR, res.Err) ||
+		linuxerr.Equals(linuxerr.ERESTARTNOHAND, res.Err)
+	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
 		req.workerCtx.Store(nil)
 		if req.tryRequeueFromRunning() {
 			requeued = true

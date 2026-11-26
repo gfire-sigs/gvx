@@ -571,6 +571,12 @@ func (l *timeoutListener) NotifyTimer(exp uint64) {
 	if req == nil || exp == 0 {
 		return
 	}
+	var reg *Registry
+	if req.ring != nil {
+		reg = req.ring.registry
+	}
+	reg.enterTimerCallback()
+	defer reg.exitTimerCallback()
 	ts := req.timeout
 	if ts != nil {
 		ts.fired.Store(1)

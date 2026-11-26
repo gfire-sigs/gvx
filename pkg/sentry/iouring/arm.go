@@ -49,6 +49,14 @@ type pollCallback struct {
 // NotifyEvent implements waiter.EventListener.NotifyEvent.
 func (cb *pollCallback) NotifyEvent(mask waiter.EventMask) {
 	req := cb.req
+	var reg *Registry
+	if req.ring != nil {
+		reg = req.ring.registry
+	}
+	if !reg.enterForeignCallback() {
+		return
+	}
+	defer reg.exitForeignCallback()
 	// Match Linux v6.12 io_uring/poll.c:450-451 (EPOLL_URING_WAKE): disable
 	// multishot and suppress recursive eventfd signaling only when this exact
 	// wake came from the ring's own SignalWithMask call, never from a
@@ -60,9 +68,6 @@ func (cb *pollCallback) NotifyEvent(mask waiter.EventMask) {
 		req.pollOneshot.Store(1)
 	}
 	req.woken.Store(1)
-	if req.ring != nil && req.ring.registry != nil && req.ring.registry.isQuiescing() {
-		return
-	}
 	if !req.tryEnqueueFromArmed() {
 		return
 	}
