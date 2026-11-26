@@ -316,32 +316,44 @@ func TestIOUringFallocateFtruncateAndRLimitFSize(t *testing.T) {
 			return fmt.Errorf("ftruncate(ro) = (%+v, %v), want -EINVAL", cqe, err)
 		}
 
-		// Block SIGXFSZ and enforce RLIMIT_FSIZE=1024 on both FALLOCATE and FTRUNCATE
-		// (including IOSQE_ASYNC on worker).
-		task.SetSignalMask(linux.SignalSetOf(linux.SIGXFSZ))
+		// Enforce RLIMIT_FSIZE=1024: FALLOCATE (and off-task IOSQE_ASYNC
+		// FTRUNCATE) must return -EFBIG without delivering SIGXFSZ to the user
+		// task (Linux io_uring/sync.c:105 runs fallocate on PF_IO_WORKER), while
+		// inline on-task FTRUNCATE still delivers SIGXFSZ.
 		task.Limits().SetUnchecked(limits.FileSize, limits.Limit{Cur: 1024, Max: limits.Infinity})
 
+		// Leave SIGXFSZ unblocked so delivering it would interrupt io_uring_enter
+		// or kill the task; FALLOCATE must return -EFBIG cleanly.
 		cqe, err = ring.submitAndWait(rawIOUringSQE{
 			opcode: linux.IORING_OP_FALLOCATE, flags: linux.IOSQE_ASYNC, fd: fd, off: 0, addr: 2048, userData: 6,
 		})
 		if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
 			return fmt.Errorf("fallocate > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
 		}
-		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) == 0 {
-			return fmt.Errorf("SIGXFSZ not pending after FALLOCATE EFBIG")
-		}
-		if _, err := task.Sigtimedwait(linux.SignalSetOf(linux.SIGXFSZ), 0); err != nil {
-			return fmt.Errorf("dequeue SIGXFSZ after FALLOCATE: %w", err)
+		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) != 0 {
+			return fmt.Errorf("SIGXFSZ unexpectedly pending after off-task FALLOCATE EFBIG")
 		}
 
 		cqe, err = ring.submitAndWait(rawIOUringSQE{
 			opcode: linux.IORING_OP_FTRUNCATE, flags: linux.IOSQE_ASYNC, fd: fd, off: 2048, userData: 7,
 		})
 		if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
-			return fmt.Errorf("ftruncate > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
+			return fmt.Errorf("async ftruncate > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
+		}
+		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) != 0 {
+			return fmt.Errorf("SIGXFSZ unexpectedly pending after off-task FTRUNCATE EFBIG")
+		}
+
+		// Inline on-task FTRUNCATE exceeding RLIMIT_FSIZE still delivers SIGXFSZ.
+		task.SetSignalMask(linux.SignalSetOf(linux.SIGXFSZ))
+		cqe, err = ring.submitAndWait(rawIOUringSQE{
+			opcode: linux.IORING_OP_FTRUNCATE, fd: fd, off: 2048, userData: 8,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EFBIG.Errno()) {
+			return fmt.Errorf("inline ftruncate > RLIMIT_FSIZE = (%+v, %v), want -EFBIG", cqe, err)
 		}
 		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) == 0 {
-			return fmt.Errorf("SIGXFSZ not pending after FTRUNCATE EFBIG")
+			return fmt.Errorf("SIGXFSZ not pending after inline FTRUNCATE EFBIG")
 		}
 		return nil
 	})

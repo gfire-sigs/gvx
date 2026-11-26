@@ -426,13 +426,14 @@ func issueIOUringWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 	return iouring.Result{Err: err}
 }
 
+// sendIOUringSignal delivers sig only when executing synchronously on the
+// submitting task. Off-task worker executions (ic.Task == nil) match Linux
+// PF_IO_WORKER io-wq threads where inode_newsize_ok (fs/attr.c) invokes
+// send_sig(SIGXFSZ, current, 0) against the kernel worker thread rather than
+// the user thread group, avoiding spurious -EINTR on io_uring_enter waiters.
 func sendIOUringSignal(ic *iouring.IssueContext, sig linux.Signal) {
 	if ic.Task != nil {
 		ic.Task.SendSignal(kernel.SignalInfoNoInfo(sig, ic.Task, ic.Task))
-		return
-	}
-	if fn := linux.SignalNoInfoFuncFromContext(ic.Ctx); fn != nil {
-		_ = fn(sig)
 	}
 }
 

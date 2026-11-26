@@ -268,14 +268,15 @@ func issueIOUringFallocate(ic *iouring.IssueContext, req *iouring.Request) iouri
 		return iouring.Result{Err: linuxerr.EFBIG}
 	}
 	if args.Mode == 0 {
-		if limSet := limits.FromContext(ic.Ctx); limSet != nil && uint64(size) >= limSet.Get(limits.FileSize).Cur {
-			sendIOUringSignal(ic, linux.SIGXFSZ)
+		// Linux v6.12 io_uring/sync.c:105 always runs io_fallocate on an io-wq
+		// PF_IO_WORKER thread, so inode_newsize_ok's send_sig(SIGXFSZ, current)
+		// targets the worker thread and never delivers SIGXFSZ to the user task.
+		if limSet := limits.FromContext(ic.Ctx); limSet != nil && uint64(size) > limSet.Get(limits.FileSize).Cur {
 			return iouring.Result{Err: linuxerr.EFBIG}
 		}
 	}
 	err := file.Allocate(ic.Ctx, args.Mode, uint64(args.Offset), uint64(args.Length))
 	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-		sendIOUringSignal(ic, linux.SIGXFSZ)
 		return iouring.Result{Err: linuxerr.EFBIG}
 	}
 	if err != nil {
