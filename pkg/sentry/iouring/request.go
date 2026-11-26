@@ -846,6 +846,8 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 		if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
 			r.cqEventSeq++
 			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+		} else {
+			r.cqTimeouts++
 		}
 	}
 	if req.seqAccounted.Swap(0) == 1 {
@@ -925,6 +927,9 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	if out != nil {
 		out.appendFrom(firedTimeouts, readyDrain, activeNext)
+		if res.postFinish != nil {
+			out.postFinishes = append(out.postFinishes, postFinishItem{req: res.postFinish, res: Result{Err: res.postFinishErr}})
+		}
 		out.appendDropped(selfDropped)
 		out.appendDroppedSlice(chainDropped)
 		return wroteToCQ
@@ -932,6 +937,9 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	var q followUpQueue
 	q.appendFrom(firedTimeouts, readyDrain, activeNext)
+	if res.postFinish != nil {
+		q.postFinishes = append(q.postFinishes, postFinishItem{req: res.postFinish, res: Result{Err: res.postFinishErr}})
+	}
 	q.appendDropped(selfDropped)
 	q.appendDroppedSlice(chainDropped)
 

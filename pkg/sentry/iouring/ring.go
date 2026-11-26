@@ -119,6 +119,8 @@ type Ring struct {
 	// +checklocks:mu
 	cqEventSeq uint64
 	// +checklocks:mu
+	cqTimeouts uint64 `state:"nosave"`
+	// +checklocks:mu
 	evfdLastCQTail uint32
 	// +checklocks:mu
 	overflow []linux.IOUringCqe

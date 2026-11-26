@@ -109,6 +109,10 @@ type Result struct {
 	// linuxerr.ErrWouldBlock. Zero values default to req.File() and desc.PollMask.
 	PollFile *vfs.FileDescription
 	PollMask waiter.EventMask
+	// postFinish completes a secondary request (such as a cancelled timeout
+	// target in TIMEOUT_REMOVE) strictly after req's own CQE is posted.
+	postFinish    *Request
+	postFinishErr error
 }
 
 // OpArgs owns submit-time copied arguments attached to a Request.

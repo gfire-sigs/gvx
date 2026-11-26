@@ -87,14 +87,20 @@ func (d *droppedRefs) isEmpty() bool {
 // followUpQueue collects requests activated by a completion and detached
 // external references so runFollowUpsAndDrop drains every follow-up before
 // releasing external refs or the Ring file reference (Invariant B-1 / B2).
+type postFinishItem struct {
+	req *Request
+	res Result
+}
+
 type followUpQueue struct {
 	firedTimeouts []*Request
+	postFinishes  []postFinishItem
 	deferred      []*Request
 	dropped       []droppedRefs
 }
 
 func (q *followUpQueue) empty() bool {
-	return len(q.firedTimeouts) == 0 && len(q.deferred) == 0
+	return len(q.firedTimeouts) == 0 && len(q.postFinishes) == 0 && len(q.deferred) == 0
 }
 
 func (q *followUpQueue) hasDrops() bool {
@@ -695,6 +701,8 @@ func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []copie
 		if sqe.Opcode != linux.IORING_OP_TIMEOUT {
 			r.cqEventSeq++
 			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+		} else {
+			r.cqTimeouts++
 		}
 		r.completeSeqLocked(baseSeq + uint64(i))
 	}
@@ -1048,6 +1056,8 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
 			r.cqEventSeq++
 			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+		} else {
+			r.cqTimeouts++
 		}
 	}
 	if req.seqAccounted.Swap(0) == 1 {
@@ -1123,6 +1133,9 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 	}
 
 	q.appendFrom(firedTimeouts, readyDrain, nil)
+	if res.postFinish != nil {
+		q.postFinishes = append(q.postFinishes, postFinishItem{req: res.postFinish, res: Result{Err: res.postFinishErr}})
+	}
 	if !q.empty() || q.hasDrops() {
 		hasRef := r.vfsfd.TryIncRef()
 		if sub != nil {
@@ -1269,6 +1282,12 @@ func (r *Ring) runFollowUpsAndDrop(ctx context.Context, hasRef bool, q followUpQ
 			q.firedTimeouts[0] = nil
 			q.firedTimeouts = q.firedTimeouts[1:]
 			treq.finishFromIssuingCollect(ctx, Result{Res: 0}, true, &q)
+		}
+		for len(q.postFinishes) > 0 {
+			pf := q.postFinishes[0]
+			q.postFinishes[0] = postFinishItem{}
+			q.postFinishes = q.postFinishes[1:]
+			pf.req.finishFromIssuingCollect(ctx, pf.res, true, &q)
 		}
 		if len(q.deferred) > 0 {
 			req := q.deferred[0]

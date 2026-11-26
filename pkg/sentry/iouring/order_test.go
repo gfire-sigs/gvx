@@ -657,7 +657,9 @@ func TestTimeoutSingleWinnerRace(t *testing.T) {
 			ring: r,
 		}
 		remReq.SetArgs(&timeoutRemoveArgs{TargetUserData: ud})
-		_ = issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, remReq)
+		if res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, remReq); res.postFinish != nil {
+			res.postFinish.finishFromIssuing(ctx, Result{Err: res.postFinishErr}, true)
+		}
 	}()
 	go func() {
 		defer wg.Done()

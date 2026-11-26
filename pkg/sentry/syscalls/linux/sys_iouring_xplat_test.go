@@ -3570,3 +3570,113 @@ func TestIOUringLinkTimeoutAndMultishotAndSyncCancel(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringTimeoutWaitWakesBelowMinCompleteAndRemoveOrdering(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-timeout-wait-order")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+
+		// 1. IORING_OP_TIMEOUT firing must wake io_uring_enter even when
+		// min_complete exceeds the available CQE count (Linux cq_timeouts).
+		tsAddr := h.scratch + 0x400
+		var tsBuf [16]byte
+		ts := linux.Timespec{Sec: 0, Nsec: int64(5 * time.Millisecond)}
+		ts.MarshalBytes(tsBuf[:])
+		if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT,
+			AddrOrSpliceOff: uint64(tsAddr),
+			Len:             1,
+			UserData:        7101,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		// Wait with min_complete=4 while only 1 timeout CQE will post.
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 4},
+			{Value: linux.IORING_ENTER_GETEVENTS},
+		}); err != nil {
+			return fmt.Errorf("enter wait min_complete=4 with timeout: %w", err)
+		}
+		cqe0, err := getUserCQE(task, ringsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe0.UserData != 7101 || cqe0.Res != -int32(linuxerr.ETIME.Errno()) {
+			return fmt.Errorf("cqe[0] = %+v, want UserData=7101 Res=-ETIME", cqe0)
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 1); err != nil {
+			return err
+		}
+
+		// 2. IORING_OP_TIMEOUT_REMOVE posts its own 0 CQE before the removed
+		// multishot timeout posts its terminal -ECANCELED CQE.
+		longTS := linux.Timespec{Sec: 10, Nsec: 0}
+		longTS.MarshalBytes(tsBuf[:])
+		if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
+			return err
+		}
+		sqe := linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT,
+			AddrOrSpliceOff: uint64(tsAddr),
+			Len:             1,
+			UserData:        7102,
+		}
+		var rawSQE [64]byte
+		sqe.MarshalBytes(rawSQE[:])
+		hostarch.ByteOrder.PutUint32(rawSQE[28:32], linux.IORING_TIMEOUT_MULTISHOT)
+		if _, err := task.CopyOutBytes(sqesAddr+64, rawSQE[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("submit multishot timeout = (%d, %v)", n, err)
+		}
+
+		if err := putUserSQE(task, sqesAddr, 2, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT_REMOVE,
+			AddrOrSpliceOff: 7102,
+			UserData:        7103,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
+			return err
+		}
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 2},
+			{Value: linux.IORING_ENTER_GETEVENTS},
+		}); err != nil {
+			return fmt.Errorf("enter TIMEOUT_REMOVE: %w", err)
+		}
+		cqe1, err := getUserCQE(task, ringsAddr, params, 1)
+		if err != nil {
+			return err
+		}
+		cqe2, err := getUserCQE(task, ringsAddr, params, 2)
+		if err != nil {
+			return err
+		}
+		if cqe1.UserData != 7103 || cqe1.Res != 0 {
+			return fmt.Errorf("cqe[1] = %+v, want UserData=7103 Res=0 first", cqe1)
+		}
+		if cqe2.UserData != 7102 || cqe2.Res != -int32(linuxerr.ECANCELED.Errno()) {
+			return fmt.Errorf("cqe[2] = %+v, want UserData=7102 Res=-ECANCELED second", cqe2)
+		}
+		return nil
+	})
+}

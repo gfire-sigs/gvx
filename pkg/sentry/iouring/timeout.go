@@ -656,6 +656,7 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 		return
 	}
 	r.cqTail++
+	r.cqTimeouts++
 	r.mem.storeCQTail(r.cqTail)
 	r.mu.Unlock()
 
@@ -716,15 +717,15 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		return Result{Err: linuxerr.ENOENT}
 	}
 
-	// Pure removal: cancel target and post ECANCELED for it.
+	// Pure removal: cancel target and post its ECANCELED strictly after the
+	// TIMEOUT_REMOVE CQE (Linux v6.12 io_uring/timeout.c:102,469).
 	if !isUpdate {
 		target.cancelled.Store(1)
-		if ic.FromSQPoll {
-			target.finishFromIssuingTimer(ic.Ctx, Result{Err: linuxerr.ECANCELED})
-		} else {
-			target.finishFromIssuing(ic.Ctx, Result{Err: linuxerr.ECANCELED}, true)
+		return Result{
+			Res:           0,
+			postFinish:    target,
+			postFinishErr: linuxerr.ECANCELED,
 		}
-		return Result{Res: 0}
 	}
 
 	// Update mode: re-arm target's timer with new timespec and flags.

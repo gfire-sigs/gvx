@@ -106,6 +106,7 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 		return linuxerr.EBADF
 	}
 	flushed := r.flushOverflowLocked()
+	startTimeouts := r.cqTimeouts
 	ready := minComplete == 0 || r.cqAvailableLocked() >= minComplete
 	r.mu.Unlock()
 
@@ -150,7 +151,10 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 			return linuxerr.EBADF
 		}
 		flushed = r.flushOverflowLocked()
-		ready = r.cqAvailableLocked() >= minComplete
+		// Match Linux v6.12 io_uring/io_uring.c:2539 (io_cqring_wait): wake
+		// once minComplete CQEs are visible or an IORING_OP_TIMEOUT completed
+		// during the wait.
+		ready = r.cqAvailableLocked() >= minComplete || r.cqTimeouts != startTimeouts
 		r.mu.Unlock()
 
 		if flushed > 0 {
