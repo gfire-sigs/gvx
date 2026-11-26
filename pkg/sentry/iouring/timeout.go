@@ -118,6 +118,10 @@ type timeoutState struct {
 	// (between Set/SetWithClock and tryWaitFromIssuing), preventing lost
 	// synchronous expiries without racing Set against Destroy (B-2 / Minor #5).
 	fired atomicbitops.Uint32 `state:"nosave"`
+	// paused mirrors whether timer.Pause() has been applied for checkpoint
+	// quiesce (or loaded paused during restore) so assertQuiescedLocked can
+	// verify every armed timer is paused before SaveTo begins (Q-1).
+	paused atomicbitops.Uint32 `state:"nosave"`
 }
 
 // timeoutListener implements ktime.Listener for an armed timeout request.
@@ -432,8 +436,14 @@ func (req *Request) armTimeout(ctx context.Context) {
 	// cancel, count-fire, TIMEOUT_REMOVE, or Ring.Release can destroy the timer
 	// while Set is running (B-2). Any early NotifyTimer sets ts.fired=1 and is
 	// re-checked immediately after tryWaitFromIssuing publishes reqWaiting.
+	// If checkpoint quiesce is already active, pause the timer immediately so
+	// an async helper arming a linked timeout cannot leave a running timer (Q-1).
 	ts.fired.Store(0)
 	timer.Set(setting, nil)
+	if r.registry != nil && r.registry.isQuiescing() {
+		timer.Pause()
+		ts.paused.Store(1)
+	}
 
 	r.mu.Lock()
 	if r.closed {
@@ -446,10 +456,14 @@ func (req *Request) armTimeout(ctx context.Context) {
 	}
 	r.insertTimeoutLocked(req)
 	published := req.tryWaitFromIssuing()
+	stillQuiescing := r.registry != nil && r.registry.isQuiescing()
 	r.mu.Unlock()
 
 	if !published {
 		return
+	}
+	if !stillQuiescing && ts.paused.Swap(0) != 0 {
+		timer.Resume()
 	}
 	if req.cancelled.Load() != 0 {
 		req.cancel(ctx)
@@ -515,8 +529,13 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 	lt.timeout = ts
 
 	// Set BEFORE publishing reqWaiting so Destroy cannot race with Set (B-2).
+	// Pause immediately if checkpoint quiesce is already active (Q-1).
 	ts.fired.Store(0)
 	timer.Set(setting, nil)
+	if r.registry != nil && r.registry.isQuiescing() {
+		timer.Pause()
+		ts.paused.Store(1)
+	}
 
 	r.mu.Lock()
 	if r.closed {
@@ -526,10 +545,14 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 	}
 	r.insertLinkTimeoutLocked(lt)
 	published := lt.tryWaitFromIssuing()
+	stillQuiescing := r.registry != nil && r.registry.isQuiescing()
 	r.mu.Unlock()
 
 	if !published {
 		return
+	}
+	if !stillQuiescing && ts.paused.Swap(0) != 0 {
+		timer.Resume()
 	}
 	if lt.cancelled.Load() != 0 {
 		lt.cancel(ctx)
@@ -816,9 +839,19 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		return Result{Res: 0}
 	}
 
+	if ts.paused.Swap(0) != 0 {
+		ts.timer.Resume()
+	}
 	ts.fired.Store(0)
 	ts.timer.SetWithClock(clock, setting, nil)
+	if r.registry != nil && r.registry.isQuiescing() {
+		ts.timer.Pause()
+		ts.paused.Store(1)
+	}
 	if target.tryWaitFromIssuing() {
+		if (r.registry == nil || !r.registry.isQuiescing()) && ts.paused.Swap(0) != 0 {
+			ts.timer.Resume()
+		}
 		if target.cancelled.Load() != 0 {
 			if ic.FromSQPoll {
 				target.cancelOffload(ic.Ctx)

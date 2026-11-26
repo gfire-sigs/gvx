@@ -657,6 +657,7 @@ func TestQuiesceRescansArmedRequestsOnResume(t *testing.T) {
 		desc:         OpDesc{Name: "ARMED_TEST", Class: ClassPoll},
 	}
 	armed.state.Store(reqArmed)
+	armed.waitRegistered.Store(1)
 	if !r.registerInflight(armed) {
 		t.Fatal("registerInflight(armed) failed")
 	}
@@ -673,12 +674,16 @@ func TestQuiesceRescansArmedRequestsOnResume(t *testing.T) {
 		desc:         OpDesc{Name: "SURVIVOR_TEST", Class: ClassPoll},
 	}
 	survivor.state.Store(reqArmed)
+	survivor.waitRegistered.Store(1)
 	if !r.registerInflight(survivor) {
 		t.Fatal("registerInflight(survivor) failed")
 	}
 
 	if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
 		t.Fatalf("QuiesceForSave: %v", err)
+	}
+	if err := verifyQuiesced(ctx, r.registry); err != nil {
+		t.Fatalf("verifyQuiesced after QuiesceForSave: %v", err)
 	}
 	// Do not set armed.woken: M-1/M-2 must still enqueue armed on resume.
 	ResumeAfterSave(k)
@@ -1014,6 +1019,7 @@ func TestQuiesceStressConcurrentTimersPollsFutexesWorkers(t *testing.T) {
 		}
 		preq.waitCB.req = preq
 		preq.state.Store(reqArmed)
+		preq.waitRegistered.Store(1)
 		if !r.registerInflight(preq) {
 			t.Fatalf("iter %d register poll failed", iter)
 		}
@@ -1085,6 +1091,9 @@ func TestQuiesceStressConcurrentTimersPollsFutexesWorkers(t *testing.T) {
 		// Quiesce concurrently against all four event sources.
 		if err := QuiesceForSave(context.Background(), k, 2*time.Second); err != nil {
 			t.Fatalf("iter %d QuiesceForSave: %v", iter, err)
+		}
+		if err := verifyQuiesced(ctx, reg); err != nil {
+			t.Fatalf("iter %d verifyQuiesced: %v", iter, err)
 		}
 		if live := reg.liveEngineGoroutines(); live != 0 {
 			t.Fatalf("iter %d: liveEngineGoroutines = %d after QuiesceForSave returned nil, want 0", iter, live)
@@ -1176,5 +1185,154 @@ func TestQuiesceRapidResumeAndReQuiesceRestartableWorker(t *testing.T) {
 			t.Fatalf("worker request did not complete after unblock (state=%d)", req.state.Load())
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestQuiescePausesTimerArmedByInflightAsyncHelper reproduces Q-1
+// deterministically: an async helper already in flight when QuiesceForSave
+// starts waits until Pass 1 finishes scanning timers and enters waitAsyncIdle,
+// then arms a short linked IORING_OP_TIMEOUT and exits. QuiesceForSave must
+// leave that timer paused (never firing while quiesced), pass verifyQuiesced,
+// and fire it only after ResumeAfterSave.
+func TestQuiescePausesTimerArmedByInflightAsyncHelper(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-q1-async-timer")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New ring: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+	attachTestClocks(r)
+	reg := r.registry
+
+	const ud uint64 = 0x9101
+	treq := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT, UserData: ud},
+		ring: r,
+		desc: OpDesc{Name: "TIMEOUT", Class: ClassWait},
+	}
+	treq.SetArgs(&timeoutArgs{TS: linux.DurationToTimespec(15 * time.Millisecond)})
+	treq.state.Store(reqIssuing)
+	if err := reg.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight: %v", err)
+	}
+	if !r.registerInflight(treq) {
+		t.Fatalf("registerInflight failed")
+	}
+
+	armNow := make(chan struct{})
+	reg.spawnAsync(func() {
+		<-armNow
+		treq.armTimeout(ctx)
+	})
+
+	quiesceDone := make(chan error, 1)
+	go func() {
+		quiesceDone <- QuiesceForSave(context.Background(), k, 2*time.Second)
+	}()
+
+	// Wait deterministically until QuiesceForSave Pass 1 has completed its
+	// initial timer scan and blocked inside reg.waitAsyncIdle().
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		reg.asyncMu.Lock()
+		waiting := reg.asyncIdleCh != nil
+		reg.asyncMu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			close(armNow)
+			t.Fatal("timed out waiting for QuiesceForSave to enter waitAsyncIdle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Arm the 15ms timer while QuiesceForSave is inside waitAsyncIdle.
+	close(armNow)
+
+	if err := <-quiesceDone; err != nil {
+		t.Fatalf("QuiesceForSave: %v", err)
+	}
+	if err := verifyQuiesced(ctx, reg); err != nil {
+		t.Fatalf("verifyQuiesced after QuiesceForSave: %v", err)
+	}
+	if treq.timeout == nil || treq.timeout.paused.Load() == 0 {
+		t.Fatalf("armed timer paused=%v, want paused=1", treq.timeout)
+	}
+
+	// Wait well past the 15ms duration: a paused timer must NOT fire while quiesced.
+	time.Sleep(60 * time.Millisecond)
+	if st := treq.state.Load(); st != reqWaiting {
+		t.Fatalf("timer fired while quiesced: state=%d, want reqWaiting (%d)", st, reqWaiting)
+	}
+	r.mu.Lock()
+	cqTailQuiesced := r.cqTail
+	r.mu.Unlock()
+	if cqTailQuiesced != 0 {
+		t.Fatalf("unexpected CQE posted while quiesced: cqTail=%d", cqTailQuiesced)
+	}
+
+	// Resume must unpause the timer and deliver -ETIME.
+	ResumeAfterSave(k)
+	resumeDeadline := time.Now().Add(2 * time.Second)
+	for treq.state.Load() != reqDone {
+		if time.Now().After(resumeDeadline) {
+			t.Fatalf("timer did not fire after ResumeAfterSave (state=%d)", treq.state.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r.mu.Lock()
+	cqTailResumed := r.cqTail
+	r.mu.Unlock()
+	if cqTailResumed != 1 {
+		t.Fatalf("cqTail after resume = %d, want 1", cqTailResumed)
+	}
+}
+
+// TestQuiesceReturnsErrBusyWhenConvergenceExhausted verifies Q-1: if
+// QuiesceForSave exhausts its pass bound without satisfying verifyQuiesced, it
+// rolls back quiesce state and returns ErrBusy instead of falling through.
+func TestQuiesceReturnsErrBusyWhenConvergenceExhausted(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-q1-nonconverge")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New ring: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+	reg := r.registry
+
+	stuck := &Request{
+		ring: r,
+		desc: OpDesc{Name: "STUCK_ISSUING", Class: ClassInline},
+	}
+	stuck.state.Store(reqIssuing)
+	if !r.registerInflight(stuck) {
+		t.Fatal("registerInflight(stuck) failed")
+	}
+	defer func() {
+		r.mu.Lock()
+		if r.removeInflightLocked(stuck) {
+			r.inflightWG.Done()
+		}
+		r.mu.Unlock()
+	}()
+
+	orig := quiesceMaxPasses
+	quiesceMaxPasses = 2
+	defer func() { quiesceMaxPasses = orig }()
+
+	err = QuiesceForSave(context.Background(), k, time.Second)
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("QuiesceForSave with stuck transient request = %v, want ErrBusy", err)
+	}
+	if reg.isQuiescing() {
+		t.Fatal("registry remained quiescing after non-convergence rollback")
+	}
+	if reg.workers.isGateClosed() {
+		t.Fatal("worker gate remained closed after non-convergence rollback")
 	}
 }

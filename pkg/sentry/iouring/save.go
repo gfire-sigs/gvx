@@ -31,6 +31,15 @@ import (
 // ErrBusy reports that active io_uring state prevents a checkpoint save.
 var ErrBusy = errors.New("iouring: in-flight work prevents checkpoint")
 
+// quiesceMaxPasses bounds convergence passes in QuiesceForSave. Overridden only
+// by package tests verifying non-convergence returns ErrBusy.
+var quiesceMaxPasses = 16
+
+type timerPauseTarget struct {
+	ts *timeoutState
+	tm *ktime.SampledTimer
+}
+
 // PreQuiesceForSave runs phase 1 of the two-phase checkpoint wait before
 // Kernel.Pause so the guest does not stall for the full quiesce timeout when a
 // worker is blocked in a non-interruptible host call (C-2). It closes the
@@ -90,39 +99,37 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 		return err
 	}
 
-	// Fixed-point pass: pause all armed ktime.SampledTimers, join any
-	// in-flight NotifyTimer callbacks, stop and join every live ParkFutexWait
-	// watcher goroutine (preserving any delivered wake per M-3 and leaving
-	// futex.Manager buckets empty for state:"zerovalue"), and drain all
-	// short-lived off-task helper goroutines (asyncActive and notifyActive).
-	pausedTimers := make(map[*ktime.SampledTimer]struct{})
-	for range 16 {
-		didWork := false
+	// Fixed-point convergence loop: pause all armed ktime.SampledTimers, join
+	// any in-flight NotifyTimer callbacks, stop and join every live
+	// ParkFutexWait watcher goroutine (preserving any delivered wake per M-3
+	// and leaving futex.Manager buckets empty for state:"zerovalue"), and drain
+	// all short-lived off-task helper goroutines (asyncActive and notifyActive).
+	// Convergence is verified as an explicit postcondition (verifyQuiesced /
+	// assertQuiescedLocked) rather than inferred; exhausting the pass bound
+	// rolls back and returns ErrBusy (Q-1).
+	var lastErr error
+	converged := false
+	for range quiesceMaxPasses {
 		rings = reg.snapshotRings()
 		for _, r := range rings {
-			var timers []*ktime.SampledTimer
+			var toPause []timerPauseTarget
 
 			r.mu.Lock()
 			for _, req := range r.timeouts {
-				if req != nil && req.timeout != nil && req.timeout.timer != nil {
-					if _, seen := pausedTimers[req.timeout.timer]; !seen {
-						timers = append(timers, req.timeout.timer)
-					}
+				if req != nil && req.timeout != nil && req.timeout.timer != nil && req.timeout.paused.Load() == 0 {
+					toPause = append(toPause, timerPauseTarget{ts: req.timeout, tm: req.timeout.timer})
 				}
 			}
 			for _, req := range r.linkTimeouts {
-				if req != nil && req.timeout != nil && req.timeout.timer != nil {
-					if _, seen := pausedTimers[req.timeout.timer]; !seen {
-						timers = append(timers, req.timeout.timer)
-					}
+				if req != nil && req.timeout != nil && req.timeout.timer != nil && req.timeout.paused.Load() == 0 {
+					toPause = append(toPause, timerPauseTarget{ts: req.timeout, tm: req.timeout.timer})
 				}
 			}
 			r.mu.Unlock()
 
-			for _, tm := range timers {
-				tm.Pause()
-				pausedTimers[tm] = struct{}{}
-				didWork = true
+			for _, target := range toPause {
+				target.tm.Pause()
+				target.ts.paused.Store(1)
 			}
 			r.waitTaskWorkNotifyIdle()
 			r.vfsfd.DecRef(sctx)
@@ -132,7 +139,6 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 
 		for _, ws := range reg.snapshotFutexWatchers() {
 			pauseFutexWatcherForSave(sctx, ws)
-			didWork = true
 		}
 
 		reg.waitAsyncIdle()
@@ -142,18 +148,30 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 				ResumeAfterSave(k)
 				return err
 			}
-			didWork = true
 		}
-		if !didWork && reg.liveEngineGoroutines() == 0 {
+
+		lastErr = verifyQuiesced(sctx, reg)
+		if lastErr == nil {
+			converged = true
+			break
+		}
+		if time.Now().After(deadline) {
 			break
 		}
 	}
-
-	// Validate waiter queues (C-4), uncommitted pbuf invariant (C-5), and
-	// non-owning SQPOLL creator pointers (M-7) before SaveTo begins.
-	if err := validateQuiescedState(sctx, reg); err != nil {
+	if !converged {
 		ResumeAfterSave(k)
-		return err
+		return fmt.Errorf("%w: quiesce did not converge: %v", ErrBusy, lastErr)
+	}
+
+	// M-7: Clear non-owning SQPOLL creator pointers for dead rings and validate
+	// live creator pointers via IncUsers/TryIncRef before SaveTo begins.
+	rings = reg.snapshotRings()
+	for _, r := range rings {
+		if sp := r.sqPoll; sp != nil {
+			validateSQPollForSave(sctx, sp)
+		}
+		r.vfsfd.DecRef(sctx)
 	}
 
 	// Stamp FIFO order onto sandbox-queued worker requests (C-7) so
@@ -236,9 +254,71 @@ func pauseFutexWatcherForSave(sctx context.Context, ws *futexWatchState) {
 	req.tryWaitFromIssuing()
 }
 
-func validateQuiescedState(sctx context.Context, reg *Registry) error {
+// assertQuiescedLocked verifies every per-ring quiescence postcondition under
+// r.mu: every armed timer is paused, every inflight request is in a quiescent
+// state with no uncommitted provided buffer, every waiting futex request is
+// paused with no attached watcher, every armed poll request keeps its waiter
+// registration, and no unsavable waiter queue entry remains (Q-1, C-4, C-5).
+//
+// +checklocks:r.mu
+func (r *Ring) assertQuiescedLocked() error {
+	if r.unsavableCQWaiters.Load() != 0 || r.syncCancelWaiters.Load() != 0 || !r.syncCancelQueue.IsEmpty() {
+		return errors.New("unsavable waiter entry still registered on ring")
+	}
+	for _, req := range r.timeouts {
+		if req != nil && req.timeout != nil && req.timeout.timer != nil && req.timeout.paused.Load() == 0 {
+			return errors.New("timeout timer is still running unpaused")
+		}
+	}
+	for _, req := range r.linkTimeouts {
+		if req != nil && req.timeout != nil && req.timeout.timer != nil && req.timeout.paused.Load() == 0 {
+			return errors.New("link timeout timer is still running unpaused")
+		}
+	}
+	for _, req := range r.inflight {
+		if req == nil {
+			continue
+		}
+		st := req.state.Load()
+		switch st {
+		case reqDeferred, reqArmed, reqWaiting, reqQueued:
+		default:
+			return fmt.Errorf("inflight request in transient state %d", st)
+		}
+		if req.pbuf.active {
+			return errors.New("uncommitted provided buffer on parked request")
+		}
+		if req.futexWS != nil {
+			return errors.New("futex watcher still attached to request")
+		}
+		if (req.SQE.Opcode == linux.IORING_OP_FUTEX_WAIT || req.SQE.Opcode == linux.IORING_OP_FUTEX_WAITV) &&
+			st == reqWaiting && !req.futexPaused {
+			return errors.New("futex wait request is not paused")
+		}
+		if st == reqArmed && req.waitRegistered.Load() == 0 {
+			return errors.New("armed request missing waiter registration")
+		}
+	}
+	return nil
+}
+
+// verifyQuiesced checks every registry-wide and per-ring quiescence
+// postcondition before QuiesceForSave returns nil (and is shared with tests).
+func verifyQuiesced(sctx context.Context, reg *Registry) error {
+	if reg == nil {
+		return nil
+	}
+	if !reg.isQuiescing() {
+		return errors.New("callback quiesce gate is not active")
+	}
+	if reg.workers != nil && !reg.workers.isGateClosed() {
+		return errors.New("worker dispatch gate is not closed")
+	}
+	if live := reg.liveEngineGoroutines(); live != 0 {
+		return fmt.Errorf("%d engine goroutine(s) still live", live)
+	}
 	if reg.workerBlockWaiters.Load() != 0 {
-		return fmt.Errorf("%w: unsavable worker channel waiter still registered", ErrBusy)
+		return errors.New("unsavable worker channel waiter still registered")
 	}
 	rings := reg.snapshotRings()
 	defer func() {
@@ -247,23 +327,19 @@ func validateQuiescedState(sctx context.Context, reg *Registry) error {
 		}
 	}()
 	for _, r := range rings {
-		if r.unsavableCQWaiters.Load() != 0 || r.syncCancelWaiters.Load() != 0 || !r.syncCancelQueue.IsEmpty() {
-			return fmt.Errorf("%w: unsavable waiter entry still registered on ring", ErrBusy)
-		}
-		r.mu.Lock()
-		for _, req := range r.inflight {
-			if req != nil && req.pbuf.active {
-				r.mu.Unlock()
-				return fmt.Errorf("%w: uncommitted provided buffer on parked request", ErrBusy)
+		if sp := r.sqPoll; sp != nil {
+			sp.mu.Lock()
+			running := sp.started && !sp.stopped && !sp.paused
+			sp.mu.Unlock()
+			if running {
+				return errors.New("sqpoll poller is still running")
 			}
 		}
+		r.mu.Lock()
+		err := r.assertQuiescedLocked()
 		r.mu.Unlock()
-
-		// M-7: Clear non-owning SQPOLL creator pointers for dead rings and
-		// validate live creator pointers via IncUsers/TryIncRef so checkpoint
-		// never serializes a torn-down MM or FDTable.
-		if sp := r.sqPoll; sp != nil {
-			validateSQPollForSave(sctx, sp)
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -451,6 +527,9 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 		for i, req := range r.timeouts {
 			if req != nil {
 				req.timeoutSlot = i + 1
+				if req.timeout != nil && req.timeout.timer != nil {
+					req.timeout.paused.Store(1)
+				}
 			}
 		}
 		for i, req := range r.countTimeouts {
@@ -461,6 +540,9 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 		for i, req := range r.linkTimeouts {
 			if req != nil {
 				req.timeoutSlot = i + 1
+				if req.timeout != nil && req.timeout.timer != nil {
+					req.timeout.paused.Store(1)
+				}
 			}
 		}
 		for i, req := range r.drainQueue {
@@ -555,7 +637,7 @@ func ResumeAfterRestore(ctx goctx.Context, k *kernel.Kernel) error {
 // and enqueues every reqArmed request for one readiness pass (M-1, M-2).
 func resumeRingActive(sctx context.Context, r *Ring) {
 	var (
-		timers    []*ktime.SampledTimer
+		timers    []timerPauseTarget
 		futexReqs []*Request
 		armedReqs []*Request
 	)
@@ -567,12 +649,12 @@ func resumeRingActive(sctx context.Context, r *Ring) {
 	}
 	for _, req := range r.timeouts {
 		if req != nil && req.timeout != nil && req.timeout.timer != nil {
-			timers = append(timers, req.timeout.timer)
+			timers = append(timers, timerPauseTarget{ts: req.timeout, tm: req.timeout.timer})
 		}
 	}
 	for _, req := range r.linkTimeouts {
 		if req != nil && req.timeout != nil && req.timeout.timer != nil {
-			timers = append(timers, req.timeout.timer)
+			timers = append(timers, timerPauseTarget{ts: req.timeout, tm: req.timeout.timer})
 		}
 	}
 	for _, req := range r.inflight {
@@ -587,8 +669,9 @@ func resumeRingActive(sctx context.Context, r *Ring) {
 	}
 	r.mu.Unlock()
 
-	for _, tm := range timers {
-		tm.Resume()
+	for _, target := range timers {
+		target.ts.paused.Store(0)
+		target.tm.Resume()
 	}
 
 	for _, req := range futexReqs {
