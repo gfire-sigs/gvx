@@ -1342,16 +1342,27 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		return
 	}
 
+	var issueCtx context.Context
+	if ownerTask != nil {
+		issueCtx = contextWithCreds(ownerTask, req.id.creds)
+	} else {
+		issueCtx = newWorkerContext(&req.id)
+	}
+
 	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
-	site, isRegular, isSocket := classifyRequest(ctx, req.file, req.desc, &req.SQE)
+	site, isRegular, isSocket := classifyRequest(issueCtx, req.file, req.desc, &req.SQE)
 	r.mu.Lock()
 	req.isRegular = isRegular
 	req.dispatchedSite = site
 	r.mu.Unlock()
 
-	// Task-bound opcodes and pollable socket I/O run on their owner task
-	// goroutine because socket file writes can require TaskFromContext.
-	if (req.desc.NeedsTask || (site == sitePoll && isSocket)) && ownerTask == nil {
+	// Task-bound opcodes, pollable socket I/O, and non-SQPOLL non-IOSQE_ASYNC
+	// linked regular-file writes at RLIMIT_FSIZE run on their owner task
+	// goroutine (matching Linux task-work linked continuation so SIGXFSZ reaches
+	// the submitting task).
+	needsFSizeTask := r.sqPoll == nil && !asyncFlag && isRegular && req.ownerTaskCtx != nil &&
+		isRegularWriteAtFSizeLimit(issueCtx, req.file, &req.SQE)
+	if (req.desc.NeedsTask || (site == sitePoll && isSocket) || needsFSizeTask) && ownerTask == nil {
 		if req.linkTimeout != nil {
 			r.armLinkTimeout(ctx, req.linkTimeout)
 		}
@@ -1367,13 +1378,6 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		}
 		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), true, q)
 		return
-	}
-
-	var issueCtx context.Context
-	if ownerTask != nil {
-		issueCtx = contextWithCreds(ownerTask, req.id.creds)
-	} else {
-		issueCtx = newWorkerContext(&req.id)
 	}
 
 	if site == siteInline {

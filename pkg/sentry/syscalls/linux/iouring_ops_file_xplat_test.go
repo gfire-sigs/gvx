@@ -383,6 +383,59 @@ func TestIOUringFallocateFtruncateAndRLimitFSize(t *testing.T) {
 		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) == 0 {
 			return fmt.Errorf("SIGXFSZ not pending after inline WRITE EFBIG")
 		}
+
+		// Linked WRITE successor after an async TIMEOUT (completed on a timer
+		// goroutine) at RLIMIT_FSIZE also delivers SIGXFSZ via owner task work.
+		if _, err := task.Sigtimedwait(linux.SignalSetOf(linux.SIGXFSZ), 0); err != nil {
+			return fmt.Errorf("clear SIGXFSZ before linked write: %w", err)
+		}
+		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) != 0 {
+			return fmt.Errorf("SIGXFSZ still pending after Sigtimedwait")
+		}
+		tsAddr := h.scratch + 640
+		ts := linux.DurationToTimespec(2 * time.Millisecond)
+		if _, err := ts.CopyOut(task, tsAddr); err != nil {
+			return err
+		}
+		if err := ring.submitBatch([]rawIOUringSQE{
+			{
+				opcode:   linux.IORING_OP_TIMEOUT,
+				flags:    linux.IOSQE_IO_HARDLINK,
+				fd:       -1,
+				addr:     uint64(tsAddr),
+				length:   1,
+				userData: 13,
+			},
+			{
+				opcode:   linux.IORING_OP_WRITE,
+				fd:       fd,
+				off:      1024,
+				addr:     uint64(bufAddr),
+				length:   16,
+				userData: 14,
+			},
+		}); err != nil {
+			return err
+		}
+		cqes, err := ring.waitN(2)
+		if err != nil {
+			return err
+		}
+		var sawWriteEFBIG bool
+		for _, c := range cqes {
+			if c.UserData == 14 {
+				if c.Res != -int32(linuxerr.EFBIG.Errno()) {
+					return fmt.Errorf("linked write > RLIMIT_FSIZE = %+v, want -EFBIG", c)
+				}
+				sawWriteEFBIG = true
+			}
+		}
+		if !sawWriteEFBIG {
+			return fmt.Errorf("missing linked write CQE in %+v", cqes)
+		}
+		if task.PendingSignals()&linux.SignalSetOf(linux.SIGXFSZ) == 0 {
+			return fmt.Errorf("SIGXFSZ not pending after linked WRITE EFBIG")
+		}
 		return nil
 	})
 }

@@ -207,7 +207,7 @@ func testFileFallocate() error {
 	select {
 	case sig := <-sigCh:
 		return fmt.Errorf("unexpected %v delivered on off-task FALLOCATE EFBIG", sig)
-	default:
+	case <-time.After(25 * time.Millisecond):
 	}
 	return nil
 }
@@ -327,7 +327,7 @@ func testFileFtruncate() error {
 	select {
 	case sig := <-sigCh:
 		return fmt.Errorf("unexpected %v delivered on off-task FTRUNCATE EFBIG", sig)
-	default:
+	case <-time.After(25 * time.Millisecond):
 	}
 	return nil
 }
