@@ -145,13 +145,16 @@ type acceptArgs struct {
 func (*acceptArgs) Release(context.Context) {}
 
 // sendArgs holds submit-time copied ranges and options for SEND, SEND_ZC,
-// SENDMSG, and SENDMSG_ZC.
+// SENDMSG, and SENDMSG_ZC. Ancillary control data is not copied at prep time
+// so parked requests never pin multi-megabyte host buffers; issueIOUringSend
+// copies ControlLen bytes from ControlAddr per attempt.
 //
 // +stateify savable
 type sendArgs struct {
 	Ranges      []hostarch.AddrRange
 	To          []byte
-	ControlData []byte
+	ControlAddr hostarch.Addr
+	ControlLen  uint64
 	MsgFlags    int32
 	Requested   int64
 	Done        int64
@@ -264,58 +267,64 @@ func init() {
 		Issue:     issueIOUringAccept,
 	})
 	iouring.RegisterOp(linux.IORING_OP_SEND, iouring.OpDesc{
-		Name:      "SEND",
-		Class:     iouring.ClassPoll,
-		NeedsTask: true,
-		PollMask:  eventMaskWrite,
-		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
-		Prep:      prepIOUringSend,
-		Issue:     issueIOUringSend,
+		Name:         "SEND",
+		Class:        iouring.ClassPoll,
+		NeedsTask:    true,
+		PollMask:     eventMaskWrite,
+		Caps:         iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Prep:         prepIOUringSend,
+		Issue:        issueIOUringSend,
+		CancelResult: cancelIOUringSend,
 	})
 	iouring.RegisterOp(linux.IORING_OP_SEND_ZC, iouring.OpDesc{
-		Name:      "SEND_ZC",
-		Class:     iouring.ClassPoll,
-		NeedsTask: true,
-		PollMask:  eventMaskWrite,
-		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
-		Prep:      prepIOUringSendZC,
-		Issue:     issueIOUringSend,
+		Name:         "SEND_ZC",
+		Class:        iouring.ClassPoll,
+		NeedsTask:    true,
+		PollMask:     eventMaskWrite,
+		Caps:         iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Prep:         prepIOUringSendZC,
+		Issue:        issueIOUringSend,
+		CancelResult: cancelIOUringSend,
 	})
 	iouring.RegisterOp(linux.IORING_OP_SENDMSG, iouring.OpDesc{
-		Name:      "SENDMSG",
-		Class:     iouring.ClassPoll,
-		NeedsTask: true,
-		PollMask:  eventMaskWrite,
-		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable | iouring.OpCapIOPrio,
-		Prep:      prepIOUringSendMsg,
-		Issue:     issueIOUringSend,
+		Name:         "SENDMSG",
+		Class:        iouring.ClassPoll,
+		NeedsTask:    true,
+		PollMask:     eventMaskWrite,
+		Caps:         iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable | iouring.OpCapIOPrio,
+		Prep:         prepIOUringSendMsg,
+		Issue:        issueIOUringSend,
+		CancelResult: cancelIOUringSend,
 	})
 	iouring.RegisterOp(linux.IORING_OP_SENDMSG_ZC, iouring.OpDesc{
-		Name:      "SENDMSG_ZC",
-		Class:     iouring.ClassPoll,
-		NeedsTask: true,
-		PollMask:  eventMaskWrite,
-		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable | iouring.OpCapIOPrio,
-		Prep:      prepIOUringSendMsgZC,
-		Issue:     issueIOUringSend,
+		Name:         "SENDMSG_ZC",
+		Class:        iouring.ClassPoll,
+		NeedsTask:    true,
+		PollMask:     eventMaskWrite,
+		Caps:         iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable | iouring.OpCapIOPrio,
+		Prep:         prepIOUringSendMsgZC,
+		Issue:        issueIOUringSend,
+		CancelResult: cancelIOUringSend,
 	})
 	iouring.RegisterOp(linux.IORING_OP_RECV, iouring.OpDesc{
-		Name:      "RECV",
-		Class:     iouring.ClassPoll,
-		NeedsTask: true,
-		PollMask:  eventMaskRead,
-		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect,
-		Prep:      prepIOUringRecv,
-		Issue:     issueIOUringRecv,
+		Name:         "RECV",
+		Class:        iouring.ClassPoll,
+		NeedsTask:    true,
+		PollMask:     eventMaskRead,
+		Caps:         iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect,
+		Prep:         prepIOUringRecv,
+		Issue:        issueIOUringRecv,
+		CancelResult: cancelIOUringRecv,
 	})
 	iouring.RegisterOp(linux.IORING_OP_RECVMSG, iouring.OpDesc{
-		Name:      "RECVMSG",
-		Class:     iouring.ClassPoll,
-		NeedsTask: true,
-		PollMask:  eventMaskRead,
-		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable | iouring.OpCapIOPrio | iouring.OpCapBufferSelect,
-		Prep:      prepIOUringRecvMsg,
-		Issue:     issueIOUringRecvMsg,
+		Name:         "RECVMSG",
+		Class:        iouring.ClassPoll,
+		NeedsTask:    true,
+		PollMask:     eventMaskRead,
+		Caps:         iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable | iouring.OpCapIOPrio | iouring.OpCapBufferSelect,
+		Prep:         prepIOUringRecvMsg,
+		Issue:        issueIOUringRecvMsg,
+		CancelResult: cancelIOUringRecvMsg,
 	})
 }
 
@@ -343,12 +352,15 @@ func resolveSocketFile(req *iouring.Request) (*vfs.FileDescription, socket.Socke
 	return file, s, nil
 }
 
-func copyInSockAddrPrep(pc iouring.PrepContext, addr hostarch.Addr, addrLen uint64) ([]byte, error) {
+func copyInSockAddrPrep(pc iouring.PrepContext, req *iouring.Request, addr hostarch.Addr, addrLen uint64) ([]byte, error) {
 	if addrLen > maxAddrLen {
 		return nil, linuxerr.EINVAL
 	}
 	if addrLen == 0 {
 		return nil, nil
+	}
+	if err := req.ChargePrepBytes(addrLen); err != nil {
+		return nil, err
 	}
 	buf := make([]byte, addrLen)
 	if _, err := pc.CopyInBytes(addr, buf); err != nil {
@@ -550,7 +562,7 @@ func issueIOUringSocket(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		}
 		return iouring.Result{Res: slot}
 	}
-	fdt := taskOrCapturedFDTable(ic, req)
+	fdt := ic.Task.FDTable()
 	if fdt == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
@@ -571,7 +583,7 @@ func prepIOUringBind(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring
 		sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	addr, err := copyInSockAddrPrep(pc, hostarch.Addr(sqe.AddrOrSpliceOff), sqe.OffOrAddrOrCmdOp)
+	addr, err := copyInSockAddrPrep(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff), sqe.OffOrAddrOrCmdOp)
 	if err != nil {
 		return err
 	}
@@ -675,7 +687,7 @@ func prepIOUringConnect(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 		sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	addr, err := copyInSockAddrPrep(pc, hostarch.Addr(sqe.AddrOrSpliceOff), sqe.OffOrAddrOrCmdOp)
+	addr, err := copyInSockAddrPrep(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff), sqe.OffOrAddrOrCmdOp)
 	if err != nil {
 		return err
 	}
@@ -753,9 +765,6 @@ func prepIOUringAccept(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iourin
 	}
 	multishot := ioprio&linux.IORING_ACCEPT_MULTISHOT != 0
 	if multishot {
-		if sqe.AddrOrSpliceOff != 0 || sqe.OffOrAddrOrCmdOp != 0 {
-			return linuxerr.EINVAL
-		}
 		if fileIndex != 0 && fileIndex != linux.IORING_FILE_INDEX_ALLOC {
 			return linuxerr.EINVAL
 		}
@@ -829,6 +838,11 @@ func issueIOUringAccept(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		}
 	}
 
+	var cqeFlags uint32
+	if file.Readiness(eventMaskRead)&eventMaskRead != 0 {
+		cqeFlags |= linux.IORING_CQE_F_SOCK_NONEMPTY
+	}
+
 	if args.FileIndex != 0 {
 		acceptedFile := ic.Task.FDTable().Remove(ic.Task, nfd)
 		if acceptedFile == nil {
@@ -839,26 +853,13 @@ func issueIOUringAccept(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		if err != nil {
 			return iouring.Result{Err: err}
 		}
-		return iouring.Result{Res: slot}
+		return iouring.Result{Res: slot, Flags: cqeFlags}
 	}
-	if fdt := req.FDTable(); fdt != nil && fdt != ic.Task.FDTable() {
-		acceptedFile := ic.Task.FDTable().Remove(ic.Task, nfd)
-		if acceptedFile == nil {
-			return iouring.Result{Err: linuxerr.EBADF}
-		}
-		defer acceptedFile.DecRef(ic.Ctx)
-		capturedFD, err := fdt.NewFD(ic.Ctx, 0, acceptedFile, kernel.FDFlags{
-			CloseOnExec: args.AcceptFlags&linux.SOCK_CLOEXEC != 0,
-		})
-		if err != nil {
-			return iouring.Result{Err: err}
-		}
-		return iouring.Result{Res: capturedFD}
-	}
-	return iouring.Result{Res: nfd}
+	return iouring.Result{Res: nfd, Flags: cqeFlags}
 }
 
 func issueIOUringAcceptMultishot(ic *iouring.IssueContext, req *iouring.Request, file *vfs.FileDescription, s socket.Socket, args *acceptArgs) iouring.Result {
+	peerRequested := args.Addr != 0
 	postedAny := false
 	for range maxNetMultishotBatch {
 		if req.Cancelled() {
@@ -867,7 +868,7 @@ func issueIOUringAcceptMultishot(ic *iouring.IssueContext, req *iouring.Request,
 			}
 			return iouring.Result{Err: linuxerr.ECANCELED}
 		}
-		nfd, _, _, se := s.Accept(ic.Task, false, int(args.AcceptFlags), false /* blocking */)
+		nfd, peer, peerLen, se := s.Accept(ic.Task, peerRequested, int(args.AcceptFlags), false /* blocking */)
 		if se != nil {
 			err := se.ToError()
 			if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
@@ -883,6 +884,28 @@ func issueIOUringAcceptMultishot(ic *iouring.IssueContext, req *iouring.Request,
 				ic.Ring.NotifyMultishot(ic, req)
 			}
 			return iouring.Result{Err: err}
+		}
+
+		if peerRequested {
+			uio, err := req.ActiveMM()
+			if err != nil {
+				if f := ic.Task.FDTable().Remove(ic.Task, nfd); f != nil {
+					f.DecRef(ic.Ctx)
+				}
+				if postedAny {
+					ic.Ring.NotifyMultishot(ic, req)
+				}
+				return iouring.Result{Err: err}
+			}
+			if err := writeAcceptAddressIO(ic.Ctx, uio, peer, peerLen, args.Addr, args.AddrLen); err != nil {
+				if f := ic.Task.FDTable().Remove(ic.Task, nfd); f != nil {
+					f.DecRef(ic.Ctx)
+				}
+				if postedAny {
+					ic.Ring.NotifyMultishot(ic, req)
+				}
+				return iouring.Result{Err: err}
+			}
 		}
 
 		resVal := nfd
@@ -903,30 +926,16 @@ func issueIOUringAcceptMultishot(ic *iouring.IssueContext, req *iouring.Request,
 				return iouring.Result{Err: err}
 			}
 			resVal = slot
-		} else if fdt := req.FDTable(); fdt != nil && fdt != ic.Task.FDTable() {
-			acceptedFile := ic.Task.FDTable().Remove(ic.Task, nfd)
-			if acceptedFile == nil {
-				if postedAny {
-					ic.Ring.NotifyMultishot(ic, req)
-				}
-				return iouring.Result{Err: linuxerr.EBADF}
-			}
-			capturedFD, err := fdt.NewFD(ic.Ctx, 0, acceptedFile, kernel.FDFlags{
-				CloseOnExec: args.AcceptFlags&linux.SOCK_CLOEXEC != 0,
-			})
-			acceptedFile.DecRef(ic.Ctx)
-			if err != nil {
-				if postedAny {
-					ic.Ring.NotifyMultishot(ic, req)
-				}
-				return iouring.Result{Err: err}
-			}
-			resVal = capturedFD
 		}
 
-		posted, full := ic.Ring.PostMultishotCQE(ic, req, resVal, 0)
+		var cqeFlags uint32
+		if file.Readiness(eventMaskRead)&eventMaskRead != 0 {
+			cqeFlags |= linux.IORING_CQE_F_SOCK_NONEMPTY
+		}
+
+		posted, full := ic.Ring.PostMultishotCQE(ic, req, resVal, cqeFlags)
 		if full {
-			return iouring.Result{Res: resVal}
+			return iouring.Result{Res: resVal, Flags: cqeFlags}
 		}
 		if posted {
 			postedAny = true
@@ -1010,7 +1019,7 @@ func prepIOUringSendCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 			return linuxerr.EINVAL
 		}
 		var err error
-		to, err = copyInSockAddrPrep(pc, hostarch.Addr(sqe.OffOrAddrOrCmdOp), uint64(addrLen))
+		to, err = copyInSockAddrPrep(pc, req, hostarch.Addr(sqe.OffOrAddrOrCmdOp), uint64(addrLen))
 		if err != nil {
 			return err
 		}
@@ -1071,6 +1080,9 @@ func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req
 	if msg.IovLen > linux.UIO_MAXIOV {
 		return linuxerr.EMSGSIZE
 	}
+	if err := req.ChargePrepBytes(msg.IovLen * 16); err != nil {
+		return err
+	}
 	ranges, err := pc.CopyInIovecs(hostarch.Addr(msg.Iov), int(msg.IovLen))
 	if err != nil {
 		return err
@@ -1078,21 +1090,14 @@ func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req
 
 	var to []byte
 	if msg.NameLen != 0 {
-		to, err = copyInSockAddrPrep(pc, hostarch.Addr(msg.Name), uint64(msg.NameLen))
+		to, err = copyInSockAddrPrep(pc, req, hostarch.Addr(msg.Name), uint64(msg.NameLen))
 		if err != nil {
 			return err
 		}
 	}
 
-	var controlData []byte
-	if msg.ControlLen > 0 {
-		if msg.ControlLen > maxControlLen {
-			return linuxerr.ENOBUFS
-		}
-		controlData = make([]byte, msg.ControlLen)
-		if _, err := pc.CopyInBytes(hostarch.Addr(msg.Control), controlData); err != nil {
-			return linuxerr.EFAULT
-		}
+	if msg.ControlLen > maxControlLen {
+		return linuxerr.ENOBUFS
 	}
 
 	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 &&
@@ -1101,7 +1106,8 @@ func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req
 	req.SetArgs(&sendArgs{
 		Ranges:      ranges,
 		To:          to,
-		ControlData: controlData,
+		ControlAddr: hostarch.Addr(msg.Control),
+		ControlLen:  msg.ControlLen,
 		MsgFlags:    msgFlags,
 		Requested:   totalRangeBytes(ranges),
 		ZeroCopy:    zeroCopy,
@@ -1136,6 +1142,21 @@ func finishSendResult(ic *iouring.IssueContext, req *iouring.Request, args *send
 	}
 }
 
+func cancelIOUringSend(ctx context.Context, req *iouring.Request, offload bool) (iouring.Result, bool) {
+	args, ok := req.Args().(*sendArgs)
+	if !ok || args == nil || args.Done <= 0 {
+		return iouring.Result{}, false
+	}
+	// Preserve partial MSG_WAITALL progress on cancellation, link timeout, or
+	// exit, matching Linux v6.12 io_uring/net.c:io_req_send_cleanup.
+	ic := &iouring.IssueContext{
+		Ctx:        ctx,
+		Ring:       req.Ring(),
+		FromSQPoll: offload,
+	}
+	return finishSendResult(ic, req, args, args.Done, true), true
+}
+
 func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
 	if ic.Task == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
@@ -1148,7 +1169,7 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	if len(args.ControlData) > 0 && !args.ControlSent {
+	if args.ControlLen > 0 && !args.ControlSent {
 		if err := checkTaskFDTable(ic, req); err != nil {
 			return iouring.Result{Err: err}
 		}
@@ -1172,8 +1193,19 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	}
 
 	var controlMessages socket.ControlMessages
-	if len(args.ControlData) > 0 && !args.ControlSent {
-		controlMessages, err = control.Parse(ic.Task, s, args.ControlData, ic.Task.Arch().Width())
+	if args.ControlLen > 0 && !args.ControlSent {
+		ctrlIO, err := req.ActiveMM()
+		if err != nil {
+			return iouring.Result{Err: err}
+		}
+		if args.ControlAddr == 0 {
+			return iouring.Result{Err: linuxerr.EFAULT}
+		}
+		controlData := make([]byte, args.ControlLen)
+		if _, err := ctrlIO.CopyIn(ic.Ctx, args.ControlAddr, controlData, usermem.IOOpts{}); err != nil {
+			return iouring.Result{Err: linuxerr.EFAULT}
+		}
+		controlMessages, err = control.Parse(ic.Task, s, controlData, ic.Task.Arch().Width())
 		if err != nil {
 			return iouring.Result{Err: err}
 		}
@@ -1186,7 +1218,8 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
 	}
 	dontWait := args.MsgFlags&linux.MSG_DONTWAIT != 0
-	waitAll := args.MsgFlags&linux.MSG_WAITALL != 0 && !dontWait && isStreamSocket(s)
+	wantWaitAll := args.MsgFlags&linux.MSG_WAITALL != 0
+	waitAll := wantWaitAll && !dontWait && isStreamSocket(s)
 	sendFlags := int(args.MsgFlags&^linux.MSG_WAITALL) | linux.MSG_DONTWAIT
 
 	n, se := s.SendMsg(ic.Task, src, args.To, sendFlags, false, ktime.Time{}, controlMessages)
@@ -1200,7 +1233,7 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 		args.Done += int64(n)
 		args.Ranges = dropAddrRanges(args.Ranges, int64(n))
 		args.ControlSent = true
-		args.ControlData = nil
+		args.ControlLen = 0
 		if waitAll && args.Done < args.Requested {
 			if se != nil {
 				err := se.ToError()
@@ -1210,26 +1243,27 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 			}
 			return iouring.Result{Err: linuxerr.ErrWouldBlock}
 		}
-		shortIO := isStreamSocket(s) && args.Requested > 0 && args.Done < args.Requested
+		// Linux v6.12 io_uring/net.c sets min_ret only when MSG_WAITALL is set.
+		shortIO := wantWaitAll && args.Requested > 0 && args.Done < args.Requested
 		return finishSendResult(ic, req, args, args.Done, shortIO)
 	}
 
 	if se == nil {
-		shortIO := isStreamSocket(s) && args.Requested > 0 && args.Done < args.Requested
+		shortIO := wantWaitAll && args.Requested > 0 && args.Done < args.Requested
 		return finishSendResult(ic, req, args, args.Done, shortIO)
 	}
 	err = se.ToError()
 	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		if dontWait {
 			if args.Done > 0 {
-				return finishSendResult(ic, req, args, args.Done, isStreamSocket(s) && args.Done < args.Requested)
+				return finishSendResult(ic, req, args, args.Done, wantWaitAll && args.Done < args.Requested)
 			}
 			return iouring.Result{Err: linuxerr.EAGAIN}
 		}
 		return iouring.Result{Err: linuxerr.ErrWouldBlock}
 	}
 	if args.Done > 0 {
-		return finishSendResult(ic, req, args, args.Done, isStreamSocket(s) && args.Done < args.Requested)
+		return finishSendResult(ic, req, args, args.Done, wantWaitAll && args.Done < args.Requested)
 	}
 	return iouring.Result{Err: err}
 }
@@ -1287,6 +1321,18 @@ func prepIOUringRecv(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 	return nil
 }
 
+func cancelIOUringRecv(_ context.Context, req *iouring.Request, _ bool) (iouring.Result, bool) {
+	args, ok := req.Args().(*recvArgs)
+	if !ok || args == nil || args.Done <= 0 {
+		return iouring.Result{}, false
+	}
+	return iouring.Result{
+		Res:     int32(args.Done),
+		Flags:   args.SelectedBufFlags,
+		ShortIO: true,
+	}, true
+}
+
 func issueIOUringRecv(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
 	if ic.Task == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
@@ -1315,7 +1361,8 @@ func issueIOUringRecv(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	dontWait := args.MsgFlags&linux.MSG_DONTWAIT != 0
 	peek := args.MsgFlags&linux.MSG_PEEK != 0
 	stream := isStreamSocket(s)
-	waitAll := args.MsgFlags&linux.MSG_WAITALL != 0 && !dontWait && !peek && stream
+	wantWaitAll := args.MsgFlags&linux.MSG_WAITALL != 0
+	waitAll := wantWaitAll && !dontWait && !peek && stream
 
 	if args.BufferSelect && !args.BufCommitted {
 		// Defer buffer selection until the socket reports readiness (Section 5.3).
@@ -1355,14 +1402,14 @@ func issueIOUringRecv(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 		if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 			if dontWait {
 				if args.Done > 0 {
-					return iouring.Result{Res: int32(args.Done), Flags: args.SelectedBufFlags, ShortIO: stream && args.Done < args.Requested}
+					return iouring.Result{Res: int32(args.Done), Flags: args.SelectedBufFlags, ShortIO: wantWaitAll && args.Done < args.Requested}
 				}
 				return iouring.Result{Err: linuxerr.EAGAIN}
 			}
 			return iouring.Result{Err: linuxerr.ErrWouldBlock}
 		}
 		if args.Done > 0 {
-			return iouring.Result{Res: int32(args.Done), Flags: args.SelectedBufFlags, ShortIO: stream && args.Done < args.Requested}
+			return iouring.Result{Res: int32(args.Done), Flags: args.SelectedBufFlags, ShortIO: wantWaitAll && args.Done < args.Requested}
 		}
 		return iouring.Result{Err: err}
 	}
@@ -1372,7 +1419,7 @@ func issueIOUringRecv(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 		if args.BufferSelect && !args.BufCommitted {
 			ic.Ring.RecycleBuffer(req)
 		}
-		return iouring.Result{Res: 0, ShortIO: args.Requested > 0}
+		return iouring.Result{Res: 0, ShortIO: wantWaitAll && args.Requested > 0}
 	}
 
 	if args.BufferSelect && !args.BufCommitted {
@@ -1392,8 +1439,8 @@ func issueIOUringRecv(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if args.MsgFlags&linux.MSG_ERRQUEUE == 0 && (args.Done > 0 || !stream) && socketHasMoreData(ic.Task, file, s) {
 		cqeFlags |= linux.IORING_CQE_F_SOCK_NONEMPTY
 	}
-	shortIO := (stream && args.Requested > 0 && args.Done < args.Requested) ||
-		(args.MsgFlags&linux.MSG_WAITALL != 0 && mflags&linux.MSG_TRUNC != 0)
+	// Linux v6.12 io_uring/net.c sets min_ret only when MSG_WAITALL is set.
+	shortIO := wantWaitAll && ((args.Requested > 0 && args.Done < args.Requested) || mflags&linux.MSG_TRUNC != 0)
 	return iouring.Result{
 		Res:     int32(args.Done),
 		Flags:   cqeFlags,
@@ -1427,7 +1474,7 @@ func issueIOUringRecvMultishot(ic *iouring.IssueContext, req *iouring.Request, f
 			}
 			return iouring.Result{Err: linuxerr.ErrWouldBlock}
 		}
-		ar, err := ic.Ring.SelectRingBuffer(ic, req, maxLen)
+		ar, err := ic.Ring.SelectBuffer(ic, req, maxLen)
 		if err != nil {
 			if postedAny {
 				ic.Ring.NotifyMultishot(ic, req)
@@ -1556,6 +1603,9 @@ func prepIOUringRecvMsg(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 		if msg.IovLen > linux.UIO_MAXIOV {
 			return linuxerr.EMSGSIZE
 		}
+		if err := req.ChargePrepBytes(msg.IovLen * 16); err != nil {
+			return err
+		}
 		var err error
 		ranges, err = pc.CopyInIovecs(hostarch.Addr(msg.Iov), int(msg.IovLen))
 		if err != nil {
@@ -1582,6 +1632,23 @@ func prepIOUringRecvMsg(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 		PollFirst:    pollFirst,
 	})
 	return nil
+}
+
+func cancelIOUringRecvMsg(ctx context.Context, req *iouring.Request, _ bool) (iouring.Result, bool) {
+	args, ok := req.Args().(*recvMsgArgs)
+	if !ok || args == nil || args.Done <= 0 {
+		return iouring.Result{}, false
+	}
+	if uio, err := req.ActiveMM(); err == nil {
+		if werr := writeBackRecvMsgHeader(ctx, uio, args, nil, 0, nil, 0); werr != nil {
+			return iouring.Result{Err: werr}, true
+		}
+	}
+	return iouring.Result{
+		Res:     int32(args.Done),
+		Flags:   args.SelectedBufFlags,
+		ShortIO: true,
+	}, true
 }
 
 func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
@@ -1617,7 +1684,8 @@ func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring
 	dontWait := args.MsgFlags&linux.MSG_DONTWAIT != 0
 	peek := args.MsgFlags&linux.MSG_PEEK != 0
 	stream := isStreamSocket(s)
-	waitAll := args.MsgFlags&linux.MSG_WAITALL != 0 && !dontWait && !peek && stream
+	wantWaitAll := args.MsgFlags&linux.MSG_WAITALL != 0
+	waitAll := wantWaitAll && !dontWait && !peek && stream
 
 	if args.BufferSelect && !args.BufCommitted {
 		if file.Readiness(eventMaskRead)&eventMaskRead == 0 {
@@ -1665,7 +1733,7 @@ func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring
 					if werr := writeBackRecvMsgHeader(ic.Ctx, uio, args, nil, 0, nil, 0); werr != nil {
 						return iouring.Result{Err: werr}
 					}
-					return iouring.Result{Res: int32(args.Done), Flags: args.SelectedBufFlags, ShortIO: stream && args.Done < args.Requested}
+					return iouring.Result{Res: int32(args.Done), Flags: args.SelectedBufFlags, ShortIO: wantWaitAll && args.Done < args.Requested}
 				}
 				return iouring.Result{Err: linuxerr.EAGAIN}
 			}
@@ -1675,7 +1743,7 @@ func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring
 			if werr := writeBackRecvMsgHeader(ic.Ctx, uio, args, nil, 0, nil, 0); werr != nil {
 				return iouring.Result{Err: werr}
 			}
-			return iouring.Result{Res: int32(args.Done), Flags: args.SelectedBufFlags, ShortIO: stream && args.Done < args.Requested}
+			return iouring.Result{Res: int32(args.Done), Flags: args.SelectedBufFlags, ShortIO: wantWaitAll && args.Done < args.Requested}
 		}
 		return iouring.Result{Err: err}
 	}
@@ -1689,7 +1757,7 @@ func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring
 		if err := writeBackRecvMsgHeader(ic.Ctx, uio, args, sender, senderLen, controlData, mflags); err != nil {
 			return iouring.Result{Err: err}
 		}
-		return iouring.Result{Res: 0, ShortIO: args.Requested > 0}
+		return iouring.Result{Res: 0, ShortIO: wantWaitAll && args.Requested > 0}
 	}
 
 	if args.BufferSelect && !args.BufCommitted {
@@ -1716,8 +1784,8 @@ func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring
 	if args.MsgFlags&linux.MSG_ERRQUEUE == 0 && (args.Done > 0 || !stream) && socketHasMoreData(ic.Task, file, s) {
 		cqeFlags |= linux.IORING_CQE_F_SOCK_NONEMPTY
 	}
-	shortIO := (stream && args.Requested > 0 && args.Done < args.Requested) ||
-		(args.MsgFlags&linux.MSG_WAITALL != 0 && mflags&(linux.MSG_TRUNC|linux.MSG_CTRUNC) != 0)
+	// Linux v6.12 io_uring/net.c sets min_ret only when MSG_WAITALL is set.
+	shortIO := wantWaitAll && ((args.Requested > 0 && args.Done < args.Requested) || mflags&(linux.MSG_TRUNC|linux.MSG_CTRUNC) != 0)
 	return iouring.Result{
 		Res:     int32(args.Done),
 		Flags:   cqeFlags,
@@ -1775,7 +1843,7 @@ func issueIOUringRecvMsgMultishot(ic *iouring.IssueContext, req *iouring.Request
 			}
 			return iouring.Result{Err: linuxerr.ErrWouldBlock}
 		}
-		ar, err := ic.Ring.SelectRingBuffer(ic, req, maxIOUringRWCount)
+		ar, err := ic.Ring.SelectBuffer(ic, req, maxIOUringRWCount)
 		if err != nil {
 			if postedAny {
 				ic.Ring.NotifyMultishot(ic, req)

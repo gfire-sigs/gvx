@@ -227,7 +227,7 @@ func issueIOUringFixedFDInstall(ic *iouring.IssueContext, req *iouring.Request) 
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	fdt := taskOrCapturedFDTable(ic, req)
+	fdt := req.AcquireInstallFDTable(ic.Task)
 	if fdt == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}

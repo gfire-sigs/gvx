@@ -46,6 +46,7 @@ type Limits struct {
 	MaxPbufLegacyBuffers     int
 	MaxPbufRingEntries       int
 	MaxRegisteredBufferBytes uint64
+	MaxPrepCopyBytes         uint64
 	SQPollIdleMax            time.Duration
 }
 
@@ -65,6 +66,7 @@ func DefaultLimits() Limits {
 		MaxPbufLegacyBuffers:     65536,
 		MaxPbufRingEntries:       262144,
 		MaxRegisteredBufferBytes: 1 << 30,
+		MaxPrepCopyBytes:         16 << 20,
 		SQPollIdleMax:            time.Second,
 	}
 }
@@ -118,6 +120,9 @@ func normalizeLimits(l Limits) (Limits, error) {
 	if l.MaxRegisteredBufferBytes == 0 {
 		l.MaxRegisteredBufferBytes = def.MaxRegisteredBufferBytes
 	}
+	if l.MaxPrepCopyBytes == 0 {
+		l.MaxPrepCopyBytes = def.MaxPrepCopyBytes
+	}
 	if l.SQPollIdleMax == 0 {
 		l.SQPollIdleMax = def.SQPollIdleMax
 	}
@@ -161,6 +166,9 @@ type Registry struct {
 
 	// +checklocks:mu
 	registeredBufferBytes uint64
+
+	// +checklocks:mu
+	prepCopyBytes uint64
 
 	// +checklocks:mu
 	fixedBuffers int
@@ -999,4 +1007,51 @@ func (reg *Registry) registeredBufferBytesCount() uint64 {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	return reg.registeredBufferBytes
+}
+
+// tryReservePrepCopyBytes reserves n bytes of prep-time copied guest data
+// against the per-sandbox MaxPrepCopyBytes cap.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryReservePrepCopyBytes(n uint64) error {
+	if reg == nil || n == 0 {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if n > reg.limits.MaxPrepCopyBytes || reg.prepCopyBytes > reg.limits.MaxPrepCopyBytes-n {
+		return linuxerr.ENOMEM
+	}
+	reg.prepCopyBytes += n
+	return nil
+}
+
+// releasePrepCopyBytes returns n bytes of prep-time copied guest data to the
+// per-sandbox budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releasePrepCopyBytes(n uint64) {
+	if reg == nil || n == 0 {
+		return
+	}
+	reg.mu.Lock()
+	if reg.prepCopyBytes >= n {
+		reg.prepCopyBytes -= n
+	} else {
+		reg.prepCopyBytes = 0
+	}
+	reg.mu.Unlock()
+}
+
+// prepCopyBytesCount returns total bytes currently charged to
+// MaxPrepCopyBytes across this sandbox.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) prepCopyBytesCount() uint64 {
+	if reg == nil {
+		return 0
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.prepCopyBytes
 }

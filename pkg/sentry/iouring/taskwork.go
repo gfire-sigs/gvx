@@ -561,11 +561,11 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 	if t == nil ||
 		(req.id.hasMM && t.MemoryManager() != req.id.mm) ||
 		(req.id.tg != nil && t.ThreadGroup() != req.id.tg) {
-		req.finishFromIssuing(t, Result{Err: linuxerr.ECANCELED}, true)
+		req.finishFromIssuing(t, req.canceledResult(t, false), true)
 		return
 	}
 	if req.cancelled.Load() != 0 {
-		req.finishFromIssuing(t, Result{Err: linuxerr.ECANCELED}, true)
+		req.finishFromIssuing(t, req.canceledResult(t, false), true)
 		return
 	}
 

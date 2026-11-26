@@ -429,7 +429,8 @@ func TestIOUringMsgRingSendFDAndReadFixed(t *testing.T) {
 			return err
 		}
 
-		// 2. Allocated slot via IORING_FILE_INDEX_ALLOC.
+		// 2. Allocated slot via IORING_FILE_INDEX_ALLOC returns the allocated
+		// slot in both the source CQE and the target CQE (Linux io_uring/msg_ring.c).
 		cqe, err = submitA(linux.IOUringSqe{
 			Opcode:           linux.IORING_OP_MSG_RING,
 			Fd:               ringBFD,
@@ -437,15 +438,15 @@ func TestIOUringMsgRingSendFDAndReadFixed(t *testing.T) {
 			OffOrAddrOrCmdOp: 0x502,
 			UserData:         2,
 		}, 0, linux.IORING_FILE_INDEX_ALLOC, 0)
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("SEND_FD alloc src = (%+v, %v), want Res=0", cqe, err)
+		if err != nil || cqe.Res < 0 || cqe.Res == 2 {
+			return fmt.Errorf("SEND_FD alloc src = (%+v, %v), want allocated slot != 2", cqe, err)
 		}
 		bCQE, err = getUserCQEByMask(task, ringsB, paramsB, cqB)
 		if err != nil {
 			return err
 		}
-		if bCQE.UserData != 0x502 || bCQE.Res < 0 || bCQE.Res == 2 {
-			return fmt.Errorf("SEND_FD alloc target = %+v, want valid slot != 2", bCQE)
+		if bCQE.UserData != 0x502 || bCQE.Res != cqe.Res {
+			return fmt.Errorf("SEND_FD alloc target = %+v, want {UD=0x502 Res=%d}", bCQE, cqe.Res)
 		}
 		cqB++
 		if err := putUserU32(task, ringsB+hostarch.Addr(paramsB.CqOff.Head), cqB); err != nil {
@@ -518,7 +519,8 @@ func TestIOUringMsgRingSendFDAndReadFixed(t *testing.T) {
 		}{
 			{"self SEND_FD", ringAFD, 0, 1, 0, 0, -int32(linuxerr.EINVAL.Errno())},
 			{"empty src slot", ringBFD, 0, linux.IORING_FILE_INDEX_ALLOC, 1, 0, -int32(linuxerr.EBADF.Errno())},
-			{"no fixed table on target", ringNoTableFD, 0, linux.IORING_FILE_INDEX_ALLOC, 0, 0, -int32(linuxerr.ENXIO.Errno())},
+			{"no fixed table on target (alloc)", ringNoTableFD, 0, linux.IORING_FILE_INDEX_ALLOC, 0, 0, -int32(linuxerr.ENFILE.Errno())},
+			{"no fixed table on target (explicit)", ringNoTableFD, 0, 1, 0, 0, -int32(linuxerr.ENXIO.Errno())},
 			{"nonzero len", ringBFD, 0, 1, 0, 1, -int32(linuxerr.EINVAL.Errno())},
 			{"FLAGS_PASS invalid on SEND_FD", ringBFD, linux.IORING_MSG_RING_FLAGS_PASS, 1, 0, 0, -int32(linuxerr.EINVAL.Errno())},
 		}

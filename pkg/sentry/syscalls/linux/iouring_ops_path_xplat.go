@@ -191,11 +191,18 @@ func dropIOUringFile(ic *iouring.IssueContext, req *iouring.Request, f *vfs.File
 	f.DecRef(ic.Ctx)
 }
 
-func copyInIOUringPath(pc iouring.PrepContext, addr hostarch.Addr) (string, error) {
+func copyInIOUringPath(pc iouring.PrepContext, req *iouring.Request, addr hostarch.Addr) (string, error) {
 	if addr == 0 {
 		return "", linuxerr.EFAULT
 	}
-	return pc.CopyInString(addr, linux.PATH_MAX)
+	path, err := pc.CopyInString(addr, linux.PATH_MAX)
+	if err != nil {
+		return "", err
+	}
+	if err := req.ChargePrepBytes(uint64(len(path))); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 func copyInIOUringOpenHow(pc iouring.PrepContext, addr hostarch.Addr, size uint) (linux.OpenHow, error) {
@@ -338,7 +345,7 @@ func prepIOUringOpenat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouri
 	if fileIndex != 0 && flags&linux.O_CLOEXEC != 0 {
 		return linuxerr.EINVAL
 	}
-	path, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
+	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
@@ -392,7 +399,7 @@ func prepIOUringOpenat2(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 	if how.Resolve&linux.RESOLVE_CACHED != 0 && how.Flags&(linux.O_TRUNC|linux.O_CREAT|linux.O_TMPFILE) != 0 {
 		return linuxerr.EAGAIN
 	}
-	path, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
+	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
@@ -450,7 +457,7 @@ func issueIOUringOpenat(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		return iouring.Result{Res: slot}
 	}
 
-	fdt := taskOrCapturedFDTable(ic, req)
+	fdt := req.AcquireInstallFDTable(ic.Task)
 	if fdt == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
@@ -483,7 +490,7 @@ func prepIOUringStatx(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iourin
 	if mask&linux.STATX__RESERVED != 0 {
 		return linuxerr.EINVAL
 	}
-	path, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
+	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
@@ -581,11 +588,11 @@ func prepIOUringRenameat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iou
 	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	oldPath, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
+	oldPath, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
-	newPath, err := copyInIOUringPath(pc, hostarch.Addr(sqe.OffOrAddrOrCmdOp))
+	newPath, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.OffOrAddrOrCmdOp))
 	if err != nil {
 		return err
 	}
@@ -642,7 +649,7 @@ func prepIOUringUnlinkat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iou
 	if flags&^linux.AT_REMOVEDIR != 0 {
 		return linuxerr.EINVAL
 	}
-	path, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
+	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
@@ -690,7 +697,7 @@ func prepIOUringMkdirat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 	if sqe.OffOrAddrOrCmdOp != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	path, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
+	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
@@ -736,14 +743,14 @@ func prepIOUringSymlinkat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *io
 	if sqe.Len != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	target, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
+	target, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
 	if len(target) == 0 {
 		return linuxerr.ENOENT
 	}
-	linkPath, err := copyInIOUringPath(pc, hostarch.Addr(sqe.OffOrAddrOrCmdOp))
+	linkPath, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.OffOrAddrOrCmdOp))
 	if err != nil {
 		return err
 	}
@@ -790,11 +797,11 @@ func prepIOUringLinkat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouri
 	if flags&^(linux.AT_EMPTY_PATH|linux.AT_SYMLINK_FOLLOW) != 0 {
 		return linuxerr.EINVAL
 	}
-	oldPath, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
+	oldPath, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
-	newPath, err := copyInIOUringPath(pc, hostarch.Addr(sqe.OffOrAddrOrCmdOp))
+	newPath, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.OffOrAddrOrCmdOp))
 	if err != nil {
 		return err
 	}

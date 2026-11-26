@@ -114,13 +114,14 @@ type OpArgs interface {
 
 // OpDesc describes one registered io_uring opcode.
 type OpDesc struct {
-	Name      string
-	Class     ExecClass
-	NeedsTask bool
-	PollMask  waiter.EventMask
-	Caps      OpCaps
-	Prep      func(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error
-	Issue     func(ic *IssueContext, req *Request) Result
+	Name         string
+	Class        ExecClass
+	NeedsTask    bool
+	PollMask     waiter.EventMask
+	Caps         OpCaps
+	Prep         func(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error
+	Issue        func(ic *IssueContext, req *Request) Result
+	CancelResult func(ctx context.Context, req *Request, offload bool) (Result, bool)
 }
 
 // Code-only registries filled once from package init functions.

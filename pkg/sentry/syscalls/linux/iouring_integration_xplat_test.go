@@ -201,7 +201,9 @@ func TestIOUringIntegrationSpliceTeeFixedAndPipeDirect(t *testing.T) {
 			return err
 		}
 
-		// PIPE direct without registered table returns -ENXIO.
+		// PIPE direct without registered table returns -ENFILE for
+		// IORING_FILE_INDEX_ALLOC (Linux io_file_bitmap_get) and -ENXIO for an
+		// explicit slot (Linux io_install_fixed_file).
 		pipeOutAddr := h.scratch + 2048
 		cqe, err := ring.submitAndWait(rawIOUringSQE{
 			opcode:   linux.IORING_OP_PIPE,
@@ -209,8 +211,17 @@ func TestIOUringIntegrationSpliceTeeFixedAndPipeDirect(t *testing.T) {
 			spliceFD: -1,
 			userData: 1,
 		})
+		if err != nil || cqe.Res != -int32(linuxerr.ENFILE.Errno()) {
+			return fmt.Errorf("pipe(ALLOC, no table) = (%+v, %v), want -ENFILE", cqe, err)
+		}
+		cqe, err = ring.submitAndWait(rawIOUringSQE{
+			opcode:   linux.IORING_OP_PIPE,
+			addr:     uint64(pipeOutAddr),
+			spliceFD: 1,
+			userData: 11,
+		})
 		if err != nil || cqe.Res != -int32(linuxerr.ENXIO.Errno()) {
-			return fmt.Errorf("pipe(ALLOC, no table) = (%+v, %v), want -ENXIO", cqe, err)
+			return fmt.Errorf("pipe(explicit, no table) = (%+v, %v), want -ENXIO", cqe, err)
 		}
 
 		// Register 6 sparse fixed slots.

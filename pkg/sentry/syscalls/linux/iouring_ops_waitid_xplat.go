@@ -265,14 +265,13 @@ func issueIOUringWaitid(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		if err != kernel.ErrNoWaitableEvent {
 			return true, iouring.Result{Err: err}
 		}
-		if args.Options&linux.WNOHANG != 0 {
+		// Linux kernel/exit.c:kernel_waitid sets WNOHANG when the pidfd carries
+		// O_NONBLOCK, zeroing *infop and returning 0 instead of EAGAIN.
+		if args.Options&linux.WNOHANG != 0 || args.PIDFDNonBlock {
 			if copyErr := copyOutWaitidSigInfo(ic.Ctx, req.DataIO(), args.InfoP, nil); copyErr != nil {
 				return true, iouring.Result{Err: copyErr}
 			}
 			return true, iouring.Result{Res: 0}
-		}
-		if args.PIDFDNonBlock {
-			return true, iouring.Result{Err: linuxerr.EAGAIN}
 		}
 		return false, iouring.Result{}
 	}

@@ -830,7 +830,8 @@ func testPathXattr() error {
 		return fmt.Errorf("GETXATTR = (%+v, %q, %v), want %q", cqe, out[:max(0, int(cqe.Res))], err, val)
 	}
 
-	// FSETXATTR with XATTR_REPLACE and FGETXATTR via direct descriptor.
+	// Linux v6.12 io_uring/xattr.c rejects IOSQE_FIXED_FILE on FSETXATTR and
+	// FGETXATTR with -EBADF; regular descriptors succeed with XATTR_REPLACE.
 	if err := registerSparseFileTable(r, 2); err != nil {
 		return err
 	}
@@ -846,7 +847,7 @@ func testPathXattr() error {
 		return fmt.Errorf("OPENAT direct for fxattr = (%+v, %v)", cqe, err)
 	}
 
-	val2 := []byte("replaced-via-fixed-fd")
+	val2 := []byte("replaced-via-fd")
 	cqe, err = pathSubmitOne(r, ioUringSQE{
 		Opcode:   ioRingOpFsetxattr,
 		Flags:    ioSQEFixedFile,
@@ -857,8 +858,8 @@ func testPathXattr() error {
 		OpFlags:  uapiXattrReplace,
 		UserData: 6,
 	})
-	if err != nil || cqe.Res != 0 {
-		return fmt.Errorf("FSETXATTR fixed REPLACE = (%+v, %v)", cqe, err)
+	if err != nil || cqe.Res != -int32(unix.EBADF) {
+		return fmt.Errorf("FSETXATTR fixed REPLACE = (%+v, %v), want -EBADF", cqe, err)
 	}
 	cqe, err = pathSubmitOne(r, ioUringSQE{
 		Opcode:   ioRingOpFgetxattr,
@@ -869,8 +870,37 @@ func testPathXattr() error {
 		Len:      uint32(len(out)),
 		UserData: 7,
 	})
+	if err != nil || cqe.Res != -int32(unix.EBADF) {
+		return fmt.Errorf("FGETXATTR fixed = (%+v, %v), want -EBADF", cqe, err)
+	}
+
+	regFD, err := unix.Open(filePath, unix.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open for fxattr: %w", err)
+	}
+	defer unix.Close(regFD)
+	cqe, err = pathSubmitOne(r, ioUringSQE{
+		Opcode:   ioRingOpFsetxattr,
+		FD:       int32(regFD),
+		Addr:     uint64(uintptr(unsafe.Pointer(&cname[0]))),
+		Off:      uint64(uintptr(unsafe.Pointer(&val2[0]))),
+		Len:      uint32(len(val2)),
+		OpFlags:  uapiXattrReplace,
+		UserData: 8,
+	})
+	if err != nil || cqe.Res != 0 {
+		return fmt.Errorf("FSETXATTR REPLACE = (%+v, %v)", cqe, err)
+	}
+	cqe, err = pathSubmitOne(r, ioUringSQE{
+		Opcode:   ioRingOpFgetxattr,
+		FD:       int32(regFD),
+		Addr:     uint64(uintptr(unsafe.Pointer(&cname[0]))),
+		Off:      uint64(uintptr(unsafe.Pointer(&out[0]))),
+		Len:      uint32(len(out)),
+		UserData: 9,
+	})
 	if err != nil || cqe.Res != int32(len(val2)) || !bytes.Equal(out[:cqe.Res], val2) {
-		return fmt.Errorf("FGETXATTR fixed = (%+v, %q, %v), want %q", cqe, out[:max(0, int(cqe.Res))], err, val2)
+		return fmt.Errorf("FGETXATTR = (%+v, %q, %v), want %q", cqe, out[:max(0, int(cqe.Res))], err, val2)
 	}
 	return nil
 }

@@ -166,6 +166,9 @@ func prepIOUringFutexWaitv(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 	}
 
 	elemSize := (*linux.FutexWaitv)(nil).SizeBytes()
+	if err := req.ChargePrepBytes(uint64(nr) * uint64(elemSize)); err != nil {
+		return err
+	}
 	raw := make([]byte, int(nr)*elemSize)
 	if _, err := pc.CopyInBytes(baseAddr, raw); err != nil {
 		return linuxerr.EFAULT
@@ -211,13 +214,16 @@ func issueIOUringFutexWake(ic *iouring.IssueContext, req *iouring.Request) iouri
 	if fm == nil || m == nil {
 		return iouring.Result{Err: linuxerr.EFAULT}
 	}
-	// Linux io_uring/futex.c:io_futex_wake returns 0 when nr_wake is 0.
+	// Linux io_uring/futex.c:io_futex_wake passes iof->futex_val as signed
+	// int nr_wake to futex_wake(..., FLAGS_STRICT | flags, ...). Zero returns
+	// 0 immediately; values above INT_MAX become negative, so the core
+	// futex_wake loop ("if (++ret >= nr_wake) break;") wakes at most 1 waiter.
 	if args.Val == 0 {
 		return iouring.Result{Res: 0}
 	}
 	nrWake := int(args.Val)
 	if args.Val > math.MaxInt32 {
-		nrWake = math.MaxInt32
+		nrWake = 1
 	}
 	target := mmFutexTarget{Context: ic.Ctx, m: m}
 	n, err := fm.Wake(target, args.Addr, args.Private, args.Mask, nrWake)

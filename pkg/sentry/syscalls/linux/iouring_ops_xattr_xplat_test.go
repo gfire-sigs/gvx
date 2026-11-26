@@ -248,13 +248,13 @@ func TestIOUringXattrSetGetAndFixedFile(t *testing.T) {
 			return fmt.Errorf("GETXATTR value = %q, want %q", got, "hello-xattr")
 		}
 
-		// FSETXATTR via IOSQE_FIXED_FILE with XATTR_REPLACE updates value, FGETXATTR via fixed file reads it.
+		// Linux v6.12 io_uring/xattr.c rejects IOSQE_FIXED_FILE on FSETXATTR and FGETXATTR with -EBADF.
 		if _, err := task.CopyOutBytes(valAddr, []byte("updated-fixed")); err != nil {
 			return err
 		}
 		cqe, err = ring.submitAndWait(rawIOUringSQE{
 			opcode:   linux.IORING_OP_FSETXATTR,
-			flags:    linux.IOSQE_FIXED_FILE | linux.IOSQE_ASYNC,
+			flags:    linux.IOSQE_FIXED_FILE,
 			fd:       0,
 			addr:     uint64(nameAddr),
 			off:      uint64(valAddr),
@@ -262,20 +262,47 @@ func TestIOUringXattrSetGetAndFixedFile(t *testing.T) {
 			opFlags:  linux.XATTR_REPLACE,
 			userData: 7,
 		})
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("FSETXATTR fixed REPLACE = (%+v, %v)", cqe, err)
+		if err != nil || cqe.Res != -int32(linuxerr.EBADF.Errno()) {
+			return fmt.Errorf("FSETXATTR fixed = (%+v, %v), want -EBADF", cqe, err)
 		}
 		cqe, err = ring.submitAndWait(rawIOUringSQE{
 			opcode:   linux.IORING_OP_FGETXATTR,
-			flags:    linux.IOSQE_FIXED_FILE | linux.IOSQE_ASYNC,
+			flags:    linux.IOSQE_FIXED_FILE,
 			fd:       0,
 			addr:     uint64(nameAddr),
 			off:      uint64(outAddr),
 			length:   32,
 			userData: 8,
 		})
+		if err != nil || cqe.Res != -int32(linuxerr.EBADF.Errno()) {
+			return fmt.Errorf("FGETXATTR fixed = (%+v, %v), want -EBADF", cqe, err)
+		}
+
+		// FSETXATTR with XATTR_REPLACE updates value on a regular fd, and FGETXATTR reads it.
+		cqe, err = ring.submitAndWait(rawIOUringSQE{
+			opcode:   linux.IORING_OP_FSETXATTR,
+			flags:    linux.IOSQE_ASYNC,
+			fd:       fd,
+			addr:     uint64(nameAddr),
+			off:      uint64(valAddr),
+			length:   13,
+			opFlags:  linux.XATTR_REPLACE,
+			userData: 81,
+		})
+		if err != nil || cqe.Res != 0 {
+			return fmt.Errorf("FSETXATTR REPLACE = (%+v, %v)", cqe, err)
+		}
+		cqe, err = ring.submitAndWait(rawIOUringSQE{
+			opcode:   linux.IORING_OP_FGETXATTR,
+			flags:    linux.IOSQE_ASYNC,
+			fd:       fd,
+			addr:     uint64(nameAddr),
+			off:      uint64(outAddr),
+			length:   32,
+			userData: 82,
+		})
 		if err != nil || cqe.Res != 13 {
-			return fmt.Errorf("FGETXATTR fixed = (%+v, %v), want 13", cqe, err)
+			return fmt.Errorf("FGETXATTR = (%+v, %v), want 13", cqe, err)
 		}
 		got2 := make([]byte, 13)
 		if _, err := task.CopyInBytes(outAddr, got2); err != nil {

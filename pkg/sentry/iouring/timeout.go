@@ -602,10 +602,10 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 							if masterRef {
 								defer r.vfsfd.DecRef(ctx)
 							}
-							master.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+							master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
 						}()
 					} else {
-						master.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+						master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
 					}
 				} else if wctx := master.workerCtx.Load(); wctx != nil {
 					wctx.Interrupt()

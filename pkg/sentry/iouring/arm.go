@@ -63,7 +63,7 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 		return
 	}
 	if req.cancelled.Load() != 0 {
-		req.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
+		req.finishFromIssuing(ctx, req.canceledResult(ctx, false), true)
 		return
 	}
 
@@ -87,7 +87,7 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 	// upcoming task-work retry obeys the lost-wake-free retry invariant (N1).
 	if req.woken.Load() != 0 || file.Readiness(mask)&mask != 0 {
 		if req.cancelled.Load() != 0 {
-			req.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
+			req.finishFromIssuing(ctx, req.canceledResult(ctx, false), true)
 			return
 		}
 		if req.tryEnqueueFromIssuing() {
@@ -160,7 +160,7 @@ func (req *Request) rearmPollTarget(ctx context.Context, file *vfs.FileDescripti
 		return
 	}
 	if req.cancelled.Load() != 0 {
-		req.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
+		req.finishFromIssuing(ctx, req.canceledResult(ctx, false), true)
 		return
 	}
 	if !req.tryArmFromIssuing() {

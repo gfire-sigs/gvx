@@ -197,26 +197,55 @@ func TestAsyncCancelFDMatchesUnresolvedDeferredRequest(t *testing.T) {
 		t.Fatal("registerInflight(fixReq) failed")
 	}
 
+	// Matching Linux v6.12 io_uring/cancel.c:io_cancel_req_match, CANCEL_FD
+	// only matches requests whose req.file has already been assigned and never
+	// inspects req.id.fdTable of unresolved deferred requests.
 	res := r.tryCancel(ctx, nil, &cancelCriteria{
 		flags: linux.IORING_ASYNC_CANCEL_FD,
 		file:  f1,
 	})
-	if res.Err != nil || res.Res != 0 {
-		t.Fatalf("tryCancel(FD regular unresolved) = %+v, want {Res:0 Err:nil}", res)
+	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
+		t.Fatalf("tryCancel(FD regular unresolved) = %+v, want -ENOENT", res)
 	}
-	if got := regReq.state.Load(); got != reqDone {
-		t.Fatalf("regReq state = %d, want reqDone", got)
-	}
-	if got := fixReq.state.Load(); got != reqDeferred {
-		t.Fatalf("fixReq state = %d, want reqDeferred (untouched)", got)
+	if got := regReq.state.Load(); got != reqDeferred {
+		t.Fatalf("regReq state = %d, want reqDeferred", got)
 	}
 
 	res = r.tryCancel(ctx, nil, &cancelCriteria{
 		flags: linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED,
 		file:  f2,
 	})
+	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
+		t.Fatalf("tryCancel(FD_FIXED unresolved) = %+v, want -ENOENT", res)
+	}
+	if got := fixReq.state.Load(); got != reqDeferred {
+		t.Fatalf("fixReq state = %d, want reqDeferred", got)
+	}
+
+	// Once req.file is assigned (under r.mu), CANCEL_FD matches and cancels it.
+	r.mu.Lock()
+	f1.IncRef()
+	regReq.file = f1
+	r.mu.Unlock()
+
+	res = r.tryCancel(ctx, nil, &cancelCriteria{
+		flags: linux.IORING_ASYNC_CANCEL_FD,
+		file:  f1,
+	})
 	if res.Err != nil || res.Res != 0 {
-		t.Fatalf("tryCancel(FD_FIXED unresolved) = %+v, want {Res:0 Err:nil}", res)
+		t.Fatalf("tryCancel(FD regular resolved) = %+v, want {Res:0 Err:nil}", res)
+	}
+	if got := regReq.state.Load(); got != reqDone {
+		t.Fatalf("regReq state = %d, want reqDone", got)
+	}
+
+	// Cancel remaining fixReq by userdata so inflight drains cleanly.
+	res = r.tryCancel(ctx, nil, &cancelCriteria{
+		flags:    linux.IORING_ASYNC_CANCEL_USERDATA,
+		userData: 702,
+	})
+	if res.Err != nil || res.Res != 0 {
+		t.Fatalf("tryCancel(USERDATA unresolved) = %+v, want {Res:0 Err:nil}", res)
 	}
 	if got := fixReq.state.Load(); got != reqDone {
 		t.Fatalf("fixReq state = %d, want reqDone", got)

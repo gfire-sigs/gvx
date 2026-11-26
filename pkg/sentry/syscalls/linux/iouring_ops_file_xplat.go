@@ -576,10 +576,10 @@ func issueIOUringSpliceOrTee(ic *iouring.IssueContext, req *iouring.Request, isT
 
 	n, err := attempt()
 	if n > 0 {
-		return iouring.Result{Res: int32(n)}
+		return iouring.Result{Res: int32(n), ShortIO: args.Count > 0 && n < args.Count}
 	}
 	if err == nil || err == io.EOF {
-		return iouring.Result{Res: 0}
+		return iouring.Result{Res: 0, ShortIO: args.Count > 0}
 	}
 	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
 		sendIOUringSignal(ic, linux.SIGXFSZ)
@@ -595,7 +595,7 @@ func issueIOUringSpliceOrTee(ic *iouring.IssueContext, req *iouring.Request, isT
 		return iouring.Result{Err: linuxerr.EAGAIN}
 	}
 
-	pollFile, pollMask, retryRes, done := selectSpliceWaitTarget(ic, inFile, outFile, attempt)
+	pollFile, pollMask, retryRes, done := selectSpliceWaitTarget(ic, inFile, outFile, args.Count, attempt)
 	if done {
 		return retryRes
 	}
@@ -613,6 +613,7 @@ func issueIOUringSpliceOrTee(ic *iouring.IssueContext, req *iouring.Request, isT
 func selectSpliceWaitTarget(
 	ic *iouring.IssueContext,
 	inFile, outFile *vfs.FileDescription,
+	requested int64,
 	attempt func() (int64, error),
 ) (*vfs.FileDescription, waiter.EventMask, iouring.Result, bool) {
 	if inFile.Readiness(eventMaskRead)&eventMaskRead == 0 {
@@ -624,10 +625,10 @@ func selectSpliceWaitTarget(
 	// Both ends reported readiness; retry once before selecting a target.
 	n, err := attempt()
 	if n > 0 {
-		return nil, 0, iouring.Result{Res: int32(n)}, true
+		return nil, 0, iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}, true
 	}
 	if err == nil || err == io.EOF {
-		return nil, 0, iouring.Result{Res: 0}, true
+		return nil, 0, iouring.Result{Res: 0, ShortIO: requested > 0}, true
 	}
 	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
 		sendIOUringSignal(ic, linux.SIGXFSZ)
@@ -662,9 +663,6 @@ func prepIOUringPipe(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
 	if ic.Task == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-	if fdt := req.FDTable(); fdt != nil && ic.Task.FDTable() != fdt {
-		return iouring.Result{Err: linuxerr.ECANCELED}
 	}
 	args, ok := req.Args().(*pipeArgs)
 	if !ok || args == nil {

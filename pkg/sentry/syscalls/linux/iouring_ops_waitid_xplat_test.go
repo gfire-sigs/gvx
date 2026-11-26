@@ -469,7 +469,15 @@ func TestIOUringWaitidPIDFDAndValidation(t *testing.T) {
 			return fmt.Errorf("PIDFDOpen(blocking): %w", err)
 		}
 
-		// Nonblocking pidfd returns EAGAIN immediately while child is running.
+		// Nonblocking pidfd maps to WNOHANG (Linux kernel/exit.c:kernel_waitid):
+		// zero *infop and return 0 immediately while child is still running.
+		sentinel := make([]byte, (*linux.SignalInfo)(nil).SizeBytes())
+		for i := range sentinel {
+			sentinel[i] = 0x5a
+		}
+		if _, err := task.CopyOutBytes(sigAddr, sentinel); err != nil {
+			return err
+		}
 		if err := putUserWaitidSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
 			Opcode:           linux.IORING_OP_WAITID,
 			Fd:               int32(nbPIDFD),
@@ -490,8 +498,17 @@ func TestIOUringWaitidPIDFDAndValidation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if cqe.Res != -int32(linuxerr.EAGAIN.Errno()) {
-			return fmt.Errorf("nonblock P_PIDFD cqe = %+v, want -EAGAIN", cqe)
+		if cqe.Res != 0 {
+			return fmt.Errorf("nonblock P_PIDFD cqe = %+v, want Res=0", cqe)
+		}
+		gotSI := make([]byte, (*linux.SignalInfo)(nil).SizeBytes())
+		if _, err := task.CopyInBytes(sigAddr, gotSI); err != nil {
+			return err
+		}
+		for i, b := range gotSI {
+			if b != 0 {
+				return fmt.Errorf("nonblock P_PIDFD siginfo[%d] = 0x%x, want 0", i, b)
+			}
 		}
 		cq++
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cq); err != nil {

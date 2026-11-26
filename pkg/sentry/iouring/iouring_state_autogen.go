@@ -659,6 +659,7 @@ func (l *Limits) StateFields() []string {
 		"MaxPbufLegacyBuffers",
 		"MaxPbufRingEntries",
 		"MaxRegisteredBufferBytes",
+		"MaxPrepCopyBytes",
 		"SQPollIdleMax",
 	}
 }
@@ -681,7 +682,8 @@ func (l *Limits) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(10, &l.MaxPbufLegacyBuffers)
 	stateSinkObject.SaveInt(11, &l.MaxPbufRingEntries)
 	stateSinkObject.SaveUint64(12, &l.MaxRegisteredBufferBytes)
-	stateSinkObject.Save(13, &l.SQPollIdleMax)
+	stateSinkObject.SaveUint64(13, &l.MaxPrepCopyBytes)
+	stateSinkObject.Save(14, &l.SQPollIdleMax)
 }
 
 func (l *Limits) afterLoad(context.Context) {}
@@ -701,7 +703,8 @@ func (l *Limits) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.LoadInt(10, &l.MaxPbufLegacyBuffers)
 	stateSourceObject.LoadInt(11, &l.MaxPbufRingEntries)
 	stateSourceObject.LoadUint64(12, &l.MaxRegisteredBufferBytes)
-	stateSourceObject.Load(13, &l.SQPollIdleMax)
+	stateSourceObject.LoadUint64(13, &l.MaxPrepCopyBytes)
+	stateSourceObject.Load(14, &l.SQPollIdleMax)
 }
 
 func (reg *Registry) StateTypeName() string {
@@ -720,6 +723,7 @@ func (reg *Registry) StateFields() []string {
 		"pbufLegacyBuffers",
 		"pbufRingEntries",
 		"registeredBufferBytes",
+		"prepCopyBytes",
 		"fixedBuffers",
 		"fixedBufLockedByUID",
 		"sqPollRings",
@@ -742,10 +746,11 @@ func (reg *Registry) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(7, &reg.pbufLegacyBuffers)
 	stateSinkObject.SaveInt(8, &reg.pbufRingEntries)
 	stateSinkObject.SaveUint64(9, &reg.registeredBufferBytes)
-	stateSinkObject.SaveInt(10, &reg.fixedBuffers)
-	stateSinkObject.Save(11, &reg.fixedBufLockedByUID)
-	stateSinkObject.SaveInt(12, &reg.sqPollRings)
-	stateSinkObject.Save(13, &reg.tasks)
+	stateSinkObject.SaveUint64(10, &reg.prepCopyBytes)
+	stateSinkObject.SaveInt(11, &reg.fixedBuffers)
+	stateSinkObject.Save(12, &reg.fixedBufLockedByUID)
+	stateSinkObject.SaveInt(13, &reg.sqPollRings)
+	stateSinkObject.Save(14, &reg.tasks)
 }
 
 // +checklocksignore
@@ -760,10 +765,11 @@ func (reg *Registry) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.LoadInt(7, &reg.pbufLegacyBuffers)
 	stateSourceObject.LoadInt(8, &reg.pbufRingEntries)
 	stateSourceObject.LoadUint64(9, &reg.registeredBufferBytes)
-	stateSourceObject.LoadInt(10, &reg.fixedBuffers)
-	stateSourceObject.Load(11, &reg.fixedBufLockedByUID)
-	stateSourceObject.LoadInt(12, &reg.sqPollRings)
-	stateSourceObject.Load(13, &reg.tasks)
+	stateSourceObject.LoadUint64(10, &reg.prepCopyBytes)
+	stateSourceObject.LoadInt(11, &reg.fixedBuffers)
+	stateSourceObject.Load(12, &reg.fixedBufLockedByUID)
+	stateSourceObject.LoadInt(13, &reg.sqPollRings)
+	stateSourceObject.Load(14, &reg.tasks)
 	stateSourceObject.AfterLoadTo(reg)
 }
 

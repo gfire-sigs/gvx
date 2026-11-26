@@ -601,12 +601,14 @@ func (r *Ring) rollbackAllocSlot(ctx context.Context, slot uint32, expected *rsr
 }
 
 // allocFreeSlotLocked finds the lowest empty slot inside [allocStart, allocEnd)
-// and installs node there.
+// and installs node there. Returns ENFILE when no fixed file table is
+// registered or when no free slot exists, matching Linux v6.12
+// io_uring/filetable.c:io_file_bitmap_get.
 //
 // +checklocks:r.tableMu
 func (r *Ring) allocFreeSlotLocked(node *rsrcNode) (uint32, error) {
 	if !r.files.registered {
-		return 0, linuxerr.ENXIO
+		return 0, linuxerr.ENFILE
 	}
 	end := min(r.files.allocEnd, uint32(len(r.files.slots)))
 	for idx := r.files.allocStart; idx < end; idx++ {
@@ -651,26 +653,6 @@ func (r *Ring) registerFileAllocRange(t *kernel.Task, arg hostarch.Addr, nrArgs 
 	r.files.allocEnd = end
 	r.tableMu.Unlock()
 	return 0, nil
-}
-
-// peekFixedFile returns the *vfs.FileDescription currently installed at slot
-// without taking a reference, for pointer comparison against an already-pinned
-// cancel target file (outside Ring.mu to preserve tableMu -> mu lock order).
-//
-// +checklocksexclude:r.tableMu
-func (r *Ring) peekFixedFile(slot int32) *vfs.FileDescription {
-	if slot < 0 {
-		return nil
-	}
-	r.tableMu.RLock()
-	var f *vfs.FileDescription
-	if r.files.registered && int(slot) < len(r.files.slots) {
-		if node := r.files.slots[slot]; node != nil {
-			f = node.file
-		}
-	}
-	r.tableMu.RUnlock()
-	return f
 }
 
 // CloseDirectFile removes the direct descriptor at zero-based slot and releases
@@ -793,12 +775,6 @@ func (r *Ring) InstallDirectPipe(ctx context.Context, uio usermem.IO, addr hosta
 		slot1 uint32
 	)
 	r.tableMu.Lock()
-	if !r.files.registered {
-		r.tableMu.Unlock()
-		rFile.DecRef(ctx)
-		wFile.DecRef(ctx)
-		return linuxerr.ENXIO
-	}
 	if fileIndex == linux.IORING_FILE_INDEX_ALLOC {
 		var err error
 		slot0, err = r.allocFreeSlotLocked(rNode)
@@ -817,6 +793,12 @@ func (r *Ring) InstallDirectPipe(ctx context.Context, uio usermem.IO, addr hosta
 			return err
 		}
 	} else {
+		if !r.files.registered {
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return linuxerr.ENXIO
+		}
 		slot0 = fileIndex - 1
 		if uint64(slot0)+1 >= uint64(len(r.files.slots)) {
 			r.tableMu.Unlock()

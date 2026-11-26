@@ -546,6 +546,7 @@ Revisit the default after the liburing gate (M14) passes on all five targets for
 | `MaxPbufLegacyBuffers` | 65,536 | Sandbox | `PROVIDE_BUFFERS` returns `ENOMEM`. |
 | `MaxPbufRingEntries` | 262,144 | Sandbox | `REGISTER_PBUF_RING` returns `ENOMEM`. |
 | `MaxRegisteredBufferBytes` | 1 GiB | Sandbox | `ENOMEM`; `RLIMIT_MEMLOCK` also applies without `CAP_IPC_LOCK`. |
+| `MaxPrepCopyBytes` | 16 MiB | Sandbox | Prep-time guest copies (paths, xattr names and values, iovecs, sockaddrs, `futex_waitv` arrays) return `ENOMEM` when exceeded. |
 | `MaxSQPollRings` | 4 | Sandbox | `io_uring_setup` returns `EPERM`. |
 | `SQPollIdleMax` | 1 s | Ring | `sq_thread_idle` clamps to it. |
 | Quiesce deadline | 5 s | Checkpoint | `ErrCheckpointIOUringBusy`. |
@@ -757,7 +758,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 | Divergence | gvx Behavior | Linux Behavior |
 | :--- | :--- | :--- |
-| Fixed buffer after `munmap` or registering `MemoryManager` release | Later fixed I/O returns `EFAULT`. | Pinned pages stay usable. |
+| Fixed buffer after `munmap`, remap, or registering `MemoryManager` release | Fixed I/O reads or writes the current mapping at the registered virtual range in the registering `MemoryManager`; unmapped pages or a released `MemoryManager` return `EFAULT`, and a fork sharer or `CLONE_BUFFERS` clone observes remaps made by the registering process. | Pinned physical pages registered at `REGISTER_BUFFERS` time stay usable regardless of later `munmap` or remap. |
 | Guest-memory buffer ring after `munmap` or remap | Selection reads the current mapping in the registering memory manager; unmapped pages return `EFAULT`. | Pinned pages stay usable. |
 | Direct descriptor from `ACCEPT` | A transient descriptor appears in the owner's table. | No transient descriptor. |
 | SQPOLL task-bound opcodes | Run as task work on the creator or a sibling sharing its address space and descriptor table; otherwise complete with `ECANCELED`. | Run on the SQPOLL kernel thread. |

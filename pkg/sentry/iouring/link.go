@@ -31,11 +31,12 @@ func init() {
 // droppedRefs holds external kernel references detached from a cancelled
 // request so callers can release them after Ring.inflightWG.Done (B2).
 type droppedRefs struct {
-	args       OpArgs
-	file       *vfs.FileDescription
-	extraFiles []*vfs.FileDescription
-	extraMMs   []*mm.MemoryManager
-	id         capturedIdentity
+	args          OpArgs
+	file          *vfs.FileDescription
+	extraFiles    []*vfs.FileDescription
+	extraMMs      []*mm.MemoryManager
+	extraFDTables []*kernel.FDTable
+	id            capturedIdentity
 }
 
 func (d *droppedRefs) release(ctx context.Context) {
@@ -67,12 +68,19 @@ func (d *droppedRefs) release(ctx context.Context) {
 		}
 	}
 	d.extraMMs = nil
+	for i, fdt := range d.extraFDTables {
+		if fdt != nil {
+			fdt.DecRef(ctx)
+			d.extraFDTables[i] = nil
+		}
+	}
+	d.extraFDTables = nil
 	d.id.release(ctx)
 	d.id = capturedIdentity{}
 }
 
 func (d *droppedRefs) isEmpty() bool {
-	return d.args == nil && d.file == nil && len(d.extraFiles) == 0 && len(d.extraMMs) == 0 &&
+	return d.args == nil && d.file == nil && len(d.extraFiles) == 0 && len(d.extraMMs) == 0 && len(d.extraFDTables) == 0 &&
 		!d.id.hasMM && !d.id.hasFD && !d.id.hasFS && !d.id.hasMntNS
 }
 
@@ -534,9 +542,7 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 //   - Under SQPOLL, non-deferred requests resolve through sub.fdTable
 //     (creatorFDTable) because t is nil.
 //   - When inInflight is true, req.rsrcNode and req.file are published under
-//     r.mu to synchronize with concurrent cancelCriteria.matches; unresolved
-//     deferred requests sitting in Ring.inflight are also inspected by
-//     matchUnresolvedCancelFD outside r.mu.
+//     r.mu to synchronize with concurrent cancelCriteria.matches.
 //
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu

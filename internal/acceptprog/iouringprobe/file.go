@@ -954,19 +954,27 @@ func testFilePipeOpDirect() error {
 	defer r.Close()
 
 	var fds [2]int32
-	// Without a registered fixed file table, direct PIPE returns -ENXIO.
-	for _, idx := range []int32{1, -1} {
+	// Without a registered fixed file table, Linux io_uring returns -ENXIO for
+	// an explicit slot (io_install_fixed_file) and -ENFILE for
+	// IORING_FILE_INDEX_ALLOC (io_file_bitmap_get).
+	for _, tc := range []struct {
+		idx  int32
+		want int32
+	}{
+		{1, -int32(unix.ENXIO)},
+		{-1, -int32(unix.ENFILE)},
+	} {
 		cqe, err := submitSingleFileSQE(r, ioUringSQE{
 			Opcode:   ioRingOpPipe,
 			Addr:     uint64(uintptr(unsafe.Pointer(&fds[0]))),
-			SpliceFD: idx,
-			UserData: uint64(idx + 10),
+			SpliceFD: tc.idx,
+			UserData: uint64(tc.idx + 10),
 		}, 5*time.Second)
 		if err != nil {
 			return err
 		}
-		if cqe.Res != -int32(unix.ENXIO) {
-			return fmt.Errorf("pipe(file_index=%d, no table) = %d, want -ENXIO", idx, cqe.Res)
+		if cqe.Res != tc.want {
+			return fmt.Errorf("pipe(file_index=%d, no table) = %d, want %d", tc.idx, cqe.Res, tc.want)
 		}
 	}
 

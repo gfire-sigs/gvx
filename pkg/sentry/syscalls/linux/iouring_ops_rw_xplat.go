@@ -137,6 +137,9 @@ func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 	if iovcnt < 0 || iovcnt > linux.UIO_MAXIOV {
 		return linuxerr.EINVAL
 	}
+	if err := req.ChargePrepBytes(uint64(iovcnt) * 16); err != nil {
+		return err
+	}
 	// Copy every struct iovec at submit time to satisfy IORING_FEAT_SUBMIT_STABLE.
 	ranges, err := pc.CopyInIovecs(hostarch.Addr(sqe.AddrOrSpliceOff), iovcnt)
 	if err != nil {

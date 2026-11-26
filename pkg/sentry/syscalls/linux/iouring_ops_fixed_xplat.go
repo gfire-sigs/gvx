@@ -77,8 +77,24 @@ func init() {
 	})
 }
 
-func prepIOUringFixedRW(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+func prepIOUringFixedRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	// Resolve and pin the fixed buffer at prep time (Linux v6.12
+	// io_uring/rw.c:io_prep_rw_fixed / io_import_fixed) so later buffer updates
+	// or unregistration do not redirect or invalidate an already-prepared SQE.
+	fb, err := req.ResolveFixedBuffer(pc, sqe.BufIndexOrGroup)
+	if err != nil {
+		return err
+	}
+	ar, err := fb.SliceRange(hostarch.Addr(sqe.AddrOrSpliceOff), uint64(sqe.Len))
+	if err != nil {
+		return err
+	}
+	var ranges []hostarch.AddrRange
+	if ar.Length() > 0 {
+		ranges = []hostarch.AddrRange{ar}
+	}
 	req.SetArgs(&fixedRWArgs{
+		Ranges:   ranges,
 		Addr:     hostarch.Addr(sqe.AddrOrSpliceOff),
 		Len:      uint64(sqe.Len),
 		BufIndex: sqe.BufIndexOrGroup,
@@ -93,10 +109,20 @@ func prepIOUringFixedRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iou
 	if iovcnt < 0 || iovcnt > linux.UIO_MAXIOV {
 		return linuxerr.EINVAL
 	}
+	if err := req.ChargePrepBytes(uint64(iovcnt) * 16); err != nil {
+		return err
+	}
 	// Copy every struct iovec at submit time to satisfy IORING_FEAT_SUBMIT_STABLE.
 	ranges, err := pc.CopyInIovecs(hostarch.Addr(sqe.AddrOrSpliceOff), iovcnt)
 	if err != nil {
 		return err
+	}
+	fb, err := req.ResolveFixedBuffer(pc, sqe.BufIndexOrGroup)
+	if err != nil {
+		return err
+	}
+	if !fb.ContainsRanges(ranges) {
+		return linuxerr.EFAULT
 	}
 	req.SetArgs(&fixedRWArgs{
 		Ranges:     ranges,
@@ -113,26 +139,9 @@ func resolveFixedIOSequence(ic *iouring.IssueContext, req *iouring.Request, args
 	if err != nil {
 		return usermem.IOSequence{}, err
 	}
-	if args.IsVectored {
-		if !fb.ContainsRanges(args.Ranges) {
-			return usermem.IOSequence{}, linuxerr.EFAULT
-		}
-		return usermem.IOSequence{
-			IO:    fb.IO,
-			Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
-		}, nil
-	}
-	ar, err := fb.SliceRange(args.Addr, args.Len)
-	if err != nil {
-		return usermem.IOSequence{}, err
-	}
-	var addrs hostarch.AddrRangeSeq
-	if ar.Length() > 0 {
-		addrs = hostarch.AddrRangeSeqOf(ar)
-	}
 	return usermem.IOSequence{
 		IO:    fb.IO,
-		Addrs: addrs,
+		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
 	}, nil
 }
 

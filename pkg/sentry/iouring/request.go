@@ -98,17 +98,75 @@ type Request struct {
 	twQueueKind   uint8 `state:"nosave"`
 	twSlot        int   `state:"nosave"`
 
-	waitEntry   waiter.Entry                  `state:"nosave"`
-	waitCB      pollCallback                  `state:"nosave"`
-	waitFile    *vfs.FileDescription          `state:"nosave"`
-	waitTG      *kernel.ThreadGroup           `state:"nosave"`
-	waitMask    waiter.EventMask              `state:"nosave"`
-	waitCleanup func(ctx context.Context)     `state:"nosave"`
-	workerCtx   atomic.Pointer[workerContext] `state:"nosave"`
-	pbuf        selectedPbuf                  `state:"nosave"`
-	extraFiles  []*vfs.FileDescription        `state:"nosave"`
-	extraMMs    []*mm.MemoryManager           `state:"nosave"`
-	bufMM       *mm.MemoryManager             `state:"nosave"`
+	waitEntry     waiter.Entry                  `state:"nosave"`
+	waitCB        pollCallback                  `state:"nosave"`
+	waitFile      *vfs.FileDescription          `state:"nosave"`
+	waitTG        *kernel.ThreadGroup           `state:"nosave"`
+	waitMask      waiter.EventMask              `state:"nosave"`
+	waitCleanup   func(ctx context.Context)     `state:"nosave"`
+	workerCtx     atomic.Pointer[workerContext] `state:"nosave"`
+	pbuf          selectedPbuf                  `state:"nosave"`
+	extraFiles    []*vfs.FileDescription        `state:"nosave"`
+	extraMMs      []*mm.MemoryManager           `state:"nosave"`
+	extraFDTables []*kernel.FDTable             `state:"nosave"`
+	bufMM         *mm.MemoryManager             `state:"nosave"`
+	prepBytes     uint64                        `state:"nosave"`
+}
+
+// Ring returns the owning io_uring Ring for req.
+func (req *Request) Ring() *Ring {
+	if req == nil {
+		return nil
+	}
+	return req.ring
+}
+
+// ChargePrepBytes charges n bytes of prep-time copied guest arguments against
+// the sandbox's MaxPrepCopyBytes budget. Charged bytes release automatically
+// when req completes, cancels, or fails prep.
+func (req *Request) ChargePrepBytes(n uint64) error {
+	if req == nil || req.ring == nil || req.ring.registry == nil || n == 0 {
+		return nil
+	}
+	if err := req.ring.registry.tryReservePrepCopyBytes(n); err != nil {
+		return err
+	}
+	req.prepBytes += n
+	return nil
+}
+
+// AcquireInstallFDTable returns the descriptor table into which descriptor-
+// creating opcodes (OPENAT, OPENAT2, FIXED_FD_INSTALL) install new FDs.
+// On-task calls return t.FDTable() directly. Off-task workers acquire a
+// reference on the live owner task's current FDTable and defer its DecRef onto
+// req (Invariant B-1), falling back to req.id.fdTable only after exit.
+func (req *Request) AcquireInstallFDTable(t *kernel.Task) *kernel.FDTable {
+	if t != nil {
+		return t.FDTable()
+	}
+	if req == nil {
+		return nil
+	}
+	owner := req.ownerTask
+	if owner == nil && req.ring != nil && req.ring.sqPoll != nil {
+		owner = req.ring.sqPoll.resolveOwnerTask()
+	}
+	if owner != nil {
+		var cur *kernel.FDTable
+		owner.WithMuLocked(func(ot *kernel.Task) {
+			if ot.ExitState() == kernel.TaskExitNone {
+				if fdt := ot.FDTable(); fdt != nil {
+					fdt.IncRef()
+					cur = fdt
+				}
+			}
+		})
+		if cur != nil {
+			req.extraFDTables = append(req.extraFDTables, cur)
+			return cur
+		}
+	}
+	return req.id.fdTable
 }
 
 // File returns the resolved target file description for req, or nil when the
@@ -424,8 +482,18 @@ func (req *Request) finishFromRunning(ctx context.Context, res Result) {
 	req.finalizeCollect(ctx, res, true, false, nil)
 }
 
+func (req *Request) canceledResult(ctx context.Context, offload bool) Result {
+	if req != nil && req.desc.CancelResult != nil {
+		if res, ok := req.desc.CancelResult(ctx, req, offload); ok {
+			return res
+		}
+	}
+	return Result{Err: linuxerr.ECANCELED}
+}
+
 // cancel marks req cancelled, interrupts any running worker, and posts
-// ECANCELED if cancel wins the single-winner CAS into reqCompleting.
+// ECANCELED (or partial progress via OpDesc.CancelResult) if cancel wins the
+// single-winner CAS into reqCompleting.
 func (req *Request) cancel(ctx context.Context) bool {
 	req.cancelled.Store(1)
 	if wctx := req.workerCtx.Load(); wctx != nil {
@@ -434,7 +502,7 @@ func (req *Request) cancel(ctx context.Context) bool {
 	if !req.tryWinCancel() {
 		return false
 	}
-	req.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+	req.finalizeCollect(ctx, req.canceledResult(ctx, false), true, false, nil)
 	return true
 }
 
@@ -449,7 +517,7 @@ func (req *Request) cancelOffload(ctx context.Context) bool {
 	if !req.tryWinCancel() {
 		return false
 	}
-	req.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, true, nil)
+	req.finalizeCollect(ctx, req.canceledResult(ctx, true), true, true, nil)
 	return true
 }
 
@@ -494,7 +562,7 @@ func (req *Request) cancelFromLinkTimeout(ctx context.Context) bool {
 	if !req.tryWinCancel() {
 		return false
 	}
-	req.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+	req.finalizeCollect(ctx, req.canceledResult(ctx, false), true, false, nil)
 	return true
 }
 
@@ -537,16 +605,24 @@ func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
 		// Primary file ownership belongs to rsrcNode until detachRsrcNode returns it.
 		file = nil
 	}
+	if req.prepBytes > 0 {
+		if req.ring != nil && req.ring.registry != nil {
+			req.ring.registry.releasePrepCopyBytes(req.prepBytes)
+		}
+		req.prepBytes = 0
+	}
 	d := droppedRefs{
-		args:       req.args,
-		file:       file,
-		extraFiles: req.extraFiles,
-		extraMMs:   req.extraMMs,
-		id:         req.id,
+		args:          req.args,
+		file:          file,
+		extraFiles:    req.extraFiles,
+		extraMMs:      req.extraMMs,
+		extraFDTables: req.extraFDTables,
+		id:            req.id,
 	}
 	req.args = nil
 	req.extraFiles = nil
 	req.extraMMs = nil
+	req.extraFDTables = nil
 	req.id = capturedIdentity{}
 	return d, nodes
 }

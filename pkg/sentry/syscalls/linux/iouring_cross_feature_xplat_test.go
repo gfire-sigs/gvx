@@ -374,10 +374,10 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 				return fmt.Errorf("submit(3): %w", err)
 			}
 
-			// 2. Cancel drained regular-fd request via SYNC_CANCEL(IORING_ASYNC_CANCEL_FD).
-			// (Note: ASYNC_CANCEL SQEs submitted after IOSQE_IO_DRAIN queue behind the
-			// drain barrier itself, matching Linux io_req_defer, whereas SYNC_CANCEL
-			// bypasses SQ drain and immediately scans Ring.inflight.)
+			// 2. Linux v6.12 io_uring/cancel.c:io_cancel_req_match matches
+			// IORING_ASYNC_CANCEL_FD only against requests with an assigned
+			// req.file; unresolved drain-queued requests return ENOENT for FD
+			// matching and remain cancellable by userdata.
 			scReg := linux.IOUringSyncCancelReg{
 				Fd:      rFD2,
 				Flags:   linux.IORING_ASYNC_CANCEL_FD,
@@ -391,8 +391,24 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			}
 			if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 				{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
+			}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+				return fmt.Errorf("SYNC_CANCEL(FD unresolved drain) err = %v, want ENOENT", err)
+			}
+
+			// Cancel drained regular-fd request (UserData=2) by userdata.
+			scUD2 := linux.IOUringSyncCancelReg{
+				Addr:    2,
+				Flags:   linux.IORING_ASYNC_CANCEL_USERDATA,
+				Timeout: linux.Timespec{Sec: -1, Nsec: -1},
+			}
+			scUD2.MarshalBytes(scRegRaw[:])
+			if _, err := task.CopyOutBytes(scAddr, scRegRaw[:]); err != nil {
+				return err
+			}
+			if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+				{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
 			}); err != nil {
-				return fmt.Errorf("SYNC_CANCEL(FD unresolved drain): %w", err)
+				return fmt.Errorf("SYNC_CANCEL(USERDATA=2 unresolved drain): %w", err)
 			}
 			cqe2, err := popUserCQE(task, params, ringsAddr, &cqHead)
 			if err != nil {
@@ -402,7 +418,8 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 				return fmt.Errorf("drained regular READ cqe = %+v, want UserData=2 -ECANCELED", cqe2)
 			}
 
-			// 3. Cancel drained fixed-fd request via SYNC_CANCEL with FD | FD_FIXED.
+			// 3. Same for drained fixed-fd request: FD_FIXED returns ENOENT while
+			// unresolved, and userdata cancels it cleanly.
 			sc := linux.IOUringSyncCancelReg{
 				Fd:      0,
 				Flags:   linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED,
@@ -415,8 +432,22 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			}
 			if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 				{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
+			}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+				return fmt.Errorf("SYNC_CANCEL(FD_FIXED unresolved drain) err = %v, want ENOENT", err)
+			}
+			scUD3 := linux.IOUringSyncCancelReg{
+				Addr:    3,
+				Flags:   linux.IORING_ASYNC_CANCEL_USERDATA,
+				Timeout: linux.Timespec{Sec: -1, Nsec: -1},
+			}
+			scUD3.MarshalBytes(scRaw[:])
+			if _, err := task.CopyOutBytes(scAddr, scRaw[:]); err != nil {
+				return err
+			}
+			if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+				{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
 			}); err != nil {
-				return fmt.Errorf("SYNC_CANCEL(FD_FIXED unresolved drain): %w", err)
+				return fmt.Errorf("SYNC_CANCEL(USERDATA=3 unresolved drain): %w", err)
 			}
 			cqe3, err := popUserCQE(task, params, ringsAddr, &cqHead)
 			if err != nil {
@@ -744,16 +775,30 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			if got[52] < 0 {
 				return fmt.Errorf("linked SOCKET after unshare(CLONE_FILES) = %d, want >= 0", got[52])
 			}
-			// Both accepted and created socket fds must reside in origFDT.
-			if f, _ := origFDT.Get(got[50]); f == nil {
-				return fmt.Errorf("accepted fd %d missing from captured origFDT", got[50])
+			// Descriptor-creating opcodes install into the executing owner task's
+			// current FDTable (the new table after unshare(CLONE_FILES)), matching
+			// Linux fd_install(current->files, ...), not the pre-unshare origFDT.
+			curFDT := task.FDTable()
+			if curFDT == origFDT {
+				return fmt.Errorf("expected unshare(CLONE_FILES) to allocate a new FDTable")
+			}
+			if f, _ := curFDT.Get(got[50]); f == nil {
+				return fmt.Errorf("accepted fd %d missing from current FDTable", got[50])
 			} else {
 				f.DecRef(task)
 			}
-			if f, _ := origFDT.Get(got[52]); f == nil {
-				return fmt.Errorf("created socket fd %d missing from captured origFDT", got[52])
+			if f, _ := curFDT.Get(got[52]); f == nil {
+				return fmt.Errorf("created socket fd %d missing from current FDTable", got[52])
 			} else {
 				f.DecRef(task)
+			}
+			if f, _ := origFDT.Get(got[50]); f != nil {
+				f.DecRef(task)
+				return fmt.Errorf("accepted fd %d unexpectedly installed in pre-unshare origFDT", got[50])
+			}
+			if f, _ := origFDT.Get(got[52]); f != nil {
+				f.DecRef(task)
+				return fmt.Errorf("created socket fd %d unexpectedly installed in pre-unshare origFDT", got[52])
 			}
 			return nil
 		})

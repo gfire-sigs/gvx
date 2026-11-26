@@ -171,25 +171,23 @@ func SendMsgFD(ctx context.Context, srcRing, target *Ring, req *Request, deferDr
 		return 0, postedTag, err
 	}
 
+	if dstIndex == linux.IORING_FILE_INDEX_ALLOC {
+		sourceRes = installedRes
+	}
 	if skipTargetCQE {
-		if dstIndex == linux.IORING_FILE_INDEX_ALLOC {
-			return installedRes, postedTag, nil
-		}
-		return 0, postedTag, nil
+		return sourceRes, postedTag, nil
 	}
 
 	if err := target.postRemoteCQE(ctx, linux.IOUringCqe{
 		UserData: targetUserData,
 		Res:      installedRes,
 	}); err != nil {
-		// Target could not accept the CQE (closed or sandbox inflight cap).
-		// Roll back an allocated slot so no orphan slot leaks.
-		if dstIndex == linux.IORING_FILE_INDEX_ALLOC {
-			_ = target.CloseDirectFile(ctx, uint32(installedRes))
-		}
+		// Match Linux v6.12 io_uring/msg_ring.c:io_msg_send_fd: once installed
+		// in target's fixed file table, do not roll back the descriptor when
+		// posting the target CQE fails.
 		return 0, postedTag, err
 	}
-	return 0, postedTag, nil
+	return sourceRes, postedTag, nil
 }
 
 // postRemoteCQE delivers one auxiliary CQE onto r, honoring DEFER_TASKRUN and

@@ -1270,7 +1270,8 @@ func testNetShortWaitall() error {
 	defer unix.Close(c)
 	defer unix.Close(s)
 
-	// Short RECV (4 of 10 bytes) breaks IOSQE_IO_LINK.
+	// Short RECV (4 of 10 bytes) WITHOUT MSG_WAITALL does NOT break IOSQE_IO_LINK
+	// (Linux v6.12 io_uring/net.c sets min_ret only when MSG_WAITALL is set).
 	if _, err := unix.Write(c, []byte("1234")); err != nil {
 		return err
 	}
@@ -1300,8 +1301,40 @@ func testNetShortWaitall() error {
 	if cqes[0].UserData != 1 || cqes[0].Res != 4 {
 		return fmt.Errorf("short recv = %+v, want Res=4", cqes[0])
 	}
-	if cqes[1].UserData != 2 || cqes[1].Res != -int32(unix.ECANCELED) {
-		return fmt.Errorf("linked NOP after short recv = %+v, want -ECANCELED", cqes[1])
+	if cqes[1].UserData != 2 || cqes[1].Res != 0 {
+		return fmt.Errorf("linked NOP after non-MSG_WAITALL short recv = %+v, want Res=0", cqes[1])
+	}
+
+	// Short RECV WITH MSG_WAITALL | MSG_DONTWAIT DOES break IOSQE_IO_LINK.
+	if _, err := unix.Write(c, []byte("ab")); err != nil {
+		return err
+	}
+	if _, err := unix.Poll(pfd, 5000); err != nil {
+		return err
+	}
+	cqes, err = netSubmitAndWait(r, &cqHead,
+		ioUringSQE{
+			Opcode:   ioRingOpRecv,
+			Flags:    ioSQEIOLink,
+			FD:       int32(s),
+			Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
+			Len:      10,
+			OpFlags:  unix.MSG_WAITALL | unix.MSG_DONTWAIT,
+			UserData: 10,
+		},
+		ioUringSQE{
+			Opcode:   ioRingOpNOP,
+			UserData: 11,
+		},
+	)
+	if err != nil {
+		return err
+	}
+	if cqes[0].UserData != 10 || cqes[0].Res != 2 {
+		return fmt.Errorf("short MSG_WAITALL recv = %+v, want Res=2", cqes[0])
+	}
+	if cqes[1].UserData != 11 || cqes[1].Res != -int32(unix.ECANCELED) {
+		return fmt.Errorf("linked NOP after short MSG_WAITALL recv = %+v, want -ECANCELED", cqes[1])
 	}
 
 	// MSG_WAITALL collects two split writes and allows linked NOP to succeed.
