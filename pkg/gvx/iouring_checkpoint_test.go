@@ -106,10 +106,18 @@ func TestCheckpointManifestIOUringValidation(t *testing.T) {
 	}
 }
 
+type failingStateWriter struct {
+	err error
+}
+
+func (w failingStateWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
 // TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds covers Required Test 7
-// for SaveTo/post-save failure rollback: an injected post-save failure leaves
-// pause counts and io_uring quiesce state clean so a second checkpoint succeeds
-// and restores cleanly.
+// for both Kernel.SaveTo failure and post-save failure rollback: each injected
+// failure restores pause counts to zero and leaves io_uring running cleanly so
+// the guest continues and a subsequent checkpoint succeeds and restores.
 func TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds(t *testing.T) {
 	layer := buildTestCatLayer(t)
 	cacheDir := t.TempDir()
@@ -152,15 +160,31 @@ func TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds(t *testing.T) {
 	}()
 	stdout.waitForSubstring(t, "before-fail\n", 15*time.Second)
 
-	// Inject post-save failure and verify clean rollback.
-	injected := errors.New("injected io_uring save failure")
+	// 1. Inject a Kernel.SaveTo serialization failure and verify pause counts
+	// return to zero (guest stays live) and io_uring rolls back cleanly.
+	saveToInjected := errors.New("injected io_uring SaveTo failure")
+	sb.ckptFiles.stateWriterOverride = failingStateWriter{err: saveToInjected}
+	if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: true}); !errors.Is(err, saveToInjected) || !strings.Contains(err.Error(), "save kernel state") {
+		t.Fatalf("SaveTo-failure Checkpoint error = %v, want SaveTo error wrapping %v", err, saveToInjected)
+	}
+	sb.ckptFiles.stateWriterOverride = nil
+	if sb.userPaused {
+		t.Fatalf("sandbox remained userPaused after SaveTo rollback")
+	}
+	go func() {
+		_, _ = io.WriteString(stdinW, "after-saveto-fail\n")
+	}()
+	stdout.waitForSubstring(t, "after-saveto-fail\n", 15*time.Second)
+
+	// 2. Inject a post-save failure and verify clean rollback.
+	injected := errors.New("injected io_uring post-save failure")
 	sb.ckptFiles.afterSave = func() error { return injected }
 	if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: true}); !errors.Is(err, injected) {
-		t.Fatalf("first Checkpoint error = %v, want %v", err, injected)
+		t.Fatalf("post-save Checkpoint error = %v, want %v", err, injected)
 	}
 	sb.ckptFiles.afterSave = nil
 
-	// Second checkpoint must succeed and write manifest version 4.
+	// 3. Subsequent checkpoint must succeed and write manifest version 4.
 	if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: true}); err != nil {
 		t.Fatalf("second Checkpoint after rollback failed: %v", err)
 	}
@@ -333,5 +357,80 @@ func TestRestorePreM13BundleIOUringDisabled(t *testing.T) {
 	}
 	if got := rStdout.String(); got != "v1-restored\n" {
 		t.Fatalf("restored v1 stdout = %q, want %q", got, "v1-restored\n")
+	}
+}
+
+// TestRestorePreM13CommittedFixtureBundle verifies D-4 / C-7 by restoring a
+// real v1 bundle generated at pre-M13 commit 7ffda0ee with io_uring disabled.
+func TestRestorePreM13CommittedFixtureBundle(t *testing.T) {
+	fixtureDir := filepath.Join("testdata", "prem13_v1_arm64")
+	manifest, err := readAndParseManifest(fixtureDir)
+	if err != nil {
+		t.Fatalf("readAndParseManifest(pre-M13 fixture): %v", err)
+	}
+	if manifest.Version != CheckpointManifestVersion || manifest.IOUring {
+		t.Fatalf("pre-M13 fixture manifest = (v=%d io_uring=%v), want (v=1 io_uring=false)", manifest.Version, manifest.IOUring)
+	}
+
+	// Preflight rejection with IOUring=true must hold on every host OS/arch.
+	if err := validateManifestIOUring(manifest, true); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validateManifestIOUring(pre-M13 fixture, enabled=true) = %v, want ErrInvalidConfig", err)
+	}
+	if err := validateManifestIOUring(manifest, false); err != nil {
+		t.Fatalf("validateManifestIOUring(pre-M13 fixture, enabled=false) = %v, want nil", err)
+	}
+
+	// Full live sandbox restore of the darwin/arm64 hvf bundle runs on darwin/arm64.
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		return
+	}
+
+	// Populate cacheDir with the deterministic guest cat layer matching the
+	// digest recorded in the pre-M13 manifest.
+	layer := buildTestCatLayer(t)
+	cacheDir := t.TempDir()
+	primeCfg := newCheckpointTestConfig(t, cacheDir)
+	primeCfg.NetworkMode = NetModeNone
+	primeCfg.OCILayerTars = [][]byte{layer}
+	primeCfg.IOUring = IOUringConfig{Enabled: false}
+	primeCfg.Argv = []string{"/bin/cat", "/proc/self/fd/0"}
+	primeSB, err := New(context.Background(), primeCfg)
+	if err != nil {
+		t.Fatalf("prime cache New: %v", err)
+	}
+	_ = primeSB.Close()
+
+	// Restore with IOUring enabled must fail preflight with ErrInvalidConfig.
+	badCfg := newCheckpointTestConfig(t, cacheDir)
+	badCfg.NetworkMode = NetModeNone
+	badCfg.IOUring = IOUringConfig{Enabled: true}
+	if badSB, err := Restore(context.Background(), badCfg, RestoreOptions{Dir: fixtureDir}); !errors.Is(err, ErrInvalidConfig) {
+		if badSB != nil {
+			_ = badSB.Close()
+		}
+		t.Fatalf("Restore(pre-M13 fixture, IOUring=true) = %v, want ErrInvalidConfig", err)
+	}
+
+	// Restore with IOUring disabled passes manifest preflight (v1, io_uring=false)
+	// and fails cleanly inside pkg/state with an explicit schemaFingerprint
+	// mismatch error because M13 registered new savable io_uring types in the
+	// binary.
+	rStdinR, rStdinW := net.Pipe()
+	defer rStdinR.Close()
+	defer rStdinW.Close()
+	rStdout := newNotifyBuffer()
+
+	rCfg := newCheckpointTestConfig(t, cacheDir)
+	rCfg.NetworkMode = NetModeNone
+	rCfg.IOUring = IOUringConfig{Enabled: false}
+	rCfg.Stdin = rStdinR
+	rCfg.Stdout = rStdout
+
+	rsb, err := Restore(context.Background(), rCfg, RestoreOptions{Dir: fixtureDir})
+	if rsb != nil {
+		_ = rsb.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "saved by a binary with different types (fingerprint ") {
+		t.Fatalf("Restore(pre-M13 7ffda0ee fixture, IOUring=false) = %v, want explicit schemaFingerprint mismatch error", err)
 	}
 }

@@ -18,7 +18,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -571,6 +574,24 @@ func TestRegistryStateFieldsPreM13Compatible(t *testing.T) {
 	}
 	if !loaded.isQuiescing() || loaded.workers == nil || !loaded.workers.isGateClosed() {
 		t.Fatalf("loaded Registry did not enter gated quiesced state awaiting restore resume")
+	}
+}
+
+// TestLoadPreM13RegistryWireFixture verifies D-4 / C-7 against a real
+// state.Save(Registry) wire image generated at pre-M13 commit 7ffda0ee.
+// Because pkg/state hashes every registered savable type in the binary into
+// schemaFingerprint(), loading a pre-M13 state image into a post-M13 binary
+// fails cleanly with an explicit type-fingerprint mismatch error rather than
+// panicking or silently corrupting state.
+func TestLoadPreM13RegistryWireFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "registry_7ffda0ee.state"))
+	if err != nil {
+		t.Fatalf("read pre-M13 fixture: %v", err)
+	}
+	var loaded Registry
+	_, err = state.Load(context.Background(), bytes.NewReader(raw), &loaded)
+	if err == nil || !strings.Contains(err.Error(), "saved by a binary with different types (fingerprint ") {
+		t.Fatalf("state.Load(pre-M13 7ffda0ee Registry fixture) = %v, want explicit schemaFingerprint mismatch error", err)
 	}
 }
 

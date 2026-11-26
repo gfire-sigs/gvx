@@ -192,6 +192,11 @@ type checkpointBundleFiles struct {
 	// written. Tests set it to inject a post-save failure. Production code
 	// leaves it nil.
 	afterSave func() error
+
+	// stateWriterOverride replaces the state.img writer passed to Kernel.SaveTo.
+	// Tests set it to inject a SaveTo serialization failure. Production code
+	// leaves it nil.
+	stateWriterOverride io.Writer
 }
 
 func openCheckpointBundleFiles(dir string) (*checkpointBundleFiles, error) {
@@ -270,10 +275,10 @@ func (f *checkpointBundleFiles) Close() error {
 	return errors.Join(errs...)
 }
 
-// nopCloseWriter wraps an *os.File so stateio writers flush buffered bytes on
+// nopCloseWriter wraps an io.Writer so stateio writers flush buffered bytes on
 // Close without closing the underlying pre-opened descriptor.
 type nopCloseWriter struct {
-	*os.File
+	io.Writer
 }
 
 func (nopCloseWriter) Close() error {
@@ -781,7 +786,11 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 	eth0 := s.snapshotEth0()
 
-	stateWriter := stateio.NewBufioWriteCloser(nopCloseWriter{files.state})
+	var stateSink io.Writer = files.state
+	if files.stateWriterOverride != nil {
+		stateSink = files.stateWriterOverride
+	}
+	stateWriter := stateio.NewBufioWriteCloser(nopCloseWriter{stateSink})
 	pagesMetaWriter := stateio.NewBufioWriteCloser(nopCloseWriter{files.pagesMeta})
 	pagesWriter := stateio.NewIOWriter(nopCloseWriter{files.pages}, 256<<10, 64, 4)
 
