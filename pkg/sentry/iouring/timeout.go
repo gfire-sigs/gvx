@@ -603,12 +603,12 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 					}
 					if fromTimer {
 						masterRef := r.vfsfd.TryIncRef()
-						go func() {
+						r.registry.spawnAsync(func() {
 							if masterRef {
 								defer r.vfsfd.DecRef(ctx)
 							}
 							master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
-						}()
+						})
 					} else {
 						master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
 					}
@@ -978,12 +978,12 @@ func (r *Ring) collectExpiredCountTimeoutsLocked() []*Request {
 // destroyTimer safely destroys timer outside Ring.mu. When fromTimer is true
 // (called from NotifyTimer while ktime.SampledTimer holds its own lock),
 // destruction runs asynchronously on a goroutine to prevent self-deadlock.
-func destroyTimer(timer *ktime.SampledTimer, fromTimer bool) {
+func destroyTimer(reg *Registry, timer *ktime.SampledTimer, fromTimer bool) {
 	if timer == nil {
 		return
 	}
 	if fromTimer {
-		go timer.Destroy()
+		reg.spawnAsync(timer.Destroy)
 		return
 	}
 	timer.Destroy()

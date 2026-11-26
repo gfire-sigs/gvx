@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	goctx "context"
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -77,23 +78,23 @@ type Request struct {
 	linkMaster     *Request
 	timeout        *timeoutState
 
-	desc             OpDesc       `state:"nosave"`
-	issueErr         error        `state:"nosave"`
-	ownerTask        *kernel.Task `state:"nosave"`
-	ownerTaskCtx     *taskCtx     `state:"nosave"`
-	trackInflight    bool         `state:"nosave"`
-	chainPinsProcess bool         `state:"nosave"`
-	dispatchedSite   execSite     `state:"nosave"`
+	desc             OpDesc `state:"nosave"`
+	issueErrno       uint32
+	ownerTask        *kernel.Task
+	ownerTaskCtx     *taskCtx
+	trackInflight    bool
+	chainPinsProcess bool
+	dispatchedSite   execSite
 
-	state          atomicbitops.Uint32 `state:"nosave"`
-	woken          atomicbitops.Uint32 `state:"nosave"`
-	retryPending   atomicbitops.Uint32 `state:"nosave"`
-	cancelled      atomicbitops.Uint32 `state:"nosave"`
-	cancelErrno    atomicbitops.Uint32 `state:"nosave"`
-	waitRegistered atomicbitops.Uint32 `state:"nosave"`
-	inRingList     atomicbitops.Uint32 `state:"nosave"`
-	seqAccounted   atomicbitops.Uint32 `state:"nosave"`
-	inTaskQueue    atomicbitops.Uint32 `state:"nosave"`
+	state          atomicbitops.Uint32
+	woken          atomicbitops.Uint32
+	retryPending   atomicbitops.Uint32
+	cancelled      atomicbitops.Uint32
+	cancelErrno    atomicbitops.Uint32
+	waitRegistered atomicbitops.Uint32
+	inRingList     atomicbitops.Uint32
+	seqAccounted   atomicbitops.Uint32
+	inTaskQueue    atomicbitops.Uint32
 
 	// 1-based slot indices for O(1) and O(log n) container removal (0 = absent).
 	inflightSlot  int   `state:"nosave"`
@@ -103,28 +104,89 @@ type Request struct {
 	twQueueKind   uint8 `state:"nosave"`
 	twSlot        int   `state:"nosave"`
 
-	waitEntry     waiter.Entry                   `state:"nosave"`
-	waitCB        pollCallback                   `state:"nosave"`
-	waitFile      *vfs.FileDescription           `state:"nosave"`
-	waitEventFD   *eventfd.EventFileDescription  `state:"nosave"`
-	waitTG        *kernel.ThreadGroup            `state:"nosave"`
-	waitMask      waiter.EventMask               `state:"nosave"`
-	waitCleanup   func(ctx context.Context)      `state:"nosave"`
-	pollOneshot   atomicbitops.Uint32            `state:"nosave"`
-	workerCtx     atomic.Pointer[workerContext] `state:"nosave"`
-	pbuf          selectedPbuf                  `state:"nosave"`
+	waitEntry   waiter.Entry
+	waitCB      pollCallback
+	waitFile    *vfs.FileDescription
+	waitEventFD *eventfd.EventFileDescription
+	waitTG      *kernel.ThreadGroup
+	waitMask    waiter.EventMask
+	waitCleanup func(ctx context.Context) `state:"nosave"`
+	futexWS     *futexWatchState          `state:"nosave"`
+	futexPaused bool
+	pollOneshot atomicbitops.Uint32
+	workerCtx   atomic.Pointer[workerContext] `state:"nosave"`
+	pbuf        selectedPbuf
 	// bufMM, extraMMs, and extraFDTables are owner-goroutine-exclusive: mutated
 	// and read only by the goroutine exclusively owning req in reqPrepared,
 	// reqIssuing, reqRunning, or reqCompleting, and cleared in detachExternalRefs
 	// after removeInflightLocked. Cross-goroutine readers under Ring.mu inspect
 	// hasTransientPin instead of these fields.
-	extraFiles      []*vfs.FileDescription `state:"nosave"`
-	extraMMs        []*mm.MemoryManager    `state:"nosave"`
-	extraFDTables   []*kernel.FDTable      `state:"nosave"`
-	bufMM           *mm.MemoryManager      `state:"nosave"`
-	hasTransientPin atomicbitops.Uint32    `state:"nosave"`
-	prepBytes     uint64
-	sqePad2       uint64 `state:"nosave"`
+	extraFiles      []*vfs.FileDescription
+	extraMMs        []*mm.MemoryManager
+	extraFDTables   []*kernel.FDTable
+	bufMM           *mm.MemoryManager
+	hasTransientPin atomicbitops.Uint32
+	prepBytes       uint64
+	sqePad2         uint64
+	workerQueueSeq  uint64
+}
+
+func (req *Request) afterLoad(_ goctx.Context) {
+	req.desc, _ = lookupOp(req.SQE.Opcode)
+}
+
+var savedIssueErrnoTable = map[uint32]error{
+	uint32(linuxerr.EPERM.Errno()):      linuxerr.EPERM,
+	uint32(linuxerr.ENOENT.Errno()):     linuxerr.ENOENT,
+	uint32(linuxerr.ESRCH.Errno()):      linuxerr.ESRCH,
+	uint32(linuxerr.EINTR.Errno()):      linuxerr.EINTR,
+	uint32(linuxerr.EIO.Errno()):        linuxerr.EIO,
+	uint32(linuxerr.ENXIO.Errno()):      linuxerr.ENXIO,
+	uint32(linuxerr.EBADF.Errno()):      linuxerr.EBADF,
+	uint32(linuxerr.ECHILD.Errno()):     linuxerr.ECHILD,
+	uint32(linuxerr.EAGAIN.Errno()):     linuxerr.EAGAIN,
+	uint32(linuxerr.ENOMEM.Errno()):     linuxerr.ENOMEM,
+	uint32(linuxerr.EACCES.Errno()):     linuxerr.EACCES,
+	uint32(linuxerr.EFAULT.Errno()):     linuxerr.EFAULT,
+	uint32(linuxerr.EBUSY.Errno()):      linuxerr.EBUSY,
+	uint32(linuxerr.EEXIST.Errno()):     linuxerr.EEXIST,
+	uint32(linuxerr.EINVAL.Errno()):     linuxerr.EINVAL,
+	uint32(linuxerr.ENFILE.Errno()):     linuxerr.ENFILE,
+	uint32(linuxerr.EMFILE.Errno()):     linuxerr.EMFILE,
+	uint32(linuxerr.EFBIG.Errno()):      linuxerr.EFBIG,
+	uint32(linuxerr.ENOSPC.Errno()):     linuxerr.ENOSPC,
+	uint32(linuxerr.EPIPE.Errno()):      linuxerr.EPIPE,
+	uint32(linuxerr.ENOSYS.Errno()):     linuxerr.ENOSYS,
+	uint32(linuxerr.ETIME.Errno()):      linuxerr.ETIME,
+	uint32(linuxerr.EOVERFLOW.Errno()):  linuxerr.EOVERFLOW,
+	uint32(linuxerr.EBADFD.Errno()):     linuxerr.EBADFD,
+	uint32(linuxerr.EOPNOTSUPP.Errno()): linuxerr.EOPNOTSUPP,
+	uint32(linuxerr.EALREADY.Errno()):   linuxerr.EALREADY,
+	uint32(linuxerr.ECANCELED.Errno()):  linuxerr.ECANCELED,
+	uint32(linuxerr.EOWNERDEAD.Errno()): linuxerr.EOWNERDEAD,
+}
+
+func (req *Request) setIssueErr(err error) {
+	if err == nil {
+		req.issueErrno = 0
+		return
+	}
+	translated := translateCQEError(err)
+	if translated == nil {
+		req.issueErrno = 0
+		return
+	}
+	req.issueErrno = uint32(kernel.ExtractErrno(translated, -1))
+}
+
+func (req *Request) getIssueErr() error {
+	if req.issueErrno == 0 {
+		return nil
+	}
+	if err, ok := savedIssueErrnoTable[req.issueErrno]; ok {
+		return err
+	}
+	return linuxerr.EINVAL
 }
 
 // SQEPad2 returns the raw __pad2[0] word (SQE bytes 56..63) captured when the
@@ -383,6 +445,10 @@ func (req *Request) tryStartWorkerFromQueued() bool {
 	return req.state.CompareAndSwap(reqQueued, reqRunning)
 }
 
+func (req *Request) tryRequeueFromRunning() bool {
+	return req.state.CompareAndSwap(reqRunning, reqQueued)
+}
+
 // tryWinCompletionFromIssuing transitions reqIssuing to reqCompleting.
 func (req *Request) tryWinCompletionFromIssuing() bool {
 	return req.state.CompareAndSwap(reqIssuing, reqCompleting)
@@ -580,12 +646,19 @@ func (req *Request) spawnCancel() {
 		sctx = context.Background()
 	}
 	hasRef := r != nil && r.vfsfd.TryIncRef()
-	go func() {
+	spawn := func(fn func()) {
+		if r != nil && r.registry != nil {
+			r.registry.spawnAsync(fn)
+			return
+		}
+		go fn()
+	}
+	spawn(func() {
 		if hasRef {
 			defer r.vfsfd.DecRef(sctx)
 		}
 		req.cancel(sctx)
-	}()
+	})
 }
 
 // cancelFromLinkTimeout cancels req when its attached LINK_TIMEOUT expires.
@@ -786,6 +859,8 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //
 // Precondition: caller won the atomic CAS into reqCompleting.
 func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) bool {
+	req.futexWS = nil
+	req.futexPaused = false
 	req.unregisterWaiterOnce()
 	if cleanup := req.waitCleanup; cleanup != nil {
 		req.waitCleanup = nil
@@ -814,7 +889,13 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	if req.timeout != nil && req.timeout.timer != nil {
 		timer := req.timeout.timer
 		req.timeout.timer = nil
-		destroyTimer(timer, fromTimer)
+		var reg *Registry
+		if r != nil {
+			reg = r.registry
+		}
+		if reg == nil || reg.restoredPending.Load() == 0 {
+			destroyTimer(reg, timer, fromTimer)
+		}
 	}
 
 	// Disarm any attached LINK_TIMEOUT outside Ring.mu.
@@ -968,7 +1049,9 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	if fromTimer {
 		if !q.empty() || q.hasDrops() || hasRef {
-			go r.runFollowUpsAndDrop(ctx, hasRef, q)
+			r.registry.spawnAsync(func() {
+				r.runFollowUpsAndDrop(ctx, hasRef, q)
+			})
 		}
 		return wroteToCQ
 	}
@@ -1006,42 +1089,78 @@ func (req *Request) dispatchWorker(ctx context.Context) {
 		return
 	}
 
-	req.ring.submitWorker(func() {
-		if !req.tryStartWorkerFromQueued() {
-			return
-		}
-		// Non-blocking ClassInline opcodes dispatched with IOSQE_ASYNC (such as
-		// ASYNC_CANCEL, POLL_REMOVE, TIMEOUT_REMOVE, CLOSE, EPOLL_CTL) hold a
-		// Ring file reference across Issue and finishFromRunning so no nested
-		// completion or external drop inside Issue can trigger Ring.Release and
-		// wait on this request's own inflightWG slot (Invariant B-1b).
-		if req.desc.Class == ClassInline {
-			if !req.ring.vfsfd.TryIncRef() {
-				wctx.Interrupt()
-				req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})
-				return
+	req.ring.submitWorker(req)
+}
+
+// runOnWorker executes req on a sandbox workerPool goroutine and releases its
+// per-ring worker cap slot upon completion.
+func (req *Request) runOnWorker() {
+	r := req.ring
+	requeued := false
+	if r != nil && r.registry != nil {
+		defer func() {
+			if !requeued {
+				r.workerCap.onDone(r.registry.workers)
 			}
-			defer req.ring.vfsfd.DecRef(wctx)
-		}
-		if req.cancelled.Load() != 0 {
+		}()
+	}
+
+	if !req.tryStartWorkerFromQueued() {
+		return
+	}
+	wctx := req.workerCtx.Load()
+	if wctx == nil {
+		wctx = newWorkerContext(&req.id)
+		req.workerCtx.Store(wctx)
+	}
+	// Non-blocking ClassInline opcodes dispatched with IOSQE_ASYNC (such as
+	// ASYNC_CANCEL, POLL_REMOVE, TIMEOUT_REMOVE, CLOSE, EPOLL_CTL) hold a
+	// Ring file reference across Issue and finishFromRunning so no nested
+	// completion or external drop inside Issue can trigger Ring.Release and
+	// wait on this request's own inflightWG slot (Invariant B-1b).
+	if r != nil && req.desc.Class == ClassInline {
+		if !r.vfsfd.TryIncRef() {
 			wctx.Interrupt()
 			req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})
 			return
 		}
-		ic := &IssueContext{
-			Ctx:       wctx,
-			Task:      nil,
-			Ring:      req.ring,
-			IsRegular: req.isRegular,
+		defer r.vfsfd.DecRef(wctx)
+	}
+	if req.cancelled.Load() != 0 {
+		wctx.Interrupt()
+		if r != nil {
+			req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})
 		}
-		res := req.desc.Issue(ic, req)
-		if req.cancelled.Load() != 0 && linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) {
-			if req.cancelErrno.Load() != 0 {
-				res = Result{Err: linuxerr.EINTR}
-			} else {
-				res = Result{Err: linuxerr.ECANCELED}
-			}
+		return
+	}
+	ic := &IssueContext{
+		Ctx:       wctx,
+		Task:      nil,
+		Ring:      r,
+		IsRegular: req.isRegular,
+	}
+	res := req.desc.Issue(ic, req)
+	if r == nil {
+		req.state.Store(reqDone)
+		return
+	}
+	// Checkpoint quiesce requeues restart-safe blocking workers that unwound
+	// with ErrInterrupted and zero partial progress instead of failing the
+	// checkpoint with ErrBusy (C-1).
+	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) {
+		req.workerCtx.Store(nil)
+		if req.tryRequeueFromRunning() {
+			requeued = true
+			r.registry.workers.requeueForSave(req)
+			return
 		}
-		req.finishFromRunning(wctx, res)
-	})
+	}
+	if req.cancelled.Load() != 0 && linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) {
+		if req.cancelErrno.Load() != 0 {
+			res = Result{Err: linuxerr.EINTR}
+		} else {
+			res = Result{Err: linuxerr.ECANCELED}
+		}
+	}
+	req.finishFromRunning(wctx, res)
 }

@@ -43,7 +43,7 @@ type ringWorkerCap struct {
 	running int `state:"nosave"`
 
 	// +checklocks:mu
-	queue []func() `state:"nosave"`
+	queue []*Request
 }
 
 func init() {
@@ -58,35 +58,33 @@ func init() {
 	})
 }
 
-// submitWorker dispatches fn through r's per-ring worker cap and then onto the
+// submitWorker dispatches req through r's per-ring worker cap and then onto the
 // sandbox workerPool.
 //
 // +checklocksexclude:r.workerCap.mu
-func (r *Ring) submitWorker(fn func()) {
+func (r *Ring) submitWorker(req *Request) {
 	pool := r.registry.workers
 	capGate := &r.workerCap
 
 	capGate.mu.Lock()
-	if capGate.boundMax == 0 || capGate.running < capGate.boundMax {
+	if !pool.isGateClosed() && (capGate.boundMax == 0 || capGate.running < capGate.boundMax) {
 		capGate.running++
 		capGate.mu.Unlock()
-		pool.submit(func() {
-			defer capGate.onDone(pool)
-			fn()
-		})
+		pool.submit(req)
 		return
 	}
-	capGate.queue = append(capGate.queue, fn)
+	capGate.queue = append(capGate.queue, req)
 	capGate.mu.Unlock()
 }
 
-// onDone releases one per-ring worker slot and dispatches the next queued work
-// item when the ring remains within its boundMax cap.
+// onDone releases one per-ring worker slot and dispatches the next queued
+// request when the ring remains within its boundMax cap and the sandbox worker
+// gate is open.
 //
 // +checklocksexclude:c.mu
 func (c *ringWorkerCap) onDone(pool *workerPool) {
 	c.mu.Lock()
-	if len(c.queue) > 0 && (c.boundMax == 0 || c.running <= c.boundMax) {
+	if !pool.isGateClosed() && len(c.queue) > 0 && (c.boundMax == 0 || c.running <= c.boundMax) {
 		next := c.queue[0]
 		c.queue[0] = nil
 		c.queue = c.queue[1:]
@@ -94,10 +92,7 @@ func (c *ringWorkerCap) onDone(pool *workerPool) {
 			c.queue = nil
 		}
 		c.mu.Unlock()
-		pool.submit(func() {
-			defer c.onDone(pool)
-			next()
-		})
+		pool.submit(next)
 		return
 	}
 	if c.running > 0 {
@@ -106,12 +101,48 @@ func (c *ringWorkerCap) onDone(pool *workerPool) {
 	c.mu.Unlock()
 }
 
-// update applies non-zero bound and unbound caps clamped to sandboxMax, writes
-// the previous effective limits into vals (matching Linux io_wq_max_workers),
-// and returns queued items newly eligible to start on the sandbox workerPool.
+// addRestoredQueued accounts for requests restored directly into the sandbox
+// workerPool queue so per-ring running counts stay exact on completion.
 //
 // +checklocksexclude:c.mu
-func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int) []func() {
+func (c *ringWorkerCap) addRestoredQueued(n int) {
+	if n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.running += n
+	c.mu.Unlock()
+}
+
+// drainReady dispatches queued per-ring requests up to boundMax after the
+// sandbox worker dispatch gate reopens.
+//
+// +checklocksexclude:c.mu
+func (c *ringWorkerCap) drainReady(pool *workerPool) {
+	c.mu.Lock()
+	var ready []*Request
+	for len(c.queue) > 0 && (c.boundMax == 0 || c.running < c.boundMax) {
+		req := c.queue[0]
+		c.queue[0] = nil
+		c.queue = c.queue[1:]
+		c.running++
+		ready = append(ready, req)
+	}
+	if len(c.queue) == 0 {
+		c.queue = nil
+	}
+	c.mu.Unlock()
+	for _, req := range ready {
+		pool.submit(req)
+	}
+}
+
+// update applies non-zero bound and unbound caps clamped to sandboxMax, writes
+// the previous effective limits into vals (matching Linux io_wq_max_workers),
+// and returns queued requests newly eligible to start on the sandbox workerPool.
+//
+// +checklocksexclude:c.mu
+func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int) []*Request {
 	if sandboxMax <= 0 {
 		sandboxMax = DefaultLimits().MaxWorkers
 	}
@@ -136,13 +167,13 @@ func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int) []func() {
 	vals[linux.IO_WQ_BOUND] = uint32(prevBound)
 	vals[linux.IO_WQ_UNBOUND] = uint32(prevUnbound)
 
-	var ready []func()
+	var ready []*Request
 	for len(c.queue) > 0 && (c.boundMax == 0 || c.running < c.boundMax) {
-		fn := c.queue[0]
+		req := c.queue[0]
 		c.queue[0] = nil
 		c.queue = c.queue[1:]
 		c.running++
-		ready = append(ready, fn)
+		ready = append(ready, req)
 	}
 	if len(c.queue) == 0 {
 		c.queue = nil
@@ -251,12 +282,8 @@ func (r *Ring) registerIOWQMaxWorkers(t *kernel.Task, arg hostarch.Addr, nrArgs 
 	sandboxMax := r.registry.maxWorkersLimit()
 	ready := r.workerCap.update(&vals, sandboxMax)
 	pool := r.registry.workers
-	for _, fn := range ready {
-		work := fn
-		pool.submit(func() {
-			defer r.workerCap.onDone(pool)
-			work()
-		})
+	for _, req := range ready {
+		pool.submit(req)
 	}
 
 	hostarch.ByteOrder.PutUint32(buf[0:4], vals[0])

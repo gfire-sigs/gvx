@@ -136,7 +136,7 @@ func init() {
 	iouring.RegisterOp(linux.IORING_OP_SYNC_FILE_RANGE, iouring.OpDesc{
 		Name:  "SYNC_FILE_RANGE",
 		Class: iouring.ClassWorker,
-		Caps:  iouring.OpCapNeedFile,
+		Caps:  iouring.OpCapNeedFile | iouring.OpCapCheckpointRestartable,
 		Prep:  prepIOUringSyncFileRange,
 		Issue: issueIOUringSyncFileRange,
 	})

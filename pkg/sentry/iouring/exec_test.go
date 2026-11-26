@@ -130,12 +130,20 @@ func TestWorkerPoolQueuesBeyondCap(t *testing.T) {
 		for i := range 6 {
 			id := i + 1
 			rel := releases[i]
-			wp.submit(func() {
-				mu.Lock()
-				started = append(started, id)
-				mu.Unlock()
-				<-rel
-			})
+			req := &Request{
+				desc: OpDesc{
+					Class: ClassWorker,
+					Issue: func(*IssueContext, *Request) Result {
+						mu.Lock()
+						started = append(started, id)
+						mu.Unlock()
+						<-rel
+						return Result{}
+					},
+				},
+			}
+			req.state.Store(reqQueued)
+			wp.submit(req)
 		}
 
 		synctest.Wait()

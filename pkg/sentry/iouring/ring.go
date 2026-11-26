@@ -76,7 +76,7 @@ type Ring struct {
 	// never race.
 	taskrunMu sync.Mutex `state:"nosave"`
 	// +checklocks:taskrunMu
-	pendingTaskWork int `state:"nosave"`
+	pendingTaskWork int
 	// +checklocks:taskrunMu
 	deferNotifyPending bool `state:"nosave"`
 	// +checklocks:taskrunMu
@@ -126,7 +126,7 @@ type Ring struct {
 	// +checklocks:mu
 	cqEventSeq uint64
 	// +checklocks:mu
-	cqTimeouts uint64 `state:"nosave"`
+	cqTimeouts uint64
 	// +checklocks:mu
 	evfdLastCQTail uint32
 	// +checklocks:mu
@@ -160,15 +160,16 @@ type Ring struct {
 
 	inflightWG sync.WaitGroup `state:"nosave"`
 
-	syncCancelWaiters atomicbitops.Int32 `state:"nosave"`
-	syncCancelQueue   waiter.Queue
+	syncCancelWaiters  atomicbitops.Int32 `state:"nosave"`
+	unsavableCQWaiters atomicbitops.Int32 `state:"nosave"`
+	syncCancelQueue    waiter.Queue
 
 	// clockOverride is set only by unit tests running without kernel.Timekeeper.
 	clockOverride func(clockID uint32) ktime.SampledClock `state:"nosave"`
 
 	workerCap ringWorkerCap
 
-	sqPoll       *sqPoll `state:"nosave"`
+	sqPoll       *sqPoll
 	sqPollIdleMS uint32
 	sqPollCPU    uint32
 
@@ -177,6 +178,9 @@ type Ring struct {
 
 var _ vfs.FileDescriptionImpl = (*Ring)(nil)
 
+// afterLoad touches only r's own fields because stateify provides no ordering
+// between sibling objects (M-4). Cross-object slot indices, inflightWG, and
+// derived task-work counters are rebuilt in PrepareAfterRestore.
 func (r *Ring) afterLoad(ctx context.Context) {
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	r.mem.mf = mf
@@ -190,7 +194,7 @@ func (r *Ring) afterLoad(ctx context.Context) {
 	}
 	r.submitMu.Unlock()
 	r.tableMu.Lock()
-	r.pbufs.afterLoadLocked(mf)
+	r.eventFDAtomic.Store(r.eventFD)
 	r.tableMu.Unlock()
 }
 

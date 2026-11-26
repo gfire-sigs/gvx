@@ -71,14 +71,14 @@ func init() {
 	iouring.RegisterOp(linux.IORING_OP_FGETXATTR, iouring.OpDesc{
 		Name:  "FGETXATTR",
 		Class: iouring.ClassWorker,
-		Caps:  iouring.OpCapNeedFile | iouring.OpCapNeedDataIO,
+		Caps:  iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapCheckpointRestartable,
 		Prep:  prepIOUringFgetxattr,
 		Issue: issueIOUringFgetxattr,
 	})
 	iouring.RegisterOp(linux.IORING_OP_GETXATTR, iouring.OpDesc{
 		Name:  "GETXATTR",
 		Class: iouring.ClassWorker,
-		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedDataIO,
+		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedDataIO | iouring.OpCapCheckpointRestartable,
 		Prep:  prepIOUringGetxattr,
 		Issue: issueIOUringGetxattr,
 	})

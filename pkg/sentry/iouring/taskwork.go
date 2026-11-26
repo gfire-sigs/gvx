@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	goctx "context"
 	"slices"
 
 	"z.gfire.dev/gvx/pkg/atomicbitops"
@@ -75,7 +76,7 @@ type taskCtx struct {
 	// do not re-queue onto tc or call Task.RegisterWork.
 	//
 	// +checklocks:mu
-	exited       bool                `state:"nosave"`
+	exited       bool
 	exitedAtomic atomicbitops.Uint32 `state:"nosave"`
 
 	// enterWakeCh wakes an active Ring.Wait, waitSQSpace, or registerSyncCancel
@@ -106,6 +107,16 @@ var _ kernel.TaskWorker = (*taskCtx)(nil)
 
 func newTaskCtx(t *kernel.Task, reg *Registry) *taskCtx {
 	return &taskCtx{task: t, reg: reg}
+}
+
+// afterLoad restores only tc's own atomic mirror (M-4). Cross-object Request
+// queue indices and task exit-state checks run in PrepareAfterRestore.
+func (tc *taskCtx) afterLoad(_ goctx.Context) {
+	tc.mu.Lock()
+	if tc.exited {
+		tc.exitedAtomic.Store(1)
+	}
+	tc.mu.Unlock()
 }
 
 // release drops one reference on tc and prunes tc from reg when idle.

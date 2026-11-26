@@ -64,7 +64,7 @@ func init() {
 		Name:     "READ",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect | iouring.OpCapCheckpointRestartable,
 		Prep:     prepIOUringRW,
 		Issue:    issueIOUringRead,
 	})
@@ -72,7 +72,7 @@ func init() {
 		Name:     "WRITE",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:     prepIOUringRW,
 		Issue:    issueIOUringWrite,
 	})
@@ -80,7 +80,7 @@ func init() {
 		Name:     "READV",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect | iouring.OpCapCheckpointRestartable,
 		Prep:     prepIOUringRWV,
 		Issue:    issueIOUringRead,
 	})
@@ -88,14 +88,14 @@ func init() {
 		Name:     "WRITEV",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:     prepIOUringRWV,
 		Issue:    issueIOUringWrite,
 	})
 	iouring.RegisterOp(linux.IORING_OP_FSYNC, iouring.OpDesc{
 		Name:  "FSYNC",
 		Class: iouring.ClassWorker,
-		Caps:  iouring.OpCapNeedFile,
+		Caps:  iouring.OpCapNeedFile | iouring.OpCapCheckpointRestartable,
 		Prep:  prepIOUringFsync,
 		Issue: issueIOUringFsync,
 	})

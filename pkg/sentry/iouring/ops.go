@@ -64,6 +64,11 @@ const (
 	OpCapNeedFDTable
 	// OpCapBufferSelect permits IOSQE_BUFFER_SELECT on the opcode.
 	OpCapBufferSelect
+	// OpCapCheckpointRestartable marks blocking ClassWorker opcodes whose body
+	// leaves no partial side effect when workerContext.Block returns
+	// ErrInterrupted with zero progress, permitting checkpoint quiesce to
+	// interrupt and requeue the request instead of failing with ErrBusy (C-1).
+	OpCapCheckpointRestartable
 )
 
 // PrepContext provides submit-time user memory copies and credentials to Prep.
@@ -78,12 +83,13 @@ type PrepContext interface {
 
 // IssueContext passes execution state to an opcode Issue callback.
 type IssueContext struct {
-	Ctx        context.Context
-	Task       *kernel.Task // Non-nil only on the owner task goroutine.
-	Ring       *Ring
-	IsRegular  bool
-	FromSQPoll bool
-	WroteToCQ  bool
+	Ctx         context.Context
+	Task        *kernel.Task // Non-nil only on the owner task goroutine.
+	Ring        *Ring
+	IsRegular   bool
+	FromSQPoll  bool
+	WroteToCQ   bool
+	FutexResume bool
 }
 
 // Result reports the outcome of one opcode Issue call.

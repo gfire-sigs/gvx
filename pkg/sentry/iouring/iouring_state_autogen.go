@@ -8,6 +8,31 @@ import (
 	"z.gfire.dev/gvx/pkg/state"
 )
 
+func (cb *pollCallback) StateTypeName() string {
+	return "pkg/sentry/iouring.pollCallback"
+}
+
+func (cb *pollCallback) StateFields() []string {
+	return []string{
+		"req",
+	}
+}
+
+func (cb *pollCallback) beforeSave() {}
+
+// +checklocksignore
+func (cb *pollCallback) StateSave(stateSinkObject state.Sink) {
+	cb.beforeSave()
+	stateSinkObject.Save(0, &cb.req)
+}
+
+func (cb *pollCallback) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (cb *pollCallback) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &cb.req)
+}
+
 func (b *fixedBuf) StateTypeName() string {
 	return "pkg/sentry/iouring.fixedBuf"
 }
@@ -155,6 +180,7 @@ func (c *ringWorkerCap) StateFields() []string {
 	return []string{
 		"boundMax",
 		"unboundMax",
+		"queue",
 	}
 }
 
@@ -165,6 +191,7 @@ func (c *ringWorkerCap) StateSave(stateSinkObject state.Sink) {
 	c.beforeSave()
 	stateSinkObject.SaveInt(0, &c.boundMax)
 	stateSinkObject.SaveInt(1, &c.unboundMax)
+	stateSinkObject.Save(2, &c.queue)
 }
 
 func (c *ringWorkerCap) afterLoad(context.Context) {}
@@ -173,6 +200,7 @@ func (c *ringWorkerCap) afterLoad(context.Context) {}
 func (c *ringWorkerCap) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadInt(0, &c.boundMax)
 	stateSourceObject.LoadInt(1, &c.unboundMax)
+	stateSourceObject.Load(2, &c.queue)
 }
 
 func (id *capturedIdentity) StateTypeName() string {
@@ -406,6 +434,52 @@ func (p *pbufRingSlot) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.LoadUint32(1, &p.length)
 	stateSourceObject.LoadUint16(2, &p.bid)
 	stateSourceObject.LoadUint16(3, &p.slot)
+}
+
+func (s *selectedPbuf) StateTypeName() string {
+	return "pkg/sentry/iouring.selectedPbuf"
+}
+
+func (s *selectedPbuf) StateFields() []string {
+	return []string{
+		"active",
+		"isRing",
+		"bgid",
+		"bid",
+		"slot",
+		"gen",
+		"addr",
+		"length",
+	}
+}
+
+func (s *selectedPbuf) beforeSave() {}
+
+// +checklocksignore
+func (s *selectedPbuf) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveBool(0, &s.active)
+	stateSinkObject.SaveBool(1, &s.isRing)
+	stateSinkObject.SaveUint16(2, &s.bgid)
+	stateSinkObject.SaveUint16(3, &s.bid)
+	stateSinkObject.SaveUint16(4, &s.slot)
+	stateSinkObject.SaveUint64(5, &s.gen)
+	stateSinkObject.SaveUint64(6, &s.addr)
+	stateSinkObject.SaveUint32(7, &s.length)
+}
+
+func (s *selectedPbuf) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *selectedPbuf) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadBool(0, &s.active)
+	stateSourceObject.LoadBool(1, &s.isRing)
+	stateSourceObject.LoadUint16(2, &s.bgid)
+	stateSourceObject.LoadUint16(3, &s.bid)
+	stateSourceObject.LoadUint16(4, &s.slot)
+	stateSourceObject.LoadUint64(5, &s.gen)
+	stateSourceObject.LoadUint64(6, &s.addr)
+	stateSourceObject.LoadUint32(7, &s.length)
 }
 
 func (m *pbufMappable) StateTypeName() string {
@@ -821,7 +895,38 @@ func (req *Request) StateFields() []string {
 		"linkTimeout",
 		"linkMaster",
 		"timeout",
+		"issueErrno",
+		"ownerTask",
+		"ownerTaskCtx",
+		"trackInflight",
+		"chainPinsProcess",
+		"dispatchedSite",
+		"state",
+		"woken",
+		"retryPending",
+		"cancelled",
+		"cancelErrno",
+		"waitRegistered",
+		"inRingList",
+		"seqAccounted",
+		"inTaskQueue",
+		"waitEntry",
+		"waitCB",
+		"waitFile",
+		"waitEventFD",
+		"waitTG",
+		"waitMask",
+		"futexPaused",
+		"pollOneshot",
+		"pbuf",
+		"extraFiles",
+		"extraMMs",
+		"extraFDTables",
+		"bufMM",
+		"hasTransientPin",
 		"prepBytes",
+		"sqePad2",
+		"workerQueueSeq",
 	}
 }
 
@@ -849,10 +954,39 @@ func (req *Request) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(16, &req.linkTimeout)
 	stateSinkObject.Save(17, &req.linkMaster)
 	stateSinkObject.Save(18, &req.timeout)
-	stateSinkObject.SaveUint64(19, &req.prepBytes)
+	stateSinkObject.SaveUint32(19, &req.issueErrno)
+	stateSinkObject.Save(20, &req.ownerTask)
+	stateSinkObject.Save(21, &req.ownerTaskCtx)
+	stateSinkObject.SaveBool(22, &req.trackInflight)
+	stateSinkObject.SaveBool(23, &req.chainPinsProcess)
+	stateSinkObject.SaveUint8(24, (*uint8)(&req.dispatchedSite))
+	stateSinkObject.Save(25, &req.state)
+	stateSinkObject.Save(26, &req.woken)
+	stateSinkObject.Save(27, &req.retryPending)
+	stateSinkObject.Save(28, &req.cancelled)
+	stateSinkObject.Save(29, &req.cancelErrno)
+	stateSinkObject.Save(30, &req.waitRegistered)
+	stateSinkObject.Save(31, &req.inRingList)
+	stateSinkObject.Save(32, &req.seqAccounted)
+	stateSinkObject.Save(33, &req.inTaskQueue)
+	stateSinkObject.Save(34, &req.waitEntry)
+	stateSinkObject.Save(35, &req.waitCB)
+	stateSinkObject.Save(36, &req.waitFile)
+	stateSinkObject.Save(37, &req.waitEventFD)
+	stateSinkObject.Save(38, &req.waitTG)
+	stateSinkObject.Save(39, &req.waitMask)
+	stateSinkObject.SaveBool(40, &req.futexPaused)
+	stateSinkObject.Save(41, &req.pollOneshot)
+	stateSinkObject.Save(42, &req.pbuf)
+	stateSinkObject.Save(43, &req.extraFiles)
+	stateSinkObject.Save(44, &req.extraMMs)
+	stateSinkObject.Save(45, &req.extraFDTables)
+	stateSinkObject.Save(46, &req.bufMM)
+	stateSinkObject.Save(47, &req.hasTransientPin)
+	stateSinkObject.SaveUint64(48, &req.prepBytes)
+	stateSinkObject.SaveUint64(49, &req.sqePad2)
+	stateSinkObject.SaveUint64(50, &req.workerQueueSeq)
 }
-
-func (req *Request) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (req *Request) StateLoad(ctx context.Context, stateSourceObject state.Source) {
@@ -875,7 +1009,44 @@ func (req *Request) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.Load(16, &req.linkTimeout)
 	stateSourceObject.Load(17, &req.linkMaster)
 	stateSourceObject.Load(18, &req.timeout)
-	stateSourceObject.LoadUint64(19, &req.prepBytes)
+	stateSourceObject.LoadUint32(19, &req.issueErrno)
+	stateSourceObject.Load(20, &req.ownerTask)
+	stateSourceObject.Load(21, &req.ownerTaskCtx)
+	stateSourceObject.LoadBool(22, &req.trackInflight)
+	stateSourceObject.LoadBool(23, &req.chainPinsProcess)
+	stateSourceObject.LoadUint8(24, (*uint8)(&req.dispatchedSite))
+	stateSourceObject.Load(25, &req.state)
+	stateSourceObject.Load(26, &req.woken)
+	stateSourceObject.Load(27, &req.retryPending)
+	stateSourceObject.Load(28, &req.cancelled)
+	stateSourceObject.Load(29, &req.cancelErrno)
+	stateSourceObject.Load(30, &req.waitRegistered)
+	stateSourceObject.Load(31, &req.inRingList)
+	stateSourceObject.Load(32, &req.seqAccounted)
+	stateSourceObject.Load(33, &req.inTaskQueue)
+	stateSourceObject.Load(34, &req.waitEntry)
+	stateSourceObject.Load(35, &req.waitCB)
+	stateSourceObject.Load(36, &req.waitFile)
+	stateSourceObject.Load(37, &req.waitEventFD)
+	stateSourceObject.Load(38, &req.waitTG)
+	stateSourceObject.Load(39, &req.waitMask)
+	stateSourceObject.LoadBool(40, &req.futexPaused)
+	stateSourceObject.Load(41, &req.pollOneshot)
+	stateSourceObject.Load(42, &req.pbuf)
+	stateSourceObject.Load(43, &req.extraFiles)
+	stateSourceObject.Load(44, &req.extraMMs)
+	stateSourceObject.Load(45, &req.extraFDTables)
+	stateSourceObject.Load(46, &req.bufMM)
+	stateSourceObject.Load(47, &req.hasTransientPin)
+	stateSourceObject.LoadUint64(48, &req.prepBytes)
+	stateSourceObject.LoadUint64(49, &req.sqePad2)
+	stateSourceObject.LoadUint64(50, &req.workerQueueSeq)
+	stateSourceObject.AfterLoadTo(req)
+}
+
+// +checklocksignore
+func (req *Request) StateAfterLoad(ctx context.Context) {
+	req.afterLoad(ctx)
 }
 
 func (res *ringRestrictions) StateTypeName() string {
@@ -938,6 +1109,7 @@ func (r *Ring) StateFields() []string {
 		"coopTaskrun",
 		"taskrunFlag",
 		"deferTaskrun",
+		"pendingTaskWork",
 		"sqHead",
 		"sqDropped",
 		"disabled",
@@ -954,6 +1126,7 @@ func (r *Ring) StateFields() []string {
 		"eventFDAsync",
 		"cqTail",
 		"cqEventSeq",
+		"cqTimeouts",
 		"evfdLastCQTail",
 		"overflow",
 		"overflowHead",
@@ -971,6 +1144,7 @@ func (r *Ring) StateFields() []string {
 		"deferredMsgs",
 		"syncCancelQueue",
 		"workerCap",
+		"sqPoll",
 		"sqPollIdleMS",
 		"sqPollCPU",
 		"cqQueue",
@@ -999,42 +1173,45 @@ func (r *Ring) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(14, &r.coopTaskrun)
 	stateSinkObject.SaveBool(15, &r.taskrunFlag)
 	stateSinkObject.SaveBool(16, &r.deferTaskrun)
-	stateSinkObject.SaveUint32(17, &r.sqHead)
-	stateSinkObject.SaveUint32(18, &r.sqDropped)
-	stateSinkObject.SaveBool(19, &r.disabled)
-	stateSinkObject.Save(20, &r.issuerTask)
-	stateSinkObject.Save(21, &r.restrictions)
-	stateSinkObject.SaveBool(22, &r.restricted)
-	stateSinkObject.Save(23, &r.iowqAff)
-	stateSinkObject.Save(24, &r.files)
-	stateSinkObject.Save(25, &r.personalities)
-	stateSinkObject.Save(26, &r.pbufs)
-	stateSinkObject.Save(27, &r.bufs)
-	stateSinkObject.Save(28, &r.eventFDFile)
-	stateSinkObject.Save(29, &r.eventFD)
-	stateSinkObject.SaveBool(30, &r.eventFDAsync)
-	stateSinkObject.SaveUint32(31, &r.cqTail)
-	stateSinkObject.SaveUint64(32, &r.cqEventSeq)
-	stateSinkObject.SaveUint32(33, &r.evfdLastCQTail)
-	stateSinkObject.Save(34, &r.overflow)
-	stateSinkObject.SaveInt(35, &r.overflowHead)
-	stateSinkObject.Save(36, &r.inflight)
-	stateSinkObject.SaveBool(37, &r.closed)
-	stateSinkObject.SaveUint32(38, &r.clockID)
-	stateSinkObject.SaveUint64(39, &r.nextSubmitSeq)
-	stateSinkObject.SaveUint64(40, &r.seqLowWater)
-	stateSinkObject.SaveUint64(41, &r.drainUntilSeq)
-	stateSinkObject.Save(42, &r.seqCompletedAhead)
-	stateSinkObject.Save(43, &r.drainQueue)
-	stateSinkObject.Save(44, &r.timeouts)
-	stateSinkObject.Save(45, &r.countTimeouts)
-	stateSinkObject.Save(46, &r.linkTimeouts)
-	stateSinkObject.Save(47, &r.deferredMsgs)
-	stateSinkObject.Save(48, &r.syncCancelQueue)
-	stateSinkObject.Save(49, &r.workerCap)
-	stateSinkObject.SaveUint32(50, &r.sqPollIdleMS)
-	stateSinkObject.SaveUint32(51, &r.sqPollCPU)
-	stateSinkObject.Save(52, &r.cqQueue)
+	stateSinkObject.SaveInt(17, &r.pendingTaskWork)
+	stateSinkObject.SaveUint32(18, &r.sqHead)
+	stateSinkObject.SaveUint32(19, &r.sqDropped)
+	stateSinkObject.SaveBool(20, &r.disabled)
+	stateSinkObject.Save(21, &r.issuerTask)
+	stateSinkObject.Save(22, &r.restrictions)
+	stateSinkObject.SaveBool(23, &r.restricted)
+	stateSinkObject.Save(24, &r.iowqAff)
+	stateSinkObject.Save(25, &r.files)
+	stateSinkObject.Save(26, &r.personalities)
+	stateSinkObject.Save(27, &r.pbufs)
+	stateSinkObject.Save(28, &r.bufs)
+	stateSinkObject.Save(29, &r.eventFDFile)
+	stateSinkObject.Save(30, &r.eventFD)
+	stateSinkObject.SaveBool(31, &r.eventFDAsync)
+	stateSinkObject.SaveUint32(32, &r.cqTail)
+	stateSinkObject.SaveUint64(33, &r.cqEventSeq)
+	stateSinkObject.SaveUint64(34, &r.cqTimeouts)
+	stateSinkObject.SaveUint32(35, &r.evfdLastCQTail)
+	stateSinkObject.Save(36, &r.overflow)
+	stateSinkObject.SaveInt(37, &r.overflowHead)
+	stateSinkObject.Save(38, &r.inflight)
+	stateSinkObject.SaveBool(39, &r.closed)
+	stateSinkObject.SaveUint32(40, &r.clockID)
+	stateSinkObject.SaveUint64(41, &r.nextSubmitSeq)
+	stateSinkObject.SaveUint64(42, &r.seqLowWater)
+	stateSinkObject.SaveUint64(43, &r.drainUntilSeq)
+	stateSinkObject.Save(44, &r.seqCompletedAhead)
+	stateSinkObject.Save(45, &r.drainQueue)
+	stateSinkObject.Save(46, &r.timeouts)
+	stateSinkObject.Save(47, &r.countTimeouts)
+	stateSinkObject.Save(48, &r.linkTimeouts)
+	stateSinkObject.Save(49, &r.deferredMsgs)
+	stateSinkObject.Save(50, &r.syncCancelQueue)
+	stateSinkObject.Save(51, &r.workerCap)
+	stateSinkObject.Save(52, &r.sqPoll)
+	stateSinkObject.SaveUint32(53, &r.sqPollIdleMS)
+	stateSinkObject.SaveUint32(54, &r.sqPollCPU)
+	stateSinkObject.Save(55, &r.cqQueue)
 }
 
 // +checklocksignore
@@ -1056,42 +1233,45 @@ func (r *Ring) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadBool(14, &r.coopTaskrun)
 	stateSourceObject.LoadBool(15, &r.taskrunFlag)
 	stateSourceObject.LoadBool(16, &r.deferTaskrun)
-	stateSourceObject.LoadUint32(17, &r.sqHead)
-	stateSourceObject.LoadUint32(18, &r.sqDropped)
-	stateSourceObject.LoadBool(19, &r.disabled)
-	stateSourceObject.Load(20, &r.issuerTask)
-	stateSourceObject.Load(21, &r.restrictions)
-	stateSourceObject.LoadBool(22, &r.restricted)
-	stateSourceObject.Load(23, &r.iowqAff)
-	stateSourceObject.Load(24, &r.files)
-	stateSourceObject.Load(25, &r.personalities)
-	stateSourceObject.Load(26, &r.pbufs)
-	stateSourceObject.Load(27, &r.bufs)
-	stateSourceObject.Load(28, &r.eventFDFile)
-	stateSourceObject.Load(29, &r.eventFD)
-	stateSourceObject.LoadBool(30, &r.eventFDAsync)
-	stateSourceObject.LoadUint32(31, &r.cqTail)
-	stateSourceObject.LoadUint64(32, &r.cqEventSeq)
-	stateSourceObject.LoadUint32(33, &r.evfdLastCQTail)
-	stateSourceObject.Load(34, &r.overflow)
-	stateSourceObject.LoadInt(35, &r.overflowHead)
-	stateSourceObject.Load(36, &r.inflight)
-	stateSourceObject.LoadBool(37, &r.closed)
-	stateSourceObject.LoadUint32(38, &r.clockID)
-	stateSourceObject.LoadUint64(39, &r.nextSubmitSeq)
-	stateSourceObject.LoadUint64(40, &r.seqLowWater)
-	stateSourceObject.LoadUint64(41, &r.drainUntilSeq)
-	stateSourceObject.Load(42, &r.seqCompletedAhead)
-	stateSourceObject.Load(43, &r.drainQueue)
-	stateSourceObject.Load(44, &r.timeouts)
-	stateSourceObject.Load(45, &r.countTimeouts)
-	stateSourceObject.Load(46, &r.linkTimeouts)
-	stateSourceObject.Load(47, &r.deferredMsgs)
-	stateSourceObject.Load(48, &r.syncCancelQueue)
-	stateSourceObject.Load(49, &r.workerCap)
-	stateSourceObject.LoadUint32(50, &r.sqPollIdleMS)
-	stateSourceObject.LoadUint32(51, &r.sqPollCPU)
-	stateSourceObject.Load(52, &r.cqQueue)
+	stateSourceObject.LoadInt(17, &r.pendingTaskWork)
+	stateSourceObject.LoadUint32(18, &r.sqHead)
+	stateSourceObject.LoadUint32(19, &r.sqDropped)
+	stateSourceObject.LoadBool(20, &r.disabled)
+	stateSourceObject.Load(21, &r.issuerTask)
+	stateSourceObject.Load(22, &r.restrictions)
+	stateSourceObject.LoadBool(23, &r.restricted)
+	stateSourceObject.Load(24, &r.iowqAff)
+	stateSourceObject.Load(25, &r.files)
+	stateSourceObject.Load(26, &r.personalities)
+	stateSourceObject.Load(27, &r.pbufs)
+	stateSourceObject.Load(28, &r.bufs)
+	stateSourceObject.Load(29, &r.eventFDFile)
+	stateSourceObject.Load(30, &r.eventFD)
+	stateSourceObject.LoadBool(31, &r.eventFDAsync)
+	stateSourceObject.LoadUint32(32, &r.cqTail)
+	stateSourceObject.LoadUint64(33, &r.cqEventSeq)
+	stateSourceObject.LoadUint64(34, &r.cqTimeouts)
+	stateSourceObject.LoadUint32(35, &r.evfdLastCQTail)
+	stateSourceObject.Load(36, &r.overflow)
+	stateSourceObject.LoadInt(37, &r.overflowHead)
+	stateSourceObject.Load(38, &r.inflight)
+	stateSourceObject.LoadBool(39, &r.closed)
+	stateSourceObject.LoadUint32(40, &r.clockID)
+	stateSourceObject.LoadUint64(41, &r.nextSubmitSeq)
+	stateSourceObject.LoadUint64(42, &r.seqLowWater)
+	stateSourceObject.LoadUint64(43, &r.drainUntilSeq)
+	stateSourceObject.Load(44, &r.seqCompletedAhead)
+	stateSourceObject.Load(45, &r.drainQueue)
+	stateSourceObject.Load(46, &r.timeouts)
+	stateSourceObject.Load(47, &r.countTimeouts)
+	stateSourceObject.Load(48, &r.linkTimeouts)
+	stateSourceObject.Load(49, &r.deferredMsgs)
+	stateSourceObject.Load(50, &r.syncCancelQueue)
+	stateSourceObject.Load(51, &r.workerCap)
+	stateSourceObject.Load(52, &r.sqPoll)
+	stateSourceObject.LoadUint32(53, &r.sqPollIdleMS)
+	stateSourceObject.LoadUint32(54, &r.sqPollCPU)
+	stateSourceObject.Load(55, &r.cqQueue)
 	stateSourceObject.AfterLoadTo(r)
 }
 
@@ -1134,6 +1314,98 @@ func (n *rsrcNode) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.Load(3, &n.refs)
 }
 
+func (sp *sqPoll) StateTypeName() string {
+	return "pkg/sentry/iouring.sqPoll"
+}
+
+func (sp *sqPoll) StateFields() []string {
+	return []string{
+		"ring",
+		"idleDur",
+		"creatorTG",
+		"creatorPIDNS",
+		"creatorUTSNS",
+		"creatorIPCNS",
+		"creatorNetNS",
+		"creatorCreds",
+		"creatorLimits",
+		"creatorFutex",
+		"creatorMemCgID",
+		"creatorTGID",
+		"creatorMM",
+		"creatorFDTable",
+		"creatorFSContext",
+		"creatorMntNS",
+		"dead",
+		"started",
+		"stopped",
+		"paused",
+		"capReleased",
+		"ownerTask",
+	}
+}
+
+func (sp *sqPoll) beforeSave() {}
+
+// +checklocksignore
+func (sp *sqPoll) StateSave(stateSinkObject state.Sink) {
+	sp.beforeSave()
+	stateSinkObject.Save(0, &sp.ring)
+	stateSinkObject.Save(1, &sp.idleDur)
+	stateSinkObject.Save(2, &sp.creatorTG)
+	stateSinkObject.Save(3, &sp.creatorPIDNS)
+	stateSinkObject.Save(4, &sp.creatorUTSNS)
+	stateSinkObject.Save(5, &sp.creatorIPCNS)
+	stateSinkObject.Save(6, &sp.creatorNetNS)
+	stateSinkObject.Save(7, &sp.creatorCreds)
+	stateSinkObject.Save(8, &sp.creatorLimits)
+	stateSinkObject.Save(9, &sp.creatorFutex)
+	stateSinkObject.SaveUint32(10, &sp.creatorMemCgID)
+	stateSinkObject.SaveInt32(11, &sp.creatorTGID)
+	stateSinkObject.Save(12, &sp.creatorMM)
+	stateSinkObject.Save(13, &sp.creatorFDTable)
+	stateSinkObject.Save(14, &sp.creatorFSContext)
+	stateSinkObject.Save(15, &sp.creatorMntNS)
+	stateSinkObject.Save(16, &sp.dead)
+	stateSinkObject.SaveBool(17, &sp.started)
+	stateSinkObject.SaveBool(18, &sp.stopped)
+	stateSinkObject.SaveBool(19, &sp.paused)
+	stateSinkObject.SaveBool(20, &sp.capReleased)
+	stateSinkObject.Save(21, &sp.ownerTask)
+}
+
+// +checklocksignore
+func (sp *sqPoll) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &sp.ring)
+	stateSourceObject.Load(1, &sp.idleDur)
+	stateSourceObject.Load(2, &sp.creatorTG)
+	stateSourceObject.Load(3, &sp.creatorPIDNS)
+	stateSourceObject.Load(4, &sp.creatorUTSNS)
+	stateSourceObject.Load(5, &sp.creatorIPCNS)
+	stateSourceObject.Load(6, &sp.creatorNetNS)
+	stateSourceObject.Load(7, &sp.creatorCreds)
+	stateSourceObject.Load(8, &sp.creatorLimits)
+	stateSourceObject.Load(9, &sp.creatorFutex)
+	stateSourceObject.LoadUint32(10, &sp.creatorMemCgID)
+	stateSourceObject.LoadInt32(11, &sp.creatorTGID)
+	stateSourceObject.Load(12, &sp.creatorMM)
+	stateSourceObject.Load(13, &sp.creatorFDTable)
+	stateSourceObject.Load(14, &sp.creatorFSContext)
+	stateSourceObject.Load(15, &sp.creatorMntNS)
+	stateSourceObject.Load(16, &sp.dead)
+	stateSourceObject.LoadBool(17, &sp.started)
+	stateSourceObject.LoadBool(18, &sp.stopped)
+	stateSourceObject.LoadBool(19, &sp.paused)
+	stateSourceObject.LoadBool(20, &sp.capReleased)
+	stateSourceObject.Load(21, &sp.ownerTask)
+	stateSourceObject.AfterLoadTo(sp)
+}
+
+// +checklocksignore
+func (sp *sqPoll) StateAfterLoad(ctx context.Context) {
+	sp.afterLoad(ctx)
+}
+
 func (tc *taskCtx) StateTypeName() string {
 	return "pkg/sentry/iouring.taskCtx"
 }
@@ -1146,6 +1418,7 @@ func (tc *taskCtx) StateFields() []string {
 		"deferred",
 		"registered",
 		"refs",
+		"exited",
 		"ringFDs",
 		"ringFDCount",
 		"ringFDMM",
@@ -1163,12 +1436,11 @@ func (tc *taskCtx) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(3, &tc.deferred)
 	stateSinkObject.SaveBool(4, &tc.registered)
 	stateSinkObject.SaveInt(5, &tc.refs)
-	stateSinkObject.Save(6, &tc.ringFDs)
-	stateSinkObject.SaveInt(7, &tc.ringFDCount)
-	stateSinkObject.Save(8, &tc.ringFDMM)
+	stateSinkObject.SaveBool(6, &tc.exited)
+	stateSinkObject.Save(7, &tc.ringFDs)
+	stateSinkObject.SaveInt(8, &tc.ringFDCount)
+	stateSinkObject.Save(9, &tc.ringFDMM)
 }
-
-func (tc *taskCtx) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (tc *taskCtx) StateLoad(ctx context.Context, stateSourceObject state.Source) {
@@ -1178,9 +1450,16 @@ func (tc *taskCtx) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.Load(3, &tc.deferred)
 	stateSourceObject.LoadBool(4, &tc.registered)
 	stateSourceObject.LoadInt(5, &tc.refs)
-	stateSourceObject.Load(6, &tc.ringFDs)
-	stateSourceObject.LoadInt(7, &tc.ringFDCount)
-	stateSourceObject.Load(8, &tc.ringFDMM)
+	stateSourceObject.LoadBool(6, &tc.exited)
+	stateSourceObject.Load(7, &tc.ringFDs)
+	stateSourceObject.LoadInt(8, &tc.ringFDCount)
+	stateSourceObject.Load(9, &tc.ringFDMM)
+	stateSourceObject.AfterLoadTo(tc)
+}
+
+// +checklocksignore
+func (tc *taskCtx) StateAfterLoad(ctx context.Context) {
+	tc.afterLoad(ctx)
 }
 
 func (t *timeoutArgs) StateTypeName() string {
@@ -1388,6 +1667,7 @@ func (rb *waitRestartBlock) StateLoad(ctx context.Context, stateSourceObject sta
 }
 
 func init() {
+	state.RegisterNoHooks((*pollCallback)(nil))
 	state.RegisterNoHooks((*fixedBuf)(nil))
 	state.RegisterNoHooks((*bufTable)(nil))
 	state.RegisterNoHooks((*cancelArgs)(nil))
@@ -1398,6 +1678,7 @@ func init() {
 	state.RegisterNoHooks((*ringMem)(nil))
 	state.RegisterNoHooks((*legacyPbuf)(nil))
 	state.RegisterNoHooks((*pbufRingSlot)(nil))
+	state.RegisterNoHooks((*selectedPbuf)(nil))
 	state.RegisterStruct((*pbufMappable)(nil))
 	state.RegisterNoHooks((*pbufGroup)(nil))
 	state.RegisterNoHooks((*pbufTable)(nil))
@@ -1406,11 +1687,12 @@ func init() {
 	state.RegisterNoHooks((*pollRemoveArgs)(nil))
 	state.RegisterNoHooks((*Limits)(nil))
 	state.RegisterStruct((*Registry)(nil))
-	state.RegisterNoHooks((*Request)(nil))
+	state.RegisterStruct((*Request)(nil))
 	state.RegisterNoHooks((*ringRestrictions)(nil))
 	state.RegisterStruct((*Ring)(nil))
 	state.RegisterNoHooks((*rsrcNode)(nil))
-	state.RegisterNoHooks((*taskCtx)(nil))
+	state.RegisterStruct((*sqPoll)(nil))
+	state.RegisterStruct((*taskCtx)(nil))
 	state.RegisterNoHooks((*timeoutArgs)(nil))
 	state.RegisterNoHooks((*timeoutRemoveArgs)(nil))
 	state.RegisterNoHooks((*timeoutState)(nil))

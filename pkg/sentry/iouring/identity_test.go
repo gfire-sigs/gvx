@@ -327,26 +327,42 @@ func TestRingWorkerCapEnforcesConcurrencyAndFIFO(t *testing.T) {
 			mu.Unlock()
 		}
 
+		newWorkReq := func(fn func()) *Request {
+			req := &Request{
+				ring:        r,
+				skipSuccess: true,
+				desc: OpDesc{
+					Class: ClassWorker,
+					Issue: func(*IssueContext, *Request) Result {
+						fn()
+						return Result{}
+					},
+				},
+			}
+			req.state.Store(reqQueued)
+			return req
+		}
+
 		done.Add(3)
-		r.submitWorker(func() {
+		r.submitWorker(newWorkReq(func() {
 			defer done.Done()
 			recordStart(1)
 			close(started1)
 			<-gate1
 			active.Add(-1)
-		})
-		r.submitWorker(func() {
+		}))
+		r.submitWorker(newWorkReq(func() {
 			defer done.Done()
 			recordStart(2)
 			close(started2)
 			<-gate2
 			active.Add(-1)
-		})
-		r.submitWorker(func() {
+		}))
+		r.submitWorker(newWorkReq(func() {
 			defer done.Done()
 			recordStart(3)
 			active.Add(-1)
-		})
+		}))
 
 		<-started1
 		synctest.Wait()
@@ -364,12 +380,8 @@ func TestRingWorkerCapEnforcesConcurrencyAndFIFO(t *testing.T) {
 		if raiseVals != [2]uint32{1, 8} {
 			t.Fatalf("previous caps on raise = %v, want [1 8]", raiseVals)
 		}
-		for _, fn := range ready {
-			work := fn
-			r.registry.workers.submit(func() {
-				defer r.workerCap.onDone(r.registry.workers)
-				work()
-			})
+		for _, req := range ready {
+			r.registry.workers.submit(req)
 		}
 		<-started2
 		synctest.Wait()
@@ -449,12 +461,8 @@ func TestConcurrentPersonalityAndWorkerCapRace(t *testing.T) {
 		for i := range 20 {
 			vals := [2]uint32{uint32(1 + i%3), 0}
 			ready := r.workerCap.update(&vals, 8)
-			for _, fn := range ready {
-				work := fn
-				r.registry.workers.submit(func() {
-					defer r.workerCap.onDone(r.registry.workers)
-					work()
-				})
+			for _, req := range ready {
+				r.registry.workers.submit(req)
 			}
 		}
 	}()
@@ -462,9 +470,19 @@ func TestConcurrentPersonalityAndWorkerCapRace(t *testing.T) {
 	var workDone sync.WaitGroup
 	for range 16 {
 		workDone.Add(1)
-		r.submitWorker(func() {
-			workDone.Done()
-		})
+		req := &Request{
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Class: ClassWorker,
+				Issue: func(*IssueContext, *Request) Result {
+					workDone.Done()
+					return Result{}
+				},
+			},
+		}
+		req.state.Store(reqQueued)
+		r.submitWorker(req)
 	}
 	workDone.Wait()
 	wg.Wait()

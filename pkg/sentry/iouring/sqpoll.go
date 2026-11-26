@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	goctx "context"
 	"runtime"
 	"time"
 
@@ -94,11 +95,12 @@ func init() {
 //   - Ring.EnterSQPoll: ioUringEnterXplat (sys_iouring_xplat.go)
 //   - sqPoll.enqueueTaskBound: issueChainFromSubmitterBatch,
 //     issueDeferredFollowUp (link.go)
+// +stateify savable
 type sqPoll struct {
 	ring    *Ring
 	idleDur time.Duration
-	sctx    context.Context
-	dropCtx context.Context
+	sctx    context.Context `state:"nosave"`
+	dropCtx context.Context `state:"nosave"`
 
 	// Immutable creator identity metadata captured at io_uring_setup.
 	// creatorMM and creatorFDTable are stored without long-lived references so
@@ -123,28 +125,57 @@ type sqPoll struct {
 	creatorFSContext *kernel.FSContext
 	creatorMntNS     *vfs.MountNamespace
 
-	wakeCh chan struct{}
-	stopCh chan struct{}
-	done   chan struct{}
+	wakeCh  chan struct{} `state:"nosave"`
+	stopCh  chan struct{} `state:"nosave"`
+	pauseCh chan struct{} `state:"nosave"`
+	done    chan struct{} `state:"nosave"`
 
 	dead          atomicbitops.Uint32
-	backlogParked atomicbitops.Uint32
+	backlogParked atomicbitops.Uint32 `state:"nosave"`
 
-	busyWG sync.WaitGroup
+	busyWG sync.WaitGroup `state:"nosave"`
 
-	// mu is a leaf lock guarding started, stopped, stopClosed, capReleased,
-	// and ownerTask.
-	mu sync.Mutex
+	// mu is a leaf lock guarding started, stopped, paused, stopClosed,
+	// pauseClosed, capReleased, and ownerTask.
+	mu sync.Mutex `state:"nosave"`
 	// +checklocks:mu
 	started bool
 	// +checklocks:mu
 	stopped bool
 	// +checklocks:mu
-	stopClosed bool
+	paused bool
+	// +checklocks:mu
+	stopClosed bool `state:"nosave"`
+	// +checklocks:mu
+	pauseClosed bool `state:"nosave"`
 	// +checklocks:mu
 	capReleased bool
 	// +checklocks:mu
 	ownerTask *kernel.Task
+}
+
+// afterLoad initializes only sp's own channels and pause flags (M-4).
+// PrepareAfterRestore binds sctx and dropCtx after the graph loads.
+func (sp *sqPoll) afterLoad(_ goctx.Context) {
+	sp.wakeCh = make(chan struct{}, 1)
+	sp.stopCh = make(chan struct{})
+	sp.pauseCh = make(chan struct{})
+	sp.done = make(chan struct{})
+	sp.mu.Lock()
+	if sp.stopped || sp.dead.Load() != 0 {
+		sp.stopped = true
+		sp.stopClosed = true
+		close(sp.stopCh)
+		sp.pauseClosed = true
+		close(sp.pauseCh)
+		close(sp.done)
+	} else if sp.started {
+		sp.paused = true
+		sp.pauseClosed = true
+		close(sp.pauseCh)
+		close(sp.done)
+	}
+	sp.mu.Unlock()
 }
 
 type sqPollDropCtxKey struct{}
@@ -354,6 +385,7 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 		sctx:    sctx,
 		wakeCh:  make(chan struct{}, 1),
 		stopCh:  make(chan struct{}),
+		pauseCh: make(chan struct{}),
 		done:    make(chan struct{}),
 	}
 	sp.dropCtx = sqPollDropCtx{Context: sctx, sp: sp}
@@ -419,10 +451,66 @@ func (r *Ring) startSQPoll() {
 		return
 	}
 	sp.started = true
+	stopCh, pauseCh, done := sp.stopCh, sp.pauseCh, sp.done
 	sp.mu.Unlock()
 
 	r.registry.incSQPollActive()
-	go sp.run()
+	go sp.run(stopCh, pauseCh, done)
+}
+
+// pauseSQPoll cleanly stops a running SQPOLL goroutine for checkpoint save
+// without marking the poller dead or releasing its MaxSQPollRings budget slot.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) pauseSQPoll() {
+	sp := r.sqPoll
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	if !sp.started || sp.stopped || sp.paused {
+		sp.mu.Unlock()
+		return
+	}
+	sp.paused = true
+	if !sp.pauseClosed {
+		sp.pauseClosed = true
+		close(sp.pauseCh)
+	}
+	done := sp.done
+	sp.mu.Unlock()
+
+	sp.busyWG.Wait()
+	<-done
+}
+
+// resumeSQPoll restarts an SQPOLL goroutine previously paused by pauseSQPoll
+// or restored from a checkpoint bundle.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) resumeSQPoll() {
+	sp := r.sqPoll
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	if !sp.started || sp.stopped || !sp.paused || sp.dead.Load() != 0 {
+		sp.mu.Unlock()
+		return
+	}
+	sp.paused = false
+	sp.pauseCh = make(chan struct{})
+	sp.pauseClosed = false
+	sp.done = make(chan struct{})
+	stopCh, pauseCh, done := sp.stopCh, sp.pauseCh, sp.done
+	sp.mu.Unlock()
+
+	r.registry.incSQPollActive()
+	go sp.run(stopCh, pauseCh, done)
 }
 
 // stopSQPoll signals the SQPOLL goroutine to exit and waits until it can no
@@ -447,6 +535,7 @@ func (r *Ring) stopSQPoll(ctx context.Context) {
 		close(sp.stopCh)
 	}
 	started := sp.started
+	done := sp.done
 	sp.mu.Unlock()
 
 	r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
@@ -455,7 +544,17 @@ func (r *Ring) stopSQPoll(ctx context.Context) {
 	}
 	sp.busyWG.Wait()
 	if waitFull {
-		<-sp.done
+		<-done
+	}
+	// Once the poller is permanently stopped and exited, clear non-owning
+	// creator pointers so checkpoint never serializes a torn-down MM or
+	// FDTable (M-7).
+	if waitFull {
+		sp.mu.Lock()
+		sp.ownerTask = nil
+		sp.creatorMM = nil
+		sp.creatorFDTable = nil
+		sp.mu.Unlock()
 	}
 }
 
@@ -638,8 +737,17 @@ func (sp *sqPoll) creatorExeced() bool {
 }
 
 func (sp *sqPoll) isStopping() bool {
+	sp.mu.Lock()
+	s := sp.stopped || sp.paused
+	sp.mu.Unlock()
+	return s
+}
+
+func (sp *sqPoll) isStoppingCh(stopCh, pauseCh <-chan struct{}) bool {
 	select {
-	case <-sp.stopCh:
+	case <-stopCh:
+		return true
+	case <-pauseCh:
 		return true
 	default:
 		return false
@@ -648,7 +756,7 @@ func (sp *sqPoll) isStopping() bool {
 
 func (sp *sqPoll) enterBusy() bool {
 	sp.mu.Lock()
-	if sp.stopped {
+	if sp.stopped || sp.paused {
 		sp.mu.Unlock()
 		return false
 	}
@@ -988,15 +1096,21 @@ func (r *Ring) sqHasSpace() bool {
 }
 
 // run executes the SQPOLL Active, Polling, and Idle phases until the ring
-// closes, the creator thread group exits, or the creator calls execve.
-func (sp *sqPoll) run() {
+// closes, pauses for checkpoint, the creator thread group exits, or the creator
+// calls execve.
+func (sp *sqPoll) run(stopCh, pauseCh <-chan struct{}, done chan struct{}) {
 	r := sp.ring
 	defer func() {
 		sp.clearBacklogParked()
-		sp.dead.Store(1)
-		r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
+		sp.mu.Lock()
+		isPaused := sp.paused && !sp.stopped && sp.dead.Load() == 0
+		sp.mu.Unlock()
+		if !isPaused {
+			sp.dead.Store(1)
+			r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
+		}
 		r.registry.decSQPollActive()
-		close(sp.done)
+		close(done)
 	}()
 
 	var timer *time.Timer
@@ -1010,12 +1124,12 @@ func (sp *sqPoll) run() {
 	dropStreak := 0
 
 	for {
-		if sp.isStopping() {
+		if sp.isStoppingCh(stopCh, pauseCh) {
 			return
 		}
 
 		// Phase 1 (Active): consume pending SQEs while available.
-		submitted, progressed, backlogFull, dead := sp.consumeOnce()
+		submitted, progressed, backlogFull, dead := sp.consumeOnce(stopCh, pauseCh)
 		if dead {
 			return
 		}
@@ -1035,7 +1149,7 @@ func (sp *sqPoll) run() {
 				runtime.Gosched()
 				continue
 			}
-			if sp.sleepInterval(&timer, sqPollInterval) {
+			if sp.sleepInterval(&timer, sqPollInterval, stopCh, pauseCh) {
 				return
 			}
 			dropStreak = 0
@@ -1045,7 +1159,7 @@ func (sp *sqPoll) run() {
 		// After the last SQE, yield with runtime.Gosched for up to 50 us
 		// (bounded by sqPollActiveMaxYields for deterministic synctest).
 		if !backlogFull && dropStreak == 0 {
-			activeFound, stopped := sp.activeSpin()
+			activeFound, stopped := sp.activeSpin(stopCh, pauseCh)
 			if stopped {
 				return
 			}
@@ -1059,7 +1173,7 @@ func (sp *sqPoll) run() {
 		// immediately on backlogParked and wakes as soon as releaseInflight
 		// frees an in-flight slot (MN-2).
 		if !backlogFull {
-			pollFound, stopped := sp.pollUntilIdle(&timer, idleStart)
+			pollFound, stopped := sp.pollUntilIdle(&timer, idleStart, stopCh, pauseCh)
 			if stopped {
 				return
 			}
@@ -1070,8 +1184,8 @@ func (sp *sqPoll) run() {
 		}
 
 		// Phase 3 (Idle): store IORING_SQ_NEED_WAKEUP, re-test sq.tail once to
-		// eliminate the lost-submission window, and block until woken or
-		// stopped.
+		// eliminate the lost-submission window, and block until woken, paused,
+		// or stopped.
 		if !sp.enterBusy() {
 			return
 		}
@@ -1104,7 +1218,10 @@ func (sp *sqPoll) run() {
 		sp.leaveBusy()
 
 		select {
-		case <-sp.stopCh:
+		case <-stopCh:
+			sp.clearBacklogParked()
+			return
+		case <-pauseCh:
 			sp.clearBacklogParked()
 			return
 		case <-sp.wakeCh:
@@ -1120,7 +1237,7 @@ func (sp *sqPoll) run() {
 	}
 }
 
-func (sp *sqPoll) sleepInterval(timerPtr **time.Timer, d time.Duration) (stopped bool) {
+func (sp *sqPoll) sleepInterval(timerPtr **time.Timer, d time.Duration, stopCh, pauseCh <-chan struct{}) (stopped bool) {
 	if *timerPtr == nil {
 		*timerPtr = time.NewTimer(d)
 	} else {
@@ -1133,14 +1250,16 @@ func (sp *sqPoll) sleepInterval(timerPtr **time.Timer, d time.Duration) (stopped
 		(*timerPtr).Reset(d)
 	}
 	select {
-	case <-sp.stopCh:
+	case <-stopCh:
+		return true
+	case <-pauseCh:
 		return true
 	case <-(*timerPtr).C:
 		return false
 	}
 }
 
-func (sp *sqPoll) consumeOnce() (submitted int, progressed bool, backlogFull bool, dead bool) {
+func (sp *sqPoll) consumeOnce(stopCh, pauseCh <-chan struct{}) (submitted int, progressed bool, backlogFull bool, dead bool) {
 	r := sp.ring
 	if !sp.enterBusy() {
 		return 0, false, false, true
@@ -1176,7 +1295,7 @@ func (sp *sqPoll) consumeOnce() (submitted int, progressed bool, backlogFull boo
 	// busyWG or releaseAll can drop the last reference to r (Invariant B-1a).
 	sp.leaveBusy()
 	batch.releaseAll()
-	if sp.isStopping() {
+	if sp.isStoppingCh(stopCh, pauseCh) {
 		return n, headAfter != headBefore, false, true
 	}
 
@@ -1194,11 +1313,11 @@ func (r *Ring) loadPrivateSQHead() uint32 {
 	return h
 }
 
-func (sp *sqPoll) activeSpin() (found bool, stopped bool) {
+func (sp *sqPoll) activeSpin(stopCh, pauseCh <-chan struct{}) (found bool, stopped bool) {
 	r := sp.ring
 	spinEnd := time.Now().Add(sqPollActiveSpinMax)
 	for range sqPollActiveMaxYields {
-		if sp.isStopping() {
+		if sp.isStoppingCh(stopCh, pauseCh) {
 			return false, true
 		}
 		if !sp.enterBusy() {
@@ -1217,7 +1336,7 @@ func (sp *sqPoll) activeSpin() (found bool, stopped bool) {
 	return false, false
 }
 
-func (sp *sqPoll) pollUntilIdle(timerPtr **time.Timer, idleStart time.Time) (found bool, stopped bool) {
+func (sp *sqPoll) pollUntilIdle(timerPtr **time.Timer, idleStart time.Time, stopCh, pauseCh <-chan struct{}) (found bool, stopped bool) {
 	r := sp.ring
 	deadline := idleStart.Add(sp.idleDur)
 	for {
@@ -1239,7 +1358,9 @@ func (sp *sqPoll) pollUntilIdle(timerPtr **time.Timer, idleStart time.Time) (fou
 		}
 
 		select {
-		case <-sp.stopCh:
+		case <-stopCh:
+			return false, true
+		case <-pauseCh:
 			return false, true
 		case <-sp.wakeCh:
 			if !sp.enterBusy() {
@@ -1348,8 +1469,12 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 	}
 
 	entry, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp)
+	r.unsavableCQWaiters.Add(1)
 	r.cqQueue.EventRegister(&entry)
-	defer r.cqQueue.EventUnregister(&entry)
+	defer func() {
+		r.cqQueue.EventUnregister(&entry)
+		r.unsavableCQWaiters.Add(-1)
+	}()
 	var tc *taskCtx
 	if t != nil {
 		tc = r.registry.acquireTaskCtx(t)

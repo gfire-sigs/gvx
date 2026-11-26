@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -269,21 +270,26 @@ func (id *capturedIdentity) release(ctx context.Context) {
 // Task, and unblocks with linuxerr.ErrInterrupted upon cancellation.
 type workerContext struct {
 	context.Context
-	id         *capturedIdentity
-	cancelMu   sync.Mutex
-	cancelled  bool
-	cancelCh   chan struct{}
-	cancelOnce sync.Once
+	id             *capturedIdentity
+	reg            *Registry
+	quiesceRequeue atomicbitops.Uint32
+	cancelMu       sync.Mutex
+	cancelled      bool
+	cancelCh       chan struct{}
+	cancelOnce     sync.Once
 }
 
 func newWorkerContext(id *capturedIdentity) *workerContext {
 	base := context.Background()
+	var reg *Registry
 	if id != nil && id.k != nil {
 		base = id.k.SupervisorContext()
+		reg = registryFor(id.k)
 	}
 	return &workerContext{
 		Context:  base,
 		id:       id,
+		reg:      reg,
 		cancelCh: make(chan struct{}),
 	}
 }
@@ -463,10 +469,21 @@ func (w *workerContext) BlockOn(waitable waiter.Waitable, mask waiter.EventMask)
 		return false
 	}
 	entry, ch := waiter.NewChannelEntry(mask)
+	if w.reg != nil {
+		w.reg.workerBlockWaiters.Add(1)
+	}
 	if err := waitable.EventRegister(&entry); err != nil {
+		if w.reg != nil {
+			w.reg.workerBlockWaiters.Add(-1)
+		}
 		return false
 	}
-	defer waitable.EventUnregister(&entry)
+	defer func() {
+		waitable.EventUnregister(&entry)
+		if w.reg != nil {
+			w.reg.workerBlockWaiters.Add(-1)
+		}
+	}()
 	if waitable.Readiness(mask)&mask != 0 {
 		return true
 	}
@@ -510,10 +527,21 @@ func (w *workerContext) BlockWithTimeoutOn(waitable waiter.Waitable, mask waiter
 		return timeout, false
 	}
 	entry, ch := waiter.NewChannelEntry(mask)
+	if w.reg != nil {
+		w.reg.workerBlockWaiters.Add(1)
+	}
 	if err := waitable.EventRegister(&entry); err != nil {
+		if w.reg != nil {
+			w.reg.workerBlockWaiters.Add(-1)
+		}
 		return timeout, false
 	}
-	defer waitable.EventUnregister(&entry)
+	defer func() {
+		waitable.EventUnregister(&entry)
+		if w.reg != nil {
+			w.reg.workerBlockWaiters.Add(-1)
+		}
+	}()
 	if waitable.Readiness(mask)&mask != 0 {
 		return timeout, true
 	}

@@ -125,21 +125,21 @@ func init() {
 	iouring.RegisterOp(linux.IORING_OP_OPENAT, iouring.OpDesc{
 		Name:  "OPENAT",
 		Class: iouring.ClassWorker,
-		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedFDTable,
+		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedFDTable | iouring.OpCapCheckpointRestartable,
 		Prep:  prepIOUringOpenat,
 		Issue: issueIOUringOpenat,
 	})
 	iouring.RegisterOp(linux.IORING_OP_STATX, iouring.OpDesc{
 		Name:  "STATX",
 		Class: iouring.ClassWorker,
-		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable,
+		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable | iouring.OpCapCheckpointRestartable,
 		Prep:  prepIOUringStatx,
 		Issue: issueIOUringStatx,
 	})
 	iouring.RegisterOp(linux.IORING_OP_OPENAT2, iouring.OpDesc{
 		Name:  "OPENAT2",
 		Class: iouring.ClassWorker,
-		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedFDTable,
+		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedFDTable | iouring.OpCapCheckpointRestartable,
 		Prep:  prepIOUringOpenat2,
 		Issue: issueIOUringOpenat,
 	})

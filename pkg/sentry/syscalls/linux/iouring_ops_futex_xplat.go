@@ -250,6 +250,9 @@ func issueIOUringFutexWait(ic *iouring.IssueContext, req *iouring.Request) iouri
 	target := mmFutexTarget{Context: req.SupervisorContext(), m: m}
 	w := futex.NewWaiter()
 	if err := fm.WaitPrepare(w, target, args.Addr, args.Private, args.Val, args.Mask); err != nil {
+		if ic.FutexResume && linuxerr.Equals(linuxerr.EAGAIN, err) {
+			return iouring.Result{Res: 0}
+		}
 		return iouring.Result{Err: err}
 	}
 	return req.ParkFutexWait(ic.Ctx, ic.FromSQPoll, fm, target, []*futex.Waiter{w}, false)
@@ -271,7 +274,7 @@ func issueIOUringFutexWaitv(ic *iouring.IssueContext, req *iouring.Request) iour
 
 	target := mmFutexTarget{Context: req.SupervisorContext(), m: m}
 	waiters := make([]*futex.Waiter, 0, len(args.Entries))
-	for _, entry := range args.Entries {
+	for idx, entry := range args.Entries {
 		w := futex.NewWaiter()
 		err := fm.WaitPrepare(w, target, entry.Addr, entry.Private, entry.Val, linux.FUTEX_BITSET_MATCH_ANY)
 		if err != nil {
@@ -292,6 +295,12 @@ func issueIOUringFutexWaitv(ic *iouring.IssueContext, req *iouring.Request) iour
 			}
 			if wokenIdx >= 0 {
 				return iouring.Result{Res: int32(wokenIdx)}
+			}
+			// On checkpoint resume/restore, a changed futex word completes
+			// with the index of the changed entry as a permitted spurious
+			// wake rather than EAGAIN (M-3).
+			if ic.FutexResume && linuxerr.Equals(linuxerr.EAGAIN, err) {
+				return iouring.Result{Res: int32(idx)}
 			}
 			return iouring.Result{Err: err}
 		}

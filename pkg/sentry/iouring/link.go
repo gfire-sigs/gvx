@@ -409,7 +409,7 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 		}
 		req.state.Store(reqDeferred)
 		if err := r.captureDeferredIdentity(ctx, t, sub, req); err != nil {
-			req.issueErr = err
+			req.setIssueErr(err)
 		}
 	}
 
@@ -427,7 +427,9 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 					var fq followUpQueue
 					fq.appendFrom(firedTimeouts, readyDrain, nil)
 					hasRef := r.vfsfd.TryIncRef()
-					go r.runFollowUpsAndDrop(nil, hasRef, fq)
+					r.registry.spawnAsync(func() {
+						r.runFollowUpsAndDrop(nil, hasRef, fq)
+					})
 				}
 			} else {
 				var fq followUpQueue
@@ -725,7 +727,9 @@ func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []copie
 		fq.appendFrom(firedTimeouts, readyDrain, nil)
 		hasRef := r.vfsfd.TryIncRef()
 		if sub != nil {
-			go r.runFollowUpsAndDrop(nil, hasRef, fq)
+			r.registry.spawnAsync(func() {
+				r.runFollowUpsAndDrop(nil, hasRef, fq)
+			})
 		} else {
 			r.runFollowUpsAndDrop(ctx, hasRef, fq)
 		}
@@ -752,8 +756,8 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 
 		// Descriptor lookup failure (EBADF / ring-fd EINVAL) or deferred
 		// identity capture failure recorded before issue.
-		if cur.issueErr != nil {
-			failRes, failWrote := cur.failedResult(ctx, cur.issueErr, sub != nil)
+		if issueErr := cur.getIssueErr(); issueErr != nil {
+			failRes, failWrote := cur.failedResult(ctx, issueErr, sub != nil)
 			if failWrote {
 				wroteAny = true
 			}
@@ -1152,7 +1156,9 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 	if !q.empty() || q.hasDrops() {
 		hasRef := r.vfsfd.TryIncRef()
 		if sub != nil {
-			go r.runFollowUpsAndDrop(nil, hasRef, q)
+			r.registry.spawnAsync(func() {
+				r.runFollowUpsAndDrop(nil, hasRef, q)
+			})
 		} else {
 			r.runFollowUpsAndDrop(ctx, hasRef, q)
 		}
@@ -1324,8 +1330,8 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), true, q)
 		return
 	}
-	if req.issueErr != nil {
-		failRes, _ := req.failedResult(ctx, req.issueErr, true)
+	if issueErr := req.getIssueErr(); issueErr != nil {
+		failRes, _ := req.failedResult(ctx, issueErr, true)
 		req.finishFromIssuingCollect(ctx, failRes, true, q)
 		return
 	}

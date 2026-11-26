@@ -76,6 +76,8 @@ type pbufRingSlot struct {
 }
 
 // selectedPbuf tracks a buffer selected for an active request Issue call.
+//
+// +stateify savable
 type selectedPbuf struct {
 	active bool
 	isRing bool

@@ -249,7 +249,9 @@ func (r *Ring) postRemoteCQE(ctx context.Context, cqe linux.IOUringCqe) error {
 		var fq followUpQueue
 		fq.appendFrom(firedTimeouts, nil, nil)
 		hasRef := r.vfsfd.TryIncRef()
-		go r.runFollowUpsAndDrop(nil, hasRef, fq)
+		r.registry.spawnAsync(func() {
+			r.runFollowUpsAndDrop(nil, hasRef, fq)
+		})
 	}
 	return nil
 }
@@ -360,11 +362,18 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 // Wait parking helpers for FUTEX_WAIT, FUTEX_WAITV, and WAITID.
 
 // futexWatchState coordinates a parked FUTEX_WAIT or FUTEX_WAITV watcher
-// goroutine with Request single-winner completion and teardown.
+// goroutine with Request single-winner completion, teardown, and checkpoint
+// quiesce (M-3).
 type futexWatchState struct {
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	doneCh   chan struct{}
+	waitv    bool
+
+	// woken and wokenIdx are written by the watcher goroutine before closing
+	// doneCh and read by QuiesceForSave only after <-doneCh completes.
+	woken    bool
+	wokenIdx int
 }
 
 func (s *futexWatchState) stopAndWait() {
@@ -397,12 +406,16 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	ws := &futexWatchState{
 		stopCh: make(chan struct{}),
 		doneCh: make(chan struct{}),
+		waitv:  waitv,
 	}
+	req.futexWS = ws
+	req.futexPaused = false
 	req.waitCleanup = func(_ context.Context) {
 		ws.stopAndWait()
 	}
 
 	if !req.tryWaitFromIssuing() {
+		req.futexWS = nil
 		req.waitCleanup = nil
 		for _, w := range waiters {
 			fm.WaitComplete(w, target)
@@ -411,6 +424,7 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	}
 
 	sctx := req.SupervisorContext()
+	r := req.ring
 	go func() {
 		woken, wokenIdx := waitFutexChannels(waiters, ws.stopCh)
 		// Unqueue every waiter while req.id.mm is pinned (finalizeCollect
@@ -418,11 +432,38 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		for _, w := range waiters {
 			fm.WaitComplete(w, target)
 		}
+		// If stopCh raced with a delivered FUTEX_WAKE, Go select may pick
+		// stopCh even though a waiter channel already received a wake. Probe
+		// every waiter channel non-blockingly so QuiesceForSave never drops a
+		// delivered wake (M-3).
+		if !woken {
+			for i, w := range waiters {
+				select {
+				case <-w.C:
+					woken = true
+					wokenIdx = i
+				default:
+				}
+				if woken {
+					break
+				}
+			}
+		}
+		ws.woken = woken
+		ws.wokenIdx = wokenIdx
 		if woken && req.tryEnterIssuingFromWaiting() {
-			close(ws.doneCh)
+			req.futexWS = nil
+			req.waitCleanup = nil
 			var resVal int32
 			if waitv {
 				resVal = int32(wokenIdx)
+			}
+			if r != nil && r.registry != nil {
+				r.registry.asyncWG.Add(1)
+				close(ws.doneCh)
+				defer r.registry.asyncWG.Done()
+			} else {
+				close(ws.doneCh)
 			}
 			req.finishFromIssuing(sctx, Result{Res: resVal}, true)
 			return

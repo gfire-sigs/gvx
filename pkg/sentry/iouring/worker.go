@@ -19,7 +19,7 @@ import (
 )
 
 // workerPool bounds concurrent worker goroutines for one sandbox and queues
-// excess work items in strict FIFO order.
+// excess requests in strict FIFO order.
 //
 // Lock order: leaf lock (never acquires any Ring or taskCtx lock while held).
 type workerPool struct {
@@ -32,7 +32,16 @@ type workerPool struct {
 	running int
 
 	// +checklocks:mu
-	queue []func()
+	runningReqs map[*Request]struct{}
+
+	// +checklocks:mu
+	gateClosed bool
+
+	// +checklocks:mu
+	idleCh chan struct{}
+
+	// +checklocks:mu
+	queue []*Request
 }
 
 func newWorkerPool(maxWorkers int) *workerPool {
@@ -40,7 +49,8 @@ func newWorkerPool(maxWorkers int) *workerPool {
 		maxWorkers = DefaultLimits().MaxWorkers
 	}
 	return &workerPool{
-		maxWorkers: maxWorkers,
+		maxWorkers:  maxWorkers,
+		runningReqs: make(map[*Request]struct{}),
 	}
 }
 
@@ -51,51 +61,218 @@ func (wp *workerPool) setMaxWorkers(n int) {
 	}
 	wp.mu.Lock()
 	wp.maxWorkers = n
-	for wp.running < wp.maxWorkers && len(wp.queue) > 0 {
-		fn := wp.queue[0]
-		wp.queue[0] = nil
-		wp.queue = wp.queue[1:]
-		wp.running++
-		go wp.runLoop(fn)
-	}
-	wp.mu.Unlock()
-}
-
-// submit starts fn immediately when below maxWorkers, or appends fn to the
-// FIFO wait queue until a running worker becomes free.
-//
-// +checklocksexclude:wp.mu
-func (wp *workerPool) submit(fn func()) {
-	wp.mu.Lock()
-	if wp.running < wp.maxWorkers {
-		wp.running++
-		wp.mu.Unlock()
-		go wp.runLoop(fn)
-		return
-	}
-	wp.queue = append(wp.queue, fn)
-	wp.mu.Unlock()
-}
-
-// +checklocksexclude:wp.mu
-func (wp *workerPool) runLoop(fn func()) {
-	for {
-		fn()
-
-		wp.mu.Lock()
-		if len(wp.queue) == 0 || wp.running > wp.maxWorkers {
-			wp.running--
-			wp.mu.Unlock()
-			return
-		}
-		fn = wp.queue[0]
+	for !wp.gateClosed && wp.running < wp.maxWorkers && len(wp.queue) > 0 {
+		req := wp.queue[0]
 		wp.queue[0] = nil
 		wp.queue = wp.queue[1:]
 		if len(wp.queue) == 0 {
 			wp.queue = nil
 		}
+		wp.running++
+		if wp.runningReqs == nil {
+			wp.runningReqs = make(map[*Request]struct{})
+		}
+		wp.runningReqs[req] = struct{}{}
+		go wp.runLoop(req)
+	}
+	wp.mu.Unlock()
+}
+
+// submit starts req immediately when the gate is open and below maxWorkers, or
+// appends req to the FIFO wait queue until a running worker becomes free.
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) submit(req *Request) {
+	if req == nil {
+		return
+	}
+	wp.mu.Lock()
+	if !wp.gateClosed && wp.running < wp.maxWorkers {
+		wp.running++
+		if wp.runningReqs == nil {
+			wp.runningReqs = make(map[*Request]struct{})
+		}
+		wp.runningReqs[req] = struct{}{}
+		wp.mu.Unlock()
+		go wp.runLoop(req)
+		return
+	}
+	wp.queue = append(wp.queue, req)
+	wp.mu.Unlock()
+}
+
+// requeueForSave pushes a restart-safe request back onto the sandbox worker
+// queue after checkpoint quiesce interrupted its blocking wait.
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) requeueForSave(req *Request) {
+	if wp == nil || req == nil {
+		return
+	}
+	wp.mu.Lock()
+	wp.queue = append(wp.queue, req)
+	wp.mu.Unlock()
+}
+
+// restoreQueued appends req into the closed worker queue during restore
+// preparation without starting a goroutine.
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) restoreQueued(req *Request) {
+	if wp == nil || req == nil {
+		return
+	}
+	wp.mu.Lock()
+	wp.queue = append(wp.queue, req)
+	wp.mu.Unlock()
+}
+
+// +checklocksexclude:wp.mu
+func (wp *workerPool) runLoop(req *Request) {
+	for {
+		req.runOnWorker()
+
+		wp.mu.Lock()
+		delete(wp.runningReqs, req)
+		if wp.gateClosed || len(wp.queue) == 0 || wp.running > wp.maxWorkers {
+			wp.running--
+			if wp.running == 0 && wp.idleCh != nil {
+				close(wp.idleCh)
+				wp.idleCh = nil
+			}
+			wp.mu.Unlock()
+			return
+		}
+		req = wp.queue[0]
+		wp.queue[0] = nil
+		wp.queue = wp.queue[1:]
+		if len(wp.queue) == 0 {
+			wp.queue = nil
+		}
+		wp.runningReqs[req] = struct{}{}
 		wp.mu.Unlock()
 	}
+}
+
+// interruptRestartable interrupts every currently running worker executing a
+// checkpoint-restartable opcode (C-1) so its goroutine unwinds cleanly and
+// requeues the request without stalling checkpoint.
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) interruptRestartable() {
+	if wp == nil {
+		return
+	}
+	wp.mu.Lock()
+	var targets []*Request
+	for req := range wp.runningReqs {
+		if req != nil && req.desc.Caps&OpCapCheckpointRestartable != 0 {
+			targets = append(targets, req)
+		}
+	}
+	wp.mu.Unlock()
+	for _, req := range targets {
+		if wctx := req.workerCtx.Load(); wctx != nil {
+			wctx.quiesceRequeue.Store(1)
+			wctx.Interrupt()
+		}
+	}
+}
+
+// tagQueuedForSave stamps strict 1-based FIFO positions onto queued requests
+// so Registry.StateFields stays wire-compatible with pre-M13 bundles (C-7).
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) tagQueuedForSave() {
+	if wp == nil {
+		return
+	}
+	wp.mu.Lock()
+	for i, req := range wp.queue {
+		if req != nil {
+			req.workerQueueSeq = uint64(i + 1)
+		}
+	}
+	wp.mu.Unlock()
+}
+
+// clearQueuedTags clears workerQueueSeq stamps on queued requests when a
+// checkpoint attempt finishes or rolls back.
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) clearQueuedTags() {
+	if wp == nil {
+		return
+	}
+	wp.mu.Lock()
+	for _, req := range wp.queue {
+		if req != nil {
+			req.workerQueueSeq = 0
+		}
+	}
+	wp.mu.Unlock()
+}
+
+// closeGate prevents new worker goroutines from starting and returns the
+// current running count plus a channel that closes once running reaches zero.
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) closeGate() (int, <-chan struct{}) {
+	if wp == nil {
+		return 0, nil
+	}
+	wp.mu.Lock()
+	wp.gateClosed = true
+	running := wp.running
+	var ch <-chan struct{}
+	if running > 0 {
+		if wp.idleCh == nil {
+			wp.idleCh = make(chan struct{})
+		}
+		ch = wp.idleCh
+	}
+	wp.mu.Unlock()
+	return running, ch
+}
+
+// openGate re-enables worker dispatch and launches queued requests up to
+// maxWorkers.
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) openGate() {
+	if wp == nil {
+		return
+	}
+	wp.mu.Lock()
+	wp.gateClosed = false
+	for wp.running < wp.maxWorkers && len(wp.queue) > 0 {
+		req := wp.queue[0]
+		wp.queue[0] = nil
+		wp.queue = wp.queue[1:]
+		if len(wp.queue) == 0 {
+			wp.queue = nil
+		}
+		wp.running++
+		if wp.runningReqs == nil {
+			wp.runningReqs = make(map[*Request]struct{})
+		}
+		wp.runningReqs[req] = struct{}{}
+		go wp.runLoop(req)
+	}
+	wp.mu.Unlock()
+}
+
+// isGateClosed reports whether the worker dispatch gate is currently closed.
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) isGateClosed() bool {
+	if wp == nil {
+		return false
+	}
+	wp.mu.Lock()
+	closed := wp.gateClosed
+	wp.mu.Unlock()
+	return closed
 }
 
 // activeCount returns the total number of running and queued worker items.

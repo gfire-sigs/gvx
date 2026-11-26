@@ -47,7 +47,7 @@ func init() {
 		Name:     "READ_FIXED",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:     prepIOUringFixedRW,
 		Issue:    issueIOUringFixedRead,
 	})
@@ -55,7 +55,7 @@ func init() {
 		Name:     "WRITE_FIXED",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:     prepIOUringFixedRW,
 		Issue:    issueIOUringFixedWrite,
 	})
@@ -63,7 +63,7 @@ func init() {
 		Name:     "READV_FIXED",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:     prepIOUringFixedRWV,
 		Issue:    issueIOUringFixedRead,
 	})
@@ -71,7 +71,7 @@ func init() {
 		Name:     "WRITEV_FIXED",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:     prepIOUringFixedRWV,
 		Issue:    issueIOUringFixedWrite,
 	})

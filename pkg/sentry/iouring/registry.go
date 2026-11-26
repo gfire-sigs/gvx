@@ -182,8 +182,12 @@ type Registry struct {
 	// +checklocks:mu
 	tasks map[*kernel.Task]*taskCtx
 
-	sqPollActive        atomicbitops.Int32 `state:"nosave"`
-	sqPollBacklogParked atomicbitops.Int32 `state:"nosave"`
+	sqPollActive        atomicbitops.Int32  `state:"nosave"`
+	sqPollBacklogParked atomicbitops.Int32  `state:"nosave"`
+	quiescing           atomicbitops.Uint32 `state:"nosave"`
+	restoredPending     atomicbitops.Uint32 `state:"nosave"`
+	workerBlockWaiters  atomicbitops.Int32  `state:"nosave"`
+	asyncWG             sync.WaitGroup      `state:"nosave"`
 
 	workers *workerPool `state:"nosave"`
 }
@@ -199,6 +203,25 @@ func (reg *Registry) afterLoad(_ context.Context) {
 	}
 	reg.mu.Unlock()
 	reg.workers = newWorkerPool(maxW)
+	reg.workers.closeGate()
+	reg.quiescing.Store(1)
+	reg.restoredPending.Store(1)
+}
+
+func (reg *Registry) isQuiescing() bool {
+	return reg != nil && reg.quiescing.Load() != 0
+}
+
+func (reg *Registry) spawnAsync(fn func()) {
+	if reg == nil {
+		go fn()
+		return
+	}
+	reg.asyncWG.Add(1)
+	go func() {
+		defer reg.asyncWG.Done()
+		fn()
+	}()
 }
 
 func newRegistry() *Registry {

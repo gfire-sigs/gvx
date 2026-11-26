@@ -123,8 +123,12 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 	}
 
 	entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp)
+	r.unsavableCQWaiters.Add(1)
 	r.cqQueue.EventRegister(&entry)
-	defer r.cqQueue.EventUnregister(&entry)
+	defer func() {
+		r.cqQueue.EventUnregister(&entry)
+		r.unsavableCQWaiters.Add(-1)
+	}()
 	tc := r.registry.acquireTaskCtx(t)
 	if tc != nil {
 		tc.setEnterWakeCh(ch, true)
