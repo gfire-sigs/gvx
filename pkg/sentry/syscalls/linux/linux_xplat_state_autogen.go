@@ -318,6 +318,7 @@ func (a *spliceArgs) StateFields() []string {
 		"Count",
 		"Flags",
 		"inFile",
+		"inFileOwned",
 	}
 }
 
@@ -332,6 +333,7 @@ func (a *spliceArgs) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt64(3, &a.Count)
 	stateSinkObject.SaveUint32(4, &a.Flags)
 	stateSinkObject.Save(5, &a.inFile)
+	stateSinkObject.SaveBool(6, &a.inFileOwned)
 }
 
 func (a *spliceArgs) afterLoad(context.Context) {}
@@ -344,6 +346,7 @@ func (a *spliceArgs) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.LoadInt64(3, &a.Count)
 	stateSourceObject.LoadUint32(4, &a.Flags)
 	stateSourceObject.Load(5, &a.inFile)
+	stateSourceObject.LoadBool(6, &a.inFileOwned)
 }
 
 func (p *pipeArgs) StateTypeName() string {
@@ -354,6 +357,7 @@ func (p *pipeArgs) StateFields() []string {
 	return []string{
 		"Addr",
 		"Flags",
+		"FileIndex",
 	}
 }
 
@@ -364,6 +368,7 @@ func (p *pipeArgs) StateSave(stateSinkObject state.Sink) {
 	p.beforeSave()
 	stateSinkObject.Save(0, &p.Addr)
 	stateSinkObject.SaveInt32(1, &p.Flags)
+	stateSinkObject.SaveUint32(2, &p.FileIndex)
 }
 
 func (p *pipeArgs) afterLoad(context.Context) {}
@@ -372,6 +377,7 @@ func (p *pipeArgs) afterLoad(context.Context) {}
 func (p *pipeArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &p.Addr)
 	stateSourceObject.LoadInt32(1, &p.Flags)
+	stateSourceObject.LoadUint32(2, &p.FileIndex)
 }
 
 func (r *rwArgs) StateTypeName() string {

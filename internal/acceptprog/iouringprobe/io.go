@@ -520,6 +520,9 @@ func testCrossThreadCompletion() error {
 }
 
 func testCoopTaskrun() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	var fds [2]int
 	if err := unix.Pipe(fds[:]); err != nil {
 		return fmt.Errorf("pipe: %w", err)

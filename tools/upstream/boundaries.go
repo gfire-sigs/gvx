@@ -881,7 +881,7 @@ var boundaryRules = []importRule{
 		allowed: []string{
 			"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath",
 			"pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch",
-			"pkg/sentry/fsimpl/eventfd", "pkg/sentry/iouring", "pkg/sentry/kernel",
+			"pkg/sentry/fsimpl/eventfd", "pkg/sentry/fsimpl/pipefs", "pkg/sentry/iouring", "pkg/sentry/kernel",
 			"pkg/sentry/kernel/auth", "pkg/sentry/kernel/futex", "pkg/sentry/kernel/pipe",
 			"pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/mm",
 			"pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls",

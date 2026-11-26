@@ -59,6 +59,9 @@ const (
 	// OpCapAllowRingFD permits an io_uring file descriptor as the target of
 	// the request without rejecting it to prevent reference cycles.
 	OpCapAllowRingFD
+	// OpCapNeedFDTable instructs identity capture to retain the caller's
+	// FDTable reference for deferred, linked, or async execution.
+	OpCapNeedFDTable
 )
 
 // PrepContext provides submit-time user memory copies and credentials to Prep.

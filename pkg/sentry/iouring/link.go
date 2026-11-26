@@ -30,9 +30,10 @@ func init() {
 // droppedRefs holds external kernel references detached from a cancelled
 // request so callers can release them after Ring.inflightWG.Done (B2).
 type droppedRefs struct {
-	args OpArgs
-	file *vfs.FileDescription
-	id   capturedIdentity
+	args       OpArgs
+	file       *vfs.FileDescription
+	extraFiles []*vfs.FileDescription
+	id         capturedIdentity
 }
 
 func (d *droppedRefs) release(ctx context.Context) {
@@ -50,6 +51,13 @@ func (d *droppedRefs) release(ctx context.Context) {
 		d.file.DecRef(ctx)
 		d.file = nil
 	}
+	for i, f := range d.extraFiles {
+		if f != nil {
+			f.DecRef(ctx)
+			d.extraFiles[i] = nil
+		}
+	}
+	d.extraFiles = nil
 	d.id.release(ctx)
 	d.id = capturedIdentity{}
 }
@@ -403,7 +411,7 @@ func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, req 
 	req.isRegular = isRegular
 	needMM := req.desc.Caps&OpCapNeedDataIO != 0
 	needFS := req.desc.Caps&OpCapNeedPath != 0
-	needFD := site == siteWorker || req.SQE.Opcode == linux.IORING_OP_ASYNC_CANCEL
+	needFD := site == siteWorker || req.desc.Caps&OpCapNeedFDTable != 0
 
 	id, err := captureIdentity(ctx, t, needMM, needFD, needFS)
 	if err != nil {
@@ -561,7 +569,8 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 		// Async path (sitePoll armed, siteWorker, or siteWait timeout): capture
 		// identity if not already captured and register on Ring.inflight.
 		if !cur.idCaptured {
-			id, err := captureIdentity(ctx, t, needMM, site == siteWorker, needFS)
+			needFD := site == siteWorker || cur.desc.Caps&OpCapNeedFDTable != 0
+			id, err := captureIdentity(ctx, t, needMM, needFD, needFS)
 			if err != nil {
 				next, wrote := r.completeInlineSubmitter(ctx, t, cur, Result{Err: err})
 				if wrote {
@@ -750,10 +759,10 @@ func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped 
 		if cur.seqAccounted.Swap(0) == 1 {
 			r.completeSeqLocked(cur.submitSeq)
 		}
-		curDrop, curNode := cur.detachExternalRefs()
+		curDrop, curNodes := cur.detachExternalRefs()
 		dropped = append(dropped, curDrop)
-		if curNode != nil {
-			nodes = append(nodes, curNode)
+		if len(curNodes) > 0 {
+			nodes = append(nodes, curNodes...)
 		}
 		if cur.ownerTaskCtx != nil {
 			tcs = append(tcs, cur.ownerTaskCtx)
@@ -772,10 +781,10 @@ func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped 
 			if lt.seqAccounted.Swap(0) == 1 {
 				r.completeSeqLocked(lt.submitSeq)
 			}
-			ltDrop, ltNode := lt.detachExternalRefs()
+			ltDrop, ltNodes := lt.detachExternalRefs()
 			dropped = append(dropped, ltDrop)
-			if ltNode != nil {
-				nodes = append(nodes, ltNode)
+			if len(ltNodes) > 0 {
+				nodes = append(nodes, ltNodes...)
 			}
 			if lt.ownerTaskCtx != nil {
 				tcs = append(tcs, lt.ownerTaskCtx)
@@ -858,8 +867,14 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	site, isRegular := classify(ctx, req.file, req.desc, asyncFlag)
 	req.isRegular = isRegular
 
+	// Determine whether we are executing on the request's owner task goroutine.
+	var ownerTask *kernel.Task
+	if t, ok := ctx.(*kernel.Task); ok && t != nil && t == req.ownerTask {
+		ownerTask = t
+	}
+
 	// Task-bound opcodes must run on their owner task goroutine.
-	if req.desc.NeedsTask && req.ownerTaskCtx != nil {
+	if req.desc.NeedsTask && ownerTask == nil && req.ownerTaskCtx != nil {
 		if req.linkTimeout != nil {
 			r.armLinkTimeout(ctx, req.linkTimeout)
 		}
@@ -869,16 +884,25 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		return
 	}
 
-	wctx := newWorkerContext(&req.id)
+	var issueCtx context.Context
+	if ownerTask != nil {
+		issueCtx = ownerTask
+	} else {
+		issueCtx = newWorkerContext(&req.id)
+	}
 
 	if site == siteInline {
 		ic := &IssueContext{
-			Ctx:       wctx,
-			Task:      nil,
+			Ctx:       issueCtx,
+			Task:      ownerTask,
 			Ring:      r,
 			IsRegular: isRegular,
 		}
 		res := req.desc.Issue(ic, req)
+		if ic.WroteToCQ {
+			r.wakeCQWaiters()
+			r.flushEventFDSignal(ctx, true)
+		}
 		req.finishFromIssuingCollect(ctx, res, true, q)
 		return
 	}
@@ -889,8 +913,8 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	)
 	if site == sitePoll && !asyncFlag {
 		ic := &IssueContext{
-			Ctx:       wctx,
-			Task:      nil,
+			Ctx:       issueCtx,
+			Task:      ownerTask,
 			Ring:      r,
 			IsRegular: isRegular,
 		}
@@ -913,8 +937,8 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			req.armTimeout(ctx)
 		} else {
 			ic := &IssueContext{
-				Ctx:       wctx,
-				Task:      nil,
+				Ctx:       issueCtx,
+				Task:      ownerTask,
 				Ring:      r,
 				IsRegular: isRegular,
 			}
@@ -931,10 +955,10 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			if req.ownerTaskCtx == nil {
 				req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EAGAIN}, true, q)
 			} else if req.tryEnqueueFromIssuing() {
-				req.ownerTaskCtx.enqueue(req, false)
+				req.ownerTaskCtx.enqueue(req, ownerTask != nil)
 			}
 		} else {
-			req.armPollTarget(wctx, pollFile, pollMask)
+			req.armPollTarget(issueCtx, pollFile, pollMask)
 		}
 	default:
 		req.dispatchWorker(ctx)

@@ -53,7 +53,7 @@ func init() {
 	iouring.RegisterOp(linux.IORING_OP_EPOLL_CTL, iouring.OpDesc{
 		Name:  "EPOLL_CTL",
 		Class: iouring.ClassInline,
-		Caps:  iouring.OpCapNeedFile,
+		Caps:  iouring.OpCapNeedFile | iouring.OpCapNeedFDTable,
 		Prep:  prepIOUringEpollCtl,
 		Issue: issueIOUringEpollCtl,
 	})

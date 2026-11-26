@@ -740,3 +740,89 @@ func (r *Ring) InstallDirectFile(ctx context.Context, file *vfs.FileDescription,
 	}
 	return 0, nil
 }
+
+// InstallDirectPipe installs a connected pipe pair (rFile, wFile) into the
+// ring's fixed file table and copies the two zero-based slot indices to user
+// memory at addr.
+//
+// When fileIndex equals IORING_FILE_INDEX_ALLOC, it allocates two free slots
+// inside [allocStart, allocEnd). Otherwise it installs rFile at fileIndex-1
+// and wFile at fileIndex, requiring both slots to be in range and empty.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) InstallDirectPipe(ctx context.Context, uio usermem.IO, addr hostarch.Addr, rFile, wFile *vfs.FileDescription, fileIndex uint32) error {
+	if fileIndex == 0 {
+		return linuxerr.EINVAL
+	}
+	if rFile == nil || wFile == nil {
+		return linuxerr.EBADF
+	}
+	if uio == nil || addr == 0 {
+		return linuxerr.EFAULT
+	}
+
+	rFile.IncRef()
+	wFile.IncRef()
+	rNode := newFileRsrcNode(rFile, 0)
+	wNode := newFileRsrcNode(wFile, 0)
+
+	var (
+		slot0 uint32
+		slot1 uint32
+	)
+	r.tableMu.Lock()
+	if !r.files.registered {
+		r.tableMu.Unlock()
+		rFile.DecRef(ctx)
+		wFile.DecRef(ctx)
+		return linuxerr.ENXIO
+	}
+	if fileIndex == linux.IORING_FILE_INDEX_ALLOC {
+		var err error
+		slot0, err = r.allocFreeSlotLocked(rNode)
+		if err != nil {
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return err
+		}
+		slot1, err = r.allocFreeSlotLocked(wNode)
+		if err != nil {
+			r.files.slots[slot0] = nil
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return err
+		}
+	} else {
+		slot0 = fileIndex - 1
+		if uint64(slot0)+1 >= uint64(len(r.files.slots)) {
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return linuxerr.EINVAL
+		}
+		slot1 = slot0 + 1
+		if r.files.slots[slot0] != nil || r.files.slots[slot1] != nil {
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return linuxerr.EEXIST
+		}
+		r.files.slots[slot0] = rNode
+		r.files.slots[slot1] = wNode
+	}
+	r.tableMu.Unlock()
+
+	var outBuf [8]byte
+	hostarch.ByteOrder.PutUint32(outBuf[0:4], slot0)
+	hostarch.ByteOrder.PutUint32(outBuf[4:8], slot1)
+	if err := copyOutUser(ctx, uio, addr, outBuf[:]); err != nil {
+		r.rollbackAllocSlot(ctx, slot0, rNode)
+		r.rollbackAllocSlot(ctx, slot1, wNode)
+		return err
+	}
+	return nil
+}

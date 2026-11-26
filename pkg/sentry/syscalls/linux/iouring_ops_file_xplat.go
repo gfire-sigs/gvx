@@ -21,7 +21,9 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/pipe"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -99,28 +101,32 @@ func (*madviseArgs) Release(context.Context) {}
 //
 // +stateify savable
 type spliceArgs struct {
-	InFD   int32
-	OffIn  int64
-	OffOut int64
-	Count  int64
-	Flags  uint32
-	inFile *vfs.FileDescription
+	InFD        int32
+	OffIn       int64
+	OffOut      int64
+	Count       int64
+	Flags       uint32
+	inFile      *vfs.FileDescription
+	inFileOwned bool
 }
 
-// Release drops the resolved input file reference owned by a.
+// Release drops the resolved non-fixed input file reference owned by a.
+// Fixed input files are owned by Request.extraRsrcNodes under Invariant B2.
 func (a *spliceArgs) Release(ctx context.Context) {
-	if a.inFile != nil {
+	if a.inFile != nil && a.inFileOwned {
 		a.inFile.DecRef(ctx)
-		a.inFile = nil
 	}
+	a.inFile = nil
+	a.inFileOwned = false
 }
 
 // pipeArgs stores submit-time arguments for IORING_OP_PIPE.
 //
 // +stateify savable
 type pipeArgs struct {
-	Addr  hostarch.Addr
-	Flags int32
+	Addr      hostarch.Addr
+	Flags     int32
+	FileIndex uint32
 }
 
 func (*pipeArgs) Release(context.Context) {}
@@ -158,7 +164,7 @@ func init() {
 		Name:      "SPLICE",
 		Class:     iouring.ClassPoll,
 		NeedsTask: true,
-		Caps:      iouring.OpCapNeedFile,
+		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedFDTable,
 		Prep:      prepIOUringSplice,
 		Issue:     issueIOUringSplice,
 	})
@@ -166,7 +172,7 @@ func init() {
 		Name:      "TEE",
 		Class:     iouring.ClassPoll,
 		NeedsTask: true,
-		Caps:      iouring.OpCapNeedFile,
+		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedFDTable,
 		Prep:      prepIOUringTee,
 		Issue:     issueIOUringTee,
 	})
@@ -181,6 +187,7 @@ func init() {
 		Name:      "PIPE",
 		Class:     iouring.ClassInline,
 		NeedsTask: true,
+		Caps:      iouring.OpCapNeedDataIO,
 		Prep:      prepIOUringPipe,
 		Issue:     issueIOUringPipe,
 	})
@@ -433,11 +440,6 @@ func prepIOUringSpliceCommon(sqe *linux.IOUringSqe, isTee bool) (*spliceArgs, er
 	if flags&^validIOUringSpliceFlags != 0 {
 		return nil, linuxerr.EINVAL
 	}
-	// Fixed input descriptors (SPLICE_F_FD_IN_FIXED) depend on the M7a fixed
-	// file table; reject with EINVAL until M7a merges.
-	if flags&linux.SPLICE_F_FD_IN_FIXED != 0 {
-		return nil, linuxerr.EINVAL
-	}
 	count := min(int64(sqe.Len), maxIOUringRWCount)
 	return &spliceArgs{
 		InFD:   sqe.SpliceFDOrFileIndex(),
@@ -466,14 +468,25 @@ func prepIOUringTee(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.R
 	return nil
 }
 
-func resolveSpliceInFile(ic *iouring.IssueContext, args *spliceArgs) (*vfs.FileDescription, error) {
+func resolveSpliceInFile(ic *iouring.IssueContext, req *iouring.Request, args *spliceArgs) (*vfs.FileDescription, error) {
 	if args.inFile != nil {
 		return args.inFile, nil
 	}
-	if ic.Task == nil {
-		return nil, linuxerr.EBADF
+	if args.Flags&linux.SPLICE_F_FD_IN_FIXED != 0 {
+		inFile, err := req.ResolveFixedFile(args.InFD)
+		if err != nil {
+			return nil, err
+		}
+		args.inFile = inFile
+		args.inFileOwned = false
+		return inFile, nil
 	}
-	inFile := ic.Task.GetFile(args.InFD)
+	var inFile *vfs.FileDescription
+	if ic.Task != nil {
+		inFile = ic.Task.GetFile(args.InFD)
+	} else {
+		inFile = req.GetFile(args.InFD)
+	}
 	if inFile == nil {
 		return nil, linuxerr.EBADF
 	}
@@ -482,6 +495,7 @@ func resolveSpliceInFile(ic *iouring.IssueContext, args *spliceArgs) (*vfs.FileD
 		return nil, linuxerr.EINVAL
 	}
 	args.inFile = inFile
+	args.inFileOwned = true
 	return inFile, nil
 }
 
@@ -502,7 +516,7 @@ func issueIOUringSpliceOrTee(ic *iouring.IssueContext, req *iouring.Request, isT
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	inFile, err := resolveSpliceInFile(ic, args)
+	inFile, err := resolveSpliceInFile(ic, req, args)
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -637,18 +651,14 @@ func prepIOUringPipe(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 		sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {
 		return linuxerr.EINVAL
 	}
-	// Direct descriptor allocation (file_index != 0, including
-	// IORING_FILE_INDEX_ALLOC) depends on the M7a fixed file table.
-	if sqe.SpliceFDOrFileIndex() != 0 {
-		return linuxerr.EINVAL
-	}
 	flags := sqe.OpFlags()
 	if flags&^(linux.O_NONBLOCK|linux.O_CLOEXEC) != 0 {
 		return linuxerr.EINVAL
 	}
 	req.SetArgs(&pipeArgs{
-		Addr:  hostarch.Addr(sqe.AddrOrSpliceOff),
-		Flags: int32(flags),
+		Addr:      hostarch.Addr(sqe.AddrOrSpliceOff),
+		Flags:     int32(flags),
+		FileIndex: uint32(sqe.SpliceFDOrFileIndex()),
 	})
 	return nil
 }
@@ -660,6 +670,22 @@ func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	args, ok := req.Args().(*pipeArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	if args.FileIndex != 0 {
+		k := kernel.KernelFromContext(ic.Ctx)
+		if k == nil {
+			k = ic.Task.Kernel()
+		}
+		rFile, wFile, err := pipefs.NewConnectedPipeFDs(ic.Ctx, k.PipeMount(), uint32(args.Flags&linux.O_NONBLOCK))
+		if err != nil {
+			return iouring.Result{Err: err}
+		}
+		defer rFile.DecRef(ic.Ctx)
+		defer wFile.DecRef(ic.Ctx)
+		if err := ic.Ring.InstallDirectPipe(ic.Ctx, req.DataIO(), args.Addr, rFile, wFile, args.FileIndex); err != nil {
+			return iouring.Result{Err: err}
+		}
+		return iouring.Result{Res: 0}
 	}
 	if err := pipe2(ic.Task, args.Addr, args.Flags); err != nil {
 		return iouring.Result{Err: err}

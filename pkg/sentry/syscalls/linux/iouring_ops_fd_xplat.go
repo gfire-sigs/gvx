@@ -60,20 +60,21 @@ func init() {
 	iouring.RegisterOp(linux.IORING_OP_CLOSE, iouring.OpDesc{
 		Name:  "CLOSE",
 		Class: iouring.ClassInline,
+		Caps:  iouring.OpCapNeedFDTable,
 		Prep:  prepIOUringClose,
 		Issue: issueIOUringClose,
 	})
 	iouring.RegisterOp(linux.IORING_OP_FILES_UPDATE, iouring.OpDesc{
 		Name:  "FILES_UPDATE",
 		Class: iouring.ClassInline,
-		Caps:  iouring.OpCapNeedDataIO,
+		Caps:  iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable,
 		Prep:  prepIOUringFilesUpdate,
 		Issue: issueIOUringFilesUpdate,
 	})
 	iouring.RegisterOp(linux.IORING_OP_FIXED_FD_INSTALL, iouring.OpDesc{
 		Name:  "FIXED_FD_INSTALL",
 		Class: iouring.ClassInline,
-		Caps:  iouring.OpCapNeedFile,
+		Caps:  iouring.OpCapNeedFile | iouring.OpCapNeedFDTable,
 		Prep:  prepIOUringFixedFDInstall,
 		Issue: issueIOUringFixedFDInstall,
 	})

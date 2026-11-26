@@ -65,13 +65,18 @@ type Ring struct {
 	taskrunFlag  bool
 	deferTaskrun bool
 
-	// taskrunMu is a leaf lock serializing pendingTaskWork and atomic
-	// IORING_SQ_TASKRUN flag updates so clear and set never race.
+	// taskrunMu is a leaf lock serializing pendingTaskWork, notifyClosed,
+	// deferNotifyPending, and atomic IORING_SQ_TASKRUN flag updates so clear,
+	// set, and Release teardown of runTaskWorkNotify never race.
 	taskrunMu sync.Mutex `state:"nosave"`
 	// +checklocks:taskrunMu
 	pendingTaskWork int `state:"nosave"`
+	// +checklocks:taskrunMu
+	deferNotifyPending bool `state:"nosave"`
+	// +checklocks:taskrunMu
+	notifyClosed bool `state:"nosave"`
 
-	deferNotifyPending atomicbitops.Uint32 `state:"nosave"`
+	notifyWG sync.WaitGroup `state:"nosave"`
 
 	submitMu sync.Mutex `state:"nosave"`
 	// +checklocks:submitMu
@@ -399,6 +404,7 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
+// +checklocksexclude:r.taskrunMu
 func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.mu.Lock()
 	r.closed = true
@@ -412,6 +418,14 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 		req.cancel(ctx)
 	}
 	r.inflightWG.Wait()
+
+	// Drain any async task-work notifier goroutines before clearing eventfd or
+	// unmapping ring memory so runTaskWorkNotify can never touch released memory
+	// or outlive Ring.Release / MemoryFile.Destroy.
+	r.taskrunMu.Lock()
+	r.notifyClosed = true
+	r.taskrunMu.Unlock()
+	r.notifyWG.Wait()
 
 	r.registry.releaseInflight(remainingOverflow)
 	r.syncCancelQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
@@ -527,15 +541,19 @@ func (r *Ring) hasPendingTaskWork() bool {
 }
 
 // scheduleTaskWorkNotify wakes ring pollers and any registered eventfd outside
-// waiter.Queue.mu (Invariant I7).
+// waiter.Queue.mu (Invariant I7). It tracks the notifier goroutine in notifyWG
+// under taskrunMu so Ring.Release drains it before unmapping ring memory.
+//
+// +checklocksexclude:r.taskrunMu
 func (r *Ring) scheduleTaskWorkNotify() {
-	if !r.deferNotifyPending.CompareAndSwap(0, 1) {
+	r.taskrunMu.Lock()
+	if r.notifyClosed || r.deferNotifyPending {
+		r.taskrunMu.Unlock()
 		return
 	}
-	if !r.vfsfd.TryIncRef() {
-		r.deferNotifyPending.Store(0)
-		return
-	}
+	r.deferNotifyPending = true
+	r.notifyWG.Add(1)
+	r.taskrunMu.Unlock()
 	go r.runTaskWorkNotify()
 }
 
@@ -544,13 +562,17 @@ func (r *Ring) scheduleTaskWorkNotify() {
 // +checklocksexclude:r.mu
 // +checklocksexclude:r.taskrunMu
 func (r *Ring) runTaskWorkNotify() {
+	defer r.notifyWG.Done()
 	ctx := gvisorctx.Background()
 	if r.k != nil {
 		ctx = r.k.SupervisorContext()
 	}
-	defer r.vfsfd.DecRef(ctx)
-	r.deferNotifyPending.Store(0)
-	if !r.hasPendingTaskWork() {
+	r.taskrunMu.Lock()
+	r.deferNotifyPending = false
+	closed := r.notifyClosed
+	pending := r.pendingTaskWork > 0
+	r.taskrunMu.Unlock()
+	if closed || !pending {
 		return
 	}
 	r.wakeCQWaiters()

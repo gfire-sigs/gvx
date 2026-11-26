@@ -57,12 +57,13 @@ type Request struct {
 	SQE  linux.IOUringSqe
 	args OpArgs
 
-	ring       *Ring
-	file       *vfs.FileDescription
-	rsrcNode   *rsrcNode
-	id         capturedIdentity
-	idCaptured bool
-	isRegular  bool
+	ring           *Ring
+	file           *vfs.FileDescription
+	rsrcNode       *rsrcNode
+	extraRsrcNodes []*rsrcNode
+	id             capturedIdentity
+	idCaptured     bool
+	isRegular      bool
 
 	// Link, drain, timeout, and skip tracking (M5).
 	submitSeq      uint64
@@ -117,14 +118,46 @@ func (req *Request) GetFile(fd int32) *vfs.FileDescription {
 	return file
 }
 
-// releaseFile drops req's file or fixed-file resource node reference outside
+// ResolveFixedFile looks up slot fd in req's ring fixed file table, attaches
+// its resource node to req so tag CQE posting and file release obey Invariant
+// B2 at request completion, and returns the resolved file description.
+func (req *Request) ResolveFixedFile(fd int32) (*vfs.FileDescription, error) {
+	if req.ring == nil {
+		return nil, linuxerr.EBADF
+	}
+	node, err := req.ring.getFixedFile(fd)
+	if err != nil {
+		return nil, err
+	}
+	req.extraRsrcNodes = append(req.extraRsrcNodes, node)
+	return node.file, nil
+}
+
+// releaseFile drops req's file or fixed-file resource node references outside
 // engine locks and reports whether a tag CQE entered the CQ ring.
 func (req *Request) releaseFile(ctx context.Context) bool {
+	postedTag := false
+	if len(req.extraRsrcNodes) > 0 {
+		extras := req.extraRsrcNodes
+		req.extraRsrcNodes = nil
+		for _, node := range extras {
+			nodeFile, posted := req.ring.detachRsrcNode(node)
+			if posted {
+				postedTag = true
+			}
+			if nodeFile != nil {
+				nodeFile.DecRef(ctx)
+			}
+		}
+	}
 	if req.rsrcNode != nil {
 		node := req.rsrcNode
 		req.rsrcNode = nil
 		req.file = nil
-		nodeFile, postedTag := req.ring.detachRsrcNode(node)
+		nodeFile, posted := req.ring.detachRsrcNode(node)
+		if posted {
+			postedTag = true
+		}
 		if nodeFile != nil {
 			nodeFile.DecRef(ctx)
 		}
@@ -134,7 +167,7 @@ func (req *Request) releaseFile(ctx context.Context) bool {
 		req.file.DecRef(ctx)
 		req.file = nil
 	}
-	return false
+	return postedTag
 }
 
 // DataIO returns the usermem.IO for accessing guest data buffers of req.
@@ -372,13 +405,20 @@ func (req *Request) cancelFromLinkTimeout(ctx context.Context) bool {
 	return true
 }
 
-func (req *Request) detachExternalRefs() (droppedRefs, *rsrcNode) {
-	node := req.rsrcNode
-	req.rsrcNode = nil
+func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
+	var nodes []*rsrcNode
+	if req.rsrcNode != nil {
+		nodes = append(nodes, req.rsrcNode)
+		req.rsrcNode = nil
+	}
+	if len(req.extraRsrcNodes) > 0 {
+		nodes = append(nodes, req.extraRsrcNodes...)
+		req.extraRsrcNodes = nil
+	}
 	file := req.file
 	req.file = nil
-	if node != nil {
-		// Ownership of file belongs to node until detachRsrcNode returns it.
+	if len(nodes) > 0 && req.SQE.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		// Primary file ownership belongs to rsrcNode until detachRsrcNode returns it.
 		file = nil
 	}
 	d := droppedRefs{
@@ -388,16 +428,23 @@ func (req *Request) detachExternalRefs() (droppedRefs, *rsrcNode) {
 	}
 	req.args = nil
 	req.id = capturedIdentity{}
-	return d, node
+	return d, nodes
 }
 
 func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
-	d, node := req.detachExternalRefs()
+	d, nodes := req.detachExternalRefs()
 	postedTag := false
-	if node != nil && req.ring != nil {
-		var nodeFile *vfs.FileDescription
-		nodeFile, postedTag = req.ring.detachRsrcNode(node)
-		d.file = nodeFile
+	for _, node := range nodes {
+		if req.ring == nil {
+			continue
+		}
+		nodeFile, posted := req.ring.detachRsrcNode(node)
+		if posted {
+			postedTag = true
+		}
+		if nodeFile != nil {
+			d.extraFiles = append(d.extraFiles, nodeFile)
+		}
 	}
 	tc := req.ownerTaskCtx
 	if tc != nil && req.ring != nil {
@@ -530,17 +577,19 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	}
 
 	// Capture every external reference into local variables and clear mutable
-	// Request fields before decrementing Ring.inflightWG. Drop the fixed-file
-	// resource node reference before inflightWG.Done so any tag CQE posts
-	// while Ring memory is live, then release the underlying file after
+	// Request fields before decrementing Ring.inflightWG. Drop fixed-file
+	// resource node references before inflightWG.Done so any tag CQE posts
+	// while Ring memory is live, then release the underlying files after
 	// inflightWG.Done (Invariant B2).
-	selfDropped, node := req.detachExternalRefs()
-	if node != nil {
+	selfDropped, nodes := req.detachExternalRefs()
+	for _, node := range nodes {
 		nodeFile, postedTag := r.detachRsrcNode(node)
 		if postedTag {
 			wroteToCQ = true
 		}
-		selfDropped.file = nodeFile
+		if nodeFile != nil {
+			selfDropped.extraFiles = append(selfDropped.extraFiles, nodeFile)
+		}
 	}
 
 	if async && wroteToCQ {
@@ -569,7 +618,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	// non-trivial reference drops so NotifyTimer never blocks on external
 	// teardown.
 	if fromTimer {
-		if selfDropped.file != nil || selfDropped.id.hasMM || selfDropped.id.hasFD || selfDropped.id.mntns != nil || len(chainDropped) > 0 {
+		if selfDropped.file != nil || len(selfDropped.extraFiles) > 0 || selfDropped.id.hasMM || selfDropped.id.hasFD || selfDropped.id.mntns != nil || len(chainDropped) > 0 {
 			go func() {
 				selfDropped.release(ctx)
 				for i := range chainDropped {

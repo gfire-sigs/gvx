@@ -116,9 +116,9 @@ const (
 
 // Opcode-specific flags.
 const (
-	ioRingFsyncDatasync  = 1 << 0
-	rwfNowait            = 0x00000008
-	spliceFFdInFixed     = 1 << 31
+	ioRingFsyncDatasync = 1 << 0
+	rwfNowait           = 0x00000008
+	spliceFFdInFixed    = 1 << 31
 
 	ioRingTimeoutAbs          = 1 << 0
 	ioRingTimeoutUpdate       = 1 << 1

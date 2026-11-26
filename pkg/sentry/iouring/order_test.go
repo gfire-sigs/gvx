@@ -389,8 +389,31 @@ func TestCancelMatchRules(t *testing.T) {
 		}
 	}
 	// FD_FIXED without a fixed file table returns EBADF.
-	if _, err := resolveCancelFile(nil, nil, linux.IORING_ASYNC_CANCEL_FD|linux.IORING_ASYNC_CANCEL_FD_FIXED, 0); !linuxerr.Equals(linuxerr.EBADF, err) {
-		t.Errorf("resolveCancelFile(FD_FIXED) = %v, want EBADF", err)
+	if _, _, err := resolveCancelFile(r, nil, nil, linux.IORING_ASYNC_CANCEL_FD|linux.IORING_ASYNC_CANCEL_FD_FIXED, 0); !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Errorf("resolveCancelFile(FD_FIXED, no table) = %v, want EBADF", err)
+	}
+	// Register a fixed file table with fileA at slot 0 and verify FD_FIXED resolves it.
+	if err := r.registry.tryReserveFixedFiles(2); err != nil {
+		t.Fatalf("tryReserveFixedFiles: %v", err)
+	}
+	fileA.IncRef()
+	r.tableMu.Lock()
+	r.files = fileTable{
+		registered: true,
+		slots:      []*rsrcNode{newFileRsrcNode(fileA, 0), nil},
+		allocStart: 0,
+		allocEnd:   2,
+	}
+	r.tableMu.Unlock()
+	if gotFile, gotNode, err := resolveCancelFile(r, nil, nil, linux.IORING_ASYNC_CANCEL_FD|linux.IORING_ASYNC_CANCEL_FD_FIXED, 0); err != nil || gotFile != fileA || gotNode == nil {
+		t.Fatalf("resolveCancelFile(FD_FIXED, slot 0) = (%v, %v, %v), want (fileA, non-nil node, nil)", gotFile, gotNode, err)
+	} else {
+		if nf, _ := r.detachRsrcNode(gotNode); nf != nil {
+			nf.DecRef(ctx)
+		}
+	}
+	if _, _, err := resolveCancelFile(r, nil, nil, linux.IORING_ASYNC_CANCEL_FD|linux.IORING_ASYNC_CANCEL_FD_FIXED, 1); !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Errorf("resolveCancelFile(FD_FIXED, empty slot 1) = %v, want EBADF", err)
 	}
 
 	newInfl := func(op uint8, ud uint64, f *vfs.FileDescription) *Request {

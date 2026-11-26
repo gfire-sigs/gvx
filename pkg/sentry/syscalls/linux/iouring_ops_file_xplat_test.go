@@ -233,13 +233,11 @@ func TestIOUringFileOpUnusedFieldValidation(t *testing.T) {
 			{"splice nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_SPLICE, fd: fd, bufIndex: 1}},
 			{"splice nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_SPLICE, fd: fd, addr3: 1}},
 			{"splice unknown flag", rawIOUringSQE{opcode: linux.IORING_OP_SPLICE, fd: fd, opFlags: 0x100}},
-			{"splice fixed in fd unsupported", rawIOUringSQE{opcode: linux.IORING_OP_SPLICE, fd: fd, opFlags: linux.SPLICE_F_FD_IN_FIXED}},
 
 			{"tee nonzero off", rawIOUringSQE{opcode: linux.IORING_OP_TEE, fd: fd, off: 1}},
 			{"tee nonzero splice_off_in", rawIOUringSQE{opcode: linux.IORING_OP_TEE, fd: fd, addr: 1}},
 			{"tee nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_TEE, fd: fd, bufIndex: 1}},
 			{"tee nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_TEE, fd: fd, addr3: 1}},
-			{"tee fixed in fd unsupported", rawIOUringSQE{opcode: linux.IORING_OP_TEE, fd: fd, opFlags: linux.SPLICE_F_FD_IN_FIXED}},
 
 			{"pipe nonzero fd", rawIOUringSQE{opcode: linux.IORING_OP_PIPE, fd: 1, addr: uint64(h.scratch + 256)}},
 			{"pipe nonzero off", rawIOUringSQE{opcode: linux.IORING_OP_PIPE, off: 1, addr: uint64(h.scratch + 256)}},
@@ -247,8 +245,6 @@ func TestIOUringFileOpUnusedFieldValidation(t *testing.T) {
 			{"pipe nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_PIPE, bufIndex: 1, addr: uint64(h.scratch + 256)}},
 			{"pipe nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_PIPE, addr3: 1, addr: uint64(h.scratch + 256)}},
 			{"pipe bad flags", rawIOUringSQE{opcode: linux.IORING_OP_PIPE, opFlags: 0x1, addr: uint64(h.scratch + 256)}},
-			{"pipe direct index unsupported", rawIOUringSQE{opcode: linux.IORING_OP_PIPE, spliceFD: 1, addr: uint64(h.scratch + 256)}},
-			{"pipe direct alloc unsupported", rawIOUringSQE{opcode: linux.IORING_OP_PIPE, spliceFD: -1, addr: uint64(h.scratch + 256)}},
 		}
 
 		for i, tc := range cases {

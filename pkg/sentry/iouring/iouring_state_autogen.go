@@ -410,6 +410,7 @@ func (req *Request) StateFields() []string {
 		"ring",
 		"file",
 		"rsrcNode",
+		"extraRsrcNodes",
 		"id",
 		"idCaptured",
 		"isRegular",
@@ -435,18 +436,19 @@ func (req *Request) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &req.ring)
 	stateSinkObject.Save(3, &req.file)
 	stateSinkObject.Save(4, &req.rsrcNode)
-	stateSinkObject.Save(5, &req.id)
-	stateSinkObject.SaveBool(6, &req.idCaptured)
-	stateSinkObject.SaveBool(7, &req.isRegular)
-	stateSinkObject.SaveUint64(8, &req.submitSeq)
-	stateSinkObject.SaveUint64(9, &req.drainTargetSeq)
-	stateSinkObject.SaveBool(10, &req.drainWait)
-	stateSinkObject.SaveBool(11, &req.skipSuccess)
-	stateSinkObject.SaveBool(12, &req.linkHard)
-	stateSinkObject.Save(13, &req.linkNext)
-	stateSinkObject.Save(14, &req.linkTimeout)
-	stateSinkObject.Save(15, &req.linkMaster)
-	stateSinkObject.Save(16, &req.timeout)
+	stateSinkObject.Save(5, &req.extraRsrcNodes)
+	stateSinkObject.Save(6, &req.id)
+	stateSinkObject.SaveBool(7, &req.idCaptured)
+	stateSinkObject.SaveBool(8, &req.isRegular)
+	stateSinkObject.SaveUint64(9, &req.submitSeq)
+	stateSinkObject.SaveUint64(10, &req.drainTargetSeq)
+	stateSinkObject.SaveBool(11, &req.drainWait)
+	stateSinkObject.SaveBool(12, &req.skipSuccess)
+	stateSinkObject.SaveBool(13, &req.linkHard)
+	stateSinkObject.Save(14, &req.linkNext)
+	stateSinkObject.Save(15, &req.linkTimeout)
+	stateSinkObject.Save(16, &req.linkMaster)
+	stateSinkObject.Save(17, &req.timeout)
 }
 
 func (req *Request) afterLoad(context.Context) {}
@@ -458,18 +460,19 @@ func (req *Request) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.Load(2, &req.ring)
 	stateSourceObject.Load(3, &req.file)
 	stateSourceObject.Load(4, &req.rsrcNode)
-	stateSourceObject.Load(5, &req.id)
-	stateSourceObject.LoadBool(6, &req.idCaptured)
-	stateSourceObject.LoadBool(7, &req.isRegular)
-	stateSourceObject.LoadUint64(8, &req.submitSeq)
-	stateSourceObject.LoadUint64(9, &req.drainTargetSeq)
-	stateSourceObject.LoadBool(10, &req.drainWait)
-	stateSourceObject.LoadBool(11, &req.skipSuccess)
-	stateSourceObject.LoadBool(12, &req.linkHard)
-	stateSourceObject.Load(13, &req.linkNext)
-	stateSourceObject.Load(14, &req.linkTimeout)
-	stateSourceObject.Load(15, &req.linkMaster)
-	stateSourceObject.Load(16, &req.timeout)
+	stateSourceObject.Load(5, &req.extraRsrcNodes)
+	stateSourceObject.Load(6, &req.id)
+	stateSourceObject.LoadBool(7, &req.idCaptured)
+	stateSourceObject.LoadBool(8, &req.isRegular)
+	stateSourceObject.LoadUint64(9, &req.submitSeq)
+	stateSourceObject.LoadUint64(10, &req.drainTargetSeq)
+	stateSourceObject.LoadBool(11, &req.drainWait)
+	stateSourceObject.LoadBool(12, &req.skipSuccess)
+	stateSourceObject.LoadBool(13, &req.linkHard)
+	stateSourceObject.Load(14, &req.linkNext)
+	stateSourceObject.Load(15, &req.linkTimeout)
+	stateSourceObject.Load(16, &req.linkMaster)
+	stateSourceObject.Load(17, &req.timeout)
 }
 
 func (r *Ring) StateTypeName() string {

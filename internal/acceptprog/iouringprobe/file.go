@@ -626,7 +626,7 @@ func testFileSplicePipe() error {
 		return fmt.Errorf("splice(reg->reg): uring=%d syscall=%d, want -EINVAL", cqe.Res, sysReg)
 	}
 
-	// SPLICE_F_FD_IN_FIXED returns -EINVAL until M7a merges.
+	// SPLICE_F_FD_IN_FIXED without a registered fixed file table returns -EBADF.
 	cqe, err = submitSingleFileSQE(r, ioUringSQE{
 		Opcode:   ioRingOpSplice,
 		FD:       int32(p1[1]),
@@ -637,8 +637,8 @@ func testFileSplicePipe() error {
 		SpliceFD: 0,
 		UserData: 3,
 	}, 5*time.Second)
-	if err != nil || cqe.Res != -int32(unix.EINVAL) {
-		return fmt.Errorf("splice(FD_IN_FIXED) = (%+v, %v), want -EINVAL", cqe, err)
+	if err != nil || cqe.Res != -int32(unix.EBADF) {
+		return fmt.Errorf("splice(FD_IN_FIXED, no table) = (%+v, %v), want -EBADF", cqe, err)
 	}
 
 	// SPLICE regular file (offIn=-1) to pipe (offOut=-1) advances file offset.
@@ -954,8 +954,7 @@ func testFilePipeOpDirect() error {
 	defer r.Close()
 
 	var fds [2]int32
-	// Direct descriptor forms (fixed slot index and IORING_FILE_INDEX_ALLOC)
-	// return -EINVAL until M7a fixed files merge.
+	// Without a registered fixed file table, direct PIPE returns -ENXIO.
 	for _, idx := range []int32{1, -1} {
 		cqe, err := submitSingleFileSQE(r, ioUringSQE{
 			Opcode:   ioRingOpPipe,
@@ -966,9 +965,81 @@ func testFilePipeOpDirect() error {
 		if err != nil {
 			return err
 		}
-		if cqe.Res != -int32(unix.EINVAL) {
-			return fmt.Errorf("pipe(file_index=%d) = %d, want -EINVAL", idx, cqe.Res)
+		if cqe.Res != -int32(unix.ENXIO) {
+			return fmt.Errorf("pipe(file_index=%d, no table) = %d, want -ENXIO", idx, cqe.Res)
 		}
+	}
+
+	// Register a 6-slot sparse fixed file table.
+	reg := ioUringRsrcRegister{Nr: 6, Flags: ioRingRsrcRegisterSparse}
+	if _, errno := rawRegister(r.fd, ioRingRegisterFiles2, unsafe.Pointer(&reg), uint32(unsafe.Sizeof(reg))); errno != 0 {
+		return fmt.Errorf("register sparse files: %v", errno)
+	}
+
+	// Explicit 1-based file_index=2 installs into slots [1, 2].
+	cqe, err := submitSingleFileSQE(r, ioUringSQE{
+		Opcode:   ioRingOpPipe,
+		Addr:     uint64(uintptr(unsafe.Pointer(&fds[0]))),
+		SpliceFD: 2,
+		UserData: 20,
+	}, 5*time.Second)
+	if err != nil || cqe.Res != 0 {
+		return fmt.Errorf("pipe(file_index=2) = (%+v, %v), want 0", cqe, err)
+	}
+	if fds[0] != 1 || fds[1] != 2 {
+		return fmt.Errorf("pipe(file_index=2) slots = %v, want [1 2]", fds)
+	}
+
+	// Occupied slot returns -EEXIST.
+	cqe, err = submitSingleFileSQE(r, ioUringSQE{
+		Opcode:   ioRingOpPipe,
+		Addr:     uint64(uintptr(unsafe.Pointer(&fds[0]))),
+		SpliceFD: 2,
+		UserData: 21,
+	}, 5*time.Second)
+	if err != nil || cqe.Res != -int32(unix.EEXIST) {
+		return fmt.Errorf("pipe(occupied slot) = (%+v, %v), want -EEXIST", cqe, err)
+	}
+
+	// IORING_FILE_INDEX_ALLOC allocates two free slots.
+	var allocFDs [2]int32
+	cqe, err = submitSingleFileSQE(r, ioUringSQE{
+		Opcode:   ioRingOpPipe,
+		Addr:     uint64(uintptr(unsafe.Pointer(&allocFDs[0]))),
+		SpliceFD: -1,
+		UserData: 22,
+	}, 5*time.Second)
+	if err != nil || cqe.Res != 0 {
+		return fmt.Errorf("pipe(ALLOC) = (%+v, %v), want 0", cqe, err)
+	}
+	if allocFDs[0] == allocFDs[1] || allocFDs[0] < 0 || allocFDs[1] < 0 || allocFDs[0] >= 6 || allocFDs[1] >= 6 {
+		return fmt.Errorf("pipe(ALLOC) invalid slots = %v", allocFDs)
+	}
+
+	// Verify data flows through the allocated direct pipe via IOSQE_FIXED_FILE.
+	msg := []byte("dirpipe!")
+	cqe, err = submitSingleFileSQE(r, ioUringSQE{
+		Opcode:   ioRingOpWrite,
+		Flags:    ioSQEFixedFile,
+		FD:       allocFDs[1],
+		Addr:     uint64(uintptr(unsafe.Pointer(&msg[0]))),
+		Len:      uint32(len(msg)),
+		UserData: 23,
+	}, 5*time.Second)
+	if err != nil || cqe.Res != int32(len(msg)) {
+		return fmt.Errorf("fixed write to direct pipe = (%+v, %v), want %d", cqe, err, len(msg))
+	}
+	buf := make([]byte, len(msg))
+	cqe, err = submitSingleFileSQE(r, ioUringSQE{
+		Opcode:   ioRingOpRead,
+		Flags:    ioSQEFixedFile,
+		FD:       allocFDs[0],
+		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
+		Len:      uint32(len(buf)),
+		UserData: 24,
+	}, 5*time.Second)
+	if err != nil || cqe.Res != int32(len(msg)) || string(buf) != "dirpipe!" {
+		return fmt.Errorf("fixed read from direct pipe = (%+v, %q, %v)", cqe, buf, err)
 	}
 	return nil
 }

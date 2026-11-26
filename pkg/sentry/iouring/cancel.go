@@ -57,6 +57,7 @@ func init() {
 	RegisterOp(linux.IORING_OP_ASYNC_CANCEL, OpDesc{
 		Name:  "ASYNC_CANCEL",
 		Class: ClassInline,
+		Caps:  OpCapNeedFDTable,
 		Prep:  prepAsyncCancel,
 		Issue: issueAsyncCancel,
 	})
@@ -99,8 +100,20 @@ func (c *cancelCriteria) matches(req *Request) bool {
 		return false
 	}
 	if c.flags&linux.IORING_ASYNC_CANCEL_FD != 0 {
-		if c.file == nil || req.file != c.file {
+		if c.file == nil {
 			return false
+		}
+		if req.file != c.file {
+			// Weak ring-target POLL_ADD drops req.file to avoid a cycle; match
+			// against its weak targetRing pointer when c.file is a Ring.
+			targetRing, isRing := FromFile(c.file)
+			if !isRing {
+				return false
+			}
+			pa, ok := req.args.(*pollArgs)
+			if !ok || pa == nil || pa.targetRing != targetRing {
+				return false
+			}
 		}
 	}
 	if c.flags&linux.IORING_ASYNC_CANCEL_OP != 0 {
@@ -137,14 +150,23 @@ func prepAsyncCancel(_ PrepContext, sqe *linux.IOUringSqe, req *Request) error {
 	return nil
 }
 
-func resolveCancelFile(t *kernel.Task, id *capturedIdentity, flags uint32, fd int32) (*vfs.FileDescription, error) {
+// resolveCancelFile resolves the target file for IORING_ASYNC_CANCEL_FD (both
+// regular and IORING_ASYNC_CANCEL_FD_FIXED). When node is non-nil, the caller
+// owns one rsrcNode reference and must detach it via r.detachRsrcNode; when
+// node is nil and file is non-nil, the caller owns one file reference.
+func resolveCancelFile(r *Ring, t *kernel.Task, id *capturedIdentity, flags uint32, fd int32) (*vfs.FileDescription, *rsrcNode, error) {
 	if flags&linux.IORING_ASYNC_CANCEL_FD == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if flags&linux.IORING_ASYNC_CANCEL_FD_FIXED != 0 {
-		// Fixed file tables land in M7a; without a registered table Linux
-		// returns EBADF.
-		return nil, linuxerr.EBADF
+		if r == nil {
+			return nil, nil, linuxerr.EBADF
+		}
+		node, err := r.getFixedFile(fd)
+		if err != nil {
+			return nil, nil, err
+		}
+		return node.file, node, nil
 	}
 	var file *vfs.FileDescription
 	if t != nil {
@@ -153,9 +175,9 @@ func resolveCancelFile(t *kernel.Task, id *capturedIdentity, flags uint32, fd in
 		file, _ = id.fdTable.Get(fd)
 	}
 	if file == nil {
-		return nil, linuxerr.EBADF
+		return nil, nil, linuxerr.EBADF
 	}
-	return file, nil
+	return file, nil, nil
 }
 
 // issueAsyncCancel implements IORING_OP_ASYNC_CANCEL.
@@ -167,13 +189,25 @@ func issueAsyncCancel(ic *IssueContext, req *Request) Result {
 	if !ok || args == nil {
 		return Result{Err: linuxerr.EINVAL}
 	}
-	file, err := resolveCancelFile(ic.Task, &req.id, args.Flags, args.FD)
+	file, node, err := resolveCancelFile(r, ic.Task, &req.id, args.Flags, args.FD)
 	if err != nil {
 		return Result{Err: err}
 	}
-	if file != nil {
-		defer file.DecRef(ic.Ctx)
-	}
+	defer func() {
+		if node != nil {
+			nodeFile, postedTag := r.detachRsrcNode(node)
+			if postedTag {
+				ic.WroteToCQ = true
+			}
+			if nodeFile != nil {
+				nodeFile.DecRef(ic.Ctx)
+			}
+			return
+		}
+		if file != nil {
+			file.DecRef(ic.Ctx)
+		}
+	}()
 	crit := cancelCriteria{
 		flags:    args.Flags,
 		userData: args.UserData,
@@ -289,13 +323,26 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 		deadline = r.Clock().Now().Add(reg.Timeout.ToDuration())
 	}
 
-	file, err := resolveCancelFile(t, nil, reg.Flags, reg.Fd)
+	file, node, err := resolveCancelFile(r, t, nil, reg.Flags, reg.Fd)
 	if err != nil {
 		return 0, err
 	}
-	if file != nil {
-		defer file.DecRef(t)
-	}
+	defer func() {
+		if node != nil {
+			nodeFile, postedTag := r.detachRsrcNode(node)
+			if postedTag {
+				r.wakeCQWaiters()
+				r.flushEventFDSignal(t, false)
+			}
+			if nodeFile != nil {
+				nodeFile.DecRef(t)
+			}
+			return
+		}
+		if file != nil {
+			file.DecRef(t)
+		}
+	}()
 
 	crit := cancelCriteria{
 		flags:    reg.Flags,
