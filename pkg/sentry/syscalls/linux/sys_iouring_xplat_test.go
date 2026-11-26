@@ -4981,3 +4981,231 @@ func TestIOUringKnownNonEngineDivergencesPlainSyscalls(t *testing.T) {
 		return nil
 	})
 }
+
+// TestIOUringCancelAllReturnsTrueCountAcrossFutexWaitidAndWorker pins the
+// Section 11.7 contract that IORING_ASYNC_CANCEL_ALL returns the exact count N
+// of cancelled requests across futex, waitid, and worker targets (and in
+// IORING_REGISTER_SYNC_CANCEL).
+func TestIOUringCancelAllReturnsTrueCountAcrossFutexWaitidAndWorker(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-cancel-all-counts")
+	var childPctx *ioUringTestPlatformContext
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 32,
+		)
+		if err != nil {
+			return err
+		}
+		var sq, cq uint32
+		putCancel := func(udTarget, udSelf uint64, flags uint32) error {
+			sqe := linux.IOUringSqe{
+				Opcode:          linux.IORING_OP_ASYNC_CANCEL,
+				AddrOrSpliceOff: udTarget,
+				UserData:        udSelf,
+			}
+			var raw [64]byte
+			sqe.MarshalBytes(raw[:])
+			hostarch.ByteOrder.PutUint32(raw[28:32], flags)
+			_, err := task.CopyOutBytes(sqesAddr+hostarch.Addr((sq&(params.SqEntries-1))*64), raw[:])
+			return err
+		}
+		submitN := func(n uint32, minComp uint32) error {
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sq); err != nil {
+				return err
+			}
+			_, err := enterWithTimeout(task, ringFD, h.scratch+1024, n, minComp, 5*time.Second)
+			return err
+		}
+		drainCQEs := func(n uint32) ([]linux.IOUringCqe, error) {
+			out := make([]linux.IOUringCqe, n)
+			for i := range n {
+				c, err := getUserCQEByMask(task, ringsAddr, params, cq)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = c
+				cq++
+			}
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cq); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
+
+		// 1. Two parked FUTEX_WAIT requests -> ASYNC_CANCEL_ALL returns Res=2.
+		futexAddr := h.scratch + 512
+		if err := putUserU32(task, futexAddr, 9); err != nil {
+			return err
+		}
+		for range 2 {
+			if err := putUserFutexSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
+				Opcode:           linux.IORING_OP_FUTEX_WAIT,
+				Fd:               int32(linux.FUTEX2_SIZE_U32 | linux.FUTEX2_PRIVATE),
+				AddrOrSpliceOff:  uint64(futexAddr),
+				OffOrAddrOrCmdOp: 9,
+				UserData:         8100,
+			}, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+				return err
+			}
+			sq++
+		}
+		if err := putCancel(8100, 8101, linux.IORING_ASYNC_CANCEL_ALL); err != nil {
+			return err
+		}
+		sq++
+		if err := submitN(3, 3); err != nil {
+			return fmt.Errorf("futex CANCEL_ALL: %w", err)
+		}
+		cqes, err := drainCQEs(3)
+		if err != nil {
+			return err
+		}
+		var cancelRes int32 = -1
+		var cancelled int
+		for _, c := range cqes {
+			switch c.UserData {
+			case 8101:
+				cancelRes = c.Res
+			case 8100:
+				if c.Res == -int32(linuxerr.ECANCELED.Errno()) {
+					cancelled++
+				}
+			}
+		}
+		if cancelRes != 2 || cancelled != 2 {
+			return fmt.Errorf("futex CANCEL_ALL: cancelRes=%d cancelled=%d, want 2/2 (cqes=%+v)", cancelRes, cancelled, cqes)
+		}
+
+		// 2. Two parked FUTEX_WAIT requests -> REGISTER_SYNC_CANCEL(ALL) returns 2.
+		for range 2 {
+			if err := putUserFutexSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
+				Opcode:           linux.IORING_OP_FUTEX_WAIT,
+				Fd:               int32(linux.FUTEX2_SIZE_U32 | linux.FUTEX2_PRIVATE),
+				AddrOrSpliceOff:  uint64(futexAddr),
+				OffOrAddrOrCmdOp: 9,
+				UserData:         8150,
+			}, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+				return err
+			}
+			sq++
+		}
+		if err := submitN(2, 0); err != nil {
+			return fmt.Errorf("submit futex for SYNC_CANCEL: %w", err)
+		}
+		scReg := linux.IOUringSyncCancelReg{
+			Addr:    8150,
+			Flags:   linux.IORING_ASYNC_CANCEL_ALL,
+			Timeout: linux.Timespec{Sec: -1, Nsec: -1},
+		}
+		var scBuf [64]byte
+		scReg.MarshalBytes(scBuf[:])
+		scAddr := h.scratch + 640
+		if _, err := task.CopyOutBytes(scAddr, scBuf[:]); err != nil {
+			return err
+		}
+		scRet, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
+		})
+		if err != nil || scRet != 2 {
+			return fmt.Errorf("SYNC_CANCEL(ALL, 2 futex) = (%d, %v), want (2, nil)", scRet, err)
+		}
+		if _, err := drainCQEs(2); err != nil {
+			return err
+		}
+
+		// 3. Two parked WAITID requests -> ASYNC_CANCEL_ALL returns Res=2.
+		var childPID int32
+		childPID, childPctx, err = forkTestChild(task)
+		if err != nil {
+			return err
+		}
+		sigAddr := h.scratch + 768
+		for range 2 {
+			if err := putUserWaitidSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
+				Opcode:           linux.IORING_OP_WAITID,
+				Fd:               childPID,
+				Len:              linux.P_PID,
+				OffOrAddrOrCmdOp: uint64(sigAddr),
+				UserData:         8200,
+			}, linux.WEXITED); err != nil {
+				return err
+			}
+			sq++
+		}
+		if err := putCancel(8200, 8201, linux.IORING_ASYNC_CANCEL_ALL); err != nil {
+			return err
+		}
+		sq++
+		if err := submitN(3, 3); err != nil {
+			return fmt.Errorf("waitid CANCEL_ALL: %w", err)
+		}
+		cqes, err = drainCQEs(3)
+		if err != nil {
+			return err
+		}
+		cancelRes = -1
+		cancelled = 0
+		for _, c := range cqes {
+			switch c.UserData {
+			case 8201:
+				cancelRes = c.Res
+			case 8200:
+				if c.Res == -int32(linuxerr.ECANCELED.Errno()) {
+					cancelled++
+				}
+			}
+		}
+		if cancelRes != 2 || cancelled != 2 {
+			return fmt.Errorf("waitid CANCEL_ALL: cancelRes=%d cancelled=%d, want 2/2 (cqes=%+v)", cancelRes, cancelled, cqes)
+		}
+
+		// 4. Two parked worker/poll READs on a pipe -> ASYNC_CANCEL_ALL returns Res=2.
+		rfd, _, rFile, wFile, err := makePipeFDs(task, h.scratch+900)
+		if err != nil {
+			return err
+		}
+		defer rFile.DecRef(task)
+		defer wFile.DecRef(task)
+		for range 2 {
+			if err := putUserSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
+				Opcode:          linux.IORING_OP_READ,
+				Flags:           linux.IOSQE_ASYNC,
+				Fd:              rfd,
+				AddrOrSpliceOff: uint64(h.scratch + 960),
+				Len:             8,
+				UserData:        8300,
+			}); err != nil {
+				return err
+			}
+			sq++
+		}
+		if err := putCancel(8300, 8301, linux.IORING_ASYNC_CANCEL_ALL); err != nil {
+			return err
+		}
+		sq++
+		if err := submitN(3, 3); err != nil {
+			return fmt.Errorf("worker read CANCEL_ALL: %w", err)
+		}
+		cqes, err = drainCQEs(3)
+		if err != nil {
+			return err
+		}
+		cancelRes = -1
+		cancelled = 0
+		for _, c := range cqes {
+			switch c.UserData {
+			case 8301:
+				cancelRes = c.Res
+			case 8300:
+				if c.Res == -int32(linuxerr.ECANCELED.Errno()) {
+					cancelled++
+				}
+			}
+		}
+		if cancelRes != 2 || cancelled != 2 {
+			return fmt.Errorf("worker read CANCEL_ALL: cancelRes=%d cancelled=%d, want 2/2 (cqes=%+v)", cancelRes, cancelled, cqes)
+		}
+		return nil
+	})
+	_ = childPctx
+}
