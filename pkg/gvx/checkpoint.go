@@ -76,6 +76,10 @@ const (
 	// with one or more size-capped persistent ext4lite volumes.
 	checkpointManifestVolumeLimitVersion = 3
 
+	// checkpointManifestIOUringVersion is the manifest version for bundles
+	// saved with io_uring enabled.
+	checkpointManifestIOUringVersion = 4
+
 	checkpointManifestFileName  = "manifest.json"
 	checkpointStateFileName     = "state.img"
 	checkpointPagesMetaFileName = "pages.meta"
@@ -133,6 +137,7 @@ type CheckpointManifest struct {
 	Mounts            []ManifestMount `json:"mounts,omitempty"`
 	NetMode           NetMode         `json:"net_mode"`
 	NATPolicyRequired bool            `json:"nat_policy_required,omitempty"`
+	IOUring           bool            `json:"io_uring,omitempty"`
 	// Eth0 records the addresses, MTU, and routes that the guest set on eth0
 	// in NAT mode. A restore applies them again. The field is absent in other
 	// network modes and in bundles of older runtimes.
@@ -146,16 +151,17 @@ type CheckpointManifest struct {
 	CreatedAt        time.Time `json:"created_at"`
 }
 
-// MarshalJSON writes nat_policy_required explicitly for version 3 manifests
-// while omitting it in version 1 and version 2 manifests.
+// MarshalJSON writes nat_policy_required explicitly for version 3 and newer
+// manifests while omitting it in version 1 and version 2 manifests.
 func (m CheckpointManifest) MarshalJSON() ([]byte, error) {
 	if m.Version < checkpointManifestVolumeLimitVersion {
 		type legacyManifest CheckpointManifest
 		cp := legacyManifest(m)
 		cp.NATPolicyRequired = false
+		cp.IOUring = false
 		return json.Marshal(cp)
 	}
-	type v3Manifest struct {
+	type modernManifest struct {
 		Version           int                    `json:"version"`
 		GOOS              string                 `json:"goos"`
 		GOARCH            string                 `json:"goarch"`
@@ -167,11 +173,12 @@ func (m CheckpointManifest) MarshalJSON() ([]byte, error) {
 		Mounts            []ManifestMount        `json:"mounts,omitempty"`
 		NetMode           NetMode                `json:"net_mode"`
 		NATPolicyRequired bool                   `json:"nat_policy_required"`
+		IOUring           bool                   `json:"io_uring,omitempty"`
 		Eth0              *netbackend.Eth0Config `json:"eth0,omitempty"`
 		MemoryLimitBytes  uint64                 `json:"memory_limit_bytes,omitempty"`
 		CreatedAt         time.Time              `json:"created_at"`
 	}
-	return json.Marshal(v3Manifest(m))
+	return json.Marshal(modernManifest(m))
 }
 
 type checkpointBundleFiles struct {
@@ -367,7 +374,12 @@ func (s *Sandbox) buildCheckpointManifest() CheckpointManifest {
 	}
 	version := CheckpointManifestVersion
 	natPolicyField := false
-	if hasVolumeLimit {
+	ioUringField := false
+	if s.cfg.IOUring.Enabled {
+		version = checkpointManifestIOUringVersion
+		natPolicyField = natReq
+		ioUringField = true
+	} else if hasVolumeLimit {
 		version = checkpointManifestVolumeLimitVersion
 		natPolicyField = natReq
 	} else if natReq {
@@ -406,6 +418,7 @@ func (s *Sandbox) buildCheckpointManifest() CheckpointManifest {
 		Mounts:            mounts,
 		NetMode:           netMode,
 		NATPolicyRequired: natPolicyField,
+		IOUring:           ioUringField,
 		CreatedAt:         time.Now().UTC(),
 	}
 }
@@ -671,6 +684,17 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		}
 	}
 
+	// Phase 1 of two-phase io_uring quiesce runs before Kernel.Pause so the
+	// guest does not stall for the full timeout when a worker blocks in a
+	// non-interruptible host call (C-2).
+	if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
+		if errors.Is(err, iouring.ErrBusy) {
+			return ErrCheckpointIOUringBusy
+		}
+		return fmt.Errorf("gvx: pre-quiesce io_uring for checkpoint: %w", err)
+	}
+	ioUringQuiescedHere := true
+
 	if !alreadyPaused {
 		if dog != nil {
 			dog.Stop()
@@ -684,7 +708,6 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
-	ioUringQuiescedHere := false
 	defer func() {
 		if !paused {
 			return
@@ -727,13 +750,16 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if err := k.ReceiveTaskStatesChecked(); err != nil {
 		return fmt.Errorf("gvx: capture task states for checkpoint: %w", err)
 	}
-	if err := iouring.QuiesceForSave(ctx, k, 5*time.Second); err != nil {
+	// Quiesce order requirement (C-8): io_uring quiesce MUST run strictly
+	// before network and rpcfs quiescers so any in-flight io_uring socket or
+	// rpcfs operation drains before those backends pause.
+	if err := iouring.QuiesceForSave(ctx, k, 500*time.Millisecond); err != nil {
+		ioUringQuiescedHere = false
 		if errors.Is(err, iouring.ErrBusy) {
 			return ErrCheckpointIOUringBusy
 		}
 		return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
 	}
-	ioUringQuiescedHere = true
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}
@@ -959,6 +985,15 @@ func (s *Sandbox) checkpointStreamRun(
 		}
 	}
 
+	// Phase 1 of two-phase io_uring quiesce runs before Kernel.Pause (C-2).
+	if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
+		if errors.Is(err, iouring.ErrBusy) {
+			return ErrCheckpointIOUringBusy
+		}
+		return fmt.Errorf("gvx: pre-quiesce io_uring for checkpoint: %w", err)
+	}
+	ioUringQuiescedHere := true
+
 	if !alreadyPaused {
 		if dog != nil {
 			dog.Stop()
@@ -970,7 +1005,6 @@ func (s *Sandbox) checkpointStreamRun(
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
-	ioUringQuiescedHere := false
 	resumeOrRestore := func(err error) error {
 		if !paused {
 			return err
@@ -1021,13 +1055,15 @@ func (s *Sandbox) checkpointStreamRun(
 	if err := k.ReceiveTaskStatesChecked(); err != nil {
 		return fmt.Errorf("gvx: capture task states for checkpoint: %w", err)
 	}
-	if err := iouring.QuiesceForSave(ctx, k, 5*time.Second); err != nil {
+	// Quiesce order requirement (C-8): io_uring quiesce MUST run strictly
+	// before network and rpcfs quiescers.
+	if err := iouring.QuiesceForSave(ctx, k, 500*time.Millisecond); err != nil {
+		ioUringQuiescedHere = false
 		if errors.Is(err, iouring.ErrBusy) {
 			return ErrCheckpointIOUringBusy
 		}
 		return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
 	}
-	ioUringQuiescedHere = true
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}

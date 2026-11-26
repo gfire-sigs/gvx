@@ -40,6 +40,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sys"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
@@ -721,6 +722,7 @@ func (s *Sandbox) Close() error {
 	}()
 
 	if s.restoredKernel != nil {
+		iouring.Shutdown(s.restoredKernel.SupervisorContext(), s.restoredKernel)
 		if tk := s.restoredKernel.Timekeeper(); tk != nil {
 			tk.Destroy()
 		}

@@ -322,7 +322,7 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 	mntns.DecRef(sctx)
 	mntnsOwned = false
 
-	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start Sentry kernel")
+	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start Sentry kernel", false)
 }
 
 // initFreshKernel initializes a new Sentry kernel, timekeeper, VDSO, network
@@ -569,6 +569,11 @@ func (s *Sandbox) runRestoredKernel(ctx context.Context) (int, error) {
 	if err := s.applyInitialKernelLimits(k); err != nil {
 		return 1, err
 	}
+	if k.IOUringEnabled {
+		if err := iouring.PrepareAfterRestore(ctx, k); err != nil {
+			return 1, fmt.Errorf("gvx: prepare restored io_uring state: %w", err)
+		}
+	}
 	if len(s.cfg.UnixForwards) > 0 {
 		sctx := k.SupervisorContext()
 		root, mntns, err := s.guestRoot(sctx, k)
@@ -585,12 +590,12 @@ func (s *Sandbox) runRestoredKernel(ctx context.Context) (int, error) {
 		defer s.closeUnixForwards()
 	}
 	hostRAM, _ := hostMemory()
-	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start restored Sentry kernel")
+	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start restored Sentry kernel", k.IOUringEnabled)
 }
 
 // executeActiveKernel starts k, attaches the watchdog and memory guard, waits
 // for guest exit or cancellation, and translates the exit status.
-func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg *kernel.ThreadGroup, mf *pgalloc.MemoryFile, hostRAM uint64, startErrPrefix string) (int, error) {
+func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg *kernel.ThreadGroup, mf *pgalloc.MemoryFile, hostRAM uint64, startErrPrefix string, restoredIOUring bool) (int, error) {
 	// The watchdog logs the stacks of a task that stays in the Sentry for a
 	// long time. GVX_DEBUG_LOG shows the log.
 	dog := watchdog.New(k, watchdog.DefaultOpts)
@@ -604,11 +609,30 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	s.startedAt = time.Now()
 	s.mu.Unlock()
 	s.setActiveKernel(k, dog)
+	if restoredIOUring {
+		// M-6: Park restored tasks at Task.doStop across Kernel.Start so every
+		// task has a live platform context before StartAfterRestore activates
+		// io_uring timers, futexes, armed requests, workers, and SQPOLL.
+		k.Pause()
+	}
 	if err := k.Start(); err != nil {
+		if restoredIOUring {
+			k.Unpause()
+		}
 		s.clearActiveKernel()
 		s.clearRunningKernel()
 		s.opMu.Unlock()
 		return 1, fmt.Errorf("%s: %w", startErrPrefix, err)
+	}
+	if restoredIOUring {
+		if err := iouring.StartAfterRestore(ctx, k); err != nil {
+			k.Unpause()
+			s.clearActiveKernel()
+			s.clearRunningKernel()
+			s.opMu.Unlock()
+			return 1, fmt.Errorf("gvx: start restored io_uring: %w", err)
+		}
+		k.Unpause()
 	}
 	dog.Start()
 	s.opMu.Unlock()
@@ -646,6 +670,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	s.clearRunningKernel()
 	close(doneCh)
 	k.Pause()
+	iouring.Shutdown(k.SupervisorContext(), k)
 	s.emitEvent("sandbox", "exited", nil)
 
 	return s.collectKernelExitStatus(ctx, k, tg, &memoryExceeded)
