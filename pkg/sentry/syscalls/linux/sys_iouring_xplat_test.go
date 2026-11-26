@@ -4110,3 +4110,70 @@ func TestIOUringLinkTimeoutAfterTimeout(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringLinkTimeoutSkipCQESuccess(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-ltimeout-skip-cqe")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		tsAddr := h.scratch + 0x400
+		var tsBuf [16]byte
+		ts := linux.Timespec{Sec: 1, Nsec: 0}
+		ts.MarshalBytes(tsBuf[:])
+		if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
+			return err
+		}
+
+		// 1. Disarmed LINK_TIMEOUT with IOSQE_CQE_SKIP_SUCCESS after inline NOP
+		//    must suppress its -ECANCELED CQE, leaving only the final NOP CQE.
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			Flags:    linux.IOSQE_IO_LINK | linux.IOSQE_CQE_SKIP_SUCCESS,
+			UserData: 7501,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_LINK_TIMEOUT,
+			Flags:           linux.IOSQE_IO_LINK | linux.IOSQE_CQE_SKIP_SUCCESS,
+			AddrOrSpliceOff: uint64(tsAddr),
+			Len:             1,
+			UserData:        7502,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 2, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: 7503,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 3}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
+		}); err != nil || n != 3 {
+			return fmt.Errorf("enter disarmed ltimeout skip = (%d, %v), want (3, nil)", n, err)
+		}
+		cqTail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
+		if err != nil {
+			return err
+		}
+		if cqTail != 1 {
+			return fmt.Errorf("cq.tail = %d, want 1 (disarmed LINK_TIMEOUT must be skipped)", cqTail)
+		}
+		cqe0, err := getUserCQE(task, ringsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe0.UserData != 7503 || cqe0.Res != 0 {
+			return fmt.Errorf("cqe[0] = %+v, want UserData=7503 Res=0", cqe0)
+		}
+		return nil
+	})
+}

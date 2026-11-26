@@ -328,6 +328,12 @@ func shouldSkipCQE(req *Request, res Result, cqe linux.IOUringCqe) bool {
 	if !req.skipSuccess {
 		return false
 	}
+	// Linux v6.12 io_uring/timeout.c:199,208,314-319 completes disarmed and
+	// expired LINK_TIMEOUT requests without req_set_fail, so REQ_F_CQE_SKIP
+	// suppresses the CQE in both paths.
+	if req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT {
+		return true
+	}
 	if !(res.EtimeSuccess && linuxerr.Equals(linuxerr.ETIME, res.Err)) {
 		if res.Err != nil || cqe.Res < 0 {
 			return false
@@ -1071,14 +1077,18 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		r.completeSeqLocked(req.submitSeq)
 	}
 	if lt != nil {
-		ltCQE := errorCQE(lt.SQE.UserData, linuxerr.ECANCELED)
-		w, rel := r.postCQELocked(ltCQE)
-		if w {
-			wroteToCQ = true
+		if lt.skipSuccess {
+			released++
+		} else {
+			ltCQE := errorCQE(lt.SQE.UserData, linuxerr.ECANCELED)
+			w, rel := r.postCQELocked(ltCQE)
+			if w {
+				wroteToCQ = true
+			}
+			released += rel
+			r.cqEventSeq++
+			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
 		}
-		released += rel
-		r.cqEventSeq++
-		firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
 		if lt.seqAccounted.Swap(0) == 1 {
 			r.completeSeqLocked(lt.submitSeq)
 		}
