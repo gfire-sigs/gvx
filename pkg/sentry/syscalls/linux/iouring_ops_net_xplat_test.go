@@ -1110,3 +1110,122 @@ func TestIOUringRecvMsgCancelDoesNotWriteBackHeader(t *testing.T) {
 		return nil
 	})
 }
+
+// TestIOUringMultishotRecvDrainsExactBufferGroupWithENOBUFS verifies that
+// multishot RECV terminates with -ENOBUFS without IORING_CQE_F_MORE when the
+// buffer group empties on the same read that drains the socket (both below and
+// at maxNetMultishotBatch).
+func TestIOUringMultishotRecvDrainsExactBufferGroupWithENOBUFS(t *testing.T) {
+	for _, nBufs := range []uint16{2, 64} {
+		t.Run(fmt.Sprintf("nbufs_%d", nBufs), func(t *testing.T) {
+			h := bootIOUringTestTask(t, fmt.Sprintf("iouring-mshot-exact-%d", nBufs))
+			h.run(t, func(task *kernel.Task) error {
+				svAddr := h.scratch + 128
+				if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+					{Value: linux.AF_UNIX},
+					{Value: uintptr(linux.SOCK_STREAM)},
+					{Value: 0},
+					{Value: uintptr(svAddr)},
+				}); err != nil {
+					return fmt.Errorf("socketpair: %w", err)
+				}
+				sv, err := getInt32Slice(task, svAddr, 2)
+				if err != nil {
+					return err
+				}
+				defer func() {
+					for _, fd := range sv {
+						if f := task.FDTable().Remove(task, fd); f != nil {
+							f.DecRef(task)
+						}
+					}
+				}()
+				ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 128, linux.IORING_SETUP_NO_SQARRAY, 0)
+				if err != nil {
+					return err
+				}
+				defer func() {
+					if f := task.FDTable().Remove(task, ringFD); f != nil {
+						f.DecRef(task)
+					}
+				}()
+
+				const bgid = uint16(9)
+				regAddr := h.scratch + 256
+				if err := putUserBufReg(task, regAddr, linux.IOUringBufReg{
+					RingEntries: uint32(nBufs),
+					Bgid:        bgid,
+					Flags:       linux.IOU_PBUF_RING_MMAP,
+				}); err != nil {
+					return err
+				}
+				if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+					return fmt.Errorf("REGISTER_PBUF_RING: %w", err)
+				}
+				pbufRingAddr, _, err := mmapTaskPbufRing(task, ringFD, bgid, uint32(nBufs))
+				if err != nil {
+					return err
+				}
+				dataBase := h.scratch + 2048
+				for i := range nBufs {
+					if err := putUserBufRingEntry(task, pbufRingAddr, i, linux.IOUringBuf{
+						Addr: uint64(dataBase + hostarch.Addr(i)*8),
+						Len:  4,
+						Bid:  1 + i,
+					}); err != nil {
+						return err
+					}
+				}
+				if err := putUserBufRingTail(task, pbufRingAddr, nBufs); err != nil {
+					return err
+				}
+
+				// Write exactly nBufs*4 bytes so both socket and buffer group
+				// empty together.
+				wFile := task.GetFile(sv[0])
+				if wFile == nil {
+					return fmt.Errorf("missing sv[0]")
+				}
+				defer wFile.DecRef(task)
+				payload := bytes.Repeat([]byte("abcd"), int(nBufs))
+				if _, err := wFile.Write(task, usermem.BytesIOSequence(payload), vfs.WriteOptions{}); err != nil {
+					return fmt.Errorf("Write(%d): %w", len(payload), err)
+				}
+
+				var sqTail, cqHead uint32
+				if err := pushRawSQE(task, params, ringsAddr, sqesAddr, &sqTail, rawIOUringSQE{
+					opcode:   linux.IORING_OP_RECV,
+					flags:    linux.IOSQE_BUFFER_SELECT,
+					ioPrio:   linux.IORING_RECV_MULTISHOT,
+					fd:       sv[1],
+					bufIndex: bgid,
+					userData: 8801,
+				}); err != nil {
+					return err
+				}
+				wantCQEs := uint32(nBufs) + 1
+				if _, err := ioUringEnterBounded(task, ringFD, 1, wantCQEs, 0, defaultTestEnterTimeout); err != nil {
+					return fmt.Errorf("enter RECV multishot (want %d CQEs): %w", wantCQEs, err)
+				}
+				for i := range nBufs {
+					c, err := popOneCQE(task, ringFD, params, ringsAddr, &cqHead)
+					if err != nil {
+						return err
+					}
+					if c.Res != 4 || c.Flags&linux.IORING_CQE_F_MORE == 0 || c.Flags&linux.IORING_CQE_F_BUFFER == 0 {
+						return fmt.Errorf("data CQE %d = %+v, want Res=4 F_MORE|F_BUFFER", i, c)
+					}
+				}
+				term, err := popOneCQE(task, ringFD, params, ringsAddr, &cqHead)
+				if err != nil {
+					return err
+				}
+				wantENOBUFS := -int32(linuxerr.ENOBUFS.Errno())
+				if term.Res != wantENOBUFS || term.Flags&linux.IORING_CQE_F_MORE != 0 {
+					return fmt.Errorf("terminal CQE = %+v, want Res=%d without F_MORE", term, wantENOBUFS)
+				}
+				return nil
+			})
+		})
+	}
+}

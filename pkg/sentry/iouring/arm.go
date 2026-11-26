@@ -67,6 +67,7 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 		return
 	}
 
+	retryPending := req.retryPending.Swap(0) != 0
 	req.woken.Store(0)
 	req.waitCB.req = req
 	req.waitFile = file
@@ -85,7 +86,7 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 	// Re-test readiness once while still exclusively owning reqIssuing (before
 	// cancel can run or drop req.file). Keep req.waitEntry registered so the
 	// upcoming task-work retry obeys the lost-wake-free retry invariant (N1).
-	if req.woken.Load() != 0 || file.Readiness(mask)&mask != 0 {
+	if retryPending || req.woken.Load() != 0 || file.Readiness(mask)&mask != 0 {
 		if req.cancelled.Load() != 0 {
 			req.finishFromIssuing(ctx, req.canceledResult(ctx, false), true)
 			return
@@ -170,7 +171,7 @@ func (req *Request) rearmPollTarget(ctx context.Context, file *vfs.FileDescripti
 		req.cancel(ctx)
 		return
 	}
-	if req.woken.Load() != 0 {
+	if req.retryPending.Swap(0) != 0 || req.woken.Load() != 0 {
 		if req.tryEnqueueFromArmed() {
 			tc.enqueue(req, ctx == tc.task)
 		}

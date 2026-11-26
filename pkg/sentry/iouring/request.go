@@ -83,6 +83,7 @@ type Request struct {
 
 	state          atomicbitops.Uint32 `state:"nosave"`
 	woken          atomicbitops.Uint32 `state:"nosave"`
+	retryPending   atomicbitops.Uint32 `state:"nosave"`
 	cancelled      atomicbitops.Uint32 `state:"nosave"`
 	cancelErrno    atomicbitops.Uint32 `state:"nosave"`
 	waitRegistered atomicbitops.Uint32 `state:"nosave"`
@@ -313,10 +314,10 @@ func (req *Request) Cancelled() bool {
 	return req.cancelled.Load() != 0
 }
 
-// MarkRetryPending flags req for another task-work pass when re-arming poll
-// after hitting a per-pass batch limit with unread data still ready.
+// MarkRetryPending flags req for another task-work pass when arming or
+// re-arming poll after hitting a per-pass multishot batch limit.
 func (req *Request) MarkRetryPending() {
-	req.woken.Store(1)
+	req.retryPending.Store(1)
 }
 
 // --- Atomic state transition helpers (all callers governed by Invariant I5) ---

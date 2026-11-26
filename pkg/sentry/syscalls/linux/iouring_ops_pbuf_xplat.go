@@ -198,18 +198,21 @@ func issueIOUringReadMultishot(ic *iouring.IssueContext, req *iouring.Request) i
 			}
 			return iouring.Result{Err: linuxerr.ECANCELED}
 		}
-		if file.Readiness(readEvents)&readEvents == 0 {
-			if postedAny {
-				ic.Ring.NotifyMultishot(ic, req)
-			}
-			return iouring.Result{Err: linuxerr.ErrWouldBlock}
-		}
+		// Match Linux v6.12 io_uring/rw.c:962: select a provided buffer before
+		// testing readiness so an exhausted group posts terminal -ENOBUFS.
 		ar, err := ic.Ring.SelectBuffer(ic, req, maxIOUringRWCount)
 		if err != nil {
 			if postedAny {
 				ic.Ring.NotifyMultishot(ic, req)
 			}
 			return iouring.Result{Err: err}
+		}
+		if file.Readiness(readEvents)&readEvents == 0 {
+			ic.Ring.RecycleBuffer(req)
+			if postedAny {
+				ic.Ring.NotifyMultishot(ic, req)
+			}
+			return iouring.Result{Err: linuxerr.ErrWouldBlock}
 		}
 		dst := usermem.IOSequence{
 			IO:    uio,
@@ -243,8 +246,6 @@ func issueIOUringReadMultishot(ic *iouring.IssueContext, req *iouring.Request) i
 	if postedAny {
 		ic.Ring.NotifyMultishot(ic, req)
 	}
-	if file.Readiness(readEvents)&readEvents != 0 {
-		req.MarkRetryPending()
-	}
+	req.MarkRetryPending()
 	return iouring.Result{Err: linuxerr.ErrWouldBlock}
 }

@@ -1513,7 +1513,18 @@ func issueIOUringRecvMultishot(ic *iouring.IssueContext, req *iouring.Request, f
 			}
 			return iouring.Result{Err: linuxerr.ECANCELED}
 		}
+		// Match Linux v6.12 io_uring/net.c:1151-1158: select a provided buffer
+		// before testing socket readiness so an exhausted buffer group
+		// terminates multishot RECV with -ENOBUFS without IORING_CQE_F_MORE.
+		ar, err := ic.Ring.SelectBuffer(ic, req, maxLen)
+		if err != nil {
+			if postedAny {
+				ic.Ring.NotifyMultishot(ic, req)
+			}
+			return iouring.Result{Err: err}
+		}
 		if file.Readiness(eventMaskRead)&eventMaskRead == 0 {
+			ic.Ring.RecycleBuffer(req)
 			if postedAny {
 				ic.Ring.NotifyMultishot(ic, req)
 			}
@@ -1521,13 +1532,6 @@ func issueIOUringRecvMultishot(ic *iouring.IssueContext, req *iouring.Request, f
 				return iouring.Result{Err: linuxerr.EAGAIN}
 			}
 			return iouring.Result{Err: linuxerr.ErrWouldBlock}
-		}
-		ar, err := ic.Ring.SelectBuffer(ic, req, maxLen)
-		if err != nil {
-			if postedAny {
-				ic.Ring.NotifyMultishot(ic, req)
-			}
-			return iouring.Result{Err: err}
 		}
 		dst := usermem.IOSequence{
 			IO:    uio,
@@ -1578,9 +1582,9 @@ func issueIOUringRecvMultishot(ic *iouring.IssueContext, req *iouring.Request, f
 	if postedAny {
 		ic.Ring.NotifyMultishot(ic, req)
 	}
-	if file.Readiness(eventMaskRead)&eventMaskRead != 0 {
-		req.MarkRetryPending()
-	}
+	// Re-enter once after hitting maxNetMultishotBatch so an exhausted buffer
+	// group still posts its terminal -ENOBUFS even when the socket is drained.
+	req.MarkRetryPending()
 	return iouring.Result{Err: linuxerr.ErrWouldBlock}
 }
 
@@ -1882,7 +1886,17 @@ func issueIOUringRecvMsgMultishot(ic *iouring.IssueContext, req *iouring.Request
 			}
 			return iouring.Result{Err: linuxerr.ECANCELED}
 		}
+		// Match Linux v6.12 io_uring/net.c:997-1003: select a provided buffer
+		// before testing socket readiness so an exhausted group posts -ENOBUFS.
+		ar, err := ic.Ring.SelectBuffer(ic, req, maxIOUringRWCount)
+		if err != nil {
+			if postedAny {
+				ic.Ring.NotifyMultishot(ic, req)
+			}
+			return iouring.Result{Err: err}
+		}
 		if file.Readiness(eventMaskRead)&eventMaskRead == 0 {
+			ic.Ring.RecycleBuffer(req)
 			if postedAny {
 				ic.Ring.NotifyMultishot(ic, req)
 			}
@@ -1890,13 +1904,6 @@ func issueIOUringRecvMsgMultishot(ic *iouring.IssueContext, req *iouring.Request
 				return iouring.Result{Err: linuxerr.EAGAIN}
 			}
 			return iouring.Result{Err: linuxerr.ErrWouldBlock}
-		}
-		ar, err := ic.Ring.SelectBuffer(ic, req, maxIOUringRWCount)
-		if err != nil {
-			if postedAny {
-				ic.Ring.NotifyMultishot(ic, req)
-			}
-			return iouring.Result{Err: err}
 		}
 		bufLen := uint64(ar.Length())
 		if bufLen < metaLen {
@@ -2020,8 +2027,8 @@ func issueIOUringRecvMsgMultishot(ic *iouring.IssueContext, req *iouring.Request
 	if postedAny {
 		ic.Ring.NotifyMultishot(ic, req)
 	}
-	if file.Readiness(eventMaskRead)&eventMaskRead != 0 {
-		req.MarkRetryPending()
-	}
+	// Re-enter once after hitting maxNetMultishotBatch so an exhausted buffer
+	// group still posts its terminal -ENOBUFS even when the socket is drained.
+	req.MarkRetryPending()
 	return iouring.Result{Err: linuxerr.ErrWouldBlock}
 }
