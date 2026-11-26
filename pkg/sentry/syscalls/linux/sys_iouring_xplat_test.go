@@ -4287,3 +4287,132 @@ func TestIOUringLinkTimeoutCancelReturnByOpcode(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringEventFDRecursionAndMultishotLoopGuard(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-eventfd-guards")
+	h.run(t, func(task *kernel.Task) error {
+		// 1. DEFER_TASKRUN ring with registered eventfd: completing a NOP must
+		//    signal the eventfd once (not twice via recursive task-work notify).
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8,
+			linux.IORING_SETUP_NO_SQARRAY|linux.IORING_SETUP_SINGLE_ISSUER|linux.IORING_SETUP_DEFER_TASKRUN, 0,
+		)
+		if err != nil {
+			return err
+		}
+		efdVal, _, err := Eventfd2(task, 0, arch.SyscallArguments{{Value: 0}, {Value: 0}})
+		if err != nil {
+			return fmt.Errorf("eventfd2: %w", err)
+		}
+		efd := int32(efdVal)
+		efdArgAddr := h.scratch + 0x400
+		if err := putUserU32(task, efdArgAddr, uint32(efd)); err != nil {
+			return err
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_EVENTFD}, {Value: uintptr(efdArgAddr)}, {Value: 1},
+		}); err != nil {
+			return fmt.Errorf("REGISTER_EVENTFD: %w", err)
+		}
+
+		// Disable eventfd, arm READ(efd), run a NOP (no signal), re-enable, run 1 NOP.
+		cqFlagsAddr := ringsAddr + hostarch.Addr(params.CqOff.Flags)
+		if err := putUserU32(task, cqFlagsAddr, linux.IORING_CQ_EVENTFD_DISABLED); err != nil {
+			return err
+		}
+		valAddr := h.scratch + 0x420
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              efd,
+			AddrOrSpliceOff: uint64(valAddr),
+			Len:             8,
+			UserData:        7701,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("arm eventfd read = (%d, %v)", n, err)
+		}
+		if err := putUserU32(task, cqFlagsAddr, 0); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: 7702,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("submit NOP and wait eventfd read: %w", err)
+		}
+		var readBuf [8]byte
+		if _, err := task.CopyInBytes(valAddr, readBuf[:]); err != nil {
+			return err
+		}
+		if gotVal := hostarch.ByteOrder.Uint64(readBuf[:]); gotVal != 1 {
+			return fmt.Errorf("eventfd counter = %d, want 1", gotVal)
+		}
+
+		// 2. POLL_ADD_MULTISHOT on the ring's own registered eventfd must drop
+		//    multishot on self-wakeup (EPOLL_URING_WAKE) and post no extra CQEs.
+		ring2FD, params2, rings2Addr, sqes2Addr, err := setupRingForTask(
+			task, h.scratch+0x800, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		efd2Val, _, err := Eventfd2(task, 0, arch.SyscallArguments{{Value: 0}, {Value: 0}})
+		if err != nil {
+			return fmt.Errorf("eventfd2 #2: %w", err)
+		}
+		efd2 := int32(efd2Val)
+		if err := putUserU32(task, efdArgAddr, uint32(efd2)); err != nil {
+			return err
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ring2FD)}, {Value: linux.IORING_REGISTER_EVENTFD}, {Value: uintptr(efdArgAddr)}, {Value: 1},
+		}); err != nil {
+			return fmt.Errorf("REGISTER_EVENTFD #2: %w", err)
+		}
+		pollSQE := linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_POLL_ADD,
+			Fd:       efd2,
+			Len:      linux.IORING_POLL_ADD_MULTI,
+			UserData: 7711,
+		}
+		var rawPoll [64]byte
+		pollSQE.MarshalBytes(rawPoll[:])
+		hostarch.ByteOrder.PutUint32(rawPoll[28:32], linux.POLLIN)
+		if _, err := task.CopyOutBytes(sqes2Addr, rawPoll[:]); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 1, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: 7712,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, rings2Addr+hostarch.Addr(params2.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ring2FD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("evloop wait 2 CQEs: %w", err)
+		}
+		cqTail, err := getUserU32(task, rings2Addr+hostarch.Addr(params2.CqOff.Tail))
+		if err != nil {
+			return err
+		}
+		if cqTail != 2 {
+			return fmt.Errorf("evloop cq.tail = %d, want 2 (no recursive CQE storm)", cqTail)
+		}
+		return nil
+	})
+}

@@ -66,14 +66,23 @@ type Ring struct {
 	taskrunFlag  bool
 	deferTaskrun bool
 
+	// eventFDAtomic mirrors eventFD for lock-free recursion detection inside
+	// NotifyEvent without violating Lock Invariant I7. inEventFDSignal tracks
+	// active Ring -> eventFD Signal calls on this ring.
+	eventFDAtomic   atomic.Pointer[eventfd.EventFileDescription] `state:"nosave"`
+	inEventFDSignal atomicbitops.Int32                           `state:"nosave"`
+
 	// taskrunMu is a leaf lock serializing pendingTaskWork, notifyClosed,
-	// deferNotifyPending, and atomic IORING_SQ_TASKRUN flag updates so clear,
-	// set, and Release teardown of runTaskWorkNotify never race.
+	// deferNotifyPending, deferNotifyEventFD, and atomic IORING_SQ_TASKRUN
+	// flag updates so clear, set, and Release teardown of runTaskWorkNotify
+	// never race.
 	taskrunMu sync.Mutex `state:"nosave"`
 	// +checklocks:taskrunMu
 	pendingTaskWork int `state:"nosave"`
 	// +checklocks:taskrunMu
 	deferNotifyPending bool `state:"nosave"`
+	// +checklocks:taskrunMu
+	deferNotifyEventFD bool `state:"nosave"`
 	// +checklocks:taskrunMu
 	notifyClosed bool `state:"nosave"`
 
@@ -719,8 +728,20 @@ func (r *Ring) hasPendingTaskWork() bool {
 //
 // +checklocksexclude:r.taskrunMu
 func (r *Ring) scheduleTaskWorkNotify() {
+	r.scheduleTaskWorkNotifyMode(true)
+}
+
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) scheduleTaskWorkNotifyMode(signalEventFD bool) {
 	r.taskrunMu.Lock()
-	if r.notifyClosed || r.deferNotifyPending {
+	if r.notifyClosed {
+		r.taskrunMu.Unlock()
+		return
+	}
+	if signalEventFD {
+		r.deferNotifyEventFD = true
+	}
+	if r.deferNotifyPending {
 		r.taskrunMu.Unlock()
 		return
 	}
@@ -742,6 +763,8 @@ func (r *Ring) runTaskWorkNotify() {
 	}
 	r.taskrunMu.Lock()
 	r.deferNotifyPending = false
+	signalEventFD := r.deferNotifyEventFD
+	r.deferNotifyEventFD = false
 	closed := r.notifyClosed
 	pending := r.pendingTaskWork > 0
 	r.taskrunMu.Unlock()
@@ -749,7 +772,9 @@ func (r *Ring) runTaskWorkNotify() {
 		return
 	}
 	r.wakeCQWaiters()
-	r.signalEventFDForTaskWork(ctx)
+	if signalEventFD {
+		r.signalEventFDForTaskWork(ctx)
+	}
 }
 
 // isDisabled reports whether the ring is in the R_DISABLED state.

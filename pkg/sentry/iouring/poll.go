@@ -20,6 +20,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -273,6 +274,7 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 			f.DecRef(ic.Ctx)
 		}
 	} else {
+		req.waitEventFD, _ = req.file.Impl().(*eventfd.EventFileDescription)
 		if err := req.file.EventRegister(&req.waitEntry); err != nil {
 			return Result{Err: err}
 		}
@@ -308,7 +310,7 @@ func issuePollAddWake(ic *IssueContext, req *Request, pa *pollArgs) Result {
 	if revents == 0 && !targetClosed {
 		return parkPollRequest(ic.Ctx, req)
 	}
-	if !pa.multishot || targetClosed {
+	if !pa.multishot || req.pollOneshot.Load() != 0 || targetClosed {
 		return Result{Res: int32(revents.ToLinux())}
 	}
 

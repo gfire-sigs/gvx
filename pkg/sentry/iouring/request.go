@@ -21,6 +21,7 @@ import (
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -101,12 +102,14 @@ type Request struct {
 	twQueueKind   uint8 `state:"nosave"`
 	twSlot        int   `state:"nosave"`
 
-	waitEntry     waiter.Entry                  `state:"nosave"`
-	waitCB        pollCallback                  `state:"nosave"`
-	waitFile      *vfs.FileDescription          `state:"nosave"`
-	waitTG        *kernel.ThreadGroup           `state:"nosave"`
-	waitMask      waiter.EventMask              `state:"nosave"`
-	waitCleanup   func(ctx context.Context)     `state:"nosave"`
+	waitEntry     waiter.Entry                   `state:"nosave"`
+	waitCB        pollCallback                   `state:"nosave"`
+	waitFile      *vfs.FileDescription           `state:"nosave"`
+	waitEventFD   *eventfd.EventFileDescription  `state:"nosave"`
+	waitTG        *kernel.ThreadGroup            `state:"nosave"`
+	waitMask      waiter.EventMask               `state:"nosave"`
+	waitCleanup   func(ctx context.Context)      `state:"nosave"`
+	pollOneshot   atomicbitops.Uint32            `state:"nosave"`
 	workerCtx     atomic.Pointer[workerContext] `state:"nosave"`
 	pbuf          selectedPbuf                  `state:"nosave"`
 	extraFiles    []*vfs.FileDescription `state:"nosave"`

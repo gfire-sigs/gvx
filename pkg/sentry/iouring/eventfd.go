@@ -70,6 +70,7 @@ func (r *Ring) registerEventFD(t *kernel.Task, arg hostarch.Addr, nrArgs uint32,
 	r.mu.Unlock()
 	r.eventFDFile = file
 	r.eventFD = efd
+	r.eventFDAtomic.Store(efd)
 	r.eventFDAsync = async
 	r.tableMu.Unlock()
 	r.submitMu.Unlock()
@@ -87,6 +88,7 @@ func (r *Ring) unregisterEventFD(t *kernel.Task, arg hostarch.Addr, nrArgs uint3
 	old := r.eventFDFile
 	r.eventFDFile = nil
 	r.eventFD = nil
+	r.eventFDAtomic.Store(nil)
 	r.eventFDAsync = false
 	r.tableMu.Unlock()
 	r.submitMu.Unlock()
@@ -106,6 +108,7 @@ func (r *Ring) clearEventFD(ctx context.Context) {
 	old := r.eventFDFile
 	r.eventFDFile = nil
 	r.eventFD = nil
+	r.eventFDAtomic.Store(nil)
 	r.eventFDAsync = false
 	r.tableMu.Unlock()
 
@@ -157,7 +160,9 @@ func (r *Ring) flushEventFDSignal(ctx context.Context, async bool) {
 		file.DecRef(ctx)
 	}()
 
+	r.inEventFDSignal.Add(1)
 	_ = efd.Signal(1)
+	r.inEventFDSignal.Add(-1)
 }
 
 // signalEventFDForTaskWork signals the registered eventfd when DEFER_TASKRUN
@@ -186,6 +191,8 @@ func (r *Ring) signalEventFDForTaskWork(ctx context.Context) bool {
 		file.DecRef(ctx)
 	}()
 
+	r.inEventFDSignal.Add(1)
 	_ = efd.Signal(1)
+	r.inEventFDSignal.Add(-1)
 	return true
 }

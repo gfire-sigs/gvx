@@ -17,6 +17,7 @@ package iouring
 import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -31,6 +32,13 @@ type pollCallback struct {
 // NotifyEvent implements waiter.EventListener.NotifyEvent.
 func (cb *pollCallback) NotifyEvent(_ waiter.EventMask) {
 	req := cb.req
+	// Match Linux v6.12 io_uring/poll.c:450-451 (EPOLL_URING_WAKE): disable
+	// multishot when a poll request wakes from this ring's own eventfd signal
+	// to break circular CQ-posting loops.
+	if req.ring != nil && req.ring.inEventFDSignal.Load() != 0 &&
+		req.waitEventFD != nil && req.waitEventFD == req.ring.eventFDAtomic.Load() {
+		req.pollOneshot.Store(1)
+	}
 	req.woken.Store(1)
 	if !req.tryEnqueueFromArmed() {
 		return
@@ -71,6 +79,7 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 	req.woken.Store(0)
 	req.waitCB.req = req
 	req.waitFile = file
+	req.waitEventFD, _ = file.Impl().(*eventfd.EventFileDescription)
 	req.waitMask = mask
 	req.waitEntry.Init(&req.waitCB, mask)
 	if err := file.EventRegister(&req.waitEntry); err != nil {

@@ -414,7 +414,11 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 			}
 			return
 		}
-		r.scheduleTaskWorkNotify()
+		// Suppress a recursive eventfd signal when this enqueue was triggered
+		// synchronously by this ring signaling its own registered eventfd
+		// (Linux eventfd_signal_allowed inside eventfd_signal_mask).
+		signalEventFD := !(r.inEventFDSignal.Load() != 0 && req.waitEventFD != nil && req.waitEventFD == r.eventFDAtomic.Load())
+		r.scheduleTaskWorkNotifyMode(signalEventFD)
 		return
 	}
 
