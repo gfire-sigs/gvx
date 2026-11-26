@@ -26,4 +26,5 @@ sq-poll-dup Section 7 sandbox limit: Limits.MaxSQPollRings=4 rejects the 5th con
 
 # Non-io_uring guest network stack scope
 connect-rep Non-io_uring netstack scope: pkg/tcpip TCP reconnect after ECONNREFUSED returns ECONNABORTED
+poll Non-io_uring unix transport scope: pkg/sentry/socket/unix/transport/unix.go clamps SO_SNDBUF=1 to 4096 with payload-only accounting so 2-byte send leaves POLLOUT ready
 send-zerocopy Non-io_uring NetModeNone scope: pkg/netbackend NewLoopbackStack omits the IPv6 ::1 route (EADDRNOTAVAIL)
