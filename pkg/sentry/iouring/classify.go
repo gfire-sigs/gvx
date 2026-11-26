@@ -85,7 +85,7 @@ func fileTypeAndFS(ctx context.Context, file *vfs.FileDescription) (mode uint16,
 func classifyTarget(mode uint16, fsName string, desc OpDesc, asyncFlag bool) execSite {
 	switch desc.Class {
 	case ClassInline:
-		if asyncFlag {
+		if asyncFlag && !desc.NeedsTask {
 			return siteWorker
 		}
 		return siteInline

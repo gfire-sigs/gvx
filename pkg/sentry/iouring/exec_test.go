@@ -233,6 +233,11 @@ func TestClassifySelectsWorkerOutsideMemoryFilesystems(t *testing.T) {
 		Name:  "NOP",
 		Class: ClassInline,
 	}
+	taskInlineDesc := OpDesc{
+		Name:      "PIPE",
+		Class:     ClassInline,
+		NeedsTask: true,
+	}
 
 	cases := []struct {
 		name  string
@@ -261,6 +266,7 @@ func TestClassifySelectsWorkerOutsideMemoryFilesystems(t *testing.T) {
 		{"fsync hostfs worker", linux.S_IFREG, "hostfs", fsyncDesc, false, siteWorker},
 		{"nop inline", 0, "", nopDesc, false, siteInline},
 		{"nop with ASYNC worker", 0, "", nopDesc, true, siteWorker},
+		{"task inline with ASYNC stays inline", 0, "", taskInlineDesc, true, siteInline},
 	}
 
 	for _, tc := range cases {
@@ -1021,4 +1027,85 @@ func TestTaskExitRacesNotifyEventAndRingRelease(t *testing.T) {
 			t.Fatalf("round %d: ringCount = %d, want 0", round, got)
 		}
 	}
+}
+
+func TestRearmPollTargetSwitchesWaitFile(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-switch-waitfile")
+	params := linux.IOUringParams{
+		Flags: linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN,
+	}
+	ringFD, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer ringFD.DecRef(ctx)
+	ring, _ := FromFile(ringFD)
+
+	efdA, err := eventfd.New(ctx, k.VFS(), 0, false, linux.EFD_NONBLOCK)
+	if err != nil {
+		t.Fatalf("eventfd A: %v", err)
+	}
+	defer efdA.DecRef(ctx)
+	efdB, err := eventfd.New(ctx, k.VFS(), 0, false, linux.EFD_NONBLOCK)
+	if err != nil {
+		t.Fatalf("eventfd B: %v", err)
+	}
+	defer efdB.DecRef(ctx)
+
+	fakeTask := new(kernel.Task)
+	tc := ring.registry.acquireTaskCtx(fakeTask)
+	if err := ring.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight: %v", err)
+	}
+	efdA.IncRef()
+	req := &Request{
+		SQE:          linux.IOUringSqe{UserData: 960},
+		ring:         ring,
+		file:         efdA,
+		ownerTaskCtx: tc,
+		desc:         OpDesc{Name: "TEST_SWITCH", Class: ClassPoll},
+	}
+	req.state.Store(reqPrepared)
+	if !req.tryEnterIssuingFromPrepared() {
+		t.Fatal("tryEnterIssuingFromPrepared failed")
+	}
+	if !ring.registerInflight(req) {
+		t.Fatal("registerInflight failed")
+	}
+
+	// Arm on efdA, wake via efdA, then switch wait target to efdB.
+	req.armPollTarget(ctx, efdA, waiter.ReadableEvents)
+	if got := req.state.Load(); got != reqArmed {
+		t.Fatalf("state after armPollTarget(A) = %d, want reqArmed", got)
+	}
+	if err := efdA.Impl().(*eventfd.EventFileDescription).Signal(1); err != nil {
+		t.Fatalf("efdA.Signal: %v", err)
+	}
+	tc.mu.Lock()
+	tc.deferred = nil
+	tc.mu.Unlock()
+	if !req.tryEnterIssuingFromQueued() {
+		t.Fatal("tryEnterIssuingFromQueued after efdA wake failed")
+	}
+
+	req.rearmPollTarget(ctx, efdB, waiter.ReadableEvents)
+	if got := req.state.Load(); got != reqArmed {
+		t.Fatalf("state after switch to efdB = %d, want reqArmed", got)
+	}
+	// Signaling efdA again must not wake req after switching to efdB.
+	if err := efdA.Impl().(*eventfd.EventFileDescription).Signal(1); err != nil {
+		t.Fatalf("second efdA.Signal: %v", err)
+	}
+	if got := req.state.Load(); got != reqArmed {
+		t.Fatalf("state after detached efdA signal = %d, want reqArmed", got)
+	}
+	// Signaling efdB must wake req into reqQueued.
+	if err := efdB.Impl().(*eventfd.EventFileDescription).Signal(1); err != nil {
+		t.Fatalf("efdB.Signal: %v", err)
+	}
+	if got := req.state.Load(); got != reqQueued {
+		t.Fatalf("state after efdB signal = %d, want reqQueued", got)
+	}
+	req.cancel(ctx)
+	ring.inflightWG.Wait()
 }

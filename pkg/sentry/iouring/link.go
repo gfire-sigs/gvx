@@ -20,6 +20,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 func init() {
@@ -527,6 +528,10 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 		}
 
 		// Non-blocking inline probe for pollable files when IOSQE_ASYNC is off.
+		var (
+			pollFile *vfs.FileDescription
+			pollMask waiter.EventMask
+		)
 		if site == sitePoll && !asyncFlag {
 			if needMM && !cur.idCaptured && t != nil {
 				cur.id.mm = t.MemoryManager()
@@ -549,6 +554,8 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 				cur = next
 				continue
 			}
+			pollFile = res.PollFile
+			pollMask = res.PollMask
 		}
 
 		// Async path (sitePoll armed, siteWorker, or siteWait timeout): capture
@@ -607,7 +614,15 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 				}
 			}
 		case sitePoll:
-			cur.armPoll(ctx)
+			if asyncFlag && cur.desc.PollMask == 0 && pollMask == 0 {
+				if cur.ownerTaskCtx == nil {
+					cur.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
+				} else if cur.tryEnqueueFromIssuing() {
+					cur.ownerTaskCtx.enqueue(cur, true)
+				}
+			} else {
+				cur.armPollTarget(ctx, pollFile, pollMask)
+			}
 		default:
 			cur.dispatchWorker(ctx)
 		}
@@ -868,6 +883,10 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		return
 	}
 
+	var (
+		pollFile *vfs.FileDescription
+		pollMask waiter.EventMask
+	)
 	if site == sitePoll && !asyncFlag {
 		ic := &IssueContext{
 			Ctx:       wctx,
@@ -880,6 +899,8 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			req.finishFromIssuingCollect(ctx, res, true, q)
 			return
 		}
+		pollFile = res.PollFile
+		pollMask = res.PollMask
 	}
 
 	if req.linkTimeout != nil {
@@ -906,7 +927,15 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			}
 		}
 	case sitePoll:
-		req.armPoll(wctx)
+		if asyncFlag && req.desc.PollMask == 0 && pollMask == 0 {
+			if req.ownerTaskCtx == nil {
+				req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EAGAIN}, true, q)
+			} else if req.tryEnqueueFromIssuing() {
+				req.ownerTaskCtx.enqueue(req, false)
+			}
+		} else {
+			req.armPollTarget(wctx, pollFile, pollMask)
+		}
 	default:
 		req.dispatchWorker(ctx)
 	}

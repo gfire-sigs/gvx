@@ -681,7 +681,7 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 59 | `EPOLL_WAIT` | Implement | Poll | No | M6 |
 | 60 | `READV_FIXED` | Implement | Worker or poll | No | M7b |
 | 61 | `WRITEV_FIXED` | Implement | Worker or poll | No | M7b |
-| 62 | `PIPE` | Implement (direct) | Inline | No | M10b |
+| 62 | `PIPE` | Implement (direct) | Inline | Yes | M10b |
 | 63 and above | `NOP128`, `URING_CMD128`, later opcodes | Refuse (`EINVAL`) | None | None | None |
 
 `IORING_REGISTER_PROBE` reports `last_op = 62` and sets `IO_URING_OP_SUPPORTED` exactly for opcodes present in the op registry. Each milestone registers its opcodes from `init`, so the probe result tracks the merged set.
@@ -1174,7 +1174,7 @@ M10a adds path and xattr opcodes, all on workers, and advertises `LINKED_FILE`.
 M10b adds descriptor-based file opcodes and `PIPE`.
 
 - **Behavior**: opcodes 8, 17, 24, 25, 30, 33, 55, 62.
-- **Files**: create `iouring_ops_file_xplat.go`, `iouringprobe/file.go`, and `e2e/iouring_file_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `iouring_ops_file_xplat.go`, `iouringprobe/file.go`, and `e2e/iouring_fileops_e2e_test.go`. Upstream cost: 0.
 - **Estimate**: 600 lines.
 
 | Test | Proves |

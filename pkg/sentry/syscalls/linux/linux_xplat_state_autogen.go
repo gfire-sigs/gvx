@@ -157,6 +157,223 @@ func (f *fixedFDInstallArgs) StateLoad(ctx context.Context, stateSourceObject st
 	stateSourceObject.LoadBool(0, &f.NoCloexec)
 }
 
+func (s *syncFileRangeArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.syncFileRangeArgs"
+}
+
+func (s *syncFileRangeArgs) StateFields() []string {
+	return []string{
+		"Offset",
+		"NBytes",
+		"Flags",
+	}
+}
+
+func (s *syncFileRangeArgs) beforeSave() {}
+
+// +checklocksignore
+func (s *syncFileRangeArgs) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveInt64(0, &s.Offset)
+	stateSinkObject.SaveInt64(1, &s.NBytes)
+	stateSinkObject.SaveUint32(2, &s.Flags)
+}
+
+func (s *syncFileRangeArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *syncFileRangeArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt64(0, &s.Offset)
+	stateSourceObject.LoadInt64(1, &s.NBytes)
+	stateSourceObject.LoadUint32(2, &s.Flags)
+}
+
+func (f *fallocateArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.fallocateArgs"
+}
+
+func (f *fallocateArgs) StateFields() []string {
+	return []string{
+		"Mode",
+		"Offset",
+		"Length",
+	}
+}
+
+func (f *fallocateArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *fallocateArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveUint64(0, &f.Mode)
+	stateSinkObject.SaveInt64(1, &f.Offset)
+	stateSinkObject.SaveInt64(2, &f.Length)
+}
+
+func (f *fallocateArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fallocateArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &f.Mode)
+	stateSourceObject.LoadInt64(1, &f.Offset)
+	stateSourceObject.LoadInt64(2, &f.Length)
+}
+
+func (f *ftruncateArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.ftruncateArgs"
+}
+
+func (f *ftruncateArgs) StateFields() []string {
+	return []string{
+		"Length",
+	}
+}
+
+func (f *ftruncateArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *ftruncateArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveInt64(0, &f.Length)
+}
+
+func (f *ftruncateArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *ftruncateArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt64(0, &f.Length)
+}
+
+func (f *fadviseArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.fadviseArgs"
+}
+
+func (f *fadviseArgs) StateFields() []string {
+	return []string{
+		"Offset",
+		"Length",
+		"Advice",
+	}
+}
+
+func (f *fadviseArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *fadviseArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveInt64(0, &f.Offset)
+	stateSinkObject.SaveInt64(1, &f.Length)
+	stateSinkObject.SaveInt32(2, &f.Advice)
+}
+
+func (f *fadviseArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fadviseArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt64(0, &f.Offset)
+	stateSourceObject.LoadInt64(1, &f.Length)
+	stateSourceObject.LoadInt32(2, &f.Advice)
+}
+
+func (m *madviseArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.madviseArgs"
+}
+
+func (m *madviseArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"Length",
+		"Advice",
+	}
+}
+
+func (m *madviseArgs) beforeSave() {}
+
+// +checklocksignore
+func (m *madviseArgs) StateSave(stateSinkObject state.Sink) {
+	m.beforeSave()
+	stateSinkObject.Save(0, &m.Addr)
+	stateSinkObject.SaveUint64(1, &m.Length)
+	stateSinkObject.SaveInt32(2, &m.Advice)
+}
+
+func (m *madviseArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (m *madviseArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &m.Addr)
+	stateSourceObject.LoadUint64(1, &m.Length)
+	stateSourceObject.LoadInt32(2, &m.Advice)
+}
+
+func (a *spliceArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.spliceArgs"
+}
+
+func (a *spliceArgs) StateFields() []string {
+	return []string{
+		"InFD",
+		"OffIn",
+		"OffOut",
+		"Count",
+		"Flags",
+		"inFile",
+	}
+}
+
+func (a *spliceArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *spliceArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.SaveInt32(0, &a.InFD)
+	stateSinkObject.SaveInt64(1, &a.OffIn)
+	stateSinkObject.SaveInt64(2, &a.OffOut)
+	stateSinkObject.SaveInt64(3, &a.Count)
+	stateSinkObject.SaveUint32(4, &a.Flags)
+	stateSinkObject.Save(5, &a.inFile)
+}
+
+func (a *spliceArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *spliceArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &a.InFD)
+	stateSourceObject.LoadInt64(1, &a.OffIn)
+	stateSourceObject.LoadInt64(2, &a.OffOut)
+	stateSourceObject.LoadInt64(3, &a.Count)
+	stateSourceObject.LoadUint32(4, &a.Flags)
+	stateSourceObject.Load(5, &a.inFile)
+}
+
+func (p *pipeArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.pipeArgs"
+}
+
+func (p *pipeArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"Flags",
+	}
+}
+
+func (p *pipeArgs) beforeSave() {}
+
+// +checklocksignore
+func (p *pipeArgs) StateSave(stateSinkObject state.Sink) {
+	p.beforeSave()
+	stateSinkObject.Save(0, &p.Addr)
+	stateSinkObject.SaveInt32(1, &p.Flags)
+}
+
+func (p *pipeArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (p *pipeArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &p.Addr)
+	stateSourceObject.LoadInt32(1, &p.Flags)
+}
+
 func (r *rwArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.rwArgs"
 }
@@ -219,6 +436,13 @@ func init() {
 	state.RegisterNoHooks((*closeArgs)(nil))
 	state.RegisterNoHooks((*filesUpdateArgs)(nil))
 	state.RegisterNoHooks((*fixedFDInstallArgs)(nil))
+	state.RegisterNoHooks((*syncFileRangeArgs)(nil))
+	state.RegisterNoHooks((*fallocateArgs)(nil))
+	state.RegisterNoHooks((*ftruncateArgs)(nil))
+	state.RegisterNoHooks((*fadviseArgs)(nil))
+	state.RegisterNoHooks((*madviseArgs)(nil))
+	state.RegisterNoHooks((*spliceArgs)(nil))
+	state.RegisterNoHooks((*pipeArgs)(nil))
 	state.RegisterNoHooks((*rwArgs)(nil))
 	state.RegisterNoHooks((*fsyncArgs)(nil))
 }

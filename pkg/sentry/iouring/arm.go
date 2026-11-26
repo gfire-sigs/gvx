@@ -17,6 +17,7 @@ package iouring
 import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -37,15 +38,25 @@ func (cb *pollCallback) NotifyEvent(_ waiter.EventMask) {
 	req.ownerTaskCtx.enqueue(req, false)
 }
 
-// armPoll registers req.waitEntry on req.file's waiter queue once and
-// transitions req from reqIssuing to reqArmed (or reqEnqueueing if readiness
-// is already present). req.waitEntry remains continuously registered across
-// subsequent task-work retries until Request.finalize detaches it.
+// armPoll registers req.waitEntry on req.file with req.desc.PollMask.
 //
 // Precondition: caller owns req in reqIssuing state and holds no engine locks.
 func (req *Request) armPoll(ctx context.Context) {
-	file := req.file
-	mask := req.desc.PollMask
+	req.armPollTarget(ctx, nil, 0)
+}
+
+// armPollTarget registers req.waitEntry on file with mask once and transitions
+// req from reqIssuing to reqArmed (or reqEnqueueing if readiness is already
+// present). Nil file or zero mask falls back to req.file and req.desc.PollMask.
+//
+// Precondition: caller owns req in reqIssuing state and holds no engine locks.
+func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription, mask waiter.EventMask) {
+	if file == nil {
+		file = req.file
+	}
+	if mask == 0 {
+		mask = req.desc.PollMask
+	}
 	tc := req.ownerTaskCtx
 	if file == nil || mask == 0 || tc == nil {
 		req.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
@@ -58,8 +69,12 @@ func (req *Request) armPoll(ctx context.Context) {
 
 	req.woken.Store(0)
 	req.waitCB.req = req
+	req.waitFile = file
+	req.waitMask = mask
 	req.waitEntry.Init(&req.waitCB, mask)
 	if err := file.EventRegister(&req.waitEntry); err != nil {
+		req.waitFile = nil
+		req.waitMask = 0
 		req.finishFromIssuing(ctx, Result{Err: err}, true)
 		return
 	}
@@ -122,8 +137,21 @@ func (req *Request) armPoll(ctx context.Context) {
 //
 // Precondition: caller owns req in reqIssuing state and holds no engine locks.
 func (req *Request) rearmPoll(ctx context.Context) {
+	req.rearmPollTarget(ctx, nil, 0)
+}
+
+func (req *Request) rearmPollTarget(ctx context.Context, file *vfs.FileDescription, mask waiter.EventMask) {
+	if file == nil {
+		file = req.file
+	}
+	if mask == 0 {
+		mask = req.desc.PollMask
+	}
+	if req.waitRegistered.Load() != 0 && (req.waitFile != file || req.waitMask != mask) {
+		req.unregisterWaiterOnce()
+	}
 	if req.waitRegistered.Load() == 0 {
-		req.armPoll(ctx)
+		req.armPollTarget(ctx, file, mask)
 		return
 	}
 	tc := req.ownerTaskCtx
@@ -156,8 +184,14 @@ func (req *Request) unregisterWaiterOnce() {
 	if req.waitRegistered.Swap(0) != 1 {
 		return
 	}
-	if req.file != nil {
-		req.file.EventUnregister(&req.waitEntry)
+	wf := req.waitFile
+	if wf == nil {
+		wf = req.file
+	}
+	req.waitFile = nil
+	req.waitMask = 0
+	if wf != nil {
+		wf.EventUnregister(&req.waitEntry)
 		return
 	}
 	if pa, ok := req.args.(*pollArgs); ok && pa.targetRing != nil {

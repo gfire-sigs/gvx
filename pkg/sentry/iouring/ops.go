@@ -23,6 +23,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -85,6 +86,10 @@ type Result struct {
 	Err     error
 	More    bool
 	ShortIO bool
+	// PollFile and PollMask optionally override the wait target when Err is
+	// linuxerr.ErrWouldBlock. Zero values default to req.File() and desc.PollMask.
+	PollFile *vfs.FileDescription
+	PollMask waiter.EventMask
 }
 
 // OpArgs owns submit-time copied arguments attached to a Request.

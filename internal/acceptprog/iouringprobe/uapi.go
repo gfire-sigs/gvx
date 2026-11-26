@@ -97,20 +97,28 @@ const (
 	ioRingOpReadv         = 1
 	ioRingOpWritev        = 2
 	ioRingOpFsync         = 3
+	ioRingOpSyncFileRange = 8
 	ioRingOpTimeout       = 11
 	ioRingOpTimeoutRemove = 12
 	ioRingOpAsyncCancel   = 14
 	ioRingOpLinkTimeout   = 15
+	ioRingOpFallocate     = 17
 	ioRingOpRead          = 22
 	ioRingOpWrite         = 23
+	ioRingOpFadvise       = 24
+	ioRingOpMadvise       = 25
+	ioRingOpSplice        = 30
+	ioRingOpTee           = 33
+	ioRingOpFtruncate     = 55
 	ioRingOpPipe          = 62
 	ioRingOpLast          = 63
 )
 
 // Opcode-specific flags.
 const (
-	ioRingFsyncDatasync = 1 << 0
-	rwfNowait           = 0x00000008
+	ioRingFsyncDatasync  = 1 << 0
+	rwfNowait            = 0x00000008
+	spliceFFdInFixed     = 1 << 31
 
 	ioRingTimeoutAbs          = 1 << 0
 	ioRingTimeoutUpdate       = 1 << 1

@@ -41,8 +41,6 @@ const (
 	ioRingPollUpdateUserData = 1 << 2
 	ioRingPollAddLevel       = 1 << 3
 
-	ioRingCQEFMore = 1 << 1
-
 	pollIn    = 0x0001
 	pollOut   = 0x0004
 	pollErr   = 0x0008

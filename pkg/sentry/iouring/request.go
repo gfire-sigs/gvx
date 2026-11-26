@@ -23,6 +23,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
@@ -89,6 +90,8 @@ type Request struct {
 
 	waitEntry waiter.Entry                  `state:"nosave"`
 	waitCB    pollCallback                  `state:"nosave"`
+	waitFile  *vfs.FileDescription          `state:"nosave"`
+	waitMask  waiter.EventMask              `state:"nosave"`
 	workerCtx atomic.Pointer[workerContext] `state:"nosave"`
 }
 
@@ -141,6 +144,26 @@ func (req *Request) DataIO() usermem.IO {
 		return req.id.mm
 	}
 	return nil
+}
+
+// ActiveMM returns the submitter's captured MemoryManager while it remains
+// attached to the submitting task. It returns linuxerr.ECANCELED after exit or
+// execve replaces that address space.
+func (req *Request) ActiveMM() (*mm.MemoryManager, error) {
+	m := req.id.mm
+	if m == nil {
+		return nil, linuxerr.ECANCELED
+	}
+	if req.ownerTaskCtx != nil && req.ownerTaskCtx.task != nil {
+		var cur *mm.MemoryManager
+		req.ownerTaskCtx.task.WithMuLocked(func(t *kernel.Task) {
+			cur = t.MemoryManager()
+		})
+		if cur != m {
+			return nil, linuxerr.ECANCELED
+		}
+	}
+	return m, nil
 }
 
 // SetArgs attaches submit-time arguments to req.

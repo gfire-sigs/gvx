@@ -424,8 +424,8 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 	if req.state.Load() != reqIssuing {
 		return
 	}
-	if linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) && req.desc.PollMask != 0 {
-		req.rearmPoll(t)
+	if linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) && (res.PollMask != 0 || req.desc.PollMask != 0) {
+		req.rearmPollTarget(t, res.PollFile, res.PollMask)
 		return
 	}
 	req.finishFromIssuing(t, res, true)
