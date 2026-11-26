@@ -402,3 +402,74 @@ func TestSQPollDataAccessWithoutMMReturnsEFAULT(t *testing.T) {
 		}
 	})
 }
+
+// TestSQPollBacklogParkedCounterLifecycle verifies N-1: normal idle pollers
+// keep sqPollBacklogParked at 0 so releaseInflight skips scanning reg.ringSet,
+// while an EBUSY-backlog-parked poller increments sqPollBacklogParked to 1,
+// wakes automatically on releaseInflight, and decrements the count back to 0.
+func TestSQPollBacklogParkedCounterLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "sqpoll-backlog-counter")
+		if err := SetLimits(k, Limits{MaxInflight: 1}); err != nil {
+			t.Fatalf("SetLimits: %v", err)
+		}
+		reg := registryFor(k)
+
+		params := linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 5,
+		}
+		fd, err := New(ctx, 4, &params)
+		if err != nil {
+			t.Fatalf("New(SQPOLL): %v", err)
+		}
+		defer fd.DecRef(ctx)
+
+		view := mapGuestRingView(t, ctx, fd, params)
+
+		// Let the poller transition cleanly into normal Idle (no EBUSY backlog).
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+		if got := reg.sqPollBacklogParked.Load(); got != 0 {
+			t.Fatalf("sqPollBacklogParked during normal idle = %d, want 0", got)
+		}
+
+		// Reserve the single sandbox inflight slot so a queued NOP hits EBUSY.
+		if err := reg.tryReserveInflight(); err != nil {
+			t.Fatalf("tryReserveInflight: %v", err)
+		}
+		view.writeSQE(0, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: 501,
+		})
+		view.storeWord(params.SqOff.Tail, 1)
+		ring, _ := FromFile(fd)
+		if _, err := ring.EnterSQPoll(nil, 1, linux.IORING_ENTER_SQ_WAKEUP); err != nil {
+			t.Fatalf("EnterSQPoll(SQ_WAKEUP): %v", err)
+		}
+		synctest.Wait()
+
+		if got := reg.sqPollBacklogParked.Load(); got != 1 {
+			t.Fatalf("sqPollBacklogParked while backlog-parked = %d, want 1", got)
+		}
+		if gotHead := view.loadWord(params.SqOff.Head); gotHead != 0 {
+			t.Fatalf("sq.head while inflight saturated = %d, want 0", gotHead)
+		}
+
+		// Releasing the inflight slot must observe sqPollBacklogParked > 0,
+		// wake the poller, drain the NOP, and restore the counter to 0.
+		reg.releaseInflight(1)
+		synctest.Wait()
+
+		if gotTail := view.loadWord(params.CqOff.Tail); gotTail != 1 {
+			t.Fatalf("cq.tail after releaseInflight = %d, want 1", gotTail)
+		}
+		cqe := view.readCQE(0)
+		if cqe.UserData != 501 || cqe.Res != 0 {
+			t.Fatalf("cqe = %+v, want UserData=501 Res=0", cqe)
+		}
+		if got := reg.sqPollBacklogParked.Load(); got != 0 {
+			t.Fatalf("sqPollBacklogParked after wake = %d, want 0", got)
+		}
+	})
+}

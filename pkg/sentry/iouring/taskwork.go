@@ -553,11 +553,14 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 		return
 	}
 
-	// Detect owner exit, execve address-space replacement, or descriptor table
-	// mismatch before touching any user memory or descriptor table.
+	// Detect owner exit, execve address-space replacement, or cross-process
+	// execution before touching user memory or descriptor state. Same-process
+	// unshare(CLONE_FILES) or close_range(CLOSE_RANGE_UNSHARE) keeps pending
+	// requests alive because descriptor lookups use the captured req.id.fdTable
+	// (N-3b), while tasks from another process are still rejected (MJ-1).
 	if t == nil ||
 		(req.id.hasMM && t.MemoryManager() != req.id.mm) ||
-		(req.id.hasFD && t.FDTable() != req.id.fdTable) {
+		(req.id.tg != nil && t.ThreadGroup() != req.id.tg) {
 		req.finishFromIssuing(t, Result{Err: linuxerr.ECANCELED}, true)
 		return
 	}

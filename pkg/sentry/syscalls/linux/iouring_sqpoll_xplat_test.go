@@ -17,10 +17,12 @@ package linux
 import (
 	"bytes"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -28,7 +30,9 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
@@ -1023,6 +1027,422 @@ func TestIOUringSQPollWaitSQReturnsToSubmitOnSignal(t *testing.T) {
 		})
 		if err != nil || n != 2 {
 			return fmt.Errorf("enter(to_submit=2, SQ_WAIT) with pending SIGURG = (%d, %v), want (2, nil)", n, err)
+		}
+		return nil
+	})
+}
+
+// blockingReleaseFile pauses its owner task inside FDTable.DecRef during
+// runExitMain (after TaskExitInitiated is published and before
+// runTaskExitHooks runs), allowing deterministic observation of an exiting
+// SQPOLL creator thread group.
+type blockingReleaseFile struct {
+	vfsfd vfs.FileDescription
+	vfs.FileDescriptionDefaultImpl
+	vfs.DentryMetadataFileDescriptionImpl
+	vfs.NoLockFD
+
+	once      sync.Once
+	inRelease chan struct{}
+	allowDone chan struct{}
+}
+
+func (f *blockingReleaseFile) Release(context.Context) {
+	f.once.Do(func() { close(f.inRelease) })
+	<-f.allowDone
+}
+
+// TestIOUringSQPollExitingCreatorForeignPeerCannotAdoptSplice verifies N-2 /
+// MJ-1 through the real adoption path: while the creator thread group is
+// exiting (TaskExitInitiated, before onSQPollTaskExit stops SQPOLL), SQPOLL
+// parks a task-bound SPLICE in pendingTaskBound; a foreign peer sharing the
+// ring then enters the ring. Before MJ-1 (d73ef81a), adoptOwnerTask adopted
+// the peer and spliced the peer's secret descriptor into the creator's pipe.
+// With MJ-1, the request completes with -ECANCELED and the peer's descriptor
+// remains untouched.
+func TestIOUringSQPollExitingCreatorForeignPeerCannotAdoptSplice(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-exiting-creator-adopt")
+	sctx := h.k.SupervisorContext()
+
+	const targetInFD = int32(20)
+	creator := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+
+	inRelease := make(chan struct{})
+	allowDone := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockCreator := func() {
+		releaseOnce.Do(func() { close(allowDone) })
+	}
+	defer unblockCreator()
+
+	var (
+		ringFile    *vfs.FileDescription
+		params      linux.IOUringParams
+		outRFile    *vfs.FileDescription
+		creatorMM   *mm.MemoryManager
+		peerSecretR *vfs.FileDescription
+		peerSecretW *vfs.FileDescription
+	)
+
+	creator.run(t, func(task *kernel.Task) error {
+		ringFD, p, _, _, err := setupSQPollRingForTask(task, creator.scratch, 4, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 500,
+		})
+		if err != nil {
+			return err
+		}
+		params = p
+		ringFile = task.GetFile(ringFD)
+		if ringFile == nil {
+			return fmt.Errorf("GetFile(ringFD) nil")
+		}
+
+		// Register creator's output pipe as fixed file slot 0 so SPLICE with
+		// IOSQE_FIXED_FILE resolves fd_out from the ring table while fd_in
+		// remains a non-fixed descriptor.
+		outR, outW, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), linux.O_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		outRFile = outR
+		defer outW.DecRef(task)
+		outWFD, err := task.NewFDFrom(0, outW, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		var fdBuf [4]byte
+		hostarch.ByteOrder.PutUint32(fdBuf[:], uint32(outWFD))
+		fdArrAddr := creator.scratch + 512
+		if _, err := task.CopyOutBytes(fdArrAddr, fdBuf[:]); err != nil {
+			return err
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)},
+			{Value: linux.IORING_REGISTER_FILES},
+			{Value: uintptr(fdArrAddr)},
+			{Value: 1},
+		}); err != nil {
+			return fmt.Errorf("IORING_REGISTER_FILES: %w", err)
+		}
+
+		// Pin creator's MM so borrowBatch still succeeds while creator is
+		// paused in runExitMain after dropping its own MM reference.
+		m := task.MemoryManager()
+		if m == nil || !m.IncUsers() {
+			return fmt.Errorf("creator MemoryManager.IncUsers failed")
+		}
+		creatorMM = m
+
+		// Install a blockingReleaseFile owned solely by creator's FDTable so
+		// creator pauses in TaskExitInitiated before onSQPollTaskExit runs.
+		vd := h.k.VFS().NewAnonVirtualDentry("[sqpoll-exit-barrier]")
+		defer vd.DecRef(task)
+		blocker := &blockingReleaseFile{
+			inRelease: inRelease,
+			allowDone: allowDone,
+		}
+		if err := blocker.vfsfd.Init(blocker, uint32(linux.O_RDONLY), auth.CredentialsFromContext(task), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
+			UseDentryMetadata: true,
+		}); err != nil {
+			return fmt.Errorf("blockingReleaseFile.Init: %w", err)
+		}
+		defer blocker.vfsfd.DecRef(task)
+		if _, err := task.NewFDFrom(0, &blocker.vfsfd, kernel.FDFlags{}); err != nil {
+			return fmt.Errorf("NewFDFrom(blocker): %w", err)
+		}
+		return nil
+	})
+	defer func() {
+		unblockCreator()
+		if ringFile != nil {
+			ringFile.DecRef(sctx)
+		}
+		if outRFile != nil {
+			outRFile.DecRef(sctx)
+		}
+		if creatorMM != nil {
+			creatorMM.DecUsers(sctx)
+		}
+		if peerSecretR != nil {
+			peerSecretR.DecRef(sctx)
+		}
+		if peerSecretW != nil {
+			peerSecretW.DecRef(sctx)
+		}
+	}()
+
+	var (
+		peerRingFD    int32
+		peerRingsAddr hostarch.Addr
+		peerSQEsAddr  hostarch.Addr
+	)
+	peer.run(t, func(task *kernel.Task) error {
+		var err error
+		peerRingFD, err = task.NewFDFrom(0, ringFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		peerRingsAddr, peerSQEsAddr, err = mapExistingRingForTask(task, peerRingFD, &params)
+		if err != nil {
+			return err
+		}
+		r, w, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), linux.O_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		peerSecretR, peerSecretW = r, w
+		if _, err := w.Write(task, usermem.BytesIOSequence([]byte("SECRET")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		if old, err := task.FDTable().NewFDAt(task, targetInFD, r, kernel.FDFlags{}); err != nil {
+			return err
+		} else if old != nil {
+			old.DecRef(task)
+		}
+		return nil
+	})
+
+	// Initiate creator exit and pause it inside FDTable teardown
+	// (ExitState == TaskExitInitiated, before onSQPollTaskExit runs).
+	_ = creator.k.SendExternalSignalThreadGroup(creator.task.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+	creator.pctx.Interrupt()
+	select {
+	case <-inRelease:
+	case <-time.After(3 * time.Second):
+		t.Fatal("creator task did not reach FDTable release during exit")
+	}
+
+	// Submit SPLICE(fd_out=fixed slot 0, fd_in=targetInFD) into the shared SQ
+	// ring. SQPOLL consumes it, finds no live creator task, and parks it in
+	// pendingTaskBound. Peer then enters the ring to trigger adoptOwnerTask.
+	peer.run(t, func(task *kernel.Task) error {
+		raw := (rawIOUringSQE{
+			opcode:   linux.IORING_OP_SPLICE,
+			flags:    linux.IOSQE_FIXED_FILE,
+			fd:       0,
+			off:      ^uint64(0),
+			addr:     ^uint64(0),
+			length:   6,
+			userData: 902,
+			spliceFD: targetInFD,
+		}).marshal()
+		if _, err := task.CopyOutBytes(peerSQEsAddr, raw[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, peerRingsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+
+		// Wait until SQPOLL consumes the SQE into pendingTaskBound.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			head, err := sqPollGetUserU32(task, peerRingsAddr+hostarch.Addr(params.SqOff.Head))
+			if err != nil {
+				return err
+			}
+			if head >= 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("SQPOLL did not consume SPLICE SQE while creator exiting")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(peerRingFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
+		}); err != nil {
+			return fmt.Errorf("peer enter(GETEVENTS): %w", err)
+		}
+		if err := waitUserCQTail(task, peerRingsAddr, params, 1, 2*time.Second); err != nil {
+			return err
+		}
+		cqe, err := sqPollGetUserCQE(task, peerRingsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		want := -int32(linuxerr.ECANCELED.Errno())
+		if cqe.UserData != 902 || cqe.Res != want {
+			return fmt.Errorf("exiting-creator SPLICE cqe = %+v, want UserData=902 Res=%d (-ECANCELED)", cqe, want)
+		}
+
+		var buf [6]byte
+		n, err := peerSecretR.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+		if err != nil || n != 6 || string(buf[:]) != "SECRET" {
+			return fmt.Errorf("peer secret pipe read = (%d, %q, %v), want (6, %q, nil)", n, string(buf[:n]), err, "SECRET")
+		}
+		if _, err := outRFile.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+			return fmt.Errorf("creator outR read err = %v, want ErrWouldBlock", err)
+		}
+		if f := task.FDTable().Remove(task, peerRingFD); f != nil {
+			f.DecRef(task)
+		}
+		return nil
+	})
+
+	unblockCreator()
+	creator.task.ThreadGroup().WaitExited()
+}
+
+// TestIOUringArmedSpliceAndDeferredCloseSurviveOwnerUnshareFiles verifies N-3b:
+// when the owner task calls unshare(CLONE_FILES) while an armed SPLICE and a
+// linked deferred CLOSE are pending, both requests stay alive on the owner
+// task and execute against their captured submit-time FDTable as on Linux.
+func TestIOUringArmedSpliceAndDeferredCloseSurviveOwnerUnshareFiles(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-unshare-files-keep")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if f := task.FDTable().Remove(task, ringFD); f != nil {
+				f.DecRef(task)
+			}
+		}()
+
+		// Pipe pair for armed SPLICE.
+		inRFD, _, inRF, inWF, err := makePipeFDs(task, h.scratch+512)
+		if err != nil {
+			return err
+		}
+		defer inRF.DecRef(task)
+		defer inWF.DecRef(task)
+		_, outWFD, outRF, outWF, err := makePipeFDs(task, h.scratch+544)
+		if err != nil {
+			return err
+		}
+		defer outRF.DecRef(task)
+		defer outWF.DecRef(task)
+
+		// Pipe pair to trigger a linked deferred CLOSE after unshare(CLONE_FILES).
+		pollRFD, _, pollRF, pollWF, err := makePipeFDs(task, h.scratch+576)
+		if err != nil {
+			return err
+		}
+		defer pollRF.DecRef(task)
+		defer pollWF.DecRef(task)
+
+		closeTargetFD, _, closeRF, closeWF, err := makePipeFDs(task, h.scratch+608)
+		if err != nil {
+			return err
+		}
+		defer closeRF.DecRef(task)
+		defer closeWF.DecRef(task)
+
+		origFDT := task.FDTable()
+		origFDT.IncRef()
+		defer origFDT.DecRef(task)
+
+		// SQE 0: armed SPLICE(fd_in=inRFD, fd_out=outWFD) on empty pipe.
+		rawSplice := (rawIOUringSQE{
+			opcode:   linux.IORING_OP_SPLICE,
+			fd:       outWFD,
+			off:      ^uint64(0),
+			addr:     ^uint64(0),
+			length:   10,
+			userData: 701,
+			spliceFD: inRFD,
+		}).marshal()
+		if _, err := task.CopyOutBytes(sqesAddr, rawSplice[:]); err != nil {
+			return err
+		}
+		// SQE 1: armed POLL_ADD(pollRFD, EPOLLIN) | IOSQE_IO_LINK.
+		if err := putUserSQEWithOpFlags(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_POLL_ADD,
+			Flags:    linux.IOSQE_IO_LINK,
+			Fd:       pollRFD,
+			UserData: 702,
+		}, linux.EPOLLIN); err != nil {
+			return err
+		}
+		// SQE 2: linked deferred CLOSE(closeTargetFD).
+		if err := putUserSQE(task, sqesAddr, 2, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_CLOSE,
+			Fd:       closeTargetFD,
+			UserData: 703,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 3}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 3 {
+			return fmt.Errorf("submit(3) = (%d, %v), want (3, nil)", n, err)
+		}
+
+		// Confirm nothing completed yet (SPLICE and POLL_ADD are armed).
+		if tail, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail)); err != nil {
+			return err
+		} else if tail != 0 {
+			return fmt.Errorf("cq.tail before unshare = %d, want 0", tail)
+		}
+
+		// Owner unshares its descriptor table and removes inRFD/outWFD from
+		// the new table; pending requests must continue using origFDT.
+		if _, _, err := Unshare(task, 0, arch.SyscallArguments{{Value: linux.CLONE_FILES}}); err != nil {
+			return fmt.Errorf("unshare(CLONE_FILES): %w", err)
+		}
+		if f := task.FDTable().Remove(task, inRFD); f != nil {
+			f.DecRef(task)
+		}
+		if f := task.FDTable().Remove(task, outWFD); f != nil {
+			f.DecRef(task)
+		}
+
+		// Trigger both pending requests after unshare(CLONE_FILES).
+		if _, err := inWF.Write(task, usermem.BytesIOSequence([]byte("unshare-ok")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		if _, err := pollWF.Write(task, usermem.BytesIOSequence([]byte("p")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 3}, {Value: linux.IORING_ENTER_GETEVENTS},
+		}); err != nil {
+			return fmt.Errorf("enter(GETEVENTS=3): %w", err)
+		}
+
+		got := make(map[uint64]int32, 3)
+		for i := range uint32(3) {
+			cqe, err := sqPollGetUserCQE(task, ringsAddr, params, i)
+			if err != nil {
+				return err
+			}
+			got[cqe.UserData] = cqe.Res
+		}
+		if got[701] != 10 {
+			return fmt.Errorf("SPLICE after unshare(CLONE_FILES) res = %d, want 10 (all=%v)", got[701], got)
+		}
+		if got[702] <= 0 || uint32(got[702])&linux.EPOLLIN == 0 {
+			return fmt.Errorf("POLL_ADD after unshare(CLONE_FILES) res = %d, want EPOLLIN (all=%v)", got[702], got)
+		}
+		if got[703] != 0 {
+			return fmt.Errorf("linked CLOSE after unshare(CLONE_FILES) res = %d, want 0 (all=%v)", got[703], got)
+		}
+
+		// Confirm SPLICE delivered payload into outRF.
+		var buf [10]byte
+		n, err := outRF.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+		if err != nil || n != 10 || string(buf[:]) != "unshare-ok" {
+			return fmt.Errorf("outRF read = (%d, %q, %v), want (10, %q, nil)", n, string(buf[:n]), err, "unshare-ok")
+		}
+
+		// Confirm linked CLOSE removed closeTargetFD from origFDT while
+		// leaving the owner's new unshared FDTable untouched.
+		if f, _ := origFDT.Get(closeTargetFD); f != nil {
+			f.DecRef(task)
+			return fmt.Errorf("closeTargetFD %d still open in origFDT after linked CLOSE", closeTargetFD)
+		}
+		if f := task.GetFile(closeTargetFD); f == nil {
+			return fmt.Errorf("closeTargetFD %d unexpectedly removed from new unshared FDTable", closeTargetFD)
+		} else {
+			f.DecRef(task)
 		}
 		return nil
 	})

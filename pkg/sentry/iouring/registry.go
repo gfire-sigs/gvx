@@ -161,7 +161,8 @@ type Registry struct {
 	// +checklocks:mu
 	tasks map[*kernel.Task]*taskCtx
 
-	sqPollActive atomicbitops.Int32 `state:"nosave"`
+	sqPollActive        atomicbitops.Int32 `state:"nosave"`
+	sqPollBacklogParked atomicbitops.Int32 `state:"nosave"`
 
 	workers *workerPool `state:"nosave"`
 }
@@ -429,8 +430,33 @@ func (reg *Registry) hasInflightRoom() bool {
 	return has
 }
 
+// incSQPollBacklogParked records that an SQPOLL poller is parking on an EBUSY
+// inflight backlog (N-1).
+func (reg *Registry) incSQPollBacklogParked() {
+	if reg != nil {
+		reg.sqPollBacklogParked.Add(1)
+	}
+}
+
+// decSQPollBacklogParked records that an SQPOLL poller left backlog-parked
+// state (N-1).
+func (reg *Registry) decSQPollBacklogParked() {
+	if reg != nil {
+		reg.sqPollBacklogParked.Add(-1)
+	}
+}
+
 // releaseInflight releases n reserved slots back to the sandbox budget and
-// wakes any SQPOLL poller parked after an EBUSY backlog (MN-2).
+// wakes any SQPOLL poller parked after an EBUSY backlog (MN-2, N-1).
+//
+// No-lost-wake ordering (serialized on reg.mu):
+// sqPoll.run calls markBacklogParked (setting sp.backlogParked=1 and
+// incrementing reg.sqPollBacklogParked) before calling reg.hasInflightRoom
+// (which locks reg.mu). releaseInflight decrements reg.inflight under reg.mu
+// before reading reg.sqPollBacklogParked and r.sqPoll.backlogParked. Because
+// reg.mu orders the two critical sections, either hasInflightRoom observes the
+// freed slot and skips parking, or releaseInflight observes
+// sqPollBacklogParked > 0 and sp.backlogParked != 0 and wakes the poller.
 //
 // +checklocksexclude:reg.mu
 func (reg *Registry) releaseInflight(n int) {
@@ -443,7 +469,7 @@ func (reg *Registry) releaseInflight(n int) {
 		reg.inflight = 0
 	}
 	var toWake []*sqPoll
-	if reg.inflight < reg.limits.MaxInflight && reg.sqPollActive.Load() > 0 {
+	if reg.inflight < reg.limits.MaxInflight && reg.sqPollBacklogParked.Load() > 0 {
 		for r := range reg.ringSet {
 			if r.sqPoll != nil && r.sqPoll.backlogParked.Load() != 0 {
 				toWake = append(toWake, r.sqPoll)

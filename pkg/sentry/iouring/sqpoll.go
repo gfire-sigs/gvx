@@ -644,6 +644,24 @@ func (sp *sqPoll) wake() {
 	}
 }
 
+// markBacklogParked publishes that sp is parking on an EBUSY inflight backlog.
+// Setting sp.backlogParked before incrementing reg.sqPollBacklogParked ensures
+// any releaseInflight scan that observes sqPollBacklogParked > 0 also observes
+// sp.backlogParked != 0.
+func (sp *sqPoll) markBacklogParked() {
+	if sp.backlogParked.Swap(1) == 0 {
+		sp.ring.registry.incSQPollBacklogParked()
+	}
+}
+
+// clearBacklogParked clears sp's backlog-parked state and decrements the
+// registry counter on the 1-to-0 transition.
+func (sp *sqPoll) clearBacklogParked() {
+	if sp.backlogParked.Swap(0) == 1 {
+		sp.ring.registry.decSQPollBacklogParked()
+	}
+}
+
 func drainSignal(ch <-chan struct{}) {
 	select {
 	case <-ch:
@@ -1015,6 +1033,7 @@ func (r *Ring) sqHasSpace() bool {
 func (sp *sqPoll) run() {
 	r := sp.ring
 	defer func() {
+		sp.clearBacklogParked()
 		sp.dead.Store(1)
 		r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
 		r.registry.decSQPollActive()
@@ -1104,7 +1123,7 @@ func (sp *sqPoll) run() {
 		drainSignal(sp.wakeCh)
 		// Store-flag-then-retest order (Dekker barrier against guest's
 		// store-tail-then-read-flag and Registry.releaseInflight's
-		// decrement-then-check-backlogParked).
+		// decrement-under-reg.mu-then-read-sqPollBacklogParked).
 		r.mem.orSQFlags(linux.IORING_SQ_NEED_WAKEUP)
 		hasWork := r.hasPendingSQ()
 		if hasWork && !backlogFull {
@@ -1114,9 +1133,9 @@ func (sp *sqPoll) run() {
 			continue
 		}
 		if backlogFull {
-			sp.backlogParked.Store(1)
+			sp.markBacklogParked()
 			if r.registry.hasInflightRoom() {
-				sp.backlogParked.Store(0)
+				sp.clearBacklogParked()
 				r.mem.andNotSQFlags(linux.IORING_SQ_NEED_WAKEUP)
 				sp.leaveBusy()
 				dropStreak = 0
@@ -1127,10 +1146,10 @@ func (sp *sqPoll) run() {
 
 		select {
 		case <-sp.stopCh:
-			sp.backlogParked.Store(0)
+			sp.clearBacklogParked()
 			return
 		case <-sp.wakeCh:
-			sp.backlogParked.Store(0)
+			sp.clearBacklogParked()
 			if !sp.enterBusy() {
 				return
 			}

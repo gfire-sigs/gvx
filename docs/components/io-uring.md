@@ -258,7 +258,7 @@ Workers are short-lived goroutines, one per running request, bounded by a per-sa
 
 | Event | Engine Behavior |
 | :--- | :--- |
-| Owner exit | Exit hook cancels armed, queued, and waiting requests; interrupts running workers; transfers SQPOLL task-bound ownership to the next task that enters the ring. |
+| Owner exit | Exit hook cancels armed, queued, and waiting requests and interrupts running workers. SQPOLL transfers task-bound ownership only to a live task sharing the creator's address space and descriptor table, cancelling orphaned requests with `ECANCELED`. |
 | `execve` | Ring descriptors close by default (`O_CLOEXEC`); requests that survive complete with `ECANCELED` when task work detects the new memory manager. |
 | `fork` | The child shares the ring descriptor; the child owns the requests it submits; `SINGLE_ISSUER` rings return `EEXIST` to the child. Registered buffers keep resolving through the registering memory manager, as Linux pinned pages do. |
 | Ring close | `Release` cancels all requests, interrupts workers, stops SQPOLL, and frees ring memory when the last request drops its ring reference. |

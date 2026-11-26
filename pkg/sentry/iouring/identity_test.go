@@ -181,10 +181,6 @@ func TestRestrictionsParsingAndMatching(t *testing.T) {
 			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_LAST}},
 		},
 		{
-			name:    "nonzero resv2",
-			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP, Resv2: [3]uint32{0, 1, 0}}},
-		},
-		{
 			name:    "register op out of range",
 			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_REGISTER_OP, OpOrFlags: uint8(ioRingRegisterLast)}},
 		},
@@ -201,17 +197,18 @@ func TestRestrictionsParsingAndMatching(t *testing.T) {
 		})
 	}
 
-	// Nonzero Resv is ignored by Linux io_parse_restrictions, and repeated
+	// Nonzero Resv and Resv2 are both ignored by Linux v6.12
+	// io_uring/register.c:133-162 (io_register_restrictions), and repeated
 	// SQE_FLAGS_ALLOWED / SQE_FLAGS_REQUIRED entries assign (last wins).
 	lastWins, err := parseRestrictions([]linux.IOUringRestriction{
-		{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP, Resv: 0x5a},
+		{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP, Resv: 0x5a, Resv2: [3]uint32{1, 2, 3}},
 		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_ALLOWED, OpOrFlags: linux.IOSQE_ASYNC},
 		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_ALLOWED, OpOrFlags: linux.IOSQE_IO_LINK},
 		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_REQUIRED, OpOrFlags: linux.IOSQE_IO_DRAIN},
 		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_REQUIRED, OpOrFlags: linux.IOSQE_FIXED_FILE},
 	})
 	if err != nil {
-		t.Fatalf("parseRestrictions(nonzero resv + last wins): %v", err)
+		t.Fatalf("parseRestrictions(nonzero resv/resv2 + last wins): %v", err)
 	}
 	if lastWins.sqeFlagsAllowed != linux.IOSQE_IO_LINK || lastWins.sqeFlagsRequired != linux.IOSQE_FIXED_FILE {
 		t.Fatalf("last-wins flags = (allowed=%#x required=%#x), want (%#x, %#x)",
