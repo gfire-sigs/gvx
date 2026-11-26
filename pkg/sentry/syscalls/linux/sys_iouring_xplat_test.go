@@ -22,6 +22,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,7 +108,8 @@ func (*ioUringTestPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platf
 
 type ioUringTestPlatformContext struct {
 	platform.NoCPUNumbers
-	intrCh chan struct{}
+	intrCh      chan struct{}
+	exitSyscall atomic.Bool
 }
 
 func (*ioUringTestPlatformContext) Release()                     {}
@@ -129,8 +131,16 @@ func (c *ioUringTestPlatformContext) Interrupt() {
 	}
 }
 
-func (c *ioUringTestPlatformContext) Switch(_ context.Context, _ platform.MemoryManager, _ *arch.Context64, _ int32) (*linux.SignalInfo, hostarch.AccessType, error) {
+func (c *ioUringTestPlatformContext) Switch(_ context.Context, _ platform.MemoryManager, ac *arch.Context64, _ int32) (*linux.SignalInfo, hostarch.AccessType, error) {
+	if c.exitSyscall.Swap(false) {
+		setTestExitSyscall(ac)
+		return nil, hostarch.NoAccess, nil
+	}
 	<-c.intrCh
+	if c.exitSyscall.Swap(false) {
+		setTestExitSyscall(ac)
+		return nil, hostarch.NoAccess, nil
+	}
 	return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 }
 

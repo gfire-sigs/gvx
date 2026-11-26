@@ -77,12 +77,13 @@ type Request struct {
 	linkMaster     *Request
 	timeout        *timeoutState
 
-	desc           OpDesc       `state:"nosave"`
-	issueErr       error        `state:"nosave"`
-	ownerTask      *kernel.Task `state:"nosave"`
-	ownerTaskCtx   *taskCtx     `state:"nosave"`
-	trackInflight  bool         `state:"nosave"`
-	dispatchedSite execSite     `state:"nosave"`
+	desc             OpDesc       `state:"nosave"`
+	issueErr         error        `state:"nosave"`
+	ownerTask        *kernel.Task `state:"nosave"`
+	ownerTaskCtx     *taskCtx     `state:"nosave"`
+	trackInflight    bool         `state:"nosave"`
+	chainPinsProcess bool         `state:"nosave"`
+	dispatchedSite   execSite     `state:"nosave"`
 
 	state          atomicbitops.Uint32 `state:"nosave"`
 	woken          atomicbitops.Uint32 `state:"nosave"`
@@ -408,6 +409,7 @@ func (r *Ring) registerInflightLocked(req *Request) bool {
 	if r.closed {
 		return false
 	}
+	req.chainPinsProcess = chainHasProcessPin(req)
 	r.inflight = append(r.inflight, req)
 	req.inflightSlot = len(r.inflight)
 	r.inflightWG.Add(1)

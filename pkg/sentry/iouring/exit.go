@@ -48,6 +48,12 @@ func init() {
 // Consequently, no request ever executes against an exited task, its FDTable,
 // or an unpinned MM, and every request posts one CQE under Invariant I5.
 //
+// Lifetime invariant: no request keeps alive, directly or through its chain,
+// the address space of a thread group with no live task. When the last task of
+// a thread group exits, cancelTaskRequests cancels every request on every ring
+// whose chain holds that thread group's MemoryManager or FDTable regardless of
+// ownerTask.
+//
 // Callers:
 //   - kernel.Task.runTaskExitHooks (pkg/sentry/kernel/task_run.go)
 //   - Registry.snapshotRings, taskCtx.markExitedAndDrain,
@@ -66,6 +72,7 @@ func onTaskExit(t *kernel.Task) {
 	}
 
 	sctx := k.SupervisorContext()
+	tgAlive := t.ThreadGroup() != nil && t.ThreadGroup().HasNonExitingTasks()
 
 	// Mark tc exited, clear queued task work, and detach registered ring fds
 	// before scanning live rings so no concurrent callback re-queues onto t.
@@ -76,7 +83,7 @@ func onTaskExit(t *kernel.Task) {
 		for _, req := range drained {
 			if req.ring != nil && req.ring.vfsfd.TryIncRef() {
 				req.ring.decPendingTaskWork()
-				if req.SQE.Opcode == linux.IORING_OP_POLL_ADD && !req.trackInflight {
+				if req.SQE.Opcode == linux.IORING_OP_POLL_ADD && !req.trackInflight && (tgAlive || !req.chainPinsProcess) {
 					req.ring.spawnPollFallback(req)
 				}
 				req.ring.vfsfd.DecRef(sctx)

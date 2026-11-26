@@ -392,17 +392,16 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 		req.finishEnqueue()
 		tc.mu.Unlock()
 		if !req.trackInflight && req.cancelled.Load() == 0 {
-			if req.SQE.Opcode == linux.IORING_OP_POLL_ADD {
-				r.spawnPollFallback(req)
-				return
-			}
-			if r.deferTaskrun {
-				// Leave non-tracked DEFER_TASKRUN requests parked in reqQueued
-				// with no CQE posted while the owner thread group still has live
-				// tasks; once the entire thread group exits, cancel requests
-				// holding req.id.hasMM so mm.IncUsers() cannot pin Ring VMAs.
-				tgAlive := tc.task != nil && tc.task.ThreadGroup() != nil && tc.task.ThreadGroup().HasNonExitingTasks()
-				if tgAlive || !req.id.hasMM {
+			tgAlive := tc.task != nil && tc.task.ThreadGroup() != nil && tc.task.ThreadGroup().HasNonExitingTasks()
+			if tgAlive || !req.chainPinsProcess {
+				if req.SQE.Opcode == linux.IORING_OP_POLL_ADD {
+					r.spawnPollFallback(req)
+					return
+				}
+				if r.deferTaskrun {
+					// Leave non-tracked DEFER_TASKRUN requests parked in reqQueued
+					// with no CQE posted while the owner thread group still has live
+					// tasks or no chain member pins its MM or FDTable.
 					return
 				}
 			}

@@ -540,28 +540,90 @@ func (r *Ring) hasInflightTrackedInChainLocked(req *Request) bool {
 	return false
 }
 
+// pinsProcess reports whether req directly holds an address-space (hasMM) or
+// descriptor-table (hasFD) user reference that can pin a process's Ring VMAs
+// or ring descriptor across process exit.
+func (req *Request) pinsProcess() bool {
+	if req == nil {
+		return false
+	}
+	return req.id.hasMM || req.id.hasFD || req.bufMM != nil || len(req.extraMMs) > 0 || len(req.extraFDTables) > 0
+}
+
+// pinsThreadGroup reports whether req holds an address-space or descriptor-
+// table reference belonging to tg.
+func (req *Request) pinsThreadGroup(tg *kernel.ThreadGroup) bool {
+	if req == nil || tg == nil || !req.pinsProcess() {
+		return false
+	}
+	if req.id.tg == tg {
+		return true
+	}
+	return req.ownerTask != nil && req.ownerTask.ThreadGroup() == tg
+}
+
+// chainHasProcessPin reports whether req or any member of its linked chain
+// (head, linkNext followers, or attached linkTimeout) holds an address-space
+// or descriptor-table reference.
+//
+// Precondition: caller holds r.mu or req is not yet published to r.inflight.
+func chainHasProcessPin(req *Request) bool {
+	for cur := req; cur != nil; cur = cur.linkNext {
+		if cur.pinsProcess() {
+			return true
+		}
+		if cur.linkTimeout != nil && cur.linkTimeout.pinsProcess() {
+			return true
+		}
+	}
+	return false
+}
+
+// chainPinsThreadGroupLocked reports whether req or any member of its linked
+// chain (head, linkNext followers, or attached linkTimeout) holds an address-
+// space or descriptor-table reference belonging to tg.
+//
+// +checklocks:r.mu
+func (r *Ring) chainPinsThreadGroupLocked(req *Request, tg *kernel.ThreadGroup) bool {
+	if tg == nil {
+		return false
+	}
+	for cur := req; cur != nil; cur = cur.linkNext {
+		if cur.pinsThreadGroup(tg) {
+			return true
+		}
+		if cur.linkTimeout != nil && cur.linkTimeout.pinsThreadGroup(tg) {
+			return true
+		}
+	}
+	return false
+}
+
 // survivesTaskExitLocked reports whether req may survive normal owner thread
-// exit (cancelAll == false) without touching the exiting task, its descriptor
-// table, or an unpinned MemoryManager, and without pinning a Ring VMA across
-// process exit. Standalone timeouts, regular-file worker requests (which run
-// to completion in workerPool on submit-time file and MM references), non-ring
-// POLL_ADD requests (whose post-exit wakes run on fallback workers), link
-// timeouts attached to a surviving request, and non-tracked DEFER_TASKRUN
-// requests whose owner thread group still has live tasks stay alive until
-// completion or Ring.Release, matching Linux
-// io_uring_cancel_generic(cancel_all=false) (io_uring/io_uring.c:3149-3229).
-// When the last task of a thread group exits (tgAlive == false), parked
-// DEFER_TASKRUN requests holding req.id.hasMM are cancelled so mm.IncUsers()
-// cannot form a permanent Ring <-> MM VMA reference cycle.
+// exit (cancelAll == false).
+//
+// Lifetime invariant: no request keeps alive, directly or through its chain,
+// the address space of a thread group with no live task. When the last task of
+// a thread group exits (tgAlive == false), any request whose chain holds an
+// address-space (hasMM) or descriptor-table (hasFD) reference must be
+// cancelled so it cannot form a Ring <-> MM or Ring <-> FDTable cycle. While a
+// sibling task remains alive (tgAlive == true), standalone timeouts, regular-
+// file worker requests (bounded by I/O completion), non-ring POLL_ADD requests,
+// link timeouts attached to a surviving master, and non-tracked DEFER_TASKRUN
+// requests survive normal thread exit (matching Linux
+// io_uring_cancel_generic(cancel_all=false), io_uring/io_uring.c:3149-3229).
 //
 // +checklocks:r.mu
 func (r *Ring) survivesTaskExitLocked(req *Request, tgAlive bool) bool {
 	if req.drainSlot > 0 || r.hasInflightTrackedInChainLocked(req) {
 		return false
 	}
+	if !tgAlive && chainHasProcessPin(req) {
+		return false
+	}
 	switch {
 	case r.deferTaskrun:
-		return tgAlive || !req.id.hasMM
+		return true
 	case req.SQE.Opcode == linux.IORING_OP_TIMEOUT:
 		return true
 	case req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT:
@@ -575,17 +637,20 @@ func (r *Ring) survivesTaskExitLocked(req *Request, tgAlive bool) bool {
 	}
 }
 
-// cancelTaskRequests cancels in-flight requests on r owned by t. When cancelAll
-// is true (execve), it cancels every request owned by t. When cancelAll is
-// false (thread exit), it preserves requests that survive exit under
-// survivesTaskExitLocked.
+// cancelTaskRequests cancels in-flight requests on r affected by t exiting or
+// execing. When cancelAll is true (execve), it cancels every request owned by
+// t. When cancelAll is false (thread exit), it preserves requests allowed by
+// survivesTaskExitLocked, and when t is the last task of its thread group
+// (!tgAlive) it cancels every request on r whose chain pins that thread
+// group's address space or descriptor table regardless of ownerTask.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task, cancelAll bool) {
 	if t == nil {
 		return
 	}
-	tgAlive := t.ThreadGroup() != nil && t.ThreadGroup().HasNonExitingTasks()
+	exitingTG := t.ThreadGroup()
+	tgAlive := exitingTG != nil && exitingTG.HasNonExitingTasks()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -593,6 +658,10 @@ func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task, cancelA
 	}
 	var owned []*Request
 	for _, req := range r.inflight {
+		if !tgAlive && r.chainPinsThreadGroupLocked(req, exitingTG) {
+			owned = append(owned, req)
+			continue
+		}
 		if req.ownerTask != t {
 			continue
 		}
