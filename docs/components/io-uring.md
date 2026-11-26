@@ -765,6 +765,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Worker and SQPOLL CPU time | Not charged to guest `cpu.max`. | Charged to the `io-wq` and SQPOLL threads. |
 | `OPENAT2` with `RESOLVE_CACHED` | Rejects `O_CREAT`, `O_TRUNC`, and `O_TMPFILE` with `EAGAIN`; otherwise resolves normally without dentry-cache refusal. | Returns `EAGAIN` whenever any path component misses the dentry cache. |
 | Remote `MSG_RING` at sandbox inflight cap | Returns `EOVERFLOW` when target overflow or deferred queues exhaust `MaxInflight`. | Allocates overflow nodes until memory exhaustion returns `ENOMEM`. |
+| Socket opcodes with registered personality | Socket layer evaluates socket creation, bind, connect, accept, and control-message credential checks with the task's current credentials; a personality cannot change them. Full support requires a Tier 3 subjective-credentials pointer on `kernel.Task` (not implemented). | Evaluates socket checks against overridden subjective credentials. |
 
 ---
 

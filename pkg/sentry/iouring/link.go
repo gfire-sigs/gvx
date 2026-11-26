@@ -816,7 +816,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				IsRegular:  isRegular,
 				FromSQPoll: sub != nil,
 			}
-			res := issueWithTaskCreds(ic, cur)
+			res := cur.desc.Issue(ic, cur)
 			if !cur.idCaptured {
 				cur.id.mm = nil
 				cur.id.fdTable = nil
@@ -859,7 +859,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				IsRegular:  isRegular,
 				FromSQPoll: sub != nil,
 			}
-			res := issueWithTaskCreds(ic, cur)
+			res := cur.desc.Issue(ic, cur)
 			if !cur.idCaptured {
 				cur.id.mm = nil
 				cur.id.fdTable = nil
@@ -935,7 +935,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 					IsRegular:  isRegular,
 					FromSQPoll: sub != nil,
 				}
-				res := issueWithTaskCreds(ic, cur)
+				res := cur.desc.Issue(ic, cur)
 				if !res.Parked {
 					if sub != nil {
 						// Offload any external ref drops (such as a ring-target
@@ -1307,7 +1307,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			Ring:      r,
 			IsRegular: isRegular,
 		}
-		res := issueWithTaskCreds(ic, req)
+		res := req.desc.Issue(ic, req)
 		if ic.WroteToCQ {
 			r.wakeCQWaiters()
 			r.flushEventFDSignal(ctx, true)
@@ -1327,7 +1327,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			Ring:      r,
 			IsRegular: isRegular,
 		}
-		res := issueWithTaskCreds(ic, req)
+		res := req.desc.Issue(ic, req)
 		if ic.WroteToCQ {
 			r.wakeCQWaiters()
 			r.flushEventFDSignal(ctx, true)
@@ -1355,7 +1355,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 				Ring:      r,
 				IsRegular: isRegular,
 			}
-			res := issueWithTaskCreds(ic, req)
+			res := req.desc.Issue(ic, req)
 			if !res.Parked {
 				req.finishFromIssuingCollect(ctx, res, true, q)
 			} else if ic.WroteToCQ {
