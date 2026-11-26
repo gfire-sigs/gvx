@@ -102,12 +102,15 @@ func init() {
 }
 
 // validateIOUringRWIOPrio enforces Linux v6.12 ioprio_check_cap
-// (io_uring/rw.c:271-275) on read and write SQEs.
+// (block/ioprio.c:33-67, called from io_uring/rw.c:271-275) on read and write
+// SQEs. Under IOPRIO_CLASS_NONE, only the low 3-bit level (IOPRIO_PRIO_LEVEL)
+// must be zero; hint bits (bits 3..12) are allowed.
 func validateIOUringRWIOPrio(pc iouring.PrepContext, ioprio uint16) error {
 	if ioprio == 0 {
 		return nil
 	}
 	ioclass, data := linux.UnwrapIOPrio(int(ioprio))
+	level := data & 0x7 // IOPRIO_PRIO_LEVEL (low 3 bits; bits 3..12 are IOPRIO_PRIO_HINT).
 	switch ioclass {
 	case linux.IOPRIO_CLASS_RT:
 		creds := pc.Credentials()
@@ -118,7 +121,7 @@ func validateIOUringRWIOPrio(pc iouring.PrepContext, ioprio uint16) error {
 	case linux.IOPRIO_CLASS_BE, linux.IOPRIO_CLASS_IDLE:
 		return nil
 	case linux.IOPRIO_CLASS_NONE:
-		if data != 0 {
+		if level != 0 {
 			return linuxerr.EINVAL
 		}
 		return nil

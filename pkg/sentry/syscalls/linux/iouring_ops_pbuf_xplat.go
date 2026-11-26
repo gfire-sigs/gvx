@@ -74,7 +74,7 @@ func init() {
 		Name:     "READ_MULTISHOT",
 		Class:    iouring.ClassPoll,
 		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapBufferSelect,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect,
 		Prep:     prepIOUringReadMultishot,
 		Issue:    issueIOUringReadMultishot,
 	})
@@ -161,12 +161,17 @@ func issueIOUringRemoveBuffers(ic *iouring.IssueContext, req *iouring.Request) i
 	return iouring.Result{Res: int32(removed)}
 }
 
-func prepIOUringReadMultishot(_ iouring.PrepContext, sqe *linux.IOUringSqe, _ *iouring.Request) error {
+func prepIOUringReadMultishot(pc iouring.PrepContext, sqe *linux.IOUringSqe, _ *iouring.Request) error {
 	if sqe.Flags&linux.IOSQE_BUFFER_SELECT == 0 {
 		return linuxerr.EINVAL
 	}
 	if sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0 {
 		return linuxerr.EINVAL
+	}
+	// Linux v6.12 io_uring/rw.c:376 (io_read_mshot_prep -> io_prep_rw:271-275)
+	// validates sqe.ioprio via ioprio_check_cap.
+	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
+		return err
 	}
 	// Linux io_uring/rw.c:io_read_mshot_prep accepts nonzero sqe.off and checks
 	// only addr == 0 and len == 0.

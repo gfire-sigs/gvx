@@ -4024,6 +4024,82 @@ func TestIOUringRWIOPrioValidationAndSubmitAll(t *testing.T) {
 		if lc1.UserData != 7311 || lc1.Res != -int32(linuxerr.ECANCELED.Errno()) {
 			return fmt.Errorf("link cqe[1] = %+v, want UserData=7311 Res=-ECANCELED", lc1)
 		}
+		if err := putUserU32(task, rings2Addr+hostarch.Addr(params2.CqOff.Head), 2); err != nil {
+			return err
+		}
+
+		// IOPRIO_CLASS_NONE rejects only nonzero low-3-bit level (1) and accepts
+		// hint bits (1<<3) with level 0 on both READ and READ_MULTISHOT
+		// (Linux block/ioprio.c:36,57-60, io_uring/rw.c:271-275,376).
+		if err := putUserSQE(task, sqes2Addr, 2, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			IoPrio:          1 << 3, // IOPRIO_CLASS_NONE, hint=1, level=0 -> passes prep (EBADF on fd 128)
+			Fd:              128,
+			AddrOrSpliceOff: uint64(h.scratch + 0x400),
+			Len:             1,
+			UserData:        7320,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 3, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			IoPrio:          1, // IOPRIO_CLASS_NONE, level=1 -> -EINVAL
+			Fd:              128,
+			AddrOrSpliceOff: uint64(h.scratch + 0x400),
+			Len:             1,
+			UserData:        7321,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 4, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ_MULTISHOT,
+			Flags:           linux.IOSQE_BUFFER_SELECT,
+			IoPrio:          1 << 3, // hint=1, level=0 -> passes prep (EBADF on fd 128)
+			Fd:              128,
+			BufIndexOrGroup: 0,
+			UserData:        7322,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 5, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ_MULTISHOT,
+			Flags:           linux.IOSQE_BUFFER_SELECT,
+			IoPrio:          1, // IOPRIO_CLASS_NONE, level=1 -> -EINVAL
+			Fd:              128,
+			BufIndexOrGroup: 0,
+			UserData:        7323,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, rings2Addr+hostarch.Addr(params2.SqOff.Tail), 6); err != nil {
+			return err
+		}
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ring2FD)}, {Value: 4}, {Value: 0}, {Value: 0},
+		}); err != nil {
+			return fmt.Errorf("submit ioprio hint/mshot: %w", err)
+		}
+		// Without SUBMIT_ALL, submission stops at 7321 (-EINVAL), then resume for 7322..7323.
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ring2FD)}, {Value: 2}, {Value: 0}, {Value: 0},
+		}); err != nil {
+			return fmt.Errorf("submit ioprio mshot: %w", err)
+		}
+		want := map[uint64]int32{
+			7320: -int32(linuxerr.EBADF.Errno()),
+			7321: -int32(linuxerr.EINVAL.Errno()),
+			7322: -int32(linuxerr.EBADF.Errno()),
+			7323: -int32(linuxerr.EINVAL.Errno()),
+		}
+		for i := uint32(2); i < 6; i++ {
+			c, err := getUserCQE(task, rings2Addr, params2, i)
+			if err != nil {
+				return err
+			}
+			if c.Res != want[c.UserData] {
+				return fmt.Errorf("ioprio cqe[%d] = %+v, want Res=%d", i, c, want[c.UserData])
+			}
+		}
 		return nil
 	})
 }
