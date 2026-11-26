@@ -160,6 +160,25 @@ func main() {
 			fmt.Fprintf(os.Stderr, "sqpoll-hold: %v\n", err)
 			os.Exit(1)
 		}
+	case "max-buf-bytes":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: iouringprobe max-buf-bytes <enomem|ok>")
+			os.Exit(2)
+		}
+		if !runMaxBufBytes(os.Args[2]) {
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
+	case "buffers-memlock-child":
+		if err := runBuffersMemlockChild(); err != nil {
+			fmt.Fprintf(os.Stderr, "buffers-memlock-child: %v\n", err)
+			os.Exit(1)
+		}
+	case "buffers-fork-child":
+		if err := runBuffersForkChild(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "buffers-fork-child: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		area := os.Args[1]
 		if !runArea(area) {

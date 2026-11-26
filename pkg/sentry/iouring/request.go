@@ -60,6 +60,7 @@ type Request struct {
 	file           *vfs.FileDescription
 	rsrcNode       *rsrcNode
 	extraRsrcNodes []*rsrcNode
+	bufNode        *rsrcNode
 	id             capturedIdentity
 	idCaptured     bool
 	isRegular      bool
@@ -106,6 +107,7 @@ type Request struct {
 	pbuf       selectedPbuf                  `state:"nosave"`
 	extraFiles []*vfs.FileDescription        `state:"nosave"`
 	extraMMs   []*mm.MemoryManager           `state:"nosave"`
+	bufMM      *mm.MemoryManager             `state:"nosave"`
 }
 
 // File returns the resolved target file description for req, or nil when the
@@ -159,6 +161,23 @@ func (req *Request) releaseFile(ctx context.Context) bool {
 			}
 			if nodeFile != nil {
 				nodeFile.DecRef(ctx)
+			}
+		}
+	}
+	if req.bufNode != nil {
+		node := req.bufNode
+		req.bufNode = nil
+		req.bufMM = nil
+		if _, posted := req.ring.detachRsrcNode(node); posted {
+			postedTag = true
+		}
+	}
+	if len(req.extraMMs) > 0 {
+		mms := req.extraMMs
+		req.extraMMs = nil
+		for _, m := range mms {
+			if m != nil {
+				m.DecUsers(ctx)
 			}
 		}
 	}
@@ -497,6 +516,7 @@ func (req *Request) releaseOrPinMM(ctx context.Context, m *mm.MemoryManager) {
 
 func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
 	var nodes []*rsrcNode
+	hadPrimaryRsrc := req.rsrcNode != nil
 	if req.rsrcNode != nil {
 		nodes = append(nodes, req.rsrcNode)
 		req.rsrcNode = nil
@@ -505,9 +525,14 @@ func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
 		nodes = append(nodes, req.extraRsrcNodes...)
 		req.extraRsrcNodes = nil
 	}
+	if req.bufNode != nil {
+		nodes = append(nodes, req.bufNode)
+		req.bufNode = nil
+	}
+	req.bufMM = nil
 	file := req.file
 	req.file = nil
-	if len(nodes) > 0 && req.SQE.Flags&linux.IOSQE_FIXED_FILE != 0 {
+	if hadPrimaryRsrc && req.SQE.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		// Primary file ownership belongs to rsrcNode until detachRsrcNode returns it.
 		file = nil
 	}

@@ -21,12 +21,13 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
-// rsrcNode owns one registered file entry and tracks its active references
-// plus an optional release CQE tag.
+// rsrcNode owns one registered file or fixed-buffer entry and tracks its active
+// references plus an optional release CQE tag.
 //
 // +stateify savable
 type rsrcNode struct {
 	file *vfs.FileDescription
+	buf  *fixedBuf
 	tag  uint64
 	refs atomicbitops.Int64
 }
@@ -34,6 +35,14 @@ type rsrcNode struct {
 func newFileRsrcNode(file *vfs.FileDescription, tag uint64) *rsrcNode {
 	return &rsrcNode{
 		file: file,
+		tag:  tag,
+		refs: atomicbitops.FromInt64(1),
+	}
+}
+
+func newBufRsrcNode(buf *fixedBuf, tag uint64) *rsrcNode {
+	return &rsrcNode{
+		buf:  buf,
 		tag:  tag,
 		refs: atomicbitops.FromInt64(1),
 	}
@@ -72,6 +81,10 @@ func (r *Ring) detachRsrcNode(node *rsrcNode) (*vfs.FileDescription, bool) {
 	}
 	f := node.file
 	node.file = nil
+	if b := node.buf; b != nil {
+		node.buf = nil
+		b.decRef()
+	}
 	return f, postedTag
 }
 

@@ -380,6 +380,49 @@ func (p *pipeArgs) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.LoadUint32(2, &p.FileIndex)
 }
 
+func (f *fixedRWArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.fixedRWArgs"
+}
+
+func (f *fixedRWArgs) StateFields() []string {
+	return []string{
+		"Ranges",
+		"Addr",
+		"Len",
+		"IsVectored",
+		"BufIndex",
+		"Offset",
+		"RWFlags",
+	}
+}
+
+func (f *fixedRWArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *fixedRWArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Ranges)
+	stateSinkObject.Save(1, &f.Addr)
+	stateSinkObject.SaveUint64(2, &f.Len)
+	stateSinkObject.SaveBool(3, &f.IsVectored)
+	stateSinkObject.SaveUint16(4, &f.BufIndex)
+	stateSinkObject.SaveInt64(5, &f.Offset)
+	stateSinkObject.SaveUint32(6, &f.RWFlags)
+}
+
+func (f *fixedRWArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fixedRWArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Ranges)
+	stateSourceObject.Load(1, &f.Addr)
+	stateSourceObject.LoadUint64(2, &f.Len)
+	stateSourceObject.LoadBool(3, &f.IsVectored)
+	stateSourceObject.LoadUint16(4, &f.BufIndex)
+	stateSourceObject.LoadInt64(5, &f.Offset)
+	stateSourceObject.LoadUint32(6, &f.RWFlags)
+}
+
 func (p *provideBuffersArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.provideBuffersArgs"
 }
@@ -520,6 +563,7 @@ func init() {
 	state.RegisterNoHooks((*madviseArgs)(nil))
 	state.RegisterNoHooks((*spliceArgs)(nil))
 	state.RegisterNoHooks((*pipeArgs)(nil))
+	state.RegisterNoHooks((*fixedRWArgs)(nil))
 	state.RegisterNoHooks((*provideBuffersArgs)(nil))
 	state.RegisterNoHooks((*removeBuffersArgs)(nil))
 	state.RegisterNoHooks((*rwArgs)(nil))

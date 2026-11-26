@@ -105,6 +105,8 @@ type Ring struct {
 	// +checklocks:tableMu
 	pbufs pbufTable
 	// +checklocks:tableMu
+	bufs bufTable
+	// +checklocks:tableMu
 	eventFDFile *vfs.FileDescription
 	// +checklocks:tableMu
 	eventFD *eventfd.EventFileDescription
@@ -496,6 +498,7 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.clearFiles(ctx)
 	r.clearPersonalities()
 	r.clearPbufs(ctx)
+	r.clearBuffers(ctx)
 	r.submitMu.Lock()
 	r.mem.release()
 	r.submitMu.Unlock()

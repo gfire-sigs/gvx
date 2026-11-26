@@ -218,6 +218,8 @@ func testProbeExact() error {
 			i == ioRingOpReadv ||
 			i == ioRingOpWritev ||
 			i == ioRingOpFsync ||
+			i == ioRingOpReadFixed ||
+			i == ioRingOpWriteFixed ||
 			i == ioRingOpPollAdd ||
 			i == ioRingOpPollRemove ||
 			i == ioRingOpSyncFileRange ||
@@ -241,6 +243,8 @@ func testProbeExact() error {
 			i == ioRingOpFixedFDInstall ||
 			i == ioRingOpFtruncate ||
 			i == ioRingOpEpollWait ||
+			i == ioRingOpReadvFixed ||
+			i == ioRingOpWritevFixed ||
 			i == ioRingOpPipe
 		gotSupported := op.Flags&ioUringOpSupported != 0
 		if gotSupported != wantSupported {

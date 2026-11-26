@@ -22,6 +22,8 @@ import (
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sync"
 )
 
@@ -36,6 +38,7 @@ type Limits struct {
 	MaxWorkers               int
 	MaxSQPollRings           int
 	MaxFixedFiles            int
+	MaxFixedBuffers          int
 	MaxPersonalities         int
 	MaxPersonalitiesPerRing  int
 	MaxRegisteredRingFDs     int
@@ -54,6 +57,7 @@ func DefaultLimits() Limits {
 		MaxWorkers:               64,
 		MaxSQPollRings:           4,
 		MaxFixedFiles:            65536,
+		MaxFixedBuffers:          65536,
 		MaxPersonalities:         65536,
 		MaxPersonalitiesPerRing:  math.MaxUint16,
 		MaxRegisteredRingFDs:     defaultMaxRegisteredRingFDs,
@@ -67,7 +71,7 @@ func DefaultLimits() Limits {
 
 func normalizeLimits(l Limits) (Limits, error) {
 	if l.MaxRings < 0 || l.MaxInflight < 0 || l.MaxWorkers < 0 || l.MaxSQPollRings < 0 ||
-		l.MaxFixedFiles < 0 || l.MaxPersonalities < 0 || l.MaxPersonalitiesPerRing < 0 || l.MaxRegisteredRingFDs < 0 ||
+		l.MaxFixedFiles < 0 || l.MaxFixedBuffers < 0 || l.MaxPersonalities < 0 || l.MaxPersonalitiesPerRing < 0 || l.MaxRegisteredRingFDs < 0 ||
 		l.MaxPbufGroups < 0 || l.MaxPbufLegacyBuffers < 0 ||
 		l.MaxPbufRingEntries < 0 || l.SQPollIdleMax < 0 {
 		return Limits{}, linuxerr.EINVAL
@@ -87,6 +91,9 @@ func normalizeLimits(l Limits) (Limits, error) {
 	}
 	if l.MaxFixedFiles == 0 {
 		l.MaxFixedFiles = def.MaxFixedFiles
+	}
+	if l.MaxFixedBuffers == 0 {
+		l.MaxFixedBuffers = def.MaxFixedBuffers
 	}
 	if l.MaxPersonalities == 0 {
 		l.MaxPersonalities = def.MaxPersonalities
@@ -154,6 +161,12 @@ type Registry struct {
 
 	// +checklocks:mu
 	registeredBufferBytes uint64
+
+	// +checklocks:mu
+	fixedBuffers int
+
+	// +checklocks:mu
+	fixedBufLockedByUID map[auth.KUID]uint64
 
 	// +checklocks:mu
 	sqPollRings int
@@ -875,4 +888,115 @@ func (reg *Registry) sqPollActiveCount() int {
 		return 0
 	}
 	return int(reg.sqPollActive.Load())
+}
+
+// tryReserveFixedBuffers reserves n fixed buffer slots against MaxFixedBuffers.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryReserveFixedBuffers(n int) error {
+	if reg == nil || n <= 0 {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if n > reg.limits.MaxFixedBuffers || reg.fixedBuffers > reg.limits.MaxFixedBuffers-n {
+		return linuxerr.ENOMEM
+	}
+	reg.fixedBuffers += n
+	return nil
+}
+
+// releaseFixedBuffers returns n fixed buffer slots to the sandbox budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releaseFixedBuffers(n int) {
+	if reg == nil || n <= 0 {
+		return
+	}
+	reg.mu.Lock()
+	reg.fixedBuffers -= n
+	if reg.fixedBuffers < 0 {
+		reg.fixedBuffers = 0
+	}
+	reg.mu.Unlock()
+}
+
+// fixedBufferCount returns the total registered fixed buffer slots across all
+// rings in this sandbox.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) fixedBufferCount() int {
+	if reg == nil {
+		return 0
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.fixedBuffers
+}
+
+// tryReserveFixedBufBytes atomically verifies and reserves bytes against
+// MaxRegisteredBufferBytes and, when checkMemlock is true, against RLIMIT_MEMLOCK
+// for uid.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryReserveFixedBufBytes(bytes uint64, checkMemlock bool, uid auth.KUID, memlockLimit uint64) error {
+	if reg == nil || bytes == 0 {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if bytes > reg.limits.MaxRegisteredBufferBytes || reg.registeredBufferBytes > reg.limits.MaxRegisteredBufferBytes-bytes {
+		return linuxerr.ENOMEM
+	}
+	if checkMemlock && memlockLimit != limits.Infinity {
+		cur := reg.fixedBufLockedByUID[uid]
+		if bytes > memlockLimit || cur > memlockLimit-bytes {
+			return linuxerr.ENOMEM
+		}
+	}
+	reg.registeredBufferBytes += bytes
+	if checkMemlock {
+		if reg.fixedBufLockedByUID == nil {
+			reg.fixedBufLockedByUID = make(map[auth.KUID]uint64)
+		}
+		reg.fixedBufLockedByUID[uid] += bytes
+	}
+	return nil
+}
+
+// releaseFixedBufBytes returns bytes to MaxRegisteredBufferBytes and, when
+// memlockCharged is true, to the per-UID RLIMIT_MEMLOCK tally.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releaseFixedBufBytes(bytes uint64, memlockCharged bool, uid auth.KUID) {
+	if reg == nil || bytes == 0 {
+		return
+	}
+	reg.mu.Lock()
+	if reg.registeredBufferBytes >= bytes {
+		reg.registeredBufferBytes -= bytes
+	} else {
+		reg.registeredBufferBytes = 0
+	}
+	if memlockCharged && reg.fixedBufLockedByUID != nil {
+		if cur := reg.fixedBufLockedByUID[uid]; cur > bytes {
+			reg.fixedBufLockedByUID[uid] = cur - bytes
+		} else {
+			delete(reg.fixedBufLockedByUID, uid)
+		}
+	}
+	reg.mu.Unlock()
+}
+
+// registeredBufferBytesCount returns total bytes charged to
+// MaxRegisteredBufferBytes across this sandbox.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) registeredBufferBytesCount() uint64 {
+	if reg == nil {
+		return 0
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.registeredBufferBytes
 }

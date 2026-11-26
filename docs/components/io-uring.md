@@ -346,9 +346,9 @@ With tags (`IORING_FEAT_RSRC_TAGS`), replacing or removing a slot posts a CQE wi
 
 ### 5.2 Fixed Buffers
 
-Linux pins registered buffer pages. The engine instead records `(memory manager, address range)` per buffer and holds `IncUsers` on the registering memory manager. Each access resolves the range through that memory manager with the request's context. This keeps registration savable without pinned host pages and keeps per-sandbox `MemoryFile` accounting exact. Registration charges `RLIMIT_MEMLOCK` when the credentials lack `CAP_IPC_LOCK` and charges `Limits.MaxRegisteredBufferBytes` per sandbox; either excess returns `ENOMEM`.
+Linux pins registered buffer pages. The engine instead records `(memory manager, address range)` per buffer without holding a long-lived user reference on the registering memory manager. Omitting that reference avoids a `Ring` to `MemoryManager` VMA cycle on exit. Each fixed-buffer request borrows `IncUsers` on that memory manager until completion. This keeps registration savable without pinned host pages and keeps per-sandbox `MemoryFile` accounting exact. Registration charges `RLIMIT_MEMLOCK` without `CAP_IPC_LOCK` and charges `Limits.MaxRegisteredBufferBytes` and `Limits.MaxFixedBuffers` per sandbox; any excess returns `ENOMEM`.
 
-`fork` and `execve` behave as with pinned pages, because the held memory manager outlives both. An `munmap` of a registered range returns `EFAULT` to later fixed I/O, where Linux keeps the old pages. `REGISTER_CLONE_BUFFERS` copies table entries and adds one `IncUsers` per source memory manager.
+While the registering memory manager stays live, `fork` sharers resolve fixed buffers through it, matching Linux pinned pages. After `munmap`, or after exit or `execve` drops that memory manager to zero users, later fixed I/O returns `EFAULT`. `REGISTER_CLONE_BUFFERS` shares buffer entries across rings without duplicating byte accounting.
 
 ### 5.3 Provided Buffers
 
@@ -540,6 +540,7 @@ Revisit the default after the liburing gate (M14) passes on all five targets for
 | `MaxInflight` | 65,536 | Sandbox | Bounds active requests and queued overflow CQEs; submission stops, returning `EBUSY` when nothing was submitted. |
 | `MaxWorkers` | 64 | Sandbox | Requests wait in the FIFO worker queue. |
 | `MaxFixedFiles` | 65,536 | Sandbox | Registration returns `ENFILE`; per-ring `RLIMIT_NOFILE` and 1,048,576 caps return `EMFILE`. |
+| `MaxFixedBuffers` | 65,536 | Sandbox | Registration returns `ENOMEM`; per-ring 16,384 cap returns `EINVAL`. |
 | `MaxPersonalities` | 65,536 | Sandbox | Registration returns `ENOMEM`; per-ring `MaxPersonalitiesPerRing` (65,535) returns `EBUSY`. |
 | `MaxPbufGroups` | 4,096 | Sandbox | `PROVIDE_BUFFERS` and `REGISTER_PBUF_RING` return `ENOMEM`. |
 | `MaxPbufLegacyBuffers` | 65,536 | Sandbox | `PROVIDE_BUFFERS` returns `ENOMEM`. |
@@ -756,7 +757,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 | Divergence | gvx Behavior | Linux Behavior |
 | :--- | :--- | :--- |
-| Fixed buffer after `munmap` | Later fixed I/O returns `EFAULT`. | Pinned pages stay usable. |
+| Fixed buffer after `munmap` or registering `MemoryManager` release | Later fixed I/O returns `EFAULT`. | Pinned pages stay usable. |
 | Guest-memory buffer ring after `munmap` or remap | Selection reads the current mapping in the registering memory manager; unmapped pages return `EFAULT`. | Pinned pages stay usable. |
 | Direct descriptor from `ACCEPT` | A transient descriptor appears in the owner's table. | No transient descriptor. |
 | SQPOLL task-bound opcodes | Run as task work on the creator or a sibling sharing its address space and descriptor table; otherwise complete with `ECANCELED`. | Run on the SQPOLL kernel thread. |
