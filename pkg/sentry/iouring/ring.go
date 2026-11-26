@@ -466,7 +466,7 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 // +checklocksexclude:r.mu
 // +checklocksexclude:r.taskrunMu
 func (r *Ring) Release(ctx gvisorctx.Context) {
-	r.stopSQPoll()
+	r.stopSQPoll(ctx)
 
 	r.mu.Lock()
 	r.closed = true

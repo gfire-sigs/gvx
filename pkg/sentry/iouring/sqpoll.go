@@ -69,22 +69,23 @@ func init() {
 // Lock order: mu is a leaf lock; callers never acquire any other engine or
 // kernel lock while holding sqPoll.mu.
 //
-// Shutdown and non-self-deadlock invariant (B-1 / M12-B1):
+// Shutdown and non-self-deadlock invariant (B-1 / B-1a):
 // Every Ring memory access by sqPoll.run occurs inside enterBusy/leaveBusy
-// (tracked by busyWG). Inline opcodes running under SQPOLL (IssueContext.FromSQPoll)
-// never drop external file, MemoryManager, or Ring references synchronously
-// inside busyWG: they attach dropped files/MMs to req (deferred to sub.deferDrop)
-// and offload any target request completion or follow-up queue with TryIncRef.
-// Borrowed and deferred references are released ONLY after setting inDrop=1
-// and calling busyWG.Done(). Consequently, close(ringFD) reaches Ring.Release
-// synchronously and waits for <-sp.done, while any transitive Ring.Release
-// triggered from batch.releaseAll observes inDrop!=0, returns from busyWG.Wait
-// without deadlocking, and lets the poller exit without touching Ring memory.
+// (tracked by busyWG). Each consumeOnce submission batch borrows its own Ring
+// file reference (r.vfsfd.TryIncRef) after enterBusy succeeds and releases it
+// only as the last step of batch.releaseAll after leaveBusy, so no nested
+// DecRef inside busyWG or during external-drop teardown can drop the last ring
+// reference. Release identifies the poller goroutine by context identity
+// (sqPollDropCtx) rather than a shared flag: only a transitive Release invoked
+// by the poller's own final DecRef skips waiting on <-sp.done; every external
+// caller waits on both busyWG.Wait and <-sp.done. Inline opcodes under SQPOLL
+// also defer external file/MM drops and offload target completions as defense
+// in depth.
 //
 // Callers of sqPoll lifecycle helpers:
 //   - validateAndInitSQPoll: New (ring.go)
 //   - Ring.startSQPoll: New (ring.go), registerEnableRings (register.go)
-//   - Ring.stopSQPoll: Ring.Release (ring.go)
+//   - Ring.stopSQPoll: Ring.Release (ring.go), stopSQPollAndCancelPending (sqpoll.go)
 //   - Ring.releaseSQPollResources: Ring.Release (ring.go)
 //   - Ring.onSQPollTaskExit: onTaskExit (exit.go)
 //   - Ring.onSQPollTaskExec: onTaskExec (exit.go)
@@ -95,6 +96,7 @@ type sqPoll struct {
 	ring    *Ring
 	idleDur time.Duration
 	sctx    context.Context
+	dropCtx context.Context
 
 	// Immutable creator identity metadata captured at io_uring_setup.
 	// Refcounted objects (creatorMM, creatorFDTable, creatorFSContext,
@@ -117,8 +119,7 @@ type sqPoll struct {
 	stopCh chan struct{}
 	done   chan struct{}
 
-	dead   atomicbitops.Uint32
-	inDrop atomicbitops.Uint32
+	dead atomicbitops.Uint32
 
 	busyWG sync.WaitGroup
 
@@ -139,6 +140,30 @@ type sqPoll struct {
 	pendingTaskBound []*Request
 }
 
+type sqPollDropCtxKey struct{}
+
+// sqPollDropCtx tags the poller's own final Ring.vfsfd.DecRef so stopSQPoll
+// recognizes self-teardown by per-call context identity without a shared flag.
+type sqPollDropCtx struct {
+	context.Context
+	sp *sqPoll
+}
+
+func (c sqPollDropCtx) Value(key any) any {
+	if key == (sqPollDropCtxKey{}) {
+		return c.sp
+	}
+	return c.Context.Value(key)
+}
+
+func sqPollFromDropCtx(ctx context.Context) *sqPoll {
+	if ctx == nil {
+		return nil
+	}
+	sp, _ := ctx.Value(sqPollDropCtxKey{}).(*sqPoll)
+	return sp
+}
+
 // sqPollBatch holds temporary references borrowed for one SQPOLL submission
 // batch and external references deferred from inline completions.
 type sqPollBatch struct {
@@ -148,6 +173,7 @@ type sqPollBatch struct {
 	mm            *mm.MemoryManager
 	fdTable       *kernel.FDTable
 	deferredDrops []droppedRefs
+	ringRef       bool
 }
 
 // sqPollPrepContext implements PrepContext using the creator's borrowed
@@ -309,6 +335,7 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 		stopCh:  make(chan struct{}),
 		done:    make(chan struct{}),
 	}
+	sp.dropCtx = sqPollDropCtx{Context: sctx, sp: sp}
 
 	t := kernel.TaskFromContext(ctx)
 	if t != nil {
@@ -366,18 +393,18 @@ func (r *Ring) startSQPoll() {
 }
 
 // stopSQPoll signals the SQPOLL goroutine to exit and waits until it can no
-// longer touch Ring memory. When called outside sp's reference-drop phase, it
-// also waits for the goroutine to finish exiting.
+// longer touch Ring memory. Every caller other than the poller's own final
+// batch DecRef (identified by sqPollDropCtx) waits for <-sp.done as well.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
-func (r *Ring) stopSQPoll() {
+func (r *Ring) stopSQPoll(ctx context.Context) {
 	sp := r.sqPoll
 	if sp == nil {
 		return
 	}
-	waitFull := sp.inDrop.Load() == 0
+	waitFull := sqPollFromDropCtx(ctx) != sp
 	sp.dead.Store(1)
 
 	sp.mu.Lock()
@@ -477,7 +504,7 @@ func (r *Ring) onSQPollTaskExec(ctx context.Context, t *kernel.Task) {
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) stopSQPollAndCancelPending(ctx context.Context) {
-	r.stopSQPoll()
+	r.stopSQPoll(ctx)
 	sp := r.sqPoll
 	if sp == nil {
 		return
@@ -764,10 +791,10 @@ func (b *sqPollBatch) deferDrop(d droppedRefs) {
 	}
 }
 
-// releaseAll drops every borrowed and deferred external reference.
+// releaseAll drops every borrowed and deferred external reference, and drops
+// the batch's borrowed Ring reference last via sp.dropCtx.
 //
-// Precondition: caller holds neither busyWG nor any Ring lock and has set
-// sp.inDrop = 1 so any transitive Ring.Release cannot self-deadlock.
+// Precondition: caller holds neither busyWG nor any Ring lock.
 func (b *sqPollBatch) releaseAll() {
 	if b == nil {
 		return
@@ -783,6 +810,10 @@ func (b *sqPollBatch) releaseAll() {
 	if b.mm != nil {
 		b.mm.DecUsers(b.sctx)
 		b.mm = nil
+	}
+	if b.ringRef {
+		b.ringRef = false
+		b.sp.ring.vfsfd.DecRef(b.sp.dropCtx)
 	}
 }
 
@@ -998,22 +1029,31 @@ func (sp *sqPoll) consumeOnce() (submitted int, progressed bool, backlogFull boo
 		return 0, false, false, false
 	}
 
-	batch, isDead := sp.borrowBatch()
-	if isDead {
+	if !r.vfsfd.TryIncRef() {
 		sp.leaveBusy()
 		return 0, false, false, true
 	}
+
+	batch, isDead := sp.borrowBatch()
+	if isDead {
+		sp.leaveBusy()
+		r.vfsfd.DecRef(sp.dropCtx)
+		return 0, false, false, true
+	}
+	batch.ringRef = true
 
 	headBefore := r.loadPrivateSQHead()
 	n, err := r.submitInternal(batch.ctx, nil, batch, r.sqEntries)
 	headAfter := r.loadPrivateSQHead()
 
-	// Release borrowed and deferred references strictly after leaving busyWG
-	// with inDrop=1 so a transitive Ring.Release cannot self-deadlock (B-1 / M12-B1).
-	sp.inDrop.Store(1)
+	// Release borrowed and deferred references strictly after leaving busyWG.
+	// batch.ringRef is dropped last via sp.dropCtx so no earlier DecRef inside
+	// busyWG or releaseAll can drop the last reference to r (Invariant B-1a).
 	sp.leaveBusy()
 	batch.releaseAll()
-	sp.inDrop.Store(0)
+	if sp.isStopping() {
+		return n, headAfter != headBefore, false, true
+	}
 
 	if err == linuxerr.EBUSY {
 		return n, headAfter != headBefore, true, false

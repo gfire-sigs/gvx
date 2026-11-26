@@ -288,6 +288,10 @@ func TestSQPollUntrustedTailAndBacklogFullStopCleanly(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Ring.Release hung against untrusted sq.tail")
 	}
+	deadline = time.Now().Add(2 * time.Second)
+	for registryFor(k).sqPollActiveCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if got := registryFor(k).sqPollActiveCount(); got != 0 {
 		t.Fatalf("sqPollActiveCount after Release = %d, want 0", got)
 	}

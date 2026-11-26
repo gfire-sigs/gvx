@@ -513,22 +513,22 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 }
 
 // disarmLinkTimeout cancels an attached LINK_TIMEOUT when its master finishes
-// before expiry.
+// before expiry. It forwards fromTimer and out so disarming never destroys a
+// timer or runs follow-up drops synchronously from NotifyTimer or inside a
+// nested finalizeCollect.
 //
 // +checklocksexclude:r.mu
-func (r *Ring) disarmLinkTimeout(ctx context.Context, lt *Request) {
+func (r *Ring) disarmLinkTimeout(ctx context.Context, lt *Request, fromTimer bool, out *followUpQueue) {
 	if lt == nil {
 		return
 	}
 	lt.cancelled.Store(1)
 	// Case 1: lt is already armed in reqWaiting.
-	if lt.tryEnterIssuingFromWaiting() {
-		lt.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
-		return
-	}
 	// Case 2: lt was never armed (master cancelled while still reqDeferred).
-	if lt.tryEnterIssuingFromDeferred() || lt.tryEnterIssuingFromPrepared() {
-		lt.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
+	if lt.tryEnterIssuingFromWaiting() || lt.tryEnterIssuingFromDeferred() || lt.tryEnterIssuingFromPrepared() {
+		if lt.tryWinCompletionFromIssuing() {
+			lt.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, fromTimer, out)
+		}
 		return
 	}
 	// Case 3: lt already expired or completed.
@@ -731,14 +731,22 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 	ts := target.timeout
 	if ts == nil || ts.timer == nil {
 		if target.tryWaitFromIssuing() && target.cancelled.Load() != 0 {
-			target.cancel(ic.Ctx)
+			if ic.FromSQPoll {
+				target.cancelOffload(ic.Ctx)
+			} else {
+				target.cancel(ic.Ctx)
+			}
 		}
 		return Result{Err: linuxerr.EINVAL}
 	}
 	if ts.isMultishot {
 		if args.Flags&linux.IORING_TIMEOUT_ABS != 0 || (args.TS.Sec == 0 && args.TS.Nsec == 0) {
 			if target.tryWaitFromIssuing() && target.cancelled.Load() != 0 {
-				target.cancel(ic.Ctx)
+				if ic.FromSQPoll {
+					target.cancelOffload(ic.Ctx)
+				} else {
+					target.cancel(ic.Ctx)
+				}
 			}
 			return Result{Err: linuxerr.EINVAL}
 		}
@@ -756,7 +764,11 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 				res = Result{Err: linuxerr.EALREADY}
 			}
 		}
-		target.finishFromIssuing(ic.Ctx, res, true)
+		if ic.FromSQPoll {
+			target.finishFromIssuingTimer(ic.Ctx, res)
+		} else {
+			target.finishFromIssuing(ic.Ctx, res, true)
+		}
 		return Result{Res: 0}
 	}
 
@@ -764,11 +776,15 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 	ts.timer.SetWithClock(clock, setting, nil)
 	if target.tryWaitFromIssuing() {
 		if target.cancelled.Load() != 0 {
-			target.cancel(ic.Ctx)
+			if ic.FromSQPoll {
+				target.cancelOffload(ic.Ctx)
+			} else {
+				target.cancel(ic.Ctx)
+			}
 			return Result{Res: 0}
 		}
 		if ts.fired.Swap(0) != 0 && target.tryEnterIssuingFromWaiting() {
-			target.handleTimeoutExpiry(ic.Ctx, 1, false)
+			target.handleTimeoutExpiry(ic.Ctx, 1, ic.FromSQPoll)
 		}
 	}
 	return Result{Res: 0}

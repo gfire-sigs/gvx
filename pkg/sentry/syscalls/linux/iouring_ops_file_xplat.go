@@ -492,7 +492,11 @@ func resolveSpliceInFile(ic *iouring.IssueContext, req *iouring.Request, args *s
 		return nil, linuxerr.EBADF
 	}
 	if _, isRing := iouring.FromFile(inFile); isRing {
-		inFile.DecRef(ic.Ctx)
+		if ic.Task == nil {
+			req.DeferFileDrop(inFile)
+		} else {
+			inFile.DecRef(ic.Ctx)
+		}
 		return nil, linuxerr.EINVAL
 	}
 	args.inFile = inFile

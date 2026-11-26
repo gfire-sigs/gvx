@@ -206,7 +206,7 @@ func issueAsyncCancel(ic *IssueContext, req *Request) Result {
 				ic.WroteToCQ = true
 			}
 			if nodeFile != nil {
-				if ic.FromSQPoll {
+				if ic.Task == nil {
 					req.DeferFileDrop(nodeFile)
 				} else {
 					nodeFile.DecRef(ic.Ctx)
@@ -215,7 +215,7 @@ func issueAsyncCancel(ic *IssueContext, req *Request) Result {
 			return
 		}
 		if file != nil {
-			if ic.FromSQPoll {
+			if ic.Task == nil {
 				req.DeferFileDrop(file)
 			} else {
 				file.DecRef(ic.Ctx)

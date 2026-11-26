@@ -312,7 +312,7 @@ func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			r.disarmLinkTimeout(ctx, lt)
+			r.disarmLinkTimeout(ctx, lt, false, nil)
 		}()
 		close(start)
 		wg.Wait()
