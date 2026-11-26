@@ -677,45 +677,6 @@ func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task, cancelA
 	}
 }
 
-// spawnPollFallback runs a non-ring IORING_OP_POLL_ADD wakeup on the worker
-// pool after its submitting task exited, matching Linux io_fallback_req_func
-// (io_uring/io_uring.c:245-260,1093-1129). It runs with SupervisorContext and
-// Task == nil so it never touches the exited task, its FDTable, or its MM.
-func (r *Ring) spawnPollFallback(req *Request) {
-	if r == nil || req == nil {
-		return
-	}
-	if !r.vfsfd.TryIncRef() {
-		return
-	}
-	r.submitWorker(func() {
-		ctx := gvisorctx.Background()
-		if r.k != nil {
-			ctx = r.k.SupervisorContext()
-		}
-		defer r.vfsfd.DecRef(ctx)
-		if !req.tryEnterIssuingFromQueued() {
-			return
-		}
-		if req.cancelled.Load() != 0 {
-			req.finishFromIssuing(ctx, req.canceledResult(ctx, false), true)
-			return
-		}
-		req.woken.Store(0)
-		ic := &IssueContext{
-			Ctx:       ctx,
-			Task:      nil,
-			Ring:      r,
-			IsRegular: req.isRegular,
-		}
-		res := req.desc.Issue(ic, req)
-		if res.Parked {
-			return
-		}
-		req.finishFromIssuing(ctx, res, true)
-	})
-}
-
 // CheckSingleIssuer enforces IORING_SETUP_SINGLE_ISSUER for t, returning EEXIST
 // when t differs from the bound creator (or enabler under R_DISABLED).
 //

@@ -17,7 +17,6 @@ package iouring
 import (
 	"slices"
 
-	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -391,21 +390,18 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 	if tc.exited {
 		req.finishEnqueue()
 		tc.mu.Unlock()
-		if !req.trackInflight && req.cancelled.Load() == 0 {
+		if !req.trackInflight && req.cancelled.Load() == 0 && r.deferTaskrun {
 			tgAlive := tc.task != nil && tc.task.ThreadGroup() != nil && tc.task.ThreadGroup().HasNonExitingTasks()
 			if tgAlive || !req.chainPinsProcess {
-				if req.SQE.Opcode == linux.IORING_OP_POLL_ADD {
-					r.spawnPollFallback(req)
-					return
-				}
-				if r.deferTaskrun {
-					// Leave non-tracked DEFER_TASKRUN requests parked in reqQueued
-					// with no CQE posted while the owner thread group still has live
-					// tasks or no chain member pins its MM or FDTable.
-					return
-				}
+				// Leave non-tracked DEFER_TASKRUN requests parked in reqQueued
+				// with no CQE posted while the owner thread group still has live
+				// tasks or no chain member pins its MM or FDTable.
+				return
 			}
 		}
+		// Post-exit wakes for surviving POLL_ADD requests complete with
+		// -ECANCELED, matching Linux v6.12 io_uring/poll.c:268-269
+		// (PF_EXITING in io_poll_check_events).
 		req.spawnCancel()
 		return
 	}

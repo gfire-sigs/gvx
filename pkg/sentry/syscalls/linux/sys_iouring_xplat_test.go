@@ -3902,21 +3902,22 @@ func TestIOUringTaskExitPreservesStandaloneTimeoutAndNonRingPollCancelsRingPoll(
 			return fmt.Errorf("post-exit cqes = %v, want 7201:%d 7202:%d 7203:%d", got, wantCanceled, wantCanceled, wantETIME)
 		}
 
-		// Non-ring POLL_ADD(pipeRead) must still be armed and complete with POLLIN.
+		// Non-ring POLL_ADD(pipeRead) survives exit and completes with -ECANCELED
+		// on its next wake (Linux v6.12 io_uring/poll.c:268-269 PF_EXITING).
 		wFile := task.GetFile(pipeWrite)
 		defer wFile.DecRef(task)
 		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("x")), vfs.WriteOptions{}); err != nil {
 			return err
 		}
 		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
-			return fmt.Errorf("wait fallback poll CQE: %w", err)
+			return fmt.Errorf("wait post-exit poll CQE: %w", err)
 		}
 		cqe3, err := getUserCQE(task, ringsAddr, params, 3)
 		if err != nil {
 			return err
 		}
-		if cqe3.UserData != 7204 || cqe3.Res&linux.POLLIN == 0 {
-			return fmt.Errorf("cqe[3] = %+v, want UserData=7204 POLLIN", cqe3)
+		if cqe3.UserData != 7204 || cqe3.Res != wantCanceled {
+			return fmt.Errorf("cqe[3] = %+v, want UserData=7204 -ECANCELED (%d)", cqe3, wantCanceled)
 		}
 		return nil
 	})

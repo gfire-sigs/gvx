@@ -764,7 +764,8 @@ func testIntExitPollSpliceFixed() error {
 	}
 
 	// Thread exit cancels task-bound SPLICE (5002) and READ (5003) with -ECANCELED,
-	// while non-ring POLL_ADD (5001) survives and fires when pipe data arrives.
+	// while non-ring POLL_ADD (5001) survives exit and completes with -ECANCELED
+	// once pipe data wakes it (Linux v6.12 io_uring/poll.c:268-269 PF_EXITING).
 	if errno := waitCQETimeout(r, 2, 5*time.Second); errno != 0 {
 		return fmt.Errorf("wait 2 ECANCELED after exit: %v", errno)
 	}
@@ -789,8 +790,8 @@ func testIntExitPollSpliceFixed() error {
 	}
 	c := r.readCQE(head + 2)
 	r.setCQHead(head + 3)
-	if c.UserData != 5001 || c.Res&pollIn == 0 {
-		return fmt.Errorf("surviving poll CQE = %+v, want UserData=5001 POLLIN", c)
+	if c.UserData != 5001 || c.Res != wantCancel {
+		return fmt.Errorf("surviving poll CQE = %+v, want UserData=5001 -ECANCELED (%d)", c, wantCancel)
 	}
 	return nil
 }

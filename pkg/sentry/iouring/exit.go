@@ -32,13 +32,15 @@ func init() {
 // Task-exit cancellation invariant (M4 / Linux io_uring_cancel_generic):
 // Before scanning live rings, markExitedAndDrain sets tc.exited = true under
 // tc.mu and drains tc.pending and tc.deferred. Surviving non-ring POLL_ADD
-// requests drained from tc or waking after tc.exited run via spawnPollFallback
-// on SupervisorContext without touching t, its FDTable, or its MM. Standalone
-// timeouts and regular-file worker requests (holding submit-time file and MM
-// references in capturedIdentity) also survive normal thread exit and complete
-// or cancel on Ring.Release. Every other request owned by t (including
-// inflight-tracked ring-fd operations, linked chains containing one, and
-// task-bound pollable I/O) either:
+// requests stay armed across task exit and complete with -ECANCELED when their
+// watched file next becomes ready (or immediately if already queued in tc),
+// matching Linux v6.12 io_uring/poll.c:268-269 (PF_EXITING in
+// io_poll_check_events). Standalone timeouts and regular-file worker requests
+// (holding submit-time file and MM references in capturedIdentity) also survive
+// normal thread exit while a sibling task lives and complete or cancel on
+// Ring.Release. Every other request owned by t (including inflight-tracked
+// ring-fd operations, linked chains containing one, and task-bound pollable
+// I/O) either:
 //   - acquires tc.mu before markExitedAndDrain, publishing reqQueued before
 //     onTaskExit scans Ring.inflight and cancels req, or
 //   - acquires tc.mu after markExitedAndDrain, observes tc.exited == true,
@@ -57,7 +59,7 @@ func init() {
 // Callers:
 //   - kernel.Task.runTaskExitHooks (pkg/sentry/kernel/task_run.go)
 //   - Registry.snapshotRings, taskCtx.markExitedAndDrain,
-//     Ring.cancelTaskRequests, Ring.spawnPollFallback, Request.cancel
+//     Ring.cancelTaskRequests, Request.cancel
 func onTaskExit(t *kernel.Task) {
 	if t == nil {
 		return
@@ -72,7 +74,6 @@ func onTaskExit(t *kernel.Task) {
 	}
 
 	sctx := k.SupervisorContext()
-	tgAlive := t.ThreadGroup() != nil && t.ThreadGroup().HasNonExitingTasks()
 
 	// Mark tc exited, clear queued task work, and detach registered ring fds
 	// before scanning live rings so no concurrent callback re-queues onto t.
@@ -83,8 +84,10 @@ func onTaskExit(t *kernel.Task) {
 		for _, req := range drained {
 			if req.ring != nil && req.ring.vfsfd.TryIncRef() {
 				req.ring.decPendingTaskWork()
-				if req.SQE.Opcode == linux.IORING_OP_POLL_ADD && !req.trackInflight && (tgAlive || !req.chainPinsProcess) {
-					req.ring.spawnPollFallback(req)
+				if req.SQE.Opcode == linux.IORING_OP_POLL_ADD && !req.trackInflight {
+					// Already-woken surviving POLL_ADD completes with -ECANCELED
+					// on owner exit (Linux io_uring/poll.c:268-269).
+					req.spawnCancel()
 				}
 				req.ring.vfsfd.DecRef(sctx)
 			}
