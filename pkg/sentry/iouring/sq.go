@@ -358,6 +358,7 @@ func (r *Ring) dispatchSQE(ctx context.Context, t *kernel.Task, sqe linux.IOUrin
 	}
 	req.id = id
 	if t != nil {
+		req.ownerTask = t
 		req.ownerTaskCtx = r.registry.acquireTaskCtx(t)
 	}
 

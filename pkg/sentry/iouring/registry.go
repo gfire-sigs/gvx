@@ -90,6 +90,9 @@ type Registry struct {
 	rings int
 
 	// +checklocks:mu
+	ringSet map[*Ring]bool
+
+	// +checklocks:mu
 	inflight int
 
 	// +checklocks:mu
@@ -101,6 +104,9 @@ type Registry struct {
 func (reg *Registry) afterLoad(_ context.Context) {
 	reg.mu.Lock()
 	maxW := reg.limits.MaxWorkers
+	if reg.ringSet == nil {
+		reg.ringSet = make(map[*Ring]bool)
+	}
 	if reg.tasks == nil {
 		reg.tasks = make(map[*kernel.Task]*taskCtx)
 	}
@@ -112,6 +118,7 @@ func newRegistry() *Registry {
 	def := DefaultLimits()
 	return &Registry{
 		limits:  def,
+		ringSet: make(map[*Ring]bool),
 		tasks:   make(map[*kernel.Task]*taskCtx),
 		workers: newWorkerPool(def.MaxWorkers),
 	}
@@ -259,6 +266,56 @@ func (reg *Registry) tryAcquireRing() error {
 	}
 	reg.rings++
 	return nil
+}
+
+// registerRing records r in the sandbox's live ring set after initialization.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) registerRing(r *Ring) {
+	if reg == nil || r == nil {
+		return
+	}
+	reg.mu.Lock()
+	if reg.ringSet == nil {
+		reg.ringSet = make(map[*Ring]bool)
+	}
+	reg.ringSet[r] = true
+	reg.mu.Unlock()
+}
+
+// unregisterRing removes r from the sandbox's live ring set during Release.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) unregisterRing(r *Ring) {
+	if reg == nil || r == nil {
+		return
+	}
+	reg.mu.Lock()
+	delete(reg.ringSet, r)
+	reg.mu.Unlock()
+}
+
+// snapshotRings returns every live ring in reg with an acquired vfsfd
+// reference that the caller must release via DecRef.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) snapshotRings() []*Ring {
+	if reg == nil {
+		return nil
+	}
+	reg.mu.Lock()
+	if len(reg.ringSet) == 0 {
+		reg.mu.Unlock()
+		return nil
+	}
+	out := make([]*Ring, 0, len(reg.ringSet))
+	for r := range reg.ringSet {
+		if r.vfsfd.TryIncRef() {
+			out = append(out, r)
+		}
+	}
+	reg.mu.Unlock()
+	return out
 }
 
 // releaseRing releases one ring slot back to the sandbox budget.

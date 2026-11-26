@@ -308,6 +308,8 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 		return nil, err
 	}
 
+	reg.registerRing(r)
+
 	params.SqEntries = numSqEntries
 	params.CqEntries = numCqEntries
 	params.SqOff = sqOff
@@ -388,7 +390,33 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.clearEventFD(ctx)
 	r.mem.release()
+	r.registry.unregisterRing(r)
 	r.registry.releaseRing()
+}
+
+// cancelTaskRequests cancels every in-flight request on r owned by t.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task) {
+	if t == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	var owned []*Request
+	for _, req := range r.inflight {
+		if req.ownerTask == t {
+			owned = append(owned, req)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, req := range owned {
+		req.cancel(ctx)
+	}
 }
 
 // CheckSingleIssuer enforces IORING_SETUP_SINGLE_ISSUER for t, returning EEXIST

@@ -200,6 +200,7 @@ func (reg *Registry) StateFields() []string {
 	return []string{
 		"limits",
 		"rings",
+		"ringSet",
 		"inflight",
 		"tasks",
 	}
@@ -212,16 +213,18 @@ func (reg *Registry) StateSave(stateSinkObject state.Sink) {
 	reg.beforeSave()
 	stateSinkObject.Save(0, &reg.limits)
 	stateSinkObject.SaveInt(1, &reg.rings)
-	stateSinkObject.SaveInt(2, &reg.inflight)
-	stateSinkObject.Save(3, &reg.tasks)
+	stateSinkObject.Save(2, &reg.ringSet)
+	stateSinkObject.SaveInt(3, &reg.inflight)
+	stateSinkObject.Save(4, &reg.tasks)
 }
 
 // +checklocksignore
 func (reg *Registry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &reg.limits)
 	stateSourceObject.LoadInt(1, &reg.rings)
-	stateSourceObject.LoadInt(2, &reg.inflight)
-	stateSourceObject.Load(3, &reg.tasks)
+	stateSourceObject.Load(2, &reg.ringSet)
+	stateSourceObject.LoadInt(3, &reg.inflight)
+	stateSourceObject.Load(4, &reg.tasks)
 	stateSourceObject.AfterLoadTo(reg)
 }
 

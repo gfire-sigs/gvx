@@ -22,6 +22,7 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
@@ -58,8 +59,9 @@ type Request struct {
 	id        capturedIdentity
 	isRegular bool
 
-	desc         OpDesc   `state:"nosave"`
-	ownerTaskCtx *taskCtx `state:"nosave"`
+	desc         OpDesc       `state:"nosave"`
+	ownerTask    *kernel.Task `state:"nosave"`
+	ownerTaskCtx *taskCtx     `state:"nosave"`
 
 	state          atomicbitops.Uint32 `state:"nosave"`
 	woken          atomicbitops.Uint32 `state:"nosave"`

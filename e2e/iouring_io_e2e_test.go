@@ -49,6 +49,10 @@ func TestE2EIOUringIO(t *testing.T) {
 		"defer-coop-epoll-eventfd",
 		"nonblock-and-rwf-nowait",
 		"batch-issue-error-and-errnos",
+		"exit-cancels-armed-read",
+		"exit-keeps-other-owner",
+		"exit-process-inherited-ring",
+		"exec-cancels-armed-read",
 	}
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {

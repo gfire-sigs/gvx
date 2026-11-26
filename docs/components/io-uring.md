@@ -254,7 +254,7 @@ Workers are short-lived goroutines, one per running request, bounded by a per-sa
 
 ### 3.6 Task Exit, Exec, and Fork
 
-`Task.taskWork` is dropped when a task exits, so pending retries of an exiting owner need an explicit hook. Before M4 adds that hook, if an owner exits with an armed request while another task keeps the ring open, the armed request stays in `Ring.inflight` until `Ring.Release` cancels it when the last ring reference drops (or until a readiness wake queues it on the exited task, where `Ring.Release` later cancels it). M4 adds `kernel.RegisterTaskExitHook` and calls the hooks in `task_run.go` when `runState` becomes nil, before the goroutine leaves `runningGoroutines`. The engine hook cancels every request that the task owns across all rings of the sandbox, posting `ECANCELED` CQEs that other tasks observe. Requests whose target descriptor is an `io_uring` file are refused with `EINVAL` unless the opcode explicitly permits ring targets, preventing ring-on-ring reference cycles.
+`Task.taskWork` is dropped when a task exits, so pending retries of an exiting owner need an explicit hook. `kernel.RegisterTaskExitHook` registers an engine hook called from `task_run.go` when `runState` becomes nil, before the goroutine leaves `runningGoroutines`. The engine hook marks the task's `taskCtx` exited, drains queued task work, cancels every request that the task owns across all live rings of the sandbox, posts `ECANCELED` CQEs that other tasks observe, and prunes the idle `taskCtx`. Requests whose target descriptor is an `io_uring` file are refused with `EINVAL` unless the opcode explicitly permits ring targets, preventing ring-on-ring reference cycles.
 
 | Event | Engine Behavior |
 | :--- | :--- |

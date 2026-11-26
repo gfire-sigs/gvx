@@ -87,6 +87,21 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("DONE")
+	case "exit-child":
+		if err := runExitChild(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "exit-child: %v\n", err)
+			os.Exit(1)
+		}
+	case "exec-stage1":
+		if err := runExecStage1(); err != nil {
+			fmt.Fprintf(os.Stderr, "exec-stage1: %v\n", err)
+			os.Exit(1)
+		}
+	case "exec-stage2":
+		if err := runExecStage2(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "exec-stage2: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		area := os.Args[1]
 		if !runArea(area) {

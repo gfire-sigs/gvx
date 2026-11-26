@@ -3123,3 +3123,231 @@ func TestIOUringEventFDTwoConsumersNoLostWakeup(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringTaskExitHookCancelsArmedAndKeepsOtherOwner(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-m4-exit-hook")
+	var (
+		ringFD    int32
+		params    linux.IOUringParams
+		ringsAddr hostarch.Addr
+		sqesAddr  hostarch.Addr
+		pipeReadA int32
+		pipeReadB int32
+		pipeWrtA  int32
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, sqesAddr, err = setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		if err := pipe2(task, h.scratch+256, 0); err != nil {
+			return err
+		}
+		var pBuf [8]byte
+		if _, err := task.CopyInBytes(h.scratch+256, pBuf[:]); err != nil {
+			return err
+		}
+		pipeReadA = int32(hostarch.ByteOrder.Uint32(pBuf[0:4]))
+		pipeWrtA = int32(hostarch.ByteOrder.Uint32(pBuf[4:8]))
+
+		if err := pipe2(task, h.scratch+272, 0); err != nil {
+			return err
+		}
+		if _, err := task.CopyInBytes(h.scratch+272, pBuf[:]); err != nil {
+			return err
+		}
+		pipeReadB = int32(hostarch.ByteOrder.Uint32(pBuf[0:4]))
+
+		// Surviving leader arms a read on pipe A.
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              pipeReadA,
+			AddrOrSpliceOff: uint64(h.scratch + 512),
+			Len:             16,
+			UserData:        4201,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("leader arm read = (%d, %v), want (1, nil)", n, err)
+		}
+		return nil
+	})
+
+	// Spawn a second real process sharing the same FDTable (and ringFD) that
+	// arms a read on pipe B and exits immediately, firing Task.runTaskExitHooks.
+	sctx := h.k.SupervisorContext()
+	fdt := h.task.FDTable()
+	fdt.IncRef()
+	mntns := h.task.MountNamespace()
+	mntns.IncRef()
+	childTG, childTID, err := h.k.CreateProcess(kernel.CreateProcessArgs{
+		Filename:             "/init",
+		Argv:                 []string{"/init"},
+		WorkingDirectory:     "/",
+		Credentials:          h.task.Credentials(),
+		FDTable:              fdt,
+		MountNamespace:       mntns,
+		Limits:               h.task.Limits(),
+		MaxSymlinkTraversals: linux.MaxSymlinkTraversals,
+		UTSNamespace:         h.k.RootUTSNamespace(),
+		IPCNamespace:         h.k.RootIPCNamespace(),
+		PIDNamespace:         h.k.RootPIDNamespace(),
+		Origin:               kernel.OriginExec,
+	})
+	fdt.DecRef(sctx)
+	if err != nil {
+		mntns.DecRef(sctx)
+		t.Fatalf("CreateProcess(child): %v", err)
+	}
+	childTask := childTG.Leader()
+	childTask.Start(childTID)
+	childDone := make(chan error, 1)
+	childTask.RegisterWork(ioUringTaskWork(func(ct *kernel.Task) {
+		defer func() {
+			ct.PrepareExit(linux.WaitStatusExit(0))
+		}()
+		bufAddr, err := ct.MemoryManager().MMap(ct, memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		})
+		if err != nil {
+			childDone <- err
+			return
+		}
+		rFile := ct.GetFile(ringFD)
+		if rFile == nil {
+			childDone <- fmt.Errorf("child GetFile(ringFD) nil")
+			return
+		}
+		defer rFile.DecRef(ct)
+		// Map ring in child to submit SQE index 1.
+		ringsOpts := memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Offset:   linux.IORING_OFF_SQ_RING,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		}
+		if err := rFile.ConfigureMMap(ct, &ringsOpts); err != nil {
+			childDone <- err
+			return
+		}
+		cRings, err := ct.MemoryManager().MMap(ct, ringsOpts)
+		if ringsOpts.MappingIdentity != nil {
+			ringsOpts.MappingIdentity.DecRef(ct)
+		}
+		if err != nil {
+			childDone <- err
+			return
+		}
+		sqesOpts := memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Offset:   linux.IORING_OFF_SQES,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		}
+		if err := rFile.ConfigureMMap(ct, &sqesOpts); err != nil {
+			childDone <- err
+			return
+		}
+		cSQEs, err := ct.MemoryManager().MMap(ct, sqesOpts)
+		if sqesOpts.MappingIdentity != nil {
+			sqesOpts.MappingIdentity.DecRef(ct)
+		}
+		if err != nil {
+			childDone <- err
+			return
+		}
+		if err := putUserSQE(ct, cSQEs, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              pipeReadB,
+			AddrOrSpliceOff: uint64(bufAddr),
+			Len:             16,
+			UserData:        4202,
+		}); err != nil {
+			childDone <- err
+			return
+		}
+		if err := putUserU32(ct, cRings+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			childDone <- err
+			return
+		}
+		if n, _, err := ioUringEnterXplat(ct, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1},
+		}); err != nil || n != 1 {
+			childDone <- fmt.Errorf("child arm read = (%d, %v), want (1, nil)", n, err)
+			return
+		}
+		childDone <- nil
+	}))
+	childTask.Interrupt()
+	if err := <-childDone; err != nil {
+		t.Fatalf("child setup: %v", err)
+	}
+	// Terminate the child task so Task.run hits runState==nil and fires TaskExitHook.
+	_ = h.k.SendExternalSignalThreadGroup(childTG, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+
+	// Surviving leader must receive -ECANCELED for child's armed read, while
+	// leader's own armed read stays alive until pipe A is written.
+	h.run(t, func(task *kernel.Task) error {
+		tsAddr := h.scratch + 768
+		extAddr := h.scratch + 832
+		ts := linux.Timespec{Sec: 2}
+		if _, err := ts.CopyOut(task, tsAddr); err != nil {
+			return err
+		}
+		var extBuf [24]byte
+		extArg := linux.IOUringGeteventsArg{Ts: uint64(tsAddr)}
+		extArg.MarshalBytes(extBuf[:])
+		if _, err := task.CopyOutBytes(extAddr, extBuf[:]); err != nil {
+			return err
+		}
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1},
+			{Value: linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG},
+			{Value: uintptr(extAddr)}, {Value: 24},
+		}); err != nil {
+			return fmt.Errorf("wait for child exit ECANCELED: %w", err)
+		}
+		cqe0, err := getUserCQE(task, ringsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe0.UserData != 4202 || cqe0.Res != -int32(linuxerr.ECANCELED.Errno()) {
+			return fmt.Errorf("cqe[0] = %+v, want UserData=4202 Res=-ECANCELED", cqe0)
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 1); err != nil {
+			return err
+		}
+
+		// Write pipe A and verify leader's read still completes normally.
+		wFile := task.GetFile(pipeWrtA)
+		defer wFile.DecRef(task)
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("kept")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1},
+			{Value: linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG},
+			{Value: uintptr(extAddr)}, {Value: 24},
+		}); err != nil {
+			return fmt.Errorf("wait for surviving leader read: %w", err)
+		}
+		cqe1, err := getUserCQE(task, ringsAddr, params, 1)
+		if err != nil {
+			return err
+		}
+		if cqe1.UserData != 4201 || cqe1.Res != 4 {
+			return fmt.Errorf("cqe[1] = %+v, want UserData=4201 Res=4", cqe1)
+		}
+		return nil
+	})
+}

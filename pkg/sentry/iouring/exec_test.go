@@ -922,3 +922,103 @@ func TestClearEnterWakeChNotifiesDeferredRing(t *testing.T) {
 	tc.mu.Unlock()
 	ring.decPendingTaskWork()
 }
+
+func TestTaskExitRacesNotifyEventAndRingRelease(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-m4-exit-race")
+	k.IOUringEnabled = true
+
+	const rounds = 16
+	for round := range rounds {
+		params := linux.IOUringParams{
+			Flags: linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG,
+		}
+		ringFD, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("round %d: New: %v", round, err)
+		}
+		ring, _ := FromFile(ringFD)
+		view := mapGuestRingView(t, ctx, ringFD, params)
+
+		efdFile, err := eventfd.New(ctx, k.VFS(), 0, false, linux.EFD_NONBLOCK)
+		if err != nil {
+			ringFD.DecRef(ctx)
+			t.Fatalf("round %d: eventfd.New: %v", round, err)
+		}
+		efd := efdFile.Impl().(*eventfd.EventFileDescription)
+
+		exitingTask := new(kernel.Task)
+		tc := ring.registry.acquireTaskCtx(exitingTask)
+		if err := ring.registry.tryReserveInflight(); err != nil {
+			tc.release(ring.registry)
+			efdFile.DecRef(ctx)
+			ringFD.DecRef(ctx)
+			t.Fatalf("round %d: tryReserveInflight: %v", round, err)
+		}
+		efdFile.IncRef()
+		req := &Request{
+			SQE:          linux.IOUringSqe{UserData: uint64(4100 + round)},
+			ring:         ring,
+			file:         efdFile,
+			ownerTask:    exitingTask,
+			ownerTaskCtx: tc,
+			desc: OpDesc{
+				Name:     "TEST_EXIT_POLL",
+				Class:    ClassPoll,
+				PollMask: waiter.ReadableEvents,
+			},
+		}
+		req.state.Store(reqPrepared)
+		if !req.tryEnterIssuingFromPrepared() {
+			t.Fatalf("round %d: tryEnterIssuingFromPrepared failed", round)
+		}
+		if !ring.registerInflight(req) {
+			t.Fatalf("round %d: registerInflight failed", round)
+		}
+		req.armPoll(ctx)
+
+		// Race real eventfd Signal (NotifyEvent -> tc.enqueue) against
+		// task exit cancellation (markExitedAndDrain + cancelTaskRequests).
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = efd.Signal(1)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			drained := tc.markExitedAndDrain()
+			for _, d := range drained {
+				d.ring.decPendingTaskWork()
+			}
+			ring.cancelTaskRequests(ctx, exitingTask)
+			ring.registry.pruneTaskCtxIfEmpty(tc)
+		}()
+		close(start)
+		wg.Wait()
+
+		ring.inflightWG.Wait()
+		if gotTail := view.loadWord(params.CqOff.Tail); gotTail != 1 {
+			t.Fatalf("round %d: cq.tail = %d, want 1", round, gotTail)
+		}
+		cqe := view.readCQE(0)
+		if cqe.UserData != uint64(4100+round) || cqe.Res != -int32(linuxerr.ECANCELED.Errno()) {
+			t.Fatalf("round %d: cqe = %+v, want UserData=%d Res=-ECANCELED", round, cqe, 4100+round)
+		}
+		if got := ring.registry.taskCtxCount(); got != 0 {
+			t.Fatalf("round %d: taskCtxCount after task exit = %d, want 0", round, got)
+		}
+
+		ringFD.DecRef(ctx)
+		efdFile.DecRef(ctx)
+		deadline := time.Now().Add(2 * time.Second)
+		for ring.registry.ringCount() != 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if got := ring.registry.ringCount(); got != 0 {
+			t.Fatalf("round %d: ringCount = %d, want 0", round, got)
+		}
+	}
+}

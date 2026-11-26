@@ -68,6 +68,12 @@ type taskCtx struct {
 	// +checklocks:mu
 	pruned bool `state:"nosave"`
 
+	// exited marks the owning task as exiting so concurrent NotifyEvent calls
+	// do not re-queue onto tc or call Task.RegisterWork.
+	//
+	// +checklocks:mu
+	exited bool `state:"nosave"`
+
 	// enterWakeCh wakes an active Ring.Wait call on task without calling
 	// Task.Interrupt.
 	//
@@ -151,6 +157,32 @@ func (tc *taskCtx) clearEnterWakeCh(ch chan struct{}) (bool, []*Ring) {
 	return hasPending, deferredRings
 }
 
+// markExitedAndDrain marks tc exited under tc.mu and returns all previously
+// queued requests so onTaskExit can balance pendingTaskWork counters before
+// cancelling the task's requests across all rings.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) markExitedAndDrain() []*Request {
+	if tc == nil {
+		return nil
+	}
+	tc.mu.Lock()
+	tc.exited = true
+	var drained []*Request
+	if len(tc.pending) > 0 {
+		drained = append(drained, tc.pending...)
+		tc.pending = nil
+	}
+	if len(tc.deferred) > 0 {
+		drained = append(drained, tc.deferred...)
+		tc.deferred = nil
+	}
+	tc.registered = false
+	tc.enterWakeCh = nil
+	tc.mu.Unlock()
+	return drained
+}
+
 // enqueue appends req to tc and notifies the owner according to the ring's
 // task-work delivery mode.
 //
@@ -158,7 +190,7 @@ func (tc *taskCtx) clearEnterWakeCh(ch chan struct{}) (bool, []*Ring) {
 // complete req or allow Ring.Release to unmap ring memory until enqueue
 // publishes reqQueued via req.finishEnqueue.
 //
-// Lock invariant I7: acquires only leaf Ring.taskrunMu, tc.mu, and
+// Lock invariant I7: acquires only tc.mu, leaf Ring.taskrunMu, and
 // Task.taskWorkMu.
 //
 // +checklocksexclude:tc.mu
@@ -171,9 +203,15 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 		return
 	}
 	r := req.ring
-	r.incPendingTaskWork()
 
 	tc.mu.Lock()
+	if tc.exited {
+		req.finishEnqueue()
+		tc.mu.Unlock()
+		go req.cancel(nil)
+		return
+	}
+	r.incPendingTaskWork()
 	if r.deferTaskrun {
 		tc.deferred = append(tc.deferred, req)
 		wakeCh := tc.enterWakeCh

@@ -89,6 +89,7 @@ func (t *Task) run(threadID uintptr) {
 		t.doStop()
 		t.runState = t.runState.execute(t)
 		if t.runState == nil {
+			t.runTaskExitHooks()
 			t.accountTaskGoroutineEnter(TaskGoroutineNonexistent)
 			t.goroutineStopped.Done()
 			t.tg.liveGoroutines.Done()
