@@ -78,6 +78,58 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("DONE")
+	case "checkpoint-sleep-child":
+		if err := runCheckpointSleepChild(); err != nil {
+			fmt.Fprintf(os.Stderr, "checkpoint-sleep-child: %v\n", err)
+			os.Exit(1)
+		}
+	case "checkpoint-armed":
+		if err := runCheckpointArmed(); err != nil {
+			fmt.Printf("FAIL checkpoint-armed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
+	case "checkpoint-defer-taskrun":
+		if err := runCheckpointDeferTaskrun(); err != nil {
+			fmt.Printf("FAIL checkpoint-defer-taskrun: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
+	case "checkpoint-sqpoll-fresh":
+		if err := runCheckpointSQPollFresh(); err != nil {
+			fmt.Printf("FAIL checkpoint-sqpoll-fresh: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
+	case "checkpoint-dead-sqpoll":
+		if err := runCheckpointDeadSQPoll(); err != nil {
+			fmt.Printf("FAIL checkpoint-dead-sqpoll: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
+	case "checkpoint-dead-sqpoll-creator":
+		if err := runCheckpointDeadSQPollCreator(); err != nil {
+			fmt.Fprintf(os.Stderr, "checkpoint-dead-sqpoll-creator: %v\n", err)
+			os.Exit(1)
+		}
+	case "checkpoint-dead-sqpoll-holder":
+		if err := runCheckpointDeadSQPollHolder(); err != nil {
+			fmt.Printf("FAIL checkpoint-dead-sqpoll-holder: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
+	case "checkpoint-fifo-worker":
+		if err := runCheckpointFIFOWorker(); err != nil {
+			fmt.Printf("FAIL checkpoint-fifo-worker: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
+	case "checkpoint-two-rings":
+		if err := runCheckpointTwoRings(); err != nil {
+			fmt.Printf("FAIL checkpoint-two-rings: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
 	case "worker-inflight":
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "usage: iouringprobe worker-inflight <capped|ok>")

@@ -53,3 +53,8 @@ func (mm *MemoryManager) WithPinnedMappings(ctx context.Context, addr hostarch.A
 	})
 	return err
 }
+
+// UsersCount returns the current MemoryManager user reference count.
+func (mm *MemoryManager) UsersCount() int32 {
+	return mm.users.Load()
+}
