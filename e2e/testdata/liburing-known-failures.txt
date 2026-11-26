@@ -1,0 +1,29 @@
+# Known failures for the upstream liburing conformance gate (liburing-2.9).
+#
+# Format: <test-name> <reason>
+# Every entry must reference a documented Section 11.7 divergence or refused
+# feature in docs/components/io-uring.md, or a host/guest Linux kernel feature
+# outside gvx io_uring scope. Engine defects do not belong in this file.
+
+# Section 11.7 refused feature: IORING_SETUP_IOPOLL
+500f9fbadef8 Section 11.7 refused feature: IORING_SETUP_IOPOLL
+cq-overflow Section 11.7 refused feature: IORING_SETUP_IOPOLL (poll=1 subcase)
+defer Section 11.7 refused feature: IORING_SETUP_IOPOLL (poll_ring)
+iopoll Section 11.7 refused feature: IORING_SETUP_IOPOLL
+iopoll-overflow Section 11.7 refused feature: IORING_SETUP_IOPOLL
+link Section 11.7 refused feature: IORING_SETUP_IOPOLL (poll_ring)
+msg-ring Section 11.7 refused feature: IORING_SETUP_IOPOLL (pring)
+msg-ring-overflow Section 11.7 refused feature: IORING_SETUP_IOPOLL
+read-before-exit Section 11.7 refused feature: IORING_SETUP_IOPOLL
+rsrc_tags Section 11.7 refused feature: IORING_SETUP_IOPOLL (ring_flags[1])
+
+# Section 11.7 refused feature: IORING_OP_URING_CMD
+bind-listen Section 11.7 refused feature: IORING_OP_URING_CMD (SOCKET_URING_OP_SETSOCKOPT)
+socket-getsetsock-cmd Section 11.7 refused feature: IORING_OP_URING_CMD (SOCKET_URING_OP_GETSOCKOPT)
+
+# Section 7 documented sandbox limit: Limits.MaxSQPollRings
+sq-poll-dup Section 7 sandbox limit: Limits.MaxSQPollRings=4 rejects the 5th concurrent SQPOLL ring with EPERM
+
+# Non-io_uring guest network stack scope
+connect-rep Non-io_uring netstack scope: pkg/tcpip TCP reconnect after ECONNREFUSED returns ECONNABORTED
+send-zerocopy Non-io_uring NetModeNone scope: pkg/netbackend NewLoopbackStack omits the IPv6 ::1 route (EADDRNOTAVAIL)
