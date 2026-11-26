@@ -4540,16 +4540,17 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 		}
 		return nil
 	})
+	plat := h.k.Platform.(*ioUringTestPlatform)
+	plat.mu.Lock()
+	sibPctx := plat.contexts[len(plat.contexts)-1]
+	plat.mu.Unlock()
 
 	// 1. Sibling thread in the same ThreadGroup enables the ring, arms
-	//    READ(efd), and exits. Because the thread group remains alive, the
-	//    non-tracked DEFER_TASKRUN request stays parked without posting a CQE,
-	//    and the leader's GETEVENTS returns -EEXIST.
+	//    READ(efd), and exits via real SYS_exit(0). Because the thread group
+	//    remains alive, the non-tracked DEFER_TASKRUN request stays parked
+	//    without posting a CQE, and the leader's GETEVENTS returns -EEXIST.
 	sibDone := make(chan error, 1)
 	sibTask.RegisterWork(ioUringTaskWork(func(st *kernel.Task) {
-		defer func() {
-			st.PrepareExit(linux.WaitStatusExit(0))
-		}()
 		if _, _, err := ioUringRegisterXplat(st, ioUringRegisterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_ENABLE_RINGS},
 		}); err != nil {
@@ -4576,6 +4577,7 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 			sibDone <- fmt.Errorf("sibling submit = (%d, %v)", n, err)
 			return
 		}
+		sibPctx.exitSyscall.Store(true)
 		sibDone <- nil
 	}))
 	sibTask.Interrupt()
@@ -4587,13 +4589,22 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for sibling setup")
 	}
+	sibTask.Interrupt()
 
-	// Wait for sibling thread to finish exiting.
+	// Wait for sibling thread to finish exiting via SYS_exit.
 	deadline := time.Now().Add(5 * time.Second)
-	for sibTask.ExitState() == kernel.TaskExitNone && time.Now().Before(deadline) {
+	for sibTask.ExitState() == kernel.TaskExitNone {
+		if time.Now().After(deadline) {
+			t.Fatal("sibling issuer thread did not exit via SYS_exit")
+		}
 		time.Sleep(time.Millisecond)
 	}
-	time.Sleep(10 * time.Millisecond)
+	for h.task.ThreadGroup().Count() > 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("sibling issuer thread did not leave thread group")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	h.run(t, func(task *kernel.Task) error {
 		eFile := task.GetFile(efd)

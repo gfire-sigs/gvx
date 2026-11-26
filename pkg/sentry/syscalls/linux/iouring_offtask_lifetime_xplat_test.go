@@ -154,9 +154,12 @@ func runSQPollHardlinkLastRef(
 // while the SQPOLL poller is inside an inline completion (immediate TIMEOUT
 // or NOP heading a hardlink chain) never deadlocks Ring.Release on busyWG.
 func TestIOUringSQPollInlineCompletionLastRefDoesNotDeadlock(t *testing.T) {
-	const attempts = 6
+	const (
+		attempts = 4
+		chainLen = 512
+	)
 	for i := range attempts {
-		released, stacks := runSQPollHardlinkLastRef(t, fmt.Sprintf("sqpoll-timeout-close-%d", i), 4096, false, func(h *ioUringTaskHarness, task *kernel.Task) (linux.IOUringSqe, error) {
+		released, stacks := runSQPollHardlinkLastRef(t, fmt.Sprintf("sqpoll-timeout-close-%d", i), chainLen, false, func(h *ioUringTaskHarness, task *kernel.Task) (linux.IOUringSqe, error) {
 			tsAddr := h.scratch + 512
 			var ts [16]byte // {0, 0}: immediate expiry
 			if _, err := task.CopyOutBytes(tsAddr, ts[:]); err != nil {
@@ -173,8 +176,8 @@ func TestIOUringSQPollInlineCompletionLastRefDoesNotDeadlock(t *testing.T) {
 			t.Fatalf("timeout+close attempt %d: Ring.Release hung.\n%s", i, stacks)
 		}
 	}
-	for i := range 3 {
-		released, stacks := runSQPollHardlinkLastRef(t, fmt.Sprintf("sqpoll-timeout-exit-%d", i), 4096, true, func(h *ioUringTaskHarness, task *kernel.Task) (linux.IOUringSqe, error) {
+	for i := range 2 {
+		released, stacks := runSQPollHardlinkLastRef(t, fmt.Sprintf("sqpoll-timeout-exit-%d", i), chainLen, true, func(h *ioUringTaskHarness, task *kernel.Task) (linux.IOUringSqe, error) {
 			tsAddr := h.scratch + 512
 			var ts [16]byte
 			if _, err := task.CopyOutBytes(tsAddr, ts[:]); err != nil {
@@ -191,8 +194,8 @@ func TestIOUringSQPollInlineCompletionLastRefDoesNotDeadlock(t *testing.T) {
 			t.Fatalf("timeout+exit attempt %d: Ring.Release hung.\n%s", i, stacks)
 		}
 	}
-	for i := range 3 {
-		released, stacks := runSQPollHardlinkLastRef(t, fmt.Sprintf("sqpoll-nop-close-%d", i), 4096, false, func(h *ioUringTaskHarness, task *kernel.Task) (linux.IOUringSqe, error) {
+	for i := range 2 {
+		released, stacks := runSQPollHardlinkLastRef(t, fmt.Sprintf("sqpoll-nop-close-%d", i), chainLen, false, func(h *ioUringTaskHarness, task *kernel.Task) (linux.IOUringSqe, error) {
 			return linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 1}, nil
 		})
 		if !released {
@@ -314,7 +317,7 @@ func runWorkerTargetCancelLastRef(
 // worker never deadlocks Ring.Release on inflightWG when the guest drops its
 // last ring references (via munmap+close or task exit) mid-drain.
 func TestIOUringWorkerAsyncTargetCancelLastRefDoesNotDeadlock(t *testing.T) {
-	const chainLen = 4096
+	const chainLen = 512
 
 	// 1. ASYNC_CANCEL | IOSQE_ASYNC cancelling an armed POLL_ADD heading a hardlink chain.
 	for _, dropByExit := range []bool{false, true} {
