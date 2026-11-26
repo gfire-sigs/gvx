@@ -18,6 +18,7 @@ import (
 	"reflect"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -371,6 +372,23 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 // finishFromIssuing returns. QuiesceForSave waits on every finishCh, so after
 // QuiesceForSave returns nil zero futex watcher goroutines remain alive to read
 // or write guest memory, ring memory, or request state.
+// futexWatchState handoff states enforce the R-1 single-watcher invariant:
+// at most one live ParkFutexWait watcher goroutine may exist for any Request
+// at any instant. If pauseFutexWatcherForSaveUntil times out before the old
+// watcher exits, it transitions handoff from Running to TimedOut without
+// setting req.futexPaused; rollback leaves the request owned by the old
+// watcher, which either completes a delivered wake or re-arms after exiting.
+const (
+	futexHandoffRunning     uint32 = 0
+	futexHandoffTimedOut    uint32 = 1
+	futexHandoffWatcherDone uint32 = 2
+)
+
+// testFutexWatcherHook is an optional test-only synchronization hook invoked
+// inside the ParkFutexWait watcher goroutine after waitFutexChannels returns.
+// Production code leaves it nil.
+var testFutexWatcherHook func()
+
 type futexWatchState struct {
 	req      *Request
 	stopOnce sync.Once
@@ -379,8 +397,10 @@ type futexWatchState struct {
 	finishCh chan struct{}
 	waitv    bool
 
+	handoff atomicbitops.Uint32
+
 	// woken and wokenIdx are written by the watcher goroutine before closing
-	// doneCh and read by QuiesceForSave only after <-doneCh completes.
+	// doneCh and read by QuiesceForSave only after <-finishCh completes.
 	woken    bool
 	wokenIdx int
 }
@@ -447,6 +467,9 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 			close(ws.finishCh)
 		}()
 		woken, wokenIdx := waitFutexChannels(waiters, ws.stopCh)
+		if hook := testFutexWatcherHook; hook != nil {
+			hook()
+		}
 		// Unqueue every waiter while req.id.mm is pinned (finalizeCollect
 		// waits on ws.doneCh before detaching req.id.mm).
 		for _, w := range waiters {
@@ -478,11 +501,26 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 			if waitv {
 				resVal = int32(wokenIdx)
 			}
+			ws.handoff.Store(futexHandoffWatcherDone)
 			close(ws.doneCh)
 			req.finishFromIssuing(sctx, Result{Res: resVal}, true)
 			return
 		}
 		close(ws.doneCh)
+		if prev := ws.handoff.Swap(futexHandoffWatcherDone); prev == futexHandoffTimedOut && r != nil && reg != nil {
+			// pauseFutexWatcherForSaveUntil timed out and rolled back without
+			// marking req.futexPaused. Spawn a tracked helper that waits for
+			// ws.finishCh (strictly after ws unregisters) before re-arming req,
+			// preserving the single-watcher invariant (R-1).
+			hasRef := r.vfsfd.TryIncRef()
+			reg.spawnAsync(func() {
+				if hasRef {
+					defer r.vfsfd.DecRef(sctx)
+				}
+				<-ws.finishCh
+				rearmTimedOutFutexRequest(sctx, r, req, ws)
+			})
+		}
 	}()
 
 	if req.cancelled.Load() != 0 {

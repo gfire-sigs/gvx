@@ -286,34 +286,42 @@ func waitChanUntil(ctx goctx.Context, ch <-chan struct{}, deadline time.Time) er
 
 // pauseFutexWatcherForSaveUntil stops and joins a live ParkFutexWait watcher
 // goroutine before deadline so futex.Manager satisfies state:"zerovalue" and
-// zero watcher goroutines remain alive after QuiesceForSave returns (D-1). If
-// FUTEX_WAKE already delivered a wake to any waiter channel before stop took
-// effect, the request completes immediately with that wake instead of pausing
-// for re-wait (M-3).
+// zero watcher goroutines remain alive after QuiesceForSave returns (D-1).
+//
+// Invariant (R-1): at most one live futex watcher may exist for a Request at
+// any instant. On timeout, this function hands ownership back to the still-live
+// watcher via ws.handoff without marking req.futexPaused; rollback leaves the
+// request alone until the old watcher finishes and either delivers its wake or
+// re-arms cleanly after ws.finishCh closes. If FUTEX_WAKE already delivered a
+// wake before stop took effect, the watcher completes the request immediately
+// with that wake instead of pausing for re-wait (M-3).
 func pauseFutexWatcherForSaveUntil(ctx goctx.Context, sctx context.Context, ws *futexWatchState, deadline time.Time) error {
 	if ws == nil {
 		return nil
 	}
-	req := ws.req
-	if req == nil || !req.tryEnterIssuingFromWaiting() {
-		// Watcher goroutine or cancellation won completion; wait for its final
-		// defer so finishFromIssuing and all ring/guest accesses are complete.
-		return waitChanUntil(ctx, ws.finishCh, deadline)
-	}
-	if req.futexWS != ws {
-		req.tryWaitFromIssuing()
-		return waitChanUntil(ctx, ws.finishCh, deadline)
-	}
-	req.futexWS = nil
-	req.waitCleanup = nil
 	ws.stopOnce.Do(func() {
 		close(ws.stopCh)
 	})
 	if err := waitChanUntil(ctx, ws.finishCh, deadline); err != nil {
-		req.futexPaused = true
-		req.tryWaitFromIssuing()
-		return err
+		if ws.handoff.CompareAndSwap(futexHandoffRunning, futexHandoffTimedOut) {
+			// Ownership stays with the live watcher; do not mark futexPaused
+			// or re-issue while the old watcher is still running (R-1).
+			return err
+		}
+		// Watcher already reached futexHandoffWatcherDone and is executing its
+		// final defer close(ws.finishCh); join it so req is not left unpaused.
+		<-ws.finishCh
 	}
+	req := ws.req
+	if req == nil || !req.tryEnterIssuingFromWaiting() {
+		return nil
+	}
+	if req.futexWS != ws {
+		req.tryWaitFromIssuing()
+		return nil
+	}
+	req.futexWS = nil
+	req.waitCleanup = nil
 	if ws.woken {
 		var resVal int32
 		if ws.waitv {
@@ -327,11 +335,49 @@ func pauseFutexWatcherForSaveUntil(ctx goctx.Context, sctx context.Context, ws *
 	return nil
 }
 
+// rearmTimedOutFutexRequest re-issues req strictly after an old watcher ws
+// whose pause timed out has unregistered and closed ws.finishCh (R-1).
+func rearmTimedOutFutexRequest(sctx context.Context, r *Ring, req *Request, oldWS *futexWatchState) {
+	if req == nil || !req.tryEnterIssuingFromWaiting() {
+		return
+	}
+	if req.futexWS != oldWS {
+		req.tryWaitFromIssuing()
+		return
+	}
+	req.futexWS = nil
+	req.waitCleanup = nil
+	if req.cancelled.Load() != 0 {
+		req.finishFromIssuing(sctx, req.canceledResult(sctx, false), true)
+		return
+	}
+	// If another quiesce pass started before we re-armed, leave req parked as
+	// futexPaused instead of spawning a new watcher during quiesce.
+	if r != nil && r.registry != nil && r.registry.isQuiescing() {
+		req.futexPaused = true
+		req.tryWaitFromIssuing()
+		return
+	}
+	ic := &IssueContext{
+		Ctx:         sctx,
+		Ring:        r,
+		FromSQPoll:  r != nil && r.sqPoll != nil,
+		FutexResume: true,
+	}
+	res := req.desc.Issue(ic, req)
+	if !res.Parked {
+		req.finishFromIssuing(sctx, res, true)
+	}
+}
+
 // assertQuiescedLocked verifies every per-ring quiescence postcondition under
 // r.mu: every armed timer is paused, every inflight request is in a quiescent
 // state with no uncommitted provided buffer, every waiting futex request is
 // paused with no attached watcher, every armed poll request keeps its waiter
 // registration, and no unsavable waiter queue entry remains (Q-1, C-4, C-5).
+//
+// Maintenance rule: every new goroutine or callback source added to the engine
+// must be accounted for in verifyQuiesced and assertQuiescedLocked.
 //
 // +checklocks:r.mu
 func (r *Ring) assertQuiescedLocked() error {
@@ -377,6 +423,10 @@ func (r *Ring) assertQuiescedLocked() error {
 
 // verifyQuiesced checks every registry-wide and per-ring quiescence
 // postcondition before QuiesceForSave returns nil (and is shared with tests).
+//
+// Maintenance rule: every new goroutine or callback source added to the engine
+// must be added to this check (and liveEngineGoroutines) so QuiesceForSave
+// cannot return while any background activity remains live.
 func verifyQuiesced(sctx context.Context, reg *Registry) error {
 	if reg == nil {
 		return nil

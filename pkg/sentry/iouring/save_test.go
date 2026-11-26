@@ -1548,3 +1548,239 @@ func TestQuiescePhase2WaitsRespectDeadlineAndRollback(t *testing.T) {
 		}
 	})
 }
+
+// TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher verifies R-1:
+// when pauseFutexWatcherForSaveUntil times out before the live watcher exits,
+// it must NOT mark req.futexPaused and rollback must NOT spawn a second
+// watcher while the old watcher is alive (invariant: at most one live watcher
+// per request). Both post-timeout outcomes (delivered wake and no-wake re-arm)
+// are verified.
+func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
+	t.Run("delivered_wake_no_duplicate_watcher", func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-r1-wake")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		reg := r.registry
+
+		fm := futex.NewManager()
+		target := &fakeFutexTarget{Context: ctx, val: 7}
+		const addr hostarch.Addr = 0x3000
+
+		var issueCount atomic.Int32
+		req := &Request{
+			SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_FUTEX_WAIT, UserData: 0x8101},
+			ring: r,
+			desc: OpDesc{
+				Name:  "FUTEX_WAIT",
+				Class: ClassWait,
+				Issue: func(ic *IssueContext, rq *Request) Result {
+					issueCount.Add(1)
+					w := futex.NewWaiter()
+					if err := fm.WaitPrepare(w, target, addr, true, 7, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+						if ic.FutexResume && linuxerr.Equals(linuxerr.EAGAIN, err) {
+							return Result{Res: 0}
+						}
+						return Result{Err: err}
+					}
+					return rq.ParkFutexWait(ic.Ctx, false, fm, target, []*futex.Waiter{w}, false)
+				},
+			},
+		}
+		req.state.Store(reqIssuing)
+		if err := reg.tryReserveInflight(); err != nil {
+			t.Fatalf("tryReserveInflight: %v", err)
+		}
+		if !r.registerInflight(req) {
+			t.Fatal("registerInflight failed")
+		}
+
+		hookEntered := make(chan struct{})
+		releaseHook := make(chan struct{})
+		testFutexWatcherHook = func() {
+			close(hookEntered)
+			<-releaseHook
+		}
+		defer func() { testFutexWatcherHook = nil }()
+
+		w := futex.NewWaiter()
+		if err := fm.WaitPrepare(w, target, addr, true, 7, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+			t.Fatalf("WaitPrepare: %v", err)
+		}
+		res := req.ParkFutexWait(ctx, false, fm, target, []*futex.Waiter{w}, false)
+		if !res.Parked {
+			t.Fatal("ParkFutexWait not parked")
+		}
+		ws1 := req.futexWS
+
+		// Deliver a wake so ws1 exits waitFutexChannels with woken=true and
+		// pauses inside testFutexWatcherHook before unqueuing/completing.
+		if n, err := fm.Wake(target, addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 1 {
+			close(releaseHook)
+			t.Fatalf("Wake = (%d, %v), want (1, nil)", n, err)
+		}
+		<-hookEntered
+
+		// QuiesceForSave must time out with ErrBusy and roll back WITHOUT
+		// marking futexPaused or spawning a second watcher while ws1 is alive.
+		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
+		if !errors.Is(err, ErrBusy) {
+			close(releaseHook)
+			t.Fatalf("QuiesceForSave = %v, want ErrBusy", err)
+		}
+		if req.futexPaused {
+			close(releaseHook)
+			t.Fatal("req.futexPaused became true despite timed-out live watcher")
+		}
+		if req.futexWS != ws1 {
+			close(releaseHook)
+			t.Fatal("req.futexWS changed while old watcher ws1 was still alive")
+		}
+		if got := len(reg.snapshotFutexWatchers()); got != 1 {
+			close(releaseHook)
+			t.Fatalf("live futex watchers after timeout rollback = %d, want 1", got)
+		}
+		if got := issueCount.Load(); got != 0 {
+			close(releaseHook)
+			t.Fatalf("rollback re-issued request %d times while old watcher was alive, want 0", got)
+		}
+
+		// Register an unrelated waiter on the same address: releasing ws1 must
+		// complete req cleanly without leaving a duplicate watcher that could
+		// steal a later FUTEX_WAKE meant for otherW.
+		otherW := futex.NewWaiter()
+		if err := fm.WaitPrepare(otherW, target, addr, true, 7, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+			close(releaseHook)
+			t.Fatalf("WaitPrepare(otherW): %v", err)
+		}
+		defer fm.WaitComplete(otherW, target)
+
+		close(releaseHook)
+		<-ws1.finishCh
+		reg.waitAsyncIdle()
+
+		if st := req.state.Load(); st != reqDone {
+			t.Fatalf("req.state after ws1 exit = %d, want reqDone (%d)", st, reqDone)
+		}
+		if got := len(reg.snapshotFutexWatchers()); got != 0 {
+			t.Fatalf("live futex watchers after ws1 exit = %d, want 0", got)
+		}
+		if n, err := fm.Wake(target, addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 1 {
+			t.Fatalf("Wake(otherW) = (%d, %v), want (1, nil)", n, err)
+		}
+		select {
+		case <-otherW.C:
+		case <-time.After(time.Second):
+			t.Fatal("otherW did not receive FUTEX_WAKE (stolen by duplicate watcher)")
+		}
+	})
+
+	t.Run("no_wake_rearms_only_after_old_watcher_exits", func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-r1-rearm")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		reg := r.registry
+
+		fm := futex.NewManager()
+		target := &fakeFutexTarget{Context: ctx, val: 9}
+		const addr hostarch.Addr = 0x4000
+
+		var issueCount atomic.Int32
+		req := &Request{
+			SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_FUTEX_WAIT, UserData: 0x8102},
+			ring: r,
+			desc: OpDesc{
+				Name:  "FUTEX_WAIT",
+				Class: ClassWait,
+				Issue: func(ic *IssueContext, rq *Request) Result {
+					issueCount.Add(1)
+					w := futex.NewWaiter()
+					if err := fm.WaitPrepare(w, target, addr, true, 9, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+						return Result{Err: err}
+					}
+					return rq.ParkFutexWait(ic.Ctx, false, fm, target, []*futex.Waiter{w}, false)
+				},
+			},
+		}
+		req.state.Store(reqIssuing)
+		if err := reg.tryReserveInflight(); err != nil {
+			t.Fatalf("tryReserveInflight: %v", err)
+		}
+		if !r.registerInflight(req) {
+			t.Fatal("registerInflight failed")
+		}
+
+		hookEntered := make(chan struct{})
+		releaseHook := make(chan struct{})
+		var hookedOnce atomic.Bool
+		testFutexWatcherHook = func() {
+			if hookedOnce.CompareAndSwap(false, true) {
+				close(hookEntered)
+				<-releaseHook
+			}
+		}
+		defer func() { testFutexWatcherHook = nil }()
+
+		w := futex.NewWaiter()
+		if err := fm.WaitPrepare(w, target, addr, true, 9, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+			t.Fatalf("WaitPrepare: %v", err)
+		}
+		if res := req.ParkFutexWait(ctx, false, fm, target, []*futex.Waiter{w}, false); !res.Parked {
+			t.Fatal("ParkFutexWait not parked")
+		}
+		ws1 := req.futexWS
+
+		// QuiesceForSave closes stopCh -> ws1 pauses inside hook -> times out.
+		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
+		if !errors.Is(err, ErrBusy) {
+			close(releaseHook)
+			t.Fatalf("QuiesceForSave = %v, want ErrBusy", err)
+		}
+		<-hookEntered
+		if req.futexPaused || issueCount.Load() != 0 || len(reg.snapshotFutexWatchers()) != 1 {
+			close(releaseHook)
+			t.Fatalf("state during timeout rollback: futexPaused=%v issueCount=%d watchers=%d",
+				req.futexPaused, issueCount.Load(), len(reg.snapshotFutexWatchers()))
+		}
+
+		// Releasing ws1 lets it finish unqueuing, close finishCh, and then
+		// re-arm exactly one replacement watcher ws2.
+		close(releaseHook)
+		<-ws1.finishCh
+		reg.waitAsyncIdle()
+
+		if got := issueCount.Load(); got != 1 {
+			t.Fatalf("re-issue count after ws1 exit = %d, want 1", got)
+		}
+		if got := len(reg.snapshotFutexWatchers()); got != 1 {
+			t.Fatalf("live futex watchers after re-arm = %d, want 1", got)
+		}
+		if req.futexWS == nil || req.futexWS == ws1 {
+			t.Fatalf("replacement watcher not installed cleanly: futexWS=%p ws1=%p", req.futexWS, ws1)
+		}
+
+		// Subsequent FUTEX_WAKE completes req via the replacement watcher.
+		if n, err := fm.Wake(target, addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 1 {
+			t.Fatalf("post-rearm Wake = (%d, %v), want (1, nil)", n, err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for req.state.Load() != reqDone {
+			if time.Now().After(deadline) {
+				t.Fatalf("req did not complete after post-rearm Wake (state=%d)", req.state.Load())
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if got := len(reg.snapshotFutexWatchers()); got != 0 {
+			t.Fatalf("live futex watchers after completion = %d, want 0", got)
+		}
+	})
+}
