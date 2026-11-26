@@ -55,6 +55,7 @@ func registerEnableRings(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint
 	if r.singleIssuer && r.issuerTask == nil {
 		r.issuerTask = t
 	}
+	r.enableRestrictionsLocked()
 	r.disabled = false
 	return 0, nil
 }
@@ -67,6 +68,9 @@ func (r *Ring) Register(t *kernel.Task, op uint32, arg hostarch.Addr, nrArgs uin
 		if err := r.CheckSingleIssuer(t); err != nil {
 			return 0, err
 		}
+	}
+	if err := r.enforceRegisterRestriction(op); err != nil {
+		return 0, err
 	}
 	fn, ok := registerOpTable[op]
 	if !ok {

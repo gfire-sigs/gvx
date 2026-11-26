@@ -17,6 +17,7 @@ package iouring
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
@@ -87,10 +88,20 @@ type Ring struct {
 	disabled bool
 	// +checklocks:submitMu
 	issuerTask *kernel.Task
+	// +checklocks:submitMu
+	restrictions ringRestrictions
+	// +checklocks:submitMu
+	restricted bool
+	// +checklocks:submitMu
+	iowqAff []byte
+
+	activeRestrictions atomic.Pointer[ringRestrictions] `state:"nosave"`
 
 	tableMu sync.RWMutex `state:"nosave"`
 	// +checklocks:tableMu
 	files fileTable
+	// +checklocks:tableMu
+	personalities personalityTable
 	// +checklocks:tableMu
 	eventFDFile *vfs.FileDescription
 	// +checklocks:tableMu
@@ -140,6 +151,8 @@ type Ring struct {
 	// clockOverride is set only by unit tests running without kernel.Timekeeper.
 	clockOverride func(clockID uint32) ktime.SampledClock `state:"nosave"`
 
+	workerCap ringWorkerCap
+
 	cqQueue waiter.Queue
 }
 
@@ -151,6 +164,12 @@ func (r *Ring) afterLoad(ctx context.Context) {
 	r.mem.ringsMappable.mf = mf
 	r.mem.sqesMappable.mf = mf
 	r.mem.bindHostWriteNoter()
+	r.submitMu.Lock()
+	if r.restricted {
+		snap := r.restrictions
+		r.activeRestrictions.Store(&snap)
+	}
+	r.submitMu.Unlock()
 }
 
 func roundUpPowerOfTwo(n uint32) (uint32, bool) {
@@ -231,6 +250,7 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 	}
 
 	reg := registryFor(k)
+	reg.cleanupExecedTask(kernel.TaskFromContext(ctx))
 	if err := reg.tryAcquireRing(); err != nil {
 		return nil, err
 	}
@@ -434,6 +454,7 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.clearEventFD(ctx)
 	r.clearFiles(ctx)
+	r.clearPersonalities()
 	r.submitMu.Lock()
 	r.mem.release()
 	r.submitMu.Unlock()
@@ -481,7 +502,7 @@ func (r *Ring) CheckSingleIssuer(t *kernel.Task) error {
 
 // +checklocks:r.submitMu
 func (r *Ring) checkSingleIssuerLocked(t *kernel.Task) error {
-	if !r.singleIssuer || t == nil {
+	if !r.singleIssuer || t == nil || r.disabled {
 		return nil
 	}
 	if r.issuerTask == nil {

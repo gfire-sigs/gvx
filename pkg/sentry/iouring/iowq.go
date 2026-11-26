@@ -1,0 +1,270 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"math"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sync"
+)
+
+// ringWorkerCap enforces an optional per-ring worker concurrency cap layered
+// above the sandbox workerPool.
+//
+// Lock order: leaf lock (never nests with workerPool.mu or any Ring lock).
+//
+// +stateify savable
+type ringWorkerCap struct {
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
+	boundMax int
+
+	// +checklocks:mu
+	unboundMax int
+
+	// +checklocks:mu
+	running int `state:"nosave"`
+
+	// +checklocks:mu
+	queue []func() `state:"nosave"`
+}
+
+func init() {
+	RegisterRegisterOp(linux.IORING_REGISTER_IOWQ_AFF, func(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+		return r.registerIOWQAff(t, arg, nrArgs)
+	})
+	RegisterRegisterOp(linux.IORING_UNREGISTER_IOWQ_AFF, func(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+		return r.unregisterIOWQAff(t, arg, nrArgs)
+	})
+	RegisterRegisterOp(linux.IORING_REGISTER_IOWQ_MAX_WORKERS, func(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+		return r.registerIOWQMaxWorkers(t, arg, nrArgs)
+	})
+}
+
+// submitWorker dispatches fn through r's per-ring worker cap and then onto the
+// sandbox workerPool.
+//
+// +checklocksexclude:r.workerCap.mu
+func (r *Ring) submitWorker(fn func()) {
+	pool := r.registry.workers
+	capGate := &r.workerCap
+
+	capGate.mu.Lock()
+	if capGate.boundMax == 0 || capGate.running < capGate.boundMax {
+		capGate.running++
+		capGate.mu.Unlock()
+		pool.submit(func() {
+			defer capGate.onDone(pool)
+			fn()
+		})
+		return
+	}
+	capGate.queue = append(capGate.queue, fn)
+	capGate.mu.Unlock()
+}
+
+// onDone releases one per-ring worker slot and dispatches the next queued work
+// item when the ring remains within its boundMax cap.
+//
+// +checklocksexclude:c.mu
+func (c *ringWorkerCap) onDone(pool *workerPool) {
+	c.mu.Lock()
+	if len(c.queue) > 0 && (c.boundMax == 0 || c.running <= c.boundMax) {
+		next := c.queue[0]
+		c.queue[0] = nil
+		c.queue = c.queue[1:]
+		if len(c.queue) == 0 {
+			c.queue = nil
+		}
+		c.mu.Unlock()
+		pool.submit(func() {
+			defer c.onDone(pool)
+			next()
+		})
+		return
+	}
+	if c.running > 0 {
+		c.running--
+	}
+	c.mu.Unlock()
+}
+
+// update applies non-zero bound and unbound caps clamped to sandboxMax, writes
+// the effective values into vals, and returns queued items newly eligible to
+// start on the sandbox workerPool.
+//
+// +checklocksexclude:c.mu
+func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int) []func() {
+	if sandboxMax <= 0 {
+		sandboxMax = DefaultLimits().MaxWorkers
+	}
+
+	c.mu.Lock()
+	if vals[linux.IO_WQ_BOUND] > 0 {
+		c.boundMax = min(int(vals[linux.IO_WQ_BOUND]), sandboxMax)
+	}
+	if vals[linux.IO_WQ_UNBOUND] > 0 {
+		c.unboundMax = min(int(vals[linux.IO_WQ_UNBOUND]), sandboxMax)
+	}
+
+	effBound := c.boundMax
+	if effBound == 0 {
+		effBound = sandboxMax
+	}
+	effUnbound := c.unboundMax
+	if effUnbound == 0 {
+		effUnbound = sandboxMax
+	}
+	vals[linux.IO_WQ_BOUND] = uint32(effBound)
+	vals[linux.IO_WQ_UNBOUND] = uint32(effUnbound)
+
+	var ready []func()
+	for len(c.queue) > 0 && (c.boundMax == 0 || c.running < c.boundMax) {
+		fn := c.queue[0]
+		c.queue[0] = nil
+		c.queue = c.queue[1:]
+		c.running++
+		ready = append(ready, fn)
+	}
+	if len(c.queue) == 0 {
+		c.queue = nil
+	}
+	c.mu.Unlock()
+	return ready
+}
+
+// onlineCPUs returns the number of guest CPUs visible in r's kernel.
+func (r *Ring) onlineCPUs() uint {
+	if r.k != nil {
+		if n := r.k.ApplicationCores(); n > 0 {
+			return n
+		}
+	}
+	return 1
+}
+
+// validateCPUMask trims mask to bits [0, onlineCPUs) and verifies that at
+// least one online CPU bit is set.
+func validateCPUMask(raw []byte, onlineCPUs uint) ([]byte, error) {
+	if len(raw) == 0 || onlineCPUs == 0 {
+		return nil, linuxerr.EINVAL
+	}
+	needBytes := int((onlineCPUs + 7) / 8)
+	n := min(len(raw), needBytes)
+	out := make([]byte, needBytes)
+	copy(out, raw[:n])
+
+	if rem := onlineCPUs % 8; rem != 0 {
+		out[needBytes-1] &= byte((1 << rem) - 1)
+	}
+	anySet := false
+	for _, b := range out {
+		if b != 0 {
+			anySet = true
+			break
+		}
+	}
+	if !anySet {
+		return nil, linuxerr.EINVAL
+	}
+	return out, nil
+}
+
+// registerIOWQAff validates a guest CPU affinity bitmask against online guest
+// CPUs and stores it on r.
+//
+// +checklocksexclude:r.submitMu
+func (r *Ring) registerIOWQAff(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if t == nil || arg == 0 || nrArgs == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	online := r.onlineCPUs()
+	needBytes := (online + 7) / 8
+	copyLen := min(uint64(nrArgs), uint64(needBytes))
+	raw := make([]byte, copyLen)
+	if _, err := t.CopyInBytes(arg, raw); err != nil {
+		return 0, err
+	}
+	mask, err := validateCPUMask(raw, online)
+	if err != nil {
+		return 0, err
+	}
+
+	r.submitMu.Lock()
+	r.iowqAff = mask
+	r.submitMu.Unlock()
+	return 0, nil
+}
+
+// unregisterIOWQAff clears any stored worker CPU affinity mask on r.
+//
+// +checklocksexclude:r.submitMu
+func (r *Ring) unregisterIOWQAff(_ *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if arg != 0 || nrArgs != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	r.submitMu.Lock()
+	r.iowqAff = nil
+	r.submitMu.Unlock()
+	return 0, nil
+}
+
+// registerIOWQMaxWorkers queries or updates r's per-ring worker concurrency
+// limits for bound and unbound worker classes.
+//
+// +checklocksexclude:r.workerCap.mu
+func (r *Ring) registerIOWQMaxWorkers(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if t == nil || nrArgs != 2 {
+		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
+	}
+
+	var buf [8]byte
+	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {
+		return 0, err
+	}
+	vals := [2]uint32{
+		hostarch.ByteOrder.Uint32(buf[0:4]),
+		hostarch.ByteOrder.Uint32(buf[4:8]),
+	}
+	if vals[0] > math.MaxInt32 || vals[1] > math.MaxInt32 {
+		return 0, linuxerr.EINVAL
+	}
+
+	sandboxMax := r.registry.maxWorkersLimit()
+	ready := r.workerCap.update(&vals, sandboxMax)
+	pool := r.registry.workers
+	for _, fn := range ready {
+		work := fn
+		pool.submit(func() {
+			defer r.workerCap.onDone(pool)
+			work()
+		})
+	}
+
+	hostarch.ByteOrder.PutUint32(buf[0:4], vals[0])
+	hostarch.ByteOrder.PutUint32(buf[4:8], vals[1])
+	if _, err := t.CopyOutBytes(arg, buf[:]); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}

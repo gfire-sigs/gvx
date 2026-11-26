@@ -38,7 +38,15 @@ const linkFlagMask = linux.IOSQE_IO_LINK | linux.IOSQE_IO_HARDLINK
 // taskPrepContext adapts a kernel.Task for opcode Prep callbacks.
 type taskPrepContext struct {
 	context.Context
-	task *kernel.Task
+	task  *kernel.Task
+	creds *auth.Credentials
+}
+
+func (p taskPrepContext) Value(key any) any {
+	if key == auth.CtxCredentials && p.creds != nil {
+		return p.creds
+	}
+	return p.Context.Value(key)
 }
 
 func (p taskPrepContext) CopyInBytes(addr hostarch.Addr, dst []byte) (int, error) {
@@ -60,6 +68,9 @@ func (p taskPrepContext) CopyInIovecs(addr hostarch.Addr, n int) ([]hostarch.Add
 }
 
 func (p taskPrepContext) Credentials() *auth.Credentials {
+	if p.creds != nil {
+		return p.creds
+	}
 	if p.task != nil {
 		return p.task.Credentials()
 	}

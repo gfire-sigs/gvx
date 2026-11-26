@@ -21,6 +21,7 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/marshal/primitive"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -665,23 +666,36 @@ func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
+	k := kernel.KernelFromContext(ic.Ctx)
+	if k == nil {
+		k = ic.Task.Kernel()
+	}
+	rFile, wFile, err := pipefs.NewConnectedPipeFDs(ic.Ctx, k.PipeMount(), uint32(args.Flags&linux.O_NONBLOCK))
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	defer rFile.DecRef(ic.Ctx)
+	defer wFile.DecRef(ic.Ctx)
+
 	if args.FileIndex != 0 {
-		k := kernel.KernelFromContext(ic.Ctx)
-		if k == nil {
-			k = ic.Task.Kernel()
-		}
-		rFile, wFile, err := pipefs.NewConnectedPipeFDs(ic.Ctx, k.PipeMount(), uint32(args.Flags&linux.O_NONBLOCK))
-		if err != nil {
-			return iouring.Result{Err: err}
-		}
-		defer rFile.DecRef(ic.Ctx)
-		defer wFile.DecRef(ic.Ctx)
 		if err := ic.Ring.InstallDirectPipe(ic.Ctx, req.DataIO(), args.Addr, rFile, wFile, args.FileIndex); err != nil {
 			return iouring.Result{Err: err}
 		}
 		return iouring.Result{Res: 0}
 	}
-	if err := pipe2(ic.Task, args.Addr, args.Flags); err != nil {
+
+	fds, err := ic.Task.NewFDs(0, []*vfs.FileDescription{rFile, wFile}, kernel.FDFlags{
+		CloseOnExec: args.Flags&linux.O_CLOEXEC != 0,
+	})
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	if _, err := primitive.CopyInt32SliceOut(ic.Task, args.Addr, fds); err != nil {
+		for _, fd := range fds {
+			if file := ic.Task.FDTable().Remove(ic.Task, fd); file != nil {
+				file.DecRef(ic.Task)
+			}
+		}
 		return iouring.Result{Err: err}
 	}
 	return iouring.Result{Res: 0}

@@ -20,6 +20,8 @@ import (
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/sync"
 )
 
@@ -81,6 +83,16 @@ type taskCtx struct {
 	//
 	// +checklocks:mu
 	enterWakeCh chan struct{} `state:"nosave"`
+
+	// ringFDs stores per-task registered ring file descriptions indexed by
+	// IORING_ENTER_REGISTERED_RING and IORING_REGISTER_USE_REGISTERED_RING.
+	//
+	// +checklocks:mu
+	ringFDs []*vfs.FileDescription
+	// +checklocks:mu
+	ringFDCount int
+	// +checklocks:mu
+	ringFDMM *mm.MemoryManager
 }
 
 var _ kernel.TaskWorker = (*taskCtx)(nil)
@@ -112,7 +124,7 @@ func (tc *taskCtx) release(reg *Registry) {
 
 // +checklocks:tc.mu
 func (tc *taskCtx) isEmptyLocked() bool {
-	return len(tc.pending) == 0 && len(tc.deferred) == 0 && !tc.registered && tc.enterWakeCh == nil && tc.refs == 0
+	return len(tc.pending) == 0 && len(tc.deferred) == 0 && !tc.registered && tc.enterWakeCh == nil && tc.refs == 0 && tc.ringFDCount == 0
 }
 
 // setEnterWakeCh installs ch as the wakeup channel while t sleeps in Ring.Wait.
@@ -555,7 +567,7 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 	req.woken.Store(0)
 
 	ic := &IssueContext{
-		Ctx:       t,
+		Ctx:       contextWithCreds(t, req.id.creds),
 		Task:      t,
 		Ring:      r,
 		IsRegular: req.isRegular,

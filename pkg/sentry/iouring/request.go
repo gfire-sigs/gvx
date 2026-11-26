@@ -728,7 +728,7 @@ func (req *Request) dispatchWorker(ctx context.Context) {
 		return
 	}
 
-	req.ring.registry.workers.submit(func() {
+	req.ring.submitWorker(func() {
 		if !req.tryStartWorkerFromQueued() {
 			return
 		}

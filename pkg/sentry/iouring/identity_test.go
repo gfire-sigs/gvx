@@ -1,0 +1,358 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"math"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+)
+
+func TestIdentityLimitsAreScopedToKernel(t *testing.T) {
+	ctxA, kA, _, _ := newTestEnv(t, "iouring-idlim-a")
+	ctxB, kB, _, _ := newTestEnv(t, "iouring-idlim-b")
+
+	if err := SetLimits(kA, Limits{MaxPersonalitiesPerRing: -1}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("SetLimits(negative MaxPersonalitiesPerRing) = %v, want EINVAL", err)
+	}
+	if err := SetLimits(kA, Limits{MaxRegisteredRingFDs: -1}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("SetLimits(negative MaxRegisteredRingFDs) = %v, want EINVAL", err)
+	}
+	if err := SetLimits(kA, Limits{
+		MaxPersonalitiesPerRing: 2,
+		MaxRegisteredRingFDs:    3,
+	}); err != nil {
+		t.Fatalf("SetLimits(kA): %v", err)
+	}
+
+	limA := LimitsOf(kA)
+	limB := LimitsOf(kB)
+	if limA.MaxPersonalitiesPerRing != 2 || limA.MaxRegisteredRingFDs != 3 {
+		t.Fatalf("kA limits = %+v, want personalities=2 ringFDs=3", limA)
+	}
+	if limB.MaxPersonalitiesPerRing != math.MaxUint16 || limB.MaxRegisteredRingFDs != defaultMaxRegisteredRingFDs {
+		t.Fatalf("kB limits = %+v, want defaults (%d, %d)", limB, math.MaxUint16, defaultMaxRegisteredRingFDs)
+	}
+
+	var pA, pB linux.IOUringParams
+	fdA, err := New(ctxA, 4, &pA)
+	if err != nil {
+		t.Fatalf("New(kA): %v", err)
+	}
+	defer fdA.DecRef(ctxA)
+	rA, _ := FromFile(fdA)
+
+	fdB, err := New(ctxB, 4, &pB)
+	if err != nil {
+		t.Fatalf("New(kB): %v", err)
+	}
+	defer fdB.DecRef(ctxB)
+	rB, _ := FromFile(fdB)
+
+	if got := rA.registry.maxPersonalitiesLimit(); got != 2 {
+		t.Errorf("rA maxPersonalitiesLimit = %d, want 2", got)
+	}
+	if got := rB.registry.maxPersonalitiesLimit(); got != math.MaxUint16 {
+		t.Errorf("rB maxPersonalitiesLimit = %d, want %d", got, math.MaxUint16)
+	}
+	if got := rA.registry.maxRegisteredRingFDsLimit(); got != 3 {
+		t.Errorf("rA maxRegisteredRingFDsLimit = %d, want 3", got)
+	}
+	if got := rB.registry.maxRegisteredRingFDsLimit(); got != defaultMaxRegisteredRingFDs {
+		t.Errorf("rB maxRegisteredRingFDsLimit = %d, want %d", got, defaultMaxRegisteredRingFDs)
+	}
+}
+
+func TestRestrictionsParsingAndMatching(t *testing.T) {
+	badCases := []struct {
+		name    string
+		entries []linux.IOUringRestriction
+	}{
+		{
+			name:    "unknown opcode",
+			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_LAST}},
+		},
+		{
+			name:    "nonzero resv",
+			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP, Resv: 1}},
+		},
+		{
+			name:    "nonzero resv2",
+			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP, Resv2: [3]uint32{0, 1, 0}}},
+		},
+		{
+			name:    "register op out of range",
+			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_REGISTER_OP, OpOrFlags: uint8(ioRingRegisterLast)}},
+		},
+		{
+			name:    "sqe op out of range",
+			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_LAST}},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseRestrictions(tc.entries); !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("parseRestrictions(%s) = %v, want EINVAL", tc.name, err)
+			}
+		})
+	}
+
+	// Empty list installs a deny-all allowlist.
+	denyAll, err := parseRestrictions(nil)
+	if err != nil {
+		t.Fatalf("parseRestrictions(empty): %v", err)
+	}
+	if err := denyAll.allowRegisterOp(linux.IORING_REGISTER_PROBE); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("denyAll allowRegisterOp(PROBE) = %v, want EACCES", err)
+	}
+	if err := denyAll.allowRegisterOp(ioRingRegisterLast); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("denyAll allowRegisterOp(LAST) = %v, want EINVAL", err)
+	}
+	if denyAll.allowSQE(linux.IORING_OP_NOP, 0) {
+		t.Errorf("denyAll allowSQE(NOP, 0) = true, want false")
+	}
+
+	// Allowlist with register op, SQE op, allowed flag, and required flag.
+	res, err := parseRestrictions([]linux.IOUringRestriction{
+		{Opcode: linux.IORING_RESTRICTION_REGISTER_OP, OpOrFlags: linux.IORING_REGISTER_PROBE},
+		{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP},
+		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_ALLOWED, OpOrFlags: linux.IOSQE_IO_LINK},
+		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_REQUIRED, OpOrFlags: linux.IOSQE_FIXED_FILE},
+	})
+	if err != nil {
+		t.Fatalf("parseRestrictions(valid): %v", err)
+	}
+	if err := res.allowRegisterOp(linux.IORING_REGISTER_PROBE); err != nil {
+		t.Errorf("allowRegisterOp(PROBE) = %v, want nil", err)
+	}
+	if err := res.allowRegisterOp(linux.IORING_REGISTER_PERSONALITY); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("allowRegisterOp(PERSONALITY) = %v, want EACCES", err)
+	}
+	if !res.allowSQE(linux.IORING_OP_NOP, linux.IOSQE_FIXED_FILE) {
+		t.Errorf("allowSQE(NOP, FIXED_FILE) = false, want true")
+	}
+	if !res.allowSQE(linux.IORING_OP_NOP, linux.IOSQE_FIXED_FILE|linux.IOSQE_IO_LINK) {
+		t.Errorf("allowSQE(NOP, FIXED_FILE|IO_LINK) = false, want true")
+	}
+	if res.allowSQE(linux.IORING_OP_NOP, 0) {
+		t.Errorf("allowSQE(NOP, missing required flag) = true, want false")
+	}
+	if res.allowSQE(linux.IORING_OP_NOP, linux.IOSQE_FIXED_FILE|linux.IOSQE_ASYNC) {
+		t.Errorf("allowSQE(NOP, disallowed flag ASYNC) = true, want false")
+	}
+	if res.allowSQE(linux.IORING_OP_READ, linux.IOSQE_FIXED_FILE) {
+		t.Errorf("allowSQE(disallowed op READ) = true, want false")
+	}
+}
+
+func TestRingWorkerCapEnforcesConcurrencyAndFIFO(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, _, _, _ := newTestEnv(t, "iouring-iowq-cap")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 4, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+
+		// Query default caps without modifying them.
+		vals := [2]uint32{0, 0}
+		if ready := r.workerCap.update(&vals, 8); len(ready) != 0 {
+			t.Fatalf("initial query returned %d ready items, want 0", len(ready))
+		}
+		if vals != [2]uint32{8, 8} {
+			t.Fatalf("default caps = %v, want [8 8]", vals)
+		}
+
+		// Clamp bound to 1, verify clamping above sandboxMax.
+		clampVals := [2]uint32{1, 100}
+		r.workerCap.update(&clampVals, 8)
+		if clampVals != [2]uint32{1, 8} {
+			t.Fatalf("clamped caps = %v, want [1 8]", clampVals)
+		}
+
+		gate1 := make(chan struct{})
+		gate2 := make(chan struct{})
+		var (
+			mu       sync.Mutex
+			order    []int
+			active   atomic.Int32
+			maxSeen  atomic.Int32
+			done     sync.WaitGroup
+			started1 = make(chan struct{})
+			started2 = make(chan struct{})
+		)
+		recordStart := func(id int) {
+			cur := active.Add(1)
+			for {
+				prev := maxSeen.Load()
+				if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			mu.Lock()
+			order = append(order, id)
+			mu.Unlock()
+		}
+
+		done.Add(3)
+		r.submitWorker(func() {
+			defer done.Done()
+			recordStart(1)
+			close(started1)
+			<-gate1
+			active.Add(-1)
+		})
+		r.submitWorker(func() {
+			defer done.Done()
+			recordStart(2)
+			close(started2)
+			<-gate2
+			active.Add(-1)
+		})
+		r.submitWorker(func() {
+			defer done.Done()
+			recordStart(3)
+			active.Add(-1)
+		})
+
+		<-started1
+		synctest.Wait()
+		if got := active.Load(); got != 1 {
+			t.Fatalf("active workers with bound cap 1 = %d, want 1", got)
+		}
+		if got := maxSeen.Load(); got != 1 {
+			t.Fatalf("max concurrent workers before raise = %d, want 1", got)
+		}
+
+		// Raising cap to 2 immediately dispatches queued item 2 while item 1 runs.
+		raiseVals := [2]uint32{2, 0}
+		ready := r.workerCap.update(&raiseVals, 8)
+		if raiseVals != [2]uint32{2, 8} {
+			t.Fatalf("raised caps = %v, want [2 8]", raiseVals)
+		}
+		for _, fn := range ready {
+			work := fn
+			r.registry.workers.submit(func() {
+				defer r.workerCap.onDone(r.registry.workers)
+				work()
+			})
+		}
+		<-started2
+		synctest.Wait()
+		if got := active.Load(); got != 2 {
+			t.Fatalf("active workers after cap raised to 2 = %d, want 2", got)
+		}
+
+		close(gate1)
+		close(gate2)
+		done.Wait()
+
+		mu.Lock()
+		gotOrder := slices.Clone(order)
+		mu.Unlock()
+		if !slices.Equal(gotOrder, []int{1, 2, 3}) {
+			t.Fatalf("worker start order = %v, want [1 2 3]", gotOrder)
+		}
+	})
+}
+
+func TestValidateCPUMask(t *testing.T) {
+	if _, err := validateCPUMask(nil, 4); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("nil mask = %v, want EINVAL", err)
+	}
+	if _, err := validateCPUMask([]byte{0x00}, 4); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("zero mask = %v, want EINVAL", err)
+	}
+	if _, err := validateCPUMask([]byte{0x10}, 4); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("offline-only bit 4 for 4 CPUs = %v, want EINVAL", err)
+	}
+	mask, err := validateCPUMask([]byte{0xff, 0xff}, 4)
+	if err != nil {
+		t.Fatalf("valid mask failed: %v", err)
+	}
+	if !slices.Equal(mask, []byte{0x0f}) {
+		t.Errorf("trimmed mask = %x, want [0f]", mask)
+	}
+}
+
+func TestConcurrentPersonalityAndWorkerCapRace(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-id-race")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+
+	userNS := auth.NewRootUserNamespace()
+	credsA := auth.NewRootCredentials(userNS)
+	credsB := auth.NewAnonymousCredentials()
+
+	r.tableMu.Lock()
+	r.personalities.entries = map[uint16]*auth.Credentials{
+		1: credsA,
+		2: credsB,
+	}
+	r.personalities.nextID = 3
+	r.tableMu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		id := uint16(1 + i%2)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				_, _ = r.lookupPersonality(id)
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			vals := [2]uint32{uint32(1 + i%3), 0}
+			ready := r.workerCap.update(&vals, 8)
+			for _, fn := range ready {
+				work := fn
+				r.registry.workers.submit(func() {
+					defer r.workerCap.onDone(r.registry.workers)
+					work()
+				})
+			}
+		}
+	}()
+
+	var workDone sync.WaitGroup
+	for range 16 {
+		workDone.Add(1)
+		r.submitWorker(func() {
+			workDone.Done()
+		})
+	}
+	workDone.Wait()
+	wg.Wait()
+}

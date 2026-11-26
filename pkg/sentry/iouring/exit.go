@@ -16,6 +16,7 @@ package iouring
 
 import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 func init() {
@@ -59,9 +60,10 @@ func onTaskExit(t *kernel.Task) {
 
 	sctx := k.SupervisorContext()
 
-	// Mark tc exited and clear queued task work first so no concurrent
-	// NotifyEvent can re-queue onto t or call t.RegisterWork after exit.
+	// Mark tc exited, clear queued task work, and detach registered ring fds
+	// before scanning live rings so no concurrent callback re-queues onto t.
 	tc := reg.lookupTaskCtx(t)
+	var regRings []*vfs.FileDescription
 	if tc != nil {
 		drained := tc.markExitedAndDrain()
 		for _, req := range drained {
@@ -70,20 +72,15 @@ func onTaskExit(t *kernel.Task) {
 				req.ring.vfsfd.DecRef(sctx)
 			}
 		}
+		regRings = tc.detachRingFDs()
 	}
 
 	rings := reg.snapshotRings()
-	if len(rings) == 0 {
-		if tc != nil {
-			reg.pruneTaskCtxIfEmpty(tc)
-		}
-		return
-	}
-
 	for _, r := range rings {
 		r.cancelTaskRequests(sctx, t)
 		r.vfsfd.DecRef(sctx)
 	}
+	dropRingFDRefs(sctx, regRings)
 
 	if tc != nil {
 		reg.pruneTaskCtxIfEmpty(tc)
@@ -110,6 +107,7 @@ func onTaskExec(t *kernel.Task) {
 	sctx := k.SupervisorContext()
 
 	tc := reg.lookupTaskCtx(t)
+	var regRings []*vfs.FileDescription
 	if tc != nil {
 		drained := tc.drainAllWithoutExit()
 		for _, req := range drained {
@@ -118,6 +116,7 @@ func onTaskExec(t *kernel.Task) {
 				req.ring.vfsfd.DecRef(sctx)
 			}
 		}
+		regRings = tc.detachRingFDs()
 	}
 
 	rings := reg.snapshotRings()
@@ -125,6 +124,7 @@ func onTaskExec(t *kernel.Task) {
 		r.cancelTaskRequests(sctx, t)
 		r.vfsfd.DecRef(sctx)
 	}
+	dropRingFDRefs(sctx, regRings)
 
 	if tc != nil {
 		reg.pruneTaskCtxIfEmpty(tc)

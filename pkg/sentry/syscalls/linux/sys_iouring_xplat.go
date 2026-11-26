@@ -21,9 +21,10 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
-const supportedIOUringEnterFlags = linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG
+const supportedIOUringEnterFlags = linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG | linux.IORING_ENTER_REGISTERED_RING
 
 // ioUringSetupXplat implements Linux syscall io_uring_setup(2) using
 // pkg/sentry/iouring.
@@ -77,9 +78,20 @@ func ioUringEnterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments) (u
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	file := t.GetFile(fd)
-	if file == nil {
-		return 0, nil, linuxerr.EBADF
+	var (
+		file *vfs.FileDescription
+		err  error
+	)
+	if flags&linux.IORING_ENTER_REGISTERED_RING != 0 {
+		file, err = iouring.LookupRegisteredRing(t, fd)
+		if err != nil {
+			return 0, nil, err
+		}
+	} else {
+		file = t.GetFile(fd)
+		if file == nil {
+			return 0, nil, linuxerr.EBADF
+		}
 	}
 	defer file.DecRef(t)
 
@@ -196,9 +208,23 @@ func ioUringRegisterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments)
 	arg := args[2].Pointer()
 	nrArgs := args[3].Uint()
 
-	file := t.GetFile(fd)
-	if file == nil {
-		return 0, nil, linuxerr.EBADF
+	useRegistered := op&linux.IORING_REGISTER_USE_REGISTERED_RING != 0
+	op &^= linux.IORING_REGISTER_USE_REGISTERED_RING
+
+	var (
+		file *vfs.FileDescription
+		err  error
+	)
+	if useRegistered {
+		file, err = iouring.LookupRegisteredRing(t, fd)
+		if err != nil {
+			return 0, nil, err
+		}
+	} else {
+		file = t.GetFile(fd)
+		if file == nil {
+			return 0, nil, linuxerr.EBADF
+		}
 	}
 	defer file.DecRef(t)
 

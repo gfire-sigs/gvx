@@ -57,13 +57,51 @@ type capturedIdentity struct {
 	hasMntNS bool
 }
 
+// credContext overrides auth.CtxCredentials on a base context while delegating
+// every other key and blocker operation to the underlying context.
+type credContext struct {
+	context.Context
+	creds *auth.Credentials
+}
+
+// Value implements context.Context.Value.
+func (c *credContext) Value(key any) any {
+	if key == auth.CtxCredentials {
+		return c.creds
+	}
+	return c.Context.Value(key)
+}
+
+// contextWithCreds returns a context carrying creds. When creds is nil or
+// already matches ctx's credentials, it returns ctx directly.
+func contextWithCreds(ctx context.Context, creds *auth.Credentials) context.Context {
+	if ctx == nil || creds == nil {
+		return ctx
+	}
+	if auth.CredentialsFromContext(ctx) == creds {
+		return ctx
+	}
+	return &credContext{Context: ctx, creds: creds}
+}
+
 // captureIdentity snapshots t's identity and acquires references on its memory
 // manager, file table, and filesystem context as requested.
 func captureIdentity(ctx context.Context, t *kernel.Task, holdMM, holdFD, holdFS bool) (capturedIdentity, error) {
+	return captureIdentityWithCreds(ctx, t, nil, holdMM, holdFD, holdFS)
+}
+
+// captureIdentityWithCreds snapshots t's identity and substitutes credsOverride
+// when non-nil so requests run with their selected personality or submit-time
+// credentials across all execution sites.
+func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride *auth.Credentials, holdMM, holdFD, holdFS bool) (capturedIdentity, error) {
 	if t == nil {
+		creds := credsOverride
+		if creds == nil {
+			creds = auth.CredentialsFromContext(ctx)
+		}
 		id := capturedIdentity{
 			k:     kernel.KernelFromContext(ctx),
-			creds: auth.CredentialsFromContext(ctx),
+			creds: creds,
 		}
 		if id.k != nil {
 			id.memCgID = pgalloc.MemoryCgroupIDFromContext(ctx)
@@ -71,10 +109,14 @@ func captureIdentity(ctx context.Context, t *kernel.Task, holdMM, holdFD, holdFS
 		return id, nil
 	}
 
+	creds := credsOverride
+	if creds == nil {
+		creds = t.Credentials()
+	}
 	id := capturedIdentity{
 		k:        t.Kernel(),
 		tg:       t.ThreadGroup(),
-		creds:    t.Credentials(),
+		creds:    creds,
 		limits:   t.Limits(),
 		futexMgr: t.Futex(),
 		memCgID:  pgalloc.MemoryCgroupIDFromContext(t),

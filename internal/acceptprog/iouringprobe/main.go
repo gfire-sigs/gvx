@@ -102,6 +102,26 @@ func main() {
 			fmt.Fprintf(os.Stderr, "exec-stage2: %v\n", err)
 			os.Exit(1)
 		}
+	case "identity-personality-child":
+		if err := runIdentityPersonalityChild(); err != nil {
+			fmt.Fprintf(os.Stderr, "identity-personality-child: %v\n", err)
+			os.Exit(1)
+		}
+	case "identity-cur-personality-child":
+		if err := runIdentityCurPersonalityChild(); err != nil {
+			fmt.Fprintf(os.Stderr, "identity-cur-personality-child: %v\n", err)
+			os.Exit(1)
+		}
+	case "identity-exec-stage1":
+		if err := runIdentityExecStage1(); err != nil {
+			fmt.Fprintf(os.Stderr, "identity-exec-stage1: %v\n", err)
+			os.Exit(1)
+		}
+	case "identity-exec-stage2":
+		if err := runIdentityExecStage2(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "identity-exec-stage2: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		area := os.Args[1]
 		if !runArea(area) {

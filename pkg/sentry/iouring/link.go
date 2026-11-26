@@ -420,11 +420,15 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux
 	if !ok {
 		return nil, linuxerr.EINVAL
 	}
+	if err := r.enforceSQERestriction(sqe.Opcode, sqe.Flags); err != nil {
+		return nil, err
+	}
 	if sqe.IoPrio != 0 && desc.Caps&OpCapIOPrio == 0 {
 		return nil, linuxerr.EINVAL
 	}
-	if sqe.Personality() != 0 {
-		return nil, linuxerr.EINVAL
+	reqCreds, err := r.resolveRequestCreds(ctx, t, sqe.Personality())
+	if err != nil {
+		return nil, err
 	}
 	if sqe.Opcode == linux.IORING_OP_LINK_TIMEOUT {
 		if idx == 0 {
@@ -440,6 +444,7 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux
 		SQE:         sqe,
 		ring:        r,
 		desc:        desc,
+		id:          capturedIdentity{creds: reqCreds},
 		submitSeq:   seq,
 		skipSuccess: sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0,
 	}
@@ -447,7 +452,11 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux
 	req.seqAccounted.Store(1)
 
 	if desc.Prep != nil {
-		pc := taskPrepContext{Context: ctx, task: t}
+		pc := taskPrepContext{
+			Context: contextWithCreds(ctx, reqCreds),
+			task:    t,
+			creds:   reqCreds,
+		}
 		if err := desc.Prep(pc, &req.SQE, req); err != nil {
 			if req.args != nil {
 				req.args.Release(ctx)
@@ -498,7 +507,7 @@ func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, req 
 	needFS := req.desc.Caps&OpCapNeedPath != 0
 	needFD := site == siteWorker || req.desc.Caps&OpCapNeedFDTable != 0
 
-	id, err := captureIdentity(ctx, t, needMM, needFD, needFS)
+	id, err := captureIdentityWithCreds(ctx, t, req.id.creds, needMM, needFD, needFS)
 	if err != nil {
 		return err
 	}
@@ -599,6 +608,8 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 		needMM := cur.desc.Caps&OpCapNeedDataIO != 0
 		needFS := cur.desc.Caps&OpCapNeedPath != 0
 
+		issueCtx := contextWithCreds(ctx, cur.id.creds)
+
 		// Fast inline path: run directly on the submitter without registering
 		// on Ring.inflight.
 		if site == siteInline {
@@ -606,7 +617,7 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 				cur.id.mm = t.MemoryManager()
 			}
 			ic := &IssueContext{
-				Ctx:       ctx,
+				Ctx:       issueCtx,
 				Task:      t,
 				Ring:      r,
 				IsRegular: isRegular,
@@ -636,7 +647,7 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 				cur.id.mm = t.MemoryManager()
 			}
 			ic := &IssueContext{
-				Ctx:       ctx,
+				Ctx:       issueCtx,
 				Task:      t,
 				Ring:      r,
 				IsRegular: isRegular,
@@ -661,7 +672,7 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 		// identity if not already captured and register on Ring.inflight.
 		if !cur.idCaptured {
 			needFD := site == siteWorker || cur.desc.Caps&OpCapNeedFDTable != 0
-			id, err := captureIdentity(ctx, t, needMM, needFD, needFS)
+			id, err := captureIdentityWithCreds(ctx, t, cur.id.creds, needMM, needFD, needFS)
 			if err != nil {
 				next, wrote := r.completeInlineSubmitter(ctx, t, cur, Result{Err: err})
 				if wrote {
@@ -699,7 +710,7 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 				cur.armTimeout(ctx)
 			} else {
 				ic := &IssueContext{
-					Ctx:       ctx,
+					Ctx:       issueCtx,
 					Task:      t,
 					Ring:      r,
 					IsRegular: isRegular,
@@ -1020,7 +1031,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 
 	var issueCtx context.Context
 	if ownerTask != nil {
-		issueCtx = ownerTask
+		issueCtx = contextWithCreds(ownerTask, req.id.creds)
 	} else {
 		issueCtx = newWorkerContext(&req.id)
 	}

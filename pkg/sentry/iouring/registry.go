@@ -16,6 +16,7 @@ package iouring
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -34,6 +35,8 @@ type Limits struct {
 	MaxWorkers               int
 	MaxSQPollRings           int
 	MaxFixedFiles            int
+	MaxPersonalitiesPerRing  int
+	MaxRegisteredRingFDs     int
 	MaxRegisteredBufferBytes uint64
 	SQPollIdleMax            time.Duration
 }
@@ -46,13 +49,16 @@ func DefaultLimits() Limits {
 		MaxWorkers:               64,
 		MaxSQPollRings:           4,
 		MaxFixedFiles:            65536,
+		MaxPersonalitiesPerRing:  math.MaxUint16,
+		MaxRegisteredRingFDs:     defaultMaxRegisteredRingFDs,
 		MaxRegisteredBufferBytes: 1 << 30,
 		SQPollIdleMax:            time.Second,
 	}
 }
 
 func normalizeLimits(l Limits) (Limits, error) {
-	if l.MaxRings < 0 || l.MaxInflight < 0 || l.MaxWorkers < 0 || l.MaxSQPollRings < 0 || l.MaxFixedFiles < 0 || l.SQPollIdleMax < 0 {
+	if l.MaxRings < 0 || l.MaxInflight < 0 || l.MaxWorkers < 0 || l.MaxSQPollRings < 0 ||
+		l.MaxFixedFiles < 0 || l.MaxPersonalitiesPerRing < 0 || l.MaxRegisteredRingFDs < 0 || l.SQPollIdleMax < 0 {
 		return Limits{}, linuxerr.EINVAL
 	}
 	def := DefaultLimits()
@@ -70,6 +76,14 @@ func normalizeLimits(l Limits) (Limits, error) {
 	}
 	if l.MaxFixedFiles == 0 {
 		l.MaxFixedFiles = def.MaxFixedFiles
+	}
+	if l.MaxPersonalitiesPerRing == 0 {
+		l.MaxPersonalitiesPerRing = def.MaxPersonalitiesPerRing
+	} else if l.MaxPersonalitiesPerRing > math.MaxUint16 {
+		l.MaxPersonalitiesPerRing = math.MaxUint16
+	}
+	if l.MaxRegisteredRingFDs == 0 {
+		l.MaxRegisteredRingFDs = def.MaxRegisteredRingFDs
 	}
 	if l.MaxRegisteredBufferBytes == 0 {
 		l.MaxRegisteredBufferBytes = def.MaxRegisteredBufferBytes
@@ -452,4 +466,55 @@ func (reg *Registry) fixedFileCount() int {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	return reg.fixedFiles
+}
+
+// +checklocksexclude:reg.mu
+func (reg *Registry) maxPersonalitiesLimit() int {
+	if reg == nil {
+		return math.MaxUint16
+	}
+	reg.mu.Lock()
+	n := reg.limits.MaxPersonalitiesPerRing
+	reg.mu.Unlock()
+	if n <= 0 || n > math.MaxUint16 {
+		return math.MaxUint16
+	}
+	return n
+}
+
+// +checklocksexclude:reg.mu
+func (reg *Registry) maxRegisteredRingFDsLimit() int {
+	if reg == nil {
+		return defaultMaxRegisteredRingFDs
+	}
+	reg.mu.Lock()
+	n := reg.limits.MaxRegisteredRingFDs
+	reg.mu.Unlock()
+	if n <= 0 {
+		return defaultMaxRegisteredRingFDs
+	}
+	return n
+}
+
+// +checklocksexclude:reg.mu
+func (reg *Registry) maxWorkersLimit() int {
+	if reg == nil {
+		return DefaultLimits().MaxWorkers
+	}
+	reg.mu.Lock()
+	n := reg.limits.MaxWorkers
+	reg.mu.Unlock()
+	if n <= 0 {
+		return DefaultLimits().MaxWorkers
+	}
+	return n
+}
+
+func (reg *Registry) cleanupExecedTask(t *kernel.Task) {
+	if reg == nil || t == nil {
+		return
+	}
+	if tc := reg.lookupTaskCtx(t); tc != nil {
+		tc.clearRingFDsIfExeced(t)
+	}
 }
