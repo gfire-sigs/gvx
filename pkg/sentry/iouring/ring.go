@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
@@ -818,6 +819,26 @@ func (r *Ring) waitTaskWorkNotifyIdle() {
 		}
 		r.taskrunMu.Unlock()
 		<-ch
+	}
+}
+
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) waitTaskWorkNotifyIdleUntil(ctx context.Context, deadline time.Time) error {
+	for {
+		r.taskrunMu.Lock()
+		if r.notifyActive == 0 {
+			r.taskrunMu.Unlock()
+			return nil
+		}
+		ch := r.notifyIdleCh
+		if ch == nil {
+			ch = make(chan struct{})
+			r.notifyIdleCh = ch
+		}
+		r.taskrunMu.Unlock()
+		if err := waitChanUntil(ctx, ch, deadline); err != nil {
+			return err
+		}
 	}
 }
 

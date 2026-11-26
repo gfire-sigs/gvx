@@ -84,14 +84,24 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 	// Block new foreign pollCallback.NotifyEvent callbacks and wait until every
 	// mid-flight NotifyEvent that passed before quiesce began has exited. Late
 	// readiness changes while quiesced are caught by the full armed rescan on
-	// resume and restore (M-1, M-2).
-	reg.beginQuiesceCallbacks()
+	// resume and restore (M-1, M-2). Bounded by deadline (D-1).
+	if err := reg.beginQuiesceCallbacksUntil(ctx, deadline); err != nil {
+		ResumeAfterSave(k)
+		return err
+	}
 
 	sctx := k.SupervisorContext()
 	rings := reg.snapshotRings()
-	for _, r := range rings {
-		r.pauseSQPoll()
+	for i, r := range rings {
+		err := r.pauseSQPollUntil(ctx, deadline)
 		r.vfsfd.DecRef(sctx)
+		if err != nil {
+			for _, rem := range rings[i+1:] {
+				rem.vfsfd.DecRef(sctx)
+			}
+			ResumeAfterSave(k)
+			return err
+		}
 	}
 
 	if err := waitWorkersQuiesced(ctx, reg, deadline); err != nil {
@@ -104,14 +114,15 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 	// ParkFutexWait watcher goroutine (preserving any delivered wake per M-3
 	// and leaving futex.Manager buckets empty for state:"zerovalue"), and drain
 	// all short-lived off-task helper goroutines (asyncActive and notifyActive).
-	// Convergence is verified as an explicit postcondition (verifyQuiesced /
-	// assertQuiescedLocked) rather than inferred; exhausting the pass bound
-	// rolls back and returns ErrBusy (Q-1).
+	// Every wait is bounded by deadline (D-1), and convergence is verified as
+	// an explicit postcondition (verifyQuiesced / assertQuiescedLocked) rather
+	// than inferred; exhausting the pass bound or deadline rolls back and
+	// returns ErrBusy (Q-1).
 	var lastErr error
 	converged := false
 	for range quiesceMaxPasses {
 		rings = reg.snapshotRings()
-		for _, r := range rings {
+		for i, r := range rings {
 			var toPause []timerPauseTarget
 
 			r.mu.Lock()
@@ -131,17 +142,33 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 				target.tm.Pause()
 				target.ts.paused.Store(1)
 			}
-			r.waitTaskWorkNotifyIdle()
+			err := r.waitTaskWorkNotifyIdleUntil(ctx, deadline)
 			r.vfsfd.DecRef(sctx)
+			if err != nil {
+				for _, rem := range rings[i+1:] {
+					rem.vfsfd.DecRef(sctx)
+				}
+				ResumeAfterSave(k)
+				return err
+			}
 		}
 
-		reg.waitTimerCallbacksIdle()
+		if err := reg.waitTimerCallbacksIdleUntil(ctx, deadline); err != nil {
+			ResumeAfterSave(k)
+			return err
+		}
 
 		for _, ws := range reg.snapshotFutexWatchers() {
-			pauseFutexWatcherForSave(sctx, ws)
+			if err := pauseFutexWatcherForSaveUntil(ctx, sctx, ws, deadline); err != nil {
+				ResumeAfterSave(k)
+				return err
+			}
 		}
 
-		reg.waitAsyncIdle()
+		if err := reg.waitAsyncIdleUntil(ctx, deadline); err != nil {
+			ResumeAfterSave(k)
+			return err
+		}
 
 		if reg.workers.runningCount() > 0 {
 			if err := waitWorkersQuiesced(ctx, reg, deadline); err != nil {
@@ -217,41 +244,87 @@ func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) e
 	}
 }
 
-// pauseFutexWatcherForSave stops and joins a live ParkFutexWait watcher
-// goroutine so futex.Manager satisfies state:"zerovalue" and zero watcher
-// goroutines remain alive after QuiesceForSave returns. If FUTEX_WAKE already
-// delivered a wake to any waiter channel before stop took effect, the request
-// completes immediately with that wake instead of pausing for re-wait (M-3).
-func pauseFutexWatcherForSave(sctx context.Context, ws *futexWatchState) {
+// waitChanUntil waits for ch to close before deadline or ctx cancellation.
+func waitChanUntil(ctx goctx.Context, ch <-chan struct{}, deadline time.Time) error {
+	select {
+	case <-ch:
+		return nil
+	default:
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		select {
+		case <-ch:
+			return nil
+		default:
+			return ErrBusy
+		}
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-timer.C:
+		select {
+		case <-ch:
+			return nil
+		default:
+			return ErrBusy
+		}
+	case <-ctxDone:
+		return ctx.Err()
+	}
+}
+
+// pauseFutexWatcherForSaveUntil stops and joins a live ParkFutexWait watcher
+// goroutine before deadline so futex.Manager satisfies state:"zerovalue" and
+// zero watcher goroutines remain alive after QuiesceForSave returns (D-1). If
+// FUTEX_WAKE already delivered a wake to any waiter channel before stop took
+// effect, the request completes immediately with that wake instead of pausing
+// for re-wait (M-3).
+func pauseFutexWatcherForSaveUntil(ctx goctx.Context, sctx context.Context, ws *futexWatchState, deadline time.Time) error {
 	if ws == nil {
-		return
+		return nil
 	}
 	req := ws.req
 	if req == nil || !req.tryEnterIssuingFromWaiting() {
 		// Watcher goroutine or cancellation won completion; wait for its final
 		// defer so finishFromIssuing and all ring/guest accesses are complete.
-		<-ws.finishCh
-		return
+		return waitChanUntil(ctx, ws.finishCh, deadline)
 	}
 	if req.futexWS != ws {
 		req.tryWaitFromIssuing()
-		<-ws.finishCh
-		return
+		return waitChanUntil(ctx, ws.finishCh, deadline)
 	}
 	req.futexWS = nil
 	req.waitCleanup = nil
-	ws.stopAndWait()
-	<-ws.finishCh
+	ws.stopOnce.Do(func() {
+		close(ws.stopCh)
+	})
+	if err := waitChanUntil(ctx, ws.finishCh, deadline); err != nil {
+		req.futexPaused = true
+		req.tryWaitFromIssuing()
+		return err
+	}
 	if ws.woken {
 		var resVal int32
 		if ws.waitv {
 			resVal = int32(ws.wokenIdx)
 		}
 		req.finishFromIssuing(sctx, Result{Res: resVal}, true)
-		return
+		return nil
 	}
 	req.futexPaused = true
 	req.tryWaitFromIssuing()
+	return nil
 }
 
 // assertQuiescedLocked verifies every per-ring quiescence postcondition under

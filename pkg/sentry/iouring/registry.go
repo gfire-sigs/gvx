@@ -281,14 +281,15 @@ func (reg *Registry) exitForeignCallback() {
 	}
 }
 
-// beginQuiesceCallbacks sets cbQuiescingBit so future NotifyEvent calls return
-// immediately without touching Request/Ring/taskCtx state, and waits for every
-// mid-flight NotifyEvent that entered earlier to exit.
+// beginQuiesceCallbacksUntil sets cbQuiescingBit so future NotifyEvent calls
+// return immediately without touching Request/Ring/taskCtx state, and waits
+// until deadline for every mid-flight NotifyEvent that entered earlier to exit
+// (D-1).
 //
 // +checklocksexclude:reg.cbMu
-func (reg *Registry) beginQuiesceCallbacks() {
+func (reg *Registry) beginQuiesceCallbacksUntil(ctx context.Context, deadline time.Time) error {
 	if reg == nil {
-		return
+		return nil
 	}
 	for {
 		cur := reg.cbState.Load()
@@ -301,12 +302,12 @@ func (reg *Registry) beginQuiesceCallbacks() {
 	}
 	for {
 		if reg.cbState.Load() == cbQuiescingBit {
-			return
+			return nil
 		}
 		reg.cbMu.Lock()
 		if reg.cbState.Load() == cbQuiescingBit {
 			reg.cbMu.Unlock()
-			return
+			return nil
 		}
 		ch := reg.cbIdleCh
 		if ch == nil {
@@ -314,7 +315,9 @@ func (reg *Registry) beginQuiesceCallbacks() {
 			reg.cbIdleCh = ch
 		}
 		reg.cbMu.Unlock()
-		<-ch
+		if err := waitChanUntil(ctx, ch, deadline); err != nil {
+			return err
+		}
 	}
 }
 
@@ -385,6 +388,32 @@ func (reg *Registry) waitTimerCallbacksIdle() {
 	}
 }
 
+// waitTimerCallbacksIdleUntil blocks until all in-flight NotifyTimer calls
+// return or deadline/ctx expires (D-1).
+//
+// +checklocksexclude:reg.timerCbMu
+func (reg *Registry) waitTimerCallbacksIdleUntil(ctx context.Context, deadline time.Time) error {
+	if reg == nil {
+		return nil
+	}
+	for {
+		reg.timerCbMu.Lock()
+		if reg.timerCbActive == 0 {
+			reg.timerCbMu.Unlock()
+			return nil
+		}
+		ch := reg.timerCbIdleCh
+		if ch == nil {
+			ch = make(chan struct{})
+			reg.timerCbIdleCh = ch
+		}
+		reg.timerCbMu.Unlock()
+		if err := waitChanUntil(ctx, ch, deadline); err != nil {
+			return err
+		}
+	}
+}
+
 // spawnAsync counts the helper goroutine on the spawning side before launch.
 //
 // +checklocksexclude:reg.asyncMu
@@ -430,6 +459,32 @@ func (reg *Registry) waitAsyncIdle() {
 		}
 		reg.asyncMu.Unlock()
 		<-ch
+	}
+}
+
+// waitAsyncIdleUntil blocks until every goroutine started by spawnAsync has
+// exited or deadline/ctx expires (D-1).
+//
+// +checklocksexclude:reg.asyncMu
+func (reg *Registry) waitAsyncIdleUntil(ctx context.Context, deadline time.Time) error {
+	if reg == nil {
+		return nil
+	}
+	for {
+		reg.asyncMu.Lock()
+		if reg.asyncActive == 0 {
+			reg.asyncMu.Unlock()
+			return nil
+		}
+		ch := reg.asyncIdleCh
+		if ch == nil {
+			ch = make(chan struct{})
+			reg.asyncIdleCh = ch
+		}
+		reg.asyncMu.Unlock()
+		if err := waitChanUntil(ctx, ch, deadline); err != nil {
+			return err
+		}
 	}
 }
 

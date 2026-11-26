@@ -1336,3 +1336,194 @@ func TestQuiesceReturnsErrBusyWhenConvergenceExhausted(t *testing.T) {
 		t.Fatal("worker gate remained closed after non-convergence rollback")
 	}
 }
+
+// TestQuiescePhase2WaitsRespectDeadlineAndRollback verifies D-1: every wait
+// inside QuiesceForSave while the kernel is paused respects the phase-2
+// deadline, returns ErrBusy (or ctx.Err), and rolls back cleanly.
+func TestQuiescePhase2WaitsRespectDeadlineAndRollback(t *testing.T) {
+	t.Run("foreign_callback", func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-d1-cb")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		reg := r.registry
+
+		if !reg.enterForeignCallback() {
+			t.Fatal("enterForeignCallback returned false")
+		}
+		defer reg.exitForeignCallback()
+
+		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("QuiesceForSave with stuck foreign callback = %v, want ErrBusy", err)
+		}
+		if reg.isQuiescing() || reg.workers.isGateClosed() {
+			t.Fatal("quiesce state not rolled back after foreign callback timeout")
+		}
+	})
+
+	t.Run("timer_callback", func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-d1-timercb")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		reg := r.registry
+
+		reg.enterTimerCallback()
+		defer reg.exitTimerCallback()
+
+		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("QuiesceForSave with stuck timer callback = %v, want ErrBusy", err)
+		}
+		if reg.isQuiescing() || reg.workers.isGateClosed() {
+			t.Fatal("quiesce state not rolled back after timer callback timeout")
+		}
+	})
+
+	t.Run("async_helper", func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-d1-async")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		reg := r.registry
+
+		unblock := make(chan struct{})
+		reg.spawnAsync(func() { <-unblock })
+		defer func() {
+			close(unblock)
+			reg.waitAsyncIdle()
+		}()
+
+		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("QuiesceForSave with stuck async helper = %v, want ErrBusy", err)
+		}
+		if reg.isQuiescing() || reg.workers.isGateClosed() {
+			t.Fatal("quiesce state not rolled back after async helper timeout")
+		}
+	})
+
+	t.Run("futex_watcher", func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-d1-futex")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		reg := r.registry
+
+		ws := &futexWatchState{
+			stopCh:   make(chan struct{}),
+			doneCh:   make(chan struct{}),
+			finishCh: make(chan struct{}),
+		}
+		reg.registerFutexWatcher(ws)
+		defer func() {
+			reg.unregisterFutexWatcher(ws)
+			close(ws.finishCh)
+		}()
+
+		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("QuiesceForSave with stuck futex watcher = %v, want ErrBusy", err)
+		}
+		if reg.isQuiescing() || reg.workers.isGateClosed() {
+			t.Fatal("quiesce state not rolled back after futex watcher timeout")
+		}
+	})
+
+	t.Run("taskwork_notify", func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-d1-notify")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		reg := r.registry
+
+		r.taskrunMu.Lock()
+		r.notifyActive++
+		r.taskrunMu.Unlock()
+		defer func() {
+			r.taskrunMu.Lock()
+			r.notifyActive--
+			if r.notifyActive == 0 && r.notifyIdleCh != nil {
+				close(r.notifyIdleCh)
+				r.notifyIdleCh = nil
+			}
+			r.taskrunMu.Unlock()
+		}()
+
+		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("QuiesceForSave with stuck taskwork notifier = %v, want ErrBusy", err)
+		}
+		if reg.isQuiescing() || reg.workers.isGateClosed() {
+			t.Fatal("quiesce state not rolled back after taskwork notify timeout")
+		}
+	})
+
+	t.Run("sqpoll_pause", func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-d1-sqpoll")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		reg := r.registry
+
+		// Attach a synthetic running sqPoll whose done channel stays open past
+		// the deadline, then closes cleanly on defer.
+		fakeDone := make(chan struct{})
+		sp := &sqPoll{
+			ring:    r,
+			started: true,
+			stopCh:  make(chan struct{}),
+			pauseCh: make(chan struct{}),
+			done:    fakeDone,
+		}
+		r.sqPoll = sp
+		defer func() {
+			sp.mu.Lock()
+			sp.stopped = true
+			if !sp.stopClosed {
+				sp.stopClosed = true
+				close(sp.stopCh)
+			}
+			curDone := sp.done
+			sp.mu.Unlock()
+			close(fakeDone)
+			if curDone != nil && curDone != fakeDone {
+				<-curDone
+			}
+			r.sqPoll = nil
+		}()
+
+		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("QuiesceForSave with stuck SQPOLL pause = %v, want ErrBusy", err)
+		}
+		if reg.isQuiescing() || reg.workers.isGateClosed() {
+			t.Fatal("quiesce state not rolled back after SQPOLL pause timeout")
+		}
+	})
+}

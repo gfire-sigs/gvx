@@ -456,24 +456,25 @@ func (r *Ring) startSQPoll() {
 	sp.mu.Unlock()
 
 	r.registry.incSQPollActive()
-	go sp.run(stopCh, pauseCh, done)
+	go sp.run(nil, stopCh, pauseCh, done)
 }
 
-// pauseSQPoll cleanly stops a running SQPOLL goroutine for checkpoint save
-// without marking the poller dead or releasing its MaxSQPollRings budget slot.
+// pauseSQPollUntil cleanly stops a running SQPOLL goroutine for checkpoint
+// save before deadline without marking the poller dead or releasing its
+// MaxSQPollRings budget slot (D-1).
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
-func (r *Ring) pauseSQPoll() {
+func (r *Ring) pauseSQPollUntil(ctx goctx.Context, deadline time.Time) error {
 	sp := r.sqPoll
 	if sp == nil {
-		return
+		return nil
 	}
 	sp.mu.Lock()
 	if !sp.started || sp.stopped || sp.paused {
 		sp.mu.Unlock()
-		return
+		return nil
 	}
 	sp.paused = true
 	if !sp.pauseClosed {
@@ -483,11 +484,10 @@ func (r *Ring) pauseSQPoll() {
 	done := sp.done
 	sp.mu.Unlock()
 
-	sp.busyWG.Wait()
-	<-done
+	return waitChanUntil(ctx, done, deadline)
 }
 
-// resumeSQPoll restarts an SQPOLL goroutine previously paused by pauseSQPoll
+// resumeSQPoll restarts an SQPOLL goroutine previously paused by pauseSQPollUntil
 // or restored from a checkpoint bundle.
 //
 // +checklocksexclude:r.submitMu
@@ -503,6 +503,7 @@ func (r *Ring) resumeSQPoll() {
 		sp.mu.Unlock()
 		return
 	}
+	prevDone := sp.done
 	sp.paused = false
 	sp.pauseCh = make(chan struct{})
 	sp.pauseClosed = false
@@ -511,7 +512,7 @@ func (r *Ring) resumeSQPoll() {
 	sp.mu.Unlock()
 
 	r.registry.incSQPollActive()
-	go sp.run(stopCh, pauseCh, done)
+	go sp.run(prevDone, stopCh, pauseCh, done)
 }
 
 // stopSQPoll signals the SQPOLL goroutine to exit and waits until it can no
@@ -1099,20 +1100,33 @@ func (r *Ring) sqHasSpace() bool {
 // run executes the SQPOLL Active, Polling, and Idle phases until the ring
 // closes, pauses for checkpoint, the creator thread group exits, or the creator
 // calls execve.
-func (sp *sqPoll) run(stopCh, pauseCh <-chan struct{}, done chan struct{}) {
+func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{}, done chan struct{}) {
 	r := sp.ring
 	defer func() {
 		sp.clearBacklogParked()
 		sp.mu.Lock()
-		isPaused := sp.paused && !sp.stopped && sp.dead.Load() == 0
+		isStopped := sp.stopped || sp.dead.Load() != 0
 		sp.mu.Unlock()
-		if !isPaused {
+		wasPaused := false
+		select {
+		case <-pauseCh:
+			wasPaused = true
+		default:
+		}
+		if !wasPaused || isStopped {
 			sp.dead.Store(1)
 			r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
 		}
 		r.registry.decSQPollActive()
 		close(done)
 	}()
+
+	// If a previous pauseSQPollUntil timed out and rolled back before the prior
+	// poller goroutine exited, wait for prevDone so at most one poller touches
+	// ring memory at any instant (D-1).
+	if prevDone != nil {
+		<-prevDone
+	}
 
 	var timer *time.Timer
 	defer func() {
