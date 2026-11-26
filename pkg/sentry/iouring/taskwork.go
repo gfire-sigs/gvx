@@ -553,9 +553,11 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 		return
 	}
 
-	// Detect owner exit or execve address-space replacement before touching
-	// any user memory. Request.finalize detaches req.waitEntry.
-	if t == nil || (req.id.hasMM && t.MemoryManager() != req.id.mm) {
+	// Detect owner exit, execve address-space replacement, or descriptor table
+	// mismatch before touching any user memory or descriptor table.
+	if t == nil ||
+		(req.id.hasMM && t.MemoryManager() != req.id.mm) ||
+		(req.id.hasFD && t.FDTable() != req.id.fdTable) {
 		req.finishFromIssuing(t, Result{Err: linuxerr.ECANCELED}, true)
 		return
 	}

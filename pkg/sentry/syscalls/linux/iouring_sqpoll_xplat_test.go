@@ -633,3 +633,181 @@ func TestIOUringSQPollDataAccessAfterMMExitGivesErrorCQE(t *testing.T) {
 		return nil
 	})
 }
+
+// TestIOUringSQPollForeignFDTableCannotAdoptSplice verifies MJ-1: when an
+// SQPOLL creator queues a task-bound SPLICE and no live task shares the
+// creator's MM and FDTable, another process with a different FDTable entering
+// the ring must not adopt the request or resolve fd_in against its own table;
+// the request completes with -ECANCELED and the peer's fd remains untouched.
+func TestIOUringSQPollForeignFDTableCannotAdoptSplice(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-foreign-fdtable")
+	sctx := h.k.SupervisorContext()
+
+	const targetInFD = int32(20)
+	var (
+		ringFile    *vfs.FileDescription
+		params      linux.IOUringParams
+		ringsAddr   hostarch.Addr
+		sqesAddr    hostarch.Addr
+		outRFile    *vfs.FileDescription
+		outWFD      int32
+		creatorFDT  *kernel.FDTable
+		peerSecretR *vfs.FileDescription
+		peerSecretW *vfs.FileDescription
+	)
+
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, p, rAddr, sAddr, err := setupSQPollRingForTask(task, h.scratch, 4, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 500,
+		})
+		if err != nil {
+			return err
+		}
+		params, ringsAddr, sqesAddr = p, rAddr, sAddr
+		ringFile = task.GetFile(ringFD)
+		if ringFile == nil {
+			return fmt.Errorf("GetFile(ringFD) nil")
+		}
+
+		// Create output pipe in creator's FDTable; targetInFD is absent in creator.
+		outR, outW, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), linux.O_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		outRFile = outR
+		defer outW.DecRef(task)
+		outWFD, err = task.NewFDFrom(0, outW, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		// Keep creator's original FDTable alive across unshare(CLONE_FILES) so
+		// SQPOLL borrowBatch still resolves outWFD from creatorFDTable while no
+		// live task matches creatorFDTable anymore.
+		creatorFDT = task.FDTable()
+		creatorFDT.IncRef()
+		return nil
+	})
+	defer func() {
+		if ringFile != nil {
+			ringFile.DecRef(sctx)
+		}
+		if outRFile != nil {
+			outRFile.DecRef(sctx)
+		}
+		if creatorFDT != nil {
+			creatorFDT.DecRef(sctx)
+		}
+		if peerSecretR != nil {
+			peerSecretR.DecRef(sctx)
+		}
+		if peerSecretW != nil {
+			peerSecretW.DecRef(sctx)
+		}
+	}()
+
+	// Spawn a separate process with its own MM and FDTable, sharing ringFile
+	// and placing a secret pipe containing "SECRET" at fd number targetInFD.
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+	var (
+		peerRingFD    int32
+		peerRingsAddr hostarch.Addr
+	)
+	peer.run(t, func(task *kernel.Task) error {
+		var err error
+		peerRingFD, err = task.NewFDFrom(0, ringFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		peerRingsAddr, _, err = mapExistingRingForTask(task, peerRingFD, &params)
+		if err != nil {
+			return err
+		}
+		r, w, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), linux.O_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		peerSecretR, peerSecretW = r, w
+		if _, err := w.Write(task, usermem.BytesIOSequence([]byte("SECRET")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		if old, err := task.FDTable().NewFDAt(task, targetInFD, r, kernel.FDFlags{}); err != nil {
+			return err
+		} else if old != nil {
+			old.DecRef(task)
+		}
+		return nil
+	})
+
+	// Unshare creator's FDTable so no live task shares creatorFDTable, then
+	// submit SPLICE(fd_in=targetInFD, fd_out=outWFD) via SQPOLL.
+	h.run(t, func(task *kernel.Task) error {
+		if _, _, err := Unshare(task, 0, arch.SyscallArguments{{Value: linux.CLONE_FILES}}); err != nil {
+			return fmt.Errorf("unshare(CLONE_FILES): %w", err)
+		}
+		raw := (rawIOUringSQE{
+			opcode:   linux.IORING_OP_SPLICE,
+			fd:       outWFD,
+			off:      ^uint64(0),
+			addr:     ^uint64(0),
+			length:   6,
+			userData: 901,
+			spliceFD: targetInFD,
+		}).marshal()
+		if _, err := task.CopyOutBytes(sqesAddr, raw[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		// Wait until SQPOLL consumes the SQE into pendingTaskBound.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			head, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Head))
+			if err != nil {
+				return err
+			}
+			if head >= 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("SQPOLL did not consume SPLICE SQE")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+
+	// Foreign peer enters the ring. It must NOT adopt SPLICE or read targetInFD
+	// from its own FDTable; SPLICE must complete with -ECANCELED.
+	peer.run(t, func(task *kernel.Task) error {
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(peerRingFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
+		}); err != nil {
+			return fmt.Errorf("peer enter(GETEVENTS): %w", err)
+		}
+		if err := waitUserCQTail(task, peerRingsAddr, params, 1, 2*time.Second); err != nil {
+			return err
+		}
+		cqe, err := sqPollGetUserCQE(task, peerRingsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		want := -int32(linuxerr.ECANCELED.Errno())
+		if cqe.UserData != 901 || cqe.Res != want {
+			return fmt.Errorf("foreign-adopted SPLICE cqe = %+v, want UserData=901 Res=%d (-ECANCELED)", cqe, want)
+		}
+		// Confirm peer's secret pipe still holds all 6 bytes untouched.
+		var buf [6]byte
+		n, err := peerSecretR.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+		if err != nil || n != 6 || string(buf[:]) != "SECRET" {
+			return fmt.Errorf("peer secret pipe read = (%d, %q, %v), want (6, %q, nil)", n, string(buf[:n]), err, "SECRET")
+		}
+		// Confirm creator's output pipe received nothing.
+		if _, err := outRFile.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+			return fmt.Errorf("creator outR read err = %v, want ErrWouldBlock", err)
+		}
+		return nil
+	})
+}

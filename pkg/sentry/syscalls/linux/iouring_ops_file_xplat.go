@@ -188,7 +188,7 @@ func init() {
 		Name:      "PIPE",
 		Class:     iouring.ClassInline,
 		NeedsTask: true,
-		Caps:      iouring.OpCapNeedDataIO,
+		Caps:      iouring.OpCapNeedDataIO | iouring.OpCapNeedFDTable,
 		Prep:      prepIOUringPipe,
 		Issue:     issueIOUringPipe,
 	})
@@ -483,10 +483,10 @@ func resolveSpliceInFile(ic *iouring.IssueContext, req *iouring.Request, args *s
 		return inFile, nil
 	}
 	var inFile *vfs.FileDescription
-	if ic.Task != nil {
+	if fdt := req.FDTable(); fdt != nil {
+		inFile, _ = fdt.Get(args.InFD)
+	} else if ic.Task != nil {
 		inFile = ic.Task.GetFile(args.InFD)
-	} else {
-		inFile = req.GetFile(args.InFD)
 	}
 	if inFile == nil {
 		return nil, linuxerr.EBADF
@@ -665,6 +665,9 @@ func prepIOUringPipe(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
 	if ic.Task == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	if fdt := req.FDTable(); fdt != nil && ic.Task.FDTable() != fdt {
+		return iouring.Result{Err: linuxerr.ECANCELED}
 	}
 	args, ok := req.Args().(*pipeArgs)
 	if !ok || args == nil {

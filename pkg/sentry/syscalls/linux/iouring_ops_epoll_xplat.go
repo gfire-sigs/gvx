@@ -104,10 +104,10 @@ func issueIOUringEpollCtl(ic *iouring.IssueContext, req *iouring.Request) iourin
 	}
 
 	var targetFile *vfs.FileDescription
-	if ic.Task != nil {
+	if fdt := req.FDTable(); fdt != nil {
+		targetFile, _ = fdt.Get(args.FD)
+	} else if ic.Task != nil {
 		targetFile = ic.Task.GetFile(args.FD)
-	} else {
-		targetFile = req.GetFile(args.FD)
 	}
 	if targetFile == nil {
 		return iouring.Result{Err: linuxerr.EBADF}

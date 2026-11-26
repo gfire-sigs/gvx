@@ -175,10 +175,10 @@ func resolveCancelFile(r *Ring, t *kernel.Task, id *capturedIdentity, flags uint
 		return node.file, node, nil
 	}
 	var file *vfs.FileDescription
-	if t != nil {
-		file = t.GetFile(fd)
-	} else if id != nil && id.fdTable != nil {
+	if id != nil && id.fdTable != nil {
 		file, _ = id.fdTable.Get(fd)
+	} else if t != nil {
+		file = t.GetFile(fd)
 	}
 	if file == nil {
 		return nil, nil, linuxerr.EBADF

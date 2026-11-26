@@ -523,19 +523,62 @@ func (r *Ring) stopSQPollAndCancelPending(ctx context.Context) {
 	}
 }
 
+// taskMatchesCreatorSelf reports whether calling task t (running on its own
+// goroutine) shares the creator's MemoryManager and FDTable.
+func (sp *sqPoll) taskMatchesCreatorSelf(t *kernel.Task) bool {
+	if sp == nil || t == nil {
+		return false
+	}
+	if sp.creatorMM != nil && t.MemoryManager() != sp.creatorMM {
+		return false
+	}
+	if sp.creatorFDTable != nil && t.FDTable() != sp.creatorFDTable {
+		return false
+	}
+	return true
+}
+
+// taskMatchesCreatorOther safely reports whether another task cand shares the
+// creator's MemoryManager and FDTable.
+func (sp *sqPoll) taskMatchesCreatorOther(cand *kernel.Task) bool {
+	if sp == nil || cand == nil {
+		return false
+	}
+	var (
+		curMM  *mm.MemoryManager
+		curFDT *kernel.FDTable
+	)
+	cand.WithMuLocked(func(t *kernel.Task) {
+		curMM = t.MemoryManager()
+		curFDT = t.FDTable()
+	})
+	if sp.creatorMM != nil && curMM != sp.creatorMM {
+		return false
+	}
+	if sp.creatorFDTable != nil && curFDT != sp.creatorFDTable {
+		return false
+	}
+	return true
+}
+
 func (sp *sqPoll) findLiveTGTaskExcluding(exclude *kernel.Task) *kernel.Task {
 	if sp.creatorTG == nil {
 		return nil
 	}
-	var found *kernel.Task
+	var cands []*kernel.Task
 	sp.creatorTG.ForEachTask(func(cand *kernel.Task) bool {
 		if cand == exclude || cand.ExitState() != kernel.TaskExitNone {
 			return true
 		}
-		found = cand
-		return false
+		cands = append(cands, cand)
+		return true
 	})
-	return found
+	for _, cand := range cands {
+		if cand.ExitState() == kernel.TaskExitNone && sp.taskMatchesCreatorOther(cand) {
+			return cand
+		}
+	}
+	return nil
 }
 
 // creatorExeced reports whether the creator thread group replaced its address
@@ -595,12 +638,12 @@ func drainSignal(ch <-chan struct{}) {
 
 // resolveOwnerTask returns the current live task for task-bound SQPOLL
 // operations, falling back to any non-exiting sibling in the creator thread
-// group when the creator task has exited.
+// group sharing the creator's MemoryManager and FDTable.
 func (sp *sqPoll) resolveOwnerTask() *kernel.Task {
 	sp.mu.Lock()
 	owner := sp.ownerTask
 	sp.mu.Unlock()
-	if owner != nil && owner.ExitState() == kernel.TaskExitNone {
+	if owner != nil && owner.ExitState() == kernel.TaskExitNone && sp.taskMatchesCreatorOther(owner) {
 		return owner
 	}
 	fallback := sp.findLiveTGTaskExcluding(nil)
@@ -613,34 +656,80 @@ func (sp *sqPoll) resolveOwnerTask() *kernel.Task {
 	return owner
 }
 
-// adoptOwnerTask installs t as the task-bound owner when the previous owner
-// has exited and dispatches any queued task-bound requests onto t.
+// adoptOwnerTask installs t as the task-bound owner only when t shares the
+// creator's MemoryManager and FDTable. When no compatible live owner remains,
+// queued task-bound requests are cancelled with ECANCELED rather than run
+// against a foreign address space or descriptor table (MJ-1).
 func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 	if sp == nil || t == nil {
 		return
 	}
+	compatible := sp.taskMatchesCreatorSelf(t)
+
 	sp.mu.Lock()
 	if sp.stopped {
 		sp.mu.Unlock()
 		return
 	}
-	if sp.ownerTask == nil || sp.ownerTask.ExitState() != kernel.TaskExitNone {
-		sp.ownerTask = t
-	}
-	var pending []*Request
-	if len(sp.pendingTaskBound) > 0 && sp.ownerTask != nil {
-		pending = sp.pendingTaskBound
-		for _, req := range pending {
-			if req != nil {
-				req.sqPollSlot = 0
-			}
+	owner := sp.ownerTask
+	sp.mu.Unlock()
+
+	ownerValid := owner != nil && owner.ExitState() == kernel.TaskExitNone &&
+		((owner == t && compatible) || (owner != t && sp.taskMatchesCreatorOther(owner)))
+
+	var fallback *kernel.Task
+	if !ownerValid {
+		if compatible {
+			fallback = t
+		} else {
+			fallback = sp.findLiveTGTaskExcluding(nil)
 		}
-		sp.pendingTaskBound = nil
-		t = sp.ownerTask
+	}
+
+	var (
+		pending      []*Request
+		targetOwner  *kernel.Task
+		cancelOrphan bool
+	)
+	sp.mu.Lock()
+	if sp.stopped {
+		sp.mu.Unlock()
+		return
+	}
+	if !ownerValid && sp.ownerTask == owner {
+		sp.ownerTask = fallback
+	}
+	curOwner := sp.ownerTask
+	if len(sp.pendingTaskBound) > 0 {
+		if curOwner != nil && curOwner.ExitState() == kernel.TaskExitNone {
+			pending = sp.pendingTaskBound
+			for _, req := range pending {
+				if req != nil {
+					req.sqPollSlot = 0
+				}
+			}
+			sp.pendingTaskBound = nil
+			targetOwner = curOwner
+		} else if !compatible {
+			pending = sp.pendingTaskBound
+			for _, req := range pending {
+				if req != nil {
+					req.sqPollSlot = 0
+				}
+			}
+			sp.pendingTaskBound = nil
+			cancelOrphan = true
+		}
 	}
 	sp.mu.Unlock()
 
 	if len(pending) == 0 {
+		return
+	}
+	if cancelOrphan {
+		for _, req := range pending {
+			req.cancel(t)
+		}
 		return
 	}
 	reg := sp.ring.registry
@@ -655,10 +744,10 @@ func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 		if req.ownerTaskCtx != nil {
 			req.ownerTaskCtx.release(reg)
 		}
-		req.ownerTask = t
-		req.ownerTaskCtx = reg.acquireTaskCtx(t)
+		req.ownerTask = targetOwner
+		req.ownerTaskCtx = reg.acquireTaskCtx(targetOwner)
 		if req.tryEnqueueFromIssuing() {
-			req.ownerTaskCtx.enqueue(req, true)
+			req.ownerTaskCtx.enqueue(req, targetOwner == t)
 		}
 	}
 }

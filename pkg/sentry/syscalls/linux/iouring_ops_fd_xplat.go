@@ -81,10 +81,13 @@ func init() {
 }
 
 func taskOrCapturedFDTable(ic *iouring.IssueContext, req *iouring.Request) *kernel.FDTable {
+	if fdt := req.FDTable(); fdt != nil {
+		return fdt
+	}
 	if ic.Task != nil {
 		return ic.Task.FDTable()
 	}
-	return req.FDTable()
+	return nil
 }
 
 func prepIOUringClose(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {

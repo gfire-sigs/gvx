@@ -383,7 +383,7 @@ Ordering obeys Linux semantics. The engine stores successors on the predecessor 
 
 ## 7. SQPOLL Emulation
 
-A Linux SQPOLL thread is a kernel thread that shares the creator's files, memory, and credentials. The engine replaces it with one goroutine per ring that holds the creator's captured identity (Section 3.4). The goroutine runs `Prep` and task-free `Issue`, so file I/O under SQPOLL never interrupts a task (`IORING_FEAT_SQPOLL_NONFIXED`). Task-bound bodies (socket opcodes, `WAITID`) go to the creator's task work. After the creator exits, they go to the next task that enters the ring.
+A Linux SQPOLL thread is a kernel thread that shares the creator's files, memory, and credentials. The engine replaces it with one goroutine per ring that holds the creator's captured identity (Section 3.4). The goroutine runs `Prep` and task-free `Issue`, so file I/O under SQPOLL never interrupts a task (`IORING_FEAT_SQPOLL_NONFIXED`). Task-bound bodies (`SPLICE`, `TEE`, `PIPE`, socket opcodes, `WAITID`) go to the creator's task work. After the creator exits, they go only to a live task that shares the creator's address space and descriptor table; otherwise they complete with `ECANCELED`.
 
 | Phase | Behavior |
 | :--- | :--- |
@@ -757,7 +757,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | :--- | :--- | :--- |
 | Fixed buffer after `munmap` | Later fixed I/O returns `EFAULT`. | Pinned pages stay usable. |
 | Direct descriptor from `ACCEPT` | A transient descriptor appears in the owner's table. | No transient descriptor. |
-| SQPOLL task-bound opcodes | Run as task work on the creator, then the next entering task. | Run on the SQPOLL kernel thread. |
+| SQPOLL task-bound opcodes | Run as task work on the creator or a sibling sharing its address space and descriptor table; otherwise complete with `ECANCELED`. | Run on the SQPOLL kernel thread. |
 | `execve` | Surviving requests cancel when task work runs. | Cancelled during `execve`. |
 | Worker and SQPOLL CPU time | Not charged to guest `cpu.max`. | Charged to the `io-wq` and SQPOLL threads. |
 
