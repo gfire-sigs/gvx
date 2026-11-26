@@ -89,6 +89,14 @@ type Result struct {
 	Err     error
 	More    bool
 	ShortIO bool
+	// Parked reports that Issue transitioned the request into an armed or
+	// queued asynchronous state (such as POLL_ADD) and relinquished reqIssuing
+	// ownership; callers must not re-inspect req.state or finalize req (M-2).
+	Parked bool
+	// EtimeSuccess marks a -ETIME timeout completion carrying
+	// IORING_TIMEOUT_ETIME_SUCCESS so it posts -ETIME without breaking links
+	// (Linux io_uring/timeout.c:io_timeout_fn).
+	EtimeSuccess bool
 	// PollFile and PollMask optionally override the wait target when Err is
 	// linuxerr.ErrWouldBlock. Zero values default to req.File() and desc.PollMask.
 	PollFile *vfs.FileDescription

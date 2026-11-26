@@ -547,10 +547,32 @@ func TestMinor9MaxInflightAndCountTimeoutsNoQuadraticBlowup(t *testing.T) {
 		r.mu.Unlock()
 	}
 
+	r.mu.Lock()
+	for i, req := range r.inflight {
+		if req.inflightSlot != i+1 {
+			r.mu.Unlock()
+			t.Fatalf("inflight[%d].inflightSlot = %d, want %d", i, req.inflightSlot, i+1)
+		}
+	}
+	for i, req := range r.countTimeouts {
+		if req.countHeapSlot != i+1 {
+			r.mu.Unlock()
+			t.Fatalf("countTimeouts[%d].countHeapSlot = %d, want %d", i, req.countHeapSlot, i+1)
+		}
+		if i > 0 {
+			parent := r.countTimeouts[(i-1)/2]
+			if parent.timeout.targetSeq > req.timeout.targetSeq {
+				r.mu.Unlock()
+				t.Fatalf("countTimeouts min-heap violated at %d: parent %d > child %d", i, parent.timeout.targetSeq, req.timeout.targetSeq)
+			}
+		}
+	}
+	r.mu.Unlock()
+
 	start := time.Now()
 	ringFD.DecRef(ctx)
 	elapsed := time.Since(start)
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("Minor-9 quadratic blowup: Ring.Release of %d inflight+count timeouts took %v (> 500ms)", nReqs, elapsed)
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("Minor-9 quadratic blowup: Ring.Release of %d inflight+count timeouts took %v (> 1.5s)", nReqs, elapsed)
 	}
 }

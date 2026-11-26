@@ -292,6 +292,9 @@ func (r *Ring) removeDrainAtLocked(idx int) {
 }
 
 func isLinkBreak(res Result, cqe linux.IOUringCqe) bool {
+	if res.EtimeSuccess && linuxerr.Equals(linuxerr.ETIME, res.Err) {
+		return false
+	}
 	return res.Err != nil || cqe.Res < 0 || res.ShortIO
 }
 
@@ -299,8 +302,10 @@ func shouldSkipCQE(req *Request, res Result, cqe linux.IOUringCqe) bool {
 	if !req.skipSuccess {
 		return false
 	}
-	if res.Err != nil || cqe.Res < 0 {
-		return false
+	if !(res.EtimeSuccess && linuxerr.Equals(linuxerr.ETIME, res.Err)) {
+		if res.Err != nil || cqe.Res < 0 {
+			return false
+		}
 	}
 	// Short I/O that breaks a non-hard link posts its CQE as Linux does.
 	if res.ShortIO && req.linkNext != nil && !req.linkHard {
@@ -339,18 +344,15 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sqes []linux.I
 		if req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT {
 			lastRegular.linkTimeout = req
 			req.linkMaster = lastRegular
-			if i+1 < k {
-				lastRegular.linkHard = req.SQE.Flags&linux.IOSQE_IO_HARDLINK != 0
-			}
 			continue
 		}
 		if head == nil {
 			head = req
 		} else {
+			// Hardness of A -> B comes from A's own IOSQE_IO_HARDLINK flag,
+			// not from an intervening LINK_TIMEOUT's flags (Linux io_uring.c).
 			lastRegular.linkNext = req
-			if lastRegular.linkTimeout == nil {
-				lastRegular.linkHard = lastRegular.SQE.Flags&linux.IOSQE_IO_HARDLINK != 0
-			}
+			lastRegular.linkHard = lastRegular.SQE.Flags&linux.IOSQE_IO_HARDLINK != 0
 		}
 		lastRegular = req
 	}
@@ -384,7 +386,7 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sqes []linux.I
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
-			dropped, readyDrain, firedTimeouts, wrote := r.cancelDeferredChain(ctx, head)
+			dropped, readyDrain, firedTimeouts, wrote := r.cancelDeferredChain(ctx, head, false)
 			for i := range dropped {
 				dropped[i].release(ctx)
 			}
@@ -534,8 +536,14 @@ func (r *Ring) failChainPrep(ctx context.Context, sqes []linux.IOUringSqe, reqs 
 	var firedTimeouts []*Request
 	var readyDrain []*Request
 
+	skipAfterFail := sqes[failIdx].Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0
 	r.mu.Lock()
 	for i, sqe := range sqes {
+		if i > failIdx && skipAfterFail {
+			totalReleased++
+			r.completeSeqLocked(baseSeq + uint64(i))
+			continue
+		}
 		var cqe linux.IOUringCqe
 		if i == failIdx {
 			cqe = errorCQE(sqe.UserData, prepErr)
@@ -697,7 +705,7 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 					IsRegular: isRegular,
 				}
 				res := cur.desc.Issue(ic, cur)
-				if cur.state.Load() == reqIssuing {
+				if !res.Parked {
 					if cur.finishFromIssuing(ctx, res, false) {
 						wroteAny = true
 					}
@@ -807,7 +815,8 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 	}
 
 	if nextLink != nil && cancelChain {
-		dropped, extraDrain, extraTimeouts, extraWrote := r.cancelDeferredChain(ctx, nextLink)
+		skipLinkCQEs := req.skipSuccess && linkBreak
+		dropped, extraDrain, extraTimeouts, extraWrote := r.cancelDeferredChain(ctx, nextLink, skipLinkCQEs)
 		if extraWrote {
 			wroteToCQ = true
 		}
@@ -828,9 +837,12 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 // cancelDeferredChain completes an unactivated chain starting at head (and any
 // attached LINK_TIMEOUTs) with ECANCELED, returning detached external
 // references for the caller to drop after Ring.inflightWG.Done (B2).
+// When skipCQEs is true (Linux REQ_F_SKIP_LINK_CQES in io_uring/io_uring.c:
+// io_fail_links), cancelled successors suppress their CQEs while still
+// releasing inflight reservations and completing sequence numbers.
 //
 // +checklocksexclude:r.mu
-func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped []droppedRefs, readyDrain []*Request, firedTimeouts []*Request, wroteAny bool) {
+func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request, skipCQEs bool) (dropped []droppedRefs, readyDrain []*Request, firedTimeouts []*Request, wroteAny bool) {
 	var totalReleased int
 	var tcs []*taskCtx
 	var nodes []*rsrcNode
@@ -842,15 +854,19 @@ func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped 
 		lt := cur.linkTimeout
 		cur.linkTimeout = nil
 
-		cqe := errorCQE(cur.SQE.UserData, linuxerr.ECANCELED)
-		w, rel := r.postCQELocked(cqe)
-		if w {
-			wroteAny = true
-		}
-		totalReleased += rel
-		if cur.SQE.Opcode != linux.IORING_OP_TIMEOUT {
-			r.cqEventSeq++
-			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+		if skipCQEs {
+			totalReleased++
+		} else {
+			cqe := errorCQE(cur.SQE.UserData, linuxerr.ECANCELED)
+			w, rel := r.postCQELocked(cqe)
+			if w {
+				wroteAny = true
+			}
+			totalReleased += rel
+			if cur.SQE.Opcode != linux.IORING_OP_TIMEOUT {
+				r.cqEventSeq++
+				firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+			}
 		}
 		if cur.seqAccounted.Swap(0) == 1 {
 			r.completeSeqLocked(cur.submitSeq)
@@ -866,14 +882,18 @@ func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped 
 		cur.state.Store(reqDone)
 
 		if lt != nil {
-			ltCQE := errorCQE(lt.SQE.UserData, linuxerr.ECANCELED)
-			lw, lrel := r.postCQELocked(ltCQE)
-			if lw {
-				wroteAny = true
+			if skipCQEs {
+				totalReleased++
+			} else {
+				ltCQE := errorCQE(lt.SQE.UserData, linuxerr.ECANCELED)
+				lw, lrel := r.postCQELocked(ltCQE)
+				if lw {
+					wroteAny = true
+				}
+				totalReleased += lrel
+				r.cqEventSeq++
+				firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
 			}
-			totalReleased += lrel
-			r.cqEventSeq++
-			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
 			if lt.seqAccounted.Swap(0) == 1 {
 				r.completeSeqLocked(lt.submitSeq)
 			}
@@ -1057,7 +1077,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 				IsRegular: isRegular,
 			}
 			res := req.desc.Issue(ic, req)
-			if req.state.Load() == reqIssuing {
+			if !res.Parked {
 				req.finishFromIssuingCollect(ctx, res, true, q)
 			} else if ic.WroteToCQ {
 				r.wakeCQWaiters()

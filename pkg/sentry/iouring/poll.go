@@ -112,7 +112,9 @@ func init() {
 }
 
 func prepPollAdd(_ PrepContext, sqe *linux.IOUringSqe, req *Request) error {
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+	// Linux io_uring/poll.c:io_poll_add_prep rejects nonzero buf_index, off,
+	// addr, or splice_fd with -EINVAL.
+	if sqe.BufIndexOrGroup != 0 || sqe.OffOrAddrOrCmdOp != 0 || sqe.AddrOrSpliceOff != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.Len
@@ -200,11 +202,11 @@ func parkPollRequest(ctx context.Context, req *Request) Result {
 		return Result{Err: linuxerr.ECANCELED}
 	}
 	if !req.tryArmFromIssuing() {
-		return Result{}
+		return Result{Parked: true}
 	}
 	if req.cancelled.Load() != 0 {
 		req.cancel(ctx)
-		return Result{}
+		return Result{Parked: true}
 	}
 	if req.woken.Load() != 0 {
 		if req.tryEnqueueFromArmed() {
@@ -212,7 +214,7 @@ func parkPollRequest(ctx context.Context, req *Request) Result {
 			tc.enqueue(req, fromSelf)
 		}
 	}
-	return Result{}
+	return Result{Parked: true}
 }
 
 // issuePollAdd runs on initial submit (siteWait) and on each task-work wake for
@@ -258,12 +260,18 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 	if isRing {
 		_ = targetRing.EventRegister(&req.waitEntry)
 		req.waitRegistered.Store(1)
-		pa.targetRing = targetRing
-		// Drop the strong VFS reference immediately so closing the target ring
+		// Mutate pa.targetRing and req.file under r.mu because req is already
+		// visible on r.inflight to concurrent cancelCriteria.matches (Minor #10).
+		// Drop the strong VFS reference outside r.mu so closing the target ring
 		// triggers Release and notifies EPOLLHUP without a ring reference cycle.
+		req.ring.mu.Lock()
+		pa.targetRing = targetRing
 		f := req.file
 		req.file = nil
-		f.DecRef(ic.Ctx)
+		req.ring.mu.Unlock()
+		if f != nil {
+			f.DecRef(ic.Ctx)
+		}
 	} else {
 		if err := req.file.EventRegister(&req.waitEntry); err != nil {
 			return Result{Err: err}
@@ -464,7 +472,7 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 	}
 
 	if args.updateEvents && (pa.exclusive || args.exclusive) {
-		if res := parkPollRequest(ic.Ctx, target); res.Err != nil {
+		if res := parkPollRequest(ic.Ctx, target); !res.Parked {
 			if target.finishFromIssuing(ic.Ctx, res, async) {
 				ic.WroteToCQ = true
 			}
@@ -477,7 +485,7 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 	}
 
 	if !args.updateEvents {
-		if res := parkPollRequest(ic.Ctx, target); res.Err != nil {
+		if res := parkPollRequest(ic.Ctx, target); !res.Parked {
 			if target.finishFromIssuing(ic.Ctx, res, async) {
 				ic.WroteToCQ = true
 			}
@@ -486,11 +494,12 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 	}
 
 	// Detach the old waiter mask and register the updated event mask.
+	// Linux io_uring/poll.c:io_poll_update replaces only the low 16 event bits
+	// (0xffff) and preserves multishot and edge-triggered state (liburing
+	// test/poll-mshot-update).
 	target.unregisterWaiterOnce()
-	pa.rawEvents = args.rawEvents
-	pa.pollMask = args.pollMask
-	pa.multishot = args.multishot
-	pa.edgeTriggered = args.edgeTriggered
+	pa.rawEvents = (pa.rawEvents &^ 0xffff) | (args.rawEvents & 0xffff)
+	pa.pollMask = waiter.EventMaskFromLinux(pa.rawEvents) | waiter.EventErr | waiter.EventHUp
 
 	target.woken.Store(0)
 	target.waitCB.req = target
@@ -545,7 +554,7 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 		}
 	}
 
-	if res := parkPollRequest(ic.Ctx, target); res.Err != nil {
+	if res := parkPollRequest(ic.Ctx, target); !res.Parked {
 		if target.finishFromIssuing(ic.Ctx, res, async) {
 			ic.WroteToCQ = true
 		}

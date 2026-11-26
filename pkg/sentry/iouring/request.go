@@ -624,9 +624,10 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	var chainDropped []droppedRefs
 	if nextLink != nil && cancelChain {
+		skipLinkCQEs := req.skipSuccess && linkBreak
 		var extraDrain, extraTimeouts []*Request
 		var extraWrote bool
-		chainDropped, extraDrain, extraTimeouts, extraWrote = r.cancelDeferredChain(ctx, nextLink)
+		chainDropped, extraDrain, extraTimeouts, extraWrote = r.cancelDeferredChain(ctx, nextLink, skipLinkCQEs)
 		if extraWrote {
 			wroteToCQ = true
 		}

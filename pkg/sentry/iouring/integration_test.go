@@ -148,7 +148,7 @@ func TestIntegrationDrainBlocksBehindMultishotPoll(t *testing.T) {
 	}
 	ic := &IssueContext{Ctx: ctx, Ring: r}
 	res := issuePollAdd(ic, pollReq)
-	if pollReq.state.Load() == reqIssuing {
+	if !res.Parked {
 		pollReq.finishFromIssuing(ctx, res, true)
 	}
 	if ic.WroteToCQ {
@@ -259,7 +259,7 @@ func TestIntegrationConcurrentCrossFeatureRaces(t *testing.T) {
 		for _, p := range polls {
 			if p.tryEnterIssuingFromQueued() || p.tryClaimArmedForUpdate() {
 				res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: r}, p)
-				if p.state.Load() == reqIssuing {
+				if !res.Parked {
 					p.finishFromIssuing(ctx, res, true)
 				}
 			}

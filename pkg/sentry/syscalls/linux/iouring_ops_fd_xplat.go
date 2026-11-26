@@ -88,8 +88,9 @@ func taskOrCapturedFDTable(ic *iouring.IssueContext, req *iouring.Request) *kern
 }
 
 func prepIOUringClose(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	// Linux io_uring/openclose.c:io_close_prep rejects IOSQE_FIXED_FILE with -EBADF.
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EINVAL
+		return linuxerr.EBADF
 	}
 	if sqe.OffOrAddrOrCmdOp != 0 || sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 ||
 		sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {

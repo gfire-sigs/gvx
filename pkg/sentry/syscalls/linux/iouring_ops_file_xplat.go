@@ -593,7 +593,7 @@ func issueIOUringSpliceOrTee(ic *iouring.IssueContext, req *iouring.Request, isT
 		return iouring.Result{Err: linuxerr.EAGAIN}
 	}
 
-	pollFile, pollMask, retryRes, done := selectSpliceWaitTarget(ic, inFile, outFile, inIsPipe, outIsPipe, attempt)
+	pollFile, pollMask, retryRes, done := selectSpliceWaitTarget(ic, inFile, outFile, attempt)
 	if done {
 		return retryRes
 	}
@@ -604,21 +604,15 @@ func issueIOUringSpliceOrTee(ic *iouring.IssueContext, req *iouring.Request, isT
 	}
 }
 
-// selectSpliceWaitTarget identifies the blocking pipe end after ErrWouldBlock.
-// When both pipes report readiness, it retries once to catch concurrent wakes
-// or distinguish an atomic write blocked on outFile space.
+// selectSpliceWaitTarget identifies the blocking end after ErrWouldBlock by
+// checking readiness on both inFile and outFile (whether pipe, eventfd, socket,
+// or tty). When both report readiness, it retries once to catch concurrent
+// wakes or distinguish an atomic write blocked on outFile space (M-3).
 func selectSpliceWaitTarget(
 	ic *iouring.IssueContext,
 	inFile, outFile *vfs.FileDescription,
-	inIsPipe, outIsPipe bool,
 	attempt func() (int64, error),
 ) (*vfs.FileDescription, waiter.EventMask, iouring.Result, bool) {
-	if inIsPipe && !outIsPipe {
-		return inFile, eventMaskRead, iouring.Result{}, false
-	}
-	if !inIsPipe && outIsPipe {
-		return outFile, eventMaskWrite, iouring.Result{}, false
-	}
 	if inFile.Readiness(eventMaskRead)&eventMaskRead == 0 {
 		return inFile, eventMaskRead, iouring.Result{}, false
 	}

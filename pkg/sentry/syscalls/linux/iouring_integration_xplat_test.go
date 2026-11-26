@@ -716,8 +716,8 @@ func TestIOUringIntegrationConcurrentFixedSpliceCancelRace(t *testing.T) {
 		if seen[500] != 4 && seen[500] != wantCancel {
 			return fmt.Errorf("raced splice res = %d, want 4 or -ECANCELED", seen[500])
 		}
-		if seen[501] != 0 && seen[501] != -int32(linuxerr.ENOENT.Errno()) {
-			return fmt.Errorf("raced cancel res = %d, want 0 or -ENOENT", seen[501])
+		if seen[501] != 0 && seen[501] != -int32(linuxerr.ENOENT.Errno()) && seen[501] != -int32(linuxerr.EALREADY.Errno()) {
+			return fmt.Errorf("raced cancel res = %d, want 0, -ENOENT, or -EALREADY", seen[501])
 		}
 		return nil
 	})

@@ -405,7 +405,10 @@ func testTimeoutAbs() error {
 		return fmt.Errorf("abs mono cqe = %+v, want -ETIME", cqes[0])
 	}
 
-	// 2. Absolute CLOCK_REALTIME with ETIME_SUCCESS yields Res=0.
+	// 2. Absolute CLOCK_REALTIME with ETIME_SUCCESS linked to a NOP: Linux
+	// io_uring/timeout.c:io_timeout_fn always posts -ETIME in cqe.res, and
+	// ETIME_SUCCESS keeps the linked NOP alive (liburing test/timeout.c:
+	// test_not_failing_links).
 	var realTS unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_REALTIME, &realTS); err != nil {
 		return err
@@ -414,21 +417,30 @@ func testTimeoutAbs() error {
 	tsReal := kernelTimespec{Sec: int64(absReal / time.Second), Nsec: int64(absReal % time.Second)}
 	r.pushSQE(ioUringSQE{
 		Opcode:   ioRingOpTimeout,
+		Flags:    ioSQEIOLink,
 		FD:       -1,
 		Addr:     uint64(uintptr(unsafe.Pointer(&tsReal))),
 		Len:      1,
 		OpFlags:  ioRingTimeoutAbs | ioRingTimeoutRealtime | ioRingTimeoutEtimeSuccess,
 		UserData: 71,
 	})
-	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpNOP,
+		UserData: 72,
+	})
+	if n, errno := r.enter(2, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 2 {
 		return fmt.Errorf("enter abs real = (%d, %v)", n, errno)
 	}
-	cqes, err = readCQEsWithTimeout(r, 1, 2*time.Second)
+	cqes, err = readCQEsWithTimeout(r, 2, 2*time.Second)
 	if err != nil {
 		return err
 	}
-	if cqes[0].UserData != 71 || cqes[0].Res != 0 {
-		return fmt.Errorf("abs real etime_success cqe = %+v, want {71 0}", cqes[0])
+	seen := map[uint64]int32{}
+	for _, c := range cqes {
+		seen[c.UserData] = c.Res
+	}
+	if seen[71] != -int32(unix.ETIME) || seen[72] != 0 {
+		return fmt.Errorf("abs real etime_success+link got %+v, want 71:-ETIME 72:0", seen)
 	}
 	return nil
 }

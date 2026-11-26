@@ -87,6 +87,12 @@ func (c *cancelCriteria) matches(req *Request) bool {
 	if req == nil {
 		return false
 	}
+	// Linux io_uring/cancel.c never searches ctx->ltimeout_list; LINK_TIMEOUT
+	// is not cancellable by ASYNC_CANCEL/SYNC_CANCEL and is excluded from
+	// ALL/ANY counts (returns -ENOENT).
+	if req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT {
+		return false
+	}
 	state := req.state.Load()
 	if state == reqCompleting || state == reqDone {
 		return false

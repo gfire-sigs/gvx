@@ -369,7 +369,10 @@ func testPollUpdate() error {
 	}
 	r.setCQHead(2)
 
-	// 2. Update events and user_data (402 to 404, one-shot POLLIN) on already-readable pipe.
+	// 2. Update events and user_data (402 to 404) on the already-readable pipe.
+	// Linux io_uring/poll.c:io_poll_update replaces only the low 16 event bits
+	// (0xffff) and preserves multishot state (liburing test/poll-mshot-update),
+	// so the resulting CQE retains IORING_CQE_F_MORE.
 	r.pushSQE(ioUringSQE{
 		Opcode:   ioRingOpPollRemove,
 		FD:       -1,
@@ -387,8 +390,8 @@ func testPollUpdate() error {
 		c := r.readCQE(2 + i)
 		switch c.UserData {
 		case 404:
-			if c.Res&pollIn == 0 || c.Flags != 0 {
-				return fmt.Errorf("updated target cqe = %+v, want POLLIN Flags=0", c)
+			if c.Res&pollIn == 0 || c.Flags&ioRingCQEFMore == 0 {
+				return fmt.Errorf("updated target cqe = %+v, want POLLIN|F_MORE (Linux io_poll_update preserves multishot)", c)
 			}
 			sawTarget = true
 		case 405:

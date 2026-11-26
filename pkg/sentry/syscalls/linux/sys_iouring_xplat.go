@@ -213,3 +213,93 @@ func ioUringRegisterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments)
 	}
 	return uintptr(ret), nil, nil
 }
+
+// CheckSCMRightsNoRingFD inspects raw cmsg control bytes and rejects any
+// SCM_RIGHTS message carrying an io_uring file descriptor with EINVAL, matching
+// Linux 6.12 net/core/scm.c:scm_fp_copy (io_is_uring_fops).
+func CheckSCMRightsNoRingFD(t *kernel.Task, control []byte) error {
+	hdrLen := uint64(linux.SizeOfControlMessageHeader) // 16 bytes on 64-bit Linux
+	align := func(n uint64) uint64 {
+		return (n + 7) &^ 7
+	}
+	for off := uint64(0); off+hdrLen <= uint64(len(control)); {
+		cmsgLen := hostarch.ByteOrder.Uint64(control[off : off+8])
+		if cmsgLen < hdrLen || cmsgLen > uint64(len(control))-off {
+			// Let the core control parser return its normal EINVAL.
+			return nil
+		}
+		level := int32(hostarch.ByteOrder.Uint32(control[off+8 : off+12]))
+		cmsgType := int32(hostarch.ByteOrder.Uint32(control[off+12 : off+16]))
+		if level == linux.SOL_SOCKET && cmsgType == linux.SCM_RIGHTS {
+			data := control[off+hdrLen : off+cmsgLen]
+			for i := 0; i+4 <= len(data); i += 4 {
+				fd := int32(hostarch.ByteOrder.Uint32(data[i : i+4]))
+				file := t.GetFile(fd)
+				if file == nil {
+					continue
+				}
+				_, isRing := iouring.FromFile(file)
+				file.DecRef(t)
+				if isRing {
+					return linuxerr.EINVAL
+				}
+			}
+		}
+		step := align(cmsgLen)
+		if step == 0 || step > uint64(len(control))-off {
+			break
+		}
+		off += step
+	}
+	return nil
+}
+
+func checkMsgHeaderNoRingFD(t *kernel.Task, msg *MessageHeader64) error {
+	if msg.ControlLen == 0 || msg.ControlLen > maxControlLen {
+		return nil
+	}
+	buf := make([]byte, msg.ControlLen)
+	if _, err := t.CopyInBytes(hostarch.Addr(msg.Control), buf); err != nil {
+		// Let SendMsg surface EFAULT consistently.
+		return nil
+	}
+	return CheckSCMRightsNoRingFD(t, buf)
+}
+
+// sendMsgXplat wraps SendMsg to refuse io_uring file descriptors in SCM_RIGHTS
+// with EINVAL when io_uring is enabled (Linux 6.12 net/core/scm.c:scm_fp_copy),
+// keeping upstream socket/control files pristine.
+func sendMsgXplat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
+	if t.Kernel().IOUringEnabled && t.Arch().Width() == 8 {
+		var msg MessageHeader64
+		if _, err := msg.CopyIn(t, args[1].Pointer()); err == nil {
+			if err := checkMsgHeaderNoRingFD(t, &msg); err != nil {
+				return 0, nil, err
+			}
+		}
+	}
+	return SendMsg(t, sysno, args)
+}
+
+// sendMMsgXplat wraps SendMMsg to refuse io_uring file descriptors in
+// SCM_RIGHTS with EINVAL when io_uring is enabled.
+func sendMMsgXplat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
+	if t.Kernel().IOUringEnabled && t.Arch().Width() == 8 {
+		vlen := min(args[2].Uint(), linux.UIO_MAXIOV)
+		msgPtr := args[1].Pointer()
+		for i := uint32(0); i < vlen; i++ {
+			var mmsg multipleMessageHeader64
+			addr, ok := msgPtr.AddLength(uint64(i) * multipleMessageHeader64Len)
+			if !ok {
+				break
+			}
+			if _, err := mmsg.CopyIn(t, addr); err != nil {
+				break
+			}
+			if err := checkMsgHeaderNoRingFD(t, &mmsg.msgHdr); err != nil {
+				return 0, nil, err
+			}
+		}
+	}
+	return SendMMsg(t, sysno, args)
+}

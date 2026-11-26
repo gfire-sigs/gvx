@@ -418,7 +418,7 @@ func TestPollConcurrencySingleWinnerAndNoCQEAfterFinal(t *testing.T) {
 			if req.tryClaimArmedForUpdate() {
 				wakeWon.Add(1)
 				res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: ring}, req)
-				if req.state.Load() == reqIssuing {
+				if !res.Parked {
 					req.finishFromIssuing(ctx, res, true)
 				}
 			}

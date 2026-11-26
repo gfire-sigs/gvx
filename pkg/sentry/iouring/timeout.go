@@ -340,15 +340,20 @@ func buildTimerSetting(clock ktime.SampledClock, ts linux.Timespec, flags uint32
 	return s, false
 }
 
+// timeoutExpiryResult constructs the completion Result for an expired timeout.
+// Linux io_uring/timeout.c:io_timeout_fn always posts -ETIME in cqe.res;
+// IORING_TIMEOUT_ETIME_SUCCESS only keeps linked successors alive (liburing
+// test/timeout.c:test_not_failing_links).
 func timeoutExpiryResult(etimeSuccess bool, more bool) Result {
 	var cqeFlags uint32
 	if more {
 		cqeFlags = linux.IORING_CQE_F_MORE
 	}
-	if etimeSuccess {
-		return Result{Res: 0, Flags: cqeFlags}
+	return Result{
+		Err:          linuxerr.ETIME,
+		Flags:        cqeFlags,
+		EtimeSuccess: etimeSuccess,
 	}
-	return Result{Err: linuxerr.ETIME, Flags: cqeFlags}
 }
 
 // armTimeout arms an IORING_OP_TIMEOUT request (timer, count, or multishot).
@@ -459,8 +464,12 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 
 	if immediate {
 		master := lt.linkMaster
-		if master != nil {
-			master.cancelFromLinkTimeout(ctx)
+		if master != nil && !master.cancelFromLinkTimeout(ctx) {
+			st := master.state.Load()
+			if st == reqCompleting || st == reqDone {
+				lt.finishFromIssuing(ctx, Result{Err: linuxerr.EALREADY}, true)
+				return
+			}
 		}
 		lt.finishFromIssuing(ctx, timeoutExpiryResult(etimeSuccess, false), true)
 		return
@@ -576,28 +585,36 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 	if ts.isLink {
 		// Mark master cancelled and interrupt any running worker. Under
 		// timer.mu (fromTimer), offload master.finalizeCollect with a pinned
-		// Ring file reference (Invariant B-1).
+		// Ring file reference (Invariant B-1). If master already finished,
+		// Linux io_uring/timeout.c posts -EALREADY for LINK_TIMEOUT.
+		res := timeoutExpiryResult(ts.etimeSuccess, false)
 		if master := req.linkMaster; master != nil {
-			master.cancelErrno.Store(1)
-			master.cancelled.Store(1)
-			if wctx := master.workerCtx.Load(); wctx != nil {
-				wctx.Interrupt()
-			}
-			if master.tryWinCancel() {
-				if fromTimer {
-					masterRef := r.vfsfd.TryIncRef()
-					go func() {
-						if masterRef {
-							defer r.vfsfd.DecRef(ctx)
-						}
+			st := master.state.Load()
+			if st == reqCompleting || st == reqDone {
+				res = Result{Err: linuxerr.EALREADY}
+			} else {
+				master.cancelErrno.Store(1)
+				master.cancelled.Store(1)
+				if master.tryWinCancel() {
+					if fromTimer {
+						masterRef := r.vfsfd.TryIncRef()
+						go func() {
+							if masterRef {
+								defer r.vfsfd.DecRef(ctx)
+							}
+							master.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+						}()
+					} else {
 						master.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
-					}()
-				} else {
-					master.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+					}
+				} else if wctx := master.workerCtx.Load(); wctx != nil {
+					wctx.Interrupt()
+				} else if st := master.state.Load(); st == reqCompleting || st == reqDone {
+					res = Result{Err: linuxerr.EALREADY}
 				}
 			}
 		}
-		finish(timeoutExpiryResult(ts.etimeSuccess, false))
+		finish(res)
 		return
 	}
 
@@ -606,48 +623,47 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 		return
 	}
 
-	// Multishot timeout: post up to exp completions while CQ has room and
-	// remaining repeats allow. Stop without IORING_CQE_F_MORE on final repeat
-	// or full CQ (Section 4.3).
-	for ticks := exp; ticks > 0; ticks-- {
-		if req.cancelled.Load() != 0 {
-			finish(Result{Err: linuxerr.ECANCELED})
-			return
-		}
-		isFinal := !ts.infinite && ts.repeats <= 1
-		if isFinal {
-			finish(timeoutExpiryResult(ts.etimeSuccess, false))
-			return
-		}
-
-		cqe := resultToCQE(req.SQE.UserData, timeoutExpiryResult(ts.etimeSuccess, true))
-		r.mu.Lock()
-		if r.closed {
-			r.mu.Unlock()
-			finish(Result{Err: linuxerr.ECANCELED})
-			return
-		}
-		cqFull := r.overflowLenLocked() > 0 || (r.cqTail-r.mem.loadCQHead()) >= r.cqEntries
-		if cqFull {
-			r.mu.Unlock()
-			finish(timeoutExpiryResult(ts.etimeSuccess, false))
-			return
-		}
-		if err := r.mem.writeCQE(r.cqTail&r.cqMask, cqe); err != nil {
-			r.mu.Unlock()
-			finish(timeoutExpiryResult(ts.etimeSuccess, false))
-			return
-		}
-		r.cqTail++
-		r.mem.storeCQTail(r.cqTail)
-		r.mu.Unlock()
-
-		if !ts.infinite {
-			ts.repeats--
-		}
-		r.wakeCQWaiters()
-		r.flushEventFDSignal(ctx, true)
+	// Multishot timeout: Linux io_uring/timeout.c:io_timeout_fn posts one CQE
+	// per timer fire (never exp catch-up CQEs) while CQ has room and remaining
+	// repeats allow, stopping without IORING_CQE_F_MORE on final repeat or full CQ.
+	_ = exp
+	if req.cancelled.Load() != 0 {
+		finish(Result{Err: linuxerr.ECANCELED})
+		return
 	}
+	isFinal := !ts.infinite && ts.repeats <= 1
+	if isFinal {
+		finish(timeoutExpiryResult(ts.etimeSuccess, false))
+		return
+	}
+
+	cqe := resultToCQE(req.SQE.UserData, timeoutExpiryResult(ts.etimeSuccess, true))
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		finish(Result{Err: linuxerr.ECANCELED})
+		return
+	}
+	cqFull := r.overflowLenLocked() > 0 || (r.cqTail-r.mem.loadCQHead()) >= r.cqEntries
+	if cqFull {
+		r.mu.Unlock()
+		finish(timeoutExpiryResult(ts.etimeSuccess, false))
+		return
+	}
+	if err := r.mem.writeCQE(r.cqTail&r.cqMask, cqe); err != nil {
+		r.mu.Unlock()
+		finish(timeoutExpiryResult(ts.etimeSuccess, false))
+		return
+	}
+	r.cqTail++
+	r.mem.storeCQTail(r.cqTail)
+	r.mu.Unlock()
+
+	if !ts.infinite {
+		ts.repeats--
+	}
+	r.wakeCQWaiters()
+	r.flushEventFDSignal(ctx, true)
 
 	if !req.tryWaitFromIssuing() {
 		return
@@ -729,10 +745,14 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 	ts.etimeSuccess = args.Flags&linux.IORING_TIMEOUT_ETIME_SUCCESS != 0
 
 	if immediate {
-		if ts.isLink && target.linkMaster != nil {
-			target.linkMaster.cancelFromLinkTimeout(ic.Ctx)
+		res := timeoutExpiryResult(ts.etimeSuccess, false)
+		if ts.isLink && target.linkMaster != nil && !target.linkMaster.cancelFromLinkTimeout(ic.Ctx) {
+			st := target.linkMaster.state.Load()
+			if st == reqCompleting || st == reqDone {
+				res = Result{Err: linuxerr.EALREADY}
+			}
 		}
-		target.finishFromIssuing(ic.Ctx, timeoutExpiryResult(ts.etimeSuccess, false), true)
+		target.finishFromIssuing(ic.Ctx, res, true)
 		return Result{Res: 0}
 	}
 

@@ -1,0 +1,328 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package linux
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
+)
+
+// TestM3SpliceWaitsOnBlockingNonPipeEnd verifies that SPLICE between a
+// non-pipe pollable file (eventfd or unix socket) and a pipe waits on the end
+// that actually returned EWOULDBLOCK, not blindly on the pipe end.
+func TestM3SpliceWaitsOnBlockingNonPipeEnd(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-m3-splice-nonpipe")
+	var (
+		ring   *taskRingHelper
+		evFile *vfs.FileDescription
+		rPipe  int32
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ring, err = newTaskRingHelper(task, h.scratch, 16, 0)
+		if err != nil {
+			return err
+		}
+		evFile, err = eventfd.New(task, task.Kernel().VFS(), 0, false, linux.O_RDWR)
+		if err != nil {
+			return err
+		}
+		evFD, err := task.NewFDFrom(0, evFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		var wPipe int32
+		rPipe, wPipe, err = makeFileOpsPipeFDs(task, h.scratch+2048, 0)
+		if err != nil {
+			return err
+		}
+		// SPLICE from empty eventfd (non-pipe, not readable) into empty pipe
+		// (writable!): must wait on eventfd EPOLLIN, not pipe EPOLLOUT.
+		return ring.submitOnly(rawIOUringSQE{
+			opcode:   linux.IORING_OP_SPLICE,
+			fd:       wPipe,
+			off:      ^uint64(0),
+			addr:     ^uint64(0),
+			length:   8,
+			spliceFD: evFD,
+			userData: 300,
+		})
+	})
+	defer evFile.DecRef(h.k.SupervisorContext())
+
+	// Write 8 bytes to eventfd from another goroutine after 20ms so the armed
+	// SPLICE wakes via eventfd readiness and copies 8 bytes into the pipe.
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		one := [8]byte{1}
+		_, _ = evFile.Write(h.k.SupervisorContext(), usermem.BytesIOSequence(one[:]), vfs.WriteOptions{})
+	}()
+
+	h.run(t, func(task *kernel.Task) error {
+		_, err := enterWithTimeout(task, ring.ringFD, h.scratch+2200, 0, 1, 500*time.Millisecond)
+		if err != nil {
+			return fmt.Errorf("M-3 eventfd->pipe splice did not wake: %w", err)
+		}
+		cqe, err := getUserCQE(task, ring.ringsAddr, ring.params, ring.cqHead)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != 300 || cqe.Res != 8 {
+			return fmt.Errorf("M-3 cqe = %+v, want {300 8}", cqe)
+		}
+		rf := task.GetFile(rPipe)
+		defer rf.DecRef(task)
+		var got [8]byte
+		if n, err := rf.Read(task, usermem.BytesIOSequence(got[:]), vfs.ReadOptions{}); err != nil || n != 8 {
+			return fmt.Errorf("pipe read after splice = (%d, %v), want (8, nil)", n, err)
+		}
+		ring.cqHead++
+		if err := putUserU32(task, ring.ringsAddr+hostarch.Addr(ring.params.CqOff.Head), ring.cqHead); err != nil {
+			return err
+		}
+		return nil
+	})
+
+	// Symmetric case: SPLICE from non-empty pipe into a full AF_UNIX SOCK_STREAM
+	// socketpair must wait on socket EPOLLOUT, not pipe EPOLLIN.
+	var peerFile *vfs.FileDescription
+	h.run(t, func(task *kernel.Task) error {
+		svAddr := h.scratch + 2300
+		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+			{Value: linux.AF_UNIX},
+			{Value: uintptr(linux.SOCK_STREAM | linux.SOCK_NONBLOCK)},
+			{Value: 0},
+			{Value: uintptr(svAddr)},
+		}); err != nil {
+			return fmt.Errorf("socketpair: %w", err)
+		}
+		sv, err := getInt32Slice(task, svAddr, 2)
+		if err != nil {
+			return err
+		}
+		peerFile = task.GetFile(sv[1])
+
+		// Fill sv[0] until EAGAIN, then clear O_NONBLOCK on sv[0].
+		sock0 := task.GetFile(sv[0])
+		defer sock0.DecRef(task)
+		chunk := make([]byte, 4096)
+		for {
+			_, werr := sock0.Write(task, usermem.BytesIOSequence(chunk), vfs.WriteOptions{})
+			if linuxerr.Equals(linuxerr.ErrWouldBlock, werr) {
+				break
+			}
+			if werr != nil {
+				return fmt.Errorf("fill sock0: %w", werr)
+			}
+		}
+		if err := sock0.SetStatusFlags(task, task.Credentials(), 0); err != nil {
+			return fmt.Errorf("clear O_NONBLOCK: %w", err)
+		}
+
+		inR, inW, err := makeFileOpsPipeFDs(task, h.scratch+2340, 0)
+		if err != nil {
+			return err
+		}
+		inWF := task.GetFile(inW)
+		defer inWF.DecRef(task)
+		if _, err := inWF.Write(task, usermem.BytesIOSequence([]byte("sock-ok!")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+
+		return ring.submitOnly(rawIOUringSQE{
+			opcode:   linux.IORING_OP_SPLICE,
+			fd:       sv[0],
+			off:      ^uint64(0),
+			addr:     ^uint64(0),
+			length:   8,
+			spliceFD: inR,
+			userData: 301,
+		})
+	})
+	defer peerFile.DecRef(h.k.SupervisorContext())
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		drain := make([]byte, 65536)
+		for {
+			_, rerr := peerFile.Read(h.k.SupervisorContext(), usermem.BytesIOSequence(drain), vfs.ReadOptions{})
+			if rerr != nil {
+				break
+			}
+		}
+	}()
+
+	h.run(t, func(task *kernel.Task) error {
+		_, err := enterWithTimeout(task, ring.ringFD, h.scratch+2400, 0, 1, 500*time.Millisecond)
+		if err != nil {
+			return fmt.Errorf("M-3 pipe->full-socket splice did not wake: %w", err)
+		}
+		cqe, err := getUserCQE(task, ring.ringsAddr, ring.params, ring.cqHead)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != 301 || cqe.Res != 8 {
+			return fmt.Errorf("M-3 pipe->socket cqe = %+v, want {301 8}", cqe)
+		}
+		return nil
+	})
+}
+
+// TestMinor2HardlinkPreservedAcrossLinkTimeout verifies Linux 6.12
+// io_uring/io_uring.c: A(HARDLINK) -> LINK_TIMEOUT(IO_LINK) -> B keeps B alive
+// when LINK_TIMEOUT expires A.
+func TestMinor2HardlinkPreservedAcrossLinkTimeout(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-minor2-hardlink-lt")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 16, 0)
+		if err != nil {
+			return err
+		}
+		rPipe, _, err := makeFileOpsPipeFDs(task, h.scratch+2048, 0)
+		if err != nil {
+			return err
+		}
+		ts := linux.DurationToTimespec(15 * time.Millisecond)
+		tsAddr := h.scratch + 2100
+		if _, err := ts.CopyOut(task, tsAddr); err != nil {
+			return err
+		}
+		bufAddr := h.scratch + 2160
+		if err := ring.submitBatch([]rawIOUringSQE{
+			{opcode: linux.IORING_OP_READ, flags: linux.IOSQE_IO_HARDLINK, fd: rPipe, addr: uint64(bufAddr), length: 8, userData: 1},
+			{opcode: linux.IORING_OP_LINK_TIMEOUT, flags: linux.IOSQE_IO_LINK, addr: uint64(tsAddr), length: 1, userData: 2},
+			{opcode: linux.IORING_OP_NOP, userData: 3},
+		}); err != nil {
+			return err
+		}
+		cqes, err := ring.waitN(3)
+		if err != nil {
+			return err
+		}
+		seen := map[uint64]int32{}
+		for _, c := range cqes {
+			seen[c.UserData] = c.Res
+		}
+		if seen[1] != -int32(linuxerr.ECANCELED.Errno()) || seen[2] != -int32(linuxerr.ETIME.Errno()) || seen[3] != 0 {
+			return fmt.Errorf("Minor-2: got %+v, want 1:-ECANCELED 2:-ETIME 3:0", seen)
+		}
+		return nil
+	})
+}
+
+// TestMinor7CloseFixedFileReturnsEBADF verifies Linux 6.12
+// io_uring/openclose.c:io_close_prep returns -EBADF when IOSQE_FIXED_FILE is set.
+func TestMinor7CloseFixedFileReturnsEBADF(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-minor7-close-fixed")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 16, 0)
+		if err != nil {
+			return err
+		}
+		cqe, err := ring.submitAndWait(rawIOUringSQE{
+			opcode:   linux.IORING_OP_CLOSE,
+			flags:    linux.IOSQE_FIXED_FILE,
+			fd:       0,
+			userData: 7,
+		})
+		if err != nil {
+			return err
+		}
+		if cqe.Res != -int32(linuxerr.EBADF.Errno()) {
+			return fmt.Errorf("Minor-7: CLOSE|IOSQE_FIXED_FILE Res = %d, want %d (-EBADF)", cqe.Res, -int32(linuxerr.EBADF.Errno()))
+		}
+		return nil
+	})
+}
+
+// TestMinor8SCMRightsRejectsRingFD verifies Linux 6.12
+// net/core/scm.c:scm_fp_copy refuses io_uring file descriptors in SCM_RIGHTS
+// with -EINVAL.
+func TestMinor8SCMRightsRejectsRingFD(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-minor8-scm-rights")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 8, 0)
+		if err != nil {
+			return err
+		}
+		svAddr := h.scratch + 2048
+		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+			{Value: linux.AF_UNIX},
+			{Value: uintptr(linux.SOCK_DGRAM)},
+			{Value: 0},
+			{Value: uintptr(svAddr)},
+		}); err != nil {
+			return fmt.Errorf("socketpair: %w", err)
+		}
+		sv, err := getInt32Slice(task, svAddr, 2)
+		if err != nil {
+			return err
+		}
+
+		// Build a 1-byte iovec + SCM_RIGHTS cmsg containing ring.ringFD.
+		dataAddr := h.scratch + 2100
+		if _, err := task.CopyOutBytes(dataAddr, []byte("x")); err != nil {
+			return err
+		}
+		iovAddr := h.scratch + 2112
+		var iovBuf [16]byte
+		hostarch.ByteOrder.PutUint64(iovBuf[0:8], uint64(dataAddr))
+		hostarch.ByteOrder.PutUint64(iovBuf[8:16], 1)
+		if _, err := task.CopyOutBytes(iovAddr, iovBuf[:]); err != nil {
+			return err
+		}
+
+		cmsgAddr := h.scratch + 2144
+		// cmsghdr (16 bytes on 64-bit) + 1 int32 FD = 20 bytes (aligned 24).
+		var cmsgBuf [24]byte
+		hostarch.ByteOrder.PutUint64(cmsgBuf[0:8], 20) // cmsg_len
+		hostarch.ByteOrder.PutUint32(cmsgBuf[8:12], linux.SOL_SOCKET)
+		hostarch.ByteOrder.PutUint32(cmsgBuf[12:16], linux.SCM_RIGHTS)
+		hostarch.ByteOrder.PutUint32(cmsgBuf[16:20], uint32(ring.ringFD))
+		if _, err := task.CopyOutBytes(cmsgAddr, cmsgBuf[:]); err != nil {
+			return err
+		}
+
+		msgAddr := h.scratch + 2200
+		var msg MessageHeader64
+		msg.Iov = uint64(iovAddr)
+		msg.IovLen = 1
+		msg.Control = uint64(cmsgAddr)
+		msg.ControlLen = 20
+		if _, err := msg.CopyOut(task, msgAddr); err != nil {
+			return err
+		}
+
+		_, _, sendErr := sendMsgXplat(task, 0, arch.SyscallArguments{
+			{Value: uintptr(sv[0])},
+			{Value: uintptr(msgAddr)},
+			{Value: 0},
+		})
+		if !linuxerr.Equals(linuxerr.EINVAL, sendErr) {
+			return fmt.Errorf("Minor-8: sendmsg(SCM_RIGHTS, ringFD) err = %v, want EINVAL", sendErr)
+		}
+		return nil
+	})
+}
