@@ -77,11 +77,12 @@ type PrepContext interface {
 
 // IssueContext passes execution state to an opcode Issue callback.
 type IssueContext struct {
-	Ctx       context.Context
-	Task      *kernel.Task // Non-nil only on the owner task goroutine.
-	Ring      *Ring
-	IsRegular bool
-	WroteToCQ bool
+	Ctx        context.Context
+	Task       *kernel.Task // Non-nil only on the owner task goroutine.
+	Ring       *Ring
+	IsRegular  bool
+	FromSQPoll bool
+	WroteToCQ  bool
 }
 
 // Result reports the outcome of one opcode Issue call.

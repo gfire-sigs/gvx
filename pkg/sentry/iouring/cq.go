@@ -114,7 +114,14 @@ func (r *Ring) postCQE(cqe linux.IOUringCqe) bool {
 	r.mu.Unlock()
 	r.registry.releaseInflight(released)
 	if len(firedTimeouts) > 0 {
-		r.runFollowUps(nil, firedTimeouts, nil, nil)
+		if r.sqPoll != nil {
+			var fq followUpQueue
+			fq.appendFrom(firedTimeouts, nil, nil)
+			hasRef := r.vfsfd.TryIncRef()
+			go r.runFollowUpsAndDrop(nil, hasRef, fq)
+		} else {
+			r.runFollowUps(nil, firedTimeouts, nil, nil)
+		}
 	}
 	return wroteToCQ
 }
@@ -150,7 +157,14 @@ func (r *Ring) postMultishotCQE(cqe linux.IOUringCqe) (posted bool, full bool) {
 	r.mu.Unlock()
 	r.registry.releaseInflight(released)
 	if len(firedTimeouts) > 0 {
-		r.runFollowUps(nil, firedTimeouts, nil, nil)
+		if r.sqPoll != nil {
+			var fq followUpQueue
+			fq.appendFrom(firedTimeouts, nil, nil)
+			hasRef := r.vfsfd.TryIncRef()
+			go r.runFollowUpsAndDrop(nil, hasRef, fq)
+		} else {
+			r.runFollowUps(nil, firedTimeouts, nil, nil)
+		}
 	}
 	return true, false
 }

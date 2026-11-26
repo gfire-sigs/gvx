@@ -128,7 +128,11 @@ func issueIOUringClose(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
 	_, isRing := iouring.FromFile(file)
-	file.DecRef(ic.Ctx)
+	if ic.FromSQPoll {
+		req.DeferFileDrop(file)
+	} else {
+		file.DecRef(ic.Ctx)
+	}
 	if isRing {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
@@ -137,7 +141,11 @@ func issueIOUringClose(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 	if removed == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
-	defer removed.DecRef(ic.Ctx)
+	if ic.FromSQPoll {
+		req.DeferFileDrop(removed)
+	} else {
+		defer removed.DecRef(ic.Ctx)
+	}
 
 	if err := removed.OnClose(ic.Ctx); err != nil {
 		return iouring.Result{Err: err}

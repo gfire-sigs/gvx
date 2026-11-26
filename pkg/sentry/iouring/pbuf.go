@@ -598,17 +598,19 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 		if _, err := t.CopyInBytes(ringAddr, probe[:]); err != nil {
 			return 0, linuxerr.EFAULT
 		}
+		// Store the MemoryManager pointer without holding a long-lived user
+		// reference so a guest-supplied buffer ring never forms a cycle
+		// through Ring, ringMM, and the ring VMA that blocks Ring.Release on
+		// task exit; selectBuffer borrows a transient IncUsers per access.
 		m := t.MemoryManager()
-		if m == nil || !m.IncUsers() {
+		if m == nil {
 			return 0, linuxerr.EFAULT
 		}
 		if err := r.registry.tryReservePbufGroup(); err != nil {
-			m.DecUsers(t)
 			return 0, err
 		}
 		if err := r.registry.tryReservePbufRingEntries(int(reg.RingEntries)); err != nil {
 			r.registry.releasePbufGroup()
-			m.DecUsers(t)
 			return 0, err
 		}
 		ringMM = m
@@ -622,8 +624,6 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 		r.tableMu.Unlock()
 		if isMmap {
 			mappable.releaseOwner()
-		} else {
-			ringMM.DecUsers(t)
 		}
 		r.registry.releasePbufRingEntries(int(reg.RingEntries))
 		r.registry.releasePbufGroup()
@@ -680,9 +680,8 @@ func (r *Ring) unregisterPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint
 	r.registry.releasePbufGroup()
 	if g.isMmap {
 		g.mappable.releaseOwner()
-	} else if g.ringMM != nil {
-		g.ringMM.DecUsers(t)
 	}
+	g.ringMM = nil
 	return 0, nil
 }
 
@@ -789,10 +788,8 @@ func (r *Ring) clearPbufs(ctx gvisorctx.Context) {
 			totalEntries += int(g.entries)
 			if g.isMmap {
 				g.mappable.releaseOwner()
-			} else if g.ringMM != nil {
-				g.ringMM.DecUsers(ctx)
-				g.ringMM = nil
 			}
+			g.ringMM = nil
 		} else {
 			totalLegacy += g.legacyLen()
 		}
@@ -949,7 +946,15 @@ func (r *Ring) selectBuffer(ic *IssueContext, req *Request, maxLen int, ringOnly
 		r.tableMu.Unlock()
 
 		entry, err := readGuestPbufEntry(ctx, ringMM, ringAddr, head, mask)
-		ringMM.DecUsers(ctx)
+		// Off-task callers (worker or SQPOLL) defer dropping the first
+		// borrowed ringMM user ref onto req.extraMMs until after
+		// inflightWG.Done / busyWG.Done so a racing task exit cannot invoke
+		// Ring.Release synchronously on the worker or poller (Invariant B-1).
+		if ic == nil || ic.Task == nil {
+			req.releaseOrPinMM(ctx, ringMM)
+		} else {
+			ringMM.DecUsers(ctx)
+		}
 		if err != nil {
 			return hostarch.AddrRange{}, err
 		}

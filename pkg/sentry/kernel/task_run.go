@@ -87,13 +87,8 @@ func (t *Task) run(threadID uintptr) {
 		//	- Task.Start won't start Task.run if t.runState is nil, so this
 		//		ordering is safe.
 		t.doStop()
-		prevState := t.runState
-		t.runState = t.runState.execute(t)
-		if _, isExec := prevState.(*runExecveAfterSiblingExitStop); isExec && t.runState != nil {
-			t.runTaskExecHooks()
-		}
+		t.executeRunState()
 		if t.runState == nil {
-			t.runTaskExitHooks()
 			t.accountTaskGoroutineEnter(TaskGoroutineNonexistent)
 			t.goroutineStopped.Done()
 			t.tg.liveGoroutines.Done()

@@ -206,12 +206,20 @@ func issueAsyncCancel(ic *IssueContext, req *Request) Result {
 				ic.WroteToCQ = true
 			}
 			if nodeFile != nil {
-				nodeFile.DecRef(ic.Ctx)
+				if ic.FromSQPoll {
+					req.DeferFileDrop(nodeFile)
+				} else {
+					nodeFile.DecRef(ic.Ctx)
+				}
 			}
 			return
 		}
 		if file != nil {
-			file.DecRef(ic.Ctx)
+			if ic.FromSQPoll {
+				req.DeferFileDrop(file)
+			} else {
+				file.DecRef(ic.Ctx)
+			}
 		}
 	}()
 	crit := cancelCriteria{
@@ -220,7 +228,7 @@ func issueAsyncCancel(ic *IssueContext, req *Request) Result {
 		file:     file,
 		opcode:   args.Opcode,
 	}
-	return r.tryCancel(ic.Ctx, req, &crit)
+	return r.tryCancelMode(ic.Ctx, req, &crit, ic.FromSQPoll)
 }
 
 // tryCancel matches in-flight requests on r against crit, cancels them outside
@@ -229,6 +237,11 @@ func issueAsyncCancel(ic *IssueContext, req *Request) Result {
 //
 // +checklocksexclude:r.mu
 func (r *Ring) tryCancel(ctx context.Context, self *Request, crit *cancelCriteria) Result {
+	return r.tryCancelMode(ctx, self, crit, false)
+}
+
+// +checklocksexclude:r.mu
+func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCriteria, offload bool) Result {
 	cancelAll := crit.flags&(linux.IORING_ASYNC_CANCEL_ALL|linux.IORING_ASYNC_CANCEL_ANY) != 0
 
 	r.mu.Lock()
@@ -250,7 +263,13 @@ func (r *Ring) tryCancel(ctx context.Context, self *Request, crit *cancelCriteri
 	cancelled := 0
 	already := 0
 	for _, cand := range cands {
-		if cand.cancel(ctx) {
+		var won bool
+		if offload {
+			won = cand.cancelOffload(ctx)
+		} else {
+			won = cand.cancel(ctx)
+		}
+		if won {
 			cancelled++
 			if !cancelAll {
 				return Result{Res: 0}

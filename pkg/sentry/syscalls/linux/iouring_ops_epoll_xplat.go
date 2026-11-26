@@ -112,7 +112,11 @@ func issueIOUringEpollCtl(ic *iouring.IssueContext, req *iouring.Request) iourin
 	if targetFile == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
-	defer targetFile.DecRef(ic.Ctx)
+	if ic.FromSQPoll {
+		req.DeferFileDrop(targetFile)
+	} else {
+		defer targetFile.DecRef(ic.Ctx)
+	}
 
 	if !targetFile.Epollable() {
 		return iouring.Result{Err: linuxerr.EPERM}

@@ -649,58 +649,45 @@ func testSQPollCloseStopsPoller() error {
 }
 
 func testSQPollExitStopsPoller() error {
-	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
-	if err != nil {
-		return fmt.Errorf("socketpair: %w", err)
+	// Linux v6.12 net/core/scm.c:scm_fp_copy rejects io_uring ring FDs over
+	// SCM_RIGHTS with EINVAL, so pass the ring FD to a grandchild via dup +
+	// exec inheritance (ExtraFiles) and verify the grandchild sees EOWNERDEAD
+	// once the creator process exits.
+	var resPipe [2]int
+	if err := unix.Pipe2(resPipe[:], unix.O_CLOEXEC); err != nil {
+		return fmt.Errorf("pipe2: %w", err)
 	}
-	parentSock := sp[0]
-	childSockFile := os.NewFile(uintptr(sp[1]), "child-sock")
-	defer unix.Close(parentSock)
+	resRead := os.NewFile(uintptr(resPipe[0]), "res-read")
+	resWrite := os.NewFile(uintptr(resPipe[1]), "res-write")
+	defer resRead.Close()
 
 	cmd := exec.Command("/proc/self/exe", "sqpoll-exit-child")
-	cmd.ExtraFiles = []*os.File{childSockFile}
+	cmd.ExtraFiles = []*os.File{resWrite}
 	if err := cmd.Start(); err != nil {
-		childSockFile.Close()
+		resWrite.Close()
 		return fmt.Errorf("start sqpoll-exit-child: %w", err)
 	}
-	childSockFile.Close()
+	resWrite.Close()
 
-	// Receive the SQPOLL ring FD from the child via SCM_RIGHTS.
-	oob := make([]byte, unix.CmsgSpace(4))
-	buf := make([]byte, 16)
-	_, oobn, _, _, err := unix.Recvmsg(parentSock, buf, oob, 0)
-	if err != nil {
-		_ = cmd.Wait()
-		return fmt.Errorf("Recvmsg SCM_RIGHTS: %w", err)
-	}
-	scms, err := unix.ParseSocketControlMessage(oob[:oobn])
-	if err != nil || len(scms) == 0 {
-		_ = cmd.Wait()
-		return fmt.Errorf("ParseSocketControlMessage: %v (len=%d)", err, len(scms))
-	}
-	fds, err := unix.ParseUnixRights(&scms[0])
-	if err != nil || len(fds) != 1 {
-		_ = cmd.Wait()
-		return fmt.Errorf("ParseUnixRights: %v (fds=%v)", err, fds)
-	}
-	ringFD := fds[0]
-	defer unix.Close(ringFD)
-
-	// Wait for creator child process to exit completely.
 	if err := cmd.Wait(); err != nil {
 		return fmt.Errorf("sqpoll-exit-child failed: %w", err)
 	}
 
-	// After the creator process exited, io_uring_enter must report EOWNERDEAD.
-	if _, errno := rawEnter(ringFD, 0, 0, ioRingEnterSQWakeup, nil, 0); errno != unix.EOWNERDEAD {
-		return fmt.Errorf("enter after creator exit errno = %v, want EOWNERDEAD", errno)
+	var buf [128]byte
+	n, err := resRead.Read(buf[:])
+	if err != nil {
+		return fmt.Errorf("read grandchild result: %w", err)
+	}
+	out := string(buf[:n])
+	if out != "OK\n" {
+		return fmt.Errorf("grandchild result = %q, want %q", out, "OK\n")
 	}
 	return nil
 }
 
 func runSQPollExitChild() error {
-	// ExtraFiles[0] is fd 3.
-	const sockFD = 3
+	// ExtraFiles[0] is fd 3 (result pipe write end).
+	resWrite := os.NewFile(3, "res-write")
 	r, _, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 50,
@@ -713,13 +700,73 @@ func runSQPollExitChild() error {
 		r.Close()
 		return err
 	}
-	rights := unix.UnixRights(r.fd)
-	if err := unix.Sendmsg(sockFD, []byte("ok"), rights, nil, 0); err != nil {
+	dupFD, err := unix.Dup(r.fd)
+	if err != nil {
 		r.Close()
-		return fmt.Errorf("Sendmsg: %w", err)
+		return fmt.Errorf("dup(ring): %w", err)
 	}
-	// Exit directly so the creator thread group exits while parent holds ringFD.
+	dupFile := os.NewFile(uintptr(dupFD), "ring-dup")
+
+	// syncPipe uses O_CLOEXEC so only this creator process holds syncPipe[1];
+	// ExtraFiles clears O_CLOEXEC only for syncRead (fd 5) in the grandchild.
+	var syncPipe [2]int
+	if err := unix.Pipe2(syncPipe[:], unix.O_CLOEXEC); err != nil {
+		dupFile.Close()
+		r.Close()
+		return fmt.Errorf("sync pipe2: %w", err)
+	}
+	syncRead := os.NewFile(uintptr(syncPipe[0]), "sync-read")
+	_ = syncPipe[1] // intentionally kept open until process exit
+
+	holder := exec.Command("/proc/self/exe", "sqpoll-exit-holder")
+	holder.ExtraFiles = []*os.File{resWrite, dupFile, syncRead}
+	if err := holder.Start(); err != nil {
+		syncRead.Close()
+		dupFile.Close()
+		r.Close()
+		return fmt.Errorf("start sqpoll-exit-holder: %w", err)
+	}
+	syncRead.Close()
+	dupFile.Close()
+	resWrite.Close()
+	// Exit directly so the creator thread group exits while holder retains fd 4.
 	return nil
+}
+
+func runSQPollExitHolder() error {
+	// ExtraFiles: fd 3 = resWrite, fd 4 = inherited SQPOLL ring FD, fd 5 = syncRead.
+	resWrite := os.NewFile(3, "res-write")
+	defer resWrite.Close()
+	const ringFD = 4
+	defer unix.Close(ringFD)
+	syncRead := os.NewFile(5, "sync-read")
+	defer syncRead.Close()
+
+	// Wait until the creator process exits and closes syncPipe[1].
+	var tmp [16]byte
+	for {
+		n, err := syncRead.Read(tmp[:])
+		if n == 0 || err != nil {
+			break
+		}
+	}
+
+	// Poll briefly for onTaskExit to stop the SQPOLL poller and report EOWNERDEAD.
+	deadline := time.Now().Add(3 * time.Second)
+	var lastErrno unix.Errno
+	for {
+		_, errno := rawEnter(ringFD, 0, 0, ioRingEnterSQWakeup, nil, 0)
+		if errno == unix.EOWNERDEAD {
+			_, _ = resWrite.Write([]byte("OK\n"))
+			return nil
+		}
+		lastErrno = errno
+		if time.Now().After(deadline) {
+			_, _ = fmt.Fprintf(resWrite, "enter after creator exit errno = %v, want EOWNERDEAD\n", lastErrno)
+			return nil
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func testSQPollCreatorThreadExitTransfer() error {

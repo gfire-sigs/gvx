@@ -19,6 +19,7 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -33,6 +34,7 @@ type droppedRefs struct {
 	args       OpArgs
 	file       *vfs.FileDescription
 	extraFiles []*vfs.FileDescription
+	extraMMs   []*mm.MemoryManager
 	id         capturedIdentity
 }
 
@@ -58,12 +60,19 @@ func (d *droppedRefs) release(ctx context.Context) {
 		}
 	}
 	d.extraFiles = nil
+	for i, m := range d.extraMMs {
+		if m != nil {
+			m.DecUsers(ctx)
+			d.extraMMs[i] = nil
+		}
+	}
+	d.extraMMs = nil
 	d.id.release(ctx)
 	d.id = capturedIdentity{}
 }
 
 func (d *droppedRefs) isEmpty() bool {
-	return d.args == nil && d.file == nil && len(d.extraFiles) == 0 &&
+	return d.args == nil && d.file == nil && len(d.extraFiles) == 0 && len(d.extraMMs) == 0 &&
 		!d.id.hasMM && !d.id.hasFD && !d.id.hasFS && !d.id.hasMntNS
 }
 
@@ -472,7 +481,7 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 	if desc.Prep != nil {
 		var pc PrepContext
 		if sub != nil {
-			pc = sub.prepContext()
+			pc = sub.prepContextWithCreds(reqCreds)
 		} else {
 			pc = taskPrepContext{
 				Context: contextWithCreds(ctx, reqCreds),
@@ -727,10 +736,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 			ic := &IssueContext{
-				Ctx:       issueCtx,
-				Task:      t,
-				Ring:      r,
-				IsRegular: isRegular,
+				Ctx:        issueCtx,
+				Task:       t,
+				Ring:       r,
+				IsRegular:  isRegular,
+				FromSQPoll: sub != nil,
 			}
 			res := cur.desc.Issue(ic, cur)
 			if !cur.idCaptured {
@@ -767,10 +777,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 			ic := &IssueContext{
-				Ctx:       issueCtx,
-				Task:      t,
-				Ring:      r,
-				IsRegular: isRegular,
+				Ctx:        issueCtx,
+				Task:       t,
+				Ring:       r,
+				IsRegular:  isRegular,
+				FromSQPoll: sub != nil,
 			}
 			res := cur.desc.Issue(ic, cur)
 			if !cur.idCaptured {
@@ -842,10 +853,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				cur.armTimeout(ctx)
 			} else {
 				ic := &IssueContext{
-					Ctx:       issueCtx,
-					Task:      t,
-					Ring:      r,
-					IsRegular: isRegular,
+					Ctx:        issueCtx,
+					Task:       t,
+					Ring:       r,
+					IsRegular:  isRegular,
+					FromSQPoll: sub != nil,
 				}
 				res := cur.desc.Issue(ic, cur)
 				if !res.Parked {
@@ -863,7 +875,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		case sitePoll:
 			if asyncFlag && cur.desc.PollMask == 0 && pollMask == 0 {
 				if cur.ownerTaskCtx == nil {
-					cur.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
+					if sub != nil {
+						cur.finishFromIssuingTimer(ctx, Result{Err: linuxerr.EAGAIN})
+					} else {
+						cur.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
+					}
 				} else if cur.tryEnqueueFromIssuing() {
 					cur.ownerTaskCtx.enqueue(cur, t != nil)
 				}

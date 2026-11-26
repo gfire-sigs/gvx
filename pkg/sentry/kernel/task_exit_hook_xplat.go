@@ -48,3 +48,24 @@ func (t *Task) runTaskExecHooks() {
 		h(t)
 	}
 }
+
+// executeRunState advances t by one taskRunState step and dispatches the
+// registered exec and exit hooks once their transitions succeed.
+//
+// runExecveAfterSiblingExitStop.execute returns (*runSyscallExit)(nil) only on
+// a successful image switch and (*runInterrupt)(nil) when t was killed before
+// committing the new image, so matching *runSyscallExit runs exec hooks once
+// and only on successful execve, after all exec locks release and before user
+// execution or a ptrace-exec stop.
+func (t *Task) executeRunState() {
+	prev := t.runState
+	t.runState = prev.execute(t)
+	if _, isExec := prev.(*runExecveAfterSiblingExitStop); isExec {
+		if _, ok := t.runState.(*runSyscallExit); ok {
+			t.runTaskExecHooks()
+		}
+	}
+	if t.runState == nil {
+		t.runTaskExitHooks()
+	}
+}

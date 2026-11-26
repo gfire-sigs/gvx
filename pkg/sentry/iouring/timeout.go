@@ -719,7 +719,11 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 	// Pure removal: cancel target and post ECANCELED for it.
 	if !isUpdate {
 		target.cancelled.Store(1)
-		target.finishFromIssuing(ic.Ctx, Result{Err: linuxerr.ECANCELED}, true)
+		if ic.FromSQPoll {
+			target.finishFromIssuingTimer(ic.Ctx, Result{Err: linuxerr.ECANCELED})
+		} else {
+			target.finishFromIssuing(ic.Ctx, Result{Err: linuxerr.ECANCELED}, true)
+		}
 		return Result{Res: 0}
 	}
 

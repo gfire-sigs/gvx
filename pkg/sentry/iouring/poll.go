@@ -448,7 +448,11 @@ func issuePollRemove(ic *IssueContext, req *Request) Result {
 			return Result{Err: err}
 		}
 		target.cancelled.Store(1)
-		if target.finalize(ic.Ctx, Result{Err: linuxerr.ECANCELED}, async) {
+		if ic.FromSQPoll {
+			if target.finalizeCollect(ic.Ctx, Result{Err: linuxerr.ECANCELED}, true, true, nil) {
+				ic.WroteToCQ = true
+			}
+		} else if target.finalize(ic.Ctx, Result{Err: linuxerr.ECANCELED}, async) {
 			ic.WroteToCQ = true
 		}
 		return Result{Res: 0}
@@ -465,17 +469,22 @@ func issuePollRemove(ic *IssueContext, req *Request) Result {
 // or completes it under the single-winner invariant.
 func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, async bool) Result {
 	r := ic.Ring
+	finishTarget := func(res Result) {
+		if ic.FromSQPoll {
+			target.finishFromIssuingTimer(ic.Ctx, res)
+		} else if target.finishFromIssuing(ic.Ctx, res, async) {
+			ic.WroteToCQ = true
+		}
+	}
 	pa, ok := target.args.(*pollArgs)
 	if !ok || pa == nil {
-		target.finishFromIssuing(ic.Ctx, Result{Err: linuxerr.EINVAL}, async)
+		finishTarget(Result{Err: linuxerr.EINVAL})
 		return Result{Err: linuxerr.EINVAL}
 	}
 
 	if args.updateEvents && (pa.exclusive || args.exclusive) {
 		if res := parkPollRequest(ic.Ctx, target); !res.Parked {
-			if target.finishFromIssuing(ic.Ctx, res, async) {
-				ic.WroteToCQ = true
-			}
+			finishTarget(res)
 		}
 		return Result{Err: linuxerr.EINVAL}
 	}
@@ -486,9 +495,7 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 
 	if !args.updateEvents {
 		if res := parkPollRequest(ic.Ctx, target); !res.Parked {
-			if target.finishFromIssuing(ic.Ctx, res, async) {
-				ic.WroteToCQ = true
-			}
+			finishTarget(res)
 		}
 		return Result{Res: 0}
 	}
@@ -510,16 +517,12 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 		target.waitRegistered.Store(1)
 	} else if target.file != nil {
 		if err := target.file.EventRegister(&target.waitEntry); err != nil {
-			if target.finishFromIssuing(ic.Ctx, Result{Err: err}, async) {
-				ic.WroteToCQ = true
-			}
+			finishTarget(Result{Err: err})
 			return Result{Res: 0}
 		}
 		target.waitRegistered.Store(1)
 	} else {
-		if target.finishFromIssuing(ic.Ctx, Result{Err: linuxerr.EBADF}, async) {
-			ic.WroteToCQ = true
-		}
+		finishTarget(Result{Err: linuxerr.EBADF})
 		return Result{Res: 0}
 	}
 
@@ -527,9 +530,7 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 	revents, targetClosed := pollTargetReadiness(target.file, pa.targetRing, pa.pollMask)
 	if revents != 0 || targetClosed {
 		if !pa.multishot || targetClosed {
-			if target.finishFromIssuing(ic.Ctx, Result{Res: int32(revents.ToLinux())}, async) {
-				ic.WroteToCQ = true
-			}
+			finishTarget(Result{Res: int32(revents.ToLinux())})
 			return Result{Res: 0}
 		}
 		cqe := linux.IOUringCqe{
@@ -539,9 +540,7 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 		}
 		posted, full := r.postMultishotCQE(cqe)
 		if full {
-			if target.finishFromIssuing(ic.Ctx, Result{Res: int32(revents.ToLinux())}, async) {
-				ic.WroteToCQ = true
-			}
+			finishTarget(Result{Res: int32(revents.ToLinux())})
 			return Result{Res: 0}
 		}
 		if posted {
@@ -555,9 +554,7 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 	}
 
 	if res := parkPollRequest(ic.Ctx, target); !res.Parked {
-		if target.finishFromIssuing(ic.Ctx, res, async) {
-			ic.WroteToCQ = true
-		}
+		finishTarget(res)
 	}
 	return Result{Res: 0}
 }

@@ -123,6 +123,7 @@ func onTaskExec(t *kernel.Task) {
 	rings := reg.snapshotRings()
 	for _, r := range rings {
 		r.cancelTaskRequests(sctx, t)
+		r.onSQPollTaskExec(sctx, t)
 		r.vfsfd.DecRef(sctx)
 	}
 	dropRingFDRefs(sctx, regRings)

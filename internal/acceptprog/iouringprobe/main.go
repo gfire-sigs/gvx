@@ -136,6 +136,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "sqpoll-exit-child: %v\n", err)
 			os.Exit(1)
 		}
+	case "sqpoll-exit-holder":
+		if err := runSQPollExitHolder(); err != nil {
+			fmt.Fprintf(os.Stderr, "sqpoll-exit-holder: %v\n", err)
+			os.Exit(1)
+		}
 	case "sqpoll-exec-stage1":
 		if err := runSQPollExecStage1(); err != nil {
 			fmt.Fprintf(os.Stderr, "sqpoll-exec-stage1: %v\n", err)

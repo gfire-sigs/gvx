@@ -94,6 +94,7 @@ type Request struct {
 	timeoutSlot   int   `state:"nosave"`
 	countHeapSlot int   `state:"nosave"`
 	drainSlot     int   `state:"nosave"`
+	sqPollSlot    int   `state:"nosave"`
 	twQueueKind   uint8 `state:"nosave"`
 	twSlot        int   `state:"nosave"`
 
@@ -101,8 +102,10 @@ type Request struct {
 	waitCB    pollCallback                  `state:"nosave"`
 	waitFile  *vfs.FileDescription          `state:"nosave"`
 	waitMask  waiter.EventMask              `state:"nosave"`
-	workerCtx atomic.Pointer[workerContext] `state:"nosave"`
-	pbuf      selectedPbuf                  `state:"nosave"`
+	workerCtx  atomic.Pointer[workerContext] `state:"nosave"`
+	pbuf       selectedPbuf                  `state:"nosave"`
+	extraFiles []*vfs.FileDescription        `state:"nosave"`
+	extraMMs   []*mm.MemoryManager           `state:"nosave"`
 }
 
 // File returns the resolved target file description for req, or nil when the
@@ -415,6 +418,30 @@ func (req *Request) cancel(ctx context.Context) bool {
 	return true
 }
 
+// cancelOffload cancels req and offloads follow-up draining and external
+// reference drops off the calling goroutine (Invariant B-1 / M12-B1), used
+// when SQPOLL cancels a target request inside its busy section.
+func (req *Request) cancelOffload(ctx context.Context) bool {
+	req.cancelled.Store(1)
+	if wctx := req.workerCtx.Load(); wctx != nil {
+		wctx.Interrupt()
+	}
+	if !req.tryWinCancel() {
+		return false
+	}
+	req.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, true, nil)
+	return true
+}
+
+// DeferFileDrop attaches f to req so its DecRef runs after Ring.inflightWG.Done
+// or sqPoll.leaveBusy (Invariant B-1 / M12-B1).
+func (req *Request) DeferFileDrop(f *vfs.FileDescription) {
+	if req == nil || f == nil {
+		return
+	}
+	req.extraFiles = append(req.extraFiles, f)
+}
+
 // spawnCancel launches req.cancel off-callback while pinning r via TryIncRef
 // until cancellation, follow-up drain, and external reference drops complete
 // (Off-Task Ring Lifetime Invariant B-1).
@@ -451,6 +478,23 @@ func (req *Request) cancelFromLinkTimeout(ctx context.Context) bool {
 	return true
 }
 
+// releaseOrPinMM keeps one borrowed MemoryManager user reference on req until
+// detachExternalRefs / droppedRefs.release runs after inflightWG.Done or
+// busyWG.Done. If req already holds a pin on m, the redundant reference drops
+// immediately because m's user count is at least 2.
+func (req *Request) releaseOrPinMM(ctx context.Context, m *mm.MemoryManager) {
+	if m == nil {
+		return
+	}
+	for _, pinned := range req.extraMMs {
+		if pinned == m {
+			m.DecUsers(ctx)
+			return
+		}
+	}
+	req.extraMMs = append(req.extraMMs, m)
+}
+
 func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
 	var nodes []*rsrcNode
 	if req.rsrcNode != nil {
@@ -468,11 +512,15 @@ func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
 		file = nil
 	}
 	d := droppedRefs{
-		args: req.args,
-		file: file,
-		id:   req.id,
+		args:       req.args,
+		file:       file,
+		extraFiles: req.extraFiles,
+		extraMMs:   req.extraMMs,
+		id:         req.id,
 	}
 	req.args = nil
+	req.extraFiles = nil
+	req.extraMMs = nil
 	req.id = capturedIdentity{}
 	return d, nodes
 }
@@ -518,8 +566,20 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 // Goroutine entry points obeying this invariant:
 //   - Submitter (Submit / completeInlineSubmitter): io_uring_enter holds a
 //     vfsfd ref; completeInlineSubmitter drains follow-ups before dropping refs.
-//   - Worker (dispatchWorker -> finishFromRunning): top-level finalizeCollect
-//     acquires TryIncRef, drains follow-ups, drops refs, then DecRefs ring.
+//   - SQPOLL poller (sqPoll.run / consumeOnce): accesses Ring memory only
+//     inside busyWG, never drops external file/MM references or Ring refs
+//     synchronously inside busyWG (defers drops via sub.deferDrop /
+//     DeferFileDrop / releaseOrPinMM and offloads target completions via
+//     cancelOffload / finishFromIssuingTimer), and releases batch drops only
+//     after setting inDrop=1 and calling leaveBusy so Ring.Release never
+//     self-deadlocks and close(ringFD) waits synchronously for <-sp.done.
+//   - SQPOLL offloaded follow-ups (failChainPrep, completeInlineSubmitterBatch,
+//     cancelDeferredChain, enqueueTaskBound stopped): acquire r.vfsfd.TryIncRef
+//     before spawning go runFollowUpsAndDrop or finishFromIssuingTimer.
+//   - Worker (dispatchWorker via ringWorkerCap and finishFromRunning): holds no
+//     TryIncRef while queued or blocked in Issue; pins borrowed guest pbuf MMs
+//     on req.extraMMs; top-level finalizeCollect acquires TryIncRef, drains
+//     follow-ups, drops refs, then DecRefs ring.
 //   - Timer callback (timeoutListener.NotifyTimer): top-level finalizeCollect
 //     (fromTimer=true) acquires TryIncRef and transfers it to the off-timer
 //     runFollowUpsAndDrop goroutine; async master cancel acquires its own
@@ -531,8 +591,9 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //     and touches only eventfd (cannot trigger Ring.Release or outlive MemoryFile).
 //   - Task work (runQueuedTaskWork): acquires TryIncRef at entry and defers
 //     DecRef until after Issue and finishFromIssuing finish.
-//   - Ring release (Ring.Release): r.closed is true and vfsfd refcount is 0 so
-//     TryIncRef returns false; follow-ups still drain before droppedRefs release.
+//   - Ring release (Ring.Release): calls stopSQPoll first, sets r.closed=true
+//     with vfsfd refcount 0 so TryIncRef returns false; follow-ups still drain
+//     before droppedRefs release.
 //
 // Precondition: caller won the atomic CAS into reqCompleting.
 func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) bool {
@@ -671,8 +732,12 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	tc := req.ownerTaskCtx
 	reg := r.registry
 
-	// Remove req from taskCtx before inflightWG.Done so cancelled/released
-	// requests never linger in tc.pending or tc.deferred (B-3 / M-1).
+	// Remove req from taskCtx and any pending SQPOLL task-bound queue before
+	// inflightWG.Done so cancelled/released requests never linger in tc or
+	// sqPoll queues (B-3 / M-1).
+	if r.sqPoll != nil && req.sqPollSlot > 0 {
+		r.sqPoll.removePendingTaskBound(req)
+	}
 	if tc != nil {
 		if tc.removeQueued(req) {
 			r.decPendingTaskWork()

@@ -69,14 +69,17 @@ func init() {
 // Lock order: mu is a leaf lock; callers never acquire any other engine or
 // kernel lock while holding sqPoll.mu.
 //
-// Shutdown and non-self-deadlock invariant (M12-B1):
+// Shutdown and non-self-deadlock invariant (B-1 / M12-B1):
 // Every Ring memory access by sqPoll.run occurs inside enterBusy/leaveBusy
-// (tracked by busyWG). External kernel references (mm, fdTable, files, args)
-// borrowed or detached during a batch are released ONLY after setting inDrop=1
-// and calling busyWG.Done(). Consequently, if dropping a reference transitively
-// invokes Ring.Release on the poller goroutine, stopSQPoll observes inDrop!=0,
-// sets stopped=true, and returns from busyWG.Wait without deadlocking, and the
-// poller exits on its next enterBusy without touching Ring memory again.
+// (tracked by busyWG). Inline opcodes running under SQPOLL (IssueContext.FromSQPoll)
+// never drop external file, MemoryManager, or Ring references synchronously
+// inside busyWG: they attach dropped files/MMs to req (deferred to sub.deferDrop)
+// and offload any target request completion or follow-up queue with TryIncRef.
+// Borrowed and deferred references are released ONLY after setting inDrop=1
+// and calling busyWG.Done(). Consequently, close(ringFD) reaches Ring.Release
+// synchronously and waits for <-sp.done, while any transitive Ring.Release
+// triggered from batch.releaseAll observes inDrop!=0, returns from busyWG.Wait
+// without deadlocking, and lets the poller exit without touching Ring memory.
 //
 // Callers of sqPoll lifecycle helpers:
 //   - validateAndInitSQPoll: New (ring.go)
@@ -84,9 +87,10 @@ func init() {
 //   - Ring.stopSQPoll: Ring.Release (ring.go)
 //   - Ring.releaseSQPollResources: Ring.Release (ring.go)
 //   - Ring.onSQPollTaskExit: onTaskExit (exit.go)
+//   - Ring.onSQPollTaskExec: onTaskExec (exit.go)
 //   - Ring.EnterSQPoll: ioUringEnterXplat (sys_iouring_xplat.go)
-//   - sqPoll.enqueueTaskBound / enqueueTaskBoundDeferred: issueChainFromSubmitter,
-//     issueDeferredFollowUp (link.go)
+//   - sqPoll.enqueueTaskBound / removePendingTaskBound: issueChainFromSubmitterBatch,
+//     issueDeferredFollowUp (link.go), finalizeCollect (request.go)
 type sqPoll struct {
 	ring    *Ring
 	idleDur time.Duration
@@ -403,6 +407,11 @@ func (r *Ring) releaseSQPollResources() {
 		return
 	}
 	sp.mu.Lock()
+	for _, req := range sp.pendingTaskBound {
+		if req != nil {
+			req.sqPollSlot = 0
+		}
+	}
 	sp.pendingTaskBound = nil
 	sp.ownerTask = nil
 	releaseCap := !sp.capReleased
@@ -444,6 +453,22 @@ func (r *Ring) onSQPollTaskExit(ctx context.Context, t *kernel.Task) {
 	}
 }
 
+// onSQPollTaskExec stops the SQPOLL poller immediately when the creator thread
+// group replaces its address space via execve.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) onSQPollTaskExec(ctx context.Context, t *kernel.Task) {
+	sp := r.sqPoll
+	if sp == nil || t == nil {
+		return
+	}
+	if sp.creatorTG != nil && t.ThreadGroup() == sp.creatorTG {
+		r.stopSQPollAndCancelPending(ctx)
+	}
+}
+
 // stopSQPollAndCancelPending stops the SQPOLL goroutine, marks it dead so
 // subsequent io_uring_enter calls return EOWNERDEAD, and cancels any queued
 // task-bound requests that have not yet been adopted.
@@ -459,6 +484,11 @@ func (r *Ring) stopSQPollAndCancelPending(ctx context.Context) {
 	}
 	sp.mu.Lock()
 	pending := sp.pendingTaskBound
+	for _, req := range pending {
+		if req != nil {
+			req.sqPollSlot = 0
+		}
+	}
 	sp.pendingTaskBound = nil
 	sp.mu.Unlock()
 	for _, req := range pending {
@@ -573,6 +603,11 @@ func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 	var pending []*Request
 	if len(sp.pendingTaskBound) > 0 && sp.ownerTask != nil {
 		pending = sp.pendingTaskBound
+		for _, req := range pending {
+			if req != nil {
+				req.sqPollSlot = 0
+			}
+		}
 		sp.pendingTaskBound = nil
 		t = sp.ownerTask
 	}
@@ -624,7 +659,7 @@ func (sp *sqPoll) enqueueTaskBound(req *Request) {
 	sp.mu.Lock()
 	if sp.stopped {
 		sp.mu.Unlock()
-		req.finishFromIssuing(sp.sctx, Result{Err: linuxerr.ECANCELED}, true)
+		req.finishFromIssuingTimer(sp.sctx, Result{Err: linuxerr.ECANCELED})
 		return
 	}
 	if sp.ownerTask != nil && sp.ownerTask.ExitState() == kernel.TaskExitNone {
@@ -647,6 +682,32 @@ func (sp *sqPoll) enqueueTaskBound(req *Request) {
 		return
 	}
 	sp.pendingTaskBound = append(sp.pendingTaskBound, req)
+	req.sqPollSlot = len(sp.pendingTaskBound)
+	sp.mu.Unlock()
+}
+
+// removePendingTaskBound removes req from sp.pendingTaskBound in O(1) when req
+// is cancelled before an entering task adopts it.
+//
+// +checklocksexclude:sp.mu
+func (sp *sqPoll) removePendingTaskBound(req *Request) {
+	if sp == nil || req == nil {
+		return
+	}
+	sp.mu.Lock()
+	slot := req.sqPollSlot
+	if slot > 0 && slot <= len(sp.pendingTaskBound) && sp.pendingTaskBound[slot-1] == req {
+		idx := slot - 1
+		last := len(sp.pendingTaskBound) - 1
+		if idx != last {
+			moved := sp.pendingTaskBound[last]
+			sp.pendingTaskBound[idx] = moved
+			moved.sqPollSlot = slot
+		}
+		sp.pendingTaskBound[last] = nil
+		sp.pendingTaskBound = sp.pendingTaskBound[:last]
+		req.sqPollSlot = 0
+	}
 	sp.mu.Unlock()
 }
 
@@ -686,16 +747,19 @@ func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
 	return b, false
 }
 
-func (b *sqPollBatch) prepContext() PrepContext {
+func (b *sqPollBatch) prepContextWithCreds(creds *auth.Credentials) PrepContext {
+	if creds == nil {
+		creds = b.sp.creatorCreds
+	}
 	return sqPollPrepContext{
-		Context: b.ctx,
+		Context: contextWithCreds(b.ctx, creds),
 		mm:      b.mm,
-		creds:   b.sp.creatorCreds,
+		creds:   creds,
 	}
 }
 
 func (b *sqPollBatch) deferDrop(d droppedRefs) {
-	if d.args != nil || d.file != nil || len(d.extraFiles) > 0 || d.id.hasMM || d.id.hasFD || d.id.hasFS || d.id.hasMntNS {
+	if !d.isEmpty() {
 		b.deferredDrops = append(b.deferredDrops, d)
 	}
 }
@@ -729,10 +793,14 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 		return nil
 	}
 	sp := sub.sp
+	creds := req.id.creds
+	if creds == nil {
+		creds = sp.creatorCreds
+	}
 	id := capturedIdentity{
 		k:        r.k,
 		tg:       sp.creatorTG,
-		creds:    sp.creatorCreds,
+		creds:    creds,
 		limits:   sp.creatorLimits,
 		futexMgr: sp.creatorFutex,
 		memCgID:  sp.creatorMemCgID,
@@ -941,7 +1009,7 @@ func (sp *sqPoll) consumeOnce() (submitted int, progressed bool, backlogFull boo
 	headAfter := r.loadPrivateSQHead()
 
 	// Release borrowed and deferred references strictly after leaving busyWG
-	// with inDrop=1 so a transitive Ring.Release cannot self-deadlock (M12-B1).
+	// with inDrop=1 so a transitive Ring.Release cannot self-deadlock (B-1 / M12-B1).
 	sp.inDrop.Store(1)
 	sp.leaveBusy()
 	batch.releaseAll()
