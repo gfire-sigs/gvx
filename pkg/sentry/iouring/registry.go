@@ -37,6 +37,9 @@ type Limits struct {
 	MaxFixedFiles            int
 	MaxPersonalitiesPerRing  int
 	MaxRegisteredRingFDs     int
+	MaxPbufGroups            int
+	MaxPbufLegacyBuffers     int
+	MaxPbufRingEntries       int
 	MaxRegisteredBufferBytes uint64
 	SQPollIdleMax            time.Duration
 }
@@ -51,6 +54,9 @@ func DefaultLimits() Limits {
 		MaxFixedFiles:            65536,
 		MaxPersonalitiesPerRing:  math.MaxUint16,
 		MaxRegisteredRingFDs:     defaultMaxRegisteredRingFDs,
+		MaxPbufGroups:            4096,
+		MaxPbufLegacyBuffers:     65536,
+		MaxPbufRingEntries:       262144,
 		MaxRegisteredBufferBytes: 1 << 30,
 		SQPollIdleMax:            time.Second,
 	}
@@ -58,7 +64,9 @@ func DefaultLimits() Limits {
 
 func normalizeLimits(l Limits) (Limits, error) {
 	if l.MaxRings < 0 || l.MaxInflight < 0 || l.MaxWorkers < 0 || l.MaxSQPollRings < 0 ||
-		l.MaxFixedFiles < 0 || l.MaxPersonalitiesPerRing < 0 || l.MaxRegisteredRingFDs < 0 || l.SQPollIdleMax < 0 {
+		l.MaxFixedFiles < 0 || l.MaxPersonalitiesPerRing < 0 || l.MaxRegisteredRingFDs < 0 ||
+		l.MaxPbufGroups < 0 || l.MaxPbufLegacyBuffers < 0 ||
+		l.MaxPbufRingEntries < 0 || l.SQPollIdleMax < 0 {
 		return Limits{}, linuxerr.EINVAL
 	}
 	def := DefaultLimits()
@@ -84,6 +92,15 @@ func normalizeLimits(l Limits) (Limits, error) {
 	}
 	if l.MaxRegisteredRingFDs == 0 {
 		l.MaxRegisteredRingFDs = def.MaxRegisteredRingFDs
+	}
+	if l.MaxPbufGroups == 0 {
+		l.MaxPbufGroups = def.MaxPbufGroups
+	}
+	if l.MaxPbufLegacyBuffers == 0 {
+		l.MaxPbufLegacyBuffers = def.MaxPbufLegacyBuffers
+	}
+	if l.MaxPbufRingEntries == 0 {
+		l.MaxPbufRingEntries = def.MaxPbufRingEntries
 	}
 	if l.MaxRegisteredBufferBytes == 0 {
 		l.MaxRegisteredBufferBytes = def.MaxRegisteredBufferBytes
@@ -116,6 +133,18 @@ type Registry struct {
 
 	// +checklocks:mu
 	fixedFiles int
+
+	// +checklocks:mu
+	pbufGroups int
+
+	// +checklocks:mu
+	pbufLegacyBuffers int
+
+	// +checklocks:mu
+	pbufRingEntries int
+
+	// +checklocks:mu
+	registeredBufferBytes uint64
 
 	// +checklocks:mu
 	tasks map[*kernel.Task]*taskCtx
@@ -517,4 +546,154 @@ func (reg *Registry) cleanupExecedTask(t *kernel.Task) {
 	if tc := reg.lookupTaskCtx(t); tc != nil {
 		tc.clearRingFDsIfExeced(t)
 	}
+}
+
+// tryReservePbufGroup reserves one provided buffer group slot against
+// MaxPbufGroups.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryReservePbufGroup() error {
+	if reg == nil {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if reg.pbufGroups >= reg.limits.MaxPbufGroups {
+		return linuxerr.ENOMEM
+	}
+	reg.pbufGroups++
+	return nil
+}
+
+// releasePbufGroup returns one provided buffer group slot to the sandbox
+// budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releasePbufGroup() {
+	reg.releasePbufGroupN(1)
+}
+
+// releasePbufGroupN returns n provided buffer group slots to the sandbox
+// budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releasePbufGroupN(n int) {
+	if reg == nil || n <= 0 {
+		return
+	}
+	reg.mu.Lock()
+	reg.pbufGroups -= n
+	if reg.pbufGroups < 0 {
+		reg.pbufGroups = 0
+	}
+	reg.mu.Unlock()
+}
+
+// tryReservePbufLegacy reserves n legacy provided buffer entries against
+// MaxPbufLegacyBuffers.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryReservePbufLegacy(n int) error {
+	if reg == nil || n <= 0 {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if n > reg.limits.MaxPbufLegacyBuffers || reg.pbufLegacyBuffers > reg.limits.MaxPbufLegacyBuffers-n {
+		return linuxerr.ENOMEM
+	}
+	reg.pbufLegacyBuffers += n
+	return nil
+}
+
+// releasePbufLegacy returns n legacy provided buffer entries to the sandbox
+// budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releasePbufLegacy(n int) {
+	if reg == nil || n <= 0 {
+		return
+	}
+	reg.mu.Lock()
+	reg.pbufLegacyBuffers -= n
+	if reg.pbufLegacyBuffers < 0 {
+		reg.pbufLegacyBuffers = 0
+	}
+	reg.mu.Unlock()
+}
+
+// tryReservePbufRingEntries reserves n buffer ring entries against
+// MaxPbufRingEntries.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryReservePbufRingEntries(n int) error {
+	if reg == nil || n <= 0 {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if n > reg.limits.MaxPbufRingEntries || reg.pbufRingEntries > reg.limits.MaxPbufRingEntries-n {
+		return linuxerr.ENOMEM
+	}
+	reg.pbufRingEntries += n
+	return nil
+}
+
+// releasePbufRingEntries returns n buffer ring entries to the sandbox budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releasePbufRingEntries(n int) {
+	if reg == nil || n <= 0 {
+		return
+	}
+	reg.mu.Lock()
+	reg.pbufRingEntries -= n
+	if reg.pbufRingEntries < 0 {
+		reg.pbufRingEntries = 0
+	}
+	reg.mu.Unlock()
+}
+
+// tryReserveRegisteredBufferBytes reserves n bytes against
+// MaxRegisteredBufferBytes.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryReserveRegisteredBufferBytes(n uint64) error {
+	if reg == nil || n == 0 {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if n > reg.limits.MaxRegisteredBufferBytes || reg.registeredBufferBytes > reg.limits.MaxRegisteredBufferBytes-n {
+		return linuxerr.ENOMEM
+	}
+	reg.registeredBufferBytes += n
+	return nil
+}
+
+// releaseRegisteredBufferBytes returns n bytes to the sandbox registered buffer
+// byte budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releaseRegisteredBufferBytes(n uint64) {
+	if reg == nil || n == 0 {
+		return
+	}
+	reg.mu.Lock()
+	if reg.registeredBufferBytes >= n {
+		reg.registeredBufferBytes -= n
+	} else {
+		reg.registeredBufferBytes = 0
+	}
+	reg.mu.Unlock()
+}
+
+// +checklocksexclude:reg.mu
+func (reg *Registry) pbufCounts() (groups, legacy, ringEntries int, mappedBytes uint64) {
+	if reg == nil {
+		return 0, 0, 0, 0
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.pbufGroups, reg.pbufLegacyBuffers, reg.pbufRingEntries, reg.registeredBufferBytes
 }

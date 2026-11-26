@@ -380,6 +380,71 @@ func (p *pipeArgs) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.LoadUint32(2, &p.FileIndex)
 }
 
+func (p *provideBuffersArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.provideBuffersArgs"
+}
+
+func (p *provideBuffersArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"Length",
+		"NBufs",
+		"Bgid",
+		"StartBid",
+	}
+}
+
+func (p *provideBuffersArgs) beforeSave() {}
+
+// +checklocksignore
+func (p *provideBuffersArgs) StateSave(stateSinkObject state.Sink) {
+	p.beforeSave()
+	stateSinkObject.SaveUint64(0, &p.Addr)
+	stateSinkObject.SaveUint32(1, &p.Length)
+	stateSinkObject.SaveUint32(2, &p.NBufs)
+	stateSinkObject.SaveUint16(3, &p.Bgid)
+	stateSinkObject.SaveUint16(4, &p.StartBid)
+}
+
+func (p *provideBuffersArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (p *provideBuffersArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &p.Addr)
+	stateSourceObject.LoadUint32(1, &p.Length)
+	stateSourceObject.LoadUint32(2, &p.NBufs)
+	stateSourceObject.LoadUint16(3, &p.Bgid)
+	stateSourceObject.LoadUint16(4, &p.StartBid)
+}
+
+func (r *removeBuffersArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.removeBuffersArgs"
+}
+
+func (r *removeBuffersArgs) StateFields() []string {
+	return []string{
+		"NBufs",
+		"Bgid",
+	}
+}
+
+func (r *removeBuffersArgs) beforeSave() {}
+
+// +checklocksignore
+func (r *removeBuffersArgs) StateSave(stateSinkObject state.Sink) {
+	r.beforeSave()
+	stateSinkObject.SaveUint32(0, &r.NBufs)
+	stateSinkObject.SaveUint16(1, &r.Bgid)
+}
+
+func (r *removeBuffersArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (r *removeBuffersArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint32(0, &r.NBufs)
+	stateSourceObject.LoadUint16(1, &r.Bgid)
+}
+
 func (r *rwArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.rwArgs"
 }
@@ -389,6 +454,8 @@ func (r *rwArgs) StateFields() []string {
 		"Ranges",
 		"Offset",
 		"RWFlags",
+		"BufferSelect",
+		"MaxLen",
 	}
 }
 
@@ -400,6 +467,8 @@ func (r *rwArgs) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &r.Ranges)
 	stateSinkObject.SaveInt64(1, &r.Offset)
 	stateSinkObject.SaveUint32(2, &r.RWFlags)
+	stateSinkObject.SaveBool(3, &r.BufferSelect)
+	stateSinkObject.SaveUint32(4, &r.MaxLen)
 }
 
 func (r *rwArgs) afterLoad(context.Context) {}
@@ -409,6 +478,8 @@ func (r *rwArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(0, &r.Ranges)
 	stateSourceObject.LoadInt64(1, &r.Offset)
 	stateSourceObject.LoadUint32(2, &r.RWFlags)
+	stateSourceObject.LoadBool(3, &r.BufferSelect)
+	stateSourceObject.LoadUint32(4, &r.MaxLen)
 }
 
 func (f *fsyncArgs) StateTypeName() string {
@@ -449,6 +520,8 @@ func init() {
 	state.RegisterNoHooks((*madviseArgs)(nil))
 	state.RegisterNoHooks((*spliceArgs)(nil))
 	state.RegisterNoHooks((*pipeArgs)(nil))
+	state.RegisterNoHooks((*provideBuffersArgs)(nil))
+	state.RegisterNoHooks((*removeBuffersArgs)(nil))
 	state.RegisterNoHooks((*rwArgs)(nil))
 	state.RegisterNoHooks((*fsyncArgs)(nil))
 }

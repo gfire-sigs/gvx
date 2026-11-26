@@ -233,7 +233,10 @@ func testProbeExact() error {
 			i == ioRingOpMadvise ||
 			i == ioRingOpEpollCtl ||
 			i == ioRingOpSplice ||
+			i == ioRingOpProvideBuffers ||
+			i == ioRingOpRemoveBuffers ||
 			i == ioRingOpTee ||
+			i == ioRingOpReadMultishot ||
 			i == ioRingOpFixedFDInstall ||
 			i == ioRingOpFtruncate ||
 			i == ioRingOpEpollWait ||

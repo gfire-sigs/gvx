@@ -103,6 +103,8 @@ type Ring struct {
 	// +checklocks:tableMu
 	personalities personalityTable
 	// +checklocks:tableMu
+	pbufs pbufTable
+	// +checklocks:tableMu
 	eventFDFile *vfs.FileDescription
 	// +checklocks:tableMu
 	eventFD *eventfd.EventFileDescription
@@ -170,6 +172,9 @@ func (r *Ring) afterLoad(ctx context.Context) {
 		r.activeRestrictions.Store(&snap)
 	}
 	r.submitMu.Unlock()
+	r.tableMu.Lock()
+	r.pbufs.afterLoadLocked(mf)
+	r.tableMu.Unlock()
 }
 
 func roundUpPowerOfTwo(n uint32) (uint32, bool) {
@@ -411,6 +416,8 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 			return linuxerr.EINVAL
 		}
 		m = &r.mem.sqesMappable
+	case linux.IORING_OFF_PBUF_RING:
+		return r.configurePbufMMap(opts)
 	default:
 		return linuxerr.EINVAL
 	}
@@ -455,6 +462,7 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.clearEventFD(ctx)
 	r.clearFiles(ctx)
 	r.clearPersonalities()
+	r.clearPbufs(ctx)
 	r.submitMu.Lock()
 	r.mem.release()
 	r.submitMu.Unlock()

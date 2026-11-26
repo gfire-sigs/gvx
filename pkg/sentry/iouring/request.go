@@ -21,7 +21,6 @@ import (
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -103,6 +102,7 @@ type Request struct {
 	waitFile  *vfs.FileDescription          `state:"nosave"`
 	waitMask  waiter.EventMask              `state:"nosave"`
 	workerCtx atomic.Pointer[workerContext] `state:"nosave"`
+	pbuf      selectedPbuf                  `state:"nosave"`
 }
 
 // File returns the resolved target file description for req, or nil when the
@@ -218,9 +218,15 @@ func (req *Request) Args() OpArgs {
 	return req.args
 }
 
-// SelectBuffer selects a provided buffer for req. Provided buffers land in M8.
-func (r *Ring) SelectBuffer(_ *IssueContext, _ *Request, _ int) (hostarch.AddrRange, error) {
-	return hostarch.AddrRange{}, linuxerr.EINVAL
+// Cancelled reports whether req has been marked for cancellation.
+func (req *Request) Cancelled() bool {
+	return req.cancelled.Load() != 0
+}
+
+// MarkRetryPending flags req for another task-work pass when re-arming poll
+// after hitting a per-pass batch limit with unread data still ready.
+func (req *Request) MarkRetryPending() {
+	req.woken.Store(1)
 }
 
 // --- Atomic state transition helpers (all callers governed by Invariant I5) ---
@@ -561,6 +567,9 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	if lt := req.linkTimeout; lt != nil {
 		req.linkTimeout = nil
 		r.disarmLinkTimeout(ctx, lt)
+	}
+	if req.pbuf.active {
+		r.RecycleBuffer(req)
 	}
 
 	cqe := resultToCQE(req.SQE.UserData, res)

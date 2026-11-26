@@ -25,6 +25,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 const (
@@ -40,9 +41,11 @@ const (
 //
 // +stateify savable
 type rwArgs struct {
-	Ranges  []hostarch.AddrRange
-	Offset  int64
-	RWFlags uint32
+	Ranges       []hostarch.AddrRange
+	Offset       int64
+	RWFlags      uint32
+	BufferSelect bool
+	MaxLen       uint32
 }
 
 func (*rwArgs) Release(context.Context) {}
@@ -61,7 +64,7 @@ func init() {
 		Name:     "READ",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect,
 		Prep:     prepIOUringRW,
 		Issue:    issueIOUringRead,
 	})
@@ -99,12 +102,21 @@ func init() {
 }
 
 func prepIOUringRW(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	if sqe.BufIndexOrGroup != 0 {
-		return linuxerr.EINVAL
-	}
 	length := uint64(sqe.Len)
 	if length > maxIOUringRWCount {
 		length = maxIOUringRWCount
+	}
+	if sqe.Flags&linux.IOSQE_BUFFER_SELECT != 0 {
+		req.SetArgs(&rwArgs{
+			Offset:       int64(sqe.OffOrAddrOrCmdOp),
+			RWFlags:      sqe.OpFlags(),
+			BufferSelect: true,
+			MaxLen:       uint32(length),
+		})
+		return nil
+	}
+	if sqe.BufIndexOrGroup != 0 {
+		return linuxerr.EINVAL
 	}
 	var ranges []hostarch.AddrRange
 	if length > 0 {
@@ -153,6 +165,9 @@ func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
+	if args.BufferSelect {
+		return issueIOUringReadBufSelect(ic, req, file, args)
+	}
 	uio := req.DataIO()
 	if uio == nil && len(args.Ranges) > 0 {
 		return iouring.Result{Err: linuxerr.EFAULT}
@@ -193,6 +208,77 @@ func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 		return iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}
 	}
 	if err == io.EOF {
+		return iouring.Result{Res: 0, ShortIO: requested > 0}
+	}
+	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		if nowait {
+			return iouring.Result{Err: linuxerr.EAGAIN}
+		}
+		return iouring.Result{Err: linuxerr.ErrWouldBlock}
+	}
+	return iouring.Result{Err: err}
+}
+
+func issueIOUringReadBufSelect(ic *iouring.IssueContext, req *iouring.Request, file *vfs.FileDescription, args *rwArgs) iouring.Result {
+	nowait := args.RWFlags&rwfNowait != 0
+	opts := vfs.ReadOptions{Flags: args.RWFlags &^ rwfNowait}
+	useCurPos := args.Offset == -1 || file.Options().DenyPRead
+	if !useCurPos && args.Offset < 0 {
+		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	uio, err := req.ActiveMM()
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	if !ic.IsRegular {
+		const readEvents = eventMaskRead | waiter.EventHUp | waiter.EventErr
+		if file.Readiness(readEvents)&readEvents == 0 {
+			if nowait {
+				return iouring.Result{Err: linuxerr.EAGAIN}
+			}
+			return iouring.Result{Err: linuxerr.ErrWouldBlock}
+		}
+	}
+
+	maxLen := int(args.MaxLen)
+	if maxLen == 0 {
+		maxLen = maxIOUringRWCount
+	}
+	ar, err := ic.Ring.SelectBuffer(ic, req, maxLen)
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	dst := usermem.IOSequence{
+		IO:    uio,
+		Addrs: hostarch.AddrRangeSeqOf(ar),
+	}
+	requested := dst.NumBytes()
+
+	if ic.IsRegular {
+		total, err := readRegularLoop(ic.Ctx, file, dst, args.Offset, useCurPos, opts)
+		if total > 0 {
+			flags := ic.Ring.CommitBuffer(req)
+			return iouring.Result{Res: int32(total), Flags: flags, ShortIO: requested > 0 && total < requested}
+		}
+		ic.Ring.RecycleBuffer(req)
+		if err == io.EOF || err == nil {
+			return iouring.Result{Res: 0, ShortIO: requested > 0}
+		}
+		return iouring.Result{Err: err}
+	}
+
+	var n int64
+	if useCurPos {
+		n, err = file.Read(ic.Ctx, dst, opts)
+	} else {
+		n, err = file.PRead(ic.Ctx, dst, args.Offset, opts)
+	}
+	if n > 0 {
+		flags := ic.Ring.CommitBuffer(req)
+		return iouring.Result{Res: int32(n), Flags: flags, ShortIO: requested > 0 && n < requested}
+	}
+	ic.Ring.RecycleBuffer(req)
+	if err == io.EOF || err == nil {
 		return iouring.Result{Res: 0, ShortIO: requested > 0}
 	}
 	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {

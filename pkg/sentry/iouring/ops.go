@@ -62,6 +62,8 @@ const (
 	// OpCapNeedFDTable instructs identity capture to retain the caller's
 	// FDTable reference for deferred, linked, or async execution.
 	OpCapNeedFDTable
+	// OpCapBufferSelect permits IOSQE_BUFFER_SELECT on the opcode.
+	OpCapBufferSelect
 )
 
 // PrepContext provides submit-time user memory copies and credentials to Prep.

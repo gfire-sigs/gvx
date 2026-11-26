@@ -31,6 +31,7 @@ const supportedSQEFlags = linux.IOSQE_FIXED_FILE |
 	linux.IOSQE_IO_LINK |
 	linux.IOSQE_IO_HARDLINK |
 	linux.IOSQE_ASYNC |
+	linux.IOSQE_BUFFER_SELECT |
 	linux.IOSQE_CQE_SKIP_SUCCESS
 
 const linkFlagMask = linux.IOSQE_IO_LINK | linux.IOSQE_IO_HARDLINK

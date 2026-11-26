@@ -426,6 +426,9 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux
 	if sqe.IoPrio != 0 && desc.Caps&OpCapIOPrio == 0 {
 		return nil, linuxerr.EINVAL
 	}
+	if sqe.Flags&linux.IOSQE_BUFFER_SELECT != 0 && desc.Caps&OpCapBufferSelect == 0 {
+		return nil, linuxerr.EOPNOTSUPP
+	}
 	reqCreds, err := r.resolveRequestCreds(ctx, t, sqe.Personality())
 	if err != nil {
 		return nil, err
@@ -656,6 +659,9 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 			if !cur.idCaptured {
 				cur.id.mm = nil
 			}
+			if ic.WroteToCQ {
+				wroteAny = true
+			}
 			if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
 				next, wrote := r.completeInlineSubmitter(ctx, t, cur, res)
 				if wrote {
@@ -751,6 +757,9 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 	// An attached LINK_TIMEOUT never armed because req finished synchronously.
 	lt := req.linkTimeout
 	req.linkTimeout = nil
+	if req.pbuf.active {
+		r.RecycleBuffer(req)
+	}
 
 	cqe := resultToCQE(req.SQE.UserData, res)
 	linkBreak := isLinkBreak(res, cqe)
@@ -1064,6 +1073,10 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			IsRegular: isRegular,
 		}
 		res := req.desc.Issue(ic, req)
+		if ic.WroteToCQ {
+			r.wakeCQWaiters()
+			r.flushEventFDSignal(ctx, true)
+		}
 		if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
 			req.finishFromIssuingCollect(ctx, res, true, q)
 			return
