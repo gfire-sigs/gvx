@@ -212,8 +212,9 @@ func (s *Socket) Release(ctx context.Context) {
 		})
 	}
 
-	t := kernel.TaskFromContext(ctx)
-	t.Kernel().DeleteSocket(&s.vfsfd)
+	if k := kernel.KernelFromContext(ctx); k != nil {
+		k.DeleteSocket(&s.vfsfd)
+	}
 	s.connection.Release(ctx)
 	s.ep.Close(ctx)
 

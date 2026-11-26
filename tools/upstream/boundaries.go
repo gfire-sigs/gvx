@@ -1078,6 +1078,8 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/platform", "unit tests provide a minimal platform.Platform stub"},
 	{[]string{"pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/cgroup2fs", "VFS and syscall unit tests pass cgroup2fs.NewFilesystem to Kernel.Init"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/proc", "io_uring namespace tests mount procfs to exercise UTS and IPC sysctls"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netlink", "io_uring release tests register AF_NETLINK sockets"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netlink/route", "io_uring release tests open NETLINK_ROUTE sockets"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
 	{[]string{"pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/waiter", "socket and stack tests register readiness waiters"},
