@@ -418,7 +418,9 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.clearEventFD(ctx)
 	r.clearFiles(ctx)
+	r.submitMu.Lock()
 	r.mem.release()
+	r.submitMu.Unlock()
 	r.registry.unregisterRing(r)
 	r.registry.releaseRing()
 }

@@ -421,6 +421,9 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 		IsRegular: req.isRegular,
 	}
 	res := req.desc.Issue(ic, req)
+	if req.state.Load() != reqIssuing {
+		return
+	}
 	if linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) && req.desc.PollMask != 0 {
 		req.rearmPoll(t)
 		return

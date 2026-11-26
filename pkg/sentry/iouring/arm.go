@@ -149,10 +149,18 @@ func (req *Request) rearmPoll(ctx context.Context) {
 	}
 }
 
-// unregisterWaiterOnce detaches req.waitEntry from req.file at most once.
-// Never call it from inside NotifyEvent (where target waiter.Queue.mu is held).
+// unregisterWaiterOnce detaches req.waitEntry from its target waiter queue at
+// most once. Never call it from inside NotifyEvent (where target
+// waiter.Queue.mu is held).
 func (req *Request) unregisterWaiterOnce() {
-	if req.waitRegistered.Swap(0) == 1 && req.file != nil {
+	if req.waitRegistered.Swap(0) != 1 {
+		return
+	}
+	if req.file != nil {
 		req.file.EventUnregister(&req.waitEntry)
+		return
+	}
+	if pa, ok := req.args.(*pollArgs); ok && pa.targetRing != nil {
+		pa.targetRing.EventUnregister(&req.waitEntry)
 	}
 }

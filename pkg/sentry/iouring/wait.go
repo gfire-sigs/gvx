@@ -191,25 +191,39 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.mu
 func (r *Ring) Readiness(mask waiter.EventMask) waiter.EventMask {
+	ready, _ := r.pollReadiness(mask)
+	return ready
+}
+
+// pollReadiness reports current readiness and whether r has been closed.
+// Acquiring submitMu before mu obeys the ring lock order and prevents
+// reading ring memory after Release frees it.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.mu
+func (r *Ring) pollReadiness(mask waiter.EventMask) (ready waiter.EventMask, closed bool) {
 	r.submitMu.Lock()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		r.submitMu.Unlock()
+		return mask & waiter.EventHUp, true
+	}
+	cqReady := r.cqAvailableLocked() > 0 || r.overflowLenLocked() > 0
+	r.mu.Unlock()
 	sqHasRoom := sqPending(r.mem.loadSQTail(), r.sqHead, r.sqEntries) < r.sqEntries
 	r.submitMu.Unlock()
 
-	r.mu.Lock()
-	cqReady := r.cqAvailableLocked() > 0 || r.overflowLenLocked() > 0
-	r.mu.Unlock()
 	if !cqReady && r.hasPendingTaskWork() {
 		cqReady = true
 	}
-
-	var ready waiter.EventMask
 	if sqHasRoom {
 		ready |= waiter.WritableEvents
 	}
 	if cqReady {
 		ready |= waiter.ReadableEvents
 	}
-	return mask & ready
+	return mask & ready, false
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.

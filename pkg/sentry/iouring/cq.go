@@ -119,6 +119,42 @@ func (r *Ring) postCQE(cqe linux.IOUringCqe) bool {
 	return wroteToCQ
 }
 
+// postMultishotCQE writes one intermediate multishot CQE directly into the CQ
+// ring without releasing the request's inflight reservation. When the ring is
+// closed or the CQ ring has no space, it writes nothing and reports full=true
+// so the caller terminates the multishot request with a final CQE without
+// IORING_CQE_F_MORE.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) postMultishotCQE(cqe linux.IOUringCqe) (posted bool, full bool) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return false, true
+	}
+	released := r.flushOverflowLocked()
+	if r.overflowLenLocked() > 0 || (r.cqTail-r.mem.loadCQHead()) >= r.cqEntries {
+		r.mu.Unlock()
+		r.registry.releaseInflight(released)
+		return false, true
+	}
+	if err := r.mem.writeCQE(r.cqTail&r.cqMask, cqe); err != nil {
+		r.mu.Unlock()
+		r.registry.releaseInflight(released)
+		return false, true
+	}
+	r.cqTail++
+	r.mem.storeCQTail(r.cqTail)
+	r.cqEventSeq++
+	firedTimeouts := r.collectExpiredCountTimeoutsLocked()
+	r.mu.Unlock()
+	r.registry.releaseInflight(released)
+	if len(firedTimeouts) > 0 {
+		r.runFollowUps(nil, firedTimeouts, nil, nil)
+	}
+	return true, false
+}
+
 // FlushOverflow moves queued overflow completions into the CQ ring, releases
 // their sandbox reservations, wakes CQ waiters, and signals a non-async
 // eventfd when the CQ tail advances.

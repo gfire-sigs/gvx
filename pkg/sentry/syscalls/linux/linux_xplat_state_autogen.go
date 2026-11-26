@@ -8,6 +8,68 @@ import (
 	"z.gfire.dev/gvx/pkg/state"
 )
 
+func (e *epollCtlArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.epollCtlArgs"
+}
+
+func (e *epollCtlArgs) StateFields() []string {
+	return []string{
+		"Op",
+		"FD",
+		"Events",
+		"Data",
+	}
+}
+
+func (e *epollCtlArgs) beforeSave() {}
+
+// +checklocksignore
+func (e *epollCtlArgs) StateSave(stateSinkObject state.Sink) {
+	e.beforeSave()
+	stateSinkObject.SaveInt32(0, &e.Op)
+	stateSinkObject.SaveInt32(1, &e.FD)
+	stateSinkObject.SaveUint32(2, &e.Events)
+	stateSinkObject.Save(3, &e.Data)
+}
+
+func (e *epollCtlArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (e *epollCtlArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &e.Op)
+	stateSourceObject.LoadInt32(1, &e.FD)
+	stateSourceObject.LoadUint32(2, &e.Events)
+	stateSourceObject.Load(3, &e.Data)
+}
+
+func (e *epollWaitArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.epollWaitArgs"
+}
+
+func (e *epollWaitArgs) StateFields() []string {
+	return []string{
+		"EventsAddr",
+		"MaxEvents",
+	}
+}
+
+func (e *epollWaitArgs) beforeSave() {}
+
+// +checklocksignore
+func (e *epollWaitArgs) StateSave(stateSinkObject state.Sink) {
+	e.beforeSave()
+	stateSinkObject.Save(0, &e.EventsAddr)
+	stateSinkObject.SaveUint32(1, &e.MaxEvents)
+}
+
+func (e *epollWaitArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (e *epollWaitArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &e.EventsAddr)
+	stateSourceObject.LoadUint32(1, &e.MaxEvents)
+}
+
 func (c *closeArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.closeArgs"
 }
@@ -152,6 +214,8 @@ func (f *fsyncArgs) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 }
 
 func init() {
+	state.RegisterNoHooks((*epollCtlArgs)(nil))
+	state.RegisterNoHooks((*epollWaitArgs)(nil))
 	state.RegisterNoHooks((*closeArgs)(nil))
 	state.RegisterNoHooks((*filesUpdateArgs)(nil))
 	state.RegisterNoHooks((*fixedFDInstallArgs)(nil))

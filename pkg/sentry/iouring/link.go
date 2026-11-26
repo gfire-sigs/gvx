@@ -515,6 +515,9 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 			if !cur.idCaptured {
 				cur.id.mm = nil
 			}
+			if ic.WroteToCQ {
+				wroteAny = true
+			}
 			next, wrote := r.completeInlineSubmitter(ctx, t, cur, res)
 			if wrote {
 				wroteAny = true
@@ -585,7 +588,24 @@ func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head
 
 		switch site {
 		case siteWait:
-			cur.armTimeout(ctx)
+			if cur.SQE.Opcode == linux.IORING_OP_TIMEOUT {
+				cur.armTimeout(ctx)
+			} else {
+				ic := &IssueContext{
+					Ctx:       ctx,
+					Task:      t,
+					Ring:      r,
+					IsRegular: isRegular,
+				}
+				res := cur.desc.Issue(ic, cur)
+				if cur.state.Load() == reqIssuing {
+					if cur.finishFromIssuing(ctx, res, false) {
+						wroteAny = true
+					}
+				} else if ic.WroteToCQ {
+					wroteAny = true
+				}
+			}
 		case sitePoll:
 			cur.armPoll(ctx)
 		default:
@@ -868,7 +888,23 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 
 	switch site {
 	case siteWait:
-		req.armTimeout(ctx)
+		if req.SQE.Opcode == linux.IORING_OP_TIMEOUT {
+			req.armTimeout(ctx)
+		} else {
+			ic := &IssueContext{
+				Ctx:       wctx,
+				Task:      nil,
+				Ring:      r,
+				IsRegular: isRegular,
+			}
+			res := req.desc.Issue(ic, req)
+			if req.state.Load() == reqIssuing {
+				req.finishFromIssuingCollect(ctx, res, true, q)
+			} else if ic.WroteToCQ {
+				r.wakeCQWaiters()
+				r.flushEventFDSignal(ctx, true)
+			}
+		}
 	case sitePoll:
 		req.armPoll(wctx)
 	default:

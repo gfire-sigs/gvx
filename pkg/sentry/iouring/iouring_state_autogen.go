@@ -220,6 +220,98 @@ func (m *ringMem) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.Load(6, &m.cqOff)
 }
 
+func (a *pollArgs) StateTypeName() string {
+	return "pkg/sentry/iouring.pollArgs"
+}
+
+func (a *pollArgs) StateFields() []string {
+	return []string{
+		"rawEvents",
+		"pollMask",
+		"multishot",
+		"edgeTriggered",
+		"exclusive",
+		"armed",
+		"targetRing",
+	}
+}
+
+func (a *pollArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *pollArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.SaveUint32(0, &a.rawEvents)
+	stateSinkObject.Save(1, &a.pollMask)
+	stateSinkObject.SaveBool(2, &a.multishot)
+	stateSinkObject.SaveBool(3, &a.edgeTriggered)
+	stateSinkObject.SaveBool(4, &a.exclusive)
+	stateSinkObject.SaveBool(5, &a.armed)
+	stateSinkObject.Save(6, &a.targetRing)
+}
+
+func (a *pollArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *pollArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint32(0, &a.rawEvents)
+	stateSourceObject.Load(1, &a.pollMask)
+	stateSourceObject.LoadBool(2, &a.multishot)
+	stateSourceObject.LoadBool(3, &a.edgeTriggered)
+	stateSourceObject.LoadBool(4, &a.exclusive)
+	stateSourceObject.LoadBool(5, &a.armed)
+	stateSourceObject.Load(6, &a.targetRing)
+}
+
+func (p *pollRemoveArgs) StateTypeName() string {
+	return "pkg/sentry/iouring.pollRemoveArgs"
+}
+
+func (p *pollRemoveArgs) StateFields() []string {
+	return []string{
+		"oldUserData",
+		"newUserData",
+		"updateEvents",
+		"updateUserData",
+		"rawEvents",
+		"pollMask",
+		"multishot",
+		"edgeTriggered",
+		"exclusive",
+	}
+}
+
+func (p *pollRemoveArgs) beforeSave() {}
+
+// +checklocksignore
+func (p *pollRemoveArgs) StateSave(stateSinkObject state.Sink) {
+	p.beforeSave()
+	stateSinkObject.SaveUint64(0, &p.oldUserData)
+	stateSinkObject.SaveUint64(1, &p.newUserData)
+	stateSinkObject.SaveBool(2, &p.updateEvents)
+	stateSinkObject.SaveBool(3, &p.updateUserData)
+	stateSinkObject.SaveUint32(4, &p.rawEvents)
+	stateSinkObject.Save(5, &p.pollMask)
+	stateSinkObject.SaveBool(6, &p.multishot)
+	stateSinkObject.SaveBool(7, &p.edgeTriggered)
+	stateSinkObject.SaveBool(8, &p.exclusive)
+}
+
+func (p *pollRemoveArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (p *pollRemoveArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &p.oldUserData)
+	stateSourceObject.LoadUint64(1, &p.newUserData)
+	stateSourceObject.LoadBool(2, &p.updateEvents)
+	stateSourceObject.LoadBool(3, &p.updateUserData)
+	stateSourceObject.LoadUint32(4, &p.rawEvents)
+	stateSourceObject.Load(5, &p.pollMask)
+	stateSourceObject.LoadBool(6, &p.multishot)
+	stateSourceObject.LoadBool(7, &p.edgeTriggered)
+	stateSourceObject.LoadBool(8, &p.exclusive)
+}
+
 func (l *Limits) StateTypeName() string {
 	return "pkg/sentry/iouring.Limits"
 }
@@ -813,6 +905,8 @@ func init() {
 	state.RegisterNoHooks((*capturedIdentity)(nil))
 	state.RegisterNoHooks((*regionMappable)(nil))
 	state.RegisterNoHooks((*ringMem)(nil))
+	state.RegisterNoHooks((*pollArgs)(nil))
+	state.RegisterNoHooks((*pollRemoveArgs)(nil))
 	state.RegisterNoHooks((*Limits)(nil))
 	state.RegisterStruct((*Registry)(nil))
 	state.RegisterNoHooks((*Request)(nil))

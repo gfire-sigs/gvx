@@ -30,7 +30,8 @@ const (
 	sitePoll
 	// siteWorker dispatches to the per-sandbox bounded worker pool.
 	siteWorker
-	// siteWait arms a timer or wait-queue operation without blocking the submitter.
+	// siteWait captures identity, registers in-flight, and arms a timer or
+	// wait-queue operation without blocking the submitter.
 	siteWait
 )
 
@@ -90,6 +91,8 @@ func classifyTarget(mode uint16, fsName string, desc OpDesc, asyncFlag bool) exe
 		return siteInline
 	case ClassPoll:
 		return sitePoll
+	case ClassWait:
+		return siteWait
 	case ClassWorker:
 		if desc.PollMask != 0 && !isBlockingFileType(mode) {
 			return sitePoll
@@ -98,8 +101,6 @@ func classifyTarget(mode uint16, fsName string, desc OpDesc, asyncFlag bool) exe
 			return siteWorker
 		}
 		return siteInline
-	case ClassWait:
-		return siteWait
 	default:
 		return siteInline
 	}

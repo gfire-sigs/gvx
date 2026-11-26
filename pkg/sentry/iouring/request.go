@@ -104,6 +104,16 @@ func (req *Request) FDTable() *kernel.FDTable {
 	return req.id.fdTable
 }
 
+// GetFile looks up fd in the request's captured file table when running
+// outside the owner task. The caller owns the returned file reference.
+func (req *Request) GetFile(fd int32) *vfs.FileDescription {
+	if req.id.fdTable == nil {
+		return nil
+	}
+	file, _ := req.id.fdTable.Get(fd)
+	return file
+}
+
 // releaseFile drops req's file or fixed-file resource node reference outside
 // engine locks and reports whether a tag CQE entered the CQ ring.
 func (req *Request) releaseFile(ctx context.Context) bool {
@@ -164,6 +174,10 @@ func (req *Request) tryEnterIssuingFromQueued() bool {
 
 func (req *Request) tryEnterIssuingFromWaiting() bool {
 	return req.state.CompareAndSwap(reqWaiting, reqIssuing)
+}
+
+func (req *Request) tryClaimArmedForUpdate() bool {
+	return req.state.CompareAndSwap(reqArmed, reqIssuing)
 }
 
 func (req *Request) tryArmFromIssuing() bool {
@@ -264,21 +278,22 @@ func (r *Ring) removeInflightLocked(req *Request) bool {
 	return true
 }
 
-// finishFromIssuing completes req when the caller owns reqIssuing.
-func (req *Request) finishFromIssuing(ctx context.Context, res Result, async bool) {
+// finishFromIssuing completes req when the caller owns reqIssuing and reports
+// whether the CQE entered the CQ ring directly.
+func (req *Request) finishFromIssuing(ctx context.Context, res Result, async bool) bool {
 	if !req.tryWinCompletionFromIssuing() {
-		return
+		return false
 	}
-	req.finalizeCollect(ctx, res, async, false, nil)
+	return req.finalizeCollect(ctx, res, async, false, nil)
 }
 
 // finishFromIssuingCollect completes req into out when running inside
 // runFollowUps so chains execute iteratively.
-func (req *Request) finishFromIssuingCollect(ctx context.Context, res Result, async bool, out *followUpQueue) {
+func (req *Request) finishFromIssuingCollect(ctx context.Context, res Result, async bool, out *followUpQueue) bool {
 	if !req.tryWinCompletionFromIssuing() {
-		return
+		return false
 	}
-	req.finalizeCollect(ctx, res, async, false, out)
+	return req.finalizeCollect(ctx, res, async, false, out)
 }
 
 // finishFromIssuingTimer completes req from a ktime.Listener.NotifyTimer
@@ -288,6 +303,12 @@ func (req *Request) finishFromIssuingTimer(ctx context.Context, res Result) {
 		return
 	}
 	req.finalizeCollect(ctx, res, true, true, nil)
+}
+
+// finalize completes req after the caller won the atomic CAS into
+// reqCompleting and reports whether a CQE entered the CQ ring.
+func (req *Request) finalize(ctx context.Context, res Result, async bool) bool {
+	return req.finalizeCollect(ctx, res, async, false, nil)
 }
 
 // finishFromRunning completes req when the worker owns reqRunning.
@@ -387,7 +408,7 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //     armLinkTimeout, issueTimeoutRemove)
 //
 // Precondition: caller won the atomic CAS into reqCompleting.
-func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) {
+func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) bool {
 	req.unregisterWaiterOnce()
 
 	r := req.ring
@@ -544,17 +565,18 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	// Dispatch follow-ups whose own inflightWG counts are already held.
 	if len(firedTimeouts) == 0 && len(readyDrain) == 0 && activeNext == nil {
-		return
+		return wroteToCQ
 	}
 	if out != nil {
 		out.appendFrom(firedTimeouts, readyDrain, activeNext)
-		return
+		return wroteToCQ
 	}
 	if fromTimer {
 		go r.runFollowUps(nil, firedTimeouts, readyDrain, activeNext)
-		return
+		return wroteToCQ
 	}
 	r.runFollowUps(ctx, firedTimeouts, readyDrain, activeNext)
+	return wroteToCQ
 }
 
 func resultToCQE(userData uint64, res Result) linux.IOUringCqe {

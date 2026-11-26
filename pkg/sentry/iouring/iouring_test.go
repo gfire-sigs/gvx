@@ -366,6 +366,7 @@ func TestNewParamsDescribeMappableRegions(t *testing.T) {
 				linux.IORING_FEAT_RW_CUR_POS |
 				linux.IORING_FEAT_CUR_PERSONALITY |
 				linux.IORING_FEAT_FAST_POLL |
+				linux.IORING_FEAT_POLL_32BITS |
 				linux.IORING_FEAT_EXT_ARG |
 				linux.IORING_FEAT_NATIVE_WORKERS |
 				linux.IORING_FEAT_CQE_SKIP)

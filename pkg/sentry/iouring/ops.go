@@ -75,6 +75,7 @@ type IssueContext struct {
 	Task      *kernel.Task // Non-nil only on the owner task goroutine.
 	Ring      *Ring
 	IsRegular bool
+	WroteToCQ bool
 }
 
 // Result reports the outcome of one opcode Issue call.
