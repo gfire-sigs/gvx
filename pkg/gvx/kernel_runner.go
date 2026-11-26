@@ -36,6 +36,7 @@ import (
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
@@ -328,8 +329,9 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 // namespace, and VFS registry on top of mf.
 func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, hostRAM uint64) (*kernel.Kernel, *kernel.Timekeeper, *auth.Credentials, func(), error) {
 	k := &kernel.Kernel{
-		Platform:  s.plat,
-		AllowSUID: s.cfg.AllowSUID,
+		Platform:       s.plat,
+		AllowSUID:      s.cfg.AllowSUID,
+		IOUringEnabled: s.cfg.IOUring.Enabled,
 	}
 	k.SetMemoryFile(mf)
 	if s.cfg.Resources.MemoryBytes > 0 {
@@ -407,6 +409,16 @@ func (s *Sandbox) applyInitialKernelLimits(k *kernel.Kernel) error {
 		if err := cgroup2fs.SetRootPidsMax(k, s.cfg.Resources.PidsLimit); err != nil {
 			return fmt.Errorf("gvx: apply initial pids limit %d: %w", s.cfg.Resources.PidsLimit, err)
 		}
+	}
+	ioLimits := iouring.Limits{
+		MaxRings:                 s.cfg.IOUring.Limits.MaxRings,
+		MaxInflight:              s.cfg.IOUring.Limits.MaxInflight,
+		MaxWorkers:               s.cfg.IOUring.Limits.MaxWorkers,
+		MaxSQPollRings:           s.cfg.IOUring.Limits.MaxSQPollRings,
+		MaxRegisteredBufferBytes: uint64(s.cfg.IOUring.Limits.MaxRegisteredBufferBytes),
+	}
+	if err := iouring.SetLimits(k, ioLimits); err != nil {
+		return fmt.Errorf("gvx: apply initial io_uring limits: %w", err)
 	}
 	return nil
 }

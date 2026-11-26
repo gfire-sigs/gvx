@@ -181,6 +181,7 @@ type sandboxFlagValues struct {
 	dynamicPortAddrs       multiStringFlag
 	allowVolumeAttach      bool
 	allowBindAttach        bool
+	ioUring                bool
 }
 
 // registerAlias binds a registration callback to each flag name in names.
@@ -204,6 +205,7 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 	fs.StringVar(&f.platform, "platform", string(gvx.PlatformAuto), "Execution backend (auto, whpx, hvf, or systrap) or image platform (linux/amd64 or linux/arm64)")
 	fs.StringVar(&f.backend, "backend", "", "Execution backend: auto, whpx, hvf, or systrap")
 	fs.BoolVar(&f.allowUnconfinedSystrap, "allow-unconfined-systrap", false, "Allow -platform=auto on Windows to fall back to systrap when whpx is unavailable")
+	fs.BoolVar(&f.ioUring, "io-uring", false, "Enable the experimental in-Sentry io_uring engine (default off)")
 	fs.StringVar(&f.arch, "arch", defs.archDefault, "Guest Linux architecture: amd64 or arm64")
 	registerAlias([]string{"net", "network"}, func(n string) {
 		fs.StringVar(&f.net, n, defs.netDefault, "Network backend: nat (or bridge), wg, or none")
@@ -525,6 +527,7 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 	cfg := gvx.Config{
 		Platform:               backend,
 		AllowUnconfinedSystrap: f.allowUnconfinedSystrap,
+		IOUring:                gvx.IOUringConfig{Enabled: f.ioUring},
 		Architecture:           arch,
 		NetworkMode:            netMode,
 		NetworkPolicy:          networkPolicy,

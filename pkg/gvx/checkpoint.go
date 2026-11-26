@@ -35,6 +35,7 @@ import (
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
@@ -58,6 +59,10 @@ var ErrCheckpointNATTunnelActive = errors.New("gvx: close active NAT control tun
 // ErrCheckpointEphemeralVolume reports that checkpointing rejects sandboxes
 // started with an ephemeral ext4lite volume.
 var ErrCheckpointEphemeralVolume = errors.New("gvx: sandboxes with ephemeral ext4lite volumes cannot be checkpointed")
+
+// ErrCheckpointIOUringBusy reports that active io_uring state prevents a
+// checkpoint save.
+var ErrCheckpointIOUringBusy = errors.New("gvx: in-flight io_uring work prevents checkpoint")
 
 const (
 	// CheckpointManifestVersion is the version for bundles without a NAT policy
@@ -679,6 +684,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
+	ioUringQuiescedHere := false
 	defer func() {
 		if !paused {
 			return
@@ -692,6 +698,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 			s.userPauseQuiesced = false
 			s.mu.Unlock()
 			alreadyPaused = false
+		}
+		if ioUringQuiescedHere {
+			iouring.ResumeAfterSave(k)
 		}
 		if quiescedHere {
 			for _, q := range quiescers {
@@ -718,6 +727,13 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if err := k.ReceiveTaskStatesChecked(); err != nil {
 		return fmt.Errorf("gvx: capture task states for checkpoint: %w", err)
 	}
+	if err := iouring.QuiesceForSave(ctx, k, 5*time.Second); err != nil {
+		if errors.Is(err, iouring.ErrBusy) {
+			return ErrCheckpointIOUringBusy
+		}
+		return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
+	}
+	ioUringQuiescedHere = true
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}
@@ -954,6 +970,7 @@ func (s *Sandbox) checkpointStreamRun(
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
+	ioUringQuiescedHere := false
 	resumeOrRestore := func(err error) error {
 		if !paused {
 			return err
@@ -968,6 +985,9 @@ func (s *Sandbox) checkpointStreamRun(
 			s.userPauseQuiesced = false
 			s.mu.Unlock()
 			alreadyPaused = false
+		}
+		if ioUringQuiescedHere {
+			iouring.ResumeAfterSave(k)
 		}
 		if quiescedHere {
 			for _, q := range quiescers {
@@ -1001,6 +1021,13 @@ func (s *Sandbox) checkpointStreamRun(
 	if err := k.ReceiveTaskStatesChecked(); err != nil {
 		return fmt.Errorf("gvx: capture task states for checkpoint: %w", err)
 	}
+	if err := iouring.QuiesceForSave(ctx, k, 5*time.Second); err != nil {
+		if errors.Is(err, iouring.ErrBusy) {
+			return ErrCheckpointIOUringBusy
+		}
+		return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
+	}
+	ioUringQuiescedHere = true
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}

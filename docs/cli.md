@@ -159,6 +159,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `--backend BACKEND` | Recommended flag for the execution backend: `auto`, `whpx`, `hvf`, or `systrap`. |
 | `-platform BACKEND` | Legacy alias for `--backend` without a slash; values with a slash select image platform. |
 | `-allow-unconfined-systrap` | Allow Windows `--backend=auto` fallback to `systrap` when `whpx` is unavailable (trusted workloads only). |
+| `-io-uring` | Enable the experimental in-Sentry `io_uring` engine (default off). |
 | `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, Section 4.15). |
 | `-gpu-renderer PATH` | Select the `gvx-gpu-renderer` binary for `-gpu=venus` or `-gpu=virgl` (overrides `GVX_GPU_RENDERER`). |
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
