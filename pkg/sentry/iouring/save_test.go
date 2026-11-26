@@ -577,13 +577,13 @@ func TestRegistryStateFieldsPreM13Compatible(t *testing.T) {
 	}
 }
 
-// TestLoadPreM13RegistryWireFixture verifies D-4 / C-7 against a real
+// TestRejectPreM13RegistryWireFixture verifies D-4 / C-7 against a real
 // state.Save(Registry) wire image generated at pre-M13 commit 7ffda0ee.
 // Because pkg/state hashes every registered savable type in the binary into
-// schemaFingerprint(), loading a pre-M13 state image into a post-M13 binary
-// fails cleanly with an explicit type-fingerprint mismatch error rather than
-// panicking or silently corrupting state.
-func TestLoadPreM13RegistryWireFixture(t *testing.T) {
+// schemaFingerprint(), a pre-M13 state image cannot be restored by this build
+// and fails cleanly with an explicit type-fingerprint mismatch error rather
+// than panicking or silently corrupting state.
+func TestRejectPreM13RegistryWireFixture(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("testdata", "registry_7ffda0ee.state"))
 	if err != nil {
 		t.Fatalf("read pre-M13 fixture: %v", err)

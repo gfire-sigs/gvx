@@ -263,10 +263,10 @@ func TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds(t *testing.T) {
 	}
 }
 
-// TestRestorePreM13BundleIOUringDisabled covers Required Test 9 and C-7: a v1
-// bundle saved with io_uring disabled restores cleanly with io_uring disabled
-// and fails preflight when restored with io_uring enabled.
-func TestRestorePreM13BundleIOUringDisabled(t *testing.T) {
+// TestRestoreV1BundleIOUringDisabled covers Required Test 9 and C-7: a v1
+// bundle saved by this build with io_uring disabled restores cleanly with
+// io_uring disabled and fails preflight when restored with io_uring enabled.
+func TestRestoreV1BundleIOUringDisabled(t *testing.T) {
 	layer := buildTestCatLayer(t)
 	cacheDir := t.TempDir()
 	ckptDir := filepath.Join(t.TempDir(), "bundle-v1")
@@ -360,9 +360,11 @@ func TestRestorePreM13BundleIOUringDisabled(t *testing.T) {
 	}
 }
 
-// TestRestorePreM13CommittedFixtureBundle verifies D-4 / C-7 by restoring a
-// real v1 bundle generated at pre-M13 commit 7ffda0ee with io_uring disabled.
-func TestRestorePreM13CommittedFixtureBundle(t *testing.T) {
+// TestRejectPreM13CommittedFixtureBundle verifies D-4 / C-7: a real v1 bundle
+// generated at pre-M13 commit 7ffda0ee with io_uring disabled cannot be
+// restored by this build and is rejected cleanly by manifest preflight or
+// pkg/state's schema fingerprint check.
+func TestRejectPreM13CommittedFixtureBundle(t *testing.T) {
 	fixtureDir := filepath.Join("testdata", "prem13_v1_arm64")
 	manifest, err := readAndParseManifest(fixtureDir)
 	if err != nil {
