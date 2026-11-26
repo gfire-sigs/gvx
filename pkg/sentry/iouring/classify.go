@@ -109,6 +109,39 @@ func classifyTarget(mode uint16, fsName string, desc OpDesc, asyncFlag bool) exe
 	}
 }
 
+// rwfNowaitFlag matches Linux RWF_NOWAIT (0x00000008).
+const rwfNowaitFlag = 0x00000008
+
+// isRWNowait reports whether sqe is a read or write operation requesting
+// non-blocking inline execution via RWF_NOWAIT.
+func isRWNowait(sqe *linux.IOUringSqe) bool {
+	if sqe == nil || sqe.OpFlags()&rwfNowaitFlag == 0 {
+		return false
+	}
+	switch sqe.Opcode {
+	case linux.IORING_OP_READ, linux.IORING_OP_WRITE,
+		linux.IORING_OP_READV, linux.IORING_OP_WRITEV,
+		linux.IORING_OP_READ_FIXED, linux.IORING_OP_WRITE_FIXED,
+		linux.IORING_OP_READV_FIXED, linux.IORING_OP_WRITEV_FIXED:
+		return true
+	default:
+		return false
+	}
+}
+
+// classifyRequest selects the execution site for req, promoting regular-file
+// RWF_NOWAIT reads and writes (without IOSQE_ASYNC) to siteInline so
+// non-blocking regular-file I/O completes synchronously before io_uring_submit
+// returns (matching Linux v6.12 io_uring/io_uring.c:1924 REQ_F_NOWAIT).
+func classifyRequest(ctx context.Context, file *vfs.FileDescription, desc OpDesc, sqe *linux.IOUringSqe) (site execSite, isRegular bool, isSocket bool) {
+	asyncFlag := sqe != nil && sqe.Flags&linux.IOSQE_ASYNC != 0
+	site, isRegular, isSocket = classifyWithMode(ctx, file, desc, asyncFlag)
+	if site == siteWorker && isRegular && !asyncFlag && isRWNowait(sqe) {
+		site = siteInline
+	}
+	return site, isRegular, isSocket
+}
+
 // classify determines the execution site and whether file is a regular file.
 func classify(ctx context.Context, file *vfs.FileDescription, desc OpDesc, asyncFlag bool) (site execSite, isRegular bool) {
 	site, isRegular, _ = classifyWithMode(ctx, file, desc, asyncFlag)

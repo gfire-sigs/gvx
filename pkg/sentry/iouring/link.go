@@ -780,7 +780,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		}
 
 		asyncFlag := cur.SQE.Flags&linux.IOSQE_ASYNC != 0
-		site, isRegular, isSocket := classifyWithMode(ctx, cur.file, cur.desc, asyncFlag)
+		site, isRegular, isSocket := classifyRequest(ctx, cur.file, cur.desc, &cur.SQE)
 		cur.isRegular = isRegular
 		cur.dispatchedSite = site
 		needMM := cur.desc.Caps&OpCapNeedDataIO != 0
@@ -1347,7 +1347,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	}
 
 	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
-	site, isRegular, isSocket := classifyWithMode(ctx, req.file, req.desc, asyncFlag)
+	site, isRegular, isSocket := classifyRequest(ctx, req.file, req.desc, &req.SQE)
 	r.mu.Lock()
 	req.isRegular = isRegular
 	req.dispatchedSite = site

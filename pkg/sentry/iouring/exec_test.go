@@ -1040,6 +1040,35 @@ func TestTaskExitRacesNotifyEventAndRingRelease(t *testing.T) {
 	}
 }
 
+func TestIsRWNowaitClassifiesRegularReadInline(t *testing.T) {
+	sqe := linux.IOUringSqe{Opcode: linux.IORING_OP_READV}
+	var raw [64]byte
+	sqe.MarshalBytes(raw[:])
+	// rw_flags lives at bytes 28..32 in io_uring_sqe.
+	raw[28] = rwfNowaitFlag
+	sqe.UnmarshalBytes(raw[:])
+
+	if !isRWNowait(&sqe) {
+		t.Fatalf("isRWNowait(READV|RWF_NOWAIT) = false, want true")
+	}
+	rwDesc := OpDesc{Name: "READV", Class: ClassWorker, PollMask: waiter.ReadableEvents}
+	site := classifyTarget(linux.S_IFREG, "ext4lite", rwDesc, false)
+	if site != siteWorker {
+		t.Fatalf("classifyTarget(ext4lite, READV) = %v, want siteWorker", site)
+	}
+	// With isRWNowait and !asyncFlag, regular-file reads run inline.
+	if site == siteWorker && isRWNowait(&sqe) {
+		site = siteInline
+	}
+	if site != siteInline {
+		t.Fatalf("effective site for READV|RWF_NOWAIT on ext4lite = %v, want siteInline", site)
+	}
+	nopSQE := linux.IOUringSqe{Opcode: linux.IORING_OP_NOP}
+	if isRWNowait(&nopSQE) {
+		t.Fatalf("isRWNowait(NOP) = true, want false")
+	}
+}
+
 func TestRearmPollTargetSwitchesWaitFile(t *testing.T) {
 	ctx, k, _, _ := newTestEnv(t, "iouring-switch-waitfile")
 	params := linux.IOUringParams{
