@@ -183,12 +183,12 @@ func TestIOUringProvideRemoveAndReadSelect(t *testing.T) {
 			{
 				name: "zero-count",
 				sqe:  linux.IOUringSqe{Opcode: linux.IORING_OP_PROVIDE_BUFFERS, Fd: 0, AddrOrSpliceOff: uint64(dataBase), Len: 64, UserData: 1},
-				want: -int32(linuxerr.EINVAL.Errno()),
+				want: -int32(linuxerr.E2BIG.Errno()),
 			},
 			{
 				name: "bid-overflow",
 				sqe:  linux.IOUringSqe{Opcode: linux.IORING_OP_PROVIDE_BUFFERS, Fd: 2, AddrOrSpliceOff: uint64(dataBase), Len: 64, OffOrAddrOrCmdOp: 65535, UserData: 2},
-				want: -int32(linuxerr.E2BIG.Errno()),
+				want: -int32(linuxerr.EINVAL.Errno()),
 			},
 			{
 				name: "addr-overflow",
@@ -196,8 +196,13 @@ func TestIOUringProvideRemoveAndReadSelect(t *testing.T) {
 				want: -int32(linuxerr.EOVERFLOW.Errno()),
 			},
 			{
+				name: "kernel-addr-efault",
+				sqe:  linux.IOUringSqe{Opcode: linux.IORING_OP_PROVIDE_BUFFERS, Fd: 1, AddrOrSpliceOff: 0xffff800000000000, Len: 64, UserData: 4},
+				want: -int32(linuxerr.EFAULT.Errno()),
+			},
+			{
 				name: "unsupported-op-buffer-select",
-				sqe:  linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, Flags: linux.IOSQE_BUFFER_SELECT, UserData: 4},
+				sqe:  linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, Flags: linux.IOSQE_BUFFER_SELECT, UserData: 5},
 				want: -int32(linuxerr.EOPNOTSUPP.Errno()),
 			},
 		}
@@ -337,9 +342,9 @@ func TestIOUringProvideRemoveAndReadSelect(t *testing.T) {
 			return fmt.Errorf("READ(empty group) cqe = %+v, err=%v, want -ENOBUFS", cqe, err)
 		}
 
-		// A drained legacy group still cannot become a ring group and returns EEXIST.
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); !linuxerr.Equals(linuxerr.EEXIST, err) {
-			return fmt.Errorf("REGISTER_PBUF_RING(drained legacy bgid) err = %v, want EEXIST", err)
+		// Linux allows registering a buffer ring over an emptied legacy group.
+		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+			return fmt.Errorf("REGISTER_PBUF_RING(drained legacy bgid) err = %v, want nil", err)
 		}
 
 		// Invalid guest buffer address returns -EFAULT and recycles the buffer.
@@ -947,6 +952,265 @@ func TestIOUringReadMultishotStopsOnCQFullAndCancelRace(t *testing.T) {
 					return err
 				}
 			}
+		}
+		return nil
+	})
+}
+
+// TestIOUringPbufLinuxFidelityAndForkedSharerSelect verifies MN-5 buffer
+// semantics (PROVIDE_BUFFERS on ring group -> EINVAL, REGISTER_PBUF_RING over
+// emptied legacy group succeeds, UNREGISTER_PBUF_RING ignores RingAddr and
+// RingEntries, READ_MULTISHOT accepts nonzero off and classic provided buffers)
+// and buffer-ring selection from a second process sharing the ring descriptor.
+func TestIOUringPbufLinuxFidelityAndForkedSharerSelect(t *testing.T) {
+	h := bootIOUringTestTask(t, "pbuf-fidelity-sharer")
+	sctx := h.k.SupervisorContext()
+
+	var (
+		ringFile *vfs.FileDescription
+		params   linux.IOUringParams
+		ringPage hostarch.Addr
+		peerData hostarch.Addr
+	)
+
+	// Spawn a forked-like peer with a separate MM and FDTable first so we know
+	// a valid mapped buffer address inside the peer's MM.
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+	peer.run(t, func(task *kernel.Task) error {
+		var err error
+		peerData, err = mmapTaskAnonPages(task, 1)
+		return err
+	})
+
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, p, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		params = p
+		ringFile = task.GetFile(ringFD)
+		if ringFile == nil {
+			return fmt.Errorf("GetFile(ringFD) nil")
+		}
+		var sqTail, cqHead uint32
+
+		pages, err := mmapTaskAnonPages(task, 3)
+		if err != nil {
+			return err
+		}
+		ringPage = pages
+		dataPage := pages + hostarch.Addr(hostarch.PageSize)
+		legacyPage := pages + 2*hostarch.Addr(hostarch.PageSize)
+		regAddr := h.scratch + 512
+
+		// 1. Register guest buffer ring in bgid 1, then verify PROVIDE_BUFFERS
+		// onto that ring group fails with EINVAL (not EEXIST).
+		if err := putUserBufReg(task, regAddr, linux.IOUringBufReg{
+			RingAddr:    uint64(ringPage),
+			RingEntries: 4,
+			Bgid:        1,
+		}); err != nil {
+			return err
+		}
+		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+			return fmt.Errorf("REGISTER_PBUF_RING(bgid=1): %w", err)
+		}
+		cqe, err := submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_PROVIDE_BUFFERS,
+			Fd:              1,
+			AddrOrSpliceOff: uint64(dataPage),
+			Len:             32,
+			BufIndexOrGroup: 1,
+			UserData:        101,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("PROVIDE_BUFFERS on ring group = (%+v, %v), want -EINVAL", cqe, err)
+		}
+
+		// 2. UNREGISTER_PBUF_RING succeeds even when RingAddr and RingEntries
+		// are left populated from registration (Linux validates only resv and flags).
+		if _, err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_PBUF_RING, regAddr, 1); err != nil {
+			return fmt.Errorf("UNREGISTER_PBUF_RING(nonzero addr/entries): %w", err)
+		}
+
+		// 3. Provide 1 legacy buffer in bgid 2, remove it so the legacy group is
+		// empty, then REGISTER_PBUF_RING over bgid 2 succeeds.
+		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_PROVIDE_BUFFERS,
+			Fd:              1,
+			AddrOrSpliceOff: uint64(dataPage),
+			Len:             32,
+			BufIndexOrGroup: 2,
+			UserData:        102,
+		})
+		if err != nil || cqe.Res != 0 {
+			return fmt.Errorf("PROVIDE_BUFFERS(bgid=2) = (%+v, %v), want 0", cqe, err)
+		}
+		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_REMOVE_BUFFERS,
+			Fd:              1,
+			BufIndexOrGroup: 2,
+			UserData:        103,
+		})
+		if err != nil || cqe.Res != 1 {
+			return fmt.Errorf("REMOVE_BUFFERS(bgid=2) = (%+v, %v), want 1", cqe, err)
+		}
+		if err := putUserBufReg(task, regAddr, linux.IOUringBufReg{
+			RingAddr:    uint64(ringPage),
+			RingEntries: 4,
+			Bgid:        2,
+		}); err != nil {
+			return err
+		}
+		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+			return fmt.Errorf("REGISTER_PBUF_RING over emptied legacy bgid=2: %w", err)
+		}
+
+		// 4. READ_MULTISHOT accepts nonzero sqe.off and classic provided buffers.
+		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_PROVIDE_BUFFERS,
+			Fd:               3,
+			AddrOrSpliceOff:  uint64(legacyPage),
+			Len:              8,
+			BufIndexOrGroup:  3,
+			OffOrAddrOrCmdOp: 20,
+			UserData:         104,
+		})
+		if err != nil || cqe.Res != 0 {
+			return fmt.Errorf("PROVIDE_BUFFERS(bgid=3) = (%+v, %v), want 0", cqe, err)
+		}
+		rfd, wfd, rFile, wFile, err := makePipeFDs(task, h.scratch+640)
+		if err != nil {
+			return err
+		}
+		defer rFile.DecRef(task)
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("hello-mshot")), vfs.WriteOptions{}); err != nil {
+			wFile.DecRef(task)
+			return err
+		}
+		wFile.DecRef(task)
+		if f := task.FDTable().Remove(task, wfd); f != nil {
+			f.DecRef(task)
+		}
+		if err := putUserSQE(task, sqesAddr, sqTail&(params.SqEntries-1), linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_READ_MULTISHOT,
+			Flags:            linux.IOSQE_BUFFER_SELECT,
+			Fd:               rfd,
+			OffOrAddrOrCmdOp: 42, // nonzero off accepted by Linux io_read_mshot_prep
+			BufIndexOrGroup:  3,
+			UserData:         105,
+		}); err != nil {
+			return err
+		}
+		sqTail++
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
+			return err
+		}
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 3}, {Value: linux.IORING_ENTER_GETEVENTS},
+		}); err != nil {
+			return fmt.Errorf("enter(READ_MULTISHOT classic): %w", err)
+		}
+		var gotBytes []byte
+		for range 3 {
+			c, err := readTaskCQE(task, ringsAddr, params, cqHead)
+			if err != nil {
+				return err
+			}
+			cqHead++
+			if c.Res > 0 {
+				if c.Flags&linux.IORING_CQE_F_BUFFER == 0 {
+					return fmt.Errorf("classic READ_MULTISHOT CQE missing F_BUFFER: %+v", c)
+				}
+				bid := c.Flags >> linux.IORING_CQE_BUFFER_SHIFT
+				chunk := make([]byte, c.Res)
+				if _, err := task.CopyInBytes(legacyPage+hostarch.Addr(uint64(bid-20)*8), chunk); err != nil {
+					return err
+				}
+				gotBytes = append(gotBytes, chunk...)
+			} else if c.Res != 0 {
+				return fmt.Errorf("classic READ_MULTISHOT final CQE = %+v, want 0 (EOF)", c)
+			}
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cqHead); err != nil {
+			return err
+		}
+		if string(gotBytes) != "hello-mshot" {
+			return fmt.Errorf("classic READ_MULTISHOT payload = %q, want %q", string(gotBytes), "hello-mshot")
+		}
+
+		// 5. Publish one buffer entry in bgid=2 (registered in creator's ringPage)
+		// pointing to peerData (mapped in peer's MM) with bid=77 for the sharer test.
+		if err := putUserBufRingEntry(task, ringPage, 0, linux.IOUringBuf{
+			Addr: uint64(peerData),
+			Len:  64,
+			Bid:  77,
+		}); err != nil {
+			return err
+		}
+		if err := putUserBufRingTail(task, ringPage, 1); err != nil {
+			return err
+		}
+		return nil
+	})
+	defer func() {
+		if ringFile != nil {
+			ringFile.DecRef(sctx)
+		}
+	}()
+
+	// Forked sharer (different MM and FDTable) submits READ|BUFFER_SELECT on
+	// bgid=2; selectBuffer reads the ring entry from creator's MM (ringPage)
+	// and writes pipe data into peer's MM (peerData).
+	peer.run(t, func(task *kernel.Task) error {
+		peerRingFD, err := task.NewFDFrom(0, ringFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		peerRingsAddr, peerSQEsAddr, err := mapExistingRingForTask(task, peerRingFD, &params)
+		if err != nil {
+			return err
+		}
+		rfd, _, rFile, wFile, err := makePipeFDs(task, peer.scratch+512)
+		if err != nil {
+			return err
+		}
+		defer rFile.DecRef(task)
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("shared-ring")), vfs.WriteOptions{}); err != nil {
+			wFile.DecRef(task)
+			return err
+		}
+		wFile.DecRef(task)
+
+		sqTail, err := readTaskU32(task, peerRingsAddr+hostarch.Addr(params.SqOff.Tail))
+		if err != nil {
+			return err
+		}
+		cqHead, err := readTaskU32(task, peerRingsAddr+hostarch.Addr(params.CqOff.Head))
+		if err != nil {
+			return err
+		}
+		cqe, err := submitAndWaitOne(task, peerRingFD, params, peerRingsAddr, peerSQEsAddr, &sqTail, &cqHead, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Flags:           linux.IOSQE_BUFFER_SELECT,
+			Fd:              rfd,
+			Len:             64,
+			BufIndexOrGroup: 2,
+			UserData:        201,
+		})
+		if err != nil {
+			return fmt.Errorf("peer READ|BUFFER_SELECT: %w", err)
+		}
+		wantFlags := linux.IORING_CQE_F_BUFFER | (uint32(77) << linux.IORING_CQE_BUFFER_SHIFT)
+		if cqe.Res != 11 || cqe.Flags != wantFlags {
+			return fmt.Errorf("peer READ|BUFFER_SELECT cqe = %+v, want Res=11 Flags=%#x", cqe, wantFlags)
+		}
+		got := make([]byte, 11)
+		if _, err := task.CopyInBytes(peerData, got); err != nil {
+			return err
+		}
+		if string(got) != "shared-ring" {
+			return fmt.Errorf("peer buffer data = %q, want %q", string(got), "shared-ring")
 		}
 		return nil
 	})

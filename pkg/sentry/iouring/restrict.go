@@ -57,7 +57,9 @@ func parseRestrictions(entries []linux.IOUringRestriction) (ringRestrictions, er
 		registered: true,
 	}
 	for _, entry := range entries {
-		if entry.Resv != 0 || entry.Resv2[0] != 0 || entry.Resv2[1] != 0 || entry.Resv2[2] != 0 {
+		// Linux io_uring/register.c:io_parse_restrictions validates only resv2
+		// and assigns SQE flag masks (last entry wins).
+		if entry.Resv2[0] != 0 || entry.Resv2[1] != 0 || entry.Resv2[2] != 0 {
 			return ringRestrictions{}, linuxerr.EINVAL
 		}
 		switch entry.Opcode {
@@ -72,9 +74,9 @@ func parseRestrictions(entries []linux.IOUringRestriction) (ringRestrictions, er
 			}
 			out.sqeOpMask |= uint64(1) << entry.OpOrFlags
 		case linux.IORING_RESTRICTION_SQE_FLAGS_ALLOWED:
-			out.sqeFlagsAllowed |= entry.OpOrFlags
+			out.sqeFlagsAllowed = entry.OpOrFlags
 		case linux.IORING_RESTRICTION_SQE_FLAGS_REQUIRED:
-			out.sqeFlagsRequired |= entry.OpOrFlags
+			out.sqeFlagsRequired = entry.OpOrFlags
 		default:
 			return ringRestrictions{}, linuxerr.EINVAL
 		}

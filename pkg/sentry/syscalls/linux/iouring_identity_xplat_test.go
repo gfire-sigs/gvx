@@ -928,9 +928,19 @@ func TestIOUringRegisteredRingFDsIsolationAndLifecycle(t *testing.T) {
 			return fmt.Errorf("IORING_FEAT_REG_REG_RING missing from %#x", params.Features)
 		}
 
-		// Auto-allocate slot 0.
+		// UNREGISTER_RING_FDS before any task context exists succeeds with 0.
 		upAddr := h1.scratch + 512
 		var buf [16]byte
+		if _, err := task.CopyOutBytes(upAddr, buf[:]); err != nil {
+			return err
+		}
+		if n, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_UNREGISTER_RING_FDS}, {Value: uintptr(upAddr)}, {Value: 1},
+		}); err != nil || n != 0 {
+			return fmt.Errorf("UNREGISTER_RING_FDS(missing tctx) = (%d, %v), want (0, nil)", n, err)
+		}
+
+		// Auto-allocate slot 0.
 		hostarch.ByteOrder.PutUint32(buf[0:4], ^uint32(0))
 		hostarch.ByteOrder.PutUint64(buf[8:16], uint64(ringFD))
 		if _, err := task.CopyOutBytes(upAddr, buf[:]); err != nil {
@@ -977,11 +987,11 @@ func TestIOUringRegisteredRingFDsIsolationAndLifecycle(t *testing.T) {
 		}
 		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_RING_FDS}, {Value: uintptr(upAddr)}, {Value: 1},
-		}); !linuxerr.Equals(linuxerr.EMFILE, err) {
-			return fmt.Errorf("auto-alloc at full table = %v, want EMFILE", err)
+		}); !linuxerr.Equals(linuxerr.EBUSY, err) {
+			return fmt.Errorf("auto-alloc at full table = %v, want EBUSY", err)
 		}
 
-		// Non-ring fd (pipe) returns EBADF; out-of-range offset returns EINVAL.
+		// Non-ring fd (pipe) returns EOPNOTSUPP; out-of-range offset returns EINVAL.
 		pipeAddr := h1.scratch + 600
 		if err := pipe2(task, pipeAddr, 0); err != nil {
 			return err
@@ -998,11 +1008,12 @@ func TestIOUringRegisteredRingFDsIsolationAndLifecycle(t *testing.T) {
 		}
 		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_RING_FDS}, {Value: uintptr(upAddr)}, {Value: 1},
-		}); !linuxerr.Equals(linuxerr.EBADF, err) {
-			return fmt.Errorf("register pipe fd = %v, want EBADF", err)
+		}); !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+			return fmt.Errorf("register pipe fd = %v, want EOPNOTSUPP", err)
 		}
 
-		// Unregister slot 1, then close the original ringFD.
+		// Unregister slot 1, then verify unregistering an already-empty slot
+		// also succeeds (matching Linux io_ringfd_unregister).
 		hostarch.ByteOrder.PutUint32(buf[0:4], 1)
 		hostarch.ByteOrder.PutUint64(buf[8:16], 0)
 		if _, err := task.CopyOutBytes(upAddr, buf[:]); err != nil {
@@ -1012,6 +1023,11 @@ func TestIOUringRegisteredRingFDsIsolationAndLifecycle(t *testing.T) {
 			{Value: uintptr(ringFD)}, {Value: linux.IORING_UNREGISTER_RING_FDS}, {Value: uintptr(upAddr)}, {Value: 1},
 		}); err != nil || n != 1 {
 			return fmt.Errorf("UNREGISTER_RING_FDS(1) = (%d, %v)", n, err)
+		}
+		if n, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_UNREGISTER_RING_FDS}, {Value: uintptr(upAddr)}, {Value: 1},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("UNREGISTER_RING_FDS(empty slot 1) = (%d, %v), want (1, nil)", n, err)
 		}
 		if removed := task.FDTable().Remove(task, ringFD); removed != nil {
 			removed.DecRef(task)
@@ -1174,8 +1190,32 @@ func TestIOUringIOWQAffAndMaxWorkersSyscall(t *testing.T) {
 		if _, err := task.CopyInBytes(mwAddr, mwBuf[:]); err != nil {
 			return err
 		}
+		if b, u := hostarch.ByteOrder.Uint32(mwBuf[0:4]), hostarch.ByteOrder.Uint32(mwBuf[4:8]); b != 4 || u != 4 {
+			return fmt.Errorf("previous max workers on set = [%d %d], want [4 4]", b, u)
+		}
+
+		// Subsequent [0, 0] query returns the updated clamped limits [1, 4].
+		mwBuf = [8]byte{}
+		if _, err := task.CopyOutBytes(mwAddr, mwBuf[:]); err != nil {
+			return err
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_IOWQ_MAX_WORKERS}, {Value: uintptr(mwAddr)}, {Value: 2},
+		}); err != nil {
+			return fmt.Errorf("REGISTER_IOWQ_MAX_WORKERS(query after set): %w", err)
+		}
+		if _, err := task.CopyInBytes(mwAddr, mwBuf[:]); err != nil {
+			return err
+		}
 		if b, u := hostarch.ByteOrder.Uint32(mwBuf[0:4]), hostarch.ByteOrder.Uint32(mwBuf[4:8]); b != 1 || u != 4 {
 			return fmt.Errorf("updated max workers = [%d %d], want [1 4]", b, u)
+		}
+
+		// NULL arg returns EINVAL (matching Linux io_register_iowq_max_workers).
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_IOWQ_MAX_WORKERS}, {Value: 0}, {Value: 2},
+		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("REGISTER_IOWQ_MAX_WORKERS(NULL) = %v, want EINVAL", err)
 		}
 
 		// Value > INT_MAX fails EINVAL.

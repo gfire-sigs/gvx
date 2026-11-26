@@ -68,6 +68,9 @@ func (r *Ring) registerPersonality(t *kernel.Task, arg hostarch.Addr, nrArgs uin
 	if len(r.personalities.entries) >= limit {
 		return 0, linuxerr.EBUSY
 	}
+	if err := r.registry.tryReservePersonality(); err != nil {
+		return 0, err
+	}
 	if r.personalities.entries == nil {
 		r.personalities.entries = make(map[uint16]*auth.Credentials)
 	}
@@ -93,6 +96,7 @@ func (r *Ring) registerPersonality(t *kernel.Task, arg hostarch.Addr, nrArgs uin
 		}
 		id = uint16(next)
 		if id == start {
+			r.registry.releasePersonality()
 			return 0, linuxerr.EBUSY
 		}
 	}
@@ -109,15 +113,17 @@ func (r *Ring) unregisterPersonality(_ *kernel.Task, arg hostarch.Addr, nrArgs u
 	id := uint16(nrArgs)
 
 	r.tableMu.Lock()
-	defer r.tableMu.Unlock()
-
 	if _, ok := r.personalities.entries[id]; !ok {
+		r.tableMu.Unlock()
 		return 0, linuxerr.EINVAL
 	}
 	delete(r.personalities.entries, id)
 	if len(r.personalities.entries) == 0 {
 		r.personalities.entries = nil
 	}
+	r.tableMu.Unlock()
+
+	r.registry.releasePersonality()
 	return 0, nil
 }
 
@@ -156,7 +162,9 @@ func (r *Ring) resolveRequestCreds(ctx context.Context, t *kernel.Task, persID u
 // +checklocksexclude:r.tableMu
 func (r *Ring) clearPersonalities() {
 	r.tableMu.Lock()
+	n := len(r.personalities.entries)
 	r.personalities.entries = nil
 	r.personalities.nextID = 0
 	r.tableMu.Unlock()
+	r.registry.releasePersonalitiesN(n)
 }

@@ -36,6 +36,7 @@ type Limits struct {
 	MaxWorkers               int
 	MaxSQPollRings           int
 	MaxFixedFiles            int
+	MaxPersonalities         int
 	MaxPersonalitiesPerRing  int
 	MaxRegisteredRingFDs     int
 	MaxPbufGroups            int
@@ -53,6 +54,7 @@ func DefaultLimits() Limits {
 		MaxWorkers:               64,
 		MaxSQPollRings:           4,
 		MaxFixedFiles:            65536,
+		MaxPersonalities:         65536,
 		MaxPersonalitiesPerRing:  math.MaxUint16,
 		MaxRegisteredRingFDs:     defaultMaxRegisteredRingFDs,
 		MaxPbufGroups:            4096,
@@ -65,7 +67,7 @@ func DefaultLimits() Limits {
 
 func normalizeLimits(l Limits) (Limits, error) {
 	if l.MaxRings < 0 || l.MaxInflight < 0 || l.MaxWorkers < 0 || l.MaxSQPollRings < 0 ||
-		l.MaxFixedFiles < 0 || l.MaxPersonalitiesPerRing < 0 || l.MaxRegisteredRingFDs < 0 ||
+		l.MaxFixedFiles < 0 || l.MaxPersonalities < 0 || l.MaxPersonalitiesPerRing < 0 || l.MaxRegisteredRingFDs < 0 ||
 		l.MaxPbufGroups < 0 || l.MaxPbufLegacyBuffers < 0 ||
 		l.MaxPbufRingEntries < 0 || l.SQPollIdleMax < 0 {
 		return Limits{}, linuxerr.EINVAL
@@ -85,6 +87,9 @@ func normalizeLimits(l Limits) (Limits, error) {
 	}
 	if l.MaxFixedFiles == 0 {
 		l.MaxFixedFiles = def.MaxFixedFiles
+	}
+	if l.MaxPersonalities == 0 {
+		l.MaxPersonalities = def.MaxPersonalities
 	}
 	if l.MaxPersonalitiesPerRing == 0 {
 		l.MaxPersonalitiesPerRing = def.MaxPersonalitiesPerRing
@@ -134,6 +139,9 @@ type Registry struct {
 
 	// +checklocks:mu
 	fixedFiles int
+
+	// +checklocks:mu
+	personalities int
 
 	// +checklocks:mu
 	pbufGroups int
@@ -407,7 +415,22 @@ func (reg *Registry) tryReserveInflight() error {
 	return nil
 }
 
-// releaseInflight releases n reserved slots back to the sandbox budget.
+// hasInflightRoom reports whether the sandbox has at least one free inflight
+// reservation slot.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) hasInflightRoom() bool {
+	if reg == nil {
+		return true
+	}
+	reg.mu.Lock()
+	has := reg.inflight < reg.limits.MaxInflight
+	reg.mu.Unlock()
+	return has
+}
+
+// releaseInflight releases n reserved slots back to the sandbox budget and
+// wakes any SQPOLL poller parked after an EBUSY backlog (MN-2).
 //
 // +checklocksexclude:reg.mu
 func (reg *Registry) releaseInflight(n int) {
@@ -419,7 +442,18 @@ func (reg *Registry) releaseInflight(n int) {
 	if reg.inflight < 0 {
 		reg.inflight = 0
 	}
+	var toWake []*sqPoll
+	if reg.inflight < reg.limits.MaxInflight && reg.sqPollActive.Load() > 0 {
+		for r := range reg.ringSet {
+			if r.sqPoll != nil && r.sqPoll.backlogParked.Load() != 0 {
+				toWake = append(toWake, r.sqPoll)
+			}
+		}
+	}
 	reg.mu.Unlock()
+	for _, sp := range toWake {
+		sp.wake()
+	}
 }
 
 // ringCount returns the active ring count for tests and diagnostics.
@@ -501,6 +535,58 @@ func (reg *Registry) fixedFileCount() int {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	return reg.fixedFiles
+}
+
+// tryReservePersonality reserves one personality slot against the sandbox-wide
+// MaxPersonalities cap (MN-3).
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) tryReservePersonality() error {
+	if reg == nil {
+		return nil
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if reg.personalities >= reg.limits.MaxPersonalities {
+		return linuxerr.ENOMEM
+	}
+	reg.personalities++
+	return nil
+}
+
+// releasePersonality returns one personality slot to the sandbox budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releasePersonality() {
+	reg.releasePersonalitiesN(1)
+}
+
+// releasePersonalitiesN returns n personality slots to the sandbox budget.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) releasePersonalitiesN(n int) {
+	if reg == nil || n <= 0 {
+		return
+	}
+	reg.mu.Lock()
+	reg.personalities -= n
+	if reg.personalities < 0 {
+		reg.personalities = 0
+	}
+	reg.mu.Unlock()
+}
+
+// personalityCount returns the total registered personalities across all rings
+// in this sandbox.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) personalityCount() int {
+	if reg == nil {
+		return 0
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.personalities
 }
 
 // +checklocksexclude:reg.mu

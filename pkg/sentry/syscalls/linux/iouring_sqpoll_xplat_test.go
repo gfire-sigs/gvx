@@ -300,13 +300,22 @@ func TestIOUringSQPollRDisabledAndAttachWQ(t *testing.T) {
 			f.DecRef(task)
 		}
 
-		// ATTACH_WQ to a bad fd returns EBADF.
+		// SQ_AFF without SQPOLL returns EINVAL.
+		_, _, _, _, err = setupSQPollRingForTask(task, h.scratch+256, 4, linux.IOUringParams{
+			Flags:       linux.IORING_SETUP_SQ_AFF,
+			SqThreadCPU: 0,
+		})
+		if !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("SQ_AFF without SQPOLL err = %v, want EINVAL", err)
+		}
+
+		// ATTACH_WQ to a bad fd returns ENXIO.
 		_, _, _, _, err = setupSQPollRingForTask(task, h.scratch+256, 4, linux.IOUringParams{
 			Flags: linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_ATTACH_WQ,
 			WqFd:  999,
 		})
-		if !linuxerr.Equals(linuxerr.EBADF, err) {
-			return fmt.Errorf("ATTACH_WQ bad fd err = %v, want EBADF", err)
+		if !linuxerr.Equals(linuxerr.ENXIO, err) {
+			return fmt.Errorf("ATTACH_WQ bad fd err = %v, want ENXIO", err)
 		}
 
 		// SQPOLL | R_DISABLED must stay stopped until REGISTER_ENABLE_RINGS.
@@ -807,6 +816,213 @@ func TestIOUringSQPollForeignFDTableCannotAdoptSplice(t *testing.T) {
 		// Confirm creator's output pipe received nothing.
 		if _, err := outRFile.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 			return fmt.Errorf("creator outR read err = %v, want ErrWouldBlock", err)
+		}
+		return nil
+	})
+}
+
+// TestIOUringSQPollEBUSYBacklogWakesOnReleaseInflight verifies MN-2: when an
+// SQPOLL poller hits MaxInflight (EBUSY) with unconsumed SQEs remaining and
+// parks, completing an in-flight request (releaseInflight) wakes the poller
+// automatically without requiring IORING_ENTER_SQ_WAKEUP.
+func TestIOUringSQPollEBUSYBacklogWakesOnReleaseInflight(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-ebusy-backlog")
+	if err := iouring.SetLimits(h.k, iouring.Limits{MaxInflight: 2}); err != nil {
+		t.Fatalf("SetLimits: %v", err)
+	}
+
+	var (
+		ringFD    int32
+		params    linux.IOUringParams
+		ringsAddr hostarch.Addr
+		sqesAddr  hostarch.Addr
+		wFile     *vfs.FileDescription
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, sqesAddr, err = setupSQPollRingForTask(task, h.scratch, 8, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 50,
+		})
+		if err != nil {
+			return err
+		}
+		rFD, _, rF, wF, err := makePipeFDs(task, h.scratch+512)
+		if err != nil {
+			return err
+		}
+		defer rF.DecRef(task)
+		wFile = wF
+
+		// Queue 2 armed POLL_ADD requests (filling MaxInflight=2) followed by
+		// 2 NOPs that stay unconsumed in the SQ ring because of EBUSY.
+		for i := range uint32(2) {
+			if err := putUserSQEWithOpFlags(task, sqesAddr, i, linux.IOUringSqe{
+				Opcode:   linux.IORING_OP_POLL_ADD,
+				Fd:       rFD,
+				UserData: uint64(10 + i),
+			}, linux.EPOLLIN); err != nil {
+				return err
+			}
+		}
+		for i := uint32(2); i < 4; i++ {
+			if err := putUserSQE(task, sqesAddr, i, linux.IOUringSqe{
+				Opcode:   linux.IORING_OP_NOP,
+				UserData: uint64(10 + i),
+			}); err != nil {
+				return err
+			}
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
+			return err
+		}
+
+		// Wait until the poller consumes the first 2 SQEs and parks with
+		// IORING_SQ_NEED_WAKEUP set while sq.head == 2 < sq.tail == 4.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			head, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Head))
+			if err != nil {
+				return err
+			}
+			flags, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Flags))
+			if err != nil {
+				return err
+			}
+			if head == 2 && flags&linux.IORING_SQ_NEED_WAKEUP != 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("poller did not park on EBUSY backlog (head=%d flags=%#x)", head, flags)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Trigger pipe readability so the 2 POLL_ADD requests complete and
+		// call releaseInflight. Do NOT call IORING_ENTER_SQ_WAKEUP: the poller
+		// must wake on its own and drain the 2 remaining NOPs.
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("x")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		// Drain task work once so the 2 POLL_ADD completions post CQEs and release inflight slots.
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 2}, {Value: linux.IORING_ENTER_GETEVENTS},
+		}); err != nil {
+			return fmt.Errorf("enter(GETEVENTS for polls): %w", err)
+		}
+		// Advance CQ head past the 2 poll CQEs and wait for the 2 NOPs to complete
+		// without calling SQ_WAKEUP.
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 2); err != nil {
+			return err
+		}
+		if err := waitUserCQTail(task, ringsAddr, params, 4, 2*time.Second); err != nil {
+			return fmt.Errorf("poller failed to wake after EBUSY backlog cleared: %w", err)
+		}
+		if f := task.FDTable().Remove(task, ringFD); f != nil {
+			f.DecRef(task)
+		}
+		return nil
+	})
+	if wFile != nil {
+		wFile.DecRef(h.k.SupervisorContext())
+	}
+}
+
+// TestIOUringSQPollWaitSQReturnsToSubmitOnSignal verifies MN-5: Linux
+// io_sqpoll_wait_sq is void, so an interrupted IORING_ENTER_SQ_WAIT returns
+// to_submit (with nil error) rather than ERESTARTSYS.
+func TestIOUringSQPollWaitSQReturnsToSubmitOnSignal(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-wait-sq-signal")
+	if err := iouring.SetLimits(h.k, iouring.Limits{MaxInflight: 2}); err != nil {
+		t.Fatalf("SetLimits: %v", err)
+	}
+	h.run(t, func(task *kernel.Task) error {
+		// Install a user handler for SIGURG so sending SIGURG interrupts Block.
+		act := linux.SigAction{Handler: 0x1000}
+		actAddr := h.scratch + 768
+		if _, err := act.CopyOut(task, actAddr); err != nil {
+			return err
+		}
+		if _, _, err := RtSigaction(task, 0, arch.SyscallArguments{
+			{Value: uintptr(linux.SIGURG)},
+			{Value: uintptr(actAddr)},
+			{Value: 0},
+			{Value: 8},
+		}); err != nil {
+			return fmt.Errorf("rt_sigaction(SIGURG): %w", err)
+		}
+
+		ringFD, params, ringsAddr, sqesAddr, err := setupSQPollRingForTask(task, h.scratch, 2, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 50,
+		})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if f := task.FDTable().Remove(task, ringFD); f != nil {
+				f.DecRef(task)
+			}
+		}()
+		rFD, _, rF, wF, err := makePipeFDs(task, h.scratch+512)
+		if err != nil {
+			return err
+		}
+		defer rF.DecRef(task)
+		defer wF.DecRef(task)
+
+		// Saturate MaxInflight=2 with 2 armed POLL_ADD requests, then fill both
+		// SQ slots with 2 unconsumed NOPs so sqHasSpace() == false.
+		for i := range uint32(2) {
+			if err := putUserSQEWithOpFlags(task, sqesAddr, i, linux.IOUringSqe{
+				Opcode:   linux.IORING_OP_POLL_ADD,
+				Fd:       rFD,
+				UserData: uint64(1 + i),
+			}, linux.EPOLLIN); err != nil {
+				return err
+			}
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			head, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Head))
+			if err != nil {
+				return err
+			}
+			if head == 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("poller did not consume initial 2 POLL_ADD SQEs")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		for i := range uint32(2) {
+			if err := putUserSQE(task, sqesAddr, i, linux.IOUringSqe{
+				Opcode:   linux.IORING_OP_NOP,
+				UserData: uint64(10 + i),
+			}); err != nil {
+				return err
+			}
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
+			return err
+		}
+
+		// Queue a pending SIGURG before calling io_uring_enter(to_submit=2, SQ_WAIT).
+		if err := task.SendSignal(kernel.SignalInfoNoInfo(linux.SIGURG, task, task)); err != nil {
+			return fmt.Errorf("SendSignal(SIGURG): %w", err)
+		}
+		n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)},
+			{Value: 2},
+			{Value: 0},
+			{Value: linux.IORING_ENTER_SQ_WAIT},
+		})
+		if err != nil || n != 2 {
+			return fmt.Errorf("enter(to_submit=2, SQ_WAIT) with pending SIGURG = (%d, %v), want (2, nil)", n, err)
 		}
 		return nil
 	})

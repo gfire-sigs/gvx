@@ -72,6 +72,7 @@ type PrepContext interface {
 	CopyInBytes(addr hostarch.Addr, dst []byte) (int, error)
 	CopyInString(addr hostarch.Addr, maxLen int) (string, error)
 	CopyInIovecs(addr hostarch.Addr, n int) ([]hostarch.AddrRange, error)
+	AccessOK(addr hostarch.Addr, size uint64) bool
 	Credentials() *auth.Credentials
 }
 

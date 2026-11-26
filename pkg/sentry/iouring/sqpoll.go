@@ -119,7 +119,8 @@ type sqPoll struct {
 	stopCh chan struct{}
 	done   chan struct{}
 
-	dead atomicbitops.Uint32
+	dead          atomicbitops.Uint32
+	backlogParked atomicbitops.Uint32
 
 	busyWG sync.WaitGroup
 
@@ -202,6 +203,17 @@ func (p sqPollPrepContext) CopyInIovecs(addr hostarch.Addr, n int) ([]hostarch.A
 	return copyIovecsFromMM(p.Context, p.mm, addr, n)
 }
 
+func (p sqPollPrepContext) AccessOK(addr hostarch.Addr, size uint64) bool {
+	if size == 0 {
+		return true
+	}
+	if size > (1<<63)-1 || p.mm == nil {
+		return false
+	}
+	_, ok := p.mm.CheckIORange(addr, int64(size))
+	return ok
+}
+
 func (p sqPollPrepContext) Credentials() *auth.Credentials {
 	if p.creds != nil {
 		return p.creds
@@ -276,6 +288,9 @@ func computeSQPollIdle(idleMS uint32, idleMax time.Duration) time.Duration {
 // acquires a per-sandbox MaxSQPollRings slot when SQPOLL is requested.
 func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry, params *linux.IOUringParams) (*sqPoll, error) {
 	isSQPoll := params.Flags&linux.IORING_SETUP_SQPOLL != 0
+	if !isSQPoll && params.Flags&linux.IORING_SETUP_SQ_AFF != 0 {
+		return nil, linuxerr.EINVAL
+	}
 	if isSQPoll {
 		// Linux v6.12 forbids combining SQPOLL with COOP_TASKRUN, TASKRUN_FLAG,
 		// or DEFER_TASKRUN. SINGLE_ISSUER is permitted.
@@ -296,11 +311,11 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 	if params.Flags&linux.IORING_SETUP_ATTACH_WQ != 0 {
 		t := kernel.TaskFromContext(ctx)
 		if t == nil {
-			return nil, linuxerr.EBADF
+			return nil, linuxerr.ENXIO
 		}
 		attachFile := t.GetFile(int32(params.WqFd))
 		if attachFile == nil {
-			return nil, linuxerr.EBADF
+			return nil, linuxerr.ENXIO
 		}
 		attachRing, ok := FromFile(attachFile)
 		attachFile.DecRef(ctx)
@@ -1035,12 +1050,18 @@ func (sp *sqPoll) run() {
 		if progressed && !backlogFull {
 			// Invalid SQ array slots were dropped without submitting a request.
 			// Bound consecutive drop-only iterations so a hostile guest cannot
-			// pin a host CPU by continuously advancing sq.tail with bad indices.
+			// pin a host CPU by continuously advancing sq.tail with bad indices,
+			// even after idleDur has elapsed (MN-6).
 			dropStreak++
 			if dropStreak < int(r.sqEntries) {
 				runtime.Gosched()
 				continue
 			}
+			if sp.sleepInterval(&timer, sqPollInterval) {
+				return
+			}
+			dropStreak = 0
+			continue
 		}
 
 		// After the last SQE, yield with runtime.Gosched for up to 50 us
@@ -1056,14 +1077,18 @@ func (sp *sqPoll) run() {
 		}
 
 		// Phase 2 (Polling): poll sq.tail every 1 ms until sq_thread_idle
-		// elapses.
-		pollFound, stopped := sp.pollUntilIdle(&timer, idleStart)
-		if stopped {
-			return
-		}
-		if pollFound {
-			dropStreak = 0
-			continue
+		// elapses. Skip timed polling when backlogFull so Phase 3 parks
+		// immediately on backlogParked and wakes as soon as releaseInflight
+		// frees an in-flight slot (MN-2).
+		if !backlogFull {
+			pollFound, stopped := sp.pollUntilIdle(&timer, idleStart)
+			if stopped {
+				return
+			}
+			if pollFound {
+				dropStreak = 0
+				continue
+			}
 		}
 
 		// Phase 3 (Idle): store IORING_SQ_NEED_WAKEUP, re-test sq.tail once to
@@ -1078,7 +1103,8 @@ func (sp *sqPoll) run() {
 		}
 		drainSignal(sp.wakeCh)
 		// Store-flag-then-retest order (Dekker barrier against guest's
-		// store-tail-then-read-flag).
+		// store-tail-then-read-flag and Registry.releaseInflight's
+		// decrement-then-check-backlogParked).
 		r.mem.orSQFlags(linux.IORING_SQ_NEED_WAKEUP)
 		hasWork := r.hasPendingSQ()
 		if hasWork && !backlogFull {
@@ -1087,12 +1113,24 @@ func (sp *sqPoll) run() {
 			dropStreak = 0
 			continue
 		}
+		if backlogFull {
+			sp.backlogParked.Store(1)
+			if r.registry.hasInflightRoom() {
+				sp.backlogParked.Store(0)
+				r.mem.andNotSQFlags(linux.IORING_SQ_NEED_WAKEUP)
+				sp.leaveBusy()
+				dropStreak = 0
+				continue
+			}
+		}
 		sp.leaveBusy()
 
 		select {
 		case <-sp.stopCh:
+			sp.backlogParked.Store(0)
 			return
 		case <-sp.wakeCh:
+			sp.backlogParked.Store(0)
 			if !sp.enterBusy() {
 				return
 			}
@@ -1101,6 +1139,26 @@ func (sp *sqPoll) run() {
 			idleStart = time.Now()
 			dropStreak = 0
 		}
+	}
+}
+
+func (sp *sqPoll) sleepInterval(timerPtr **time.Timer, d time.Duration) (stopped bool) {
+	if *timerPtr == nil {
+		*timerPtr = time.NewTimer(d)
+	} else {
+		if !(*timerPtr).Stop() {
+			select {
+			case <-(*timerPtr).C:
+			default:
+			}
+		}
+		(*timerPtr).Reset(d)
+	}
+	select {
+	case <-sp.stopCh:
+		return true
+	case <-(*timerPtr).C:
+		return false
 	}
 }
 
@@ -1325,7 +1383,9 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 		}
 		if err := t.Block(ch); err != nil {
 			if err == linuxerr.ErrInterrupted {
-				return linuxerr.ERESTARTSYS
+				// Linux io_sqpoll_wait_sq is void: breaking on a pending signal
+				// returns to_submit from io_uring_enter rather than ERESTARTSYS.
+				return nil
 			}
 			return err
 		}

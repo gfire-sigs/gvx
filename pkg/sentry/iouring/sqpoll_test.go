@@ -208,6 +208,11 @@ func TestSQPollSetupCombinations(t *testing.T) {
 			want:   linuxerr.EINVAL,
 		},
 		{
+			name:   "SQ_AFF without SQPOLL",
+			params: linux.IOUringParams{Flags: linux.IORING_SETUP_SQ_AFF, SqThreadCPU: 0},
+			want:   linuxerr.EINVAL,
+		},
+		{
 			name:   "SQ_AFF out of range CPU",
 			params: linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_SQ_AFF, SqThreadCPU: 99},
 			want:   linuxerr.EINVAL,
@@ -215,7 +220,7 @@ func TestSQPollSetupCombinations(t *testing.T) {
 		{
 			name:   "ATTACH_WQ without task",
 			params: linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_ATTACH_WQ, WqFd: 3},
-			want:   linuxerr.EBADF,
+			want:   linuxerr.ENXIO,
 		},
 	}
 

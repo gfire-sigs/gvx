@@ -449,7 +449,7 @@ func (r *Ring) ProvideBuffers(bgid uint16, addr uint64, length uint32, nbufs uin
 	g, exists := r.pbufs.groups[bgid]
 	if exists && g.isRing {
 		r.tableMu.Unlock()
-		return linuxerr.EEXIST
+		return linuxerr.EINVAL
 	}
 	if !exists {
 		if err := r.registry.tryReservePbufGroup(); err != nil {
@@ -620,14 +620,18 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 	if r.pbufs.groups == nil {
 		r.pbufs.groups = make(map[uint16]*pbufGroup)
 	}
-	if _, exists := r.pbufs.groups[reg.Bgid]; exists {
-		r.tableMu.Unlock()
-		if isMmap {
-			mappable.releaseOwner()
+	replacedEmptyLegacy := false
+	if existing, exists := r.pbufs.groups[reg.Bgid]; exists {
+		if existing.isRing || existing.legacyLen() > 0 {
+			r.tableMu.Unlock()
+			if isMmap {
+				mappable.releaseOwner()
+			}
+			r.registry.releasePbufRingEntries(int(reg.RingEntries))
+			r.registry.releasePbufGroup()
+			return 0, linuxerr.EEXIST
 		}
-		r.registry.releasePbufRingEntries(int(reg.RingEntries))
-		r.registry.releasePbufGroup()
-		return 0, linuxerr.EEXIST
+		replacedEmptyLegacy = true
 	}
 	r.pbufs.nextGen++
 	r.pbufs.groups[reg.Bgid] = &pbufGroup{
@@ -641,6 +645,9 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 		mappable: mappable,
 	}
 	r.tableMu.Unlock()
+	if replacedEmptyLegacy {
+		r.registry.releasePbufGroup()
+	}
 	return 0, nil
 }
 
@@ -658,8 +665,7 @@ func (r *Ring) unregisterPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint
 	}
 	reg.UnmarshalBytes(raw[:])
 
-	if reg.Resv[0] != 0 || reg.Resv[1] != 0 || reg.Resv[2] != 0 ||
-		reg.Flags != 0 || reg.RingAddr != 0 || reg.RingEntries != 0 {
+	if reg.Resv[0] != 0 || reg.Resv[1] != 0 || reg.Resv[2] != 0 || reg.Flags != 0 {
 		return 0, linuxerr.EINVAL
 	}
 

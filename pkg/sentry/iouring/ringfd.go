@@ -237,7 +237,7 @@ func (r *Ring) registerRingFDs(t *kernel.Task, arg hostarch.Addr, nrArgs uint32)
 		}
 		if _, isRing := FromFile(file); !isRing {
 			file.DecRef(t)
-			loopErr = linuxerr.EBADF
+			loopErr = linuxerr.EOPNOTSUPP
 			break
 		}
 
@@ -295,7 +295,7 @@ func (tc *taskCtx) installRingFD(file *vfs.FileDescription, reqOffset uint32, au
 			}
 		}
 		if slot < 0 {
-			return 0, linuxerr.EMFILE
+			return 0, linuxerr.EBUSY
 		}
 	} else {
 		slot = int(reqOffset)
@@ -344,9 +344,10 @@ func (r *Ring) unregisterRingFDs(t *kernel.Task, arg hostarch.Addr, nrArgs uint3
 	}
 
 	tc := r.registry.lookupTaskCtx(t)
-	if tc != nil {
-		tc.clearRingFDsIfExeced(t)
+	if tc == nil {
+		return 0, nil
 	}
+	tc.clearRingFDsIfExeced(t)
 
 	var (
 		done    int
@@ -368,23 +369,14 @@ func (r *Ring) unregisterRingFDs(t *kernel.Task, arg hostarch.Addr, nrArgs uint3
 			loopErr = linuxerr.EINVAL
 			break
 		}
-		if tc == nil {
-			loopErr = linuxerr.EINVAL
-			break
-		}
 
-		old := tc.removeRingFD(up.offset)
-		if old == nil {
-			loopErr = linuxerr.EINVAL
-			break
+		if old := tc.removeRingFD(up.offset); old != nil {
+			old.DecRef(t)
 		}
-		old.DecRef(t)
 		done++
 	}
 
-	if tc != nil {
-		r.registry.pruneTaskCtxIfEmpty(tc)
-	}
+	r.registry.pruneTaskCtxIfEmpty(tc)
 	if done > 0 {
 		return done, nil
 	}

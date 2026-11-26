@@ -460,15 +460,15 @@ func testSQPollTaskBoundOp() error {
 }
 
 func testSQPollAttachWQ() error {
-	// Invalid fd returns EBADF.
+	// Invalid fd returns ENXIO.
 	var pBad ioUringParams
 	pBad.Flags = ioRingSetupSQPoll | ioRingSetupAttachWQ
 	pBad.WQFd = 9999
-	if fd, errno := rawSetup(4, &pBad); errno != unix.EBADF {
+	if fd, errno := rawSetup(4, &pBad); errno != unix.ENXIO {
 		if fd >= 0 {
 			unix.Close(fd)
 		}
-		return fmt.Errorf("ATTACH_WQ bad fd errno = %v, want EBADF", errno)
+		return fmt.Errorf("ATTACH_WQ bad fd errno = %v, want ENXIO", errno)
 	}
 
 	// Non-ring fd returns EINVAL.

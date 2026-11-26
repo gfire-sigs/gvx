@@ -393,7 +393,7 @@ A Linux SQPOLL thread is a kernel thread that shares the creator's files, memory
 | Wake | `IORING_ENTER_SQ_WAKEUP` sends a non-blocking signal; the goroutine clears `NEED_WAKEUP`. |
 | `IORING_ENTER_SQ_WAIT` | The caller blocks until the SQ has a free slot. |
 
-`IORING_SETUP_SQ_AFF` validates `sq_thread_cpu` against the online CPU count and does not place the goroutine. `IORING_SETUP_ATTACH_WQ` validates that `wq_fd` names a ring of the same sandbox (`EBADF` or `EINVAL` otherwise) and shares worker accounting. A sandbox holds at most `Limits.MaxSQPollRings` SQPOLL rings; the next request returns `EPERM`. SQPOLL and worker goroutines consume host CPU outside the `cpu.max` enforcement of guest tasks, which the limits bound.
+`IORING_SETUP_SQ_AFF` requires `IORING_SETUP_SQPOLL` (`EINVAL` otherwise), validates `sq_thread_cpu` against the online CPU count, and does not place the goroutine. `IORING_SETUP_ATTACH_WQ` validates that `wq_fd` names a ring of the same sandbox (`ENXIO` for an invalid descriptor or `EINVAL` for a non-ring descriptor) and shares worker accounting. A sandbox holds at most `Limits.MaxSQPollRings` SQPOLL rings; the next request returns `EPERM`. SQPOLL and worker goroutines consume host CPU outside the `cpu.max` enforcement of guest tasks, which the limits bound.
 
 ---
 
@@ -540,6 +540,7 @@ Revisit the default after the liburing gate (M14) passes on all five targets for
 | `MaxInflight` | 65,536 | Sandbox | Bounds active requests and queued overflow CQEs; submission stops, returning `EBUSY` when nothing was submitted. |
 | `MaxWorkers` | 64 | Sandbox | Requests wait in the FIFO worker queue. |
 | `MaxFixedFiles` | 65,536 | Sandbox | Registration returns `ENFILE`; per-ring `RLIMIT_NOFILE` and 1,048,576 caps return `EMFILE`. |
+| `MaxPersonalities` | 65,536 | Sandbox | Registration returns `ENOMEM`; per-ring `MaxPersonalitiesPerRing` (65,535) returns `EBUSY`. |
 | `MaxPbufGroups` | 4,096 | Sandbox | `PROVIDE_BUFFERS` and `REGISTER_PBUF_RING` return `ENOMEM`. |
 | `MaxPbufLegacyBuffers` | 65,536 | Sandbox | `PROVIDE_BUFFERS` returns `ENOMEM`. |
 | `MaxPbufRingEntries` | 262,144 | Sandbox | `REGISTER_PBUF_RING` returns `ENOMEM`. |
@@ -756,6 +757,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Divergence | gvx Behavior | Linux Behavior |
 | :--- | :--- | :--- |
 | Fixed buffer after `munmap` | Later fixed I/O returns `EFAULT`. | Pinned pages stay usable. |
+| Guest-memory buffer ring after `munmap` or remap | Selection reads the current mapping in the registering memory manager; unmapped pages return `EFAULT`. | Pinned pages stay usable. |
 | Direct descriptor from `ACCEPT` | A transient descriptor appears in the owner's table. | No transient descriptor. |
 | SQPOLL task-bound opcodes | Run as task work on the creator or a sibling sharing its address space and descriptor table; otherwise complete with `ECANCELED`. | Run on the SQPOLL kernel thread. |
 | `execve` | Surviving requests cancel when task work runs. | Cancelled during `execve`. |

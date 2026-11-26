@@ -82,6 +82,95 @@ func TestIdentityLimitsAreScopedToKernel(t *testing.T) {
 	}
 }
 
+// TestSandboxMaxPersonalitiesEnforcedAndIsolated verifies MN-3: sandbox-wide
+// MaxPersonalities caps personality allocations across all rings in one Kernel,
+// releases accounting on unregister and Ring.Release, and never leaks across
+// concurrent sandboxes.
+func TestSandboxMaxPersonalitiesEnforcedAndIsolated(t *testing.T) {
+	ctxA, kA, _, _ := newTestEnv(t, "iouring-pers-a")
+	ctxB, kB, _, _ := newTestEnv(t, "iouring-pers-b")
+
+	if err := SetLimits(kA, Limits{MaxPersonalities: -1}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("SetLimits(negative MaxPersonalities) = %v, want EINVAL", err)
+	}
+	if err := SetLimits(kA, Limits{MaxPersonalities: 2}); err != nil {
+		t.Fatalf("SetLimits(kA): %v", err)
+	}
+	if err := SetLimits(kB, Limits{MaxPersonalities: 2}); err != nil {
+		t.Fatalf("SetLimits(kB): %v", err)
+	}
+
+	var p linux.IOUringParams
+	fdA1, err := New(ctxA, 4, &p)
+	if err != nil {
+		t.Fatalf("New(A1): %v", err)
+	}
+	rA1, _ := FromFile(fdA1)
+
+	fdA2, err := New(ctxA, 4, &p)
+	if err != nil {
+		fdA1.DecRef(ctxA)
+		t.Fatalf("New(A2): %v", err)
+	}
+	rA2, _ := FromFile(fdA2)
+
+	fdB, err := New(ctxB, 4, &p)
+	if err != nil {
+		fdA1.DecRef(ctxA)
+		fdA2.DecRef(ctxA)
+		t.Fatalf("New(B): %v", err)
+	}
+	defer fdB.DecRef(ctxB)
+	rB, _ := FromFile(fdB)
+
+	// Fill sandbox A's MaxPersonalities=2 across two distinct rings.
+	if err := rA1.registry.tryReservePersonality(); err != nil {
+		t.Fatalf("A1 reserve 1: %v", err)
+	}
+	rA1.tableMu.Lock()
+	rA1.personalities.entries = map[uint16]*auth.Credentials{1: auth.NewRootCredentials(kA.RootUserNamespace())}
+	rA1.tableMu.Unlock()
+
+	if err := rA2.registry.tryReservePersonality(); err != nil {
+		t.Fatalf("A2 reserve 2: %v", err)
+	}
+	rA2.tableMu.Lock()
+	rA2.personalities.entries = map[uint16]*auth.Credentials{1: auth.NewRootCredentials(kA.RootUserNamespace())}
+	rA2.tableMu.Unlock()
+
+	// Third personality in sandbox A fails with ENOMEM.
+	if err := rA2.registry.tryReservePersonality(); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("sandbox A 3rd personality err = %v, want ENOMEM", err)
+	}
+
+	// Sandbox B remains completely isolated and can still reserve 2 slots.
+	if err := rB.registry.tryReservePersonality(); err != nil {
+		t.Fatalf("sandbox B reserve 1: %v", err)
+	}
+	if err := rB.registry.tryReservePersonality(); err != nil {
+		t.Fatalf("sandbox B reserve 2: %v", err)
+	}
+	if got := rB.registry.personalityCount(); got != 2 {
+		t.Fatalf("sandbox B personalityCount = %d, want 2", got)
+	}
+	rB.registry.releasePersonalitiesN(2)
+
+	// Unregistering one personality on A1 frees one slot in sandbox A.
+	if _, err := rA1.unregisterPersonality(nil, 0, 1); err != nil {
+		t.Fatalf("unregisterPersonality(A1, 1): %v", err)
+	}
+	if got := rA1.registry.personalityCount(); got != 1 {
+		t.Fatalf("sandbox A personalityCount after unregister = %d, want 1", got)
+	}
+
+	// Releasing A1 and A2 drops sandbox A personalityCount back to 0.
+	fdA1.DecRef(ctxA)
+	fdA2.DecRef(ctxA)
+	if got := registryFor(kA).personalityCount(); got != 0 {
+		t.Fatalf("sandbox A personalityCount after Release = %d, want 0", got)
+	}
+}
+
 func TestRestrictionsParsingAndMatching(t *testing.T) {
 	badCases := []struct {
 		name    string
@@ -90,10 +179,6 @@ func TestRestrictionsParsingAndMatching(t *testing.T) {
 		{
 			name:    "unknown opcode",
 			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_LAST}},
-		},
-		{
-			name:    "nonzero resv",
-			entries: []linux.IOUringRestriction{{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP, Resv: 1}},
 		},
 		{
 			name:    "nonzero resv2",
@@ -114,6 +199,23 @@ func TestRestrictionsParsingAndMatching(t *testing.T) {
 				t.Errorf("parseRestrictions(%s) = %v, want EINVAL", tc.name, err)
 			}
 		})
+	}
+
+	// Nonzero Resv is ignored by Linux io_parse_restrictions, and repeated
+	// SQE_FLAGS_ALLOWED / SQE_FLAGS_REQUIRED entries assign (last wins).
+	lastWins, err := parseRestrictions([]linux.IOUringRestriction{
+		{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP, Resv: 0x5a},
+		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_ALLOWED, OpOrFlags: linux.IOSQE_ASYNC},
+		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_ALLOWED, OpOrFlags: linux.IOSQE_IO_LINK},
+		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_REQUIRED, OpOrFlags: linux.IOSQE_IO_DRAIN},
+		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_REQUIRED, OpOrFlags: linux.IOSQE_FIXED_FILE},
+	})
+	if err != nil {
+		t.Fatalf("parseRestrictions(nonzero resv + last wins): %v", err)
+	}
+	if lastWins.sqeFlagsAllowed != linux.IOSQE_IO_LINK || lastWins.sqeFlagsRequired != linux.IOSQE_FIXED_FILE {
+		t.Fatalf("last-wins flags = (allowed=%#x required=%#x), want (%#x, %#x)",
+			lastWins.sqeFlagsAllowed, lastWins.sqeFlagsRequired, linux.IOSQE_IO_LINK, linux.IOSQE_FIXED_FILE)
 	}
 
 	// Empty list installs a deny-all allowlist.
@@ -184,11 +286,17 @@ func TestRingWorkerCapEnforcesConcurrencyAndFIFO(t *testing.T) {
 			t.Fatalf("default caps = %v, want [8 8]", vals)
 		}
 
-		// Clamp bound to 1, verify clamping above sandboxMax.
+		// Clamp bound to 1, verify clamping above sandboxMax. Linux returns the
+		// previous effective limits on set; a subsequent query returns the new caps.
 		clampVals := [2]uint32{1, 100}
 		r.workerCap.update(&clampVals, 8)
-		if clampVals != [2]uint32{1, 8} {
-			t.Fatalf("clamped caps = %v, want [1 8]", clampVals)
+		if clampVals != [2]uint32{8, 8} {
+			t.Fatalf("previous caps on set = %v, want [8 8]", clampVals)
+		}
+		queryVals := [2]uint32{0, 0}
+		r.workerCap.update(&queryVals, 8)
+		if queryVals != [2]uint32{1, 8} {
+			t.Fatalf("clamped caps after set = %v, want [1 8]", queryVals)
 		}
 
 		gate1 := make(chan struct{})
@@ -245,11 +353,12 @@ func TestRingWorkerCapEnforcesConcurrencyAndFIFO(t *testing.T) {
 			t.Fatalf("max concurrent workers before raise = %d, want 1", got)
 		}
 
-		// Raising cap to 2 immediately dispatches queued item 2 while item 1 runs.
+		// Raising cap to 2 immediately dispatches queued item 2 while item 1 runs,
+		// returning the previous limits [1 8].
 		raiseVals := [2]uint32{2, 0}
 		ready := r.workerCap.update(&raiseVals, 8)
-		if raiseVals != [2]uint32{2, 8} {
-			t.Fatalf("raised caps = %v, want [2 8]", raiseVals)
+		if raiseVals != [2]uint32{1, 8} {
+			t.Fatalf("previous caps on raise = %v, want [1 8]", raiseVals)
 		}
 		for _, fn := range ready {
 			work := fn

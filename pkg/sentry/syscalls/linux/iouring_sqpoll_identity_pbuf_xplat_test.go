@@ -711,6 +711,24 @@ func TestIOUringSQPollGuestPbufRingAndNoExitCycle(t *testing.T) {
 			return err
 		}
 		if gotB, gotU := hostarch.ByteOrder.Uint32(mwBuf[0:4]), hostarch.ByteOrder.Uint32(mwBuf[4:8]); gotB != 2 || gotU != 2 {
+			return fmt.Errorf("IOWQ_MAX_WORKERS previous = (%d, %d), want (2, 2)", gotB, gotU)
+		}
+		mwBuf = [8]byte{}
+		if _, err := task.CopyOutBytes(mwAddr, mwBuf[:]); err != nil {
+			return err
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)},
+			{Value: uintptr(linux.IORING_REGISTER_IOWQ_MAX_WORKERS)},
+			{Value: uintptr(mwAddr)},
+			{Value: 2},
+		}); err != nil {
+			return fmt.Errorf("IOWQ_MAX_WORKERS(query): %w", err)
+		}
+		if _, err := task.CopyInBytes(mwAddr, mwBuf[:]); err != nil {
+			return err
+		}
+		if gotB, gotU := hostarch.ByteOrder.Uint32(mwBuf[0:4]), hostarch.ByteOrder.Uint32(mwBuf[4:8]); gotB != 2 || gotU != 2 {
 			return fmt.Errorf("IOWQ_MAX_WORKERS clamped = (%d, %d), want (2, 2)", gotB, gotU)
 		}
 
@@ -760,13 +778,13 @@ func TestIOUringSQPollGuestPbufRingAndNoExitCycle(t *testing.T) {
 		wFile.DecRef(task)
 
 		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_READ,
-			Flags:           linux.IOSQE_BUFFER_SELECT,
-			Fd:              rFD,
+			Opcode:           linux.IORING_OP_READ,
+			Flags:            linux.IOSQE_BUFFER_SELECT,
+			Fd:               rFD,
 			OffOrAddrOrCmdOp: ^uint64(0),
-			Len:             64,
-			BufIndexOrGroup: 3,
-			UserData:        401,
+			Len:              64,
+			BufIndexOrGroup:  3,
+			UserData:         401,
 		}); err != nil {
 			return err
 		}

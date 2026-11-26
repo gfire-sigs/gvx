@@ -107,8 +107,8 @@ func (c *ringWorkerCap) onDone(pool *workerPool) {
 }
 
 // update applies non-zero bound and unbound caps clamped to sandboxMax, writes
-// the effective values into vals, and returns queued items newly eligible to
-// start on the sandbox workerPool.
+// the previous effective limits into vals (matching Linux io_wq_max_workers),
+// and returns queued items newly eligible to start on the sandbox workerPool.
 //
 // +checklocksexclude:c.mu
 func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int) []func() {
@@ -117,6 +117,15 @@ func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int) []func() {
 	}
 
 	c.mu.Lock()
+	prevBound := c.boundMax
+	if prevBound == 0 {
+		prevBound = sandboxMax
+	}
+	prevUnbound := c.unboundMax
+	if prevUnbound == 0 {
+		prevUnbound = sandboxMax
+	}
+
 	if vals[linux.IO_WQ_BOUND] > 0 {
 		c.boundMax = min(int(vals[linux.IO_WQ_BOUND]), sandboxMax)
 	}
@@ -124,16 +133,8 @@ func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int) []func() {
 		c.unboundMax = min(int(vals[linux.IO_WQ_UNBOUND]), sandboxMax)
 	}
 
-	effBound := c.boundMax
-	if effBound == 0 {
-		effBound = sandboxMax
-	}
-	effUnbound := c.unboundMax
-	if effUnbound == 0 {
-		effUnbound = sandboxMax
-	}
-	vals[linux.IO_WQ_BOUND] = uint32(effBound)
-	vals[linux.IO_WQ_UNBOUND] = uint32(effUnbound)
+	vals[linux.IO_WQ_BOUND] = uint32(prevBound)
+	vals[linux.IO_WQ_UNBOUND] = uint32(prevUnbound)
 
 	var ready []func()
 	for len(c.queue) > 0 && (c.boundMax == 0 || c.running < c.boundMax) {
@@ -231,11 +232,8 @@ func (r *Ring) unregisterIOWQAff(_ *kernel.Task, arg hostarch.Addr, nrArgs uint3
 //
 // +checklocksexclude:r.workerCap.mu
 func (r *Ring) registerIOWQMaxWorkers(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || nrArgs != 2 {
+	if t == nil || arg == 0 || nrArgs != 2 {
 		return 0, linuxerr.EINVAL
-	}
-	if arg == 0 {
-		return 0, linuxerr.EFAULT
 	}
 
 	var buf [8]byte

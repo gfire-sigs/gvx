@@ -575,7 +575,7 @@ func testIdentityRegisteredRingEnter() error {
 		return fmt.Errorf("IORING_FEAT_REG_REG_RING not advertised in %#x", r.params.Features)
 	}
 
-	// Fill all 16 slots and verify the 17th auto-alloc returns EMFILE.
+	// Fill all 16 slots and verify the 17th auto-alloc returns EBUSY.
 	var slots []uint32
 	unregisterRemaining := func() {
 		for _, s := range slots {
@@ -597,8 +597,8 @@ func testIdentityRegisteredRingEnter() error {
 		slots = append(slots, up.Offset)
 	}
 	overflow := ioUringRsrcUpdate{Offset: ioRingRingFDAlloc, Data: uint64(r.fd)}
-	if _, errno := r.register(ioRingRegisterRingFDs, unsafe.Pointer(&overflow), 1); errno != unix.EMFILE {
-		return fmt.Errorf("17th auto-alloc = %v, want EMFILE", errno)
+	if _, errno := r.register(ioRingRegisterRingFDs, unsafe.Pointer(&overflow), 1); errno != unix.EBUSY {
+		return fmt.Errorf("17th auto-alloc = %v, want EBUSY", errno)
 	}
 
 	// Duplicate explicit offset returns EBUSY.
@@ -743,15 +743,22 @@ func testIdentityIOWQMaxWorkers() error {
 	if vals[0] == 0 || vals[1] == 0 {
 		return fmt.Errorf("default IOWQ_MAX_WORKERS = %v, want positive values", vals)
 	}
-	defUnbound := vals[1]
+	defBound, defUnbound := vals[0], vals[1]
 
-	// Set bound cap to 1, query unbound unchanged.
+	// Set bound cap to 1, query unbound unchanged. Linux returns previous limits.
 	vals = [2]uint32{1, 0}
 	if _, errno := r.register(ioRingRegisterIOWQMaxWorkers, unsafe.Pointer(&vals[0]), 2); errno != 0 {
 		return fmt.Errorf("set IOWQ_MAX_WORKERS(1,0): %v", errno)
 	}
+	if vals[0] != defBound || vals[1] != defUnbound {
+		return fmt.Errorf("set IOWQ_MAX_WORKERS(1,0) previous = %v, want [%d %d]", vals, defBound, defUnbound)
+	}
+	vals = [2]uint32{0, 0}
+	if _, errno := r.register(ioRingRegisterIOWQMaxWorkers, unsafe.Pointer(&vals[0]), 2); errno != 0 {
+		return fmt.Errorf("query IOWQ_MAX_WORKERS after set: %v", errno)
+	}
 	if vals[0] != 1 || vals[1] != defUnbound {
-		return fmt.Errorf("set IOWQ_MAX_WORKERS(1,0) returned %v, want [1 %d]", vals, defUnbound)
+		return fmt.Errorf("query IOWQ_MAX_WORKERS after set = %v, want [1 %d]", vals, defUnbound)
 	}
 
 	// Wrong nrArgs and values > INT_MAX return EINVAL.

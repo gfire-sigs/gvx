@@ -80,17 +80,14 @@ func init() {
 	})
 }
 
-func prepIOUringProvideBuffers(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+func prepIOUringProvideBuffers(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EINVAL
 	}
 	if sqe.OpFlags() != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
 		return linuxerr.EINVAL
 	}
-	if sqe.Fd == 0 {
-		return linuxerr.EINVAL
-	}
-	if sqe.Fd < 0 || int64(sqe.Fd) > iouring.MaxBidsPerBgid {
+	if sqe.Fd <= 0 || int64(sqe.Fd) > iouring.MaxBidsPerBgid {
 		return linuxerr.E2BIG
 	}
 	nbufs := uint32(sqe.Fd)
@@ -102,11 +99,14 @@ func prepIOUringProvideBuffers(_ iouring.PrepContext, sqe *linux.IOUringSqe, req
 	if sqe.AddrOrSpliceOff > math.MaxUint64-size {
 		return linuxerr.EOVERFLOW
 	}
+	if pc != nil && !pc.AccessOK(hostarch.Addr(sqe.AddrOrSpliceOff), size) {
+		return linuxerr.EFAULT
+	}
 	if sqe.OffOrAddrOrCmdOp > math.MaxUint16 {
 		return linuxerr.E2BIG
 	}
 	if sqe.OffOrAddrOrCmdOp+uint64(nbufs) > iouring.MaxBidsPerBgid {
-		return linuxerr.E2BIG
+		return linuxerr.EINVAL
 	}
 	req.SetArgs(&provideBuffersArgs{
 		Addr:     sqe.AddrOrSpliceOff,
@@ -166,7 +166,9 @@ func prepIOUringReadMultishot(_ iouring.PrepContext, sqe *linux.IOUringSqe, _ *i
 	if sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0 {
 		return linuxerr.EINVAL
 	}
-	if sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 || sqe.OffOrAddrOrCmdOp != 0 ||
+	// Linux io_uring/rw.c:io_read_mshot_prep accepts nonzero sqe.off and checks
+	// only addr == 0 and len == 0.
+	if sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 ||
 		sqe.OpFlags() != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
 		return linuxerr.EINVAL
 	}
@@ -180,9 +182,6 @@ func issueIOUringReadMultishot(ic *iouring.IssueContext, req *iouring.Request) i
 	}
 	if ic.IsRegular || !file.Epollable() {
 		return iouring.Result{Err: linuxerr.EBADFD}
-	}
-	if err := ic.Ring.ValidateRingBufferGroup(req.SQE.BufIndexOrGroup); err != nil {
-		return iouring.Result{Err: err}
 	}
 	uio, err := req.ActiveMM()
 	if err != nil {
@@ -204,7 +203,7 @@ func issueIOUringReadMultishot(ic *iouring.IssueContext, req *iouring.Request) i
 			}
 			return iouring.Result{Err: linuxerr.ErrWouldBlock}
 		}
-		ar, err := ic.Ring.SelectRingBuffer(ic, req, maxIOUringRWCount)
+		ar, err := ic.Ring.SelectBuffer(ic, req, maxIOUringRWCount)
 		if err != nil {
 			if postedAny {
 				ic.Ring.NotifyMultishot(ic, req)

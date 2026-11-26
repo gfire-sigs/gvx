@@ -68,6 +68,21 @@ func (p taskPrepContext) CopyInIovecs(addr hostarch.Addr, n int) ([]hostarch.Add
 	return copyIovecsFromTask(p.task, addr, n)
 }
 
+func (p taskPrepContext) AccessOK(addr hostarch.Addr, size uint64) bool {
+	if size == 0 {
+		return true
+	}
+	if size > (1<<63)-1 || p.task == nil {
+		return false
+	}
+	m := p.task.MemoryManager()
+	if m == nil {
+		return false
+	}
+	_, ok := m.CheckIORange(addr, int64(size))
+	return ok
+}
+
 func (p taskPrepContext) Credentials() *auth.Credentials {
 	if p.creds != nil {
 		return p.creds

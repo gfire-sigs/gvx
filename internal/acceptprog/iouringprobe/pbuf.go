@@ -134,12 +134,12 @@ func testPbufProvideRemove() error {
 		{
 			name: "zero-count",
 			sqe:  ioUringSQE{Opcode: ioRingOpProvideBuffers, FD: 0, Addr: poolAddr, Len: 32, UserData: 1},
-			want: -int32(unix.EINVAL),
+			want: -int32(unix.E2BIG),
 		},
 		{
 			name: "bid-overflow",
 			sqe:  ioUringSQE{Opcode: ioRingOpProvideBuffers, FD: 2, Addr: poolAddr, Len: 32, Off: 65535, UserData: 2},
-			want: -int32(unix.E2BIG),
+			want: -int32(unix.EINVAL),
 		},
 		{
 			name: "addr-overflow",
@@ -672,18 +672,56 @@ func testPbufReadMultishot() error {
 		return fmt.Errorf("mshot regular = (%+v, %v), want -EBADFD", cqe, err)
 	}
 
-	// Legacy group returns -EINVAL.
+	// Classic provided buffers and nonzero off succeed on READ_MULTISHOT (Linux v6.12).
 	legacyPool := make([]byte, 32)
 	if cqe, err := submitOnePbufSQE(r, &cqSeq, ioUringSQE{
 		Opcode:   ioRingOpProvideBuffers,
-		FD:       1,
+		FD:       2,
 		Addr:     uint64(uintptr(unsafe.Pointer(&legacyPool[0]))),
-		Len:      32,
+		Len:      16,
 		BufIndex: 11,
 		UserData: 71,
 	}); err != nil || cqe.Res != 0 {
 		return fmt.Errorf("provide legacy for mshot: %+v, %v", cqe, err)
 	}
+	lrfd, lwfd, err := makeProbePipe()
+	if err != nil {
+		return err
+	}
+	if _, err := unix.Write(lwfd, []byte("legacy")); err != nil {
+		_ = unix.Close(lrfd)
+		_ = unix.Close(lwfd)
+		return err
+	}
+	_ = unix.Close(lwfd)
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpReadMultishot,
+		Flags:    ioSQEBufferSelect,
+		FD:       int32(lrfd),
+		Off:      7,
+		BufIndex: 11,
+		UserData: 72,
+	})
+	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
+		_ = unix.Close(lrfd)
+		return fmt.Errorf("enter mshot legacy = (%d, %v)", n, errno)
+	}
+	if errno := waitCQETimeout(r, 2, 5*time.Second); errno != 0 {
+		_ = unix.Close(lrfd)
+		return fmt.Errorf("wait mshot legacy: %v", errno)
+	}
+	lc0 := r.readCQE(cqSeq)
+	lc1 := r.readCQE(cqSeq + 1)
+	cqSeq += 2
+	r.setCQHead(cqSeq)
+	_ = unix.Close(lrfd)
+	if lc0.Res != 6 || lc0.Flags&ioRingCQEFBuffer == 0 || string(legacyPool[:6]) != "legacy" {
+		return fmt.Errorf("mshot legacy cqe[0] = %+v payload=%q, want Res=6 legacy", lc0, string(legacyPool[:6]))
+	}
+	if lc1.Res != 0 || lc1.Flags&ioRingCQEFMore != 0 {
+		return fmt.Errorf("mshot legacy cqe[1] = %+v, want EOF", lc1)
+	}
+
 	rfd, wfd, err := makeProbePipe()
 	if err != nil {
 		return err
@@ -695,16 +733,6 @@ func testPbufReadMultishot() error {
 			_ = unix.Close(wfd)
 		}
 	}()
-	cqe, err = submitOnePbufSQE(r, &cqSeq, ioUringSQE{
-		Opcode:   ioRingOpReadMultishot,
-		Flags:    ioSQEBufferSelect,
-		FD:       int32(rfd),
-		BufIndex: 11,
-		UserData: 72,
-	})
-	if err != nil || cqe.Res != -int32(unix.EINVAL) {
-		return fmt.Errorf("mshot legacy = (%+v, %v), want -EINVAL", cqe, err)
-	}
 
 	// Populate 3 x 8-byte buffers (bid 0, 1, 2).
 	bufs := make([]byte, 8*8)

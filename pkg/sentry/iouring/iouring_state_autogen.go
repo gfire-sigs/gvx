@@ -574,6 +574,7 @@ func (l *Limits) StateFields() []string {
 		"MaxWorkers",
 		"MaxSQPollRings",
 		"MaxFixedFiles",
+		"MaxPersonalities",
 		"MaxPersonalitiesPerRing",
 		"MaxRegisteredRingFDs",
 		"MaxPbufGroups",
@@ -594,13 +595,14 @@ func (l *Limits) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(2, &l.MaxWorkers)
 	stateSinkObject.SaveInt(3, &l.MaxSQPollRings)
 	stateSinkObject.SaveInt(4, &l.MaxFixedFiles)
-	stateSinkObject.SaveInt(5, &l.MaxPersonalitiesPerRing)
-	stateSinkObject.SaveInt(6, &l.MaxRegisteredRingFDs)
-	stateSinkObject.SaveInt(7, &l.MaxPbufGroups)
-	stateSinkObject.SaveInt(8, &l.MaxPbufLegacyBuffers)
-	stateSinkObject.SaveInt(9, &l.MaxPbufRingEntries)
-	stateSinkObject.SaveUint64(10, &l.MaxRegisteredBufferBytes)
-	stateSinkObject.Save(11, &l.SQPollIdleMax)
+	stateSinkObject.SaveInt(5, &l.MaxPersonalities)
+	stateSinkObject.SaveInt(6, &l.MaxPersonalitiesPerRing)
+	stateSinkObject.SaveInt(7, &l.MaxRegisteredRingFDs)
+	stateSinkObject.SaveInt(8, &l.MaxPbufGroups)
+	stateSinkObject.SaveInt(9, &l.MaxPbufLegacyBuffers)
+	stateSinkObject.SaveInt(10, &l.MaxPbufRingEntries)
+	stateSinkObject.SaveUint64(11, &l.MaxRegisteredBufferBytes)
+	stateSinkObject.Save(12, &l.SQPollIdleMax)
 }
 
 func (l *Limits) afterLoad(context.Context) {}
@@ -612,13 +614,14 @@ func (l *Limits) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.LoadInt(2, &l.MaxWorkers)
 	stateSourceObject.LoadInt(3, &l.MaxSQPollRings)
 	stateSourceObject.LoadInt(4, &l.MaxFixedFiles)
-	stateSourceObject.LoadInt(5, &l.MaxPersonalitiesPerRing)
-	stateSourceObject.LoadInt(6, &l.MaxRegisteredRingFDs)
-	stateSourceObject.LoadInt(7, &l.MaxPbufGroups)
-	stateSourceObject.LoadInt(8, &l.MaxPbufLegacyBuffers)
-	stateSourceObject.LoadInt(9, &l.MaxPbufRingEntries)
-	stateSourceObject.LoadUint64(10, &l.MaxRegisteredBufferBytes)
-	stateSourceObject.Load(11, &l.SQPollIdleMax)
+	stateSourceObject.LoadInt(5, &l.MaxPersonalities)
+	stateSourceObject.LoadInt(6, &l.MaxPersonalitiesPerRing)
+	stateSourceObject.LoadInt(7, &l.MaxRegisteredRingFDs)
+	stateSourceObject.LoadInt(8, &l.MaxPbufGroups)
+	stateSourceObject.LoadInt(9, &l.MaxPbufLegacyBuffers)
+	stateSourceObject.LoadInt(10, &l.MaxPbufRingEntries)
+	stateSourceObject.LoadUint64(11, &l.MaxRegisteredBufferBytes)
+	stateSourceObject.Load(12, &l.SQPollIdleMax)
 }
 
 func (reg *Registry) StateTypeName() string {
@@ -632,6 +635,7 @@ func (reg *Registry) StateFields() []string {
 		"ringSet",
 		"inflight",
 		"fixedFiles",
+		"personalities",
 		"pbufGroups",
 		"pbufLegacyBuffers",
 		"pbufRingEntries",
@@ -651,12 +655,13 @@ func (reg *Registry) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &reg.ringSet)
 	stateSinkObject.SaveInt(3, &reg.inflight)
 	stateSinkObject.SaveInt(4, &reg.fixedFiles)
-	stateSinkObject.SaveInt(5, &reg.pbufGroups)
-	stateSinkObject.SaveInt(6, &reg.pbufLegacyBuffers)
-	stateSinkObject.SaveInt(7, &reg.pbufRingEntries)
-	stateSinkObject.SaveUint64(8, &reg.registeredBufferBytes)
-	stateSinkObject.SaveInt(9, &reg.sqPollRings)
-	stateSinkObject.Save(10, &reg.tasks)
+	stateSinkObject.SaveInt(5, &reg.personalities)
+	stateSinkObject.SaveInt(6, &reg.pbufGroups)
+	stateSinkObject.SaveInt(7, &reg.pbufLegacyBuffers)
+	stateSinkObject.SaveInt(8, &reg.pbufRingEntries)
+	stateSinkObject.SaveUint64(9, &reg.registeredBufferBytes)
+	stateSinkObject.SaveInt(10, &reg.sqPollRings)
+	stateSinkObject.Save(11, &reg.tasks)
 }
 
 // +checklocksignore
@@ -666,12 +671,13 @@ func (reg *Registry) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.Load(2, &reg.ringSet)
 	stateSourceObject.LoadInt(3, &reg.inflight)
 	stateSourceObject.LoadInt(4, &reg.fixedFiles)
-	stateSourceObject.LoadInt(5, &reg.pbufGroups)
-	stateSourceObject.LoadInt(6, &reg.pbufLegacyBuffers)
-	stateSourceObject.LoadInt(7, &reg.pbufRingEntries)
-	stateSourceObject.LoadUint64(8, &reg.registeredBufferBytes)
-	stateSourceObject.LoadInt(9, &reg.sqPollRings)
-	stateSourceObject.Load(10, &reg.tasks)
+	stateSourceObject.LoadInt(5, &reg.personalities)
+	stateSourceObject.LoadInt(6, &reg.pbufGroups)
+	stateSourceObject.LoadInt(7, &reg.pbufLegacyBuffers)
+	stateSourceObject.LoadInt(8, &reg.pbufRingEntries)
+	stateSourceObject.LoadUint64(9, &reg.registeredBufferBytes)
+	stateSourceObject.LoadInt(10, &reg.sqPollRings)
+	stateSourceObject.Load(11, &reg.tasks)
 	stateSourceObject.AfterLoadTo(reg)
 }
 
