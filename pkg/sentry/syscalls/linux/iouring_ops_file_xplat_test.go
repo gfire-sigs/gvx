@@ -202,14 +202,12 @@ func TestIOUringFileOpUnusedFieldValidation(t *testing.T) {
 			{"sync_file_range nonzero addr", rawIOUringSQE{opcode: linux.IORING_OP_SYNC_FILE_RANGE, fd: fd, addr: 1}},
 			{"sync_file_range nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_SYNC_FILE_RANGE, fd: fd, bufIndex: 1}},
 			{"sync_file_range nonzero splice_fd", rawIOUringSQE{opcode: linux.IORING_OP_SYNC_FILE_RANGE, fd: fd, spliceFD: 1}},
-			{"sync_file_range nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_SYNC_FILE_RANGE, fd: fd, addr3: 1}},
 			{"sync_file_range bad flags", rawIOUringSQE{opcode: linux.IORING_OP_SYNC_FILE_RANGE, fd: fd, opFlags: 0x80}},
 			{"sync_file_range negative offset", rawIOUringSQE{opcode: linux.IORING_OP_SYNC_FILE_RANGE, fd: fd, off: ^uint64(0)}},
 
 			{"fallocate nonzero opflags", rawIOUringSQE{opcode: linux.IORING_OP_FALLOCATE, fd: fd, addr: 64, opFlags: 1}},
 			{"fallocate nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_FALLOCATE, fd: fd, addr: 64, bufIndex: 1}},
 			{"fallocate nonzero splice_fd", rawIOUringSQE{opcode: linux.IORING_OP_FALLOCATE, fd: fd, addr: 64, spliceFD: 1}},
-			{"fallocate nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_FALLOCATE, fd: fd, addr: 64, addr3: 1}},
 
 			{"ftruncate nonzero addr", rawIOUringSQE{opcode: linux.IORING_OP_FTRUNCATE, fd: fd, addr: 1}},
 			{"ftruncate nonzero len", rawIOUringSQE{opcode: linux.IORING_OP_FTRUNCATE, fd: fd, length: 1}},
@@ -220,22 +218,16 @@ func TestIOUringFileOpUnusedFieldValidation(t *testing.T) {
 
 			{"fadvise nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_FADVISE, fd: fd, bufIndex: 1}},
 			{"fadvise nonzero splice_fd", rawIOUringSQE{opcode: linux.IORING_OP_FADVISE, fd: fd, spliceFD: 1}},
-			{"fadvise nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_FADVISE, fd: fd, addr3: 1}},
 			{"fadvise both addr and len", rawIOUringSQE{opcode: linux.IORING_OP_FADVISE, fd: fd, addr: 64, length: 64}},
 
 			{"madvise nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_MADVISE, fd: -1, bufIndex: 1}},
 			{"madvise nonzero splice_fd", rawIOUringSQE{opcode: linux.IORING_OP_MADVISE, fd: -1, spliceFD: 1}},
-			{"madvise nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_MADVISE, fd: -1, addr3: 1}},
 			{"madvise both off and len", rawIOUringSQE{opcode: linux.IORING_OP_MADVISE, fd: -1, off: 4096, length: 4096}},
 
-			{"splice nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_SPLICE, fd: fd, bufIndex: 1}},
-			{"splice nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_SPLICE, fd: fd, addr3: 1}},
 			{"splice unknown flag", rawIOUringSQE{opcode: linux.IORING_OP_SPLICE, fd: fd, opFlags: 0x100}},
 
 			{"tee nonzero off", rawIOUringSQE{opcode: linux.IORING_OP_TEE, fd: fd, off: 1}},
 			{"tee nonzero splice_off_in", rawIOUringSQE{opcode: linux.IORING_OP_TEE, fd: fd, addr: 1}},
-			{"tee nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_TEE, fd: fd, bufIndex: 1}},
-			{"tee nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_TEE, fd: fd, addr3: 1}},
 
 			{"pipe nonzero fd", rawIOUringSQE{opcode: linux.IORING_OP_PIPE, fd: 1, addr: uint64(h.scratch + 256)}},
 			{"pipe nonzero off", rawIOUringSQE{opcode: linux.IORING_OP_PIPE, off: 1, addr: uint64(h.scratch + 256)}},

@@ -75,7 +75,6 @@ func TestIOUringXattrUnusedFieldAndFlagValidation(t *testing.T) {
 		}{
 			{"fsetxattr nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 3, bufIndex: 1}, wantEINVAL},
 			{"fsetxattr nonzero splice_fd", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 3, spliceFD: 1}, wantEINVAL},
-			{"fsetxattr nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 3, addr3: 1}, wantEINVAL},
 			{"fsetxattr bad flags", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 3, opFlags: 0x10}, wantEINVAL},
 			{"fsetxattr empty name", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(emptyAddr), off: uint64(valAddr), length: 3}, wantERANGE},
 			{"fsetxattr overlong name", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(longNameAddr), off: uint64(valAddr), length: 3}, wantERANGE},
@@ -87,7 +86,6 @@ func TestIOUringXattrUnusedFieldAndFlagValidation(t *testing.T) {
 			{"setxattr null path", rawIOUringSQE{opcode: linux.IORING_OP_SETXATTR, addr: uint64(nameAddr), off: uint64(valAddr), addr3: 0, length: 3}, wantEFAULT},
 
 			{"fgetxattr nonzero opFlags", rawIOUringSQE{opcode: linux.IORING_OP_FGETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 16, opFlags: 1}, wantEINVAL},
-			{"fgetxattr nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_FGETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 16, addr3: 1}, wantEINVAL},
 			{"fgetxattr empty name", rawIOUringSQE{opcode: linux.IORING_OP_FGETXATTR, fd: fd, addr: uint64(emptyAddr), off: uint64(valAddr), length: 16}, wantERANGE},
 
 			{"getxattr fixed flag", rawIOUringSQE{opcode: linux.IORING_OP_GETXATTR, flags: linux.IOSQE_FIXED_FILE, addr: uint64(nameAddr), off: uint64(valAddr), addr3: uint64(pathAddr), length: 16}, wantEBADF},

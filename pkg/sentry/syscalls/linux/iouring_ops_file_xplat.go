@@ -195,7 +195,7 @@ func init() {
 }
 
 func prepIOUringSyncFileRange(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	if sqe.AddrOrSpliceOff != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.AddrOrSpliceOff != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
@@ -237,7 +237,7 @@ func issueIOUringSyncFileRange(ic *iouring.IssueContext, req *iouring.Request) i
 }
 
 func prepIOUringFallocate(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	if sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	req.SetArgs(&fallocateArgs{
@@ -325,7 +325,7 @@ func issueIOUringFtruncate(ic *iouring.IssueContext, req *iouring.Request) iouri
 }
 
 func prepIOUringFadvise(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	if sqe.AddrOrSpliceOff != 0 && sqe.Len != 0 {
@@ -373,7 +373,7 @@ func issueIOUringFadvise(_ *iouring.IssueContext, req *iouring.Request) iouring.
 }
 
 func prepIOUringMadvise(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	if sqe.OffOrAddrOrCmdOp != 0 && sqe.Len != 0 {
@@ -431,9 +431,6 @@ func issueIOUringMadvise(_ *iouring.IssueContext, req *iouring.Request) iouring.
 }
 
 func prepIOUringSpliceCommon(sqe *linux.IOUringSqe, isTee bool) (*spliceArgs, error) {
-	if sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {
-		return nil, linuxerr.EINVAL
-	}
 	if isTee && (sqe.OffOrAddrOrCmdOp != 0 || sqe.AddrOrSpliceOff != 0) {
 		return nil, linuxerr.EINVAL
 	}

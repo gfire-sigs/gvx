@@ -151,14 +151,10 @@ func TestIOUringPathOpUnusedFieldAndFlagValidation(t *testing.T) {
 			want int32
 		}{
 			{"openat fixed flag", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT, flags: linux.IOSQE_FIXED_FILE, fd: atFDCWD, addr: uint64(pathAddr)}, wantEBADF},
-			{"openat nonzero off", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT, fd: atFDCWD, addr: uint64(pathAddr), off: 1}, wantEINVAL},
-			{"openat nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT, fd: atFDCWD, addr: uint64(pathAddr), bufIndex: 1}, wantEINVAL},
-			{"openat nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT, fd: atFDCWD, addr: uint64(pathAddr), addr3: 1}, wantEINVAL},
 			{"openat direct with O_CLOEXEC", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT, fd: atFDCWD, addr: uint64(pathAddr), opFlags: linux.O_CLOEXEC, spliceFD: 1}, wantEINVAL},
 			{"openat null path", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT, fd: atFDCWD, addr: 0}, wantEFAULT},
 
 			{"openat2 fixed flag", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT2, flags: linux.IOSQE_FIXED_FILE, fd: atFDCWD, addr: uint64(pathAddr), off: uint64(howAddr), length: 24}, wantEBADF},
-			{"openat2 nonzero opFlags", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT2, fd: atFDCWD, addr: uint64(pathAddr), off: uint64(howAddr), length: 24, opFlags: 1}, wantEINVAL},
 			{"openat2 short how size", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT2, fd: atFDCWD, addr: uint64(pathAddr), off: uint64(howAddr), length: 16}, wantEINVAL},
 			{"openat2 huge how size", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT2, fd: atFDCWD, addr: uint64(pathAddr), off: uint64(howAddr), length: uint32(hostarch.PageSize) + 8}, wantE2BIG},
 			{"openat2 null how", rawIOUringSQE{opcode: linux.IORING_OP_OPENAT2, fd: atFDCWD, addr: uint64(pathAddr), off: 0, length: 24}, wantEFAULT},
@@ -170,7 +166,6 @@ func TestIOUringPathOpUnusedFieldAndFlagValidation(t *testing.T) {
 			{"statx conflicting sync flags", rawIOUringSQE{opcode: linux.IORING_OP_STATX, fd: atFDCWD, addr: uint64(pathAddr), off: uint64(statxAddr), opFlags: linux.AT_STATX_FORCE_SYNC | linux.AT_STATX_DONT_SYNC}, wantEINVAL},
 
 			{"renameat fixed flag", rawIOUringSQE{opcode: linux.IORING_OP_RENAMEAT, flags: linux.IOSQE_FIXED_FILE, fd: atFDCWD, addr: uint64(pathAddr), off: uint64(path2Addr), length: atFDCWDU32}, wantEBADF},
-			{"renameat nonzero addr3", rawIOUringSQE{opcode: linux.IORING_OP_RENAMEAT, fd: atFDCWD, addr: uint64(pathAddr), off: uint64(path2Addr), length: atFDCWDU32, addr3: 1}, wantEINVAL},
 
 			{"unlinkat fixed flag", rawIOUringSQE{opcode: linux.IORING_OP_UNLINKAT, flags: linux.IOSQE_FIXED_FILE, fd: atFDCWD, addr: uint64(pathAddr)}, wantEBADF},
 			{"unlinkat bad flags", rawIOUringSQE{opcode: linux.IORING_OP_UNLINKAT, fd: atFDCWD, addr: uint64(pathAddr), opFlags: 1}, wantEINVAL},

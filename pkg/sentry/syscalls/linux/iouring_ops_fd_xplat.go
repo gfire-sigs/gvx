@@ -96,7 +96,7 @@ func prepIOUringClose(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring
 		return linuxerr.EBADF
 	}
 	if sqe.OffOrAddrOrCmdOp != 0 || sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 ||
-		sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {
+		sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 {
 		return linuxerr.EINVAL
 	}
 	fileSlot := uint32(sqe.SpliceFDOrFileIndex())
@@ -160,7 +160,7 @@ func prepIOUringFilesUpdate(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EINVAL
 	}
-	if sqe.OpFlags() != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {
+	if sqe.OpFlags() != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	if sqe.Len == 0 {

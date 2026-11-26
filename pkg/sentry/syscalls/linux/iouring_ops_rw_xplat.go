@@ -115,9 +115,6 @@ func prepIOUringRW(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Re
 		})
 		return nil
 	}
-	if sqe.BufIndexOrGroup != 0 {
-		return linuxerr.EINVAL
-	}
 	var ranges []hostarch.AddrRange
 	if length > 0 {
 		addr := hostarch.Addr(sqe.AddrOrSpliceOff)
@@ -136,9 +133,6 @@ func prepIOUringRW(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Re
 }
 
 func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	if sqe.BufIndexOrGroup != 0 {
-		return linuxerr.EINVAL
-	}
 	iovcnt := int(sqe.Len)
 	if iovcnt < 0 || iovcnt > linux.UIO_MAXIOV {
 		return linuxerr.EINVAL

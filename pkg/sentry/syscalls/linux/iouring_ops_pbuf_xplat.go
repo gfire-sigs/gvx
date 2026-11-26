@@ -84,9 +84,6 @@ func prepIOUringProvideBuffers(pc iouring.PrepContext, sqe *linux.IOUringSqe, re
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EINVAL
 	}
-	if sqe.OpFlags() != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
-		return linuxerr.EINVAL
-	}
 	if sqe.Fd <= 0 || int64(sqe.Fd) > iouring.MaxBidsPerBgid {
 		return linuxerr.E2BIG
 	}
@@ -134,7 +131,7 @@ func prepIOUringRemoveBuffers(_ iouring.PrepContext, sqe *linux.IOUringSqe, req 
 		return linuxerr.EINVAL
 	}
 	if sqe.OpFlags() != 0 || sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 ||
-		sqe.OffOrAddrOrCmdOp != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+		sqe.OffOrAddrOrCmdOp != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	if sqe.Fd <= 0 || int64(sqe.Fd) > iouring.MaxBidsPerBgid {
@@ -168,8 +165,7 @@ func prepIOUringReadMultishot(_ iouring.PrepContext, sqe *linux.IOUringSqe, _ *i
 	}
 	// Linux io_uring/rw.c:io_read_mshot_prep accepts nonzero sqe.off and checks
 	// only addr == 0 and len == 0.
-	if sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 ||
-		sqe.OpFlags() != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 {
 		return linuxerr.EINVAL
 	}
 	return nil

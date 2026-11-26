@@ -499,7 +499,7 @@ func prepIOUringSocket(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iourin
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EINVAL
 	}
-	if sqe.AddrOrSpliceOff != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {
+	if sqe.AddrOrSpliceOff != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 {
 		return linuxerr.EINVAL
 	}
 	if sqe.OffOrAddrOrCmdOp > math.MaxInt32 {
@@ -568,7 +568,7 @@ func issueIOUringSocket(ic *iouring.IssueContext, req *iouring.Request) iouring.
 func prepIOUringBind(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	// Linux v6.12 io_uring/net.c:io_bind_prep: addr=sockaddr, addr2(off)=addrlen.
 	if sqe.Len != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 ||
-		sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+		sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	addr, err := copyInSockAddrPrep(pc, hostarch.Addr(sqe.AddrOrSpliceOff), sqe.OffOrAddrOrCmdOp)
@@ -602,7 +602,7 @@ func issueIOUringBind(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 func prepIOUringListen(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	// Linux v6.12 io_uring/net.c:io_listen_prep: len=backlog.
 	if sqe.AddrOrSpliceOff != 0 || sqe.OffOrAddrOrCmdOp != 0 || sqe.OpFlags() != 0 ||
-		sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+		sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	req.SetArgs(&listenArgs{Backlog: sqe.Len})
@@ -637,7 +637,7 @@ func issueIOUringListen(ic *iouring.IssueContext, req *iouring.Request) iouring.
 func prepIOUringShutdown(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	// Linux v6.12 io_uring/net.c:io_shutdown_prep: len=how.
 	if sqe.AddrOrSpliceOff != 0 || sqe.OffOrAddrOrCmdOp != 0 || sqe.OpFlags() != 0 ||
-		sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+		sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	req.SetArgs(&shutdownArgs{How: int32(sqe.Len)})
@@ -672,7 +672,7 @@ func issueIOUringShutdown(ic *iouring.IssueContext, req *iouring.Request) iourin
 func prepIOUringConnect(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	// Linux v6.12 io_uring/net.c:io_connect_prep: addr=sockaddr, addr2(off)=addrlen.
 	if sqe.Len != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 ||
-		sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+		sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	addr, err := copyInSockAddrPrep(pc, hostarch.Addr(sqe.AddrOrSpliceOff), sqe.OffOrAddrOrCmdOp)
@@ -736,7 +736,7 @@ func issueIOUringConnect(ic *iouring.IssueContext, req *iouring.Request) iouring
 
 func prepIOUringAccept(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	// Linux v6.12 io_uring/net.c:io_accept_prep.
-	if sqe.Len != 0 || sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {
+	if sqe.Len != 0 || sqe.BufIndexOrGroup != 0 {
 		return linuxerr.EINVAL
 	}
 	ioprio := sqe.IoPrio
@@ -946,14 +946,14 @@ func issueIOUringAcceptMultishot(ic *iouring.IssueContext, req *iouring.Request,
 
 func prepIOUringSendCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request, zeroCopy bool) error {
 	// Linux v6.12 io_uring/net.c:io_send_prep / io_send_zc_prep.
-	if sqe.Addr3() != 0 {
-		return linuxerr.EINVAL
-	}
 	ioprio := sqe.IoPrio
 	allowedIOPrio := uint16(ioUringSendAllowedIOPrio)
 	if zeroCopy {
 		allowedIOPrio = uint16(ioUringSendZCAllowedIOPrio)
 		if sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0 {
+			return linuxerr.EINVAL
+		}
+		if uint32(sqe.SpliceFDOrFileIndex())>>16 != 0 {
 			return linuxerr.EINVAL
 		}
 	}
@@ -992,9 +992,6 @@ func prepIOUringSendCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 		fixedBuf = true
 		bufIndex = sqe.BufIndexOrGroup
 	} else {
-		if sqe.BufIndexOrGroup != 0 {
-			return linuxerr.EINVAL
-		}
 		if length > 0 {
 			ar, ok := hostarch.Addr(sqe.AddrOrSpliceOff).ToRange(length)
 			if !ok {
@@ -1006,9 +1003,6 @@ func prepIOUringSendCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 
 	// Optional destination address in addr2 (off) + addr_len (low 16 bits of
 	// splice_fd_in) for sendto semantics.
-	if uint32(sqe.SpliceFDOrFileIndex())>>16 != 0 {
-		return linuxerr.EINVAL
-	}
 	addrLen := sqe.AddrLen()
 	var to []byte
 	if sqe.OffOrAddrOrCmdOp != 0 {
@@ -1020,8 +1014,6 @@ func prepIOUringSendCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 		if err != nil {
 			return err
 		}
-	} else if addrLen != 0 {
-		return linuxerr.EINVAL
 	}
 
 	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 &&
@@ -1050,10 +1042,9 @@ func prepIOUringSendZC(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouri
 }
 
 func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request, zeroCopy bool) error {
-	// Linux v6.12 io_uring/net.c:io_sendmsg_prep / io_send_zc_prep.
-	if sqe.Len != 0 || sqe.OffOrAddrOrCmdOp != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
-		return linuxerr.EINVAL
-	}
+	// Linux v6.12 io_uring/net.c:io_sendmsg_prep / io_send_zc_prep stores
+	// sqe->len unvalidated (liburing io_uring_prep_sendmsg sets len=1) and
+	// does not reject off, buf_index, splice_fd_in, or addr3.
 	ioprio := sqe.IoPrio
 	allowedIOPrio := uint16(ioUringSendAllowedIOPrio)
 	if zeroCopy {
@@ -1067,9 +1058,6 @@ func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req
 	}
 	msgFlags := int32(sqe.OpFlags())
 	if msgFlags&^ioUringSendAllowedFlags != 0 {
-		return linuxerr.EINVAL
-	}
-	if sqe.BufIndexOrGroup != 0 {
 		return linuxerr.EINVAL
 	}
 
@@ -1249,10 +1237,8 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 // --- IORING_OP_RECV ---
 
 func prepIOUringRecv(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/net.c:io_recv_prep.
-	if sqe.OffOrAddrOrCmdOp != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
-		return linuxerr.EINVAL
-	}
+	// Linux v6.12 io_uring/net.c:io_recv_prep does not reject off,
+	// splice_fd_in, addr3, or buf_index when IOSQE_BUFFER_SELECT is unset.
 	ioprio := sqe.IoPrio
 	if ioprio&^ioUringRecvAllowedIOPrio != 0 {
 		return linuxerr.EINVAL
@@ -1277,9 +1263,6 @@ func prepIOUringRecv(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 
 	var ranges []hostarch.AddrRange
 	if !bufSelect {
-		if sqe.BufIndexOrGroup != 0 {
-			return linuxerr.EINVAL
-		}
 		if length > 0 {
 			ar, ok := hostarch.Addr(sqe.AddrOrSpliceOff).ToRange(length)
 			if !ok {
@@ -1509,10 +1492,9 @@ func issueIOUringRecvMultishot(ic *iouring.IssueContext, req *iouring.Request, f
 // --- IORING_OP_RECVMSG ---
 
 func prepIOUringRecvMsg(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/net.c:io_recvmsg_prep / io_recvmsg_prep_multishot.
-	if sqe.Len != 0 || sqe.OffOrAddrOrCmdOp != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
-		return linuxerr.EINVAL
-	}
+	// Linux v6.12 io_uring/net.c:io_recvmsg_prep / io_recvmsg_prep_multishot
+	// stores sqe->len unvalidated (liburing io_uring_prep_recvmsg sets len=1)
+	// and does not reject off, splice_fd_in, addr3, or non-selected buf_index.
 	ioprio := sqe.IoPrio
 	if ioprio&^ioUringRecvAllowedIOPrio != 0 {
 		return linuxerr.EINVAL
@@ -1524,9 +1506,6 @@ func prepIOUringRecvMsg(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 
 	bufSelect := sqe.Flags&linux.IOSQE_BUFFER_SELECT != 0
 	multishot := ioprio&linux.IORING_RECV_MULTISHOT != 0
-	if !bufSelect && sqe.BufIndexOrGroup != 0 {
-		return linuxerr.EINVAL
-	}
 	if multishot {
 		if !bufSelect || sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0 || msgFlags&linux.MSG_WAITALL != 0 {
 			return linuxerr.EINVAL

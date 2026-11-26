@@ -144,7 +144,7 @@ func copyOutIOUringXattrValue(ic *iouring.IssueContext, req *iouring.Request, ad
 
 func prepIOUringFsetxattr(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	// Matches Linux v6.12 io_uring/xattr.c:io_fsetxattr_prep and __io_setxattr_prep.
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
@@ -247,7 +247,7 @@ func issueIOUringSetxattr(ic *iouring.IssueContext, req *iouring.Request) iourin
 
 func prepIOUringFgetxattr(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	// Matches Linux v6.12 io_uring/xattr.c:io_fgetxattr_prep and __io_getxattr_prep.
-	if sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	name, err := copyInIOUringXattrName(pc, hostarch.Addr(sqe.AddrOrSpliceOff))

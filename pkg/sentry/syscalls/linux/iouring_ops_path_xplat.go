@@ -327,12 +327,10 @@ func getIOUringPathOperation(
 }
 
 func prepIOUringOpenat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/openclose.c:__io_openat_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	// Linux v6.12 io_uring/openclose.c:__io_openat_prep rejects IOSQE_FIXED_FILE with -EBADF
+	// and does not require off, buf_index, or addr3 to be zero.
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
-	}
-	if sqe.OffOrAddrOrCmdOp != 0 || sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {
-		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
 	fileIndex := uint32(sqe.SpliceFDOrFileIndex())
@@ -355,12 +353,10 @@ func prepIOUringOpenat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouri
 }
 
 func prepIOUringOpenat2(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/openclose.c:__io_openat_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	// Linux v6.12 io_uring/openclose.c:io_openat2_prep rejects IOSQE_FIXED_FILE with -EBADF
+	// and does not require op_flags, buf_index, or addr3 to be zero.
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
-	}
-	if sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {
-		return linuxerr.EINVAL
 	}
 	how, err := copyInIOUringOpenHow(pc, hostarch.Addr(sqe.OffOrAddrOrCmdOp), uint(sqe.Len))
 	if err != nil {
@@ -472,7 +468,7 @@ func prepIOUringStatx(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iourin
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
 	}
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := int32(sqe.OpFlags()) &^ linux.AT_NO_AUTOMOUNT
@@ -582,7 +578,7 @@ func prepIOUringRenameat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iou
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
 	}
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	oldPath, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
@@ -639,7 +635,7 @@ func prepIOUringUnlinkat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iou
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
 	}
-	if sqe.OffOrAddrOrCmdOp != 0 || sqe.Len != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.OffOrAddrOrCmdOp != 0 || sqe.Len != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := int32(sqe.OpFlags())
@@ -691,7 +687,7 @@ func prepIOUringMkdirat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
 	}
-	if sqe.OffOrAddrOrCmdOp != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.OffOrAddrOrCmdOp != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	path, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
@@ -737,7 +733,7 @@ func prepIOUringSymlinkat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *io
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
 	}
-	if sqe.Len != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.Len != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	target, err := copyInIOUringPath(pc, hostarch.Addr(sqe.AddrOrSpliceOff))
@@ -787,7 +783,7 @@ func prepIOUringLinkat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouri
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
 	}
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 {
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := int32(sqe.OpFlags())
