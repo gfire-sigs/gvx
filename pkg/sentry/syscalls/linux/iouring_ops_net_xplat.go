@@ -1103,7 +1103,7 @@ func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req
 	}
 
 	var to []byte
-	if msg.NameLen != 0 {
+	if msg.Name != 0 && msg.NameLen != 0 {
 		to, err = copyInSockAddrPrep(pc, req, hostarch.Addr(msg.Name), uint64(msg.NameLen))
 		if err != nil {
 			return err
@@ -1671,10 +1671,18 @@ func prepIOUringRecvMsg(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 &&
 		sqe.Flags&linux.IOSQE_ASYNC == 0 && msgFlags&linux.MSG_DONTWAIT == 0
 
+	// Linux net/socket.c:__copy_msghdr clears msg_namelen when msg_name is
+	// NULL on single-shot recvmsg; multishot uses NameLen as the template
+	// output size while requiring Name == 0.
+	nameLen := msg.NameLen
+	if !multishot && msg.Name == 0 {
+		nameLen = 0
+	}
+
 	req.SetArgs(&recvMsgArgs{
 		MsgAddr:      hostarch.Addr(sqe.AddrOrSpliceOff),
 		NameAddr:     hostarch.Addr(msg.Name),
-		NameLen:      msg.NameLen,
+		NameLen:      nameLen,
 		ControlAddr:  hostarch.Addr(msg.Control),
 		ControlLen:   msg.ControlLen,
 		OrigMsgFlags: msg.Flags,

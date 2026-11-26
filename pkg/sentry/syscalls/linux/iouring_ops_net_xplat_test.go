@@ -1229,3 +1229,79 @@ func TestIOUringMultishotRecvDrainsExactBufferGroupWithENOBUFS(t *testing.T) {
 		})
 	}
 }
+
+func TestIOUringRecvMsgNullNameIgnoresNameLen(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-recvmsg-null-name")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		svAddr := h.scratch + 0x400
+		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+			{Value: linux.AF_UNIX},
+			{Value: uintptr(linux.SOCK_DGRAM)},
+			{Value: 0},
+			{Value: uintptr(svAddr)},
+		}); err != nil {
+			return fmt.Errorf("socketpair: %w", err)
+		}
+		sv, err := getInt32Slice(task, svAddr, 2)
+		if err != nil {
+			return err
+		}
+		wFile := task.GetFile(sv[0])
+		if wFile == nil {
+			return fmt.Errorf("missing sv[0]")
+		}
+		defer wFile.DecRef(task)
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("ping")), vfs.WriteOptions{}); err != nil {
+			return fmt.Errorf("write: %w", err)
+		}
+
+		// Populate msghdr with msg_name=NULL and nonzero msg_namelen=16.
+		// Linux clears msg_namelen when msg_name is NULL instead of returning EFAULT.
+		recvBuf := h.scratch + 0x500
+		iovAddr := h.scratch + 0x540
+		var iovBuf [16]byte
+		hostarch.ByteOrder.PutUint64(iovBuf[0:8], uint64(recvBuf))
+		hostarch.ByteOrder.PutUint64(iovBuf[8:16], 16)
+		if _, err := task.CopyOutBytes(iovAddr, iovBuf[:]); err != nil {
+			return err
+		}
+		msgAddr := h.scratch + 0x580
+		msg := MessageHeader64{
+			Name:    0,
+			NameLen: 16,
+			Iov:     uint64(iovAddr),
+			IovLen:  1,
+		}
+		rawMsg := make([]byte, msg.SizeBytes())
+		msg.MarshalUnsafe(rawMsg)
+		if _, err := task.CopyOutBytes(msgAddr, rawMsg); err != nil {
+			return err
+		}
+
+		var sqTail, cqHead uint32
+		cqe, err := submitRawOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, rawIOUringSQE{
+			opcode:   linux.IORING_OP_RECVMSG,
+			fd:       sv[1],
+			addr:     uint64(msgAddr),
+			length:   1,
+			userData: 8901,
+		})
+		if err != nil || cqe.Res != 4 {
+			return fmt.Errorf("RECVMSG(msg_name=NULL, namelen=16) = (%+v, %v), want Res=4", cqe, err)
+		}
+		got := make([]byte, 4)
+		if _, err := task.CopyInBytes(recvBuf, got); err != nil {
+			return err
+		}
+		if string(got) != "ping" {
+			return fmt.Errorf("payload = %q, want %q", got, "ping")
+		}
+		return nil
+	})
+}
