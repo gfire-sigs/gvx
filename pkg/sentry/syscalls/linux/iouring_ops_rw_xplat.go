@@ -61,34 +61,36 @@ func (*fsyncArgs) Release(context.Context) {}
 
 func init() {
 	iouring.RegisterOp(linux.IORING_OP_READ, iouring.OpDesc{
-		Name:     "READ",
-		Class:    iouring.ClassWorker,
-		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect | iouring.OpCapCheckpointRestartable,
-		Prep:     prepIOUringRW,
-		Issue:    issueIOUringRead,
+		Name:                  "READ",
+		Class:                 iouring.ClassWorker,
+		PollMask:              eventMaskRead,
+		Caps:                  iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect | iouring.OpCapCheckpointRestartable,
+		Prep:                  prepIOUringRW,
+		Issue:                 issueIOUringRead,
+		CheckpointRestartable: readCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_WRITE, iouring.OpDesc{
 		Name:     "WRITE",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
 		Prep:     prepIOUringRW,
 		Issue:    issueIOUringWrite,
 	})
 	iouring.RegisterOp(linux.IORING_OP_READV, iouring.OpDesc{
-		Name:     "READV",
-		Class:    iouring.ClassWorker,
-		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect | iouring.OpCapCheckpointRestartable,
-		Prep:     prepIOUringRWV,
-		Issue:    issueIOUringRead,
+		Name:                  "READV",
+		Class:                 iouring.ClassWorker,
+		PollMask:              eventMaskRead,
+		Caps:                  iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect | iouring.OpCapCheckpointRestartable,
+		Prep:                  prepIOUringRWV,
+		Issue:                 issueIOUringRead,
+		CheckpointRestartable: readCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_WRITEV, iouring.OpDesc{
 		Name:     "WRITEV",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
 		Prep:     prepIOUringRWV,
 		Issue:    issueIOUringWrite,
 	})
@@ -99,6 +101,23 @@ func init() {
 		Prep:  prepIOUringFsync,
 		Issue: issueIOUringFsync,
 	})
+}
+
+// readCheckpointRestartable permits checkpoint requeue only for fixed-offset
+// PRead requests on regular files that allow PRead. Current-position reads
+// (offset -1 or DenyPRead) and non-regular streams (pipes, sockets, devices)
+// are excluded so an interrupted read cannot double-advance f_pos or lose
+// consumed stream bytes (Q-2).
+func readCheckpointRestartable(req *iouring.Request) bool {
+	if !req.IsRegular() {
+		return false
+	}
+	file := req.File()
+	if file == nil || file.Options().DenyPRead {
+		return false
+	}
+	args, ok := req.Args().(*rwArgs)
+	return ok && args != nil && args.Offset >= 0
 }
 
 // validateIOUringRWIOPrio enforces Linux v6.12 ioprio_check_cap

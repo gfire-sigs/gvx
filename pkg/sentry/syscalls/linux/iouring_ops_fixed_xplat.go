@@ -44,37 +44,53 @@ func (*fixedRWArgs) Release(context.Context) {}
 
 func init() {
 	iouring.RegisterOp(linux.IORING_OP_READ_FIXED, iouring.OpDesc{
-		Name:     "READ_FIXED",
-		Class:    iouring.ClassWorker,
-		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
-		Prep:     prepIOUringFixedRW,
-		Issue:    issueIOUringFixedRead,
+		Name:                  "READ_FIXED",
+		Class:                 iouring.ClassWorker,
+		PollMask:              eventMaskRead,
+		Caps:                  iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
+		Prep:                  prepIOUringFixedRW,
+		Issue:                 issueIOUringFixedRead,
+		CheckpointRestartable: fixedReadCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_WRITE_FIXED, iouring.OpDesc{
 		Name:     "WRITE_FIXED",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio,
 		Prep:     prepIOUringFixedRW,
 		Issue:    issueIOUringFixedWrite,
 	})
 	iouring.RegisterOp(linux.IORING_OP_READV_FIXED, iouring.OpDesc{
-		Name:     "READV_FIXED",
-		Class:    iouring.ClassWorker,
-		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
-		Prep:     prepIOUringFixedRWV,
-		Issue:    issueIOUringFixedRead,
+		Name:                  "READV_FIXED",
+		Class:                 iouring.ClassWorker,
+		PollMask:              eventMaskRead,
+		Caps:                  iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
+		Prep:                  prepIOUringFixedRWV,
+		Issue:                 issueIOUringFixedRead,
+		CheckpointRestartable: fixedReadCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_WRITEV_FIXED, iouring.OpDesc{
 		Name:     "WRITEV_FIXED",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio,
 		Prep:     prepIOUringFixedRWV,
 		Issue:    issueIOUringFixedWrite,
 	})
+}
+
+// fixedReadCheckpointRestartable restricts checkpoint requeue for fixed-buffer
+// reads to fixed-offset PRead on regular files that allow PRead (Q-2).
+func fixedReadCheckpointRestartable(req *iouring.Request) bool {
+	if !req.IsRegular() {
+		return false
+	}
+	file := req.File()
+	if file == nil || file.Options().DenyPRead {
+		return false
+	}
+	args, ok := req.Args().(*fixedRWArgs)
+	return ok && args != nil && args.Offset >= 0
 }
 
 func prepIOUringFixedRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {

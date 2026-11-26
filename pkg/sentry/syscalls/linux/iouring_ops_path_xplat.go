@@ -123,11 +123,12 @@ func (*linkatArgs) Release(context.Context) {}
 
 func init() {
 	iouring.RegisterOp(linux.IORING_OP_OPENAT, iouring.OpDesc{
-		Name:  "OPENAT",
-		Class: iouring.ClassWorker,
-		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedFDTable | iouring.OpCapCheckpointRestartable,
-		Prep:  prepIOUringOpenat,
-		Issue: issueIOUringOpenat,
+		Name:                  "OPENAT",
+		Class:                 iouring.ClassWorker,
+		Caps:                  iouring.OpCapNeedPath | iouring.OpCapNeedFDTable | iouring.OpCapCheckpointRestartable,
+		Prep:                  prepIOUringOpenat,
+		Issue:                 issueIOUringOpenat,
+		CheckpointRestartable: openatCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_STATX, iouring.OpDesc{
 		Name:  "STATX",
@@ -137,11 +138,12 @@ func init() {
 		Issue: issueIOUringStatx,
 	})
 	iouring.RegisterOp(linux.IORING_OP_OPENAT2, iouring.OpDesc{
-		Name:  "OPENAT2",
-		Class: iouring.ClassWorker,
-		Caps:  iouring.OpCapNeedPath | iouring.OpCapNeedFDTable | iouring.OpCapCheckpointRestartable,
-		Prep:  prepIOUringOpenat2,
-		Issue: issueIOUringOpenat,
+		Name:                  "OPENAT2",
+		Class:                 iouring.ClassWorker,
+		Caps:                  iouring.OpCapNeedPath | iouring.OpCapNeedFDTable | iouring.OpCapCheckpointRestartable,
+		Prep:                  prepIOUringOpenat2,
+		Issue:                 issueIOUringOpenat,
+		CheckpointRestartable: openatCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_RENAMEAT, iouring.OpDesc{
 		Name:  "RENAMEAT",
@@ -331,6 +333,18 @@ func getIOUringPathOperation(
 		},
 		haveStartRef: haveStartRef,
 	}, nil
+}
+
+// openatCheckpointRestartable permits checkpoint requeue only when OPENAT or
+// OPENAT2 carries none of O_CREAT, O_TRUNC, or O_TMPFILE so interrupting an
+// in-flight open cannot trigger duplicate creation, spurious EEXIST, or double
+// truncation (Q-2).
+func openatCheckpointRestartable(req *iouring.Request) bool {
+	args, ok := req.Args().(*openatArgs)
+	if !ok || args == nil {
+		return false
+	}
+	return args.Flags&(linux.O_CREAT|linux.O_TRUNC|linux.O_TMPFILE) == 0
 }
 
 func prepIOUringOpenat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {

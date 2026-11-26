@@ -166,7 +166,7 @@ func (wp *workerPool) interruptRestartable() {
 	wp.mu.Lock()
 	var targets []*Request
 	for req := range wp.runningReqs {
-		if req != nil && req.desc.Caps&OpCapCheckpointRestartable != 0 {
+		if req != nil && req.isCheckpointRestartable() {
 			targets = append(targets, req)
 		}
 	}

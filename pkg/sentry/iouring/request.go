@@ -390,6 +390,23 @@ func (req *Request) Cancelled() bool {
 	return req.cancelled.Load() != 0
 }
 
+// IsRegular reports whether req targets a regular file (S_IFREG).
+func (req *Request) IsRegular() bool {
+	return req != nil && req.isRegular
+}
+
+// isCheckpointRestartable reports whether req may be interrupted by checkpoint
+// quiesce and requeued for re-execution without duplicating side effects (Q-2).
+func (req *Request) isCheckpointRestartable() bool {
+	if req == nil || req.desc.Caps&OpCapCheckpointRestartable == 0 {
+		return false
+	}
+	if req.desc.CheckpointRestartable != nil {
+		return req.desc.CheckpointRestartable(req)
+	}
+	return true
+}
+
 // MarkRetryPending flags req for another task-work pass when arming or
 // re-arming poll after hitting a per-pass multishot batch limit.
 func (req *Request) MarkRetryPending() {
@@ -1135,6 +1152,11 @@ func (req *Request) runOnWorker() {
 		return
 	}
 	tryRequeue := func() bool {
+		// Recycle any uncommitted provided buffer before requeuing so the
+		// parked request never violates C-5 or blocks future checkpoints.
+		if r != nil && req.pbuf.active {
+			r.RecycleBuffer(req)
+		}
 		req.workerCtx.Store(nil)
 		if !req.tryRequeueFromRunning() {
 			return false
@@ -1156,7 +1178,7 @@ func (req *Request) runOnWorker() {
 	// releases wp.mu before interruptRestartable loads workerCtx, and
 	// isGateClosed acquires wp.mu after workerCtx.Store(wctx), at least one
 	// side observes the other.
-	if r != nil && r.registry != nil && req.desc.Caps&OpCapCheckpointRestartable != 0 &&
+	if r != nil && r.registry != nil && req.isCheckpointRestartable() &&
 		(r.registry.workers.isGateClosed() || wctx.quiesceRequeue.Load() != 0) &&
 		req.cancelled.Load() == 0 {
 		if tryRequeue() {
@@ -1174,15 +1196,15 @@ func (req *Request) runOnWorker() {
 		req.state.Store(reqDone)
 		return
 	}
-	// Checkpoint quiesce requeues restart-safe blocking workers that unwound
-	// with ErrInterrupted or a VFS-translated EINTR/ERESTART* and zero partial
-	// progress instead of failing the checkpoint with ErrBusy (C-1).
+	// Checkpoint quiesce requeues idempotent restart-safe blocking workers that
+	// unwound with ErrInterrupted or a VFS-translated EINTR/ERESTART* and zero
+	// partial progress instead of failing the checkpoint with ErrBusy (C-1, Q-2).
 	isQuiesceInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||
 		linuxerr.Equals(linuxerr.EINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTSYS, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOHAND, res.Err)
-	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
+	if req.isCheckpointRestartable() && wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
 		if tryRequeue() {
 			return
 		}

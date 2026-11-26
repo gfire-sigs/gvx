@@ -65,9 +65,10 @@ const (
 	// OpCapBufferSelect permits IOSQE_BUFFER_SELECT on the opcode.
 	OpCapBufferSelect
 	// OpCapCheckpointRestartable marks blocking ClassWorker opcodes whose body
-	// leaves no partial side effect when workerContext.Block returns
-	// ErrInterrupted with zero progress, permitting checkpoint quiesce to
-	// interrupt and requeue the request instead of failing with ErrBusy (C-1).
+	// is idempotent when interrupted with zero reported progress (optionally
+	// gated per-request by OpDesc.CheckpointRestartable), permitting checkpoint
+	// quiesce to interrupt and requeue the request instead of failing with
+	// ErrBusy (C-1, Q-2).
 	OpCapCheckpointRestartable
 )
 
@@ -128,15 +129,16 @@ type OpArgs interface {
 
 // OpDesc describes one registered io_uring opcode.
 type OpDesc struct {
-	Name         string
-	Class        ExecClass
-	NeedsTask    bool
-	PollMask     waiter.EventMask
-	Caps         OpCaps
-	Prep         func(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error
-	Issue        func(ic *IssueContext, req *Request) Result
-	CancelResult func(ctx context.Context, req *Request, offload bool) (Result, bool)
-	FailResult   func(ic *IssueContext, req *Request, err error) (Result, bool)
+	Name                  string
+	Class                 ExecClass
+	NeedsTask             bool
+	PollMask              waiter.EventMask
+	Caps                  OpCaps
+	Prep                  func(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error
+	Issue                 func(ic *IssueContext, req *Request) Result
+	CancelResult          func(ctx context.Context, req *Request, offload bool) (Result, bool)
+	FailResult            func(ic *IssueContext, req *Request, err error) (Result, bool)
+	CheckpointRestartable func(req *Request) bool
 }
 
 // Code-only registries filled once from package init functions.
