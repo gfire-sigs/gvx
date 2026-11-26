@@ -383,7 +383,7 @@ Ordering obeys Linux semantics. The engine stores successors on the predecessor 
 
 ## 7. SQPOLL Emulation
 
-A Linux SQPOLL thread is a kernel thread that shares the creator's files, memory, and credentials. The engine replaces it with one goroutine per ring that holds the creator's captured identity (Section 3.4). The goroutine runs `Prep` and task-free `Issue`, so file I/O under SQPOLL never interrupts a task (`IORING_FEAT_SQPOLL_NONFIXED`). Task-bound bodies (`SPLICE`, `TEE`, `PIPE`, socket opcodes, `WAITID`) go to the creator's task work. After the creator exits, they go only to a live task that shares the creator's address space and descriptor table; otherwise they complete with `ECANCELED`.
+A Linux SQPOLL thread is a kernel thread that shares the creator's files, memory, and credentials. The engine replaces it with one goroutine per ring that holds the creator's captured identity (Section 3.4). The goroutine runs `Prep` and task-free `Issue`, so non-socket file I/O under SQPOLL never interrupts a task (`IORING_FEAT_SQPOLL_NONFIXED`). Task-bound bodies (`SPLICE`, `TEE`, `PIPE`, socket opcodes, `WAITID`) and pollable socket I/O (`READ`, `WRITE`, `READV`, `WRITEV`, `READ_MULTISHOT` on sockets) run as creator task work and can interrupt the creator. After the creator exits, they run only on a live task sharing its address space and descriptor table; otherwise they complete with `ECANCELED`.
 
 | Phase | Behavior |
 | :--- | :--- |
@@ -761,7 +761,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Fixed buffer after `munmap`, remap, or registering `MemoryManager` release | Fixed I/O reads or writes the current mapping at the registered virtual range in the registering `MemoryManager`; unmapped pages or a released `MemoryManager` return `EFAULT`, and a fork sharer or `CLONE_BUFFERS` clone observes remaps made by the registering process. | Pinned physical pages registered at `REGISTER_BUFFERS` time stay usable regardless of later `munmap` or remap. |
 | Guest-memory buffer ring after `munmap` or remap | Selection reads the current mapping in the registering memory manager; unmapped pages return `EFAULT`. | Pinned pages stay usable. |
 | Direct descriptor from `ACCEPT` | A transient descriptor appears in the owner's table. | No transient descriptor. |
-| SQPOLL task-bound opcodes | Run as task work on the creator or a sibling sharing its address space and descriptor table; otherwise complete with `ECANCELED`. | Run on the SQPOLL kernel thread. |
+| SQPOLL task-bound opcodes and pollable socket I/O | `SPLICE`, `TEE`, `PIPE`, socket opcodes, `WAITID`, and pollable socket I/O (`READ`, `WRITE`, `READV`, `WRITEV`, `READ_MULTISHOT`) run as task work on the creator or a compatible sibling. They can interrupt that task and complete with `ECANCELED` when no task shares the creator's address space and descriptor table. | Run on the SQPOLL kernel thread. |
 | `execve` | Surviving requests cancel immediately via the exec hook after image replacement. | Cancelled during `execve`. |
 | Worker and SQPOLL CPU time | Not charged to guest `cpu.max`. | Charged to the `io-wq` and SQPOLL threads. |
 | `OPENAT2` with `RESOLVE_CACHED` | Rejects `O_CREAT`, `O_TRUNC`, and `O_TMPFILE` with `EAGAIN`; otherwise resolves normally without dentry-cache refusal. | Returns `EAGAIN` whenever any path component misses the dentry cache. |

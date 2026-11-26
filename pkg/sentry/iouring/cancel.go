@@ -386,11 +386,31 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 		r.syncCancelWaiters.Add(-1)
 		r.syncCancelQueue.EventUnregister(&entry)
 	}()
+	var tc *taskCtx
+	if t != nil {
+		tc = r.registry.acquireTaskCtx(t)
+		if tc != nil {
+			tc.setEnterWakeCh(ch, false)
+			defer func() {
+				hasPending, deferredRings := tc.clearEnterWakeCh(ch)
+				if hasPending {
+					tc.drain(t, false)
+				}
+				for _, dr := range deferredRings {
+					dr.scheduleTaskWorkNotify()
+				}
+				tc.release(r.registry)
+			}()
+		}
+	}
 
 	totalCancelled := 0
 	var waitedTargets []*Request
 
 	for {
+		if tc != nil {
+			tc.drain(t, false)
+		}
 		// On subsequent iterations, wait until every previously interrupted
 		// target has finished and left r.inflight.
 		if len(waitedTargets) > 0 {

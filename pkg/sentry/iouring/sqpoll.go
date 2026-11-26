@@ -1350,8 +1350,28 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 	entry, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp)
 	r.cqQueue.EventRegister(&entry)
 	defer r.cqQueue.EventUnregister(&entry)
+	var tc *taskCtx
+	if t != nil {
+		tc = r.registry.acquireTaskCtx(t)
+		if tc != nil {
+			tc.setEnterWakeCh(ch, false)
+			defer func() {
+				hasPending, deferredRings := tc.clearEnterWakeCh(ch)
+				if hasPending {
+					tc.drain(t, false)
+				}
+				for _, dr := range deferredRings {
+					dr.scheduleTaskWorkNotify()
+				}
+				tc.release(r.registry)
+			}()
+		}
+	}
 
 	for {
+		if tc != nil {
+			tc.drain(t, false)
+		}
 		if done, err := checkDone(); done {
 			return err
 		}

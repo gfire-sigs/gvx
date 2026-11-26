@@ -115,6 +115,9 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 		r.flushEventFDSignal(t, false)
 	}
 	if ready {
+		if existing := r.registry.lookupTaskCtx(t); existing != nil {
+			existing.clearTaskWorkInterrupt()
+		}
 		return nil
 	}
 
@@ -123,7 +126,7 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 	defer r.cqQueue.EventUnregister(&entry)
 	tc := r.registry.acquireTaskCtx(t)
 	if tc != nil {
-		tc.setEnterWakeCh(ch)
+		tc.setEnterWakeCh(ch, true)
 		defer func() {
 			hasPending, deferredRings := tc.clearEnterWakeCh(ch)
 			if hasPending {

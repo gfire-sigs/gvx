@@ -78,11 +78,18 @@ type taskCtx struct {
 	exited       bool                `state:"nosave"`
 	exitedAtomic atomicbitops.Uint32 `state:"nosave"`
 
-	// enterWakeCh wakes an active Ring.Wait call on task without calling
-	// Task.Interrupt.
+	// enterWakeCh wakes an active Ring.Wait, waitSQSpace, or registerSyncCancel
+	// call on task without calling Task.Interrupt.
 	//
 	// +checklocks:mu
 	enterWakeCh chan struct{} `state:"nosave"`
+
+	// taskWorkInterrupted records that enqueue called tc.task.Interrupt while
+	// enterWakeCh was nil so an imminent blocking wait clears the synthetic
+	// interrupt after draining task work when no real kernel interrupt exists.
+	//
+	// +checklocks:mu
+	taskWorkInterrupted bool `state:"nosave"`
 
 	// ringFDs stores per-task registered ring file descriptions indexed by
 	// IORING_ENTER_REGISTERED_RING and IORING_REGISTER_USE_REGISTERED_RING.
@@ -124,25 +131,59 @@ func (tc *taskCtx) release(reg *Registry) {
 
 // +checklocks:tc.mu
 func (tc *taskCtx) isEmptyLocked() bool {
-	return len(tc.pending) == 0 && len(tc.deferred) == 0 && !tc.registered && tc.enterWakeCh == nil && tc.refs == 0 && tc.ringFDCount == 0
+	return len(tc.pending) == 0 && len(tc.deferred) == 0 && !tc.registered && tc.enterWakeCh == nil && !tc.taskWorkInterrupted && tc.refs == 0 && tc.ringFDCount == 0
 }
 
-// setEnterWakeCh installs ch as the wakeup channel while t sleeps in Ring.Wait.
+// setEnterWakeCh installs ch as the wakeup channel while t sleeps in Ring.Wait,
+// waitSQSpace, or registerSyncCancel, and clears any synthetic task-work
+// interrupt that enqueue previously sent to t when no real kernel interrupt
+// condition is pending.
+//
+// Invariant (synthetic task-work interrupt isolation):
+// Every call to tc.task.Interrupt from taskCtx.enqueue runs under tc.mu only
+// when tc.enterWakeCh == nil and sets tc.taskWorkInterrupted = true under the
+// same lock hold. setEnterWakeCh installs tc.enterWakeCh under tc.mu and
+// atomically consumes tc.taskWorkInterrupted, so no enqueue can call
+// tc.task.Interrupt after setEnterWakeCh releases tc.mu, and any prior
+// synthetic interrupt is cleared via Task.ClearSpuriousInterrupt without
+// dropping real signals, stops, freezes, kills, or external Task.Interrupt calls.
 //
 // +checklocksexclude:tc.mu
-func (tc *taskCtx) setEnterWakeCh(ch chan struct{}) {
+func (tc *taskCtx) setEnterWakeCh(ch chan struct{}, includeDeferred bool) {
 	if tc == nil {
 		return
 	}
 	tc.mu.Lock()
 	tc.enterWakeCh = ch
-	hasWork := len(tc.pending) > 0 || len(tc.deferred) > 0
+	hasWork := len(tc.pending) > 0 || (includeDeferred && len(tc.deferred) > 0)
+	clearTW := tc.taskWorkInterrupted
+	tc.taskWorkInterrupted = false
 	tc.mu.Unlock()
+	if clearTW && tc.task != nil {
+		tc.task.ClearSpuriousInterrupt()
+	}
 	if hasWork && ch != nil {
 		select {
 		case ch <- struct{}{}:
 		default:
 		}
+	}
+}
+
+// clearTaskWorkInterrupt consumes tc.taskWorkInterrupted and clears any
+// synthetic interrupt on tc.task when no real kernel interrupt is pending.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) clearTaskWorkInterrupt() {
+	if tc == nil || tc.task == nil {
+		return
+	}
+	tc.mu.Lock()
+	clearTW := tc.taskWorkInterrupted
+	tc.taskWorkInterrupted = false
+	tc.mu.Unlock()
+	if clearTW {
+		tc.task.ClearSpuriousInterrupt()
 	}
 }
 
@@ -281,6 +322,7 @@ func (tc *taskCtx) drainAllWithoutExit() []*Request {
 		tc.deferred = nil
 	}
 	tc.registered = false
+	tc.taskWorkInterrupted = false
 	tc.mu.Unlock()
 	return drained
 }
@@ -318,6 +360,7 @@ func (tc *taskCtx) markExitedAndDrain() []*Request {
 	}
 	tc.registered = false
 	tc.enterWakeCh = nil
+	tc.taskWorkInterrupted = false
 	tc.mu.Unlock()
 	return drained
 }
@@ -371,19 +414,34 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 	}
 
 	tc.pushPendingLocked(req)
-	needRegister := !tc.registered
-	if needRegister {
+	if !tc.registered {
 		tc.registered = true
+		tc.task.RegisterWork(tc)
 	}
 	wakeCh := tc.enterWakeCh
 	req.finishEnqueue()
+	notifyCoop := false
+	if wakeCh == nil && !fromSelf {
+		if r.coopTaskrun {
+			notifyCoop = true
+			// Match Linux TWA_SIGNAL_NO_IPI: skip interrupting a task running in
+			// application mode, but interrupt an owner executing in Sentry (about
+			// to block) or sleeping interruptibly, independent of ring pollers or
+			// eventfd registrations.
+			state := tc.task.TaskGoroutineState()
+			if state != kernel.TaskGoroutineRunningApp && state != kernel.TaskGoroutineNonexistent {
+				tc.taskWorkInterrupted = true
+				tc.task.Interrupt()
+			}
+		} else {
+			tc.taskWorkInterrupted = true
+			tc.task.Interrupt()
+		}
+	}
 	tc.mu.Unlock()
 
 	if req.cancelled.Load() != 0 {
 		req.spawnCancel()
-	}
-	if needRegister {
-		tc.task.RegisterWork(tc)
 	}
 	if wakeCh != nil {
 		select {
@@ -392,22 +450,9 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 		}
 		return
 	}
-	if fromSelf {
-		return
-	}
-	if r.coopTaskrun {
+	if notifyCoop {
 		r.scheduleTaskWorkNotify()
-		// Match Linux TWA_SIGNAL_NO_IPI: skip interrupting a task running in
-		// application mode, but interrupt an owner executing in Sentry (about
-		// to block) or sleeping interruptibly, independent of ring pollers or
-		// eventfd registrations.
-		state := tc.task.TaskGoroutineState()
-		if state != kernel.TaskGoroutineRunningApp && state != kernel.TaskGoroutineNonexistent {
-			tc.task.Interrupt()
-		}
-		return
 	}
-	tc.task.Interrupt()
 }
 
 // TaskWork implements kernel.TaskWorker.TaskWork. It runs non-deferred pending
@@ -415,6 +460,7 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 //
 // +checklocksexclude:tc.mu
 func (tc *taskCtx) TaskWork(t *kernel.Task) {
+	tc.clearTaskWorkInterrupt()
 	tc.drain(t, false)
 }
 
@@ -519,15 +565,14 @@ func (tc *taskCtx) requeueRemainder(rem []*Request) {
 			r.inTaskQueue.Store(1)
 		}
 	}
-	needRegister := len(tc.pending) > 0 && !tc.registered
-	if needRegister {
+	if len(tc.pending) > 0 && !tc.registered {
 		tc.registered = true
+		if tc.task != nil {
+			tc.task.RegisterWork(tc)
+		}
 	}
 	wakeCh := tc.enterWakeCh
 	tc.mu.Unlock()
-	if needRegister && tc.task != nil {
-		tc.task.RegisterWork(tc)
-	}
 	if wakeCh != nil {
 		select {
 		case wakeCh <- struct{}{}:

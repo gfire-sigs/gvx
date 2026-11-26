@@ -896,7 +896,7 @@ func TestClearEnterWakeChNotifiesDeferredRing(t *testing.T) {
 	// Install enterWakeCh, enqueue deferred work (which sees enterWakeCh != nil
 	// and skips scheduleTaskWorkNotify), then exit Wait via clearEnterWakeCh.
 	enterCh := make(chan struct{}, 1)
-	tc.setEnterWakeCh(enterCh)
+	tc.setEnterWakeCh(enterCh, true)
 	req := &Request{
 		SQE:  linux.IOUringSqe{UserData: 950},
 		ring: ring,
