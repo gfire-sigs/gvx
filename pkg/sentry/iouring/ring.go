@@ -270,6 +270,7 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 	}
 	releaseSQPollCap := func() {
 		if sqPollState != nil {
+			sqPollState.releaseCreatorRefs()
 			reg.releaseSQPollRing()
 		}
 	}

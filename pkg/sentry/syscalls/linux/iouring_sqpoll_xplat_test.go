@@ -1446,3 +1446,136 @@ func TestIOUringArmedSpliceAndDeferredCloseSurviveOwnerUnshareFiles(t *testing.T
 		return nil
 	})
 }
+
+// TestIOUringSQPollPathAfterUnshareFSAndMntNSUsesCreatorRoot verifies BL-1:
+// after a chrooted SQPOLL creator sets a non-zero umask and calls
+// unshare(CLONE_FS) and unshare(CLONE_NEWNS), SQPOLL path opcodes continue
+// resolving inside the creator's chroot and mount namespace with the creator's
+// umask rather than falling back to the global init root or umask 0.
+func TestIOUringSQPollPathAfterUnshareFSAndMntNSUsesCreatorRoot(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-unshare-fs-root")
+	h.run(t, func(task *kernel.Task) error {
+		vfsObj := h.k.VFS()
+		creds := task.Credentials()
+		groot := vfs.RootFromContext(task)
+		defer groot.DecRef(task)
+		if err := vfsObj.MkdirAt(task, creds, &vfs.PathOperation{Root: groot, Start: groot, Path: fspath.Parse("/jail")}, &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+			return fmt.Errorf("mkdir /jail: %w", err)
+		}
+		f, err := vfsObj.OpenAt(task, creds, &vfs.PathOperation{Root: groot, Start: groot, Path: fspath.Parse("/secret")}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o600})
+		if err != nil {
+			return fmt.Errorf("create /secret: %w", err)
+		}
+		f.DecRef(task)
+		jail, err := vfsObj.GetDentryAt(task, creds, &vfs.PathOperation{Root: groot, Start: groot, Path: fspath.Parse("/jail")}, &vfs.GetDentryOptions{})
+		if err != nil {
+			return fmt.Errorf("lookup /jail: %w", err)
+		}
+		defer jail.DecRef(task)
+
+		// chroot("/jail"); chdir("/"); umask(0o077).
+		task.FSContext().SetRootDirectory(task, jail)
+		task.FSContext().SetWorkingDirectory(task, jail)
+		task.FSContext().SwapUmask(0o077)
+
+		ringFD, params, ringsAddr, sqesAddr, err := setupSQPollRingForTask(task, h.scratch, 8, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 5000,
+		})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if rf := task.FDTable().Remove(task, ringFD); rf != nil {
+				rf.DecRef(task)
+			}
+		}()
+
+		secretPathAddr := h.scratch + 2048
+		if _, err := task.CopyOutBytes(secretPathAddr, []byte("/secret\x00")); err != nil {
+			return err
+		}
+		createdPathAddr := h.scratch + 2112
+		if _, err := task.CopyOutBytes(createdPathAddr, []byte("/created\x00")); err != nil {
+			return err
+		}
+
+		var tail uint32
+		submitSQPoll := func(sqe rawIOUringSQE) (linux.IOUringCqe, error) {
+			if err := putUserSQERaw(task, sqesAddr, tail&(params.SqEntries-1), sqe); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			tail++
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), tail); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			if err := waitUserCQTail(task, ringsAddr, params, tail, 5*time.Second); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			return getUserCQEByMask(task, ringsAddr, params, tail-1)
+		}
+
+		cqe, err := submitSQPoll(rawIOUringSQE{
+			opcode:   linux.IORING_OP_OPENAT,
+			fd:       linux.AT_FDCWD,
+			addr:     uint64(secretPathAddr),
+			opFlags:  linux.O_RDONLY,
+			userData: 1,
+		})
+		if err != nil {
+			return err
+		}
+		if cqe.Res != -int32(linuxerr.ENOENT.Errno()) {
+			return fmt.Errorf("control: OPENAT(/secret) inside chroot = %d, want -ENOENT", cqe.Res)
+		}
+
+		if err := task.Unshare(linux.CLONE_FS | linux.CLONE_NEWNS); err != nil {
+			return fmt.Errorf("unshare(CLONE_FS|CLONE_NEWNS): %w", err)
+		}
+
+		// After unshare(CLONE_FS|CLONE_NEWNS), /secret outside /jail must remain
+		// inaccessible via SQPOLL OPENAT.
+		cqe, err = submitSQPoll(rawIOUringSQE{
+			opcode:   linux.IORING_OP_OPENAT,
+			fd:       linux.AT_FDCWD,
+			addr:     uint64(secretPathAddr),
+			opFlags:  linux.O_RDONLY,
+			userData: 2,
+		})
+		if err != nil {
+			return err
+		}
+		if cqe.Res != -int32(linuxerr.ENOENT.Errno()) {
+			return fmt.Errorf("after unshare(CLONE_FS|CLONE_NEWNS): SQPOLL OPENAT(/secret) = %d, want -ENOENT", cqe.Res)
+		}
+
+		// Creating /created inside /jail must honor the creator's 0o077 umask.
+		cqe, err = submitSQPoll(rawIOUringSQE{
+			opcode:   linux.IORING_OP_OPENAT,
+			fd:       linux.AT_FDCWD,
+			addr:     uint64(createdPathAddr),
+			length:   0o666,
+			opFlags:  linux.O_CREAT | linux.O_RDWR,
+			userData: 3,
+		})
+		if err != nil {
+			return err
+		}
+		if cqe.Res < 0 {
+			return fmt.Errorf("SQPOLL OPENAT(/created) = %d, want >= 0", cqe.Res)
+		}
+		createdFD := task.GetFile(cqe.Res)
+		if createdFD == nil {
+			return fmt.Errorf("GetFile(created=%d) nil", cqe.Res)
+		}
+		defer createdFD.DecRef(task)
+		st, err := createdFD.Stat(task, vfs.StatOptions{Mask: linux.STATX_MODE})
+		if err != nil {
+			return fmt.Errorf("Stat(/created): %w", err)
+		}
+		if gotMode := st.Mode & 0o777; gotMode != 0o600 {
+			return fmt.Errorf("created file mode after unshare(CLONE_FS) = %#o, want 0o600 (umask 0o077)", gotMode)
+		}
+		return nil
+	})
+}

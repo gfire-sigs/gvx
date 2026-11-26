@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/futex"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
@@ -40,6 +41,7 @@ import (
 type capturedIdentity struct {
 	k        *kernel.Kernel
 	tg       *kernel.ThreadGroup
+	pidns    *kernel.PIDNamespace
 	creds    *auth.Credentials
 	mm       *mm.MemoryManager
 	fdTable  *kernel.FDTable
@@ -109,13 +111,21 @@ func captureIdentity(ctx context.Context, t *kernel.Task, holdMM, holdFD, holdFS
 // credentials across all execution sites.
 func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride *auth.Credentials, holdMM, holdFD, holdFS bool) (capturedIdentity, error) {
 	if t == nil {
+		if holdMM {
+			return capturedIdentity{}, linuxerr.EFAULT
+		}
+		if holdFS {
+			return capturedIdentity{}, linuxerr.ENOENT
+		}
 		creds := credsOverride
 		if creds == nil {
 			creds = auth.CredentialsFromContext(ctx)
 		}
 		id := capturedIdentity{
-			k:     kernel.KernelFromContext(ctx),
-			creds: creds,
+			k:      kernel.KernelFromContext(ctx),
+			pidns:  kernel.PIDNamespaceFromContext(ctx),
+			creds:  creds,
+			limits: limits.FromContext(ctx),
 		}
 		if id.k != nil {
 			id.memCgID = pgalloc.MemoryCgroupIDFromContext(ctx)
@@ -130,6 +140,7 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 	id := capturedIdentity{
 		k:        t.Kernel(),
 		tg:       t.ThreadGroup(),
+		pidns:    t.PIDNamespace(),
 		creds:    creds,
 		limits:   t.Limits(),
 		futexMgr: t.Futex(),
@@ -155,16 +166,26 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 	}
 
 	if holdFS {
-		if fsCtx := t.FSContext(); fsCtx != nil {
-			id.root = fsCtx.RootDirectory()
-			id.wd = fsCtx.WorkingDirectory()
-			id.umask = uint32(fsCtx.Umask())
-			id.hasFS = true
+		fsCtx := t.FSContext()
+		if fsCtx == nil {
+			id.release(t)
+			return capturedIdentity{}, linuxerr.ENOENT
 		}
-		if mntns := vfs.MountNamespaceFromContext(t); mntns != nil {
-			id.mntns = mntns
-			id.hasMntNS = true
+		id.root = fsCtx.RootDirectory()
+		id.wd = fsCtx.WorkingDirectory()
+		id.umask = uint32(fsCtx.Umask())
+		id.hasFS = true
+		if !id.root.Ok() || !id.wd.Ok() {
+			id.release(t)
+			return capturedIdentity{}, linuxerr.ENOENT
 		}
+		mntns := vfs.MountNamespaceFromContext(t)
+		if mntns == nil {
+			id.release(t)
+			return capturedIdentity{}, linuxerr.ENOENT
+		}
+		id.mntns = mntns
+		id.hasMntNS = true
 	}
 
 	return id, nil
@@ -250,54 +271,101 @@ func (w *workerContext) Err() error {
 }
 
 // Value implements context.Context.Value.
+//
+// Fail-closed identity rule (BL-1):
+// Every task-identity key is served exclusively from w.id and never delegates
+// to w.Context (Kernel.SupervisorContext), so missing or uncaptured identity
+// fails closed rather than falling back to global init root, root credentials,
+// root namespaces, unlimited rlimits, or supervisor ptrace privileges. Only
+// sandbox-global non-identity infrastructure keys delegate to w.Context.
 func (w *workerContext) Value(key any) any {
-	if w.id != nil {
-		switch key {
-		case auth.CtxCredentials:
-			if w.id.creds != nil {
-				return w.id.creds
-			}
-		case auth.CtxThreadGroupID:
-			return w.id.tgid
-		case limits.CtxLimits:
-			if w.id.limits != nil {
-				return w.id.limits
-			}
-		case pgalloc.CtxMemoryCgroupID:
-			return w.id.memCgID
-		case vfs.CtxRoot:
-			if w.id.root.Ok() {
-				w.id.root.IncRef()
-				return w.id.root
-			}
-		case vfs.CtxWorkingDirectory:
-			if w.id.wd.Ok() {
-				w.id.wd.IncRef()
-				return w.id.wd
-			}
-		case vfs.CtxMountNamespace:
-			if w.id.mntns != nil {
-				w.id.mntns.IncRef()
-				return w.id.mntns
-			}
-		case kernel.CtxKernel:
-			if w.id.k != nil {
-				return w.id.k
-			}
-		case linux.CtxSignalNoInfoFunc:
-			k := w.id.k
-			tg := w.id.tg
-			return func(sig linux.Signal) error {
-				if k == nil || tg == nil {
-					return nil
-				}
-				return k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{
-					Signo: int32(sig),
-				})
-			}
+	switch key {
+	// Task-identity keys: fail closed when w.id lacks a captured value.
+	case auth.CtxCredentials:
+		if w.id != nil {
+			return w.id.creds
 		}
+		return nil
+	case auth.CtxThreadGroupID:
+		if w.id != nil {
+			return w.id.tgid
+		}
+		return int32(0)
+	case limits.CtxLimits:
+		if w.id != nil {
+			return w.id.limits
+		}
+		return nil
+	case pgalloc.CtxMemoryCgroupID:
+		if w.id != nil {
+			return w.id.memCgID
+		}
+		return uint32(0)
+	case vfs.CtxRoot:
+		if w.id != nil && w.id.root.Ok() {
+			w.id.root.IncRef()
+			return w.id.root
+		}
+		return vfs.VirtualDentry{}
+	case vfs.CtxWorkingDirectory:
+		if w.id != nil && w.id.wd.Ok() {
+			w.id.wd.IncRef()
+			return w.id.wd
+		}
+		return vfs.VirtualDentry{}
+	case vfs.CtxMountNamespace:
+		if w.id != nil && w.id.mntns != nil {
+			w.id.mntns.IncRef()
+			return w.id.mntns
+		}
+		return nil
+	case kernel.CtxPIDNamespace:
+		if w.id != nil {
+			return w.id.pidns
+		}
+		return nil
+	case kernel.CtxCanTrace:
+		return func(*kernel.Task, bool) bool { return false }
+	case kernel.CtxTask, kernel.CtxUTSNamespace:
+		return nil
+	case linux.CtxSignalNoInfoFunc:
+		if w.id == nil || w.id.k == nil || w.id.tg == nil {
+			return nil
+		}
+		k := w.id.k
+		tg := w.id.tg
+		return func(sig linux.Signal) error {
+			return k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{
+				Signo: int32(sig),
+			})
+		}
+
+	// Sandbox-global non-identity infrastructure keys.
+	case kernel.CtxKernel:
+		if w.id != nil && w.id.k != nil {
+			return w.id.k
+		}
+		return nil
+	case pgalloc.CtxMemoryFile:
+		if w.id != nil && w.id.k != nil {
+			return w.id.k.MemoryFile()
+		}
+		return nil
+	case ktime.CtxRealtimeClock:
+		if w.id != nil && w.id.k != nil {
+			return w.id.k.RealtimeClock()
+		}
+		return nil
+
+	// Remaining sandbox-global infrastructure keys (uniqueid, unimpl, cpuid,
+	// platform) only; every other key (including IPC/net namespaces and unknown
+	// keys) fails closed to nil.
+	default:
+		if w.id != nil && w.id.k != nil {
+			return w.id.k.SupervisorInfraValue(key)
+		}
+		return nil
 	}
-	return w.Context.Value(key)
 }
 
 // Interrupt cancels any current or future Block call on w.

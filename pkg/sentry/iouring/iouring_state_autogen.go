@@ -183,6 +183,7 @@ func (id *capturedIdentity) StateFields() []string {
 	return []string{
 		"k",
 		"tg",
+		"pidns",
 		"creds",
 		"mm",
 		"fdTable",
@@ -208,21 +209,22 @@ func (id *capturedIdentity) StateSave(stateSinkObject state.Sink) {
 	id.beforeSave()
 	stateSinkObject.Save(0, &id.k)
 	stateSinkObject.Save(1, &id.tg)
-	stateSinkObject.Save(2, &id.creds)
-	stateSinkObject.Save(3, &id.mm)
-	stateSinkObject.Save(4, &id.fdTable)
-	stateSinkObject.Save(5, &id.root)
-	stateSinkObject.Save(6, &id.wd)
-	stateSinkObject.Save(7, &id.mntns)
-	stateSinkObject.Save(8, &id.limits)
-	stateSinkObject.Save(9, &id.futexMgr)
-	stateSinkObject.SaveUint32(10, &id.memCgID)
-	stateSinkObject.SaveInt32(11, &id.tgid)
-	stateSinkObject.SaveUint32(12, &id.umask)
-	stateSinkObject.SaveBool(13, &id.hasMM)
-	stateSinkObject.SaveBool(14, &id.hasFD)
-	stateSinkObject.SaveBool(15, &id.hasFS)
-	stateSinkObject.SaveBool(16, &id.hasMntNS)
+	stateSinkObject.Save(2, &id.pidns)
+	stateSinkObject.Save(3, &id.creds)
+	stateSinkObject.Save(4, &id.mm)
+	stateSinkObject.Save(5, &id.fdTable)
+	stateSinkObject.Save(6, &id.root)
+	stateSinkObject.Save(7, &id.wd)
+	stateSinkObject.Save(8, &id.mntns)
+	stateSinkObject.Save(9, &id.limits)
+	stateSinkObject.Save(10, &id.futexMgr)
+	stateSinkObject.SaveUint32(11, &id.memCgID)
+	stateSinkObject.SaveInt32(12, &id.tgid)
+	stateSinkObject.SaveUint32(13, &id.umask)
+	stateSinkObject.SaveBool(14, &id.hasMM)
+	stateSinkObject.SaveBool(15, &id.hasFD)
+	stateSinkObject.SaveBool(16, &id.hasFS)
+	stateSinkObject.SaveBool(17, &id.hasMntNS)
 }
 
 func (id *capturedIdentity) afterLoad(context.Context) {}
@@ -231,21 +233,22 @@ func (id *capturedIdentity) afterLoad(context.Context) {}
 func (id *capturedIdentity) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &id.k)
 	stateSourceObject.Load(1, &id.tg)
-	stateSourceObject.Load(2, &id.creds)
-	stateSourceObject.Load(3, &id.mm)
-	stateSourceObject.Load(4, &id.fdTable)
-	stateSourceObject.Load(5, &id.root)
-	stateSourceObject.Load(6, &id.wd)
-	stateSourceObject.Load(7, &id.mntns)
-	stateSourceObject.Load(8, &id.limits)
-	stateSourceObject.Load(9, &id.futexMgr)
-	stateSourceObject.LoadUint32(10, &id.memCgID)
-	stateSourceObject.LoadInt32(11, &id.tgid)
-	stateSourceObject.LoadUint32(12, &id.umask)
-	stateSourceObject.LoadBool(13, &id.hasMM)
-	stateSourceObject.LoadBool(14, &id.hasFD)
-	stateSourceObject.LoadBool(15, &id.hasFS)
-	stateSourceObject.LoadBool(16, &id.hasMntNS)
+	stateSourceObject.Load(2, &id.pidns)
+	stateSourceObject.Load(3, &id.creds)
+	stateSourceObject.Load(4, &id.mm)
+	stateSourceObject.Load(5, &id.fdTable)
+	stateSourceObject.Load(6, &id.root)
+	stateSourceObject.Load(7, &id.wd)
+	stateSourceObject.Load(8, &id.mntns)
+	stateSourceObject.Load(9, &id.limits)
+	stateSourceObject.Load(10, &id.futexMgr)
+	stateSourceObject.LoadUint32(11, &id.memCgID)
+	stateSourceObject.LoadInt32(12, &id.tgid)
+	stateSourceObject.LoadUint32(13, &id.umask)
+	stateSourceObject.LoadBool(14, &id.hasMM)
+	stateSourceObject.LoadBool(15, &id.hasFD)
+	stateSourceObject.LoadBool(16, &id.hasFS)
+	stateSourceObject.LoadBool(17, &id.hasMntNS)
 }
 
 func (m *regionMappable) StateTypeName() string {

@@ -15,12 +15,42 @@
 package kernel
 
 import (
+	"reflect"
+
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
+
+// SupervisorInfraValue returns the value for sandbox-global non-identity
+// infrastructure keys from k.SupervisorContext(), and nil for every
+// task-identity key (credentials, filesystem root/cwd, mount/PID/UTS/IPC/net
+// namespaces, limits, ptrace, or unknown keys) so off-task workers fail closed
+// without invoking SupervisorContext().Value on refcounted root namespaces.
+func (k *Kernel) SupervisorInfraValue(key any) any {
+	if k == nil || key == nil {
+		return nil
+	}
+	switch key {
+	case CtxKernel, platform.CtxPlatform:
+		return k
+	}
+	t := reflect.TypeOf(key)
+	if t == nil {
+		return nil
+	}
+	switch t.PkgPath() {
+	case "z.gfire.dev/gvx/pkg/sentry/uniqueid",
+		"z.gfire.dev/gvx/pkg/sentry/unimpl",
+		"z.gfire.dev/gvx/pkg/cpuid":
+		return k.SupervisorContext().Value(key)
+	default:
+		return nil
+	}
+}
 
 // OverrideCredentials temporarily installs creds on t for the duration of an
 // io_uring request with a registered personality or submit-time credentials,

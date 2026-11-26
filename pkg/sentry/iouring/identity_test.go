@@ -24,7 +24,11 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
+	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 func TestIdentityLimitsAreScopedToKernel(t *testing.T) {
@@ -461,4 +465,58 @@ func TestConcurrentPersonalityAndWorkerCapRace(t *testing.T) {
 	}
 	workDone.Wait()
 	wg.Wait()
+}
+
+// TestWorkerContextFailsClosedForMissingIdentity verifies BL-1: a workerContext
+// backed by Kernel.SupervisorContext never leaks supervisor credentials, global
+// init root/cwd/mount namespace, root PID/UTS/IPC/net namespaces, unlimited
+// limits, or supervisor ptrace permission when capturedIdentity lacks them.
+func TestWorkerContextFailsClosedForMissingIdentity(t *testing.T) {
+	_, k, _, _ := newTestEnv(t, "iouring-worker-fail-closed")
+	w := newWorkerContext(&capturedIdentity{k: k})
+
+	if got := auth.CredentialsFromContext(w); got != nil {
+		t.Fatalf("CredentialsFromContext = %v, want nil", got)
+	}
+	if got := vfs.RootFromContext(w); got.Ok() {
+		got.DecRef(w)
+		t.Fatalf("RootFromContext = %v, want invalid VirtualDentry", got)
+	}
+	if got := vfs.WorkingDirectoryFromContext(w); got.Ok() {
+		got.DecRef(w)
+		t.Fatalf("WorkingDirectoryFromContext = %v, want invalid VirtualDentry", got)
+	}
+	if got := vfs.MountNamespaceFromContext(w); got != nil {
+		got.DecRef(w)
+		t.Fatalf("MountNamespaceFromContext = %v, want nil", got)
+	}
+	if got := limits.FromContext(w); got != nil {
+		t.Fatalf("limits.FromContext = %v, want nil", got)
+	}
+	if got := kernel.PIDNamespaceFromContext(w); got != nil {
+		t.Fatalf("PIDNamespaceFromContext = %v, want nil", got)
+	}
+	if got := w.Value(kernel.CtxUTSNamespace); got != nil {
+		t.Fatalf("CtxUTSNamespace = %v, want nil", got)
+	}
+	if fn, ok := w.Value(kernel.CtxCanTrace).(func(*kernel.Task, bool) bool); !ok || fn(nil, false) {
+		t.Fatalf("CtxCanTrace allowed tracing or wrong type (ok=%v)", ok)
+	}
+	if got := w.Value(kernel.CtxTask); got != nil {
+		t.Fatalf("CtxTask = %v, want nil", got)
+	}
+	if got := linux.SignalNoInfoFuncFromContext(w); got != nil {
+		t.Fatal("SignalNoInfoFuncFromContext != nil, want nil")
+	}
+	if got := w.Value("unknown-custom-key"); got != nil {
+		t.Fatalf("unknown key = %v, want nil", got)
+	}
+
+	// Non-identity sandbox-global infrastructure keys still resolve.
+	if got := kernel.KernelFromContext(w); got != k {
+		t.Fatalf("KernelFromContext = %p, want %p", got, k)
+	}
+	if got := pgalloc.MemoryFileFromContext(w); got == nil {
+		t.Fatal("MemoryFileFromContext = nil, want kernel MemoryFile")
+	}
 }

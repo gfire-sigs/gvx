@@ -100,12 +100,15 @@ type sqPoll struct {
 	dropCtx context.Context
 
 	// Immutable creator identity metadata captured at io_uring_setup.
-	// Refcounted objects (creatorMM, creatorFDTable, creatorFSContext,
-	// creatorMntNS) are stored without holding long-lived references so no
-	// reference cycle prevents Ring.Release on close, exit, or execve; each
+	// creatorMM and creatorFDTable are stored without long-lived references so
+	// no reference cycle prevents Ring.Release on close, exit, or execve; each
 	// batch or async request acquires temporary references via IncUsers or
-	// TryIncRef.
+	// TryIncRef. creatorFSContext and creatorMntNS hold real references for the
+	// life of sqPoll (neither references Ring or FDTable) so unshare(CLONE_FS)
+	// or unshare(CLONE_NEWNS) never drops the creator's chroot, cwd, umask, or
+	// mount namespace while SQPOLL is live (BL-1).
 	creatorTG        *kernel.ThreadGroup
+	creatorPIDNS     *kernel.PIDNamespace
 	creatorCreds     *auth.Credentials
 	creatorLimits    *limits.LimitSet
 	creatorFutex     *futex.Manager
@@ -354,6 +357,7 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 	t := kernel.TaskFromContext(ctx)
 	if t != nil {
 		sp.creatorTG = t.ThreadGroup()
+		sp.creatorPIDNS = t.PIDNamespace()
 		sp.creatorCreds = t.Credentials()
 		sp.creatorLimits = t.Limits()
 		sp.creatorFutex = t.Futex()
@@ -361,15 +365,21 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 		sp.creatorTGID = int32(t.ThreadGroup().ID())
 		sp.creatorMM = t.MemoryManager()
 		sp.creatorFDTable = t.FDTable()
-		sp.creatorFSContext = t.FSContext()
+		if fsCtx := t.FSContext(); fsCtx != nil {
+			fsCtx.IncRef()
+			sp.creatorFSContext = fsCtx
+		}
 		if mntns := vfs.MountNamespaceFromContext(t); mntns != nil {
+			// MountNamespaceFromContext already acquires a reference.
 			sp.creatorMntNS = mntns
-			mntns.DecRef(t)
 		}
 		sp.ownerTask = t
 	} else {
+		sp.creatorPIDNS = kernel.PIDNamespaceFromContext(ctx)
 		sp.creatorCreds = auth.CredentialsFromContext(ctx)
+		sp.creatorLimits = limits.FromContext(ctx)
 		sp.creatorMemCgID = pgalloc.MemoryCgroupIDFromContext(ctx)
+		sp.creatorMntNS = vfs.MountNamespaceFromContext(ctx)
 	}
 
 	return sp, nil
@@ -440,8 +450,31 @@ func (r *Ring) stopSQPoll(ctx context.Context) {
 	}
 }
 
-// releaseSQPollResources clears ownerTask and releases the sandbox
-// MaxSQPollRings cap slot once during Ring.Release.
+// releaseCreatorRefs drops the long-lived creatorFSContext and creatorMntNS
+// references held by sp. Safe to call after stopSQPoll finishes or on setup
+// failure before startSQPoll runs.
+func (sp *sqPoll) releaseCreatorRefs() {
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	fsCtx := sp.creatorFSContext
+	mntns := sp.creatorMntNS
+	sp.creatorFSContext = nil
+	sp.creatorMntNS = nil
+	sp.mu.Unlock()
+
+	if fsCtx != nil {
+		fsCtx.DecRef(sp.sctx)
+	}
+	if mntns != nil {
+		mntns.DecRef(sp.sctx)
+	}
+}
+
+// releaseSQPollResources clears ownerTask, drops creator FS/mount namespace
+// references, and releases the sandbox MaxSQPollRings cap slot once during
+// Ring.Release.
 func (r *Ring) releaseSQPollResources() {
 	sp := r.sqPoll
 	if sp == nil {
@@ -453,6 +486,7 @@ func (r *Ring) releaseSQPollResources() {
 	sp.capReleased = true
 	sp.mu.Unlock()
 
+	sp.releaseCreatorRefs()
 	if releaseCap {
 		r.registry.releaseSQPollRing()
 	}
@@ -758,6 +792,7 @@ func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
 	baseID := capturedIdentity{
 		k:        sp.ring.k,
 		tg:       sp.creatorTG,
+		pidns:    sp.creatorPIDNS,
 		creds:    sp.creatorCreds,
 		limits:   sp.creatorLimits,
 		futexMgr: sp.creatorFutex,
@@ -841,6 +876,7 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 	id := capturedIdentity{
 		k:        r.k,
 		tg:       sp.creatorTG,
+		pidns:    sp.creatorPIDNS,
 		creds:    creds,
 		limits:   sp.creatorLimits,
 		futexMgr: sp.creatorFutex,
@@ -862,20 +898,21 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 	}
 
 	if needFS {
-		if sp.creatorFSContext != nil && sp.creatorFSContext.TryIncRef() {
-			id.root = sp.creatorFSContext.RootDirectory()
-			id.wd = sp.creatorFSContext.WorkingDirectory()
-			id.umask = uint32(sp.creatorFSContext.Umask())
-			id.hasFS = true
-			// Drop the temporary FSContext reference through deferredDrops so
-			// busyWG is never held across an external DecRef.
-			fsCtx := sp.creatorFSContext
-			sub.deferDrop(droppedRefs{args: fsCtxReleaseArg{fsCtx: fsCtx}})
+		if sp.creatorFSContext == nil || sp.creatorMntNS == nil {
+			id.release(sp.sctx)
+			return linuxerr.ENOENT
 		}
-		if sp.creatorMntNS != nil && sp.creatorMntNS.TryIncRef() {
-			id.mntns = sp.creatorMntNS
-			id.hasMntNS = true
+		id.root = sp.creatorFSContext.RootDirectory()
+		id.wd = sp.creatorFSContext.WorkingDirectory()
+		id.umask = uint32(sp.creatorFSContext.Umask())
+		id.hasFS = true
+		if !id.root.Ok() || !id.wd.Ok() {
+			id.release(sp.sctx)
+			return linuxerr.ENOENT
 		}
+		sp.creatorMntNS.IncRef()
+		id.mntns = sp.creatorMntNS
+		id.hasMntNS = true
 	}
 
 	req.id = id
@@ -885,16 +922,6 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 		req.ownerTaskCtx = r.registry.acquireTaskCtx(owner)
 	}
 	return nil
-}
-
-type fsCtxReleaseArg struct {
-	fsCtx *kernel.FSContext
-}
-
-func (a fsCtxReleaseArg) Release(ctx context.Context) {
-	if a.fsCtx != nil {
-		a.fsCtx.DecRef(ctx)
-	}
 }
 
 // hasPendingSQ reports whether at least one unconsumed SQE is visible in r.
