@@ -542,27 +542,30 @@ func (r *Ring) hasInflightTrackedInChainLocked(req *Request) bool {
 
 // survivesTaskExitLocked reports whether req may survive normal owner thread
 // exit (cancelAll == false) without touching the exiting task, its descriptor
-// table, or an unpinned MemoryManager. Standalone timeouts, regular-file worker
-// requests (pinned via capturedIdentity), non-ring POLL_ADD requests (whose
-// post-exit wakes run on fallback workers), and link timeouts attached to a
-// surviving request stay alive until completion or Ring.Release, matching Linux
+// table, or an unpinned MemoryManager, and without pinning a Ring VMA across
+// process exit. Standalone timeouts, regular-file worker requests (which run
+// to completion in workerPool on submit-time file and MM references), non-ring
+// POLL_ADD requests (whose post-exit wakes run on fallback workers), link
+// timeouts attached to a surviving request, and non-tracked DEFER_TASKRUN
+// requests whose owner thread group still has live tasks stay alive until
+// completion or Ring.Release, matching Linux
 // io_uring_cancel_generic(cancel_all=false) (io_uring/io_uring.c:3149-3229).
+// When the last task of a thread group exits (tgAlive == false), parked
+// DEFER_TASKRUN requests holding req.id.hasMM are cancelled so mm.IncUsers()
+// cannot form a permanent Ring <-> MM VMA reference cycle.
 //
 // +checklocks:r.mu
-func (r *Ring) survivesTaskExitLocked(req *Request) bool {
+func (r *Ring) survivesTaskExitLocked(req *Request, tgAlive bool) bool {
 	if req.drainSlot > 0 || r.hasInflightTrackedInChainLocked(req) {
 		return false
 	}
 	switch {
 	case r.deferTaskrun:
-		// On DEFER_TASKRUN rings, non-tracked requests survive issuer exit
-		// without posting CQEs; no other task can run their task work (EEXIST)
-		// and Ring.Release cancels them on teardown (Linux io_uring.c:3149).
-		return true
+		return tgAlive || !req.id.hasMM
 	case req.SQE.Opcode == linux.IORING_OP_TIMEOUT:
 		return true
 	case req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT:
-		return req.linkMaster != nil && r.survivesTaskExitLocked(req.linkMaster)
+		return req.linkMaster != nil && r.survivesTaskExitLocked(req.linkMaster, tgAlive)
 	case req.isRegular && req.dispatchedSite == siteWorker && req.desc.Caps&OpCapNeedFDTable == 0:
 		return true
 	case req.SQE.Opcode == linux.IORING_OP_POLL_ADD:
@@ -582,6 +585,7 @@ func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task, cancelA
 	if t == nil {
 		return
 	}
+	tgAlive := t.ThreadGroup() != nil && t.ThreadGroup().HasNonExitingTasks()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -592,7 +596,7 @@ func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task, cancelA
 		if req.ownerTask != t {
 			continue
 		}
-		if !cancelAll && r.survivesTaskExitLocked(req) {
+		if !cancelAll && r.survivesTaskExitLocked(req, tgAlive) {
 			continue
 		}
 		owned = append(owned, req)

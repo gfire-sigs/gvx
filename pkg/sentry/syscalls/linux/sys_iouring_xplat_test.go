@@ -4423,11 +4423,13 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 		ringFD    int32
 		params    linux.IOUringParams
 		ringsAddr hostarch.Addr
+		sqesAddr  hostarch.Addr
 		efd       int32
+		sibTask   *kernel.Task
 	)
 	h.run(t, func(task *kernel.Task) error {
 		var err error
-		ringFD, params, ringsAddr, _, err = setupRingForTask(
+		ringFD, params, ringsAddr, sqesAddr, err = setupRingForTask(
 			task, h.scratch, 8,
 			linux.IORING_SETUP_NO_SQARRAY|linux.IORING_SETUP_SINGLE_ISSUER|linux.IORING_SETUP_DEFER_TASKRUN|linux.IORING_SETUP_R_DISABLED, 0,
 		)
@@ -4439,13 +4441,107 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 			return fmt.Errorf("eventfd2: %w", err)
 		}
 		efd = int32(v)
+		tid, _, err := task.Clone(&linux.CloneArgs{
+			Flags: linux.CLONE_VM | linux.CLONE_FS | linux.CLONE_FILES | linux.CLONE_SIGHAND | linux.CLONE_THREAD,
+		})
+		if err != nil {
+			return fmt.Errorf("Clone sibling thread: %w", err)
+		}
+		sibTask = task.PIDNamespace().TaskWithID(tid)
+		if sibTask == nil {
+			return fmt.Errorf("missing cloned sibling task tid=%d", tid)
+		}
 		return nil
 	})
 
-	// Spawn a child task that enables the ring, arms READ(efd), and exits.
+	// 1. Sibling thread in the same ThreadGroup enables the ring, arms
+	//    READ(efd), and exits. Because the thread group remains alive, the
+	//    non-tracked DEFER_TASKRUN request stays parked without posting a CQE,
+	//    and the leader's GETEVENTS returns -EEXIST.
+	sibDone := make(chan error, 1)
+	sibTask.RegisterWork(ioUringTaskWork(func(st *kernel.Task) {
+		defer func() {
+			st.PrepareExit(linux.WaitStatusExit(0))
+		}()
+		if _, _, err := ioUringRegisterXplat(st, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_ENABLE_RINGS},
+		}); err != nil {
+			sibDone <- fmt.Errorf("ENABLE_RINGS: %w", err)
+			return
+		}
+		if err := putUserSQE(st, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              efd,
+			AddrOrSpliceOff: uint64(h.scratch + 0x500),
+			Len:             8,
+			UserData:        7801,
+		}); err != nil {
+			sibDone <- err
+			return
+		}
+		if err := putUserU32(st, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			sibDone <- err
+			return
+		}
+		if n, _, err := ioUringEnterXplat(st, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1},
+		}); err != nil || n != 1 {
+			sibDone <- fmt.Errorf("sibling submit = (%d, %v)", n, err)
+			return
+		}
+		sibDone <- nil
+	}))
+	sibTask.Interrupt()
+	select {
+	case err := <-sibDone:
+		if err != nil {
+			t.Fatalf("sibling setup: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for sibling setup")
+	}
+
+	// Wait for sibling thread to finish exiting.
+	deadline := time.Now().Add(5 * time.Second)
+	for sibTask.ExitState() == kernel.TaskExitNone && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(10 * time.Millisecond)
+
+	h.run(t, func(task *kernel.Task) error {
+		eFile := task.GetFile(efd)
+		if eFile == nil {
+			return fmt.Errorf("missing efd")
+		}
+		defer eFile.DecRef(task)
+		var one [8]byte
+		hostarch.ByteOrder.PutUint64(one[:], 1)
+		if _, err := eFile.Write(task, usermem.BytesIOSequence(one[:]), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		// CQ must stay empty so io_uring_wait_cqe enters io_uring_enter and gets EEXIST.
+		cqTail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
+		if err != nil {
+			return err
+		}
+		if cqTail != 0 {
+			return fmt.Errorf("cq.tail = %d after sibling exit and eventfd write, want 0", cqTail)
+		}
+		_, _, err = ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
+		})
+		if !linuxerr.Equals(linuxerr.EEXIST, err) {
+			return fmt.Errorf("GETEVENTS from non-issuer = %v, want EEXIST", err)
+		}
+		return nil
+	})
+
+	// 2. Single-threaded child process creates its own DEFER_TASKRUN ring,
+	//    maps it, arms READ(efd), and exits without closing the ring. Group
+	//    exit must cancel the hasMM request so the Ring <-> MM VMA cycle
+	//    breaks and Ring.Release runs (pollfree regression).
 	sctx := h.k.SupervisorContext()
-	fdt := h.task.FDTable()
-	fdt.IncRef()
+	fdt := h.task.FDTable().Fork(sctx, math.MaxInt32)
 	mntns := h.task.MountNamespace()
 	mntns.IncRef()
 	childTG, childTID, err := h.k.CreateProcess(kernel.CreateProcessArgs{
@@ -4474,14 +4570,8 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 		defer func() {
 			ct.PrepareExit(linux.WaitStatusExit(0))
 		}()
-		if _, _, err := ioUringRegisterXplat(ct, ioUringRegisterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_ENABLE_RINGS},
-		}); err != nil {
-			childDone <- fmt.Errorf("ENABLE_RINGS: %w", err)
-			return
-		}
-		bufAddr, err := ct.MemoryManager().MMap(ct, memmap.MMapOpts{
-			Length:   uint64(hostarch.PageSize),
+		scratch, err := ct.MemoryManager().MMap(ct, memmap.MMapOpts{
+			Length:   uint64(2 * hostarch.PageSize),
 			Private:  true,
 			Perms:    hostarch.ReadWrite,
 			MaxPerms: hostarch.ReadWrite,
@@ -4490,64 +4580,35 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 			childDone <- err
 			return
 		}
-		rFile := ct.GetFile(ringFD)
-		if rFile == nil {
-			childDone <- fmt.Errorf("child GetFile(ringFD) nil")
-			return
-		}
-		defer rFile.DecRef(ct)
-		ringsOpts := memmap.MMapOpts{
-			Length:   uint64(hostarch.PageSize),
-			Offset:   linux.IORING_OFF_SQ_RING,
-			Perms:    hostarch.ReadWrite,
-			MaxPerms: hostarch.ReadWrite,
-		}
-		if err := rFile.ConfigureMMap(ct, &ringsOpts); err != nil {
-			childDone <- err
-			return
-		}
-		cRings, err := ct.MemoryManager().MMap(ct, ringsOpts)
-		if ringsOpts.MappingIdentity != nil {
-			ringsOpts.MappingIdentity.DecRef(ct)
-		}
+		cRingFD, cParams, cRings, cSQEs, err := setupRingForTask(
+			ct, scratch, 4,
+			linux.IORING_SETUP_NO_SQARRAY|linux.IORING_SETUP_SINGLE_ISSUER|linux.IORING_SETUP_DEFER_TASKRUN, 0,
+		)
 		if err != nil {
 			childDone <- err
 			return
 		}
-		sqesOpts := memmap.MMapOpts{
-			Length:   uint64(hostarch.PageSize),
-			Offset:   linux.IORING_OFF_SQES,
-			Perms:    hostarch.ReadWrite,
-			MaxPerms: hostarch.ReadWrite,
-		}
-		if err := rFile.ConfigureMMap(ct, &sqesOpts); err != nil {
-			childDone <- err
-			return
-		}
-		cSQEs, err := ct.MemoryManager().MMap(ct, sqesOpts)
-		if sqesOpts.MappingIdentity != nil {
-			sqesOpts.MappingIdentity.DecRef(ct)
-		}
+		v, _, err := Eventfd2(ct, 0, arch.SyscallArguments{{Value: 0}, {Value: 0}})
 		if err != nil {
 			childDone <- err
 			return
 		}
 		if err := putUserSQE(ct, cSQEs, 0, linux.IOUringSqe{
 			Opcode:          linux.IORING_OP_READ,
-			Fd:              efd,
-			AddrOrSpliceOff: uint64(bufAddr),
+			Fd:              int32(v),
+			AddrOrSpliceOff: uint64(scratch + hostarch.Addr(hostarch.PageSize)),
 			Len:             8,
-			UserData:        7801,
+			UserData:        7802,
 		}); err != nil {
 			childDone <- err
 			return
 		}
-		if err := putUserU32(ct, cRings+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+		if err := putUserU32(ct, cRings+hostarch.Addr(cParams.SqOff.Tail), 1); err != nil {
 			childDone <- err
 			return
 		}
 		if n, _, err := ioUringEnterXplat(ct, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1},
+			{Value: uintptr(cRingFD)}, {Value: 1},
 		}); err != nil || n != 1 {
 			childDone <- fmt.Errorf("child submit = (%d, %v)", n, err)
 			return
@@ -4565,35 +4626,27 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 	}
 	_ = h.k.SendExternalSignalThreadGroup(childTG, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
 
+	// Close and unmap parent's ring so only the child's ring could block
+	// QuiesceForSave if group exit failed to break the Ring <-> MM cycle.
 	h.run(t, func(task *kernel.Task) error {
-		// Wait briefly for child exit hook to run, then signal efd.
-		time.Sleep(10 * time.Millisecond)
-		eFile := task.GetFile(efd)
-		if eFile == nil {
-			return fmt.Errorf("missing efd")
+		if f := task.FDTable().Remove(task, ringFD); f != nil {
+			f.DecRef(task)
 		}
-		defer eFile.DecRef(task)
-		var one [8]byte
-		hostarch.ByteOrder.PutUint64(one[:], 1)
-		if _, err := eFile.Write(task, usermem.BytesIOSequence(one[:]), vfs.WriteOptions{}); err != nil {
-			return err
-		}
-		// CQ must stay empty so io_uring_wait_cqe enters io_uring_enter and gets EEXIST.
-		cqTail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
-		if err != nil {
-			return err
-		}
-		if cqTail != 0 {
-			return fmt.Errorf("cq.tail = %d after issuer exit and eventfd write, want 0", cqTail)
-		}
-		_, _, err = ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
-		})
-		if !linuxerr.Equals(linuxerr.EEXIST, err) {
-			return fmt.Errorf("GETEVENTS from non-issuer = %v, want EEXIST", err)
-		}
+		_ = task.MemoryManager().MUnmap(task, ringsAddr, uint64(hostarch.PageSize))
+		_ = task.MemoryManager().MUnmap(task, sqesAddr, uint64(hostarch.PageSize))
 		return nil
 	})
+	// Wait for both rings (parent closed + child exited) to drop to 0.
+	qDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(qDeadline) {
+		if err := iouring.QuiesceForSave(sctx, h.k, time.Second); err == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := iouring.QuiesceForSave(sctx, h.k, time.Second); err != nil {
+		t.Fatalf("child DEFER_TASKRUN ring leaked after group exit: QuiesceForSave = %v", err)
+	}
 }
 
 func TestIOUringFixedFDInstallRejectsPersonality(t *testing.T) {

@@ -398,9 +398,13 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 			}
 			if r.deferTaskrun {
 				// Leave non-tracked DEFER_TASKRUN requests parked in reqQueued
-				// with no CQE posted until Ring.Release cancels them, matching
-				// Linux io_req_local_work_add on an exited submitter.
-				return
+				// with no CQE posted while the owner thread group still has live
+				// tasks; once the entire thread group exits, cancel requests
+				// holding req.id.hasMM so mm.IncUsers() cannot pin Ring VMAs.
+				tgAlive := tc.task != nil && tc.task.ThreadGroup() != nil && tc.task.ThreadGroup().HasNonExitingTasks()
+				if tgAlive || !req.id.hasMM {
+					return
+				}
 			}
 		}
 		req.spawnCancel()
