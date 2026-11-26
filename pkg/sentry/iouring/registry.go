@@ -191,6 +191,14 @@ type Registry struct {
 	asyncWG             sync.WaitGroup      `state:"nosave"`
 
 	workers *workerPool `state:"nosave"`
+
+	// futexMu protects futexWatchers, which tracks every live ParkFutexWait
+	// watcher goroutine from spawn until its final defer after finishFromIssuing
+	// returns so QuiesceForSave and Shutdown never return while a watcher still
+	// touches guest memory, ring memory, or request state.
+	futexMu sync.Mutex `state:"nosave"`
+	// +checklocks:futexMu
+	futexWatchers map[*futexWatchState]struct{} `state:"nosave"`
 }
 
 func (reg *Registry) afterLoad(_ context.Context) {
@@ -958,6 +966,44 @@ func (reg *Registry) incSQPollActive() {
 	if reg != nil {
 		reg.sqPollActive.Add(1)
 	}
+}
+
+func (reg *Registry) registerFutexWatcher(ws *futexWatchState) {
+	if reg == nil || ws == nil {
+		return
+	}
+	reg.futexMu.Lock()
+	if reg.futexWatchers == nil {
+		reg.futexWatchers = make(map[*futexWatchState]struct{})
+	}
+	reg.futexWatchers[ws] = struct{}{}
+	reg.futexMu.Unlock()
+}
+
+func (reg *Registry) unregisterFutexWatcher(ws *futexWatchState) {
+	if reg == nil || ws == nil {
+		return
+	}
+	reg.futexMu.Lock()
+	delete(reg.futexWatchers, ws)
+	reg.futexMu.Unlock()
+}
+
+func (reg *Registry) snapshotFutexWatchers() []*futexWatchState {
+	if reg == nil {
+		return nil
+	}
+	reg.futexMu.Lock()
+	if len(reg.futexWatchers) == 0 {
+		reg.futexMu.Unlock()
+		return nil
+	}
+	out := make([]*futexWatchState, 0, len(reg.futexWatchers))
+	for ws := range reg.futexWatchers {
+		out = append(out, ws)
+	}
+	reg.futexMu.Unlock()
+	return out
 }
 
 func (reg *Registry) decSQPollActive() {

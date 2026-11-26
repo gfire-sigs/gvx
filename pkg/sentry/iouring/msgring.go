@@ -364,10 +364,19 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 // futexWatchState coordinates a parked FUTEX_WAIT or FUTEX_WAITV watcher
 // goroutine with Request single-winner completion, teardown, and checkpoint
 // quiesce (M-3).
+//
+// Quiesce invariant: ParkFutexWait registers futexWatchState in
+// Registry.futexWatchers before spawning the watcher goroutine, and the
+// watcher's outermost defer unregisters it and closes finishCh only after
+// finishFromIssuing returns. QuiesceForSave waits on every finishCh, so after
+// QuiesceForSave returns nil zero futex watcher goroutines remain alive to read
+// or write guest memory, ring memory, or request state.
 type futexWatchState struct {
+	req      *Request
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	doneCh   chan struct{}
+	finishCh chan struct{}
 	waitv    bool
 
 	// woken and wokenIdx are written by the watcher goroutine before closing
@@ -404,9 +413,11 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	}
 
 	ws := &futexWatchState{
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
-		waitv:  waitv,
+		req:      req,
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
+		finishCh: make(chan struct{}),
+		waitv:    waitv,
 	}
 	req.futexWS = ws
 	req.futexPaused = false
@@ -425,7 +436,16 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 
 	sctx := req.SupervisorContext()
 	r := req.ring
+	var reg *Registry
+	if r != nil {
+		reg = r.registry
+	}
+	reg.registerFutexWatcher(ws)
 	go func() {
+		defer func() {
+			reg.unregisterFutexWatcher(ws)
+			close(ws.finishCh)
+		}()
 		woken, wokenIdx := waitFutexChannels(waiters, ws.stopCh)
 		// Unqueue every waiter while req.id.mm is pinned (finalizeCollect
 		// waits on ws.doneCh before detaching req.id.mm).
@@ -458,13 +478,7 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 			if waitv {
 				resVal = int32(wokenIdx)
 			}
-			if r != nil && r.registry != nil {
-				r.registry.asyncWG.Add(1)
-				close(ws.doneCh)
-				defer r.registry.asyncWG.Done()
-			} else {
-				close(ws.doneCh)
-			}
+			close(ws.doneCh)
 			req.finishFromIssuing(sctx, Result{Res: resVal}, true)
 			return
 		}

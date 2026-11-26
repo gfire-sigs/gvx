@@ -90,17 +90,17 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 		return err
 	}
 
-	// Fixed-point pass: pause all armed ktime.SampledTimers, stop all parked
-	// futex watchers (preserving any delivered wake per M-3 and leaving
-	// futex.Manager buckets empty for state:"zerovalue"), and drain all
-	// short-lived off-task helper goroutines (asyncWG and Ring.notifyWG).
+	// Fixed-point pass: pause all armed ktime.SampledTimers, stop and join
+	// every live ParkFutexWait watcher goroutine (preserving any delivered
+	// wake per M-3 and leaving futex.Manager buckets empty for
+	// state:"zerovalue"), and drain all short-lived off-task helper goroutines
+	// (asyncWG and Ring.notifyWG).
 	pausedTimers := make(map[*ktime.SampledTimer]struct{})
 	for range 16 {
 		didWork := false
 		rings = reg.snapshotRings()
 		for _, r := range rings {
 			var timers []*ktime.SampledTimer
-			var futexReqs []*Request
 
 			r.mu.Lock()
 			for _, req := range r.timeouts {
@@ -117,15 +117,6 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 					}
 				}
 			}
-			for _, req := range r.inflight {
-				if req == nil {
-					continue
-				}
-				op := req.SQE.Opcode
-				if (op == linux.IORING_OP_FUTEX_WAIT || op == linux.IORING_OP_FUTEX_WAITV) && req.state.Load() == reqWaiting {
-					futexReqs = append(futexReqs, req)
-				}
-			}
 			r.mu.Unlock()
 
 			for _, tm := range timers {
@@ -133,13 +124,13 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 				pausedTimers[tm] = struct{}{}
 				didWork = true
 			}
-			for _, req := range futexReqs {
-				if pauseFutexRequestForSave(sctx, req) {
-					didWork = true
-				}
-			}
 			r.notifyWG.Wait()
 			r.vfsfd.DecRef(sctx)
+		}
+
+		for _, ws := range reg.snapshotFutexWatchers() {
+			pauseFutexWatcherForSave(sctx, ws)
+			didWork = true
 		}
 
 		reg.asyncWG.Wait()
@@ -206,38 +197,41 @@ func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) e
 	}
 }
 
-// pauseFutexRequestForSave stops a parked FUTEX_WAIT or FUTEX_WAITV watcher
-// goroutine and unqueues all futex waiters so futex.Manager satisfies
-// state:"zerovalue". If FUTEX_WAKE already delivered a wake to any waiter
-// channel before stop took effect, the request completes immediately with that
-// wake instead of converting it into a re-wait (M-3).
-func pauseFutexRequestForSave(sctx context.Context, req *Request) bool {
-	if req == nil {
-		return false
-	}
-	if !req.tryEnterIssuingFromWaiting() {
-		// Watcher goroutine won completion; asyncWG.Wait will drain it.
-		return true
-	}
-	ws := req.futexWS
+// pauseFutexWatcherForSave stops and joins a live ParkFutexWait watcher
+// goroutine so futex.Manager satisfies state:"zerovalue" and zero watcher
+// goroutines remain alive after QuiesceForSave returns. If FUTEX_WAKE already
+// delivered a wake to any waiter channel before stop took effect, the request
+// completes immediately with that wake instead of pausing for re-wait (M-3).
+func pauseFutexWatcherForSave(sctx context.Context, ws *futexWatchState) {
 	if ws == nil {
+		return
+	}
+	req := ws.req
+	if req == nil || !req.tryEnterIssuingFromWaiting() {
+		// Watcher goroutine or cancellation won completion; wait for its final
+		// defer so finishFromIssuing and all ring/guest accesses are complete.
+		<-ws.finishCh
+		return
+	}
+	if req.futexWS != ws {
 		req.tryWaitFromIssuing()
-		return false
+		<-ws.finishCh
+		return
 	}
 	req.futexWS = nil
 	req.waitCleanup = nil
 	ws.stopAndWait()
+	<-ws.finishCh
 	if ws.woken {
 		var resVal int32
 		if ws.waitv {
 			resVal = int32(ws.wokenIdx)
 		}
 		req.finishFromIssuing(sctx, Result{Res: resVal}, true)
-		return true
+		return
 	}
 	req.futexPaused = true
 	req.tryWaitFromIssuing()
-	return true
 }
 
 func validateQuiescedState(sctx context.Context, reg *Registry) error {
@@ -709,5 +703,8 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 		<-idleCh
 	}
 	reg.workers.openGate()
+	for _, ws := range reg.snapshotFutexWatchers() {
+		<-ws.finishCh
+	}
 	reg.asyncWG.Wait()
 }
