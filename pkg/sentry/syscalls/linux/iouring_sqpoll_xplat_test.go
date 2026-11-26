@@ -1579,3 +1579,143 @@ func TestIOUringSQPollPathAfterUnshareFSAndMntNSUsesCreatorRoot(t *testing.T) {
 		return nil
 	})
 }
+
+// TestIOUringSQPollExitingCreatorTaskBoundNeverStrands races creator task exit
+// against SQPOLL dispatching task-bound TEE requests (NEW-4). Even if
+// acquireTaskCtx runs after onTaskExit prunes the creator's taskCtx, the new
+// taskCtx enters exited state immediately so every request completes without
+// stranding until ring close.
+func TestIOUringSQPollExitingCreatorTaskBoundNeverStrands(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-exited-taskctx")
+	sctx := h.k.SupervisorContext()
+
+	for round := range 8 {
+		creator := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+		peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+
+		var (
+			ringFile  *vfs.FileDescription
+			params    linux.IOUringParams
+			creatorMM *mm.MemoryManager
+		)
+		creator.run(t, func(task *kernel.Task) error {
+			ringFD, p, _, _, err := setupSQPollRingForTask(task, creator.scratch, 16, linux.IOUringParams{
+				Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+				SqThreadIdle: 500,
+			})
+			if err != nil {
+				return err
+			}
+			params = p
+			ringFile = task.GetFile(ringFD)
+			if ringFile == nil {
+				return fmt.Errorf("GetFile(ringFD) nil")
+			}
+
+			r1, w1, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), linux.O_NONBLOCK)
+			if err != nil {
+				return err
+			}
+			defer r1.DecRef(task)
+			defer w1.DecRef(task)
+			rFD, err := task.NewFDFrom(0, r1, kernel.FDFlags{})
+			if err != nil {
+				return err
+			}
+			wFD, err := task.NewFDFrom(0, w1, kernel.FDFlags{})
+			if err != nil {
+				return err
+			}
+			fdsAddr := creator.scratch + 512
+			var fdBytes [8]byte
+			hostarch.ByteOrder.PutUint32(fdBytes[0:4], uint32(rFD))
+			hostarch.ByteOrder.PutUint32(fdBytes[4:8], uint32(wFD))
+			if _, err := task.CopyOutBytes(fdsAddr, fdBytes[:]); err != nil {
+				return err
+			}
+			if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES, fdsAddr, 2); err != nil {
+				return fmt.Errorf("IORING_REGISTER_FILES: %w", err)
+			}
+
+			// Pin creator's MM so SQPOLL can continue popping SQEs across exit.
+			m := task.MemoryManager()
+			if m == nil || !m.IncUsers() {
+				return fmt.Errorf("creator MemoryManager.IncUsers failed")
+			}
+			creatorMM = m
+			return nil
+		})
+
+		var (
+			peerRingFD    int32
+			peerRingsAddr hostarch.Addr
+			peerSQEsAddr  hostarch.Addr
+		)
+		peer.run(t, func(task *kernel.Task) error {
+			var err error
+			peerRingFD, err = task.NewFDFrom(0, ringFile, kernel.FDFlags{})
+			if err != nil {
+				return err
+			}
+			peerRingsAddr, peerSQEsAddr, err = mapExistingRingForTask(task, peerRingFD, &params)
+			return err
+		})
+
+		const count = 8
+		// Push task-bound TEE SQEs while killing creator concurrently so SQPOLL
+		// races enqueueTaskBound / acquireTaskCtx against creator exit.
+		peer.run(t, func(task *kernel.Task) error {
+			var sqTail uint32
+			for i := range count {
+				sqe := liburingPrepTee(0, 1, 4, linux.SPLICE_F_FD_IN_FIXED)
+				sqe.flags = linux.IOSQE_FIXED_FILE | linux.IOSQE_ASYNC
+				sqe.userData = uint64(round*100 + i + 1)
+				raw := sqe.marshal()
+				slot := sqTail & (params.SqEntries - 1)
+				if _, err := task.CopyOutBytes(peerSQEsAddr+hostarch.Addr(slot)*64, raw[:]); err != nil {
+					return err
+				}
+				sqTail++
+				if err := putUserU32(task, peerRingsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
+					return err
+				}
+				if i == round%count {
+					_ = creator.k.SendExternalSignalThreadGroup(creator.task.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+					creator.pctx.Interrupt()
+				}
+			}
+			return nil
+		})
+
+		creator.task.ThreadGroup().WaitExited()
+
+		// Once creator has exited, stopSQPoll has finished and sq.head is
+		// final. Every consumed task-bound SQE must post a CQE rather than
+		// stranding on an exited taskCtx until ring close.
+		peer.run(t, func(task *kernel.Task) error {
+			consumed, err := sqPollGetUserU32(task, peerRingsAddr+hostarch.Addr(params.SqOff.Head))
+			if err != nil {
+				return err
+			}
+			if consumed > 0 {
+				if err := waitUserCQTail(task, peerRingsAddr, params, consumed, 2*time.Second); err != nil {
+					return fmt.Errorf("round %d: stranded task-bound SQE after creator exit (sq.head=%d): %w", round, consumed, err)
+				}
+			}
+			if f := task.FDTable().Remove(task, peerRingFD); f != nil {
+				f.DecRef(task)
+			}
+			return nil
+		})
+
+		if ringFile != nil {
+			ringFile.DecRef(sctx)
+		}
+		if creatorMM != nil {
+			creatorMM.DecUsers(sctx)
+		}
+		_ = peer.k.SendExternalSignalThreadGroup(peer.task.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+		peer.pctx.Interrupt()
+		peer.task.ThreadGroup().WaitExited()
+	}
+}

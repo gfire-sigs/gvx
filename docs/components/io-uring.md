@@ -244,7 +244,7 @@ Each request captures an identity at submit time, which also satisfies `IORING_F
 | Resource limits | `Task.ThreadGroup().Limits()` | Pointer | With the request. |
 | Futex manager | `Task.Futex()` | Pointer | With the request. |
 
-The worker context implements `context.Context` and `context.Blocker`. `Value` returns the captured credentials, root, working directory, mount namespace, and limits, and delegates kernel-wide keys to `Kernel.SupervisorContext()`. It never reads the owner task, so a worker survives owner exit. `Block`, `BlockOn`, and `BlockWithTimeout` return `linuxerr.ErrInterrupted` when the request is cancelled, so a FIFO open or a blocked `rpcfs` call stops on cancellation.
+The worker context implements `context.Context` and `context.Blocker`. `Value` returns the captured credentials, root, working directory, mount namespace, PID, UTS, IPC, and network namespaces, and limits, and delegates kernel-wide keys to `Kernel.SupervisorContext()`. `CtxCanTrace` returns `false` off-task, so `/proc/[pid]` files that require a ptrace decision fail on SQPOLL and `IOSQE_ASYNC` paths. It never reads the owner task, so a worker survives owner exit. `Block`, `BlockOn`, and `BlockWithTimeout` return `linuxerr.ErrInterrupted` when the request is cancelled, so a FIFO open or a blocked `rpcfs` call stops on cancellation.
 
 A held memory manager keeps the address space alive after the owner exits or calls `execve`. Task work compares the request's memory manager with `Task.MemoryManager()` and completes a mismatched request with `ECANCELED`, which covers `execve` without a kernel seam.
 
@@ -368,7 +368,7 @@ Ordering obeys Linux semantics. The engine stores successors on the predecessor 
 
 | Mechanism | Rule |
 | :--- | :--- |
-| `IOSQE_IO_LINK` | The successor issues after the predecessor succeeds. A negative result or a short `READ`, `WRITE`, `SEND`, or `RECV` fails the remaining links with `ECANCELED`. |
+| `IOSQE_IO_LINK` | The successor issues after the predecessor succeeds. A negative result, a short `READ` or `WRITE`, or a short `SEND` or `RECV` with `MSG_WAITALL` fails the remaining links with `ECANCELED`. |
 | `IOSQE_IO_HARDLINK` | The successor issues regardless of the predecessor result. |
 | Prep failure in a chain | The failing SQE posts its errno; every other member of the chain posts `ECANCELED`. |
 | `IOSQE_IO_DRAIN` | The request waits until all earlier requests complete; later submissions wait behind it. |
@@ -766,7 +766,8 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Worker and SQPOLL CPU time | Not charged to guest `cpu.max`. | Charged to the `io-wq` and SQPOLL threads. |
 | `OPENAT2` with `RESOLVE_CACHED` | Rejects `O_CREAT`, `O_TRUNC`, and `O_TMPFILE` with `EAGAIN`; otherwise resolves normally without dentry-cache refusal. | Returns `EAGAIN` whenever any path component misses the dentry cache. |
 | Remote `MSG_RING` at sandbox inflight cap | Returns `EOVERFLOW` when target overflow or deferred queues exhaust `MaxInflight`. | Allocates overflow nodes until memory exhaustion returns `ENOMEM`. |
-| Socket opcodes with registered personality | Socket layer evaluates socket creation, bind, connect, accept, and control-message credential checks with the task's current credentials; a personality cannot change them. Full support requires a Tier 3 subjective-credentials pointer on `kernel.Task` (not implemented). | Evaluates socket checks against overridden subjective credentials. |
+| Socket opcodes with registered personality or deferred execution | Socket creation, bind, connect, accept, and control-message credential validation use the executing task's current credentials. A personality cannot override them, and a deferred socket operation without a personality uses credentials at execution time rather than submit time. Full support requires a Tier 3 subjective-credentials pointer on `kernel.Task` (not implemented). | Evaluates socket permissions against submit-time or personality-overridden subjective credentials. |
+| Off-task `/proc/[pid]` ptrace gating | `CtxCanTrace` returns `false` off-task, so `/proc/[pid]` files requiring a ptrace decision fail with `EACCES` on SQPOLL and `IOSQE_ASYNC` paths. | Evaluates ptrace access against the submitting task's credentials. |
 
 ---
 

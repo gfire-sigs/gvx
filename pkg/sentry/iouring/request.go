@@ -106,11 +106,21 @@ type Request struct {
 	waitCleanup   func(ctx context.Context)     `state:"nosave"`
 	workerCtx     atomic.Pointer[workerContext] `state:"nosave"`
 	pbuf          selectedPbuf                  `state:"nosave"`
-	extraFiles    []*vfs.FileDescription        `state:"nosave"`
-	extraMMs      []*mm.MemoryManager           `state:"nosave"`
-	extraFDTables []*kernel.FDTable             `state:"nosave"`
-	bufMM         *mm.MemoryManager             `state:"nosave"`
-	prepBytes     uint64                        `state:"nosave"`
+	extraFiles    []*vfs.FileDescription `state:"nosave"`
+	extraMMs      []*mm.MemoryManager    `state:"nosave"`
+	extraFDTables []*kernel.FDTable      `state:"nosave"`
+	bufMM         *mm.MemoryManager      `state:"nosave"`
+	prepBytes     uint64
+	sqePad2       uint64 `state:"nosave"`
+}
+
+// SQEPad2 returns the raw __pad2[0] word (SQE bytes 56..63) captured when the
+// SQE was copied out of ring memory.
+func (req *Request) SQEPad2() uint64 {
+	if req == nil {
+		return 0
+	}
+	return req.sqePad2
 }
 
 // Ring returns the owning io_uring Ring for req.
@@ -155,8 +165,7 @@ func (req *Request) AcquireInstallFDTable(t *kernel.Task) *kernel.FDTable {
 		var cur *kernel.FDTable
 		owner.WithMuLocked(func(ot *kernel.Task) {
 			if ot.ExitState() == kernel.TaskExitNone {
-				if fdt := ot.FDTable(); fdt != nil {
-					fdt.IncRef()
+				if fdt := ot.FDTable(); fdt != nil && fdt.TryIncRef() {
 					cur = fdt
 				}
 			}
@@ -489,6 +498,20 @@ func (req *Request) canceledResult(ctx context.Context, offload bool) Result {
 		}
 	}
 	return Result{Err: linuxerr.ECANCELED}
+}
+
+func (req *Request) failedResult(ctx context.Context, err error, offload bool) (Result, bool) {
+	if req != nil && req.desc.FailResult != nil {
+		ic := &IssueContext{
+			Ctx:        ctx,
+			Ring:       req.ring,
+			FromSQPoll: offload,
+		}
+		if res, ok := req.desc.FailResult(ic, req, err); ok {
+			return res, ic.WroteToCQ
+		}
+	}
+	return Result{Err: err}, false
 }
 
 // cancel marks req cancelled, interrupts any running worker, and posts

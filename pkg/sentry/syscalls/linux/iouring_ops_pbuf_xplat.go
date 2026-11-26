@@ -81,7 +81,12 @@ func init() {
 }
 
 func prepIOUringProvideBuffers(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	// Linux v6.12 io_uring/kbuf.c:470 (io_provide_buffers_prep) rejects
+	// IOSQE_FIXED_FILE, nonzero rw_flags, and nonzero splice_fd_in with -EINVAL.
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EINVAL
+	}
+	if sqe.OpFlags() != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	if sqe.Fd <= 0 || int64(sqe.Fd) > iouring.MaxBidsPerBgid {

@@ -50,6 +50,7 @@ type rawIOUringSQE struct {
 	personality uint16
 	spliceFD    int32
 	addr3       uint64
+	pad2        uint64
 }
 
 func (s rawIOUringSQE) marshal() [64]byte {
@@ -67,6 +68,7 @@ func (s rawIOUringSQE) marshal() [64]byte {
 	hostarch.ByteOrder.PutUint16(b[42:44], s.personality)
 	hostarch.ByteOrder.PutUint32(b[44:48], uint32(s.spliceFD))
 	hostarch.ByteOrder.PutUint64(b[48:56], s.addr3)
+	hostarch.ByteOrder.PutUint64(b[56:64], s.pad2)
 	return b
 }
 

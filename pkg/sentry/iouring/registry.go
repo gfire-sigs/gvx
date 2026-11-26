@@ -255,6 +255,26 @@ func (reg *Registry) lookupTaskCtx(t *kernel.Task) *taskCtx {
 // acquireTaskCtx returns the per-task io_uring context for t with an active
 // reference that the caller must release via tc.release(reg).
 //
+// Task-exit taskCtx invariant (NEW-4):
+// Once t.ExitState() != kernel.TaskExitNone, t never returns to user space to
+// drain TaskWork, and onTaskExit may already have run and pruned t's previous
+// taskCtx. Every taskCtx returned for a task whose ExitState is not
+// TaskExitNone sets tc.exited = true and tc.exitedAtomic = 1 before returning.
+// Because Task.exitState leaves TaskExitNone strictly before onTaskExit calls
+// markExitedAndDrain and prunes reg.tasks[t], a fresh taskCtx created after
+// onTaskExit always enters exited state immediately so taskCtx.enqueue cancels
+// requests via spawnCancel rather than stranding them until ring close.
+//
+// Callers audited:
+//   - sqPoll.enqueueTaskBound (sqpoll.go): routes task-bound SQPOLL requests;
+//     an exited tc triggers immediate cancel in tc.enqueue.
+//   - Ring.captureSQPollIdentity (sqpoll.go): pins ownerTaskCtx for SQPOLL
+//     requests; isExited reports true and tc.enqueue cancels.
+//   - Ring.captureDeferredIdentity (link.go): submitter is live in enter.
+//   - Ring.issueChainFromSubmitterBatch (link.go): submitter is live in enter.
+//   - Ring.Wait (wait.go): caller is live in enter.
+//   - Ring.registerRingFDs / unregisterRingFDs (ringfd.go): caller is live.
+//
 // +checklocksexclude:reg.mu
 func (reg *Registry) acquireTaskCtx(t *kernel.Task) *taskCtx {
 	if reg == nil || t == nil {
@@ -276,6 +296,10 @@ func (reg *Registry) acquireTaskCtx(t *kernel.Task) *taskCtx {
 		if tc.pruned {
 			tc.mu.Unlock()
 			continue
+		}
+		if t.ExitState() != kernel.TaskExitNone {
+			tc.exited = true
+			tc.exitedAtomic.Store(1)
 		}
 		tc.refs++
 		tc.mu.Unlock()

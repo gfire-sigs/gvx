@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	"bytes"
 	"io"
 	"slices"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/state"
 	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -1116,4 +1118,48 @@ func TestRearmPollTargetSwitchesWaitFile(t *testing.T) {
 	}
 	req.cancel(ctx)
 	ring.inflightWG.Wait()
+}
+
+func TestRequestPrepBytesSurvivesSaveRestore(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-prepbytes-save")
+	reg := newRegistry()
+	ring := &Ring{registry: reg}
+	req := &Request{ring: ring}
+	const charged = 4096
+	if err := req.ChargePrepBytes(charged); err != nil {
+		t.Fatalf("ChargePrepBytes(%d): %v", charged, err)
+	}
+	if got := reg.prepCopyBytesCount(); got != charged {
+		t.Fatalf("prepCopyBytesCount before save = %d, want %d", got, charged)
+	}
+
+	// Save Registry and Request independently (Ring.mem embeds unsavable UAPI
+	// offset structs until full ring save lands in M13).
+	req.ring = nil
+	var regBuf, reqBuf bytes.Buffer
+	if _, err := state.Save(ctx, &regBuf, reg); err != nil {
+		t.Fatalf("state.Save(Registry): %v", err)
+	}
+	if _, err := state.Save(ctx, &reqBuf, req); err != nil {
+		t.Fatalf("state.Save(Request): %v", err)
+	}
+	var restoredReg Registry
+	if _, err := state.Load(ctx, &regBuf, &restoredReg); err != nil {
+		t.Fatalf("state.Load(Registry): %v", err)
+	}
+	var restoredReq Request
+	if _, err := state.Load(ctx, &reqBuf, &restoredReq); err != nil {
+		t.Fatalf("state.Load(Request): %v", err)
+	}
+	if restoredReq.prepBytes != charged {
+		t.Fatalf("restoredReq.prepBytes = %d, want %d", restoredReq.prepBytes, charged)
+	}
+	if got := restoredReg.prepCopyBytesCount(); got != charged {
+		t.Fatalf("restoredReg.prepCopyBytesCount = %d, want %d", got, charged)
+	}
+	restoredReq.ring = &Ring{registry: &restoredReg}
+	restoredReq.detachExternalRefs()
+	if got := restoredReg.prepCopyBytesCount(); got != 0 {
+		t.Fatalf("restoredReg.prepCopyBytesCount after detach = %d, want 0", got)
+	}
 }

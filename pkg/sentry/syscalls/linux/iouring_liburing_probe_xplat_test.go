@@ -617,18 +617,30 @@ func TestIOUringLiburingEncodingProbe(t *testing.T) {
 		if err := ring.submitOnly(p); err != nil {
 			return err
 		}
-		cqes, err := submitBatchAndWait(ring, []rawIOUringSQE{liburingPrepPollRemove(9001)}, 2)
+		rem := liburingPrepPollRemove(9001)
+		rem.userData = 9011
+		cqes, err := submitBatchAndWait(ring, []rawIOUringSQE{rem}, 2)
 		if err != nil || len(cqes) != 2 {
 			return fmt.Errorf("POLL_REMOVE = (%+v, %v)", cqes, err)
+		}
+		byUD := map[uint64]int32{cqes[0].UserData: cqes[0].Res, cqes[1].UserData: cqes[1].Res}
+		if byUD[9011] != 0 || byUD[9001] != -int32(linuxerr.ECANCELED.Errno()) {
+			return fmt.Errorf("POLL_REMOVE cqes = %+v, want {9011:0, 9001:-ECANCELED}", cqes)
 		}
 		p2 := liburingPrepPollAdd(rFD, linux.POLLIN)
 		p2.userData = 9002
 		if err := ring.submitOnly(p2); err != nil {
 			return err
 		}
-		cqes, err = submitBatchAndWait(ring, []rawIOUringSQE{liburingPrepCancel64(9002, 0)}, 2)
+		cancelSQE := liburingPrepCancel64(9002, 0)
+		cancelSQE.userData = 9012
+		cqes, err = submitBatchAndWait(ring, []rawIOUringSQE{cancelSQE}, 2)
 		if err != nil || len(cqes) != 2 {
 			return fmt.Errorf("ASYNC_CANCEL = (%+v, %v)", cqes, err)
+		}
+		byUD = map[uint64]int32{cqes[0].UserData: cqes[0].Res, cqes[1].UserData: cqes[1].Res}
+		if byUD[9012] != 0 || byUD[9002] != -int32(linuxerr.ECANCELED.Errno()) {
+			return fmt.Errorf("ASYNC_CANCEL cqes = %+v, want {9012:0, 9002:-ECANCELED}", cqes)
 		}
 		return nil
 	})
@@ -653,9 +665,15 @@ func TestIOUringLiburingEncodingProbe(t *testing.T) {
 		if err := ring.submitOnly(tSQE); err != nil {
 			return err
 		}
-		cqes, err := submitBatchAndWait(ring, []rawIOUringSQE{liburingPrepTimeoutRemove(9010, 0)}, 2)
+		trSQE := liburingPrepTimeoutRemove(9010, 0)
+		trSQE.userData = 9013
+		cqes, err := submitBatchAndWait(ring, []rawIOUringSQE{trSQE}, 2)
 		if err != nil || len(cqes) != 2 {
 			return fmt.Errorf("TIMEOUT_REMOVE = (%+v, %v)", cqes, err)
+		}
+		byUD := map[uint64]int32{cqes[0].UserData: cqes[0].Res, cqes[1].UserData: cqes[1].Res}
+		if byUD[9013] != 0 || byUD[9010] != -int32(linuxerr.ECANCELED.Errno()) {
+			return fmt.Errorf("TIMEOUT_REMOVE cqes = %+v, want {9013:0, 9010:-ECANCELED}", cqes)
 		}
 		nop := liburingPrepNOP()
 		nop.flags = linux.IOSQE_IO_LINK
@@ -947,14 +965,29 @@ func TestIOUringLiburingEncodingProbe(t *testing.T) {
 		if err := putUserU32(task, futexAddr, 5); err != nil {
 			return err
 		}
+		// FUTEX_WAIT mismatch path.
 		cqe, err = ring.submitAndWait(liburingPrepFutexWait(futexAddr, 99, linux.FUTEX_BITSET_MATCH_ANY, linux.FUTEX2_SIZE_U32|linux.FUTEX2_PRIVATE, 0))
 		if err != nil || cqe.Res != -int32(linuxerr.EAGAIN.Errno()) {
 			return fmt.Errorf("FUTEX_WAIT mismatch = (%+v, %v), want -EAGAIN", cqe, err)
 		}
-		cqe, err = ring.submitAndWait(liburingPrepFutexWake(futexAddr, 1, linux.FUTEX_BITSET_MATCH_ANY, linux.FUTEX2_SIZE_U32|linux.FUTEX2_PRIVATE, 0))
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("FUTEX_WAKE = (%+v, %v), want Res=0", cqe, err)
+		// FUTEX_WAIT + FUTEX_WAKE success path.
+		fw := liburingPrepFutexWait(futexAddr, 5, linux.FUTEX_BITSET_MATCH_ANY, linux.FUTEX2_SIZE_U32|linux.FUTEX2_PRIVATE, 0)
+		fw.userData = 9101
+		if err := ring.submitOnly(fw); err != nil {
+			return err
 		}
+		wake := liburingPrepFutexWake(futexAddr, 1, linux.FUTEX_BITSET_MATCH_ANY, linux.FUTEX2_SIZE_U32|linux.FUTEX2_PRIVATE, 0)
+		wake.userData = 9102
+		cqes, err := submitBatchAndWait(ring, []rawIOUringSQE{wake}, 2)
+		if err != nil || len(cqes) != 2 {
+			return fmt.Errorf("FUTEX_WAIT+WAKE = (%+v, %v)", cqes, err)
+		}
+		byUD := map[uint64]int32{cqes[0].UserData: cqes[0].Res, cqes[1].UserData: cqes[1].Res}
+		if byUD[9101] != 0 || byUD[9102] != 1 {
+			return fmt.Errorf("FUTEX_WAIT+WAKE cqes = %+v, want {9101:0, 9102:1}", cqes)
+		}
+
+		// FUTEX_WAITV mismatch path.
 		waitvAddr := page + 2592
 		wv := linux.FutexWaitv{
 			Val:   99,
@@ -970,9 +1003,62 @@ func TestIOUringLiburingEncodingProbe(t *testing.T) {
 		if err != nil || cqe.Res != -int32(linuxerr.EAGAIN.Errno()) {
 			return fmt.Errorf("FUTEX_WAITV mismatch = (%+v, %v), want -EAGAIN", cqe, err)
 		}
+		// FUTEX_WAITV + FUTEX_WAKE success path.
+		wv.Val = 5
+		wv.MarshalBytes(wvBuf[:])
+		if _, err := task.CopyOutBytes(waitvAddr, wvBuf[:]); err != nil {
+			return err
+		}
+		fwv := liburingPrepFutexWaitv(waitvAddr, 1, 0)
+		fwv.userData = 9103
+		if err := ring.submitOnly(fwv); err != nil {
+			return err
+		}
+		wake2 := liburingPrepFutexWake(futexAddr, 1, linux.FUTEX_BITSET_MATCH_ANY, linux.FUTEX2_SIZE_U32|linux.FUTEX2_PRIVATE, 0)
+		wake2.userData = 9104
+		cqes, err = submitBatchAndWait(ring, []rawIOUringSQE{wake2}, 2)
+		if err != nil || len(cqes) != 2 {
+			return fmt.Errorf("FUTEX_WAITV+WAKE = (%+v, %v)", cqes, err)
+		}
+		byUD = map[uint64]int32{cqes[0].UserData: cqes[0].Res, cqes[1].UserData: cqes[1].Res}
+		if byUD[9103] != 0 || byUD[9104] != 1 {
+			return fmt.Errorf("FUTEX_WAITV+WAKE cqes = %+v, want {9103:0, 9104:1}", cqes)
+		}
+
+		// WAITID no-children error path and real child-exit success path.
 		cqe, err = ring.submitAndWait(liburingPrepWaitid(linux.P_ALL, 0, 0, linux.WEXITED, 0))
 		if err != nil || cqe.Res != -int32(linuxerr.ECHILD.Errno()) {
 			return fmt.Errorf("WAITID no children = (%+v, %v), want -ECHILD", cqe, err)
+		}
+		childPID, childPctx, err := forkTestChild(task)
+		if err != nil {
+			return err
+		}
+		sigAddr := page + 2656
+		wid := liburingPrepWaitid(linux.P_PID, childPID, sigAddr, linux.WEXITED, 0)
+		wid.userData = 9105
+		if err := ring.submitOnly(wid); err != nil {
+			return err
+		}
+		if _, _, err := Kill(task, 62, arch.SyscallArguments{
+			{Value: uintptr(childPID)},
+			{Value: uintptr(linux.SIGKILL)},
+		}); err != nil {
+			return fmt.Errorf("Kill(SIGKILL): %w", err)
+		}
+		if childPctx != nil {
+			childPctx.Interrupt()
+		}
+		cqe, err = ring.waitOne()
+		if err != nil || cqe.UserData != 9105 || cqe.Res != 0 {
+			return fmt.Errorf("WAITID child exit = (%+v, %v), want {UD:9105 Res:0}", cqe, err)
+		}
+		si, err := readUserSigInfo(task, sigAddr)
+		if err != nil {
+			return err
+		}
+		if si.Signo != int32(linux.SIGCHLD) || si.Code != linux.CLD_KILLED || si.PID() != childPID {
+			return fmt.Errorf("WAITID siginfo = {Signo=%d Code=%d PID=%d}, want SIGCHLD/CLD_KILLED/%d", si.Signo, si.Code, si.PID(), childPID)
 		}
 		return nil
 	})
@@ -1101,6 +1187,234 @@ func TestIOUringLiburingEncodingProbe(t *testing.T) {
 		cqe, err = ring.submitAndWait(liburingPrepShutdown(cliFD, linux.SHUT_WR))
 		if err != nil || cqe.Res != 0 {
 			return fmt.Errorf("SHUTDOWN = (%+v, %v)", cqe, err)
+		}
+		return nil
+	})
+}
+
+// TestIOUringRejectedSQEFieldsLinuxV612 verifies every prep-time EINVAL check
+// enforced by Linux v6.12 for SEND, SEND_ZC, SENDMSG, SENDMSG_ZC, RECV,
+// RECVMSG, OPENAT, OPENAT2, and PROVIDE_BUFFERS (NEW-2).
+func TestIOUringRejectedSQEFieldsLinuxV612(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-rejected-sqe-fields")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 32, 0)
+		if err != nil {
+			return err
+		}
+		page, err := mmapTaskAnonPages(task, 1)
+		if err != nil {
+			return err
+		}
+
+		svAddr := page
+		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+			{Value: linux.AF_UNIX},
+			{Value: uintptr(linux.SOCK_STREAM)},
+			{Value: 0},
+			{Value: uintptr(svAddr)},
+		}); err != nil {
+			return fmt.Errorf("socketpair: %w", err)
+		}
+		sv, err := getInt32Slice(task, svAddr, 2)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			for _, fd := range sv {
+				if f := task.FDTable().Remove(task, fd); f != nil {
+					f.DecRef(task)
+				}
+			}
+		}()
+
+		txAddr := page + 64
+		iovAddr := page + 128
+		msgAddr := page + 160
+		pathAddr := page + 256
+		howAddr := page + 320
+		if _, err := task.CopyOutBytes(txAddr, []byte("abcd")); err != nil {
+			return err
+		}
+		var iov [16]byte
+		binary.LittleEndian.PutUint64(iov[0:8], uint64(txAddr))
+		binary.LittleEndian.PutUint64(iov[8:16], 4)
+		if _, err := task.CopyOutBytes(iovAddr, iov[:]); err != nil {
+			return err
+		}
+		hdr := MessageHeader64{Iov: uint64(iovAddr), IovLen: 1}
+		hdrBytes := make([]byte, hdr.SizeBytes())
+		hdr.MarshalUnsafe(hdrBytes)
+		if _, err := task.CopyOutBytes(msgAddr, hdrBytes); err != nil {
+			return err
+		}
+		if _, err := task.CopyOutBytes(pathAddr, []byte("/rejected.txt\x00")); err != nil {
+			return err
+		}
+		var how linux.OpenHow
+		how.Flags = linux.O_RDONLY
+		if _, err := how.CopyOut(task, howAddr); err != nil {
+			return err
+		}
+
+		atFDCWD := int32(linux.AT_FDCWD)
+		cases := []struct {
+			name string
+			sqe  rawIOUringSQE
+		}{
+			{
+				name: "SEND_pad3_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSend(sv[0], txAddr, 4, 0)
+					s.spliceFD = 1 << 16
+					return s
+				}(),
+			},
+			{
+				name: "SEND_ZC_pad3_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSendZC(sv[0], txAddr, 4, 0, 0)
+					s.spliceFD = 1 << 16
+					return s
+				}(),
+			},
+			{
+				name: "SEND_ZC_addr3_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSendZC(sv[0], txAddr, 4, 0, 0)
+					s.addr3 = 1
+					return s
+				}(),
+			},
+			{
+				name: "SEND_ZC_pad2_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSendZC(sv[0], txAddr, 4, 0, 0)
+					s.pad2 = 1
+					return s
+				}(),
+			},
+			{
+				name: "SENDMSG_addr2_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSendMsg(sv[0], msgAddr, 0)
+					s.off = 1
+					return s
+				}(),
+			},
+			{
+				name: "SENDMSG_file_index_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSendMsg(sv[0], msgAddr, 0)
+					s.spliceFD = 1
+					return s
+				}(),
+			},
+			{
+				name: "SENDMSG_ZC_addr2_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSendMsgZC(sv[0], msgAddr, 0)
+					s.off = 1
+					return s
+				}(),
+			},
+			{
+				name: "SENDMSG_ZC_file_index_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSendMsgZC(sv[0], msgAddr, 0)
+					s.spliceFD = 1
+					return s
+				}(),
+			},
+			{
+				name: "SENDMSG_ZC_addr3_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSendMsgZC(sv[0], msgAddr, 0)
+					s.addr3 = 1
+					return s
+				}(),
+			},
+			{
+				name: "SENDMSG_ZC_pad2_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepSendMsgZC(sv[0], msgAddr, 0)
+					s.pad2 = 1
+					return s
+				}(),
+			},
+			{
+				name: "RECV_addr2_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepRecv(sv[1], txAddr, 4, 0)
+					s.off = 1
+					return s
+				}(),
+			},
+			{
+				name: "RECV_file_index_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepRecv(sv[1], txAddr, 4, 0)
+					s.spliceFD = 1
+					return s
+				}(),
+			},
+			{
+				name: "RECVMSG_addr2_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepRecvMsg(sv[1], msgAddr, 0)
+					s.off = 1
+					return s
+				}(),
+			},
+			{
+				name: "RECVMSG_file_index_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepRecvMsg(sv[1], msgAddr, 0)
+					s.spliceFD = 1
+					return s
+				}(),
+			},
+			{
+				name: "OPENAT_buf_index_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepOpenat(atFDCWD, pathAddr, linux.O_RDONLY, 0)
+					s.bufIndex = 1
+					return s
+				}(),
+			},
+			{
+				name: "OPENAT2_buf_index_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepOpenat2(atFDCWD, pathAddr, howAddr)
+					s.bufIndex = 1
+					return s
+				}(),
+			},
+			{
+				name: "PROVIDE_BUFFERS_rw_flags_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepProvideBuffers(page+512, 32, 1, 7, 0)
+					s.opFlags = 1
+					return s
+				}(),
+			},
+			{
+				name: "PROVIDE_BUFFERS_splice_fd_in_nonzero",
+				sqe: func() rawIOUringSQE {
+					s := liburingPrepProvideBuffers(page+512, 32, 1, 7, 0)
+					s.spliceFD = 1
+					return s
+				}(),
+			},
+		}
+
+		want := -int32(linuxerr.EINVAL.Errno())
+		for i, tc := range cases {
+			tc.sqe.userData = uint64(8000 + i)
+			cqe, err := ring.submitAndWait(tc.sqe)
+			if err != nil || cqe.Res != want || cqe.Flags != 0 {
+				return fmt.Errorf("%s = (%+v, %v), want Res=%d Flags=0", tc.name, cqe, err, want)
+			}
 		}
 		return nil
 	})

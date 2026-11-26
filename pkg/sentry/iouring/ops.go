@@ -101,6 +101,10 @@ type Result struct {
 	// IORING_TIMEOUT_ETIME_SUCCESS so it posts -ETIME without breaking links
 	// (Linux io_uring/timeout.c:io_timeout_fn).
 	EtimeSuccess bool
+	// LinkFail marks a final IORING_CQE_F_NOTIF completion (Res >= 0) whose
+	// preceding F_MORE result CQE reported an error, so non-hard linked
+	// successors cancel with ECANCELED.
+	LinkFail bool
 	// PollFile and PollMask optionally override the wait target when Err is
 	// linuxerr.ErrWouldBlock. Zero values default to req.File() and desc.PollMask.
 	PollFile *vfs.FileDescription
@@ -122,6 +126,7 @@ type OpDesc struct {
 	Prep         func(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error
 	Issue        func(ic *IssueContext, req *Request) Result
 	CancelResult func(ctx context.Context, req *Request, offload bool) (Result, bool)
+	FailResult   func(ic *IssueContext, req *Request, err error) (Result, bool)
 }
 
 // Code-only registries filled once from package init functions.

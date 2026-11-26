@@ -821,6 +821,7 @@ func (req *Request) StateFields() []string {
 		"linkTimeout",
 		"linkMaster",
 		"timeout",
+		"prepBytes",
 	}
 }
 
@@ -848,6 +849,7 @@ func (req *Request) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(16, &req.linkTimeout)
 	stateSinkObject.Save(17, &req.linkMaster)
 	stateSinkObject.Save(18, &req.timeout)
+	stateSinkObject.SaveUint64(19, &req.prepBytes)
 }
 
 func (req *Request) afterLoad(context.Context) {}
@@ -873,6 +875,7 @@ func (req *Request) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.Load(16, &req.linkTimeout)
 	stateSourceObject.Load(17, &req.linkMaster)
 	stateSourceObject.Load(18, &req.timeout)
+	stateSourceObject.LoadUint64(19, &req.prepBytes)
 }
 
 func (res *ringRestrictions) StateTypeName() string {

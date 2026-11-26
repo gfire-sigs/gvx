@@ -120,9 +120,9 @@ func (r *Ring) Submit(t *kernel.Task, n uint32) (int, error) {
 // inflight slot first and publishing sq.head only after copying the SQE.
 //
 // +checklocks:r.submitMu
-func (r *Ring) popSQELocked() (sqe linux.IOUringSqe, ok bool, dropped bool, backlogFull bool) {
+func (r *Ring) popSQELocked() (csqe copiedSQE, ok bool, dropped bool, backlogFull bool) {
 	if err := r.registry.tryReserveInflight(); err != nil {
-		return linux.IOUringSqe{}, false, false, true
+		return copiedSQE{}, false, false, true
 	}
 
 	slot := r.sqHead & r.sqMask
@@ -135,26 +135,26 @@ func (r *Ring) popSQELocked() (sqe linux.IOUringSqe, ok bool, dropped bool, back
 			r.sqHead++
 			r.mem.storeSQHead(r.sqHead)
 			r.registry.releaseInflight(1)
-			return linux.IOUringSqe{}, false, true, false
+			return copiedSQE{}, false, true, false
 		}
 		sqeIdx = idx
 	}
 
 	// Copy the SQE once into a Sentry value before publishing sq.head so a
 	// concurrent producer cannot reuse the slot before the copy finishes.
-	sqe, err := r.mem.readSQE(sqeIdx)
+	csqe, err := r.mem.readSQE(sqeIdx)
 	if err != nil {
 		r.sqDropped++
 		r.mem.storeSQDropped(r.sqDropped)
 		r.sqHead++
 		r.mem.storeSQHead(r.sqHead)
 		r.registry.releaseInflight(1)
-		return linux.IOUringSqe{}, false, true, false
+		return copiedSQE{}, false, true, false
 	}
 
 	r.sqHead++
 	r.mem.storeSQHead(r.sqHead)
-	return sqe, true, false, false
+	return csqe, true, false, false
 }
 
 // popChainLocked pops either a single standalone SQE or an entire linked chain
@@ -164,13 +164,13 @@ func (r *Ring) popSQELocked() (sqe linux.IOUringSqe, ok bool, dropped bool, back
 //
 // +checklocks:r.submitMu
 // +checklocksexclude:r.mu
-func (r *Ring) popChainLocked(maxCount uint32) (sqes []linux.IOUringSqe, baseSeq uint64, needDrain bool, drainTarget uint64, dropped bool, backlogFull bool) {
+func (r *Ring) popChainLocked(maxCount uint32) (sqes []copiedSQE, baseSeq uint64, needDrain bool, drainTarget uint64, dropped bool, backlogFull bool) {
 	hasDrain := false
 	for uint32(len(sqes)) < maxCount {
 		if sqPending(r.mem.loadSQTail(), r.sqHead, r.sqEntries) == 0 {
 			break
 		}
-		sqe, ok, isDrop, full := r.popSQELocked()
+		csqe, ok, isDrop, full := r.popSQELocked()
 		if full {
 			backlogFull = true
 			break
@@ -182,11 +182,11 @@ func (r *Ring) popChainLocked(maxCount uint32) (sqes []linux.IOUringSqe, baseSeq
 		if !ok {
 			break
 		}
-		sqes = append(sqes, sqe)
-		if sqe.Flags&linux.IOSQE_IO_DRAIN != 0 {
+		sqes = append(sqes, csqe)
+		if csqe.sqe.Flags&linux.IOSQE_IO_DRAIN != 0 {
 			hasDrain = true
 		}
-		if sqe.Flags&linkFlagMask == 0 {
+		if csqe.sqe.Flags&linkFlagMask == 0 {
 			break
 		}
 	}

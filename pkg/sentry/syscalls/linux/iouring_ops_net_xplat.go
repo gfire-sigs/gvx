@@ -285,6 +285,7 @@ func init() {
 		Prep:         prepIOUringSendZC,
 		Issue:        issueIOUringSend,
 		CancelResult: cancelIOUringSend,
+		FailResult:   failIOUringSendZC,
 	})
 	iouring.RegisterOp(linux.IORING_OP_SENDMSG, iouring.OpDesc{
 		Name:         "SENDMSG",
@@ -305,6 +306,7 @@ func init() {
 		Prep:         prepIOUringSendMsgZC,
 		Issue:        issueIOUringSend,
 		CancelResult: cancelIOUringSend,
+		FailResult:   failIOUringSendZC,
 	})
 	iouring.RegisterOp(linux.IORING_OP_RECV, iouring.OpDesc{
 		Name:         "RECV",
@@ -954,15 +956,20 @@ func issueIOUringAcceptMultishot(ic *iouring.IssueContext, req *iouring.Request,
 // --- IORING_OP_SEND, IORING_OP_SEND_ZC, IORING_OP_SENDMSG, IORING_OP_SENDMSG_ZC ---
 
 func prepIOUringSendCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request, zeroCopy bool) error {
-	// Linux v6.12 io_uring/net.c:io_send_prep / io_send_zc_prep.
+	// Linux v6.12 io_uring/net.c:412 (io_sendmsg_prep) and net.c:1230,1268
+	// (io_send_zc_prep) reject nonzero __pad3[0] on both SEND and SEND_ZC,
+	// and reject nonzero addr3 or __pad2[0] on SEND_ZC.
+	if uint32(sqe.SpliceFDOrFileIndex())>>16 != 0 {
+		return linuxerr.EINVAL
+	}
 	ioprio := sqe.IoPrio
 	allowedIOPrio := uint16(ioUringSendAllowedIOPrio)
 	if zeroCopy {
 		allowedIOPrio = uint16(ioUringSendZCAllowedIOPrio)
-		if sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0 {
+		if sqe.Addr3() != 0 || req.SQEPad2() != 0 {
 			return linuxerr.EINVAL
 		}
-		if uint32(sqe.SpliceFDOrFileIndex())>>16 != 0 {
+		if sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0 {
 			return linuxerr.EINVAL
 		}
 	}
@@ -1051,13 +1058,20 @@ func prepIOUringSendZC(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouri
 }
 
 func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request, zeroCopy bool) error {
-	// Linux v6.12 io_uring/net.c:io_sendmsg_prep / io_send_zc_prep stores
-	// sqe->len unvalidated (liburing io_uring_prep_sendmsg sets len=1) and
-	// does not reject off, buf_index, splice_fd_in, or addr3.
+	// Linux v6.12 io_uring/net.c:416 (io_sendmsg_prep) and net.c:1230,1273
+	// (io_send_zc_prep) reject nonzero addr2 or file_index, reject nonzero
+	// addr3 or __pad2[0] on SENDMSG_ZC, and leave sqe->len unvalidated
+	// because liburing io_uring_prep_sendmsg sets len=1.
+	if sqe.OffOrAddrOrCmdOp != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+		return linuxerr.EINVAL
+	}
 	ioprio := sqe.IoPrio
 	allowedIOPrio := uint16(ioUringSendAllowedIOPrio)
 	if zeroCopy {
 		allowedIOPrio = uint16(ioUringSendMsgZCAllowedIOPrio)
+		if sqe.Addr3() != 0 || req.SQEPad2() != 0 {
+			return linuxerr.EINVAL
+		}
 		if sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0 {
 			return linuxerr.EINVAL
 		}
@@ -1142,36 +1156,67 @@ func finishSendResult(ic *iouring.IssueContext, req *iouring.Request, args *send
 	}
 }
 
-func cancelIOUringSend(ctx context.Context, req *iouring.Request, offload bool) (iouring.Result, bool) {
+func finishSendError(ic *iouring.IssueContext, req *iouring.Request, args *sendArgs, err error) iouring.Result {
+	if args == nil || !args.ZeroCopy {
+		return iouring.Result{Err: err}
+	}
+	// Linux v6.12 io_uring/net.c:io_send_zc, io_sendmsg_zc, io_sendrecv_fail,
+	// and io_send_zc_cleanup post the error CQE with IORING_CQE_F_MORE
+	// followed by a 0-result IORING_CQE_F_NOTIF CQE on issue-time failures.
+	ic.Ring.PostSendZCError(ic, req, err)
+	return iouring.Result{
+		Res:      0,
+		Flags:    linux.IORING_CQE_F_NOTIF,
+		LinkFail: true,
+	}
+}
+
+func failIOUringSendZC(ic *iouring.IssueContext, req *iouring.Request, err error) (iouring.Result, bool) {
 	args, ok := req.Args().(*sendArgs)
-	if !ok || args == nil || args.Done <= 0 {
+	if !ok || args == nil || !args.ZeroCopy {
 		return iouring.Result{}, false
 	}
-	// Preserve partial MSG_WAITALL progress on cancellation, link timeout, or
-	// exit, matching Linux v6.12 io_uring/net.c:io_req_send_cleanup.
+	return finishSendError(ic, req, args, err), true
+}
+
+func cancelIOUringSend(ctx context.Context, req *iouring.Request, offload bool) (iouring.Result, bool) {
+	args, ok := req.Args().(*sendArgs)
+	if !ok || args == nil {
+		return iouring.Result{}, false
+	}
 	ic := &iouring.IssueContext{
 		Ctx:        ctx,
 		Ring:       req.Ring(),
 		FromSQPoll: offload,
 	}
-	return finishSendResult(ic, req, args, args.Done, true), true
+	if args.Done > 0 {
+		// Preserve partial MSG_WAITALL progress on cancellation, link timeout, or
+		// exit, matching Linux v6.12 io_uring/net.c:io_req_send_cleanup.
+		return finishSendResult(ic, req, args, args.Done, true), true
+	}
+	if args.ZeroCopy {
+		// Cancelled ZC sends post -ECANCELED | F_MORE followed by F_NOTIF
+		// (Linux v6.12 io_uring/net.c:io_sendrecv_fail and io_send_zc_cleanup).
+		return finishSendError(ic, req, args, linuxerr.ECANCELED), true
+	}
+	return iouring.Result{}, false
 }
 
 func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	if ic.Task == nil {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-	_, s, err := resolveSocketFile(req)
-	if err != nil {
-		return iouring.Result{Err: err}
-	}
 	args, ok := req.Args().(*sendArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
+	if ic.Task == nil {
+		return finishSendError(ic, req, args, linuxerr.EINVAL)
+	}
+	_, s, err := resolveSocketFile(req)
+	if err != nil {
+		return finishSendError(ic, req, args, err)
+	}
 	if args.ControlLen > 0 && !args.ControlSent {
 		if err := checkTaskFDTable(ic, req); err != nil {
-			return iouring.Result{Err: err}
+			return finishSendError(ic, req, args, err)
 		}
 	}
 	if args.PollFirst && !args.Polled {
@@ -1182,13 +1227,13 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if args.FixedBuf {
 		fb, err := req.ResolveFixedBuffer(ic.Ctx, args.BufIndex)
 		if err != nil {
-			return iouring.Result{Err: err}
+			return finishSendError(ic, req, args, err)
 		}
 		uio = fb.IO
 	} else {
 		uio, err = req.ActiveMM()
 		if err != nil {
-			return iouring.Result{Err: err}
+			return finishSendError(ic, req, args, err)
 		}
 	}
 
@@ -1196,18 +1241,18 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if args.ControlLen > 0 && !args.ControlSent {
 		ctrlIO, err := req.ActiveMM()
 		if err != nil {
-			return iouring.Result{Err: err}
+			return finishSendError(ic, req, args, err)
 		}
 		if args.ControlAddr == 0 {
-			return iouring.Result{Err: linuxerr.EFAULT}
+			return finishSendError(ic, req, args, linuxerr.EFAULT)
 		}
 		controlData := make([]byte, args.ControlLen)
 		if _, err := ctrlIO.CopyIn(ic.Ctx, args.ControlAddr, controlData, usermem.IOOpts{}); err != nil {
-			return iouring.Result{Err: linuxerr.EFAULT}
+			return finishSendError(ic, req, args, linuxerr.EFAULT)
 		}
 		controlMessages, err = control.Parse(ic.Task, s, controlData, ic.Task.Arch().Width())
 		if err != nil {
-			return iouring.Result{Err: err}
+			return finishSendError(ic, req, args, err)
 		}
 	} else {
 		controlMessages = socket.ControlMessages{Unix: control.New(ic.Task, s)}
@@ -1258,21 +1303,24 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 			if args.Done > 0 {
 				return finishSendResult(ic, req, args, args.Done, wantWaitAll && args.Done < args.Requested)
 			}
-			return iouring.Result{Err: linuxerr.EAGAIN}
+			return finishSendError(ic, req, args, linuxerr.EAGAIN)
 		}
 		return iouring.Result{Err: linuxerr.ErrWouldBlock}
 	}
 	if args.Done > 0 {
 		return finishSendResult(ic, req, args, args.Done, wantWaitAll && args.Done < args.Requested)
 	}
-	return iouring.Result{Err: err}
+	return finishSendError(ic, req, args, err)
 }
 
 // --- IORING_OP_RECV ---
 
 func prepIOUringRecv(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/net.c:io_recv_prep does not reject off,
-	// splice_fd_in, addr3, or buf_index when IOSQE_BUFFER_SELECT is unset.
+	// Linux v6.12 io_uring/net.c:781 (io_recvmsg_prep) rejects nonzero addr2
+	// or file_index while ignoring buf_index when IOSQE_BUFFER_SELECT is unset.
+	if sqe.OffOrAddrOrCmdOp != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+		return linuxerr.EINVAL
+	}
 	ioprio := sqe.IoPrio
 	if ioprio&^ioUringRecvAllowedIOPrio != 0 {
 		return linuxerr.EINVAL
@@ -1539,9 +1587,12 @@ func issueIOUringRecvMultishot(ic *iouring.IssueContext, req *iouring.Request, f
 // --- IORING_OP_RECVMSG ---
 
 func prepIOUringRecvMsg(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/net.c:io_recvmsg_prep / io_recvmsg_prep_multishot
-	// stores sqe->len unvalidated (liburing io_uring_prep_recvmsg sets len=1)
-	// and does not reject off, splice_fd_in, addr3, or non-selected buf_index.
+	// Linux v6.12 io_uring/net.c:781 (io_recvmsg_prep) rejects nonzero addr2 or
+	// file_index and leaves sqe->len unvalidated because liburing
+	// io_uring_prep_recvmsg sets len=1.
+	if sqe.OffOrAddrOrCmdOp != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+		return linuxerr.EINVAL
+	}
 	ioprio := sqe.IoPrio
 	if ioprio&^ioUringRecvAllowedIOPrio != 0 {
 		return linuxerr.EINVAL
@@ -1634,16 +1685,13 @@ func prepIOUringRecvMsg(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 	return nil
 }
 
-func cancelIOUringRecvMsg(ctx context.Context, req *iouring.Request, _ bool) (iouring.Result, bool) {
+func cancelIOUringRecvMsg(_ context.Context, req *iouring.Request, _ bool) (iouring.Result, bool) {
 	args, ok := req.Args().(*recvMsgArgs)
 	if !ok || args == nil || args.Done <= 0 {
 		return iouring.Result{}, false
 	}
-	if uio, err := req.ActiveMM(); err == nil {
-		if werr := writeBackRecvMsgHeader(ctx, uio, args, nil, 0, nil, 0); werr != nil {
-			return iouring.Result{Err: werr}, true
-		}
-	}
+	// Linux v6.12 io_uring/net.c:io_sendrecv_fail returns partial done_io
+	// without writing msghdr back to user space.
 	return iouring.Result{
 		Res:     int32(args.Done),
 		Flags:   args.SelectedBufFlags,

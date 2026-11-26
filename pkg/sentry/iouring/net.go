@@ -45,3 +45,17 @@ func (r *Ring) PostSendZCResult(ic *IssueContext, req *Request, res int32, flags
 	}
 	return wrote
 }
+
+// PostSendZCError posts an error result CQE with IORING_CQE_F_MORE for a
+// SEND_ZC or SENDMSG_ZC request that fails at issue time (Linux v6.12
+// io_uring/net.c:io_send_zc, io_sendmsg_zc, and io_sendrecv_fail). The caller
+// returns the matching IORING_CQE_F_NOTIF Result with LinkFail set.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) PostSendZCError(ic *IssueContext, req *Request, err error) bool {
+	if r == nil || req == nil {
+		return false
+	}
+	cqe := errorCQE(req.SQE.UserData, err)
+	return r.PostSendZCResult(ic, req, cqe.Res, 0)
+}

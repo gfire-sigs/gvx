@@ -25,6 +25,8 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 func putUserSQERaw(task *kernel.Task, sqesAddr hostarch.Addr, idx uint32, sqe rawIOUringSQE) error {
@@ -797,6 +799,313 @@ func TestIOUringNetRecvMsgMultishotHeaderAndSCMRights(t *testing.T) {
 		}
 		if f := task.GetFile(recvFD); f != nil {
 			f.DecRef(task)
+		}
+		return nil
+	})
+}
+
+func TestIOUringSendZCIssueFailuresPostMoreAndNotif(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-sendzc-issue-fail")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 32, 0)
+		if err != nil {
+			return err
+		}
+		page, err := mmapTaskAnonPages(task, 2)
+		if err != nil {
+			return err
+		}
+		payloadAddr := page
+		if _, err := task.CopyOutBytes(payloadAddr, []byte("zc-fail")); err != nil {
+			return err
+		}
+
+		// Prepare a valid msghdr for SENDMSG_ZC.
+		iovAddr := page + 64
+		msgAddr := page + 128
+		var iov [16]byte
+		hostarch.ByteOrder.PutUint64(iov[0:8], uint64(payloadAddr))
+		hostarch.ByteOrder.PutUint64(iov[8:16], 7)
+		if _, err := task.CopyOutBytes(iovAddr, iov[:]); err != nil {
+			return err
+		}
+		hdr := MessageHeader64{Iov: uint64(iovAddr), IovLen: 1}
+		hdrBytes := make([]byte, hdr.SizeBytes())
+		hdr.MarshalUnsafe(hdrBytes)
+		if _, err := task.CopyOutBytes(msgAddr, hdrBytes); err != nil {
+			return err
+		}
+
+		// 1. SEND_ZC on a non-socket file with REPORT_USAGE posts -ENOTSOCK|F_MORE
+		// then 0|F_NOTIF (without USAGE_ZC_COPIED because no bytes were copied).
+		regFD, err := openTmpfsFileFD(task, "/not-a-sock", linux.O_CREAT|linux.O_RDWR|linux.O_TRUNC)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if f := task.FDTable().Remove(task, regFD); f != nil {
+				f.DecRef(task)
+			}
+		}()
+
+		s1 := liburingPrepSendZC(regFD, payloadAddr, 7, 0, linux.IORING_SEND_ZC_REPORT_USAGE)
+		s1.userData = 6001
+		cqes, err := submitBatchAndWait(ring, []rawIOUringSQE{s1}, 2)
+		if err != nil || len(cqes) != 2 {
+			return fmt.Errorf("SEND_ZC ENOTSOCK = (%+v, %v), want 2 CQEs", cqes, err)
+		}
+		if cqes[0].UserData != 6001 || cqes[0].Res != -int32(linuxerr.ENOTSOCK.Errno()) || cqes[0].Flags != linux.IORING_CQE_F_MORE {
+			return fmt.Errorf("SEND_ZC ENOTSOCK cqe[0] = %+v, want -ENOTSOCK|F_MORE", cqes[0])
+		}
+		if cqes[1].UserData != 6001 || cqes[1].Res != 0 || cqes[1].Flags != linux.IORING_CQE_F_NOTIF {
+			return fmt.Errorf("SEND_ZC ENOTSOCK cqe[1] = %+v, want 0|F_NOTIF", cqes[1])
+		}
+
+		// 2. SENDMSG_ZC on a non-socket file posts -ENOTSOCK|F_MORE then 0|F_NOTIF.
+		s2 := liburingPrepSendMsgZC(regFD, msgAddr, 0)
+		s2.userData = 6002
+		cqes, err = submitBatchAndWait(ring, []rawIOUringSQE{s2}, 2)
+		if err != nil || len(cqes) != 2 {
+			return fmt.Errorf("SENDMSG_ZC ENOTSOCK = (%+v, %v), want 2 CQEs", cqes, err)
+		}
+		if cqes[0].Res != -int32(linuxerr.ENOTSOCK.Errno()) || cqes[0].Flags != linux.IORING_CQE_F_MORE ||
+			cqes[1].Res != 0 || cqes[1].Flags != linux.IORING_CQE_F_NOTIF {
+			return fmt.Errorf("SENDMSG_ZC ENOTSOCK cqes = %+v, want (-ENOTSOCK|F_MORE, 0|F_NOTIF)", cqes)
+		}
+
+		// 3. SEND_ZC on an invalid FD posts -EBADF|F_MORE then 0|F_NOTIF.
+		s3 := liburingPrepSendZC(9999, payloadAddr, 7, 0, 0)
+		s3.userData = 6003
+		cqes, err = submitBatchAndWait(ring, []rawIOUringSQE{s3}, 2)
+		if err != nil || len(cqes) != 2 {
+			return fmt.Errorf("SEND_ZC EBADF = (%+v, %v), want 2 CQEs", cqes, err)
+		}
+		if cqes[0].Res != -int32(linuxerr.EBADF.Errno()) || cqes[0].Flags != linux.IORING_CQE_F_MORE ||
+			cqes[1].Res != 0 || cqes[1].Flags != linux.IORING_CQE_F_NOTIF {
+			return fmt.Errorf("SEND_ZC EBADF cqes = %+v, want (-EBADF|F_MORE, 0|F_NOTIF)", cqes)
+		}
+
+		// 4. SEND_ZC on closed peer (EPIPE) linked to a NOP cancels the NOP.
+		svAddr := page + 256
+		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+			{Value: linux.AF_UNIX},
+			{Value: uintptr(linux.SOCK_STREAM)},
+			{Value: 0},
+			{Value: uintptr(svAddr)},
+		}); err != nil {
+			return fmt.Errorf("socketpair: %w", err)
+		}
+		sv, err := getInt32Slice(task, svAddr, 2)
+		if err != nil {
+			return err
+		}
+		if f := task.FDTable().Remove(task, sv[1]); f != nil {
+			f.DecRef(task)
+		}
+		defer func() {
+			if f := task.FDTable().Remove(task, sv[0]); f != nil {
+				f.DecRef(task)
+			}
+		}()
+
+		s4 := liburingPrepSendZC(sv[0], payloadAddr, 7, linux.MSG_NOSIGNAL, 0)
+		s4.flags = linux.IOSQE_IO_LINK
+		s4.userData = 6004
+		nop := liburingPrepNOP()
+		nop.userData = 6005
+		cqes, err = submitBatchAndWait(ring, []rawIOUringSQE{s4, nop}, 3)
+		if err != nil || len(cqes) != 3 {
+			return fmt.Errorf("SEND_ZC EPIPE linked = (%+v, %v), want 3 CQEs", cqes, err)
+		}
+		if cqes[0].UserData != 6004 || cqes[0].Res != -int32(linuxerr.EPIPE.Errno()) || cqes[0].Flags != linux.IORING_CQE_F_MORE {
+			return fmt.Errorf("SEND_ZC EPIPE cqe[0] = %+v, want -EPIPE|F_MORE", cqes[0])
+		}
+		if cqes[1].UserData != 6004 || cqes[1].Res != 0 || cqes[1].Flags != linux.IORING_CQE_F_NOTIF {
+			return fmt.Errorf("SEND_ZC EPIPE cqe[1] = %+v, want 0|F_NOTIF", cqes[1])
+		}
+		if cqes[2].UserData != 6005 || cqes[2].Res != -int32(linuxerr.ECANCELED.Errno()) {
+			return fmt.Errorf("linked NOP cqe[2] = %+v, want -ECANCELED", cqes[2])
+		}
+
+		// 5. Armed SEND_ZC cancelled before sending any bytes posts -ECANCELED|F_MORE then 0|F_NOTIF.
+		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+			{Value: linux.AF_UNIX},
+			{Value: uintptr(linux.SOCK_STREAM)},
+			{Value: 0},
+			{Value: uintptr(svAddr)},
+		}); err != nil {
+			return fmt.Errorf("socketpair(cancel): %w", err)
+		}
+		sv2, err := getInt32Slice(task, svAddr, 2)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			for _, fd := range sv2 {
+				if f := task.FDTable().Remove(task, fd); f != nil {
+					f.DecRef(task)
+				}
+			}
+		}()
+		senderFile := task.GetFile(sv2[0])
+		if senderFile == nil {
+			return fmt.Errorf("GetFile(sv2[0]) nil")
+		}
+		defer senderFile.DecRef(task)
+		if err := senderFile.SetStatusFlags(task, task.Credentials(), linux.O_NONBLOCK); err != nil {
+			return err
+		}
+		fillChunk := make([]byte, 4096)
+		for {
+			_, werr := senderFile.Write(task, usermem.BytesIOSequence(fillChunk), vfs.WriteOptions{})
+			if linuxerr.Equals(linuxerr.ErrWouldBlock, werr) {
+				break
+			}
+			if werr != nil {
+				return fmt.Errorf("fill socket: %w", werr)
+			}
+		}
+
+		s5 := liburingPrepSendZC(sv2[0], payloadAddr, 7, 0, 0)
+		s5.userData = 6006
+		if err := ring.submitOnly(s5); err != nil {
+			return err
+		}
+		cancelSQE := liburingPrepCancel64(6006, 0)
+		cancelSQE.userData = 6007
+		cqes, err = submitBatchAndWait(ring, []rawIOUringSQE{cancelSQE}, 3)
+		if err != nil || len(cqes) != 3 {
+			return fmt.Errorf("SEND_ZC cancel = (%+v, %v), want 3 CQEs", cqes, err)
+		}
+		var sawMore, sawNotif, sawCancel bool
+		for _, c := range cqes {
+			switch {
+			case c.UserData == 6007 && c.Res == 0:
+				sawCancel = true
+			case c.UserData == 6006 && c.Res == -int32(linuxerr.ECANCELED.Errno()) && c.Flags == linux.IORING_CQE_F_MORE:
+				sawMore = true
+			case c.UserData == 6006 && c.Res == 0 && c.Flags == linux.IORING_CQE_F_NOTIF:
+				sawNotif = true
+			}
+		}
+		if !sawCancel || !sawMore || !sawNotif {
+			return fmt.Errorf("SEND_ZC cancel cqes = %+v, want cancel=0, -ECANCELED|F_MORE, 0|F_NOTIF", cqes)
+		}
+		return nil
+	})
+}
+
+func TestIOUringRecvMsgCancelDoesNotWriteBackHeader(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-recvmsg-cancel-nowb")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 16, 0)
+		if err != nil {
+			return err
+		}
+		dataPage, err := mmapTaskAnonPages(task, 1)
+		if err != nil {
+			return err
+		}
+		msgPage, err := mmapTaskAnonPages(task, 1)
+		if err != nil {
+			return err
+		}
+
+		svAddr := dataPage
+		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
+			{Value: linux.AF_UNIX},
+			{Value: uintptr(linux.SOCK_STREAM)},
+			{Value: 0},
+			{Value: uintptr(svAddr)},
+		}); err != nil {
+			return fmt.Errorf("socketpair: %w", err)
+		}
+		sv, err := getInt32Slice(task, svAddr, 2)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			for _, fd := range sv {
+				if f := task.FDTable().Remove(task, fd); f != nil {
+					f.DecRef(task)
+				}
+			}
+		}()
+
+		wFile := task.GetFile(sv[0])
+		if wFile == nil {
+			return fmt.Errorf("GetFile(sv[0]) nil")
+		}
+		defer wFile.DecRef(task)
+
+		// Case 1: mapped msghdr with sentinel msg_flags must remain untouched on cancel.
+		rxAddr := dataPage + 64
+		iovAddr := dataPage + 128
+		var iov [16]byte
+		hostarch.ByteOrder.PutUint64(iov[0:8], uint64(rxAddr))
+		hostarch.ByteOrder.PutUint64(iov[8:16], 10)
+		if _, err := task.CopyOutBytes(iovAddr, iov[:]); err != nil {
+			return err
+		}
+		const sentinelFlags = 0x1234
+		hdr := MessageHeader64{Iov: uint64(iovAddr), IovLen: 1, Flags: sentinelFlags}
+		hdrBytes := make([]byte, hdr.SizeBytes())
+		hdr.MarshalUnsafe(hdrBytes)
+		if _, err := task.CopyOutBytes(msgPage, hdrBytes); err != nil {
+			return err
+		}
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("part")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		rm1 := liburingPrepRecvMsg(sv[1], msgPage, linux.MSG_WAITALL)
+		rm1.userData = 7001
+		if err := ring.submitOnly(rm1); err != nil {
+			return err
+		}
+		cancel1 := liburingPrepCancel64(7001, 0)
+		cancel1.userData = 7002
+		cqes, err := submitBatchAndWait(ring, []rawIOUringSQE{cancel1}, 2)
+		if err != nil || len(cqes) != 2 {
+			return fmt.Errorf("cancel mapped RECVMSG = (%+v, %v)", cqes, err)
+		}
+		byUD := map[uint64]int32{cqes[0].UserData: cqes[0].Res, cqes[1].UserData: cqes[1].Res}
+		if byUD[7001] != 4 || byUD[7002] != 0 {
+			return fmt.Errorf("cancel mapped RECVMSG cqes = %+v, want {7001:4, 7002:0}", cqes)
+		}
+		gotHdrBytes := make([]byte, hdr.SizeBytes())
+		if _, err := task.CopyInBytes(msgPage, gotHdrBytes); err != nil {
+			return err
+		}
+		var gotHdr MessageHeader64
+		gotHdr.UnmarshalUnsafe(gotHdrBytes)
+		if gotHdr.Flags != sentinelFlags {
+			return fmt.Errorf("msghdr.Flags modified on cancel = %#x, want untouched %#x", gotHdr.Flags, sentinelFlags)
+		}
+
+		// Case 2: unmapping msgPage after partial recv must still report Res=4 on cancel.
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("four")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		rm2 := liburingPrepRecvMsg(sv[1], msgPage, linux.MSG_WAITALL)
+		rm2.userData = 7003
+		if err := ring.submitOnly(rm2); err != nil {
+			return err
+		}
+		if _, _, err := Munmap(task, 11, arch.SyscallArguments{
+			{Value: uintptr(msgPage)},
+			{Value: uintptr(hostarch.PageSize)},
+		}); err != nil {
+			return fmt.Errorf("Munmap(msgPage): %w", err)
+		}
+		cancel2 := liburingPrepCancel64(7003, 0)
+		cancel2.userData = 7004
+		cqes, err = submitBatchAndWait(ring, []rawIOUringSQE{cancel2}, 2)
+		if err != nil || len(cqes) != 2 {
+			return fmt.Errorf("cancel unmapped RECVMSG = (%+v, %v)", cqes, err)
+		}
+		byUD = map[uint64]int32{cqes[0].UserData: cqes[0].Res, cqes[1].UserData: cqes[1].Res}
+		if byUD[7003] != 4 || byUD[7004] != 0 {
+			return fmt.Errorf("cancel unmapped RECVMSG cqes = %+v, want {7003:4, 7004:0}", cqes)
 		}
 		return nil
 	})

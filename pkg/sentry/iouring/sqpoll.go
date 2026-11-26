@@ -764,7 +764,7 @@ func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 func (sp *sqPoll) enqueueTaskBound(req *Request) {
 	r := sp.ring
 	if sp.dead.Load() != 0 || req.cancelled.Load() != 0 {
-		req.finishFromIssuingTimer(sp.sctx, Result{Err: linuxerr.ECANCELED})
+		req.finishFromIssuingTimer(sp.sctx, req.canceledResult(sp.sctx, true))
 		return
 	}
 	owner := sp.resolveOwnerTask()
@@ -779,7 +779,7 @@ func (sp *sqPoll) enqueueTaskBound(req *Request) {
 		}
 	}
 	if owner == nil || sp.dead.Load() != 0 {
-		req.finishFromIssuingTimer(sp.sctx, Result{Err: linuxerr.ECANCELED})
+		req.finishFromIssuingTimer(sp.sctx, req.canceledResult(sp.sctx, true))
 		return
 	}
 	if req.ownerTask != owner || req.ownerTaskCtx == nil {
@@ -793,7 +793,7 @@ func (sp *sqPoll) enqueueTaskBound(req *Request) {
 		r.mu.Unlock()
 		if closed {
 			newTC.release(r.registry)
-			req.finishFromIssuingTimer(sp.sctx, Result{Err: linuxerr.ECANCELED})
+			req.finishFromIssuingTimer(sp.sctx, req.canceledResult(sp.sctx, true))
 			return
 		}
 		req.ownerTaskCtx = newTC

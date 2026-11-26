@@ -307,11 +307,18 @@ func (m *ringMem) readSQArrayEntry(slot uint32) (uint32, error) {
 	return hostarch.ByteOrder.Uint32(buf[:]), nil
 }
 
+// copiedSQE pairs a copied SQE value with the raw __pad2[0] word (bytes 56..63)
+// that linux.IOUringSqe.UnmarshalBytes skips.
+type copiedSQE struct {
+	sqe  linux.IOUringSqe
+	pad2 uint64
+}
+
 // readSQE copies one 64-byte SQE out of guest-shared memory into a local value.
-func (m *ringMem) readSQE(idx uint32) (linux.IOUringSqe, error) {
-	var sqe linux.IOUringSqe
+func (m *ringMem) readSQE(idx uint32) (copiedSQE, error) {
+	var out copiedSQE
 	if err := m.mapInternal(); err != nil {
-		return sqe, err
+		return out, err
 	}
 	var buf [sqeByteSize]byte
 	off := uint64(idx) * sqeByteSize
@@ -319,10 +326,11 @@ func (m *ringMem) readSQE(idx uint32) (linux.IOUringSqe, error) {
 	dst := safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf[:]))
 	n, err := safemem.CopySeq(dst, src)
 	if err != nil || n != sqeByteSize {
-		return sqe, linuxerr.EFAULT
+		return out, linuxerr.EFAULT
 	}
-	sqe.UnmarshalBytes(buf[:])
-	return sqe, nil
+	out.sqe.UnmarshalBytes(buf[:])
+	out.pad2 = hostarch.ByteOrder.Uint64(buf[56:64])
+	return out, nil
 }
 
 // writeCQE copies one 16-byte CQE into the shared completion ring slot and

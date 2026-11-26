@@ -313,7 +313,7 @@ func isLinkBreak(res Result, cqe linux.IOUringCqe) bool {
 		return false
 	}
 	if cqe.Flags&linux.IORING_CQE_F_NOTIF != 0 {
-		return res.Err != nil || res.ShortIO
+		return res.Err != nil || res.ShortIO || res.LinkFail
 	}
 	return res.Err != nil || cqe.Res < 0 || res.ShortIO
 }
@@ -340,13 +340,13 @@ func shouldSkipCQE(req *Request, res Result, cqe linux.IOUringCqe) bool {
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
-func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBatch, sqes []linux.IOUringSqe, baseSeq uint64, needDrain bool, drainTarget uint64) (wroteToCQ bool, failed bool) {
+func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBatch, sqes []copiedSQE, baseSeq uint64, needDrain bool, drainTarget uint64) (wroteToCQ bool, failed bool) {
 	k := len(sqes)
 	reqs := make([]*Request, k)
 
 	for i := range k {
-		sqe := sqes[i]
-		req, prepErr := r.prepareChainMember(ctx, t, sub, sqe, baseSeq+uint64(i), i, reqs)
+		csqe := sqes[i]
+		req, prepErr := r.prepareChainMember(ctx, t, sub, csqe, baseSeq+uint64(i), i, reqs)
 		if prepErr != nil {
 			wrote := r.failChainPrep(ctx, sub, sqes, reqs, i, prepErr, baseSeq)
 			return wrote, true
@@ -447,7 +447,8 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 // lookup failures (EBADF, ring-fd EINVAL) are recorded as req.issueErr so
 // HARDLINK chains still execute successors and standalone bad-fd batches keep
 // submitting without SUBMIT_ALL.
-func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPollBatch, sqe linux.IOUringSqe, seq uint64, idx int, prev []*Request) (*Request, error) {
+func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPollBatch, csqe copiedSQE, seq uint64, idx int, prev []*Request) (*Request, error) {
+	sqe := csqe.sqe
 	if sqe.Flags&^supportedSQEFlags != 0 {
 		return nil, linuxerr.EINVAL
 	}
@@ -480,6 +481,7 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 
 	req := &Request{
 		SQE:         sqe,
+		sqePad2:     csqe.pad2,
 		ring:        r,
 		desc:        desc,
 		id:          capturedIdentity{creds: reqCreds},
@@ -639,7 +641,7 @@ func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, sub 
 // failing SQE posts prepErr and every other SQE in the chain posts ECANCELED.
 //
 // +checklocksexclude:r.mu
-func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []linux.IOUringSqe, reqs []*Request, failIdx int, prepErr error, baseSeq uint64) bool {
+func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []copiedSQE, reqs []*Request, failIdx int, prepErr error, baseSeq uint64) bool {
 	var wroteAny bool
 	// Release resources of earlier prepared members.
 	for i := range failIdx {
@@ -670,9 +672,10 @@ func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []linux
 	var firedTimeouts []*Request
 	var readyDrain []*Request
 
-	skipAfterFail := sqes[failIdx].Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0
+	skipAfterFail := sqes[failIdx].sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0
 	r.mu.Lock()
-	for i, sqe := range sqes {
+	for i, csqe := range sqes {
+		sqe := csqe.sqe
 		if i > failIdx && skipAfterFail {
 			totalReleased++
 			r.completeSeqLocked(baseSeq + uint64(i))
@@ -732,7 +735,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		// Descriptor lookup failure (EBADF / ring-fd EINVAL) or deferred
 		// identity capture failure recorded before issue.
 		if cur.issueErr != nil {
-			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: cur.issueErr})
+			failRes, failWrote := cur.failedResult(ctx, cur.issueErr, sub != nil)
+			if failWrote {
+				wroteAny = true
+			}
+			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
 				wroteAny = true
 			}
@@ -740,7 +747,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			continue
 		}
 		if err := r.resolveRequestFile(ctx, t, sub, cur, false); err != nil {
-			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: err})
+			failRes, failWrote := cur.failedResult(ctx, err, sub != nil)
+			if failWrote {
+				wroteAny = true
+			}
+			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
 				wroteAny = true
 			}
@@ -761,7 +772,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		// route them to the creator task via task work.
 		if (cur.desc.NeedsTask || (site == sitePoll && isSocket)) && t == nil {
 			if sub == nil {
-				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: linuxerr.EINVAL})
+				failRes, failWrote := cur.failedResult(ctx, linuxerr.EINVAL, false)
+				if failWrote {
+					wroteAny = true
+				}
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 				if wrote {
 					wroteAny = true
 				}
@@ -771,7 +786,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			if !cur.idCaptured {
 				needFD := cur.desc.Caps&OpCapNeedFDTable != 0
 				if err := r.captureSQPollIdentity(sub, cur, needMM, needFD, needFS); err != nil {
-					next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: err})
+					failRes, failWrote := cur.failedResult(ctx, err, true)
+					if failWrote {
+						wroteAny = true
+					}
+					next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 					if wrote {
 						wroteAny = true
 					}
@@ -780,7 +799,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 			if !r.registerInflight(cur) {
-				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: linuxerr.ECANCELED})
+				failRes, failWrote := cur.failedResult(ctx, linuxerr.ECANCELED, true)
+				if failWrote {
+					wroteAny = true
+				}
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 				if wrote {
 					wroteAny = true
 				}
@@ -906,7 +929,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 			if err != nil {
-				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: err})
+				failRes, failWrote := cur.failedResult(ctx, err, sub != nil)
+				if failWrote {
+					wroteAny = true
+				}
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 				if wrote {
 					wroteAny = true
 				}
@@ -916,7 +943,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		}
 
 		if !r.registerInflight(cur) {
-			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: linuxerr.ECANCELED})
+			failRes, failWrote := cur.failedResult(ctx, linuxerr.ECANCELED, sub != nil)
+			if failWrote {
+				wroteAny = true
+			}
+			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
 				wroteAny = true
 			}
@@ -1258,11 +1289,12 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		return
 	}
 	if req.cancelled.Load() != 0 || req.ownerTaskCtx.isExited() {
-		req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, q)
+		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), true, q)
 		return
 	}
 	if req.issueErr != nil {
-		req.finishFromIssuingCollect(ctx, Result{Err: req.issueErr}, true, q)
+		failRes, _ := req.failedResult(ctx, req.issueErr, true)
+		req.finishFromIssuingCollect(ctx, failRes, true, q)
 		return
 	}
 
@@ -1273,7 +1305,8 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	}
 
 	if err := r.resolveRequestFile(ctx, ownerTask, nil, req, true); err != nil {
-		req.finishFromIssuingCollect(ctx, Result{Err: err}, true, q)
+		failRes, _ := req.failedResult(ctx, err, true)
+		req.finishFromIssuingCollect(ctx, failRes, true, q)
 		return
 	}
 
@@ -1297,7 +1330,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			r.sqPoll.enqueueTaskBound(req)
 			return
 		}
-		req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, q)
+		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), true, q)
 		return
 	}
 
