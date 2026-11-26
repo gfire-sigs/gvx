@@ -78,6 +78,9 @@ func init() {
 }
 
 func prepIOUringFixedRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
+		return err
+	}
 	// Resolve and pin the fixed buffer at prep time (Linux v6.12
 	// io_uring/rw.c:io_prep_rw_fixed / io_import_fixed) so later buffer updates
 	// or unregistration do not redirect or invalidate an already-prepared SQE.
@@ -105,6 +108,9 @@ func prepIOUringFixedRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 }
 
 func prepIOUringFixedRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
+		return err
+	}
 	iovcnt := int(sqe.Len)
 	if iovcnt < 0 || iovcnt > linux.UIO_MAXIOV {
 		return linuxerr.EINVAL

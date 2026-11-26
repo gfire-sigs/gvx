@@ -3911,3 +3911,108 @@ func TestIOUringTaskExitPreservesStandaloneTimeoutAndNonRingPollCancelsRingPoll(
 		return nil
 	})
 }
+
+func TestIOUringRWIOPrioValidationAndSubmitAll(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-rw-ioprio")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+
+		// Submit 2 valid NOPs followed by 2 READs with invalid ioprio=0xffff.
+		// Without SUBMIT_ALL, submission stops after the first invalid prep (3).
+		for i := range uint32(2) {
+			if err := putUserSQE(task, sqesAddr, i, linux.IOUringSqe{
+				Opcode:   linux.IORING_OP_NOP,
+				UserData: uint64(7300 + i),
+			}); err != nil {
+				return err
+			}
+		}
+		for i := uint32(2); i < 4; i++ {
+			if err := putUserSQE(task, sqesAddr, i, linux.IOUringSqe{
+				Opcode:          linux.IORING_OP_READ,
+				IoPrio:          0xffff,
+				Fd:              128,
+				AddrOrSpliceOff: uint64(h.scratch + 0x400),
+				Len:             16,
+				UserData:        uint64(7300 + i),
+			}); err != nil {
+				return err
+			}
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
+			return err
+		}
+		n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 4}, {Value: 0}, {Value: 0},
+		})
+		if err != nil || n != 3 {
+			return fmt.Errorf("submit without SUBMIT_ALL = (%d, %v), want (3, nil)", n, err)
+		}
+		cqe2, err := getUserCQE(task, ringsAddr, params, 2)
+		if err != nil {
+			return err
+		}
+		if cqe2.UserData != 7302 || cqe2.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("cqe[2] = %+v, want UserData=7302 Res=-EINVAL", cqe2)
+		}
+
+		// A HARDLINK chain whose first SQE fails ioprio prep must cancel the
+		// linked follower with -ECANCELED rather than running it.
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 3); err != nil {
+			return err
+		}
+		// Consume the 4th SQE left in the SQ by replacing it cleanly on a new ring.
+		ring2FD, params2, rings2Addr, sqes2Addr, err := setupRingForTask(
+			task, h.scratch+0x800, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Flags:           linux.IOSQE_IO_HARDLINK,
+			IoPrio:          0xffff,
+			Fd:              128,
+			AddrOrSpliceOff: uint64(h.scratch + 0x400),
+			Len:             1,
+			UserData:        7310,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 1, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: 7311,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, rings2Addr+hostarch.Addr(params2.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		n2, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ring2FD)}, {Value: 2}, {Value: 0}, {Value: 0},
+		})
+		if err != nil || n2 != 2 {
+			return fmt.Errorf("submit hardlink invalid ioprio = (%d, %v), want (2, nil)", n2, err)
+		}
+		lc0, err := getUserCQE(task, rings2Addr, params2, 0)
+		if err != nil {
+			return err
+		}
+		lc1, err := getUserCQE(task, rings2Addr, params2, 1)
+		if err != nil {
+			return err
+		}
+		if lc0.UserData != 7310 || lc0.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("link cqe[0] = %+v, want UserData=7310 Res=-EINVAL", lc0)
+		}
+		if lc1.UserData != 7311 || lc1.Res != -int32(linuxerr.ECANCELED.Errno()) {
+			return fmt.Errorf("link cqe[1] = %+v, want UserData=7311 Res=-ECANCELED", lc1)
+		}
+		return nil
+	})
+}

@@ -101,7 +101,36 @@ func init() {
 	})
 }
 
-func prepIOUringRW(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+// validateIOUringRWIOPrio enforces Linux v6.12 ioprio_check_cap
+// (io_uring/rw.c:271-275) on read and write SQEs.
+func validateIOUringRWIOPrio(pc iouring.PrepContext, ioprio uint16) error {
+	if ioprio == 0 {
+		return nil
+	}
+	ioclass, data := linux.UnwrapIOPrio(int(ioprio))
+	switch ioclass {
+	case linux.IOPRIO_CLASS_RT:
+		creds := pc.Credentials()
+		if creds == nil || (!creds.HasRootCapability(linux.CAP_SYS_ADMIN) && !creds.HasRootCapability(linux.CAP_SYS_NICE)) {
+			return linuxerr.EPERM
+		}
+		return nil
+	case linux.IOPRIO_CLASS_BE, linux.IOPRIO_CLASS_IDLE:
+		return nil
+	case linux.IOPRIO_CLASS_NONE:
+		if data != 0 {
+			return linuxerr.EINVAL
+		}
+		return nil
+	default:
+		return linuxerr.EINVAL
+	}
+}
+
+func prepIOUringRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
+		return err
+	}
 	length := uint64(sqe.Len)
 	if length > maxIOUringRWCount {
 		length = maxIOUringRWCount
@@ -133,6 +162,9 @@ func prepIOUringRW(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Re
 }
 
 func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
+		return err
+	}
 	iovcnt := int(sqe.Len)
 	if iovcnt < 0 || iovcnt > linux.UIO_MAXIOV {
 		return linuxerr.EINVAL
