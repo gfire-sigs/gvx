@@ -520,6 +520,7 @@ func (r *Ring) StateFields() []string {
 		"seqCompletedAhead",
 		"drainQueue",
 		"timeouts",
+		"countTimeouts",
 		"linkTimeouts",
 		"syncCancelQueue",
 		"cqQueue",
@@ -570,9 +571,10 @@ func (r *Ring) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(36, &r.seqCompletedAhead)
 	stateSinkObject.Save(37, &r.drainQueue)
 	stateSinkObject.Save(38, &r.timeouts)
-	stateSinkObject.Save(39, &r.linkTimeouts)
-	stateSinkObject.Save(40, &r.syncCancelQueue)
-	stateSinkObject.Save(41, &r.cqQueue)
+	stateSinkObject.Save(39, &r.countTimeouts)
+	stateSinkObject.Save(40, &r.linkTimeouts)
+	stateSinkObject.Save(41, &r.syncCancelQueue)
+	stateSinkObject.Save(42, &r.cqQueue)
 }
 
 // +checklocksignore
@@ -616,9 +618,10 @@ func (r *Ring) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(36, &r.seqCompletedAhead)
 	stateSourceObject.Load(37, &r.drainQueue)
 	stateSourceObject.Load(38, &r.timeouts)
-	stateSourceObject.Load(39, &r.linkTimeouts)
-	stateSourceObject.Load(40, &r.syncCancelQueue)
-	stateSourceObject.Load(41, &r.cqQueue)
+	stateSourceObject.Load(39, &r.countTimeouts)
+	stateSourceObject.Load(40, &r.linkTimeouts)
+	stateSourceObject.Load(41, &r.syncCancelQueue)
+	stateSourceObject.Load(42, &r.cqQueue)
 	stateSourceObject.AfterLoadTo(r)
 }
 

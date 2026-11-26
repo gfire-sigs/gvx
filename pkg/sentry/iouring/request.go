@@ -88,6 +88,15 @@ type Request struct {
 	waitRegistered atomicbitops.Uint32 `state:"nosave"`
 	inRingList     atomicbitops.Uint32 `state:"nosave"`
 	seqAccounted   atomicbitops.Uint32 `state:"nosave"`
+	inTaskQueue    atomicbitops.Uint32 `state:"nosave"`
+
+	// 1-based slot indices for O(1) and O(log n) container removal (0 = absent).
+	inflightSlot  int   `state:"nosave"`
+	timeoutSlot   int   `state:"nosave"`
+	countHeapSlot int   `state:"nosave"`
+	drainSlot     int   `state:"nosave"`
+	twQueueKind   uint8 `state:"nosave"`
+	twSlot        int   `state:"nosave"`
 
 	waitEntry waiter.Entry                  `state:"nosave"`
 	waitCB    pollCallback                  `state:"nosave"`
@@ -290,7 +299,7 @@ func (req *Request) tryWinCancel() bool {
 	}
 }
 
-// registerInflightLocked appends req to r.inflight under r.mu.
+// registerInflightLocked appends req to r.inflight in O(1) under r.mu.
 //
 // +checklocks:r.mu
 func (r *Ring) registerInflightLocked(req *Request) bool {
@@ -298,6 +307,7 @@ func (r *Ring) registerInflightLocked(req *Request) bool {
 		return false
 	}
 	r.inflight = append(r.inflight, req)
+	req.inflightSlot = len(r.inflight)
 	r.inflightWG.Add(1)
 	req.inRingList.Store(1)
 	return true
@@ -314,21 +324,31 @@ func (r *Ring) registerInflight(req *Request) bool {
 	return ok
 }
 
-// removeInflightLocked removes req from r.inflight under r.mu and reports
-// whether req was present (meaning caller owns an inflightWG.Done).
+// removeInflightLocked removes req from r.inflight in O(1) under r.mu and
+// reports whether req was present (meaning caller owns an inflightWG.Done).
 //
 // +checklocks:r.mu
 func (r *Ring) removeInflightLocked(req *Request) bool {
 	if req.inRingList.Swap(0) == 0 {
 		return false
 	}
-	for i, cur := range r.inflight {
-		if cur == req {
+	slot := req.inflightSlot
+	req.inflightSlot = 0
+	if slot > 0 {
+		idx := slot - 1
+		if idx < len(r.inflight) && r.inflight[idx] == req {
 			last := len(r.inflight) - 1
-			r.inflight[i] = r.inflight[last]
+			if idx != last {
+				moved := r.inflight[last]
+				r.inflight[idx] = moved
+				moved.inflightSlot = idx + 1
+			}
 			r.inflight[last] = nil
 			r.inflight = r.inflight[:last]
-			break
+			if len(r.inflight) == 0 {
+				r.inflight = nil
+			}
+			return true
 		}
 	}
 	return true
@@ -387,6 +407,26 @@ func (req *Request) cancel(ctx context.Context) bool {
 	}
 	req.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
 	return true
+}
+
+// spawnCancel launches req.cancel off-callback while pinning r via TryIncRef
+// until cancellation, follow-up drain, and external reference drops complete
+// (Off-Task Ring Lifetime Invariant B-1).
+func (req *Request) spawnCancel() {
+	r := req.ring
+	var sctx context.Context
+	if r != nil && r.k != nil {
+		sctx = r.k.SupervisorContext()
+	} else {
+		sctx = context.Background()
+	}
+	hasRef := r != nil && r.vfsfd.TryIncRef()
+	go func() {
+		if hasRef {
+			defer r.vfsfd.DecRef(sctx)
+		}
+		req.cancel(sctx)
+	}()
 }
 
 // cancelFromLinkTimeout cancels req when its attached LINK_TIMEOUT expires.
@@ -456,26 +496,37 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 
 // finalizeCollect executes the single-winner completion path.
 //
-// Finalize-before-release invariant (B2):
-// Every Ring access (waiter detach, timer stop/destroy, attached linkTimeout
-// disarm, Ring.inflight/timeouts/drainQueue removal, CQE posting, count-timeout
-// collection, sequence completion, next-link registration, CQ and sync-cancel
-// notifications, reqDone store, and Ring.inflightWG.Done) completes BEFORE
-// dropping any external kernel reference (req.args, req.file, req.id) whose
-// DecRef or DecUsers can transitively invoke Ring.Release on this goroutine.
+// Off-Task Ring Lifetime and Follow-Up Drain Invariant (B-1 / B2):
+//  1. Every off-task goroutine that finalizes or runs follow-ups acquires a
+//     transient Ring file reference (r.vfsfd.TryIncRef) before its last Ring
+//     access or inflightWG.Done, and releases it via r.vfsfd.DecRef only AFTER
+//     its entire followUpQueue drains and all accumulated droppedRefs release.
+//  2. External kernel references (req.args, req.file, extraFiles, req.id,
+//     chainDropped) never drop while any claimed follow-up request remains in
+//     followUpQueue; every nested finalizeCollect appends detached refs to
+//     out.dropped so Ring.Release can never block waiting for its own goroutine.
+//  3. Blocking worker exception: dispatchWorker does not hold vfsfd.TryIncRef
+//     while queued or blocked inside Issue so close(ringFD) reaches Ring.Release
+//     and interrupts the worker; finalizeCollect acquires TryIncRef upon return.
 //
-// Callers (all after winning the atomic CAS into reqCompleting):
-//   - Request.finishFromIssuing (armPoll, rearmPoll, armTimeout,
-//     armLinkTimeout, disarmLinkTimeout, issueTimeoutRemove, dispatchWorker,
-//     runQueuedTaskWork)
-//   - Request.finishFromIssuingCollect (runFollowUps, issueDeferredFollowUp)
-//   - Request.finishFromIssuingTimer (timeoutListener.NotifyTimer)
-//   - Request.finishFromRunning (dispatchWorker goroutine)
-//   - Request.cancel (Ring.Release, Ring.cancelTaskRequests, Ring.tryCancel,
-//     registerSyncCancel, armPoll, rearmPoll, armTimeout, armLinkTimeout,
-//     issueTimeoutRemove, dispatchWorker, taskCtx.enqueue)
-//   - Request.cancelFromLinkTimeout (timeoutListener.NotifyTimer,
-//     armLinkTimeout, issueTimeoutRemove)
+// Goroutine entry points obeying this invariant:
+//   - Submitter (Submit / completeInlineSubmitter): io_uring_enter holds a
+//     vfsfd ref; completeInlineSubmitter drains follow-ups before dropping refs.
+//   - Worker (dispatchWorker -> finishFromRunning): top-level finalizeCollect
+//     acquires TryIncRef, drains follow-ups, drops refs, then DecRefs ring.
+//   - Timer callback (timeoutListener.NotifyTimer): top-level finalizeCollect
+//     (fromTimer=true) acquires TryIncRef and transfers it to the off-timer
+//     runFollowUpsAndDrop goroutine; async master cancel acquires its own
+//     TryIncRef around go master.finalizeCollect.
+//   - Cancel goroutine (Request.spawnCancel from taskCtx.enqueue): acquires
+//     TryIncRef before spawning and DecRefs after req.cancel finishes.
+//   - Notify goroutine (Ring.runTaskWorkNotify): bounded by Ring.notifyWG.Wait
+//     under Ring.taskrunMu inside Ring.Release before clearEventFD/mem.release,
+//     and touches only eventfd (cannot trigger Ring.Release or outlive MemoryFile).
+//   - Task work (runQueuedTaskWork): acquires TryIncRef at entry and defers
+//     DecRef until after Issue and finishFromIssuing finish.
+//   - Ring release (Ring.Release): r.closed is true and vfsfd refcount is 0 so
+//     TryIncRef returns false; follow-ups still drain before droppedRefs release.
 //
 // Precondition: caller won the atomic CAS into reqCompleting.
 func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) bool {
@@ -490,6 +541,13 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	// Top-level finalize pins r until after follow-ups drain and external refs
+	// drop (B-1). Nested finalizeCollect calls share their caller's ref and q.
+	hasRef := false
+	if out == nil && r != nil {
+		hasRef = r.vfsfd.TryIncRef()
 	}
 
 	// Stop and destroy any ktime.SampledTimer with Ring.mu released (Section 8).
@@ -523,7 +581,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	r.mu.Lock()
 	wasInList = r.removeInflightLocked(req)
-	if len(r.drainQueue) > 0 {
+	if req.drainSlot > 0 {
 		r.removeDrainLocked(req)
 	}
 	if req.timeout != nil {
@@ -580,7 +638,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	// Request fields before decrementing Ring.inflightWG. Drop fixed-file
 	// resource node references before inflightWG.Done so any tag CQE posts
 	// while Ring memory is live, then release the underlying files after
-	// inflightWG.Done (Invariant B2).
+	// follow-ups drain (Invariant B-1 / B2).
 	selfDropped, nodes := req.detachExternalRefs()
 	for _, node := range nodes {
 		nodeFile, postedTag := r.detachRsrcNode(node)
@@ -603,7 +661,12 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	tc := req.ownerTaskCtx
 	reg := r.registry
 
+	// Remove req from taskCtx before inflightWG.Done so cancelled/released
+	// requests never linger in tc.pending or tc.deferred (B-3 / M-1).
 	if tc != nil {
+		if tc.removeQueued(req) {
+			r.decPendingTaskWork()
+		}
 		tc.release(reg)
 	}
 
@@ -612,42 +675,25 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 		r.inflightWG.Done()
 	}
 
-	// Drop external references after inflightWG.Done so a transitive
-	// Ring.Release on this goroutine cannot self-deadlock on inflightWG.Wait.
-	// When running under ktime.SampledTimer's lock (fromTimer), offload any
-	// non-trivial reference drops so NotifyTimer never blocks on external
-	// teardown.
-	if fromTimer {
-		if selfDropped.file != nil || len(selfDropped.extraFiles) > 0 || selfDropped.id.hasMM || selfDropped.id.hasFD || selfDropped.id.mntns != nil || len(chainDropped) > 0 {
-			go func() {
-				selfDropped.release(ctx)
-				for i := range chainDropped {
-					chainDropped[i].release(ctx)
-				}
-			}()
-		} else {
-			selfDropped.release(ctx)
-		}
-	} else {
-		selfDropped.release(ctx)
-		for i := range chainDropped {
-			chainDropped[i].release(ctx)
-		}
-	}
-
-	// Dispatch follow-ups whose own inflightWG counts are already held.
-	if len(firedTimeouts) == 0 && len(readyDrain) == 0 && activeNext == nil {
-		return wroteToCQ
-	}
 	if out != nil {
 		out.appendFrom(firedTimeouts, readyDrain, activeNext)
+		out.appendDropped(selfDropped)
+		out.appendDroppedSlice(chainDropped)
 		return wroteToCQ
 	}
+
+	var q followUpQueue
+	q.appendFrom(firedTimeouts, readyDrain, activeNext)
+	q.appendDropped(selfDropped)
+	q.appendDroppedSlice(chainDropped)
+
 	if fromTimer {
-		go r.runFollowUps(nil, firedTimeouts, readyDrain, activeNext)
+		if !q.empty() || q.hasDrops() || hasRef {
+			go r.runFollowUpsAndDrop(ctx, hasRef, q)
+		}
 		return wroteToCQ
 	}
-	r.runFollowUps(ctx, firedTimeouts, readyDrain, activeNext)
+	r.runFollowUpsAndDrop(ctx, hasRef, q)
 	return wroteToCQ
 }
 

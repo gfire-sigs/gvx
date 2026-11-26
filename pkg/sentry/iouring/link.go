@@ -62,15 +62,47 @@ func (d *droppedRefs) release(ctx context.Context) {
 	d.id = capturedIdentity{}
 }
 
-// followUpQueue collects requests activated by a completion so runFollowUps
-// processes arbitrarily long chains and drain cascades iteratively.
+func (d *droppedRefs) isEmpty() bool {
+	return d.args == nil && d.file == nil && len(d.extraFiles) == 0 &&
+		!d.id.hasMM && !d.id.hasFD && !d.id.hasFS && !d.id.hasMntNS
+}
+
+// followUpQueue collects requests activated by a completion and detached
+// external references so runFollowUpsAndDrop drains every follow-up before
+// releasing external refs or the Ring file reference (Invariant B-1 / B2).
 type followUpQueue struct {
 	firedTimeouts []*Request
 	deferred      []*Request
+	dropped       []droppedRefs
 }
 
 func (q *followUpQueue) empty() bool {
 	return len(q.firedTimeouts) == 0 && len(q.deferred) == 0
+}
+
+func (q *followUpQueue) hasDrops() bool {
+	return len(q.dropped) > 0
+}
+
+func (q *followUpQueue) appendDropped(d droppedRefs) {
+	if !d.isEmpty() {
+		q.dropped = append(q.dropped, d)
+	}
+}
+
+func (q *followUpQueue) appendDroppedSlice(ds []droppedRefs) {
+	for i := range ds {
+		if !ds[i].isEmpty() {
+			q.dropped = append(q.dropped, ds[i])
+		}
+	}
+}
+
+func (q *followUpQueue) releaseDrops(ctx context.Context) {
+	for i := range q.dropped {
+		q.dropped[i].release(ctx)
+	}
+	q.dropped = nil
 }
 
 func (q *followUpQueue) appendFrom(firedTimeouts, readyDrain []*Request, activeNext *Request) {
@@ -143,8 +175,50 @@ func (r *Ring) completeSeqLocked(seq uint64) {
 	r.seqCompletedAhead[seq] = struct{}{}
 }
 
+// drainHeapLess compares two drainQueue requests by ascending submitSeq.
+func drainHeapLess(a, b *Request) bool {
+	return a.submitSeq < b.submitSeq
+}
+
+// +checklocks:r.mu
+func (r *Ring) drainHeapSiftUpLocked(idx int) {
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		if !drainHeapLess(r.drainQueue[idx], r.drainQueue[parent]) {
+			break
+		}
+		r.drainQueue[idx], r.drainQueue[parent] = r.drainQueue[parent], r.drainQueue[idx]
+		r.drainQueue[idx].drainSlot = idx + 1
+		r.drainQueue[parent].drainSlot = parent + 1
+		idx = parent
+	}
+}
+
+// +checklocks:r.mu
+func (r *Ring) drainHeapSiftDownLocked(idx int) {
+	n := len(r.drainQueue)
+	for {
+		left := 2*idx + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		right := left + 1
+		if right < n && drainHeapLess(r.drainQueue[right], r.drainQueue[left]) {
+			smallest = right
+		}
+		if !drainHeapLess(r.drainQueue[smallest], r.drainQueue[idx]) {
+			break
+		}
+		r.drainQueue[idx], r.drainQueue[smallest] = r.drainQueue[smallest], r.drainQueue[idx]
+		r.drainQueue[idx].drainSlot = idx + 1
+		r.drainQueue[smallest].drainSlot = smallest + 1
+		idx = smallest
+	}
+}
+
 // popReadyDrainLocked pops all leading drainQueue requests whose barrier
-// target has been reached by r.seqLowWater.
+// target has been reached by r.seqLowWater in O(log n) per popped request.
 //
 // +checklocks:r.mu
 func (r *Ring) popReadyDrainLocked() []*Request {
@@ -157,8 +231,7 @@ func (r *Ring) popReadyDrainLocked() []*Request {
 		if r.seqLowWater < head.drainTargetSeq {
 			break
 		}
-		r.drainQueue[0] = nil
-		r.drainQueue = r.drainQueue[1:]
+		r.removeDrainAtLocked(0)
 		ready = append(ready, head)
 		// If head itself carried IOSQE_IO_DRAIN, subsequent items wait behind
 		// head's drainUntilSeq until head completes.
@@ -166,45 +239,55 @@ func (r *Ring) popReadyDrainLocked() []*Request {
 			break
 		}
 	}
-	if len(r.drainQueue) == 0 {
-		r.drainQueue = nil
-	}
 	return ready
 }
 
-// insertDrainLocked inserts req into r.drainQueue ordered by ascending
-// submitSeq so concurrent Submit callers on a shared ring never place a later
-// request ahead of an earlier drain barrier.
+// insertDrainLocked inserts req into the r.drainQueue min-heap ordered by
+// ascending submitSeq in O(log n).
 //
 // +checklocks:r.mu
 func (r *Ring) insertDrainLocked(req *Request) {
-	idx := len(r.drainQueue)
-	for i, cur := range r.drainQueue {
-		if req.submitSeq < cur.submitSeq {
-			idx = i
-			break
-		}
-	}
-	r.drainQueue = append(r.drainQueue, nil)
-	copy(r.drainQueue[idx+1:], r.drainQueue[idx:])
-	r.drainQueue[idx] = req
+	r.drainQueue = append(r.drainQueue, req)
+	req.drainSlot = len(r.drainQueue)
+	r.drainHeapSiftUpLocked(len(r.drainQueue) - 1)
 }
 
-// removeDrainLocked removes req from r.drainQueue when cancelled while
-// deferred.
+// removeDrainLocked removes req from r.drainQueue in O(log n) when cancelled
+// while deferred.
 //
 // +checklocks:r.mu
 func (r *Ring) removeDrainLocked(req *Request) {
-	for i, cur := range r.drainQueue {
-		if cur == req {
-			copy(r.drainQueue[i:], r.drainQueue[i+1:])
-			r.drainQueue[len(r.drainQueue)-1] = nil
-			r.drainQueue = r.drainQueue[:len(r.drainQueue)-1]
-			if len(r.drainQueue) == 0 {
-				r.drainQueue = nil
-			}
-			return
-		}
+	slot := req.drainSlot
+	if slot <= 0 {
+		return
+	}
+	idx := slot - 1
+	if idx >= len(r.drainQueue) || r.drainQueue[idx] != req {
+		req.drainSlot = 0
+		return
+	}
+	r.removeDrainAtLocked(idx)
+}
+
+// +checklocks:r.mu
+func (r *Ring) removeDrainAtLocked(idx int) {
+	req := r.drainQueue[idx]
+	req.drainSlot = 0
+	last := len(r.drainQueue) - 1
+	if idx != last {
+		moved := r.drainQueue[last]
+		r.drainQueue[idx] = moved
+		moved.drainSlot = idx + 1
+	}
+	r.drainQueue[last] = nil
+	r.drainQueue = r.drainQueue[:last]
+	if len(r.drainQueue) == 0 {
+		r.drainQueue = nil
+		return
+	}
+	if idx < len(r.drainQueue) {
+		r.drainHeapSiftUpLocked(idx)
+		r.drainHeapSiftDownLocked(idx)
 	}
 }
 
@@ -698,16 +781,29 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 
 	r.registry.releaseInflight(released)
 
-	// Release req and unused linkTimeout resources.
-	if req.releaseOwnedRefs(ctx) {
-		wroteToCQ = true
-	}
-	req.state.Store(reqDone)
-	if lt != nil {
-		if lt.releaseOwnedRefs(ctx) {
-			wroteToCQ = true
+	// Detach req and unused linkTimeout resources, deferring external ref drops
+	// until after any follow-ups drain (Invariant B-1 / B2).
+	var q followUpQueue
+	detachInline := func(target *Request) {
+		d, nodes := target.detachExternalRefs()
+		for _, node := range nodes {
+			nodeFile, posted := r.detachRsrcNode(node)
+			if posted {
+				wroteToCQ = true
+			}
+			if nodeFile != nil {
+				d.extraFiles = append(d.extraFiles, nodeFile)
+			}
 		}
-		lt.state.Store(reqDone)
+		if tc := target.ownerTaskCtx; tc != nil {
+			tc.release(r.registry)
+		}
+		q.appendDropped(d)
+		target.state.Store(reqDone)
+	}
+	detachInline(req)
+	if lt != nil {
+		detachInline(lt)
 	}
 
 	if nextLink != nil && cancelChain {
@@ -717,14 +813,14 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req 
 		}
 		readyDrain = append(readyDrain, extraDrain...)
 		firedTimeouts = append(firedTimeouts, extraTimeouts...)
-		for i := range dropped {
-			dropped[i].release(ctx)
-		}
+		q.appendDroppedSlice(dropped)
 		nextLink = nil
 	}
 
-	if len(firedTimeouts) > 0 || len(readyDrain) > 0 {
-		r.runFollowUps(ctx, firedTimeouts, readyDrain, nil)
+	q.appendFrom(firedTimeouts, readyDrain, nil)
+	if !q.empty() || q.hasDrops() {
+		hasRef := r.vfsfd.TryIncRef()
+		r.runFollowUpsAndDrop(ctx, hasRef, q)
 	}
 	return nextLink, wroteToCQ
 }
@@ -814,7 +910,7 @@ func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped 
 
 // runFollowUps processes count timeouts, drain-woken requests, and active
 // linked successors iteratively so deeply linked chains never overflow the
-// stack.
+// stack, pinning r until the queue and all accumulated external drops finish.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) runFollowUps(ctx context.Context, firedTimeouts, readyDrain []*Request, activeNext *Request) {
@@ -823,11 +919,28 @@ func (r *Ring) runFollowUps(ctx context.Context, firedTimeouts, readyDrain []*Re
 	if q.empty() {
 		return
 	}
+	hasRef := r.vfsfd.TryIncRef()
+	r.runFollowUpsAndDrop(ctx, hasRef, q)
+}
+
+// runFollowUpsAndDrop drains q iteratively, drops all accumulated external
+// references only after q is empty, and finally releases the Ring file
+// reference acquired by the caller (Invariant B-1 / B2).
+//
+// +checklocksexclude:r.mu
+func (r *Ring) runFollowUpsAndDrop(ctx context.Context, hasRef bool, q followUpQueue) {
 	if ctx == nil && r.k != nil {
 		ctx = r.k.SupervisorContext()
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if hasRef {
+		sctx := ctx
+		if r.k != nil {
+			sctx = r.k.SupervisorContext()
+		}
+		defer r.vfsfd.DecRef(sctx)
 	}
 
 	for !q.empty() {
@@ -844,6 +957,7 @@ func (r *Ring) runFollowUps(ctx context.Context, firedTimeouts, readyDrain []*Re
 			r.issueDeferredFollowUp(ctx, req, &q)
 		}
 	}
+	q.releaseDrops(ctx)
 }
 
 // issueDeferredFollowUp transitions one already-inflight deferred request

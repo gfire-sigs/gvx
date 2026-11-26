@@ -356,16 +356,13 @@ func runExecStage2(args []string) error {
 	}
 	defer unix.Munmap(ringMap)
 
-	// Waking the pipe triggers task work on this same task after execve; the
-	// captured MM mismatch must complete the pre-exec read with -ECANCELED.
-	if _, err := unix.Write(pipeWFD, []byte("post-exec")); err != nil {
-		return fmt.Errorf("stage2 pipe write: %w", err)
-	}
-
+	// Linux io_uring_cancel_generic cancels armed requests immediately on
+	// execve without waiting for a pipe wake; assert -ECANCELED before any
+	// write to pipeWFD.
 	ts := kernelTimespec{Sec: 3}
 	arg := ioUringGeteventsArg{Ts: uint64(uintptr(unsafe.Pointer(&ts)))}
 	if _, errno := rawEnter(ringFD, 0, 1, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg)); errno != 0 {
-		return fmt.Errorf("stage2 wait: %v", errno)
+		return fmt.Errorf("stage2 wait without pipe wake: %v", errno)
 	}
 	cqe := *(*ioUringCQE)(unsafe.Pointer(&ringMap[cqesOff]))
 	if cqe.UserData != 4030 || cqe.Res != -int32(unix.ECANCELED) {

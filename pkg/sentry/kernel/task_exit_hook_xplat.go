@@ -18,17 +18,33 @@ package kernel
 // manager and file table and before the goroutine leaves the task set.
 type TaskExitHook func(t *Task)
 
-// taskExitHooks is a process-wide code-only registry filled once from package
-// init functions. It holds no per-sandbox or guest-visible mutable state.
-var taskExitHooks []TaskExitHook
+// taskExitHooks and taskExecHooks are process-wide code-only registries filled
+// once from package init functions. They hold no per-sandbox or guest-visible
+// mutable state.
+var (
+	taskExitHooks []TaskExitHook
+	taskExecHooks []TaskExitHook
+)
 
 // RegisterTaskExitHook appends h. Call it only from package init functions.
 func RegisterTaskExitHook(h TaskExitHook) {
 	taskExitHooks = append(taskExitHooks, h)
 }
 
+// RegisterTaskExecHook appends h to run on the task goroutine immediately
+// after execve replaces the task image. Call it only from package init.
+func RegisterTaskExecHook(h TaskExitHook) {
+	taskExecHooks = append(taskExecHooks, h)
+}
+
 func (t *Task) runTaskExitHooks() {
 	for _, h := range taskExitHooks {
+		h(t)
+	}
+}
+
+func (t *Task) runTaskExecHooks() {
+	for _, h := range taskExecHooks {
 		h(t)
 	}
 }

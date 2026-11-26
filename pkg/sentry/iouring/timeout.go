@@ -16,6 +16,7 @@ package iouring
 
 import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -87,6 +88,10 @@ type timeoutState struct {
 	repeats      uint64 // remaining fires for multishot; 0 with infinite=true means unlimited
 	infinite     bool
 	etimeSuccess bool
+	// fired records an expiry that arrived while req was still in reqIssuing
+	// (between Set/SetWithClock and tryWaitFromIssuing), preventing lost
+	// synchronous expiries without racing Set against Destroy (B-2 / Minor #5).
+	fired atomicbitops.Uint32 `state:"nosave"`
 }
 
 // timeoutListener implements ktime.Listener for an armed timeout request.
@@ -395,6 +400,13 @@ func (req *Request) armTimeout(ctx context.Context) {
 	}
 	req.timeout = ts
 
+	// Arm the ktime.SampledTimer BEFORE publishing reqWaiting so no concurrent
+	// cancel, count-fire, TIMEOUT_REMOVE, or Ring.Release can destroy the timer
+	// while Set is running (B-2). Any early NotifyTimer sets ts.fired=1 and is
+	// re-checked immediately after tryWaitFromIssuing publishes reqWaiting.
+	ts.fired.Store(0)
+	timer.Set(setting, nil)
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -405,17 +417,18 @@ func (req *Request) armTimeout(ctx context.Context) {
 		ts.targetSeq = r.cqEventSeq + args.Count
 	}
 	r.insertTimeoutLocked(req)
+	published := req.tryWaitFromIssuing()
 	r.mu.Unlock()
 
-	if !req.tryWaitFromIssuing() {
+	if !published {
 		return
 	}
-
-	// Start the ktime.Timer with Ring.mu released (Section 8 timer lock order).
-	timer.Set(setting, nil)
-
 	if req.cancelled.Load() != 0 {
 		req.cancel(ctx)
+		return
+	}
+	if ts.fired.Swap(0) != 0 && req.tryEnterIssuingFromWaiting() {
+		req.handleTimeoutExpiry(ctx, 1, false)
 	}
 }
 
@@ -455,13 +468,18 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 
 	listener := &timeoutListener{req: lt}
 	timer := ktime.NewSampledTimer(clock, listener)
-	lt.timeout = &timeoutState{
+	ts := &timeoutState{
 		timer:        timer,
 		listener:     listener,
 		flags:        args.Flags,
 		isLink:       true,
 		etimeSuccess: etimeSuccess,
 	}
+	lt.timeout = ts
+
+	// Set BEFORE publishing reqWaiting so Destroy cannot race with Set (B-2).
+	ts.fired.Store(0)
+	timer.Set(setting, nil)
 
 	r.mu.Lock()
 	if r.closed {
@@ -469,17 +487,19 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 		lt.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
 		return
 	}
-	r.linkTimeouts = append(r.linkTimeouts, lt)
+	r.insertLinkTimeoutLocked(lt)
+	published := lt.tryWaitFromIssuing()
 	r.mu.Unlock()
 
-	if !lt.tryWaitFromIssuing() {
+	if !published {
 		return
 	}
-
-	timer.Set(setting, nil)
-
 	if lt.cancelled.Load() != 0 {
 		lt.cancel(ctx)
+		return
+	}
+	if ts.fired.Swap(0) != 0 && lt.tryEnterIssuingFromWaiting() {
+		lt.handleTimeoutExpiry(ctx, 1, false)
 	}
 }
 
@@ -514,10 +534,16 @@ func (l *timeoutListener) NotifyTimer(exp uint64) {
 	if req == nil || exp == 0 {
 		return
 	}
+	ts := req.timeout
+	if ts != nil {
+		ts.fired.Store(1)
+	}
 	if !req.tryEnterIssuingFromWaiting() {
 		return
 	}
-	ts := req.timeout
+	if ts != nil {
+		ts.fired.Store(0)
+	}
 	r := req.ring
 	var ctx context.Context
 	if r.k != nil {
@@ -525,15 +551,32 @@ func (l *timeoutListener) NotifyTimer(exp uint64) {
 	} else {
 		ctx = context.Background()
 	}
+	req.handleTimeoutExpiry(ctx, exp, true)
+}
+
+// handleTimeoutExpiry processes timer expiry after the caller claimed
+// reqIssuing from reqWaiting (from NotifyTimer with fromTimer=true, or from
+// armTimeout/armLinkTimeout/update after observing ts.fired=1).
+func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTimer bool) {
+	ts := req.timeout
+	r := req.ring
+	finish := func(res Result) {
+		if fromTimer {
+			req.finishFromIssuingTimer(ctx, res)
+			return
+		}
+		req.finishFromIssuing(ctx, res, true)
+	}
 
 	if req.cancelled.Load() != 0 {
-		req.finishFromIssuingTimer(ctx, Result{Err: linuxerr.ECANCELED})
+		finish(Result{Err: linuxerr.ECANCELED})
 		return
 	}
 
 	if ts.isLink {
-		// Mark master cancelled and interrupt any running worker without
-		// running master.finalizeCollect synchronously under timer.mu.
+		// Mark master cancelled and interrupt any running worker. Under
+		// timer.mu (fromTimer), offload master.finalizeCollect with a pinned
+		// Ring file reference (Invariant B-1).
 		if master := req.linkMaster; master != nil {
 			master.cancelErrno.Store(1)
 			master.cancelled.Store(1)
@@ -541,15 +584,25 @@ func (l *timeoutListener) NotifyTimer(exp uint64) {
 				wctx.Interrupt()
 			}
 			if master.tryWinCancel() {
-				go master.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+				if fromTimer {
+					masterRef := r.vfsfd.TryIncRef()
+					go func() {
+						if masterRef {
+							defer r.vfsfd.DecRef(ctx)
+						}
+						master.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+					}()
+				} else {
+					master.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+				}
 			}
 		}
-		req.finishFromIssuingTimer(ctx, timeoutExpiryResult(ts.etimeSuccess, false))
+		finish(timeoutExpiryResult(ts.etimeSuccess, false))
 		return
 	}
 
 	if !ts.isMultishot {
-		req.finishFromIssuingTimer(ctx, timeoutExpiryResult(ts.etimeSuccess, false))
+		finish(timeoutExpiryResult(ts.etimeSuccess, false))
 		return
 	}
 
@@ -558,12 +611,12 @@ func (l *timeoutListener) NotifyTimer(exp uint64) {
 	// or full CQ (Section 4.3).
 	for ticks := exp; ticks > 0; ticks-- {
 		if req.cancelled.Load() != 0 {
-			req.finishFromIssuingTimer(ctx, Result{Err: linuxerr.ECANCELED})
+			finish(Result{Err: linuxerr.ECANCELED})
 			return
 		}
 		isFinal := !ts.infinite && ts.repeats <= 1
 		if isFinal {
-			req.finishFromIssuingTimer(ctx, timeoutExpiryResult(ts.etimeSuccess, false))
+			finish(timeoutExpiryResult(ts.etimeSuccess, false))
 			return
 		}
 
@@ -571,20 +624,18 @@ func (l *timeoutListener) NotifyTimer(exp uint64) {
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
-			req.finishFromIssuingTimer(ctx, Result{Err: linuxerr.ECANCELED})
+			finish(Result{Err: linuxerr.ECANCELED})
 			return
 		}
 		cqFull := r.overflowLenLocked() > 0 || (r.cqTail-r.mem.loadCQHead()) >= r.cqEntries
 		if cqFull {
 			r.mu.Unlock()
-			// CQ is full: post final CQE without F_MORE (through normal
-			// NODROP finalize) and terminate the multishot timeout.
-			req.finishFromIssuingTimer(ctx, timeoutExpiryResult(ts.etimeSuccess, false))
+			finish(timeoutExpiryResult(ts.etimeSuccess, false))
 			return
 		}
 		if err := r.mem.writeCQE(r.cqTail&r.cqMask, cqe); err != nil {
 			r.mu.Unlock()
-			req.finishFromIssuingTimer(ctx, timeoutExpiryResult(ts.etimeSuccess, false))
+			finish(timeoutExpiryResult(ts.etimeSuccess, false))
 			return
 		}
 		r.cqTail++
@@ -603,7 +654,7 @@ func (l *timeoutListener) NotifyTimer(exp uint64) {
 	}
 	if req.cancelled.Load() != 0 {
 		if req.tryEnterIssuingFromWaiting() {
-			req.finishFromIssuingTimer(ctx, Result{Err: linuxerr.ECANCELED})
+			finish(Result{Err: linuxerr.ECANCELED})
 		}
 	}
 }
@@ -685,104 +736,189 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		return Result{Res: 0}
 	}
 
+	ts.fired.Store(0)
 	ts.timer.SetWithClock(clock, setting, nil)
-	if target.tryWaitFromIssuing() && target.cancelled.Load() != 0 {
-		target.cancel(ic.Ctx)
+	if target.tryWaitFromIssuing() {
+		if target.cancelled.Load() != 0 {
+			target.cancel(ic.Ctx)
+			return Result{Res: 0}
+		}
+		if ts.fired.Swap(0) != 0 && target.tryEnterIssuingFromWaiting() {
+			target.handleTimeoutExpiry(ic.Ctx, 1, false)
+		}
 	}
 	return Result{Res: 0}
 }
 
-// insertTimeoutLocked inserts req into r.timeouts keeping count timeouts
-// sorted by ascending (targetSeq, submitSeq) so collectExpiredCountTimeoutsLocked
-// always fires them in target order.
+func countTimeoutLess(a, b *Request) bool {
+	if a.timeout.targetSeq != b.timeout.targetSeq {
+		return a.timeout.targetSeq < b.timeout.targetSeq
+	}
+	return a.submitSeq < b.submitSeq
+}
+
+// +checklocks:r.mu
+func (r *Ring) countHeapSiftUpLocked(idx int) {
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		if !countTimeoutLess(r.countTimeouts[idx], r.countTimeouts[parent]) {
+			break
+		}
+		r.countTimeouts[idx], r.countTimeouts[parent] = r.countTimeouts[parent], r.countTimeouts[idx]
+		r.countTimeouts[idx].countHeapSlot = idx + 1
+		r.countTimeouts[parent].countHeapSlot = parent + 1
+		idx = parent
+	}
+}
+
+// +checklocks:r.mu
+func (r *Ring) countHeapSiftDownLocked(idx int) {
+	n := len(r.countTimeouts)
+	for {
+		left := 2*idx + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		right := left + 1
+		if right < n && countTimeoutLess(r.countTimeouts[right], r.countTimeouts[left]) {
+			smallest = right
+		}
+		if !countTimeoutLess(r.countTimeouts[smallest], r.countTimeouts[idx]) {
+			break
+		}
+		r.countTimeouts[idx], r.countTimeouts[smallest] = r.countTimeouts[smallest], r.countTimeouts[idx]
+		r.countTimeouts[idx].countHeapSlot = idx + 1
+		r.countTimeouts[smallest].countHeapSlot = smallest + 1
+		idx = smallest
+	}
+}
+
+// +checklocks:r.mu
+func (r *Ring) countHeapPushLocked(req *Request) {
+	r.countTimeouts = append(r.countTimeouts, req)
+	req.countHeapSlot = len(r.countTimeouts)
+	r.countHeapSiftUpLocked(len(r.countTimeouts) - 1)
+}
+
+// +checklocks:r.mu
+func (r *Ring) countHeapRemoveAtLocked(idx int) {
+	req := r.countTimeouts[idx]
+	req.countHeapSlot = 0
+	last := len(r.countTimeouts) - 1
+	if idx != last {
+		moved := r.countTimeouts[last]
+		r.countTimeouts[idx] = moved
+		moved.countHeapSlot = idx + 1
+	}
+	r.countTimeouts[last] = nil
+	r.countTimeouts = r.countTimeouts[:last]
+	if len(r.countTimeouts) == 0 {
+		r.countTimeouts = nil
+		return
+	}
+	if idx < len(r.countTimeouts) {
+		r.countHeapSiftUpLocked(idx)
+		r.countHeapSiftDownLocked(idx)
+	}
+}
+
+// insertTimeoutLocked inserts req into r.timeouts in O(1) and, for count
+// timeouts, into the r.countTimeouts min-heap in O(log n).
 //
 // +checklocks:r.mu
 func (r *Ring) insertTimeoutLocked(req *Request) {
-	ts := req.timeout
-	if ts == nil || !ts.hasCount {
-		r.timeouts = append(r.timeouts, req)
-		return
+	r.timeouts = append(r.timeouts, req)
+	req.timeoutSlot = len(r.timeouts)
+	if req.timeout != nil && req.timeout.hasCount {
+		r.countHeapPushLocked(req)
 	}
-	idx := len(r.timeouts)
-	for i, cur := range r.timeouts {
-		if cur.timeout == nil || !cur.timeout.hasCount {
-			idx = i
-			break
-		}
-		if ts.targetSeq < cur.timeout.targetSeq ||
-			(ts.targetSeq == cur.timeout.targetSeq && req.submitSeq < cur.submitSeq) {
-			idx = i
-			break
-		}
-	}
-	r.timeouts = append(r.timeouts, nil)
-	copy(r.timeouts[idx+1:], r.timeouts[idx:])
-	r.timeouts[idx] = req
 }
 
-// removeTimeoutLocked removes req from r.timeouts while preserving order.
+// removeTimeoutLocked removes req from r.timeouts in O(1) and from
+// r.countTimeouts in O(log n) when present.
 //
 // +checklocks:r.mu
 func (r *Ring) removeTimeoutLocked(req *Request) {
-	for i, cur := range r.timeouts {
-		if cur == req {
-			copy(r.timeouts[i:], r.timeouts[i+1:])
-			r.timeouts[len(r.timeouts)-1] = nil
-			r.timeouts = r.timeouts[:len(r.timeouts)-1]
+	if slot := req.timeoutSlot; slot > 0 {
+		req.timeoutSlot = 0
+		idx := slot - 1
+		if idx < len(r.timeouts) && r.timeouts[idx] == req {
+			last := len(r.timeouts) - 1
+			if idx != last {
+				moved := r.timeouts[last]
+				r.timeouts[idx] = moved
+				moved.timeoutSlot = idx + 1
+			}
+			r.timeouts[last] = nil
+			r.timeouts = r.timeouts[:last]
 			if len(r.timeouts) == 0 {
 				r.timeouts = nil
 			}
-			return
+		}
+	}
+	if hslot := req.countHeapSlot; hslot > 0 {
+		idx := hslot - 1
+		if idx < len(r.countTimeouts) && r.countTimeouts[idx] == req {
+			r.countHeapRemoveAtLocked(idx)
+		} else {
+			req.countHeapSlot = 0
 		}
 	}
 }
 
-// removeLinkTimeoutLocked removes req from r.linkTimeouts.
+// insertLinkTimeoutLocked appends lt to r.linkTimeouts in O(1).
+//
+// +checklocks:r.mu
+func (r *Ring) insertLinkTimeoutLocked(lt *Request) {
+	r.linkTimeouts = append(r.linkTimeouts, lt)
+	lt.timeoutSlot = len(r.linkTimeouts)
+}
+
+// removeLinkTimeoutLocked removes req from r.linkTimeouts in O(1).
 //
 // +checklocks:r.mu
 func (r *Ring) removeLinkTimeoutLocked(req *Request) {
-	for i, cur := range r.linkTimeouts {
-		if cur == req {
-			last := len(r.linkTimeouts) - 1
-			r.linkTimeouts[i] = r.linkTimeouts[last]
-			r.linkTimeouts[last] = nil
-			r.linkTimeouts = r.linkTimeouts[:last]
-			if len(r.linkTimeouts) == 0 {
-				r.linkTimeouts = nil
-			}
-			return
+	slot := req.timeoutSlot
+	if slot <= 0 {
+		return
+	}
+	req.timeoutSlot = 0
+	idx := slot - 1
+	if idx < len(r.linkTimeouts) && r.linkTimeouts[idx] == req {
+		last := len(r.linkTimeouts) - 1
+		if idx != last {
+			moved := r.linkTimeouts[last]
+			r.linkTimeouts[idx] = moved
+			moved.timeoutSlot = idx + 1
+		}
+		r.linkTimeouts[last] = nil
+		r.linkTimeouts = r.linkTimeouts[:last]
+		if len(r.linkTimeouts) == 0 {
+			r.linkTimeouts = nil
 		}
 	}
 }
 
 // collectExpiredCountTimeoutsLocked claims all count timeouts whose targetSeq
-// has been reached by r.cqEventSeq in ascending target order.
+// has been reached by r.cqEventSeq in ascending target order in O(1) when none
+// are due and O(log n) per expired timeout.
 //
 // +checklocks:r.mu
 func (r *Ring) collectExpiredCountTimeoutsLocked() []*Request {
-	if len(r.timeouts) == 0 || r.closed {
+	if len(r.countTimeouts) == 0 || r.closed {
 		return nil
 	}
 	var fired []*Request
-	write := 0
-	for i := 0; i < len(r.timeouts); i++ {
-		cur := r.timeouts[i]
-		ts := cur.timeout
-		if ts != nil && ts.hasCount && ts.targetSeq <= r.cqEventSeq {
-			if cur.tryEnterIssuingFromWaiting() {
-				fired = append(fired, cur)
-				continue
-			}
+	for len(r.countTimeouts) > 0 {
+		cur := r.countTimeouts[0]
+		if cur.timeout.targetSeq > r.cqEventSeq {
+			break
 		}
-		r.timeouts[write] = cur
-		write++
-	}
-	for i := write; i < len(r.timeouts); i++ {
-		r.timeouts[i] = nil
-	}
-	r.timeouts = r.timeouts[:write]
-	if len(r.timeouts) == 0 {
-		r.timeouts = nil
+		r.countHeapRemoveAtLocked(0)
+		if cur.tryEnterIssuingFromWaiting() {
+			fired = append(fired, cur)
+		}
 	}
 	return fired
 }

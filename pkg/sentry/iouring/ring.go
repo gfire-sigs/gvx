@@ -128,6 +128,8 @@ type Ring struct {
 	// +checklocks:mu
 	timeouts []*Request
 	// +checklocks:mu
+	countTimeouts []*Request
+	// +checklocks:mu
 	linkTimeouts []*Request
 
 	inflightWG sync.WaitGroup `state:"nosave"`
@@ -501,6 +503,10 @@ func (r *Ring) incPendingTaskWork() {
 		return
 	}
 	r.taskrunMu.Lock()
+	if r.notifyClosed {
+		r.taskrunMu.Unlock()
+		return
+	}
 	r.pendingTaskWork++
 	if r.taskrunFlag && r.pendingTaskWork == 1 {
 		r.mem.orSQFlags(linux.IORING_SQ_TASKRUN)
@@ -517,6 +523,10 @@ func (r *Ring) decPendingTaskWork() {
 		return
 	}
 	r.taskrunMu.Lock()
+	if r.notifyClosed {
+		r.taskrunMu.Unlock()
+		return
+	}
 	if r.pendingTaskWork > 0 {
 		r.pendingTaskWork--
 		if r.taskrunFlag && r.pendingTaskWork == 0 {

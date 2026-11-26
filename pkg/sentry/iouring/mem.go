@@ -118,7 +118,10 @@ type ringMem struct {
 
 	// mapped tracks whether ringsSeq and sqesSeq are populated.
 	mapped atomicbitops.Uint32 `state:"nosave"`
-	// mapMu serializes lazy remapping after restore.
+	// released is set to 1 once Ring.Release unmaps ring memory so any late
+	// access becomes a safe no-op instead of touching freed MemoryFile pages.
+	released atomicbitops.Uint32 `state:"nosave"`
+	// mapMu serializes lazy remapping after restore and teardown in release.
 	mapMu sync.Mutex `state:"nosave"`
 	// ringsSeq and sqesSeq stay immutable once mapped is set to 1.
 	ringsSeq safemem.BlockSeq `state:"nosave"`
@@ -145,11 +148,17 @@ func (m *ringMem) noteRingsWrite(off, length uint64) {
 }
 
 func (m *ringMem) mapInternal() error {
+	if m.released.Load() != 0 {
+		return linuxerr.EBADF
+	}
 	if m.mapped.Load() == 1 {
 		return nil
 	}
 	m.mapMu.Lock()
 	defer m.mapMu.Unlock()
+	if m.released.Load() != 0 {
+		return linuxerr.EBADF
+	}
 	if m.mapped.Load() == 1 {
 		return nil
 	}
@@ -336,13 +345,26 @@ func (m *ringMem) writeCQE(slot uint32, cqe linux.IOUringCqe) error {
 }
 
 func (m *ringMem) release() {
-	if m.mf == nil {
+	m.mapMu.Lock()
+	if m.released.Swap(1) != 0 {
+		m.mapMu.Unlock()
+		return
+	}
+	m.mapped.Store(0)
+	m.ringsSeq = safemem.BlockSeq{}
+	m.sqesSeq = safemem.BlockSeq{}
+	mf := m.mf
+	m.mf = nil
+	m.hostWritten = nil
+	m.mapMu.Unlock()
+
+	if mf == nil {
 		return
 	}
 	if m.ringsMappable.fr.Length() > 0 {
-		m.mf.DecRef(m.ringsMappable.fr)
+		mf.DecRef(m.ringsMappable.fr)
 	}
 	if m.sqesMappable.fr.Length() > 0 {
-		m.mf.DecRef(m.sqesMappable.fr)
+		mf.DecRef(m.sqesMappable.fr)
 	}
 }

@@ -163,6 +163,116 @@ func (tc *taskCtx) isExited() bool {
 	return tc != nil && tc.exitedAtomic.Load() != 0
 }
 
+const (
+	twQueueNone uint8 = iota
+	twQueuePending
+	twQueueDeferred
+)
+
+// pushPendingLocked appends req to tc.pending with O(1) slot tracking.
+//
+// +checklocks:tc.mu
+func (tc *taskCtx) pushPendingLocked(req *Request) {
+	tc.pending = append(tc.pending, req)
+	req.twQueueKind = twQueuePending
+	req.twSlot = len(tc.pending)
+	req.inTaskQueue.Store(1)
+}
+
+// pushDeferredLocked appends req to tc.deferred with O(1) slot tracking.
+//
+// +checklocks:tc.mu
+func (tc *taskCtx) pushDeferredLocked(req *Request) {
+	tc.deferred = append(tc.deferred, req)
+	req.twQueueKind = twQueueDeferred
+	req.twSlot = len(tc.deferred)
+	req.inTaskQueue.Store(1)
+}
+
+// removeQueued removes req from tc.pending or tc.deferred in O(1) when req is
+// finalized (cancelled or released) before drain pops it, bounding taskCtx
+// growth (M-1) and preventing stale Ring pointers from surviving Ring.Release
+// into onTaskExit (B-3). It reports whether req was removed from tc.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) removeQueued(req *Request) bool {
+	if tc == nil || req == nil || req.inTaskQueue.Load() == 0 {
+		return false
+	}
+	tc.mu.Lock()
+	kind := req.twQueueKind
+	slot := req.twSlot
+	if kind == twQueueNone || slot <= 0 {
+		tc.mu.Unlock()
+		return false
+	}
+	var list *[]*Request
+	if kind == twQueuePending {
+		list = &tc.pending
+	} else {
+		list = &tc.deferred
+	}
+	idx := slot - 1
+	s := *list
+	if idx >= len(s) || s[idx] != req {
+		req.twQueueKind = twQueueNone
+		req.twSlot = 0
+		req.inTaskQueue.Store(0)
+		tc.mu.Unlock()
+		return false
+	}
+	last := len(s) - 1
+	if idx != last {
+		moved := s[last]
+		s[idx] = moved
+		moved.twSlot = idx + 1
+	}
+	s[last] = nil
+	s = s[:last]
+	if len(s) == 0 {
+		s = nil
+	}
+	*list = s
+	req.twQueueKind = twQueueNone
+	req.twSlot = 0
+	req.inTaskQueue.Store(0)
+	tc.mu.Unlock()
+	return true
+}
+
+// drainAllWithoutExit clears queued task work for onTaskExec without setting
+// tc.exited so the post-exec program can continue using io_uring on this task.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) drainAllWithoutExit() []*Request {
+	if tc == nil {
+		return nil
+	}
+	tc.mu.Lock()
+	var drained []*Request
+	if len(tc.pending) > 0 {
+		for _, r := range tc.pending {
+			r.twQueueKind = twQueueNone
+			r.twSlot = 0
+			r.inTaskQueue.Store(0)
+		}
+		drained = append(drained, tc.pending...)
+		tc.pending = nil
+	}
+	if len(tc.deferred) > 0 {
+		for _, r := range tc.deferred {
+			r.twQueueKind = twQueueNone
+			r.twSlot = 0
+			r.inTaskQueue.Store(0)
+		}
+		drained = append(drained, tc.deferred...)
+		tc.deferred = nil
+	}
+	tc.registered = false
+	tc.mu.Unlock()
+	return drained
+}
+
 // markExitedAndDrain marks tc exited under tc.mu and returns all previously
 // queued requests so onTaskExit can balance pendingTaskWork counters before
 // cancelling the task's requests across all rings.
@@ -177,10 +287,20 @@ func (tc *taskCtx) markExitedAndDrain() []*Request {
 	tc.exitedAtomic.Store(1)
 	var drained []*Request
 	if len(tc.pending) > 0 {
+		for _, r := range tc.pending {
+			r.twQueueKind = twQueueNone
+			r.twSlot = 0
+			r.inTaskQueue.Store(0)
+		}
 		drained = append(drained, tc.pending...)
 		tc.pending = nil
 	}
 	if len(tc.deferred) > 0 {
+		for _, r := range tc.deferred {
+			r.twQueueKind = twQueueNone
+			r.twSlot = 0
+			r.inTaskQueue.Store(0)
+		}
 		drained = append(drained, tc.deferred...)
 		tc.deferred = nil
 	}
@@ -205,7 +325,7 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 	if tc == nil || tc.task == nil || req.cancelled.Load() != 0 {
 		req.finishEnqueue()
 		if req.cancelled.Load() != 0 {
-			go req.cancel(nil)
+			req.spawnCancel()
 		}
 		return
 	}
@@ -215,17 +335,17 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 	if tc.exited {
 		req.finishEnqueue()
 		tc.mu.Unlock()
-		go req.cancel(nil)
+		req.spawnCancel()
 		return
 	}
 	r.incPendingTaskWork()
 	if r.deferTaskrun {
-		tc.deferred = append(tc.deferred, req)
+		tc.pushDeferredLocked(req)
 		wakeCh := tc.enterWakeCh
 		req.finishEnqueue()
 		tc.mu.Unlock()
 		if req.cancelled.Load() != 0 {
-			go req.cancel(nil)
+			req.spawnCancel()
 		}
 		if wakeCh != nil {
 			select {
@@ -238,7 +358,7 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 		return
 	}
 
-	tc.pending = append(tc.pending, req)
+	tc.pushPendingLocked(req)
 	needRegister := !tc.registered
 	if needRegister {
 		tc.registered = true
@@ -248,7 +368,7 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 	tc.mu.Unlock()
 
 	if req.cancelled.Load() != 0 {
-		go req.cancel(nil)
+		req.spawnCancel()
 	}
 	if needRegister {
 		tc.task.RegisterWork(tc)
@@ -307,11 +427,21 @@ func (tc *taskCtx) drain(t *kernel.Task, includeDeferred bool) {
 		tc.mu.Lock()
 		var batch []*Request
 		if len(tc.pending) > 0 {
+			for _, r := range tc.pending {
+				r.twQueueKind = twQueueNone
+				r.twSlot = 0
+				r.inTaskQueue.Store(0)
+			}
 			batch = tc.pending
 			tc.pending = nil
 		}
 		tc.registered = false
 		if includeDeferred && len(tc.deferred) > 0 {
+			for _, r := range tc.deferred {
+				r.twQueueKind = twQueueNone
+				r.twSlot = 0
+				r.inTaskQueue.Store(0)
+			}
 			batch = append(batch, tc.deferred...)
 			tc.deferred = nil
 		}
@@ -360,9 +490,19 @@ func (tc *taskCtx) requeueRemainder(rem []*Request) {
 	tc.mu.Lock()
 	if len(regPending) > 0 {
 		tc.pending = append(regPending, tc.pending...)
+		for i, r := range tc.pending {
+			r.twQueueKind = twQueuePending
+			r.twSlot = i + 1
+			r.inTaskQueue.Store(1)
+		}
 	}
 	if len(defPending) > 0 {
 		tc.deferred = append(defPending, tc.deferred...)
+		for i, r := range tc.deferred {
+			r.twQueueKind = twQueueDeferred
+			r.twSlot = i + 1
+			r.inTaskQueue.Store(1)
+		}
 	}
 	needRegister := len(tc.pending) > 0 && !tc.registered
 	if needRegister {

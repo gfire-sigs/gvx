@@ -20,6 +20,7 @@ import (
 
 func init() {
 	kernel.RegisterTaskExitHook(onTaskExit)
+	kernel.RegisterTaskExecHook(onTaskExec)
 }
 
 // onTaskExit cancels every in-flight io_uring request owned by t across all
@@ -56,13 +57,18 @@ func onTaskExit(t *kernel.Task) {
 		return
 	}
 
+	sctx := k.SupervisorContext()
+
 	// Mark tc exited and clear queued task work first so no concurrent
 	// NotifyEvent can re-queue onto t or call t.RegisterWork after exit.
 	tc := reg.lookupTaskCtx(t)
 	if tc != nil {
 		drained := tc.markExitedAndDrain()
 		for _, req := range drained {
-			req.ring.decPendingTaskWork()
+			if req.ring != nil && req.ring.vfsfd.TryIncRef() {
+				req.ring.decPendingTaskWork()
+				req.ring.vfsfd.DecRef(sctx)
+			}
 		}
 	}
 
@@ -74,7 +80,47 @@ func onTaskExit(t *kernel.Task) {
 		return
 	}
 
+	for _, r := range rings {
+		r.cancelTaskRequests(sctx, t)
+		r.vfsfd.DecRef(sctx)
+	}
+
+	if tc != nil {
+		reg.pruneTaskCtxIfEmpty(tc)
+	}
+}
+
+// onTaskExec cancels every in-flight io_uring request owned by t immediately
+// after execve replaces t's address space, matching Linux io_uring_cancel_generic
+// on exec so old MemoryManagers, files, and rings are never left pinned until a
+// future wake or exit. Unlike onTaskExit, tc remains usable by the post-exec
+// program.
+func onTaskExec(t *kernel.Task) {
+	if t == nil {
+		return
+	}
+	k := t.Kernel()
+	if k == nil || !k.IOUringEnabled {
+		return
+	}
+	reg := registryFor(k)
+	if reg == nil {
+		return
+	}
 	sctx := k.SupervisorContext()
+
+	tc := reg.lookupTaskCtx(t)
+	if tc != nil {
+		drained := tc.drainAllWithoutExit()
+		for _, req := range drained {
+			if req.ring != nil && req.ring.vfsfd.TryIncRef() {
+				req.ring.decPendingTaskWork()
+				req.ring.vfsfd.DecRef(sctx)
+			}
+		}
+	}
+
+	rings := reg.snapshotRings()
 	for _, r := range rings {
 		r.cancelTaskRequests(sctx, t)
 		r.vfsfd.DecRef(sctx)
