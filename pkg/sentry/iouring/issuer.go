@@ -21,9 +21,11 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/futex"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/ipc"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
@@ -42,6 +44,9 @@ type capturedIdentity struct {
 	k        *kernel.Kernel
 	tg       *kernel.ThreadGroup
 	pidns    *kernel.PIDNamespace
+	utsns    *kernel.UTSNamespace
+	ipcns    *kernel.IPCNamespace
+	netns    *inet.Namespace
 	creds    *auth.Credentials
 	mm       *mm.MemoryManager
 	fdTable  *kernel.FDTable
@@ -58,6 +63,13 @@ type capturedIdentity struct {
 	hasFD    bool
 	hasFS    bool
 	hasMntNS bool
+	hasUTSNS bool
+	hasIPCNS bool
+	hasNetNS bool
+}
+
+func (id *capturedIdentity) hasRefs() bool {
+	return id.hasMM || id.hasFD || id.hasFS || id.hasMntNS || id.hasUTSNS || id.hasIPCNS || id.hasNetNS
 }
 
 // credContext overrides auth.CtxCredentials on a base context while delegating
@@ -117,6 +129,14 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 		if id.k != nil {
 			id.memCgID = pgalloc.MemoryCgroupIDFromContext(ctx)
 		}
+		if utsns := kernel.UTSNamespaceFromContext(ctx); utsns != nil {
+			id.utsns = utsns
+			id.hasUTSNS = true
+		}
+		if ipcns := kernel.IPCNamespaceFromContext(ctx); ipcns != nil {
+			id.ipcns = ipcns
+			id.hasIPCNS = true
+		}
 		return id, nil
 	}
 
@@ -135,9 +155,23 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 		tgid:     int32(t.ThreadGroup().ID()),
 	}
 
+	if utsns := t.GetUTSNamespace(); utsns != nil {
+		id.utsns = utsns
+		id.hasUTSNS = true
+	}
+	if ipcns := t.GetIPCNamespace(); ipcns != nil {
+		id.ipcns = ipcns
+		id.hasIPCNS = true
+	}
+	if netns := t.GetNetworkNamespace(); netns != nil {
+		id.netns = netns
+		id.hasNetNS = true
+	}
+
 	if holdMM {
 		m := t.MemoryManager()
 		if m == nil || !m.IncUsers() {
+			id.release(t)
 			return capturedIdentity{}, linuxerr.ECANCELED
 		}
 		id.mm = m
@@ -213,6 +247,21 @@ func (id *capturedIdentity) release(ctx context.Context) {
 		id.mntns = nil
 		id.hasMntNS = false
 	}
+	if id.hasUTSNS && id.utsns != nil {
+		id.utsns.DecRef(ctx)
+		id.utsns = nil
+		id.hasUTSNS = false
+	}
+	if id.hasIPCNS && id.ipcns != nil {
+		id.ipcns.DecRef(ctx)
+		id.ipcns = nil
+		id.hasIPCNS = false
+	}
+	if id.hasNetNS && id.netns != nil {
+		id.netns.DecRef(ctx)
+		id.netns = nil
+		id.hasNetNS = false
+	}
 }
 
 // workerContext implements context.Context and context.Blocker for worker
@@ -269,7 +318,7 @@ func (w *workerContext) Value(key any) any {
 	switch key {
 	// Task-identity keys: fail closed when w.id lacks a captured value.
 	case auth.CtxCredentials:
-		if w.id != nil {
+		if w.id != nil && w.id.creds != nil {
 			return w.id.creds
 		}
 		return nil
@@ -279,7 +328,7 @@ func (w *workerContext) Value(key any) any {
 		}
 		return int32(0)
 	case limits.CtxLimits:
-		if w.id != nil {
+		if w.id != nil && w.id.limits != nil {
 			return w.id.limits
 		}
 		return nil
@@ -307,13 +356,30 @@ func (w *workerContext) Value(key any) any {
 		}
 		return nil
 	case kernel.CtxPIDNamespace:
-		if w.id != nil {
+		if w.id != nil && w.id.pidns != nil {
 			return w.id.pidns
+		}
+		return nil
+	case kernel.CtxUTSNamespace:
+		if w.id != nil && w.id.utsns != nil {
+			w.id.utsns.IncRef()
+			return w.id.utsns
+		}
+		return nil
+	case ipc.CtxIPCNamespace:
+		if w.id != nil && w.id.ipcns != nil {
+			w.id.ipcns.IncRef()
+			return w.id.ipcns
+		}
+		return nil
+	case inet.CtxStack:
+		if w.id != nil && w.id.netns != nil {
+			return w.id.netns.Stack()
 		}
 		return nil
 	case kernel.CtxCanTrace:
 		return func(*kernel.Task, bool) bool { return false }
-	case kernel.CtxTask, kernel.CtxUTSNamespace:
+	case kernel.CtxTask:
 		return nil
 	case linux.CtxSignalNoInfoFunc:
 		if w.id == nil || w.id.k == nil || w.id.tg == nil {
@@ -339,7 +405,7 @@ func (w *workerContext) Value(key any) any {
 		}
 		return nil
 	case ktime.CtxRealtimeClock:
-		if w.id != nil && w.id.k != nil {
+		if w.id != nil && w.id.k != nil && w.id.k.Timekeeper() != nil {
 			return w.id.k.RealtimeClock()
 		}
 		return nil

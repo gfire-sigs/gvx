@@ -24,8 +24,11 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/ipc"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -475,8 +478,11 @@ func TestWorkerContextFailsClosedForMissingIdentity(t *testing.T) {
 	_, k, _, _ := newTestEnv(t, "iouring-worker-fail-closed")
 	w := newWorkerContext(&capturedIdentity{k: k})
 
-	if got := auth.CredentialsFromContext(w); got != nil {
-		t.Fatalf("CredentialsFromContext = %v, want nil", got)
+	if got := auth.CredentialsOrNilFromContext(w); got != nil {
+		t.Fatalf("CredentialsOrNilFromContext = %v, want nil", got)
+	}
+	if got := auth.CredentialsFromContext(w); got == nil || got.EffectiveKUID == auth.RootKUID || got.EffectiveCaps != 0 {
+		t.Fatalf("CredentialsFromContext = %+v, want unprivileged anonymous credentials", got)
 	}
 	if got := vfs.RootFromContext(w); got.Ok() {
 		got.DecRef(w)
@@ -499,6 +505,12 @@ func TestWorkerContextFailsClosedForMissingIdentity(t *testing.T) {
 	if got := w.Value(kernel.CtxUTSNamespace); got != nil {
 		t.Fatalf("CtxUTSNamespace = %v, want nil", got)
 	}
+	if got := w.Value(ipc.CtxIPCNamespace); got != nil {
+		t.Fatalf("CtxIPCNamespace = %v, want nil", got)
+	}
+	if got := w.Value(inet.CtxStack); got != nil {
+		t.Fatalf("inet.CtxStack = %v, want nil", got)
+	}
 	if fn, ok := w.Value(kernel.CtxCanTrace).(func(*kernel.Task, bool) bool); !ok || fn(nil, false) {
 		t.Fatalf("CtxCanTrace allowed tracing or wrong type (ok=%v)", ok)
 	}
@@ -518,5 +530,264 @@ func TestWorkerContextFailsClosedForMissingIdentity(t *testing.T) {
 	}
 	if got := pgalloc.MemoryFileFromContext(w); got == nil {
 		t.Fatal("MemoryFileFromContext = nil, want kernel MemoryFile")
+	}
+}
+
+// TestWorkerContextKeySweep queries workerContext.Value for every context key
+// type covered by the off-task consumer sweep, asserting either the captured
+// value or a documented nil / fail-closed value.
+func TestWorkerContextKeySweep(t *testing.T) {
+	ctx, k, mf, _ := newTestEnv(t, "iouring-worker-key-sweep")
+	userNS := auth.NewRootUserNamespace()
+	creds := auth.NewUserCredentials(1000, 1000, nil, &auth.TaskCapabilities{}, userNS)
+	lim := limits.NewLimitSet()
+	pidns := &kernel.PIDNamespace{}
+	testStack := inet.NewTestStack()
+	netns := inet.NewRootNamespace(testStack, nil, userNS)
+
+	emptyW := newWorkerContext(&capturedIdentity{k: k})
+	populatedW := newWorkerContext(&capturedIdentity{
+		k:       k,
+		pidns:   pidns,
+		netns:   netns,
+		creds:   creds,
+		limits:  lim,
+		memCgID: 42,
+		tgid:    1234,
+	})
+
+	type keyCase struct {
+		name      string
+		key       any
+		checkZero func(t *testing.T, v any)
+		checkPop  func(t *testing.T, v any)
+	}
+	wantNil := func(t *testing.T, v any) {
+		t.Helper()
+		if v != nil {
+			t.Fatalf("got %v (%T), want nil", v, v)
+		}
+	}
+	cases := []keyCase{
+		{
+			name:      "auth.CtxCredentials",
+			key:       auth.CtxCredentials,
+			checkZero: wantNil,
+			checkPop: func(t *testing.T, v any) {
+				if v != creds {
+					t.Fatalf("got %v, want captured creds %p", v, creds)
+				}
+			},
+		},
+		{
+			name: "auth.CtxThreadGroupID",
+			key:  auth.CtxThreadGroupID,
+			checkZero: func(t *testing.T, v any) {
+				if got, ok := v.(int32); !ok || got != 0 {
+					t.Fatalf("got %v (%T), want int32(0)", v, v)
+				}
+			},
+			checkPop: func(t *testing.T, v any) {
+				if got, ok := v.(int32); !ok || got != 1234 {
+					t.Fatalf("got %v (%T), want int32(1234)", v, v)
+				}
+			},
+		},
+		{
+			name:      "limits.CtxLimits",
+			key:       limits.CtxLimits,
+			checkZero: wantNil,
+			checkPop: func(t *testing.T, v any) {
+				if v != lim {
+					t.Fatalf("got %v, want captured limits %p", v, lim)
+				}
+			},
+		},
+		{
+			name: "pgalloc.CtxMemoryCgroupID",
+			key:  pgalloc.CtxMemoryCgroupID,
+			checkZero: func(t *testing.T, v any) {
+				if got, ok := v.(uint32); !ok || got != 0 {
+					t.Fatalf("got %v (%T), want uint32(0)", v, v)
+				}
+			},
+			checkPop: func(t *testing.T, v any) {
+				if got, ok := v.(uint32); !ok || got != 42 {
+					t.Fatalf("got %v (%T), want uint32(42)", v, v)
+				}
+			},
+		},
+		{
+			name: "pgalloc.CtxMemoryFile",
+			key:  pgalloc.CtxMemoryFile,
+			checkZero: func(t *testing.T, v any) {
+				if v != mf {
+					t.Fatalf("got %v, want mf %p", v, mf)
+				}
+			},
+			checkPop: func(t *testing.T, v any) {
+				if v != mf {
+					t.Fatalf("got %v, want mf %p", v, mf)
+				}
+			},
+		},
+		{
+			name:      "pgalloc.CtxMemoryFileMap",
+			key:       pgalloc.CtxMemoryFileMap,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name: "vfs.CtxRoot",
+			key:  vfs.CtxRoot,
+			checkZero: func(t *testing.T, v any) {
+				if vd, ok := v.(vfs.VirtualDentry); !ok || vd.Ok() {
+					t.Fatalf("got %v (%T), want zero VirtualDentry", v, v)
+				}
+			},
+			checkPop: func(t *testing.T, v any) {
+				if vd, ok := v.(vfs.VirtualDentry); !ok || vd.Ok() {
+					t.Fatalf("got %v (%T), want zero VirtualDentry when holdFS is false", v, v)
+				}
+			},
+		},
+		{
+			name: "vfs.CtxWorkingDirectory",
+			key:  vfs.CtxWorkingDirectory,
+			checkZero: func(t *testing.T, v any) {
+				if vd, ok := v.(vfs.VirtualDentry); !ok || vd.Ok() {
+					t.Fatalf("got %v (%T), want zero VirtualDentry", v, v)
+				}
+			},
+			checkPop: func(t *testing.T, v any) {
+				if vd, ok := v.(vfs.VirtualDentry); !ok || vd.Ok() {
+					t.Fatalf("got %v (%T), want zero VirtualDentry when holdFS is false", v, v)
+				}
+			},
+		},
+		{
+			name:      "vfs.CtxMountNamespace",
+			key:       vfs.CtxMountNamespace,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name:      "vfs.CtxRestoreFilesystemFDMap",
+			key:       vfs.CtxRestoreFilesystemFDMap,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name: "kernel.CtxKernel",
+			key:  kernel.CtxKernel,
+			checkZero: func(t *testing.T, v any) {
+				if v != k {
+					t.Fatalf("got %v, want k %p", v, k)
+				}
+			},
+			checkPop: func(t *testing.T, v any) {
+				if v != k {
+					t.Fatalf("got %v, want k %p", v, k)
+				}
+			},
+		},
+		{
+			name:      "kernel.CtxPIDNamespace",
+			key:       kernel.CtxPIDNamespace,
+			checkZero: wantNil,
+			checkPop: func(t *testing.T, v any) {
+				if v != pidns {
+					t.Fatalf("got %v, want pidns %p", v, pidns)
+				}
+			},
+		},
+		{
+			name:      "kernel.CtxUTSNamespace",
+			key:       kernel.CtxUTSNamespace,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name:      "ipc.CtxIPCNamespace",
+			key:       ipc.CtxIPCNamespace,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name:      "inet.CtxStack",
+			key:       inet.CtxStack,
+			checkZero: wantNil,
+			checkPop: func(t *testing.T, v any) {
+				if v != testStack {
+					t.Fatalf("got %v, want testStack %p", v, testStack)
+				}
+			},
+		},
+		{
+			name:      "inet.CtxNamespaceByFD",
+			key:       inet.CtxNamespaceByFD,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name: "kernel.CtxCanTrace",
+			key:  kernel.CtxCanTrace,
+			checkZero: func(t *testing.T, v any) {
+				if fn, ok := v.(func(*kernel.Task, bool) bool); !ok || fn(nil, false) {
+					t.Fatalf("got %v (%T), want deny-all CanTrace func", v, v)
+				}
+			},
+			checkPop: func(t *testing.T, v any) {
+				if fn, ok := v.(func(*kernel.Task, bool) bool); !ok || fn(nil, false) {
+					t.Fatalf("got %v (%T), want deny-all CanTrace func", v, v)
+				}
+			},
+		},
+		{
+			name:      "kernel.CtxTask",
+			key:       kernel.CtxTask,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name:      "kernel.CtxCgroupNamespace",
+			key:       kernel.CtxCgroupNamespace,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name:      "kernel.CtxFSRestore",
+			key:       kernel.CtxFSRestore,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name:      "linux.CtxSignalNoInfoFunc",
+			key:       linux.CtxSignalNoInfoFunc,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name:      "ktime.CtxRealtimeClock",
+			key:       ktime.CtxRealtimeClock,
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+		{
+			name:      "unknown",
+			key:       struct{ tag string }{"unknown"},
+			checkZero: wantNil,
+			checkPop:  wantNil,
+		},
+	}
+
+	_ = ctx
+	for _, tc := range cases {
+		t.Run(tc.name+"/empty", func(t *testing.T) {
+			tc.checkZero(t, emptyW.Value(tc.key))
+		})
+		t.Run(tc.name+"/populated", func(t *testing.T) {
+			tc.checkPop(t, populatedW.Value(tc.key))
+		})
 	}
 }

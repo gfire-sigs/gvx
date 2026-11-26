@@ -111,9 +111,17 @@ func classifyTarget(mode uint16, fsName string, desc OpDesc, asyncFlag bool) exe
 
 // classify determines the execution site and whether file is a regular file.
 func classify(ctx context.Context, file *vfs.FileDescription, desc OpDesc, asyncFlag bool) (site execSite, isRegular bool) {
+	site, isRegular, _ = classifyWithMode(ctx, file, desc, asyncFlag)
+	return site, isRegular
+}
+
+// classifyWithMode determines the execution site and whether file is a regular
+// file or a socket.
+func classifyWithMode(ctx context.Context, file *vfs.FileDescription, desc OpDesc, asyncFlag bool) (site execSite, isRegular bool, isSocket bool) {
 	if file == nil {
-		return classifyTarget(0, "", desc, asyncFlag), false
+		return classifyTarget(0, "", desc, asyncFlag), false, false
 	}
 	mode, fsName := fileTypeAndFS(ctx, file)
-	return classifyTarget(mode, fsName, desc, asyncFlag), (mode & linux.S_IFMT) == linux.S_IFREG
+	ft := mode & linux.S_IFMT
+	return classifyTarget(mode, fsName, desc, asyncFlag), ft == linux.S_IFREG, ft == linux.S_IFSOCK
 }

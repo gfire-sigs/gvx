@@ -81,7 +81,7 @@ func (d *droppedRefs) release(ctx context.Context) {
 
 func (d *droppedRefs) isEmpty() bool {
 	return d.args == nil && d.file == nil && len(d.extraFiles) == 0 && len(d.extraMMs) == 0 && len(d.extraFDTables) == 0 &&
-		!d.id.hasMM && !d.id.hasFD && !d.id.hasFS && !d.id.hasMntNS
+		!d.id.hasRefs()
 }
 
 // followUpQueue collects requests activated by a completion and detached
@@ -749,16 +749,17 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		}
 
 		asyncFlag := cur.SQE.Flags&linux.IOSQE_ASYNC != 0
-		site, isRegular := classify(ctx, cur.file, cur.desc, asyncFlag)
+		site, isRegular, isSocket := classifyWithMode(ctx, cur.file, cur.desc, asyncFlag)
 		cur.isRegular = isRegular
 		needMM := cur.desc.Caps&OpCapNeedDataIO != 0
 		needFS := cur.desc.Caps&OpCapNeedPath != 0
 
 		issueCtx := contextWithCreds(ctx, cur.id.creds)
 
-		// Task-bound opcodes under SQPOLL never run with a nil task; route
-		// them to the creator task (or next entering task) via task work.
-		if cur.desc.NeedsTask && t == nil {
+		// Task-bound opcodes and pollable socket I/O under SQPOLL never run
+		// with a nil task (netlink.Socket.Write dereferences TaskFromContext);
+		// route them to the creator task via task work.
+		if (cur.desc.NeedsTask || (site == sitePoll && isSocket)) && t == nil {
 			if sub == nil {
 				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, Result{Err: linuxerr.EINVAL})
 				if wrote {
@@ -1277,11 +1278,12 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	}
 
 	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
-	site, isRegular := classify(ctx, req.file, req.desc, asyncFlag)
+	site, isRegular, isSocket := classifyWithMode(ctx, req.file, req.desc, asyncFlag)
 	req.isRegular = isRegular
 
-	// Task-bound opcodes must run on their owner task goroutine.
-	if req.desc.NeedsTask && ownerTask == nil {
+	// Task-bound opcodes and pollable socket I/O run on their owner task
+	// goroutine because socket file writes can require TaskFromContext.
+	if (req.desc.NeedsTask || (site == sitePoll && isSocket)) && ownerTask == nil {
 		if req.linkTimeout != nil {
 			r.armLinkTimeout(ctx, req.linkTimeout)
 		}

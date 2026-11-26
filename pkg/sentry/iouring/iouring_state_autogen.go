@@ -184,6 +184,9 @@ func (id *capturedIdentity) StateFields() []string {
 		"k",
 		"tg",
 		"pidns",
+		"utsns",
+		"ipcns",
+		"netns",
 		"creds",
 		"mm",
 		"fdTable",
@@ -199,6 +202,9 @@ func (id *capturedIdentity) StateFields() []string {
 		"hasFD",
 		"hasFS",
 		"hasMntNS",
+		"hasUTSNS",
+		"hasIPCNS",
+		"hasNetNS",
 	}
 }
 
@@ -210,21 +216,27 @@ func (id *capturedIdentity) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &id.k)
 	stateSinkObject.Save(1, &id.tg)
 	stateSinkObject.Save(2, &id.pidns)
-	stateSinkObject.Save(3, &id.creds)
-	stateSinkObject.Save(4, &id.mm)
-	stateSinkObject.Save(5, &id.fdTable)
-	stateSinkObject.Save(6, &id.root)
-	stateSinkObject.Save(7, &id.wd)
-	stateSinkObject.Save(8, &id.mntns)
-	stateSinkObject.Save(9, &id.limits)
-	stateSinkObject.Save(10, &id.futexMgr)
-	stateSinkObject.SaveUint32(11, &id.memCgID)
-	stateSinkObject.SaveInt32(12, &id.tgid)
-	stateSinkObject.SaveUint32(13, &id.umask)
-	stateSinkObject.SaveBool(14, &id.hasMM)
-	stateSinkObject.SaveBool(15, &id.hasFD)
-	stateSinkObject.SaveBool(16, &id.hasFS)
-	stateSinkObject.SaveBool(17, &id.hasMntNS)
+	stateSinkObject.Save(3, &id.utsns)
+	stateSinkObject.Save(4, &id.ipcns)
+	stateSinkObject.Save(5, &id.netns)
+	stateSinkObject.Save(6, &id.creds)
+	stateSinkObject.Save(7, &id.mm)
+	stateSinkObject.Save(8, &id.fdTable)
+	stateSinkObject.Save(9, &id.root)
+	stateSinkObject.Save(10, &id.wd)
+	stateSinkObject.Save(11, &id.mntns)
+	stateSinkObject.Save(12, &id.limits)
+	stateSinkObject.Save(13, &id.futexMgr)
+	stateSinkObject.SaveUint32(14, &id.memCgID)
+	stateSinkObject.SaveInt32(15, &id.tgid)
+	stateSinkObject.SaveUint32(16, &id.umask)
+	stateSinkObject.SaveBool(17, &id.hasMM)
+	stateSinkObject.SaveBool(18, &id.hasFD)
+	stateSinkObject.SaveBool(19, &id.hasFS)
+	stateSinkObject.SaveBool(20, &id.hasMntNS)
+	stateSinkObject.SaveBool(21, &id.hasUTSNS)
+	stateSinkObject.SaveBool(22, &id.hasIPCNS)
+	stateSinkObject.SaveBool(23, &id.hasNetNS)
 }
 
 func (id *capturedIdentity) afterLoad(context.Context) {}
@@ -234,21 +246,27 @@ func (id *capturedIdentity) StateLoad(ctx context.Context, stateSourceObject sta
 	stateSourceObject.Load(0, &id.k)
 	stateSourceObject.Load(1, &id.tg)
 	stateSourceObject.Load(2, &id.pidns)
-	stateSourceObject.Load(3, &id.creds)
-	stateSourceObject.Load(4, &id.mm)
-	stateSourceObject.Load(5, &id.fdTable)
-	stateSourceObject.Load(6, &id.root)
-	stateSourceObject.Load(7, &id.wd)
-	stateSourceObject.Load(8, &id.mntns)
-	stateSourceObject.Load(9, &id.limits)
-	stateSourceObject.Load(10, &id.futexMgr)
-	stateSourceObject.LoadUint32(11, &id.memCgID)
-	stateSourceObject.LoadInt32(12, &id.tgid)
-	stateSourceObject.LoadUint32(13, &id.umask)
-	stateSourceObject.LoadBool(14, &id.hasMM)
-	stateSourceObject.LoadBool(15, &id.hasFD)
-	stateSourceObject.LoadBool(16, &id.hasFS)
-	stateSourceObject.LoadBool(17, &id.hasMntNS)
+	stateSourceObject.Load(3, &id.utsns)
+	stateSourceObject.Load(4, &id.ipcns)
+	stateSourceObject.Load(5, &id.netns)
+	stateSourceObject.Load(6, &id.creds)
+	stateSourceObject.Load(7, &id.mm)
+	stateSourceObject.Load(8, &id.fdTable)
+	stateSourceObject.Load(9, &id.root)
+	stateSourceObject.Load(10, &id.wd)
+	stateSourceObject.Load(11, &id.mntns)
+	stateSourceObject.Load(12, &id.limits)
+	stateSourceObject.Load(13, &id.futexMgr)
+	stateSourceObject.LoadUint32(14, &id.memCgID)
+	stateSourceObject.LoadInt32(15, &id.tgid)
+	stateSourceObject.LoadUint32(16, &id.umask)
+	stateSourceObject.LoadBool(17, &id.hasMM)
+	stateSourceObject.LoadBool(18, &id.hasFD)
+	stateSourceObject.LoadBool(19, &id.hasFS)
+	stateSourceObject.LoadBool(20, &id.hasMntNS)
+	stateSourceObject.LoadBool(21, &id.hasUTSNS)
+	stateSourceObject.LoadBool(22, &id.hasIPCNS)
+	stateSourceObject.LoadBool(23, &id.hasNetNS)
 }
 
 func (m *regionMappable) StateTypeName() string {

@@ -23,6 +23,7 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/futex"
@@ -103,12 +104,15 @@ type sqPoll struct {
 	// creatorMM and creatorFDTable are stored without long-lived references so
 	// no reference cycle prevents Ring.Release on close, exit, or execve; each
 	// batch or async request acquires temporary references via IncUsers or
-	// TryIncRef. creatorFSContext and creatorMntNS hold real references for the
-	// life of sqPoll (neither references Ring or FDTable) so unshare(CLONE_FS)
-	// or unshare(CLONE_NEWNS) never drops the creator's chroot, cwd, umask, or
-	// mount namespace while SQPOLL is live (BL-1).
+	// TryIncRef. creatorFSContext, creatorMntNS, creatorUTSNS, creatorIPCNS,
+	// and creatorNetNS hold real references for the life of sqPoll (none
+	// references Ring or FDTable) so unshare never drops the creator's chroot,
+	// cwd, umask, or namespaces while SQPOLL is live (BL-1).
 	creatorTG        *kernel.ThreadGroup
 	creatorPIDNS     *kernel.PIDNamespace
+	creatorUTSNS     *kernel.UTSNamespace
+	creatorIPCNS     *kernel.IPCNamespace
+	creatorNetNS     *inet.Namespace
 	creatorCreds     *auth.Credentials
 	creatorLimits    *limits.LimitSet
 	creatorFutex     *futex.Manager
@@ -358,6 +362,9 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 	if t != nil {
 		sp.creatorTG = t.ThreadGroup()
 		sp.creatorPIDNS = t.PIDNamespace()
+		sp.creatorUTSNS = t.GetUTSNamespace()
+		sp.creatorIPCNS = t.GetIPCNamespace()
+		sp.creatorNetNS = t.GetNetworkNamespace()
 		sp.creatorCreds = t.Credentials()
 		sp.creatorLimits = t.Limits()
 		sp.creatorFutex = t.Futex()
@@ -376,6 +383,8 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 		sp.ownerTask = t
 	} else {
 		sp.creatorPIDNS = kernel.PIDNamespaceFromContext(ctx)
+		sp.creatorUTSNS = kernel.UTSNamespaceFromContext(ctx)
+		sp.creatorIPCNS = kernel.IPCNamespaceFromContext(ctx)
 		sp.creatorCreds = auth.CredentialsFromContext(ctx)
 		sp.creatorLimits = limits.FromContext(ctx)
 		sp.creatorMemCgID = pgalloc.MemoryCgroupIDFromContext(ctx)
@@ -450,9 +459,9 @@ func (r *Ring) stopSQPoll(ctx context.Context) {
 	}
 }
 
-// releaseCreatorRefs drops the long-lived creatorFSContext and creatorMntNS
-// references held by sp. Safe to call after stopSQPoll finishes or on setup
-// failure before startSQPoll runs.
+// releaseCreatorRefs drops the long-lived creator FS and namespace references
+// held by sp. Call after stopSQPoll finishes or on setup failure before
+// startSQPoll runs.
 func (sp *sqPoll) releaseCreatorRefs() {
 	if sp == nil {
 		return
@@ -460,8 +469,14 @@ func (sp *sqPoll) releaseCreatorRefs() {
 	sp.mu.Lock()
 	fsCtx := sp.creatorFSContext
 	mntns := sp.creatorMntNS
+	utsns := sp.creatorUTSNS
+	ipcns := sp.creatorIPCNS
+	netns := sp.creatorNetNS
 	sp.creatorFSContext = nil
 	sp.creatorMntNS = nil
+	sp.creatorUTSNS = nil
+	sp.creatorIPCNS = nil
+	sp.creatorNetNS = nil
 	sp.mu.Unlock()
 
 	if fsCtx != nil {
@@ -469,6 +484,15 @@ func (sp *sqPoll) releaseCreatorRefs() {
 	}
 	if mntns != nil {
 		mntns.DecRef(sp.sctx)
+	}
+	if utsns != nil {
+		utsns.DecRef(sp.sctx)
+	}
+	if ipcns != nil {
+		ipcns.DecRef(sp.sctx)
+	}
+	if netns != nil {
+		netns.DecRef(sp.sctx)
 	}
 }
 
@@ -793,6 +817,9 @@ func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
 		k:        sp.ring.k,
 		tg:       sp.creatorTG,
 		pidns:    sp.creatorPIDNS,
+		utsns:    sp.creatorUTSNS,
+		ipcns:    sp.creatorIPCNS,
+		netns:    sp.creatorNetNS,
 		creds:    sp.creatorCreds,
 		limits:   sp.creatorLimits,
 		futexMgr: sp.creatorFutex,
@@ -883,9 +910,25 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 		memCgID:  sp.creatorMemCgID,
 		tgid:     sp.creatorTGID,
 	}
+	if sp.creatorUTSNS != nil {
+		sp.creatorUTSNS.IncRef()
+		id.utsns = sp.creatorUTSNS
+		id.hasUTSNS = true
+	}
+	if sp.creatorIPCNS != nil {
+		sp.creatorIPCNS.IncRef()
+		id.ipcns = sp.creatorIPCNS
+		id.hasIPCNS = true
+	}
+	if sp.creatorNetNS != nil {
+		sp.creatorNetNS.IncRef()
+		id.netns = sp.creatorNetNS
+		id.hasNetNS = true
+	}
 
 	if needMM {
 		if sub.mm == nil || !sub.mm.IncUsers() {
+			id.release(sp.sctx)
 			return linuxerr.EFAULT
 		}
 		id.mm = sub.mm
