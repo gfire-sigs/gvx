@@ -230,7 +230,13 @@ func (r *Ring) submitInternal(ctx context.Context, t *kernel.Task, sub *sqPollBa
 	wroteToCQ := flushed > 0
 	backlogFull := false
 	for consumed < toSubmit {
-		if consumed > 0 && t != nil && t.Interrupted() {
+		// Match Linux v6.12 io_uring/io_uring.c:io_submit_sqes: never shorten a
+		// submit batch on an ordinary pending signal (such as Go runtime SIGURG
+		// preemption) or a non-fatal task interrupt. Only stop early when the
+		// task has a fatal pending signal (SIGKILL via t.Killed()). The loop
+		// remains bounded because toSubmit <= r.sqEntries and inline/probe
+		// dispatch never blocks.
+		if consumed > 0 && t != nil && t.Killed() {
 			break
 		}
 		if sub != nil && sub.sp.isStopping() {

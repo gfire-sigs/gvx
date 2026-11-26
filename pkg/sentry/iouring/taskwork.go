@@ -433,7 +433,10 @@ func (tc *taskCtx) drain(t *kernel.Task, includeDeferred bool) {
 	}
 	ran := 0
 	for ran < maxDrainPass {
-		if t != nil && (t.Killed() || (ran > 0 && t.Interrupted())) {
+		// Stop early only on a fatal pending signal (t.Killed()); ordinary
+		// signals and self-triggered task-work interrupts must not truncate a
+		// bounded drain pass (maxDrainPass items, non-blocking retries).
+		if t != nil && t.Killed() {
 			break
 		}
 		tc.mu.Lock()
@@ -464,7 +467,7 @@ func (tc *taskCtx) drain(t *kernel.Task, includeDeferred bool) {
 		}
 		stopIdx := len(batch)
 		for i, req := range batch {
-			if ran >= maxDrainPass || (t != nil && (t.Killed() || (ran > 0 && t.Interrupted()))) {
+			if ran >= maxDrainPass || (t != nil && t.Killed()) {
 				stopIdx = i
 				break
 			}
@@ -482,7 +485,7 @@ func (tc *taskCtx) drain(t *kernel.Task, includeDeferred bool) {
 }
 
 // requeueRemainder returns unexecuted requests to tc when a drain pass hits
-// maxDrainPass or t.Interrupted() and re-registers TaskWork for non-deferred
+// maxDrainPass or t.Killed() and re-registers TaskWork for non-deferred
 // entries.
 //
 // +checklocksexclude:tc.mu

@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -91,12 +92,9 @@ func init() {
 }
 
 func probeWaitCQE(r *probeRing, want uint32) ([]ioUringCQE, error) {
-	ts := kernelTimespec{Sec: 5}
-	arg := ioUringGeteventsArg{Ts: uint64(uintptr(unsafe.Pointer(&ts)))}
 	head := r.cqHead()
-	for r.cqTail()-head < want {
-		_, errno := r.enter(0, want-(r.cqTail()-head), ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
-		if errno != 0 {
+	if r.cqTail()-head < want {
+		if errno := waitCQETimeout(r, want, 5*time.Second); errno != 0 {
 			return nil, fmt.Errorf("enter wait(%d): %v", want, errno)
 		}
 	}

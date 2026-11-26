@@ -43,6 +43,7 @@ func init() {
 	registerSubtest("core", "no-sqarray", testNoSQArray)
 	registerSubtest("core", "sq-dropped", testSQDropped)
 	registerSubtest("core", "r-disabled-ebadfd", testRDisabledEBADFD)
+	registerSubtest("core", "submit-under-signal-storm", testSubmitUnderSignalStorm)
 }
 
 func testSetupParams() error {
@@ -617,6 +618,65 @@ func testRDisabledEBADFD() error {
 	cqe := r.readCQE(0)
 	if cqe.UserData != 77 || cqe.Res != 0 {
 		return fmt.Errorf("cqe = %+v, want {77 0 0}", cqe)
+	}
+	return nil
+}
+
+func testSubmitUnderSignalStorm() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	pid := unix.Getpid()
+	tid := unix.Gettid()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = unix.Tgkill(pid, tid, unix.SIGURG)
+				runtime.Gosched()
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	const (
+		iters     = 200
+		batchSize = 8
+	)
+	var cqHead uint32
+	for iter := range iters {
+		for j := range batchSize {
+			r.pushSQE(ioUringSQE{
+				Opcode:   ioRingOpNOP,
+				UserData: uint64(iter*batchSize + j + 1),
+			})
+		}
+		n, errno := r.enter(batchSize, batchSize, ioRingEnterGetEvents, nil, 0)
+		if errno != 0 || n != batchSize {
+			return fmt.Errorf("iter %d under SIGURG storm: enter = (%d, %v), want (%d, 0)", iter, n, errno, batchSize)
+		}
+		for j := range uint32(batchSize) {
+			cqe := r.readCQE(cqHead + j)
+			if cqe.Res != 0 {
+				return fmt.Errorf("iter %d cqe[%d] = %+v, want Res=0", iter, j, cqe)
+			}
+		}
+		cqHead += batchSize
+		r.setCQHead(cqHead)
 	}
 	return nil
 }

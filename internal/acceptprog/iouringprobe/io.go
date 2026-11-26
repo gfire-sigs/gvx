@@ -55,15 +55,38 @@ func init() {
 }
 
 func waitCQETimeout(r *probeRing, minComplete uint32, d time.Duration) syscall.Errno {
-	ts := kernelTimespec{
-		Sec:  int64(d / time.Second),
-		Nsec: int64(d % time.Second),
+	// Linux io_cqring_wait returns EINTR on a pending signal (such as Go's
+	// async preemption SIGURG) when zero CQEs are ready, and returns 0 early
+	// on a pending signal when at least one CQE is ready even if fewer than
+	// minComplete are available. Retry with the remaining deadline until
+	// minComplete CQEs are available or the deadline expires.
+	deadline := time.Now().Add(d)
+	for {
+		rem := time.Until(deadline)
+		if rem < 0 {
+			rem = 0
+		}
+		ts := kernelTimespec{
+			Sec:  int64(rem / time.Second),
+			Nsec: int64(rem % time.Second),
+		}
+		arg := ioUringGeteventsArg{
+			Ts: uint64(uintptr(unsafe.Pointer(&ts))),
+		}
+		_, errno := r.enter(0, minComplete, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		if minComplete == 0 || r.cqTail()-r.cqHead() >= minComplete {
+			return 0
+		}
+		if time.Now().After(deadline) {
+			return syscall.ETIME
+		}
 	}
-	arg := ioUringGeteventsArg{
-		Ts: uint64(uintptr(unsafe.Pointer(&ts))),
-	}
-	_, errno := r.enter(0, minComplete, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
-	return errno
 }
 
 func testReadRegular() error {

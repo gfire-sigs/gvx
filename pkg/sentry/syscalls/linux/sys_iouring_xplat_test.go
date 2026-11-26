@@ -1070,8 +1070,9 @@ func TestIOUringEnterSubmitWithPendingInterrupt(t *testing.T) {
 			return fmt.Errorf("cqe[0] = %+v, want UserData=51 Res=0", cqe0)
 		}
 
-		// 2. For a multi-SQE batch with a pending interrupt, the first SQE
-		// runs and the inter-SQE interruption point returns the short count 1.
+		// 2. For a multi-SQE batch with a non-fatal pending interrupt, Linux
+		// io_submit_sqes submits the entire batch without truncating on
+		// ordinary signals or task interrupts.
 		for i := range uint32(3) {
 			if err := putUserSQE(task, sqesAddr, (1+i)&3, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(60 + i)}); err != nil {
 				return err
@@ -1087,8 +1088,8 @@ func TestIOUringEnterSubmitWithPendingInterrupt(t *testing.T) {
 			{Value: 0},
 			{Value: 0},
 		})
-		if err != nil || rval != 1 {
-			return fmt.Errorf("enter(to_submit=3) with pending interrupt = (%d, %v), want (1, nil)", rval, err)
+		if err != nil || rval != 3 {
+			return fmt.Errorf("enter(to_submit=3) with pending interrupt = (%d, %v), want (3, nil)", rval, err)
 		}
 		return nil
 	})
