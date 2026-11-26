@@ -538,14 +538,19 @@ func (r *Ring) hasInflightTrackedInChainLocked(req *Request) bool {
 	return false
 }
 
-// pinsProcess reports whether req directly holds an address-space (hasMM) or
-// descriptor-table (hasFD) user reference that can pin a process's Ring VMAs
-// or ring descriptor across process exit.
+// pinsProcess reports whether req directly holds an address-space (hasMM),
+// descriptor-table (hasFD), or transient MM/FDTable user reference
+// (hasTransientPin) that can pin a process's Ring VMAs or ring descriptor
+// across process exit.
+//
+// Precondition: caller holds r.mu (where req.id.hasMM and req.id.hasFD are
+// immutable while req is on r.inflight, and hasTransientPin is atomic;
+// owner-exclusive bufMM, extraMMs, and extraFDTables are never read here).
 func (req *Request) pinsProcess() bool {
 	if req == nil {
 		return false
 	}
-	return req.id.hasMM || req.id.hasFD || req.bufMM != nil || len(req.extraMMs) > 0 || len(req.extraFDTables) > 0
+	return req.id.hasMM || req.id.hasFD || req.hasTransientPin.Load() != 0
 }
 
 // pinsThreadGroup reports whether req holds an address-space or descriptor-

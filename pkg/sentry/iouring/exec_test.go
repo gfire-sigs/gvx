@@ -1277,3 +1277,68 @@ func TestRequestPrepBytesSurvivesSaveRestore(t *testing.T) {
 		t.Fatalf("restoredReg.prepCopyBytesCount after detach = %d, want 0", got)
 	}
 }
+
+func TestPinsProcessNoRaceWithWorkerTransientPins(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-pins-process-race")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	fdt := k.NewFDTable()
+	defer fdt.DecRef(ctx)
+	fakeTG := &kernel.ThreadGroup{}
+	if err := r.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight: %v", err)
+	}
+	req := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_OPENAT, UserData: 991},
+		ring: r,
+		id:   capturedIdentity{tg: fakeTG},
+		desc: OpDesc{Name: "OPENAT", Class: ClassWorker},
+	}
+	req.state.Store(reqRunning)
+	if !r.registerInflight(req) {
+		t.Fatal("registerInflight failed")
+	}
+
+	// Simulate an off-task worker mid-Issue appending to extraFDTables/extraMMs
+	// and updating hasTransientPin while a concurrent last-task exit scan reads
+	// chainPinsThreadGroupLocked under r.mu.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			fdt.IncRef()
+			req.extraFDTables = append(req.extraFDTables, fdt)
+			req.hasTransientPin.Store(1)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			r.mu.Lock()
+			_ = r.chainPinsThreadGroupLocked(req, fakeTG)
+			r.mu.Unlock()
+		}
+	}()
+	wg.Wait()
+
+	if !req.pinsProcess() {
+		t.Fatal("pinsProcess() = false after worker transient pin, want true")
+	}
+	r.mu.Lock()
+	r.removeInflightLocked(req)
+	r.mu.Unlock()
+	r.inflightWG.Done()
+	r.registry.releaseInflight(1)
+	d, _ := req.detachExternalRefs()
+	d.release(ctx)
+	if req.pinsProcess() {
+		t.Fatal("pinsProcess() = true after detachExternalRefs, want false")
+	}
+}

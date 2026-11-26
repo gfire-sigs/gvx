@@ -113,10 +113,16 @@ type Request struct {
 	pollOneshot   atomicbitops.Uint32            `state:"nosave"`
 	workerCtx     atomic.Pointer[workerContext] `state:"nosave"`
 	pbuf          selectedPbuf                  `state:"nosave"`
-	extraFiles    []*vfs.FileDescription `state:"nosave"`
-	extraMMs      []*mm.MemoryManager    `state:"nosave"`
-	extraFDTables []*kernel.FDTable      `state:"nosave"`
-	bufMM         *mm.MemoryManager      `state:"nosave"`
+	// bufMM, extraMMs, and extraFDTables are owner-goroutine-exclusive: mutated
+	// and read only by the goroutine exclusively owning req in reqPrepared,
+	// reqIssuing, reqRunning, or reqCompleting, and cleared in detachExternalRefs
+	// after removeInflightLocked. Cross-goroutine readers under Ring.mu inspect
+	// hasTransientPin instead of these fields.
+	extraFiles      []*vfs.FileDescription `state:"nosave"`
+	extraMMs        []*mm.MemoryManager    `state:"nosave"`
+	extraFDTables   []*kernel.FDTable      `state:"nosave"`
+	bufMM           *mm.MemoryManager      `state:"nosave"`
+	hasTransientPin atomicbitops.Uint32    `state:"nosave"`
 	prepBytes     uint64
 	sqePad2       uint64 `state:"nosave"`
 }
@@ -179,6 +185,7 @@ func (req *Request) AcquireInstallFDTable(t *kernel.Task) *kernel.FDTable {
 		})
 		if cur != nil {
 			req.extraFDTables = append(req.extraFDTables, cur)
+			req.hasTransientPin.Store(1)
 			return cur
 		}
 	}
@@ -612,6 +619,7 @@ func (req *Request) releaseOrPinMM(ctx context.Context, m *mm.MemoryManager) {
 		}
 	}
 	req.extraMMs = append(req.extraMMs, m)
+	req.hasTransientPin.Store(1)
 }
 
 func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
@@ -654,6 +662,7 @@ func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
 	req.extraFiles = nil
 	req.extraMMs = nil
 	req.extraFDTables = nil
+	req.hasTransientPin.Store(0)
 	req.id = capturedIdentity{}
 	return d, nodes
 }
