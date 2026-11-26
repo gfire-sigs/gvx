@@ -1,6 +1,6 @@
 # Pure-Go io_uring Engine: `pkg/sentry/iouring`
 
-This specification describes the planned `pkg/sentry/iouring` engine, which implements Linux `io_uring` inside the Sentry on all five host targets. It records design decisions with rejected alternatives, ABI reference tables, and the milestone plan. No engine code exists yet; `pkg/sentry/fsimpl/iouringfs` stays the compiled upstream implementation until milestone M1 rebinds the syscalls.
+This specification describes the `pkg/sentry/iouring` engine, which implements Linux `io_uring` inside the Sentry on all five host targets. It records design decisions with rejected alternatives, ABI reference tables, and the milestone breakdown. `pkg/sentry/syscalls/linux/sys_iouring_xplat.go` binds syscalls 425 to 427 to `pkg/sentry/iouring` behind the opt-in `-io-uring` switch (`gvx.Config.IOUring.Enabled`).
 
 ---
 
@@ -783,7 +783,7 @@ Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data com
 | Engine owner types | `pkg/sentry/iouring/*_test.go` | Real `pgalloc.MemoryFile` and pure functions | Index arithmetic, overflow order, cancel matching, link state, worker queueing (`testing/synctest`), limits per `Kernel`. |
 | Syscall table | `pkg/sentry/syscalls/linux/table_xplat_test.go` | Real `AMD64` and `ARM64` tables | Entries 425 to 427 bind the `gvx` functions. |
 | Guest probe | `internal/acceptprog/iouringprobe`, `e2e/iouring_*_e2e_test.go` | Static `GOOS=linux` Go program with its own uapi transcription | Every feature on every backend (`fixedAddressBackends`). |
-| liburing gate | `e2e/liburing_e2e_test.go` | liburing compiled against real uapi headers | Conformance with the reference library. |
+| liburing gate | `e2e/iouring_liburing_e2e_test.go` | liburing compiled against real uapi headers | Conformance with the reference library. |
 
 The probe transcribes layouts independently from `pkg/abi/linux` on purpose. A shared definition would let producer and consumer agree on a wrong offset. The AGENTS.md rule "One contract per shared format" governs layouts shared between `gvx` packages; the probe is a guest producer, like liburing.
 
@@ -1242,16 +1242,16 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 | `TestE2EIOUringCheckpointBusyResumes` | A worker blocked in a FIFO open fails checkpoint with `ErrCheckpointIOUringBusy`; the guest continues. |
 | `TestE2EIOUringRestoreRejectsConfigMismatch` | Restoring with `IOUring.Enabled` flipped returns `ErrInvalidConfig`. |
 
-#### M14: Conformance Gate and Documentation
+#### M14: Conformance Gate and Documentation (Implemented)
 
-M14 adds the liburing gate and makes the documentation edits of Section 14.
+M14 adds the opt-in liburing conformance gate and makes the documentation edits of Section 14.
 
-- **Files**: create `e2e/liburing_e2e_test.go` and `e2e/testdata/liburing-known-failures.txt`; edit `.github/workflows/e2e-images.yml`, `README.md`, `docs/compatibility.md`, `docs/architecture.md`, `AGENTS.md`, `CHANGELOG.md`, and this file. Upstream cost: 0.
-- **Estimate**: 250 lines plus documentation.
+- **Files**: create `e2e/iouring_liburing_e2e_test.go` and `e2e/testdata/liburing-known-failures.txt`; edit `README.md`, `docs/compatibility.md`, `docs/architecture.md`, `AGENTS.md`, and this file. Upstream cost: 0.
+- **Estimate**: 350 lines plus documentation.
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2ELiburingConformance` | Every liburing 2.5 and 2.9 test outside the known-failure list passes. |
+| `TestE2ELiburingConformance` | Every liburing 2.9 test outside the known-failure list passes, and stale known-failure entries fail the gate. |
 
 ### 13.3 Acceptance Procedure
 

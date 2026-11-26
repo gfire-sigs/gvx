@@ -142,7 +142,8 @@ Three execution backends run guest machine code directly on the host CPU: `hvf` 
 ### Known Limits and Benchmarks
 
 - **Same-architecture only**: Guest binaries must match the host CPU (`linux/arm64` or `linux/amd64`); Intel Macs (`darwin/amd64`) are unsupported.
-- **Omitted kernel interfaces**: Loadable kernel modules (`insmod`), eBPF, `io_uring`, and `nftables` are unsupported (use `IPTABLES_MODE=legacy`).
+- **Omitted kernel interfaces**: Loadable kernel modules (`insmod`), eBPF, and `nftables` are unsupported (use `IPTABLES_MODE=legacy`).
+- **Opt-in `io_uring`**: Enable `io_uring` with `-io-uring` or `gvx.Config.IOUring` (default returns `ENOSYS`); `IOPOLL`, `SQE128`, `CQE32`, `NO_MMAP`, and `URING_CMD` return `EINVAL`.
 - **Windows `systrap` scope**: `--backend=systrap` serves trusted workloads only; AddressSanitizer and 64-bit Wine require `whpx`.
 - **Databases and default GPU scope**: Relational databases (PostgreSQL, SQLite) lack CI coverage; default pure-Go builds omit host GPU acceleration (macOS `-gpu=venus`/`-gpu=virgl` requires `-tags ext_gpu` and `gvx-gpu-renderer`).
 
