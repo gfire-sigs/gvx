@@ -1057,16 +1057,24 @@ func TestIsRWNowaitClassifiesRegularReadInline(t *testing.T) {
 		t.Fatalf("isRWNowait(READV|RWF_NOWAIT) = false, want true")
 	}
 	rwDesc := OpDesc{Name: "READV", Class: ClassWorker, PollMask: waiter.ReadableEvents}
-	site := classifyTarget(linux.S_IFREG, "ext4lite", rwDesc, false)
-	if site != siteWorker {
-		t.Fatalf("classifyTarget(ext4lite, READV) = %v, want siteWorker", site)
-	}
-	// With isRWNowait and !asyncFlag, regular-file reads run inline.
-	if site == siteWorker && isRWNowait(&sqe) {
-		site = siteInline
-	}
-	if site != siteInline {
-		t.Fatalf("effective site for READV|RWF_NOWAIT on ext4lite = %v, want siteInline", site)
+	for _, tc := range []struct {
+		fsName   string
+		wantSite execSite
+	}{
+		{"tmpfs", siteInline},
+		{"erofs", siteInline},
+		{"overlay", siteInline},
+		{"hostfs", siteWorker},
+		{"ext4lite", siteWorker},
+		{"rpcfs", siteWorker},
+	} {
+		site := classifyTarget(linux.S_IFREG, tc.fsName, rwDesc, false)
+		if site == siteWorker && isRWNowait(&sqe) && isNowaitInlineFS(tc.fsName) {
+			site = siteInline
+		}
+		if site != tc.wantSite {
+			t.Fatalf("effective site for READV|RWF_NOWAIT on %s = %v, want %v", tc.fsName, site, tc.wantSite)
+		}
 	}
 	nopSQE := linux.IOUringSqe{Opcode: linux.IORING_OP_NOP}
 	if isRWNowait(&nopSQE) {

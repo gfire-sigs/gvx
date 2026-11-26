@@ -47,6 +47,14 @@ func isMemoryBackedFS(fsName string) bool {
 	}
 }
 
+// isNowaitInlineFS reports whether fsName can execute RWF_NOWAIT regular-file
+// I/O inline on the submitter goroutine without blocking on host storage or
+// remote RPC. Memory-backed filesystems, erofs, and overlay qualify; hostfs,
+// ext4lite, and rpcfs stay on siteWorker so io_uring_enter never stalls.
+func isNowaitInlineFS(fsName string) bool {
+	return isMemoryBackedFS(fsName) || fsName == "erofs" || fsName == "overlay"
+}
+
 // isBlockingFileType reports whether a stat mode identifies a regular file,
 // block device, or directory.
 func isBlockingFileType(mode uint16) bool {
@@ -179,32 +187,37 @@ func isRegularWriteAtFSizeLimit(ctx context.Context, file *vfs.FileDescription, 
 }
 
 // classifyRequest selects the execution site for req, promoting regular-file
-// RWF_NOWAIT reads and writes (without IOSQE_ASYNC) and regular-file writes at
-// or beyond RLIMIT_FSIZE to siteInline so non-blocking regular-file I/O
-// completes synchronously before io_uring_submit returns (matching Linux v6.12
+// RWF_NOWAIT reads and writes (without IOSQE_ASYNC) on non-blocking
+// filesystems (isNowaitInlineFS) and regular-file writes at or beyond
+// RLIMIT_FSIZE to siteInline so non-blocking regular-file I/O completes
+// synchronously before io_uring_submit returns (matching Linux v6.12
 // io_uring/io_uring.c:1924 REQ_F_NOWAIT and io_uring/rw.c:1036-1083).
 func classifyRequest(ctx context.Context, file *vfs.FileDescription, desc OpDesc, sqe *linux.IOUringSqe) (site execSite, isRegular bool, isSocket bool) {
 	asyncFlag := sqe != nil && sqe.Flags&linux.IOSQE_ASYNC != 0
-	site, isRegular, isSocket = classifyWithMode(ctx, file, desc, asyncFlag)
-	if site == siteWorker && isRegular && !asyncFlag && (isRWNowait(sqe) || isRegularWriteAtFSizeLimit(ctx, file, sqe)) {
-		site = siteInline
+	var fsName string
+	site, isRegular, isSocket, fsName = classifyWithModeAndFS(ctx, file, desc, asyncFlag)
+	if site == siteWorker && isRegular && !asyncFlag {
+		if (isRWNowait(sqe) && isNowaitInlineFS(fsName)) || isRegularWriteAtFSizeLimit(ctx, file, sqe) {
+			site = siteInline
+		}
 	}
 	return site, isRegular, isSocket
 }
 
 // classify determines the execution site and whether file is a regular file.
 func classify(ctx context.Context, file *vfs.FileDescription, desc OpDesc, asyncFlag bool) (site execSite, isRegular bool) {
-	site, isRegular, _ = classifyWithMode(ctx, file, desc, asyncFlag)
+	site, isRegular, _, _ = classifyWithModeAndFS(ctx, file, desc, asyncFlag)
 	return site, isRegular
 }
 
-// classifyWithMode determines the execution site and whether file is a regular
-// file or a socket.
-func classifyWithMode(ctx context.Context, file *vfs.FileDescription, desc OpDesc, asyncFlag bool) (site execSite, isRegular bool, isSocket bool) {
+// classifyWithModeAndFS determines the execution site, regular-file / socket
+// flags, and mount filesystem name.
+func classifyWithModeAndFS(ctx context.Context, file *vfs.FileDescription, desc OpDesc, asyncFlag bool) (site execSite, isRegular bool, isSocket bool, fsName string) {
 	if file == nil {
-		return classifyTarget(0, "", desc, asyncFlag), false, false
+		return classifyTarget(0, "", desc, asyncFlag), false, false, ""
 	}
-	mode, fsName := fileTypeAndFS(ctx, file)
+	var mode uint16
+	mode, fsName = fileTypeAndFS(ctx, file)
 	ft := mode & linux.S_IFMT
-	return classifyTarget(mode, fsName, desc, asyncFlag), ft == linux.S_IFREG, ft == linux.S_IFSOCK
+	return classifyTarget(mode, fsName, desc, asyncFlag), ft == linux.S_IFREG, ft == linux.S_IFSOCK, fsName
 }
