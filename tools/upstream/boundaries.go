@@ -746,6 +746,12 @@ var boundaryRules = []importRule{
 		forbiddenProd: []string{"pkg/sentry/platform/*", "pkg/oci/*"},
 	},
 	{
+		pkg:       "pkg/sentry/fsimpl/eventfd",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/errors/linuxerr", "pkg/waiter"},
+		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
 		pkg:       "pkg/sentry/fsimpl/overlay",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/sentry/blockdev", "pkg/sentry/uniqueid", "pkg/sentry/vfs", "pkg/state", "pkg/usermem"},

@@ -634,3 +634,81 @@ func TestCQTimeoutsBumpedOnAllTimeoutCompletionPaths(t *testing.T) {
 		t.Fatalf("after kill: cqTimeouts = %d, want %d", got, before+1)
 	}
 }
+
+func TestEventFDExternalWriteDoesNotDisableMultishotPoll(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-efd-wake-scope")
+	var params linux.IOUringParams
+	ringFD, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer ringFD.DecRef(ctx)
+	r, _ := FromFile(ringFD)
+
+	evFile, err := eventfd.New(ctx, k.VFS(), 0, false, linux.EFD_NONBLOCK)
+	if err != nil {
+		t.Fatalf("eventfd.New: %v", err)
+	}
+	defer evFile.DecRef(ctx)
+	efd := evFile.Impl().(*eventfd.EventFileDescription)
+
+	// Register evFile as the ring's CQ eventfd.
+	evFile.IncRef()
+	r.tableMu.Lock()
+	r.eventFDFile = evFile
+	r.eventFD = efd
+	r.eventFDAtomic.Store(efd)
+	r.tableMu.Unlock()
+
+	if err := r.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight: %v", err)
+	}
+	evFile.IncRef()
+	req := &Request{
+		SQE:          linux.IOUringSqe{Opcode: linux.IORING_OP_POLL_ADD, UserData: 880},
+		ring:         r,
+		file:         evFile,
+		ownerTaskCtx: newTaskCtx(nil, r.registry),
+		desc:         OpDesc{Name: "POLL_ADD", Class: ClassWait},
+	}
+	spec := parsePollEvents(linux.POLLIN, linux.IORING_POLL_ADD_MULTI)
+	req.SetArgs(&pollArgs{
+		rawEvents: spec.rawEvents,
+		pollMask:  spec.pollMask,
+		multishot: true,
+	})
+	req.state.Store(reqIssuing)
+	if !r.registerInflight(req) {
+		t.Fatal("registerInflight failed")
+	}
+	if res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: r}, req); !res.Parked {
+		t.Fatalf("issuePollAdd = %+v, want Parked", res)
+	}
+
+	// An external Signal(1) (no eventUringWake bit) wakes the poll WITHOUT
+	// setting pollOneshot, keeping multishot active.
+	if err := efd.Signal(1); err != nil {
+		t.Fatalf("external efd.Signal: %v", err)
+	}
+	if req.pollOneshot.Load() != 0 {
+		t.Fatal("external eventfd Signal unexpectedly set pollOneshot")
+	}
+
+	// Re-arm and send a ring-originated SignalWithMask(..., eventUringWake):
+	// this exact wake MUST set pollOneshot to terminate the loop.
+	if !req.tryEnterIssuingFromQueued() {
+		t.Fatal("tryEnterIssuingFromQueued failed")
+	}
+	req.woken.Store(0)
+	if !req.tryArmFromIssuing() {
+		t.Fatal("tryArmFromIssuing failed")
+	}
+	if err := efd.SignalWithMask(1, eventUringWake); err != nil {
+		t.Fatalf("SignalWithMask: %v", err)
+	}
+	if req.pollOneshot.Load() == 0 {
+		t.Fatal("ring SignalWithMask(eventUringWake) did not set pollOneshot")
+	}
+	req.cancel(ctx)
+	r.inflightWG.Wait()
+}

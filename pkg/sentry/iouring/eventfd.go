@@ -160,9 +160,7 @@ func (r *Ring) flushEventFDSignal(ctx context.Context, async bool) {
 		file.DecRef(ctx)
 	}()
 
-	r.inEventFDSignal.Add(1)
-	_ = efd.Signal(1)
-	r.inEventFDSignal.Add(-1)
+	_ = efd.SignalWithMask(1, eventUringWake)
 }
 
 // signalEventFDForTaskWork signals the registered eventfd when DEFER_TASKRUN
@@ -191,8 +189,6 @@ func (r *Ring) signalEventFDForTaskWork(ctx context.Context) bool {
 		file.DecRef(ctx)
 	}()
 
-	r.inEventFDSignal.Add(1)
-	_ = efd.Signal(1)
-	r.inEventFDSignal.Add(-1)
+	_ = efd.SignalWithMask(1, eventUringWake)
 	return true
 }

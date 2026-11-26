@@ -66,11 +66,9 @@ type Ring struct {
 	taskrunFlag  bool
 	deferTaskrun bool
 
-	// eventFDAtomic mirrors eventFD for lock-free recursion detection inside
-	// NotifyEvent without violating Lock Invariant I7. inEventFDSignal tracks
-	// active Ring -> eventFD Signal calls on this ring.
-	eventFDAtomic   atomic.Pointer[eventfd.EventFileDescription] `state:"nosave"`
-	inEventFDSignal atomicbitops.Int32                           `state:"nosave"`
+	// eventFDAtomic mirrors eventFD for lock-free self-wakeup detection inside
+	// NotifyEvent without violating Lock Invariant I7.
+	eventFDAtomic atomic.Pointer[eventfd.EventFileDescription] `state:"nosave"`
 
 	// taskrunMu is a leaf lock serializing pendingTaskWork, notifyClosed,
 	// deferNotifyPending, deferNotifyEventFD, and atomic IORING_SQ_TASKRUN

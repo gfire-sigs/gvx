@@ -256,7 +256,10 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 	pa.armed = true
 	req.woken.Store(0)
 	req.waitCB.req = req
-	req.waitEntry.Init(&req.waitCB, pa.pollMask)
+	if !isRing {
+		req.waitEventFD, _ = req.file.Impl().(*eventfd.EventFileDescription)
+	}
+	req.waitEntry.Init(&req.waitCB, waitMaskWithUringWake(pa.pollMask, req.waitEventFD))
 
 	if isRing {
 		_ = targetRing.EventRegister(&req.waitEntry)
@@ -274,7 +277,6 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 			f.DecRef(ic.Ctx)
 		}
 	} else {
-		req.waitEventFD, _ = req.file.Impl().(*eventfd.EventFileDescription)
 		if err := req.file.EventRegister(&req.waitEntry); err != nil {
 			return Result{Err: err}
 		}
@@ -512,7 +514,7 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 
 	target.woken.Store(0)
 	target.waitCB.req = target
-	target.waitEntry.Init(&target.waitCB, pa.pollMask)
+	target.waitEntry.Init(&target.waitCB, waitMaskWithUringWake(pa.pollMask, target.waitEventFD))
 
 	if pa.targetRing != nil {
 		_ = pa.targetRing.EventRegister(&target.waitEntry)

@@ -22,6 +22,21 @@ import (
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
+// eventUringWake is a private high EventMask bit analogous to Linux
+// EPOLL_URING_WAKE. Ring eventfd signals include this bit via
+// EventFileDescription.SignalWithMask; waiter.Queue.Notify masks it out for
+// all listeners that do not opt in, while io_uring eventfd poll waiters opt in
+// when watching ReadableEvents so NotifyEvent distinguishes a ring-triggered
+// signal from an unrelated concurrent write to the same eventfd.
+const eventUringWake waiter.EventMask = 1 << 62
+
+func waitMaskWithUringWake(mask waiter.EventMask, efd *eventfd.EventFileDescription) waiter.EventMask {
+	if efd != nil && mask&waiter.ReadableEvents != 0 {
+		return mask | eventUringWake
+	}
+	return mask
+}
+
 // pollCallback implements waiter.EventListener for an armed io_uring request.
 // It obeys Invariant I7: it never runs an opcode body, never unregisters its
 // waiter, and acquires only taskCtx.mu and Task.taskWorkMu.
@@ -30,20 +45,23 @@ type pollCallback struct {
 }
 
 // NotifyEvent implements waiter.EventListener.NotifyEvent.
-func (cb *pollCallback) NotifyEvent(_ waiter.EventMask) {
+func (cb *pollCallback) NotifyEvent(mask waiter.EventMask) {
 	req := cb.req
 	// Match Linux v6.12 io_uring/poll.c:450-451 (EPOLL_URING_WAKE): disable
-	// multishot when a poll request wakes from this ring's own eventfd signal
-	// to break circular CQ-posting loops.
-	if req.ring != nil && req.ring.inEventFDSignal.Load() != 0 &&
-		req.waitEventFD != nil && req.waitEventFD == req.ring.eventFDAtomic.Load() {
+	// multishot and suppress recursive eventfd signaling only when this exact
+	// wake came from the ring's own SignalWithMask call, never from a
+	// concurrent external write to the same eventfd.
+	fromRingEventFD := mask&eventUringWake != 0 &&
+		req.ring != nil && req.waitEventFD != nil &&
+		req.waitEventFD == req.ring.eventFDAtomic.Load()
+	if fromRingEventFD {
 		req.pollOneshot.Store(1)
 	}
 	req.woken.Store(1)
 	if !req.tryEnqueueFromArmed() {
 		return
 	}
-	req.ownerTaskCtx.enqueue(req, false)
+	req.ownerTaskCtx.enqueueWithWakeSource(req, false, fromRingEventFD)
 }
 
 // armPoll registers req.waitEntry on req.file with req.desc.PollMask.
@@ -81,7 +99,7 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 	req.waitFile = file
 	req.waitEventFD, _ = file.Impl().(*eventfd.EventFileDescription)
 	req.waitMask = mask
-	req.waitEntry.Init(&req.waitCB, mask)
+	req.waitEntry.Init(&req.waitCB, waitMaskWithUringWake(mask, req.waitEventFD))
 	if err := file.EventRegister(&req.waitEntry); err != nil {
 		req.waitFile = nil
 		req.waitMask = 0

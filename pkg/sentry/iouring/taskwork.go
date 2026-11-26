@@ -377,6 +377,11 @@ func (tc *taskCtx) markExitedAndDrain() []*Request {
 //
 // +checklocksexclude:tc.mu
 func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
+	tc.enqueueWithWakeSource(req, fromSelf, false)
+}
+
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) enqueueWithWakeSource(req *Request, fromSelf bool, fromRingEventFD bool) {
 	if tc == nil || tc.task == nil || req.cancelled.Load() != 0 {
 		req.finishEnqueue()
 		if req.cancelled.Load() != 0 {
@@ -421,11 +426,10 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 			}
 			return
 		}
-		// Suppress a recursive eventfd signal when this enqueue was triggered
-		// synchronously by this ring signaling its own registered eventfd
-		// (Linux eventfd_signal_allowed inside eventfd_signal_mask).
-		signalEventFD := !(r.inEventFDSignal.Load() != 0 && req.waitEventFD != nil && req.waitEventFD == r.eventFDAtomic.Load())
-		r.scheduleTaskWorkNotifyMode(signalEventFD)
+		// Suppress a recursive eventfd signal when this exact wake was caused
+		// by this ring signaling its own registered eventfd via
+		// SignalWithMask(..., eventUringWake) (Linux eventfd_signal_allowed).
+		r.scheduleTaskWorkNotifyMode(!fromRingEventFD)
 		return
 	}
 

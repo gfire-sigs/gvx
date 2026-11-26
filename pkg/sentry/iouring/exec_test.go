@@ -28,10 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
-	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/state"
@@ -1082,33 +1079,36 @@ func TestIsRWNowaitClassifiesRegularReadInline(t *testing.T) {
 	}
 }
 
-type realtimeClockCtx struct {
-	context.Context
-	clock ktime.Clock
+type seekableTestFD struct {
+	vfs.FileDescriptionDefaultImpl
+	vfs.DentryMetadataFileDescriptionImpl
+	vfs.NoLockFD
+	vfsfd vfs.FileDescription
+	off   int64
 }
 
-func (c realtimeClockCtx) Value(key any) any {
-	if key == ktime.CtxRealtimeClock {
-		return c.clock
+func (f *seekableTestFD) Release(context.Context) {}
+
+func (f *seekableTestFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+	switch whence {
+	case linux.SEEK_SET:
+		f.off = offset
+	case linux.SEEK_CUR:
+		f.off += offset
 	}
-	return c.Context.Value(key)
+	return f.off, nil
 }
 
 func TestRegularWriteAtFSizeLimitClassifiesInline(t *testing.T) {
 	ctx, k, _, _ := newTestEnv(t, "iouring-write-fsize-inline")
-	tctx := realtimeClockCtx{Context: ctx, clock: &wallSampledClock{}}
-	k.VFS().MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
-	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
-	mnt, err := k.VFS().MountDisconnected(tctx, creds, "", tmpfs.Name, &vfs.MountOptions{})
-	if err != nil {
-		t.Fatalf("MountDisconnected(tmpfs): %v", err)
+	vd := k.VFS().NewAnonVirtualDentry("fsize-test")
+	defer vd.DecRef(ctx)
+	var impl seekableTestFD
+	if err := impl.vfsfd.Init(&impl, linux.O_RDWR, nil, vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{}); err != nil {
+		t.Fatalf("vfsfd.Init: %v", err)
 	}
-	defer mnt.DecRef(tctx)
-	f, err := tmpfs.NewMemfd(tctx, creds, mnt, false, "fsize-test")
-	if err != nil {
-		t.Fatalf("NewMemfd: %v", err)
-	}
-	defer f.DecRef(tctx)
+	f := &impl.vfsfd
+	defer f.DecRef(ctx)
 
 	ls := limits.NewLimitSet()
 	ls.SetUnchecked(limits.FileSize, limits.Limit{Cur: 16, Max: limits.Infinity})
@@ -1130,8 +1130,8 @@ func TestRegularWriteAtFSizeLimitClassifiesInline(t *testing.T) {
 		}
 	}
 
-	// Current-offset write (-1) checks the file's current seek position.
-	if _, err := f.Seek(tctx, 16, linux.SEEK_SET); err != nil {
+	// Current-offset write (-1) inspects the file's current seek position.
+	if _, err := f.Seek(ctx, 16, linux.SEEK_SET); err != nil {
 		t.Fatalf("Seek(16): %v", err)
 	}
 	curPosSQE := linux.IOUringSqe{Opcode: linux.IORING_OP_WRITE, OffOrAddrOrCmdOp: ^uint64(0)}
