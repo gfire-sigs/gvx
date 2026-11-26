@@ -80,7 +80,7 @@ func init() {
 		Name:     "READV",
 		Class:    iouring.ClassWorker,
 		PollMask: eventMaskRead,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect,
 		Prep:     prepIOUringRWV,
 		Issue:    issueIOUringRead,
 	})
@@ -164,6 +164,31 @@ func prepIOUringRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.R
 func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
 		return err
+	}
+	if sqe.Flags&linux.IOSQE_BUFFER_SELECT != 0 {
+		// Linux v6.12 io_uring/rw.c:68-87 (io_iov_buffer_select_prep): require
+		// nr_vecs == 1 and read the single iovec's length (ignoring iov_base).
+		if sqe.Len != 1 {
+			return linuxerr.EINVAL
+		}
+		var rawIov [16]byte
+		if _, err := pc.CopyInBytes(hostarch.Addr(sqe.AddrOrSpliceOff), rawIov[:]); err != nil {
+			return linuxerr.EFAULT
+		}
+		iovLen := hostarch.ByteOrder.Uint64(rawIov[8:16])
+		if int64(iovLen) < 0 {
+			return linuxerr.EINVAL
+		}
+		if iovLen > maxIOUringRWCount {
+			iovLen = maxIOUringRWCount
+		}
+		req.SetArgs(&rwArgs{
+			Offset:       int64(sqe.OffOrAddrOrCmdOp),
+			RWFlags:      sqe.OpFlags(),
+			BufferSelect: true,
+			MaxLen:       uint32(iovLen),
+		})
+		return nil
 	}
 	iovcnt := int(sqe.Len)
 	if iovcnt < 0 || iovcnt > linux.UIO_MAXIOV {

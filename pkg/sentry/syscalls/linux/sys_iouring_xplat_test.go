@@ -4661,3 +4661,97 @@ func TestIOUringFixedFDInstallRejectsPersonality(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringReadvBufferSelect(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-readv-bufsel")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		if err := pipe2(task, h.scratch+0x400, 0); err != nil {
+			return err
+		}
+		var pBuf [8]byte
+		if _, err := task.CopyInBytes(h.scratch+0x400, pBuf[:]); err != nil {
+			return err
+		}
+		rFD := int32(hostarch.ByteOrder.Uint32(pBuf[0:4]))
+		wFD := int32(hostarch.ByteOrder.Uint32(pBuf[4:8]))
+		defer task.FDTable().Remove(task, rFD)
+		defer task.FDTable().Remove(task, wFD)
+
+		// Provide 1 buffer of 16 bytes in group 3.
+		pbufAddr := h.scratch + 0x500
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_PROVIDE_BUFFERS,
+			AddrOrSpliceOff:  uint64(pbufAddr),
+			Len:              16,
+			Fd:               1,
+			BufIndexOrGroup:  3,
+			OffOrAddrOrCmdOp: 7,
+			UserData:         8001,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("PROVIDE_BUFFERS: %w", err)
+		}
+		cqe0, err := getUserCQE(task, ringsAddr, params, 0)
+		if err != nil || cqe0.Res != 0 {
+			return fmt.Errorf("PROVIDE_BUFFERS cqe = (%+v, %v)", cqe0, err)
+		}
+
+		wFile := task.GetFile(wFD)
+		defer wFile.DecRef(task)
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("vecbuf")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+
+		// READV with IOSQE_BUFFER_SELECT, iov_base=NULL, iov_len=16, nr_vecs=1.
+		iovAddr := h.scratch + 0x540
+		var iovBuf [16]byte
+		hostarch.ByteOrder.PutUint64(iovBuf[0:8], 0)
+		hostarch.ByteOrder.PutUint64(iovBuf[8:16], 16)
+		if _, err := task.CopyOutBytes(iovAddr, iovBuf[:]); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READV,
+			Flags:           linux.IOSQE_BUFFER_SELECT,
+			Fd:              rFD,
+			AddrOrSpliceOff: uint64(iovAddr),
+			Len:             1,
+			BufIndexOrGroup: 3,
+			UserData:        8002,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("READV buf select: %w", err)
+		}
+		cqe1, err := getUserCQE(task, ringsAddr, params, 1)
+		if err != nil {
+			return err
+		}
+		if cqe1.UserData != 8002 || cqe1.Res != 6 || cqe1.Flags&linux.IORING_CQE_F_BUFFER == 0 || (cqe1.Flags>>linux.IORING_CQE_BUFFER_SHIFT) != 7 {
+			return fmt.Errorf("READV buf select cqe = %+v, want Res=6 F_BUFFER bid=7", cqe1)
+		}
+		got := make([]byte, 6)
+		if _, err := task.CopyInBytes(pbufAddr, got); err != nil {
+			return err
+		}
+		if string(got) != "vecbuf" {
+			return fmt.Errorf("read data = %q, want %q", got, "vecbuf")
+		}
+		return nil
+	})
+}
