@@ -26,6 +26,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
@@ -94,6 +95,8 @@ type Ring struct {
 	// +checklocks:mu
 	cqTail uint32
 	// +checklocks:mu
+	cqEventSeq uint64
+	// +checklocks:mu
 	evfdLastCQTail uint32
 	// +checklocks:mu
 	overflow []linux.IOUringCqe
@@ -103,8 +106,30 @@ type Ring struct {
 	inflight []*Request
 	// +checklocks:mu
 	closed bool
+	// +checklocks:mu
+	clockID uint32
+	// +checklocks:mu
+	nextSubmitSeq uint64
+	// +checklocks:mu
+	seqLowWater uint64
+	// +checklocks:mu
+	drainUntilSeq uint64
+	// +checklocks:mu
+	seqCompletedAhead map[uint64]struct{}
+	// +checklocks:mu
+	drainQueue []*Request
+	// +checklocks:mu
+	timeouts []*Request
+	// +checklocks:mu
+	linkTimeouts []*Request
 
 	inflightWG sync.WaitGroup `state:"nosave"`
+
+	syncCancelWaiters atomicbitops.Int32 `state:"nosave"`
+	syncCancelQueue   waiter.Queue
+
+	// clockOverride is set only by unit tests running without kernel.Timekeeper.
+	clockOverride func(clockID uint32) ktime.SampledClock `state:"nosave"`
 
 	cqQueue waiter.Queue
 }
@@ -387,6 +412,7 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.inflightWG.Wait()
 
 	r.registry.releaseInflight(remainingOverflow)
+	r.syncCancelQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.clearEventFD(ctx)
 	r.mem.release()

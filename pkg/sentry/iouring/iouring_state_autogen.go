@@ -8,6 +8,40 @@ import (
 	"z.gfire.dev/gvx/pkg/state"
 )
 
+func (c *cancelArgs) StateTypeName() string {
+	return "pkg/sentry/iouring.cancelArgs"
+}
+
+func (c *cancelArgs) StateFields() []string {
+	return []string{
+		"Flags",
+		"UserData",
+		"FD",
+		"Opcode",
+	}
+}
+
+func (c *cancelArgs) beforeSave() {}
+
+// +checklocksignore
+func (c *cancelArgs) StateSave(stateSinkObject state.Sink) {
+	c.beforeSave()
+	stateSinkObject.SaveUint32(0, &c.Flags)
+	stateSinkObject.SaveUint64(1, &c.UserData)
+	stateSinkObject.SaveInt32(2, &c.FD)
+	stateSinkObject.SaveUint8(3, &c.Opcode)
+}
+
+func (c *cancelArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (c *cancelArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint32(0, &c.Flags)
+	stateSourceObject.LoadUint64(1, &c.UserData)
+	stateSourceObject.LoadInt32(2, &c.FD)
+	stateSourceObject.LoadUint8(3, &c.Opcode)
+}
+
 func (id *capturedIdentity) StateTypeName() string {
 	return "pkg/sentry/iouring.capturedIdentity"
 }
@@ -244,7 +278,17 @@ func (req *Request) StateFields() []string {
 		"ring",
 		"file",
 		"id",
+		"idCaptured",
 		"isRegular",
+		"submitSeq",
+		"drainTargetSeq",
+		"drainWait",
+		"skipSuccess",
+		"linkHard",
+		"linkNext",
+		"linkTimeout",
+		"linkMaster",
+		"timeout",
 	}
 }
 
@@ -258,7 +302,17 @@ func (req *Request) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &req.ring)
 	stateSinkObject.Save(3, &req.file)
 	stateSinkObject.Save(4, &req.id)
-	stateSinkObject.SaveBool(5, &req.isRegular)
+	stateSinkObject.SaveBool(5, &req.idCaptured)
+	stateSinkObject.SaveBool(6, &req.isRegular)
+	stateSinkObject.SaveUint64(7, &req.submitSeq)
+	stateSinkObject.SaveUint64(8, &req.drainTargetSeq)
+	stateSinkObject.SaveBool(9, &req.drainWait)
+	stateSinkObject.SaveBool(10, &req.skipSuccess)
+	stateSinkObject.SaveBool(11, &req.linkHard)
+	stateSinkObject.Save(12, &req.linkNext)
+	stateSinkObject.Save(13, &req.linkTimeout)
+	stateSinkObject.Save(14, &req.linkMaster)
+	stateSinkObject.Save(15, &req.timeout)
 }
 
 func (req *Request) afterLoad(context.Context) {}
@@ -270,7 +324,17 @@ func (req *Request) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.Load(2, &req.ring)
 	stateSourceObject.Load(3, &req.file)
 	stateSourceObject.Load(4, &req.id)
-	stateSourceObject.LoadBool(5, &req.isRegular)
+	stateSourceObject.LoadBool(5, &req.idCaptured)
+	stateSourceObject.LoadBool(6, &req.isRegular)
+	stateSourceObject.LoadUint64(7, &req.submitSeq)
+	stateSourceObject.LoadUint64(8, &req.drainTargetSeq)
+	stateSourceObject.LoadBool(9, &req.drainWait)
+	stateSourceObject.LoadBool(10, &req.skipSuccess)
+	stateSourceObject.LoadBool(11, &req.linkHard)
+	stateSourceObject.Load(12, &req.linkNext)
+	stateSourceObject.Load(13, &req.linkTimeout)
+	stateSourceObject.Load(14, &req.linkMaster)
+	stateSourceObject.Load(15, &req.timeout)
 }
 
 func (r *Ring) StateTypeName() string {
@@ -304,11 +368,21 @@ func (r *Ring) StateFields() []string {
 		"eventFD",
 		"eventFDAsync",
 		"cqTail",
+		"cqEventSeq",
 		"evfdLastCQTail",
 		"overflow",
 		"overflowHead",
 		"inflight",
 		"closed",
+		"clockID",
+		"nextSubmitSeq",
+		"seqLowWater",
+		"drainUntilSeq",
+		"seqCompletedAhead",
+		"drainQueue",
+		"timeouts",
+		"linkTimeouts",
+		"syncCancelQueue",
 		"cqQueue",
 	}
 }
@@ -343,12 +417,22 @@ func (r *Ring) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(22, &r.eventFD)
 	stateSinkObject.SaveBool(23, &r.eventFDAsync)
 	stateSinkObject.SaveUint32(24, &r.cqTail)
-	stateSinkObject.SaveUint32(25, &r.evfdLastCQTail)
-	stateSinkObject.Save(26, &r.overflow)
-	stateSinkObject.SaveInt(27, &r.overflowHead)
-	stateSinkObject.Save(28, &r.inflight)
-	stateSinkObject.SaveBool(29, &r.closed)
-	stateSinkObject.Save(30, &r.cqQueue)
+	stateSinkObject.SaveUint64(25, &r.cqEventSeq)
+	stateSinkObject.SaveUint32(26, &r.evfdLastCQTail)
+	stateSinkObject.Save(27, &r.overflow)
+	stateSinkObject.SaveInt(28, &r.overflowHead)
+	stateSinkObject.Save(29, &r.inflight)
+	stateSinkObject.SaveBool(30, &r.closed)
+	stateSinkObject.SaveUint32(31, &r.clockID)
+	stateSinkObject.SaveUint64(32, &r.nextSubmitSeq)
+	stateSinkObject.SaveUint64(33, &r.seqLowWater)
+	stateSinkObject.SaveUint64(34, &r.drainUntilSeq)
+	stateSinkObject.Save(35, &r.seqCompletedAhead)
+	stateSinkObject.Save(36, &r.drainQueue)
+	stateSinkObject.Save(37, &r.timeouts)
+	stateSinkObject.Save(38, &r.linkTimeouts)
+	stateSinkObject.Save(39, &r.syncCancelQueue)
+	stateSinkObject.Save(40, &r.cqQueue)
 }
 
 // +checklocksignore
@@ -378,12 +462,22 @@ func (r *Ring) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(22, &r.eventFD)
 	stateSourceObject.LoadBool(23, &r.eventFDAsync)
 	stateSourceObject.LoadUint32(24, &r.cqTail)
-	stateSourceObject.LoadUint32(25, &r.evfdLastCQTail)
-	stateSourceObject.Load(26, &r.overflow)
-	stateSourceObject.LoadInt(27, &r.overflowHead)
-	stateSourceObject.Load(28, &r.inflight)
-	stateSourceObject.LoadBool(29, &r.closed)
-	stateSourceObject.Load(30, &r.cqQueue)
+	stateSourceObject.LoadUint64(25, &r.cqEventSeq)
+	stateSourceObject.LoadUint32(26, &r.evfdLastCQTail)
+	stateSourceObject.Load(27, &r.overflow)
+	stateSourceObject.LoadInt(28, &r.overflowHead)
+	stateSourceObject.Load(29, &r.inflight)
+	stateSourceObject.LoadBool(30, &r.closed)
+	stateSourceObject.LoadUint32(31, &r.clockID)
+	stateSourceObject.LoadUint64(32, &r.nextSubmitSeq)
+	stateSourceObject.LoadUint64(33, &r.seqLowWater)
+	stateSourceObject.LoadUint64(34, &r.drainUntilSeq)
+	stateSourceObject.Load(35, &r.seqCompletedAhead)
+	stateSourceObject.Load(36, &r.drainQueue)
+	stateSourceObject.Load(37, &r.timeouts)
+	stateSourceObject.Load(38, &r.linkTimeouts)
+	stateSourceObject.Load(39, &r.syncCancelQueue)
+	stateSourceObject.Load(40, &r.cqQueue)
 	stateSourceObject.AfterLoadTo(r)
 }
 
@@ -430,6 +524,145 @@ func (tc *taskCtx) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.Load(3, &tc.deferred)
 	stateSourceObject.LoadBool(4, &tc.registered)
 	stateSourceObject.LoadInt(5, &tc.refs)
+}
+
+func (t *timeoutArgs) StateTypeName() string {
+	return "pkg/sentry/iouring.timeoutArgs"
+}
+
+func (t *timeoutArgs) StateFields() []string {
+	return []string{
+		"TS",
+		"Flags",
+		"Count",
+	}
+}
+
+func (t *timeoutArgs) beforeSave() {}
+
+// +checklocksignore
+func (t *timeoutArgs) StateSave(stateSinkObject state.Sink) {
+	t.beforeSave()
+	stateSinkObject.Save(0, &t.TS)
+	stateSinkObject.SaveUint32(1, &t.Flags)
+	stateSinkObject.SaveUint64(2, &t.Count)
+}
+
+func (t *timeoutArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (t *timeoutArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &t.TS)
+	stateSourceObject.LoadUint32(1, &t.Flags)
+	stateSourceObject.LoadUint64(2, &t.Count)
+}
+
+func (t *timeoutRemoveArgs) StateTypeName() string {
+	return "pkg/sentry/iouring.timeoutRemoveArgs"
+}
+
+func (t *timeoutRemoveArgs) StateFields() []string {
+	return []string{
+		"TargetUserData",
+		"Flags",
+		"TS",
+	}
+}
+
+func (t *timeoutRemoveArgs) beforeSave() {}
+
+// +checklocksignore
+func (t *timeoutRemoveArgs) StateSave(stateSinkObject state.Sink) {
+	t.beforeSave()
+	stateSinkObject.SaveUint64(0, &t.TargetUserData)
+	stateSinkObject.SaveUint32(1, &t.Flags)
+	stateSinkObject.Save(2, &t.TS)
+}
+
+func (t *timeoutRemoveArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (t *timeoutRemoveArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &t.TargetUserData)
+	stateSourceObject.LoadUint32(1, &t.Flags)
+	stateSourceObject.Load(2, &t.TS)
+}
+
+func (t *timeoutState) StateTypeName() string {
+	return "pkg/sentry/iouring.timeoutState"
+}
+
+func (t *timeoutState) StateFields() []string {
+	return []string{
+		"timer",
+		"listener",
+		"flags",
+		"isLink",
+		"isMultishot",
+		"hasCount",
+		"targetSeq",
+		"repeats",
+		"infinite",
+		"etimeSuccess",
+	}
+}
+
+func (t *timeoutState) beforeSave() {}
+
+// +checklocksignore
+func (t *timeoutState) StateSave(stateSinkObject state.Sink) {
+	t.beforeSave()
+	stateSinkObject.Save(0, &t.timer)
+	stateSinkObject.Save(1, &t.listener)
+	stateSinkObject.SaveUint32(2, &t.flags)
+	stateSinkObject.SaveBool(3, &t.isLink)
+	stateSinkObject.SaveBool(4, &t.isMultishot)
+	stateSinkObject.SaveBool(5, &t.hasCount)
+	stateSinkObject.SaveUint64(6, &t.targetSeq)
+	stateSinkObject.SaveUint64(7, &t.repeats)
+	stateSinkObject.SaveBool(8, &t.infinite)
+	stateSinkObject.SaveBool(9, &t.etimeSuccess)
+}
+
+func (t *timeoutState) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (t *timeoutState) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &t.timer)
+	stateSourceObject.Load(1, &t.listener)
+	stateSourceObject.LoadUint32(2, &t.flags)
+	stateSourceObject.LoadBool(3, &t.isLink)
+	stateSourceObject.LoadBool(4, &t.isMultishot)
+	stateSourceObject.LoadBool(5, &t.hasCount)
+	stateSourceObject.LoadUint64(6, &t.targetSeq)
+	stateSourceObject.LoadUint64(7, &t.repeats)
+	stateSourceObject.LoadBool(8, &t.infinite)
+	stateSourceObject.LoadBool(9, &t.etimeSuccess)
+}
+
+func (l *timeoutListener) StateTypeName() string {
+	return "pkg/sentry/iouring.timeoutListener"
+}
+
+func (l *timeoutListener) StateFields() []string {
+	return []string{
+		"req",
+	}
+}
+
+func (l *timeoutListener) beforeSave() {}
+
+// +checklocksignore
+func (l *timeoutListener) StateSave(stateSinkObject state.Sink) {
+	l.beforeSave()
+	stateSinkObject.Save(0, &l.req)
+}
+
+func (l *timeoutListener) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (l *timeoutListener) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &l.req)
 }
 
 func (w *WaitSpec) StateTypeName() string {
@@ -498,6 +731,7 @@ func (rb *waitRestartBlock) StateLoad(ctx context.Context, stateSourceObject sta
 }
 
 func init() {
+	state.RegisterNoHooks((*cancelArgs)(nil))
 	state.RegisterNoHooks((*capturedIdentity)(nil))
 	state.RegisterNoHooks((*regionMappable)(nil))
 	state.RegisterNoHooks((*ringMem)(nil))
@@ -506,6 +740,10 @@ func init() {
 	state.RegisterNoHooks((*Request)(nil))
 	state.RegisterStruct((*Ring)(nil))
 	state.RegisterNoHooks((*taskCtx)(nil))
+	state.RegisterNoHooks((*timeoutArgs)(nil))
+	state.RegisterNoHooks((*timeoutRemoveArgs)(nil))
+	state.RegisterNoHooks((*timeoutState)(nil))
+	state.RegisterNoHooks((*timeoutListener)(nil))
 	state.RegisterNoHooks((*WaitSpec)(nil))
 	state.RegisterNoHooks((*waitRestartBlock)(nil))
 }

@@ -17,6 +17,7 @@ package iouring
 import (
 	"slices"
 
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sync"
@@ -72,7 +73,8 @@ type taskCtx struct {
 	// do not re-queue onto tc or call Task.RegisterWork.
 	//
 	// +checklocks:mu
-	exited bool `state:"nosave"`
+	exited       bool                `state:"nosave"`
+	exitedAtomic atomicbitops.Uint32 `state:"nosave"`
 
 	// enterWakeCh wakes an active Ring.Wait call on task without calling
 	// Task.Interrupt.
@@ -157,6 +159,10 @@ func (tc *taskCtx) clearEnterWakeCh(ch chan struct{}) (bool, []*Ring) {
 	return hasPending, deferredRings
 }
 
+func (tc *taskCtx) isExited() bool {
+	return tc != nil && tc.exitedAtomic.Load() != 0
+}
+
 // markExitedAndDrain marks tc exited under tc.mu and returns all previously
 // queued requests so onTaskExit can balance pendingTaskWork counters before
 // cancelling the task's requests across all rings.
@@ -168,6 +174,7 @@ func (tc *taskCtx) markExitedAndDrain() []*Request {
 	}
 	tc.mu.Lock()
 	tc.exited = true
+	tc.exitedAtomic.Store(1)
 	var drained []*Request
 	if len(tc.pending) > 0 {
 		drained = append(drained, tc.pending...)

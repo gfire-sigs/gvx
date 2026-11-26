@@ -161,6 +161,7 @@ func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 		IO:    uio,
 		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
 	}
+	requested := dst.NumBytes()
 	nowait := args.RWFlags&rwfNowait != 0
 	opts := vfs.ReadOptions{Flags: args.RWFlags &^ rwfNowait}
 	useCurPos := args.Offset == -1 || file.Options().DenyPRead
@@ -171,10 +172,10 @@ func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if ic.IsRegular {
 		total, err := readRegularLoop(ic.Ctx, file, dst, args.Offset, useCurPos, opts)
 		if total > 0 {
-			return iouring.Result{Res: int32(total)}
+			return iouring.Result{Res: int32(total), ShortIO: requested > 0 && total < requested}
 		}
 		if err == io.EOF {
-			return iouring.Result{Res: 0}
+			return iouring.Result{Res: 0, ShortIO: requested > 0}
 		}
 		return iouring.Result{Err: err}
 	}
@@ -189,10 +190,10 @@ func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 		n, err = file.PRead(ic.Ctx, dst, args.Offset, opts)
 	}
 	if n > 0 {
-		return iouring.Result{Res: int32(n)}
+		return iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}
 	}
 	if err == io.EOF {
-		return iouring.Result{Res: 0}
+		return iouring.Result{Res: 0, ShortIO: requested > 0}
 	}
 	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		if nowait {
@@ -240,6 +241,7 @@ func issueIOUringWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 		IO:    uio,
 		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
 	}
+	requested := src.NumBytes()
 	nowait := args.RWFlags&rwfNowait != 0
 	opts := vfs.WriteOptions{Flags: args.RWFlags &^ rwfNowait}
 	useCurPos := args.Offset == -1 || file.Options().DenyPWrite
@@ -250,7 +252,7 @@ func issueIOUringWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 	if ic.IsRegular {
 		total, err := writeRegularLoop(ic.Ctx, file, src, args.Offset, useCurPos, opts)
 		if total > 0 {
-			return iouring.Result{Res: int32(total)}
+			return iouring.Result{Res: int32(total), ShortIO: requested > 0 && total < requested}
 		}
 		if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
 			sendIOUringSignal(ic, linux.SIGXFSZ)
@@ -269,7 +271,7 @@ func issueIOUringWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 		n, err = file.PWrite(ic.Ctx, src, args.Offset, opts)
 	}
 	if n > 0 {
-		return iouring.Result{Res: int32(n)}
+		return iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}
 	}
 	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
 		sendIOUringSignal(ic, linux.SIGXFSZ)

@@ -34,12 +34,14 @@ import (
 // Every Request enters reqCompleting at most once, via an atomic
 // CompareAndSwap on Request.state. Only the goroutine that wins that CAS may
 // post the final CQE, remove the request from Ring.inflight, release its owned
-// references (file, capturedIdentity, args, inflight slot), and decrement
-// Ring.inflightWG.
+// references (file, capturedIdentity, args, inflight slot), advance linked
+// successors or drain waiters, and decrement Ring.inflightWG.
 const (
 	reqPrepared uint32 = iota
+	reqDeferred
 	reqIssuing
 	reqArmed
+	reqWaiting
 	reqEnqueueing
 	reqQueued
 	reqRunning
@@ -54,20 +56,35 @@ type Request struct {
 	SQE  linux.IOUringSqe
 	args OpArgs
 
-	ring      *Ring
-	file      *vfs.FileDescription
-	id        capturedIdentity
-	isRegular bool
+	ring       *Ring
+	file       *vfs.FileDescription
+	id         capturedIdentity
+	idCaptured bool
+	isRegular  bool
+
+	// Link, drain, timeout, and skip tracking (M5).
+	submitSeq      uint64
+	drainTargetSeq uint64
+	drainWait      bool
+	skipSuccess    bool
+	linkHard       bool
+	linkNext       *Request
+	linkTimeout    *Request
+	linkMaster     *Request
+	timeout        *timeoutState
 
 	desc         OpDesc       `state:"nosave"`
+	issueErr     error        `state:"nosave"`
 	ownerTask    *kernel.Task `state:"nosave"`
 	ownerTaskCtx *taskCtx     `state:"nosave"`
 
 	state          atomicbitops.Uint32 `state:"nosave"`
 	woken          atomicbitops.Uint32 `state:"nosave"`
 	cancelled      atomicbitops.Uint32 `state:"nosave"`
+	cancelErrno    atomicbitops.Uint32 `state:"nosave"`
 	waitRegistered atomicbitops.Uint32 `state:"nosave"`
 	inRingList     atomicbitops.Uint32 `state:"nosave"`
+	seqAccounted   atomicbitops.Uint32 `state:"nosave"`
 
 	waitEntry waiter.Entry                  `state:"nosave"`
 	waitCB    pollCallback                  `state:"nosave"`
@@ -110,12 +127,24 @@ func (req *Request) tryEnterIssuingFromPrepared() bool {
 	return req.state.CompareAndSwap(reqPrepared, reqIssuing)
 }
 
+func (req *Request) tryEnterIssuingFromDeferred() bool {
+	return req.state.CompareAndSwap(reqDeferred, reqIssuing)
+}
+
 func (req *Request) tryEnterIssuingFromQueued() bool {
 	return req.state.CompareAndSwap(reqQueued, reqIssuing)
 }
 
+func (req *Request) tryEnterIssuingFromWaiting() bool {
+	return req.state.CompareAndSwap(reqWaiting, reqIssuing)
+}
+
 func (req *Request) tryArmFromIssuing() bool {
 	return req.state.CompareAndSwap(reqIssuing, reqArmed)
+}
+
+func (req *Request) tryWaitFromIssuing() bool {
+	return req.state.CompareAndSwap(reqIssuing, reqWaiting)
 }
 
 func (req *Request) tryQueueFromIssuing() bool {
@@ -148,12 +177,13 @@ func (req *Request) tryWinCompletionFromRunning() bool {
 	return req.state.CompareAndSwap(reqRunning, reqCompleting)
 }
 
-// tryWinCancel attempts to win reqCompleting from reqArmed or reqQueued.
+// tryWinCancel attempts to win reqCompleting from reqDeferred, reqArmed,
+// reqWaiting, or reqQueued.
 func (req *Request) tryWinCancel() bool {
 	for {
 		cur := req.state.Load()
 		switch cur {
-		case reqArmed, reqQueued:
+		case reqDeferred, reqArmed, reqWaiting, reqQueued:
 			if req.state.CompareAndSwap(cur, reqCompleting) {
 				return true
 			}
@@ -163,31 +193,38 @@ func (req *Request) tryWinCancel() bool {
 	}
 }
 
+// registerInflightLocked appends req to r.inflight under r.mu.
+//
+// +checklocks:r.mu
+func (r *Ring) registerInflightLocked(req *Request) bool {
+	if r.closed {
+		return false
+	}
+	r.inflight = append(r.inflight, req)
+	r.inflightWG.Add(1)
+	req.inRingList.Store(1)
+	return true
+}
+
 // registerInflight tracks req on r.inflight so Ring.Release cancels and waits
 // for it before releasing ring memory.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) registerInflight(req *Request) bool {
 	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return false
-	}
-	r.inflight = append(r.inflight, req)
-	r.inflightWG.Add(1)
-	req.inRingList.Store(1)
+	ok := r.registerInflightLocked(req)
 	r.mu.Unlock()
-	return true
+	return ok
 }
 
-// removeInflight removes req from r.inflight.
+// removeInflightLocked removes req from r.inflight under r.mu and reports
+// whether req was present (meaning caller owns an inflightWG.Done).
 //
-// +checklocksexclude:r.mu
-func (r *Ring) removeInflight(req *Request) {
+// +checklocks:r.mu
+func (r *Ring) removeInflightLocked(req *Request) bool {
 	if req.inRingList.Swap(0) == 0 {
-		return
+		return false
 	}
-	r.mu.Lock()
 	for i, cur := range r.inflight {
 		if cur == req {
 			last := len(r.inflight) - 1
@@ -197,7 +234,7 @@ func (r *Ring) removeInflight(req *Request) {
 			break
 		}
 	}
-	r.mu.Unlock()
+	return true
 }
 
 // finishFromIssuing completes req when the caller owns reqIssuing.
@@ -205,7 +242,25 @@ func (req *Request) finishFromIssuing(ctx context.Context, res Result, async boo
 	if !req.tryWinCompletionFromIssuing() {
 		return
 	}
-	req.finalize(ctx, res, async)
+	req.finalizeCollect(ctx, res, async, false, nil)
+}
+
+// finishFromIssuingCollect completes req into out when running inside
+// runFollowUps so chains execute iteratively.
+func (req *Request) finishFromIssuingCollect(ctx context.Context, res Result, async bool, out *followUpQueue) {
+	if !req.tryWinCompletionFromIssuing() {
+		return
+	}
+	req.finalizeCollect(ctx, res, async, false, out)
+}
+
+// finishFromIssuingTimer completes req from a ktime.Listener.NotifyTimer
+// callback, deferring Timer.Destroy and follow-up dispatch off the timer lock.
+func (req *Request) finishFromIssuingTimer(ctx context.Context, res Result) {
+	if !req.tryWinCompletionFromIssuing() {
+		return
+	}
+	req.finalizeCollect(ctx, res, true, true, nil)
 }
 
 // finishFromRunning completes req when the worker owns reqRunning.
@@ -213,7 +268,7 @@ func (req *Request) finishFromRunning(ctx context.Context, res Result) {
 	if !req.tryWinCompletionFromRunning() {
 		return
 	}
-	req.finalize(ctx, res, true)
+	req.finalizeCollect(ctx, res, true, false, nil)
 }
 
 // cancel marks req cancelled, interrupts any running worker, and posts
@@ -226,96 +281,236 @@ func (req *Request) cancel(ctx context.Context) bool {
 	if !req.tryWinCancel() {
 		return false
 	}
-	req.finalize(ctx, Result{Err: linuxerr.ECANCELED}, true)
+	req.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
 	return true
 }
 
-// finalize executes the single-winner completion path.
+// cancelFromLinkTimeout cancels req when its attached LINK_TIMEOUT expires.
+// A request that has not started on a worker completes with ECANCELED; a
+// started worker interrupted by timeout completes with EINTR (Section 6).
+func (req *Request) cancelFromLinkTimeout(ctx context.Context) bool {
+	req.cancelErrno.Store(1)
+	req.cancelled.Store(1)
+	if wctx := req.workerCtx.Load(); wctx != nil {
+		wctx.Interrupt()
+	}
+	if !req.tryWinCancel() {
+		return false
+	}
+	req.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, false, nil)
+	return true
+}
+
+func (req *Request) detachExternalRefs() droppedRefs {
+	d := droppedRefs{
+		args: req.args,
+		file: req.file,
+		id:   req.id,
+	}
+	req.args = nil
+	req.file = nil
+	req.id = capturedIdentity{}
+	return d
+}
+
+func (req *Request) releaseOwnedRefs(ctx context.Context) {
+	d := req.detachExternalRefs()
+	tc := req.ownerTaskCtx
+	if tc != nil && req.ring != nil {
+		tc.release(req.ring.registry)
+	}
+	d.release(ctx)
+}
+
+// finalizeCollect executes the single-winner completion path.
 //
 // Finalize-before-release invariant (B2):
-// Every Ring access (waiter detach, Ring.inflight removal, CQE posting, CQ
-// waiter wakeup, eventfd signal, reqDone store, and Ring.inflightWG.Done)
-// completes BEFORE dropping any external kernel reference (req.args, req.file,
-// req.id) whose DecRef or DecUsers can transitively invoke Ring.Release on
-// this goroutine. Ring.Release therefore never waits on Ring.inflightWG for
-// the goroutine running Ring.Release.
+// Every Ring access (waiter detach, timer stop/destroy, attached linkTimeout
+// disarm, Ring.inflight/timeouts/drainQueue removal, CQE posting, count-timeout
+// collection, sequence completion, next-link registration, CQ and sync-cancel
+// notifications, reqDone store, and Ring.inflightWG.Done) completes BEFORE
+// dropping any external kernel reference (req.args, req.file, req.id) whose
+// DecRef or DecUsers can transitively invoke Ring.Release on this goroutine.
 //
-// Callers of finalize (all after winning the atomic CAS into reqCompleting):
-//   - Request.finishFromIssuing (armPoll, rearmPoll, dispatchWorker,
+// Callers (all after winning the atomic CAS into reqCompleting):
+//   - Request.finishFromIssuing (armPoll, rearmPoll, armTimeout,
+//     armLinkTimeout, disarmLinkTimeout, issueTimeoutRemove, dispatchWorker,
 //     runQueuedTaskWork)
+//   - Request.finishFromIssuingCollect (runFollowUps, issueDeferredFollowUp)
+//   - Request.finishFromIssuingTimer (timeoutListener.NotifyTimer)
 //   - Request.finishFromRunning (dispatchWorker goroutine)
-//   - Request.cancel (Ring.Release, armPoll, rearmPoll, dispatchWorker,
-//     taskCtx.enqueue)
+//   - Request.cancel (Ring.Release, Ring.cancelTaskRequests, Ring.tryCancel,
+//     registerSyncCancel, armPoll, rearmPoll, armTimeout, armLinkTimeout,
+//     issueTimeoutRemove, dispatchWorker, taskCtx.enqueue)
+//   - Request.cancelFromLinkTimeout (timeoutListener.NotifyTimer,
+//     armLinkTimeout, issueTimeoutRemove)
 //
 // Precondition: caller won the atomic CAS into reqCompleting.
-func (req *Request) finalize(ctx context.Context, res Result, async bool) {
+func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) {
 	req.unregisterWaiterOnce()
 
 	r := req.ring
-	inList := req.inRingList.Load() != 0
-	r.removeInflight(req)
-
-	cqe := resultToCQE(req.SQE.UserData, res)
-	wroteToCQ := r.postCQE(cqe)
-
 	if ctx == nil && req.id.k != nil {
 		ctx = req.id.k.SupervisorContext()
 	}
+	if ctx == nil && r.k != nil {
+		ctx = r.k.SupervisorContext()
+	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	// Stop and destroy any ktime.SampledTimer with Ring.mu released (Section 8).
+	if req.timeout != nil && req.timeout.timer != nil {
+		timer := req.timeout.timer
+		req.timeout.timer = nil
+		destroyTimer(timer, fromTimer)
+	}
+
+	// Disarm any attached LINK_TIMEOUT outside Ring.mu.
+	if lt := req.linkTimeout; lt != nil {
+		req.linkTimeout = nil
+		r.disarmLinkTimeout(ctx, lt)
+	}
+
+	cqe := resultToCQE(req.SQE.UserData, res)
+	linkBreak := isLinkBreak(res, cqe)
+	skipCQE := shouldSkipCQE(req, res, cqe)
+	ownerExited := req.ownerTaskCtx.isExited()
+
+	var (
+		wasInList     bool
+		wroteToCQ     bool
+		released      int
+		firedTimeouts []*Request
+		readyDrain    []*Request
+		nextLink      *Request
+		activeNext    *Request
+		cancelChain   bool
+	)
+
+	r.mu.Lock()
+	wasInList = r.removeInflightLocked(req)
+	if len(r.drainQueue) > 0 {
+		r.removeDrainLocked(req)
+	}
+	if req.timeout != nil {
+		if req.timeout.isLink {
+			r.removeLinkTimeoutLocked(req)
+		} else {
+			r.removeTimeoutLocked(req)
+		}
+	}
+
+	if skipCQE {
+		released = 1
+	} else {
+		wroteToCQ, released = r.postCQELocked(cqe)
+		if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
+			r.cqEventSeq++
+			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+		}
+	}
+	if req.seqAccounted.Swap(0) == 1 {
+		r.completeSeqLocked(req.submitSeq)
+	}
+
+	nextLink = req.linkNext
+	req.linkNext = nil
+	if nextLink != nil {
+		cancelChain = r.closed || ownerExited || (linkBreak && !req.linkHard)
+		if !cancelChain {
+			if r.registerInflightLocked(nextLink) {
+				activeNext = nextLink
+			} else {
+				cancelChain = true
+			}
+		}
+	}
+	readyDrain = r.popReadyDrainLocked()
+	r.mu.Unlock()
+
+	r.registry.releaseInflight(released)
+
+	var chainDropped []droppedRefs
+	if nextLink != nil && cancelChain {
+		var extraDrain, extraTimeouts []*Request
+		var extraWrote bool
+		chainDropped, extraDrain, extraTimeouts, extraWrote = r.cancelDeferredChain(ctx, nextLink)
+		if extraWrote {
+			wroteToCQ = true
+		}
+		readyDrain = append(readyDrain, extraDrain...)
+		firedTimeouts = append(firedTimeouts, extraTimeouts...)
 	}
 
 	if async && wroteToCQ {
 		r.wakeCQWaiters()
 		r.flushEventFDSignal(ctx, true)
 	}
+	if r.syncCancelWaiters.Load() > 0 {
+		r.syncCancelQueue.Notify(waiter.ReadableEvents)
+	}
 
 	// Capture every external reference into local variables and clear mutable
 	// Request fields before decrementing Ring.inflightWG. req.ownerTaskCtx is
-	// immutable for the lifetime of req (set before registerInflight) so
-	// concurrent NotifyEvent and armPoll readers never race on it. After
-	// Done(), r may be freed concurrently by Ring.Release and must not be
-	// touched again.
-	args := req.args
-	req.args = nil
-	file := req.file
-	req.file = nil
-	id := req.id
-	req.id = capturedIdentity{}
+	// immutable for the lifetime of req (set before registerInflight).
+	selfDropped := req.detachExternalRefs()
 	tc := req.ownerTaskCtx
 	reg := r.registry
 
-	// Detach from taskCtx before inflightWG.Done; taskCtx holds no file or MM
-	// references and cannot invoke Ring.Release.
 	if tc != nil {
 		tc.release(reg)
 	}
 
-	// Build a release context independent of workerContext.id (now zeroed).
-	releaseCtx := ctx
-	if id.k != nil {
-		releaseCtx = id.k.SupervisorContext()
-	}
-
 	req.state.Store(reqDone)
-	if inList {
+	if wasInList {
 		r.inflightWG.Done()
 	}
 
 	// Drop external references after inflightWG.Done so a transitive
 	// Ring.Release on this goroutine cannot self-deadlock on inflightWG.Wait.
-	if args != nil {
-		args.Release(releaseCtx)
+	// When running under ktime.SampledTimer's lock (fromTimer), offload any
+	// non-trivial reference drops so NotifyTimer never blocks on external
+	// teardown.
+	if fromTimer {
+		if selfDropped.file != nil || selfDropped.id.hasMM || selfDropped.id.hasFD || selfDropped.id.mntns != nil || len(chainDropped) > 0 {
+			go func() {
+				selfDropped.release(ctx)
+				for i := range chainDropped {
+					chainDropped[i].release(ctx)
+				}
+			}()
+		} else {
+			selfDropped.release(ctx)
+		}
+	} else {
+		selfDropped.release(ctx)
+		for i := range chainDropped {
+			chainDropped[i].release(ctx)
+		}
 	}
-	if file != nil {
-		file.DecRef(releaseCtx)
+
+	// Dispatch follow-ups whose own inflightWG counts are already held.
+	if len(firedTimeouts) == 0 && len(readyDrain) == 0 && activeNext == nil {
+		return
 	}
-	id.release(releaseCtx)
+	if out != nil {
+		out.appendFrom(firedTimeouts, readyDrain, activeNext)
+		return
+	}
+	if fromTimer {
+		go r.runFollowUps(nil, firedTimeouts, readyDrain, activeNext)
+		return
+	}
+	r.runFollowUps(ctx, firedTimeouts, readyDrain, activeNext)
 }
 
 func resultToCQE(userData uint64, res Result) linux.IOUringCqe {
 	if res.Err != nil {
-		return errorCQE(userData, res.Err)
+		cqe := errorCQE(userData, res.Err)
+		cqe.Flags = res.Flags
+		return cqe
 	}
 	return linux.IOUringCqe{
 		UserData: userData,
@@ -358,7 +553,11 @@ func (req *Request) dispatchWorker(ctx context.Context) {
 		}
 		res := req.desc.Issue(ic, req)
 		if req.cancelled.Load() != 0 && linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) {
-			res = Result{Err: linuxerr.ECANCELED}
+			if req.cancelErrno.Load() != 0 {
+				res = Result{Err: linuxerr.EINTR}
+			} else {
+				res = Result{Err: linuxerr.ECANCELED}
+			}
 		}
 		req.finishFromRunning(wctx, res)
 	})

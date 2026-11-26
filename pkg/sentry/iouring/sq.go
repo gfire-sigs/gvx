@@ -26,7 +26,13 @@ import (
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
-const supportedSQEFlags = linux.IOSQE_ASYNC
+const supportedSQEFlags = linux.IOSQE_IO_DRAIN |
+	linux.IOSQE_IO_LINK |
+	linux.IOSQE_IO_HARDLINK |
+	linux.IOSQE_ASYNC |
+	linux.IOSQE_CQE_SKIP_SUCCESS
+
+const linkFlagMask = linux.IOSQE_IO_LINK | linux.IOSQE_IO_HARDLINK
 
 // taskPrepContext adapts a kernel.Task for opcode Prep callbacks.
 type taskPrepContext struct {
@@ -123,6 +129,48 @@ func (r *Ring) popSQELocked() (sqe linux.IOUringSqe, ok bool, dropped bool, back
 	return sqe, true, false, false
 }
 
+// popChainLocked pops either a single standalone SQE or an entire linked chain
+// atomically under r.submitMu (bounded by maxCount) and assigns contiguous
+// sequence numbers under r.mu so concurrent Submit callers never interleave
+// link chains or overtake a drain barrier.
+//
+// +checklocks:r.submitMu
+// +checklocksexclude:r.mu
+func (r *Ring) popChainLocked(maxCount uint32) (sqes []linux.IOUringSqe, baseSeq uint64, needDrain bool, drainTarget uint64, dropped bool, backlogFull bool) {
+	hasDrain := false
+	for uint32(len(sqes)) < maxCount {
+		if sqPending(r.mem.loadSQTail(), r.sqHead, r.sqEntries) == 0 {
+			break
+		}
+		sqe, ok, isDrop, full := r.popSQELocked()
+		if full {
+			backlogFull = true
+			break
+		}
+		if isDrop {
+			dropped = true
+			break
+		}
+		if !ok {
+			break
+		}
+		sqes = append(sqes, sqe)
+		if sqe.Flags&linux.IOSQE_IO_DRAIN != 0 {
+			hasDrain = true
+		}
+		if sqe.Flags&linkFlagMask == 0 {
+			break
+		}
+	}
+	if len(sqes) == 0 {
+		return nil, 0, false, 0, dropped, backlogFull
+	}
+	r.mu.Lock()
+	baseSeq, needDrain, drainTarget = r.assignChainSeqsLocked(len(sqes), hasDrain)
+	r.mu.Unlock()
+	return sqes, baseSeq, needDrain, drainTarget, dropped, backlogFull
+}
+
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
@@ -158,10 +206,10 @@ func (r *Ring) submitWithContext(ctx context.Context, t *kernel.Task, n uint32) 
 	r.submitMu.Unlock()
 
 	submitted := 0
-	consumed := 0
+	consumed := uint32(0)
 	wroteToCQ := flushed > 0
 	backlogFull := false
-	for range toSubmit {
+	for consumed < toSubmit {
 		if consumed > 0 && t != nil && t.Interrupted() {
 			break
 		}
@@ -174,33 +222,37 @@ func (r *Ring) submitWithContext(ctx context.Context, t *kernel.Task, n uint32) 
 			}
 			break
 		}
-		if sqPending(r.mem.loadSQTail(), r.sqHead, r.sqEntries) == 0 {
-			r.submitMu.Unlock()
-			break
-		}
-		sqe, ok, dropped, full := r.popSQELocked()
+		sqes, baseSeq, needDrain, drainTarget, dropped, full := r.popChainLocked(toSubmit - consumed)
 		r.submitMu.Unlock()
 
+		if len(sqes) == 0 {
+			if full {
+				backlogFull = true
+			}
+			if dropped {
+				consumed++
+			}
+			break
+		}
+		consumed += uint32(len(sqes))
+		if dropped {
+			consumed++
+		}
+
+		// Execute Prep, file resolution, classification, and Issue with zero
+		// engine locks held.
+		wrote, failed := r.dispatchChain(ctx, t, sqes, baseSeq, needDrain, drainTarget)
+		if wrote {
+			wroteToCQ = true
+		}
+		submitted += len(sqes)
 		if full {
 			backlogFull = true
 			break
 		}
 		if dropped {
-			consumed++
 			break
 		}
-		if !ok {
-			break
-		}
-		consumed++
-
-		// Execute Prep, file resolution, classification, and Issue with zero
-		// engine locks held.
-		wrote, failed := r.dispatchSQE(ctx, t, sqe)
-		if wrote {
-			wroteToCQ = true
-		}
-		submitted++
 		if failed && !r.submitAll {
 			break
 		}
@@ -221,168 +273,6 @@ func (r *Ring) submitWithContext(ctx context.Context, t *kernel.Task, n uint32) 
 		return 0, linuxerr.EBUSY
 	}
 	return submitted, nil
-}
-
-// dispatchSQE validates, prepares, classifies, and dispatches one SQE without
-// holding any engine lock.
-func (r *Ring) dispatchSQE(ctx context.Context, t *kernel.Task, sqe linux.IOUringSqe) (wroteToCQ bool, failed bool) {
-	if sqe.Flags&^supportedSQEFlags != 0 {
-		return r.postCQE(errorCQE(sqe.UserData, linuxerr.EINVAL)), true
-	}
-	desc, ok := lookupOp(sqe.Opcode)
-	if !ok {
-		return r.postCQE(errorCQE(sqe.UserData, linuxerr.EINVAL)), true
-	}
-	if sqe.IoPrio != 0 && desc.Caps&OpCapIOPrio == 0 {
-		return r.postCQE(errorCQE(sqe.UserData, linuxerr.EINVAL)), true
-	}
-	if sqe.Personality() != 0 {
-		return r.postCQE(errorCQE(sqe.UserData, linuxerr.EINVAL)), true
-	}
-
-	req := &Request{
-		SQE:  sqe,
-		ring: r,
-		desc: desc,
-	}
-	req.state.Store(reqPrepared)
-	if !req.tryEnterIssuingFromPrepared() {
-		return r.postCQE(errorCQE(sqe.UserData, linuxerr.ECANCELED)), true
-	}
-
-	if desc.Prep != nil {
-		pc := taskPrepContext{Context: ctx, task: t}
-		if err := desc.Prep(pc, &req.SQE, req); err != nil {
-			if req.args != nil {
-				req.args.Release(ctx)
-			}
-			return r.postCQE(errorCQE(sqe.UserData, err)), true
-		}
-	}
-
-	if desc.Caps&OpCapNeedFile != 0 {
-		if t == nil {
-			if req.args != nil {
-				req.args.Release(ctx)
-			}
-			return r.postCQE(errorCQE(sqe.UserData, linuxerr.EBADF)), false
-		}
-		file := t.GetFile(sqe.Fd)
-		if file == nil {
-			if req.args != nil {
-				req.args.Release(ctx)
-			}
-			return r.postCQE(errorCQE(sqe.UserData, linuxerr.EBADF)), false
-		}
-		if _, isRing := FromFile(file); isRing && desc.Caps&OpCapAllowRingFD == 0 {
-			file.DecRef(ctx)
-			if req.args != nil {
-				req.args.Release(ctx)
-			}
-			return r.postCQE(errorCQE(sqe.UserData, linuxerr.EINVAL)), false
-		}
-		req.file = file
-	}
-
-	asyncFlag := sqe.Flags&linux.IOSQE_ASYNC != 0
-	site, isRegular := classify(ctx, req.file, desc, asyncFlag)
-	req.isRegular = isRegular
-
-	needMM := desc.Caps&OpCapNeedDataIO != 0
-	needFS := desc.Caps&OpCapNeedPath != 0
-
-	// Fast inline path: run directly on the submitter without registering on
-	// Ring.inflight or taking extra MM/FDTable references.
-	if site == siteInline {
-		if needMM && t != nil {
-			req.id.mm = t.MemoryManager()
-		}
-		ic := &IssueContext{
-			Ctx:       ctx,
-			Task:      t,
-			Ring:      r,
-			IsRegular: isRegular,
-		}
-		res := desc.Issue(ic, req)
-		if req.args != nil {
-			req.args.Release(ctx)
-			req.args = nil
-		}
-		if req.file != nil {
-			req.file.DecRef(ctx)
-			req.file = nil
-		}
-		cqe := resultToCQE(sqe.UserData, res)
-		return r.postCQE(cqe), false
-	}
-
-	// Non-inline path (pollable or worker): capture submitter identity and
-	// register on Ring.inflight before arming or dispatching.
-	if site == sitePoll && !asyncFlag {
-		// Attempt non-blocking inline Issue first before capturing refs or
-		// arming readiness.
-		if needMM && t != nil {
-			req.id.mm = t.MemoryManager()
-		}
-		ic := &IssueContext{
-			Ctx:       ctx,
-			Task:      t,
-			Ring:      r,
-			IsRegular: isRegular,
-		}
-		res := desc.Issue(ic, req)
-		if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
-			if req.args != nil {
-				req.args.Release(ctx)
-				req.args = nil
-			}
-			if req.file != nil {
-				req.file.DecRef(ctx)
-				req.file = nil
-			}
-			cqe := resultToCQE(sqe.UserData, res)
-			return r.postCQE(cqe), false
-		}
-		req.id.mm = nil
-	}
-
-	id, err := captureIdentity(ctx, t, needMM, site == siteWorker, needFS)
-	if err != nil {
-		if req.args != nil {
-			req.args.Release(ctx)
-		}
-		if req.file != nil {
-			req.file.DecRef(ctx)
-		}
-		return r.postCQE(errorCQE(sqe.UserData, err)), false
-	}
-	req.id = id
-	if t != nil {
-		req.ownerTask = t
-		req.ownerTaskCtx = r.registry.acquireTaskCtx(t)
-	}
-
-	if !r.registerInflight(req) {
-		if req.args != nil {
-			req.args.Release(ctx)
-		}
-		if req.file != nil {
-			req.file.DecRef(ctx)
-		}
-		req.id.release(ctx)
-		if req.ownerTaskCtx != nil {
-			req.ownerTaskCtx.release(r.registry)
-			req.ownerTaskCtx = nil
-		}
-		return r.postCQE(errorCQE(sqe.UserData, linuxerr.ECANCELED)), false
-	}
-
-	if site == sitePoll {
-		req.armPoll(ctx)
-		return false, false
-	}
-	req.dispatchWorker(ctx)
-	return false, false
 }
 
 // translateCQEError converts internal Sentry errors and syscall-restart codes

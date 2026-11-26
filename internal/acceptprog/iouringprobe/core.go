@@ -217,6 +217,10 @@ func testProbeExact() error {
 			i == ioRingOpReadv ||
 			i == ioRingOpWritev ||
 			i == ioRingOpFsync ||
+			i == ioRingOpTimeout ||
+			i == ioRingOpTimeoutRemove ||
+			i == ioRingOpAsyncCancel ||
+			i == ioRingOpLinkTimeout ||
 			i == ioRingOpRead ||
 			i == ioRingOpWrite
 		gotSupported := op.Flags&ioUringOpSupported != 0

@@ -113,7 +113,7 @@ func ioUringEnterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments) (u
 		}
 		var parseErr error
 		if flags&linux.IORING_ENTER_EXT_ARG != 0 {
-			parseErr = parseIOUringExtArg(t, argp, argsz, &waitSpec)
+			parseErr = parseIOUringExtArg(t, ring, argp, argsz, &waitSpec)
 		} else if argp != 0 {
 			parseErr = setIOUringTempSignalSet(t, argp, uint(argsz), &waitSpec)
 		}
@@ -152,7 +152,7 @@ func setIOUringTempSignalSet(t *kernel.Task, maskAddr hostarch.Addr, maskSize ui
 	return nil
 }
 
-func parseIOUringExtArg(t *kernel.Task, argp hostarch.Addr, argsz uint64, waitSpec *iouring.WaitSpec) error {
+func parseIOUringExtArg(t *kernel.Task, ring *iouring.Ring, argp hostarch.Addr, argsz uint64, waitSpec *iouring.WaitSpec) error {
 	var extArg linux.IOUringGeteventsArg
 	if argsz != uint64(extArg.SizeBytes()) {
 		return linuxerr.EINVAL
@@ -174,7 +174,7 @@ func parseIOUringExtArg(t *kernel.Task, argp hostarch.Addr, argsz uint64, waitSp
 			return linuxerr.EINVAL
 		}
 		waitSpec.HasDeadline = true
-		waitSpec.Deadline = t.Kernel().MonotonicClock().Now().Add(ts.ToDuration())
+		waitSpec.Deadline = ring.Clock().Now().Add(ts.ToDuration())
 	}
 	if extArg.Sigmask != 0 {
 		if err := setIOUringTempSignalSet(t, hostarch.Addr(extArg.Sigmask), uint(extArg.SigmaskSz), waitSpec); err != nil {

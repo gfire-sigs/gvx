@@ -3351,3 +3351,178 @@ func TestIOUringTaskExitHookCancelsArmedAndKeepsOtherOwner(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringLinkTimeoutAndMultishotAndSyncCancel(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-m5-order")
+	h.run(t, func(task *kernel.Task) error {
+		// 1. Small CQ ring (4 entries) with MULTISHOT timeout must post its
+		// final CQE without IORING_CQE_F_MORE when the CQ fills.
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 4,
+			linux.IORING_SETUP_CQSIZE|linux.IORING_SETUP_NO_SQARRAY, 4,
+		)
+		if err != nil {
+			return err
+		}
+
+		tsAddr := h.scratch + 0x400
+		var tsBuf [16]byte
+		ts := linux.Timespec{Sec: 0, Nsec: int64(2 * time.Millisecond)}
+		ts.MarshalBytes(tsBuf[:])
+		if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
+			return err
+		}
+
+		// Infinite multishot timeout (off=0) every 2ms; CQ holds 4 entries.
+		sqe := linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_TIMEOUT,
+			OffOrAddrOrCmdOp: 0,
+			AddrOrSpliceOff:  uint64(tsAddr),
+			Len:              1,
+			UserData:         5501,
+		}
+		var rawSQE [64]byte
+		sqe.MarshalBytes(rawSQE[:])
+		hostarch.ByteOrder.PutUint32(rawSQE[28:32], linux.IORING_TIMEOUT_MULTISHOT)
+		if _, err := task.CopyOutBytes(sqesAddr, rawSQE[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 4},
+			{Value: linux.IORING_ENTER_GETEVENTS},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("enter multishot = (%d, %v), want (1, nil)", n, err)
+		}
+
+		// Wait slightly past another period so the 5th tick hits full CQ,
+		// posts final CQE without F_MORE into overflow, and terminates.
+		time.Sleep(15 * time.Millisecond)
+
+		var got []linux.IOUringCqe
+		head := uint32(0)
+		for range 8 {
+			tail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
+			if err != nil {
+				return err
+			}
+			for head != tail {
+				cqe, err := getUserCQE(task, ringsAddr, params, head)
+				if err != nil {
+					return err
+				}
+				got = append(got, cqe)
+				head++
+			}
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), head); err != nil {
+				return err
+			}
+			if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+				{Value: uintptr(ringFD)}, {Value: 0}, {Value: 0}, {Value: 0},
+			}); err != nil {
+				return err
+			}
+		}
+		if len(got) < 5 {
+			return fmt.Errorf("multishot full-CQ posted %d CQEs, want >= 5: %+v", len(got), got)
+		}
+		last := got[len(got)-1]
+		if last.Flags&linux.IORING_CQE_F_MORE != 0 {
+			return fmt.Errorf("final multishot CQE after full CQ still has F_MORE: %+v", last)
+		}
+		if got[0].Flags&linux.IORING_CQE_F_MORE == 0 {
+			return fmt.Errorf("first multishot CQE missing F_MORE: %+v", got[0])
+		}
+
+		// 2. IORING_REGISTER_CLOCK validation and switch to CLOCK_BOOTTIME.
+		clkAddr := h.scratch + 0x500
+		var clkBuf [16]byte
+		clk := linux.IOUringClockRegister{ClockID: linux.CLOCK_BOOTTIME}
+		clk.MarshalBytes(clkBuf[:])
+		if _, err := task.CopyOutBytes(clkAddr, clkBuf[:]); err != nil {
+			return err
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_CLOCK}, {Value: uintptr(clkAddr)}, {Value: 1},
+		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("REGISTER_CLOCK(nrArgs=1) err = %v, want EINVAL", err)
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_CLOCK}, {Value: uintptr(clkAddr)}, {Value: 0},
+		}); err != nil {
+			return fmt.Errorf("REGISTER_CLOCK(CLOCK_BOOTTIME): %w", err)
+		}
+		clk = linux.IOUringClockRegister{ClockID: linux.CLOCK_REALTIME}
+		clk.MarshalBytes(clkBuf[:])
+		if _, err := task.CopyOutBytes(clkAddr, clkBuf[:]); err != nil {
+			return err
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_CLOCK}, {Value: uintptr(clkAddr)}, {Value: 0},
+		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("REGISTER_CLOCK(CLOCK_REALTIME) err = %v, want EINVAL", err)
+		}
+
+		// 3. IORING_REGISTER_SYNC_CANCEL on armed pipe read returns 0 and posts
+		// ECANCELED; repeating returns ENOENT.
+		pipeFDsAddr := h.scratch + 0x580
+		if err := pipe2(task, pipeFDsAddr, 0); err != nil {
+			return fmt.Errorf("pipe2: %w", err)
+		}
+		var pipeFDsBuf [8]byte
+		if _, err := task.CopyInBytes(pipeFDsAddr, pipeFDsBuf[:]); err != nil {
+			return err
+		}
+		rFD := int32(hostarch.ByteOrder.Uint32(pipeFDsBuf[0:4]))
+		wFD := int32(hostarch.ByteOrder.Uint32(pipeFDsBuf[4:8]))
+		defer task.FDTable().Remove(task, rFD)
+		defer task.FDTable().Remove(task, wFD)
+
+		readBufAddr := h.scratch + 0x600
+		sqTail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail))
+		if err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, sqTail&(params.SqEntries-1), linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              rFD,
+			AddrOrSpliceOff: uint64(readBufAddr),
+			Len:             16,
+			UserData:        6601,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail+1); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("submit armed read = (%d, %v)", n, err)
+		}
+
+		scAddr := h.scratch + 0x700
+		var scBuf [64]byte
+		sc := linux.IOUringSyncCancelReg{
+			Addr:    6601,
+			Timeout: linux.Timespec{Sec: -1, Nsec: -1},
+		}
+		sc.MarshalBytes(scBuf[:])
+		if _, err := task.CopyOutBytes(scAddr, scBuf[:]); err != nil {
+			return err
+		}
+		if ret, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
+		}); err != nil || ret != 0 {
+			return fmt.Errorf("SYNC_CANCEL = (%d, %v), want (0, nil)", ret, err)
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
+		}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+			return fmt.Errorf("second SYNC_CANCEL err = %v, want ENOENT", err)
+		}
+		return nil
+	})
+}

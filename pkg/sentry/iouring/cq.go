@@ -102,14 +102,20 @@ func (r *Ring) flushOverflowLocked() int {
 }
 
 // postCQE posts one CQE under r.mu, releases any reservations whose CQEs
-// reached the CQ ring, and reports whether the CQ tail advanced.
+// reached the CQ ring, flushes satisfied count timeouts, and reports whether
+// the CQ tail advanced.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) postCQE(cqe linux.IOUringCqe) bool {
 	r.mu.Lock()
 	wroteToCQ, released := r.postCQELocked(cqe)
+	r.cqEventSeq++
+	firedTimeouts := r.collectExpiredCountTimeoutsLocked()
 	r.mu.Unlock()
 	r.registry.releaseInflight(released)
+	if len(firedTimeouts) > 0 {
+		r.runFollowUps(nil, firedTimeouts, nil, nil)
+	}
 	return wroteToCQ
 }
 

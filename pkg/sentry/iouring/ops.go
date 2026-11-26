@@ -79,10 +79,11 @@ type IssueContext struct {
 
 // Result reports the outcome of one opcode Issue call.
 type Result struct {
-	Res   int32
-	Flags uint32
-	Err   error
-	More  bool
+	Res     int32
+	Flags   uint32
+	Err     error
+	More    bool
+	ShortIO bool
 }
 
 // OpArgs owns submit-time copied arguments attached to a Request.

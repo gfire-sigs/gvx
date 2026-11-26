@@ -54,6 +54,7 @@ const (
 	ioRingFeatFastPoll       = 1 << 5
 	ioRingFeatExtArg         = 1 << 8
 	ioRingFeatNativeWorkers  = 1 << 9
+	ioRingFeatCQESkip        = 1 << 11
 )
 
 // io_uring_enter flags.
@@ -78,25 +79,53 @@ const (
 
 // SQE flags.
 const (
-	ioSQEAsync = 1 << 4
+	ioSQEIODrain        = 1 << 1
+	ioSQEIOLink         = 1 << 2
+	ioSQEIOHardlink     = 1 << 3
+	ioSQEAsync          = 1 << 4
+	ioSQECQESkipSuccess = 1 << 6
+)
+
+// CQE flags.
+const (
+	ioRingCQEFMore = 1 << 1
 )
 
 // io_uring_op values.
 const (
-	ioRingOpNOP    = 0
-	ioRingOpReadv  = 1
-	ioRingOpWritev = 2
-	ioRingOpFsync  = 3
-	ioRingOpRead   = 22
-	ioRingOpWrite  = 23
-	ioRingOpPipe   = 62
-	ioRingOpLast   = 63
+	ioRingOpNOP           = 0
+	ioRingOpReadv         = 1
+	ioRingOpWritev        = 2
+	ioRingOpFsync         = 3
+	ioRingOpTimeout       = 11
+	ioRingOpTimeoutRemove = 12
+	ioRingOpAsyncCancel   = 14
+	ioRingOpLinkTimeout   = 15
+	ioRingOpRead          = 22
+	ioRingOpWrite         = 23
+	ioRingOpPipe          = 62
+	ioRingOpLast          = 63
 )
 
 // Opcode-specific flags.
 const (
 	ioRingFsyncDatasync = 1 << 0
 	rwfNowait           = 0x00000008
+
+	ioRingTimeoutAbs          = 1 << 0
+	ioRingTimeoutUpdate       = 1 << 1
+	ioRingTimeoutBoottime     = 1 << 2
+	ioRingTimeoutRealtime     = 1 << 3
+	ioRingLinkTimeoutUpdate   = 1 << 4
+	ioRingTimeoutEtimeSuccess = 1 << 5
+	ioRingTimeoutMultishot    = 1 << 6
+
+	ioRingAsyncCancelAll      = 1 << 0
+	ioRingAsyncCancelFD       = 1 << 1
+	ioRingAsyncCancelAny      = 1 << 2
+	ioRingAsyncCancelFDFixed  = 1 << 3
+	ioRingAsyncCancelUserdata = 1 << 4
+	ioRingAsyncCancelOp       = 1 << 5
 )
 
 // io_uring_register opcodes and probe flags.
@@ -106,6 +135,8 @@ const (
 	ioRingRegisterEventFDAsync = 7
 	ioRingRegisterProbe        = 8
 	ioRingRegisterEnableRings  = 12
+	ioRingRegisterSyncCancel   = 24
+	ioRingRegisterClock        = 29
 
 	ioUringOpSupported = 1 << 0
 )
@@ -199,6 +230,21 @@ type ioUringProbeOp struct {
 type kernelTimespec struct {
 	Sec  int64
 	Nsec int64
+}
+
+type ioUringSyncCancelReg struct {
+	Addr    uint64
+	FD      int32
+	Flags   uint32
+	Timeout kernelTimespec
+	Opcode  uint8
+	Pad     [7]uint8
+	Pad2    [3]uint64
+}
+
+type ioUringClockRegister struct {
+	ClockID uint32
+	Resv    [3]uint32
 }
 
 func rawSetup(entries uint32, params *ioUringParams) (int, syscall.Errno) {

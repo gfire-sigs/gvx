@@ -1,0 +1,848 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+)
+
+func init() {
+	AdvertiseFeatures(linux.IORING_FEAT_CQE_SKIP)
+}
+
+// droppedRefs holds external kernel references detached from a cancelled
+// request so callers can release them after Ring.inflightWG.Done (B2).
+type droppedRefs struct {
+	args OpArgs
+	file *vfs.FileDescription
+	id   capturedIdentity
+}
+
+func (d *droppedRefs) release(ctx context.Context) {
+	if d.id.k != nil {
+		ctx = d.id.k.SupervisorContext()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d.args != nil {
+		d.args.Release(ctx)
+		d.args = nil
+	}
+	if d.file != nil {
+		d.file.DecRef(ctx)
+		d.file = nil
+	}
+	d.id.release(ctx)
+	d.id = capturedIdentity{}
+}
+
+// followUpQueue collects requests activated by a completion so runFollowUps
+// processes arbitrarily long chains and drain cascades iteratively.
+type followUpQueue struct {
+	firedTimeouts []*Request
+	deferred      []*Request
+}
+
+func (q *followUpQueue) empty() bool {
+	return len(q.firedTimeouts) == 0 && len(q.deferred) == 0
+}
+
+func (q *followUpQueue) appendFrom(firedTimeouts, readyDrain []*Request, activeNext *Request) {
+	if len(firedTimeouts) > 0 {
+		q.firedTimeouts = append(q.firedTimeouts, firedTimeouts...)
+	}
+	if activeNext != nil {
+		q.deferred = append(q.deferred, activeNext)
+	}
+	if len(readyDrain) > 0 {
+		q.deferred = append(q.deferred, readyDrain...)
+	}
+}
+
+// assignChainSeqsLocked allocates contiguous submission sequence numbers for a
+// chain of n SQEs and records drain barrier targets under r.mu.
+//
+// +checklocks:r.mu
+func (r *Ring) assignChainSeqsLocked(n int, hasDrain bool) (baseSeq uint64, needDrain bool, drainTarget uint64) {
+	baseSeq = r.nextSubmitSeq
+	r.nextSubmitSeq += uint64(n)
+	if hasDrain {
+		// Wait for all earlier submissions before baseSeq, and force later
+		// submissions to wait behind this entire chain.
+		if r.seqLowWater < baseSeq {
+			needDrain = true
+			drainTarget = baseSeq
+		}
+		chainEnd := baseSeq + uint64(n)
+		if chainEnd > r.drainUntilSeq {
+			r.drainUntilSeq = chainEnd
+		}
+		return baseSeq, needDrain, drainTarget
+	}
+	if r.seqLowWater < r.drainUntilSeq || len(r.drainQueue) > 0 {
+		needDrain = true
+		drainTarget = r.drainUntilSeq
+		if drainTarget > baseSeq {
+			drainTarget = baseSeq
+		}
+	}
+	return baseSeq, needDrain, drainTarget
+}
+
+// completeSeqLocked marks submitSeq completed and advances r.seqLowWater over
+// all contiguous completed sequence numbers.
+//
+// +checklocks:r.mu
+func (r *Ring) completeSeqLocked(seq uint64) {
+	if seq < r.seqLowWater {
+		return
+	}
+	if seq == r.seqLowWater {
+		r.seqLowWater++
+		for len(r.seqCompletedAhead) > 0 {
+			if _, ok := r.seqCompletedAhead[r.seqLowWater]; !ok {
+				break
+			}
+			delete(r.seqCompletedAhead, r.seqLowWater)
+			r.seqLowWater++
+		}
+		if len(r.seqCompletedAhead) == 0 {
+			r.seqCompletedAhead = nil
+		}
+		return
+	}
+	if r.seqCompletedAhead == nil {
+		r.seqCompletedAhead = make(map[uint64]struct{})
+	}
+	r.seqCompletedAhead[seq] = struct{}{}
+}
+
+// popReadyDrainLocked pops all leading drainQueue requests whose barrier
+// target has been reached by r.seqLowWater.
+//
+// +checklocks:r.mu
+func (r *Ring) popReadyDrainLocked() []*Request {
+	if len(r.drainQueue) == 0 || r.closed {
+		return nil
+	}
+	var ready []*Request
+	for len(r.drainQueue) > 0 {
+		head := r.drainQueue[0]
+		if r.seqLowWater < head.drainTargetSeq {
+			break
+		}
+		r.drainQueue[0] = nil
+		r.drainQueue = r.drainQueue[1:]
+		ready = append(ready, head)
+		// If head itself carried IOSQE_IO_DRAIN, subsequent items wait behind
+		// head's drainUntilSeq until head completes.
+		if head.drainWait {
+			break
+		}
+	}
+	if len(r.drainQueue) == 0 {
+		r.drainQueue = nil
+	}
+	return ready
+}
+
+// insertDrainLocked inserts req into r.drainQueue ordered by ascending
+// submitSeq so concurrent Submit callers on a shared ring never place a later
+// request ahead of an earlier drain barrier.
+//
+// +checklocks:r.mu
+func (r *Ring) insertDrainLocked(req *Request) {
+	idx := len(r.drainQueue)
+	for i, cur := range r.drainQueue {
+		if req.submitSeq < cur.submitSeq {
+			idx = i
+			break
+		}
+	}
+	r.drainQueue = append(r.drainQueue, nil)
+	copy(r.drainQueue[idx+1:], r.drainQueue[idx:])
+	r.drainQueue[idx] = req
+}
+
+// removeDrainLocked removes req from r.drainQueue when cancelled while
+// deferred.
+//
+// +checklocks:r.mu
+func (r *Ring) removeDrainLocked(req *Request) {
+	for i, cur := range r.drainQueue {
+		if cur == req {
+			copy(r.drainQueue[i:], r.drainQueue[i+1:])
+			r.drainQueue[len(r.drainQueue)-1] = nil
+			r.drainQueue = r.drainQueue[:len(r.drainQueue)-1]
+			if len(r.drainQueue) == 0 {
+				r.drainQueue = nil
+			}
+			return
+		}
+	}
+}
+
+func isLinkBreak(res Result, cqe linux.IOUringCqe) bool {
+	return res.Err != nil || cqe.Res < 0 || res.ShortIO
+}
+
+func shouldSkipCQE(req *Request, res Result, cqe linux.IOUringCqe) bool {
+	if !req.skipSuccess {
+		return false
+	}
+	if res.Err != nil || cqe.Res < 0 {
+		return false
+	}
+	// Short I/O that breaks a non-hard link posts its CQE as Linux does.
+	if res.ShortIO && req.linkNext != nil && !req.linkHard {
+		return false
+	}
+	return true
+}
+
+// dispatchChain validates, prepares, wires, and issues a chain of one or more
+// linked SQEs with zero engine locks held.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sqes []linux.IOUringSqe, baseSeq uint64, needDrain bool, drainTarget uint64) (wroteToCQ bool, failed bool) {
+	k := len(sqes)
+	reqs := make([]*Request, k)
+
+	for i := range k {
+		sqe := sqes[i]
+		req, prepErr := r.prepareChainMember(ctx, t, sqe, baseSeq+uint64(i), i, reqs)
+		if prepErr != nil {
+			wrote := r.failChainPrep(ctx, sqes, reqs, i, prepErr, baseSeq)
+			return wrote, true
+		}
+		reqs[i] = req
+	}
+
+	// Wire linkNext and linkTimeout edges. A LINK_TIMEOUT attaches to its
+	// immediate predecessor as linkTimeout rather than sitting on linkNext so
+	// a chain of A, LINK_TIMEOUT, and B passes A's result directly to B.
+	var head *Request
+	var lastRegular *Request
+	for i := range k {
+		req := reqs[i]
+		if req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT {
+			lastRegular.linkTimeout = req
+			req.linkMaster = lastRegular
+			if i+1 < k {
+				lastRegular.linkHard = req.SQE.Flags&linux.IOSQE_IO_HARDLINK != 0
+			}
+			continue
+		}
+		if head == nil {
+			head = req
+		} else {
+			lastRegular.linkNext = req
+			if lastRegular.linkTimeout == nil {
+				lastRegular.linkHard = lastRegular.SQE.Flags&linux.IOSQE_IO_HARDLINK != 0
+			}
+		}
+		lastRegular = req
+	}
+
+	if head == nil {
+		return false, false
+	}
+
+	// Propagate IOSQE_IO_DRAIN from any chain member to the chain head.
+	for _, req := range reqs {
+		if req.SQE.Flags&linux.IOSQE_IO_DRAIN != 0 {
+			head.drainWait = true
+			break
+		}
+	}
+
+	// Capture identity for deferred chain members (every member after head,
+	// plus head if deferred behind a drain) while t is active.
+	for _, req := range reqs {
+		if req == head && !needDrain {
+			continue
+		}
+		req.state.Store(reqDeferred)
+		if err := r.captureDeferredIdentity(ctx, t, req); err != nil {
+			req.issueErr = err
+		}
+	}
+
+	if needDrain {
+		head.drainTargetSeq = drainTarget
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			dropped, readyDrain, firedTimeouts, wrote := r.cancelDeferredChain(ctx, head)
+			for i := range dropped {
+				dropped[i].release(ctx)
+			}
+			r.runFollowUps(ctx, firedTimeouts, readyDrain, nil)
+			return wrote, false
+		}
+		if r.seqLowWater < drainTarget {
+			r.registerInflightLocked(head)
+			r.insertDrainLocked(head)
+			r.mu.Unlock()
+			return false, false
+		}
+		r.mu.Unlock()
+		// All prior work completed before we acquired r.mu; issue head now.
+	}
+
+	// Execute synchronously from the submitter, looping across inline linked
+	// successors without recursion.
+	return r.issueChainFromSubmitter(ctx, t, head), false
+}
+
+// prepareChainMember validates and prepares one SQE in a chain. Descriptor
+// lookup failures (EBADF, ring-fd EINVAL) are recorded as req.issueErr so
+// HARDLINK chains still execute successors and standalone bad-fd batches keep
+// submitting without SUBMIT_ALL.
+func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sqe linux.IOUringSqe, seq uint64, idx int, prev []*Request) (*Request, error) {
+	if sqe.Flags&^supportedSQEFlags != 0 {
+		return nil, linuxerr.EINVAL
+	}
+	desc, ok := lookupOp(sqe.Opcode)
+	if !ok {
+		return nil, linuxerr.EINVAL
+	}
+	if sqe.IoPrio != 0 && desc.Caps&OpCapIOPrio == 0 {
+		return nil, linuxerr.EINVAL
+	}
+	if sqe.Personality() != 0 {
+		return nil, linuxerr.EINVAL
+	}
+	if sqe.Opcode == linux.IORING_OP_LINK_TIMEOUT {
+		if idx == 0 {
+			return nil, linuxerr.EINVAL
+		}
+		prevOp := prev[idx-1].SQE.Opcode
+		if prevOp == linux.IORING_OP_TIMEOUT || prevOp == linux.IORING_OP_LINK_TIMEOUT {
+			return nil, linuxerr.EINVAL
+		}
+	}
+
+	req := &Request{
+		SQE:         sqe,
+		ring:        r,
+		desc:        desc,
+		submitSeq:   seq,
+		skipSuccess: sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0,
+	}
+	req.state.Store(reqPrepared)
+	req.seqAccounted.Store(1)
+
+	if desc.Prep != nil {
+		pc := taskPrepContext{Context: ctx, task: t}
+		if err := desc.Prep(pc, &req.SQE, req); err != nil {
+			if req.args != nil {
+				req.args.Release(ctx)
+				req.args = nil
+			}
+			return nil, err
+		}
+	}
+
+	if desc.Caps&OpCapNeedFile != 0 {
+		if t == nil {
+			req.issueErr = linuxerr.EBADF
+		} else {
+			file := t.GetFile(sqe.Fd)
+			if file == nil {
+				req.issueErr = linuxerr.EBADF
+			} else if _, isRing := FromFile(file); isRing && desc.Caps&OpCapAllowRingFD == 0 {
+				file.DecRef(ctx)
+				req.issueErr = linuxerr.EINVAL
+			} else {
+				req.file = file
+			}
+		}
+	}
+
+	return req, nil
+}
+
+// captureDeferredIdentity snapshots submitter credentials, memory manager,
+// file table, FSContext, and taskCtx for a request that may execute outside
+// Submit (linked successor, drain-queued request, or attached link timeout).
+func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, req *Request) error {
+	if req.idCaptured {
+		return nil
+	}
+	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
+	site, isRegular := classify(ctx, req.file, req.desc, asyncFlag)
+	req.isRegular = isRegular
+	needMM := req.desc.Caps&OpCapNeedDataIO != 0
+	needFS := req.desc.Caps&OpCapNeedPath != 0
+	needFD := site == siteWorker || req.SQE.Opcode == linux.IORING_OP_ASYNC_CANCEL
+
+	id, err := captureIdentity(ctx, t, needMM, needFD, needFS)
+	if err != nil {
+		return err
+	}
+	req.id = id
+	req.idCaptured = true
+	if t != nil {
+		req.ownerTask = t
+		req.ownerTaskCtx = r.registry.acquireTaskCtx(t)
+	}
+	return nil
+}
+
+// failChainPrep handles a validation or Prep error on sqes[failIdx]: the
+// failing SQE posts prepErr and every other SQE in the chain posts ECANCELED.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) failChainPrep(ctx context.Context, sqes []linux.IOUringSqe, reqs []*Request, failIdx int, prepErr error, baseSeq uint64) bool {
+	// Release resources of earlier prepared members.
+	for i := range failIdx {
+		req := reqs[i]
+		if req == nil {
+			continue
+		}
+		if req.args != nil {
+			req.args.Release(ctx)
+			req.args = nil
+		}
+		if req.file != nil {
+			req.file.DecRef(ctx)
+			req.file = nil
+		}
+	}
+
+	var wroteAny bool
+	var totalReleased int
+	var firedTimeouts []*Request
+	var readyDrain []*Request
+
+	r.mu.Lock()
+	for i, sqe := range sqes {
+		var cqe linux.IOUringCqe
+		if i == failIdx {
+			cqe = errorCQE(sqe.UserData, prepErr)
+		} else {
+			cqe = errorCQE(sqe.UserData, linuxerr.ECANCELED)
+		}
+		wrote, rel := r.postCQELocked(cqe)
+		if wrote {
+			wroteAny = true
+		}
+		totalReleased += rel
+		if sqe.Opcode != linux.IORING_OP_TIMEOUT {
+			r.cqEventSeq++
+			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+		}
+		r.completeSeqLocked(baseSeq + uint64(i))
+	}
+	readyDrain = r.popReadyDrainLocked()
+	r.mu.Unlock()
+
+	r.registry.releaseInflight(totalReleased)
+	if len(firedTimeouts) > 0 || len(readyDrain) > 0 {
+		r.runFollowUps(ctx, firedTimeouts, readyDrain, nil)
+	}
+	return wroteAny
+}
+
+// issueChainFromSubmitter runs head and any synchronously completing linked
+// successors on the submitting goroutine without recursion.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) issueChainFromSubmitter(ctx context.Context, t *kernel.Task, head *Request) bool {
+	wroteAny := false
+	cur := head
+	for cur != nil {
+		if !cur.tryEnterIssuingFromPrepared() && !cur.tryEnterIssuingFromDeferred() {
+			break
+		}
+
+		// Descriptor lookup failure (EBADF / ring-fd EINVAL) recorded at prep.
+		if cur.issueErr != nil {
+			next, wrote := r.completeInlineSubmitter(ctx, t, cur, Result{Err: cur.issueErr})
+			if wrote {
+				wroteAny = true
+			}
+			cur = next
+			continue
+		}
+
+		asyncFlag := cur.SQE.Flags&linux.IOSQE_ASYNC != 0
+		site, isRegular := classify(ctx, cur.file, cur.desc, asyncFlag)
+		cur.isRegular = isRegular
+		needMM := cur.desc.Caps&OpCapNeedDataIO != 0
+		needFS := cur.desc.Caps&OpCapNeedPath != 0
+
+		// Fast inline path: run directly on the submitter without registering
+		// on Ring.inflight.
+		if site == siteInline {
+			if needMM && !cur.idCaptured && t != nil {
+				cur.id.mm = t.MemoryManager()
+			}
+			ic := &IssueContext{
+				Ctx:       ctx,
+				Task:      t,
+				Ring:      r,
+				IsRegular: isRegular,
+			}
+			res := cur.desc.Issue(ic, cur)
+			if !cur.idCaptured {
+				cur.id.mm = nil
+			}
+			next, wrote := r.completeInlineSubmitter(ctx, t, cur, res)
+			if wrote {
+				wroteAny = true
+			}
+			cur = next
+			continue
+		}
+
+		// Non-blocking inline probe for pollable files when IOSQE_ASYNC is off.
+		if site == sitePoll && !asyncFlag {
+			if needMM && !cur.idCaptured && t != nil {
+				cur.id.mm = t.MemoryManager()
+			}
+			ic := &IssueContext{
+				Ctx:       ctx,
+				Task:      t,
+				Ring:      r,
+				IsRegular: isRegular,
+			}
+			res := cur.desc.Issue(ic, cur)
+			if !cur.idCaptured {
+				cur.id.mm = nil
+			}
+			if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
+				next, wrote := r.completeInlineSubmitter(ctx, t, cur, res)
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
+				continue
+			}
+		}
+
+		// Async path (sitePoll armed, siteWorker, or siteWait timeout): capture
+		// identity if not already captured and register on Ring.inflight.
+		if !cur.idCaptured {
+			id, err := captureIdentity(ctx, t, needMM, site == siteWorker, needFS)
+			if err != nil {
+				next, wrote := r.completeInlineSubmitter(ctx, t, cur, Result{Err: err})
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
+				continue
+			}
+			cur.id = id
+			cur.idCaptured = true
+			if t != nil {
+				cur.ownerTask = t
+				cur.ownerTaskCtx = r.registry.acquireTaskCtx(t)
+			}
+		}
+
+		if !r.registerInflight(cur) {
+			next, wrote := r.completeInlineSubmitter(ctx, t, cur, Result{Err: linuxerr.ECANCELED})
+			if wrote {
+				wroteAny = true
+			}
+			cur = next
+			continue
+		}
+
+		// Arm any attached LINK_TIMEOUT before cur becomes visible to wakes or
+		// workers so cur.finalize always sees lt in reqWaiting or done.
+		if cur.linkTimeout != nil {
+			r.armLinkTimeout(ctx, cur.linkTimeout)
+		}
+
+		switch site {
+		case siteWait:
+			cur.armTimeout(ctx)
+		case sitePoll:
+			cur.armPoll(ctx)
+		default:
+			cur.dispatchWorker(ctx)
+		}
+		break
+	}
+	return wroteAny
+}
+
+// completeInlineSubmitter finishes a request that completed synchronously on
+// the submitting goroutine without entering Ring.inflight, cancelling its
+// unused linkTimeout and returning the next linked request to run (if any).
+//
+// +checklocksexclude:r.mu
+func (r *Ring) completeInlineSubmitter(ctx context.Context, _ *kernel.Task, req *Request, res Result) (*Request, bool) {
+	// An attached LINK_TIMEOUT never armed because req finished synchronously.
+	lt := req.linkTimeout
+	req.linkTimeout = nil
+
+	cqe := resultToCQE(req.SQE.UserData, res)
+	linkBreak := isLinkBreak(res, cqe)
+	skipCQE := shouldSkipCQE(req, res, cqe)
+
+	var (
+		wroteToCQ     bool
+		released      int
+		firedTimeouts []*Request
+		readyDrain    []*Request
+		nextLink      = req.linkNext
+		cancelChain   bool
+	)
+	req.linkNext = nil
+
+	r.mu.Lock()
+	if skipCQE {
+		released = 1
+	} else {
+		wroteToCQ, released = r.postCQELocked(cqe)
+		if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
+			r.cqEventSeq++
+			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+		}
+	}
+	if req.seqAccounted.Swap(0) == 1 {
+		r.completeSeqLocked(req.submitSeq)
+	}
+	if lt != nil {
+		ltCQE := errorCQE(lt.SQE.UserData, linuxerr.ECANCELED)
+		w, rel := r.postCQELocked(ltCQE)
+		if w {
+			wroteToCQ = true
+		}
+		released += rel
+		r.cqEventSeq++
+		firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+		if lt.seqAccounted.Swap(0) == 1 {
+			r.completeSeqLocked(lt.submitSeq)
+		}
+	}
+	if nextLink != nil {
+		cancelChain = r.closed || (linkBreak && !req.linkHard)
+	}
+	readyDrain = r.popReadyDrainLocked()
+	r.mu.Unlock()
+
+	r.registry.releaseInflight(released)
+
+	// Release req and unused linkTimeout resources.
+	req.releaseOwnedRefs(ctx)
+	req.state.Store(reqDone)
+	if lt != nil {
+		lt.releaseOwnedRefs(ctx)
+		lt.state.Store(reqDone)
+	}
+
+	if nextLink != nil && cancelChain {
+		dropped, extraDrain, extraTimeouts, extraWrote := r.cancelDeferredChain(ctx, nextLink)
+		if extraWrote {
+			wroteToCQ = true
+		}
+		readyDrain = append(readyDrain, extraDrain...)
+		firedTimeouts = append(firedTimeouts, extraTimeouts...)
+		for i := range dropped {
+			dropped[i].release(ctx)
+		}
+		nextLink = nil
+	}
+
+	if len(firedTimeouts) > 0 || len(readyDrain) > 0 {
+		r.runFollowUps(ctx, firedTimeouts, readyDrain, nil)
+	}
+	return nextLink, wroteToCQ
+}
+
+// cancelDeferredChain completes an unactivated chain starting at head (and any
+// attached LINK_TIMEOUTs) with ECANCELED, returning detached external
+// references for the caller to drop after Ring.inflightWG.Done (B2).
+//
+// +checklocksexclude:r.mu
+func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request) (dropped []droppedRefs, readyDrain []*Request, firedTimeouts []*Request, wroteAny bool) {
+	var totalReleased int
+	var tcs []*taskCtx
+
+	r.mu.Lock()
+	for cur := head; cur != nil; {
+		next := cur.linkNext
+		cur.linkNext = nil
+		lt := cur.linkTimeout
+		cur.linkTimeout = nil
+
+		cqe := errorCQE(cur.SQE.UserData, linuxerr.ECANCELED)
+		w, rel := r.postCQELocked(cqe)
+		if w {
+			wroteAny = true
+		}
+		totalReleased += rel
+		if cur.SQE.Opcode != linux.IORING_OP_TIMEOUT {
+			r.cqEventSeq++
+			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+		}
+		if cur.seqAccounted.Swap(0) == 1 {
+			r.completeSeqLocked(cur.submitSeq)
+		}
+		dropped = append(dropped, cur.detachExternalRefs())
+		if cur.ownerTaskCtx != nil {
+			tcs = append(tcs, cur.ownerTaskCtx)
+		}
+		cur.state.Store(reqDone)
+
+		if lt != nil {
+			ltCQE := errorCQE(lt.SQE.UserData, linuxerr.ECANCELED)
+			lw, lrel := r.postCQELocked(ltCQE)
+			if lw {
+				wroteAny = true
+			}
+			totalReleased += lrel
+			r.cqEventSeq++
+			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+			if lt.seqAccounted.Swap(0) == 1 {
+				r.completeSeqLocked(lt.submitSeq)
+			}
+			dropped = append(dropped, lt.detachExternalRefs())
+			if lt.ownerTaskCtx != nil {
+				tcs = append(tcs, lt.ownerTaskCtx)
+			}
+			lt.state.Store(reqDone)
+		}
+		cur = next
+	}
+	readyDrain = r.popReadyDrainLocked()
+	r.mu.Unlock()
+
+	r.registry.releaseInflight(totalReleased)
+	for _, tc := range tcs {
+		tc.release(r.registry)
+	}
+	return dropped, readyDrain, firedTimeouts, wroteAny
+}
+
+// runFollowUps processes count timeouts, drain-woken requests, and active
+// linked successors iteratively so deeply linked chains never overflow the
+// stack.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) runFollowUps(ctx context.Context, firedTimeouts, readyDrain []*Request, activeNext *Request) {
+	var q followUpQueue
+	q.appendFrom(firedTimeouts, readyDrain, activeNext)
+	if q.empty() {
+		return
+	}
+	if ctx == nil && r.k != nil {
+		ctx = r.k.SupervisorContext()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	for !q.empty() {
+		for len(q.firedTimeouts) > 0 {
+			treq := q.firedTimeouts[0]
+			q.firedTimeouts[0] = nil
+			q.firedTimeouts = q.firedTimeouts[1:]
+			treq.finishFromIssuingCollect(ctx, Result{Res: 0}, true, &q)
+		}
+		if len(q.deferred) > 0 {
+			req := q.deferred[0]
+			q.deferred[0] = nil
+			q.deferred = q.deferred[1:]
+			r.issueDeferredFollowUp(ctx, req, &q)
+		}
+	}
+}
+
+// issueDeferredFollowUp transitions one already-inflight deferred request
+// (from drainQueue or linkNext) to reqIssuing and runs or arms it.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *followUpQueue) {
+	if !req.tryEnterIssuingFromDeferred() {
+		return
+	}
+	if req.cancelled.Load() != 0 || req.ownerTaskCtx.isExited() {
+		req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, q)
+		return
+	}
+	if req.issueErr != nil {
+		req.finishFromIssuingCollect(ctx, Result{Err: req.issueErr}, true, q)
+		return
+	}
+
+	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
+	site, isRegular := classify(ctx, req.file, req.desc, asyncFlag)
+	req.isRegular = isRegular
+
+	// Task-bound opcodes must run on their owner task goroutine.
+	if req.desc.NeedsTask && req.ownerTaskCtx != nil {
+		if req.linkTimeout != nil {
+			r.armLinkTimeout(ctx, req.linkTimeout)
+		}
+		if req.tryEnqueueFromIssuing() {
+			req.ownerTaskCtx.enqueue(req, false)
+		}
+		return
+	}
+
+	wctx := newWorkerContext(&req.id)
+
+	if site == siteInline {
+		ic := &IssueContext{
+			Ctx:       wctx,
+			Task:      nil,
+			Ring:      r,
+			IsRegular: isRegular,
+		}
+		res := req.desc.Issue(ic, req)
+		req.finishFromIssuingCollect(ctx, res, true, q)
+		return
+	}
+
+	if site == sitePoll && !asyncFlag {
+		ic := &IssueContext{
+			Ctx:       wctx,
+			Task:      nil,
+			Ring:      r,
+			IsRegular: isRegular,
+		}
+		res := req.desc.Issue(ic, req)
+		if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
+			req.finishFromIssuingCollect(ctx, res, true, q)
+			return
+		}
+	}
+
+	if req.linkTimeout != nil {
+		r.armLinkTimeout(ctx, req.linkTimeout)
+	}
+
+	switch site {
+	case siteWait:
+		req.armTimeout(ctx)
+	case sitePoll:
+		req.armPoll(wctx)
+	default:
+		req.dispatchWorker(ctx)
+	}
+}

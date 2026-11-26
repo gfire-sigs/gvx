@@ -30,6 +30,8 @@ const (
 	sitePoll
 	// siteWorker dispatches to the per-sandbox bounded worker pool.
 	siteWorker
+	// siteWait arms a timer or wait-queue operation without blocking the submitter.
+	siteWait
 )
 
 // isMemoryBackedFS reports whether fsName names an in-memory Sentry filesystem
@@ -96,6 +98,8 @@ func classifyTarget(mode uint16, fsName string, desc OpDesc, asyncFlag bool) exe
 			return siteWorker
 		}
 		return siteInline
+	case ClassWait:
+		return siteWait
 	default:
 		return siteInline
 	}
