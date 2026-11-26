@@ -1134,6 +1134,35 @@ func (req *Request) runOnWorker() {
 		}
 		return
 	}
+	tryRequeue := func() bool {
+		req.workerCtx.Store(nil)
+		if !req.tryRequeueFromRunning() {
+			return false
+		}
+		// If cancel raced with reqRunning -> reqQueued and missed
+		// tryWinCancel while we were in reqRunning, complete cancellation
+		// instead of requeuing.
+		if req.cancelled.Load() != 0 {
+			req.cancel(wctx)
+			return true
+		}
+		requeued = true
+		r.registry.workers.requeueForSave(req)
+		return true
+	}
+	// Close the store-load window between workerPool.openGate launching this
+	// goroutine and workerPool.closeGate + interruptRestartable reading
+	// req.workerCtx before workerCtx.Store(wctx) ran above. Because closeGate
+	// releases wp.mu before interruptRestartable loads workerCtx, and
+	// isGateClosed acquires wp.mu after workerCtx.Store(wctx), at least one
+	// side observes the other.
+	if r != nil && r.registry != nil && req.desc.Caps&OpCapCheckpointRestartable != 0 &&
+		(r.registry.workers.isGateClosed() || wctx.quiesceRequeue.Load() != 0) &&
+		req.cancelled.Load() == 0 {
+		if tryRequeue() {
+			return
+		}
+	}
 	ic := &IssueContext{
 		Ctx:       wctx,
 		Task:      nil,
@@ -1154,10 +1183,7 @@ func (req *Request) runOnWorker() {
 		linuxerr.Equals(linuxerr.ERESTARTNOINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOHAND, res.Err)
 	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
-		req.workerCtx.Store(nil)
-		if req.tryRequeueFromRunning() {
-			requeued = true
-			r.registry.workers.requeueForSave(req)
+		if tryRequeue() {
 			return
 		}
 	}

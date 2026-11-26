@@ -95,12 +95,20 @@ func runIOUringCheckpointRestoreScenario(
 		DisableHostLockdown: true,
 	})
 	skipWhenFixedAddressRefused(t, "create "+mode+" sandbox", err)
-	defer func() { _ = sb.Close() }()
 
 	runErr1 := make(chan error, 1)
+	run1Done := false
 	go func() {
 		_, rErr := sb.Run(ctx)
 		runErr1 <- rErr
+	}()
+	defer func() {
+		cancel()
+		_ = stdinW1.Close()
+		if !run1Done {
+			<-runErr1
+		}
+		_ = sb.Close()
 	}()
 
 	stdout1.waitForSubstring(t, readyMarker+"\n", 30*time.Second)
@@ -120,7 +128,9 @@ func runIOUringCheckpointRestoreScenario(
 	if v, iou := readBundleManifestVersion(t, ckptDir); v != 4 || !iou {
 		t.Fatalf("%s manifest = (v=%d io_uring=%v), want (4, true)", mode, v, iou)
 	}
-	if rErr := <-runErr1; rErr != nil {
+	rErr := <-runErr1
+	run1Done = true
+	if rErr != nil {
 		t.Fatalf("%s pre-checkpoint Run: %v (stdout=%q stderr=%q)", mode, rErr, stdout1.String(), stderr1.String())
 	}
 	if err := sb.Close(); err != nil {
@@ -146,16 +156,24 @@ func runIOUringCheckpointRestoreScenario(
 	if err != nil {
 		t.Fatalf("%s Restore: %v", mode, err)
 	}
-	defer func() { _ = rsb.Close() }()
 
 	type runRes struct {
 		code int
 		err  error
 	}
 	runRes2 := make(chan runRes, 1)
+	run2Done := false
 	go func() {
 		code, rErr := rsb.Run(ctx)
 		runRes2 <- runRes{code, rErr}
+	}()
+	defer func() {
+		cancel()
+		_ = stdinW2.Close()
+		if !run2Done {
+			<-runRes2
+		}
+		_ = rsb.Close()
 	}()
 
 	go func() {
@@ -164,6 +182,7 @@ func runIOUringCheckpointRestoreScenario(
 	}()
 
 	res := <-runRes2
+	run2Done = true
 	if res.err != nil || res.code != 0 {
 		t.Fatalf("%s restored Run = (code=%d, err=%v)\nstdout:\n%s\nstderr:\n%s",
 			mode, res.code, res.err, stdout2.String(), stderr2.String())
@@ -282,19 +301,29 @@ func TestE2EIOUringCheckpointFreshProcessSQPoll(t *testing.T) {
 				DisableHostLockdown: true,
 			})
 			skipWhenFixedAddressRefused(t, "create sqpoll-fresh sandbox", err)
-			defer func() { _ = sb.Close() }()
 
 			runErr := make(chan error, 1)
+			runDone := false
 			go func() {
 				_, rErr := sb.Run(ctx)
 				runErr <- rErr
+			}()
+			defer func() {
+				cancel()
+				_ = stdinW.Close()
+				if !runDone {
+					<-runErr
+				}
+				_ = sb.Close()
 			}()
 			stdout.waitForSubstring(t, "READY:sqpoll-fresh\n", 30*time.Second)
 
 			if err := sb.Checkpoint(ctx, gvx.CheckpointOptions{LeaveRunning: false}); err != nil {
 				t.Fatalf("Checkpoint(sqpoll-fresh): %v", err)
 			}
-			if rErr := <-runErr; rErr != nil {
+			rErr := <-runErr
+			runDone = true
+			if rErr != nil {
 				t.Fatalf("pre-checkpoint Run: %v (stderr=%q)", rErr, stderr.String())
 			}
 			if err := sb.Close(); err != nil {

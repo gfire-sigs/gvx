@@ -1114,3 +1114,67 @@ func TestQuiesceStressConcurrentTimersPollsFutexesWorkers(t *testing.T) {
 		tc.mu.Unlock()
 	}
 }
+
+// TestQuiesceRapidResumeAndReQuiesceRestartableWorker verifies that closing
+// the worker gate immediately after ResumeAfterSave never misses a newly
+// launched restartable worker whose runOnWorker has not yet stored workerCtx.
+func TestQuiesceRapidResumeAndReQuiesceRestartableWorker(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-rapid-worker-quiesce")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New ring: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+	reg := r.registry
+
+	unblock := make(chan struct{})
+	req := &Request{
+		SQE:         linux.IOUringSqe{Opcode: linux.IORING_OP_OPENAT, UserData: 0xbeef},
+		ring:        r,
+		skipSuccess: true,
+		desc: OpDesc{
+			Name:  "OPENAT_RAPID",
+			Class: ClassWorker,
+			Caps:  OpCapCheckpointRestartable,
+			Issue: func(ic *IssueContext, _ *Request) Result {
+				if err := ic.Ctx.Block(unblock); err != nil {
+					return Result{Err: err}
+				}
+				return Result{Res: 0}
+			},
+		},
+	}
+	req.state.Store(reqIssuing)
+	if err := reg.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight: %v", err)
+	}
+	if !r.registerInflight(req) {
+		t.Fatalf("registerInflight failed")
+	}
+	req.dispatchWorker(ctx)
+
+	for iter := range 32 {
+		if err := PreQuiesceForSave(context.Background(), k, 500*time.Millisecond); err != nil {
+			t.Fatalf("iter %d PreQuiesceForSave: %v", iter, err)
+		}
+		if err := QuiesceForSave(context.Background(), k, 500*time.Millisecond); err != nil {
+			t.Fatalf("iter %d QuiesceForSave: %v", iter, err)
+		}
+		if live := reg.liveEngineGoroutines(); live != 0 {
+			t.Fatalf("iter %d: liveEngineGoroutines = %d, want 0", iter, live)
+		}
+		// Resume and immediately re-quiesce on the next iteration with zero delay.
+		ResumeAfterSave(k)
+	}
+
+	close(unblock)
+	deadline := time.Now().Add(2 * time.Second)
+	for req.state.Load() != reqDone {
+		if time.Now().After(deadline) {
+			t.Fatalf("worker request did not complete after unblock (state=%d)", req.state.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
