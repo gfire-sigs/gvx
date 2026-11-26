@@ -339,8 +339,6 @@ func (m *ringMem) StateFields() []string {
 		"cqesOffset",
 		"sqArrayOffset",
 		"hasSQArray",
-		"sqOff",
-		"cqOff",
 	}
 }
 
@@ -354,8 +352,6 @@ func (m *ringMem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveUint64(2, &m.cqesOffset)
 	stateSinkObject.SaveUint64(3, &m.sqArrayOffset)
 	stateSinkObject.SaveBool(4, &m.hasSQArray)
-	stateSinkObject.Save(5, &m.sqOff)
-	stateSinkObject.Save(6, &m.cqOff)
 }
 
 func (m *ringMem) afterLoad(context.Context) {}
@@ -367,8 +363,6 @@ func (m *ringMem) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.LoadUint64(2, &m.cqesOffset)
 	stateSourceObject.LoadUint64(3, &m.sqArrayOffset)
 	stateSourceObject.LoadBool(4, &m.hasSQArray)
-	stateSourceObject.Load(5, &m.sqOff)
-	stateSourceObject.Load(6, &m.cqOff)
 }
 
 func (l *legacyPbuf) StateTypeName() string {
@@ -1462,6 +1456,34 @@ func (tc *taskCtx) StateAfterLoad(ctx context.Context) {
 	tc.afterLoad(ctx)
 }
 
+func (s *savedTimespec) StateTypeName() string {
+	return "pkg/sentry/iouring.savedTimespec"
+}
+
+func (s *savedTimespec) StateFields() []string {
+	return []string{
+		"Sec",
+		"Nsec",
+	}
+}
+
+func (s *savedTimespec) beforeSave() {}
+
+// +checklocksignore
+func (s *savedTimespec) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveInt64(0, &s.Sec)
+	stateSinkObject.SaveInt64(1, &s.Nsec)
+}
+
+func (s *savedTimespec) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *savedTimespec) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt64(0, &s.Sec)
+	stateSourceObject.LoadInt64(1, &s.Nsec)
+}
+
 func (t *timeoutArgs) StateTypeName() string {
 	return "pkg/sentry/iouring.timeoutArgs"
 }
@@ -1479,18 +1501,28 @@ func (t *timeoutArgs) beforeSave() {}
 // +checklocksignore
 func (t *timeoutArgs) StateSave(stateSinkObject state.Sink) {
 	t.beforeSave()
-	stateSinkObject.Save(0, &t.TS)
+	TSValue := t.saveTS()
+	_ = (savedTimespec)(TSValue)
 	stateSinkObject.SaveUint32(1, &t.Flags)
 	stateSinkObject.SaveUint64(2, &t.Count)
+	stateSinkObject.SaveValue(0, TSValue)
 }
 
 func (t *timeoutArgs) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (t *timeoutArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &t.TS)
 	stateSourceObject.LoadUint32(1, &t.Flags)
 	stateSourceObject.LoadUint64(2, &t.Count)
+	stateSourceObject.LoadValueTo(0, (*savedTimespec)(nil), t)
+}
+
+// +checklocksignore
+func (t *timeoutArgs) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 0:
+		t.loadTS(ctx, stateValue.(savedTimespec))
+	}
 }
 
 func (t *timeoutRemoveArgs) StateTypeName() string {
@@ -1510,9 +1542,11 @@ func (t *timeoutRemoveArgs) beforeSave() {}
 // +checklocksignore
 func (t *timeoutRemoveArgs) StateSave(stateSinkObject state.Sink) {
 	t.beforeSave()
+	TSValue := t.saveTS()
+	_ = (savedTimespec)(TSValue)
 	stateSinkObject.SaveUint64(0, &t.TargetUserData)
 	stateSinkObject.SaveUint32(1, &t.Flags)
-	stateSinkObject.Save(2, &t.TS)
+	stateSinkObject.SaveValue(2, TSValue)
 }
 
 func (t *timeoutRemoveArgs) afterLoad(context.Context) {}
@@ -1521,7 +1555,15 @@ func (t *timeoutRemoveArgs) afterLoad(context.Context) {}
 func (t *timeoutRemoveArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadUint64(0, &t.TargetUserData)
 	stateSourceObject.LoadUint32(1, &t.Flags)
-	stateSourceObject.Load(2, &t.TS)
+	stateSourceObject.LoadValueTo(2, (*savedTimespec)(nil), t)
+}
+
+// +checklocksignore
+func (t *timeoutRemoveArgs) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 2:
+		t.loadTS(ctx, stateValue.(savedTimespec))
+	}
 }
 
 func (t *timeoutState) StateTypeName() string {
@@ -1693,6 +1735,7 @@ func init() {
 	state.RegisterNoHooks((*rsrcNode)(nil))
 	state.RegisterStruct((*sqPoll)(nil))
 	state.RegisterStruct((*taskCtx)(nil))
+	state.RegisterNoHooks((*savedTimespec)(nil))
 	state.RegisterNoHooks((*timeoutArgs)(nil))
 	state.RegisterNoHooks((*timeoutRemoveArgs)(nil))
 	state.RegisterNoHooks((*timeoutState)(nil))

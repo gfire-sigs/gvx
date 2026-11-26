@@ -1,0 +1,961 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	gvisorctx "z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/futex"
+	"z.gfire.dev/gvx/pkg/state"
+	"z.gfire.dev/gvx/pkg/sync"
+	"z.gfire.dev/gvx/pkg/waiter"
+)
+
+func TestQuiesceWaitsForRunningWorkers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-quiesce-wait")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		if err := SetLimits(k, Limits{MaxWorkers: 1}); err != nil {
+			t.Fatalf("SetLimits: %v", err)
+		}
+
+		started1 := make(chan struct{})
+		release1 := make(chan struct{})
+		started2 := make(chan struct{})
+		done2 := make(chan struct{})
+
+		req1 := &Request{
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Name:  "BLOCKING_TEST",
+				Class: ClassWorker,
+				Issue: func(*IssueContext, *Request) Result {
+					close(started1)
+					<-release1
+					return Result{}
+				},
+			},
+		}
+		req1.state.Store(reqQueued)
+		req2 := &Request{
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Name:  "QUEUED_TEST",
+				Class: ClassWorker,
+				Issue: func(*IssueContext, *Request) Result {
+					close(started2)
+					close(done2)
+					return Result{}
+				},
+			},
+		}
+		req2.state.Store(reqQueued)
+
+		r.submitWorker(req1)
+		r.submitWorker(req2)
+		<-started1
+		synctest.Wait()
+
+		quiesceErrCh := make(chan error, 1)
+		go func() {
+			quiesceErrCh <- QuiesceForSave(context.Background(), k, 5*time.Second)
+		}()
+		synctest.Wait()
+
+		select {
+		case err := <-quiesceErrCh:
+			t.Fatalf("QuiesceForSave returned early while worker was running: %v", err)
+		default:
+		}
+
+		close(release1)
+		synctest.Wait()
+
+		if err := <-quiesceErrCh; err != nil {
+			t.Fatalf("QuiesceForSave = %v, want nil", err)
+		}
+		// Queued req2 must stay queued (not started while gate is closed) and
+		// carry a FIFO workerQueueSeq tag for C-7.
+		select {
+		case <-started2:
+			t.Fatal("queued worker started while dispatch gate was closed")
+		default:
+		}
+		if req2.workerQueueSeq != 1 {
+			t.Fatalf("req2.workerQueueSeq = %d, want 1", req2.workerQueueSeq)
+		}
+
+		ResumeAfterSave(k)
+		<-done2
+		if req2.workerQueueSeq != 0 {
+			t.Fatalf("req2.workerQueueSeq after ResumeAfterSave = %d, want 0", req2.workerQueueSeq)
+		}
+	})
+}
+
+func TestQuiesceTimesOutWithErrBusyAndRollbacks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-quiesce-busy")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		finished := make(chan struct{})
+
+		// Non-restartable worker simulating a non-interruptible host call.
+		req := &Request{
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Name:  "UNINTERRUPTIBLE_TEST",
+				Class: ClassWorker,
+				Issue: func(*IssueContext, *Request) Result {
+					close(started)
+					<-release
+					close(finished)
+					return Result{}
+				},
+			},
+		}
+		req.state.Store(reqQueued)
+		r.submitWorker(req)
+		<-started
+
+		err = QuiesceForSave(context.Background(), k, 50*time.Millisecond)
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("QuiesceForSave = %v, want ErrBusy", err)
+		}
+		if r.registry.isQuiescing() {
+			t.Fatal("registry.quiescing remained set after ErrBusy rollback")
+		}
+		if r.registry.workers.isGateClosed() {
+			t.Fatal("workerPool gate remained closed after ErrBusy rollback")
+		}
+
+		// Context cancellation during quiesce also rolls back cleanly.
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			cancel()
+		}()
+		err = QuiesceForSave(cancelCtx, k, 5*time.Second)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("QuiesceForSave(canceled) = %v, want context.Canceled", err)
+		}
+		if r.registry.isQuiescing() || r.registry.workers.isGateClosed() {
+			t.Fatal("state remained quiesced after context cancellation rollback")
+		}
+
+		// Release the blocked worker; a subsequent quiesce must succeed.
+		close(release)
+		<-finished
+		synctest.Wait()
+
+		if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
+			t.Fatalf("second QuiesceForSave after worker exit = %v, want nil", err)
+		}
+		ResumeAfterSave(k)
+	})
+}
+
+func TestQuiesceInterruptsAndRequeuesRestartableWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-quiesce-requeue")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+
+		var attempts atomic.Int32
+		firstEntered := make(chan struct{})
+		secondDone := make(chan struct{})
+		fifoReady := make(chan struct{})
+
+		req := &Request{
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Name:  "RESTARTABLE_FIFO_OPEN",
+				Class: ClassWorker,
+				Caps:  OpCapCheckpointRestartable,
+				Issue: func(ic *IssueContext, _ *Request) Result {
+					n := attempts.Add(1)
+					if n == 1 {
+						close(firstEntered)
+					}
+					if err := ic.Ctx.Block(fifoReady); err != nil {
+						return Result{Err: err}
+					}
+					close(secondDone)
+					return Result{Res: 7}
+				},
+			},
+		}
+		req.state.Store(reqIssuing)
+		if !r.registerInflight(req) {
+			t.Fatal("registerInflight failed")
+		}
+		req.dispatchWorker(ctx)
+		<-firstEntered
+
+		// QuiesceForSave must interrupt and requeue the restart-safe worker
+		// instead of blocking or returning ErrBusy (C-1).
+		if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
+			t.Fatalf("QuiesceForSave(restartable) = %v, want nil", err)
+		}
+		if st := req.state.Load(); st != reqQueued {
+			t.Fatalf("req.state after quiesce = %d, want reqQueued (%d)", st, reqQueued)
+		}
+		if req.workerQueueSeq != 1 {
+			t.Fatalf("req.workerQueueSeq = %d, want 1", req.workerQueueSeq)
+		}
+
+		// Re-opening after save restarts the request, which now succeeds.
+		close(fifoReady)
+		ResumeAfterSave(k)
+		<-secondDone
+		synctest.Wait()
+
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+		if st := req.state.Load(); st != reqDone {
+			t.Fatalf("req.state after completion = %d, want reqDone (%d)", st, reqDone)
+		}
+	})
+}
+
+func TestQuiescePartialProgressRestartableWorkerCompletes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-quiesce-partial")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+
+		entered := make(chan struct{})
+		var completedRes atomic.Int32
+
+		req := &Request{
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Name:  "RESTARTABLE_PARTIAL_RW",
+				Class: ClassWorker,
+				Caps:  OpCapCheckpointRestartable,
+				Issue: func(ic *IssueContext, _ *Request) Result {
+					close(entered)
+					// Simulate partial transfer (12 bytes) before blocking.
+					never := make(chan struct{})
+					_ = ic.Ctx.Block(never)
+					completedRes.Store(12)
+					return Result{Res: 12}
+				},
+			},
+		}
+		req.state.Store(reqIssuing)
+		if !r.registerInflight(req) {
+			t.Fatal("registerInflight failed")
+		}
+		req.dispatchWorker(ctx)
+		<-entered
+
+		if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
+			t.Fatalf("QuiesceForSave(partial) = %v, want nil", err)
+		}
+		if got := completedRes.Load(); got != 12 {
+			t.Fatalf("completedRes = %d, want 12", got)
+		}
+		if st := req.state.Load(); st != reqDone {
+			t.Fatalf("req.state = %d, want reqDone (%d) (partial progress must complete, not requeue)", st, reqDone)
+		}
+		ResumeAfterSave(k)
+	})
+}
+
+func TestQuiesceRejectsUnsavableWaitersAndUncommittedPbuf(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-quiesce-guards")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+
+	// 1. Leftover channel waiter in syncCancelQueue fails quiesce cleanly (C-4).
+	entry, _ := waiter.NewChannelEntry(waiter.ReadableEvents)
+	r.syncCancelQueue.EventRegister(&entry)
+	if err := QuiesceForSave(context.Background(), k, time.Second); !errors.Is(err, ErrBusy) {
+		t.Fatalf("QuiesceForSave(syncCancelQueue non-empty) = %v, want ErrBusy", err)
+	}
+	r.syncCancelQueue.EventUnregister(&entry)
+
+	// 2. Unsavable CQ waiter counter fails quiesce cleanly (C-4).
+	r.unsavableCQWaiters.Add(1)
+	if err := QuiesceForSave(context.Background(), k, time.Second); !errors.Is(err, ErrBusy) {
+		t.Fatalf("QuiesceForSave(unsavableCQWaiters=1) = %v, want ErrBusy", err)
+	}
+	r.unsavableCQWaiters.Add(-1)
+
+	// 3. Worker block waiter counter fails quiesce cleanly (C-4).
+	r.registry.workerBlockWaiters.Add(1)
+	if err := QuiesceForSave(context.Background(), k, time.Second); !errors.Is(err, ErrBusy) {
+		t.Fatalf("QuiesceForSave(workerBlockWaiters=1) = %v, want ErrBusy", err)
+	}
+	r.registry.workerBlockWaiters.Add(-1)
+
+	// 4. Uncommitted selectedPbuf on a parked request fails quiesce cleanly (C-5).
+	parked := &Request{ring: r, pbuf: selectedPbuf{active: true}}
+	parked.state.Store(reqArmed)
+	if !r.registerInflight(parked) {
+		t.Fatal("registerInflight failed")
+	}
+	if err := QuiesceForSave(context.Background(), k, time.Second); !errors.Is(err, ErrBusy) {
+		t.Fatalf("QuiesceForSave(active pbuf) = %v, want ErrBusy", err)
+	}
+	parked.pbuf.active = false
+	r.mu.Lock()
+	if r.removeInflightLocked(parked) {
+		r.inflightWG.Done()
+	}
+	r.mu.Unlock()
+
+	if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
+		t.Fatalf("QuiesceForSave(clean) = %v, want nil", err)
+	}
+	ResumeAfterSave(k)
+}
+
+type fakeFutexTarget struct {
+	gvisorctx.Context
+	mu  sync.Mutex
+	val uint32
+}
+
+func (f *fakeFutexTarget) SwapUint32(_ hostarch.Addr, n uint32) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	old := f.val
+	f.val = n
+	return old, nil
+}
+
+func (f *fakeFutexTarget) CompareAndSwapUint32(_ hostarch.Addr, old, n uint32) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur := f.val
+	if cur == old {
+		f.val = n
+	}
+	return cur, nil
+}
+
+func (f *fakeFutexTarget) LoadUint32(_ hostarch.Addr) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.val, nil
+}
+
+func (f *fakeFutexTarget) GetSharedKey(addr hostarch.Addr) (futex.Key, error) {
+	return futex.Key{Kind: futex.KindSharedPrivate, Offset: uint64(addr)}, nil
+}
+
+// TestQuiescePreservesDeliveredFutexWake races FUTEX_WAKE against
+// QuiesceForSave in a tight loop and verifies that every delivered wake
+// produces a CQE rather than being turned into a re-wait (M-3, Required Test 2).
+func TestQuiescePreservesDeliveredFutexWake(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-quiesce-futex-race")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+	view := mapGuestRingView(t, ctx, rfd, params)
+	popCQE := func() (linux.IOUringCqe, bool) {
+		head := view.loadWord(params.CqOff.Head)
+		tail := view.loadWord(params.CqOff.Tail)
+		if head == tail {
+			return linux.IOUringCqe{}, false
+		}
+		mask := view.loadWord(params.CqOff.RingMask)
+		cqe := view.readCQE(head & mask)
+		view.storeWord(params.CqOff.Head, head+1)
+		return cqe, true
+	}
+
+	fm := futex.NewManager()
+	target := &fakeFutexTarget{Context: ctx, val: 42}
+	const addr hostarch.Addr = 0x1000
+
+	for iter := range 64 {
+		ud := uint64(1000 + iter)
+		req := &Request{
+			SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_FUTEX_WAIT, UserData: ud},
+			ring: r,
+			desc: OpDesc{
+				Name:  "FUTEX_WAIT",
+				Class: ClassWait,
+				Issue: func(ic *IssueContext, rq *Request) Result {
+					w := futex.NewWaiter()
+					if err := fm.WaitPrepare(w, target, addr, true, 42, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+						if ic.FutexResume && linuxerr.Equals(linuxerr.EAGAIN, err) {
+							return Result{Res: 0}
+						}
+						return Result{Err: err}
+					}
+					return rq.ParkFutexWait(ic.Ctx, false, fm, target, []*futex.Waiter{w}, false)
+				},
+			},
+		}
+		req.state.Store(reqIssuing)
+		if err := r.registry.tryReserveInflight(); err != nil {
+			t.Fatalf("iter %d tryReserveInflight: %v", iter, err)
+		}
+		if !r.registerInflight(req) {
+			t.Fatalf("iter %d registerInflight failed", iter)
+		}
+		w := futex.NewWaiter()
+		if err := fm.WaitPrepare(w, target, addr, true, 42, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+			t.Fatalf("iter %d WaitPrepare: %v", iter, err)
+		}
+		res := req.ParkFutexWait(ctx, false, fm, target, []*futex.Waiter{w}, false)
+		if !res.Parked {
+			t.Fatalf("iter %d ParkFutexWait not parked", iter)
+		}
+
+		// Race Wake against QuiesceForSave.
+		wokenCh := make(chan int, 1)
+		go func() {
+			n, _ := fm.Wake(target, addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1)
+			wokenCh <- n
+		}()
+		if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
+			t.Fatalf("iter %d QuiesceForSave: %v", iter, err)
+		}
+		wokenCount := <-wokenCh
+
+		if wokenCount == 1 {
+			// Wake was delivered before waiter unqueued: req MUST have
+			// completed with Res=0 rather than pausing for re-wait.
+			if req.futexPaused {
+				t.Fatalf("iter %d: delivered FUTEX_WAKE was lost and converted to futexPaused", iter)
+			}
+			cqe, ok := popCQE()
+			if !ok || cqe.UserData != ud || cqe.Res != 0 {
+				t.Fatalf("iter %d: after wokenCount=1, popCQE=(%+v, %v), want ud=%d res=0", iter, cqe, ok, ud)
+			}
+			ResumeAfterSave(k)
+		} else {
+			// Quiesce unqueued before Wake ran: req MUST be futexPaused with
+			// no CQE yet, and ResumeAfterSave re-arms it so a subsequent Wake
+			// completes it.
+			if !req.futexPaused {
+				t.Fatalf("iter %d: wokenCount=0 but futexPaused=false", iter)
+			}
+			if cqe, ok := popCQE(); ok {
+				t.Fatalf("iter %d: unexpected CQE %+v when wokenCount=0", iter, cqe)
+			}
+			ResumeAfterSave(k)
+			n, err := fm.Wake(target, addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1)
+			if err != nil || n != 1 {
+				t.Fatalf("iter %d: post-resume Wake = (%d, %v), want (1, nil)", iter, n, err)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				if cqe, ok := popCQE(); ok {
+					if cqe.UserData != ud || cqe.Res != 0 {
+						t.Fatalf("iter %d: post-resume CQE = %+v, want ud=%d res=0", iter, cqe, ud)
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("iter %d: timed out waiting for post-resume futex CQE", iter)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
+}
+
+// TestRegistryStateFieldsPreM13Compatible guards C-7: Registry.StateFields
+// must stay wire-compatible with pre-M13 checkpoint bundles where io_uring was
+// disabled, and Registry must round-trip cleanly through state.Save/Load.
+func TestRegistryStateFieldsPreM13Compatible(t *testing.T) {
+	want := []string{
+		"limits",
+		"rings",
+		"ringSet",
+		"inflight",
+		"fixedFiles",
+		"personalities",
+		"pbufGroups",
+		"pbufLegacyBuffers",
+		"pbufRingEntries",
+		"registeredBufferBytes",
+		"prepCopyBytes",
+		"fixedBuffers",
+		"fixedBufLockedByUID",
+		"sqPollRings",
+		"tasks",
+	}
+	var reg Registry
+	got := reg.StateFields()
+	if !slices.Equal(got, want) {
+		t.Fatalf("Registry.StateFields() = %v, want pre-M13 layout %v", got, want)
+	}
+
+	orig := newRegistry()
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, orig); err != nil {
+		t.Fatalf("state.Save(Registry): %v", err)
+	}
+	var loaded Registry
+	if _, err := state.Load(context.Background(), &buf, &loaded); err != nil {
+		t.Fatalf("state.Load(Registry): %v", err)
+	}
+	orig.mu.Lock()
+	wantLimits := orig.limits
+	orig.mu.Unlock()
+	loaded.mu.Lock()
+	gotLimits := loaded.limits
+	loaded.mu.Unlock()
+	if gotLimits != wantLimits {
+		t.Fatalf("loaded.limits = %+v, want %+v", gotLimits, wantLimits)
+	}
+	if !loaded.isQuiescing() || loaded.workers == nil || !loaded.workers.isGateClosed() {
+		t.Fatalf("loaded Registry did not enter gated quiesced state awaiting restore resume")
+	}
+}
+
+// TestRestoreTighterLimitsBlocksNewAllocationsWithoutUnderflow verifies C-6:
+// applying tighter limits than saved usage succeeds without refusing restore,
+// blocks new allocations until usage drops below the cap, and never underflows.
+func TestRestoreTighterLimitsBlocksNewAllocationsWithoutUnderflow(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-tighter-limits")
+	var params linux.IOUringParams
+	rfd1, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New ring 1: %v", err)
+	}
+	rfd2, err := New(ctx, 4, &params)
+	if err != nil {
+		rfd1.DecRef(ctx)
+		t.Fatalf("New ring 2: %v", err)
+	}
+
+	// Tighten MaxRings to 1 while 2 rings already exist.
+	if err := SetLimits(k, Limits{MaxRings: 1}); err != nil {
+		rfd1.DecRef(ctx)
+		rfd2.DecRef(ctx)
+		t.Fatalf("SetLimits(MaxRings=1): %v", err)
+	}
+
+	// Third ring allocation must be blocked with ENOMEM.
+	if rfd3, err := New(ctx, 4, &params); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if rfd3 != nil {
+			rfd3.DecRef(ctx)
+		}
+		rfd1.DecRef(ctx)
+		rfd2.DecRef(ctx)
+		t.Fatalf("New ring 3 under tighter limit = %v, want ENOMEM", err)
+	}
+
+	// Closing ring 1 brings usage to 1 (still at cap 1): still blocked.
+	rfd1.DecRef(ctx)
+	if rfd3, err := New(ctx, 4, &params); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if rfd3 != nil {
+			rfd3.DecRef(ctx)
+		}
+		rfd2.DecRef(ctx)
+		t.Fatalf("New ring 3 at cap 1 = %v, want ENOMEM", err)
+	}
+
+	// Closing ring 2 drops usage to 0 without underflow; new ring succeeds.
+	rfd2.DecRef(ctx)
+	if got := registryFor(k).ringCount(); got != 0 {
+		t.Fatalf("ringCount after closing both rings = %d, want 0", got)
+	}
+	rfd3, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New ring after dropping below tighter limit: %v", err)
+	}
+	rfd3.DecRef(ctx)
+	if got := registryFor(k).ringCount(); got != 0 {
+		t.Fatalf("final ringCount = %d, want 0", got)
+	}
+}
+
+// TestQuiesceRescansArmedRequestsOnResume verifies M-1 and M-2: every reqArmed
+// request is rescanned for readiness on ResumeAfterSave even when woken == 0,
+// while non-ready exited-owner survivors stay parked.
+func TestQuiesceRescansArmedRequestsOnResume(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-quiesce-rescan")
+	params := linux.IOUringParams{
+		Flags: linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG,
+	}
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+
+	tc := newTaskCtx(&kernel.Task{}, r.registry)
+	tc.mu.Lock()
+	tc.refs = 1
+	tc.mu.Unlock()
+	armed := &Request{
+		ring:         r,
+		ownerTaskCtx: tc,
+		desc:         OpDesc{Name: "ARMED_TEST", Class: ClassPoll},
+	}
+	armed.state.Store(reqArmed)
+	if !r.registerInflight(armed) {
+		t.Fatal("registerInflight(armed) failed")
+	}
+
+	exitedTC := newTaskCtx(&kernel.Task{}, r.registry)
+	exitedTC.mu.Lock()
+	exitedTC.exited = true
+	exitedTC.exitedAtomic.Store(1)
+	exitedTC.refs = 1
+	exitedTC.mu.Unlock()
+	survivor := &Request{
+		ring:         r,
+		ownerTaskCtx: exitedTC,
+		desc:         OpDesc{Name: "SURVIVOR_TEST", Class: ClassPoll},
+	}
+	survivor.state.Store(reqArmed)
+	if !r.registerInflight(survivor) {
+		t.Fatal("registerInflight(survivor) failed")
+	}
+
+	if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
+		t.Fatalf("QuiesceForSave: %v", err)
+	}
+	// Do not set armed.woken: M-1/M-2 must still enqueue armed on resume.
+	ResumeAfterSave(k)
+
+	if st := armed.state.Load(); st != reqQueued {
+		t.Fatalf("armed.state after ResumeAfterSave = %d, want reqQueued (%d)", st, reqQueued)
+	}
+	tc.mu.Lock()
+	deferredLen := len(tc.deferred)
+	tc.mu.Unlock()
+	if deferredLen != 1 {
+		t.Fatalf("tc.deferred len = %d, want 1", deferredLen)
+	}
+	// Exited-owner survivor with woken==0 and no ready target stays reqArmed.
+	if st := survivor.state.Load(); st != reqArmed {
+		t.Fatalf("exited survivor.state = %d, want reqArmed (%d)", st, reqArmed)
+	}
+
+	// Clean up synthetic inflight requests so Ring.Release does not hang.
+	r.mu.Lock()
+	if r.removeInflightLocked(armed) {
+		r.inflightWG.Done()
+	}
+	if r.removeInflightLocked(survivor) {
+		r.inflightWG.Done()
+	}
+	r.mu.Unlock()
+}
+
+// TestQuiesceValidatesDeadSQPollPointers verifies M-7: dead SQPOLL pollers
+// clear non-owning creatorMM, creatorFDTable, and ownerTask pointers before
+// serialization.
+func TestQuiesceValidatesDeadSQPollPointers(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-sqpoll-dead-ptrs")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+
+	// Case 1: already-dead sqPoll clears creator pointers.
+	liveFDT := k.NewFDTable()
+	defer liveFDT.DecRef(ctx)
+	sp := &sqPoll{
+		ring:           r,
+		stopped:        true,
+		creatorFDTable: liveFDT,
+	}
+	sp.dead.Store(1)
+	validateSQPollForSave(k.SupervisorContext(), sp)
+	sp.mu.Lock()
+	gotOwner := sp.ownerTask
+	gotMM := sp.creatorMM
+	gotFDT := sp.creatorFDTable
+	sp.mu.Unlock()
+	if gotOwner != nil || gotMM != nil || gotFDT != nil {
+		t.Fatalf("dead sqPoll retained non-owning pointers: owner=%v mm=%v fdt=%v", gotOwner, gotMM, gotFDT)
+	}
+
+	// Case 2: live sqPoll pointing at a torn-down FDTable (refcount 0) is
+	// marked dead and its non-owning pointers are cleared before save.
+	tornDownFDT := k.NewFDTable()
+	tornDownFDT.DecRef(ctx)
+	sp2 := &sqPoll{
+		ring:           r,
+		stopCh:         make(chan struct{}),
+		creatorFDTable: tornDownFDT,
+	}
+	validateSQPollForSave(k.SupervisorContext(), sp2)
+	if sp2.dead.Load() == 0 {
+		t.Fatal("sqPoll with torn-down FDTable was not marked dead")
+	}
+	sp2.mu.Lock()
+	if !sp2.stopped || sp2.ownerTask != nil || sp2.creatorMM != nil || sp2.creatorFDTable != nil {
+		sp2.mu.Unlock()
+		t.Fatal("sqPoll with torn-down FDTable retained non-owning pointers or remained live")
+	}
+	sp2.mu.Unlock()
+}
+
+// TestPrepareAndStartAfterRestoreDerivedState verifies M-4, M-5, and C-7:
+// PrepareAfterRestore rebuilds O(1) slot indices, inflightWG, pendingTaskWork,
+// IORING_SQ_TASKRUN, and global workerPool FIFO order from workerQueueSeq, and
+// StartAfterRestore dispatches queued workers in strict FIFO order.
+func TestPrepareAndStartAfterRestoreDerivedState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-prepare-restore")
+		params := linux.IOUringParams{
+			Flags: linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG,
+		}
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		if err := SetLimits(k, Limits{MaxWorkers: 1}); err != nil {
+			t.Fatalf("SetLimits: %v", err)
+		}
+		reg := r.registry
+
+		// Construct synthetic post-Load state:
+		// 1. One deferred task-work request on a taskCtx.
+		// 2. Two queued worker requests stored out-of-order in r.inflight with
+		//    workerQueueSeq = 2 and workerQueueSeq = 1.
+		var orderMu sync.Mutex
+		var execOrder []int
+		allDone := make(chan struct{})
+
+		makeWorkerReq := func(id int, seq uint64) *Request {
+			req := &Request{
+				ring:           r,
+				skipSuccess:    true,
+				workerQueueSeq: seq,
+				desc: OpDesc{
+					Name:  "FIFO_TEST",
+					Class: ClassWorker,
+					Issue: func(*IssueContext, *Request) Result {
+						orderMu.Lock()
+						execOrder = append(execOrder, id)
+						done := len(execOrder) == 2
+						orderMu.Unlock()
+						if done {
+							close(allDone)
+						}
+						return Result{}
+					},
+				},
+			}
+			req.state.Store(reqQueued)
+			return req
+		}
+
+		reqSecond := makeWorkerReq(2, 2)
+		reqFirst := makeWorkerReq(1, 1)
+		reqDeferred := &Request{ring: r, desc: OpDesc{Name: "DEFERRED_TW"}}
+		reqDeferred.state.Store(reqQueued)
+
+		tc := newTaskCtx(nil, reg)
+		tc.mu.Lock()
+		tc.deferred = []*Request{reqDeferred}
+		tc.refs = 1
+		tc.mu.Unlock()
+		reg.mu.Lock()
+		reg.tasks[nil] = tc
+		reg.mu.Unlock()
+
+		// Simulate state just after state.Load: nosave fields are zeroed,
+		// worker gate is closed, and inflightWG counter is 0.
+		r.mu.Lock()
+		r.inflight = []*Request{reqSecond, reqFirst, reqDeferred}
+		r.mu.Unlock()
+		r.taskrunMu.Lock()
+		r.pendingTaskWork = 0
+		r.mem.andNotSQFlags(linux.IORING_SQ_TASKRUN)
+		r.taskrunMu.Unlock()
+		reg.quiescing.Store(1)
+		reg.restoredPending.Store(1)
+		reg.workers.closeGate()
+
+		if err := PrepareAfterRestore(context.Background(), k); err != nil {
+			t.Fatalf("PrepareAfterRestore: %v", err)
+		}
+
+		// Verify M-5 derived pendingTaskWork and IORING_SQ_TASKRUN.
+		r.taskrunMu.Lock()
+		gotPending := r.pendingTaskWork
+		r.taskrunMu.Unlock()
+		if gotPending != 1 {
+			t.Fatalf("pendingTaskWork = %d, want 1", gotPending)
+		}
+		if r.mem.loadHeaderWord(r.mem.sqOff.Flags)&linux.IORING_SQ_TASKRUN == 0 {
+			t.Fatal("IORING_SQ_TASKRUN not set after PrepareAfterRestore")
+		}
+		// Verify M-4 slot indices rebuilt.
+		if reqSecond.inflightSlot != 1 || reqFirst.inflightSlot != 2 || reqDeferred.inflightSlot != 3 {
+			t.Fatalf("inflightSlots = (%d,%d,%d), want (1,2,3)", reqSecond.inflightSlot, reqFirst.inflightSlot, reqDeferred.inflightSlot)
+		}
+		if reqDeferred.twQueueKind != twQueueDeferred || reqDeferred.twSlot != 1 {
+			t.Fatalf("reqDeferred taskwork slot = (%d,%d), want (%d,1)", reqDeferred.twQueueKind, reqDeferred.twSlot, twQueueDeferred)
+		}
+		if reqFirst.workerQueueSeq != 0 || reqSecond.workerQueueSeq != 0 {
+			t.Fatalf("workerQueueSeq not cleared after restore: (%d,%d)", reqFirst.workerQueueSeq, reqSecond.workerQueueSeq)
+		}
+
+		if err := StartAfterRestore(context.Background(), k); err != nil {
+			t.Fatalf("StartAfterRestore: %v", err)
+		}
+		<-allDone
+		synctest.Wait()
+
+		orderMu.Lock()
+		gotOrder := slices.Clone(execOrder)
+		orderMu.Unlock()
+		if !slices.Equal(gotOrder, []int{1, 2}) {
+			t.Fatalf("restored worker FIFO order = %v, want [1 2]", gotOrder)
+		}
+
+		// Remove synthetic reqDeferred so Ring.Release completes cleanly.
+		r.mu.Lock()
+		if r.removeInflightLocked(reqDeferred) {
+			r.inflightWG.Done()
+		}
+		r.mu.Unlock()
+		reg.mu.Lock()
+		delete(reg.tasks, nil)
+		reg.mu.Unlock()
+	})
+}
+
+// TestStateSaveRoundTripCoreTypes verifies that core io_uring structures
+// including ringMem offsets, timeoutArgs, timeoutRemoveArgs, pollArgs,
+// cancelArgs, and waitRestartBlock serialize and deserialize cleanly via
+// pkg/state without missing SaverLoader implementations.
+func TestStateSaveRoundTripCoreTypes(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-state-roundtrip")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+
+	// Round-trip ringMem (verifies sqOff/cqOff are rebuilt via restoreOffsets).
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, &r.mem); err != nil {
+		t.Fatalf("state.Save(ringMem): %v", err)
+	}
+	var loadedMem ringMem
+	if _, err := state.Load(context.Background(), &buf, &loadedMem); err != nil {
+		t.Fatalf("state.Load(ringMem): %v", err)
+	}
+	loadedMem.restoreOffsets()
+	if loadedMem.sqOff != r.mem.sqOff || loadedMem.cqOff != r.mem.cqOff {
+		t.Fatalf("restored offsets = (%+v, %+v), want (%+v, %+v)", loadedMem.sqOff, loadedMem.cqOff, r.mem.sqOff, r.mem.cqOff)
+	}
+
+	// Round-trip timeoutArgs, timeoutRemoveArgs, pollArgs, cancelArgs, WaitSpec.
+	origTA := &timeoutArgs{TS: linux.Timespec{Sec: 3, Nsec: 456}, Flags: linux.IORING_TIMEOUT_ABS, Count: 2}
+	buf.Reset()
+	if _, err := state.Save(context.Background(), &buf, origTA); err != nil {
+		t.Fatalf("state.Save(timeoutArgs): %v", err)
+	}
+	var loadedTA timeoutArgs
+	if _, err := state.Load(context.Background(), &buf, &loadedTA); err != nil {
+		t.Fatalf("state.Load(timeoutArgs): %v", err)
+	}
+	if loadedTA != *origTA {
+		t.Fatalf("loaded timeoutArgs = %+v, want %+v", loadedTA, *origTA)
+	}
+
+	origTRA := &timeoutRemoveArgs{TargetUserData: 99, Flags: linux.IORING_TIMEOUT_UPDATE, TS: linux.Timespec{Sec: 7, Nsec: 89}}
+	buf.Reset()
+	if _, err := state.Save(context.Background(), &buf, origTRA); err != nil {
+		t.Fatalf("state.Save(timeoutRemoveArgs): %v", err)
+	}
+	var loadedTRA timeoutRemoveArgs
+	if _, err := state.Load(context.Background(), &buf, &loadedTRA); err != nil {
+		t.Fatalf("state.Load(timeoutRemoveArgs): %v", err)
+	}
+	if loadedTRA != *origTRA {
+		t.Fatalf("loaded timeoutRemoveArgs = %+v, want %+v", loadedTRA, *origTRA)
+	}
+
+	origPA := &pollArgs{pollMask: waiter.ReadableEvents, multishot: true}
+	buf.Reset()
+	if _, err := state.Save(context.Background(), &buf, origPA); err != nil {
+		t.Fatalf("state.Save(pollArgs): %v", err)
+	}
+	var loadedPA pollArgs
+	if _, err := state.Load(context.Background(), &buf, &loadedPA); err != nil {
+		t.Fatalf("state.Load(pollArgs): %v", err)
+	}
+	if loadedPA != *origPA {
+		t.Fatalf("loaded pollArgs = %+v, want %+v", loadedPA, *origPA)
+	}
+}

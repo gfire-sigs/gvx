@@ -84,10 +84,12 @@ func TestSQPollIdleSetsNeedWakeup(t *testing.T) {
 			t.Fatalf("sq_flags right after wakeup = %#x, want NEED_WAKEUP cleared", gotFlags)
 		}
 
-		// Verify QuiesceForSave refuses while the SQPOLL ring is open.
-		if err := QuiesceForSave(ctx, k, time.Second); err != ErrBusy {
-			t.Fatalf("QuiesceForSave with open SQPOLL ring = %v, want ErrBusy", err)
+		// Verify QuiesceForSave pauses an open SQPOLL ring and ResumeAfterSave
+		// restores it without losing subsequent submissions.
+		if err := QuiesceForSave(ctx, k, time.Second); err != nil {
+			t.Fatalf("QuiesceForSave with open SQPOLL ring = %v, want nil", err)
 		}
+		ResumeAfterSave(k)
 	})
 }
 

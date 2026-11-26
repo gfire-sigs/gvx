@@ -186,6 +186,7 @@ func (r *Ring) afterLoad(ctx context.Context) {
 	r.mem.mf = mf
 	r.mem.ringsMappable.mf = mf
 	r.mem.sqesMappable.mf = mf
+	r.mem.restoreOffsets()
 	r.mem.bindHostWriteNoter()
 	r.submitMu.Lock()
 	if r.restricted {

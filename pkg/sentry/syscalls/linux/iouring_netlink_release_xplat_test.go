@@ -134,11 +134,11 @@ func TestIOUringNetlinkLastRefDropsOnTaskExit(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if err := iouring.QuiesceForSave(hMain.k.SupervisorContext(), hMain.k, time.Second); err == nil {
+		if st := iouring.SandboxStats(hMain.k); st.Rings == 0 && st.Workers == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("QuiesceForSave still busy after child exit")
+			t.Fatalf("io_uring rings still active after child exit")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -289,11 +289,11 @@ func TestIOUringNetlinkLastRefDropsOnSQPollRingClose(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if err := iouring.QuiesceForSave(h.k.SupervisorContext(), h.k, time.Second); err == nil {
+		if st := iouring.SandboxStats(h.k); st.Rings == 0 && st.Workers == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("QuiesceForSave still busy after SQPOLL ring close")
+			t.Fatalf("io_uring SQPOLL ring still active after close")
 		}
 		time.Sleep(time.Millisecond)
 	}

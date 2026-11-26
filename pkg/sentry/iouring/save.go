@@ -15,30 +15,699 @@
 package iouring
 
 import (
-	"context"
+	"cmp"
+	goctx "context"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 )
 
 // ErrBusy reports that active io_uring state prevents a checkpoint save.
 var ErrBusy = errors.New("iouring: in-flight work prevents checkpoint")
 
-// QuiesceForSave prepares io_uring state on k for a checkpoint save. Until
-// full checkpoint support lands in M13, it returns ErrBusy whenever k holds
-// any open ring.
-func QuiesceForSave(_ context.Context, k *kernel.Kernel, _ time.Duration) error {
+// PreQuiesceForSave runs phase 1 of the two-phase checkpoint wait before
+// Kernel.Pause so the guest does not stall for the full quiesce timeout when a
+// worker is blocked in a non-interruptible host call (C-2). It closes the
+// sandbox worker dispatch gate, interrupts restart-safe blocking workers so
+// they unwind and requeue (C-1), and waits up to timeout for running workers
+// to reach zero. On timeout or context cancellation it reopens the gate and
+// returns ErrBusy or ctx.Err().
+func PreQuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) error {
 	if k == nil {
 		return nil
 	}
 	reg := registryFor(k)
-	if reg.ringCount() > 0 || reg.workerCount() > 0 || reg.sqPollActiveCount() > 0 {
-		return ErrBusy
+	if reg == nil || (reg.ringCount() == 0 && reg.workerCount() == 0) {
+		return nil
+	}
+	if err := waitWorkersQuiesced(ctx, reg, time.Now().Add(timeout)); err != nil {
+		reopenWorkers(k, reg)
+		return err
 	}
 	return nil
 }
 
+// QuiesceForSave prepares all io_uring state on k for a checkpoint save after
+// Kernel.Pause and Kernel.ReceiveTaskStatesChecked, and strictly before
+// rpcfs/network quiescers (C-8) and Kernel.SaveTo.
+//
+// Non-deadlock invariant: Kernel.Pause already stopped every guest task and
+// interrupted tasks parked in io_uring_enter (Ring.Wait installs
+// waitRestartBlock and returns ERESTART_RESTARTBLOCK; waitSQSpace returns
+// to_submit; registerSyncCancel returns EINTR), so zero tasks hold engine
+// locks or block inside io_uring when QuiesceForSave runs.
+func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) error {
+	if k == nil {
+		return nil
+	}
+	reg := registryFor(k)
+	if reg == nil {
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+
+	// Suppress new pollCallback.NotifyEvent -> taskCtx.enqueue transitions
+	// before pausing SQPOLL, workers, timers, and futexes. Late wakes from
+	// netstack or fdnotifier before SaveTo pauses them still record req.woken
+	// and are rescanned on resume/restore (M-1, M-2).
+	reg.quiescing.Store(1)
+
+	sctx := k.SupervisorContext()
+	rings := reg.snapshotRings()
+	for _, r := range rings {
+		r.pauseSQPoll()
+		r.vfsfd.DecRef(sctx)
+	}
+
+	if err := waitWorkersQuiesced(ctx, reg, deadline); err != nil {
+		ResumeAfterSave(k)
+		return err
+	}
+
+	// Fixed-point pass: pause all armed ktime.SampledTimers, stop all parked
+	// futex watchers (preserving any delivered wake per M-3 and leaving
+	// futex.Manager buckets empty for state:"zerovalue"), and drain all
+	// short-lived off-task helper goroutines (asyncWG and Ring.notifyWG).
+	pausedTimers := make(map[*ktime.SampledTimer]struct{})
+	for range 16 {
+		didWork := false
+		rings = reg.snapshotRings()
+		for _, r := range rings {
+			var timers []*ktime.SampledTimer
+			var futexReqs []*Request
+
+			r.mu.Lock()
+			for _, req := range r.timeouts {
+				if req != nil && req.timeout != nil && req.timeout.timer != nil {
+					if _, seen := pausedTimers[req.timeout.timer]; !seen {
+						timers = append(timers, req.timeout.timer)
+					}
+				}
+			}
+			for _, req := range r.linkTimeouts {
+				if req != nil && req.timeout != nil && req.timeout.timer != nil {
+					if _, seen := pausedTimers[req.timeout.timer]; !seen {
+						timers = append(timers, req.timeout.timer)
+					}
+				}
+			}
+			for _, req := range r.inflight {
+				if req == nil {
+					continue
+				}
+				op := req.SQE.Opcode
+				if (op == linux.IORING_OP_FUTEX_WAIT || op == linux.IORING_OP_FUTEX_WAITV) && req.state.Load() == reqWaiting {
+					futexReqs = append(futexReqs, req)
+				}
+			}
+			r.mu.Unlock()
+
+			for _, tm := range timers {
+				tm.Pause()
+				pausedTimers[tm] = struct{}{}
+				didWork = true
+			}
+			for _, req := range futexReqs {
+				if pauseFutexRequestForSave(sctx, req) {
+					didWork = true
+				}
+			}
+			r.notifyWG.Wait()
+			r.vfsfd.DecRef(sctx)
+		}
+
+		reg.asyncWG.Wait()
+
+		if reg.workers.runningCount() > 0 {
+			if err := waitWorkersQuiesced(ctx, reg, deadline); err != nil {
+				ResumeAfterSave(k)
+				return err
+			}
+			didWork = true
+		}
+		if !didWork {
+			break
+		}
+	}
+
+	// Validate waiter queues (C-4), uncommitted pbuf invariant (C-5), and
+	// non-owning SQPOLL creator pointers (M-7) before SaveTo begins.
+	if err := validateQuiescedState(sctx, reg); err != nil {
+		ResumeAfterSave(k)
+		return err
+	}
+
+	// Stamp FIFO order onto sandbox-queued worker requests (C-7) so
+	// Registry.StateFields remains wire-compatible with pre-M13 bundles.
+	reg.workers.tagQueuedForSave()
+	return nil
+}
+
+func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) error {
+	for {
+		running, idleCh := reg.workers.closeGate()
+		if running == 0 {
+			return nil
+		}
+		reg.workers.interruptRestartable()
+
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			// Re-check once after interruptRestartable in case workers exited.
+			if reg.workers.runningCount() == 0 {
+				return nil
+			}
+			return ErrBusy
+		}
+
+		timer := time.NewTimer(rem)
+		var ctxDone <-chan struct{}
+		if ctx != nil {
+			ctxDone = ctx.Done()
+		}
+		select {
+		case <-idleCh:
+			timer.Stop()
+		case <-timer.C:
+			if reg.workers.runningCount() == 0 {
+				return nil
+			}
+			return ErrBusy
+		case <-ctxDone:
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+}
+
+// pauseFutexRequestForSave stops a parked FUTEX_WAIT or FUTEX_WAITV watcher
+// goroutine and unqueues all futex waiters so futex.Manager satisfies
+// state:"zerovalue". If FUTEX_WAKE already delivered a wake to any waiter
+// channel before stop took effect, the request completes immediately with that
+// wake instead of converting it into a re-wait (M-3).
+func pauseFutexRequestForSave(sctx context.Context, req *Request) bool {
+	if req == nil {
+		return false
+	}
+	if !req.tryEnterIssuingFromWaiting() {
+		// Watcher goroutine won completion; asyncWG.Wait will drain it.
+		return true
+	}
+	ws := req.futexWS
+	if ws == nil {
+		req.tryWaitFromIssuing()
+		return false
+	}
+	req.futexWS = nil
+	req.waitCleanup = nil
+	ws.stopAndWait()
+	if ws.woken {
+		var resVal int32
+		if ws.waitv {
+			resVal = int32(ws.wokenIdx)
+		}
+		req.finishFromIssuing(sctx, Result{Res: resVal}, true)
+		return true
+	}
+	req.futexPaused = true
+	req.tryWaitFromIssuing()
+	return true
+}
+
+func validateQuiescedState(sctx context.Context, reg *Registry) error {
+	if reg.workerBlockWaiters.Load() != 0 {
+		return fmt.Errorf("%w: unsavable worker channel waiter still registered", ErrBusy)
+	}
+	rings := reg.snapshotRings()
+	defer func() {
+		for _, r := range rings {
+			r.vfsfd.DecRef(sctx)
+		}
+	}()
+	for _, r := range rings {
+		if r.unsavableCQWaiters.Load() != 0 || r.syncCancelWaiters.Load() != 0 || !r.syncCancelQueue.IsEmpty() {
+			return fmt.Errorf("%w: unsavable waiter entry still registered on ring", ErrBusy)
+		}
+		r.mu.Lock()
+		for _, req := range r.inflight {
+			if req != nil && req.pbuf.active {
+				r.mu.Unlock()
+				return fmt.Errorf("%w: uncommitted provided buffer on parked request", ErrBusy)
+			}
+		}
+		r.mu.Unlock()
+
+		// M-7: Clear non-owning SQPOLL creator pointers for dead rings and
+		// validate live creator pointers via IncUsers/TryIncRef so checkpoint
+		// never serializes a torn-down MM or FDTable.
+		if sp := r.sqPoll; sp != nil {
+			validateSQPollForSave(sctx, sp)
+		}
+	}
+	return nil
+}
+
+func validateSQPollForSave(sctx context.Context, sp *sqPoll) {
+	sp.mu.Lock()
+	dead := sp.stopped || sp.dead.Load() != 0
+	if dead {
+		sp.ownerTask = nil
+		sp.creatorMM = nil
+		sp.creatorFDTable = nil
+		sp.mu.Unlock()
+		return
+	}
+	m := sp.creatorMM
+	fdt := sp.creatorFDTable
+	sp.mu.Unlock()
+
+	invalid := false
+	if m != nil {
+		if m.IncUsers() {
+			m.DecUsers(sctx)
+		} else {
+			invalid = true
+		}
+	}
+	if !invalid && fdt != nil {
+		if fdt.TryIncRef() {
+			fdt.DecRef(sctx)
+		} else {
+			invalid = true
+		}
+	}
+	if invalid {
+		sp.dead.Store(1)
+		sp.mu.Lock()
+		sp.stopped = true
+		sp.paused = false
+		if !sp.stopClosed {
+			sp.stopClosed = true
+			close(sp.stopCh)
+		}
+		sp.ownerTask = nil
+		sp.creatorMM = nil
+		sp.creatorFDTable = nil
+		sp.mu.Unlock()
+	}
+}
+
+func reopenWorkers(k *kernel.Kernel, reg *Registry) {
+	if reg == nil {
+		return
+	}
+	sctx := context.Background()
+	if k != nil {
+		sctx = k.SupervisorContext()
+	}
+	rings := reg.snapshotRings()
+	for _, r := range rings {
+		r.workerCap.drainReady(reg.workers)
+		r.vfsfd.DecRef(sctx)
+	}
+	reg.workers.openGate()
+}
+
 // ResumeAfterSave restarts io_uring background activity paused by
-// QuiesceForSave after a checkpoint attempt finishes.
-func ResumeAfterSave(_ *kernel.Kernel) {}
+// PreQuiesceForSave or QuiesceForSave after a checkpoint attempt finishes
+// (LeaveRunning=true or rollback on error) and rescans every armed request for
+// readiness changes that occurred while quiesced (M-2).
+func ResumeAfterSave(k *kernel.Kernel) {
+	if k == nil {
+		return
+	}
+	reg := registryFor(k)
+	if reg == nil {
+		return
+	}
+	sctx := k.SupervisorContext()
+	reg.workers.clearQueuedTags()
+	reg.quiescing.Store(0)
+
+	rings := reg.snapshotRings()
+	for _, r := range rings {
+		resumeRingActive(sctx, r)
+		r.workerCap.drainReady(reg.workers)
+		r.resumeSQPoll()
+		r.vfsfd.DecRef(sctx)
+	}
+	reg.workers.openGate()
+}
+
+// PrepareAfterRestore rebuilds all cross-object derived io_uring state on a
+// freshly loaded kernel before Kernel.Start runs (M-4, M-5, M-6). It never
+// touches task interrupts or spawns background goroutines.
+func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
+	if k == nil {
+		return nil
+	}
+	reg := registryFor(k)
+	if reg == nil {
+		return nil
+	}
+	if !reg.restoredPrepared.CompareAndSwap(0, 1) {
+		return nil
+	}
+	sctx := k.SupervisorContext()
+	mf := k.MemoryFile()
+
+	// Step 1: Rebuild taskCtx exit mirrors and O(1) Request queue slot indices
+	// while tallying per-ring pending task-work counts (M-4, M-5).
+	ringPendingTW := make(map[*Ring]int)
+	reg.mu.Lock()
+	tcs := make([]*taskCtx, 0, len(reg.tasks))
+	for _, tc := range reg.tasks {
+		if tc != nil {
+			tcs = append(tcs, tc)
+		}
+	}
+	rings := make([]*Ring, 0, len(reg.ringSet))
+	for r := range reg.ringSet {
+		if r != nil {
+			rings = append(rings, r)
+		}
+	}
+	reg.mu.Unlock()
+
+	for _, tc := range tcs {
+		tc.mu.Lock()
+		if tc.exited || (tc.task != nil && tc.task.ExitState() != kernel.TaskExitNone) {
+			tc.exited = true
+			tc.exitedAtomic.Store(1)
+		}
+		for i, req := range tc.pending {
+			if req != nil {
+				req.twQueueKind = twQueuePending
+				req.twSlot = i + 1
+				req.inTaskQueue.Store(1)
+				if req.ring != nil {
+					ringPendingTW[req.ring]++
+				}
+			}
+		}
+		for i, req := range tc.deferred {
+			if req != nil {
+				req.twQueueKind = twQueueDeferred
+				req.twSlot = i + 1
+				req.inTaskQueue.Store(1)
+				if req.ring != nil {
+					ringPendingTW[req.ring]++
+				}
+			}
+		}
+		tc.mu.Unlock()
+	}
+
+	// Step 2: Rebuild per-ring inflightWG, O(1) slot indices, pbuf MemoryFile
+	// bindings, derived pendingTaskWork/IORING_SQ_TASKRUN (M-5), sqPoll
+	// contexts, and collect sandbox-queued worker requests (C-7).
+	var queuedWorkers []*Request
+	for _, r := range rings {
+		r.tableMu.Lock()
+		r.pbufs.afterLoadLocked(mf)
+		r.eventFDAtomic.Store(r.eventFD)
+		r.tableMu.Unlock()
+
+		r.mu.Lock()
+		if len(r.inflight) > 0 {
+			r.inflightWG.Add(len(r.inflight))
+			for i, req := range r.inflight {
+				if req == nil {
+					continue
+				}
+				req.inflightSlot = i + 1
+				req.inRingList.Store(1)
+				req.chainPinsProcess = chainHasProcessPin(req)
+				if req.bufMM != nil || len(req.extraMMs) > 0 || len(req.extraFDTables) > 0 {
+					req.hasTransientPin.Store(1)
+				}
+				if req.workerQueueSeq > 0 {
+					queuedWorkers = append(queuedWorkers, req)
+				}
+			}
+		}
+		for i, req := range r.timeouts {
+			if req != nil {
+				req.timeoutSlot = i + 1
+			}
+		}
+		for i, req := range r.countTimeouts {
+			if req != nil {
+				req.countHeapSlot = i + 1
+			}
+		}
+		for i, req := range r.linkTimeouts {
+			if req != nil {
+				req.timeoutSlot = i + 1
+			}
+		}
+		for i, req := range r.drainQueue {
+			if req != nil {
+				req.drainSlot = i + 1
+			}
+		}
+		deferredCount := len(r.deferredMsgs)
+		r.mu.Unlock()
+
+		pending := ringPendingTW[r] + deferredCount
+		r.taskrunMu.Lock()
+		r.pendingTaskWork = pending
+		r.deferNotifyPending = false
+		r.deferNotifyEventFD = false
+		r.notifyClosed = false
+		if r.taskrunFlag {
+			if pending > 0 {
+				r.mem.orSQFlags(linux.IORING_SQ_TASKRUN)
+			} else {
+				r.mem.andNotSQFlags(linux.IORING_SQ_TASKRUN)
+			}
+		}
+		r.taskrunMu.Unlock()
+
+		if sp := r.sqPoll; sp != nil {
+			sp.sctx = sctx
+			sp.dropCtx = sqPollDropCtx{Context: sctx, sp: sp}
+			sp.mu.Lock()
+			if sp.stopped || sp.dead.Load() != 0 {
+				sp.ownerTask = nil
+				sp.creatorMM = nil
+				sp.creatorFDTable = nil
+			}
+			sp.mu.Unlock()
+		}
+	}
+
+	// Step 3: Restore sandbox workerPool queue in strict global FIFO order
+	// while keeping the dispatch gate closed until StartAfterRestore.
+	slices.SortFunc(queuedWorkers, func(a, b *Request) int {
+		return cmp.Compare(a.workerQueueSeq, b.workerQueueSeq)
+	})
+	for _, req := range queuedWorkers {
+		req.workerQueueSeq = 0
+		if req.ring != nil {
+			req.ring.workerCap.addRestoredQueued(1)
+		}
+		reg.workers.restoreQueued(req)
+	}
+	return nil
+}
+
+// StartAfterRestore activates timers, re-arms futexes, enqueues every armed
+// request for a readiness pass (M-1), opens worker dispatch, and restarts live
+// SQPOLL pollers. Call it strictly after Kernel.Start initializes every task's
+// platform context (M-6) and before guest tasks execute user code.
+func StartAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
+	if k == nil {
+		return nil
+	}
+	reg := registryFor(k)
+	if reg == nil {
+		return nil
+	}
+	sctx := k.SupervisorContext()
+	reg.restoredPending.Store(0)
+	reg.restoredPrepared.Store(0)
+	reg.quiescing.Store(0)
+
+	rings := reg.snapshotRings()
+	for _, r := range rings {
+		resumeRingActive(sctx, r)
+		r.workerCap.drainReady(reg.workers)
+		r.resumeSQPoll()
+		r.vfsfd.DecRef(sctx)
+	}
+	reg.workers.openGate()
+	return nil
+}
+
+// ResumeAfterRestore runs both PrepareAfterRestore and StartAfterRestore for
+// callers whose restored kernel tasks are already started.
+func ResumeAfterRestore(ctx goctx.Context, k *kernel.Kernel) error {
+	if err := PrepareAfterRestore(ctx, k); err != nil {
+		return err
+	}
+	return StartAfterRestore(ctx, k)
+}
+
+// resumeRingActive resumes paused timers, re-arms paused futex requests (M-3),
+// and enqueues every reqArmed request for one readiness pass (M-1, M-2).
+func resumeRingActive(sctx context.Context, r *Ring) {
+	var (
+		timers    []*ktime.SampledTimer
+		futexReqs []*Request
+		armedReqs []*Request
+	)
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	for _, req := range r.timeouts {
+		if req != nil && req.timeout != nil && req.timeout.timer != nil {
+			timers = append(timers, req.timeout.timer)
+		}
+	}
+	for _, req := range r.linkTimeouts {
+		if req != nil && req.timeout != nil && req.timeout.timer != nil {
+			timers = append(timers, req.timeout.timer)
+		}
+	}
+	for _, req := range r.inflight {
+		if req == nil {
+			continue
+		}
+		if req.futexPaused {
+			futexReqs = append(futexReqs, req)
+		} else if req.state.Load() == reqArmed {
+			armedReqs = append(armedReqs, req)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, tm := range timers {
+		tm.Resume()
+	}
+
+	for _, req := range futexReqs {
+		if !req.tryEnterIssuingFromWaiting() {
+			continue
+		}
+		if !req.futexPaused {
+			req.tryWaitFromIssuing()
+			continue
+		}
+		req.futexPaused = false
+		if req.cancelled.Load() != 0 {
+			req.finishFromIssuing(sctx, req.canceledResult(sctx, false), true)
+			continue
+		}
+		ic := &IssueContext{
+			Ctx:         sctx,
+			Ring:        r,
+			FromSQPoll:  r.sqPoll != nil,
+			FutexResume: true,
+		}
+		res := req.desc.Issue(ic, req)
+		if !res.Parked {
+			req.finishFromIssuing(sctx, res, true)
+		}
+	}
+
+	// M-1 / M-2: Enqueue every armed request for one readiness pass so any
+	// source that became ready between quiesce and save delivers its CQE
+	// without needing another edge notification. For surviving POLL_ADD
+	// requests whose owner task already exited, enqueue only if woken or
+	// currently ready so non-ready survivors stay parked.
+	for _, req := range armedReqs {
+		tc := req.ownerTaskCtx
+		if tc == nil {
+			continue
+		}
+		if tc.isExited() && req.woken.Load() == 0 && !armedRequestReadyNow(req) {
+			continue
+		}
+		if !req.tryEnqueueFromArmed() {
+			continue
+		}
+		selfEventFD := req.waitEventFD != nil && req.waitEventFD == r.eventFDAtomic.Load()
+		tc.enqueueWithWakeSource(req, false, selfEventFD)
+	}
+}
+
+func armedRequestReadyNow(req *Request) bool {
+	if req == nil {
+		return false
+	}
+	if pa, ok := req.args.(*pollArgs); ok && pa != nil {
+		revents, closed := pollTargetReadiness(req.file, pa.targetRing, pa.pollMask)
+		return revents != 0 || closed
+	}
+	wf := req.waitFile
+	if wf == nil {
+		wf = req.file
+	}
+	mask := req.waitMask
+	if mask == 0 {
+		mask = req.desc.PollMask
+	}
+	if wf != nil && mask != 0 {
+		return wf.Readiness(mask)&mask != 0
+	}
+	return false
+}
+
+// Shutdown cancels all remaining io_uring activity on k and waits for every
+// SQPOLL poller, worker, notifier, and async helper goroutine to exit before
+// the sandbox destroys its MemoryFile.
+func Shutdown(_ goctx.Context, k *kernel.Kernel) {
+	if k == nil {
+		return
+	}
+	reg := registryFor(k)
+	if reg == nil {
+		return
+	}
+	// A restored kernel whose Sandbox.Run was never called has no running
+	// timers, workers, SQPOLL pollers, or async helpers.
+	if reg.restoredPending.Load() != 0 {
+		return
+	}
+
+	sctx := k.SupervisorContext()
+	reg.quiescing.Store(0)
+
+	rings := reg.snapshotRings()
+	for _, r := range rings {
+		r.stopSQPoll(sctx)
+		r.mu.Lock()
+		inflight := append([]*Request(nil), r.inflight...)
+		r.mu.Unlock()
+		for _, req := range inflight {
+			req.cancel(sctx)
+		}
+		r.inflightWG.Wait()
+		r.notifyWG.Wait()
+		r.vfsfd.DecRef(sctx)
+	}
+
+	// Open the worker gate so any cancelled requests left in workerPool.queue
+	// drain immediately and exit runLoop, then wait for running workers and
+	// async helpers to finish.
+	reg.workers.openGate()
+	for {
+		running, idleCh := reg.workers.closeGate()
+		if running == 0 {
+			break
+		}
+		<-idleCh
+	}
+	reg.workers.openGate()
+	reg.asyncWG.Wait()
+}

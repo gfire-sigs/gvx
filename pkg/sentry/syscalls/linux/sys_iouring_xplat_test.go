@@ -1826,8 +1826,7 @@ func TestIOUringWorkerReleaseOnOwnerExitNoDeadlock(t *testing.T) {
 
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			if err := iouring.QuiesceForSave(h.k.SupervisorContext(), h.k, 100*time.Millisecond); err == nil {
-				iouring.ResumeAfterSave(h.k)
+			if st := iouring.SandboxStats(h.k); st.Rings == 0 && st.Workers == 0 {
 				return
 			}
 			time.Sleep(5 * time.Millisecond)
@@ -1899,8 +1898,7 @@ func TestIOUringWorkerReleaseOnOwnerExitNoDeadlock(t *testing.T) {
 
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			if err := iouring.QuiesceForSave(h.k.SupervisorContext(), h.k, 100*time.Millisecond); err == nil {
-				iouring.ResumeAfterSave(h.k)
+			if st := iouring.SandboxStats(h.k); st.Rings == 0 && st.Workers == 0 {
 				return
 			}
 			time.Sleep(5 * time.Millisecond)
@@ -2451,10 +2449,9 @@ func TestIOUringRLimitFSizeEISDIRWriteOnlyAndRingTarget(t *testing.T) {
 				file.DecRef(task)
 			}
 		}
-		if err := iouring.QuiesceForSave(task, h.k, 100*time.Millisecond); err != nil {
-			return fmt.Errorf("QuiesceForSave after ring close failed (possible ring-on-ring leak): %w", err)
+		if st := iouring.SandboxStats(h.k); st.Rings != 0 || st.Workers != 0 {
+			return fmt.Errorf("rings still active after ring close (possible ring-on-ring leak): %+v", st)
 		}
-		iouring.ResumeAfterSave(h.k)
 		return nil
 	})
 }
@@ -4737,13 +4734,13 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 	// Wait for both rings (parent closed + child exited) to drop to 0.
 	qDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(qDeadline) {
-		if err := iouring.QuiesceForSave(sctx, h.k, time.Second); err == nil {
+		if st := iouring.SandboxStats(h.k); st.Rings == 0 && st.Workers == 0 {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if err := iouring.QuiesceForSave(sctx, h.k, time.Second); err != nil {
-		t.Fatalf("child DEFER_TASKRUN ring leaked after group exit: QuiesceForSave = %v", err)
+	if st := iouring.SandboxStats(h.k); st.Rings != 0 || st.Workers != 0 {
+		t.Fatalf("child DEFER_TASKRUN ring leaked after group exit: stats=%+v", st)
 	}
 }
 

@@ -875,7 +875,6 @@ func TestIOUringFixedBufferSQPollAndMemlock(t *testing.T) {
 
 func TestIOUringFixedBufferTaskExitNoCycleAndCancelsInflight(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-fixedbuf-exit-nocycle")
-	sctx := h.k.SupervisorContext()
 
 	// Create a peer task that opens a ring, mmaps it, registers a fixed buffer,
 	// arms a READ_FIXED on an empty pipe, and exits WITHOUT unregistering,
@@ -931,7 +930,7 @@ func TestIOUringFixedBufferTaskExitNoCycleAndCancelsInflight(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if err := iouring.QuiesceForSave(sctx, h.k, 100*time.Millisecond); err == nil {
+		if st := iouring.SandboxStats(h.k); st.Rings == 0 && st.Workers == 0 {
 			break
 		}
 		if time.Now().After(deadline) {

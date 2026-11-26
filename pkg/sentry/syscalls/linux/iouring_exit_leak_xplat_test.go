@@ -36,7 +36,8 @@ func waitRingQuiesceAndDeadMM(t *testing.T, k *kernel.Kernel, deadMM *mm.MemoryM
 	sctx := k.SupervisorContext()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		quiesced := iouring.QuiesceForSave(sctx, k, 100*time.Millisecond) == nil
+		st := iouring.SandboxStats(k)
+		released := st.Rings == 0 && st.Workers == 0
 		mmDead := true
 		if deadMM != nil {
 			if deadMM.IncUsers() {
@@ -44,11 +45,11 @@ func waitRingQuiesceAndDeadMM(t *testing.T, k *kernel.Kernel, deadMM *mm.MemoryM
 				mmDead = false
 			}
 		}
-		if quiesced && mmDead {
+		if released && mmDead {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: leaked after process exit (quiesced=%v mmDead=%v)", label, quiesced, mmDead)
+			t.Fatalf("%s: leaked after process exit (rings=%d workers=%d mmDead=%v)", label, st.Rings, st.Workers, mmDead)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

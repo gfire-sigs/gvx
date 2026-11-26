@@ -113,8 +113,8 @@ type ringMem struct {
 	sqArrayOffset uint64
 	hasSQArray    bool
 
-	sqOff linux.IOSqRingOffsets
-	cqOff linux.IOCqRingOffsets
+	sqOff linux.IOSqRingOffsets `state:"nosave"`
+	cqOff linux.IOCqRingOffsets `state:"nosave"`
 
 	// mapped tracks whether ringsSeq and sqesSeq are populated.
 	mapped atomicbitops.Uint32 `state:"nosave"`
@@ -129,6 +129,13 @@ type ringMem struct {
 	// hostWritten notifies MemoryFile write observers after writes through
 	// cached internal mappings.
 	hostWritten func(memmap.FileRange) `state:"nosave"`
+}
+
+func (m *ringMem) restoreOffsets() {
+	m.sqOff = linux.PreComputedIOSqRingOffsets()
+	m.sqOff.Array = uint32(m.sqArrayOffset)
+	m.cqOff = linux.PreComputedIOCqRingOffsets()
+	m.cqOff.Cqes = uint32(m.cqesOffset)
 }
 
 func (m *ringMem) bindHostWriteNoter() {

@@ -19,7 +19,6 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"path/filepath"
 	"runtime"
@@ -187,7 +186,7 @@ func TestE2EIOUringLimitsArePerSandbox(t *testing.T) {
 	}
 }
 
-func TestE2EIOUringCheckpointRefusedWhileRingOpen(t *testing.T) {
+func TestE2EIOUringCheckpointOpenRingLeaveRunning(t *testing.T) {
 	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
@@ -228,9 +227,8 @@ func TestE2EIOUringCheckpointRefusedWhileRingOpen(t *testing.T) {
 
 			stdout.waitForSubstring(t, "READY:ring\n", 30*time.Second)
 
-			err = sb.Checkpoint(ctx, gvx.CheckpointOptions{LeaveRunning: true})
-			if !errors.Is(err, gvx.ErrCheckpointIOUringBusy) {
-				t.Fatalf("Checkpoint() err = %v, want ErrCheckpointIOUringBusy", err)
+			if err := sb.Checkpoint(ctx, gvx.CheckpointOptions{LeaveRunning: true}); err != nil {
+				t.Fatalf("Checkpoint(LeaveRunning=true) with open ring failed: %v", err)
 			}
 
 			// Resume the guest protocol and confirm the open ring still works.
@@ -240,7 +238,7 @@ func TestE2EIOUringCheckpointRefusedWhileRingOpen(t *testing.T) {
 			_ = stdinW.Close()
 
 			if rErr := <-runErrCh; rErr != nil {
-				t.Fatalf("Run after refused checkpoint failed: %v (stderr=%q)", rErr, stderr.String())
+				t.Fatalf("Run after LeaveRunning checkpoint failed: %v (stderr=%q)", rErr, stderr.String())
 			}
 			if code := <-runCodeCh; code != 0 {
 				t.Fatalf("exit code = %d, want 0\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())

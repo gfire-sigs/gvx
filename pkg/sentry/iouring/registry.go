@@ -186,6 +186,7 @@ type Registry struct {
 	sqPollBacklogParked atomicbitops.Int32  `state:"nosave"`
 	quiescing           atomicbitops.Uint32 `state:"nosave"`
 	restoredPending     atomicbitops.Uint32 `state:"nosave"`
+	restoredPrepared    atomicbitops.Uint32 `state:"nosave"`
 	workerBlockWaiters  atomicbitops.Int32  `state:"nosave"`
 	asyncWG             sync.WaitGroup      `state:"nosave"`
 
@@ -912,6 +913,33 @@ func (reg *Registry) releaseSQPollRing() {
 		reg.sqPollRings--
 	}
 	reg.mu.Unlock()
+}
+
+// Stats reports live per-sandbox io_uring counts without mutating engine state.
+type Stats struct {
+	Rings       int
+	Inflight    int
+	Workers     int
+	SQPollRings int
+}
+
+// SandboxStats returns the current live io_uring counts for k.
+func SandboxStats(k *kernel.Kernel) Stats {
+	reg := registryFor(k)
+	if reg == nil {
+		return Stats{}
+	}
+	reg.mu.Lock()
+	s := Stats{
+		Rings:       reg.rings,
+		Inflight:    reg.inflight,
+		SQPollRings: reg.sqPollRings,
+	}
+	reg.mu.Unlock()
+	if reg.workers != nil {
+		s.Workers = reg.workers.runningCount()
+	}
+	return s
 }
 
 // sqPollRingCount returns the number of open SQPOLL rings in this sandbox.

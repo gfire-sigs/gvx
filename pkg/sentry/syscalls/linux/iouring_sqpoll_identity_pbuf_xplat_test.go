@@ -829,11 +829,11 @@ func TestIOUringSQPollGuestPbufRingAndNoExitCycle(t *testing.T) {
 	hChild.task.ThreadGroup().WaitExited()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if err := iouring.QuiesceForSave(hMain.k.SupervisorContext(), hMain.k, time.Second); err == nil {
+		if st := iouring.SandboxStats(hMain.k); st.Rings == 0 && st.Workers == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("Ring leaked after child exit with guest-supplied pbuf ring: QuiesceForSave still busy")
+			t.Fatalf("Ring leaked after child exit with guest-supplied pbuf ring")
 		}
 		time.Sleep(time.Millisecond)
 	}

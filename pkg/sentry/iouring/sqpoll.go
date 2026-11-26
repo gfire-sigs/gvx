@@ -95,6 +95,7 @@ func init() {
 //   - Ring.EnterSQPoll: ioUringEnterXplat (sys_iouring_xplat.go)
 //   - sqPoll.enqueueTaskBound: issueChainFromSubmitterBatch,
 //     issueDeferredFollowUp (link.go)
+//
 // +stateify savable
 type sqPoll struct {
 	ring    *Ring

@@ -15,6 +15,8 @@
 package iouring
 
 import (
+	goctx "context"
+
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
@@ -43,14 +45,30 @@ const (
 		linux.IORING_TIMEOUT_ETIME_SUCCESS
 )
 
+// savedTimespec serializes linux.Timespec without modifying upstream pkg/abi/linux.
+//
+// +stateify savable
+type savedTimespec struct {
+	Sec  int64
+	Nsec int64
+}
+
 // timeoutArgs holds submit-time copied parameters for IORING_OP_TIMEOUT and
 // IORING_OP_LINK_TIMEOUT.
 //
 // +stateify savable
 type timeoutArgs struct {
-	TS    linux.Timespec
+	TS    linux.Timespec `state:".(savedTimespec)"`
 	Flags uint32
 	Count uint64
+}
+
+func (t *timeoutArgs) saveTS() savedTimespec {
+	return savedTimespec{Sec: t.TS.Sec, Nsec: t.TS.Nsec}
+}
+
+func (t *timeoutArgs) loadTS(_ goctx.Context, s savedTimespec) {
+	t.TS = linux.Timespec{Sec: s.Sec, Nsec: s.Nsec}
 }
 
 func (*timeoutArgs) Release(context.Context) {}
@@ -62,7 +80,15 @@ func (*timeoutArgs) Release(context.Context) {}
 type timeoutRemoveArgs struct {
 	TargetUserData uint64
 	Flags          uint32
-	TS             linux.Timespec
+	TS             linux.Timespec `state:".(savedTimespec)"`
+}
+
+func (t *timeoutRemoveArgs) saveTS() savedTimespec {
+	return savedTimespec{Sec: t.TS.Sec, Nsec: t.TS.Nsec}
+}
+
+func (t *timeoutRemoveArgs) loadTS(_ goctx.Context, s savedTimespec) {
+	t.TS = linux.Timespec{Sec: s.Sec, Nsec: s.Nsec}
 }
 
 func (*timeoutRemoveArgs) Release(context.Context) {}

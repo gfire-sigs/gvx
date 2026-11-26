@@ -68,7 +68,7 @@ func waitIOUringRingsReleased(t *testing.T, h *ioUringTaskHarness, what string) 
 	t.Helper()
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := iouring.QuiesceForSave(nil, h.k, time.Second); err == nil {
+		if st := iouring.SandboxStats(h.k); st.Rings == 0 && st.Workers == 0 {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)

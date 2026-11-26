@@ -32,7 +32,7 @@ func waitQuiesceOrDump(t *testing.T, k *kernel.Kernel, timeout time.Duration, fi
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		if err := iouring.QuiesceForSave(nil, k, time.Second); err == nil {
+		if st := iouring.SandboxStats(k); st.Rings == 0 && st.Workers == 0 {
 			return true, ""
 		}
 		if time.Now().After(deadline) {
