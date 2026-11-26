@@ -53,6 +53,11 @@ func (cb *pollCallback) NotifyEvent(mask waiter.EventMask) {
 	if req.ring != nil {
 		reg = req.ring.registry
 	}
+	// Quiesce gate (M-2): when checkpoint quiesce is active, enterForeignCallback
+	// returns false and drops this wake without setting req.woken. The
+	// unconditional full rescan of every reqArmed request in resumeRingActive
+	// (save.go) is the sole recovery mechanism for wakes dropped here; never
+	// make that rescan conditional on req.woken.
 	if !reg.enterForeignCallback() {
 		return
 	}

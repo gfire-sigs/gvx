@@ -772,9 +772,11 @@ func resumeRingActive(sctx context.Context, r *Ring) {
 		}
 	}
 
-	// M-1 / M-2: Enqueue every armed request for one readiness pass so any
-	// source that became ready between quiesce and save delivers its CQE
-	// without needing another edge notification. For surviving POLL_ADD
+	// M-1 / M-2: Enqueue every armed request unconditionally for one readiness
+	// pass. pollCallback.NotifyEvent's quiesce gate (arm.go) drops late wakes
+	// while quiescing without setting req.woken, so this unconditional rescan
+	// is the sole recovery mechanism for wakes missed during quiesce or save;
+	// never make this loop conditional on req.woken. For surviving POLL_ADD
 	// requests whose owner task already exited, enqueue only if woken or
 	// currently ready so non-ready survivors stay parked.
 	for _, req := range armedReqs {
@@ -826,8 +828,13 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 	if reg == nil {
 		return
 	}
-	// A restored kernel whose Sandbox.Run was never called has no running
-	// timers, workers, SQPOLL pollers, or async helpers.
+	// D-5: A restored kernel whose Sandbox.Run (and therefore StartAfterRestore)
+	// never ran has zero active engine goroutines: Registry.afterLoad kept the
+	// worker dispatch gate closed and cbState quiescing, PrepareAfterRestore
+	// rebuilt only in-memory indices without spawning workers, SQPOLL pollers,
+	// timers, futex watchers, or async helpers, and loaded SampledTimers stay
+	// paused with no goroutine until Resume. Returning early here is therefore
+	// safe and leaves no goroutine referencing MemoryFile.
 	if reg.restoredPending.Load() != 0 {
 		return
 	}
