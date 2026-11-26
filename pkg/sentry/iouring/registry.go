@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	"context"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -74,8 +75,9 @@ func normalizeLimits(l Limits) (Limits, error) {
 	return l, nil
 }
 
-// Registry tracks per-Kernel io_uring limits, active ring counts, and
-// in-flight plus overflow CQE reservations.
+// Registry tracks per-Kernel io_uring limits, active ring counts, in-flight
+// plus overflow CQE reservations, per-task contexts, and the bounded worker
+// pool.
 //
 // +stateify savable
 type Registry struct {
@@ -89,11 +91,29 @@ type Registry struct {
 
 	// +checklocks:mu
 	inflight int
+
+	// +checklocks:mu
+	tasks map[*kernel.Task]*taskCtx
+
+	workers *workerPool `state:"nosave"`
+}
+
+func (reg *Registry) afterLoad(_ context.Context) {
+	reg.mu.Lock()
+	maxW := reg.limits.MaxWorkers
+	if reg.tasks == nil {
+		reg.tasks = make(map[*kernel.Task]*taskCtx)
+	}
+	reg.mu.Unlock()
+	reg.workers = newWorkerPool(maxW)
 }
 
 func newRegistry() *Registry {
+	def := DefaultLimits()
 	return &Registry{
-		limits: DefaultLimits(),
+		limits:  def,
+		tasks:   make(map[*kernel.Task]*taskCtx),
+		workers: newWorkerPool(def.MaxWorkers),
 	}
 }
 
@@ -121,7 +141,97 @@ func SetLimits(k *kernel.Kernel, l Limits) error {
 	reg.mu.Lock()
 	reg.limits = norm
 	reg.mu.Unlock()
+	reg.workers.setMaxWorkers(norm.MaxWorkers)
 	return nil
+}
+
+// lookupTaskCtx returns an existing per-task context for t without allocating.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) lookupTaskCtx(t *kernel.Task) *taskCtx {
+	if reg == nil || t == nil {
+		return nil
+	}
+	reg.mu.Lock()
+	tc := reg.tasks[t]
+	reg.mu.Unlock()
+	return tc
+}
+
+// acquireTaskCtx returns the per-task io_uring context for t with an active
+// reference that the caller must release via tc.release(reg).
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) acquireTaskCtx(t *kernel.Task) *taskCtx {
+	if reg == nil || t == nil {
+		return nil
+	}
+	for {
+		reg.mu.Lock()
+		if reg.tasks == nil {
+			reg.tasks = make(map[*kernel.Task]*taskCtx)
+		}
+		tc, ok := reg.tasks[t]
+		if !ok {
+			tc = newTaskCtx(t, reg)
+			reg.tasks[t] = tc
+		}
+		reg.mu.Unlock()
+
+		tc.mu.Lock()
+		if tc.pruned {
+			tc.mu.Unlock()
+			continue
+		}
+		tc.refs++
+		tc.mu.Unlock()
+		return tc
+	}
+}
+
+// pruneTaskCtxIfEmpty removes tc from reg.tasks when it holds no queued work,
+// no active wait channel, and no live references.
+//
+// Lock order: acquires tc.mu (rank 5) then leaf reg.mu.
+//
+// +checklocksexclude:tc.mu
+// +checklocksexclude:reg.mu
+func (reg *Registry) pruneTaskCtxIfEmpty(tc *taskCtx) {
+	if reg == nil || tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if !tc.isEmptyLocked() || tc.pruned {
+		tc.mu.Unlock()
+		return
+	}
+	tc.pruned = true
+	reg.mu.Lock()
+	if reg.tasks[tc.task] == tc {
+		delete(reg.tasks, tc.task)
+	}
+	reg.mu.Unlock()
+	tc.mu.Unlock()
+}
+
+// taskCtxCount returns the number of live per-task contexts for tests.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) taskCtxCount() int {
+	if reg == nil {
+		return 0
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return len(reg.tasks)
+}
+
+// workerCount returns active running and queued worker items for this sandbox.
+func (reg *Registry) workerCount() int {
+	if reg == nil || reg.workers == nil {
+		return 0
+	}
+	return reg.workers.activeCount()
 }
 
 // LimitsOf returns the active Limits for k, or DefaultLimits if k is nil.

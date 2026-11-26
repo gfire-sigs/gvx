@@ -1,0 +1,158 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/waiter"
+)
+
+// pollCallback implements waiter.EventListener for an armed io_uring request.
+// It obeys Invariant I7: it never runs an opcode body, never unregisters its
+// waiter, and acquires only taskCtx.mu and Task.taskWorkMu.
+type pollCallback struct {
+	req *Request
+}
+
+// NotifyEvent implements waiter.EventListener.NotifyEvent.
+func (cb *pollCallback) NotifyEvent(_ waiter.EventMask) {
+	req := cb.req
+	req.woken.Store(1)
+	if !req.tryEnqueueFromArmed() {
+		return
+	}
+	req.ownerTaskCtx.enqueue(req, false)
+}
+
+// armPoll registers req.waitEntry on req.file's waiter queue once and
+// transitions req from reqIssuing to reqArmed (or reqEnqueueing if readiness
+// is already present). req.waitEntry remains continuously registered across
+// subsequent task-work retries until Request.finalize detaches it.
+//
+// Precondition: caller owns req in reqIssuing state and holds no engine locks.
+func (req *Request) armPoll(ctx context.Context) {
+	file := req.file
+	mask := req.desc.PollMask
+	tc := req.ownerTaskCtx
+	if file == nil || mask == 0 || tc == nil {
+		req.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
+		return
+	}
+	if req.cancelled.Load() != 0 {
+		req.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
+		return
+	}
+
+	req.woken.Store(0)
+	req.waitCB.req = req
+	req.waitEntry.Init(&req.waitCB, mask)
+	if err := file.EventRegister(&req.waitEntry); err != nil {
+		req.finishFromIssuing(ctx, Result{Err: err}, true)
+		return
+	}
+	req.waitRegistered.Store(1)
+
+	fromSelf := ctx == tc.task
+
+	// Re-test readiness once while still exclusively owning reqIssuing (before
+	// cancel can run or drop req.file). Keep req.waitEntry registered so the
+	// upcoming task-work retry obeys the lost-wake-free retry invariant (N1).
+	if req.woken.Load() != 0 || file.Readiness(mask)&mask != 0 {
+		if req.cancelled.Load() != 0 {
+			req.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
+			return
+		}
+		if req.tryEnqueueFromIssuing() {
+			tc.enqueue(req, fromSelf)
+		}
+		return
+	}
+
+	if !req.tryArmFromIssuing() {
+		req.unregisterWaiterOnce()
+		return
+	}
+
+	// Post-publish re-reads close the race windows with NotifyEvent and cancel
+	// without touching req.file (which a concurrent cancel may already drop).
+	if req.cancelled.Load() != 0 {
+		req.cancel(ctx)
+		return
+	}
+	if req.woken.Load() != 0 {
+		if req.tryEnqueueFromArmed() {
+			tc.enqueue(req, fromSelf)
+		}
+	}
+}
+
+// rearmPoll parks req back into reqArmed after a task-work retry returns
+// ErrWouldBlock, keeping req.waitEntry continuously registered on req.file.
+//
+// Lost-wake-free retry invariant (N1):
+// req.waitEntry remains registered on req.file from initial armPoll until
+// Request.finalize. runQueuedTaskWork clears req.woken to 0 before calling
+// req.desc.Issue. Any NotifyEvent arriving during Issue or before
+// tryArmFromIssuing stores req.woken = 1 before attempting
+// tryEnqueueFromArmed. After tryArmFromIssuing publishes reqArmed, rearmPoll
+// re-reads req.woken: if NotifyEvent ran before publish, rearmPoll observes
+// req.woken == 1 and re-enqueues req; if NotifyEvent runs after publish,
+// NotifyEvent wins tryEnqueueFromArmed and enqueues req. Level Readiness is
+// not re-tested on retry, so a level-writable pipe that returns ErrWouldBlock
+// parks in reqArmed with zero spinning and zero worker-pool slots held.
+//
+// Callers of retry/re-arm helpers:
+//   - Request.armPoll: Ring.dispatchSQE, Request.rearmPoll (fallback if unregistered)
+//   - Request.rearmPoll: runQueuedTaskWork
+//   - pollCallback.NotifyEvent: target file waiter.Queue.Notify
+//   - Request.unregisterWaiterOnce: Request.finalize, Request.armPoll (failed CAS)
+//
+// Precondition: caller owns req in reqIssuing state and holds no engine locks.
+func (req *Request) rearmPoll(ctx context.Context) {
+	if req.waitRegistered.Load() == 0 {
+		req.armPoll(ctx)
+		return
+	}
+	tc := req.ownerTaskCtx
+	if tc == nil {
+		req.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
+		return
+	}
+	if req.cancelled.Load() != 0 {
+		req.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
+		return
+	}
+	if !req.tryArmFromIssuing() {
+		return
+	}
+	if req.cancelled.Load() != 0 {
+		req.cancel(ctx)
+		return
+	}
+	if req.woken.Load() != 0 {
+		if req.tryEnqueueFromArmed() {
+			tc.enqueue(req, ctx == tc.task)
+		}
+	}
+}
+
+// unregisterWaiterOnce detaches req.waitEntry from req.file at most once.
+// Never call it from inside NotifyEvent (where target waiter.Queue.mu is held).
+func (req *Request) unregisterWaiterOnce() {
+	if req.waitRegistered.Swap(0) == 1 && req.file != nil {
+		req.file.EventUnregister(&req.waitEntry)
+	}
+}

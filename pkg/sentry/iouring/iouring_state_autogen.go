@@ -8,6 +8,76 @@ import (
 	"z.gfire.dev/gvx/pkg/state"
 )
 
+func (id *capturedIdentity) StateTypeName() string {
+	return "pkg/sentry/iouring.capturedIdentity"
+}
+
+func (id *capturedIdentity) StateFields() []string {
+	return []string{
+		"k",
+		"tg",
+		"creds",
+		"mm",
+		"fdTable",
+		"root",
+		"wd",
+		"mntns",
+		"limits",
+		"futexMgr",
+		"memCgID",
+		"tgid",
+		"hasMM",
+		"hasFD",
+		"hasFS",
+		"hasMntNS",
+	}
+}
+
+func (id *capturedIdentity) beforeSave() {}
+
+// +checklocksignore
+func (id *capturedIdentity) StateSave(stateSinkObject state.Sink) {
+	id.beforeSave()
+	stateSinkObject.Save(0, &id.k)
+	stateSinkObject.Save(1, &id.tg)
+	stateSinkObject.Save(2, &id.creds)
+	stateSinkObject.Save(3, &id.mm)
+	stateSinkObject.Save(4, &id.fdTable)
+	stateSinkObject.Save(5, &id.root)
+	stateSinkObject.Save(6, &id.wd)
+	stateSinkObject.Save(7, &id.mntns)
+	stateSinkObject.Save(8, &id.limits)
+	stateSinkObject.Save(9, &id.futexMgr)
+	stateSinkObject.SaveUint32(10, &id.memCgID)
+	stateSinkObject.SaveInt32(11, &id.tgid)
+	stateSinkObject.SaveBool(12, &id.hasMM)
+	stateSinkObject.SaveBool(13, &id.hasFD)
+	stateSinkObject.SaveBool(14, &id.hasFS)
+	stateSinkObject.SaveBool(15, &id.hasMntNS)
+}
+
+func (id *capturedIdentity) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (id *capturedIdentity) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &id.k)
+	stateSourceObject.Load(1, &id.tg)
+	stateSourceObject.Load(2, &id.creds)
+	stateSourceObject.Load(3, &id.mm)
+	stateSourceObject.Load(4, &id.fdTable)
+	stateSourceObject.Load(5, &id.root)
+	stateSourceObject.Load(6, &id.wd)
+	stateSourceObject.Load(7, &id.mntns)
+	stateSourceObject.Load(8, &id.limits)
+	stateSourceObject.Load(9, &id.futexMgr)
+	stateSourceObject.LoadUint32(10, &id.memCgID)
+	stateSourceObject.LoadInt32(11, &id.tgid)
+	stateSourceObject.LoadBool(12, &id.hasMM)
+	stateSourceObject.LoadBool(13, &id.hasFD)
+	stateSourceObject.LoadBool(14, &id.hasFS)
+	stateSourceObject.LoadBool(15, &id.hasMntNS)
+}
+
 func (m *regionMappable) StateTypeName() string {
 	return "pkg/sentry/iouring.regionMappable"
 }
@@ -131,6 +201,7 @@ func (reg *Registry) StateFields() []string {
 		"limits",
 		"rings",
 		"inflight",
+		"tasks",
 	}
 }
 
@@ -142,15 +213,61 @@ func (reg *Registry) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &reg.limits)
 	stateSinkObject.SaveInt(1, &reg.rings)
 	stateSinkObject.SaveInt(2, &reg.inflight)
+	stateSinkObject.Save(3, &reg.tasks)
 }
-
-func (reg *Registry) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (reg *Registry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &reg.limits)
 	stateSourceObject.LoadInt(1, &reg.rings)
 	stateSourceObject.LoadInt(2, &reg.inflight)
+	stateSourceObject.Load(3, &reg.tasks)
+	stateSourceObject.AfterLoadTo(reg)
+}
+
+// +checklocksignore
+func (reg *Registry) StateAfterLoad(ctx context.Context) {
+	reg.afterLoad(ctx)
+}
+
+func (req *Request) StateTypeName() string {
+	return "pkg/sentry/iouring.Request"
+}
+
+func (req *Request) StateFields() []string {
+	return []string{
+		"SQE",
+		"args",
+		"ring",
+		"file",
+		"id",
+		"isRegular",
+	}
+}
+
+func (req *Request) beforeSave() {}
+
+// +checklocksignore
+func (req *Request) StateSave(stateSinkObject state.Sink) {
+	req.beforeSave()
+	stateSinkObject.Save(0, &req.SQE)
+	stateSinkObject.Save(1, &req.args)
+	stateSinkObject.Save(2, &req.ring)
+	stateSinkObject.Save(3, &req.file)
+	stateSinkObject.Save(4, &req.id)
+	stateSinkObject.SaveBool(5, &req.isRegular)
+}
+
+func (req *Request) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (req *Request) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &req.SQE)
+	stateSourceObject.Load(1, &req.args)
+	stateSourceObject.Load(2, &req.ring)
+	stateSourceObject.Load(3, &req.file)
+	stateSourceObject.Load(4, &req.id)
+	stateSourceObject.LoadBool(5, &req.isRegular)
 }
 
 func (r *Ring) StateTypeName() string {
@@ -163,6 +280,7 @@ func (r *Ring) StateFields() []string {
 		"FileDescriptionDefaultImpl",
 		"DentryMetadataFileDescriptionImpl",
 		"NoLockFD",
+		"k",
 		"registry",
 		"mem",
 		"sqEntries",
@@ -171,9 +289,14 @@ func (r *Ring) StateFields() []string {
 		"cqMask",
 		"flags",
 		"submitAll",
+		"singleIssuer",
+		"coopTaskrun",
+		"taskrunFlag",
+		"deferTaskrun",
 		"sqHead",
 		"sqDropped",
 		"disabled",
+		"issuerTask",
 		"eventFDFile",
 		"eventFD",
 		"eventFDAsync",
@@ -181,6 +304,7 @@ func (r *Ring) StateFields() []string {
 		"evfdLastCQTail",
 		"overflow",
 		"overflowHead",
+		"inflight",
 		"closed",
 		"cqQueue",
 	}
@@ -195,26 +319,33 @@ func (r *Ring) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &r.FileDescriptionDefaultImpl)
 	stateSinkObject.Save(2, &r.DentryMetadataFileDescriptionImpl)
 	stateSinkObject.Save(3, &r.NoLockFD)
-	stateSinkObject.Save(4, &r.registry)
-	stateSinkObject.Save(5, &r.mem)
-	stateSinkObject.SaveUint32(6, &r.sqEntries)
-	stateSinkObject.SaveUint32(7, &r.sqMask)
-	stateSinkObject.SaveUint32(8, &r.cqEntries)
-	stateSinkObject.SaveUint32(9, &r.cqMask)
-	stateSinkObject.SaveUint32(10, &r.flags)
-	stateSinkObject.SaveBool(11, &r.submitAll)
-	stateSinkObject.SaveUint32(12, &r.sqHead)
-	stateSinkObject.SaveUint32(13, &r.sqDropped)
-	stateSinkObject.SaveBool(14, &r.disabled)
-	stateSinkObject.Save(15, &r.eventFDFile)
-	stateSinkObject.Save(16, &r.eventFD)
-	stateSinkObject.SaveBool(17, &r.eventFDAsync)
-	stateSinkObject.SaveUint32(18, &r.cqTail)
-	stateSinkObject.SaveUint32(19, &r.evfdLastCQTail)
-	stateSinkObject.Save(20, &r.overflow)
-	stateSinkObject.SaveInt(21, &r.overflowHead)
-	stateSinkObject.SaveBool(22, &r.closed)
-	stateSinkObject.Save(23, &r.cqQueue)
+	stateSinkObject.Save(4, &r.k)
+	stateSinkObject.Save(5, &r.registry)
+	stateSinkObject.Save(6, &r.mem)
+	stateSinkObject.SaveUint32(7, &r.sqEntries)
+	stateSinkObject.SaveUint32(8, &r.sqMask)
+	stateSinkObject.SaveUint32(9, &r.cqEntries)
+	stateSinkObject.SaveUint32(10, &r.cqMask)
+	stateSinkObject.SaveUint32(11, &r.flags)
+	stateSinkObject.SaveBool(12, &r.submitAll)
+	stateSinkObject.SaveBool(13, &r.singleIssuer)
+	stateSinkObject.SaveBool(14, &r.coopTaskrun)
+	stateSinkObject.SaveBool(15, &r.taskrunFlag)
+	stateSinkObject.SaveBool(16, &r.deferTaskrun)
+	stateSinkObject.SaveUint32(17, &r.sqHead)
+	stateSinkObject.SaveUint32(18, &r.sqDropped)
+	stateSinkObject.SaveBool(19, &r.disabled)
+	stateSinkObject.Save(20, &r.issuerTask)
+	stateSinkObject.Save(21, &r.eventFDFile)
+	stateSinkObject.Save(22, &r.eventFD)
+	stateSinkObject.SaveBool(23, &r.eventFDAsync)
+	stateSinkObject.SaveUint32(24, &r.cqTail)
+	stateSinkObject.SaveUint32(25, &r.evfdLastCQTail)
+	stateSinkObject.Save(26, &r.overflow)
+	stateSinkObject.SaveInt(27, &r.overflowHead)
+	stateSinkObject.Save(28, &r.inflight)
+	stateSinkObject.SaveBool(29, &r.closed)
+	stateSinkObject.Save(30, &r.cqQueue)
 }
 
 // +checklocksignore
@@ -223,32 +354,79 @@ func (r *Ring) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(1, &r.FileDescriptionDefaultImpl)
 	stateSourceObject.Load(2, &r.DentryMetadataFileDescriptionImpl)
 	stateSourceObject.Load(3, &r.NoLockFD)
-	stateSourceObject.Load(4, &r.registry)
-	stateSourceObject.Load(5, &r.mem)
-	stateSourceObject.LoadUint32(6, &r.sqEntries)
-	stateSourceObject.LoadUint32(7, &r.sqMask)
-	stateSourceObject.LoadUint32(8, &r.cqEntries)
-	stateSourceObject.LoadUint32(9, &r.cqMask)
-	stateSourceObject.LoadUint32(10, &r.flags)
-	stateSourceObject.LoadBool(11, &r.submitAll)
-	stateSourceObject.LoadUint32(12, &r.sqHead)
-	stateSourceObject.LoadUint32(13, &r.sqDropped)
-	stateSourceObject.LoadBool(14, &r.disabled)
-	stateSourceObject.Load(15, &r.eventFDFile)
-	stateSourceObject.Load(16, &r.eventFD)
-	stateSourceObject.LoadBool(17, &r.eventFDAsync)
-	stateSourceObject.LoadUint32(18, &r.cqTail)
-	stateSourceObject.LoadUint32(19, &r.evfdLastCQTail)
-	stateSourceObject.Load(20, &r.overflow)
-	stateSourceObject.LoadInt(21, &r.overflowHead)
-	stateSourceObject.LoadBool(22, &r.closed)
-	stateSourceObject.Load(23, &r.cqQueue)
+	stateSourceObject.Load(4, &r.k)
+	stateSourceObject.Load(5, &r.registry)
+	stateSourceObject.Load(6, &r.mem)
+	stateSourceObject.LoadUint32(7, &r.sqEntries)
+	stateSourceObject.LoadUint32(8, &r.sqMask)
+	stateSourceObject.LoadUint32(9, &r.cqEntries)
+	stateSourceObject.LoadUint32(10, &r.cqMask)
+	stateSourceObject.LoadUint32(11, &r.flags)
+	stateSourceObject.LoadBool(12, &r.submitAll)
+	stateSourceObject.LoadBool(13, &r.singleIssuer)
+	stateSourceObject.LoadBool(14, &r.coopTaskrun)
+	stateSourceObject.LoadBool(15, &r.taskrunFlag)
+	stateSourceObject.LoadBool(16, &r.deferTaskrun)
+	stateSourceObject.LoadUint32(17, &r.sqHead)
+	stateSourceObject.LoadUint32(18, &r.sqDropped)
+	stateSourceObject.LoadBool(19, &r.disabled)
+	stateSourceObject.Load(20, &r.issuerTask)
+	stateSourceObject.Load(21, &r.eventFDFile)
+	stateSourceObject.Load(22, &r.eventFD)
+	stateSourceObject.LoadBool(23, &r.eventFDAsync)
+	stateSourceObject.LoadUint32(24, &r.cqTail)
+	stateSourceObject.LoadUint32(25, &r.evfdLastCQTail)
+	stateSourceObject.Load(26, &r.overflow)
+	stateSourceObject.LoadInt(27, &r.overflowHead)
+	stateSourceObject.Load(28, &r.inflight)
+	stateSourceObject.LoadBool(29, &r.closed)
+	stateSourceObject.Load(30, &r.cqQueue)
 	stateSourceObject.AfterLoadTo(r)
 }
 
 // +checklocksignore
 func (r *Ring) StateAfterLoad(ctx context.Context) {
 	r.afterLoad(ctx)
+}
+
+func (tc *taskCtx) StateTypeName() string {
+	return "pkg/sentry/iouring.taskCtx"
+}
+
+func (tc *taskCtx) StateFields() []string {
+	return []string{
+		"task",
+		"reg",
+		"pending",
+		"deferred",
+		"registered",
+		"refs",
+	}
+}
+
+func (tc *taskCtx) beforeSave() {}
+
+// +checklocksignore
+func (tc *taskCtx) StateSave(stateSinkObject state.Sink) {
+	tc.beforeSave()
+	stateSinkObject.Save(0, &tc.task)
+	stateSinkObject.Save(1, &tc.reg)
+	stateSinkObject.Save(2, &tc.pending)
+	stateSinkObject.Save(3, &tc.deferred)
+	stateSinkObject.SaveBool(4, &tc.registered)
+	stateSinkObject.SaveInt(5, &tc.refs)
+}
+
+func (tc *taskCtx) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (tc *taskCtx) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &tc.task)
+	stateSourceObject.Load(1, &tc.reg)
+	stateSourceObject.Load(2, &tc.pending)
+	stateSourceObject.Load(3, &tc.deferred)
+	stateSourceObject.LoadBool(4, &tc.registered)
+	stateSourceObject.LoadInt(5, &tc.refs)
 }
 
 func (w *WaitSpec) StateTypeName() string {
@@ -317,11 +495,14 @@ func (rb *waitRestartBlock) StateLoad(ctx context.Context, stateSourceObject sta
 }
 
 func init() {
+	state.RegisterNoHooks((*capturedIdentity)(nil))
 	state.RegisterNoHooks((*regionMappable)(nil))
 	state.RegisterNoHooks((*ringMem)(nil))
 	state.RegisterNoHooks((*Limits)(nil))
-	state.RegisterNoHooks((*Registry)(nil))
+	state.RegisterStruct((*Registry)(nil))
+	state.RegisterNoHooks((*Request)(nil))
 	state.RegisterStruct((*Ring)(nil))
+	state.RegisterNoHooks((*taskCtx)(nil))
 	state.RegisterNoHooks((*WaitSpec)(nil))
 	state.RegisterNoHooks((*waitRestartBlock)(nil))
 }

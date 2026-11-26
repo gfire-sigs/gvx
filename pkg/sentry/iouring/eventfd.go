@@ -159,3 +159,33 @@ func (r *Ring) flushEventFDSignal(ctx context.Context, async bool) {
 
 	_ = efd.Signal(1)
 }
+
+// signalEventFDForTaskWork signals the registered eventfd when DEFER_TASKRUN
+// or COOP_TASKRUN task work is pending, outside all engine locks. It obeys
+// IORING_CQ_EVENTFD_DISABLED and reports whether an eventfd was signaled.
+//
+// +checklocksexclude:r.tableMu
+func (r *Ring) signalEventFDForTaskWork(ctx context.Context) bool {
+	if r.mem.loadCQFlags()&linux.IORING_CQ_EVENTFD_DISABLED != 0 {
+		return false
+	}
+
+	r.tableMu.RLock()
+	file := r.eventFDFile
+	efd := r.eventFD
+	if file == nil || efd == nil {
+		r.tableMu.RUnlock()
+		return false
+	}
+	file.IncRef()
+	r.tableMu.RUnlock()
+	defer func() {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		file.DecRef(ctx)
+	}()
+
+	_ = efd.Signal(1)
+	return true
+}

@@ -46,6 +46,18 @@ type OpCaps uint32
 const (
 	// OpCapIOPrio permits a nonzero sqe.IoPrio field for the opcode.
 	OpCapIOPrio OpCaps = 1 << iota
+	// OpCapNeedFile instructs the engine to resolve sqe.Fd into req.File()
+	// before calling Issue.
+	OpCapNeedFile
+	// OpCapNeedPath instructs identity capture to retain FSContext root,
+	// working directory, and mount namespace references.
+	OpCapNeedPath
+	// OpCapNeedDataIO instructs identity capture to retain the caller's
+	// MemoryManager reference for user data buffer transfers.
+	OpCapNeedDataIO
+	// OpCapAllowRingFD permits an io_uring file descriptor as the target of
+	// the request without rejecting it to prevent reference cycles.
+	OpCapAllowRingFD
 )
 
 // PrepContext provides submit-time user memory copies and credentials to Prep.
@@ -59,9 +71,10 @@ type PrepContext interface {
 
 // IssueContext passes execution state to an opcode Issue callback.
 type IssueContext struct {
-	Ctx  context.Context
-	Task *kernel.Task
-	Ring *Ring
+	Ctx       context.Context
+	Task      *kernel.Task // Non-nil only on the owner task goroutine.
+	Ring      *Ring
+	IsRegular bool
 }
 
 // Result reports the outcome of one opcode Issue call.
@@ -75,22 +88,6 @@ type Result struct {
 // OpArgs owns submit-time copied arguments attached to a Request.
 type OpArgs interface {
 	Release(ctx context.Context)
-}
-
-// Request represents one copied and validated submission queue entry.
-type Request struct {
-	SQE  linux.IOUringSqe
-	args OpArgs
-}
-
-// SetArgs attaches submit-time arguments to req.
-func (req *Request) SetArgs(a OpArgs) {
-	req.args = a
-}
-
-// Args returns the submit-time arguments attached to req.
-func (req *Request) Args() OpArgs {
-	return req.args
 }
 
 // OpDesc describes one registered io_uring opcode.
@@ -154,12 +151,21 @@ func init() {
 			linux.IORING_SETUP_CLAMP |
 			linux.IORING_SETUP_SUBMIT_ALL |
 			linux.IORING_SETUP_R_DISABLED |
-			linux.IORING_SETUP_NO_SQARRAY,
+			linux.IORING_SETUP_NO_SQARRAY |
+			linux.IORING_SETUP_COOP_TASKRUN |
+			linux.IORING_SETUP_TASKRUN_FLAG |
+			linux.IORING_SETUP_SINGLE_ISSUER |
+			linux.IORING_SETUP_DEFER_TASKRUN,
 	)
 	AdvertiseFeatures(
 		linux.IORING_FEAT_SINGLE_MMAP |
 			linux.IORING_FEAT_NODROP |
-			linux.IORING_FEAT_EXT_ARG,
+			linux.IORING_FEAT_SUBMIT_STABLE |
+			linux.IORING_FEAT_RW_CUR_POS |
+			linux.IORING_FEAT_CUR_PERSONALITY |
+			linux.IORING_FEAT_FAST_POLL |
+			linux.IORING_FEAT_EXT_ARG |
+			linux.IORING_FEAT_NATIVE_WORKERS,
 	)
 	RegisterOp(linux.IORING_OP_NOP, OpDesc{
 		Name:  "NOP",

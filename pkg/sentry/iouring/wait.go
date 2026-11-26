@@ -72,10 +72,10 @@ func (r *Ring) SetWaitRestartBlock(t *kernel.Task, w WaitSpec) {
 	})
 }
 
-// Wait flushes queued overflow completions and blocks until at least
-// w.MinComplete CQEs are available in the CQ ring, the deadline expires, or t
-// is interrupted. On timeout or interruption with at least one CQE available,
-// Wait returns nil, matching Linux io_cqring_wait.
+// Wait drains pending task work, flushes queued overflow completions, and
+// blocks until at least w.MinComplete CQEs are available in the CQ ring, the
+// deadline expires, or t is interrupted. On timeout or interruption with at
+// least one CQE available, Wait returns nil, matching Linux io_cqring_wait.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
@@ -83,6 +83,18 @@ func (r *Ring) SetWaitRestartBlock(t *kernel.Task, w WaitSpec) {
 func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 	if r.isDisabled() {
 		return linuxerr.EBADFD
+	}
+	// On DEFER_TASKRUN rings, only the bound single issuer may wait for
+	// events because GETEVENTS runs deferred task work. Non-DEFER_TASKRUN
+	// SINGLE_ISSUER rings permit wait-only GETEVENTS from other threads.
+	if r.deferTaskrun {
+		if err := r.CheckSingleIssuer(t); err != nil {
+			return err
+		}
+	}
+
+	if existing := r.registry.lookupTaskCtx(t); existing != nil {
+		existing.drainEnter(t)
 	}
 
 	minComplete := min(w.MinComplete, r.cqEntries)
@@ -108,8 +120,25 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 	entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp)
 	r.cqQueue.EventRegister(&entry)
 	defer r.cqQueue.EventUnregister(&entry)
+	tc := r.registry.acquireTaskCtx(t)
+	if tc != nil {
+		tc.setEnterWakeCh(ch)
+		defer func() {
+			hasPending, deferredRings := tc.clearEnterWakeCh(ch)
+			if hasPending {
+				tc.drain(t, false)
+			}
+			for _, dr := range deferredRings {
+				dr.scheduleTaskWorkNotify()
+			}
+			tc.release(r.registry)
+		}()
+	}
 
 	for {
+		if tc != nil {
+			tc.drainEnter(t)
+		}
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
@@ -133,6 +162,9 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 			continue
 		}
 
+		if tc != nil {
+			tc.drainEnter(t)
+		}
 		// On timeout or interrupt, Linux returns 0 whenever at least one CQE
 		// is visible in the CQ ring.
 		r.mu.Lock()
@@ -166,6 +198,9 @@ func (r *Ring) Readiness(mask waiter.EventMask) waiter.EventMask {
 	r.mu.Lock()
 	cqReady := r.cqAvailableLocked() > 0 || r.overflowLenLocked() > 0
 	r.mu.Unlock()
+	if !cqReady && r.hasPendingTaskWork() {
+		cqReady = true
+	}
 
 	var ready waiter.EventMask
 	if sqHasRoom {

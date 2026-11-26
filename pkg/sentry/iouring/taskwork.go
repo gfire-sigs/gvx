@@ -1,0 +1,384 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"slices"
+
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sync"
+)
+
+// maxDrainPass bounds the number of queued task-work requests executed in a
+// single drain call so no guest input can keep a task goroutine spinning.
+const maxDrainPass = 256
+
+// taskCtx owns the pending io_uring task-work queue for one kernel.Task.
+//
+// Lock order: rank 5 (below target file waiter.Queue.mu, above Task.taskWorkMu
+// and leaf locks Registry.mu and Ring.taskrunMu).
+//
+// +stateify savable
+type taskCtx struct {
+	task *kernel.Task
+	reg  *Registry
+
+	mu sync.Mutex `state:"nosave"`
+
+	// pending holds queued requests that run via Task.RegisterWork or
+	// io_uring_enter(GETEVENTS).
+	//
+	// +checklocks:mu
+	pending []*Request
+
+	// deferred holds queued requests for DEFER_TASKRUN rings; they run only
+	// inside the owner's io_uring_enter(GETEVENTS).
+	//
+	// +checklocks:mu
+	deferred []*Request
+
+	// registered records whether this taskCtx is currently queued on
+	// task.RegisterWork.
+	//
+	// +checklocks:mu
+	registered bool
+
+	// refs counts live requests and active Ring.Wait calls pinning this entry
+	// in Registry.tasks.
+	//
+	// +checklocks:mu
+	refs int
+
+	// pruned marks an entry deleted from Registry.tasks so concurrent acquires
+	// retry and allocate a fresh entry.
+	//
+	// +checklocks:mu
+	pruned bool `state:"nosave"`
+
+	// enterWakeCh wakes an active Ring.Wait call on task without calling
+	// Task.Interrupt.
+	//
+	// +checklocks:mu
+	enterWakeCh chan struct{} `state:"nosave"`
+}
+
+var _ kernel.TaskWorker = (*taskCtx)(nil)
+
+func newTaskCtx(t *kernel.Task, reg *Registry) *taskCtx {
+	return &taskCtx{task: t, reg: reg}
+}
+
+// release drops one reference on tc and prunes tc from reg when idle.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) release(reg *Registry) {
+	if tc == nil {
+		return
+	}
+	if reg == nil {
+		reg = tc.reg
+	}
+	tc.mu.Lock()
+	if tc.refs > 0 {
+		tc.refs--
+	}
+	canPrune := tc.isEmptyLocked()
+	tc.mu.Unlock()
+	if canPrune && reg != nil {
+		reg.pruneTaskCtxIfEmpty(tc)
+	}
+}
+
+// +checklocks:tc.mu
+func (tc *taskCtx) isEmptyLocked() bool {
+	return len(tc.pending) == 0 && len(tc.deferred) == 0 && !tc.registered && tc.enterWakeCh == nil && tc.refs == 0
+}
+
+// setEnterWakeCh installs ch as the wakeup channel while t sleeps in Ring.Wait.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) setEnterWakeCh(ch chan struct{}) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.enterWakeCh = ch
+	hasWork := len(tc.pending) > 0 || len(tc.deferred) > 0
+	tc.mu.Unlock()
+	if hasWork && ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// clearEnterWakeCh detaches ch when Ring.Wait exits and reports whether
+// non-deferred pending task work remains and which DEFER_TASKRUN rings still
+// have queued deferred work so the caller can drain pending work and wake
+// ring pollers or eventfds for deferred work that raced with exit.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) clearEnterWakeCh(ch chan struct{}) (bool, []*Ring) {
+	if tc == nil {
+		return false, nil
+	}
+	tc.mu.Lock()
+	if tc.enterWakeCh == ch {
+		tc.enterWakeCh = nil
+	}
+	hasPending := len(tc.pending) > 0
+	var deferredRings []*Ring
+	for _, req := range tc.deferred {
+		if !slices.Contains(deferredRings, req.ring) {
+			deferredRings = append(deferredRings, req.ring)
+		}
+	}
+	tc.mu.Unlock()
+	return hasPending, deferredRings
+}
+
+// enqueue appends req to tc and notifies the owner according to the ring's
+// task-work delivery mode.
+//
+// Precondition: req is in reqEnqueueing state so a concurrent cancel cannot
+// complete req or allow Ring.Release to unmap ring memory until enqueue
+// publishes reqQueued via req.finishEnqueue.
+//
+// Lock invariant I7: acquires only leaf Ring.taskrunMu, tc.mu, and
+// Task.taskWorkMu.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
+	if tc == nil || tc.task == nil || req.cancelled.Load() != 0 {
+		req.finishEnqueue()
+		if req.cancelled.Load() != 0 {
+			go req.cancel(nil)
+		}
+		return
+	}
+	r := req.ring
+	r.incPendingTaskWork()
+
+	tc.mu.Lock()
+	if r.deferTaskrun {
+		tc.deferred = append(tc.deferred, req)
+		wakeCh := tc.enterWakeCh
+		req.finishEnqueue()
+		tc.mu.Unlock()
+		if req.cancelled.Load() != 0 {
+			go req.cancel(nil)
+		}
+		if wakeCh != nil {
+			select {
+			case wakeCh <- struct{}{}:
+			default:
+			}
+			return
+		}
+		r.scheduleTaskWorkNotify()
+		return
+	}
+
+	tc.pending = append(tc.pending, req)
+	needRegister := !tc.registered
+	if needRegister {
+		tc.registered = true
+	}
+	wakeCh := tc.enterWakeCh
+	req.finishEnqueue()
+	tc.mu.Unlock()
+
+	if req.cancelled.Load() != 0 {
+		go req.cancel(nil)
+	}
+	if needRegister {
+		tc.task.RegisterWork(tc)
+	}
+	if wakeCh != nil {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+		return
+	}
+	if fromSelf {
+		return
+	}
+	if r.coopTaskrun {
+		r.scheduleTaskWorkNotify()
+		// Match Linux TWA_SIGNAL_NO_IPI: skip interrupting a task running in
+		// application mode, but interrupt an owner executing in Sentry (about
+		// to block) or sleeping interruptibly, independent of ring pollers or
+		// eventfd registrations.
+		state := tc.task.TaskGoroutineState()
+		if state != kernel.TaskGoroutineRunningApp && state != kernel.TaskGoroutineNonexistent {
+			tc.task.Interrupt()
+		}
+		return
+	}
+	tc.task.Interrupt()
+}
+
+// TaskWork implements kernel.TaskWorker.TaskWork. It runs non-deferred pending
+// requests before t returns to user space.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) TaskWork(t *kernel.Task) {
+	tc.drain(t, false)
+}
+
+// drainEnter runs both regular and deferred pending task work on t inside
+// io_uring_enter(GETEVENTS).
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) drainEnter(t *kernel.Task) {
+	tc.drain(t, true)
+}
+
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) drain(t *kernel.Task, includeDeferred bool) {
+	if tc == nil {
+		return
+	}
+	ran := 0
+	for ran < maxDrainPass {
+		if t != nil && (t.Killed() || (ran > 0 && t.Interrupted())) {
+			break
+		}
+		tc.mu.Lock()
+		var batch []*Request
+		if len(tc.pending) > 0 {
+			batch = tc.pending
+			tc.pending = nil
+		}
+		tc.registered = false
+		if includeDeferred && len(tc.deferred) > 0 {
+			batch = append(batch, tc.deferred...)
+			tc.deferred = nil
+		}
+		tc.mu.Unlock()
+
+		if len(batch) == 0 {
+			break
+		}
+		stopIdx := len(batch)
+		for i, req := range batch {
+			if ran >= maxDrainPass || (t != nil && (t.Killed() || (ran > 0 && t.Interrupted()))) {
+				stopIdx = i
+				break
+			}
+			runQueuedTaskWork(t, req)
+			ran++
+		}
+		if stopIdx < len(batch) {
+			tc.requeueRemainder(batch[stopIdx:])
+			break
+		}
+	}
+	if tc.reg != nil {
+		tc.reg.pruneTaskCtxIfEmpty(tc)
+	}
+}
+
+// requeueRemainder returns unexecuted requests to tc when a drain pass hits
+// maxDrainPass or t.Interrupted() and re-registers TaskWork for non-deferred
+// entries.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) requeueRemainder(rem []*Request) {
+	if len(rem) == 0 {
+		return
+	}
+	var regPending []*Request
+	var defPending []*Request
+	for _, req := range rem {
+		if req.ring.deferTaskrun {
+			defPending = append(defPending, req)
+		} else {
+			regPending = append(regPending, req)
+		}
+	}
+	tc.mu.Lock()
+	if len(regPending) > 0 {
+		tc.pending = append(regPending, tc.pending...)
+	}
+	if len(defPending) > 0 {
+		tc.deferred = append(defPending, tc.deferred...)
+	}
+	needRegister := len(tc.pending) > 0 && !tc.registered
+	if needRegister {
+		tc.registered = true
+	}
+	wakeCh := tc.enterWakeCh
+	tc.mu.Unlock()
+	if needRegister && tc.task != nil {
+		tc.task.RegisterWork(tc)
+	}
+	if wakeCh != nil {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// runQueuedTaskWork executes one request dequeued from taskCtx on its owner
+// task goroutine.
+func runQueuedTaskWork(t *kernel.Task, req *Request) {
+	r := req.ring
+	if !r.vfsfd.TryIncRef() {
+		// Ring.Release is already cancelling every in-flight request.
+		return
+	}
+	defer r.vfsfd.DecRef(t)
+
+	r.decPendingTaskWork()
+
+	if !req.tryEnterIssuingFromQueued() {
+		// Cancel already won the single-winner transition into reqCompleting.
+		return
+	}
+
+	// Detect owner exit or execve address-space replacement before touching
+	// any user memory. Request.finalize detaches req.waitEntry.
+	if t == nil || (req.id.hasMM && t.MemoryManager() != req.id.mm) {
+		req.finishFromIssuing(t, Result{Err: linuxerr.ECANCELED}, true)
+		return
+	}
+	if req.cancelled.Load() != 0 {
+		req.finishFromIssuing(t, Result{Err: linuxerr.ECANCELED}, true)
+		return
+	}
+
+	// Clear req.woken before Issue while req.waitEntry stays registered on
+	// req.file so any NotifyEvent arriving during Issue or before rearmPoll
+	// publishes reqArmed is observed (lost-wake-free retry invariant N1).
+	req.woken.Store(0)
+
+	ic := &IssueContext{
+		Ctx:       t,
+		Task:      t,
+		Ring:      r,
+		IsRegular: req.isRegular,
+	}
+	res := req.desc.Issue(ic, req)
+	if linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) && req.desc.PollMask != 0 {
+		req.rearmPoll(t)
+		return
+	}
+	req.finishFromIssuing(t, res, true)
+}

@@ -43,7 +43,7 @@ func init() {
 }
 
 // +checklocksexclude:r.submitMu
-func registerEnableRings(_ *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+func registerEnableRings(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
 	if arg != 0 || nrArgs != 0 {
 		return 0, linuxerr.EINVAL
 	}
@@ -52,12 +52,22 @@ func registerEnableRings(_ *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint
 	if !r.disabled {
 		return 0, linuxerr.EBADFD
 	}
+	if r.singleIssuer && r.issuerTask == nil {
+		r.issuerTask = t
+	}
 	r.disabled = false
 	return 0, nil
 }
 
 // Register dispatches one io_uring_register(2) operation against r.
+//
+// +checklocksexclude:r.submitMu
 func (r *Ring) Register(t *kernel.Task, op uint32, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if op != linux.IORING_REGISTER_ENABLE_RINGS {
+		if err := r.CheckSingleIssuer(t); err != nil {
+			return 0, err
+		}
+	}
 	fn, ok := registerOpTable[op]
 	if !ok {
 		return 0, linuxerr.EINVAL

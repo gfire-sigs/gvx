@@ -213,7 +213,12 @@ func testProbeExact() error {
 		if int(op.Op) != i {
 			return fmt.Errorf("ops[%d].Op = %d, want %d", i, op.Op, i)
 		}
-		wantSupported := i == ioRingOpNOP
+		wantSupported := i == ioRingOpNOP ||
+			i == ioRingOpReadv ||
+			i == ioRingOpWritev ||
+			i == ioRingOpFsync ||
+			i == ioRingOpRead ||
+			i == ioRingOpWrite
 		gotSupported := op.Flags&ioUringOpSupported != 0
 		if gotSupported != wantSupported {
 			return fmt.Errorf("ops[%d].Flags = %#x, want supported=%v", i, op.Flags, wantSupported)

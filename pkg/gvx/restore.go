@@ -863,6 +863,12 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		}
 		return cleanup(errors.Join(loadErr, waitErr, closeErr))
 	}
+	if k.IOUringEnabled != sb.cfg.IOUring.Enabled {
+		if tk := k.Timekeeper(); tk != nil {
+			tk.Destroy()
+		}
+		return cleanup(fmt.Errorf("%w: restore IOUring.Enabled (%v) disagrees with checkpointed kernel (%v)", ErrInvalidConfig, sb.cfg.IOUring.Enabled, k.IOUringEnabled))
+	}
 
 	k.IncCheckpointGenOnRestore()
 	sb.restoredKernel = k

@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	gvisorctx "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -48,15 +49,28 @@ type Ring struct {
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
 
+	k        *kernel.Kernel
 	registry *Registry
 	mem      ringMem
 
-	sqEntries uint32
-	sqMask    uint32
-	cqEntries uint32
-	cqMask    uint32
-	flags     uint32
-	submitAll bool
+	sqEntries    uint32
+	sqMask       uint32
+	cqEntries    uint32
+	cqMask       uint32
+	flags        uint32
+	submitAll    bool
+	singleIssuer bool
+	coopTaskrun  bool
+	taskrunFlag  bool
+	deferTaskrun bool
+
+	// taskrunMu is a leaf lock serializing pendingTaskWork and atomic
+	// IORING_SQ_TASKRUN flag updates so clear and set never race.
+	taskrunMu sync.Mutex `state:"nosave"`
+	// +checklocks:taskrunMu
+	pendingTaskWork int `state:"nosave"`
+
+	deferNotifyPending atomicbitops.Uint32 `state:"nosave"`
 
 	submitMu sync.Mutex `state:"nosave"`
 	// +checklocks:submitMu
@@ -65,6 +79,8 @@ type Ring struct {
 	sqDropped uint32
 	// +checklocks:submitMu
 	disabled bool
+	// +checklocks:submitMu
+	issuerTask *kernel.Task
 
 	tableMu sync.RWMutex `state:"nosave"`
 	// +checklocks:tableMu
@@ -84,7 +100,11 @@ type Ring struct {
 	// +checklocks:mu
 	overflowHead int
 	// +checklocks:mu
+	inflight []*Request
+	// +checklocks:mu
 	closed bool
+
+	inflightWG sync.WaitGroup `state:"nosave"`
 
 	cqQueue waiter.Queue
 }
@@ -121,6 +141,13 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 		}
 	}
 	if params.Flags&^allowedSetupMask != 0 {
+		return nil, linuxerr.EINVAL
+	}
+	if params.Flags&linux.IORING_SETUP_DEFER_TASKRUN != 0 && params.Flags&linux.IORING_SETUP_SINGLE_ISSUER == 0 {
+		return nil, linuxerr.EINVAL
+	}
+	if params.Flags&linux.IORING_SETUP_TASKRUN_FLAG != 0 &&
+		params.Flags&(linux.IORING_SETUP_COOP_TASKRUN|linux.IORING_SETUP_DEFER_TASKRUN) == 0 {
 		return nil, linuxerr.EINVAL
 	}
 
@@ -221,7 +248,14 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 	cqOff := linux.PreComputedIOCqRingOffsets()
 	cqOff.Cqes = uint32(cqesOffset)
 
+	disabled := params.Flags&linux.IORING_SETUP_R_DISABLED != 0
+	var issuerTask *kernel.Task
+	if params.Flags&linux.IORING_SETUP_SINGLE_ISSUER != 0 && !disabled {
+		issuerTask = kernel.TaskFromContext(ctx)
+	}
+
 	r := &Ring{
+		k:        k,
 		registry: reg,
 		mem: ringMem{
 			mf: mf,
@@ -239,13 +273,18 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 			sqOff:         sqOff,
 			cqOff:         cqOff,
 		},
-		sqEntries: numSqEntries,
-		sqMask:    numSqEntries - 1,
-		cqEntries: numCqEntries,
-		cqMask:    numCqEntries - 1,
-		flags:     params.Flags,
-		submitAll: params.Flags&linux.IORING_SETUP_SUBMIT_ALL != 0,
-		disabled:  params.Flags&linux.IORING_SETUP_R_DISABLED != 0,
+		sqEntries:    numSqEntries,
+		sqMask:       numSqEntries - 1,
+		cqEntries:    numCqEntries,
+		cqMask:       numCqEntries - 1,
+		flags:        params.Flags,
+		submitAll:    params.Flags&linux.IORING_SETUP_SUBMIT_ALL != 0,
+		singleIssuer: params.Flags&linux.IORING_SETUP_SINGLE_ISSUER != 0,
+		coopTaskrun:  params.Flags&linux.IORING_SETUP_COOP_TASKRUN != 0,
+		taskrunFlag:  params.Flags&linux.IORING_SETUP_TASKRUN_FLAG != 0,
+		deferTaskrun: params.Flags&linux.IORING_SETUP_DEFER_TASKRUN != 0,
+		disabled:     disabled,
+		issuerTask:   issuerTask,
 	}
 	r.mem.bindHostWriteNoter()
 
@@ -334,16 +373,129 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.mu.Lock()
 	r.closed = true
+	inflight := append([]*Request(nil), r.inflight...)
 	remainingOverflow := r.overflowLenLocked()
 	r.overflow = nil
 	r.overflowHead = 0
 	r.mu.Unlock()
+
+	for _, req := range inflight {
+		req.cancel(ctx)
+	}
+	r.inflightWG.Wait()
 
 	r.registry.releaseInflight(remainingOverflow)
 	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.clearEventFD(ctx)
 	r.mem.release()
 	r.registry.releaseRing()
+}
+
+// CheckSingleIssuer enforces IORING_SETUP_SINGLE_ISSUER for t, returning EEXIST
+// when t differs from the bound creator (or enabler under R_DISABLED).
+//
+// +checklocksexclude:r.submitMu
+func (r *Ring) CheckSingleIssuer(t *kernel.Task) error {
+	if !r.singleIssuer || t == nil {
+		return nil
+	}
+	r.submitMu.Lock()
+	defer r.submitMu.Unlock()
+	return r.checkSingleIssuerLocked(t)
+}
+
+// +checklocks:r.submitMu
+func (r *Ring) checkSingleIssuerLocked(t *kernel.Task) error {
+	if !r.singleIssuer || t == nil {
+		return nil
+	}
+	if r.issuerTask == nil {
+		r.issuerTask = t
+		return nil
+	}
+	if r.issuerTask != t {
+		return linuxerr.EEXIST
+	}
+	return nil
+}
+
+// incPendingTaskWork increments the ring's pending task-work count and sets
+// IORING_SQ_TASKRUN when TASKRUN_FLAG is configured.
+//
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) incPendingTaskWork() {
+	if !r.taskrunFlag && !r.deferTaskrun && !r.coopTaskrun {
+		return
+	}
+	r.taskrunMu.Lock()
+	r.pendingTaskWork++
+	if r.taskrunFlag && r.pendingTaskWork == 1 {
+		r.mem.orSQFlags(linux.IORING_SQ_TASKRUN)
+	}
+	r.taskrunMu.Unlock()
+}
+
+// decPendingTaskWork decrements the ring's pending task-work count and clears
+// IORING_SQ_TASKRUN when the count reaches zero.
+//
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) decPendingTaskWork() {
+	if !r.taskrunFlag && !r.deferTaskrun && !r.coopTaskrun {
+		return
+	}
+	r.taskrunMu.Lock()
+	if r.pendingTaskWork > 0 {
+		r.pendingTaskWork--
+		if r.taskrunFlag && r.pendingTaskWork == 0 {
+			r.mem.andNotSQFlags(linux.IORING_SQ_TASKRUN)
+		}
+	}
+	r.taskrunMu.Unlock()
+}
+
+// hasPendingTaskWork reports whether this DEFER_TASKRUN or COOP_TASKRUN ring
+// has pending task work waiting to execute.
+//
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) hasPendingTaskWork() bool {
+	if !r.deferTaskrun && !r.coopTaskrun {
+		return false
+	}
+	r.taskrunMu.Lock()
+	pending := r.pendingTaskWork > 0
+	r.taskrunMu.Unlock()
+	return pending
+}
+
+// scheduleTaskWorkNotify wakes ring pollers and any registered eventfd outside
+// waiter.Queue.mu (Invariant I7).
+func (r *Ring) scheduleTaskWorkNotify() {
+	if !r.deferNotifyPending.CompareAndSwap(0, 1) {
+		return
+	}
+	if !r.vfsfd.TryIncRef() {
+		r.deferNotifyPending.Store(0)
+		return
+	}
+	go r.runTaskWorkNotify()
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) runTaskWorkNotify() {
+	ctx := gvisorctx.Background()
+	if r.k != nil {
+		ctx = r.k.SupervisorContext()
+	}
+	defer r.vfsfd.DecRef(ctx)
+	r.deferNotifyPending.Store(0)
+	if !r.hasPendingTaskWork() {
+		return
+	}
+	r.wakeCQWaiters()
+	r.signalEventFDForTaskWork(ctx)
 }
 
 // isDisabled reports whether the ring is in the R_DISABLED state.

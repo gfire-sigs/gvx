@@ -214,12 +214,10 @@ func TestNewRejectsUnsupportedSetupFlags(t *testing.T) {
 		{"SQPOLL", linux.IORING_SETUP_SQPOLL},
 		{"SQ_AFF", linux.IORING_SETUP_SQ_AFF},
 		{"ATTACH_WQ", linux.IORING_SETUP_ATTACH_WQ},
-		{"COOP_TASKRUN", linux.IORING_SETUP_COOP_TASKRUN},
-		{"TASKRUN_FLAG", linux.IORING_SETUP_TASKRUN_FLAG},
+		{"TASKRUN_FLAG without COOP or DEFER", linux.IORING_SETUP_TASKRUN_FLAG},
 		{"SQE128", linux.IORING_SETUP_SQE128},
 		{"CQE32", linux.IORING_SETUP_CQE32},
-		{"SINGLE_ISSUER", linux.IORING_SETUP_SINGLE_ISSUER},
-		{"DEFER_TASKRUN", linux.IORING_SETUP_DEFER_TASKRUN},
+		{"DEFER_TASKRUN without SINGLE_ISSUER", linux.IORING_SETUP_DEFER_TASKRUN},
 		{"NO_MMAP", linux.IORING_SETUP_NO_MMAP},
 		{"REGISTERED_FD_ONLY", linux.IORING_SETUP_REGISTERED_FD_ONLY},
 		{"HYBRID_IOPOLL", linux.IORING_SETUP_HYBRID_IOPOLL},
@@ -362,7 +360,14 @@ func TestNewParamsDescribeMappableRegions(t *testing.T) {
 				fd.DecRef(ctx)
 				t.Fatalf("entries = (%d, %d), want (8, 16)", params.SqEntries, params.CqEntries)
 			}
-			wantFeats := uint32(linux.IORING_FEAT_SINGLE_MMAP | linux.IORING_FEAT_NODROP | linux.IORING_FEAT_EXT_ARG)
+			wantFeats := uint32(linux.IORING_FEAT_SINGLE_MMAP |
+				linux.IORING_FEAT_NODROP |
+				linux.IORING_FEAT_SUBMIT_STABLE |
+				linux.IORING_FEAT_RW_CUR_POS |
+				linux.IORING_FEAT_CUR_PERSONALITY |
+				linux.IORING_FEAT_FAST_POLL |
+				linux.IORING_FEAT_EXT_ARG |
+				linux.IORING_FEAT_NATIVE_WORKERS)
 			if params.Features != wantFeats {
 				t.Errorf("Features = %#x, want %#x", params.Features, wantFeats)
 			}

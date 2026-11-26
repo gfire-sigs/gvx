@@ -32,7 +32,8 @@ func QuiesceForSave(_ context.Context, k *kernel.Kernel, _ time.Duration) error 
 	if k == nil {
 		return nil
 	}
-	if registryFor(k).ringCount() > 0 {
+	reg := registryFor(k)
+	if reg.ringCount() > 0 || reg.workerCount() > 0 {
 		return ErrBusy
 	}
 	return nil

@@ -78,6 +78,15 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("DONE")
+	case "worker-inflight":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: iouringprobe worker-inflight <capped|ok>")
+			os.Exit(2)
+		}
+		if !runWorkerInflight(os.Args[2]) {
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
 	default:
 		area := os.Args[1]
 		if !runArea(area) {

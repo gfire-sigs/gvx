@@ -1,0 +1,353 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package linux
+
+import (
+	"io"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
+)
+
+const (
+	// maxIOUringRWCount matches Linux MAX_RW_COUNT (0x7ffff000).
+	maxIOUringRWCount = 0x7ffff000
+	// rwfNowait matches Linux RWF_NOWAIT (0x00000008), omitted from upstream
+	// pkg/abi/linux/file.go.
+	rwfNowait = 0x00000008
+)
+
+// rwArgs holds submit-time copied buffer ranges and options for READ, WRITE,
+// READV, and WRITEV requests.
+//
+// +stateify savable
+type rwArgs struct {
+	Ranges  []hostarch.AddrRange
+	Offset  int64
+	RWFlags uint32
+}
+
+func (*rwArgs) Release(context.Context) {}
+
+// fsyncArgs holds submit-time options for FSYNC requests.
+//
+// +stateify savable
+type fsyncArgs struct {
+	DataOnly bool
+}
+
+func (*fsyncArgs) Release(context.Context) {}
+
+func init() {
+	iouring.RegisterOp(linux.IORING_OP_READ, iouring.OpDesc{
+		Name:     "READ",
+		Class:    iouring.ClassWorker,
+		PollMask: eventMaskRead,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Prep:     prepIOUringRW,
+		Issue:    issueIOUringRead,
+	})
+	iouring.RegisterOp(linux.IORING_OP_WRITE, iouring.OpDesc{
+		Name:     "WRITE",
+		Class:    iouring.ClassWorker,
+		PollMask: eventMaskWrite,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Prep:     prepIOUringRW,
+		Issue:    issueIOUringWrite,
+	})
+	iouring.RegisterOp(linux.IORING_OP_READV, iouring.OpDesc{
+		Name:     "READV",
+		Class:    iouring.ClassWorker,
+		PollMask: eventMaskRead,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Prep:     prepIOUringRWV,
+		Issue:    issueIOUringRead,
+	})
+	iouring.RegisterOp(linux.IORING_OP_WRITEV, iouring.OpDesc{
+		Name:     "WRITEV",
+		Class:    iouring.ClassWorker,
+		PollMask: eventMaskWrite,
+		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Prep:     prepIOUringRWV,
+		Issue:    issueIOUringWrite,
+	})
+	iouring.RegisterOp(linux.IORING_OP_FSYNC, iouring.OpDesc{
+		Name:  "FSYNC",
+		Class: iouring.ClassWorker,
+		Caps:  iouring.OpCapNeedFile,
+		Prep:  prepIOUringFsync,
+		Issue: issueIOUringFsync,
+	})
+}
+
+func prepIOUringRW(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	if sqe.BufIndexOrGroup != 0 {
+		return linuxerr.EINVAL
+	}
+	length := uint64(sqe.Len)
+	if length > maxIOUringRWCount {
+		length = maxIOUringRWCount
+	}
+	var ranges []hostarch.AddrRange
+	if length > 0 {
+		addr := hostarch.Addr(sqe.AddrOrSpliceOff)
+		ar, ok := addr.ToRange(length)
+		if !ok {
+			return linuxerr.EFAULT
+		}
+		ranges = []hostarch.AddrRange{ar}
+	}
+	req.SetArgs(&rwArgs{
+		Ranges:  ranges,
+		Offset:  int64(sqe.OffOrAddrOrCmdOp),
+		RWFlags: sqe.OpFlags(),
+	})
+	return nil
+}
+
+func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	if sqe.BufIndexOrGroup != 0 {
+		return linuxerr.EINVAL
+	}
+	iovcnt := int(sqe.Len)
+	if iovcnt < 0 || iovcnt > linux.UIO_MAXIOV {
+		return linuxerr.EINVAL
+	}
+	// Copy every struct iovec at submit time to satisfy IORING_FEAT_SUBMIT_STABLE.
+	ranges, err := pc.CopyInIovecs(hostarch.Addr(sqe.AddrOrSpliceOff), iovcnt)
+	if err != nil {
+		return err
+	}
+	req.SetArgs(&rwArgs{
+		Ranges:  ranges,
+		Offset:  int64(sqe.OffOrAddrOrCmdOp),
+		RWFlags: sqe.OpFlags(),
+	})
+	return nil
+}
+
+func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
+	file := req.File()
+	if file == nil {
+		return iouring.Result{Err: linuxerr.EBADF}
+	}
+	args, ok := req.Args().(*rwArgs)
+	if !ok || args == nil {
+		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	uio := req.DataIO()
+	if uio == nil && len(args.Ranges) > 0 {
+		return iouring.Result{Err: linuxerr.EFAULT}
+	}
+	dst := usermem.IOSequence{
+		IO:    uio,
+		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
+	}
+	nowait := args.RWFlags&rwfNowait != 0
+	opts := vfs.ReadOptions{Flags: args.RWFlags &^ rwfNowait}
+	useCurPos := args.Offset == -1 || file.Options().DenyPRead
+	if !useCurPos && args.Offset < 0 {
+		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+
+	if ic.IsRegular {
+		total, err := readRegularLoop(ic.Ctx, file, dst, args.Offset, useCurPos, opts)
+		if total > 0 {
+			return iouring.Result{Res: int32(total)}
+		}
+		if err == io.EOF {
+			return iouring.Result{Res: 0}
+		}
+		return iouring.Result{Err: err}
+	}
+
+	var (
+		n   int64
+		err error
+	)
+	if useCurPos {
+		n, err = file.Read(ic.Ctx, dst, opts)
+	} else {
+		n, err = file.PRead(ic.Ctx, dst, args.Offset, opts)
+	}
+	if n > 0 {
+		return iouring.Result{Res: int32(n)}
+	}
+	if err == io.EOF {
+		return iouring.Result{Res: 0}
+	}
+	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		if nowait {
+			return iouring.Result{Err: linuxerr.EAGAIN}
+		}
+		return iouring.Result{Err: linuxerr.ErrWouldBlock}
+	}
+	return iouring.Result{Err: err}
+}
+
+func readRegularLoop(ctx context.Context, file *vfs.FileDescription, dst usermem.IOSequence, offset int64, useCurPos bool, opts vfs.ReadOptions) (int64, error) {
+	var total int64
+	for {
+		var (
+			n   int64
+			err error
+		)
+		if useCurPos {
+			n, err = file.Read(ctx, dst, opts)
+		} else {
+			n, err = file.PRead(ctx, dst, offset+total, opts)
+		}
+		total += n
+		dst = dst.DropFirst64(n)
+		if err != nil || n == 0 || dst.NumBytes() == 0 {
+			return total, err
+		}
+	}
+}
+
+func issueIOUringWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
+	file := req.File()
+	if file == nil {
+		return iouring.Result{Err: linuxerr.EBADF}
+	}
+	args, ok := req.Args().(*rwArgs)
+	if !ok || args == nil {
+		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	uio := req.DataIO()
+	if uio == nil && len(args.Ranges) > 0 {
+		return iouring.Result{Err: linuxerr.EFAULT}
+	}
+	src := usermem.IOSequence{
+		IO:    uio,
+		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
+	}
+	nowait := args.RWFlags&rwfNowait != 0
+	opts := vfs.WriteOptions{Flags: args.RWFlags &^ rwfNowait}
+	useCurPos := args.Offset == -1 || file.Options().DenyPWrite
+	if !useCurPos && args.Offset < 0 {
+		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+
+	if ic.IsRegular {
+		total, err := writeRegularLoop(ic.Ctx, file, src, args.Offset, useCurPos, opts)
+		if total > 0 {
+			return iouring.Result{Res: int32(total)}
+		}
+		if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
+			sendIOUringSignal(ic, linux.SIGXFSZ)
+			return iouring.Result{Err: linuxerr.EFBIG}
+		}
+		return iouring.Result{Err: err}
+	}
+
+	var (
+		n   int64
+		err error
+	)
+	if useCurPos {
+		n, err = file.Write(ic.Ctx, src, opts)
+	} else {
+		n, err = file.PWrite(ic.Ctx, src, args.Offset, opts)
+	}
+	if n > 0 {
+		return iouring.Result{Res: int32(n)}
+	}
+	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
+		sendIOUringSignal(ic, linux.SIGXFSZ)
+		return iouring.Result{Err: linuxerr.EFBIG}
+	}
+	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		if nowait {
+			return iouring.Result{Err: linuxerr.EAGAIN}
+		}
+		return iouring.Result{Err: linuxerr.ErrWouldBlock}
+	}
+	return iouring.Result{Err: err}
+}
+
+func sendIOUringSignal(ic *iouring.IssueContext, sig linux.Signal) {
+	if ic.Task != nil {
+		ic.Task.SendSignal(kernel.SignalInfoNoInfo(sig, ic.Task, ic.Task))
+		return
+	}
+	if fn := linux.SignalNoInfoFuncFromContext(ic.Ctx); fn != nil {
+		_ = fn(sig)
+	}
+}
+
+func writeRegularLoop(ctx context.Context, file *vfs.FileDescription, src usermem.IOSequence, offset int64, useCurPos bool, opts vfs.WriteOptions) (int64, error) {
+	var total int64
+	for {
+		var (
+			n   int64
+			err error
+		)
+		if useCurPos {
+			n, err = file.Write(ctx, src, opts)
+		} else {
+			n, err = file.PWrite(ctx, src, offset+total, opts)
+		}
+		total += n
+		src = src.DropFirst64(n)
+		if err != nil || n == 0 || src.NumBytes() == 0 {
+			return total, err
+		}
+	}
+}
+
+func prepIOUringFsync(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	if sqe.AddrOrSpliceOff != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+		return linuxerr.EINVAL
+	}
+	flags := sqe.OpFlags()
+	if flags&^linux.IORING_FSYNC_DATASYNC != 0 {
+		return linuxerr.EINVAL
+	}
+	req.SetArgs(&fsyncArgs{
+		DataOnly: flags&linux.IORING_FSYNC_DATASYNC != 0,
+	})
+	return nil
+}
+
+func issueIOUringFsync(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
+	file := req.File()
+	if file == nil {
+		return iouring.Result{Err: linuxerr.EBADF}
+	}
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return iouring.Result{Err: linuxerr.EBADF}
+	}
+	args, ok := req.Args().(*fsyncArgs)
+	if !ok || args == nil {
+		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	var err error
+	if args.DataOnly {
+		err = file.SyncData(ic.Ctx)
+	} else {
+		err = file.Sync(ic.Ctx)
+	}
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	return iouring.Result{Res: 0}
+}

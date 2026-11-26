@@ -32,19 +32,28 @@ const (
 
 // io_uring_setup flags.
 const (
-	ioRingSetupIOPoll    = 1 << 0
-	ioRingSetupCQSize    = 1 << 3
-	ioRingSetupClamp     = 1 << 4
-	ioRingSetupRDisabled = 1 << 6
-	ioRingSetupSubmitAll = 1 << 7
-	ioRingSetupNoSQArray = 1 << 16
+	ioRingSetupIOPoll       = 1 << 0
+	ioRingSetupCQSize       = 1 << 3
+	ioRingSetupClamp        = 1 << 4
+	ioRingSetupRDisabled    = 1 << 6
+	ioRingSetupSubmitAll    = 1 << 7
+	ioRingSetupCoopTaskrun  = 1 << 8
+	ioRingSetupTaskrunFlag  = 1 << 9
+	ioRingSetupSingleIssuer = 1 << 12
+	ioRingSetupDeferTaskrun = 1 << 13
+	ioRingSetupNoSQArray    = 1 << 16
 )
 
 // io_uring_params.features bits.
 const (
-	ioRingFeatSingleMMap = 1 << 0
-	ioRingFeatNoDrop     = 1 << 1
-	ioRingFeatExtArg     = 1 << 8
+	ioRingFeatSingleMMap     = 1 << 0
+	ioRingFeatNoDrop         = 1 << 1
+	ioRingFeatSubmitStable   = 1 << 2
+	ioRingFeatRWCurPos       = 1 << 3
+	ioRingFeatCurPersonality = 1 << 4
+	ioRingFeatFastPoll       = 1 << 5
+	ioRingFeatExtArg         = 1 << 8
+	ioRingFeatNativeWorkers  = 1 << 9
 )
 
 // io_uring_enter flags.
@@ -63,14 +72,31 @@ const (
 // Ring header flag bits.
 const (
 	ioRingSQCQOverflow      = 1 << 1
+	ioRingSQTaskrun         = 1 << 2
 	ioRingCQEventFDDisabled = 1 << 0
+)
+
+// SQE flags.
+const (
+	ioSQEAsync = 1 << 4
 )
 
 // io_uring_op values.
 const (
-	ioRingOpNOP  = 0
-	ioRingOpPipe = 62
-	ioRingOpLast = 63
+	ioRingOpNOP    = 0
+	ioRingOpReadv  = 1
+	ioRingOpWritev = 2
+	ioRingOpFsync  = 3
+	ioRingOpRead   = 22
+	ioRingOpWrite  = 23
+	ioRingOpPipe   = 62
+	ioRingOpLast   = 63
+)
+
+// Opcode-specific flags.
+const (
+	ioRingFsyncDatasync = 1 << 0
+	rwfNowait           = 0x00000008
 )
 
 // io_uring_register opcodes and probe flags.

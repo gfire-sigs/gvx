@@ -1,0 +1,364 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"time"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/futex"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
+	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/sync"
+	"z.gfire.dev/gvx/pkg/waiter"
+)
+
+// capturedIdentity snapshots the submitter's execution identity at submit time
+// so worker goroutines and deferred completions run with submit-time
+// credentials and memory without touching a potentially exited Task.
+//
+// +stateify savable
+type capturedIdentity struct {
+	k        *kernel.Kernel
+	tg       *kernel.ThreadGroup
+	creds    *auth.Credentials
+	mm       *mm.MemoryManager
+	fdTable  *kernel.FDTable
+	root     vfs.VirtualDentry
+	wd       vfs.VirtualDentry
+	mntns    *vfs.MountNamespace
+	limits   *limits.LimitSet
+	futexMgr *futex.Manager
+	memCgID  uint32
+	tgid     int32
+
+	hasMM    bool
+	hasFD    bool
+	hasFS    bool
+	hasMntNS bool
+}
+
+// captureIdentity snapshots t's identity and acquires references on its memory
+// manager, file table, and filesystem context as requested.
+func captureIdentity(ctx context.Context, t *kernel.Task, holdMM, holdFD, holdFS bool) (capturedIdentity, error) {
+	if t == nil {
+		id := capturedIdentity{
+			k:     kernel.KernelFromContext(ctx),
+			creds: auth.CredentialsFromContext(ctx),
+		}
+		if id.k != nil {
+			id.memCgID = pgalloc.MemoryCgroupIDFromContext(ctx)
+		}
+		return id, nil
+	}
+
+	id := capturedIdentity{
+		k:        t.Kernel(),
+		tg:       t.ThreadGroup(),
+		creds:    t.Credentials(),
+		limits:   t.Limits(),
+		futexMgr: t.Futex(),
+		memCgID:  pgalloc.MemoryCgroupIDFromContext(t),
+		tgid:     int32(t.ThreadGroup().ID()),
+	}
+
+	if holdMM {
+		m := t.MemoryManager()
+		if m == nil || !m.IncUsers() {
+			return capturedIdentity{}, linuxerr.ECANCELED
+		}
+		id.mm = m
+		id.hasMM = true
+	}
+
+	if holdFD {
+		if fdt := t.FDTable(); fdt != nil {
+			fdt.IncRef()
+			id.fdTable = fdt
+			id.hasFD = true
+		}
+	}
+
+	if holdFS {
+		if fsCtx := t.FSContext(); fsCtx != nil {
+			id.root = fsCtx.RootDirectory()
+			id.wd = fsCtx.WorkingDirectory()
+			id.hasFS = true
+		}
+		if mntns := vfs.MountNamespaceFromContext(t); mntns != nil {
+			id.mntns = mntns
+			id.hasMntNS = true
+		}
+	}
+
+	return id, nil
+}
+
+// release drops every kernel reference owned by id. It is safe to call more
+// than once.
+func (id *capturedIdentity) release(ctx context.Context) {
+	if ctx == nil && id.k != nil {
+		ctx = id.k.SupervisorContext()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if id.hasMM && id.mm != nil {
+		id.mm.DecUsers(ctx)
+		id.mm = nil
+		id.hasMM = false
+	}
+	if id.hasFD && id.fdTable != nil {
+		id.fdTable.DecRef(ctx)
+		id.fdTable = nil
+		id.hasFD = false
+	}
+	if id.hasFS {
+		if id.root.Ok() {
+			id.root.DecRef(ctx)
+			id.root = vfs.VirtualDentry{}
+		}
+		if id.wd.Ok() {
+			id.wd.DecRef(ctx)
+			id.wd = vfs.VirtualDentry{}
+		}
+		id.hasFS = false
+	}
+	if id.hasMntNS && id.mntns != nil {
+		id.mntns.DecRef(ctx)
+		id.mntns = nil
+		id.hasMntNS = false
+	}
+}
+
+// workerContext implements context.Context and context.Blocker for worker
+// goroutines. It serves captured identity values without reading the owner
+// Task, and unblocks with linuxerr.ErrInterrupted upon cancellation.
+type workerContext struct {
+	context.Context
+	id         *capturedIdentity
+	cancelMu   sync.Mutex
+	cancelled  bool
+	cancelCh   chan struct{}
+	cancelOnce sync.Once
+}
+
+func newWorkerContext(id *capturedIdentity) *workerContext {
+	base := context.Background()
+	if id != nil && id.k != nil {
+		base = id.k.SupervisorContext()
+	}
+	return &workerContext{
+		Context:  base,
+		id:       id,
+		cancelCh: make(chan struct{}),
+	}
+}
+
+// Deadline implements context.Context.Deadline.
+func (*workerContext) Deadline() (time.Time, bool) {
+	return time.Time{}, false
+}
+
+// Done implements context.Context.Done.
+func (w *workerContext) Done() <-chan struct{} {
+	return w.cancelCh
+}
+
+// Err implements context.Context.Err.
+func (w *workerContext) Err() error {
+	if w.Interrupted() {
+		return linuxerr.ErrInterrupted
+	}
+	return nil
+}
+
+// Value implements context.Context.Value.
+func (w *workerContext) Value(key any) any {
+	if w.id != nil {
+		switch key {
+		case auth.CtxCredentials:
+			if w.id.creds != nil {
+				return w.id.creds
+			}
+		case auth.CtxThreadGroupID:
+			return w.id.tgid
+		case limits.CtxLimits:
+			if w.id.limits != nil {
+				return w.id.limits
+			}
+		case pgalloc.CtxMemoryCgroupID:
+			return w.id.memCgID
+		case vfs.CtxRoot:
+			if w.id.root.Ok() {
+				w.id.root.IncRef()
+				return w.id.root
+			}
+		case vfs.CtxWorkingDirectory:
+			if w.id.wd.Ok() {
+				w.id.wd.IncRef()
+				return w.id.wd
+			}
+		case vfs.CtxMountNamespace:
+			if w.id.mntns != nil {
+				w.id.mntns.IncRef()
+				return w.id.mntns
+			}
+		case kernel.CtxKernel:
+			if w.id.k != nil {
+				return w.id.k
+			}
+		case linux.CtxSignalNoInfoFunc:
+			k := w.id.k
+			tg := w.id.tg
+			return func(sig linux.Signal) error {
+				if k == nil || tg == nil {
+					return nil
+				}
+				return k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{
+					Signo: int32(sig),
+				})
+			}
+		}
+	}
+	return w.Context.Value(key)
+}
+
+// Interrupt cancels any current or future Block call on w.
+func (w *workerContext) Interrupt() {
+	w.cancelMu.Lock()
+	w.cancelled = true
+	w.cancelMu.Unlock()
+	w.cancelOnce.Do(func() {
+		close(w.cancelCh)
+	})
+}
+
+// Interrupted reports whether w has been cancelled.
+func (w *workerContext) Interrupted() bool {
+	w.cancelMu.Lock()
+	c := w.cancelled
+	w.cancelMu.Unlock()
+	return c
+}
+
+// Killed implements context.Blocker.Killed.
+func (w *workerContext) Killed() bool {
+	return false
+}
+
+// Block implements context.Blocker.Block.
+func (w *workerContext) Block(c <-chan struct{}) error {
+	if w.Interrupted() {
+		return linuxerr.ErrInterrupted
+	}
+	select {
+	case <-w.cancelCh:
+		return linuxerr.ErrInterrupted
+	case <-c:
+		return nil
+	}
+}
+
+// BlockOn implements context.Blocker.BlockOn.
+func (w *workerContext) BlockOn(waitable waiter.Waitable, mask waiter.EventMask) bool {
+	if w.Interrupted() {
+		return false
+	}
+	entry, ch := waiter.NewChannelEntry(mask)
+	if err := waitable.EventRegister(&entry); err != nil {
+		return false
+	}
+	defer waitable.EventUnregister(&entry)
+	if waitable.Readiness(mask)&mask != 0 {
+		return true
+	}
+	return w.Block(ch) == nil
+}
+
+// BlockWithTimeout implements context.Blocker.BlockWithTimeout.
+func (w *workerContext) BlockWithTimeout(c chan struct{}, haveTimeout bool, timeout time.Duration) (time.Duration, error) {
+	if w.Interrupted() {
+		return timeout, linuxerr.ErrInterrupted
+	}
+	if !haveTimeout {
+		return 0, w.Block(c)
+	}
+	if timeout <= 0 {
+		select {
+		case <-c:
+			return 0, nil
+		default:
+			return 0, linuxerr.ETIMEDOUT
+		}
+	}
+	start := time.Now()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-w.cancelCh:
+		rem := max(timeout-time.Since(start), 0)
+		return rem, linuxerr.ErrInterrupted
+	case <-c:
+		rem := max(timeout-time.Since(start), 0)
+		return rem, nil
+	case <-timer.C:
+		return 0, linuxerr.ETIMEDOUT
+	}
+}
+
+// BlockWithTimeoutOn implements context.Blocker.BlockWithTimeoutOn.
+func (w *workerContext) BlockWithTimeoutOn(waitable waiter.Waitable, mask waiter.EventMask, timeout time.Duration) (time.Duration, bool) {
+	if w.Interrupted() {
+		return timeout, false
+	}
+	entry, ch := waiter.NewChannelEntry(mask)
+	if err := waitable.EventRegister(&entry); err != nil {
+		return timeout, false
+	}
+	defer waitable.EventUnregister(&entry)
+	if waitable.Readiness(mask)&mask != 0 {
+		return timeout, true
+	}
+	rem, err := w.BlockWithTimeout(ch, true, timeout)
+	return rem, err == nil
+}
+
+// UninterruptibleSleepStart implements context.Blocker.UninterruptibleSleepStart.
+func (*workerContext) UninterruptibleSleepStart() {}
+
+// UninterruptibleSleepFinish implements context.Blocker.UninterruptibleSleepFinish.
+func (*workerContext) UninterruptibleSleepFinish() {}
+
+// copyIovecsFromTask reads iovcnt iovec entries from t at addr.
+func copyIovecsFromTask(t *kernel.Task, addr hostarch.Addr, iovcnt int) ([]hostarch.AddrRange, error) {
+	if t == nil {
+		return nil, linuxerr.EFAULT
+	}
+	if iovcnt < 0 || iovcnt > linux.UIO_MAXIOV {
+		return nil, linuxerr.EINVAL
+	}
+	if iovcnt == 0 {
+		return nil, nil
+	}
+	return t.CopyInIovecsAsSlice(addr, iovcnt)
+}

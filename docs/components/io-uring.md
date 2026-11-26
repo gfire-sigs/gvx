@@ -214,7 +214,7 @@ Opcode bodies that call `socket.Socket` methods or install descriptors through s
 | SQPOLL | One engine goroutine per SQPOLL ring | `Prep` and task-free `Issue`. | Ring creator's captured identity. |
 | Wake callback | `waiter.Queue.Notify`, timer, or futex goroutine | State transition and queue append only. | None. |
 
-`classify` selects the worker site for a `ClassWorker` opcode on an `S_IFREG`, `S_IFBLK`, or `S_IFDIR` file. Files on the memory-backed filesystems `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` complete inline instead. Pipes, sockets, character devices, `eventfd`, `timerfd`, `signalfd`, terminals, and `epoll` files use the pollable path: a non-blocking attempt, then readiness arming. `IOSQE_ASYNC` skips the inline attempt; a pollable request arms readiness first, and a worker-class request goes straight to a worker.
+`classify` selects the worker site for a `ClassWorker` opcode on an `S_IFREG`, `S_IFBLK`, or `S_IFDIR` file. Files on the memory-backed filesystems `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` complete inline instead. Pipes, sockets, character devices, `eventfd`, `timerfd`, `signalfd`, terminals, and `epoll` files use the pollable path: a non-blocking attempt, then readiness arming. `IOSQE_ASYNC` skips the inline attempt; a pollable request arms readiness first, and a worker-class request goes straight to a worker. Once armed, a pollable request keeps its `waiter.Entry` registered across task-work retries until finalization; before each retry `Issue`, the engine clears its woken flag, and on `ErrWouldBlock` republishes `Armed` and re-reads that flag without re-testing level `Readiness`. Pollable requests never move to the worker pool and therefore never pin worker slots.
 
 ### 3.3 Task Work Delivery Modes
 
@@ -223,11 +223,11 @@ A readiness callback appends the request to the owner's `taskCtx.pending` list a
 | Mode | Setup Flags | Delivery | Interrupt |
 | :--- | :--- | :--- | :--- |
 | Default | none | `RegisterWork` on the owner. | `Task.Interrupt` unless the owner is the current goroutine or waits in any `io_uring_enter` call. |
-| Cooperative | `COOP_TASKRUN` | `RegisterWork` on the owner. | Never. |
+| Cooperative | `COOP_TASKRUN` | `RegisterWork` on the owner. | Wakes ring pollers and eventfd; interrupts the owner whenever it is not running in application mode (including `RunningSys` and `BlockedInterruptible`), independent of ring pollers or eventfd (`TWA_SIGNAL_NO_IPI`). |
 | Flagged | `TASKRUN_FLAG` with `COOP_TASKRUN` or `DEFER_TASKRUN` | As the chosen mode; sets `IORING_SQ_TASKRUN` while work is pending. | As the chosen mode. |
-| Deferred | `DEFER_TASKRUN` (requires `SINGLE_ISSUER`) | Runs only in the issuer's `io_uring_enter` with `GETEVENTS`. | Never. |
+| Deferred | `DEFER_TASKRUN` (requires `SINGLE_ISSUER`) | Runs only in the issuer's `io_uring_enter` with `GETEVENTS`. | Never interrupts the task; wakes ring pollers and signals any registered eventfd. |
 
-An owner that waits in `io_uring_enter` is woken through its `taskCtx` channel and drains its own pending list without an interrupt. The default-mode interrupt gives a blocked syscall the outcome of an interrupt without a delivered signal. Syscalls that restart transparently restart; syscalls that never restart (for example `epoll_wait`) return `EINTR`. Runtimes that cannot tolerate that outcome set `COOP_TASKRUN` or `DEFER_TASKRUN`. Ring readiness reports `EPOLLIN` while the CQ is non-empty, the overflow list is non-empty, or deferred work is pending.
+An owner that waits in `io_uring_enter` is woken through its `taskCtx` channel and drains its own pending list without an interrupt. The default-mode and `COOP_TASKRUN` interrupts give a blocked syscall the outcome of an interrupt without a delivered signal. Syscalls that restart transparently restart; syscalls that never restart (for example `epoll_wait`) return `EINTR` and must retry. Runtimes that cannot tolerate `EINTR` on non-restarting syscalls set `DEFER_TASKRUN`. Ring readiness reports `EPOLLIN` while the CQ is non-empty, the overflow list is non-empty, or `COOP_TASKRUN` or `DEFER_TASKRUN` work is pending.
 
 ### 3.4 Issuer Identity and SUBMIT_STABLE
 
@@ -254,7 +254,7 @@ Workers are short-lived goroutines, one per running request, bounded by a per-sa
 
 ### 3.6 Task Exit, Exec, and Fork
 
-`Task.taskWork` is dropped when a task exits, so pending retries of an exiting owner need an explicit hook. M4 adds `kernel.RegisterTaskExitHook` and calls the hooks in `task_run.go` when `runState` becomes nil, before the goroutine leaves `runningGoroutines`. The engine hook cancels every request that the task owns across all rings of the sandbox, posting `ECANCELED` CQEs that other tasks observe.
+`Task.taskWork` is dropped when a task exits, so pending retries of an exiting owner need an explicit hook. Before M4 adds that hook, if an owner exits with an armed request while another task keeps the ring open, the armed request stays in `Ring.inflight` until `Ring.Release` cancels it when the last ring reference drops (or until a readiness wake queues it on the exited task, where `Ring.Release` later cancels it). M4 adds `kernel.RegisterTaskExitHook` and calls the hooks in `task_run.go` when `runState` becomes nil, before the goroutine leaves `runningGoroutines`. The engine hook cancels every request that the task owns across all rings of the sandbox, posting `ECANCELED` CQEs that other tasks observe. Requests whose target descriptor is an `io_uring` file are refused with `EINVAL` unless the opcode explicitly permits ring targets, preventing ring-on-ring reference cycles.
 
 | Event | Engine Behavior |
 | :--- | :--- |
@@ -409,7 +409,7 @@ The engine uses five locks of its own. The order below is total; a goroutine acq
 | 4 | `waiter.Queue.mu` of a target file | upstream | Waiter entries of that file. |
 | 5 | `taskCtx.mu` | `sync.Mutex` | Pending task-work list and wait channel of one task. |
 | 6 | `Task.taskWorkMu` | upstream | `Task.taskWork`. |
-| Leaf | `Registry.mu`, `workerPool.mu` | `sync.Mutex` | Sandbox ring set, `taskCtx` map, accounting; worker queue and semaphore. |
+| Leaf | `Registry.mu`, `Ring.taskrunMu`, `workerPool.mu` | `sync.Mutex` | Sandbox ring set, `taskCtx` map, accounting; pending task-work count and `IORING_SQ_TASKRUN`; worker queue and semaphore. |
 
 External locks obey these rules. `FDTable` and memory-manager locks are acquired only inside kernel calls made while the engine holds at most `submitMu` and `tableMu`. Timer callbacks can take `Ring.mu`, so the engine calls `ktime.Timer` methods only after it releases `Ring.mu`. The ring's own CQ queue is notified with no engine lock held. A goroutine never holds the locks of two rings; `MSG_RING` releases the source ring's locks before it locks the target.
 
@@ -477,7 +477,7 @@ The plan selects "quiesce and save". Refusing to save with requests in flight wo
 | SQPOLL goroutine | Parked | Parameters saved | Restarted by `ResumeAfterRestore`. |
 | Ring memory | Not applicable | `MemoryFile` pages | Internal mappings rebuilt on first access. |
 
-The checkpoint manifest gains `io_uring` (`omitempty`) as manifest version 4, written only when the engine is enabled. `Restore` rejects a configuration whose `IOUring.Enabled` differs from the manifest with `ErrInvalidConfig`. `Sandbox.Close` calls `iouring.Shutdown`, which cancels all requests and waits for workers before the `MemoryFile` is destroyed.
+The checkpoint manifest gains `io_uring` (`omitempty`) as manifest version 4, written only when the engine is enabled. `Restore` verifies that `Config.IOUring.Enabled` agrees with the restored kernel state (and manifest once v4 lands), returning `ErrInvalidConfig` on mismatch, and applies `Config.IOUring.Limits` from the restore configuration through `applyInitialKernelLimits`. `Sandbox.Close` calls `iouring.Shutdown`, which cancels all requests and waits for workers before the `MemoryFile` is destroyed.
 
 ---
 

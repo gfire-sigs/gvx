@@ -40,6 +40,9 @@ func (r *Ring) cqAvailableLocked() uint32 {
 //
 // +checklocks:r.mu
 func (r *Ring) postCQELocked(cqe linux.IOUringCqe) (wroteToCQ bool, released int) {
+	if r.closed {
+		return false, 1
+	}
 	if r.overflowLenLocked() > 0 {
 		flushed := r.flushOverflowLocked()
 		released += flushed
