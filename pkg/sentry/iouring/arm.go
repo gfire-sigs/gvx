@@ -194,6 +194,11 @@ func (req *Request) unregisterWaiterOnce() {
 		wf.EventUnregister(&req.waitEntry)
 		return
 	}
+	if wt := req.waitTG; wt != nil {
+		req.waitTG = nil
+		wt.EventUnregisterChildren(&req.waitEntry)
+		return
+	}
 	if pa, ok := req.args.(*pollArgs); ok && pa.targetRing != nil {
 		pa.targetRing.EventUnregister(&req.waitEntry)
 	}

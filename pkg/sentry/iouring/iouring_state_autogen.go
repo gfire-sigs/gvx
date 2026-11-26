@@ -938,6 +938,7 @@ func (r *Ring) StateFields() []string {
 		"timeouts",
 		"countTimeouts",
 		"linkTimeouts",
+		"deferredMsgs",
 		"syncCancelQueue",
 		"workerCap",
 		"sqPollIdleMS",
@@ -998,11 +999,12 @@ func (r *Ring) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(44, &r.timeouts)
 	stateSinkObject.Save(45, &r.countTimeouts)
 	stateSinkObject.Save(46, &r.linkTimeouts)
-	stateSinkObject.Save(47, &r.syncCancelQueue)
-	stateSinkObject.Save(48, &r.workerCap)
-	stateSinkObject.SaveUint32(49, &r.sqPollIdleMS)
-	stateSinkObject.SaveUint32(50, &r.sqPollCPU)
-	stateSinkObject.Save(51, &r.cqQueue)
+	stateSinkObject.Save(47, &r.deferredMsgs)
+	stateSinkObject.Save(48, &r.syncCancelQueue)
+	stateSinkObject.Save(49, &r.workerCap)
+	stateSinkObject.SaveUint32(50, &r.sqPollIdleMS)
+	stateSinkObject.SaveUint32(51, &r.sqPollCPU)
+	stateSinkObject.Save(52, &r.cqQueue)
 }
 
 // +checklocksignore
@@ -1054,11 +1056,12 @@ func (r *Ring) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(44, &r.timeouts)
 	stateSourceObject.Load(45, &r.countTimeouts)
 	stateSourceObject.Load(46, &r.linkTimeouts)
-	stateSourceObject.Load(47, &r.syncCancelQueue)
-	stateSourceObject.Load(48, &r.workerCap)
-	stateSourceObject.LoadUint32(49, &r.sqPollIdleMS)
-	stateSourceObject.LoadUint32(50, &r.sqPollCPU)
-	stateSourceObject.Load(51, &r.cqQueue)
+	stateSourceObject.Load(47, &r.deferredMsgs)
+	stateSourceObject.Load(48, &r.syncCancelQueue)
+	stateSourceObject.Load(49, &r.workerCap)
+	stateSourceObject.LoadUint32(50, &r.sqPollIdleMS)
+	stateSourceObject.LoadUint32(51, &r.sqPollCPU)
+	stateSourceObject.Load(52, &r.cqQueue)
 	stateSourceObject.AfterLoadTo(r)
 }
 

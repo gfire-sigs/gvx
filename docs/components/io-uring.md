@@ -764,6 +764,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | `execve` | Surviving requests cancel when task work runs. | Cancelled during `execve`. |
 | Worker and SQPOLL CPU time | Not charged to guest `cpu.max`. | Charged to the `io-wq` and SQPOLL threads. |
 | `OPENAT2` with `RESOLVE_CACHED` | Rejects `O_CREAT`, `O_TRUNC`, and `O_TMPFILE` with `EAGAIN`; otherwise resolves normally without dentry-cache refusal. | Returns `EAGAIN` whenever any path component misses the dentry cache. |
+| Remote `MSG_RING` at sandbox inflight cap | Returns `EOVERFLOW` when target overflow or deferred queues exhaust `MaxInflight`. | Allocates overflow nodes until memory exhaustion returns `ENOMEM`. |
 
 ---
 

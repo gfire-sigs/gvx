@@ -96,6 +96,7 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 	if existing := r.registry.lookupTaskCtx(t); existing != nil {
 		existing.drainEnter(t)
 	}
+	r.drainDeferredMsgs(t)
 
 	minComplete := min(w.MinComplete, r.cqEntries)
 
@@ -139,6 +140,7 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 		if tc != nil {
 			tc.drainEnter(t)
 		}
+		r.drainDeferredMsgs(t)
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
@@ -165,6 +167,7 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 		if tc != nil {
 			tc.drainEnter(t)
 		}
+		r.drainDeferredMsgs(t)
 		// On timeout or interrupt, Linux returns 0 whenever at least one CQE
 		// is visible in the CQ ring.
 		r.mu.Lock()

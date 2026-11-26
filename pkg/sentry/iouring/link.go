@@ -776,6 +776,13 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 						cur.id.mm = sub.mm
 					}
 				}
+				if t != nil {
+					cur.id.futexMgr = t.Futex()
+					cur.id.tg = t.ThreadGroup()
+				} else if sub != nil {
+					cur.id.futexMgr = sub.sp.creatorFutex
+					cur.id.tg = sub.sp.creatorTG
+				}
 				if sub != nil && cur.desc.Caps&OpCapNeedFDTable != 0 {
 					cur.id.fdTable = sub.fdTable
 				}
@@ -791,6 +798,8 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			if !cur.idCaptured {
 				cur.id.mm = nil
 				cur.id.fdTable = nil
+				cur.id.futexMgr = nil
+				cur.id.tg = nil
 			}
 			if ic.WroteToCQ {
 				wroteAny = true

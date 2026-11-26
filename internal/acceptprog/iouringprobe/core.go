@@ -269,7 +269,12 @@ func testProbeExact() error {
 			i == ioRingOpSendZC ||
 			i == ioRingOpSendMsgZC ||
 			i == ioRingOpBind ||
-			i == ioRingOpListen
+			i == ioRingOpListen ||
+			i == ioRingOpMsgRing ||
+			i == ioRingOpWaitid ||
+			i == ioRingOpFutexWait ||
+			i == ioRingOpFutexWake ||
+			i == ioRingOpFutexWaitv
 		gotSupported := op.Flags&ioUringOpSupported != 0
 		if gotSupported != wantSupported {
 			return fmt.Errorf("ops[%d].Flags = %#x, want supported=%v", i, op.Flags, wantSupported)

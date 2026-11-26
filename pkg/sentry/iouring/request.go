@@ -99,15 +99,17 @@ type Request struct {
 	twQueueKind   uint8 `state:"nosave"`
 	twSlot        int   `state:"nosave"`
 
-	waitEntry  waiter.Entry                  `state:"nosave"`
-	waitCB     pollCallback                  `state:"nosave"`
-	waitFile   *vfs.FileDescription          `state:"nosave"`
-	waitMask   waiter.EventMask              `state:"nosave"`
-	workerCtx  atomic.Pointer[workerContext] `state:"nosave"`
-	pbuf       selectedPbuf                  `state:"nosave"`
-	extraFiles []*vfs.FileDescription        `state:"nosave"`
-	extraMMs   []*mm.MemoryManager           `state:"nosave"`
-	bufMM      *mm.MemoryManager             `state:"nosave"`
+	waitEntry   waiter.Entry                  `state:"nosave"`
+	waitCB      pollCallback                  `state:"nosave"`
+	waitFile    *vfs.FileDescription          `state:"nosave"`
+	waitTG      *kernel.ThreadGroup           `state:"nosave"`
+	waitMask    waiter.EventMask              `state:"nosave"`
+	waitCleanup func(ctx context.Context)     `state:"nosave"`
+	workerCtx   atomic.Pointer[workerContext] `state:"nosave"`
+	pbuf        selectedPbuf                  `state:"nosave"`
+	extraFiles  []*vfs.FileDescription        `state:"nosave"`
+	extraMMs    []*mm.MemoryManager           `state:"nosave"`
+	bufMM       *mm.MemoryManager             `state:"nosave"`
 }
 
 // File returns the resolved target file description for req, or nil when the
@@ -638,6 +640,10 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 // Precondition: caller won the atomic CAS into reqCompleting.
 func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) bool {
 	req.unregisterWaiterOnce()
+	if cleanup := req.waitCleanup; cleanup != nil {
+		req.waitCleanup = nil
+		cleanup(ctx)
+	}
 
 	r := req.ring
 	if ctx == nil && req.id.k != nil {

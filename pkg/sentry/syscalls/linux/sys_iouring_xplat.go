@@ -234,6 +234,16 @@ func ioUringRegisterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments)
 	useRegistered := op&linux.IORING_REGISTER_USE_REGISTERED_RING != 0
 	op &^= linux.IORING_REGISTER_USE_REGISTERED_RING
 
+	// Linux io_uring/register.c:io_uring_register_blind dispatches
+	// IORING_REGISTER_SEND_MSG_RING without a source ring descriptor (fd == -1).
+	if fd == -1 && !useRegistered && op == linux.IORING_REGISTER_SEND_MSG_RING {
+		ret, err := iouring.RegisterSendMsgRing(t, arg, nrArgs)
+		if err != nil {
+			return 0, nil, err
+		}
+		return uintptr(ret), nil, nil
+	}
+
 	var (
 		file *vfs.FileDescription
 		err  error

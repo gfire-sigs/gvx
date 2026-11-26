@@ -1,0 +1,502 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"reflect"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/futex"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/sync"
+	"z.gfire.dev/gvx/pkg/waiter"
+)
+
+const msgRingAllowedFlags = linux.IORING_MSG_RING_CQE_SKIP | linux.IORING_MSG_RING_FLAGS_PASS
+
+// SupervisorContext returns the kernel supervisor context for req's sandbox.
+func (req *Request) SupervisorContext() context.Context {
+	if req != nil {
+		if req.id.k != nil {
+			return req.id.k.SupervisorContext()
+		}
+		if req.ring != nil && req.ring.k != nil {
+			return req.ring.k.SupervisorContext()
+		}
+	}
+	return context.Background()
+}
+
+// MemoryManager returns the captured MemoryManager for req.
+func (req *Request) MemoryManager() *mm.MemoryManager {
+	if req == nil {
+		return nil
+	}
+	return req.id.mm
+}
+
+// FutexManager returns the captured futex.Manager for req.
+func (req *Request) FutexManager() *futex.Manager {
+	if req == nil {
+		return nil
+	}
+	return req.id.futexMgr
+}
+
+// ThreadGroup returns the submitter's captured ThreadGroup for req.
+func (req *Request) ThreadGroup() *kernel.ThreadGroup {
+	if req == nil {
+		return nil
+	}
+	return req.id.tg
+}
+
+// OwnerTask returns the submitting task for req when available.
+func (req *Request) OwnerTask() *kernel.Task {
+	if req == nil {
+		return nil
+	}
+	return req.ownerTask
+}
+
+// Cross-ring messaging (IORING_OP_MSG_RING and IORING_REGISTER_SEND_MSG_RING).
+
+// DeliverMsgData posts a single MSG_DATA CQE onto target.
+//
+// Lock order (Invariant I8): the caller holds no locks on any ring. target's
+// caller holds a vfsfd reference on target for the full duration of this call.
+// When target uses IORING_SETUP_DEFER_TASKRUN, the CQE enters target's
+// deferred task-work queue so target's issuer drains it on
+// io_uring_enter(GETEVENTS), matching Linux io_uring/msg_ring.c.
+//
+// +checklocksexclude:target.submitMu
+// +checklocksexclude:target.tableMu
+// +checklocksexclude:target.mu
+// +checklocksexclude:target.taskrunMu
+func DeliverMsgData(ctx context.Context, target *Ring, userData uint64, res int32, cqeFlags uint32) error {
+	if target == nil {
+		return linuxerr.EBADFD
+	}
+	// Linux io_uring/msg_ring.c:io_msg_ring rejects disabled targets with -EBADFD.
+	if target.isDisabled() {
+		return linuxerr.EBADFD
+	}
+	return target.postRemoteCQE(ctx, linux.IOUringCqe{
+		UserData: userData,
+		Res:      res,
+		Flags:    cqeFlags,
+	})
+}
+
+// SendMsgFD transfers a fixed file from srcRing slot srcFD into target's fixed
+// file table at dstIndex (1-based or IORING_FILE_INDEX_ALLOC), and unless
+// skipTargetCQE is set posts the notification CQE to target.
+//
+// Lock order (Invariant I8): srcRing.tableMu is acquired and released before
+// any target lock is touched; no goroutine holds locks of two rings at once.
+//
+// +checklocksexclude:srcRing.submitMu
+// +checklocksexclude:srcRing.tableMu
+// +checklocksexclude:srcRing.mu
+// +checklocksexclude:target.submitMu
+// +checklocksexclude:target.tableMu
+// +checklocksexclude:target.mu
+// +checklocksexclude:target.taskrunMu
+func SendMsgFD(ctx context.Context, srcRing, target *Ring, req *Request, deferDrops bool, srcFD int32, dstIndex uint32, targetUserData uint64, skipTargetCQE bool) (sourceRes int32, postedSourceTag bool, err error) {
+	if srcRing == nil || target == nil {
+		return 0, false, linuxerr.EBADFD
+	}
+	// Linux io_uring/msg_ring.c:io_msg_send_fd rejects self-target with -EINVAL.
+	if srcRing == target {
+		return 0, false, linuxerr.EINVAL
+	}
+	if target.isDisabled() {
+		return 0, false, linuxerr.EBADFD
+	}
+
+	// Resolve source fixed file on srcRing and immediately release srcRing's
+	// tableMu before touching target (Invariant I8).
+	node, err := srcRing.getFixedFile(srcFD)
+	if err != nil {
+		return 0, false, err
+	}
+	file := node.file
+	if file != nil {
+		file.IncRef()
+	}
+	nodeFile, postedTag := srcRing.detachRsrcNode(node)
+	dropFile := func(f *vfs.FileDescription) {
+		if f == nil {
+			return
+		}
+		if deferDrops && req != nil {
+			req.DeferFileDrop(f)
+			return
+		}
+		f.DecRef(ctx)
+	}
+	dropFile(nodeFile)
+	if file == nil {
+		return 0, postedTag, linuxerr.EBADF
+	}
+	defer dropFile(file)
+
+	// InstallDirectFile rejects io_uring files with EBADF (preventing ring
+	// reference cycles) and supports both explicit slots and IORING_FILE_INDEX_ALLOC.
+	installedRes, err := target.InstallDirectFile(ctx, file, dstIndex)
+	if err != nil {
+		return 0, postedTag, err
+	}
+
+	if skipTargetCQE {
+		if dstIndex == linux.IORING_FILE_INDEX_ALLOC {
+			return installedRes, postedTag, nil
+		}
+		return 0, postedTag, nil
+	}
+
+	if err := target.postRemoteCQE(ctx, linux.IOUringCqe{
+		UserData: targetUserData,
+		Res:      installedRes,
+	}); err != nil {
+		// Target could not accept the CQE (closed or sandbox inflight cap).
+		// Roll back an allocated slot so no orphan slot leaks.
+		if dstIndex == linux.IORING_FILE_INDEX_ALLOC {
+			_ = target.CloseDirectFile(ctx, uint32(installedRes))
+		}
+		return 0, postedTag, err
+	}
+	return 0, postedTag, nil
+}
+
+// postRemoteCQE delivers one auxiliary CQE onto r, honoring DEFER_TASKRUN and
+// bounding overflow memory via r.registry.tryReserveInflight (returning
+// EOVERFLOW when the sandbox inflight cap is reached).
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) postRemoteCQE(ctx context.Context, cqe linux.IOUringCqe) error {
+	if ctx == nil {
+		if r.k != nil {
+			ctx = r.k.SupervisorContext()
+		} else {
+			ctx = context.Background()
+		}
+	}
+	if err := r.registry.tryReserveInflight(); err != nil {
+		return linuxerr.EOVERFLOW
+	}
+
+	if r.deferTaskrun {
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			r.registry.releaseInflight(1)
+			return linuxerr.EBADFD
+		}
+		r.deferredMsgs = append(r.deferredMsgs, cqe)
+		r.mu.Unlock()
+
+		// Surface deferred work via IORING_SQ_TASKRUN, ring readiness, CQ
+		// waiters (waking an issuer sleeping in io_uring_enter), and eventfd
+		// without interrupting the issuer outside io_uring_enter.
+		r.incPendingTaskWork()
+		r.wakeCQWaiters()
+		r.signalEventFDForTaskWork(ctx)
+		return nil
+	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		r.registry.releaseInflight(1)
+		return linuxerr.EBADFD
+	}
+	wroteToCQ, released := r.postCQELocked(cqe)
+	r.cqEventSeq++
+	firedTimeouts := r.collectExpiredCountTimeoutsLocked()
+	r.mu.Unlock()
+
+	r.registry.releaseInflight(released)
+	if wroteToCQ {
+		r.wakeCQWaiters()
+		r.flushEventFDSignal(ctx, true)
+	}
+	if len(firedTimeouts) > 0 {
+		var fq followUpQueue
+		fq.appendFrom(firedTimeouts, nil, nil)
+		hasRef := r.vfsfd.TryIncRef()
+		go r.runFollowUpsAndDrop(nil, hasRef, fq)
+	}
+	return nil
+}
+
+// drainDeferredMsgs flushes MSG_RING completions queued for a DEFER_TASKRUN
+// ring into its CQ ring (or overflow list) on the issuer's
+// io_uring_enter(GETEVENTS) path.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) drainDeferredMsgs(ctx context.Context) {
+	if !r.deferTaskrun {
+		return
+	}
+	r.mu.Lock()
+	if r.closed || len(r.deferredMsgs) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	msgs := r.deferredMsgs
+	r.deferredMsgs = nil
+	wroteAny := false
+	totalReleased := 0
+	var firedTimeouts []*Request
+	for _, cqe := range msgs {
+		wrote, rel := r.postCQELocked(cqe)
+		if wrote {
+			wroteAny = true
+		}
+		totalReleased += rel
+		r.cqEventSeq++
+		firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
+	}
+	r.mu.Unlock()
+
+	for range len(msgs) {
+		r.decPendingTaskWork()
+	}
+	r.registry.releaseInflight(totalReleased)
+	if wroteAny {
+		r.wakeCQWaiters()
+		r.flushEventFDSignal(ctx, true)
+	}
+	if len(firedTimeouts) > 0 {
+		r.runFollowUps(ctx, firedTimeouts, nil, nil)
+	}
+}
+
+// RegisterSendMsgRing implements Linux IORING_REGISTER_SEND_MSG_RING (fd == -1,
+// io_uring/msg_ring.c:io_uring_sync_msg_ring).
+func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if t == nil {
+		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 || nrArgs != 1 {
+		return 0, linuxerr.EINVAL
+	}
+	var buf [sqeByteSize]byte
+	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {
+		return 0, err
+	}
+	var sqe linux.IOUringSqe
+	sqe.UnmarshalBytes(buf[:])
+
+	// Linux io_uring/msg_ring.c:io_uring_sync_msg_ring rejects any SQE flags,
+	// ioprio, buf_index, personality, or non-MSG_DATA command.
+	if sqe.Flags != 0 || sqe.IoPrio != 0 || sqe.BufIndexOrGroup != 0 || sqe.Personality() != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if sqe.Opcode != 0 && sqe.Opcode != linux.IORING_OP_MSG_RING {
+		return 0, linuxerr.EINVAL
+	}
+	if sqe.AddrOrSpliceOff != linux.IORING_MSG_DATA {
+		return 0, linuxerr.EINVAL
+	}
+	msgFlags := sqe.OpFlags()
+	if msgFlags&^msgRingAllowedFlags != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if msgFlags&linux.IORING_MSG_RING_CQE_SKIP != 0 || sqe.Addr3() != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	var cqeFlags uint32
+	if msgFlags&linux.IORING_MSG_RING_FLAGS_PASS != 0 {
+		cqeFlags = uint32(sqe.SpliceFDOrFileIndex())
+	} else if sqe.SpliceFDOrFileIndex() != 0 {
+		return 0, linuxerr.EINVAL
+	}
+
+	file := t.GetFile(sqe.Fd)
+	if file == nil {
+		return 0, linuxerr.EBADF
+	}
+	defer file.DecRef(t)
+
+	target, ok := FromFile(file)
+	if !ok {
+		return 0, linuxerr.EBADFD
+	}
+	if err := DeliverMsgData(t, target, sqe.OffOrAddrOrCmdOp, int32(sqe.Len), cqeFlags); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+// Wait parking helpers for FUTEX_WAIT, FUTEX_WAITV, and WAITID.
+
+// futexWatchState coordinates a parked FUTEX_WAIT or FUTEX_WAITV watcher
+// goroutine with Request single-winner completion and teardown.
+type futexWatchState struct {
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+}
+
+func (s *futexWatchState) stopAndWait() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+	<-s.doneCh
+}
+
+// ParkFutexWait parks req in reqWaiting while watching waiters registered in
+// fm. When any waiter wakes, all waiters are unqueued via fm.WaitComplete
+// before req completes with 0 (when waitv is false) or the woken index (when
+// waitv is true). Cancellation, task exit, and Ring.Release close stopCh and
+// wait until all waiters are unqueued before releasing req.id.mm and calling
+// Ring.inflightWG.Done (Invariant I5 and Off-Task Ring Lifetime Invariant B-1).
+//
+// Precondition: caller owns req in reqIssuing state and every waiter in
+// waiters has been prepared via fm.WaitPrepare with target.
+func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *futex.Manager, target futex.Target, waiters []*futex.Waiter, waitv bool) Result {
+	if len(waiters) == 0 {
+		return Result{Err: linuxerr.EINVAL}
+	}
+	if req.cancelled.Load() != 0 {
+		for _, w := range waiters {
+			fm.WaitComplete(w, target)
+		}
+		return Result{Err: linuxerr.ECANCELED}
+	}
+
+	ws := &futexWatchState{
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+	}
+	req.waitCleanup = func(_ context.Context) {
+		ws.stopAndWait()
+	}
+
+	if !req.tryWaitFromIssuing() {
+		req.waitCleanup = nil
+		for _, w := range waiters {
+			fm.WaitComplete(w, target)
+		}
+		return Result{Parked: true}
+	}
+
+	sctx := req.SupervisorContext()
+	go func() {
+		woken, wokenIdx := waitFutexChannels(waiters, ws.stopCh)
+		// Unqueue every waiter while req.id.mm is pinned (finalizeCollect
+		// waits on ws.doneCh before detaching req.id.mm).
+		for _, w := range waiters {
+			fm.WaitComplete(w, target)
+		}
+		if woken && req.tryEnterIssuingFromWaiting() {
+			close(ws.doneCh)
+			var resVal int32
+			if waitv {
+				resVal = int32(wokenIdx)
+			}
+			req.finishFromIssuing(sctx, Result{Res: resVal}, true)
+			return
+		}
+		close(ws.doneCh)
+	}()
+
+	if req.cancelled.Load() != 0 {
+		if fromSQPoll {
+			req.cancelOffload(ctx)
+		} else {
+			req.cancel(ctx)
+		}
+	}
+	return Result{Parked: true}
+}
+
+func waitFutexChannels(waiters []*futex.Waiter, stopCh <-chan struct{}) (woken bool, idx int) {
+	if len(waiters) == 1 {
+		select {
+		case <-waiters[0].C:
+			return true, 0
+		case <-stopCh:
+			return false, 0
+		}
+	}
+	cases := make([]reflect.SelectCase, len(waiters)+1)
+	cases[0] = reflect.SelectCase{
+		Dir:  reflect.SelectRecv,
+		Chan: reflect.ValueOf(stopCh),
+	}
+	for i, w := range waiters {
+		cases[i+1] = reflect.SelectCase{
+			Dir:  reflect.SelectRecv,
+			Chan: reflect.ValueOf(w.C),
+		}
+	}
+	chosen, _, _ := reflect.Select(cases)
+	if chosen == 0 {
+		return false, 0
+	}
+	return true, chosen - 1
+}
+
+// ArmThreadGroupWait registers req.waitEntry on tg's child-event queue once.
+//
+// Precondition: caller owns req in reqIssuing state and holds no engine locks.
+func (req *Request) ArmThreadGroupWait(tg *kernel.ThreadGroup, mask waiter.EventMask) error {
+	if tg == nil || mask == 0 {
+		return linuxerr.EINVAL
+	}
+	if req.ownerTaskCtx == nil {
+		return linuxerr.EAGAIN
+	}
+	if req.waitRegistered.Load() != 0 {
+		return nil
+	}
+	req.woken.Store(0)
+	req.waitCB.req = req
+	req.waitTG = tg
+	req.waitMask = mask
+	req.waitEntry.Init(&req.waitCB, mask)
+	tg.EventRegisterChildren(&req.waitEntry)
+	req.waitRegistered.Store(1)
+	return nil
+}
+
+// ClearWoken resets req's edge wakeup flag before re-testing a wait condition
+// while req.waitEntry stays registered.
+func (req *Request) ClearWoken() {
+	req.woken.Store(0)
+}
+
+// ParkWaitArmed parks req from reqIssuing into reqArmed while closing
+// cancellation and wakeup race windows (identical to POLL_ADD parking).
+//
+// Precondition: caller owns req in reqIssuing state and req.waitEntry is
+// registered.
+func (req *Request) ParkWaitArmed(ctx context.Context) Result {
+	return parkPollRequest(ctx, req)
+}

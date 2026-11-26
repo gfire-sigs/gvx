@@ -189,6 +189,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "path-sharer-child: %v\n", err)
 			os.Exit(1)
 		}
+	case "waitid-child":
+		if err := runWaitidChild(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "waitid-child: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		area := os.Args[1]
 		if !runArea(area) {

@@ -146,6 +146,8 @@ type Ring struct {
 	countTimeouts []*Request
 	// +checklocks:mu
 	linkTimeouts []*Request
+	// +checklocks:mu
+	deferredMsgs []linux.IOUringCqe
 
 	inflightWG sync.WaitGroup `state:"nosave"`
 
@@ -476,6 +478,8 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	remainingOverflow := r.overflowLenLocked()
 	r.overflow = nil
 	r.overflowHead = 0
+	remainingDeferred := len(r.deferredMsgs)
+	r.deferredMsgs = nil
 	r.mu.Unlock()
 
 	for _, req := range inflight {
@@ -491,7 +495,7 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.taskrunMu.Unlock()
 	r.notifyWG.Wait()
 
-	r.registry.releaseInflight(remainingOverflow)
+	r.registry.releaseInflight(remainingOverflow + remainingDeferred)
 	r.syncCancelQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents | waiter.WritableEvents)
 	r.clearEventFD(ctx)
