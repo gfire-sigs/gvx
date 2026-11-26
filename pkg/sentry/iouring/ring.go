@@ -554,6 +554,11 @@ func (r *Ring) survivesTaskExitLocked(req *Request) bool {
 		return false
 	}
 	switch {
+	case r.deferTaskrun:
+		// On DEFER_TASKRUN rings, non-tracked requests survive issuer exit
+		// without posting CQEs; no other task can run their task work (EEXIST)
+		// and Ring.Release cancels them on teardown (Linux io_uring.c:3149).
+		return true
 	case req.SQE.Opcode == linux.IORING_OP_TIMEOUT:
 		return true
 	case req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT:

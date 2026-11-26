@@ -972,11 +972,12 @@ func TestTaskExitRacesNotifyEventAndRingRelease(t *testing.T) {
 		}
 		efdFile.IncRef()
 		req := &Request{
-			SQE:          linux.IOUringSqe{UserData: uint64(4100 + round)},
-			ring:         ring,
-			file:         efdFile,
-			ownerTask:    exitingTask,
-			ownerTaskCtx: tc,
+			SQE:           linux.IOUringSqe{UserData: uint64(4100 + round)},
+			ring:          ring,
+			file:          efdFile,
+			ownerTask:     exitingTask,
+			ownerTaskCtx:  tc,
+			trackInflight: true,
 			desc: OpDesc{
 				Name:     "TEST_EXIT_POLL",
 				Class:    ClassPoll,

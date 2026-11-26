@@ -4416,3 +4416,182 @@ func TestIOUringEventFDRecursionAndMultishotLoopGuard(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-defer-issuer-exit")
+	var (
+		ringFD    int32
+		params    linux.IOUringParams
+		ringsAddr hostarch.Addr
+		efd       int32
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, _, err = setupRingForTask(
+			task, h.scratch, 8,
+			linux.IORING_SETUP_NO_SQARRAY|linux.IORING_SETUP_SINGLE_ISSUER|linux.IORING_SETUP_DEFER_TASKRUN|linux.IORING_SETUP_R_DISABLED, 0,
+		)
+		if err != nil {
+			return err
+		}
+		v, _, err := Eventfd2(task, 0, arch.SyscallArguments{{Value: 0}, {Value: 0}})
+		if err != nil {
+			return fmt.Errorf("eventfd2: %w", err)
+		}
+		efd = int32(v)
+		return nil
+	})
+
+	// Spawn a child task that enables the ring, arms READ(efd), and exits.
+	sctx := h.k.SupervisorContext()
+	fdt := h.task.FDTable()
+	fdt.IncRef()
+	mntns := h.task.MountNamespace()
+	mntns.IncRef()
+	childTG, childTID, err := h.k.CreateProcess(kernel.CreateProcessArgs{
+		Filename:             "/init",
+		Argv:                 []string{"/init"},
+		WorkingDirectory:     "/",
+		Credentials:          h.task.Credentials(),
+		FDTable:              fdt,
+		MountNamespace:       mntns,
+		Limits:               h.task.Limits(),
+		MaxSymlinkTraversals: linux.MaxSymlinkTraversals,
+		UTSNamespace:         h.k.RootUTSNamespace(),
+		IPCNamespace:         h.k.RootIPCNamespace(),
+		PIDNamespace:         h.k.RootPIDNamespace(),
+		Origin:               kernel.OriginExec,
+	})
+	fdt.DecRef(sctx)
+	if err != nil {
+		mntns.DecRef(sctx)
+		t.Fatalf("CreateProcess(child): %v", err)
+	}
+	childTask := childTG.Leader()
+	childTask.Start(childTID)
+	childDone := make(chan error, 1)
+	childTask.RegisterWork(ioUringTaskWork(func(ct *kernel.Task) {
+		defer func() {
+			ct.PrepareExit(linux.WaitStatusExit(0))
+		}()
+		if _, _, err := ioUringRegisterXplat(ct, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_ENABLE_RINGS},
+		}); err != nil {
+			childDone <- fmt.Errorf("ENABLE_RINGS: %w", err)
+			return
+		}
+		bufAddr, err := ct.MemoryManager().MMap(ct, memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		})
+		if err != nil {
+			childDone <- err
+			return
+		}
+		rFile := ct.GetFile(ringFD)
+		if rFile == nil {
+			childDone <- fmt.Errorf("child GetFile(ringFD) nil")
+			return
+		}
+		defer rFile.DecRef(ct)
+		ringsOpts := memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Offset:   linux.IORING_OFF_SQ_RING,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		}
+		if err := rFile.ConfigureMMap(ct, &ringsOpts); err != nil {
+			childDone <- err
+			return
+		}
+		cRings, err := ct.MemoryManager().MMap(ct, ringsOpts)
+		if ringsOpts.MappingIdentity != nil {
+			ringsOpts.MappingIdentity.DecRef(ct)
+		}
+		if err != nil {
+			childDone <- err
+			return
+		}
+		sqesOpts := memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Offset:   linux.IORING_OFF_SQES,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		}
+		if err := rFile.ConfigureMMap(ct, &sqesOpts); err != nil {
+			childDone <- err
+			return
+		}
+		cSQEs, err := ct.MemoryManager().MMap(ct, sqesOpts)
+		if sqesOpts.MappingIdentity != nil {
+			sqesOpts.MappingIdentity.DecRef(ct)
+		}
+		if err != nil {
+			childDone <- err
+			return
+		}
+		if err := putUserSQE(ct, cSQEs, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              efd,
+			AddrOrSpliceOff: uint64(bufAddr),
+			Len:             8,
+			UserData:        7801,
+		}); err != nil {
+			childDone <- err
+			return
+		}
+		if err := putUserU32(ct, cRings+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			childDone <- err
+			return
+		}
+		if n, _, err := ioUringEnterXplat(ct, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1},
+		}); err != nil || n != 1 {
+			childDone <- fmt.Errorf("child submit = (%d, %v)", n, err)
+			return
+		}
+		childDone <- nil
+	}))
+	childTask.Interrupt()
+	select {
+	case err := <-childDone:
+		if err != nil {
+			t.Fatalf("child setup: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for child setup")
+	}
+	_ = h.k.SendExternalSignalThreadGroup(childTG, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+
+	h.run(t, func(task *kernel.Task) error {
+		// Wait briefly for child exit hook to run, then signal efd.
+		time.Sleep(10 * time.Millisecond)
+		eFile := task.GetFile(efd)
+		if eFile == nil {
+			return fmt.Errorf("missing efd")
+		}
+		defer eFile.DecRef(task)
+		var one [8]byte
+		hostarch.ByteOrder.PutUint64(one[:], 1)
+		if _, err := eFile.Write(task, usermem.BytesIOSequence(one[:]), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		// CQ must stay empty so io_uring_wait_cqe enters io_uring_enter and gets EEXIST.
+		cqTail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
+		if err != nil {
+			return err
+		}
+		if cqTail != 0 {
+			return fmt.Errorf("cq.tail = %d after issuer exit and eventfd write, want 0", cqTail)
+		}
+		_, _, err = ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
+		})
+		if !linuxerr.Equals(linuxerr.EEXIST, err) {
+			return fmt.Errorf("GETEVENTS from non-issuer = %v, want EEXIST", err)
+		}
+		return nil
+	})
+}

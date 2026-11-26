@@ -391,9 +391,17 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 	if tc.exited {
 		req.finishEnqueue()
 		tc.mu.Unlock()
-		if req.SQE.Opcode == linux.IORING_OP_POLL_ADD && !req.trackInflight && req.cancelled.Load() == 0 {
-			r.spawnPollFallback(req)
-			return
+		if !req.trackInflight && req.cancelled.Load() == 0 {
+			if req.SQE.Opcode == linux.IORING_OP_POLL_ADD {
+				r.spawnPollFallback(req)
+				return
+			}
+			if r.deferTaskrun {
+				// Leave non-tracked DEFER_TASKRUN requests parked in reqQueued
+				// with no CQE posted until Ring.Release cancels them, matching
+				// Linux io_req_local_work_add on an exited submitter.
+				return
+			}
 		}
 		req.spawnCancel()
 		return
