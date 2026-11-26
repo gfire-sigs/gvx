@@ -304,6 +304,9 @@ func isLinkBreak(res Result, cqe linux.IOUringCqe) bool {
 	if res.EtimeSuccess && linuxerr.Equals(linuxerr.ETIME, res.Err) {
 		return false
 	}
+	if cqe.Flags&linux.IORING_CQE_F_NOTIF != 0 {
+		return res.Err != nil || res.ShortIO
+	}
 	return res.Err != nil || cqe.Res < 0 || res.ShortIO
 }
 
