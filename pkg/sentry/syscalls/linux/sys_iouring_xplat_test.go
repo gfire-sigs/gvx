@@ -4177,3 +4177,113 @@ func TestIOUringLinkTimeoutSkipCQESuccess(t *testing.T) {
 		return nil
 	})
 }
+
+func TestIOUringLinkTimeoutCancelReturnByOpcode(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-ltimeout-cancel-ret")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		futexAddr := h.scratch + 0x400
+		if err := putUserU32(task, futexAddr, 0); err != nil {
+			return err
+		}
+		tsAddr := h.scratch + 0x420
+		var tsBuf [16]byte
+		ts := linux.Timespec{Sec: 0, Nsec: int64(15 * time.Millisecond)}
+		ts.MarshalBytes(tsBuf[:])
+		if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
+			return err
+		}
+
+		// FUTEX_WAIT -> LINK_TIMEOUT: Linux io_futex_cancel returns 1, so
+		// io_req_task_link_timeout posts ret ?: -ETIME == 1 (while FUTEX_WAIT
+		// posts -ECANCELED).
+		sqe := linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_FUTEX_WAIT,
+			Flags:            linux.IOSQE_IO_LINK,
+			Fd:               linux.FUTEX2_SIZE_U32,
+			AddrOrSpliceOff:  uint64(futexAddr),
+			OffOrAddrOrCmdOp: 0,
+			UserData:         7601,
+		}
+		var rawFutex [64]byte
+		sqe.MarshalBytes(rawFutex[:])
+		hostarch.ByteOrder.PutUint64(rawFutex[48:56], linux.FUTEX_BITSET_MATCH_ANY)
+		if _, err := task.CopyOutBytes(sqesAddr, rawFutex[:]); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_LINK_TIMEOUT,
+			AddrOrSpliceOff: uint64(tsAddr),
+			Len:             1,
+			UserData:        7602,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("submit FUTEX_WAIT -> LINK_TIMEOUT: %w", err)
+		}
+		got := make(map[uint64]int32, 2)
+		for i := range uint32(2) {
+			cqe, err := getUserCQE(task, ringsAddr, params, i)
+			if err != nil {
+				return err
+			}
+			got[cqe.UserData] = cqe.Res
+		}
+		wantCanceled := -int32(linuxerr.ECANCELED.Errno())
+		if got[7601] != wantCanceled || got[7602] != 1 {
+			return fmt.Errorf("futex link-timeout cqes = %v, want 7601:%d 7602:1", got, wantCanceled)
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 2); err != nil {
+			return err
+		}
+
+		// IORING_REGISTER_SYNC_CANCEL on a pending FUTEX_WAIT must return 1
+		// (Linux io_uring/futex.c:138-139 returns nr even without CANCEL_ALL).
+		sqe2 := linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_FUTEX_WAIT,
+			Fd:               linux.FUTEX2_SIZE_U32,
+			AddrOrSpliceOff:  uint64(futexAddr),
+			OffOrAddrOrCmdOp: 0,
+			UserData:         7603,
+		}
+		sqe2.MarshalBytes(rawFutex[:])
+		hostarch.ByteOrder.PutUint64(rawFutex[48:56], linux.FUTEX_BITSET_MATCH_ANY)
+		if _, err := task.CopyOutBytes(sqesAddr+2*64, rawFutex[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("submit FUTEX_WAIT = (%d, %v), want (1, nil)", n, err)
+		}
+		scAddr := h.scratch + 0x500
+		var scBuf [64]byte
+		sc := linux.IOUringSyncCancelReg{
+			Addr:    7603,
+			Timeout: linux.Timespec{Sec: -1, Nsec: -1},
+		}
+		sc.MarshalBytes(scBuf[:])
+		if _, err := task.CopyOutBytes(scAddr, scBuf[:]); err != nil {
+			return err
+		}
+		ret, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
+		})
+		if err != nil || ret != 1 {
+			return fmt.Errorf("SYNC_CANCEL(FUTEX_WAIT) = (%d, %v), want (1, nil)", ret, err)
+		}
+		return nil
+	})
+}

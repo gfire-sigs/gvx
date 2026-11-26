@@ -460,15 +460,20 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 	setting, immediate := buildTimerSetting(clock, args.TS, args.Flags, false)
 
 	if immediate {
-		master := lt.linkMaster
-		if master != nil && !master.cancelFromLinkTimeout(ctx) {
-			st := master.state.Load()
-			if st == reqCompleting || st == reqDone {
-				lt.finishFromIssuing(ctx, Result{Err: linuxerr.EALREADY}, true)
-				return
+		res := timeoutExpiryResult(etimeSuccess, false)
+		if master := lt.linkMaster; master != nil {
+			if master.cancelFromLinkTimeout(ctx) {
+				if cancelReturnsCount(master.SQE.Opcode) {
+					res = Result{Res: 1}
+				}
+			} else {
+				st := master.state.Load()
+				if st == reqCompleting || st == reqDone {
+					res = Result{Err: linuxerr.EALREADY}
+				}
 			}
 		}
-		lt.finishFromIssuing(ctx, timeoutExpiryResult(etimeSuccess, false), true)
+		lt.finishFromIssuing(ctx, res, true)
 		return
 	}
 
@@ -593,6 +598,9 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 				master.cancelErrno.Store(1)
 				master.cancelled.Store(1)
 				if master.tryWinCancel() {
+					if cancelReturnsCount(master.SQE.Opcode) {
+						res = Result{Res: 1}
+					}
 					if fromTimer {
 						masterRef := r.vfsfd.TryIncRef()
 						go func() {
@@ -756,10 +764,16 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 
 	if immediate {
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
-		if ts.isLink && target.linkMaster != nil && !target.linkMaster.cancelFromLinkTimeout(ic.Ctx) {
-			st := target.linkMaster.state.Load()
-			if st == reqCompleting || st == reqDone {
-				res = Result{Err: linuxerr.EALREADY}
+		if ts.isLink && target.linkMaster != nil {
+			if target.linkMaster.cancelFromLinkTimeout(ic.Ctx) {
+				if cancelReturnsCount(target.linkMaster.SQE.Opcode) {
+					res = Result{Res: 1}
+				}
+			} else {
+				st := target.linkMaster.state.Load()
+				if st == reqCompleting || st == reqDone {
+					res = Result{Err: linuxerr.EALREADY}
+				}
 			}
 		}
 		if ic.FromSQPoll {
