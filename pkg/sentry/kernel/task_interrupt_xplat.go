@@ -41,7 +41,7 @@ func (t *Task) hasPendingRealInterrupt() bool {
 	if t.StopRequested() || t.ExitState() != TaskExitNone || t.killed() {
 		return true
 	}
-	if t.k != nil && t.cpuBandwidthThrottled() {
+	if t.k != nil && t.isSelfCPUBandwidthThrottled() {
 		return true
 	}
 	if t.tg == nil || t.tg.signalHandlers == nil {
@@ -55,4 +55,20 @@ func (t *Task) hasPendingRealInterrupt() bool {
 	mask := linux.SignalSet(t.signalMask.Load())
 	pending := linux.SignalSet(t.pendingSignals.pendingSet.Load() | t.tg.pendingSignals.pendingSet.Load())
 	return pending&^mask != 0
+}
+
+// isSelfCPUBandwidthThrottled reports whether t itself is subject to an active
+// CPU bandwidth throttle (either the sandbox root budget or t's own cgroup
+// chain), rather than an unrelated cgroup elsewhere in the same Kernel.
+func (t *Task) isSelfCPUBandwidthThrottled() bool {
+	if !t.cpuBandwidthThrottled() {
+		return false
+	}
+	if rootBW := t.bandwidthCounters().sandboxRoot.Load(); rootBW != nil && rootBW.Throttled() {
+		return true
+	}
+	if bw := t.cpuBandwidth(); bw != nil && bw.Throttled() {
+		return true
+	}
+	return false
 }
