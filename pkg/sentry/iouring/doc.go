@@ -12,26 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
-
-package iouringfs
-
-import (
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-)
-
-// Setup returns ENOSYS on macOS hosts so Linux guests fall back to epoll/poll.
-func Setup(_ uint32, _ *linux.IOUringParams) (int, error) {
-	return -1, linuxerr.ENOSYS
-}
-
-// Enter returns ENOSYS on macOS hosts.
-func Enter(_ int, _ uint32, _ uint32, _ uint32) (int, error) {
-	return -1, linuxerr.ENOSYS
-}
-
-// Register returns ENOSYS on macOS hosts.
-func Register(_ int, _ uint32, _ uintptr, _ uint32) error {
-	return linuxerr.ENOSYS
-}
+// Package iouring implements the pure-Go Linux io_uring engine inside the
+// Sentry across all supported host targets.
+package iouring

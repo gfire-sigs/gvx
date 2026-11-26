@@ -305,7 +305,7 @@ Every guest-writable word is untrusted input. The engine keeps private copies of
 
 Any goroutine posts a CQE under `Ring.mu`. When the CQ is full, the CQE joins `Ring.overflow` and the engine sets `IORING_SQ_CQ_OVERFLOW`. The engine moves overflow entries into the CQ in order on every `io_uring_enter` and clears the flag when the list empties. The engine never drops a CQE, which satisfies `IORING_FEAT_NODROP`; `cq_overflow` stays zero.
 
-Overflow memory is bounded without dropping. Every non-multishot request posts at most one CQE plus one `F_NOTIF` CQE, and `Limits.MaxInflight` bounds requests per sandbox. A multishot request that meets a full CQ posts its final CQE without `IORING_CQE_F_MORE` and stops, as Linux does. `IOSQE_CQE_SKIP_SUCCESS` suppresses the CQE when the result is not negative (`IORING_FEAT_CQE_SKIP`).
+Overflow memory is bounded without dropping. Each submission reserves one `Limits.MaxInflight` slot before consuming an SQE. The slot stays reserved until its CQE enters the CQ ring or the ring closes. At capacity, submission stops and returns the short count, or `EBUSY` when nothing was submitted. A multishot request that meets a full CQ posts its final CQE without `IORING_CQE_F_MORE` and stops, as Linux does. `IOSQE_CQE_SKIP_SUCCESS` suppresses the CQE when the result is not negative (`IORING_FEAT_CQE_SKIP`).
 
 ### 4.4 Waiting for Completions
 
@@ -320,7 +320,7 @@ Overflow memory is bounded without dropping. Every non-multishot request posts a
 | Interrupt without a signal (checkpoint stop) | `ERESTART_RESTARTBLOCK` with the remaining deadline and `to_submit = 0`. |
 | Ring disabled (`R_DISABLED`) | `EBADFD`. |
 | `SINGLE_ISSUER` violation | `EEXIST`. |
-| No request capacity and nothing submitted | `EAGAIN`. |
+| No request or overflow capacity and nothing submitted | `EBUSY`. |
 
 ### 4.5 Eventfd Notification
 
@@ -537,7 +537,7 @@ Revisit the default after the liburing gate (M14) passes on all five targets for
 | `MaxRings` | 1,024 | Sandbox | `io_uring_setup` returns `ENOMEM`. |
 | SQ entries | 32,768 (`IORING_MAX_ENTRIES`) | Ring | `EINVAL`, or clamp with `IORING_SETUP_CLAMP`. |
 | CQ entries | 65,536 (`IORING_MAX_CQ_ENTRIES`) | Ring | `EINVAL`, or clamp with `IORING_SETUP_CLAMP`. |
-| `MaxInflight` | 65,536 | Sandbox | Submission stops; `EAGAIN` when nothing was submitted. |
+| `MaxInflight` | 65,536 | Sandbox | Bounds active requests and queued overflow CQEs; submission stops, returning `EBUSY` when nothing was submitted. |
 | `MaxWorkers` | 64 | Sandbox | Requests wait in the FIFO worker queue. |
 | `MaxRegisteredBufferBytes` | 1 GiB | Sandbox | `ENOMEM`; `RLIMIT_MEMLOCK` also applies without `CAP_IPC_LOCK`. |
 | `MaxSQPollRings` | 4 | Sandbox | `io_uring_setup` returns `EPERM`. |

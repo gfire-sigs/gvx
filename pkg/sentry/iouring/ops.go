@@ -1,0 +1,181 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"fmt"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/waiter"
+)
+
+// ExecClass selects the execution site for an opcode.
+type ExecClass uint8
+
+const (
+	// ClassInline runs the opcode body directly on the submission site.
+	ClassInline ExecClass = iota
+	// ClassPoll attempts non-blocking I/O and arms readiness on ErrWouldBlock.
+	ClassPoll
+	// ClassWorker dispatches the opcode body to a bounded worker goroutine.
+	ClassWorker
+	// ClassWait arms a timer, poll, futex, or child-event wait.
+	ClassWait
+)
+
+// OpCaps describes static opcode capabilities.
+type OpCaps uint32
+
+const (
+	// OpCapIOPrio permits a nonzero sqe.IoPrio field for the opcode.
+	OpCapIOPrio OpCaps = 1 << iota
+)
+
+// PrepContext provides submit-time user memory copies and credentials to Prep.
+type PrepContext interface {
+	context.Context
+	CopyInBytes(addr hostarch.Addr, dst []byte) (int, error)
+	CopyInString(addr hostarch.Addr, maxLen int) (string, error)
+	CopyInIovecs(addr hostarch.Addr, n int) ([]hostarch.AddrRange, error)
+	Credentials() *auth.Credentials
+}
+
+// IssueContext passes execution state to an opcode Issue callback.
+type IssueContext struct {
+	Ctx  context.Context
+	Task *kernel.Task
+	Ring *Ring
+}
+
+// Result reports the outcome of one opcode Issue call.
+type Result struct {
+	Res   int32
+	Flags uint32
+	Err   error
+	More  bool
+}
+
+// OpArgs owns submit-time copied arguments attached to a Request.
+type OpArgs interface {
+	Release(ctx context.Context)
+}
+
+// Request represents one copied and validated submission queue entry.
+type Request struct {
+	SQE  linux.IOUringSqe
+	args OpArgs
+}
+
+// SetArgs attaches submit-time arguments to req.
+func (req *Request) SetArgs(a OpArgs) {
+	req.args = a
+}
+
+// Args returns the submit-time arguments attached to req.
+func (req *Request) Args() OpArgs {
+	return req.args
+}
+
+// OpDesc describes one registered io_uring opcode.
+type OpDesc struct {
+	Name      string
+	Class     ExecClass
+	NeedsTask bool
+	PollMask  waiter.EventMask
+	Caps      OpCaps
+	Prep      func(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error
+	Issue     func(ic *IssueContext, req *Request) Result
+}
+
+// Code-only registries filled once from package init functions.
+// They store no per-sandbox or guest-visible mutable state.
+var (
+	opTable           [linux.IORING_OP_LAST]OpDesc
+	opRegistered      [linux.IORING_OP_LAST]bool
+	allowedSetupMask  uint32
+	advertisedFeatBit uint32
+)
+
+// RegisterOp registers d for opcode op. Call it only from package init.
+func RegisterOp(op uint8, d OpDesc) {
+	if int(op) >= len(opTable) {
+		panic(fmt.Sprintf("iouring: opcode %d exceeds table size %d", op, len(opTable)))
+	}
+	if opRegistered[op] {
+		panic(fmt.Sprintf("iouring: duplicate opcode registration %d (%s)", op, d.Name))
+	}
+	opTable[op] = d
+	opRegistered[op] = true
+}
+
+// AllowSetupFlags adds mask to the set of accepted io_uring_setup flags.
+// Call it only from package init.
+func AllowSetupFlags(mask uint32) {
+	allowedSetupMask |= mask
+}
+
+// AdvertiseFeatures adds mask to the IOUringParams.Features bitmask.
+// Call it only from package init.
+func AdvertiseFeatures(mask uint32) {
+	advertisedFeatBit |= mask
+}
+
+func lookupOp(op uint8) (OpDesc, bool) {
+	if int(op) >= len(opTable) || !opRegistered[op] {
+		return OpDesc{}, false
+	}
+	return opTable[op], true
+}
+
+func hasOp(op uint8) bool {
+	return int(op) < len(opTable) && opRegistered[op]
+}
+
+func init() {
+	AllowSetupFlags(
+		linux.IORING_SETUP_CQSIZE |
+			linux.IORING_SETUP_CLAMP |
+			linux.IORING_SETUP_SUBMIT_ALL |
+			linux.IORING_SETUP_R_DISABLED |
+			linux.IORING_SETUP_NO_SQARRAY,
+	)
+	AdvertiseFeatures(
+		linux.IORING_FEAT_SINGLE_MMAP |
+			linux.IORING_FEAT_NODROP |
+			linux.IORING_FEAT_EXT_ARG,
+	)
+	RegisterOp(linux.IORING_OP_NOP, OpDesc{
+		Name:  "NOP",
+		Class: ClassInline,
+		Prep:  prepNOP,
+		Issue: issueNOP,
+	})
+}
+
+func prepNOP(_ PrepContext, sqe *linux.IOUringSqe, _ *Request) error {
+	if sqe.OpFlags() != 0 {
+		return linuxerr.EINVAL
+	}
+	return nil
+}
+
+func issueNOP(_ *IssueContext, _ *Request) Result {
+	return Result{}
+}

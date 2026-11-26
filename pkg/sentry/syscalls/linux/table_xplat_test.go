@@ -39,6 +39,12 @@ func TestXplatSyscallTableBindings(t *testing.T) {
 		{"arm64 inotify_add_watch", ARM64, arm64InotifyAddWatch, "inotify_add_watch", inotifyAddWatchXplat, kernel.SupportPartial, true},
 		{"amd64 fallocate", AMD64, amd64Fallocate, "fallocate", fallocateXplat, kernel.SupportPartial, false},
 		{"arm64 fallocate", ARM64, arm64Fallocate, "fallocate", fallocateXplat, kernel.SupportPartial, false},
+		{"amd64 io_uring_setup", AMD64, ioUringSetupNo, "io_uring_setup", ioUringSetupXplat, kernel.SupportPartial, false},
+		{"arm64 io_uring_setup", ARM64, ioUringSetupNo, "io_uring_setup", ioUringSetupXplat, kernel.SupportPartial, false},
+		{"amd64 io_uring_enter", AMD64, ioUringEnterNo, "io_uring_enter", ioUringEnterXplat, kernel.SupportPartial, false},
+		{"arm64 io_uring_enter", ARM64, ioUringEnterNo, "io_uring_enter", ioUringEnterXplat, kernel.SupportPartial, false},
+		{"amd64 io_uring_register", AMD64, ioUringRegisterNo, "io_uring_register", ioUringRegisterXplat, kernel.SupportPartial, false},
+		{"arm64 io_uring_register", ARM64, ioUringRegisterNo, "io_uring_register", ioUringRegisterXplat, kernel.SupportPartial, false},
 	}
 
 	for _, tc := range cases {
