@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
@@ -24,27 +25,33 @@ func init() {
 	kernel.RegisterTaskExecHook(onTaskExec)
 }
 
-// onTaskExit cancels every in-flight io_uring request owned by t across all
-// live rings of t's sandbox, drops queued task work on t, and prunes t's
-// taskCtx entry once idle.
+// onTaskExit cancels task-bound and inflight-tracked io_uring requests owned
+// by t across all live rings of t's sandbox, drains queued task work on t, and
+// prunes t's taskCtx entry once idle.
 //
-// Task-exit cancellation invariant (M4):
-// Before scanning live rings, markExitedAndDrain marks tc.exited = true under
-// tc.mu and drains tc.pending and tc.deferred. Any concurrent NotifyEvent that
-// calls tc.enqueue either:
+// Task-exit cancellation invariant (M4 / Linux io_uring_cancel_generic):
+// Before scanning live rings, markExitedAndDrain sets tc.exited = true under
+// tc.mu and drains tc.pending and tc.deferred. Surviving non-ring POLL_ADD
+// requests drained from tc or waking after tc.exited run via spawnPollFallback
+// on SupervisorContext without touching t, its FDTable, or its MM. Standalone
+// timeouts and regular-file worker requests (holding submit-time file and MM
+// references in capturedIdentity) also survive normal thread exit and complete
+// or cancel on Ring.Release. Every other request owned by t (including
+// inflight-tracked ring-fd operations, linked chains containing one, and
+// task-bound pollable I/O) either:
 //   - acquires tc.mu before markExitedAndDrain, publishing reqQueued before
 //     onTaskExit scans Ring.inflight and cancels req, or
 //   - acquires tc.mu after markExitedAndDrain, observes tc.exited == true,
 //     skips queuing/RegisterWork, publishes reqQueued, and schedules
 //     req.cancel off-callback.
 //
-// Consequently, no request owned by an exited task can remain armed or queued
-// in tc or Ring.inflight, and every request posts exactly one CQE under
-// Invariant I5.
+// Consequently, no request ever executes against an exited task, its FDTable,
+// or an unpinned MM, and every request posts one CQE under Invariant I5.
 //
 // Callers:
 //   - kernel.Task.runTaskExitHooks (pkg/sentry/kernel/task_run.go)
-//   - Registry.snapshotRings, taskCtx.markExitedAndDrain, Request.cancel
+//   - Registry.snapshotRings, taskCtx.markExitedAndDrain,
+//     Ring.cancelTaskRequests, Ring.spawnPollFallback, Request.cancel
 func onTaskExit(t *kernel.Task) {
 	if t == nil {
 		return
@@ -69,6 +76,9 @@ func onTaskExit(t *kernel.Task) {
 		for _, req := range drained {
 			if req.ring != nil && req.ring.vfsfd.TryIncRef() {
 				req.ring.decPendingTaskWork()
+				if req.SQE.Opcode == linux.IORING_OP_POLL_ADD && !req.trackInflight {
+					req.ring.spawnPollFallback(req)
+				}
 				req.ring.vfsfd.DecRef(sctx)
 			}
 		}
@@ -77,7 +87,7 @@ func onTaskExit(t *kernel.Task) {
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
-		r.cancelTaskRequests(sctx, t)
+		r.cancelTaskRequests(sctx, t, false)
 		r.onSQPollTaskExit(sctx, t)
 		r.vfsfd.DecRef(sctx)
 	}
@@ -122,7 +132,7 @@ func onTaskExec(t *kernel.Task) {
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
-		r.cancelTaskRequests(sctx, t)
+		r.cancelTaskRequests(sctx, t, true)
 		r.onSQPollTaskExec(sctx, t)
 		r.vfsfd.DecRef(sctx)
 	}

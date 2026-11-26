@@ -3680,3 +3680,234 @@ func TestIOUringTimeoutWaitWakesBelowMinCompleteAndRemoveOrdering(t *testing.T) 
 		return nil
 	})
 }
+
+func TestIOUringTaskExitPreservesStandaloneTimeoutAndNonRingPollCancelsRingPoll(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-exit-scope")
+	var (
+		ringFD    int32
+		params    linux.IOUringParams
+		ringsAddr hostarch.Addr
+		pipeRead  int32
+		pipeWrite int32
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, _, err = setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		if err := pipe2(task, h.scratch+256, 0); err != nil {
+			return err
+		}
+		var pBuf [8]byte
+		if _, err := task.CopyInBytes(h.scratch+256, pBuf[:]); err != nil {
+			return err
+		}
+		pipeRead = int32(hostarch.ByteOrder.Uint32(pBuf[0:4]))
+		pipeWrite = int32(hostarch.ByteOrder.Uint32(pBuf[4:8]))
+		return nil
+	})
+
+	sctx := h.k.SupervisorContext()
+	fdt := h.task.FDTable()
+	fdt.IncRef()
+	mntns := h.task.MountNamespace()
+	mntns.IncRef()
+	childTG, childTID, err := h.k.CreateProcess(kernel.CreateProcessArgs{
+		Filename:             "/init",
+		Argv:                 []string{"/init"},
+		WorkingDirectory:     "/",
+		Credentials:          h.task.Credentials(),
+		FDTable:              fdt,
+		MountNamespace:       mntns,
+		Limits:               h.task.Limits(),
+		MaxSymlinkTraversals: linux.MaxSymlinkTraversals,
+		UTSNamespace:         h.k.RootUTSNamespace(),
+		IPCNamespace:         h.k.RootIPCNamespace(),
+		PIDNamespace:         h.k.RootPIDNamespace(),
+		Origin:               kernel.OriginExec,
+	})
+	fdt.DecRef(sctx)
+	if err != nil {
+		mntns.DecRef(sctx)
+		t.Fatalf("CreateProcess(child): %v", err)
+	}
+	childTask := childTG.Leader()
+	childTask.Start(childTID)
+	childDone := make(chan error, 1)
+	childTask.RegisterWork(ioUringTaskWork(func(ct *kernel.Task) {
+		defer func() {
+			ct.PrepareExit(linux.WaitStatusExit(0))
+		}()
+		scratchAddr, err := ct.MemoryManager().MMap(ct, memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		})
+		if err != nil {
+			childDone <- err
+			return
+		}
+		ts := linux.Timespec{Sec: 0, Nsec: int64(25 * time.Millisecond)}
+		var tsBuf [16]byte
+		ts.MarshalBytes(tsBuf[:])
+		if _, err := ct.CopyOutBytes(scratchAddr, tsBuf[:]); err != nil {
+			childDone <- err
+			return
+		}
+		rFile := ct.GetFile(ringFD)
+		if rFile == nil {
+			childDone <- fmt.Errorf("child GetFile(ringFD) nil")
+			return
+		}
+		defer rFile.DecRef(ct)
+
+		ringsOpts := memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Offset:   linux.IORING_OFF_SQ_RING,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		}
+		if err := rFile.ConfigureMMap(ct, &ringsOpts); err != nil {
+			childDone <- err
+			return
+		}
+		cRings, err := ct.MemoryManager().MMap(ct, ringsOpts)
+		if ringsOpts.MappingIdentity != nil {
+			ringsOpts.MappingIdentity.DecRef(ct)
+		}
+		if err != nil {
+			childDone <- err
+			return
+		}
+		sqesOpts := memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Offset:   linux.IORING_OFF_SQES,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		}
+		if err := rFile.ConfigureMMap(ct, &sqesOpts); err != nil {
+			childDone <- err
+			return
+		}
+		cSQEs, err := ct.MemoryManager().MMap(ct, sqesOpts)
+		if sqesOpts.MappingIdentity != nil {
+			sqesOpts.MappingIdentity.DecRef(ct)
+		}
+		if err != nil {
+			childDone <- err
+			return
+		}
+
+		// 1. POLL_ADD(ringFD) | IO_LINK -> TIMEOUT: ringFD is inflight-tracked,
+		//    so child exit cancels both with -ECANCELED.
+		var rawPoll [64]byte
+		pollRing := linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_POLL_ADD,
+			Flags:    linux.IOSQE_IO_LINK,
+			Fd:       ringFD,
+			UserData: 7201,
+		}
+		pollRing.MarshalBytes(rawPoll[:])
+		hostarch.ByteOrder.PutUint32(rawPoll[28:32], linux.POLLIN)
+		if _, err := ct.CopyOutBytes(cSQEs, rawPoll[:]); err != nil {
+			childDone <- err
+			return
+		}
+		if err := putUserSQE(ct, cSQEs, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT,
+			AddrOrSpliceOff: uint64(scratchAddr),
+			Len:             1,
+			UserData:        7202,
+		}); err != nil {
+			childDone <- err
+			return
+		}
+		// 2. Standalone TIMEOUT: not inflight-tracked, survives child exit -> -ETIME.
+		if err := putUserSQE(ct, cSQEs, 2, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT,
+			AddrOrSpliceOff: uint64(scratchAddr),
+			Len:             1,
+			UserData:        7203,
+		}); err != nil {
+			childDone <- err
+			return
+		}
+		// 3. Non-ring POLL_ADD(pipeRead): survives child exit and completes via
+		//    fallback worker once pipeWrite receives data.
+		pollPipe := linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_POLL_ADD,
+			Fd:       pipeRead,
+			UserData: 7204,
+		}
+		pollPipe.MarshalBytes(rawPoll[:])
+		hostarch.ByteOrder.PutUint32(rawPoll[28:32], linux.POLLIN)
+		if _, err := ct.CopyOutBytes(cSQEs+3*64, rawPoll[:]); err != nil {
+			childDone <- err
+			return
+		}
+		if err := putUserU32(ct, cRings+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
+			childDone <- err
+			return
+		}
+		if n, _, err := ioUringEnterXplat(ct, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 4},
+		}); err != nil || n != 4 {
+			childDone <- fmt.Errorf("child submit = (%d, %v), want (4, nil)", n, err)
+			return
+		}
+		childDone <- nil
+	}))
+	childTask.Interrupt()
+	select {
+	case err := <-childDone:
+		if err != nil {
+			t.Fatalf("child setup: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for child setup")
+	}
+	_ = h.k.SendExternalSignalThreadGroup(childTG, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+
+	h.run(t, func(task *kernel.Task) error {
+		// Wait for the 3 completions: 7201 (-ECANCELED), 7202 (-ECANCELED), 7203 (-ETIME).
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("wait 3 CQEs after child exit: %w", err)
+		}
+		got := make(map[uint64]int32, 4)
+		for i := range uint32(3) {
+			cqe, err := getUserCQE(task, ringsAddr, params, i)
+			if err != nil {
+				return err
+			}
+			got[cqe.UserData] = cqe.Res
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 3); err != nil {
+			return err
+		}
+		wantCanceled := -int32(linuxerr.ECANCELED.Errno())
+		wantETIME := -int32(linuxerr.ETIME.Errno())
+		if got[7201] != wantCanceled || got[7202] != wantCanceled || got[7203] != wantETIME {
+			return fmt.Errorf("post-exit cqes = %v, want 7201:%d 7202:%d 7203:%d", got, wantCanceled, wantCanceled, wantETIME)
+		}
+
+		// Non-ring POLL_ADD(pipeRead) must still be armed and complete with POLLIN.
+		wFile := task.GetFile(pipeWrite)
+		defer wFile.DecRef(task)
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("x")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
+			return fmt.Errorf("wait fallback poll CQE: %w", err)
+		}
+		cqe3, err := getUserCQE(task, ringsAddr, params, 3)
+		if err != nil {
+			return err
+		}
+		if cqe3.UserData != 7204 || cqe3.Res&linux.POLLIN == 0 {
+			return fmt.Errorf("cqe[3] = %+v, want UserData=7204 POLLIN", cqe3)
+		}
+		return nil
+	})
+}

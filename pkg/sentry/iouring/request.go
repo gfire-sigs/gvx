@@ -76,10 +76,12 @@ type Request struct {
 	linkMaster     *Request
 	timeout        *timeoutState
 
-	desc         OpDesc       `state:"nosave"`
-	issueErr     error        `state:"nosave"`
-	ownerTask    *kernel.Task `state:"nosave"`
-	ownerTaskCtx *taskCtx     `state:"nosave"`
+	desc           OpDesc       `state:"nosave"`
+	issueErr       error        `state:"nosave"`
+	ownerTask      *kernel.Task `state:"nosave"`
+	ownerTaskCtx   *taskCtx     `state:"nosave"`
+	trackInflight  bool         `state:"nosave"`
+	dispatchedSite execSite     `state:"nosave"`
 
 	state          atomicbitops.Uint32 `state:"nosave"`
 	woken          atomicbitops.Uint32 `state:"nosave"`

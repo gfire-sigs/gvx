@@ -1009,7 +1009,7 @@ func TestTaskExitRacesNotifyEventAndRingRelease(t *testing.T) {
 			for _, d := range drained {
 				d.ring.decPendingTaskWork()
 			}
-			ring.cancelTaskRequests(ctx, exitingTask)
+			ring.cancelTaskRequests(ctx, exitingTask, false)
 			ring.registry.pruneTaskCtxIfEmpty(tc)
 		}()
 		close(start)

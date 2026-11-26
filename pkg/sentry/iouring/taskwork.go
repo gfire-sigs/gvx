@@ -17,6 +17,7 @@ package iouring
 import (
 	"slices"
 
+	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -390,6 +391,10 @@ func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
 	if tc.exited {
 		req.finishEnqueue()
 		tc.mu.Unlock()
+		if req.SQE.Opcode == linux.IORING_OP_POLL_ADD && !req.trackInflight && req.cancelled.Load() == 0 {
+			r.spawnPollFallback(req)
+			return
+		}
 		req.spawnCancel()
 		return
 	}

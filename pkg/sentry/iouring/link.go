@@ -591,7 +591,8 @@ func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPo
 	if file == nil {
 		return linuxerr.EBADF
 	}
-	if _, isRing := FromFile(file); isRing && req.desc.Caps&OpCapAllowRingFD == 0 {
+	_, isRing := FromFile(file)
+	if isRing && req.desc.Caps&OpCapAllowRingFD == 0 {
 		if sub != nil {
 			sub.deferDrop(droppedRefs{file: file})
 		} else if inInflight || t == nil {
@@ -604,9 +605,15 @@ func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPo
 	if inInflight {
 		r.mu.Lock()
 		req.file = file
+		if isRing {
+			req.trackInflight = true
+		}
 		r.mu.Unlock()
 	} else {
 		req.file = file
+		if isRing {
+			req.trackInflight = true
+		}
 	}
 	return nil
 }
@@ -770,6 +777,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		asyncFlag := cur.SQE.Flags&linux.IOSQE_ASYNC != 0
 		site, isRegular, isSocket := classifyWithMode(ctx, cur.file, cur.desc, asyncFlag)
 		cur.isRegular = isRegular
+		cur.dispatchedSite = site
 		needMM := cur.desc.Caps&OpCapNeedDataIO != 0
 		needFS := cur.desc.Caps&OpCapNeedPath != 0
 
@@ -1331,7 +1339,10 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 
 	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
 	site, isRegular, isSocket := classifyWithMode(ctx, req.file, req.desc, asyncFlag)
+	r.mu.Lock()
 	req.isRegular = isRegular
+	req.dispatchedSite = site
+	r.mu.Unlock()
 
 	// Task-bound opcodes and pollable socket I/O run on their owner task
 	// goroutine because socket file writes can require TaskFromContext.

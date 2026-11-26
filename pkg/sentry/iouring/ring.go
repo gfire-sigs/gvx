@@ -514,10 +514,57 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.registry.releaseRing()
 }
 
-// cancelTaskRequests cancels every in-flight request on r owned by t.
+// hasInflightTrackedInChainLocked reports whether req or any linked follower
+// holds an inflight-tracked resource (such as an io_uring file descriptor),
+// matching Linux io_match_linked (io_uring/io_uring.c:189-198).
+//
+// +checklocks:r.mu
+func (r *Ring) hasInflightTrackedInChainLocked(req *Request) bool {
+	for cur := req; cur != nil; cur = cur.linkNext {
+		if cur.trackInflight {
+			return true
+		}
+		if cur.linkTimeout != nil && cur.linkTimeout.trackInflight {
+			return true
+		}
+	}
+	return false
+}
+
+// survivesTaskExitLocked reports whether req may survive normal owner thread
+// exit (cancelAll == false) without touching the exiting task, its descriptor
+// table, or an unpinned MemoryManager. Standalone timeouts, regular-file worker
+// requests (pinned via capturedIdentity), non-ring POLL_ADD requests (whose
+// post-exit wakes run on fallback workers), and link timeouts attached to a
+// surviving request stay alive until completion or Ring.Release, matching Linux
+// io_uring_cancel_generic(cancel_all=false) (io_uring/io_uring.c:3149-3229).
+//
+// +checklocks:r.mu
+func (r *Ring) survivesTaskExitLocked(req *Request) bool {
+	if req.drainSlot > 0 || r.hasInflightTrackedInChainLocked(req) {
+		return false
+	}
+	switch {
+	case req.SQE.Opcode == linux.IORING_OP_TIMEOUT:
+		return true
+	case req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT:
+		return req.linkMaster != nil && r.survivesTaskExitLocked(req.linkMaster)
+	case req.isRegular && req.dispatchedSite == siteWorker && req.desc.Caps&OpCapNeedFDTable == 0:
+		return true
+	case req.SQE.Opcode == linux.IORING_OP_POLL_ADD:
+		return true
+	default:
+		return false
+	}
+}
+
+// cancelTaskRequests cancels in-flight requests on r owned by t. When cancelAll
+// is true (execve), it cancels every request owned by t. When cancelAll is
+// false (thread exit), it preserves requests that survive exit under
+// survivesTaskExitLocked.
 //
 // +checklocksexclude:r.mu
-func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task) {
+func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task, cancelAll bool) {
 	if t == nil {
 		return
 	}
@@ -528,15 +575,58 @@ func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task) {
 	}
 	var owned []*Request
 	for _, req := range r.inflight {
-		if req.ownerTask == t {
-			owned = append(owned, req)
+		if req.ownerTask != t {
+			continue
 		}
+		if !cancelAll && r.survivesTaskExitLocked(req) {
+			continue
+		}
+		owned = append(owned, req)
 	}
 	r.mu.Unlock()
 
 	for _, req := range owned {
 		req.cancel(ctx)
 	}
+}
+
+// spawnPollFallback runs a non-ring IORING_OP_POLL_ADD wakeup on the worker
+// pool after its submitting task exited, matching Linux io_fallback_req_func
+// (io_uring/io_uring.c:245-260,1093-1129). It runs with SupervisorContext and
+// Task == nil so it never touches the exited task, its FDTable, or its MM.
+func (r *Ring) spawnPollFallback(req *Request) {
+	if r == nil || req == nil {
+		return
+	}
+	if !r.vfsfd.TryIncRef() {
+		return
+	}
+	r.submitWorker(func() {
+		ctx := gvisorctx.Background()
+		if r.k != nil {
+			ctx = r.k.SupervisorContext()
+		}
+		defer r.vfsfd.DecRef(ctx)
+		if !req.tryEnterIssuingFromQueued() {
+			return
+		}
+		if req.cancelled.Load() != 0 {
+			req.finishFromIssuing(ctx, req.canceledResult(ctx, false), true)
+			return
+		}
+		req.woken.Store(0)
+		ic := &IssueContext{
+			Ctx:       ctx,
+			Task:      nil,
+			Ring:      r,
+			IsRegular: req.isRegular,
+		}
+		res := req.desc.Issue(ic, req)
+		if res.Parked {
+			return
+		}
+		req.finishFromIssuing(ctx, res, true)
+	})
 }
 
 // CheckSingleIssuer enforces IORING_SETUP_SINGLE_ISSUER for t, returning EEXIST
