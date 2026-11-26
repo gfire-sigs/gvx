@@ -633,9 +633,41 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //   - Task exit and exec hooks (onTaskExit, onTaskExec, snapshotRings): acquire
 //     TryIncRef on each ring before cancelling or stopping SQPOLL and DecRef
 //     afterward.
+//   - Futex watcher goroutine (Request.ParkFutexWait in msgring.go): req sits
+//     in Ring.inflight (inflightWG count 1) with req.id.mm pinned until
+//     ws.doneCh closes. On cancel, exit, exec, or Ring.Release, finalizeCollect
+//     runs req.waitCleanup (ws.stopAndWait) before releasing req.id.mm or
+//     calling inflightWG.Done; the watcher unqueues every waiter via
+//     fm.WaitComplete before closing ws.doneCh. When a wake wins
+//     tryEnterIssuingFromWaiting, finishFromIssuing enters finalizeCollect,
+//     which acquires TryIncRef before inflightWG.Done and drops it after
+//     follow-ups and external refs finish.
+//   - Child-event callback (ThreadGroup.EventRegisterChildren for WAITID): uses
+//     pollCallback.NotifyEvent with the same single-winner transition as file
+//     waiters; unregisterWaiterOnce calls req.waitTG.EventUnregisterChildren in
+//     finalizeCollect before inflightWG.Done on completion, cancel, exit, exec,
+//     or Ring.Release.
+//   - Cross-ring messaging (DeliverMsgData, SendMsgFD, RegisterSendMsgRing,
+//     Ring.postRemoteCQE in msgring.go): the sender holds a vfsfd reference on
+//     target (req.file for MSG_RING or t.GetFile for REGISTER_SEND_MSG_RING)
+//     across every target access without holding locks on the source ring
+//     (Invariant I8), so target.Release cannot run until the sender finishes and
+//     never waits on the sender. Any count timeouts fired on target spawn
+//     go target.runFollowUpsAndDrop with a freshly acquired target TryIncRef.
+//   - Fixed buffers and zero-copy notifications (ResolveFixedBuffer,
+//     Ring.PostSendZCResult, Ring.clearBuffers): fixed-buffer ops pin
+//     req.bufNode and req.bufMM (via releaseOrPinMM), detached in
+//     finalizeCollect, completeInlineSubmitterBatch, cancelDeferredChain, or
+//     failChainPrep before inflightWG.Done with tag CQEs posted while ring
+//     memory is live. PostSendZCResult runs on the owner task goroutine (pinned
+//     by io_uring_enter or runQueuedTaskWork) and offloads fired count timeouts
+//     with TryIncRef when SQPOLL is active. Ring.Release calls clearBuffers
+//     after inflightWG.Wait and before mem.release.
 //   - Ring release (Ring.Release): calls stopSQPoll(ctx) first, sets
 //     r.closed=true with vfsfd refcount 0 so TryIncRef returns false, cancels
-//     in-flight requests, waits on inflightWG and notifyWG, then frees memory.
+//     in-flight requests, waits on inflightWG and notifyWG, releases remaining
+//     overflow and deferredMsgs reservations, clears eventfd, files,
+//     personalities, pbufs, and fixed buffers, then frees memory.
 //
 // Precondition: caller won the atomic CAS into reqCompleting.
 func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) bool {

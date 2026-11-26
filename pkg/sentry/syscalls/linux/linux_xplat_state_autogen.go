@@ -728,6 +728,8 @@ func (s *sendArgs) StateFields() []string {
 		"Done",
 		"ControlSent",
 		"ZeroCopy",
+		"FixedBuf",
+		"BufIndex",
 		"ReportUsage",
 		"PollFirst",
 		"Polled",
@@ -747,9 +749,11 @@ func (s *sendArgs) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt64(5, &s.Done)
 	stateSinkObject.SaveBool(6, &s.ControlSent)
 	stateSinkObject.SaveBool(7, &s.ZeroCopy)
-	stateSinkObject.SaveBool(8, &s.ReportUsage)
-	stateSinkObject.SaveBool(9, &s.PollFirst)
-	stateSinkObject.SaveBool(10, &s.Polled)
+	stateSinkObject.SaveBool(8, &s.FixedBuf)
+	stateSinkObject.SaveUint16(9, &s.BufIndex)
+	stateSinkObject.SaveBool(10, &s.ReportUsage)
+	stateSinkObject.SaveBool(11, &s.PollFirst)
+	stateSinkObject.SaveBool(12, &s.Polled)
 }
 
 func (s *sendArgs) afterLoad(context.Context) {}
@@ -764,9 +768,11 @@ func (s *sendArgs) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.LoadInt64(5, &s.Done)
 	stateSourceObject.LoadBool(6, &s.ControlSent)
 	stateSourceObject.LoadBool(7, &s.ZeroCopy)
-	stateSourceObject.LoadBool(8, &s.ReportUsage)
-	stateSourceObject.LoadBool(9, &s.PollFirst)
-	stateSourceObject.LoadBool(10, &s.Polled)
+	stateSourceObject.LoadBool(8, &s.FixedBuf)
+	stateSourceObject.LoadUint16(9, &s.BufIndex)
+	stateSourceObject.LoadBool(10, &s.ReportUsage)
+	stateSourceObject.LoadBool(11, &s.PollFirst)
+	stateSourceObject.LoadBool(12, &s.Polled)
 }
 
 func (r *recvArgs) StateTypeName() string {

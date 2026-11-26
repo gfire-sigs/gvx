@@ -85,6 +85,19 @@ func contextWithCreds(ctx context.Context, creds *auth.Credentials) context.Cont
 	return &credContext{Context: ctx, creds: creds}
 }
 
+// issueWithTaskCreds invokes req.desc.Issue while temporarily overriding
+// ic.Task's credentials with req.id.creds (registered personality or
+// submit-time credentials), matching Linux io_uring override_creds so both
+// Context-based VFS helpers and Task-based socket/kernel helpers evaluate the
+// request's credentials.
+func issueWithTaskCreds(ic *IssueContext, req *Request) Result {
+	if ic != nil && ic.Task != nil && req != nil && req.id.creds != nil {
+		restore := ic.Task.OverrideCredentials(req.id.creds)
+		defer restore()
+	}
+	return req.desc.Issue(ic, req)
+}
+
 // captureIdentity snapshots t's identity and acquires references on its memory
 // manager, file table, and filesystem context as requested.
 func captureIdentity(ctx context.Context, t *kernel.Task, holdMM, holdFD, holdFS bool) (capturedIdentity, error) {

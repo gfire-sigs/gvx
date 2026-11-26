@@ -17,9 +17,29 @@ package kernel
 import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
+
+// OverrideCredentials temporarily installs creds on t for the duration of an
+// io_uring request with a registered personality or submit-time credentials,
+// returning a restore function that reinstates t's prior credentials.
+//
+// Preconditions: The caller must be running on t's goroutine.
+func (t *Task) OverrideCredentials(creds *auth.Credentials) func() {
+	if t == nil || creds == nil {
+		return func() {}
+	}
+	prev := t.creds.Load()
+	if prev == creds {
+		return func() {}
+	}
+	t.creds.Store(creds)
+	return func() {
+		t.creds.Store(prev)
+	}
+}
 
 // EventRegisterChildren registers e on tg's child-event waiter queue.
 func (tg *ThreadGroup) EventRegisterChildren(e *waiter.Entry) {

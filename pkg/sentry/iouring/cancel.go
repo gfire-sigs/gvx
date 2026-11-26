@@ -79,6 +79,68 @@ func validateCancelFlags(flags uint32) error {
 	return nil
 }
 
+// matchesWithoutFD reports whether req satisfies all non-FD cancel criteria
+// (state, USERDATA, and OP) when IORING_ASYNC_CANCEL_FD is set and req.file has
+// not yet been resolved (for example, a drain-queued request whose file lookup
+// is deferred to issue time).
+//
+// Precondition: caller holds r.mu.
+func (c *cancelCriteria) matchesWithoutFD(req *Request) bool {
+	if req == nil || req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT {
+		return false
+	}
+	state := req.state.Load()
+	if state == reqCompleting || state == reqDone {
+		return false
+	}
+	if c.flags&linux.IORING_ASYNC_CANCEL_ANY != 0 {
+		return true
+	}
+	matchUserData := c.flags&linux.IORING_ASYNC_CANCEL_USERDATA != 0
+	if matchUserData && req.SQE.UserData != c.userData {
+		return false
+	}
+	if c.flags&linux.IORING_ASYNC_CANCEL_OP != 0 && req.SQE.Opcode != c.opcode {
+		return false
+	}
+	return true
+}
+
+// matchUnresolvedCancelFD resolves the prospective target file of an
+// unresolved inflight request (outside r.mu to preserve tableMu -> mu and
+// FDTable lock order) and reports whether it matches crit.file.
+//
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) matchUnresolvedCancelFD(ctx context.Context, self *Request, offload bool, u *Request, target *vfs.FileDescription) bool {
+	if u == nil || target == nil {
+		return false
+	}
+	r.mu.Lock()
+	resolved := u.file
+	r.mu.Unlock()
+	if resolved != nil {
+		return resolved == target
+	}
+	if u.SQE.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return r.peekFixedFile(u.SQE.Fd) == target
+	}
+	if u.id.fdTable == nil {
+		return false
+	}
+	f, _ := u.id.fdTable.Get(u.SQE.Fd)
+	if f == nil {
+		return false
+	}
+	match := f == target
+	if offload && self != nil {
+		self.DeferFileDrop(f)
+	} else {
+		f.DecRef(ctx)
+	}
+	return match
+}
+
 // matches reports whether req satisfies the cancel selection rules.
 //
 // Precondition: caller holds r.mu so req.file is immutable while req sits in
@@ -245,16 +307,28 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 	cancelAll := crit.flags&(linux.IORING_ASYNC_CANCEL_ALL|linux.IORING_ASYNC_CANCEL_ANY) != 0
 
 	r.mu.Lock()
-	var cands []*Request
+	var (
+		cands      []*Request
+		unresolved []*Request
+	)
+	checkUnresolved := crit.flags&linux.IORING_ASYNC_CANCEL_FD != 0 && crit.file != nil
 	for _, cur := range r.inflight {
 		if cur == self {
 			continue
 		}
 		if crit.matches(cur) {
 			cands = append(cands, cur)
+		} else if checkUnresolved && cur.file == nil && cur.desc.Caps&OpCapNeedFile != 0 && crit.matchesWithoutFD(cur) {
+			unresolved = append(unresolved, cur)
 		}
 	}
 	r.mu.Unlock()
+
+	for _, u := range unresolved {
+		if r.matchUnresolvedCancelFD(ctx, self, offload, u, crit.file) {
+			cands = append(cands, u)
+		}
+	}
 
 	if len(cands) == 0 {
 		return Result{Err: linuxerr.ENOENT}
@@ -409,13 +483,25 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 			}
 		} else {
 			r.mu.Lock()
-			var cands []*Request
+			var (
+				cands      []*Request
+				unresolved []*Request
+			)
+			checkUnresolved := crit.flags&linux.IORING_ASYNC_CANCEL_FD != 0 && crit.file != nil
 			for _, cur := range r.inflight {
 				if crit.matches(cur) {
 					cands = append(cands, cur)
+				} else if checkUnresolved && cur.file == nil && cur.desc.Caps&OpCapNeedFile != 0 && crit.matchesWithoutFD(cur) {
+					unresolved = append(unresolved, cur)
 				}
 			}
 			r.mu.Unlock()
+
+			for _, u := range unresolved {
+				if r.matchUnresolvedCancelFD(t, nil, false, u, crit.file) {
+					cands = append(cands, u)
+				}
+			}
 
 			if len(cands) == 0 {
 				if totalCancelled > 0 {

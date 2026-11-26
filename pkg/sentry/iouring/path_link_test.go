@@ -19,6 +19,8 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
 )
 
 func TestClassifyPathOpAlwaysSelectsWorker(t *testing.T) {
@@ -121,4 +123,102 @@ func TestInstallDirectFileForRequestDefersReplacedFileDrop(t *testing.T) {
 		t.Fatalf("resolved file = %p, want f2 (%p)", useReq.File(), f2)
 	}
 	useReq.releaseFile(ctx)
+}
+
+func TestAsyncCancelFDMatchesUnresolvedDeferredRequest(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-cancel-unresolved-fd")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, ok := FromFile(fd)
+	if !ok {
+		t.Fatal("FromFile failed")
+	}
+
+	f1 := newTestEventFD(t, ctx, k.VFS())
+	f2 := newTestEventFD(t, ctx, k.VFS())
+
+	k.MaxFDLimit.Store(1024)
+	ls, err := limits.NewLinuxLimitSet()
+	if err != nil {
+		t.Fatalf("NewLinuxLimitSet: %v", err)
+	}
+	ls.SetUnchecked(limits.NumberOfFiles, limits.Limit{Cur: 64, Max: 64})
+	limCtx := newWorkerContext(&capturedIdentity{k: k, limits: ls})
+	fdt := k.NewFDTable()
+	defer fdt.DecRef(ctx)
+	fd1, err := fdt.NewFD(limCtx, 0, f1, kernel.FDFlags{})
+	if err != nil {
+		t.Fatalf("fdt.NewFD: %v", err)
+	}
+
+	r.tableMu.Lock()
+	r.files = fileTable{
+		registered: true,
+		slots:      []*rsrcNode{newFileRsrcNode(f2, 0)},
+		allocStart: 0,
+		allocEnd:   1,
+	}
+	f2.IncRef()
+	r.tableMu.Unlock()
+	defer r.clearFiles(ctx)
+
+	// Register two unresolved deferred requests in Ring.inflight (file == nil):
+	// one regular fd via captured id.fdTable, one fixed slot 0.
+	fdt.IncRef()
+	regReq := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_READ, Fd: fd1, UserData: 701},
+		ring: r,
+		desc: OpDesc{Caps: OpCapNeedFile},
+		id:   capturedIdentity{fdTable: fdt, hasFD: true},
+	}
+	regReq.idCaptured = true
+	regReq.state.Store(reqDeferred)
+	if err := r.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight(reg): %v", err)
+	}
+	if !r.registerInflight(regReq) {
+		t.Fatal("registerInflight(regReq) failed")
+	}
+
+	fixReq := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_READ, Flags: linux.IOSQE_FIXED_FILE, Fd: 0, UserData: 702},
+		ring: r,
+		desc: OpDesc{Caps: OpCapNeedFile},
+	}
+	fixReq.state.Store(reqDeferred)
+	if err := r.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight(fix): %v", err)
+	}
+	if !r.registerInflight(fixReq) {
+		t.Fatal("registerInflight(fixReq) failed")
+	}
+
+	res := r.tryCancel(ctx, nil, &cancelCriteria{
+		flags: linux.IORING_ASYNC_CANCEL_FD,
+		file:  f1,
+	})
+	if res.Err != nil || res.Res != 0 {
+		t.Fatalf("tryCancel(FD regular unresolved) = %+v, want {Res:0 Err:nil}", res)
+	}
+	if got := regReq.state.Load(); got != reqDone {
+		t.Fatalf("regReq state = %d, want reqDone", got)
+	}
+	if got := fixReq.state.Load(); got != reqDeferred {
+		t.Fatalf("fixReq state = %d, want reqDeferred (untouched)", got)
+	}
+
+	res = r.tryCancel(ctx, nil, &cancelCriteria{
+		flags: linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED,
+		file:  f2,
+	})
+	if res.Err != nil || res.Res != 0 {
+		t.Fatalf("tryCancel(FD_FIXED unresolved) = %+v, want {Res:0 Err:nil}", res)
+	}
+	if got := fixReq.state.Load(); got != reqDone {
+		t.Fatalf("fixReq state = %d, want reqDone", got)
+	}
 }

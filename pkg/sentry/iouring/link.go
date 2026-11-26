@@ -493,13 +493,17 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 			}
 		}
 		if err := desc.Prep(pc, &req.SQE, req); err != nil {
-			if req.args != nil {
-				if sub != nil {
-					sub.deferDrop(droppedRefs{args: req.args})
-				} else {
-					req.args.Release(ctx)
+			if sub != nil {
+				d, nodes := req.detachExternalRefs()
+				for _, node := range nodes {
+					nodeFile, _ := r.detachRsrcNode(node)
+					if nodeFile != nil {
+						d.extraFiles = append(d.extraFiles, nodeFile)
+					}
 				}
-				req.args = nil
+				sub.deferDrop(d)
+			} else {
+				req.releaseOwnedRefs(ctx)
 			}
 			return nil, err
 		}
@@ -509,12 +513,30 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 }
 
 // resolveRequestFile resolves sqe.Fd into req.file (and req.rsrcNode for fixed
-// descriptors) at issue time so linked successors and drained requests observe
-// descriptors installed by predecessors (IORING_FEAT_LINKED_FILE).
+// descriptors) at issue time according to the following rules:
 //
-// When inInflight is true, req is already visible in Ring.inflight, so
-// req.rsrcNode and req.file are written under r.mu to synchronize with
-// concurrent cancelCriteria.matches.
+//   - Standalone non-drained requests call resolveRequestFile inside
+//     issueChainFromSubmitterBatch before executing or parking. For fixed files
+//     this pins req.rsrcNode immediately, so any subsequent FILES_UPDATE or
+//     UNREGISTER_FILES keeps the old file alive and delays its release tag CQE
+//     until req finishes (Linux rsrc_node lifetime).
+//   - Linked successors and drained requests capture req.id.fdTable at submit
+//     time in captureDeferredIdentity and defer resolveRequestFile until issue
+//     (issueChainFromSubmitterBatch for inline successors or
+//     issueDeferredFollowUp for async successors and drain-woken heads). They
+//     therefore observe descriptors installed, replaced, or closed by earlier
+//     chain members (IORING_FEAT_LINKED_FILE).
+//   - Once req.idCaptured is set, regular descriptors resolve strictly through
+//     req.id.fdTable and never fall back to the executing task's current table:
+//     a foreign task cannot inject descriptors (MJ-1), and a same-process
+//     unshare(CLONE_FILES) keeps pending requests resolving against their
+//     captured submit-time table (N-3b).
+//   - Under SQPOLL, non-deferred requests resolve through sub.fdTable
+//     (creatorFDTable) because t is nil.
+//   - When inInflight is true, req.rsrcNode and req.file are published under
+//     r.mu to synchronize with concurrent cancelCriteria.matches; unresolved
+//     deferred requests sitting in Ring.inflight are also inspected by
+//     matchUnresolvedCancelFD outside r.mu.
 //
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
@@ -543,6 +565,10 @@ func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPo
 	switch {
 	case req.id.fdTable != nil:
 		file, _ = req.id.fdTable.Get(req.SQE.Fd)
+	case req.idCaptured:
+		// Deferred request captured identity at submit time without a live
+		// FDTable (for example, an exiting SQPOLL creator); never fall back
+		// to the executing task's descriptor table (MJ-1).
 	case t != nil:
 		file = t.GetFile(req.SQE.Fd)
 	case sub != nil && sub.fdTable != nil:
@@ -629,11 +655,7 @@ func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []linux
 			sub.deferDrop(d)
 			continue
 		}
-		if req.args != nil {
-			req.args.Release(ctx)
-			req.args = nil
-		}
-		if req.releaseFile(ctx) {
+		if req.releaseOwnedRefs(ctx) {
 			wroteAny = true
 		}
 	}
@@ -794,7 +816,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				IsRegular:  isRegular,
 				FromSQPoll: sub != nil,
 			}
-			res := cur.desc.Issue(ic, cur)
+			res := issueWithTaskCreds(ic, cur)
 			if !cur.idCaptured {
 				cur.id.mm = nil
 				cur.id.fdTable = nil
@@ -837,7 +859,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				IsRegular:  isRegular,
 				FromSQPoll: sub != nil,
 			}
-			res := cur.desc.Issue(ic, cur)
+			res := issueWithTaskCreds(ic, cur)
 			if !cur.idCaptured {
 				cur.id.mm = nil
 				cur.id.fdTable = nil
@@ -913,7 +935,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 					IsRegular:  isRegular,
 					FromSQPoll: sub != nil,
 				}
-				res := cur.desc.Issue(ic, cur)
+				res := issueWithTaskCreds(ic, cur)
 				if !res.Parked {
 					if sub != nil {
 						// Offload any external ref drops (such as a ring-target
@@ -1285,7 +1307,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			Ring:      r,
 			IsRegular: isRegular,
 		}
-		res := req.desc.Issue(ic, req)
+		res := issueWithTaskCreds(ic, req)
 		if ic.WroteToCQ {
 			r.wakeCQWaiters()
 			r.flushEventFDSignal(ctx, true)
@@ -1305,7 +1327,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			Ring:      r,
 			IsRegular: isRegular,
 		}
-		res := req.desc.Issue(ic, req)
+		res := issueWithTaskCreds(ic, req)
 		if ic.WroteToCQ {
 			r.wakeCQWaiters()
 			r.flushEventFDSignal(ctx, true)
@@ -1333,7 +1355,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 				Ring:      r,
 				IsRegular: isRegular,
 			}
-			res := req.desc.Issue(ic, req)
+			res := issueWithTaskCreds(ic, req)
 			if !res.Parked {
 				req.finishFromIssuingCollect(ctx, res, true, q)
 			} else if ic.WroteToCQ {

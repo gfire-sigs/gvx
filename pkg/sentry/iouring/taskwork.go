@@ -580,7 +580,7 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 		Ring:      r,
 		IsRegular: req.isRegular,
 	}
-	res := req.desc.Issue(ic, req)
+	res := issueWithTaskCreds(ic, req)
 	if res.Parked {
 		return
 	}

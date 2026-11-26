@@ -46,12 +46,35 @@ func clearCloexec(fd int) error {
 	return err
 }
 
-func testExitCancelsArmedRead() error {
-	// Pin the main goroutine to its OS thread (m0) so the helper goroutine
-	// runs on a fresh non-m0 OS thread that terminates via SYS_exit on return.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
+// runOnExitingOSThread executes fn on a locked non-m0 OS thread (gettid !=
+// getpid) that returns without unlocking so the Go runtime terminates that
+// thread via SYS_exit. Go's runtime never terminates m0 on locked-goroutine
+// exit, so if a spawned goroutine lands on m0 it holds m0 pinned while a
+// recursive call executes fn on a non-m0 thread.
+func runOnExitingOSThread(fn func() error) error {
+	pid := unix.Getpid()
+	errCh := make(chan error, 1)
+	retryCh := make(chan bool, 1)
+	go func() {
+		runtime.LockOSThread()
+		if unix.Gettid() == pid {
+			retryCh <- true
+			<-errCh
+			runtime.UnlockOSThread()
+			return
+		}
+		retryCh <- false
+		errCh <- fn()
+	}()
+	if <-retryCh {
+		err := runOnExitingOSThread(fn)
+		errCh <- nil
+		return err
+	}
+	return <-errCh
+}
 
+func testExitCancelsArmedRead() error {
 	var fds [2]int
 	if err := unix.Pipe(fds[:]); err != nil {
 		return fmt.Errorf("pipe: %w", err)
@@ -66,11 +89,7 @@ func testExitCancelsArmedRead() error {
 	defer r.Close()
 
 	buf := make([]byte, 16)
-	done := make(chan error, 1)
-	go func() {
-		// LockOSThread without UnlockOSThread causes the Go runtime to
-		// terminate the OS thread (real kernel.Task exit) when this goroutine returns.
-		runtime.LockOSThread()
+	if err := runOnExitingOSThread(func() error {
 		r.pushSQE(ioUringSQE{
 			Opcode:   ioRingOpRead,
 			FD:       int32(fds[0]),
@@ -79,12 +98,10 @@ func testExitCancelsArmedRead() error {
 			UserData: 4001,
 		})
 		if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-			done <- fmt.Errorf("exiting thread submit = (%d, %v), want (1, 0)", n, errno)
-			return
+			return fmt.Errorf("exiting thread submit = (%d, %v), want (1, 0)", n, errno)
 		}
-		done <- nil
-	}()
-	if err := <-done; err != nil {
+		return nil
+	}); err != nil {
 		return err
 	}
 
@@ -133,9 +150,7 @@ func testExitKeepsOtherOwner() error {
 	}
 
 	exitBuf := make([]byte, 16)
-	done := make(chan error, 1)
-	go func() {
-		runtime.LockOSThread()
+	if err := runOnExitingOSThread(func() error {
 		r.pushSQE(ioUringSQE{
 			Opcode:   ioRingOpRead,
 			FD:       int32(pExit[0]),
@@ -144,12 +159,10 @@ func testExitKeepsOtherOwner() error {
 			UserData: 4011,
 		})
 		if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-			done <- fmt.Errorf("exiting thread submit = (%d, %v), want (1, 0)", n, errno)
-			return
+			return fmt.Errorf("exiting thread submit = (%d, %v), want (1, 0)", n, errno)
 		}
-		done <- nil
-	}()
-	if err := <-done; err != nil {
+		return nil
+	}); err != nil {
 		return err
 	}
 

@@ -761,7 +761,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Guest-memory buffer ring after `munmap` or remap | Selection reads the current mapping in the registering memory manager; unmapped pages return `EFAULT`. | Pinned pages stay usable. |
 | Direct descriptor from `ACCEPT` | A transient descriptor appears in the owner's table. | No transient descriptor. |
 | SQPOLL task-bound opcodes | Run as task work on the creator or a sibling sharing its address space and descriptor table; otherwise complete with `ECANCELED`. | Run on the SQPOLL kernel thread. |
-| `execve` | Surviving requests cancel when task work runs. | Cancelled during `execve`. |
+| `execve` | Surviving requests cancel immediately via the exec hook after image replacement. | Cancelled during `execve`. |
 | Worker and SQPOLL CPU time | Not charged to guest `cpu.max`. | Charged to the `io-wq` and SQPOLL threads. |
 | `OPENAT2` with `RESOLVE_CACHED` | Rejects `O_CREAT`, `O_TRUNC`, and `O_TMPFILE` with `EAGAIN`; otherwise resolves normally without dentry-cache refusal. | Returns `EAGAIN` whenever any path component misses the dentry cache. |
 | Remote `MSG_RING` at sandbox inflight cap | Returns `EOVERFLOW` when target overflow or deferred queues exhaust `MaxInflight`. | Allocates overflow nodes until memory exhaustion returns `ENOMEM`. |
@@ -875,7 +875,7 @@ flowchart TD
 | 7 | M13 | M4 to M12 |
 | 8 | M14 | M13 |
 
-M4 is the only Tier 3 pull request. Every engine milestone changes locking paths, so each needs a review from a person or reviewer agent who did not author it (AGENTS.md Section 6).
+M4 and M9 are the only Tier 3 pull requests (M4 adds the task exit/exec hook seam in `pkg/sentry/kernel/task_run.go`; M9 adds the `SCM_RIGHTS` filter seam in `pkg/sentry/socket/control/control.go`). Every engine milestone changes locking paths, so each needs a review from a person or reviewer agent who did not author it (AGENTS.md Section 6).
 
 ### 13.2 Milestones
 
@@ -1055,7 +1055,7 @@ func (r *Ring) SelectBuffer(ic *IssueContext, req *Request, maxLen int) (hostarc
 
 #### M4: Task Exit Hook (Tier 3)
 
-M4 changes one behavior: requests owned by an exiting task complete with `ECANCELED`. It is the only milestone that edits a Tier 3 file.
+M4 changes one behavior: requests owned by an exiting task complete with `ECANCELED`.
 
 - **Files**: edit `pkg/sentry/kernel/task_run.go` (two lines; registered seam; cost 0); create `pkg/sentry/kernel/task_exit_hook_xplat.go`, `pkg/sentry/iouring/exit.go`, and `iouringprobe/exit.go`; extend `e2e/iouring_io_e2e_test.go`.
 - **Estimate**: 120 lines.
@@ -1158,7 +1158,7 @@ M8 adds buffer groups, buffer rings, and multishot reads.
 M9 adds all socket opcodes, multishot receive and accept, and zero-copy emulation.
 
 - **Behavior**: opcodes 9, 10, 13, 16, 26, 27, 34, 45, 47, 48, 56, 57 with the flags of Section 11.5.
-- **Files**: create `iouring_ops_net_xplat.go`, `iouringprobe/net.go`, and `e2e/iouring_net_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/net.go`, `iouring_ops_net_xplat.go`, `pkg/sentry/socket/control/scm_rights_filter_xplat.go`, `iouringprobe/net.go`, and `e2e/iouring_net_e2e_test.go`; edit `pkg/sentry/socket/control/control.go` (5-line `SCM_RIGHTS` filter seam; upstream cost: 1).
 - **Estimate**: 1,300 lines.
 
 | Test | Proves |
@@ -1259,7 +1259,7 @@ Run this procedure for every milestone before merge. Replace `<area>` with the m
 
 1. Format the tree and run the focused unit and e2e tests on `darwin/arm64`.
 2. Cross-compile all five targets.
-3. Run the upstream audit and confirm `touched=102/2544`.
+3. Run the upstream audit and confirm `touched=103/2544`.
 4. Verify that generated state files match source annotations.
 5. Run the gVisor analyzers and confirm empty output.
 6. Run the typographic check on the edited Markdown files.

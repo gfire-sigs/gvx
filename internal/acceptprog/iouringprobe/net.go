@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"runtime"
 	"syscall"
 	"time"
 	"unsafe"
@@ -1397,11 +1396,6 @@ func testNetSQPoll() error {
 }
 
 func testNetExitArmedRecv() error {
-	// Pin the main goroutine to m0 so the helper goroutine runs on a fresh
-	// non-m0 OS thread that terminates via SYS_exit on return.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
 	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
@@ -1416,12 +1410,11 @@ func testNetExitArmedRecv() error {
 	defer unix.Close(c)
 	defer unix.Close(s)
 
-	// Spawn a locked OS thread that arms RECV on idle TCP socket s and exits.
-	// The task exit hook must cancel the armed RECV with ECANCELED.
+	// Spawn a locked non-m0 OS thread that arms RECV on idle TCP socket s and
+	// exits via SYS_exit. The task exit hook must cancel the armed RECV with
+	// ECANCELED.
 	buf := make([]byte, 16)
-	errCh := make(chan error, 1)
-	go func() {
-		runtime.LockOSThread()
+	if err := runOnExitingOSThread(func() error {
 		r.pushSQE(ioUringSQE{
 			Opcode:   ioRingOpRecv,
 			FD:       int32(s),
@@ -1431,13 +1424,10 @@ func testNetExitArmedRecv() error {
 		})
 		n, errno := r.enter(1, 0, 0, nil, 0)
 		if errno != 0 || n != 1 {
-			errCh <- fmt.Errorf("worker enter = (%d, %v)", n, errno)
-			return
+			return fmt.Errorf("worker enter = (%d, %v)", n, errno)
 		}
-		errCh <- nil
-		// Return without unlocking so the OS thread exits.
-	}()
-	if err := <-errCh; err != nil {
+		return nil
+	}); err != nil {
 		return err
 	}
 

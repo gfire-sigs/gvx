@@ -23,6 +23,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/socket"
 	"z.gfire.dev/gvx/pkg/sentry/socket/control"
@@ -64,11 +65,17 @@ const (
 		linux.IORING_ACCEPT_DONTWAIT |
 		linux.IORING_ACCEPT_POLL_FIRST
 
-	ioUringSendAllowedIOPrio = linux.IORING_RECVSEND_POLL_FIRST |
-		linux.IORING_RECVSEND_FIXED_BUF
+	// Linux v6.12 io_uring/net.c:403,423 (io_sendmsg_prep) rejects
+	// IORING_RECVSEND_FIXED_BUF on SEND and SENDMSG; io_uring/net.c:1218-1276
+	// (io_send_zc_prep) accepts IORING_RECVSEND_FIXED_BUF only on SEND_ZC and
+	// rejects it on SENDMSG_ZC.
+	ioUringSendAllowedIOPrio = linux.IORING_RECVSEND_POLL_FIRST
 
 	ioUringSendZCAllowedIOPrio = linux.IORING_RECVSEND_POLL_FIRST |
 		linux.IORING_RECVSEND_FIXED_BUF |
+		linux.IORING_SEND_ZC_REPORT_USAGE
+
+	ioUringSendMsgZCAllowedIOPrio = linux.IORING_RECVSEND_POLL_FIRST |
 		linux.IORING_SEND_ZC_REPORT_USAGE
 
 	ioUringRecvAllowedIOPrio = linux.IORING_RECVSEND_POLL_FIRST |
@@ -150,6 +157,8 @@ type sendArgs struct {
 	Done        int64
 	ControlSent bool
 	ZeroCopy    bool
+	FixedBuf    bool
+	BufIndex    uint16
 	ReportUsage bool
 	PollFirst   bool
 	Polled      bool
@@ -308,12 +317,6 @@ func init() {
 		Prep:      prepIOUringRecvMsg,
 		Issue:     issueIOUringRecvMsg,
 	})
-}
-
-// resolveFixedSendBufTODO is the integration hook for IORING_RECVSEND_FIXED_BUF.
-// TODO(iouring/m7b): wire registered fixed buffers once M7b merges.
-func resolveFixedSendBufTODO(_ *linux.IOUringSqe) ([]hostarch.AddrRange, error) {
-	return nil, linuxerr.EINVAL
 }
 
 // --- Shared network helpers ---
@@ -520,8 +523,8 @@ func prepIOUringSocket(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iourin
 }
 
 func issueIOUringSocket(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	if err := checkTaskFDTable(ic, req); err != nil {
-		return iouring.Result{Err: err}
+	if ic.Task == nil {
+		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 	args, ok := req.Args().(*socketArgs)
 	if !ok || args == nil {
@@ -533,17 +536,25 @@ func issueIOUringSocket(ic *iouring.IssueContext, req *iouring.Request) iouring.
 	}
 	defer s.DecRef(ic.Ctx)
 
-	if err := s.SetStatusFlags(ic.Task, ic.Task.Credentials(), uint32(args.Type&linux.SOCK_NONBLOCK)); err != nil {
+	creds := auth.CredentialsFromContext(ic.Ctx)
+	if creds == nil {
+		creds = ic.Task.Credentials()
+	}
+	if err := s.SetStatusFlags(ic.Task, creds, uint32(args.Type&linux.SOCK_NONBLOCK)); err != nil {
 		return iouring.Result{Err: err}
 	}
 	if args.FileIndex != 0 {
-		slot, err := ic.Ring.InstallDirectFile(ic.Ctx, s, args.FileIndex)
+		slot, err := ic.Ring.InstallDirectFileForRequest(ic.Ctx, req, s, args.FileIndex)
 		if err != nil {
 			return iouring.Result{Err: err}
 		}
 		return iouring.Result{Res: slot}
 	}
-	fd, err := ic.Task.NewFDFrom(0, s, kernel.FDFlags{
+	fdt := taskOrCapturedFDTable(ic, req)
+	if fdt == nil {
+		return iouring.Result{Err: linuxerr.EBADF}
+	}
+	fd, err := fdt.NewFD(ic.Ctx, 0, s, kernel.FDFlags{
 		CloseOnExec: args.Type&linux.SOCK_CLOEXEC != 0,
 	})
 	if err != nil {
@@ -769,8 +780,8 @@ func prepIOUringAccept(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iourin
 }
 
 func issueIOUringAccept(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	if err := checkTaskFDTable(ic, req); err != nil {
-		return iouring.Result{Err: err}
+	if ic.Task == nil {
+		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 	file, s, err := resolveSocketFile(req)
 	if err != nil {
@@ -823,12 +834,26 @@ func issueIOUringAccept(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		if acceptedFile == nil {
 			return iouring.Result{Err: linuxerr.EBADF}
 		}
-		slot, err := ic.Ring.InstallDirectFile(ic.Ctx, acceptedFile, args.FileIndex)
+		slot, err := ic.Ring.InstallDirectFileForRequest(ic.Ctx, req, acceptedFile, args.FileIndex)
 		acceptedFile.DecRef(ic.Ctx)
 		if err != nil {
 			return iouring.Result{Err: err}
 		}
 		return iouring.Result{Res: slot}
+	}
+	if fdt := req.FDTable(); fdt != nil && fdt != ic.Task.FDTable() {
+		acceptedFile := ic.Task.FDTable().Remove(ic.Task, nfd)
+		if acceptedFile == nil {
+			return iouring.Result{Err: linuxerr.EBADF}
+		}
+		defer acceptedFile.DecRef(ic.Ctx)
+		capturedFD, err := fdt.NewFD(ic.Ctx, 0, acceptedFile, kernel.FDFlags{
+			CloseOnExec: args.AcceptFlags&linux.SOCK_CLOEXEC != 0,
+		})
+		if err != nil {
+			return iouring.Result{Err: err}
+		}
+		return iouring.Result{Res: capturedFD}
 	}
 	return iouring.Result{Res: nfd}
 }
@@ -869,7 +894,7 @@ func issueIOUringAcceptMultishot(ic *iouring.IssueContext, req *iouring.Request,
 				}
 				return iouring.Result{Err: linuxerr.EBADF}
 			}
-			slot, err := ic.Ring.InstallDirectFile(ic.Ctx, acceptedFile, args.FileIndex)
+			slot, err := ic.Ring.InstallDirectFileForRequest(ic.Ctx, req, acceptedFile, args.FileIndex)
 			acceptedFile.DecRef(ic.Ctx)
 			if err != nil {
 				if postedAny {
@@ -878,6 +903,25 @@ func issueIOUringAcceptMultishot(ic *iouring.IssueContext, req *iouring.Request,
 				return iouring.Result{Err: err}
 			}
 			resVal = slot
+		} else if fdt := req.FDTable(); fdt != nil && fdt != ic.Task.FDTable() {
+			acceptedFile := ic.Task.FDTable().Remove(ic.Task, nfd)
+			if acceptedFile == nil {
+				if postedAny {
+					ic.Ring.NotifyMultishot(ic, req)
+				}
+				return iouring.Result{Err: linuxerr.EBADF}
+			}
+			capturedFD, err := fdt.NewFD(ic.Ctx, 0, acceptedFile, kernel.FDFlags{
+				CloseOnExec: args.AcceptFlags&linux.SOCK_CLOEXEC != 0,
+			})
+			acceptedFile.DecRef(ic.Ctx)
+			if err != nil {
+				if postedAny {
+					ic.Ring.NotifyMultishot(ic, req)
+				}
+				return iouring.Result{Err: err}
+			}
+			resVal = capturedFD
 		}
 
 		posted, full := ic.Ring.PostMultishotCQE(ic, req, resVal, 0)
@@ -921,20 +965,35 @@ func prepIOUringSendCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 		return linuxerr.EINVAL
 	}
 
-	var ranges []hostarch.AddrRange
+	var (
+		ranges   []hostarch.AddrRange
+		fixedBuf bool
+		bufIndex uint16
+	)
+	length := uint64(sqe.Len)
+	if length > maxIOUringRWCount {
+		length = maxIOUringRWCount
+	}
 	if ioprio&linux.IORING_RECVSEND_FIXED_BUF != 0 {
-		var err error
-		ranges, err = resolveFixedSendBufTODO(sqe)
+		// Linux v6.12 io_uring/net.c:1257-1265 pins the registered fixed buffer
+		// in io_send_zc_prep (returning -EFAULT on invalid buf_index or
+		// out-of-range slice).
+		fb, err := req.ResolveFixedBuffer(pc, sqe.BufIndexOrGroup)
 		if err != nil {
 			return err
 		}
+		ar, err := fb.SliceRange(hostarch.Addr(sqe.AddrOrSpliceOff), length)
+		if err != nil {
+			return err
+		}
+		if ar.Length() > 0 {
+			ranges = []hostarch.AddrRange{ar}
+		}
+		fixedBuf = true
+		bufIndex = sqe.BufIndexOrGroup
 	} else {
 		if sqe.BufIndexOrGroup != 0 {
 			return linuxerr.EINVAL
-		}
-		length := uint64(sqe.Len)
-		if length > maxIOUringRWCount {
-			length = maxIOUringRWCount
 		}
 		if length > 0 {
 			ar, ok := hostarch.Addr(sqe.AddrOrSpliceOff).ToRange(length)
@@ -974,6 +1033,8 @@ func prepIOUringSendCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 		MsgFlags:    msgFlags,
 		Requested:   totalRangeBytes(ranges),
 		ZeroCopy:    zeroCopy,
+		FixedBuf:    fixedBuf,
+		BufIndex:    bufIndex,
 		ReportUsage: zeroCopy && ioprio&linux.IORING_SEND_ZC_REPORT_USAGE != 0,
 		PollFirst:   pollFirst,
 	})
@@ -996,7 +1057,7 @@ func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req
 	ioprio := sqe.IoPrio
 	allowedIOPrio := uint16(ioUringSendAllowedIOPrio)
 	if zeroCopy {
-		allowedIOPrio = uint16(ioUringSendZCAllowedIOPrio)
+		allowedIOPrio = uint16(ioUringSendMsgZCAllowedIOPrio)
 		if sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0 {
 			return linuxerr.EINVAL
 		}
@@ -1008,12 +1069,7 @@ func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req
 	if msgFlags&^ioUringSendAllowedFlags != 0 {
 		return linuxerr.EINVAL
 	}
-
-	if ioprio&linux.IORING_RECVSEND_FIXED_BUF != 0 {
-		if _, err := resolveFixedSendBufTODO(sqe); err != nil {
-			return err
-		}
-	} else if sqe.BufIndexOrGroup != 0 {
+	if sqe.BufIndexOrGroup != 0 {
 		return linuxerr.EINVAL
 	}
 
@@ -1093,8 +1149,8 @@ func finishSendResult(ic *iouring.IssueContext, req *iouring.Request, args *send
 }
 
 func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	if err := checkTaskFDTable(ic, req); err != nil {
-		return iouring.Result{Err: err}
+	if ic.Task == nil {
+		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 	_, s, err := resolveSocketFile(req)
 	if err != nil {
@@ -1104,13 +1160,27 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
+	if len(args.ControlData) > 0 && !args.ControlSent {
+		if err := checkTaskFDTable(ic, req); err != nil {
+			return iouring.Result{Err: err}
+		}
+	}
 	if args.PollFirst && !args.Polled {
 		args.Polled = true
 		return iouring.Result{Err: linuxerr.ErrWouldBlock}
 	}
-	uio, err := req.ActiveMM()
-	if err != nil {
-		return iouring.Result{Err: err}
+	var uio usermem.IO
+	if args.FixedBuf {
+		fb, err := req.ResolveFixedBuffer(ic.Ctx, args.BufIndex)
+		if err != nil {
+			return iouring.Result{Err: err}
+		}
+		uio = fb.IO
+	} else {
+		uio, err = req.ActiveMM()
+		if err != nil {
+			return iouring.Result{Err: err}
+		}
 	}
 
 	var controlMessages socket.ControlMessages
@@ -1536,8 +1606,8 @@ func prepIOUringRecvMsg(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 }
 
 func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	if err := checkTaskFDTable(ic, req); err != nil {
-		return iouring.Result{Err: err}
+	if ic.Task == nil {
+		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 	file, s, err := resolveSocketFile(req)
 	if err != nil {
@@ -1546,6 +1616,11 @@ func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring
 	args, ok := req.Args().(*recvMsgArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	if args.ControlLen > 0 {
+		if err := checkTaskFDTable(ic, req); err != nil {
+			return iouring.Result{Err: err}
+		}
 	}
 	if args.PollFirst && !args.Polled {
 		args.Polled = true

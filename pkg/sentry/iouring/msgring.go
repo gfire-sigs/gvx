@@ -160,7 +160,13 @@ func SendMsgFD(ctx context.Context, srcRing, target *Ring, req *Request, deferDr
 
 	// InstallDirectFile rejects io_uring files with EBADF (preventing ring
 	// reference cycles) and supports both explicit slots and IORING_FILE_INDEX_ALLOC.
-	installedRes, err := target.InstallDirectFile(ctx, file, dstIndex)
+	// Defer any replaced file drop onto req when running off-task (Invariant B-1).
+	var installedRes int32
+	if deferDrops && req != nil {
+		installedRes, err = target.InstallDirectFileForRequest(ctx, req, file, dstIndex)
+	} else {
+		installedRes, err = target.InstallDirectFile(ctx, file, dstIndex)
+	}
 	if err != nil {
 		return 0, postedTag, err
 	}

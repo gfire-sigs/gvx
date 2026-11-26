@@ -372,7 +372,9 @@ func TestIOUringNetSendZCRecvMultishotAndWaitall(t *testing.T) {
 			return err
 		}
 
-		// Fixed-buffer TODO hook and unsupported RECVSEND_BUNDLE must return EINVAL.
+		// Linux v6.12 io_uring/net.c: SEND_ZC(FIXED_BUF) without registered
+		// buffers returns -EFAULT without F_NOTIF; SEND/SENDMSG/SENDMSG_ZC
+		// reject FIXED_BUF with -EINVAL, and RECV rejects RECVSEND_BUNDLE.
 		cqe, err := submitRawOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, rawIOUringSQE{
 			opcode:   linux.IORING_OP_SEND_ZC,
 			ioPrio:   linux.IORING_RECVSEND_FIXED_BUF,
@@ -381,8 +383,39 @@ func TestIOUringNetSendZCRecvMultishotAndWaitall(t *testing.T) {
 			length:   4,
 			userData: 10,
 		})
-		if err != nil || cqe.Res != -int32(linuxerr.EINVAL.Errno()) || cqe.Flags != 0 {
-			return fmt.Errorf("SEND_ZC(FIXED_BUF) = (%+v, %v), want -EINVAL without F_NOTIF", cqe, err)
+		if err != nil || cqe.Res != -int32(linuxerr.EFAULT.Errno()) || cqe.Flags != 0 {
+			return fmt.Errorf("SEND_ZC(FIXED_BUF unregistered) = (%+v, %v), want -EFAULT without F_NOTIF", cqe, err)
+		}
+		cqe, err = submitRawOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, rawIOUringSQE{
+			opcode:   linux.IORING_OP_SEND,
+			ioPrio:   linux.IORING_RECVSEND_FIXED_BUF,
+			fd:       sv[0],
+			addr:     uint64(dataBase + 256),
+			length:   4,
+			userData: 12,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("SEND(FIXED_BUF) = (%+v, %v), want -EINVAL", cqe, err)
+		}
+		cqe, err = submitRawOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, rawIOUringSQE{
+			opcode:   linux.IORING_OP_SENDMSG,
+			ioPrio:   linux.IORING_RECVSEND_FIXED_BUF,
+			fd:       sv[0],
+			addr:     uint64(dataBase + 256),
+			userData: 13,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("SENDMSG(FIXED_BUF) = (%+v, %v), want -EINVAL", cqe, err)
+		}
+		cqe, err = submitRawOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, rawIOUringSQE{
+			opcode:   linux.IORING_OP_SENDMSG_ZC,
+			ioPrio:   linux.IORING_RECVSEND_FIXED_BUF,
+			fd:       sv[0],
+			addr:     uint64(dataBase + 256),
+			userData: 14,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("SENDMSG_ZC(FIXED_BUF) = (%+v, %v), want -EINVAL", cqe, err)
 		}
 		cqe, err = submitRawOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, rawIOUringSQE{
 			opcode:   linux.IORING_OP_RECV,

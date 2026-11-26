@@ -653,6 +653,26 @@ func (r *Ring) registerFileAllocRange(t *kernel.Task, arg hostarch.Addr, nrArgs 
 	return 0, nil
 }
 
+// peekFixedFile returns the *vfs.FileDescription currently installed at slot
+// without taking a reference, for pointer comparison against an already-pinned
+// cancel target file (outside Ring.mu to preserve tableMu -> mu lock order).
+//
+// +checklocksexclude:r.tableMu
+func (r *Ring) peekFixedFile(slot int32) *vfs.FileDescription {
+	if slot < 0 {
+		return nil
+	}
+	r.tableMu.RLock()
+	var f *vfs.FileDescription
+	if r.files.registered && int(slot) < len(r.files.slots) {
+		if node := r.files.slots[slot]; node != nil {
+			f = node.file
+		}
+	}
+	r.tableMu.RUnlock()
+	return f
+}
+
 // CloseDirectFile removes the direct descriptor at zero-based slot and releases
 // its resource node outside engine locks.
 //
