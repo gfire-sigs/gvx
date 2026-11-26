@@ -838,6 +838,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	if req.drainSlot > 0 {
 		r.removeDrainLocked(req)
 	}
+	armedTimeout := req.timeout != nil && !req.timeout.isLink
 	if req.timeout != nil {
 		if req.timeout.isLink {
 			r.removeLinkTimeoutLocked(req)
@@ -848,12 +849,16 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	if skipCQE {
 		released = 1
+		if armedTimeout {
+			r.cqTimeouts++
+		}
 	} else {
 		wroteToCQ, released = r.postCQELocked(cqe)
 		if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
 			r.cqEventSeq++
 			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
-		} else {
+		}
+		if armedTimeout {
 			r.cqTimeouts++
 		}
 	}
@@ -907,9 +912,11 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 		}
 	}
 
-	if async && wroteToCQ {
+	if async && (wroteToCQ || armedTimeout) {
 		r.wakeCQWaiters()
-		r.flushEventFDSignal(ctx, true)
+		if wroteToCQ {
+			r.flushEventFDSignal(ctx, true)
+		}
 	}
 	if r.syncCancelWaiters.Load() > 0 {
 		r.syncCancelQueue.Notify(waiter.ReadableEvents)

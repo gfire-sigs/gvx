@@ -713,8 +713,6 @@ func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []copie
 		if sqe.Opcode != linux.IORING_OP_TIMEOUT {
 			r.cqEventSeq++
 			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
-		} else {
-			r.cqTimeouts++
 		}
 		r.completeSeqLocked(baseSeq + uint64(i))
 	}
@@ -1069,8 +1067,6 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
 			r.cqEventSeq++
 			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
-		} else {
-			r.cqTimeouts++
 		}
 	}
 	if req.seqAccounted.Swap(0) == 1 {

@@ -22,6 +22,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
@@ -518,5 +519,118 @@ func TestPollRingFDInitConcurrentCancelFD(t *testing.T) {
 		}
 		wg.Wait()
 		req.cancel(ctx)
+	}
+}
+
+func TestCQTimeoutsBumpedOnAllTimeoutCompletionPaths(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-cqtimeouts-all-paths")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	g := mapGuestRingView(t, ctx, fd, params)
+	r.clockOverride = func(uint32) ktime.SampledClock { return &wallSampledClock{} }
+
+	cqTimeouts := func() uint64 {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.cqTimeouts
+	}
+	armTestTimeout := func(ud uint64, dur time.Duration, count uint64, skipSuccess bool) *Request {
+		t.Helper()
+		if err := r.registry.tryReserveInflight(); err != nil {
+			t.Fatalf("tryReserveInflight: %v", err)
+		}
+		req := &Request{
+			SQE:         linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT, UserData: ud},
+			ring:        r,
+			skipSuccess: skipSuccess,
+			desc:        OpDesc{Name: "TIMEOUT", Class: ClassWait},
+		}
+		req.SetArgs(&timeoutArgs{
+			TS:    linux.DurationToTimespec(dur),
+			Count: count,
+		})
+		req.state.Store(reqIssuing)
+		if !r.registerInflight(req) {
+			t.Fatalf("registerInflight(%d) failed", ud)
+		}
+		req.armTimeout(ctx)
+		return req
+	}
+
+	// 1. Timer expiry increments cqTimeouts.
+	before := cqTimeouts()
+	armTestTimeout(101, 5*time.Millisecond, 0, false)
+	_ = waitForCQEs(t, r, g, 1, 2*time.Second)
+	if got := cqTimeouts(); got != before+1 {
+		t.Fatalf("after timer expiry: cqTimeouts = %d, want %d", got, before+1)
+	}
+
+	// 2. Explicit cancel (ASYNC_CANCEL / TIMEOUT_REMOVE) increments cqTimeouts.
+	before = cqTimeouts()
+	reqCancel := armTestTimeout(102, time.Hour, 0, false)
+	if !reqCancel.cancel(ctx) {
+		t.Fatal("cancel timeout 102 returned false")
+	}
+	_ = waitForCQEs(t, r, g, 1, 2*time.Second)
+	if got := cqTimeouts(); got != before+1 {
+		t.Fatalf("after cancel: cqTimeouts = %d, want %d", got, before+1)
+	}
+
+	// 3. Count-satisfied flush (normal + CQE_SKIP_SUCCESS) increments cqTimeouts.
+	before = cqTimeouts()
+	armTestTimeout(103, time.Hour, 1, false)
+	armTestTimeout(104, time.Hour, 1, true)
+	if err := r.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight(nop): %v", err)
+	}
+	nop := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 105},
+		ring: r,
+		desc: OpDesc{Name: "NOP", Class: ClassInline},
+	}
+	nop.state.Store(reqIssuing)
+	nop.finishFromIssuing(ctx, Result{Res: 0}, true)
+	// Wait for NOP (105) and non-skipped count timeout (103); 104 skips CQE
+	// but must still increment cqTimeouts.
+	_ = waitForCQEs(t, r, g, 2, 2*time.Second)
+	r.inflightWG.Wait()
+	if got := cqTimeouts(); got != before+2 {
+		t.Fatalf("after count-satisfied flush (normal+skip): cqTimeouts = %d, want %d", got, before+2)
+	}
+
+	// 4. Un-armed deferred-chain cancel (io_fail_links) does not bump cqTimeouts.
+	before = cqTimeouts()
+	if err := r.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight(def): %v", err)
+	}
+	defTimeout := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT, UserData: 106},
+		ring: r,
+		desc: OpDesc{Name: "TIMEOUT", Class: ClassWait},
+	}
+	defTimeout.state.Store(reqDeferred)
+	_, _, _, _ = r.cancelDeferredChain(ctx, defTimeout, false)
+	_ = waitForCQEs(t, r, g, 1, 2*time.Second)
+	if got := cqTimeouts(); got != before {
+		t.Fatalf("after un-armed cancelDeferredChain: cqTimeouts = %d, want %d", got, before)
+	}
+
+	// 5. Ring close / kill increments cqTimeouts.
+	before = cqTimeouts()
+	armTestTimeout(107, time.Hour, 0, false)
+	r.mu.Lock()
+	inflight := append([]*Request(nil), r.inflight...)
+	r.mu.Unlock()
+	for _, req := range inflight {
+		req.cancel(ctx)
+	}
+	r.inflightWG.Wait()
+	if got := cqTimeouts(); got != before+1 {
+		t.Fatalf("after kill: cqTimeouts = %d, want %d", got, before+1)
 	}
 }
