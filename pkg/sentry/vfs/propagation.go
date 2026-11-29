@@ -426,9 +426,9 @@ func nextPropMount(mnt, start *Mount) *Mount {
 func (vfs *VirtualFilesystem) arePropMountsBusy(mnt *Mount) bool {
 	parent := mnt.parent()
 	if parent == nil {
-		return !vfs.mountHasExpectedRefs(mnt)
+		return !vfs.mountHasExpectedRefs(mnt, 1)
 	}
-	if len(mnt.children) != 0 || !vfs.mountHasExpectedRefs(mnt) {
+	if len(mnt.children) != 0 || !vfs.mountHasExpectedRefs(mnt, 1) {
 		return true
 	}
 	for m := nextPropMount(parent, parent); m != nil; m = nextPropMount(m, parent) {
@@ -439,7 +439,7 @@ func (vfs *VirtualFilesystem) arePropMountsBusy(mnt *Mount) bool {
 		if len(child.children) != 0 && child.coveringMount() == nil {
 			continue
 		}
-		if !vfs.mountHasExpectedRefs(child) {
+		if !vfs.mountHasExpectedRefs(child, 0) {
 			return true
 		}
 	}
