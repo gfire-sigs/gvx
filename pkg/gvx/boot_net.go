@@ -247,6 +247,13 @@ func resolvePublishedHostSocketWith(socket, workDir, homeDir string, allowHostLo
 		return filepath.Clean(socket), nil
 	}
 	if workDir != "" {
+		// On Windows, a rooted path without a drive letter (such as \tmp\d.sock
+		// or /tmp/d.sock) resolves against the volume of workDir, matching filepath.Abs.
+		if os.PathSeparator == '\\' && (strings.HasPrefix(socket, `\`) || strings.HasPrefix(socket, "/")) {
+			if vol := filepath.VolumeName(workDir); vol != "" {
+				return filepath.Clean(vol + filepath.FromSlash(socket)), nil
+			}
+		}
 		return filepath.Clean(filepath.Join(workDir, socket)), nil
 	}
 	if !allowHostLookup {

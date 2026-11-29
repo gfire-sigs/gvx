@@ -124,19 +124,16 @@ func TestConfigNormalizeGuestUnixPortForward(t *testing.T) {
 }
 
 func TestParsePortRemoveQueryGuestUnix(t *testing.T) {
-	wantSock, err := filepath.Abs("/tmp/d.sock")
-	if err != nil {
-		t.Fatal(err)
-	}
 	workDir := t.TempDir()
 	homeDir := t.TempDir()
+	absSock := filepath.Join(workDir, "abs-d.sock")
 
-	q1, err := parsePortRemoveQueryWith("unix:/tmp/d.sock", workDir, homeDir, true)
-	if err != nil || q1.HostSocket != wantSock || q1.Proto != "" {
-		t.Fatalf("parsePortRemoveQueryWith(unix:/tmp/d.sock) = (%+v, %v), want HostSocket=%q Proto=\"\"", q1, err, wantSock)
+	q1, err := parsePortRemoveQueryWith("unix:"+absSock, workDir, homeDir, true)
+	if err != nil || q1.HostSocket != absSock || q1.Proto != "" {
+		t.Fatalf("parsePortRemoveQueryWith(unix:%s) = (%+v, %v), want HostSocket=%q Proto=\"\"", absSock, q1, err, absSock)
 	}
-	q2, err := parsePortRemoveQueryWith("unix:/tmp/d.sock:unix:/var/run/docker.sock", workDir, homeDir, true)
-	if err != nil || q2.HostSocket != wantSock || q2.GuestSocket != "/var/run/docker.sock" || q2.Proto != "unix" {
+	q2, err := parsePortRemoveQueryWith("unix:"+absSock+":unix:/var/run/docker.sock", workDir, homeDir, true)
+	if err != nil || q2.HostSocket != absSock || q2.GuestSocket != "/var/run/docker.sock" || q2.Proto != "unix" {
 		t.Fatalf("parsePortRemoveQueryWith(unix:...:unix:...) = (%+v, %v)", q2, err)
 	}
 	q3, err := parsePortRemoveQueryWith("127.0.0.1:2375:unix:/var/run/docker.sock", workDir, homeDir, false)
