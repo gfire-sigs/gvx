@@ -2,6 +2,28 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.30.10012026112302] - 2026-11-29
+
+This release syncs `gvx` to upstream gVisor `release-20261123.2` (`32782732de2d`, tag commit `de7dc4736c29`), bringing upstream VFS Landlock foundations, `SIOCSIFFLAGS` support, `systrap` seccomp notify hardening, and custom `gvx` VFS and netstack seam adaptations.
+
+### Upstream Sync and VFS Landlock Support
+
+- **gVisor `release-20261123.2` sync (`UPSTREAM_COMMIT`, `pkg/sentry/`, `pkg/tcpip/`)** (#321):
+  - Updates the tracked upstream gVisor `go` branch from `83df8eae069e` (`release-20261123.0`) to `32782732de2d` (`release-20261123.2`), adding upstream VFS Landlock ABI v1 scaffolding, `SIOCSIFFLAGS` ioctl support, `systrap` seccomp listener verification (`SECCOMP_IOCTL_NOTIF_SEND`), and `testing/synctest`-compatible wait reasons.
+  - Refreshes `tools/upstream/sync_manifest.json`, protects `pkg/sentry/fsimpl/rpcfs/**` in `tools/upstream/file_mask.txt`, and regenerates `pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt`.
+- **Custom VFS Landlock parity (`pkg/sentry/fsimpl/hostfs`, `pkg/sentry/fsimpl/ext4lite`, `pkg/sentry/fsimpl/rpcfs`, `pkg/sentry/fsimpl/overlay`, `pkg/gvx`)** (#321):
+  - Implements `DentryImpl.LandlockSlot` and `FilesystemImpl.WalkAncestors` (under `ancestryMu.RLock`) on `hostfs`, `ext4lite`, and `rpcfs`.
+  - Recognizes `ext4` (`ext4lite`) and `hostfs` in `overlay.layerIdentifiesFilesByInode` so hard links on custom overlay upper layers share one Landlock object.
+  - Marks the disconnected stdio device mount `Internal: true` in `pkg/gvx/stdio_device.go` and verifies `tmpfs`, `hostfs`, `ext4lite`, `rpcfs`, and `overlay` Landlock parity.
+
+### Linux Seccomp and Netstack Compatibility
+
+- **Linux `hostfs` `utimensat` seccomp rule (`pkg/gvx/syscallfilter_linux.go`)** (#321):
+  - Allows named `utimensat(AT_SYMLINK_NOFOLLOW)` relative to non-negative host directory descriptors under `hostDirs` after upstream narrowed `runsc` `hostFilesystemFilters` to `procSelfFD`.
+- **Netlink `IFLA_OPERSTATE` and `LinkKind.Flags` parity (`pkg/sentry/socket/netlink/route`, `pkg/sentry/socket/netstack`)** (#321):
+  - Aligns `writeLinkInfoWithStack` fallback `IFLA_OPERSTATE` with upstream `IFF_RUNNING` semantics.
+  - Passes `linuxFlags(nicInfo)` into `combineLinkFlags` so `LinkKind.Flags` such as `IFF_NOARP` on WireGuard interfaces round-trip across `SIOCSIFFLAGS` and `RTM_SETLINK`.
+
 ## [v0.30.10002026112300] - 2026-11-29
 
 This release adds host-to-guest Unix socket forwarding and updates the Docker Engine recipe to forward `/var/run/docker.sock` directly without plaintext TCP `2375`. It also fixes propagated-mount `EBUSY` failures in Sentry `UmountAt`, prevents `SIGSYS` on locked-down Unix socket teardown, and improves Linux host diagnostics.
