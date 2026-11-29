@@ -185,10 +185,13 @@ This table summarizes practical Docker Engine boundaries inside `gvx`; see [`../
 | Measured memory reporting | A container holding 64 MiB reported 64 MiB on `hvf` and 101 MiB on Linux `systrap`. |
 | `docker run -m` and `--cpus` | Enforced via Sentry `memory.max` polling (Section 7.4) and `cpu.max` quotas (Section 7.5). |
 | Passive knobs | `--memory-reservation`, `--memory-swap`, and `--cpu-shares` store without enforcement; `docker run` warns on missing swap accounting. |
+| Docker 29+ TCP `2375` warning | `dockerd` logs a deprecation warning for plaintext `tcp://0.0.0.0:2375` under `--tls=false`. Port `2375` stays inside the isolated guest network behind the `0600` host Unix socket; Docker 30+ compatibility is tracked in [#314](https://github.com/gfire-sigs/gvx/issues/314) and [#318](https://github.com/gfire-sigs/gvx/issues/318). |
+| Static `docker` CLI without `buildx` | Running a standalone static `docker` client binary falls back to the legacy builder. Place the `docker-buildx` plugin binary in `~/.docker/cli-plugins/docker-buildx` to enable BuildKit. |
+| `userxattr-check` unmount warnings | BuildKit startup on `overlayfs` logs non-fatal `device or resource busy` lines for `userxattr-check` directories (tracked in [#314](https://github.com/gfire-sigs/gvx/issues/314)); `docker build` and `docker run` proceed normally. |
 
 ### 7.3 Security Notes
 
-`--privileged` grants capabilities solely inside the sandbox, including for nested `docker run --privileged` containers. Raw packets remain inside the guest network stack; the host NAT forwarder relays TCP and UDP through unprivileged sockets. The forwarded host Unix socket uses mode `0600`, matching local-owner access on a native Docker daemon.
+`--privileged` grants capabilities solely inside the sandbox, including for nested `docker run --privileged` containers. Raw packets remain inside the guest network stack; the host NAT forwarder relays TCP and UDP through unprivileged sockets. The forwarded host Unix socket uses mode `0600`, matching local-owner access on a native Docker daemon. `--unix-forward` relays guest-to-host Unix sockets only; `-p unix:~/.gvx/docker.sock:2375` forwards host-to-guest Docker API traffic.
 
 ### 7.4 Memory Limits of Containers
 
