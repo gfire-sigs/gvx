@@ -30,6 +30,7 @@ import (
 	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/gvx/control"
+	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/socket/unix/transport"
@@ -64,17 +65,22 @@ type pendingUnixConn struct {
 }
 
 // unixEndpointConn adapts a connected Sentry Unix stream transport.Endpoint to
-// an io.ReadWriteCloser with half-close support. epMu serializes ep.Close
-// against concurrent non-blocking endpoint calls.
+// net.Conn with half-close support. epMu serializes ep.Close against concurrent
+// non-blocking endpoint calls.
 type unixEndpointConn struct {
-	ctx      context.Context
-	sctx     gvcontext.Context
-	epMu     sync.RWMutex
-	ep       transport.Endpoint
-	isClosed bool
-	closed   sync.Once
-	done     chan struct{}
+	ctx        context.Context
+	sctx       gvcontext.Context
+	remotePath string
+	epMu       sync.RWMutex
+	ep         transport.Endpoint
+	isClosed   bool
+	closed     sync.Once
+	done       chan struct{}
+	onClose    func()
+	ioWG       *sync.WaitGroup
 }
+
+var _ net.Conn = (*unixEndpointConn)(nil)
 
 func newUnixEndpointConn(ctx context.Context, sctx gvcontext.Context, ep transport.Endpoint) *unixEndpointConn {
 	return &unixEndpointConn{
@@ -89,6 +95,18 @@ func (c *unixEndpointConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	c.epMu.RLock()
+	if c.isClosed {
+		c.epMu.RUnlock()
+		return 0, net.ErrClosed
+	}
+	if c.ioWG != nil {
+		c.ioWG.Add(1)
+	}
+	c.epMu.RUnlock()
+	if c.ioWG != nil {
+		defer c.ioWG.Done()
+	}
 	var (
 		we  waiter.Entry
 		ch  chan struct{}
@@ -96,10 +114,10 @@ func (c *unixEndpointConn) Read(p []byte) (int, error) {
 	)
 	defer func() {
 		if reg {
+			// Always unregister even after ep.Close so ChannelNotifier does not
+			// remain on the endpoint WaitQueue during checkpoint state.Save.
 			c.epMu.RLock()
-			if !c.isClosed {
-				c.ep.EventUnregister(&we)
-			}
+			c.ep.EventUnregister(&we)
 			c.epMu.RUnlock()
 		}
 	}()
@@ -158,6 +176,18 @@ func (c *unixEndpointConn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	c.epMu.RLock()
+	if c.isClosed {
+		c.epMu.RUnlock()
+		return 0, net.ErrClosed
+	}
+	if c.ioWG != nil {
+		c.ioWG.Add(1)
+	}
+	c.epMu.RUnlock()
+	if c.ioWG != nil {
+		defer c.ioWG.Done()
+	}
 	var (
 		we    waiter.Entry
 		ch    chan struct{}
@@ -166,10 +196,10 @@ func (c *unixEndpointConn) Write(p []byte) (int, error) {
 	)
 	defer func() {
 		if reg {
+			// Always unregister even after ep.Close so ChannelNotifier does not
+			// remain on the endpoint WaitQueue during checkpoint state.Save.
 			c.epMu.RLock()
-			if !c.isClosed {
-				c.ep.EventUnregister(&we)
-			}
+			c.ep.EventUnregister(&we)
 			c.epMu.RUnlock()
 		}
 	}()
@@ -228,6 +258,26 @@ func (c *unixEndpointConn) CloseWrite() error {
 	return nil
 }
 
+func (c *unixEndpointConn) LocalAddr() net.Addr {
+	return &net.UnixAddr{Net: "unix"}
+}
+
+func (c *unixEndpointConn) RemoteAddr() net.Addr {
+	return &net.UnixAddr{Name: c.remotePath, Net: "unix"}
+}
+
+func (c *unixEndpointConn) SetDeadline(time.Time) error {
+	return nil
+}
+
+func (c *unixEndpointConn) SetReadDeadline(time.Time) error {
+	return nil
+}
+
+func (c *unixEndpointConn) SetWriteDeadline(time.Time) error {
+	return nil
+}
+
 func (c *unixEndpointConn) Close() error {
 	c.closed.Do(func() {
 		close(c.done)
@@ -235,8 +285,107 @@ func (c *unixEndpointConn) Close() error {
 		c.isClosed = true
 		c.ep.Close(c.sctx)
 		c.epMu.Unlock()
+		if c.onClose != nil {
+			c.onClose()
+		}
 	})
 	return nil
+}
+
+// dialGuestUnix connects to a listening Unix stream socket inside the guest
+// Sentry VFS at guestPath.
+func (s *Sandbox) dialGuestUnix(ctx context.Context, guestPath string) (net.Conn, error) {
+	if _, _, err := s.activeKernelChecked(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: %w", netbackend.ErrGuestUnixUnavailable, err)
+	}
+
+	s.opMu.RLock()
+	defer s.opMu.RUnlock()
+
+	s.unixFwdMu.Lock()
+	closed := s.unixClosed
+	s.unixFwdMu.Unlock()
+	if closed {
+		return nil, netbackend.ErrGuestUnixUnavailable
+	}
+
+	k, _, err := s.activeKernelNow()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", netbackend.ErrGuestUnixUnavailable, err)
+	}
+
+	sctx := k.SupervisorContext()
+	root, mntns, err := s.guestRoot(sctx, k)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", netbackend.ErrGuestUnixUnavailable, err)
+	}
+	defer root.DecRef(sctx)
+	defer mntns.DecRef(sctx)
+
+	sctxWithRoot := withGuestVFS(sctx, root, mntns)
+	creds := auth.NewRootCredentials(k.RootUserNamespace())
+	pop := vfs.PathOperation{
+		Root:               root,
+		Start:              root,
+		Path:               makeFPath(guestPath),
+		FollowFinalSymlink: true,
+	}
+	bep, err := k.VFS().BoundEndpointAt(sctxWithRoot, creds, &pop, &vfs.BoundEndpointOptions{Addr: guestPath})
+	if err != nil {
+		return nil, err
+	}
+	defer bep.Release(sctx)
+
+	ep := transport.NewConnectioned(sctx, linux.SOCK_STREAM, k)
+	if serr := ep.Connect(sctx, bep); serr != nil {
+		ep.Close(sctx)
+		return nil, serr.ToError()
+	}
+
+	conn := newUnixEndpointConn(context.Background(), sctx, ep)
+	conn.remotePath = guestPath
+	conn.ioWG = &s.dialedUnixIO
+	conn.onClose = func() {
+		s.unixFwdMu.Lock()
+		delete(s.dialedUnixConns, conn)
+		s.unixFwdMu.Unlock()
+		s.unixRelayWG.Done()
+	}
+
+	s.unixFwdMu.Lock()
+	if s.unixClosed {
+		s.unixFwdMu.Unlock()
+		ep.Close(sctx)
+		return nil, netbackend.ErrGuestUnixUnavailable
+	}
+	if s.dialedUnixConns == nil {
+		s.dialedUnixConns = make(map[*unixEndpointConn]struct{})
+	}
+	s.dialedUnixConns[conn] = struct{}{}
+	s.unixRelayWG.Add(1)
+	s.unixFwdMu.Unlock()
+	return conn, nil
+}
+
+// drainDialedUnixConnsForSave closes all open host-to-guest Unix connections
+// and waits for every in-flight Read/Write call to unregister its waiter and
+// release endpoint references before Kernel.SaveTo runs. Callers must hold
+// s.opMu.Lock() so no new dialGuestUnix can race with the drain.
+func (s *Sandbox) drainDialedUnixConnsForSave() {
+	s.unixFwdMu.Lock()
+	dialed := make([]*unixEndpointConn, 0, len(s.dialedUnixConns))
+	for c := range s.dialedUnixConns {
+		dialed = append(dialed, c)
+	}
+	s.unixFwdMu.Unlock()
+
+	for _, c := range dialed {
+		_ = c.Close()
+	}
+	s.dialedUnixIO.Wait()
 }
 
 func bindGuestUnixListener(
@@ -480,7 +629,15 @@ func (s *Sandbox) closeUnixForwards() {
 		pending = append(pending, p)
 		delete(s.pendingUnixConns, id)
 	}
+	dialed := make([]*unixEndpointConn, 0, len(s.dialedUnixConns))
+	for c := range s.dialedUnixConns {
+		dialed = append(dialed, c)
+	}
 	s.unixFwdMu.Unlock()
+
+	for _, c := range dialed {
+		_ = c.Close()
+	}
 
 	for _, p := range pending {
 		if p.timer != nil {
@@ -499,6 +656,7 @@ func (s *Sandbox) closeUnixForwards() {
 		}
 	}
 	s.unixRelayWG.Wait()
+	s.dialedUnixIO.Wait()
 }
 
 func (s *Sandbox) handleUnixForward(ctx context.Context, stream *control.Stream, raw json.RawMessage) error {

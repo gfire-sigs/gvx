@@ -37,13 +37,14 @@ import (
 
 func toPortRuleInfo(b netbackend.BoundPortRule) control.PortRuleInfo {
 	return control.PortRuleInfo{
-		Proto:      b.Rule.Proto,
-		HostIP:     b.Rule.HostIP,
-		HostPort:   b.Rule.HostPort,
-		HostSocket: b.Rule.HostSocket,
-		GuestIP:    b.Rule.GuestIP,
-		GuestPort:  b.Rule.GuestPort,
-		Source:     b.Source,
+		Proto:       b.Rule.Proto,
+		HostIP:      b.Rule.HostIP,
+		HostPort:    b.Rule.HostPort,
+		HostSocket:  b.Rule.HostSocket,
+		GuestIP:     b.Rule.GuestIP,
+		GuestPort:   b.Rule.GuestPort,
+		GuestSocket: b.Rule.GuestSocket,
+		Source:      b.Source,
 	}
 }
 
@@ -112,9 +113,13 @@ func dynamicBindAddrAllowed(allowed []string, ipStr string) bool {
 
 func portEventAttrs(source string, rule netbackend.PortForwardRule) map[string]string {
 	attrs := map[string]string{
-		"source":     source,
-		"proto":      rule.Proto,
-		"guest_port": strconv.Itoa(int(rule.GuestPort)),
+		"source": source,
+		"proto":  rule.Proto,
+	}
+	if rule.GuestSocket != "" {
+		attrs["guest_socket"] = rule.GuestSocket
+	} else {
+		attrs["guest_port"] = strconv.Itoa(int(rule.GuestPort))
 	}
 	if rule.HostSocket != "" {
 		attrs["host_socket"] = rule.HostSocket
@@ -133,14 +138,17 @@ func (s *Sandbox) handlePortAdd(_ context.Context, stream *control.Stream, raw j
 	if len(req.Specs) == 0 {
 		return control.NewError(control.CodeInvalidArgument, "at least one port spec is required")
 	}
-	if s.cfg.NetworkMode != NetModeNAT || s.portForwarder == nil {
+	if s.portForwarder == nil {
 		return control.NewError(control.CodeUnsupported, "host port publishing requires -net=nat; use port-forward for client-side tunneling")
 	}
 
 	s.mu.Lock()
 	locked := s.lockdown.Applied
-	canLoopback := !locked || s.cfg.AutoPublishPorts || s.cfg.DynamicPorts
-	allowedAddrs := slices.Clone(s.cfg.DynamicPortAddrs)
+	canLoopback := !locked || (s.cfg.NetworkMode == NetModeNAT && (s.cfg.AutoPublishPorts || s.cfg.DynamicPorts))
+	var allowedAddrs []string
+	if s.cfg.NetworkMode == NetModeNAT {
+		allowedAddrs = slices.Clone(s.cfg.DynamicPortAddrs)
+	}
 	curTune := s.cfg.Tuning
 	s.mu.Unlock()
 
@@ -152,6 +160,9 @@ func (s *Sandbox) handlePortAdd(_ context.Context, stream *control.Stream, raw j
 			return control.NewError(control.CodeInvalidArgument, err.Error())
 		}
 		for _, r := range rules {
+			if r.GuestSocket == "" && s.cfg.NetworkMode != NetModeNAT {
+				return control.NewError(control.CodeUnsupported, "host port publishing requires -net=nat; use port-forward for client-side tunneling")
+			}
 			if r.HostSocket != "" {
 				if locked {
 					return control.NewError(control.CodeLockdownDenied, "dynamic Unix socket publishing is denied under host lockdown; use -lockdown=false or port-forward")
@@ -159,6 +170,11 @@ func (s *Sandbox) handlePortAdd(_ context.Context, stream *control.Stream, raw j
 				if !slices.Contains(caps, control.CapPortAnyBind) {
 					return control.NewError(control.CodeForbiddenByPolicy, "dynamic Unix socket publishing is disabled by control policy")
 				}
+				resolved, err := s.resolveHostSocketForControl(r.HostSocket, !locked)
+				if err != nil {
+					return control.NewError(control.CodeInvalidArgument, err.Error())
+				}
+				r.HostSocket = resolved
 			} else {
 				hostIP := r.HostIP
 				if hostIP == "" {
@@ -219,19 +235,42 @@ func (s *Sandbox) handlePortAdd(_ context.Context, stream *control.Stream, raw j
 	return stream.Reply(control.PortAddResponse{Ports: added})
 }
 
-func parsePortRemoveQuery(spec string) (netbackend.PortForwardRule, error) {
+func (s *Sandbox) resolveHostSocketForControl(socket string, allowHostLookup bool) (string, error) {
+	return resolvePublishedHostSocketWith(socket, s.initWorkDir, s.initHomeDir, allowHostLookup)
+}
+
+func parsePortRemoveQueryWith(spec, workDir, homeDir string, allowHostLookup bool) (netbackend.PortForwardRule, error) {
 	s := strings.TrimSpace(spec)
 	if s == "" {
 		return netbackend.PortForwardRule{}, errors.New("empty port specification")
 	}
 	if strings.HasPrefix(s, "unix:") {
-		return netbackend.PortForwardRule{Proto: "tcp", HostSocket: strings.TrimPrefix(s, "unix:")}, nil
+		if rule, err := netbackend.ParsePortForwardSpec(s, true, false); err == nil {
+			resolved, err := resolvePublishedHostSocketWith(rule.HostSocket, workDir, homeDir, allowHostLookup)
+			if err != nil {
+				return netbackend.PortForwardRule{}, err
+			}
+			rule.HostSocket = resolved
+			return rule, nil
+		}
+		hostSock := strings.TrimSpace(strings.TrimPrefix(s, "unix:"))
+		if hostSock == "" {
+			return netbackend.PortForwardRule{}, fmt.Errorf("invalid unix port specification %q", spec)
+		}
+		resolved, err := resolvePublishedHostSocketWith(hostSock, workDir, homeDir, allowHostLookup)
+		if err != nil {
+			return netbackend.PortForwardRule{}, err
+		}
+		return netbackend.PortForwardRule{HostSocket: resolved}, nil
+	}
+	if strings.Contains(s, ":unix:") {
+		return netbackend.ParsePortForwardSpec(s, true, false)
 	}
 	proto := ""
 	if idx := strings.LastIndexByte(s, '/'); idx != -1 {
 		proto = strings.ToLower(strings.TrimSpace(s[idx+1:]))
 		s = s[:idx]
-		if proto != "tcp" && proto != "udp" {
+		if proto != "tcp" && proto != "udp" && proto != "unix" {
 			return netbackend.PortForwardRule{}, fmt.Errorf("unsupported protocol %q", proto)
 		}
 	}
@@ -272,9 +311,14 @@ func (s *Sandbox) handlePortRemove(_ context.Context, stream *control.Stream, ra
 	if len(req.Specs) == 0 {
 		return control.NewError(control.CodeInvalidArgument, "provide port specs or --all-dynamic")
 	}
+	s.mu.Lock()
+	locked := s.lockdown.Applied
+	workDir := s.initWorkDir
+	homeDir := s.initHomeDir
+	s.mu.Unlock()
 	var allRemoved []control.PortRuleInfo
 	for _, spec := range req.Specs {
-		q, err := parsePortRemoveQuery(spec)
+		q, err := parsePortRemoveQueryWith(spec, workDir, homeDir, !locked)
 		if err != nil {
 			return control.NewError(control.CodeInvalidArgument, err.Error())
 		}

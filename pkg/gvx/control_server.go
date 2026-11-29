@@ -117,6 +117,7 @@ func (s *Sandbox) ControlCapabilities() []string {
 	locked := s.lockdown.Applied
 	hasCkptDir := s.ckptFiles != nil
 	hasNATPolicy := s.natPolicy != nil
+	hasPortForwarder := s.portForwarder != nil
 	cfg := s.cfg
 	s.mu.Unlock()
 
@@ -156,11 +157,14 @@ func (s *Sandbox) ControlCapabilities() []string {
 		avail = append(avail, control.CapNATPolicyRead, control.CapNATPolicyWrite)
 	}
 	if cfg.NetworkMode == NetModeNAT {
-		avail = append(avail, control.CapResourceNetwork, control.CapPortList, control.CapPortRemove)
-		if !locked || cfg.AutoPublishPorts || cfg.DynamicPorts || hasLoopbackBindAddr(cfg.DynamicPortAddrs) {
+		avail = append(avail, control.CapResourceNetwork)
+	}
+	if cfg.NetworkMode == NetModeNAT || hasPortForwarder {
+		avail = append(avail, control.CapPortList, control.CapPortRemove)
+		if !locked || (cfg.NetworkMode == NetModeNAT && (cfg.AutoPublishPorts || cfg.DynamicPorts || hasLoopbackBindAddr(cfg.DynamicPortAddrs))) {
 			avail = append(avail, control.CapPortDynamicLoopback)
 		}
-		if hasNonLoopbackBindAddr(cfg.DynamicPortAddrs) {
+		if cfg.NetworkMode == NetModeNAT && hasNonLoopbackBindAddr(cfg.DynamicPortAddrs) {
 			avail = append(avail, control.CapPortDynamicAny)
 		}
 		if !locked {

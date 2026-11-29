@@ -195,10 +195,15 @@ type PortForward struct {
 	BindAddress string
 
 	// HostSocket is the path of a host Unix socket that forwards each
-	// connection to GuestPort over TCP. When it is set, HostPort and
-	// BindAddress are unused. New removes a socket file that an earlier run
-	// left at the path.
+	// connection to GuestPort over TCP or to GuestSocket inside the guest VFS.
+	// When it is set, HostPort and BindAddress are unused. New removes a socket
+	// file that an earlier run left at the path.
 	HostSocket string
+
+	// GuestSocket is the absolute path of a Unix stream socket listening inside
+	// the guest VFS. When it is set, GuestPort is unused and Protocol must be
+	// empty or "unix".
+	GuestSocket string
 }
 
 // ParsePortForward parses a publish specification that names one forward.
@@ -221,7 +226,9 @@ func ParsePortForward(spec string) (PortForward, error) {
 // IPv6 address is written in brackets. A port range, such as
 // "8000-8009:8000-8009" or "8000-8009", names one forward for each port; two
 // ranges must have the same length. "unix:PATH:GUEST" forwards a host Unix
-// socket to a guest TCP port.
+// socket to a guest TCP port. "unix:HOST_PATH:unix:GUEST_PATH" and
+// "[IP:]HOST_PORT:unix:GUEST_PATH" forward host connections to a Unix stream
+// socket inside the guest VFS.
 func ParsePortForwards(spec string) ([]PortForward, error) {
 	return ParsePortForwardsWith(spec, tuning.Values{})
 }
@@ -235,7 +242,12 @@ func ParsePortForwardsWith(spec string, t tuning.Values) ([]PortForward, error) 
 	}
 	out := make([]PortForward, 0, len(rules))
 	for _, rule := range rules {
-		pf := PortForward{GuestPort: rule.GuestPort, Protocol: rule.Proto, HostSocket: rule.HostSocket}
+		pf := PortForward{
+			GuestPort:   rule.GuestPort,
+			Protocol:    rule.Proto,
+			HostSocket:  rule.HostSocket,
+			GuestSocket: rule.GuestSocket,
+		}
 		if rule.HostSocket == "" {
 			pf.HostPort, pf.BindAddress = rule.HostPort, rule.HostIP
 		}
@@ -737,12 +749,26 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 		}
 		c.compiledNATPolicy = compiled
 	}
+	hasNetPortForward := false
 	for _, pf := range c.PortForwards {
+		if pf.GuestSocket != "" {
+			if pf.GuestPort != 0 {
+				return fmt.Errorf("%w: guest Unix socket %s cannot also set GuestPort %d", ErrInvalidConfig, pf.GuestSocket, pf.GuestPort)
+			}
+			if pf.Protocol != "" && pf.Protocol != "unix" {
+				return fmt.Errorf("%w: guest Unix socket %s requires protocol unix, not %s", ErrInvalidConfig, pf.GuestSocket, pf.Protocol)
+			}
+			if err := netbackend.ValidateGuestUnixSocketPath(pf.GuestSocket); err != nil {
+				return fmt.Errorf("%w: invalid guest Unix socket %q: %w", ErrInvalidConfig, pf.GuestSocket, err)
+			}
+			continue
+		}
+		hasNetPortForward = true
 		if pf.HostSocket != "" && pf.Protocol != "" && pf.Protocol != "tcp" {
 			return fmt.Errorf("%w: the Unix socket %s forwards tcp only, not %s", ErrInvalidConfig, pf.HostSocket, pf.Protocol)
 		}
 	}
-	if len(c.PortForwards) > 0 && c.NetworkMode != NetModeNAT {
+	if hasNetPortForward && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: port forwards need network mode %q, got %q", ErrInvalidConfig, NetModeNAT, c.NetworkMode)
 	}
 	if len(c.UnixForwards) > 0 {

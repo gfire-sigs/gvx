@@ -815,6 +815,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		}
 		rpcQuiescedHere = true
 	}
+	s.drainDialedUnixConnsForSave()
 	eth0 := s.snapshotEth0()
 
 	stateWriter := stateio.NewBufioWriteCloser(nopCloseWriter{files.state})
@@ -1091,6 +1092,7 @@ func (s *Sandbox) checkpointStreamRun(
 		}
 		rpcQuiescedHere = true
 	}
+	s.drainDialedUnixConnsForSave()
 	eth0 := s.snapshotEth0()
 
 	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser

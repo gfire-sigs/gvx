@@ -168,3 +168,31 @@ func TestEmbedderRulesAllowFallocateKeepSizeForHostDirsOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbedderRulesAllowsAcceptForNonNATGuestUnixForwards(t *testing.T) {
+	plain := embedderRules(Config{NetworkMode: NetModeNone}, false, false)
+	if plain.Has(unix.SYS_ACCEPT4) {
+		t.Fatal("embedderRules(NetModeNone, no forwards) must not allow accept4")
+	}
+
+	withGuestUnix := embedderRules(Config{
+		NetworkMode: NetModeNone,
+		PortForwards: []PortForward{{
+			HostSocket:  "/tmp/docker.sock",
+			GuestSocket: "/var/run/docker.sock",
+		}},
+	}, false, false)
+	for _, sysno := range []uintptr{
+		unix.SYS_ACCEPT4,
+		unix.SYS_GETSOCKNAME,
+		unix.SYS_GETPEERNAME,
+		unix.SYS_SETSOCKOPT,
+	} {
+		if !withGuestUnix.Has(sysno) {
+			t.Errorf("embedderRules(NetModeNone, guest unix forward) lacks syscall %d", sysno)
+		}
+	}
+	if withGuestUnix.Has(unix.SYS_GETSOCKOPT) {
+		t.Error("embedderRules(NetModeNone, guest unix forward without control listener) must not allow SO_PEERCRED getsockopt")
+	}
+}

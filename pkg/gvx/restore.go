@@ -102,6 +102,11 @@ func (r restoreNetworkArgs) ConfigureNetwork(st inet.Stack) error {
 		if err := r.sb.wgEndpoint.AttachRestoredStack(restored); err != nil {
 			return fmt.Errorf("gvx: attach restored WireGuard stack: %w", err)
 		}
+		if r.sb.portForwarder != nil {
+			if err := r.sb.portForwarder.RebindRestore(restored); err != nil {
+				return fmt.Errorf("gvx: rebind port forwarder to restored stack: %w", err)
+			}
+		}
 	case NetModeLink:
 		if r.sb.packetLink == nil {
 			return errors.New("gvx: packet link is nil during restore")
@@ -109,7 +114,17 @@ func (r restoreNetworkArgs) ConfigureNetwork(st inet.Stack) error {
 		if err := r.sb.packetLink.AttachRestoredStackWithConfig(restored, r.eth0); err != nil {
 			return fmt.Errorf("gvx: attach restored packet link stack: %w", err)
 		}
+		if r.sb.portForwarder != nil {
+			if err := r.sb.portForwarder.RebindRestore(restored); err != nil {
+				return fmt.Errorf("gvx: rebind port forwarder to restored stack: %w", err)
+			}
+		}
 	case NetModeNone:
+		if r.sb.portForwarder != nil {
+			if err := r.sb.portForwarder.RebindRestore(restored); err != nil {
+				return fmt.Errorf("gvx: rebind port forwarder to restored stack: %w", err)
+			}
+		}
 		if r.sb.netStack != nil && r.sb.netStack != restored {
 			r.sb.netStack.Close()
 		}

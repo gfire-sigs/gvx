@@ -34,12 +34,22 @@ const unixPortLockdownChildEnv = "GVX_TEST_UNIX_PORT_LOCKDOWN_CHILD"
 // not trigger SIGSYS via unlinkat.
 func TestUnixPortForwardCloseUnderLinuxSeccomp(t *testing.T) {
 	if sock := os.Getenv(unixPortLockdownChildEnv); sock != "" {
+		guestUnixSock := sock + ".guest"
 		pf := netbackend.NewPortForwarder(tuning.Values{})
-		if err := pf.PreBind([]netbackend.PortForwardRule{{Proto: "tcp", GuestPort: 2375, HostSocket: sock}}); err != nil {
+		if err := pf.PreBind([]netbackend.PortForwardRule{
+			{Proto: "tcp", GuestPort: 2375, HostSocket: sock},
+			{Proto: "unix", HostSocket: guestUnixSock, GuestSocket: "/var/run/docker.sock"},
+		}); err != nil {
 			t.Fatalf("PreBind(%s): %v", sock, err)
 		}
 		if _, err := applyNetLinkTestLockdownOpts(hostlockdown.Options{}); err != nil {
 			t.Fatalf("applyNetLinkTestLockdownOpts: %v", err)
+		}
+		// Resolving a relative unix: remove query after lockdown must not call
+		// os.Getwd / newfstatat (which would trigger SIGSYS).
+		q, err := parsePortRemoveQueryWith("unix:docker.sock", "/tmp/work", "/tmp/home", false)
+		if err != nil || q.HostSocket != "/tmp/work/docker.sock" {
+			t.Fatalf("parsePortRemoveQueryWith under Linux seccomp = (%+v, %v), want /tmp/work/docker.sock", q, err)
 		}
 		if err := pf.Close(); err != nil {
 			t.Fatalf("PortForwarder.Close under Linux seccomp: %v", err)
@@ -60,7 +70,9 @@ func TestUnixPortForwardCloseUnderLinuxSeccomp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("child exited with %v (expected clean teardown without SIGSYS):\n%s", err, out)
 	}
-	if info, statErr := os.Lstat(sock); statErr != nil || info.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("socket after locked-down close = (%v, %v), want leftover socket file", info, statErr)
+	for _, p := range []string{sock, sock + ".guest"} {
+		if info, statErr := os.Lstat(p); statErr != nil || info.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("socket %s after locked-down close = (%v, %v), want leftover socket file", p, info, statErr)
+		}
 	}
 }

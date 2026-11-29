@@ -132,7 +132,7 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `--rm` | Accepted for compatibility; every sandbox cleans up upon exit. |
 | `-i` | Accepted for compatibility; `rungvx` stdin always feeds guest stdin. |
 | `-t` | Allocate a guest pseudo-terminal. |
-| `-p`, `--publish [IP:][HOST:]GUEST[/PROTO]` | Publish a guest port (omitting `HOST` or `0` picks free `127.0.0.1`). Supports equal ranges (`8000-8009:8000-8009`) and `unix:PATH:GUEST` (Section 4.7). |
+| `-p`, `--publish SPEC` | Publish a guest port (`[IP:][HOST:]GUEST[/PROTO]`, ranges, `unix:PATH:GUEST`) or guest Unix socket (`unix:HOST:unix:GUEST`, `[IP:]PORT:unix:GUEST`; Section 4.7). |
 | `-P` | Publish every port declared by image `EXPOSE` to free `127.0.0.1` ports. |
 | `--auto-publish` | Publish guest TCP listeners and NAT `DNAT` ports on `127.0.0.1` (or `--auto-publish-addr`). Static `-p` keeps precedence. |
 | `--auto-publish-addr IP` | Override the host bind IP literal for `--auto-publish` (requires NAT mode). |
@@ -304,7 +304,9 @@ Guests receive `/proc`, `/sys`, `/sys/fs/cgroup` (`cgroup2`), `/dev`, `/dev/pts`
 
 ### 4.7 Published Ports
 
-Static `-p` ports bind before lockdown and print one stderr line each (`rungvx: publishing 127.0.0.1:49493 -> 8080/tcp`). Equal-length ranges support up to `net.forward.max_port_range` (default `1,024`) ports. `-p unix:PATH:GUEST` binds an owner-only host Unix socket, expands leading `~/`, replaces stale socket files, and refuses commas in `PATH`.
+Static `-p` rules bind before lockdown and print one stderr line each (`rungvx: publishing 127.0.0.1:49493 -> 8080/tcp`). Equal-length port ranges support up to `net.forward.max_port_range` (default `1,024`) ports. `-p unix:PATH:GUEST` binds an owner-only (`0600`) host Unix socket, expands leading `~/`, replaces stale socket files, preserves the file on locked-down exit, and refuses commas in `PATH`.
+
+Use `-p unix:HOST_SOCK:unix:GUEST_SOCK` or `-p [IP:]HOST_PORT:unix:GUEST_SOCK` to forward host connections directly to a Unix stream socket inside the guest VFS. Guest socket paths must be clean, absolute, and at most 107 bytes; they also work with `-net=none` and `-net=wg`.
 
 With `--auto-publish`, `rungvx` polls guest TCP listeners and `iptables` NAT `DNAT` rules every `net.forward.dynamic_poll_interval` (default `200 ms`). It binds matching host `127.0.0.1` ports up to `net.forward.max_dynamic_ports` (default `64`), while static `-p` bindings keep precedence.
 

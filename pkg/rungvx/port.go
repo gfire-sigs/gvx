@@ -77,6 +77,20 @@ func formatPortHostEndpoint(p control.PortRuleInfo) string {
 	return net.JoinHostPort(p.HostIP, strconv.Itoa(int(p.HostPort)))
 }
 
+func formatPortGuestColumn(p control.PortRuleInfo) string {
+	if p.GuestSocket != "" {
+		return "unix:" + p.GuestSocket
+	}
+	return net.JoinHostPort(p.GuestIP, strconv.Itoa(int(p.GuestPort)))
+}
+
+func formatPortGuestSummary(p control.PortRuleInfo) string {
+	if p.GuestSocket != "" {
+		return "unix:" + p.GuestSocket
+	}
+	return fmt.Sprintf("%d/%s", p.GuestPort, p.Proto)
+}
+
 func portListSubcommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const cmdName = "port ls"
 	fs := newImageFlagSet(cmdName, stderr)
@@ -118,8 +132,7 @@ func portListSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 		tw := tabwriter.NewWriter(w, 8, 1, 2, ' ', 0)
 		_, _ = fmt.Fprintln(tw, "PROTO\tHOST\tGUEST\tSOURCE")
 		for _, p := range resp.Ports {
-			guest := net.JoinHostPort(p.GuestIP, strconv.Itoa(int(p.GuestPort)))
-			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", p.Proto, formatPortHostEndpoint(p), guest, p.Source)
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", p.Proto, formatPortHostEndpoint(p), formatPortGuestColumn(p), p.Source)
 		}
 		return tw.Flush()
 	})
@@ -165,7 +178,7 @@ func portAddSubcommand(ctx context.Context, args []string, stdout, stderr io.Wri
 	}
 	usageErr, writeErr := renderListFormat(stdout, format, resp.Ports, func(w io.Writer) error {
 		for _, p := range resp.Ports {
-			_, _ = fmt.Fprintf(w, "%s -> %d/%s (%s)\n", formatPortHostEndpoint(p), p.GuestPort, p.Proto, p.Source)
+			_, _ = fmt.Fprintf(w, "%s -> %s (%s)\n", formatPortHostEndpoint(p), formatPortGuestSummary(p), p.Source)
 		}
 		return nil
 	})
@@ -211,7 +224,7 @@ func portRemoveSubcommand(ctx context.Context, args []string, stdout, stderr io.
 		return controlFail(stderr, cmdName, err)
 	}
 	for _, p := range resp.Removed {
-		_, _ = fmt.Fprintf(stdout, "removed %s -> %d/%s\n", formatPortHostEndpoint(p), p.GuestPort, p.Proto)
+		_, _ = fmt.Fprintf(stdout, "removed %s -> %s\n", formatPortHostEndpoint(p), formatPortGuestSummary(p))
 	}
 	return 0
 }

@@ -102,7 +102,7 @@ See [`recipes/docker-engine.md`](recipes/docker-engine.md) for the setup procedu
 | Symptom | Cause | Remedy |
 | :--- | :--- | :--- |
 | `docker info` fails with connection refused or missing socket | `dockerd` is still booting, or the host context targets the wrong socket. | Wait for `API listen on /var/run/docker.sock`, then run `docker context use gvx`. |
-| `docker` CLI on Windows rejects `unix://` context | Windows `unix://` Docker contexts require Docker CLI 29 or newer. | Upgrade Docker CLI, or publish `-p 127.0.0.1:2375:2375` with `host=tcp://127.0.0.1:2375`. |
+| `docker` CLI on Windows rejects `unix://` context | Windows `unix://` Docker contexts require Docker CLI 29 or newer. | Upgrade Docker CLI, or publish `-p 127.0.0.1:2375:unix:/var/run/docker.sock` with `host=tcp://127.0.0.1:2375`. |
 | `docker pull` fails inside `docker:dind` with x509 error | The host runs behind a corporate TLS proxy or private root CA. | Pass `--host-ca-certs` to `rungvx run`. Mount `/etc/ssl/certs/ca-certificates.crt` for nested containers. |
 | Container on Docker `bridge` cannot reach `10.0.2.15` | Guest bridge containers route replies via `eth0` and cannot connect to `eth0` directly. | Connect via the container bridge IP or a user-defined Docker bridge network. |
 | `docker run -v /host/path:/data` mounts an empty directory | Docker `-v` paths resolve inside the `gvx` sandbox filesystem, not the host OS. | Bind-mount into `rungvx` first (`-v ~/src:/src`), then pass `-v /src:/data`. |
