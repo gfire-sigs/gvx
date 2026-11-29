@@ -435,9 +435,24 @@ func TestGvxSyscallPpollVsPollAndReadvWritev(t *testing.T) {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
+	// XNU poll(2) returns EINTR on Go runtime preemption signals (SIGURG) even
+	// with SA_RESTART; retry EINTR around raw SYS_POLL / SYS_PPOLL calls.
+	retryEINTR := func(call func() (uintptr, unix.Errno)) (uintptr, unix.Errno) {
+		for {
+			r, e := call()
+			if e != unix.EINTR {
+				return r, e
+			}
+		}
+	}
+
 	// SYS_POLL with timeout 0 returns 0 immediately on an empty pipe.
 	pfd := unix.PollFd{Fd: int32(fds[0]), Events: unix.POLLIN}
-	r1, _, errno := unix.Syscall(unix.SYS_POLL, uintptr(unsafe.Pointer(&pfd)), 1, 0)
+	r1, errno := retryEINTR(func() (uintptr, unix.Errno) {
+		pfd.Revents = 0
+		r, _, e := unix.Syscall(unix.SYS_POLL, uintptr(unsafe.Pointer(&pfd)), 1, 0)
+		return r, e
+	})
 	if errno != 0 || r1 != 0 {
 		t.Fatalf("SYS_POLL(timeout=0) = (%d, %v), want (0, 0)", r1, errno)
 	}
@@ -451,7 +466,11 @@ func TestGvxSyscallPpollVsPollAndReadvWritev(t *testing.T) {
 	resCh := make(chan pollResult, 1)
 	go func() {
 		ev := unix.PollFd{Fd: int32(fds[0]), Events: unix.POLLIN}
-		n, _, e := unix.Syscall6(unix.SYS_PPOLL, uintptr(unsafe.Pointer(&ev)), 1, 0, 0, 0, 0)
+		n, e := retryEINTR(func() (uintptr, unix.Errno) {
+			ev.Revents = 0
+			r, _, err := unix.Syscall6(unix.SYS_PPOLL, uintptr(unsafe.Pointer(&ev)), 1, 0, 0, 0, 0)
+			return r, err
+		})
 		resCh <- pollResult{n: n, revents: ev.Revents, errno: e}
 	}()
 	time.AfterFunc(30*time.Millisecond, func() {
@@ -473,7 +492,11 @@ func TestGvxSyscallPpollVsPollAndReadvWritev(t *testing.T) {
 	// SYS_PPOLL with a zero Timespec returns 0 without blocking.
 	zeroTS := unix.Timespec{}
 	pfd = unix.PollFd{Fd: int32(fds[0]), Events: unix.POLLIN}
-	r1, _, errno = unix.Syscall6(unix.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&zeroTS)), 0, 0, 0)
+	r1, errno = retryEINTR(func() (uintptr, unix.Errno) {
+		pfd.Revents = 0
+		r, _, e := unix.Syscall6(unix.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&zeroTS)), 0, 0, 0)
+		return r, e
+	})
 	if errno != 0 || r1 != 0 {
 		t.Fatalf("SYS_PPOLL(ts=0) = (%d, %v), want (0, 0)", r1, errno)
 	}
