@@ -2,6 +2,33 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.30.10002026112300] - 2026-11-29
+
+This release adds host-to-guest Unix socket forwarding and updates the Docker Engine recipe to forward `/var/run/docker.sock` directly without plaintext TCP `2375`. It also fixes propagated-mount `EBUSY` failures in Sentry `UmountAt`, prevents `SIGSYS` on locked-down Unix socket teardown, and improves Linux host diagnostics.
+
+### Networking and Host-to-Guest Unix Socket Forwarding
+
+- **Host-to-guest Unix stream socket forwarding (`pkg/netbackend`, `pkg/gvx`, `pkg/rungvx`, `docs/`)** (#314, #318, #320):
+  - Adds `-p unix:HOST_SOCK:unix:GUEST_SOCK` and `-p [IP:]HOST_PORT:unix:GUEST_SOCK` forwarding across all network modes (`nat`, `none`, `wg`, `link`), dialing guest listeners through `VFS.BoundEndpointAt` with symlink traversal.
+  - Updates `docs/recipes/docker-engine.md` to run `docker:dind dockerd` over `-p unix:~/.gvx/docker.sock:unix:/var/run/docker.sock`, removing guest plaintext TCP `2375` listeners and Docker 29+ deprecation notices.
+  - Preserves host lockdown and checkpoint invariants with Linux seccomp rules for non-NAT stream forwards, pre-captured in-memory path resolution for `port rm`, lock-free `PortForwarder.Close()` teardown, and checkpoint draining of open dialed Unix connections.
+- **Locked-down host Unix socket teardown (`pkg/netbackend`, `pkg/gvx`)** (#312, #315, #316):
+  - Sets `SetUnlinkOnClose(false)` on pre-bound host Unix port-forward listeners so closing them under Linux `HostFSNone` seccomp does not trigger `SIGSYS` via `unlinkat` during `SIGTERM` shutdown.
+  - Removes newly created socket files if `os.Chmod` fails before lockdown, and adds a Linux seccomp teardown regression test.
+
+### Sentry VFS and Docker Engine Startup
+
+- **Propagated mount busy-reference check in `UmountAt` (`pkg/sentry/vfs`, `docs/recipes/docker-engine.md`)** (#314, #319):
+  - Passes caller reference count `1` for the target mount and `0` for propagated peer and follower mounts in `arePropMountsBusy`.
+  - Eliminates BuildKit `userxattr-check` `overlayfs` unmount `EBUSY` retries (~5 s startup delay) and dangling mounts in `docker:dind`.
+
+### Host Diagnostics and Documentation
+
+- **Landlock workaround hint and Linux `PlatformAuto` selection (`pkg/gvx`, `pkg/hostlockdown`, `docs/recipes/docker-engine.md`)** (#313, #316, #317):
+  - Appends a workaround hint (named `ext4lite` volume or `-lockdown=false`) when Linux host mounts fail due to missing Landlock LSM while preserving `ErrUnsupported` wrapping.
+  - Selects `systrap` directly for `PlatformAuto` on Linux and Android without emitting a misleading missing-hypervisor warning.
+  - Documents standalone static `docker` CLI `buildx` plugin setup in `docs/recipes/docker-engine.md`.
+
 ## [v0.29.10002026112300] - 2026-11-28
 
 This release moves Windows default named volumes out of the layer cache and hardens unwritable-`HOME` cache paths. It also switches ARM64 EL0 ID register emulation to Linux-aligned allowlists and adds Linux `systrap` AppArmor diagnostics.
