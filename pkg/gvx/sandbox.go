@@ -368,10 +368,26 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 		}
 		return p, err
 	case PlatformAuto:
-		return openAutoForOS(runtime.GOOS, hardware, openSystrap, allowUnconfinedSystrap)
+		return openPlatformAuto(runtime.GOOS, hardware, openSystrap, allowUnconfinedSystrap)
 	default:
 		return openedPlatform{}, fmt.Errorf("%w: unknown platform %q", ErrInvalidConfig, requested)
 	}
+}
+
+// openPlatformAuto selects the default backend for PlatformAuto on goos.
+// Linux and Android use systrap directly without a hardware fallback warning.
+func openPlatformAuto(goos string, hardware, fallback opener, allowUnconfinedSystrap bool) (openedPlatform, error) {
+	if goos == "linux" || goos == "android" {
+		p, name, err := fallback()
+		if err != nil {
+			if hint := platformFailureHint(goos, err); hint != "" {
+				return openedPlatform{}, fmt.Errorf("%w (%s)", err, hint)
+			}
+			return openedPlatform{}, err
+		}
+		return openedPlatform{plat: p, name: name}, nil
+	}
+	return openAutoForOS(goos, hardware, fallback, allowUnconfinedSystrap)
 }
 
 // openAuto starts the hardware backend and falls back to the fallback backend

@@ -137,7 +137,7 @@ func applyLandlock(mounts []HostMount) ([]string, error) {
 		if len(mounts) == 0 {
 			return mountsReal, nil
 		}
-		return nil, fmt.Errorf("%w: Linux host mounts require Landlock LSM: %w", ErrUnsupported, errno)
+		return nil, fmt.Errorf("%w: Linux host mounts require Landlock LSM (use a named ext4lite volume or pass -lockdown=false): %w", ErrUnsupported, errno)
 	}
 	if errno != 0 {
 		return nil, fmt.Errorf("hostlockdown: query Landlock ABI version: %w", errno)

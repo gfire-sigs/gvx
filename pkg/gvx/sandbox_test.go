@@ -676,3 +676,39 @@ func TestLinuxSystrapFailureHint(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenPlatformAutoLinuxAndAndroidSkipHardwareWarning(t *testing.T) {
+	for _, goos := range []string{"linux", "android"} {
+		t.Run(goos, func(t *testing.T) {
+			var hwCalls, fbCalls int
+			hw := func() (platform.Platform, string, error) {
+				hwCalls++
+				return nil, "", fmt.Errorf("%w: no hypervisor backend for %s", ErrPlatformUnavailable, goos)
+			}
+			fb := func() (platform.Platform, string, error) {
+				fbCalls++
+				return nil, "systrap", nil
+			}
+			got, err := openPlatformAuto(goos, hw, fb, false)
+			if err != nil || got.name != "systrap" || got.fallbackFrom != nil || hwCalls != 0 || fbCalls != 1 {
+				t.Fatalf("openPlatformAuto(%s) = (%q, fallback=%v, err=%v, hw=%d, fb=%d), want (systrap, nil, nil, 0, 1)", goos, got.name, got.fallbackFrom, err, hwCalls, fbCalls)
+			}
+		})
+	}
+
+	t.Run("windows opt-in fallback keeps warning reason", func(t *testing.T) {
+		var hwCalls, fbCalls int
+		hw := func() (platform.Platform, string, error) {
+			hwCalls++
+			return nil, "", fmt.Errorf("%w: whpx missing", ErrPlatformUnavailable)
+		}
+		fb := func() (platform.Platform, string, error) {
+			fbCalls++
+			return nil, "systrap", nil
+		}
+		got, err := openPlatformAuto("windows", hw, fb, true)
+		if err != nil || got.name != "systrap" || got.fallbackFrom == nil || hwCalls != 1 || fbCalls != 1 {
+			t.Fatalf("openPlatformAuto(windows) = (%q, fallback=%v, err=%v, hw=%d, fb=%d), want fallbackFrom set", got.name, got.fallbackFrom, err, hwCalls, fbCalls)
+		}
+	})
+}
