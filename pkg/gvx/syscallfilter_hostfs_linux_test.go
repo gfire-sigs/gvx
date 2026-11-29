@@ -196,3 +196,41 @@ func TestEmbedderRulesAllowsAcceptForNonNATGuestUnixForwards(t *testing.T) {
 		t.Error("embedderRules(NetModeNone, guest unix forward without control listener) must not allow SO_PEERCRED getsockopt")
 	}
 }
+
+func utimensatArgReprs(t *testing.T, rules seccomp.SyscallRules, arg int) []string {
+	t.Helper()
+	var out []string
+	if err := rules.ForSingleArgument(unix.SYS_UTIMENSAT, arg, func(vm seccomp.ValueMatcher) error {
+		out = append(out, reprOf(vm))
+		return nil
+	}); err != nil {
+		t.Fatalf("ForSingleArgument(SYS_UTIMENSAT, %d): %v", arg, err)
+	}
+	return out
+}
+
+// TestEmbedderRulesAllowUtimensatForHostDirsOnly verifies that embedderRules
+// permits named utimensat(AT_SYMLINK_NOFOLLOW) on non-negative descriptors only
+// when hostDirs is true.
+func TestEmbedderRulesAllowUtimensatForHostDirsOnly(t *testing.T) {
+	if embedderRules(Config{}, false, false).Has(unix.SYS_UTIMENSAT) {
+		t.Fatal("embedderRules(hostDirs=false, volumes=false) must not allow utimensat")
+	}
+	if embedderRules(Config{}, false, true).Has(unix.SYS_UTIMENSAT) {
+		t.Fatal("embedderRules(hostDirs=false, volumes=true) must not allow utimensat")
+	}
+
+	rules := embedderRules(Config{}, true, false)
+	if !rules.Has(unix.SYS_UTIMENSAT) {
+		t.Fatal("embedderRules(hostDirs=true, volumes=false) lacks utimensat")
+	}
+	for _, r := range utimensatArgReprs(t, rules, 0) {
+		if r != reprOf(seccomp.NonNegativeFD{}) {
+			t.Fatalf("utimensat dirfd matcher = %q, want NonNegativeFD", r)
+		}
+	}
+	flags := utimensatArgReprs(t, rules, 3)
+	if len(flags) != 1 || !containsRepr(flags, seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW)) {
+		t.Fatalf("utimensat flags matchers = %v, want only AT_SYMLINK_NOFOLLOW", flags)
+	}
+}

@@ -1,9 +1,9 @@
 {
   "upstream_repo": "https://github.com/google/gvisor.git",
-  "go_branch_sha": "83df8eae069e6c607672f779f63f3538815cc037",
-  "release_tag": "release-20261123.0",
-  "release_tag_sha": "6abe42f82cb9fadf431d622741ac8bd9f3e75ab1",
-  "extracted_files": 2557,
+  "go_branch_sha": "32782732de2d58c8fb33fac4a16ea645d3764e91",
+  "release_tag": "release-20261123.2",
+  "release_tag_sha": "de7dc4736c29acb9c3ed24e1a87103993da34954",
+  "extracted_files": 2565,
   "protected_skips": 5,
   "excluded_skips": 1,
   "dest_dir": "."

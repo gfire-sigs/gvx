@@ -19,6 +19,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -79,16 +80,11 @@ var goferUdsOpenCaps = &specs.LinuxCapabilities{
 // goferSyncFDs contains file descriptors that are used for synchronization
 // of the Gofer startup process against other processes.
 type goferSyncFDs struct {
-	// chrootFD is a file descriptor that is used to wait until container
-	// filesystem related setup is done. This setup involves creating files and
-	// mounts in the Gofer process's mount namespace and needs to be done before
-	// the Gofer chroots.
-	// If this is set, this FD is the first that the Gofer waits for.
+	// chrootFD synchronizes filestore creation and NVIDIA hook mounts with runsc.
 	chrootFD int
 
 	// usernsFD is a file descriptor that is used to wait until
 	// user namespace ID mappings are established in the Gofer's userns.
-	// If this is set, this FD is the second that the Gofer waits for.
 	usernsFD int
 
 	// procMountFD is a file descriptor that has to be closed when the
@@ -203,7 +199,6 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 	lisafsNeeded := lisafsNeededForDirectFSSuppression(spec, mountHints, rootfsHint, g.mountConfs)
 
-	g.syncFDs.syncChroot()
 	g.syncFDs.syncUsernsForRootless(uint32(g.uid), uint32(g.gid))
 
 	// Only pass the FD if the gofer will actually need it.
@@ -226,7 +221,7 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		if spawnUnmounter {
 			umounter = openProcUmounter()
 		}
-		if err := sandboxsetup.SetupRootFS(spec, conf, g.mountConfs, g.devIoFD, mountOpener, containerID, g.bundleDir); err != nil {
+		if err := sandboxsetup.SetupRootFS(spec, conf, g.mountConfs, g.devIoFD, mountOpener, g.syncFDs.syncChroot, containerID, g.bundleDir); err != nil {
 			util.Fatalf("Error setting up root FS: %v", err)
 		}
 	}
@@ -253,9 +248,9 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 	if g.applyCaps && willReexec {
 		if config.CgoEnabled {
-			log.Warningf("Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
+			log.Warningf("PERF: Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
 		} else {
-			log.Infof("Re-execing. FYI, this step isn't necessary when running with root. gVisor will start up faster (and is just as secure) when started as root, as it has to do fewer hoops to get to its as-sandboxed-as-possible state.")
+			log.Infof("PERF: Re-execing. FYI, this step isn't necessary when running with root. gVisor will start up faster (and is just as secure) when started as root, as it has to do fewer hoops to get to its as-sandboxed-as-possible state.")
 		}
 		overrides := g.syncFDs.flags()
 		overrides["apply-caps"] = "false"
@@ -292,13 +287,15 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	//
 	// Note that all mount points have been mounted in the proper location in
 	// setupRootFS().
-	cleanMounts, err := sandboxsetup.ResolveMounts(conf, spec.Mounts, root, g.mountConfs)
+	resolved, err := sandboxsetup.ResolveMounts(conf, spec.Mounts, root, g.mountConfs)
 	if err != nil {
 		util.Fatalf("Failure to resolve mounts: %v", err)
 	}
-	spec.Mounts = cleanMounts
+	if err := specutils.ApplyResolvedMounts(spec, g.mountConfs, resolved); err != nil {
+		util.Fatalf("Failure to apply resolved mounts: %v", err)
+	}
 	go func() {
-		if err := sandboxsetup.WriteMounts(g.mountsFD, cleanMounts); err != nil {
+		if err := sandboxsetup.WriteMounts(g.mountsFD, resolved); err != nil {
 			panic(fmt.Sprintf("Failed to write mounts: %v", err))
 		}
 	}()
@@ -395,12 +392,21 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	log.Debugf("Process running as uid=%d euid=%d gid=%d egid=%d groups=%v canSetGroups=%t", ruid, euid, rgid, egid, groups, canSetGroups)
 
 	// Initialize filters.
+	procSelfFD := fsgofer.ProcSelfFD()
+	if procSelfFD < 0 {
+		util.Fatalf("procSelfFD is not open")
+	}
+	hostFS := filter.HostFSNone
+	if !conf.DirectFS || lisafsNeeded {
+		// The Sentry does not use directfs for every mount.
+		hostFS = filter.HostFSReadWrite
+	}
 	opts := filter.Options{
 		UDSOpenEnabled:   conf.GetHostUDS().AllowOpen(),
 		UDSCreateEnabled: conf.GetHostUDS().AllowCreate(),
 		ProfileEnabled:   profileOpts.Enabled(),
-		DirectFS:         conf.DirectFS,
-		LisafsNeeded:     lisafsNeeded,
+		HostFS:           hostFS,
+		ProcSelfFD:       uint32(procSelfFD),
 		CgoEnabled:       config.CgoEnabled,
 		VendorSyscalls:   filter.HostVendorSyscalls(),
 	}
@@ -595,7 +601,7 @@ func makeRPCMountOpener(goferToHostRPC *urpc.Client) sandboxsetup.MountOpener {
 
 // setFlags sets sync FD flags on the given FlagSet.
 func (g *goferSyncFDs) setFlags(f *flag.FlagSet) {
-	f.IntVar(&g.chrootFD, "sync-chroot-fd", -1, "file descriptor that the gofer waits on until container filesystem setup is done")
+	f.IntVar(&g.chrootFD, "sync-chroot-fd", -1, "socket on which the gofer waits for filestore setup and signals rootfs readiness for the NVIDIA hook")
 	f.IntVar(&g.usernsFD, "sync-userns-fd", -1, "file descriptor the gofer waits on until userns mappings are set up")
 	f.IntVar(&g.procMountFD, "proc-mount-sync-fd", -1, "file descriptor that the gofer writes to when /proc isn't needed anymore and can be unmounted")
 }
@@ -671,16 +677,23 @@ func (g *goferSyncFDs) syncUsernsForRootless(uid, gid uint32) {
 	g.usernsFD = -1
 }
 
-// syncChroot waits on chrootFD to be closed.
-// Used for synchronization during container filesystem setup which is done
-// from the non-gofer process.
-// This function is a no-op if chrootFD is -1.
-func (g *goferSyncFDs) syncChroot() {
+// syncChroot signals when the rootfs is ready for the NVIDIA toolkit, if
+// requested, and waits for runsc to finish opening the filestores.
+func (g *goferSyncFDs) syncChroot(gpuHook bool) error {
 	if g.chrootFD < 0 {
-		return
+		return nil
 	}
-	if err := sandboxsetup.WaitForFD(g.chrootFD, "chroot sync FD"); err != nil {
-		util.Fatalf("failed to sync on chroot FD: %v", err)
-	}
+	f := os.NewFile(uintptr(g.chrootFD), "chroot sync FD")
+	defer f.Close()
 	g.chrootFD = -1
+	var msg [1]byte
+	if gpuHook {
+		if _, err := f.Write(msg[:]); err != nil {
+			return fmt.Errorf("signaling gofer rootfs readiness: %w", err)
+		}
+	}
+	if _, err := io.ReadFull(f, msg[:]); err != nil {
+		return fmt.Errorf("waiting for runsc to finish filesystem setup: %w", err)
+	}
+	return nil
 }

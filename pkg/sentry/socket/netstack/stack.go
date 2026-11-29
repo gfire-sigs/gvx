@@ -370,7 +370,7 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	var want uint32
 	if setFlags {
 		var err *syserr.Error
-		if want, err = combineLinkFlags(nicInfo.Flags, flags, change); err != nil {
+		if want, err = combineLinkFlags(linuxFlags(nicInfo), flags, change); err != nil {
 			ctx.Warningf("Unsupported interface flag change: ifi_flags %#x, ifi_change %#x", flags, change)
 			return err
 		}
@@ -511,8 +511,7 @@ const unmodeledLinkFlags = linux.IFF_DEBUG | linux.IFF_NOTRAILERS | linux.IFF_NO
 // combineLinkFlags returns ErrNotSupported if the request changes a flag in
 // unmodeledLinkFlags. A request that writes back the flags that it read
 // changes no such flag.
-func combineLinkFlags(cur stack.NICStateFlags, flags, change uint32) (uint32, *syserr.Error) {
-	curFlags := nicStateFlagsToLinux(cur)
+func combineLinkFlags(curFlags, flags, change uint32) (uint32, *syserr.Error) {
 	if change != 0 {
 		flags = flags&change | curFlags&^change
 	}
@@ -520,6 +519,32 @@ func combineLinkFlags(cur stack.NICStateFlags, flags, change uint32) (uint32, *s
 		return 0, syserr.ErrNotSupported
 	}
 	return flags, nil
+}
+
+// SetInterfaceFlags sets the interface flags of interface id, like
+// SIOCSIFFLAGS. flags is the complete set of interface flags. Flags that
+// userspace cannot change, such as IFF_RUNNING and IFF_LOWER_UP, are ignored;
+// see combineLinkFlags for the others.
+func (s *Stack) SetInterfaceFlags(ctx context.Context, id tcpip.NICID, flags uint32) *syserr.Error {
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
+
+	nicInfo, ok := s.Stack.SingleNICInfo(id)
+	if !ok {
+		return syserr.ErrNoDevice
+	}
+	want, err := combineLinkFlags(linuxFlags(nicInfo), flags, 0 /* change */)
+	if err != nil {
+		ctx.Debugf("Unsupported interface flag change: flags %#x", flags)
+		return err
+	}
+	if up := want&linux.IFF_UP != 0; up != nicInfo.Flags.Up {
+		if err := s.setUpLocked(ctx, id, up); err != nil {
+			return err
+		}
+		s.sendChangeEvent(ctx, id)
+	}
+	return nil
 }
 
 // setUpLocked brings interface id administratively up or down, like Linux's

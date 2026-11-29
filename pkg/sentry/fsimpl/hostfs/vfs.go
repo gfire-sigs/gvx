@@ -272,8 +272,9 @@ type inode struct {
 	// refs counts the dentries that name this inode. Protected by fs.mu.
 	refs int
 
-	locks   vfs.FileLocks
-	watches vfs.Watches
+	locks    vfs.FileLocks
+	watches  vfs.Watches
+	landlock vfs.LandlockFileSlot
 
 	// attrMu protects cur, the last entry observed for this inode, and the
 	// validity of cur. Unlinked files keep serving their last attributes to

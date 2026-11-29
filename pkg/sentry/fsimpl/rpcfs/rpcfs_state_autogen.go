@@ -97,6 +97,7 @@ func (d *dentry) StateFields() []string {
 		"ino",
 		"watches",
 		"locks",
+		"landlock",
 	}
 }
 
@@ -118,6 +119,7 @@ func (d *dentry) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(10, &d.ino)
 	stateSinkObject.Save(11, &d.watches)
 	stateSinkObject.Save(12, &d.locks)
+	stateSinkObject.Save(13, &d.landlock)
 }
 
 func (d *dentry) afterLoad(context.Context) {}
@@ -137,6 +139,7 @@ func (d *dentry) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(10, &d.ino)
 	stateSourceObject.Load(11, &d.watches)
 	stateSourceObject.Load(12, &d.locks)
+	stateSourceObject.Load(13, &d.landlock)
 }
 
 func (fd *fileDescription) StateTypeName() string {

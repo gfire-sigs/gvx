@@ -56,3 +56,14 @@ var userMountUpperFSNames = map[string]bool{
 func isUserMountUpperFS(fsName string) bool {
 	return userMountUpperFSNames[fsName]
 }
+
+// isInodeIdentifiedLayerFS reports whether a layer filesystem gives all names
+// of a file one Landlock identity via DentryImpl.LandlockSlot.
+func isInodeIdentifiedLayerFS(fsName string) bool {
+	switch fsName {
+	case "tmpfs", "9p", "erofs", "ext4", "hostfs":
+		return true
+	default:
+		return false
+	}
+}

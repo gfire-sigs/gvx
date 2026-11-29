@@ -106,7 +106,7 @@ func openStdioFDsAtMinor(ctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, c
 		unregisterAll()
 		return fds, nil, fmt.Errorf("gvx: create the stdio device filesystem: %w", err)
 	}
-	mnt := vfsObj.NewDisconnectedMount(fs, rootDentry, &vfs.MountOptions{})
+	mnt := vfsObj.NewDisconnectedMount(fs, rootDentry, &vfs.MountOptions{Internal: true})
 	fs.DecRef(ctx)
 	root := vfs.MakeVirtualDentry(mnt, rootDentry)
 	defer root.DecRef(ctx)

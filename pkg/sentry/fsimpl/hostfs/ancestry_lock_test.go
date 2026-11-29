@@ -147,6 +147,17 @@ func TestAncestryReadersDoNotTakeFilesystemMu(t *testing.T) {
 	heldMuCall(t, fs, "InotifyWithParent", func() {
 		d.InotifyWithParent(e.ctx, linux.IN_ATTRIB, 0, vfs.InodeEvent)
 	})
+
+	var visited []*vfs.Dentry
+	heldMuCall(t, fs, "WalkAncestors", func() {
+		fs.WalkAncestors(vd.Dentry(), func(cur *vfs.Dentry) bool {
+			visited = append(visited, cur)
+			return true
+		})
+	})
+	if len(visited) != 3 || visited[0] != vd.Dentry() || visited[len(visited)-1] != e.root.Dentry() {
+		t.Errorf("WalkAncestors(/a/b) visited %d dentries (first=%p last=%p), want 3 ending at root %p", len(visited), visited[0], visited[len(visited)-1], e.root.Dentry())
+	}
 }
 
 // TestAncestryReadersRaceWithRenames changes the place of a directory while
