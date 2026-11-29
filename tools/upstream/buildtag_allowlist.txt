@@ -175,8 +175,10 @@ seam pkg/sentry/fsimpl/sys/sys.go
 # (pkg/sentry/fsimpl/proc/diskstats_xplat.go).
 seam pkg/sentry/fsimpl/proc/tasks.go
 # /proc/mounts and mountinfo show the device of a file system on a disk as the mount source
-# (pkg/sentry/vfs/mount_source_xplat.go).
+# (pkg/sentry/vfs/mount_source_xplat.go). mountHasExpectedRefs accepts callerRefs so
+# arePropMountsBusy checks propagated mounts without counting the UmountAt caller ref.
 seam pkg/sentry/vfs/mount.go
+seam pkg/sentry/vfs/propagation.go
 # /proc/meminfo asks the kernel for the total memory, which a sandbox with a memory
 # limit sets for its own kernel (pkg/sentry/kernel/total_memory_xplat.go).
 seam pkg/sentry/fsimpl/proc/tasks_files.go

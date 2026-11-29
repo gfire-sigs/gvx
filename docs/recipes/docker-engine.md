@@ -187,7 +187,6 @@ This table summarizes practical Docker Engine boundaries inside `gvx`; see [`../
 | Passive knobs | `--memory-reservation`, `--memory-swap`, and `--cpu-shares` store without enforcement; `docker run` warns on missing swap accounting. |
 | Docker 29+ TCP `2375` warning | `dockerd` logs a deprecation warning for plaintext `tcp://0.0.0.0:2375` under `--tls=false`. Port `2375` stays inside the isolated guest network behind the `0600` host Unix socket; Docker 30+ compatibility is tracked in [#314](https://github.com/gfire-sigs/gvx/issues/314) and [#318](https://github.com/gfire-sigs/gvx/issues/318). |
 | Static `docker` CLI without `buildx` | Running a standalone static `docker` client binary falls back to the legacy builder. Place the `docker-buildx` plugin binary in `~/.docker/cli-plugins/docker-buildx` to enable BuildKit. |
-| `userxattr-check` unmount warnings | BuildKit startup on `overlayfs` logs non-fatal `device or resource busy` lines for `userxattr-check` directories (tracked in [#314](https://github.com/gfire-sigs/gvx/issues/314)); `docker build` and `docker run` proceed normally. |
 
 ### 7.3 Security Notes
 

@@ -1058,11 +1058,13 @@ func (vfs *VirtualFilesystem) UmountAt(ctx context.Context, creds *auth.Credenti
 }
 
 // mountHasExpectedRefs checks that mnt has the correct number of references
-// before a umount. It is analogous to fs/pnode.c:do_refcount_check().
+// before a umount. callerRefs is the number of references held by the caller
+// (1 for the target mount in UmountAt, 0 for propagated mounts). It is
+// analogous to fs/pnode.c:do_refcount_check().
 //
 // +checklocks:vfs.mountMu
-func (vfs *VirtualFilesystem) mountHasExpectedRefs(mnt *Mount) bool {
-	expectedRefs := int64(1)
+func (vfs *VirtualFilesystem) mountHasExpectedRefs(mnt *Mount, callerRefs int64) bool {
+	expectedRefs := callerRefs
 	if !mnt.umounted {
 		expectedRefs++
 	}
