@@ -14,12 +14,19 @@
 package netbackend
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
@@ -47,6 +54,13 @@ func TestParsePortForwardSpecsRangesAndSockets(t *testing.T) {
 		{"unix:/run/user/docker.sock:2375", []PortForwardRule{{Proto: "tcp", GuestIP: DefaultGuestIPv4, GuestPort: 2375, HostSocket: "/run/user/docker.sock"}}},
 		{"unix:~/.gvx/docker.sock:2375/tcp", []PortForwardRule{{Proto: "tcp", GuestIP: DefaultGuestIPv4, GuestPort: 2375, HostSocket: "~/.gvx/docker.sock"}}},
 		{`unix:C:\Users\me\docker.sock:2375`, []PortForwardRule{{Proto: "tcp", GuestIP: DefaultGuestIPv4, GuestPort: 2375, HostSocket: `C:\Users\me\docker.sock`}}},
+		{"unix:/run/user/docker.sock:unix:/var/run/docker.sock", []PortForwardRule{{Proto: "unix", HostSocket: "/run/user/docker.sock", GuestSocket: "/var/run/docker.sock"}}},
+		{"unix:~/.gvx/docker.sock:unix:/var/run/docker.sock", []PortForwardRule{{Proto: "unix", HostSocket: "~/.gvx/docker.sock", GuestSocket: "/var/run/docker.sock"}}},
+		{`unix:C:\Users\me\docker.sock:unix:/var/run/docker.sock`, []PortForwardRule{{Proto: "unix", HostSocket: `C:\Users\me\docker.sock`, GuestSocket: "/var/run/docker.sock"}}},
+		{"127.0.0.1:2375:unix:/var/run/docker-engine.sock", []PortForwardRule{{Proto: "unix", HostIP: "127.0.0.1", HostPort: 2375, GuestSocket: "/var/run/docker-engine.sock"}}},
+		{"2375:unix:/var/run/docker.sock", []PortForwardRule{{Proto: "unix", HostIP: "127.0.0.1", HostPort: 2375, GuestSocket: "/var/run/docker.sock"}}},
+		{"127.0.0.1::unix:/var/run/docker.sock", []PortForwardRule{{Proto: "unix", HostIP: "127.0.0.1", HostPort: 0, GuestSocket: "/var/run/docker.sock"}}},
+		{"[::1]:2375:unix:/var/run/docker.sock", []PortForwardRule{{Proto: "unix", HostIP: "::1", HostPort: 2375, GuestSocket: "/var/run/docker.sock"}}},
 	} {
 		got, err := ParsePortForwardSpecs(tc.spec, true, true, tuning.Values{})
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
@@ -54,15 +68,27 @@ func TestParsePortForwardSpecsRangesAndSockets(t *testing.T) {
 		}
 	}
 	for _, spec := range []string{
-		"8000-8010:80",            // host range with one guest port
-		"8000:9000-9001",          // guest range with one host port
-		"8000-8002:9000-9001",     // ranges of different lengths
-		"8002-8000:8002-8000",     // descending range
-		"0-1:0-1",                 // port zero
-		"1-2000",                  // longer than net.forward.max_port_range
-		"unix:/tmp/x.sock",        // no guest port
-		"unix:/tmp/x.sock:53/udp", // Unix sockets forward tcp only
-		"unix::2375",              // empty path
+		"8000-8010:80",                    // host range with one guest port
+		"8000:9000-9001",                  // guest range with one host port
+		"8000-8002:9000-9001",             // ranges of different lengths
+		"8002-8000:8002-8000",             // descending range
+		"0-1:0-1",                         // port zero
+		"1-2000",                          // longer than net.forward.max_port_range
+		"unix:/tmp/x.sock",                // no guest port
+		"unix:/tmp/x.sock:53/udp",         // Unix sockets forward tcp only
+		"unix::2375",                      // empty path
+		"unix::unix:/var/run/docker.sock", // empty host Unix path
+		"unix:/tmp/x.sock:unix:",          // empty guest Unix path
+		"unix:/tmp/x.sock:unix:var/run/docker.sock",          // relative guest Unix path
+		"unix:/tmp/x.sock:unix:/var/run/../docker.sock",      // uncleaned guest Unix path
+		"unix:/tmp/x.sock:unix:/",                            // root guest Unix path
+		"unix:/tmp/x.sock:unix:/" + strings.Repeat("a", 107), // exceeds Linux sun_path limit
+		":unix:/var/run/docker.sock",                         // missing host endpoint
+		"8000-8001:unix:/var/run/docker.sock",                // port range with guest Unix socket
+		"127.0.0.1:2375:unix:relative.sock",                  // relative guest path with TCP host
+		"999.1.1.1:2375:unix:/var/run/docker.sock",           // invalid host IPv4
+		"[::1:2375:unix:/var/run/docker.sock",                // unclosed IPv6 bracket
+		"127.0.0.1:2375/tcp:unix:/var/run/docker.sock",       // unexpected proto suffix on host port
 	} {
 		if got, err := ParsePortForwardSpecs(spec, true, true, tuning.Values{}); err == nil {
 			t.Errorf("ParsePortForwardSpecs(%q) = %+v, want an error", spec, got)
@@ -156,5 +182,174 @@ func TestPortForwarderUnixSocketDoesNotUnlinkOnClose(t *testing.T) {
 	t.Cleanup(func() { _ = pf2.Close() })
 	if err := pf2.PreBind([]PortForwardRule{{Proto: "tcp", GuestPort: 2375, HostSocket: sock}}); err != nil {
 		t.Fatalf("second PreBind over leftover socket: %v", err)
+	}
+}
+
+func startHalfCloseEchoListener(t *testing.T, prefix string) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				req, err := io.ReadAll(conn)
+				if err != nil {
+					return
+				}
+				_, _ = io.WriteString(conn, prefix+string(req))
+			}(c)
+		}
+	}()
+	return ln
+}
+
+func TestPortForwarderHostUnixToGuestUnixRelay(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "guest-docker.sock")
+	// Leave a stale socket behind to confirm PreBind replaces it.
+	stale, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = stale.Close()
+
+	guestLn := startHalfCloseEchoListener(t, "guest-unix:")
+
+	tv, err := (tuning.Values{}).Set("net.forward.guest_dial_interval", "10ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf := NewPortForwarder(tv)
+	var attempts atomic.Int32
+	pf.SetGuestUnixDialer(func(ctx context.Context, guestPath string) (net.Conn, error) {
+		if guestPath != "/var/run/docker.sock" {
+			return nil, errors.New("unexpected guest socket path: " + guestPath)
+		}
+		if attempts.Add(1) < 3 {
+			return nil, errors.New("guest socket not ready yet")
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", guestLn.Addr().String())
+	})
+	if err := pf.PreBind([]PortForwardRule{{
+		Proto:       "unix",
+		HostSocket:  sock,
+		GuestSocket: "/var/run/docker.sock",
+	}}); err != nil {
+		t.Fatalf("PreBind: %v", err)
+	}
+	if info, err := os.Stat(sock); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Errorf("socket mode = (%v, %v), want 0600", info, err)
+	}
+	if got := pf.BoundRules(); len(got) != 1 || got[0].Proto != "unix" || got[0].HostSocket != sock || got[0].GuestSocket != "/var/run/docker.sock" {
+		t.Fatalf("BoundRules() = %+v, want unix %s -> /var/run/docker.sock", got, sock)
+	}
+
+	// Start with nil Netstack: guest Unix forwards do not require NAT.
+	pf.Start(nil)
+
+	client, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(client, "ping-half-close"); err != nil {
+		t.Fatal(err)
+	}
+	if uc, ok := client.(*net.UnixConn); ok {
+		if err := uc.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+	}
+	reply, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(reply) != "guest-unix:ping-half-close" {
+		t.Fatalf("reply = %q, want %q", string(reply), "guest-unix:ping-half-close")
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("dial attempts = %d, want 3", got)
+	}
+
+	// Verify ErrGuestUnixUnavailable stops retrying immediately.
+	var unavailAttempts atomic.Int32
+	pf.SetGuestUnixDialer(func(context.Context, string) (net.Conn, error) {
+		unavailAttempts.Add(1)
+		return nil, ErrGuestUnixUnavailable
+	})
+	c2, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.ReadAll(c2)
+	_ = c2.Close()
+	if got := unavailAttempts.Load(); got != 1 {
+		t.Fatalf("unavailable dial attempts = %d, want 1", got)
+	}
+
+	if err := pf.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if info, err := os.Lstat(sock); err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("leftover socket after Close = (%v, %v), want socket file preserved", info, err)
+	}
+}
+
+func TestPortForwarderHostTCPToGuestUnixRelay(t *testing.T) {
+	guestLn := startHalfCloseEchoListener(t, "tcp-to-unix:")
+	pf := NewPortForwarder(tuning.Values{})
+	t.Cleanup(func() { _ = pf.Close() })
+	pf.SetGuestUnixDialer(func(ctx context.Context, guestPath string) (net.Conn, error) {
+		if guestPath != "/var/run/docker.sock" {
+			return nil, errors.New("unexpected guest socket path: " + guestPath)
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", guestLn.Addr().String())
+	})
+	if err := pf.PreBind([]PortForwardRule{{
+		Proto:       "unix",
+		HostIP:      "127.0.0.1",
+		HostPort:    0,
+		GuestSocket: "/var/run/docker.sock",
+	}}); err != nil {
+		t.Fatalf("PreBind: %v", err)
+	}
+	rules := pf.BoundRules()
+	if len(rules) != 1 || rules[0].HostPort == 0 || rules[0].GuestSocket != "/var/run/docker.sock" {
+		t.Fatalf("BoundRules() = %+v, want bound host port for /var/run/docker.sock", rules)
+	}
+	pf.Start(nil)
+
+	client, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(rules[0].HostPort))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(client, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if tc, ok := client.(*net.TCPConn); ok {
+		if err := tc.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+	}
+	reply, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(reply) != "tcp-to-unix:hello" {
+		t.Fatalf("reply = %q, want %q", string(reply), "tcp-to-unix:hello")
 	}
 }

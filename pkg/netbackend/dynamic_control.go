@@ -23,12 +23,16 @@ import (
 	"strings"
 )
 
+func isStreamForwardProto(proto string) bool {
+	return proto == "tcp" || proto == "unix"
+}
+
 func portBindingsMatch(a, b PortForwardRule) bool {
-	if a.Proto != b.Proto {
-		return false
-	}
 	if a.HostSocket != "" || b.HostSocket != "" {
 		return a.HostSocket != "" && a.HostSocket == b.HostSocket
+	}
+	if isStreamForwardProto(a.Proto) != isStreamForwardProto(b.Proto) {
+		return false
 	}
 	return a.HostPort != 0 && a.HostPort == b.HostPort && a.HostIP == b.HostIP
 }
@@ -186,32 +190,52 @@ func (pf *PortForwarder) addDynamicRuleLocked(
 	}
 	proto := strings.ToLower(strings.TrimSpace(rule.Proto))
 	if proto == "" {
-		proto = "tcp"
+		if rule.GuestSocket != "" {
+			proto = "unix"
+		} else {
+			proto = "tcp"
+		}
 	}
-	if proto != "tcp" && proto != "udp" {
+	if proto != "tcp" && proto != "udp" && proto != "unix" {
 		return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("netbackend: unsupported protocol %q", proto)
 	}
-	if rule.GuestPort == 0 {
-		return PortForwardRule{}, dynamicRuleUndo{}, errors.New("netbackend: guest port must be non-zero")
-	}
-	if rule.HostSocket != "" && proto != "tcp" {
-		return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("netbackend: unix socket %s forwards tcp only", rule.HostSocket)
+	if rule.GuestSocket != "" {
+		if proto != "unix" {
+			return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("netbackend: guest Unix socket %s requires protocol unix, not %s", rule.GuestSocket, proto)
+		}
+		if rule.GuestPort != 0 {
+			return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("netbackend: guest Unix socket %s cannot also specify guest port %d", rule.GuestSocket, rule.GuestPort)
+		}
+		if err := ValidateGuestUnixSocketPath(rule.GuestSocket); err != nil {
+			return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("netbackend: invalid guest Unix socket %q: %w", rule.GuestSocket, err)
+		}
+	} else {
+		if proto == "unix" {
+			return PortForwardRule{}, dynamicRuleUndo{}, errors.New("netbackend: protocol unix requires GuestSocket")
+		}
+		if rule.GuestPort == 0 {
+			return PortForwardRule{}, dynamicRuleUndo{}, errors.New("netbackend: guest port must be non-zero")
+		}
+		if rule.HostSocket != "" && proto != "tcp" {
+			return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("netbackend: unix socket %s forwards tcp only", rule.HostSocket)
+		}
 	}
 	hostIP := rule.HostIP
 	if hostIP == "" && rule.HostSocket == "" {
 		hostIP = "127.0.0.1"
 	}
 	guestIP := rule.GuestIP
-	if guestIP == "" {
+	if guestIP == "" && rule.GuestSocket == "" {
 		guestIP = DefaultGuestIPv4
 	}
 	norm := PortForwardRule{
-		Proto:      proto,
-		HostIP:     hostIP,
-		HostPort:   rule.HostPort,
-		GuestIP:    guestIP,
-		GuestPort:  rule.GuestPort,
-		HostSocket: rule.HostSocket,
+		Proto:       proto,
+		HostIP:      hostIP,
+		HostPort:    rule.HostPort,
+		GuestIP:     guestIP,
+		GuestPort:   rule.GuestPort,
+		HostSocket:  rule.HostSocket,
+		GuestSocket: rule.GuestSocket,
 	}
 
 	pf.mu.Lock()
@@ -241,7 +265,7 @@ func (pf *PortForwarder) addDynamicRuleLocked(
 				return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("%w: static rule already bound", ErrPortRuleExists)
 			}
 		}
-		if proto == "tcp" {
+		if isStreamForwardProto(proto) {
 			for _, b := range pf.manualTCP {
 				if portBindingsMatch(b.rule, norm) {
 					if !replace {
@@ -345,8 +369,8 @@ func (pf *PortForwarder) addDynamicRuleLocked(
 	pf.mu.Unlock()
 
 	if norm.HostSocket != "" {
-		if proto != "tcp" {
-			return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("netbackend: unix socket %s forwards tcp only", norm.HostSocket)
+		if !isStreamForwardProto(proto) {
+			return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("netbackend: unix socket %s forwards tcp or unix only", norm.HostSocket)
 		}
 		ln, err := listenUnixSocket(norm.HostSocket)
 		if err != nil {
@@ -377,7 +401,7 @@ func (pf *PortForwarder) addDynamicRuleLocked(
 	}
 	bindAddr := net.JoinHostPort(norm.HostIP, strconv.Itoa(int(norm.HostPort)))
 	switch proto {
-	case "tcp":
+	case "tcp", "unix":
 		ln, err := listenTCP(tcpNet, bindAddr)
 		if err != nil {
 			return PortForwardRule{}, dynamicRuleUndo{}, fmt.Errorf("netbackend: bind tcp %s: %w", bindAddr, err)
@@ -447,7 +471,16 @@ func ruleMatchesRemoveQuery(rule, query PortForwardRule) bool {
 		return false
 	}
 	if query.HostSocket != "" {
-		return rule.HostSocket == query.HostSocket
+		if rule.HostSocket != query.HostSocket {
+			return false
+		}
+		if query.GuestPort != 0 && rule.GuestPort != query.GuestPort {
+			return false
+		}
+		if query.GuestSocket != "" && rule.GuestSocket != query.GuestSocket {
+			return false
+		}
+		return true
 	}
 	if query.HostPort != 0 {
 		if rule.HostPort != query.HostPort {
@@ -459,7 +492,13 @@ func ruleMatchesRemoveQuery(rule, query PortForwardRule) bool {
 		if query.GuestPort != 0 && rule.GuestPort != query.GuestPort {
 			return false
 		}
+		if query.GuestSocket != "" && rule.GuestSocket != query.GuestSocket {
+			return false
+		}
 		return true
+	}
+	if query.GuestSocket != "" {
+		return rule.GuestSocket == query.GuestSocket
 	}
 	if query.GuestPort != 0 {
 		return rule.GuestPort == query.GuestPort

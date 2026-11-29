@@ -466,16 +466,20 @@ func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Durat
 	if s.natPolicy != nil {
 		s.natPolicy.Close()
 	}
-	if s.bandwidth != nil {
+	bw := s.bandwidth
+	pf := s.portForwarder
+	s.portForwarder = nil
+	if bw != nil || pf != nil {
 		s.mu.Unlock()
-		s.bandwidth.Close()
-		s.mu.Lock()
-	}
-	if s.portForwarder != nil {
-		if err := s.portForwarder.Close(); err != nil {
-			errs = append(errs, err)
+		if bw != nil {
+			bw.Close()
 		}
-		s.portForwarder = nil
+		if pf != nil {
+			if err := pf.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		s.mu.Lock()
 	}
 	if s.natForwarder != nil {
 		if err := s.natForwarder.Close(); err != nil {

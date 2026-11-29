@@ -17,7 +17,7 @@ The table below contrasts the three driverless attachment tracks supported by `n
 | **Attachment layer** | L2 in-memory `pipe` link to a peer host Netstack (`tcp.NewForwarder`, `udp.NewForwarder`) | L3 `wgtun.Endpoint` directly attached to `wireguard-go` in memory | L3 `channel.Endpoint` bridged over a caller-supplied framed stream (`Config.LinkConn`) |
 | **Host transport** | Unprivileged host Go `net` sockets (IOCP, `kqueue`, `epoll`) | One pre-bound unprivileged host UDP socket (`:0`) | One pre-connected stream (`net.Conn`) carrying 4-byte length-prefixed IP packets |
 | **Host/LAN reachability** | Permitted by default (`10.0.2.2` maps to `127.0.0.1`; optional `-isolate-lan`) | Cryptographically isolated; all egress exits via WireGuard | Blocked by `hostlockdown` (`AllowOutboundNet: false`); peer controls all routing |
-| **Inbound exposure** | Static `-p` (TCP, UDP, ranges up to 1,024, `unix:`), `--auto-publish`, `port add`, `port-forward` | Tunnel peers only | External link peer only |
+| **Inbound exposure** | Static `-p` (TCP, UDP, ranges up to 1,024, host and guest `unix:`), `--auto-publish`, `port add`, `port-forward` | Tunnel peers; static guest `unix:` forwards | External link peer; static guest `unix:` forwards |
 
 ---
 
@@ -35,7 +35,7 @@ In `-net=nat` mode, guest `eth0` attaches via an in-memory `pipe` link to a prom
 
 ### 2.2 Port Forwarder, `--auto-publish`, and DNS Relay
 
-- **Inbound forwarding (`port_forwarder.go`, `dynamic_forwarder.go`)**: Static `-p` TCP, UDP, range, and `unix:` listeners bind before `hostlockdown.Apply()`. Host connections dial `10.0.2.15:GUEST`, falling back to `127.0.0.1:GUEST` on `lo`. `--auto-publish` polls guest listeners and `DNAT` rules every `net.forward.dynamic_poll_interval` (`200 ms`) onto `127.0.0.1` (`64` ports max).
+- **Inbound forwarding (`port_forwarder.go`, `dynamic_forwarder.go`)**: Static `-p` TCP, UDP, range, and `unix:` listeners bind before `hostlockdown.Apply()`. TCP rules dial `10.0.2.15:GUEST` (falling back to `127.0.0.1:GUEST` on `lo`), while guest `unix:` rules connect through `VFS.BoundEndpointAt` in any network mode. `--auto-publish` polls guest listeners and `DNAT` rules every `net.forward.dynamic_poll_interval` (`200 ms`) onto `127.0.0.1` (`64` ports max).
 - **DNS relay (`dns_relay.go`)**: Answers UDP and TCP queries to `10.0.2.3:53` in `-net=nat` and `-net=wg`. Before lockdown, it collects `/etc/resolv.conf` (falling back to `/run/systemd/resolve/resolv.conf`) or `--host-dns` servers. It randomizes query IDs, caps concurrency at 64, retries truncated UDP via TCP, and answers internal names. Without an IPv6 route on `eth0`, it returns empty `NOERROR` for external `AAAA` queries.
 
 ### 2.3 Bandwidth Shaping and Host NAT Policy

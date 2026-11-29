@@ -226,19 +226,22 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 			seccomp.EqualTo(unix.LOCK_UN),
 		})
 	}
-	if cfg.CheckpointListener != nil || cfg.ControlListener != nil {
-		// AcceptControlConn / AcceptCheckpointConn accepts connections on the
-		// pre-bound control listener, verifies Unix peer UID via SO_PEERCRED,
-		// and configures keepalive / TCP_NODELAY on TCP sockets.
+	hasStreamForwards := cfg.CheckpointListener != nil || cfg.ControlListener != nil
+	if !hasStreamForwards {
+		for _, pf := range cfg.PortForwards {
+			if pf.GuestSocket != "" || pf.HostSocket != "" || pf.Protocol == "" || pf.Protocol == "tcp" || pf.Protocol == "unix" {
+				hasStreamForwards = true
+				break
+			}
+		}
+	}
+	if hasStreamForwards {
+		// AcceptListener / AcceptControlConn / AcceptCheckpointConn accepts
+		// connections on pre-bound TCP and Unix listeners and configures
+		// keepalive and TCP_NODELAY on accepted TCP sockets.
 		rules.Add(unix.SYS_ACCEPT4, seccomp.MatchAll{})
-		rules.Add(unix.SYS_GETEUID, seccomp.MatchAll{})
 		rules.Add(unix.SYS_GETSOCKNAME, seccomp.MatchAll{})
 		rules.Add(unix.SYS_GETPEERNAME, seccomp.MatchAll{})
-		rules.Add(unix.SYS_GETSOCKOPT, seccomp.PerArg{
-			seccomp.NonNegativeFD{},
-			seccomp.EqualTo(unix.SOL_SOCKET),
-			seccomp.EqualTo(unix.SO_PEERCRED),
-		})
 		rules.Add(unix.SYS_SETSOCKOPT, seccomp.Or{
 			seccomp.PerArg{
 				seccomp.NonNegativeFD{},
@@ -265,6 +268,15 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 				seccomp.EqualTo(unix.IPPROTO_TCP),
 				seccomp.EqualTo(unix.TCP_KEEPCNT),
 			},
+		})
+	}
+	if cfg.CheckpointListener != nil || cfg.ControlListener != nil {
+		// Control/checkpoint listeners verify Unix peer UID via SO_PEERCRED.
+		rules.Add(unix.SYS_GETEUID, seccomp.MatchAll{})
+		rules.Add(unix.SYS_GETSOCKOPT, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.EqualTo(unix.SOL_SOCKET),
+			seccomp.EqualTo(unix.SO_PEERCRED),
 		})
 		if cfg.AllowVolumeAttach || cfg.AllowBindAttach {
 			// SCM_RIGHTS attachment receives pre-opened file or directory

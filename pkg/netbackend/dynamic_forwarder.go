@@ -178,18 +178,36 @@ func (pf *PortForwarder) reconcileDynamicPorts() {
 	opts := pf.dynOpts
 	staticKeys := make(map[dynPortKey]struct{}, len(pf.tcpList)+len(pf.udpList)+len(pf.manualTCP)+len(pf.manualUDP))
 	for _, b := range pf.tcpList {
-		staticKeys[dynPortKey{proto: "tcp", port: b.rule.GuestPort}] = struct{}{}
+		if b.rule.GuestPort != 0 {
+			staticKeys[dynPortKey{proto: "tcp", port: b.rule.GuestPort}] = struct{}{}
+		}
+		if b.rule.HostPort != 0 {
+			staticKeys[dynPortKey{proto: "tcp", port: b.rule.HostPort}] = struct{}{}
+		}
 	}
 	for _, b := range pf.udpList {
-		staticKeys[dynPortKey{proto: "udp", port: b.rule.GuestPort}] = struct{}{}
+		if b.rule.GuestPort != 0 {
+			staticKeys[dynPortKey{proto: "udp", port: b.rule.GuestPort}] = struct{}{}
+		}
+		if b.rule.HostPort != 0 {
+			staticKeys[dynPortKey{proto: "udp", port: b.rule.HostPort}] = struct{}{}
+		}
 	}
 	for _, b := range pf.manualTCP {
-		staticKeys[dynPortKey{proto: "tcp", port: b.rule.GuestPort}] = struct{}{}
-		staticKeys[dynPortKey{proto: "tcp", port: b.rule.HostPort}] = struct{}{}
+		if b.rule.GuestPort != 0 {
+			staticKeys[dynPortKey{proto: "tcp", port: b.rule.GuestPort}] = struct{}{}
+		}
+		if b.rule.HostPort != 0 {
+			staticKeys[dynPortKey{proto: "tcp", port: b.rule.HostPort}] = struct{}{}
+		}
 	}
 	for _, b := range pf.manualUDP {
-		staticKeys[dynPortKey{proto: "udp", port: b.rule.GuestPort}] = struct{}{}
-		staticKeys[dynPortKey{proto: "udp", port: b.rule.HostPort}] = struct{}{}
+		if b.rule.GuestPort != 0 {
+			staticKeys[dynPortKey{proto: "udp", port: b.rule.GuestPort}] = struct{}{}
+		}
+		if b.rule.HostPort != 0 {
+			staticKeys[dynPortKey{proto: "udp", port: b.rule.HostPort}] = struct{}{}
+		}
 	}
 	pf.mu.Unlock()
 

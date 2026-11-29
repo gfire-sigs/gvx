@@ -519,15 +519,16 @@ type ResourceSnapshot struct {
 	Tuning        map[string]string `json:"tuning,omitempty"`
 }
 
-// PortRuleInfo describes one published host-to-guest port rule.
+// PortRuleInfo describes one published host-to-guest port or Unix socket rule.
 type PortRuleInfo struct {
-	Proto      string `json:"proto"`
-	HostIP     string `json:"host_ip,omitempty"`
-	HostPort   uint16 `json:"host_port,omitempty"`
-	HostSocket string `json:"host_socket,omitempty"`
-	GuestIP    string `json:"guest_ip"`
-	GuestPort  uint16 `json:"guest_port"`
-	Source     string `json:"source"` // "static", "auto", "dynamic"
+	Proto       string `json:"proto"`
+	HostIP      string `json:"host_ip,omitempty"`
+	HostPort    uint16 `json:"host_port,omitempty"`
+	HostSocket  string `json:"host_socket,omitempty"`
+	GuestIP     string `json:"guest_ip,omitempty"`
+	GuestPort   uint16 `json:"guest_port,omitempty"`
+	GuestSocket string `json:"guest_socket,omitempty"`
+	Source      string `json:"source"` // "static", "auto", "dynamic"
 }
 
 // PortListResponse lists all published port rules.

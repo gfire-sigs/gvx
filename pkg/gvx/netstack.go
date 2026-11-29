@@ -54,16 +54,22 @@ func (s *Sandbox) initNetstackWithMode(forRestore bool) error {
 			return err
 		}
 		s.netStack = st
-		return nil
+		return s.initPortForwarder()
 
 	case NetModeNAT:
 		return s.initNATStack()
 
 	case NetModeWireGuard:
-		return s.initWireGuardStack()
+		if err := s.initWireGuardStack(); err != nil {
+			return err
+		}
+		return s.initPortForwarder()
 
 	case NetModeLink:
-		return s.initPacketLinkStack(forRestore)
+		if err := s.initPacketLinkStack(forRestore); err != nil {
+			return err
+		}
+		return s.initPortForwarder()
 
 	default:
 		return fmt.Errorf("gvx: unsupported network mode %q", s.cfg.NetworkMode)

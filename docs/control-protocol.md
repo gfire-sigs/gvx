@@ -110,8 +110,8 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 | `fs.export` | Server data stream | Stream a guest path or root overlay upper layer (`upper_only: true`) as tar on channel `0`. |
 | `fs.import` | Client data stream | Extract a client tar stream from channel `0` into a guest directory. |
 | `resource.update` | Unary | Update memory, CPU bandwidth, PIDs, LAN isolation, NAT rates (`net_tx_bps`, `net_rx_bps`), or mutable tunables. |
-| `port.list` | Unary | List static, auto-published, and dynamic port rules. |
-| `port.add` / `port.remove` | Unary | Add or remove host-to-guest NAT port rules. |
+| `port.list` | Unary | List static, auto-published, and dynamic port and guest Unix socket rules (`guest_socket`). |
+| `port.add` / `port.remove` | Unary | Add or remove host-to-guest NAT port rules and guest Unix socket rules. |
 | `net.dial` | Bidirectional stream | Dial a guest TCP endpoint inside Netstack and relay bytes on channel `0`. |
 | `net.policy_get` / `net.policy_set` | Unary | Read (`net.policy.read`) or atomically replace (`net.policy.write`) the active JSON host NAT policy (bounded by 64 KiB and negotiated frame size). |
 | `net.unix_forward` / `net.unix_accept` | Event / bidirectional stream | Bind a guest Unix listener, emit `unix.accept` events, and claim each `conn_id` stream. |

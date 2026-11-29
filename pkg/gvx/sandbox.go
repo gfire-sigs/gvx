@@ -140,10 +140,14 @@ type Sandbox struct {
 	unixFwdMu            sync.Mutex
 	unixForwards         map[string]*activeUnixForward
 	pendingUnixConns     map[uint64]*pendingUnixConn
+	dialedUnixConns      map[*unixEndpointConn]struct{}
+	dialedUnixIO         sync.WaitGroup
 	unixClosed           bool
 	unixCloseCh          chan struct{}
 	unixRelayWG          sync.WaitGroup
 	nextUnixConnID       atomic.Uint64
+	initWorkDir          string
+	initHomeDir          string
 	shmImporter          *shm.Importer
 	boundExts            []boundExtEntry
 	extHelpers           []*HelperProcess
@@ -174,7 +178,14 @@ func (s *Sandbox) initControlState() {
 	s.rpcMounts = make(map[string]*rpcMountEntry)
 	s.unixForwards = make(map[string]*activeUnixForward)
 	s.pendingUnixConns = make(map[uint64]*pendingUnixConn)
+	s.dialedUnixConns = make(map[*unixEndpointConn]struct{})
 	s.unixCloseCh = make(chan struct{})
+	if cwd, err := os.Getwd(); err == nil {
+		s.initWorkDir = filepath.Clean(cwd)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		s.initHomeDir = filepath.Clean(home)
+	}
 	if dir := strings.TrimSpace(s.cfg.CheckpointDir); dir != "" {
 		s.cleanCkptDir = filepath.Clean(dir)
 		if abs, err := filepath.Abs(s.cleanCkptDir); err == nil {
@@ -467,7 +478,7 @@ func (s *Sandbox) lockdownOptions() hostlockdown.Options {
 	}
 	if s.portForwarder != nil {
 		for _, r := range s.portForwarder.BoundRules() {
-			if r.Proto == "tcp" {
+			if r.Proto == "tcp" || r.Proto == "unix" {
 				opts.PreboundListeners++
 			}
 		}
@@ -795,23 +806,27 @@ func (s *Sandbox) LayerHandles() []*fd.HostHandle {
 	return s.layerHandles
 }
 
-// PublishedPort is one host port that forwards to a guest port.
+// PublishedPort is one host port or Unix socket that forwards into the guest.
 type PublishedPort struct {
 	GuestPort uint16
-	Protocol  string // "tcp" or "udp"
+	Protocol  string // "tcp", "udp", or "unix"
 	HostAddr  string // the bind address, such as "127.0.0.1"
 	HostPort  uint16 // the port that the host socket really uses
 
 	// HostSocket is the path of the host Unix socket of the forward. When it
 	// is set, HostAddr and HostPort are unused.
 	HostSocket string
+
+	// GuestSocket is the absolute path of the target Unix stream socket inside
+	// the guest VFS. When it is set, GuestPort is unused and Protocol is "unix".
+	GuestSocket string
 }
 
 // PublishedPorts lists the bound port forwards, in rule order: the forwards of
 // Config.PortForwards first, then the image ports that Config.PublishAll added,
 // and then active dynamic ports from Config.AutoPublishPorts. A forward with
 // host port zero shows the free port that the host chose. It is empty before
-// New binds the sockets, and for a mode other than nat.
+// New binds the sockets, or when no port or Unix socket forward is configured.
 func (s *Sandbox) PublishedPorts() []PublishedPort {
 	if s.portForwarder == nil {
 		return nil
@@ -819,7 +834,14 @@ func (s *Sandbox) PublishedPorts() []PublishedPort {
 	rules := s.portForwarder.BoundRules()
 	out := make([]PublishedPort, 0, len(rules))
 	for _, r := range rules {
-		out = append(out, PublishedPort{GuestPort: r.GuestPort, Protocol: r.Proto, HostAddr: r.HostIP, HostPort: r.HostPort, HostSocket: r.HostSocket})
+		out = append(out, PublishedPort{
+			GuestPort:   r.GuestPort,
+			Protocol:    r.Proto,
+			HostAddr:    r.HostIP,
+			HostPort:    r.HostPort,
+			HostSocket:  r.HostSocket,
+			GuestSocket: r.GuestSocket,
+		})
 	}
 	return out
 }
@@ -829,11 +851,14 @@ func (s *Sandbox) PublishedPorts() []PublishedPort {
 // port that Config.PortForwards already forwards stays as the caller wrote it.
 func (s *Sandbox) effectivePortForwards() []PortForward {
 	out := append([]PortForward(nil), s.cfg.PortForwards...)
-	if !s.cfg.PublishAll || s.resolvedImg == nil {
+	if !s.cfg.PublishAll || s.resolvedImg == nil || s.cfg.NetworkMode != NetModeNAT {
 		return out
 	}
 	forwarded := make(map[string]bool, len(out))
 	for _, f := range out {
+		if f.GuestSocket != "" {
+			continue
+		}
 		forwarded[fmt.Sprintf("%d/%s", f.GuestPort, f.Protocol)] = true
 	}
 	for _, p := range s.resolvedImg.Config.ExposedPortList() {
@@ -897,7 +922,7 @@ func (s *Sandbox) Run(ctx context.Context) (int, error) {
 	s.runStarted = true
 	s.mu.Unlock()
 
-	if s.portForwarder != nil && s.netStack != nil {
+	if s.portForwarder != nil {
 		s.portForwarder.Start(s.netStack)
 	}
 	if s.hasRestoredKernel() {
@@ -996,17 +1021,23 @@ func (s *Sandbox) Close() error {
 	if s.natPolicy != nil {
 		s.natPolicy.Close()
 	}
-	if s.bandwidth != nil {
-		// Queued transfers can hold relay buffers until the shaper stops.
+	bw := s.bandwidth
+	pf := s.portForwarder
+	s.portForwarder = nil
+	if bw != nil || pf != nil {
+		// Release s.mu before closing bandwidth/portForwarder: queued transfers
+		// hold relay buffers until bw stops, and pf.Close waits for
+		// relayGuestUnixClient goroutines that acquire s.mu in dialGuestUnix.
 		s.mu.Unlock()
-		s.bandwidth.Close()
-		s.mu.Lock()
-	}
-	if s.portForwarder != nil {
-		if err := s.portForwarder.Close(); err != nil {
-			errs = append(errs, err)
+		if bw != nil {
+			bw.Close()
 		}
-		s.portForwarder = nil
+		if pf != nil {
+			if err := pf.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		s.mu.Lock()
 	}
 
 	if s.natForwarder != nil {

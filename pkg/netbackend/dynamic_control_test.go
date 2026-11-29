@@ -15,10 +15,12 @@
 package netbackend
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -450,4 +452,89 @@ func TestRuntimeTuningSettersLiveAndRaceFree(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestDynamicControlGuestUnixForward(t *testing.T) {
+	s := newForwardStack(t)
+	startTaggedTCPEchoServer(t, s, 18085, "tcp-target")
+	guestLn := startHalfCloseEchoListener(t, "unix-target:")
+
+	pf := NewPortForwarder(tuning.Values{})
+	t.Cleanup(func() { _ = pf.Close() })
+	pf.SetGuestUnixDialer(func(ctx context.Context, guestPath string) (net.Conn, error) {
+		if guestPath != "/var/run/docker.sock" {
+			return nil, errors.New("unexpected path: " + guestPath)
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", guestLn.Addr().String())
+	})
+	pf.Start(s)
+
+	bound, err := pf.AddDynamicRule(PortForwardRule{
+		Proto:       "unix",
+		HostIP:      "127.0.0.1",
+		HostPort:    0,
+		GuestSocket: "/var/run/docker.sock",
+	}, false, nil, nil)
+	if err != nil {
+		t.Fatalf("AddDynamicRule(guest unix): %v", err)
+	}
+	if bound.Proto != "unix" || bound.HostPort == 0 || bound.GuestSocket != "/var/run/docker.sock" {
+		t.Fatalf("bound = %+v, want unix bound port", bound)
+	}
+
+	// Conflicting TCP rule on the same host port must fail when replace=false.
+	_, err = pf.AddDynamicRule(PortForwardRule{
+		Proto:     "tcp",
+		HostIP:    "127.0.0.1",
+		HostPort:  bound.HostPort,
+		GuestPort: 18085,
+	}, false, nil, nil)
+	if !errors.Is(err, ErrPortRuleExists) {
+		t.Fatalf("conflicting TCP AddDynamicRule err = %v, want ErrPortRuleExists", err)
+	}
+
+	// Replace switches the live listener in place to TCP target 18085.
+	replaced, err := pf.AddDynamicRule(PortForwardRule{
+		Proto:     "tcp",
+		HostIP:    "127.0.0.1",
+		HostPort:  bound.HostPort,
+		GuestPort: 18085,
+	}, true, nil, nil)
+	if err != nil {
+		t.Fatalf("replace with TCP: %v", err)
+	}
+	if got := dialAndReadTagTCP(t, replaced.HostPort, "hi"); got != "tcp-target:hi" {
+		t.Fatalf("replaced TCP reply = %q, want tcp-target:hi", got)
+	}
+
+	// Replace back to guest Unix target and remove by GuestSocket.
+	if _, err := pf.AddDynamicRule(PortForwardRule{
+		Proto:       "unix",
+		HostIP:      "127.0.0.1",
+		HostPort:    bound.HostPort,
+		GuestSocket: "/var/run/docker.sock",
+	}, true, nil, nil); err != nil {
+		t.Fatalf("replace back to guest unix: %v", err)
+	}
+	removed, err := pf.RemoveRule(PortForwardRule{GuestSocket: "/var/run/docker.sock"}, false)
+	if err != nil || len(removed) != 1 || removed[0].Rule.GuestSocket != "/var/run/docker.sock" {
+		t.Fatalf("RemoveRule(GuestSocket) = (%+v, %v), want 1 removed unix rule", removed, err)
+	}
+
+	// HostSocket remove query with mismatched GuestPort must not remove an active rule.
+	sock := filepath.Join(shortTempDir(t), "dyn.sock")
+	if _, err := pf.AddDynamicRule(PortForwardRule{
+		Proto:      "tcp",
+		HostSocket: sock,
+		GuestPort:  18085,
+	}, false, nil, nil); err != nil {
+		t.Fatalf("AddDynamicRule(host unix -> tcp): %v", err)
+	}
+	if _, err := pf.RemoveRule(PortForwardRule{HostSocket: sock, GuestPort: 9999}, false); !errors.Is(err, ErrPortRuleNotFound) {
+		t.Fatalf("RemoveRule(HostSocket + wrong GuestPort) = %v, want ErrPortRuleNotFound", err)
+	}
+	if removed, err := pf.RemoveRule(PortForwardRule{HostSocket: sock, GuestPort: 18085}, false); err != nil || len(removed) != 1 {
+		t.Fatalf("RemoveRule(HostSocket + matching GuestPort) = (%+v, %v), want 1 removed", removed, err)
+	}
 }

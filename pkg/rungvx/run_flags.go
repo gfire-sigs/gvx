@@ -224,7 +224,7 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 	fs.BoolVar(&f.dynamicPorts, "dynamic-ports", false, "Allow runtime loopback port publishing via `rungvx port add` under host lockdown")
 	fs.Var(&f.dynamicPortAddrs, "dynamic-ports-addr", "Repeatable host IP literal allowed for runtime `rungvx port add` under host lockdown (e.g. 0.0.0.0 or a LAN IP)")
 	registerAlias([]string{"p", "publish"}, func(n string) {
-		fs.Var(&f.portSpecs, n, "Publish a container port: [ip:][hostPort:]guestPort[/proto]")
+		fs.Var(&f.portSpecs, n, "Publish a guest port or Unix socket: [ip:][hostPort:]guestPort[/proto], unix:HOST_SOCK:guestPort, or unix:HOST_SOCK:unix:GUEST_SOCK")
 	})
 	fs.Var(&f.unixForwardSpecs, "unix-forward", "Forward a guest Unix socket to a host Unix socket: GUEST_PATH=HOST_SOCKET[,uid=N,gid=N,mode=0600]")
 }

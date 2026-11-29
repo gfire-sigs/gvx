@@ -330,6 +330,29 @@ func TestLockdownOptionsByNetworkMode(t *testing.T) {
 			t.Fatalf("PreboundListeners = %d, want 2", got)
 		}
 	})
+	t.Run("guest unix forwards count as prebound listeners", func(t *testing.T) {
+		var cfg Config
+		pf := netbackend.NewPortForwarder(cfg.Tuning)
+		defer pf.Close()
+		sockDir, err := os.MkdirTemp("", "gvx-ld")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		if err := pf.PreBind([]netbackend.PortForwardRule{
+			{Proto: "unix", HostSocket: filepath.Join(sockDir, "d.sock"), GuestSocket: "/var/run/docker.sock"},
+			{Proto: "unix", HostIP: "127.0.0.1", HostPort: 0, GuestSocket: "/var/run/docker.sock"},
+		}); err != nil {
+			t.Fatalf("PreBind: %v", err)
+		}
+		sb := &Sandbox{
+			cfg:           Config{NetworkMode: NetModeNone},
+			portForwarder: pf,
+		}
+		if got := sb.lockdownOptions().PreboundListeners; got != 2 {
+			t.Fatalf("PreboundListeners = %d, want 2", got)
+		}
+	})
 }
 
 func TestWireGuardPeerPort(t *testing.T) {
