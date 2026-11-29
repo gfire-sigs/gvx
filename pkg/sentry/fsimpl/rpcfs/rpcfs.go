@@ -660,12 +660,13 @@ type dentry struct {
 	// Protected by fs.mu.
 	children map[string]*dentry
 
-	mode    atomicbitops.Uint32
-	uid     atomicbitops.Uint32
-	gid     atomicbitops.Uint32
-	ino     atomicbitops.Uint64
-	watches vfs.Watches
-	locks   vfs.FileLocks
+	mode     atomicbitops.Uint32
+	uid      atomicbitops.Uint32
+	gid      atomicbitops.Uint32
+	ino      atomicbitops.Uint64
+	watches  vfs.Watches
+	locks    vfs.FileLocks
+	landlock vfs.LandlockFileSlot
 }
 
 func synthIno(rel string) uint64 {
@@ -1787,6 +1788,22 @@ func (fs *filesystem) IsDescendant(vfsroot, vd vfs.VirtualDentry) bool {
 		}
 	}
 	return false
+}
+
+// WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.
+func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool) {
+	fs.ancestryMu.RLock()
+	defer fs.ancestryMu.RUnlock()
+	for cur := d.Impl().(*dentry); cur != nil; cur = cur.parent {
+		if !visit(&cur.vfsd) {
+			return
+		}
+	}
+}
+
+// LandlockSlot implements vfs.DentryImpl.LandlockSlot.
+func (d *dentry) LandlockSlot() vfs.LandlockSlot {
+	return &d.landlock
 }
 
 // +stateify savable

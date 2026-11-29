@@ -231,14 +231,15 @@ type Loader struct {
 	startupTimer *timing.Timer
 
 	// PreSeccompCallback is called right before installing seccomp filters.
-	PreSeccompCallback func()
+	// procSelfFD is the open /proc/self/fd descriptor, or -1 if none is open.
+	PreSeccompCallback func(procSelfFD int)
 
 	// PostStartCallback, if set, is called once Run has successfully started
 	// the sandbox, right before the result is reported to the controller (and
 	// thus before `runsc start` returns).
 	PostStartCallback func()
 
-	// procSelfFD is Args.ProcSelfFD.
+	// procSelfFD is initialized from Args.ProcSelfFD, or -1 once closed.
 	procSelfFD int
 
 	// restoreDone is used to wait for restore to complete. Note that this may be
@@ -340,6 +341,12 @@ type Loader struct {
 	//
 	// +checklocks:mu
 	failedToStart map[string]struct{}
+
+	// hostFS is the access to the host filesystem that the seccomp filters
+	// allow.
+	//
+	// +checklocks:mu
+	hostFS filter.HostFSAccess
 
 	// portForwardProxies is a list of active port forwarding connections.
 	//
@@ -514,7 +521,8 @@ type Args struct {
 	// ExecFD is the host file descriptor used for program execution.
 	ExecFD int
 	// ProcSelfFD is a directory FD to procfs' self/fd. Required with directfs,
-	// -1 otherwise. It must stay open for the lifetime of the sandbox.
+	// -1 otherwise. It must stay open for the lifetime of the sandbox unless
+	// the Loader closes it when no directfs access is needed.
 	ProcSelfFD int
 	// GoferFilestoreFDs are FDs to the regular files that will back the tmpfs or
 	// overlayfs mount for certain gofer mounts.
@@ -835,7 +843,7 @@ func New(args Args) (*Loader, error) {
 		if l.pinRing.Exists() {
 			l.pinRing.Add(args.CPUDMALatencyFD)
 		} else {
-			log.Infof("No pin ring to hold /dev/cpu_dma_latency; not capping host CPU idle states")
+			log.Infof("PERF: No pin ring to hold /dev/cpu_dma_latency; not capping host CPU idle states")
 		}
 		unix.Close(args.CPUDMALatencyFD)
 	}
@@ -854,6 +862,7 @@ func New(args Args) (*Loader, error) {
 		NvidiaDriverVersion: args.NvidiaDriverVersion,
 		AllowSUID:           args.Conf.AllowSUID,
 		IOUringEnabled:      args.Conf.IOUring,
+		LandlockEnabled:     args.Conf.Landlock == config.LandlockEnabled,
 	}
 
 	// Create memory file.
@@ -1027,7 +1036,7 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("failed to create hostfs filesystem: %w", err)
 	}
 	defer hostFilesystem.DecRef(l.k.SupervisorContext())
-	l.k.SetHostMount(l.k.VFS().NewDisconnectedMount(hostFilesystem, nil, &vfs.MountOptions{}))
+	l.k.SetHostMount(l.k.VFS().NewDisconnectedMount(hostFilesystem, nil, &vfs.MountOptions{Internal: true}))
 	args.StartupTimer.Reached("host FS mount created")
 
 	if args.PodInitConfigFD >= 0 {
@@ -1296,13 +1305,13 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 	if appHugePages {
 		switch hostTHP.ShmemEnabled {
 		case "":
-			log.Infof("Disabling application huge pages: host shmem_enabled is unknown")
+			log.Infof("PERF: Disabling application huge pages: host shmem_enabled is unknown")
 		case "never", "deny":
-			log.Infof("Disabling application huge pages: host shmem_enabled is %q", hostTHP.ShmemEnabled)
+			log.Infof("PERF: Disabling application huge pages: host shmem_enabled is %q", hostTHP.ShmemEnabled)
 		case "advise":
 			switch hostTHP.Defrag {
 			case "":
-				log.Infof("Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown", hostTHP.ShmemEnabled)
+				log.Infof("PERF: Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown", hostTHP.ShmemEnabled)
 			case "always", "defer", "never":
 				// Allocations on MADV_HUGEPAGE pages will invoke direct
 				// compaction ("always"), wake kcompactd ("defer"), or do
@@ -1317,9 +1326,9 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 				// compaction whereas allocations on host private anonymous
 				// memory mappings will not, so using MADV_HUGEPAGE may degrade
 				// performance.
-				log.Infof("Disabling application huge pages: host shmem_enabled is %q, host defrag is %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
+				log.Infof("PERF: Disabling application huge pages: host shmem_enabled is %q, host defrag is %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
 			default:
-				log.Warningf("Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown value %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
+				log.Warningf("PERF: Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown value %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
 			}
 		case "always", "within_size":
 			log.Infof("Enabling application huge pages: host shmem_enabled is %q", hostTHP.ShmemEnabled)
@@ -1332,7 +1341,7 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 			// The kernel will ignore MADV_NOHUGEPAGE, so don't bother.
 			mfopts.ExpectHugepages = true
 		default:
-			log.Warningf("Disabling application huge pages: host shmem_enabled is unknown value %q", hostTHP.ShmemEnabled)
+			log.Warningf("PERF: Disabling application huge pages: host shmem_enabled is unknown value %q", hostTHP.ShmemEnabled)
 		}
 	}
 
@@ -1344,11 +1353,183 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 	return mf, nil
 }
 
-// installSeccompFilters installs sandbox seccomp filters with the host.
-func (l *Loader) installSeccompFilters() error {
+func (l *Loader) rootHostFSAccess() filter.HostFSAccess {
+	if !l.root.conf.DirectFS {
+		return filter.HostFSNone
+	}
+	// The seccomp filters cannot change after the sandbox starts, and the
+	// mounts of the containers that start later are not known yet.
+	if l.noRootContainer.enabled || specutils.SpecContainerType(l.root.spec) != specutils.ContainerTypeUnspecified {
+		return filter.HostFSReadWrite
+	}
+	need, err := containerHostFSAccess(l.root.conf, l.root.spec, l.root.goferMountConfs, l.mountHints, l.root.devGoferFD != nil)
+	if err != nil {
+		return filter.HostFSReadWrite
+	}
+	if need > filter.HostFSNone && need < filter.HostFSReadWrite {
+		// Precompiled seccomp programs only exist for HostFSNone and
+		// HostFSReadWrite when a device proxy is enabled.
+		hasDeviceProxy := specutils.NVProxyEnabled(l.root.spec, l.root.conf) ||
+			specutils.TPUProxyEnabled(l.root.spec, l.root.conf) ||
+			specutils.RDMAEnabled(l.root.spec, l.root.conf)
+		if hasDeviceProxy {
+			return filter.HostFSReadWrite
+		}
+	}
+	return need
+}
+
+func (l *Loader) restoreHostFSAccess() filter.HostFSAccess {
+	if !l.root.conf.DirectFS {
+		return filter.HostFSNone
+	}
+	// The restored mounts are those of the checkpointed sandbox, which can
+	// need more access than the mounts of the restore configuration.
+	return filter.HostFSReadWrite
+}
+
+// +checklocksexclude:l.mu
+func (l *Loader) checkDirectFSMount() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.root.conf.DisableSeccomp && l.hostFS < filter.HostFSReadWrite {
+		return fmt.Errorf("cannot mount a directfs filesystem: the seccomp filters of the sandbox only allow %v access to the host filesystem", l.hostFS)
+	}
+	return nil
+}
+
+// containerHostFSAccess returns the access to the host filesystem that the
+// Sentry needs for the gofer mounts and the device gofer of a container.
+func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, mountHints *sentryapi.PodMountHints, hasDevGofer bool) (filter.HostFSAccess, error) {
+	if !conf.DirectFS {
+		return filter.HostFSNone, nil
+	}
+	if len(mountConfs) == 0 {
+		return filter.HostFSNone, fmt.Errorf("missing root gofer mount config")
+	}
+	if hasDevGofer {
+		return filter.HostFSReadWrite, nil
+	}
+	need := filter.HostFSNone
+	if mountConfs[0].ShouldUseLisafs() {
+		var suppressDirectFS bool
+		if spec != nil {
+			rootfsHint, err := sentryapi.NewRootfsHint(spec)
+			if err != nil {
+				return filter.HostFSNone, fmt.Errorf("parsing rootfs hint: %w", err)
+			}
+			suppressDirectFS = rootfsHint != nil && rootfsHint.SuppressDirectFS
+		}
+		if !suppressDirectFS {
+			if mountConfs[0].ShouldUseOverlayfs() {
+				need = max(need, filter.HostFSReadOnly)
+			} else {
+				return filter.HostFSReadWrite, nil
+			}
+		}
+	}
+	mountIdx := 1 // First mount config is the root.
+	if spec != nil {
+		for _, m := range spec.Mounts {
+			isErofs := specutils.IsErofsMount(m)
+			if !isErofs {
+				specutils.MaybeConvertToBindMount(&m)
+			}
+			if !specutils.HasMountConfig(m) {
+				continue
+			}
+			if mountIdx >= len(mountConfs) {
+				return filter.HostFSNone, fmt.Errorf("missing gofer mount config for mount %q (dest: %q)", m.Source, m.Destination)
+			}
+			mc := mountConfs[mountIdx]
+			mountIdx++
+			if !mc.ShouldUseTmpfs() && mc.ShouldUseErofs() != isErofs {
+				return filter.HostFSNone, fmt.Errorf("mount %q (dest: %q, type: %q) does not match gofer mount config %v", m.Source, m.Destination, m.Type, mc)
+			}
+			if !mc.ShouldUseLisafs() {
+				continue
+			}
+			var hint *sentryapi.MountHint
+			if mountHints != nil {
+				hint = mountHints.FindMount(m.Source)
+			}
+			if hint != nil && hint.SuppressDirectFS {
+				continue
+			}
+			if mc.ShouldUseOverlayfs() && (hint == nil || !hint.ShouldShareMount()) {
+				need = max(need, filter.HostFSReadOnly)
+			} else if mc.NonDir {
+				need = max(need, filter.HostFSReadWriteExistingFiles)
+			} else {
+				return filter.HostFSReadWrite, nil
+			}
+		}
+	}
+	for ; mountIdx < len(mountConfs); mountIdx++ {
+		if mountConfs[mountIdx].ShouldUseLisafs() {
+			if mountConfs[mountIdx].ShouldUseOverlayfs() {
+				need = max(need, filter.HostFSReadOnly)
+			} else if mountConfs[mountIdx].NonDir {
+				need = max(need, filter.HostFSReadWriteExistingFiles)
+			} else {
+				return filter.HostFSReadWrite, nil
+			}
+		}
+	}
+	return need, nil
+}
+
+// +checklocks:l.mu
+func (l *Loader) checkSubcontainerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, hasDevGofer bool, cid string) error {
+	if l.root.conf.DisableSeccomp {
+		return nil
+	}
+	need, err := containerHostFSAccess(conf, spec, mountConfs, l.mountHints, hasDevGofer)
+	if err != nil {
+		return err
+	}
+	if need <= l.hostFS {
+		return nil
+	}
+	if !l.root.conf.DirectFS {
+		return fmt.Errorf("container %q needs %v access to the host filesystem, but directfs is disabled for the sandbox", cid, need)
+	}
+	if !l.noRootContainer.enabled && specutils.SpecContainerType(l.root.spec) == specutils.ContainerTypeUnspecified {
+		return fmt.Errorf("container %q needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v (annotate the root container as a sandbox or use --no-root-container for multi-container sandboxes)", cid, need, l.hostFS)
+	}
+	return fmt.Errorf("container %q needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", cid, need, l.hostFS)
+}
+
+func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
+	if hostFS < filter.HostFSNone || hostFS > filter.HostFSReadWrite {
+		return fmt.Errorf("invalid host filesystem access level: %v", hostFS)
+	}
+	if l.procSelfFD == 0 {
+		return fmt.Errorf("invalid procSelfFD: 0")
+	}
+	if !l.root.conf.DisableSeccomp {
+		if hostFS == filter.HostFSNone {
+			if l.procSelfFD > 0 {
+				gofer.SetProcSelfFD(-1)
+				if err := unix.Close(l.procSelfFD); err != nil {
+					return fmt.Errorf("closing procSelfFD: %w", err)
+				}
+				l.procSelfFD = -1
+			}
+		} else if l.procSelfFD < 0 {
+			return fmt.Errorf("host filesystem access level %v requires procSelfFD", hostFS)
+		}
+	}
 	if l.PreSeccompCallback != nil {
-		l.PreSeccompCallback()
+		l.PreSeccompCallback(l.procSelfFD)
 		l.startupTimer.Reached("pre-seccomp callback done")
+	}
+	return nil
+}
+
+func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
+	if err := l.prepareSeccompFilters(hostFS); err != nil {
+		return err
 	}
 	if l.root.conf.DisableSeccomp {
 		log.Warningf("*** SECCOMP WARNING: syscall filter is DISABLED. Running in less secure mode.")
@@ -1367,10 +1548,6 @@ func (l *Loader) installSeccompFilters() error {
 			if nvproxyCaps, err = specutils.NVProxyDriverCapsAllowed(l.root.conf); err != nil {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
-		}
-		hostFS := filter.HostFSNone
-		if l.root.conf.DirectFS {
-			hostFS = filter.HostFSReadWrite
 		}
 		opts := filter.Options{
 			Platform:              l.k.Platform.SeccompInfo(),
@@ -1470,14 +1647,16 @@ func (l *Loader) run() error {
 		}
 
 		if err := l.pinRing.Finalize(); err != nil {
-			log.Warningf("Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
+			log.Warningf("PERF: Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
 		}
 
 		// Finally done with all configuration. Setup filters before user code
 		// is loaded.
-		if err := l.installSeccompFilters(); err != nil {
+		hostFS := l.rootHostFSAccess()
+		if err := l.installSeccompFilters(hostFS); err != nil {
 			return err
 		}
+		l.hostFS = hostFS
 		l.startupTimer.Reached("seccomp filters installed")
 
 		if !l.noRootContainer.enabled {
@@ -1627,6 +1806,10 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	ep := l.processes[execID{cid: cid}]
 	if ep == nil {
 		return fmt.Errorf("trying to start a deleted container %q", cid)
+	}
+
+	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
+		return err
 	}
 
 	// Create credentials. We reuse the root user namespace because the

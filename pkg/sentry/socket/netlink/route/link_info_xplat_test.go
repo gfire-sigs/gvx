@@ -105,13 +105,38 @@ func TestOperStateOfAKindWithoutCarrierIsUnknownWhileUp(t *testing.T) {
 		b, _ := v.Uint8()
 		return b
 	}
+	operWithStack := func(kind string, flags uint32) uint8 {
+		m := nlmsg.NewMessage(linux.NetlinkMessageHeader{})
+		writeLinkInfoWithStack(m, 3, inet.Interface{Name: "x0", Kind: kind, Flags: flags}, nil)
+		var ifi linux.InterfaceInfoMessage
+		view, ok := m.GetData(&ifi)
+		if !ok {
+			t.Fatal("writeLinkInfoWithStack message has no ifinfomsg")
+		}
+		attrs, ok := view.Parse()
+		if !ok {
+			t.Fatal("writeLinkInfoWithStack attributes do not parse")
+		}
+		v := attrs[linux.IFLA_OPERSTATE]
+		b, _ := v.Uint8()
+		return b
+	}
 	if got := oper(kind, linux.IFF_UP); got != linux.IF_OPER_UNKNOWN {
 		t.Errorf("operstate of the up link of the kind = %d, want IF_OPER_UNKNOWN", got)
 	}
 	if got := oper(kind, 0); got != linux.IF_OPER_DOWN {
 		t.Errorf("operstate of the down link of the kind = %d, want IF_OPER_DOWN", got)
 	}
-	if got := oper("veth", linux.IFF_UP); got != linux.IF_OPER_UP {
-		t.Errorf("operstate of an up veth = %d, want IF_OPER_UP", got)
+	if got := oper("veth", linux.IFF_UP); got != linux.IF_OPER_DOWN {
+		t.Errorf("operstate of an administratively up but non-running veth = %d, want IF_OPER_DOWN", got)
+	}
+	if got := oper("veth", linux.IFF_UP|linux.IFF_RUNNING); got != linux.IF_OPER_UP {
+		t.Errorf("operstate of a running veth = %d, want IF_OPER_UP", got)
+	}
+	if got := operWithStack("veth", linux.IFF_UP); got != linux.IF_OPER_DOWN {
+		t.Errorf("writeLinkInfoWithStack operstate of a non-running veth = %d, want IF_OPER_DOWN", got)
+	}
+	if got := operWithStack("veth", linux.IFF_UP|linux.IFF_RUNNING); got != linux.IF_OPER_UP {
+		t.Errorf("writeLinkInfoWithStack operstate of a running veth = %d, want IF_OPER_UP", got)
 	}
 }

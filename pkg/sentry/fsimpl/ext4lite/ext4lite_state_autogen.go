@@ -22,6 +22,7 @@ func (i *inode) StateFields() []string {
 		"tmpLinkable",
 		"locks",
 		"watches",
+		"landlock",
 		"writeCount",
 		"data",
 		"pipe",
@@ -41,10 +42,11 @@ func (i *inode) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(4, &i.tmpLinkable)
 	stateSinkObject.Save(5, &i.locks)
 	stateSinkObject.Save(6, &i.watches)
-	stateSinkObject.Save(7, &i.writeCount)
-	stateSinkObject.Save(8, &i.data)
-	stateSinkObject.Save(9, &i.pipe)
-	stateSinkObject.Save(10, &i.ep)
+	stateSinkObject.Save(7, &i.landlock)
+	stateSinkObject.Save(8, &i.writeCount)
+	stateSinkObject.Save(9, &i.data)
+	stateSinkObject.Save(10, &i.pipe)
+	stateSinkObject.Save(11, &i.ep)
 }
 
 func (i *inode) afterLoad(context.Context) {}
@@ -58,10 +60,11 @@ func (i *inode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadBool(4, &i.tmpLinkable)
 	stateSourceObject.Load(5, &i.locks)
 	stateSourceObject.Load(6, &i.watches)
-	stateSourceObject.Load(7, &i.writeCount)
-	stateSourceObject.Load(8, &i.data)
-	stateSourceObject.Load(9, &i.pipe)
-	stateSourceObject.Load(10, &i.ep)
+	stateSourceObject.Load(7, &i.landlock)
+	stateSourceObject.Load(8, &i.writeCount)
+	stateSourceObject.Load(9, &i.data)
+	stateSourceObject.Load(10, &i.pipe)
+	stateSourceObject.Load(11, &i.ep)
 }
 
 func (d *dentry) StateTypeName() string {

@@ -57,7 +57,7 @@ func writeLinkInfoWithStack(m *nlmsg.Message, idx int32, i inet.Interface, stack
 	m.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(i.MTU))
 
 	operState := uint8(linux.IF_OPER_DOWN)
-	if i.Flags&linux.IFF_UP != 0 {
+	if i.Flags&linux.IFF_RUNNING != 0 {
 		operState = linux.IF_OPER_UP
 	}
 	m.PutAttr(linux.IFLA_OPERSTATE, primitive.AllocateUint8(linkOperState(i, operState)))

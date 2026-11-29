@@ -84,6 +84,8 @@ func TestVFSOptionStructParity(t *testing.T) {
 				"ReadOnly:bool",
 				"GetFilesystemOptions:vfs.GetFilesystemOptions",
 				"Locked:bool",
+				"Internal:bool",
+				"LandlockUnnameable:bool",
 			},
 		},
 		{

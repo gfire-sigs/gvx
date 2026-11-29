@@ -216,6 +216,15 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 			seccomp.NonNegativeFD{},
 			seccomp.EqualTo(unix.FALLOC_FL_KEEP_SIZE),
 		})
+		// hostfs updates timestamps relative to pinned directory descriptors
+		// with AT_SYMLINK_NOFOLLOW; runsc's filter allows named utimensat only
+		// on procSelfFD.
+		rules.Add(unix.SYS_UTIMENSAT, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW),
+		})
 	}
 	if volumes && !hostDirs {
 		// An ext4lite volume holds an exclusive lock on its image file. The
