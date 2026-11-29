@@ -133,3 +133,28 @@ func TestPortForwarderUnixSocketRefusesARegularFile(t *testing.T) {
 		t.Errorf("the regular file changed: %q, %v", data, err)
 	}
 }
+
+func TestPortForwarderUnixSocketDoesNotUnlinkOnClose(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "lockdown.sock")
+	pf := NewPortForwarder(tuning.Values{})
+	if err := pf.PreBind([]PortForwardRule{{Proto: "tcp", GuestPort: 2375, HostSocket: sock}}); err != nil {
+		t.Fatalf("PreBind: %v", err)
+	}
+	if err := pf.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	info, err := os.Lstat(sock)
+	if err != nil {
+		t.Fatalf("socket file disappeared on Close (SetUnlinkOnClose(false) missing): %v", err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("path %s mode = %v, want socket", sock, info.Mode())
+	}
+
+	// A subsequent PreBind must replace the leftover socket cleanly.
+	pf2 := NewPortForwarder(tuning.Values{})
+	t.Cleanup(func() { _ = pf2.Close() })
+	if err := pf2.PreBind([]PortForwardRule{{Proto: "tcp", GuestPort: 2375, HostSocket: sock}}); err != nil {
+		t.Fatalf("second PreBind over leftover socket: %v", err)
+	}
+}

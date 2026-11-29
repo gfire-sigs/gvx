@@ -239,8 +239,14 @@ func listenUnixSocket(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("netbackend: bind unix %s: %w", path, err)
 	}
+	// Disable unlink-on-close before host lockdown installs seccomp, because
+	// Close() runs after lockdown and unlinkat kills the process with SIGSYS.
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
+		_ = os.Remove(path)
 		return nil, fmt.Errorf("netbackend: restrict the socket %s to its owner: %w", path, err)
 	}
 	return ln, nil
