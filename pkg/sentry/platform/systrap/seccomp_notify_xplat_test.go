@@ -71,7 +71,7 @@ func TestSeccompNotifyEBUSYFallsBackToFutexLoop(t *testing.T) {
 		t.Skip("running inside seccomp-notify EBUSY child subprocess")
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompNotifyEBUSYChild$", "-test.v")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSeccompNotifyEBUSYChild$", "-test.v")
 	cmd.Env = append(os.Environ(), seccompNotifyBusyChildEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	if bytes.Contains(out, []byte("--- SKIP: TestSeccompNotifyEBUSYChild")) {
@@ -139,6 +139,9 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		t.Fatalf("second seccomp(NEW_LISTENER) = %v, want EBUSY", secondErrno)
 	}
 
+	// New calls initSeccompNotify(), which still observes EFAULT on a NULL
+	// prog because Linux validates copy_from_user before checking for an
+	// existing listener, leaving seccompNotifyIsSupported true.
 	cpuid.Initialize()
 	p, err := New(platform.Options{})
 	if err != nil {
@@ -148,14 +151,24 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		t.Skip("host kernel does not advertise seccomp-unotify support")
 	}
 
-	// Run two address spaces: the first hits real kernel EBUSY and latches
-	// seccompNotifyBusy; the second exercises the latched fast path.
+	// Disable idle stub pooling so round 0 destroys its stub through
+	// destroyIdle, freeSyscallThread, and closeSeccompNotifyFD, and round 1
+	// spawns a distinct stub through the latched seccompNotifyBusy fast path.
+	useIdleLimit(t, 0)
+
+	var prevTGID int32
 	for i := range 2 {
 		asIface, err := p.NewAddressSpace(platform.AddressSpaceOptions{DisableSyscallPatching: true})
 		if err != nil {
 			t.Fatalf("round %d NewAddressSpace: %v", i, err)
 		}
 		sp := asIface.(*subprocess)
+		tgid := sp.syscallThread.thread.tgid
+		if i > 0 && tgid == prevTGID {
+			sp.Release()
+			t.Fatalf("round %d reused stub TGID %d; expected a fresh stub to exercise latched seccompNotifyBusy", i, tgid)
+		}
+		prevTGID = tgid
 		if !seccompNotifyBusy.Load() {
 			sp.Release()
 			t.Fatalf("round %d seccompNotifyBusy = false, want true after EBUSY", i)
