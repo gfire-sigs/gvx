@@ -22,6 +22,7 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	gvcontext "z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
@@ -53,6 +54,7 @@ func newSavableOverlayContext(t *testing.T, mf *pgalloc.MemoryFile, creds *auth.
 		auth.CtxCredentials:                creds,
 		uniqueid.CtxGlobalUniqueID:         uint64(1),
 		uniqueid.CtxGlobalUniqueIDProvider: uidProvider,
+		uniqueid.CtxInotifyCookie:          uint32(1),
 	}
 	gvCtx := gvcontext.WithValues(gvcontext.Background(), values)
 	goCtx := goContext.Background()
@@ -404,5 +406,172 @@ func TestOverlayPrepareSavePreservesZeroRefWatchedDentry(t *testing.T) {
 
 	if got := restoredInotify.Readiness(readableMask); got == 0 {
 		t.Fatalf("restoredInotify Readiness after O_TRUNC = 0, want readable IN_MODIFY event for wd=%d", wd)
+	}
+}
+
+func TestOverlaySaveLoadPreservesNoxattrState(t *testing.T) {
+	tests := []struct {
+		name                string
+		data                string
+		upperRootUID        uint32
+		upperRootMode       uint16
+		wantPureRenameEXDEV bool
+	}{
+		{
+			name:                "UserXattrStickyRootInconclusive",
+			data:                "userxattr",
+			upperRootUID:        0,
+			upperRootMode:       0o1777,
+			wantPureRenameEXDEV: false,
+		},
+		{
+			name:                "NoUserXattrNonInconclusive",
+			data:                "",
+			upperRootUID:        1000,
+			upperRootMode:       0o755,
+			wantPureRenameEXDEV: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mf := newSavableMemoryFile(t)
+			rootNS := auth.NewRootUserNamespace()
+			rootCreds := auth.NewRootCredentials(rootNS)
+			unprivCreds := auth.NewUserCredentials(1000, 1000, nil, nil, rootNS)
+			ctx, goCtx := newSavableOverlayContext(t, mf, rootCreds)
+
+			var vfsObj vfs.VirtualFilesystem
+			if err := vfsObj.Init(ctx); err != nil {
+				t.Fatalf("VirtualFilesystem.Init: %v", err)
+			}
+			t.Cleanup(func() { vfsObj.Release(ctx) })
+			vfsObj.MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+			vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+			lowerRoot := mountDisconnectedRoot(t, ctx, &vfsObj, rootCreds, tmpfs.Name, &vfs.MountOptions{})
+			defer lowerRoot.DecRef(ctx)
+			upperRoot := mountDisconnectedRoot(t, ctx, &vfsObj, rootCreds, tmpfs.Name, &vfs.MountOptions{})
+			defer upperRoot.DecRef(ctx)
+
+			if err := vfsObj.SetStatAt(ctx, rootCreds, &vfs.PathOperation{Root: lowerRoot, Start: lowerRoot}, &vfs.SetStatOptions{
+				Stat: linux.Statx{
+					Mask: linux.STATX_UID | linux.STATX_GID | linux.STATX_MODE,
+					UID:  1000,
+					GID:  1000,
+					Mode: 0o755,
+				},
+			}); err != nil {
+				t.Fatalf("SetStatAt(lower root): %v", err)
+			}
+			for _, dir := range []string{"lower_dir", "merged_parent"} {
+				if err := vfsObj.MkdirAt(ctx, rootCreds, &vfs.PathOperation{
+					Root:  lowerRoot,
+					Start: lowerRoot,
+					Path:  fspath.Parse(dir),
+				}, &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+					t.Fatalf("MkdirAt(%s): %v", dir, err)
+				}
+				if err := vfsObj.SetStatAt(ctx, rootCreds, &vfs.PathOperation{
+					Root:  lowerRoot,
+					Start: lowerRoot,
+					Path:  fspath.Parse(dir),
+				}, &vfs.SetStatOptions{
+					Stat: linux.Statx{
+						Mask: linux.STATX_UID | linux.STATX_GID | linux.STATX_MODE,
+						UID:  1000,
+						GID:  1000,
+						Mode: 0o755,
+					},
+				}); err != nil {
+					t.Fatalf("SetStatAt(%s): %v", dir, err)
+				}
+			}
+
+			if err := vfsObj.SetStatAt(ctx, rootCreds, &vfs.PathOperation{Root: upperRoot, Start: upperRoot}, &vfs.SetStatOptions{
+				Stat: linux.Statx{
+					Mask: linux.STATX_UID | linux.STATX_GID | linux.STATX_MODE,
+					UID:  tc.upperRootUID,
+					GID:  tc.upperRootUID,
+					Mode: tc.upperRootMode,
+				},
+			}); err != nil {
+				t.Fatalf("SetStatAt(upper root): %v", err)
+			}
+
+			lowerRef := lowerRoot
+			lowerRef.IncRef()
+			upperRef := upperRoot
+			upperRef.IncRef()
+			ovlMnt, err := vfsObj.MountDisconnected(ctx, unprivCreds, "", Name, &vfs.MountOptions{
+				GetFilesystemOptions: vfs.GetFilesystemOptions{
+					Data: tc.data,
+					InternalData: FilesystemOptions{
+						UpperRoot:  upperRef,
+						LowerRoots: []vfs.VirtualDentry{lowerRef},
+					},
+				},
+			})
+			if err != nil {
+				lowerRef.DecRef(ctx)
+				upperRef.DecRef(ctx)
+				t.Fatalf("MountDisconnected(overlay, %q): %v", tc.data, err)
+			}
+			defer ovlMnt.DecRef(ctx)
+
+			if err := vfsObj.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
+				t.Fatalf("PrepareSave: %v", err)
+			}
+			var buf bytes.Buffer
+			if _, err := state.Save(goCtx, &buf, &ovlMnt); err != nil {
+				t.Fatalf("state.Save(ovlMnt): %v", err)
+			}
+			vfsObj.BeforeResume(ctx)
+
+			var restoredMnt *vfs.Mount
+			if _, err := state.Load(goCtx, bytes.NewReader(buf.Bytes()), &restoredMnt); err != nil {
+				t.Fatalf("state.Load(ovlMnt): %v", err)
+			}
+			restoredVFS := restoredMnt.Filesystem().VirtualFilesystem()
+			if err := restoredVFS.CompleteRestore(ctx, &vfs.CompleteRestoreOptions{}); err != nil {
+				t.Fatalf("CompleteRestore: %v", err)
+			}
+			restoredFS := restoredMnt.Filesystem()
+			restoredFS.IncRef()
+			restoredRootD := restoredMnt.Root()
+			restoredRootD.IncRef()
+			restoredMntns := restoredVFS.NewMountNamespaceFrom(ctx, unprivCreds, restoredFS, restoredRootD, &vfs.MountOptions{}, nil, false)
+			restoredCtx := vfs.WithMountNamespace(ctx, restoredMntns)
+			restoredRoot := restoredMntns.Root(restoredCtx)
+			defer func() {
+				restoredRoot.DecRef(restoredCtx)
+				restoredMntns.DecRef(restoredCtx)
+				restoredMnt.DecRef(ctx)
+				restoredVFS.Release(ctx)
+			}()
+
+			pop := func(p string) *vfs.PathOperation {
+				return &vfs.PathOperation{Root: restoredRoot, Start: restoredRoot, Path: fspath.Parse(p)}
+			}
+
+			// Merged directory rename fails with EXDEV when noxattr persisted.
+			if err := restoredVFS.RenameAt(restoredCtx, unprivCreds, pop("lower_dir"), pop("lower_dir_moved"), &vfs.RenameOptions{}); !linuxerr.Equals(linuxerr.EXDEV, err) {
+				t.Fatalf("post-restore RenameAt(lower_dir) = %v, want EXDEV", err)
+			}
+
+			// Pure-upper directory rename into a merged parent probes checkSetOpaque
+			// only when noxattrInconclusive persisted.
+			if err := restoredVFS.MkdirAt(restoredCtx, unprivCreds, pop("pure_upper"), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+				t.Fatalf("post-restore MkdirAt(pure_upper): %v", err)
+			}
+			gotPureErr := restoredVFS.RenameAt(restoredCtx, unprivCreds, pop("pure_upper"), pop("merged_parent/pure_upper_moved"), &vfs.RenameOptions{})
+			if !tc.wantPureRenameEXDEV {
+				if gotPureErr != nil {
+					t.Fatalf("post-restore RenameAt(pure_upper -> merged_parent) = %v, want nil", gotPureErr)
+				}
+			} else if !linuxerr.Equals(linuxerr.EXDEV, gotPureErr) {
+				t.Fatalf("post-restore RenameAt(pure_upper -> merged_parent) = %v, want EXDEV", gotPureErr)
+			}
+		})
 	}
 }

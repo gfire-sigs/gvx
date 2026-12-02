@@ -584,8 +584,15 @@ func ShouldExposeVFIODevice(path string) bool {
 //
 // Precondition: tpuproxy is enabled.
 func ShouldExposeTpuDevice(path string) bool {
+	if ShouldExposeVFIODevice(path) {
+		return true
+	}
+	// Only accelerator devices need the more expensive hardware check.
+	if !strings.HasPrefix(path, "/dev/accel") {
+		return false
+	}
 	valid, _ := util.IsTPUDeviceValid(path)
-	return valid || ShouldExposeVFIODevice(path)
+	return valid
 }
 
 // ShouldExposeRDMADevice returns true if path refers to an RDMA uverbs device.
@@ -593,6 +600,14 @@ func ShouldExposeTpuDevice(path string) bool {
 // Precondition: rdmaproxy is enabled.
 func ShouldExposeRDMADevice(path string) bool {
 	return strings.HasPrefix(path, "/dev/infiniband/uverbs")
+}
+
+// ShouldExposeDevice returns true if an enabled device proxy uses the device
+// at path. These devices are mounted in the gofer's /dev directory.
+func ShouldExposeDevice(path string, nvproxy, tpuproxy, rdmaproxy bool) bool {
+	return (nvproxy && ShouldExposeNvidiaDevice(path)) ||
+		(tpuproxy && ShouldExposeTpuDevice(path)) ||
+		(rdmaproxy && ShouldExposeRDMADevice(path))
 }
 
 // SetupDev mounts devices from the OCI spec into the gofer's /dev directory.
@@ -608,10 +623,7 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
 	tpuproxyEnabled := specutils.TPUProxyEnabled(spec, conf)
 	rdmaproxyEnabled := specutils.RDMAEnabled(spec, conf)
 	for _, dev := range spec.Linux.Devices {
-		shouldMount := (nvproxyEnabled && ShouldExposeNvidiaDevice(dev.Path)) ||
-			(tpuproxyEnabled && ShouldExposeTpuDevice(dev.Path)) ||
-			(rdmaproxyEnabled && ShouldExposeRDMADevice(dev.Path))
-		if !shouldMount {
+		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) {
 			continue
 		}
 		// The rootfs may contain symlinks at dev.Path; resolve them within

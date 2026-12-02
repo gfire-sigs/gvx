@@ -96,7 +96,7 @@ func futexWaitWake(futexAddr *uint32, futexValue uint32) error {
 }
 
 func (t *syscallThread) kickSeccompNotify() unix.Errno {
-	errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(t.seccompNotify.Fd()),
+	errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(t.seccompNotify.Load()),
 		uintptr(linux.SECCOMP_IOCTL_NOTIF_SEND),
 		uintptr(unsafe.Pointer(&t.seccompNotifyResp)))
 	return errno
@@ -123,7 +123,7 @@ func verifySeccompNotifyFD(fd uintptr) error {
 func (t *syscallThread) waitForSeccompNotify() error {
 	for {
 		req := linux.SeccompNotif{}
-		errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(t.seccompNotify.Fd()),
+		errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(t.seccompNotify.Load()),
 			uintptr(linux.SECCOMP_IOCTL_NOTIF_RECV),
 			uintptr(unsafe.Pointer(&req)))
 		if errno == 0 {

@@ -400,6 +400,11 @@ type MemoryFileOpts struct {
 	// Accounting.
 	DisableMemoryAccounting bool
 
+	// If DisableSeekData is true, MemoryFile.SaveTo will not use
+	// lseek(SEEK_DATA/SEEK_HOLE) to skip host holes, and will instead scan all
+	// possibly-committed pages directly.
+	DisableSeekData bool
+
 	// Accounting, if not nil, receives the memory usage observed by the
 	// MemoryFile instead of usage.MemoryAccounting. A process that runs more
 	// than one Sentry kernel gives each MemoryFile its own Accounting.

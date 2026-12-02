@@ -801,3 +801,290 @@ func TestStdioMountIsInternalForLandlock(t *testing.T) {
 		}
 	}
 }
+
+// TestOverlayNoxattrAndRenameParityAcrossCustomUpperFS verifies upstream
+// overlay xattr probing (#14073) across tmpfs, hostfs, and ext4lite upper
+// layers: root mounts clean up the probe attribute and rename merged
+// directories, pre-existing opaque markers survive mount, unprivileged mounts
+// without userxattr return EXDEV instead of panicking, unprivileged userxattr
+// mounts rename merged directories, and sticky upper roots owned by another
+// user preserve noxattrInconclusive parity for pure-upper directory renames.
+func TestOverlayNoxattrAndRenameParityAcrossCustomUpperFS(t *testing.T) {
+	t.Parallel()
+
+	type upperMount struct {
+		vd      vfs.VirtualDentry
+		cleanup func()
+	}
+
+	openUpper := func(t *testing.T, baseCtx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, rootCreds *auth.Credentials, kind string) upperMount {
+		t.Helper()
+		var (
+			fs      *vfs.Filesystem
+			rootD   *vfs.Dentry
+			err     error
+			closeFn func()
+		)
+		switch kind {
+		case "tmpfs":
+			fs, rootD, err = tmpfs.FilesystemType{}.GetFilesystem(baseCtx, vfsObj, rootCreds, "", vfs.GetFilesystemOptions{})
+		case "hostfs":
+			ws, werr := hostfs.OpenWorkspace(t.TempDir(), false)
+			if werr != nil {
+				t.Fatalf("OpenWorkspace: %v", werr)
+			}
+			closeFn = func() { _ = ws.Close() }
+			vfsObj.MustRegisterFilesystemType(hostfs.Name, hostfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+			fs, rootD, err = hostfs.FilesystemType{}.GetFilesystem(baseCtx, vfsObj, rootCreds, "", vfs.GetFilesystemOptions{
+				InternalData: hostfs.InternalFilesystemOptions{Workspace: ws},
+			})
+		case "ext4lite":
+			imgPath := filepath.Join(t.TempDir(), "ovl-noxattr.ext4")
+			f, ferr := os.OpenFile(imgPath, os.O_RDWR|os.O_CREATE, 0o600)
+			if ferr != nil {
+				t.Fatalf("OpenFile: %v", ferr)
+			}
+			vol, verr := ext4lite.OpenVolume(f, ext4lite.VolumeOptions{})
+			if verr != nil {
+				_ = f.Close()
+				t.Fatalf("OpenVolume: %v", verr)
+			}
+			closeFn = func() { _ = vol.Close() }
+			vfsObj.MustRegisterFilesystemType(ext4lite.Name, ext4lite.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+			fs, rootD, err = ext4lite.FilesystemType{}.GetFilesystem(baseCtx, vfsObj, rootCreds, "", vfs.GetFilesystemOptions{
+				InternalData: ext4lite.InternalFilesystemOptions{Volume: vol},
+			})
+		default:
+			t.Fatalf("unknown upperKind %q", kind)
+		}
+		if err != nil {
+			if closeFn != nil {
+				closeFn()
+			}
+			t.Fatalf("open upper %s: %v", kind, err)
+		}
+		mnt := vfsObj.NewDisconnectedMount(fs, rootD, &vfs.MountOptions{})
+		fs.DecRef(baseCtx)
+		vd := vfs.MakeVirtualDentry(mnt, rootD)
+		return upperMount{
+			vd: vd,
+			cleanup: func() {
+				vd.DecRef(baseCtx)
+				if closeFn != nil {
+					closeFn()
+				}
+			},
+		}
+	}
+
+	type scenarioOpts struct {
+		mountCreds    *auth.Credentials
+		data          string
+		preSetOpaque  bool
+		lowerUID      *uint32
+		upperUID      *uint32
+		upperMode     uint16
+		checkPureMove bool
+	}
+
+	runScenario := func(t *testing.T, upperKind string, opts scenarioOpts) (renameErr, pureMoveErr error, upperOpaqueAfter string, upperOpaqueErr error) {
+		t.Helper()
+		mf := newTestMemoryFile(t, "ovl-noxattr-"+upperKind)
+		clock := &ktime.SyntheticClock{}
+		clock.Store(ktime.FromNanoseconds(1_700_000_000_000_000_000))
+		rootCreds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+		baseCtx := newTestSentryContext(t, mf, clock, rootCreds)
+
+		vfsObj := &vfs.VirtualFilesystem{}
+		if err := vfsObj.Init(baseCtx); err != nil {
+			t.Fatalf("vfs.Init: %v", err)
+		}
+		defer vfsObj.Release(baseCtx)
+		vfsObj.MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+		vfsObj.MustRegisterFilesystemType(overlay.Name, overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+		lowerFS, lowerRootD, err := tmpfs.FilesystemType{}.GetFilesystem(baseCtx, vfsObj, rootCreds, "", vfs.GetFilesystemOptions{})
+		if err != nil {
+			t.Fatalf("lower tmpfs: %v", err)
+		}
+		lowerMnt := vfsObj.NewDisconnectedMount(lowerFS, lowerRootD, &vfs.MountOptions{})
+		lowerFS.DecRef(baseCtx)
+		lowerVD := vfs.MakeVirtualDentry(lowerMnt, lowerRootD)
+		defer lowerVD.DecRef(baseCtx)
+
+		for _, dir := range []string{"merged", "merged_parent"} {
+			if err := vfsObj.MkdirAt(baseCtx, rootCreds, &vfs.PathOperation{
+				Root:  lowerVD,
+				Start: lowerVD,
+				Path:  fspath.Parse(dir),
+			}, &vfs.MkdirOptions{Mode: 0o777}); err != nil {
+				t.Fatalf("lower MkdirAt(%s): %v", dir, err)
+			}
+		}
+		if opts.lowerUID != nil {
+			for _, p := range []string{"", "merged", "merged_parent"} {
+				pop := &vfs.PathOperation{Root: lowerVD, Start: lowerVD}
+				if p != "" {
+					pop.Path = fspath.Parse(p)
+				}
+				if err := vfsObj.SetStatAt(baseCtx, rootCreds, pop, &vfs.SetStatOptions{
+					Stat: linux.Statx{
+						Mask: linux.STATX_UID | linux.STATX_GID | linux.STATX_MODE,
+						UID:  *opts.lowerUID,
+						GID:  *opts.lowerUID,
+						Mode: 0o755,
+					},
+				}); err != nil {
+					t.Fatalf("lower SetStatAt(%q): %v", p, err)
+				}
+			}
+		}
+
+		upper := openUpper(t, baseCtx, vfsObj, rootCreds, upperKind)
+		defer upper.cleanup()
+
+		upperRootPop := &vfs.PathOperation{Root: upper.vd, Start: upper.vd}
+		if opts.upperUID != nil {
+			mode := opts.upperMode
+			if mode == 0 {
+				mode = 0o755
+			}
+			if err := vfsObj.SetStatAt(baseCtx, rootCreds, upperRootPop, &vfs.SetStatOptions{
+				Stat: linux.Statx{
+					Mask: linux.STATX_UID | linux.STATX_GID | linux.STATX_MODE,
+					UID:  *opts.upperUID,
+					GID:  *opts.upperUID,
+					Mode: mode,
+				},
+			}); err != nil {
+				t.Fatalf("%s upper SetStatAt: %v", upperKind, err)
+			}
+		}
+
+		opaqueName := linux.XATTR_TRUSTED_PREFIX + "overlay.opaque"
+		if opts.data == "userxattr" {
+			opaqueName = linux.XATTR_USER_PREFIX + "overlay.opaque"
+		}
+		if opts.preSetOpaque {
+			if err := vfsObj.SetXattrAt(baseCtx, rootCreds, upperRootPop, &vfs.SetXattrOptions{
+				Name:  opaqueName,
+				Value: "y",
+			}); err != nil {
+				t.Fatalf("%s pre-set %s: %v", upperKind, opaqueName, err)
+			}
+		}
+
+		mntns, err := vfsObj.NewMountNamespace(baseCtx, opts.mountCreds, "", overlay.Name, &vfs.MountOptions{
+			GetFilesystemOptions: vfs.GetFilesystemOptions{
+				Data: opts.data,
+				InternalData: overlay.FilesystemOptions{
+					UpperRoot:  upper.vd,
+					LowerRoots: []vfs.VirtualDentry{lowerVD},
+				},
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("overlay NewMountNamespace(%s, data=%q): %v", upperKind, opts.data, err)
+		}
+		defer mntns.DecRef(baseCtx)
+
+		upperOpaqueAfter, upperOpaqueErr = vfsObj.GetXattrAt(baseCtx, rootCreds, upperRootPop, &vfs.GetXattrOptions{
+			Name: opaqueName,
+		})
+
+		sctx := vfs.WithMountNamespace(gvcontext.WithValue(baseCtx, uniqueid.CtxInotifyCookie, uint32(1)), mntns)
+		root := mntns.Root(sctx)
+		defer root.DecRef(sctx)
+
+		oldPop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("merged")}
+		newPop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("merged_renamed")}
+		renameErr = vfsObj.RenameAt(sctx, opts.mountCreds, oldPop, newPop, &vfs.RenameOptions{})
+		if opts.checkPureMove {
+			purePop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("pure_upper")}
+			if err := vfsObj.MkdirAt(sctx, opts.mountCreds, purePop, &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+				t.Fatalf("%s MkdirAt(pure_upper): %v", upperKind, err)
+			}
+			dstPop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("merged_parent/pure_upper_moved")}
+			pureMoveErr = vfsObj.RenameAt(sctx, opts.mountCreds, purePop, dstPop, &vfs.RenameOptions{})
+		}
+		return renameErr, pureMoveErr, upperOpaqueAfter, upperOpaqueErr
+	}
+
+	rootNS := auth.NewRootUserNamespace()
+	rootCreds := auth.NewRootCredentials(rootNS)
+	rootUID := uint32(0)
+	unprivUID := uint32(1000)
+	unprivCreds := auth.NewUserCredentials(auth.KUID(unprivUID), auth.KGID(unprivUID), nil, nil, rootNS)
+
+	for _, kind := range []string{"tmpfs", "hostfs", "ext4lite"} {
+		t.Run(kind+"/root_probe_cleanup_and_rename", func(t *testing.T) {
+			renameErr, _, _, opaqueErr := runScenario(t, kind, scenarioOpts{mountCreds: rootCreds})
+			if !linuxerr.Equals(linuxerr.ENODATA, opaqueErr) {
+				t.Errorf("upper root trusted.overlay.opaque after mount err = %v, want ENODATA", opaqueErr)
+			}
+			if renameErr != nil {
+				t.Errorf("merged directory RenameAt = %v, want nil", renameErr)
+			}
+		})
+
+		t.Run(kind+"/preserves_preexisting_opaque", func(t *testing.T) {
+			_, _, val, opaqueErr := runScenario(t, kind, scenarioOpts{mountCreds: rootCreds, preSetOpaque: true})
+			if opaqueErr != nil || val != "y" {
+				t.Errorf("pre-existing trusted.overlay.opaque = (%q, %v), want (%q, nil)", val, opaqueErr, "y")
+			}
+		})
+
+		t.Run(kind+"/unpriv_without_userxattr_returns_EXDEV", func(t *testing.T) {
+			renameErr, pureMoveErr, _, opaqueErr := runScenario(t, kind, scenarioOpts{
+				mountCreds:    unprivCreds,
+				lowerUID:      &unprivUID,
+				upperUID:      &unprivUID,
+				checkPureMove: true,
+			})
+			if !linuxerr.Equals(linuxerr.ENODATA, opaqueErr) {
+				t.Errorf("upper root trusted.overlay.opaque err = %v, want ENODATA", opaqueErr)
+			}
+			if !linuxerr.Equals(linuxerr.EXDEV, renameErr) {
+				t.Errorf("merged directory RenameAt without CAP_SYS_ADMIN = %v, want EXDEV", renameErr)
+			}
+			if !linuxerr.Equals(linuxerr.EXDEV, pureMoveErr) {
+				t.Errorf("pure-upper directory RenameAt into merged parent without userxattr = %v, want EXDEV", pureMoveErr)
+			}
+		})
+
+		t.Run(kind+"/unpriv_with_userxattr_renames", func(t *testing.T) {
+			renameErr, _, _, opaqueErr := runScenario(t, kind, scenarioOpts{
+				mountCreds: unprivCreds,
+				data:       "userxattr",
+				lowerUID:   &unprivUID,
+				upperUID:   &unprivUID,
+			})
+			if !linuxerr.Equals(linuxerr.ENODATA, opaqueErr) {
+				t.Errorf("upper root user.overlay.opaque after mount err = %v, want ENODATA", opaqueErr)
+			}
+			if renameErr != nil {
+				t.Errorf("merged directory RenameAt with userxattr = %v, want nil", renameErr)
+			}
+		})
+
+		t.Run(kind+"/unpriv_userxattr_sticky_root_inconclusive", func(t *testing.T) {
+			renameErr, pureMoveErr, _, opaqueErr := runScenario(t, kind, scenarioOpts{
+				mountCreds:    unprivCreds,
+				data:          "userxattr",
+				lowerUID:      &unprivUID,
+				upperUID:      &rootUID,
+				upperMode:     0o1777,
+				checkPureMove: true,
+			})
+			if !linuxerr.Equals(linuxerr.ENODATA, opaqueErr) {
+				t.Errorf("upper root user.overlay.opaque err = %v, want ENODATA", opaqueErr)
+			}
+			if !linuxerr.Equals(linuxerr.EXDEV, renameErr) {
+				t.Errorf("merged directory RenameAt on inconclusive sticky root = %v, want EXDEV", renameErr)
+			}
+			if pureMoveErr != nil {
+				t.Errorf("pure-upper directory RenameAt into merged parent on inconclusive sticky root = %v, want nil", pureMoveErr)
+			}
+		})
+	}
+}

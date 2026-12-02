@@ -43,7 +43,7 @@ func (t *syscallThread) detach() {
 	regs.Regs[12] = uint64(t.stubAddr)
 	regs.Regs[13] = uint64(t.sentryMessage.state + 1)
 	regs.Regs[19] = uint64(t.stubAddr + syscallStubMessageOff)
-	if t.seccompNotify != nil {
+	if t.seccompNotify.Load() >= 0 {
 		regs.Regs[9] = _RUN_SECCOMP_LOOP
 	} else {
 		regs.Regs[9] = _RUN_SYSCALL_LOOP
@@ -61,7 +61,7 @@ func (t *syscallThread) detach() {
 	}
 	runtime.UnlockOSThread()
 
-	if t.seccompNotify != nil {
+	if t.seccompNotify.Load() >= 0 {
 		if err := t.waitForSeccompNotify(); err != nil {
 			panic(fmt.Sprintf("%s", err))
 		}

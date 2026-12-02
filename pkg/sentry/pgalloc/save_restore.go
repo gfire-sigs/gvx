@@ -588,9 +588,13 @@ type hostFileDataSeeker struct {
 	cur  memmap.FileRange
 }
 
-// newHostFileDataSeeker returns nil if f's backing file may be on a filesystem
-// whose SEEK_DATA does not report dirty page cache pages.
+// newHostFileDataSeeker returns nil if SEEK_DATA hole-skipping is disabled or
+// f's backing file may be on a filesystem whose SEEK_DATA does not report
+// dirty page cache pages.
 func (f *MemoryFile) newHostFileDataSeeker() *hostFileDataSeeker {
+	if f.opts.DisableSeekData {
+		return nil
+	}
 	if f.opts.DiskBackedFile && !f.seekDataReportsDirtyPages() {
 		return nil
 	}

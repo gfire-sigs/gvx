@@ -117,9 +117,9 @@ done:
 	// Be paranoid.
 	JMP done
 clone:
-	// subprocess.createStub clones a new stub process that is untraced,
-	// thus executing this code. We setup the PDEATHSIG before SIGSTOPing
-	// ourselves for attach by the tracer.
+	// The stub process that thread.createStub creates executes this code
+	// after the Sentry detaches from it. We setup the PDEATHSIG before
+	// SIGSTOPing ourselves for attach by the tracer.
 	//
 	// R15 has been updated with the expected PPID.
 	CMPQ AX, $0

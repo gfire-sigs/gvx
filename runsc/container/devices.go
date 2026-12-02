@@ -31,6 +31,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/nvgpu"
 	"z.gfire.dev/gvx/pkg/sentry/platform/platformdesc"
 	"z.gfire.dev/gvx/runsc/cgroup"
+	"z.gfire.dev/gvx/runsc/cmd/sandboxsetup"
 	"z.gfire.dev/gvx/runsc/config"
 	"z.gfire.dev/gvx/runsc/specutils"
 )
@@ -80,10 +81,18 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 			return nil, err
 		}
 	}
-	// The gofer opens the container's devices for the sentry.
 	if spec.Linux != nil {
+		filter := newSpecDeviceFilter(conf, spec)
 		for _, dev := range spec.Linux.Devices {
+			if !filter.needsHostAccess(&dev) {
+				continue
+			}
 			if err := add(dev.Path, "rw"); err != nil {
+				// A spec entry whose host path is not a device has no host
+				// device to allow.
+				if errors.Is(err, errNotDevice) {
+					continue
+				}
 				return nil, err
 			}
 		}
@@ -104,6 +113,52 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 	return rules, nil
 }
 
+// specDeviceFilter selects the spec devices that a sandbox process may open
+// on the host.
+type specDeviceFilter struct {
+	// hooks is true if the spec has CreateContainer hooks. The gofer runs
+	// them as host programs, which may open any device that the spec lists.
+	hooks bool
+
+	// passthrough is true if the character device policy allows device files
+	// on gofer mounts to be opened on the host. Otherwise, the sentry
+	// implements a character device or fails to open it. The sentry
+	// implements no block devices under any policy.
+	passthrough bool
+
+	// nvproxy, tpuproxy and rdmaproxy are true if the device proxy is
+	// enabled.
+	nvproxy, tpuproxy, rdmaproxy bool
+}
+
+func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter {
+	return specDeviceFilter{
+		hooks:       spec.Hooks != nil && len(spec.Hooks.CreateContainer) > 0,
+		passthrough: conf.CharacterDevicePolicy.AllowsPassthrough(),
+		nvproxy:     specutils.NVProxyEnabled(spec, conf),
+		tpuproxy:    specutils.TPUProxyEnabled(spec, conf),
+		rdmaproxy:   specutils.RDMAEnabled(spec, conf),
+	}
+}
+
+// needsHostAccess returns true if a sandbox process may open the host device
+// of the spec entry dev.
+func (f *specDeviceFilter) needsHostAccess(dev *specs.LinuxDevice) bool {
+	if f.hooks {
+		return true
+	}
+	if (dev.Type == "c" || dev.Type == "u") && f.passthrough {
+		return true
+	}
+	// Device proxies use the devices that the gofer mounts for the dev gofer.
+	return sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy)
+}
+
+// errNotDevice is wrapped by errors for paths that are not devices.
+var errNotDevice = errors.New("not a device")
+
+// deviceRuleForPath returns an error that wraps errNotDevice for a path that
+// is not a device.
 func deviceRuleForPath(path, access string) (cgroup.DeviceRule, error) {
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err != nil {
@@ -120,7 +175,7 @@ func deviceRuleForPath(path, access string) (cgroup.DeviceRule, error) {
 	case unix.S_IFBLK:
 		r.Type = "b"
 	default:
-		return r, fmt.Errorf("%q is not a device", path)
+		return r, fmt.Errorf("%q: %w", path, errNotDevice)
 	}
 	return r, nil
 }

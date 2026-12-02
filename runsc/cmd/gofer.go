@@ -33,7 +33,6 @@ import (
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/unet"
 	"z.gfire.dev/gvx/pkg/urpc"
-	"z.gfire.dev/gvx/runsc/boot/sentryapi"
 	"z.gfire.dev/gvx/runsc/cmd/sandboxsetup"
 	"z.gfire.dev/gvx/runsc/cmd/util"
 	"z.gfire.dev/gvx/runsc/config"
@@ -189,15 +188,6 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	if err != nil {
 		util.Fatalf("reading spec: %v", err)
 	}
-	mountHints, err := sentryapi.NewPodMountHints(spec)
-	if err != nil {
-		util.Fatalf("parsing mount hints: %v", err)
-	}
-	rootfsHint, err := sentryapi.NewRootfsHint(spec)
-	if err != nil {
-		util.Fatalf("parsing rootfs hint: %v", err)
-	}
-	lisafsNeeded := lisafsNeededForDirectFSSuppression(spec, mountHints, rootfsHint, g.mountConfs)
 
 	g.syncFDs.syncUsernsForRootless(uint32(g.uid), uint32(g.gid))
 
@@ -391,19 +381,18 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 	log.Debugf("Process running as uid=%d euid=%d gid=%d egid=%d groups=%v canSetGroups=%t", ruid, euid, rgid, egid, groups, canSetGroups)
 
+	cfgs := g.connectionConfigs(spec, root)
+
 	// Initialize filters.
 	procSelfFD := fsgofer.ProcSelfFD()
 	if procSelfFD < 0 {
 		util.Fatalf("procSelfFD is not open")
 	}
-	hostFS := filter.HostFSNone
-	if !conf.DirectFS || lisafsNeeded {
-		// The Sentry does not use directfs for every mount.
-		hostFS = filter.HostFSReadWrite
-	}
+	hasExtensions := len(extension.Registered()) > 0
+	hostFS, udsCreateEnabled := goferFilterAccess(conf.DirectFS, conf.GetHostUDS().AllowCreate(), hasExtensions, cfgs)
 	opts := filter.Options{
 		UDSOpenEnabled:   conf.GetHostUDS().AllowOpen(),
-		UDSCreateEnabled: conf.GetHostUDS().AllowCreate(),
+		UDSCreateEnabled: udsCreateEnabled,
 		ProfileEnabled:   profileOpts.Enabled(),
 		HostFS:           hostFS,
 		ProcSelfFD:       uint32(procSelfFD),
@@ -417,21 +406,101 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		util.Fatalf("installing seccomp filters: %v", err)
 	}
 
-	return g.serve(spec, conf, root, ruid, euid, rgid, egid, groups, canSetGroups)
+	udsCreateNarrowed := conf.GetHostUDS().AllowCreate() && !udsCreateEnabled
+	return g.serve(spec, conf, cfgs, hostFS, udsCreateNarrowed, ruid, euid, rgid, egid, groups, canSetGroups)
 }
 
-func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid int, euid int, rgid int, egid int, groups []int, canSetGroups bool) subcommands.ExitStatus {
-	type connectionConfig struct {
-		sock      *unet.Socket
-		mountPath string
-		readonly  bool
-		mount     *specs.Mount
-		// devGofer is true only for the dev gofer connection, which serves
-		// host device files to the sentry's device proxies (e.g. nvproxy). A
-		// container mount whose destination happens to be "/dev" is not a dev
-		// gofer connection.
-		devGofer bool
+// connectionConfig is the configuration of a lisafs connection.
+type connectionConfig struct {
+	ioFD             int
+	mountPath        string
+	readonly         bool
+	nonDir           bool
+	suppressDirectFS bool
+	mount            *specs.Mount
+	// devGofer is true only for the dev gofer connection, which serves
+	// host device files to the sentry's device proxies (e.g. nvproxy). A
+	// container mount whose destination happens to be "/dev" is not a dev
+	// gofer connection.
+	devGofer bool
+}
+
+// hostFSAccess returns the access to the host filesystem that the gofer needs
+// to serve the lisafs file RPCs of the given connections.
+func hostFSAccess(cfgs []connectionConfig, hasExtensions bool) filter.HostFSAccess {
+	if len(cfgs) == 0 {
+		return filter.HostFSNone
 	}
+	if hasExtensions {
+		// An extension can serve a connection in its own way.
+		return filter.HostFSReadWrite
+	}
+	access := filter.HostFSReadOnly
+	for _, cfg := range cfgs {
+		// The lisafs server rejects an RPC that changes a file on a
+		// read-only connection.
+		if cfg.readonly {
+			continue
+		}
+		if cfg.devGofer {
+			return filter.HostFSReadWrite
+		}
+		// The lisafs server makes, renames and removes files only in a
+		// directory, and it opens the parent directory of a symlink to
+		// change its timestamps. ResolveMounts resolves symlinks and
+		// sets nonDir only when the target exists and is not a
+		// directory.
+		if !cfg.nonDir {
+			return filter.HostFSReadWrite
+		}
+		access = filter.HostFSReadWriteExistingFiles
+	}
+	return access
+}
+
+// goferFilterAccess returns the host filesystem seccomp level and whether
+// host UDS creation syscalls are needed for the gofer's connections.
+func goferFilterAccess(directFS, allowUDSCreate, hasExtensions bool, cfgs []connectionConfig) (filter.HostFSAccess, bool) {
+	lisafsCfgs := cfgs
+	if directFS {
+		lisafsCfgs = nil
+		for _, cfg := range cfgs {
+			if cfg.suppressDirectFS {
+				lisafsCfgs = append(lisafsCfgs, cfg)
+			}
+		}
+	}
+	hostFS := hostFSAccess(lisafsCfgs, hasExtensions)
+	udsCreate := allowUDSCreate
+	if udsCreate {
+		// BindAt requires a writable directory. Under directfs, the Sentry
+		// still delegates BindAt to the gofer on any writable connection, so
+		// inspect all connections rather than only lisafsCfgs.
+		udsHostFS := hostFS
+		if directFS {
+			udsHostFS = hostFSAccess(cfgs, hasExtensions)
+		}
+		if udsHostFS < filter.HostFSReadWrite {
+			udsCreate = false
+		}
+	}
+	return hostFS, udsCreate
+}
+
+// rejectDirOrSymlinkRoot reports whether connection cfg must reject a
+// directory or symlink mount root at Mount time to prevent a TOCTOU mismatch
+// with the gofer's narrowed seccomp filter.
+func rejectDirOrSymlinkRoot(cfg connectionConfig, directFS bool, hostFS filter.HostFSAccess, udsCreateNarrowed bool) bool {
+	if cfg.readonly || cfg.devGofer {
+		return false
+	}
+	return ((!directFS || cfg.suppressDirectFS) && hostFS < filter.HostFSReadWrite) || udsCreateNarrowed
+}
+
+// connectionConfigs returns the configuration of each lisafs connection of
+// the gofer. root is the path of the root mount before the gofer changed its
+// root directory.
+func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionConfig {
 	cfgs := make([]connectionConfig, 0, len(spec.Mounts)+1)
 
 	ioFDs := g.ioFDs
@@ -439,9 +508,10 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 	if rootfsConf.ShouldUseLisafs() {
 		// Start with root mount, then add any other additional mount as needed.
 		cfgs = append(cfgs, connectionConfig{
-			sock:      sandboxsetup.NewSocket(ioFDs[0]),
-			mountPath: "/", // fsgofer process is always chroot()ed. So serve root.
-			readonly:  spec.Root.Readonly || rootfsConf.ShouldUseOverlayfs(),
+			ioFD:             ioFDs[0],
+			mountPath:        "/", // fsgofer process is always chroot()ed. So serve root.
+			readonly:         (spec.Root != nil && spec.Root.Readonly) || rootfsConf.ShouldUseOverlayfs(),
+			suppressDirectFS: rootfsConf.SuppressDirectFS,
 		})
 		log.Infof("Serving %q mapped to %q on FD %d (ro: %t)", "/", root, ioFDs[0], cfgs[0].readonly)
 		ioFDs = ioFDs[1:]
@@ -469,10 +539,12 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 		ioFDs = ioFDs[1:]
 		readonly := specutils.IsReadonlyMount(m.Options) || mountConf.ShouldUseOverlayfs()
 		cfgs = append(cfgs, connectionConfig{
-			sock:      sandboxsetup.NewSocket(ioFD),
-			mountPath: m.Destination,
-			readonly:  readonly,
-			mount:     m,
+			ioFD:             ioFD,
+			mountPath:        m.Destination,
+			readonly:         readonly,
+			nonDir:           mountConf.NonDir,
+			suppressDirectFS: mountConf.SuppressDirectFS,
+			mount:            m,
 		})
 		log.Infof("Serving %q mapped on FD %d (ro: %t)", m.Destination, ioFD, readonly)
 	}
@@ -483,13 +555,17 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 
 	if g.devIoFD >= 0 {
 		cfgs = append(cfgs, connectionConfig{
-			sock:      sandboxsetup.NewSocket(g.devIoFD),
+			ioFD:      g.devIoFD,
 			mountPath: "/dev",
 			devGofer:  true,
 		})
 		log.Infof("Serving /dev mapped on FD %d (ro: false)", g.devIoFD)
 	}
+	return cfgs
+}
 
+// serve serves the given lisafs connections until all of them are closed.
+func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionConfig, hostFS filter.HostFSAccess, udsCreateNarrowed bool, ruid int, euid int, rgid int, egid int, groups []int, canSetGroups bool) subcommands.ExitStatus {
 	// These are global fsgofer configurations.
 	fsgoferConf := &fsgofer.Config{
 		HostUDS:            conf.GetHostUDS(),
@@ -504,6 +580,8 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 		Groups:             groups,
 		CanSetGroups:       canSetGroups,
 	}
+	narrowFsgoferConf := *fsgoferConf
+	narrowFsgoferConf.RejectDirOrSymlinkRoot = true
 	// The dev gofer connection exists to open host device files on behalf of
 	// the sentry's device proxies (e.g. nvproxy), which mediate all
 	// application I/O on the resulting FDs. --character-device-policy governs
@@ -518,8 +596,8 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 	for _, cfg := range cfgs {
 		var connImpl lisafs.ConnectionImpl
 		var connOpts lisafs.ConnectionOpts
-		// /dev is always served by the stock fsgofer.
-		if cfg.mountPath != "/dev" {
+		// The dev gofer connection is always served by the stock fsgofer.
+		if !cfg.devGofer {
 			for _, e := range extension.Registered() {
 				impl, opts, err := e.TryHandleMount(spec, cfg.mount, cfg.mountPath, cfg.readonly)
 				if err != nil {
@@ -528,7 +606,7 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 				if impl != nil {
 					connImpl = impl
 					connOpts = opts
-					log.Infof("Serving %q via extension %s on FD %d", cfg.mountPath, e.Name(), cfg.sock.FD())
+					log.Infof("Serving %q via extension %s on FD %d", cfg.mountPath, e.Name(), cfg.ioFD)
 					break
 				}
 			}
@@ -537,13 +615,16 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 			connConf := fsgoferConf
 			if cfg.devGofer {
 				connConf = &devGoferConf
+			} else if rejectDirOrSymlinkRoot(cfg, conf.DirectFS, hostFS, udsCreateNarrowed) {
+				connConf = &narrowFsgoferConf
 			}
 			connImpl = fsgofer.NewConnectionImpl(connConf)
 			connOpts = fsgofer.ConnectionOpts(cfg.readonly)
 		}
-		conn, err := server.CreateConnection(cfg.sock, cfg.mountPath, connOpts, connImpl)
+		sock := sandboxsetup.NewSocket(cfg.ioFD)
+		conn, err := server.CreateConnection(sock, cfg.mountPath, connOpts, connImpl)
 		if err != nil {
-			util.Fatalf("starting connection on FD %d for gofer mount failed: %v", cfg.sock.FD(), err)
+			util.Fatalf("starting connection on FD %d for gofer mount failed: %v", cfg.ioFD, err)
 		}
 		server.StartConnection(conn)
 	}
@@ -554,33 +635,6 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 		g.stopProfiling()
 	}
 	return subcommands.ExitSuccess
-}
-
-// lisafsNeededForDirectFSSuppression returns true if this gofer serves a mount
-// that suppresses directfs and therefore still needs LisaFS syscalls.
-func lisafsNeededForDirectFSSuppression(spec *specs.Spec, mountHints *sentryapi.PodMountHints, rootfsHint *sentryapi.RootfsHint, mountConfs []specutils.GoferMountConf) bool {
-	if len(mountConfs) > 0 && mountConfs[0].ShouldUseLisafs() &&
-		rootfsHint != nil && rootfsHint.SuppressDirectFS {
-		return true
-	}
-	if mountHints == nil {
-		return false
-	}
-	mountIdx := 1 // First mount config is the root.
-	for _, m := range spec.Mounts {
-		if !specutils.HasMountConfig(m) {
-			continue
-		}
-		mountConf := mountConfs[mountIdx]
-		mountIdx++
-		if !mountConf.ShouldUseLisafs() {
-			continue
-		}
-		if hint := mountHints.FindMount(m.Source); hint != nil && hint.SuppressDirectFS {
-			return true
-		}
-	}
-	return false
 }
 
 // makeRPCMountOpener returns a MountOpener that opens mount sources via the

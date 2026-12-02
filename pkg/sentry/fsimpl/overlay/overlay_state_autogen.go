@@ -118,6 +118,8 @@ func (fs *filesystem) StateFields() []string {
 		"lowerDevMinors",
 		"dirInoCache",
 		"lastDirIno",
+		"noxattr",
+		"noxattrInconclusive",
 		"maxFilenameLen",
 		"stackDepth",
 		"landlock",
@@ -140,9 +142,11 @@ func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(8, &fs.lowerDevMinors)
 	stateSinkObject.Save(9, &fs.dirInoCache)
 	stateSinkObject.SaveUint64(10, &fs.lastDirIno)
-	stateSinkObject.SaveUint64(11, &fs.maxFilenameLen)
-	stateSinkObject.SaveInt(12, &fs.stackDepth)
-	stateSinkObject.Save(13, &fs.landlock)
+	stateSinkObject.SaveBool(11, &fs.noxattr)
+	stateSinkObject.SaveBool(12, &fs.noxattrInconclusive)
+	stateSinkObject.SaveUint64(13, &fs.maxFilenameLen)
+	stateSinkObject.SaveInt(14, &fs.stackDepth)
+	stateSinkObject.Save(15, &fs.landlock)
 }
 
 func (fs *filesystem) afterLoad(context.Context) {}
@@ -160,9 +164,11 @@ func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.Load(8, &fs.lowerDevMinors)
 	stateSourceObject.Load(9, &fs.dirInoCache)
 	stateSourceObject.LoadUint64(10, &fs.lastDirIno)
-	stateSourceObject.LoadUint64(11, &fs.maxFilenameLen)
-	stateSourceObject.LoadInt(12, &fs.stackDepth)
-	stateSourceObject.Load(13, &fs.landlock)
+	stateSourceObject.LoadBool(11, &fs.noxattr)
+	stateSourceObject.LoadBool(12, &fs.noxattrInconclusive)
+	stateSourceObject.LoadUint64(13, &fs.maxFilenameLen)
+	stateSourceObject.LoadInt(14, &fs.stackDepth)
+	stateSourceObject.Load(15, &fs.landlock)
 }
 
 func (l *layerDevNumber) StateTypeName() string {

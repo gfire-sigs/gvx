@@ -350,6 +350,7 @@ func Init() {
 					nvgpu.NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE:                           ctrlHandler(rmControlSimple, compUtil),
 					nvgpu.NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER:                           ctrlHandler(rmControlSimple, compUtil),
 					nvgpu.NV2080_CTRL_CMD_GR_GET_CAPS_V2:                                   ctrlHandler(rmControlSimple, compUtil),
+					nvgpu.NV2080_CTRL_CMD_GR_GET_INFO_V2:                                   ctrlHandler(rmControlSimple, compUtil),
 					nvgpu.NV2080_CTRL_CMD_GR_GET_GPC_MASK:                                  ctrlHandler(rmControlSimple, compUtil),
 					nvgpu.NV2080_CTRL_CMD_GR_GET_TPC_MASK:                                  ctrlHandler(rmControlSimple, compUtil),
 					nvgpu.NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER:                    ctrlHandler(rmControlSimple, compUtil),
@@ -404,6 +405,7 @@ func Init() {
 					nvgpu.NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE:                         ctrlHandler(rmControlSimple, nvconf.CapGraphics),
 					nvgpu.NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY:                        ctrlHandler(rmControlSimple, nvconf.CapGraphics),
 					nvgpu.NV9096_CTRL_CMD_SET_ZBC_DEPTH_CLEAR:                              ctrlHandler(rmControlSimple, nvconf.CapGraphics),
+					nvgpu.NV9096_CTRL_CMD_SET_ZBC_STENCIL_CLEAR:                            ctrlHandler(rmControlSimple, nvconf.CapGraphics),
 					nvgpu.NV90CC_CTRL_CMD_POWER_REQUEST_FEATURES:                           ctrlHandler(rmControlSimple, nvconf.CapProfiling),
 					nvgpu.NV90CC_CTRL_CMD_POWER_RELEASE_FEATURES:                           ctrlHandler(rmControlSimple, nvconf.CapProfiling),
 					nvgpu.NVB0CC_CTRL_CMD_RESERVE_HWPM_LEGACY:                              ctrlHandler(rmControlSimple, nvconf.CapProfiling),
@@ -719,6 +721,7 @@ func Init() {
 							nvgpu.NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE:                           simpleIoctlInfo("NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE", "NV2080_CTRL_GR_GET_CTX_BUFFER_SIZE_PARAMS"),
 							nvgpu.NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER:                           simpleIoctlInfo("NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER", "NV2080_CTRL_GR_GET_GLOBAL_SM_ORDER_PARAMS"),
 							nvgpu.NV2080_CTRL_CMD_GR_GET_CAPS_V2:                                   simpleIoctlInfo("NV2080_CTRL_CMD_GR_GET_CAPS_V2", "NV2080_CTRL_GR_GET_CAPS_V2_PARAMS"),
+							nvgpu.NV2080_CTRL_CMD_GR_GET_INFO_V2:                                   simpleIoctlInfo("NV2080_CTRL_CMD_GR_GET_INFO_V2", "NV2080_CTRL_GR_GET_INFO_V2_PARAMS"),
 							nvgpu.NV2080_CTRL_CMD_GR_GET_GPC_MASK:                                  simpleIoctlInfo("NV2080_CTRL_CMD_GR_GET_GPC_MASK", "NV2080_CTRL_GR_GET_GPC_MASK_PARAMS"),
 							nvgpu.NV2080_CTRL_CMD_GR_GET_TPC_MASK:                                  simpleIoctlInfo("NV2080_CTRL_CMD_GR_GET_TPC_MASK", "NV2080_CTRL_GR_GET_TPC_MASK_PARAMS"),
 							nvgpu.NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER:                    simpleIoctlInfo("NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER", "NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS"),
@@ -773,6 +776,7 @@ func Init() {
 							nvgpu.NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE:                         simpleIoctlInfo("NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE", "NV9096_CTRL_GET_ZBC_CLEAR_TABLE_SIZE_PARAMS"),
 							nvgpu.NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY:                        simpleIoctlInfo("NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY", "NV9096_CTRL_GET_ZBC_CLEAR_TABLE_ENTRY_PARAMS"),
 							nvgpu.NV9096_CTRL_CMD_SET_ZBC_DEPTH_CLEAR:                              simpleIoctlInfo("NV9096_CTRL_CMD_SET_ZBC_DEPTH_CLEAR", "NV9096_CTRL_SET_ZBC_DEPTH_CLEAR_PARAMS"),
+							nvgpu.NV9096_CTRL_CMD_SET_ZBC_STENCIL_CLEAR:                            simpleIoctlInfo("NV9096_CTRL_CMD_SET_ZBC_STENCIL_CLEAR", "NV9096_CTRL_SET_ZBC_STENCIL_CLEAR_PARAMS"),
 							nvgpu.NV90CC_CTRL_CMD_POWER_REQUEST_FEATURES:                           simpleIoctlInfo("NV90CC_CTRL_CMD_POWER_REQUEST_FEATURES", "NV90CC_CTRL_POWER_REQUEST_FEATURES_PARAMS"),
 							nvgpu.NV90CC_CTRL_CMD_POWER_RELEASE_FEATURES:                           simpleIoctlInfo("NV90CC_CTRL_CMD_POWER_RELEASE_FEATURES", "NV90CC_CTRL_POWER_RELEASE_FEATURES_PARAMS"),
 							nvgpu.NVB0CC_CTRL_CMD_RESERVE_HWPM_LEGACY:                              simpleIoctlInfo("NVB0CC_CTRL_CMD_RESERVE_HWPM_LEGACY", "NVB0CC_CTRL_RESERVE_HWPM_LEGACY_PARAMS"),
@@ -1602,7 +1606,7 @@ func Init() {
 		// 620.06.00 through 620.51.03 are pre-release builds without public
 		// source. 620.70.06's ABI changes may apply to some of them too, but are
 		// only introduced at 620.70.06 until that can be verified.
-		_ = addDriverABI(620, 70, 06, "29118e3abd08c07559bcca3d9c76238d039490af0362a2e5bcfcbe7204afd4b1", "3fa65a9271e0dde2a4e58c4965c38885a02a3a42accdcb26fc817410607f3e03", func() *driverABI {
+		v620_70_06 := addDriverABI(620, 70, 06, "29118e3abd08c07559bcca3d9c76238d039490af0362a2e5bcfcbe7204afd4b1", "3fa65a9271e0dde2a4e58c4965c38885a02a3a42accdcb26fc817410607f3e03", func() *driverABI {
 			abi := v620_51_03()
 			abi.allocationClass[nvgpu.FERMI_CONTEXT_SHARE_A] = allocHandler(rmAllocContextShareV620, compUtil)
 			abi.allocationClass[nvgpu.KEPLER_CHANNEL_GROUP_A] = allocHandler(rmAllocChannelGroupV620, compUtil)
@@ -1626,6 +1630,7 @@ func Init() {
 			}
 			return abi
 		})
+		_ = addDriverABI(620, 70, 10, "bbb776fd040c92504af9dfd286f1f7c4dca50740ce1b60042985b7251a099154", "69f650a209aa0358b63691875b58e2f98d00843c6ee1be57b64020758b08488c", v620_70_06)
 	})
 }
 
