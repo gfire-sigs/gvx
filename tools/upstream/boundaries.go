@@ -1048,7 +1048,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/vfs"}, "pkg/sentry/fsimpl/overlay", "VFS propagation unmount tests mount overlay filesystems on shared peers"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/abi/linux", "VFS propagation unmount tests pass Linux mount propagation flags"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/context", "VFS unit tests build Sentry contexts for MountAt and UmountAt"},
-	{[]string{"pkg/sentry/vfs"}, "pkg/errors/linuxerr", "VFS unit tests assert linuxerr errno values"},
+	{[]string{"pkg/sentry/vfs", "pkg/sentry/fsimpl/overlay"}, "pkg/errors/linuxerr", "VFS unit tests assert linuxerr errno values"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/loader", "VFS unit tests prepare VDSO for Kernel.CreateProcess"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/time", "VFS unit tests initialize kernel Timekeeper clocks"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/errors", "unit tests compare errors.Error values returned by VFS"},

@@ -571,6 +571,14 @@ type Client struct {
 	// The pointer must be set at initialization and must not be replaced.
 	// The socket must be closed manually by calling Close.
 	Socket *unet.Socket
+
+	// CheckFiles, if not nil, is called with the files of each call, possibly
+	// none, before they are sent. If it returns an error, the call is not sent
+	// and Call returns that error. It is called with the client's lock held,
+	// so it must not use the client.
+	//
+	// It must not be changed after the first call.
+	CheckFiles func([]*os.File) error
 }
 
 // NewClient returns a new client.
@@ -690,6 +698,11 @@ func (c *Client) Call(method string, arg any, result any) error {
 		fs = fp.filePayload()
 		if len(fs) > maxFiles {
 			return ErrTooManyFiles
+		}
+	}
+	if c.CheckFiles != nil {
+		if err := c.CheckFiles(fs); err != nil {
+			return err
 		}
 	}
 

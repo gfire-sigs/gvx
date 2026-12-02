@@ -1353,7 +1353,9 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 	return mf, nil
 }
 
-func (l *Loader) rootHostFSAccess() filter.HostFSAccess {
+// hostFSAccess returns the host filesystem seccomp level to install for
+// containers, starting from at least minAccess when directfs is enabled.
+func (l *Loader) hostFSAccess(minAccess filter.HostFSAccess, containers []*containerInfo) filter.HostFSAccess {
 	if !l.root.conf.DirectFS {
 		return filter.HostFSNone
 	}
@@ -1362,11 +1364,21 @@ func (l *Loader) rootHostFSAccess() filter.HostFSAccess {
 	if l.noRootContainer.enabled || specutils.SpecContainerType(l.root.spec) != specutils.ContainerTypeUnspecified {
 		return filter.HostFSReadWrite
 	}
-	need, err := containerHostFSAccess(l.root.conf, l.root.spec, l.root.goferMountConfs, l.mountHints, l.root.devGoferFD != nil)
-	if err != nil {
+	access := max(minAccess, filter.HostFSNone)
+	if access >= filter.HostFSReadWrite {
 		return filter.HostFSReadWrite
 	}
-	if need > filter.HostFSNone && need < filter.HostFSReadWrite {
+	for _, cont := range containers {
+		need, err := containerHostFSAccess(cont.conf, cont.spec, cont.goferMountConfs, l.mountHints, cont.devGoferFD != nil)
+		if err != nil {
+			return filter.HostFSReadWrite
+		}
+		access = max(access, need)
+		if access >= filter.HostFSReadWrite {
+			return filter.HostFSReadWrite
+		}
+	}
+	if access > filter.HostFSNone && access < filter.HostFSReadWrite {
 		// Precompiled seccomp programs only exist for HostFSNone and
 		// HostFSReadWrite when a device proxy is enabled.
 		hasDeviceProxy := specutils.NVProxyEnabled(l.root.spec, l.root.conf) ||
@@ -1376,16 +1388,61 @@ func (l *Loader) rootHostFSAccess() filter.HostFSAccess {
 			return filter.HostFSReadWrite
 		}
 	}
-	return need
+	return access
 }
 
-func (l *Loader) restoreHostFSAccess() filter.HostFSAccess {
-	if !l.root.conf.DirectFS {
-		return filter.HostFSNone
+func (l *Loader) rootHostFSAccess() filter.HostFSAccess {
+	return l.hostFSAccess(filter.HostFSNone, []*containerInfo{&l.root})
+}
+
+// restoreHostFSAccess returns the host filesystem seccomp level to install
+// when restoring containers from a checkpoint with the given metadata.
+func (l *Loader) restoreHostFSAccess(containers []*containerInfo, metadata map[string]string) (filter.HostFSAccess, error) {
+	// The restored mounts are those of the checkpointed sandbox. They can
+	// need more access than the mounts of the given containers if the
+	// configuration changed after the checkpoint.
+	saved, err := savedHostFSAccess(metadata)
+	if err != nil {
+		return filter.HostFSNone, err
 	}
-	// The restored mounts are those of the checkpointed sandbox, which can
-	// need more access than the mounts of the restore configuration.
-	return filter.HostFSReadWrite
+	return l.hostFSAccess(saved, containers), nil
+}
+
+// savedHostFSAccess returns the access to the host filesystem that the seccomp
+// filters of a checkpointed sandbox allowed, from the metadata of its
+// checkpoint. Missing or unrecognized metadata returns an error.
+func savedHostFSAccess(metadata map[string]string) (filter.HostFSAccess, error) {
+	saved, ok := metadata[hostFSKey]
+	if !ok {
+		return filter.HostFSNone, fmt.Errorf("missing %q checkpoint metadata", hostFSKey)
+	}
+	for access := filter.HostFSNone; access <= filter.HostFSReadWrite; access++ {
+		if access.String() == saved {
+			return access, nil
+		}
+	}
+	return filter.HostFSNone, fmt.Errorf("invalid %q checkpoint metadata value %q", hostFSKey, saved)
+}
+
+// hostFSAccessForSave returns the host filesystem seccomp level to record in
+// checkpoint metadata. It returns an error if the sandbox has not yet installed
+// seccomp filters.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) hostFSAccessForSave() (filter.HostFSAccess, error) {
+	l.mu.Lock()
+	state := l.state
+	hostFS := l.hostFS
+	l.mu.Unlock()
+	switch state {
+	case started, restoringStarted, restored:
+	default:
+		return filter.HostFSNone, fmt.Errorf("cannot checkpoint sandbox in state %s", state)
+	}
+	if l.root.conf.DisableSeccomp && l.root.conf.DirectFS {
+		return filter.HostFSReadWrite, nil
+	}
+	return hostFS, nil
 }
 
 // +checklocksexclude:l.mu

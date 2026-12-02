@@ -1234,13 +1234,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			if genericIsAncestorDentry(fs, replaced, renamed) {
 				return linuxerr.ENOTEMPTY
 			}
-			replacedDirIdx := replaced.dirLockIndex(dirLockD1Replaced)
-			replaced.dirMu.NestedLock(replacedDirIdx)
-			defer replaced.dirMu.NestedUnlock(replacedDirIdx)
-			whiteouts, err = replaced.collectWhiteoutsForRmdirLocked(ctx)
-			if err != nil {
-				return err
-			}
+			// replaced must also be empty, which is checked below.
 		} else {
 			if rp.MustBeDir() || renamed.isDir() {
 				return linuxerr.ENOTDIR
@@ -1253,6 +1247,39 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 
 	if oldParent == newParent && oldName == newName {
 		return nil
+	}
+	vfsObj := rp.VirtualFilesystem()
+	mntns := vfs.MountNamespaceFromContext(ctx)
+	defer mntns.DecRef(ctx)
+
+	// Check for errors in the same order as Linux's
+	// fs/overlayfs/dir.c:ovl_rename_start() and ovl_rename_upper(), and before
+	// copying up any descendants.
+	var earlyErr error
+	if !fs.canMove(renamed) || (exchange && !fs.canMove(replaced)) {
+		earlyErr = linuxerr.EXDEV
+	} else if !exchange && replaced != nil && replaced.isDir() {
+		// replaced must be empty, apart from whiteouts.
+		replacedDirIdx := replaced.dirLockIndex(dirLockD1Replaced)
+		replaced.dirMu.NestedLock(replacedDirIdx)
+		defer replaced.dirMu.NestedUnlock(replacedDirIdx)
+		whiteouts, earlyErr = replaced.collectWhiteoutsForRmdirLocked(ctx)
+	}
+	// Fail if a moved directory can't be marked opaque. This comes after
+	// the emptiness check, similar to Linux's ovl_rename_upper().
+	if earlyErr == nil && (!fs.canMoveInto(renamed, newParent) || (exchange && !fs.canMoveInto(replaced, oldParent))) {
+		earlyErr = linuxerr.EXDEV
+	}
+	if earlyErr != nil {
+		// Return EBUSY for a mount point before any of these errors, similar
+		// to Linux's vfs_rename(). PrepareRenameDentry() below checks again
+		// for the rename itself.
+		handle, err := vfsObj.PrepareRenameDentry(mntns, &renamed.vfsd, replacedVFSD)
+		if err != nil {
+			return err
+		}
+		vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+		return earlyErr
 	}
 
 	// renamed and oldParent need to be copied-up before they're renamed on the
@@ -1295,9 +1322,6 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		defer replaced.copyMu.RUnlock()
 	}
 
-	vfsObj := rp.VirtualFilesystem()
-	mntns := vfs.MountNamespaceFromContext(ctx)
-	defer mntns.DecRef(ctx)
 	handle, err := vfsObj.PrepareRenameDentry(mntns, &renamed.vfsd, replacedVFSD)
 	if err != nil {
 		return err
@@ -1327,6 +1351,31 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			}
 		}
 	}
+	oldpop := vfs.PathOperation{
+		Root:  oldParent.upperVD,
+		Start: oldParent.upperVD,
+		Path:  fspath.Parse(oldName),
+	}
+	// Set the opaque xattr on a pure upper directory before the rename,
+	// as Linux does in fs/overlayfs/dir.c:ovl_rename_upper(). Merge
+	// directories are handled after the rename below, since setting this on
+	// the source before RenameAt would leave it opaque if RenameAt fails.
+	if renamed.isDir() && len(renamed.lowerVDs) == 0 && len(newParent.lowerVDs) > 0 {
+		if err := fs.checkSetOpaque(ctx, vfsObj, &oldpop); err != nil {
+			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+			return err
+		}
+	}
+	// With RENAME_EXCHANGE, replaced moves into oldParent, so the same applies
+	// to it. If this fails, renamed is left opaque, which is harmless since
+	// it's pure upper. Linux does the same.
+	if exchange && replaced.isDir() && len(replaced.lowerVDs) == 0 && len(oldParent.lowerVDs) > 0 {
+		if err := fs.checkSetOpaque(ctx, vfsObj, &newpop); err != nil {
+			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+			return err
+		}
+	}
+
 	if !exchange && renamed.isDir() {
 		if replacedLayer == lookupLayerUpper {
 			// Remove whiteouts from the directory being replaced.
@@ -1364,11 +1413,6 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	// RENAME_WHITEOUT, this isn't atomic with respect to other users of the
 	// upper filesystem, but this is already the case for virtually all other
 	// overlay filesystem operations too.
-	oldpop := vfs.PathOperation{
-		Root:  oldParent.upperVD,
-		Start: oldParent.upperVD,
-		Path:  fspath.Parse(oldName),
-	}
 	// Caller permissions were checked above. Like Linux's ovl_rename(), use
 	// fs.creds here so hidden upper objects (e.g. whiteouts) aren't checked.
 	if err := vfsObj.RenameAt(ctx, fs.creds, &oldpop, &newpop, &opts); err != nil {
@@ -1392,9 +1436,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		newParent.dirents = nil
 		vfsObj.CommitRenameExchangeDentry(&handle, &renamed.vfsd, replacedVFSD)
 
-		// An exchanged directory's contents can no longer be merged with
-		// lower layer directories at its new location.
-		if renamed.isDir() {
+		// gVisor does not support redirect_dir, so merge directories must be
+		// made opaque after they are moved to prevent lower layers from being
+		// merged into the destination. RenameAt has already succeeded, so a
+		// failure here is an unrecoverable overlay inconsistency.
+		if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
 				Name:  fs.xattrOpaque,
 				Value: "y",
@@ -1402,7 +1448,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 				panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to make exchanged directory opaque: %v", err))
 			}
 		}
-		if replaced.isDir() {
+		if replaced.isDir() && len(replaced.lowerVDs) > 0 && len(oldParent.lowerVDs) > 0 {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &oldpop, &vfs.SetXattrOptions{
 				Name:  fs.xattrOpaque,
 				Value: "y",
@@ -1454,7 +1500,8 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to create whiteout at origin after RenameAt: %v", err))
 		}
 	}
-	if renamed.isDir() {
+	// As with RENAME_EXCHANGE above, make a renamed merge directory opaque.
+	if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
 		if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
 			Name:  fs.xattrOpaque,
 			Value: "y",
@@ -2191,6 +2238,60 @@ func (fs *filesystem) setPosixACLLocked(ctx context.Context, d *dentry, creds *a
 	}
 
 	return newACL, mode, nil
+}
+
+// canMove returns false if d is a merge or lower directory in noxattr mode.
+// gVisor moves those by copying up their descendants and marking them
+// opaque, which needs xattrs; Linux needs redirect_dir instead. Like
+// fs/overlayfs/dir.c:ovl_can_move().
+//
+// Preconditions: fs.renameMu must be locked.
+func (fs *filesystem) canMove(d *dentry) bool {
+	return !fs.noxattr || !d.isDir() || len(d.lowerVDs) == 0
+}
+
+// canMoveInto returns false if d is a directory that needs an opaque marker
+// to move into newParent, and noxattr means the marker can't be set. If
+// noxattrInconclusive, checkSetOpaque() decides instead.
+//
+// Preconditions: fs.renameMu must be locked.
+func (fs *filesystem) canMoveInto(d, newParent *dentry) bool {
+	return !fs.noxattr || fs.noxattrInconclusive || !d.isDir() || len(newParent.lowerVDs) == 0
+}
+
+// checkSetOpaque marks the directory at pop opaque before it's renamed, like
+// Linux's fs/overlayfs/dir.c:ovl_set_opaque_xerr() with xerr = -EXDEV. If the
+// upper layer doesn't support xattrs, it sets noxattr and returns EXDEV,
+// similar to fs/overlayfs/util.c:ovl_check_setxattr(). It skips that
+// function's noxattr check, since RenameAt() checks canMoveInto() first.
+//
+// Linux skips this for a directory that's already opaque, whereas gVisor
+// doesn't track that, so it falls back to a marker that's already set if the
+// write is denied. Permission to write user.* xattrs depends on the inode, but
+// reading the marker is usually still allowed. Reading only after a denied
+// write avoids extra I/O when the write succeeds.
+//
+// Preconditions: fs.renameMu must be locked for writing.
+func (fs *filesystem) checkSetOpaque(ctx context.Context, vfsObj *vfs.VirtualFilesystem, pop *vfs.PathOperation) error {
+	err := vfsObj.SetXattrAt(ctx, fs.creds, pop, &vfs.SetXattrOptions{
+		Name:  fs.xattrOpaque,
+		Value: "y",
+	})
+	if linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+		log.Warningf("cannot set %s xattr on upper", fs.xattrOpaque)
+		fs.noxattr = true
+		fs.noxattrInconclusive = false
+		return linuxerr.EXDEV
+	}
+	if linuxerr.Equals(linuxerr.EPERM, err) || linuxerr.Equals(linuxerr.EACCES, err) {
+		if val, getErr := vfsObj.GetXattrAt(ctx, fs.creds, pop, &vfs.GetXattrOptions{
+			Name: fs.xattrOpaque,
+			Size: 1,
+		}); getErr == nil && val == "y" {
+			return nil
+		}
+	}
+	return err
 }
 
 // PrependPath implements vfs.FilesystemImpl.PrependPath.

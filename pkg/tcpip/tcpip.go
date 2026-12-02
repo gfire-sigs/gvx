@@ -236,6 +236,20 @@ func AddrFromSlice(addr []byte) Address {
 	return Address{}
 }
 
+// FullPrefix returns the address with a prefix that represents a point subnet.
+func FullPrefix(a Address) AddressWithPrefix {
+	return PrefixFrom(a, a.BitLen())
+}
+
+// PrefixFrom returns an AddressWithPrefix with the provided IP address and
+// prefix length.
+func PrefixFrom(a Address, prefixLen int) AddressWithPrefix {
+	return AddressWithPrefix{
+		Address:   a,
+		PrefixLen: prefixLen,
+	}
+}
+
 // As4 returns a as a 4 byte array. It panics if the address length is not 4.
 func (a Address) As4() [4]byte {
 	if a.Len() != 4 {

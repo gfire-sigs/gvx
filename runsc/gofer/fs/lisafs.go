@@ -94,6 +94,12 @@ type Config struct {
 	// unix sockets are open, the gofer was permitted to drop its own
 	// supplementary groups.
 	CanSetGroups bool
+
+	// RejectDirOrSymlinkRoot rejects mounting a directory or symlink root.
+	// Set when the gofer's seccomp filter was narrowed on the assumption that
+	// this connection's mount root is neither a directory nor a symlink, to
+	// guard against the path changing type before Mount opens it.
+	RejectDirOrSymlinkRoot bool
 }
 
 var procSelfFD *rwfd.FD
@@ -167,6 +173,14 @@ func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*l
 	if err := checkSupportedFileType(uint32(stat.Mode)); err != nil {
 		log.Warningf("Mount: checkSupportedFileType() failed for file %q with mode %#o: %v", mountPath, stat.Mode, err)
 		return nil, lisafs.Statx{}, -1, err
+	}
+
+	if i.config.RejectDirOrSymlinkRoot {
+		switch uint32(stat.Mode) & unix.S_IFMT {
+		case unix.S_IFDIR, unix.S_IFLNK:
+			log.Warningf("Mount: rejecting directory or symlink root %q with mode %#o", mountPath, stat.Mode)
+			return nil, lisafs.Statx{}, -1, unix.EPERM
+		}
 	}
 
 	clientHostFD := -1

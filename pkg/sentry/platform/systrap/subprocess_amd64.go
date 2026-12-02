@@ -197,10 +197,10 @@ func (s *subprocess) restoreArchSpecificState(ctx *sysmsg.ThreadContext, ac *arc
 	}
 }
 
-func setArchSpecificRegs(sysThread *sysmsgThread, regs *arch.Registers) {
+func setArchSpecificRegs(msgSelf uint64, regs *arch.Registers) {
 	// Set gs_base; this is the only time we set it and we don't expect it to ever
 	// change for any thread.
-	regs.Gs_base = sysThread.msg.Self
+	regs.Gs_base = msgSelf
 }
 
 func (s *subprocess) retrieveArchSpecificState(ctx *sysmsg.ThreadContext, ac *arch.Context64) {

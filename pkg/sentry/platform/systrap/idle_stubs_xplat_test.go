@@ -446,8 +446,15 @@ func residentBytesInRanges(t testing.TB, f *os.File, ranges []memmap.FileRange) 
 	return total
 }
 
+func ownedSeccompNotifyFDs() int {
+	seccompNotifyFDs.mu.Lock()
+	defer seccompNotifyFDs.mu.Unlock()
+	return len(seccompNotifyFDs.owned)
+}
+
 type hostCounts struct {
 	fds, children, memfdLines, totalMemfdLines, allLines int
+	seccompNotifyOwned                                   int
 	memfdBytes, totalMemfdBytes                          uint64
 	allocatedBytes, pendingBytes, totalSize              uint64
 	sourceResidentBytes, stubResidentBytes               uint64
@@ -455,8 +462,8 @@ type hostCounts struct {
 
 func (c hostCounts) String() string {
 	return fmt.Sprintf(
-		"fds=%d children=%d memfd mapping lines=%d memfd mapped bytes=%d all memfd lines=%d all memfd bytes=%d all mapping lines=%d allocated=%d pending=%d totalSize=%d sourceResident=%d stubResident=%d",
-		c.fds, c.children, c.memfdLines, c.memfdBytes, c.totalMemfdLines, c.totalMemfdBytes, c.allLines,
+		"fds=%d seccompNotifyOwned=%d children=%d memfd mapping lines=%d memfd mapped bytes=%d all memfd lines=%d all memfd bytes=%d all mapping lines=%d allocated=%d pending=%d totalSize=%d sourceResident=%d stubResident=%d",
+		c.fds, c.seccompNotifyOwned, c.children, c.memfdLines, c.memfdBytes, c.totalMemfdLines, c.totalMemfdBytes, c.allLines,
 		c.allocatedBytes, c.pendingBytes, c.totalSize, c.sourceResidentBytes, c.stubResidentBytes,
 	)
 }
@@ -468,6 +475,7 @@ func measureHost(t testing.TB, mf *pgalloc.MemoryFile, ino uint64, sourceRanges,
 	stats := mf.AllocationStats()
 	return hostCounts{
 		fds:                 openFDs(t),
+		seccompNotifyOwned:  ownedSeccompNotifyFDs(),
 		children:            countChildren(t),
 		memfdLines:          lines,
 		memfdBytes:          bytes,
@@ -532,8 +540,8 @@ func TestDestroyingEveryReleasedStubLeaksNothing(t *testing.T) {
 	}
 	first := measureHost(t, p.memoryFile, ino, sourceHostRanges, warmupStubRanges)
 	t.Logf("after %d warm-up rounds: %v", warmupRounds, first)
-	if first.allocatedBytes != sourceAllocatedBytes || first.pendingBytes != 0 || first.stubResidentBytes != 0 {
-		t.Fatalf("after %d warm-up rounds, destroyed stub memory remained allocated, pending, or resident (want allocated=%d, stubRanges=%v): %v",
+	if first.allocatedBytes != sourceAllocatedBytes || first.pendingBytes != 0 || first.stubResidentBytes != 0 || first.seccompNotifyOwned != 0 {
+		t.Fatalf("after %d warm-up rounds, destroyed stub resources remained allocated, pending, resident, or owned (want allocated=%d, seccompNotifyOwned=0, stubRanges=%v): %v",
 			warmupRounds, sourceAllocatedBytes, warmupStubRanges, first)
 	}
 
@@ -551,7 +559,7 @@ func TestDestroyingEveryReleasedStubLeaksNothing(t *testing.T) {
 	// anonymous heap and stack VMAs, while a per-round anonymous VMA leak across
 	// 500 rounds adds at least 500 lines.
 	const runtimeSlack = 128
-	if last.fds != first.fds || last.children != first.children ||
+	if last.fds != first.fds || last.seccompNotifyOwned != 0 || last.children != first.children ||
 		last.memfdLines != first.memfdLines || last.memfdBytes != first.memfdBytes ||
 		last.totalMemfdLines != first.totalMemfdLines || last.totalMemfdBytes != first.totalMemfdBytes ||
 		last.allocatedBytes != first.allocatedBytes || last.pendingBytes != 0 ||

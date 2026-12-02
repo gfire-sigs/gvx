@@ -18,6 +18,7 @@
 package systrap
 
 import (
+	"errors"
 	"fmt"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -27,8 +28,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/stubfilter"
 )
-
-const syscallEvent unix.Signal = 0x80
 
 // createStub creates a fresh stub processes.
 //
@@ -157,9 +156,38 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	panic("unreachable")
 }
 
+// detachForked waits for the first stop of a process that a traced thread
+// created, and detaches from the process without a signal.
+// If the first stop is not for `SIGSTOP`, the process is killed.
+func detachForked(pid uintptr) error {
+	child := &thread{
+		tgid: int32(pid),
+		tid:  int32(pid),
+	}
+	// With `PTRACE_O_TRACEFORK`, the tracer of a thread is also the tracer
+	// of processes that the thread creates, and such processes start with a
+	// pending `SIGSTOP`.
+	if sig, err := child.wait(stopped); err != nil {
+		return fmt.Errorf("cannot wait for the first stop of the new process: %w", err)
+	} else if sig != unix.SIGSTOP {
+		child.destroy()
+		return fmt.Errorf("first stop of the new process: expected SIGSTOP, got %v", sig)
+	}
+	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(child.tid), 0); errno != 0 {
+		return fmt.Errorf("cannot detach from the new process: %w", errno)
+	}
+	return nil
+}
+
+// errNoForkEvent is returned when the kernel reports no new process for the
+// clone of a stub process.
+var errNoForkEvent = errors.New("the kernel reported no new process")
+
 // createStub creates a stub processes as a child of an existing subprocesses.
 //
 // Precondition: the runtime OS thread must be locked.
+//
+// Postcondition: the returned thread is in group-stop and has no tracer.
 func (t *thread) createStub() (*thread, error) {
 	// There's no need to lock the runtime thread here, as this can only be
 	// called from a context that is already locked.
@@ -171,40 +199,29 @@ func (t *thread) createStub() (*thread, error) {
 	// Call fork in a subprocess.
 	//
 	// The new child must set up PDEATHSIG to ensure it dies if this
-	// process dies. Since this process could die at any time, this cannot
-	// be done via instrumentation from here.
-	//
-	// Instead, we create the child untraced, which will do the PDEATHSIG
-	// setup and then SIGSTOP itself for our attach below.
+	// process dies. The child does this itself: it runs untraced after
+	// the detach in t.syscall, does the PDEATHSIG setup and then stops
+	// itself with SIGSTOP.
 	//
 	// See above re: SIGKILL.
-	pid, err := t.syscallIgnoreInterrupt(
-		&regs,
-		unix.SYS_CLONE,
-		arch.SyscallArgument{Value: uintptr(unix.CLONE_FILES | unix.CLONE_PARENT | uintptr(unix.SIGCHLD))},
-		arch.SyscallArgument{Value: 0},
-		arch.SyscallArgument{Value: 0},
-		arch.SyscallArgument{Value: 0},
-		arch.SyscallArgument{Value: 0},
-		arch.SyscallArgument{Value: 0})
+	cloneRegs := createSyscallRegs(&regs, unix.SYS_CLONE,
+		arch.SyscallArgument{Value: uintptr(unix.CLONE_FILES | unix.CLONE_PARENT | uintptr(unix.SIGCHLD))})
+	_, childPID, err := t.syscall(&cloneRegs)
 	if err != nil {
 		return nil, fmt.Errorf("creating stub process: %w", err)
 	}
-
-	// Wait for child to enter group-stop, so we don't stop its
-	// bootstrapping work with t.attach below.
-	//
-	// We unfortunately don't have a handy part of memory to write the wait
-	// status. If the wait succeeds, we'll assume that it was the SIGSTOP.
-	// If the child actually exited, the attach below will fail.
-	_, err = unix.Wait4(int(pid), nil, unix.WALL|unix.WUNTRACED, nil)
-	if err != nil {
-		return nil, fmt.Errorf("waiting on stub process: %v", err)
+	if childPID == 0 {
+		return nil, fmt.Errorf("creating stub process: %w", errNoForkEvent)
+	}
+	childT := &thread{
+		tgid: int32(childPID),
+		tid:  int32(childPID),
 	}
 
-	childT := &thread{
-		tgid: int32(pid),
-		tid:  int32(pid),
+	// Wait for the child to enter group-stop, so that attaching later
+	// doesn't stop its bootstrapping.
+	if _, err := childT.wait(stopped); err != nil {
+		return nil, fmt.Errorf("cannot wait for the group-stop of the new stub process: %w", err)
 	}
 
 	return childT, nil
