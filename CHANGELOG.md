@@ -2,6 +2,21 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.30.10022026113000] - 2026-12-03
+
+This release syncs `gvx` to upstream gVisor `release-20261130.0` (`849d8c12510f`, tag commit `9ad4efe6c12e`). It brings overlay `noxattr` probing fixes, `pgalloc` `DisableSeekData` support, Linux `systrap` seccomp listener ownership and `PTRACE_O_TRACEFORK` stub creation, and netstack ephemeral port hardening.
+
+### Upstream Sync and Runtime Improvements
+
+- **gVisor `release-20261130.0` sync (`UPSTREAM_COMMIT`, `pkg/sentry/`, `pkg/tcpip/`)** (#323):
+  - Advances the tracked upstream gVisor `go` branch from `32782732de2d` (`release-20261123.2`) to `849d8c12510f` (`release-20261130.0`), updating overlay `noxattr` and `noxattrInconclusive` rename handling, `pgalloc.MemoryFileOpts.DisableSeekData`, netstack `MinimumPacketSize` cleanup and ephemeral port checks, and `urpc` peer PID validation.
+  - Refreshes `tools/upstream/sync_manifest.json` and regenerates `pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt` and `pkg/sentry/fsimpl/overlay/overlay_state_autogen.go`.
+- **Linux `systrap` seccomp listener ownership and sysmsg stack budget (`pkg/sentry/platform/systrap`, `docs/architecture.md`)** (#323):
+  - Adopts upstream `seccompNotifyFDs` ownership tracking (`ownSeccompNotifyFD`, `closeSeccompNotifyFD`) and closes listener FDs when idle stubs are destroyed in `freeSyscallThread`.
+  - Preserves `installSeccompNotifyIfFree` `EBUSY` fallback to the futex loop and adds `canCreateSysmsgThread` to combine upstream `numSysmsgStacksOutOfUse` with local `sysmsgThreadLimit`.
+  - Propagates `initSysmsgThread` `stackMayBeMapped` state through `runSysmsgThreadInit` so failed thread initialization never returns an in-use stack ID to `sysmsgStackPool`.
+  - Documents `seccompNotifyFDs` and `seccompNotifyBusy` in `docs/architecture.md` Section 3.12 and adds regression tests across `overlay`, `pgalloc`, `pkg/gvx`, and `systrap`.
+
 ## [v0.30.10012026112302] - 2026-11-29
 
 This release syncs `gvx` to upstream gVisor `release-20261123.2` (`32782732de2d`, tag commit `de7dc4736c29`), bringing upstream VFS Landlock foundations, `SIOCSIFFLAGS` support, `systrap` seccomp notify hardening, and custom `gvx` VFS and netstack seam adaptations.
