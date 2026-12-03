@@ -2,6 +2,18 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.30.10042026113000] - 2026-12-03
+
+This release fixes Linux host-lockdown `SIGSYS` termination during post-lockdown reaping and forced teardown of pre-lockdown helper processes, preserving guest exit codes for `--unix-forward` runs and extension helpers.
+
+### Linux Host Lockdown and Unix Forwarding
+
+- **Pre-lockdown helper reaping and forced-kill seccomp rules (`pkg/gvx`, `pkg/rungvx`, `e2e`)** (#322, #325):
+  - Adds narrow Tier 1 seccomp rules (`helperChildSeccompRules` in `pkg/gvx/syscallfilter_linux.go`) when `Config.UnixForwards` or live extension `HelperProcess` workers are configured, allowing Go's `waitid(P_PIDFD, fd, ..., WEXITED)`, fallback `waitid(P_PID, pid, ..., WEXITED|WNOWAIT, 0)` plus positive-PID `wait4`, `pidfd_send_signal(fd, SIGKILL, 0, 0)`, and live-PID pinned `kill(pid, SIGKILL)` for extension helpers while keeping `pidfd_open` and `clone(CLONE_PIDFD)` blocked.
+  - Prevents `rungvx run --unix-forward` and `rungvx restore --unix-forward` from exiting with `SIGSYS` (exit code `159`) when reaping or force-killing the pre-lockdown helper child after guest exit.
+  - Leaves `cmd.Stderr` nil in `startBootUnixForwardHelper` (`pkg/rungvx/unix_forward.go`) so `os/exec` routes child stderr directly to `os.DevNull` without an extra pipe and copy goroutine.
+  - Adds unit tests for helper seccomp rules, real Linux seccomp subprocess regression tests (`pkg/gvx/helper_lockdown_linux_test.go`), and end-to-end exit-code and stop-teardown checks (`e2e/unix_forward_e2e_test.go`, `e2e/control_e2e_test.go`).
+
 ## [v0.30.10032026113000] - 2026-12-03
 
 This release syncs `gvx` to upstream gVisor `release-20261130.0` (`849d8c12510f`, tag commit `9ad4efe6c12e`) and updates the macOS GPU renderer `mesa-source` Homebrew toolchain pins to LLVM `23.1.7`. It supersedes tag `v0.30.10022026113000`, whose `gpu-renderer` release build failed before publication due to the upstream Homebrew LLVM bump.
