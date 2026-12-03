@@ -245,7 +245,50 @@ func TestE2EReverseUnixForwardUnderLockdown(t *testing.T) {
 	if _, errS, code := runTool(t, rungvx, "stop", "-S", ctrlSock, "-t", "0"); code != 0 {
 		t.Fatalf("stop -t 0 = (%d, %q)", code, errS)
 	}
-	_ = <-sbDone
+	assertStoppedSandboxExit(t, <-sbDone, sbStderr.String())
+}
+
+// assertStoppedSandboxExit verifies that a sandbox terminated via `rungvx stop -t 0`
+// exited with the guest signal exit code (137 or 143) rather than dying from a
+// host signal such as SIGSYS during post-lockdown teardown.
+func assertStoppedSandboxExit(t *testing.T, err error, stderr string) {
+	t.Helper()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("stopped sandbox wait err = %v, want *exec.ExitError (137 or 143)\nstderr:\n%s", err, stderr)
+	}
+	if exitErr.ProcessState == nil || !exitErr.ProcessState.Exited() {
+		t.Fatalf("stopped sandbox terminated abnormally (host signal, e.g. SIGSYS): %v\nstderr:\n%s", err, stderr)
+	}
+	if code := exitErr.ExitCode(); code != 137 && code != 143 {
+		t.Fatalf("stopped sandbox exit code = %d, want 137 or 143\nstderr:\n%s", code, stderr)
+	}
+}
+
+func TestE2EUnixForwardPreservesExitCodeUnderLockdown(t *testing.T) {
+	requireAutoPlatform(t)
+	rungvx := toolPath(t, rungvxPkg)
+
+	elfBytes, err := testelf.BuildGuestELF64(runtime.GOARCH, 3, "hi\n")
+	if err != nil {
+		t.Fatalf("BuildGuestELF64: %v", err)
+	}
+	binPath := filepath.Join(t.TempDir(), "exit3")
+	if err := os.WriteFile(binPath, elfBytes, 0o755); err != nil {
+		t.Fatalf("write exit3 elf: %v", err)
+	}
+	missingSock := filepath.Join(t.TempDir(), "nope.sock")
+
+	stdout, stderr, code := runTool(t, rungvx,
+		"run",
+		"-platform="+string(resolvedAutoPlatform()),
+		"-net=none",
+		"--unix-forward", "/x.sock="+missingSock,
+		"-bin="+binPath,
+	)
+	if code != 3 || stdout != "hi\n" {
+		t.Fatalf("rungvx run --unix-forward exit3 = (code=%d, stdout=%q, stderr=%q), want (code=3, stdout=%q)", code, stdout, stderr, "hi\n")
+	}
 }
 
 func buildE2EGuestUnixServerELF(t *testing.T) []byte {
@@ -558,7 +601,7 @@ func TestE2EHostToGuestUnixForwardUnderLockdown(t *testing.T) {
 	if _, errS, code := runTool(t, rungvx, "stop", "-S", ctrlSock, "-t", "0"); code != 0 {
 		t.Fatalf("stop -t 0 = (%d, %q)", code, errS)
 	}
-	_ = <-sbDone
+	assertStoppedSandboxExit(t, <-sbDone, sbStderr.String())
 
 	// Leftover host socket must remain (SetUnlinkOnClose(false) under lockdown).
 	if info, err := os.Lstat(hostSock); err != nil || info.Mode()&os.ModeSocket == 0 {

@@ -65,6 +65,9 @@ func (s *Sandbox) syscallFilter() func() error {
 		if len(s.extRecvMsgFDs) > 0 {
 			rules.Merge(extensionSeccompRules(s.extRecvMsgFDs))
 		}
+		if helperPIDs := s.extensionHelperPIDs(); len(helperPIDs) > 0 {
+			rules.Merge(helperChildSeccompRules(helperPIDs))
+		}
 		if cgoBuild {
 			// The cgo rules of runsc allow clone3 for any flags, because runsc
 			// cannot return ENOSYS. Seccomp cannot read the flags of clone3,
@@ -326,6 +329,104 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 		rules.Add(unix.SYS_SENDTO, seccomp.MatchAll{})
 		rules.Add(unix.SYS_RECVFROM, seccomp.MatchAll{})
 	case NetModeNone, NetModeLink:
+	}
+	if len(cfg.UnixForwards) > 0 {
+		// Boot-time --unix-forward helpers (or embedder-managed dial helpers)
+		// are spawned before lockdown and reaped/killed after lockdown.
+		rules.Merge(helperChildSeccompRules(nil))
+	}
+	return rules
+}
+
+func (s *Sandbox) extensionHelperPIDs() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.extHelpers) == 0 {
+		return nil
+	}
+	pids := make([]int, 0, len(s.extHelpers))
+	for _, hp := range s.extHelpers {
+		if hp == nil {
+			continue
+		}
+		select {
+		case <-hp.Done():
+			// Already reaped before lockdown; do not pin a potentially recycled PID.
+			continue
+		default:
+		}
+		if pid := hp.PID(); pid > 0 {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// helperChildSeccompRules allows Go's os/exec child reaping and forced-kill
+// calls for pre-lockdown helper processes (boot-time --unix-forward helpers
+// and extension HelperProcess workers). Because pidfd_open and
+// clone(CLONE_PIDFD) stay blocked, the pidfd rules operate only on descriptors
+// opened before host lockdown. Forced Kill() of unpinned external helpers
+// relies on pidfd_send_signal (Linux >= 5.4 and Android >= 12); HelperProcess
+// additionally pins exact live helper PIDs for SYS_KILL fallback.
+func helperChildSeccompRules(helperPIDs []int) seccomp.SyscallRules {
+	rules := seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+		// Go's (*os.Process).pidfdWait calls waitid(P_PIDFD, fd, &info, WEXITED, &rusage)
+		// on Linux >= 5.4 and Android >= 12. When pidfd is unavailable,
+		// (*os.Process).blockUntilWaitable falls back to
+		// waitid(P_PID, pid, &info, WEXITED|WNOWAIT, nil) before wait4.
+		unix.SYS_WAITID: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.EqualTo(unix.P_PIDFD),
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.WEXITED),
+			},
+			seccomp.And{
+				seccomp.PerArg{
+					seccomp.EqualTo(unix.P_PID),
+					seccomp.NonNegativeFD{},
+					seccomp.AnyValue{},
+					seccomp.EqualTo(unix.WEXITED | unix.WNOWAIT),
+					seccomp.EqualTo(0),
+				},
+				seccomp.PerArg{
+					seccomp.AnyValue{},
+					seccomp.GreaterThan(0),
+				},
+			},
+		},
+		// Go's (*os.Process).pidWait calls wait4(pid, &status, 0, &rusage) when
+		// pidfd is unavailable.
+		unix.SYS_WAIT4: seccomp.And{
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(0),
+			},
+			seccomp.PerArg{
+				seccomp.GreaterThan(0),
+			},
+		},
+		// Go's (*os.Process).pidfdSendSignal calls pidfd_send_signal(fd, SIGKILL, nil, 0)
+		// for Process.Kill() and Process.Signal(SIGKILL).
+		unix.SYS_PIDFD_SEND_SIGNAL: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.EqualTo(unix.SIGKILL),
+			seccomp.EqualTo(0),
+			seccomp.EqualTo(0),
+		},
+	})
+	for _, pid := range helperPIDs {
+		if pid <= 0 {
+			continue
+		}
+		// Fallback for HelperProcess.Kill() on Linux hosts without pidfd,
+		// pinned to the exact pre-lockdown helper PID and SIGKILL.
+		rules.Add(unix.SYS_KILL, seccomp.PerArg{
+			seccomp.EqualTo(uintptr(pid)),
+			seccomp.EqualTo(unix.SIGKILL),
+		})
 	}
 	return rules
 }

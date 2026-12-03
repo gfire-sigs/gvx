@@ -234,3 +234,139 @@ func TestEmbedderRulesAllowUtimensatForHostDirsOnly(t *testing.T) {
 		t.Fatalf("utimensat flags matchers = %v, want only AT_SYMLINK_NOFOLLOW", flags)
 	}
 }
+
+// TestEmbedderRulesAllowHelperChildReapAndKillForUnixForwardsOnly verifies that
+// pre-lockdown helper reaping and forced-kill syscalls are added only when
+// UnixForwards or extension helpers are configured, never open new pidfds, and
+// compile cleanly when merged with systrap's waitid and wait4 rules.
+func TestEmbedderRulesAllowHelperChildReapAndKillForUnixForwardsOnly(t *testing.T) {
+	plain := embedderRules(Config{NetworkMode: NetModeNone}, false, false)
+	for name, sysno := range map[string]uintptr{
+		"waitid":            unix.SYS_WAITID,
+		"wait4":             unix.SYS_WAIT4,
+		"pidfd_send_signal": unix.SYS_PIDFD_SEND_SIGNAL,
+		"kill":              unix.SYS_KILL,
+		"pidfd_open":        unix.SYS_PIDFD_OPEN,
+	} {
+		if plain.Has(sysno) {
+			t.Errorf("embedderRules without UnixForwards must not allow %s", name)
+		}
+	}
+
+	withUF := embedderRules(Config{
+		NetworkMode: NetModeNone,
+		UnixForwards: []UnixForward{{
+			GuestPath:  "/x.sock",
+			HostSocket: "/tmp/nope.sock",
+		}},
+	}, false, false)
+	for name, sysno := range map[string]uintptr{
+		"waitid":            unix.SYS_WAITID,
+		"wait4":             unix.SYS_WAIT4,
+		"pidfd_send_signal": unix.SYS_PIDFD_SEND_SIGNAL,
+	} {
+		if !withUF.Has(sysno) {
+			t.Errorf("embedderRules with UnixForwards lacks %s", name)
+		}
+	}
+	for name, sysno := range map[string]uintptr{
+		"kill":       unix.SYS_KILL,
+		"pidfd_open": unix.SYS_PIDFD_OPEN,
+	} {
+		if withUF.Has(sysno) {
+			t.Errorf("embedderRules with UnixForwards must not allow %s", name)
+		}
+	}
+
+	wantWaitID := seccomp.Or{
+		seccomp.PerArg{
+			seccomp.EqualTo(unix.P_PIDFD),
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.WEXITED),
+		},
+		seccomp.And{
+			seccomp.PerArg{
+				seccomp.EqualTo(unix.P_PID),
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.WEXITED | unix.WNOWAIT),
+				seccomp.EqualTo(0),
+			},
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.GreaterThan(0),
+			},
+		},
+	}
+	if got := withUF.Get(unix.SYS_WAITID); got.String() != wantWaitID.String() {
+		t.Fatalf("SYS_WAITID rule = %s, want %s", got, wantWaitID)
+	}
+	wantWait4 := seccomp.And{
+		seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(0),
+		},
+		seccomp.PerArg{
+			seccomp.GreaterThan(0),
+		},
+	}
+	if got := withUF.Get(unix.SYS_WAIT4); got.String() != wantWait4.String() {
+		t.Fatalf("SYS_WAIT4 rule = %s, want %s", got, wantWait4)
+	}
+	wantPidfdSig := seccomp.PerArg{
+		seccomp.NonNegativeFD{},
+		seccomp.EqualTo(unix.SIGKILL),
+		seccomp.EqualTo(0),
+		seccomp.EqualTo(0),
+	}
+	if got := withUF.Get(unix.SYS_PIDFD_SEND_SIGNAL); got.String() != wantPidfdSig.String() {
+		t.Fatalf("SYS_PIDFD_SEND_SIGNAL rule = %s, want %s", got, wantPidfdSig)
+	}
+
+	extRules := helperChildSeccompRules([]int{12345})
+	if !extRules.Has(unix.SYS_KILL) {
+		t.Fatal("helperChildSeccompRules with helper PID lacks pinned SYS_KILL")
+	}
+	if extRules.Has(unix.SYS_PIDFD_OPEN) {
+		t.Fatal("helperChildSeccompRules must never allow SYS_PIDFD_OPEN")
+	}
+	wantKill := seccomp.PerArg{
+		seccomp.EqualTo(uintptr(12345)),
+		seccomp.EqualTo(unix.SIGKILL),
+	}
+	if got := extRules.Get(unix.SYS_KILL); got.String() != wantKill.String() {
+		t.Fatalf("SYS_KILL rule = %s, want %s", got, wantKill)
+	}
+
+	// Merging with systrap's existing SYS_WAITID and SYS_WAIT4 rules must build
+	// a valid BPF program without optimizer conflicts.
+	systrapLike := platform.StaticSeccompInfo{
+		PlatformName: "systrap-like",
+		Filters: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+			unix.SYS_WAIT4: seccomp.MatchAll{},
+			unix.SYS_WAITID: seccomp.PerArg{
+				seccomp.EqualTo(unix.P_PID),
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.WEXITED | unix.WNOHANG | unix.WNOWAIT),
+			},
+		}),
+	}
+	opt := config.Options{Platform: systrapLike}
+	merged, deny := config.Rules(opt)
+	merged.Merge(withUF)
+	merged.Merge(extRules)
+	program := &seccomp.Program{
+		RuleSets: []seccomp.RuleSet{
+			{Rules: deny},
+			{Rules: merged, Action: seccomp.Allow},
+			{Rules: rejectedRules(), Action: seccomp.ReturnError.Code(uint16(unix.EPERM))},
+		},
+		Options: config.SeccompOptions(opt),
+	}
+	if _, _, err := program.Build(); err != nil {
+		t.Fatalf("seccomp Program.Build with helper child rules: %v", err)
+	}
+}
