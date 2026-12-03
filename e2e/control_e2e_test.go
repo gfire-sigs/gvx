@@ -527,7 +527,7 @@ func TestE2EDynamicPortsUnderLockdown(t *testing.T) {
 	if _, errS, code := runTool(t, rungvx, "stop", "-S", sockPath, "-t", "0"); code != 0 {
 		t.Fatalf("stop -t 0 = (%d, %q)", code, errS)
 	}
-	_ = <-sbDone
+	assertStoppedSandboxExit(t, <-sbDone, sbStderr.String())
 }
 
 func TestE2EDynamicPortAddrsUnderLockdown(t *testing.T) {
@@ -651,7 +651,7 @@ func TestE2EDynamicPortAddrsUnderLockdown(t *testing.T) {
 	if _, errS, code := runTool(t, rungvx, "stop", "-S", sockPath, "-t", "0"); code != 0 {
 		t.Fatalf("stop -t 0 = (%d, %q)", code, errS)
 	}
-	_ = <-sbDone
+	assertStoppedSandboxExit(t, <-sbDone, sbStderr.String())
 }
 
 func TestE2ELiveBindAttachUnderLockdown(t *testing.T) {
@@ -799,5 +799,5 @@ func TestE2ELiveBindAttachUnderLockdown(t *testing.T) {
 	if _, errS, code := runTool(t, rungvx, "stop", "-S", sockPath, "-t", "0"); code != 0 {
 		t.Fatalf("stop -t 0 = (%d, %q)", code, errS)
 	}
-	_ = <-sbDone
+	assertStoppedSandboxExit(t, <-sbDone, sbStderr.String())
 }
