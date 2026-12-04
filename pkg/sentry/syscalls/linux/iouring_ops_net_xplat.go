@@ -383,10 +383,18 @@ func pollFirstResult(ctx context.Context, req *iouring.Request, polled *bool, no
 	return linuxerr.ErrWouldBlock
 }
 
-// socketSupportsZeroCopy mirrors Linux SOCK_SUPPORT_ZC, which only
-// tcp_init_sock (net/ipv4/tcp.c:474), udp_init_sock (net/ipv4/udp.c:1612),
-// and udpv6_init_sock (net/ipv6/udp.c:71) set. TCP over IPv6 also uses
-// tcp_init_sock. Socket.Type reports the effective transport protocol.
+// socketSupportsZeroCopy mirrors Linux SOCK_SUPPORT_ZC for the netstack
+// sockets that gvx provides. Linux sets the flag in tcp_init_sock
+// (net/ipv4/tcp.c:474), udp_init_sock (net/ipv4/udp.c:1612), and
+// udpv6_init_sock (net/ipv6/udp.c:71); TCP over IPv6 also uses
+// tcp_init_sock. Linux also sets it on UDP-Lite sockets, which share the
+// UDP init (net/ipv4/udplite.c), and on eligible AF_VSOCK connections
+// (net/vmw_vsock/af_vsock.c:1468,1633). The netstack provider has neither.
+//
+// The test reads the transport protocol from Socket.Type. netstack reports
+// the protocol it chose. The runsc hostinet and network plugin providers
+// report the requested protocol, so they refuse sockets created with
+// protocol 0. gvx does not build those providers.
 func socketSupportsZeroCopy(s socket.Socket) bool {
 	family, skType, protocol := s.Type()
 	if family != linux.AF_INET && family != linux.AF_INET6 {
