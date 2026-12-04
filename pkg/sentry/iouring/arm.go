@@ -157,6 +157,14 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 	}
 }
 
+// armPollFirst arms readiness before the first issue of an IOSQE_ASYNC
+// multishot request (startArm).
+//
+// Precondition: caller owns req in reqIssuing state and holds no engine locks.
+func (req *Request) armPollFirst(ctx context.Context) {
+	req.armPollTarget(ctx, nil, 0)
+}
+
 // PollArmed reports whether req has registered its readiness waiter. It
 // mirrors Linux REQ_F_POLLED: an issue after arming skips POLL_FIRST.
 //

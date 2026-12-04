@@ -1010,8 +1010,17 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 		case sitePoll:
+			start := asyncMultishotStart(ctx, &cur.SQE, cur.file)
 			switch {
-			case !asyncFlag || armsPollFirst(&cur.SQE):
+			case start == startBadFD:
+				if sub != nil {
+					cur.finishFromIssuingTimer(ctx, Result{Err: linuxerr.EBADFD})
+				} else {
+					cur.finishFromIssuing(ctx, Result{Err: linuxerr.EBADFD}, true)
+				}
+			case start == startArm:
+				cur.armPollFirst(ctx)
+			case !asyncFlag:
 				cur.armPollTarget(ctx, pollFile, pollMask)
 			case cur.ownerTaskCtx == nil:
 				if sub != nil {
@@ -1455,8 +1464,13 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			}
 		}
 	case sitePoll:
+		start := asyncMultishotStart(issueCtx, &req.SQE, req.file)
 		switch {
-		case !asyncFlag || armsPollFirst(&req.SQE):
+		case start == startBadFD:
+			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EBADFD}, true, q)
+		case start == startArm:
+			req.armPollFirst(issueCtx)
+		case !asyncFlag:
 			req.armPollTarget(issueCtx, pollFile, pollMask)
 		case req.ownerTaskCtx == nil:
 			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EAGAIN}, true, q)

@@ -688,11 +688,17 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 	}
 
 	// A task-bound route (a socket under SQPOLL or a linked successor off
-	// the owner task) reaches task work before it arms readiness. Arm here
-	// when Linux arms before the first issue (armsPollFirst).
-	if !req.PollArmed() && req.dispatchedSite == sitePoll && armsPollFirst(&req.SQE) {
-		req.armPollTarget(t, nil, 0)
-		return
+	// the owner task) reaches task work before the poll-site start rule
+	// runs. Apply asyncMultishotStart here before the first issue.
+	if !req.PollArmed() && req.dispatchedSite == sitePoll {
+		switch asyncMultishotStart(t, &req.SQE, req.file) {
+		case startBadFD:
+			req.finishFromIssuing(t, Result{Err: linuxerr.EBADFD}, true)
+			return
+		case startArm:
+			req.armPollFirst(t)
+			return
+		}
 	}
 
 	// Clear req.woken before Issue while req.waitEntry stays registered on

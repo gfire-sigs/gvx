@@ -17,6 +17,7 @@ package iouring
 import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
@@ -222,12 +223,10 @@ func classifyWithModeAndFS(ctx context.Context, file *vfs.FileDescription, desc 
 	return classifyTarget(mode, fsName, desc, asyncFlag), ft == linux.S_IFREG, ft == linux.S_IFSOCK, fsName
 }
 
-// armsPollFirst reports whether a request on a pollable file arms readiness
-// before its first issue. Linux v6.12 io_wq_submit_work does so for IOSQE_ASYNC
-// REQ_F_APOLL_MULTISHOT requests on files with O_NONBLOCK or FMODE_NOWAIT.
-// Every sitePoll file supports non-blocking issue, so this test needs only
-// the SQE. Other IOSQE_ASYNC requests attempt the operation first.
-func armsPollFirst(sqe *linux.IOUringSqe) bool {
+// isAsyncMultishot reports whether sqe is an IOSQE_ASYNC request that Linux
+// v6.12 marks REQ_F_APOLL_MULTISHOT: multishot RECV, RECVMSG, ACCEPT, and
+// READ_MULTISHOT.
+func isAsyncMultishot(sqe *linux.IOUringSqe) bool {
 	if sqe.Flags&linux.IOSQE_ASYNC == 0 {
 		return false
 	}
@@ -240,4 +239,81 @@ func armsPollFirst(sqe *linux.IOUringSqe) bool {
 		return true
 	}
 	return false
+}
+
+// FileCanPoll mirrors Linux io_file_can_poll. Regular files, directories,
+// and block devices have no poll operation, and neither has a file that
+// cannot join an epoll set.
+func FileCanPoll(ctx context.Context, file *vfs.FileDescription) bool {
+	if file == nil {
+		return false
+	}
+	mode, _ := fileTypeAndFS(ctx, file)
+	return !isBlockingFileType(mode) && file.Epollable()
+}
+
+// fileSupportsNowait mirrors the O_NONBLOCK and FMODE_NOWAIT test in Linux
+// v6.12 io_wq_submit_work (io_uring/io_uring.c:1827-1828). FMODE_NOWAIT
+// marks sockets (net/socket.c:476), pipe2 pipes (fs/pipe.c:991-992), eventfd
+// (fs/eventfd.c:419), timerfd (fs/timerfd.c:465), and signalfd
+// (fs/signalfd.c:287). A FIFO opened by path does not get it.
+//
+// The package boundary forbids importing timerfd and signalfd, so their
+// file descriptions match by methods that only they implement.
+func fileSupportsNowait(ctx context.Context, file *vfs.FileDescription) bool {
+	if file.StatusFlags()&linux.O_NONBLOCK != 0 {
+		return true
+	}
+	mode, fsName := fileTypeAndFS(ctx, file)
+	if mode&linux.S_IFMT == linux.S_IFSOCK || fsName == "pipefs" {
+		return true
+	}
+	switch file.Impl().(type) {
+	case *eventfd.EventFileDescription, timerFile, signalFile:
+		return true
+	}
+	return false
+}
+
+// timerFile matches timerfd.TimerFileDescription.
+type timerFile interface {
+	PauseTimer()
+	ResumeTimer()
+}
+
+// signalFile matches signalfd.SignalFileDescription.
+type signalFile interface {
+	Mask() linux.SignalSet
+	SetMask(mask linux.SignalSet)
+}
+
+// multishotStart is how an IOSQE_ASYNC request starts on a poll site.
+type multishotStart uint8
+
+const (
+	// startAttempt issues the request once before it arms readiness.
+	startAttempt multishotStart = iota
+	// startArm arms readiness before the first issue.
+	startArm
+	// startBadFD fails the request with EBADFD.
+	startBadFD
+)
+
+// asyncMultishotStart applies Linux v6.12 io_wq_submit_work
+// (io_uring/io_uring.c:1823-1836) to a REQ_F_APOLL_MULTISHOT request. A file
+// that cannot poll fails with EBADFD. A file with O_NONBLOCK or FMODE_NOWAIT
+// arms poll before the first issue. Any other file drops multishot and
+// issues at once; here it only issues at once, and the request stays
+// multishot. Every other request attempts first.
+func asyncMultishotStart(ctx context.Context, sqe *linux.IOUringSqe, file *vfs.FileDescription) multishotStart {
+	if !isAsyncMultishot(sqe) || file == nil {
+		return startAttempt
+	}
+	if !FileCanPoll(ctx, file) {
+		return startBadFD
+	}
+	if fileSupportsNowait(ctx, file) {
+		return startArm
+	}
+	return startAttempt
 }

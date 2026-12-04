@@ -350,14 +350,17 @@ func checkTaskFDTable(ic *iouring.IssueContext, req *iouring.Request) error {
 // an IOSQE_ASYNC multishot request that arms first has REQ_F_POLLED at its
 // first issue (io_uring/io_uring.c:1827-1832). With REQ_F_NOWAIT
 // (MSG_DONTWAIT or IORING_ACCEPT_DONTWAIT) the -EAGAIN is final
-// (io_uring.c:1856 and 1924). Otherwise Linux arms poll and issues again
-// once the file is ready.
+// (io_uring.c:1856 and 1924). On a file that cannot poll,
+// io_arm_poll_handler aborts before it sets REQ_F_POLLED (poll.c:731), the
+// io-wq retry returns -EAGAIN again, and io_wq_submit_work fails a
+// multishot request with EBADFD (io_uring.c:1824-1826). Otherwise Linux
+// arms poll and issues again once the file is ready.
 //
 // The engine arms a request without IOSQE_ASYNC before its first issue and
 // issues it once the file is ready. That first issue proceeds, as the
 // Linux issue after arming would. Any other first issue returns
 // ErrWouldBlock, and the engine arms.
-func pollFirstResult(req *iouring.Request, polled *bool, nowait, multishot bool) error {
+func pollFirstResult(ctx context.Context, req *iouring.Request, polled *bool, nowait, multishot bool) error {
 	if *polled {
 		return nil
 	}
@@ -366,6 +369,12 @@ func pollFirstResult(req *iouring.Request, polled *bool, nowait, multishot bool)
 		return nil
 	}
 	if nowait {
+		return linuxerr.EAGAIN
+	}
+	if !iouring.FileCanPoll(ctx, req.File()) {
+		if multishot {
+			return linuxerr.EBADFD
+		}
 		return linuxerr.EAGAIN
 	}
 	if req.PollArmed() {
@@ -832,7 +841,7 @@ func issueIOUringAccept(ic *iouring.IssueContext, req *iouring.Request) iouring.
 	// Linux io_accept tests IORING_ACCEPT_POLL_FIRST before do_accept
 	// resolves the socket.
 	if args.PollFirst {
-		if err := pollFirstResult(req, &args.Polled, args.DontWait, args.Multishot); err != nil {
+		if err := pollFirstResult(ic.Ctx, req, &args.Polled, args.DontWait, args.Multishot); err != nil {
 			return iouring.Result{Err: err}
 		}
 	}
@@ -1252,7 +1261,7 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 		}
 	}
 	if args.PollFirst {
-		err := pollFirstResult(req, &args.Polled, args.MsgFlags&linux.MSG_DONTWAIT != 0, false)
+		err := pollFirstResult(ic.Ctx, req, &args.Polled, args.MsgFlags&linux.MSG_DONTWAIT != 0, false)
 		if err == linuxerr.ErrWouldBlock {
 			return iouring.Result{Err: err}
 		}
@@ -1428,7 +1437,7 @@ func issueIOUringRecv(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	// Linux v6.12 io_recv tests IORING_RECVSEND_POLL_FIRST before
 	// sock_from_file (io_uring/net.c:1138-1144).
 	if args.PollFirst {
-		if err := pollFirstResult(req, &args.Polled, args.MsgFlags&linux.MSG_DONTWAIT != 0, args.Multishot); err != nil {
+		if err := pollFirstResult(ic.Ctx, req, &args.Polled, args.MsgFlags&linux.MSG_DONTWAIT != 0, args.Multishot); err != nil {
 			return iouring.Result{Err: err}
 		}
 	}
@@ -1764,7 +1773,7 @@ func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring
 		return iouring.Result{Err: err}
 	}
 	if args.PollFirst {
-		if err := pollFirstResult(req, &args.Polled, args.MsgFlags&linux.MSG_DONTWAIT != 0, args.Multishot); err != nil {
+		if err := pollFirstResult(ic.Ctx, req, &args.Polled, args.MsgFlags&linux.MSG_DONTWAIT != 0, args.Multishot); err != nil {
 			return iouring.Result{Err: err}
 		}
 	}
