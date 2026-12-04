@@ -214,7 +214,15 @@ Opcode bodies that call `socket.Socket` methods or install descriptors through s
 | SQPOLL | One engine goroutine per SQPOLL ring | `Prep` and task-free `Issue`. | Ring creator's captured identity. |
 | Wake callback | `waiter.Queue.Notify`, timer, or futex goroutine | State transition and queue append only. | None. |
 
-`classify` selects the worker site for a `ClassWorker` opcode on an `S_IFREG`, `S_IFBLK`, or `S_IFDIR` file. Files on the memory-backed filesystems `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` complete inline instead. Pipes, sockets, character devices, `eventfd`, `timerfd`, `signalfd`, terminals, and `epoll` files use the pollable path: a non-blocking attempt, then readiness arming. `IOSQE_ASYNC` skips the inline attempt. A pollable request registers its readiness waiter and then makes one non-blocking attempt from task work, as Linux `io_wq_submit_work` does; it waits for readiness only when that attempt returns `ErrWouldBlock`. A request with `IORING_RECVSEND_POLL_FIRST` or `IORING_ACCEPT_POLL_FIRST` keeps that flag under `IOSQE_ASYNC`: its first attempt proceeds only when the file is already ready, as Linux `io_arm_poll_handler` tests readiness after the `-EAGAIN` of the first issue. `RECV`, `RECVMSG`, and `ACCEPT` test `POLL_FIRST` before they resolve the socket, so a non-socket fails with `ENOTSOCK` only after it becomes ready. A worker-class request goes straight to a worker. Once armed, a pollable request keeps its `waiter.Entry` registered across task-work retries until finalization; before each retry `Issue`, the engine clears its woken flag, and on `ErrWouldBlock` republishes `Armed` and re-reads that flag without re-testing level `Readiness`. Pollable requests never move to the worker pool and therefore never pin worker slots.
+`classify` selects the worker site for a `ClassWorker` opcode on an `S_IFREG`, `S_IFBLK`, or `S_IFDIR` file. Files on the memory-backed filesystems `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` complete inline instead. Pipes, sockets, character devices, `eventfd`, `timerfd`, `signalfd`, terminals, and `epoll` files use the pollable path: a non-blocking attempt, then readiness arming. A worker-class request goes straight to a worker. Pollable requests never move to the worker pool and therefore never pin worker slots.
+
+`IOSQE_ASYNC` moves the first attempt of a pollable request from the submitter to task work, as Linux `io_wq_submit_work` does. Task work arms readiness only when that attempt returns `ErrWouldBlock`, so a terminal opcode error wins over a failed `EventRegister`. `armPollTarget` registers the waiter and then tests readiness, so no wake is lost between the attempt and the registration.
+
+`armsPollFirst` names the exception: an `IOSQE_ASYNC` multishot `RECV`, `RECVMSG`, `ACCEPT`, or `READ_MULTISHOT` arms before its first issue. Linux does the same for `REQ_F_APOLL_MULTISHOT` requests on `O_NONBLOCK` or `FMODE_NOWAIT` files. Task-bound routes (sockets under SQPOLL, and linked successors off the owner task) reach task work unarmed, so `runQueuedTaskWork` arms them there.
+
+`IORING_RECVSEND_POLL_FIRST` and `IORING_ACCEPT_POLL_FIRST` defer an issue until the request has armed readiness. `Request.PollArmed` mirrors Linux `REQ_F_POLLED`: an issue after arming proceeds. `RECV`, `RECVMSG`, and `ACCEPT` test `POLL_FIRST` before they resolve the socket, so a non-socket fails with `ENOTSOCK` only after it becomes ready. `SEND` and `SENDMSG` resolve the socket first, as Linux does.
+
+Once armed, a pollable request keeps its `waiter.Entry` registered across task-work retries until finalization. Before each retry `Issue`, the engine clears its woken flag. On `ErrWouldBlock`, it republishes `Armed` and re-reads that flag without re-testing level `Readiness`.
 
 ### 3.3 Task Work Delivery Modes
 
@@ -802,7 +810,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Multishot `POLL_ADD` on an `epoll` fd watching the ring's own `eventfd` | `vfs.EpollInstance` drops `eventUringWake`, so multishot re-fires until `cq_entries` fills and stops; the guest consumes only its own CPU. | Linux forwards `EPOLL_URING_WAKE` through `ep_poll_callback` and switches the poll to one-shot on the first self-wakeup. |
 | Checkpoint with a blocked non-idempotent or non-interruptible worker | `PreQuiesceForSave` interrupts and requeues only idempotent restart-safe workers (`STATX`, `FGETXATTR`, `GETXATTR`, `FSYNC`, `SYNC_FILE_RANGE`, `OPENAT`/`OPENAT2` without `O_CREAT`/`O_TRUNC`/`O_TMPFILE`, and fixed-offset regular-file `READ`/`READV`/`READ_FIXED`/`READV_FIXED`). Non-idempotent workers (writes, creating or truncating opens, `f_pos` reads, stream reads) and non-interruptible host calls fail checkpoint with `ErrCheckpointIOUringBusy` after the timeout and resume the guest. | CRIU freezes user threads and cannot checkpoint active `io_uring` instances natively. |
 | Off-task write to `/proc/[pid]/comm` | `commData.Write` requires a calling task in the same thread group, so `WRITE`, `WRITEV`, `WRITE_FIXED`, and `WRITEV_FIXED` fail with `EINVAL` on SQPOLL and `IOSQE_ASYNC` paths. | `io-wq` and SQPOLL threads belong to the submitting process, so the write succeeds. |
-| Readiness arming on an unmounted `/dev/fuse` | The upstream FUSE device refuses `EventRegister` with `EPERM`, so a request that arms readiness first (`POLL_ADD`, `EPOLL_WAIT`, and socket opcodes with `IOSQE_ASYNC`) completes with `EPERM`. | `fuse_dev_poll` reports `EPOLLERR`, so `POLL_ADD` completes with `POLLERR` and socket opcodes fail with `ENOTSOCK`. |
+| Level-triggered `POLL_ADD` on an unmounted `/dev/fuse` | The upstream FUSE device refuses `EventRegister` with `EPERM`. An edge-triggered `POLL_ADD` completes with the sampled `POLLERR` in every mode, and socket opcodes fail with `ENOTSOCK`. A `POLL_ADD` with `IORING_POLL_ADD_LEVEL` that registers a waiter (multishot, or with `IOSQE_ASYNC`) completes with `EPERM`. | `fuse_dev_poll` reports `EPOLLERR` without a waiter. `__io_arm_poll_handler` completes an edge-triggered poll with that mask and fails a level-triggered one with `EINVAL`. |
 | `Kernel.Pause` while a task closes a ring with a non-interruptibly blocked worker | Known limit (pre-existing): `Ring.Release` waits on `inflightWG` and `stopSQPoll` uninterruptibly, so `Kernel.Pause` can hang until a worker blocked in a non-interruptible host call returns before checkpoint can proceed or time out. | Linux closes ring descriptors asynchronously without a userspace-visible global pause barrier. |
 
 ---
@@ -869,10 +877,10 @@ The table assigns liburing 2.9 `test/` programs to the milestone that must make 
 | Axis | Source | Size on `darwin/arm64` |
 | :--- | :--- | ---: |
 | Opcode | `IORING_REGISTER_PROBE` on a live ring. `TestIOUringOffTaskMatrixBuilderCoverage` fails when an opcode has no entry in `offTaskBuilders`. | 61 opcodes, 73 SQE variants |
-| File kind | `socket(2)` probes over every family, type, and candidate protocol; directory walks of `/proc`, `/proc/[pid]`, `/proc/[pid]/task/[tid]`, `/sys`, `/dev`, cgroup2, and `bpf`; the manual list in `offTaskStaticKinds`; and the host-backed kinds in `iouring_offtask_hostfs_xplat_test.go`. | 360 kinds |
+| File kind | `socket(2)` probes over every family, type, and candidate protocol; directory walks of `/proc`, `/proc/[pid]`, `/sys`, `/dev`, cgroup2, and `bpf`; one directory cell for `/proc/[pid]/task/[tid]`; the manual list in `offTaskStaticKinds`; and the host-backed kinds in `iouring_offtask_hostfs_xplat_test.go`. | 368 kinds |
 | Mode | `offTaskModes`: inline, `IOSQE_ASYNC`, SQPOLL, SQPOLL with `IOSQE_ASYNC`, a linked chain with `IOSQE_ASYNC`, a linked chain under SQPOLL, and a registered personality with `IOSQE_ASYNC`. | 7 modes |
 
-One run executes 26,240 cells per mode and 183,680 cells in total, in about 10 seconds under `-race`. Each mode boots its own kernel and runs as a parallel subtest.
+One run executes 26,816 cells per mode and 187,712 cells in total, in about 10 seconds under `-race`. Each mode boots its own kernel and runs as a parallel subtest.
 
 #### Cell Contract
 
@@ -880,28 +888,33 @@ Each cell opens a fresh instance of its kind, submits its SQE chain, and obeys t
 
 | Rule | Failure Condition |
 | :--- | :--- |
-| One terminal CQE per SQE | A missing, duplicated, or unexpected `user_data`. |
-| Correct setup | A setup step fails unexpectedly. Each batch clears the fixed-file slots, so no cell reads a file from an earlier batch. |
-| Linux-plausible result | A negative result outside the Linux errno range (above 133). |
+| One terminal CQE per SQE | A missing, duplicated, or unexpected `user_data`. `user_data` carries the batch, so a CQE of an earlier batch fails. |
+| Correct setup | A setup step fails, or a CQE that setup did not submit arrives. Each batch clears the fixed-file slots, so no cell reads a file from an earlier batch. |
+| Independent inputs | Each cell owns its buffer groups and its xattr name, so its result does not depend on the order of other cells. |
+| Linux-plausible result | A negative result below `-133`, the largest Linux errno. |
+| Required result | A cell that names its result gets another. `FIXED_FD_INSTALL` requires `EBADF` for an `io_uring` file and `EPERM` under a personality. |
 | No Sentry panic | Any panic in the engine, an opcode, or a filesystem. |
-| Bounded completion | A request that ignores `ASYNC_CANCEL` with `CANCEL_ANY` and `CANCEL_ALL` for 5 seconds. Requests that are still pending after the batch is idle (two empty 5 ms reaps with zero workers) are cancelled; `ECANCELED` is a valid result. |
+| Bounded completion | A request that ignores `ASYNC_CANCEL` with `CANCEL_ANY` and `CANCEL_ALL` for 5 seconds. Requests that are still pending after the batch is idle (every SQE consumed, and two empty 5 ms reaps with zero workers) are cancelled; `ECANCELED` is a valid result. |
+| No wait for deterministic opcodes | An opcode in `offTaskDeterministicOps` (`NOP`, `CLOSE`, `FILES_UPDATE`, and others that never wait) is still pending when the batch is cancelled, although its predecessors completed. |
 
-The cells that complete with `ECANCELED` are the same in every mode: `FUTEX_WAIT` and the `LINK_TIMEOUT` chain by design, and reads, receives, and polls on kinds that never become ready.
+`FUTEX_WAIT` completes with `ECANCELED` by design, as do reads, receives, and polls on kinds that never become ready. The `LINK_TIMEOUT` cell races a 1 ms timer against a `POLL_ADD`. The timer cancels the poll on a kind that is not ready, and the poll cancels the timer on a ready kind. A kind that becomes ready within 1 ms can produce either outcome.
+
+The harness releases what it creates after each test. It drops the root network namespace, which destroys the netstack, and releases the VFS. It then closes the borrowed hostfs workspace and `os.Root`, removes the host directories, and reports any error. `Kernel.Release` needs mounts that only the loader creates, so the harness does not call it. The CPU clock ticker of `Kernel.Start` has no stop function and stays parked. `TestIOUringHarnessReleasesHostResources` verifies that no TCP processor or workspace loop survives the cleanup.
 
 #### Registry Guards
 
-The kind axis is derived from registries where possible. The guards below fail when a registry grows beyond the matrix or a fixture drifts. Both filesystem guards read `vfs.FilesystemTypes`, which includes types registered without `AllowUserList`.
+The kind axis is derived from registries where possible. The guards below fail when a registry grows beyond the matrix or a fixture drifts. `testdata/offtask_registry.txt` is the one list of covered filesystem types, aliases, devices, socket providers, and netlink protocols. Both registry guards read it. They read `vfs.FilesystemTypes`, which includes types registered without `AllowUserList`, and `socket.ProviderTypes` and `netlink.Protocols`, which list the providers that the test binary links.
 
 | Guard | Location | Failure Condition |
 | :--- | :--- | :--- |
-| `TestIOUringOffTaskMatrixSocketGuard` | `iouring_offtask_kinds_xplat_test.go` | A protocol below 256, or its byte-swapped form, finds a socket implementation that the candidate protocols miss, or a family at or above `offTaskAFMax` succeeds. |
-| `TestIOUringOffTaskMatrixRegistries` | `iouring_offtask_kinds_xplat_test.go` | The filesystem types or devices of the matrix VFS differ from `offTaskMatrixFilesystems` or `offTaskMatrixDevices`. |
-| `TestOffTaskMatrixCoversKernelVFS` | `pkg/gvx/offtask_matrix_coverage_test.go` | `registerKernelVFS` registers a filesystem type or device that is absent from the copies of those lists, or a name in `kernelFilesystemAliases` resolves to a different implementation than its target. `TestOffTaskMatrixGapsDetectsUnlistedRegistration` proves that an unlisted dummy registration fails it. |
+| `TestIOUringOffTaskMatrixSocketGuard` | `iouring_offtask_kinds_xplat_test.go` | A protocol below 256, or its byte-swapped form, finds a socket implementation that the candidate protocols miss. A family at or above `offTaskAFMax` that succeeds also fails it. An `AF_INET` or `AF_INET6` socket is keyed by the protocol that `Socket.Type` reports, so UDP and ICMP datagram sockets are distinct kinds. |
+| `TestIOUringOffTaskMatrixRegistries` | `iouring_offtask_kinds_xplat_test.go` | The matrix kernel registers a filesystem type, device, socket provider, or netlink protocol that differs from the fixture. |
+| `TestOffTaskMatrixCoversKernelVFS` | `pkg/gvx/offtask_matrix_coverage_test.go` | `registerKernelVFS`, or a provider that `pkg/gvx` links, registers an entry that the fixture lacks. An alias must resolve to the same implementation as its target. `TestOffTaskMatrixGapsDetectsUnlistedRegistration` proves that an unlisted dummy registration, a false alias, and a missing provider fail it. |
 | `TestOffTaskMatrixEROFSFixture` | `pkg/oci/offtask_fixture_test.go` | `testdata/offtask_slots.erofs.gz` differs from the output of `oci.CompileTarToEROFS`. |
 
 #### Exclusions
 
-The matrix skips directory entries that it cannot open, `/proc` entries of other processes, the `/proc/self` and `/proc/thread-self` aliases, and entries below the walk depth (4 for `/proc`, 3 for `/sys`, 2 for `/dev`, 1 for cgroup2 and `bpf`). `/dev/net/tun` is present only when the netstack supports it. Refused opcodes (Section 11.7) are absent from the probe and therefore from the matrix.
+The matrix skips directory entries that it cannot open, `/proc` entries of other processes, and the `/proc/self` and `/proc/thread-self` aliases. It also skips entries below the walk depth: 4 for `/proc`, 3 for `/sys`, 2 for `/dev`, and 1 for cgroup2 and `bpf`. `/dev/net/tun` is present only when the netstack supports it. Refused opcodes (Section 11.7) are absent from the probe and therefore from the matrix.
 
 #### Extending the Matrix
 
@@ -910,7 +923,7 @@ Follow these steps to extend the matrix or to diagnose a divergence.
 1. Add a builder to `offTaskBuilders` for each new opcode; the coverage test names any opcode that lacks one.
 2. Add a kind to `offTaskStaticKinds` for each new anonymous file type.
 3. Register a new filesystem type or device in `setupOffTaskFilesystems`.
-4. Update both copies of the registry lists.
+4. Add the new entry to `testdata/offtask_registry.txt`.
 5. Add protocols to `offTaskCandidateProtocols` when the socket guard reports a missing implementation.
 6. Set `GVX_IOURING_MATRIX_DUMP` to a directory to write one `<mode>.tsv` result table per mode.
 7. Compare the off-task tables with `inline.tsv` to find divergences from inline execution.
