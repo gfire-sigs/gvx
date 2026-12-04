@@ -204,6 +204,29 @@ type ioUringTaskHarness struct {
 	task    *kernel.Task
 	pctx    *ioUringTestPlatformContext
 	scratch hostarch.Addr
+
+	// afterRelease runs in reverse order after the kernel and every mount
+	// are released. Host resources that a mount borrows, and the host
+	// directories behind them, are closed and removed here.
+	afterRelease []func() error
+	// hostDirs lists the host directories that offTaskHostDir created.
+	hostDirs []string
+}
+
+// onRelease registers fn to run after the kernel is released.
+func (h *ioUringTaskHarness) onRelease(fn func() error) {
+	h.afterRelease = append(h.afterRelease, fn)
+}
+
+// runAfterRelease runs the functions that onRelease registered and reports
+// their errors.
+func (h *ioUringTaskHarness) runAfterRelease(t *testing.T) {
+	for i := len(h.afterRelease) - 1; i >= 0; i-- {
+		if err := h.afterRelease[i](); err != nil {
+			t.Errorf("harness teardown: %v", err)
+		}
+	}
+	h.afterRelease = nil
 }
 
 func (h *ioUringTaskHarness) run(t *testing.T, fn func(*kernel.Task) error) {
@@ -310,6 +333,10 @@ func bootIOUringTestTask(t *testing.T, name string, opts ...ioUringBootOption) *
 		opt(&bootOpts)
 	}
 
+	// The first cleanup runs last, after the kernel is released.
+	h := &ioUringTaskHarness{}
+	t.Cleanup(func() { h.runAfterRelease(t) })
+
 	memFD, err := memutil.CreateMemFD(name, 0)
 	if err != nil {
 		t.Fatalf("CreateMemFD: %v", err)
@@ -365,6 +392,17 @@ func bootIOUringTestTask(t *testing.T, name string, opts ...ioUringBootOption) *
 	}); err != nil {
 		t.Fatalf("Kernel.Init: %v", err)
 	}
+	// Kernel.Release needs the mounts that the loader creates, which this
+	// harness does not, so release what the harness owns instead. This
+	// cleanup runs after the task exits and the mount namespace references
+	// below are dropped: the VFS, and the root network namespace, whose
+	// last reference destroys its netstack. The CPU clock ticker goroutine
+	// that Kernel.Start creates has no stop function and stays parked.
+	t.Cleanup(func() {
+		sctx := k.SupervisorContext()
+		k.RootNetworkNamespace().DecRef(sctx)
+		k.VFS().Release(sctx)
+	})
 
 	sctx := k.SupervisorContext()
 	vfsObj := k.VFS()
@@ -426,11 +464,9 @@ func bootIOUringTestTask(t *testing.T, name string, opts ...ioUringBootOption) *
 		k.WaitExited()
 	})
 
-	h := &ioUringTaskHarness{
-		k:    k,
-		task: tg.Leader(),
-		pctx: pctx,
-	}
+	h.k = k
+	h.task = tg.Leader()
+	h.pctx = pctx
 	h.run(t, func(task *kernel.Task) error {
 		addr, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
 			Length:   4 * uint64(hostarch.PageSize),

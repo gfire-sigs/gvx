@@ -41,7 +41,7 @@ const taskWorkInterruptBound = 2 * time.Second
 func TestIOUringSQPollTaskWorkIgnoresSyntheticInterrupt(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-sqpoll-taskwork-interrupt")
 	h.run(t, func(task *kernel.Task) error {
-		if err := setupOffTaskFilesystems(t, task); err != nil {
+		if err := setupOffTaskFilesystems(h, task); err != nil {
 			return err
 		}
 		mounts, err := mxOpen(task, "/proc/self/mounts", linux.O_RDONLY, 0)
@@ -116,7 +116,7 @@ func TestIOUringTaskWorkEnqueueDoesNotInterruptDrain(t *testing.T) {
 		if err := mxMkdirAll(task, "/mx"); err != nil {
 			return err
 		}
-		dir, err := offTaskHostDir(t, "rpcfs-hook")
+		dir, err := offTaskHostDir(h, "rpcfs-hook")
 		if err != nil {
 			return err
 		}
@@ -127,6 +127,7 @@ func TestIOUringTaskWorkEnqueueDoesNotInterruptDrain(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		h.onRelease(root.Close)
 		rfd, wfd, err := makeFileOpsPipeFDs(task, h.scratch+512, 0)
 		if err != nil {
 			return err

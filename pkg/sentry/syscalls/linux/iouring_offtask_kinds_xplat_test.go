@@ -190,7 +190,7 @@ func mxListDir(task *kernel.Task, path string) ([]mxEntry, error) {
 // pkg/gvx registerKernelVFS registers, and mounts them. Keep it in step with
 // registerKernelVFS; TestOffTaskMatrixCoversKernelVFS in pkg/gvx fails when a
 // type or device is added there but not listed in offTaskMatrixFilesystems.
-func setupOffTaskFilesystems(t *testing.T, task *kernel.Task) error {
+func setupOffTaskFilesystems(h *ioUringTaskHarness, task *kernel.Task) error {
 	k := task.Kernel()
 	vfsObj := k.VFS()
 	allow := &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true}
@@ -261,7 +261,7 @@ func setupOffTaskFilesystems(t *testing.T, task *kernel.Task) error {
 	}}); err != nil {
 		return err
 	}
-	return mountOffTaskHostFilesystems(t, task)
+	return mountOffTaskHostFilesystems(h, task)
 }
 
 // offTaskMatrixFilesystems lists the filesystem types that the matrix
@@ -309,7 +309,7 @@ func registeredDevices(vfsObj *vfs.VirtualFilesystem) ([]string, error) {
 func TestIOUringOffTaskMatrixRegistries(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-offtask-registries", withIOUringTestNetwork(t))
 	h.run(t, func(task *kernel.Task) error {
-		if err := setupOffTaskFilesystems(t, task); err != nil {
+		if err := setupOffTaskFilesystems(h, task); err != nil {
 			return err
 		}
 		vfsObj := task.Kernel().VFS()

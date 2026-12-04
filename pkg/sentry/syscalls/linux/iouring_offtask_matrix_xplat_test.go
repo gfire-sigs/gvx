@@ -542,7 +542,7 @@ func newOffTaskEnv(t *testing.T, mode offTaskMode) *offTaskEnv {
 		if err := ignoreMatrixSignals(task, h.scratch); err != nil {
 			return err
 		}
-		if err := setupOffTaskFilesystems(t, task); err != nil {
+		if err := setupOffTaskFilesystems(h, task); err != nil {
 			return err
 		}
 		var err error

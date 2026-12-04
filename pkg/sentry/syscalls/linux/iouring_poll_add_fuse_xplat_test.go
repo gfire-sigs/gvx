@@ -31,7 +31,7 @@ import (
 func TestIOUringPollAddUnmountedFUSE(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-poll-add-fuse", withIOUringTestNetwork(t))
 	h.run(t, func(task *kernel.Task) error {
-		if err := setupOffTaskFilesystems(t, task); err != nil {
+		if err := setupOffTaskFilesystems(h, task); err != nil {
 			return err
 		}
 		ring, err := newTaskRingHelper(task, h.scratch, 8, 0)

@@ -22,7 +22,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -55,15 +54,16 @@ func registerOffTaskHostFilesystems(vfsObj *vfs.VirtualFilesystem) {
 	vfsObj.MustRegisterFilesystemType(erofs.Name, erofs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
 }
 
-// offTaskHostDir returns a new host directory that the test removes at the
-// end. Removal is best effort because a Windows handle that the kernel still
-// holds blocks it.
-func offTaskHostDir(t *testing.T, name string) (string, error) {
+// offTaskHostDir returns a new host directory. The harness removes it after
+// it releases the kernel, so no mount holds a handle inside it, and reports
+// a removal error.
+func offTaskHostDir(h *ioUringTaskHarness, name string) (string, error) {
 	dir, err := os.MkdirTemp("", "gvx-offtask-"+name+"-")
 	if err != nil {
 		return "", err
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	h.hostDirs = append(h.hostDirs, dir)
+	h.onRelease(func() error { return os.RemoveAll(dir) })
 	return dir, nil
 }
 
@@ -103,9 +103,9 @@ func populateVFSSlots(task *kernel.Task, dir string) error {
 
 // mountOffTaskHostFilesystems mounts hostfs, ext4lite, rpcfs, erofs, and an
 // overlay with an erofs lower layer, as the sandbox root uses.
-func mountOffTaskHostFilesystems(t *testing.T, task *kernel.Task) error {
+func mountOffTaskHostFilesystems(h *ioUringTaskHarness, task *kernel.Task) error {
 	// hostfs over a host directory.
-	hostDir, err := offTaskHostDir(t, "hostfs")
+	hostDir, err := offTaskHostDir(h, "hostfs")
 	if err != nil {
 		return err
 	}
@@ -120,12 +120,13 @@ func mountOffTaskHostFilesystems(t *testing.T, task *kernel.Task) error {
 		InternalMount: true,
 		InternalData:  hostfs.InternalFilesystemOptions{Workspace: ws},
 	}}); err != nil {
-		_ = ws.Close()
-		return fmt.Errorf("mount hostfs: %w", err)
+		return errors.Join(fmt.Errorf("mount hostfs: %w", err), ws.Close())
 	}
+	// The mount borrows the workspace; close it after the mount is gone.
+	h.onRelease(ws.Close)
 
 	// ext4lite over a new image file.
-	imgDir, err := offTaskHostDir(t, "ext4lite")
+	imgDir, err := offTaskHostDir(h, "ext4lite")
 	if err != nil {
 		return err
 	}
@@ -140,15 +141,15 @@ func mountOffTaskHostFilesystems(t *testing.T, task *kernel.Task) error {
 	if err := mxMount(task, ext4lite.Name, mxExt4, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{
 		InternalData: ext4lite.InternalFilesystemOptions{Volume: vol, UniqueID: mxExt4},
 	}}); err != nil {
-		_ = vol.Close()
-		return fmt.Errorf("mount ext4lite: %w", err)
+		return errors.Join(fmt.Errorf("mount ext4lite: %w", err), vol.Close())
 	}
+	// The filesystem owns vol and closes it at release.
 	if err := populateVFSSlots(task, mxExt4); err != nil {
 		return err
 	}
 
 	// rpcfs over a client that serves a host directory.
-	rpcDir, err := offTaskHostDir(t, "rpcfs")
+	rpcDir, err := offTaskHostDir(h, "rpcfs")
 	if err != nil {
 		return err
 	}
@@ -159,12 +160,14 @@ func mountOffTaskHostFilesystems(t *testing.T, task *kernel.Task) error {
 	if err != nil {
 		return err
 	}
+	// The client borrows root; close it after the mount is gone.
+	h.onRelease(root.Close)
 	if err := mountRPCFS(task, &offTaskRPCClient{root: root}, mxRPCFS); err != nil {
 		return fmt.Errorf("mount rpcfs: %w", err)
 	}
 
 	// erofs from a compiled tar layer, and an overlay over it.
-	if err := mountOffTaskEROFS(t, task); err != nil {
+	if err := mountOffTaskEROFS(h, task); err != nil {
 		return fmt.Errorf("mount erofs: %w", err)
 	}
 	for _, d := range []string{mxTmp + "/erofs-upper", mxTmp + "/erofs-work", mxEROFSOvl} {
@@ -187,8 +190,8 @@ func mountOffTaskHostFilesystems(t *testing.T, task *kernel.Task) error {
 const offTaskEROFSFixture = "testdata/offtask_slots.erofs.gz"
 
 // mountOffTaskEROFS mounts the committed EROFS image at mxEROFS.
-func mountOffTaskEROFS(t *testing.T, task *kernel.Task) error {
-	dir, err := offTaskHostDir(t, "erofs")
+func mountOffTaskEROFS(h *ioUringTaskHarness, task *kernel.Task) error {
+	dir, err := offTaskHostDir(h, "erofs")
 	if err != nil {
 		return err
 	}
