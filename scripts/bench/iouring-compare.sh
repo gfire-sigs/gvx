@@ -21,6 +21,7 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 log=""
 input=""
+status=0
 
 while getopts "f:o:h" opt; do
 	case "$opt" in
@@ -50,7 +51,21 @@ if [ -z "$input" ]; then
 	input=$log
 fi
 
-awk '
+if [ ! -r "$input" ]; then
+	echo "iouring-compare.sh: cannot read $input" >&2
+	exit 2
+fi
+if [ "$status" -eq 0 ] && grep -qE "^(--- )?FAIL" "$input"; then
+	echo "iouring-compare.sh: $input records a test failure; the tables can be partial." >&2
+	status=1
+fi
+
+# Plain sh has no pipefail, so each stage writes a file and the script checks
+# its status.
+tables=$(mktemp "${TMPDIR:-/tmp}/iouring-tables.XXXXXX")
+trap 'rm -f "$tables"' EXIT
+
+if ! awk '
 function base(b) { sub(/\+uring$/, "", b); return b }
 function fields(s,    n, i, kv, toks) {
 	delete f
@@ -66,7 +81,7 @@ function ratio(a, b) { return (b > 0) ? sprintf("%.2f", a / b) : "n/a" }
 /MBSUMMARY / {
 	fields(substr($0, index($0, "MBSUMMARY ") + 10))
 	k = base(f["backend"]) SUBSEP f["iouring"] SUBSEP f["name"]
-	ns[k] = f["median_ns_per_op"]; cpu[k] = f["median_cpu_pct"]
+	ns[k] = f["median_ns_per_op"]; cpu[k] = f["median_cpu_pct"]; records++
 	if ("baseline" in f) pair[base(f["backend"]) SUBSEP f["name"]] = f["baseline"]
 	names[f["name"]] = 1; backends[base(f["backend"])] = 1
 	next
@@ -74,12 +89,16 @@ function ratio(a, b) { return (b > 0) ? sprintf("%.2f", a / b) : "n/a" }
 /MBRESULT / && /median_ns=/ {
 	fields(substr($0, index($0, "MBRESULT ") + 9))
 	k = base(f["backend"]) SUBSEP f["iouring"] SUBSEP f["name"]
-	ns[k] = f["median_ns"]; cpu[k] = ""
+	ns[k] = f["median_ns"]; cpu[k] = ""; records++
 	names[f["name"]] = 1; backends[base(f["backend"])] = 1
 	next
 }
 /MBSKIP / { skips++ }
 END {
+	if (records == 0) {
+		print "iouring-compare.sh: no MBSUMMARY or cold-start MBRESULT lines in the input" > "/dev/stderr"
+		exit 3
+	}
 	print "Table 1: uring_ case against its baseline, io_uring on (median ns per op; ratio = case / baseline)"
 	printf "%-10s %-28s %-15s %14s %14s %7s %9s %9s\n", "backend", "case", "baseline", "case_ns", "base_ns", "ratio", "case_cpu%", "base_cpu%"
 	for (pk in pair) {
@@ -103,9 +122,15 @@ END {
 	print "  go test -count=10 -run \"^$\" -bench \"IOUring|Syscall\" -benchmem ./pkg/sentry/syscalls/linux/ > new.txt"
 	print "  benchstat old.txt new.txt"
 }
-' "$input" | {
-	# Sort the rows of each table, and keep headers and notes in place.
-	awk '
+' "$input" >"$tables"; then
+	echo "iouring-compare.sh: cannot parse $input" >&2
+	# Report the test failure first when there is one.
+	[ "$status" -ne 0 ] && exit "$status"
+	exit 2
+fi
+
+# Sort the rows of each table, and keep headers and notes in place.
+if ! awk '
 	/^Table / || /^backend / || /^$/ || /^Skipped/ || /^For / || /^  / { flush(); print; next }
 	{ rows[++n] = $0 }
 	function flush(   i, j, t) {
@@ -114,5 +139,12 @@ END {
 		n = 0
 	}
 	END { flush() }
-	'
-}
+	' "$tables"; then
+	echo "iouring-compare.sh: cannot format the tables" >&2
+	exit 2
+fi
+
+if [ "$status" -ne 0 ]; then
+	echo "iouring-compare.sh: TestE2EMicroBench failed with status $status" >&2
+fi
+exit "$status"
