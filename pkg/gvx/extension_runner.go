@@ -334,7 +334,13 @@ func (s *Sandbox) closeExtensionHelpers() error {
 	return errors.Join(errs...)
 }
 
-func (s *Sandbox) stopKernelForExtensionClose(stopTimeout time.Duration) error {
+// stopRunForClose stops a Run in progress before Close releases resources.
+// It wakes a paused kernel, aborts pending extension work, SIGKILLs every
+// guest thread group, and waits until Run returns (runDone). Run joins
+// io_uring (iouring.Shutdown) before it returns, so no engine goroutine
+// touches the MemoryFile afterwards. It returns an error when Run does not
+// return within stopTimeout; the caller must then keep every resource.
+func (s *Sandbox) stopRunForClose(stopTimeout time.Duration) error {
 	s.mu.Lock()
 	runStarted := s.runStarted
 	readyCh := s.kernelReady
@@ -385,7 +391,7 @@ func (s *Sandbox) stopKernelForExtensionClose(stopTimeout time.Duration) error {
 	case <-doneCh:
 		return nil
 	case <-timer.C:
-		return fmt.Errorf("gvx: guest kernel did not exit within %s during extension teardown", stopTimeout)
+		return fmt.Errorf("gvx: guest kernel did not exit within %s during close", stopTimeout)
 	}
 }
 
@@ -424,7 +430,7 @@ func (s *Sandbox) closeControlEndpoints() []error {
 // and releases s.mu before calling closeWithExtensions.
 func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Duration) error {
 	// Phase 1: wake paused kernel, abort pending extension work, kill guest tasks.
-	stopErr := s.stopKernelForExtensionClose(stopTimeout)
+	stopErr := s.stopRunForClose(stopTimeout)
 	if stopErr != nil {
 		// Outcome 2: kernel did not stop within timeout. Close extensions with
 		// guestUnmapped=false, close control endpoints, retain platform, memory,
