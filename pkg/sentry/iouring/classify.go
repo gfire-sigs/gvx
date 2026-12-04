@@ -221,3 +221,23 @@ func classifyWithModeAndFS(ctx context.Context, file *vfs.FileDescription, desc 
 	ft := mode & linux.S_IFMT
 	return classifyTarget(mode, fsName, desc, asyncFlag), ft == linux.S_IFREG, ft == linux.S_IFSOCK, fsName
 }
+
+// armsPollFirst reports whether a request on a pollable file arms readiness
+// before its first issue. Linux v6.12 io_wq_submit_work does so for IOSQE_ASYNC
+// REQ_F_APOLL_MULTISHOT requests on files with O_NONBLOCK or FMODE_NOWAIT.
+// Every sitePoll file supports non-blocking issue, so this test needs only
+// the SQE. Other IOSQE_ASYNC requests attempt the operation first.
+func armsPollFirst(sqe *linux.IOUringSqe) bool {
+	if sqe.Flags&linux.IOSQE_ASYNC == 0 {
+		return false
+	}
+	switch sqe.Opcode {
+	case linux.IORING_OP_RECV, linux.IORING_OP_RECVMSG:
+		return sqe.IoPrio&linux.IORING_RECV_MULTISHOT != 0
+	case linux.IORING_OP_ACCEPT:
+		return sqe.IoPrio&linux.IORING_ACCEPT_MULTISHOT != 0
+	case linux.IORING_OP_READ_MULTISHOT:
+		return true
+	}
+	return false
+}

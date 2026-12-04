@@ -1010,23 +1010,23 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 		case sitePoll:
-			if asyncFlag && cur.desc.PollMask == 0 && pollMask == 0 {
-				if cur.ownerTaskCtx == nil {
-					if sub != nil {
-						cur.finishFromIssuingTimer(ctx, Result{Err: linuxerr.EAGAIN})
-					} else {
-						cur.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
-					}
-				} else if cur.tryEnqueueFromIssuing() {
+			switch {
+			case !asyncFlag || armsPollFirst(&cur.SQE):
+				cur.armPollTarget(ctx, pollFile, pollMask)
+			case cur.ownerTaskCtx == nil:
+				if sub != nil {
+					cur.finishFromIssuingTimer(ctx, Result{Err: linuxerr.EAGAIN})
+				} else {
+					cur.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
+				}
+			default:
+				// Attempt once from task work, as Linux io_wq_submit_work
+				// does. runQueuedTaskWork arms readiness only on
+				// ErrWouldBlock, so a terminal opcode error wins over an
+				// EventRegister failure.
+				if cur.tryEnqueueFromIssuing() {
 					cur.ownerTaskCtx.enqueue(cur, t != nil)
 				}
-			} else {
-				if asyncFlag {
-					// Make one non-blocking attempt from task work after the
-					// waiter is registered, as Linux io_wq_submit_work does.
-					cur.MarkRetryPending()
-				}
-				cur.armPollTarget(ctx, pollFile, pollMask)
 			}
 		default:
 			cur.dispatchWorker(ctx)
@@ -1455,19 +1455,17 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			}
 		}
 	case sitePoll:
-		if asyncFlag && req.desc.PollMask == 0 && pollMask == 0 {
-			if req.ownerTaskCtx == nil {
-				req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EAGAIN}, true, q)
-			} else if req.tryEnqueueFromIssuing() {
+		switch {
+		case !asyncFlag || armsPollFirst(&req.SQE):
+			req.armPollTarget(issueCtx, pollFile, pollMask)
+		case req.ownerTaskCtx == nil:
+			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EAGAIN}, true, q)
+		default:
+			// Attempt once from task work before arming; see
+			// issueChainFromSubmitterBatch.
+			if req.tryEnqueueFromIssuing() {
 				req.ownerTaskCtx.enqueue(req, ownerTask != nil)
 			}
-		} else {
-			if asyncFlag {
-				// Make one non-blocking attempt from task work after the
-				// waiter is registered, as Linux io_wq_submit_work does.
-				req.MarkRetryPending()
-			}
-			req.armPollTarget(issueCtx, pollFile, pollMask)
 		}
 	default:
 		req.dispatchWorker(ctx)

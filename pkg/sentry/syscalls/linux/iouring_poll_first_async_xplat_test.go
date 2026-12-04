@@ -86,16 +86,34 @@ func putMsghdr(task *kernel.Task, addr, buf hostarch.Addr, length uint64) (hosta
 }
 
 // TestIOUringPollFirstWithAsync verifies IORING_RECVSEND_POLL_FIRST and
-// IORING_ACCEPT_POLL_FIRST with and without IOSQE_ASYNC. Linux returns
+// IORING_ACCEPT_POLL_FIRST with and without IOSQE_ASYNC, and multishot RECV
+// with IOSQE_ASYNC. Linux returns
 // -EAGAIN from the first issue and arms poll, so a request on a file that is
 // not ready waits for readiness and only then reports its result, even
 // ENOTSOCK. io_recv, io_recvmsg, and io_accept test POLL_FIRST before they
 // resolve the socket; io_send and io_sendmsg resolve the socket first. A file
 // that is already ready proceeds at once.
+//
+// Each dispatch path runs the cases: io_uring_enter, the SQPOLL thread, and
+// a linked successor of an asynchronous head (issueDeferredFollowUp).
 func TestIOUringPollFirstWithAsync(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-poll-first-async")
-	h.run(t, func(task *kernel.Task) error {
-		ring, err := newTaskRingHelper(task, h.scratch, 8, 0)
+	for _, dispatch := range []string{"submit", "sqpoll", "linked"} {
+		t.Run(dispatch, func(t *testing.T) {
+			h.run(t, func(task *kernel.Task) error {
+				return runPollFirstCases(task, h.scratch, dispatch)
+			})
+		})
+	}
+}
+
+func runPollFirstCases(task *kernel.Task, scratch hostarch.Addr, dispatch string) error {
+	{
+		var flags uint32
+		if dispatch == "sqpoll" {
+			flags = linux.IORING_SETUP_SQPOLL
+		}
+		ring, err := newTaskRingHelper(task, scratch, 8, flags)
 		if err != nil {
 			return err
 		}
@@ -271,7 +289,7 @@ func TestIOUringPollFirstWithAsync(t *testing.T) {
 
 		// ACCEPT waits for a connection, and proceeds at once when one is
 		// pending.
-		listener, err := createListeningAbstractUnixSocket(task, addrScratch, "poll-first-wait")
+		listener, err := createListeningAbstractUnixSocket(task, addrScratch, "poll-first-wait-"+dispatch)
 		if err != nil {
 			return err
 		}
@@ -279,24 +297,56 @@ func TestIOUringPollFirstWithAsync(t *testing.T) {
 			name: "ACCEPT POLL_FIRST async on listener without connection",
 			sqe:  async(acceptFirst(listener)),
 			trigger: func() error {
-				_, err := connectAbstractUnixSocket(task, addrScratch, "poll-first-wait")
+				_, err := connectAbstractUnixSocket(task, addrScratch, "poll-first-wait-"+dispatch)
 				return err
 			},
 			want: wantFD,
 		})
-		ready, err := createListeningAbstractUnixSocket(task, addrScratch, "poll-first-ready")
+		ready, err := createListeningAbstractUnixSocket(task, addrScratch, "poll-first-ready-"+dispatch)
 		if err != nil {
 			return err
 		}
-		if _, err := connectAbstractUnixSocket(task, addrScratch, "poll-first-ready"); err != nil {
+		if _, err := connectAbstractUnixSocket(task, addrScratch, "poll-first-ready-"+dispatch); err != nil {
 			return err
 		}
 		cases = append(cases, pollFirstCase{name: "ACCEPT POLL_FIRST async on listener with connection", sqe: async(acceptFirst(ready)), want: wantFD})
 
+		// A multishot RECV with IOSQE_ASYNC arms readiness before its
+		// first issue, as Linux io_wq_submit_work does for
+		// REQ_F_APOLL_MULTISHOT. With an empty buffer group it fails with
+		// ENOBUFS only once data arrives. POLL_FIRST does not delay the
+		// issue after arming.
+		const emptyGroup = 77
+		for _, pf := range []uint16{0, linux.IORING_RECVSEND_POLL_FIRST} {
+			for _, ready := range []bool{false, true} {
+				a, b, err := newPair()
+				if err != nil {
+					return err
+				}
+				sqe := liburingPrepRecv(a, 0, 0, 0)
+				sqe.ioPrio = linux.IORING_RECV_MULTISHOT | pf
+				sqe.flags = linux.IOSQE_BUFFER_SELECT
+				sqe.bufIndex = emptyGroup
+				c := pollFirstCase{
+					name: fmt.Sprintf("multishot RECV ioprio %#x async on socket (data %t)", sqe.ioPrio, ready),
+					sqe:  async(sqe),
+					want: wantRes(-int32(linuxerr.ENOBUFS.Errno())),
+				}
+				if ready {
+					if err := writeFD(task, b, []byte("ready")); err != nil {
+						return err
+					}
+				} else {
+					c.trigger = func() error { return writeFD(task, b, []byte("ping")) }
+				}
+				cases = append(cases, c)
+			}
+		}
+
 		for i, c := range cases {
 			sqe := c.sqe
 			sqe.userData = uint64(100 + i)
-			if err := ring.submitOnly(sqe); err != nil {
+			if err := submitPollFirst(task, ring, sqe, dispatch == "linked", mem+0xf00); err != nil {
 				return fmt.Errorf("%s: %w", c.name, err)
 			}
 			if c.trigger != nil {
@@ -325,5 +375,35 @@ func TestIOUringPollFirstWithAsync(t *testing.T) {
 			}
 		}
 		return nil
-	})
+	}
+}
+
+// submitPollFirst submits sqe. When linked is set, it first submits a READ
+// with IOSQE_ASYNC and IOSQE_IO_LINK on a pipe that holds data, so sqe runs as
+// the successor of an asynchronous head, and it consumes the head's CQE.
+func submitPollFirst(task *kernel.Task, ring *taskRingHelper, sqe rawIOUringSQE, linked bool, buf hostarch.Addr) error {
+	if !linked {
+		return ring.submitOnly(sqe)
+	}
+	rfd, wfd, err := makeFileOpsPipeFDs(task, buf, 0)
+	if err != nil {
+		return err
+	}
+	if err := writeFD(task, wfd, []byte("head")); err != nil {
+		return err
+	}
+	head := liburingPrepRead(rfd, buf, 4, ^uint64(0))
+	head.flags = linux.IOSQE_ASYNC | linux.IOSQE_IO_LINK
+	head.userData = 1
+	if err := ring.submitBatch([]rawIOUringSQE{head, sqe}); err != nil {
+		return err
+	}
+	cqe, err := waitOneBounded(ring, 2*time.Second)
+	if err != nil {
+		return fmt.Errorf("no head CQE: %w", err)
+	}
+	if cqe.UserData != 1 || cqe.Res != 4 {
+		return fmt.Errorf("head CQE = %+v, want user_data 1 and res 4", cqe)
+	}
+	return nil
 }

@@ -687,6 +687,14 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 		return
 	}
 
+	// A task-bound route (a socket under SQPOLL or a linked successor off
+	// the owner task) reaches task work before it arms readiness. Arm here
+	// when Linux arms before the first issue (armsPollFirst).
+	if !req.PollArmed() && req.dispatchedSite == sitePoll && armsPollFirst(&req.SQE) {
+		req.armPollTarget(t, nil, 0)
+		return
+	}
+
 	// Clear req.woken before Issue while req.waitEntry stays registered on
 	// req.file so any NotifyEvent arriving during Issue or before rearmPoll
 	// publishes reqArmed is observed (lost-wake-free retry invariant N1).

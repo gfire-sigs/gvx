@@ -157,6 +157,14 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 	}
 }
 
+// PollArmed reports whether req has registered its readiness waiter. It
+// mirrors Linux REQ_F_POLLED: an issue after arming skips POLL_FIRST.
+//
+// Precondition: caller owns req in reqIssuing state.
+func (req *Request) PollArmed() bool {
+	return req.waitRegistered.Load() != 0
+}
+
 // rearmPoll parks req back into reqArmed after a task-work retry returns
 // ErrWouldBlock, keeping req.waitEntry continuously registered on req.file.
 //
