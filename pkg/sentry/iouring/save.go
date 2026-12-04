@@ -226,7 +226,7 @@ func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) e
 
 		timer := time.NewTimer(rem)
 		// A running body can become interruptible after it starts (an OPENAT
-		// that reaches an existing FIFO), so poll interruptForQuiesce again.
+		// that reaches a FIFO open wait), so poll interruptForQuiesce again.
 		repoll := time.NewTimer(min(rem, quiesceRepollInterval))
 		var ctxDone <-chan struct{}
 		if ctx != nil {

@@ -146,13 +146,15 @@ type OpDesc struct {
 	// SideEffectReporter), so an interruption error without a mark proves
 	// that the body changed nothing and may run again. Nil means false.
 	QuiesceTracked func(req *Request) bool
-	// QuiesceAbortable reports whether checkpoint quiesce may soft-interrupt
-	// the running body of a request that is neither checkpoint-restartable
-	// nor tracked (Section 9.2). It returns true only while an interruption
-	// error of the body proves zero side effects, but a requeue is unsound
-	// because the body already resolved its target. Quiesce then completes the
-	// request with EINTR before the save. Nil means false.
-	QuiesceAbortable func(req *Request) bool
+	// QuiesceAbortableWait reports whether a wait of the running body on w
+	// may be soft-interrupted by checkpoint quiesce although the request is
+	// neither checkpoint-restartable nor tracked (Section 9.2). It returns
+	// true only for a wait that has no side effect and that a signal would
+	// also end with EINTR. A requeue is unsound because the body already
+	// resolved its target, so quiesce completes the request with EINTR before
+	// the save. The worker context evaluates it in BlockOn on the body's own
+	// goroutine. Nil means no abortable wait.
+	QuiesceAbortableWait func(w waiter.Waitable) bool
 }
 
 // SideEffectReporter is implemented by a vfs.FilesystemImpl whose operations

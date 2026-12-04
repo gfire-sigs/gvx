@@ -406,11 +406,22 @@ func (req *Request) quiesceInterruptible() bool {
 	return req.isCheckpointRestartable() || req.isQuiesceTracked() || req.isQuiesceAbortable()
 }
 
-// isQuiesceAbortable reports whether the opcode of req declares through
-// OpDesc.QuiesceAbortable that its running body may be interrupted with no
+// isQuiesceAbortable reports whether the running body of req blocks in a wait
+// that OpDesc.QuiesceAbortableWait accepts, so it may be interrupted with no
 // side effect but must not run again.
 func (req *Request) isQuiesceAbortable() bool {
-	return req != nil && req.desc.QuiesceAbortable != nil && req.desc.QuiesceAbortable(req)
+	if req == nil {
+		return false
+	}
+	wctx := req.workerCtx.Load()
+	return wctx != nil && wctx.inAbortableWait.Load() != 0
+}
+
+// newRequestWorkerContext returns a worker context for one attempt of req.
+func newRequestWorkerContext(req *Request) *workerContext {
+	wctx := newWorkerContext(&req.id)
+	wctx.abortableWait = req.desc.QuiesceAbortableWait
+	return wctx
 }
 
 // isQuiesceTracked reports whether the opcode of req declares through
@@ -1123,7 +1134,7 @@ func (req *Request) dispatchWorker(ctx context.Context) {
 		req.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
 		return
 	}
-	wctx := newWorkerContext(&req.id)
+	wctx := newRequestWorkerContext(req)
 	req.workerCtx.Store(wctx)
 	if !req.tryQueueFromIssuing() {
 		return
@@ -1154,7 +1165,7 @@ func (req *Request) runOnWorker() {
 	}
 	wctx := req.workerCtx.Load()
 	if wctx == nil {
-		wctx = newWorkerContext(&req.id)
+		wctx = newRequestWorkerContext(req)
 		req.workerCtx.Store(wctx)
 	}
 	// Non-blocking ClassInline opcodes dispatched with IOSQE_ASYNC (such as
@@ -1231,7 +1242,7 @@ func (req *Request) runOnWorker() {
 	// requeued as well. A tracked filesystem returns an interruption error
 	// after a mark only on abandonment, which cancellation handles below; if a
 	// marked body still unwinds here, complete it with EINTR before the save
-	// rather than run it twice. An abortable body (QuiesceAbortable) already
+	// rather than run it twice. An abortable body (QuiesceAbortableWait) already
 	// resolved its target, so a requeue could reach a different inode; it also
 	// completes with EINTR.
 	isQuiesceInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||

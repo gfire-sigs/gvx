@@ -39,9 +39,8 @@ import (
 )
 
 // vetoWaitInterruptibleWorkers waits until k has want running io_uring
-// workers that checkpoint quiesce may soft-interrupt. An OPENAT on an existing
-// FIFO counts once it resolved the path and set existingFIFO, right before the
-// FIFO wait.
+// workers that checkpoint quiesce may soft-interrupt. An OPENAT with O_CREAT
+// or O_TRUNC counts while it blocks in the FIFO open wait for its peer.
 func vetoWaitInterruptibleWorkers(t *testing.T, k *kernel.Kernel, want int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -241,8 +240,8 @@ func testIOUringCheckpointFIFOCreateOpenEINTR(t *testing.T, rename bool) {
 		}
 		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, linux.O_WRONLY|linux.O_CREAT|linux.O_TRUNC)
 	})
-	// The worker resolved the FIFO before it becomes interruptible, so the
-	// guest may change the name from here on.
+	// The worker counts only inside the FIFO open wait, after it resolved
+	// the FIFO, so the guest may change the name from here on.
 	vetoWaitInterruptibleWorkers(t, h.k, 1)
 
 	if rename {

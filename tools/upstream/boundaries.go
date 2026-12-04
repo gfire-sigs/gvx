@@ -794,6 +794,14 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{
+		// fifo_open_wait_xplat.go exposes the FIFO open peer wait to io_uring
+		// checkpoint quiesce.
+		pkg:       "pkg/sentry/kernel/pipe",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/waiter"},
+		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
+	},
+	{
 		pkg:       "pkg/sentry/kernel/shm",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/atomicbitops"},

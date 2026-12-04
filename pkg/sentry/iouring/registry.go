@@ -1224,8 +1224,8 @@ type Stats struct {
 	Workers     int
 	SQPollRings int
 	// InterruptibleWorkers counts running workers whose body checkpoint
-	// quiesce may soft-interrupt now. An OPENAT on an existing FIFO joins it
-	// after it resolves the path (Section 9.2.2).
+	// quiesce may soft-interrupt now. An OPENAT with O_CREAT or O_TRUNC joins
+	// it while it blocks in a FIFO open wait (Section 9.2.2).
 	InterruptibleWorkers int
 }
 

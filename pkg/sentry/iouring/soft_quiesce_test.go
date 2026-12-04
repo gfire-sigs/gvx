@@ -24,6 +24,7 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 // sideEffectTracker mirrors rpcfs.SideEffectTracker. The engine cannot import
@@ -177,12 +178,25 @@ func TestQuiesceSoftInterruptCompletesEINTRAfterSideEffect(t *testing.T) {
 	})
 }
 
+// abortableTestWait is a waitable that never becomes ready. The abortable test
+// opcode declares a wait on it abortable.
+type abortableTestWait struct {
+	waiter.Queue
+}
+
+func (*abortableTestWait) Readiness(waiter.EventMask) waiter.EventMask { return 0 }
+
+func (w *abortableTestWait) EventRegister(e *waiter.Entry) error {
+	w.Queue.EventRegister(e)
+	return nil
+}
+
 // TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker verifies Section
-// 9.2.2: a non-idempotent body declares QuiesceAbortable only after it
-// resolved its target and entered a wait without side effects. Quiesce
-// re-polls until the predicate holds, soft-interrupts the body, and completes
-// the request with -EINTR before the save. It never requeues the body, because
-// a requeue would resolve the target again.
+// 9.2.2: a non-idempotent body becomes interruptible only while it blocks in
+// a wait that OpDesc.QuiesceAbortableWait accepts. Quiesce re-polls until the
+// body enters that wait, soft-interrupts it, and completes the request with
+// -EINTR before the save. It never requeues the body, because a requeue would
+// resolve the target again.
 func TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, k, _, _ := newTestEnv(t, "iouring-soft-abortable")
@@ -195,29 +209,27 @@ func TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker(t *testing.T) {
 		r, _ := FromFile(rfd)
 		view := mapGuestRingView(t, ctx, rfd, params)
 
-		var (
-			attempts atomic.Int32
-			resolved atomic.Bool
-		)
+		var attempts atomic.Int32
 		entered := make(chan struct{})
+		wait := &abortableTestWait{}
 		const ud = 0x52
 		req := &Request{
 			ring: r,
 			SQE:  linux.IOUringSqe{UserData: ud},
 			desc: OpDesc{
-				Name:             "RESOLVED_FIFO_OPEN",
-				Class:            ClassWorker,
-				QuiesceAbortable: func(*Request) bool { return resolved.Load() },
+				Name:  "RESOLVED_FIFO_OPEN",
+				Class: ClassWorker,
+				QuiesceAbortableWait: func(w waiter.Waitable) bool {
+					return w == waiter.Waitable(wait)
+				},
 				Issue: func(ic *IssueContext, _ *Request) Result {
 					attempts.Add(1)
 					close(entered)
 					// Resolution runs without interruption and ends after
-					// quiesce started, so quiesce must re-poll the predicate.
+					// quiesce started, so quiesce must re-poll the wait.
 					time.Sleep(25 * time.Millisecond)
-					resolved.Store(true)
-					never := make(chan struct{})
-					if err := ic.Ctx.Block(never); err != nil {
-						return Result{Err: linuxerr.ERESTARTSYS}
+					if !ic.Ctx.BlockOn(wait, waiter.EventIn) {
+						return Result{Err: linuxerr.EINTR}
 					}
 					return Result{Res: 4}
 				},

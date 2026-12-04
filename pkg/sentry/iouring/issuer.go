@@ -291,6 +291,13 @@ type workerContext struct {
 	// abandonCh closes only on hard interruption (request cancellation).
 	abandonCh   chan struct{}
 	abandonOnce sync.Once
+	// abortableWait is OpDesc.QuiesceAbortableWait of the request. It is set
+	// before the context is published and read only by the body's goroutine.
+	abortableWait func(waiter.Waitable) bool
+	// inAbortableWait is nonzero while the body blocks in a wait that
+	// abortableWait accepts. The body's goroutine sets it in BlockOn, and
+	// checkpoint quiesce reads it.
+	inAbortableWait atomicbitops.Uint32
 }
 
 func newWorkerContext(id *capturedIdentity) *workerContext {
@@ -518,6 +525,12 @@ func (w *workerContext) Block(c <-chan struct{}) error {
 
 // BlockOn implements context.Blocker.BlockOn.
 func (w *workerContext) BlockOn(waitable waiter.Waitable, mask waiter.EventMask) bool {
+	// Publish an abortable wait before the interruption check, so a soft
+	// interruption that sees it also ends this wait (Section 9.2.2).
+	if w.abortableWait != nil && w.abortableWait(waitable) {
+		w.inAbortableWait.Store(1)
+		defer w.inAbortableWait.Store(0)
+	}
 	if w.Interrupted() {
 		return false
 	}

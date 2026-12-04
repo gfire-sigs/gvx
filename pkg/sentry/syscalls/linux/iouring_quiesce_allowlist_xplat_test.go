@@ -89,8 +89,8 @@ var ioUringPathRequeueOps = map[uint8]bool{
 }
 
 // ioUringQuiesceAbortableOps lists the opcodes allowed to declare
-// OpDesc.QuiesceAbortable: OPENAT and OPENAT2 complete with EINTR while they
-// wait in the open of an existing FIFO (Section 9.2.2).
+// OpDesc.QuiesceAbortableWait: OPENAT and OPENAT2 complete with EINTR while
+// they wait in the open of a FIFO for its peer (Section 9.2.2).
 var ioUringQuiesceAbortableOps = map[uint8]bool{
 	linux.IORING_OP_OPENAT:  true,
 	linux.IORING_OP_OPENAT2: true,
@@ -106,8 +106,8 @@ func TestIOUringQuiescePathRequeueAudit(t *testing.T) {
 		if !ok {
 			continue
 		}
-		if got, want := desc.QuiesceAbortable != nil, ioUringQuiesceAbortableOps[uint8(op)]; got != want {
-			t.Errorf("opcode %d (%s): QuiesceAbortable set = %v, want %v", op, desc.Name, got, want)
+		if got, want := desc.QuiesceAbortableWait != nil, ioUringQuiesceAbortableOps[uint8(op)]; got != want {
+			t.Errorf("opcode %d (%s): QuiesceAbortableWait set = %v, want %v", op, desc.Name, got, want)
 		}
 		if desc.Caps&iouring.OpCapNeedPath == 0 {
 			continue
