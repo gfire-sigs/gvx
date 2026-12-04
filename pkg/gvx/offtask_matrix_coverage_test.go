@@ -15,11 +15,11 @@
 package gvx
 
 import (
-	"bytes"
+	"fmt"
 	"slices"
-	"strings"
 	"testing"
 
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -37,18 +37,17 @@ var (
 	offTaskMatrixDevices = []string{
 		"", "full", "fuse", "kmsg", "net/tun", "null", "random", "tty", "urandom", "zero",
 	}
-	// kernelUnlistedFilesystems are the types that registerKernelVFS
-	// registers without AllowUserList, so GenerateProcFilesystems omits
-	// them. The ext4lite alias shares the ext4 implementation.
-	kernelUnlistedFilesystems = []string{"erofs", "overlay"}
+	// kernelFilesystemAliases maps a second name of a filesystem type to the
+	// name that the matrix mounts. The guard verifies that both names
+	// resolve to the same FilesystemType implementation.
+	kernelFilesystemAliases = map[string]string{
+		"ext4lite": "ext4",
+	}
 )
 
-// TestOffTaskMatrixCoversKernelVFS fails when registerKernelVFS registers a
-// filesystem type or a device that the io_uring off-task matrix does not
-// build. Add the new type or device to the matrix in
-// pkg/sentry/syscalls/linux/iouring_offtask_kinds_xplat_test.go and to both
-// copies of the lists.
-func TestOffTaskMatrixCoversKernelVFS(t *testing.T) {
+// newCoverageVFS returns a VFS on which registerKernelVFS has run.
+func newCoverageVFS(t *testing.T) (*vfs.VirtualFilesystem, func()) {
+	t.Helper()
 	mf := newTestMemoryFile(t, "offtask-matrix-coverage")
 	clock := &ktime.SyntheticClock{}
 	clock.Store(ktime.FromNanoseconds(1_700_000_000_000_000_000))
@@ -58,31 +57,86 @@ func TestOffTaskMatrixCoversKernelVFS(t *testing.T) {
 	if err := vfsObj.Init(sctx); err != nil {
 		t.Fatalf("vfs.Init: %v", err)
 	}
-	defer vfsObj.Release(sctx)
 	if err := registerKernelVFS(vfsObj, nil); err != nil {
 		t.Fatalf("registerKernelVFS: %v", err)
 	}
+	return vfsObj, func() { vfsObj.Release(sctx) }
+}
 
-	var buf bytes.Buffer
-	vfsObj.GenerateProcFilesystems(&buf)
-	filesystems := slices.Clone(kernelUnlistedFilesystems)
-	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
-		if fields := strings.Fields(line); len(fields) > 0 {
-			filesystems = append(filesystems, fields[len(fields)-1])
+// offTaskMatrixGaps returns every filesystem type and device of vfsObj that
+// the off-task matrix does not cover. It reads the complete registry,
+// including types registered without AllowUserList.
+func offTaskMatrixGaps(vfsObj *vfs.VirtualFilesystem) ([]string, error) {
+	types := vfsObj.FilesystemTypes()
+	var gaps []string
+	for name, fsType := range types {
+		if slices.Contains(offTaskMatrixFilesystems, name) {
+			continue
+		}
+		target, ok := kernelFilesystemAliases[name]
+		if !ok {
+			gaps = append(gaps, fmt.Sprintf("filesystem %q (%T)", name, fsType))
+			continue
+		}
+		targetType, ok := types[target]
+		if !ok || !slices.Contains(offTaskMatrixFilesystems, target) {
+			gaps = append(gaps, fmt.Sprintf("filesystem alias %q names %q, which is not registered or not in the matrix", name, target))
+			continue
+		}
+		if fmt.Sprintf("%T", fsType) != fmt.Sprintf("%T", targetType) {
+			gaps = append(gaps, fmt.Sprintf("filesystem alias %q is %T, but %q is %T", name, fsType, target, targetType))
 		}
 	}
-	for _, name := range filesystems {
-		if !slices.Contains(offTaskMatrixFilesystems, name) {
-			t.Errorf("registerKernelVFS registers filesystem %q, which the off-task matrix does not mount", name)
-		}
-	}
-
-	if err := vfsObj.ForEachDevice(func(pathname string, _ vfs.DeviceKind, _, _ uint32, _ uint16) error {
+	err := vfsObj.ForEachDevice(func(pathname string, _ vfs.DeviceKind, _, _ uint32, _ uint16) error {
 		if !slices.Contains(offTaskMatrixDevices, pathname) {
-			t.Errorf("registerKernelVFS registers device %q, which the off-task matrix does not register", pathname)
+			gaps = append(gaps, fmt.Sprintf("device %q", pathname))
 		}
 		return nil
-	}); err != nil {
+	})
+	slices.Sort(gaps)
+	return gaps, err
+}
+
+// TestOffTaskMatrixCoversKernelVFS fails when registerKernelVFS registers a
+// filesystem type or a device that the io_uring off-task matrix does not
+// build. Add the new type or device to the matrix in
+// pkg/sentry/syscalls/linux/iouring_offtask_kinds_xplat_test.go and to both
+// copies of the lists, or add a second name of an existing type to
+// kernelFilesystemAliases.
+func TestOffTaskMatrixCoversKernelVFS(t *testing.T) {
+	vfsObj, release := newCoverageVFS(t)
+	defer release()
+	gaps, err := offTaskMatrixGaps(vfsObj)
+	if err != nil {
 		t.Fatalf("ForEachDevice: %v", err)
+	}
+	for _, gap := range gaps {
+		t.Errorf("registerKernelVFS registers %s, which the off-task matrix does not cover", gap)
+	}
+}
+
+// TestOffTaskMatrixGapsDetectsUnlistedRegistration proves that the guard
+// reads registrations that /proc/filesystems omits, and that it rejects an
+// alias of the wrong implementation.
+func TestOffTaskMatrixGapsDetectsUnlistedRegistration(t *testing.T) {
+	vfsObj, release := newCoverageVFS(t)
+	defer release()
+	// Neither type is user-listed or user-mountable.
+	vfsObj.MustRegisterFilesystemType("offtask-dummy", tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
+	vfsObj.MustRegisterFilesystemType("offtask-alias", tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
+	kernelFilesystemAliases["offtask-alias"] = "ext4"
+	defer delete(kernelFilesystemAliases, "offtask-alias")
+
+	gaps, err := offTaskMatrixGaps(vfsObj)
+	if err != nil {
+		t.Fatalf("ForEachDevice: %v", err)
+	}
+	want := []string{
+		`filesystem "offtask-dummy" (tmpfs.FilesystemType)`,
+		`filesystem alias "offtask-alias" is tmpfs.FilesystemType, but "ext4" is ext4lite.FilesystemType`,
+	}
+	slices.Sort(want)
+	if !slices.Equal(gaps, want) {
+		t.Errorf("gaps = %q, want %q", gaps, want)
 	}
 }

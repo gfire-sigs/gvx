@@ -22,7 +22,6 @@ package linux
 // overlay files) form the manual list in offTaskStaticKinds.
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"slices"
@@ -275,11 +274,6 @@ var offTaskMatrixFilesystems = []string{
 	"mqueue", "overlay", "proc", "sysfs", "tmpfs",
 }
 
-// offTaskUnlistedFilesystems are the registered types of the matrix VFS that
-// VirtualFilesystem.GenerateProcFilesystems omits because they lack
-// AllowUserList. bootIOUringTestTask registers tmpfs in that way.
-var offTaskUnlistedFilesystems = []string{"erofs", "overlay", "tmpfs"}
-
 // offTaskMatrixDevices lists the device files that the matrix registers,
 // sorted. The empty name is a device that devtmpfs does not create.
 // TestOffTaskMatrixCoversKernelVFS in pkg/gvx compares a copy of this list
@@ -288,20 +282,15 @@ var offTaskMatrixDevices = []string{
 	"", "full", "fuse", "kmsg", "net/tun", "null", "random", "tty", "urandom", "zero",
 }
 
-// registeredFilesystems returns the sorted filesystem types of vfsObj,
-// including unlisted.
-func registeredFilesystems(vfsObj *vfs.VirtualFilesystem, unlisted []string) []string {
-	var buf bytes.Buffer
-	vfsObj.GenerateProcFilesystems(&buf)
-	names := slices.Clone(unlisted)
-	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) > 0 {
-			names = append(names, fields[len(fields)-1])
-		}
+// registeredFilesystems returns the sorted names of every filesystem type
+// registered in vfsObj, including types that /proc/filesystems omits.
+func registeredFilesystems(vfsObj *vfs.VirtualFilesystem) []string {
+	var names []string
+	for name := range vfsObj.FilesystemTypes() {
+		names = append(names, name)
 	}
 	slices.Sort(names)
-	return slices.Compact(names)
+	return names
 }
 
 // registeredDevices returns the sorted device files of vfsObj.
@@ -324,7 +313,7 @@ func TestIOUringOffTaskMatrixRegistries(t *testing.T) {
 			return err
 		}
 		vfsObj := task.Kernel().VFS()
-		if got := registeredFilesystems(vfsObj, offTaskUnlistedFilesystems); !slices.Equal(got, offTaskMatrixFilesystems) {
+		if got := registeredFilesystems(vfsObj); !slices.Equal(got, offTaskMatrixFilesystems) {
 			return fmt.Errorf("matrix filesystems = %q, offTaskMatrixFilesystems = %q", got, offTaskMatrixFilesystems)
 		}
 		got, err := registeredDevices(vfsObj)
