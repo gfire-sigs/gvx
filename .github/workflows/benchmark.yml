@@ -29,6 +29,11 @@ on:
         description: "Number of repetitions per benchmark (GVX_E2E_BENCH_REPEAT)"
         default: "3"
         type: string
+      iouring:
+        description: "io_uring configurations (GVX_E2E_BENCH_IOURING)"
+        default: "off"
+        type: choice
+        options: ["off", "on", "both"]
 
 # One run at a time for each ref. A new run waits and does not cancel the
 # running one. GitHub keeps only the newest waiting run.
@@ -85,6 +90,8 @@ jobs:
           CGO_ENABLED: "0"
           GVX_E2E_BENCH: "1"
           GVX_E2E_BENCH_REPEAT: ${{ inputs.repeat || '3' }}
+          # The io_uring axis doubles the run time; run it on demand only.
+          GVX_E2E_BENCH_IOURING: ${{ inputs.iouring || 'off' }}
           GVX_ALLOW_NO_HYPERVISOR: ${{ matrix.allow_no_hv }}
         run: |
           set -o pipefail

@@ -872,9 +872,13 @@ An `io_uring` request saves guest traps: one `io_uring_enter` call submits and r
 | `ns/op` | Engine | Host CPU time of the Sentry for one SQE or one system call. No guest trap is included. |
 | `B/op`, `allocs/op` | Engine | Go heap allocations for each op, from all goroutines (worker and SQPOLL goroutines included). |
 | `ns_per_op` (`guest_ns/op`) | Guest | Guest wall time for one op, with traps included. For a batch case, one op is one SQE. |
-| `host_user_ms`, `host_sys_ms` | Guest | Host CPU time of the whole test process during the measured guest window. |
+| `host_user_ms`, `host_sys_ms` | Guest | Host CPU time of the whole test process during the measured guest pass. |
 | `cpu_pct` | Guest | Host CPU time divided by wall time. Worker and SQPOLL goroutines raise it while the guest waits. |
 | `host_new`, `host_run_exit`, `host_close` | Guest | Cold start of a guest that exits at once. A difference between `iouring=off` and `iouring=on` is the cost of the enable path. |
+
+Each guest case first calibrates its operation count. It then prints `MICROBENCH_WINDOW_START`, runs one measured pass of about the case duration (400 ms or 600 ms), and prints the result. `ns_per_op` and the host CPU columns cover that pass alone. Fixtures (files, rings, registrations, and mapped buffers) are set up before calibration.
+
+Host CPU history recorded before the measured-pass change covered the sandbox from guest start, including calibration. Do not compare `cpu_pct` or `host_*_ms` across that change. `ns_per_op` keeps its meaning: one pass of about the case duration after warm-up.
 
 SQPOLL emulation polls `sq.tail` every 1 ms after a 50 µs active phase (Section 7). A submitter that returns more than 50 µs after its last batch waits up to 1 ms for the next pickup. Read SQPOLL results with this interval in mind.
 
@@ -888,7 +892,7 @@ SQPOLL emulation polls `sq.tail` every 1 ms after a 50 µs active phase (Section
 | `BenchmarkIOUringFile4K` | `op={read,write}`, `qd={1,32}`, `issue={inline,async,sqpoll}`, `res={fd,regfile,fixedbuf}`; SQPOLL for reads only. | `BenchmarkSyscallFile4K` (`op={pread,pwrite}`). |
 | `BenchmarkIOUringRoundTrip` | `file={pipe,eventfd}`, `order={read_first,write_first}`; one op is one write and one read. | `BenchmarkSyscallRoundTrip` (`write` and `read`). |
 
-With `order=read_first`, the READ finds no data and arms a readiness wait. The WRITE then wakes it, and task work completes it. With `order=write_first`, both complete inline.
+Op `i` of every file case uses block, buffer, and fixed buffer `i mod 32` of a 128 KiB file at every queue depth, as the baselines do. With `order=read_first`, the READ finds no data and arms a readiness wait. The WRITE then wakes it, and task work completes it. With `order=write_first`, both complete inline.
 
 #### Guest Benchmarks
 
@@ -905,7 +909,7 @@ With `order=read_first`, the READ finds no data and arms a readiness wait. The W
 | `uring_fixed_pread4k_qd32` | As `uring_pread4k_qd32` with a registered file and `READ_FIXED`. | `pread4k` |
 | `uring_pipe_pingpong` | One round trip between two threads; each thread links two SQEs in one `io_uring_enter`. | `pipe_pingpong` |
 
-The 4 KiB file cases use `/dev/shm/mb.io`, which is tmpfs in a `gvx` guest. The baseline cases also run with `iouring=on`. Compare their `iouring=on` and `iouring=off` rows to verify that an unused engine costs nothing.
+The 4 KiB file cases use `/dev/shm/mb.io`, which is tmpfs in a `gvx` guest. Op `i` of each file case uses block and buffer `i mod 32` of the 128 KiB file at every queue depth. Each buffer is anonymous mapped memory, as in a C program, so the Go runtime cannot move a buffer that the engine still uses. The baseline cases also run with `iouring=on`. Compare their `iouring=on` and `iouring=off` rows to verify that an unused engine costs nothing.
 
 #### Filesystem Caveats
 
@@ -947,7 +951,7 @@ GVX_E2E_BENCH_REPEAT=5 scripts/bench/iouring-compare.sh -o iouring-bench.log
 scripts/bench/iouring-compare.sh -f iouring-bench.log
 ```
 
-`GVX_E2E_BENCH_ONLY` selects cases, and `GVX_E2E_BENCH_IOURING=off|on|both` selects configurations. `BenchmarkE2EGuestMicroBench` reports the same metrics in `go test -bench` format for `benchstat`.
+`GVX_E2E_BENCH_ONLY` selects cases, and `GVX_E2E_BENCH_IOURING=off|on|both` selects configurations. The `benchmark` workflow runs `off` by default to keep CI time unchanged. To run the io_uring axis in CI on demand, start the workflow manually with the `iouring` input set to `both`. `BenchmarkE2EGuestMicroBench` reports the same metrics in `go test -bench` format for `benchstat`.
 
 #### Later Steps
 
