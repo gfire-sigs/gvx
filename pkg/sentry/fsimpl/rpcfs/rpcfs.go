@@ -1971,7 +1971,11 @@ func (fd *regularFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs
 		off = e.Size
 	}
 	n, err := fd.PWrite(ctx, src, off, opts)
-	fd.off = off + n
+	// As in Linux vfs_write, a write that transfers nothing keeps the file
+	// offset, also for O_APPEND. An interrupted write may then run again.
+	if n > 0 {
+		fd.off = off + n
+	}
 	return n, err
 }
 
