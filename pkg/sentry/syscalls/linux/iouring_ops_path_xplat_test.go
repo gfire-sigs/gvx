@@ -26,6 +26,7 @@ import (
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -1311,6 +1312,61 @@ func TestIOUringPathBlockedWorkerCancelRingCloseAndTaskExit(t *testing.T) {
 		})
 	})
 
+	// An OPENAT with O_CREAT on an existing FIFO counts in InterruptibleWorkers
+	// only inside the FIFO wait. A cancellation there ends the wait with the
+	// canonical EINTR of VFSPipe.Open, as a signal does on the task path.
+	t.Run("cancel_in_fifo_wait_posts_eintr", func(t *testing.T) {
+		h := bootIOUringTestTask(t, "iouring-path-cancel-wait")
+		h.run(t, func(task *kernel.Task) error {
+			ring, err := newTaskRingHelper(task, h.scratch, 16, 0)
+			if err != nil {
+				return err
+			}
+			if err := makeTmpfsFIFO(task, "/wait.fifo"); err != nil {
+				return err
+			}
+			pAddr := h.scratch + 512
+			if err := putCString(task, pAddr, "/wait.fifo"); err != nil {
+				return err
+			}
+			if err := ring.submitOnly(rawIOUringSQE{
+				opcode:   linux.IORING_OP_OPENAT,
+				fd:       linux.AT_FDCWD,
+				addr:     uint64(pAddr),
+				opFlags:  linux.O_RDONLY | linux.O_CREAT,
+				userData: 87,
+			}); err != nil {
+				return err
+			}
+			if err := waitIOUringFIFOOpenWait(task.Kernel()); err != nil {
+				return err
+			}
+			if err := ring.submitOnly(rawIOUringSQE{
+				opcode:   linux.IORING_OP_ASYNC_CANCEL,
+				addr:     87,
+				userData: 88,
+			}); err != nil {
+				return err
+			}
+			want := map[uint64]int32{
+				87: -int32(linuxerr.EINTR.Errno()),
+				88: -int32(linuxerr.EALREADY.Errno()),
+			}
+			for range 2 {
+				cqe, err := ring.waitOne()
+				if err != nil {
+					return err
+				}
+				res, ok := want[cqe.UserData]
+				if !ok || cqe.Res != res {
+					return fmt.Errorf("CQE %+v, want ud 87 res -EINTR and ud 88 res -EALREADY", cqe)
+				}
+				delete(want, cqe.UserData)
+			}
+			return nil
+		})
+	})
+
 	t.Run("ring_close_interrupts_blocked_fifo_open", func(t *testing.T) {
 		h := bootIOUringTestTask(t, "iouring-path-close")
 		h.run(t, func(task *kernel.Task) error {
@@ -1406,13 +1462,19 @@ func TestIOUringPathBlockedWorkerCancelRingCloseAndTaskExit(t *testing.T) {
 				opcode:   linux.IORING_OP_OPENAT,
 				fd:       linux.AT_FDCWD,
 				addr:     uint64(pAddr),
-				opFlags:  linux.O_RDONLY,
+				opFlags:  linux.O_RDONLY | linux.O_CREAT,
 				userData: 99,
 			}); err != nil {
 				return err
 			}
 			return nil
 		})
+
+		// Wait until the open blocks in the FIFO wait, so the exit interrupts
+		// that wait rather than a queued request.
+		if err := waitIOUringFIFOOpenWait(hChild.k); err != nil {
+			t.Fatal(err)
+		}
 
 		// Terminate child so onTaskExit cancels and interrupts the blocked FIFO worker.
 		_ = hChild.k.SendExternalSignalThreadGroup(hChild.task.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
@@ -1428,8 +1490,8 @@ func TestIOUringPathBlockedWorkerCancelRingCloseAndTaskExit(t *testing.T) {
 			if cqe.UserData != 99 {
 				return fmt.Errorf("CQE user_data = %d, want 99", cqe.UserData)
 			}
-			if cqe.Res != -int32(linuxerr.EINTR.Errno()) && cqe.Res != -int32(linuxerr.ECANCELED.Errno()) {
-				return fmt.Errorf("exited child FIFO OPENAT res = %d, want -EINTR or -ECANCELED", cqe.Res)
+			if cqe.Res != -int32(linuxerr.EINTR.Errno()) {
+				return fmt.Errorf("exited child FIFO OPENAT res = %d, want -EINTR (the FIFO wait was interrupted)", cqe.Res)
 			}
 			return nil
 		})
@@ -1517,4 +1579,18 @@ func TestIOUringPathSQPoll(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// waitIOUringFIFOOpenWait waits until one io_uring OPENAT with O_CREAT blocks
+// in its FIFO open wait. Such an open counts in InterruptibleWorkers only
+// there (Section 9.2.2).
+func waitIOUringFIFOOpenWait(k *kernel.Kernel) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for iouring.SandboxStats(k).InterruptibleWorkers < 1 {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("io_uring OPENAT did not reach its FIFO open wait")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return nil
 }

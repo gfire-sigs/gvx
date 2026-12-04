@@ -1255,13 +1255,15 @@ func (req *Request) runOnWorker() {
 			res = Result{Err: linuxerr.EINTR}
 		}
 	}
-	// A cancelled body that unwound with ErrInterrupted or a restart error
-	// (rpcfs returns ERESTARTSYS on Abandoned) made zero progress, unless it
-	// marked a side effect. Such a body posts ECANCELED, or EINTR for a link
-	// timeout (Section 6). A marked body keeps EINTR: its remote outcome is
-	// unknown.
+	// A cancelled body that unwound with ErrInterrupted made zero progress,
+	// unless it marked a side effect. A restart error proves zero progress
+	// only for a tracked body without a mark: rpcfs returns ERESTARTSYS on
+	// Abandoned. An untracked filesystem such as fuse also returns
+	// ERESTARTSYS, but its daemon may already have applied the change, so
+	// translateCQEError posts EINTR. A known zero-progress body posts
+	// ECANCELED, or EINTR for a link timeout (Section 6).
 	isZeroProgressInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||
-		linuxerr.IsRestartError(res.Err)
+		(linuxerr.IsRestartError(res.Err) && class&quiesceClassTracked != 0)
 	if req.cancelled.Load() != 0 && isZeroProgressInterrupt && !wctx.HasSideEffect() {
 		if req.cancelErrno.Load() != 0 {
 			res = Result{Err: linuxerr.EINTR}

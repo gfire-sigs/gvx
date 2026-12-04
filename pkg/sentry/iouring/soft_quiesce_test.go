@@ -450,3 +450,68 @@ func TestQuiesceDoesNotSoftInterruptUntrackedNonIdempotentWorker(t *testing.T) {
 		}
 	})
 }
+
+// TestCancelRestartErrorMapsToECANCELEDOnlyForUnmarkedTrackedBody verifies the
+// errno of a cancelled worker body that unwinds with ERESTARTSYS. Only a
+// tracked body without a MarkSideEffect record proves zero progress and posts
+// ECANCELED. An untracked body, such as a fuse request whose daemon may have
+// applied the change, and a marked tracked body post EINTR.
+func TestCancelRestartErrorMapsToECANCELEDOnlyForUnmarkedTrackedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tracked func(*Request) bool
+		mark    bool
+		want    int32
+	}{
+		{name: "tracked_unmarked", tracked: alwaysTracked, want: -int32(linuxerr.ECANCELED.Errno())},
+		{name: "tracked_marked", tracked: alwaysTracked, mark: true, want: -int32(linuxerr.EINTR.Errno())},
+		{name: "untracked", want: -int32(linuxerr.EINTR.Errno())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, _, _, _ := newTestEnv(t, "iouring-cancel-restart-"+tc.name)
+				var params linux.IOUringParams
+				rfd, err := New(ctx, 8, &params)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				defer rfd.DecRef(ctx)
+				r, _ := FromFile(rfd)
+				view := mapGuestRingView(t, ctx, rfd, params)
+
+				entered := make(chan struct{})
+				const ud = 0x53
+				req := &Request{
+					ring: r,
+					SQE:  linux.IOUringSqe{UserData: ud},
+					desc: OpDesc{
+						Name:           "REMOTE_WAIT",
+						Class:          ClassWorker,
+						QuiesceTracked: tc.tracked,
+						Issue: func(ic *IssueContext, _ *Request) Result {
+							tr := ic.Ctx.(sideEffectTracker)
+							if tc.mark {
+								tr.MarkSideEffect()
+							}
+							close(entered)
+							<-tr.Abandoned()
+							return Result{Err: linuxerr.ERESTARTSYS}
+						},
+					},
+				}
+				req.state.Store(reqIssuing)
+				if !r.registerInflight(req) {
+					t.Fatal("registerInflight failed")
+				}
+				req.dispatchWorker(ctx)
+				<-entered
+				req.cancel(ctx)
+				synctest.Wait()
+				cqes := readAllCQEs(t, r, view)
+				if len(cqes) != 1 || cqes[0].UserData != ud || cqes[0].Res != tc.want {
+					t.Fatalf("CQEs = %+v, want one CQE ud=%#x res=%d", cqes, ud, tc.want)
+				}
+			})
+		})
+	}
+}
