@@ -876,9 +876,11 @@ An `io_uring` request saves guest traps: one `io_uring_enter` call submits and r
 | `cpu_pct` | Guest | Host CPU time divided by wall time. Worker and SQPOLL goroutines raise it while the guest waits. |
 | `host_new`, `host_run_exit`, `host_close` | Guest | Cold start of a guest that exits at once. A difference between `iouring=off` and `iouring=on` is the cost of the enable path. |
 
-Each guest case first calibrates its operation count. It then prints `MICROBENCH_WINDOW_START`, runs one measured pass of about the case duration (400 ms or 600 ms), and prints the result. `ns_per_op` and the host CPU columns cover that pass alone. Fixtures (files, rings, registrations, and mapped buffers) are set up before calibration.
+Each guest case except `shm_sparse_idle` first calibrates its operation count. It then prints `MICROBENCH_WINDOW_START`, runs one measured pass of about the case duration, and prints the result. The case duration is 400 ms or 600 ms, and 1.5 s for `fork_wait` and `fork_exec_true`. Fixtures (files, rings, registrations, and mapped buffers) are set up before calibration.
 
-Host CPU history recorded before the measured-pass change covered the sandbox from guest start, including calibration. Do not compare `cpu_pct` or `host_*_ms` across that change. `ns_per_op` keeps its meaning: one pass of about the case duration after warm-up.
+`shm_sparse_idle` does not calibrate: it touches its mapping, prints the marker, and times a fixed 2 s sleep. In every case, `ns_per_op` and the host CPU columns cover the span from the marker to the result line. The host columns also include a small cost to print the marker and format the result.
+
+For every case except `shm_sparse_idle`, host CPU history recorded before the measured-pass change covered the sandbox from guest start, including calibration. Do not compare `cpu_pct` or `host_*_ms` of those cases across that change. `shm_sparse_idle` printed the marker before that change too, so its history stays comparable. Except for `pipe_pingpong` (see below), `ns_per_op` keeps its meaning: one pass of about the case duration after warm-up.
 
 `pipe_pingpong` changed its `ns_per_op` meaning in the same series. It now creates its pipes before calibration and closes them after the result, as `uring_pipe_pingpong` does. Each side also verifies all 64 bytes of every message. Earlier `pipe_pingpong` history includes two pipe creations and four closes in each pass and no content check. Do not compare `pipe_pingpong` across that change.
 
