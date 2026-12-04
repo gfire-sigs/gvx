@@ -286,7 +286,16 @@ func runCheckpointArmed() error {
 	// waitRestartBlock is saved and restarted across checkpoint/restore.
 	waitDone := make(chan error, 1)
 	go func() {
-		_, errno := rWait.enter(0, 1, ioRingEnterGetEvents, nil, 0)
+		// Linux io_cqring_wait returns EINTR on a pending signal, such as
+		// SIGCHLD from the WAITID child or Go's SIGURG. Retry, as
+		// waitCQETimeout does.
+		var errno syscall.Errno
+		for {
+			_, errno = rWait.enter(0, 1, ioRingEnterGetEvents, nil, 0)
+			if errno != syscall.EINTR {
+				break
+			}
+		}
 		if errno != 0 {
 			waitDone <- fmt.Errorf("rWait enter errno = %v", errno)
 			return
