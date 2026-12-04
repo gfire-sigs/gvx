@@ -500,8 +500,12 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.deferredMsgs = nil
 	r.mu.Unlock()
 
+	// Cancel with capNoBlock, as Linux defers ring exit to a workqueue:
+	// close(2) of the last ring descriptor never runs a request's blocking
+	// reference drop, which goes to the lifecycle pool instead (LC-7).
+	sctx := supervisorContext(r.k)
 	for _, req := range inflight {
-		req.cancel(ctx)
+		req.cancel(sctx)
 	}
 	r.inflightWG.Wait()
 

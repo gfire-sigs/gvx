@@ -1345,7 +1345,7 @@ func TestPinsProcessNoRaceWithWorkerTransientPins(t *testing.T) {
 	r.inflightWG.Done()
 	r.registry.releaseInflight(1)
 	d, _ := req.detachExternalRefs()
-	d.release(ctx)
+	releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, d)
 	if req.pinsProcess() {
 		t.Fatal("pinsProcess() = true after detachExternalRefs, want false")
 	}

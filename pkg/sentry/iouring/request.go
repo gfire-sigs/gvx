@@ -22,6 +22,7 @@ import (
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/goid"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
@@ -781,6 +782,7 @@ func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
 		extraMMs:      req.extraMMs,
 		extraFDTables: req.extraFDTables,
 		id:            req.id,
+		regular:       req.isRegular,
 	}
 	req.args = nil
 	req.extraFiles = nil
@@ -806,11 +808,16 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 			d.extraFiles = append(d.extraFiles, nodeFile)
 		}
 	}
-	tc := req.ownerTaskCtx
-	if tc != nil && req.ring != nil {
-		tc.release(req.ring.registry)
+	var reg *Registry
+	var k *kernel.Kernel
+	if req.ring != nil {
+		reg = req.ring.registry
+		k = req.ring.k
 	}
-	d.release(ctx)
+	if tc := req.ownerTaskCtx; tc != nil && reg != nil {
+		tc.release(reg)
+	}
+	releaseDroppedOne(ctx, reg, poolBase{k: k}, d)
 	return postedTag
 }
 
@@ -1164,6 +1171,7 @@ func (req *Request) runOnWorker() {
 		wctx = newRequestWorkerContext(req)
 		req.workerCtx.Store(wctx)
 	}
+	wctx.goid.Store(goid.Get())
 	// Publish the quiesce eligibility before the gate check below, so either
 	// interruptForQuiesce sees it or this goroutine sees the closed gate.
 	class := req.quiesceClassOf()

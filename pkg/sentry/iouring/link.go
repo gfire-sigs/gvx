@@ -37,15 +37,82 @@ type droppedRefs struct {
 	extraMMs      []*mm.MemoryManager
 	extraFDTables []*kernel.FDTable
 	id            capturedIdentity
+	// regular reports that file is the file of a regular-file request.
+	// Files appended to extraFiles later, such as registered-file nodes,
+	// may be of any type (workerInline).
+	regular bool
 }
 
-func (d *droppedRefs) release(ctx context.Context) {
-	if d.id.k != nil {
-		ctx = d.id.k.SupervisorContext()
+// workerInline reports whether a workerPool worker may run Pass 3 of d
+// inline: d holds no file other than the file of a regular-file request.
+func (d *droppedRefs) workerInline() bool {
+	if !d.regular || len(d.extraFiles) != 0 {
+		return false
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if a, ok := d.args.(FileHoldingArgs); ok && a.HoldsFile() {
+		return false
 	}
+	return true
+}
+
+// Reference drops run in four passes. Pass 1 drops memory manager user
+// references and Pass 2 drops descriptor table references; neither waits on
+// a guest file. Pass 3 drops files, arguments, and file system and namespace
+// references, and can block, for example in a SO_LINGER wait. Pass 4 drops
+// the ring reference that the caller holds. On a task goroutine all passes
+// run inline under the task. On a workerPool worker, Pass 1 and Pass 2 run
+// inline under a drop context, and so does Pass 3 of a regular-file
+// request; any other Pass 3 goes to laneDrop. Elsewhere Pass 1 and Pass 2
+// go to lanePin and Pass 3 goes to laneDrop (or runs inline on a laneDrop
+// worker), so one request's lingering socket never delays another request's
+// memory manager or descriptor table (LC-7).
+
+// takeMMs moves d's memory manager user references to pins.
+func (d *droppedRefs) takeMMs(pins *refPins) {
+	d.forEachMM(pins.addMM)
+}
+
+// takeFDTables moves d's descriptor table references to pins.
+func (d *droppedRefs) takeFDTables(pins *refPins) {
+	d.forEachFDTable(pins.addFDT)
+}
+
+// forEachMM detaches each memory manager user reference of d and passes it
+// to fn.
+func (d *droppedRefs) forEachMM(fn func(*mm.MemoryManager)) {
+	for i, m := range d.extraMMs {
+		if m != nil {
+			fn(m)
+			d.extraMMs[i] = nil
+		}
+	}
+	d.extraMMs = nil
+	if d.id.hasMM && d.id.mm != nil {
+		fn(d.id.mm)
+	}
+	d.id.mm = nil
+	d.id.hasMM = false
+}
+
+// forEachFDTable detaches each descriptor table reference of d and passes it
+// to fn.
+func (d *droppedRefs) forEachFDTable(fn func(*kernel.FDTable)) {
+	for i, fdt := range d.extraFDTables {
+		if fdt != nil {
+			fn(fdt)
+			d.extraFDTables[i] = nil
+		}
+	}
+	d.extraFDTables = nil
+	if d.id.hasFD && d.id.fdTable != nil {
+		fn(d.id.fdTable)
+	}
+	d.id.fdTable = nil
+	d.id.hasFD = false
+}
+
+// releaseRest runs Pass 3 under ctx. Call it after takeMMs and takeFDTables.
+func (d *droppedRefs) releaseRest(ctx context.Context) {
 	if d.args != nil {
 		d.args.Release(ctx)
 		d.args = nil
@@ -61,22 +128,215 @@ func (d *droppedRefs) release(ctx context.Context) {
 		}
 	}
 	d.extraFiles = nil
-	for i, m := range d.extraMMs {
-		if m != nil {
-			m.DecUsers(ctx)
-			d.extraMMs[i] = nil
-		}
-	}
-	d.extraMMs = nil
-	for i, fdt := range d.extraFDTables {
-		if fdt != nil {
-			fdt.DecRef(ctx)
-			d.extraFDTables[i] = nil
-		}
-	}
-	d.extraFDTables = nil
 	d.id.release(ctx)
 	d.id = capturedIdentity{}
+}
+
+// refPins counts the memory manager and descriptor table references of one
+// drop batch, one entry per distinct object. The first entries of each list
+// live in the struct, so a typical batch allocates nothing.
+type refPins struct {
+	mms  pinList[*mm.MemoryManager]
+	fdts pinList[*kernel.FDTable]
+}
+
+type pinCount[T comparable] struct {
+	obj T
+	n   int
+}
+
+// pinList is a list of pinCount entries with inline storage for the first
+// two.
+type pinList[T comparable] struct {
+	inline [2]pinCount[T]
+	more   []pinCount[T]
+	n      int
+}
+
+func (l *pinList[T]) at(i int) *pinCount[T] {
+	if i < len(l.inline) {
+		return &l.inline[i]
+	}
+	return &l.more[i-len(l.inline)]
+}
+
+func (l *pinList[T]) add(obj T) {
+	for i := range l.n {
+		if pc := l.at(i); pc.obj == obj {
+			pc.n++
+			return
+		}
+	}
+	if l.n < len(l.inline) {
+		l.inline[l.n] = pinCount[T]{obj: obj, n: 1}
+	} else {
+		l.more = append(l.more, pinCount[T]{obj: obj, n: 1})
+	}
+	l.n++
+}
+
+func (p *refPins) addMM(m *mm.MemoryManager)  { p.mms.add(m) }
+func (p *refPins) addFDT(fdt *kernel.FDTable) { p.fdts.add(fdt) }
+func (p *refPins) empty() bool                { return p.mms.n == 0 && p.fdts.n == 0 }
+
+// releaseInline runs Pass 1 and Pass 2 under ctx.
+func (p *refPins) releaseInline(ctx context.Context) {
+	for i := range p.mms.n {
+		pc := p.mms.at(i)
+		for range pc.n {
+			pc.obj.DecUsers(ctx)
+		}
+	}
+	for i := range p.fdts.n {
+		pc := p.fdts.at(i)
+		for range pc.n {
+			pc.obj.DecRef(ctx)
+		}
+	}
+}
+
+// submit queues Pass 1 and Pass 2 on reg's lanePin, one job per object.
+// Without a Registry (package tests only) it releases inline under base.
+func (p *refPins) submit(reg *Registry, base context.Context) {
+	if reg == nil {
+		p.releaseInline(base)
+		return
+	}
+	for i := range p.mms.n {
+		pc := p.mms.at(i)
+		reg.pool.submitMMRelease(base, pc.obj, pc.n)
+	}
+	for i := range p.fdts.n {
+		pc := p.fdts.at(i)
+		reg.pool.submitFDTableRelease(base, pc.obj, pc.n)
+	}
+}
+
+// releasePinsInline runs Pass 1 and Pass 2 of ds inline under ctx: every
+// memory manager first, then every descriptor table.
+func releasePinsInline(ctx context.Context, ds []droppedRefs) {
+	for i := range ds {
+		ds[i].forEachMM(func(m *mm.MemoryManager) { m.DecUsers(ctx) })
+	}
+	for i := range ds {
+		ds[i].forEachFDTable(func(fdt *kernel.FDTable) { fdt.DecRef(ctx) })
+	}
+}
+
+// poolBase supplies the supervisor context of pool jobs. Kernel.
+// SupervisorContext allocates, so a drop takes one only when it queues a
+// job. sctx, if set, is a supervisor context that the caller already holds.
+type poolBase struct {
+	k    *kernel.Kernel
+	sctx context.Context
+}
+
+func (b poolBase) context() context.Context {
+	if b.sctx != nil {
+		return b.sctx
+	}
+	return supervisorContext(b.k)
+}
+
+// releaseDropped drops the references of ds as the capability of the
+// calling goroutine allows (execcap.go). ctx is the caller's context, and
+// pb supplies the supervisor context of pool jobs. releaseDropped takes
+// ownership of ds: a laneDrop job may keep its backing array. ds is left
+// empty.
+func releaseDropped(ctx context.Context, reg *Registry, pb poolBase, ds []droppedRefs) {
+	if len(ds) == 0 {
+		return
+	}
+	releaseByCap(callerCap(ctx), reg, pb, ds, true)
+}
+
+// releaseDroppedOne is releaseDropped for the references of one request. It
+// allocates only when it queues a laneDrop job.
+func releaseDroppedOne(ctx context.Context, reg *Registry, pb poolBase, d droppedRefs) {
+	if d.isEmpty() {
+		return
+	}
+	one := [1]droppedRefs{d}
+	releaseByCap(callerCap(ctx), reg, pb, one[:], false)
+}
+
+// releaseByCap implements releaseDropped for capability c. owned reports
+// whether a laneDrop job may keep ds; otherwise a job gets a copy.
+func releaseByCap(c execCap, reg *Registry, pb poolBase, ds []droppedRefs, owned bool) {
+	switch c.kind {
+	case capTask:
+		releasePinsInline(c.t, ds)
+		for i := range ds {
+			ds[i].releaseRest(c.t)
+		}
+		return
+	case capWorker:
+		dctx := c.w.dropCtx(reg)
+		releasePinsInline(dctx, ds)
+		for i := range ds {
+			if ds[i].workerInline() {
+				ds[i].releaseRest(dctx)
+			}
+		}
+		queueRest(reg, pb, ds, owned)
+		return
+	}
+	base := pb.context()
+	var pins refPins
+	for i := range ds {
+		ds[i].takeMMs(&pins)
+	}
+	for i := range ds {
+		ds[i].takeFDTables(&pins)
+	}
+	pins.submit(reg, base)
+	if c.kind == capDrop {
+		for i := range ds {
+			ds[i].releaseRest(c.dctx)
+		}
+		return
+	}
+	queueRest(reg, pb, ds, owned)
+}
+
+// queueRest sends the remaining Pass 3 references of ds to laneDrop, as one
+// job. owned reports whether the job may keep ds.
+func queueRest(reg *Registry, pb poolBase, ds []droppedRefs, owned bool) {
+	n := 0
+	for i := range ds {
+		if !ds[i].isEmpty() {
+			n++
+		}
+	}
+	if n == 0 {
+		return
+	}
+	base := pb.context()
+	if reg == nil {
+		for i := range ds {
+			ds[i].releaseRest(base)
+		}
+		return
+	}
+	rest := ds[:0]
+	if !owned {
+		rest = make([]droppedRefs, 0, n)
+	}
+	for i := range ds {
+		if ds[i].isEmpty() {
+			continue
+		}
+		rest = append(rest, ds[i])
+		if owned && len(rest)-1 != i {
+			ds[i] = droppedRefs{}
+		}
+	}
+	if !owned {
+		for i := range ds {
+			ds[i] = droppedRefs{}
+		}
+	}
+	reg.pool.submitRefs(base, rest)
 }
 
 // supervisorContext returns k's supervisor context, or a background context
@@ -130,10 +390,10 @@ func (q *followUpQueue) appendDroppedSlice(ds []droppedRefs) {
 	}
 }
 
-func (q *followUpQueue) releaseDrops(ctx context.Context) {
-	for i := range q.dropped {
-		q.dropped[i].release(ctx)
-	}
+// releaseDrops drops the collected references of q on behalf of r
+// (releaseDropped).
+func (q *followUpQueue) releaseDrops(ctx context.Context, r *Ring) {
+	releaseDropped(ctx, r.registry, poolBase{k: r.k}, q.dropped)
 	q.dropped = nil
 }
 
@@ -1341,7 +1601,7 @@ func (r *Ring) runFollowUpsAndDrop(ctx context.Context, hasRef bool, q followUpQ
 			r.issueDeferredFollowUp(ctx, req, &q)
 		}
 	}
-	q.releaseDrops(ctx)
+	q.releaseDrops(ctx, r)
 }
 
 // issueDeferredFollowUp transitions one already-inflight deferred request

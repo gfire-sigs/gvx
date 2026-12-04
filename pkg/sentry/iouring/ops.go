@@ -127,6 +127,15 @@ type OpArgs interface {
 	Release(ctx context.Context)
 }
 
+// FileHoldingArgs is implemented by OpArgs whose Release can drop a file
+// reference. HoldsFile reports whether it still holds one. A workerPool
+// worker never drops such arguments inline, because the file may be a
+// lingering socket.
+type FileHoldingArgs interface {
+	OpArgs
+	HoldsFile() bool
+}
+
 // OpDesc describes one registered io_uring opcode.
 type OpDesc struct {
 	Name                  string

@@ -981,18 +981,33 @@ func (b *sqPollBatch) releaseAll() {
 	if b == nil {
 		return
 	}
-	for i := range b.deferredDrops {
-		b.deferredDrops[i].release(b.sctx)
-	}
-	b.deferredDrops = nil
-	if b.fdTable != nil {
-		b.fdTable.DecRef(b.sctx)
-		b.fdTable = nil
-	}
+	// The poller has capNoBlock. sqPoll holds no reference to the creator's
+	// memory manager or descriptor table, so the batch's references are the
+	// last ones once the creator exits, execs, or unshares its table. A
+	// reference that is not the last drops inline with one compare and
+	// swap, which never tears the object down. The last reference goes to
+	// lanePin, memory manager first, so the poller never closes a lingering
+	// socket and a deferred file drop on laneDrop never delays it (LC-3,
+	// LC-7).
+	reg := b.sp.ring.registry
+	var pins refPins
 	if b.mm != nil {
-		b.mm.DecUsers(b.sctx)
+		if !b.mm.TryDecUsersNotLast() {
+			pins.addMM(b.mm)
+		}
 		b.mm = nil
 	}
+	if b.fdTable != nil {
+		if !b.fdTable.TryDecRefNotLast() {
+			pins.addFDT(b.fdTable)
+		}
+		b.fdTable = nil
+	}
+	if !pins.empty() {
+		pins.submit(reg, b.sctx)
+	}
+	releaseDropped(b.sctx, reg, poolBase{sctx: b.sctx}, b.deferredDrops)
+	b.deferredDrops = nil
 	if b.ringRef {
 		b.ringRef = false
 		b.sp.ring.vfsfd.DecRef(b.sp.dropCtx)

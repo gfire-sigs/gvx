@@ -81,12 +81,15 @@ const (
 )
 
 // poolJob is one value-typed unit of pool work. Exactly one of fn, dropFn,
-// mm, and fdt is set.
+// refs, mm, and fdt is set.
 type poolJob struct {
 	// fn runs a laneCont continuation.
 	fn func()
 	// dropFn runs a laneDrop job under the worker's dropContext.
 	dropFn func(context.Context)
+	// refs are Pass 3 request references (files, arguments, file system
+	// and namespace references) to drop on laneDrop.
+	refs []droppedRefs
 	// ctx is the base context of a lanePin or laneDrop job. The worker
 	// runs the job under its reusable dropContext over ctx.
 	ctx context.Context
@@ -109,6 +112,10 @@ func (j *poolJob) run(p *lifecyclePool, dctx *dropContext) {
 	switch {
 	case j.dropFn != nil:
 		j.dropFn(dctx)
+	case j.refs != nil:
+		for i := range j.refs {
+			j.refs[i].releaseRest(dctx)
+		}
 	case j.mm != nil:
 		for range j.n {
 			j.mm.DecUsers(dctx)
@@ -359,6 +366,11 @@ func (p *lifecyclePool) submitCont(fn func()) {
 // goroutine or pool job.
 func (p *lifecyclePool) submitDrop(base context.Context, fn func(context.Context)) {
 	p.lanes[laneDrop].submit(queueHigh, poolJob{ctx: base, dropFn: fn})
+}
+
+// submitRefs queues the Pass 3 references of refs on laneDrop.
+func (p *lifecyclePool) submitRefs(base context.Context, refs []droppedRefs) {
+	p.lanes[laneDrop].submit(queueHigh, poolJob{ctx: base, refs: refs})
 }
 
 // submitMMRelease queues n DecUsers of m on the lanePin mmQueue.
