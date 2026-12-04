@@ -4,9 +4,11 @@ Refused feature: IORING_SETUP_IOPOLL, docs/components/io-uring.md
 Section 11.7 row "IOPOLL, HYBRID_IOPOLL".
 
 When io_uring_queue_init with IORING_SETUP_IOPOLL returns -EINVAL, the
-patched test prints a "gvx-skip:" line, skips test_canceled_userdata and test_thread_link_cancel,
-and runs the remaining subcases. Every assertion of a supported subcase
-stays unchanged.
+patched test prints a "gvx-skip:" line, skips test_canceled_userdata, and
+runs the remaining subcases. It skips test_thread_link_cancel only when the
+standalone IOPOLL ring was refused and the SQPOLL|IOPOLL ring also returns
+-EINVAL. Every assertion of a supported subcase stays unchanged.
+Skip paths: 2. Each path prints one "gvx-skip:" line.
 
 --- a/test/defer.c
 +++ b/test/defer.c
@@ -42,7 +44,7 @@ stays unchanged.
  	if (ret == T_SETUP_SKIP)
  		return T_EXIT_SKIP;
 -	else if (ret < 0)
-+	else if (ret == -EINVAL) {
++	else if (ret == -EINVAL && no_poll_ring) {
 +		printf("gvx-skip: IORING_SETUP_IOPOLL refused (Section 11.7): test_thread_link_cancel\n");
 +		return T_EXIT_PASS;
 +	} else if (ret < 0)

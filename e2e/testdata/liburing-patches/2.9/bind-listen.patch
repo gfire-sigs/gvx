@@ -9,6 +9,7 @@ report IORING_OP_URING_CMD, the patched test prints a "gvx-skip:" line
 and omits only the URING_CMD link step. The SOCKET, BIND, LISTEN, ACCEPT,
 and RECV steps and test_bad_bind and test_bad_listen keep every upstream
 assertion. Each server binds a fresh port, so SO_REUSEADDR is not needed.
+Skip paths: 1. Each path prints one "gvx-skip:" line.
 
 --- a/test/bind-listen.c
 +++ b/test/bind-listen.c

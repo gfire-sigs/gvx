@@ -1,0 +1,61 @@
+gvx required-subcase variant of liburing 2.9 test/poll.c.
+
+Non-io_uring cause: pkg/sentry/socket/unix/transport/unix.go accounts only payload bytes
+against a clamped SO_SNDBUF, so a 2-byte send with SO_SNDBUF=1 leaves the
+AF_UNIX sender writable (plain send(2) and poll(2) show it).
+The base test poll stays in known-failures.txt for this cause, which stops
+its later subcases. The gate copies test/poll.c to test/poll-gvx-sub.c,
+applies this patch, and requires poll-gvx-sub to pass.
+
+A plain-syscall probe detects the cause. Only when the probe reports it,
+the variant prints a "gvx-skip:" line and skips test_missing_events.
+Every other subcase and assertion stays unchanged.
+Skip paths: 1. Each path prints one "gvx-skip:" line.
+
+--- a/test/poll-gvx-sub.c
++++ b/test/poll-gvx-sub.c
+@@ -110,6 +110,30 @@
+ 	return 0;
+ }
+ 
++/*
++ * gvx: return 1 when a 2-byte send on an AF_UNIX stream socket with
++ * SO_SNDBUF=1 leaves the sender writable. test_missing_events depends on
++ * Linux reporting the sender as not writable at that point.
++ */
++static int gvx_sndbuf_leaves_pollout(void)
++{
++	struct pollfd pfd = { };
++	char buf[2] = {};
++	int sp[2], ret;
++
++	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0)
++		return 0;
++	do_setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, 1);
++	ret = send(sp[0], buf, sizeof(buf), 0);
++	pfd.fd = sp[0];
++	pfd.events = POLLOUT;
++	if (ret == sizeof(buf))
++		ret = poll(&pfd, 1, 0);
++	close(sp[0]);
++	close(sp[1]);
++	return ret == 1 && (pfd.revents & POLLOUT);
++}
++
+ static int test_missing_events(void)
+ {
+ 	struct io_uring_cqe *cqe;
+@@ -298,7 +322,12 @@
+ 
+ 
+ 	if (t_probe_defer_taskrun()) {
+-		ret = test_missing_events();
++		if (gvx_sndbuf_leaves_pollout()) {
++			printf("gvx-skip: non-io_uring cause (AF_UNIX SO_SNDBUF=1 send leaves POLLOUT ready): test_missing_events\n");
++			ret = 0;
++		} else {
++			ret = test_missing_events();
++		}
+ 		if (ret) {
+ 			fprintf(stderr, "test_missing_events() failed %i\n", ret);
+ 			return T_EXIT_FAIL;

@@ -7,6 +7,7 @@ When io_uring_queue_init with IORING_SETUP_IOPOLL returns -EINVAL, the
 patched test prints a "gvx-skip:" line, skips test_own on the IOPOLL ring (pring),
 and runs the remaining subcases. Every assertion of a supported subcase
 stays unchanged.
+Skip paths: 1. Each path prints one "gvx-skip:" line.
 
 --- a/test/msg-ring.c
 +++ b/test/msg-ring.c

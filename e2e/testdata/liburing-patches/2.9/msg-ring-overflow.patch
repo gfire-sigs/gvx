@@ -8,6 +8,7 @@ for the destination ring, the patched test prints a "gvx-skip:" line and
 skips test(&src, IORING_SETUP_IOPOLL) and its DEFER_TASKRUN variant. The
 DEFER_TASKRUN destination subcase then runs. Every assertion of a
 supported subcase stays unchanged.
+Skip paths: 1. Each path prints one "gvx-skip:" line.
 
 --- a/test/msg-ring-overflow.c
 +++ b/test/msg-ring-overflow.c

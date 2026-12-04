@@ -1,0 +1,84 @@
+gvx required-subcase variant of liburing 2.9 test/connect-rep.c.
+
+Non-io_uring cause: pkg/tcpip returns ECONNABORTED for a second connect(2) on a TCP
+socket that got ECONNREFUSED (plain connect(2) shows it).
+The base test connect-rep stays in known-failures.txt for this cause, which stops
+its later subcases. The gate copies test/connect-rep.c to test/connect-rep-gvx-sub.c,
+applies this patch, and requires connect-rep-gvx-sub to pass.
+
+A plain-syscall probe detects the cause. Only when the probe reports it,
+the variant prints a "gvx-skip:" line and uses a fresh client socket for each of the 32 IORING_OP_CONNECT
+attempts in test(0) and test(IORING_SETUP_SQPOLL).
+Every other subcase and assertion stays unchanged.
+Skip paths: 1. Each path prints one "gvx-skip:" line.
+
+--- a/test/connect-rep-gvx-sub.c
++++ b/test/connect-rep-gvx-sub.c
+@@ -21,6 +21,7 @@
+ #include "helpers.h"
+ 
+ static unsigned long ud;
++static int gvx_fresh_client;
+ 
+ static int init_test_server(struct sockaddr_in *serv_addr)
+ {
+@@ -136,6 +137,33 @@
+ 	return T_EXIT_PASS;
+ }
+ 
++/*
++ * gvx: return 1 when a second plain connect(2) on a TCP socket that got
++ * ECONNREFUSED returns ECONNABORTED instead of ECONNREFUSED.
++ */
++static int gvx_reconnect_aborts(void)
++{
++	struct sockaddr_in sa = {};
++	int s_fd, c_fd, ret = 0;
++
++	s_fd = init_test_server(&sa);
++	if (s_fd < 0)
++		return 0;
++	c_fd = init_test_client();
++	if (c_fd < 0) {
++		close(s_fd);
++		return 0;
++	}
++	if (connect(c_fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 &&
++	    errno == ECONNREFUSED &&
++	    connect(c_fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 &&
++	    errno == ECONNABORTED)
++		ret = 1;
++	close(c_fd);
++	close(s_fd);
++	return ret;
++}
++
+ static int test(int flags)
+ {
+ 	struct io_uring_params params = { .flags = flags, };
+@@ -167,6 +195,14 @@
+ 		usleep(100000);
+ 
+ 	for (i = 0; i < 32; i++) {
++		if (i && gvx_fresh_client) {
++			close(clientfd);
++			clientfd = init_test_client();
++			if (clientfd < 0) {
++				close(s_fd);
++				return T_EXIT_FAIL;
++			}
++		}
+ 		ret = test_connect(&ring, clientfd, &serv_addr);
+ 		if (ret == T_EXIT_SKIP)
+ 			return T_EXIT_SKIP;
+@@ -188,6 +224,10 @@
+ 	if (argc > 1)
+ 		return T_EXIT_SKIP;
+ 
++	gvx_fresh_client = gvx_reconnect_aborts();
++	if (gvx_fresh_client)
++		printf("gvx-skip: non-io_uring cause (TCP reconnect after ECONNREFUSED returns ECONNABORTED): repeated connect on one socket; each attempt uses a fresh client socket\n");
++
+ 	ret = test(0);
+ 	if (ret == T_EXIT_FAIL) {
+ 		fprintf(stderr, "test(0) failed\n");

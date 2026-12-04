@@ -1,4 +1,6 @@
-# Known failures for the upstream liburing conformance gate (liburing-2.9).
+# Known failures for the upstream liburing conformance gate on liburing 2.9
+# with the patch set in this directory applied. Releases without a patch set
+# use ../../liburing-known-failures.txt.
 #
 # Format: <test-name> <reason>
 # Every entry must reference a documented Section 11.7 divergence or refused
@@ -14,9 +16,9 @@ iopoll-overflow Section 11.7 refused feature: IORING_SETUP_IOPOLL
 socket-getsetsock-cmd Section 11.7 refused feature: IORING_OP_URING_CMD (SOCKET_URING_OP_GETSOCKOPT)
 
 # Non-io_uring guest network stack scope. These failures also stop later
-# subcases. Each reason records the result of a one-off diagnostic run that
-# bypassed only the named non-io_uring cause (see docs/components/io-uring.md
-# Section 12.3).
-connect-rep Non-io_uring netstack scope: pkg/tcpip TCP reconnect after ECONNREFUSED returns ECONNABORTED (reproduced with plain connect(2); the later test(IORING_SETUP_SQPOLL) subcase fails with the same ECONNABORTED)
-poll Non-io_uring unix transport scope: pkg/sentry/socket/unix/transport/unix.go clamps SO_SNDBUF=1 to 4096 with payload-only accounting so 2-byte send leaves POLLOUT ready in test_missing_events (reproduced with plain send(2)+poll(2); later subcases test_disabled_ring_lazy_polling and test_self_poll pass when test_missing_events is bypassed, test_self_poll with the gate MaxInflight override)
-send-zerocopy Non-io_uring netstack scope: pkg/netbackend NewLoopbackStack omits the IPv6 ::1 route (EADDRNOTAVAIL; reproduced with plain connect(2) on AF_INET6 ::1), and pkg/tcpip/transport/internal/network/endpoint.go rejects UDP MSG_MORE with EINVAL (cork subcases); all IPv4 non-cork subcases pass when both are bypassed
+# subcases. Where a later subcase is reachable without a refused feature, a
+# required variant <test>-gvx-sub (patch in this directory) bypasses only the
+# named cause, keyed on a plain-syscall probe, and must pass.
+connect-rep Non-io_uring netstack scope: pkg/tcpip TCP reconnect after ECONNREFUSED returns ECONNABORTED (reproduced with plain connect(2); test(0) and test(IORING_SETUP_SQPOLL) run with a fresh socket per attempt in the required variant connect-rep-gvx-sub)
+poll Non-io_uring unix transport scope: pkg/sentry/socket/unix/transport/unix.go clamps SO_SNDBUF=1 to 4096 with payload-only accounting so 2-byte send leaves POLLOUT ready in test_missing_events (reproduced with plain send(2)+poll(2); later subcases run in the required variant poll-gvx-sub)
+send-zerocopy Non-io_uring netstack scope: pkg/netbackend NewLoopbackStack omits the IPv6 ::1 route (EADDRNOTAVAIL; reproduced with plain connect(2) on AF_INET6 ::1), and pkg/tcpip/transport/internal/network/endpoint.go rejects UDP MSG_MORE with EINVAL (cork subcases); the remaining subcases run in the required variant send-zerocopy-gvx-sub
