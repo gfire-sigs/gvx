@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
 
@@ -97,7 +98,7 @@ func TestLifecyclePoolIsolatesPinAndContLanesFromBlockedDrops(t *testing.T) {
 	// Wedge every laneDrop worker of sandbox A and queue a backlog.
 	dropStarted := make(chan struct{}, 2*dropMaxWorkers)
 	for range dropMaxWorkers + 8 {
-		regA.pool.submitDrop(func() {
+		regA.pool.submitDrop(nil, func(context.Context) {
 			dropStarted <- struct{}{}
 			<-release
 		})
@@ -148,7 +149,7 @@ func TestLifecyclePoolIsolatesPinAndContLanesFromBlockedDrops(t *testing.T) {
 
 	// Sandbox B shares no lane with sandbox A.
 	bRan := make(chan struct{})
-	regB.pool.submitDrop(func() { close(bRan) })
+	regB.pool.submitDrop(nil, func(context.Context) { close(bRan) })
 	recvWithin(t, bRan, poolTestWait, "laneDrop job of a second sandbox")
 
 	// Release everything; every queued job runs.
@@ -192,7 +193,7 @@ func TestLifecyclePoolIsolatesPinAndContLanesFromBlockedDrops(t *testing.T) {
 func TestLifecyclePoolIdleWorkersExitAfterTimeout(t *testing.T) {
 	reg := newPoolTestRegistry(t, 5*time.Millisecond)
 	ran := make(chan struct{})
-	reg.pool.submitDrop(func() { close(ran) })
+	reg.pool.submitDrop(nil, func(context.Context) { close(ran) })
 	recvWithin(t, ran, poolTestWait, "laneDrop job")
 	waitPoolGoroutines(t, reg, 0, poolTestWait)
 }

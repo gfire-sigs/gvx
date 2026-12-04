@@ -704,11 +704,11 @@ func (req *Request) spawnCancel() {
 	if r != nil {
 		reg = r.registry
 	}
-	reg.submitDrop(func() {
+	reg.submitDrop(sctx, func(dctx context.Context) {
 		if hasRef {
 			defer r.vfsfd.DecRef(sctx)
 		}
-		req.cancel(sctx)
+		req.cancel(dctx)
 	})
 }
 
@@ -1100,8 +1100,8 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	if fromTimer {
 		if !q.empty() || q.hasDrops() || hasRef {
-			r.registry.submitDrop(func() {
-				r.runFollowUpsAndDrop(ctx, hasRef, q)
+			r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) {
+				r.runFollowUpsAndDrop(dctx, hasRef, q)
 			})
 		}
 		return wroteToCQ

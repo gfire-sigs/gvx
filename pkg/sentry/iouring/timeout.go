@@ -658,11 +658,11 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 					}
 					if fromTimer {
 						masterRef := r.vfsfd.TryIncRef()
-						r.registry.submitDrop(func() {
+						r.registry.submitDrop(ctx, func(dctx context.Context) {
 							if masterRef {
 								defer r.vfsfd.DecRef(ctx)
 							}
-							master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
+							master.finalizeCollect(dctx, master.canceledResult(dctx, false), true, false, nil)
 						})
 					} else {
 						master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)

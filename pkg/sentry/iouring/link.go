@@ -79,6 +79,15 @@ func (d *droppedRefs) release(ctx context.Context) {
 	d.id = capturedIdentity{}
 }
 
+// supervisorContext returns k's supervisor context, or a background context
+// for a Ring without a kernel (package tests only).
+func supervisorContext(k *kernel.Kernel) context.Context {
+	if k != nil {
+		return k.SupervisorContext()
+	}
+	return context.Background()
+}
+
 func (d *droppedRefs) isEmpty() bool {
 	return d.args == nil && d.file == nil && len(d.extraFiles) == 0 && len(d.extraMMs) == 0 && len(d.extraFDTables) == 0 &&
 		!d.id.hasRefs()
@@ -427,8 +436,8 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 					var fq followUpQueue
 					fq.appendFrom(firedTimeouts, readyDrain, nil)
 					hasRef := r.vfsfd.TryIncRef()
-					r.registry.submitDrop(func() {
-						r.runFollowUpsAndDrop(nil, hasRef, fq)
+					r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
+						r.runFollowUpsAndDrop(ctx, hasRef, fq)
 					})
 				}
 			} else {
@@ -727,8 +736,8 @@ func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []copie
 		fq.appendFrom(firedTimeouts, readyDrain, nil)
 		hasRef := r.vfsfd.TryIncRef()
 		if sub != nil {
-			r.registry.submitDrop(func() {
-				r.runFollowUpsAndDrop(nil, hasRef, fq)
+			r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
+				r.runFollowUpsAndDrop(ctx, hasRef, fq)
 			})
 		} else {
 			r.runFollowUpsAndDrop(ctx, hasRef, fq)
@@ -1173,8 +1182,8 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 	if !q.empty() || q.hasDrops() {
 		hasRef := r.vfsfd.TryIncRef()
 		if sub != nil {
-			r.registry.submitDrop(func() {
-				r.runFollowUpsAndDrop(nil, hasRef, q)
+			r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
+				r.runFollowUpsAndDrop(ctx, hasRef, q)
 			})
 		} else {
 			r.runFollowUpsAndDrop(ctx, hasRef, q)

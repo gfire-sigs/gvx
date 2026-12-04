@@ -303,6 +303,13 @@ type workerContext struct {
 	// its file and arguments. Checkpoint quiesce reads only this word and
 	// inAbortableWait, never the request.
 	quiesceClass atomicbitops.Uint32
+	// goid is the goroutine ID of the workerPool goroutine that runs this
+	// attempt, or zero before runOnWorker starts it. callerCap grants
+	// capWorker only on that goroutine.
+	goid atomicbitops.Int64
+	// drop is the reusable context of inline drops on that goroutine
+	// (dropCtx). Only that goroutine touches it.
+	drop dropContext
 }
 
 // quiesceClass bits record which proof lets quiesce soft-interrupt the body

@@ -58,6 +58,10 @@ func PreQuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duratio
 	// Evict idle lifecycle pool workers at once. Queued and running jobs
 	// still finish; QuiesceForSave waits for them.
 	reg.pool.beginDrain()
+	// A worker can sit in an inline drop of a non-interruptible request,
+	// which interruptForQuiesce skips. Abort drops so a SO_LINGER wait
+	// cannot run out the deadline of the worker join below.
+	reg.pool.abortDrops()
 	if err := waitWorkersQuiesced(ctx, reg, time.Now().Add(timeout)); err != nil {
 		reopenWorkers(k, reg)
 		return err
@@ -84,6 +88,9 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 	}
 	deadline := time.Now().Add(timeout)
 	reg.pool.beginDrain()
+	// The kernel is paused: no guest can end a linger now, so a blocking
+	// drop would only run out the deadline. Interrupt it.
+	reg.pool.abortDrops()
 
 	// Block new foreign pollCallback.NotifyEvent callbacks and wait until every
 	// mid-flight NotifyEvent that passed before quiesce began has exited. Late
@@ -583,6 +590,7 @@ func reopenWorkers(k *kernel.Kernel, reg *Registry) {
 		r.vfsfd.DecRef(sctx)
 	}
 	reg.workers.openGate()
+	reg.pool.resumeDrops()
 	reg.pool.endDrain()
 }
 
@@ -610,6 +618,7 @@ func ResumeAfterSave(k *kernel.Kernel) {
 		r.vfsfd.DecRef(sctx)
 	}
 	reg.workers.openGate()
+	reg.pool.resumeDrops()
 	reg.pool.endDrain()
 }
 
@@ -959,8 +968,10 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 
 	sctx := k.SupervisorContext()
 	reg.endQuiesceCallbacks()
-	// Idle pool workers exit at once; queued jobs still run.
+	// Idle pool workers exit at once; queued jobs still run, and their
+	// blocking waits return early.
 	reg.pool.beginDrain()
+	reg.pool.abortDrops()
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {

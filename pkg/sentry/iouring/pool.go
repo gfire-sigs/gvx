@@ -80,29 +80,46 @@ const (
 	numLaneQueues
 )
 
-// poolJob is one value-typed unit of pool work. Exactly one of fn, mm, and
-// fdt is set.
+// poolJob is one value-typed unit of pool work. Exactly one of fn, dropFn,
+// mm, and fdt is set.
 type poolJob struct {
-	// fn runs a continuation or drop.
+	// fn runs a laneCont continuation.
 	fn func()
-	// ctx is the context for mm and fdt releases.
+	// dropFn runs a laneDrop job under the worker's dropContext.
+	dropFn func(context.Context)
+	// ctx is the base context of a lanePin or laneDrop job. The worker
+	// runs the job under its reusable dropContext over ctx.
 	ctx context.Context
-	// mm is a memory manager user reference to drop with DecUsers.
+	// mm is a memory manager whose user references n drops on lanePin.
 	mm *mm.MemoryManager
-	// fdt is a file table reference to drop with DecRef.
+	// fdt is a descriptor table whose references n drops on lanePin.
 	fdt *kernel.FDTable
+	// n is the reference count that an mm or fdt job drops.
+	n int
 }
 
-// run executes j.
-func (j *poolJob) run() {
-	switch {
-	case j.fn != nil:
+// run executes j on a worker of p. dctx is the worker's reusable drop
+// context.
+func (j *poolJob) run(p *lifecyclePool, dctx *dropContext) {
+	if j.fn != nil {
 		j.fn()
-	case j.mm != nil:
-		j.mm.DecUsers(j.ctx)
-	case j.fdt != nil:
-		j.fdt.DecRef(j.ctx)
+		return
 	}
+	dctx.reset(j.ctx, p.abortChan())
+	switch {
+	case j.dropFn != nil:
+		j.dropFn(dctx)
+	case j.mm != nil:
+		for range j.n {
+			j.mm.DecUsers(dctx)
+		}
+	case j.fdt != nil:
+		for range j.n {
+			j.fdt.DecRef(dctx)
+		}
+	}
+	// Drop the job's base context so the idle worker keeps no reference.
+	*dctx = dropContext{}
 }
 
 // jobRing is a FIFO of poolJob values in a reusable ring buffer.
@@ -230,6 +247,7 @@ func (l *poolLane) submit(q int, j poolJob) {
 //
 // +checklocksexclude:l.mu
 func (l *poolLane) workerLoop() {
+	var dctx dropContext
 	var timer *time.Timer
 	expired := false
 	l.mu.Lock()
@@ -241,7 +259,7 @@ func (l *poolLane) workerLoop() {
 				l.lowBusy++
 			}
 			l.mu.Unlock()
-			job.run()
+			job.run(l.pool, &dctx)
 			l.mu.Lock()
 			l.busy--
 			if low {
@@ -308,6 +326,12 @@ type lifecyclePool struct {
 	// idleCh closes when pending reaches zero.
 	// +checklocks:mu
 	idleCh chan struct{}
+	// abortCh closes to interrupt every blocking wait of lanePin and
+	// laneDrop jobs and of inline worker drops (dropContext).
+	// PreQuiesceForSave, QuiesceForSave, and Shutdown close it;
+	// ResumeAfterSave and a PreQuiesceForSave rollback replace it.
+	// +checklocks:mu
+	abortCh chan struct{}
 }
 
 // init prepares an idle pool with no workers. goroutines tracks every
@@ -321,6 +345,7 @@ func (p *lifecyclePool) init(goroutines *goroutineTracker) {
 	p.mu.Lock()
 	p.draining = false
 	p.drainCh = make(chan struct{})
+	p.abortCh = make(chan struct{})
 	p.mu.Unlock()
 }
 
@@ -329,20 +354,58 @@ func (p *lifecyclePool) submitCont(fn func()) {
 	p.lanes[laneCont].submit(queueHigh, poolJob{fn: fn})
 }
 
-// submitDrop queues fn on laneDrop. fn may block in a host call but must not
-// wait for another engine goroutine or pool job.
-func (p *lifecyclePool) submitDrop(fn func()) {
-	p.lanes[laneDrop].submit(queueHigh, poolJob{fn: fn})
+// submitDrop queues fn on laneDrop. fn receives the worker's dropContext over
+// base. It may block in a host call but must not wait for another engine
+// goroutine or pool job.
+func (p *lifecyclePool) submitDrop(base context.Context, fn func(context.Context)) {
+	p.lanes[laneDrop].submit(queueHigh, poolJob{ctx: base, dropFn: fn})
 }
 
-// submitMMRelease queues a DecUsers of m on the lanePin mmQueue.
-func (p *lifecyclePool) submitMMRelease(ctx context.Context, m *mm.MemoryManager) {
-	p.lanes[lanePin].submit(queueHigh, poolJob{ctx: ctx, mm: m})
+// submitMMRelease queues n DecUsers of m on the lanePin mmQueue.
+func (p *lifecyclePool) submitMMRelease(base context.Context, m *mm.MemoryManager, n int) {
+	p.lanes[lanePin].submit(queueHigh, poolJob{ctx: base, mm: m, n: n})
 }
 
-// submitFDTableRelease queues a DecRef of fdt on the lanePin fdtQueue.
-func (p *lifecyclePool) submitFDTableRelease(ctx context.Context, fdt *kernel.FDTable) {
-	p.lanes[lanePin].submit(queueLow, poolJob{ctx: ctx, fdt: fdt})
+// submitFDTableRelease queues n DecRefs of fdt on the lanePin fdtQueue.
+func (p *lifecyclePool) submitFDTableRelease(base context.Context, fdt *kernel.FDTable, n int) {
+	p.lanes[lanePin].submit(queueLow, poolJob{ctx: base, fdt: fdt, n: n})
+}
+
+// abortChan returns the current drop abort channel.
+//
+// +checklocksexclude:p.mu
+func (p *lifecyclePool) abortChan() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.abortCh
+}
+
+// abortDrops interrupts every blocking wait of running and later lanePin and
+// laneDrop jobs until resumeDrops.
+//
+// +checklocksexclude:p.mu
+func (p *lifecyclePool) abortDrops() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	select {
+	case <-p.abortCh:
+	default:
+		close(p.abortCh)
+	}
+}
+
+// resumeDrops undoes abortDrops after a checkpoint rollback or a save that
+// leaves the sandbox running.
+//
+// +checklocksexclude:p.mu
+func (p *lifecyclePool) resumeDrops() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	select {
+	case <-p.abortCh:
+		p.abortCh = make(chan struct{})
+	default:
+	}
 }
 
 // +checklocksexclude:p.mu
@@ -460,12 +523,13 @@ func (reg *Registry) submitCont(fn func()) {
 	reg.pool.submitCont(fn)
 }
 
-// submitDrop queues fn on reg's laneDrop. Without a Registry (package tests
-// only) fn runs on an untracked goroutine.
-func (reg *Registry) submitDrop(fn func()) {
+// submitDrop queues fn on reg's laneDrop (see lifecyclePool.submitDrop).
+// Without a Registry (package tests only) fn runs on an untracked goroutine
+// under base.
+func (reg *Registry) submitDrop(base context.Context, fn func(context.Context)) {
 	if reg == nil {
-		reg.spawn(goroutineDropWorker, fn)
+		reg.spawn(goroutineDropWorker, func() { fn(base) })
 		return
 	}
-	reg.pool.submitDrop(fn)
+	reg.pool.submitDrop(base, fn)
 }

@@ -250,8 +250,8 @@ func (r *Ring) postRemoteCQE(ctx context.Context, cqe linux.IOUringCqe) error {
 		var fq followUpQueue
 		fq.appendFrom(firedTimeouts, nil, nil)
 		hasRef := r.vfsfd.TryIncRef()
-		r.registry.submitDrop(func() {
-			r.runFollowUpsAndDrop(nil, hasRef, fq)
+		r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
+			r.runFollowUpsAndDrop(ctx, hasRef, fq)
 		})
 	}
 	return nil
@@ -513,12 +513,12 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 			// ws.finishCh (strictly after ws unregisters) before re-arming req,
 			// preserving the single-watcher invariant (R-1).
 			hasRef := r.vfsfd.TryIncRef()
-			reg.submitDrop(func() {
+			reg.submitDrop(sctx, func(dctx context.Context) {
 				if hasRef {
 					defer r.vfsfd.DecRef(sctx)
 				}
 				<-ws.finishCh
-				rearmTimedOutFutexRequest(sctx, r, req, ws)
+				rearmTimedOutFutexRequest(dctx, r, req, ws)
 			})
 		}
 	})
