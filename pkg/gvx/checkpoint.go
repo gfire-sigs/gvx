@@ -897,8 +897,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	})
 
 	if opts.LeaveRunning {
-		k.SetSaveSuccess(false)
-		// The deferred rollback restores the pre-checkpoint running or paused state.
+		// The deferred rollback restores the pre-checkpoint running or paused state
+		// and reports this attempt via OnCheckpointAttempt. Reserve Kernel.SaveStatus
+		// for checkpoints that terminate the run.
 		return nil
 	}
 
@@ -1217,7 +1218,8 @@ func (s *Sandbox) checkpointStreamRun(
 	})
 
 	if opts.LeaveRunning {
-		k.SetSaveSuccess(false)
+		// Reserve first-write-wins Kernel.SaveStatus for checkpoints that end
+		// the run; resumeOrRestore reports this attempt via OnCheckpointAttempt.
 		if err := resumeOrRestore(nil); err != nil {
 			return err
 		}
