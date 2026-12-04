@@ -24,27 +24,10 @@ type listener struct{}
 
 func (listener) NotifyTimer(uint64) {}
 
-// spawn is the sanctioned goroutine helper.
-//
-// +checkquiesce:wrapper
-func spawn(fn func()) {
-	go fn()
-}
-
-// register is a sanctioned registration wrapper.
-//
-// +checkquiesce:wrapper
-func register(q *queue, w waitable, t *task, e *entry) {
-	q.EventRegister(e)
-	q.EventRegisterChildren(e)
-	_ = w.EventRegister(e)
-	t.RegisterWork(nil)
-	_ = ktime.NewSampledTimer(listener{})
-}
-
 func bareGo() {
 	go func() {}() // want `go statement outside a \+checkquiesce:wrapper function`
-	spawn(func() {})
+	var gt goroutineTracker
+	gt.spawn(func() {})
 }
 
 func nestedGo() {
@@ -59,13 +42,30 @@ var initGo = func() {
 }
 
 func directRegistrations(q *queue, w waitable, t *task, e *entry) {
-	q.EventRegister(e)                    // want `direct call of EventRegister`
-	q.EventRegisterChildren(e)            // want `direct call of EventRegisterChildren`
-	_ = w.EventRegister(e)                // want `direct call of EventRegister`
-	t.RegisterWork(nil)                   // want `direct call of RegisterWork`
-	_ = ktime.NewSampledTimer(listener{}) // want `direct call of ktime.NewSampledTimer`
-	time.AfterFunc(time.Second, bareGo)   // want `direct call of time.AfterFunc`
-	register(q, w, t, e)
+	q.EventRegister(e)                    // want `reference to EventRegister`
+	q.EventRegisterChildren(e)            // want `reference to EventRegisterChildren`
+	_ = w.EventRegister(e)                // want `reference to EventRegister`
+	t.RegisterWork(nil)                   // want `reference to RegisterWork`
+	_ = ktime.NewSampledTimer(listener{}) // want `reference to ktime.NewSampledTimer`
+	time.AfterFunc(time.Second, bareGo)   // want `reference to time.AfterFunc`
+	registerTransientQueueWaiter(q, e)
+	registerTaskWork(t)
+	newGatedTimer()
+}
+
+// Saved method values, method expressions, and function values escape call
+// matching, so every reference is checked.
+func savedValues(q *queue, t *task, e *entry) {
+	reg := q.EventRegister // want `reference to EventRegister`
+	reg(e)
+	expr := (*queue).EventRegisterChildren // want `reference to EventRegisterChildren`
+	expr(q, e)
+	work := t.RegisterWork // want `reference to RegisterWork`
+	work(nil)
+	after := time.AfterFunc // want `reference to time.AfterFunc`
+	_ = after
+	timer := ktime.NewSampledTimer // want `reference to ktime.NewSampledTimer`
+	_ = timer
 }
 
 // A directive that is not on its own line does not mark a wrapper.
@@ -74,7 +74,23 @@ func notWrapper() {
 	go bareGo() // want `go statement outside a \+checkquiesce:wrapper function`
 }
 
-// EventRegister declares, but does not call, a registration method.
+// sneaky carries the directive but is not in the allowlist, so the directive
+// is reported and its body is still checked.
+//
+// +checkquiesce:wrapper
+func sneaky(q *queue, e *entry) { // want `\+checkquiesce:wrapper on sneaky is not allowlisted`
+	go bareGo()        // want `go statement outside a \+checkquiesce:wrapper function`
+	q.EventRegister(e) // want `reference to EventRegister`
+}
+
+// registerGatedChildWaiter has an allowlisted name in the wrong file.
+//
+// +checkquiesce:wrapper
+func registerGatedChildWaiter(q *queue, e *entry) { // want `\+checkquiesce:wrapper on registerGatedChildWaiter is not allowlisted`
+	q.EventRegisterChildren(e) // want `reference to EventRegisterChildren`
+}
+
+// EventRegister declares, but does not reference, a registration method.
 func (*task) EventRegister(*entry) error { return nil }
 
 func harmless() {

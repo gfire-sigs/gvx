@@ -22,12 +22,15 @@ import (
 	"z.gfire.dev/gvx/tools/gvisorlint/checkquiesce"
 )
 
-// TestAnalyzer verifies that the analyzer flags bare go statements and direct
-// callback registrations in pkg/sentry/iouring, accepts wrapper functions and
-// test files, and ignores other packages.
+// TestAnalyzer verifies that the analyzer flags bare go statements and every
+// reference to a callback registration API in pkg/sentry/iouring and in the
+// io_uring files of pkg/sentry/syscalls/linux, accepts only the allowlisted
+// wrappers in their files and test files, and ignores other files and
+// packages.
 func TestAnalyzer(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), checkquiesce.Analyzer,
 		"z.gfire.dev/gvx/pkg/sentry/iouring",
+		"z.gfire.dev/gvx/pkg/sentry/syscalls/linux",
 		"z.gfire.dev/gvx/pkg/other",
 	)
 }

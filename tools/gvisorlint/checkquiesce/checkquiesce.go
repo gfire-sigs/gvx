@@ -17,23 +17,27 @@
 // Checkpoint quiesce in pkg/sentry/iouring requires that no engine goroutine
 // and no foreign callback can touch engine state during Kernel.SaveTo. The
 // engine starts every goroutine through one tracked helper (spawn.go) and
-// registers every foreign callback through one wrapper file (callbacks.go).
-// This analyzer rejects any other site in non-test files of a package whose
-// import path ends in pkg/sentry/iouring:
+// registers every foreign callback through wrappers in callbacks.go and
+// wait.go. The analyzer checks non-test files of pkg/sentry/iouring and the
+// io_uring files of pkg/sentry/syscalls/linux (iouring_*.go and
+// sys_iouring*.go), which hold the opcode implementations. It rejects any
+// other site of:
 //
 //   - a go statement;
-//   - a call of a method named EventRegister, EventRegisterChildren, or
-//     RegisterWork;
-//   - a call of ktime.NewSampledTimer or time.AfterFunc.
+//   - a reference to a method named EventRegister, EventRegisterChildren, or
+//     RegisterWork, as a call, a method value, or a method expression;
+//   - a reference to ktime.NewSampledTimer or time.AfterFunc.
 //
-// A function whose doc comment holds the line "+checkquiesce:wrapper" is a
-// sanctioned site. Its comment must name the quiesce mechanism that excludes
-// the goroutine or callback it starts.
+// Only the functions in wrapperAllowlist, declared in their listed file of
+// pkg/sentry/iouring, are sanctioned sites, and each must carry the doc
+// comment line "+checkquiesce:wrapper". The directive on any other function
+// is itself an error, so a new wrapper needs a change to this analyzer.
 package checkquiesce
 
 import (
 	"go/ast"
 	"go/types"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -42,15 +46,32 @@ import (
 // Analyzer implements the checkquiesce analyzer.
 var Analyzer = &analysis.Analyzer{
 	Name: "checkquiesce",
-	Doc:  "rejects untracked goroutines and callback registrations in pkg/sentry/iouring",
+	Doc:  "rejects untracked goroutines and callback registrations in the io_uring engine",
 	Run:  run,
 }
 
-// targetSuffix selects the packages that the analyzer checks.
-const targetSuffix = "pkg/sentry/iouring"
+const (
+	// enginePath selects the engine package; every non-test file is checked.
+	enginePath = "pkg/sentry/iouring"
+	// opcodePath selects the syscall package; only io_uring files are checked.
+	opcodePath = "pkg/sentry/syscalls/linux"
+)
 
 // wrapperDirective marks a function as a sanctioned spawn or registration site.
 const wrapperDirective = "+checkquiesce:wrapper"
+
+// wrapperAllowlist maps each sanctioned wrapper of the engine package,
+// written as Recv.Name or Name, to the file that must declare it.
+var wrapperAllowlist = map[string]string{
+	"goroutineTracker.spawn":           "spawn.go",
+	"Request.registerGatedWaiter":      "callbacks.go",
+	"Request.registerGatedChildWaiter": "callbacks.go",
+	"registerTransientWaiter":          "callbacks.go",
+	"registerTransientQueueWaiter":     "callbacks.go",
+	"newGatedTimer":                    "callbacks.go",
+	"registerTaskWork":                 "callbacks.go",
+	"Ring.EventRegister":               "wait.go",
+}
 
 // registrationMethods lists method names that register a foreign callback.
 var registrationMethods = map[string]bool{
@@ -66,29 +87,48 @@ var callbackFuncs = map[string]map[string]bool{
 	"time":             {"AfterFunc": true},
 }
 
-func isTarget(path string) bool {
-	return path == targetSuffix || strings.HasSuffix(path, "/"+targetSuffix)
+func hasPathSuffix(path, suffix string) bool {
+	return path == suffix || strings.HasSuffix(path, "/"+suffix)
+}
+
+// checkedFile reports whether the analyzer checks file name of package path,
+// and whether the package is the engine package.
+func checkedFile(path, name string) (checked, engine bool) {
+	if strings.HasSuffix(name, "_test.go") {
+		return false, false
+	}
+	switch {
+	case hasPathSuffix(path, enginePath):
+		return true, true
+	case hasPathSuffix(path, opcodePath):
+		base := filepath.Base(name)
+		return strings.HasPrefix(base, "iouring_") || strings.HasPrefix(base, "sys_iouring"), false
+	}
+	return false, false
 }
 
 func run(pass *analysis.Pass) (any, error) {
-	if !isTarget(pass.Pkg.Path()) {
-		return nil, nil
-	}
 	for _, f := range pass.Files {
-		if strings.HasSuffix(pass.Fset.File(f.Pos()).Name(), "_test.go") {
+		name := pass.Fset.File(f.Pos()).Name()
+		checked, engine := checkedFile(pass.Pkg.Path(), name)
+		if !checked {
 			continue
 		}
 		for _, decl := range f.Decls {
-			if fd, ok := decl.(*ast.FuncDecl); ok && isWrapper(fd) {
-				continue
+			if fd, ok := decl.(*ast.FuncDecl); ok && hasDirective(fd) {
+				key := funcKey(fd)
+				if engine && wrapperAllowlist[key] == filepath.Base(name) {
+					continue
+				}
+				pass.Reportf(fd.Pos(), "%s on %s is not allowlisted: only the wrappers in checkquiesce.wrapperAllowlist, in their listed files, may carry it", wrapperDirective, key)
 			}
 			ast.Inspect(decl, func(n ast.Node) bool {
 				switch n := n.(type) {
 				case *ast.GoStmt:
 					pass.Reportf(n.Pos(), "go statement outside a +checkquiesce:wrapper function: start engine goroutines through Registry.spawn or goroutineTracker.spawn so quiesce tracks them")
-				case *ast.CallExpr:
+				case *ast.Ident:
 					if name, ok := callbackRegistration(pass.TypesInfo, n); ok {
-						pass.Reportf(n.Pos(), "direct call of %s outside a +checkquiesce:wrapper function: register foreign callbacks through a wrapper in callbacks.go so quiesce excludes them", name)
+						pass.Reportf(n.Pos(), "reference to %s outside a +checkquiesce:wrapper function: register foreign callbacks through a wrapper in callbacks.go so quiesce excludes them", name)
 					}
 				}
 				return true
@@ -98,8 +138,9 @@ func run(pass *analysis.Pass) (any, error) {
 	return nil, nil
 }
 
-// isWrapper reports whether fd carries the wrapper directive in its doc comment.
-func isWrapper(fd *ast.FuncDecl) bool {
+// hasDirective reports whether fd carries the wrapper directive in its doc
+// comment.
+func hasDirective(fd *ast.FuncDecl) bool {
 	if fd.Doc == nil {
 		return false
 	}
@@ -111,18 +152,41 @@ func isWrapper(fd *ast.FuncDecl) bool {
 	return false
 }
 
-// callbackRegistration reports whether call invokes a registration API and
-// returns its display name.
-func callbackRegistration(info *types.Info, call *ast.CallExpr) (string, bool) {
-	var ident *ast.Ident
-	switch fun := ast.Unparen(call.Fun).(type) {
-	case *ast.SelectorExpr:
-		ident = fun.Sel
-	case *ast.Ident:
-		ident = fun
-	default:
-		return "", false
+// funcKey returns Recv.Name for a method, without pointer or type
+// parameters, or Name for a function.
+func funcKey(fd *ast.FuncDecl) string {
+	if fd.Recv == nil || len(fd.Recv.List) == 0 {
+		return fd.Name.Name
 	}
+	t := fd.Recv.List[0].Type
+	for {
+		switch x := t.(type) {
+		case *ast.StarExpr:
+			t = x.X
+			continue
+		case *ast.IndexExpr:
+			t = x.X
+			continue
+		case *ast.IndexListExpr:
+			t = x.X
+			continue
+		case *ast.ParenExpr:
+			t = x.X
+			continue
+		}
+		break
+	}
+	if id, ok := t.(*ast.Ident); ok {
+		return id.Name + "." + fd.Name.Name
+	}
+	return fd.Name.Name
+}
+
+// callbackRegistration reports whether ident refers to a registration API
+// (in a call, a function or method value, or a method expression) and
+// returns its display name. Declarations are definitions, not uses, so they
+// never match.
+func callbackRegistration(info *types.Info, ident *ast.Ident) (string, bool) {
 	fn, ok := info.Uses[ident].(*types.Func)
 	if !ok {
 		return "", false
@@ -142,7 +206,7 @@ func callbackRegistration(info *types.Info, call *ast.CallExpr) (string, bool) {
 	}
 	path := fn.Pkg().Path()
 	for suffix, names := range callbackFuncs {
-		if (path == suffix || strings.HasSuffix(path, "/"+suffix)) && names[fn.Name()] {
+		if hasPathSuffix(path, suffix) && names[fn.Name()] {
 			return fn.Pkg().Name() + "." + fn.Name(), true
 		}
 	}
