@@ -922,6 +922,7 @@ func (req *Request) StateFields() []string {
 		"sqePad2",
 		"workerQueueSeq",
 		"polled",
+		"multishotStart",
 	}
 }
 
@@ -982,6 +983,7 @@ func (req *Request) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveUint64(49, &req.sqePad2)
 	stateSinkObject.SaveUint64(50, &req.workerQueueSeq)
 	stateSinkObject.Save(51, &req.polled)
+	stateSinkObject.SaveUint8(52, (*uint8)(&req.multishotStart))
 }
 
 // +checklocksignore
@@ -1038,6 +1040,7 @@ func (req *Request) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.LoadUint64(49, &req.sqePad2)
 	stateSourceObject.LoadUint64(50, &req.workerQueueSeq)
 	stateSourceObject.Load(51, &req.polled)
+	stateSourceObject.LoadUint8(52, (*uint8)(&req.multishotStart))
 	stateSourceObject.AfterLoadTo(req)
 }
 

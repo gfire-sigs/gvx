@@ -785,6 +785,9 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		site, isRegular, isSocket := classifyRequest(ctx, cur.file, cur.desc, &cur.SQE)
 		cur.isRegular = isRegular
 		cur.dispatchedSite = site
+		if site == sitePoll {
+			cur.multishotStart = asyncMultishotStart(ctx, &cur.SQE, cur.file)
+		}
 		needMM := cur.desc.Caps&OpCapNeedDataIO != 0
 		needFS := cur.desc.Caps&OpCapNeedPath != 0
 
@@ -1010,7 +1013,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 		case sitePoll:
-			start := asyncMultishotStart(ctx, &cur.SQE, cur.file)
+			start := cur.multishotStart
 			switch {
 			case start == startBadFD:
 				if sub != nil {
@@ -1371,9 +1374,14 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 
 	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
 	site, isRegular, isSocket := classifyRequest(issueCtx, req.file, req.desc, &req.SQE)
+	var start multishotStart
+	if site == sitePoll {
+		start = asyncMultishotStart(issueCtx, &req.SQE, req.file)
+	}
 	r.mu.Lock()
 	req.isRegular = isRegular
 	req.dispatchedSite = site
+	req.multishotStart = start
 	r.mu.Unlock()
 
 	// Task-bound opcodes, pollable socket I/O, and non-SQPOLL non-IOSQE_ASYNC
@@ -1464,7 +1472,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			}
 		}
 	case sitePoll:
-		start := asyncMultishotStart(issueCtx, &req.SQE, req.file)
+		start := req.multishotStart
 		switch {
 		case start == startBadFD:
 			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EBADFD}, true, q)

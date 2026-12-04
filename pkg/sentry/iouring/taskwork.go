@@ -689,9 +689,9 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 
 	// A task-bound route (a socket under SQPOLL or a linked successor off
 	// the owner task) reaches task work before the poll-site start rule
-	// runs. Apply asyncMultishotStart here before the first issue.
+	// runs. Apply the rule that dispatch computed before the first issue.
 	if !req.PollArmed() && req.dispatchedSite == sitePoll {
-		switch asyncMultishotStart(t, &req.SQE, req.file) {
+		switch req.multishotStart {
 		case startBadFD:
 			req.finishFromIssuing(t, Result{Err: linuxerr.EBADFD}, true)
 			return

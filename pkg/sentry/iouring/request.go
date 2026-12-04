@@ -133,6 +133,10 @@ type Request struct {
 	// polled is set once the engine tries to register a readiness waiter,
 	// as Linux sets REQ_F_POLLED. It is never cleared.
 	polled atomicbitops.Uint32
+	// multishotStart is the asyncMultishotStart result for a sitePoll
+	// request. Dispatch computes it once; task work reuses it, so a later
+	// change to the file's flags cannot change the decision.
+	multishotStart multishotStart
 }
 
 func (req *Request) afterLoad(_ goctx.Context) {
