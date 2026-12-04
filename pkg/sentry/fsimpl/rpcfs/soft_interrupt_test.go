@@ -240,3 +240,46 @@ func TestMutatingRPCAbandonedOnCancel(t *testing.T) {
 		t.Fatal("PWrite did not return after cancellation")
 	}
 }
+
+// lateInterruptCtx is a trackerCtx whose first Interrupted call reports no
+// interruption and then soft-interrupts the context. It places a soft
+// interruption between the refusal check of doMutatingRPC and MarkSideEffect.
+type lateInterruptCtx struct {
+	*trackerCtx
+	checks atomic.Int32
+}
+
+func (c *lateInterruptCtx) Interrupted() bool {
+	if c.checks.Add(1) == 1 {
+		c.softInterrupt()
+		return false
+	}
+	return c.trackerCtx.Interrupted()
+}
+
+// TestMutatingRPCSoftInterruptAfterRefusalCheck verifies that one point
+// decides between refusal and a side-effect mark. A soft interruption that
+// lands after the refusal check and before MarkSideEffect must not refuse the
+// operation after the mark: rpcfs sends the RPC once and waits for its reply.
+func TestMutatingRPCSoftInterruptAfterRefusalCheck(t *testing.T) {
+	client, fd, hostPath := openStallWriteFile(t)
+	close(client.release)
+	ctx := &lateInterruptCtx{trackerCtx: newTrackerCtx()}
+
+	res := <-startPWrite(ctx, fd, "hello")
+	if res.err != nil || res.n != 5 {
+		t.Fatalf("PWrite = (%d, %v), want (5, nil)", res.n, res.err)
+	}
+	if got := ctx.checks.Load(); got == 0 {
+		t.Fatal("doMutatingRPC never checked for a soft interruption")
+	}
+	if got := ctx.marks.Load(); got != 1 {
+		t.Fatalf("MarkSideEffect calls = %d, want 1", got)
+	}
+	if got := client.calls.Load(); got != 1 {
+		t.Fatalf("peer Write calls = %d, want 1", got)
+	}
+	if raw, err := os.ReadFile(hostPath); err != nil || string(raw) != "hello" {
+		t.Fatalf("host file = (%q, %v), want \"hello\"", raw, err)
+	}
+}
