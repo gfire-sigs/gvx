@@ -40,6 +40,7 @@ package linux
 import (
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -90,16 +91,40 @@ type ioUringBenchHarness struct {
 	scratch hostarch.Addr
 }
 
-// bootIOUringBenchTask builds the same kernel as bootIOUringTestTask: a test
-// platform, a tmpfs root, and one task. It accepts a testing.TB, so a
-// benchmark can use it.
-func bootIOUringBenchTask(tb testing.TB, name string) *ioUringBenchHarness {
+// benchKernel is the one kernel that all benchmarks of this file share. The
+// kernel has no complete shutdown path: the CPU clock ticker that Kernel.Start
+// launches parks for good when no task runs, and no call stops it. So the
+// benchmarks boot one kernel for each test binary, not one for each fixture,
+// and keep it until the process exits. Each sub-benchmark closes the rings,
+// files, and mappings that it creates.
+var benchKernel struct {
+	once sync.Once
+	h    *ioUringBenchHarness
+	err  error
+}
+
+// ioUringBenchKernel returns the shared benchmark kernel and boots it on the
+// first call.
+func ioUringBenchKernel(tb testing.TB) *ioUringBenchHarness {
 	tb.Helper()
+	benchKernel.once.Do(func() {
+		benchKernel.h, benchKernel.err = bootIOUringBenchKernel("bench-iouring")
+	})
+	if benchKernel.err != nil {
+		tb.Fatalf("boot the benchmark kernel: %v", benchKernel.err)
+	}
+	return benchKernel.h
+}
+
+// bootIOUringBenchKernel builds the same kernel as bootIOUringTestTask: a test
+// platform, a tmpfs root, and one task. It registers no cleanup, because the
+// kernel lives until the process exits (see benchKernel).
+func bootIOUringBenchKernel(name string) (*ioUringBenchHarness, error) {
 	ensureIOUringTestEnv()
 
 	memFD, err := memutil.CreateMemFD(name, 0)
 	if err != nil {
-		tb.Fatalf("CreateMemFD: %v", err)
+		return nil, fmt.Errorf("CreateMemFD: %w", err)
 	}
 	f := os.NewFile(uintptr(memFD), name)
 	mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{
@@ -108,9 +133,8 @@ func bootIOUringBenchTask(tb testing.TB, name string) *ioUringBenchHarness {
 	})
 	if err != nil {
 		_ = f.Close()
-		tb.Fatalf("NewMemoryFile: %v", err)
+		return nil, fmt.Errorf("NewMemoryFile: %w", err)
 	}
-	tb.Cleanup(mf.Destroy)
 
 	plat := &ioUringTestPlatform{}
 	k := &kernel.Kernel{Platform: plat}
@@ -119,16 +143,15 @@ func bootIOUringBenchTask(tb testing.TB, name string) *ioUringBenchHarness {
 
 	vdso, err := loader.PrepareVDSO(mf)
 	if err != nil {
-		tb.Fatalf("PrepareVDSO: %v", err)
+		return nil, fmt.Errorf("PrepareVDSO: %w", err)
 	}
 	tk := kernel.NewTimekeeper()
 	paramsRange, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
 	if err != nil {
-		tb.Fatalf("mf.Allocate: %v", err)
+		return nil, fmt.Errorf("mf.Allocate: %w", err)
 	}
 	vdsoParams := kernel.NewVDSOParamPage(mf, paramsRange)
 	tk.SetClocks(sentrytime.NewCalibratedClocks(false), vdsoParams)
-	tb.Cleanup(tk.Destroy)
 
 	userNS := auth.NewRootUserNamespace()
 	creds := auth.NewRootCredentials(userNS)
@@ -145,7 +168,7 @@ func bootIOUringBenchTask(tb testing.TB, name string) *ioUringBenchHarness {
 		MaxFDLimit:        kernel.MaxFdLimit,
 		Cgroup2FSInit:     cgroup2fs.NewFilesystem,
 	}); err != nil {
-		tb.Fatalf("Kernel.Init: %v", err)
+		return nil, fmt.Errorf("Kernel.Init: %w", err)
 	}
 
 	sctx := k.SupervisorContext()
@@ -153,26 +176,25 @@ func bootIOUringBenchTask(tb testing.TB, name string) *ioUringBenchHarness {
 	vfsObj.MustRegisterFilesystemType("tmpfs", tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
 	mntns, err := vfsObj.NewMountNamespace(sctx, creds, "", "tmpfs", &vfs.MountOptions{}, k)
 	if err != nil {
-		tb.Fatalf("NewMountNamespace: %v", err)
+		return nil, fmt.Errorf("NewMountNamespace: %w", err)
 	}
-	tb.Cleanup(func() { mntns.DecRef(sctx) })
 	root := mntns.Root(sctx)
-	tb.Cleanup(func() { root.DecRef(sctx) })
+	defer root.DecRef(sctx)
 
 	initPop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/init")}
 	initFD, err := vfsObj.OpenAt(sctx, creds, initPop, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_WRONLY, Mode: 0o755})
 	if err != nil {
-		tb.Fatalf("OpenAt(/init): %v", err)
+		return nil, fmt.Errorf("OpenAt(/init): %w", err)
 	}
 	if _, err := initFD.Write(sctx, usermem.BytesIOSequence(minimalIOUringELF64()), vfs.WriteOptions{}); err != nil {
 		initFD.DecRef(sctx)
-		tb.Fatalf("Write(/init): %v", err)
+		return nil, fmt.Errorf("Write(/init): %w", err)
 	}
 	initFD.DecRef(sctx)
 
 	ls, err := limits.NewLinuxLimitSet()
 	if err != nil {
-		tb.Fatalf("NewLinuxLimitSet: %v", err)
+		return nil, fmt.Errorf("NewLinuxLimitSet: %w", err)
 	}
 	ls.SetUnchecked(limits.AS, limits.Limit{Cur: limits.Infinity, Max: limits.Infinity})
 	ls.SetUnchecked(limits.MemoryLocked, limits.Limit{Cur: limits.Infinity, Max: limits.Infinity})
@@ -194,7 +216,7 @@ func bootIOUringBenchTask(tb testing.TB, name string) *ioUringBenchHarness {
 	})
 	fdTable.DecRef(sctx)
 	if err != nil {
-		tb.Fatalf("CreateProcess: %v", err)
+		return nil, fmt.Errorf("CreateProcess: %w", err)
 	}
 
 	plat.mu.Lock()
@@ -202,15 +224,11 @@ func bootIOUringBenchTask(tb testing.TB, name string) *ioUringBenchHarness {
 	plat.mu.Unlock()
 
 	if err := k.Start(); err != nil {
-		tb.Fatalf("Kernel.Start: %v", err)
+		return nil, fmt.Errorf("Kernel.Start: %w", err)
 	}
-	tb.Cleanup(func() {
-		k.Kill(linux.WaitStatusExit(0))
-		k.WaitExited()
-	})
 
 	h := &ioUringBenchHarness{k: k, task: tg.Leader(), pctx: pctx}
-	h.run(tb, func(task *kernel.Task) error {
+	if err := h.runTask(func(task *kernel.Task) error {
 		addr, err := mmapTaskAnonPages(task, 4)
 		if err != nil {
 			return fmt.Errorf("MMap scratch: %w", err)
@@ -218,8 +236,10 @@ func bootIOUringBenchTask(tb testing.TB, name string) *ioUringBenchHarness {
 		h.scratch = addr
 		task.Arch().SetStack(uintptr(addr + 4*hostarch.Addr(hostarch.PageSize)))
 		return nil
-	})
-	return h
+	}); err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 // run runs fn as task work on the harness task and waits for it. A benchmark
@@ -228,6 +248,13 @@ func bootIOUringBenchTask(tb testing.TB, name string) *ioUringBenchHarness {
 // same time.
 func (h *ioUringBenchHarness) run(tb testing.TB, fn func(*kernel.Task) error) {
 	tb.Helper()
+	if err := h.runTask(fn); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+// runTask runs fn as task work on the harness task and returns its error.
+func (h *ioUringBenchHarness) runTask(fn func(*kernel.Task) error) error {
 	var (
 		runErr   error
 		panicVal any
@@ -246,14 +273,12 @@ func (h *ioUringBenchHarness) run(tb testing.TB, fn func(*kernel.Task) error) {
 	select {
 	case <-done:
 	case <-time.After(benchStepTimeout):
-		tb.Fatalf("benchmark task work did not finish within %v", benchStepTimeout)
+		return fmt.Errorf("benchmark task work did not finish within %v", benchStepTimeout)
 	}
 	if panicVal != nil {
-		tb.Fatalf("task goroutine panicked: %v", panicVal)
+		return fmt.Errorf("task goroutine panicked: %v", panicVal)
 	}
-	if runErr != nil {
-		tb.Fatal(runErr)
-	}
+	return runErr
 }
 
 // pinnedUserView maps pinned guest pages into the host, so the benchmark can
@@ -592,7 +617,7 @@ func runBatches(b *testing.B, qd int, step func(first, n int) error) error {
 // SQE, so ns/op is the engine cost for each SQE. Compare batch=1 with the
 // guest getpid case for the cost of one trap.
 func BenchmarkIOUringNop(b *testing.B) {
-	h := bootIOUringBenchTask(b, "bench-iouring-nop")
+	h := ioUringBenchKernel(b)
 	for _, sqpoll := range []bool{false, true} {
 		for _, batch := range []int{1, 8, 32} {
 			mode := "enter"
@@ -631,7 +656,7 @@ func BenchmarkIOUringNop(b *testing.B) {
 // offsets. One op is one SQE. qd is the number of SQEs in flight for each
 // io_uring_enter call. Compare with BenchmarkSyscallFile4K.
 func BenchmarkIOUringFile4K(b *testing.B) {
-	h := bootIOUringBenchTask(b, "bench-iouring-file")
+	h := ioUringBenchKernel(b)
 	type fileCase struct {
 		write bool
 		qd    int
@@ -698,7 +723,7 @@ func BenchmarkIOUringFile4K(b *testing.B) {
 // and pwrite64 of the same blocks of the same kind of file. One op is one
 // system call.
 func BenchmarkSyscallFile4K(b *testing.B) {
-	h := bootIOUringBenchTask(b, "bench-syscall-file")
+	h := ioUringBenchKernel(b)
 	for _, write := range []bool{false, true} {
 		op := "pread"
 		if write {
@@ -789,7 +814,7 @@ func (p *benchPair) close(task *kernel.Task) {
 // order=write_first both complete inline. Compare with
 // BenchmarkSyscallRoundTrip.
 func BenchmarkIOUringRoundTrip(b *testing.B) {
-	h := bootIOUringBenchTask(b, "bench-iouring-roundtrip")
+	h := ioUringBenchKernel(b)
 	for _, kind := range []string{"pipe", "eventfd"} {
 		for _, readFirst := range []bool{true, false} {
 			order := "write_first"
@@ -838,7 +863,7 @@ func BenchmarkIOUringRoundTrip(b *testing.B) {
 // BenchmarkSyscallRoundTrip is the baseline of BenchmarkIOUringRoundTrip: one
 // write and one read system call on the same kind of file.
 func BenchmarkSyscallRoundTrip(b *testing.B) {
-	h := bootIOUringBenchTask(b, "bench-syscall-roundtrip")
+	h := ioUringBenchKernel(b)
 	for _, kind := range []string{"pipe", "eventfd"} {
 		b.Run("file="+kind, func(b *testing.B) {
 			b.ReportAllocs()

@@ -884,7 +884,7 @@ SQPOLL emulation polls `sq.tail` every 1 ms after a 50 µs active phase (Section
 
 #### Engine Benchmarks
 
-`pkg/sentry/syscalls/linux/iouring_bench_xplat_test.go` boots a real kernel with a tmpfs root and one task. The task writes SQEs and reads CQEs through pinned host mappings of the ring pages, as a guest does with plain loads and stores. Each benchmark reports `ns/op` and `allocs/op`.
+`pkg/sentry/syscalls/linux/iouring_bench_xplat_test.go` boots one real kernel with a tmpfs root and one task for each test binary. The kernel has no complete shutdown path, so all benchmarks share it. The task writes SQEs and reads CQEs through pinned host mappings of the ring pages, as a guest does with plain loads and stores. Each benchmark reports `ns/op` and `allocs/op`.
 
 | Benchmark | Sub-benchmarks | Baseline |
 | :--- | :--- | :--- |
