@@ -578,10 +578,14 @@ func TestMaxInflightAndCountTimeoutsReleaseScale(t *testing.T) {
 	}
 	r.mu.Unlock()
 
+	// The bound separates linear from quadratic release. A linear release
+	// takes about 0.4 s under -race on an idle host and up to about 2 s
+	// under parallel stress. A quadratic release of 65,536 requests takes
+	// about 4.3 billion steps, which exceeds 5 s.
 	start := time.Now()
 	ringFD.DecRef(ctx)
 	elapsed := time.Since(start)
-	if elapsed > 1500*time.Millisecond {
-		t.Fatalf("Ring.Release of %d inflight+count timeouts took %v (> 1.5s)", nReqs, elapsed)
+	if elapsed > 5*time.Second {
+		t.Fatalf("Ring.Release of %d inflight+count timeouts took %v (> 5s)", nReqs, elapsed)
 	}
 }
