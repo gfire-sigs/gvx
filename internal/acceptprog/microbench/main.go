@@ -21,12 +21,18 @@
 // each benchmark. The e2e test TestE2EMicroBench runs it on every backend and
 // prints the results, so the backends can be compared with one program.
 //
+// The cases that start with uring_ measure io_uring (see iouring.go). Each one
+// has a plain system call case that does the same work: getpid, pread4k,
+// pwrite4k, or pipe_pingpong. When the sandbox has no io_uring, the program
+// prints "MICROBENCH_SKIP <name>: <reason>" for each uring_ case.
+//
 // The program uses raw system calls and locked threads, so each number counts
 // the backend and not the Go scheduler.
 package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -287,9 +293,9 @@ func shmSparseIdle() {
 	fmt.Printf("MICROBENCH %s\n", line)
 }
 
-// scratchDir returns a directory that the guest can write.
-func scratchDir() string {
-	for _, d := range []string{"/tmp", "/dev/shm", "/workspace"} {
+// scratchDir returns the first directory in dirs that the guest can write.
+func scratchDir(dirs ...string) string {
+	for _, d := range dirs {
 		if st, err := os.Stat(d); err == nil && st.IsDir() {
 			probe := d + "/mb.probe"
 			if f, err := os.Create(probe); err == nil {
@@ -310,7 +316,7 @@ func main() {
 	}
 	run := func(name string) bool { return len(want) == 0 || want[name] }
 
-	dir := scratchDir()
+	dir := scratchDir("/tmp", "/dev/shm", "/workspace")
 	var dataFile, trueFile string
 	if dir != "" {
 		dataFile = dir + "/mb.dat"
@@ -345,5 +351,53 @@ func main() {
 	}
 	if run("shm_sparse_idle") {
 		shmSparseIdle()
+	}
+
+	// The 4 KiB file cases use a tmpfs file. In a gvx guest /dev/shm is tmpfs,
+	// while /tmp is on the root overlay, where the io_uring engine sends file
+	// I/O to worker goroutines. Without a writable directory, the cases fail
+	// to open the file and print MICROBENCH_ERR.
+	ioDir := scratchDir("/dev/shm", "/tmp", "/workspace")
+	ioFilePath := ioDir + "/mb.io"
+	fmt.Printf("MICROBENCH_INFO {\"io_dir\":%q}\n", ioDir)
+	if run("pread4k") {
+		measure("pread4k", 400*time.Millisecond, 2_000_000, pread4k(ioFilePath))
+	}
+	if run("pwrite4k") {
+		measure("pwrite4k", 400*time.Millisecond, 2_000_000, pwrite4k(ioFilePath))
+	}
+	uringCases := []struct {
+		name     string
+		minDur   time.Duration
+		maxIters int
+		op       func(n int) error
+	}{
+		{"uring_nop_b1", 400 * time.Millisecond, 5_000_000, uringNop(1)},
+		{"uring_nop_b32", 400 * time.Millisecond, 20_000_000, uringNop(32)},
+		{"uring_pread4k_qd1", 400 * time.Millisecond, 2_000_000, uringFile(ioFilePath, uringFileOpts{qd: 1})},
+		{"uring_pread4k_qd32", 400 * time.Millisecond, 4_000_000, uringFile(ioFilePath, uringFileOpts{qd: ioSlots})},
+		{"uring_pwrite4k_qd1", 400 * time.Millisecond, 2_000_000, uringFile(ioFilePath, uringFileOpts{write: true, qd: 1})},
+		{"uring_sqpoll_pread4k_qd32", 400 * time.Millisecond, 4_000_000, uringFile(ioFilePath, uringFileOpts{qd: ioSlots, sqpoll: true})},
+		{"uring_fixed_pread4k_qd32", 400 * time.Millisecond, 4_000_000, uringFile(ioFilePath, uringFileOpts{qd: ioSlots, fixed: true})},
+		{"uring_pipe_pingpong", 600 * time.Millisecond, 500_000, uringPipePingPong},
+	}
+	var uringErr error
+	uringChecked := false
+	for _, c := range uringCases {
+		if !run(c.name) {
+			continue
+		}
+		if !uringChecked {
+			uringErr = ioUringAvailable()
+			uringChecked = true
+		}
+		switch {
+		case errors.Is(uringErr, errNoIOUring):
+			fmt.Printf("MICROBENCH_SKIP %s: %v\n", c.name, uringErr)
+		case uringErr != nil:
+			fmt.Printf("MICROBENCH_ERR %s: %v\n", c.name, uringErr)
+		default:
+			measure(c.name, c.minDur, c.maxIters, c.op)
+		}
 	}
 }
