@@ -23,7 +23,6 @@ rsrc_tags Section 11.7 refused feature: IORING_SETUP_IOPOLL (ring_flags[1]; hidd
 
 # Section 11.7 refused feature: IORING_OP_URING_CMD
 bind-listen Section 11.7 refused feature: IORING_OP_URING_CMD (SOCKET_URING_OP_SETSOCKOPT)
-socket-getsetsock-cmd Section 11.7 refused feature: IORING_OP_URING_CMD (SOCKET_URING_OP_GETSOCKOPT)
 
 # Section 7 documented sandbox limit: Limits.MaxSQPollRings
 sq-poll-dup Section 7 sandbox limit: test(0,0) dups rings[0].ring_fd without closing original fd (close_ring=0), so test(0,1) creates a 5th concurrent live SQPOLL ring rejected by MaxSQPollRings=4 (gvx uses one goroutine per ring rather than sharing io_sq_data across ATTACH_WQ; hidden subcases: test(1,0))
@@ -32,3 +31,4 @@ sq-poll-dup Section 7 sandbox limit: test(0,0) dups rings[0].ring_fd without clo
 connect-rep Non-io_uring netstack scope: pkg/tcpip TCP reconnect after ECONNREFUSED returns ECONNABORTED (reproduced with plain connect(2))
 poll Non-io_uring unix transport scope: pkg/sentry/socket/unix/transport/unix.go clamps SO_SNDBUF=1 to 4096 with payload-only accounting so 2-byte send leaves POLLOUT ready (reproduced with plain send(2)+poll(2))
 send-zerocopy Non-io_uring NetModeNone scope: pkg/netbackend NewLoopbackStack omits the IPv6 ::1 route (EADDRNOTAVAIL; reproduced with plain connect(2) on AF_INET6 ::1)
+socket-getsetsock-cmd Non-io_uring netstack scope: pkg/sentry/socket/netstack/netstack.go GetSockOptSocket has no SO_PEERNAME case, so the plain getsockopt(2) in run_get_peername returns ENOPROTOOPT and aborts on assert(err == 0) at line 148 before the first IORING_OP_URING_CMD; every later subcase submits the refused IORING_OP_URING_CMD (Section 11.7), so no supported subcase is hidden
