@@ -1021,6 +1021,11 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 					cur.ownerTaskCtx.enqueue(cur, t != nil)
 				}
 			} else {
+				if asyncFlag {
+					// Make one non-blocking attempt from task work after the
+					// waiter is registered, as Linux io_wq_submit_work does.
+					cur.MarkRetryPending()
+				}
 				cur.armPollTarget(ctx, pollFile, pollMask)
 			}
 		default:
@@ -1457,6 +1462,11 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 				req.ownerTaskCtx.enqueue(req, ownerTask != nil)
 			}
 		} else {
+			if asyncFlag {
+				// Make one non-blocking attempt from task work after the
+				// waiter is registered, as Linux io_wq_submit_work does.
+				req.MarkRetryPending()
+			}
 			req.armPollTarget(issueCtx, pollFile, pollMask)
 		}
 	default:
