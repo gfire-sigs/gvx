@@ -1238,3 +1238,106 @@ func TestCloseWithoutRunUnblocksLegacyCheckpointAndRejectsDirectCheckpointStream
 		t.Fatal("ServeControl did not return after Close")
 	}
 }
+
+// TestRunCancelRejectsConcurrentPauseBeforeSIGKILLAndExitsCleanly holds the
+// window between Run cancellation's unpauseForShutdown and SIGKILL via a real
+// extension AbortPending hook, calls Pause during that window, and verifies
+// that Pause returns ErrSandboxClosing and Run exits instead of hanging at
+// tg.WaitExited under an external stop.
+func TestRunCancelRejectsConcurrentPauseBeforeSIGKILLAndExitsCleanly(t *testing.T) {
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("BuildGuestCatELF64: %v", err)
+	}
+	layer, err := testimage.Tar(testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755})
+	if err != nil {
+		t.Fatalf("testimage.Tar: %v", err)
+	}
+	hostDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDir, "ready.txt"), []byte("ready\n"), 0o600); err != nil {
+		t.Fatalf("write ready.txt: %v", err)
+	}
+
+	abortEntered := make(chan struct{})
+	abortRelease := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	unblockAbort := func() { releaseOnce.Do(func() { close(abortRelease) }) }
+
+	ext := &closeTestExtension{
+		name:   "cancel-pause-ext",
+		policy: CheckpointSupported,
+		onAbort: func() {
+			enterOnce.Do(func() {
+				close(abortEntered)
+				<-abortRelease
+			})
+		},
+	}
+
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+	var stderr syncBuffer
+
+	cfg := newCheckpointTestConfig(t, t.TempDir())
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.Mounts = []Mount{{Kind: MountBind, HostPath: hostDir, GuestPath: "/mnt/host"}}
+	cfg.Argv = []string{"/bin/cat", "/mnt/host/ready.txt", "/proc/self/fd/0"}
+	cfg.Stdin = stdinR
+	cfg.Stdout = stdout
+	cfg.Stderr = &stderr
+	cfg.Extensions = []Extension{ext}
+
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runCh := make(chan error, 1)
+	t.Cleanup(func() {
+		unblockAbort()
+		cancelRun()
+		_ = sb.Unpause(context.Background())
+		_ = sb.Close()
+	})
+
+	go func() {
+		_, rErr := sb.Run(runCtx)
+		runCh <- rErr
+	}()
+	stdout.waitForSubstring(t, "ready\n", 15*time.Second)
+
+	if err := sb.Pause(context.Background(), false); err != nil {
+		t.Fatalf("initial Pause: %v", err)
+	}
+
+	cancelRun()
+	select {
+	case <-abortEntered:
+	case err := <-runCh:
+		t.Fatalf("Run exited before AbortPending hook: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Run cancellation to enter AbortPending")
+	}
+
+	// Pause must be rejected once Run cancellation has begun shutdown.
+	pauseErr := sb.Pause(context.Background(), false)
+	unblockAbort()
+
+	if !errors.Is(pauseErr, ErrSandboxClosing) {
+		t.Fatalf("Pause during Run cancellation = %v, want ErrSandboxClosing", pauseErr)
+	}
+
+	select {
+	case err := <-runCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run after cancel = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run hung at tg.WaitExited after concurrent Pause")
+	}
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close after canceled Run: %v", err)
+	}
+}

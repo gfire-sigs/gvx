@@ -721,6 +721,9 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
+			s.mu.Lock()
+			s.stopping = true
+			s.mu.Unlock()
 			s.unpauseForShutdown(k, dog)
 			s.abortExtensions()
 			s.closeRPCMounts()
@@ -827,6 +830,9 @@ func (s *Sandbox) startKernelMemoryGuard(ctx context.Context, k *kernel.Kernel, 
 		kill: func() {
 			memoryExceeded.Store(true)
 			s.emitEvent("resource", "oom", nil)
+			s.mu.Lock()
+			s.stopping = true
+			s.mu.Unlock()
 			s.unpauseForShutdown(k, dog)
 			_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
 		},
