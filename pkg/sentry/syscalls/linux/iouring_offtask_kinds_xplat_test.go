@@ -24,8 +24,11 @@ package linux
 import (
 	"encoding/binary"
 	"fmt"
+	"maps"
+	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -47,12 +50,13 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/socket"
+	"z.gfire.dev/gvx/pkg/sentry/socket/netlink"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 
 	// Register every socket family and netlink protocol that a gvx sandbox
 	// registers, so that the socket probe finds them.
-	_ "z.gfire.dev/gvx/pkg/sentry/socket/netlink"
 	_ "z.gfire.dev/gvx/pkg/sentry/socket/netlink/genetlink"
 	_ "z.gfire.dev/gvx/pkg/sentry/socket/netlink/netfilter"
 	_ "z.gfire.dev/gvx/pkg/sentry/socket/netlink/route"
@@ -264,22 +268,76 @@ func setupOffTaskFilesystems(h *ioUringTaskHarness, task *kernel.Task) error {
 	return mountOffTaskHostFilesystems(h, task)
 }
 
-// offTaskMatrixFilesystems lists the filesystem types that the matrix
-// registers, sorted. rpcfs has no registered type; the matrix mounts it with
-// rpcfs.NewFilesystem. TestIOUringOffTaskMatrixRegistries verifies this list
-// against the matrix VFS, and TestOffTaskMatrixCoversKernelVFS in pkg/gvx
-// compares a copy of it with the types that registerKernelVFS registers.
-var offTaskMatrixFilesystems = []string{
-	"bpf", "cgroup2", "devpts", "devtmpfs", "erofs", "ext4", "fuse", "hostfs",
-	"mqueue", "overlay", "proc", "sysfs", "tmpfs",
+// offTaskRegistryFixture lists the filesystem types, devices, and socket
+// providers that the matrix covers. TestOffTaskMatrixCoversKernelVFS in
+// pkg/gvx reads the same file.
+const offTaskRegistryFixture = "testdata/offtask_registry.txt"
+
+// offTaskRegistry is the parsed content of offtask_registry.txt.
+type offTaskRegistry struct {
+	filesystems []string
+	aliases     map[string]string
+	devices     []string
+	sockets     map[int][]string
+	netlink     []int
 }
 
-// offTaskMatrixDevices lists the device files that the matrix registers,
-// sorted. The empty name is a device that devtmpfs does not create.
-// TestOffTaskMatrixCoversKernelVFS in pkg/gvx compares a copy of this list
-// with the devices that registerKernelVFS registers.
-var offTaskMatrixDevices = []string{
-	"", "full", "fuse", "kmsg", "net/tun", "null", "random", "tty", "urandom", "zero",
+// loadOffTaskRegistry parses the registry fixture at path.
+func loadOffTaskRegistry(path string) (*offTaskRegistry, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	reg := &offTaskRegistry{aliases: map[string]string{}, sockets: map[int][]string{}}
+	for n, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		kind, rest, _ := strings.Cut(line, " ")
+		var a, b string
+		var perr error
+		switch kind {
+		case "filesystem", "device":
+			_, perr = fmt.Sscanf(rest, "%q", &a)
+		case "netlink":
+			_, perr = fmt.Sscanf(rest, "%q", &a)
+		case "alias", "socket":
+			_, perr = fmt.Sscanf(rest, "%q %q", &a, &b)
+		default:
+			perr = fmt.Errorf("unknown kind %q", kind)
+		}
+		if perr != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, n+1, perr)
+		}
+		switch kind {
+		case "filesystem":
+			reg.filesystems = append(reg.filesystems, a)
+		case "device":
+			reg.devices = append(reg.devices, a)
+		case "alias":
+			reg.aliases[a] = b
+		case "socket":
+			family, err := strconv.Atoi(a)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%d: %w", path, n+1, err)
+			}
+			reg.sockets[family] = append(reg.sockets[family], b)
+		case "netlink":
+			protocol, err := strconv.Atoi(a)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%d: %w", path, n+1, err)
+			}
+			reg.netlink = append(reg.netlink, protocol)
+		}
+	}
+	slices.Sort(reg.filesystems)
+	slices.Sort(reg.devices)
+	slices.Sort(reg.netlink)
+	for _, types := range reg.sockets {
+		slices.Sort(types)
+	}
+	return reg, nil
 }
 
 // registeredFilesystems returns the sorted names of every filesystem type
@@ -304,24 +362,38 @@ func registeredDevices(vfsObj *vfs.VirtualFilesystem) ([]string, error) {
 	return names, err
 }
 
-// TestIOUringOffTaskMatrixRegistries verifies offTaskMatrixFilesystems and
-// offTaskMatrixDevices against the VFS that the matrix builds.
+// TestIOUringOffTaskMatrixRegistries verifies the registry fixture against
+// the VFS and the socket providers of the matrix kernel.
 func TestIOUringOffTaskMatrixRegistries(t *testing.T) {
+	want, err := loadOffTaskRegistry(offTaskRegistryFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := bootIOUringTestTask(t, "iouring-offtask-registries", withIOUringTestNetwork(t))
 	h.run(t, func(task *kernel.Task) error {
 		if err := setupOffTaskFilesystems(h, task); err != nil {
 			return err
 		}
 		vfsObj := task.Kernel().VFS()
-		if got := registeredFilesystems(vfsObj); !slices.Equal(got, offTaskMatrixFilesystems) {
-			return fmt.Errorf("matrix filesystems = %q, offTaskMatrixFilesystems = %q", got, offTaskMatrixFilesystems)
+		if got := registeredFilesystems(vfsObj); !slices.Equal(got, want.filesystems) {
+			return fmt.Errorf("matrix filesystems = %q, %s lists %q", got, offTaskRegistryFixture, want.filesystems)
 		}
 		got, err := registeredDevices(vfsObj)
 		if err != nil {
 			return err
 		}
-		if !slices.Equal(got, offTaskMatrixDevices) {
-			return fmt.Errorf("matrix devices = %q, offTaskMatrixDevices = %q", got, offTaskMatrixDevices)
+		if !slices.Equal(got, want.devices) {
+			return fmt.Errorf("matrix devices = %q, %s lists %q", got, offTaskRegistryFixture, want.devices)
+		}
+		providers := socket.ProviderTypes()
+		for _, types := range providers {
+			slices.Sort(types)
+		}
+		if !maps.EqualFunc(providers, want.sockets, slices.Equal) {
+			return fmt.Errorf("matrix socket providers = %v, %s lists %v", providers, offTaskRegistryFixture, want.sockets)
+		}
+		if got := netlink.Protocols(); !slices.Equal(got, want.netlink) {
+			return fmt.Errorf("matrix netlink protocols = %v, %s lists %v", got, offTaskRegistryFixture, want.netlink)
 		}
 		return nil
 	})
@@ -408,8 +480,12 @@ var (
 type offTaskSocketKey struct {
 	family, stype int32
 	impl          string
-	// protocol distinguishes netlink protocols, which share one
-	// implementation type.
+	// protocol distinguishes protocols that share one implementation type:
+	// netlink protocols, and the AF_INET and AF_INET6 transports (UDP and
+	// ICMP datagram sockets are both *netstack.sock). It is the protocol
+	// that Socket.Type reports, or the requested one for netlink. An
+	// AF_PACKET protocol selects frames, not an implementation, so it is
+	// not part of the key.
 	protocol int32
 }
 
@@ -423,6 +499,10 @@ func probeSocket(task *kernel.Task, family, stype, protocol int32) (offTaskSocke
 	f := task.FDTable().Remove(task, fd)
 	defer f.DecRef(task)
 	key := offTaskSocketKey{family: family, stype: stype, impl: fmt.Sprintf("%T", f.Impl())}
+	if s, ok := f.Impl().(socket.Socket); ok && (family == linux.AF_INET || family == linux.AF_INET6) {
+		_, _, p := s.Type()
+		key.protocol = int32(p)
+	}
 	if family == linux.AF_NETLINK {
 		key.protocol = protocol
 		key.stype = int32(linux.SOCK_RAW) // SOCK_DGRAM and SOCK_RAW share one implementation.

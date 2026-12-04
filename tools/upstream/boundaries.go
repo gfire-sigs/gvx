@@ -859,6 +859,12 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
+		pkg:       "pkg/sentry/socket",
+		tier:      Tier2Sibling,
+		allowed:   []string{},
+		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
 		pkg:       "pkg/sentry/socket/netfilter",
 		tier:      Tier2Sibling,
 		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/bits", "pkg/hostarch", "pkg/ipset", "pkg/log", "pkg/marshal", "pkg/marshal/primitive", "pkg/sentry/kernel", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
