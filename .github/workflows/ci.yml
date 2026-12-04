@@ -86,7 +86,7 @@ jobs:
         run: ./scripts/gostateify.sh -check
       - name: Test gVisor analyzer suite
         # The tool tests prove that a new violation fails the step. See docs/architecture.md.
-        run: go test ./tools/gvisorlint/
+        run: go test ./tools/gvisorlint/...
       - name: Cache upstream archive
         uses: actions/cache@v6
         with:
