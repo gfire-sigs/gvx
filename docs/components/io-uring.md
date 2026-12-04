@@ -807,7 +807,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 ## 12. Test Strategy
 
-Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data comes from a guest program or from liburing, never from fixtures built with the engine's own layout. This section lists the layers, the guest probe, and the conformance gate.
+Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data comes from a guest program or from liburing, never from fixtures built with the engine's own layout. This section lists the layers, the guest probe, the conformance gate, and the performance harnesses.
 
 ### 12.1 Test Layers
 
@@ -858,6 +858,104 @@ The table assigns liburing 2.9 `test/` programs to the milestone that must make 
 | M10b | `fallocate`, `fadvise`, `madvise`, `splice`, `truncate` |
 | M11 | `msg-ring`, `futex`, `waitid` |
 | M12 | `sq-poll-kthread`, `sq-poll-share`, `sqpoll-sleep`, `sqpoll-exec` |
+
+### 12.5 Performance Measurement
+
+Two harnesses measure what enabling `io_uring` costs and saves. In-process engine benchmarks isolate Sentry work; guest micro-benchmark pairs include guest traps and host CPU. Results are not yet recorded.
+
+#### Metrics
+
+An `io_uring` request saves guest traps: one `io_uring_enter` call submits and reaps 32 SQEs, where `pread64` traps 32 times. It can add host work: a worker goroutine handoff, an SQPOLL goroutine, and Go heap allocations for each SQE. Worker and SQPOLL goroutines run outside the `cpu.max` enforcement of guest tasks (Section 7).
+
+| Metric | Harness | Meaning in `gvx` |
+| :--- | :--- | :--- |
+| `ns/op` | Engine | Host CPU time of the Sentry for one SQE or one system call. No guest trap is included. |
+| `B/op`, `allocs/op` | Engine | Go heap allocations for each op, from all goroutines (worker and SQPOLL goroutines included). |
+| `ns_per_op` (`guest_ns/op`) | Guest | Guest wall time for one op, with traps included. For a batch case, one op is one SQE. |
+| `host_user_ms`, `host_sys_ms` | Guest | Host CPU time of the whole test process during the measured guest window. |
+| `cpu_pct` | Guest | Host CPU time divided by wall time. Worker and SQPOLL goroutines raise it while the guest waits. |
+| `host_new`, `host_run_exit`, `host_close` | Guest | Cold start of a guest that exits at once. A difference between `iouring=off` and `iouring=on` is the cost of the enable path. |
+
+SQPOLL emulation polls `sq.tail` every 1 ms after a 50 µs active phase (Section 7). A submitter that returns more than 50 µs after its last batch waits up to 1 ms for the next pickup. Read SQPOLL results with this interval in mind.
+
+#### Engine Benchmarks
+
+`pkg/sentry/syscalls/linux/iouring_bench_xplat_test.go` boots a real kernel with a tmpfs root and one task. The task writes SQEs and reads CQEs through pinned host mappings of the ring pages, as a guest does with plain loads and stores. Each benchmark reports `ns/op` and `allocs/op`.
+
+| Benchmark | Sub-benchmarks | Baseline |
+| :--- | :--- | :--- |
+| `BenchmarkIOUringNop` | `mode={enter,sqpoll}`, `batch={1,8,32}`; one op is one SQE. | None (a direct call has no trap to save). |
+| `BenchmarkIOUringFile4K` | `op={read,write}`, `qd={1,32}`, `issue={inline,async,sqpoll}`, `res={fd,regfile,fixedbuf}`; SQPOLL for reads only. | `BenchmarkSyscallFile4K` (`op={pread,pwrite}`). |
+| `BenchmarkIOUringRoundTrip` | `file={pipe,eventfd}`, `order={read_first,write_first}`; one op is one write and one read. | `BenchmarkSyscallRoundTrip` (`write` and `read`). |
+
+With `order=read_first`, the READ finds no data and arms a readiness wait. The WRITE then wakes it, and task work completes it. With `order=write_first`, both complete inline.
+
+#### Guest Benchmarks
+
+`internal/acceptprog/microbench` drives the ring with raw system calls and its own uapi transcription. `TestE2EMicroBench` runs every backend twice: `iouring=off` (backend `hvf`) and `iouring=on` (backend `hvf+uring`). A `uring_` case prints `MICROBENCH_SKIP` when `io_uring_setup` returns `ENOSYS`; the harness records `MBSKIP` with `iouring=off` and fails with `iouring=on`.
+
+| Case | Work for each op | Baseline |
+| :--- | :--- | :--- |
+| `uring_nop_b1` | One NOP, one `io_uring_enter`. | `getpid` |
+| `uring_nop_b32` | One NOP of a 32-SQE batch. | `getpid` |
+| `uring_pread4k_qd1` | One 4 KiB `READ` at a fixed offset of a tmpfs file. | `pread4k` |
+| `uring_pread4k_qd32` | One 4 KiB `READ` of a 32-SQE batch. | `pread4k` |
+| `uring_pwrite4k_qd1` | One 4 KiB `WRITE` at a fixed offset. | `pwrite4k` |
+| `uring_sqpoll_pread4k_qd32` | As `uring_pread4k_qd32` on an SQPOLL ring. | `pread4k` |
+| `uring_fixed_pread4k_qd32` | As `uring_pread4k_qd32` with a registered file and `READ_FIXED`. | `pread4k` |
+| `uring_pipe_pingpong` | One round trip between two threads; each thread links two SQEs in one `io_uring_enter`. | `pipe_pingpong` |
+
+The 4 KiB file cases use `/dev/shm/mb.io`, which is tmpfs in a `gvx` guest. The baseline cases also run with `iouring=on`. Compare their `iouring=on` and `iouring=off` rows to verify that an unused engine costs nothing.
+
+#### Filesystem Caveats
+
+The filesystem of the target file decides the issue site of `READ` and `WRITE` without `IOSQE_ASYNC` (`classifyTarget` in `classify.go`). Measure each filesystem separately; a tmpfs result does not predict the others.
+
+| Filesystem | Guest Path | Issue Site | Effect on Results |
+| :--- | :--- | :--- | :--- |
+| `tmpfs` | `/dev/shm`, engine benchmark root | Inline in `io_uring_enter` | Lowest engine cost; batching saves traps directly. |
+| `overlay` over `tmpfs` | `/`, `/tmp` | Worker (inline with `RWF_NOWAIT`) | Adds a goroutine handoff for each SQE. |
+| `ext4lite` | Volume mounts | Worker | Host file I/O dominates; workers overlap it at queue depth above 1. |
+| `hostfs` | `/workspace` | Worker | Host system calls dominate; host latency varies with the host filesystem. |
+| `rpcfs` | `rpcfs` mounts | Worker | Remote calls dominate; a blocked call holds one of `MaxWorkers` (64) slots. |
+
+#### Measurement Procedure
+
+> [!CAUTION]
+> Run measurements on an idle host. Other `hvf` or `whpx` VMs, builds, and test runs share CPUs with worker goroutines and move results by more than the effect.
+
+1. Stop other VMs, builds, and test runs on the host.
+2. Run the engine benchmarks 10 times and save the output.
+3. Compare two saved outputs with `benchstat`.
+4. Collect a CPU profile of one engine benchmark when a result needs an explanation.
+5. Run the guest benchmarks with `scripts/bench/iouring-compare.sh`.
+6. Read Table 1 for `uring_` cases against baselines and Table 2 for `iouring=on` against `iouring=off`.
+
+```bash
+# 2-3. Engine benchmarks (no hypervisor); compare two runs with benchstat
+go test -count=10 -run '^$' -bench 'IOUring|Syscall' -benchmem \
+  -exec "$PWD/scripts/codesign-exec.sh" ./pkg/sentry/syscalls/linux/ | tee new.txt
+benchstat old.txt new.txt
+
+# 4. CPU profile of one engine benchmark
+go test -run '^$' -bench 'IOUringFile4K/op=read/qd=32/issue=async' -benchtime=2s \
+  -cpuprofile=cpu.out -exec "$PWD/scripts/codesign-exec.sh" ./pkg/sentry/syscalls/linux/
+go tool pprof -top linux.test cpu.out
+
+# 5-6. Guest benchmarks on every backend, io_uring off and on, 5 runs each
+GVX_E2E_BENCH_REPEAT=5 scripts/bench/iouring-compare.sh -o iouring-bench.log
+scripts/bench/iouring-compare.sh -f iouring-bench.log
+```
+
+`GVX_E2E_BENCH_ONLY` selects cases, and `GVX_E2E_BENCH_IOURING=off|on|both` selects configurations. `BenchmarkE2EGuestMicroBench` reports the same metrics in `go test -bench` format for `benchstat`.
+
+#### Later Steps
+
+Real workloads come after the micro-benchmarks. Planned runs are `fio` with the `io_uring` engine on tmpfs, `ext4lite`, and `hostfs`, and PostgreSQL 18 with `io_method=io_uring` against `io_method=worker`.
+
+#### Results
+
+Results are not yet recorded.
 
 ---
 
