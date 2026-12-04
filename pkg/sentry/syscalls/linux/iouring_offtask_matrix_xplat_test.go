@@ -157,12 +157,29 @@ type offTaskCell struct {
 	idx  int
 	base hostarch.Addr
 	f    matrixFile
-	// want, when set, is the required result of the chain's last SQE.
-	want *int32
+	// want, when set, checks the result of the chain's last SQE.
+	want func(res int32) error
 }
 
 // wantRes requires the chain's last SQE to complete with res.
-func (c *offTaskCell) wantRes(res int32) { c.want = &res }
+func (c *offTaskCell) wantRes(res int32) {
+	c.want = func(got int32) error {
+		if got != res {
+			return fmt.Errorf("res %d, want %d", got, res)
+		}
+		return nil
+	}
+}
+
+// wantNewFD requires the chain's last SQE to return a new descriptor.
+func (c *offTaskCell) wantNewFD() {
+	c.want = func(got int32) error {
+		if got < 0 {
+			return fmt.Errorf("res %d, want a new descriptor", got)
+		}
+		return nil
+	}
+}
 
 // pbufGroup returns the cell's buffer group for BUFFER_SELECT consumers.
 func (c *offTaskCell) pbufGroup() uint16 { return uint16(offTaskPbufGroup + c.idx) }
@@ -424,15 +441,22 @@ var offTaskBuilders = map[uint8]offTaskOpBuilder{
 	},
 	linux.IORING_OP_FIXED_FD_INSTALL: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
 		slot := uint32(offTaskFixedInstall + c.idx)
-		// runKind cleared the slot. Linux refuses an io_uring file in a
-		// fixed table with EBADF; the slot then stays empty, and the
-		// opcode must fail with EBADF. Any other update error is a setup
-		// failure.
-		if err := c.env.updateFixedFiles(c.task, slot, []int32{c.f.fd}); err != nil {
-			if !linuxerr.Equals(linuxerr.EBADF, err) || !c.isRing() {
-				return nil, fmt.Errorf("install fd %d in fixed slot %d: %w", c.f.fd, slot, err)
+		// runKind cleared the slot. The file kind alone decides both
+		// results. Linux refuses an io_uring file in a fixed table with
+		// EBADF, so the slot stays empty and the opcode fails with EBADF.
+		// Any other file must fill the slot, and the opcode installs it as
+		// a new descriptor.
+		err := c.env.updateFixedFiles(c.task, slot, []int32{c.f.fd})
+		if c.isRing() {
+			if !linuxerr.Equals(linuxerr.EBADF, err) {
+				return nil, fmt.Errorf("install ring fd %d in fixed slot %d: got %v, want EBADF", c.f.fd, slot, err)
 			}
 			c.wantRes(-int32(linuxerr.EBADF.Errno()))
+		} else {
+			if err != nil {
+				return nil, fmt.Errorf("install fd %d in fixed slot %d: %w", c.f.fd, slot, err)
+			}
+			c.wantNewFD()
 		}
 		// Linux io_install_fixed_fd_prep refuses REQ_F_CREDS before it
 		// reads the slot.
@@ -738,7 +762,7 @@ func ignoreMatrixSignals(task *kernel.Task, scratch hostarch.Addr) error {
 type offTaskChain struct {
 	label string
 	sqes  []rawIOUringSQE
-	want  *int32 // Required result of the last SQE, if set.
+	want  func(res int32) error // Checks the last SQE's result, if set.
 	// done counts terminal CQEs per SQE index.
 	done []int
 	res  []int32
@@ -1082,8 +1106,10 @@ func (e *offTaskEnv) submitAndCheck(task *kernel.Task, kindName string, chains [
 		problems = append(problems, fmt.Sprintf("ASYNC_CANCEL_ALL did not complete within %v", offTaskCancelBound))
 	}
 	for _, ch := range chains {
-		if last := len(ch.res) - 1; ch.want != nil && ch.done[last] != 0 && ch.res[last] != *ch.want {
-			problems = append(problems, fmt.Sprintf("%s sqe %d: res %d, want %d", ch.label, last, ch.res[last], *ch.want))
+		if last := len(ch.res) - 1; ch.want != nil && ch.done[last] != 0 {
+			if err := ch.want(ch.res[last]); err != nil {
+				problems = append(problems, fmt.Sprintf("%s sqe %d: %v", ch.label, last, err))
+			}
 		}
 		for si, r := range ch.res {
 			if r < 0 {
