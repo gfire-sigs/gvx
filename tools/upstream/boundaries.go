@@ -1092,6 +1092,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/inet", "the io_uring off-task matrix boots a kernel with a root network namespace"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/devices/*", "the io_uring off-task matrix registers the devices that devtmpfs exposes"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/*", "the io_uring off-task matrix mounts every in-process filesystem type"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/fd", "the io_uring off-task matrix opens the EROFS image handle that erofs.GetFilesystem takes"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
 	{[]string{"pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/waiter", "socket and stack tests register readiness waiters"},

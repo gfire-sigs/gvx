@@ -22,8 +22,10 @@ package linux
 // overlay files) form the manual list in offTaskStaticKinds.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -79,6 +81,7 @@ const (
 	mxTmp    = "/mx/tmp"
 	mxCgroup = "/mx/cgroup"
 	mxOvl    = "/mx/ovl"
+	mxBPF    = "/mx/bpf"
 	// mxOvlFiles is the number of lower files of the overlay mount. Each
 	// cell of a batch opens its own file.
 	mxOvlFiles = offTaskMaxChains
@@ -188,13 +191,14 @@ func mxListDir(task *kernel.Task, path string) ([]mxEntry, error) {
 // pkg/gvx registerKernelVFS registers, and mounts them. Keep it in step with
 // registerKernelVFS; TestOffTaskMatrixCoversKernelVFS in pkg/gvx fails when a
 // type or device is added there but not listed in offTaskMatrixFilesystems.
-func setupOffTaskFilesystems(task *kernel.Task) error {
+func setupOffTaskFilesystems(t *testing.T, task *kernel.Task) error {
 	k := task.Kernel()
 	vfsObj := k.VFS()
 	allow := &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true}
 	vfsObj.MustRegisterFilesystemType("overlay", overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
 	vfsObj.MustRegisterFilesystemType("proc", proc.FilesystemType{}, allow)
 	vfsObj.MustRegisterFilesystemType("sysfs", sys.FilesystemType{}, allow)
+	vfsObj.MustRegisterFilesystemType(sys.BPFName, sys.BPFFilesystemType{}, allow)
 	vfsObj.MustRegisterFilesystemType("devtmpfs", dev.FilesystemType{}, allow)
 	vfsObj.MustRegisterFilesystemType("devpts", &devpts.FilesystemType{}, allow)
 	vfsObj.MustRegisterFilesystemType("cgroup2", cgroup2fs.FilesystemType{}, allow)
@@ -225,6 +229,7 @@ func setupOffTaskFilesystems(task *kernel.Task) error {
 		{"devpts", "/dev/pts"},
 		{"tmpfs", mxTmp},
 		{"cgroup2", mxCgroup},
+		{sys.BPFName, mxBPF},
 	} {
 		if err := mxMount(task, m.fstype, m.target, nil); err != nil {
 			return err
@@ -257,15 +262,80 @@ func setupOffTaskFilesystems(task *kernel.Task) error {
 	}}); err != nil {
 		return err
 	}
-	return mountOffTaskHostFilesystems(task)
+	return mountOffTaskHostFilesystems(t, task)
 }
 
 // offTaskMatrixFilesystems lists the filesystem types that the matrix
-// mounts. TestOffTaskMatrixCoversKernelVFS in pkg/gvx compares a copy of this
-// list with the types that registerKernelVFS registers.
+// registers, sorted. rpcfs has no registered type; the matrix mounts it with
+// rpcfs.NewFilesystem. TestIOUringOffTaskMatrixRegistries verifies this list
+// against the matrix VFS, and TestOffTaskMatrixCoversKernelVFS in pkg/gvx
+// compares a copy of it with the types that registerKernelVFS registers.
 var offTaskMatrixFilesystems = []string{
-	"tmpfs", "proc", "sysfs", "devtmpfs", "devpts", "cgroup2", "mqueue", "overlay",
-	"fuse", "erofs", "hostfs", "ext4lite",
+	"bpf", "cgroup2", "devpts", "devtmpfs", "erofs", "ext4", "fuse", "hostfs",
+	"mqueue", "overlay", "proc", "sysfs", "tmpfs",
+}
+
+// offTaskUnlistedFilesystems are the registered types of the matrix VFS that
+// VirtualFilesystem.GenerateProcFilesystems omits because they lack
+// AllowUserList. bootIOUringTestTask registers tmpfs in that way.
+var offTaskUnlistedFilesystems = []string{"erofs", "overlay", "tmpfs"}
+
+// offTaskMatrixDevices lists the device files that the matrix registers,
+// sorted. The empty name is a device that devtmpfs does not create.
+// TestOffTaskMatrixCoversKernelVFS in pkg/gvx compares a copy of this list
+// with the devices that registerKernelVFS registers.
+var offTaskMatrixDevices = []string{
+	"", "full", "fuse", "kmsg", "net/tun", "null", "random", "tty", "urandom", "zero",
+}
+
+// registeredFilesystems returns the sorted filesystem types of vfsObj,
+// including unlisted.
+func registeredFilesystems(vfsObj *vfs.VirtualFilesystem, unlisted []string) []string {
+	var buf bytes.Buffer
+	vfsObj.GenerateProcFilesystems(&buf)
+	names := slices.Clone(unlisted)
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 {
+			names = append(names, fields[len(fields)-1])
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// registeredDevices returns the sorted device files of vfsObj.
+func registeredDevices(vfsObj *vfs.VirtualFilesystem) ([]string, error) {
+	var names []string
+	err := vfsObj.ForEachDevice(func(pathname string, _ vfs.DeviceKind, _, _ uint32, _ uint16) error {
+		names = append(names, pathname)
+		return nil
+	})
+	slices.Sort(names)
+	return names, err
+}
+
+// TestIOUringOffTaskMatrixRegistries verifies offTaskMatrixFilesystems and
+// offTaskMatrixDevices against the VFS that the matrix builds.
+func TestIOUringOffTaskMatrixRegistries(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-offtask-registries", withIOUringTestNetwork(t))
+	h.run(t, func(task *kernel.Task) error {
+		if err := setupOffTaskFilesystems(t, task); err != nil {
+			return err
+		}
+		vfsObj := task.Kernel().VFS()
+		if got := registeredFilesystems(vfsObj, offTaskUnlistedFilesystems); !slices.Equal(got, offTaskMatrixFilesystems) {
+			return fmt.Errorf("matrix filesystems = %q, offTaskMatrixFilesystems = %q", got, offTaskMatrixFilesystems)
+		}
+		got, err := registeredDevices(vfsObj)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(got, offTaskMatrixDevices) {
+			return fmt.Errorf("matrix devices = %q, offTaskMatrixDevices = %q", got, offTaskMatrixDevices)
+		}
+		return nil
+	})
 }
 
 // counter gives instances unique names within one environment.
@@ -706,8 +776,16 @@ func offTaskStaticKinds() []offTaskKind {
 // mount holds mxOvlFiles of each, and one batch uses at most
 // offTaskMaxChains instances.
 func (e *offTaskEnv) overlaySlot() int {
-	e.ovlNext = (e.ovlNext + 1) % mxOvlFiles
-	return e.ovlNext
+	return e.slot("overlay")
+}
+
+// slot returns the next slot file or directory of the mount that name
+// identifies. Each mount holds mxOvlFiles of each, and one batch uses at
+// most offTaskMaxChains instances of a kind.
+func (e *offTaskEnv) slot(name string) int {
+	n := e.slots[name]
+	e.slots[name] = (n + 1) % mxOvlFiles
+	return n
 }
 
 // pathKind returns a kind that opens one existing path.
@@ -788,6 +866,7 @@ func (e *offTaskEnv) kinds(t *testing.T) []offTaskKind {
 		kinds = append(kinds, dirKinds(task, "sys", "/sys", 3, nil)...)
 		kinds = append(kinds, dirKinds(task, "dev", "/dev", 2, nil)...)
 		kinds = append(kinds, dirKinds(task, "cgroup2", mxCgroup+"/mx", 1, nil)...)
+		kinds = append(kinds, dirKinds(task, "bpf", mxBPF, 1, nil)...)
 		return nil
 	})
 	return kinds
@@ -798,4 +877,44 @@ func putUserU64(task *kernel.Task, addr hostarch.Addr, v uint64) error {
 	hostarch.ByteOrder.PutUint64(b[:], v)
 	_, err := task.CopyOutBytes(addr, b[:])
 	return err
+}
+
+// TestIOUringOffTaskMatrixSocketGuard fails when the socket registry gains an
+// implementation that the matrix does not probe. It scans every protocol
+// below 256 and its byte-swapped form (htons of small ETH_P_* values) for
+// every family and type, and every family from offTaskAFMax to 255.
+func TestIOUringOffTaskMatrixSocketGuard(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-offtask-socket-guard", withIOUringTestNetwork(t))
+	h.run(t, func(task *kernel.Task) error {
+		_, covered := probeSocketTriples(task)
+		var missing []string
+		for family := int32(0); family < 256; family++ {
+			for _, stype := range offTaskSockTypes {
+				for p := int32(0); p < 256; p++ {
+					protocols := []int32{p}
+					if p != 0 {
+						protocols = append(protocols, p<<8)
+					}
+					for _, protocol := range protocols {
+						key, ok := probeSocket(task, family, stype, protocol)
+						if !ok {
+							continue
+						}
+						if family >= offTaskAFMax {
+							missing = append(missing, fmt.Sprintf("socket(%d, %d, %d) succeeds at or above offTaskAFMax", family, stype, protocol))
+							continue
+						}
+						if !covered[key] {
+							missing = append(missing, fmt.Sprintf("socket(%d, %d, %d) gives %+v", family, stype, protocol, key))
+							covered[key] = true
+						}
+					}
+				}
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("the matrix misses socket implementations; add their protocols to offTaskCandidateProtocols:\n%s", strings.Join(missing, "\n"))
+		}
+		return nil
+	})
 }

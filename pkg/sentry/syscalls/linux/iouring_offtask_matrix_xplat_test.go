@@ -510,7 +510,7 @@ type offTaskEnv struct {
 	keep        map[int32]bool // Descriptors that survive batch cleanup.
 	batch       int
 	uniq        int
-	ovlNext     int
+	slots       map[string]int
 	ops         []uint8
 	stats       offTaskStats
 	// dump collects "kind, chain, SQE, result" lines when
@@ -530,13 +530,13 @@ type offTaskStats struct {
 func newOffTaskEnv(t *testing.T, mode offTaskMode) *offTaskEnv {
 	t.Helper()
 	h := bootIOUringTestTask(t, "iouring-offtask-"+mode.name, withIOUringTestNetwork(t))
-	e := &offTaskEnv{t: t, h: h, mode: mode, keep: map[int32]bool{}}
+	e := &offTaskEnv{t: t, h: h, mode: mode, keep: map[int32]bool{}, slots: map[string]int{}}
 	e.stats.errnos = map[string]int{}
 	h.run(t, func(task *kernel.Task) error {
 		if err := ignoreMatrixSignals(task, h.scratch); err != nil {
 			return err
 		}
-		if err := setupOffTaskFilesystems(task); err != nil {
+		if err := setupOffTaskFilesystems(t, task); err != nil {
 			return err
 		}
 		var err error
@@ -1069,6 +1069,9 @@ func TestIOUringOffTaskMatrix(t *testing.T) {
 			if dumpDir != "" {
 				e.dump = &strings.Builder{}
 				defer func() {
+					if err := os.MkdirAll(dumpDir, 0o755); err != nil {
+						t.Errorf("create matrix dump directory: %v", err)
+					}
 					if err := os.WriteFile(filepath.Join(dumpDir, mode.name+".tsv"), []byte(e.dump.String()), 0o644); err != nil {
 						t.Errorf("write matrix dump: %v", err)
 					}
