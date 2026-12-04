@@ -622,18 +622,23 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 			return nil, nil, err
 		}
 	}
-	bufA, bufB := bufs[:pingPongMsgLen], bufs[2048:2048+pingPongMsgLen]
+	// The first thread sends from sendA and receives the echo in recvA, so a
+	// READ that reports 64 bytes without writing them fails the check.
+	sendA := bufs[:pingPongMsgLen]
+	recvA := bufs[1024 : 1024+pingPongMsgLen]
+	bufB := bufs[2048 : 2048+pingPongMsgLen]
 	sqe := func(op uint8, fd int, buf []byte) ioUringSQE {
 		return ioUringSQE{Opcode: op, FD: int32(fd), Addr: addrOf(buf), Len: pingPongMsgLen, UserData: uint64(op)}
 	}
-	// side runs n round trips. The first thread fills its buffer before each
-	// submission; the linked READ then replaces it with the echo.
-	side := func(r *ring, first, second ioUringSQE, buf []byte, fill bool, n int) func() error {
+	// side runs n round trips and verifies recv after each. With a send
+	// buffer, side fills it and clears recv before each submission.
+	side := func(r *ring, first, second ioUringSQE, send, recv []byte, n int) func() error {
 		first.Flags |= ioSQEIOLink
 		return func() error {
 			for k := range n {
-				if fill {
-					fillRound(buf, k)
+				if send != nil {
+					fillRound(send, k)
+					clear(recv)
 				}
 				r.push(first)
 				r.push(second)
@@ -643,7 +648,7 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 				if err := r.reap(2, pingPongMsgLen); err != nil {
 					return pp.fail(err)
 				}
-				if err := checkRound(buf, k); err != nil {
+				if err := checkRound(recv, k); err != nil {
 					return pp.fail(err)
 				}
 			}
@@ -653,8 +658,8 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 	op := func(n int) error {
 		aw, ar, br, bw := pp.p1[1], pp.p2[0], pp.p1[0], pp.p2[1]
 		return pp.run(
-			side(rings[0], sqe(ioRingOpWrite, aw, bufA), sqe(ioRingOpRead, ar, bufA), bufA, true, n),
-			side(rings[1], sqe(ioRingOpRead, br, bufB), sqe(ioRingOpWrite, bw, bufB), bufB, false, n),
+			side(rings[0], sqe(ioRingOpWrite, aw, sendA), sqe(ioRingOpRead, ar, recvA), sendA, recvA, n),
+			side(rings[1], sqe(ioRingOpRead, br, bufB), sqe(ioRingOpWrite, bw, bufB), nil, bufB, n),
 		)
 	}
 	return op, cleanup, nil

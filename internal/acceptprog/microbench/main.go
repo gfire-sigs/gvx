@@ -256,8 +256,12 @@ func pipePingPong() (func(n int) error, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	bufs := make([]byte, 2*pingPongMsgLen)
-	bufA, bufB := bufs[:pingPongMsgLen], bufs[pingPongMsgLen:]
+	// The first thread sends from sendA and receives the echo in recvA, so a
+	// read that reports 64 bytes without writing them fails the check.
+	bufs := make([]byte, 3*pingPongMsgLen)
+	sendA := bufs[:pingPongMsgLen]
+	recvA := bufs[pingPongMsgLen : 2*pingPongMsgLen]
+	bufB := bufs[2*pingPongMsgLen:]
 	xfer := func(fn func(int, []byte) (int, error), fd int, buf []byte) error {
 		n, err := fn(fd, buf)
 		if err != nil {
@@ -273,14 +277,15 @@ func pipePingPong() (func(n int) error, func(), error) {
 		return pp.run(
 			func() error {
 				for k := range n {
-					fillRound(bufA, k)
-					if err := xfer(syscall.Write, aw, bufA); err != nil {
+					fillRound(sendA, k)
+					clear(recvA)
+					if err := xfer(syscall.Write, aw, sendA); err != nil {
 						return pp.fail(err)
 					}
-					if err := xfer(syscall.Read, ar, bufA); err != nil {
+					if err := xfer(syscall.Read, ar, recvA); err != nil {
 						return pp.fail(err)
 					}
-					if err := checkRound(bufA, k); err != nil {
+					if err := checkRound(recvA, k); err != nil {
 						return pp.fail(err)
 					}
 				}
