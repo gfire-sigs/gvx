@@ -831,12 +831,39 @@ The probe transcribes layouts independently from `pkg/abi/linux` on purpose. A s
 
 1. Run `apk add build-base linux-headers` in an `alpine:3.20` guest with `-net=nat`.
 2. Download `liburing-<version>.tar.gz` from the `axboe/liburing` GitHub release with `wget`.
-3. Run `./configure`, `make -C src`, and `make -C test` in the workspace.
-4. Cache the `test/` binaries in `sharedCacheDir` keyed by version and architecture.
-5. Run each test binary in an `alpine:3.20` guest with `IOUring.Enabled` and a 60-second timeout.
-6. Compare failures with `e2e/testdata/liburing-known-failures.txt`.
+3. Apply each `e2e/testdata/liburing-patches/<version>/<test>.patch` with GNU `patch --fuzz=0`; a patch that does not apply fails the gate.
+4. Run `./configure`, `make -C src`, and `make -C test` in the workspace.
+5. Cache the `test/` binaries in `sharedCacheDir` keyed by version, architecture, and a digest of the patch set.
+6. Run each test binary in an `alpine:3.20` guest with `IOUring.Enabled` and a 60-second timeout.
+7. Compare failures with `e2e/testdata/liburing-known-failures.txt`.
 
 `GVX_E2E_LIBURING_VERSION` selects the release (default `2.9`), and `GVX_E2E_LIBURING_TESTS` selects a comma-separated subset. The weekly `e2e-images.yml` job runs versions 2.5 and 2.9 on the Linux runners to keep CI consumption modest.
+
+A liburing program stops at its first failed subcase. A known-failure entry for a refused feature therefore hides every later subcase of that program. The source patches remove this blind spot with the rules below.
+
+| Rule | Constraint |
+| :--- | :--- |
+| Scope | A patch only turns a subcase that needs a refused Section 11.7 feature into a skip. It never changes an assertion of a supported subcase. |
+| Detection | The patched test skips only when the kernel refuses the feature (`-EINVAL` from `io_uring_queue_init` for `IORING_SETUP_IOPOLL`, or an `IORING_REGISTER_PROBE` result without the opcode). |
+| Marker | Each skip prints a `gvx-skip:` line, which the gate logs beside the `PASS` result. |
+| Header | Each patch names its refused feature and Section 11.7 row; `TestLiburingPatchesValid` verifies the header, the target file, and the marker. |
+
+| Patch (liburing 2.9) | Refused Feature | Skipped Subcases |
+| :--- | :--- | :--- |
+| `cq-overflow` | `IORING_SETUP_IOPOLL` | `test_overflow_handling` with `poll=1` |
+| `defer` | `IORING_SETUP_IOPOLL` | `test_canceled_userdata`, `test_thread_link_cancel` |
+| `link` | `IORING_SETUP_IOPOLL` | `test_single_link_fail` |
+| `msg-ring` | `IORING_SETUP_IOPOLL` | `test_own` on the `IOPOLL` ring |
+| `msg-ring-overflow` | `IORING_SETUP_IOPOLL` | `test` with an `IOPOLL` destination ring |
+| `read-before-exit` | `IORING_SETUP_IOPOLL` | The `test(IORING_SETUP_IOPOLL)` loop |
+| `rsrc_tags` | `IORING_SETUP_IOPOLL` | `test_files` on the `IOPOLL` ring |
+| `bind-listen` | `IORING_OP_URING_CMD` | The `SOCKET_URING_OP_SETSOCKOPT` link step in `setup_srv` |
+
+`sq-poll-dup` needs no patch. `test(fd, 0, 0)` duplicates `rings[0].ring_fd` and never closes the original descriptor, so one `SQPOLL` ring stays live while later subcases create four more. Linux shares one `SQPOLL` thread across `IORING_SETUP_ATTACH_WQ`; `gvx` runs one goroutine per ring (Section 7). The gate sets `Limits.MaxSQPollRings` to 8 for this test only and runs the unmodified source, including the leaked live ring. A patch that closed the leaked descriptor would remove that coverage.
+
+The gate also sets `Limits.MaxInflight` to 131,072 for `poll`. Its `test_self_poll` subcase keeps 65,536 `POLL_ADD` requests pending and then submits a `NOP`; Linux bounds pending requests only by memory.
+
+The non-io_uring entries `connect-rep`, `poll`, and `send-zerocopy` also stop later subcases. A one-off diagnostic run bypassed only each named netstack or unix-transport cause. All hidden subcases passed, except `connect-rep` `test(IORING_SETUP_SQPOLL)`, which fails with the same `ECONNABORTED`. Each known-failure reason records this result.
 
 ### 12.4 liburing Test Map
 
@@ -1291,6 +1318,9 @@ M14 adds the opt-in liburing conformance gate and makes the documentation edits 
 | Test | Proves |
 | :--- | :--- |
 | `TestE2ELiburingConformance` | Every liburing 2.9 test outside the known-failure list passes, and stale known-failure entries fail the gate. |
+| `TestLiburingPatchesValid` | Every source patch names its refused feature and Section 11.7 row, edits only its own test, and prints the `gvx-skip:` marker. |
+
+Source patches (Section 12.3) unmask subcases that a refused feature had hidden in `cq-overflow`, `defer`, `link`, `msg-ring`, `msg-ring-overflow`, `read-before-exit`, `rsrc_tags`, and `bind-listen`. A per-test `MaxSQPollRings` override unmasks `sq-poll-dup`. All nine tests pass, and none of the unmasked subcases exposed an engine defect. The full liburing 2.9 gate on `darwin/arm64` with `hvf` records 200 tests: 172 pass, 21 skip, and 7 expected failures, with no unexpected failure, timeout, or stale entry.
 
 ### 13.3 Acceptance Procedure
 
