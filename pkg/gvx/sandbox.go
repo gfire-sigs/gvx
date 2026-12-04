@@ -146,10 +146,18 @@ type Sandbox struct {
 	extSysfsTopologies   []sys.TopologyAddition
 	extCheckpointBlocked bool
 	extStopTimeout       time.Duration
+	streamAbort          atomic.Bool
+	stopActive           bool          // protected by mu
+	stopDone             chan struct{} // protected by mu
 	closing              bool
 	closed               bool
-	closeDone            chan struct{}
+	closeAttempt         *closeAttempt
 	closeErr             error
+}
+
+type closeAttempt struct {
+	done chan struct{}
+	err  error
 }
 
 func (s *Sandbox) controlListener() net.Listener {
@@ -691,50 +699,56 @@ func (s *Sandbox) Run(ctx context.Context) (int, error) {
 // WireGuard endpoint, Netstack, the os.Root of every mount, EROFS layer handles, and
 // the hypervisor platform.
 func (s *Sandbox) Close() error {
+	s.streamAbort.Store(true)
 	s.mu.Lock()
-	if s.closed || s.closing {
-		done := s.closeDone
+	if s.closing {
+		attempt := s.closeAttempt
 		s.mu.Unlock()
-		if done != nil {
-			<-done
+		if attempt != nil {
+			<-attempt.done
+			return attempt.err
 		}
 		s.mu.Lock()
 		err := s.closeErr
 		s.mu.Unlock()
 		return err
 	}
-	if len(s.boundExts) > 0 {
-		s.closing = true
-		done := make(chan struct{})
-		s.closeDone = done
-		stopTimeout := s.extStopTimeout
+	if s.closed {
+		err := s.closeErr
 		s.mu.Unlock()
-		return s.closeWithExtensions(done, stopTimeout)
+		return err
 	}
+	attempt := &closeAttempt{done: make(chan struct{})}
 	s.closing = true
-	done := make(chan struct{})
-	s.closeDone = done
+	s.closeAttempt = attempt
+	stopTimeout := s.extStopTimeout
+	if len(s.boundExts) > 0 {
+		s.mu.Unlock()
+		return s.closeWithExtensions(attempt, stopTimeout)
+	}
 	// A Run in progress owns the kernel, the MemoryFile, and io_uring until it
 	// returns. Stop it first; on timeout keep every resource so a second
-	// Close can retry, as closeWithExtensions does.
+	// Close can retry and join the same stop.
 	if s.runStarted {
-		stopTimeout := s.extStopTimeout
 		s.mu.Unlock()
 		if err := s.stopRunForClose(stopTimeout); err != nil {
 			s.mu.Lock()
 			s.closing = false
 			s.closeErr = err
 			s.mu.Unlock()
-			close(done)
+			attempt.err = err
+			close(attempt.done)
 			return err
 		}
 		s.mu.Lock()
 	}
 	s.closed = true
 	defer func() {
+		err := s.closeErr
 		s.closing = false
 		s.mu.Unlock()
-		close(done)
+		attempt.err = err
+		close(attempt.done)
 	}()
 
 	if s.restoredKernel != nil {

@@ -335,19 +335,47 @@ func (s *Sandbox) closeExtensionHelpers() error {
 }
 
 // stopRunForClose stops a Run in progress before Close releases resources.
-// It wakes a paused kernel, aborts pending extension work, SIGKILLs every
-// guest thread group, and waits until Run returns (runDone). Run joins
-// io_uring (iouring.Shutdown) before it returns, so no engine goroutine
-// touches the MemoryFile afterwards. It returns an error when Run does not
-// return within stopTimeout; the caller must then keep every resource.
+// At most one stop goroutine runs per Sandbox; retries join its stopDone
+// channel alongside runDone. Both waits share one stopTimeout deadline so a
+// stalled CheckpointStream holding ckptMu never hangs Close. On timeout, the
+// caller keeps every resource so a later Close can retry.
 func (s *Sandbox) stopRunForClose(stopTimeout time.Duration) error {
 	s.mu.Lock()
 	runStarted := s.runStarted
 	readyCh := s.kernelReady
 	doneCh := s.runDone
-	s.mu.Unlock()
 	if !runStarted || doneCh == nil {
+		s.mu.Unlock()
 		return nil
+	}
+	stopDone := s.stopDone
+	if !s.stopActive {
+		select {
+		case <-doneCh:
+			s.mu.Unlock()
+			return nil
+		default:
+		}
+		stopDone = make(chan struct{})
+		s.stopActive = true
+		s.stopDone = stopDone
+		go s.runCloseStop(readyCh, doneCh, stopDone)
+	}
+	s.mu.Unlock()
+
+	if stopDone != nil {
+		select {
+		case <-stopDone:
+			stopDone = nil
+		default:
+		}
+	}
+	if stopDone == nil {
+		select {
+		case <-doneCh:
+			return nil
+		default:
+		}
 	}
 
 	if stopTimeout <= 0 {
@@ -356,14 +384,35 @@ func (s *Sandbox) stopRunForClose(stopTimeout time.Duration) error {
 	timer := time.NewTimer(stopTimeout)
 	defer timer.Stop()
 
+	if stopDone != nil {
+		select {
+		case <-stopDone:
+		case <-timer.C:
+			return fmt.Errorf("gvx: guest kernel did not exit within %s during close", stopTimeout)
+		}
+	}
+	select {
+	case <-doneCh:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("gvx: guest kernel did not exit within %s during close", stopTimeout)
+	}
+}
+
+func (s *Sandbox) runCloseStop(readyCh, doneCh, stopDone chan struct{}) {
+	defer close(stopDone)
+
+	select {
+	case <-doneCh:
+		return
+	default:
+	}
 	// If Run has started but not yet published runningKernel, wait for either
 	// kernel startup or Run completion before signaling guest tasks.
 	select {
 	case <-doneCh:
-		return nil
+		return
 	case <-readyCh:
-	case <-timer.C:
-		return fmt.Errorf("gvx: timed out waiting %s for sandbox startup to finish before close", stopTimeout)
 	}
 
 	s.mu.Lock()
@@ -385,13 +434,6 @@ func (s *Sandbox) stopRunForClose(stopTimeout time.Duration) error {
 		s.killActiveExecSessions(k)
 	} else {
 		s.abortExtensions()
-	}
-
-	select {
-	case <-doneCh:
-		return nil
-	case <-timer.C:
-		return fmt.Errorf("gvx: guest kernel did not exit within %s during close", stopTimeout)
 	}
 }
 
@@ -428,7 +470,7 @@ func (s *Sandbox) closeControlEndpoints() []error {
 // closeWithExtensions executes the three-outcome teardown protocol for
 // Sandboxes with one or more bound extensions. The caller sets s.closing=true
 // and releases s.mu before calling closeWithExtensions.
-func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Duration) error {
+func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Duration) error {
 	// Phase 1: wake paused kernel, abort pending extension work, kill guest tasks.
 	stopErr := s.stopRunForClose(stopTimeout)
 	if stopErr != nil {
@@ -442,7 +484,8 @@ func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Durat
 		s.closing = false
 		s.closeErr = allErr
 		s.mu.Unlock()
-		close(done)
+		attempt.err = allErr
+		close(attempt.done)
 		return allErr
 	}
 
@@ -516,7 +559,8 @@ func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Durat
 				s.closeErr = errors.Join(append(errs, platErr, extErr)...)
 				err := s.closeErr
 				s.mu.Unlock()
-				close(done)
+				attempt.err = err
+				close(attempt.done)
 				return err
 			}
 			s.mu.Lock()
@@ -574,6 +618,7 @@ func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Durat
 	s.closeErr = errors.Join(errs...)
 	err := s.closeErr
 	s.mu.Unlock()
-	close(done)
+	attempt.err = err
+	close(attempt.done)
 	return err
 }
