@@ -34,6 +34,7 @@ type testHandler struct {
 	mu               sync.Mutex
 	legacyReqs       []LegacyCheckpointRequest
 	streamHandler    func(ctx context.Context, stream *Stream, req RequestEnvelope, fds []int) error
+	legacyHandler    func(ctx context.Context, req LegacyCheckpointRequest) error
 	legacyHandlerErr error
 }
 
@@ -48,8 +49,12 @@ func (h *testHandler) HandleStream(ctx context.Context, stream *Stream, req Requ
 func (h *testHandler) HandleLegacyCheckpoint(ctx context.Context, req LegacyCheckpointRequest) error {
 	h.mu.Lock()
 	h.legacyReqs = append(h.legacyReqs, req)
+	fn := h.legacyHandler
 	err := h.legacyHandlerErr
 	h.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
 	return err
 }
 
@@ -826,4 +831,333 @@ func TestControlEndpointsTokensAndValidation(t *testing.T) {
 	if got := HostErrorToLinuxErrno(os.ErrPermission); got != LinuxEACCES {
 		t.Fatalf("HostErrorToLinuxErrno(ErrPermission) = %d, want %d", got, LinuxEACCES)
 	}
+}
+
+// TestServerBeginCloseDrainJoinsAdmittedRequestReadLoop races concurrent v2
+// RPC admissions against Server.BeginClose and verifies that no handler starts
+// or runs after the drain channel closes.
+func TestServerBeginCloseDrainJoinsAdmittedRequestReadLoop(t *testing.T) {
+	for iter := range 128 {
+		var drained atomic.Bool
+		var active atomic.Int32
+		var late atomic.Bool
+
+		handler := &testHandler{
+			streamHandler: func(ctx context.Context, stream *Stream, req RequestEnvelope, fds []int) error {
+				active.Add(1)
+				defer active.Add(-1)
+				if drained.Load() {
+					late.Store(true)
+				}
+				runtime.Gosched()
+				if drained.Load() {
+					late.Store(true)
+				}
+				return stream.Reply(PingResponse{Version: ProtocolVersion, SandboxID: "sbx-race", State: "running"})
+			},
+		}
+
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("iter %d net.Listen: %v", iter, err)
+		}
+		reqRead := make(chan struct{})
+		var reqReadOnce sync.Once
+		ln := &notifyReadListener{
+			Listener: rawLn,
+			match:    []byte(MethodPing),
+			onMatch:  func() { reqReadOnce.Do(func() { close(reqRead) }) },
+		}
+		srv := NewServer(ln, ServerConfig{
+			SandboxID:    "sbx-race",
+			Token:        "race-tok",
+			Capabilities: []string{CapPing},
+			Handler:      handler,
+		})
+		serveCtx, cancelServe := context.WithCancel(context.Background())
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(serveCtx) }()
+
+		client, err := Dial(context.Background(), DialOptions{
+			Endpoint: "tcp://" + rawLn.Addr().String(),
+			Token:    "race-tok",
+		})
+		if err != nil {
+			cancelServe()
+			<-srv.BeginClose()
+			<-serveDone
+			t.Fatalf("iter %d Dial: %v", iter, err)
+		}
+
+		start := make(chan struct{})
+		var reqWG sync.WaitGroup
+		for range 16 {
+			reqWG.Add(1)
+			go func() {
+				defer reqWG.Done()
+				<-start
+				_ = client.Call(context.Background(), MethodPing, nil, nil)
+			}()
+		}
+		close(start)
+
+		select {
+		case <-reqRead:
+		case <-time.After(3 * time.Second):
+			_ = client.Close()
+			cancelServe()
+			<-srv.BeginClose()
+			t.Fatalf("iter %d server never read MethodPing request", iter)
+		}
+
+		drain := srv.BeginClose()
+		select {
+		case <-drain:
+		case <-time.After(5 * time.Second):
+			_ = client.Close()
+			cancelServe()
+			t.Fatalf("iter %d BeginClose drain timed out", iter)
+		}
+		drained.Store(true)
+		if got := active.Load(); got != 0 {
+			_ = client.Close()
+			cancelServe()
+			t.Fatalf("iter %d active handlers after drain = %d, want 0", iter, got)
+		}
+		_ = client.Close()
+		reqWG.Wait()
+		cancelServe()
+		<-serveDone
+		if late.Load() {
+			t.Fatalf("iter %d handler ran after BeginClose drain closed", iter)
+		}
+	}
+}
+
+type notifyReadListener struct {
+	net.Listener
+	match   []byte
+	onMatch func()
+}
+
+func (l *notifyReadListener) Accept() (net.Conn, error) {
+	nc, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &notifyReadConn{Conn: nc, match: l.match, onMatch: l.onMatch}, nil
+}
+
+type notifyReadConn struct {
+	net.Conn
+	match   []byte
+	onMatch func()
+}
+
+func (c *notifyReadConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && bytes.Contains(p[:n], c.match) {
+		c.onMatch()
+	}
+	return n, err
+}
+
+type pipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		ch:     make(chan net.Conn, 4),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) dial() net.Conn {
+	c, s := net.Pipe()
+	select {
+	case l.ch <- s:
+		return c
+	case <-l.closed:
+		_ = c.Close()
+		_ = s.Close()
+		return nil
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case nc := <-l.ch:
+		return nc, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr {
+	return &net.UnixAddr{Name: "pipe-listener", Net: "unix"}
+}
+
+// TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response verifies
+// that promoted legacy v1 sockets are closed on BeginClose and expired
+// Shutdown when the response write blocks, while ordinary graceful Shutdown
+// keeps the response writable.
+func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testing.T) {
+	sendLegacyReq := func(t *testing.T, nc net.Conn, token string) {
+		t.Helper()
+		b, err := json.Marshal(LegacyCheckpointRequest{Token: token, Dir: "/tmp/ckpt"})
+		if err != nil {
+			t.Fatalf("marshal legacy request: %v", err)
+		}
+		if _, err := nc.Write(append(b, '\n')); err != nil {
+			t.Fatalf("write legacy request: %v", err)
+		}
+	}
+
+	t.Run("BeginClose_aborts_blocked_response", func(t *testing.T) {
+		ln := newPipeListener()
+		entered := make(chan struct{})
+		srv := NewServer(ln, ServerConfig{
+			SandboxID:    "sbx-v1-begin",
+			Token:        "v1-tok",
+			Capabilities: []string{CapCheckpointLocal},
+			Handler: &testHandler{
+				legacyHandler: func(ctx context.Context, req LegacyCheckpointRequest) error {
+					close(entered)
+					return nil
+				},
+			},
+		})
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(context.Background()) }()
+
+		clientConn := ln.dial()
+		defer clientConn.Close()
+		sendLegacyReq(t, clientConn, "v1-tok")
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("HandleLegacyCheckpoint did not run")
+		}
+		// Give serveLegacyV1 a moment to enter nc.Write on the unbuffered pipe.
+		time.Sleep(15 * time.Millisecond)
+
+		drain := srv.BeginClose()
+		select {
+		case <-drain:
+		case <-time.After(1 * time.Second):
+			_ = clientConn.Close()
+			t.Fatal("BeginClose drain blocked on promoted legacy v1 socket response write")
+		}
+		<-serveDone
+	})
+
+	t.Run("Shutdown_timeout_aborts_blocked_response", func(t *testing.T) {
+		ln := newPipeListener()
+		entered := make(chan struct{})
+		srv := NewServer(ln, ServerConfig{
+			SandboxID:    "sbx-v1-shut",
+			Token:        "v1-tok",
+			Capabilities: []string{CapCheckpointLocal},
+			Handler: &testHandler{
+				legacyHandler: func(ctx context.Context, req LegacyCheckpointRequest) error {
+					close(entered)
+					return nil
+				},
+			},
+		})
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(context.Background()) }()
+
+		clientConn := ln.dial()
+		defer clientConn.Close()
+		sendLegacyReq(t, clientConn, "v1-tok")
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("HandleLegacyCheckpoint did not run")
+		}
+		time.Sleep(15 * time.Millisecond)
+
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer shutCancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- srv.Shutdown(shutCtx) }()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Shutdown(100ms) = %v, want context.DeadlineExceeded", err)
+			}
+		case <-time.After(1 * time.Second):
+			_ = clientConn.Close()
+			t.Fatal("expired Shutdown blocked on promoted legacy v1 socket response write")
+		}
+		<-serveDone
+	})
+
+	t.Run("Graceful_Shutdown_preserves_writable_response", func(t *testing.T) {
+		ln := newPipeListener()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		srv := NewServer(ln, ServerConfig{
+			SandboxID:    "sbx-v1-graceful",
+			Token:        "v1-tok",
+			Capabilities: []string{CapCheckpointLocal},
+			Handler: &testHandler{
+				legacyHandler: func(ctx context.Context, req LegacyCheckpointRequest) error {
+					close(entered)
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			},
+		})
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(context.Background()) }()
+
+		clientConn := ln.dial()
+		defer clientConn.Close()
+		sendLegacyReq(t, clientConn, "v1-tok")
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("HandleLegacyCheckpoint did not run")
+		}
+
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		shutCh := make(chan error, 1)
+		go func() { shutCh <- srv.Shutdown(shutCtx) }()
+
+		close(release)
+		var resp LegacyCheckpointResponse
+		if err := json.NewDecoder(clientConn).Decode(&resp); err != nil {
+			t.Fatalf("decode graceful legacy response: %v", err)
+		}
+		if !resp.OK {
+			t.Fatalf("graceful legacy response = %+v, want OK=true", resp)
+		}
+		select {
+		case err := <-shutCh:
+			if err != nil {
+				t.Fatalf("graceful Shutdown = %v, want nil", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("graceful Shutdown did not return after legacy response")
+		}
+		<-serveDone
+	})
 }
