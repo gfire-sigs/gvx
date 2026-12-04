@@ -241,15 +241,13 @@ func isAsyncMultishot(sqe *linux.IOUringSqe) bool {
 	return false
 }
 
-// FileCanPoll mirrors Linux io_file_can_poll. Regular files, directories,
-// and block devices have no poll operation, and neither has a file that
-// cannot join an epoll set.
+// FileCanPoll mirrors Linux io_file_can_poll, which tests
+// file_operations::poll. A file implementation reports the same through
+// Epollable: FileDescriptionDefaultImpl returns false, like a NULL poll. The
+// file type does not decide it; /proc/[pid]/mountinfo is a regular file
+// with a poll operation (fs/proc_namespace.c:332).
 func FileCanPoll(ctx context.Context, file *vfs.FileDescription) bool {
-	if file == nil {
-		return false
-	}
-	mode, _ := fileTypeAndFS(ctx, file)
-	return !isBlockingFileType(mode) && file.Epollable()
+	return file != nil && file.Epollable()
 }
 
 // fileSupportsNowait mirrors the O_NONBLOCK and FMODE_NOWAIT test in Linux

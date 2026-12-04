@@ -132,6 +132,14 @@ func runPollFirstFileCases(task *kernel.Task, h *ioUringTaskHarness, dispatch st
 	if err != nil {
 		return err
 	}
+	mountinfo, err := mxOpen(task, "/proc/self/mountinfo", linux.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	status, err := mxOpen(task, "/proc/self/status", linux.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
 	fuse, err := mxOpen(task, "/dev/fuse", linux.O_RDWR, 0)
 	if err != nil {
 		return err
@@ -153,6 +161,13 @@ func runPollFirstFileCases(task *kernel.Task, h *ioUringTaskHarness, dispatch st
 		{name: "READ_MULTISHOT async on regular file", sqe: withAsync(readMultishot), want: ebadfd},
 		{name: "multishot RECV POLL_FIRST inline on regular file", sqe: multishotRecvFirst, want: ebadfd},
 		{name: "multishot RECV inline on regular file", sqe: multishotRecv(reg), want: enotsock},
+		// The file's poll operation decides, not its type.
+		// /proc/self/mountinfo is a regular file that polls
+		// (fs/proc_namespace.c:332); /proc/self/status does not.
+		{name: "multishot RECV async on /proc/self/mountinfo", sqe: withAsync(multishotRecv(mountinfo)), want: enotsock},
+		{name: "READ_MULTISHOT async on /proc/self/mountinfo", sqe: withAsync(liburingPrepReadMultishot(mountinfo, 0, 0, emptyGroup)), want: wantRes(-int32(linuxerr.ENOBUFS.Errno()))},
+		{name: "multishot RECV async on /proc/self/status", sqe: withAsync(multishotRecv(status)), want: ebadfd},
+		{name: "READ_MULTISHOT async on /proc/self/status", sqe: withAsync(liburingPrepReadMultishot(status, 0, 0, emptyGroup)), want: ebadfd},
 		// An epoll file polls but has no FMODE_NOWAIT, so the request
 		// issues at once.
 		{name: "multishot RECV async on blocking epoll file", sqe: withAsync(multishotRecv(int32(epfd))), want: enotsock},
