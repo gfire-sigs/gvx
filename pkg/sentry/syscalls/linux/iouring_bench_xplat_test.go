@@ -292,6 +292,8 @@ func pinUserView(task *kernel.Task, addr hostarch.Addr, length uint64) (*pinnedU
 	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)}
 	prs, err := task.MemoryManager().Pin(task, ar, hostarch.ReadWrite, false)
 	if err != nil {
+		// Pin can return the ranges that it pinned before the error.
+		mm.Unpin(prs)
 		return nil, fmt.Errorf("Pin(%v): %w", ar, err)
 	}
 	v := &pinnedUserView{prs: prs}
@@ -349,45 +351,112 @@ type benchRing struct {
 	sqpoll    bool
 }
 
+// newBenchRing creates a ring, maps its regions, and pins them. It does not
+// use setupRingForTask, which leaves the ring descriptor and the first mapping
+// in place when a later step fails. On every error, newBenchRing releases all
+// that it acquired, because all benchmarks share the task.
 func newBenchRing(task *kernel.Task, scratch hostarch.Addr, flags uint32) (*benchRing, error) {
 	flags |= linux.IORING_SETUP_NO_SQARRAY
-	fd, params, ringsAddr, sqesAddr, err := setupRingForTask(task, scratch, benchRingEntries, flags, 0)
-	if err != nil {
-		return nil, err
-	}
-	ringsLen, _ := hostarch.Addr(uint64(params.CqOff.Cqes) + uint64(params.CqEntries)*16).RoundUp()
-	sqesLen, _ := hostarch.Addr(uint64(params.SqEntries) * 64).RoundUp()
-	r := &benchRing{
-		task:      task,
-		fd:        fd,
-		params:    params,
-		ringsAddr: ringsAddr,
-		ringsLen:  uint64(ringsLen),
-		sqesAddr:  sqesAddr,
-		sqesLen:   uint64(sqesLen),
-		sqpoll:    flags&linux.IORING_SETUP_SQPOLL != 0,
-	}
-	if r.rings, err = pinUserView(task, ringsAddr, r.ringsLen); err != nil {
-		r.close()
-		return nil, err
-	}
-	if r.sqes, err = pinUserView(task, sqesAddr, r.sqesLen); err != nil {
+	r := &benchRing{task: task, fd: -1, sqpoll: flags&linux.IORING_SETUP_SQPOLL != 0}
+	if err := r.setup(scratch, flags); err != nil {
 		r.close()
 		return nil, err
 	}
 	return r, nil
 }
 
+// setup acquires the resources of r one by one. Each field keeps its invalid
+// value (fd -1, address 0, view nil) until its resource exists, so close
+// releases exactly the acquired resources.
+func (r *benchRing) setup(scratch hostarch.Addr, flags uint32) error {
+	task := r.task
+	params := linux.IOUringParams{Flags: flags}
+	if _, err := params.CopyOut(task, scratch); err != nil {
+		return fmt.Errorf("params.CopyOut: %w", err)
+	}
+	fd, _, err := ioUringSetupXplat(task, ioUringSetupNo, arch.SyscallArguments{
+		{Value: uintptr(benchRingEntries)},
+		{Value: uintptr(scratch)},
+	})
+	if err != nil {
+		return fmt.Errorf("io_uring_setup: %w", err)
+	}
+	r.fd = int32(fd)
+	if _, err := params.CopyIn(task, scratch); err != nil {
+		return fmt.Errorf("params.CopyIn: %w", err)
+	}
+	r.params = params
+	ringsLen, ok := hostarch.Addr(uint64(params.CqOff.Cqes) + uint64(params.CqEntries)*16).RoundUp()
+	if !ok {
+		return fmt.Errorf("rings size overflow")
+	}
+	sqesLen, ok := hostarch.Addr(uint64(params.SqEntries) * 64).RoundUp()
+	if !ok {
+		return fmt.Errorf("sqes size overflow")
+	}
+	if r.ringsAddr, err = mmapRingRegion(task, r.fd, linux.IORING_OFF_SQ_RING, uint64(ringsLen)); err != nil {
+		return err
+	}
+	r.ringsLen = uint64(ringsLen)
+	if r.sqesAddr, err = mmapRingRegion(task, r.fd, linux.IORING_OFF_SQES, uint64(sqesLen)); err != nil {
+		return err
+	}
+	r.sqesLen = uint64(sqesLen)
+	if r.rings, err = pinUserView(task, r.ringsAddr, r.ringsLen); err != nil {
+		return err
+	}
+	if r.sqes, err = pinUserView(task, r.sqesAddr, r.sqesLen); err != nil {
+		return err
+	}
+	return nil
+}
+
+// mmapRingRegion maps the ring region at offset off of ring descriptor fd.
+func mmapRingRegion(task *kernel.Task, fd int32, off, length uint64) (hostarch.Addr, error) {
+	file := task.GetFile(fd)
+	if file == nil {
+		return 0, fmt.Errorf("GetFile(%d) returned nil", fd)
+	}
+	defer file.DecRef(task)
+	opts := memmap.MMapOpts{
+		Length:   length,
+		Offset:   off,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.ReadWrite,
+	}
+	if err := file.ConfigureMMap(task, &opts); err != nil {
+		return 0, fmt.Errorf("ConfigureMMap(%#x): %w", off, err)
+	}
+	addr, err := task.MemoryManager().MMap(task, opts)
+	if opts.MappingIdentity != nil {
+		opts.MappingIdentity.DecRef(task)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("MMap(%#x): %w", off, err)
+	}
+	return addr, nil
+}
+
+// close releases the resources that r acquired, in reverse order.
 func (r *benchRing) close() {
 	if r.sqes != nil {
 		r.sqes.release()
+		r.sqes = nil
 	}
 	if r.rings != nil {
 		r.rings.release()
+		r.rings = nil
 	}
-	_ = r.task.MemoryManager().MUnmap(r.task, r.sqesAddr, r.sqesLen)
-	_ = r.task.MemoryManager().MUnmap(r.task, r.ringsAddr, r.ringsLen)
+	if r.sqesAddr != 0 {
+		_ = r.task.MemoryManager().MUnmap(r.task, r.sqesAddr, r.sqesLen)
+		r.sqesAddr = 0
+	}
+	if r.ringsAddr != 0 {
+		_ = r.task.MemoryManager().MUnmap(r.task, r.ringsAddr, r.ringsLen)
+		r.ringsAddr = 0
+	}
 	closeTaskFD(r.task, r.fd)
+	r.fd = -1
 }
 
 // push writes one SQE into the next free slot. submit publishes it.
@@ -448,7 +517,11 @@ func (r *benchRing) reap(n uint32, want int32) error {
 	return nil
 }
 
+// closeTaskFD closes fd. It ignores the invalid descriptor -1.
 func closeTaskFD(task *kernel.Task, fd int32) {
+	if fd < 0 {
+		return
+	}
 	if f := task.FDTable().Remove(task, fd); f != nil {
 		f.DecRef(task)
 	}
@@ -765,46 +838,66 @@ type benchPair struct {
 	rbuf     hostarch.Addr
 }
 
+// newBenchPair creates the descriptors and the buffer page of a pair. On every
+// error it releases all that it acquired, because all benchmarks share the
+// task.
 func newBenchPair(task *kernel.Task, scratch hostarch.Addr, kind string) (*benchPair, error) {
-	bufs, err := mmapTaskAnonPages(task, 1)
-	if err != nil {
+	p := &benchPair{rfd: -1, wfd: -1}
+	if err := p.setup(task, scratch, kind); err != nil {
+		p.close(task)
 		return nil, err
-	}
-	p := &benchPair{wbuf: bufs, rbuf: bufs + 2048}
-	switch kind {
-	case "pipe":
-		p.size = 64
-		p.rfd, p.wfd, err = makeFileOpsPipeFDs(task, scratch, 0)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := task.CopyOutBytes(p.wbuf, make([]byte, p.size)); err != nil {
-			return nil, err
-		}
-	case "eventfd":
-		p.size = 8
-		fd, _, err := Eventfd2(task, 0, arch.SyscallArguments{{Value: 0}, {Value: 0}})
-		if err != nil {
-			return nil, fmt.Errorf("eventfd2: %w", err)
-		}
-		p.rfd, p.wfd = int32(fd), int32(fd)
-		var one [8]byte
-		hostarch.ByteOrder.PutUint64(one[:], 1)
-		if _, err := task.CopyOutBytes(p.wbuf, one[:]); err != nil {
-			return nil, err
-		}
-	default:
-		return nil, fmt.Errorf("unknown pair kind %q", kind)
 	}
 	return p, nil
 }
 
+// setup acquires the resources of p one by one. Each field keeps its invalid
+// value (fd -1, address 0) until its resource exists, so close releases
+// exactly the acquired resources.
+func (p *benchPair) setup(task *kernel.Task, scratch hostarch.Addr, kind string) error {
+	bufs, err := mmapTaskAnonPages(task, 1)
+	if err != nil {
+		return err
+	}
+	p.wbuf, p.rbuf = bufs, bufs+2048
+	var msg []byte
+	switch kind {
+	case "pipe":
+		p.size = 64
+		rfd, wfd, err := makeFileOpsPipeFDs(task, scratch, 0)
+		if err != nil {
+			return err
+		}
+		p.rfd, p.wfd = rfd, wfd
+		msg = make([]byte, p.size)
+	case "eventfd":
+		p.size = 8
+		fd, _, err := Eventfd2(task, 0, arch.SyscallArguments{{Value: 0}, {Value: 0}})
+		if err != nil {
+			return fmt.Errorf("eventfd2: %w", err)
+		}
+		p.rfd, p.wfd = int32(fd), int32(fd)
+		msg = make([]byte, 8)
+		hostarch.ByteOrder.PutUint64(msg, 1)
+	default:
+		return fmt.Errorf("unknown pair kind %q", kind)
+	}
+	if _, err := task.CopyOutBytes(p.wbuf, msg); err != nil {
+		return err
+	}
+	return nil
+}
+
+// close releases the resources that p acquired.
 func (p *benchPair) close(task *kernel.Task) {
 	closeTaskFD(task, p.rfd)
 	if p.wfd != p.rfd {
 		closeTaskFD(task, p.wfd)
 	}
-	_ = task.MemoryManager().MUnmap(task, p.wbuf, uint64(hostarch.PageSize))
+	p.rfd, p.wfd = -1, -1
+	if p.wbuf != 0 {
+		_ = task.MemoryManager().MUnmap(task, p.wbuf, uint64(hostarch.PageSize))
+		p.wbuf, p.rbuf = 0, 0
+	}
 }
 
 // BenchmarkIOUringRoundTrip writes bytes to a pipe or an eventfd and reads
@@ -891,4 +984,57 @@ func BenchmarkSyscallRoundTrip(b *testing.B) {
 			})
 		})
 	}
+}
+
+// TestIOUringBenchFixturesRelease verifies that the benchmark fixtures leave
+// no descriptor and no mapping in the shared task, after both a normal close
+// and a failed constructor.
+func TestIOUringBenchFixturesRelease(t *testing.T) {
+	h := ioUringBenchKernel(t)
+	h.run(t, func(task *kernel.Task) error {
+		snapshot := func() (int, uint64) {
+			return len(task.FDTable().GetFDs(task)), task.MemoryManager().VirtualMemorySize()
+		}
+		fds0, vm0 := snapshot()
+		check := func(step string) error {
+			if fds, vm := snapshot(); fds != fds0 || vm != vm0 {
+				return fmt.Errorf("after %s: %d descriptors and %d mapped bytes, want %d and %d", step, fds, vm, fds0, vm0)
+			}
+			return nil
+		}
+
+		if _, err := newBenchPair(task, h.scratch, "unknown"); err == nil {
+			return fmt.Errorf("newBenchPair(unknown) succeeded")
+		}
+		if err := check("a failed newBenchPair"); err != nil {
+			return err
+		}
+		if _, err := newBenchRing(task, h.scratch, 1<<31); err == nil {
+			return fmt.Errorf("newBenchRing with an unknown setup flag succeeded")
+		}
+		if err := check("a failed newBenchRing"); err != nil {
+			return err
+		}
+
+		for _, kind := range []string{"pipe", "eventfd"} {
+			p, err := newBenchPair(task, h.scratch, kind)
+			if err != nil {
+				return err
+			}
+			p.close(task)
+		}
+		for _, flags := range []uint32{0, linux.IORING_SETUP_SQPOLL} {
+			r, err := newBenchRing(task, h.scratch, flags)
+			if err != nil {
+				return err
+			}
+			r.close()
+		}
+		f, err := newBenchFile(task, "/bench-release")
+		if err != nil {
+			return err
+		}
+		f.close(task)
+		return check("closed fixtures")
+	})
 }
