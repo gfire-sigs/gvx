@@ -47,9 +47,12 @@ import (
 //
 //	GVX_E2E_BENCH=1 go test -run TestE2EMicroBench -v ./e2e/ | grep MBRESULT
 //
-// The guest numbers come from internal/acceptprog/microbench. The host numbers
-// come from this file: they time gvx.New, Run, and Close of a guest that exits
-// at once.
+// The guest numbers come from internal/acceptprog/microbench. The guest
+// calibrates the count of each benchmark, then prints MICROBENCH_WINDOW_START,
+// runs the measured pass, and prints its result. The host CPU columns cover
+// the time between those two lines, the same pass that ns_per_op covers. The
+// cold-start numbers come from this file: they time gvx.New, Run, and Close of
+// a guest that exits at once.
 //
 // Each backend runs twice: once with io_uring off (backend=hvf, for example)
 // and once with io_uring on (backend=hvf+uring). Every MBRESULT, MBSUMMARY,
@@ -599,6 +602,10 @@ func runBenchOnce(c benchConfig, bin, name string) (sample benchSample, detail s
 			}
 			if r.Name != name || r.Iters < 1 || r.TotalNs <= 0 || r.NsPerOp <= 0 {
 				return fail("invalid benchmark record %+v for %q", r, name)
+			}
+			// The host CPU columns must cover the run that the guest timed.
+			if !tap.hasStart || !tap.hasEnd {
+				return fail("result of %q without a MICROBENCH_WINDOW_START line", name)
 			}
 			return benchSample{
 				iters:   r.Iters,

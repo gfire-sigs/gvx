@@ -51,33 +51,63 @@ type result struct {
 	NsPerOp float64 `json:"ns_per_op"`
 }
 
-// measure runs op with a growing count until one run takes at least minDur or
-// reaches maxIters, and reports the last run. The runs before it warm the
-// caches of the backend.
+// measure calibrates the count of op, then runs op once more with that count
+// and reports the second run alone. The calibration runs grow the count until
+// one run takes at least a quarter of minDur or reaches maxIters; they also
+// warm the caches of the backend. The measured run aims at minDur. It sits
+// between a MICROBENCH_WINDOW_START line and the MICROBENCH result line, so the
+// host harness counts host CPU time over the measured run alone.
 func measure(name string, minDur time.Duration, maxIters int, op func(n int) error) {
-	n := 1
-	for {
+	timed := func(n int) (time.Duration, error) {
 		start := time.Now()
-		if err := op(n); err != nil {
+		err := op(n)
+		return time.Since(start), err
+	}
+	calib := minDur / 4
+	n := 1
+	var elapsed time.Duration
+	for {
+		var err error
+		if elapsed, err = timed(n); err != nil {
 			fmt.Printf("MICROBENCH_ERR %s: %v\n", name, err)
 			return
 		}
-		elapsed := time.Since(start)
-		if elapsed >= minDur || n >= maxIters {
-			r := result{Name: name, Iters: n, TotalNs: elapsed.Nanoseconds(), NsPerOp: float64(elapsed.Nanoseconds()) / float64(n)}
-			line, _ := json.Marshal(r)
-			fmt.Printf("MICROBENCH %s\n", line)
-			return
+		if elapsed >= calib || n >= maxIters {
+			break
 		}
-		// Aim for minDur in the next run, with a factor of two at least and 16 at most.
+		// Aim for calib in the next run, with a factor of two at least and 16 at most.
 		next := n * 2
 		if elapsed > 0 {
-			if want := int(float64(n) * float64(minDur) / float64(elapsed) * 1.2); want > next {
+			if want := int(float64(n) * float64(calib) / float64(elapsed) * 1.2); want > next {
 				next = min(want, n*16)
 			}
 		}
 		n = min(next, maxIters)
 	}
+	if n < maxIters && elapsed > 0 {
+		n = min(maxIters, max(n, int(float64(n)*float64(minDur)/float64(elapsed))))
+	}
+	fmt.Println("MICROBENCH_WINDOW_START")
+	elapsed, err := timed(n)
+	if err != nil {
+		fmt.Printf("MICROBENCH_ERR %s: %v\n", name, err)
+		return
+	}
+	r := result{Name: name, Iters: n, TotalNs: elapsed.Nanoseconds(), NsPerOp: float64(elapsed.Nanoseconds()) / float64(n)}
+	line, _ := json.Marshal(r)
+	fmt.Printf("MICROBENCH %s\n", line)
+}
+
+// measureSetup runs setup, measures the operation it returns, and runs the
+// teardown. The fixtures stay out of the measured time.
+func measureSetup(name string, minDur time.Duration, maxIters int, setup benchSetup) {
+	op, cleanup, err := setup()
+	if err != nil {
+		fmt.Printf("MICROBENCH_ERR %s: setup: %v\n", name, err)
+		return
+	}
+	defer cleanup()
+	measure(name, minDur, maxIters, op)
 }
 
 func getpid(n int) error {
@@ -361,16 +391,16 @@ func main() {
 	ioFilePath := ioDir + "/mb.io"
 	fmt.Printf("MICROBENCH_INFO {\"io_dir\":%q}\n", ioDir)
 	if run("pread4k") {
-		measure("pread4k", 400*time.Millisecond, 2_000_000, pread4k(ioFilePath))
+		measureSetup("pread4k", 400*time.Millisecond, 2_000_000, pread4k(ioFilePath))
 	}
 	if run("pwrite4k") {
-		measure("pwrite4k", 400*time.Millisecond, 2_000_000, pwrite4k(ioFilePath))
+		measureSetup("pwrite4k", 400*time.Millisecond, 2_000_000, pwrite4k(ioFilePath))
 	}
 	uringCases := []struct {
 		name     string
 		minDur   time.Duration
 		maxIters int
-		op       func(n int) error
+		setup    benchSetup
 	}{
 		{"uring_nop_b1", 400 * time.Millisecond, 5_000_000, uringNop(1)},
 		{"uring_nop_b32", 400 * time.Millisecond, 20_000_000, uringNop(32)},
@@ -397,7 +427,7 @@ func main() {
 		case uringErr != nil:
 			fmt.Printf("MICROBENCH_ERR %s: %v\n", c.name, uringErr)
 		default:
-			measure(c.name, c.minDur, c.maxIters, c.op)
+			measureSetup(c.name, c.minDur, c.maxIters, c.setup)
 		}
 	}
 }

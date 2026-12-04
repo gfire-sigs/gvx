@@ -261,98 +261,126 @@ const (
 	ioSlots = 32
 )
 
+// mmapBuf maps size bytes of anonymous memory. The kernel reads and writes
+// io_uring buffers after io_uring_enter returns, and other threads submit
+// SQEs that name them, so every buffer that an SQE or a registration names
+// lives outside the Go heap and stacks, where nothing can move it.
+func mmapBuf(size int) ([]byte, error) {
+	mem, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+	if err != nil {
+		return nil, fmt.Errorf("mmap %d bytes: %w", size, err)
+	}
+	return mem, nil
+}
+
+func addrOf(b []byte) uint64 {
+	return uint64(uintptr(unsafe.Pointer(&b[0])))
+}
+
 // ioFile is a file of ioSlots blocks of ioSize bytes, and one buffer for each
-// block. The file lives in the scratch directory of the guest.
+// block.
 type ioFile struct {
 	fd   int
 	bufs []byte
 }
 
 func openIOFile(path string) (*ioFile, error) {
-	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_TRUNC, 0o644)
+	bufs, err := mmapBuf(ioSlots * ioSize)
 	if err != nil {
 		return nil, err
 	}
-	f := &ioFile{fd: fd, bufs: make([]byte, ioSlots*ioSize)}
-	for i := range f.bufs {
-		f.bufs[i] = byte(i)
+	for i := range bufs {
+		bufs[i] = byte(i)
 	}
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_TRUNC, 0o644)
+	if err != nil {
+		syscall.Munmap(bufs)
+		return nil, err
+	}
+	f := &ioFile{fd: fd, bufs: bufs}
 	if _, err := syscall.Pwrite(fd, f.bufs, 0); err != nil {
-		syscall.Close(fd)
+		f.close()
 		return nil, err
 	}
 	return f, nil
 }
 
-func (f *ioFile) buf(i int) []byte {
-	return f.bufs[i*ioSize : (i+1)*ioSize]
+func (f *ioFile) buf(slot int) []byte {
+	return f.bufs[slot*ioSize : (slot+1)*ioSize]
 }
 
 func (f *ioFile) close() {
 	syscall.Close(f.fd)
+	syscall.Munmap(f.bufs)
 }
 
-// pread4k reads 4 KiB blocks at fixed offsets with pread64. It is the baseline
-// of the uring_pread4k cases.
-func pread4k(path string) func(n int) error {
-	return func(n int) error {
+// benchSetup prepares the fixtures of one benchmark outside the measured time.
+// It returns the measured operation and the teardown.
+type benchSetup func() (op func(n int) error, cleanup func(), err error)
+
+// pread4k reads 4 KiB blocks with pread64. Op i reads block i mod ioSlots. It
+// is the baseline of the uring_pread4k cases.
+func pread4k(path string) benchSetup {
+	return syscallFile(path, false)
+}
+
+// pwrite4k writes 4 KiB blocks with pwrite64. Op i writes block i mod ioSlots.
+// It is the baseline of the uring_pwrite4k cases.
+func pwrite4k(path string) benchSetup {
+	return syscallFile(path, true)
+}
+
+func syscallFile(path string, write bool) benchSetup {
+	return func() (func(n int) error, func(), error) {
 		f, err := openIOFile(path)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		defer f.close()
-		for i := range n {
-			slot := i % ioSlots
-			if got, err := syscall.Pread(f.fd, f.buf(slot), int64(slot*ioSize)); err != nil || got != ioSize {
-				return fmt.Errorf("pread64 = (%d, %v), want %d", got, err, ioSize)
+		op := func(n int) error {
+			for i := range n {
+				slot := i % ioSlots
+				var got int
+				var err error
+				if write {
+					got, err = syscall.Pwrite(f.fd, f.buf(slot), int64(slot*ioSize))
+				} else {
+					got, err = syscall.Pread(f.fd, f.buf(slot), int64(slot*ioSize))
+				}
+				if err != nil || got != ioSize {
+					return fmt.Errorf("pread64 or pwrite64 = (%d, %v), want %d", got, err, ioSize)
+				}
 			}
+			return nil
 		}
-		return nil
+		return op, f.close, nil
 	}
 }
 
-// pwrite4k writes 4 KiB blocks at fixed offsets with pwrite64. It is the
-// baseline of the uring_pwrite4k cases.
-func pwrite4k(path string) func(n int) error {
-	return func(n int) error {
-		f, err := openIOFile(path)
-		if err != nil {
-			return err
-		}
-		defer f.close()
-		for i := range n {
-			slot := i % ioSlots
-			if got, err := syscall.Pwrite(f.fd, f.buf(slot), int64(slot*ioSize)); err != nil || got != ioSize {
-				return fmt.Errorf("pwrite64 = (%d, %v), want %d", got, err, ioSize)
-			}
-		}
-		return nil
-	}
-}
-
-// uringNop submits n NOP SQEs in batches of batch and reaps them. One op is
-// one SQE.
-func uringNop(batch int) func(n int) error {
-	return func(n int) error {
+// uringNop submits NOP SQEs in batches of batch and reaps them. One op is one
+// SQE.
+func uringNop(batch int) benchSetup {
+	return func() (func(n int) error, func(), error) {
 		r, err := newRing(64, 0)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		defer r.close()
-		for done := 0; done < n; {
-			k := min(batch, n-done)
-			for i := range k {
-				r.push(ioUringSQE{Opcode: ioRingOpNOP, UserData: uint64(i)})
+		op := func(n int) error {
+			for done := 0; done < n; {
+				k := min(batch, n-done)
+				for i := range k {
+					r.push(ioUringSQE{Opcode: ioRingOpNOP, UserData: uint64(done + i)})
+				}
+				if err := r.submitAndWait(uint32(k), uint32(k)); err != nil {
+					return err
+				}
+				if err := r.reap(uint32(k), 0); err != nil {
+					return err
+				}
+				done += k
 			}
-			if err := r.submitAndWait(uint32(k), uint32(k)); err != nil {
-				return err
-			}
-			if err := r.reap(uint32(k), 0); err != nil {
-				return err
-			}
-			done += k
+			return nil
 		}
-		return nil
+		return op, r.close, nil
 	}
 }
 
@@ -365,71 +393,93 @@ type uringFileOpts struct {
 	fixed bool
 }
 
-// uringFile reads or writes 4 KiB blocks at fixed offsets, qd SQEs for each
-// io_uring_enter call. One op is one SQE.
-func uringFile(path string, o uringFileOpts) func(n int) error {
-	return func(n int) error {
+// uringFile reads or writes 4 KiB blocks, qd SQEs for each io_uring_enter
+// call. One op is one SQE. SQE i uses block, buffer, and registered buffer i
+// mod ioSlots, as pread4k and pwrite4k do.
+func uringFile(path string, o uringFileOpts) benchSetup {
+	return func() (func(n int) error, func(), error) {
 		f, err := openIOFile(path)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		defer f.close()
 		var flags uint32
 		if o.sqpoll {
 			flags = ioRingSetupSQPoll
 		}
 		r, err := newRing(64, flags)
 		if err != nil {
-			return err
+			f.close()
+			return nil, nil, err
 		}
-		defer r.close()
+		cleanup := func() {
+			r.close()
+			f.close()
+		}
 		if o.fixed {
-			fds := []int32{int32(f.fd)}
-			if err := r.register(ioRingRegisterFiles, unsafe.Pointer(&fds[0]), 1); err != nil {
-				return err
-			}
-			iovs := make([]syscall.Iovec, ioSlots)
-			for i := range iovs {
-				iovs[i].Base = &f.buf(i)[0]
-				iovs[i].SetLen(ioSize)
-			}
-			if err := r.register(ioRingRegisterBuffers, unsafe.Pointer(&iovs[0]), ioSlots); err != nil {
-				return err
+			if err := registerIOFile(r, f); err != nil {
+				cleanup()
+				return nil, nil, err
 			}
 		}
 		opcode := uint8(ioRingOpRead)
 		if o.write {
 			opcode = ioRingOpWrite
 		}
-		for done := 0; done < n; {
-			k := min(o.qd, n-done)
-			for i := range k {
-				sqe := ioUringSQE{
-					Opcode:   opcode,
-					FD:       int32(f.fd),
-					Off:      uint64(i * ioSize),
-					Addr:     uint64(uintptr(unsafe.Pointer(&f.buf(i)[0]))),
-					Len:      ioSize,
-					UserData: uint64(i),
+		op := func(n int) error {
+			for done := 0; done < n; {
+				k := min(o.qd, n-done)
+				for i := range k {
+					slot := (done + i) % ioSlots
+					sqe := ioUringSQE{
+						Opcode:   opcode,
+						FD:       int32(f.fd),
+						Off:      uint64(slot * ioSize),
+						Addr:     addrOf(f.buf(slot)),
+						Len:      ioSize,
+						UserData: uint64(done + i),
+					}
+					if o.fixed {
+						sqe.Opcode = ioRingOpReadFixed
+						sqe.FD = 0
+						sqe.Flags = ioSQEFixedFile
+						sqe.BufIndex = uint16(slot)
+					}
+					r.push(sqe)
 				}
-				if o.fixed {
-					sqe.Opcode = ioRingOpReadFixed
-					sqe.FD = 0
-					sqe.Flags = ioSQEFixedFile
-					sqe.BufIndex = uint16(i)
+				if err := r.submitAndWait(uint32(k), uint32(k)); err != nil {
+					return err
 				}
-				r.push(sqe)
+				if err := r.reap(uint32(k), ioSize); err != nil {
+					return err
+				}
+				done += k
 			}
-			if err := r.submitAndWait(uint32(k), uint32(k)); err != nil {
-				return err
-			}
-			if err := r.reap(uint32(k), ioSize); err != nil {
-				return err
-			}
-			done += k
+			return nil
 		}
-		return nil
+		return op, cleanup, nil
 	}
+}
+
+// registerIOFile registers the descriptor of f as fixed file 0 and each block
+// buffer of f as fixed buffer i. The descriptor array and the iovecs also live
+// in mapped memory.
+func registerIOFile(r *ring, f *ioFile) error {
+	ctl, err := mmapBuf(4096)
+	if err != nil {
+		return err
+	}
+	defer syscall.Munmap(ctl)
+	fds := unsafe.Slice((*int32)(unsafe.Pointer(&ctl[0])), 1)
+	fds[0] = int32(f.fd)
+	if err := r.register(ioRingRegisterFiles, unsafe.Pointer(&fds[0]), 1); err != nil {
+		return err
+	}
+	iovs := unsafe.Slice((*syscall.Iovec)(unsafe.Pointer(&ctl[1024])), ioSlots)
+	for i := range iovs {
+		iovs[i].Base = &f.buf(i)[0]
+		iovs[i].SetLen(ioSize)
+	}
+	return r.register(ioRingRegisterBuffers, unsafe.Pointer(&iovs[0]), ioSlots)
 }
 
 // uringPipePingPong is pipePingPong with io_uring. Each thread owns one ring.
@@ -437,27 +487,50 @@ func uringFile(path string, o uringFileOpts) func(n int) error {
 // a READ from p1 with a WRITE to p2. One iteration is one round trip with one
 // io_uring_enter call on each thread, where pipe_pingpong makes four system
 // calls.
-func uringPipePingPong(n int) error {
+func uringPipePingPong() (func(n int) error, func(), error) {
 	var p1, p2 [2]int
+	var rings [2]*ring
+	var bufs []byte
+	cleanup := func() {
+		for _, r := range rings {
+			if r != nil {
+				r.close()
+			}
+		}
+		if bufs != nil {
+			syscall.Munmap(bufs)
+		}
+		for _, fd := range append(p1[:], p2[:]...) {
+			if fd > 0 {
+				syscall.Close(fd)
+			}
+		}
+	}
 	if err := syscall.Pipe(p1[:]); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := syscall.Pipe(p2[:]); err != nil {
-		return err
+		cleanup()
+		return nil, nil, err
 	}
-	defer func() {
-		for _, fd := range append(p1[:], p2[:]...) {
-			syscall.Close(fd)
+	var err error
+	if bufs, err = mmapBuf(4096); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	for i := range rings {
+		if rings[i], err = newRing(8, 0); err != nil {
+			cleanup()
+			return nil, nil, err
 		}
-	}()
-	side := func(first, second ioUringSQE) func() error {
+	}
+	bufA, bufB := bufs[:64], bufs[2048:2048+64]
+	sqe := func(op uint8, fd int, buf []byte) ioUringSQE {
+		return ioUringSQE{Opcode: op, FD: int32(fd), Addr: addrOf(buf), Len: 64, UserData: uint64(op)}
+	}
+	side := func(r *ring, first, second ioUringSQE, n int) func() error {
+		first.Flags |= ioSQEIOLink
 		return func() error {
-			r, err := newRing(8, 0)
-			if err != nil {
-				return err
-			}
-			defer r.close()
-			first.Flags |= ioSQEIOLink
 			for range n {
 				r.push(first)
 				r.push(second)
@@ -471,13 +544,11 @@ func uringPipePingPong(n int) error {
 			return nil
 		}
 	}
-	bufA := make([]byte, 64)
-	bufB := make([]byte, 64)
-	sqe := func(op uint8, fd int, buf []byte) ioUringSQE {
-		return ioUringSQE{Opcode: op, FD: int32(fd), Addr: uint64(uintptr(unsafe.Pointer(&buf[0]))), Len: 64, UserData: uint64(op)}
+	op := func(n int) error {
+		return pingPong(
+			side(rings[0], sqe(ioRingOpWrite, p1[1], bufA), sqe(ioRingOpRead, p2[0], bufA), n),
+			side(rings[1], sqe(ioRingOpRead, p1[0], bufB), sqe(ioRingOpWrite, p2[1], bufB), n),
+		)
 	}
-	return pingPong(
-		side(sqe(ioRingOpWrite, p1[1], bufA), sqe(ioRingOpRead, p2[0], bufA)),
-		side(sqe(ioRingOpRead, p1[0], bufB), sqe(ioRingOpWrite, p2[1], bufB)),
-	)
+	return op, cleanup, nil
 }
