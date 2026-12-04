@@ -459,9 +459,14 @@ func bootIOUringTestTask(t *testing.T, name string, opts ...ioUringBootOption) *
 	if err := k.Start(); err != nil {
 		t.Fatalf("Kernel.Start: %v", err)
 	}
+	// Runs before mf.Destroy (cleanups run last-in first-out). Shutdown joins
+	// every io_uring worker, timer callback, and async goroutine, as a
+	// sandbox does before it destroys its MemoryFile.
 	t.Cleanup(func() {
 		k.Kill(linux.WaitStatusExit(0))
 		k.WaitExited()
+		k.Pause()
+		iouring.Shutdown(k.SupervisorContext(), k)
 	})
 
 	h.k = k
