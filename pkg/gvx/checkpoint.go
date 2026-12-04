@@ -700,11 +700,15 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
+	closing := s.closing || s.closed
 	files := s.ckptFiles
 	readyCh := s.kernelReady
 	doneCh := s.runDone
 	s.mu.Unlock()
 
+	if closing {
+		return ErrSandboxClosing
+	}
 	if files == nil {
 		return fmt.Errorf("%w: Config.CheckpointDir must be set before New or Restore", ErrInvalidConfig)
 	}
@@ -715,6 +719,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	select {
 	case <-readyCh:
 	case <-doneCh:
+		if s.streamAbort.Load() {
+			return ErrSandboxClosing
+		}
 		return errors.New("gvx: sandbox exited before Checkpoint started")
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1026,9 +1033,13 @@ func (s *Sandbox) checkpointStreamRun(
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
+	closing := s.closing || s.closed
 	readyCh := s.kernelReady
 	doneCh := s.runDone
 	s.mu.Unlock()
+	if closing {
+		return ErrSandboxClosing
+	}
 	if readyCh == nil {
 		return errors.New("gvx: sandbox is not initialized for checkpoint")
 	}
@@ -1036,6 +1047,9 @@ func (s *Sandbox) checkpointStreamRun(
 	select {
 	case <-readyCh:
 	case <-doneCh:
+		if s.streamAbort.Load() {
+			return ErrSandboxClosing
+		}
 		return errors.New("gvx: sandbox exited before Checkpoint started")
 	case <-ctx.Done():
 		return ctx.Err()

@@ -994,6 +994,11 @@ func (s *Sandbox) Close() error {
 	s.closing = true
 	s.closeAttempt = attempt
 	stopTimeout := s.extStopTimeout
+	if !s.runStarted {
+		// Run can never start once Close enters with !runStarted. Signal
+		// startup waiters on runDone before draining ServeControl.
+		s.closeRunDone()
+	}
 	if len(s.boundExts) > 0 {
 		s.mu.Unlock()
 		return s.closeWithExtensions(attempt, stopTimeout)

@@ -89,7 +89,6 @@ func NewServer(ln net.Listener, cfg ServerConfig) *Server {
 // Serve accepts connections until ctx is canceled or Close/Shutdown is called.
 func (s *Server) Serve(ctx context.Context) error {
 	serveCtx, cancelServe := context.WithCancel(ctx)
-	defer cancelServe()
 	s.mu.Lock()
 	s.serveCancel = cancelServe
 	alreadyClosed := s.closed
@@ -97,6 +96,14 @@ func (s *Server) Serve(ctx context.Context) error {
 	if alreadyClosed {
 		cancelServe()
 	}
+	defer func() {
+		s.mu.Lock()
+		closed := s.closed
+		s.mu.Unlock()
+		if !closed {
+			cancelServe()
+		}
+	}()
 	serveDone := make(chan struct{})
 	defer close(serveDone)
 	go func() {
@@ -151,8 +158,12 @@ func (s *Server) ensureCloseDoneLocked() chan struct{} {
 	if s.closeDone == nil {
 		done := make(chan struct{})
 		s.closeDone = done
+		cancelServe := s.serveCancel
 		go func() {
 			s.wg.Wait()
+			if cancelServe != nil {
+				cancelServe()
+			}
 			close(done)
 		}()
 	}
