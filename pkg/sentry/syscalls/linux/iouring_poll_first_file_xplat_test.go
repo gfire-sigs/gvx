@@ -38,6 +38,11 @@ const pollFirstSignalBase = 40
 //   - A POLL_FIRST request on a file that cannot poll never gets
 //     REQ_F_POLLED (poll.c:731), so it fails with EAGAIN, or with EBADFD
 //     when it is multishot.
+//   - An unmounted /dev/fuse registers no waiter. Arming then reports the
+//     file ready or aborted (poll.c:625-636), and the issue runs again with
+//     REQ_F_POLLED set, so it reaches the socket test and fails with
+//     ENOTSOCK. A multishot request that arms first fails with ECANCELED
+//     instead (io_uring.c:1829-1831).
 //
 // Each dispatch path runs the cases: io_uring_enter, the SQPOLL thread, and a
 // linked successor of an asynchronous head.
@@ -131,6 +136,10 @@ func runPollFirstFileCases(task *kernel.Task, h *ioUringTaskHarness, dispatch st
 	if err != nil {
 		return err
 	}
+	fuseNonblock, err := mxOpen(task, "/dev/fuse", linux.O_RDWR|linux.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
 	readMultishot := liburingPrepReadMultishot(reg, 0, 0, emptyGroup)
 	multishotAccept := liburingPrepAccept(reg, 0, 0, 0)
 	multishotAccept.ioPrio = linux.IORING_ACCEPT_MULTISHOT
@@ -170,13 +179,17 @@ func runPollFirstFileCases(task *kernel.Task, h *ioUringTaskHarness, dispatch st
 			trigger: func() error { return task.SendSignal(&linux.SignalInfo{Signo: int32(sig), Code: linux.SI_USER}) },
 			want:    enotsock,
 		},
-		// A blocking /dev/fuse has no FMODE_NOWAIT either.
+		// An unmounted /dev/fuse registers no waiter.
 		{name: "multishot RECV async on blocking unmounted /dev/fuse", sqe: withAsync(multishotRecv(fuse)), want: enotsock},
+		{name: "multishot RECV async on nonblocking unmounted /dev/fuse", sqe: withAsync(multishotRecv(fuseNonblock)), want: wantRes(-int32(linuxerr.ECANCELED.Errno()))},
 	}
 	for _, mode := range pollFirstModes {
 		cases = append(cases,
 			pollFirstCase{name: "RECV POLL_FIRST " + mode.name + " on regular file", sqe: mode.wrap(recvFirst(reg)), want: eagain},
 			pollFirstCase{name: "ACCEPT POLL_FIRST " + mode.name + " on regular file", sqe: mode.wrap(acceptFirst(reg)), want: eagain},
+			pollFirstCase{name: "RECV POLL_FIRST " + mode.name + " on unmounted /dev/fuse", sqe: mode.wrap(recvFirst(fuse)), want: enotsock},
+			pollFirstCase{name: "ACCEPT POLL_FIRST " + mode.name + " on unmounted /dev/fuse", sqe: mode.wrap(acceptFirst(fuse)), want: enotsock},
+			pollFirstCase{name: "RECV " + mode.name + " on unmounted /dev/fuse", sqe: mode.wrap(liburingPrepRecv(fuse, mem, 16, 0)), want: enotsock},
 		)
 	}
 	return runPollFirstList(task, ring, cases, dispatch == "linked", mem+0xf00)

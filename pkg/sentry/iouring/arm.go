@@ -92,6 +92,20 @@ func (req *Request) armPoll(ctx context.Context) {
 //
 // Precondition: caller owns req in reqIssuing state and holds no engine locks.
 func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription, mask waiter.EventMask) {
+	req.armPollTargetFirst(ctx, file, mask, false)
+}
+
+// armPollFirst arms readiness before the first issue of an IOSQE_ASYNC
+// multishot request (startArm).
+//
+// Precondition: caller owns req in reqIssuing state and holds no engine locks.
+func (req *Request) armPollFirst(ctx context.Context) {
+	req.armPollTargetFirst(ctx, nil, 0, true)
+}
+
+// armPollTargetFirst implements armPollTarget. first is set when the request
+// arms before its first issue.
+func (req *Request) armPollTargetFirst(ctx context.Context, file *vfs.FileDescription, mask waiter.EventMask, first bool) {
 	if file == nil {
 		file = req.file
 	}
@@ -115,10 +129,14 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 	req.waitEventFD, _ = file.Impl().(*eventfd.EventFileDescription)
 	req.waitMask = mask
 	req.waitEntry.Init(&req.waitCB, waitMaskWithUringWake(mask, req.waitEventFD))
+	// Linux v6.12 io_arm_poll_handler sets REQ_F_POLLED before it registers
+	// (io_uring/poll.c:752), so a later issue skips POLL_FIRST even when
+	// registration fails.
+	polledBefore := req.polled.Swap(1) != 0
 	if err := file.EventRegister(&req.waitEntry); err != nil {
 		req.waitFile = nil
 		req.waitMask = 0
-		req.finishFromIssuing(ctx, Result{Err: err}, true)
+		req.registerFailed(ctx, tc, err, first, polledBefore)
 		return
 	}
 	req.waitRegistered.Store(1)
@@ -157,20 +175,39 @@ func (req *Request) armPollTarget(ctx context.Context, file *vfs.FileDescription
 	}
 }
 
-// armPollFirst arms readiness before the first issue of an IOSQE_ASYNC
-// multishot request (startArm).
+// registerFailed completes or retries req after file.EventRegister fails.
+//
+// Linux v6.12 __io_arm_poll_handler finds no waiter registered and returns
+// ready or aborted (io_uring/poll.c:625-636). An arm before the first issue
+// of a multishot request then fails with ECANCELED (io_uring.c:1829-1831).
+// Otherwise both results retry the issue: io_queue_async queues task work
+// or punts to io-wq (io_uring.c:1931-1939), and io_wq_submit_work retries
+// in place (io_uring.c:1875). The retry here runs once from task work. If
+// it would block again, the request completes with the registration error,
+// where Linux would block in io-wq.
 //
 // Precondition: caller owns req in reqIssuing state and holds no engine locks.
-func (req *Request) armPollFirst(ctx context.Context) {
-	req.armPollTarget(ctx, nil, 0)
+func (req *Request) registerFailed(ctx context.Context, tc *taskCtx, err error, first, polledBefore bool) {
+	switch {
+	case first:
+		req.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
+	case polledBefore:
+		req.finishFromIssuing(ctx, Result{Err: err}, true)
+	case req.cancelled.Load() != 0:
+		req.finishFromIssuing(ctx, req.canceledResult(ctx, false), true)
+	default:
+		if req.tryEnqueueFromIssuing() {
+			tc.enqueue(req, ctx == tc.task)
+		}
+	}
 }
 
-// PollArmed reports whether req has registered its readiness waiter. It
-// mirrors Linux REQ_F_POLLED: an issue after arming skips POLL_FIRST.
+// PollArmed reports whether req has tried to register its readiness waiter.
+// It mirrors Linux REQ_F_POLLED: an issue after arming skips POLL_FIRST.
 //
 // Precondition: caller owns req in reqIssuing state.
 func (req *Request) PollArmed() bool {
-	return req.waitRegistered.Load() != 0
+	return req.polled.Load() != 0
 }
 
 // rearmPoll parks req back into reqArmed after a task-work retry returns

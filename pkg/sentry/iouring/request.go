@@ -130,6 +130,9 @@ type Request struct {
 	prepBytes       uint64
 	sqePad2         uint64
 	workerQueueSeq  uint64
+	// polled is set once the engine tries to register a readiness waiter,
+	// as Linux sets REQ_F_POLLED. It is never cleared.
+	polled atomicbitops.Uint32
 }
 
 func (req *Request) afterLoad(_ goctx.Context) {

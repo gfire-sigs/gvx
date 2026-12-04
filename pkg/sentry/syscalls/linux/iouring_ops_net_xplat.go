@@ -354,7 +354,7 @@ func checkTaskFDTable(ic *iouring.IssueContext, req *iouring.Request) error {
 // io_arm_poll_handler aborts before it sets REQ_F_POLLED (poll.c:731), the
 // io-wq retry returns -EAGAIN again, and io_wq_submit_work fails a
 // multishot request with EBADFD (io_uring.c:1824-1826). Otherwise Linux
-// arms poll and issues again once the file is ready.
+// arms poll and issues again once the file is ready or registration fails.
 //
 // The engine arms a request without IOSQE_ASYNC before its first issue and
 // issues it once the file is ready. That first issue proceeds, as the
