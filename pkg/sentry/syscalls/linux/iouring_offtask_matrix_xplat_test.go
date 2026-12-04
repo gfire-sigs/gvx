@@ -875,8 +875,40 @@ func (e *offTaskEnv) provideBuffers(task *kernel.Task) error {
 	return nil
 }
 
-// submitSetup submits setup SQEs and returns their results in order. Any
-// other CQE is an error, because it belongs to no request in flight.
+// setupResults records the terminal CQE of each setup SQE by index.
+type setupResults struct {
+	res  []int32
+	seen []bool
+	done int
+}
+
+func newSetupResults(n int) *setupResults {
+	return &setupResults{res: make([]int32, n), seen: make([]bool, n)}
+}
+
+// record accepts one CQE. A CQE outside the setup range belongs to no
+// request in flight. A setup SQE posts exactly one CQE, without
+// IORING_CQE_F_MORE.
+func (s *setupResults) record(cqe linux.IOUringCqe) error {
+	i := cqe.UserData - offTaskSetupUD
+	switch {
+	case cqe.UserData < offTaskSetupUD || i >= uint64(len(s.res)):
+		return fmt.Errorf("unexpected CQE during setup: user_data=%#x res=%d flags=%#x", cqe.UserData, cqe.Res, cqe.Flags)
+	case cqe.Flags&linux.IORING_CQE_F_MORE != 0:
+		return fmt.Errorf("setup SQE %d posted a CQE with IORING_CQE_F_MORE: res=%d", i, cqe.Res)
+	case s.seen[i]:
+		return fmt.Errorf("setup SQE %d completed twice: res %d, then %d", i, s.res[i], cqe.Res)
+	}
+	s.seen[i] = true
+	s.res[i] = cqe.Res
+	s.done++
+	return nil
+}
+
+// complete reports whether every setup SQE has completed.
+func (s *setupResults) complete() bool { return s.done == len(s.res) }
+
+// submitSetup submits setup SQEs and returns their results in order.
 func (e *offTaskEnv) submitSetup(task *kernel.Task, sqes []rawIOUringSQE) ([]int32, error) {
 	for i := range sqes {
 		sqes[i].userData = offTaskSetupUD + uint64(i)
@@ -884,27 +916,23 @@ func (e *offTaskEnv) submitSetup(task *kernel.Task, sqes []rawIOUringSQE) ([]int
 	if err := e.push(task, sqes); err != nil {
 		return nil, err
 	}
-	res := make([]int32, len(sqes))
-	done := 0
+	results := newSetupResults(len(sqes))
 	deadline := time.Now().Add(offTaskCancelBound)
-	for done < len(sqes) && time.Now().Before(deadline) {
+	for !results.complete() && time.Now().Before(deadline) {
 		cqes, err := e.reap(task, offTaskQuiet)
 		if err != nil {
 			return nil, err
 		}
 		for _, cqe := range cqes {
-			i := cqe.UserData - offTaskSetupUD
-			if cqe.UserData < offTaskSetupUD || i >= uint64(len(sqes)) {
-				return nil, fmt.Errorf("unexpected CQE during setup: user_data=%#x res=%d flags=%#x", cqe.UserData, cqe.Res, cqe.Flags)
+			if err := results.record(cqe); err != nil {
+				return nil, err
 			}
-			res[i] = cqe.Res
-			done++
 		}
 	}
-	if done < len(sqes) {
-		return nil, fmt.Errorf("%d of %d setup SQEs did not complete", len(sqes)-done, len(sqes))
+	if !results.complete() {
+		return nil, fmt.Errorf("%d of %d setup SQEs did not complete", len(sqes)-results.done, len(sqes))
 	}
-	return res, nil
+	return results.res, nil
 }
 
 // push writes SQEs to the SQ ring and submits them.
