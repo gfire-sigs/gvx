@@ -374,33 +374,31 @@ func (r *benchRing) push(sqe rawIOUringSQE) {
 	r.sqTail++
 }
 
-// submitAndWait publishes the pushed SQEs and waits until want CQEs are
-// visible, as io_uring_submit_and_wait does in liburing. An interrupted wait
-// returns the submitted count with fewer CQEs (an SQPOLL ring reports
-// to_submit), so the loop waits again for the rest.
-func (r *benchRing) submitAndWait(toSubmit, want uint32) error {
+// submitAndWait publishes the pushed SQEs and returns when want CQEs are
+// visible. io_uring_enter can return before that: a short submission returns
+// at once, and an interrupted wait returns the submitted count (an SQPOLL ring
+// reports to_submit). So the loop reads the SQ head and the CQ tail after
+// every return, submits what is still pending, wakes an idle SQPOLL poller
+// while SQEs are pending, and waits with IORING_ENTER_GETEVENTS.
+func (r *benchRing) submitAndWait(want uint32) error {
 	r.rings.store32(r.params.SqOff.Tail, r.sqTail)
-	flags := uint32(linux.IORING_ENTER_GETEVENTS)
-	if r.sqpoll && r.rings.load32(r.params.SqOff.Flags)&linux.IORING_SQ_NEED_WAKEUP != 0 {
-		flags |= linux.IORING_ENTER_SQ_WAKEUP
-	}
 	for {
-		n, _, err := ioUringEnterXplat(r.task, ioUringEnterNo, arch.SyscallArguments{
+		if r.rings.load32(r.params.CqOff.Tail)-r.cqHead >= want {
+			return nil
+		}
+		pending := r.sqTail - r.rings.load32(r.params.SqOff.Head)
+		flags := uint32(linux.IORING_ENTER_GETEVENTS)
+		if r.sqpoll && pending > 0 && r.rings.load32(r.params.SqOff.Flags)&linux.IORING_SQ_NEED_WAKEUP != 0 {
+			flags |= linux.IORING_ENTER_SQ_WAKEUP
+		}
+		_, _, err := ioUringEnterXplat(r.task, ioUringEnterNo, arch.SyscallArguments{
 			{Value: uintptr(r.fd)},
-			{Value: uintptr(toSubmit)},
+			{Value: uintptr(pending)},
 			{Value: uintptr(want)},
 			{Value: uintptr(flags)},
 		})
 		if err != nil && !linuxerr.Equals(linuxerr.EINTR, err) && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
-			return fmt.Errorf("io_uring_enter(%d, %d, %#x): %w", toSubmit, want, flags, err)
-		}
-		if err == nil && !r.sqpoll && toSubmit != 0 && uint32(n) != toSubmit {
-			return fmt.Errorf("io_uring_enter submitted %d SQEs, want %d", n, toSubmit)
-		}
-		toSubmit = 0
-		flags = linux.IORING_ENTER_GETEVENTS
-		if r.rings.load32(r.params.CqOff.Tail)-r.cqHead >= want {
-			return nil
+			return fmt.Errorf("io_uring_enter(%d, %d, %#x): %w", pending, want, flags, err)
 		}
 	}
 }
@@ -616,7 +614,7 @@ func BenchmarkIOUringNop(b *testing.B) {
 						for i := range n {
 							r.push(rawIOUringSQE{opcode: linux.IORING_OP_NOP, userData: uint64(first + i)})
 						}
-						if err := r.submitAndWait(uint32(n), uint32(n)); err != nil {
+						if err := r.submitAndWait(uint32(n)); err != nil {
 							return err
 						}
 						return r.reap(uint32(n), 0)
@@ -684,7 +682,7 @@ func BenchmarkIOUringFile4K(b *testing.B) {
 					for i := range n {
 						r.push(fileSQE(c.write, f, first+i, c.res, c.issue))
 					}
-					if err := r.submitAndWait(uint32(n), uint32(n)); err != nil {
+					if err := r.submitAndWait(uint32(n)); err != nil {
 						return err
 					}
 					return r.reap(uint32(n), benchIOSize)
@@ -822,7 +820,7 @@ func BenchmarkIOUringRoundTrip(b *testing.B) {
 							r.push(wr)
 							r.push(rd)
 						}
-						if err = r.submitAndWait(2, 2); err != nil {
+						if err = r.submitAndWait(2); err != nil {
 							break
 						}
 						if err = r.reap(2, int32(p.size)); err != nil {

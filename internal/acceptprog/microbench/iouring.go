@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -192,28 +193,123 @@ func (r *ring) push(sqe ioUringSQE) {
 	r.sqTail++
 }
 
-// submitAndWait publishes the pushed SQEs and waits until want CQEs are
-// visible, as io_uring_submit_and_wait does in liburing. An interrupted wait
-// returns the submitted count with fewer CQEs (Linux does the same; an
-// SQPOLL ring reports to_submit), so the loop waits again for the rest.
-func (r *ring) submitAndWait(toSubmit, want uint32) error {
+// submitAndWait publishes the pushed SQEs and returns when want CQEs are
+// visible. io_uring_enter can return before that: a short submission returns
+// at once, and an interrupted wait returns the submitted count (Linux does the
+// same; an SQPOLL ring reports to_submit). So the loop reads the SQ head and
+// the CQ tail after every return. It submits what the SQ head says is still
+// pending, wakes an idle SQPOLL poller while SQEs are pending, and waits with
+// IORING_ENTER_GETEVENTS until the whole batch is visible.
+func (r *ring) submitAndWait(want uint32) error {
+	sqpoll := r.p.Flags&ioRingSetupSQPoll != 0
 	atomic.StoreUint32(word(r.sq, r.p.SQOff.Tail), r.sqTail)
-	flags := uintptr(ioRingEnterGetEvents)
-	if r.p.Flags&ioRingSetupSQPoll != 0 && atomic.LoadUint32(word(r.sq, r.p.SQOff.Flags))&ioRingSQNeedWakeup != 0 {
-		flags |= ioRingEnterSQWakeup
-	}
 	for {
-		_, _, errno := syscall.Syscall6(sysIOUringEnter, uintptr(r.fd), uintptr(toSubmit), uintptr(want), flags, 0, 0)
-		if errno != 0 && errno != syscall.EINTR {
-			return fmt.Errorf("io_uring_enter(%d, %d): %v", toSubmit, want, errno)
-		}
-		// The SQEs are consumed; only the wait can be left.
-		toSubmit = 0
-		flags = ioRingEnterGetEvents
 		if r.cqReady() >= want {
 			return nil
 		}
+		pending := r.sqTail - atomic.LoadUint32(word(r.sq, r.p.SQOff.Head))
+		flags := uintptr(ioRingEnterGetEvents)
+		if sqpoll && pending > 0 && atomic.LoadUint32(word(r.sq, r.p.SQOff.Flags))&ioRingSQNeedWakeup != 0 {
+			flags |= ioRingEnterSQWakeup
+		}
+		ret, _, errno := syscall.Syscall6(sysIOUringEnter, uintptr(r.fd), uintptr(pending), uintptr(want), flags, 0, 0)
+		enterStats.record(r, pending, want, flags, int(ret), errno)
+		if errno != 0 && errno != syscall.EINTR {
+			return fmt.Errorf("io_uring_enter(%d, %d, %#x): %v", pending, want, flags, errno)
+		}
 	}
+}
+
+// enterDiag counts io_uring_enter returns that leave fewer than min_complete
+// CQEs visible. Most are Linux behavior: an interrupted wait after a
+// submission returns the submitted count, and an interrupted wait with some
+// CQEs visible returns 0. A return of 0 without error, with no SQE passed and
+// no CQE visible, is not Linux behavior: Linux io_cqring_wait returns EINTR or
+// restarts in that case. measureSetup prints the counts as MICROBENCH_DIAG.
+type enterDiag struct {
+	mu sync.Mutex
+	// eintr counts EINTR returns.
+	eintr int
+	// shortSubmit counts returns that submitted fewer SQEs than passed.
+	shortSubmit int
+	// earlyAfterSubmit counts returns of the submitted count with fewer than
+	// want CQEs visible.
+	earlyAfterSubmit int
+	// earlyPartial counts returns of 0 with some, but fewer than want, CQEs.
+	earlyPartial int
+	// emptySuccess counts returns of 0 with no SQE passed and no CQE visible.
+	emptySuccess int
+	// firstEmpty records the ring state at the first emptySuccess.
+	firstEmpty string
+	// firstEarly records the ring state at the first earlyAfterSubmit.
+	firstEarly string
+}
+
+var enterStats enterDiag
+
+func (d *enterDiag) record(r *ring, toSubmit, want uint32, flags uintptr, ret int, errno syscall.Errno) {
+	if errno == syscall.EINTR {
+		d.mu.Lock()
+		d.eintr++
+		d.mu.Unlock()
+		return
+	}
+	if errno != 0 {
+		return
+	}
+	ready := r.cqReady()
+	if ready >= want {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case r.p.Flags&ioRingSetupSQPoll == 0 && uint32(ret) < toSubmit:
+		d.shortSubmit++
+	case ret > 0:
+		d.earlyAfterSubmit++
+		if d.firstEarly == "" {
+			d.firstEarly = r.state(ret, toSubmit, want, flags)
+		}
+	case ready > 0:
+		d.earlyPartial++
+	case toSubmit == 0:
+		d.emptySuccess++
+		if d.firstEmpty == "" {
+			d.firstEmpty = r.state(ret, toSubmit, want, flags)
+		}
+	default:
+		// ret == 0 with SQEs passed and none submitted, without an error.
+		d.shortSubmit++
+	}
+}
+
+// state describes one io_uring_enter return and the ring words after it.
+func (r *ring) state(ret int, toSubmit, want uint32, flags uintptr) string {
+	return fmt.Sprintf("ret=%d to_submit=%d min_complete=%d flags=%#x cq_head=%d cq_tail=%d sq_head=%d sq_tail=%d sq_flags=%#x cq_overflow=%d",
+		ret, toSubmit, want, flags,
+		atomic.LoadUint32(word(r.cq, r.p.CQOff.Head)), atomic.LoadUint32(word(r.cq, r.p.CQOff.Tail)),
+		atomic.LoadUint32(word(r.sq, r.p.SQOff.Head)), r.sqTail,
+		atomic.LoadUint32(word(r.sq, r.p.SQOff.Flags)), atomic.LoadUint32(word(r.cq, r.p.CQOff.Overflow)))
+}
+
+// reset clears the counts before a benchmark.
+func (d *enterDiag) reset() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.eintr, d.shortSubmit, d.earlyAfterSubmit, d.earlyPartial, d.emptySuccess = 0, 0, 0, 0, 0
+	d.firstEmpty, d.firstEarly = "", ""
+}
+
+// report prints a MICROBENCH_DIAG line when any count is not zero.
+func (d *enterDiag) report(name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.eintr+d.shortSubmit+d.earlyAfterSubmit+d.earlyPartial+d.emptySuccess == 0 {
+		return
+	}
+	fmt.Printf("MICROBENCH_DIAG {\"name\":%q,\"eintr\":%d,\"short_submit\":%d,\"early_after_submit\":%d,\"early_partial\":%d,\"empty_success\":%d,\"first_early\":%q,\"first_empty\":%q}\n",
+		name, d.eintr, d.shortSubmit, d.earlyAfterSubmit, d.earlyPartial, d.emptySuccess, d.firstEarly, d.firstEmpty)
 }
 
 // cqReady returns the number of CQEs that the ring holds for the reader.
@@ -377,7 +473,7 @@ func uringNop(batch int) benchSetup {
 				for i := range k {
 					r.push(ioUringSQE{Opcode: ioRingOpNOP, UserData: uint64(done + i)})
 				}
-				if err := r.submitAndWait(uint32(k), uint32(k)); err != nil {
+				if err := r.submitAndWait(uint32(k)); err != nil {
 					return err
 				}
 				if err := r.reap(uint32(k), 0); err != nil {
@@ -453,7 +549,7 @@ func uringFile(path string, o uringFileOpts) benchSetup {
 					}
 					r.push(sqe)
 				}
-				if err := r.submitAndWait(uint32(k), uint32(k)); err != nil {
+				if err := r.submitAndWait(uint32(k)); err != nil {
 					return err
 				}
 				if err := r.reap(uint32(k), ioSize); err != nil {
@@ -541,7 +637,7 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 			for range n {
 				r.push(first)
 				r.push(second)
-				if err := r.submitAndWait(2, 2); err != nil {
+				if err := r.submitAndWait(2); err != nil {
 					return err
 				}
 				if err := r.reap(2, 64); err != nil {

@@ -107,7 +107,9 @@ func measureSetup(name string, minDur time.Duration, maxIters int, setup benchSe
 		return
 	}
 	defer cleanup()
+	enterStats.reset()
 	measure(name, minDur, maxIters, op)
+	enterStats.report(name)
 }
 
 func getpid(n int) error {

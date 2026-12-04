@@ -898,6 +898,8 @@ Op `i` of every file case uses block, buffer, and fixed buffer `i mod 32` of a 1
 
 `internal/acceptprog/microbench` drives the ring with raw system calls and its own uapi transcription. `TestE2EMicroBench` runs every backend twice: `iouring=off` (backend `hvf`) and `iouring=on` (backend `hvf+uring`). A `uring_` case prints `MICROBENCH_SKIP` when `io_uring_setup` returns `ENOSYS`; the harness records `MBSKIP` with `iouring=off` and fails with `iouring=on`.
 
+`io_uring_enter` can return before a batch completes: a short submission returns at once, and an interrupted wait returns the submitted count, as on Linux. The guest then reads the SQ head and CQ tail, submits the pending SQEs, and waits again. It prints the counts of such early returns as `MICROBENCH_DIAG`, which the harness logs as `MBDIAG`. A nonzero `empty_success` count marks an engine defect: a return of 0 with no SQE passed and no CQE visible, where Linux returns `EINTR` or restarts.
+
 | Case | Work for each op | Baseline |
 | :--- | :--- | :--- |
 | `uring_nop_b1` | One NOP, one `io_uring_enter`. | `getpid` |

@@ -59,7 +59,8 @@ import (
 // MBSKIP, and MBDONE line also carries iouring=off or iouring=on, so a script
 // can pair the rows. GVX_E2E_BENCH_IOURING=off, on, or both (the default)
 // selects the configurations. The uring_ cases skip with io_uring off and must
-// produce a result with io_uring on. scripts/bench/iouring-compare.sh prints
+// produce a result with io_uring on. MBDIAG lines carry the guest counts of
+// io_uring_enter calls that returned before their batch completed. scripts/bench/iouring-compare.sh prints
 // the ratios.
 
 // benchTimeout is the time that one benchmark of the guest can take.
@@ -376,6 +377,9 @@ var ioURingBaselines = map[string]string{
 }
 
 type benchSample struct {
+	// diag holds the MICROBENCH_DIAG lines of the guest: counts of
+	// io_uring_enter returns that left the batch incomplete.
+	diag    []string
 	iters   int
 	totalNs int64
 	nsPerOp float64
@@ -485,6 +489,9 @@ func benchGuest(t *testing.T, c benchConfig, bin string, repeat int) {
 				t.Errorf("MBFAIL backend=%s iouring=%s name=%s rep=%d invalid sample %+v", backend, iouring, name, rep, sample)
 				continue
 			}
+			for _, d := range sample.diag {
+				t.Logf("MBDIAG backend=%s iouring=%s name=%s rep=%d %s", backend, iouring, name, rep, d)
+			}
 			samples = append(samples, sample.nsPerOp)
 			cpuSamples = append(cpuSamples, sample.cpuPct)
 			t.Logf("MBRESULT backend=%s iouring=%s name=%s rep=%d ns_per_op=%.0f host_user_ms=%.2f host_sys_ms=%.2f cpu_pct=%.2f%s",
@@ -571,12 +578,22 @@ func runBenchOnce(c benchConfig, bin, name string) (sample benchSample, detail s
 		cpuPct = 100 * float64(userDur+sysDur) / float64(wallDur)
 	}
 	code, runErr, closeErr := rr.code, rr.runErr, rr.closeErr
+	var diag []string
+	for _, line := range strings.Split(tap.output, "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "MICROBENCH_DIAG "); ok {
+			diag = append(diag, rest)
+		}
+	}
 	fail := func(format string, args ...any) (benchSample, string, error) {
 		head := errBuf.String()
 		if len(head) > 600 {
 			head = head[:600]
 		}
-		return benchSample{}, "\nstderr: " + strings.ReplaceAll(head, "\n", " | "), fmt.Errorf(format, args...)
+		detail := "\nstderr: " + strings.ReplaceAll(head, "\n", " | ")
+		for _, d := range diag {
+			detail += "\ndiag: " + d
+		}
+		return benchSample{}, detail, fmt.Errorf(format, args...)
 	}
 	if runErr != nil {
 		return fail("run: %v", runErr)
@@ -608,6 +625,7 @@ func runBenchOnce(c benchConfig, bin, name string) (sample benchSample, detail s
 				return fail("result of %q without a MICROBENCH_WINDOW_START line", name)
 			}
 			return benchSample{
+				diag:    diag,
 				iters:   r.Iters,
 				totalNs: r.TotalNs,
 				nsPerOp: r.NsPerOp,
