@@ -382,15 +382,16 @@ func TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST(t *testing.T) {
 	}
 }
 
-// TestIOUringQ2FPosReadExcludedAndFixedOffsetBufSelectRecycled verifies Q-2
+// TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled verifies Q-2
 // and C-5 for READ on rpcfs:
-//  1. offset -1 (f_pos) READ is NOT checkpoint-restartable -> PreQuiesceForSave
-//     returns ErrBusy and f_pos advances exactly once.
+//  1. offset -1 (f_pos) READ is soft-interrupted (Section 9.2): the read-only
+//     RPC unwinds with zero progress, PreQuiesceForSave succeeds, the request
+//     runs again after resume, and f_pos advances exactly once.
 //  2. fixed-offset regular-file READ with IOSQE_BUFFER_SELECT IS restartable,
 //     recycles its selected buffer before requeuing (so both this checkpoint
 //     and a second checkpoint pass without ErrBusy), and delivers the full data
 //     with IORING_CQE_F_BUFFER after ResumeAfterSave.
-func TestIOUringQ2FPosReadExcludedAndFixedOffsetBufSelectRecycled(t *testing.T) {
+func TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled(t *testing.T) {
 	hostDir := t.TempDir()
 	const fileContent = "0123456789abcdef"
 	if err := os.WriteFile(filepath.Join(hostDir, "data.txt"), []byte(fileContent), 0o644); err != nil {
@@ -487,10 +488,18 @@ func TestIOUringQ2FPosReadExcludedAndFixedOffsetBufSelectRecycled(t *testing.T) 
 		t.Fatal("timed out waiting for f_pos READ to enter rpcfs")
 	}
 
-	// Offset -1 READ must NOT be interrupted by PreQuiesceForSave.
-	if err := iouring.PreQuiesceForSave(context.Background(), h.k, 80*time.Millisecond); !errors.Is(err, iouring.ErrBusy) {
+	// Offset -1 READ has no side effect at zero progress, so PreQuiesceForSave
+	// requeues it instead of failing with ErrBusy.
+	if err := iouring.PreQuiesceForSave(context.Background(), h.k, 2*time.Second); err != nil {
 		close(g0)
-		t.Fatalf("PreQuiesceForSave with stalled f_pos READ = %v, want ErrBusy", err)
+		t.Fatalf("PreQuiesceForSave with stalled f_pos READ = %v, want nil", err)
+	}
+	iouring.ResumeAfterSave(h.k)
+	select {
+	case <-readEntered:
+	case <-time.After(5 * time.Second):
+		close(g0)
+		t.Fatal("timed out waiting for the requeued f_pos READ to enter rpcfs")
 	}
 	close(g0)
 
@@ -509,10 +518,18 @@ func TestIOUringQ2FPosReadExcludedAndFixedOffsetBufSelectRecycled(t *testing.T) 
 		if string(got) != "0123" {
 			return fmt.Errorf("f_pos READ data = %q, want %q", string(got), "0123")
 		}
+		file := task.GetFile(fileFD)
+		if file == nil {
+			return fmt.Errorf("fd %d missing", fileFD)
+		}
+		defer file.DecRef(task)
+		if pos, err := file.Seek(task, 0, linux.SEEK_CUR); err != nil || pos != 4 {
+			return fmt.Errorf("f_pos after READ = (%d, %v), want 4 (advanced exactly once)", pos, err)
+		}
 		return nil
 	})
-	if got := readCalls.Load(); got != 1 {
-		t.Fatalf("f_pos READ invoked rpcfs.Read %d times, want 1", got)
+	if got := readCalls.Load(); got != 2 {
+		t.Fatalf("f_pos READ invoked rpcfs.Read %d times, want 2 (abandoned attempt plus requeued attempt)", got)
 	}
 
 	// Part 2: fixed-offset regular-file READ with IOSQE_BUFFER_SELECT (C-5).

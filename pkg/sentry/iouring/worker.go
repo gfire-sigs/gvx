@@ -154,27 +154,27 @@ func (wp *workerPool) runLoop(req *Request) {
 	}
 }
 
-// interruptRestartable interrupts every currently running worker executing a
-// checkpoint-restartable opcode (C-1) so its goroutine unwinds cleanly and
-// requeues the request without stalling checkpoint.
+// interruptForQuiesce soft-interrupts every running worker whose body checkpoint
+// quiesce may interrupt (Section 9.2), so a blocked body unwinds and either
+// requeues with zero progress or completes before the save instead of stalling
+// checkpoint (C-1).
 //
 // +checklocksexclude:wp.mu
-func (wp *workerPool) interruptRestartable() {
+func (wp *workerPool) interruptForQuiesce() {
 	if wp == nil {
 		return
 	}
 	wp.mu.Lock()
 	var targets []*Request
 	for req := range wp.runningReqs {
-		if req != nil && req.isCheckpointRestartable() {
+		if req != nil && req.quiesceInterruptible() {
 			targets = append(targets, req)
 		}
 	}
 	wp.mu.Unlock()
 	for _, req := range targets {
 		if wctx := req.workerCtx.Load(); wctx != nil {
-			wctx.quiesceRequeue.Store(1)
-			wctx.Interrupt()
+			wctx.interruptForQuiesce()
 		}
 	}
 }

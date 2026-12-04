@@ -395,8 +395,19 @@ func (req *Request) IsRegular() bool {
 	return req != nil && req.isRegular
 }
 
-// isCheckpointRestartable reports whether req may be interrupted by checkpoint
-// quiesce and requeued for re-execution without duplicating side effects (Q-2).
+// quiesceInterruptible reports whether checkpoint quiesce may soft-interrupt
+// the running body of req (Section 9.2). Every ClassWorker opcode maps to a
+// restartable Linux syscall. Inline opcodes that run on a worker through
+// IOSQE_ASYNC are excluded: CLOSE, for example, removes the descriptor before
+// it can report EINTR, so its interruption error does not prove zero side
+// effects.
+func (req *Request) quiesceInterruptible() bool {
+	return req != nil && (req.desc.Class == ClassWorker || req.isCheckpointRestartable())
+}
+
+// isCheckpointRestartable reports whether req is idempotent, so checkpoint
+// quiesce may requeue it after an interruption even when its body recorded a
+// side effect (Q-2).
 func (req *Request) isCheckpointRestartable() bool {
 	if req == nil || req.desc.Caps&OpCapCheckpointRestartable == 0 {
 		return false
@@ -1173,12 +1184,13 @@ func (req *Request) runOnWorker() {
 		return true
 	}
 	// Close the store-load window between workerPool.openGate launching this
-	// goroutine and workerPool.closeGate + interruptRestartable reading
+	// goroutine and workerPool.closeGate + interruptForQuiesce reading
 	// req.workerCtx before workerCtx.Store(wctx) ran above. Because closeGate
-	// releases wp.mu before interruptRestartable loads workerCtx, and
+	// releases wp.mu before interruptForQuiesce loads workerCtx, and
 	// isGateClosed acquires wp.mu after workerCtx.Store(wctx), at least one
-	// side observes the other.
-	if r != nil && r.registry != nil && req.isCheckpointRestartable() &&
+	// side observes the other. The body has not started, so requeue is safe
+	// for every opcode class.
+	if r != nil && r.registry != nil &&
 		(r.registry.workers.isGateClosed() || wctx.quiesceRequeue.Load() != 0) &&
 		req.cancelled.Load() == 0 {
 		if tryRequeue() {
@@ -1196,17 +1208,26 @@ func (req *Request) runOnWorker() {
 		req.state.Store(reqDone)
 		return
 	}
-	// Checkpoint quiesce requeues idempotent restart-safe blocking workers that
-	// unwound with ErrInterrupted or a VFS-translated EINTR/ERESTART* and zero
-	// partial progress instead of failing the checkpoint with ErrBusy (C-1, Q-2).
+	// Checkpoint quiesce soft-interrupted this body (Section 9.2). A body that
+	// unwound with ErrInterrupted or a VFS-translated EINTR/ERESTART* reported
+	// zero progress; a partial transfer returns Res with a nil Err and
+	// completes below. By the Linux restart contract, zero progress without a
+	// recorded side effect means nothing happened, so requeue the request
+	// instead of failing the checkpoint with ErrBusy (C-1, Q-2). After
+	// MarkSideEffect, a remote peer already applied a call, so complete a
+	// non-idempotent request with EINTR before the save instead.
 	isQuiesceInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||
 		linuxerr.Equals(linuxerr.EINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTSYS, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOHAND, res.Err)
-	if req.isCheckpointRestartable() && wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
-		if tryRequeue() {
-			return
+	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
+		if req.isCheckpointRestartable() || !wctx.hasSideEffect() {
+			if tryRequeue() {
+				return
+			}
+		} else {
+			res = Result{Err: linuxerr.EINTR}
 		}
 	}
 	if req.cancelled.Load() != 0 && linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) {

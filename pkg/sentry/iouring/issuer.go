@@ -267,16 +267,30 @@ func (id *capturedIdentity) release(ctx context.Context) {
 
 // workerContext implements context.Context and context.Blocker for worker
 // goroutines. It serves captured identity values without reading the owner
-// Task, and unblocks with linuxerr.ErrInterrupted upon cancellation.
+// Task, and unblocks with linuxerr.ErrInterrupted upon cancellation or a soft
+// checkpoint quiesce interruption (Section 9.2).
+//
+// Invariant S-1: a soft interruption closes cancelCh only, so blocking waits
+// unwind, but abandonCh stays open until request cancellation. A body that
+// called MarkSideEffect waits for its remote reply on abandonCh rather than
+// cancelCh, so a soft interruption never discards the result of a call that a
+// peer outside the sandbox may apply.
 type workerContext struct {
 	context.Context
-	id             *capturedIdentity
-	reg            *Registry
+	id  *capturedIdentity
+	reg *Registry
+	// quiesceRequeue is set by checkpoint quiesce before the soft interruption.
 	quiesceRequeue atomicbitops.Uint32
-	cancelMu       sync.Mutex
-	cancelled      bool
-	cancelCh       chan struct{}
-	cancelOnce     sync.Once
+	// sideEffect is set by MarkSideEffect.
+	sideEffect atomicbitops.Uint32
+	cancelMu   sync.Mutex
+	cancelled  bool
+	// cancelCh closes on the first soft or hard interruption.
+	cancelCh   chan struct{}
+	cancelOnce sync.Once
+	// abandonCh closes only on hard interruption (request cancellation).
+	abandonCh   chan struct{}
+	abandonOnce sync.Once
 }
 
 func newWorkerContext(id *capturedIdentity) *workerContext {
@@ -287,10 +301,11 @@ func newWorkerContext(id *capturedIdentity) *workerContext {
 		reg = registryFor(id.k)
 	}
 	return &workerContext{
-		Context:  base,
-		id:       id,
-		reg:      reg,
-		cancelCh: make(chan struct{}),
+		Context:   base,
+		id:        id,
+		reg:       reg,
+		cancelCh:  make(chan struct{}),
+		abandonCh: make(chan struct{}),
 	}
 }
 
@@ -427,14 +442,50 @@ func (w *workerContext) Value(key any) any {
 	}
 }
 
-// Interrupt cancels any current or future Block call on w.
+// Interrupt cancels any current or future Block call on w and abandons the
+// result of the running body (hard interruption for request cancellation).
 func (w *workerContext) Interrupt() {
+	w.interruptSoft()
+	w.abandonOnce.Do(func() {
+		close(w.abandonCh)
+	})
+}
+
+// interruptForQuiesce marks w for checkpoint requeue and interrupts current
+// and future Block calls on w without abandoning the result of the running
+// body (soft interruption, Section 9.2).
+func (w *workerContext) interruptForQuiesce() {
+	w.quiesceRequeue.Store(1)
+	w.interruptSoft()
+}
+
+func (w *workerContext) interruptSoft() {
 	w.cancelMu.Lock()
 	w.cancelled = true
 	w.cancelMu.Unlock()
 	w.cancelOnce.Do(func() {
 		close(w.cancelCh)
 	})
+}
+
+// Abandoned returns a channel that closes when the request is cancelled and
+// the engine discards the result of the running body. A checkpoint quiesce
+// interruption leaves it open. It implements rpcfs.SideEffectTracker.
+func (w *workerContext) Abandoned() <-chan struct{} {
+	return w.abandonCh
+}
+
+// MarkSideEffect records that the running body started an operation whose
+// effect a peer outside the sandbox can apply, so a later interruption error
+// does not prove zero side effects and the engine must not requeue the body.
+// It implements rpcfs.SideEffectTracker.
+func (w *workerContext) MarkSideEffect() {
+	w.sideEffect.Store(1)
+}
+
+// hasSideEffect reports whether the running body called MarkSideEffect.
+func (w *workerContext) hasSideEffect() bool {
+	return w.sideEffect.Load() != 0
 }
 
 // Interrupted reports whether w has been cancelled.

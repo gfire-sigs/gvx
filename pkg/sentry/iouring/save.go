@@ -43,10 +43,10 @@ type timerPauseTarget struct {
 // PreQuiesceForSave runs phase 1 of the two-phase checkpoint wait before
 // Kernel.Pause so the guest does not stall for the full quiesce timeout when a
 // worker is blocked in a non-interruptible host call (C-2). It closes the
-// sandbox worker dispatch gate, interrupts restart-safe blocking workers so
-// they unwind and requeue (C-1), and waits up to timeout for running workers
-// to reach zero. On timeout or context cancellation it reopens the gate and
-// returns ErrBusy or ctx.Err().
+// sandbox worker dispatch gate, soft-interrupts running ClassWorker bodies so
+// they unwind and requeue or complete (C-1, Section 9.2), and waits up to
+// timeout for running workers to reach zero. On timeout or context
+// cancellation it reopens the gate and returns ErrBusy or ctx.Err().
 func PreQuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) error {
 	if k == nil {
 		return nil
@@ -213,11 +213,11 @@ func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) e
 		if running == 0 {
 			return nil
 		}
-		reg.workers.interruptRestartable()
+		reg.workers.interruptForQuiesce()
 
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			// Re-check once after interruptRestartable in case workers exited.
+			// Re-check once after interruptForQuiesce in case workers exited.
 			if reg.workers.runningCount() == 0 {
 				return nil
 			}
