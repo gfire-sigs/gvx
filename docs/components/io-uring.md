@@ -880,6 +880,8 @@ Each guest case first calibrates its operation count. It then prints `MICROBENCH
 
 Host CPU history recorded before the measured-pass change covered the sandbox from guest start, including calibration. Do not compare `cpu_pct` or `host_*_ms` across that change. `ns_per_op` keeps its meaning: one pass of about the case duration after warm-up.
 
+`pipe_pingpong` changed its `ns_per_op` meaning in the same series. It now creates its pipes before calibration and closes them after the result, as `uring_pipe_pingpong` does. Each side also verifies all 64 bytes of every message. Earlier `pipe_pingpong` history includes two pipe creations and four closes in each pass and no content check. Do not compare `pipe_pingpong` across that change.
+
 The SQPOLL poller has three phases (Section 7). After its last SQE, it yields with `runtime.Gosched` until 50 µs pass or 64 yields end (`sqPollActiveSpinMax`, `sqPollActiveMaxYields`). It then rechecks `sq.tail` on a Go timer with a nominal 1 ms interval (`sqPollInterval`) until `sq_thread_idle` elapses. A batch that arrives in the timer phase waits for the next tick. That wait is up to 1 ms plus host scheduling delay, which grows on a loaded host. `IORING_ENTER_SQ_WAKEUP` wakes the poller at once, but liburing and these benchmarks pass it only while `IORING_SQ_NEED_WAKEUP` is set.
 
 #### Engine Benchmarks
@@ -909,7 +911,7 @@ Op `i` of every file case uses block, buffer, and fixed buffer `i mod 32` of a 1
 | `uring_pwrite4k_qd1` | One 4 KiB `WRITE` at a fixed offset. | `pwrite4k` |
 | `uring_sqpoll_pread4k_qd32` | As `uring_pread4k_qd32` on an SQPOLL ring. | `pread4k` |
 | `uring_fixed_pread4k_qd32` | As `uring_pread4k_qd32` with a registered file and `READ_FIXED`. | `pread4k` |
-| `uring_pipe_pingpong` | One round trip between two threads; each thread links two SQEs in one `io_uring_enter`. | `pipe_pingpong` |
+| `uring_pipe_pingpong` | One round trip between two threads; each thread links two SQEs in one `io_uring_enter` and verifies the echoed 64 bytes. | `pipe_pingpong` |
 
 The 4 KiB file cases use `/dev/shm/mb.io`, which is tmpfs in a `gvx` guest. Op `i` of each file case uses block and buffer `i mod 32` of the 128 KiB file at every queue depth. Each buffer is anonymous mapped memory, as in a C program, so the Go runtime cannot move a buffer that the engine still uses. The baseline cases also run with `iouring=on`. Compare their `iouring=on` and `iouring=off` rows to verify that an unused engine costs nothing.
 

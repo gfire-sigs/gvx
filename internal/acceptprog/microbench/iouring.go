@@ -589,17 +589,16 @@ func registerIOFile(r *ring, f *ioFile) error {
 // The first thread links a WRITE to p1 with a READ from p2; the second links
 // a READ from p1 with a WRITE to p2. One iteration is one round trip with one
 // io_uring_enter call on each thread, where pipe_pingpong makes four system
-// calls.
+// calls. The pipes, rings, and buffers exist before calibration; each pass
+// starts two threads, and each side verifies the content it reads, as in
+// pipe_pingpong.
 func uringPipePingPong() (func(n int) error, func(), error) {
-	var p1, p2 [2]int
+	pp, err := openPingPongPipes()
+	if err != nil {
+		return nil, nil, err
+	}
 	var rings [2]*ring
 	var bufs []byte
-	closeFD := func(fd *int) {
-		if *fd > 0 {
-			syscall.Close(*fd)
-			*fd = -1
-		}
-	}
 	cleanup := func() {
 		for _, r := range rings {
 			if r != nil {
@@ -609,18 +608,8 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 		if bufs != nil {
 			syscall.Munmap(bufs)
 		}
-		for _, fd := range []*int{&p1[0], &p1[1], &p2[0], &p2[1]} {
-			closeFD(fd)
-		}
+		pp.close()
 	}
-	if err := syscall.Pipe(p1[:]); err != nil {
-		return nil, nil, err
-	}
-	if err := syscall.Pipe(p2[:]); err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-	var err error
 	if bufs, err = mmapBuf(4096); err != nil {
 		cleanup()
 		return nil, nil, err
@@ -633,54 +622,40 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 			return nil, nil, err
 		}
 	}
-	bufA, bufB := bufs[:64], bufs[2048:2048+64]
+	bufA, bufB := bufs[:pingPongMsgLen], bufs[2048:2048+pingPongMsgLen]
 	sqe := func(op uint8, fd int, buf []byte) ioUringSQE {
-		return ioUringSQE{Opcode: op, FD: int32(fd), Addr: addrOf(buf), Len: 64, UserData: uint64(op)}
+		return ioUringSQE{Opcode: op, FD: int32(fd), Addr: addrOf(buf), Len: pingPongMsgLen, UserData: uint64(op)}
 	}
-	// When one side fails, the other side can block in a READ for good. The
-	// first failure closes both write ends, so the blocked READ completes with
-	// end of file, and op returns the first error. The pipes are then closed,
-	// so the case ends there.
-	var (
-		failOnce sync.Once
-		firstErr error
-	)
-	fail := func(err error) error {
-		failOnce.Do(func() {
-			firstErr = err
-			closeFD(&p1[1])
-			closeFD(&p2[1])
-		})
-		return err
-	}
-	side := func(r *ring, first, second ioUringSQE, n int) func() error {
+	// side runs n round trips. The first thread fills its buffer before each
+	// submission; the linked READ then replaces it with the echo.
+	side := func(r *ring, first, second ioUringSQE, buf []byte, fill bool, n int) func() error {
 		first.Flags |= ioSQEIOLink
 		return func() error {
-			for range n {
+			for k := range n {
+				if fill {
+					fillRound(buf, k)
+				}
 				r.push(first)
 				r.push(second)
 				if err := r.submitAndWait(2); err != nil {
-					return fail(err)
+					return pp.fail(err)
 				}
-				if err := r.reap(2, 64); err != nil {
-					return fail(err)
+				if err := r.reap(2, pingPongMsgLen); err != nil {
+					return pp.fail(err)
+				}
+				if err := checkRound(buf, k); err != nil {
+					return pp.fail(err)
 				}
 			}
 			return nil
 		}
 	}
 	op := func(n int) error {
-		if p1[1] < 0 || p2[1] < 0 {
-			return fmt.Errorf("an earlier run failed: %w", firstErr)
-		}
-		err := pingPong(
-			side(rings[0], sqe(ioRingOpWrite, p1[1], bufA), sqe(ioRingOpRead, p2[0], bufA), n),
-			side(rings[1], sqe(ioRingOpRead, p1[0], bufB), sqe(ioRingOpWrite, p2[1], bufB), n),
+		aw, ar, br, bw := pp.p1[1], pp.p2[0], pp.p1[0], pp.p2[1]
+		return pp.run(
+			side(rings[0], sqe(ioRingOpWrite, aw, bufA), sqe(ioRingOpRead, ar, bufA), bufA, true, n),
+			side(rings[1], sqe(ioRingOpRead, br, bufB), sqe(ioRingOpWrite, bw, bufB), bufB, false, n),
 		)
-		if firstErr != nil {
-			return firstErr
-		}
-		return err
 	}
 	return op, cleanup, nil
 }

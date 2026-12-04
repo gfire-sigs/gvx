@@ -157,49 +157,152 @@ func pingPong(a, b func() error) error {
 	return nil
 }
 
+// pingPongMsgLen is the size of one ping-pong message. It is below PIPE_BUF,
+// so each write is atomic and each read gets the whole message.
+const pingPongMsgLen = 64
+
+// pingPongPipes holds the two pipes of a ping-pong case: the first thread
+// writes to p1 and reads from p2, and the second thread does the reverse.
+// pipe_pingpong and uring_pipe_pingpong share it, so both cases create and
+// close the same pipes outside the measured pass.
+type pingPongPipes struct {
+	p1, p2 [2]int
+
+	failOnce sync.Once
+	firstErr error
+}
+
+func openPingPongPipes() (*pingPongPipes, error) {
+	pp := &pingPongPipes{p1: [2]int{-1, -1}, p2: [2]int{-1, -1}}
+	if err := syscall.Pipe(pp.p1[:]); err != nil {
+		return nil, err
+	}
+	if err := syscall.Pipe(pp.p2[:]); err != nil {
+		pp.close()
+		return nil, err
+	}
+	return pp, nil
+}
+
+func closeFD(fd *int) {
+	if *fd >= 0 {
+		syscall.Close(*fd)
+		*fd = -1
+	}
+}
+
+func (pp *pingPongPipes) close() {
+	for _, fd := range []*int{&pp.p1[0], &pp.p1[1], &pp.p2[0], &pp.p2[1]} {
+		closeFD(fd)
+	}
+}
+
+// fail records the first error of either thread and closes both write ends.
+// A thread that waits in a read of the other pipe then gets end of file and
+// stops, so the case fails at once with the first error, not after the outer
+// test timeout. The case cannot run again after that.
+func (pp *pingPongPipes) fail(err error) error {
+	pp.failOnce.Do(func() {
+		pp.firstErr = err
+		closeFD(&pp.p1[1])
+		closeFD(&pp.p2[1])
+	})
+	return err
+}
+
+// run starts a and b on two locked threads, as pingPong does, and returns
+// the first error that either side passed to fail. The sides must read the
+// descriptors before run starts them, because fail changes them.
+func (pp *pingPongPipes) run(a, b func() error) error {
+	if pp.p1[1] < 0 || pp.p2[1] < 0 {
+		return fmt.Errorf("an earlier run failed: %w", pp.firstErr)
+	}
+	err := pingPong(a, b)
+	if pp.firstErr != nil {
+		return pp.firstErr
+	}
+	return err
+}
+
+// fillRound writes the content of round trip k into msg: k in the first 8
+// bytes, then a pattern that moves with k.
+func fillRound(msg []byte, k int) {
+	for j := range msg {
+		msg[j] = byte(k + 3*j)
+	}
+	*(*uint64)(unsafe.Pointer(&msg[0])) = uint64(k)
+}
+
+// checkRound verifies that msg holds the content of round trip k.
+func checkRound(msg []byte, k int) error {
+	if got := *(*uint64)(unsafe.Pointer(&msg[0])); got != uint64(k) {
+		return fmt.Errorf("round trip %d: message carries round trip %d", k, got)
+	}
+	for j := 8; j < len(msg); j++ {
+		if want := byte(k + 3*j); msg[j] != want {
+			return fmt.Errorf("round trip %d: byte %d is %#x, want %#x", k, j, msg[j], want)
+		}
+	}
+	return nil
+}
+
 // pipePingPong sends 64 bytes through one pipe and gets them back through
 // another. One iteration is one round trip: two writes, two reads, and two
-// switches between the threads.
-func pipePingPong(n int) error {
-	var p1, p2 [2]int
-	if err := syscall.Pipe(p1[:]); err != nil {
-		return err
+// switches between the threads. Each side verifies the content it reads. The
+// pipes and buffers exist before calibration; each pass starts two threads,
+// as uring_pipe_pingpong does.
+func pipePingPong() (func(n int) error, func(), error) {
+	pp, err := openPingPongPipes()
+	if err != nil {
+		return nil, nil, err
 	}
-	if err := syscall.Pipe(p2[:]); err != nil {
-		return err
-	}
-	defer func() {
-		for _, fd := range append(p1[:], p2[:]...) {
-			syscall.Close(fd)
+	bufs := make([]byte, 2*pingPongMsgLen)
+	bufA, bufB := bufs[:pingPongMsgLen], bufs[pingPongMsgLen:]
+	xfer := func(fn func(int, []byte) (int, error), fd int, buf []byte) error {
+		n, err := fn(fd, buf)
+		if err != nil {
+			return err
 		}
-	}()
-	msg := make([]byte, 64)
-	return pingPong(
-		func() error {
-			buf := make([]byte, 64)
-			for range n {
-				if _, err := syscall.Write(p1[1], msg); err != nil {
-					return err
+		if n != len(buf) {
+			return fmt.Errorf("transferred %d bytes, want %d", n, len(buf))
+		}
+		return nil
+	}
+	op := func(n int) error {
+		aw, ar, br, bw := pp.p1[1], pp.p2[0], pp.p1[0], pp.p2[1]
+		return pp.run(
+			func() error {
+				for k := range n {
+					fillRound(bufA, k)
+					if err := xfer(syscall.Write, aw, bufA); err != nil {
+						return pp.fail(err)
+					}
+					if err := xfer(syscall.Read, ar, bufA); err != nil {
+						return pp.fail(err)
+					}
+					if err := checkRound(bufA, k); err != nil {
+						return pp.fail(err)
+					}
 				}
-				if _, err := syscall.Read(p2[0], buf); err != nil {
-					return err
+				return nil
+			},
+			func() error {
+				for k := range n {
+					if err := xfer(syscall.Read, br, bufB); err != nil {
+						return pp.fail(err)
+					}
+					if err := checkRound(bufB, k); err != nil {
+						return pp.fail(err)
+					}
+					if err := xfer(syscall.Write, bw, bufB); err != nil {
+						return pp.fail(err)
+					}
 				}
-			}
-			return nil
-		},
-		func() error {
-			buf := make([]byte, 64)
-			for range n {
-				if _, err := syscall.Read(p1[0], buf); err != nil {
-					return err
-				}
-				if _, err := syscall.Write(p2[1], buf); err != nil {
-					return err
-				}
-			}
-			return nil
-		},
-	)
+				return nil
+			},
+		)
+	}
+	return op, pp.close, nil
 }
 
 const (
@@ -370,7 +473,7 @@ func main() {
 		measure("open_close", 400*time.Millisecond, 1_000_000, openClose(dataFile))
 	}
 	if run("pipe_pingpong") {
-		measure("pipe_pingpong", 600*time.Millisecond, 500_000, pipePingPong)
+		measureSetup("pipe_pingpong", 600*time.Millisecond, 500_000, pipePingPong)
 	}
 	if run("futex_pingpong") {
 		measure("futex_pingpong", 600*time.Millisecond, 500_000, futexPingPong)
