@@ -439,14 +439,14 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		finishCh: make(chan struct{}),
 		waitv:    waitv,
 	}
-	req.futexWS = ws
-	req.futexPaused = false
+	r := req.ring
+	r.setFutexWatch(req, ws, false)
 	req.waitCleanup = func(_ context.Context) {
 		ws.stopAndWait()
 	}
 
 	if !req.tryWaitFromIssuing() {
-		req.futexWS = nil
+		r.setFutexWatch(req, nil, false)
 		req.waitCleanup = nil
 		for _, w := range waiters {
 			fm.WaitComplete(w, target)
@@ -455,7 +455,6 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	}
 
 	sctx := req.SupervisorContext()
-	r := req.ring
 	var reg *Registry
 	if r != nil {
 		reg = r.registry
@@ -495,7 +494,7 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		ws.woken = woken
 		ws.wokenIdx = wokenIdx
 		if woken && req.tryEnterIssuingFromWaiting() {
-			req.futexWS = nil
+			r.setFutexWatch(req, nil, false)
 			req.waitCleanup = nil
 			var resVal int32
 			if waitv {

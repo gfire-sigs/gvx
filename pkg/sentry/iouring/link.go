@@ -1330,7 +1330,6 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, t *kernel.Task, req 
 func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task, sub *sqPollBatch, req *Request, res Result) (*Request, bool) {
 	// An attached LINK_TIMEOUT never armed because req finished synchronously.
 	lt := req.linkTimeout
-	req.linkTimeout = nil
 	if req.pbuf.active {
 		r.RecycleBuffer(req)
 	}
@@ -1347,9 +1346,10 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		nextLink      = req.linkNext
 		cancelChain   bool
 	)
-	req.linkNext = nil
 
 	r.mu.Lock()
+	req.linkNext = nil
+	req.linkTimeout = nil
 	if skipCQE {
 		released = 1
 	} else {

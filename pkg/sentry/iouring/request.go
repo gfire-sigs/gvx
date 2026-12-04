@@ -69,7 +69,8 @@ type Request struct {
 	idCaptured     bool
 	isRegular      bool
 
-	// Link, drain, timeout, and skip tracking (M5).
+	// Link, drain, timeout, and skip tracking (M5). After publication,
+	// linkNext and linkTimeout change only under Ring.mu (graph.go).
 	submitSeq      uint64
 	drainTargetSeq uint64
 	drainWait      bool
@@ -113,7 +114,8 @@ type Request struct {
 	waitTG      *kernel.ThreadGroup
 	waitMask    waiter.EventMask
 	waitCleanup func(ctx context.Context) `state:"nosave"`
-	futexWS     *futexWatchState          `state:"nosave"`
+	// futexWS and futexPaused change only under Ring.mu (graph.go).
+	futexWS     *futexWatchState `state:"nosave"`
 	futexPaused bool
 	pollOneshot atomicbitops.Uint32
 	workerCtx   atomic.Pointer[workerContext] `state:"nosave"`
@@ -917,15 +919,16 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //
 // Precondition: caller won the atomic CAS into reqCompleting.
 func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) bool {
-	req.futexWS = nil
-	req.futexPaused = false
+	r := req.ring
+	if req.futexWS != nil || req.futexPaused {
+		r.setFutexWatch(req, nil, false)
+	}
 	req.unregisterWaiterOnce()
 	if cleanup := req.waitCleanup; cleanup != nil {
 		req.waitCleanup = nil
 		cleanup(ctx)
 	}
 
-	r := req.ring
 	if ctx == nil && req.id.k != nil {
 		ctx = req.id.k.SupervisorContext()
 	}
@@ -944,8 +947,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	}
 
 	// Disarm any attached LINK_TIMEOUT outside Ring.mu.
-	if lt := req.linkTimeout; lt != nil {
-		req.linkTimeout = nil
+	if lt := r.takeLinkTimeout(req); lt != nil {
 		r.disarmLinkTimeout(ctx, lt, fromTimer, out)
 	}
 	if req.pbuf.active {

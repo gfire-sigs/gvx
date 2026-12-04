@@ -350,7 +350,7 @@ func pauseFutexWatcherForSaveUntil(ctx goctx.Context, sctx context.Context, ws *
 		req.tryWaitFromIssuing()
 		return nil
 	}
-	req.futexWS = nil
+	req.ring.setFutexWatch(req, nil, false)
 	req.waitCleanup = nil
 	if ws.woken {
 		var resVal int32
@@ -360,7 +360,7 @@ func pauseFutexWatcherForSaveUntil(ctx goctx.Context, sctx context.Context, ws *
 		req.finishFromIssuing(sctx, Result{Res: resVal}, true)
 		return nil
 	}
-	req.futexPaused = true
+	req.ring.setFutexWatch(req, nil, true)
 	req.tryWaitFromIssuing()
 	return nil
 }
@@ -375,7 +375,7 @@ func rearmTimedOutFutexRequest(sctx context.Context, r *Ring, req *Request, oldW
 		req.tryWaitFromIssuing()
 		return
 	}
-	req.futexWS = nil
+	r.setFutexWatch(req, nil, false)
 	req.waitCleanup = nil
 	if req.cancelled.Load() != 0 {
 		req.finishFromIssuing(sctx, req.canceledResult(sctx, false), true)
@@ -384,7 +384,7 @@ func rearmTimedOutFutexRequest(sctx context.Context, r *Ring, req *Request, oldW
 	// If another quiesce pass started before we re-armed, leave req parked as
 	// futexPaused instead of spawning a new watcher during quiesce.
 	if r != nil && r.registry != nil && r.registry.isQuiescing() {
-		req.futexPaused = true
+		r.setFutexWatch(req, nil, true)
 		req.tryWaitFromIssuing()
 		return
 	}
@@ -880,7 +880,7 @@ func resumeRingActive(sctx context.Context, r *Ring) {
 			req.tryWaitFromIssuing()
 			continue
 		}
-		req.futexPaused = false
+		r.setFutexWatch(req, nil, false)
 		if req.cancelled.Load() != 0 {
 			req.finishFromIssuing(sctx, req.canceledResult(sctx, false), true)
 			continue
