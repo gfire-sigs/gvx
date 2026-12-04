@@ -142,6 +142,7 @@ Keep CI consumption modest. Avoid redundant jobs and reserve the following varia
 | `GVX_E2E_LIBURING` | Set to `1` to run the upstream liburing conformance gate (`TestE2ELiburingConformance`). |
 | `GVX_E2E_LIBURING_VERSION` | Upstream liburing release tag version for `TestE2ELiburingConformance` (default `2.9`). |
 | `GVX_E2E_LIBURING_TESTS` | Comma-separated liburing test subset for `TestE2ELiburingConformance`. |
+| `GVX_E2E_BENCH_IOURING` | Selects `off`, `on`, or `both` (default) io_uring configurations for `TestE2EMicroBench` (`GVX_E2E_BENCH=1`). |
 | `GVX_E2E_BROWSER=1` | Runs the SwiftShader browser gates in `ext/e2e/gate_browser_test.go` (pulls a ~1 GB Playwright image). |
 | `GVX_E2E_BROWSER_BENCH=1` | Runs `TestE2EBrowserBench` alongside `GVX_E2E_BROWSER=1`. |
 | `GVX_E2E_GPU=1` | Runs the GPU gates in `ext/e2e/gate_gpu*_test.go` on `darwin/arm64` with `hvf` (requires `GVX_GPU_RENDERER`). |
