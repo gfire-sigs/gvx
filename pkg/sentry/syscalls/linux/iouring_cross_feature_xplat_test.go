@@ -911,9 +911,16 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 					userData: 63,
 				},
 			} {
-				if err := pushRawSQE(task, srcParams, srcRings, srcSQEs, &sqTail, sqe); err != nil {
+				if err := putUserSQERaw(task, srcSQEs, sqTail&(srcParams.SqEntries-1), sqe); err != nil {
 					return err
 				}
+				sqTail++
+			}
+			// Publish the chain with one tail store. The SQPOLL goroutine is
+			// awake, and a link ends at the end of a submission batch, so a
+			// tail store per SQE could split the chain.
+			if err := sqPollPushTail(task, srcRings, srcParams, sqTail); err != nil {
+				return err
 			}
 			if err := waitUserCQTail(task, srcRings, srcParams, 4, 3*time.Second); err != nil {
 				return fmt.Errorf("SQPOLL chain wait: %w", err)
