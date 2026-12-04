@@ -20,6 +20,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -45,7 +47,85 @@ const (
 	liburingCloseWatchdog     = 15 * time.Second
 	liburingExitSkip          = 77 // T_EXIT_SKIP in liburing test/helpers.h.
 	liburingKnownFailuresFile = "testdata/liburing-known-failures.txt"
+	liburingPatchesDir        = "testdata/liburing-patches"
+	liburingSkipMarker        = "gvx-skip:"
 )
+
+// liburingLimitOverrides raises sandbox io_uring limits for single tests
+// whose upstream source exceeds a documented gvx policy limit without
+// exercising a refused feature.
+//
+// sq-poll-dup: test(fd, 0, 0) dups rings[0].ring_fd and never closes the
+// original descriptor, so one SQPOLL ring stays live while test(fd, 0, 1)
+// and test(fd, 1, 0) create four more. Linux shares one SQPOLL thread
+// through IORING_SETUP_ATTACH_WQ, but gvx runs one goroutine per ring and
+// caps them with Limits.MaxSQPollRings (default 4, Section 7). A limit of 8
+// runs the unmodified source, including the leaked live ring.
+//
+// poll: test_self_poll keeps 32 * 2048 POLL_ADD requests on the ring's own
+// descriptor pending and then submits a NOP. The 65,537th request exceeds
+// Limits.MaxInflight (default 65,536, Section 10.3) and returns EBUSY, while
+// Linux bounds pending requests only by memory.
+var liburingLimitOverrides = map[string]gvx.IOUringLimits{
+	"sq-poll-dup": {MaxSQPollRings: 8},
+	"poll":        {MaxInflight: 131072},
+}
+
+// liburingPatch is one unified diff applied to the liburing source tree
+// before the test binaries are built.
+type liburingPatch struct {
+	name string // File name, "<test>.patch".
+	data []byte
+}
+
+// loadLiburingPatches reads testdata/liburing-patches/<version>/*.patch in
+// name order. A missing version directory yields no patches.
+func loadLiburingPatches(version string) ([]liburingPatch, error) {
+	dir := filepath.Join(liburingPatchesDir, version)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var patches []liburingPatch
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".patch") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		patches = append(patches, liburingPatch{name: e.Name(), data: data})
+	}
+	slices.SortFunc(patches, func(a, b liburingPatch) int { return strings.Compare(a.name, b.name) })
+	return patches, nil
+}
+
+// liburingBuildStamp identifies one cached build by version and patch set.
+func liburingBuildStamp(version string, patches []liburingPatch) string {
+	h := sha256.New()
+	for _, p := range patches {
+		fmt.Fprintf(h, "%s\x00%d\x00", p.name, len(p.data))
+		h.Write(p.data)
+	}
+	return fmt.Sprintf("version=%s patches=%s\n", version, hex.EncodeToString(h.Sum(nil)))
+}
+
+// liburingSkipLines returns the "gvx-skip:" lines that a patched test prints
+// for each refused-feature subcase it skipped.
+func liburingSkipLines(stdout string) []string {
+	var lines []string
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, liburingSkipMarker) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
 
 type liburingOutcomeKind uint8
 
@@ -232,13 +312,16 @@ func liburingCacheDir(t *testing.T, version string) string {
 }
 
 // buildLiburingTests builds the upstream liburing library and test binaries
-// inside an alpine:3.20 guest and caches the binaries under cacheDir.
-func buildLiburingTests(t *testing.T, plat gvx.PlatformType, version, cacheDir string) (binDir string, libDir string, built []string) {
+// inside an alpine:3.20 guest and caches the binaries under cacheDir. It
+// applies every patch with GNU patch and zero fuzz; a patch that does not
+// apply fails the build.
+func buildLiburingTests(t *testing.T, plat gvx.PlatformType, version, cacheDir string, patches []liburingPatch) (binDir string, libDir string, built []string) {
 	t.Helper()
 	binDir = filepath.Join(cacheDir, "bin")
 	libDir = filepath.Join(cacheDir, "lib")
 	stampPath := filepath.Join(cacheDir, ".built")
-	if _, err := os.Stat(stampPath); err == nil {
+	stamp := liburingBuildStamp(version, patches)
+	if got, err := os.ReadFile(stampPath); err == nil && string(got) == stamp {
 		tests, err := listLiburingBinaries(binDir)
 		if err == nil && len(tests) > 0 {
 			return binDir, libDir, tests
@@ -248,17 +331,42 @@ func buildLiburingTests(t *testing.T, plat gvx.PlatformType, version, cacheDir s
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		t.Fatalf("create liburing cache dir: %v", err)
 	}
+	_ = os.Remove(stampPath)
+	for _, dir := range []string{"bin", "lib", "patches"} {
+		if err := os.RemoveAll(filepath.Join(cacheDir, dir)); err != nil {
+			t.Fatalf("clear liburing cache %s: %v", dir, err)
+		}
+	}
+	patchDir := filepath.Join(cacheDir, "patches")
+	if err := os.MkdirAll(patchDir, 0o755); err != nil {
+		t.Fatalf("create liburing patch dir: %v", err)
+	}
+	for _, p := range patches {
+		if err := os.WriteFile(filepath.Join(patchDir, p.name), p.data, 0o644); err != nil {
+			t.Fatalf("stage liburing patch %s: %v", p.name, err)
+		}
+	}
 	tarballURL := fmt.Sprintf(liburingTarballURLFmt, version)
 	// Build in /tmp (guest tmpfs) for speed, then copy binaries and shared libs
 	// into /workspace for reuse across per-test sandboxes.
 	buildScript := fmt.Sprintf(`set -eu
-apk add --no-cache build-base linux-headers bash ca-certificates wget >/dev/null
+apk add --no-cache build-base linux-headers bash ca-certificates wget patch >/dev/null
 rm -rf /tmp/liburing-build
 mkdir -p /tmp/liburing-build /workspace/bin /workspace/lib
 cd /tmp/liburing-build
 wget -q -O liburing.tar.gz %q
 tar -xzf liburing.tar.gz
 cd liburing-*
+patched=0
+for p in /workspace/patches/*.patch; do
+  [ -e "$p" ] || continue
+  if ! patch -p1 --forward --batch --fuzz=0 -i "$p"; then
+    echo "liburing patch does not apply: $p" >&2
+    exit 1
+  fi
+  patched=$((patched + 1))
+done
+echo "patched_tests=$patched"
 ./configure --use-libc
 make -j"$(nproc)" -C src
 set +e
@@ -295,7 +403,7 @@ fi
 		t.Fatalf("build liburing %s in guest failed (code=%d err=%v)\nstdout:\n%s\nstderr:\n%s",
 			version, code, err, stdout, stderr)
 	}
-	if err := os.WriteFile(stampPath, []byte(version+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(stampPath, []byte(stamp), 0o644); err != nil {
 		t.Fatalf("write build stamp: %v", err)
 	}
 	tests, err := listLiburingBinaries(binDir)
@@ -336,7 +444,7 @@ func runSingleLiburingTest(plat gvx.PlatformType, ociCache, workspaceDir, name s
 		WorkspacePath:       workspaceDir,
 		Argv:                []string{"/bin/sh", "-c", `cd /tmp && exec "$1"`, "sh", "/workspace/bin/" + name + ".t"},
 		Envv:                []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LD_LIBRARY_PATH=/workspace/lib", "TMPDIR=/tmp", "HOME=/tmp"},
-		IOUring:             gvx.IOUringConfig{Enabled: true},
+		IOUring:             gvx.IOUringConfig{Enabled: true, Limits: liburingLimitOverrides[name]},
 		Stdout:              &outBuf,
 		Stderr:              &errBuf,
 		DisableHostLockdown: true,
@@ -394,9 +502,14 @@ func TestE2ELiburingConformance(t *testing.T) {
 		t.Fatalf("load %s: %v", liburingKnownFailuresFile, err)
 	}
 
+	patches, err := loadLiburingPatches(version)
+	if err != nil {
+		t.Fatalf("load liburing %s patches: %v", version, err)
+	}
+
 	plat := autoPlatform()
 	cacheDir := liburingCacheDir(t, version)
-	_, _, built := buildLiburingTests(t, plat, version, cacheDir)
+	_, _, built := buildLiburingTests(t, plat, version, cacheDir, patches)
 
 	var selected []string
 	if filter == nil {
@@ -431,6 +544,9 @@ func TestE2ELiburingConformance(t *testing.T) {
 		switch res.kind {
 		case liburingPass:
 			t.Logf("PASS %s (%s)", name, dur.Round(time.Millisecond))
+			for _, line := range liburingSkipLines(stdout) {
+				t.Logf("  %s %s", name, line)
+			}
 		case liburingSkip:
 			t.Logf("SKIP %s (exit %d, %s) out=%q err=%q", name, code, dur.Round(time.Millisecond), truncateOutput(stdout, 200), truncateOutput(stderr, 200))
 		case liburingExpectedFail:
@@ -482,6 +598,67 @@ func TestLiburingKnownFailuresFileValid(t *testing.T) {
 		if strings.TrimSpace(reason) == "" {
 			t.Errorf("entry %q has an empty reason", name)
 		}
+	}
+}
+
+// TestLiburingPatchesValid verifies that every liburing source patch names
+// its refused feature and Section 11.7 row, touches only its own test
+// source, and prints the gvx-skip marker for each skipped subcase.
+func TestLiburingPatchesValid(t *testing.T) {
+	versions, err := os.ReadDir(liburingPatchesDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", liburingPatchesDir, err)
+	}
+	for _, v := range versions {
+		if !v.IsDir() {
+			t.Errorf("unexpected file %s in %s", v.Name(), liburingPatchesDir)
+			continue
+		}
+		patches, err := loadLiburingPatches(v.Name())
+		if err != nil {
+			t.Fatalf("load %s patches: %v", v.Name(), err)
+		}
+		for _, p := range patches {
+			test := strings.TrimSuffix(p.name, ".patch")
+			text := string(p.data)
+			hunks := strings.Index(text, "\n--- ")
+			if hunks < 0 {
+				t.Errorf("%s/%s: no unified diff", v.Name(), p.name)
+				continue
+			}
+			header := text[:hunks]
+			if !strings.Contains(header, "Refused feature:") || !strings.Contains(header, "Section 11.7") {
+				t.Errorf("%s/%s: header must name the refused feature and its Section 11.7 row", v.Name(), p.name)
+			}
+			for _, line := range strings.Split(text[hunks+1:], "\n") {
+				switch {
+				case strings.HasPrefix(line, "--- "):
+					if line != "--- a/test/"+test+".c" {
+						t.Errorf("%s/%s: diff source %q, want a/test/%s.c", v.Name(), p.name, line, test)
+					}
+				case strings.HasPrefix(line, "+++ "):
+					if line != "+++ b/test/"+test+".c" {
+						t.Errorf("%s/%s: diff target %q, want b/test/%s.c", v.Name(), p.name, line, test)
+					}
+				}
+			}
+			if !strings.Contains(text, "+\t\tprintf(\""+liburingSkipMarker) {
+				t.Errorf("%s/%s: no added %q line", v.Name(), p.name, liburingSkipMarker)
+			}
+		}
+	}
+}
+
+func TestLiburingBuildStampTracksPatches(t *testing.T) {
+	base := liburingBuildStamp("2.9", nil)
+	one := liburingBuildStamp("2.9", []liburingPatch{{name: "link.patch", data: []byte("a")}})
+	edited := liburingBuildStamp("2.9", []liburingPatch{{name: "link.patch", data: []byte("b")}})
+	if base == one || one == edited || base == liburingBuildStamp("2.5", nil) {
+		t.Errorf("stamps do not distinguish version or patch content: %q %q %q", base, one, edited)
+	}
+	got := liburingSkipLines("ring ok\n gvx-skip: IORING_SETUP_IOPOLL refused (Section 11.7): x\nnext\n")
+	if len(got) != 1 || got[0] != "gvx-skip: IORING_SETUP_IOPOLL refused (Section 11.7): x" {
+		t.Errorf("liburingSkipLines = %q", got)
 	}
 }
 

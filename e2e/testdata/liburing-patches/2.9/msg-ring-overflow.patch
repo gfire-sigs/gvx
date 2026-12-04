@@ -1,0 +1,24 @@
+gvx skip patch for liburing 2.9 test/msg-ring-overflow.c.
+
+Refused feature: IORING_SETUP_IOPOLL, docs/components/io-uring.md
+Section 11.7 row "IOPOLL, HYBRID_IOPOLL".
+
+When io_uring_queue_init_params with IORING_SETUP_IOPOLL returns -EINVAL
+for the destination ring, the patched test prints a "gvx-skip:" line and
+skips test(&src, IORING_SETUP_IOPOLL) and its DEFER_TASKRUN variant. The
+DEFER_TASKRUN destination subcase then runs. Every assertion of a
+supported subcase stays unchanged.
+
+--- a/test/msg-ring-overflow.c
++++ b/test/msg-ring-overflow.c
+@@ -26,6 +26,10 @@
+ 	p.flags = dst_flags | IORING_SETUP_CQSIZE;
+ 	p.cq_entries = 4;
+ 	ret = io_uring_queue_init_params(4, &dst, &p);
++	if (ret == -EINVAL && (dst_flags & IORING_SETUP_IOPOLL)) {
++		printf("gvx-skip: IORING_SETUP_IOPOLL refused (Section 11.7): test(dst IORING_SETUP_IOPOLL)\n");
++		return T_EXIT_PASS;
++	}
+ 	if (ret) {
+ 		fprintf(stderr, "Destination ring create failed %d\n", ret);
+ 		return T_EXIT_FAIL;

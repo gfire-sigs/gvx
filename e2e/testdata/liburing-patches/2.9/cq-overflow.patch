@@ -1,0 +1,32 @@
+gvx skip patch for liburing 2.9 test/cq-overflow.c.
+
+Refused feature: IORING_SETUP_IOPOLL, docs/components/io-uring.md
+Section 11.7 row "IOPOLL, HYBRID_IOPOLL".
+
+When io_uring_queue_init with IORING_SETUP_IOPOLL returns -EINVAL, the
+patched test prints a "gvx-skip:" line, skips the poll=1 test_overflow_handling subcases,
+and runs the remaining subcases. Every assertion of a supported subcase
+stays unchanged.
+
+--- a/test/cq-overflow.c
++++ b/test/cq-overflow.c
+@@ -335,6 +335,10 @@
+ 			   IORING_SETUP_DEFER_TASKRUN;
+ 
+ 	ret = io_uring_queue_init_params(2, &ring, &p);
++	if (ret == -EINVAL && poll) {
++		printf("gvx-skip: IORING_SETUP_IOPOLL refused (Section 11.7): test_overflow_handling poll=1\n");
++		return T_EXIT_SKIP;
++	}
+ 	if (ret) {
+ 		fprintf(stderr, "io_uring_queue_init failed %d\n", ret);
+ 		return 1;
+@@ -478,6 +482,8 @@
+ 			continue;
+ 
+ 		ret = test_overflow_handling(batch, mult, poll, defer);
++		if (ret == T_EXIT_SKIP && poll)
++			continue;
+ 		if (ret) {
+ 			fprintf(stderr, "test_overflow_handling("
+ 				"batch=%d, mult=%d, poll=%d, defer=%d) failed\n",

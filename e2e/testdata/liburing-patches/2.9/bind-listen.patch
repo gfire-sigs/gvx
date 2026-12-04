@@ -1,0 +1,51 @@
+gvx skip patch for liburing 2.9 test/bind-listen.c.
+
+Refused feature: IORING_OP_URING_CMD, docs/components/io-uring.md
+Section 11.7 row "URING_CMD, RECV_ZC, ZCRX_IFQ, NAPI".
+
+setup_srv links SOCKET, URING_CMD (SOCKET_URING_OP_SETSOCKOPT with
+SO_REUSEADDR), BIND, and LISTEN. When IORING_REGISTER_PROBE does not
+report IORING_OP_URING_CMD, the patched test prints a "gvx-skip:" line
+and omits only the URING_CMD link step. The SOCKET, BIND, LISTEN, ACCEPT,
+and RECV steps and test_bad_bind and test_bad_listen keep every upstream
+assertion. Each server binds a fresh port, so SO_REUSEADDR is not needed.
+
+--- a/test/bind-listen.c
++++ b/test/bind-listen.c
+@@ -23,6 +23,7 @@
+ 
+ static const char *magic = "Hello World!";
+ static int use_port = 8000;
++static int no_uring_cmd;
+ 
+ enum {
+ 	SRV_INDEX = 0,
+@@ -91,11 +92,15 @@
+ 	io_uring_prep_socket_direct(sqe, AF_INET, SOCK_STREAM, 0, SRV_INDEX, 0);
+ 	sqe->flags |= IOSQE_IO_LINK;
+ 
+-	sqe = io_uring_get_sqe(ring);
+-	val = 1;
+-	io_uring_prep_cmd_sock(sqe, SOCKET_URING_OP_SETSOCKOPT, 0, SOL_SOCKET,
+-			       SO_REUSEADDR, &val, sizeof(val));
+-	sqe->flags |= IOSQE_FIXED_FILE | IOSQE_IO_LINK;
++	if (no_uring_cmd) {
++		printf("gvx-skip: IORING_OP_URING_CMD refused (Section 11.7): setup_srv SOCKET_URING_OP_SETSOCKOPT SO_REUSEADDR link step\n");
++	} else {
++		sqe = io_uring_get_sqe(ring);
++		val = 1;
++		io_uring_prep_cmd_sock(sqe, SOCKET_URING_OP_SETSOCKOPT, 0, SOL_SOCKET,
++				       SO_REUSEADDR, &val, sizeof(val));
++		sqe->flags |= IOSQE_FIXED_FILE | IOSQE_IO_LINK;
++	}
+ 
+ 	sqe = io_uring_get_sqe(ring);
+ 	io_uring_prep_bind(sqe, SRV_INDEX, (struct sockaddr *) server_addr,
+@@ -373,6 +378,7 @@
+ 		return T_EXIT_SKIP;
+ 	if (!io_uring_opcode_supported(probe, IORING_OP_LISTEN))
+ 		return T_EXIT_SKIP;
++	no_uring_cmd = !io_uring_opcode_supported(probe, IORING_OP_URING_CMD);
+ 
+ 	ret = test_good_server(0);
+ 	if (ret) {
