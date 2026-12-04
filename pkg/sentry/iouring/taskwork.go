@@ -92,6 +92,13 @@ type taskCtx struct {
 	// +checklocks:mu
 	taskWorkInterrupted bool `state:"nosave"`
 
+	// draining records that the owner task runs drain and will take every
+	// request queued before drain finds tc.pending empty, so enqueue does not
+	// interrupt it.
+	//
+	// +checklocks:mu
+	draining bool `state:"nosave"`
+
 	// ringFDs stores per-task registered ring file descriptions indexed by
 	// IORING_ENTER_REGISTERED_RING and IORING_REGISTER_USE_REGISTERED_RING.
 	//
@@ -453,6 +460,9 @@ func (tc *taskCtx) enqueueWithWakeSource(req *Request, fromSelf bool, fromRingEv
 	req.finishEnqueue()
 	notifyCoop := false
 	if wakeCh == nil && !fromSelf {
+		// An owner that runs drain takes req in its next pass, so an
+		// interrupt only makes the request that it runs now see a spurious
+		// ctx.Interrupted().
 		if r.coopTaskrun {
 			notifyCoop = true
 			// Match Linux TWA_SIGNAL_NO_IPI: skip interrupting a task running in
@@ -460,11 +470,11 @@ func (tc *taskCtx) enqueueWithWakeSource(req *Request, fromSelf bool, fromRingEv
 			// to block) or sleeping interruptibly, independent of ring pollers or
 			// eventfd registrations.
 			state := tc.task.TaskGoroutineState()
-			if state != kernel.TaskGoroutineRunningApp && state != kernel.TaskGoroutineNonexistent {
+			if !tc.draining && state != kernel.TaskGoroutineRunningApp && state != kernel.TaskGoroutineNonexistent {
 				tc.taskWorkInterrupted = true
 				tc.task.Interrupt()
 			}
-		} else {
+		} else if !tc.draining {
 			tc.taskWorkInterrupted = true
 			tc.task.Interrupt()
 		}
@@ -508,6 +518,7 @@ func (tc *taskCtx) drain(t *kernel.Task, includeDeferred bool) {
 	if tc == nil {
 		return
 	}
+	defer tc.endDrain()
 	ran := 0
 	for ran < maxDrainPass {
 		// Stop early only on a fatal pending signal (t.Killed()); ordinary
@@ -517,6 +528,10 @@ func (tc *taskCtx) drain(t *kernel.Task, includeDeferred bool) {
 			break
 		}
 		tc.mu.Lock()
+		// Set draining and read tc.pending under one lock hold. An enqueue
+		// that sees draining set appends to tc.pending before this loop
+		// reads it again, so it need not interrupt the task.
+		tc.draining = true
 		var batch []*Request
 		if len(tc.pending) > 0 {
 			for _, r := range tc.pending {
@@ -537,11 +552,19 @@ func (tc *taskCtx) drain(t *kernel.Task, includeDeferred bool) {
 			batch = append(batch, tc.deferred...)
 			tc.deferred = nil
 		}
+		if len(batch) == 0 {
+			tc.draining = false
+		}
 		tc.mu.Unlock()
 
 		if len(batch) == 0 {
 			break
 		}
+		// Clear the synthetic interrupt that enqueue sent before draining
+		// was set, as Linux io_run_task_work clears TIF_NOTIFY_SIGNAL.
+		// Otherwise a request that tests ctx.Interrupted(), such as a read
+		// of /proc/[pid]/mounts or an rpcfs call, fails with EINTR.
+		tc.clearTaskWorkInterrupt()
 		stopIdx := len(batch)
 		for i, req := range batch {
 			if ran >= maxDrainPass || (t != nil && t.Killed()) {
@@ -558,6 +581,25 @@ func (tc *taskCtx) drain(t *kernel.Task, includeDeferred bool) {
 	}
 	if tc.reg != nil {
 		tc.reg.pruneTaskCtxIfEmpty(tc)
+	}
+}
+
+// endDrain clears tc.draining when drain stops before tc.pending is empty
+// (maxDrainPass or a fatal signal). Requests that enqueue queued without an
+// interrupt while tc.draining was set then get the interrupt that enqueue
+// skipped.
+//
+// +checklocksexclude:tc.mu
+func (tc *taskCtx) endDrain() {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if !tc.draining {
+		return
+	}
+	tc.draining = false
+	if len(tc.pending) > 0 && tc.enterWakeCh == nil && tc.task != nil {
+		tc.taskWorkInterrupted = true
+		tc.task.Interrupt()
 	}
 }
 
