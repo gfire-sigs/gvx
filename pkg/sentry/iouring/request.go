@@ -396,13 +396,20 @@ func (req *Request) IsRegular() bool {
 }
 
 // quiesceInterruptible reports whether checkpoint quiesce may soft-interrupt
-// the running body of req (Section 9.2). Every ClassWorker opcode maps to a
-// restartable Linux syscall. Inline opcodes that run on a worker through
-// IOSQE_ASYNC are excluded: CLOSE, for example, removes the descriptor before
-// it can report EINTR, so its interruption error does not prove zero side
-// effects.
+// the running body of req (Section 9.2). It allows only an idempotent request
+// (isCheckpointRestartable) or a request whose body reports every change
+// (isQuiesceTracked). Every other running body, for example a fuse or tmpfs
+// mutation, runs to completion: its interruption error does not prove zero
+// side effects.
 func (req *Request) quiesceInterruptible() bool {
-	return req != nil && (req.desc.Class == ClassWorker || req.isCheckpointRestartable())
+	return req.isCheckpointRestartable() || req.isQuiesceTracked()
+}
+
+// isQuiesceTracked reports whether the opcode of req declares through
+// OpDesc.QuiesceTracked that its body reports every change with
+// MarkSideEffect.
+func (req *Request) isQuiesceTracked() bool {
+	return req != nil && req.desc.QuiesceTracked != nil && req.desc.QuiesceTracked(req)
 }
 
 // isCheckpointRestartable reports whether req is idempotent, so checkpoint
@@ -1211,18 +1218,19 @@ func (req *Request) runOnWorker() {
 	// Checkpoint quiesce soft-interrupted this body (Section 9.2). A body that
 	// unwound with ErrInterrupted or a VFS-translated EINTR/ERESTART* reported
 	// zero progress; a partial transfer returns Res with a nil Err and
-	// completes below. By the Linux restart contract, zero progress without a
-	// recorded side effect means nothing happened, so requeue the request
-	// instead of failing the checkpoint with ErrBusy (C-1, Q-2). After
-	// MarkSideEffect, a remote peer already applied a call, so complete a
-	// non-idempotent request with EINTR before the save instead.
+	// completes below. An idempotent request is requeued (C-1, Q-2). A tracked
+	// request without a MarkSideEffect record changed nothing, so it is
+	// requeued as well. A tracked filesystem returns an interruption error
+	// after a mark only on abandonment, which cancellation handles below; if a
+	// marked body still unwinds here, complete it with EINTR before the save
+	// rather than run it twice.
 	isQuiesceInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||
 		linuxerr.Equals(linuxerr.EINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTSYS, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOHAND, res.Err)
 	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
-		if req.isCheckpointRestartable() || !wctx.HasSideEffect() {
+		if req.isCheckpointRestartable() || (req.isQuiesceTracked() && !wctx.HasSideEffect()) {
 			if tryRequeue() {
 				return
 			}

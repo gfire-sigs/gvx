@@ -139,6 +139,37 @@ type OpDesc struct {
 	CancelResult          func(ctx context.Context, req *Request, offload bool) (Result, bool)
 	FailResult            func(ic *IssueContext, req *Request, err error) (Result, bool)
 	CheckpointRestartable func(req *Request) bool
+	// QuiesceTracked reports whether checkpoint quiesce may soft-interrupt
+	// the running body of a request that is not checkpoint-restartable
+	// (Section 9.2). It returns true only when the body changes state through
+	// one filesystem that reports every change with MarkSideEffect (see
+	// SideEffectReporter), so an interruption error without a mark proves
+	// that the body changed nothing and may run again. Nil means false.
+	QuiesceTracked func(req *Request) bool
+}
+
+// SideEffectReporter is implemented by a vfs.FilesystemImpl whose operations
+// call MarkSideEffect on a caller context that implements it (for example
+// rpcfs.SideEffectTracker) before any change to guest-visible state, and that
+// return an interruption error after a mark only when the caller abandons the
+// operation. Checkpoint quiesce may requeue an interrupted body on such a
+// filesystem when the body made no mark (Section 9.2).
+type SideEffectReporter interface {
+	ReportsSideEffects() bool
+}
+
+// FileReportsSideEffects reports whether the filesystem of file implements
+// SideEffectReporter and reports side effects.
+func FileReportsSideEffects(file *vfs.FileDescription) bool {
+	if file == nil {
+		return false
+	}
+	mnt := file.Mount()
+	if mnt == nil {
+		return false
+	}
+	r, ok := mnt.Filesystem().Impl().(SideEffectReporter)
+	return ok && r.ReportsSideEffects()
 }
 
 // Code-only registries filled once from package init functions.
@@ -160,6 +191,15 @@ func RegisterOp(op uint8, d OpDesc) {
 	}
 	opTable[op] = d
 	opRegistered[op] = true
+}
+
+// LookupOp returns the descriptor registered for opcode op. Opcode packages
+// use it to audit their registrations.
+func LookupOp(op uint8) (OpDesc, bool) {
+	if int(op) >= len(opTable) || !opRegistered[op] {
+		return OpDesc{}, false
+	}
+	return opTable[op], true
 }
 
 // AllowSetupFlags adds mask to the set of accepted io_uring_setup flags.

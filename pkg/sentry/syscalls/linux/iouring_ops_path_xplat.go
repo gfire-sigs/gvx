@@ -15,6 +15,8 @@
 package linux
 
 import (
+	"sync/atomic"
+
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -45,6 +47,11 @@ type openatArgs struct {
 	Mode         uint32
 	ResolveFlags uint64
 	FileIndex    uint32
+
+	// existingFIFO is set by the running Issue attempt when it opens an
+	// existing FIFO by dentry without O_CREAT and O_TRUNC (Section 9.2). Each
+	// attempt resets it.
+	existingFIFO atomic.Uint32 `state:"nosave"`
 }
 
 func (*openatArgs) Release(context.Context) {}
@@ -338,13 +345,53 @@ func getIOUringPathOperation(
 // openatCheckpointRestartable permits checkpoint requeue only when OPENAT or
 // OPENAT2 carries none of O_CREAT, O_TRUNC, or O_TMPFILE so interrupting an
 // in-flight open cannot trigger duplicate creation, spurious EEXIST, or double
-// truncation (Q-2).
+// truncation (Q-2). It also permits requeue while the running attempt opens an
+// existing FIFO by dentry without O_CREAT and O_TRUNC (see
+// openIOUringExistingFIFO), because that open is in the same idempotent class.
 func openatCheckpointRestartable(req *iouring.Request) bool {
 	args, ok := req.Args().(*openatArgs)
 	if !ok || args == nil {
 		return false
 	}
-	return args.Flags&(linux.O_CREAT|linux.O_TRUNC|linux.O_TMPFILE) == 0
+	return args.Flags&(linux.O_CREAT|linux.O_TRUNC|linux.O_TMPFILE) == 0 || args.existingFIFO.Load() != 0
+}
+
+// ioUringFIFOIgnoredOpenFlags are OPENAT flags that change nothing when the
+// target is an existing FIFO: Linux applies O_TRUNC only to regular files
+// (fs/namei.c:do_open), and O_CREAT without O_EXCL does not create an
+// existing file.
+const ioUringFIFOIgnoredOpenFlags = linux.O_CREAT | linux.O_TRUNC
+
+// openIOUringExistingFIFO opens the target of pop when it is an existing FIFO
+// and flags carry O_CREAT or O_TRUNC, so that a blocked FIFO open stays in the
+// idempotent class that checkpoint quiesce requeues (Section 9.2). It resolves
+// the path once, opens the resolved dentry without ioUringFIFOIgnoredOpenFlags,
+// and sets args.existingFIFO before the open can block. As in Linux, the open
+// targets the inode found by the lookup even when a concurrent rename replaces
+// the path. It returns ok == false, with no side effect, when the fast path
+// does not apply; the caller then opens the path normally.
+//
+// The returned file is nil when ok is false.
+func openIOUringExistingFIFO(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, pop *vfs.PathOperation, args *openatArgs) (*vfs.FileDescription, bool, error) {
+	if args.Flags&ioUringFIFOIgnoredOpenFlags == 0 ||
+		args.Flags&(linux.O_EXCL|linux.O_TMPFILE|linux.O_PATH|linux.O_DIRECTORY) != 0 {
+		return nil, false, nil
+	}
+	vd, err := vfsObj.GetDentryAt(ctx, creds, pop, &vfs.GetDentryOptions{})
+	if err != nil {
+		return nil, false, nil
+	}
+	defer vd.DecRef(ctx)
+	targetPop := &vfs.PathOperation{Root: pop.Root, Start: vd}
+	st, err := vfsObj.StatAt(ctx, creds, targetPop, &vfs.StatOptions{Mask: linux.STATX_TYPE})
+	if err != nil || st.Mask&linux.STATX_TYPE == 0 || st.Mode&linux.S_IFMT != linux.S_IFIFO {
+		return nil, false, nil
+	}
+	args.existingFIFO.Store(1)
+	file, err := vfsObj.OpenAt(ctx, creds, targetPop, &vfs.OpenOptions{
+		Flags: (args.Flags &^ ioUringFIFOIgnoredOpenFlags) | linux.O_LARGEFILE,
+	})
+	return file, true, err
 }
 
 func prepIOUringOpenat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
@@ -459,11 +506,15 @@ func issueIOUringOpenat(ic *iouring.IssueContext, req *iouring.Request) iouring.
 	}
 	defer pop.Release(ic.Ctx)
 
-	umask := req.Umask()
-	file, err := k.VFS().OpenAt(ic.Ctx, creds, &pop.pop, &vfs.OpenOptions{
-		Flags: args.Flags | linux.O_LARGEFILE,
-		Mode:  linux.FileMode(uint(args.Mode) & (0777 | linux.S_ISUID | linux.S_ISGID | linux.S_ISVTX) &^ umask),
-	})
+	args.existingFIFO.Store(0)
+	file, ok, err := openIOUringExistingFIFO(ic.Ctx, k.VFS(), creds, &pop.pop, args)
+	if !ok {
+		umask := req.Umask()
+		file, err = k.VFS().OpenAt(ic.Ctx, creds, &pop.pop, &vfs.OpenOptions{
+			Flags: args.Flags | linux.O_LARGEFILE,
+			Mode:  linux.FileMode(uint(args.Mode) & (0777 | linux.S_ISUID | linux.S_ISGID | linux.S_ISVTX) &^ umask),
+		})
+	}
 	if err != nil {
 		return iouring.Result{Err: err}
 	}

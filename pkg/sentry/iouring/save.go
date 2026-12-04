@@ -225,6 +225,9 @@ func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) e
 		}
 
 		timer := time.NewTimer(rem)
+		// A running body can become interruptible after it starts (an OPENAT
+		// that reaches an existing FIFO), so poll interruptForQuiesce again.
+		repoll := time.NewTimer(min(rem, quiesceRepollInterval))
 		var ctxDone <-chan struct{}
 		if ctx != nil {
 			ctxDone = ctx.Done()
@@ -232,17 +235,26 @@ func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) e
 		select {
 		case <-idleCh:
 			timer.Stop()
+			repoll.Stop()
+		case <-repoll.C:
+			timer.Stop()
 		case <-timer.C:
+			repoll.Stop()
 			if reg.workers.runningCount() == 0 {
 				return nil
 			}
 			return ErrBusy
 		case <-ctxDone:
 			timer.Stop()
+			repoll.Stop()
 			return ctx.Err()
 		}
 	}
 }
+
+// quiesceRepollInterval bounds how long waitWorkersQuiesced waits before it
+// soft-interrupts running workers again.
+const quiesceRepollInterval = 10 * time.Millisecond
 
 // waitChanUntil waits for ch to close before deadline or ctx cancellation.
 func waitChanUntil(ctx goctx.Context, ch <-chan struct{}, deadline time.Time) error {

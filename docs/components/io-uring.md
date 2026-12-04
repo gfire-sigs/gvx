@@ -468,7 +468,7 @@ func (r *Ring) notifyCompletions(ctx context.Context)
 
 ### 9.1 Two-Phase Quiesce and Foreign Callback Exclusion
 
-1. Before `Kernel.Pause`, `Sandbox.Checkpoint` calls `iouring.PreQuiesceForSave(ctx, k, 5*time.Second)`. It closes the worker dispatch gate, soft-interrupts every running `ClassWorker` body (Section 9.2), and waits up to 5 s so a stalled host call fails before it stalls guest vCPUs.
+1. Before `Kernel.Pause`, `Sandbox.Checkpoint` calls `iouring.PreQuiesceForSave(ctx, k, 5*time.Second)`. It closes the worker dispatch gate, soft-interrupts each running body that Section 9.2 allows, and waits up to 5 s so a stalled body fails before it stalls guest vCPUs.
 2. After `Kernel.Pause` and `Kernel.ReceiveTaskStatesChecked`, `Sandbox.Checkpoint` calls `iouring.QuiesceForSave(ctx, k, 500*time.Millisecond)` strictly before network and `rpcfs` quiescers. Every phase-2 wait (`beginQuiesceCallbacksUntil`, `pauseSQPollUntil`, `waitTaskWorkNotifyIdleUntil`, `waitTimerCallbacksIdleUntil`, `pauseFutexWatcherForSaveUntil`, `waitAsyncIdleUntil`, and `waitWorkersQuiesced`) obeys the phase-2 deadline and rolls back with `ErrCheckpointIOUringBusy` on expiry.
 3. `QuiesceForSave` sets the atomic quiesce bit in `Registry.cbState` and joins every mid-flight foreign `pollCallback.NotifyEvent` call so no netstack or `fdnotifier` goroutine mutates ring or request state during save. New timers armed while `isQuiescing()` is set pause immediately (`timeoutState.paused`).
 4. It pauses live `SQPOLL` pollers (`pauseSQPollUntil`), drains running workers, pauses armed `ktime.SampledTimer` instances, joins in-flight `timeoutListener.NotifyTimer` callbacks (`timerCbMu`), stops and joins every `ParkFutexWait` watcher goroutine (`Registry.futexWatchers`), and drains all `runTaskWorkNotify` and `spawnAsync` goroutines.
@@ -485,9 +485,9 @@ Performance notes: `Registry.cbState` is a single registry-wide atomic word shar
 | Armed readiness | Foreign `NotifyEvent` gated and joined | `waiter.Entry` and `pollCallback` saved in target queue | Full unconditional rescan enqueues every `reqArmed` request (guarding non-ready exited-owner survivors). |
 | Timer | `SampledTimer.Pause()` and `NotifyTimer` joined; new timers armed paused | `ktime.SampledTimer` saved | `SampledTimer.Resume()` in `ResumeAfterSave` or `StartAfterRestore`. |
 | Pending task work | Tasks stopped by `Kernel.Pause` | `Task.taskWork` and `taskCtx` queues saved | `PrepareAfterRestore` rebuilds `pendingTaskWork` and `IORING_SQ_TASKRUN`; runs on next return or `GETEVENTS`. |
-| Worker running, unwound without a side effect | Soft-interrupted, buffer recycled, and requeued with zero progress | Saved as `reqQueued` with `workerQueueSeq` | Restored in FIFO order; dispatched when gate opens. |
+| Worker running, soft-interruptible, unwound without a side effect | Soft-interrupted, buffer recycled, and requeued with zero progress | Saved as `reqQueued` with `workerQueueSeq` | Restored in FIFO order; dispatched when gate opens. |
 | Worker running, partial transfer or marked side effect | Soft-interrupted; completed with the count or `-EINTR` before the save | CQE in ring memory | Guest reaps the CQE. |
-| Worker running, `rpcfs` reply pending or host call stalled | Waited for up to 5 s pre-pause, 500 ms post-pause | Absent (`ErrCheckpointIOUringBusy` if still blocked) | Guest resumes on rollback. |
+| Worker running, not soft-interruptible (for example a `fuse` mutation), `rpcfs` reply pending, or host call stalled | Waited for up to 5 s pre-pause, 500 ms post-pause | Absent (`ErrCheckpointIOUringBusy` if still blocked) | Guest resumes on rollback. |
 | Worker queued | Dispatch gate closed; `workerQueueSeq` stamped | Saved as `reqQueued` | Rebuilt in FIFO order in `PrepareAfterRestore`; dispatched in `StartAfterRestore`. |
 | Futex wait | Watcher stopped and joined; delivered wake completes immediately | `futexPaused=true`; `futex.Manager` empty (`zerovalue`) | Re-armed; a changed word completes with `0` (`FUTEX_WAIT`) or exact changed index `idx` (`FUTEX_WAITV`). |
 | `WAITID` wait | Foreign `NotifyEvent` gated and joined | Entry saved on thread group queue | Rescanned in `ResumeAfterSave` and `StartAfterRestore`. |
@@ -496,28 +496,78 @@ Performance notes: `Registry.cbState` is a single registry-wide atomic word shar
 
 ### 9.2 Soft Interruption of Running Workers
 
-One guest request must not block checkpoint. Quiesce therefore interrupts every running `ClassWorker` body. The engine then reads the body result and a side-effect mark, and it requeues the request or completes it before the save.
+One guest request must not block checkpoint when an interruption can neither lose nor duplicate its effect. Quiesce therefore interrupts a running worker body only when an allowlist proves that an interruption error means zero side effects. Every other running body runs to completion, or it holds checkpoint until the deadline.
 
-`waitWorkersQuiesced` calls `workerPool.interruptForQuiesce` on every pass. It sets `workerContext.quiesceRequeue` and soft-interrupts each running request whose class is `ClassWorker` or whose opcode has `OpCapCheckpointRestartable`. After a soft interruption, `Block`, `BlockOn`, `BlockWithTimeout`, `Done`, and `Interrupted` report an interruption. The `Abandoned` channel stays open: only request cancellation (`ASYNC_CANCEL`, `LINK_TIMEOUT`, owner exit, ring close, and `Shutdown`) closes it through `workerContext.Interrupt`.
+`waitWorkersQuiesced` calls `workerPool.interruptForQuiesce` on every pass and at least every `quiesceRepollInterval` (10 ms), because a body can become interruptible after it starts. It sets `workerContext.quiesceRequeue` and soft-interrupts each running request for which `Request.quiesceInterruptible` is true. After a soft interruption, `Block`, `BlockOn`, `BlockWithTimeout`, `Done`, and `Interrupted` report an interruption. The `Abandoned` channel stays open: only request cancellation (`ASYNC_CANCEL`, `LINK_TIMEOUT`, owner exit, ring close, and `Shutdown`) closes it through `workerContext.Interrupt`.
 
-A body that starts an operation whose effect a peer outside the sandbox can apply calls `MarkSideEffect` on its worker context. `rpcfs` finds this method through the `rpcfs.SideEffectTracker` interface and calls it before each mutating RPC (`Write`, `Create`, `Mkdir`, `Unlink`, `Rmdir`, `Rename`, `Truncate`, `Chmod`, `Utimens`, and `Symlink`). After a soft interruption, `rpcfs` sends no new mutating RPC and returns `ERESTARTSYS`. It waits for the reply of a mutating RPC that it already sent, until the reply arrives or `Abandoned` closes. Read-only RPCs (`Stat`, `Readdir`, `Read`, and `Readlink`) return `ERESTARTSYS` at once, as before. Contexts without `SideEffectTracker` (guest tasks) keep the previous `rpcfs` behavior.
+`Request.quiesceInterruptible` is true in two cases:
+
+- **Idempotent request.** The opcode has `OpCapCheckpointRestartable`, and its `OpDesc.CheckpointRestartable` predicate accepts the request (Q-2). A repeated attempt has the same effect as one attempt, so a requeue is safe after any interruption.
+- **Tracked request.** `OpDesc.QuiesceTracked` returns true. The read and write opcodes declare it, and it is true only when the file is on a filesystem that implements `iouring.SideEffectReporter`. Only `rpcfs` implements it.
+
+#### 9.2.1 Allowlist of Non-Idempotent Worker Opcodes
+
+The table records the audit of each non-idempotent `ClassWorker` opcode against each filesystem. `TestIOUringQuiesceAllowlistAudit` fails when a new opcode declares `QuiesceTracked` or `OpCapCheckpointRestartable` without an entry here.
+
+| Opcode | Soft-Interrupted When | Excluded Elsewhere Because |
+| :--- | :--- | :--- |
+| `WRITE`, `WRITEV`, `WRITE_FIXED`, `WRITEV_FIXED` | The file is on `rpcfs`. | `fuse` forgets a request that the daemon already read. `tmpfs`, `overlay`, `ext4lite`, `hostfs`, and `proc` do not report a partial mutation. A full pipe or socket returns `EAGAIN` and arms poll, so it does not hold a worker. |
+| `READ`, `READV`, `READ_FIXED`, `READV_FIXED` that use the file position | The file is on `rpcfs`. | Another filesystem can advance the position, or a `fuse` daemon can apply a read side effect, before an interruption error. |
+| `OPENAT`, `OPENAT2` with `O_CREAT` or `O_TRUNC` | The target is an existing FIFO on any filesystem. The attempt opens it by dentry without both flags (Section 9.2.2). | Any other target can be created or truncated before an interruption error, for example by `rpcfs` `Create` or `fuse` `FUSE_CREATE`. |
+| `FALLOCATE`, `FTRUNCATE` | Never. | `tmpfs` commits an allocated range, including end-of-file growth, before it checks for an interruption. A requeue after a guest truncate grows the file again. |
+| `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `SYMLINKAT`, `LINKAT` | Never. | The filesystem is unknown until the body resolves the path. A `fuse` daemon can apply the change before an interruption error, and the replay reports `EEXIST` or `ENOENT` for the request's own change. |
+| `FSETXATTR`, `SETXATTR` | Never. | `fuse` forwards the change to the daemon. |
+| Inline opcodes on a worker through `IOSQE_ASYNC`, for example `CLOSE` | Never. | `CLOSE` removes the descriptor before it reports `EINTR`. |
+
+#### 9.2.2 Existing FIFO Open
+
+Linux applies `O_TRUNC` to regular files only, and `O_CREAT` without `O_EXCL` does not change an existing file. An open of an existing FIFO with these flags is therefore equal to the same open without them. That open is in the idempotent class of `openatCheckpointRestartable`.
+
+`openIOUringExistingFIFO` uses this rule when `OPENAT` or `OPENAT2` carries `O_CREAT` or `O_TRUNC` without `O_EXCL`, `O_TMPFILE`, `O_PATH`, or `O_DIRECTORY`. It resolves the path once with `GetDentryAt`, which obeys `O_NOFOLLOW` and the `openat2` resolve flags. It reads the file type with `StatAt` and continues only for `S_IFIFO`. It sets `openatArgs.existingFIFO` and opens the resolved dentry without `O_CREAT` and `O_TRUNC`. As in Linux, the open uses the inode that the lookup found, also when a concurrent rename replaces the path. Each attempt clears `existingFIFO` before it starts, so a later attempt that finds a regular file is not interruptible.
+
+The FIFO open in `kernel/pipe` drops its reader or writer count when it is interrupted, as Linux `fifo_open` does before it returns `-ERESTARTSYS`. A writer open that is interrupted can wake a reader that waits for a writer, as in Linux.
+
+#### 9.2.3 rpcfs Side-Effect Contract
+
+The io_uring worker context implements `rpcfs.SideEffectTracker` (`MarkSideEffect`, `HasSideEffect`, and `Abandoned`). For a caller context that implements it, `rpcfs` obeys these rules:
+
+- It calls `MarkSideEffect` before it sends the first mutating RPC of an operation (`Write`, `Create`, `Mkdir`, `Unlink`, `Rmdir`, `Rename`, `Truncate`, `Chmod`, `Utimens`, and `Symlink`).
+- It sends no first mutating RPC after a soft interruption, and returns `ERESTARTSYS` without a mark.
+- After a mark, every wait of the operation (client acquisition, read-only RPC, and mutating RPC) ignores a soft interruption. The wait ends when the reply arrives or `Abandoned` closes. A soft interruption therefore never splits an operation that started to change remote state.
+- A write stops between chunks after an interruption and reports the count that the peer confirmed. `writeRegularLoop` also stops after an interruption.
+- `OpenAt` sends no `Truncate` after a `Create` that returned an empty file.
+
+Contexts without `SideEffectTracker` (guest tasks) keep the previous `rpcfs` behavior.
+
+#### 9.2.4 Outcome Rules
 
 | Body Outcome After Soft Interruption | Engine Action | Guest-Visible Result |
 | :--- | :--- | :--- |
 | `Issue` not started (gate closed or `quiesceRequeue` set before the body runs) | Requeue with zero progress (any opcode class). | None; the request runs after resume or restore. |
-| Interrupt error (`ErrInterrupted`, `EINTR`, `ERESTARTSYS`, `ERESTARTNOINTR`, `ERESTARTNOHAND`) and no side-effect mark | Recycle a selected provided buffer and requeue with zero progress. | None; this matches a Linux syscall restart after `-ERESTARTSYS`. |
-| Interrupt error after `MarkSideEffect`, opcode without `OpCapCheckpointRestartable` | Complete with `-EINTR` before the save. | `-EINTR`; the marked RPC finished before the body returned, so the CQE and the remote state agree. |
+| Interrupt error (`ErrInterrupted`, `EINTR`, `ERESTARTSYS`, `ERESTARTNOINTR`, `ERESTARTNOHAND`), idempotent request | Recycle a selected provided buffer and requeue. | None; this matches a Linux syscall restart after `-ERESTARTSYS`. |
+| Interrupt error, tracked request without a side-effect mark | Recycle a selected provided buffer and requeue. | None; the filesystem proves that nothing changed. |
+| Interrupt error, tracked request after `MarkSideEffect` | Complete with `-EINTR` before the save. `rpcfs` returns an interruption error after a mark only on abandonment, which cancellation completes first, so this rule is a defensive fallback. | `-EINTR`. |
 | Partial transfer (`Res > 0`) | Complete with the count before the save. | Short count, as for Linux `write(2)` after a signal. |
 | Any other result | Complete normally. | The real result. |
 | Body still running at the deadline | Roll back with `ErrCheckpointIOUringBusy`. | None; the guest resumes. |
 
-The requeue rule depends on the Linux restart contract: a body that returns an interrupt error with zero progress left no side effect. Every `ClassWorker` opcode maps to a restartable Linux syscall (read, write, open, path, xattr, allocation, and sync calls). Upstream Sentry filesystems obey the contract (for example a `pipe` FIFO open, `tmpfs`, and `overlay`). `hostfs` and `ext4lite` never return an interrupt error, because they retry host `EINTR` and do not observe the worker context. `fuse` abandons a request that the guest server already read, queues `FUSE_INTERRUPT`, and the requeued request sends the operation again; upstream gVisor applies the same rule to a syscall stopped for checkpoint. Inline opcodes that run on a worker through `IOSQE_ASYNC` are never soft-interrupted: `CLOSE`, for example, removes the descriptor before it reports `EINTR`.
-
 A soft interruption stays on the worker context for the rest of that attempt, also when the checkpoint rolls back. The body then acts as if a signal interrupted it. For example, a multi-chunk `rpcfs` write past its first chunk completes with the count of the chunks that the peer confirmed.
 
-Invariant S-1: a worker attempt posts at most one outcome, and a soft interruption never discards the reply of an RPC that `MarkSideEffect` recorded. Cancellation always wins over a soft interruption: it closes `Abandoned`, and `rpcfs` then returns `ERESTARTSYS` at once, as before this rule.
+Invariant S-1: a worker attempt posts at most one outcome, and a soft interruption never discards the reply of an RPC that `MarkSideEffect` recorded. Cancellation always wins over a soft interruption: it closes `Abandoned`, and `rpcfs` then returns `ERESTARTSYS` at once.
 
-Checkpoint still fails with `ErrCheckpointIOUringBusy` when a worker is running at the deadline in one of two states. In the first state, an `rpcfs` mutating RPC reached the peer, and the peer did not reply. In the second state, a `hostfs` or `ext4lite` host system call does not return. The guest cannot open either window: `rpcfs` refuses to open FIFOs, sockets, and devices (`ENXIO`), and the serve peer writes regular host files only. A stalled host peer or host disk holds the window open. The engine does not report `-EINTR` in this window, because the peer can still apply the call after the CQE. No policy knob changes this rule: each alternative (report `EIO`, drop the request, or kill the guest) loses or duplicates a guest-visible side effect.
+Invariant S-2: the engine requeues a body that started only on proof of zero side effects. The proof is an idempotent request, or a tracked request on a `SideEffectReporter` filesystem without a mark.
+
+#### 9.2.5 Remaining Busy Window
+
+Checkpoint still fails with `ErrCheckpointIOUringBusy` when a worker is running at the deadline in one of these states:
+
+| State | Who Can Open It | Closes When |
+| :--- | :--- | :--- |
+| A `fuse` daemon holds a non-idempotent request, for example `FUSE_MKDIR`, `FUSE_CREATE`, or `FUSE_WRITE`. | The guest, with its own `fuse` daemon. | The daemon replies. |
+| An `rpcfs` mutating RPC reached the peer, and the peer did not reply. | The host peer only. `rpcfs` refuses to open FIFOs, sockets, and devices (`ENXIO`). | The peer replies. |
+| A `hostfs` or `ext4lite` host system call does not return. | The host disk only. | The host call returns. |
+
+Linux has a similar limit for the `fuse` state: system suspend can fail when the freezer cannot freeze a task that waits for a `fuse` reply. The engine does not report `-EINTR` in any of these states, because the request can still take effect after the CQE. No policy knob changes this rule: each alternative (report `EIO`, drop the request, or kill the guest) loses or duplicates a guest-visible side effect. An idempotent `fuse` request (for example a `READ` at a fixed offset, or `OPENAT` without `O_CREAT` and `O_TRUNC`) is still requeued and sent again after resume, as in upstream gVisor (Q-2).
 
 ### 9.3 Manifest Version 4, Split Restore, and Tighter Limits
 
@@ -826,7 +876,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | `ASYNC_CANCEL` and `REGISTER_SYNC_CANCEL` with `CANCEL_ALL` or `CANCEL_ANY` | Returns the exact count `N` of cancelled requests across poll, timeout, futex, waitid, and worker targets. | Linux v6.12 `__io_async_cancel` counts `io_try_cancel` calls rather than individual requests and returns `1` for `N` cancelled futex or waitid waiters. |
 | Cross-process fixed-buffer borrow across registering group exit | An active fixed-buffer request in a live thread group retains a transient `MemoryManager` reference (`bufMM`) on the exiting registering group until that request completes, preserving `CLONE_BUFFERS` semantics. | Pinned physical pages outlive the registering `mm_struct` without holding an `mm_users` reference. |
 | Multishot `POLL_ADD` on an `epoll` fd watching the ring's own `eventfd` | `vfs.EpollInstance` drops `eventUringWake`, so multishot re-fires until `cq_entries` fills and stops; the guest consumes only its own CPU. | Linux forwards `EPOLL_URING_WAKE` through `ep_poll_callback` and switches the poll to one-shot on the first self-wakeup. |
-| Checkpoint with a blocked worker | Quiesce soft-interrupts every running `ClassWorker` body (Section 9.2). A body that unwinds without a side effect is requeued; a partial or marked body completes with its count or `-EINTR` before the save. Checkpoint fails with `ErrCheckpointIOUringBusy` after the 5 s timeout, and the guest resumes, only while an `rpcfs` mutating RPC waits for a peer reply or a `hostfs` or `ext4lite` host call stalls; the guest cannot open that window. An interrupted `fuse` request is sent again after resume, as in upstream gVisor. | CRIU freezes user threads and cannot checkpoint active `io_uring` instances natively. |
+| Checkpoint with a blocked worker | Quiesce soft-interrupts a running worker only when Section 9.2 proves that an interruption error means zero side effects: an idempotent request, an `rpcfs` read or write, or an open of an existing FIFO. Such a body is requeued, or it completes with its count before the save. Every other body runs on; if it still runs after the 5 s timeout, checkpoint fails with `ErrCheckpointIOUringBusy` and the guest resumes. A guest `fuse` daemon that holds a non-idempotent request keeps this window open until it replies; otherwise only a stalled `rpcfs` peer or host call opens it (Section 9.2.5). | CRIU freezes user threads and cannot checkpoint active `io_uring` instances natively. |
 | `Kernel.Pause` while a task closes a ring with a non-interruptibly blocked worker | Known limit (pre-existing): `Ring.Release` waits on `inflightWG` and `stopSQPoll` uninterruptibly, so `Kernel.Pause` can hang until a worker blocked in a non-interruptible host call returns before checkpoint can proceed or time out. | Linux closes ring descriptors asynchronously without a userspace-visible global pause barrier. |
 
 ---
@@ -1303,7 +1353,9 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 | `TestQuiesceInterruptsAndRequeuesRestartableWorker`, `TestQuiesceRapidResumeAndReQuiesceRestartableWorker`, `TestQuiescePreservesDeliveredFutexWake` | Restart-safe worker requeue, rapid resume/re-quiesce synchronization, and delivered `FUTEX_WAKE` preservation under `-race`. |
 | `TestQuiescePausesTimerArmedByInflightAsyncHelper`, `TestQuiesceReturnsErrBusyWhenConvergenceExhausted`, `TestQuiesceStressConcurrentTimersPollsFutexesWorkers` | Verified quiesce convergence (`assertQuiescedLocked`), pausing timers armed during quiesce, pass-exhaustion rollback, and `liveEngineGoroutines() == 0` under stress. |
 | `TestIOUringQ2RPCFSApplyThenStallWriteNoDoubleApply`, `TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST`, `TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled` | Real-`rpcfs` reply wait for an applied-then-stalled `WRITE` and `O_CREAT|O_EXCL` (busy, then exactly one remote call), soft requeue of an `f_pos` `READ`, plus `IOSQE_BUFFER_SELECT` buffer recycle across repeated quiesce cycles. |
-| `TestQuiesceSoftInterruptRequeuesNonRestartableWorker`, `TestQuiesceSoftInterruptCompletesEINTRAfterSideEffect`, `TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel`, `TestQuiesceDoesNotSoftInterruptInlineOpOnWorker` | Soft interruption of non-idempotent workers (Section 9.2): requeue without a side effect, `-EINTR` after `MarkSideEffect`, cancellation that closes `Abandoned`, and no soft interruption of an inline opcode body on a worker. |
+| `TestQuiesceSoftInterruptRequeuesUnmarkedTrackedWorker`, `TestQuiesceSoftInterruptCompletesEINTRAfterSideEffect`, `TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel`, `TestQuiesceDoesNotSoftInterruptInlineOpOnWorker`, `TestQuiesceDoesNotSoftInterruptUntrackedNonIdempotentWorker` | Soft interruption rules (Section 9.2): requeue of a tracked body without a mark, `-EINTR` after `MarkSideEffect`, cancellation that closes `Abandoned`, and no soft interruption of an inline or untracked non-idempotent body. |
+| `TestIOUringQuiesceAllowlistAudit`, `TestIOUringQuiesceTrackedRejectsLocalFiles` | The registered opcode table matches the Section 9.2.1 allowlist, and real `tmpfs` and pipe files do not report side effects. |
+| `TestIOUringCheckpointFUSEMkdirNotRequeued`, `TestRPCFSCreateExclTruncNotSplitBySoftInterrupt` | A `MKDIRAT` that a real `fuse` daemon already applied is not requeued (no second `FUSE_MKDIR`, no `EEXIST`); a soft interruption after a real local-peer `Create` does not split `OPENAT(O_CREAT|O_EXCL|O_TRUNC)`. |
 | `TestMutatingRPCWaitsForReplyAfterSoftInterrupt`, `TestMutatingRPCNotSentAfterSoftInterrupt`, `TestMutatingRPCAbandonedOnCancel` | `rpcfs` keeps a sent mutating RPC until its reply, sends no new one after a soft interruption, and abandons on cancellation. |
 | `TestIOUringCheckpointFIFOCreateOpenRequeuedAcrossRestore`, `TestIOUringRPCFSMultiChunkWriteStopsAtChunkBoundary`, `TestE2EIOUringCheckpointFIFOCreateWorker` | A guest `OPENAT(O_WRONLY|O_CREAT|O_TRUNC)` on a FIFO without a reader no longer vetoes checkpoint and completes once after restore; a soft-interrupted multi-chunk `rpcfs` `WRITE` completes with the confirmed count and sends no further chunk. |
 | `TestIOUringReadyBetweenQuiesceAndSaveAllArmedClasses`, `TestIOUringCheckpointRestoreReferenceAuditAndExitLeak` | Ready-between-quiesce-and-save for all 5 armed classes (`LeaveRunning` and restore) and pre/post reference audit + L-1 exit cleanup. |

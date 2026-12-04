@@ -30,15 +30,19 @@ import (
 // rpcfs, so the worker context satisfies the interface structurally.
 type sideEffectTracker interface {
 	MarkSideEffect()
+	HasSideEffect() bool
 	Abandoned() <-chan struct{}
 }
 
-// TestQuiesceSoftInterruptRequeuesNonRestartableWorker verifies Section 9.2:
-// a non-idempotent ClassWorker body (no OpCapCheckpointRestartable) blocked in
-// an interruptible wait unwinds with zero progress and no side-effect mark, so
-// quiesce requeues it instead of returning ErrBusy, and it runs once more after
-// resume.
-func TestQuiesceSoftInterruptRequeuesNonRestartableWorker(t *testing.T) {
+// alwaysTracked stands for an opcode whose file is on a filesystem that
+// reports side effects (iouring.SideEffectReporter).
+func alwaysTracked(*Request) bool { return true }
+
+// TestQuiesceSoftInterruptRequeuesUnmarkedTrackedWorker verifies Section 9.2:
+// a tracked non-idempotent ClassWorker body blocked in an interruptible wait
+// unwinds with zero progress and no side-effect mark, so quiesce requeues it
+// instead of returning ErrBusy, and it runs once more after resume.
+func TestQuiesceSoftInterruptRequeuesUnmarkedTrackedWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, k, _, _ := newTestEnv(t, "iouring-soft-requeue")
 		var params linux.IOUringParams
@@ -58,8 +62,9 @@ func TestQuiesceSoftInterruptRequeuesNonRestartableWorker(t *testing.T) {
 			ring:        r,
 			skipSuccess: true,
 			desc: OpDesc{
-				Name:  "NON_IDEMPOTENT_FIFO_OPEN",
-				Class: ClassWorker,
+				Name:           "TRACKED_REMOTE_WRITE",
+				Class:          ClassWorker,
+				QuiesceTracked: alwaysTracked,
 				Issue: func(ic *IssueContext, _ *Request) Result {
 					if attempts.Add(1) == 1 {
 						close(firstEntered)
@@ -126,8 +131,9 @@ func TestQuiesceSoftInterruptCompletesEINTRAfterSideEffect(t *testing.T) {
 			ring: r,
 			SQE:  linux.IOUringSqe{UserData: ud},
 			desc: OpDesc{
-				Name:  "MARKED_REMOTE_MUTATION",
-				Class: ClassWorker,
+				Name:           "MARKED_REMOTE_MUTATION",
+				Class:          ClassWorker,
+				QuiesceTracked: alwaysTracked,
 				Issue: func(ic *IssueContext, _ *Request) Result {
 					attempts.Add(1)
 					tr, ok := ic.Ctx.(sideEffectTracker)
@@ -195,8 +201,9 @@ func TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel(t *testing.T) {
 			ring: r,
 			SQE:  linux.IOUringSqe{UserData: ud},
 			desc: OpDesc{
-				Name:  "REMOTE_REPLY_WAIT",
-				Class: ClassWorker,
+				Name:           "REMOTE_REPLY_WAIT",
+				Class:          ClassWorker,
+				QuiesceTracked: alwaysTracked,
 				Issue: func(ic *IssueContext, _ *Request) Result {
 					tr := ic.Ctx.(sideEffectTracker)
 					tr.MarkSideEffect()
@@ -294,6 +301,68 @@ func TestQuiesceDoesNotSoftInterruptInlineOpOnWorker(t *testing.T) {
 		synctest.Wait()
 		if st := req.state.Load(); st != reqDone {
 			t.Fatalf("req.state = %d, want reqDone (%d)", st, reqDone)
+		}
+	})
+}
+
+// TestQuiesceDoesNotSoftInterruptUntrackedNonIdempotentWorker verifies the
+// Section 9.2 allowlist: a non-idempotent ClassWorker body on a filesystem that
+// does not report side effects (fuse, tmpfs) is never soft-interrupted after
+// Issue starts, because its interruption error does not prove zero side
+// effects. Quiesce waits for it and returns ErrBusy at the deadline.
+func TestQuiesceDoesNotSoftInterruptUntrackedNonIdempotentWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-soft-untracked")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var interrupted atomic.Bool
+		var attempts atomic.Int32
+		req := &Request{
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Name:  "UNTRACKED_MKDIRAT",
+				Class: ClassWorker,
+				Issue: func(ic *IssueContext, _ *Request) Result {
+					if attempts.Add(1) == 1 {
+						close(entered)
+					}
+					if err := ic.Ctx.Block(release); err != nil {
+						interrupted.Store(true)
+						return Result{Err: linuxerr.ERESTARTSYS}
+					}
+					return Result{}
+				},
+			},
+		}
+		req.state.Store(reqIssuing)
+		if !r.registerInflight(req) {
+			t.Fatal("registerInflight failed")
+		}
+		req.dispatchWorker(ctx)
+		<-entered
+
+		if err := PreQuiesceForSave(context.Background(), k, 50*time.Millisecond); !errors.Is(err, ErrBusy) {
+			t.Fatalf("PreQuiesceForSave(untracked non-idempotent worker) = %v, want ErrBusy", err)
+		}
+		if interrupted.Load() {
+			t.Fatal("quiesce soft-interrupted an untracked non-idempotent body")
+		}
+		close(release)
+		synctest.Wait()
+		if st := req.state.Load(); st != reqDone {
+			t.Fatalf("req.state = %d, want reqDone (%d)", st, reqDone)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1", got)
 		}
 	})
 }
