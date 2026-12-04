@@ -1248,7 +1248,14 @@ func (req *Request) runOnWorker() {
 			res = Result{Err: linuxerr.EINTR}
 		}
 	}
-	if req.cancelled.Load() != 0 && linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) {
+	// A cancelled body that unwound with ErrInterrupted or a restart error
+	// (rpcfs returns ERESTARTSYS on Abandoned) made zero progress, unless it
+	// marked a side effect. Such a body posts ECANCELED, or EINTR for a link
+	// timeout (Section 6). A marked body keeps EINTR: its remote outcome is
+	// unknown.
+	isZeroProgressInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||
+		linuxerr.IsRestartError(res.Err)
+	if req.cancelled.Load() != 0 && isZeroProgressInterrupt && !wctx.HasSideEffect() {
 		if req.cancelErrno.Load() != 0 {
 			res = Result{Err: linuxerr.EINTR}
 		} else {

@@ -375,7 +375,7 @@ Ordering obeys Linux semantics. The engine stores successors on the predecessor 
 | `IORING_OP_TIMEOUT` | Completes with `ETIME` at expiry, or with `0` after `off` CQEs post. Supports `ABS`, `BOOTTIME`, `REALTIME`, `ETIME_SUCCESS`, and `MULTISHOT` (`off` repetitions, 0 for infinite). |
 | `IORING_OP_TIMEOUT_REMOVE` | Removes a timeout (`ECANCELED` CQE for it), or re-arms it with `IORING_TIMEOUT_UPDATE` or `IORING_LINK_TIMEOUT_UPDATE`. |
 | `IORING_OP_LINK_TIMEOUT` | Arms when its predecessor leaves the issue site unfinished. Expiry cancels the predecessor (`ECANCELED`, or `EINTR` for a started worker) and posts `ETIME`; earlier completion posts `ECANCELED` for the timeout. |
-| `IORING_OP_ASYNC_CANCEL` | Matches by `user_data` (default), descriptor (`FD`, `FD_FIXED`), opcode (`OP`), any request (`ANY`), and all matches (`ALL`). Returns `0`, a count with `ALL` or `ANY`, `ENOENT`, or `EALREADY` for a running worker. |
+| `IORING_OP_ASYNC_CANCEL` | Matches by `user_data` (default), descriptor (`FD`, `FD_FIXED`), opcode (`OP`), any request (`ANY`), and all matches (`ALL`). Returns `0`, a count with `ALL` or `ANY`, `ENOENT`, or `EALREADY` for a running worker. That worker posts `ECANCELED` when it unwinds with zero progress. It posts `EINTR` after a side-effect mark (Section 9.2.3). |
 | `REGISTER_SYNC_CANCEL` | Same match rules; the caller blocks until the targets complete or the timeout returns `ETIME`. |
 | `REGISTER_CLOCK` | Selects `CLOCK_MONOTONIC` or `CLOCK_BOOTTIME` for enter waits and relative timeouts. |
 
@@ -568,7 +568,7 @@ Contexts without `SideEffectTracker` (guest tasks) keep the previous `rpcfs` beh
 
 A soft interruption stays on the worker context for the rest of that attempt, also when the checkpoint rolls back. The body then acts as if a signal interrupted it. For example, a multi-chunk `rpcfs` write past its first chunk completes with the count of the chunks that the peer confirmed.
 
-Invariant S-1: a worker attempt posts at most one outcome, and a soft interruption never discards the reply of an RPC that `MarkSideEffect` recorded. Cancellation always wins over a soft interruption: it closes `Abandoned`, and `rpcfs` then returns `ERESTARTSYS` at once.
+Invariant S-1: a worker attempt posts at most one outcome, and a soft interruption never discards the reply of an RPC that `MarkSideEffect` recorded. Cancellation always wins over a soft interruption: it closes `Abandoned`, and `rpcfs` then returns `ERESTARTSYS` at once. The engine posts `-ECANCELED` for a cancelled body that unwinds with `ErrInterrupted` or a restart error and no mark. A marked body posts `-EINTR`, because the peer can still apply its RPC.
 
 Invariant S-2: the engine requeues a body that started only on proof of zero side effects. The proof is an idempotent request, or a tracked request on a `SideEffectReporter` filesystem without a mark. A path-based body that resolved its path is requeued only when it changes no state on any inode that the path can name (Section 9.2.1).
 

@@ -251,7 +251,8 @@ func TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker(t *testing.T) {
 // TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel verifies invariant
 // S-1: a soft interruption unblocks Block but keeps Abandoned open, so a body
 // waiting for a remote reply keeps waiting and quiesce returns ErrBusy; a later
-// cancellation closes Abandoned and the request completes with ECANCELED.
+// cancellation closes Abandoned. The body marked a side effect, so its remote
+// outcome is unknown and the request completes with EINTR, not ECANCELED.
 func TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, k, _, _ := newTestEnv(t, "iouring-soft-abandon")
@@ -315,8 +316,8 @@ func TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel(t *testing.T) {
 			t.Fatalf("req.state after cancel = %d, want reqDone (%d)", st, reqDone)
 		}
 		cqes := readAllCQEs(t, r, view)
-		if len(cqes) != 1 || cqes[0].UserData != ud || cqes[0].Res != -int32(linuxerr.ECANCELED.Errno()) {
-			t.Fatalf("CQEs = %+v, want one CQE ud=%#x res=-ECANCELED", cqes, ud)
+		if len(cqes) != 1 || cqes[0].UserData != ud || cqes[0].Res != -int32(linuxerr.EINTR.Errno()) {
+			t.Fatalf("CQEs = %+v, want one CQE ud=%#x res=-EINTR", cqes, ud)
 		}
 	})
 }
