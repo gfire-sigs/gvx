@@ -50,15 +50,17 @@ func init() {
 		Caps:                  iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:                  prepIOUringFixedRW,
 		Issue:                 issueIOUringFixedRead,
+		QuiesceTracked:        ioUringFileQuiesceTracked,
 		CheckpointRestartable: fixedReadCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_WRITE_FIXED, iouring.OpDesc{
-		Name:     "WRITE_FIXED",
-		Class:    iouring.ClassWorker,
-		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio,
-		Prep:     prepIOUringFixedRW,
-		Issue:    issueIOUringFixedWrite,
+		Name:           "WRITE_FIXED",
+		Class:          iouring.ClassWorker,
+		PollMask:       eventMaskWrite,
+		Caps:           iouring.OpCapNeedFile | iouring.OpCapIOPrio,
+		Prep:           prepIOUringFixedRW,
+		Issue:          issueIOUringFixedWrite,
+		QuiesceTracked: ioUringFileQuiesceTracked,
 	})
 	iouring.RegisterOp(linux.IORING_OP_READV_FIXED, iouring.OpDesc{
 		Name:                  "READV_FIXED",
@@ -67,15 +69,17 @@ func init() {
 		Caps:                  iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:                  prepIOUringFixedRWV,
 		Issue:                 issueIOUringFixedRead,
+		QuiesceTracked:        ioUringFileQuiesceTracked,
 		CheckpointRestartable: fixedReadCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_WRITEV_FIXED, iouring.OpDesc{
-		Name:     "WRITEV_FIXED",
-		Class:    iouring.ClassWorker,
-		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapIOPrio,
-		Prep:     prepIOUringFixedRWV,
-		Issue:    issueIOUringFixedWrite,
+		Name:           "WRITEV_FIXED",
+		Class:          iouring.ClassWorker,
+		PollMask:       eventMaskWrite,
+		Caps:           iouring.OpCapNeedFile | iouring.OpCapIOPrio,
+		Prep:           prepIOUringFixedRWV,
+		Issue:          issueIOUringFixedWrite,
+		QuiesceTracked: ioUringFileQuiesceTracked,
 	})
 }
 

@@ -286,7 +286,16 @@ func runCheckpointArmed() error {
 	// waitRestartBlock is saved and restarted across checkpoint/restore.
 	waitDone := make(chan error, 1)
 	go func() {
-		_, errno := rWait.enter(0, 1, ioRingEnterGetEvents, nil, 0)
+		// Linux io_cqring_wait returns EINTR on a pending signal, such as
+		// SIGCHLD from the WAITID child or Go's SIGURG. Retry, as
+		// waitCQETimeout does.
+		var errno syscall.Errno
+		for {
+			_, errno = rWait.enter(0, 1, ioRingEnterGetEvents, nil, 0)
+			if errno != syscall.EINTR {
+				break
+			}
+		}
 		if errno != 0 {
 			waitDone <- fmt.Errorf("rWait enter errno = %v", errno)
 			return
@@ -859,6 +868,122 @@ func runCheckpointFIFOWorker() error {
 		return fmt.Errorf("pipe READ cqe=%+v buf=%q", c, string(pipeBuf[:2]))
 	}
 	fmt.Println("VERIFIED:fifo-worker")
+	return nil
+}
+
+// runCheckpointFIFOCreateWorker covers the checkpoint veto fix: an OPENAT with
+// O_WRONLY|O_CREAT|O_TRUNC blocks on an existing FIFO without a reader. It must
+// not veto checkpoint, and it must truncate no other file. READY proves only
+// the submission. A worker inside the FIFO wait at a save completes with EINTR
+// before it. A worker that had not started is requeued, and after restore it
+// waits for a reader. The probe therefore opens a reader after restore and
+// accepts one CQE that is either EINTR or a descriptor.
+//
+// The guest cannot observe that the worker entered the FIFO wait: every reader
+// open releases the wait. The rename and name reuse case, which requires EINTR,
+// lives in pkg/gvx TestIOUringCheckpointFIFOCreateOpenCompletesEINTR, which
+// waits on InterruptibleWorkers.
+func runCheckpointFIFOCreateWorker() error {
+	fifoPath := fmt.Sprintf("/tmp/iouring-ckpt-fifo-create-%d", os.Getpid())
+	keepPath := fifoPath + ".keep"
+	const keep = "keep"
+	_ = os.Remove(fifoPath)
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		return fmt.Errorf("mkfifo: %w", err)
+	}
+	defer os.Remove(fifoPath)
+	if err := os.WriteFile(keepPath, []byte(keep), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", keepPath, err)
+	}
+	defer os.Remove(keepPath)
+
+	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	if err != nil {
+		return fmt.Errorf("open ring: %w", err)
+	}
+	defer r.Close()
+
+	fifoBytes := append([]byte(fifoPath), 0)
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpOpenat,
+		FD:       -100, // AT_FDCWD
+		Addr:     uint64(uintptr(unsafe.Pointer(&fifoBytes[0]))),
+		Len:      0o644,
+		OpFlags:  unix.O_WRONLY | unix.O_CREAT | unix.O_TRUNC,
+		UserData: 701,
+	})
+	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
+		return fmt.Errorf("submit fifo create open = (%d, %v)", n, errno)
+	}
+
+	fmt.Println("READY:fifo-create-worker")
+	if err := waitContinueLine(); err != nil {
+		return err
+	}
+
+	// A reader releases an open that still waits after restore.
+	rfd, err := unix.Open(fifoPath, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open fifo O_RDONLY: %w", err)
+	}
+	defer unix.Close(rfd)
+
+	var got []ioUringCQE
+	deadline := time.Now().Add(10 * time.Second)
+	for len(got) == 0 {
+		head, tail := r.cqHead(), r.cqTail()
+		if head == tail {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timed out waiting for the FIFO create open CQE")
+			}
+			extTS := kernelTimespec{Sec: 0, Nsec: 50_000_000}
+			arg := ioUringGeteventsArg{Ts: uint64(uintptr(unsafe.Pointer(&extTS)))}
+			_, _ = r.enter(0, 1, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
+			continue
+		}
+		for head != tail {
+			got = append(got, r.readCQE(head))
+			head++
+			r.setCQHead(head)
+		}
+	}
+	if len(got) != 1 || got[0].UserData != 701 {
+		return fmt.Errorf("FIFO create open CQEs = %+v, want one CQE ud=701", got)
+	}
+	switch res := got[0].Res; {
+	case res == -int32(unix.EINTR):
+		// Quiesce interrupted the FIFO wait before a save.
+	case res >= 0:
+		// The worker was requeued and the reader released it.
+		if err := unix.Close(int(res)); err != nil {
+			return fmt.Errorf("close opened fifo fd %d: %w", res, err)
+		}
+	default:
+		return fmt.Errorf("FIFO create open res = %d, want -EINTR or a descriptor", res)
+	}
+
+	raw, err := os.ReadFile(keepPath)
+	if err != nil || string(raw) != keep {
+		return fmt.Errorf("%s = (%q, %v), want %q (no other file truncated)", keepPath, raw, err, keep)
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(fifoPath, &st); err != nil {
+		return fmt.Errorf("lstat fifo: %w", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFIFO {
+		return fmt.Errorf("fifo mode = %#o, want S_IFIFO", st.Mode)
+	}
+	// No writer is left: the reader sees end of file rather than EAGAIN.
+	if n, err := unix.Read(rfd, make([]byte, 4)); n != 0 || err != nil {
+		return fmt.Errorf("read fifo = (%d, %v), want end of file (no writer left)", n, err)
+	}
+
+	// A duplicate completion would arrive in the same window.
+	time.Sleep(100 * time.Millisecond)
+	if head, tail := r.cqHead(), r.cqTail(); head != tail {
+		return fmt.Errorf("extra CQE after the FIFO create open: %+v", r.readCQE(head))
+	}
+	fmt.Println("VERIFIED:fifo-create-worker")
 	return nil
 }
 

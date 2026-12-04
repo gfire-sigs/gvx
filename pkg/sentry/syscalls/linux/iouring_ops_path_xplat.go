@@ -23,6 +23,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/pipe"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
@@ -129,6 +130,7 @@ func init() {
 		Prep:                  prepIOUringOpenat,
 		Issue:                 issueIOUringOpenat,
 		CheckpointRestartable: openatCheckpointRestartable,
+		QuiesceAbortableWait:  pipe.IsFIFOOpenWait,
 	})
 	iouring.RegisterOp(linux.IORING_OP_STATX, iouring.OpDesc{
 		Name:  "STATX",
@@ -144,6 +146,7 @@ func init() {
 		Prep:                  prepIOUringOpenat2,
 		Issue:                 issueIOUringOpenat,
 		CheckpointRestartable: openatCheckpointRestartable,
+		QuiesceAbortableWait:  pipe.IsFIFOOpenWait,
 	})
 	iouring.RegisterOp(linux.IORING_OP_RENAMEAT, iouring.OpDesc{
 		Name:  "RENAMEAT",
@@ -338,7 +341,9 @@ func getIOUringPathOperation(
 // openatCheckpointRestartable permits checkpoint requeue only when OPENAT or
 // OPENAT2 carries none of O_CREAT, O_TRUNC, or O_TMPFILE so interrupting an
 // in-flight open cannot trigger duplicate creation, spurious EEXIST, or double
-// truncation (Q-2).
+// truncation (Q-2). A requeued open resolves its path again. Such an open
+// changes no inode state, so the inode that the path names at the requeue is
+// an outcome that a later submission also produces.
 func openatCheckpointRestartable(req *iouring.Request) bool {
 	args, ok := req.Args().(*openatArgs)
 	if !ok || args == nil {
@@ -459,6 +464,8 @@ func issueIOUringOpenat(ic *iouring.IssueContext, req *iouring.Request) iouring.
 	}
 	defer pop.Release(ic.Ctx)
 
+	// A blocking FIFO open waits in pipe.VFSPipe.Open. Checkpoint quiesce may
+	// soft-interrupt that wait (OpDesc.QuiesceAbortableWait, Section 9.2.2).
 	umask := req.Umask()
 	file, err := k.VFS().OpenAt(ic.Ctx, creds, &pop.pop, &vfs.OpenOptions{
 		Flags: args.Flags | linux.O_LARGEFILE,

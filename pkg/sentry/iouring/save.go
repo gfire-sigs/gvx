@@ -43,10 +43,10 @@ type timerPauseTarget struct {
 // PreQuiesceForSave runs phase 1 of the two-phase checkpoint wait before
 // Kernel.Pause so the guest does not stall for the full quiesce timeout when a
 // worker is blocked in a non-interruptible host call (C-2). It closes the
-// sandbox worker dispatch gate, interrupts restart-safe blocking workers so
-// they unwind and requeue (C-1), and waits up to timeout for running workers
-// to reach zero. On timeout or context cancellation it reopens the gate and
-// returns ErrBusy or ctx.Err().
+// sandbox worker dispatch gate, soft-interrupts running ClassWorker bodies so
+// they unwind and requeue or complete (C-1, Section 9.2), and waits up to
+// timeout for running workers to reach zero. On timeout or context
+// cancellation it reopens the gate and returns ErrBusy or ctx.Err().
 func PreQuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) error {
 	if k == nil {
 		return nil
@@ -213,11 +213,11 @@ func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) e
 		if running == 0 {
 			return nil
 		}
-		reg.workers.interruptRestartable()
+		reg.workers.interruptForQuiesce()
 
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			// Re-check once after interruptRestartable in case workers exited.
+			// Re-check once after interruptForQuiesce in case workers exited.
 			if reg.workers.runningCount() == 0 {
 				return nil
 			}
@@ -225,6 +225,9 @@ func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) e
 		}
 
 		timer := time.NewTimer(rem)
+		// A running body can become interruptible after it starts (an OPENAT
+		// that reaches a FIFO open wait), so poll interruptForQuiesce again.
+		repoll := time.NewTimer(min(rem, quiesceRepollInterval))
 		var ctxDone <-chan struct{}
 		if ctx != nil {
 			ctxDone = ctx.Done()
@@ -232,17 +235,26 @@ func waitWorkersQuiesced(ctx goctx.Context, reg *Registry, deadline time.Time) e
 		select {
 		case <-idleCh:
 			timer.Stop()
+			repoll.Stop()
+		case <-repoll.C:
+			timer.Stop()
 		case <-timer.C:
+			repoll.Stop()
 			if reg.workers.runningCount() == 0 {
 				return nil
 			}
 			return ErrBusy
 		case <-ctxDone:
 			timer.Stop()
+			repoll.Stop()
 			return ctx.Err()
 		}
 	}
 }
+
+// quiesceRepollInterval bounds how long waitWorkersQuiesced waits before it
+// soft-interrupts running workers again.
+const quiesceRepollInterval = 10 * time.Millisecond
 
 // waitChanUntil waits for ch to close before deadline or ctx cancellation.
 func waitChanUntil(ctx goctx.Context, ch <-chan struct{}, deadline time.Time) error {

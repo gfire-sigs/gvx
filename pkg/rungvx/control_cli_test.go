@@ -473,6 +473,42 @@ func startMockCLIServer(t *testing.T, caps []string, fn func(ctx context.Context
 	return ep
 }
 
+// TestServeRPCFSCreateObeysOTrunc verifies the rpcfs Create contract on the
+// stream peer: an existing file is truncated in the same open only when the
+// request carries O_TRUNC. Before the fix, the stream peer ignored O_TRUNC, so
+// rpcfs sent a second Truncate after Create that the local peer never needed.
+func TestServeRPCFSCreateObeysOTrunc(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, tc := range []struct {
+		name     string
+		flags    uint32
+		wantSize int64
+	}{
+		{name: "keep.txt", wantSize: 4},
+		{name: "trunc.txt", flags: control.LinuxOTrunc, wantSize: 0},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, tc.name), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resp := serveRPCFSRequest(root, false, 1024, control.RPCFSRequest{Op: "create", Path: "/" + tc.name, Mode: 0o644, Flags: tc.flags})
+		if resp.Errno != 0 || resp.Entry == nil {
+			t.Fatalf("create %s flags %#o = (errno %d, entry %v), want success", tc.name, tc.flags, resp.Errno, resp.Entry)
+		}
+		if resp.Entry.Size != tc.wantSize {
+			t.Fatalf("create %s flags %#o entry size = %d, want %d", tc.name, tc.flags, resp.Entry.Size, tc.wantSize)
+		}
+		st, err := os.Stat(filepath.Join(dir, tc.name))
+		if err != nil || st.Size() != tc.wantSize {
+			t.Fatalf("host %s after create = (%v, %v), want size %d", tc.name, st, err, tc.wantSize)
+		}
+	}
+}
+
 func TestCPHostToGuestEarlyRejectionLargeUploadNoDeadlock(t *testing.T) {
 	ep := startMockCLIServer(t, []string{control.CapFSExport, control.CapFSImport}, func(_ context.Context, stream *control.Stream, req control.RequestEnvelope) error {
 		if req.Method == control.MethodFSStat {

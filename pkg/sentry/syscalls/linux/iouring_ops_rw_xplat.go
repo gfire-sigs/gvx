@@ -67,15 +67,17 @@ func init() {
 		Caps:                  iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect | iouring.OpCapCheckpointRestartable,
 		Prep:                  prepIOUringRW,
 		Issue:                 issueIOUringRead,
+		QuiesceTracked:        ioUringFileQuiesceTracked,
 		CheckpointRestartable: readCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_WRITE, iouring.OpDesc{
-		Name:     "WRITE",
-		Class:    iouring.ClassWorker,
-		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
-		Prep:     prepIOUringRW,
-		Issue:    issueIOUringWrite,
+		Name:           "WRITE",
+		Class:          iouring.ClassWorker,
+		PollMask:       eventMaskWrite,
+		Caps:           iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Prep:           prepIOUringRW,
+		Issue:          issueIOUringWrite,
+		QuiesceTracked: ioUringFileQuiesceTracked,
 	})
 	iouring.RegisterOp(linux.IORING_OP_READV, iouring.OpDesc{
 		Name:                  "READV",
@@ -84,15 +86,17 @@ func init() {
 		Caps:                  iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio | iouring.OpCapBufferSelect | iouring.OpCapCheckpointRestartable,
 		Prep:                  prepIOUringRWV,
 		Issue:                 issueIOUringRead,
+		QuiesceTracked:        ioUringFileQuiesceTracked,
 		CheckpointRestartable: readCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_WRITEV, iouring.OpDesc{
-		Name:     "WRITEV",
-		Class:    iouring.ClassWorker,
-		PollMask: eventMaskWrite,
-		Caps:     iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
-		Prep:     prepIOUringRWV,
-		Issue:    issueIOUringWrite,
+		Name:           "WRITEV",
+		Class:          iouring.ClassWorker,
+		PollMask:       eventMaskWrite,
+		Caps:           iouring.OpCapNeedFile | iouring.OpCapNeedDataIO | iouring.OpCapIOPrio,
+		Prep:           prepIOUringRWV,
+		Issue:          issueIOUringWrite,
+		QuiesceTracked: ioUringFileQuiesceTracked,
 	})
 	iouring.RegisterOp(linux.IORING_OP_FSYNC, iouring.OpDesc{
 		Name:  "FSYNC",
@@ -101,6 +105,16 @@ func init() {
 		Prep:  prepIOUringFsync,
 		Issue: issueIOUringFsync,
 	})
+}
+
+// ioUringFileQuiesceTracked lets checkpoint quiesce soft-interrupt a read or
+// write body whose file is on a filesystem that reports every change with
+// MarkSideEffect (iouring.SideEffectReporter, implemented by rpcfs). The body
+// changes guest-visible state only through that file and the file position,
+// and such a filesystem advances neither before an unmarked interruption
+// error (Section 9.2).
+func ioUringFileQuiesceTracked(req *iouring.Request) bool {
+	return iouring.FileReportsSideEffects(req.File())
 }
 
 // readCheckpointRestartable permits checkpoint requeue only for fixed-offset
@@ -475,6 +489,12 @@ func writeRegularLoop(ctx context.Context, file *vfs.FileDescription, src userme
 		src = src.DropFirst64(n)
 		if err != nil || n == 0 || src.NumBytes() == 0 {
 			return total, err
+		}
+		// A checkpoint quiesce interruption or a cancellation ends the write
+		// with the count already applied instead of starting another
+		// mutation (Section 9.2).
+		if ctx.Interrupted() {
+			return total, nil
 		}
 	}
 }

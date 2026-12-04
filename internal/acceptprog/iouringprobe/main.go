@@ -124,6 +124,12 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("DONE")
+	case "checkpoint-fifo-create-worker":
+		if err := runCheckpointFIFOCreateWorker(); err != nil {
+			fmt.Printf("FAIL checkpoint-fifo-create-worker: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
 	case "checkpoint-two-rings":
 		if err := runCheckpointTwoRings(); err != nil {
 			fmt.Printf("FAIL checkpoint-two-rings: %v\n", err)

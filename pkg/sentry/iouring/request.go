@@ -395,8 +395,37 @@ func (req *Request) IsRegular() bool {
 	return req != nil && req.isRegular
 }
 
-// isCheckpointRestartable reports whether req may be interrupted by checkpoint
-// quiesce and requeued for re-execution without duplicating side effects (Q-2).
+// quiesceClassOf evaluates the quiesce eligibility of req (Section 9.2). Call
+// it only on the worker goroutine before Issue, while req owns its file and
+// arguments.
+func (req *Request) quiesceClassOf() uint32 {
+	var class uint32
+	if req.isCheckpointRestartable() {
+		class |= quiesceClassRestartable
+	}
+	if req.isQuiesceTracked() {
+		class |= quiesceClassTracked
+	}
+	return class
+}
+
+// newRequestWorkerContext returns a worker context for one attempt of req.
+func newRequestWorkerContext(req *Request) *workerContext {
+	wctx := newWorkerContext(&req.id)
+	wctx.abortableWait = req.desc.QuiesceAbortableWait
+	return wctx
+}
+
+// isQuiesceTracked reports whether the opcode of req declares through
+// OpDesc.QuiesceTracked that its body reports every change with
+// MarkSideEffect.
+func (req *Request) isQuiesceTracked() bool {
+	return req != nil && req.desc.QuiesceTracked != nil && req.desc.QuiesceTracked(req)
+}
+
+// isCheckpointRestartable reports whether req is idempotent, so checkpoint
+// quiesce may requeue it after an interruption even when its body recorded a
+// side effect (Q-2).
 func (req *Request) isCheckpointRestartable() bool {
 	if req == nil || req.desc.Caps&OpCapCheckpointRestartable == 0 {
 		return false
@@ -1097,7 +1126,7 @@ func (req *Request) dispatchWorker(ctx context.Context) {
 		req.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
 		return
 	}
-	wctx := newWorkerContext(&req.id)
+	wctx := newRequestWorkerContext(req)
 	req.workerCtx.Store(wctx)
 	if !req.tryQueueFromIssuing() {
 		return
@@ -1128,9 +1157,13 @@ func (req *Request) runOnWorker() {
 	}
 	wctx := req.workerCtx.Load()
 	if wctx == nil {
-		wctx = newWorkerContext(&req.id)
+		wctx = newRequestWorkerContext(req)
 		req.workerCtx.Store(wctx)
 	}
+	// Publish the quiesce eligibility before the gate check below, so either
+	// interruptForQuiesce sees it or this goroutine sees the closed gate.
+	class := req.quiesceClassOf()
+	wctx.quiesceClass.Store(class)
 	// Non-blocking ClassInline opcodes dispatched with IOSQE_ASYNC (such as
 	// ASYNC_CANCEL, POLL_REMOVE, TIMEOUT_REMOVE, CLOSE, EPOLL_CTL) hold a
 	// Ring file reference across Issue and finishFromRunning so no nested
@@ -1173,12 +1206,13 @@ func (req *Request) runOnWorker() {
 		return true
 	}
 	// Close the store-load window between workerPool.openGate launching this
-	// goroutine and workerPool.closeGate + interruptRestartable reading
+	// goroutine and workerPool.closeGate + interruptForQuiesce reading
 	// req.workerCtx before workerCtx.Store(wctx) ran above. Because closeGate
-	// releases wp.mu before interruptRestartable loads workerCtx, and
+	// releases wp.mu before interruptForQuiesce loads workerCtx, and
 	// isGateClosed acquires wp.mu after workerCtx.Store(wctx), at least one
-	// side observes the other.
-	if r != nil && r.registry != nil && req.isCheckpointRestartable() &&
+	// side observes the other. The body has not started, so requeue is safe
+	// for every opcode class.
+	if r != nil && r.registry != nil &&
 		(r.registry.workers.isGateClosed() || wctx.quiesceRequeue.Load() != 0) &&
 		req.cancelled.Load() == 0 {
 		if tryRequeue() {
@@ -1196,20 +1230,41 @@ func (req *Request) runOnWorker() {
 		req.state.Store(reqDone)
 		return
 	}
-	// Checkpoint quiesce requeues idempotent restart-safe blocking workers that
-	// unwound with ErrInterrupted or a VFS-translated EINTR/ERESTART* and zero
-	// partial progress instead of failing the checkpoint with ErrBusy (C-1, Q-2).
+	// Checkpoint quiesce soft-interrupted this body (Section 9.2). A body that
+	// unwound with ErrInterrupted or a VFS-translated EINTR/ERESTART* reported
+	// zero progress; a partial transfer returns Res with a nil Err and
+	// completes below. An idempotent request is requeued (C-1, Q-2). A tracked
+	// request without a MarkSideEffect record changed nothing, so it is
+	// requeued as well. A tracked filesystem returns an interruption error
+	// after a mark only on abandonment, which cancellation handles below; if a
+	// marked body still unwinds here, complete it with EINTR before the save
+	// rather than run it twice. An abortable body (QuiesceAbortableWait) already
+	// resolved its target, so a requeue could reach a different inode; it also
+	// completes with EINTR.
 	isQuiesceInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||
 		linuxerr.Equals(linuxerr.EINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTSYS, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOHAND, res.Err)
-	if req.isCheckpointRestartable() && wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
-		if tryRequeue() {
-			return
+	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
+		if class&quiesceClassRestartable != 0 || (class&quiesceClassTracked != 0 && !wctx.HasSideEffect()) {
+			if tryRequeue() {
+				return
+			}
+		} else {
+			res = Result{Err: linuxerr.EINTR}
 		}
 	}
-	if req.cancelled.Load() != 0 && linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) {
+	// A cancelled body that unwound with ErrInterrupted made zero progress,
+	// unless it marked a side effect. A restart error proves zero progress
+	// only for a tracked body without a mark: rpcfs returns ERESTARTSYS on
+	// Abandoned. An untracked filesystem such as fuse also returns
+	// ERESTARTSYS, but its daemon may already have applied the change, so
+	// translateCQEError posts EINTR. A known zero-progress body posts
+	// ECANCELED, or EINTR for a link timeout (Section 6).
+	isZeroProgressInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||
+		(linuxerr.IsRestartError(res.Err) && class&quiesceClassTracked != 0)
+	if req.cancelled.Load() != 0 && isZeroProgressInterrupt && !wctx.HasSideEffect() {
 		if req.cancelErrno.Load() != 0 {
 			res = Result{Err: linuxerr.EINTR}
 		} else {

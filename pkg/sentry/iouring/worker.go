@@ -154,28 +154,32 @@ func (wp *workerPool) runLoop(req *Request) {
 	}
 }
 
-// interruptRestartable interrupts every currently running worker executing a
-// checkpoint-restartable opcode (C-1) so its goroutine unwinds cleanly and
-// requeues the request without stalling checkpoint.
+// interruptForQuiesce soft-interrupts every running worker whose body checkpoint
+// quiesce may interrupt (Section 9.2), so a blocked body unwinds and either
+// requeues with zero progress or completes before the save instead of stalling
+// checkpoint (C-1).
 //
 // +checklocksexclude:wp.mu
-func (wp *workerPool) interruptRestartable() {
+func (wp *workerPool) interruptForQuiesce() {
 	if wp == nil {
 		return
 	}
+	// Read only the eligibility that each attempt published on its worker
+	// context. A completing request clears its file and arguments without
+	// wp.mu, so the pool never evaluates opcode predicates.
 	wp.mu.Lock()
-	var targets []*Request
+	var targets []*workerContext
 	for req := range wp.runningReqs {
-		if req != nil && req.isCheckpointRestartable() {
-			targets = append(targets, req)
+		if req == nil {
+			continue
+		}
+		if wctx := req.workerCtx.Load(); wctx != nil && wctx.quiesceInterruptible() {
+			targets = append(targets, wctx)
 		}
 	}
 	wp.mu.Unlock()
-	for _, req := range targets {
-		if wctx := req.workerCtx.Load(); wctx != nil {
-			wctx.quiesceRequeue.Store(1)
-			wctx.Interrupt()
-		}
+	for _, wctx := range targets {
+		wctx.interruptForQuiesce()
 	}
 }
 
@@ -298,5 +302,27 @@ func (wp *workerPool) runningCount() int {
 	wp.mu.Lock()
 	n := wp.running
 	wp.mu.Unlock()
+	return n
+}
+
+// interruptibleCount returns the number of running workers whose body
+// checkpoint quiesce may soft-interrupt now (Section 9.2).
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) interruptibleCount() int {
+	if wp == nil {
+		return 0
+	}
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
+	n := 0
+	for req := range wp.runningReqs {
+		if req == nil {
+			continue
+		}
+		if wctx := req.workerCtx.Load(); wctx != nil && wctx.quiesceInterruptible() {
+			n++
+		}
+	}
 	return n
 }
