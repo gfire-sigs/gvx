@@ -668,19 +668,27 @@ func (l *pauseAfterFirstDataListener) unblock() {
 
 type pauseAfterFirstDataConn struct {
 	net.Conn
-	parent *pauseAfterFirstDataListener
-	paused atomic.Bool
+	parent     *pauseAfterFirstDataListener
+	sawDataHdr atomic.Bool
+	paused     atomic.Bool
 }
 
 func (c *pauseAfterFirstDataConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
-	// Pause after flushing the first FrameData frame (the 512-byte manifest tar
-	// header) so Close can set streamAbort before the next tar write begins.
-	if err == nil && len(p) >= control.FrameHeaderSize && control.FrameType(p[0]) == control.FrameData && c.paused.CompareAndSwap(false, true) {
+	if err != nil {
+		return n, err
+	}
+	if len(p) == control.FrameHeaderSize && control.FrameType(p[0]) == control.FrameData {
+		c.sawDataHdr.Store(true)
+		return n, nil
+	}
+	// Pause after flushing the first FrameData payload (the 512-byte manifest
+	// tar header) so Close runs after the client receives a complete frame.
+	if c.sawDataHdr.Load() && c.paused.CompareAndSwap(false, true) {
 		c.parent.enterOnce.Do(func() { close(c.parent.entered) })
 		<-c.parent.release
 	}
-	return n, err
+	return n, nil
 }
 
 // TestControlCheckpointStreamAbortPropagatesCancelErrorToClient aborts an
@@ -1426,4 +1434,151 @@ func TestRunCancelRejectsConcurrentPauseBeforeSIGKILLAndExitsCleanly(t *testing.
 	if err := sb.Close(); err != nil {
 		t.Fatalf("Close after canceled Run: %v", err)
 	}
+}
+
+// TestExtensionControlCheckpointStreamTimeoutReturnsUnexpectedEOFToClient runs
+// a checkpoint-capable extension, pauses the control stream after the first
+// 512-byte tar header frame reaches the client, and lets Close time out so
+// BeginClose closes the TCP connection before FrameCancel can be sent. The
+// control client must see io.ErrUnexpectedEOF rather than a clean 512-byte EOF.
+func TestExtensionControlCheckpointStreamTimeoutReturnsUnexpectedEOFToClient(t *testing.T) {
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("BuildGuestCatELF64: %v", err)
+	}
+	layer, err := testimage.Tar(testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755})
+	if err != nil {
+		t.Fatalf("testimage.Tar: %v", err)
+	}
+	hostDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDir, "ready.txt"), []byte("ready\n"), 0o600); err != nil {
+		t.Fatalf("write ready.txt: %v", err)
+	}
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	pauseLn := newPauseAfterFirstDataListener(rawLn)
+	ext := &closeTestExtension{
+		name:   "ckpt-eof-ext",
+		policy: CheckpointSupported,
+	}
+
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+	var stderr syncBuffer
+
+	cfg := newCheckpointTestConfig(t, t.TempDir())
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.Mounts = []Mount{{Kind: MountBind, HostPath: hostDir, GuestPath: "/mnt/host"}}
+	cfg.Argv = []string{"/bin/cat", "/mnt/host/ready.txt", "/proc/self/fd/0"}
+	cfg.Stdin = stdinR
+	cfg.Stdout = stdout
+	cfg.Stderr = &stderr
+	cfg.Extensions = []Extension{ext}
+	cfg.ControlListener = pauseLn
+	cfg.ControlToken = "test-ext-ctrl-eof-token"
+
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sb.extStopTimeout = 100 * time.Millisecond
+
+	ctrlCtx, cancelCtrl := context.WithCancel(context.Background())
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runCh := make(chan error, 1)
+	ctrlDone := make(chan error, 1)
+	t.Cleanup(func() {
+		pauseLn.unblock()
+		cancelCtrl()
+		cancelRun()
+		sb.mu.Lock()
+		sb.extStopTimeout = 10 * time.Second
+		sb.mu.Unlock()
+		_ = sb.Close()
+	})
+
+	go func() { ctrlDone <- sb.ServeControl(ctrlCtx) }()
+	go func() {
+		_, rErr := sb.Run(runCtx)
+		runCh <- rErr
+	}()
+	stdout.waitForSubstring(t, "ready\n", 15*time.Second)
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	client, err := control.Dial(dialCtx, control.DialOptions{
+		Endpoint: "tcp://" + rawLn.Addr().String(),
+		Token:    cfg.ControlToken,
+	})
+	if err != nil {
+		t.Fatalf("control.Dial: %v", err)
+	}
+	defer client.Close()
+
+	st, err := client.OpenStream(context.Background(), control.MethodCheckpointStream, control.CheckpointStreamRequest{
+		LeaveRunning: false,
+	})
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+	var resp control.CheckpointStreamResponse
+	if err := st.WaitResponse(context.Background(), &resp); err != nil {
+		t.Fatalf("WaitResponse: %v", err)
+	}
+
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	readCh := make(chan readResult, 1)
+	go func() {
+		data, rErr := io.ReadAll(st.ChannelReader(context.Background(), control.ChannelGeneric))
+		readCh <- readResult{data: data, err: rErr}
+	}()
+
+	select {
+	case <-pauseLn.entered:
+	case rr := <-readCh:
+		t.Fatalf("client read finished before first data frame paused: len=%d err=%v", len(rr.data), rr.err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for first checkpoint tar data frame")
+	}
+
+	// Extension Outcome 2 times out and calls BeginClose, closing the TCP socket
+	// before FrameCancel can be sent.
+	if err := sb.Close(); err == nil || !strings.Contains(err.Error(), "did not exit within") {
+		t.Fatalf("first Close = %v, want stop timeout error", err)
+	}
+
+	select {
+	case rr := <-readCh:
+		if rr.err == nil {
+			t.Fatalf("control client read %d bytes with nil error after transport close without FlagEndStream, want io.ErrUnexpectedEOF", len(rr.data))
+		}
+		if !errors.Is(rr.err, io.ErrUnexpectedEOF) {
+			t.Fatalf("control client read err = %v (len=%d), want io.ErrUnexpectedEOF", rr.err, len(rr.data))
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("control client ReadAll did not finish after BeginClose closed TCP socket")
+	}
+
+	pauseLn.unblock()
+	sb.mu.Lock()
+	sb.extStopTimeout = 10 * time.Second
+	sb.mu.Unlock()
+	if err := sb.Close(); err != nil {
+		t.Fatalf("retry Close: %v", err)
+	}
+	select {
+	case <-runCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after retry Close")
+	}
+	cancelCtrl()
+	<-ctrlDone
 }
