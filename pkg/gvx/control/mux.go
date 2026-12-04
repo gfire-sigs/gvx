@@ -991,7 +991,7 @@ func (s *Stream) ReadData(ctx context.Context, ch Channel, dst []byte) (int, err
 		if q.eof {
 			err := s.err
 			s.rxMu.Unlock()
-			if err != nil && !errors.Is(err, ErrStreamClosed) {
+			if err != nil && !errors.Is(err, ErrStreamClosed) && !errors.Is(err, io.EOF) {
 				return 0, err
 			}
 			return 0, io.EOF
@@ -999,6 +999,11 @@ func (s *Stream) ReadData(ctx context.Context, ch Channel, dst []byte) (int, err
 		if s.err != nil {
 			err := s.err
 			s.rxMu.Unlock()
+			// A transport EOF without FlagEndStream means the stream ended
+			// prematurely; return ErrUnexpectedEOF so io.ReadAll reports an error.
+			if errors.Is(err, io.EOF) {
+				return 0, io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
 		waitCh := q.notify
