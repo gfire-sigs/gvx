@@ -47,6 +47,7 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/cpuid"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/memutil"
@@ -373,27 +374,35 @@ func (r *benchRing) push(sqe rawIOUringSQE) {
 	r.sqTail++
 }
 
-// submitAndWait publishes the pushed SQEs and waits for want CQEs, as
-// io_uring_submit_and_wait does in liburing.
+// submitAndWait publishes the pushed SQEs and waits until want CQEs are
+// visible, as io_uring_submit_and_wait does in liburing. An interrupted wait
+// returns the submitted count with fewer CQEs (an SQPOLL ring reports
+// to_submit), so the loop waits again for the rest.
 func (r *benchRing) submitAndWait(toSubmit, want uint32) error {
 	r.rings.store32(r.params.SqOff.Tail, r.sqTail)
 	flags := uint32(linux.IORING_ENTER_GETEVENTS)
 	if r.sqpoll && r.rings.load32(r.params.SqOff.Flags)&linux.IORING_SQ_NEED_WAKEUP != 0 {
 		flags |= linux.IORING_ENTER_SQ_WAKEUP
 	}
-	n, _, err := ioUringEnterXplat(r.task, ioUringEnterNo, arch.SyscallArguments{
-		{Value: uintptr(r.fd)},
-		{Value: uintptr(toSubmit)},
-		{Value: uintptr(want)},
-		{Value: uintptr(flags)},
-	})
-	if err != nil {
-		return fmt.Errorf("io_uring_enter(%d, %d, %#x): %w", toSubmit, want, flags, err)
+	for {
+		n, _, err := ioUringEnterXplat(r.task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(r.fd)},
+			{Value: uintptr(toSubmit)},
+			{Value: uintptr(want)},
+			{Value: uintptr(flags)},
+		})
+		if err != nil && !linuxerr.Equals(linuxerr.EINTR, err) && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
+			return fmt.Errorf("io_uring_enter(%d, %d, %#x): %w", toSubmit, want, flags, err)
+		}
+		if err == nil && !r.sqpoll && toSubmit != 0 && uint32(n) != toSubmit {
+			return fmt.Errorf("io_uring_enter submitted %d SQEs, want %d", n, toSubmit)
+		}
+		toSubmit = 0
+		flags = linux.IORING_ENTER_GETEVENTS
+		if r.rings.load32(r.params.CqOff.Tail)-r.cqHead >= want {
+			return nil
+		}
 	}
-	if !r.sqpoll && uint32(n) != toSubmit {
-		return fmt.Errorf("io_uring_enter submitted %d SQEs, want %d", n, toSubmit)
-	}
-	return nil
 }
 
 // reap consumes n CQEs and checks that each result equals want.

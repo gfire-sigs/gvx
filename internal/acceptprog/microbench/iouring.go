@@ -192,8 +192,10 @@ func (r *ring) push(sqe ioUringSQE) {
 	r.sqTail++
 }
 
-// submitAndWait publishes the pushed SQEs and waits for want CQEs, as
-// io_uring_submit_and_wait does in liburing.
+// submitAndWait publishes the pushed SQEs and waits until want CQEs are
+// visible, as io_uring_submit_and_wait does in liburing. An interrupted wait
+// returns the submitted count with fewer CQEs (Linux does the same; an
+// SQPOLL ring reports to_submit), so the loop waits again for the rest.
 func (r *ring) submitAndWait(toSubmit, want uint32) error {
 	atomic.StoreUint32(word(r.sq, r.p.SQOff.Tail), r.sqTail)
 	flags := uintptr(ioRingEnterGetEvents)
@@ -202,16 +204,21 @@ func (r *ring) submitAndWait(toSubmit, want uint32) error {
 	}
 	for {
 		_, _, errno := syscall.Syscall6(sysIOUringEnter, uintptr(r.fd), uintptr(toSubmit), uintptr(want), flags, 0, 0)
-		if errno == syscall.EINTR {
-			// The SQEs are consumed; only the wait is left.
-			toSubmit = 0
-			continue
-		}
-		if errno != 0 {
+		if errno != 0 && errno != syscall.EINTR {
 			return fmt.Errorf("io_uring_enter(%d, %d): %v", toSubmit, want, errno)
 		}
-		return nil
+		// The SQEs are consumed; only the wait can be left.
+		toSubmit = 0
+		flags = ioRingEnterGetEvents
+		if r.cqReady() >= want {
+			return nil
+		}
 	}
+}
+
+// cqReady returns the number of CQEs that the ring holds for the reader.
+func (r *ring) cqReady() uint32 {
+	return atomic.LoadUint32(word(r.cq, r.p.CQOff.Tail)) - r.cqHead
 }
 
 // reap consumes n CQEs and checks that each result equals want.
