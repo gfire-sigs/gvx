@@ -551,7 +551,7 @@ The io_uring worker context implements `rpcfs.SideEffectTracker` (`MarkSideEffec
 - It admits no new mutating operation after a soft interruption: it returns `ERESTARTSYS` without a mark before that operation's first mutating RPC. An operation admitted earlier keeps its mark and sends its remaining RPCs.
 - After a mark, every wait of the operation (client acquisition, read-only RPC, and mutating RPC) ignores a soft interruption. The wait ends when the reply arrives or `Abandoned` closes. A soft interruption therefore never splits an operation that started to change remote state.
 - A write stops between chunks after an interruption and reports the count that the peer confirmed. `writeRegularLoop` also stops after an interruption.
-- `Client.Create` applies `O_TRUNC` to an existing file in its own open, on the local peer and on the stream peer. `OpenAt` therefore sends no `Truncate` after its own `Create`.
+- `Client.Create` applies `O_TRUNC` to an existing file in its own open, on the local peer and on the stream peer. `OpenAt` therefore sends no `Truncate` after its own `Create`. An older `rungvx mount serve` ignores `O_TRUNC` on the same `gvx-ctrl/2` protocol, so upgrade it together with the sandbox ([`control-protocol.md`](../control-protocol.md)).
 
 Contexts without `SideEffectTracker` (guest tasks) keep the previous `rpcfs` behavior.
 
