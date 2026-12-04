@@ -29,6 +29,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -755,6 +756,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
 	}
+	if s.streamAbort.Load() {
+		return ErrSandboxClosing
+	}
 	if s.hasShapedNATControlTunnel() {
 		return ErrCheckpointNATTunnelActive
 	}
@@ -924,17 +928,53 @@ type bufWriteCloser struct {
 
 func (*bufWriteCloser) Close() error { return nil }
 
+const checkpointTarChunkSize = 256 << 10
+
+type abortableWriter struct {
+	dst   io.Writer
+	abort *atomic.Bool
+}
+
+func (w abortableWriter) Write(p []byte) (int, error) {
+	if w.abort != nil && w.abort.Load() {
+		return 0, ErrSandboxClosing
+	}
+	if len(p) <= checkpointTarChunkSize {
+		return w.dst.Write(p)
+	}
+	total := 0
+	for len(p) > 0 {
+		if w.abort != nil && w.abort.Load() {
+			return total, ErrSandboxClosing
+		}
+		chunk := p
+		if len(chunk) > checkpointTarChunkSize {
+			chunk = chunk[:checkpointTarChunkSize]
+		}
+		n, err := w.dst.Write(chunk)
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return total, nil
+}
+
 // CheckpointStream captures a complete checkpoint bundle in memory (manifest.json,
 // state.img, pages.meta, pages.img) without opening host files under lockdown,
 // then writes it as a tar archive to dst.
 func (s *Sandbox) CheckpointStream(ctx context.Context, opts CheckpointOptions, dst io.Writer) error {
 	return s.checkpointStreamRun(ctx, opts, func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
-		return writeCheckpointTar(dst, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes)
+		return writeCheckpointTar(dst, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes)
 	})
 }
 
-func writeCheckpointTar(dst io.Writer, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
-	tw := tar.NewWriter(dst)
+func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
+	tw := tar.NewWriter(abortableWriter{dst: dst, abort: abort})
 	now := time.Now().UTC()
 	entries := []struct {
 		name string
@@ -946,6 +986,9 @@ func writeCheckpointTar(dst io.Writer, manifestBytes, stateBytes, pagesMetaBytes
 		{checkpointPagesFileName, pagesBytes},
 	}
 	for _, entry := range entries {
+		if abort != nil && abort.Load() {
+			return fmt.Errorf("gvx: write tar header %s: %w", entry.name, ErrSandboxClosing)
+		}
 		if err := tw.WriteHeader(&tar.Header{
 			Name:    entry.name,
 			Mode:    0o600,
@@ -1029,6 +1072,9 @@ func (s *Sandbox) checkpointStreamRun(
 	s.mu.Unlock()
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
+	}
+	if s.streamAbort.Load() {
+		return ErrSandboxClosing
 	}
 	if s.hasShapedNATControlTunnel() {
 		return ErrCheckpointNATTunnelActive

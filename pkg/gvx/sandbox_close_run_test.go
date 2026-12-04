@@ -16,14 +16,20 @@ package gvx
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"z.gfire.dev/gvx/internal/testelf"
 	"z.gfire.dev/gvx/internal/testimage"
 )
 
@@ -139,4 +145,278 @@ func TestSandboxCloseDuringRunTeardownWaitsForRun(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run did not return after Close")
 	}
+}
+
+type stalledStreamWriter struct {
+	writes      atomic.Int32
+	enterOnce   sync.Once
+	entered     chan struct{}
+	releaseOnce sync.Once
+	release     chan struct{}
+}
+
+func newStalledStreamWriter() *stalledStreamWriter {
+	return &stalledStreamWriter{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (w *stalledStreamWriter) Write(p []byte) (int, error) {
+	n := w.writes.Add(1)
+	if n == 1 {
+		w.enterOnce.Do(func() { close(w.entered) })
+		<-w.release
+	}
+	return len(p), nil
+}
+
+func (w *stalledStreamWriter) unblock() {
+	w.releaseOnce.Do(func() { close(w.release) })
+}
+
+// TestSandboxCloseTimesOutDuringStalledCheckpointStreamAndAbortsBetweenWrites
+// stalls CheckpointStream(LeaveRunning=false) on its first writer call, runs
+// concurrent Close calls, verifies timeout and retained resources, unblocks
+// the stalled write to verify early abort before remaining tar writes, and
+// retries Close cleanly.
+func TestSandboxCloseTimesOutDuringStalledCheckpointStreamAndAbortsBetweenWrites(t *testing.T) {
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("BuildGuestCatELF64: %v", err)
+	}
+	layer, err := testimage.Tar(testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755})
+	if err != nil {
+		t.Fatalf("testimage.Tar: %v", err)
+	}
+	hostDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDir, "ready.txt"), []byte("ready\n"), 0o600); err != nil {
+		t.Fatalf("write ready.txt: %v", err)
+	}
+
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+	var stderr syncBuffer
+
+	cfg := newCheckpointTestConfig(t, t.TempDir())
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.Mounts = []Mount{{Kind: MountBind, HostPath: hostDir, GuestPath: "/mnt/host"}}
+	cfg.Argv = []string{"/bin/cat", "/mnt/host/ready.txt", "/proc/self/fd/0"}
+	cfg.Stdin = stdinR
+	cfg.Stdout = stdout
+	cfg.Stderr = &stderr
+
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sb.extStopTimeout = 100 * time.Millisecond
+
+	mf := sb.memFile
+	backing := mf.File()
+	innerPlat := sb.plat
+	var platCloses atomic.Int32
+	sb.plat = memoryLifetimePlatform{
+		Platform: innerPlat,
+		close: func() error {
+			platCloses.Add(1)
+			if closer, ok := innerPlat.(io.Closer); ok {
+				return closer.Close()
+			}
+			return nil
+		},
+	}
+
+	w := newStalledStreamWriter()
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runCh := make(chan error, 1)
+	t.Cleanup(func() {
+		w.unblock()
+		cancelRun()
+		sb.mu.Lock()
+		sb.extStopTimeout = 10 * time.Second
+		sb.mu.Unlock()
+		_ = sb.Close()
+	})
+
+	go func() {
+		_, rErr := sb.Run(runCtx)
+		runCh <- rErr
+	}()
+	stdout.waitForSubstring(t, "ready\n", 15*time.Second)
+
+	streamErrCh := make(chan error, 1)
+	go func() {
+		streamErrCh <- sb.CheckpointStream(context.Background(), CheckpointOptions{LeaveRunning: false}, w)
+	}()
+	select {
+	case <-w.entered:
+	case err := <-streamErrCh:
+		t.Fatalf("CheckpointStream exited before entering writer: %v (stderr=%q)", err, stderr.String())
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for CheckpointStream to enter writer (stderr=%q)", stderr.String())
+	}
+
+	// Launch two concurrent Close calls while CheckpointStream holds ckptMu.
+	closeStart := make(chan struct{})
+	closeErr1 := make(chan error, 1)
+	closeErr2 := make(chan error, 1)
+	go func() {
+		<-closeStart
+		closeErr1 <- sb.Close()
+	}()
+	go func() {
+		<-closeStart
+		closeErr2 <- sb.Close()
+	}()
+	close(closeStart)
+
+	for i, ch := range []chan error{closeErr1, closeErr2} {
+		select {
+		case err := <-ch:
+			if err == nil || !strings.Contains(err.Error(), "did not exit within") {
+				t.Fatalf("concurrent Close[%d] = %v, want stop timeout error", i, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("concurrent Close[%d] hung past stopTimeout while CheckpointStream held ckptMu", i)
+		}
+	}
+
+	// Timeout must retain platform, memory, and mounts while Run is still active.
+	if got := platCloses.Load(); got != 0 {
+		t.Fatalf("Platform.Close called %d times on timeout, want 0", got)
+	}
+	if !mf.IsBackingOpen() {
+		t.Fatal("MemoryFile destroyed on timed-out Close, want retained")
+	}
+	if _, err := backing.Stat(); err != nil {
+		t.Fatalf("backing file closed on timed-out Close: %v", err)
+	}
+	select {
+	case <-sb.runDone:
+		t.Fatal("runDone closed while CheckpointStream writer was still stalled")
+	default:
+	}
+	sb.mu.Lock()
+	retainedPlat := sb.plat != nil
+	retainedRunMF := sb.runMemFile != nil
+	retainedMounts := len(sb.mounts) > 0
+	firstStopDone := sb.stopDone
+	sb.mu.Unlock()
+	if !retainedPlat || !retainedRunMF || !retainedMounts {
+		t.Fatalf("resources not retained on timeout: plat=%t runMemFile=%t mounts=%t", retainedPlat, retainedRunMF, retainedMounts)
+	}
+	if firstStopDone == nil {
+		t.Fatal("stopDone = nil after timed-out Close, want single-flight stop channel")
+	}
+
+	// A retry while the writer is still stalled must join the same stop and time out cleanly.
+	retryErrCh := make(chan error, 1)
+	go func() { retryErrCh <- sb.Close() }()
+	select {
+	case err := <-retryErrCh:
+		if err == nil || !strings.Contains(err.Error(), "did not exit within") {
+			t.Fatalf("stalled retry Close = %v, want stop timeout error", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled retry Close hung past stopTimeout")
+	}
+	sb.mu.Lock()
+	secondStopDone := sb.stopDone
+	sb.mu.Unlock()
+	if secondStopDone != firstStopDone {
+		t.Fatal("stalled retry Close replaced stopDone instead of joining the active stop")
+	}
+	if got := platCloses.Load(); got != 0 {
+		t.Fatalf("Platform.Close called %d times on stalled retry, want 0", got)
+	}
+
+	// Unblock the stalled first write; CheckpointStream must abort before writing
+	// the next tar header or chunk and release ckptMu.
+	w.unblock()
+	select {
+	case err := <-streamErrCh:
+		if !errors.Is(err, ErrSandboxClosing) {
+			t.Fatalf("CheckpointStream after Close = %v, want ErrSandboxClosing", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("CheckpointStream did not return after stalled write unblocked")
+	}
+	if got := w.writes.Load(); got != 1 {
+		t.Fatalf("CheckpointStream issued %d writer calls after Close, want 1 (early abort between writes)", got)
+	}
+
+	// Retry Close after the stalled stream aborts: must join stopDone and runDone
+	// and tear down all resources cleanly.
+	sb.mu.Lock()
+	sb.extStopTimeout = 10 * time.Second
+	sb.mu.Unlock()
+	if err := sb.Close(); err != nil {
+		t.Fatalf("retry Close after stream abort: %v", err)
+	}
+	select {
+	case <-sb.runDone:
+	default:
+		t.Fatal("retry Close returned before runDone closed")
+	}
+	if got := platCloses.Load(); got != 1 {
+		t.Fatalf("Platform.Close called %d times after retry, want 1", got)
+	}
+	assertBackingClosedAfterTeardown(t, "stalled-stream-retry", mf, backing)
+
+	select {
+	case <-runCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after retry Close")
+	}
+
+	// Subsequent Close calls remain idempotent.
+	if err := sb.Close(); err != nil {
+		t.Fatalf("idempotent Close after teardown: %v", err)
+	}
+	if got := platCloses.Load(); got != 1 {
+		t.Fatalf("Platform.Close called %d times after idempotent Close, want 1", got)
+	}
+
+	// Verify writeCheckpointTar chunks payloads above 256 KiB and aborts between chunks.
+	t.Run("abort_between_256KiB_chunks", func(t *testing.T) {
+		var abort atomic.Bool
+		var maxWrite int
+		var chunkWrites int
+		largePages := make([]byte, 2*checkpointTarChunkSize+4096)
+		dst := chunkAbortWriter{
+			onWrite: func(n int) {
+				if n > maxWrite {
+					maxWrite = n
+				}
+				if n == checkpointTarChunkSize {
+					chunkWrites++
+					abort.Store(true)
+				}
+			},
+		}
+		err := writeCheckpointTar(dst, &abort, []byte("{}\n"), []byte("state"), []byte("meta"), largePages)
+		if !errors.Is(err, ErrSandboxClosing) {
+			t.Fatalf("writeCheckpointTar = %v, want ErrSandboxClosing", err)
+		}
+		if maxWrite > checkpointTarChunkSize {
+			t.Fatalf("max write size = %d, want <= %d", maxWrite, checkpointTarChunkSize)
+		}
+		if chunkWrites != 1 {
+			t.Fatalf("256 KiB chunk writes = %d, want 1 (abort before second chunk)", chunkWrites)
+		}
+	})
+}
+
+type chunkAbortWriter struct {
+	onWrite func(n int)
+}
+
+func (w chunkAbortWriter) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite(len(p))
+	}
+	return len(p), nil
 }

@@ -716,7 +716,9 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	s.emitEvent("sandbox", "started", nil)
 
 	doneCh := make(chan struct{})
+	cancelDone := make(chan struct{})
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
 			s.unpauseForShutdown(k, dog)
@@ -743,6 +745,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	k.WaitExited()
 	s.clearRunningKernel()
 	close(doneCh)
+	<-cancelDone
 	k.Pause()
 	s.emitEvent("sandbox", "exited", nil)
 
