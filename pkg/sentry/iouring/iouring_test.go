@@ -78,6 +78,8 @@ func newTestEnv(t *testing.T, name string) (*testContext, *kernel.Kernel, *pgall
 
 	k := &kernel.Kernel{}
 	k.SetMemoryFile(mf)
+	// Runs before mf.Destroy (cleanups run last-in first-out).
+	t.Cleanup(func() { drainTestEngine(k) })
 	userNS := auth.NewRootUserNamespace()
 	creds := auth.NewRootCredentials(userNS)
 	ctx := &testContext{
