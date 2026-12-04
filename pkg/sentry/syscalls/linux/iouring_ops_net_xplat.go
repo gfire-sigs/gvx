@@ -1403,8 +1403,8 @@ func issueIOUringRecv(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	// Linux io_recv tests IORING_RECVSEND_POLL_FIRST before
-	// sock_from_file.
+	// Linux v6.12 io_recv tests IORING_RECVSEND_POLL_FIRST before
+	// sock_from_file (io_uring/net.c:1138-1144).
 	if args.PollFirst && pollFirstDefers(req, &args.Polled) {
 		return iouring.Result{Err: linuxerr.ErrWouldBlock}
 	}
@@ -1733,14 +1733,14 @@ func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	// Linux io_recvmsg tests IORING_RECVSEND_POLL_FIRST before
-	// sock_from_file.
-	if args.PollFirst && pollFirstDefers(req, &args.Polled) {
-		return iouring.Result{Err: linuxerr.ErrWouldBlock}
-	}
+	// Linux v6.12 io_recvmsg resolves the socket before it tests
+	// IORING_RECVSEND_POLL_FIRST (io_uring/net.c:984-990).
 	file, s, err := resolveSocketFile(req)
 	if err != nil {
 		return iouring.Result{Err: err}
+	}
+	if args.PollFirst && pollFirstDefers(req, &args.Polled) {
+		return iouring.Result{Err: linuxerr.ErrWouldBlock}
 	}
 	if args.ControlLen > 0 {
 		if err := checkTaskFDTable(ic, req); err != nil {
