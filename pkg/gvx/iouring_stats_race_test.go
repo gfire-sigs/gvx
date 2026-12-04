@@ -23,16 +23,25 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
 
+// sysClose returns the close(2) number of the host architecture.
+func sysClose() uintptr {
+	if arch.Host == arch.ARM64 {
+		return 57
+	}
+	return 3
+}
+
 // TestIOUringQuiesceProbeRacesNoCompletion runs SandboxStats and
-// PreQuiesceForSave while worker READs on a tmpfs file complete. Under -race
-// it verifies that quiesce reads only the eligibility that each worker
-// attempt publishes. Before the fix, the pool evaluated the opcode predicates,
-// which read Request.File, while finalizeCollect cleared that file on the
-// worker goroutine, and the race detector reported it.
+// PreQuiesceForSave while worker OPENAT, WRITE, and READ requests on a tmpfs
+// file complete. Under -race it verifies that quiesce reads only the
+// eligibility that each worker attempt publishes. Before the fix, the pool
+// evaluated the opcode predicates, which read Request.Args and Request.File,
+// while finalizeCollect cleared them on the worker goroutine.
 func TestIOUringQuiesceProbeRacesNoCompletion(t *testing.T) {
 	const (
 		rounds   = 200
@@ -52,7 +61,7 @@ func TestIOUringQuiesceProbeRacesNoCompletion(t *testing.T) {
 			return err
 		}
 		var err error
-		fileFD, err = q2OpenGuestFile(task, "/data", linux.O_RDONLY)
+		fileFD, err = q2OpenGuestFile(task, "/data", linux.O_RDWR)
 		if err != nil {
 			return err
 		}
@@ -90,25 +99,44 @@ func TestIOUringQuiesceProbeRacesNoCompletion(t *testing.T) {
 
 	var sqTail, cqHead uint32
 	h.run(t, func(task *kernel.Task) error {
+		pathAddr := h.scratch + 1024
+		if _, err := task.CopyOutBytes(pathAddr, append([]byte("/data"), 0)); err != nil {
+			return err
+		}
+		bufAddr := h.scratch + 2048
+		if _, err := task.CopyOutBytes(bufAddr, []byte(fileData)); err != nil {
+			return err
+		}
 		for i := 0; i < rounds; i++ {
-			sqe := linux.IOUringSqe{
-				Opcode:           linux.IORING_OP_READ,
-				Flags:            linux.IOSQE_ASYNC,
-				Fd:               fileFD,
-				OffOrAddrOrCmdOp: 0,
-				AddrOrSpliceOff:  uint64(h.scratch + 2048),
-				Len:              uint32(len(fileData)),
-				UserData:         uint64(i),
+			var (
+				sqe     linux.IOUringSqe
+				opFlags uint32
+			)
+			switch i % 3 {
+			case 0:
+				sqe = linux.IOUringSqe{Opcode: linux.IORING_OP_OPENAT, Fd: linux.AT_FDCWD, AddrOrSpliceOff: uint64(pathAddr)}
+				opFlags = linux.O_RDONLY
+			case 1:
+				sqe = linux.IOUringSqe{Opcode: linux.IORING_OP_WRITE, Fd: fileFD, AddrOrSpliceOff: uint64(bufAddr), Len: uint32(len(fileData))}
+			default:
+				sqe = linux.IOUringSqe{Opcode: linux.IORING_OP_READ, Fd: fileFD, AddrOrSpliceOff: uint64(bufAddr), Len: uint32(len(fileData))}
 			}
-			if err := q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, 0); err != nil {
+			sqe.Flags = linux.IOSQE_ASYNC
+			sqe.UserData = uint64(i)
+			if err := q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, opFlags); err != nil {
 				return err
 			}
 			cqe, err := q2ReapOne(task, ringFD, params, ringsAddr, &cqHead)
 			if err != nil {
 				return err
 			}
-			if cqe.UserData != uint64(i) || cqe.Res != int32(len(fileData)) {
-				return fmt.Errorf("READ %d CQE = %+v, want res=%d", i, cqe, len(fileData))
+			if cqe.UserData != uint64(i) || cqe.Res < 0 {
+				return fmt.Errorf("opcode %d round %d CQE = %+v, want success", sqe.Opcode, i, cqe)
+			}
+			if sqe.Opcode == linux.IORING_OP_OPENAT {
+				if _, err := ckptInvokeSyscall(task, sysClose(), arch.SyscallArguments{{Value: uintptr(cqe.Res)}}); err != nil {
+					return fmt.Errorf("close opened fd %d: %w", cqe.Res, err)
+				}
 			}
 		}
 		return nil
