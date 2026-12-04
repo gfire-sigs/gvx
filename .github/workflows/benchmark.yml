@@ -52,7 +52,9 @@ jobs:
   bench:
     name: bench ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # Only a manual run can add the io_uring axis (96 sandboxes for each
+    # backend at REPEAT=3), so only it gets the longer limit.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 60 || 35 }}
     strategy:
       fail-fast: false
       matrix:
@@ -90,15 +92,16 @@ jobs:
           CGO_ENABLED: "0"
           GVX_E2E_BENCH: "1"
           GVX_E2E_BENCH_REPEAT: ${{ inputs.repeat || '3' }}
-          # A push runs the seven legacy cases with io_uring off (26 sandboxes
-          # for each backend at REPEAT=3). The weekly and manual runs add the
-          # io_uring axis and the io_uring cases (96 sandboxes).
-          GVX_E2E_BENCH_IOURING: ${{ github.event_name == 'push' && 'off' || inputs.iouring || 'both' }}
-          GVX_E2E_BENCH_ONLY: ${{ github.event_name == 'push' && 'getpid,open_close,pipe_pingpong,futex_pingpong,fork_wait,fork_exec_true,shm_sparse_idle' || '' }}
+          # A push and the weekly run use the seven legacy cases with io_uring
+          # off (26 sandboxes for each backend at REPEAT=3). Only a manual run
+          # can add the io_uring axis and the io_uring cases (96 sandboxes).
+          GVX_E2E_BENCH_IOURING: ${{ github.event_name == 'workflow_dispatch' && inputs.iouring || 'off' }}
+          GVX_E2E_BENCH_ONLY: ${{ github.event_name != 'workflow_dispatch' && 'getpid,open_close,pipe_pingpong,futex_pingpong,fork_wait,fork_exec_true,shm_sparse_idle' || '' }}
+          GO_TEST_TIMEOUT: ${{ github.event_name == 'workflow_dispatch' && '50m' || '25m' }}
           GVX_ALLOW_NO_HYPERVISOR: ${{ matrix.allow_no_hv }}
         run: |
           set -o pipefail
-          args=(-count=1 -timeout 50m -v -run TestE2EMicroBench)
+          args=(-count=1 -timeout "$GO_TEST_TIMEOUT" -v -run TestE2EMicroBench)
           if [ "$RUNNER_OS" = macOS ]; then
             args+=(-exec "$PWD/scripts/codesign-exec.sh")
           fi
