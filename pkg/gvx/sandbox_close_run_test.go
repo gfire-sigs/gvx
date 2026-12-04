@@ -977,16 +977,19 @@ func (e *closeTestExtension) Stats() (json.RawMessage, error)   { return nil, ni
 
 type readMatchListener struct {
 	net.Listener
-	match     []byte
-	matchOnce sync.Once
-	matched   chan struct{}
+	match             []byte
+	matchOnce         sync.Once
+	matched           chan struct{}
+	deadlineClearOnce sync.Once
+	deadlineCleared   chan struct{}
 }
 
 func newReadMatchListener(ln net.Listener, match string) *readMatchListener {
 	return &readMatchListener{
-		Listener: ln,
-		match:    []byte(match),
-		matched:  make(chan struct{}),
+		Listener:        ln,
+		match:           []byte(match),
+		matched:         make(chan struct{}),
+		deadlineCleared: make(chan struct{}),
 	}
 }
 
@@ -1009,6 +1012,14 @@ func (c *readMatchConn) Read(p []byte) (int, error) {
 		c.parent.matchOnce.Do(func() { close(c.parent.matched) })
 	}
 	return n, err
+}
+
+func (c *readMatchConn) SetDeadline(t time.Time) error {
+	err := c.Conn.SetDeadline(t)
+	if err == nil && t.IsZero() {
+		c.parent.deadlineClearOnce.Do(func() { close(c.parent.deadlineCleared) })
+	}
+	return err
 }
 
 // TestExtensionCloseTimeoutWithQueuedUnpauseRPCBoundsCloseAndDrainsOnRetry
@@ -1194,6 +1205,119 @@ func TestExtensionCloseTimeoutWithQueuedUnpauseRPCBoundsCloseAndDrainsOnRetry(t 
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after retry Close")
 	}
+	select {
+	case <-ctrlDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeControl did not return after Close")
+	}
+}
+
+// TestCloseWithoutRunUnblocksLegacyCheckpointAndRejectsDirectCheckpointStream
+// verifies that closing a Sandbox that never started Run signals startup
+// waiters before draining ServeControl (so an in-flight legacy v1 checkpoint
+// finishes promptly without hitting Server.Close's 2s fallback) and prevents a
+// subsequent direct CheckpointStream from hanging on kernelReady/runDone.
+func TestCloseWithoutRunUnblocksLegacyCheckpointAndRejectsDirectCheckpointStream(t *testing.T) {
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	matchLn := newReadMatchListener(rawLn, "test-legacy-no-run-token")
+
+	ckptDir := filepath.Join(t.TempDir(), "ckpt")
+	cfg := newCheckpointTestConfig(t, t.TempDir())
+	cfg.CheckpointDir = ckptDir
+	cfg.ControlListener = matchLn
+	cfg.ControlToken = "test-legacy-no-run-token"
+
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctrlCtx, cancelCtrl := context.WithCancel(context.Background())
+	ctrlDone := make(chan error, 1)
+	t.Cleanup(func() {
+		cancelCtrl()
+		_ = sb.Close()
+	})
+	go func() { ctrlDone <- sb.ServeControl(ctrlCtx) }()
+
+	// Send a real legacy v1 JSON checkpoint request while Run has never started.
+	legacyConn, err := net.DialTimeout("tcp", rawLn.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("net.Dial legacy control: %v", err)
+	}
+	defer legacyConn.Close()
+	reqBytes, err := json.Marshal(control.LegacyCheckpointRequest{
+		Token:        cfg.ControlToken,
+		Dir:          ckptDir,
+		LeaveRunning: false,
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy request: %v", err)
+	}
+	if _, err := legacyConn.Write(append(reqBytes, '\n')); err != nil {
+		t.Fatalf("write legacy request: %v", err)
+	}
+
+	select {
+	case <-matchLn.deadlineCleared:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for legacy checkpoint handshake to enter HandleLegacyCheckpoint")
+	}
+	// Let serveLegacyV1 pass validateCheckpointDir and park on kernelReady/runDone.
+	time.Sleep(20 * time.Millisecond)
+	// Give serveLegacyV1 a brief moment to enter HandleLegacyCheckpoint -> Checkpoint.
+	respCh := make(chan control.LegacyCheckpointResponse, 1)
+	respErrCh := make(chan error, 1)
+	go func() {
+		var resp control.LegacyCheckpointResponse
+		if err := json.NewDecoder(legacyConn).Decode(&resp); err != nil {
+			respErrCh <- err
+			return
+		}
+		respCh <- resp
+	}()
+
+	closeErrCh := make(chan error, 1)
+	go func() { closeErrCh <- sb.Close() }()
+	select {
+	case err := <-closeErrCh:
+		if err != nil {
+			t.Fatalf("Close without Run: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Close without Run stalled draining legacy checkpoint handler")
+	}
+
+	select {
+	case resp := <-respCh:
+		if resp.OK {
+			t.Fatal("legacy checkpoint response OK=true on closed never-run sandbox, want false")
+		}
+	case err := <-respErrCh:
+		t.Fatalf("decode legacy checkpoint response: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("legacy checkpoint client did not receive response after Close")
+	}
+
+	// A direct CheckpointStream on the closed never-run sandbox must return
+	// immediately with an error rather than hanging on kernelReady/runDone.
+	directCh := make(chan error, 1)
+	go func() {
+		directCh <- sb.CheckpointStream(context.Background(), CheckpointOptions{}, io.Discard)
+	}()
+	select {
+	case err := <-directCh:
+		if !errors.Is(err, ErrSandboxClosing) {
+			t.Fatalf("direct CheckpointStream on closed never-run sandbox = %v, want ErrSandboxClosing", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("direct CheckpointStream hung on closed never-run sandbox")
+	}
+
+	cancelCtrl()
 	select {
 	case <-ctrlDone:
 	case <-time.After(5 * time.Second):
