@@ -27,9 +27,10 @@ import (
 )
 
 // loopbackTCPPair returns a connected TCP client on 127.0.0.1 and its
-// accepted server end. Zero-copy sends need such a socket: Linux v6.12
-// sets SOCK_SUPPORT_ZC only on TCP and UDP sockets (net/ipv4/tcp.c:474,
-// net/ipv4/udp.c:1612). The task must boot with withIOUringTestNetwork.
+// accepted server end. Zero-copy sends need such a socket: of the gvx
+// netstack sockets, only TCP and UDP get the Linux v6.12 SOCK_SUPPORT_ZC
+// behavior (net/ipv4/tcp.c:474, net/ipv4/udp.c:1612). The task must boot
+// with withIOUringTestNetwork.
 // page is task memory that holds the socket address.
 func loopbackTCPPair(task *kernel.Task, page hostarch.Addr) (client, server int32, err error) {
 	e := &offTaskEnv{argPage: page}

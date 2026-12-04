@@ -748,7 +748,7 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | Fixed install | `IORING_FIXED_FD_NO_CLOEXEC` | M7a |
 | CQE flags | `F_BUFFER`, `F_MORE`, `F_SOCK_NONEMPTY`, `F_NOTIF`; `F_BUF_MORE` never set | M3 to M9 |
 
-`SEND_ZC` copies the payload during the send, posts the result CQE with `F_MORE`, and then posts the `F_NOTIF` CQE. Of the gvx socket providers, only netstack TCP and UDP sockets support zero copy, as Linux `SOCK_SUPPORT_ZC` does. On any other socket, `SEND_ZC` and `SENDMSG_ZC` fail with `EOPNOTSUPP` before `POLL_FIRST` applies, and still post both CQEs. With `SEND_ZC_REPORT_USAGE`, that notification also carries `IORING_NOTIF_USAGE_ZC_COPIED`, because the request never used zero copy. With `SEND_ZC_REPORT_USAGE`, the notification `res` carries `IORING_NOTIF_USAGE_ZC_COPIED`.
+`SEND_ZC` copies the payload during the send, posts the result CQE with `F_MORE`, and then posts the `F_NOTIF` CQE. Of the gvx socket providers, only netstack TCP and UDP sockets support zero copy, as Linux `SOCK_SUPPORT_ZC` does. On any other socket, `SEND_ZC` and `SENDMSG_ZC` fail with `EOPNOTSUPP` before `POLL_FIRST` applies, and still post both CQEs. With `SEND_ZC_REPORT_USAGE`, the notification `res` carries `IORING_NOTIF_USAGE_ZC_COPIED`, both after a copy and after a refused send that never used zero copy.
 
 ### 11.6 Register Opcodes
 
