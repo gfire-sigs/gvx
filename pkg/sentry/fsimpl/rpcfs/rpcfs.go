@@ -150,6 +150,71 @@ func doRPCErr(ctx context.Context, fs *filesystem, fn func(goContext.Context, Cl
 	return err
 }
 
+// SideEffectTracker is implemented by caller contexts that separate a soft
+// interruption from cancellation. The io_uring worker context implements it: a
+// checkpoint quiesce interrupts it softly, and request cancellation closes
+// Abandoned.
+type SideEffectTracker interface {
+	// MarkSideEffect records that the caller started an RPC whose effect the
+	// remote peer can apply, so a later interruption error does not prove
+	// that the operation had no side effect.
+	MarkSideEffect()
+	// Abandoned returns a channel that closes when the caller discards the
+	// result of the current operation.
+	Abandoned() <-chan struct{}
+}
+
+// doMutatingRPC runs an RPC that changes remote state. For a caller context
+// that implements SideEffectTracker, it obeys the Linux restart contract: it
+// returns an interruption error only when the peer received nothing. After an
+// interruption it sends no new request, and it waits for the reply of a request
+// already sent until the reply arrives or the caller abandons the operation.
+// Other contexts (guest tasks) keep the doRPC behavior.
+func doMutatingRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) (T, error)) (T, error) {
+	tracker, ok := ctx.(SideEffectTracker)
+	if !ok {
+		return doRPC(ctx, fs, fn)
+	}
+	var zero T
+	c, release, err := fs.acquireClient(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if ctx.Interrupted() {
+		release()
+		return zero, linuxerr.ERESTARTSYS
+	}
+	tracker.MarkSideEffect()
+	rpcCtx, cancel := goContext.WithCancel(goContext.Background())
+	defer cancel()
+	done := make(chan struct{})
+	var (
+		val     T
+		callErr error
+	)
+	go func() {
+		defer close(done)
+		defer release()
+		val, callErr = fn(rpcCtx, c)
+	}()
+	if err := ctx.Block(done); err != nil {
+		select {
+		case <-done:
+			return val, callErr
+		case <-tracker.Abandoned():
+			return zero, linuxerr.ERESTARTSYS
+		}
+	}
+	return val, callErr
+}
+
+func doMutatingRPCErr(ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) error) error {
+	_, err := doMutatingRPC(ctx, fs, func(c goContext.Context, cli Client) (struct{}, error) {
+		return struct{}{}, fn(c, cli)
+	})
+	return err
+}
+
 // FilesystemType implements vfs.FilesystemType for rpcfs.
 //
 // +stateify savable
@@ -1144,7 +1209,7 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 		return linuxerr.EEXIST
 	}
 	rel := joinRel(parent.path(), name)
-	if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 		return cli.Mkdir(c, rel, uint32(opts.Mode.Permissions()))
 	}); err != nil {
 		return err
@@ -1266,7 +1331,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 					return nil, err
 				}
 				rel := joinRel(cur.path(), name)
-				created, cErr := doRPC(ctx, fs, func(c goContext.Context, cli Client) (Entry, error) {
+				created, cErr := doMutatingRPC(ctx, fs, func(c goContext.Context, cli Client) (Entry, error) {
 					return cli.Create(c, rel, uint32(opts.Mode.Permissions()), opts.Flags)
 				})
 				if cErr != nil {
@@ -1353,7 +1418,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	}
 	if opts.Flags&linux.O_TRUNC != 0 && writable {
 		rel := d.path()
-		if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 			return cli.Truncate(c, rel, 0)
 		}); err != nil {
 			return nil, err
@@ -1433,7 +1498,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return linuxerr.EINVAL
 	}
 
-	if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 		return cli.Rename(c, oldRel, newRel)
 	}); err != nil {
 		return err
@@ -1522,7 +1587,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if e.Mode&linux.S_IFMT != linux.S_IFDIR {
 		return linuxerr.ENOTDIR
 	}
-	if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 		return cli.Rmdir(c, rel)
 	}); err != nil {
 		return err
@@ -1558,7 +1623,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if e.Mode&linux.S_IFMT == linux.S_IFDIR {
 		return linuxerr.EISDIR
 	}
-	if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 		return cli.Unlink(c, rel)
 	}); err != nil {
 		return err
@@ -1632,7 +1697,7 @@ func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, targ
 		return linuxerr.EEXIST
 	}
 	rel := joinRel(parent.path(), name)
-	if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 		return cli.Symlink(c, target, rel)
 	}); err != nil {
 		return err
@@ -1664,7 +1729,7 @@ func (fs *filesystem) setStatDentry(ctx context.Context, creds *auth.Credentials
 	}
 	rel := d.path()
 	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
-		if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 			return cli.Truncate(c, rel, int64(opts.Stat.Size))
 		}); err != nil {
 			return err
@@ -1672,7 +1737,7 @@ func (fs *filesystem) setStatDentry(ctx context.Context, creds *auth.Credentials
 	}
 	if opts.Stat.Mask&linux.STATX_MODE != 0 {
 		newPerm := uint32(opts.Stat.Mode) & 0o7777
-		if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 			return cli.Chmod(c, rel, newPerm)
 		}); err != nil {
 			return err
@@ -1682,7 +1747,7 @@ func (fs *filesystem) setStatDentry(ctx context.Context, creds *auth.Credentials
 	setA := opts.Stat.Mask&linux.STATX_ATIME != 0
 	setM := opts.Stat.Mask&linux.STATX_MTIME != 0
 	if setA || setM {
-		if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 			return cli.Utimens(c, rel, opts.Stat.Atime.ToNsec(), opts.Stat.Mtime.ToNsec(), setA, setM)
 		}); err != nil {
 			return err
@@ -1906,7 +1971,7 @@ func (fd *regularFD) PWrite(ctx context.Context, src usermem.IOSequence, offset 
 		if copied == 0 {
 			return total, copyErr
 		}
-		written, wErr := doRPC(ctx, fd.dentry.fs, func(c goContext.Context, cli Client) (int64, error) {
+		written, wErr := doMutatingRPC(ctx, fd.dentry.fs, func(c goContext.Context, cli Client) (int64, error) {
 			return cli.Write(c, rel, offset+total, buf[:copied])
 		})
 		if written < 0 || written > int64(copied) {
