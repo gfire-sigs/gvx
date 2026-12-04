@@ -437,7 +437,10 @@ func (s *Sandbox) runCloseStop(readyCh, doneCh, stopDone chan struct{}) {
 	}
 }
 
-func (s *Sandbox) closeControlEndpoints() []error {
+// beginCloseControlEndpoints stops accepting new control connections and
+// cancels active endpoints without joining blocked handlers. The drain channel
+// stays on s.controlDrain so a retry joins it before releasing resources.
+func (s *Sandbox) beginCloseControlEndpoints() []error {
 	s.mu.Lock()
 	srv := s.controlSrv
 	s.controlSrv = nil
@@ -450,9 +453,48 @@ func (s *Sandbox) closeControlEndpoints() []error {
 	s.cfg.CheckpointListener = nil
 	s.mu.Unlock()
 
+	if srv != nil {
+		drain := srv.BeginClose()
+		s.mu.Lock()
+		s.controlDrain = drain
+		s.mu.Unlock()
+	}
+
+	var errs []error
+	if ctrlLn != nil {
+		if err := ctrlLn.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+	if ckptLn != nil {
+		if err := ckptLn.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+func (s *Sandbox) closeControlEndpoints() []error {
+	s.mu.Lock()
+	srv := s.controlSrv
+	s.controlSrv = nil
+	drain := s.controlDrain
+	s.controlDrain = nil
+	ctrlLn := s.cfg.ControlListener
+	ckptLn := s.cfg.CheckpointListener
+	if ckptLn == ctrlLn {
+		ckptLn = nil
+	}
+	s.cfg.ControlListener = nil
+	s.cfg.CheckpointListener = nil
+	s.mu.Unlock()
+
 	var errs []error
 	if srv != nil {
 		_ = srv.Close()
+	}
+	if drain != nil {
+		<-drain
 	}
 	if ctrlLn != nil {
 		if err := ctrlLn.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
@@ -475,10 +517,11 @@ func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Du
 	stopErr := s.stopRunForClose(stopTimeout)
 	if stopErr != nil {
 		// Outcome 2: kernel did not stop within timeout. Close extensions with
-		// guestUnmapped=false, close control endpoints, retain platform, memory,
-		// and mounts, and keep Sandbox open for a retryable second Close().
+		// guestUnmapped=false, stop accepting and cancel control endpoints
+		// without joining blocked handlers, retain platform, memory, and
+		// mounts, and keep Sandbox open for a retryable second Close().
 		extErr := s.closeBoundExtensions(false)
-		ctrlErrs := s.closeControlEndpoints()
+		ctrlErrs := s.beginCloseControlEndpoints()
 		allErr := errors.Join(append([]error{stopErr, extErr}, ctrlErrs...)...)
 		s.mu.Lock()
 		s.closing = false
