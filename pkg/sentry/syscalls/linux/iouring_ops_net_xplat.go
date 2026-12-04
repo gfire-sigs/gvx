@@ -1216,10 +1216,18 @@ func finishSendError(ic *iouring.IssueContext, req *iouring.Request, args *sendA
 	}
 	// Linux v6.12 io_uring/net.c:io_send_zc, io_sendmsg_zc, io_sendrecv_fail,
 	// and io_send_zc_cleanup post the error CQE with IORING_CQE_F_MORE
-	// followed by a 0-result IORING_CQE_F_NOTIF CQE on issue-time failures.
+	// followed by an IORING_CQE_F_NOTIF CQE on issue-time failures. The
+	// failed request never used zero copy, so with
+	// IORING_SEND_ZC_REPORT_USAGE the notification reports
+	// IORING_NOTIF_USAGE_ZC_COPIED (io_uring/notif.c:23-24).
 	ic.Ring.PostSendZCError(ic, req, err)
+	var notifRes int32
+	if args.ReportUsage {
+		usageBit := uint32(linux.IORING_NOTIF_USAGE_ZC_COPIED)
+		notifRes = int32(usageBit)
+	}
 	return iouring.Result{
-		Res:      0,
+		Res:      notifRes,
 		Flags:    linux.IORING_CQE_F_NOTIF,
 		LinkFail: true,
 	}

@@ -830,7 +830,10 @@ func TestIOUringSendZCIssueFailuresPostMoreAndNotif(t *testing.T) {
 		}
 
 		// 1. SEND_ZC on a non-socket file with REPORT_USAGE posts -ENOTSOCK|F_MORE
-		// then 0|F_NOTIF (without USAGE_ZC_COPIED because no bytes were copied).
+		// then USAGE_ZC_COPIED|F_NOTIF. The request never used zero copy, and
+		// Linux v6.12 reports that as copied (io_uring/notif.c:23-24).
+		usageBit := uint32(linux.IORING_NOTIF_USAGE_ZC_COPIED)
+		usageCopied := int32(usageBit)
 		regFD, err := openTmpfsFileFD(task, "/not-a-sock", linux.O_CREAT|linux.O_RDWR|linux.O_TRUNC)
 		if err != nil {
 			return err
@@ -850,8 +853,8 @@ func TestIOUringSendZCIssueFailuresPostMoreAndNotif(t *testing.T) {
 		if cqes[0].UserData != 6001 || cqes[0].Res != -int32(linuxerr.ENOTSOCK.Errno()) || cqes[0].Flags != linux.IORING_CQE_F_MORE {
 			return fmt.Errorf("SEND_ZC ENOTSOCK cqe[0] = %+v, want -ENOTSOCK|F_MORE", cqes[0])
 		}
-		if cqes[1].UserData != 6001 || cqes[1].Res != 0 || cqes[1].Flags != linux.IORING_CQE_F_NOTIF {
-			return fmt.Errorf("SEND_ZC ENOTSOCK cqe[1] = %+v, want 0|F_NOTIF", cqes[1])
+		if cqes[1].UserData != 6001 || cqes[1].Res != usageCopied || cqes[1].Flags != linux.IORING_CQE_F_NOTIF {
+			return fmt.Errorf("SEND_ZC ENOTSOCK cqe[1] = %+v, want USAGE_ZC_COPIED|F_NOTIF", cqes[1])
 		}
 
 		// 2. SENDMSG_ZC on a non-socket file posts -ENOTSOCK|F_MORE then 0|F_NOTIF.
@@ -975,8 +978,9 @@ func TestIOUringSendZCIssueFailuresPostMoreAndNotif(t *testing.T) {
 		}
 
 		// 6. AF_UNIX lacks SOCK_SUPPORT_ZC, so SEND_ZC and SENDMSG_ZC post
-		// -EOPNOTSUPP|F_MORE then 0|F_NOTIF (Linux v6.12
-		// io_uring/net.c:1377-1378, 1445-1446).
+		// -EOPNOTSUPP|F_MORE then an F_NOTIF CQE (Linux v6.12
+		// io_uring/net.c:1377-1378, 1445-1446). With REPORT_USAGE, its res
+		// is USAGE_ZC_COPIED; without it, res is 0.
 		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
 			{Value: linux.AF_UNIX},
 			{Value: uintptr(linux.SOCK_STREAM)},
@@ -1000,7 +1004,14 @@ func TestIOUringSendZCIssueFailuresPostMoreAndNotif(t *testing.T) {
 		s6.userData = 6008
 		s7 := liburingPrepSendMsgZC(unixSV[0], msgAddr, 0)
 		s7.userData = 6009
-		for _, s := range []rawIOUringSQE{s6, s7} {
+		s8 := liburingPrepSendMsgZC(unixSV[0], msgAddr, 0)
+		s8.ioPrio = linux.IORING_SEND_ZC_REPORT_USAGE
+		s8.userData = 6010
+		for _, s := range []rawIOUringSQE{s6, s7, s8} {
+			wantNotif := int32(0)
+			if s.ioPrio&linux.IORING_SEND_ZC_REPORT_USAGE != 0 {
+				wantNotif = usageCopied
+			}
 			cqes, err = submitBatchAndWait(ring, []rawIOUringSQE{s}, 2)
 			if err != nil || len(cqes) != 2 {
 				return fmt.Errorf("opcode %d on AF_UNIX = (%+v, %v), want 2 CQEs", s.opcode, cqes, err)
@@ -1008,8 +1019,8 @@ func TestIOUringSendZCIssueFailuresPostMoreAndNotif(t *testing.T) {
 			if cqes[0].UserData != s.userData || cqes[0].Res != -int32(linuxerr.EOPNOTSUPP.Errno()) || cqes[0].Flags != linux.IORING_CQE_F_MORE {
 				return fmt.Errorf("opcode %d on AF_UNIX cqe[0] = %+v, want -EOPNOTSUPP|F_MORE", s.opcode, cqes[0])
 			}
-			if cqes[1].UserData != s.userData || cqes[1].Res != 0 || cqes[1].Flags != linux.IORING_CQE_F_NOTIF {
-				return fmt.Errorf("opcode %d on AF_UNIX cqe[1] = %+v, want 0|F_NOTIF", s.opcode, cqes[1])
+			if cqes[1].UserData != s.userData || cqes[1].Res != wantNotif || cqes[1].Flags != linux.IORING_CQE_F_NOTIF {
+				return fmt.Errorf("user_data %d on AF_UNIX cqe[1] = %+v, want %d|F_NOTIF", s.userData, cqes[1], wantNotif)
 			}
 		}
 		// The refused sends must not deliver data.
