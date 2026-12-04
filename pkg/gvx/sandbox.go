@@ -712,9 +712,25 @@ func (s *Sandbox) Close() error {
 		return s.closeWithExtensions(done, stopTimeout)
 	}
 	s.closing = true
-	s.closed = true
 	done := make(chan struct{})
 	s.closeDone = done
+	// A Run in progress owns the kernel, the MemoryFile, and io_uring until it
+	// returns. Stop it first; on timeout keep every resource so a second
+	// Close can retry, as closeWithExtensions does.
+	if s.runStarted {
+		stopTimeout := s.extStopTimeout
+		s.mu.Unlock()
+		if err := s.stopRunForClose(stopTimeout); err != nil {
+			s.mu.Lock()
+			s.closing = false
+			s.closeErr = err
+			s.mu.Unlock()
+			close(done)
+			return err
+		}
+		s.mu.Lock()
+	}
+	s.closed = true
 	defer func() {
 		s.closing = false
 		s.mu.Unlock()
