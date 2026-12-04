@@ -71,20 +71,26 @@ var offTaskModes = []offTaskMode{
 // progress is cancelled. Every request must complete within offTaskCancelBound
 // after IORING_OP_ASYNC_CANCEL with IORING_ASYNC_CANCEL_ALL.
 const (
-	offTaskQuiet         = 5 * time.Millisecond
-	offTaskBatchBound    = 3 * time.Second
-	offTaskCancelBound   = 5 * time.Second
-	offTaskMaxChains     = 160
-	offTaskSQEntries     = 1024
-	offTaskCQEntries     = 4096
-	offTaskFixedFiles    = 1024
-	offTaskFixedInstall  = 512 // First fixed slot that FIXED_FD_INSTALL uses.
-	offTaskPbufGroup     = 1   // Buffer group of READ_MULTISHOT and BUFFER_SELECT.
-	offTaskPbufCount     = 64
-	offTaskPbufSize      = 64
-	offTaskCellGroup     = 2 // Buffer group of PROVIDE_BUFFERS and REMOVE_BUFFERS cells.
-	offTaskCancelUD      = 0xC0FFEE00
-	offTaskPbufUD        = 0xB0FFEE00
+	offTaskQuiet        = 5 * time.Millisecond
+	offTaskBatchBound   = 3 * time.Second
+	offTaskCancelBound  = 5 * time.Second
+	offTaskMaxChains    = 160
+	offTaskSQEntries    = 1024
+	offTaskCQEntries    = 4096
+	offTaskFixedFiles   = 1024
+	offTaskFixedInstall = 512 // First fixed slot that FIXED_FD_INSTALL uses.
+	// Each cell owns two buffer groups, so no cell consumes the input of
+	// another: offTaskPbufGroup+idx holds offTaskPbufPerCell buffers for
+	// READ_MULTISHOT and BUFFER_SELECT, and offTaskCellGroup+idx serves the
+	// PROVIDE_BUFFERS and REMOVE_BUFFERS cells.
+	offTaskPbufGroup   = 1000
+	offTaskPbufPerCell = 4
+	offTaskPbufSize    = 64
+	offTaskCellGroup   = 2000
+	offTaskCancelUD    = 0xC0FFEE00
+	offTaskSetupUD     = 0xB0FF0000 // Setup SQEs use offTaskSetupUD+i.
+	// offTaskUDBase marks a cell SQE. Bits 24 to 39 hold the batch, bits 8
+	// to 23 the chain, and bits 0 to 7 the SQE index.
 	offTaskUDBase        = uint64(1) << 40
 	offTaskMissingUD     = 0xDEAD0000
 	offTaskMaxLinuxErrno = 133 // EHWPOISON, the largest errno that Linux returns to user space.
@@ -105,7 +111,7 @@ const (
 	cellFutex   = 0x430 // Futex word (zero).
 	cellWaitv   = 0x440 // futex_waitv entry.
 	cellHow     = 0x460 // open_how.
-	cellXName   = 0x480 // Extended attribute name.
+	cellXName   = 0x480 // Extended attribute name, unique to the cell.
 	cellXVal    = 0x4a0 // Extended attribute value.
 	cellFds     = 0x4e0 // Descriptor array.
 	cellInfo    = 0x500 // siginfo for WAITID.
@@ -151,7 +157,19 @@ type offTaskCell struct {
 	idx  int
 	base hostarch.Addr
 	f    matrixFile
+	// want, when set, is the required result of the chain's last SQE.
+	want *int32
 }
+
+// wantRes requires the chain's last SQE to complete with res.
+func (c *offTaskCell) wantRes(res int32) { c.want = &res }
+
+// pbufGroup returns the cell's buffer group for BUFFER_SELECT consumers.
+func (c *offTaskCell) pbufGroup() uint16 { return uint16(offTaskPbufGroup + c.idx) }
+
+// cellGroup returns the cell's buffer group for PROVIDE_BUFFERS and
+// REMOVE_BUFFERS.
+func (c *offTaskCell) cellGroup() uint16 { return uint16(offTaskCellGroup + c.idx) }
 
 func (c *offTaskCell) addr(off uint64) hostarch.Addr { return c.base + hostarch.Addr(off) }
 
@@ -297,7 +315,7 @@ var offTaskBuilders = map[uint8]offTaskOpBuilder{
 	linux.IORING_OP_RECV: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
 		sel := liburingPrepRecv(c.f.fd, 0, 0, 0)
 		sel.flags |= linux.IOSQE_BUFFER_SELECT
-		sel.bufIndex = offTaskPbufGroup
+		sel.bufIndex = c.pbufGroup()
 		return [][]rawIOUringSQE{{liburingPrepRecv(c.f.fd, c.addr(cellData), 64, 0)}, {sel}}, nil
 	},
 	linux.IORING_OP_OPENAT2: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
@@ -321,10 +339,14 @@ var offTaskBuilders = map[uint8]offTaskOpBuilder{
 		}, nil
 	},
 	linux.IORING_OP_PROVIDE_BUFFERS: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
-		return one(liburingPrepProvideBuffers(c.addr(cellPbuf), 64, 1, offTaskCellGroup, uint16(c.idx)))
+		return one(liburingPrepProvideBuffers(c.addr(cellPbuf), 64, 1, c.cellGroup(), 0))
 	},
 	linux.IORING_OP_REMOVE_BUFFERS: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
-		return one(liburingPrepRemoveBuffers(1, offTaskCellGroup))
+		// Provide the buffer that the cell removes, so the result does
+		// not depend on another cell.
+		provide := liburingPrepProvideBuffers(c.addr(cellPbuf), 64, 1, c.cellGroup(), 0)
+		provide.flags |= linux.IOSQE_IO_LINK
+		return [][]rawIOUringSQE{{provide, liburingPrepRemoveBuffers(1, c.cellGroup())}}, nil
 	},
 	linux.IORING_OP_TEE: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
 		rfd, wfd, err := c.helperPipe()
@@ -386,7 +408,7 @@ var offTaskBuilders = map[uint8]offTaskOpBuilder{
 		return one(liburingPrepSendMsgZC(c.f.fd, c.addr(cellMsg), linux.MSG_NOSIGNAL))
 	},
 	linux.IORING_OP_READ_MULTISHOT: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
-		return one(liburingPrepReadMultishot(c.f.fd, 0, 0, offTaskPbufGroup))
+		return one(liburingPrepReadMultishot(c.f.fd, 0, 0, c.pbufGroup()))
 	},
 	linux.IORING_OP_WAITID: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
 		return one(liburingPrepWaitid(linux.P_ALL, 0, c.addr(cellInfo), linux.WEXITED, 0))
@@ -404,12 +426,18 @@ var offTaskBuilders = map[uint8]offTaskOpBuilder{
 		slot := uint32(offTaskFixedInstall + c.idx)
 		// runKind cleared the slot. Linux refuses an io_uring file in a
 		// fixed table with EBADF; the slot then stays empty, and the
-		// opcode fails with EBADF. Any other update error is a setup
+		// opcode must fail with EBADF. Any other update error is a setup
 		// failure.
 		if err := c.env.updateFixedFiles(c.task, slot, []int32{c.f.fd}); err != nil {
 			if !linuxerr.Equals(linuxerr.EBADF, err) || !c.isRing() {
 				return nil, fmt.Errorf("install fd %d in fixed slot %d: %w", c.f.fd, slot, err)
 			}
+			c.wantRes(-int32(linuxerr.EBADF.Errno()))
+		}
+		// Linux io_install_fixed_fd_prep refuses REQ_F_CREDS before it
+		// reads the slot.
+		if c.env.mode.personality {
+			c.wantRes(-int32(linuxerr.EPERM.Errno()))
 		}
 		return one(liburingPrepFixedFDInstall(int32(slot), 0))
 	},
@@ -485,7 +513,7 @@ func (c *offTaskCell) fill() error {
 	le.PutUint64(page[cellWaitv+8:], c.u64(cellFutex))
 	le.PutUint32(page[cellWaitv+16:], linux.FUTEX2_SIZE_U32)
 	// open_how: flags=O_RDONLY, mode=0, resolve=0.
-	copy(page[cellXName:], "user.gvx\x00")
+	copy(page[cellXName:], fmt.Sprintf("user.gvx-%d-%d\x00", c.env.batch, c.idx))
 	copy(page[cellXVal:], "val\x00")
 	le.PutUint32(page[cellFds:], uint32(c.f.fd))
 	if c.f.absPath != "" {
@@ -509,7 +537,7 @@ type offTaskEnv struct {
 	cqHead    uint32
 
 	slab     hostarch.Addr // offTaskMaxChains pages, registered as fixed buffer 0.
-	pbufArea hostarch.Addr // offTaskPbufCount * offTaskPbufSize bytes.
+	pbufArea hostarch.Addr // offTaskPbufPerCell buffers of offTaskPbufSize bytes per cell.
 	argPage  hostarch.Addr // Scratch page for setup syscalls.
 
 	personality uint16
@@ -552,7 +580,7 @@ func newOffTaskEnv(t *testing.T, mode offTaskMode) *offTaskEnv {
 		if e.slab, err = mmapTaskAnonPages(task, offTaskMaxChains); err != nil {
 			return err
 		}
-		if e.pbufArea, err = mmapTaskAnonPages(task, uint64(offTaskPbufCount*offTaskPbufSize)/uint64(hostarch.PageSize)+1); err != nil {
+		if e.pbufArea, err = mmapTaskAnonPages(task, uint64(offTaskMaxChains*offTaskPbufPerCell*offTaskPbufSize)/uint64(hostarch.PageSize)+1); err != nil {
 			return err
 		}
 		flags := uint32(linux.IORING_SETUP_NO_SQARRAY | linux.IORING_SETUP_SUBMIT_ALL | linux.IORING_SETUP_CQSIZE)
@@ -710,6 +738,7 @@ func ignoreMatrixSignals(task *kernel.Task, scratch hostarch.Addr) error {
 type offTaskChain struct {
 	label string
 	sqes  []rawIOUringSQE
+	want  *int32 // Required result of the last SQE, if set.
 	// done counts terminal CQEs per SQE index.
 	done []int
 	res  []int32
@@ -717,11 +746,8 @@ type offTaskChain struct {
 
 // cqeStatus classifies a CQE result.
 func checkCQEResult(res int32) error {
-	if res >= 0 {
-		return nil
-	}
-	errno := -res
-	if errno > offTaskMaxLinuxErrno {
+	// Compare without negating res, which overflows for math.MinInt32.
+	if res < -offTaskMaxLinuxErrno {
 		return fmt.Errorf("res %d is not a Linux errno (kernel-internal or invalid)", res)
 	}
 	return nil
@@ -769,6 +795,7 @@ func (e *offTaskEnv) runKind(t *testing.T, kind offTaskKind) {
 				chains = append(chains, &offTaskChain{
 					label: fmt.Sprintf("op=%d/%s v%d", op, offTaskOpName(op), v),
 					sqes:  e.applyMode(variants[v]),
+					want:  c.want,
 				})
 				if v == len(variants)-1 {
 					break
@@ -798,40 +825,62 @@ func (e *offTaskEnv) applyMode(chain []rawIOUringSQE) []rawIOUringSQE {
 }
 
 func (e *offTaskEnv) provideBuffers(task *kernel.Task) error {
-	// Drop what earlier batches left in the group, then refill it. An
-	// empty group (the first batch, or cells that consumed every buffer)
-	// fails with ENOENT.
-	if res, err := e.submitSync(task, liburingPrepRemoveBuffers(offTaskPbufCount*2, offTaskPbufGroup)); err != nil {
+	// For each cell, empty both of its groups and refill the
+	// BUFFER_SELECT group. A hard link keeps the refill after the ENOENT
+	// of an empty group.
+	var sqes []rawIOUringSQE
+	for idx := 0; idx < offTaskMaxChains; idx++ {
+		g := uint16(offTaskPbufGroup + idx)
+		drop := liburingPrepRemoveBuffers(1<<16-1, g)
+		drop.flags = linux.IOSQE_IO_HARDLINK
+		area := e.pbufArea + hostarch.Addr(idx*offTaskPbufPerCell*offTaskPbufSize)
+		sqes = append(sqes, drop,
+			liburingPrepProvideBuffers(area, offTaskPbufSize, offTaskPbufPerCell, g, 0),
+			liburingPrepRemoveBuffers(1<<16-1, uint16(offTaskCellGroup+idx)))
+	}
+	res, err := e.submitSetup(task, sqes)
+	if err != nil {
 		return err
-	} else if res < 0 && res != -int32(linuxerr.ENOENT.Errno()) {
-		return fmt.Errorf("REMOVE_BUFFERS: errno %d", -res)
 	}
-	res, err := e.submitSync(task, liburingPrepProvideBuffers(e.pbufArea, offTaskPbufSize, offTaskPbufCount, offTaskPbufGroup, 0))
-	if err == nil && res < 0 {
-		err = fmt.Errorf("PROVIDE_BUFFERS: errno %d", -res)
+	enoent := -int32(linuxerr.ENOENT.Errno())
+	for i, r := range res {
+		if r < 0 && (sqes[i].opcode != linux.IORING_OP_REMOVE_BUFFERS || r != enoent) {
+			return fmt.Errorf("setup SQE %d (opcode %d): errno %d", i, sqes[i].opcode, -r)
+		}
 	}
-	return err
+	return nil
 }
 
-// submitSync submits one SQE and returns the result of its CQE.
-func (e *offTaskEnv) submitSync(task *kernel.Task, sqe rawIOUringSQE) (int32, error) {
-	sqe.userData = offTaskPbufUD
-	if err := e.push(task, []rawIOUringSQE{sqe}); err != nil {
-		return 0, err
+// submitSetup submits setup SQEs and returns their results in order. Any
+// other CQE is an error, because it belongs to no request in flight.
+func (e *offTaskEnv) submitSetup(task *kernel.Task, sqes []rawIOUringSQE) ([]int32, error) {
+	for i := range sqes {
+		sqes[i].userData = offTaskSetupUD + uint64(i)
 	}
+	if err := e.push(task, sqes); err != nil {
+		return nil, err
+	}
+	res := make([]int32, len(sqes))
+	done := 0
 	deadline := time.Now().Add(offTaskCancelBound)
-	for time.Now().Before(deadline) {
+	for done < len(sqes) && time.Now().Before(deadline) {
 		cqes, err := e.reap(task, offTaskQuiet)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		for _, cqe := range cqes {
-			if cqe.UserData == offTaskPbufUD {
-				return cqe.Res, nil
+			i := cqe.UserData - offTaskSetupUD
+			if cqe.UserData < offTaskSetupUD || i >= uint64(len(sqes)) {
+				return nil, fmt.Errorf("unexpected CQE during setup: user_data=%#x res=%d flags=%#x", cqe.UserData, cqe.Res, cqe.Flags)
 			}
+			res[i] = cqe.Res
+			done++
 		}
 	}
-	return 0, fmt.Errorf("setup SQE opcode %d did not complete", sqe.opcode)
+	if done < len(sqes) {
+		return nil, fmt.Errorf("%d of %d setup SQEs did not complete", len(sqes)-done, len(sqes))
+	}
+	return res, nil
 }
 
 // push writes SQEs to the SQ ring and submits them.
@@ -898,7 +947,19 @@ func (e *offTaskEnv) cqTail(task *kernel.Task) (uint32, error) {
 	return hostarch.ByteOrder.Uint32(buf[:]), nil
 }
 
-func offTaskUD(chain, sqe int) uint64 { return offTaskUDBase | uint64(chain)<<8 | uint64(sqe) }
+func offTaskUD(batch, chain, sqe int) uint64 {
+	return offTaskUDBase | uint64(batch&0xffff)<<24 | uint64(chain)<<8 | uint64(sqe)
+}
+
+// offTaskDeterministicOps never wait for an event, so a cell of one of them
+// must complete before the batch is cancelled.
+var offTaskDeterministicOps = map[uint8]bool{
+	linux.IORING_OP_NOP: true, linux.IORING_OP_FILES_UPDATE: true, linux.IORING_OP_PROVIDE_BUFFERS: true,
+	linux.IORING_OP_REMOVE_BUFFERS: true, linux.IORING_OP_FIXED_FD_INSTALL: true, linux.IORING_OP_CLOSE: true,
+	linux.IORING_OP_FADVISE: true, linux.IORING_OP_MADVISE: true, linux.IORING_OP_ASYNC_CANCEL: true,
+	linux.IORING_OP_POLL_REMOVE: true, linux.IORING_OP_TIMEOUT_REMOVE: true, linux.IORING_OP_FUTEX_WAKE: true,
+	linux.IORING_OP_EPOLL_CTL: true, linux.IORING_OP_SOCKET: true, linux.IORING_OP_PIPE: true,
+}
 
 // submitAndCheck submits chains, waits for quiescence, cancels what is left,
 // and checks every completion.
@@ -908,7 +969,7 @@ func (e *offTaskEnv) submitAndCheck(task *kernel.Task, kindName string, chains [
 		ch.done = make([]int, len(ch.sqes))
 		ch.res = make([]int32, len(ch.sqes))
 		for si := range ch.sqes {
-			ch.sqes[si].userData = offTaskUD(ci, si)
+			ch.sqes[si].userData = offTaskUD(e.batch, ci, si)
 			all = append(all, ch.sqes[si])
 		}
 	}
@@ -920,14 +981,17 @@ func (e *offTaskEnv) submitAndCheck(task *kernel.Task, kindName string, chains [
 
 	var problems []string
 	pending := len(all)
+	cancelled, cancelDone := false, false
 	record := func(cqes []linux.IOUringCqe) {
 		for _, cqe := range cqes {
-			if cqe.UserData == offTaskCancelUD || cqe.UserData == offTaskPbufUD {
+			if cqe.UserData == offTaskCancelUD && cancelled && !cancelDone {
+				cancelDone = true
 				continue
 			}
-			ci := int((cqe.UserData &^ offTaskUDBase) >> 8)
+			batch := int(cqe.UserData>>24) & 0xffff
+			ci := int(cqe.UserData>>8) & 0xffff
 			si := int(cqe.UserData & 0xff)
-			if cqe.UserData&offTaskUDBase == 0 || ci >= len(chains) || si >= len(chains[ci].sqes) {
+			if cqe.UserData&^(offTaskUDBase-1) != offTaskUDBase || batch != e.batch&0xffff || ci >= len(chains) || si >= len(chains[ci].sqes) {
 				problems = append(problems, fmt.Sprintf("unexpected CQE user_data=%#x res=%d flags=%#x", cqe.UserData, cqe.Res, cqe.Flags))
 				continue
 			}
@@ -948,9 +1012,10 @@ func (e *offTaskEnv) submitAndCheck(task *kernel.Task, kindName string, chains [
 		}
 	}
 
-	// Phase 1: wait until no worker runs and no CQE arrives for two
-	// consecutive offTaskQuiet periods. Requests that still wait then are
-	// blocked on an event that the batch does not produce.
+	// Phase 1: wait until the kernel has consumed every SQE, no worker
+	// runs, and no CQE arrives for two consecutive offTaskQuiet periods.
+	// Requests that still wait then are blocked on an event that the
+	// batch does not produce.
 	deadline := time.Now().Add(offTaskBatchBound)
 	for idle := 0; pending > 0 && idle < 2 && time.Now().Before(deadline); {
 		cqes, err := e.reap(task, offTaskQuiet)
@@ -958,23 +1023,43 @@ func (e *offTaskEnv) submitAndCheck(task *kernel.Task, kindName string, chains [
 			return err
 		}
 		record(cqes)
-		if len(cqes) == 0 && iouring.SandboxStats(task.Kernel()).Workers == 0 {
+		// The SQPOLL goroutine can lag behind the tail, so a batch is idle
+		// only after the kernel has consumed every SQE.
+		head, err := getUserU32(task, e.ringsAddr+hostarch.Addr(e.params.SqOff.Head))
+		if err != nil {
+			return err
+		}
+		if len(cqes) == 0 && head == e.sqTail && iouring.SandboxStats(task.Kernel()).Workers == 0 {
 			idle++
 		} else {
 			idle = 0
 		}
 	}
 
+	// A deterministic SQE whose predecessors completed must not wait.
+	for _, ch := range chains {
+		for si, d := range ch.done {
+			if d != 0 {
+				continue
+			}
+			if offTaskDeterministicOps[ch.sqes[si].opcode] {
+				problems = append(problems, fmt.Sprintf("%s sqe %d: deterministic opcode %s still waits before cancellation", ch.label, si, offTaskOpName(ch.sqes[si].opcode)))
+			}
+			break
+		}
+	}
+
 	// Phase 2: cancel what still waits and require every request to finish.
 	if pending > 0 {
 		e.stats.timeout += pending
+		cancelled = true
 		cancel := liburingPrepCancel64(0, linux.IORING_ASYNC_CANCEL_ANY|linux.IORING_ASYNC_CANCEL_ALL)
 		cancel.userData = offTaskCancelUD
 		if err := e.push(task, []rawIOUringSQE{cancel}); err != nil {
 			return fmt.Errorf("%s: submit cancel: %w", kindName, err)
 		}
 		deadline := time.Now().Add(offTaskCancelBound)
-		for pending > 0 && time.Now().Before(deadline) {
+		for (pending > 0 || !cancelDone) && time.Now().Before(deadline) {
 			cqes, err := e.reap(task, 50*time.Millisecond)
 			if err != nil {
 				return err
@@ -993,7 +1078,13 @@ func (e *offTaskEnv) submitAndCheck(task *kernel.Task, kindName string, chains [
 		}
 		problems = append(problems, fmt.Sprintf("%d SQEs did not complete within %v after ASYNC_CANCEL_ALL: %s", pending, offTaskCancelBound, strings.Join(stuck, "; ")))
 	}
+	if cancelled && !cancelDone {
+		problems = append(problems, fmt.Sprintf("ASYNC_CANCEL_ALL did not complete within %v", offTaskCancelBound))
+	}
 	for _, ch := range chains {
+		if last := len(ch.res) - 1; ch.want != nil && ch.done[last] != 0 && ch.res[last] != *ch.want {
+			problems = append(problems, fmt.Sprintf("%s sqe %d: res %d, want %d", ch.label, last, ch.res[last], *ch.want))
+		}
 		for si, r := range ch.res {
 			if r < 0 {
 				e.stats.errnos[fmt.Sprintf("%s:%d", offTaskOpName(ch.sqes[si].opcode), -r)]++
