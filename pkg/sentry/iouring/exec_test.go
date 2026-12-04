@@ -116,7 +116,7 @@ func TestRequestCompletionHasSingleWinner(t *testing.T) {
 
 func TestWorkerPoolQueuesBeyondCap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		wp := newWorkerPool(2)
+		wp := newWorkerPool(2, nil)
 
 		var (
 			mu       sync.Mutex

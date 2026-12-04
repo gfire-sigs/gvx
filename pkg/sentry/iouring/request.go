@@ -700,14 +700,11 @@ func (req *Request) spawnCancel() {
 		sctx = context.Background()
 	}
 	hasRef := r != nil && r.vfsfd.TryIncRef()
-	spawn := func(fn func()) {
-		if r != nil && r.registry != nil {
-			r.registry.spawnAsync(fn)
-			return
-		}
-		go fn()
+	var reg *Registry
+	if r != nil {
+		reg = r.registry
 	}
-	spawn(func() {
+	reg.spawnAsync(func() {
 		if hasRef {
 			defer r.vfsfd.DecRef(sctx)
 		}

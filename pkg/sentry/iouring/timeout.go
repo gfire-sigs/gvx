@@ -413,7 +413,7 @@ func (req *Request) armTimeout(ctx context.Context) {
 	}
 
 	listener := &timeoutListener{req: req}
-	timer := ktime.NewSampledTimer(clock, listener)
+	timer := newGatedTimer(clock, listener)
 	ts := &timeoutState{
 		timer:        timer,
 		listener:     listener,
@@ -518,7 +518,7 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 	}
 
 	listener := &timeoutListener{req: lt}
-	timer := ktime.NewSampledTimer(clock, listener)
+	timer := newGatedTimer(clock, listener)
 	ts := &timeoutState{
 		timer:        timer,
 		listener:     listener,

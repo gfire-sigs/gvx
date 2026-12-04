@@ -461,7 +461,7 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		reg = r.registry
 	}
 	reg.registerFutexWatcher(ws)
-	go func() {
+	reg.spawn(goroutineFutexWatcher, func() {
 		defer func() {
 			reg.unregisterFutexWatcher(ws)
 			close(ws.finishCh)
@@ -521,7 +521,7 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 				rearmTimedOutFutexRequest(sctx, r, req, ws)
 			})
 		}
-	}()
+	})
 
 	if req.cancelled.Load() != 0 {
 		if fromSQPoll {
@@ -577,9 +577,7 @@ func (req *Request) ArmThreadGroupWait(tg *kernel.ThreadGroup, mask waiter.Event
 	req.waitCB.req = req
 	req.waitTG = tg
 	req.waitMask = mask
-	req.waitEntry.Init(&req.waitCB, mask)
-	tg.EventRegisterChildren(&req.waitEntry)
-	req.waitRegistered.Store(1)
+	req.registerGatedChildWaiter(tg, mask)
 	return nil
 }
 

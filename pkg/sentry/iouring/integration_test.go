@@ -74,12 +74,9 @@ func armTestFixedPoll(t *testing.T, r *Ring, ud uint64, multishot bool) *Request
 		ownerTaskCtx: newTaskCtx(nil, r.registry),
 	}
 	req.seqAccounted.Store(1)
-	req.waitCB.req = req
-	req.waitEntry.Init(&req.waitCB, pa.pollMask)
-	if err := node.file.EventRegister(&req.waitEntry); err != nil {
-		t.Fatalf("EventRegister: %v", err)
+	if err := req.registerGatedWaiter(node.file, pa.pollMask); err != nil {
+		t.Fatalf("registerGatedWaiter: %v", err)
 	}
-	req.waitRegistered.Store(1)
 	req.state.Store(reqArmed)
 	if !r.registerInflight(req) {
 		t.Fatalf("registerInflight failed")

@@ -678,7 +678,7 @@ func TestQuiesceRescansArmedRequestsOnResume(t *testing.T) {
 		desc:         OpDesc{Name: "ARMED_TEST", Class: ClassPoll},
 	}
 	armed.state.Store(reqArmed)
-	armed.waitRegistered.Store(1)
+	armed.markGatedWaiterRegistered()
 	if !r.registerInflight(armed) {
 		t.Fatal("registerInflight(armed) failed")
 	}
@@ -695,7 +695,7 @@ func TestQuiesceRescansArmedRequestsOnResume(t *testing.T) {
 		desc:         OpDesc{Name: "SURVIVOR_TEST", Class: ClassPoll},
 	}
 	survivor.state.Store(reqArmed)
-	survivor.waitRegistered.Store(1)
+	survivor.markGatedWaiterRegistered()
 	if !r.registerInflight(survivor) {
 		t.Fatal("registerInflight(survivor) failed")
 	}
@@ -1040,7 +1040,7 @@ func TestQuiesceStressConcurrentTimersPollsFutexesWorkers(t *testing.T) {
 		}
 		preq.waitCB.req = preq
 		preq.state.Store(reqArmed)
-		preq.waitRegistered.Store(1)
+		preq.markGatedWaiterRegistered()
 		if !r.registerInflight(preq) {
 			t.Fatalf("iter %d register poll failed", iter)
 		}
@@ -1128,6 +1128,7 @@ func TestQuiesceStressConcurrentTimersPollsFutexesWorkers(t *testing.T) {
 		// iteration starts cleanly.
 		treq.cancel(ctx)
 		freq.cancel(ctx)
+		preq.unregisterWaiterOnce()
 		r.mu.Lock()
 		if r.removeInflightLocked(preq) {
 			r.inflightWG.Done()

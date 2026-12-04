@@ -801,7 +801,7 @@ func (r *Ring) scheduleTaskWorkNotifyMode(signalEventFD bool) {
 	r.deferNotifyPending = true
 	r.notifyActive++
 	r.taskrunMu.Unlock()
-	go r.runTaskWorkNotify()
+	r.registry.spawn(goroutineTaskWorkNotify, r.runTaskWorkNotify)
 }
 
 // +checklocksexclude:r.taskrunMu

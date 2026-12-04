@@ -454,7 +454,7 @@ func (tc *taskCtx) enqueueWithWakeSource(req *Request, fromSelf bool, fromRingEv
 	tc.pushPendingLocked(req)
 	if !tc.registered {
 		tc.registered = true
-		tc.task.RegisterWork(tc)
+		registerTaskWork(tc.task, tc)
 	}
 	wakeCh := tc.enterWakeCh
 	req.finishEnqueue()
@@ -641,7 +641,7 @@ func (tc *taskCtx) requeueRemainder(rem []*Request) {
 	if len(tc.pending) > 0 && !tc.registered {
 		tc.registered = true
 		if tc.task != nil {
-			tc.task.RegisterWork(tc)
+			registerTaskWork(tc.task, tc)
 		}
 	}
 	wakeCh := tc.enterWakeCh

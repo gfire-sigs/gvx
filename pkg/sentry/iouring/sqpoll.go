@@ -456,7 +456,7 @@ func (r *Ring) startSQPoll() {
 	sp.mu.Unlock()
 
 	r.registry.incSQPollActive()
-	go sp.run(nil, stopCh, pauseCh, done)
+	r.registry.spawn(goroutineSQPoll, func() { sp.run(nil, stopCh, pauseCh, done) })
 }
 
 // pauseSQPollUntil cleanly stops a running SQPOLL goroutine for checkpoint
@@ -512,7 +512,7 @@ func (r *Ring) resumeSQPoll() {
 	sp.mu.Unlock()
 
 	r.registry.incSQPollActive()
-	go sp.run(prevDone, stopCh, pauseCh, done)
+	r.registry.spawn(goroutineSQPoll, func() { sp.run(prevDone, stopCh, pauseCh, done) })
 }
 
 // stopSQPoll signals the SQPOLL goroutine to exit and waits until it can no
@@ -1484,12 +1484,8 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 	}
 
 	entry, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp)
-	r.unsavableCQWaiters.Add(1)
-	r.cqQueue.EventRegister(&entry)
-	defer func() {
-		r.cqQueue.EventUnregister(&entry)
-		r.unsavableCQWaiters.Add(-1)
-	}()
+	unregister := registerTransientQueueWaiter(&r.cqQueue, &entry, &r.unsavableCQWaiters)
+	defer unregister()
 	var tc *taskCtx
 	if t != nil {
 		tc = r.registry.acquireTaskCtx(t)

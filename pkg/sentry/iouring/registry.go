@@ -216,6 +216,17 @@ type Registry struct {
 
 	workers *workerPool `state:"nosave"`
 
+	// goroutines counts every live engine goroutine of this sandbox. Each
+	// goroutine starts through Registry.spawn or goroutineTracker.spawn
+	// (spawn.go), so QuiesceForSave and Shutdown wait on one count.
+	goroutines goroutineTracker `state:"nosave"`
+
+	// gatedWaiters counts req.waitEntry registrations made through
+	// registerGatedWaiter or registerGatedChildWaiter (callbacks.go) and not
+	// yet removed by unregisterWaiterOnce. verifyQuiesced matches it against
+	// the requests with waitRegistered set. PrepareAfterRestore rebuilds it.
+	gatedWaiters atomicbitops.Int64 `state:"nosave"`
+
 	// futexMu protects futexWatchers, which tracks every live ParkFutexWait
 	// watcher goroutine from spawn until its final defer after finishFromIssuing
 	// returns so QuiesceForSave and Shutdown never return while a watcher still
@@ -237,7 +248,7 @@ func (reg *Registry) afterLoad(_ context.Context) {
 		reg.tasks = make(map[*kernel.Task]*taskCtx)
 	}
 	reg.mu.Unlock()
-	reg.workers = newWorkerPool(maxW)
+	reg.workers = newWorkerPool(maxW, &reg.goroutines)
 	reg.workers.closeGate()
 	reg.cbState.Store(cbQuiescingBit)
 	reg.restoredPending.Store(1)
@@ -419,13 +430,13 @@ func (reg *Registry) waitTimerCallbacksIdleUntil(ctx context.Context, deadline t
 // +checklocksexclude:reg.asyncMu
 func (reg *Registry) spawnAsync(fn func()) {
 	if reg == nil {
-		go fn()
+		reg.spawn(goroutineAsync, fn)
 		return
 	}
 	reg.asyncMu.Lock()
 	reg.asyncActive++
 	reg.asyncMu.Unlock()
-	go func() {
+	reg.spawn(goroutineAsync, func() {
 		defer func() {
 			reg.asyncMu.Lock()
 			reg.asyncActive--
@@ -436,7 +447,7 @@ func (reg *Registry) spawnAsync(fn func()) {
 			reg.asyncMu.Unlock()
 		}()
 		fn()
-	}()
+	})
 }
 
 // waitAsyncIdle blocks until every goroutine started by spawnAsync has exited.
@@ -488,53 +499,36 @@ func (reg *Registry) waitAsyncIdleUntil(ctx context.Context, deadline time.Time)
 	}
 }
 
-// liveEngineGoroutines returns the total count of active engine goroutines and
-// in-flight foreign callbacks tracked by reg. After QuiesceForSave returns nil,
-// this count must be 0.
+// liveEngineGoroutines returns the count of live engine goroutines plus the
+// foreign callbacks that are running inside the engine. After QuiesceForSave
+// returns nil, this count must be 0.
+//
+// The goroutine part comes from Registry.goroutines, which counts every
+// engine goroutine mechanically (spawn.go). The callback part covers
+// pollCallback.NotifyEvent calls (cbState) and timeoutListener.NotifyTimer
+// calls (timerCbActive) that foreign goroutines run (callbacks.go).
 func (reg *Registry) liveEngineGoroutines() int {
 	if reg == nil {
 		return 0
 	}
-	n := int(reg.sqPollActive.Load())
-	if reg.workers != nil {
-		n += reg.workers.runningCount()
-	}
+	n := reg.goroutines.count(0, true)
 	n += int(reg.cbState.Load() &^ cbQuiescingBit)
 
 	reg.timerCbMu.Lock()
 	n += reg.timerCbActive
 	reg.timerCbMu.Unlock()
-
-	reg.asyncMu.Lock()
-	n += reg.asyncActive
-	reg.asyncMu.Unlock()
-
-	reg.futexMu.Lock()
-	n += len(reg.futexWatchers)
-	reg.futexMu.Unlock()
-
-	reg.mu.Lock()
-	rings := make([]*Ring, 0, len(reg.ringSet))
-	for r := range reg.ringSet {
-		if r != nil {
-			rings = append(rings, r)
-		}
-	}
-	reg.mu.Unlock()
-	for _, r := range rings {
-		n += r.notifyActiveCount()
-	}
 	return n
 }
 
 func newRegistry() *Registry {
 	def := DefaultLimits()
-	return &Registry{
+	reg := &Registry{
 		limits:  def,
 		ringSet: make(map[*Ring]bool),
 		tasks:   make(map[*kernel.Task]*taskCtx),
-		workers: newWorkerPool(def.MaxWorkers),
 	}
+	reg.workers = newWorkerPool(def.MaxWorkers, &reg.goroutines)
+	return reg
 }
 
 func registryFor(k *kernel.Kernel) *Registry {

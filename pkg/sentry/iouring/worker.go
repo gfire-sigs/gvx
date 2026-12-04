@@ -42,16 +42,26 @@ type workerPool struct {
 
 	// +checklocks:mu
 	queue []*Request
+
+	// goroutines tracks each runLoop goroutine (spawn.go). It is immutable
+	// after newWorkerPool and nil only in package tests.
+	goroutines *goroutineTracker
 }
 
-func newWorkerPool(maxWorkers int) *workerPool {
+func newWorkerPool(maxWorkers int, goroutines *goroutineTracker) *workerPool {
 	if maxWorkers <= 0 {
 		maxWorkers = DefaultLimits().MaxWorkers
 	}
 	return &workerPool{
 		maxWorkers:  maxWorkers,
 		runningReqs: make(map[*Request]struct{}),
+		goroutines:  goroutines,
 	}
+}
+
+// startRunLoop starts runLoop for req on a tracked goroutine.
+func (wp *workerPool) startRunLoop(req *Request) {
+	wp.goroutines.spawn(goroutineWorker, func() { wp.runLoop(req) })
 }
 
 // +checklocksexclude:wp.mu
@@ -73,7 +83,7 @@ func (wp *workerPool) setMaxWorkers(n int) {
 			wp.runningReqs = make(map[*Request]struct{})
 		}
 		wp.runningReqs[req] = struct{}{}
-		go wp.runLoop(req)
+		wp.startRunLoop(req)
 	}
 	wp.mu.Unlock()
 }
@@ -94,7 +104,7 @@ func (wp *workerPool) submit(req *Request) {
 		}
 		wp.runningReqs[req] = struct{}{}
 		wp.mu.Unlock()
-		go wp.runLoop(req)
+		wp.startRunLoop(req)
 		return
 	}
 	wp.queue = append(wp.queue, req)
@@ -261,7 +271,7 @@ func (wp *workerPool) openGate() {
 			wp.runningReqs = make(map[*Request]struct{})
 		}
 		wp.runningReqs[req] = struct{}{}
-		go wp.runLoop(req)
+		wp.startRunLoop(req)
 	}
 	wp.mu.Unlock()
 }
