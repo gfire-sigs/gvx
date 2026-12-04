@@ -60,6 +60,7 @@ type Server struct {
 	mu          sync.Mutex
 	conns       map[*Conn]struct{}
 	rawConn     map[net.Conn]struct{}
+	legacyConn  map[net.Conn]struct{}
 	closed      bool
 	serveCancel context.CancelFunc
 	closeDone   chan struct{}
@@ -78,11 +79,12 @@ func NewServer(ln net.Listener, cfg ServerConfig) *Server {
 		cfg.HandshakeTimeout = 10 * time.Second
 	}
 	return &Server{
-		cfg:      cfg,
-		listener: ln,
-		sem:      make(chan struct{}, cfg.MaxConnections),
-		conns:    make(map[*Conn]struct{}),
-		rawConn:  make(map[net.Conn]struct{}),
+		cfg:        cfg,
+		listener:   ln,
+		sem:        make(chan struct{}, cfg.MaxConnections),
+		conns:      make(map[*Conn]struct{}),
+		rawConn:    make(map[net.Conn]struct{}),
+		legacyConn: make(map[net.Conn]struct{}),
 	}
 }
 
@@ -185,6 +187,10 @@ func (s *Server) BeginClose() <-chan struct{} {
 	for rc := range s.rawConn {
 		raws = append(raws, rc)
 	}
+	legacies := make([]net.Conn, 0, len(s.legacyConn))
+	for lc := range s.legacyConn {
+		legacies = append(legacies, lc)
+	}
 	done := s.ensureCloseDoneLocked()
 	s.mu.Unlock()
 
@@ -197,6 +203,9 @@ func (s *Server) BeginClose() <-chan struct{} {
 	}
 	for _, rc := range raws {
 		_ = rc.Close()
+	}
+	for _, lc := range legacies {
+		_ = lc.Close()
 	}
 	return done
 }
@@ -238,11 +247,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		if cancelServe != nil {
 			cancelServe()
 		}
+		s.mu.Lock()
+		legacies := make([]net.Conn, 0, len(s.legacyConn))
+		for lc := range s.legacyConn {
+			legacies = append(legacies, lc)
+		}
+		s.mu.Unlock()
 		for _, c := range conns {
 			_ = c.Close()
 		}
 		for _, rc := range raws {
 			_ = rc.Close()
+		}
+		for _, lc := range legacies {
+			_ = lc.Close()
 		}
 		<-done
 		return ctx.Err()
@@ -375,6 +393,7 @@ func (s *Server) serveConn(ctx context.Context, nc net.Conn) {
 
 	c.startReadLoop()
 	<-c.Done()
+	c.waitReadLoop()
 	c.inFlightWG.Wait()
 }
 
@@ -458,10 +477,22 @@ func (s *Server) serveLegacyV1(ctx context.Context, nc net.Conn, br *bufio.Reade
 		writeResp(false, "control handler not configured")
 		return
 	}
-	// Handshake is complete; keep the response writable during graceful shutdown.
+	// Handshake is complete; move nc from rawConn to legacyConn so graceful
+	// Shutdown keeps the response writable while BeginClose and forced Shutdown
+	// expiry can still abort a blocked response write.
 	s.mu.Lock()
 	delete(s.rawConn, nc)
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.legacyConn[nc] = struct{}{}
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.legacyConn, nc)
+		s.mu.Unlock()
+	}()
 	_ = nc.SetDeadline(time.Time{})
 	if err := s.cfg.Handler.HandleLegacyCheckpoint(ctx, req); err != nil {
 		writeResp(false, err.Error())
