@@ -953,7 +953,7 @@ GVX_E2E_BENCH_REPEAT=5 scripts/bench/iouring-compare.sh -o iouring-bench.log
 scripts/bench/iouring-compare.sh -f iouring-bench.log
 ```
 
-`GVX_E2E_BENCH_ONLY` selects cases, and `GVX_E2E_BENCH_IOURING=off|on|both` selects configurations. The `benchmark` workflow runs `off` by default to keep CI time unchanged. To run the io_uring axis in CI on demand, start the workflow manually with the `iouring` input set to `both`. `BenchmarkE2EGuestMicroBench` reports the same metrics in `go test -bench` format for `benchstat`.
+`GVX_E2E_BENCH_ONLY` selects cases, and `GVX_E2E_BENCH_IOURING=off|on|both` selects configurations. On a push, the `benchmark` workflow runs the seven legacy cases with `off`, so CI time stays unchanged. The weekly run and a manual run use every case with `both`. A manual run takes an `iouring` input (`off`, `on`, or `both`). `BenchmarkE2EGuestMicroBench` reports the same metrics in `go test -bench` format for `benchstat`.
 
 #### Later Steps
 

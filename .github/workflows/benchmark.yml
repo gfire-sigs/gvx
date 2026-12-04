@@ -31,7 +31,7 @@ on:
         type: string
       iouring:
         description: "io_uring configurations (GVX_E2E_BENCH_IOURING)"
-        default: "off"
+        default: "both"
         type: choice
         options: ["off", "on", "both"]
 
@@ -52,7 +52,7 @@ jobs:
   bench:
     name: bench ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -90,12 +90,15 @@ jobs:
           CGO_ENABLED: "0"
           GVX_E2E_BENCH: "1"
           GVX_E2E_BENCH_REPEAT: ${{ inputs.repeat || '3' }}
-          # The io_uring axis doubles the run time; run it on demand only.
-          GVX_E2E_BENCH_IOURING: ${{ inputs.iouring || 'off' }}
+          # A push runs the seven legacy cases with io_uring off (26 sandboxes
+          # for each backend at REPEAT=3). The weekly and manual runs add the
+          # io_uring axis and the io_uring cases (96 sandboxes).
+          GVX_E2E_BENCH_IOURING: ${{ github.event_name == 'push' && 'off' || inputs.iouring || 'both' }}
+          GVX_E2E_BENCH_ONLY: ${{ github.event_name == 'push' && 'getpid,open_close,pipe_pingpong,futex_pingpong,fork_wait,fork_exec_true,shm_sparse_idle' || '' }}
           GVX_ALLOW_NO_HYPERVISOR: ${{ matrix.allow_no_hv }}
         run: |
           set -o pipefail
-          args=(-count=1 -timeout 25m -v -run TestE2EMicroBench)
+          args=(-count=1 -timeout 50m -v -run TestE2EMicroBench)
           if [ "$RUNNER_OS" = macOS ]; then
             args+=(-exec "$PWD/scripts/codesign-exec.sh")
           fi
