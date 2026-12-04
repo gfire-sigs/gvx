@@ -113,14 +113,23 @@ type Client interface {
 
 // doRPC acquires the active rpcfs client (blocking while quiesced for save)
 // and bridges Sentry task interruption (signals, SIGKILL, Pause) to a
-// cancelable Go context for remote filesystem RPCs.
+// cancelable Go context for remote filesystem RPCs. For a SideEffectTracker
+// caller that already recorded a side effect, a soft interruption does not end
+// the wait (see waitRPC).
 func doRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) (T, error)) (T, error) {
 	c, release, err := fs.acquireClient(ctx)
 	if err != nil {
 		var zero T
 		return zero, err
 	}
+	return runRPC(ctx, c, release, fn)
+}
+
+// runRPC sends fn on c and waits for its reply with waitRPC. It calls release
+// when fn returns.
+func runRPC[T any](ctx context.Context, c Client, release func(), fn func(goContext.Context, Client) (T, error)) (T, error) {
 	rpcCtx, cancel := goContext.WithCancel(goContext.Background())
+	defer cancel()
 	done := make(chan struct{})
 	var (
 		val     T
@@ -131,15 +140,10 @@ func doRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context
 		defer release()
 		val, callErr = fn(rpcCtx, c)
 	}()
-	if err := ctx.Block(done); err != nil {
-		cancel()
+	if err := waitRPC(ctx, done); err != nil {
 		var zero T
-		if errors.Is(err, linuxerr.ErrInterrupted) {
-			return zero, linuxerr.ERESTARTSYS
-		}
-		return zero, linuxerr.EINTR
+		return zero, err
 	}
-	cancel()
 	return val, callErr
 }
 
@@ -154,22 +158,62 @@ func doRPCErr(ctx context.Context, fs *filesystem, fn func(goContext.Context, Cl
 // interruption from cancellation. The io_uring worker context implements it: a
 // checkpoint quiesce interrupts it softly, and request cancellation closes
 // Abandoned.
+//
+// For a caller that implements it, rpcfs obeys this contract: an operation
+// calls MarkSideEffect before it sends its first mutating RPC, sends no
+// mutating RPC after a soft interruption unless the operation already made a
+// mark, and returns an interruption error after a mark only when Abandoned
+// closes. A soft interruption therefore never splits an operation that
+// started to change remote state. An unmarked interruption error proves that
+// the operation changed nothing.
 type SideEffectTracker interface {
 	// MarkSideEffect records that the caller started an RPC whose effect the
 	// remote peer can apply, so a later interruption error does not prove
 	// that the operation had no side effect.
 	MarkSideEffect()
+	// HasSideEffect reports whether the current operation called
+	// MarkSideEffect.
+	HasSideEffect() bool
 	// Abandoned returns a channel that closes when the caller discards the
 	// result of the current operation.
 	Abandoned() <-chan struct{}
 }
 
+// ReportsSideEffects implements iouring.SideEffectReporter: rpcfs keeps the
+// SideEffectTracker contract for every operation, and it changes no
+// guest-visible state before the first mark.
+func (*filesystem) ReportsSideEffects() bool { return true }
+
+// waitRPC blocks until ch closes or ctx is interrupted. It maps an
+// interruption to ERESTARTSYS (or EINTR for a non-restartable interruption).
+// For a SideEffectTracker caller that already recorded a side effect, it keeps
+// waiting through a soft interruption until ch or Abandoned closes.
+func waitRPC(ctx context.Context, ch <-chan struct{}) error {
+	err := ctx.Block(ch)
+	if err == nil {
+		return nil
+	}
+	if tracker, ok := ctx.(SideEffectTracker); ok && tracker.HasSideEffect() {
+		select {
+		case <-ch:
+			return nil
+		case <-tracker.Abandoned():
+		}
+	}
+	if errors.Is(err, linuxerr.ErrInterrupted) {
+		return linuxerr.ERESTARTSYS
+	}
+	return linuxerr.EINTR
+}
+
 // doMutatingRPC runs an RPC that changes remote state. For a caller context
 // that implements SideEffectTracker, it obeys the Linux restart contract: it
-// returns an interruption error only when the peer received nothing. After an
-// interruption it sends no new request, and it waits for the reply of a request
-// already sent until the reply arrives or the caller abandons the operation.
-// Other contexts (guest tasks) keep the doRPC behavior.
+// returns an interruption error only when the peer received nothing from this
+// operation, or when the caller abandons it. It sends no first mutating RPC
+// after a soft interruption, marks the side effect before the send, and waits
+// for the reply of a sent request until the reply arrives or the caller
+// abandons the operation. Other contexts (guest tasks) keep the doRPC
+// behavior.
 func doMutatingRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) (T, error)) (T, error) {
 	tracker, ok := ctx.(SideEffectTracker)
 	if !ok {
@@ -180,32 +224,12 @@ func doMutatingRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext
 	if err != nil {
 		return zero, err
 	}
-	if ctx.Interrupted() {
+	if !tracker.HasSideEffect() && ctx.Interrupted() {
 		release()
 		return zero, linuxerr.ERESTARTSYS
 	}
 	tracker.MarkSideEffect()
-	rpcCtx, cancel := goContext.WithCancel(goContext.Background())
-	defer cancel()
-	done := make(chan struct{})
-	var (
-		val     T
-		callErr error
-	)
-	go func() {
-		defer close(done)
-		defer release()
-		val, callErr = fn(rpcCtx, c)
-	}()
-	if err := ctx.Block(done); err != nil {
-		select {
-		case <-done:
-			return val, callErr
-		case <-tracker.Abandoned():
-			return zero, linuxerr.ERESTARTSYS
-		}
-	}
-	return val, callErr
+	return runRPC(ctx, c, release, fn)
 }
 
 func doMutatingRPCErr(ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) error) error {
@@ -365,11 +389,8 @@ func (fs *filesystem) acquireClient(ctx context.Context) (Client, func(), error)
 		}
 		ch := fs.quiesceCh
 		fs.clientMu.Unlock()
-		if err := ctx.Block(ch); err != nil {
-			if errors.Is(err, linuxerr.ErrInterrupted) {
-				return nil, nil, linuxerr.ERESTARTSYS
-			}
-			return nil, nil, linuxerr.EINTR
+		if err := waitRPC(ctx, ch); err != nil {
+			return nil, nil, err
 		}
 	}
 }
@@ -1416,7 +1437,9 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 			return nil, err
 		}
 	}
-	if opts.Flags&linux.O_TRUNC != 0 && writable {
+	// Create already returned an empty file, so a later Truncate would only
+	// repeat a mutation and split the operation.
+	if opts.Flags&linux.O_TRUNC != 0 && writable && !(createdHere && e.Size == 0) {
 		rel := d.path()
 		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 			return cli.Truncate(c, rel, 0)
@@ -1965,7 +1988,13 @@ func (fd *regularFD) PWrite(ctx context.Context, src usermem.IOSequence, offset 
 	maxChunk := fd.dentry.fs.maxChunkSize()
 	var total int64
 	buf := make([]byte, min(want, maxChunk))
+	_, tracked := ctx.(SideEffectTracker)
 	for total < want {
+		// A tracked caller completes an interrupted write with the count
+		// the peer confirmed instead of sending the next chunk.
+		if tracked && total > 0 && ctx.Interrupted() {
+			return total, nil
+		}
 		step := int(min(want-total, int64(len(buf))))
 		copied, copyErr := src.DropFirst64(total).CopyIn(ctx, buf[:step])
 		if copied == 0 {

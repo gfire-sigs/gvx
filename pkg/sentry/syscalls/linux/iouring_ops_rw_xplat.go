@@ -476,6 +476,12 @@ func writeRegularLoop(ctx context.Context, file *vfs.FileDescription, src userme
 		if err != nil || n == 0 || src.NumBytes() == 0 {
 			return total, err
 		}
+		// A checkpoint quiesce interruption or a cancellation ends the write
+		// with the count already applied instead of starting another
+		// mutation (Section 9.2).
+		if ctx.Interrupted() {
+			return total, nil
+		}
 	}
 }
 

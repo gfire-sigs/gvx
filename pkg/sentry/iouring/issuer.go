@@ -478,13 +478,15 @@ func (w *workerContext) Abandoned() <-chan struct{} {
 // MarkSideEffect records that the running body started an operation whose
 // effect a peer outside the sandbox can apply, so a later interruption error
 // does not prove zero side effects and the engine must not requeue the body.
-// It implements rpcfs.SideEffectTracker.
+// A filesystem that reports side effects (SideEffectReporter) calls it before
+// every change. It implements rpcfs.SideEffectTracker.
 func (w *workerContext) MarkSideEffect() {
 	w.sideEffect.Store(1)
 }
 
-// hasSideEffect reports whether the running body called MarkSideEffect.
-func (w *workerContext) hasSideEffect() bool {
+// HasSideEffect reports whether the running body called MarkSideEffect. It
+// implements rpcfs.SideEffectTracker.
+func (w *workerContext) HasSideEffect() bool {
 	return w.sideEffect.Load() != 0
 }
 

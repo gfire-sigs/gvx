@@ -79,6 +79,7 @@ func (c *trackerCtx) Block(ch <-chan struct{}) error {
 }
 
 func (c *trackerCtx) MarkSideEffect()            { c.marks.Add(1) }
+func (c *trackerCtx) HasSideEffect() bool        { return c.marks.Load() != 0 }
 func (c *trackerCtx) Abandoned() <-chan struct{} { return c.abandonCh }
 
 // stallWriteClient delays each Write until release closes, then applies it.

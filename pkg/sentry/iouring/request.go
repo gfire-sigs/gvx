@@ -1222,7 +1222,7 @@ func (req *Request) runOnWorker() {
 		linuxerr.Equals(linuxerr.ERESTARTNOINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOHAND, res.Err)
 	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
-		if req.isCheckpointRestartable() || !wctx.hasSideEffect() {
+		if req.isCheckpointRestartable() || !wctx.HasSideEffect() {
 			if tryRequeue() {
 				return
 			}

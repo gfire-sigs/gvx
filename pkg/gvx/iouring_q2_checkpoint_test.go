@@ -40,6 +40,15 @@ type hookRPCFSClient struct {
 	onWrite  func(ctx context.Context, rel string, off int64, data []byte) (int64, error)
 	onCreate func(ctx context.Context, rel string, mode, flags uint32) (rpcfs.Entry, error)
 	onRead   func(ctx context.Context, rel string, off, length int64) ([]byte, error)
+	// onTruncate, when set, replaces Truncate.
+	onTruncate func(ctx context.Context, rel string, size int64) error
+}
+
+func (c *hookRPCFSClient) Truncate(ctx context.Context, rel string, size int64) error {
+	if c.onTruncate != nil {
+		return c.onTruncate(ctx, rel, size)
+	}
+	return c.Client.Truncate(ctx, rel, size)
 }
 
 func (c *hookRPCFSClient) Write(ctx context.Context, rel string, off int64, data []byte) (int64, error) {
