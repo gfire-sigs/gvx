@@ -557,7 +557,7 @@ func TestIOUringSendMsgControlCopiedAtIssueAndPrepCopyLimits(t *testing.T) {
 // when canceled via ASYNC_CANCEL or LINK_TIMEOUT instead of discarding progress
 // with -ECANCELED.
 func TestIOUringWaitAllPreservesPartialProgressOnCancelAndTimeout(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-waitall-cancel")
+	h := bootIOUringTestTask(t, "iouring-waitall-cancel", withIOUringTestNetwork(t))
 	h.run(t, func(task *kernel.Task) error {
 		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 32, linux.IORING_SETUP_NO_SQARRAY, 0)
 		if err != nil {
@@ -759,19 +759,32 @@ func TestIOUringWaitAllPreservesPartialProgressOnCancelAndTimeout(t *testing.T) 
 			return fmt.Errorf("RECVMSG(WAITALL) cancel cqes = %+v, want 300=7, 301=0", got)
 		}
 
-		// 4. SEND_ZC(MSG_WAITALL) on a nearly-full stream socket sends partial
-		// bytes, parks, and on ASYNC_CANCEL posts BOTH data CQE (Res > 0,
-		// F_MORE) and F_NOTIF CQE.
-		// Fill sockA's send buffer until only ~4 KiB remains.
-		bigPages, err := mmapTaskAnonPages(task, 128) // 512 KiB
+		// 4. SEND_ZC(MSG_WAITALL) on a stream socket that cannot take the
+		// whole payload sends partial bytes, parks, and on ASYNC_CANCEL posts
+		// BOTH data CQE (Res > 0, F_MORE) and F_NOTIF CQE. Zero copy needs a
+		// TCP or UDP socket, so use a loopback TCP pair whose peer never
+		// reads. The payload exceeds the send and receive buffers together.
+		zcClient, zcServer, err := loopbackTCPPair(task, pages+512)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			for _, fd := range []int32{zcClient, zcServer} {
+				if f := task.FDTable().Remove(task, fd); f != nil {
+					f.DecRef(task)
+				}
+			}
+		}()
+		const zcPages = 2048 // 8 MiB
+		bigPages, err := mmapTaskAnonPages(task, zcPages)
 		if err != nil {
 			return err
 		}
 		if err := pushRawSQE(task, params, ringsAddr, sqesAddr, &sqTail, rawIOUringSQE{
 			opcode:   linux.IORING_OP_SEND_ZC,
-			fd:       sockA,
+			fd:       zcClient,
 			addr:     uint64(bigPages),
-			length:   uint32(128 * hostarch.PageSize),
+			length:   uint32(zcPages * hostarch.PageSize),
 			opFlags:  linux.MSG_WAITALL,
 			userData: 400,
 		}); err != nil {
@@ -816,6 +829,10 @@ func TestIOUringWaitAllPreservesPartialProgressOnCancelAndTimeout(t *testing.T) 
 		}
 		if zcData.Res <= 0 || zcData.Flags&linux.IORING_CQE_F_MORE == 0 || zcNotif.Res != 0 {
 			return fmt.Errorf("SEND_ZC(WAITALL) cancel unexpected CQEs: data=%+v notif=%+v", zcData, zcNotif)
+		}
+		// The cancel must find the request parked with partial progress.
+		if zcCancel.Res != 0 || zcData.Res >= int32(zcPages*hostarch.PageSize) {
+			return fmt.Errorf("SEND_ZC(WAITALL) did not park: data=%+v cancel=%+v", zcData, zcCancel)
 		}
 		return nil
 	})

@@ -40,7 +40,7 @@ import (
 // UNREGISTER_BUFFERS while armed, and releases buffer nodes cleanly when a
 // linked chain fails Prep.
 func TestIOUringSendZCFixedBufferAndTagLifetime(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-sendzc-fixedbuf")
+	h := bootIOUringTestTask(t, "iouring-sendzc-fixedbuf", withIOUringTestNetwork(t))
 	h.run(t, func(task *kernel.Task) error {
 		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 0)
 		if err != nil {
@@ -58,20 +58,13 @@ func TestIOUringSendZCFixedBufferAndTagLifetime(t *testing.T) {
 			return err
 		}
 
-		// Create connected AF_UNIX SOCK_STREAM socketpair.
-		svAddr := dataBase
-		if _, _, err := SocketPair(task, 0, arch.SyscallArguments{
-			{Value: linux.AF_UNIX},
-			{Value: uintptr(linux.SOCK_STREAM)},
-			{Value: 0},
-			{Value: uintptr(svAddr)},
-		}); err != nil {
-			return fmt.Errorf("socketpair: %w", err)
-		}
-		sv, err := getInt32Slice(task, svAddr, 2)
+		// Zero copy needs a TCP or UDP socket, so connect a loopback TCP
+		// pair.
+		client, server, err := loopbackTCPPair(task, dataBase)
 		if err != nil {
 			return err
 		}
+		sv := [2]int32{client, server}
 
 		// Register one 4096-byte fixed buffer with release tag 0x55AA.
 		bufAddr := dataBase + hostarch.Addr(hostarch.PageSize)
@@ -149,8 +142,8 @@ func TestIOUringSendZCFixedBufferAndTagLifetime(t *testing.T) {
 		}
 		defer peerFile.DecRef(task)
 		got := make([]byte, len(payload))
-		if n, err := peerFile.Read(task, usermem.BytesIOSequence(got), vfs.ReadOptions{}); err != nil || int(n) != len(payload) || !bytes.Equal(got, payload) {
-			return fmt.Errorf("peer read = (%d, %q, %v), want (%d, %q, nil)", n, got, err, len(payload), payload)
+		if err := readFull(task, peerFile, got); err != nil || !bytes.Equal(got, payload) {
+			return fmt.Errorf("peer read = (%q, %v), want (%q, nil)", got, err, payload)
 		}
 
 		// 2. Out-of-bounds slice returns -EFAULT without F_NOTIF.
@@ -911,9 +904,16 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 					userData: 63,
 				},
 			} {
-				if err := pushRawSQE(task, srcParams, srcRings, srcSQEs, &sqTail, sqe); err != nil {
+				if err := putUserSQERaw(task, srcSQEs, sqTail&(srcParams.SqEntries-1), sqe); err != nil {
 					return err
 				}
+				sqTail++
+			}
+			// Publish the chain with one tail store. The SQPOLL goroutine is
+			// awake, and a link ends at the end of a submission batch, so a
+			// tail store per SQE could split the chain.
+			if err := sqPollPushTail(task, srcRings, srcParams, sqTail); err != nil {
+				return err
 			}
 			if err := waitUserCQTail(task, srcRings, srcParams, 4, 3*time.Second); err != nil {
 				return fmt.Errorf("SQPOLL chain wait: %w", err)

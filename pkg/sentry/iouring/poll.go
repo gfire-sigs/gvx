@@ -278,6 +278,13 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 		}
 	} else {
 		if err := req.file.EventRegister(&req.waitEntry); err != nil {
+			// Linux __io_arm_poll_handler completes an edge-triggered poll
+			// with the sampled mask when the file registers no waiter
+			// (fuse_dev_poll on an unmounted device reports EPOLLERR), so
+			// the result does not depend on IOSQE_ASYNC.
+			if revents := req.file.Readiness(pa.pollMask) & pa.pollMask; revents != 0 && pa.edgeTriggered {
+				return Result{Res: int32(revents.ToLinux())}
+			}
 			return Result{Err: err}
 		}
 		req.waitRegistered.Store(1)

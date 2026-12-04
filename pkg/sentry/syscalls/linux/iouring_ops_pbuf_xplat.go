@@ -186,7 +186,9 @@ func issueIOUringReadMultishot(ic *iouring.IssueContext, req *iouring.Request) i
 	if file == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
-	if ic.IsRegular || !file.Epollable() {
+	// Linux v6.12 io_read_mshot requires a file that can poll
+	// (io_uring/rw.c:959-960), whatever its type.
+	if !iouring.FileCanPoll(ic.Ctx, file) {
 		return iouring.Result{Err: linuxerr.EBADFD}
 	}
 	uio, err := req.ActiveMM()

@@ -17,6 +17,7 @@ package iouring
 import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
@@ -220,4 +221,123 @@ func classifyWithModeAndFS(ctx context.Context, file *vfs.FileDescription, desc 
 	mode, fsName = fileTypeAndFS(ctx, file)
 	ft := mode & linux.S_IFMT
 	return classifyTarget(mode, fsName, desc, asyncFlag), ft == linux.S_IFREG, ft == linux.S_IFSOCK, fsName
+}
+
+// isAsyncMultishot reports whether sqe is an IOSQE_ASYNC request that Linux
+// v6.12 marks REQ_F_APOLL_MULTISHOT: multishot RECV, RECVMSG, ACCEPT, and
+// READ_MULTISHOT.
+func isAsyncMultishot(sqe *linux.IOUringSqe) bool {
+	if sqe.Flags&linux.IOSQE_ASYNC == 0 {
+		return false
+	}
+	switch sqe.Opcode {
+	case linux.IORING_OP_RECV, linux.IORING_OP_RECVMSG:
+		return sqe.IoPrio&linux.IORING_RECV_MULTISHOT != 0
+	case linux.IORING_OP_ACCEPT:
+		return sqe.IoPrio&linux.IORING_ACCEPT_MULTISHOT != 0
+	case linux.IORING_OP_READ_MULTISHOT:
+		return true
+	}
+	return false
+}
+
+// FileCanPoll mirrors Linux io_file_can_poll, which tests
+// file_operations::poll. A file implementation reports the same through
+// Epollable: FileDescriptionDefaultImpl returns false, like a NULL poll. The
+// file type does not decide it; /proc/[pid]/mountinfo is a regular file
+// with a poll operation (fs/proc_namespace.c:332). /dev/random is the one
+// exception that isRandomDevice covers.
+func FileCanPoll(ctx context.Context, file *vfs.FileDescription) bool {
+	return file != nil && (file.Epollable() || isRandomDevice(ctx, file))
+}
+
+// linuxRandomMinor is the minor number of /dev/random on MEM_MAJOR
+// (drivers/char/mem.c:705).
+const linuxRandomMinor = 8
+
+// isRandomDevice reports whether file is /dev/random. Linux random_fops
+// has a poll method (drivers/char/random.c:1566), and the mem driver gives
+// the file FMODE_NOWAIT (drivers/char/mem.c:705). /dev/urandom has
+// FMODE_NOWAIT but no poll method (random.c:1575-1584). The upstream memdev
+// files implement neither, so the engine keys these capabilities on the
+// device number. An O_PATH file shares the device number but has no file
+// operations, so it is excluded; Linux fget refuses it outright
+// (fs/file.c:1016-1019).
+func isRandomDevice(ctx context.Context, file *vfs.FileDescription) bool {
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return false
+	}
+	st, err := file.Stat(ctx, vfs.StatOptions{
+		Mask: linux.STATX_TYPE,
+		Sync: linux.AT_STATX_DONT_SYNC,
+	})
+	return err == nil && st.Mode&linux.S_IFMT == linux.S_IFCHR &&
+		st.RdevMajor == linux.MEM_MAJOR && st.RdevMinor == linuxRandomMinor
+}
+
+// fileSupportsNowait mirrors the O_NONBLOCK and FMODE_NOWAIT test in Linux
+// v6.12 io_wq_submit_work (io_uring/io_uring.c:1827-1828). FMODE_NOWAIT
+// marks sockets (net/socket.c:476), pipe2 pipes (fs/pipe.c:991-992), eventfd
+// (fs/eventfd.c:419), timerfd (fs/timerfd.c:465), and signalfd
+// (fs/signalfd.c:287), and /dev/random (isRandomDevice). A FIFO opened by
+// path does not get it.
+//
+// The package boundary forbids importing timerfd and signalfd, so their
+// file descriptions match by methods that only they implement.
+func fileSupportsNowait(ctx context.Context, file *vfs.FileDescription) bool {
+	if file.StatusFlags()&linux.O_NONBLOCK != 0 {
+		return true
+	}
+	mode, fsName := fileTypeAndFS(ctx, file)
+	if mode&linux.S_IFMT == linux.S_IFSOCK || fsName == "pipefs" {
+		return true
+	}
+	switch file.Impl().(type) {
+	case *eventfd.EventFileDescription, timerFile, signalFile:
+		return true
+	}
+	return isRandomDevice(ctx, file)
+}
+
+// timerFile matches timerfd.TimerFileDescription.
+type timerFile interface {
+	PauseTimer()
+	ResumeTimer()
+}
+
+// signalFile matches signalfd.SignalFileDescription.
+type signalFile interface {
+	Mask() linux.SignalSet
+	SetMask(mask linux.SignalSet)
+}
+
+// multishotStart is how an IOSQE_ASYNC request starts on a poll site.
+type multishotStart uint8
+
+const (
+	// startAttempt issues the request once before it arms readiness.
+	startAttempt multishotStart = iota
+	// startArm arms readiness before the first issue.
+	startArm
+	// startBadFD fails the request with EBADFD.
+	startBadFD
+)
+
+// asyncMultishotStart applies Linux v6.12 io_wq_submit_work
+// (io_uring/io_uring.c:1823-1836) to a REQ_F_APOLL_MULTISHOT request. A file
+// that cannot poll fails with EBADFD. A file with O_NONBLOCK or FMODE_NOWAIT
+// arms poll before the first issue. Any other file drops multishot and
+// issues at once; here it only issues at once, and the request stays
+// multishot. Every other request attempts first.
+func asyncMultishotStart(ctx context.Context, sqe *linux.IOUringSqe, file *vfs.FileDescription) multishotStart {
+	if !isAsyncMultishot(sqe) || file == nil {
+		return startAttempt
+	}
+	if !FileCanPoll(ctx, file) {
+		return startBadFD
+	}
+	if fileSupportsNowait(ctx, file) {
+		return startArm
+	}
+	return startAttempt
 }

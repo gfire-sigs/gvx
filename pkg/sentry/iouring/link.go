@@ -785,6 +785,9 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		site, isRegular, isSocket := classifyRequest(ctx, cur.file, cur.desc, &cur.SQE)
 		cur.isRegular = isRegular
 		cur.dispatchedSite = site
+		if site == sitePoll {
+			cur.multishotStart = asyncMultishotStart(ctx, &cur.SQE, cur.file)
+		}
 		needMM := cur.desc.Caps&OpCapNeedDataIO != 0
 		needFS := cur.desc.Caps&OpCapNeedPath != 0
 
@@ -1010,18 +1013,32 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 		case sitePoll:
-			if asyncFlag && cur.desc.PollMask == 0 && pollMask == 0 {
-				if cur.ownerTaskCtx == nil {
-					if sub != nil {
-						cur.finishFromIssuingTimer(ctx, Result{Err: linuxerr.EAGAIN})
-					} else {
-						cur.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
-					}
-				} else if cur.tryEnqueueFromIssuing() {
+			start := cur.multishotStart
+			switch {
+			case start == startBadFD:
+				if sub != nil {
+					cur.finishFromIssuingTimer(ctx, Result{Err: linuxerr.EBADFD})
+				} else {
+					cur.finishFromIssuing(ctx, Result{Err: linuxerr.EBADFD}, true)
+				}
+			case start == startArm:
+				cur.armPollFirst(ctx)
+			case !asyncFlag:
+				cur.armPollTarget(ctx, pollFile, pollMask)
+			case cur.ownerTaskCtx == nil:
+				if sub != nil {
+					cur.finishFromIssuingTimer(ctx, Result{Err: linuxerr.EAGAIN})
+				} else {
+					cur.finishFromIssuing(ctx, Result{Err: linuxerr.EAGAIN}, true)
+				}
+			default:
+				// Attempt once from task work, as Linux io_wq_submit_work
+				// does. runQueuedTaskWork arms readiness only on
+				// ErrWouldBlock, so a terminal opcode error wins over an
+				// EventRegister failure.
+				if cur.tryEnqueueFromIssuing() {
 					cur.ownerTaskCtx.enqueue(cur, t != nil)
 				}
-			} else {
-				cur.armPollTarget(ctx, pollFile, pollMask)
 			}
 		default:
 			cur.dispatchWorker(ctx)
@@ -1357,9 +1374,14 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 
 	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
 	site, isRegular, isSocket := classifyRequest(issueCtx, req.file, req.desc, &req.SQE)
+	var start multishotStart
+	if site == sitePoll {
+		start = asyncMultishotStart(issueCtx, &req.SQE, req.file)
+	}
 	r.mu.Lock()
 	req.isRegular = isRegular
 	req.dispatchedSite = site
+	req.multishotStart = start
 	r.mu.Unlock()
 
 	// Task-bound opcodes, pollable socket I/O, and non-SQPOLL non-IOSQE_ASYNC
@@ -1450,14 +1472,22 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			}
 		}
 	case sitePoll:
-		if asyncFlag && req.desc.PollMask == 0 && pollMask == 0 {
-			if req.ownerTaskCtx == nil {
-				req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EAGAIN}, true, q)
-			} else if req.tryEnqueueFromIssuing() {
+		start := req.multishotStart
+		switch {
+		case start == startBadFD:
+			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EBADFD}, true, q)
+		case start == startArm:
+			req.armPollFirst(issueCtx)
+		case !asyncFlag:
+			req.armPollTarget(issueCtx, pollFile, pollMask)
+		case req.ownerTaskCtx == nil:
+			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EAGAIN}, true, q)
+		default:
+			// Attempt once from task work before arming; see
+			// issueChainFromSubmitterBatch.
+			if req.tryEnqueueFromIssuing() {
 				req.ownerTaskCtx.enqueue(req, ownerTask != nil)
 			}
-		} else {
-			req.armPollTarget(issueCtx, pollFile, pollMask)
 		}
 	default:
 		req.dispatchWorker(ctx)

@@ -1,0 +1,54 @@
+# Registries that the io_uring off-task matrix covers.
+#
+# TestIOUringOffTaskMatrixRegistries requires the matrix kernel to register
+# exactly these filesystem types, devices, and socket providers.
+# TestOffTaskMatrixCoversKernelVFS in pkg/gvx requires every filesystem type,
+# device, and socket provider of the production kernel to appear here, either
+# directly or as an alias of a listed filesystem type.
+#
+# Each line is a kind followed by Go-quoted values:
+#   filesystem "<name>"
+#   alias "<second name>" "<listed name>"
+#   device "<pathname>"
+#   socket "<family>" "<provider type>"
+#   netlink "<protocol>"
+# rpcfs has no registered type; the matrix mounts it with rpcfs.NewFilesystem.
+# The empty device name is a device that devtmpfs does not create.
+
+filesystem "bpf"
+filesystem "cgroup2"
+filesystem "devpts"
+filesystem "devtmpfs"
+filesystem "erofs"
+filesystem "ext4"
+filesystem "fuse"
+filesystem "hostfs"
+filesystem "mqueue"
+filesystem "overlay"
+filesystem "proc"
+filesystem "sysfs"
+filesystem "tmpfs"
+
+alias "ext4lite" "ext4"
+
+device ""
+device "full"
+device "fuse"
+device "kmsg"
+device "net/tun"
+device "null"
+device "random"
+device "tty"
+device "urandom"
+device "zero"
+
+socket "1" "*unix.provider"
+socket "2" "*netstack.provider"
+socket "10" "*netstack.provider"
+socket "16" "*netlink.socketProvider"
+socket "17" "*netstack.provider"
+
+netlink "0"
+netlink "12"
+netlink "15"
+netlink "16"
