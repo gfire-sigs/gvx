@@ -887,7 +887,7 @@ Two patch kinds exist. A refused-feature patch edits a test in place. A variant 
 | Variant Patch (2.9) | Non-io_uring Cause and Probe | Bypass |
 | :--- | :--- | :--- |
 | `poll-gvx-sub` | A 2-byte `send(2)` with `SO_SNDBUF=1` leaves the `AF_UNIX` sender writable (`poll(2)`). | Keeps the multishot `POLL_ADD`, its completion loop, and the `POLLIN\|POLLOUT` assertion of `test_missing_events`. Fills the sender with plain `send(2)` until plain `poll(2)` clears `POLLOUT`, then drains the fill after the original `recv(2)`. |
-| `connect-rep-gvx-sub` | A second `connect(2)` after `ECONNREFUSED` returns `ECONNABORTED`. | Keeps the reused client socket for all 32 `IORING_OP_CONNECT` submissions per mode. It repeats each step with plain `connect(2)` on a parallel reused socket. Both results must be equal and must be `ECONNREFUSED` or the documented `ECONNABORTED`. |
+| `connect-rep-gvx-sub` | A second `connect(2)` after `ECONNREFUSED` returns `ECONNABORTED`. | Keeps the reused client socket for all 32 `IORING_OP_CONNECT` submissions per mode. It repeats each step with plain `connect(2)` on a parallel reused socket. Both results must be `ECONNREFUSED`. Only on a retry may both be the documented `ECONNABORTED`. |
 | `send-zerocopy-gvx-sub` | `connect(2)` to `::1` returns `EADDRNOTAVAIL`; a UDP `sendto(2)` with `MSG_MORE` returns `EINVAL`. | Skips IPv6 and UDP cork cases of `test_inet_send`; runs IPv6-only socket pairs over IPv4. |
 
 `socket-getsetsock-cmd` has no variant. Its first failure is a plain `getsockopt(2)` with `SO_PEERNAME`, which `GetSockOptSocket` in `pkg/sentry/socket/netstack/netstack.go` does not implement (`ENOPROTOOPT`). Every later subcase submits the refused `IORING_OP_URING_CMD`, so no supported subcase is hidden.
