@@ -889,6 +889,30 @@ func TestCheckpointStreamAbortReportsErrorToKernelObserverAndSaveStatus(t *testi
 		t.Fatal("runningKernel = nil after guest printed ready")
 	}
 
+	// Run a successful LeaveRunning=true CheckpointStream first. Its per-attempt
+	// notification must deliver nil, without latching Kernel.SaveStatus before
+	// a terminating checkpoint runs.
+	liveObsCh := make(chan error, 1)
+	liveKey := k.CheckpointWait.Register(func(_ kernel.CheckpointGeneration, err error) {
+		liveObsCh <- err
+	}, k.CheckpointGen().Count+1)
+	if err := sb.CheckpointStream(context.Background(), CheckpointOptions{LeaveRunning: true}, io.Discard); err != nil {
+		k.CheckpointWait.Unregister(liveKey)
+		t.Fatalf("prior LeaveRunning CheckpointStream: %v", err)
+	}
+	k.CheckpointWait.Unregister(liveKey)
+	select {
+	case liveErr := <-liveObsCh:
+		if liveErr != nil {
+			t.Fatalf("LeaveRunning observer err = %v, want nil", liveErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("LeaveRunning checkpoint observer did not fire")
+	}
+	if saved, _, saveErr := k.SaveStatus(); saved || saveErr != nil {
+		t.Fatalf("Kernel.SaveStatus() after LeaveRunning = (saved=%t, err=%v), want (false, nil)", saved, saveErr)
+	}
+
 	obsErrCh := make(chan error, 1)
 	key := k.CheckpointWait.Register(func(_ kernel.CheckpointGeneration, err error) {
 		obsErrCh <- err
