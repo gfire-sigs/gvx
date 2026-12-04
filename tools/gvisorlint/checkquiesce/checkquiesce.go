@@ -28,6 +28,14 @@
 //     RegisterWork, as a call, a method value, or a method expression;
 //   - a reference to ktime.NewSampledTimer or time.AfterFunc.
 //
+// In the engine package it also enforces two ownership rules:
+//
+//   - goroutineTracker.spawn and Registry.spawn are referenced only from the
+//     files in spawnOwnerFiles, which own the engine goroutine kinds;
+//   - the blocker type is named only in function signatures and in the
+//     functions of blockerMinters. A blocker is the capability to wait
+//     without a deadline for engine goroutines or pool jobs.
+//
 // Only the functions in wrapperAllowlist, declared in their listed file of
 // pkg/sentry/iouring, are sanctioned sites, and each must carry the doc
 // comment line "+checkquiesce:wrapper". The directive on any other function
@@ -71,6 +79,29 @@ var wrapperAllowlist = map[string]string{
 	"newGatedTimer":                    "callbacks.go",
 	"registerTaskWork":                 "callbacks.go",
 	"Ring.EventRegister":               "wait.go",
+}
+
+// spawnOwnerFiles lists the engine files that may reference a spawn method.
+var spawnOwnerFiles = map[string]bool{
+	"spawn.go":   true,
+	"pool.go":    true,
+	"worker.go":  true,
+	"sqpoll.go":  true,
+	"msgring.go": true,
+	"ring.go":    true,
+}
+
+// spawnReceivers lists the engine types whose spawn method starts a
+// goroutine.
+var spawnReceivers = map[string]bool{
+	"goroutineTracker": true,
+	"Registry":         true,
+}
+
+// blockerMinters maps each engine function, written as in wrapperAllowlist,
+// that may name the blocker type in its body to the file that declares it.
+var blockerMinters = map[string]string{
+	"Shutdown": "save.go",
 }
 
 // registrationMethods lists method names that register a foreign callback.
@@ -122,13 +153,27 @@ func run(pass *analysis.Pass) (any, error) {
 				}
 				pass.Reportf(fd.Pos(), "%s on %s is not allowlisted: only the wrappers in checkquiesce.wrapperAllowlist, in their listed files, may carry it", wrapperDirective, key)
 			}
-			ast.Inspect(decl, func(n ast.Node) bool {
+			base := filepath.Base(name)
+			minter := false
+			if fd, ok := decl.(*ast.FuncDecl); ok && engine {
+				minter = blockerMinters[funcKey(fd)] == base
+			}
+			ast.PreorderStack(decl, nil, func(n ast.Node, stack []ast.Node) bool {
 				switch n := n.(type) {
 				case *ast.GoStmt:
 					pass.Reportf(n.Pos(), "go statement outside a +checkquiesce:wrapper function: start engine goroutines through Registry.spawn or goroutineTracker.spawn so quiesce tracks them")
 				case *ast.Ident:
 					if name, ok := callbackRegistration(pass.TypesInfo, n); ok {
 						pass.Reportf(n.Pos(), "reference to %s outside a +checkquiesce:wrapper function: register foreign callbacks through a wrapper in callbacks.go so quiesce excludes them", name)
+					}
+					if !engine {
+						break
+					}
+					if name, ok := spawnReference(pass.TypesInfo, n); ok && !spawnOwnerFiles[base] {
+						pass.Reportf(n.Pos(), "reference to %s outside its owner files: submit lifecycle work to Registry.pool instead of starting a goroutine", name)
+					}
+					if isBlockerUse(pass.TypesInfo, n) && !minter && !inFuncType(stack) {
+						pass.Reportf(n.Pos(), "blocker named outside Shutdown: only Shutdown may wait without a deadline for engine goroutines or pool jobs")
 					}
 				}
 				return true
@@ -180,6 +225,45 @@ func funcKey(fd *ast.FuncDecl) string {
 		return id.Name + "." + fd.Name.Name
 	}
 	return fd.Name.Name
+}
+
+// spawnReference reports whether ident refers to the spawn method of an
+// engine spawnReceivers type, and returns its display name.
+func spawnReference(info *types.Info, ident *ast.Ident) (string, bool) {
+	fn, ok := info.Uses[ident].(*types.Func)
+	if !ok || fn.Name() != "spawn" {
+		return "", false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil {
+		return "", false
+	}
+	t := sig.Recv().Type()
+	if p, ok := t.(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	named, ok := t.(*types.Named)
+	if !ok || !spawnReceivers[named.Obj().Name()] {
+		return "", false
+	}
+	return named.Obj().Name() + ".spawn", true
+}
+
+// isBlockerUse reports whether ident names the engine blocker type.
+func isBlockerUse(info *types.Info, ident *ast.Ident) bool {
+	tn, ok := info.Uses[ident].(*types.TypeName)
+	return ok && tn.Name() == "blocker" && tn.Pkg() != nil && hasPathSuffix(tn.Pkg().Path(), enginePath)
+}
+
+// inFuncType reports whether the innermost enclosing nodes in stack include
+// a function type, so the identifier is part of a signature.
+func inFuncType(stack []ast.Node) bool {
+	for _, n := range stack {
+		if _, ok := n.(*ast.FuncType); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // callbackRegistration reports whether ident refers to a registration API

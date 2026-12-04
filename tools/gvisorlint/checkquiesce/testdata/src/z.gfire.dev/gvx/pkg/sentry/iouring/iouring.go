@@ -27,7 +27,34 @@ func (listener) NotifyTimer(uint64) {}
 func bareGo() {
 	go func() {}() // want `go statement outside a \+checkquiesce:wrapper function`
 	var gt goroutineTracker
-	gt.spawn(func() {})
+	gt.spawn(func() {}) // want `reference to goroutineTracker.spawn outside its owner files`
+	var reg *Registry
+	reg.spawn(func() {})   // want `reference to Registry.spawn outside its owner files`
+	spawnValue := gt.spawn // want `reference to goroutineTracker.spawn outside its owner files`
+	_ = spawnValue
+}
+
+// otherSpawn is a spawn method of a type that starts no engine goroutine.
+type otherSpawn struct{}
+
+func (otherSpawn) spawn(func()) {}
+
+func harmlessSpawn() {
+	otherSpawn{}.spawn(nil)
+}
+
+// A blocker in a body is a mint; only Shutdown in save.go may mint one.
+func mintsBlocker() {
+	var b blocker // want `blocker named outside Shutdown`
+	waitIdle(b)
+	waitIdle(blocker{}) // want `blocker named outside Shutdown`
+	passesBlocker(b)
+}
+
+// passesBlocker names blocker only in its signature.
+func passesBlocker(b blocker) func(blocker) {
+	waitIdle(b)
+	return func(blocker) {}
 }
 
 func nestedGo() {
