@@ -594,6 +594,12 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 	var p1, p2 [2]int
 	var rings [2]*ring
 	var bufs []byte
+	closeFD := func(fd *int) {
+		if *fd > 0 {
+			syscall.Close(*fd)
+			*fd = -1
+		}
+	}
 	cleanup := func() {
 		for _, r := range rings {
 			if r != nil {
@@ -603,10 +609,8 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 		if bufs != nil {
 			syscall.Munmap(bufs)
 		}
-		for _, fd := range append(p1[:], p2[:]...) {
-			if fd > 0 {
-				syscall.Close(fd)
-			}
+		for _, fd := range []*int{&p1[0], &p1[1], &p2[0], &p2[1]} {
+			closeFD(fd)
 		}
 	}
 	if err := syscall.Pipe(p1[:]); err != nil {
@@ -621,6 +625,8 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 		cleanup()
 		return nil, nil, err
 	}
+	// Both rings exist before op starts either side, so a setup error never
+	// leaves one side waiting for a peer that does not run.
 	for i := range rings {
 		if rings[i], err = newRing(8, 0); err != nil {
 			cleanup()
@@ -631,6 +637,22 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 	sqe := func(op uint8, fd int, buf []byte) ioUringSQE {
 		return ioUringSQE{Opcode: op, FD: int32(fd), Addr: addrOf(buf), Len: 64, UserData: uint64(op)}
 	}
+	// When one side fails, the other side can block in a READ for good. The
+	// first failure closes both write ends, so the blocked READ completes with
+	// end of file, and op returns the first error. The pipes are then closed,
+	// so the case ends there.
+	var (
+		failOnce sync.Once
+		firstErr error
+	)
+	fail := func(err error) error {
+		failOnce.Do(func() {
+			firstErr = err
+			closeFD(&p1[1])
+			closeFD(&p2[1])
+		})
+		return err
+	}
 	side := func(r *ring, first, second ioUringSQE, n int) func() error {
 		first.Flags |= ioSQEIOLink
 		return func() error {
@@ -638,20 +660,27 @@ func uringPipePingPong() (func(n int) error, func(), error) {
 				r.push(first)
 				r.push(second)
 				if err := r.submitAndWait(2); err != nil {
-					return err
+					return fail(err)
 				}
 				if err := r.reap(2, 64); err != nil {
-					return err
+					return fail(err)
 				}
 			}
 			return nil
 		}
 	}
 	op := func(n int) error {
-		return pingPong(
+		if p1[1] < 0 || p2[1] < 0 {
+			return fmt.Errorf("an earlier run failed: %w", firstErr)
+		}
+		err := pingPong(
 			side(rings[0], sqe(ioRingOpWrite, p1[1], bufA), sqe(ioRingOpRead, p2[0], bufA), n),
 			side(rings[1], sqe(ioRingOpRead, p1[0], bufB), sqe(ioRingOpWrite, p2[1], bufB), n),
 		)
+		if firstErr != nil {
+			return firstErr
+		}
+		return err
 	}
 	return op, cleanup, nil
 }
