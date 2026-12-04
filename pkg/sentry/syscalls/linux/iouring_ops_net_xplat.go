@@ -383,6 +383,19 @@ func pollFirstResult(ctx context.Context, req *iouring.Request, polled *bool, no
 	return linuxerr.ErrWouldBlock
 }
 
+// socketSupportsZeroCopy mirrors Linux SOCK_SUPPORT_ZC, which only
+// tcp_init_sock (net/ipv4/tcp.c:474), udp_init_sock (net/ipv4/udp.c:1612),
+// and udpv6_init_sock (net/ipv6/udp.c:71) set. TCP over IPv6 also uses
+// tcp_init_sock. Socket.Type reports the effective transport protocol.
+func socketSupportsZeroCopy(s socket.Socket) bool {
+	family, skType, protocol := s.Type()
+	if family != linux.AF_INET && family != linux.AF_INET6 {
+		return false
+	}
+	return (skType == linux.SOCK_STREAM && protocol == linux.IPPROTO_TCP) ||
+		(skType == linux.SOCK_DGRAM && protocol == linux.IPPROTO_UDP)
+}
+
 func resolveSocketFile(req *iouring.Request) (*vfs.FileDescription, socket.Socket, error) {
 	file := req.File()
 	if file == nil {
@@ -1254,6 +1267,12 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	_, s, err := resolveSocketFile(req)
 	if err != nil {
 		return finishSendError(ic, req, args, err)
+	}
+	// Linux v6.12 io_send_zc and io_sendmsg_zc test SOCK_SUPPORT_ZC right
+	// after sock_from_file, before POLL_FIRST (io_uring/net.c:1374-1382,
+	// 1442-1450).
+	if args.ZeroCopy && !socketSupportsZeroCopy(s) {
+		return finishSendError(ic, req, args, linuxerr.EOPNOTSUPP)
 	}
 	if args.ControlLen > 0 && !args.ControlSent {
 		if err := checkTaskFDTable(ic, req); err != nil {

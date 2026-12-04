@@ -447,7 +447,7 @@ func liburingPrepPipe(fds hostarch.Addr, pipeFlags uint32) rawIOUringSQE {
 // TestIOUringLiburingEncodingProbe exercises every registered io_uring opcode
 // using SQE builders mirroring liburing.h field by field (BL-2).
 func TestIOUringLiburingEncodingProbe(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-liburing-probe")
+	h := bootIOUringTestTask(t, "iouring-liburing-probe", withIOUringTestNetwork(t))
 
 	var (
 		ring   *taskRingHelper
@@ -1065,8 +1065,10 @@ func TestIOUringLiburingEncodingProbe(t *testing.T) {
 
 	runSub("NET_ALL_12_OPCODES_WITH_LIBURING_ENCODINGS", func(task *kernel.Task) error {
 		// SOCKET, BIND, LISTEN, CONNECT, ACCEPT, SEND, SEND_ZC, SENDMSG (len=1!),
-		// SENDMSG_ZC (len=1!), RECV, RECVMSG (len=1!), SHUTDOWN.
-		cqe, err := ring.submitAndWait(liburingPrepSocket(linux.AF_UNIX, int32(linux.SOCK_STREAM|linux.SOCK_NONBLOCK), 0, 0))
+		// SENDMSG_ZC (len=1!), RECV, RECVMSG (len=1!), SHUTDOWN. The sockets
+		// are TCP on loopback: Linux v6.12 refuses zero copy on AF_UNIX
+		// (io_uring/net.c:1377-1378).
+		cqe, err := ring.submitAndWait(liburingPrepSocket(linux.AF_INET, int32(linux.SOCK_STREAM|linux.SOCK_NONBLOCK), 0, 0))
 		if err != nil || cqe.Res < 0 {
 			return fmt.Errorf("SOCKET(server) = (%+v, %v)", cqe, err)
 		}
@@ -1077,7 +1079,7 @@ func TestIOUringLiburingEncodingProbe(t *testing.T) {
 			}
 		}()
 
-		addrBytes := unixAbstractAddr("liburing-probe-sock")
+		addrBytes := inet4Addr(0)
 		addrPtr := page + 2800
 		if _, err := task.CopyOutBytes(addrPtr, addrBytes); err != nil {
 			return err
@@ -1086,12 +1088,20 @@ func TestIOUringLiburingEncodingProbe(t *testing.T) {
 		if err != nil || cqe.Res != 0 {
 			return fmt.Errorf("BIND = (%+v, %v)", cqe, err)
 		}
+		// Read back the bound port for CONNECT.
+		addrLenPtr := page + 2832
+		if err := putUserU32(task, addrLenPtr, uint32(len(addrBytes))); err != nil {
+			return err
+		}
+		if _, err := sysFD(GetSockName, task, uintptr(srvFD), uintptr(addrPtr), uintptr(addrLenPtr)); err != nil {
+			return fmt.Errorf("getsockname: %w", err)
+		}
 		cqe, err = ring.submitAndWait(liburingPrepListen(srvFD, 8))
 		if err != nil || cqe.Res != 0 {
 			return fmt.Errorf("LISTEN = (%+v, %v)", cqe, err)
 		}
 
-		cqe, err = ring.submitAndWait(liburingPrepSocket(linux.AF_UNIX, int32(linux.SOCK_STREAM|linux.SOCK_NONBLOCK), 0, 0))
+		cqe, err = ring.submitAndWait(liburingPrepSocket(linux.AF_INET, int32(linux.SOCK_STREAM|linux.SOCK_NONBLOCK), 0, 0))
 		if err != nil || cqe.Res < 0 {
 			return fmt.Errorf("SOCKET(client) = (%+v, %v)", cqe, err)
 		}
@@ -1179,7 +1189,9 @@ func TestIOUringLiburingEncodingProbe(t *testing.T) {
 		if _, err := task.CopyOutBytes(iovAddr, iov[:]); err != nil {
 			return err
 		}
-		cqe, err = ring.submitAndWait(liburingPrepRecvMsg(accFD, msgAddr, 0))
+		// TCP delivers the two 4-byte sends asynchronously, so MSG_WAITALL
+		// collects both.
+		cqe, err = ring.submitAndWait(liburingPrepRecvMsg(accFD, msgAddr, linux.MSG_WAITALL))
 		if err != nil || cqe.Res != 8 {
 			return fmt.Errorf("RECVMSG(liburing len=1) = (%+v, %v), want Res=8", cqe, err)
 		}

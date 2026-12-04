@@ -38,6 +38,10 @@ type pollFirstCase struct {
 	sqe     rawIOUringSQE
 	trigger func() error
 	want    func(res int32) error
+	// notif requires a zero-copy failure: the result CQE carries
+	// IORING_CQE_F_MORE, and a CQE with res 0 and IORING_CQE_F_NOTIF ends
+	// the request.
+	notif bool
 }
 
 func wantRes(n int32) func(int32) error {
@@ -294,8 +298,9 @@ func runPollFirstCases(task *kernel.Task, scratch hostarch.Addr, dispatch string
 			cases = append(cases, pollFirstCase{name: op + " POLL_FIRST async on socket with data", sqe: withAsync(sqe), want: wantRes(5)})
 		}
 
-		// SEND, SENDMSG, SEND_ZC, and SENDMSG_ZC on a writable socket
-		// proceed at once.
+		// SEND and SENDMSG on a writable socket proceed at once. AF_UNIX
+		// lacks SOCK_SUPPORT_ZC, so SEND_ZC and SENDMSG_ZC fail with
+		// EOPNOTSUPP before POLL_FIRST, even with MSG_DONTWAIT.
 		for _, op := range []uint8{linux.IORING_OP_SEND, linux.IORING_OP_SENDMSG, linux.IORING_OP_SEND_ZC, linux.IORING_OP_SENDMSG_ZC} {
 			a, _, err := newPair()
 			if err != nil {
@@ -316,18 +321,28 @@ func runPollFirstCases(task *kernel.Task, scratch hostarch.Addr, dispatch string
 				sqe.opcode = op
 			}
 			sqe.ioPrio |= linux.IORING_RECVSEND_POLL_FIRST
-			zc := op == linux.IORING_OP_SEND_ZC || op == linux.IORING_OP_SENDMSG_ZC
-			cases = append(cases, pollFirstCase{
-				name: fmt.Sprintf("opcode %d POLL_FIRST async on writable socket", op),
-				sqe:  withAsync(sqe),
-				want: func(res int32) error {
-					// AF_UNIX lacks zero-copy support, as in Linux.
-					if zc && res == -int32(linuxerr.EOPNOTSUPP.Errno()) {
-						return nil
-					}
-					return wantRes(4)(res)
-				},
-			})
+			if op == linux.IORING_OP_SEND || op == linux.IORING_OP_SENDMSG {
+				cases = append(cases, pollFirstCase{
+					name: fmt.Sprintf("opcode %d POLL_FIRST async on writable socket", op),
+					sqe:  withAsync(sqe),
+					want: wantRes(4),
+				})
+				continue
+			}
+			for _, dontWait := range []bool{false, true} {
+				zc := sqe
+				if dontWait {
+					zc.opFlags |= linux.MSG_DONTWAIT
+				}
+				for _, mode := range pollFirstModes {
+					cases = append(cases, pollFirstCase{
+						name:  fmt.Sprintf("opcode %d POLL_FIRST %s (MSG_DONTWAIT %t) on AF_UNIX socket", op, mode.name, dontWait),
+						sqe:   mode.wrap(zc),
+						want:  wantRes(-int32(linuxerr.EOPNOTSUPP.Errno())),
+						notif: true,
+					})
+				}
+			}
 		}
 
 		// ACCEPT waits for a connection, and proceeds at once when one is
@@ -432,10 +447,17 @@ func runPollFirstList(task *kernel.Task, ring *taskRingHelper, cases []pollFirst
 		if err := c.want(cqe.Res); err != nil {
 			return fmt.Errorf("%s: %w", c.name, err)
 		}
+		if c.notif && cqe.Flags&linux.IORING_CQE_F_MORE == 0 {
+			return fmt.Errorf("%s: result CQE flags %#x, want IORING_CQE_F_MORE", c.name, cqe.Flags)
+		}
 		if cqe.Flags&linux.IORING_CQE_F_MORE != 0 {
 			// Consume the zero-copy notification.
-			if _, err := waitOneBounded(ring, 2*time.Second); err != nil {
+			n, err := waitOneBounded(ring, 2*time.Second)
+			if err != nil {
 				return fmt.Errorf("%s: no notification CQE: %w", c.name, err)
+			}
+			if c.notif && (n.UserData != sqe.userData || n.Res != 0 || n.Flags&linux.IORING_CQE_F_NOTIF == 0 || n.Flags&linux.IORING_CQE_F_MORE != 0) {
+				return fmt.Errorf("%s: notification CQE = %+v, want user_data %d, res 0, and only IORING_CQE_F_NOTIF", c.name, n, sqe.userData)
 			}
 		}
 	}
