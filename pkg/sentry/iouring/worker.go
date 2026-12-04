@@ -61,7 +61,7 @@ func newWorkerPool(maxWorkers int, goroutines *goroutineTracker) *workerPool {
 
 // startRunLoop starts runLoop for req on a tracked goroutine.
 func (wp *workerPool) startRunLoop(req *Request) {
-	wp.goroutines.spawn(goroutineWorker, func() { wp.runLoop(req) })
+	wp.goroutines.spawnWorker(wp, req)
 }
 
 // +checklocksexclude:wp.mu

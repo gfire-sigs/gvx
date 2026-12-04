@@ -1484,8 +1484,8 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 	}
 
 	entry, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp)
-	unregister := registerTransientQueueWaiter(&r.cqQueue, &entry, &r.unsavableCQWaiters)
-	defer unregister()
+	qw := registerTransientQueueWaiter(&r.cqQueue, &entry, &r.unsavableCQWaiters)
+	defer qw.unregister()
 	var tc *taskCtx
 	if t != nil {
 		tc = r.registry.acquireTaskCtx(t)

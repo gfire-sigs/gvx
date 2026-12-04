@@ -66,8 +66,8 @@ func (k goroutineKind) String() string {
 // goroutineTracker counts the live engine goroutines of one sandbox.
 //
 // Quiesce rule: every goroutine of the engine starts through
-// goroutineTracker.spawn, which is the only bare go statement in non-test
-// files of this package (the checkquiesce analyzer of tools/gvisorlint
+// goroutineTracker.spawn or spawnWorker, which hold the only bare go
+// statements in non-test files of this package (the checkquiesce analyzer of tools/gvisorlint
 // enforces this). The tracker counts a goroutine from before its go statement
 // until its function returns. When QuiesceForSave returns nil, the count is
 // zero, so no engine goroutine can touch ring memory, guest memory, or
@@ -97,14 +97,43 @@ func (gt *goroutineTracker) spawn(kind goroutineKind, fn func()) {
 		go fn()
 		return
 	}
-	gt.mu.Lock()
-	gt.live[kind]++
-	gt.total++
-	gt.mu.Unlock()
+	gt.enter(kind)
 	go func() {
 		defer gt.exit(kind)
 		fn()
 	}()
+}
+
+// spawnWorker starts wp.runLoop(req) on a goroutine counted as
+// goroutineWorker. It does what spawn does without the closure that a spawn
+// caller builds, so the hot worker start allocates once, as a bare go
+// statement does.
+//
+// +checkquiesce:wrapper
+// +checklocksexclude:gt.mu
+func (gt *goroutineTracker) spawnWorker(wp *workerPool, req *Request) {
+	if gt == nil {
+		go wp.runLoop(req)
+		return
+	}
+	gt.enter(goroutineWorker)
+	go gt.runWorker(wp, req)
+}
+
+// runWorker runs wp.runLoop(req) for spawnWorker.
+//
+// +checklocksexclude:gt.mu
+func (gt *goroutineTracker) runWorker(wp *workerPool, req *Request) {
+	defer gt.exit(goroutineWorker)
+	wp.runLoop(req)
+}
+
+// +checklocksexclude:gt.mu
+func (gt *goroutineTracker) enter(kind goroutineKind) {
+	gt.mu.Lock()
+	gt.live[kind]++
+	gt.total++
+	gt.mu.Unlock()
 }
 
 // +checklocksexclude:gt.mu

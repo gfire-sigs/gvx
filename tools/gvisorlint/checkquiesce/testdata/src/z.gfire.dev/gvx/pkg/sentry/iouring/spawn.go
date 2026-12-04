@@ -8,3 +8,10 @@ type goroutineTracker struct{}
 func (gt *goroutineTracker) spawn(fn func()) {
 	go fn()
 }
+
+// spawnWorker is the sanctioned worker start.
+//
+// +checkquiesce:wrapper
+func (gt *goroutineTracker) spawnWorker(fn func()) {
+	go fn()
+}

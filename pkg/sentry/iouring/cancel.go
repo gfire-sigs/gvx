@@ -398,8 +398,8 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 	cancelAll := crit.flags&(linux.IORING_ASYNC_CANCEL_ALL|linux.IORING_ASYNC_CANCEL_ANY) != 0
 
 	entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp)
-	unregister := registerTransientQueueWaiter(&r.syncCancelQueue, &entry, &r.syncCancelWaiters)
-	defer unregister()
+	qw := registerTransientQueueWaiter(&r.syncCancelQueue, &entry, &r.syncCancelWaiters)
+	defer qw.unregister()
 	var tc *taskCtx
 	if t != nil {
 		tc = r.registry.acquireTaskCtx(t)

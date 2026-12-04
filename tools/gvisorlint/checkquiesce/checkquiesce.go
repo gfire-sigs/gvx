@@ -30,8 +30,9 @@
 //
 // In the engine package it also enforces two ownership rules:
 //
-//   - goroutineTracker.spawn and Registry.spawn are referenced only from the
-//     files in spawnOwnerFiles, which own the engine goroutine kinds;
+//   - goroutineTracker.spawn, goroutineTracker.spawnWorker, and
+//     Registry.spawn are referenced only from the files in
+//     spawnOwnerFiles, which own the engine goroutine kinds;
 //   - the blocker type is named only in function signatures and in the
 //     functions of blockerMinters. A blocker is the capability to wait
 //     without a deadline for engine goroutines or pool jobs.
@@ -72,6 +73,7 @@ const wrapperDirective = "+checkquiesce:wrapper"
 // written as Recv.Name or Name, to the file that must declare it.
 var wrapperAllowlist = map[string]string{
 	"goroutineTracker.spawn":           "spawn.go",
+	"goroutineTracker.spawnWorker":     "spawn.go",
 	"Request.registerGatedWaiter":      "callbacks.go",
 	"Request.registerGatedChildWaiter": "callbacks.go",
 	"registerTransientWaiter":          "callbacks.go",
@@ -227,11 +229,14 @@ func funcKey(fd *ast.FuncDecl) string {
 	return fd.Name.Name
 }
 
-// spawnReference reports whether ident refers to the spawn method of an
+// spawnMethods lists the methods of spawnReceivers that start a goroutine.
+var spawnMethods = map[string]bool{"spawn": true, "spawnWorker": true}
+
+// spawnReference reports whether ident refers to a spawnMethods method of an
 // engine spawnReceivers type, and returns its display name.
 func spawnReference(info *types.Info, ident *ast.Ident) (string, bool) {
 	fn, ok := info.Uses[ident].(*types.Func)
-	if !ok || fn.Name() != "spawn" {
+	if !ok || !spawnMethods[fn.Name()] {
 		return "", false
 	}
 	sig, ok := fn.Type().(*types.Signature)
@@ -246,7 +251,7 @@ func spawnReference(info *types.Info, ident *ast.Ident) (string, bool) {
 	if !ok || !spawnReceivers[named.Obj().Name()] {
 		return "", false
 	}
-	return named.Obj().Name() + ".spawn", true
+	return named.Obj().Name() + "." + fn.Name(), true
 }
 
 // isBlockerUse reports whether ident names the engine blocker type.

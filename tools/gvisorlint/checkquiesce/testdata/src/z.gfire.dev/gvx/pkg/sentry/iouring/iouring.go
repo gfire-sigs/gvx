@@ -27,7 +27,8 @@ func (listener) NotifyTimer(uint64) {}
 func bareGo() {
 	go func() {}() // want `go statement outside a \+checkquiesce:wrapper function`
 	var gt goroutineTracker
-	gt.spawn(func() {}) // want `reference to goroutineTracker.spawn outside its owner files`
+	gt.spawn(func() {})       // want `reference to goroutineTracker.spawn outside its owner files`
+	gt.spawnWorker(func() {}) // want `reference to goroutineTracker.spawnWorker outside its owner files`
 	var reg *Registry
 	reg.spawn(func() {})   // want `reference to Registry.spawn outside its owner files`
 	spawnValue := gt.spawn // want `reference to goroutineTracker.spawn outside its owner files`

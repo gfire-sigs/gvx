@@ -122,13 +122,24 @@ func registerTransientWaiter(w waiter.Waitable, e *waiter.Entry, live *atomicbit
 // waiter.Queue (Ring.cqQueue or Ring.syncCancelQueue).
 //
 // +checkquiesce:wrapper
-func registerTransientQueueWaiter(q *waiter.Queue, e *waiter.Entry, live *atomicbitops.Int32) (unregister func()) {
+func registerTransientQueueWaiter(q *waiter.Queue, e *waiter.Entry, live *atomicbitops.Int32) transientQueueWaiter {
 	live.Add(1)
 	q.EventRegister(e)
-	return func() {
-		q.EventUnregister(e)
-		live.Add(-1)
-	}
+	return transientQueueWaiter{q: q, e: e, live: live}
+}
+
+// transientQueueWaiter is one registration of registerTransientQueueWaiter.
+// It is a value, so a deferred unregister allocates nothing.
+type transientQueueWaiter struct {
+	q    *waiter.Queue
+	e    *waiter.Entry
+	live *atomicbitops.Int32
+}
+
+// unregister removes the registration.
+func (w transientQueueWaiter) unregister() {
+	w.q.EventUnregister(w.e)
+	w.live.Add(-1)
 }
 
 // newGatedTimer creates a stopped timer whose expiry calls l.NotifyTimer.
