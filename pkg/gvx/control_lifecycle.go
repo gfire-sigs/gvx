@@ -36,7 +36,7 @@ import (
 // Pause pauses all guest vCPUs/tasks and optionally quiesces host network traffic.
 func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 	s.mu.Lock()
-	if s.closing || s.closed || s.stopActive {
+	if s.closing || s.closed || s.stopping {
 		s.mu.Unlock()
 		return ErrSandboxClosing
 	}
@@ -58,7 +58,7 @@ func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 	}
 
 	s.mu.Lock()
-	if s.closing || s.closed || s.stopActive {
+	if s.closing || s.closed || s.stopping {
 		s.mu.Unlock()
 		return ErrSandboxClosing
 	}

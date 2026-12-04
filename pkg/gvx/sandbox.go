@@ -148,7 +148,8 @@ type Sandbox struct {
 	extCheckpointBlocked bool
 	extStopTimeout       time.Duration
 	streamAbort          atomic.Bool
-	stopActive           bool          // protected by mu
+	stopping             bool          // protected by mu: terminal shutdown started; rejects new Pause
+	stopActive           bool          // protected by mu: single-flight Close stop goroutine started
 	stopDone             chan struct{} // protected by mu
 	closing              bool
 	closed               bool
@@ -721,6 +722,7 @@ func (s *Sandbox) Close() error {
 	}
 	attempt := &closeAttempt{done: make(chan struct{})}
 	s.closing = true
+	s.stopping = true
 	s.closeAttempt = attempt
 	stopTimeout := s.extStopTimeout
 	if !s.runStarted {
