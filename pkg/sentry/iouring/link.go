@@ -427,7 +427,7 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 					var fq followUpQueue
 					fq.appendFrom(firedTimeouts, readyDrain, nil)
 					hasRef := r.vfsfd.TryIncRef()
-					r.registry.spawnAsync(func() {
+					r.registry.submitDrop(func() {
 						r.runFollowUpsAndDrop(nil, hasRef, fq)
 					})
 				}
@@ -727,7 +727,7 @@ func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []copie
 		fq.appendFrom(firedTimeouts, readyDrain, nil)
 		hasRef := r.vfsfd.TryIncRef()
 		if sub != nil {
-			r.registry.spawnAsync(func() {
+			r.registry.submitDrop(func() {
 				r.runFollowUpsAndDrop(nil, hasRef, fq)
 			})
 		} else {
@@ -1173,7 +1173,7 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 	if !q.empty() || q.hasDrops() {
 		hasRef := r.vfsfd.TryIncRef()
 		if sub != nil {
-			r.registry.spawnAsync(func() {
+			r.registry.submitDrop(func() {
 				r.runFollowUpsAndDrop(nil, hasRef, q)
 			})
 		} else {

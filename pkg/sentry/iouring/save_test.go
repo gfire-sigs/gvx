@@ -1212,7 +1212,7 @@ func TestQuiesceRapidResumeAndReQuiesceRestartableWorker(t *testing.T) {
 
 // TestQuiescePausesTimerArmedByInflightAsyncHelper reproduces Q-1
 // deterministically: an async helper already in flight when QuiesceForSave
-// starts waits until Pass 1 finishes scanning timers and enters waitAsyncIdle,
+// starts waits until Pass 1 finishes scanning timers and enters pool.waitIdleUntil,
 // then arms a short linked IORING_OP_TIMEOUT and exits. QuiesceForSave must
 // leave that timer paused (never firing while quiesced), pass verifyQuiesced,
 // and fire it only after ResumeAfterSave.
@@ -1244,7 +1244,7 @@ func TestQuiescePausesTimerArmedByInflightAsyncHelper(t *testing.T) {
 	}
 
 	armNow := make(chan struct{})
-	reg.spawnAsync(func() {
+	reg.submitCont(func() {
 		<-armNow
 		treq.armTimeout(ctx)
 	})
@@ -1255,23 +1255,23 @@ func TestQuiescePausesTimerArmedByInflightAsyncHelper(t *testing.T) {
 	}()
 
 	// Wait deterministically until QuiesceForSave Pass 1 has completed its
-	// initial timer scan and blocked inside reg.waitAsyncIdle().
+	// initial timer scan and blocked inside reg.pool.waitIdle(blocker{}).
 	waitDeadline := time.Now().Add(2 * time.Second)
 	for {
-		reg.asyncMu.Lock()
-		waiting := reg.asyncIdleCh != nil
-		reg.asyncMu.Unlock()
+		reg.pool.mu.Lock()
+		waiting := reg.pool.idleCh != nil
+		reg.pool.mu.Unlock()
 		if waiting {
 			break
 		}
 		if time.Now().After(waitDeadline) {
 			close(armNow)
-			t.Fatal("timed out waiting for QuiesceForSave to enter waitAsyncIdle")
+			t.Fatal("timed out waiting for QuiesceForSave to enter pool.waitIdleUntil")
 		}
 		time.Sleep(time.Millisecond)
 	}
 
-	// Arm the 15ms timer while QuiesceForSave is inside waitAsyncIdle.
+	// Arm the 15ms timer while QuiesceForSave is inside pool.waitIdleUntil.
 	close(armNow)
 
 	if err := <-quiesceDone; err != nil {
@@ -1423,10 +1423,10 @@ func TestQuiescePhase2WaitsRespectDeadlineAndRollback(t *testing.T) {
 		reg := r.registry
 
 		unblock := make(chan struct{})
-		reg.spawnAsync(func() { <-unblock })
+		reg.submitCont(func() { <-unblock })
 		defer func() {
 			close(unblock)
-			reg.waitAsyncIdle()
+			reg.pool.waitIdle(blocker{})
 		}()
 
 		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
@@ -1662,7 +1662,7 @@ func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 
 		close(releaseHook)
 		<-ws1.finishCh
-		reg.waitAsyncIdle()
+		reg.pool.waitIdle(blocker{})
 
 		if st := req.state.Load(); st != reqDone {
 			t.Fatalf("req.state after ws1 exit = %d, want reqDone (%d)", st, reqDone)
@@ -1757,7 +1757,7 @@ func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 		// re-arm exactly one replacement watcher ws2.
 		close(releaseHook)
 		<-ws1.finishCh
-		reg.waitAsyncIdle()
+		reg.pool.waitIdle(blocker{})
 
 		if got := issueCount.Load(); got != 1 {
 			t.Fatalf("re-issue count after ws1 exit = %d, want 1", got)

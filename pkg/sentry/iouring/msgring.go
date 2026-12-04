@@ -250,7 +250,7 @@ func (r *Ring) postRemoteCQE(ctx context.Context, cqe linux.IOUringCqe) error {
 		var fq followUpQueue
 		fq.appendFrom(firedTimeouts, nil, nil)
 		hasRef := r.vfsfd.TryIncRef()
-		r.registry.spawnAsync(func() {
+		r.registry.submitDrop(func() {
 			r.runFollowUpsAndDrop(nil, hasRef, fq)
 		})
 	}
@@ -509,11 +509,11 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		close(ws.doneCh)
 		if prev := ws.handoff.Swap(futexHandoffWatcherDone); prev == futexHandoffTimedOut && r != nil && reg != nil {
 			// pauseFutexWatcherForSaveUntil timed out and rolled back without
-			// marking req.futexPaused. Spawn a tracked helper that waits for
+			// marking req.futexPaused. Queue a laneDrop job that waits for
 			// ws.finishCh (strictly after ws unregisters) before re-arming req,
 			// preserving the single-watcher invariant (R-1).
 			hasRef := r.vfsfd.TryIncRef()
-			reg.spawnAsync(func() {
+			reg.submitDrop(func() {
 				if hasRef {
 					defer r.vfsfd.DecRef(sctx)
 				}

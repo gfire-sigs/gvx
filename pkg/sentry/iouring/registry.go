@@ -206,20 +206,16 @@ type Registry struct {
 	// +checklocks:timerCbMu
 	timerCbIdleCh chan struct{} `state:"nosave"`
 
-	// asyncMu tracks short-lived off-task helper goroutines spawned via
-	// spawnAsync without sync.WaitGroup Add-vs-Wait reuse races.
-	asyncMu sync.Mutex `state:"nosave"`
-	// +checklocks:asyncMu
-	asyncActive int `state:"nosave"`
-	// +checklocks:asyncMu
-	asyncIdleCh chan struct{} `state:"nosave"`
-
 	workers *workerPool `state:"nosave"`
 
 	// goroutines counts every live engine goroutine of this sandbox. Each
 	// goroutine starts through Registry.spawn or goroutineTracker.spawn
 	// (spawn.go), so QuiesceForSave and Shutdown wait on one count.
 	goroutines goroutineTracker `state:"nosave"`
+
+	// pool runs the off-task lifecycle work of this sandbox on three lanes
+	// (pool.go). Its workers start through goroutines.
+	pool lifecyclePool `state:"nosave"`
 
 	// gatedWaiters counts req.waitEntry registrations made through
 	// registerGatedWaiter or registerGatedChildWaiter (callbacks.go) and not
@@ -250,6 +246,7 @@ func (reg *Registry) afterLoad(_ context.Context) {
 	reg.mu.Unlock()
 	reg.workers = newWorkerPool(maxW, &reg.goroutines)
 	reg.workers.closeGate()
+	reg.pool.init(&reg.goroutines)
 	reg.cbState.Store(cbQuiescingBit)
 	reg.restoredPending.Store(1)
 }
@@ -425,80 +422,6 @@ func (reg *Registry) waitTimerCallbacksIdleUntil(ctx context.Context, deadline t
 	}
 }
 
-// spawnAsync counts the helper goroutine on the spawning side before launch.
-//
-// +checklocksexclude:reg.asyncMu
-func (reg *Registry) spawnAsync(fn func()) {
-	if reg == nil {
-		reg.spawn(goroutineAsync, fn)
-		return
-	}
-	reg.asyncMu.Lock()
-	reg.asyncActive++
-	reg.asyncMu.Unlock()
-	reg.spawn(goroutineAsync, func() {
-		defer func() {
-			reg.asyncMu.Lock()
-			reg.asyncActive--
-			if reg.asyncActive == 0 && reg.asyncIdleCh != nil {
-				close(reg.asyncIdleCh)
-				reg.asyncIdleCh = nil
-			}
-			reg.asyncMu.Unlock()
-		}()
-		fn()
-	})
-}
-
-// waitAsyncIdle blocks until every goroutine started by spawnAsync has exited.
-//
-// +checklocksexclude:reg.asyncMu
-func (reg *Registry) waitAsyncIdle() {
-	if reg == nil {
-		return
-	}
-	for {
-		reg.asyncMu.Lock()
-		if reg.asyncActive == 0 {
-			reg.asyncMu.Unlock()
-			return
-		}
-		ch := reg.asyncIdleCh
-		if ch == nil {
-			ch = make(chan struct{})
-			reg.asyncIdleCh = ch
-		}
-		reg.asyncMu.Unlock()
-		<-ch
-	}
-}
-
-// waitAsyncIdleUntil blocks until every goroutine started by spawnAsync has
-// exited or deadline/ctx expires (D-1).
-//
-// +checklocksexclude:reg.asyncMu
-func (reg *Registry) waitAsyncIdleUntil(ctx context.Context, deadline time.Time) error {
-	if reg == nil {
-		return nil
-	}
-	for {
-		reg.asyncMu.Lock()
-		if reg.asyncActive == 0 {
-			reg.asyncMu.Unlock()
-			return nil
-		}
-		ch := reg.asyncIdleCh
-		if ch == nil {
-			ch = make(chan struct{})
-			reg.asyncIdleCh = ch
-		}
-		reg.asyncMu.Unlock()
-		if err := waitChanUntil(ctx, ch, deadline); err != nil {
-			return err
-		}
-	}
-}
-
 // liveEngineGoroutines returns the count of live engine goroutines plus the
 // foreign callbacks that are running inside the engine. After QuiesceForSave
 // returns nil, this count must be 0.
@@ -528,6 +451,7 @@ func newRegistry() *Registry {
 		tasks:   make(map[*kernel.Task]*taskCtx),
 	}
 	reg.workers = newWorkerPool(def.MaxWorkers, &reg.goroutines)
+	reg.pool.init(&reg.goroutines)
 	return reg
 }
 

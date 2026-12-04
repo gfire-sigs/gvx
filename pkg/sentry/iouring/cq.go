@@ -118,7 +118,7 @@ func (r *Ring) postCQE(cqe linux.IOUringCqe) bool {
 			var fq followUpQueue
 			fq.appendFrom(firedTimeouts, nil, nil)
 			hasRef := r.vfsfd.TryIncRef()
-			r.registry.spawnAsync(func() {
+			r.registry.submitDrop(func() {
 				r.runFollowUpsAndDrop(nil, hasRef, fq)
 			})
 		} else {
@@ -163,7 +163,7 @@ func (r *Ring) postMultishotCQE(cqe linux.IOUringCqe) (posted bool, full bool) {
 			var fq followUpQueue
 			fq.appendFrom(firedTimeouts, nil, nil)
 			hasRef := r.vfsfd.TryIncRef()
-			r.registry.spawnAsync(func() {
+			r.registry.submitDrop(func() {
 				r.runFollowUpsAndDrop(nil, hasRef, fq)
 			})
 		} else {

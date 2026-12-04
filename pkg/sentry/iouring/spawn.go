@@ -33,8 +33,12 @@ const (
 	goroutineSQPoll
 	// goroutineTaskWorkNotify runs Ring.runTaskWorkNotify.
 	goroutineTaskWorkNotify
-	// goroutineAsync runs a Registry.spawnAsync helper.
-	goroutineAsync
+	// goroutineContWorker runs a lifecyclePool laneCont worker.
+	goroutineContWorker
+	// goroutinePinWorker runs a lifecyclePool lanePin worker.
+	goroutinePinWorker
+	// goroutineDropWorker runs a lifecyclePool laneDrop worker.
+	goroutineDropWorker
 	// goroutineFutexWatcher runs a Request.ParkFutexWait watcher.
 	goroutineFutexWatcher
 
@@ -45,7 +49,9 @@ var goroutineKindNames = [numGoroutineKinds]string{
 	goroutineWorker:         "worker",
 	goroutineSQPoll:         "sqpoll",
 	goroutineTaskWorkNotify: "taskwork-notify",
-	goroutineAsync:          "async",
+	goroutineContWorker:     "cont-worker",
+	goroutinePinWorker:      "pin-worker",
+	goroutineDropWorker:     "drop-worker",
 	goroutineFutexWatcher:   "futex-watcher",
 }
 
@@ -169,7 +175,7 @@ func (gt *goroutineTracker) idleChan(kind goroutineKind, all bool) <-chan struct
 }
 
 // waitIdle blocks until no goroutine of any kind is live.
-func (gt *goroutineTracker) waitIdle() {
+func (gt *goroutineTracker) waitIdle(blocker) {
 	if gt == nil {
 		return
 	}

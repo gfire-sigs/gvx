@@ -688,7 +688,7 @@ func (req *Request) DeferFileDrop(f *vfs.FileDescription) {
 	req.extraFiles = append(req.extraFiles, f)
 }
 
-// spawnCancel launches req.cancel off-callback while pinning r via TryIncRef
+// spawnCancel queues req.cancel on laneDrop while pinning r via TryIncRef
 // until cancellation, follow-up drain, and external reference drops complete
 // (Off-Task Ring Lifetime Invariant B-1).
 func (req *Request) spawnCancel() {
@@ -704,7 +704,7 @@ func (req *Request) spawnCancel() {
 	if r != nil {
 		reg = r.registry
 	}
-	reg.spawnAsync(func() {
+	reg.submitDrop(func() {
 		if hasRef {
 			defer r.vfsfd.DecRef(sctx)
 		}
@@ -1100,7 +1100,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	if fromTimer {
 		if !q.empty() || q.hasDrops() || hasRef {
-			r.registry.spawnAsync(func() {
+			r.registry.submitDrop(func() {
 				r.runFollowUpsAndDrop(ctx, hasRef, q)
 			})
 		}

@@ -55,6 +55,9 @@ func PreQuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duratio
 	if reg == nil || (reg.ringCount() == 0 && reg.workerCount() == 0) {
 		return nil
 	}
+	// Evict idle lifecycle pool workers at once. Queued and running jobs
+	// still finish; QuiesceForSave waits for them.
+	reg.pool.beginDrain()
 	if err := waitWorkersQuiesced(ctx, reg, time.Now().Add(timeout)); err != nil {
 		reopenWorkers(k, reg)
 		return err
@@ -80,6 +83,7 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 		return nil
 	}
 	deadline := time.Now().Add(timeout)
+	reg.pool.beginDrain()
 
 	// Block new foreign pollCallback.NotifyEvent callbacks and wait until every
 	// mid-flight NotifyEvent that passed before quiesce began has exited. Late
@@ -165,9 +169,9 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 			}
 		}
 
-		if err := reg.waitAsyncIdleUntil(ctx, deadline); err != nil {
+		if err := reg.pool.waitIdleUntil(ctx, deadline); err != nil {
 			ResumeAfterSave(k)
-			return err
+			return fmt.Errorf("%w: %d lifecycle pool job(s) still active", err, reg.pool.activeJobs())
 		}
 
 		if reg.workers.runningCount() > 0 {
@@ -477,6 +481,9 @@ func verifyQuiesced(sctx context.Context, reg *Registry) error {
 	// Check goroutines only after verifyRingsQuiesced dropped its snapshot
 	// references. A dropped reference can be the last one, and the Release
 	// it runs can start engine work that this check must observe.
+	if n := reg.pool.activeJobs(); n != 0 {
+		return fmt.Errorf("%d lifecycle pool job(s) still active", n)
+	}
 	if live := reg.liveEngineGoroutines(); live != 0 {
 		return fmt.Errorf("%d engine goroutine(s) or foreign callback(s) still live (%s)", live, reg.goroutines.describe())
 	}
@@ -576,6 +583,7 @@ func reopenWorkers(k *kernel.Kernel, reg *Registry) {
 		r.vfsfd.DecRef(sctx)
 	}
 	reg.workers.openGate()
+	reg.pool.endDrain()
 }
 
 // ResumeAfterSave restarts io_uring background activity paused by
@@ -602,6 +610,7 @@ func ResumeAfterSave(k *kernel.Kernel) {
 		r.vfsfd.DecRef(sctx)
 	}
 	reg.workers.openGate()
+	reg.pool.endDrain()
 }
 
 // PrepareAfterRestore rebuilds all cross-object derived io_uring state on a
@@ -925,7 +934,7 @@ func armedRequestReadyNow(req *Request) bool {
 }
 
 // Shutdown cancels all remaining io_uring activity on k and waits for every
-// SQPOLL poller, worker, notifier, futex watcher, and async helper
+// SQPOLL poller, worker, notifier, futex watcher, and lifecycle pool
 // goroutine (Registry.goroutines) to exit before the sandbox
 // destroys its MemoryFile.
 func Shutdown(_ goctx.Context, k *kernel.Kernel) {
@@ -944,12 +953,14 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 	// paused with no goroutine until Resume. Returning early here is therefore
 	// safe and leaves no goroutine referencing MemoryFile.
 	if reg.restoredPending.Load() != 0 {
-		reg.goroutines.waitIdle()
+		reg.goroutines.waitIdle(blocker{})
 		return
 	}
 
 	sctx := k.SupervisorContext()
 	reg.endQuiesceCallbacks()
+	// Idle pool workers exit at once; queued jobs still run.
+	reg.pool.beginDrain()
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
@@ -981,6 +992,7 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 		<-ws.finishCh
 	}
 	reg.waitTimerCallbacksIdle()
-	reg.waitAsyncIdle()
-	reg.goroutines.waitIdle()
+	b := blocker{}
+	reg.pool.waitIdle(b)
+	reg.goroutines.waitIdle(b)
 }
