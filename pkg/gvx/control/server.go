@@ -57,11 +57,13 @@ type Server struct {
 
 	sem chan struct{}
 
-	mu      sync.Mutex
-	conns   map[*Conn]struct{}
-	rawConn map[net.Conn]struct{}
-	closed  bool
-	wg      sync.WaitGroup
+	mu          sync.Mutex
+	conns       map[*Conn]struct{}
+	rawConn     map[net.Conn]struct{}
+	closed      bool
+	serveCancel context.CancelFunc
+	closeDone   chan struct{}
+	wg          sync.WaitGroup
 }
 
 // NewServer constructs a control server bound to ln.
@@ -86,11 +88,20 @@ func NewServer(ln net.Listener, cfg ServerConfig) *Server {
 
 // Serve accepts connections until ctx is canceled or Close/Shutdown is called.
 func (s *Server) Serve(ctx context.Context) error {
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+	s.mu.Lock()
+	s.serveCancel = cancelServe
+	alreadyClosed := s.closed
+	s.mu.Unlock()
+	if alreadyClosed {
+		cancelServe()
+	}
 	serveDone := make(chan struct{})
 	defer close(serveDone)
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-serveCtx.Done():
 			_ = s.listener.Close()
 		case <-serveDone:
 		}
@@ -101,7 +112,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			s.mu.Lock()
 			closed := s.closed
 			s.mu.Unlock()
-			if closed || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if closed || serveCtx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return err
@@ -131,16 +142,30 @@ func (s *Server) Serve(ctx context.Context) error {
 				<-s.sem
 				s.wg.Done()
 			}()
-			s.serveConn(ctx, nc)
+			s.serveConn(serveCtx, nc)
 		}(conn)
 	}
 }
 
-// Shutdown stops accepting new connections, sends GOAWAY to active v2 peers,
-// closes idle connections, and waits up to ctx for in-flight RPCs to drain.
-func (s *Server) Shutdown(ctx context.Context) error {
+func (s *Server) ensureCloseDoneLocked() chan struct{} {
+	if s.closeDone == nil {
+		done := make(chan struct{})
+		s.closeDone = done
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+	}
+	return s.closeDone
+}
+
+// BeginClose stops accepting new connections, cancels active server contexts,
+// and closes active connections without waiting for in-flight handlers. The
+// returned channel closes once every connection and handler goroutine exits.
+func (s *Server) BeginClose() <-chan struct{} {
 	s.mu.Lock()
 	s.closed = true
+	cancelServe := s.serveCancel
 	conns := make([]*Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
@@ -149,6 +174,37 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for rc := range s.rawConn {
 		raws = append(raws, rc)
 	}
+	done := s.ensureCloseDoneLocked()
+	s.mu.Unlock()
+
+	if cancelServe != nil {
+		cancelServe()
+	}
+	_ = s.listener.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	for _, rc := range raws {
+		_ = rc.Close()
+	}
+	return done
+}
+
+// Shutdown stops accepting new connections, sends GOAWAY to active v2 peers,
+// closes idle connections, and waits up to ctx for in-flight RPCs to drain.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	cancelServe := s.serveCancel
+	conns := make([]*Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	raws := make([]net.Conn, 0, len(s.rawConn))
+	for rc := range s.rawConn {
+		raws = append(raws, rc)
+	}
+	done := s.ensureCloseDoneLocked()
 	s.mu.Unlock()
 
 	_ = s.listener.Close()
@@ -164,16 +220,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		_ = rc.SetDeadline(time.Now())
 	}
 
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-
 	select {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		if cancelServe != nil {
+			cancelServe()
+		}
 		for _, c := range conns {
 			_ = c.Close()
 		}

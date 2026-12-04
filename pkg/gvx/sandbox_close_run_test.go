@@ -15,7 +15,9 @@
 package gvx
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -32,6 +34,7 @@ import (
 	"z.gfire.dev/gvx/internal/testelf"
 	"z.gfire.dev/gvx/internal/testimage"
 	"z.gfire.dev/gvx/pkg/gvx/control"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sys"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
@@ -937,5 +940,263 @@ func TestCheckpointStreamAbortReportsErrorToKernelObserverAndSaveStatus(t *testi
 	case <-runCh:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after retry Close")
+	}
+}
+
+type closeTestExtension struct {
+	name    string
+	policy  CheckpointPolicy
+	onAbort func()
+	mu      sync.Mutex
+	closes  []bool
+}
+
+func (e *closeTestExtension) Name() string                 { return e.name }
+func (e *closeTestExtension) Validate(ValidationEnv) error { return nil }
+func (e *closeTestExtension) OpenPreLockdown(context.Context, PreLockdownEnv) (BoundExtension, error) {
+	return e, nil
+}
+func (e *closeTestExtension) NeedsHelperSpawn() bool                         { return false }
+func (e *closeTestExtension) LockdownRequirements() ExtensionLockdown        { return ExtensionLockdown{} }
+func (e *closeTestExtension) CheckpointPolicy() CheckpointPolicy             { return e.policy }
+func (e *closeTestExtension) SysfsTopologies() []sys.TopologyAddition        { return nil }
+func (e *closeTestExtension) AttachKernel(context.Context, *KernelEnv) error { return nil }
+func (e *closeTestExtension) AbortPending() {
+	if e.onAbort != nil {
+		e.onAbort()
+	}
+}
+func (e *closeTestExtension) Close(guestUnmapped bool) error {
+	e.mu.Lock()
+	e.closes = append(e.closes, guestUnmapped)
+	e.mu.Unlock()
+	return nil
+}
+func (e *closeTestExtension) Inspect() (json.RawMessage, error) { return nil, nil }
+func (e *closeTestExtension) Stats() (json.RawMessage, error)   { return nil, nil }
+
+type readMatchListener struct {
+	net.Listener
+	match     []byte
+	matchOnce sync.Once
+	matched   chan struct{}
+}
+
+func newReadMatchListener(ln net.Listener, match string) *readMatchListener {
+	return &readMatchListener{
+		Listener: ln,
+		match:    []byte(match),
+		matched:  make(chan struct{}),
+	}
+}
+
+func (l *readMatchListener) Accept() (net.Conn, error) {
+	nc, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &readMatchConn{Conn: nc, parent: l}, nil
+}
+
+type readMatchConn struct {
+	net.Conn
+	parent *readMatchListener
+}
+
+func (c *readMatchConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && bytes.Contains(p[:n], c.parent.match) {
+		c.parent.matchOnce.Do(func() { close(c.parent.matched) })
+	}
+	return n, err
+}
+
+// TestExtensionCloseTimeoutWithQueuedUnpauseRPCBoundsCloseAndDrainsOnRetry
+// stalls CheckpointStream(LeaveRunning=false) on a sandbox with a
+// checkpoint-capable extension, queues a real Unpause RPC on opMu, verifies
+// that Close times out near stopTimeout without waiting on the blocked RPC
+// handler, and verifies that the retry joins the handler drain before
+// releasing platform and memory resources.
+func TestExtensionCloseTimeoutWithQueuedUnpauseRPCBoundsCloseAndDrainsOnRetry(t *testing.T) {
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("BuildGuestCatELF64: %v", err)
+	}
+	layer, err := testimage.Tar(testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755})
+	if err != nil {
+		t.Fatalf("testimage.Tar: %v", err)
+	}
+	hostDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDir, "ready.txt"), []byte("ready\n"), 0o600); err != nil {
+		t.Fatalf("write ready.txt: %v", err)
+	}
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	matchLn := newReadMatchListener(rawLn, control.MethodUnpause)
+
+	ext := &closeTestExtension{
+		name:   "ckpt-ext",
+		policy: CheckpointSupported,
+	}
+
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+	var stderr syncBuffer
+
+	cfg := newCheckpointTestConfig(t, t.TempDir())
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.Mounts = []Mount{{Kind: MountBind, HostPath: hostDir, GuestPath: "/mnt/host"}}
+	cfg.Argv = []string{"/bin/cat", "/mnt/host/ready.txt", "/proc/self/fd/0"}
+	cfg.Stdin = stdinR
+	cfg.Stdout = stdout
+	cfg.Stderr = &stderr
+	cfg.Extensions = []Extension{ext}
+	cfg.ControlListener = matchLn
+	cfg.ControlToken = "test-ext-unpause-token"
+
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sb.extStopTimeout = 100 * time.Millisecond
+
+	mf := sb.memFile
+	backing := mf.File()
+	innerPlat := sb.plat
+	var platCloses atomic.Int32
+	sb.plat = memoryLifetimePlatform{
+		Platform: innerPlat,
+		close: func() error {
+			platCloses.Add(1)
+			if closer, ok := innerPlat.(io.Closer); ok {
+				return closer.Close()
+			}
+			return nil
+		},
+	}
+
+	w := newStalledStreamWriter()
+	ctrlCtx, cancelCtrl := context.WithCancel(context.Background())
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	ctrlDone := make(chan error, 1)
+	runCh := make(chan error, 1)
+	t.Cleanup(func() {
+		w.unblock()
+		cancelCtrl()
+		cancelRun()
+		sb.mu.Lock()
+		sb.extStopTimeout = 10 * time.Second
+		sb.mu.Unlock()
+		_ = sb.Close()
+	})
+
+	go func() { ctrlDone <- sb.ServeControl(ctrlCtx) }()
+	go func() {
+		_, rErr := sb.Run(runCtx)
+		runCh <- rErr
+	}()
+	stdout.waitForSubstring(t, "ready\n", 15*time.Second)
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	client, err := control.Dial(dialCtx, control.DialOptions{
+		Endpoint: "tcp://" + rawLn.Addr().String(),
+		Token:    cfg.ControlToken,
+	})
+	if err != nil {
+		t.Fatalf("control.Dial: %v", err)
+	}
+	defer client.Close()
+
+	streamErrCh := make(chan error, 1)
+	go func() {
+		streamErrCh <- sb.CheckpointStream(context.Background(), CheckpointOptions{LeaveRunning: false}, w)
+	}()
+	select {
+	case <-w.entered:
+	case err := <-streamErrCh:
+		t.Fatalf("CheckpointStream exited early: %v", err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for CheckpointStream writer")
+	}
+
+	// Send a real Unpause RPC that queues on s.opMu behind the stalled stream.
+	unpauseErrCh := make(chan error, 1)
+	go func() {
+		unpauseErrCh <- client.Call(context.Background(), control.MethodUnpause, nil, nil)
+	}()
+	select {
+	case <-matchLn.matched:
+	case err := <-unpauseErrCh:
+		t.Fatalf("Unpause returned early before queuing on opMu: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Unpause request on control server")
+	}
+
+	// Close must time out promptly near stopTimeout (100ms), not hang in srv.Close.
+	closeErrCh := make(chan error, 1)
+	go func() { closeErrCh <- sb.Close() }()
+	select {
+	case err := <-closeErrCh:
+		if err == nil || !strings.Contains(err.Error(), "did not exit within") {
+			t.Fatalf("first Close = %v, want stop timeout error", err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("Close with 100ms timeout blocked past 1.5s waiting for queued Unpause handler")
+	}
+
+	// Control endpoint stopped accepting and canceled active client connections,
+	// while platform and backing memory remain retained.
+	if got := platCloses.Load(); got != 0 {
+		t.Fatalf("Platform.Close called %d times on timeout, want 0", got)
+	}
+	if !mf.IsBackingOpen() {
+		t.Fatal("MemoryFile destroyed on timed-out Close, want retained")
+	}
+	select {
+	case err := <-unpauseErrCh:
+		if err == nil {
+			t.Fatal("Unpause RPC succeeded during timed-out Close, want error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued Unpause client call did not observe canceled control endpoint")
+	}
+
+	// Release stalled writer; CheckpointStream aborts and frees opMu so the
+	// queued Unpause handler drains, then retry Close tears down cleanly.
+	w.unblock()
+	select {
+	case err := <-streamErrCh:
+		if !errors.Is(err, ErrSandboxClosing) {
+			t.Fatalf("CheckpointStream = %v, want ErrSandboxClosing", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("CheckpointStream did not return after unblock")
+	}
+
+	sb.mu.Lock()
+	sb.extStopTimeout = 10 * time.Second
+	sb.mu.Unlock()
+	if err := sb.Close(); err != nil {
+		t.Fatalf("retry Close: %v", err)
+	}
+	if got := platCloses.Load(); got != 1 {
+		t.Fatalf("Platform.Close called %d times after retry, want 1", got)
+	}
+	assertBackingClosedAfterTeardown(t, "ext-unpause-retry", mf, backing)
+	select {
+	case <-runCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after retry Close")
+	}
+	select {
+	case <-ctrlDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeControl did not return after Close")
 	}
 }

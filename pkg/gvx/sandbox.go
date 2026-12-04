@@ -120,6 +120,7 @@ type Sandbox struct {
 	startedAt            time.Time
 	events               *eventHub
 	controlSrv           *control.Server
+	controlDrain         <-chan struct{} // protected by mu
 	execMu               sync.Mutex
 	execReserved         int
 	execSessions         map[int32]*execSession
@@ -774,11 +775,18 @@ func (s *Sandbox) Close() error {
 		s.ckptFiles = nil
 	}
 
-	if s.controlSrv != nil {
+	if s.controlSrv != nil || s.controlDrain != nil {
 		srv := s.controlSrv
 		s.controlSrv = nil
+		drain := s.controlDrain
+		s.controlDrain = nil
 		s.mu.Unlock()
-		_ = srv.Close()
+		if srv != nil {
+			_ = srv.Close()
+		}
+		if drain != nil {
+			<-drain
+		}
 		s.mu.Lock()
 	}
 
