@@ -741,20 +741,17 @@ func offTaskStaticKinds() []offTaskKind {
 			if err != nil {
 				return matrixFile{}, err
 			}
-			// TIOCGPTN through the master's Ioctl is task-specific; open
-			// the newest replica instead.
-			ents, err := mxListDir(task, "/dev/pts")
-			if err != nil {
+			// Ask the master for its replica number.
+			if _, _, err := Ioctl(task, 0, arch.SyscallArguments{
+				{Value: uintptr(m)}, {Value: linux.TIOCGPTN}, {Value: uintptr(e.argPage)},
+			}); err != nil {
+				return matrixFile{}, fmt.Errorf("TIOCGPTN: %w", err)
+			}
+			var n [4]byte
+			if _, err := task.CopyInBytes(e.argPage, n[:]); err != nil {
 				return matrixFile{}, err
 			}
-			best := -1
-			for _, ent := range ents {
-				var n int
-				if _, err := fmt.Sscanf(ent.name, "%d", &n); err == nil && n > best {
-					best = n
-				}
-			}
-			_ = m
+			best := hostarch.ByteOrder.Uint32(n[:])
 			p := fmt.Sprintf("/dev/pts/%d", best)
 			fd, err := mxOpen(task, p, linux.O_RDWR|linux.O_NOCTTY, 0)
 			return matrixFile{fd: fd, absPath: p}, err

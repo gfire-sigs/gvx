@@ -402,9 +402,15 @@ var offTaskBuilders = map[uint8]offTaskOpBuilder{
 	},
 	linux.IORING_OP_FIXED_FD_INSTALL: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
 		slot := uint32(offTaskFixedInstall + c.idx)
-		// A kind that Linux refuses in a fixed table (an io_uring file)
-		// leaves the slot empty, and the opcode then fails with EBADF.
-		_ = c.env.updateFixedFile(c.task, slot, c.f.fd)
+		// runKind cleared the slot. Linux refuses an io_uring file in a
+		// fixed table with EBADF; the slot then stays empty, and the
+		// opcode fails with EBADF. Any other update error is a setup
+		// failure.
+		if err := c.env.updateFixedFiles(c.task, slot, []int32{c.f.fd}); err != nil {
+			if !linuxerr.Equals(linuxerr.EBADF, err) || !c.isRing() {
+				return nil, fmt.Errorf("install fd %d in fixed slot %d: %w", c.f.fd, slot, err)
+			}
+		}
 		return one(liburingPrepFixedFDInstall(int32(slot), 0))
 	},
 	linux.IORING_OP_FTRUNCATE: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
@@ -601,9 +607,15 @@ func (e *offTaskEnv) registerResources(task *kernel.Task) error {
 	return nil
 }
 
-func (e *offTaskEnv) updateFixedFile(task *kernel.Task, slot uint32, fd int32) error {
+// updateFixedFiles sets the fixed slots from slot on to fds. A descriptor of
+// -1 clears its slot.
+func (e *offTaskEnv) updateFixedFiles(task *kernel.Task, slot uint32, fds []int32) error {
 	fdsAddr := e.argPage + 256
-	if err := putUserU32(task, fdsAddr, uint32(fd)); err != nil {
+	raw := make([]byte, 4*len(fds))
+	for i, fd := range fds {
+		hostarch.ByteOrder.PutUint32(raw[4*i:], uint32(fd))
+	}
+	if _, err := task.CopyOutBytes(fdsAddr, raw); err != nil {
 		return err
 	}
 	upd := linux.IOUringFilesUpdate{Offset: slot, Fds: uint64(fdsAddr)}
@@ -612,8 +624,37 @@ func (e *offTaskEnv) updateFixedFile(task *kernel.Task, slot uint32, fd int32) e
 	if _, err := task.CopyOutBytes(e.argPage, buf); err != nil {
 		return err
 	}
-	_, err := registerIOUringOp(task, e.ringFD, linux.IORING_REGISTER_FILES_UPDATE, e.argPage, 1)
+	n, err := registerIOUringOp(task, e.ringFD, linux.IORING_REGISTER_FILES_UPDATE, e.argPage, uint32(len(fds)))
+	if err == nil && int(n) != len(fds) {
+		err = fmt.Errorf("FILES_UPDATE updated %d of %d slots", n, len(fds))
+	}
 	return err
+}
+
+// clearFixedSlots empties the fixed slots that cells use, so no cell sees a
+// file that an earlier batch left there.
+func (e *offTaskEnv) clearFixedSlots(task *kernel.Task) error {
+	empty := make([]int32, offTaskMaxChains)
+	for i := range empty {
+		empty[i] = -1
+	}
+	for _, base := range []uint32{0, offTaskFixedInstall} {
+		if err := e.updateFixedFiles(task, base, empty); err != nil {
+			return fmt.Errorf("clear fixed slots from %d: %w", base, err)
+		}
+	}
+	return nil
+}
+
+// isRing reports whether the cell's file is an io_uring instance.
+func (c *offTaskCell) isRing() bool {
+	f := c.task.GetFile(c.f.fd)
+	if f == nil {
+		return false
+	}
+	defer f.DecRef(c.task)
+	_, ok := iouring.FromFile(f)
+	return ok
 }
 
 // probeRegisteredOps reads IORING_REGISTER_PROBE, which reports the engine's
@@ -692,6 +733,9 @@ func (e *offTaskEnv) runKind(t *testing.T, kind offTaskKind) {
 	e.h.run(t, func(task *kernel.Task) error {
 		e.batch++
 		defer e.cleanupFDs(task)
+		if err := e.clearFixedSlots(task); err != nil {
+			return err
+		}
 		if err := e.provideBuffers(task); err != nil {
 			return err
 		}
@@ -754,33 +798,40 @@ func (e *offTaskEnv) applyMode(chain []rawIOUringSQE) []rawIOUringSQE {
 }
 
 func (e *offTaskEnv) provideBuffers(task *kernel.Task) error {
-	// Drop what earlier batches left in the group, then refill it.
-	_ = e.submitSync(task, liburingPrepRemoveBuffers(offTaskPbufCount*2, offTaskPbufGroup))
-	return e.submitSync(task, liburingPrepProvideBuffers(e.pbufArea, offTaskPbufSize, offTaskPbufCount, offTaskPbufGroup, 0))
+	// Drop what earlier batches left in the group, then refill it. An
+	// empty group (the first batch, or cells that consumed every buffer)
+	// fails with ENOENT.
+	if res, err := e.submitSync(task, liburingPrepRemoveBuffers(offTaskPbufCount*2, offTaskPbufGroup)); err != nil {
+		return err
+	} else if res < 0 && res != -int32(linuxerr.ENOENT.Errno()) {
+		return fmt.Errorf("REMOVE_BUFFERS: errno %d", -res)
+	}
+	res, err := e.submitSync(task, liburingPrepProvideBuffers(e.pbufArea, offTaskPbufSize, offTaskPbufCount, offTaskPbufGroup, 0))
+	if err == nil && res < 0 {
+		err = fmt.Errorf("PROVIDE_BUFFERS: errno %d", -res)
+	}
+	return err
 }
 
-// submitSync submits one SQE and waits for its CQE.
-func (e *offTaskEnv) submitSync(task *kernel.Task, sqe rawIOUringSQE) error {
+// submitSync submits one SQE and returns the result of its CQE.
+func (e *offTaskEnv) submitSync(task *kernel.Task, sqe rawIOUringSQE) (int32, error) {
 	sqe.userData = offTaskPbufUD
 	if err := e.push(task, []rawIOUringSQE{sqe}); err != nil {
-		return err
+		return 0, err
 	}
 	deadline := time.Now().Add(offTaskCancelBound)
 	for time.Now().Before(deadline) {
 		cqes, err := e.reap(task, offTaskQuiet)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		for _, cqe := range cqes {
 			if cqe.UserData == offTaskPbufUD {
-				if cqe.Res < 0 {
-					return fmt.Errorf("setup SQE opcode %d: errno %d", sqe.opcode, -cqe.Res)
-				}
-				return nil
+				return cqe.Res, nil
 			}
 		}
 	}
-	return fmt.Errorf("setup SQE opcode %d did not complete", sqe.opcode)
+	return 0, fmt.Errorf("setup SQE opcode %d did not complete", sqe.opcode)
 }
 
 // push writes SQEs to the SQ ring and submits them.
