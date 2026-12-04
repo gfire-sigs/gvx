@@ -148,6 +148,10 @@ func runPollFirstFileCases(task *kernel.Task, h *ioUringTaskHarness, dispatch st
 	if err != nil {
 		return err
 	}
+	randomPath, err := mxOpen(task, "/dev/random", linux.O_PATH, 0)
+	if err != nil {
+		return err
+	}
 	fuse, err := mxOpen(task, "/dev/fuse", linux.O_RDWR, 0)
 	if err != nil {
 		return err
@@ -181,6 +185,11 @@ func runPollFirstFileCases(task *kernel.Task, h *ioUringTaskHarness, dispatch st
 		{name: "multishot RECV async on /dev/random", sqe: withAsync(multishotRecv(random)), want: enotsock},
 		{name: "multishot RECV async on /dev/urandom", sqe: withAsync(multishotRecv(urandom)), want: ebadfd},
 		{name: "READ_MULTISHOT async on /dev/urandom", sqe: withAsync(liburingPrepReadMultishot(urandom, 0, 0, emptyGroup)), want: ebadfd},
+		// An O_PATH file of /dev/random has no poll method. Linux fails
+		// it with EBADF in fget, before any poll test; the engine resolves
+		// O_PATH files, so the start rule fails it with EBADFD.
+		{name: "multishot RECV async on O_PATH /dev/random", sqe: withAsync(multishotRecv(randomPath)), want: ebadfd},
+		{name: "READ_MULTISHOT async on O_PATH /dev/random", sqe: withAsync(liburingPrepReadMultishot(randomPath, 0, 0, emptyGroup)), want: ebadfd},
 		// An epoll file polls but has no FMODE_NOWAIT, so the request
 		// issues at once.
 		{name: "multishot RECV async on blocking epoll file", sqe: withAsync(multishotRecv(int32(epfd))), want: enotsock},

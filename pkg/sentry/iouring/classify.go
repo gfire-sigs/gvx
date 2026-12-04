@@ -260,8 +260,13 @@ const linuxRandomMinor = 8
 // the file FMODE_NOWAIT (drivers/char/mem.c:705). /dev/urandom has
 // FMODE_NOWAIT but no poll method (random.c:1575-1584). The upstream memdev
 // files implement neither, so the engine keys these capabilities on the
-// device number.
+// device number. An O_PATH file shares the device number but has no file
+// operations, so it is excluded; Linux fget refuses it outright
+// (fs/file.c:1016-1019).
 func isRandomDevice(ctx context.Context, file *vfs.FileDescription) bool {
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return false
+	}
 	st, err := file.Stat(ctx, vfs.StatOptions{
 		Mask: linux.STATX_TYPE,
 		Sync: linux.AT_STATX_DONT_SYNC,
