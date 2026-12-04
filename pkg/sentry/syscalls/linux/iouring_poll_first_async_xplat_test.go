@@ -92,7 +92,9 @@ func putMsghdr(task *kernel.Task, addr, buf hostarch.Addr, length uint64) (hosta
 // then reports its result, even ENOTSOCK. io_recv and io_accept test
 // POLL_FIRST before they resolve the socket; io_recvmsg, io_send, and
 // io_sendmsg resolve the socket first (io_uring/net.c:984-990, 1138-1144,
-// 1555-1557). A file that is already ready proceeds at once.
+// 1555-1557). A file that is already ready proceeds at once. With
+// MSG_DONTWAIT or IORING_ACCEPT_DONTWAIT, the first -EAGAIN is final
+// (io_uring/io_uring.c:1856 and 1924), even on a ready file.
 //
 // Each dispatch path runs the cases: io_uring_enter, the SQPOLL thread, and
 // a linked successor of an asynchronous head (issueDeferredFollowUp).
@@ -199,6 +201,50 @@ func runPollFirstCases(task *kernel.Task, scratch hostarch.Addr, dispatch string
 				sqe:  mode.wrap(sqe),
 				want: wantRes(-int32(linuxerr.ENOTSOCK.Errno())),
 			})
+
+			// A nonblocking request fails with EAGAIN at its first issue,
+			// even on a ready file, and consumes nothing.
+			a, b, err := newPair()
+			if err != nil {
+				return err
+			}
+			if err := writeFD(task, b, []byte("ready")); err != nil {
+				return err
+			}
+			recv := recvFirst(a)
+			recv.opFlags = linux.MSG_DONTWAIT
+			recvMsg, err := recvMsgFirst(a)
+			if err != nil {
+				return err
+			}
+			recvMsg.opFlags = linux.MSG_DONTWAIT
+			send := liburingPrepSend(b, buf, 4, linux.MSG_DONTWAIT)
+			send.ioPrio = linux.IORING_RECVSEND_POLL_FIRST
+			name := "poll-first-dontwait-" + mode.name + "-" + dispatch
+			listener, err := createListeningAbstractUnixSocket(task, addrScratch, name)
+			if err != nil {
+				return err
+			}
+			if _, err := connectAbstractUnixSocket(task, addrScratch, name); err != nil {
+				return err
+			}
+			accept := acceptFirst(listener)
+			accept.ioPrio |= linux.IORING_ACCEPT_DONTWAIT
+			for _, c := range []struct {
+				op  string
+				sqe rawIOUringSQE
+			}{{"ACCEPT", accept}, {"RECV", recv}, {"RECVMSG", recvMsg}, {"SEND", send}} {
+				cases = append(cases, pollFirstCase{
+					name: c.op + " POLL_FIRST nonblocking " + mode.name + " on ready socket",
+					sqe:  mode.wrap(c.sqe),
+					want: wantRes(-int32(linuxerr.EAGAIN.Errno())),
+				})
+			}
+			// The data and the connection are still there.
+			cases = append(cases,
+				pollFirstCase{name: "RECV after nonblocking " + mode.name, sqe: liburingPrepRecv(a, buf, 16, 0), want: wantRes(5)},
+				pollFirstCase{name: "ACCEPT after nonblocking " + mode.name, sqe: liburingPrepAccept(listener, 0, 0, linux.SOCK_NONBLOCK), want: wantFD},
+			)
 		}
 
 		// Send-side opcodes resolve the socket before POLL_FIRST.
