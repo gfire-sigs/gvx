@@ -283,3 +283,23 @@ func TestMutatingRPCSoftInterruptAfterRefusalCheck(t *testing.T) {
 		t.Fatalf("host file = (%q, %v), want \"hello\"", raw, err)
 	}
 }
+
+// TestAbandonedWriteChunkIsImmutable verifies that the RPC goroutine of an
+// abandoned write chunk reads only its own offset and slice. The caller
+// already marked a side effect and abandoned the operation, so PWrite returns
+// at once while the RPC goroutine may still start. Before the fix, the RPC
+// closure read the loop counter that PWrite updates after the wait, and the
+// race detector reported it.
+func TestAbandonedWriteChunkIsImmutable(t *testing.T) {
+	client, fd, _ := openStallWriteFile(t)
+	close(client.release)
+	for i := 0; i < 200; i++ {
+		ctx := newTrackerCtx()
+		ctx.MarkSideEffect()
+		ctx.cancel()
+		res := <-startPWrite(ctx, fd, "hello")
+		if res.n != 0 && res.n != 5 {
+			t.Fatalf("PWrite = (%d, %v), want 0 or 5 bytes", res.n, res.err)
+		}
+	}
+}

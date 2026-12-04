@@ -2000,8 +2000,11 @@ func (fd *regularFD) PWrite(ctx context.Context, src usermem.IOSequence, offset 
 		if copied == 0 {
 			return total, copyErr
 		}
+		// The RPC runs on another goroutine that can outlive an abandoned
+		// wait, so it gets its own immutable offset and slice.
+		chunkOff, chunk := offset+total, buf[:copied]
 		written, wErr := doMutatingRPC(ctx, fd.dentry.fs, func(c goContext.Context, cli Client) (int64, error) {
-			return cli.Write(c, rel, offset+total, buf[:copied])
+			return cli.Write(c, rel, chunkOff, chunk)
 		})
 		if written < 0 || written > int64(copied) {
 			if total > 0 {
