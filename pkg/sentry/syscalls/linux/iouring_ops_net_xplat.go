@@ -342,6 +342,27 @@ func checkTaskFDTable(ic *iouring.IssueContext, req *iouring.Request) error {
 	return nil
 }
 
+// pollFirstDefers implements IORING_RECVSEND_POLL_FIRST and
+// IORING_ACCEPT_POLL_FIRST on the first issue of req, and reports whether
+// req must wait for mask on its file before it attempts the operation.
+//
+// Linux returns -EAGAIN from the first issue and arms poll, which tests
+// readiness at once. Without IOSQE_ASYNC, the engine arms readiness after
+// ErrWouldBlock and tests it in armPollTarget. With IOSQE_ASYNC, the engine
+// registers the waiter before the first issue and does not test readiness
+// again, so this function tests it: a file that is already ready proceeds.
+func pollFirstDefers(req *iouring.Request, polled *bool, mask waiter.EventMask) bool {
+	if *polled {
+		return false
+	}
+	*polled = true
+	if req.SQE.Flags&linux.IOSQE_ASYNC == 0 {
+		return true
+	}
+	file := req.File()
+	return file != nil && file.Readiness(mask)&mask == 0
+}
+
 func resolveSocketFile(req *iouring.Request) (*vfs.FileDescription, socket.Socket, error) {
 	file := req.File()
 	if file == nil {
@@ -775,8 +796,7 @@ func prepIOUringAccept(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iourin
 		}
 	}
 	dontWait := ioprio&linux.IORING_ACCEPT_DONTWAIT != 0
-	pollFirst := ioprio&linux.IORING_ACCEPT_POLL_FIRST != 0 &&
-		sqe.Flags&linux.IOSQE_ASYNC == 0 && !dontWait
+	pollFirst := ioprio&linux.IORING_ACCEPT_POLL_FIRST != 0 && !dontWait
 
 	req.SetArgs(&acceptArgs{
 		Addr:        hostarch.Addr(sqe.AddrOrSpliceOff),
@@ -794,17 +814,18 @@ func issueIOUringAccept(ic *iouring.IssueContext, req *iouring.Request) iouring.
 	if ic.Task == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	file, s, err := resolveSocketFile(req)
-	if err != nil {
-		return iouring.Result{Err: err}
-	}
 	args, ok := req.Args().(*acceptArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	if args.PollFirst && !args.Polled {
-		args.Polled = true
+	// Linux io_accept tests IORING_ACCEPT_POLL_FIRST before do_accept
+	// resolves the socket.
+	if args.PollFirst && pollFirstDefers(req, &args.Polled, eventMaskRead) {
 		return iouring.Result{Err: linuxerr.ErrWouldBlock}
+	}
+	file, s, err := resolveSocketFile(req)
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
 
 	if args.Multishot {
@@ -1032,8 +1053,7 @@ func prepIOUringSendCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 		}
 	}
 
-	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 &&
-		sqe.Flags&linux.IOSQE_ASYNC == 0 && msgFlags&linux.MSG_DONTWAIT == 0
+	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 && msgFlags&linux.MSG_DONTWAIT == 0
 
 	req.SetArgs(&sendArgs{
 		Ranges:      ranges,
@@ -1114,8 +1134,7 @@ func prepIOUringSendMsgCommon(pc iouring.PrepContext, sqe *linux.IOUringSqe, req
 		return linuxerr.ENOBUFS
 	}
 
-	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 &&
-		sqe.Flags&linux.IOSQE_ASYNC == 0 && msgFlags&linux.MSG_DONTWAIT == 0
+	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 && msgFlags&linux.MSG_DONTWAIT == 0
 
 	req.SetArgs(&sendArgs{
 		Ranges:      ranges,
@@ -1219,8 +1238,7 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 			return finishSendError(ic, req, args, err)
 		}
 	}
-	if args.PollFirst && !args.Polled {
-		args.Polled = true
+	if args.PollFirst && pollFirstDefers(req, &args.Polled, eventMaskWrite) {
 		return iouring.Result{Err: linuxerr.ErrWouldBlock}
 	}
 	var uio usermem.IO
@@ -1354,8 +1372,7 @@ func prepIOUringRecv(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 		}
 	}
 
-	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 &&
-		sqe.Flags&linux.IOSQE_ASYNC == 0 && msgFlags&linux.MSG_DONTWAIT == 0
+	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 && msgFlags&linux.MSG_DONTWAIT == 0
 
 	req.SetArgs(&recvArgs{
 		Ranges:       ranges,
@@ -1385,17 +1402,18 @@ func issueIOUringRecv(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if ic.Task == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	file, s, err := resolveSocketFile(req)
-	if err != nil {
-		return iouring.Result{Err: err}
-	}
 	args, ok := req.Args().(*recvArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	if args.PollFirst && !args.Polled {
-		args.Polled = true
+	// Linux io_recv tests IORING_RECVSEND_POLL_FIRST before
+	// sock_from_file.
+	if args.PollFirst && pollFirstDefers(req, &args.Polled, eventMaskRead) {
 		return iouring.Result{Err: linuxerr.ErrWouldBlock}
+	}
+	file, s, err := resolveSocketFile(req)
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
 	uio, err := req.ActiveMM()
 	if err != nil {
@@ -1668,8 +1686,7 @@ func prepIOUringRecvMsg(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 		}
 	}
 
-	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 &&
-		sqe.Flags&linux.IOSQE_ASYNC == 0 && msgFlags&linux.MSG_DONTWAIT == 0
+	pollFirst := ioprio&linux.IORING_RECVSEND_POLL_FIRST != 0 && msgFlags&linux.MSG_DONTWAIT == 0
 
 	// Linux net/socket.c:__copy_msghdr clears msg_namelen when msg_name is
 	// NULL on single-shot recvmsg; multishot uses NameLen as the template
@@ -1715,22 +1732,23 @@ func issueIOUringRecvMsg(ic *iouring.IssueContext, req *iouring.Request) iouring
 	if ic.Task == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	file, s, err := resolveSocketFile(req)
-	if err != nil {
-		return iouring.Result{Err: err}
-	}
 	args, ok := req.Args().(*recvMsgArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	// Linux io_recvmsg tests IORING_RECVSEND_POLL_FIRST before
+	// sock_from_file.
+	if args.PollFirst && pollFirstDefers(req, &args.Polled, eventMaskRead) {
+		return iouring.Result{Err: linuxerr.ErrWouldBlock}
+	}
+	file, s, err := resolveSocketFile(req)
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
 	if args.ControlLen > 0 {
 		if err := checkTaskFDTable(ic, req); err != nil {
 			return iouring.Result{Err: err}
 		}
-	}
-	if args.PollFirst && !args.Polled {
-		args.Polled = true
-		return iouring.Result{Err: linuxerr.ErrWouldBlock}
 	}
 	uio, err := req.ActiveMM()
 	if err != nil {
