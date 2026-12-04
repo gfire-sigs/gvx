@@ -1220,18 +1220,23 @@ func (s *Sandbox) checkpointStreamRun(
 
 	paused = false
 	s.detachRPCMountsForStop()
-	s.checkpointStopped.Store(true)
 	s.mu.Lock()
 	s.userPaused = false
 	s.userPauseQuiesced = false
 	s.mu.Unlock()
-	k.SetSaveSuccess(false)
-	k.Kill(linux.WaitStatusExit(0))
+	if streamErr == nil {
+		s.checkpointStopped.Store(true)
+		k.SetSaveSuccess(false)
+		k.Kill(linux.WaitStatusExit(0))
+	} else {
+		k.SetSaveError(streamErr)
+		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+	}
 	if dog != nil {
 		dog.Start()
 	}
 	k.Unpause()
-	k.OnCheckpointAttempt(nil)
+	k.OnCheckpointAttempt(streamErr)
 	s.clearActiveKernel()
 	ckptLocked = false
 	s.ckptMu.Unlock()

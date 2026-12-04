@@ -263,7 +263,6 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 		}
 		w := stream.ChannelWriter(ctx, control.ChannelGeneric, req.Compress)
 		if err := writeCheckpointTar(w, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes); err != nil {
-			_ = w.Close()
 			return err
 		}
 		return w.Close()
