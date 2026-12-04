@@ -536,15 +536,17 @@ func registerBenchResources(task *kernel.Task, r *benchRing, f *benchFile, scrat
 	return nil
 }
 
-// fileSQE returns the SQE for block i of f.
-func fileSQE(write bool, f *benchFile, i int, res benchFileRes, issue benchIssue) rawIOUringSQE {
+// fileSQE returns the SQE of op seq. It uses block, buffer, and registered
+// buffer seq mod benchMaxQD, as BenchmarkSyscallFile4K does.
+func fileSQE(write bool, f *benchFile, seq int, res benchFileRes, issue benchIssue) rawIOUringSQE {
+	i := seq % benchMaxQD
 	sqe := rawIOUringSQE{
 		opcode:   linux.IORING_OP_READ,
 		fd:       f.fd,
 		off:      f.off(i),
 		addr:     uint64(f.buf(i)),
 		length:   benchIOSize,
-		userData: uint64(i),
+		userData: uint64(seq),
 	}
 	if write {
 		sqe.opcode = linux.IORING_OP_WRITE
@@ -567,10 +569,11 @@ func fileSQE(write bool, f *benchFile, i int, res benchFileRes, issue benchIssue
 }
 
 // runBatches calls step for batches of at most qd ops until b.N ops ran.
-func runBatches(b *testing.B, qd int, step func(n int) error) error {
+// first is the ordinal of the first op of the batch.
+func runBatches(b *testing.B, qd int, step func(first, n int) error) error {
 	for done := 0; done < b.N; {
 		n := min(qd, b.N-done)
-		if err := step(n); err != nil {
+		if err := step(done, n); err != nil {
 			return err
 		}
 		done += n
@@ -600,9 +603,9 @@ func BenchmarkIOUringNop(b *testing.B) {
 					}
 					defer r.close()
 					b.ResetTimer()
-					err = runBatches(b, batch, func(n int) error {
+					err = runBatches(b, batch, func(first, n int) error {
 						for i := range n {
-							r.push(rawIOUringSQE{opcode: linux.IORING_OP_NOP, userData: uint64(i)})
+							r.push(rawIOUringSQE{opcode: linux.IORING_OP_NOP, userData: uint64(first + i)})
 						}
 						if err := r.submitAndWait(uint32(n), uint32(n)); err != nil {
 							return err
@@ -668,9 +671,9 @@ func BenchmarkIOUringFile4K(b *testing.B) {
 					return err
 				}
 				b.ResetTimer()
-				err = runBatches(b, c.qd, func(n int) error {
+				err = runBatches(b, c.qd, func(first, n int) error {
 					for i := range n {
-						r.push(fileSQE(c.write, f, i, c.res, c.issue))
+						r.push(fileSQE(c.write, f, first+i, c.res, c.issue))
 					}
 					if err := r.submitAndWait(uint32(n), uint32(n)); err != nil {
 						return err
