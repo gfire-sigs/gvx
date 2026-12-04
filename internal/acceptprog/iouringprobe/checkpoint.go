@@ -862,6 +862,103 @@ func runCheckpointFIFOWorker() error {
 	return nil
 }
 
+// runCheckpointFIFOCreateWorker covers the checkpoint veto fix: an OPENAT with
+// O_WRONLY|O_CREAT|O_TRUNC blocks on an existing FIFO without a reader. The
+// open is not idempotent, so quiesce used to skip it and checkpoint failed
+// busy. It must now unwind with no side effect, survive checkpoint and restore
+// as a queued request, and complete exactly once with a descriptor for the
+// unchanged FIFO after the reader opens.
+func runCheckpointFIFOCreateWorker() error {
+	fifoPath := fmt.Sprintf("/tmp/iouring-ckpt-fifo-create-%d", os.Getpid())
+	_ = os.Remove(fifoPath)
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		return fmt.Errorf("mkfifo: %w", err)
+	}
+	defer os.Remove(fifoPath)
+
+	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	if err != nil {
+		return fmt.Errorf("open ring: %w", err)
+	}
+	defer r.Close()
+
+	fifoBytes := append([]byte(fifoPath), 0)
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpOpenat,
+		FD:       -100, // AT_FDCWD
+		Addr:     uint64(uintptr(unsafe.Pointer(&fifoBytes[0]))),
+		Len:      0o644,
+		OpFlags:  unix.O_WRONLY | unix.O_CREAT | unix.O_TRUNC,
+		UserData: 701,
+	})
+	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
+		return fmt.Errorf("submit fifo create open = (%d, %v)", n, errno)
+	}
+	// Let the OPENAT worker block on the FIFO before signaling readiness.
+	time.Sleep(40 * time.Millisecond)
+
+	fmt.Println("READY:fifo-create-worker")
+	if err := waitContinueLine(); err != nil {
+		return err
+	}
+
+	rfd, err := unix.Open(fifoPath, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open fifo O_RDONLY: %w", err)
+	}
+	defer unix.Close(rfd)
+
+	var got []ioUringCQE
+	deadline := time.Now().Add(10 * time.Second)
+	for len(got) == 0 {
+		head, tail := r.cqHead(), r.cqTail()
+		if head == tail {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timed out waiting for the FIFO create open CQE")
+			}
+			extTS := kernelTimespec{Sec: 0, Nsec: 50_000_000}
+			arg := ioUringGeteventsArg{Ts: uint64(uintptr(unsafe.Pointer(&extTS)))}
+			_, _ = r.enter(0, 1, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
+			continue
+		}
+		for head != tail {
+			got = append(got, r.readCQE(head))
+			head++
+			r.setCQHead(head)
+		}
+	}
+	c := got[0]
+	if len(got) != 1 || c.UserData != 701 || c.Res < 0 {
+		return fmt.Errorf("FIFO create open CQEs = %+v, want one CQE ud=701 res >= 0", got)
+	}
+	wfd := int(c.Res)
+	defer unix.Close(wfd)
+
+	var st unix.Stat_t
+	if err := unix.Lstat(fifoPath, &st); err != nil {
+		return fmt.Errorf("lstat fifo: %w", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFIFO {
+		return fmt.Errorf("fifo mode = %#o after the open, want S_IFIFO", st.Mode)
+	}
+	if _, err := unix.Write(wfd, []byte("OK")); err != nil {
+		return fmt.Errorf("write through CQE fd: %w", err)
+	}
+	buf := make([]byte, 4)
+	n, err := unix.Read(rfd, buf)
+	if err != nil || string(buf[:n]) != "OK" {
+		return fmt.Errorf("read fifo = (%q, %v), want \"OK\"", buf[:n], err)
+	}
+
+	// A duplicate completion would arrive in the same window.
+	time.Sleep(100 * time.Millisecond)
+	if head, tail := r.cqHead(), r.cqTail(); head != tail {
+		return fmt.Errorf("extra CQE after the FIFO create open: %+v", r.readCQE(head))
+	}
+	fmt.Println("VERIFIED:fifo-create-worker")
+	return nil
+}
+
 // runCheckpointTwoRings covers C-6 in real restore: two open rings survive
 // restore under MaxRings=1, new ring creation returns ENOMEM until both close,
 // and counters drop cleanly to 0 without underflow.
