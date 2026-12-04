@@ -245,16 +245,37 @@ func isAsyncMultishot(sqe *linux.IOUringSqe) bool {
 // file_operations::poll. A file implementation reports the same through
 // Epollable: FileDescriptionDefaultImpl returns false, like a NULL poll. The
 // file type does not decide it; /proc/[pid]/mountinfo is a regular file
-// with a poll operation (fs/proc_namespace.c:332).
+// with a poll operation (fs/proc_namespace.c:332). /dev/random is the one
+// exception that isRandomDevice covers.
 func FileCanPoll(ctx context.Context, file *vfs.FileDescription) bool {
-	return file != nil && file.Epollable()
+	return file != nil && (file.Epollable() || isRandomDevice(ctx, file))
+}
+
+// linuxRandomMinor is the minor number of /dev/random on MEM_MAJOR
+// (drivers/char/mem.c:705).
+const linuxRandomMinor = 8
+
+// isRandomDevice reports whether file is /dev/random. Linux random_fops
+// has a poll method (drivers/char/random.c:1566), and the mem driver gives
+// the file FMODE_NOWAIT (drivers/char/mem.c:705). /dev/urandom has
+// FMODE_NOWAIT but no poll method (random.c:1575-1584). The upstream memdev
+// files implement neither, so the engine keys these capabilities on the
+// device number.
+func isRandomDevice(ctx context.Context, file *vfs.FileDescription) bool {
+	st, err := file.Stat(ctx, vfs.StatOptions{
+		Mask: linux.STATX_TYPE,
+		Sync: linux.AT_STATX_DONT_SYNC,
+	})
+	return err == nil && st.Mode&linux.S_IFMT == linux.S_IFCHR &&
+		st.RdevMajor == linux.MEM_MAJOR && st.RdevMinor == linuxRandomMinor
 }
 
 // fileSupportsNowait mirrors the O_NONBLOCK and FMODE_NOWAIT test in Linux
 // v6.12 io_wq_submit_work (io_uring/io_uring.c:1827-1828). FMODE_NOWAIT
 // marks sockets (net/socket.c:476), pipe2 pipes (fs/pipe.c:991-992), eventfd
 // (fs/eventfd.c:419), timerfd (fs/timerfd.c:465), and signalfd
-// (fs/signalfd.c:287). A FIFO opened by path does not get it.
+// (fs/signalfd.c:287), and /dev/random (isRandomDevice). A FIFO opened by
+// path does not get it.
 //
 // The package boundary forbids importing timerfd and signalfd, so their
 // file descriptions match by methods that only they implement.
@@ -270,7 +291,7 @@ func fileSupportsNowait(ctx context.Context, file *vfs.FileDescription) bool {
 	case *eventfd.EventFileDescription, timerFile, signalFile:
 		return true
 	}
-	return false
+	return isRandomDevice(ctx, file)
 }
 
 // timerFile matches timerfd.TimerFileDescription.

@@ -140,6 +140,14 @@ func runPollFirstFileCases(task *kernel.Task, h *ioUringTaskHarness, dispatch st
 	if err != nil {
 		return err
 	}
+	random, err := mxOpen(task, "/dev/random", linux.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	urandom, err := mxOpen(task, "/dev/urandom", linux.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
 	fuse, err := mxOpen(task, "/dev/fuse", linux.O_RDWR, 0)
 	if err != nil {
 		return err
@@ -168,6 +176,11 @@ func runPollFirstFileCases(task *kernel.Task, h *ioUringTaskHarness, dispatch st
 		{name: "READ_MULTISHOT async on /proc/self/mountinfo", sqe: withAsync(liburingPrepReadMultishot(mountinfo, 0, 0, emptyGroup)), want: wantRes(-int32(linuxerr.ENOBUFS.Errno()))},
 		{name: "multishot RECV async on /proc/self/status", sqe: withAsync(multishotRecv(status)), want: ebadfd},
 		{name: "READ_MULTISHOT async on /proc/self/status", sqe: withAsync(liburingPrepReadMultishot(status, 0, 0, emptyGroup)), want: ebadfd},
+		// /dev/random polls and reports readable, so the request arms and
+		// issues at once. /dev/urandom cannot poll.
+		{name: "multishot RECV async on /dev/random", sqe: withAsync(multishotRecv(random)), want: enotsock},
+		{name: "multishot RECV async on /dev/urandom", sqe: withAsync(multishotRecv(urandom)), want: ebadfd},
+		{name: "READ_MULTISHOT async on /dev/urandom", sqe: withAsync(liburingPrepReadMultishot(urandom, 0, 0, emptyGroup)), want: ebadfd},
 		// An epoll file polls but has no FMODE_NOWAIT, so the request
 		// issues at once.
 		{name: "multishot RECV async on blocking epoll file", sqe: withAsync(multishotRecv(int32(epfd))), want: enotsock},
