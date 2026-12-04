@@ -38,6 +38,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
@@ -290,9 +291,24 @@ func ioUringEnterBounded(task *kernel.Task, ringFD int32, toSubmit, minComplete,
 	return rval, err
 }
 
-func bootIOUringTestTask(t *testing.T, name string) *ioUringTaskHarness {
+// ioUringBootOptions configures optional kernel state for
+// bootIOUringTestTask.
+type ioUringBootOptions struct {
+	// rootNetworkNamespace, when set, returns the root network namespace that
+	// Kernel.Init installs. The default kernel has no network stack.
+	rootNetworkNamespace func(userNS *auth.UserNamespace) *inet.Namespace
+}
+
+// ioUringBootOption sets one field of ioUringBootOptions.
+type ioUringBootOption func(*ioUringBootOptions)
+
+func bootIOUringTestTask(t *testing.T, name string, opts ...ioUringBootOption) *ioUringTaskHarness {
 	t.Helper()
 	ensureIOUringTestEnv()
+	var bootOpts ioUringBootOptions
+	for _, opt := range opts {
+		opt(&bootOpts)
+	}
 
 	memFD, err := memutil.CreateMemFD(name, 0)
 	if err != nil {
@@ -329,18 +345,23 @@ func bootIOUringTestTask(t *testing.T, name string) *ioUringTaskHarness {
 
 	userNS := auth.NewRootUserNamespace()
 	creds := auth.NewRootCredentials(userNS)
+	var rootNetNS *inet.Namespace
+	if bootOpts.rootNetworkNamespace != nil {
+		rootNetNS = bootOpts.rootNetworkNamespace(userNS)
+	}
 	if err := k.Init(kernel.InitKernelArgs{
-		FeatureSet:        cpuid.HostFeatureSet(),
-		Timekeeper:        tk,
-		RootUserNamespace: userNS,
-		ApplicationCores:  1,
-		Vdso:              vdso,
-		VdsoParams:        vdsoParams,
-		RootUTSNamespace:  kernel.NewUTSNamespace("host", "domain", userNS),
-		RootIPCNamespace:  kernel.NewIPCNamespace(userNS),
-		RootPIDNamespace:  kernel.NewRootPIDNamespace(userNS),
-		MaxFDLimit:        kernel.MaxFdLimit,
-		Cgroup2FSInit:     cgroup2fs.NewFilesystem,
+		FeatureSet:           cpuid.HostFeatureSet(),
+		Timekeeper:           tk,
+		RootUserNamespace:    userNS,
+		ApplicationCores:     1,
+		Vdso:                 vdso,
+		VdsoParams:           vdsoParams,
+		RootUTSNamespace:     kernel.NewUTSNamespace("host", "domain", userNS),
+		RootIPCNamespace:     kernel.NewIPCNamespace(userNS),
+		RootPIDNamespace:     kernel.NewRootPIDNamespace(userNS),
+		RootNetworkNamespace: rootNetNS,
+		MaxFDLimit:           kernel.MaxFdLimit,
+		Cgroup2FSInit:        cgroup2fs.NewFilesystem,
 	}); err != nil {
 		t.Fatalf("Kernel.Init: %v", err)
 	}
