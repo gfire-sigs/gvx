@@ -17,8 +17,9 @@ package pipe
 import "z.gfire.dev/gvx/pkg/waiter"
 
 // IsFIFOOpenWait reports whether w is the waitable that VFSPipe.Open blocks on
-// while a blocking FIFO open waits for its peer. That wait has no side effect:
-// an interrupted open drops its reader or writer count and returns EINTR.
+// while a blocking FIFO open waits for its peer. An interrupted open drops its
+// reader or writer count, releases its file description, and returns EINTR,
+// as for a signal on the task path.
 func IsFIFOOpenWait(w waiter.Waitable) bool {
 	switch w.(type) {
 	case *waitReaders, *waitWriters:

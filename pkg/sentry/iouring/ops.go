@@ -149,8 +149,8 @@ type OpDesc struct {
 	// QuiesceAbortableWait reports whether a wait of the running body on w
 	// may be soft-interrupted by checkpoint quiesce although the request is
 	// neither checkpoint-restartable nor tracked (Section 9.2). It returns
-	// true only for a wait that has no side effect and that a signal would
-	// also end with EINTR. A requeue is unsound because the body already
+	// true only for a wait that a signal would also end with EINTR, where an
+	// interruption has the effects of that signal on the task path. A requeue is unsound because the body already
 	// resolved its target, so quiesce completes the request with EINTR before
 	// the save. The worker context evaluates it in BlockOn on the body's own
 	// goroutine. Nil means no abortable wait.
