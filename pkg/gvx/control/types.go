@@ -724,6 +724,7 @@ type RPCFSNotifyEvent struct {
 // host OSes.
 const (
 	LinuxOExcl  uint32 = 0o200
+	LinuxOTrunc uint32 = 0o1000
 	LinuxSIFMT  uint32 = 0o170000
 	LinuxSIFDIR uint32 = 0o040000
 	LinuxSIFREG uint32 = 0o100000

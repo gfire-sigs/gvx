@@ -755,7 +755,14 @@ func handleTestRPCFS(root *os.Root, req control.RPCFSRequest) control.RPCFSRespo
 		}
 		resp.Data = buf[:n]
 	case "create":
-		f, err := root.OpenFile(rel, os.O_CREATE|os.O_RDWR, 0o644)
+		flags := os.O_CREATE | os.O_RDWR
+		if req.Flags&control.LinuxOExcl != 0 {
+			flags |= os.O_EXCL
+		}
+		if req.Flags&control.LinuxOTrunc != 0 {
+			flags |= os.O_TRUNC
+		}
+		f, err := root.OpenFile(rel, flags, 0o644)
 		if err != nil {
 			resp.Errno = control.HostErrorToLinuxErrno(err)
 			return resp

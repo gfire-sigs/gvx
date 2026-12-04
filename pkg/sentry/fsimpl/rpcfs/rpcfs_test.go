@@ -174,7 +174,8 @@ func (c *localRootClient) Create(ctx goContext.Context, rel string, mode, flags 
 	oflags := os.O_RDWR | os.O_CREATE
 	if flags&linux.O_EXCL != 0 {
 		oflags |= os.O_EXCL
-	} else {
+	}
+	if flags&linux.O_TRUNC != 0 {
 		oflags |= os.O_TRUNC
 	}
 	f, err := c.root.OpenFile(rel, oflags, os.FileMode(mode&0o777))

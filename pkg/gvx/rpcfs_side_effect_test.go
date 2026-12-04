@@ -140,3 +140,64 @@ func TestRPCFSCreateExclTruncNotSplitBySoftInterrupt(t *testing.T) {
 		t.Fatalf("host file = (%v, %v), want an empty file", st, err)
 	}
 }
+
+// TestRPCFSOpenCreateTruncSendsNoSecondTruncate verifies the rpcfs Create
+// contract: Create applies O_TRUNC in its own open, so OpenAt never truncates
+// again after its own Create. The peer here reports a nonempty file, as when a
+// host writer appends between the truncating open and the stat. Before the
+// fix, rpcfs decided by size alone, sent a second Truncate, and discarded that
+// host data.
+func TestRPCFSOpenCreateTruncSendsNoSecondTruncate(t *testing.T) {
+	hostDir := t.TempDir()
+	base, _, _, err := openLocalRPCFSClient(hostDir, false)
+	if err != nil {
+		t.Fatalf("openLocalRPCFSClient: %v", err)
+	}
+	const hostData = "host"
+	var truncCalls atomic.Int32
+	cli := &hookRPCFSClient{
+		Client: base,
+		onCreate: func(ctx context.Context, rel string, mode, flags uint32) (rpcfs.Entry, error) {
+			e, err := base.Create(ctx, rel, mode, flags)
+			if err != nil {
+				return e, err
+			}
+			// A host writer appends after the truncating open.
+			if err := os.WriteFile(filepath.Join(hostDir, "new.txt"), []byte(hostData), 0o644); err != nil {
+				return rpcfs.Entry{}, err
+			}
+			e.Size = int64(len(hostData))
+			return e, nil
+		},
+		onTruncate: func(ctx context.Context, rel string, size int64) error {
+			truncCalls.Add(1)
+			return base.Truncate(ctx, rel, size)
+		},
+	}
+	h := bootCkptIOUringKernel(t, "rpcfs-create-trunc-once")
+	mountHookRPCFS(t, h, hostDir, cli)
+
+	h.run(t, func(task *kernel.Task) error {
+		root := task.FSContext().RootDirectory()
+		defer root.DecRef(task)
+		fd, err := task.Kernel().VFS().OpenAt(task, task.Credentials(), &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("/rpc/new.txt"),
+		}, &vfs.OpenOptions{
+			Flags: linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC,
+			Mode:  0o644,
+		})
+		if err != nil {
+			return fmt.Errorf("OpenAt(O_CREAT|O_TRUNC) = %v, want success", err)
+		}
+		fd.DecRef(task)
+		return nil
+	})
+	if got := truncCalls.Load(); got != 0 {
+		t.Fatalf("peer Truncate calls = %d, want 0 (Create applies O_TRUNC)", got)
+	}
+	if b, err := os.ReadFile(filepath.Join(hostDir, "new.txt")); err != nil || string(b) != hostData {
+		t.Fatalf("host file = (%q, %v), want %q", b, err, hostData)
+	}
+}
