@@ -38,13 +38,16 @@ import (
 	"z.gfire.dev/gvx/pkg/usermem"
 )
 
-// vetoWaitRunningWorkers waits until k has want running io_uring workers.
-func vetoWaitRunningWorkers(t *testing.T, k *kernel.Kernel, want int) {
+// vetoWaitInterruptibleWorkers waits until k has want running io_uring
+// workers that checkpoint quiesce may soft-interrupt. An OPENAT on an existing
+// FIFO counts once it resolved the path and set existingFIFO, right before the
+// FIFO wait.
+func vetoWaitInterruptibleWorkers(t *testing.T, k *kernel.Kernel, want int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for iouring.SandboxStats(k).Workers != want {
+	for iouring.SandboxStats(k).InterruptibleWorkers != want {
 		if time.Now().After(deadline) {
-			t.Fatalf("running workers = %d, want %d", iouring.SandboxStats(k).Workers, want)
+			t.Fatalf("interruptible workers = %d, want %d", iouring.SandboxStats(k).InterruptibleWorkers, want)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -238,10 +241,9 @@ func testIOUringCheckpointFIFOCreateOpenEINTR(t *testing.T, rename bool) {
 		}
 		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, linux.O_WRONLY|linux.O_CREAT|linux.O_TRUNC)
 	})
-	vetoWaitRunningWorkers(t, h.k, 1)
-	// The worker resolves the tmpfs path in microseconds; let it reach the
-	// FIFO wait before the guest changes the name.
-	time.Sleep(50 * time.Millisecond)
+	// The worker resolved the FIFO before it becomes interruptible, so the
+	// guest may change the name from here on.
+	vetoWaitInterruptibleWorkers(t, h.k, 1)
 
 	if rename {
 		h.run(t, func(task *kernel.Task) error {

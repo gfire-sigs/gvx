@@ -300,3 +300,22 @@ func (wp *workerPool) runningCount() int {
 	wp.mu.Unlock()
 	return n
 }
+
+// interruptibleCount returns the number of running workers whose body
+// checkpoint quiesce may soft-interrupt now (Section 9.2).
+//
+// +checklocksexclude:wp.mu
+func (wp *workerPool) interruptibleCount() int {
+	if wp == nil {
+		return 0
+	}
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
+	n := 0
+	for req := range wp.runningReqs {
+		if req != nil && req.quiesceInterruptible() {
+			n++
+		}
+	}
+	return n
+}

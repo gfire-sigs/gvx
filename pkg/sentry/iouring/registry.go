@@ -1223,6 +1223,10 @@ type Stats struct {
 	Inflight    int
 	Workers     int
 	SQPollRings int
+	// InterruptibleWorkers counts running workers whose body checkpoint
+	// quiesce may soft-interrupt now. An OPENAT on an existing FIFO joins it
+	// after it resolves the path (Section 9.2.2).
+	InterruptibleWorkers int
 }
 
 // SandboxStats returns the current live io_uring counts for k.
@@ -1240,6 +1244,7 @@ func SandboxStats(k *kernel.Kernel) Stats {
 	reg.mu.Unlock()
 	if reg.workers != nil {
 		s.Workers = reg.workers.runningCount()
+		s.InterruptibleWorkers = reg.workers.interruptibleCount()
 	}
 	return s
 }
