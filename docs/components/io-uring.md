@@ -214,7 +214,7 @@ Opcode bodies that call `socket.Socket` methods or install descriptors through s
 | SQPOLL | One engine goroutine per SQPOLL ring | `Prep` and task-free `Issue`. | Ring creator's captured identity. |
 | Wake callback | `waiter.Queue.Notify`, timer, or futex goroutine | State transition and queue append only. | None. |
 
-`classify` selects the worker site for a `ClassWorker` opcode on an `S_IFREG`, `S_IFBLK`, or `S_IFDIR` file. Files on the memory-backed filesystems `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` complete inline instead. Pipes, sockets, character devices, `eventfd`, `timerfd`, `signalfd`, terminals, and `epoll` files use the pollable path: a non-blocking attempt, then readiness arming. `IOSQE_ASYNC` skips the inline attempt. A pollable request registers its readiness waiter and then makes one non-blocking attempt from task work, as Linux `io_wq_submit_work` does; it waits for readiness only when that attempt returns `ErrWouldBlock`. A worker-class request goes straight to a worker. Once armed, a pollable request keeps its `waiter.Entry` registered across task-work retries until finalization; before each retry `Issue`, the engine clears its woken flag, and on `ErrWouldBlock` republishes `Armed` and re-reads that flag without re-testing level `Readiness`. Pollable requests never move to the worker pool and therefore never pin worker slots.
+`classify` selects the worker site for a `ClassWorker` opcode on an `S_IFREG`, `S_IFBLK`, or `S_IFDIR` file. Files on the memory-backed filesystems `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` complete inline instead. Pipes, sockets, character devices, `eventfd`, `timerfd`, `signalfd`, terminals, and `epoll` files use the pollable path: a non-blocking attempt, then readiness arming. `IOSQE_ASYNC` skips the inline attempt. A pollable request registers its readiness waiter and then makes one non-blocking attempt from task work, as Linux `io_wq_submit_work` does; it waits for readiness only when that attempt returns `ErrWouldBlock`. A request with `IORING_RECVSEND_POLL_FIRST` or `IORING_ACCEPT_POLL_FIRST` keeps that flag under `IOSQE_ASYNC`: its first attempt proceeds only when the file is already ready, as Linux `io_arm_poll_handler` tests readiness after the `-EAGAIN` of the first issue. `RECV`, `RECVMSG`, and `ACCEPT` test `POLL_FIRST` before they resolve the socket, so a non-socket fails with `ENOTSOCK` only after it becomes ready. A worker-class request goes straight to a worker. Once armed, a pollable request keeps its `waiter.Entry` registered across task-work retries until finalization; before each retry `Issue`, the engine clears its woken flag, and on `ErrWouldBlock` republishes `Armed` and re-reads that flag without re-testing level `Readiness`. Pollable requests never move to the worker pool and therefore never pin worker slots.
 
 ### 3.3 Task Work Delivery Modes
 
@@ -881,6 +881,7 @@ Each cell opens a fresh instance of its kind, submits its SQE chain, and obeys t
 | Rule | Failure Condition |
 | :--- | :--- |
 | One terminal CQE per SQE | A missing, duplicated, or unexpected `user_data`. |
+| Correct setup | A setup step fails unexpectedly. Each batch clears the fixed-file slots, so no cell reads a file from an earlier batch. |
 | Linux-plausible result | A negative result outside the Linux errno range (above 133). |
 | No Sentry panic | Any panic in the engine, an opcode, or a filesystem. |
 | Bounded completion | A request that ignores `ASYNC_CANCEL` with `CANCEL_ANY` and `CANCEL_ALL` for 5 seconds. Requests that are still pending after the batch is idle (two empty 5 ms reaps with zero workers) are cancelled; `ECANCELED` is a valid result. |
@@ -889,13 +890,13 @@ The cells that complete with `ECANCELED` are the same in every mode: `FUTEX_WAIT
 
 #### Registry Guards
 
-The kind axis is derived from registries where possible. Three guards fail when a registry grows beyond the matrix.
+The kind axis is derived from registries where possible. The guards below fail when a registry grows beyond the matrix or a fixture drifts. Both filesystem guards read `vfs.FilesystemTypes`, which includes types registered without `AllowUserList`.
 
 | Guard | Location | Failure Condition |
 | :--- | :--- | :--- |
 | `TestIOUringOffTaskMatrixSocketGuard` | `iouring_offtask_kinds_xplat_test.go` | A protocol below 256, or its byte-swapped form, finds a socket implementation that the candidate protocols miss, or a family at or above `offTaskAFMax` succeeds. |
 | `TestIOUringOffTaskMatrixRegistries` | `iouring_offtask_kinds_xplat_test.go` | The filesystem types or devices of the matrix VFS differ from `offTaskMatrixFilesystems` or `offTaskMatrixDevices`. |
-| `TestOffTaskMatrixCoversKernelVFS` | `pkg/gvx/offtask_matrix_coverage_test.go` | `registerKernelVFS` registers a filesystem type or device that is absent from the copies of those lists. |
+| `TestOffTaskMatrixCoversKernelVFS` | `pkg/gvx/offtask_matrix_coverage_test.go` | `registerKernelVFS` registers a filesystem type or device that is absent from the copies of those lists, or a name in `kernelFilesystemAliases` resolves to a different implementation than its target. `TestOffTaskMatrixGapsDetectsUnlistedRegistration` proves that an unlisted dummy registration fails it. |
 | `TestOffTaskMatrixEROFSFixture` | `pkg/oci/offtask_fixture_test.go` | `testdata/offtask_slots.erofs.gz` differs from the output of `oci.CompileTarToEROFS`. |
 
 #### Exclusions
