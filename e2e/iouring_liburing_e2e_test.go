@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -93,6 +94,17 @@ var liburingLimitOverrides = map[string]map[string]gvx.IOUringLimits{
 	},
 }
 
+// liburingTimeoutOverrides replaces liburingTestTimeout for single tests of
+// one patched release. send-zerocopy-gvx-sub runs every remaining
+// test_inet_send case over IPv4 loopback; it takes about 31 seconds on an
+// idle darwin/arm64 host and exceeded 60 seconds once while other guest
+// builds ran.
+var liburingTimeoutOverrides = map[string]map[string]time.Duration{
+	"2.9": {
+		"send-zerocopy-gvx-sub": 180 * time.Second,
+	},
+}
+
 // liburingVersionPattern accepts a release selector only as one dotted
 // decimal tag component, before it reaches a cache path or the tarball URL.
 var liburingVersionPattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
@@ -130,6 +142,25 @@ type liburingProfile struct {
 	known     map[string]string
 	limits    map[string]gvx.IOUringLimits
 	tests     []string // Expected binaries of a patched release, sorted.
+	// mustPass names the tests that must exit 0: every patched test, every
+	// variant, every limit-override test, and every expected failure of the
+	// unpatched list that the patch set unmasks.
+	mustPass map[string]bool
+	// timeouts replaces liburingTestTimeout for single tests.
+	timeouts map[string]time.Duration
+}
+
+// timeout returns the per-test run timeout of name.
+func (p liburingProfile) timeout(name string) time.Duration {
+	if d, ok := p.timeouts[name]; ok {
+		return d
+	}
+	return liburingTestTimeout
+}
+
+// classify classifies one run of name against the profile expectations.
+func (p liburingProfile) classify(name string, exitCode int, timedOut bool, runErr error, stdout, stderr string, dur time.Duration) liburingTestResult {
+	return classifyLiburingResult(name, exitCode, timedOut, runErr, stdout, stderr, dur, p.known, p.mustPass)
 }
 
 // loadLiburingProfile reads the profile of version below root. A patch set
@@ -137,7 +168,7 @@ type liburingProfile struct {
 // test list that names every patched, variant, overridden, and expected-fail
 // test. Limit overrides require a patch set.
 func loadLiburingProfile(root, version string, overrides map[string]map[string]gvx.IOUringLimits) (liburingProfile, error) {
-	prof := liburingProfile{version: version, limits: overrides[version]}
+	prof := liburingProfile{version: version, limits: overrides[version], timeouts: liburingTimeoutOverrides[version]}
 	if !liburingVersionPattern.MatchString(version) {
 		return prof, fmt.Errorf("liburing release %q is not a dotted decimal version such as 2.9", version)
 	}
@@ -147,8 +178,8 @@ func loadLiburingProfile(root, version string, overrides map[string]map[string]g
 	}
 	prof.patches = patches
 	if len(patches) == 0 {
-		if len(prof.limits) > 0 {
-			return prof, fmt.Errorf("liburing %s has limit overrides but no patch set in %s", version, filepath.Join(root, liburingPatchesDir, version))
+		if len(prof.limits) > 0 || len(prof.timeouts) > 0 {
+			return prof, fmt.Errorf("liburing %s has limit or timeout overrides but no patch set in %s", version, filepath.Join(root, liburingPatchesDir, version))
 		}
 		prof.knownPath = filepath.Join(root, liburingKnownFailuresFile)
 	} else {
@@ -168,6 +199,30 @@ func loadLiburingProfile(root, version string, overrides map[string]map[string]g
 	}
 	if unlisted := missingLiburingTests(prof.tests, prof.namedTests()); len(unlisted) > 0 {
 		return prof, fmt.Errorf("%s lacks named tests %v", testsPath, unlisted)
+	}
+	unpatchedKnown, err := loadLiburingKnownFailures(filepath.Join(root, liburingKnownFailuresFile))
+	if err != nil {
+		return prof, fmt.Errorf("liburing unpatched expectations: %w", err)
+	}
+	prof.mustPass = make(map[string]bool)
+	for _, pa := range patches {
+		prof.mustPass[pa.test()] = true
+	}
+	for name := range prof.limits {
+		prof.mustPass[name] = true
+	}
+	for name := range unpatchedKnown {
+		if _, still := prof.known[name]; !still {
+			prof.mustPass[name] = true
+		}
+	}
+	for name := range prof.mustPass {
+		if _, isKnown := prof.known[name]; isKnown {
+			return prof, fmt.Errorf("liburing %s: must-pass test %s is an expected failure", version, name)
+		}
+		if !slices.Contains(prof.tests, name) {
+			return prof, fmt.Errorf("liburing %s: must-pass test %s is not in %s", version, name, testsPath)
+		}
 	}
 	return prof, nil
 }
@@ -201,6 +256,9 @@ func (p liburingProfile) namedTests() []string {
 		set[pa.test()] = true
 	}
 	for name := range p.limits {
+		set[name] = true
+	}
+	for name := range p.timeouts {
 		set[name] = true
 	}
 	if len(p.patches) > 0 {
@@ -306,10 +364,16 @@ func validateLiburingPatch(p liburingPatch, known map[string]string) []error {
 	}
 	declared := -1
 	for _, line := range strings.Split(header, "\n") {
-		if rest, ok := strings.CutPrefix(line, "Skip paths: "); ok {
-			if n, err := strconv.Atoi(strings.TrimSuffix(strings.Fields(rest)[0], ".")); err == nil && n > 0 {
-				declared = n
-			}
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "Skip paths:")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimSuffix(fields[0], ".")); err == nil && n > 0 {
+			declared = n
 		}
 	}
 	if declared < 0 {
@@ -464,7 +528,14 @@ func loadLiburingKnownFailures(path string) (map[string]string, error) {
 	return parseLiburingKnownFailures(f)
 }
 
-func classifyLiburingResult(name string, exitCode int, timedOut bool, runErr error, stdout, stderr string, dur time.Duration, known map[string]string) liburingTestResult {
+// liburingMustPassSkipReason marks a whole-program skip of a must-pass test.
+const liburingMustPassSkipReason = "must-pass test exited with T_EXIT_SKIP (77)"
+
+// classifyLiburingResult classifies one test run. known maps expected
+// failures to their reasons. A test in mustPass must exit 0: a
+// whole-program skip (exit 77) of such a test is an unexpected failure,
+// because the gate would otherwise report it as a harmless skip.
+func classifyLiburingResult(name string, exitCode int, timedOut bool, runErr error, stdout, stderr string, dur time.Duration, known map[string]string, mustPass map[string]bool) liburingTestResult {
 	res := liburingTestResult{
 		name:     name,
 		exitCode: exitCode,
@@ -492,6 +563,11 @@ func classifyLiburingResult(name string, exitCode int, timedOut bool, runErr err
 		if isKnown {
 			res.kind = liburingStaleExpectedFail
 			res.reason = reason
+			return res
+		}
+		if mustPass[name] {
+			res.kind = liburingUnexpectedFail
+			res.reason = liburingMustPassSkipReason
 			return res
 		}
 		res.kind = liburingSkip
@@ -587,6 +663,22 @@ func liburingPublishedBuild(dir, stamp string, prof liburingProfile) ([]string, 
 	return tests, true
 }
 
+// publishLiburingBuild publishes the complete build in staging to the absent
+// key directory buildDir with one rename. When another gate published a
+// matching build first, it returns that build. When buildDir holds a build
+// that does not match, it leaves buildDir alone and returns staging with
+// private set, so the caller runs from its own tree. It never moves or
+// removes buildDir.
+func publishLiburingBuild(staging, buildDir, stamp string, prof liburingProfile, tests []string) (dir string, built []string, private bool) {
+	if err := os.Rename(staging, buildDir); err == nil {
+		return buildDir, tests, false
+	}
+	if published, ok := liburingPublishedBuild(buildDir, stamp, prof); ok {
+		return buildDir, published, false
+	}
+	return staging, tests, true
+}
+
 // buildLiburingTests builds the upstream liburing library and test binaries
 // inside an alpine:3.20 guest and returns the published build directory
 // below base. It copies the base source of each variant patch, applies every
@@ -594,10 +686,12 @@ func liburingPublishedBuild(dir, stamp string, prof liburingProfile) ([]string, 
 // or the binaries differ from the release profile.
 //
 // The guest builds into a private staging directory. A complete build is
-// published with one rename into <base>/<key>, where key digests the
-// version and patch set, so a gate that shares the cache never sees a
-// partly replaced tree. The function removes only directories it created
-// below base.
+// published with one rename into an absent <base>/<key>, where key digests
+// the version and patch set, so a gate that shares the cache never sees a
+// partly replaced tree. The function never moves or removes a directory
+// that another process may use: when <base>/<key> holds a build that does
+// not match the profile, this run uses its own staging tree, removes it at
+// test cleanup, and leaves the key alone.
 func buildLiburingTests(t *testing.T, plat gvx.PlatformType, prof liburingProfile, base string) (buildDir string, built []string) {
 	t.Helper()
 	version, patches := prof.version, prof.patches
@@ -607,7 +701,7 @@ func buildLiburingTests(t *testing.T, plat gvx.PlatformType, prof liburingProfil
 		return buildDir, tests
 	}
 	if _, err := os.Stat(buildDir); err == nil {
-		t.Logf("published liburing %s build %s does not match its profile; rebuilding", version, buildDir)
+		t.Logf("published liburing %s build %s does not match its profile; building a private copy (remove the directory to republish)", version, buildDir)
 	}
 
 	if err := os.MkdirAll(base, 0o755); err != nil {
@@ -617,7 +711,12 @@ func buildLiburingTests(t *testing.T, plat gvx.PlatformType, prof liburingProfil
 	if err != nil {
 		t.Fatalf("create liburing staging dir: %v", err)
 	}
-	defer func() { _ = os.RemoveAll(staging) }()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.RemoveAll(staging)
+		}
+	}()
 	patchDir := filepath.Join(staging, "patches")
 	if err := os.MkdirAll(patchDir, 0o755); err != nil {
 		t.Fatalf("create liburing patch dir: %v", err)
@@ -708,21 +807,14 @@ fi
 	if err := os.WriteFile(filepath.Join(staging, ".built"), []byte(stamp), 0o644); err != nil {
 		t.Fatalf("write build stamp: %v", err)
 	}
-	if err := os.Rename(staging, buildDir); err != nil {
-		// A concurrent gate may have published the same build first.
-		if tests, ok := liburingPublishedBuild(buildDir, stamp, prof); ok {
-			return buildDir, tests
-		}
-		// Move the stale build aside, then publish this one.
-		stale := filepath.Join(base, fmt.Sprintf(".stale-%s-%d", filepath.Base(buildDir), time.Now().UnixNano()))
-		if err := os.Rename(buildDir, stale); err != nil {
-			t.Fatalf("move stale liburing build aside: %v", err)
-		}
-		defer func() { _ = os.RemoveAll(stale) }()
-		if err := os.Rename(staging, buildDir); err != nil {
-			t.Fatalf("publish liburing build: %v", err)
-		}
+	dir, tests, private := publishLiburingBuild(staging, buildDir, stamp, prof, tests)
+	if private {
+		keep = true
+		t.Cleanup(func() { _ = os.RemoveAll(staging) })
+		t.Logf("could not publish liburing %s build to %s; using private build %s", version, buildDir, staging)
+		return staging, tests
 	}
+	buildDir = dir
 	t.Logf("built liburing %s (%s): %d test binaries in %s (%s)", version, hostArch(), len(tests), buildDir, strings.TrimSpace(stdout))
 	return buildDir, tests
 }
@@ -743,9 +835,9 @@ func listLiburingBinaries(binDir string) ([]string, error) {
 	return names, nil
 }
 
-func runSingleLiburingTest(plat gvx.PlatformType, ociCache, workspaceDir, name string, limits gvx.IOUringLimits) (exitCode int, timedOut bool, stdout, stderr string, dur time.Duration, err error) {
+func runSingleLiburingTest(plat gvx.PlatformType, ociCache, workspaceDir, name string, limits gvx.IOUringLimits, timeout time.Duration) (exitCode int, timedOut bool, stdout, stderr string, dur time.Duration, err error) {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), liburingTestTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	var outBuf, errBuf bytes.Buffer
@@ -847,8 +939,8 @@ func TestE2ELiburingConformance(t *testing.T) {
 	ociCache := sharedCacheDir(t)
 	results := make([]liburingTestResult, 0, len(selected))
 	for _, name := range selected {
-		code, timedOut, stdout, stderr, dur, runErr := runSingleLiburingTest(plat, ociCache, cacheDir, name, prof.limits[name])
-		res := classifyLiburingResult(name, code, timedOut, runErr, stdout, stderr, dur, known)
+		code, timedOut, stdout, stderr, dur, runErr := runSingleLiburingTest(plat, ociCache, cacheDir, name, prof.limits[name], prof.timeout(name))
+		res := prof.classify(name, code, timedOut, runErr, stdout, stderr, dur)
 		results = append(results, res)
 
 		switch res.kind {
@@ -862,8 +954,8 @@ func TestE2ELiburingConformance(t *testing.T) {
 		case liburingExpectedFail:
 			t.Logf("XFAIL %s (exit %d, %s): %s", name, code, dur.Round(time.Millisecond), res.reason)
 		case liburingUnexpectedFail:
-			t.Logf("FAIL %s (exit %d, err=%v, %s)\n  stdout: %s\n  stderr: %s",
-				name, code, runErr, dur.Round(time.Millisecond), truncateOutput(stdout, 500), truncateOutput(stderr, 500))
+			t.Logf("FAIL %s (exit %d, err=%v, %s) %s\n  stdout: %s\n  stderr: %s",
+				name, code, runErr, dur.Round(time.Millisecond), res.reason, truncateOutput(stdout, 500), truncateOutput(stderr, 500))
 		case liburingTimeout:
 			t.Logf("TIMEOUT %s (%s, err=%v)\n  stdout: %s\n  stderr: %s",
 				name, dur.Round(time.Millisecond), runErr, truncateOutput(stdout, 500), truncateOutput(stderr, 500))
@@ -880,8 +972,8 @@ func TestE2ELiburingConformance(t *testing.T) {
 		version, len(results), len(sum.pass), len(sum.skip), len(sum.expectedFail), len(sum.unexpectedFail), len(sum.timeout), len(sum.stale), len(sum.missingKnown))
 
 	for _, r := range sum.unexpectedFail {
-		t.Errorf("UNEXPECTED FAIL %s (exit=%d err=%v): stdout=%q stderr=%q",
-			r.name, r.exitCode, r.err, truncateOutput(r.stdout, 300), truncateOutput(r.stderr, 300))
+		t.Errorf("UNEXPECTED FAIL %s (exit=%d err=%v) %s: stdout=%q stderr=%q",
+			r.name, r.exitCode, r.err, r.reason, truncateOutput(r.stdout, 300), truncateOutput(r.stderr, 300))
 	}
 	for _, r := range sum.timeout {
 		t.Errorf("TIMEOUT %s (%s err=%v): stdout=%q stderr=%q",
@@ -975,6 +1067,13 @@ func TestLiburingPatchesValidWithCRLF(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, liburingPatchSetTests), crlf(testsData), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	unpatchedData, err := os.ReadFile(filepath.Join(liburingTestdataDir, liburingKnownFailuresFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, liburingKnownFailuresFile), crlf(unpatchedData), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, p := range src.patches {
 		if err := os.WriteFile(filepath.Join(dir, p.name), crlf(p.data), 0o644); err != nil {
 			t.Fatal(err)
@@ -989,6 +1088,9 @@ func TestLiburingPatchesValidWithCRLF(t *testing.T) {
 	}
 	if !slices.Equal(got.tests, src.tests) {
 		t.Errorf("CRLF test list differs from the LF list")
+	}
+	if !maps.Equal(got.mustPass, src.mustPass) {
+		t.Errorf("CRLF must-pass set %v differs from the LF set %v", got.mustPass, src.mustPass)
 	}
 	if len(got.patches) != len(src.patches) || len(got.known) != len(src.known) {
 		t.Fatalf("CRLF profile has %d patches and %d entries, want %d and %d", len(got.patches), len(got.known), len(src.patches), len(src.known))
@@ -1022,6 +1124,17 @@ func TestLiburingProfileSelection(t *testing.T) {
 	}
 	if patched.knownPath == unpatched.knownPath {
 		t.Errorf("both releases use %s", patched.knownPath)
+	}
+	if got := patched.timeout("send-zerocopy-gvx-sub"); got != 180*time.Second {
+		t.Errorf("%s send-zerocopy-gvx-sub timeout = %v, want 180s", defaultLiburingVersion, got)
+	}
+	for _, c := range []struct {
+		prof liburingProfile
+		name string
+	}{{patched, "nop"}, {unpatched, "send-zerocopy"}, {unpatched, "nop"}} {
+		if got := c.prof.timeout(c.name); got != liburingTestTimeout {
+			t.Errorf("%s %s timeout = %v, want %v", c.prof.version, c.name, got, liburingTestTimeout)
+		}
 	}
 	// Every test that a patch unmasks stays an expected failure of an
 	// unpatched release.
@@ -1080,6 +1193,8 @@ func TestLiburingPatchValidationRejects(t *testing.T) {
 		{"no gvx-skip marker", "link.patch", refused + diff("link", false)},
 		{"fewer markers than skip paths", "defer.patch", strings.Replace(refused, "Skip paths: 1", "Skip paths: 2", 1) + diff("defer", true)},
 		{"no skip path count", "link.patch", "Refused feature: IORING_SETUP_IOPOLL, Section 11.7.\n\n" + diff("link", true)},
+		{"empty skip path count", "link.patch", "Refused feature: IORING_SETUP_IOPOLL, Section 11.7.\nSkip paths: \n\n" + diff("link", true)},
+		{"zero skip paths", "link.patch", "Refused feature: IORING_SETUP_IOPOLL, Section 11.7.\nSkip paths: 0.\n\n" + diff("link", false)},
 		{"patched test is an expected failure", "iopoll.patch", refused + diff("iopoll", true)},
 		{"variant base is not an expected failure", "link-gvx-sub.patch", variant + diff("link-gvx-sub", true)},
 		{"variant header lacks its cause", "poll-gvx-sub.patch", refused + diff("poll-gvx-sub", true)},
@@ -1097,6 +1212,123 @@ func TestLiburingPatchValidationRejects(t *testing.T) {
 		if errs := validateLiburingPatch(p, known); len(errs) > 0 {
 			t.Errorf("%s: valid patch rejected: %v", p.name, errs)
 		}
+	}
+}
+
+// TestLiburingMustPassSkipIsUnexpected classifies runs through the real
+// release profiles. A whole-program skip of a patched test, a variant, a
+// limit-override test, or an unmasked expected failure must fail the gate;
+// an ordinary upstream skip stays a skip.
+func TestLiburingMustPassSkipIsUnexpected(t *testing.T) {
+	prof, err := loadLiburingProfile(liburingTestdataDir, defaultLiburingVersion, liburingLimitOverrides)
+	if err != nil {
+		t.Fatalf("load %s: %v", defaultLiburingVersion, err)
+	}
+	unpatched, err := loadLiburingProfile(liburingTestdataDir, "2.5", liburingLimitOverrides)
+	if err != nil {
+		t.Fatalf("load 2.5: %v", err)
+	}
+	wantMustPass := []string{
+		"bind-listen", "connect-rep-gvx-sub", "cq-overflow", "defer", "link", "msg-ring",
+		"msg-ring-overflow", "poll-gvx-sub", "read-before-exit", "rsrc_tags",
+		"send-zerocopy-gvx-sub", "sq-poll-dup",
+	}
+	var got []string
+	for name := range prof.mustPass {
+		got = append(got, name)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, wantMustPass) {
+		t.Errorf("mustPass = %v, want %v", got, wantMustPass)
+	}
+	if len(unpatched.mustPass) != 0 {
+		t.Errorf("unpatched mustPass = %v, want none", unpatched.mustPass)
+	}
+
+	run := func(p liburingProfile, name string, exit int) liburingOutcomeKind {
+		return p.classify(name, exit, false, nil, "", "", time.Millisecond).kind
+	}
+	for _, name := range wantMustPass {
+		if kind := run(prof, name, liburingExitSkip); kind != liburingUnexpectedFail {
+			t.Errorf("%s exit 77: kind %d, want unexpected failure", name, kind)
+		}
+		if kind := run(prof, name, 0); kind != liburingPass {
+			t.Errorf("%s exit 0: kind %d, want pass", name, kind)
+		}
+	}
+	if r := prof.classify("connect-rep-gvx-sub", liburingExitSkip, false, nil, "", "", time.Millisecond); r.reason != liburingMustPassSkipReason {
+		t.Errorf("must-pass skip reason = %q", r.reason)
+	}
+	// Ordinary upstream skips and expected failures keep their outcome.
+	if kind := run(prof, "nop", liburingExitSkip); kind != liburingSkip {
+		t.Errorf("nop exit 77: kind %d, want skip", kind)
+	}
+	if kind := run(prof, "iopoll", 1); kind != liburingExpectedFail {
+		t.Errorf("iopoll exit 1: kind %d, want expected failure", kind)
+	}
+	if kind := run(unpatched, "nop", liburingExitSkip); kind != liburingSkip {
+		t.Errorf("2.5 nop exit 77: kind %d, want skip", kind)
+	}
+	if kind := run(unpatched, "link", 1); kind != liburingExpectedFail {
+		t.Errorf("2.5 link exit 1: kind %d, want expected failure", kind)
+	}
+}
+
+// TestLiburingPublishBuild checks that publication never replaces a build
+// another gate may use.
+func TestLiburingPublishBuild(t *testing.T) {
+	prof := liburingProfile{
+		patches: []liburingPatch{{name: "link.patch"}},
+		tests:   []string{"link", "nop"},
+	}
+	const stamp = "version=9.9 patches=x\n"
+	makeBuild := func(t *testing.T, dir, stamp string, names ...string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range names {
+			if err := os.WriteFile(filepath.Join(dir, "bin", n+".t"), []byte("x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".built"), []byte(stamp), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// An absent key is published by rename.
+	base := t.TempDir()
+	staging, key := filepath.Join(base, ".staging-a"), filepath.Join(base, "key")
+	makeBuild(t, staging, stamp, "link", "nop")
+	if dir, _, private := publishLiburingBuild(staging, key, stamp, prof, prof.tests); dir != key || private {
+		t.Fatalf("absent key: dir=%s private=%v, want %s published", dir, private, key)
+	}
+	if _, ok := liburingPublishedBuild(key, stamp, prof); !ok {
+		t.Fatalf("published build at %s does not validate", key)
+	}
+
+	// A matching build published first by another gate is reused.
+	staging = filepath.Join(base, ".staging-b")
+	makeBuild(t, staging, stamp, "link", "nop")
+	if dir, _, private := publishLiburingBuild(staging, key, stamp, prof, prof.tests); dir != key || private {
+		t.Errorf("matching key: dir=%s private=%v, want reuse of %s", dir, private, key)
+	}
+
+	// A stale build stays in place; this run uses its private tree.
+	base = t.TempDir()
+	staging, key = filepath.Join(base, ".staging-c"), filepath.Join(base, "key")
+	makeBuild(t, key, "version=9.9 patches=old\n", "link")
+	makeBuild(t, staging, stamp, "link", "nop")
+	dir, _, private := publishLiburingBuild(staging, key, stamp, prof, prof.tests)
+	if dir != staging || !private {
+		t.Errorf("stale key: dir=%s private=%v, want private %s", dir, private, staging)
+	}
+	if got, err := os.ReadFile(filepath.Join(key, ".built")); err != nil || string(got) != "version=9.9 patches=old\n" {
+		t.Errorf("stale key changed: %q %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(staging, "bin", "nop.t")); err != nil {
+		t.Errorf("private build missing: %v", err)
 	}
 }
 
@@ -1223,12 +1455,12 @@ napi       Section 11.7 refused feature: IORING_REGISTER_NAPI
 	}
 
 	results := []liburingTestResult{
-		classifyLiburingResult("nop", 0, false, nil, "", "", time.Millisecond, known),
-		classifyLiburingResult("skip-case", liburingExitSkip, false, nil, "", "", time.Millisecond, known),
-		classifyLiburingResult("iopoll", 1, false, nil, "", "", time.Millisecond, known),
-		classifyLiburingResult("napi", 0, false, nil, "", "", time.Millisecond, known),
-		classifyLiburingResult("broken", 1, false, nil, "", "", time.Millisecond, known),
-		classifyLiburingResult("hung", 0, true, context.DeadlineExceeded, "", "", liburingTestTimeout, known),
+		classifyLiburingResult("nop", 0, false, nil, "", "", time.Millisecond, known, nil),
+		classifyLiburingResult("skip-case", liburingExitSkip, false, nil, "", "", time.Millisecond, known, nil),
+		classifyLiburingResult("iopoll", 1, false, nil, "", "", time.Millisecond, known, nil),
+		classifyLiburingResult("napi", 0, false, nil, "", "", time.Millisecond, known, nil),
+		classifyLiburingResult("broken", 1, false, nil, "", "", time.Millisecond, known, nil),
+		classifyLiburingResult("hung", 0, true, context.DeadlineExceeded, "", "", liburingTestTimeout, known, nil),
 	}
 	sum := summarizeLiburingResults(results, known, true)
 	if len(sum.pass) != 1 || sum.pass[0].name != "nop" {
@@ -1255,10 +1487,10 @@ napi       Section 11.7 refused feature: IORING_REGISTER_NAPI
 
 	// Matching expected failures and skips without unexpected failures or stale entries pass.
 	passingResults := []liburingTestResult{
-		classifyLiburingResult("nop", 0, false, nil, "", "", time.Millisecond, known),
-		classifyLiburingResult("skip-case", liburingExitSkip, false, nil, "", "", time.Millisecond, known),
-		classifyLiburingResult("iopoll", 1, false, nil, "", "", time.Millisecond, known),
-		classifyLiburingResult("napi", 1, false, nil, "", "", time.Millisecond, known),
+		classifyLiburingResult("nop", 0, false, nil, "", "", time.Millisecond, known, nil),
+		classifyLiburingResult("skip-case", liburingExitSkip, false, nil, "", "", time.Millisecond, known, nil),
+		classifyLiburingResult("iopoll", 1, false, nil, "", "", time.Millisecond, known, nil),
+		classifyLiburingResult("napi", 1, false, nil, "", "", time.Millisecond, known, nil),
 	}
 	passSum := summarizeLiburingResults(passingResults, known, true)
 	if passSum.failed() {
