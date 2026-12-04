@@ -1,0 +1,53 @@
+gvx skip patch for liburing 2.9 test/defer.c.
+
+Refused feature: IORING_SETUP_IOPOLL, docs/components/io-uring.md
+Section 11.7 row "IOPOLL, HYBRID_IOPOLL".
+
+When io_uring_queue_init with IORING_SETUP_IOPOLL returns -EINVAL, the
+patched test prints a "gvx-skip:" line, skips test_canceled_userdata, and
+runs the remaining subcases. It skips test_thread_link_cancel only when the
+standalone IOPOLL ring was refused and the SQPOLL|IOPOLL ring also returns
+-EINVAL. Every assertion of a supported subcase stays unchanged.
+Skip paths: 2. Each path prints one "gvx-skip:" line.
+
+--- a/test/defer.c
++++ b/test/defer.c
+@@ -257,6 +257,7 @@
+ {
+ 	struct io_uring ring, poll_ring, sqthread_ring;
+ 	struct io_uring_params p;
++	int no_poll_ring = 0;
+ 	int ret;
+ 
+ 	if (argc > 1)
+@@ -270,13 +271,16 @@
+ 	}
+ 
+ 	ret = io_uring_queue_init(RING_SIZE, &poll_ring, IORING_SETUP_IOPOLL);
+-	if (ret) {
++	if (ret == -EINVAL) {
++		printf("gvx-skip: IORING_SETUP_IOPOLL refused (Section 11.7): test_canceled_userdata\n");
++		no_poll_ring = 1;
++	} else if (ret) {
+ 		printf("poll_ring setup failed\n");
+ 		return T_EXIT_FAIL;
+ 	}
+ 
+ 
+-	ret = test_canceled_userdata(&poll_ring);
++	ret = no_poll_ring ? 0 : test_canceled_userdata(&poll_ring);
+ 	if (ret) {
+ 		printf("test_canceled_userdata failed\n");
+ 		return ret;
+@@ -306,7 +310,10 @@
+ 				IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL);
+ 	if (ret == T_SETUP_SKIP)
+ 		return T_EXIT_SKIP;
+-	else if (ret < 0)
++	else if (ret == -EINVAL && no_poll_ring) {
++		printf("gvx-skip: IORING_SETUP_IOPOLL refused (Section 11.7): test_thread_link_cancel\n");
++		return T_EXIT_PASS;
++	} else if (ret < 0)
+ 		return T_EXIT_FAIL;
+ 
+ 	ret = test_thread_link_cancel(&sqthread_ring);
