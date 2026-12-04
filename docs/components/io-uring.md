@@ -869,7 +869,7 @@ An `io_uring` request saves guest traps: one `io_uring_enter` call submits and r
 
 | Metric | Harness | Meaning in `gvx` |
 | :--- | :--- | :--- |
-| `ns/op` | Engine | Host CPU time of the Sentry for one SQE or one system call. No guest trap is included. |
+| `ns/op` | Engine | Wall time for one SQE or one system call, measured by the Go benchmark loop. No guest trap is included. |
 | `B/op`, `allocs/op` | Engine | Go heap allocations for each op, from all goroutines (worker and SQPOLL goroutines included). |
 | `ns_per_op` (`guest_ns/op`) | Guest | Guest wall time for one op, with traps included. For a batch case, one op is one SQE. |
 | `host_user_ms`, `host_sys_ms` | Guest | Host CPU time of the whole test process during the measured guest pass. |
@@ -880,7 +880,7 @@ Each guest case first calibrates its operation count. It then prints `MICROBENCH
 
 Host CPU history recorded before the measured-pass change covered the sandbox from guest start, including calibration. Do not compare `cpu_pct` or `host_*_ms` across that change. `ns_per_op` keeps its meaning: one pass of about the case duration after warm-up.
 
-SQPOLL emulation polls `sq.tail` every 1 ms after a 50 µs active phase (Section 7). A submitter that returns more than 50 µs after its last batch waits up to 1 ms for the next pickup. Read SQPOLL results with this interval in mind.
+The SQPOLL poller has three phases (Section 7). After its last SQE, it yields with `runtime.Gosched` until 50 µs pass or 64 yields end (`sqPollActiveSpinMax`, `sqPollActiveMaxYields`). It then rechecks `sq.tail` on a Go timer with a nominal 1 ms interval (`sqPollInterval`) until `sq_thread_idle` elapses. A batch that arrives in the timer phase waits for the next tick. That wait is up to 1 ms plus host scheduling delay, which grows on a loaded host. `IORING_ENTER_SQ_WAKEUP` wakes the poller at once, but liburing and these benchmarks pass it only while `IORING_SQ_NEED_WAKEUP` is set.
 
 #### Engine Benchmarks
 
@@ -892,13 +892,13 @@ SQPOLL emulation polls `sq.tail` every 1 ms after a 50 µs active phase (Section
 | `BenchmarkIOUringFile4K` | `op={read,write}`, `qd={1,32}`, `issue={inline,async,sqpoll}`, `res={fd,regfile,fixedbuf}`; SQPOLL for reads only. | `BenchmarkSyscallFile4K` (`op={pread,pwrite}`). |
 | `BenchmarkIOUringRoundTrip` | `file={pipe,eventfd}`, `order={read_first,write_first}`; one op is one write and one read. | `BenchmarkSyscallRoundTrip` (`write` and `read`). |
 
-Op `i` of every file case uses block, buffer, and fixed buffer `i mod 32` of a 128 KiB file at every queue depth, as the baselines do. With `order=read_first`, the READ finds no data and arms a readiness wait. The WRITE then wakes it, and task work completes it. With `order=write_first`, both complete inline.
+Op `i` of every file case uses block, buffer, and fixed buffer `i mod 32` of a 128 KiB file. This holds at every queue depth and matches the baselines. With `order=read_first`, the READ finds no data and arms a readiness wait. The WRITE then wakes it, and task work completes it. With `order=write_first`, both complete inline.
 
 #### Guest Benchmarks
 
 `internal/acceptprog/microbench` drives the ring with raw system calls and its own uapi transcription. `TestE2EMicroBench` runs every backend twice: `iouring=off` (backend `hvf`) and `iouring=on` (backend `hvf+uring`). A `uring_` case prints `MICROBENCH_SKIP` when `io_uring_setup` returns `ENOSYS`; the harness records `MBSKIP` with `iouring=off` and fails with `iouring=on`.
 
-`io_uring_enter` can return before a batch completes: a short submission returns at once, and an interrupted wait returns the submitted count, as on Linux. The guest then reads the SQ head and CQ tail, submits the pending SQEs, and waits again. It prints the counts of such early returns as `MICROBENCH_DIAG`, which the harness logs as `MBDIAG`. A nonzero `empty_success` count marks an engine defect: a return of 0 with no SQE passed and no CQE visible, where Linux returns `EINTR` or restarts.
+`io_uring_enter` can return before a batch completes: a short submission returns at once, and an interrupted wait returns the submitted count, as on Linux. The guest then reads the SQ head and CQ tail, submits the pending SQEs, and waits again. It prints the counts of such early returns as `MICROBENCH_DIAG`, which the harness logs as `MBDIAG`. A nonzero `empty_success` count marks an engine defect. It counts returns of 0 with no SQE passed and no CQE visible; Linux returns `EINTR` or restarts there.
 
 | Case | Work for each op | Baseline |
 | :--- | :--- | :--- |
