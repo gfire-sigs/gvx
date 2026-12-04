@@ -98,6 +98,10 @@ type Client interface {
 	Readdir(ctx goContext.Context, relPath string) ([]Entry, error)
 	Read(ctx goContext.Context, relPath string, offset, length int64) ([]byte, error)
 	Write(ctx goContext.Context, relPath string, offset int64, data []byte) (int64, error)
+	// Create opens relPath with O_CREAT. It adds O_EXCL when flags has
+	// O_EXCL, and it truncates an existing file in the same open when flags
+	// has O_TRUNC. The Entry describes the file after that open. OpenAt
+	// therefore never sends Truncate after its own Create.
 	Create(ctx goContext.Context, relPath string, mode, flags uint32) (Entry, error)
 	Mkdir(ctx goContext.Context, relPath string, mode uint32) error
 	Unlink(ctx goContext.Context, relPath string) error
@@ -1352,7 +1356,10 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 			return nil, err
 		}
 	}
-	if opts.Flags&linux.O_TRUNC != 0 && writable {
+	// Create applied O_TRUNC in its own open (see Client.Create). A second
+	// Truncate would repeat the mutation, split the operation, and could
+	// discard data that a host writer added after that open.
+	if opts.Flags&linux.O_TRUNC != 0 && writable && !createdHere {
 		rel := d.path()
 		if err := doRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 			return cli.Truncate(c, rel, 0)

@@ -981,6 +981,11 @@ func serveRPCFSRequestWithConfig(cfg rpcfsServeConfig, req control.RPCFSRequest)
 		if req.Flags&control.LinuxOExcl != 0 {
 			flags |= os.O_EXCL
 		}
+		// The rpcfs Create contract: an existing file is truncated in the
+		// same open, so the client never sends a second Truncate.
+		if req.Flags&control.LinuxOTrunc != 0 {
+			flags |= os.O_TRUNC
+		}
 		f, err := root.OpenFile(rel, flags, perm)
 		if err != nil {
 			resp.Errno = control.HostErrorToLinuxErrno(err)
