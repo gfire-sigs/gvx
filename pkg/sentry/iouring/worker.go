@@ -164,18 +164,22 @@ func (wp *workerPool) interruptForQuiesce() {
 	if wp == nil {
 		return
 	}
+	// Read only the eligibility that each attempt published on its worker
+	// context. A completing request clears its file and arguments without
+	// wp.mu, so the pool never evaluates opcode predicates.
 	wp.mu.Lock()
-	var targets []*Request
+	var targets []*workerContext
 	for req := range wp.runningReqs {
-		if req != nil && req.quiesceInterruptible() {
-			targets = append(targets, req)
+		if req == nil {
+			continue
+		}
+		if wctx := req.workerCtx.Load(); wctx != nil && wctx.quiesceInterruptible() {
+			targets = append(targets, wctx)
 		}
 	}
 	wp.mu.Unlock()
-	for _, req := range targets {
-		if wctx := req.workerCtx.Load(); wctx != nil {
-			wctx.interruptForQuiesce()
-		}
+	for _, wctx := range targets {
+		wctx.interruptForQuiesce()
 	}
 }
 
@@ -313,7 +317,10 @@ func (wp *workerPool) interruptibleCount() int {
 	defer wp.mu.Unlock()
 	n := 0
 	for req := range wp.runningReqs {
-		if req != nil && req.quiesceInterruptible() {
+		if req == nil {
+			continue
+		}
+		if wctx := req.workerCtx.Load(); wctx != nil && wctx.quiesceInterruptible() {
 			n++
 		}
 	}

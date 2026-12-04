@@ -498,9 +498,11 @@ Performance notes: `Registry.cbState` is a single registry-wide atomic word shar
 
 One guest request must not block checkpoint when an interruption can neither lose nor duplicate its effect. Quiesce therefore interrupts a running worker body only when an allowlist proves that an interruption error means zero side effects. Every other running body runs to completion, or it holds checkpoint until the deadline.
 
-`waitWorkersQuiesced` calls `workerPool.interruptForQuiesce` on every pass and at least every `quiesceRepollInterval` (10 ms), because a body can become interruptible after it starts. It sets `workerContext.quiesceRequeue` and soft-interrupts each running request for which `Request.quiesceInterruptible` is true. After a soft interruption, `Block`, `BlockOn`, `BlockWithTimeout`, `Done`, and `Interrupted` report an interruption. The `Abandoned` channel stays open: only request cancellation (`ASYNC_CANCEL`, `LINK_TIMEOUT`, owner exit, ring close, and `Shutdown`) closes it through `workerContext.Interrupt`.
+`waitWorkersQuiesced` calls `workerPool.interruptForQuiesce` on every pass and at least every `quiesceRepollInterval` (10 ms), because a body can become interruptible after it starts. It sets `workerContext.quiesceRequeue` and soft-interrupts each running attempt for which `workerContext.quiesceInterruptible` is true. After a soft interruption, `Block`, `BlockOn`, `BlockWithTimeout`, `Done`, and `Interrupted` report an interruption. The `Abandoned` channel stays open: only request cancellation (`ASYNC_CANCEL`, `LINK_TIMEOUT`, owner exit, ring close, and `Shutdown`) closes it through `workerContext.Interrupt`.
 
-`Request.quiesceInterruptible` is true in three cases:
+The pool reads only atomic fields of the worker context, never the request. A completing request clears its file and arguments without `wp.mu`. The worker goroutine therefore stores `quiesceClass` (restartable, tracked) before `Issue` and before its gate check. `BlockOn` sets `inAbortableWait` on the same goroutine.
+
+`workerContext.quiesceInterruptible` is true in three cases:
 
 - **Idempotent request.** The opcode has `OpCapCheckpointRestartable`, and its `OpDesc.CheckpointRestartable` predicate accepts the request (Q-2). A repeated attempt has the same effect as one attempt, so a requeue is safe after any interruption.
 - **Tracked request.** `OpDesc.QuiesceTracked` returns true. The read and write opcodes declare it, and it is true only when the file is on a filesystem that implements `iouring.SideEffectReporter`. Only `rpcfs` implements it.

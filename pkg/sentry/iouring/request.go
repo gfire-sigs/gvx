@@ -395,26 +395,18 @@ func (req *Request) IsRegular() bool {
 	return req != nil && req.isRegular
 }
 
-// quiesceInterruptible reports whether checkpoint quiesce may soft-interrupt
-// the running body of req (Section 9.2). It allows only an idempotent request
-// (isCheckpointRestartable), a request whose body reports every change
-// (isQuiesceTracked), or a request whose interruption completes it with EINTR
-// and no side effect (isQuiesceAbortable). Every other running body, for
-// example a fuse or tmpfs mutation, runs to completion: its interruption error
-// does not prove zero side effects.
-func (req *Request) quiesceInterruptible() bool {
-	return req.isCheckpointRestartable() || req.isQuiesceTracked() || req.isQuiesceAbortable()
-}
-
-// isQuiesceAbortable reports whether the running body of req blocks in a wait
-// that OpDesc.QuiesceAbortableWait accepts, so it may be interrupted with no
-// side effect but must not run again.
-func (req *Request) isQuiesceAbortable() bool {
-	if req == nil {
-		return false
+// quiesceClassOf evaluates the quiesce eligibility of req (Section 9.2). Call
+// it only on the worker goroutine before Issue, while req owns its file and
+// arguments.
+func (req *Request) quiesceClassOf() uint32 {
+	var class uint32
+	if req.isCheckpointRestartable() {
+		class |= quiesceClassRestartable
 	}
-	wctx := req.workerCtx.Load()
-	return wctx != nil && wctx.inAbortableWait.Load() != 0
+	if req.isQuiesceTracked() {
+		class |= quiesceClassTracked
+	}
+	return class
 }
 
 // newRequestWorkerContext returns a worker context for one attempt of req.
@@ -1168,6 +1160,10 @@ func (req *Request) runOnWorker() {
 		wctx = newRequestWorkerContext(req)
 		req.workerCtx.Store(wctx)
 	}
+	// Publish the quiesce eligibility before the gate check below, so either
+	// interruptForQuiesce sees it or this goroutine sees the closed gate.
+	class := req.quiesceClassOf()
+	wctx.quiesceClass.Store(class)
 	// Non-blocking ClassInline opcodes dispatched with IOSQE_ASYNC (such as
 	// ASYNC_CANCEL, POLL_REMOVE, TIMEOUT_REMOVE, CLOSE, EPOLL_CTL) hold a
 	// Ring file reference across Issue and finishFromRunning so no nested
@@ -1251,7 +1247,7 @@ func (req *Request) runOnWorker() {
 		linuxerr.Equals(linuxerr.ERESTARTNOINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTNOHAND, res.Err)
 	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
-		if req.isCheckpointRestartable() || (req.isQuiesceTracked() && !wctx.HasSideEffect()) {
+		if class&quiesceClassRestartable != 0 || (class&quiesceClassTracked != 0 && !wctx.HasSideEffect()) {
 			if tryRequeue() {
 				return
 			}

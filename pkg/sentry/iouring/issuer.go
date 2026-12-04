@@ -298,6 +298,29 @@ type workerContext struct {
 	// abortableWait accepts. The body's goroutine sets it in BlockOn, and
 	// checkpoint quiesce reads it.
 	inAbortableWait atomicbitops.Uint32
+	// quiesceClass holds the quiesceClass* bits of this attempt. The worker
+	// goroutine stores it before Issue starts, while the request still owns
+	// its file and arguments. Checkpoint quiesce reads only this word and
+	// inAbortableWait, never the request.
+	quiesceClass atomicbitops.Uint32
+}
+
+// quiesceClass bits record which proof lets quiesce soft-interrupt the body
+// of one worker attempt (Section 9.2).
+const (
+	// quiesceClassRestartable marks an idempotent request (Q-2).
+	quiesceClassRestartable = 1 << iota
+	// quiesceClassTracked marks a request whose body reports every change
+	// with MarkSideEffect.
+	quiesceClassTracked
+)
+
+// quiesceInterruptible reports whether checkpoint quiesce may soft-interrupt
+// the body of this attempt now: an idempotent or tracked request, or a body
+// that blocks in an abortable wait. Every other body, for example a fuse or
+// tmpfs mutation, runs to completion.
+func (w *workerContext) quiesceInterruptible() bool {
+	return w.quiesceClass.Load() != 0 || w.inAbortableWait.Load() != 0
 }
 
 func newWorkerContext(id *capturedIdentity) *workerContext {
