@@ -39,9 +39,16 @@ if [ -z "$input" ]; then
 		log=$(mktemp "${TMPDIR:-/tmp}/iouring-bench.XXXXXX")
 	fi
 	echo "Running TestE2EMicroBench; the log goes to $log" >&2
+	# Only macOS needs the signing wrapper. Go on Windows starts the -exec
+	# program with CreateProcess, which cannot run a shell script.
+	if [ "$(uname -s)" = "Darwin" ]; then
+		set -- -exec "$root/scripts/codesign-exec.sh"
+	else
+		set --
+	fi
 	set +e
 	(cd "$root" && GVX_E2E_BENCH=1 go test -count=1 -v -timeout 60m \
-		-run TestE2EMicroBench -exec "$root/scripts/codesign-exec.sh" ./e2e/) >"$log" 2>&1
+		-run TestE2EMicroBench "$@" ./e2e/) >"$log" 2>&1
 	status=$?
 	set -e
 	if [ "$status" -ne 0 ]; then
