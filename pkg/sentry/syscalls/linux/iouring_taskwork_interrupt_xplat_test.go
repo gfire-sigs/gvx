@@ -24,6 +24,8 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
@@ -68,11 +70,25 @@ func TestIOUringSQPollTaskWorkIgnoresSyntheticInterrupt(t *testing.T) {
 		if err := sqPollPushTail(task, ringsAddr, params, 1); err != nil {
 			return err
 		}
-		// Wait in the Sentry, outside io_uring_enter, until the SQPOLL
-		// goroutine queues the task work and interrupts this task.
+		// Wait in the Sentry until the SQPOLL goroutine queues the task
+		// work and interrupts this task. The poller can sleep with
+		// IORING_SQ_NEED_WAKEUP before it reads the new tail, so wake it
+		// then. Do not wait for CQEs before the interrupt arrives, because
+		// GETEVENTS would run the task work first.
 		for deadline := time.Now().Add(taskWorkInterruptBound); !task.Interrupted(); {
 			if time.Now().After(deadline) {
 				return fmt.Errorf("SQPOLL did not queue task work within %v", taskWorkInterruptBound)
+			}
+			flags, err := getUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Flags))
+			if err != nil {
+				return err
+			}
+			if flags&linux.IORING_SQ_NEED_WAKEUP != 0 {
+				if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+					{Value: uintptr(ringFD)}, {Value: 0}, {Value: 0}, {Value: linux.IORING_ENTER_SQ_WAKEUP},
+				}); err != nil {
+					return fmt.Errorf("io_uring_enter(SQ_WAKEUP): %w", err)
+				}
 			}
 			time.Sleep(time.Millisecond)
 		}
