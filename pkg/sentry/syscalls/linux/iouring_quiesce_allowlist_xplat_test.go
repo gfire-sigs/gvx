@@ -75,6 +75,56 @@ func TestIOUringQuiesceAllowlistAudit(t *testing.T) {
 	}
 }
 
+// ioUringPathRequeueOps lists the path-based opcodes that checkpoint quiesce
+// may requeue after the body resolved its path (Section 9.2.1). A requeue
+// resolves the path again, so it is sound only for a body that changes no
+// inode state on any inode that the path may name: STATX and GETXATTR read,
+// and OPENAT and OPENAT2 qualify only without O_CREAT, O_TRUNC, and O_TMPFILE
+// (openatCheckpointRestartable).
+var ioUringPathRequeueOps = map[uint8]bool{
+	linux.IORING_OP_OPENAT:   true,
+	linux.IORING_OP_OPENAT2:  true,
+	linux.IORING_OP_STATX:    true,
+	linux.IORING_OP_GETXATTR: true,
+}
+
+// ioUringQuiesceAbortableOps lists the opcodes allowed to declare
+// OpDesc.QuiesceAbortable: OPENAT and OPENAT2 complete with EINTR while they
+// wait in the open of an existing FIFO (Section 9.2.2).
+var ioUringQuiesceAbortableOps = map[uint8]bool{
+	linux.IORING_OP_OPENAT:  true,
+	linux.IORING_OP_OPENAT2: true,
+}
+
+// TestIOUringQuiescePathRequeueAudit audits every path-based opcode against
+// the Section 9.2.1 table. A path-based opcode outside ioUringPathRequeueOps
+// must be neither restartable nor tracked, so quiesce never requeues it after
+// path resolution; it is requeued only before its body starts.
+func TestIOUringQuiescePathRequeueAudit(t *testing.T) {
+	for op := 0; op < linux.IORING_OP_LAST; op++ {
+		desc, ok := iouring.LookupOp(uint8(op))
+		if !ok {
+			continue
+		}
+		if got, want := desc.QuiesceAbortable != nil, ioUringQuiesceAbortableOps[uint8(op)]; got != want {
+			t.Errorf("opcode %d (%s): QuiesceAbortable set = %v, want %v", op, desc.Name, got, want)
+		}
+		if desc.Caps&iouring.OpCapNeedPath == 0 {
+			continue
+		}
+		requeues := desc.Caps&iouring.OpCapCheckpointRestartable != 0 || desc.QuiesceTracked != nil
+		if want := ioUringPathRequeueOps[uint8(op)]; requeues != want {
+			t.Errorf("path opcode %d (%s): requeue after resolution = %v, want %v", op, desc.Name, requeues, want)
+		}
+	}
+	for _, op := range []uint8{linux.IORING_OP_OPENAT, linux.IORING_OP_OPENAT2} {
+		desc, _ := iouring.LookupOp(op)
+		if desc.CheckpointRestartable == nil {
+			t.Errorf("opcode %d (%s) has no CheckpointRestartable predicate; O_CREAT and O_TRUNC opens must not be requeued", op, desc.Name)
+		}
+	}
+}
+
 // TestIOUringQuiesceTrackedRejectsLocalFiles verifies with real tmpfs and pipe
 // files that neither filesystem reports side effects, so a WRITE or FALLOCATE
 // on them is never soft-interrupted: tmpfs commits a fallocate range before it

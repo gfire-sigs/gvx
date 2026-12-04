@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -34,6 +35,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 // vetoWaitRunningWorkers waits until k has want running io_uring workers.
@@ -108,13 +110,101 @@ func vetoExpectNoMoreCQEs(task *kernel.Task, params linux.IOUringParams, ringsAd
 	return nil
 }
 
-// TestIOUringCheckpointFIFOCreateOpenRequeuedAcrossRestore verifies that a
-// guest OPENAT(O_WRONLY|O_CREAT|O_TRUNC) blocked on a FIFO without a reader
-// does not veto checkpoint (Section 9.2). Before soft interruption, quiesce
-// never interrupted this non-idempotent open, so PreQuiesceForSave returned
-// ErrBusy. Now the open unwinds with no side effect, is requeued, and completes
-// exactly once on both the resumed and the restored kernel.
-func TestIOUringCheckpointFIFOCreateOpenRequeuedAcrossRestore(t *testing.T) {
+// vetoGuestPop returns a PathOperation for the absolute guest path p. The
+// caller drops the returned root reference.
+func vetoGuestPop(task *kernel.Task, p string) (vfs.VirtualDentry, *vfs.PathOperation) {
+	root := task.FSContext().RootDirectory()
+	return root, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(p)}
+}
+
+// vetoWriteGuestFile creates the guest regular file p with data.
+func vetoWriteGuestFile(task *kernel.Task, p, data string) error {
+	root, pop := vetoGuestPop(task, p)
+	defer root.DecRef(task)
+	file, err := task.Kernel().VFS().OpenAt(task, task.Credentials(), pop, &vfs.OpenOptions{
+		Flags: linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0o644,
+	})
+	if err != nil {
+		return fmt.Errorf("create %s: %w", p, err)
+	}
+	defer file.DecRef(task)
+	if _, err := file.Write(task, usermem.BytesIOSequence([]byte(data)), vfs.WriteOptions{}); err != nil {
+		return fmt.Errorf("write %s: %w", p, err)
+	}
+	return nil
+}
+
+// vetoReadGuestFile returns the content of the guest regular file p.
+func vetoReadGuestFile(task *kernel.Task, p string) (string, error) {
+	root, pop := vetoGuestPop(task, p)
+	defer root.DecRef(task)
+	file, err := task.Kernel().VFS().OpenAt(task, task.Credentials(), pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		return "", fmt.Errorf("open %s: %w", p, err)
+	}
+	defer file.DecRef(task)
+	buf := make([]byte, 64)
+	n, err := file.Read(task, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil && n == 0 && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read %s: %w", p, err)
+	}
+	return string(buf[:n]), nil
+}
+
+// vetoExpectFIFOWithoutWriter verifies that p is a FIFO that no writer holds
+// open: a non-blocking reader sees end of file rather than EAGAIN.
+func vetoExpectFIFOWithoutWriter(task *kernel.Task, p string) error {
+	root, pop := vetoGuestPop(task, p)
+	defer root.DecRef(task)
+	file, err := task.Kernel().VFS().OpenAt(task, task.Credentials(), pop, &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_NONBLOCK})
+	if err != nil {
+		return fmt.Errorf("open %s for reading: %w", p, err)
+	}
+	defer file.DecRef(task)
+	st, err := file.Stat(task, vfs.StatOptions{Mask: linux.STATX_TYPE})
+	if err != nil {
+		return err
+	}
+	if st.Mode&linux.S_IFMT != linux.S_IFIFO {
+		return fmt.Errorf("%s mode = %#o, want S_IFIFO", p, st.Mode)
+	}
+	n, err := file.Read(task, usermem.BytesIOSequence(make([]byte, 8)), vfs.ReadOptions{})
+	if n != 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		return fmt.Errorf("read %s = (%d, %v), want end of file (no writer left)", p, n, err)
+	}
+	return nil
+}
+
+// TestIOUringCheckpointFIFOCreateOpenCompletesEINTR verifies Section 9.2.2: a
+// guest OPENAT(O_WRONLY|O_CREAT|O_TRUNC) blocked on an existing FIFO without a
+// reader does not veto checkpoint, and quiesce completes it with EINTR before
+// the save rather than requeue it. The open already resolved the FIFO, so a
+// requeue would resolve the path again. In the "rename" case the guest renames
+// the FIFO and reuses its name for a regular file while the open waits; a
+// requeued open then truncated that file and returned a descriptor for it,
+// which the open without checkpoint never does.
+func TestIOUringCheckpointFIFOCreateOpenCompletesEINTR(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rename bool
+	}{
+		{name: "plain"},
+		{name: "rename", rename: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testIOUringCheckpointFIFOCreateOpenEINTR(t, tc.rename)
+		})
+	}
+}
+
+func testIOUringCheckpointFIFOCreateOpenEINTR(t *testing.T, rename bool) {
+	const (
+		ud       = 0x8001
+		fifoPath = "/fifo"
+		moved    = "/fifo.moved"
+		keep     = "keep"
+	)
 	h := bootCkptIOUringKernel(t, "iouring-veto-fifo")
 
 	var (
@@ -124,16 +214,11 @@ func TestIOUringCheckpointFIFOCreateOpenRequeuedAcrossRestore(t *testing.T) {
 		sqesAddr  hostarch.Addr
 		sqTail    uint32
 	)
-	const ud = 0x8001
 	h.run(t, func(task *kernel.Task) error {
-		root := task.FSContext().RootDirectory()
+		root, pop := vetoGuestPop(task, fifoPath)
 		defer root.DecRef(task)
-		if err := task.Kernel().VFS().MknodAt(task, task.Credentials(), &vfs.PathOperation{
-			Root:  root,
-			Start: root,
-			Path:  fspath.Parse("/fifo"),
-		}, &vfs.MknodOptions{Mode: linux.S_IFIFO | 0o600}); err != nil {
-			return fmt.Errorf("mknod /fifo: %w", err)
+		if err := task.Kernel().VFS().MknodAt(task, task.Credentials(), pop, &vfs.MknodOptions{Mode: linux.S_IFIFO | 0o600}); err != nil {
+			return fmt.Errorf("mknod %s: %w", fifoPath, err)
 		}
 		var err error
 		ringFD, params, ringsAddr, sqesAddr, err = ckptSetupRing(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY)
@@ -141,7 +226,7 @@ func TestIOUringCheckpointFIFOCreateOpenRequeuedAcrossRestore(t *testing.T) {
 			return err
 		}
 		pathAddr := h.scratch + 512
-		if _, err := task.CopyOutBytes(pathAddr, append([]byte("/fifo"), 0)); err != nil {
+		if _, err := task.CopyOutBytes(pathAddr, append([]byte(fifoPath), 0)); err != nil {
 			return err
 		}
 		sqe := linux.IOUringSqe{
@@ -154,39 +239,51 @@ func TestIOUringCheckpointFIFOCreateOpenRequeuedAcrossRestore(t *testing.T) {
 		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, linux.O_WRONLY|linux.O_CREAT|linux.O_TRUNC)
 	})
 	vetoWaitRunningWorkers(t, h.k, 1)
+	// The worker resolves the tmpfs path in microseconds; let it reach the
+	// FIFO wait before the guest changes the name.
+	time.Sleep(50 * time.Millisecond)
+
+	if rename {
+		h.run(t, func(task *kernel.Task) error {
+			root, oldPop := vetoGuestPop(task, fifoPath)
+			defer root.DecRef(task)
+			newRoot, newPop := vetoGuestPop(task, moved)
+			defer newRoot.DecRef(task)
+			if err := task.Kernel().VFS().RenameAt(task, task.Credentials(), oldPop, newPop, &vfs.RenameOptions{}); err != nil {
+				return fmt.Errorf("rename %s to %s: %w", fifoPath, moved, err)
+			}
+			return vetoWriteGuestFile(task, fifoPath, keep)
+		})
+	}
 
 	restored := vetoCheckpointAndRestore(t, h, "iouring-veto-fifo")
 
-	// Both kernels hold the requeued open. Opening the read end lets it finish
-	// with one CQE carrying a descriptor for the unchanged FIFO.
+	fifoNow := fifoPath
+	if rename {
+		fifoNow = moved
+	}
 	for _, k := range []*ckptTaskHarness{h, restored} {
 		k.run(t, func(task *kernel.Task) error {
-			rfd, err := q2OpenGuestFile(task, "/fifo", linux.O_RDONLY|linux.O_NONBLOCK)
-			if err != nil {
-				return fmt.Errorf("open /fifo for reading: %w", err)
-			}
 			var cqHead uint32
 			cqe, err := q2ReapOne(task, ringFD, params, ringsAddr, &cqHead)
 			if err != nil {
 				return err
 			}
-			if cqe.UserData != ud || cqe.Res < 0 {
-				return fmt.Errorf("OPENAT(O_CREAT|O_TRUNC) on FIFO CQE = %+v, want fd >= 0", cqe)
+			var damage string
+			if rename {
+				got, rerr := vetoReadGuestFile(task, fifoPath)
+				if rerr != nil {
+					return rerr
+				}
+				if got != keep {
+					damage = fmt.Sprintf("; the regular file that reused %s now holds %q, want %q", fifoPath, got, keep)
+				}
 			}
-			file := task.GetFile(cqe.Res)
-			if file == nil {
-				return fmt.Errorf("CQE fd %d is not installed", cqe.Res)
+			if cqe.UserData != ud || cqe.Res != -int32(linuxerr.EINTR.Errno()) || damage != "" {
+				return fmt.Errorf("OPENAT(O_CREAT|O_TRUNC) on a FIFO CQE = %+v, want ud=%#x res=-EINTR%s", cqe, ud, damage)
 			}
-			st, err := file.Stat(task, vfs.StatOptions{Mask: linux.STATX_TYPE})
-			file.DecRef(task)
-			if err != nil {
+			if err := vetoExpectFIFOWithoutWriter(task, fifoNow); err != nil {
 				return err
-			}
-			if st.Mode&linux.S_IFMT != linux.S_IFIFO {
-				return fmt.Errorf("opened file mode = %#o, want S_IFIFO", st.Mode)
-			}
-			if f := task.FDTable().Remove(task, rfd); f != nil {
-				f.DecRef(task)
 			}
 			return vetoExpectNoMoreCQEs(task, params, ringsAddr, cqHead)
 		})

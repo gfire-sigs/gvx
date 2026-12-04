@@ -251,8 +251,9 @@ func TestE2EIOUringCheckpointFIFOWorkerRequeue(t *testing.T) {
 
 // TestE2EIOUringCheckpointFIFOCreateWorker verifies that a guest
 // OPENAT(O_WRONLY|O_CREAT|O_TRUNC) blocked on a FIFO without a reader no longer
-// vetoes checkpoint: both the LeaveRunning and the final checkpoint succeed,
-// and the open completes exactly once after restore.
+// vetoes checkpoint: both the LeaveRunning and the final checkpoint succeed.
+// The guest renames the FIFO and reuses its name for a regular file while the
+// open waits; the open completes once with EINTR and truncates nothing.
 func TestE2EIOUringCheckpointFIFOCreateWorker(t *testing.T) {
 	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
 	for _, b := range fixedAddressBackends() {

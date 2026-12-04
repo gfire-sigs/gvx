@@ -863,18 +863,23 @@ func runCheckpointFIFOWorker() error {
 }
 
 // runCheckpointFIFOCreateWorker covers the checkpoint veto fix: an OPENAT with
-// O_WRONLY|O_CREAT|O_TRUNC blocks on an existing FIFO without a reader. The
-// open is not idempotent, so quiesce used to skip it and checkpoint failed
-// busy. It must now unwind with no side effect, survive checkpoint and restore
-// as a queued request, and complete exactly once with a descriptor for the
-// unchanged FIFO after the reader opens.
+// O_WRONLY|O_CREAT|O_TRUNC blocks on an existing FIFO without a reader. It must
+// not veto checkpoint, and it must not be requeued: the open already resolved
+// the FIFO. While it waits, the probe renames the FIFO and reuses its name for
+// a regular file. Quiesce completes the open with EINTR before the save, so
+// after restore the probe sees one EINTR CQE, the regular file keeps its data,
+// and the renamed FIFO has no writer left.
 func runCheckpointFIFOCreateWorker() error {
 	fifoPath := fmt.Sprintf("/tmp/iouring-ckpt-fifo-create-%d", os.Getpid())
+	movedPath := fifoPath + ".moved"
+	const keep = "keep"
 	_ = os.Remove(fifoPath)
+	_ = os.Remove(movedPath)
 	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
 		return fmt.Errorf("mkfifo: %w", err)
 	}
 	defer os.Remove(fifoPath)
+	defer os.Remove(movedPath)
 
 	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
@@ -894,19 +899,19 @@ func runCheckpointFIFOCreateWorker() error {
 	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("submit fifo create open = (%d, %v)", n, errno)
 	}
-	// Let the OPENAT worker block on the FIFO before signaling readiness.
+	// Let the OPENAT worker block on the FIFO before the rename.
 	time.Sleep(40 * time.Millisecond)
+	if err := os.Rename(fifoPath, movedPath); err != nil {
+		return fmt.Errorf("rename fifo: %w", err)
+	}
+	if err := os.WriteFile(fifoPath, []byte(keep), 0o644); err != nil {
+		return fmt.Errorf("reuse the fifo name for a regular file: %w", err)
+	}
 
 	fmt.Println("READY:fifo-create-worker")
 	if err := waitContinueLine(); err != nil {
 		return err
 	}
-
-	rfd, err := unix.Open(fifoPath, unix.O_RDONLY|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return fmt.Errorf("open fifo O_RDONLY: %w", err)
-	}
-	defer unix.Close(rfd)
 
 	var got []ioUringCQE
 	deadline := time.Now().Add(10 * time.Second)
@@ -927,27 +932,30 @@ func runCheckpointFIFOCreateWorker() error {
 			r.setCQHead(head)
 		}
 	}
-	c := got[0]
-	if len(got) != 1 || c.UserData != 701 || c.Res < 0 {
-		return fmt.Errorf("FIFO create open CQEs = %+v, want one CQE ud=701 res >= 0", got)
+	raw, rerr := os.ReadFile(fifoPath)
+	if len(got) != 1 || got[0].UserData != 701 || got[0].Res != -int32(unix.EINTR) || rerr != nil || string(raw) != keep {
+		if len(got) == 1 && got[0].Res >= 0 {
+			unix.Close(int(got[0].Res))
+		}
+		return fmt.Errorf("FIFO create open CQEs = %+v and %s = (%q, %v), want one CQE ud=701 res=-EINTR and %q", got, fifoPath, raw, rerr, keep)
 	}
-	wfd := int(c.Res)
-	defer unix.Close(wfd)
 
 	var st unix.Stat_t
-	if err := unix.Lstat(fifoPath, &st); err != nil {
-		return fmt.Errorf("lstat fifo: %w", err)
+	if err := unix.Lstat(movedPath, &st); err != nil {
+		return fmt.Errorf("lstat moved fifo: %w", err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFIFO {
-		return fmt.Errorf("fifo mode = %#o after the open, want S_IFIFO", st.Mode)
+		return fmt.Errorf("moved fifo mode = %#o, want S_IFIFO", st.Mode)
 	}
-	if _, err := unix.Write(wfd, []byte("OK")); err != nil {
-		return fmt.Errorf("write through CQE fd: %w", err)
+	// The interrupted open dropped its writer count: a non-blocking reader
+	// sees end of file rather than EAGAIN.
+	rfd, err := unix.Open(movedPath, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open moved fifo O_RDONLY: %w", err)
 	}
-	buf := make([]byte, 4)
-	n, err := unix.Read(rfd, buf)
-	if err != nil || string(buf[:n]) != "OK" {
-		return fmt.Errorf("read fifo = (%q, %v), want \"OK\"", buf[:n], err)
+	defer unix.Close(rfd)
+	if n, err := unix.Read(rfd, make([]byte, 4)); n != 0 || err != nil {
+		return fmt.Errorf("read moved fifo = (%d, %v), want end of file (no writer left)", n, err)
 	}
 
 	// A duplicate completion would arrive in the same window.

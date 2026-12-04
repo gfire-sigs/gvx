@@ -136,6 +136,7 @@ func init() {
 		Prep:                  prepIOUringOpenat,
 		Issue:                 issueIOUringOpenat,
 		CheckpointRestartable: openatCheckpointRestartable,
+		QuiesceAbortable:      openatQuiesceAbortable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_STATX, iouring.OpDesc{
 		Name:  "STATX",
@@ -151,6 +152,7 @@ func init() {
 		Prep:                  prepIOUringOpenat2,
 		Issue:                 issueIOUringOpenat,
 		CheckpointRestartable: openatCheckpointRestartable,
+		QuiesceAbortable:      openatQuiesceAbortable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_RENAMEAT, iouring.OpDesc{
 		Name:  "RENAMEAT",
@@ -345,15 +347,29 @@ func getIOUringPathOperation(
 // openatCheckpointRestartable permits checkpoint requeue only when OPENAT or
 // OPENAT2 carries none of O_CREAT, O_TRUNC, or O_TMPFILE so interrupting an
 // in-flight open cannot trigger duplicate creation, spurious EEXIST, or double
-// truncation (Q-2). It also permits requeue while the running attempt opens an
-// existing FIFO by dentry without O_CREAT and O_TRUNC (see
-// openIOUringExistingFIFO), because that open is in the same idempotent class.
+// truncation (Q-2). A requeued open resolves its path again. Such an open
+// changes no inode state, so the inode that the path names at the requeue is
+// an outcome that a later submission also produces.
 func openatCheckpointRestartable(req *iouring.Request) bool {
 	args, ok := req.Args().(*openatArgs)
 	if !ok || args == nil {
 		return false
 	}
-	return args.Flags&(linux.O_CREAT|linux.O_TRUNC|linux.O_TMPFILE) == 0 || args.existingFIFO.Load() != 0
+	return args.Flags&(linux.O_CREAT|linux.O_TRUNC|linux.O_TMPFILE) == 0
+}
+
+// openatQuiesceAbortable permits checkpoint quiesce to interrupt an OPENAT or
+// OPENAT2 with O_CREAT or O_TRUNC while the running attempt waits in the open
+// of an existing FIFO (see openIOUringExistingFIFO). That wait has no side
+// effect, so the request completes with EINTR before the save. A requeue would
+// be unsound: it resolves the path again, and if the FIFO was renamed and the
+// name reused for a regular file, the requeued open truncates that file.
+func openatQuiesceAbortable(req *iouring.Request) bool {
+	args, ok := req.Args().(*openatArgs)
+	if !ok || args == nil {
+		return false
+	}
+	return args.existingFIFO.Load() != 0
 }
 
 // ioUringFIFOIgnoredOpenFlags are OPENAT flags that change nothing when the
@@ -363,13 +379,15 @@ func openatCheckpointRestartable(req *iouring.Request) bool {
 const ioUringFIFOIgnoredOpenFlags = linux.O_CREAT | linux.O_TRUNC
 
 // openIOUringExistingFIFO opens the target of pop when it is an existing FIFO
-// and flags carry O_CREAT or O_TRUNC, so that a blocked FIFO open stays in the
-// idempotent class that checkpoint quiesce requeues (Section 9.2). It resolves
-// the path once, opens the resolved dentry without ioUringFIFOIgnoredOpenFlags,
-// and sets args.existingFIFO before the open can block. As in Linux, the open
-// targets the inode found by the lookup even when a concurrent rename replaces
-// the path. It returns ok == false, with no side effect, when the fast path
-// does not apply; the caller then opens the path normally.
+// and flags carry O_CREAT or O_TRUNC, so that checkpoint quiesce may interrupt
+// a blocked FIFO open with no side effect (Section 9.2.2). It resolves the
+// path once, opens the resolved dentry without ioUringFIFOIgnoredOpenFlags,
+// and sets args.existingFIFO before the open can block. The open creates and
+// truncates nothing, and the FIFO drops its reader or writer count on
+// interruption. As in Linux, the open targets the inode found by the lookup
+// even when a concurrent rename replaces the path. It returns ok == false,
+// with no side effect, when the fast path does not apply; the caller then
+// opens the path normally.
 //
 // The returned file is nil when ok is false.
 func openIOUringExistingFIFO(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, pop *vfs.PathOperation, args *openatArgs) (*vfs.FileDescription, bool, error) {

@@ -177,6 +177,77 @@ func TestQuiesceSoftInterruptCompletesEINTRAfterSideEffect(t *testing.T) {
 	})
 }
 
+// TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker verifies Section
+// 9.2.2: a non-idempotent body declares QuiesceAbortable only after it
+// resolved its target and entered a wait without side effects. Quiesce
+// re-polls until the predicate holds, soft-interrupts the body, and completes
+// the request with -EINTR before the save. It never requeues the body, because
+// a requeue would resolve the target again.
+func TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, k, _, _ := newTestEnv(t, "iouring-soft-abortable")
+		var params linux.IOUringParams
+		rfd, err := New(ctx, 8, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		r, _ := FromFile(rfd)
+		view := mapGuestRingView(t, ctx, rfd, params)
+
+		var (
+			attempts atomic.Int32
+			resolved atomic.Bool
+		)
+		entered := make(chan struct{})
+		const ud = 0x52
+		req := &Request{
+			ring: r,
+			SQE:  linux.IOUringSqe{UserData: ud},
+			desc: OpDesc{
+				Name:             "RESOLVED_FIFO_OPEN",
+				Class:            ClassWorker,
+				QuiesceAbortable: func(*Request) bool { return resolved.Load() },
+				Issue: func(ic *IssueContext, _ *Request) Result {
+					attempts.Add(1)
+					close(entered)
+					// Resolution runs without interruption and ends after
+					// quiesce started, so quiesce must re-poll the predicate.
+					time.Sleep(25 * time.Millisecond)
+					resolved.Store(true)
+					never := make(chan struct{})
+					if err := ic.Ctx.Block(never); err != nil {
+						return Result{Err: linuxerr.ERESTARTSYS}
+					}
+					return Result{Res: 4}
+				},
+			},
+		}
+		req.state.Store(reqIssuing)
+		if !r.registerInflight(req) {
+			t.Fatal("registerInflight failed")
+		}
+		req.dispatchWorker(ctx)
+		<-entered
+
+		if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
+			t.Fatalf("QuiesceForSave(abortable body) = %v, want nil", err)
+		}
+		if st := req.state.Load(); st != reqDone {
+			t.Fatalf("req.state = %d, want reqDone (%d) (abortable body must complete, not requeue)", st, reqDone)
+		}
+		cqes := readAllCQEs(t, r, view)
+		if len(cqes) != 1 || cqes[0].UserData != ud || cqes[0].Res != -int32(linuxerr.EINTR.Errno()) {
+			t.Fatalf("CQEs = %+v, want one CQE ud=%#x res=-EINTR", cqes, ud)
+		}
+		ResumeAfterSave(k)
+		synctest.Wait()
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1", got)
+		}
+	})
+}
+
 // TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel verifies invariant
 // S-1: a soft interruption unblocks Block but keeps Abandoned open, so a body
 // waiting for a remote reply keeps waiting and quiesce returns ErrBusy; a later

@@ -397,12 +397,20 @@ func (req *Request) IsRegular() bool {
 
 // quiesceInterruptible reports whether checkpoint quiesce may soft-interrupt
 // the running body of req (Section 9.2). It allows only an idempotent request
-// (isCheckpointRestartable) or a request whose body reports every change
-// (isQuiesceTracked). Every other running body, for example a fuse or tmpfs
-// mutation, runs to completion: its interruption error does not prove zero
-// side effects.
+// (isCheckpointRestartable), a request whose body reports every change
+// (isQuiesceTracked), or a request whose interruption completes it with EINTR
+// and no side effect (isQuiesceAbortable). Every other running body, for
+// example a fuse or tmpfs mutation, runs to completion: its interruption error
+// does not prove zero side effects.
 func (req *Request) quiesceInterruptible() bool {
-	return req.isCheckpointRestartable() || req.isQuiesceTracked()
+	return req.isCheckpointRestartable() || req.isQuiesceTracked() || req.isQuiesceAbortable()
+}
+
+// isQuiesceAbortable reports whether the opcode of req declares through
+// OpDesc.QuiesceAbortable that its running body may be interrupted with no
+// side effect but must not run again.
+func (req *Request) isQuiesceAbortable() bool {
+	return req != nil && req.desc.QuiesceAbortable != nil && req.desc.QuiesceAbortable(req)
 }
 
 // isQuiesceTracked reports whether the opcode of req declares through
@@ -1223,7 +1231,9 @@ func (req *Request) runOnWorker() {
 	// requeued as well. A tracked filesystem returns an interruption error
 	// after a mark only on abandonment, which cancellation handles below; if a
 	// marked body still unwinds here, complete it with EINTR before the save
-	// rather than run it twice.
+	// rather than run it twice. An abortable body (QuiesceAbortable) already
+	// resolved its target, so a requeue could reach a different inode; it also
+	// completes with EINTR.
 	isQuiesceInterrupt := linuxerr.Equals(linuxerr.ErrInterrupted, res.Err) ||
 		linuxerr.Equals(linuxerr.EINTR, res.Err) ||
 		linuxerr.Equals(linuxerr.ERESTARTSYS, res.Err) ||
