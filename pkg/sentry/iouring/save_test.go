@@ -1785,3 +1785,59 @@ func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 		}
 	})
 }
+
+// TestResumeAfterSaveResumesDropsBeforeRings verifies that ResumeAfterSave
+// reopens drops, and ends the pool drain, before it resumes any ring. A
+// futex-paused request reissues its body inside resumeRingActive; a drop
+// that it, or a resumed worker or poller, starts then must not see the
+// abort channel of the finished quiesce, which would cut a SO_LINGER wait
+// short.
+func TestResumeAfterSaveResumesDropsBeforeRings(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-resume-drops-first")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+	reg := r.registry
+
+	var abortedInResume, drainingInResume, ran bool
+	req := &Request{
+		ring:        r,
+		skipSuccess: true,
+		desc: OpDesc{
+			Name:  "FUTEX_RESUME_TEST",
+			Class: ClassInline,
+			Issue: func(ic *IssueContext, _ *Request) Result {
+				ran = true
+				select {
+				case <-reg.pool.abortChan():
+					abortedInResume = true
+				default:
+				}
+				_, drainingInResume = reg.pool.drainState()
+				return Result{}
+			},
+		},
+	}
+	req.state.Store(reqWaiting)
+	if !r.registerInflight(req) {
+		t.Fatal("registerInflight failed")
+	}
+	r.setFutexWatch(req, nil, true)
+
+	if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
+		t.Fatalf("QuiesceForSave: %v", err)
+	}
+	ResumeAfterSave(k)
+
+	if !ran {
+		t.Fatal("resumeRingActive did not reissue the futex-paused request")
+	}
+	if abortedInResume || drainingInResume {
+		t.Fatalf("drops during ring resume: aborted %v, draining %v; want both false", abortedInResume, drainingInResume)
+	}
+	waitReqDone(t, req)
+}

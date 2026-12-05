@@ -584,14 +584,16 @@ func reopenWorkers(k *kernel.Kernel, reg *Registry) {
 	if k != nil {
 		sctx = k.SupervisorContext()
 	}
+	// Reopen drops before any worker resumes, so a drop that a worker
+	// starts never sees the abort channel of this quiesce.
+	reg.pool.resumeDrops()
+	reg.pool.endDrain()
 	rings := reg.snapshotRings()
 	for _, r := range rings {
 		r.workerCap.drainReady(reg.workers)
 		r.vfsfd.DecRef(sctx)
 	}
 	reg.workers.openGate()
-	reg.pool.resumeDrops()
-	reg.pool.endDrain()
 }
 
 // ResumeAfterSave restarts io_uring background activity paused by
@@ -609,6 +611,10 @@ func ResumeAfterSave(k *kernel.Kernel) {
 	sctx := k.SupervisorContext()
 	reg.workers.clearQueuedTags()
 	reg.endQuiesceCallbacks()
+	// Reopen drops before any ring, poller, or worker resumes, so a drop
+	// that one starts never sees the abort channel of this quiesce.
+	reg.pool.resumeDrops()
+	reg.pool.endDrain()
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
@@ -618,8 +624,6 @@ func ResumeAfterSave(k *kernel.Kernel) {
 		r.vfsfd.DecRef(sctx)
 	}
 	reg.workers.openGate()
-	reg.pool.resumeDrops()
-	reg.pool.endDrain()
 }
 
 // PrepareAfterRestore rebuilds all cross-object derived io_uring state on a
