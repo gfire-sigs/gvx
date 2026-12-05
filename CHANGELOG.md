@@ -2,6 +2,33 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.31.10002026113000] - 2026-12-05
+
+This release fixes netlink error framing for `vishvananda/netlink` v1.3.2+, enforces Linux bridge port isolation and hairpin forwarding with full RTNetlink reporting, and adds cgroup v2 memory, CPU, and cpuset control files required by `k3s`, `kubelet`, and CNI bridge plugins.
+
+### Netlink ACK Framing and `SOL_NETLINK` Options
+
+- **Uncapped error echo, `NLM_F_CAPPED`, and `SOL_NETLINK` options (`pkg/abi/linux`, `pkg/sentry/socket/netlink`)** (#327, #330):
+  - Implements `SOL_NETLINK` `NETLINK_CAP_ACK`, `NETLINK_EXT_ACK`, and `NETLINK_NO_ENOBUFS` socket options with `stateify` checkpoint/restore persistence while keeping `NETLINK_DUMP_STRICT_CHK` at `ENOPROTOOPT`.
+  - Echoes the full 4-byte-aligned request payload inside `NLMSG_ERROR` replies when `NETLINK_CAP_ACK` is off (matching Linux `netlink_ack`), preventing slice-bounds panics in `vishvananda/netlink` v1.3.2+ and `kube-proxy`.
+  - Sets `NLM_F_CAPPED` on 16-byte header echoes for plain ACKs (`errno == 0`) and capped errors (`NETLINK_CAP_ACK=1`), clears `NLM_F_MULTI` on error replies, and replies to `NLMSG_NOOP | NLM_F_ACK`.
+  - Routes `netfilter` (`rejectBatch`, batch sub-messages, and `ipset`) through the shared netlink error and ACK helpers while keeping `ipset` `IPSET_ATTR_LINENO` batch errors uncapped.
+
+### Bridge Port Isolation, Hairpin Forwarding, and RTNetlink Parity
+
+- **Bridge port flags and coordinator lifecycle (`pkg/tcpip/stack`, `pkg/sentry/socket/netstack`, `pkg/sentry/socket/netlink/route`)** (#328, #330):
+  - Enforces `IFLA_BRPORT_ISOLATED` (`BR_ISOLATED`) and `IFLA_BRPORT_MODE` (`BR_HAIRPIN_MODE`) in bridge forwarding and `br_netfilter` (`should_deliver` before `NF_BR_FORWARD`), persisting port flags and `BridgeFDBEntry` entries across checkpoint/restore.
+  - Supports `AF_BRIDGE` `RTM_GETLINK` dumps and lookups with `IFLA_PROTINFO | NLA_F_NESTED` (`IFLA_BRPORT_STATE`, `IFLA_BRPORT_MODE`, `IFLA_BRPORT_ISOLATED`) and `IFLA_MASTER` filtering, plus `AF_UNSPEC` `IFLA_INFO_SLAVE_KIND="bridge"` and unflagged `IFLA_INFO_SLAVE_DATA`.
+  - Supports `IFLA_MASTER=0` (`nomaster`), rejects self-enslave (`EINVAL`) and conflicting re-enslave (`EBUSY`), protects cross-namespace moves against destination name collisions, removes bridge lock inversions in `BridgeEndpoint.WritePackets`, eliminates detached-port delivery races, and accepts `NLA_F_NESTED` across nested RTNetlink attributes (`IFLA_LINKINFO`, `IFLA_INFO_DATA`, `VETH_INFO_PEER`, `IFLA_INFO_SLAVE_DATA`, `RTA_METRICS`, `RTA_ENCAP`, `RTA_MULTIPATH`).
+  - Pre-validates `RTM_SETLINK` and `RTM_NEWLINK` attributes atomically under `linkMu` before mutating links, calling `ChangeRegisteredLink`, or bringing interfaces up, cleaning up NICs cleanly on failure.
+
+### Cgroup v2 Memory, CPU, and Cpuset Controls
+
+- **Cgroup v2 control files and `parseMemoryLimit` hardening (`pkg/sentry/fsimpl/cgroup2fs`, `docs/`)** (#329, #330):
+  - Adds non-root `memory.min`, `memory.low`, `memory.swap.max`, `memory.swap.high`, `memory.swap.current`, `memory.swap.peak`, `memory.swap.events`, non-hierarchical `memory.events.local`, `cpu.max.burst` (validated against `cpu.max`), `cpu.idle`, and root plus non-root `cpuset.cpus.effective` and `cpuset.mems.effective` via Tier 2 `xplatInterfaceFiles` with full `stateify` save/restore support.
+  - Fixes `parseMemoryLimit` to reject signed values and clamp decimal, shift, and near-`MaxInt64` overflows uniformly to `"max"`, matching Linux `page_counter_memparse`.
+  - Updates `docs/compatibility.md` and `docs/recipes/docker-engine.md`, and adds real guest `hvf` E2E probes in `internal/acceptprog/parityprobe/k3s_parity.go`.
+
 ## [v0.30.10042026113000] - 2026-12-03
 
 This release fixes Linux host-lockdown `SIGSYS` termination during post-lockdown reaping and forced teardown of pre-lockdown helper processes, preserving guest exit codes for `--unix-forward` runs and extension helpers.
