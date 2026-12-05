@@ -407,16 +407,19 @@ func TestRegisteredLinkChangeAndCreateAtomicity(t *testing.T) {
 		t.Fatalf("failed newRegisteredLink leaked %d NICs", len(inner.NICInfo()))
 	}
 
-	// 2. Create a valid link, then send SetInterface with IFLA_INFO_DATA AND an
-	// invalid MTU=10: Change must NOT run.
+	// 2. Create a valid link with up=true: LinkUp MUST be invoked once.
 	goodAttrs := map[uint16]nlmsg.BytesView{linux.IFLA_IFNAME: nlmsg.BytesView("ta0\x00")}
-	if err := s.newRegisteredLink(ctx, kind, false, goodAttrs, map[uint16]nlmsg.BytesView{}); err != nil {
-		t.Fatalf("newRegisteredLink(valid): %v", err)
+	if err := s.newRegisteredLink(ctx, kind, true, goodAttrs, map[uint16]nlmsg.BytesView{}); err != nil {
+		t.Fatalf("newRegisteredLink(valid, up=true): %v", err)
+	}
+	if upCalls != 1 {
+		t.Fatalf("valid newRegisteredLink(up=true) called LinkUp %d times, want 1", upCalls)
 	}
 	var id int32
 	for nicID := range s.Interfaces() {
 		id = nicID
 	}
+	// 3. Send SetInterface with IFLA_INFO_DATA AND an invalid MTU=10: Change must NOT run.
 	badSet := buildSetLinkMsg(linux.RTM_SETLINK, linux.NLM_F_REQUEST, linux.AF_UNSPEC, id, func(m *nlmsg.Message) {
 		m.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(10))
 		var infoData nlmsg.NestedAttr
@@ -432,6 +435,22 @@ func TestRegisteredLinkChangeAndCreateAtomicity(t *testing.T) {
 	if changeCalls != 0 {
 		t.Fatalf("failed SetInterface invoked Change %d times, want 0", changeCalls)
 	}
+
+	// 4. Send valid SetInterface with IFLA_INFO_DATA: Change MUST run once.
+	goodSet := buildSetLinkMsg(linux.RTM_SETLINK, linux.NLM_F_REQUEST, linux.AF_UNSPEC, id, func(m *nlmsg.Message) {
+		var infoData nlmsg.NestedAttr
+		infoData.PutAttr(1, primitive.AllocateUint32(42))
+		var li nlmsg.NestedAttr
+		li.PutAttrString(linux.IFLA_INFO_KIND, kind)
+		li.PutAttr(linux.IFLA_INFO_DATA|linux.NLA_F_NESTED, primitive.AsByteSlice(infoData))
+		m.PutNestedAttr(linux.IFLA_LINKINFO|linux.NLA_F_NESTED, li)
+	})
+	if err := s.SetInterface(ctx, goodSet); err != nil {
+		t.Fatalf("SetInterface(valid IFLA_INFO_DATA): %v", err)
+	}
+	if changeCalls != 1 {
+		t.Fatalf("valid SetInterface invoked Change %d times, want 1", changeCalls)
+	}
 }
 
 type countingAdminEP struct {
@@ -439,8 +458,10 @@ type countingAdminEP struct {
 	onUp func()
 }
 
-func (e *countingAdminEP) SetUp() *syserr.Error                                 { e.onUp(); return nil }
-func (*countingAdminEP) SetDown()                                               {}
+var _ LinkStateListener = (*countingAdminEP)(nil)
+
+func (e *countingAdminEP) LinkUp() tcpip.Error                                  { e.onUp(); return nil }
+func (*countingAdminEP) LinkDown()                                              {}
 func (*countingAdminEP) MTU() uint32                                            { return 1500 }
 func (*countingAdminEP) SetMTU(uint32)                                          {}
 func (*countingAdminEP) MaxHeaderLength() uint16                                { return 0 }

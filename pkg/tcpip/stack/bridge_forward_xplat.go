@@ -313,7 +313,8 @@ func (s *Stack) ClearNICCoordinator(id tcpip.NICID) (bool, tcpip.Error) {
 	return true, nil
 }
 
-// HasNICName reports whether s currently contains a NIC named name.
+// HasNICName reports whether s currently contains a live or preserved NIC named
+// name, matching CreateNICWithOptions uniqueness checks.
 func (s *Stack) HasNICName(name string) bool {
 	if name == "" {
 		return false
@@ -321,6 +322,11 @@ func (s *Stack) HasNICName(name string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, n := range s.nics {
+		if n.Name() == name {
+			return true
+		}
+	}
+	for _, n := range s.preservedNICs {
 		if n.Name() == name {
 			return true
 		}
@@ -333,60 +339,73 @@ func (s *Stack) HasNICName(name string) bool {
 // removing id from s and restores id in s if peer creation still fails, so a
 // colliding move never destroys the interface or leaks its link endpoint.
 func (s *Stack) SetNICStackWithName(id tcpip.NICID, peer *Stack, newName string) (tcpip.NICID, tcpip.Error) {
-	s.mu.RLock()
-	nic, ok := s.nics[id]
-	if !ok {
-		s.mu.RUnlock()
-		return 0, &tcpip.ErrUnknownNICID{}
-	}
 	if s == peer {
+		s.mu.RLock()
+		_, ok := s.nics[id]
 		s.mu.RUnlock()
+		if !ok {
+			return 0, &tcpip.ErrUnknownNICID{}
+		}
 		return id, nil
 	}
-	targetName := nic.Name()
-	if newName != "" {
-		targetName = newName
-	}
-	s.mu.RUnlock()
 
-	if peer.HasNICName(targetName) {
-		return 0, &tcpip.ErrDuplicateNICID{}
-	}
-
-	s.mu.Lock()
-	nic, ok = s.nics[id]
-	if !ok {
-		s.mu.Unlock()
-		return 0, &tcpip.ErrUnknownNICID{}
-	}
-	linkEp := nic.NetworkLinkEndpoint.(LinkEndpoint)
-	origOpts := NICOptions{
-		Name:      nic.Name(),
-		Kind:      nic.kind,
-		Multicast: nic.multicast,
-		MinMTU:    nic.minMTU,
-		MaxMTU:    nic.maxMTU,
-		Disabled:  !nic.Enabled(),
-	}
-	dstOpts := origOpts
-	dstOpts.Name = targetName
-	dstOpts.Disabled = false
-
-	deferAct, err := s.removeNICLocked(id, false /* closeLinkEndpoint */)
-	s.mu.Unlock()
-	if deferAct != nil {
-		deferAct()
-	}
-	if err != nil {
-		return 0, err
-	}
-
-	newID := peer.NextNICID()
-	if err := peer.CreateNICWithOptions(newID, linkEp, dstOpts); err != nil {
-		if restoreErr := s.CreateNICWithOptions(id, linkEp, origOpts); restoreErr != nil {
-			linkEp.Close()
+	var targetName string
+	for {
+		s.mu.RLock()
+		nic, ok := s.nics[id]
+		if !ok {
+			s.mu.RUnlock()
+			return 0, &tcpip.ErrUnknownNICID{}
 		}
-		return 0, err
+		targetName = nic.Name()
+		if newName != "" {
+			targetName = newName
+		}
+		s.mu.RUnlock()
+
+		if peer.HasNICName(targetName) {
+			return 0, &tcpip.ErrDuplicateNICID{}
+		}
+
+		s.mu.Lock()
+		nic, ok = s.nics[id]
+		if !ok {
+			s.mu.Unlock()
+			return 0, &tcpip.ErrUnknownNICID{}
+		}
+		if newName == "" && nic.Name() != targetName {
+			s.mu.Unlock()
+			continue
+		}
+		linkEp := nic.NetworkLinkEndpoint.(LinkEndpoint)
+		origOpts := NICOptions{
+			Name:      nic.Name(),
+			Kind:      nic.kind,
+			Multicast: nic.multicast,
+			MinMTU:    nic.minMTU,
+			MaxMTU:    nic.maxMTU,
+			Disabled:  !nic.Enabled(),
+		}
+		dstOpts := origOpts
+		dstOpts.Name = targetName
+		dstOpts.Disabled = false
+
+		deferAct, err := s.removeNICLocked(id, false /* closeLinkEndpoint */)
+		s.mu.Unlock()
+		if deferAct != nil {
+			deferAct()
+		}
+		if err != nil {
+			return 0, err
+		}
+
+		newID := peer.NextNICID()
+		if err := peer.CreateNICWithOptions(newID, linkEp, dstOpts); err != nil {
+			if restoreErr := s.CreateNICWithOptions(id, linkEp, origOpts); restoreErr != nil {
+				linkEp.Close()
+			}
+			return 0, err
+		}
+		return newID, nil
 	}
-	return newID, nil
 }

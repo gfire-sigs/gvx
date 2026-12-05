@@ -203,18 +203,26 @@ func (s *Stack) ValidateRegisteredLinkChange(kind string) *syserr.Error {
 // registered kind without a Change function answers EOPNOTSUPP, so the request
 // does not report success for a change that it drops.
 func (s *Stack) ChangeRegisteredLink(ctx context.Context, id tcpip.NICID, data map[uint16]nlmsg.BytesView) *syserr.Error {
+	_, err := s.changeRegisteredLink(ctx, id, data)
+	return err
+}
+
+func (s *Stack) changeRegisteredLink(ctx context.Context, id tcpip.NICID, data map[uint16]nlmsg.BytesView) (bool, *syserr.Error) {
 	info, ok := s.Stack.SingleNICInfo(id)
 	if !ok {
-		return nil
+		return false, nil
 	}
 	k, ok := linkKinds[info.Kind]
 	if !ok {
-		return nil
+		return false, nil
 	}
 	if k.Change == nil {
-		return syserr.ErrNotSupported
+		return false, syserr.ErrNotSupported
 	}
-	return k.Change(ctx, s.Stack.GetLinkEndpointByName(info.Name), data)
+	if err := k.Change(ctx, s.Stack.GetLinkEndpointByName(info.Name), data); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RemoveRegisteredLinks removes every link of stk that a registered kind

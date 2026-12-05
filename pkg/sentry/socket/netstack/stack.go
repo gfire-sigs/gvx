@@ -502,8 +502,10 @@ func (s *Stack) setLinkLockedEx(ctx context.Context, id tcpip.NICID, linkAttrs m
 		dst.disableMovedLink(id, nicInfo.Kind)
 
 		src.moveLinkState(oldID, dst, id)
-		src.sendDeleteEvent(ctx, oldID, nicInfo) // inform about exit from old ns
-		changed = true                           // inform about entry into new ns
+		if !creating {
+			src.sendDeleteEvent(ctx, oldID, nicInfo) // inform about exit from old ns
+		}
+		changed = true // inform about entry into new ns
 
 		nicInfo, ok = dst.Stack.SingleNICInfo(id)
 		if !ok {
@@ -561,10 +563,11 @@ func (s *Stack) setLinkLockedEx(ctx context.Context, id tcpip.NICID, linkAttrs m
 	}
 
 	if infoData != nil {
-		if err := src.ChangeRegisteredLink(ctx, id, infoData); err != nil {
+		if applied, err := src.changeRegisteredLink(ctx, id, infoData); err != nil {
 			return src, id, err
+		} else if applied {
+			changed = true
 		}
-		changed = true
 	}
 
 	// Apply the administrative up/down change after the attribute changes
@@ -942,11 +945,19 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 		peerEP.Close()
 		return setErr
 	}
+	// Pin dstNs (if any) until newVeth finishes so firstStack stays valid across
+	// rollbackFirst after unlockSrcAndDst drops lockSrcAndDst's reference, and
+	// snapshot firstInfo while firstStack.linkMu is held so rollback can still
+	// emit RTM_DELLINK even after peerEP.Close() removes firstID via onCloseAction.
+	firstInfo, haveFirst := firstStack.Stack.SingleNICInfo(firstID)
+	if dstNs != nil {
+		dstNs.IncRef()
+		defer dstNs.DecRef(ctx)
+	}
 	s.unlockSrcAndDst(ctx, dstNs)
 
 	rollbackFirst := func() {
 		firstStack.linkMu.Lock()
-		firstInfo, haveFirst := firstStack.Stack.SingleNICInfo(firstID)
 		_ = firstStack.Stack.RemoveNIC(firstID)
 		if haveFirst {
 			firstStack.sendDeleteEvent(ctx, firstID, firstInfo)

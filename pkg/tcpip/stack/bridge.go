@@ -34,7 +34,8 @@ type bridgePort struct {
 	//
 	// +checklocks:bridge.mu
 	isolated bool
-	// hairpin records the IFLA_BRPORT_MODE setting for RTM_GETLINK reporting.
+	// hairpin controls same-port reflection (BR_HAIRPIN_MODE) and RTM_GETLINK
+	// IFLA_BRPORT_MODE reporting.
 	//
 	// +checklocks:bridge.mu
 	hairpin bool
