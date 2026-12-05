@@ -610,11 +610,12 @@ func ResumeAfterSave(k *kernel.Kernel) {
 	}
 	sctx := k.SupervisorContext()
 	reg.workers.clearQueuedTags()
-	reg.endQuiesceCallbacks()
-	// Reopen drops before any ring, poller, or worker resumes, so a drop
-	// that one starts never sees the abort channel of this quiesce.
+	// Reopen drops before any foreign callback, ring, poller, or worker
+	// resumes, so a drop that one starts never sees the abort channel of
+	// this quiesce. A foreign NotifyEvent can queue spawnCancel on laneDrop.
 	reg.pool.resumeDrops()
 	reg.pool.endDrain()
+	reg.endQuiesceCallbacks()
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {

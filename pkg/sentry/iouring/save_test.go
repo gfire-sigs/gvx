@@ -1841,3 +1841,48 @@ func TestResumeAfterSaveResumesDropsBeforeRings(t *testing.T) {
 	}
 	waitReqDone(t, req)
 }
+
+// TestResumeAfterSaveReopensDropsBeforeForeignCallbacks enters the real
+// foreign callback gate as soon as ResumeAfterSave reopens it. A callback
+// admitted there can queue spawnCancel on laneDrop, so drops must already be
+// open and no longer draining.
+func TestResumeAfterSaveReopensDropsBeforeForeignCallbacks(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-resume-drops-before-callbacks")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+	reg := r.registry
+
+	const cycles = 200
+	for i := range cycles {
+		if err := QuiesceForSave(context.Background(), k, time.Second); err != nil {
+			t.Fatalf("cycle %d: QuiesceForSave: %v", i, err)
+		}
+		started := make(chan struct{})
+		done := make(chan struct{})
+		var aborted, draining bool
+		go func() {
+			defer close(done)
+			close(started)
+			for !reg.enterForeignCallback() {
+			}
+			select {
+			case <-reg.pool.abortChan():
+				aborted = true
+			default:
+			}
+			_, draining = reg.pool.drainState()
+			reg.exitForeignCallback()
+		}()
+		<-started
+		ResumeAfterSave(k)
+		<-done
+		if aborted || draining {
+			t.Fatalf("cycle %d: foreign callback admitted with drops aborted %v, draining %v; want both false", i, aborted, draining)
+		}
+	}
+}
