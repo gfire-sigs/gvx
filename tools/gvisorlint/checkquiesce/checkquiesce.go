@@ -26,7 +26,11 @@
 //   - a go statement;
 //   - a reference to a method named EventRegister, EventRegisterChildren, or
 //     RegisterWork, as a call, a method value, or a method expression;
-//   - a reference to ktime.NewSampledTimer or time.AfterFunc.
+//   - a reference to ktime.NewSampledTimer, ktime.NewSyntheticTimer, or
+//     time.AfterFunc;
+//   - a reference to a NewTimer method that returns a ktime.Timer, such as
+//     Clock.NewTimer on k.RealtimeClock(), k.MonotonicClock(), or a
+//     SyntheticClock.
 //
 // In the engine package it also enforces two ownership rules:
 //
@@ -116,7 +120,7 @@ var registrationMethods = map[string]bool{
 // callbackFuncs lists package functions, keyed by import path suffix, that
 // register a callback which runs on a goroutine the engine does not own.
 var callbackFuncs = map[string]map[string]bool{
-	"pkg/sentry/ktime": {"NewSampledTimer": true},
+	"pkg/sentry/ktime": {"NewSampledTimer": true, "NewSyntheticTimer": true},
 	"time":             {"AfterFunc": true},
 }
 
@@ -291,6 +295,9 @@ func callbackRegistration(info *types.Info, ident *ast.Ident) (string, bool) {
 		if registrationMethods[fn.Name()] {
 			return fn.Name(), true
 		}
+		if fn.Name() == "NewTimer" && returnsKtimeTimer(sig) {
+			return "ktime.Clock.NewTimer", true
+		}
 		return "", false
 	}
 	if fn.Pkg() == nil {
@@ -303,4 +310,18 @@ func callbackRegistration(info *types.Info, ident *ast.Ident) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// returnsKtimeTimer reports whether sig returns exactly one ktime.Timer. A
+// ktime.Timer delivers expirations to its Listener on a goroutine the engine
+// does not own.
+func returnsKtimeTimer(sig *types.Signature) bool {
+	if sig.Results().Len() != 1 {
+		return false
+	}
+	named, ok := sig.Results().At(0).Type().(*types.Named)
+	if !ok || named.Obj().Name() != "Timer" || named.Obj().Pkg() == nil {
+		return false
+	}
+	return hasPathSuffix(named.Obj().Pkg().Path(), "pkg/sentry/ktime")
 }

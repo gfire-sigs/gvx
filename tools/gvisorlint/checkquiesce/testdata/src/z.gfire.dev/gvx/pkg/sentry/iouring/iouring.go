@@ -89,6 +89,12 @@ func directRegistrations(q *queue, w waitable, t *task, e *entry) {
 	t.RegisterWork(nil)                   // want `reference to RegisterWork`
 	_ = ktime.NewSampledTimer(listener{}) // want `reference to ktime.NewSampledTimer`
 	time.AfterFunc(time.Second, bareGo)   // want `reference to time.AfterFunc`
+	var k kernel
+	_ = k.RealtimeClock().NewTimer(listener{})  // want `reference to ktime.Clock.NewTimer`
+	_ = k.MonotonicClock().NewTimer(listener{}) // want `reference to ktime.Clock.NewTimer`
+	sc := &ktime.SyntheticClock{}
+	_ = sc.NewTimer(listener{})                 // want `reference to ktime.Clock.NewTimer`
+	_ = ktime.NewSyntheticTimer(sc, listener{}) // want `reference to ktime.NewSyntheticTimer`
 	registerTransientQueueWaiter(q, e)
 	registerTaskWork(t)
 	newGatedTimer()
@@ -107,7 +113,23 @@ func savedValues(q *queue, t *task, e *entry) {
 	_ = after
 	timer := ktime.NewSampledTimer // want `reference to ktime.NewSampledTimer`
 	_ = timer
+	var c ktime.Clock
+	newTimer := c.NewTimer // want `reference to ktime.Clock.NewTimer`
+	_ = newTimer
+	clockExpr := ktime.Clock.NewTimer // want `reference to ktime.Clock.NewTimer`
+	_ = clockExpr
 }
+
+// kernel stubs the kernel clock accessors.
+type kernel struct{}
+
+func (kernel) RealtimeClock() ktime.Clock  { return &ktime.SyntheticClock{} }
+func (kernel) MonotonicClock() ktime.Clock { return &ktime.SyntheticClock{} }
+
+// stopwatch has a NewTimer method that returns no ktime.Timer.
+type stopwatch struct{}
+
+func (stopwatch) NewTimer() *time.Timer { return time.NewTimer(time.Second) }
 
 // A directive that is not on its own line does not mark a wrapper.
 // See +checkquiesce:wrapper for the rule.
@@ -137,4 +159,5 @@ func (*task) EventRegister(*entry) error { return nil }
 func harmless() {
 	timer := time.NewTimer(time.Second)
 	timer.Stop()
+	stopwatch{}.NewTimer().Stop()
 }

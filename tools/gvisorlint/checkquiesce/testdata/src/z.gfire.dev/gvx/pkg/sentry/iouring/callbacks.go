@@ -29,6 +29,9 @@ func registerTaskWork(t *task) {
 // +checkquiesce:wrapper
 func newGatedTimer() {
 	_ = ktime.NewSampledTimer(listener{})
+	var c ktime.Clock
+	_ = c.NewTimer(listener{})
+	_ = ktime.NewSyntheticTimer(&ktime.SyntheticClock{}, listener{})
 }
 
 // registerUnlisted sits in callbacks.go but is not in the allowlist.

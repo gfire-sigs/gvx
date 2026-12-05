@@ -28,9 +28,9 @@ import (
 // listener, or a kernel.TaskWorker. QuiesceForSave must exclude every such
 // source before Kernel.SaveTo. Each source registers only through one wrapper
 // in this file. The checkquiesce analyzer of tools/gvisorlint rejects a
-// direct call of EventRegister, EventRegisterChildren, RegisterWork, or
-// ktime.NewSampledTimer in other non-test files of this package. Each
-// wrapper names the quiesce mechanism that excludes its source:
+// direct call of EventRegister, EventRegisterChildren, RegisterWork,
+// ktime.NewSampledTimer, ktime.NewSyntheticTimer, or Clock.NewTimer in other
+// non-test files of this package. Each wrapper names the quiesce mechanism that excludes its source:
 //
 //   - registerGatedWaiter, registerGatedChildWaiter: pollCallback.NotifyEvent
 //     enters Registry.cbState, and beginQuiesceCallbacksUntil joins it. The
