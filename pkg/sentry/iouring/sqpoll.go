@@ -614,12 +614,19 @@ func (sp *sqPoll) clearCreatorPointersLocked() {
 	sp.creatorFDTable = nil
 }
 
+// testReleaseCreatorRefsHook, when set by package tests, runs at the start of
+// releaseCreatorRefs.
+var testReleaseCreatorRefsHook func()
+
 // releaseCreatorRefs drops the long-lived creator FS and namespace references
 // held by sp, using ctx for the drops. releaseResources calls it after the
 // poller exited; New calls it on setup failure before startSQPoll runs.
 func (sp *sqPoll) releaseCreatorRefs(ctx context.Context) {
 	if sp == nil {
 		return
+	}
+	if h := testReleaseCreatorRefsHook; h != nil {
+		h()
 	}
 	sp.mu.Lock()
 	fsCtx := sp.creatorFSContext
@@ -653,8 +660,9 @@ func (sp *sqPoll) releaseCreatorRefs(ctx context.Context) {
 
 // releaseSQPollResources clears ownerTask, drops creator FS/mount namespace
 // references, and releases the sandbox MaxSQPollRings cap slot once during
-// Ring.Release.
-func (r *Ring) releaseSQPollResources(ctx context.Context) {
+// Ring.Release. onDropLane is true only when the caller runs as a laneDrop
+// job or with no registry.
+func (r *Ring) releaseSQPollResources(ctx context.Context, onDropLane bool) {
 	sp := r.sqPoll
 	if sp == nil {
 		return
@@ -667,12 +675,14 @@ func (r *Ring) releaseSQPollResources(ctx context.Context) {
 
 	// A creator FS context or namespace drop can run filesystem release
 	// code, so it runs on laneDrop: inline when releaseResources already
-	// runs there, else as a job. The SQPOLL slot returns at once.
-	switch {
-	case r.registry == nil || callerCap(ctx).kind == capDrop:
+	// runs there, else as a job. A lanePin worker also has capDrop, so the
+	// caller states the lane (LC-7). The SQPOLL slot returns at once. Use
+	// the kernel supervisor context: sp.sctx is nil between afterLoad and
+	// PrepareAfterRestore.
+	if r.registry == nil || onDropLane {
 		sp.releaseCreatorRefs(ctx)
-	default:
-		r.registry.submitDrop(sp.sctx, func(dctx context.Context) { sp.releaseCreatorRefs(dctx) })
+	} else {
+		r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) { sp.releaseCreatorRefs(dctx) })
 	}
 	if releaseCap {
 		r.registry.releaseSQPollRing()

@@ -534,7 +534,8 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 		return
 	}
 	if r.releaseInlineSafe() {
-		r.releaseResources(ctx)
+		// The actor may be a lanePin worker, so this is not laneDrop.
+		r.releaseResources(ctx, false)
 		return
 	}
 	r.queueReleaseResources()
@@ -554,11 +555,11 @@ func (r *Ring) decTeardownRef() {
 // last reference of a registered file or a SQPOLL creator namespace.
 func (r *Ring) queueReleaseResources() {
 	if r.registry == nil {
-		r.releaseResources(supervisorContext(r.k))
+		r.releaseResources(supervisorContext(r.k), true)
 		return
 	}
 	r.registry.submitDrop(supervisorContext(r.k), func(dctx gvisorctx.Context) {
-		r.releaseResources(dctx)
+		r.releaseResources(dctx, true)
 	})
 }
 
@@ -615,7 +616,8 @@ func (r *Ring) closeTaskWorkNotify() {
 }
 
 // releaseResources returns every reservation and frees ring memory, then
-// ends the teardown that Release counted.
+// ends the teardown that Release counted. onDropLane is true only when it
+// runs as a laneDrop job or with no registry.
 //
 // Precondition: the last teardown reference dropped (T-1).
 //
@@ -623,7 +625,7 @@ func (r *Ring) closeTaskWorkNotify() {
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 // +checklocksexclude:r.taskrunMu
-func (r *Ring) releaseResources(ctx gvisorctx.Context) {
+func (r *Ring) releaseResources(ctx gvisorctx.Context, onDropLane bool) {
 	r.syncCancelQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents | waiter.WritableEvents)
 	r.clearEventFD(ctx)
@@ -634,7 +636,7 @@ func (r *Ring) releaseResources(ctx gvisorctx.Context) {
 	r.submitMu.Lock()
 	r.mem.release()
 	r.submitMu.Unlock()
-	r.releaseSQPollResources(ctx)
+	r.releaseSQPollResources(ctx, onDropLane)
 	r.registry.unregisterRing(r)
 	r.registry.releaseRing()
 	r.registry.endRingTeardown()
