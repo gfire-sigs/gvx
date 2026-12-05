@@ -17,6 +17,7 @@ package iouring
 import (
 	goctx "context"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -168,6 +169,11 @@ type sqPoll struct {
 	// creatorExecedOverride is set only by package unit tests running without a
 	// platform-backed task image.
 	creatorExecedOverride func(*mm.MemoryManager) bool `state:"nosave"`
+
+	// busyHook is set only by package tests. The poller runs it inside every
+	// busy section of consumeOnce. Tests set it after New starts the poller,
+	// so it is atomic.
+	busyHook atomic.Pointer[func()] `state:"nosave"`
 }
 
 // sqIdentity is a consistent snapshot of an SQPOLL poller's creator identity
@@ -1538,18 +1544,14 @@ func (sp *sqPoll) sleepInterval(timerPtr **time.Timer, d time.Duration, stopCh, 
 	}
 }
 
-// testSQPollBusyHook, when set by package tests, runs on the poller
-// goroutine inside every busy section of consumeOnce.
-var testSQPollBusyHook func()
-
 func (sp *sqPoll) consumeOnce(stopCh, pauseCh <-chan struct{}) (submitted int, progressed bool, backlogFull bool, dead bool) {
 	r := sp.ring
 	snap, ok := sp.enterBusySnapshot()
 	if !ok {
 		return 0, false, false, true
 	}
-	if h := testSQPollBusyHook; h != nil {
-		h()
+	if h := sp.busyHook.Load(); h != nil {
+		(*h)()
 	}
 	if !r.hasPendingSQ() {
 		if sp.creatorExecedWithMM(snap.mm) {

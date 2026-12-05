@@ -72,8 +72,6 @@ func (g *pollerGate) unpark() {
 // are cleared once the last poller exits.
 func TestSQPollStopAfterPauseRollbackKeepsPointersWhileResumedPollerRuns(t *testing.T) {
 	gate := &pollerGate{entered: make(chan struct{}), release: make(chan struct{})}
-	testSQPollBusyHook = gate.hook
-	defer func() { testSQPollBusyHook = nil }()
 
 	ctx, k, _, _ := newTestEnv(t, "sqpoll-pause-rollback-stop")
 	fdt := k.NewFDTable()
@@ -87,6 +85,8 @@ func TestSQPollStopAfterPauseRollbackKeepsPointersWhileResumedPollerRuns(t *test
 	defer fd.DecRef(ctx)
 	ring, _ := FromFile(fd)
 	sp := ring.sqPoll
+	hook := gate.hook
+	sp.busyHook.Store(&hook)
 	sp.mu.Lock()
 	sp.creatorFDTable = fdt
 	done1 := sp.done
