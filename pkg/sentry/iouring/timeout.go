@@ -502,7 +502,11 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 	if immediate {
 		res := timeoutExpiryResult(etimeSuccess, false)
 		var q followUpQueue
-		defer func() { r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), false, q) }()
+		defer func() {
+			if !q.empty() || q.hasDrops() {
+				r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), false, q)
+			}
+		}()
 		if master := lt.linkMaster; master != nil {
 			p := &partner{req: lt, res: linkTimeoutWonResult(master, res)}
 			if won, deferred := master.cancelFromLinkTimeout(ctx, p, &q); deferred {
@@ -907,7 +911,11 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
 		// master's follow-ups run after target posts (Section 2.4).
 		var q followUpQueue
-		defer func() { r.dispatchFollowUps(ic.Ctx, r.vfsfd.TryIncRef(), ic.FromSQPoll, q) }()
+		defer func() {
+			if !q.empty() || q.hasDrops() {
+				r.dispatchFollowUps(ic.Ctx, r.vfsfd.TryIncRef(), ic.FromSQPoll, q)
+			}
+		}()
 		if ts.isLink && target.linkMaster != nil {
 			master := target.linkMaster
 			// If master publishes from its futex watcher, the CQEs post as
