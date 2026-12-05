@@ -588,13 +588,14 @@ func linkTimeoutWonResult(master *Request, res Result) Result {
 }
 
 // finalizeMasterThen publishes the master that lt's expiry won, then lt
-// with res. If master publishes from its futex watcher, lt becomes its
-// partner, so [master, lt] still post in order (Section 2.4).
-func (lt *Request) finalizeMasterThen(ctx context.Context, master *Request, res Result) {
+// with res, and collects the follow-ups of both on q. If master publishes
+// from its futex watcher, lt becomes its partner, so [master, lt] still
+// post in order, and the watcher runs their follow-ups (Section 2.4).
+func (lt *Request) finalizeMasterThen(ctx context.Context, master *Request, res Result, q *followUpQueue) {
 	deferred := lt.ring.attachPartner(master, &partner{req: lt, res: res})
-	master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
+	master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, q)
 	if !deferred {
-		lt.finishFromIssuing(ctx, res, true)
+		lt.finishFromIssuingCollect(ctx, res, true, q)
 	}
 }
 
@@ -729,17 +730,26 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 				master.cancelled.Store(1)
 				if master.tryWinCancel() {
 					res = linkTimeoutWonResult(master, res)
+					// master and the LINK_TIMEOUT share one followUpQueue,
+					// so master's follow-ups (a linked successor, fired
+					// count timeouts) run after both CQEs post.
 					if fromTimer {
 						masterRef := r.vfsfd.TryIncRef()
 						r.registry.submitContCtx(supervisorContext(r.k), func(cctx context.Context) {
-							req.finalizeMasterThen(cctx, master, res)
+							var q followUpQueue
+							req.finalizeMasterThen(cctx, master, res, &q)
+							r.runFollowUpsAndDrop(cctx, false, q)
 							if masterRef {
 								r.decRefNoRelease()
 							}
 						})
 						return
 					}
-					req.finalizeMasterThen(ctx, master, res)
+					var q followUpQueue
+					req.finalizeMasterThen(ctx, master, res, &q)
+					if !q.empty() || q.hasDrops() {
+						r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), false, q)
+					}
 					return
 				} else if wctx := master.workerCtx.Load(); wctx != nil {
 					wctx.Interrupt()

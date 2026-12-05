@@ -490,3 +490,84 @@ func TestIOUringSendZCCancelOnNonSQPollOffloadsCountTimeoutFollowUp(t *testing.T
 		t.Fatalf("stats after the follow-ups = %+v, want nothing inflight", st)
 	}
 }
+
+// TestIOUringLinkTimeoutExpiryPostsTimeoutBeforeMasterFollowUps lets a real
+// LINK_TIMEOUT expire on a READ parked on an empty pipe. The master's
+// follow-ups, a hard-linked successor or a count TIMEOUT that the master
+// CQE fires, must post after the LINK_TIMEOUT CQE, as Linux posts both
+// CQEs of io_req_task_link_timeout before any follow-up runs.
+func TestIOUringLinkTimeoutExpiryPostsTimeoutBeforeMasterFollowUps(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count bool
+	}{
+		{name: "hardlink successor"},
+		{name: "count timeout", count: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := bootIOUringTestTask(t, "iouring-lt-expiry-followups")
+			h.run(t, func(task *kernel.Task) error {
+				return linkTimeoutExpiryFollowUpOrder(task, h.scratch, tc.count)
+			})
+		})
+	}
+}
+
+func linkTimeoutExpiryFollowUpOrder(task *kernel.Task, scratch hostarch.Addr, count bool) error {
+	ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+	if err != nil {
+		return err
+	}
+	ring := &taskRingHelper{task: task, ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
+	rPipe, _, err := makeFileOpsPipeFDs(task, scratch+2048, 0)
+	if err != nil {
+		return err
+	}
+	ts := linux.DurationToTimespec(2 * time.Millisecond)
+	tsAddr := scratch + 2100
+	if _, err := ts.CopyOut(task, tsAddr); err != nil {
+		return err
+	}
+	longTS := linux.DurationToTimespec(time.Minute)
+	longTSAddr := scratch + 2120
+	if _, err := longTS.CopyOut(task, longTSAddr); err != nil {
+		return err
+	}
+	bufAddr := scratch + 2160
+	wantMaster := -int32(linuxerr.ECANCELED.Errno())
+	wantTimeout := -int32(linuxerr.ETIME.Errno())
+
+	for round := range linkTimeoutExpiryRounds {
+		var sqes []rawIOUringSQE
+		want := []uint64{1, 2, 3}
+		if count {
+			// A count=1 TIMEOUT fires on the master CQE.
+			sqes = append(sqes, rawIOUringSQE{opcode: linux.IORING_OP_TIMEOUT, addr: uint64(longTSAddr), length: 1, off: 1, userData: 10})
+			want = []uint64{1, 2, 10}
+		}
+		lt := rawIOUringSQE{opcode: linux.IORING_OP_LINK_TIMEOUT, addr: uint64(tsAddr), length: 1, userData: 2}
+		if !count {
+			// The LINK_TIMEOUT's IO_LINK carries the chain on to the NOP.
+			lt.flags = linux.IOSQE_IO_LINK
+		}
+		sqes = append(sqes,
+			rawIOUringSQE{opcode: linux.IORING_OP_READ, flags: linux.IOSQE_IO_HARDLINK, fd: rPipe, addr: uint64(bufAddr), length: 8, userData: 1},
+			lt,
+		)
+		if !count {
+			sqes = append(sqes, rawIOUringSQE{opcode: linux.IORING_OP_NOP, userData: 3})
+		}
+		if err := ring.submitBatch(sqes); err != nil {
+			return err
+		}
+		cqes, err := ring.waitN(3)
+		if err != nil {
+			return fmt.Errorf("round %d: %w", round, err)
+		}
+		got := []uint64{cqes[0].UserData, cqes[1].UserData, cqes[2].UserData}
+		if got[0] != want[0] || got[1] != want[1] || got[2] != want[2] || cqes[0].Res != wantMaster || cqes[1].Res != wantTimeout {
+			return fmt.Errorf("round %d: CQEs = %+v, want user data %v with master %d then LINK_TIMEOUT %d", round, cqes, want, wantMaster, wantTimeout)
+		}
+	}
+	return nil
+}
