@@ -18,7 +18,6 @@ import (
 	"reflect"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -246,13 +245,10 @@ func (r *Ring) postRemoteCQE(ctx context.Context, cqe linux.IOUringCqe) error {
 		r.wakeCQWaiters()
 		r.flushEventFDSignal(ctx, true)
 	}
+	// Fired count timeouts are follow-ups: they run on laneCont, never
+	// behind laneDrop (F-1).
 	if len(firedTimeouts) > 0 {
-		var fq followUpQueue
-		fq.appendFrom(firedTimeouts, nil, nil)
-		hasRef := r.vfsfd.TryIncRef()
-		r.registry.spawnAsync(func() {
-			r.runFollowUpsAndDrop(nil, hasRef, fq)
-		})
+		r.queueFiredTimeouts(firedTimeouts)
 	}
 	return nil
 }
@@ -364,60 +360,48 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 
 // futexWatchState coordinates a parked FUTEX_WAIT or FUTEX_WAITV watcher
 // goroutine with Request single-winner completion, teardown, and checkpoint
-// quiesce (M-3).
+// quiesce (Section 2.5).
 //
-// Quiesce invariant: ParkFutexWait registers futexWatchState in
-// Registry.futexWatchers before spawning the watcher goroutine, and the
-// watcher's outermost defer unregisters it and closes finishCh only after
-// finishFromIssuing returns. QuiesceForSave waits on every finishCh, so after
-// QuiesceForSave returns nil zero futex watcher goroutines remain alive to read
-// or write guest memory, ring memory, or request state.
-// futexWatchState handoff states enforce the R-1 single-watcher invariant:
-// at most one live ParkFutexWait watcher goroutine may exist for any Request
-// at any instant. If pauseFutexWatcherForSaveUntil times out before the old
-// watcher exits, it transitions handoff from Running to TimedOut without
-// setting req.futexPaused; rollback leaves the request owned by the old
-// watcher, which either completes a delivered wake or re-arms after exiting.
-const (
-	futexHandoffRunning     uint32 = 0
-	futexHandoffTimedOut    uint32 = 1
-	futexHandoffWatcherDone uint32 = 2
-)
+// Invariant W-1: no caller waits for a futex watcher. A caller that claims
+// req from reqWaiting detaches req.futexWS under Ring.mu, stores its
+// continuation in cont, and closes stopCh. The watcher runs fm.WaitComplete
+// and then cont, so a contended futex bucket delays only the watcher.
+//
+// Invariant R-1: at most one live watcher exists for a Request. A paused or
+// rolled-back request re-arms only after its watcher has detached.
+type futexWatchState struct {
+	req      *Request
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	waitv    bool
+
+	// cont is the continuation of the caller that claimed req from
+	// reqWaiting. It is written before stopCh closes and read by the
+	// watcher after stopCh closes. woken and idx report a wake that the
+	// watcher received.
+	cont func(ctx context.Context, woken bool, idx int)
+}
+
+// settle stores cont and wakes the watcher without waiting for it. The
+// caller claimed ws.req from reqWaiting and detached ws under Ring.mu.
+func (s *futexWatchState) settle(cont func(ctx context.Context, woken bool, idx int)) {
+	s.cont = cont
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+}
 
 // testFutexWatcherHook is an optional test-only synchronization hook invoked
 // inside the ParkFutexWait watcher goroutine after waitFutexChannels returns.
 // Production code leaves it nil.
 var testFutexWatcherHook func()
 
-type futexWatchState struct {
-	req      *Request
-	stopOnce sync.Once
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	finishCh chan struct{}
-	waitv    bool
-
-	handoff atomicbitops.Uint32
-
-	// woken and wokenIdx are written by the watcher goroutine before closing
-	// doneCh and read by QuiesceForSave only after <-finishCh completes.
-	woken    bool
-	wokenIdx int
-}
-
-func (s *futexWatchState) stopAndWait() {
-	s.stopOnce.Do(func() {
-		close(s.stopCh)
-	})
-	<-s.doneCh
-}
-
 // ParkFutexWait parks req in reqWaiting while watching waiters registered in
 // fm. When any waiter wakes, all waiters are unqueued via fm.WaitComplete
 // before req completes with 0 (when waitv is false) or the woken index (when
-// waitv is true). Cancellation, task exit, and Ring.Release close stopCh and
-// wait until all waiters are unqueued before releasing req.id.mm and calling
-// Ring.inflightWG.Done (Invariant I5 and Off-Task Ring Lifetime Invariant B-1).
+// waitv is true). A caller that claims req instead settles it through
+// futexWatchState.settle; the watcher then unqueues the waiters and runs that
+// continuation, which publishes req under capNoBlock (W-1).
 //
 // Precondition: caller owns req in reqIssuing state and every waiter in
 // waiters has been prepared via fm.WaitPrepare with target.
@@ -426,58 +410,57 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		return Result{Err: linuxerr.EINVAL}
 	}
 	if req.cancelled.Load() != 0 {
-		for _, w := range waiters {
-			fm.WaitComplete(w, target)
-		}
-		return Result{Err: linuxerr.ECANCELED}
+		res := Result{Err: linuxerr.ECANCELED}
+		return req.unwindFutexWait(ctx, fm, target, waiters, &res)
 	}
 
 	ws := &futexWatchState{
-		req:      req,
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
-		finishCh: make(chan struct{}),
-		waitv:    waitv,
+		req:    req,
+		stopCh: make(chan struct{}),
+		waitv:  waitv,
 	}
-	req.futexWS = ws
-	req.futexPaused = false
-	req.waitCleanup = func(_ context.Context) {
-		ws.stopAndWait()
-	}
-
-	if !req.tryWaitFromIssuing() {
-		req.futexWS = nil
-		req.waitCleanup = nil
-		for _, w := range waiters {
-			fm.WaitComplete(w, target)
-		}
-		return Result{Parked: true}
-	}
-
-	sctx := req.SupervisorContext()
 	r := req.ring
+	sctx := req.SupervisorContext()
 	var reg *Registry
 	if r != nil {
 		reg = r.registry
 	}
-	reg.registerFutexWatcher(ws)
-	go func() {
-		defer func() {
-			reg.unregisterFutexWatcher(ws)
-			close(ws.finishCh)
-		}()
+	r.setFutexWatch(req, ws, false)
+	if !req.tryWaitFromIssuing() {
+		r.setFutexWatch(req, nil, false)
+		req.unwindFutexWait(ctx, fm, target, waiters, nil)
+		return Result{Parked: true}
+	}
+	// Invariant Q-3: a watcher that parks while a checkpoint quiesce lasts
+	// pauses itself, as armTimeout and armLinkTimeout pause their timers.
+	// req is published in reqWaiting with ws before this read, so either
+	// the read sees the quiesce bit, or every pauseFutexWaits pass of that
+	// quiesce starts later and finds req. No window remains in which a
+	// quiesce waits out its deadline on an unsettled watcher.
+	if reg.isQuiescing() && req.tryEnterIssuingFromWaiting() {
+		if claimed := r.takeFutexWatch(req); claimed != nil {
+			claimed.settle(func(ctx context.Context, woken bool, idx int) {
+				r.pauseFutexWait(ctx, req, claimed.waitv, woken, idx)
+			})
+		} else {
+			req.tryWaitFromIssuing()
+		}
+	}
+	// A claimer may settle ws before the watcher starts; the watcher then
+	// sees stopCh closed and runs the continuation.
+	reg.spawn(goroutineFutexWatcher, func() {
 		woken, wokenIdx := waitFutexChannels(waiters, ws.stopCh)
 		if hook := testFutexWatcherHook; hook != nil {
 			hook()
 		}
-		// Unqueue every waiter while req.id.mm is pinned (finalizeCollect
-		// waits on ws.doneCh before detaching req.id.mm).
+		// Unqueue every waiter while req.id.mm is pinned: req stays on
+		// Ring.inflight until this watcher publishes it.
 		for _, w := range waiters {
 			fm.WaitComplete(w, target)
 		}
 		// If stopCh raced with a delivered FUTEX_WAKE, Go select may pick
 		// stopCh even though a waiter channel already received a wake. Probe
-		// every waiter channel non-blockingly so QuiesceForSave never drops a
+		// every waiter channel non-blockingly so a pause never drops a
 		// delivered wake (M-3).
 		if !woken {
 			for i, w := range waiters {
@@ -492,36 +475,18 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 				}
 			}
 		}
-		ws.woken = woken
-		ws.wokenIdx = wokenIdx
 		if woken && req.tryEnterIssuingFromWaiting() {
-			req.futexWS = nil
-			req.waitCleanup = nil
-			var resVal int32
-			if waitv {
-				resVal = int32(wokenIdx)
-			}
-			ws.handoff.Store(futexHandoffWatcherDone)
-			close(ws.doneCh)
-			req.finishFromIssuing(sctx, Result{Res: resVal}, true)
+			r.setFutexWatch(req, nil, false)
+			req.finishFromIssuing(sctx, futexWokenResult(waitv, wokenIdx), true)
 			return
 		}
-		close(ws.doneCh)
-		if prev := ws.handoff.Swap(futexHandoffWatcherDone); prev == futexHandoffTimedOut && r != nil && reg != nil {
-			// pauseFutexWatcherForSaveUntil timed out and rolled back without
-			// marking req.futexPaused. Spawn a tracked helper that waits for
-			// ws.finishCh (strictly after ws unregisters) before re-arming req,
-			// preserving the single-watcher invariant (R-1).
-			hasRef := r.vfsfd.TryIncRef()
-			reg.spawnAsync(func() {
-				if hasRef {
-					defer r.vfsfd.DecRef(sctx)
-				}
-				<-ws.finishCh
-				rearmTimedOutFutexRequest(sctx, r, req, ws)
-			})
+		// A claimer owns req. It stores its continuation before it closes
+		// stopCh.
+		<-ws.stopCh
+		if cont := ws.cont; cont != nil {
+			cont(sctx, woken, wokenIdx)
 		}
-	}()
+	})
 
 	if req.cancelled.Load() != 0 {
 		if fromSQPoll {
@@ -530,6 +495,76 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 			req.cancel(ctx)
 		}
 	}
+	return Result{Parked: true}
+}
+
+// futexWokenResult returns the result of a futex wait woken at waiter idx.
+func futexWokenResult(waitv bool, idx int) Result {
+	if waitv {
+		return Result{Res: int32(idx)}
+	}
+	return Result{}
+}
+
+// unwindFutexWait unqueues prepared waiters of req and returns *res before
+// req parks. A nil res publishes nothing, for a caller that no longer owns
+// req.
+func (req *Request) unwindFutexWait(ctx context.Context, fm *futex.Manager, target futex.Target, waiters []*futex.Waiter, res *Result) Result {
+	return req.runFutexUnwind(ctx, res != nil, func() Result {
+		for _, w := range waiters {
+			fm.WaitComplete(w, target)
+		}
+		if res == nil {
+			return Result{Parked: true}
+		}
+		return *res
+	})
+}
+
+// UnwindFutexWaitv unqueues the waiters that a FUTEX_WAITV prepared before
+// one entry failed with fail. If a waiter was woken first, req completes with
+// its index instead, as Linux kernel/futex/waitwake.c:futex_unqueue_multiple
+// does.
+//
+// Precondition: caller owns req in reqIssuing state and every waiter in
+// waiters has been prepared via fm.WaitPrepare with target.
+func (req *Request) UnwindFutexWaitv(ctx context.Context, fm *futex.Manager, target futex.Target, waiters []*futex.Waiter, fail Result) Result {
+	return req.runFutexUnwind(ctx, true, func() Result {
+		wokenIdx := -1
+		for j, w := range waiters {
+			fm.WaitComplete(w, target)
+			if wokenIdx < 0 {
+				select {
+				case <-w.C:
+					wokenIdx = j
+				default:
+				}
+			}
+		}
+		if wokenIdx >= 0 {
+			return Result{Res: int32(wokenIdx)}
+		}
+		return fail
+	})
+}
+
+// runFutexUnwind runs unwind, which calls fm.WaitComplete and returns req's
+// result. fm.WaitComplete takes the futex bucket mutex, which another
+// process can hold across a blocking fault. A capNoBlock or capCont caller
+// therefore queues unwind and, if publish, the publication of its result on
+// laneDrop and returns Parked; req stays in reqIssuing on Ring.inflight
+// until that job publishes it (Section 2.5 step 5). A task, worker, or drop
+// caller unwinds inline and returns the result.
+func (req *Request) runFutexUnwind(ctx context.Context, publish bool, unwind func() Result) Result {
+	if kind := callerCap(ctx).kind; (kind != capNoBlock && kind != capCont) || req.ring == nil {
+		return unwind()
+	}
+	req.ring.registry.submitDrop(req.SupervisorContext(), func(dctx context.Context) {
+		res := unwind()
+		if publish {
+			req.finishFromIssuing(dctx, res, true)
+		}
+	})
 	return Result{Parked: true}
 }
 
@@ -577,9 +612,7 @@ func (req *Request) ArmThreadGroupWait(tg *kernel.ThreadGroup, mask waiter.Event
 	req.waitCB.req = req
 	req.waitTG = tg
 	req.waitMask = mask
-	req.waitEntry.Init(&req.waitCB, mask)
-	tg.EventRegisterChildren(&req.waitEntry)
-	req.waitRegistered.Store(1)
+	req.registerGatedChildWaiter(tg, mask)
 	return nil
 }
 

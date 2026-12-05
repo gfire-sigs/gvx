@@ -302,13 +302,14 @@ func TestTimeoutCountFiresInOrder(t *testing.T) {
 	armTestTimeout(t, r, 522, 30*time.Second, 2, 0)
 
 	// 1st NOP triggers only count=1 (501); 501's own CQE must not advance
-	// count timeouts toward 502.
+	// count timeouts toward 502. Without a task, the submitter has
+	// capNoBlock, so fired count timeouts complete on laneCont.
 	g.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 1})
 	g.storeWord(params.SqOff.Tail, 1)
 	if n, err := r.submitWithContext(ctx, nil, 1); err != nil || n != 1 {
 		t.Fatalf("submit NOP 1 = (%d, %v)", n, err)
 	}
-	cqes := readAllCQEs(t, r, g)
+	cqes := waitForCQEs(t, r, g, 2, 5*time.Second)
 	if len(cqes) != 2 || cqes[0].UserData != 1 || cqes[1].UserData != 501 || cqes[1].Res != 0 {
 		t.Fatalf("after 1st NOP: cqes = %+v, want [1(0), 501(0)]", cqes)
 	}
@@ -319,7 +320,7 @@ func TestTimeoutCountFiresInOrder(t *testing.T) {
 	if n, err := r.submitWithContext(ctx, nil, 1); err != nil || n != 1 {
 		t.Fatalf("submit NOP 2 = (%d, %v)", n, err)
 	}
-	cqes = readAllCQEs(t, r, g)
+	cqes = waitForCQEs(t, r, g, 3, 5*time.Second)
 	if len(cqes) != 3 || cqes[0].UserData != 2 || cqes[1].UserData != 502 || cqes[2].UserData != 522 {
 		t.Fatalf("after 2nd NOP: cqes = %+v, want [2, 502, 522]", cqes)
 	}
@@ -330,7 +331,7 @@ func TestTimeoutCountFiresInOrder(t *testing.T) {
 	if n, err := r.submitWithContext(ctx, nil, 1); err != nil || n != 1 {
 		t.Fatalf("submit NOP 3 = (%d, %v)", n, err)
 	}
-	cqes = readAllCQEs(t, r, g)
+	cqes = waitForCQEs(t, r, g, 2, 5*time.Second)
 	if len(cqes) != 2 || cqes[0].UserData != 3 || cqes[1].UserData != 503 || cqes[1].Res != 0 {
 		t.Fatalf("after 3rd NOP: cqes = %+v, want [3(0), 503(0)]", cqes)
 	}

@@ -99,6 +99,7 @@ func onTaskExit(t *kernel.Task) {
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
+		r.closeSQPollAdmission(t, false)
 		r.cancelTaskRequests(sctx, t, false)
 		r.onSQPollTaskExit(sctx, t)
 		r.vfsfd.DecRef(sctx)
@@ -132,6 +133,9 @@ func onTaskExec(t *kernel.Task) {
 	tc := reg.lookupTaskCtx(t)
 	var regRings []*vfs.FileDescription
 	if tc != nil {
+		// Publish the exec before the ring sweep so a request bound
+		// earlier is either swept or refused at admission (LC-6).
+		tc.execGen.Add(1)
 		drained := tc.drainAllWithoutExit()
 		for _, req := range drained {
 			if req.ring != nil && req.ring.vfsfd.TryIncRef() {
@@ -144,6 +148,7 @@ func onTaskExec(t *kernel.Task) {
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
+		r.closeSQPollAdmission(t, true)
 		r.cancelTaskRequests(sctx, t, true)
 		r.onSQPollTaskExec(sctx, t)
 		r.vfsfd.DecRef(sctx)

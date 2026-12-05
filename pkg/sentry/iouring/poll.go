@@ -259,11 +259,10 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 	if !isRing {
 		req.waitEventFD, _ = req.file.Impl().(*eventfd.EventFileDescription)
 	}
-	req.waitEntry.Init(&req.waitCB, waitMaskWithUringWake(pa.pollMask, req.waitEventFD))
+	waitMask := waitMaskWithUringWake(pa.pollMask, req.waitEventFD)
 
 	if isRing {
-		_ = targetRing.EventRegister(&req.waitEntry)
-		req.waitRegistered.Store(1)
+		_ = req.registerGatedWaiter(targetRing, waitMask)
 		// Mutate pa.targetRing and req.file under r.mu because req is already
 		// visible on r.inflight to concurrent cancelCriteria.matches (Minor #10).
 		// Drop the strong VFS reference outside r.mu so closing the target ring
@@ -277,7 +276,7 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 			f.DecRef(ic.Ctx)
 		}
 	} else {
-		if err := req.file.EventRegister(&req.waitEntry); err != nil {
+		if err := req.registerGatedWaiter(req.file, waitMask); err != nil {
 			// Linux __io_arm_poll_handler completes an edge-triggered poll
 			// with the sampled mask when the file registers no waiter
 			// (fuse_dev_poll on an unmounted device reports EPOLLERR), so
@@ -287,7 +286,6 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 			}
 			return Result{Err: err}
 		}
-		req.waitRegistered.Store(1)
 	}
 
 	// Clear req.woken before testing readiness so only wakes arriving after
@@ -521,17 +519,15 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 
 	target.woken.Store(0)
 	target.waitCB.req = target
-	target.waitEntry.Init(&target.waitCB, waitMaskWithUringWake(pa.pollMask, target.waitEventFD))
+	waitMask := waitMaskWithUringWake(pa.pollMask, target.waitEventFD)
 
 	if pa.targetRing != nil {
-		_ = pa.targetRing.EventRegister(&target.waitEntry)
-		target.waitRegistered.Store(1)
+		_ = target.registerGatedWaiter(pa.targetRing, waitMask)
 	} else if target.file != nil {
-		if err := target.file.EventRegister(&target.waitEntry); err != nil {
+		if err := target.registerGatedWaiter(target.file, waitMask); err != nil {
 			finishTarget(Result{Err: err})
 			return Result{Res: 0}
 		}
-		target.waitRegistered.Store(1)
 	} else {
 		finishTarget(Result{Err: linuxerr.EBADF})
 		return Result{Res: 0}

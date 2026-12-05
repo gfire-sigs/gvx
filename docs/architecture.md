@@ -314,6 +314,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `hvf` shared VM (`vmGlobal`) | `platform/hvf` | XNU permits one VM per process; platforms reference-count it with separate page tables. |
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
 | Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `extLockdownRecvMsgFD`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown (`ErrLockdownActive` on incompatible spawns), or `CapDebug` logging. |
+| `io_uring` test hooks (`test*Hook` function variables) and `quiesceMaxPasses` | `pkg/sentry/iouring` | Only package tests set them; production code leaves each hook nil and the pass bound at 16. They hold no guest-visible state. |
 | Code-only task hook slices (`RegisterTaskExitHook`, `RegisterTaskExecHook`) | `pkg/sentry/kernel` | Appended during `init` only; callbacks carry no per-sandbox mutable state and dispatch against the exiting or execing `kernel.Task`. |
 | Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
@@ -393,7 +394,7 @@ Integration evidence covers commit `f3b7ef4` (post-upstream `90a2f3f7`) across f
 
 ### 4.5 The gVisor Static Analyzers (`tools/gvisorlint`)
 
-`scripts/gvisorlint.sh` runs `checklocks`, `checkconst`, and `checklinkname` via `go vet` across all five targets. Fix real lock-order or field-guard bugs first. Add `// +checklocksforce:` or `// +checklocksignore:` only with justification when SSA cannot prove a valid lock path. `tools/gvisorlint/baseline.txt` records accepted upstream findings only.
+`scripts/gvisorlint.sh` runs `checklocks`, `checkconst`, `checklinkname`, and the `gvx` analyzer `checkquiesce` via `go vet` across all five targets. `checkquiesce` rejects untracked goroutines, timers, and foreign callback registrations in the `io_uring` engine and opcode files. It also rejects a `blocker` value minted outside `Shutdown`, so only `Shutdown` joins engine goroutines without a deadline. Fix real lock-order or field-guard bugs first. Add `// +checklocksforce:` or `// +checklocksignore:` only with justification when SSA cannot prove a valid lock path. `tools/gvisorlint/baseline.txt` records accepted upstream findings only.
 
 ### 4.6 Native State Code Generator (`tools/gostateify`)
 

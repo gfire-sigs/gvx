@@ -163,7 +163,7 @@ M1 lists `pkg/sentry/iouring tier1` in `tools/gostateify/packages.txt`, so `./sc
 
 ## 3. Execution Model
 
-The engine executes every request on one of four sites and never runs an opcode body inside a wake callback. This section defines the request lifecycle, execution sites, task-work delivery, identity capture, workers, and task lifecycle events.
+The engine executes every request on one of four sites and never runs an opcode body inside a wake callback. This section defines the request lifecycle, execution sites, task-work delivery, identity capture, workers, task lifecycle events, the lifecycle pool, and ring teardown.
 
 ### 3.1 Request Lifecycle
 
@@ -266,16 +266,68 @@ A held memory manager keeps the address space alive after the owner exits or cal
 
 Workers are short-lived goroutines, one per running request, bounded by a per-sandbox semaphore (`Limits.MaxWorkers`, default 64) and an optional per-ring cap from `IORING_REGISTER_IOWQ_MAX_WORKERS`. Requests above the cap wait in a FIFO queue. Workers are not counted in `TaskSet.aioGoroutines`, so `Kernel.Pause` never waits on a worker blocked in a FIFO open. `QuiesceForSave` drains them instead (Section 9). A worker posts its CQE directly and moves a linked successor to the owner's task work or to the worker queue.
 
+Workers run guest bodies only. Work that cancels, completes, or releases requests runs on the lifecycle pool (Section 3.7), so guest bodies blocked in every worker slot cannot delay it.
+
 ### 3.6 Task Exit, Exec, and Fork
 
 `Task.taskWork` is dropped when a task exits, so pending retries of an exiting owner need an explicit hook. `kernel.RegisterTaskExitHook` registers an engine hook called from `task_run.go` when `runState` becomes nil, before the goroutine leaves `runningGoroutines`. The engine hook marks the task's `taskCtx` exited, drains queued task work, cancels every request that the task owns across all live rings of the sandbox, posts `ECANCELED` CQEs that other tasks observe, and prunes the idle `taskCtx`. Requests whose target descriptor is an `io_uring` file are refused with `EINVAL` unless the opcode explicitly permits ring targets, preventing ring-on-ring reference cycles.
 
 | Event | Engine Behavior |
 | :--- | :--- |
-| Owner exit | Exit hook cancels armed, queued, and waiting requests and interrupts running workers. SQPOLL transfers task-bound ownership only to a live task sharing the creator's address space and descriptor table, cancelling orphaned requests with `ECANCELED`. |
-| `execve` | Ring descriptors close by default (`O_CLOEXEC`); requests that survive complete with `ECANCELED` when task work detects the new memory manager. |
+| Owner exit | Exit hook cancels armed, queued, and waiting requests and interrupts running workers. It never waits for a worker, a futex watcher, or a poller. SQPOLL transfers task-bound ownership only to a live task sharing the creator's address space and descriptor table, cancelling orphaned requests with `ECANCELED`. |
+| `execve` | Ring descriptors close by default (`O_CLOEXEC`). The exec hook increments the owner's `taskCtx.execGen` and then cancels surviving requests. Admission refuses a request bound to an older generation, so a linked successor never issues in the new image. |
 | `fork` | The child shares the ring descriptor; the child owns the requests it submits; `SINGLE_ISSUER` rings return `EEXIST` to the child. Registered buffers keep resolving through the registering memory manager, as Linux pinned pages do. |
-| Ring close | `Release` cancels all requests, interrupts workers, stops SQPOLL, and frees ring memory when the last request drops its ring reference. |
+| Ring close | `Release` signals the SQPOLL poller to stop, cancels every request, and returns without a wait (Section 3.8). The actor that drops the last teardown reference frees ring memory. |
+
+Exit and `execve` publish revocation facts before they sweep `Ring.inflight` (Invariant LC-6). Every admission calls `revokedLocked` under `Ring.mu`. `admitLocked` covers a submission, a promoted link successor, and a `LINK_TIMEOUT` arm. `dispatchChain`, the SQPOLL task-bound handoff (`enqueueTaskBound`), and inline link promotion (`completeInlineSubmitterBatch`) call it directly. A refused request cancels its chain with `ECANCELED`, as the sweep would have done. Each fact below is monotonic.
+
+| Revocation Fact | Publisher | Refused Requests |
+| :--- | :--- | :--- |
+| `Ring.closed` | `Release` (`cancelForRelease`) | Every request. |
+| `taskCtx.execGen` differs from `Request.submitExecGen` | Exec hook, before its sweep | Every request bound to the owner before the `execve`. |
+| Owner `taskCtx` exited | Exit hook, before its sweep | Requests that may not survive a thread exit (`survivesTaskExitLocked`). |
+| `Ring.sqPollAdmissionClosed` | `closeSQPollAdmission`, when the creator thread group execs or has no task left that is not exiting | Requests whose chain pins the creator thread group (`chainPinsThreadGroupLocked`). |
+
+An SQPOLL inline issue never joins `Ring.inflight`, so the poller runs `sqPollInlineRevoked` after classification instead. Once SQPOLL admission is closed, it refuses a request that would borrow the batch's creator memory manager or descriptor table. It also refuses one that holds a transient pin, such as the fixed-buffer memory manager (`bufMM`) that `Prep` takes.
+
+`execGen`, `submitExecGen`, and `sqPollAdmissionClosed` are `nosave` fields. `PrepareAfterRestore` sets `sqPollAdmissionClosed` again for a ring whose poller stopped or died before the save. Section 15.4 lists the cases that revocation does not cover yet.
+
+### 3.7 Lifecycle Pool and Execution Capabilities
+
+Off-task lifecycle work runs on `lifecyclePool` (`pool.go`), one per sandbox. That work covers follow-ups that a callback or poller cannot run inline, memory manager and descriptor table releases, and file drops. Each lane starts workers on demand through `goroutineTracker.spawn`. An idle worker exits after 10 ms (`poolIdleTimeout`). A job never waits for another engine goroutine or pool job, so a wedged `laneDrop` never delays `laneCont` or `lanePin`.
+
+| Lane | Workers | Idle Workers | Jobs |
+| :--- | ---: | ---: | :--- |
+| `laneCont` | 4 | 1 | Non-blocking continuations in FIFO order: follow-ups, link successors, and timer publication. |
+| `lanePin` | 8 | 1 | Memory manager releases (`mmQueue`) ahead of descriptor table releases (`fdtQueue`). At most 6 workers run `fdtQueue` jobs, so 2 stay free for memory managers. |
+| `laneDrop` | 32 | 2 | File drops, ring teardown with registered files, SQPOLL creator references, and futex re-arms. Each job runs under an abortable `dropContext`. |
+
+An `execCap` (`execcap.go`) states what the calling goroutine may block on when it drops request references. `callerCap` is its only source. It compares the goroutine ID with the owner of the context, so a context passed to another goroutine yields `capNoBlock`.
+
+| Capability | Goroutine | Drop Rule |
+| :--- | :--- | :--- |
+| `capNoBlock` | Pollers, foreign callbacks, exit and exec hooks, `Ring.Release`, and the checkpoint goroutine | Sends memory managers and descriptor tables to `lanePin` and other drops to `laneDrop`. |
+| `capTask` | The task goroutine named by the context | Drops inline; a signal or `Kernel.Pause` interrupts a blocking release. |
+| `capDrop` | A `lanePin` or `laneDrop` worker that owns the `dropContext` | Drops references that are not the last inline. Sends a last memory manager or descriptor table to `lanePin`, and drops the rest inline under that context. |
+| `capWorker` | The `workerPool` goroutine of the request attempt | Drops references that are not the last, and the files of a regular-file request, inline. Sends a last memory manager or descriptor table to `lanePin` and other file drops to `laneDrop`. |
+| `capCont` | A `laneCont` worker | Runs follow-ups inline but drops like `capNoBlock`, so a lingering socket never holds `laneCont`. |
+
+`PreQuiesceForSave`, `QuiesceForSave`, and `Shutdown` call `abortDrops`, which interrupts every `dropContext` wait, such as a `SO_LINGER` close. `ResumeAfterSave` reopens drops before it reopens foreign callbacks, so a drop never starts under the abort of an ended quiesce.
+
+### 3.8 Ring Teardown
+
+`Ring.Release` never waits for a worker, a futex watcher, a task-work notifier, or the SQPOLL poller. A task reaches it from `close`, `dup2`, `close_range`, `munmap`, exit, `execve`, and registered ring descriptor drops. A wait there would hold up `Kernel.Pause` behind a host call. Linux defers the blocking part of ring exit to `io_ring_exit_work` in the same way.
+
+1. `Release` counts a pending teardown in `Registry.teardownRings`.
+2. It signals the SQPOLL poller to stop (`stopSQPollNoWait`).
+3. It sets `Ring.closed` and cancels every inflight request with the supervisor context (`cancelForRelease`).
+4. It closes task-work notification and drops the base teardown reference.
+
+`Ring.teardownRefs` counts a base reference, one per inflight request, one per active task-work notifier, and one per active SQPOLL poller (Invariant T-1). `releaseResources` runs exactly once, after the last reference drops. It runs inline in `Release` only when the fixed file table holds no file (`releaseInlineSafe`). Otherwise the last actor queues it on `laneDrop`. A follow-up that runs after teardown posts nothing, because `Ring.closed` is already set.
+
+`releaseResources` releases SQPOLL creator references (FS context and namespaces) on `laneDrop` unless it already runs there. A `lanePin` worker can run `Release` inline when a descriptor table drops the last ring reference. An inline creator drop there would hold a reserved slot. An SQPOLL ring returns its `MaxRings` and `MaxSQPollRings` slots only after its poller exits. The slot bounds live poller goroutines, as Linux `io_ring_exit_work` frees the ring asynchronously.
+
+`Shutdown` is the only caller that joins the SQPOLL poller (`stopSQPoll`). It also still waits on `Ring.inflightWG` (Section 15.2).
 
 ---
 
@@ -388,10 +440,14 @@ Ordering obeys Linux semantics. The engine stores successors on the predecessor 
 | `IOSQE_IO_DRAIN` | The request waits until all earlier requests complete; later submissions wait behind it. |
 | `IORING_OP_TIMEOUT` | Completes with `ETIME` at expiry, or with `0` after `off` CQEs post. Supports `ABS`, `BOOTTIME`, `REALTIME`, `ETIME_SUCCESS`, and `MULTISHOT` (`off` repetitions, 0 for infinite). |
 | `IORING_OP_TIMEOUT_REMOVE` | Removes a timeout (`ECANCELED` CQE for it), or re-arms it with `IORING_TIMEOUT_UPDATE` or `IORING_LINK_TIMEOUT_UPDATE`. |
-| `IORING_OP_LINK_TIMEOUT` | Arms when its predecessor leaves the issue site unfinished. Expiry cancels the predecessor (`ECANCELED`, or `EINTR` for a started worker) and posts `ETIME`; earlier completion posts `ECANCELED` for the timeout. |
-| `IORING_OP_ASYNC_CANCEL` | Matches by `user_data` (default), descriptor (`FD`, `FD_FIXED`), opcode (`OP`), any request (`ANY`), and all matches (`ALL`). Returns `0`, a count with `ALL` or `ANY`, `ENOENT`, or `EALREADY` for a running worker. That worker posts `ECANCELED` when it unwinds with zero progress. It posts `EINTR` after a side-effect mark (Section 9.2.3). |
-| `REGISTER_SYNC_CANCEL` | Same match rules; the caller blocks until the targets complete or the timeout returns `ETIME`. |
+| `IORING_OP_LINK_TIMEOUT` | Arms when its predecessor leaves the issue site unfinished. Expiry cancels the predecessor (`ECANCELED`, or `EINTR` for a started worker) and posts `ETIME`, or `1` when the predecessor is a `FUTEX_WAIT`, `FUTEX_WAITV`, or `WAITID`. Earlier completion posts `ECANCELED` for the timeout. |
+| `IORING_OP_ASYNC_CANCEL` | Matches by `user_data` (default), descriptor (`FD`, `FD_FIXED`), opcode (`OP`), any request (`ANY`), and all matches (`ALL`). Returns `0`, a count with `ALL` or `ANY`, `ENOENT`, or `EALREADY` for a running worker. A single `FUTEX_WAIT`, `FUTEX_WAITV`, or `WAITID` target returns `1`, as Linux `io_futex_cancel` and `io_waitid_cancel` return their count. That worker posts `ECANCELED` when it unwinds with zero progress. It posts `EINTR` after a side-effect mark (Section 9.2.3). |
+| `REGISTER_SYNC_CANCEL` | Same match rules; the caller blocks until the targets complete or the timeout returns `ETIME`. It also waits, interruptibly, until each won futex target leaves `Ring.inflight`, so that CQE posts before the call returns. |
 | `REGISTER_CLOCK` | Selects `CLOCK_MONOTONIC` or `CLOCK_BOOTTIME` for enter waits and relative timeouts. |
+
+When a cancellation claims its target, the target CQE posts before the CQE of the `ASYNC_CANCEL`, `POLL_REMOVE`, or `LINK_TIMEOUT` that claimed it. A futex target publishes from its watcher after `fm.WaitComplete`, which can wait on a contended futex bucket. The claimer then parks as a `partner` of that target (`partner.go`). The last target to publish posts the partner CQE in its own `Ring.mu` section, right after its own CQE. The orders are `[target, ASYNC_CANCEL]` and `[master, LINK_TIMEOUT, LINK_TIMEOUT_UPDATE]`.
+
+Follow-ups (link successors and count `TIMEOUT` requests) of a master and its `LINK_TIMEOUT` run after both CQEs post. A task, a worker, or a `laneCont` worker runs follow-ups inline. A poller, a foreign callback, a timer, or `Ring.Release` queues them on `laneCont`.
 
 ---
 
@@ -409,11 +465,17 @@ A Linux SQPOLL thread is a kernel thread that shares the creator's files, memory
 
 `IORING_SETUP_SQ_AFF` requires `IORING_SETUP_SQPOLL` (`EINVAL` otherwise), validates `sq_thread_cpu` against the online CPU count, and does not place the goroutine. `IORING_SETUP_ATTACH_WQ` validates that `wq_fd` names a ring of the same sandbox (`ENXIO` for an invalid descriptor or `EINVAL` for a non-ring descriptor) and shares worker accounting. A sandbox holds at most `Limits.MaxSQPollRings` SQPOLL rings; the next request returns `EPERM`. SQPOLL and worker goroutines consume host CPU outside the `cpu.max` enforcement of guest tasks, which the limits bound.
 
+The poller reads the creator identity through an `sqIdentity` snapshot (`mm`, `fdTable`, `gen`, `live`) taken under `sqPoll.mu`. Every stop and every clear of the creator pointers increments `gen`. A task matches the creator only when the snapshot is live and names its memory manager and descriptor table (`matchesTaskSelf`, `matchesTaskOther`). `EnterSQPoll` and `waitSQSpace` read this snapshot and stop a dead poller with `stopSQPollNoWait`.
+
+`sqPoll.pollerActive` counts poller goroutines from their spawn to their exit defer. A paused poller that has not exited yet and the poller that `resumeSQPoll` spawned behind it can both count. The stopper or exit defer that sees the poller stopped with `pollerActive == 0` clears the creator pointers (Invariant M-7). Each active poller holds one teardown reference (Section 3.8).
+
+When the creator thread group execs, or loses its last task that is not exiting, `closeSQPollAdmission` sets `Ring.sqPollAdmissionClosed` before the sweep. A batch request either joins `Ring.inflight` first and is swept, or is refused (Section 3.6). The batch also stops between chains once admission closes, ahead of the poller stop that follows the sweep. A rejected batch drops its memory manager and descriptor table pins after `leaveBusy`, and its ring reference last.
+
 ---
 
 ## 8. Locks and Invariants
 
-The engine uses five locks of its own. The order below is total; a goroutine acquires locks only in increasing rank.
+The table orders the engine locks and the upstream locks that the engine takes while it holds one. The order is total; a goroutine acquires locks only in increasing rank.
 
 | Rank | Lock | Type | Protects |
 | ---: | :--- | :--- | :--- |
@@ -423,7 +485,8 @@ The engine uses five locks of its own. The order below is total; a goroutine acq
 | 4 | `waiter.Queue.mu` of a target file | upstream | Waiter entries of that file. |
 | 5 | `taskCtx.mu` | `sync.Mutex` | Pending task-work list and wait channel of one task. |
 | 6 | `Task.taskWorkMu` | upstream | `Task.taskWork`. |
-| Leaf | `Registry.mu`, `Ring.taskrunMu`, `workerPool.mu` | `sync.Mutex` | Sandbox ring set, `taskCtx` map, accounting; pending task-work count and `IORING_SQ_TASKRUN`; worker queue and semaphore. |
+| Leaf | `Registry.mu`, `Ring.taskrunMu`, `workerPool.mu`, `sqPoll.mu`, `goroutineTracker.mu` | `sync.Mutex` | Sandbox ring set, `taskCtx` map, accounting; pending task-work count and `IORING_SQ_TASKRUN`; worker queue and semaphore; SQPOLL state and creator identity; live engine goroutine counts. |
+| Leaf pair | `poolLane.mu`, then `lifecyclePool.mu` | `sync.Mutex` | Lane job queues and worker counts; pool drain and drop abort state. `poolLane.mu` precedes `lifecyclePool.mu`; both are otherwise leaves. |
 
 External locks obey these rules. `FDTable` and memory-manager locks are acquired only inside kernel calls made while the engine holds at most `submitMu` and `tableMu`. Timer callbacks can take `Ring.mu`, so the engine calls `ktime.Timer` methods only after it releases `Ring.mu`. The ring's own CQ queue is notified with no engine lock held. A goroutine never holds the locks of two rings; `MSG_RING` releases the source ring's locks before it locks the target.
 
@@ -471,6 +534,19 @@ func (r *Ring) notifyCompletions(ctx context.Context)
 | I7 | A readiness callback acquires only `taskCtx.mu` and `Task.taskWorkMu`. |
 | I8 | No goroutine holds locks of two rings. |
 
+The lifecycle invariants below bound every wait that a guest task, callback, poller, or pool worker can reach.
+
+| Invariant | Statement | Mechanical Check |
+| :--- | :--- | :--- |
+| LC-3 | Only `Shutdown` waits for engine goroutines or pool jobs without a deadline. It mints the only `blocker` value, which `goroutineTracker.waitIdle` and `lifecyclePool.waitIdle` require. Quiesce waits carry a deadline. | `checkquiesce` rejects a `blocker` literal outside `Shutdown`. |
+| LC-4 | `callerCap` is the only source of an `execCap`. A capability other than `capNoBlock` requires the caller to run on the goroutine that owns the context. | Review of `execcap.go`. |
+| LC-5 | After publication, `linkNext`, `linkTimeout`, `futexWS`, and `futexPaused` change only under `Ring.mu`, through the helpers in `graph.go` or inside an existing `Ring.mu` section. | `checklocks` annotations. |
+| LC-6 | Exit, `execve`, SQPOLL admission close, and `Release` publish monotonic revocation facts before they sweep `Ring.inflight`. Every admission calls `revokedLocked` under `Ring.mu`, and every SQPOLL inline issue calls `sqPollInlineRevoked` (Section 3.6). | Audit of `revokedLocked` and `sqPollInlineRevoked` callers. |
+| LC-7 | Off-task drops send memory managers and descriptor tables to `lanePin` and other drops to `laneDrop`. A `laneCont` worker drops no guest file inline. A `lanePin` worker that runs `Ring.Release` inline queues SQPOLL creator references on `laneDrop`. | Review of `execcap.go` and `releaseSQPollResources`. |
+| LC-8 | Every engine goroutine starts through `goroutineTracker.spawn` or `spawnWorker`. Every foreign callback registers through a wrapper in `callbacks.go` or `wait.go`. | `checkquiesce` rejects other `go` statements, timer constructors, and direct registrations. |
+| T-1 | `releaseResources` runs once, after the last teardown reference drops (Section 3.8). | Audit of `teardownRefs` increments and `decTeardownRef` calls. |
+| M-7 | Creator pointers of an SQPOLL ring clear only when the poller is stopped and `pollerActive == 0`. Readers use an `sqIdentity` snapshot (Section 7). | `checklocks` on `sqPoll.mu`. |
+
 ---
 
 ## 9. Checkpoint and Restore
@@ -482,15 +558,26 @@ func (r *Ring) notifyCompletions(ctx context.Context)
 
 ### 9.1 Two-Phase Quiesce and Foreign Callback Exclusion
 
-1. Before `Kernel.Pause`, `Sandbox.Checkpoint` calls `iouring.PreQuiesceForSave(ctx, k, 5*time.Second)`. It closes the worker dispatch gate and soft-interrupts each running body that Section 9.2 allows. It waits up to 5 s, so a stalled body fails before it stalls guest vCPUs.
-2. After `Kernel.Pause` and `Kernel.ReceiveTaskStatesChecked`, `Sandbox.Checkpoint` calls `iouring.QuiesceForSave(ctx, k, 500*time.Millisecond)` strictly before network and `rpcfs` quiescers. Every phase-2 wait (`beginQuiesceCallbacksUntil`, `pauseSQPollUntil`, `waitTaskWorkNotifyIdleUntil`, `waitTimerCallbacksIdleUntil`, `pauseFutexWatcherForSaveUntil`, `waitAsyncIdleUntil`, and `waitWorkersQuiesced`) obeys the phase-2 deadline and rolls back with `ErrCheckpointIOUringBusy` on expiry.
-3. `QuiesceForSave` sets the atomic quiesce bit in `Registry.cbState` and joins every mid-flight foreign `pollCallback.NotifyEvent` call so no netstack or `fdnotifier` goroutine mutates ring or request state during save. New timers armed while `isQuiescing()` is set pause immediately (`timeoutState.paused`).
-4. It pauses live `SQPOLL` pollers (`pauseSQPollUntil`), drains running workers, pauses armed `ktime.SampledTimer` instances, joins in-flight `timeoutListener.NotifyTimer` callbacks (`timerCbMu`), stops and joins every `ParkFutexWait` watcher goroutine (`Registry.futexWatchers`), and drains all `runTaskWorkNotify` and `spawnAsync` goroutines.
-5. For each stopped futex watcher, `QuiesceForSave` unqueues all waiters via `fm.WaitComplete` (keeping `futex.Manager` buckets empty for `state:"zerovalue"`) and probes every waiter channel non-blockingly so a delivered `FUTEX_WAKE` completes immediately (`Res: 0` or `wokenIdx`) rather than turning into a re-wait.
-6. Before `Kernel.SaveTo`, `QuiesceForSave` enforces an explicit convergence postcondition (`verifyQuiesced` and `Ring.assertQuiescedLocked`): every timer on `timeouts` and `linkTimeouts` is paused, zero requests sit in transient states, zero engine goroutines remain live, unsavable waiter queues are empty (`unsavableCQWaiters`, `syncCancelWaiters`, `syncCancelQueue`, `workerBlockWaiters`), zero parked requests hold an uncommitted provided buffer (`req.pbuf.active == false`), and dead or torn-down `SQPOLL` pollers clear non-owning `creatorMM`, `creatorFDTable`, and `ownerTask` pointers. Exhausting the convergence bound or deadline rolls back cleanly and returns `ErrCheckpointIOUringBusy`.
-7. `QuiesceForSave` stamps 1-based FIFO order onto `Request.workerQueueSeq` so `Registry.StateFields` remains unchanged.
+Checkpoint quiesce runs in two phases around `Kernel.Pause`. Phase 1 lets a stalled body fail before guest vCPUs stop. Phase 2 brings every request and engine goroutine to a savable state.
 
-Section 9.2 defines how a running worker reaches a quiescent state. If a guest task blocks uninterruptibly inside `Ring.Release` or `stopSQPoll` on a worker that stays running, `Kernel.Pause` itself waits until that worker exits.
+1. Before `Kernel.Pause`, `Sandbox.Checkpoint` calls `iouring.PreQuiesceForSave(ctx, k, 5*time.Second)`. It evicts idle lifecycle pool workers (`beginDrain`) and aborts drops (`abortDrops`). It then closes the worker dispatch gate and soft-interrupts each running body that Section 9.2 allows (`waitWorkersQuiesced`).
+2. Phase 1 then waits until `Registry.teardownRings` reaches zero (`waitRingTeardownsUntil`). A closed ring whose last actor still runs shows up only there, for example a futex watcher blocked in `fm.WaitComplete`. On expiry of the 5 s deadline, `reopenWorkers` reopens drops, ends the pool drain, and reopens the worker gate. Phase 1 then returns `ErrBusy`.
+3. After `Kernel.Pause` and `Kernel.ReceiveTaskStatesChecked`, `Sandbox.Checkpoint` calls `iouring.QuiesceForSave(ctx, k, 500*time.Millisecond)` strictly before network and `rpcfs` quiescers. Every phase-2 wait obeys this deadline. On expiry, `ResumeAfterSave` rolls back and the call returns `ErrCheckpointIOUringBusy`.
+4. `QuiesceForSave` drains the pool and aborts drops again. It sets the quiesce bit in `Registry.cbState` and joins every mid-flight foreign `pollCallback.NotifyEvent` call (`beginQuiesceCallbacksUntil`). A timer armed while `isQuiescing()` is set pauses immediately (`timeoutState.paused`).
+5. It pauses live SQPOLL pollers (`pauseSQPollUntil`) and drains running workers (`waitWorkersQuiesced`).
+6. A convergence loop of at most 16 passes (`quiesceMaxPasses`) follows. Each pass pauses armed `ktime.SampledTimer` instances and waits for task-work notifiers and timer callbacks. It then pauses futex waits (`pauseFutexWaits`) and waits for pool jobs and workers. It pauses futex waits a second time, waits for pool jobs again, and waits for every tracked engine goroutine.
+7. Each pass ends with `verifyQuiesced` and `Ring.assertQuiescedLocked`. Every timer on `timeouts` and `linkTimeouts` is paused. No request sits in a transient state. No engine goroutine remains live. The unsavable waiter queues are empty (`unsavableCQWaiters`, `syncCancelWaiters`, `syncCancelQueue`, `workerBlockWaiters`). No parked request holds an uncommitted provided buffer (`req.pbuf.active == false`). Exhausting the passes or the deadline rolls back and returns `ErrCheckpointIOUringBusy`.
+8. After convergence, `validateSQPollForSave` clears the creator pointers of dead pollers and validates live ones (Invariant M-7). `tagQueuedForSave` stamps 1-based FIFO order onto `Request.workerQueueSeq`, so `Registry.StateFields` stays unchanged.
+
+A live SQPOLL poller stays out of phase 1. The guest still runs then, so a pause would stall `IORING_ENTER_SQ_WAIT`. Each batch also runs inside a `sqPoll.busyWG` busy section. A running guest keeps starting new ones, so a wait for an idle poller would not settle. Phase 2 closes `pauseCh` and waits for the poller to exit (`pauseSQPollUntil`).
+
+`pauseFutexWaits` claims each futex wait parked in `reqWaiting` and settles its watcher with a pause continuation. It never waits for the watcher. The watcher runs `fm.WaitComplete`, which keeps `futex.Manager` buckets empty for `state:"zerovalue"`, and probes its waiter channel without blocking. A delivered `FUTEX_WAKE` completes the request with `0` or the woken index (Invariant M-3). Otherwise the request returns to `reqWaiting` with `futexPaused` set. If a rollback already ended the quiesce, the continuation re-arms the wait on `laneDrop` instead.
+
+`ParkFutexWait` reads the quiesce bit after it publishes the watcher, so a wait that parks during quiesce pauses itself (Invariant Q-3). The second `pauseFutexWaits` pass therefore finds nothing today. It costs one scan and covers any future producer of an unsettled watcher.
+
+`ResumeAfterSave` clears queued worker tags and reopens drops and the pool before it reopens foreign callbacks. For each ring, `resumeRingActive` resumes timers, re-arms paused futex waits on `laneDrop`, and enqueues every armed request once. `ResumeAfterSave` then dispatches ready workers, resumes SQPOLL, and opens the worker gate last. `WaitPrepare` can fault on guest memory, so a re-arm never runs on the resume goroutine or a watcher.
+
+Section 9.2 defines how a running worker reaches a quiescent state. `Ring.Release`, task exit, and `execve` never wait for a worker, a watcher, or a poller (Section 3.8). `Kernel.Pause` therefore never waits behind a blocked host call.
 
 Performance notes: `Registry.cbState` is a single registry-wide atomic word shared across every foreign `pollCallback.NotifyEvent` cache line in the sandbox. The unconditional post-checkpoint rescan of `reqArmed` requests enqueues each armed request once, interrupting each owning task once on resume or restore.
 
@@ -503,8 +590,9 @@ Performance notes: `Registry.cbState` is a single registry-wide atomic word shar
 | Worker running, partial transfer, marked side effect, or abortable FIFO open | Soft-interrupted; completed with the count or `-EINTR` before the save | CQE in ring memory | Guest reaps the CQE. |
 | Worker running, not soft-interruptible (for example a `fuse` mutation), `rpcfs` reply pending, or host call stalled | Waited for up to 5 s pre-pause, 500 ms post-pause | Absent (`ErrCheckpointIOUringBusy` if still blocked) | Guest resumes on rollback. |
 | Worker queued | Dispatch gate closed; `workerQueueSeq` stamped | Saved as `reqQueued` | Rebuilt in FIFO order in `PrepareAfterRestore`; dispatched in `StartAfterRestore`. |
-| Futex wait | Watcher stopped and joined; delivered wake completes immediately | `futexPaused=true`; `futex.Manager` empty (`zerovalue`) | Re-armed; a changed word completes with `0` (`FUTEX_WAIT`) or exact changed index `idx` (`FUTEX_WAITV`). |
+| Futex wait | Claimed and settled with a pause continuation; a delivered wake completes the request | `futexPaused=true`; `futex.Manager` empty (`zerovalue`) | Re-armed on `laneDrop`; a changed word completes with `0` (`FUTEX_WAIT`) or exact changed index `idx` (`FUTEX_WAITV`). |
 | `WAITID` wait | Foreign `NotifyEvent` gated and joined | Entry saved on thread group queue | Rescanned in `ResumeAfterSave` and `StartAfterRestore`. |
+| Closed ring with a live actor | Phase 1 waits for `teardownRings == 0` | Absent (`ErrCheckpointIOUringBusy` if still pending) | Guest resumes on rollback. |
 | `SQPOLL` goroutine | Paused and joined within deadline; dead creator pointers cleared | Parameters and live creator refs saved | Live pollers restarted by `StartAfterRestore`; dead pollers stay `EOWNERDEAD`. |
 | Ring memory | Internal mappings quiescent | `MemoryFile` pages; offsets recomputed on load | Internal mappings rebuilt lazily on first access. |
 
@@ -923,7 +1011,10 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | `READ_MULTISHOT` on a blocking pollable file after its buffers run out | On a pollable file without `O_NONBLOCK` or `FMODE_NOWAIT`, the engine keeps multishot mode, inline or with `IOSQE_ASYNC`. Once the buffer group runs out, the issue loop can fail the request with a final `ENOBUFS` while the file is empty. | An issue that no multishot poll drives posts one `IORING_CQE_F_MORE` result and returns `-EAGAIN` (`io_uring/rw.c:992-1002`). With `IOSQE_ASYNC`, `io_wq_submit_work` also clears `REQ_F_APOLL_MULTISHOT` (`io_uring/io_uring.c:1834`), so the poll is one-shot (`io_uring/poll.c:733`). The request then waits for the next readiness event, so the guest can replenish or cancel first. |
 | Pollable request whose `EventRegister` fails twice | After one more issue that would block, the request completes with the registration error, such as `EPERM` on an unmounted `/dev/fuse`. | The `io-wq` retry blocks in the operation. |
 | Level-triggered `POLL_ADD` on an unmounted `/dev/fuse` | The upstream FUSE device refuses `EventRegister` with `EPERM`. An edge-triggered `POLL_ADD` completes with the sampled `POLLERR` in every mode, and socket opcodes fail with `ENOTSOCK`. A `POLL_ADD` with `IORING_POLL_ADD_LEVEL` that registers a waiter (multishot, or with `IOSQE_ASYNC`) completes with `EPERM`. | `fuse_dev_poll` reports `EPOLLERR` without a waiter. `__io_arm_poll_handler` completes an edge-triggered poll with that mask and fails a level-triggered one with `EINVAL`. |
-| `Kernel.Pause` while a task closes a ring with a non-interruptibly blocked worker | Known limit (pre-existing): `Ring.Release` waits on `inflightWG` and `stopSQPoll` uninterruptibly, so `Kernel.Pause` can hang until a worker blocked in a non-interruptible host call returns before checkpoint can proceed or time out. | Linux closes ring descriptors asynchronously without a userspace-visible global pause barrier. |
+| Explicit cancel CQE ordering | When a cancellation claims its target, the target CQE posts before the `ASYNC_CANCEL`, `POLL_REMOVE`, or `LINK_TIMEOUT` CQE. Under futex bucket contention, both CQEs wait together (Section 6). | Target completions run through `task_work`, without a general target-before-cancel order. |
+| Task exit, `execve`, and ring close with a non-interruptible host call | Exit, `execve`, and `close` of a ring return at once, so `Kernel.Pause` never stalls. A worker, SQPOLL batch, or `laneDrop` job in a non-interruptible host call pins only its own operands. Quiesce then returns `ErrCheckpointIOUringBusy`. | `io_uring_cancel_generic` sleeps in the exiting task until its inflight count reaches zero. |
+| `SO_LINGER` on a request drop | A drop on a verified task goroutine blocks under that task; a signal or `Kernel.Pause` interrupts it. An off-task drop runs on `laneDrop` under `dropContext` and ends early on quiesce or `Shutdown`. | Runs in `__fput` through `task_work` or a delayed workqueue. Linger is skipped when `PF_EXITING` is set (not verified). |
+| Sequential close inside one descriptor table | `lanePin` drops descriptor tables without waiting behind `laneDrop` file drops, so an unrelated lingering socket never delays pipe EOF. Inside one table, upstream `kernel.FDTable.destroy` still closes a lower-numbered lingering socket ahead of higher descriptors. | `__close_range` and `put_files_struct` close descriptors in table order. |
 
 ---
 
@@ -1148,6 +1239,15 @@ scripts/bench/iouring-compare.sh -f iouring-bench.log
 ```
 
 `GVX_E2E_BENCH_ONLY` selects cases, and `GVX_E2E_BENCH_IOURING=off|on|both` selects configurations. On a push and in the weekly run, the `benchmark` workflow runs the seven legacy cases with `off`, so CI time stays unchanged. Only a manual run uses every case. Its `iouring` input selects `off`, `on`, or `both` (default `both`). `BenchmarkE2EGuestMicroBench` reports the same metrics in `go test -bench` format for `benchstat`.
+
+#### Layout Sensitivity
+
+The SQPOLL benchmarks with one SQE in flight react to the code and data layout of the test binary. Two build-only changes moved them by 18% to 30% with no change to engine behavior. Compare such results only between binaries built from the same test files. Confirm a regression with a variant that keeps the layout change and drops the behavior change.
+
+| Change | Affected Benchmarks | Evidence |
+| :--- | :--- | :--- |
+| PR 7 added the test-only file `iouring_ordered_publish_xplat_test.go` to the syscalls test package. | `BenchmarkIOUringFile4K`, `op=read`, `qd=1`, `issue=sqpoll`, every `res` | With the file: +26% to +30% (p at most 0.003). Without it: -9.2% to +5.8% (p 0.13 to 0.20). The file has no `init`, package variable, or `linkname`. `go list -deps -test` lists the same 398 packages. 8 rotating rounds, `-test.cpu=8`. |
+| A PR 9 fix added the test hook `testSQPollBusyHook`, a package function variable read in `consumeOnce`. | `BenchmarkIOUringNop`, `mode=sqpoll`, `batch=1` | Variant X7 adds only a read of an unrelated package function variable in a cold function to base `2b84b570`: +18.2% (p=0.000, 12 rounds). The `pollerActive` counter without the hook, struct padding, and a cold `noinline` helper stayed within noise. A later commit moved the hook into `sqPoll.busyHook` and removed the global. The delta stayed: +20.3% against `2b84b570` (p=0.005, 8 rounds, host load 18 to 35). |
 
 #### Later Steps
 
@@ -1710,3 +1810,69 @@ M14 makes these edits. M2 already adds the `-io-uring` row to `docs/cli.md`.
 | `AGENTS.md` | Section 2 table, Section 5.1 variables | Add `pkg/sentry/iouring` to Tier 1; add `GVX_E2E_LIBURING`, `GVX_E2E_LIBURING_VERSION`, and `GVX_E2E_LIBURING_TESTS`. |
 | `CHANGELOG.md` | `## [Unreleased]` | Add one feature entry per merged milestone. |
 | `docs/components/io-uring.md` | Whole file | Change the lead from "planned" to the implemented state and remove the milestone plan. |
+
+---
+
+## 15. Lifecycle Redesign Record
+
+The lifecycle redesign replaced unbounded joins in ring close, task exit, and checkpoint with the lifecycle pool, teardown references, and revocation facts. This section records accepted deviations, design items that differ from the code, commit message corrections, and open residuals.
+
+### 15.1 Accepted Deviations
+
+Each row was reported with its reason and accepted in review.
+
+| PR | Deviation | Reason |
+| :--- | :--- | :--- |
+| 8 | The non-test change is about 805 lines (+525/-280), above the 400-line guide. | The watcher continuation, partner ordering, and pause re-arm depend on each other. A partial split leaves a join or an ordering hole. |
+| 8 | The `RingClose` subtest of `TestIOUringFutexCancelWithBlockedWaitCompleteDoesNotBlockPause` landed in PR 9. | `Ring.Release` waited for inflight requests until PR 9 made it event-driven. |
+| 8 | `REGISTER_SYNC_CANCEL` waits, interruptibly, until each won futex target leaves `Ring.inflight`. | The target CQEs then post before the call returns. |
+| 8 | A target runs `finishPartners` before its own `inflightWG.Done`. | The target's inflight reference keeps ring memory live while a partner finishes, even one whose insert failed on a closed ring. |
+| 8 | A futex cancel posts `1`, and partner tests expect `1`. | Linux `io_futex_cancel` returns its count (`cancelReturnsCount`). |
+| 9 | The two lingering-socket tests require `Kernel.Pause` to return and checkpoint to succeed. They no longer expect `ErrBusy` with one ring left. | PR 5 made drops abortable. |
+| 9 | An SQPOLL ring returns its `MaxRings` and `MaxSQPollRings` slots only after its poller exits. Five tests wait for teardown. | The slot bounds live poller goroutines, as Linux `io_ring_exit_work` frees the ring asynchronously. |
+| 9 | The phase 1 teardown test closes a ring whose futex watcher blocks in `fm.WaitComplete`. | A ring whose SQPOLL batch stalls in `Stat` never reaches teardown, because the batch holds a ring reference. |
+| 9 | A live SQPOLL poller stays out of phase 1 (Section 9.1). | The guest still runs, so a pause would stall `IORING_ENTER_SQ_WAIT`. Phase 2 pauses the poller. |
+| 9 | `Shutdown` keeps the blocking `stopSQPoll`. | `Shutdown` is the only caller allowed to join engine goroutines (Invariant LC-3). |
+| 9 fix | The `pollerActive` test is a package test, not a `pkg/gvx` reproduction. | The race needs a pause timeout and rollback while a poller sits in a busy section. Only the package test hook `sqPoll.busyHook` holds it there. |
+| 9 fix | The `lanePin` test uses a descriptor table release as its producer. | That release is the real path on which a `lanePin` worker drops the last ring reference. |
+| 9 fix | The `supervisorContext(r.k)` base for the queued creator release has no separate test. | The base context changes no observable result. |
+| 10 | `releaseParked` inserts a parked partner when `Ring.closed` is false, without `revokedLocked`. | Refusing a parked partner would strand it untracked. |
+| 10 fix | `sqPollInlineRevoked` also refuses a request without a captured identity that needs a memory manager or descriptor table, or that holds a transient pin (fixed-buffer `bufMM`). | An inline SQPOLL issue borrows the batch's creator identity and captures nothing, so a check of chain pins alone would pass it. |
+| 10 fix | The restore test for `sqPollAdmissionClosed` drives `registerInflight` directly. | A stopped poller takes no batch after restore, so no guest path reaches that admission today. |
+
+### 15.2 Design Items That Differ from the Code
+
+The table compares the lifecycle design with the code in this tree. The code column is authoritative.
+
+| Design Item | Code |
+| :--- | :--- |
+| LC-1 and LC-2 name `Ring.claim`, `parkPartnerLocked`, `publishLocked`, and `publishMoreLocked` as the only claim and publication sites. | Several helpers win `reqCompleting` by compare-and-swap (`request.go`, `poll.go`, `partner.claim`). `postCQELocked` has callers in `cq.go`, `link.go`, and `msgring.go`. Invariant I5 still holds. |
+| LC-3 deletes `Ring.inflightWG` and the SQPOLL stop join. | `Shutdown` still calls `Ring.inflightWG.Wait` and the joining `stopSQPoll` without a `blocker`. No other caller waits on either. |
+| LC-10 validates `Request.submitMM` in `AcquireInstallFDTable`. | `Request.submitMM` does not exist. Install authority is part of the residual in Section 15.4. |
+| LC-11 adds `Sandbox.streamAbort` and bounded `Sandbox.Close` joins (PR 1). | PR 1 is not part of this branch. The Section 11.7 row for a stalled `CheckpointStream` writer is therefore omitted. |
+
+### 15.3 Commit Message Corrections
+
+The commits below stay unchanged; this table corrects their messages.
+
+| Commit | Message Claim | Correction |
+| :--- | :--- | :--- |
+| `5b5a4048` (run the link timeout master drop under the supervisor) | Only `NotifyTimer` reaches the changed `fromTimer` branch of `handleTimeoutExpiry`. | `issueTimeoutRemove` also reaches it. A `TIMEOUT_UPDATE` or `LINK_TIMEOUT_UPDATE` from the SQPOLL poller passes `ic.FromSQPoll` as `fromTimer`. The job uses `supervisorContext(r.k)` on both paths, so the change still holds. |
+
+### 15.4 Open Residuals
+
+Each residual names its source and the planned fix. Severity follows the review scale (P1 most severe).
+
+| Source | Residual | Status and Planned Fix |
+| :--- | :--- | :--- |
+| SQPOLL identity, item 1 (P1) | An off-task descriptor install can land in a post-exec descriptor table. A worker `OPENAT` can outlive `execve` or run mid-exec. A hard-linked `SOCKET` or `FIXED_FD_INSTALL` can be promoted after the exec sweep. A stale queued `OPENAT` can survive a checkpoint. | PR 10 refuses a promoted successor bound to its owner before the `execve`, and SQPOLL successors and inline issues after admission closes. The other cases stay open. Fix them in a follow-up install-authority PR built from the held series `65ef20e5`, `5d319852`, and `d5673c98` and their tests. |
+| SQPOLL identity, item 2 (P2) | In held `5d319852`, `usesLiveFDTableAuthority` treats every `SOCKET` as using the live table. A direct `SOCKET` after `unshare(CLONE_FILES)` then fails with `ECANCELED`. | Applies when the held series lands. A direct `SOCKET` updates only the ring table, so the check must follow the request variant. |
+| SQPOLL identity, item 3 | The held series slows SQPOLL `NOP` batches 1 and 8 by 16% to 18%. It slows `qd=1` SQPOLL reads by 14% to 20% (p at most 0.015). | Not attributed to one commit. It may be the layout effect of Section 12.5; this is not verified. |
+| SQPOLL identity, item 4 | In held `d5673c98`, the `QuiesceForSave` caller inventory omits `soft_quiesce_test.go` lines 88, 163, and 245. | Applies when the held series lands. |
+| SQPOLL identity, item 5 | A valid off-task SQPOLL `OPENAT` after creator `unshare(CLONE_FILES)` into a shared table fails with `EBADF`. | Fixed only in the held series; fix with item 1. |
+| SDK close, item 1 (P2) | After an extension `Close` timeout detaches the control server, `ShutdownControl` returns nil while the retained drain is still open. | Open on `lifecycle2/sdk-close-safe`, which this branch does not contain. Fix with item 2 in a separate PR. |
+| SDK close, item 2 (P1) | In the dropped `ee8854e9` only, a retried `ServeControl` can publish a new server after `Close` published the first drain. `Close` then closes the platform while the first handler still runs. | The fix must allow one server owner at publication, reject publication once stopping starts, and make `ShutdownControl` wait for every outstanding drain. |
+| SDK close, item 3 | `TestControlNetDialPolicyGatesLoopbackFallback` can return `BUSY` (pre-existing on `27620687`). `executeActiveKernel` holds `opMu` across startup, and `admitNATControlTunnel` uses `TryRLock`. | Add a readiness check that observes the release of the startup `opMu`. |
+| Engine, test gap from `b95ec634` | The revoked-head branch of `dispatchChain` for a drained chain has no dedicated test. It cancels the chain and sends its follow-ups to `laneCont`. A test needs `Ring.Release` to close the ring while a drained chain is submitted. | Add a test that closes the ring between identity capture and the drain check. |
+| Engine | `Shutdown` joins the SQPOLL poller and `Ring.inflightWG` without a `blocker` (Section 15.2). | An optional `blocker` parameter for `stopSQPoll` is not implemented. |
+| Engine | A partner whose `releaseParked` insert fails on a closed ring stays off `Ring.inflight`, so `Release` and exit sweeps do not find it. It finishes when its last target publishes. | Recheck against event-driven `Release` (Section 3.8). |

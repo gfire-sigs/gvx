@@ -79,6 +79,11 @@ type taskCtx struct {
 	exited       bool
 	exitedAtomic atomicbitops.Uint32 `state:"nosave"`
 
+	// execGen counts execve calls by task. onTaskExec increments it before
+	// it sweeps rings, so revokedLocked refuses requests bound before the
+	// exec (LC-6).
+	execGen atomicbitops.Uint64 `state:"nosave"`
+
 	// enterWakeCh wakes an active Ring.Wait, waitSQSpace, or registerSyncCancel
 	// call on task without calling Task.Interrupt.
 	//
@@ -454,7 +459,7 @@ func (tc *taskCtx) enqueueWithWakeSource(req *Request, fromSelf bool, fromRingEv
 	tc.pushPendingLocked(req)
 	if !tc.registered {
 		tc.registered = true
-		tc.task.RegisterWork(tc)
+		registerTaskWork(tc.task, tc)
 	}
 	wakeCh := tc.enterWakeCh
 	req.finishEnqueue()
@@ -641,7 +646,7 @@ func (tc *taskCtx) requeueRemainder(rem []*Request) {
 	if len(tc.pending) > 0 && !tc.registered {
 		tc.registered = true
 		if tc.task != nil {
-			tc.task.RegisterWork(tc)
+			registerTaskWork(tc.task, tc)
 		}
 	}
 	wakeCh := tc.enterWakeCh

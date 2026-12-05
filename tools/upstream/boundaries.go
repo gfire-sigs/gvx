@@ -1043,6 +1043,9 @@ var boundaryExceptions = []importException{
 
 	// pkg/tcpip/link/vxlan: the bound on transmit nesting.
 	{[]string{"pkg/tcpip/link/vxlan"}, "pkg/goid", "VXLAN transmit counts its nesting for each goroutine to stop a route loop"},
+
+	// pkg/sentry/iouring: the execution capability of a goroutine.
+	{[]string{"pkg/sentry/iouring"}, "pkg/goid", "reference drops verify that the caller runs on the task or lane worker goroutine it claims"},
 }
 
 // boundaryTestExceptions apply to _test.go files only.

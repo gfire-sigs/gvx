@@ -278,31 +278,19 @@ func issueIOUringFutexWaitv(ic *iouring.IssueContext, req *iouring.Request) iour
 		w := futex.NewWaiter()
 		err := fm.WaitPrepare(w, target, entry.Addr, entry.Private, entry.Val, linux.FUTEX_BITSET_MATCH_ANY)
 		if err != nil {
-			// Unwind already-prepared waiters. Matching Linux
-			// kernel/futex/waitwake.c:futex_unqueue_multiple, if an earlier
-			// waiter was already woken before this entry failed, report its
-			// index rather than EAGAIN.
-			wokenIdx := -1
-			for j, prev := range waiters {
-				fm.WaitComplete(prev, target)
-				if wokenIdx < 0 {
-					select {
-					case <-prev.C:
-						wokenIdx = j
-					default:
-					}
-				}
-			}
-			if wokenIdx >= 0 {
-				return iouring.Result{Res: int32(wokenIdx)}
-			}
 			// On checkpoint resume/restore, a changed futex word completes
 			// with the index of the changed entry as a permitted spurious
 			// wake rather than EAGAIN (M-3).
+			fail := iouring.Result{Err: err}
 			if ic.FutexResume && linuxerr.Equals(linuxerr.EAGAIN, err) {
-				return iouring.Result{Res: int32(idx)}
+				fail = iouring.Result{Res: int32(idx)}
 			}
-			return iouring.Result{Err: err}
+			if len(waiters) == 0 {
+				return fail
+			}
+			// Unqueue the prepared waiters off the poller and laneCont,
+			// reporting an earlier woken index rather than fail.
+			return req.UnwindFutexWaitv(ic.Ctx, fm, target, waiters, fail)
 		}
 		waiters = append(waiters, w)
 	}

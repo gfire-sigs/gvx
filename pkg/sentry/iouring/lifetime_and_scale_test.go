@@ -34,6 +34,9 @@ type releaseRingOnDropArgs struct {
 	ringFD *vfs.FileDescription
 }
 
+// HoldsFile implements FileHoldingArgs.HoldsFile.
+func (a *releaseRingOnDropArgs) HoldsFile() bool { return a.ringFD != nil }
+
 func (a *releaseRingOnDropArgs) Release(ctx context.Context) {
 	if a.ringFD != nil {
 		f := a.ringFD
@@ -266,7 +269,25 @@ func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 			t.Fatalf("registerInflight failed")
 		}
 
-		// Also prepare a LINK_TIMEOUT racing armLinkTimeout vs disarm/Release.
+		// Also prepare a LINK_TIMEOUT racing armLinkTimeout against its
+		// master's completion, which disarms it, and Release.
+		if err := r.registry.tryReserveInflight(); err != nil {
+			t.Fatalf("reserve master: %v", err)
+		}
+		r.mu.Lock()
+		masterSeq, _, _ := r.assignChainSeqsLocked(1, false)
+		r.mu.Unlock()
+		master := &Request{
+			SQE:       linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 503},
+			ring:      r,
+			desc:      opTable[linux.IORING_OP_NOP],
+			submitSeq: masterSeq,
+		}
+		master.state.Store(reqIssuing)
+		master.seqAccounted.Store(1)
+		if !r.registerInflight(master) {
+			t.Fatalf("registerInflight(master) failed")
+		}
 		if err := r.registry.tryReserveInflight(); err != nil {
 			t.Fatalf("reserve lt: %v", err)
 		}
@@ -282,6 +303,8 @@ func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 		lt.SetArgs(&timeoutArgs{TS: linux.DurationToTimespec(50 * time.Millisecond)})
 		lt.state.Store(reqDeferred)
 		lt.seqAccounted.Store(1)
+		lt.linkMaster = master
+		master.linkTimeout = lt
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -320,7 +343,9 @@ func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			r.disarmLinkTimeout(ctx, lt, false, nil)
+			if master.tryWinCompletionFromIssuing() {
+				master.finalizeCollect(ctx, Result{}, true, false, nil)
+			}
 		}()
 		close(start)
 		wg.Wait()
@@ -549,7 +574,7 @@ func TestMaxInflightAndCountTimeoutsReleaseScale(t *testing.T) {
 			}
 			r.insertTimeoutLocked(req)
 		}
-		if !r.registerInflightLocked(req) {
+		if !r.admitLocked(req) {
 			r.mu.Unlock()
 			t.Fatalf("registerInflight %d failed", i)
 		}
@@ -578,10 +603,14 @@ func TestMaxInflightAndCountTimeoutsReleaseScale(t *testing.T) {
 	}
 	r.mu.Unlock()
 
+	// The bound separates linear from quadratic release. A linear release
+	// takes about 0.4 s under -race on an idle host and up to about 2 s
+	// under parallel stress. A quadratic release of 65,536 requests takes
+	// about 4.3 billion steps, which exceeds 5 s.
 	start := time.Now()
 	ringFD.DecRef(ctx)
 	elapsed := time.Since(start)
-	if elapsed > 1500*time.Millisecond {
-		t.Fatalf("Ring.Release of %d inflight+count timeouts took %v (> 1.5s)", nReqs, elapsed)
+	if elapsed > 5*time.Second {
+		t.Fatalf("Ring.Release of %d inflight+count timeouts took %v (> 5s)", nReqs, elapsed)
 	}
 }

@@ -392,6 +392,7 @@ func TestRingWorkerCapEnforcesConcurrencyAndFIFO(t *testing.T) {
 		close(gate1)
 		close(gate2)
 		done.Wait()
+		waitWorkersIdle(r.registry)
 
 		mu.Lock()
 		gotOrder := slices.Clone(order)
@@ -486,6 +487,9 @@ func TestConcurrentPersonalityAndWorkerCapRace(t *testing.T) {
 	}
 	workDone.Wait()
 	wg.Wait()
+	// Issue returns before the worker finalizes the request, and these
+	// synthetic requests are not on Ring.inflight, so Release would not wait.
+	waitWorkersIdle(r.registry)
 }
 
 // TestWorkerContextFailsClosedForMissingIdentity verifies BL-1: a workerContext

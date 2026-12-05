@@ -395,12 +395,9 @@ func TestPollConcurrencySingleWinnerAndNoCQEAfterFinal(t *testing.T) {
 			args: pa,
 		}
 		req.ownerTaskCtx = newTaskCtx(nil, ring.registry)
-		req.waitCB.req = req
-		req.waitEntry.Init(&req.waitCB, pa.pollMask)
-		if err := efdFile.EventRegister(&req.waitEntry); err != nil {
-			t.Fatalf("trial %d: EventRegister: %v", i, err)
+		if err := req.registerGatedWaiter(efdFile, pa.pollMask); err != nil {
+			t.Fatalf("trial %d: registerGatedWaiter: %v", i, err)
 		}
-		req.waitRegistered.Store(1)
 		req.state.Store(reqArmed)
 		if !ring.registerInflight(req) {
 			t.Fatalf("trial %d: registerInflight returned false", i)

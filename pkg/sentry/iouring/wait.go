@@ -123,12 +123,8 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 	}
 
 	entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp)
-	r.unsavableCQWaiters.Add(1)
-	r.cqQueue.EventRegister(&entry)
-	defer func() {
-		r.cqQueue.EventUnregister(&entry)
-		r.unsavableCQWaiters.Add(-1)
-	}()
+	qw := registerTransientQueueWaiter(&r.cqQueue, &entry, &r.unsavableCQWaiters)
+	defer qw.unregister()
 	tc := r.registry.acquireTaskCtx(t)
 	if tc != nil {
 		tc.setEnterWakeCh(ch, true)
@@ -241,6 +237,12 @@ func (r *Ring) pollReadiness(mask waiter.EventMask) (ready waiter.EventMask, clo
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
+//
+// The entry and its callback belong to the registering subsystem (for
+// example epoll or another ring's POLL_ADD), not to this ring, so this
+// method adds no engine callback source.
+//
+// +checkquiesce:wrapper
 func (r *Ring) EventRegister(e *waiter.Entry) error {
 	r.cqQueue.EventRegister(e)
 	return nil

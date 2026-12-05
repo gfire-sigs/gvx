@@ -303,6 +303,13 @@ type workerContext struct {
 	// its file and arguments. Checkpoint quiesce reads only this word and
 	// inAbortableWait, never the request.
 	quiesceClass atomicbitops.Uint32
+	// goid is the goroutine ID of the workerPool goroutine that runs this
+	// attempt, or zero before runOnWorker starts it. callerCap grants
+	// capWorker only on that goroutine.
+	goid atomicbitops.Int64
+	// drop is the reusable context of inline drops on that goroutine
+	// (dropCtx). Only that goroutine touches it.
+	drop dropContext
 }
 
 // quiesceClass bits record which proof lets quiesce soft-interrupt the body
@@ -546,6 +553,15 @@ func (w *workerContext) Block(c <-chan struct{}) error {
 	}
 }
 
+// blockWaiters returns the sandbox counter of worker channel waiters, or nil
+// for a worker context without a Registry.
+func (w *workerContext) blockWaiters() *atomicbitops.Int32 {
+	if w.reg == nil {
+		return nil
+	}
+	return &w.reg.workerBlockWaiters
+}
+
 // BlockOn implements context.Blocker.BlockOn.
 func (w *workerContext) BlockOn(waitable waiter.Waitable, mask waiter.EventMask) bool {
 	// Publish an abortable wait before the interruption check, so a soft
@@ -558,21 +574,11 @@ func (w *workerContext) BlockOn(waitable waiter.Waitable, mask waiter.EventMask)
 		return false
 	}
 	entry, ch := waiter.NewChannelEntry(mask)
-	if w.reg != nil {
-		w.reg.workerBlockWaiters.Add(1)
-	}
-	if err := waitable.EventRegister(&entry); err != nil {
-		if w.reg != nil {
-			w.reg.workerBlockWaiters.Add(-1)
-		}
+	unregister, err := registerTransientWaiter(waitable, &entry, w.blockWaiters())
+	if err != nil {
 		return false
 	}
-	defer func() {
-		waitable.EventUnregister(&entry)
-		if w.reg != nil {
-			w.reg.workerBlockWaiters.Add(-1)
-		}
-	}()
+	defer unregister()
 	if waitable.Readiness(mask)&mask != 0 {
 		return true
 	}
@@ -616,21 +622,11 @@ func (w *workerContext) BlockWithTimeoutOn(waitable waiter.Waitable, mask waiter
 		return timeout, false
 	}
 	entry, ch := waiter.NewChannelEntry(mask)
-	if w.reg != nil {
-		w.reg.workerBlockWaiters.Add(1)
-	}
-	if err := waitable.EventRegister(&entry); err != nil {
-		if w.reg != nil {
-			w.reg.workerBlockWaiters.Add(-1)
-		}
+	unregister, err := registerTransientWaiter(waitable, &entry, w.blockWaiters())
+	if err != nil {
 		return timeout, false
 	}
-	defer func() {
-		waitable.EventUnregister(&entry)
-		if w.reg != nil {
-			w.reg.workerBlockWaiters.Add(-1)
-		}
-	}()
+	defer unregister()
 	if waitable.Readiness(mask)&mask != 0 {
 		return timeout, true
 	}

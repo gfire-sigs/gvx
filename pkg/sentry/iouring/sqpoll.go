@@ -17,6 +17,7 @@ package iouring
 import (
 	goctx "context"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -77,18 +78,19 @@ func init() {
 // file reference (r.vfsfd.TryIncRef) after enterBusy succeeds and releases it
 // only as the last step of batch.releaseAll after leaveBusy, so no nested
 // DecRef inside busyWG or during external-drop teardown can drop the last ring
-// reference. Release identifies the poller goroutine by context identity
-// (sqPollDropCtx) rather than a shared flag: only a transitive Release invoked
-// by the poller's own final DecRef skips waiting on <-sp.done; every external
-// caller waits on both busyWG.Wait and <-sp.done. Inline opcodes under SQPOLL
-// also defer external file/MM drops and offload target completions as defense
-// in depth.
+// reference. The poller goroutine holds a teardown reference from its spawn
+// until its run exit defer (T-1), so Release never waits for it: Release and
+// every other stopper except Shutdown call stopSQPollNoWait, and the exit
+// defer clears the creator pointers. Inline opcodes under SQPOLL also defer
+// external file/MM drops and offload target completions as defense in depth.
 //
 // Callers of sqPoll lifecycle helpers:
 //   - validateAndInitSQPoll: New (ring.go)
 //   - Ring.startSQPoll: New (ring.go), registerEnableRings (register.go)
-//   - Ring.stopSQPoll: Ring.Release (ring.go), onSQPollTaskExit,
+//   - Ring.stopSQPoll: Shutdown (save.go)
+//   - Ring.stopSQPollNoWait: Ring.Release (ring.go), onSQPollTaskExit,
 //     onSQPollTaskExec, EnterSQPoll, waitSQSpace (sqpoll.go)
+//   - Ring.signalSQPollStop: Ring.stopSQPoll, Ring.stopSQPollNoWait
 //   - Ring.releaseSQPollResources: Ring.Release (ring.go)
 //   - Ring.onSQPollTaskExit: onTaskExit (exit.go)
 //   - Ring.onSQPollTaskExec: onTaskExec (exit.go)
@@ -103,25 +105,25 @@ type sqPoll struct {
 	sctx    context.Context `state:"nosave"`
 	dropCtx context.Context `state:"nosave"`
 
-	// Immutable creator identity metadata captured at io_uring_setup.
-	// creatorMM and creatorFDTable are stored without long-lived references so
-	// no reference cycle prevents Ring.Release on close, exit, or execve; each
-	// batch or async request acquires temporary references via IncUsers or
-	// TryIncRef. creatorFSContext, creatorMntNS, creatorUTSNS, creatorIPCNS,
-	// and creatorNetNS hold real references for the life of sqPoll (none
-	// references Ring or FDTable) so unshare never drops the creator's chroot,
-	// cwd, umask, or namespaces while SQPOLL is live (BL-1).
-	creatorTG        *kernel.ThreadGroup
-	creatorPIDNS     *kernel.PIDNamespace
-	creatorUTSNS     *kernel.UTSNamespace
-	creatorIPCNS     *kernel.IPCNamespace
-	creatorNetNS     *inet.Namespace
-	creatorCreds     *auth.Credentials
-	creatorLimits    *limits.LimitSet
-	creatorFutex     *futex.Manager
-	creatorMemCgID   uint32
-	creatorTGID      int32
-	creatorMM        *mm.MemoryManager
+	// Creator identity metadata captured at io_uring_setup. All fields except
+	// creatorMM and creatorFDTable are immutable. Those two hold no long-lived
+	// references, avoiding Ring.Release cycles; batches borrow temporary refs.
+	// A permanent stop clears both pointers under mu (sqPoll.snapshot).
+	// creatorFSContext, creatorMntNS, creatorUTSNS, creatorIPCNS, and
+	// creatorNetNS hold real references for the life of sqPoll (BL-1).
+	creatorTG      *kernel.ThreadGroup
+	creatorPIDNS   *kernel.PIDNamespace
+	creatorUTSNS   *kernel.UTSNamespace
+	creatorIPCNS   *kernel.IPCNamespace
+	creatorNetNS   *inet.Namespace
+	creatorCreds   *auth.Credentials
+	creatorLimits  *limits.LimitSet
+	creatorFutex   *futex.Manager
+	creatorMemCgID uint32
+	creatorTGID    int32
+	// +checklocks:mu
+	creatorMM *mm.MemoryManager
+	// +checklocks:mu
 	creatorFDTable   *kernel.FDTable
 	creatorFSContext *kernel.FSContext
 	creatorMntNS     *vfs.MountNamespace
@@ -137,7 +139,7 @@ type sqPoll struct {
 	busyWG sync.WaitGroup `state:"nosave"`
 
 	// mu is a leaf lock guarding started, stopped, paused, stopClosed,
-	// pauseClosed, capReleased, and ownerTask.
+	// pauseClosed, capReleased, ownerTask, creatorMM, creatorFDTable, and gen.
 	mu sync.Mutex `state:"nosave"`
 	// +checklocks:mu
 	started bool
@@ -153,6 +155,99 @@ type sqPoll struct {
 	capReleased bool
 	// +checklocks:mu
 	ownerTask *kernel.Task
+	// pollerActive counts poller goroutines from their spawn until their
+	// run exit defer. A paused poller that has not exited yet and the poller
+	// that resumeSQPoll spawned behind it can both count. Whichever of a
+	// stopper and an exit defer sees the poller stopped with no active
+	// poller clears the creator pointers (M-7).
+	//
+	// +checklocks:mu
+	pollerActive int `state:"nosave"`
+	// +checklocks:mu
+	gen uint64 `state:"nosave"`
+
+	// creatorExecedOverride is set only by package unit tests running without a
+	// platform-backed task image.
+	creatorExecedOverride func(*mm.MemoryManager) bool `state:"nosave"`
+
+	// busyHook is set only by package tests. The poller runs it inside every
+	// busy section of consumeOnce. Tests set it after New starts the poller,
+	// so it is atomic.
+	busyHook atomic.Pointer[func()] `state:"nosave"`
+}
+
+// sqIdentity is a consistent snapshot of an SQPOLL poller's creator identity
+// and liveness taken under sqPoll.mu.
+type sqIdentity struct {
+	mm      *mm.MemoryManager
+	fdTable *kernel.FDTable
+	gen     uint64
+	live    bool
+}
+
+// +checklocks:sp.mu
+func (sp *sqPoll) isLiveLocked() bool {
+	return !sp.stopped && sp.dead.Load() == 0
+}
+
+// +checklocks:sp.mu
+func (sp *sqPoll) snapshotLocked() sqIdentity {
+	if !sp.isLiveLocked() {
+		return sqIdentity{gen: sp.gen}
+	}
+	return sqIdentity{
+		mm:      sp.creatorMM,
+		fdTable: sp.creatorFDTable,
+		gen:     sp.gen,
+		live:    true,
+	}
+}
+
+// snapshot returns a consistent view of sp's creator identity and liveness.
+//
+// +checklocksexclude:sp.mu
+func (sp *sqPoll) snapshot() sqIdentity {
+	if sp == nil {
+		return sqIdentity{}
+	}
+	sp.mu.Lock()
+	snap := sp.snapshotLocked()
+	sp.mu.Unlock()
+	return snap
+}
+
+// +checklocks:sp.mu
+func (sp *sqPoll) clearCreatorPointersLocked() {
+	sp.ownerTask = nil
+	sp.creatorMM = nil
+	sp.creatorFDTable = nil
+	sp.gen++
+}
+
+// matchesTaskSelf reports whether calling task t (on its own goroutine) shares
+// this live snapshot's non-nil MemoryManager and FDTable.
+func (id sqIdentity) matchesTaskSelf(t *kernel.Task) bool {
+	if t == nil || !id.live || id.mm == nil || id.fdTable == nil {
+		return false
+	}
+	return t.MemoryManager() == id.mm && t.FDTable() == id.fdTable
+}
+
+// matchesTaskOther reports whether another task cand shares this live
+// snapshot's non-nil MemoryManager and FDTable.
+func (id sqIdentity) matchesTaskOther(cand *kernel.Task) bool {
+	if cand == nil || !id.live || id.mm == nil || id.fdTable == nil {
+		return false
+	}
+	var (
+		curMM  *mm.MemoryManager
+		curFDT *kernel.FDTable
+	)
+	cand.WithMuLocked(func(t *kernel.Task) {
+		curMM = t.MemoryManager()
+		curFDT = t.FDTable()
+	})
+	return curMM == id.mm && curFDT == id.fdTable
 }
 
 // afterLoad initializes only sp's own channels and pause flags (M-4).
@@ -165,6 +260,7 @@ func (sp *sqPoll) afterLoad(_ goctx.Context) {
 	sp.mu.Lock()
 	if sp.stopped || sp.dead.Load() != 0 {
 		sp.stopped = true
+		sp.gen++
 		sp.stopClosed = true
 		close(sp.stopCh)
 		sp.pauseClosed = true
@@ -452,11 +548,14 @@ func (r *Ring) startSQPoll() {
 		return
 	}
 	sp.started = true
+	sp.pollerActive++
 	stopCh, pauseCh, done := sp.stopCh, sp.pauseCh, sp.done
+	// The poller holds a teardown reference until run exits (T-1).
+	r.teardownRefs.Add(1)
 	sp.mu.Unlock()
 
 	r.registry.incSQPollActive()
-	go sp.run(nil, stopCh, pauseCh, done)
+	r.registry.spawn(goroutineSQPoll, func() { sp.run(nil, stopCh, pauseCh, done) })
 }
 
 // pauseSQPollUntil cleanly stops a running SQPOLL goroutine for checkpoint
@@ -508,16 +607,18 @@ func (r *Ring) resumeSQPoll() {
 	sp.pauseCh = make(chan struct{})
 	sp.pauseClosed = false
 	sp.done = make(chan struct{})
+	sp.pollerActive++
 	stopCh, pauseCh, done := sp.stopCh, sp.pauseCh, sp.done
+	r.teardownRefs.Add(1)
 	sp.mu.Unlock()
 
 	r.registry.incSQPollActive()
-	go sp.run(prevDone, stopCh, pauseCh, done)
+	r.registry.spawn(goroutineSQPoll, func() { sp.run(prevDone, stopCh, pauseCh, done) })
 }
 
 // stopSQPoll signals the SQPOLL goroutine to exit and waits until it can no
-// longer touch Ring memory. Every caller other than the poller's own final
-// batch DecRef (identified by sqPollDropCtx) waits for <-sp.done as well.
+// longer touch Ring memory. Only Shutdown calls it: every other stopper uses
+// stopSQPollNoWait.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
@@ -527,7 +628,49 @@ func (r *Ring) stopSQPoll(ctx context.Context) {
 	if sp == nil {
 		return
 	}
-	waitFull := sqPollFromDropCtx(ctx) != sp
+	started, done := r.signalSQPollStop()
+	if !started {
+		return
+	}
+	sp.busyWG.Wait()
+	if sqPollFromDropCtx(ctx) != sp {
+		<-done
+	}
+}
+
+// stopSQPollNoWait signals the SQPOLL poller to stop without waiting for it
+// and starts no goroutine. Release, creator exit and execve, and
+// io_uring_enter after a creator execve call it: a poller batch may be
+// blocked in a host call (a classification Stat, an opcode body, or a
+// deferred file drop), and a task goroutine that waited would hold up
+// Kernel.Pause. The poller clears the creator pointers and drops its
+// teardown reference in its run exit defer.
+//
+// L-1: the dead creator's MemoryManager and FDTable stay pinned only by the
+// running batch (borrowBatch IncUsers and TryIncRef). releaseAll drops both
+// before the poller exits, and no new batch starts after the stop, so the pin
+// lasts no longer than the host call already in progress, as for a worker.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) stopSQPollNoWait() {
+	r.signalSQPollStop()
+}
+
+// signalSQPollStop marks the SQPOLL poller dead, closes its stop channel, and
+// wakes SQ-space waiters without waiting for the poller. If no poller
+// goroutine is active, it clears the creator pointers itself (M-7). It is
+// idempotent.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) signalSQPollStop() (started bool, done chan struct{}) {
+	sp := r.sqPoll
+	if sp == nil {
+		return false, nil
+	}
 	sp.dead.Store(1)
 
 	sp.mu.Lock()
@@ -536,36 +679,31 @@ func (r *Ring) stopSQPoll(ctx context.Context) {
 		sp.stopClosed = true
 		close(sp.stopCh)
 	}
-	started := sp.started
-	done := sp.done
+	sp.gen++
+	if sp.pollerActive == 0 {
+		sp.clearCreatorPointersLocked()
+	}
+	started = sp.started
+	done = sp.done
 	sp.mu.Unlock()
 
 	r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
-	if !started {
-		return
-	}
-	sp.busyWG.Wait()
-	if waitFull {
-		<-done
-	}
-	// Once the poller is permanently stopped and exited, clear non-owning
-	// creator pointers so checkpoint never serializes a torn-down MM or
-	// FDTable (M-7).
-	if waitFull {
-		sp.mu.Lock()
-		sp.ownerTask = nil
-		sp.creatorMM = nil
-		sp.creatorFDTable = nil
-		sp.mu.Unlock()
-	}
+	return started, done
 }
 
+// testReleaseCreatorRefsHook, when set by package tests, runs at the start of
+// releaseCreatorRefs.
+var testReleaseCreatorRefsHook func()
+
 // releaseCreatorRefs drops the long-lived creator FS and namespace references
-// held by sp. Call after stopSQPoll finishes or on setup failure before
-// startSQPoll runs.
-func (sp *sqPoll) releaseCreatorRefs() {
+// held by sp, using ctx for the drops. releaseResources calls it after the
+// poller exited; New calls it on setup failure before startSQPoll runs.
+func (sp *sqPoll) releaseCreatorRefs(ctx context.Context) {
 	if sp == nil {
 		return
+	}
+	if h := testReleaseCreatorRefsHook; h != nil {
+		h()
 	}
 	sp.mu.Lock()
 	fsCtx := sp.creatorFSContext
@@ -581,26 +719,27 @@ func (sp *sqPoll) releaseCreatorRefs() {
 	sp.mu.Unlock()
 
 	if fsCtx != nil {
-		fsCtx.DecRef(sp.sctx)
+		fsCtx.DecRef(ctx)
 	}
 	if mntns != nil {
-		mntns.DecRef(sp.sctx)
+		mntns.DecRef(ctx)
 	}
 	if utsns != nil {
-		utsns.DecRef(sp.sctx)
+		utsns.DecRef(ctx)
 	}
 	if ipcns != nil {
-		ipcns.DecRef(sp.sctx)
+		ipcns.DecRef(ctx)
 	}
 	if netns != nil {
-		netns.DecRef(sp.sctx)
+		netns.DecRef(ctx)
 	}
 }
 
 // releaseSQPollResources clears ownerTask, drops creator FS/mount namespace
 // references, and releases the sandbox MaxSQPollRings cap slot once during
-// Ring.Release.
-func (r *Ring) releaseSQPollResources() {
+// Ring.Release. onDropLane is true only when the caller runs as a laneDrop
+// job or with no registry.
+func (r *Ring) releaseSQPollResources(ctx context.Context, onDropLane bool) {
 	sp := r.sqPoll
 	if sp == nil {
 		return
@@ -611,7 +750,17 @@ func (r *Ring) releaseSQPollResources() {
 	sp.capReleased = true
 	sp.mu.Unlock()
 
-	sp.releaseCreatorRefs()
+	// A creator FS context or namespace drop can run filesystem release
+	// code, so it runs on laneDrop: inline when releaseResources already
+	// runs there, else as a job. A lanePin worker also has capDrop, so the
+	// caller states the lane (LC-7). The SQPOLL slot returns at once. Use
+	// the kernel supervisor context: sp.sctx is nil between afterLoad and
+	// PrepareAfterRestore.
+	if r.registry == nil || onDropLane {
+		sp.releaseCreatorRefs(ctx)
+	} else {
+		r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) { sp.releaseCreatorRefs(dctx) })
+	}
 	if releaseCap {
 		r.registry.releaseSQPollRing()
 	}
@@ -631,20 +780,51 @@ func (r *Ring) onSQPollTaskExit(ctx context.Context, t *kernel.Task) {
 	}
 
 	// Reassign task-bound owner if t was the current owner.
-	var fallback *kernel.Task
+	var (
+		fallback *kernel.Task
+		snap     sqIdentity
+	)
 	if sp.creatorTG != nil && t.ThreadGroup() == sp.creatorTG {
-		fallback = sp.findLiveTGTaskExcluding(t)
+		snap = sp.snapshot()
+		if snap.live {
+			fallback = sp.findLiveTGTaskExcluding(t, snap)
+		}
 	}
 	sp.mu.Lock()
 	if sp.ownerTask == t {
-		sp.ownerTask = fallback
+		if sp.isLiveLocked() && sp.gen == snap.gen {
+			sp.ownerTask = fallback
+		} else {
+			sp.ownerTask = nil
+		}
 	}
 	sp.mu.Unlock()
 
-	// Stop the poller once the creator thread group has exited.
+	// Stop the poller once the creator thread group has exited, without
+	// joining it from the exiting task.
 	if sp.creatorTG != nil && t.ThreadGroup() == sp.creatorTG && !sp.creatorTG.HasNonExitingTasks() {
-		r.stopSQPoll(ctx)
+		r.stopSQPollNoWait()
 	}
+}
+
+// closeSQPollAdmission closes SQPOLL admission when t belongs to the creator
+// thread group and that group execs or has no task left that is not exiting
+// (LC-6). onTaskExit and onTaskExec call it just before cancelTaskRequests,
+// so a batch request either joins r.inflight before admission closes and is
+// swept, or is refused by revokedLocked.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) closeSQPollAdmission(t *kernel.Task, exec bool) {
+	sp := r.sqPoll
+	if sp == nil || t == nil || sp.creatorTG == nil || t.ThreadGroup() != sp.creatorTG {
+		return
+	}
+	if !exec && sp.creatorTG.HasNonExitingTasks() {
+		return
+	}
+	r.mu.Lock()
+	r.sqPollAdmissionClosed.Store(1)
+	r.mu.Unlock()
 }
 
 // onSQPollTaskExec stops the SQPOLL poller immediately when the creator thread
@@ -659,50 +839,12 @@ func (r *Ring) onSQPollTaskExec(ctx context.Context, t *kernel.Task) {
 		return
 	}
 	if sp.creatorTG != nil && t.ThreadGroup() == sp.creatorTG {
-		r.stopSQPoll(ctx)
+		r.stopSQPollNoWait()
 	}
 }
 
-// taskMatchesCreatorSelf reports whether calling task t (running on its own
-// goroutine) shares the creator's MemoryManager and FDTable.
-func (sp *sqPoll) taskMatchesCreatorSelf(t *kernel.Task) bool {
-	if sp == nil || t == nil {
-		return false
-	}
-	if sp.creatorMM != nil && t.MemoryManager() != sp.creatorMM {
-		return false
-	}
-	if sp.creatorFDTable != nil && t.FDTable() != sp.creatorFDTable {
-		return false
-	}
-	return true
-}
-
-// taskMatchesCreatorOther safely reports whether another task cand shares the
-// creator's MemoryManager and FDTable.
-func (sp *sqPoll) taskMatchesCreatorOther(cand *kernel.Task) bool {
-	if sp == nil || cand == nil {
-		return false
-	}
-	var (
-		curMM  *mm.MemoryManager
-		curFDT *kernel.FDTable
-	)
-	cand.WithMuLocked(func(t *kernel.Task) {
-		curMM = t.MemoryManager()
-		curFDT = t.FDTable()
-	})
-	if sp.creatorMM != nil && curMM != sp.creatorMM {
-		return false
-	}
-	if sp.creatorFDTable != nil && curFDT != sp.creatorFDTable {
-		return false
-	}
-	return true
-}
-
-func (sp *sqPoll) findLiveTGTaskExcluding(exclude *kernel.Task) *kernel.Task {
-	if sp.creatorTG == nil {
+func (sp *sqPoll) findLiveTGTaskExcluding(exclude *kernel.Task, snap sqIdentity) *kernel.Task {
+	if sp == nil || sp.creatorTG == nil || !snap.live || snap.mm == nil || snap.fdTable == nil {
 		return nil
 	}
 	var cands []*kernel.Task
@@ -714,17 +856,23 @@ func (sp *sqPoll) findLiveTGTaskExcluding(exclude *kernel.Task) *kernel.Task {
 		return true
 	})
 	for _, cand := range cands {
-		if cand.ExitState() == kernel.TaskExitNone && sp.taskMatchesCreatorOther(cand) {
+		if cand.ExitState() == kernel.TaskExitNone && snap.matchesTaskOther(cand) {
 			return cand
 		}
 	}
 	return nil
 }
 
-// creatorExeced reports whether the creator thread group replaced its address
-// space through execve.
-func (sp *sqPoll) creatorExeced() bool {
-	if sp == nil || sp.creatorTG == nil || sp.creatorMM == nil {
+// creatorExecedWithMM reports whether the creator thread group replaced
+// creatorMM through execve.
+func (sp *sqPoll) creatorExecedWithMM(creatorMM *mm.MemoryManager) bool {
+	if sp == nil {
+		return false
+	}
+	if sp.creatorExecedOverride != nil {
+		return sp.creatorExecedOverride(creatorMM)
+	}
+	if sp.creatorTG == nil || creatorMM == nil {
 		return false
 	}
 	leader := sp.creatorTG.Leader()
@@ -735,7 +883,22 @@ func (sp *sqPoll) creatorExeced() bool {
 	leader.WithMuLocked(func(t *kernel.Task) {
 		curMM = t.MemoryManager()
 	})
-	return curMM != nil && curMM != sp.creatorMM
+	return curMM != nil && curMM != creatorMM
+}
+
+// creatorExeced reports whether the creator thread group replaced its address
+// space through execve.
+//
+// +checklocksexclude:sp.mu
+func (sp *sqPoll) creatorExeced() bool {
+	if sp == nil || sp.creatorTG == nil {
+		return false
+	}
+	snap := sp.snapshot()
+	if !snap.live || snap.mm == nil {
+		return false
+	}
+	return sp.creatorExecedWithMM(snap.mm)
 }
 
 func (sp *sqPoll) isStopping() bool {
@@ -757,14 +920,21 @@ func (sp *sqPoll) isStoppingCh(stopCh, pauseCh <-chan struct{}) bool {
 }
 
 func (sp *sqPoll) enterBusy() bool {
+	_, ok := sp.enterBusySnapshot()
+	return ok
+}
+
+// +checklocksexclude:sp.mu
+func (sp *sqPoll) enterBusySnapshot() (sqIdentity, bool) {
 	sp.mu.Lock()
-	if sp.stopped || sp.paused {
+	if sp.stopped || sp.paused || sp.dead.Load() != 0 {
 		sp.mu.Unlock()
-		return false
+		return sqIdentity{}, false
 	}
+	snap := sp.snapshotLocked()
 	sp.busyWG.Add(1)
 	sp.mu.Unlock()
-	return true
+	return snap, true
 }
 
 func (sp *sqPoll) leaveBusy() {
@@ -806,15 +976,28 @@ func drainSignal(ch <-chan struct{}) {
 // resolveOwnerTask returns the current live task for task-bound SQPOLL
 // operations, falling back to any non-exiting sibling in the creator thread
 // group sharing the creator's MemoryManager and FDTable.
+//
+// +checklocksexclude:sp.mu
 func (sp *sqPoll) resolveOwnerTask() *kernel.Task {
+	if sp == nil {
+		return nil
+	}
 	sp.mu.Lock()
+	snap := sp.snapshotLocked()
 	owner := sp.ownerTask
 	sp.mu.Unlock()
-	if owner != nil && owner.ExitState() == kernel.TaskExitNone && sp.taskMatchesCreatorOther(owner) {
+	if !snap.live {
+		return nil
+	}
+	if owner != nil && owner.ExitState() == kernel.TaskExitNone && snap.matchesTaskOther(owner) {
 		return owner
 	}
-	fallback := sp.findLiveTGTaskExcluding(nil)
+	fallback := sp.findLiveTGTaskExcluding(nil, snap)
 	sp.mu.Lock()
+	if !sp.isLiveLocked() || sp.gen != snap.gen {
+		sp.mu.Unlock()
+		return nil
+	}
 	if sp.ownerTask == owner {
 		sp.ownerTask = fallback
 	}
@@ -826,22 +1009,28 @@ func (sp *sqPoll) resolveOwnerTask() *kernel.Task {
 // adoptOwnerTask installs t as the task-bound owner only when t shares the
 // creator's MemoryManager and FDTable (MJ-1). A foreign task never becomes the
 // owner for task-bound SQPOLL requests.
+//
+// +checklocksexclude:sp.mu
 func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 	if sp == nil || t == nil {
 		return
 	}
-	compatible := sp.taskMatchesCreatorSelf(t)
-
 	sp.mu.Lock()
-	if sp.stopped {
-		sp.mu.Unlock()
-		return
-	}
+	snap := sp.snapshotLocked()
 	owner := sp.ownerTask
 	sp.mu.Unlock()
+	sp.adoptOwnerTaskWithSnap(t, snap, owner)
+}
+
+// +checklocksexclude:sp.mu
+func (sp *sqPoll) adoptOwnerTaskWithSnap(t *kernel.Task, snap sqIdentity, owner *kernel.Task) {
+	if sp == nil || t == nil || !snap.live {
+		return
+	}
+	compatible := snap.matchesTaskSelf(t)
 
 	ownerValid := owner != nil && owner.ExitState() == kernel.TaskExitNone &&
-		((owner == t && compatible) || (owner != t && sp.taskMatchesCreatorOther(owner)))
+		((owner == t && compatible) || (owner != t && snap.matchesTaskOther(owner)))
 	if ownerValid {
 		return
 	}
@@ -850,11 +1039,11 @@ func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 	if compatible {
 		fallback = t
 	} else {
-		fallback = sp.findLiveTGTaskExcluding(nil)
+		fallback = sp.findLiveTGTaskExcluding(nil, snap)
 	}
 
 	sp.mu.Lock()
-	if !sp.stopped && sp.ownerTask == owner {
+	if sp.isLiveLocked() && sp.gen == snap.gen && sp.ownerTask == owner {
 		sp.ownerTask = fallback
 	}
 	sp.mu.Unlock()
@@ -871,44 +1060,51 @@ func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 // the SQPOLL busy section (Invariant B-1a). Parking an unadoptable request
 // would race with an entering foreign peer that checks before the poller parks
 // it, stranding the peer in Ring.Wait indefinitely.
+// +checklocksexclude:sp.mu
 func (sp *sqPoll) enqueueTaskBound(req *Request) {
 	r := sp.ring
-	if sp.dead.Load() != 0 || req.cancelled.Load() != 0 {
+	if !sp.snapshot().live || req.cancelled.Load() != 0 {
 		req.finishFromIssuingTimer(sp.sctx, req.canceledResult(sp.sctx, true))
 		return
 	}
 	owner := sp.resolveOwnerTask()
 	if owner == nil {
 		sp.mu.Lock()
-		if !sp.stopped && sp.ownerTask != nil && sp.ownerTask.ExitState() == kernel.TaskExitNone {
+		snap := sp.snapshotLocked()
+		if snap.live && sp.ownerTask != nil && sp.ownerTask.ExitState() == kernel.TaskExitNone {
 			owner = sp.ownerTask
 		}
 		sp.mu.Unlock()
-		if owner != nil && !sp.taskMatchesCreatorOther(owner) {
+		if owner != nil && !snap.matchesTaskOther(owner) {
 			owner = nil
 		}
 	}
-	if owner == nil || sp.dead.Load() != 0 {
+	if owner == nil || !sp.snapshot().live {
 		req.finishFromIssuingTimer(sp.sctx, req.canceledResult(sp.sctx, true))
 		return
 	}
 	if req.ownerTask != owner || req.ownerTaskCtx == nil {
 		oldTC := req.ownerTaskCtx
 		newTC := r.registry.acquireTaskCtx(owner)
+		// req is on r.inflight, so cancelTaskRequests reads its owner
+		// under r.mu.
 		r.mu.Lock()
 		closed := r.closed
+		revoked := closed
 		if !closed {
 			req.ownerTask = owner
+			req.bindOwnerTaskCtx(newTC)
+			revoked = r.revokedLocked(req)
 		}
 		r.mu.Unlock()
 		if closed {
 			newTC.release(r.registry)
+		} else if oldTC != nil {
+			oldTC.release(r.registry)
+		}
+		if revoked {
 			req.finishFromIssuingTimer(sp.sctx, req.canceledResult(sp.sctx, true))
 			return
-		}
-		req.ownerTaskCtx = newTC
-		if oldTC != nil {
-			oldTC.release(r.registry)
 		}
 	}
 	if req.tryEnqueueFromIssuing() {
@@ -917,9 +1113,49 @@ func (sp *sqPoll) enqueueTaskBound(req *Request) {
 }
 
 // borrowBatch acquires temporary references to the creator's MemoryManager and
-// FDTable for one SQPOLL submission pass.
+// FDTable for one SQPOLL submission pass. When dead is true, batch may still
+// be non-nil to carry borrowed references that the caller must release via
+// batch.releaseAll strictly after leaving busyWG.
+//
+// +checklocksexclude:sp.mu
 func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
-	if sp.creatorExeced() {
+	var (
+		snap      sqIdentity
+		borrowedM *mm.MemoryManager
+		borrowedF *kernel.FDTable
+		mmFailed  bool
+	)
+	sp.mu.Lock()
+	snap = sp.snapshotLocked()
+	if snap.live {
+		if snap.mm != nil {
+			if snap.mm.IncUsers() {
+				borrowedM = snap.mm
+			} else {
+				mmFailed = true
+			}
+		}
+		if !mmFailed && snap.fdTable != nil && snap.fdTable.TryIncRef() {
+			borrowedF = snap.fdTable
+		}
+	}
+	sp.mu.Unlock()
+
+	if !snap.live {
+		return nil, true
+	}
+	if sp.creatorExecedWithMM(snap.mm) {
+		if borrowedF != nil || borrowedM != nil {
+			return &sqPollBatch{
+				sp:      sp,
+				sctx:    sp.sctx,
+				mm:      borrowedM,
+				fdTable: borrowedF,
+			}, true
+		}
+		return nil, true
+	}
+	if mmFailed && sp.creatorTG != nil && !sp.creatorTG.HasNonExitingTasks() {
 		return nil, true
 	}
 
@@ -938,20 +1174,11 @@ func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
 	}
 
 	b := &sqPollBatch{
-		sp:   sp,
-		sctx: sp.sctx,
-		ctx:  newWorkerContext(&baseID),
-	}
-
-	if sp.creatorMM != nil {
-		if sp.creatorMM.IncUsers() {
-			b.mm = sp.creatorMM
-		} else if sp.creatorExeced() || (sp.creatorTG != nil && !sp.creatorTG.HasNonExitingTasks()) {
-			return nil, true
-		}
-	}
-	if sp.creatorFDTable != nil && sp.creatorFDTable.TryIncRef() {
-		b.fdTable = sp.creatorFDTable
+		sp:      sp,
+		sctx:    sp.sctx,
+		ctx:     newWorkerContext(&baseID),
+		mm:      borrowedM,
+		fdTable: borrowedF,
 	}
 	return b, false
 }
@@ -981,17 +1208,43 @@ func (b *sqPollBatch) releaseAll() {
 	if b == nil {
 		return
 	}
+	// The poller has capNoBlock. sqPoll holds no reference to the creator's
+	// memory manager or descriptor table, so the batch's references are the
+	// last ones once the creator exits, execs, or unshares its table. A
+	// reference that is not the last drops inline with one compare and
+	// swap, which never tears the object down. The last reference goes to
+	// lanePin, memory manager first, so the poller never closes a lingering
+	// socket and a deferred file drop on laneDrop never delays it (LC-3,
+	// LC-7).
+	//
+	// Drop the deferred references first, while the batch still holds its
+	// own memory manager, descriptor table, and ring references, so that a
+	// request's reference on those is never the last (merged-v2 v2.3). The
+	// ring reference also keeps Ring.Release, which drops sp's creator
+	// namespaces, from starting, so sp witnesses them.
+	sp := b.sp
+	reg := sp.ring.registry
+	w := nsWitness{mnt: sp.creatorMntNS, uts: sp.creatorUTSNS, ipc: sp.creatorIPCNS, net: sp.creatorNetNS}
 	for i := range b.deferredDrops {
-		b.deferredDrops[i].release(b.sctx)
+		b.deferredDrops[i].dropNotLast(&w)
 	}
+	releaseDropped(b.sctx, reg, poolBase{sctx: b.sctx}, b.deferredDrops)
 	b.deferredDrops = nil
+	var pins refPins
+	if b.mm != nil {
+		if !b.mm.TryDecUsersNotLast() {
+			pins.addMM(b.mm)
+		}
+		b.mm = nil
+	}
 	if b.fdTable != nil {
-		b.fdTable.DecRef(b.sctx)
+		if !b.fdTable.TryDecRefNotLast() {
+			pins.addFDT(b.fdTable)
+		}
 		b.fdTable = nil
 	}
-	if b.mm != nil {
-		b.mm.DecUsers(b.sctx)
-		b.mm = nil
+	if !pins.empty() {
+		pins.submit(reg, b.sctx)
 	}
 	if b.ringRef {
 		b.ringRef = false
@@ -1072,7 +1325,7 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 	req.idCaptured = true
 	if owner := sp.resolveOwnerTask(); owner != nil {
 		req.ownerTask = owner
-		req.ownerTaskCtx = r.registry.acquireTaskCtx(owner)
+		req.bindOwnerTaskCtx(r.registry.acquireTaskCtx(owner))
 	}
 	return nil
 }
@@ -1104,21 +1357,37 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 	r := sp.ring
 	defer func() {
 		sp.clearBacklogParked()
-		sp.mu.Lock()
-		isStopped := sp.stopped || sp.dead.Load() != 0
-		sp.mu.Unlock()
 		wasPaused := false
 		select {
 		case <-pauseCh:
 			wasPaused = true
 		default:
 		}
-		if !wasPaused || isStopped {
+		sp.mu.Lock()
+		isStopped := sp.stopped || sp.dead.Load() != 0
+		markDead := !wasPaused || isStopped
+		sp.pollerActive--
+		if markDead {
 			sp.dead.Store(1)
+			sp.stopped = true
+			if !sp.stopClosed {
+				sp.stopClosed = true
+				close(sp.stopCh)
+			}
+			sp.gen++
+		}
+		if sp.stopped && sp.pollerActive == 0 {
+			// No batch can run now: every enterBusy runs on a poller
+			// goroutine, and this was the last one (M-7).
+			sp.clearCreatorPointersLocked()
+		}
+		sp.mu.Unlock()
+		if markDead {
 			r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
 		}
 		r.registry.decSQPollActive()
 		close(done)
+		r.decTeardownRef()
 	}()
 
 	// If a previous pauseSQPollUntil timed out and rolled back before the prior
@@ -1201,10 +1470,11 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 		// Phase 3 (Idle): store IORING_SQ_NEED_WAKEUP, re-test sq.tail once to
 		// eliminate the lost-submission window, and block until woken, paused,
 		// or stopped.
-		if !sp.enterBusy() {
+		snap, ok := sp.enterBusySnapshot()
+		if !ok {
 			return
 		}
-		if sp.creatorExeced() {
+		if sp.creatorExecedWithMM(snap.mm) {
 			sp.leaveBusy()
 			return
 		}
@@ -1276,11 +1546,15 @@ func (sp *sqPoll) sleepInterval(timerPtr **time.Timer, d time.Duration, stopCh, 
 
 func (sp *sqPoll) consumeOnce(stopCh, pauseCh <-chan struct{}) (submitted int, progressed bool, backlogFull bool, dead bool) {
 	r := sp.ring
-	if !sp.enterBusy() {
+	snap, ok := sp.enterBusySnapshot()
+	if !ok {
 		return 0, false, false, true
 	}
+	if h := sp.busyHook.Load(); h != nil {
+		(*h)()
+	}
 	if !r.hasPendingSQ() {
-		if sp.creatorExeced() {
+		if sp.creatorExecedWithMM(snap.mm) {
 			sp.leaveBusy()
 			return 0, false, false, true
 		}
@@ -1295,8 +1569,14 @@ func (sp *sqPoll) consumeOnce(stopCh, pauseCh <-chan struct{}) (submitted int, p
 
 	batch, isDead := sp.borrowBatch()
 	if isDead {
-		sp.leaveBusy()
-		r.vfsfd.DecRef(sp.dropCtx)
+		if batch != nil {
+			batch.ringRef = true
+			sp.leaveBusy()
+			batch.releaseAll()
+		} else {
+			sp.leaveBusy()
+			r.vfsfd.DecRef(sp.dropCtx)
+		}
 		return 0, false, false, true
 	}
 	batch.ringRef = true
@@ -1378,10 +1658,11 @@ func (sp *sqPoll) pollUntilIdle(timerPtr **time.Timer, idleStart time.Time, stop
 		case <-pauseCh:
 			return false, true
 		case <-sp.wakeCh:
-			if !sp.enterBusy() {
+			snap, ok := sp.enterBusySnapshot()
+			if !ok {
 				return false, true
 			}
-			if sp.creatorExeced() {
+			if sp.creatorExecedWithMM(snap.mm) {
 				sp.leaveBusy()
 				return false, true
 			}
@@ -1392,10 +1673,11 @@ func (sp *sqPoll) pollUntilIdle(timerPtr **time.Timer, idleStart time.Time, stop
 			}
 			deadline = time.Now().Add(sp.idleDur)
 		case <-(*timerPtr).C:
-			if !sp.enterBusy() {
+			snap, ok := sp.enterBusySnapshot()
+			if !ok {
 				return false, true
 			}
-			if sp.creatorExeced() {
+			if sp.creatorExecedWithMM(snap.mm) {
 				sp.leaveBusy()
 				return false, true
 			}
@@ -1424,15 +1706,19 @@ func (r *Ring) EnterSQPoll(t *kernel.Task, toSubmit uint32, flags uint32) (int, 
 	if flushed > 0 {
 		sp.wake()
 	}
-	sp.adoptOwnerTask(t)
 
-	if sp.creatorExeced() {
-		r.stopSQPoll(t)
+	sp.mu.Lock()
+	snap := sp.snapshotLocked()
+	owner := sp.ownerTask
+	sp.mu.Unlock()
+	if !snap.live {
 		return 0, linuxerr.EOWNERDEAD
 	}
-	if sp.dead.Load() != 0 {
+	if sp.creatorExecedWithMM(snap.mm) {
+		r.stopSQPollNoWait()
 		return 0, linuxerr.EOWNERDEAD
 	}
+	sp.adoptOwnerTaskWithSnap(t, snap, owner)
 
 	if flags&linux.IORING_ENTER_SQ_WAKEUP != 0 {
 		sp.wake()
@@ -1466,11 +1752,12 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 		if closed {
 			return true, linuxerr.EBADF
 		}
-		if sp.creatorExeced() {
-			r.stopSQPoll(t)
+		snap := sp.snapshot()
+		if !snap.live {
 			return true, linuxerr.EOWNERDEAD
 		}
-		if sp.dead.Load() != 0 {
+		if sp.creatorExecedWithMM(snap.mm) {
+			r.stopSQPollNoWait()
 			return true, linuxerr.EOWNERDEAD
 		}
 		if r.sqHasSpace() {
@@ -1484,12 +1771,8 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 	}
 
 	entry, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp)
-	r.unsavableCQWaiters.Add(1)
-	r.cqQueue.EventRegister(&entry)
-	defer func() {
-		r.cqQueue.EventUnregister(&entry)
-		r.unsavableCQWaiters.Add(-1)
-	}()
+	qw := registerTransientQueueWaiter(&r.cqQueue, &entry, &r.unsavableCQWaiters)
+	defer qw.unregister()
 	var tc *taskCtx
 	if t != nil {
 		tc = r.registry.acquireTaskCtx(t)

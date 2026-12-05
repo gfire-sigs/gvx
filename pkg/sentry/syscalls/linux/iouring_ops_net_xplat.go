@@ -1205,17 +1205,24 @@ func finishSendResult(ic *iouring.IssueContext, req *iouring.Request, args *send
 	if !args.ZeroCopy {
 		return iouring.Result{Res: int32(total), ShortIO: shortIO}
 	}
-	ic.Ring.PostSendZCResult(ic, req, int32(total), 0)
-	var notifRes int32
-	if args.ReportUsage {
-		usageBit := uint32(linux.IORING_NOTIF_USAGE_ZC_COPIED)
-		notifRes = int32(usageBit)
-	}
 	return iouring.Result{
-		Res:     notifRes,
-		Flags:   linux.IORING_CQE_F_NOTIF,
-		ShortIO: shortIO,
+		Res:       sendZCNotifRes(args),
+		Flags:     linux.IORING_CQE_F_NOTIF,
+		ShortIO:   shortIO,
+		HasAuxCQE: true,
+		AuxCQE:    iouring.MoreCQE(req, int32(total), nil),
 	}
+}
+
+// sendZCNotifRes returns the result of the F_NOTIF CQE. No gvx send uses
+// zero copy, so IORING_SEND_ZC_REPORT_USAGE reports
+// IORING_NOTIF_USAGE_ZC_COPIED (Linux v6.12 io_uring/notif.c:23-24).
+func sendZCNotifRes(args *sendArgs) int32 {
+	if !args.ReportUsage {
+		return 0
+	}
+	usageBit := uint32(linux.IORING_NOTIF_USAGE_ZC_COPIED)
+	return int32(usageBit)
 }
 
 func finishSendError(ic *iouring.IssueContext, req *iouring.Request, args *sendArgs, err error) iouring.Result {
@@ -1224,20 +1231,13 @@ func finishSendError(ic *iouring.IssueContext, req *iouring.Request, args *sendA
 	}
 	// Linux v6.12 io_uring/net.c:io_send_zc, io_sendmsg_zc, io_sendrecv_fail,
 	// and io_send_zc_cleanup post the error CQE with IORING_CQE_F_MORE
-	// followed by an IORING_CQE_F_NOTIF CQE on issue-time failures. The
-	// failed request never used zero copy, so with
-	// IORING_SEND_ZC_REPORT_USAGE the notification reports
-	// IORING_NOTIF_USAGE_ZC_COPIED (io_uring/notif.c:23-24).
-	ic.Ring.PostSendZCError(ic, req, err)
-	var notifRes int32
-	if args.ReportUsage {
-		usageBit := uint32(linux.IORING_NOTIF_USAGE_ZC_COPIED)
-		notifRes = int32(usageBit)
-	}
+	// followed by an IORING_CQE_F_NOTIF CQE on issue-time failures.
 	return iouring.Result{
-		Res:      notifRes,
-		Flags:    linux.IORING_CQE_F_NOTIF,
-		LinkFail: true,
+		Res:       sendZCNotifRes(args),
+		Flags:     linux.IORING_CQE_F_NOTIF,
+		LinkFail:  true,
+		HasAuxCQE: true,
+		AuxCQE:    iouring.MoreCQE(req, 0, err),
 	}
 }
 

@@ -104,6 +104,10 @@ type Result struct {
 	// queued asynchronous state (such as POLL_ADD) and relinquished reqIssuing
 	// ownership; callers must not re-inspect req.state or finalize req (M-2).
 	Parked bool
+	// partner is set with Parked by an inline opcode whose CQE must follow
+	// the CQEs of targets that publish from their futex watchers. The
+	// issuer passes the result to Request.releaseParked (Section 2.4).
+	partner *partner
 	// EtimeSuccess marks a -ETIME timeout completion carrying
 	// IORING_TIMEOUT_ETIME_SUCCESS so it posts -ETIME without breaking links
 	// (Linux io_uring/timeout.c:io_timeout_fn).
@@ -112,6 +116,12 @@ type Result struct {
 	// preceding F_MORE result CQE reported an error, so non-hard linked
 	// successors cancel with ECANCELED.
 	LinkFail bool
+	// HasAuxCQE and AuxCQE carry the IORING_CQE_F_MORE result CQE of a
+	// SEND_ZC or SENDMSG_ZC request. The completer writes AuxCQE right
+	// before the primary F_NOTIF CQE in the same Ring.mu section, so no
+	// other CQE lands between them (Linux v6.12 io_uring/net.c:io_send_zc).
+	HasAuxCQE bool
+	AuxCQE    linux.IOUringCqe
 	// PollFile and PollMask optionally override the wait target when Err is
 	// linuxerr.ErrWouldBlock. Zero values default to req.File() and desc.PollMask.
 	PollFile *vfs.FileDescription
@@ -125,6 +135,15 @@ type Result struct {
 // OpArgs owns submit-time copied arguments attached to a Request.
 type OpArgs interface {
 	Release(ctx context.Context)
+}
+
+// FileHoldingArgs is implemented by OpArgs whose Release can drop a file
+// reference. HoldsFile reports whether it still holds one. A workerPool
+// worker never drops such arguments inline, because the file may be a
+// lingering socket.
+type FileHoldingArgs interface {
+	OpArgs
+	HoldsFile() bool
 }
 
 // OpDesc describes one registered io_uring opcode.

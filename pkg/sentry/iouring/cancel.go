@@ -95,6 +95,11 @@ func (c *cancelCriteria) matches(req *Request) bool {
 	if req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT {
 		return false
 	}
+	// A parked partner (ASYNC_CANCEL or TIMEOUT_REMOVE) already ran and
+	// waits only to post after its targets.
+	if req.partnerParked {
+		return false
+	}
 	state := req.state.Load()
 	if state == reqCompleting || state == reqDone {
 		return false
@@ -277,27 +282,24 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 		return Result{Err: linuxerr.ENOENT}
 	}
 
+	// A won target parked on a futex publishes from its watcher. self then
+	// parks as its partner and posts after the last such target (R2-4).
+	var p *partner
 	cancelled := 0
 	already := 0
 	for _, cand := range cands {
-		var won bool
-		if offload {
-			won = cand.cancelOffload(ctx)
-		} else {
-			won = cand.cancel(ctx)
-		}
+		won, interrupted := cand.tryCancelFor(ctx, offload, self, &p)
 		if won {
 			cancelled++
 			if !cancelAll {
 				if cancelReturnsCount(cand.SQE.Opcode) {
-					return Result{Res: 1}
+					return parkedPartnerResult(p, Result{Res: 1})
 				}
-				return Result{Res: 0}
+				return parkedPartnerResult(p, Result{Res: 0})
 			}
 			continue
 		}
-		st := cand.state.Load()
-		if st != reqDone {
+		if cancelFoundRunning(cand, interrupted) {
 			already++
 			if !cancelAll {
 				return Result{Err: linuxerr.EALREADY}
@@ -307,7 +309,7 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 
 	if cancelAll {
 		if cancelled > 0 {
-			return Result{Res: int32(cancelled)}
+			return parkedPartnerResult(p, Result{Res: int32(cancelled)})
 		}
 		if already > 0 {
 			return Result{Err: linuxerr.EALREADY}
@@ -318,6 +320,15 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 		return Result{Err: linuxerr.EALREADY}
 	}
 	return Result{Err: linuxerr.ENOENT}
+}
+
+// cancelFoundRunning reports whether a cancel that did not win cand found it
+// running, which ASYNC_CANCEL reports as -EALREADY (Linux
+// IO_WQ_CANCEL_RUNNING). A target this cancel interrupted was running when
+// found, even if its worker has since completed it. A completed target that
+// the cancel did not interrupt is not found (-ENOENT).
+func cancelFoundRunning(cand *Request, interrupted bool) bool {
+	return interrupted || cand.state.Load() != reqDone
 }
 
 // registerSyncCancel implements IORING_REGISTER_SYNC_CANCEL.
@@ -398,12 +409,8 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 	cancelAll := crit.flags&(linux.IORING_ASYNC_CANCEL_ALL|linux.IORING_ASYNC_CANCEL_ANY) != 0
 
 	entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp)
-	r.syncCancelQueue.EventRegister(&entry)
-	r.syncCancelWaiters.Add(1)
-	defer func() {
-		r.syncCancelWaiters.Add(-1)
-		r.syncCancelQueue.EventUnregister(&entry)
-	}()
+	qw := registerTransientQueueWaiter(&r.syncCancelQueue, &entry, &r.syncCancelWaiters)
+	defer qw.unregister()
 	var tc *taskCtx
 	if t != nil {
 		tc = r.registry.acquireTaskCtx(t)
@@ -471,6 +478,17 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 			for _, cand := range cands {
 				if cand.cancel(t) {
 					totalCancelled++
+					// A won futex wait stays on r.inflight until its watcher
+					// publishes it. Wait for that CQE, as Linux task work
+					// posts it before the syscall returns.
+					if cand.inRingList.Load() != 0 {
+						waitedTargets = append(waitedTargets, cand)
+						if !cancelAll {
+							singleReturnCount = cancelReturnsCount(cand.SQE.Opcode)
+							break
+						}
+						continue
+					}
 					if !cancelAll {
 						if cancelReturnsCount(cand.SQE.Opcode) {
 							return 1, nil
@@ -511,7 +529,7 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 		}
 		r.mu.Unlock()
 		if !stillPresent {
-			if cancelAll {
+			if cancelAll || singleReturnCount {
 				return totalCancelled, nil
 			}
 			return 0, nil

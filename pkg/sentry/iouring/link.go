@@ -18,6 +18,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -37,15 +38,82 @@ type droppedRefs struct {
 	extraMMs      []*mm.MemoryManager
 	extraFDTables []*kernel.FDTable
 	id            capturedIdentity
+	// regular reports that file is the file of a regular-file request.
+	// Files appended to extraFiles later, such as registered-file nodes,
+	// may be of any type (workerInline).
+	regular bool
 }
 
-func (d *droppedRefs) release(ctx context.Context) {
-	if d.id.k != nil {
-		ctx = d.id.k.SupervisorContext()
+// workerInline reports whether a workerPool worker may run Pass 3 of d
+// inline: d holds no file other than the file of a regular-file request.
+func (d *droppedRefs) workerInline() bool {
+	if !d.regular || len(d.extraFiles) != 0 {
+		return false
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if a, ok := d.args.(FileHoldingArgs); ok && a.HoldsFile() {
+		return false
 	}
+	return true
+}
+
+// Reference drops run in four passes. Pass 1 drops memory manager user
+// references and Pass 2 drops descriptor table references; neither waits on
+// a guest file. Pass 3 drops files, arguments, and file system and namespace
+// references, and can block, for example in a SO_LINGER wait. Pass 4 drops
+// the ring reference that the caller holds. On a task goroutine all passes
+// run inline under the task. On a workerPool worker, Pass 1 and Pass 2 run
+// inline under a drop context, and so does Pass 3 of a regular-file
+// request; any other Pass 3 goes to laneDrop. Elsewhere Pass 1 and Pass 2
+// go to lanePin and Pass 3 goes to laneDrop (or runs inline on a laneDrop
+// worker), so one request's lingering socket never delays another request's
+// memory manager or descriptor table (LC-7).
+
+// takeMMs moves d's memory manager user references to pins.
+func (d *droppedRefs) takeMMs(pins *refPins) {
+	d.forEachMM(pins.addMM)
+}
+
+// takeFDTables moves d's descriptor table references to pins.
+func (d *droppedRefs) takeFDTables(pins *refPins) {
+	d.forEachFDTable(pins.addFDT)
+}
+
+// forEachMM detaches each memory manager user reference of d and passes it
+// to fn.
+func (d *droppedRefs) forEachMM(fn func(*mm.MemoryManager)) {
+	for i, m := range d.extraMMs {
+		if m != nil {
+			fn(m)
+			d.extraMMs[i] = nil
+		}
+	}
+	d.extraMMs = nil
+	if d.id.hasMM && d.id.mm != nil {
+		fn(d.id.mm)
+	}
+	d.id.mm = nil
+	d.id.hasMM = false
+}
+
+// forEachFDTable detaches each descriptor table reference of d and passes it
+// to fn.
+func (d *droppedRefs) forEachFDTable(fn func(*kernel.FDTable)) {
+	for i, fdt := range d.extraFDTables {
+		if fdt != nil {
+			fn(fdt)
+			d.extraFDTables[i] = nil
+		}
+	}
+	d.extraFDTables = nil
+	if d.id.hasFD && d.id.fdTable != nil {
+		fn(d.id.fdTable)
+	}
+	d.id.fdTable = nil
+	d.id.hasFD = false
+}
+
+// releaseRest runs Pass 3 under ctx. Call it after takeMMs and takeFDTables.
+func (d *droppedRefs) releaseRest(ctx context.Context) {
 	if d.args != nil {
 		d.args.Release(ctx)
 		d.args = nil
@@ -61,22 +129,366 @@ func (d *droppedRefs) release(ctx context.Context) {
 		}
 	}
 	d.extraFiles = nil
-	for i, m := range d.extraMMs {
-		if m != nil {
-			m.DecUsers(ctx)
-			d.extraMMs[i] = nil
-		}
-	}
-	d.extraMMs = nil
-	for i, fdt := range d.extraFDTables {
-		if fdt != nil {
-			fdt.DecRef(ctx)
-			d.extraFDTables[i] = nil
-		}
-	}
-	d.extraFDTables = nil
 	d.id.release(ctx)
 	d.id = capturedIdentity{}
+}
+
+// refPins counts the memory manager and descriptor table references of one
+// drop batch, one entry per distinct object. The first entries of each list
+// live in the struct, so a typical batch allocates nothing.
+type refPins struct {
+	mms  pinList[*mm.MemoryManager]
+	fdts pinList[*kernel.FDTable]
+}
+
+type pinCount[T comparable] struct {
+	obj T
+	n   int
+}
+
+// pinList is a list of pinCount entries with inline storage for the first
+// two.
+type pinList[T comparable] struct {
+	inline [2]pinCount[T]
+	more   []pinCount[T]
+	n      int
+}
+
+func (l *pinList[T]) at(i int) *pinCount[T] {
+	if i < len(l.inline) {
+		return &l.inline[i]
+	}
+	return &l.more[i-len(l.inline)]
+}
+
+func (l *pinList[T]) add(obj T) {
+	for i := range l.n {
+		if pc := l.at(i); pc.obj == obj {
+			pc.n++
+			return
+		}
+	}
+	if l.n < len(l.inline) {
+		l.inline[l.n] = pinCount[T]{obj: obj, n: 1}
+	} else {
+		l.more = append(l.more, pinCount[T]{obj: obj, n: 1})
+	}
+	l.n++
+}
+
+func (p *refPins) addMM(m *mm.MemoryManager)  { p.mms.add(m) }
+func (p *refPins) addFDT(fdt *kernel.FDTable) { p.fdts.add(fdt) }
+func (p *refPins) empty() bool                { return p.mms.n == 0 && p.fdts.n == 0 }
+
+// releaseInline runs Pass 1 and Pass 2 under ctx.
+func (p *refPins) releaseInline(ctx context.Context) {
+	for i := range p.mms.n {
+		pc := p.mms.at(i)
+		for range pc.n {
+			pc.obj.DecUsers(ctx)
+		}
+	}
+	for i := range p.fdts.n {
+		pc := p.fdts.at(i)
+		for range pc.n {
+			pc.obj.DecRef(ctx)
+		}
+	}
+}
+
+// submit queues Pass 1 and Pass 2 on reg's lanePin, one job per object.
+// Without a Registry (package tests only) it releases inline under base.
+func (p *refPins) submit(reg *Registry, base context.Context) {
+	if reg == nil {
+		p.releaseInline(base)
+		return
+	}
+	for i := range p.mms.n {
+		pc := p.mms.at(i)
+		reg.pool.submitMMRelease(base, pc.obj, pc.n)
+	}
+	for i := range p.fdts.n {
+		pc := p.fdts.at(i)
+		reg.pool.submitFDTableRelease(base, pc.obj, pc.n)
+	}
+}
+
+// releasePinsInline runs Pass 1 and Pass 2 of ds inline under ctx: every
+// memory manager first, then every descriptor table.
+func releasePinsInline(ctx context.Context, ds []droppedRefs) {
+	for i := range ds {
+		ds[i].forEachMM(func(m *mm.MemoryManager) { m.DecUsers(ctx) })
+	}
+	for i := range ds {
+		ds[i].forEachFDTable(func(fdt *kernel.FDTable) { fdt.DecRef(ctx) })
+	}
+}
+
+// releasePinsNotLast runs Pass 1 and Pass 2 of ds on a workerPool worker.
+// It drops inline each memory manager and descriptor table reference that
+// is not the last, and sends each last one to lanePin in pass order. A last
+// reference can close the files of an exited process, among them a
+// lingering socket, which must not hold the worker slot that
+// IORING_REGISTER_IOWQ_MAX_WORKERS may have limited to one.
+func releasePinsNotLast(reg *Registry, pb poolBase, ds []droppedRefs) {
+	var pins refPins
+	for i := range ds {
+		ds[i].forEachMM(func(m *mm.MemoryManager) {
+			if !m.TryDecUsersNotLast() {
+				pins.addMM(m)
+			}
+		})
+	}
+	for i := range ds {
+		ds[i].forEachFDTable(func(fdt *kernel.FDTable) {
+			if !fdt.TryDecRefNotLast() {
+				pins.addFDT(fdt)
+			}
+		})
+	}
+	if !pins.empty() {
+		pins.submit(reg, pb.context())
+	}
+}
+
+// poolBase supplies the supervisor context of pool jobs. Kernel.
+// SupervisorContext allocates, so a drop takes one only when it queues a
+// job. sctx, if set, is a supervisor context that the caller already holds.
+type poolBase struct {
+	k    *kernel.Kernel
+	sctx context.Context
+}
+
+func (b poolBase) context() context.Context {
+	if b.sctx != nil {
+		return b.sctx
+	}
+	return supervisorContext(b.k)
+}
+
+// releaseDropped drops the references of ds as the capability of the
+// calling goroutine allows (execcap.go). ctx is the caller's context, and
+// pb supplies the supervisor context of pool jobs. releaseDropped takes
+// ownership of ds: a laneDrop job may keep its backing array. ds is left
+// empty.
+func releaseDropped(ctx context.Context, reg *Registry, pb poolBase, ds []droppedRefs) {
+	if len(ds) == 0 {
+		return
+	}
+	releaseByCap(callerCap(ctx), reg, pb, ds, true)
+}
+
+// releaseDroppedOne is releaseDropped for the references of one request. It
+// allocates only when it queues a laneDrop job.
+func releaseDroppedOne(ctx context.Context, reg *Registry, pb poolBase, d droppedRefs) {
+	if d.isEmpty() {
+		return
+	}
+	one := [1]droppedRefs{d}
+	releaseByCap(callerCap(ctx), reg, pb, one[:], false)
+}
+
+// releaseByCap implements releaseDropped for capability c. owned reports
+// whether a laneDrop job may keep ds; otherwise a job gets a copy.
+func releaseByCap(c execCap, reg *Registry, pb poolBase, ds []droppedRefs, owned bool) {
+	switch c.kind {
+	case capTask:
+		releasePinsInline(c.t, ds)
+		for i := range ds {
+			ds[i].releaseRest(c.t)
+		}
+		return
+	case capWorker:
+		dctx := c.w.dropCtx(reg)
+		releasePinsNotLast(reg, pb, ds)
+		for i := range ds {
+			if ds[i].workerInline() {
+				ds[i].releaseRest(dctx)
+			} else {
+				ds[i].dropNotLast(nil)
+			}
+		}
+		queueRest(reg, pb, ds, owned)
+		return
+	}
+	var pins refPins
+	for i := range ds {
+		ds[i].dropNotLast(nil)
+		ds[i].takeMMs(&pins)
+	}
+	for i := range ds {
+		ds[i].takeFDTables(&pins)
+	}
+	if !pins.empty() {
+		pins.submit(reg, pb.context())
+	}
+	if c.kind == capDrop {
+		for i := range ds {
+			ds[i].releaseRest(c.dctx)
+		}
+		return
+	}
+	queueRest(reg, pb, ds, owned)
+}
+
+// nsWitness names namespaces that a live owner pins with its own reference
+// while the caller drops references, so a request reference on one of them
+// is never the last. sqPollBatch.releaseAll passes the creator namespaces of
+// its sqPoll, which Ring.Release drops only after the batch drops its ring
+// reference.
+type nsWitness struct {
+	mnt *vfs.MountNamespace
+	uts *kernel.UTSNamespace
+	ipc *kernel.IPCNamespace
+	net *inet.Namespace
+}
+
+// dropNotLast drops inline each reference of d that cannot be the last, as
+// Linux fput from a kernel thread drops a reference that is not the last
+// and defers only the final one. A compare and swap that would take the
+// last reference fails and leaves it in d, so dropNotLast never runs a
+// Release or a teardown, and any goroutine may call it.
+//
+// It covers files, memory managers, and descriptor tables, and namespace
+// references that w or the kernel pins. The kernel holds its root
+// namespaces until Kernel.Destroy, which runs after Shutdown joins the
+// engine. Root and working directory references stay in d: a chroot or
+// chdir can make them the last. w may be nil.
+func (d *droppedRefs) dropNotLast(w *nsWitness) {
+	if d.file != nil && d.file.TryDecRefNotLast() {
+		d.file = nil
+	}
+	d.extraFiles = dropFilesNotLast(d.extraFiles)
+	if len(d.extraMMs) != 0 {
+		left := 0
+		for i, m := range d.extraMMs {
+			if m == nil || m.TryDecUsersNotLast() {
+				d.extraMMs[i] = nil
+				continue
+			}
+			left++
+		}
+		if left == 0 {
+			d.extraMMs = nil
+		}
+	}
+	if len(d.extraFDTables) != 0 {
+		left := 0
+		for i, fdt := range d.extraFDTables {
+			if fdt == nil || fdt.TryDecRefNotLast() {
+				d.extraFDTables[i] = nil
+				continue
+			}
+			left++
+		}
+		if left == 0 {
+			d.extraFDTables = nil
+		}
+	}
+	id := &d.id
+	if id.hasMM && id.mm != nil && id.mm.TryDecUsersNotLast() {
+		id.mm, id.hasMM = nil, false
+	}
+	if id.hasFD && id.fdTable != nil && id.fdTable.TryDecRefNotLast() {
+		id.fdTable, id.hasFD = nil, false
+	}
+	if !id.hasMntNS && !id.hasUTSNS && !id.hasIPCNS && !id.hasNetNS {
+		return
+	}
+	var root nsWitness
+	if id.k != nil {
+		root = nsWitness{uts: id.k.RootUTSNamespace(), ipc: id.k.RootIPCNamespace(), net: id.k.RootNetworkNamespace()}
+	}
+	if w == nil {
+		w = &nsWitness{}
+	}
+	// A namespace reference that is not the last never uses ctx.
+	ctx := context.Background()
+	if id.hasMntNS && id.mntns != nil && id.mntns == w.mnt {
+		id.mntns.DecRef(ctx)
+		id.mntns, id.hasMntNS = nil, false
+	}
+	if id.hasUTSNS && id.utsns != nil && (id.utsns == w.uts || id.utsns == root.uts) {
+		id.utsns.DecRef(ctx)
+		id.utsns, id.hasUTSNS = nil, false
+	}
+	if id.hasIPCNS && id.ipcns != nil && (id.ipcns == w.ipc || id.ipcns == root.ipc) {
+		id.ipcns.DecRef(ctx)
+		id.ipcns, id.hasIPCNS = nil, false
+	}
+	if id.hasNetNS && id.netns != nil && (id.netns == w.net || id.netns == root.net) {
+		id.netns.DecRef(ctx)
+		id.netns, id.hasNetNS = nil, false
+	}
+}
+
+// dropFilesNotLast drops each file of fs whose reference is not the last,
+// clears its slot, and returns nil once no file is left.
+func dropFilesNotLast(fs []*vfs.FileDescription) []*vfs.FileDescription {
+	if len(fs) == 0 {
+		return fs
+	}
+	left := 0
+	for i, f := range fs {
+		if f == nil || f.TryDecRefNotLast() {
+			fs[i] = nil
+			continue
+		}
+		left++
+	}
+	if left == 0 {
+		return nil
+	}
+	return fs
+}
+
+// queueRest sends the remaining Pass 3 references of ds to laneDrop, as one
+// job. owned reports whether the job may keep ds.
+func queueRest(reg *Registry, pb poolBase, ds []droppedRefs, owned bool) {
+	n := 0
+	for i := range ds {
+		if !ds[i].isEmpty() {
+			n++
+		}
+	}
+	if n == 0 {
+		return
+	}
+	base := pb.context()
+	if reg == nil {
+		for i := range ds {
+			ds[i].releaseRest(base)
+		}
+		return
+	}
+	rest := ds[:0]
+	if !owned {
+		rest = make([]droppedRefs, 0, n)
+	}
+	for i := range ds {
+		if ds[i].isEmpty() {
+			continue
+		}
+		rest = append(rest, ds[i])
+		if owned && len(rest)-1 != i {
+			ds[i] = droppedRefs{}
+		}
+	}
+	if !owned {
+		for i := range ds {
+			ds[i] = droppedRefs{}
+		}
+	}
+	reg.pool.submitRefs(base, rest)
+}
+
+// supervisorContext returns k's supervisor context, or a background context
+// for a Ring without a kernel (package tests only).
+func supervisorContext(k *kernel.Kernel) context.Context {
+	if k != nil {
+		return k.SupervisorContext()
+	}
+	return context.Background()
 }
 
 func (d *droppedRefs) isEmpty() bool {
@@ -121,10 +533,10 @@ func (q *followUpQueue) appendDroppedSlice(ds []droppedRefs) {
 	}
 }
 
-func (q *followUpQueue) releaseDrops(ctx context.Context) {
-	for i := range q.dropped {
-		q.dropped[i].release(ctx)
-	}
+// releaseDrops drops the collected references of q on behalf of r
+// (releaseDropped).
+func (q *followUpQueue) releaseDrops(ctx context.Context, r *Ring) {
+	releaseDropped(ctx, r.registry, poolBase{k: r.k}, q.dropped)
 	q.dropped = nil
 }
 
@@ -416,34 +828,26 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 	if needDrain {
 		head.drainTargetSeq = drainTarget
 		r.mu.Lock()
-		if r.closed {
+		if r.revokedLocked(head) {
 			r.mu.Unlock()
 			dropped, readyDrain, firedTimeouts, wrote := r.cancelDeferredChain(ctx, head, false)
+			var fq followUpQueue
+			fq.appendFrom(firedTimeouts, readyDrain, nil)
 			if sub != nil {
 				for i := range dropped {
 					sub.deferDrop(dropped[i])
 				}
-				if len(firedTimeouts) > 0 || len(readyDrain) > 0 {
-					var fq followUpQueue
-					fq.appendFrom(firedTimeouts, readyDrain, nil)
-					hasRef := r.vfsfd.TryIncRef()
-					r.registry.spawnAsync(func() {
-						r.runFollowUpsAndDrop(nil, hasRef, fq)
-					})
-				}
 			} else {
-				var fq followUpQueue
-				fq.appendFrom(firedTimeouts, readyDrain, nil)
 				fq.appendDroppedSlice(dropped)
-				if !fq.empty() || fq.hasDrops() {
-					hasRef := r.vfsfd.TryIncRef()
-					r.runFollowUpsAndDrop(ctx, hasRef, fq)
-				}
+			}
+			// Follow-ups run on laneCont, never behind laneDrop (F-1).
+			if !fq.empty() || fq.hasDrops() {
+				r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), sub != nil, fq)
 			}
 			return wrote, false
 		}
 		if r.seqLowWater < drainTarget {
-			r.registerInflightLocked(head)
+			r.insertInflightLocked(head)
 			r.insertDrainLocked(head)
 			r.mu.Unlock()
 			return false, false
@@ -652,7 +1056,7 @@ func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, sub 
 	req.idCaptured = true
 	if t != nil {
 		req.ownerTask = t
-		req.ownerTaskCtx = r.registry.acquireTaskCtx(t)
+		req.bindOwnerTaskCtx(r.registry.acquireTaskCtx(t))
 	}
 	return nil
 }
@@ -722,17 +1126,11 @@ func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []copie
 	r.mu.Unlock()
 
 	r.registry.releaseInflight(totalReleased)
+	// Follow-ups run on laneCont, never behind laneDrop (F-1).
 	if len(firedTimeouts) > 0 || len(readyDrain) > 0 {
 		var fq followUpQueue
 		fq.appendFrom(firedTimeouts, readyDrain, nil)
-		hasRef := r.vfsfd.TryIncRef()
-		if sub != nil {
-			r.registry.spawnAsync(func() {
-				r.runFollowUpsAndDrop(nil, hasRef, fq)
-			})
-		} else {
-			r.runFollowUpsAndDrop(ctx, hasRef, fq)
-		}
+		r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), sub != nil, fq)
 	}
 	return wroteAny
 }
@@ -757,10 +1155,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		// Descriptor lookup failure (EBADF / ring-fd EINVAL) or deferred
 		// identity capture failure recorded before issue.
 		if issueErr := cur.getIssueErr(); issueErr != nil {
-			failRes, failWrote := cur.failedResult(ctx, issueErr, sub != nil)
-			if failWrote {
-				wroteAny = true
-			}
+			failRes := cur.failedResult(ctx, issueErr, sub != nil)
 			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
 				wroteAny = true
@@ -769,10 +1164,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			continue
 		}
 		if err := r.resolveRequestFile(ctx, t, sub, cur, false); err != nil {
-			failRes, failWrote := cur.failedResult(ctx, err, sub != nil)
-			if failWrote {
-				wroteAny = true
-			}
+			failRes := cur.failedResult(ctx, err, sub != nil)
 			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
 				wroteAny = true
@@ -798,10 +1190,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		// route them to the creator task via task work.
 		if (cur.desc.NeedsTask || (site == sitePoll && isSocket)) && t == nil {
 			if sub == nil {
-				failRes, failWrote := cur.failedResult(ctx, linuxerr.EINVAL, false)
-				if failWrote {
-					wroteAny = true
-				}
+				failRes := cur.failedResult(ctx, linuxerr.EINVAL, false)
 				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 				if wrote {
 					wroteAny = true
@@ -812,10 +1201,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			if !cur.idCaptured {
 				needFD := cur.desc.Caps&OpCapNeedFDTable != 0
 				if err := r.captureSQPollIdentity(sub, cur, needMM, needFD, needFS); err != nil {
-					failRes, failWrote := cur.failedResult(ctx, err, true)
-					if failWrote {
-						wroteAny = true
-					}
+					failRes := cur.failedResult(ctx, err, true)
 					next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 					if wrote {
 						wroteAny = true
@@ -825,10 +1211,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 			if !r.registerInflight(cur) {
-				failRes, failWrote := cur.failedResult(ctx, linuxerr.ECANCELED, true)
-				if failWrote {
-					wroteAny = true
-				}
+				failRes := cur.failedResult(ctx, linuxerr.ECANCELED, true)
 				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 				if wrote {
 					wroteAny = true
@@ -846,6 +1229,15 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		// Fast inline path: run directly on the submitter without registering
 		// on Ring.inflight.
 		if site == siteInline {
+			if r.sqPollInlineRevoked(sub, cur, needMM) {
+				failRes := cur.failedResult(ctx, linuxerr.ECANCELED, true)
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
+				continue
+			}
 			if !cur.idCaptured {
 				if needMM {
 					if t != nil {
@@ -882,11 +1274,27 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			if ic.WroteToCQ {
 				wroteAny = true
 			}
-			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, res)
-			if wrote {
-				wroteAny = true
+			parked := res.partner != nil
+			res, owned := cur.resolveIssue(ctx, t, res, true)
+			switch {
+			case !owned:
+				cur = nil
+			case parked && cur.linkTimeout != nil:
+				// resolveIssue armed the LINK_TIMEOUT; finalizeCollect
+				// disarms it and activates the successor as a follow-up.
+				if sub != nil {
+					cur.finishFromIssuingTimer(ctx, res)
+				} else if cur.finishFromIssuing(ctx, res, false) {
+					wroteAny = true
+				}
+				cur = nil
+			default:
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, res)
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
 			}
-			cur = next
 			continue
 		}
 
@@ -896,6 +1304,15 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			pollMask waiter.EventMask
 		)
 		if site == sitePoll && !asyncFlag {
+			if r.sqPollInlineRevoked(sub, cur, needMM) {
+				failRes := cur.failedResult(ctx, linuxerr.ECANCELED, true)
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
+				continue
+			}
 			if !cur.idCaptured {
 				if needMM {
 					if t != nil {
@@ -950,15 +1367,12 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 					cur.idCaptured = true
 					if t != nil {
 						cur.ownerTask = t
-						cur.ownerTaskCtx = r.registry.acquireTaskCtx(t)
+						cur.bindOwnerTaskCtx(r.registry.acquireTaskCtx(t))
 					}
 				}
 			}
 			if err != nil {
-				failRes, failWrote := cur.failedResult(ctx, err, sub != nil)
-				if failWrote {
-					wroteAny = true
-				}
+				failRes := cur.failedResult(ctx, err, sub != nil)
 				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 				if wrote {
 					wroteAny = true
@@ -969,10 +1383,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		}
 
 		if !r.registerInflight(cur) {
-			failRes, failWrote := cur.failedResult(ctx, linuxerr.ECANCELED, sub != nil)
-			if failWrote {
-				wroteAny = true
-			}
+			failRes := cur.failedResult(ctx, linuxerr.ECANCELED, sub != nil)
 			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
 				wroteAny = true
@@ -1048,6 +1459,28 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 	return wroteAny
 }
 
+// sqPollInlineRevoked reports whether the SQPOLL batch sub must refuse cur
+// before an inline issue (LC-6). An inline issue never joins Ring.inflight,
+// so admission cannot refuse it. Classification can block in Stat after the
+// batch started, while the creator thread group execs or exits. Once SQPOLL
+// admission is closed, cur is refused if it would borrow the batch's creator
+// memory manager or descriptor table, if it holds a transient pin such as the
+// fixed-buffer bufMM that Prep takes, or if revokedLocked refuses it. A
+// request without such needs, such as a NOP, still issues.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) sqPollInlineRevoked(sub *sqPollBatch, cur *Request, needMM bool) bool {
+	if sub == nil || r.sqPollAdmissionClosed.Load() == 0 {
+		return false
+	}
+	if !cur.idCaptured && (needMM || cur.desc.Caps&OpCapNeedFDTable != 0 || cur.pinsProcess()) {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.revokedLocked(cur)
+}
+
 // completeInlineSubmitter finishes a request that completed synchronously on
 // the submitting goroutine without entering Ring.inflight, cancelling its
 // unused linkTimeout and returning the next linked request to run (if any).
@@ -1061,7 +1494,6 @@ func (r *Ring) completeInlineSubmitter(ctx context.Context, t *kernel.Task, req 
 func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task, sub *sqPollBatch, req *Request, res Result) (*Request, bool) {
 	// An attached LINK_TIMEOUT never armed because req finished synchronously.
 	lt := req.linkTimeout
-	req.linkTimeout = nil
 	if req.pbuf.active {
 		r.RecycleBuffer(req)
 	}
@@ -1078,18 +1510,14 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		nextLink      = req.linkNext
 		cancelChain   bool
 	)
-	req.linkNext = nil
 
-	r.mu.Lock()
-	if skipCQE {
-		released = 1
-	} else {
-		wroteToCQ, released = r.postCQELocked(cqe)
-		if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
-			r.cqEventSeq++
-			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
-		}
+	if res.HasAuxCQE {
+		r.registry.addInflight(1)
 	}
+	r.mu.Lock()
+	req.linkNext = nil
+	req.linkTimeout = nil
+	wroteToCQ, released, firedTimeouts = r.postResultLocked(req, res, cqe, skipCQE)
 	if req.seqAccounted.Swap(0) == 1 {
 		r.completeSeqLocked(req.submitSeq)
 	}
@@ -1111,7 +1539,10 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		}
 	}
 	if nextLink != nil {
-		cancelChain = r.closed || (linkBreak && !req.linkHard)
+		// A hard link continues past a refused or revoked req, but a
+		// successor that admission would refuse must not issue inline
+		// either (LC-6).
+		cancelChain = r.closed || (linkBreak && !req.linkHard) || r.revokedLocked(nextLink)
 	}
 	readyDrain = r.popReadyDrainLocked()
 	r.mu.Unlock()
@@ -1171,14 +1602,7 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		q.postFinishes = append(q.postFinishes, postFinishItem{req: res.postFinish, res: Result{Err: res.postFinishErr}})
 	}
 	if !q.empty() || q.hasDrops() {
-		hasRef := r.vfsfd.TryIncRef()
-		if sub != nil {
-			r.registry.spawnAsync(func() {
-				r.runFollowUpsAndDrop(nil, hasRef, q)
-			})
-		} else {
-			r.runFollowUpsAndDrop(ctx, hasRef, q)
-		}
+		r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), sub != nil, q)
 	}
 	return nextLink, wroteToCQ
 }
@@ -1332,7 +1756,64 @@ func (r *Ring) runFollowUpsAndDrop(ctx context.Context, hasRef bool, q followUpQ
 			r.issueDeferredFollowUp(ctx, req, &q)
 		}
 	}
-	q.releaseDrops(ctx)
+	q.releaseDrops(ctx, r)
+}
+
+// dispatchFollowUps runs the follow-ups of q, releases its drops, and then
+// drops the Ring reference that hasRef reports (Section 2.3 Phase 5). A
+// follow-up may block in an opcode body. A capNoBlock caller, or a caller
+// that holds a lock such as timer.mu (offload), therefore submits pending
+// follow-ups to laneCont. capTask, capWorker, capDrop, and capCont callers
+// run them inline.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) dispatchFollowUps(ctx context.Context, hasRef, offload bool, q followUpQueue) {
+	if q.empty() {
+		if !offload {
+			r.runFollowUpsAndDrop(ctx, hasRef, q)
+		} else if q.hasDrops() || hasRef {
+			// The last Ring reference must not drop under timer.mu (B-1).
+			r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) {
+				r.runFollowUpsAndDrop(dctx, hasRef, q)
+			})
+		}
+		return
+	}
+	if !offload && callerCap(ctx).kind != capNoBlock {
+		r.runFollowUpsAndDrop(ctx, hasRef, q)
+		return
+	}
+	r.registry.submitContCtx(supervisorContext(r.k), func(cctx context.Context) {
+		r.runFollowUpsAndDrop(cctx, false, q)
+		if hasRef {
+			r.decRefNoRelease()
+		}
+	})
+}
+
+// queueFiredTimeouts submits count timeouts that a CQE outside a request
+// completion fired to laneCont, with a pinned Ring reference.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) queueFiredTimeouts(fired []*Request) {
+	var q followUpQueue
+	q.appendFrom(fired, nil, nil)
+	r.dispatchFollowUps(nil, r.vfsfd.TryIncRef(), true, q)
+}
+
+// decRefNoRelease drops one Ring file reference on a goroutine that must
+// not block. Ring.Release may wait for inflight requests, so the last
+// reference drops on laneDrop, under the supervisor context: a laneCont
+// job must not hand its reusable contContext to another job.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) decRefNoRelease() {
+	if r.vfsfd.TryDecRefNotLast() {
+		return
+	}
+	r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) {
+		r.vfsfd.DecRef(dctx)
+	})
 }
 
 // issueDeferredFollowUp transitions one already-inflight deferred request
@@ -1348,7 +1829,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		return
 	}
 	if issueErr := req.getIssueErr(); issueErr != nil {
-		failRes, _ := req.failedResult(ctx, issueErr, true)
+		failRes := req.failedResult(ctx, issueErr, true)
 		req.finishFromIssuingCollect(ctx, failRes, true, q)
 		return
 	}
@@ -1360,7 +1841,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	}
 
 	if err := r.resolveRequestFile(ctx, ownerTask, nil, req, true); err != nil {
-		failRes, _ := req.failedResult(ctx, err, true)
+		failRes := req.failedResult(ctx, err, true)
 		req.finishFromIssuingCollect(ctx, failRes, true, q)
 		return
 	}
@@ -1420,7 +1901,9 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			r.wakeCQWaiters()
 			r.flushEventFDSignal(ctx, true)
 		}
-		req.finishFromIssuingCollect(ctx, res, true, q)
+		if res, owned := req.resolveIssue(ctx, ownerTask, res, true); owned {
+			req.finishFromIssuingCollect(ctx, res, true, q)
+		}
 		return
 	}
 

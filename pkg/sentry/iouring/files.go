@@ -313,8 +313,10 @@ func (r *Ring) unregisterFiles(t *kernel.Task, arg hostarch.Addr, nrArgs uint32)
 	return 0, nil
 }
 
-// clearFiles drops every fixed file slot during Ring.Release without posting
-// tag CQEs because the ring is already closed.
+// clearFiles drops every fixed file slot during ring teardown without posting
+// tag CQEs because the ring is already closed. Only releaseResources calls
+// it, either on laneDrop or inline when releaseInlineSafe saw no fixed file,
+// so its inline DecRef never runs a lingering release on a task or poller.
 //
 // +checklocksexclude:r.tableMu
 func (r *Ring) clearFiles(ctx context.Context) {

@@ -128,18 +128,16 @@ func (req *Request) armPollTargetFirst(ctx context.Context, file *vfs.FileDescri
 	req.waitFile = file
 	req.waitEventFD, _ = file.Impl().(*eventfd.EventFileDescription)
 	req.waitMask = mask
-	req.waitEntry.Init(&req.waitCB, waitMaskWithUringWake(mask, req.waitEventFD))
 	// Linux v6.12 io_arm_poll_handler sets REQ_F_POLLED before it registers
 	// (io_uring/poll.c:752), so a later issue skips POLL_FIRST even when
 	// registration fails.
 	polledBefore := req.polled.Swap(1) != 0
-	if err := file.EventRegister(&req.waitEntry); err != nil {
+	if err := req.registerGatedWaiter(file, waitMaskWithUringWake(mask, req.waitEventFD)); err != nil {
 		req.waitFile = nil
 		req.waitMask = 0
 		req.registerFailed(ctx, tc, err, first, polledBefore)
 		return
 	}
-	req.waitRegistered.Store(1)
 
 	fromSelf := ctx == tc.task
 
@@ -280,6 +278,7 @@ func (req *Request) unregisterWaiterOnce() {
 	if req.waitRegistered.Swap(0) != 1 {
 		return
 	}
+	req.noteGatedWaiterUnregistered()
 	wf := req.waitFile
 	if wf == nil {
 		wf = req.file

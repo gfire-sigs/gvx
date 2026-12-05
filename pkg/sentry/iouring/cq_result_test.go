@@ -46,7 +46,10 @@ func TestIsLinkBreakWithSendZCNotifReportUsage(t *testing.T) {
 	}
 }
 
-func TestPostSendZCResultOrderUnderCQOverflow(t *testing.T) {
+// TestPostResultAuxCQEOrderUnderCQOverflow posts a SEND_ZC Result into a CQ
+// with one free slot. The F_MORE AuxCQE fills the last slot and the F_NOTIF
+// primary goes to overflow, so the pair still flushes in order.
+func TestPostResultAuxCQEOrderUnderCQOverflow(t *testing.T) {
 	ctx, _, _, _ := newTestEnv(t, "iouring-send-zc-overflow")
 
 	params := linux.IOUringParams{
@@ -65,8 +68,7 @@ func TestPostSendZCResultOrderUnderCQOverflow(t *testing.T) {
 	}
 	view := mapGuestRingView(t, ctx, f, params)
 
-	// Fill 1 of 2 CQ slots so the result CQE fills the last slot and the
-	// notification CQE lands in overflow.
+	// Fill 1 of 2 CQ slots.
 	r.registry.addInflight(1)
 	if !r.postCQE(linux.IOUringCqe{UserData: 10, Res: 1}) {
 		t.Fatal("initial postCQE did not write directly to CQ")
@@ -76,20 +78,22 @@ func TestPostSendZCResultOrderUnderCQOverflow(t *testing.T) {
 		SQE:  linux.IOUringSqe{UserData: 42},
 		ring: r,
 	}
-	if !r.PostSendZCResult(nil, req, 128, 0) {
-		t.Fatal("PostSendZCResult did not write directly to last CQ slot")
-	}
-
-	// Post the notification CQE with ZC_COPIED; it must overflow cleanly.
 	zcCopied := uint32(linux.IORING_NOTIF_USAGE_ZC_COPIED)
 	notifRes := int32(zcCopied)
-	r.registry.addInflight(1)
-	if r.postCQE(linux.IOUringCqe{
-		UserData: 42,
-		Res:      notifRes,
-		Flags:    linux.IORING_CQE_F_NOTIF,
-	}) {
-		t.Fatal("notification CQE wrote directly to full CQ, want overflow")
+	res := Result{
+		Res:       notifRes,
+		Flags:     linux.IORING_CQE_F_NOTIF,
+		HasAuxCQE: true,
+		AuxCQE:    MoreCQE(req, 128, nil),
+	}
+	// One reservation for the request and one for its AuxCQE.
+	r.registry.addInflight(2)
+	r.mu.Lock()
+	wrote, released, fired := r.postResultLocked(req, res, resultToCQE(42, res), false)
+	r.mu.Unlock()
+	r.registry.releaseInflight(released)
+	if !wrote || released != 1 || len(fired) != 0 {
+		t.Fatalf("postResultLocked = (wrote %v, released %d, fired %d), want (true, 1, 0)", wrote, released, len(fired))
 	}
 
 	// Drain first two CQEs, advance head, flush overflow, and verify strict order.

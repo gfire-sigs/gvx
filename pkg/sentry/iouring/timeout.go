@@ -413,7 +413,7 @@ func (req *Request) armTimeout(ctx context.Context) {
 	}
 
 	listener := &timeoutListener{req: req}
-	timer := ktime.NewSampledTimer(clock, listener)
+	timer := newGatedTimer(clock, listener)
 	ts := &timeoutState{
 		timer:        timer,
 		listener:     listener,
@@ -501,24 +501,31 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 
 	if immediate {
 		res := timeoutExpiryResult(etimeSuccess, false)
+		var q followUpQueue
+		defer func() {
+			if !q.empty() || q.hasDrops() {
+				r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), false, q)
+			}
+		}()
 		if master := lt.linkMaster; master != nil {
-			if master.cancelFromLinkTimeout(ctx) {
-				if cancelReturnsCount(master.SQE.Opcode) {
-					res = Result{Res: 1}
-				}
+			p := &partner{req: lt, res: linkTimeoutWonResult(master, res)}
+			if won, deferred := master.cancelFromLinkTimeout(ctx, p, &q); deferred {
+				return
+			} else if won {
+				res = p.res
 			} else {
 				st := master.state.Load()
-				if st == reqCompleting || st == reqDone {
+				if st == reqCompleting || st == reqDone || master.parkedAsPartner() {
 					res = Result{Err: linuxerr.EALREADY}
 				}
 			}
 		}
-		lt.finishFromIssuing(ctx, res, true)
+		lt.finishFromIssuingCollect(ctx, res, true, &q)
 		return
 	}
 
 	listener := &timeoutListener{req: lt}
-	timer := ktime.NewSampledTimer(clock, listener)
+	timer := newGatedTimer(clock, listener)
 	ts := &timeoutState{
 		timer:        timer,
 		listener:     listener,
@@ -563,26 +570,100 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 	}
 }
 
-// disarmLinkTimeout cancels an attached LINK_TIMEOUT when its master finishes
-// before expiry. It forwards fromTimer and out so disarming never destroys a
-// timer or runs follow-up drops synchronously from NotifyTimer or inside a
-// nested finalizeCollect.
+// claimDisarmed claims the LINK_TIMEOUT lt of a finishing master before
+// expiry, so that the master publishes lt(-ECANCELED) right after its own
+// CQE (postDisarmedLocked). It reports false if lt already expired or
+// completed.
+func (lt *Request) claimDisarmed() bool {
+	lt.cancelled.Store(1)
+	// lt is armed in reqWaiting, or never armed (master cancelled while
+	// still reqDeferred).
+	if lt.tryEnterIssuingFromWaiting() || lt.tryEnterIssuingFromDeferred() || lt.tryEnterIssuingFromPrepared() {
+		return lt.tryWinCompletionFromIssuing()
+	}
+	return false
+}
+
+// linkTimeoutWonResult returns the result of a LINK_TIMEOUT whose expiry
+// cancelled master: res, or 1 for a master that counts cancellations.
+func linkTimeoutWonResult(master *Request, res Result) Result {
+	if cancelReturnsCount(master.SQE.Opcode) {
+		return Result{Res: 1}
+	}
+	return res
+}
+
+// finalizeMasterThen publishes the master that lt's expiry won, then lt
+// with res, and collects the follow-ups of both on q. If master publishes
+// from its futex watcher, lt becomes its partner, so [master, lt] still
+// post in order, and the watcher runs their follow-ups (Section 2.4).
+func (lt *Request) finalizeMasterThen(ctx context.Context, master *Request, res Result, q *followUpQueue) {
+	deferred := lt.ring.attachPartner(master, &partner{req: lt, res: res})
+	master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, q)
+	if !deferred {
+		lt.finishFromIssuingCollect(ctx, res, true, q)
+	}
+}
+
+// disarmedLT carries the state of a claimed LINK_TIMEOUT from its master's
+// Ring.mu section to finishDisarmed.
+type disarmedLT struct {
+	lt        *Request
+	wasInList bool
+	timer     *ktime.SampledTimer
+}
+
+// postDisarmedLocked posts -ECANCELED for the claimed LINK_TIMEOUT lt in its
+// master's Ring.mu section, right after the master's CQE, and removes lt
+// from the ring lists (Linux v6.12 io_uring/timeout.c:io_disarm_next).
+//
+// +checklocks:r.mu
+func (r *Ring) postDisarmedLocked(lt *Request) (d disarmedLT, wroteToCQ bool, released int, fired []*Request) {
+	d.lt = lt
+	d.wasInList = r.removeInflightLocked(lt)
+	if ts := lt.timeout; ts != nil {
+		d.timer, ts.timer = ts.timer, nil
+		r.removeLinkTimeoutLocked(lt)
+	}
+	res := Result{Err: linuxerr.ECANCELED}
+	cqe := resultToCQE(lt.SQE.UserData, res)
+	wroteToCQ, released, fired = r.postResultLocked(lt, res, cqe, shouldSkipCQE(lt, res, cqe))
+	if lt.seqAccounted.Swap(0) == 1 {
+		r.completeSeqLocked(lt.submitSeq)
+	}
+	return d, wroteToCQ, released, fired
+}
+
+// finishDisarmed finishes the LINK_TIMEOUT that postDisarmedLocked posted,
+// with Ring.mu released, and returns its references for the master's drops.
 //
 // +checklocksexclude:r.mu
-func (r *Ring) disarmLinkTimeout(ctx context.Context, lt *Request, fromTimer bool, out *followUpQueue) {
-	if lt == nil {
-		return
+func (r *Ring) finishDisarmed(d disarmedLT, fromTimer bool) (droppedRefs, bool) {
+	lt := d.lt
+	if d.timer != nil && (r.registry == nil || r.registry.restoredPending.Load() == 0) {
+		destroyTimer(r.registry, d.timer, fromTimer)
 	}
-	lt.cancelled.Store(1)
-	// Case 1: lt is already armed in reqWaiting.
-	// Case 2: lt was never armed (master cancelled while still reqDeferred).
-	if lt.tryEnterIssuingFromWaiting() || lt.tryEnterIssuingFromDeferred() || lt.tryEnterIssuingFromPrepared() {
-		if lt.tryWinCompletionFromIssuing() {
-			lt.finalizeCollect(ctx, Result{Err: linuxerr.ECANCELED}, true, fromTimer, out)
+	dropped, nodes := lt.detachExternalRefs()
+	postedTag := false
+	for _, node := range nodes {
+		nodeFile, posted := r.detachRsrcNode(node)
+		postedTag = postedTag || posted
+		if nodeFile != nil {
+			dropped.extraFiles = append(dropped.extraFiles, nodeFile)
 		}
-		return
 	}
-	// Case 3: lt already expired or completed.
+	if tc := lt.ownerTaskCtx; tc != nil {
+		if tc.removeQueued(lt) {
+			r.decPendingTaskWork()
+		}
+		tc.release(r.registry)
+	}
+	lt.state.Store(reqDone)
+	if d.wasInList {
+		r.inflightWG.Done()
+		r.decTeardownRef()
+	}
+	return dropped, postedTag
 }
 
 // NotifyTimer implements ktime.Listener.NotifyTimer.
@@ -640,33 +721,43 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 	}
 
 	if ts.isLink {
-		// Mark master cancelled and interrupt any running worker. Under
-		// timer.mu (fromTimer), offload master.finalizeCollect with a pinned
-		// Ring file reference (Invariant B-1). If master already finished,
-		// Linux io_uring/timeout.c posts -EALREADY for LINK_TIMEOUT.
+		// Mark master cancelled and interrupt any running worker. When the
+		// cancel wins master, master's CQE precedes the LINK_TIMEOUT CQE
+		// (Linux v6.12 io_uring/timeout.c:io_req_task_link_timeout). Under
+		// timer.mu (fromTimer), one laneCont job publishes both in that
+		// order with a pinned Ring file reference (Invariant B-1). If master
+		// already finished, LINK_TIMEOUT posts -EALREADY.
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
 		if master := req.linkMaster; master != nil {
 			st := master.state.Load()
-			if st == reqCompleting || st == reqDone {
+			if st == reqCompleting || st == reqDone || master.parkedAsPartner() {
 				res = Result{Err: linuxerr.EALREADY}
 			} else {
 				master.cancelErrno.Store(1)
 				master.cancelled.Store(1)
 				if master.tryWinCancel() {
-					if cancelReturnsCount(master.SQE.Opcode) {
-						res = Result{Res: 1}
-					}
+					res = linkTimeoutWonResult(master, res)
+					// master and the LINK_TIMEOUT share one followUpQueue,
+					// so master's follow-ups (a linked successor, fired
+					// count timeouts) run after both CQEs post.
 					if fromTimer {
 						masterRef := r.vfsfd.TryIncRef()
-						r.registry.spawnAsync(func() {
+						r.registry.submitContCtx(supervisorContext(r.k), func(cctx context.Context) {
+							var q followUpQueue
+							req.finalizeMasterThen(cctx, master, res, &q)
+							r.runFollowUpsAndDrop(cctx, false, q)
 							if masterRef {
-								defer r.vfsfd.DecRef(ctx)
+								r.decRefNoRelease()
 							}
-							master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
 						})
-					} else {
-						master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
+						return
 					}
+					var q followUpQueue
+					req.finalizeMasterThen(ctx, master, res, &q)
+					if !q.empty() || q.hasDrops() {
+						r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), false, q)
+					}
+					return
 				} else if wctx := master.workerCtx.Load(); wctx != nil {
 					wctx.Interrupt()
 				} else if st := master.state.Load(); st == reqCompleting || st == reqDone {
@@ -819,14 +910,36 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 
 	if immediate {
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
+		// master's follow-ups run after target posts (Section 2.4).
+		var q followUpQueue
+		defer func() {
+			if !q.empty() || q.hasDrops() {
+				r.dispatchFollowUps(ic.Ctx, r.vfsfd.TryIncRef(), ic.FromSQPoll, q)
+			}
+		}()
 		if ts.isLink && target.linkMaster != nil {
-			if target.linkMaster.cancelFromLinkTimeout(ic.Ctx) {
-				if cancelReturnsCount(target.linkMaster.SQE.Opcode) {
-					res = Result{Res: 1}
-				}
+			master := target.linkMaster
+			// If master publishes from its futex watcher, the CQEs post as
+			// [master, target, req(0)]: target is master's partner and req
+			// parks as target's partner. Chain req before master can
+			// publish.
+			up := &partner{req: req, pending: 2}
+			r.mu.Lock()
+			target.partner = up
+			r.mu.Unlock()
+			p := &partner{req: target, res: linkTimeoutWonResult(master, res)}
+			won, deferred := master.cancelFromLinkTimeout(ic.Ctx, p, &q)
+			if deferred {
+				return parkedPartnerResult(up, Result{Res: 0})
+			}
+			r.mu.Lock()
+			target.partner = nil
+			r.mu.Unlock()
+			if won {
+				res = p.res
 			} else {
 				st := target.linkMaster.state.Load()
-				if st == reqCompleting || st == reqDone {
+				if st == reqCompleting || st == reqDone || master.parkedAsPartner() {
 					res = Result{Err: linuxerr.EALREADY}
 				}
 			}
@@ -834,7 +947,7 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		if ic.FromSQPoll {
 			target.finishFromIssuingTimer(ic.Ctx, res)
 		} else {
-			target.finishFromIssuing(ic.Ctx, res, true)
+			target.finishFromIssuingCollect(ic.Ctx, res, true, &q)
 		}
 		return Result{Res: 0}
 	}
@@ -1042,13 +1155,13 @@ func (r *Ring) collectExpiredCountTimeoutsLocked() []*Request {
 
 // destroyTimer safely destroys timer outside Ring.mu. When fromTimer is true
 // (called from NotifyTimer while ktime.SampledTimer holds its own lock),
-// destruction runs asynchronously on a goroutine to prevent self-deadlock.
+// destruction runs on laneCont to prevent self-deadlock.
 func destroyTimer(reg *Registry, timer *ktime.SampledTimer, fromTimer bool) {
 	if timer == nil {
 		return
 	}
 	if fromTimer {
-		reg.spawnAsync(timer.Destroy)
+		reg.submitCont(timer.Destroy)
 		return
 	}
 	timer.Destroy()

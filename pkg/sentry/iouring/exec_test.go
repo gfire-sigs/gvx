@@ -116,7 +116,7 @@ func TestRequestCompletionHasSingleWinner(t *testing.T) {
 
 func TestWorkerPoolQueuesBeyondCap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		wp := newWorkerPool(2)
+		wp := newWorkerPool(2, nil)
 
 		var (
 			mu       sync.Mutex
@@ -350,9 +350,11 @@ func TestReleaseCancelsInflightAndFreesAllResources(t *testing.T) {
 		t.Fatal("registerInflight(2) failed")
 	}
 
-	// Releasing the ring fd must cancel both requests, wait for the worker to
-	// exit, and drop rings, in-flight reservations, workers, and memory to zero.
+	// Releasing the ring fd must cancel both requests. Once the worker exits,
+	// its last teardown reference releases rings, in-flight reservations,
+	// workers, and memory to zero.
 	fd.DecRef(ctx)
+	waitRingTeardown(t, ring.registry)
 
 	if got := ring.registry.ringCount(); got != 0 {
 		t.Errorf("ringCount after Release = %d, want 0", got)
@@ -1343,9 +1345,10 @@ func TestPinsProcessNoRaceWithWorkerTransientPins(t *testing.T) {
 	r.removeInflightLocked(req)
 	r.mu.Unlock()
 	r.inflightWG.Done()
+	r.decTeardownRef()
 	r.registry.releaseInflight(1)
 	d, _ := req.detachExternalRefs()
-	d.release(ctx)
+	releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, d)
 	if req.pinsProcess() {
 		t.Fatal("pinsProcess() = true after detachExternalRefs, want false")
 	}

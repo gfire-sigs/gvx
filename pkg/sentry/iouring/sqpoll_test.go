@@ -18,12 +18,18 @@ import (
 	"errors"
 	"math/rand/v2"
 	"runtime"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 func TestSQPollIdleSetsNeedWakeup(t *testing.T) {
@@ -172,6 +178,8 @@ func TestSQPollMaxSQPollRingsPerSandbox(t *testing.T) {
 	close1()
 
 	reg1 := registryFor(k1)
+	// A started poller releases its ring when it exits (Section 2.6).
+	waitRingTeardown(t, reg1)
 	if got := reg1.sqPollRingCount(); got != 0 {
 		t.Fatalf("k1 sqPollRingCount = %d, want 0", got)
 	}
@@ -563,4 +571,158 @@ func TestSQPollTaskBoundWithoutOwnerCancelsImmediately(t *testing.T) {
 			t.Fatalf("inflightCount = %d, want 0", got)
 		}
 	})
+}
+
+type sqpollLingeringTestFD struct {
+	vfs.FileDescriptionDefaultImpl
+	vfs.DentryMetadataFileDescriptionImpl
+	vfs.NoLockFD
+	vfsfd          vfs.FileDescription
+	releaseEntered chan struct{}
+	allowRelease   chan struct{}
+	releaseExited  chan struct{}
+	enterOnce      sync.Once
+	exitOnce       sync.Once
+}
+
+func (f *sqpollLingeringTestFD) Release(context.Context) {
+	f.enterOnce.Do(func() { close(f.releaseEntered) })
+	<-f.allowRelease
+	f.exitOnce.Do(func() { close(f.releaseExited) })
+}
+
+// TestSQPollRejectedBatchDropsFDTableAfterLeaveBusy verifies Invariant B-1a on
+// the rejected-batch path: when borrowBatch detects creator execve while
+// holding the last reference to the pre-exec FDTable (with a lingering CLOEXEC
+// file), consumeOnce leaves busyWG before dropping that pin. The last
+// FDTable reference goes to lanePin (LC-3), so the poller returns and drops
+// its borrowed ring reference while the release still lingers.
+func TestSQPollRejectedBatchDropsFDTableAfterLeaveBusy(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "sqpoll-rejected-batch-b1a")
+
+	// Create oldFDT containing a lingering file whose Release blocks on allowRelease.
+	oldFDT := k.NewFDTable()
+	lingering := &sqpollLingeringTestFD{
+		releaseEntered: make(chan struct{}),
+		allowRelease:   make(chan struct{}),
+		releaseExited:  make(chan struct{}),
+	}
+	var closeAllowOnce sync.Once
+	closeAllow := func() { closeAllowOnce.Do(func() { close(lingering.allowRelease) }) }
+	defer closeAllow()
+
+	vd := k.VFS().NewAnonVirtualDentry("sqpoll-lingering-cloexec")
+	if err := lingering.vfsfd.Init(lingering, linux.O_RDWR, ctx.creds, vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{}); err != nil {
+		vd.DecRef(ctx)
+		oldFDT.DecRef(ctx)
+		t.Fatalf("vfsfd.Init: %v", err)
+	}
+	vd.DecRef(ctx)
+	k.MaxFDLimit.Store(1024)
+	ls := limits.NewLimitSet()
+	ls.SetUnchecked(limits.NumberOfFiles, limits.Limit{Cur: 64, Max: 64})
+	fdCtx := newWorkerContext(&capturedIdentity{k: k, limits: ls})
+	if _, err := oldFDT.NewFD(fdCtx, 0, &lingering.vfsfd, kernel.FDFlags{CloseOnExec: true}); err != nil {
+		closeAllow()
+		lingering.vfsfd.DecRef(ctx)
+		oldFDT.DecRef(ctx)
+		t.Fatalf("oldFDT.NewFD: %v", err)
+	}
+	lingering.vfsfd.DecRef(ctx)
+
+	// Create an SQPOLL ring, pause its background poller so this test drives
+	// consumeOnce directly, and bind creatorFDTable to oldFDT.
+	params := linux.IOUringParams{
+		Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+		SqThreadIdle: 50,
+	}
+	fd, err := New(ctx, 4, &params)
+	if err != nil {
+		oldFDT.DecRef(ctx)
+		t.Fatalf("New(SQPOLL): %v", err)
+	}
+	defer fd.DecRef(ctx)
+
+	ring, _ := FromFile(fd)
+	if err := ring.pauseSQPollUntil(context.Background(), time.Now().Add(2*time.Second)); err != nil {
+		oldFDT.DecRef(ctx)
+		t.Fatalf("pauseSQPollUntil: %v", err)
+	}
+
+	var dropPinOnce sync.Once
+	dropTestPin := func() { dropPinOnce.Do(func() { oldFDT.DecRef(ctx) }) }
+	defer dropTestPin()
+
+	sp := ring.sqPoll
+	sp.mu.Lock()
+	sp.paused = false
+	sp.creatorFDTable = oldFDT
+	sp.sctx = ctx
+	sp.dropCtx = sqPollDropCtx{Context: ctx, sp: sp}
+	// After borrowBatch pins oldFDT (refcount 1 -> 2), drop the test's own pin
+	// (2 -> 1) and report creator execve so the rejected batch holds the sole
+	// remaining reference to oldFDT.
+	sp.creatorExecedOverride = func(*mm.MemoryManager) bool {
+		dropTestPin()
+		return true
+	}
+	stopCh := sp.stopCh
+	pauseCh := make(chan struct{})
+	sp.mu.Unlock()
+
+	view := mapGuestRingView(t, ctx, fd, params)
+	view.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 901})
+	view.storeWord(params.SqOff.Tail, 1)
+
+	baselineRingRefs := ring.vfsfd.ReadRefs()
+	consumeDone := make(chan bool, 1)
+	go func() {
+		_, _, _, dead := sp.consumeOnce(stopCh, pauseCh)
+		consumeDone <- dead
+	}()
+
+	select {
+	case <-lingering.releaseEntered:
+	case <-time.After(2 * time.Second):
+		closeAllow()
+		t.Fatal("timed out waiting for rejected batch to drop oldFDT")
+	}
+
+	// While lingering.Release is blocked on lanePin, consumeOnce must return
+	// dead, and stopSQPoll(sp.dropCtx), which waits on sp.busyWG, must not
+	// block on the FDTable teardown.
+	select {
+	case dead := <-consumeDone:
+		if !dead {
+			closeAllow()
+			t.Fatal("consumeOnce dead = false, want true")
+		}
+	case <-time.After(2 * time.Second):
+		closeAllow()
+		<-consumeDone
+		t.Fatal("consumeOnce waited for the lingering FDTable release")
+	}
+	if got := ring.vfsfd.ReadRefs(); got != baselineRingRefs {
+		closeAllow()
+		t.Fatalf("ring refs while the FDTable release lingers = %d, want %d (borrowed ring ref dropped)", got, baselineRingRefs)
+	}
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		ring.stopSQPoll(sp.dropCtx)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(500 * time.Millisecond):
+		closeAllow()
+		<-stopDone
+		t.Fatal("stopSQPoll blocked on sp.busyWG.Wait() while rejected batch dropped oldFDT")
+	}
+
+	closeAllow()
+	select {
+	case <-lingering.releaseExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for lingering FD Release to finish")
+	}
 }

@@ -78,7 +78,7 @@ func (*ckptTestPlatform) SeccompInfo() platform.SeccompInfo {
 }
 
 func (p *ckptTestPlatform) NewContext(gvcontext.Context) platform.Context {
-	c := &ckptTestPlatformContext{intrCh: make(chan struct{}, 1)}
+	c := &ckptTestPlatformContext{intrCh: make(chan struct{}, 1), syscallCh: make(chan func(*arch.Context64))}
 	p.mu.Lock()
 	p.contexts = append(p.contexts, c)
 	p.mu.Unlock()
@@ -92,6 +92,10 @@ func (*ckptTestPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform
 type ckptTestPlatformContext struct {
 	platform.NoCPUNumbers
 	intrCh chan struct{}
+	// syscallCh injects a guest system call: Switch loads the registers and
+	// returns as if the application executed a syscall instruction, so the
+	// kernel runs the call through doSyscall and the task run-state machine.
+	syscallCh chan func(*arch.Context64)
 }
 
 func (*ckptTestPlatformContext) Release()                     {}
@@ -113,9 +117,14 @@ func (c *ckptTestPlatformContext) Interrupt() {
 	}
 }
 
-func (c *ckptTestPlatformContext) Switch(_ gvcontext.Context, _ platform.MemoryManager, _ *arch.Context64, _ int32) (*linux.SignalInfo, hostarch.AccessType, error) {
-	<-c.intrCh
-	return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+func (c *ckptTestPlatformContext) Switch(_ gvcontext.Context, _ platform.MemoryManager, ac *arch.Context64, _ int32) (*linux.SignalInfo, hostarch.AccessType, error) {
+	select {
+	case <-c.intrCh:
+		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+	case load := <-c.syscallCh:
+		load(ac)
+		return nil, hostarch.NoAccess, nil
+	}
 }
 
 type ckptTestAddressSpace struct{ platform.NoAddressSpaceIO }

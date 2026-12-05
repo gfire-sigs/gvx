@@ -74,12 +74,9 @@ func armTestFixedPoll(t *testing.T, r *Ring, ud uint64, multishot bool) *Request
 		ownerTaskCtx: newTaskCtx(nil, r.registry),
 	}
 	req.seqAccounted.Store(1)
-	req.waitCB.req = req
-	req.waitEntry.Init(&req.waitCB, pa.pollMask)
-	if err := node.file.EventRegister(&req.waitEntry); err != nil {
-		t.Fatalf("EventRegister: %v", err)
+	if err := req.registerGatedWaiter(node.file, pa.pollMask); err != nil {
+		t.Fatalf("registerGatedWaiter: %v", err)
 	}
-	req.waitRegistered.Store(1)
 	req.state.Store(reqArmed)
 	if !r.registerInflight(req) {
 		t.Fatalf("registerInflight failed")
@@ -376,8 +373,14 @@ func TestIntegrationTaskWorkNotifyDrainedBeforeRelease(t *testing.T) {
 
 	r.incPendingTaskWork()
 	r.scheduleTaskWorkNotify()
+	// Release does not wait for the notifier: the notifier's teardown
+	// reference releases the ring when it returns.
 	fd.DecRef(ctx)
+	waitRingTeardown(t, r.registry)
 	if got := r.registry.ringCount(); got != 0 {
-		t.Fatalf("ringCount after DecRef = %d, want 0 (Release must not be delayed by runTaskWorkNotify)", got)
+		t.Fatalf("ringCount after teardown = %d, want 0", got)
+	}
+	if r.mem.released.Load() == 0 {
+		t.Fatal("ring memory not released after teardown")
 	}
 }

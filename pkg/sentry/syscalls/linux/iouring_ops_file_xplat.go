@@ -121,6 +121,11 @@ func (a *spliceArgs) Release(ctx context.Context) {
 	a.inFileOwned = false
 }
 
+// HoldsFile implements iouring.FileHoldingArgs.HoldsFile.
+func (a *spliceArgs) HoldsFile() bool {
+	return a.inFile != nil && a.inFileOwned
+}
+
 // pipeArgs stores submit-time arguments for IORING_OP_PIPE.
 //
 // +stateify savable

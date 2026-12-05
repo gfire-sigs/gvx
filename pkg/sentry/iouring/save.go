@@ -45,21 +45,55 @@ type timerPauseTarget struct {
 // worker is blocked in a non-interruptible host call (C-2). It closes the
 // sandbox worker dispatch gate, soft-interrupts running ClassWorker bodies so
 // they unwind and requeue or complete (C-1, Section 9.2), and waits up to
-// timeout for running workers to reach zero. On timeout or context
-// cancellation it reopens the gate and returns ErrBusy or ctx.Err().
+// timeout for running workers to reach zero. It then waits for every pending
+// ring teardown, whose holder (such as an SQPOLL poller stalled in a host
+// call) no worker count shows. On timeout or context cancellation it reopens
+// the gate and returns ErrBusy or ctx.Err().
 func PreQuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) error {
 	if k == nil {
 		return nil
 	}
 	reg := registryFor(k)
-	if reg == nil || (reg.ringCount() == 0 && reg.workerCount() == 0) {
+	if reg == nil || (reg.ringCount() == 0 && reg.workerCount() == 0 && reg.teardownRings.Load() == 0) {
 		return nil
 	}
-	if err := waitWorkersQuiesced(ctx, reg, time.Now().Add(timeout)); err != nil {
+	deadline := time.Now().Add(timeout)
+	// Evict idle lifecycle pool workers at once. Queued and running jobs
+	// still finish; QuiesceForSave waits for them.
+	reg.pool.beginDrain()
+	// A worker can sit in an inline drop of a non-interruptible request,
+	// which interruptForQuiesce skips. Abort drops so a SO_LINGER wait
+	// cannot run out the deadline of the worker join below.
+	reg.pool.abortDrops()
+	if err := waitWorkersQuiesced(ctx, reg, deadline); err != nil {
+		reopenWorkers(k, reg)
+		return err
+	}
+	if err := reg.waitRingTeardownsUntil(ctx, deadline); err != nil {
 		reopenWorkers(k, reg)
 		return err
 	}
 	return nil
+}
+
+// waitRingTeardownsUntil waits until no ring teardown of reg is pending, or
+// until deadline (ErrBusy) or ctx ends. A teardown ends when the last holder
+// of its teardown reference returns, which no event reports, so it polls.
+func (reg *Registry) waitRingTeardownsUntil(ctx goctx.Context, deadline time.Time) error {
+	for {
+		n := reg.teardownRings.Load()
+		if n == 0 {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: %d ring teardown(s) still pending", ErrBusy, n)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 // QuiesceForSave prepares all io_uring state on k for a checkpoint save after
@@ -80,6 +114,10 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 		return nil
 	}
 	deadline := time.Now().Add(timeout)
+	reg.pool.beginDrain()
+	// The kernel is paused: no guest can end a linger now, so a blocking
+	// drop would only run out the deadline. Interrupt it.
+	reg.pool.abortDrops()
 
 	// Block new foreign pollCallback.NotifyEvent callbacks and wait until every
 	// mid-flight NotifyEvent that passed before quiesce began has exited. Late
@@ -110,10 +148,11 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 	}
 
 	// Fixed-point convergence loop: pause all armed ktime.SampledTimers, join
-	// any in-flight NotifyTimer callbacks, stop and join every live
-	// ParkFutexWait watcher goroutine (preserving any delivered wake per M-3
-	// and leaving futex.Manager buckets empty for state:"zerovalue"), and drain
-	// all short-lived off-task helper goroutines (asyncActive and notifyActive).
+	// any in-flight NotifyTimer callbacks, settle every parked futex watcher
+	// with a pause continuation (pauseFutexWaits; a delivered wake still
+	// completes per M-3, and futex.Manager buckets end empty for
+	// state:"zerovalue"), and wait until Registry.goroutines counts zero
+	// engine goroutines of any kind.
 	// Every wait is bounded by deadline (D-1), and convergence is verified as
 	// an explicit postcondition (verifyQuiesced / assertQuiescedLocked) rather
 	// than inferred; exhausting the pass bound or deadline rolls back and
@@ -158,16 +197,11 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 			return err
 		}
 
-		for _, ws := range reg.snapshotFutexWatchers() {
-			if err := pauseFutexWatcherForSaveUntil(ctx, sctx, ws, deadline); err != nil {
-				ResumeAfterSave(k)
-				return err
-			}
-		}
+		pauseFutexWaits(reg)
 
-		if err := reg.waitAsyncIdleUntil(ctx, deadline); err != nil {
+		if err := reg.pool.waitIdleUntil(ctx, deadline); err != nil {
 			ResumeAfterSave(k)
-			return err
+			return fmt.Errorf("%w: %d lifecycle pool job(s) still active", err, reg.pool.activeJobs())
 		}
 
 		if reg.workers.runningCount() > 0 {
@@ -175,6 +209,23 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 				ResumeAfterSave(k)
 				return err
 			}
+		}
+
+		// A laneDrop re-arm job or a laneCont linked FUTEX_WAIT can sit in
+		// Issue during the first pass and park a fresh watcher after it.
+		// Every such job has returned now, so pause again, then wait for the
+		// jobs that a pause continuation queues for a delivered wake (M-3).
+		pauseFutexWaits(reg)
+		if err := reg.pool.waitIdleUntil(ctx, deadline); err != nil {
+			ResumeAfterSave(k)
+			return fmt.Errorf("%w: %d lifecycle pool job(s) still active", err, reg.pool.activeJobs())
+		}
+
+		// Join every remaining tracked engine goroutine (spawn.go), for
+		// example a futex re-arm helper.
+		if err := reg.goroutines.waitIdleUntil(ctx, deadline); err != nil {
+			ResumeAfterSave(k)
+			return fmt.Errorf("%w: engine goroutines still live: %s", err, reg.goroutines.describe())
 		}
 
 		lastErr = verifyQuiesced(sctx, reg)
@@ -296,90 +347,94 @@ func waitChanUntil(ctx goctx.Context, ch <-chan struct{}, deadline time.Time) er
 	}
 }
 
-// pauseFutexWatcherForSaveUntil stops and joins a live ParkFutexWait watcher
-// goroutine before deadline so futex.Manager satisfies state:"zerovalue" and
-// zero watcher goroutines remain alive after QuiesceForSave returns (D-1).
-//
-// Invariant (R-1): at most one live futex watcher may exist for a Request at
-// any instant. On timeout, this function hands ownership back to the still-live
-// watcher via ws.handoff without marking req.futexPaused; rollback leaves the
-// request alone until the old watcher finishes and either delivers its wake or
-// re-arms cleanly after ws.finishCh closes. If FUTEX_WAKE already delivered a
-// wake before stop took effect, the watcher completes the request immediately
-// with that wake instead of pausing for re-wait (M-3).
-func pauseFutexWatcherForSaveUntil(ctx goctx.Context, sctx context.Context, ws *futexWatchState, deadline time.Time) error {
-	if ws == nil {
-		return nil
-	}
-	ws.stopOnce.Do(func() {
-		close(ws.stopCh)
-	})
-	if err := waitChanUntil(ctx, ws.finishCh, deadline); err != nil {
-		if ws.handoff.CompareAndSwap(futexHandoffRunning, futexHandoffTimedOut) {
-			// Ownership stays with the live watcher; do not mark futexPaused
-			// or re-issue while the old watcher is still running (R-1).
-			return err
+// pauseFutexWaits claims every futex wait parked in reqWaiting and settles
+// its watcher with a pause continuation (Section 6.2). It never waits for a
+// watcher: QuiesceForSave waits for tracked goroutines up to its deadline.
+func pauseFutexWaits(reg *Registry) {
+	for _, r := range reg.snapshotRings() {
+		var waits []*Request
+		r.mu.Lock()
+		for _, req := range r.inflight {
+			if req != nil && req.futexWS != nil && req.state.Load() == reqWaiting {
+				waits = append(waits, req)
+			}
 		}
-		// Watcher already reached futexHandoffWatcherDone and is executing its
-		// final defer close(ws.finishCh); join it so req is not left unpaused.
-		<-ws.finishCh
-	}
-	req := ws.req
-	if req == nil || !req.tryEnterIssuingFromWaiting() {
-		return nil
-	}
-	if req.futexWS != ws {
-		req.tryWaitFromIssuing()
-		return nil
-	}
-	req.futexWS = nil
-	req.waitCleanup = nil
-	if ws.woken {
-		var resVal int32
-		if ws.waitv {
-			resVal = int32(ws.wokenIdx)
+		r.mu.Unlock()
+		for _, req := range waits {
+			if !req.tryEnterIssuingFromWaiting() {
+				continue
+			}
+			if ws := r.takeFutexWatch(req); ws != nil {
+				ws.settle(func(ctx context.Context, woken bool, idx int) {
+					r.pauseFutexWait(ctx, req, ws.waitv, woken, idx)
+				})
+			} else {
+				req.tryWaitFromIssuing()
+			}
 		}
-		req.finishFromIssuing(sctx, Result{Res: resVal}, true)
-		return nil
+		r.vfsfd.DecRef(supervisorContext(r.k))
 	}
-	req.futexPaused = true
-	req.tryWaitFromIssuing()
-	return nil
 }
 
-// rearmTimedOutFutexRequest re-issues req strictly after an old watcher ws
-// whose pause timed out has unregistered and closed ws.finishCh (R-1).
-func rearmTimedOutFutexRequest(sctx context.Context, r *Ring, req *Request, oldWS *futexWatchState) {
-	if req == nil || !req.tryEnterIssuingFromWaiting() {
+// testFutexPauseHook is an optional test-only hook. pauseFutexWait and the
+// re-arm job call it after they record a futex wait as paused and before
+// they act on that decision. Production code leaves it nil.
+var testFutexPauseHook func()
+
+// pauseFutexWait is the pause continuation that the watcher of req runs
+// after fm.WaitComplete. A delivered wake completes req (M-3). Otherwise req
+// waits as futexPaused while quiesce lasts. If rollback already ended the
+// quiesce, req re-arms on laneDrop; its watcher has detached, so at most
+// one watcher exists for req (R-1).
+func (r *Ring) pauseFutexWait(ctx context.Context, req *Request, waitv, woken bool, idx int) {
+	if woken {
+		r.setFutexWatch(req, nil, false)
+		req.finishFromIssuing(ctx, futexWokenResult(waitv, idx), true)
 		return
 	}
-	if req.futexWS != oldWS {
-		req.tryWaitFromIssuing()
+	paused, waited := r.pauseFutexIfQuiescing(req)
+	if hook := testFutexPauseHook; hook != nil {
+		hook()
+	}
+	if !paused {
+		r.submitFutexRearm(req)
 		return
 	}
-	req.futexWS = nil
-	req.waitCleanup = nil
-	if req.cancelled.Load() != 0 {
-		req.finishFromIssuing(sctx, req.canceledResult(sctx, false), true)
-		return
+	if waited && req.cancelled.Load() != 0 {
+		req.cancel(ctx)
 	}
-	// If another quiesce pass started before we re-armed, leave req parked as
-	// futexPaused instead of spawning a new watcher during quiesce.
-	if r != nil && r.registry != nil && r.registry.isQuiescing() {
-		req.futexPaused = true
-		req.tryWaitFromIssuing()
-		return
-	}
-	ic := &IssueContext{
-		Ctx:         sctx,
-		Ring:        r,
-		FromSQPoll:  r != nil && r.sqPoll != nil,
-		FutexResume: true,
-	}
-	res := req.desc.Issue(ic, req)
-	if !res.Parked {
-		req.finishFromIssuing(sctx, res, true)
-	}
+}
+
+// submitFutexRearm re-issues the futex wait req, which the caller holds in
+// reqIssuing, on laneDrop. WaitPrepare can fault on guest memory, so it
+// never runs on ResumeAfterSave or a watcher.
+func (r *Ring) submitFutexRearm(req *Request) {
+	r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) {
+		if req.cancelled.Load() != 0 {
+			req.finishFromIssuing(dctx, req.canceledResult(dctx, false), true)
+			return
+		}
+		// A quiesce that began after the rollback pauses req again.
+		if paused, waited := r.pauseFutexIfQuiescing(req); paused {
+			if hook := testFutexPauseHook; hook != nil {
+				hook()
+			}
+			if waited && req.cancelled.Load() != 0 {
+				req.cancel(dctx)
+			}
+			return
+		}
+		ic := &IssueContext{
+			Ctx:         dctx,
+			Ring:        r,
+			FromSQPoll:  r.sqPoll != nil,
+			FutexResume: true,
+		}
+		res := req.desc.Issue(ic, req)
+		if !res.Parked {
+			req.finishFromIssuing(dctx, res, true)
+		}
+	})
 }
 
 // assertQuiescedLocked verifies every per-ring quiescence postcondition under
@@ -387,23 +442,30 @@ func rearmTimedOutFutexRequest(sctx context.Context, r *Ring, req *Request, oldW
 // state with no uncommitted provided buffer, every waiting futex request is
 // paused with no attached watcher, every armed poll request keeps its waiter
 // registration, and no unsavable waiter queue entry remains (Q-1, C-4, C-5).
+// It returns the number of inflight requests with a gated waiter registered,
+// which verifyQuiesced matches against Registry.gatedWaiters.
 //
-// Maintenance rule: every new goroutine or callback source added to the engine
-// must be accounted for in verifyQuiesced and assertQuiescedLocked.
+// Quiesce audit rule: engine goroutines and foreign callback sources need no
+// manual entry here. Every goroutine starts through goroutineTracker.spawn
+// (spawn.go) and every foreign callback registers through a wrapper in
+// callbacks.go; the checkquiesce analyzer of tools/gvisorlint rejects any
+// other site. A new wrapper must name the quiesce mechanism that excludes its
+// source and, for state that stays registered across save, a postcondition
+// here or in verifyQuiesced.
 //
 // +checklocks:r.mu
-func (r *Ring) assertQuiescedLocked() error {
+func (r *Ring) assertQuiescedLocked() (gatedWaiters int64, err error) {
 	if r.unsavableCQWaiters.Load() != 0 || r.syncCancelWaiters.Load() != 0 || !r.syncCancelQueue.IsEmpty() {
-		return errors.New("unsavable waiter entry still registered on ring")
+		return 0, errors.New("unsavable waiter entry still registered on ring")
 	}
 	for _, req := range r.timeouts {
 		if req != nil && req.timeout != nil && req.timeout.timer != nil && req.timeout.paused.Load() == 0 {
-			return errors.New("timeout timer is still running unpaused")
+			return 0, errors.New("timeout timer is still running unpaused")
 		}
 	}
 	for _, req := range r.linkTimeouts {
 		if req != nil && req.timeout != nil && req.timeout.timer != nil && req.timeout.paused.Load() == 0 {
-			return errors.New("link timeout timer is still running unpaused")
+			return 0, errors.New("link timeout timer is still running unpaused")
 		}
 	}
 	for _, req := range r.inflight {
@@ -414,31 +476,35 @@ func (r *Ring) assertQuiescedLocked() error {
 		switch st {
 		case reqDeferred, reqArmed, reqWaiting, reqQueued:
 		default:
-			return fmt.Errorf("inflight request in transient state %d", st)
+			return 0, fmt.Errorf("inflight request in transient state %d", st)
 		}
 		if req.pbuf.active {
-			return errors.New("uncommitted provided buffer on parked request")
+			return 0, errors.New("uncommitted provided buffer on parked request")
 		}
 		if req.futexWS != nil {
-			return errors.New("futex watcher still attached to request")
+			return 0, errors.New("futex watcher still attached to request")
 		}
 		if (req.SQE.Opcode == linux.IORING_OP_FUTEX_WAIT || req.SQE.Opcode == linux.IORING_OP_FUTEX_WAITV) &&
 			st == reqWaiting && !req.futexPaused {
-			return errors.New("futex wait request is not paused")
+			return 0, errors.New("futex wait request is not paused")
 		}
 		if st == reqArmed && req.waitRegistered.Load() == 0 {
-			return errors.New("armed request missing waiter registration")
+			return 0, errors.New("armed request missing waiter registration")
+		}
+		if req.waitRegistered.Load() != 0 {
+			gatedWaiters++
 		}
 	}
-	return nil
+	return gatedWaiters, nil
 }
 
 // verifyQuiesced checks every registry-wide and per-ring quiescence
 // postcondition before QuiesceForSave returns nil (and is shared with tests).
-//
-// Maintenance rule: every new goroutine or callback source added to the engine
-// must be added to this check (and liveEngineGoroutines) so QuiesceForSave
-// cannot return while any background activity remains live.
+// It requires zero tracked engine goroutines and zero foreign callbacks in
+// flight (liveEngineGoroutines), and it requires Registry.gatedWaiters to
+// equal the inflight requests that hold a gated waiter registration, so a
+// registration that bypassed callbacks.go or outlived its request fails the
+// save. See the quiesce audit rule on assertQuiescedLocked.
 func verifyQuiesced(sctx context.Context, reg *Registry) error {
 	if reg == nil {
 		return nil
@@ -449,44 +515,66 @@ func verifyQuiesced(sctx context.Context, reg *Registry) error {
 	if reg.workers != nil && !reg.workers.isGateClosed() {
 		return errors.New("worker dispatch gate is not closed")
 	}
-	if live := reg.liveEngineGoroutines(); live != 0 {
-		return fmt.Errorf("%d engine goroutine(s) still live", live)
-	}
 	if reg.workerBlockWaiters.Load() != 0 {
 		return errors.New("unsavable worker channel waiter still registered")
 	}
+	gated, err := verifyRingsQuiesced(sctx, reg)
+	if err != nil {
+		return err
+	}
+	// Check goroutines only after verifyRingsQuiesced dropped its snapshot
+	// references. A dropped reference can be the last one, and the Release
+	// it runs can start engine work that this check must observe.
+	if n := reg.pool.activeJobs(); n != 0 {
+		return fmt.Errorf("%d lifecycle pool job(s) still active", n)
+	}
+	if n := reg.teardownRings.Load(); n != 0 {
+		return fmt.Errorf("%d ring teardown(s) still pending", n)
+	}
+	if live := reg.liveEngineGoroutines(); live != 0 {
+		return fmt.Errorf("%d engine goroutine(s) or foreign callback(s) still live (%s)", live, reg.goroutines.describe())
+	}
+	if got := reg.gatedWaiters.Load(); got != gated {
+		return fmt.Errorf("%d gated waiter registration(s) recorded, %d inflight request(s) hold one", got, gated)
+	}
+	return nil
+}
+
+// verifyRingsQuiesced runs the per-ring postconditions of verifyQuiesced on
+// a snapshot of reg's rings. It drops every snapshot reference before it
+// returns and reports the inflight requests that hold a gated waiter.
+func verifyRingsQuiesced(sctx context.Context, reg *Registry) (int64, error) {
 	rings := reg.snapshotRings()
 	defer func() {
 		for _, r := range rings {
 			r.vfsfd.DecRef(sctx)
 		}
 	}()
+	var gated int64
 	for _, r := range rings {
 		if sp := r.sqPoll; sp != nil {
 			sp.mu.Lock()
 			running := sp.started && !sp.stopped && !sp.paused
 			sp.mu.Unlock()
 			if running {
-				return errors.New("sqpoll poller is still running")
+				return 0, errors.New("sqpoll poller is still running")
 			}
 		}
 		r.mu.Lock()
-		err := r.assertQuiescedLocked()
+		n, err := r.assertQuiescedLocked()
 		r.mu.Unlock()
 		if err != nil {
-			return err
+			return 0, err
 		}
+		gated += n
 	}
-	return nil
+	return gated, nil
 }
 
 func validateSQPollForSave(sctx context.Context, sp *sqPoll) {
 	sp.mu.Lock()
-	dead := sp.stopped || sp.dead.Load() != 0
-	if dead {
-		sp.ownerTask = nil
-		sp.creatorMM = nil
-		sp.creatorFDTable = nil
+	if !sp.isLiveLocked() {
+		sp.clearCreatorPointersLocked()
 		sp.mu.Unlock()
 		return
 	}
@@ -509,6 +597,9 @@ func validateSQPollForSave(sctx context.Context, sp *sqPoll) {
 			invalid = true
 		}
 	}
+	if !invalid && sp.creatorExecedWithMM(m) {
+		invalid = true
+	}
 	if invalid {
 		sp.dead.Store(1)
 		sp.mu.Lock()
@@ -518,9 +609,7 @@ func validateSQPollForSave(sctx context.Context, sp *sqPoll) {
 			sp.stopClosed = true
 			close(sp.stopCh)
 		}
-		sp.ownerTask = nil
-		sp.creatorMM = nil
-		sp.creatorFDTable = nil
+		sp.clearCreatorPointersLocked()
 		sp.mu.Unlock()
 	}
 }
@@ -533,6 +622,10 @@ func reopenWorkers(k *kernel.Kernel, reg *Registry) {
 	if k != nil {
 		sctx = k.SupervisorContext()
 	}
+	// Reopen drops before any worker resumes, so a drop that a worker
+	// starts never sees the abort channel of this quiesce.
+	reg.pool.resumeDrops()
+	reg.pool.endDrain()
 	rings := reg.snapshotRings()
 	for _, r := range rings {
 		r.workerCap.drainReady(reg.workers)
@@ -555,6 +648,11 @@ func ResumeAfterSave(k *kernel.Kernel) {
 	}
 	sctx := k.SupervisorContext()
 	reg.workers.clearQueuedTags()
+	// Reopen drops before any foreign callback, ring, poller, or worker
+	// resumes, so a drop that one starts never sees the abort channel of
+	// this quiesce. A foreign NotifyEvent can queue spawnCancel on laneDrop.
+	reg.pool.resumeDrops()
+	reg.pool.endDrain()
 	reg.endQuiesceCallbacks()
 
 	rings := reg.snapshotRings()
@@ -634,7 +732,10 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 	// Step 2: Rebuild per-ring inflightWG, O(1) slot indices, pbuf MemoryFile
 	// bindings, derived pendingTaskWork/IORING_SQ_TASKRUN (M-5), sqPoll
 	// contexts, and collect sandbox-queued worker requests (C-7).
-	var queuedWorkers []*Request
+	var (
+		queuedWorkers []*Request
+		gatedWaiters  int64
+	)
 	for _, r := range rings {
 		r.tableMu.Lock()
 		r.pbufs.afterLoadLocked(mf)
@@ -642,6 +743,10 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 		r.tableMu.Unlock()
 
 		r.mu.Lock()
+		// One teardown reference per inflight request on top of the base
+		// that afterLoad set (T-1); pollers and notifiers take theirs when
+		// they start.
+		r.teardownRefs.Add(int32(len(r.inflight)))
 		if len(r.inflight) > 0 {
 			r.inflightWG.Add(len(r.inflight))
 			for i, req := range r.inflight {
@@ -656,6 +761,9 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 				}
 				if req.workerQueueSeq > 0 {
 					queuedWorkers = append(queuedWorkers, req)
+				}
+				if req.waitRegistered.Load() != 0 {
+					gatedWaiters++
 				}
 			}
 		}
@@ -685,6 +793,18 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 				req.drainSlot = i + 1
 			}
 		}
+		// sqPollAdmissionClosed is nosave. A poller that stopped or died
+		// before the save had its creator exec or exit, or its ring close,
+		// so admission stays closed after restore (LC-6). sqPoll.mu is a
+		// leaf lock.
+		if sp := r.sqPoll; sp != nil {
+			sp.mu.Lock()
+			live := sp.isLiveLocked()
+			sp.mu.Unlock()
+			if !live {
+				r.sqPollAdmissionClosed.Store(1)
+			}
+		}
 		deferredCount := len(r.deferredMsgs)
 		r.mu.Unlock()
 
@@ -707,14 +827,14 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 			sp.sctx = sctx
 			sp.dropCtx = sqPollDropCtx{Context: sctx, sp: sp}
 			sp.mu.Lock()
-			if sp.stopped || sp.dead.Load() != 0 {
-				sp.ownerTask = nil
-				sp.creatorMM = nil
-				sp.creatorFDTable = nil
+			if !sp.isLiveLocked() {
+				sp.clearCreatorPointersLocked()
 			}
 			sp.mu.Unlock()
 		}
 	}
+
+	reg.gatedWaiters.Store(gatedWaiters)
 
 	// Step 3: Restore sandbox workerPool queue in strict global FIFO order
 	// while keeping the dispatch gate closed until StartAfterRestore.
@@ -817,21 +937,8 @@ func resumeRingActive(sctx context.Context, r *Ring) {
 			req.tryWaitFromIssuing()
 			continue
 		}
-		req.futexPaused = false
-		if req.cancelled.Load() != 0 {
-			req.finishFromIssuing(sctx, req.canceledResult(sctx, false), true)
-			continue
-		}
-		ic := &IssueContext{
-			Ctx:         sctx,
-			Ring:        r,
-			FromSQPoll:  r.sqPoll != nil,
-			FutexResume: true,
-		}
-		res := req.desc.Issue(ic, req)
-		if !res.Parked {
-			req.finishFromIssuing(sctx, res, true)
-		}
+		r.setFutexWatch(req, nil, false)
+		r.submitFutexRearm(req)
 	}
 
 	// M-1 / M-2: Enqueue every armed request unconditionally for one readiness
@@ -880,8 +987,9 @@ func armedRequestReadyNow(req *Request) bool {
 }
 
 // Shutdown cancels all remaining io_uring activity on k and waits for every
-// SQPOLL poller, worker, notifier, and async helper goroutine to exit before
-// the sandbox destroys its MemoryFile.
+// SQPOLL poller, worker, notifier, futex watcher, and lifecycle pool
+// goroutine (Registry.goroutines) to exit before the sandbox
+// destroys its MemoryFile.
 func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 	if k == nil {
 		return
@@ -898,11 +1006,16 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 	// paused with no goroutine until Resume. Returning early here is therefore
 	// safe and leaves no goroutine referencing MemoryFile.
 	if reg.restoredPending.Load() != 0 {
+		reg.goroutines.waitIdle(blocker{})
 		return
 	}
 
 	sctx := k.SupervisorContext()
 	reg.endQuiesceCallbacks()
+	// Idle pool workers exit at once; queued jobs still run, and their
+	// blocking waits return early.
+	reg.pool.beginDrain()
+	reg.pool.abortDrops()
 
 	rings := reg.snapshotRings()
 	for _, r := range rings {
@@ -930,9 +1043,8 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 		<-idleCh
 	}
 	reg.workers.openGate()
-	for _, ws := range reg.snapshotFutexWatchers() {
-		<-ws.finishCh
-	}
 	reg.waitTimerCallbacksIdle()
-	reg.waitAsyncIdle()
+	b := blocker{}
+	reg.pool.waitIdle(b)
+	reg.goroutines.waitIdle(b)
 }
