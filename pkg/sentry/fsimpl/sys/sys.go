@@ -355,12 +355,12 @@ func (fs *filesystem) buildNUMATopology(ctx context.Context, creds *auth.Credent
 	for _, name := range []string{"online", "possible", "has_cpu", "has_memory", "has_normal_memory"} {
 		entries[name] = fs.newStaticFile(ctx, creds, defaultSysMode, "0\n")
 	}
-	entries["node0"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+	entries["node0"] = fs.newDir(ctx, creds, defaultSysDirMode, fs.withNodeCPULinks(ctx, creds, cores, map[string]kernfs.Inode{
 		"cpumap":  fs.newStaticFile(ctx, creds, defaultSysMode, fullCPUMask(cores)+"\n"),
 		"cpulist": fs.newStaticFile(ctx, creds, defaultSysMode, cpuListString(0, cores)),
 		// The only node's distance to itself (LOCAL_DISTANCE).
 		"distance": fs.newStaticFile(ctx, creds, defaultSysMode, "10\n"),
-	})
+	}))
 	return fs.newDir(ctx, creds, defaultSysDirMode, entries)
 }
 
