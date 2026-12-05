@@ -254,7 +254,9 @@ func (r *Ring) submitInternal(ctx context.Context, t *kernel.Task, sub *sqPollBa
 		if consumed > 0 && t != nil && t.Killed() {
 			break
 		}
-		if sub != nil && sub.sp.isStopping() {
+		// Closed SQPOLL admission precedes the stop that the same exec or
+		// exit hook runs after its sweep; stop the batch here already.
+		if sub != nil && (sub.sp.isStopping() || r.sqPollAdmissionClosed.Load() != 0) {
 			break
 		}
 
