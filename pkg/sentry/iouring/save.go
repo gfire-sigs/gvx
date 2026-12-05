@@ -148,10 +148,11 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 	}
 
 	// Fixed-point convergence loop: pause all armed ktime.SampledTimers, join
-	// any in-flight NotifyTimer callbacks, stop and join every live
-	// ParkFutexWait watcher goroutine (preserving any delivered wake per M-3
-	// and leaving futex.Manager buckets empty for state:"zerovalue"), and wait
-	// until Registry.goroutines counts zero engine goroutines of any kind.
+	// any in-flight NotifyTimer callbacks, settle every parked futex watcher
+	// with a pause continuation (pauseFutexWaits; a delivered wake still
+	// completes per M-3, and futex.Manager buckets end empty for
+	// state:"zerovalue"), and wait until Registry.goroutines counts zero
+	// engine goroutines of any kind.
 	// Every wait is bounded by deadline (D-1), and convergence is verified as
 	// an explicit postcondition (verifyQuiesced / assertQuiescedLocked) rather
 	// than inferred; exhausting the pass bound or deadline rolls back and
