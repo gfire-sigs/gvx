@@ -753,7 +753,9 @@ func (req *Request) spawnCancel() {
 // If the cancel wins req and req publishes from its futex watcher, lt (the
 // LINK_TIMEOUT's partner record, if not nil) becomes req's partner, so the
 // LINK_TIMEOUT CQE still follows req's CQE; deferred reports that case.
-func (req *Request) cancelFromLinkTimeout(ctx context.Context, lt *partner) (won, deferred bool) {
+// req's follow-ups go to q, which the caller runs after the LINK_TIMEOUT
+// posts (Section 2.4).
+func (req *Request) cancelFromLinkTimeout(ctx context.Context, lt *partner, q *followUpQueue) (won, deferred bool) {
 	// A parked partner already ran; it cannot be cancelled (-EALREADY).
 	if req.parkedAsPartner() {
 		return false, false
@@ -767,7 +769,7 @@ func (req *Request) cancelFromLinkTimeout(ctx context.Context, lt *partner) (won
 		return false, false
 	}
 	deferred = lt != nil && req.ring.attachPartner(req, lt)
-	req.finalizeCollect(ctx, req.canceledResult(ctx, false), true, false, nil)
+	req.finalizeCollect(ctx, req.canceledResult(ctx, false), true, false, q)
 	return true, deferred
 }
 

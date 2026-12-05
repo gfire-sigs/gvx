@@ -571,3 +571,67 @@ func linkTimeoutExpiryFollowUpOrder(task *kernel.Task, scratch hostarch.Addr, co
 	}
 	return nil
 }
+
+// TestIOUringImmediateLinkTimeoutUpdatePostsTimeoutBeforeMasterFollowUps
+// expires a LINK_TIMEOUT at once with IORING_LINK_TIMEOUT_UPDATE and a zero
+// timespec while its READ master waits on an empty pipe. The master's
+// hard-linked successor must post after the LINK_TIMEOUT CQE, as on a
+// timer expiry.
+func TestIOUringImmediateLinkTimeoutUpdatePostsTimeoutBeforeMasterFollowUps(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-lt-update-followups")
+	h.run(t, func(task *kernel.Task) error {
+		return linkTimeoutUpdateFollowUpOrder(task, h.scratch)
+	})
+}
+
+func linkTimeoutUpdateFollowUpOrder(task *kernel.Task, scratch hostarch.Addr) error {
+	ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+	if err != nil {
+		return err
+	}
+	ring := &taskRingHelper{task: task, ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
+	rPipe, _, err := makeFileOpsPipeFDs(task, scratch+2048, 0)
+	if err != nil {
+		return err
+	}
+	longTS := linux.DurationToTimespec(time.Minute)
+	longTSAddr := scratch + 2120
+	if _, err := longTS.CopyOut(task, longTSAddr); err != nil {
+		return err
+	}
+	var zeroTS linux.Timespec
+	zeroTSAddr := scratch + 2140
+	if _, err := zeroTS.CopyOut(task, zeroTSAddr); err != nil {
+		return err
+	}
+	bufAddr := scratch + 2160
+	for round := range linkTimeoutExpiryRounds {
+		if err := ring.submitBatch([]rawIOUringSQE{
+			{opcode: linux.IORING_OP_READ, flags: linux.IOSQE_IO_HARDLINK, fd: rPipe, addr: uint64(bufAddr), length: 8, userData: 1},
+			{opcode: linux.IORING_OP_LINK_TIMEOUT, flags: linux.IOSQE_IO_LINK, addr: uint64(longTSAddr), length: 1, userData: 2},
+			{opcode: linux.IORING_OP_NOP, userData: 3},
+		}); err != nil {
+			return err
+		}
+		if err := ring.submitBatch([]rawIOUringSQE{
+			{opcode: linux.IORING_OP_TIMEOUT_REMOVE, addr: 2, off: uint64(zeroTSAddr), opFlags: linux.IORING_LINK_TIMEOUT_UPDATE, userData: 4},
+		}); err != nil {
+			return err
+		}
+		cqes, err := ring.waitN(4)
+		if err != nil {
+			return fmt.Errorf("round %d: %w", round, err)
+		}
+		pos := map[uint64]int{}
+		for i, c := range cqes {
+			pos[c.UserData] = i
+		}
+		if len(pos) != 4 || pos[1] > pos[2] || pos[2] > pos[3] {
+			return fmt.Errorf("round %d: CQEs = %+v, want READ(1) then LINK_TIMEOUT(2) then its successor(3)", round, cqes)
+		}
+		if cqes[pos[2]].Res != -int32(linuxerr.ETIME.Errno()) {
+			return fmt.Errorf("round %d: LINK_TIMEOUT CQE = %+v, want -ETIME", round, cqes[pos[2]])
+		}
+	}
+	return nil
+}
