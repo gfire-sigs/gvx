@@ -40,9 +40,7 @@ func TestPrepareAfterRestoreClosesAdmissionOfStoppedSQPoll(t *testing.T) {
 	ring, _ := FromFile(fd)
 	reg := ring.registry
 	sp := ring.sqPoll
-	creatorTG := &kernel.ThreadGroup{}
 	sp.mu.Lock()
-	sp.creatorTG = creatorTG
 	done := sp.done
 	sp.mu.Unlock()
 	ring.stopSQPollNoWait()
@@ -51,6 +49,12 @@ func TestPrepareAfterRestoreClosesAdmissionOfStoppedSQPoll(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("poller did not exit after the stop")
 	}
+	// The poller reads creatorTG without sp.mu, so set it only after the
+	// poller has exited.
+	creatorTG := &kernel.ThreadGroup{}
+	sp.mu.Lock()
+	sp.creatorTG = creatorTG
+	sp.mu.Unlock()
 
 	// State just after state.Load: nosave fields are zero, the worker gate
 	// is closed, and callbacks are quiescing.
