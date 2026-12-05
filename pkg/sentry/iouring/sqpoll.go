@@ -154,12 +154,14 @@ type sqPoll struct {
 	capReleased bool
 	// +checklocks:mu
 	ownerTask *kernel.Task
-	// pollerRunning is true from the spawn of a poller goroutine until its
-	// run exit defer. Whichever of a stopper and that defer sees the poller
-	// stopped and not running clears the creator pointers (M-7).
+	// pollerActive counts poller goroutines from their spawn until their
+	// run exit defer. A paused poller that has not exited yet and the poller
+	// that resumeSQPoll spawned behind it can both count. Whichever of a
+	// stopper and an exit defer sees the poller stopped with no active
+	// poller clears the creator pointers (M-7).
 	//
 	// +checklocks:mu
-	pollerRunning bool `state:"nosave"`
+	pollerActive int `state:"nosave"`
 }
 
 // afterLoad initializes only sp's own channels and pause flags (M-4).
@@ -459,7 +461,7 @@ func (r *Ring) startSQPoll() {
 		return
 	}
 	sp.started = true
-	sp.pollerRunning = true
+	sp.pollerActive++
 	stopCh, pauseCh, done := sp.stopCh, sp.pauseCh, sp.done
 	// The poller holds a teardown reference until run exits (T-1).
 	r.teardownRefs.Add(1)
@@ -518,7 +520,7 @@ func (r *Ring) resumeSQPoll() {
 	sp.pauseCh = make(chan struct{})
 	sp.pauseClosed = false
 	sp.done = make(chan struct{})
-	sp.pollerRunning = true
+	sp.pollerActive++
 	stopCh, pauseCh, done := sp.stopCh, sp.pauseCh, sp.done
 	r.teardownRefs.Add(1)
 	sp.mu.Unlock()
@@ -571,7 +573,7 @@ func (r *Ring) stopSQPollNoWait() {
 
 // signalSQPollStop marks the SQPOLL poller dead, closes its stop channel, and
 // wakes SQ-space waiters without waiting for the poller. If no poller
-// goroutine runs, it clears the creator pointers itself (M-7). It is
+// goroutine is active, it clears the creator pointers itself (M-7). It is
 // idempotent.
 //
 // +checklocksexclude:r.submitMu
@@ -590,7 +592,7 @@ func (r *Ring) signalSQPollStop() (started bool, done chan struct{}) {
 		sp.stopClosed = true
 		close(sp.stopCh)
 	}
-	if !sp.pollerRunning {
+	if sp.pollerActive == 0 {
 		sp.clearCreatorPointersLocked()
 	}
 	started = sp.started
@@ -1193,10 +1195,10 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 		sp.clearBacklogParked()
 		sp.mu.Lock()
 		isStopped := sp.stopped || sp.dead.Load() != 0
-		sp.pollerRunning = false
-		if sp.stopped {
-			// No batch can run now: every enterBusy runs on this
-			// goroutine (M-7).
+		sp.pollerActive--
+		if sp.stopped && sp.pollerActive == 0 {
+			// No batch can run now: every enterBusy runs on a poller
+			// goroutine, and this was the last one (M-7).
 			sp.clearCreatorPointersLocked()
 		}
 		sp.mu.Unlock()
@@ -1368,10 +1370,17 @@ func (sp *sqPoll) sleepInterval(timerPtr **time.Timer, d time.Duration, stopCh, 
 	}
 }
 
+// testSQPollBusyHook, when set by package tests, runs on the poller
+// goroutine inside every busy section of consumeOnce.
+var testSQPollBusyHook func()
+
 func (sp *sqPoll) consumeOnce(stopCh, pauseCh <-chan struct{}) (submitted int, progressed bool, backlogFull bool, dead bool) {
 	r := sp.ring
 	if !sp.enterBusy() {
 		return 0, false, false, true
+	}
+	if h := testSQPollBusyHook; h != nil {
+		h()
 	}
 	if !r.hasPendingSQ() {
 		if sp.creatorExeced() {
