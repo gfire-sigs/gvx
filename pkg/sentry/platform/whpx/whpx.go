@@ -123,6 +123,15 @@ type Platform struct {
 
 	// closing mirrors closed for readers that hold no lock.
 	closing atomic.Bool
+
+	// tablesMu keeps the page-table memory of the pool and of the kernel
+	// region alive while an address space uses it. A user holds it for
+	// reading and stops when tablesFreed is set. teardown sets tablesFreed
+	// under the write lock before it frees that memory, so no page-table walk
+	// of a late Release or Unmap reads or writes freed host memory.
+	tablesMu sync.RWMutex
+	// +checklocks:tablesMu
+	tablesFreed bool
 }
 
 type constructor struct{}
@@ -284,6 +293,9 @@ func newPlatform(be backend, opts Options) (p *Platform, err error) {
 // teardown releases the resources of a platform that has no virtual
 // processor in the hypervisor any more.
 func (p *Platform) teardown() error {
+	p.tablesMu.Lock()
+	p.tablesFreed = true
+	p.tablesMu.Unlock()
 	var errs []error
 	if p.mem != nil {
 		errs = append(errs, p.mem.close())

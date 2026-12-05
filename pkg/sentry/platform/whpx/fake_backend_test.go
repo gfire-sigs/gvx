@@ -100,6 +100,11 @@ type fakeBackend struct {
 	created    int
 	deleted    []uint32
 
+	// poisonFreed fills host memory with freedPoison when freeHost frees
+	// it and keeps it in freed, so a test sees a later read or write.
+	poisonFreed bool
+	freed       [][]byte
+
 	partitionOpen bool
 	closeErr      error
 
@@ -170,14 +175,24 @@ func (fb *fakeBackend) allocHost(size uintptr) ([]byte, error) {
 	return mem, nil
 }
 
+// freedPoison is the byte that fills host memory after freeHost.
+const freedPoison = 0xa5
+
 func (fb *fakeBackend) freeHost(mem []byte) error {
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
 	key := uintptr(unsafe.Pointer(&mem[0]))
-	if _, ok := fb.hosts[key]; !ok {
+	buf, ok := fb.hosts[key]
+	if !ok {
 		return fmt.Errorf("free of unknown host memory %#x", key)
 	}
 	delete(fb.hosts, key)
+	if fb.poisonFreed {
+		for i := range buf {
+			buf[i] = freedPoison
+		}
+		fb.freed = append(fb.freed, buf)
+	}
 	return nil
 }
 

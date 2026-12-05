@@ -180,6 +180,47 @@ func TestCloseReleasesEverything(t *testing.T) {
 	}
 }
 
+// TestReleaseAfterCloseLeavesFreedTablesAlone closes the platform while an
+// address space still maps memory and then releases the address space. A
+// guest task that exits after Sandbox.Close does this. Close frees the
+// page-table slabs, and the release must neither read nor write them. On
+// Windows that memory is gone, and the page-table walk of the release faulted
+// with an access violation that ended the host process.
+func TestReleaseAfterCloseLeavesFreedTablesAlone(t *testing.T) {
+	fb := newFakeBackend()
+	fb.poisonFreed = true
+	p, err := newPlatform(fb, testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	asI, err := p.NewAddressSpace(platformASOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	as := asI.(*AddressSpace)
+	if err := as.mapHost(0x400000, mustHost(t, fb, 2), hostarch.ReadWrite); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("Release after Close walked the freed page tables: %v", r)
+			}
+		}()
+		as.Release()
+	}()
+	for _, mem := range fb.freed {
+		for i, b := range mem {
+			if b != freedPoison {
+				t.Fatalf("Release after Close wrote %#x at offset %#x of freed host memory", b, i)
+			}
+		}
+	}
+}
+
 func TestCloseReportsBackendErrors(t *testing.T) {
 	fb := newFakeBackend()
 	p, err := newPlatform(fb, testOptions())

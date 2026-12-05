@@ -81,6 +81,11 @@ func newAddressSpace(p *Platform) (*AddressSpace, error) {
 		alloc:  newPTAllocator(p.pool),
 		active: make(map[*vcpu]struct{}),
 	}
+	p.tablesMu.RLock()
+	defer p.tablesMu.RUnlock()
+	if p.tablesFreed {
+		return nil, errClosed
+	}
 	if err := as.alloc.Reserve(2); err != nil {
 		as.alloc.Drain()
 		return nil, fmt.Errorf("whpx: reserve page tables: %w", err)
@@ -215,6 +220,11 @@ func (as *AddressSpace) mapHost(addr hostarch.Addr, data []byte, at hostarch.Acc
 // installLocked writes the page-table entries of runs under as.mu. Any
 // overwritten entry flushes active processors before installLocked returns.
 func (as *AddressSpace) installLocked(addr hostarch.Addr, runs []gpaRun, at hostarch.AccessType) error {
+	as.p.tablesMu.RLock()
+	defer as.p.tablesMu.RUnlock()
+	if as.p.tablesFreed {
+		return errClosed
+	}
 	if err := as.alloc.Reserve(ptReserveForRuns(runs)); err != nil {
 		return fmt.Errorf("whpx: reserve page tables: %w", err)
 	}
@@ -251,6 +261,11 @@ func (as *AddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	if end <= start {
 		return
 	}
+	as.p.tablesMu.RLock()
+	defer as.p.tablesMu.RUnlock()
+	if as.p.tablesFreed {
+		return
+	}
 	if err := as.alloc.Reserve(ptSplitReserve); err != nil {
 		log.Warningf("whpx: %v", err)
 		panic(fmt.Sprintf("whpx: cannot reserve page tables to unmap guest memory: %v", err))
@@ -272,10 +287,14 @@ func (as *AddressSpace) Release() {
 	}
 	as.released = true
 	as.dead.Store(true)
-	as.pt.Unmap(0, uintptr(as.p.maxUser()))
-	as.invalidate()
-	as.forgetIdleRoots()
-	as.alloc.Drain()
+	as.p.tablesMu.RLock()
+	if !as.p.tablesFreed {
+		as.pt.Unmap(0, uintptr(as.p.maxUser()))
+		as.invalidate()
+		as.forgetIdleRoots()
+		as.alloc.Drain()
+	}
+	as.p.tablesMu.RUnlock()
 	as.p.mem.release(&as.regions)
 	as.mu.Unlock()
 }
