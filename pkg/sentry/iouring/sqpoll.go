@@ -989,7 +989,20 @@ func (b *sqPollBatch) releaseAll() {
 	// lanePin, memory manager first, so the poller never closes a lingering
 	// socket and a deferred file drop on laneDrop never delays it (LC-3,
 	// LC-7).
-	reg := b.sp.ring.registry
+	//
+	// Drop the deferred references first, while the batch still holds its
+	// own memory manager, descriptor table, and ring references, so that a
+	// request's reference on those is never the last (merged-v2 v2.3). The
+	// ring reference also keeps Ring.Release, which drops sp's creator
+	// namespaces, from starting, so sp witnesses them.
+	sp := b.sp
+	reg := sp.ring.registry
+	w := nsWitness{mnt: sp.creatorMntNS, uts: sp.creatorUTSNS, ipc: sp.creatorIPCNS, net: sp.creatorNetNS}
+	for i := range b.deferredDrops {
+		b.deferredDrops[i].dropNotLast(&w)
+	}
+	releaseDropped(b.sctx, reg, poolBase{sctx: b.sctx}, b.deferredDrops)
+	b.deferredDrops = nil
 	var pins refPins
 	if b.mm != nil {
 		if !b.mm.TryDecUsersNotLast() {
@@ -1006,8 +1019,6 @@ func (b *sqPollBatch) releaseAll() {
 	if !pins.empty() {
 		pins.submit(reg, b.sctx)
 	}
-	releaseDropped(b.sctx, reg, poolBase{sctx: b.sctx}, b.deferredDrops)
-	b.deferredDrops = nil
 	if b.ringRef {
 		b.ringRef = false
 		b.sp.ring.vfsfd.DecRef(b.sp.dropCtx)

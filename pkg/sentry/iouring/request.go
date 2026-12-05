@@ -780,8 +780,19 @@ func (req *Request) detachExternalRefs() (droppedRefs, []*rsrcNode) {
 		}
 		req.prepBytes = 0
 	}
+	// Only arguments that hold a file drop a reference in Release
+	// (FileHoldingArgs). Release any other arguments now, so that an entry
+	// that holds nothing else needs no drop at all (merged-v2 Section 9,
+	// v2.3).
+	args := req.args
+	if args != nil {
+		if fha, ok := args.(FileHoldingArgs); !ok || !fha.HoldsFile() {
+			args.Release(nil)
+			args = nil
+		}
+	}
 	d := droppedRefs{
-		args:          req.args,
+		args:          args,
 		file:          file,
 		extraFiles:    req.extraFiles,
 		extraMMs:      req.extraMMs,

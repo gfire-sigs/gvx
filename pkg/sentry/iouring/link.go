@@ -18,6 +18,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -276,20 +277,24 @@ func releaseByCap(c execCap, reg *Registry, pb poolBase, ds []droppedRefs, owned
 		for i := range ds {
 			if ds[i].workerInline() {
 				ds[i].releaseRest(dctx)
+			} else {
+				ds[i].dropNotLast(nil)
 			}
 		}
 		queueRest(reg, pb, ds, owned)
 		return
 	}
-	base := pb.context()
 	var pins refPins
 	for i := range ds {
+		ds[i].dropNotLast(nil)
 		ds[i].takeMMs(&pins)
 	}
 	for i := range ds {
 		ds[i].takeFDTables(&pins)
 	}
-	pins.submit(reg, base)
+	if !pins.empty() {
+		pins.submit(reg, pb.context())
+	}
 	if c.kind == capDrop {
 		for i := range ds {
 			ds[i].releaseRest(c.dctx)
@@ -297,6 +302,117 @@ func releaseByCap(c execCap, reg *Registry, pb poolBase, ds []droppedRefs, owned
 		return
 	}
 	queueRest(reg, pb, ds, owned)
+}
+
+// nsWitness names namespaces that a live owner pins with its own reference
+// while the caller drops references, so a request reference on one of them
+// is never the last. sqPollBatch.releaseAll passes the creator namespaces of
+// its sqPoll, which Ring.Release drops only after the batch drops its ring
+// reference.
+type nsWitness struct {
+	mnt *vfs.MountNamespace
+	uts *kernel.UTSNamespace
+	ipc *kernel.IPCNamespace
+	net *inet.Namespace
+}
+
+// dropNotLast drops inline each reference of d that cannot be the last, as
+// Linux fput from a kernel thread drops a reference that is not the last
+// and defers only the final one. A compare and swap that would take the
+// last reference fails and leaves it in d, so dropNotLast never runs a
+// Release or a teardown, and any goroutine may call it.
+//
+// It covers files, memory managers, and descriptor tables, and namespace
+// references that w or the kernel pins. The kernel holds its root
+// namespaces until Kernel.Destroy, which runs after Shutdown joins the
+// engine. Root and working directory references stay in d: a chroot or
+// chdir can make them the last. w may be nil.
+func (d *droppedRefs) dropNotLast(w *nsWitness) {
+	if d.file != nil && d.file.TryDecRefNotLast() {
+		d.file = nil
+	}
+	d.extraFiles = dropFilesNotLast(d.extraFiles)
+	if len(d.extraMMs) != 0 {
+		left := 0
+		for i, m := range d.extraMMs {
+			if m == nil || m.TryDecUsersNotLast() {
+				d.extraMMs[i] = nil
+				continue
+			}
+			left++
+		}
+		if left == 0 {
+			d.extraMMs = nil
+		}
+	}
+	if len(d.extraFDTables) != 0 {
+		left := 0
+		for i, fdt := range d.extraFDTables {
+			if fdt == nil || fdt.TryDecRefNotLast() {
+				d.extraFDTables[i] = nil
+				continue
+			}
+			left++
+		}
+		if left == 0 {
+			d.extraFDTables = nil
+		}
+	}
+	id := &d.id
+	if id.hasMM && id.mm != nil && id.mm.TryDecUsersNotLast() {
+		id.mm, id.hasMM = nil, false
+	}
+	if id.hasFD && id.fdTable != nil && id.fdTable.TryDecRefNotLast() {
+		id.fdTable, id.hasFD = nil, false
+	}
+	if !id.hasMntNS && !id.hasUTSNS && !id.hasIPCNS && !id.hasNetNS {
+		return
+	}
+	var root nsWitness
+	if id.k != nil {
+		root = nsWitness{uts: id.k.RootUTSNamespace(), ipc: id.k.RootIPCNamespace(), net: id.k.RootNetworkNamespace()}
+	}
+	if w == nil {
+		w = &nsWitness{}
+	}
+	// A namespace reference that is not the last never uses ctx.
+	ctx := context.Background()
+	if id.hasMntNS && id.mntns != nil && id.mntns == w.mnt {
+		id.mntns.DecRef(ctx)
+		id.mntns, id.hasMntNS = nil, false
+	}
+	if id.hasUTSNS && id.utsns != nil && (id.utsns == w.uts || id.utsns == root.uts) {
+		id.utsns.DecRef(ctx)
+		id.utsns, id.hasUTSNS = nil, false
+	}
+	if id.hasIPCNS && id.ipcns != nil && (id.ipcns == w.ipc || id.ipcns == root.ipc) {
+		id.ipcns.DecRef(ctx)
+		id.ipcns, id.hasIPCNS = nil, false
+	}
+	if id.hasNetNS && id.netns != nil && (id.netns == w.net || id.netns == root.net) {
+		id.netns.DecRef(ctx)
+		id.netns, id.hasNetNS = nil, false
+	}
+}
+
+// dropFilesNotLast drops each file of fs whose reference is not the last,
+// clears its slot, and returns nil once no file is left.
+func dropFilesNotLast(fs []*vfs.FileDescription) []*vfs.FileDescription {
+	if len(fs) == 0 {
+		return fs
+	}
+	left := 0
+	for i, f := range fs {
+		if f == nil || f.TryDecRefNotLast() {
+			fs[i] = nil
+			continue
+		}
+		left++
+	}
+	if left == 0 {
+		return nil
+	}
+	return fs
 }
 
 // queueRest sends the remaining Pass 3 references of ds to laneDrop, as one

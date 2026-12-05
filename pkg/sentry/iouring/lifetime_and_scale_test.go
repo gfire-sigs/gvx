@@ -34,6 +34,9 @@ type releaseRingOnDropArgs struct {
 	ringFD *vfs.FileDescription
 }
 
+// HoldsFile implements FileHoldingArgs.HoldsFile.
+func (a *releaseRingOnDropArgs) HoldsFile() bool { return a.ringFD != nil }
+
 func (a *releaseRingOnDropArgs) Release(ctx context.Context) {
 	if a.ringFD != nil {
 		f := a.ringFD
