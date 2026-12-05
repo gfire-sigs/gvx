@@ -432,6 +432,10 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 	totalCancelled := 0
 	singleReturnCount := false
 	var waitedTargets []*Request
+	// waitsRunning reports whether a waited target was already running.
+	// reg.Timeout limits only that wait, as in Linux io_sync_cancel. A won
+	// target waits only for its publication and always counts.
+	waitsRunning := false
 
 	for {
 		if tc != nil {
@@ -499,6 +503,7 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 				}
 				if cand.inRingList.Load() != 0 {
 					waitedTargets = append(waitedTargets, cand)
+					waitsRunning = true
 					totalCancelled++
 					if !cancelAll {
 						singleReturnCount = cancelReturnsCount(cand.SQE.Opcode)
@@ -535,7 +540,15 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 			return 0, nil
 		}
 
-		blockErr := t.BlockWithDeadline(ch, hasDeadline, deadline)
+		blockErr := t.BlockWithDeadline(ch, hasDeadline && waitsRunning, deadline)
+		if blockErr != nil && !waitsRunning {
+			// Only won targets remain. Linux has returned their count by
+			// now; their CQEs follow from the futex watchers.
+			if cancelAll || singleReturnCount {
+				return totalCancelled, nil
+			}
+			return 0, nil
+		}
 		if blockErr != nil {
 			if linuxerr.Equals(linuxerr.ETIMEDOUT, blockErr) {
 				return 0, linuxerr.ETIME

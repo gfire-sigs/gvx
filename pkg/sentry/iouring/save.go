@@ -103,8 +103,9 @@ func (reg *Registry) waitRingTeardownsUntil(ctx goctx.Context, deadline time.Tim
 // Non-deadlock invariant: Kernel.Pause already stopped every guest task and
 // interrupted tasks parked in io_uring_enter (Ring.Wait installs
 // waitRestartBlock and returns ERESTART_RESTARTBLOCK; waitSQSpace returns
-// to_submit; registerSyncCancel returns EINTR), so zero tasks hold engine
-// locks or block inside io_uring when QuiesceForSave runs.
+// to_submit; registerSyncCancel returns EINTR, or its count when only won
+// targets remain), so zero tasks hold engine locks or block inside io_uring
+// when QuiesceForSave runs.
 func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) error {
 	if k == nil {
 		return nil
