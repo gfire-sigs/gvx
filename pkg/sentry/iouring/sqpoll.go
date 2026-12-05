@@ -801,6 +801,26 @@ func (r *Ring) onSQPollTaskExit(ctx context.Context, t *kernel.Task) {
 	}
 }
 
+// closeSQPollAdmission closes SQPOLL admission when t belongs to the creator
+// thread group and that group execs or has no task left that is not exiting
+// (LC-6). onTaskExit and onTaskExec call it just before cancelTaskRequests,
+// so a batch request either joins r.inflight before admission closes and is
+// swept, or is refused by revokedLocked.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) closeSQPollAdmission(t *kernel.Task, exec bool) {
+	sp := r.sqPoll
+	if sp == nil || t == nil || sp.creatorTG == nil || t.ThreadGroup() != sp.creatorTG {
+		return
+	}
+	if !exec && sp.creatorTG.HasNonExitingTasks() {
+		return
+	}
+	r.mu.Lock()
+	r.sqPollAdmissionClosed = true
+	r.mu.Unlock()
+}
+
 // onSQPollTaskExec stops the SQPOLL poller immediately when the creator thread
 // group replaces its address space via execve.
 //
@@ -1060,20 +1080,25 @@ func (sp *sqPoll) enqueueTaskBound(req *Request) {
 	if req.ownerTask != owner || req.ownerTaskCtx == nil {
 		oldTC := req.ownerTaskCtx
 		newTC := r.registry.acquireTaskCtx(owner)
+		// req is on r.inflight, so cancelTaskRequests reads its owner
+		// under r.mu.
 		r.mu.Lock()
 		closed := r.closed
+		revoked := closed
 		if !closed {
 			req.ownerTask = owner
+			req.bindOwnerTaskCtx(newTC)
+			revoked = r.revokedLocked(req)
 		}
 		r.mu.Unlock()
 		if closed {
 			newTC.release(r.registry)
+		} else if oldTC != nil {
+			oldTC.release(r.registry)
+		}
+		if revoked {
 			req.finishFromIssuingTimer(sp.sctx, req.canceledResult(sp.sctx, true))
 			return
-		}
-		req.ownerTaskCtx = newTC
-		if oldTC != nil {
-			oldTC.release(r.registry)
 		}
 	}
 	if req.tryEnqueueFromIssuing() {
@@ -1294,7 +1319,7 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 	req.idCaptured = true
 	if owner := sp.resolveOwnerTask(); owner != nil {
 		req.ownerTask = owner
-		req.ownerTaskCtx = r.registry.acquireTaskCtx(owner)
+		req.bindOwnerTaskCtx(r.registry.acquireTaskCtx(owner))
 	}
 	return nil
 }

@@ -828,7 +828,7 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 	if needDrain {
 		head.drainTargetSeq = drainTarget
 		r.mu.Lock()
-		if r.closed {
+		if r.revokedLocked(head) {
 			r.mu.Unlock()
 			dropped, readyDrain, firedTimeouts, wrote := r.cancelDeferredChain(ctx, head, false)
 			var fq followUpQueue
@@ -847,7 +847,7 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 			return wrote, false
 		}
 		if r.seqLowWater < drainTarget {
-			r.registerInflightLocked(head)
+			r.insertInflightLocked(head)
 			r.insertDrainLocked(head)
 			r.mu.Unlock()
 			return false, false
@@ -1056,7 +1056,7 @@ func (r *Ring) captureDeferredIdentity(ctx context.Context, t *kernel.Task, sub 
 	req.idCaptured = true
 	if t != nil {
 		req.ownerTask = t
-		req.ownerTaskCtx = r.registry.acquireTaskCtx(t)
+		req.bindOwnerTaskCtx(r.registry.acquireTaskCtx(t))
 	}
 	return nil
 }
@@ -1349,7 +1349,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 					cur.idCaptured = true
 					if t != nil {
 						cur.ownerTask = t
-						cur.ownerTaskCtx = r.registry.acquireTaskCtx(t)
+						cur.bindOwnerTaskCtx(r.registry.acquireTaskCtx(t))
 					}
 				}
 			}

@@ -168,8 +168,8 @@ func (req *Request) releaseParked(t *kernel.Task, res Result) (Result, bool) {
 		req.state.CompareAndSwap(reqRunning, reqWaiting)
 	}
 	req.partnerParked = true
-	if req.inRingList.Load() == 0 {
-		r.registerInflightLocked(req)
+	if req.inRingList.Load() == 0 && !r.closed {
+		r.insertInflightLocked(req)
 	}
 	if t != nil && req.ownerTask == nil {
 		req.ownerTask = t

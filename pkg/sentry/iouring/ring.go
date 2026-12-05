@@ -140,6 +140,12 @@ type Ring struct {
 	inflight []*Request
 	// +checklocks:mu
 	closed bool
+	// sqPollAdmissionClosed is set once the SQPOLL creator thread group
+	// execs or loses its last task (LC-6). After that, revokedLocked
+	// refuses every request whose chain pins the creator thread group.
+	//
+	// +checklocks:mu
+	sqPollAdmissionClosed bool `state:"nosave"`
 	// +checklocks:mu
 	clockID uint32
 	// +checklocks:mu
@@ -764,9 +770,39 @@ func (r *Ring) survivesTaskExitLocked(req *Request, tgAlive bool) bool {
 	}
 }
 
+// revokedLocked reports whether req must not join r.inflight, or must be
+// cancelled if it already has (LC-6). Each fact it reads is monotonic and is
+// published before the sweep in cancelTaskRequests:
+//   - the ring is closed;
+//   - the owner called execve after req bound its owner task context;
+//   - the owner exited and req may not survive a thread exit;
+//   - SQPOLL admission is closed and req's chain pins the creator thread
+//     group.
+//
+// A dead thread group's process pins are not read here: the last task's
+// exit sweep cancels them, and later submissions come only from the SQPOLL
+// poller, which the last fact covers.
+//
+// +checklocks:r.mu
+func (r *Ring) revokedLocked(req *Request) bool {
+	if r.closed {
+		return true
+	}
+	if tc := req.ownerTaskCtx; tc != nil {
+		if tc.execGen.Load() != req.submitExecGen {
+			return true
+		}
+		if tc.isExited() && !r.survivesTaskExitLocked(req, true) {
+			return true
+		}
+	}
+	return r.sqPollAdmissionClosed && r.sqPoll != nil && r.chainPinsThreadGroupLocked(req, r.sqPoll.creatorTG)
+}
+
 // cancelTaskRequests cancels in-flight requests on r affected by t exiting or
-// execing. When cancelAll is true (execve), it cancels every request owned by
-// t. When cancelAll is false (thread exit), it preserves requests allowed by
+// execing. It cancels every request that revokedLocked refuses. When
+// cancelAll is true (execve), it also cancels every request owned by t. When
+// cancelAll is false (thread exit), it preserves t's requests allowed by
 // survivesTaskExitLocked, and when t is the last task of its thread group
 // (!tgAlive) it cancels every request on r whose chain pins that thread
 // group's address space or descriptor table regardless of ownerTask.
@@ -785,14 +821,11 @@ func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task, cancelA
 	}
 	var owned []*Request
 	for _, req := range r.inflight {
-		if !tgAlive && r.chainPinsThreadGroupLocked(req, exitingTG) {
-			owned = append(owned, req)
-			continue
-		}
-		if req.ownerTask != t {
-			continue
-		}
-		if !cancelAll && r.survivesTaskExitLocked(req, tgAlive) {
+		switch {
+		case !tgAlive && r.chainPinsThreadGroupLocked(req, exitingTG):
+		case r.revokedLocked(req):
+		case req.ownerTask == t && (cancelAll || !r.survivesTaskExitLocked(req, tgAlive)):
+		default:
 			continue
 		}
 		owned = append(owned, req)

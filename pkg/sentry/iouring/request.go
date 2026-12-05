@@ -81,10 +81,14 @@ type Request struct {
 	linkMaster     *Request
 	timeout        *timeoutState
 
-	desc             OpDesc `state:"nosave"`
-	issueErrno       uint32
-	ownerTask        *kernel.Task
-	ownerTaskCtx     *taskCtx
+	desc         OpDesc `state:"nosave"`
+	issueErrno   uint32
+	ownerTask    *kernel.Task
+	ownerTaskCtx *taskCtx
+	// submitExecGen is ownerTaskCtx.execGen when ownerTaskCtx was bound.
+	// A mismatch means the owner called execve since then (LC-6). It is
+	// zero after restore, as is taskCtx.execGen.
+	submitExecGen    uint64 `state:"nosave"`
 	trackInflight    bool
 	chainPinsProcess bool
 	dispatchedSite   execSite
@@ -540,20 +544,36 @@ func (req *Request) tryWinCancel() bool {
 	}
 }
 
-// registerInflightLocked appends req to r.inflight in O(1) under r.mu.
+// admitLocked appends req to r.inflight unless revokedLocked refuses it
+// (LC-6).
 //
 // +checklocks:r.mu
-func (r *Ring) registerInflightLocked(req *Request) bool {
-	if r.closed {
+func (r *Ring) admitLocked(req *Request) bool {
+	if r.revokedLocked(req) {
 		return false
 	}
+	r.insertInflightLocked(req)
+	return true
+}
+
+// insertInflightLocked appends req to r.inflight in O(1). The caller has
+// checked admission.
+//
+// +checklocks:r.mu
+func (r *Ring) insertInflightLocked(req *Request) {
 	req.chainPinsProcess = chainHasProcessPin(req)
 	r.inflight = append(r.inflight, req)
 	req.inflightSlot = len(r.inflight)
 	r.inflightWG.Add(1)
 	r.teardownRefs.Add(1)
 	req.inRingList.Store(1)
-	return true
+}
+
+// bindOwnerTaskCtx sets req's owner task context and records its exec
+// generation. Call it before req joins r.inflight, or under r.mu.
+func (req *Request) bindOwnerTaskCtx(tc *taskCtx) {
+	req.ownerTaskCtx = tc
+	req.submitExecGen = tc.execGen.Load()
 }
 
 // registerInflight tracks req on r.inflight so Ring.Release cancels and waits
@@ -562,7 +582,7 @@ func (r *Ring) registerInflightLocked(req *Request) bool {
 // +checklocksexclude:r.mu
 func (r *Ring) registerInflight(req *Request) bool {
 	r.mu.Lock()
-	ok := r.registerInflightLocked(req)
+	ok := r.admitLocked(req)
 	r.mu.Unlock()
 	return ok
 }
@@ -1086,7 +1106,9 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	if nextLink != nil {
 		cancelChain = r.closed || ownerExited || (linkBreak && !req.linkHard)
 		if !cancelChain {
-			if r.registerInflightLocked(nextLink) {
+			// admitLocked refuses a successor whose owner called
+			// execve, even behind a hard link (LC-6).
+			if r.admitLocked(nextLink) {
 				activeNext = nextLink
 			} else {
 				cancelChain = true

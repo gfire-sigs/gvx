@@ -574,7 +574,7 @@ func TestMaxInflightAndCountTimeoutsReleaseScale(t *testing.T) {
 			}
 			r.insertTimeoutLocked(req)
 		}
-		if !r.registerInflightLocked(req) {
+		if !r.admitLocked(req) {
 			r.mu.Unlock()
 			t.Fatalf("registerInflight %d failed", i)
 		}
