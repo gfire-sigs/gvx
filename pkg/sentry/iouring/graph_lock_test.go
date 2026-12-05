@@ -90,8 +90,13 @@ func TestIOUringCheckpointRollbackScanRacesFutexFinalize(t *testing.T) {
 	<-hookEntered
 
 	// Release the watcher from a goroutine that nothing orders after the
-	// rollback scan below.
+	// rollback scan below. It waits until the quiesce pauses the watcher
+	// (ws.stopCh), so a slow host cannot release it before the pause.
 	go func() {
+		select {
+		case <-ws.stopCh:
+		case <-time.After(5 * time.Second):
+		}
 		time.Sleep(100 * time.Millisecond)
 		close(releaseHook)
 	}()
