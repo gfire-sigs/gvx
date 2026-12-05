@@ -658,9 +658,9 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 					}
 					if fromTimer {
 						masterRef := r.vfsfd.TryIncRef()
-						r.registry.submitDrop(ctx, func(dctx context.Context) {
+						r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) {
 							if masterRef {
-								defer r.vfsfd.DecRef(ctx)
+								defer r.vfsfd.DecRef(dctx)
 							}
 							master.finalizeCollect(dctx, master.canceledResult(dctx, false), true, false, nil)
 						})
