@@ -792,6 +792,18 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 				req.drainSlot = i + 1
 			}
 		}
+		// sqPollAdmissionClosed is nosave. A poller that stopped or died
+		// before the save had its creator exec or exit, or its ring close,
+		// so admission stays closed after restore (LC-6). sqPoll.mu is a
+		// leaf lock.
+		if sp := r.sqPoll; sp != nil {
+			sp.mu.Lock()
+			live := sp.isLiveLocked()
+			sp.mu.Unlock()
+			if !live {
+				r.sqPollAdmissionClosed.Store(1)
+			}
+		}
 		deferredCount := len(r.deferredMsgs)
 		r.mu.Unlock()
 
