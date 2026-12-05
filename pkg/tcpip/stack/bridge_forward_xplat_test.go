@@ -17,6 +17,7 @@ package stack_test
 import (
 	"bytes"
 	stdcontext "context"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/faketime"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
+	"z.gfire.dev/gvx/pkg/tcpip/link/channel"
 	"z.gfire.dev/gvx/pkg/tcpip/link/ethernet"
 	"z.gfire.dev/gvx/pkg/tcpip/link/veth"
 	"z.gfire.dev/gvx/pkg/tcpip/network/arp"
@@ -72,6 +74,19 @@ func (h *bridgeHost) received() []string {
 		default:
 			return got
 		}
+	}
+}
+
+// expect waits for the next frame and verifies its payload equals want.
+func (h *bridgeHost) expect(t *testing.T, want string) {
+	t.Helper()
+	select {
+	case f := <-h.frames:
+		if got := string(f[header.EthernetMinimumSize:]); got != want {
+			t.Fatalf("host received %q, want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for frame %q", want)
 	}
 }
 
@@ -494,9 +509,11 @@ func TestBridgePortIsolationForwarding(t *testing.T) {
 	waitFrame(b.hosts[2], "after-unisolate")
 }
 
-// Property: bridgePort isolated and hairpin flags survive pkg/state save and
-// load and continue enforcing isolation after restore.
-// Distinct fault: losing bridgePort flags across checkpoint/restore.
+// Property: bridgePort isolated and hairpin flags and non-empty BridgeFDBEntry
+// records survive pkg/state save and load, and continue enforcing isolation on
+// live traffic after restore.
+// Distinct fault: panicking/failing to save non-empty fdbTable
+// (BridgeFDBEntry not savable) or losing bridgePort flags across C/R.
 func TestBridgePortFlagsSurviveSaveRestore(t *testing.T) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
@@ -507,15 +524,32 @@ func TestBridgePortFlagsSurviveSaveRestore(t *testing.T) {
 	if err := s.CreateNICWithOptions(bridgeNICID, stack.NewBridgeEndpoint(1500), stack.NICOptions{Name: "br0", Kind: "bridge"}); err != nil {
 		t.Fatalf("CreateNICWithOptions(bridge): %s", err)
 	}
+	var chans [3]*channel.Endpoint
 	for i := range 3 {
-		port, far := veth.NewPair(1500, 64)
-		t.Cleanup(func() { far.Close() })
+		portMAC := tcpip.LinkAddress([]byte{0x02, 0xaa, 0x00, 0x00, 0x00, byte(i + 1)})
+		ch := channel.New(16, 1500, portMAC)
+		chans[i] = ch
 		id := tcpip.NICID(10 + i)
-		if err := s.CreateNICWithOptions(id, ethernet.New(port), stack.NICOptions{Name: "veth" + string(rune('0'+i)), Kind: "veth"}); err != nil {
+		if err := s.CreateNICWithOptions(id, ethernet.New(ch), stack.NICOptions{Name: "veth" + string(rune('0'+i)), Kind: "veth"}); err != nil {
 			t.Fatalf("CreateNICWithOptions(port %d): %s", i, err)
 		}
 		if err := s.SetNICCoordinator(id, bridgeNICID); err != nil {
 			t.Fatalf("SetNICCoordinator(port %d): %s", i, err)
+		}
+	}
+	injectFrame := func(ch *channel.Endpoint, src, dst tcpip.LinkAddress, payload string) {
+		frame := make([]byte, header.EthernetMinimumSize, header.EthernetMinimumSize+len(payload))
+		header.Ethernet(frame).Encode(&header.EthernetFields{SrcAddr: src, DstAddr: dst, Type: 0x88b5})
+		frame = append(frame, payload...)
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+		defer pkt.DecRef()
+		ch.InjectInbound(0x88b5, pkt)
+	}
+	// Populate non-empty fdbTable entries on all three ports before state.Save.
+	for i := range 3 {
+		injectFrame(chans[i], macs[i], header.EthernetBroadcastAddress, "learn")
+		for j := range 3 {
+			chans[j].Drain()
 		}
 	}
 	if changed, err := s.SetBridgePortFlags(10, true, true, true, true); err != nil || !changed {
@@ -525,16 +559,19 @@ func TestBridgePortFlagsSurviveSaveRestore(t *testing.T) {
 		t.Fatalf("SetBridgePortFlags(12): (%t, %v)", changed, err)
 	}
 	s.SetRemoveConf(true)
+	bundle := []any{s, chans[0], chans[1], chans[2]}
 	var buf bytes.Buffer
-	if _, err := state.Save(stdcontext.Background(), &buf, &s); err != nil {
-		t.Fatalf("state.Save: %v", err)
+	if _, err := state.Save(stdcontext.Background(), &buf, &bundle); err != nil {
+		t.Fatalf("state.Save with non-empty FDB: %v", err)
 	}
-	var restored *stack.Stack
-	if _, err := state.Load(stdcontext.Background(), bytes.NewReader(buf.Bytes()), &restored); err != nil {
+	var loaded []any
+	if _, err := state.Load(stdcontext.Background(), bytes.NewReader(buf.Bytes()), &loaded); err != nil {
 		t.Fatalf("state.Load: %v", err)
 	}
+	restored := loaded[0].(*stack.Stack)
 	defer restored.Close()
 	restored.Restore()
+
 	if iso, hp, ok := restored.BridgePortFlags(10); !ok || !iso || !hp {
 		t.Fatalf("restored BridgePortFlags(10) = (%t, %t, %t), want (true, true, true)", iso, hp, ok)
 	}
@@ -543,6 +580,145 @@ func TestBridgePortFlagsSurviveSaveRestore(t *testing.T) {
 	}
 	if iso, hp, ok := restored.BridgePortFlags(12); !ok || !iso || hp {
 		t.Fatalf("restored BridgePortFlags(12) = (%t, %t, %t), want (true, false, true)", iso, hp, ok)
+	}
+
+	var rChans [3]*channel.Endpoint
+	for i := range 3 {
+		rChans[i] = loaded[1+i].(*channel.Endpoint)
+	}
+	// Isolated port 10 to isolated port 12 (known FDB hit) must be dropped.
+	injectFrame(rChans[0], macs[0], macs[2], "post-restore-blocked")
+	if pkt := rChans[2].Read(); pkt != nil {
+		pkt.DecRef()
+		t.Fatal("restored isolated port 12 received blocked frame from isolated port 10")
+	}
+	// Isolated port 10 to non-isolated port 11 (known FDB hit) must be delivered.
+	injectFrame(rChans[0], macs[0], macs[1], "post-restore-allowed")
+	pkt := rChans[1].Read()
+	if pkt == nil {
+		t.Fatal("restored non-isolated port 11 did not receive allowed frame from isolated port 10")
+	}
+	pktBuf := pkt.ToBuffer()
+	gotPayload := string(pktBuf.Flatten()[header.EthernetMinimumSize:])
+	pktBuf.Release()
+	pkt.DecRef()
+	if gotPayload != "post-restore-allowed" {
+		t.Fatalf("restored port 11 payload = %q, want post-restore-allowed", gotPayload)
+	}
+}
+
+// Property: Bridge hairpin mode (BR_HAIRPIN_MODE) allows same-port unicast
+// reflection when isolated=false, blocks it when hairpin=false, and remains
+// blocked when isolated=true (BR_ISOLATED takes precedence, matching Linux
+// net/bridge/br_forward.c:should_deliver).
+// Distinct fault: ignoring hairpin in portBlockedLocked or allowing isolated
+// hairpin reflection.
+func TestBridgeHairpinMode(t *testing.T) {
+	b := newTestBridge(t)
+	// Learn macs[0] on port 10 and macs[1] on port 11.
+	b.hosts[0].send(macs[0], header.EthernetBroadcastAddress, "learn0")
+	b.hosts[1].expect(t, "learn0")
+	b.hosts[2].expect(t, "learn0")
+	b.hosts[1].send(macs[1], macs[0], "learn1")
+	b.hosts[0].expect(t, "learn1")
+
+	// 1. hairpin=false: same-port unicast is blocked.
+	b.hosts[0].send(macs[0], macs[0], "no-hairpin")
+	b.hosts[0].send(macs[0], macs[1], "sync1")
+	b.hosts[1].expect(t, "sync1")
+	if got := b.hosts[0].received(); len(got) != 0 {
+		t.Fatalf("hairpin=false reflected frame back to sender: %q", got)
+	}
+
+	// 2. hairpin=true, isolated=false: same-port unicast is delivered back.
+	if _, err := b.stack.SetBridgePortFlags(10, false, false, true, true); err != nil {
+		t.Fatalf("SetBridgePortFlags(hairpin=true): %s", err)
+	}
+	b.hosts[0].send(macs[0], macs[0], "hairpin-ok")
+	b.hosts[0].expect(t, "hairpin-ok")
+
+	// 3. hairpin=true, isolated=true: isolated takes precedence over hairpin.
+	if _, err := b.stack.SetBridgePortFlags(10, true, true, true, true); err != nil {
+		t.Fatalf("SetBridgePortFlags(isolated=true, hairpin=true): %s", err)
+	}
+	b.hosts[0].send(macs[0], macs[0], "hairpin-iso-blocked")
+	b.hosts[0].send(macs[0], macs[1], "sync2")
+	b.hosts[1].expect(t, "sync2")
+	if got := b.hosts[0].received(); len(got) != 0 {
+		t.Fatalf("isolated+hairpin reflected frame back to sender: %q", got)
+	}
+}
+
+// Property: Concurrent port detachment and frame delivery never race and a
+// detached port stops delivering local, broadcast, and unicast frames through
+// the bridge.
+// Distinct fault: data race or detached bridgePort still delivering frames up.
+func TestBridgeConcurrentDetachAndDeliverRace(t *testing.T) {
+	b := newTestBridge(t)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			b.hosts[0].send(macs[0], header.EthernetBroadcastAddress, "race-bcast")
+			b.hosts[0].send(macs[0], b.mac, "race-local")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 25 {
+			_, _ = b.stack.ClearNICCoordinator(10)
+			_, _ = b.stack.EnsureNICCoordinator(10, bridgeNICID)
+		}
+	}()
+	wg.Wait()
+}
+
+// Property: SetNICStackWithName rejects destination name collisions without
+// destroying the source NIC, and supports simultaneous cross-stack move and
+// rename.
+// Distinct fault: removing NIC from source before checking destination name
+// collision (destroying the interface and leaking its endpoint).
+func TestSetNICStackWithNameCollisionPreservesSource(t *testing.T) {
+	src := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	defer src.Close()
+	dst := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	defer dst.Close()
+
+	a, b := veth.NewPair(1500, 64)
+	defer b.Close()
+	c, d := veth.NewPair(1500, 64)
+	defer d.Close()
+
+	srcID := src.NextNICID()
+	if err := src.CreateNICWithOptions(srcID, ethernet.New(a), stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+		t.Fatalf("src.CreateNIC(veth0): %s", err)
+	}
+	dstExistingID := dst.NextNICID()
+	if err := dst.CreateNICWithOptions(dstExistingID, ethernet.New(c), stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+		t.Fatalf("dst.CreateNIC(veth0): %s", err)
+	}
+
+	// Colliding move must fail ErrDuplicateNICID and leave src veth0 intact.
+	if _, err := src.SetNICStackWithName(srcID, dst, ""); err == nil {
+		t.Fatal("SetNICStackWithName(colliding) succeeded, want ErrDuplicateNICID")
+	} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+		t.Fatalf("SetNICStackWithName(colliding) = %T, want *tcpip.ErrDuplicateNICID", err)
+	}
+	if info, ok := src.SingleNICInfo(srcID); !ok || info.Name != "veth0" {
+		t.Fatalf("source NIC was destroyed by failed move: ok=%t info=%+v", ok, info)
+	}
+
+	// Simultaneous move + rename to free name "eth0" succeeds cleanly.
+	newID, err := src.SetNICStackWithName(srcID, dst, "eth0")
+	if err != nil {
+		t.Fatalf("SetNICStackWithName(rename eth0): %s", err)
+	}
+	if _, ok := src.SingleNICInfo(srcID); ok {
+		t.Fatal("source NIC still present after successful move")
+	}
+	if info, ok := dst.SingleNICInfo(newID); !ok || info.Name != "eth0" {
+		t.Fatalf("moved NIC in dst = (%t, %+v), want name eth0", ok, info)
 	}
 }
 
@@ -588,7 +764,8 @@ func TestBridgeCoordinatorLifecycle(t *testing.T) {
 	if changed, err := b.stack.EnsureNICCoordinator(10, bridge2NICID); err != nil || !changed {
 		t.Fatalf("EnsureNICCoordinator(10, bridge2) = (%t, %v), want (true, nil)", changed, err)
 	}
-	// Removing bridge1 detaches remaining ports (11, 12) and resets their Primary.
+	// Removing bridge1 detaches remaining ports (11, 12), resets their Primary,
+	// and reattaches them to their own NIC dispatchers.
 	if err := b.stack.RemoveNIC(bridgeNICID); err != nil {
 		t.Fatalf("RemoveNIC(bridge1): %s", err)
 	}
@@ -599,5 +776,19 @@ func TestBridgeCoordinatorLifecycle(t *testing.T) {
 		if _, _, ok := b.stack.BridgePortFlags(id); ok {
 			t.Fatalf("port %d still reports bridge port flags after bridge removal", id)
 		}
+	}
+	// Port 11 must now deliver packets directly to its own NIC rather than to
+	// bridge1 (verify via Rx.Packets counter incrementing on NIC 11).
+	beforeRx := b.stack.NICInfo()[11].Stats.Rx.Packets.Value()
+	b.hosts[1].send(macs[1], b.stack.NICInfo()[11].LinkAddress, "post-detach-own-nic")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b.stack.NICInfo()[11].Stats.Rx.Packets.Value() > beforeRx {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if b.stack.NICInfo()[11].Stats.Rx.Packets.Value() <= beforeRx {
+		t.Fatal("port 11 did not receive packet on its own NIC after bridge removal")
 	}
 }

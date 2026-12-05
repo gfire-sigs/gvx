@@ -152,6 +152,9 @@ func TestErrorReplyEchoesFullAlignedRequestByDefault(t *testing.T) {
 		if hdr.Seq != seq {
 			t.Fatalf("payloadLen=%d: reply seq = %d, want %d", payloadLen, hdr.Seq, seq)
 		}
+		if hdr.PortID != uint32(testPortID) {
+			t.Fatalf("payloadLen=%d: reply portID = %d, want %d", payloadLen, hdr.PortID, testPortID)
+		}
 		wantLen := uint32(linux.NetlinkMessageHeaderSize + 4 + nlAlign4(len(req)))
 		if hdr.Length != wantLen {
 			t.Fatalf("payloadLen=%d: reply length = %d, want %d", payloadLen, hdr.Length, wantLen)
@@ -162,6 +165,11 @@ func TestErrorReplyEchoesFullAlignedRequestByDefault(t *testing.T) {
 		echoed := msgs[0].Buffer()[20 : 20+len(req)]
 		if !bytes.Equal(echoed, req) {
 			t.Fatalf("payloadLen=%d: echoed request bytes differ from sent request", payloadLen)
+		}
+		for i, b := range msgs[0].Buffer()[20+len(req) : hdr.Length] {
+			if b != 0 {
+				t.Fatalf("payloadLen=%d: non-zero alignment pad byte at +%d: %#x", payloadLen, i, b)
+			}
 		}
 	}
 }

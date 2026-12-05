@@ -126,8 +126,12 @@ func (p *bridgePort) netfilterForward(protocol tcpip.NetworkProtocolNumber, pkt 
 	}
 	b := p.bridge
 	b.mu.RLock()
+	attached := b.ports[p.nic.id] == p
 	isLocal, dispatcher := b.isLocalAddressLocked(dstMAC), b.dispatcher
 	b.mu.RUnlock()
+	if !attached {
+		return true
+	}
 	if isLocal {
 		return false
 	}
@@ -289,27 +293,46 @@ func (p *bridgePort) netfilterResolved(bridgeNIC *nic, addressEP AddressableEndp
 	p.netfilterFinish(bridgeNIC, addressEP, work)
 }
 
-// netfilterFinish checks forwarding targets (learning the source MAC and
-// dropping blocked frames such as isolated-to-isolated before NF_BR_FORWARD,
-// matching Linux should_deliver), runs the FORWARD and POSTROUTING hooks, and
-// forwards the frame. It takes ownership of work.
+// learnSource records src on port from when needed.
+func (b *BridgeEndpoint) learnSource(src tcpip.LinkAddress, from *bridgePort) {
+	b.mu.RLock()
+	learn := b.needsLearningLocked(src, from)
+	b.mu.RUnlock()
+	if !learn {
+		return
+	}
+	b.mu.Lock()
+	if b.needsLearningLocked(src, from) {
+		b.addFDBEntryLocked(src, from, 0)
+	}
+	b.mu.Unlock()
+}
+
+func sendToBridgeTargets(targets []*bridgePort, frame *PacketBuffer) {
+	for _, port := range targets {
+		out := NewPacketBuffer(PacketBufferOptions{
+			ReserveHeaderBytes: int(port.nic.MaxHeaderLength()),
+			Payload:            frame.ToBuffer(),
+		})
+		port.nic.writeRawPacket(out)
+		out.DecRef()
+	}
+}
+
+// netfilterFinish learns the source MAC, checks forwarding targets (dropping
+// blocked frames such as isolated-to-isolated before NF_BR_FORWARD, matching
+// Linux should_deliver), runs the FORWARD and POSTROUTING hooks, and forwards
+// the frame to the selected targets. It takes ownership of work.
 func (p *bridgePort) netfilterFinish(bridgeNIC *nic, addressEP AddressableEndpoint, work *PacketBuffer) {
 	defer work.DecRef()
 	eth := header.Ethernet(work.LinkHeader().Slice())
 	src, dst := eth.SourceAddress(), eth.DestinationAddress()
 	b := p.bridge
+	b.learnSource(src, p)
 	b.mu.RLock()
-	learn := b.needsLearningLocked(src, p)
 	targets := b.forwardTargetsLocked(p, dst)
 	b.mu.RUnlock()
 	if len(targets) == 0 {
-		if learn {
-			b.mu.Lock()
-			if b.needsLearningLocked(src, p) {
-				b.addFDBEntryLocked(src, p, 0)
-			}
-			b.mu.Unlock()
-		}
 		return
 	}
 	it := p.nic.stack.IPTables()
@@ -325,7 +348,9 @@ func (p *bridgePort) netfilterFinish(bridgeNIC *nic, addressEP AddressableEndpoi
 	if !it.CheckPostrouting(work, &Route{outgoingNIC: bridgeNIC}, addressEP, name) {
 		return
 	}
-	b.forwardFrame(p, work)
+	// Re-check targets only if hooks rewrote destination MAC; otherwise forward
+	// directly to the validated targets to avoid TOCTOU mismatch with BridgedTo.
+	sendToBridgeTargets(targets, work)
 }
 
 // netfilterDeliverUp gives the original frame to the IP layer of the bridge. It
@@ -336,6 +361,9 @@ func (p *bridgePort) netfilterFinish(bridgeNIC *nic, addressEP AddressableEndpoi
 // applies the same DNAT. A frame with the rewritten destination would start a
 // second connection with the new tuple, and the replies would miss the NAT.
 func (p *bridgePort) netfilterDeliverUp(d NetworkDispatcher, protocol tcpip.NetworkProtocolNumber, orig, work *PacketBuffer) {
+	if eth := header.Ethernet(orig.LinkHeader().Slice()); len(eth) >= header.EthernetMinimumSize {
+		p.bridge.learnSource(eth.SourceAddress(), p)
+	}
 	work.DecRef()
 	up := NewPacketBuffer(PacketBufferOptions{Payload: orig.ToBuffer()})
 	defer up.DecRef()
@@ -346,15 +374,21 @@ func (p *bridgePort) netfilterDeliverUp(d NetworkDispatcher, protocol tcpip.Netw
 }
 
 // forwardFrame learns the source address of the frame and sends the frame to
-// the port of its destination address. An unknown destination goes to every port
-// except the port of arrival. The bridge keeps no lock while it writes. It
-// returns whether the frame is addressed to the bridge or one of its ports.
-func (b *BridgeEndpoint) forwardFrame(from *bridgePort, frame *PacketBuffer) bool {
+// the port of its destination address. An unknown destination goes to every
+// unblocked port. The bridge keeps no lock while it writes. It returns the
+// bridge dispatcher and whether the frame must be delivered up to the bridge
+// IP layer (false when the arrival port has already been detached).
+func (b *BridgeEndpoint) forwardFrame(from *bridgePort, frame *PacketBuffer) (NetworkDispatcher, bool) {
 	eth := header.Ethernet(frame.LinkHeader().Slice())
 	src, dst := eth.SourceAddress(), eth.DestinationAddress()
 	isMulticast := header.IsMulticastEthernetAddress(dst)
 
 	b.mu.RLock()
+	if b.ports[from.nic.id] != from {
+		b.mu.RUnlock()
+		return nil, false
+	}
+	dispatcher := b.dispatcher
 	isLocal := !isMulticast && b.isLocalAddressLocked(dst)
 	switch {
 	case dst == header.EthernetBroadcastAddress:
@@ -379,13 +413,6 @@ func (b *BridgeEndpoint) forwardFrame(from *bridgePort, frame *PacketBuffer) boo
 		}
 		b.mu.Unlock()
 	}
-	for _, port := range targets {
-		out := NewPacketBuffer(PacketBufferOptions{
-			ReserveHeaderBytes: int(port.nic.MaxHeaderLength()),
-			Payload:            frame.ToBuffer(),
-		})
-		port.nic.writeRawPacket(out)
-		out.DecRef()
-	}
-	return isLocal
+	sendToBridgeTargets(targets, frame)
+	return dispatcher, isMulticast || isLocal
 }

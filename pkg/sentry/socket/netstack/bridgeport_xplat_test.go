@@ -23,6 +23,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
 	"z.gfire.dev/gvx/pkg/syserr"
 	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/link/veth"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
@@ -337,4 +338,121 @@ func TestParseRouteMetricsWithNestedFlag(t *testing.T) {
 	if req.route.MTU != 1420 {
 		t.Fatalf("route MTU = %d, want 1420", req.route.MTU)
 	}
+
+	// RTA_ENCAP | NLA_F_NESTED and RTA_MULTIPATH | NLA_F_NESTED must both be
+	// rejected with EOPNOTSUPP rather than silently ignored.
+	for _, attrType := range []uint16{linux.RTA_ENCAP | linux.NLA_F_NESTED, linux.RTA_MULTIPATH | linux.NLA_F_NESTED} {
+		bad := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.RTM_NEWROUTE, Flags: linux.NLM_F_REQUEST})
+		bad.Put(&linux.RouteMessage{
+			Family: linux.AF_INET,
+			DstLen: 24,
+			Table:  linux.RT_TABLE_MAIN,
+			Type:   linux.RTN_UNICAST,
+		})
+		bad.PutAttr(linux.RTA_DST, primitive.AsByteSlice([]byte{10, 43, 0, 0}))
+		var nested nlmsg.NestedAttr
+		nested.PutAttr(1, primitive.AllocateUint32(1))
+		bad.PutNestedAttr(attrType, nested)
+		parsedBad, _, ok := nlmsg.ParseMessage(bad.Finalize())
+		if !ok {
+			t.Fatal("ParseMessage(bad route) failed")
+		}
+		if _, err := s.parseRouteRequest(parsedBad); err != syserr.ErrNotSupported {
+			t.Errorf("parseRouteRequest(attr=%#x) = %v, want EOPNOTSUPP", attrType, err)
+		}
+	}
 }
+
+// Property: SetInterface validates all attributes before invoking a registered
+// link kind's Change callback, and newRegisteredLink with up=true validates
+// attributes before calling SetUp.
+// Distinct fault: mutating registered link via Change or calling SetUp before
+// rejecting invalid MTU/PROTINFO attributes.
+func TestRegisteredLinkChangeAndCreateAtomicity(t *testing.T) {
+	ctx := context.Background()
+	var changeCalls int
+	var upCalls int
+	const kind = "test-atomic-kind"
+	RegisterLinkKind(kind, LinkKind{
+		NamePrefix: "ta",
+		AdminState: true,
+		MTURange:   func(stack.LinkEndpoint) (uint32, uint32) { return 68, 1500 },
+		New: func(context.Context, *NewLinkRequest) (stack.LinkEndpoint, *syserr.Error) {
+			return &countingAdminEP{onUp: func() { upCalls++ }}, nil
+		},
+		Change: func(context.Context, stack.LinkEndpoint, map[uint16]nlmsg.BytesView) *syserr.Error {
+			changeCalls++
+			return nil
+		},
+	})
+	t.Cleanup(func() { delete(linkKinds, kind) })
+
+	inner := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	t.Cleanup(inner.Close)
+	s := NewStack(inner, 1)
+
+	// 1. newRegisteredLink with up=true and out-of-range MTU=10 must fail without
+	// calling SetUp or leaking a NIC.
+	badAttrs := map[uint16]nlmsg.BytesView{
+		linux.IFLA_IFNAME: nlmsg.BytesView("ta0\x00"),
+		linux.IFLA_MTU:    nlmsg.BytesView{10, 0, 0, 0},
+	}
+	if err := s.newRegisteredLink(ctx, kind, true, badAttrs, map[uint16]nlmsg.BytesView{}); err != syserr.ErrInvalidOptionValue {
+		t.Fatalf("newRegisteredLink(MTU=10, up=true) = %v, want ErrInvalidOptionValue", err)
+	}
+	if upCalls != 0 {
+		t.Fatalf("failed newRegisteredLink called SetUp %d times, want 0", upCalls)
+	}
+	if len(inner.NICInfo()) != 0 {
+		t.Fatalf("failed newRegisteredLink leaked %d NICs", len(inner.NICInfo()))
+	}
+
+	// 2. Create a valid link, then send SetInterface with IFLA_INFO_DATA AND an
+	// invalid MTU=10: Change must NOT run.
+	goodAttrs := map[uint16]nlmsg.BytesView{linux.IFLA_IFNAME: nlmsg.BytesView("ta0\x00")}
+	if err := s.newRegisteredLink(ctx, kind, false, goodAttrs, map[uint16]nlmsg.BytesView{}); err != nil {
+		t.Fatalf("newRegisteredLink(valid): %v", err)
+	}
+	var id int32
+	for nicID := range s.Interfaces() {
+		id = nicID
+	}
+	badSet := buildSetLinkMsg(linux.RTM_SETLINK, linux.NLM_F_REQUEST, linux.AF_UNSPEC, id, func(m *nlmsg.Message) {
+		m.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(10))
+		var infoData nlmsg.NestedAttr
+		infoData.PutAttr(1, primitive.AllocateUint32(42))
+		var li nlmsg.NestedAttr
+		li.PutAttrString(linux.IFLA_INFO_KIND, kind)
+		li.PutAttr(linux.IFLA_INFO_DATA|linux.NLA_F_NESTED, primitive.AsByteSlice(infoData))
+		m.PutNestedAttr(linux.IFLA_LINKINFO|linux.NLA_F_NESTED, li)
+	})
+	if err := s.SetInterface(ctx, badSet); err != syserr.ErrInvalidOptionValue {
+		t.Fatalf("SetInterface(IFLA_INFO_DATA + bad MTU) = %v, want ErrInvalidOptionValue", err)
+	}
+	if changeCalls != 0 {
+		t.Fatalf("failed SetInterface invoked Change %d times, want 0", changeCalls)
+	}
+}
+
+type countingAdminEP struct {
+	stack.LinkEndpoint
+	onUp func()
+}
+
+func (e *countingAdminEP) SetUp() *syserr.Error                                 { e.onUp(); return nil }
+func (*countingAdminEP) SetDown()                                               {}
+func (*countingAdminEP) MTU() uint32                                            { return 1500 }
+func (*countingAdminEP) SetMTU(uint32)                                          {}
+func (*countingAdminEP) MaxHeaderLength() uint16                                { return 0 }
+func (*countingAdminEP) LinkAddress() tcpip.LinkAddress                         { return "" }
+func (*countingAdminEP) SetLinkAddress(tcpip.LinkAddress)                       {}
+func (*countingAdminEP) Capabilities() stack.LinkEndpointCapabilities           { return 0 }
+func (*countingAdminEP) Attach(stack.NetworkDispatcher)                         {}
+func (*countingAdminEP) IsAttached() bool                                       { return false }
+func (*countingAdminEP) Wait()                                                  {}
+func (*countingAdminEP) ARPHardwareType() header.ARPHardwareType                { return header.ARPHardwareNone }
+func (*countingAdminEP) AddHeader(*stack.PacketBuffer)                          {}
+func (*countingAdminEP) ParseHeader(*stack.PacketBuffer) bool                   { return true }
+func (*countingAdminEP) Close()                                                 {}
+func (*countingAdminEP) SetOnCloseAction(func())                                {}
+func (*countingAdminEP) WritePackets(stack.PacketBufferList) (int, tcpip.Error) { return 0, nil }

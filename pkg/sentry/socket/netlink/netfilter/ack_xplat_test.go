@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/ipset"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
+	"z.gfire.dev/gvx/pkg/syserr"
 )
 
 func setCapAck(t *testing.T, s *netlink.Socket, on bool) {
@@ -74,6 +75,15 @@ func TestIPSetErrorHonorsCapAckExceptLinenoBatchErrors(t *testing.T) {
 	repHdr.UnmarshalUnsafe(raw[:linux.NetlinkMessageHeaderSize])
 	if repHdr.Type != linux.NLMSG_ERROR || repHdr.Flags&linux.NLM_F_CAPPED == 0 || repHdr.Length != 36 {
 		t.Fatalf("capped ipset error: type=%d flags=%#x len=%d, want NLMSG_ERROR, NLM_F_CAPPED, 36", repHdr.Type, repHdr.Flags, repHdr.Length)
+	}
+	if repHdr.Seq != msg.Header().Seq || repHdr.PortID != 1 {
+		t.Fatalf("capped ipset error: seq=%d portID=%d, want (%d, 1)", repHdr.Seq, repHdr.PortID, msg.Header().Seq)
+	}
+	if gotErrno := int32(binary.NativeEndian.Uint32(raw[16:20])); gotErrno != -int32(syserr.ErrNoFileOrDir.ToLinux()) {
+		t.Fatalf("capped ipset error errno = %d, want %d", gotErrno, -int32(syserr.ErrNoFileOrDir.ToLinux()))
+	}
+	if !bytes.Equal(raw[20:36], missing[:linux.NetlinkMessageHeaderSize]) {
+		t.Fatalf("capped ipset error echoed header does not match request header")
 	}
 
 	// 2. Batch ADD error with IPSET_ATTR_LINENO MUST remain uncapped and carry
@@ -174,12 +184,18 @@ func TestNetfilterBatchErrorEchoesBeginMessageAndHonorsCapAck(t *testing.T) {
 		raw := ms.Messages[0].Finalize()
 		var hdr linux.NetlinkMessageHeader
 		hdr.UnmarshalUnsafe(raw[:linux.NetlinkMessageHeaderSize])
-		if hdr.Type != linux.NLMSG_ERROR || hdr.Seq != 777 {
-			t.Fatalf("capAck=%t: hdr type=%d seq=%d, want NLMSG_ERROR seq 777", capAck, hdr.Type, hdr.Seq)
+		if hdr.Type != linux.NLMSG_ERROR || hdr.Seq != 777 || hdr.PortID != 42 {
+			t.Fatalf("capAck=%t: hdr type=%d seq=%d portID=%d, want NLMSG_ERROR seq 777 portID 42", capAck, hdr.Type, hdr.Seq, hdr.PortID)
+		}
+		if gotErrno := int32(binary.NativeEndian.Uint32(raw[16:20])); gotErrno != -int32(syserr.ErrNotSupported.ToLinux()) {
+			t.Fatalf("capAck=%t: errno = %d, want %d", capAck, gotErrno, -int32(syserr.ErrNotSupported.ToLinux()))
 		}
 		if capAck {
 			if hdr.Flags&linux.NLM_F_CAPPED == 0 || hdr.Length != 36 {
 				t.Fatalf("capAck=true: flags=%#x len=%d, want NLM_F_CAPPED and 36", hdr.Flags, hdr.Length)
+			}
+			if !bytes.Equal(raw[20:36], beginBytes[:linux.NetlinkMessageHeaderSize]) {
+				t.Fatalf("capAck=true: echoed header does not match BATCH_BEGIN header")
 			}
 		} else {
 			if hdr.Flags&linux.NLM_F_CAPPED != 0 || int(hdr.Length) != 20+len(beginBytes) {

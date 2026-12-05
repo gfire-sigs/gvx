@@ -38,7 +38,7 @@ const (
 	netlinkExtAck        = 11
 	netlinkDumpStrictChk = 12
 	nlmFCapped           = 0x100
-	nfnlSubsysAcct       = 4
+	nfnlSubsysAcct       = 7
 )
 
 // checkNetlinkCapAckAndEcho verifies Linux netlink_ack semantics from guest
@@ -140,8 +140,17 @@ func checkNetlinkCapAckAndEcho() error {
 	if len(reply2) != 36 {
 		return fmt.Errorf("capped reply len = %d, want 36", len(reply2))
 	}
+	if gotLen := binary.NativeEndian.Uint32(reply2[0:4]); gotLen != 36 {
+		return fmt.Errorf("capped nlmsg_len = %d, want 36", gotLen)
+	}
+	if gotType := binary.NativeEndian.Uint16(reply2[4:6]); gotType != nlmsgError {
+		return fmt.Errorf("capped nlmsg_type = %d, want NLMSG_ERROR", gotType)
+	}
 	if gotFlags := binary.NativeEndian.Uint16(reply2[6:8]); gotFlags&nlmFCapped == 0 {
 		return fmt.Errorf("capped nlmsg_flags = %#x missing NLM_F_CAPPED", gotFlags)
+	}
+	if gotSeq := binary.NativeEndian.Uint32(reply2[8:12]); gotSeq != 78 {
+		return fmt.Errorf("capped nlmsg_seq = %d, want 78", gotSeq)
 	}
 	if code := int32(binary.NativeEndian.Uint32(reply2[16:20])); code != -int32(syscall.EINVAL) {
 		return fmt.Errorf("capped nlmsgerr.error = %d, want -EINVAL", code)
@@ -151,7 +160,9 @@ func checkNetlinkCapAckAndEcho() error {
 	}
 
 	// 3. Unaligned 17-byte request on NETLINK_ROUTE with NETLINK_CAP_ACK=0:
-	// reply echoes 17 bytes + 3 zero padding bytes (total 40 bytes).
+	// reply echoes 17 bytes + 3 zero padding bytes (total 40 bytes), and
+	// nlmsg_len itself must be 40 (not 37) so syscall.ParseNetlinkMessage and
+	// vishvananda/netlink v1.3.2+ read the full aligned echo.
 	rfd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, syscall.NETLINK_ROUTE)
 	if err != nil {
 		return fmt.Errorf("socket(NETLINK_ROUTE): %w", err)
@@ -170,8 +181,17 @@ func checkNetlinkCapAckAndEcho() error {
 	if len(reply3) != 40 {
 		return fmt.Errorf("unaligned reply len = %d, want 40", len(reply3))
 	}
+	if gotLen := binary.NativeEndian.Uint32(reply3[0:4]); gotLen != 40 {
+		return fmt.Errorf("unaligned nlmsg_len = %d, want 40", gotLen)
+	}
+	if gotType := binary.NativeEndian.Uint16(reply3[4:6]); gotType != nlmsgError {
+		return fmt.Errorf("unaligned nlmsg_type = %d, want NLMSG_ERROR", gotType)
+	}
 	if gotFlags := binary.NativeEndian.Uint16(reply3[6:8]); gotFlags&nlmFCapped != 0 {
 		return fmt.Errorf("unaligned reply unexpectedly set NLM_F_CAPPED")
+	}
+	if gotSeq := binary.NativeEndian.Uint32(reply3[8:12]); gotSeq != 79 {
+		return fmt.Errorf("unaligned nlmsg_seq = %d, want 79", gotSeq)
 	}
 	if code := int32(binary.NativeEndian.Uint32(reply3[16:20])); code != -int32(syscall.EINVAL) {
 		return fmt.Errorf("unaligned error = %d, want -EINVAL", code)
@@ -346,6 +366,17 @@ func checkBridgePortIsolated() error {
 	if !p0.Isolated {
 		return fmt.Errorf("k3sv0 Protinfo.Isolated = false, want true")
 	}
+	v1, err := netlink.LinkByName("k3sv1")
+	if err != nil {
+		return fmt.Errorf("LinkByName(k3sv1): %w", err)
+	}
+	p1, err := netlink.LinkGetProtinfo(v1)
+	if err != nil {
+		return fmt.Errorf("LinkGetProtinfo(k3sv1): %w", err)
+	}
+	if !p1.Isolated {
+		return fmt.Errorf("k3sv1 Protinfo.Isolated = false, want true")
+	}
 	v2, err := netlink.LinkByName("k3sv2")
 	if err != nil {
 		return fmt.Errorf("LinkByName(k3sv2): %w", err)
@@ -420,21 +451,25 @@ func checkBridgePortIsolated() error {
 		return nil
 	}
 
-	// Isolated port 0 -> bridge IP (10.200.0.1): allowed.
+	// Isolated port 0 to bridge IP (10.200.0.1): allowed.
 	if err := udpCheck(nsFDs[0], -1, "10.200.0.1", true); err != nil {
-		return fmt.Errorf("isolated->bridge: %w", err)
+		return fmt.Errorf("isolated to bridge (port 0): %w", err)
 	}
-	// Isolated port 0 -> non-isolated port 2 (10.200.0.4): allowed.
+	// Isolated port 1 to bridge IP (10.200.0.1): allowed (positively verifies port 1 before negative isolation check).
+	if err := udpCheck(nsFDs[1], -1, "10.200.0.1", true); err != nil {
+		return fmt.Errorf("isolated to bridge (port 1): %w", err)
+	}
+	// Isolated port 0 to non-isolated port 2 (10.200.0.4): allowed.
 	if err := udpCheck(nsFDs[0], nsFDs[2], "10.200.0.4", true); err != nil {
-		return fmt.Errorf("isolated->non-isolated: %w", err)
+		return fmt.Errorf("isolated to non-isolated: %w", err)
 	}
-	// Non-isolated port 2 -> isolated port 0 (10.200.0.2): allowed.
+	// Non-isolated port 2 to isolated port 0 (10.200.0.2): allowed.
 	if err := udpCheck(nsFDs[2], nsFDs[0], "10.200.0.2", true); err != nil {
-		return fmt.Errorf("non-isolated->isolated: %w", err)
+		return fmt.Errorf("non-isolated to isolated: %w", err)
 	}
-	// Isolated port 0 -> isolated port 1 (10.200.0.3): MUST be blocked.
+	// Isolated port 0 to isolated port 1 (10.200.0.3): must be blocked.
 	if err := udpCheck(nsFDs[0], nsFDs[1], "10.200.0.3", false); err != nil {
-		return fmt.Errorf("isolated->isolated: %w", err)
+		return fmt.Errorf("isolated to isolated: %w", err)
 	}
 
 	// LinkSetNoMaster detaches k3sv0 cleanly.

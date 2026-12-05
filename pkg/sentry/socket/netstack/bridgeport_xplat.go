@@ -41,29 +41,31 @@ func lookupNestedAttr(attrs map[uint16]nlmsg.BytesView, typ uint16) (nlmsg.Bytes
 }
 
 // parseBridgePortInfo validates the nested attributes of IFLA_PROTINFO or
-// IFLA_INFO_SLAVE_DATA for a bridge port without mutating stack state. As in
-// Linux net/bridge/br_netlink.c:br_set_port_flag, any non-zero byte turns the
-// boolean flag on.
+// IFLA_INFO_SLAVE_DATA sequentially in wire order (last attribute wins,
+// matching Linux nla_parse) without mutating stack state. As in Linux
+// net/bridge/br_netlink.c:br_set_port_flag, any non-zero byte enables the flag.
 func parseBridgePortInfo(protinfo nlmsg.BytesView) (bridgePortUpdate, *syserr.Error) {
-	attrs, ok := nlmsg.AttrsView(protinfo).Parse()
-	if !ok {
-		return bridgePortUpdate{}, syserr.ErrInvalidArgument
-	}
+	view := nlmsg.AttrsView(protinfo)
 	u := bridgePortUpdate{present: true}
-	for t, v := range attrs {
-		switch t & linux.NLA_TYPE_MASK {
+	for !view.Empty() {
+		ahdr, val, rest, ok := view.ParseFirst()
+		if !ok {
+			return bridgePortUpdate{}, syserr.ErrInvalidArgument
+		}
+		view = rest
+		switch ahdr.Type & linux.NLA_TYPE_MASK {
 		case linux.IFLA_BRPORT_MODE:
-			if len(v) != 1 {
+			if len(val) != 1 {
 				return bridgePortUpdate{}, syserr.ErrInvalidArgument
 			}
 			u.setHairpin = true
-			u.hairpin = v[0] != 0
+			u.hairpin = val[0] != 0
 		case linux.IFLA_BRPORT_ISOLATED:
-			if len(v) != 1 {
+			if len(val) != 1 {
 				return bridgePortUpdate{}, syserr.ErrInvalidArgument
 			}
 			u.setIsolated = true
-			u.isolated = v[0] != 0
+			u.isolated = val[0] != 0
 		default:
 			return bridgePortUpdate{}, syserr.ErrNotSupported
 		}
@@ -71,45 +73,65 @@ func parseBridgePortInfo(protinfo nlmsg.BytesView) (bridgePortUpdate, *syserr.Er
 	return u, nil
 }
 
-// parseBridgeSlaveInfo validates IFLA_LINKINFO for bridge slave attributes
-// (IFLA_INFO_SLAVE_KIND and IFLA_INFO_SLAVE_DATA). It ignores IFLA_INFO_KIND
-// and IFLA_INFO_DATA so RTM_NEWLINK link creation paths that pass linkAttrs
-// through setLinkLocked succeed unchanged, and rejects unknown IFLA_INFO_*
-// attributes with EOPNOTSUPP.
-func parseBridgeSlaveInfo(linkInfo nlmsg.BytesView) (bridgePortUpdate, *syserr.Error) {
-	infoAttrs, ok := nlmsg.AttrsView(linkInfo).Parse()
-	if !ok {
-		return bridgePortUpdate{}, syserr.ErrInvalidArgument
-	}
+// parsedLinkInfo holds bridge slave updates and optional raw IFLA_INFO_DATA
+// extracted sequentially from IFLA_LINKINFO.
+type parsedLinkInfo struct {
+	portUpdate  bridgePortUpdate
+	hasInfoData bool
+	infoData    nlmsg.BytesView
+}
+
+// parseLinkInfo validates IFLA_LINKINFO sequentially in wire order. It extracts
+// bridge slave attributes (IFLA_INFO_SLAVE_KIND and IFLA_INFO_SLAVE_DATA) and
+// optional IFLA_INFO_DATA while rejecting unknown IFLA_INFO_* attributes with
+// EOPNOTSUPP.
+func parseLinkInfo(linkInfo nlmsg.BytesView) (parsedLinkInfo, *syserr.Error) {
+	view := nlmsg.AttrsView(linkInfo)
 	var (
 		hasSlaveKind bool
 		slaveKind    string
 		hasSlaveData bool
 		slaveData    nlmsg.BytesView
+		res          parsedLinkInfo
 	)
-	for attr, val := range infoAttrs {
-		switch attr {
-		case linux.IFLA_INFO_KIND, linux.IFLA_INFO_DATA, linux.IFLA_INFO_DATA | linux.NLA_F_NESTED:
+	for !view.Empty() {
+		ahdr, val, rest, ok := view.ParseFirst()
+		if !ok {
+			return parsedLinkInfo{}, syserr.ErrInvalidArgument
+		}
+		view = rest
+		switch ahdr.Type {
+		case linux.IFLA_INFO_KIND:
+		case linux.IFLA_INFO_DATA, linux.IFLA_INFO_DATA | linux.NLA_F_NESTED:
+			res.hasInfoData = true
+			res.infoData = nlmsg.BytesView(val)
 		case linux.IFLA_INFO_SLAVE_KIND:
 			hasSlaveKind = true
-			slaveKind = val.String()
+			bv := nlmsg.BytesView(val)
+			slaveKind = bv.String()
 		case linux.IFLA_INFO_SLAVE_DATA, linux.IFLA_INFO_SLAVE_DATA | linux.NLA_F_NESTED:
 			hasSlaveData = true
-			slaveData = val
+			slaveData = nlmsg.BytesView(val)
 		default:
-			return bridgePortUpdate{}, syserr.ErrNotSupported
+			return parsedLinkInfo{}, syserr.ErrNotSupported
 		}
 	}
 	if !hasSlaveKind && !hasSlaveData {
-		return bridgePortUpdate{}, nil
+		return res, nil
 	}
 	if hasSlaveKind && slaveKind != "bridge" {
-		return bridgePortUpdate{}, syserr.ErrNotSupported
+		return parsedLinkInfo{}, syserr.ErrNotSupported
 	}
 	if hasSlaveData {
-		return parseBridgePortInfo(slaveData)
+		u, err := parseBridgePortInfo(slaveData)
+		if err != nil {
+			return parsedLinkInfo{}, err
+		}
+		res.portUpdate = u
+	} else {
+		res.portUpdate = bridgePortUpdate{present: true}
 	}
-	return bridgePortUpdate{present: true}, nil
+	return res, nil
 }
 
 // mergeBridgePortUpdate combines updates from IFLA_PROTINFO and
@@ -144,4 +166,66 @@ func (s *Stack) applyBridgePortUpdate(id tcpip.NICID, u bridgePortUpdate) (bool,
 // ok is false when id is not enslaved to a bridge.
 func (s *Stack) BridgePortFlags(id int32) (isolated, hairpin, ok bool) {
 	return s.Stack.BridgePortFlags(tcpip.NICID(id))
+}
+
+// preValidateVethPeerAttrs checks peer attributes for a new veth before the
+// first veth end is created or announced so malformed peer specs fail cleanly.
+func (s *Stack) preValidateVethPeerAttrs(peerName string, peerAttrs map[uint16]nlmsg.BytesView) *syserr.Error {
+	if peerAttrs == nil {
+		return nil
+	}
+	if v, ok := peerAttrs[linux.IFLA_IFNAME]; ok && v.String() == "" {
+		return syserr.ErrInvalidArgument
+	}
+	if v, ok := peerAttrs[linux.IFLA_ADDRESS]; ok && len(v) != tcpip.LinkAddressSize {
+		return syserr.ErrInvalidArgument
+	}
+	if v, ok := peerAttrs[linux.IFLA_MTU]; ok {
+		mtu, ok := v.Uint32()
+		if !ok {
+			return syserr.ErrInvalidArgument
+		}
+		if mtu < ethernetMinMTU || mtu > ethernetMaxMTU {
+			return syserr.ErrInvalidOptionValue
+		}
+	}
+	var protUpdate, slaveUpdate bridgePortUpdate
+	if v, ok := lookupNestedAttr(peerAttrs, linux.IFLA_PROTINFO); ok {
+		var err *syserr.Error
+		if protUpdate, err = parseBridgePortInfo(v); err != nil {
+			return err
+		}
+	}
+	if v, ok := lookupNestedAttr(peerAttrs, linux.IFLA_LINKINFO); ok {
+		parsed, err := parseLinkInfo(v)
+		if err != nil {
+			return err
+		}
+		slaveUpdate = parsed.portUpdate
+	}
+	portUpdate := mergeBridgePortUpdate(protUpdate, slaveUpdate)
+
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
+	if peerName != "" && s.Stack.HasNICName(peerName) {
+		return syserr.ErrDuplicateNICID
+	}
+	willBeBridgePort := false
+	if v, ok := peerAttrs[linux.IFLA_MASTER]; ok {
+		master, ok := v.Uint32()
+		if !ok {
+			return syserr.ErrInvalidArgument
+		}
+		if master != 0 {
+			var err tcpip.Error
+			willBeBridgePort, err = s.Stack.ValidateCoordinatorTarget(tcpip.NICID(master))
+			if err != nil {
+				return syserr.TranslateNetstackError(err)
+			}
+		}
+	}
+	if portUpdate.present && !willBeBridgePort {
+		return syserr.ErrNotSupported
+	}
+	return nil
 }

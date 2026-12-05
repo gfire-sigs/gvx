@@ -174,15 +174,26 @@ func (s *Stack) newRegisteredLink(ctx context.Context, kind string, up bool, lin
 		ep.Close()
 		return syserr.TranslateNetstackError(err)
 	}
+	var flags, change uint32
 	if up && k.AdminState {
-		if err := s.setLinkAdminState(ctx, id, true); err != nil {
-			s.Stack.RemoveNIC(id)
-			return err
-		}
+		flags, change = linux.IFF_UP, linux.IFF_UP
 	}
-	if err := s.setLinkLocked(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs); err != nil {
-		s.Stack.RemoveNIC(id)
+	if curStack, curID, err := s.setLinkLockedEx(ctx, id, linkAttrs, flags, change, dstNs, true /* creating */, false /* applyInfoData */); err != nil {
+		_ = curStack.Stack.RemoveNIC(curID)
 		return err
+	}
+	return nil
+}
+
+// ValidateRegisteredLinkChange reports whether kind supports modifying link
+// parameters via IFLA_INFO_DATA.
+func (s *Stack) ValidateRegisteredLinkChange(kind string) *syserr.Error {
+	k, ok := linkKinds[kind]
+	if !ok {
+		return nil
+	}
+	if k.Change == nil {
+		return syserr.ErrNotSupported
 	}
 	return nil
 }

@@ -234,6 +234,21 @@ func TestBridgePortNetlinkWireSerialization(t *testing.T) {
 	checkU8(protAttrs, linux.IFLA_BRPORT_MODE, 1)
 	checkU8(protAttrs, linux.IFLA_BRPORT_ISOLATED, 1)
 
+	// Administratively down bridge port reports BR_STATE_DISABLED (0).
+	downIface := iface
+	downIface.Flags &^= linux.IFF_UP
+	downMS := nlmsg.NewMessageSet(1, 1)
+	addBridgePortLinkMessage(downMS, int32(portID), downIface, iso, hp)
+	parsedDown, _, ok := nlmsg.ParseMessage(downMS.Messages[0].Finalize())
+	if !ok {
+		t.Fatal("ParseMessage(down AF_BRIDGE) failed")
+	}
+	var downIFI linux.InterfaceInfoMessage
+	downView, _ := parsedDown.GetData(&downIFI)
+	downAttrs, _ := downView.Parse()
+	downProt, _ := nlmsg.AttrsView(downAttrs[linux.IFLA_PROTINFO|linux.NLA_F_NESTED]).Parse()
+	checkU8(downProt, linux.IFLA_BRPORT_STATE, 0)
+
 	// 2. AF_UNSPEC message wire layout: IFLA_INFO_SLAVE_DATA MUST omit NLA_F_NESTED.
 	unspec := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.RTM_NEWLINK})
 	writeLinkInfoWithStack(unspec, int32(portID), iface, ns)

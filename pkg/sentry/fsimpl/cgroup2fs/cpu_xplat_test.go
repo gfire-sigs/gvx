@@ -426,7 +426,7 @@ func TestCPUSetEffectiveFiles(t *testing.T) {
 		t.Errorf("child cpuset.mems.effective = %q, want \"0\\n\"", got)
 	}
 
-	// Restrict parent to 0,2-3 -> both parent and empty child see 0,2-3.
+	// Restrict parent to 0,2-3: both parent and empty child see 0,2-3.
 	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpuset.cpus", "0,2-3\n")
 	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpuset.cpus.effective"); got != "0,2-3\n" {
 		t.Errorf("parent cpuset.cpus.effective = %q, want \"0,2-3\\n\"", got)
@@ -435,13 +435,13 @@ func TestCPUSetEffectiveFiles(t *testing.T) {
 		t.Errorf("empty child cpuset.cpus.effective = %q, want \"0,2-3\\n\"", got)
 	}
 
-	// Child sets 1-3 -> intersection with parent {0,2,3} is 2-3.
+	// Child sets 1-3: intersection with parent {0,2,3} is 2-3.
 	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus", "1-3\n")
 	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus.effective"); got != "2-3\n" {
 		t.Errorf("intersected child cpuset.cpus.effective = %q, want \"2-3\\n\"", got)
 	}
 
-	// Child sets disjoint mask 1 -> falls back to parent effective 0,2-3.
+	// Child sets disjoint mask 1: falls back to parent effective 0,2-3.
 	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus", "1\n")
 	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus.effective"); got != "0,2-3\n" {
 		t.Errorf("disjoint child cpuset.cpus.effective = %q, want \"0,2-3\\n\"", got)

@@ -17,6 +17,8 @@ package route
 
 import (
 	"bytes"
+	"maps"
+	"slices"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -127,8 +129,9 @@ func (p *Protocol) dumpLinksForStack(stack inet.Stack, msg *nlmsg.Message, ms *n
 	}
 
 	ifaces := stack.Interfaces()
+	ids := slices.Sorted(maps.Keys(ifaces))
 	if family == linux.AF_BRIDGE {
-		for _, idx := range stack.InterfaceIDs() {
+		for _, idx := range ids {
 			iface := ifaces[idx]
 			if masterFilter != 0 && iface.Master != masterFilter {
 				continue
@@ -142,7 +145,7 @@ func (p *Protocol) dumpLinksForStack(stack inet.Stack, msg *nlmsg.Message, ms *n
 		return nil
 	}
 
-	for _, idx := range stack.InterfaceIDs() {
+	for _, idx := range ids {
 		iface := ifaces[idx]
 		if masterFilter != 0 && iface.Master != masterFilter {
 			continue
@@ -233,9 +236,6 @@ func (p *Protocol) newLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		return syserr.ErrProtocolNotSupported
 	}
 
-	if err := changeLinkInfo(ctx, s, msg); err != nil {
-		return err
-	}
 	return stack.SetInterface(ctx, msg)
 }
 
@@ -251,9 +251,6 @@ func (p *Protocol) setLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		return syserr.ErrInvalidArgument
 	}
 
-	if err := changeLinkInfo(ctx, s, msg); err != nil {
-		return err
-	}
 	return stack.SetInterface(ctx, msg)
 }
 

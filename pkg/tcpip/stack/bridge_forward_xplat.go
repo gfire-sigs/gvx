@@ -39,17 +39,21 @@ func (b *BridgeEndpoint) needsLearningLocked(src tcpip.LinkAddress, from *bridge
 }
 
 // portBlockedLocked reports whether a frame arriving on from must not be
-// forwarded to port to: same-port L2 reflection and isolated-to-isolated
-// forwarding (BR_ISOLATED, net/bridge/br_forward.c:should_deliver) are blocked.
+// forwarded to port to, matching Linux net/bridge/br_forward.c:should_deliver:
+// isolated-to-isolated forwarding (BR_ISOLATED) is always blocked, and
+// same-port reflection is blocked unless hairpin mode (BR_HAIRPIN_MODE) is set.
 //
 // +checklocksread:b.mu
 func (b *BridgeEndpoint) portBlockedLocked(from, to *bridgePort) bool {
-	if to == from {
-		return true
-	}
 	fromIso := from.isolated // +checklocksforce: from.bridge is b.
 	toIso := to.isolated     // +checklocksforce: to.bridge is b.
-	return fromIso && toIso
+	if fromIso && toIso {
+		return true
+	}
+	if to == from {
+		return !to.hairpin // +checklocksforce: to.bridge is b.
+	}
+	return false
 }
 
 // forwardTargetsLocked returns the ports that receive a frame with destination
@@ -307,4 +311,82 @@ func (s *Stack) ClearNICCoordinator(id tcpip.NICID) (bool, tcpip.Error) {
 	}
 	nic.Primary = nil
 	return true, nil
+}
+
+// HasNICName reports whether s currently contains a NIC named name.
+func (s *Stack) HasNICName(name string) bool {
+	if name == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, n := range s.nics {
+		if n.Name() == name {
+			return true
+		}
+	}
+	return false
+}
+
+// SetNICStackWithName moves NIC id from s to peer, optionally renaming it to
+// newName when non-empty. It checks destination name availability before
+// removing id from s and restores id in s if peer creation still fails, so a
+// colliding move never destroys the interface or leaks its link endpoint.
+func (s *Stack) SetNICStackWithName(id tcpip.NICID, peer *Stack, newName string) (tcpip.NICID, tcpip.Error) {
+	s.mu.RLock()
+	nic, ok := s.nics[id]
+	if !ok {
+		s.mu.RUnlock()
+		return 0, &tcpip.ErrUnknownNICID{}
+	}
+	if s == peer {
+		s.mu.RUnlock()
+		return id, nil
+	}
+	targetName := nic.Name()
+	if newName != "" {
+		targetName = newName
+	}
+	s.mu.RUnlock()
+
+	if peer.HasNICName(targetName) {
+		return 0, &tcpip.ErrDuplicateNICID{}
+	}
+
+	s.mu.Lock()
+	nic, ok = s.nics[id]
+	if !ok {
+		s.mu.Unlock()
+		return 0, &tcpip.ErrUnknownNICID{}
+	}
+	linkEp := nic.NetworkLinkEndpoint.(LinkEndpoint)
+	origOpts := NICOptions{
+		Name:      nic.Name(),
+		Kind:      nic.kind,
+		Multicast: nic.multicast,
+		MinMTU:    nic.minMTU,
+		MaxMTU:    nic.maxMTU,
+		Disabled:  !nic.Enabled(),
+	}
+	dstOpts := origOpts
+	dstOpts.Name = targetName
+	dstOpts.Disabled = false
+
+	deferAct, err := s.removeNICLocked(id, false /* closeLinkEndpoint */)
+	s.mu.Unlock()
+	if deferAct != nil {
+		deferAct()
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	newID := peer.NextNICID()
+	if err := peer.CreateNICWithOptions(newID, linkEp, dstOpts); err != nil {
+		if restoreErr := s.CreateNICWithOptions(id, linkEp, origOpts); restoreErr != nil {
+			linkEp.Close()
+		}
+		return 0, err
+	}
+	return newID, nil
 }

@@ -60,8 +60,12 @@ func boolU8(b bool) uint8 {
 	return 0
 }
 
-func putBridgePortAttrs(dst *nlmsg.NestedAttr, isolated, hairpin bool) {
-	dst.PutAttr(linux.IFLA_BRPORT_STATE, primitive.AllocateUint8(linux.BR_STATE_FORWARDING))
+func putBridgePortAttrs(dst *nlmsg.NestedAttr, flags uint32, isolated, hairpin bool) {
+	state := uint8(0) // BR_STATE_DISABLED when link is administratively down.
+	if flags&linux.IFF_UP != 0 {
+		state = linux.BR_STATE_FORWARDING
+	}
+	dst.PutAttr(linux.IFLA_BRPORT_STATE, primitive.AllocateUint8(state))
 	dst.PutAttr(linux.IFLA_BRPORT_MODE, primitive.AllocateUint8(boolU8(hairpin)))
 	dst.PutAttr(linux.IFLA_BRPORT_ISOLATED, primitive.AllocateUint8(boolU8(isolated)))
 }
@@ -96,7 +100,7 @@ func addBridgePortLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Interface,
 		m.PutAttr(linux.IFLA_MASTER, primitive.AllocateUint32(i.Master))
 	}
 	var protInfo nlmsg.NestedAttr
-	putBridgePortAttrs(&protInfo, isolated, hairpin)
+	putBridgePortAttrs(&protInfo, i.Flags, isolated, hairpin)
 	m.PutNestedAttr(linux.IFLA_PROTINFO|linux.NLA_F_NESTED, protInfo)
 }
 
@@ -141,7 +145,7 @@ func writeLinkInfoWithStack(m *nlmsg.Message, idx int32, i inet.Interface, stack
 		if isBridgePort {
 			nestedAttrs.PutAttrString(linux.IFLA_INFO_SLAVE_KIND, "bridge")
 			var slaveData nlmsg.NestedAttr
-			putBridgePortAttrs(&slaveData, isolated, hairpin)
+			putBridgePortAttrs(&slaveData, i.Flags, isolated, hairpin)
 			// Match Linux rtnl_link_slave_info_fill (nla_nest_start_noflag) so
 			// netlink parsers matching raw IFLA_INFO_SLAVE_DATA read slave attrs.
 			nestedAttrs.PutAttr(linux.IFLA_INFO_SLAVE_DATA, primitive.AsByteSlice(slaveData))

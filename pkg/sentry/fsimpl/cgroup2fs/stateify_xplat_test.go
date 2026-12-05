@@ -313,7 +313,7 @@ func TestCgroup2FSTier2KernelSaveLoadRoundTrip(t *testing.T) {
 		IdlePollInterval: 100 * time.Millisecond,
 		ScanRatio:        6,
 	}
-	kOrig, taskOrig, root := bootTestKernelWithInitTask(t, opts)
+	kOrig, taskOrig, root := bootTestKernelWithInitTaskCores(t, opts, 4)
 	sctx := kOrig.SupervisorContext()
 	creds := auth.CredentialsFromContext(sctx)
 	vfsObj := kOrig.VFS()
@@ -337,6 +337,7 @@ func TestCgroup2FSTier2KernelSaveLoadRoundTrip(t *testing.T) {
 	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", "50000 100000\n")
 	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", "25000\n")
 	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.idle", "1\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpuset.cpus", "1-2\n")
 
 	// Accumulate 20 ms in the root cgroup before migrating PID 1 into /pod, then
 	// burn 75 ms inside /pod so baselineCharges and taskCPUMeters are both non-zero.
@@ -524,7 +525,7 @@ func TestCgroup2FSTier2KernelSaveLoadRoundTrip(t *testing.T) {
 		{"memory.events.local", restoredLocalEventsFD, "low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 1\nsock_throttled 0\n"},
 		{"cpu.max.burst", restoredCPUBurstFD, "25000\n"},
 		{"cpu.idle", restoredCPUIdleFD, "1\n"},
-		{"cpuset.cpus.effective", restoredCPUSetCpusEffFD, "0\n"},
+		{"cpuset.cpus.effective", restoredCPUSetCpusEffFD, "1-2\n"},
 		{"cpuset.mems.effective", restoredCPUSetMemsEffFD, "0\n"},
 	} {
 		if got := readAllFD(t, loadCtx, tc.fd); got != tc.want {
@@ -537,22 +538,15 @@ func TestCgroup2FSTier2KernelSaveLoadRoundTrip(t *testing.T) {
 		t.Errorf("post-restore setMax(20000 < burst 25000) = %v, want EINVAL", err)
 	}
 
-	// Verify post-restore countOOMEvent increments memory.events.local and
-	// advances eventSeq on the restored localEventsFile past the FD's
-	// lastEventSeq (which drives eventFD.Readiness EventPri/EventErr).
-	localEFD, ok := restoredLocalEventsFD.Impl().(*eventFD)
-	if !ok {
-		t.Fatalf("restored memory.events.local FD impl = %T, want *eventFD", restoredLocalEventsFD.Impl())
-	}
-	if restoredMem.oom.localEventsFile == nil {
-		t.Fatal("restored memory.oom.localEventsFile is nil")
-	}
-	if localEFD.lastEventSeq.Load() != restoredMem.oom.localEventsFile.eventSeq.Load() {
-		t.Errorf("restored eventFD seq mismatch after read: last=%d cur=%d", localEFD.lastEventSeq.Load(), restoredMem.oom.localEventsFile.eventSeq.Load())
+	// Verify post-restore countOOMEvent increments memory.events.local and wakes
+	// poll/epoll readiness (EventPri = 0x2, EventErr = 0x8) on the restored FD.
+	const eventPri = 0x2
+	if ready := restoredLocalEventsFD.Readiness(eventPri); ready != 0 {
+		t.Errorf("restored memory.events.local Readiness(EventPri) after read = %v, want 0", ready)
 	}
 	restoredMem.countOOMEvent(loadCtx)
-	if localEFD.lastEventSeq.Load() >= restoredMem.oom.localEventsFile.eventSeq.Load() {
-		t.Errorf("post-restore countOOMEvent did not advance localEventsFile.eventSeq past lastEventSeq (%d vs %d)", localEFD.lastEventSeq.Load(), restoredMem.oom.localEventsFile.eventSeq.Load())
+	if ready := restoredLocalEventsFD.Readiness(eventPri); ready&eventPri == 0 {
+		t.Errorf("post-restore memory.events.local Readiness(EventPri) after countOOMEvent = %v, want EventPri", ready)
 	}
 	if got := readAllFD(t, loadCtx, restoredLocalEventsFD); !strings.Contains(got, "max 2\noom 2\n") {
 		t.Errorf("post-restore memory.events.local =\n%s\nwant max 2 and oom 2", got)

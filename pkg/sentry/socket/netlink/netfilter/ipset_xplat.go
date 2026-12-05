@@ -435,32 +435,13 @@ func (r *ipsetRequest) fail(errno int) *syserr.Error {
 // always echoed even when NETLINK_CAP_ACK is enabled on the socket, matching
 // Linux net/netfilter/ipset/ip_set_core.c:call_ad.
 func (r *ipsetRequest) failWith(errno int, request []byte, uncapped bool) {
-	if sock, ok := r.dumps.(*netlink.Socket); ok {
-		if uncapped {
-			sock.DumpErrorUncappedRaw(request, r.ms, int32(errno))
-		} else {
+	if !uncapped {
+		if sock, ok := r.dumps.(*netlink.Socket); ok {
 			sock.DumpErrorRaw(request, r.ms, int32(errno))
+			return
 		}
-		return
 	}
-	seq := r.ms.Seq
-	if len(request) >= linux.NetlinkMessageHeaderSize {
-		seq = binary.NativeEndian.Uint32(request[8:12])
-	}
-	m := nlmsg.NewMessage(linux.NetlinkMessageHeader{
-		Type:   linux.NLMSG_ERROR,
-		Seq:    seq,
-		PortID: uint32(r.ms.PortID),
-	})
-	m.Put(primitive.AllocateInt32(int32(-errno)))
-	m.Put(primitive.AsByteSlice(request))
-	if pad := (linux.NLMSG_ALIGNTO - len(request)%linux.NLMSG_ALIGNTO) % linux.NLMSG_ALIGNTO; pad > 0 {
-		var zeroPad [linux.NLMSG_ALIGNTO]byte
-		m.Put(primitive.AsByteSlice(zeroPad[:pad]))
-	}
-	r.ms.Messages = append(r.ms.Messages, m)
-	r.ms.ContainsError = true
-	r.ms.Multi = false
+	netlink.DumpErrorUncappedRaw(request, r.ms, int32(errno))
 }
 
 // codeOf converts the error of the registry to a negative code.

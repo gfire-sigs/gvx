@@ -44,6 +44,8 @@ type bridgePort struct {
 type BridgeFDBKey tcpip.LinkAddress
 
 // BridgeFDBEntry consists of all metadata for a FDB record.
+//
+// +stateify savable
 type BridgeFDBEntry struct {
 	port *bridgePort
 }
@@ -67,19 +69,12 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 	if p.netfilterForward(protocol, pkt) {
 		return
 	}
-	bridge := p.bridge
-	eth := header.Ethernet(pkt.LinkHeader().Slice())
-	destAddress := eth.DestinationAddress()
-	isMulticast := header.IsMulticastEthernetAddress(destAddress)
-	isLocal := bridge.forwardFrame(p, pkt)
-
-	bridge.mu.RLock()
-	d := bridge.dispatcher
-	bridge.mu.RUnlock()
+	d, deliverUp := p.bridge.forwardFrame(p, pkt)
 	// As in Linux, only group frames and frames addressed to the bridge or to
-	// one of its ports are passed up. Passing up transit unicast lets IP
-	// forwarding inject a duplicate back onto the bridge.
-	if d != nil && (isMulticast || isLocal) {
+	// one of its ports are passed up, and only while the arrival port remains
+	// attached. Passing up transit unicast lets IP forwarding inject a
+	// duplicate back onto the bridge.
+	if d != nil && deliverUp {
 		// The dispatcher may acquire Stack.mu in DeliverNetworkPacket(), which is
 		// ordered above bridge.mu. So call DeliverNetworkPacket() without holding
 		// bridge.mu to avoid circular locking.
@@ -129,13 +124,13 @@ type BridgeEndpoint struct {
 
 // WritePackets implements stack.LinkEndpoint.WritePackets.
 func (b *BridgeEndpoint) WritePackets(pkts PacketBufferList) (int, tcpip.Error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
 	pktsSlice := pkts.AsSlice()
 	n := len(pktsSlice)
 	for _, pkt := range pktsSlice {
-		for _, p := range b.egressTargetsLocked(pkt.EgressRoute.RemoteLinkAddress) {
+		b.mu.RLock()
+		targets := b.egressTargetsLocked(pkt.EgressRoute.RemoteLinkAddress)
+		b.mu.RUnlock()
+		for _, p := range targets {
 			// In order to properly loop back to the inbound side we must create a
 			// fresh packet that only contains the underlying payload with no headers
 			// or struct fields set.
@@ -204,18 +199,19 @@ func (b *BridgeEndpoint) removePortAddrLocked(p *bridgePort) {
 // DelNIC remove the specified NIC from the bridge.
 func (b *BridgeEndpoint) DelNIC(nic *nic) tcpip.Error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	port, ok := b.ports[nic.id]
+	if !ok {
+		b.mu.Unlock()
+		return nil
+	}
 	for k, e := range b.fdbTable {
 		if e.port == port {
 			delete(b.fdbTable, k)
 		}
 	}
-	if ok {
-		b.removePortAddrLocked(port)
-	}
+	b.removePortAddrLocked(port)
 	delete(b.ports, nic.id)
+	b.mu.Unlock()
 	nic.NetworkLinkEndpoint.Attach(nic)
 	return nil
 }
@@ -261,15 +257,26 @@ func (b *BridgeEndpoint) Capabilities() LinkEndpointCapabilities {
 // Attach implements stack.LinkEndpoint.Attach.
 func (b *BridgeEndpoint) Attach(dispatcher NetworkDispatcher) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, p := range b.ports {
-		p.nic.Primary = nil
-		p.nic.NetworkLinkEndpoint.Attach(p.nic)
-	}
 	b.dispatcher = dispatcher
+	if dispatcher != nil {
+		b.mu.Unlock()
+		return
+	}
+	var detached []*bridgePort
+	if len(b.ports) > 0 {
+		detached = make([]*bridgePort, 0, len(b.ports))
+		for _, p := range b.ports {
+			p.nic.Primary = nil
+			detached = append(detached, p)
+		}
+	}
 	b.ports = make(map[tcpip.NICID]*bridgePort)
 	b.localAddrs = make(map[tcpip.LinkAddress]int)
 	b.fdbTable = make(map[BridgeFDBKey]BridgeFDBEntry)
+	b.mu.Unlock()
+	for _, p := range detached {
+		p.nic.NetworkLinkEndpoint.Attach(p.nic)
+	}
 }
 
 // IsAttached implements stack.LinkEndpoint.IsAttached.

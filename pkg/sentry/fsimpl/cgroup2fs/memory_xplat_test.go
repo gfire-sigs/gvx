@@ -530,7 +530,6 @@ func TestMemoryMinLowSwapAndLocalEventsLifecycle(t *testing.T) {
 	// memory.events.local counts ONLY local events, while memory.events counts hierarchically.
 	rawPod, _ := fs.FindCgroup(sctx, "/pod")
 	rawChild, _ := fs.FindCgroup(sctx, "/pod/child")
-	_, podMem := podControllers(rawPod.(*cgroup))
 	_, childMem := podControllers(rawChild.(*cgroup))
 	childMem.countOOMEvent(sctx)
 	childMem.countOOMKill(sctx)
@@ -550,7 +549,6 @@ func TestMemoryMinLowSwapAndLocalEventsLifecycle(t *testing.T) {
 	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.events.local"); got != wantZero {
 		t.Errorf("parent memory.events.local leaked child OOM events:\n%s", got)
 	}
-	_ = podMem
 
 	// Hold an open FD to /cgroup/pod/child/memory.min, disable -memory, verify
 	// ENODEV on stale FD read, ENOENT on lookup, and reset to 0 on re-enable.

@@ -107,26 +107,22 @@ func appendAckMessage(ms *nlmsg.MessageSet, flags uint16, seq uint32) *nlmsg.Mes
 	return m
 }
 
-func decodeNetlinkHeader(req []byte) (linux.NetlinkMessageHeader, bool) {
-	if len(req) < linux.NetlinkMessageHeaderSize {
-		return linux.NetlinkMessageHeader{}, false
-	}
-	return linux.NetlinkMessageHeader{
-		Length: binary.NativeEndian.Uint32(req[0:4]),
-		Type:   binary.NativeEndian.Uint16(req[4:6]),
-		Flags:  binary.NativeEndian.Uint16(req[6:8]),
-		Seq:    binary.NativeEndian.Uint32(req[8:12]),
-		PortID: binary.NativeEndian.Uint32(req[12:16]),
-	}, true
-}
-
 // appendErrorRaw writes an NLMSG_ERROR message obeying Linux
 // net/netlink/af_netlink.c:netlink_ack. Uncapped error replies echo the full
 // request padded to NLMSG_ALIGNTO inside reply.Length so parsers slicing by
-// NLMSG_ALIGN(echoReqH.Len) never read past the message boundary.
+// NLMSG_ALIGN(echoReqH.Len) never read past the message boundary. A zero
+// linuxErrno routes to a capped ACK so callers never emit an uncapped ACK.
 func appendErrorRaw(req []byte, ms *nlmsg.MessageSet, linuxErrno int32, capAck bool) {
-	reqHdr, ok := decodeNetlinkHeader(req)
+	reqHdr, ok := nlmsg.PeekHeader(req)
 	if !ok {
+		return
+	}
+	if linuxErrno == 0 {
+		m := appendAckMessage(ms, linux.NLM_F_CAPPED, reqHdr.Seq)
+		m.Put(&linux.NetlinkErrorMessage{
+			Error:  0,
+			Header: reqHdr,
+		})
 		return
 	}
 	validFull := uint64(reqHdr.Length) >= linux.NetlinkMessageHeaderSize && uint64(reqHdr.Length) <= uint64(len(req))
@@ -150,7 +146,7 @@ func appendErrorRaw(req []byte, ms *nlmsg.MessageSet, linuxErrno int32, capAck b
 }
 
 // DumpErrorRaw adds an NLMSG_ERROR reply for raw request bytes req, honoring
-// NETLINK_CAP_ACK on s.
+// NETLINK_CAP_ACK on s. linuxErrno must be positive.
 func (s *Socket) DumpErrorRaw(req []byte, ms *nlmsg.MessageSet, linuxErrno int32) {
 	appendErrorRaw(req, ms, linuxErrno, s.CapAck())
 }
@@ -158,7 +154,7 @@ func (s *Socket) DumpErrorRaw(req []byte, ms *nlmsg.MessageSet, linuxErrno int32
 // DumpErrorUncappedRaw adds an uncapped NLMSG_ERROR reply echoing the full
 // aligned request regardless of NETLINK_CAP_ACK. Used by ipset batch errors
 // carrying IPSET_ATTR_LINENO (matching Linux ip_set_core.c:call_ad).
-func (s *Socket) DumpErrorUncappedRaw(req []byte, ms *nlmsg.MessageSet, linuxErrno int32) {
+func DumpErrorUncappedRaw(req []byte, ms *nlmsg.MessageSet, linuxErrno int32) {
 	appendErrorRaw(req, ms, linuxErrno, false)
 }
 
