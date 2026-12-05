@@ -1499,7 +1499,10 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		}
 	}
 	if nextLink != nil {
-		cancelChain = r.closed || (linkBreak && !req.linkHard)
+		// A hard link continues past a refused or revoked req, but a
+		// successor that admission would refuse must not issue inline
+		// either (LC-6).
+		cancelChain = r.closed || (linkBreak && !req.linkHard) || r.revokedLocked(nextLink)
 	}
 	readyDrain = r.popReadyDrainLocked()
 	r.mu.Unlock()
