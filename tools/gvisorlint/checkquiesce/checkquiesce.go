@@ -33,8 +33,8 @@
 //   - goroutineTracker.spawn, goroutineTracker.spawnWorker, and
 //     Registry.spawn are referenced only from the files in
 //     spawnOwnerFiles, which own the engine goroutine kinds;
-//   - the blocker type is named only in function signatures and in the
-//     functions of blockerMinters. A blocker is the capability to wait
+//   - the blocker type is named only in parameter lists and in the
+//     functions of blockerMinters. A result list could mint one. A blocker is the capability to wait
 //     without a deadline for engine goroutines or pool jobs.
 //
 // Only the functions in wrapperAllowlist, declared in their listed file of
@@ -174,7 +174,7 @@ func run(pass *analysis.Pass) (any, error) {
 					if name, ok := spawnReference(pass.TypesInfo, n); ok && !spawnOwnerFiles[base] {
 						pass.Reportf(n.Pos(), "reference to %s outside its owner files: submit lifecycle work to Registry.pool instead of starting a goroutine", name)
 					}
-					if isBlockerUse(pass.TypesInfo, n) && !minter && !inFuncType(stack) {
+					if isBlockerUse(pass.TypesInfo, n) && !minter && !inParamList(stack) {
 						pass.Reportf(n.Pos(), "blocker named outside Shutdown: only Shutdown may wait without a deadline for engine goroutines or pool jobs")
 					}
 				}
@@ -260,13 +260,16 @@ func isBlockerUse(info *types.Info, ident *ast.Ident) bool {
 	return ok && tn.Name() == "blocker" && tn.Pkg() != nil && hasPathSuffix(tn.Pkg().Path(), enginePath)
 }
 
-// inFuncType reports whether the innermost enclosing nodes in stack include
-// a function type, so the identifier is part of a signature.
-func inFuncType(stack []ast.Node) bool {
-	for _, n := range stack {
-		if _, ok := n.(*ast.FuncType); ok {
-			return true
+// inParamList reports whether the innermost function type in stack encloses
+// the identifier through its parameter list. A blocker in a result list is
+// rejected: a function that returns one, even a bare named result, mints it.
+func inParamList(stack []ast.Node) bool {
+	for i := len(stack) - 1; i >= 0; i-- {
+		ft, ok := stack[i].(*ast.FuncType)
+		if !ok {
+			continue
 		}
+		return i+1 < len(stack) && ft.Params != nil && stack[i+1] == ast.Node(ft.Params)
 	}
 	return false
 }

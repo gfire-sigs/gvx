@@ -52,10 +52,23 @@ func mintsBlocker() {
 	passesBlocker(b)
 }
 
-// passesBlocker names blocker only in its signature.
+// passesBlocker names blocker only in its parameter lists.
 func passesBlocker(b blocker) func(blocker) {
 	waitIdle(b)
 	return func(blocker) {}
+}
+
+// A blocker in a result list mints one, even as a bare named result.
+func mintsByResult() (b blocker) { // want `blocker named outside Shutdown`
+	return
+}
+
+func mintsByLiteralResult() {
+	waitIdle(func() (b blocker) { return }()) // want `blocker named outside Shutdown`
+}
+
+func acceptsMinter(mint func() blocker) { // want `blocker named outside Shutdown`
+	waitIdle(mint())
 }
 
 func nestedGo() {
