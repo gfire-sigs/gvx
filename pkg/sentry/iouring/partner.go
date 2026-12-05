@@ -125,9 +125,25 @@ func (req *Request) resolveIssue(ctx context.Context, t *kernel.Task, res Result
 		return res, true
 	}
 	if lt := req.linkTimeout; armLT && lt != nil {
+		// req already ran. Mark it before arming, so an immediate or early
+		// expiry of lt sees a parked partner and posts -EALREADY instead
+		// of cancelling req (cancelFromLinkTimeout).
+		req.markPartnerParked()
 		req.ring.armLinkTimeout(ctx, lt)
 	}
 	return req.releaseParked(t, res)
+}
+
+// markPartnerParked sets partnerParked while the issuer still holds req in
+// reqIssuing. Guest cancellation and a LINK_TIMEOUT expiry then skip req,
+// which already ran. releaseParked keeps the mark.
+//
+// +checklocksexclude:req.ring.mu
+func (req *Request) markPartnerParked() {
+	r := req.ring
+	r.mu.Lock()
+	req.partnerParked = true
+	r.mu.Unlock()
 }
 
 // releaseParked drops the issuer's hold on the partner that req's inline
