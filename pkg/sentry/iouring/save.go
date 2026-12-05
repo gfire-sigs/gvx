@@ -169,12 +169,7 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 			return err
 		}
 
-		for _, ws := range reg.snapshotFutexWatchers() {
-			if err := pauseFutexWatcherForSaveUntil(ctx, sctx, ws, deadline); err != nil {
-				ResumeAfterSave(k)
-				return err
-			}
-		}
+		pauseFutexWaits(reg)
 
 		if err := reg.pool.waitIdleUntil(ctx, deadline); err != nil {
 			ResumeAfterSave(k)
@@ -314,90 +309,87 @@ func waitChanUntil(ctx goctx.Context, ch <-chan struct{}, deadline time.Time) er
 	}
 }
 
-// pauseFutexWatcherForSaveUntil stops and joins a live ParkFutexWait watcher
-// goroutine before deadline so futex.Manager satisfies state:"zerovalue" and
-// zero watcher goroutines remain alive after QuiesceForSave returns (D-1).
-//
-// Invariant (R-1): at most one live futex watcher may exist for a Request at
-// any instant. On timeout, this function hands ownership back to the still-live
-// watcher via ws.handoff without marking req.futexPaused; rollback leaves the
-// request alone until the old watcher finishes and either delivers its wake or
-// re-arms cleanly after ws.finishCh closes. If FUTEX_WAKE already delivered a
-// wake before stop took effect, the watcher completes the request immediately
-// with that wake instead of pausing for re-wait (M-3).
-func pauseFutexWatcherForSaveUntil(ctx goctx.Context, sctx context.Context, ws *futexWatchState, deadline time.Time) error {
-	if ws == nil {
-		return nil
-	}
-	ws.stopOnce.Do(func() {
-		close(ws.stopCh)
-	})
-	if err := waitChanUntil(ctx, ws.finishCh, deadline); err != nil {
-		if ws.handoff.CompareAndSwap(futexHandoffRunning, futexHandoffTimedOut) {
-			// Ownership stays with the live watcher; do not mark futexPaused
-			// or re-issue while the old watcher is still running (R-1).
-			return err
+// pauseFutexWaits claims every futex wait parked in reqWaiting and settles
+// its watcher with a pause continuation (Section 6.2). It never waits for a
+// watcher: QuiesceForSave waits for tracked goroutines up to its deadline.
+func pauseFutexWaits(reg *Registry) {
+	for _, r := range reg.snapshotRings() {
+		var waits []*Request
+		r.mu.Lock()
+		for _, req := range r.inflight {
+			if req != nil && req.futexWS != nil && req.state.Load() == reqWaiting {
+				waits = append(waits, req)
+			}
 		}
-		// Watcher already reached futexHandoffWatcherDone and is executing its
-		// final defer close(ws.finishCh); join it so req is not left unpaused.
-		<-ws.finishCh
-	}
-	req := ws.req
-	if req == nil || !req.tryEnterIssuingFromWaiting() {
-		return nil
-	}
-	if req.futexWS != ws {
-		req.tryWaitFromIssuing()
-		return nil
-	}
-	req.ring.setFutexWatch(req, nil, false)
-	req.waitCleanup = nil
-	if ws.woken {
-		var resVal int32
-		if ws.waitv {
-			resVal = int32(ws.wokenIdx)
+		r.mu.Unlock()
+		for _, req := range waits {
+			if !req.tryEnterIssuingFromWaiting() {
+				continue
+			}
+			if ws := r.takeFutexWatch(req); ws != nil {
+				ws.settle(func(ctx context.Context, woken bool, idx int) {
+					r.pauseFutexWait(ctx, req, ws.waitv, woken, idx)
+				})
+			} else {
+				req.tryWaitFromIssuing()
+			}
 		}
-		req.finishFromIssuing(sctx, Result{Res: resVal}, true)
-		return nil
+		r.vfsfd.DecRef(supervisorContext(r.k))
 	}
-	req.ring.setFutexWatch(req, nil, true)
-	req.tryWaitFromIssuing()
-	return nil
 }
 
-// rearmTimedOutFutexRequest re-issues req strictly after an old watcher ws
-// whose pause timed out has unregistered and closed ws.finishCh (R-1).
-func rearmTimedOutFutexRequest(sctx context.Context, r *Ring, req *Request, oldWS *futexWatchState) {
-	if req == nil || !req.tryEnterIssuingFromWaiting() {
+// pauseFutexWait is the pause continuation that the watcher of req runs
+// after fm.WaitComplete. A delivered wake completes req (M-3). Otherwise req
+// waits as futexPaused while quiesce lasts. If rollback already ended the
+// quiesce, req re-arms on laneDrop; its watcher has detached, so at most
+// one watcher exists for req (R-1).
+func (r *Ring) pauseFutexWait(ctx context.Context, req *Request, waitv, woken bool, idx int) {
+	if woken {
+		r.setFutexWatch(req, nil, false)
+		req.finishFromIssuing(ctx, futexWokenResult(waitv, idx), true)
 		return
 	}
-	if req.futexWS != oldWS {
-		req.tryWaitFromIssuing()
+	r.mu.Lock()
+	quiescing := r.registry.isQuiescing()
+	req.futexWS, req.futexPaused = nil, quiescing
+	r.mu.Unlock()
+	if !quiescing {
+		r.submitFutexRearm(req)
 		return
 	}
-	r.setFutexWatch(req, nil, false)
-	req.waitCleanup = nil
-	if req.cancelled.Load() != 0 {
-		req.finishFromIssuing(sctx, req.canceledResult(sctx, false), true)
-		return
+	if req.tryWaitFromIssuing() && req.cancelled.Load() != 0 {
+		req.cancel(ctx)
 	}
-	// If another quiesce pass started before we re-armed, leave req parked as
-	// futexPaused instead of spawning a new watcher during quiesce.
-	if r != nil && r.registry != nil && r.registry.isQuiescing() {
-		r.setFutexWatch(req, nil, true)
-		req.tryWaitFromIssuing()
-		return
-	}
-	ic := &IssueContext{
-		Ctx:         sctx,
-		Ring:        r,
-		FromSQPoll:  r != nil && r.sqPoll != nil,
-		FutexResume: true,
-	}
-	res := req.desc.Issue(ic, req)
-	if !res.Parked {
-		req.finishFromIssuing(sctx, res, true)
-	}
+}
+
+// submitFutexRearm re-issues the futex wait req, which the caller holds in
+// reqIssuing, on laneDrop. WaitPrepare can fault on guest memory, so it
+// never runs on ResumeAfterSave or a watcher.
+func (r *Ring) submitFutexRearm(req *Request) {
+	r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) {
+		if req.cancelled.Load() != 0 {
+			req.finishFromIssuing(dctx, req.canceledResult(dctx, false), true)
+			return
+		}
+		// A quiesce that began after the rollback pauses req again.
+		if r.registry.isQuiescing() {
+			r.setFutexWatch(req, nil, true)
+			if req.tryWaitFromIssuing() && req.cancelled.Load() != 0 {
+				req.cancel(dctx)
+			}
+			return
+		}
+		ic := &IssueContext{
+			Ctx:         dctx,
+			Ring:        r,
+			FromSQPoll:  r.sqPoll != nil,
+			FutexResume: true,
+		}
+		res := req.desc.Issue(ic, req)
+		if !res.Parked {
+			req.finishFromIssuing(dctx, res, true)
+		}
+	})
 }
 
 // assertQuiescedLocked verifies every per-ring quiescence postcondition under
@@ -886,20 +878,7 @@ func resumeRingActive(sctx context.Context, r *Ring) {
 			continue
 		}
 		r.setFutexWatch(req, nil, false)
-		if req.cancelled.Load() != 0 {
-			req.finishFromIssuing(sctx, req.canceledResult(sctx, false), true)
-			continue
-		}
-		ic := &IssueContext{
-			Ctx:         sctx,
-			Ring:        r,
-			FromSQPoll:  r.sqPoll != nil,
-			FutexResume: true,
-		}
-		res := req.desc.Issue(ic, req)
-		if !res.Parked {
-			req.finishFromIssuing(sctx, res, true)
-		}
+		r.submitFutexRearm(req)
 	}
 
 	// M-1 / M-2: Enqueue every armed request unconditionally for one readiness
@@ -1004,9 +983,6 @@ func Shutdown(_ goctx.Context, k *kernel.Kernel) {
 		<-idleCh
 	}
 	reg.workers.openGate()
-	for _, ws := range reg.snapshotFutexWatchers() {
-		<-ws.finishCh
-	}
 	reg.waitTimerCallbacksIdle()
 	b := blocker{}
 	reg.pool.waitIdle(b)

@@ -1279,11 +1279,27 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			if ic.WroteToCQ {
 				wroteAny = true
 			}
-			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, res)
-			if wrote {
-				wroteAny = true
+			parked := res.partner != nil
+			res, owned := cur.resolveIssue(ctx, t, res, true)
+			switch {
+			case !owned:
+				cur = nil
+			case parked && cur.linkTimeout != nil:
+				// resolveIssue armed the LINK_TIMEOUT; finalizeCollect
+				// disarms it and activates the successor as a follow-up.
+				if sub != nil {
+					cur.finishFromIssuingTimer(ctx, res)
+				} else if cur.finishFromIssuing(ctx, res, false) {
+					wroteAny = true
+				}
+				cur = nil
+			default:
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, res)
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
 			}
-			cur = next
 			continue
 		}
 
@@ -1856,7 +1872,9 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			r.wakeCQWaiters()
 			r.flushEventFDSignal(ctx, true)
 		}
-		req.finishFromIssuingCollect(ctx, res, true, q)
+		if res, owned := req.resolveIssue(ctx, ownerTask, res, true); owned {
+			req.finishFromIssuingCollect(ctx, res, true, q)
+		}
 		return
 	}
 

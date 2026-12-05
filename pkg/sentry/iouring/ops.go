@@ -104,6 +104,10 @@ type Result struct {
 	// queued asynchronous state (such as POLL_ADD) and relinquished reqIssuing
 	// ownership; callers must not re-inspect req.state or finalize req (M-2).
 	Parked bool
+	// partner is set with Parked by an inline opcode whose CQE must follow
+	// the CQEs of targets that publish from their futex watchers. The
+	// issuer passes the result to Request.releaseParked (Section 2.4).
+	partner *partner
 	// EtimeSuccess marks a -ETIME timeout completion carrying
 	// IORING_TIMEOUT_ETIME_SUCCESS so it posts -ETIME without breaking links
 	// (Linux io_uring/timeout.c:io_timeout_fn).

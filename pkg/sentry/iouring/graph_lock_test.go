@@ -104,13 +104,11 @@ func TestIOUringCheckpointRollbackScanRacesFutexFinalize(t *testing.T) {
 		t.Fatalf("QuiesceForSave = %v, want ErrBusy", err)
 	}
 
-	select {
-	case <-ws.finishCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("futex watcher did not finish")
-	}
-	if st := req.state.Load(); st != reqDone {
-		t.Fatalf("req.state = %d, want reqDone (%d)", st, reqDone)
+	for deadline := time.Now().Add(5 * time.Second); req.state.Load() != reqDone; {
+		if time.Now().After(deadline) {
+			t.Fatalf("req.state = %d, want reqDone (%d)", req.state.Load(), reqDone)
+		}
+		time.Sleep(time.Millisecond)
 	}
 	r.mu.Lock()
 	paused, attached := req.futexPaused, req.futexWS != nil

@@ -506,6 +506,8 @@ func TestQuiescePreservesDeliveredFutexWake(t *testing.T) {
 				t.Fatalf("iter %d: unexpected CQE %+v when wokenCount=0", iter, cqe)
 			}
 			ResumeAfterSave(k)
+			// ResumeAfterSave re-arms paused waits on laneDrop.
+			r.registry.pool.waitIdle(blocker{})
 			n, err := fm.Wake(target, addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1)
 			if err != nil || n != 1 {
 				t.Fatalf("iter %d: post-resume Wake = (%d, %v), want (1, nil)", iter, n, err)
@@ -1449,15 +1451,13 @@ func TestQuiescePhase2WaitsRespectDeadlineAndRollback(t *testing.T) {
 		r, _ := FromFile(rfd)
 		reg := r.registry
 
-		ws := &futexWatchState{
-			stopCh:   make(chan struct{}),
-			doneCh:   make(chan struct{}),
-			finishCh: make(chan struct{}),
-		}
-		reg.registerFutexWatcher(ws)
+		// A watcher blocked in fm.WaitComplete is a tracked goroutine that
+		// quiesce waits for up to its deadline.
+		unblock := make(chan struct{})
+		reg.spawn(goroutineFutexWatcher, func() { <-unblock })
 		defer func() {
-			reg.unregisterFutexWatcher(ws)
-			close(ws.finishCh)
+			close(unblock)
+			reg.goroutines.waitIdle(blocker{})
 		}()
 
 		err = QuiesceForSave(context.Background(), k, 25*time.Millisecond)
@@ -1551,11 +1551,10 @@ func TestQuiescePhase2WaitsRespectDeadlineAndRollback(t *testing.T) {
 }
 
 // TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher verifies R-1:
-// when pauseFutexWatcherForSaveUntil times out before the live watcher exits,
-// it must NOT mark req.futexPaused and rollback must NOT spawn a second
-// watcher while the old watcher is alive (invariant: at most one live watcher
-// per request). Both post-timeout outcomes (delivered wake and no-wake re-arm)
-// are verified.
+// when quiesce times out before a paused watcher runs its continuation, req
+// is not marked futexPaused, and rollback does not re-issue req while the old
+// watcher is alive (invariant: at most one live watcher per request). Both
+// continuation outcomes (delivered wake and no-wake re-arm) are verified.
 func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 	t.Run("delivered_wake_no_duplicate_watcher", func(t *testing.T) {
 		ctx, k, _, _ := newTestEnv(t, "iouring-r1-wake")
@@ -1637,13 +1636,9 @@ func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 			close(releaseHook)
 			t.Fatal("req.futexPaused became true despite timed-out live watcher")
 		}
-		if req.futexWS != ws1 {
+		if req.futexWS != nil || ws1.cont == nil {
 			close(releaseHook)
-			t.Fatal("req.futexWS changed while old watcher ws1 was still alive")
-		}
-		if got := len(reg.snapshotFutexWatchers()); got != 1 {
-			close(releaseHook)
-			t.Fatalf("live futex watchers after timeout rollback = %d, want 1", got)
+			t.Fatal("quiesce did not detach ws1 and settle it with a pause continuation")
 		}
 		if got := issueCount.Load(); got != 0 {
 			close(releaseHook)
@@ -1661,14 +1656,14 @@ func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 		defer fm.WaitComplete(otherW, target)
 
 		close(releaseHook)
-		<-ws1.finishCh
+		reg.goroutines.waitIdle(blocker{})
 		reg.pool.waitIdle(blocker{})
 
 		if st := req.state.Load(); st != reqDone {
 			t.Fatalf("req.state after ws1 exit = %d, want reqDone (%d)", st, reqDone)
 		}
-		if got := len(reg.snapshotFutexWatchers()); got != 0 {
-			t.Fatalf("live futex watchers after ws1 exit = %d, want 0", got)
+		if got := issueCount.Load(); got != 0 {
+			t.Fatalf("delivered wake re-issued request %d times, want 0", got)
 		}
 		if n, err := fm.Wake(target, addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 1 {
 			t.Fatalf("Wake(otherW) = (%d, %v), want (1, nil)", n, err)
@@ -1747,26 +1742,32 @@ func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 			t.Fatalf("QuiesceForSave = %v, want ErrBusy", err)
 		}
 		<-hookEntered
-		if req.futexPaused || issueCount.Load() != 0 || len(reg.snapshotFutexWatchers()) != 1 {
+		if req.futexPaused || issueCount.Load() != 0 {
 			close(releaseHook)
-			t.Fatalf("state during timeout rollback: futexPaused=%v issueCount=%d watchers=%d",
-				req.futexPaused, issueCount.Load(), len(reg.snapshotFutexWatchers()))
+			t.Fatalf("state during timeout rollback: futexPaused=%v issueCount=%d",
+				req.futexPaused, issueCount.Load())
 		}
 
-		// Releasing ws1 lets it finish unqueuing, close finishCh, and then
-		// re-arm exactly one replacement watcher ws2.
+		// Releasing ws1 lets it unqueue and run its pause continuation. The
+		// quiesce has ended, so the continuation re-arms exactly one
+		// replacement watcher ws2 on laneDrop.
 		close(releaseHook)
-		<-ws1.finishCh
+		for deadline := time.Now().Add(5 * time.Second); req.state.Load() != reqWaiting; {
+			if time.Now().After(deadline) {
+				t.Fatalf("req did not re-arm after ws1 exit (state=%d)", req.state.Load())
+			}
+			time.Sleep(time.Millisecond)
+		}
 		reg.pool.waitIdle(blocker{})
 
 		if got := issueCount.Load(); got != 1 {
 			t.Fatalf("re-issue count after ws1 exit = %d, want 1", got)
 		}
-		if got := len(reg.snapshotFutexWatchers()); got != 1 {
-			t.Fatalf("live futex watchers after re-arm = %d, want 1", got)
-		}
-		if req.futexWS == nil || req.futexWS == ws1 {
-			t.Fatalf("replacement watcher not installed cleanly: futexWS=%p ws1=%p", req.futexWS, ws1)
+		r.mu.Lock()
+		ws2 := req.futexWS
+		r.mu.Unlock()
+		if ws2 == nil || ws2 == ws1 {
+			t.Fatalf("replacement watcher not installed cleanly: futexWS=%p ws1=%p", ws2, ws1)
 		}
 
 		// Subsequent FUTEX_WAKE completes req via the replacement watcher.
@@ -1780,9 +1781,7 @@ func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 			}
 			time.Sleep(time.Millisecond)
 		}
-		if got := len(reg.snapshotFutexWatchers()); got != 0 {
-			t.Fatalf("live futex watchers after completion = %d, want 0", got)
-		}
+		reg.goroutines.waitIdle(blocker{})
 	})
 }
 
@@ -1832,6 +1831,8 @@ func TestResumeAfterSaveResumesDropsBeforeRings(t *testing.T) {
 		t.Fatalf("QuiesceForSave: %v", err)
 	}
 	ResumeAfterSave(k)
+	// resumeRingActive re-issues the paused request on laneDrop.
+	reg.pool.waitIdle(blocker{})
 
 	if !ran {
 		t.Fatal("resumeRingActive did not reissue the futex-paused request")

@@ -95,6 +95,11 @@ func (c *cancelCriteria) matches(req *Request) bool {
 	if req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT {
 		return false
 	}
+	// A parked partner (ASYNC_CANCEL or TIMEOUT_REMOVE) already ran and
+	// waits only to post after its targets.
+	if req.partnerParked {
+		return false
+	}
 	state := req.state.Load()
 	if state == reqCompleting || state == reqDone {
 		return false
@@ -277,17 +282,20 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 		return Result{Err: linuxerr.ENOENT}
 	}
 
+	// A won target parked on a futex publishes from its watcher. self then
+	// parks as its partner and posts after the last such target (R2-4).
+	var p *partner
 	cancelled := 0
 	already := 0
 	for _, cand := range cands {
-		won, interrupted := cand.tryCancel(ctx, offload)
+		won, interrupted := cand.tryCancelFor(ctx, offload, self, &p)
 		if won {
 			cancelled++
 			if !cancelAll {
 				if cancelReturnsCount(cand.SQE.Opcode) {
-					return Result{Res: 1}
+					return parkedPartnerResult(p, Result{Res: 1})
 				}
-				return Result{Res: 0}
+				return parkedPartnerResult(p, Result{Res: 0})
 			}
 			continue
 		}
@@ -301,7 +309,7 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 
 	if cancelAll {
 		if cancelled > 0 {
-			return Result{Res: int32(cancelled)}
+			return parkedPartnerResult(p, Result{Res: int32(cancelled)})
 		}
 		if already > 0 {
 			return Result{Err: linuxerr.EALREADY}
@@ -470,6 +478,17 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 			for _, cand := range cands {
 				if cand.cancel(t) {
 					totalCancelled++
+					// A won futex wait stays on r.inflight until its watcher
+					// publishes it. Wait for that CQE, as Linux task work
+					// posts it before the syscall returns.
+					if cand.inRingList.Load() != 0 {
+						waitedTargets = append(waitedTargets, cand)
+						if !cancelAll {
+							singleReturnCount = cancelReturnsCount(cand.SQE.Opcode)
+							break
+						}
+						continue
+					}
 					if !cancelAll {
 						if cancelReturnsCount(cand.SQE.Opcode) {
 							return 1, nil
@@ -510,7 +529,7 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 		}
 		r.mu.Unlock()
 		if !stillPresent {
-			if cancelAll {
+			if cancelAll || singleReturnCount {
 				return totalCancelled, nil
 			}
 			return 0, nil

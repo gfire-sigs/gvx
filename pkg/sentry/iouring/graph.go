@@ -52,3 +52,23 @@ func (r *Ring) setFutexWatch(req *Request, ws *futexWatchState, paused bool) {
 	req.futexWS, req.futexPaused = ws, paused
 	r.mu.Unlock()
 }
+
+// takeFutexWatch detaches req's futex watcher and clears its pause flag,
+// and returns the watcher. The caller owns req's state.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) takeFutexWatch(req *Request) *futexWatchState {
+	if req.futexWS == nil && !req.futexPaused {
+		return nil
+	}
+	if r == nil {
+		ws := req.futexWS
+		req.futexWS, req.futexPaused = nil, false
+		return ws
+	}
+	r.mu.Lock()
+	ws := req.futexWS
+	req.futexWS, req.futexPaused = nil, false
+	r.mu.Unlock()
+	return ws
+}

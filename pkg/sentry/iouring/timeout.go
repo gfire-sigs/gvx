@@ -502,13 +502,14 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 	if immediate {
 		res := timeoutExpiryResult(etimeSuccess, false)
 		if master := lt.linkMaster; master != nil {
-			if master.cancelFromLinkTimeout(ctx) {
-				if cancelReturnsCount(master.SQE.Opcode) {
-					res = Result{Res: 1}
-				}
+			p := &partner{req: lt, res: linkTimeoutWonResult(master, res)}
+			if won, deferred := master.cancelFromLinkTimeout(ctx, p); deferred {
+				return
+			} else if won {
+				res = p.res
 			} else {
 				st := master.state.Load()
-				if st == reqCompleting || st == reqDone {
+				if st == reqCompleting || st == reqDone || master.parkedAsPartner() {
 					res = Result{Err: linuxerr.EALREADY}
 				}
 			}
@@ -575,6 +576,26 @@ func (lt *Request) claimDisarmed() bool {
 		return lt.tryWinCompletionFromIssuing()
 	}
 	return false
+}
+
+// linkTimeoutWonResult returns the result of a LINK_TIMEOUT whose expiry
+// cancelled master: res, or 1 for a master that counts cancellations.
+func linkTimeoutWonResult(master *Request, res Result) Result {
+	if cancelReturnsCount(master.SQE.Opcode) {
+		return Result{Res: 1}
+	}
+	return res
+}
+
+// finalizeMasterThen publishes the master that lt's expiry won, then lt
+// with res. If master publishes from its futex watcher, lt becomes its
+// partner, so [master, lt] still post in order (Section 2.4).
+func (lt *Request) finalizeMasterThen(ctx context.Context, master *Request, res Result) {
+	deferred := lt.ring.attachPartner(master, &partner{req: lt, res: res})
+	master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
+	if !deferred {
+		lt.finishFromIssuing(ctx, res, true)
+	}
 }
 
 // disarmedLT carries the state of a claimed LINK_TIMEOUT from its master's
@@ -701,27 +722,25 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
 		if master := req.linkMaster; master != nil {
 			st := master.state.Load()
-			if st == reqCompleting || st == reqDone {
+			if st == reqCompleting || st == reqDone || master.parkedAsPartner() {
 				res = Result{Err: linuxerr.EALREADY}
 			} else {
 				master.cancelErrno.Store(1)
 				master.cancelled.Store(1)
 				if master.tryWinCancel() {
-					if cancelReturnsCount(master.SQE.Opcode) {
-						res = Result{Res: 1}
-					}
+					res = linkTimeoutWonResult(master, res)
 					if fromTimer {
 						masterRef := r.vfsfd.TryIncRef()
 						r.registry.submitContCtx(supervisorContext(r.k), func(cctx context.Context) {
-							master.finalizeCollect(cctx, master.canceledResult(cctx, false), true, false, nil)
-							req.finishFromIssuing(cctx, res, true)
+							req.finalizeMasterThen(cctx, master, res)
 							if masterRef {
 								r.decRefNoRelease()
 							}
 						})
 						return
 					}
-					master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, nil)
+					req.finalizeMasterThen(ctx, master, res)
+					return
 				} else if wctx := master.workerCtx.Load(); wctx != nil {
 					wctx.Interrupt()
 				} else if st := master.state.Load(); st == reqCompleting || st == reqDone {
@@ -875,13 +894,28 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 	if immediate {
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
 		if ts.isLink && target.linkMaster != nil {
-			if target.linkMaster.cancelFromLinkTimeout(ic.Ctx) {
-				if cancelReturnsCount(target.linkMaster.SQE.Opcode) {
-					res = Result{Res: 1}
-				}
+			master := target.linkMaster
+			// If master publishes from its futex watcher, the CQEs post as
+			// [master, target, req(0)]: target is master's partner and req
+			// parks as target's partner. Chain req before master can
+			// publish.
+			up := &partner{req: req, pending: 2}
+			r.mu.Lock()
+			target.partner = up
+			r.mu.Unlock()
+			p := &partner{req: target, res: linkTimeoutWonResult(master, res)}
+			won, deferred := master.cancelFromLinkTimeout(ic.Ctx, p)
+			if deferred {
+				return parkedPartnerResult(up, Result{Res: 0})
+			}
+			r.mu.Lock()
+			target.partner = nil
+			r.mu.Unlock()
+			if won {
+				res = p.res
 			} else {
 				st := target.linkMaster.state.Load()
-				if st == reqCompleting || st == reqDone {
+				if st == reqCompleting || st == reqDone || master.parkedAsPartner() {
 					res = Result{Err: linuxerr.EALREADY}
 				}
 			}
