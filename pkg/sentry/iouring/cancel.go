@@ -280,12 +280,7 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 	cancelled := 0
 	already := 0
 	for _, cand := range cands {
-		var won bool
-		if offload {
-			won = cand.cancelOffload(ctx)
-		} else {
-			won = cand.cancel(ctx)
-		}
+		won, interrupted := cand.tryCancel(ctx, offload)
 		if won {
 			cancelled++
 			if !cancelAll {
@@ -296,8 +291,10 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 			}
 			continue
 		}
-		st := cand.state.Load()
-		if st != reqDone {
+		// A target this cancel interrupted was running when found, even if
+		// its worker has since completed it with -EINTR (Linux returns
+		// -EALREADY for IO_WQ_CANCEL_RUNNING).
+		if interrupted || cand.state.Load() != reqDone {
 			already++
 			if !cancelAll {
 				return Result{Err: linuxerr.EALREADY}

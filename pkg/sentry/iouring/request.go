@@ -656,30 +656,33 @@ func (req *Request) failedResult(ctx context.Context, err error, offload bool) (
 // ECANCELED (or partial progress via OpDesc.CancelResult) if cancel wins the
 // single-winner CAS into reqCompleting.
 func (req *Request) cancel(ctx context.Context) bool {
-	req.cancelled.Store(1)
-	if wctx := req.workerCtx.Load(); wctx != nil {
-		wctx.Interrupt()
-	}
-	if !req.tryWinCancel() {
-		return false
-	}
-	req.finalizeCollect(ctx, req.canceledResult(ctx, false), true, false, nil)
-	return true
+	won, _ := req.tryCancel(ctx, false)
+	return won
 }
 
 // cancelOffload cancels req and offloads follow-up draining and external
 // reference drops off the calling goroutine (Invariant B-1 / M12-B1), used
 // when SQPOLL cancels a target request inside its busy section.
 func (req *Request) cancelOffload(ctx context.Context) bool {
+	won, _ := req.tryCancel(ctx, true)
+	return won
+}
+
+// tryCancel implements cancel and cancelOffload. It also reports whether it
+// interrupted a live worker context. When the cancel loses the claim after
+// interrupting, the worker may complete req with -EINTR before the caller
+// reads its state; the target was still running when the cancel found it.
+func (req *Request) tryCancel(ctx context.Context, offload bool) (won, interrupted bool) {
 	req.cancelled.Store(1)
 	if wctx := req.workerCtx.Load(); wctx != nil {
 		wctx.Interrupt()
+		interrupted = true
 	}
 	if !req.tryWinCancel() {
-		return false
+		return false, interrupted
 	}
-	req.finalizeCollect(ctx, req.canceledResult(ctx, true), true, true, nil)
-	return true
+	req.finalizeCollect(ctx, req.canceledResult(ctx, offload), true, offload, nil)
+	return true, interrupted
 }
 
 // DeferFileDrop attaches f to req so its DecRef runs after Ring.inflightWG.Done
