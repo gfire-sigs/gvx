@@ -236,7 +236,9 @@ func (l *poolLane) submit(q int, j poolJob) {
 	l.pool.pending.Add(1)
 	l.mu.Lock()
 	l.queues[q].push(j)
-	if l.idle > 0 {
+	// Wake an idle worker only for a job that it may start now. A queueLow
+	// job that waits for maxLow would only make the worker spin back to idle.
+	if l.idle > 0 && l.runnableLocked() > 0 {
 		select {
 		case l.wakeCh <- struct{}{}:
 		default:
