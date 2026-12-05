@@ -572,11 +572,8 @@ func verifyRingsQuiesced(sctx context.Context, reg *Registry) (int64, error) {
 
 func validateSQPollForSave(sctx context.Context, sp *sqPoll) {
 	sp.mu.Lock()
-	dead := sp.stopped || sp.dead.Load() != 0
-	if dead {
-		sp.ownerTask = nil
-		sp.creatorMM = nil
-		sp.creatorFDTable = nil
+	if !sp.isLiveLocked() {
+		sp.clearCreatorPointersLocked()
 		sp.mu.Unlock()
 		return
 	}
@@ -599,6 +596,9 @@ func validateSQPollForSave(sctx context.Context, sp *sqPoll) {
 			invalid = true
 		}
 	}
+	if !invalid && sp.creatorExecedWithMM(m) {
+		invalid = true
+	}
 	if invalid {
 		sp.dead.Store(1)
 		sp.mu.Lock()
@@ -608,9 +608,7 @@ func validateSQPollForSave(sctx context.Context, sp *sqPoll) {
 			sp.stopClosed = true
 			close(sp.stopCh)
 		}
-		sp.ownerTask = nil
-		sp.creatorMM = nil
-		sp.creatorFDTable = nil
+		sp.clearCreatorPointersLocked()
 		sp.mu.Unlock()
 	}
 }
@@ -816,10 +814,8 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 			sp.sctx = sctx
 			sp.dropCtx = sqPollDropCtx{Context: sctx, sp: sp}
 			sp.mu.Lock()
-			if sp.stopped || sp.dead.Load() != 0 {
-				sp.ownerTask = nil
-				sp.creatorMM = nil
-				sp.creatorFDTable = nil
+			if !sp.isLiveLocked() {
+				sp.clearCreatorPointersLocked()
 			}
 			sp.mu.Unlock()
 		}

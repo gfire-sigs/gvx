@@ -104,25 +104,25 @@ type sqPoll struct {
 	sctx    context.Context `state:"nosave"`
 	dropCtx context.Context `state:"nosave"`
 
-	// Immutable creator identity metadata captured at io_uring_setup.
-	// creatorMM and creatorFDTable are stored without long-lived references so
-	// no reference cycle prevents Ring.Release on close, exit, or execve; each
-	// batch or async request acquires temporary references via IncUsers or
-	// TryIncRef. creatorFSContext, creatorMntNS, creatorUTSNS, creatorIPCNS,
-	// and creatorNetNS hold real references for the life of sqPoll (none
-	// references Ring or FDTable) so unshare never drops the creator's chroot,
-	// cwd, umask, or namespaces while SQPOLL is live (BL-1).
-	creatorTG        *kernel.ThreadGroup
-	creatorPIDNS     *kernel.PIDNamespace
-	creatorUTSNS     *kernel.UTSNamespace
-	creatorIPCNS     *kernel.IPCNamespace
-	creatorNetNS     *inet.Namespace
-	creatorCreds     *auth.Credentials
-	creatorLimits    *limits.LimitSet
-	creatorFutex     *futex.Manager
-	creatorMemCgID   uint32
-	creatorTGID      int32
-	creatorMM        *mm.MemoryManager
+	// Creator identity metadata captured at io_uring_setup. All fields except
+	// creatorMM and creatorFDTable are immutable. Those two hold no long-lived
+	// references, avoiding Ring.Release cycles; batches borrow temporary refs.
+	// A permanent stop clears both pointers under mu (sqPoll.snapshot).
+	// creatorFSContext, creatorMntNS, creatorUTSNS, creatorIPCNS, and
+	// creatorNetNS hold real references for the life of sqPoll (BL-1).
+	creatorTG      *kernel.ThreadGroup
+	creatorPIDNS   *kernel.PIDNamespace
+	creatorUTSNS   *kernel.UTSNamespace
+	creatorIPCNS   *kernel.IPCNamespace
+	creatorNetNS   *inet.Namespace
+	creatorCreds   *auth.Credentials
+	creatorLimits  *limits.LimitSet
+	creatorFutex   *futex.Manager
+	creatorMemCgID uint32
+	creatorTGID    int32
+	// +checklocks:mu
+	creatorMM *mm.MemoryManager
+	// +checklocks:mu
 	creatorFDTable   *kernel.FDTable
 	creatorFSContext *kernel.FSContext
 	creatorMntNS     *vfs.MountNamespace
@@ -138,7 +138,7 @@ type sqPoll struct {
 	busyWG sync.WaitGroup `state:"nosave"`
 
 	// mu is a leaf lock guarding started, stopped, paused, stopClosed,
-	// pauseClosed, capReleased, and ownerTask.
+	// pauseClosed, capReleased, ownerTask, creatorMM, creatorFDTable, and gen.
 	mu sync.Mutex `state:"nosave"`
 	// +checklocks:mu
 	started bool
@@ -162,6 +162,86 @@ type sqPoll struct {
 	//
 	// +checklocks:mu
 	pollerActive int `state:"nosave"`
+	// +checklocks:mu
+	gen uint64 `state:"nosave"`
+
+	// creatorExecedOverride is set only by package unit tests running without a
+	// platform-backed task image.
+	creatorExecedOverride func(*mm.MemoryManager) bool `state:"nosave"`
+}
+
+// sqIdentity is a consistent snapshot of an SQPOLL poller's creator identity
+// and liveness taken under sqPoll.mu.
+type sqIdentity struct {
+	mm      *mm.MemoryManager
+	fdTable *kernel.FDTable
+	gen     uint64
+	live    bool
+}
+
+// +checklocks:sp.mu
+func (sp *sqPoll) isLiveLocked() bool {
+	return !sp.stopped && sp.dead.Load() == 0
+}
+
+// +checklocks:sp.mu
+func (sp *sqPoll) snapshotLocked() sqIdentity {
+	if !sp.isLiveLocked() {
+		return sqIdentity{gen: sp.gen}
+	}
+	return sqIdentity{
+		mm:      sp.creatorMM,
+		fdTable: sp.creatorFDTable,
+		gen:     sp.gen,
+		live:    true,
+	}
+}
+
+// snapshot returns a consistent view of sp's creator identity and liveness.
+//
+// +checklocksexclude:sp.mu
+func (sp *sqPoll) snapshot() sqIdentity {
+	if sp == nil {
+		return sqIdentity{}
+	}
+	sp.mu.Lock()
+	snap := sp.snapshotLocked()
+	sp.mu.Unlock()
+	return snap
+}
+
+// +checklocks:sp.mu
+func (sp *sqPoll) clearCreatorPointersLocked() {
+	sp.ownerTask = nil
+	sp.creatorMM = nil
+	sp.creatorFDTable = nil
+	sp.gen++
+}
+
+// matchesTaskSelf reports whether calling task t (on its own goroutine) shares
+// this live snapshot's non-nil MemoryManager and FDTable.
+func (id sqIdentity) matchesTaskSelf(t *kernel.Task) bool {
+	if t == nil || !id.live || id.mm == nil || id.fdTable == nil {
+		return false
+	}
+	return t.MemoryManager() == id.mm && t.FDTable() == id.fdTable
+}
+
+// matchesTaskOther reports whether another task cand shares this live
+// snapshot's non-nil MemoryManager and FDTable.
+func (id sqIdentity) matchesTaskOther(cand *kernel.Task) bool {
+	if cand == nil || !id.live || id.mm == nil || id.fdTable == nil {
+		return false
+	}
+	var (
+		curMM  *mm.MemoryManager
+		curFDT *kernel.FDTable
+	)
+	cand.WithMuLocked(func(t *kernel.Task) {
+		curMM = t.MemoryManager()
+		curFDT = t.FDTable()
+	})
+	return curMM == id.mm && curFDT == id.fdTable
 }
 
 // afterLoad initializes only sp's own channels and pause flags (M-4).
@@ -174,6 +254,7 @@ func (sp *sqPoll) afterLoad(_ goctx.Context) {
 	sp.mu.Lock()
 	if sp.stopped || sp.dead.Load() != 0 {
 		sp.stopped = true
+		sp.gen++
 		sp.stopClosed = true
 		close(sp.stopCh)
 		sp.pauseClosed = true
@@ -592,6 +673,7 @@ func (r *Ring) signalSQPollStop() (started bool, done chan struct{}) {
 		sp.stopClosed = true
 		close(sp.stopCh)
 	}
+	sp.gen++
 	if sp.pollerActive == 0 {
 		sp.clearCreatorPointersLocked()
 	}
@@ -601,17 +683,6 @@ func (r *Ring) signalSQPollStop() (started bool, done chan struct{}) {
 
 	r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
 	return started, done
-}
-
-// clearCreatorPointersLocked clears the non-owning creator pointers of a
-// permanently stopped poller that no longer runs, so checkpoint never
-// serializes a torn-down MemoryManager or FDTable (M-7).
-//
-// +checklocks:sp.mu
-func (sp *sqPoll) clearCreatorPointersLocked() {
-	sp.ownerTask = nil
-	sp.creatorMM = nil
-	sp.creatorFDTable = nil
 }
 
 // testReleaseCreatorRefsHook, when set by package tests, runs at the start of
@@ -703,13 +774,23 @@ func (r *Ring) onSQPollTaskExit(ctx context.Context, t *kernel.Task) {
 	}
 
 	// Reassign task-bound owner if t was the current owner.
-	var fallback *kernel.Task
+	var (
+		fallback *kernel.Task
+		snap     sqIdentity
+	)
 	if sp.creatorTG != nil && t.ThreadGroup() == sp.creatorTG {
-		fallback = sp.findLiveTGTaskExcluding(t)
+		snap = sp.snapshot()
+		if snap.live {
+			fallback = sp.findLiveTGTaskExcluding(t, snap)
+		}
 	}
 	sp.mu.Lock()
 	if sp.ownerTask == t {
-		sp.ownerTask = fallback
+		if sp.isLiveLocked() && sp.gen == snap.gen {
+			sp.ownerTask = fallback
+		} else {
+			sp.ownerTask = nil
+		}
 	}
 	sp.mu.Unlock()
 
@@ -736,46 +817,8 @@ func (r *Ring) onSQPollTaskExec(ctx context.Context, t *kernel.Task) {
 	}
 }
 
-// taskMatchesCreatorSelf reports whether calling task t (running on its own
-// goroutine) shares the creator's MemoryManager and FDTable.
-func (sp *sqPoll) taskMatchesCreatorSelf(t *kernel.Task) bool {
-	if sp == nil || t == nil {
-		return false
-	}
-	if sp.creatorMM != nil && t.MemoryManager() != sp.creatorMM {
-		return false
-	}
-	if sp.creatorFDTable != nil && t.FDTable() != sp.creatorFDTable {
-		return false
-	}
-	return true
-}
-
-// taskMatchesCreatorOther safely reports whether another task cand shares the
-// creator's MemoryManager and FDTable.
-func (sp *sqPoll) taskMatchesCreatorOther(cand *kernel.Task) bool {
-	if sp == nil || cand == nil {
-		return false
-	}
-	var (
-		curMM  *mm.MemoryManager
-		curFDT *kernel.FDTable
-	)
-	cand.WithMuLocked(func(t *kernel.Task) {
-		curMM = t.MemoryManager()
-		curFDT = t.FDTable()
-	})
-	if sp.creatorMM != nil && curMM != sp.creatorMM {
-		return false
-	}
-	if sp.creatorFDTable != nil && curFDT != sp.creatorFDTable {
-		return false
-	}
-	return true
-}
-
-func (sp *sqPoll) findLiveTGTaskExcluding(exclude *kernel.Task) *kernel.Task {
-	if sp.creatorTG == nil {
+func (sp *sqPoll) findLiveTGTaskExcluding(exclude *kernel.Task, snap sqIdentity) *kernel.Task {
+	if sp == nil || sp.creatorTG == nil || !snap.live || snap.mm == nil || snap.fdTable == nil {
 		return nil
 	}
 	var cands []*kernel.Task
@@ -787,17 +830,23 @@ func (sp *sqPoll) findLiveTGTaskExcluding(exclude *kernel.Task) *kernel.Task {
 		return true
 	})
 	for _, cand := range cands {
-		if cand.ExitState() == kernel.TaskExitNone && sp.taskMatchesCreatorOther(cand) {
+		if cand.ExitState() == kernel.TaskExitNone && snap.matchesTaskOther(cand) {
 			return cand
 		}
 	}
 	return nil
 }
 
-// creatorExeced reports whether the creator thread group replaced its address
-// space through execve.
-func (sp *sqPoll) creatorExeced() bool {
-	if sp == nil || sp.creatorTG == nil || sp.creatorMM == nil {
+// creatorExecedWithMM reports whether the creator thread group replaced
+// creatorMM through execve.
+func (sp *sqPoll) creatorExecedWithMM(creatorMM *mm.MemoryManager) bool {
+	if sp == nil {
+		return false
+	}
+	if sp.creatorExecedOverride != nil {
+		return sp.creatorExecedOverride(creatorMM)
+	}
+	if sp.creatorTG == nil || creatorMM == nil {
 		return false
 	}
 	leader := sp.creatorTG.Leader()
@@ -808,7 +857,22 @@ func (sp *sqPoll) creatorExeced() bool {
 	leader.WithMuLocked(func(t *kernel.Task) {
 		curMM = t.MemoryManager()
 	})
-	return curMM != nil && curMM != sp.creatorMM
+	return curMM != nil && curMM != creatorMM
+}
+
+// creatorExeced reports whether the creator thread group replaced its address
+// space through execve.
+//
+// +checklocksexclude:sp.mu
+func (sp *sqPoll) creatorExeced() bool {
+	if sp == nil || sp.creatorTG == nil {
+		return false
+	}
+	snap := sp.snapshot()
+	if !snap.live || snap.mm == nil {
+		return false
+	}
+	return sp.creatorExecedWithMM(snap.mm)
 }
 
 func (sp *sqPoll) isStopping() bool {
@@ -830,14 +894,21 @@ func (sp *sqPoll) isStoppingCh(stopCh, pauseCh <-chan struct{}) bool {
 }
 
 func (sp *sqPoll) enterBusy() bool {
+	_, ok := sp.enterBusySnapshot()
+	return ok
+}
+
+// +checklocksexclude:sp.mu
+func (sp *sqPoll) enterBusySnapshot() (sqIdentity, bool) {
 	sp.mu.Lock()
-	if sp.stopped || sp.paused {
+	if sp.stopped || sp.paused || sp.dead.Load() != 0 {
 		sp.mu.Unlock()
-		return false
+		return sqIdentity{}, false
 	}
+	snap := sp.snapshotLocked()
 	sp.busyWG.Add(1)
 	sp.mu.Unlock()
-	return true
+	return snap, true
 }
 
 func (sp *sqPoll) leaveBusy() {
@@ -879,15 +950,28 @@ func drainSignal(ch <-chan struct{}) {
 // resolveOwnerTask returns the current live task for task-bound SQPOLL
 // operations, falling back to any non-exiting sibling in the creator thread
 // group sharing the creator's MemoryManager and FDTable.
+//
+// +checklocksexclude:sp.mu
 func (sp *sqPoll) resolveOwnerTask() *kernel.Task {
+	if sp == nil {
+		return nil
+	}
 	sp.mu.Lock()
+	snap := sp.snapshotLocked()
 	owner := sp.ownerTask
 	sp.mu.Unlock()
-	if owner != nil && owner.ExitState() == kernel.TaskExitNone && sp.taskMatchesCreatorOther(owner) {
+	if !snap.live {
+		return nil
+	}
+	if owner != nil && owner.ExitState() == kernel.TaskExitNone && snap.matchesTaskOther(owner) {
 		return owner
 	}
-	fallback := sp.findLiveTGTaskExcluding(nil)
+	fallback := sp.findLiveTGTaskExcluding(nil, snap)
 	sp.mu.Lock()
+	if !sp.isLiveLocked() || sp.gen != snap.gen {
+		sp.mu.Unlock()
+		return nil
+	}
 	if sp.ownerTask == owner {
 		sp.ownerTask = fallback
 	}
@@ -899,22 +983,28 @@ func (sp *sqPoll) resolveOwnerTask() *kernel.Task {
 // adoptOwnerTask installs t as the task-bound owner only when t shares the
 // creator's MemoryManager and FDTable (MJ-1). A foreign task never becomes the
 // owner for task-bound SQPOLL requests.
+//
+// +checklocksexclude:sp.mu
 func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 	if sp == nil || t == nil {
 		return
 	}
-	compatible := sp.taskMatchesCreatorSelf(t)
-
 	sp.mu.Lock()
-	if sp.stopped {
-		sp.mu.Unlock()
-		return
-	}
+	snap := sp.snapshotLocked()
 	owner := sp.ownerTask
 	sp.mu.Unlock()
+	sp.adoptOwnerTaskWithSnap(t, snap, owner)
+}
+
+// +checklocksexclude:sp.mu
+func (sp *sqPoll) adoptOwnerTaskWithSnap(t *kernel.Task, snap sqIdentity, owner *kernel.Task) {
+	if sp == nil || t == nil || !snap.live {
+		return
+	}
+	compatible := snap.matchesTaskSelf(t)
 
 	ownerValid := owner != nil && owner.ExitState() == kernel.TaskExitNone &&
-		((owner == t && compatible) || (owner != t && sp.taskMatchesCreatorOther(owner)))
+		((owner == t && compatible) || (owner != t && snap.matchesTaskOther(owner)))
 	if ownerValid {
 		return
 	}
@@ -923,11 +1013,11 @@ func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 	if compatible {
 		fallback = t
 	} else {
-		fallback = sp.findLiveTGTaskExcluding(nil)
+		fallback = sp.findLiveTGTaskExcluding(nil, snap)
 	}
 
 	sp.mu.Lock()
-	if !sp.stopped && sp.ownerTask == owner {
+	if sp.isLiveLocked() && sp.gen == snap.gen && sp.ownerTask == owner {
 		sp.ownerTask = fallback
 	}
 	sp.mu.Unlock()
@@ -944,24 +1034,26 @@ func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
 // the SQPOLL busy section (Invariant B-1a). Parking an unadoptable request
 // would race with an entering foreign peer that checks before the poller parks
 // it, stranding the peer in Ring.Wait indefinitely.
+// +checklocksexclude:sp.mu
 func (sp *sqPoll) enqueueTaskBound(req *Request) {
 	r := sp.ring
-	if sp.dead.Load() != 0 || req.cancelled.Load() != 0 {
+	if !sp.snapshot().live || req.cancelled.Load() != 0 {
 		req.finishFromIssuingTimer(sp.sctx, req.canceledResult(sp.sctx, true))
 		return
 	}
 	owner := sp.resolveOwnerTask()
 	if owner == nil {
 		sp.mu.Lock()
-		if !sp.stopped && sp.ownerTask != nil && sp.ownerTask.ExitState() == kernel.TaskExitNone {
+		snap := sp.snapshotLocked()
+		if snap.live && sp.ownerTask != nil && sp.ownerTask.ExitState() == kernel.TaskExitNone {
 			owner = sp.ownerTask
 		}
 		sp.mu.Unlock()
-		if owner != nil && !sp.taskMatchesCreatorOther(owner) {
+		if owner != nil && !snap.matchesTaskOther(owner) {
 			owner = nil
 		}
 	}
-	if owner == nil || sp.dead.Load() != 0 {
+	if owner == nil || !sp.snapshot().live {
 		req.finishFromIssuingTimer(sp.sctx, req.canceledResult(sp.sctx, true))
 		return
 	}
@@ -990,9 +1082,49 @@ func (sp *sqPoll) enqueueTaskBound(req *Request) {
 }
 
 // borrowBatch acquires temporary references to the creator's MemoryManager and
-// FDTable for one SQPOLL submission pass.
+// FDTable for one SQPOLL submission pass. When dead is true, batch may still
+// be non-nil to carry borrowed references that the caller must release via
+// batch.releaseAll strictly after leaving busyWG.
+//
+// +checklocksexclude:sp.mu
 func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
-	if sp.creatorExeced() {
+	var (
+		snap      sqIdentity
+		borrowedM *mm.MemoryManager
+		borrowedF *kernel.FDTable
+		mmFailed  bool
+	)
+	sp.mu.Lock()
+	snap = sp.snapshotLocked()
+	if snap.live {
+		if snap.mm != nil {
+			if snap.mm.IncUsers() {
+				borrowedM = snap.mm
+			} else {
+				mmFailed = true
+			}
+		}
+		if !mmFailed && snap.fdTable != nil && snap.fdTable.TryIncRef() {
+			borrowedF = snap.fdTable
+		}
+	}
+	sp.mu.Unlock()
+
+	if !snap.live {
+		return nil, true
+	}
+	if sp.creatorExecedWithMM(snap.mm) {
+		if borrowedF != nil || borrowedM != nil {
+			return &sqPollBatch{
+				sp:      sp,
+				sctx:    sp.sctx,
+				mm:      borrowedM,
+				fdTable: borrowedF,
+			}, true
+		}
+		return nil, true
+	}
+	if mmFailed && sp.creatorTG != nil && !sp.creatorTG.HasNonExitingTasks() {
 		return nil, true
 	}
 
@@ -1011,20 +1143,11 @@ func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
 	}
 
 	b := &sqPollBatch{
-		sp:   sp,
-		sctx: sp.sctx,
-		ctx:  newWorkerContext(&baseID),
-	}
-
-	if sp.creatorMM != nil {
-		if sp.creatorMM.IncUsers() {
-			b.mm = sp.creatorMM
-		} else if sp.creatorExeced() || (sp.creatorTG != nil && !sp.creatorTG.HasNonExitingTasks()) {
-			return nil, true
-		}
-	}
-	if sp.creatorFDTable != nil && sp.creatorFDTable.TryIncRef() {
-		b.fdTable = sp.creatorFDTable
+		sp:      sp,
+		sctx:    sp.sctx,
+		ctx:     newWorkerContext(&baseID),
+		mm:      borrowedM,
+		fdTable: borrowedF,
 	}
 	return b, false
 }
@@ -1203,23 +1326,32 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 	r := sp.ring
 	defer func() {
 		sp.clearBacklogParked()
-		sp.mu.Lock()
-		isStopped := sp.stopped || sp.dead.Load() != 0
-		sp.pollerActive--
-		if sp.stopped && sp.pollerActive == 0 {
-			// No batch can run now: every enterBusy runs on a poller
-			// goroutine, and this was the last one (M-7).
-			sp.clearCreatorPointersLocked()
-		}
-		sp.mu.Unlock()
 		wasPaused := false
 		select {
 		case <-pauseCh:
 			wasPaused = true
 		default:
 		}
-		if !wasPaused || isStopped {
+		sp.mu.Lock()
+		isStopped := sp.stopped || sp.dead.Load() != 0
+		markDead := !wasPaused || isStopped
+		sp.pollerActive--
+		if markDead {
 			sp.dead.Store(1)
+			sp.stopped = true
+			if !sp.stopClosed {
+				sp.stopClosed = true
+				close(sp.stopCh)
+			}
+			sp.gen++
+		}
+		if sp.stopped && sp.pollerActive == 0 {
+			// No batch can run now: every enterBusy runs on a poller
+			// goroutine, and this was the last one (M-7).
+			sp.clearCreatorPointersLocked()
+		}
+		sp.mu.Unlock()
+		if markDead {
 			r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
 		}
 		r.registry.decSQPollActive()
@@ -1307,10 +1439,11 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 		// Phase 3 (Idle): store IORING_SQ_NEED_WAKEUP, re-test sq.tail once to
 		// eliminate the lost-submission window, and block until woken, paused,
 		// or stopped.
-		if !sp.enterBusy() {
+		snap, ok := sp.enterBusySnapshot()
+		if !ok {
 			return
 		}
-		if sp.creatorExeced() {
+		if sp.creatorExecedWithMM(snap.mm) {
 			sp.leaveBusy()
 			return
 		}
@@ -1386,14 +1519,15 @@ var testSQPollBusyHook func()
 
 func (sp *sqPoll) consumeOnce(stopCh, pauseCh <-chan struct{}) (submitted int, progressed bool, backlogFull bool, dead bool) {
 	r := sp.ring
-	if !sp.enterBusy() {
+	snap, ok := sp.enterBusySnapshot()
+	if !ok {
 		return 0, false, false, true
 	}
 	if h := testSQPollBusyHook; h != nil {
 		h()
 	}
 	if !r.hasPendingSQ() {
-		if sp.creatorExeced() {
+		if sp.creatorExecedWithMM(snap.mm) {
 			sp.leaveBusy()
 			return 0, false, false, true
 		}
@@ -1408,8 +1542,14 @@ func (sp *sqPoll) consumeOnce(stopCh, pauseCh <-chan struct{}) (submitted int, p
 
 	batch, isDead := sp.borrowBatch()
 	if isDead {
-		sp.leaveBusy()
-		r.vfsfd.DecRef(sp.dropCtx)
+		if batch != nil {
+			batch.ringRef = true
+			sp.leaveBusy()
+			batch.releaseAll()
+		} else {
+			sp.leaveBusy()
+			r.vfsfd.DecRef(sp.dropCtx)
+		}
 		return 0, false, false, true
 	}
 	batch.ringRef = true
@@ -1491,10 +1631,11 @@ func (sp *sqPoll) pollUntilIdle(timerPtr **time.Timer, idleStart time.Time, stop
 		case <-pauseCh:
 			return false, true
 		case <-sp.wakeCh:
-			if !sp.enterBusy() {
+			snap, ok := sp.enterBusySnapshot()
+			if !ok {
 				return false, true
 			}
-			if sp.creatorExeced() {
+			if sp.creatorExecedWithMM(snap.mm) {
 				sp.leaveBusy()
 				return false, true
 			}
@@ -1505,10 +1646,11 @@ func (sp *sqPoll) pollUntilIdle(timerPtr **time.Timer, idleStart time.Time, stop
 			}
 			deadline = time.Now().Add(sp.idleDur)
 		case <-(*timerPtr).C:
-			if !sp.enterBusy() {
+			snap, ok := sp.enterBusySnapshot()
+			if !ok {
 				return false, true
 			}
-			if sp.creatorExeced() {
+			if sp.creatorExecedWithMM(snap.mm) {
 				sp.leaveBusy()
 				return false, true
 			}
@@ -1537,15 +1679,19 @@ func (r *Ring) EnterSQPoll(t *kernel.Task, toSubmit uint32, flags uint32) (int, 
 	if flushed > 0 {
 		sp.wake()
 	}
-	sp.adoptOwnerTask(t)
 
-	if sp.creatorExeced() {
+	sp.mu.Lock()
+	snap := sp.snapshotLocked()
+	owner := sp.ownerTask
+	sp.mu.Unlock()
+	if !snap.live {
+		return 0, linuxerr.EOWNERDEAD
+	}
+	if sp.creatorExecedWithMM(snap.mm) {
 		r.stopSQPollNoWait()
 		return 0, linuxerr.EOWNERDEAD
 	}
-	if sp.dead.Load() != 0 {
-		return 0, linuxerr.EOWNERDEAD
-	}
+	sp.adoptOwnerTaskWithSnap(t, snap, owner)
 
 	if flags&linux.IORING_ENTER_SQ_WAKEUP != 0 {
 		sp.wake()
@@ -1579,11 +1725,12 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 		if closed {
 			return true, linuxerr.EBADF
 		}
-		if sp.creatorExeced() {
-			r.stopSQPollNoWait()
+		snap := sp.snapshot()
+		if !snap.live {
 			return true, linuxerr.EOWNERDEAD
 		}
-		if sp.dead.Load() != 0 {
+		if sp.creatorExecedWithMM(snap.mm) {
+			r.stopSQPollNoWait()
 			return true, linuxerr.EOWNERDEAD
 		}
 		if r.sqHasSpace() {
