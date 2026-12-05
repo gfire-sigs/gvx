@@ -1019,7 +1019,9 @@ func (sp *sqPoll) enqueueTaskBound(req *Request) {
 }
 
 // borrowBatch acquires temporary references to the creator's MemoryManager and
-// FDTable for one SQPOLL submission pass.
+// FDTable for one SQPOLL submission pass. When dead is true, batch may still
+// be non-nil to carry borrowed references that the caller must release via
+// batch.releaseAll strictly after leaving busyWG.
 //
 // +checklocksexclude:sp.mu
 func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
@@ -1049,11 +1051,13 @@ func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
 		return nil, true
 	}
 	if sp.creatorExecedWithMM(snap.mm) {
-		if borrowedF != nil {
-			borrowedF.DecRef(sp.sctx)
-		}
-		if borrowedM != nil {
-			borrowedM.DecUsers(sp.sctx)
+		if borrowedF != nil || borrowedM != nil {
+			return &sqPollBatch{
+				sp:      sp,
+				sctx:    sp.sctx,
+				mm:      borrowedM,
+				fdTable: borrowedF,
+			}, true
 		}
 		return nil, true
 	}
@@ -1435,8 +1439,14 @@ func (sp *sqPoll) consumeOnce(stopCh, pauseCh <-chan struct{}) (submitted int, p
 
 	batch, isDead := sp.borrowBatch()
 	if isDead {
-		sp.leaveBusy()
-		r.vfsfd.DecRef(sp.dropCtx)
+		if batch != nil {
+			batch.ringRef = true
+			sp.leaveBusy()
+			batch.releaseAll()
+		} else {
+			sp.leaveBusy()
+			r.vfsfd.DecRef(sp.dropCtx)
+		}
 		return 0, false, false, true
 	}
 	batch.ringRef = true
