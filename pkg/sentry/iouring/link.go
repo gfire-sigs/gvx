@@ -1464,7 +1464,8 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 // so admission cannot refuse it. Classification can block in Stat after the
 // batch started, while the creator thread group execs or exits. Once SQPOLL
 // admission is closed, cur is refused if it would borrow the batch's creator
-// memory manager or descriptor table, or if revokedLocked refuses it. A
+// memory manager or descriptor table, if it holds a transient pin such as the
+// fixed-buffer bufMM that Prep takes, or if revokedLocked refuses it. A
 // request without such needs, such as a NOP, still issues.
 //
 // +checklocksexclude:r.mu
@@ -1472,7 +1473,7 @@ func (r *Ring) sqPollInlineRevoked(sub *sqPollBatch, cur *Request, needMM bool) 
 	if sub == nil || r.sqPollAdmissionClosed.Load() == 0 {
 		return false
 	}
-	if !cur.idCaptured && (needMM || cur.desc.Caps&OpCapNeedFDTable != 0) {
+	if !cur.idCaptured && (needMM || cur.desc.Caps&OpCapNeedFDTable != 0 || cur.pinsProcess()) {
 		return true
 	}
 	r.mu.Lock()
