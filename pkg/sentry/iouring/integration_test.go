@@ -373,8 +373,14 @@ func TestIntegrationTaskWorkNotifyDrainedBeforeRelease(t *testing.T) {
 
 	r.incPendingTaskWork()
 	r.scheduleTaskWorkNotify()
+	// Release does not wait for the notifier: the notifier's teardown
+	// reference releases the ring when it returns.
 	fd.DecRef(ctx)
+	waitRingTeardown(t, r.registry)
 	if got := r.registry.ringCount(); got != 0 {
-		t.Fatalf("ringCount after DecRef = %d, want 0 (Release must not be delayed by runTaskWorkNotify)", got)
+		t.Fatalf("ringCount after teardown = %d, want 0", got)
+	}
+	if r.mem.released.Load() == 0 {
+		t.Fatal("ring memory not released after teardown")
 	}
 }

@@ -77,18 +77,19 @@ func init() {
 // file reference (r.vfsfd.TryIncRef) after enterBusy succeeds and releases it
 // only as the last step of batch.releaseAll after leaveBusy, so no nested
 // DecRef inside busyWG or during external-drop teardown can drop the last ring
-// reference. Release identifies the poller goroutine by context identity
-// (sqPollDropCtx) rather than a shared flag: only a transitive Release invoked
-// by the poller's own final DecRef skips waiting on <-sp.done; every external
-// caller waits on both busyWG.Wait and <-sp.done. Inline opcodes under SQPOLL
-// also defer external file/MM drops and offload target completions as defense
-// in depth.
+// reference. The poller goroutine holds a teardown reference from its spawn
+// until its run exit defer (T-1), so Release never waits for it: Release and
+// every other stopper except Shutdown call stopSQPollNoWait, and the exit
+// defer clears the creator pointers. Inline opcodes under SQPOLL also defer
+// external file/MM drops and offload target completions as defense in depth.
 //
 // Callers of sqPoll lifecycle helpers:
 //   - validateAndInitSQPoll: New (ring.go)
 //   - Ring.startSQPoll: New (ring.go), registerEnableRings (register.go)
-//   - Ring.stopSQPoll: Ring.Release (ring.go), onSQPollTaskExit,
+//   - Ring.stopSQPoll: Shutdown (save.go)
+//   - Ring.stopSQPollNoWait: Ring.Release (ring.go), onSQPollTaskExit,
 //     onSQPollTaskExec, EnterSQPoll, waitSQSpace (sqpoll.go)
+//   - Ring.signalSQPollStop: Ring.stopSQPoll, Ring.stopSQPollNoWait
 //   - Ring.releaseSQPollResources: Ring.Release (ring.go)
 //   - Ring.onSQPollTaskExit: onTaskExit (exit.go)
 //   - Ring.onSQPollTaskExec: onTaskExec (exit.go)
@@ -153,6 +154,12 @@ type sqPoll struct {
 	capReleased bool
 	// +checklocks:mu
 	ownerTask *kernel.Task
+	// pollerRunning is true from the spawn of a poller goroutine until its
+	// run exit defer. Whichever of a stopper and that defer sees the poller
+	// stopped and not running clears the creator pointers (M-7).
+	//
+	// +checklocks:mu
+	pollerRunning bool `state:"nosave"`
 }
 
 // afterLoad initializes only sp's own channels and pause flags (M-4).
@@ -452,7 +459,10 @@ func (r *Ring) startSQPoll() {
 		return
 	}
 	sp.started = true
+	sp.pollerRunning = true
 	stopCh, pauseCh, done := sp.stopCh, sp.pauseCh, sp.done
+	// The poller holds a teardown reference until run exits (T-1).
+	r.teardownRefs.Add(1)
 	sp.mu.Unlock()
 
 	r.registry.incSQPollActive()
@@ -508,7 +518,9 @@ func (r *Ring) resumeSQPoll() {
 	sp.pauseCh = make(chan struct{})
 	sp.pauseClosed = false
 	sp.done = make(chan struct{})
+	sp.pollerRunning = true
 	stopCh, pauseCh, done := sp.stopCh, sp.pauseCh, sp.done
+	r.teardownRefs.Add(1)
 	sp.mu.Unlock()
 
 	r.registry.incSQPollActive()
@@ -516,8 +528,8 @@ func (r *Ring) resumeSQPoll() {
 }
 
 // stopSQPoll signals the SQPOLL goroutine to exit and waits until it can no
-// longer touch Ring memory. Every caller other than the poller's own final
-// batch DecRef (identified by sqPollDropCtx) waits for <-sp.done as well.
+// longer touch Ring memory. Only Shutdown calls it: every other stopper uses
+// stopSQPollNoWait.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
@@ -527,7 +539,49 @@ func (r *Ring) stopSQPoll(ctx context.Context) {
 	if sp == nil {
 		return
 	}
-	waitFull := sqPollFromDropCtx(ctx) != sp
+	started, done := r.signalSQPollStop()
+	if !started {
+		return
+	}
+	sp.busyWG.Wait()
+	if sqPollFromDropCtx(ctx) != sp {
+		<-done
+	}
+}
+
+// stopSQPollNoWait signals the SQPOLL poller to stop without waiting for it
+// and starts no goroutine. Release, creator exit and execve, and
+// io_uring_enter after a creator execve call it: a poller batch may be
+// blocked in a host call (a classification Stat, an opcode body, or a
+// deferred file drop), and a task goroutine that waited would hold up
+// Kernel.Pause. The poller clears the creator pointers and drops its
+// teardown reference in its run exit defer.
+//
+// L-1: the dead creator's MemoryManager and FDTable stay pinned only by the
+// running batch (borrowBatch IncUsers and TryIncRef). releaseAll drops both
+// before the poller exits, and no new batch starts after the stop, so the pin
+// lasts no longer than the host call already in progress, as for a worker.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) stopSQPollNoWait() {
+	r.signalSQPollStop()
+}
+
+// signalSQPollStop marks the SQPOLL poller dead, closes its stop channel, and
+// wakes SQ-space waiters without waiting for the poller. If no poller
+// goroutine runs, it clears the creator pointers itself (M-7). It is
+// idempotent.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) signalSQPollStop() (started bool, done chan struct{}) {
+	sp := r.sqPoll
+	if sp == nil {
+		return false, nil
+	}
 	sp.dead.Store(1)
 
 	sp.mu.Lock()
@@ -536,34 +590,32 @@ func (r *Ring) stopSQPoll(ctx context.Context) {
 		sp.stopClosed = true
 		close(sp.stopCh)
 	}
-	started := sp.started
-	done := sp.done
+	if !sp.pollerRunning {
+		sp.clearCreatorPointersLocked()
+	}
+	started = sp.started
+	done = sp.done
 	sp.mu.Unlock()
 
 	r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
-	if !started {
-		return
-	}
-	sp.busyWG.Wait()
-	if waitFull {
-		<-done
-	}
-	// Once the poller is permanently stopped and exited, clear non-owning
-	// creator pointers so checkpoint never serializes a torn-down MM or
-	// FDTable (M-7).
-	if waitFull {
-		sp.mu.Lock()
-		sp.ownerTask = nil
-		sp.creatorMM = nil
-		sp.creatorFDTable = nil
-		sp.mu.Unlock()
-	}
+	return started, done
+}
+
+// clearCreatorPointersLocked clears the non-owning creator pointers of a
+// permanently stopped poller that no longer runs, so checkpoint never
+// serializes a torn-down MemoryManager or FDTable (M-7).
+//
+// +checklocks:sp.mu
+func (sp *sqPoll) clearCreatorPointersLocked() {
+	sp.ownerTask = nil
+	sp.creatorMM = nil
+	sp.creatorFDTable = nil
 }
 
 // releaseCreatorRefs drops the long-lived creator FS and namespace references
-// held by sp. Call after stopSQPoll finishes or on setup failure before
-// startSQPoll runs.
-func (sp *sqPoll) releaseCreatorRefs() {
+// held by sp, using ctx for the drops. releaseResources calls it after the
+// poller exited; New calls it on setup failure before startSQPoll runs.
+func (sp *sqPoll) releaseCreatorRefs(ctx context.Context) {
 	if sp == nil {
 		return
 	}
@@ -581,26 +633,26 @@ func (sp *sqPoll) releaseCreatorRefs() {
 	sp.mu.Unlock()
 
 	if fsCtx != nil {
-		fsCtx.DecRef(sp.sctx)
+		fsCtx.DecRef(ctx)
 	}
 	if mntns != nil {
-		mntns.DecRef(sp.sctx)
+		mntns.DecRef(ctx)
 	}
 	if utsns != nil {
-		utsns.DecRef(sp.sctx)
+		utsns.DecRef(ctx)
 	}
 	if ipcns != nil {
-		ipcns.DecRef(sp.sctx)
+		ipcns.DecRef(ctx)
 	}
 	if netns != nil {
-		netns.DecRef(sp.sctx)
+		netns.DecRef(ctx)
 	}
 }
 
 // releaseSQPollResources clears ownerTask, drops creator FS/mount namespace
 // references, and releases the sandbox MaxSQPollRings cap slot once during
 // Ring.Release.
-func (r *Ring) releaseSQPollResources() {
+func (r *Ring) releaseSQPollResources(ctx context.Context) {
 	sp := r.sqPoll
 	if sp == nil {
 		return
@@ -611,7 +663,15 @@ func (r *Ring) releaseSQPollResources() {
 	sp.capReleased = true
 	sp.mu.Unlock()
 
-	sp.releaseCreatorRefs()
+	// A creator FS context or namespace drop can run filesystem release
+	// code, so it runs on laneDrop: inline when releaseResources already
+	// runs there, else as a job. The SQPOLL slot returns at once.
+	switch {
+	case r.registry == nil || callerCap(ctx).kind == capDrop:
+		sp.releaseCreatorRefs(ctx)
+	default:
+		r.registry.submitDrop(sp.sctx, func(dctx context.Context) { sp.releaseCreatorRefs(dctx) })
+	}
 	if releaseCap {
 		r.registry.releaseSQPollRing()
 	}
@@ -641,9 +701,10 @@ func (r *Ring) onSQPollTaskExit(ctx context.Context, t *kernel.Task) {
 	}
 	sp.mu.Unlock()
 
-	// Stop the poller once the creator thread group has exited.
+	// Stop the poller once the creator thread group has exited, without
+	// joining it from the exiting task.
 	if sp.creatorTG != nil && t.ThreadGroup() == sp.creatorTG && !sp.creatorTG.HasNonExitingTasks() {
-		r.stopSQPoll(ctx)
+		r.stopSQPollNoWait()
 	}
 }
 
@@ -659,7 +720,7 @@ func (r *Ring) onSQPollTaskExec(ctx context.Context, t *kernel.Task) {
 		return
 	}
 	if sp.creatorTG != nil && t.ThreadGroup() == sp.creatorTG {
-		r.stopSQPoll(ctx)
+		r.stopSQPollNoWait()
 	}
 }
 
@@ -1132,6 +1193,12 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 		sp.clearBacklogParked()
 		sp.mu.Lock()
 		isStopped := sp.stopped || sp.dead.Load() != 0
+		sp.pollerRunning = false
+		if sp.stopped {
+			// No batch can run now: every enterBusy runs on this
+			// goroutine (M-7).
+			sp.clearCreatorPointersLocked()
+		}
 		sp.mu.Unlock()
 		wasPaused := false
 		select {
@@ -1145,6 +1212,7 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 		}
 		r.registry.decSQPollActive()
 		close(done)
+		r.decTeardownRef()
 	}()
 
 	// If a previous pauseSQPollUntil timed out and rolled back before the prior
@@ -1453,7 +1521,7 @@ func (r *Ring) EnterSQPoll(t *kernel.Task, toSubmit uint32, flags uint32) (int, 
 	sp.adoptOwnerTask(t)
 
 	if sp.creatorExeced() {
-		r.stopSQPoll(t)
+		r.stopSQPollNoWait()
 		return 0, linuxerr.EOWNERDEAD
 	}
 	if sp.dead.Load() != 0 {
@@ -1493,7 +1561,7 @@ func (r *Ring) waitSQSpace(t *kernel.Task) error {
 			return true, linuxerr.EBADF
 		}
 		if sp.creatorExeced() {
-			r.stopSQPoll(t)
+			r.stopSQPollNoWait()
 			return true, linuxerr.EOWNERDEAD
 		}
 		if sp.dead.Load() != 0 {

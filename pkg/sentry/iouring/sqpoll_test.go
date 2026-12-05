@@ -172,6 +172,8 @@ func TestSQPollMaxSQPollRingsPerSandbox(t *testing.T) {
 	close1()
 
 	reg1 := registryFor(k1)
+	// A started poller releases its ring when it exits (Section 2.6).
+	waitRingTeardown(t, reg1)
 	if got := reg1.sqPollRingCount(); got != 0 {
 		t.Fatalf("k1 sqPollRingCount = %d, want 0", got)
 	}

@@ -551,6 +551,7 @@ func (r *Ring) registerInflightLocked(req *Request) bool {
 	r.inflight = append(r.inflight, req)
 	req.inflightSlot = len(r.inflight)
 	r.inflightWG.Add(1)
+	r.teardownRefs.Add(1)
 	req.inRingList.Store(1)
 	return true
 }
@@ -885,11 +886,11 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 // (req.args, req.file, extraFiles, req.id, chainDropped) never drop while any
 // claimed follow-up request remains in followUpQueue; nested finalizeCollect
 // calls append detached refs to out.dropped. Two bounded paths do not hold a
-// Ring file reference across blocking waits because Ring.Release owns their
-// termination directly: blocking ClassWorker Issue bodies (interrupted by
-// Ring.Release before inflightWG.Wait) and non-submitting SQPOLL idle probes
-// plus runTaskWorkNotify (awaited via busyWG/sp.done and notifyWG before
-// Ring.mem.release).
+// Ring file reference across blocking waits; each holds a teardown reference
+// instead, so releaseResources runs only after it ends (T-1): blocking
+// ClassWorker Issue bodies (interrupted by Ring.Release, counted through
+// Ring.inflight), the SQPOLL poller goroutine with its non-submitting idle
+// probes, and runTaskWorkNotify.
 //
 // Goroutine entry points obeying this invariant:
 //   - Submitter (Submit / completeInlineSubmitter): io_uring_enter holds a
@@ -897,10 +898,11 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //   - SQPOLL poller batch (sqPoll.consumeOnce): acquires r.vfsfd.TryIncRef
 //     right after enterBusy succeeds and releases it as the last step of
 //     batch.releaseAll after leaveBusy via sqPollDropCtx, so no nested DecRef
-//     inside busyWG or releaseAll can drop the last ring reference. stopSQPoll
-//     checks per-call context identity (sqPollFromDropCtx) so only the poller's
-//     own final DecRef skips waiting on <-sp.done. Non-submitting idle/poll
-//     probes touch no external refs and stay inside busyWG.
+//     inside busyWG or releaseAll can drop the last ring reference. The
+//     poller goroutine holds a teardown reference until run exits, so a
+//     Release from its own final DecRef leaves releaseResources to that exit.
+//     Non-submitting idle/poll probes touch no external refs and stay inside
+//     busyWG.
 //   - SQPOLL and CQ offloaded follow-ups (failChainPrep,
 //     completeInlineSubmitterBatch, cancelDeferredChain, enqueueTaskBound
 //     without owner, PostMultishotCQE, postResourceTag): acquire r.vfsfd.TryIncRef
@@ -924,9 +926,10 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //     TryIncRef for the laneCont job that publishes [master, lt].
 //   - Cancel goroutine (Request.spawnCancel from taskCtx.enqueue): acquires
 //     TryIncRef before spawning and DecRefs after req.cancel finishes.
-//   - Notify goroutine (Ring.runTaskWorkNotify): bounded by Ring.notifyWG.Wait
-//     under Ring.taskrunMu inside Ring.Release before clearEventFD/mem.release,
-//     and touches only eventfd.
+//   - Notify goroutine (Ring.runTaskWorkNotify): takes a teardown reference
+//     under Ring.taskrunMu while notification is open and drops it on return,
+//     so clearEventFD and mem.release run after it; it touches only the
+//     eventfd and CQ waiters.
 //   - Task work (runQueuedTaskWork): acquires TryIncRef at entry and defers
 //     DecRef until after Issue and finishFromIssuing finish.
 //   - Restart block (waitRestartBlock.Restart): acquires TryIncRef at entry and
@@ -962,13 +965,15 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //     before inflightWG.Done with tag CQEs posted while ring memory is live.
 //     A SEND_ZC Result carries its F_MORE CQE in AuxCQE, which the completer
 //     posts with the F_NOTIF CQE in one Ring.mu section; their fired count
-//     timeouts join the completer's follow-ups. Ring.Release calls
-//     clearBuffers after inflightWG.Wait and before mem.release.
-//   - Ring release (Ring.Release): calls stopSQPoll(ctx) first, sets
-//     r.closed=true with vfsfd refcount 0 so TryIncRef returns false, cancels
-//     in-flight requests, waits on inflightWG and notifyWG, releases remaining
-//     overflow and deferredMsgs reservations, clears eventfd, files,
-//     personalities, pbufs, and fixed buffers, then frees memory.
+//     timeouts join the completer's follow-ups. releaseResources calls
+//     clearBuffers after the last teardown reference drops and before
+//     mem.release.
+//   - Ring release (Ring.Release): signals the SQPOLL poller to stop, sets
+//     r.closed=true with vfsfd refcount 0 so TryIncRef returns false,
+//     releases overflow and deferredMsgs reservations, cancels in-flight
+//     requests, and drops the base teardown reference without waiting.
+//     releaseResources then clears the eventfd, files, personalities, pbufs,
+//     and fixed buffers and frees memory, inline or on laneDrop (T-1).
 //
 // Precondition: caller won the atomic CAS into reqCompleting.
 func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) bool {
@@ -1172,6 +1177,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	req.state.Store(reqDone)
 	if wasInList {
 		r.inflightWG.Done()
+		r.decTeardownRef()
 	}
 
 	if out != nil {
@@ -1256,9 +1262,11 @@ func (req *Request) runOnWorker() {
 	wctx.quiesceClass.Store(class)
 	// Non-blocking ClassInline opcodes dispatched with IOSQE_ASYNC (such as
 	// ASYNC_CANCEL, POLL_REMOVE, TIMEOUT_REMOVE, CLOSE, EPOLL_CTL) hold a
-	// Ring file reference across Issue and finishFromRunning so no nested
-	// completion or external drop inside Issue can trigger Ring.Release and
-	// wait on this request's own inflightWG slot (Invariant B-1b).
+	// Ring file reference across Issue and finishFromRunning, so no nested
+	// completion or external drop inside Issue closes the ring under them
+	// (Invariant B-1b). Release would not wait for this worker either: the
+	// request's teardown reference keeps ring memory live until it finishes
+	// (T-1).
 	if r != nil && req.desc.Class == ClassInline {
 		if !r.vfsfd.TryIncRef() {
 			wctx.Interrupt()
@@ -1270,6 +1278,8 @@ func (req *Request) runOnWorker() {
 	}
 	if req.cancelled.Load() != 0 {
 		wctx.Interrupt()
+		// r is nil only for detached requests of package tests, which have
+		// no CQ, no Ring.inflight slot, and no teardown reference to drop.
 		if r != nil {
 			req.workerCtx.Store(nil)
 			req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})

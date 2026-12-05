@@ -45,16 +45,19 @@ type timerPauseTarget struct {
 // worker is blocked in a non-interruptible host call (C-2). It closes the
 // sandbox worker dispatch gate, soft-interrupts running ClassWorker bodies so
 // they unwind and requeue or complete (C-1, Section 9.2), and waits up to
-// timeout for running workers to reach zero. On timeout or context
-// cancellation it reopens the gate and returns ErrBusy or ctx.Err().
+// timeout for running workers to reach zero. It then waits for every pending
+// ring teardown, whose holder (such as an SQPOLL poller stalled in a host
+// call) no worker count shows. On timeout or context cancellation it reopens
+// the gate and returns ErrBusy or ctx.Err().
 func PreQuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) error {
 	if k == nil {
 		return nil
 	}
 	reg := registryFor(k)
-	if reg == nil || (reg.ringCount() == 0 && reg.workerCount() == 0) {
+	if reg == nil || (reg.ringCount() == 0 && reg.workerCount() == 0 && reg.teardownRings.Load() == 0) {
 		return nil
 	}
+	deadline := time.Now().Add(timeout)
 	// Evict idle lifecycle pool workers at once. Queued and running jobs
 	// still finish; QuiesceForSave waits for them.
 	reg.pool.beginDrain()
@@ -62,11 +65,35 @@ func PreQuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duratio
 	// which interruptForQuiesce skips. Abort drops so a SO_LINGER wait
 	// cannot run out the deadline of the worker join below.
 	reg.pool.abortDrops()
-	if err := waitWorkersQuiesced(ctx, reg, time.Now().Add(timeout)); err != nil {
+	if err := waitWorkersQuiesced(ctx, reg, deadline); err != nil {
+		reopenWorkers(k, reg)
+		return err
+	}
+	if err := reg.waitRingTeardownsUntil(ctx, deadline); err != nil {
 		reopenWorkers(k, reg)
 		return err
 	}
 	return nil
+}
+
+// waitRingTeardownsUntil waits until no ring teardown of reg is pending, or
+// until deadline (ErrBusy) or ctx ends. A teardown ends when the last holder
+// of its teardown reference returns, which no event reports, so it polls.
+func (reg *Registry) waitRingTeardownsUntil(ctx goctx.Context, deadline time.Time) error {
+	for {
+		n := reg.teardownRings.Load()
+		if n == 0 {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: %d ring teardown(s) still pending", ErrBusy, n)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 // QuiesceForSave prepares all io_uring state on k for a checkpoint save after
@@ -500,6 +527,9 @@ func verifyQuiesced(sctx context.Context, reg *Registry) error {
 	if n := reg.pool.activeJobs(); n != 0 {
 		return fmt.Errorf("%d lifecycle pool job(s) still active", n)
 	}
+	if n := reg.teardownRings.Load(); n != 0 {
+		return fmt.Errorf("%d ring teardown(s) still pending", n)
+	}
 	if live := reg.liveEngineGoroutines(); live != 0 {
 		return fmt.Errorf("%d engine goroutine(s) or foreign callback(s) still live (%s)", live, reg.goroutines.describe())
 	}
@@ -714,6 +744,10 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 		r.tableMu.Unlock()
 
 		r.mu.Lock()
+		// One teardown reference per inflight request on top of the base
+		// that afterLoad set (T-1); pollers and notifiers take theirs when
+		// they start.
+		r.teardownRefs.Add(int32(len(r.inflight)))
 		if len(r.inflight) > 0 {
 			r.inflightWG.Add(len(r.inflight))
 			for i, req := range r.inflight {

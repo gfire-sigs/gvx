@@ -163,6 +163,14 @@ type Ring struct {
 
 	inflightWG sync.WaitGroup `state:"nosave"`
 
+	// teardownRefs counts the actors that may still touch ring memory, the
+	// eventfd, or fixed tables after Release: a base reference that Release
+	// drops, one per request on r.inflight (paired with inflightWG), one per
+	// active runTaskWorkNotify call, and one per running SQPOLL poller
+	// goroutine. The actor that drops the last reference releases ring
+	// resources (Section 2.6), so Release never waits for any of them.
+	teardownRefs atomicbitops.Int32 `state:"nosave"`
+
 	syncCancelWaiters  atomicbitops.Int32 `state:"nosave"`
 	unsavableCQWaiters atomicbitops.Int32 `state:"nosave"`
 	syncCancelQueue    waiter.Queue
@@ -191,6 +199,9 @@ func (r *Ring) afterLoad(ctx context.Context) {
 	r.mem.sqesMappable.mf = mf
 	r.mem.restoreOffsets()
 	r.mem.bindHostWriteNoter()
+	// The base teardown reference (T-1). PrepareAfterRestore adds one per
+	// inflight request; a Release before it still releases the ring.
+	r.teardownRefs.Store(1)
 	r.submitMu.Lock()
 	if r.restricted {
 		snap := r.restrictions
@@ -287,7 +298,7 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 	}
 	releaseSQPollCap := func() {
 		if sqPollState != nil {
-			sqPollState.releaseCreatorRefs()
+			sqPollState.releaseCreatorRefs(ctx)
 			reg.releaseSQPollRing()
 		}
 	}
@@ -390,6 +401,7 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 		sqPollIdleMS: params.SqThreadIdle,
 		sqPollCPU:    params.SqThreadCPU,
 	}
+	r.teardownRefs.Store(1)
 	if sqPollState != nil {
 		sqPollState.ring = r
 	}
@@ -483,41 +495,135 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 //
+// Release never waits for a worker, a futex watcher, a task-work notifier,
+// or the SQPOLL poller, and never drops a guest file reference, whatever
+// goroutine or context calls it (Section 2.6). A task goroutine reaches it
+// from close, dup2, close_range, munmap, exit, execve, and registered ring
+// descriptor drops; a wait there would hold up Kernel.Pause behind a host
+// call. Linux defers the blocking part of ring exit to io_ring_exit_work in
+// the same way. Release runs these steps:
+//   - It counts a pending teardown (Registry.teardownRings), so checkpoint
+//     quiesce reports busy until releaseResources returns.
+//   - It signals the SQPOLL poller to stop (stopSQPollNoWait).
+//   - It cancels every inflight request (cancelForRelease). Cancellation
+//     posts CQEs, unqueues waiters, and interrupts workers. It runs with the
+//     supervisor context (capNoBlock), so follow-ups run on laneCont and
+//     reference drops on laneDrop (LC-7). A follow-up that runs after
+//     releaseResources posts nothing: r.closed is set first.
+//   - It closes task-work notification and drops the base teardown
+//     reference.
+//
+// Teardown invariant (T-1): releaseResources runs exactly once, after the
+// last teardown reference drops, so no request, notifier, or poller touches
+// ring memory, the eventfd, or a fixed table after it. If the base reference
+// is the last one and releaseResources drops no guest file
+// (releaseInlineSafe), Release runs it inline, so the MaxRings and
+// MaxSQPollRings slots are free before close returns. Otherwise the actor
+// that drops the last reference queues it on laneDrop.
+//
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 // +checklocksexclude:r.taskrunMu
 func (r *Ring) Release(ctx gvisorctx.Context) {
-	r.stopSQPoll(ctx)
+	r.registry.beginRingTeardown()
+	r.stopSQPollNoWait()
+	r.cancelForRelease()
+	r.closeTaskWorkNotify()
+	if r.teardownRefs.Add(-1) != 0 {
+		return
+	}
+	if r.releaseInlineSafe() {
+		r.releaseResources(ctx)
+		return
+	}
+	r.queueReleaseResources()
+}
 
+// decTeardownRef drops one teardown reference. The caller that drops the
+// last one queues releaseResources on laneDrop (T-1). It never blocks, so
+// callers may hold any engine lock.
+func (r *Ring) decTeardownRef() {
+	if r == nil || r.teardownRefs.Add(-1) != 0 {
+		return
+	}
+	r.queueReleaseResources()
+}
+
+// queueReleaseResources runs releaseResources on laneDrop: it can drop the
+// last reference of a registered file or a SQPOLL creator namespace.
+func (r *Ring) queueReleaseResources() {
+	if r.registry == nil {
+		r.releaseResources(supervisorContext(r.k))
+		return
+	}
+	r.registry.submitDrop(supervisorContext(r.k), func(dctx gvisorctx.Context) {
+		r.releaseResources(dctx)
+	})
+}
+
+// releaseInlineSafe reports whether releaseResources drops no guest file
+// reference: the fixed file table holds no file. A registered eventfd is
+// always an eventfd, whose release never blocks, and SQPOLL creator
+// references drop on laneDrop (releaseSQPollResources).
+//
+// Precondition: the last teardown reference dropped, so no request or
+// registration can add a file.
+//
+// +checklocksexclude:r.tableMu
+func (r *Ring) releaseInlineSafe() bool {
+	r.tableMu.RLock()
+	defer r.tableMu.RUnlock()
+	for _, node := range r.files.slots {
+		if node != nil && node.file != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// cancelForRelease marks the ring closed, returns the reservations of
+// overflowed and deferred MSG_RING CQEs, and cancels every inflight request
+// with the supervisor context. It never blocks.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) cancelForRelease() {
 	r.mu.Lock()
 	r.closed = true
 	inflight := append([]*Request(nil), r.inflight...)
-	remainingOverflow := r.overflowLenLocked()
+	remaining := r.overflowLenLocked() + len(r.deferredMsgs)
 	r.overflow = nil
 	r.overflowHead = 0
-	remainingDeferred := len(r.deferredMsgs)
 	r.deferredMsgs = nil
 	r.mu.Unlock()
+	r.registry.releaseInflight(remaining)
 
-	// Cancel with capNoBlock, as Linux defers ring exit to a workqueue:
-	// close(2) of the last ring descriptor never runs a request's blocking
-	// reference drop, which goes to the lifecycle pool instead (LC-7).
 	sctx := supervisorContext(r.k)
 	for _, req := range inflight {
 		req.cancel(sctx)
 	}
-	r.inflightWG.Wait()
+}
 
-	// Drain any async task-work notifier goroutines before clearing eventfd or
-	// unmapping ring memory so runTaskWorkNotify can never touch released memory
-	// or outlive Ring.Release / MemoryFile.Destroy.
+// closeTaskWorkNotify stops new runTaskWorkNotify calls. An active call holds
+// a teardown reference until it returns.
+//
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) closeTaskWorkNotify() {
 	r.taskrunMu.Lock()
 	r.notifyClosed = true
 	r.taskrunMu.Unlock()
-	r.waitTaskWorkNotifyIdle()
+}
 
-	r.registry.releaseInflight(remainingOverflow + remainingDeferred)
+// releaseResources returns every reservation and frees ring memory, then
+// ends the teardown that Release counted.
+//
+// Precondition: the last teardown reference dropped (T-1).
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+// +checklocksexclude:r.taskrunMu
+func (r *Ring) releaseResources(ctx gvisorctx.Context) {
 	r.syncCancelQueue.Notify(waiter.EventHUp | waiter.ReadableEvents)
 	r.cqQueue.Notify(waiter.EventHUp | waiter.ReadableEvents | waiter.WritableEvents)
 	r.clearEventFD(ctx)
@@ -528,9 +634,10 @@ func (r *Ring) Release(ctx gvisorctx.Context) {
 	r.submitMu.Lock()
 	r.mem.release()
 	r.submitMu.Unlock()
-	r.releaseSQPollResources()
+	r.releaseSQPollResources(ctx)
 	r.registry.unregisterRing(r)
 	r.registry.releaseRing()
+	r.registry.endRingTeardown()
 }
 
 // hasInflightTrackedInChainLocked reports whether req or any linked follower
@@ -780,8 +887,8 @@ func (r *Ring) hasPendingTaskWork() bool {
 }
 
 // scheduleTaskWorkNotify wakes ring pollers and any registered eventfd outside
-// waiter.Queue.mu (Invariant I7). It tracks the notifier goroutine in notifyWG
-// under taskrunMu so Ring.Release drains it before unmapping ring memory.
+// waiter.Queue.mu (Invariant I7). The notifier holds a teardown reference,
+// taken under taskrunMu, so releaseResources runs only after it returns.
 //
 // +checklocksexclude:r.taskrunMu
 func (r *Ring) scheduleTaskWorkNotify() {
@@ -804,6 +911,9 @@ func (r *Ring) scheduleTaskWorkNotifyMode(signalEventFD bool) {
 	}
 	r.deferNotifyPending = true
 	r.notifyActive++
+	// notifyClosed is false, so Release has not dropped the base teardown
+	// reference yet (T-1).
+	r.teardownRefs.Add(1)
 	r.taskrunMu.Unlock()
 	r.registry.spawn(goroutineTaskWorkNotify, r.runTaskWorkNotify)
 }
@@ -867,6 +977,7 @@ func (r *Ring) runTaskWorkNotify() {
 			r.notifyIdleCh = nil
 		}
 		r.taskrunMu.Unlock()
+		r.decTeardownRef()
 	}()
 	ctx := gvisorctx.Background()
 	if r.k != nil {

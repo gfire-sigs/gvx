@@ -33,9 +33,23 @@ func drainTestEngine(k *kernel.Kernel) {
 	Shutdown(gocontext.Background(), k)
 }
 
+// waitRingTeardown waits until every ring teardown of reg has run
+// releaseResources. Release may leave it to the last teardown reference
+// holder (a worker, a futex watcher, a notifier, or the SQPOLL poller).
+func waitRingTeardown(t *testing.T, reg *Registry) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for reg.teardownRings.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d ring teardown(s) still pending after 5s", reg.teardownRings.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // waitWorkersIdle blocks until no worker of reg runs and none is queued.
 // Tests that submit synthetic worker requests outside Ring.inflight call it
-// before they close the ring, because Release waits only for registered
+// before they close the ring, because ring teardown waits only for registered
 // requests. Production registers every worker request before dispatch.
 func waitWorkersIdle(reg *Registry) {
 	for {

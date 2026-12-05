@@ -188,6 +188,11 @@ type Registry struct {
 	restoredPrepared    atomicbitops.Uint32 `state:"nosave"`
 	workerBlockWaiters  atomicbitops.Int32  `state:"nosave"`
 
+	// teardownRings counts rings between Ring.Release and the end of
+	// releaseResources. Such a ring has a zero reference count, so
+	// snapshotRings skips it; checkpoint quiesce fails until it is zero.
+	teardownRings atomicbitops.Int32 `state:"nosave"`
+
 	// cbState packs the quiescing flag in bit 63 (cbQuiescingBit) and the
 	// count of in-flight foreign pollCallback.NotifyEvent calls in bits 0..62.
 	// enterForeignCallback acquires no locks and returns false once bit 63 is
@@ -663,6 +668,20 @@ func (reg *Registry) snapshotRings() []*Ring {
 	}
 	reg.mu.Unlock()
 	return out
+}
+
+// beginRingTeardown counts a ring whose Release started.
+func (reg *Registry) beginRingTeardown() {
+	if reg != nil {
+		reg.teardownRings.Add(1)
+	}
+}
+
+// endRingTeardown ends the teardown that beginRingTeardown counted.
+func (reg *Registry) endRingTeardown() {
+	if reg != nil {
+		reg.teardownRings.Add(-1)
+	}
 }
 
 // releaseRing releases one ring slot back to the sandbox budget.

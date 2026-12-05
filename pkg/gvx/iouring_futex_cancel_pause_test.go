@@ -102,14 +102,13 @@ func submitSharedFutexWait(task *kernel.Task, ringFD int32, params linux.IOUring
 // WaitPrepare on a page whose fault blocks. When the owner closes its ring
 // or exits, the cancelled futex watcher blocks in fm.WaitComplete. The
 // owner task goroutine must not join it, so Kernel.Pause returns, and the
-// request finishes once the fault returns. A RingClose case joins this
-// table with the event-driven Ring.Release; Release still waits for
-// inflight requests.
+// request finishes once the fault returns.
 func TestIOUringFutexCancelWithBlockedWaitCompleteDoesNotBlockPause(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		exit bool
 	}{
+		{name: "RingClose"},
 		{name: "TaskExit", exit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

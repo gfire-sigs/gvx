@@ -23,6 +23,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
@@ -669,8 +670,17 @@ func TestIOUringFutexCancelTimeoutExitAndClose(t *testing.T) {
 		if err := task.MemoryManager().MUnmap(task, closeSQEs, page); err != nil {
 			return err
 		}
+		ringsBefore := iouring.SandboxStats(task.Kernel()).Rings
 		if _, _, err := Close(task, 3, arch.SyscallArguments{{Value: uintptr(closeFD)}}); err != nil {
 			return err
+		}
+		// close does not wait for the futex watcher. The watcher unqueues
+		// the waiter, then its teardown reference releases the ring.
+		for deadline := time.Now().Add(5 * time.Second); iouring.SandboxStats(task.Kernel()).Rings != ringsBefore-1; {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("closed ring never released: %+v", iouring.SandboxStats(task.Kernel()))
+			}
+			time.Sleep(time.Millisecond)
 		}
 		if n, _, err := Futex(task, 202, arch.SyscallArguments{
 			{Value: uintptr(futexAddr)}, {Value: linux.FUTEX_WAKE | linux.FUTEX_PRIVATE_FLAG}, {Value: 10},

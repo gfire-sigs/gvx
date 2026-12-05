@@ -205,6 +205,8 @@ func TestPbufAndSQPollSandboxLimitsEnforcedAndReleased(t *testing.T) {
 	}
 
 	fd1.DecRef(ctx)
+	// The SQPOLL poller's teardown reference releases the ring when it exits.
+	waitRingTeardown(t, reg)
 	groups, legacy, ringEntries, mappedBytes := reg.pbufCounts()
 	if groups != 0 || legacy != 0 || ringEntries != 0 || mappedBytes != 0 {
 		t.Fatalf("pbufCounts after Release = (%d, %d, %d, %d), want all 0", groups, legacy, ringEntries, mappedBytes)

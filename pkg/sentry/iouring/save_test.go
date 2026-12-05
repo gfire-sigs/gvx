@@ -365,6 +365,7 @@ func TestQuiesceRejectsUnsavableWaitersAndUncommittedPbuf(t *testing.T) {
 	r.mu.Lock()
 	if r.removeInflightLocked(parked) {
 		r.inflightWG.Done()
+		r.decTeardownRef()
 	}
 	r.mu.Unlock()
 
@@ -729,9 +730,11 @@ func TestQuiesceRescansArmedRequestsOnResume(t *testing.T) {
 	r.mu.Lock()
 	if r.removeInflightLocked(armed) {
 		r.inflightWG.Done()
+		r.decTeardownRef()
 	}
 	if r.removeInflightLocked(survivor) {
 		r.inflightWG.Done()
+		r.decTeardownRef()
 	}
 	r.mu.Unlock()
 }
@@ -911,6 +914,7 @@ func TestPrepareAndStartAfterRestoreDerivedState(t *testing.T) {
 		r.mu.Lock()
 		if r.removeInflightLocked(reqDeferred) {
 			r.inflightWG.Done()
+			r.decTeardownRef()
 		}
 		r.mu.Unlock()
 		reg.mu.Lock()
@@ -1134,6 +1138,7 @@ func TestQuiesceStressConcurrentTimersPollsFutexesWorkers(t *testing.T) {
 		r.mu.Lock()
 		if r.removeInflightLocked(preq) {
 			r.inflightWG.Done()
+			r.decTeardownRef()
 		}
 		r.mu.Unlock()
 		tc.mu.Lock()
@@ -1341,6 +1346,7 @@ func TestQuiesceReturnsErrBusyWhenConvergenceExhausted(t *testing.T) {
 		r.mu.Lock()
 		if r.removeInflightLocked(stuck) {
 			r.inflightWG.Done()
+			r.decTeardownRef()
 		}
 		r.mu.Unlock()
 	}()
