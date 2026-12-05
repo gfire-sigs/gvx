@@ -831,26 +831,18 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 		if r.closed {
 			r.mu.Unlock()
 			dropped, readyDrain, firedTimeouts, wrote := r.cancelDeferredChain(ctx, head, false)
+			var fq followUpQueue
+			fq.appendFrom(firedTimeouts, readyDrain, nil)
 			if sub != nil {
 				for i := range dropped {
 					sub.deferDrop(dropped[i])
 				}
-				if len(firedTimeouts) > 0 || len(readyDrain) > 0 {
-					var fq followUpQueue
-					fq.appendFrom(firedTimeouts, readyDrain, nil)
-					hasRef := r.vfsfd.TryIncRef()
-					r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
-						r.runFollowUpsAndDrop(ctx, hasRef, fq)
-					})
-				}
 			} else {
-				var fq followUpQueue
-				fq.appendFrom(firedTimeouts, readyDrain, nil)
 				fq.appendDroppedSlice(dropped)
-				if !fq.empty() || fq.hasDrops() {
-					hasRef := r.vfsfd.TryIncRef()
-					r.runFollowUpsAndDrop(ctx, hasRef, fq)
-				}
+			}
+			// Follow-ups run on laneCont, never behind laneDrop (F-1).
+			if !fq.empty() || fq.hasDrops() {
+				r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), sub != nil, fq)
 			}
 			return wrote, false
 		}
@@ -1134,17 +1126,11 @@ func (r *Ring) failChainPrep(ctx context.Context, sub *sqPollBatch, sqes []copie
 	r.mu.Unlock()
 
 	r.registry.releaseInflight(totalReleased)
+	// Follow-ups run on laneCont, never behind laneDrop (F-1).
 	if len(firedTimeouts) > 0 || len(readyDrain) > 0 {
 		var fq followUpQueue
 		fq.appendFrom(firedTimeouts, readyDrain, nil)
-		hasRef := r.vfsfd.TryIncRef()
-		if sub != nil {
-			r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
-				r.runFollowUpsAndDrop(ctx, hasRef, fq)
-			})
-		} else {
-			r.runFollowUpsAndDrop(ctx, hasRef, fq)
-		}
+		r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), sub != nil, fq)
 	}
 	return wroteAny
 }

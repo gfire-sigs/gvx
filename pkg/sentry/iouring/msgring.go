@@ -245,13 +245,10 @@ func (r *Ring) postRemoteCQE(ctx context.Context, cqe linux.IOUringCqe) error {
 		r.wakeCQWaiters()
 		r.flushEventFDSignal(ctx, true)
 	}
+	// Fired count timeouts are follow-ups: they run on laneCont, never
+	// behind laneDrop (F-1).
 	if len(firedTimeouts) > 0 {
-		var fq followUpQueue
-		fq.appendFrom(firedTimeouts, nil, nil)
-		hasRef := r.vfsfd.TryIncRef()
-		r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
-			r.runFollowUpsAndDrop(ctx, hasRef, fq)
-		})
+		r.queueFiredTimeouts(firedTimeouts)
 	}
 	return nil
 }
