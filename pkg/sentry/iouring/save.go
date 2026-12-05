@@ -338,6 +338,11 @@ func pauseFutexWaits(reg *Registry) {
 	}
 }
 
+// testFutexPauseHook is an optional test-only hook. pauseFutexWait and the
+// re-arm job call it after they record a futex wait as paused and before
+// they act on that decision. Production code leaves it nil.
+var testFutexPauseHook func()
+
 // pauseFutexWait is the pause continuation that the watcher of req runs
 // after fm.WaitComplete. A delivered wake completes req (M-3). Otherwise req
 // waits as futexPaused while quiesce lasts. If rollback already ended the
@@ -349,15 +354,15 @@ func (r *Ring) pauseFutexWait(ctx context.Context, req *Request, waitv, woken bo
 		req.finishFromIssuing(ctx, futexWokenResult(waitv, idx), true)
 		return
 	}
-	r.mu.Lock()
-	quiescing := r.registry.isQuiescing()
-	req.futexWS, req.futexPaused = nil, quiescing
-	r.mu.Unlock()
-	if !quiescing {
+	paused, waited := r.pauseFutexIfQuiescing(req)
+	if hook := testFutexPauseHook; hook != nil {
+		hook()
+	}
+	if !paused {
 		r.submitFutexRearm(req)
 		return
 	}
-	if req.tryWaitFromIssuing() && req.cancelled.Load() != 0 {
+	if waited && req.cancelled.Load() != 0 {
 		req.cancel(ctx)
 	}
 }
@@ -372,9 +377,11 @@ func (r *Ring) submitFutexRearm(req *Request) {
 			return
 		}
 		// A quiesce that began after the rollback pauses req again.
-		if r.registry.isQuiescing() {
-			r.setFutexWatch(req, nil, true)
-			if req.tryWaitFromIssuing() && req.cancelled.Load() != 0 {
+		if paused, waited := r.pauseFutexIfQuiescing(req); paused {
+			if hook := testFutexPauseHook; hook != nil {
+				hook()
+			}
+			if waited && req.cancelled.Load() != 0 {
 				req.cancel(dctx)
 			}
 			return

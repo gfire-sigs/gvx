@@ -53,6 +53,31 @@ func (r *Ring) setFutexWatch(req *Request, ws *futexWatchState, paused bool) {
 	r.mu.Unlock()
 }
 
+// pauseFutexIfQuiescing detaches req's futex watcher and, while a checkpoint
+// quiesce lasts, moves req from reqIssuing to reqWaiting as futexPaused. The
+// caller owns req in reqIssuing. paused reports the quiesce read; waited
+// reports the state move.
+//
+// Invariant R-2: the quiesce read, the field writes, and the move to
+// reqWaiting share one Ring.mu section. ResumeAfterSave clears the quiesce
+// bit before resumeRingActive scans futexPaused under Ring.mu. So either
+// that scan runs first and this call sees no quiesce and re-arms req, or
+// the scan finds req futexPaused in reqWaiting and claims it. Without the
+// shared section, the scan could find req futexPaused in reqIssuing, fail
+// its claim, and leave req waiting with no watcher.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) pauseFutexIfQuiescing(req *Request) (paused, waited bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	paused = r.registry.isQuiescing()
+	req.futexWS, req.futexPaused = nil, paused
+	if paused {
+		waited = req.tryWaitFromIssuing()
+	}
+	return paused, waited
+}
+
 // takeFutexWatch detaches req's futex watcher and clears its pause flag,
 // and returns the watcher. The caller owns req's state.
 //
