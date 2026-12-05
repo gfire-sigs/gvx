@@ -90,7 +90,7 @@ func (r *Ring) detachRsrcNode(node *rsrcNode) (*vfs.FileDescription, bool) {
 
 // releaseRsrcNodes drops table references on nodes outside all engine locks,
 // posting any resulting tag CQEs, waking waiters once, and releasing file
-// descriptions.
+// descriptions through releaseDroppedOne.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
@@ -119,7 +119,10 @@ func (r *Ring) releaseRsrcNodes(ctx context.Context, nodes []*rsrcNode) {
 		r.wakeCQWaiters()
 		r.flushEventFDSignal(ctx, false)
 	}
-	for _, f := range dropFiles {
-		f.DecRef(ctx)
+	// A dropped file can be the last reference of a lingering socket. Route
+	// the drops by the caller's capability: a task drops them inline, and a
+	// SQPOLL poller or laneCont caller queues them on laneDrop (LC-7).
+	if len(dropFiles) > 0 {
+		releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{extraFiles: dropFiles})
 	}
 }
