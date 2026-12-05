@@ -242,3 +242,98 @@ func TestQuiescePausesWatcherParkedDuringPoolWait(t *testing.T) {
 		t.Fatalf("req.state after wake = %d, want reqDone (%d)", st, reqDone)
 	}
 }
+
+// goroutineWaiterPresent reports whether a caller waits for gt's engine
+// goroutines to exit.
+func goroutineWaiterPresent(gt *goroutineTracker) bool {
+	gt.mu.Lock()
+	defer gt.mu.Unlock()
+	return gt.idleCh != nil
+}
+
+// TestQuiescePausesLinkedFutexWaitParkedDuringGoroutineWait links F1
+// FUTEX_WAIT to F2 FUTEX_WAIT. A wake reaches F1, but its watcher stays
+// before fm.WaitComplete until the quiesce waits for engine goroutines,
+// after both pauseFutexWaits passes. The watcher then completes F1, F2 runs
+// on laneCont, and ParkFutexWait parks F2's watcher during that wait.
+// ParkFutexWait must pause it itself, so the quiesce succeeds.
+func TestQuiescePausesLinkedFutexWaitParkedDuringGoroutineWait(t *testing.T) {
+	f := newFutexRaceFixture(t, "iouring-quiesce-linked-futex", 0x8304)
+	const addr2 hostarch.Addr = 0x6000
+	var f2Issues atomic.Int32
+	if err := f.reg.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight: %v", err)
+	}
+	f.r.mu.Lock()
+	baseSeq, _, _ := f.r.assignChainSeqsLocked(2, false)
+	f.r.mu.Unlock()
+	f.req.SQE.Flags |= linux.IOSQE_IO_LINK
+	f.req.submitSeq = baseSeq
+	f.req.seqAccounted.Store(1)
+	f2 := &Request{
+		SQE:       linux.IOUringSqe{Opcode: linux.IORING_OP_FUTEX_WAIT, UserData: 0x8305},
+		ring:      f.r,
+		submitSeq: baseSeq + 1,
+		desc: OpDesc{
+			Name:  "FUTEX_WAIT",
+			Class: ClassWait,
+			Issue: func(ic *IssueContext, rq *Request) Result {
+				f2Issues.Add(1)
+				w := futex.NewWaiter()
+				if err := f.fm.WaitPrepare(w, f.target, addr2, true, 5, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+					if ic.FutexResume && linuxerr.Equals(linuxerr.EAGAIN, err) {
+						return Result{Res: 0}
+					}
+					return Result{Err: err}
+				}
+				return rq.ParkFutexWait(ic.Ctx, false, f.fm, f.target, []*futex.Waiter{w}, false)
+			},
+		},
+	}
+	f2.state.Store(reqDeferred)
+	f2.seqAccounted.Store(1)
+	f.req.linkNext = f2
+
+	// Hold F1's watcher, once, until the quiesce waits for goroutines.
+	var hookOnce sync.Once
+	testFutexWatcherHook = func() {
+		hookOnce.Do(func() {
+			for !goroutineWaiterPresent(&f.reg.goroutines) {
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	t.Cleanup(func() { testFutexWatcherHook = nil })
+
+	w := futex.NewWaiter()
+	if err := f.fm.WaitPrepare(w, f.target, f.addr, true, 5, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+		t.Fatalf("WaitPrepare: %v", err)
+	}
+	if res := f.req.ParkFutexWait(supervisorContext(f.r.k), false, f.fm, f.target, []*futex.Waiter{w}, false); !res.Parked {
+		t.Fatal("ParkFutexWait not parked")
+	}
+	if n, err := f.fm.Wake(f.target, f.addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 1 {
+		t.Fatalf("Wake(F1) = (%d, %v), want (1, nil)", n, err)
+	}
+
+	if err := QuiesceForSave(context.Background(), f.r.k, time.Second); err != nil {
+		t.Fatalf("QuiesceForSave = %v, want nil", err)
+	}
+	if st := f.req.state.Load(); st != reqDone {
+		t.Fatalf("F1 state = %d, want reqDone (%d)", st, reqDone)
+	}
+	if got := f2Issues.Load(); got != 1 || !f2.futexPaused || f2.futexWS != nil || f2.state.Load() != reqWaiting {
+		t.Fatalf("F2 after quiesce: issues %d, futexPaused %v, watcher %v, state %d; want a paused wait",
+			got, f2.futexPaused, f2.futexWS != nil, f2.state.Load())
+	}
+	ResumeAfterSave(f.r.k)
+	f.reg.pool.waitIdle(blocker{})
+	if n, err := f.fm.Wake(f.target, addr2, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 1 {
+		t.Fatalf("Wake(F2) after resume = (%d, %v), want (1, nil)", n, err)
+	}
+	f.reg.goroutines.waitIdle(blocker{})
+	f.reg.pool.waitIdle(blocker{})
+	if st := f2.state.Load(); st != reqDone {
+		t.Fatalf("F2 state after wake = %d, want reqDone (%d)", st, reqDone)
+	}
+}

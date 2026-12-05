@@ -431,6 +431,21 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		req.unwindFutexWait(ctx, fm, target, waiters, nil)
 		return Result{Parked: true}
 	}
+	// Invariant Q-3: a watcher that parks while a checkpoint quiesce lasts
+	// pauses itself, as armTimeout and armLinkTimeout pause their timers.
+	// req is published in reqWaiting with ws before this read, so either
+	// the read sees the quiesce bit, or every pauseFutexWaits pass of that
+	// quiesce starts later and finds req. No window remains in which a
+	// quiesce waits out its deadline on an unsettled watcher.
+	if reg.isQuiescing() && req.tryEnterIssuingFromWaiting() {
+		if claimed := r.takeFutexWatch(req); claimed != nil {
+			claimed.settle(func(ctx context.Context, woken bool, idx int) {
+				r.pauseFutexWait(ctx, req, claimed.waitv, woken, idx)
+			})
+		} else {
+			req.tryWaitFromIssuing()
+		}
+	}
 	// A claimer may settle ws before the watcher starts; the watcher then
 	// sees stopCh closed and runs the continuation.
 	reg.spawn(goroutineFutexWatcher, func() {
