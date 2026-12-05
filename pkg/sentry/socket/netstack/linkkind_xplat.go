@@ -137,7 +137,7 @@ func (s *Stack) newRegisteredLink(ctx context.Context, kind string, up bool, lin
 		return syserr.ErrNotSupported
 	}
 	var data map[uint16]nlmsg.BytesView
-	if v, ok := linkInfoAttrs[linux.IFLA_INFO_DATA]; ok {
+	if v, ok := lookupNestedAttr(linkInfoAttrs, linux.IFLA_INFO_DATA); ok {
 		data, ok = nlmsg.AttrsView(v).Parse()
 		if !ok {
 			return syserr.ErrInvalidArgument

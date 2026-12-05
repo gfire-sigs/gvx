@@ -289,14 +289,34 @@ func (p *bridgePort) netfilterResolved(bridgeNIC *nic, addressEP AddressableEndp
 	p.netfilterFinish(bridgeNIC, addressEP, work)
 }
 
-// netfilterFinish runs the FORWARD and POSTROUTING hooks and sends the frame
-// to the port that the forwarding database names for its destination. It takes
-// the ownership of work.
+// netfilterFinish checks forwarding targets (learning the source MAC and
+// dropping blocked frames such as isolated-to-isolated before NF_BR_FORWARD,
+// matching Linux should_deliver), runs the FORWARD and POSTROUTING hooks, and
+// forwards the frame. It takes ownership of work.
 func (p *bridgePort) netfilterFinish(bridgeNIC *nic, addressEP AddressableEndpoint, work *PacketBuffer) {
 	defer work.DecRef()
+	eth := header.Ethernet(work.LinkHeader().Slice())
+	src, dst := eth.SourceAddress(), eth.DestinationAddress()
+	b := p.bridge
+	b.mu.RLock()
+	learn := b.needsLearningLocked(src, p)
+	targets := b.forwardTargetsLocked(p, dst)
+	b.mu.RUnlock()
+	if len(targets) == 0 {
+		if learn {
+			b.mu.Lock()
+			if b.needsLearningLocked(src, p) {
+				b.addFDBEntryLocked(src, p, 0)
+			}
+			b.mu.Unlock()
+		}
+		return
+	}
 	it := p.nic.stack.IPTables()
 	name := bridgeNIC.Name()
-	work.BridgedTo = p.egressPortName(work)
+	if len(targets) == 1 {
+		work.BridgedTo = targets[0].nic.Name()
+	}
 	if !it.CheckForward(work, name, name) {
 		return
 	}
@@ -305,24 +325,7 @@ func (p *bridgePort) netfilterFinish(bridgeNIC *nic, addressEP AddressableEndpoi
 	if !it.CheckPostrouting(work, &Route{outgoingNIC: bridgeNIC}, addressEP, name) {
 		return
 	}
-	p.bridge.forwardFrame(p, work)
-}
-
-// egressPortName returns the name of the port that receives the frame, or an
-// empty name when the frame goes to no port or to many ports. Linux decides the
-// port before the FORWARD hook, so the physdev match of the hook can name it.
-// A frame that goes to many ports has no single port for the match. Linux runs
-// the hook once for each port.
-func (p *bridgePort) egressPortName(work *PacketBuffer) string {
-	dst := header.Ethernet(work.LinkHeader().Slice()).DestinationAddress()
-	b := p.bridge
-	b.mu.RLock()
-	targets := b.forwardTargetsLocked(p, dst)
-	b.mu.RUnlock()
-	if len(targets) != 1 {
-		return ""
-	}
-	return targets[0].nic.Name()
+	b.forwardFrame(p, work)
 }
 
 // netfilterDeliverUp gives the original frame to the IP layer of the bridge. It

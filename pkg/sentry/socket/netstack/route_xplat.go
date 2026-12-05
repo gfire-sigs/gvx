@@ -138,7 +138,7 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 				return routeRequest{}, syserr.ErrInvalidArgument
 			}
 			table = v
-		case linux.RTA_METRICS:
+		case linux.RTA_METRICS, linux.RTA_METRICS | linux.NLA_F_NESTED:
 			m, err := routeMTU(value)
 			if err != nil {
 				return routeRequest{}, err

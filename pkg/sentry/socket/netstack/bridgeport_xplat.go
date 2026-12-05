@@ -21,41 +21,127 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip"
 )
 
-// iflaBrportMode is IFLA_BRPORT_MODE of include/uapi/linux/if_link.h. It is the
-// hairpin switch of a bridge port.
-const iflaBrportMode = 4
-
-// setBridgePortInfo applies the IFLA_PROTINFO attribute of an RTM_SETLINK
-// request on a bridge port. dockerd sets the hairpin mode on the host side of
-// each veth pair when it runs with --userland-proxy=false.
-//
-// The bridge of the stack writes every frame that its own IP layer sends to
-// every port, including the port of the original sender. A DNAT rule that
-// sends a connection of a container back to the same container therefore
-// works, and the hairpin mode needs no state. The bridge does not reflect a
-// frame between two MAC addresses behind one port.
-func (s *Stack) setBridgePortInfo(id tcpip.NICID, protinfo nlmsg.BytesView) *syserr.Error {
-	if _, ok := s.Stack.GetNICCoordinatorID(id); !ok {
-		// Linux accepts bridge port attributes only for bridge ports.
-		return syserr.ErrNotSupported
-	}
-	return checkBridgePortInfo(protinfo)
+// bridgePortUpdate holds validated bridge port attribute updates parsed from
+// IFLA_PROTINFO or IFLA_INFO_SLAVE_DATA.
+type bridgePortUpdate struct {
+	present     bool
+	setIsolated bool
+	isolated    bool
+	setHairpin  bool
+	hairpin     bool
 }
 
-// checkBridgePortInfo validates the nested attributes of IFLA_PROTINFO. The
-// stack knows only the hairpin mode. As in Linux, any non-zero byte turns it on.
-func checkBridgePortInfo(protinfo nlmsg.BytesView) *syserr.Error {
+// lookupNestedAttr looks up typ with or without the NLA_F_NESTED bit.
+func lookupNestedAttr(attrs map[uint16]nlmsg.BytesView, typ uint16) (nlmsg.BytesView, bool) {
+	if v, ok := attrs[typ]; ok {
+		return v, true
+	}
+	v, ok := attrs[typ|linux.NLA_F_NESTED]
+	return v, ok
+}
+
+// parseBridgePortInfo validates the nested attributes of IFLA_PROTINFO or
+// IFLA_INFO_SLAVE_DATA for a bridge port without mutating stack state. As in
+// Linux net/bridge/br_netlink.c:br_set_port_flag, any non-zero byte turns the
+// boolean flag on.
+func parseBridgePortInfo(protinfo nlmsg.BytesView) (bridgePortUpdate, *syserr.Error) {
 	attrs, ok := nlmsg.AttrsView(protinfo).Parse()
 	if !ok {
-		return syserr.ErrInvalidArgument
+		return bridgePortUpdate{}, syserr.ErrInvalidArgument
 	}
+	u := bridgePortUpdate{present: true}
 	for t, v := range attrs {
-		if t&linux.NLA_TYPE_MASK != iflaBrportMode {
-			return syserr.ErrNotSupported
-		}
-		if len(v) != 1 {
-			return syserr.ErrInvalidArgument
+		switch t & linux.NLA_TYPE_MASK {
+		case linux.IFLA_BRPORT_MODE:
+			if len(v) != 1 {
+				return bridgePortUpdate{}, syserr.ErrInvalidArgument
+			}
+			u.setHairpin = true
+			u.hairpin = v[0] != 0
+		case linux.IFLA_BRPORT_ISOLATED:
+			if len(v) != 1 {
+				return bridgePortUpdate{}, syserr.ErrInvalidArgument
+			}
+			u.setIsolated = true
+			u.isolated = v[0] != 0
+		default:
+			return bridgePortUpdate{}, syserr.ErrNotSupported
 		}
 	}
-	return nil
+	return u, nil
+}
+
+// parseBridgeSlaveInfo validates IFLA_LINKINFO for bridge slave attributes
+// (IFLA_INFO_SLAVE_KIND and IFLA_INFO_SLAVE_DATA). It ignores IFLA_INFO_KIND
+// and IFLA_INFO_DATA so RTM_NEWLINK link creation paths that pass linkAttrs
+// through setLinkLocked succeed unchanged, and rejects unknown IFLA_INFO_*
+// attributes with EOPNOTSUPP.
+func parseBridgeSlaveInfo(linkInfo nlmsg.BytesView) (bridgePortUpdate, *syserr.Error) {
+	infoAttrs, ok := nlmsg.AttrsView(linkInfo).Parse()
+	if !ok {
+		return bridgePortUpdate{}, syserr.ErrInvalidArgument
+	}
+	var (
+		hasSlaveKind bool
+		slaveKind    string
+		hasSlaveData bool
+		slaveData    nlmsg.BytesView
+	)
+	for attr, val := range infoAttrs {
+		switch attr {
+		case linux.IFLA_INFO_KIND, linux.IFLA_INFO_DATA, linux.IFLA_INFO_DATA | linux.NLA_F_NESTED:
+		case linux.IFLA_INFO_SLAVE_KIND:
+			hasSlaveKind = true
+			slaveKind = val.String()
+		case linux.IFLA_INFO_SLAVE_DATA, linux.IFLA_INFO_SLAVE_DATA | linux.NLA_F_NESTED:
+			hasSlaveData = true
+			slaveData = val
+		default:
+			return bridgePortUpdate{}, syserr.ErrNotSupported
+		}
+	}
+	if !hasSlaveKind && !hasSlaveData {
+		return bridgePortUpdate{}, nil
+	}
+	if hasSlaveKind && slaveKind != "bridge" {
+		return bridgePortUpdate{}, syserr.ErrNotSupported
+	}
+	if hasSlaveData {
+		return parseBridgePortInfo(slaveData)
+	}
+	return bridgePortUpdate{present: true}, nil
+}
+
+// mergeBridgePortUpdate combines updates from IFLA_PROTINFO and
+// IFLA_INFO_SLAVE_DATA in deterministic order (prot first, then slave).
+func mergeBridgePortUpdate(prot, slave bridgePortUpdate) bridgePortUpdate {
+	out := prot
+	if slave.present {
+		out.present = true
+	}
+	if slave.setIsolated {
+		out.setIsolated = true
+		out.isolated = slave.isolated
+	}
+	if slave.setHairpin {
+		out.setHairpin = true
+		out.hairpin = slave.hairpin
+	}
+	return out
+}
+
+// applyBridgePortUpdate applies validated bridge port flags to NIC id and
+// reports whether any port flag changed.
+func (s *Stack) applyBridgePortUpdate(id tcpip.NICID, u bridgePortUpdate) (bool, *syserr.Error) {
+	changed, err := s.Stack.SetBridgePortFlags(id, u.setIsolated, u.isolated, u.setHairpin, u.hairpin)
+	if err != nil {
+		return false, syserr.TranslateNetstackError(err)
+	}
+	return changed, nil
+}
+
+// BridgePortFlags returns the isolated and hairpin flags for bridge port id.
+// ok is false when id is not enslaved to a bridge.
+func (s *Stack) BridgePortFlags(id int32) (isolated, hairpin, ok bool) {
+	return s.Stack.BridgePortFlags(tcpip.NICID(id))
 }

@@ -426,16 +426,41 @@ const (
 // fail answers the request with an error. An error with a failing element in
 // a batch carries the line number of that element.
 func (r *ipsetRequest) fail(errno int) *syserr.Error {
-	r.failWith(errno, r.msg.Buffer())
+	r.failWith(errno, r.msg.Buffer(), false /* uncapped */)
 	return nil
 }
 
-// failWith adds the NLMSG_ERROR message that carries request.
-func (r *ipsetRequest) failWith(errno int, request []byte) {
-	m := r.ms.AddMessage(linux.NetlinkMessageHeader{Type: linux.NLMSG_ERROR})
+// failWith adds the NLMSG_ERROR message that carries request. When uncapped is
+// true (for IPSET_ATTR_LINENO batch errors), the full 4-byte-padded request is
+// always echoed even when NETLINK_CAP_ACK is enabled on the socket, matching
+// Linux net/netfilter/ipset/ip_set_core.c:call_ad.
+func (r *ipsetRequest) failWith(errno int, request []byte, uncapped bool) {
+	if sock, ok := r.dumps.(*netlink.Socket); ok {
+		if uncapped {
+			sock.DumpErrorUncappedRaw(request, r.ms, int32(errno))
+		} else {
+			sock.DumpErrorRaw(request, r.ms, int32(errno))
+		}
+		return
+	}
+	seq := r.ms.Seq
+	if len(request) >= linux.NetlinkMessageHeaderSize {
+		seq = binary.NativeEndian.Uint32(request[8:12])
+	}
+	m := nlmsg.NewMessage(linux.NetlinkMessageHeader{
+		Type:   linux.NLMSG_ERROR,
+		Seq:    seq,
+		PortID: uint32(r.ms.PortID),
+	})
 	m.Put(primitive.AllocateInt32(int32(-errno)))
 	m.Put(primitive.AsByteSlice(request))
+	if pad := (linux.NLMSG_ALIGNTO - len(request)%linux.NLMSG_ALIGNTO) % linux.NLMSG_ALIGNTO; pad > 0 {
+		var zeroPad [linux.NLMSG_ALIGNTO]byte
+		m.Put(primitive.AsByteSlice(zeroPad[:pad]))
+	}
+	r.ms.Messages = append(r.ms.Messages, m)
 	r.ms.ContainsError = true
+	r.ms.Multi = false
 }
 
 // codeOf converts the error of the registry to a negative code.
@@ -863,7 +888,7 @@ func (r *ipsetRequest) applyOne(name string, family uint8, adt ipset.Adt, data i
 	if top, ok := r.attrs[ipsetAttrLineno]; ok && lineno != nil && binary.NativeEndian.Uint32(lineno) != 0 {
 		request := bytes.Clone(r.msg.Buffer())
 		copy(request[top.offset:top.offset+4], lineno)
-		r.failWith(-code, request)
+		r.failWith(-code, request, true /* uncapped */)
 		return codeAnswered
 	}
 	return code

@@ -16,10 +16,12 @@ package stack_test
 
 import (
 	"bytes"
+	stdcontext "context"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/buffer"
+	"z.gfire.dev/gvx/pkg/state"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/faketime"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
@@ -334,5 +336,268 @@ func TestBridgeDeliversIPv4ToOtherPortMAC(t *testing.T) {
 	}
 	if got.String() != string(payload) {
 		t.Fatalf("payload = %q, want %q", got.String(), string(payload))
+	}
+}
+
+// Property: Bridge port isolation (BR_ISOLATED) drops known-unicast and
+// flood/broadcast frames between two isolated ports (while still learning the
+// source MAC), allows bidirectional traffic between isolated and non-isolated
+// ports, allows isolated-to-bridge-IP local delivery, and allows bridge-IP
+// WritePackets to isolated ports.
+// Distinct fault: forwarding between isolated ports or blocking isolated<->non-isolated/bridge traffic.
+func TestBridgePortIsolationForwarding(t *testing.T) {
+	b := newTestBridge(t)
+	// Isolate ports 0 (NIC 10) and 2 (NIC 12); keep port 1 (NIC 11) non-isolated.
+	for _, id := range []tcpip.NICID{10, 12} {
+		changed, err := b.stack.SetBridgePortFlags(id, true, true, false, false)
+		if err != nil || !changed {
+			t.Fatalf("SetBridgePortFlags(%d, isolated=true) = (%t, %v), want (true, nil)", id, changed, err)
+		}
+	}
+	// Idempotent re-apply reports changed=false.
+	if changed, err := b.stack.SetBridgePortFlags(10, true, true, false, false); err != nil || changed {
+		t.Fatalf("repeat SetBridgePortFlags(10) = (%t, %v), want (false, nil)", changed, err)
+	}
+	if iso, hp, ok := b.stack.BridgePortFlags(10); !ok || !iso || hp {
+		t.Fatalf("BridgePortFlags(10) = (%t, %t, %t), want (true, false, true)", iso, hp, ok)
+	}
+	if iso, hp, ok := b.stack.BridgePortFlags(11); !ok || iso || hp {
+		t.Fatalf("BridgePortFlags(11) = (%t, %t, %t), want (false, false, true)", iso, hp, ok)
+	}
+
+	// Non-isolated port 1 broadcasts to learn its MAC and settle both isolated ports.
+	b.hosts[1].send(macs[1], header.EthernetBroadcastAddress, "from-open")
+	b.requireReceived(b.settle(1), [3][]string{{"from-open"}, nil, {"from-open"}})
+
+	// Isolated port 0 broadcasts: non-isolated port 1 receives it, isolated port 2 drops it.
+	// Source MAC of host 0 is still learned despite dropping to port 2.
+	b.hosts[0].send(macs[0], header.EthernetBroadcastAddress, "iso0-bcast")
+	// Settle via non-isolated port 1 after waiting for port 1 to receive iso0-bcast.
+	waitFrame := func(h *bridgeHost, want string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case f := <-h.frames:
+				if string(f[header.EthernetMinimumSize:]) == want {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %q", want)
+			}
+		}
+	}
+	waitFrame(b.hosts[1], "iso0-bcast")
+	if got := b.hosts[2].received(); len(got) != 0 {
+		t.Fatalf("isolated port 2 received broadcast from isolated port 0: %q", got)
+	}
+
+	// Isolated port 2 broadcasts so bridge learns macs[2] (port 1 gets it, port 0 drops it).
+	b.hosts[2].send(macs[2], header.EthernetBroadcastAddress, "iso2-bcast")
+	waitFrame(b.hosts[1], "iso2-bcast")
+	if got := b.hosts[0].received(); len(got) != 0 {
+		t.Fatalf("isolated port 0 received broadcast from isolated port 2: %q", got)
+	}
+
+	// Known unicast isolated 0 -> isolated 2: dropped.
+	// Known unicast isolated 0 -> non-isolated 1: delivered.
+	b.hosts[0].send(macs[0], macs[2], "iso0-to-iso2")
+	b.hosts[0].send(macs[0], macs[1], "iso0-to-open1")
+	waitFrame(b.hosts[1], "iso0-to-open1")
+	if got := b.hosts[2].received(); len(got) != 0 {
+		t.Fatalf("isolated port 2 received known unicast from isolated port 0: %q", got)
+	}
+
+	// Known unicast non-isolated 1 -> isolated 2: delivered.
+	b.hosts[1].send(macs[1], macs[2], "open1-to-iso2")
+	b.requireReceived(b.settle(1), [3][]string{nil, nil, {"open1-to-iso2"}})
+
+	// Bridge local IP layer WritePackets -> isolated port 2: delivered.
+	neighbor := tcpip.AddrFrom4([4]byte{10, 0, 0, 3})
+	if err := b.stack.AddStaticNeighbor(bridgeNICID, ipv4.ProtocolNumber, neighbor, macs[2]); err != nil {
+		t.Fatalf("AddStaticNeighbor: %s", err)
+	}
+	var wq waiter.Queue
+	ep, err := b.stack.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %s", err)
+	}
+	defer ep.Close()
+	if _, err := ep.Write(bytes.NewReader([]byte("from-bridge-ip")), tcpip.WriteOptions{To: &tcpip.FullAddress{Addr: neighbor, Port: 9}}); err != nil {
+		t.Fatalf("Write: %s", err)
+	}
+	got := b.settle(1)
+	if len(got[2]) != 1 {
+		t.Fatalf("isolated port 2 received %d bridge-IP frames, want 1", len(got[2]))
+	}
+
+	// Isolated port 0 -> bridge local IP layer: delivered.
+	var rxWQ waiter.Queue
+	rxEP, err := b.stack.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &rxWQ)
+	if err != nil {
+		t.Fatalf("NewEndpoint(rx): %s", err)
+	}
+	defer rxEP.Close()
+	if err := rxEP.Bind(tcpip.FullAddress{Port: 9010}); err != nil {
+		t.Fatalf("Bind: %s", err)
+	}
+	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+	rxWQ.EventRegister(&we)
+	defer rxWQ.EventUnregister(&we)
+
+	payload := []byte("iso-to-bridge-ip")
+	udpLen := header.UDPMinimumSize + len(payload)
+	frame := make([]byte, header.EthernetMinimumSize+header.IPv4MinimumSize+udpLen)
+	header.Ethernet(frame).Encode(&header.EthernetFields{SrcAddr: macs[0], DstAddr: b.mac, Type: header.IPv4ProtocolNumber})
+	ip := header.IPv4(frame[header.EthernetMinimumSize:])
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(header.IPv4MinimumSize + udpLen),
+		Protocol:    uint8(header.UDPProtocolNumber),
+		TTL:         64,
+		SrcAddr:     tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
+		DstAddr:     bridgeIP,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	u := header.UDP(frame[header.EthernetMinimumSize+header.IPv4MinimumSize:])
+	u.Encode(&header.UDPFields{SrcPort: 41001, DstPort: 9010, Length: uint16(udpLen)})
+	copy(frame[len(frame)-len(payload):], payload)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+	var list stack.PacketBufferList
+	list.PushBack(pkt)
+	b.hosts[0].end.WritePackets(list)
+	pkt.DecRef()
+
+	var rxBuf bytes.Buffer
+	for {
+		_, rerr := rxEP.Read(&rxBuf, tcpip.ReadOptions{})
+		if _, wb := rerr.(*tcpip.ErrWouldBlock); !wb {
+			if rerr != nil {
+				t.Fatalf("Read: %s", rerr)
+			}
+			break
+		}
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for UDP packet from isolated port to bridge IP")
+		}
+	}
+	if rxBuf.String() != string(payload) {
+		t.Fatalf("bridge IP received %q, want %q", rxBuf.String(), string(payload))
+	}
+
+	// Clearing isolation on port 2 restores isolated 0 -> port 2 unicast.
+	if changed, err := b.stack.SetBridgePortFlags(12, true, false, false, false); err != nil || !changed {
+		t.Fatalf("SetBridgePortFlags(12, isolated=false) = (%t, %v), want (true, nil)", changed, err)
+	}
+	b.hosts[0].send(macs[0], macs[2], "after-unisolate")
+	waitFrame(b.hosts[2], "after-unisolate")
+}
+
+// Property: bridgePort isolated and hairpin flags survive pkg/state save and
+// load and continue enforcing isolation after restore.
+// Distinct fault: losing bridgePort flags across checkpoint/restore.
+func TestBridgePortFlagsSurviveSaveRestore(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              faketime.NewManualClock(),
+	})
+	defer s.Close()
+	if err := s.CreateNICWithOptions(bridgeNICID, stack.NewBridgeEndpoint(1500), stack.NICOptions{Name: "br0", Kind: "bridge"}); err != nil {
+		t.Fatalf("CreateNICWithOptions(bridge): %s", err)
+	}
+	for i := range 3 {
+		port, far := veth.NewPair(1500, 64)
+		t.Cleanup(func() { far.Close() })
+		id := tcpip.NICID(10 + i)
+		if err := s.CreateNICWithOptions(id, ethernet.New(port), stack.NICOptions{Name: "veth" + string(rune('0'+i)), Kind: "veth"}); err != nil {
+			t.Fatalf("CreateNICWithOptions(port %d): %s", i, err)
+		}
+		if err := s.SetNICCoordinator(id, bridgeNICID); err != nil {
+			t.Fatalf("SetNICCoordinator(port %d): %s", i, err)
+		}
+	}
+	if changed, err := s.SetBridgePortFlags(10, true, true, true, true); err != nil || !changed {
+		t.Fatalf("SetBridgePortFlags(10): (%t, %v)", changed, err)
+	}
+	if changed, err := s.SetBridgePortFlags(12, true, true, false, false); err != nil || !changed {
+		t.Fatalf("SetBridgePortFlags(12): (%t, %v)", changed, err)
+	}
+	s.SetRemoveConf(true)
+	var buf bytes.Buffer
+	if _, err := state.Save(stdcontext.Background(), &buf, &s); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	var restored *stack.Stack
+	if _, err := state.Load(stdcontext.Background(), bytes.NewReader(buf.Bytes()), &restored); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	defer restored.Close()
+	restored.Restore()
+	if iso, hp, ok := restored.BridgePortFlags(10); !ok || !iso || !hp {
+		t.Fatalf("restored BridgePortFlags(10) = (%t, %t, %t), want (true, true, true)", iso, hp, ok)
+	}
+	if iso, hp, ok := restored.BridgePortFlags(11); !ok || iso || hp {
+		t.Fatalf("restored BridgePortFlags(11) = (%t, %t, %t), want (false, false, true)", iso, hp, ok)
+	}
+	if iso, hp, ok := restored.BridgePortFlags(12); !ok || !iso || hp {
+		t.Fatalf("restored BridgePortFlags(12) = (%t, %t, %t), want (true, false, true)", iso, hp, ok)
+	}
+}
+
+// Property: Coordinator lifecycle enforces self-enslave EINVAL, conflicting
+// re-enslave EBUSY, ClearNICCoordinator detachment (nomaster), and clean
+// port reattachment when a bridge NIC is removed.
+// Distinct fault: leaking bridge ports on re-enslave, silent no-op on nomaster,
+// or leaving ports attached to a dead bridgePort on bridge removal.
+func TestBridgeCoordinatorLifecycle(t *testing.T) {
+	b := newTestBridge(t)
+	const bridge2NICID = 2
+	if err := b.stack.CreateNIC(bridge2NICID, stack.NewBridgeEndpoint(1500)); err != nil {
+		t.Fatalf("CreateNIC(bridge2): %s", err)
+	}
+	// Self-enslave fails with ErrInvalidEndpointState (EINVAL).
+	if err := b.stack.SetNICCoordinator(bridgeNICID, bridgeNICID); err == nil {
+		t.Fatal("SetNICCoordinator(bridge, bridge) succeeded, want ErrInvalidEndpointState")
+	} else if _, ok := err.(*tcpip.ErrInvalidEndpointState); !ok {
+		t.Fatalf("SetNICCoordinator(bridge, bridge) = %T, want *tcpip.ErrInvalidEndpointState", err)
+	}
+	// Re-enslaving port 10 to a different bridge fails with ErrEndpointBusy (EBUSY).
+	if err := b.stack.SetNICCoordinator(10, bridge2NICID); err == nil {
+		t.Fatal("SetNICCoordinator(10, bridge2) succeeded, want ErrEndpointBusy")
+	} else if _, ok := err.(*tcpip.ErrEndpointBusy); !ok {
+		t.Fatalf("SetNICCoordinator(10, bridge2) = %T, want *tcpip.ErrEndpointBusy", err)
+	}
+	// Same-master EnsureNICCoordinator is a no-op (changed=false).
+	if changed, err := b.stack.EnsureNICCoordinator(10, bridgeNICID); err != nil || changed {
+		t.Fatalf("EnsureNICCoordinator(10, bridge1) = (%t, %v), want (false, nil)", changed, err)
+	}
+	// ClearNICCoordinator detaches port 10 cleanly.
+	if detached, err := b.stack.ClearNICCoordinator(10); err != nil || !detached {
+		t.Fatalf("ClearNICCoordinator(10) = (%t, %v), want (true, nil)", detached, err)
+	}
+	if _, ok := b.stack.GetNICCoordinatorID(10); ok {
+		t.Fatal("port 10 still has a coordinator after ClearNICCoordinator")
+	}
+	// Second ClearNICCoordinator is a no-op (changed=false).
+	if detached, err := b.stack.ClearNICCoordinator(10); err != nil || detached {
+		t.Fatalf("repeat ClearNICCoordinator(10) = (%t, %v), want (false, nil)", detached, err)
+	}
+	// After detachment, port 10 can be enslaved to bridge2.
+	if changed, err := b.stack.EnsureNICCoordinator(10, bridge2NICID); err != nil || !changed {
+		t.Fatalf("EnsureNICCoordinator(10, bridge2) = (%t, %v), want (true, nil)", changed, err)
+	}
+	// Removing bridge1 detaches remaining ports (11, 12) and resets their Primary.
+	if err := b.stack.RemoveNIC(bridgeNICID); err != nil {
+		t.Fatalf("RemoveNIC(bridge1): %s", err)
+	}
+	for _, id := range []tcpip.NICID{11, 12} {
+		if _, ok := b.stack.GetNICCoordinatorID(id); ok {
+			t.Fatalf("port %d still reports coordinator after bridge removal", id)
+		}
+		if _, _, ok := b.stack.BridgePortFlags(id); ok {
+			t.Fatalf("port %d still reports bridge port flags after bridge removal", id)
+		}
 	}
 }

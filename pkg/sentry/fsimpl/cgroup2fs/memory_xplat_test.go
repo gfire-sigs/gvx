@@ -16,6 +16,8 @@ package cgroup2fs
 
 import (
 	"bytes"
+	"errors"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -24,11 +26,18 @@ import (
 	"time"
 	"weak"
 
+	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/fspath"
+	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 func parseMemoryStat(t *testing.T, text string) map[string]uint64 {
@@ -322,5 +331,334 @@ func TestFilesystemsAreFreeAfterTheLastReference(t *testing.T) {
 	}
 	if leaked != 0 {
 		t.Errorf("%d of %d filesystems stay reachable after the last reference is gone", leaked, count)
+	}
+}
+
+// Property: parseMemoryLimit matches Linux page_counter_memparse across zero,
+// page rounding, unit suffixes, signs, malformed strings, and int64/uint64
+// overflow clamping to math.MaxInt64.
+// Distinct fault: accepting "+4096"/"-0", failing instead of clamping on
+// uint64/shift overflow ("8E", "16E", MaxUint64+1), or MaxInt64-1 vs MaxInt64
+// rounding discontinuity.
+func TestParseMemoryLimitBoundaryMatrix(t *testing.T) {
+	page := int64(hostarch.PageSize)
+	tests := []struct {
+		in      string
+		want    int64
+		wantErr bool
+	}{
+		{in: "0", want: 0},
+		{in: "1", want: 0},
+		{in: strconv.FormatInt(page-1, 10), want: 0},
+		{in: strconv.FormatInt(page, 10), want: page},
+		{in: strconv.FormatInt(page+1, 10), want: page},
+		{in: "4K", want: 4096},
+		{in: "4KiB", want: 4096},
+		{in: "64M", want: 64 << 20},
+		{in: "1GiB", want: 1 << 30},
+		{in: "max", want: math.MaxInt64},
+		{in: "8E", want: math.MaxInt64},
+		{in: "16E", want: math.MaxInt64},
+		{in: strconv.FormatInt(math.MaxInt64-1, 10), want: math.MaxInt64},
+		{in: strconv.FormatInt(math.MaxInt64, 10), want: math.MaxInt64},
+		{in: strconv.FormatUint(math.MaxUint64, 10), want: math.MaxInt64},
+		{in: "18446744073709551616", want: math.MaxInt64},
+		{in: "999999999999999999999999999999", want: math.MaxInt64},
+		{in: "+4096", wantErr: true},
+		{in: "-1", wantErr: true},
+		{in: "-0", wantErr: true},
+		{in: "", wantErr: true},
+		{in: "K", wantErr: true},
+		{in: "10X", wantErr: true},
+		{in: "18446744073709551616X", wantErr: true},
+		{in: "1 0", wantErr: true},
+	}
+	for _, tc := range tests {
+		got, err := parseMemoryLimit(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("parseMemoryLimit(%q) = (%d, nil), want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("parseMemoryLimit(%q) error = %v, want %d", tc.in, err, tc.want)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("parseMemoryLimit(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func readCgroupFile(t *testing.T, ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry, path string) string {
+	t.Helper()
+	fd := openCgroupRead(t, ctx, vfsObj, creds, root, path)
+	defer fd.DecRef(ctx)
+	return readAllFD(t, ctx, fd)
+}
+
+func writeCgroupCtxErr(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry, path, data string) error {
+	pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(path)}
+	fd, err := vfsObj.OpenAt(ctx, creds, pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		return err
+	}
+	defer fd.DecRef(ctx)
+	_, err = fd.Write(ctx, usermem.BytesIOSequence([]byte(data)), vfs.WriteOptions{})
+	return err
+}
+
+func statCgroupMode(t *testing.T, ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry, path string) linux.FileMode {
+	t.Helper()
+	pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(path)}
+	st, err := vfsObj.StatAt(ctx, creds, pop, &vfs.StatOptions{Mask: linux.STATX_MODE})
+	if err != nil {
+		t.Fatalf("StatAt(%s): %v", path, err)
+	}
+	return linux.FileMode(st.Mode) & 0777
+}
+
+func assertCgroupENOENT(t *testing.T, ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry, path string) {
+	t.Helper()
+	pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(path)}
+	if _, err := vfsObj.StatAt(ctx, creds, pop, &vfs.StatOptions{}); !errors.Is(err, linuxerr.ENOENT) {
+		t.Errorf("StatAt(%s) = %v, want ENOENT", path, err)
+	}
+}
+
+// Property: Non-root memory cgroups expose memory.min, memory.low,
+// memory.swap.{max,high,current,peak,events}, and non-hierarchical
+// memory.events.local with exact Linux permissions, root absence, page-aligned
+// writes, no memEnforcer arming on passive limits, nsdelegate enforcement, and
+// clean removal/reset on -memory/+memory.
+// Distinct fault: ENOENT on kubelet memory.min/low/swap writes, hierarchical
+// bleed into parent memory.events.local, or leaking inodes on controller disable.
+func TestMemoryMinLowSwapAndLocalEventsLifecycle(t *testing.T) {
+	k, task, root := bootTestKernelWithInitTask(t, MemoryEnforcerOptions{PollInterval: 50 * time.Millisecond})
+	sctx := k.SupervisorContext()
+	creds := auth.CredentialsFromContext(sctx)
+	vfsObj := k.VFS()
+	fs := k.Cgroup2FS().(*filesystem)
+	t.Cleanup(fs.releaseXplat)
+
+	// Root cgroup must NOT expose non-root memory files.
+	for _, name := range []string{
+		"memory.min", "memory.low",
+		"memory.swap.max", "memory.swap.high", "memory.swap.current", "memory.swap.peak", "memory.swap.events",
+		"memory.events.local",
+	} {
+		assertCgroupENOENT(t, sctx, vfsObj, creds, root, "/cgroup/"+name)
+	}
+
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/cgroup.subtree_control", "+memory +cpu +cpuset\n")
+	for _, dir := range []string{"/cgroup/pod", "/cgroup/pod/child"} {
+		if err := vfsObj.MkdirAt(sctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(dir)}, &vfs.MkdirOptions{Mode: 0755}); err != nil {
+			t.Fatalf("MkdirAt(%s): %v", dir, err)
+		}
+		if dir == "/cgroup/pod" {
+			writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cgroup.subtree_control", "+memory\n")
+		}
+	}
+
+	// Verify defaults and permissions on /cgroup/pod.
+	for _, tc := range []struct {
+		name string
+		want string
+		perm linux.FileMode
+	}{
+		{"memory.min", "0\n", 0644},
+		{"memory.low", "0\n", 0644},
+		{"memory.swap.max", "max\n", 0644},
+		{"memory.swap.high", "max\n", 0644},
+		{"memory.swap.current", "0\n", 0444},
+		{"memory.swap.peak", "0\n", 0444},
+		{"memory.swap.events", "high 0\nmax 0\nfail 0\n", 0444},
+		{"memory.events.local", "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0\n", 0444},
+	} {
+		p := "/cgroup/pod/" + tc.name
+		if got := statCgroupMode(t, sctx, vfsObj, creds, root, p); got != tc.perm {
+			t.Errorf("%s perm = %#o, want %#o", p, got, tc.perm)
+		}
+		if got := readCgroupFile(t, sctx, vfsObj, creds, root, p); got != tc.want {
+			t.Errorf("%s default = %q, want %q", p, got, tc.want)
+		}
+	}
+
+	// Page-aligned writes, suffix writes, max, reset to 0, and non-inheritance.
+	for _, file := range []string{"memory.min", "memory.low"} {
+		p := "/cgroup/pod/" + file
+		for _, tc := range []struct{ in, want string }{
+			{"1\n", "0\n"},
+			{"4096\n", "4096\n"},
+			{"4097\n", "4096\n"},
+			{"64M\n", strconv.FormatInt(64<<20, 10) + "\n"},
+			{"max\n", "max\n"},
+			{"0\n", "0\n"},
+			{"8192\n", "8192\n"},
+		} {
+			writeCgroupFile(t, sctx, vfsObj, creds, root, p, tc.in)
+			if got := readCgroupFile(t, sctx, vfsObj, creds, root, p); got != tc.want {
+				t.Errorf("%s after write %q = %q, want %q", p, tc.in, got, tc.want)
+			}
+		}
+		for _, bad := range []string{"-1\n", "+4096\n", "abc\n", "", strings.Repeat("1", 1025)} {
+			if err := writeCgroupCtxErr(sctx, vfsObj, creds, root, p, bad); !errors.Is(err, linuxerr.EINVAL) {
+				t.Errorf("%s write %q err = %v, want EINVAL", p, bad, err)
+			}
+		}
+		if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/"+file); got != "0\n" {
+			t.Errorf("child %s inherited parent value %q, want \"0\\n\"", file, got)
+		}
+	}
+
+	// Swap limits accept writes and round-trip.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.max", "0\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.high", "16M\n")
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.max"); got != "0\n" {
+		t.Errorf("memory.swap.max = %q, want \"0\\n\"", got)
+	}
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.high"); got != strconv.FormatInt(16<<20, 10)+"\n" {
+		t.Errorf("memory.swap.high = %q", got)
+	}
+
+	// Passive limits MUST NOT arm the memory enforcer goroutine.
+	if fs.memEnforcer.running.Load() {
+		t.Fatal("passive memory.min/low/swap writes erroneously armed memEnforcer")
+	}
+
+	// memory.events.local counts ONLY local events, while memory.events counts hierarchically.
+	rawPod, _ := fs.FindCgroup(sctx, "/pod")
+	rawChild, _ := fs.FindCgroup(sctx, "/pod/child")
+	_, podMem := podControllers(rawPod.(*cgroup))
+	_, childMem := podControllers(rawChild.(*cgroup))
+	childMem.countOOMEvent(sctx)
+	childMem.countOOMKill(sctx)
+	childMem.countOOMGroupKill(sctx)
+
+	wantEvent := "low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 1\nsock_throttled 0\n"
+	wantZero := "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0\n"
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/memory.events"); got != wantEvent {
+		t.Errorf("child memory.events =\n%s\nwant:\n%s", got, wantEvent)
+	}
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/memory.events.local"); got != wantEvent {
+		t.Errorf("child memory.events.local =\n%s\nwant:\n%s", got, wantEvent)
+	}
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.events"); got != wantEvent {
+		t.Errorf("parent memory.events =\n%s\nwant:\n%s", got, wantEvent)
+	}
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.events.local"); got != wantZero {
+		t.Errorf("parent memory.events.local leaked child OOM events:\n%s", got)
+	}
+	_ = podMem
+
+	// Hold an open FD to /cgroup/pod/child/memory.min, disable -memory, verify
+	// ENODEV on stale FD read, ENOENT on lookup, and reset to 0 on re-enable.
+	staleFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/memory.min")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/memory.min", "4096\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cgroup.subtree_control", "-memory\n")
+	var scratch [64]byte
+	if _, err := staleFD.PRead(sctx, usermem.BytesIOSequence(scratch[:]), 0, vfs.ReadOptions{}); !errors.Is(err, linuxerr.ENODEV) {
+		t.Errorf("stale FD PRead after -memory = %v, want ENODEV", err)
+	}
+	staleFD.DecRef(sctx)
+	for _, name := range []string{
+		"memory.min", "memory.low",
+		"memory.swap.max", "memory.swap.high", "memory.swap.current", "memory.swap.peak", "memory.swap.events",
+		"memory.events.local",
+	} {
+		assertCgroupENOENT(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/"+name)
+	}
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cgroup.subtree_control", "+memory\n")
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/memory.min"); got != "0\n" {
+		t.Errorf("memory.min after -memory/+memory = %q, want \"0\\n\"", got)
+	}
+
+	// nsdelegate enforcement: a process inside a non-init cgroup namespace
+	// rooted at /pod cannot write non-delegatable files on /pod itself.
+	fs.nsDelegate.Store(true)
+	podNS := k.NewCgroupNamespace(sctx, rawPod, k.RootUserNamespace())
+	defer podNS.DecRef(sctx)
+	ls, err := limits.NewLinuxLimitSet()
+	if err != nil {
+		t.Fatalf("NewLinuxLimitSet: %v", err)
+	}
+	fdTable := k.NewFDTable()
+	mntns := task.MountNamespace()
+	mntns.IncRef()
+	podTG, _, err := k.CreateProcess(kernel.CreateProcessArgs{
+		Filename:             "/init",
+		Argv:                 []string{"/init"},
+		WorkingDirectory:     "/",
+		Credentials:          creds,
+		FDTable:              fdTable,
+		MountNamespace:       mntns,
+		Limits:               ls,
+		MaxSymlinkTraversals: linux.MaxSymlinkTraversals,
+		UTSNamespace:         k.RootUTSNamespace(),
+		IPCNamespace:         k.RootIPCNamespace(),
+		PIDNamespace:         k.RootPIDNamespace(),
+		CgroupNamespace:      podNS,
+		Origin:               kernel.OriginExec,
+	})
+	fdTable.DecRef(sctx)
+	if err != nil {
+		t.Fatalf("CreateProcess(podNS): %v", err)
+	}
+	nsCtx := podTG.Leader().AsyncContext()
+	for _, name := range []string{"memory.min", "memory.low", "memory.swap.max", "memory.swap.high", "cpu.max.burst", "cpu.idle"} {
+		if err := writeCgroupCtxErr(nsCtx, vfsObj, creds, root, "/cgroup/pod/"+name, "0\n"); !errors.Is(err, linuxerr.EPERM) {
+			t.Errorf("nsdelegate write to /cgroup/pod/%s = %v, want EPERM", name, err)
+		}
+	}
+	fs.nsDelegate.Store(false)
+}
+
+// Property: For every supported controller (cpu, memory, pids, cpuset, io),
+// every interface file created by populateInterfaceFiles is removed by
+// removeInterfaceFiles, leaving zero leaked inodes.
+// Distinct fault: adding a file to xplatInterfaceFiles without matching removal.
+func TestAllControllersPopulateRemoveParity(t *testing.T) {
+	k, _, root := bootTestKernelWithInitTask(t, MemoryEnforcerOptions{})
+	sctx := k.SupervisorContext()
+	creds := auth.CredentialsFromContext(sctx)
+	vfsObj := k.VFS()
+	fs := k.Cgroup2FS().(*filesystem)
+	t.Cleanup(fs.releaseXplat)
+
+	if err := vfsObj.MkdirAt(sctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/cgroup/parity")}, &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt: %v", err)
+	}
+	listDir := func(path string) []string {
+		t.Helper()
+		pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(path)}
+		fd, err := vfsObj.OpenAt(sctx, creds, pop, &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_DIRECTORY})
+		if err != nil {
+			t.Fatalf("OpenAt(%s): %v", path, err)
+		}
+		defer fd.DecRef(sctx)
+		var names []string
+		if err := fd.IterDirents(sctx, vfs.IterDirentsCallbackFunc(func(d vfs.Dirent) error {
+			if d.Name != "." && d.Name != ".." {
+				names = append(names, d.Name)
+			}
+			return nil
+		})); err != nil {
+			t.Fatalf("IterDirents(%s): %v", path, err)
+		}
+		slices.Sort(names)
+		return names
+	}
+
+	baseline := listDir("/cgroup/parity")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/cgroup.subtree_control", "+cpu +memory +pids +cpuset +io\n")
+	withAll := listDir("/cgroup/parity")
+	if len(withAll) <= len(baseline) {
+		t.Fatalf("enabling all controllers did not add interface files: baseline=%v withAll=%v", baseline, withAll)
+	}
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/cgroup.subtree_control", "-cpu -memory -pids -cpuset -io\n")
+	afterDisable := listDir("/cgroup/parity")
+	if !slices.Equal(afterDisable, baseline) {
+		t.Fatalf("controller disable leaked or lost files:\n got:  %v\n want: %v", afterDisable, baseline)
 	}
 }

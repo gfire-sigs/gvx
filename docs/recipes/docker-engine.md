@@ -182,7 +182,7 @@ This table summarizes practical Docker Engine boundaries inside `gvx`; see [`../
 | `docker stats` and `cgroup2` `io` | Reports memory (`memory.current`), CPU, network, and `io.stat` counters for `ext4lite` I/O (also in `rungvx stats`). `io.max` and `io.weight` throttling are not enforced. |
 | Measured memory reporting | A container holding 64 MiB reported 64 MiB on `hvf` and 101 MiB on Linux `systrap`. |
 | `docker run -m` and `--cpus` | Enforced via Sentry `memory.max` polling (Section 7.4) and `cpu.max` quotas (Section 7.5). |
-| Passive knobs | `--memory-reservation`, `--memory-swap`, and `--cpu-shares` store without enforcement; `docker run` warns on missing swap accounting. |
+| Passive knobs | `--memory-reservation`, `--memory-swap`, and `--cpu-shares` store values in `memory.low`, `memory.swap.*`, and `cpu.weight` without enforcement. |
 | Static `docker` CLI without `buildx` | Running a standalone static `docker` client binary falls back to the legacy builder. Place the `docker-buildx` plugin binary in `~/.docker/cli-plugins/docker-buildx` to enable BuildKit. |
 
 ### 7.3 Security Notes
@@ -203,7 +203,7 @@ Setting `docker run -m SIZE` writes `memory.max` in the container's cgroup. The 
 | Retained `tmpfs` data | `tmpfs` files stay charged after victim death. If usage remains above `memory.max`, the enforcer kills the next candidate after two checks. |
 | Counted memory | Anonymous memory and `tmpfs` count against `memory.max`; page cache and mapped files do not (`docker stats` counts all). Idle Go uses 1.5 to 2.7 MiB; Alpine `sleep` uses 40 to 60 KiB. |
 | Windows `systrap` | Supported; stub residency observers query `K32QueryWorkingSetEx` during scans, unmaps, and exits to update `memory.stat`, `memory.current`, and `memory.max`. |
-| Unenforced knobs | `memory.high`, `cpu.weight`, `io.weight`, `io.max`, and `memory.swap.*`. |
+| Unenforced knobs | `memory.min`, `memory.low`, `memory.high`, `memory.swap.*`, `cpu.weight`, `cpu.max.burst`, `cpu.idle`, `io.weight`, and `io.max`. |
 
 ### 7.5 CPU Limits of Containers
 

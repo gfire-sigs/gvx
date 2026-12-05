@@ -243,7 +243,7 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 			}
 		case linux.IFLA_MASTER:
 		case linux.IFLA_PROTINFO, linux.IFLA_PROTINFO | linux.NLA_F_NESTED:
-		case linux.IFLA_LINKINFO:
+		case linux.IFLA_LINKINFO, linux.IFLA_LINKINFO | linux.NLA_F_NESTED:
 		case linux.IFLA_ADDRESS:
 		case linux.IFLA_MTU:
 		case linux.IFLA_NET_NS_FD:
@@ -380,6 +380,68 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	if dstNs != nil {
 		dst = dstNs.Stack().(*Stack)
 	}
+
+	// Pre-validate address, MTU, master, and bridge port attributes before any
+	// NIC mutation (including cross-netns move) so invalid requests fail
+	// atomically without partial state updates.
+	if v, ok := linkAttrs[linux.IFLA_ADDRESS]; ok && len(v) != tcpip.LinkAddressSize {
+		return syserr.ErrInvalidArgument
+	}
+	if v, ok := linkAttrs[linux.IFLA_MTU]; ok {
+		mtu, ok := v.Uint32()
+		if !ok {
+			return syserr.ErrInvalidArgument
+		}
+		if err := src.Stack.ValidateNICMTU(id, mtu); err != nil {
+			return syserr.TranslateNetstackError(err)
+		}
+	}
+	var protUpdate, slaveUpdate bridgePortUpdate
+	if v, ok := lookupNestedAttr(linkAttrs, linux.IFLA_PROTINFO); ok {
+		var err *syserr.Error
+		if protUpdate, err = parseBridgePortInfo(v); err != nil {
+			return err
+		}
+	}
+	if v, ok := lookupNestedAttr(linkAttrs, linux.IFLA_LINKINFO); ok {
+		var err *syserr.Error
+		if slaveUpdate, err = parseBridgeSlaveInfo(v); err != nil {
+			return err
+		}
+	}
+	portUpdate := mergeBridgePortUpdate(protUpdate, slaveUpdate)
+
+	var (
+		hasMaster        bool
+		master           uint32
+		willBeBridgePort bool
+	)
+	if v, ok := linkAttrs[linux.IFLA_MASTER]; ok {
+		m, ok := v.Uint32()
+		if !ok {
+			return syserr.ErrInvalidArgument
+		}
+		hasMaster, master = true, m
+		if master != 0 {
+			var err tcpip.Error
+			if dst == src {
+				willBeBridgePort, err = src.Stack.ValidateNICCoordinator(id, tcpip.NICID(master))
+			} else if src.Stack.IsCoordinatorNIC(id) {
+				err = &tcpip.ErrNoSuchFile{}
+			} else {
+				willBeBridgePort, err = dst.Stack.ValidateCoordinatorTarget(tcpip.NICID(master))
+			}
+			if err != nil {
+				return syserr.TranslateNetstackError(err)
+			}
+		}
+	} else if dst == src {
+		_, _, willBeBridgePort = src.Stack.BridgePortFlags(id)
+	}
+	if portUpdate.present && !willBeBridgePort {
+		return syserr.ErrNotSupported
+	}
+
 	if dst != src {
 		var err tcpip.Error
 		oldID := id
@@ -450,10 +512,6 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			changed = true
 		case linux.IFLA_TXQLEN:
 			// TODO(b/340388892): support IFLA_TXQLEN.
-		case linux.IFLA_PROTINFO, linux.IFLA_PROTINFO | linux.NLA_F_NESTED:
-			if err := src.setBridgePortInfo(id, v); err != nil {
-				return err
-			}
 		}
 	}
 
@@ -472,19 +530,34 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	}
 
 	// Apply enslavement (IFLA_MASTER) after the up/down change, matching
-	// Linux's do_setlink ordering.
-	if v, ok := linkAttrs[linux.IFLA_MASTER]; ok {
-		master, ok := v.Uint32()
-		if !ok {
-			return syserr.ErrInvalidArgument
-		}
-		if master != 0 {
-			if mid, ok := src.Stack.GetNICCoordinatorID(id); !ok || mid != tcpip.NICID(master) {
-				if err := src.Stack.SetNICCoordinator(id, tcpip.NICID(master)); err != nil {
-					return syserr.TranslateNetstackError(err)
-				}
+	// Linux's do_setlink ordering, and before bridge port attributes.
+	if hasMaster {
+		if master == 0 {
+			detached, err := src.Stack.ClearNICCoordinator(id)
+			if err != nil {
+				return syserr.TranslateNetstackError(err)
+			}
+			if detached {
 				changed = true
 			}
+		} else {
+			attached, err := src.Stack.EnsureNICCoordinator(id, tcpip.NICID(master))
+			if err != nil {
+				return syserr.TranslateNetstackError(err)
+			}
+			if attached {
+				changed = true
+			}
+		}
+	}
+
+	if portUpdate.present {
+		portChanged, err := src.applyBridgePortUpdate(id, portUpdate)
+		if err != nil {
+			return err
+		}
+		if portChanged {
+			changed = true
 		}
 	}
 
@@ -747,12 +820,12 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 	if v, ok := linkAttrs[linux.IFLA_IFNAME]; ok {
 		ifname = v.String()
 	}
-	if value, ok := linkInfoAttrs[linux.IFLA_INFO_DATA]; ok {
+	if value, ok := lookupNestedAttr(linkInfoAttrs, linux.IFLA_INFO_DATA); ok {
 		linkInfoData, ok = nlmsg.AttrsView(value).Parse()
 		if !ok {
 			return syserr.ErrInvalidArgument
 		}
-		if v, ok := linkInfoData[linux.VETH_INFO_PEER]; ok {
+		if v, ok := lookupNestedAttr(linkInfoData, linux.VETH_INFO_PEER); ok {
 			if len(v) < ifinfomsg.SizeBytes() {
 				return syserr.ErrInvalidArgument
 			}
@@ -807,6 +880,7 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 		return syserr.TranslateNetstackError(err)
 	}
 	if err := s.setLinkLocked(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs); err != nil {
+		_ = s.Stack.RemoveNIC(id)
 		s.unlockSrcAndDst(ctx, dstNs)
 		peerEP.Close()
 		return err
@@ -875,6 +949,7 @@ func (s *Stack) newBridge(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesV
 		return syserr.TranslateNetstackError(err)
 	}
 	if err := s.setLinkLocked(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs); err != nil {
+		_ = s.Stack.RemoveNIC(id)
 		return err
 	}
 
@@ -887,7 +962,7 @@ func (s *Stack) newInterface(ctx context.Context, msg *nlmsg.Message, linkAttrs 
 		kind          string
 	)
 
-	if v, ok := linkAttrs[linux.IFLA_LINKINFO]; ok {
+	if v, ok := lookupNestedAttr(linkAttrs, linux.IFLA_LINKINFO); ok {
 		linkInfoAttrs, ok = nlmsg.AttrsView(v).Parse()
 		if !ok {
 			return syserr.ErrInvalidArgument
@@ -898,7 +973,8 @@ func (s *Stack) newInterface(ctx context.Context, msg *nlmsg.Message, linkAttrs 
 			switch attr {
 			case linux.IFLA_INFO_KIND:
 				kind = value.String()
-			case linux.IFLA_INFO_DATA:
+			case linux.IFLA_INFO_DATA, linux.IFLA_INFO_DATA | linux.NLA_F_NESTED:
+			case linux.IFLA_INFO_SLAVE_KIND, linux.IFLA_INFO_SLAVE_DATA, linux.IFLA_INFO_SLAVE_DATA | linux.NLA_F_NESTED:
 			default:
 				ctx.Warningf("unexpected link info attribute: %x", attr)
 				return syserr.ErrNotSupported

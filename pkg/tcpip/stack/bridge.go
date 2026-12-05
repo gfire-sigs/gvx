@@ -30,6 +30,14 @@ type bridgePort struct {
 	//
 	// +checklocks:bridge.mu
 	addr tcpip.LinkAddress
+	// isolated blocks forwarding frames between two isolated ports (BR_ISOLATED).
+	//
+	// +checklocks:bridge.mu
+	isolated bool
+	// hairpin records the IFLA_BRPORT_MODE setting for RTM_GETLINK reporting.
+	//
+	// +checklocks:bridge.mu
+	hairpin bool
 }
 
 // BridgeFDBKey is the MAC address of a device which a bridge port is associated with.
@@ -256,6 +264,7 @@ func (b *BridgeEndpoint) Attach(dispatcher NetworkDispatcher) {
 	defer b.mu.Unlock()
 	for _, p := range b.ports {
 		p.nic.Primary = nil
+		p.nic.NetworkLinkEndpoint.Attach(p.nic)
 	}
 	b.dispatcher = dispatcher
 	b.ports = make(map[tcpip.NICID]*bridgePort)

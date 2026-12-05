@@ -331,3 +331,61 @@ func TestBridgeNetfilterDNATBehindRoute(t *testing.T) {
 		t.Errorf("conntrack lists %d flows, want 1: %+v", len(entries), entries)
 	}
 }
+
+// Property: Under bridge-nf-call-iptables=1, a frame from an isolated port
+// DNAT-ed to another isolated port is dropped before FORWARD and POSTROUTING
+// hooks run (matching Linux should_deliver before NF_BR_FORWARD), while DNAT
+// to the bridge local IP or a non-isolated port succeeds.
+// Distinct fault: executing FORWARD/POSTROUTING hooks on dropped isolated frames
+// or blocking DNAT from an isolated port to the bridge IP.
+func TestBridgeNetfilterIsolationSkipsForwardHooksAndAllowsLocalDNAT(t *testing.T) {
+	t.Run("DNAT to another isolated port drops before FORWARD", func(t *testing.T) {
+		n := newNFStack(t, tcpip.FullAddress{Addr: nfPeerIP, Port: nfTargetPort})
+		n.learn()
+		for _, id := range []tcpip.NICID{10, 12} {
+			if _, err := n.stack.SetBridgePortFlags(id, true, true, false, false); err != nil {
+				t.Fatalf("SetBridgePortFlags(%d): %s", id, err)
+			}
+		}
+		rec := &hookRecorder{dst: nfPeerIP}
+		installRecorder(n.stack, rec)
+
+		n.sendDatagram(nfVirtualIP, nfVirtualPort, "blocked-by-iso")
+		// Send a trailing frame from port 0 to non-isolated port 1 so port 0's
+		// veth queue has processed blocked-by-iso before we inspect hooks/frames.
+		n.hosts[0].send(macs[0], macs[1], "flush-port0")
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case f := <-n.hosts[1].frames:
+				if string(f[header.EthernetMinimumSize:]) == "flush-port0" {
+					goto drained
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for flush-port0 on non-isolated port 1")
+			}
+		}
+	drained:
+		if got := n.hosts[2].received(); len(got) != 0 {
+			t.Fatalf("isolated port 2 received blocked DNAT frame: %q", got)
+		}
+		for _, r := range rec.seen() {
+			if r.hook == stack.Forward || r.hook == stack.Postrouting {
+				t.Fatalf("dropped isolated->isolated frame ran hook %v: %+v", r.hook, rec.seen())
+			}
+		}
+	})
+
+	t.Run("DNAT from isolated port to bridge local IP succeeds", func(t *testing.T) {
+		n := newNFStack(t, tcpip.FullAddress{Addr: nfBridgeIP, Port: nfTargetPort})
+		n.learn()
+		if _, err := n.stack.SetBridgePortFlags(10, true, true, false, false); err != nil {
+			t.Fatalf("SetBridgePortFlags(10): %s", err)
+		}
+		n.sendDatagram(nfVirtualIP, nfVirtualPort, "iso-local-dnat")
+		got, _ := n.readDatagram()
+		if got != "iso-local-dnat" {
+			t.Fatalf("bridge local IP received %q, want iso-local-dnat", got)
+		}
+	})
+}

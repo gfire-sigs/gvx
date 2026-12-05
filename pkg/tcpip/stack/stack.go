@@ -1321,6 +1321,9 @@ func (s *Stack) SetNICCoordinator(id tcpip.NICID, mid tcpip.NICID) tcpip.Error {
 	if !ok {
 		return &tcpip.ErrUnknownNICID{}
 	}
+	if id == mid {
+		return &tcpip.ErrInvalidEndpointState{}
+	}
 	// Setting a coordinator for a coordinator NIC is not allowed.
 	if _, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
 		return &tcpip.ErrNoSuchFile{}
@@ -1332,6 +1335,12 @@ func (s *Stack) SetNICCoordinator(id tcpip.NICID, mid tcpip.NICID) tcpip.Error {
 	b, ok := m.NetworkLinkEndpoint.(CoordinatorNIC)
 	if !ok {
 		return &tcpip.ErrNotSupported{}
+	}
+	if nic.Primary != nil {
+		if nic.Primary.id == mid {
+			return nil
+		}
+		return &tcpip.ErrEndpointBusy{}
 	}
 	if err := b.AddNIC(nic); err != nil {
 		return err

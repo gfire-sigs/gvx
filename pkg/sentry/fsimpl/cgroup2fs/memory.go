@@ -16,6 +16,7 @@ package cgroup2fs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -309,47 +310,56 @@ func parseMemoryLimit(str string) (int64, error) {
 		suffix = strings.ToLower(str[idx:])
 	}
 
-	val, err := strconv.ParseInt(numStr, 10, 64)
-	if err != nil {
-		return 0, err
-	}
-	if val < 0 {
-		return 0, fmt.Errorf("negative memory limit: %d", val)
-	}
-
-	result := val
+	var shift uint
 	if suffix != "" {
-		var shift uint
-		switch {
-		case strings.HasPrefix(suffix, "k"):
+		switch suffix[0] {
+		case 'k':
 			shift = 10
-		case strings.HasPrefix(suffix, "m"):
+		case 'm':
 			shift = 20
-		case strings.HasPrefix(suffix, "g"):
+		case 'g':
 			shift = 30
-		case strings.HasPrefix(suffix, "t"):
+		case 't':
 			shift = 40
-		case strings.HasPrefix(suffix, "p"):
+		case 'p':
 			shift = 50
-		case strings.HasPrefix(suffix, "e"):
+		case 'e':
 			shift = 60
 		default:
 			return 0, fmt.Errorf("invalid suffix %q", suffix)
 		}
-
 		rem := suffix[1:]
 		if rem != "" && rem != "b" && rem != "ib" {
 			return 0, fmt.Errorf("invalid suffix configuration %q", suffix)
 		}
+	}
 
-		if val > (math.MaxInt64 >> shift) {
-			return 0, fmt.Errorf("value overflowed")
+	if len(numStr) == 0 {
+		return 0, fmt.Errorf("empty numeric value in %q", str)
+	}
+	for i := 0; i < len(numStr); i++ {
+		if numStr[i] < '0' || numStr[i] > '9' {
+			return 0, fmt.Errorf("invalid memory limit %q", str)
 		}
-		result = val << shift
 	}
 
-	if result != math.MaxInt64 {
-		result = result &^ int64(hostarch.PageSize-1)
+	val, err := strconv.ParseUint(numStr, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return math.MaxInt64, nil
+		}
+		return 0, err
 	}
-	return result, nil
+
+	pageMax := uint64(math.MaxInt64 &^ int64(hostarch.PageSize-1))
+	if suffix != "" {
+		if val > math.MaxUint64>>shift {
+			return math.MaxInt64, nil
+		}
+		val <<= shift
+	}
+	if val >= pageMax {
+		return math.MaxInt64, nil
+	}
+	return int64(val &^ uint64(hostarch.PageSize-1)), nil
 }

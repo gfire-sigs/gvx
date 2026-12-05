@@ -151,6 +151,8 @@ func (p *bridgePort) StateFields() []string {
 		"bridge",
 		"nic",
 		"addr",
+		"isolated",
+		"hairpin",
 	}
 }
 
@@ -162,6 +164,8 @@ func (p *bridgePort) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &p.bridge)
 	stateSinkObject.Save(1, &p.nic)
 	stateSinkObject.Save(2, &p.addr)
+	stateSinkObject.SaveBool(3, &p.isolated)
+	stateSinkObject.SaveBool(4, &p.hairpin)
 }
 
 func (p *bridgePort) afterLoad(context.Context) {}
@@ -171,6 +175,8 @@ func (p *bridgePort) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.Load(0, &p.bridge)
 	stateSourceObject.Load(1, &p.nic)
 	stateSourceObject.Load(2, &p.addr)
+	stateSourceObject.LoadBool(3, &p.isolated)
+	stateSourceObject.LoadBool(4, &p.hairpin)
 }
 
 func (b *BridgeEndpoint) StateTypeName() string {

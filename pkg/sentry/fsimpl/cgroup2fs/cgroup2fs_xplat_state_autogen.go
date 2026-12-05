@@ -44,6 +44,113 @@ func (b *cpuBandwidth) StateLoadValue(ctx context.Context, stateSlot int, stateV
 	}
 }
 
+func (cb *cpuMaxBurst) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.cpuMaxBurst"
+}
+
+func (cb *cpuMaxBurst) StateFields() []string {
+	return []string{
+		"cc",
+		"burstUSec",
+	}
+}
+
+func (cb *cpuMaxBurst) beforeSave() {}
+
+// +checklocksignore
+func (cb *cpuMaxBurst) StateSave(stateSinkObject state.Sink) {
+	cb.beforeSave()
+	stateSinkObject.Save(0, &cb.cc)
+	stateSinkObject.Save(1, &cb.burstUSec)
+}
+
+// +checklocksignore
+func (cb *cpuMaxBurst) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &cb.cc)
+	stateSourceObject.Load(1, &cb.burstUSec)
+	stateSourceObject.AfterLoadTo(cb)
+}
+
+// +checklocksignore
+func (cb *cpuMaxBurst) StateAfterLoad(ctx context.Context) {
+	cb.afterLoad(ctx)
+}
+
+func (ci *cpuIdle) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.cpuIdle"
+}
+
+func (ci *cpuIdle) StateFields() []string {
+	return []string{
+		"idle",
+	}
+}
+
+func (ci *cpuIdle) beforeSave() {}
+
+// +checklocksignore
+func (ci *cpuIdle) StateSave(stateSinkObject state.Sink) {
+	ci.beforeSave()
+	stateSinkObject.Save(0, &ci.idle)
+}
+
+func (ci *cpuIdle) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (ci *cpuIdle) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ci.idle)
+}
+
+func (ce *cpusetCpusEffective) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.cpusetCpusEffective"
+}
+
+func (ce *cpusetCpusEffective) StateFields() []string {
+	return []string{
+		"cs",
+	}
+}
+
+func (ce *cpusetCpusEffective) beforeSave() {}
+
+// +checklocksignore
+func (ce *cpusetCpusEffective) StateSave(stateSinkObject state.Sink) {
+	ce.beforeSave()
+	stateSinkObject.Save(0, &ce.cs)
+}
+
+func (ce *cpusetCpusEffective) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (ce *cpusetCpusEffective) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ce.cs)
+}
+
+func (c *cpusetMemsEffective) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.cpusetMemsEffective"
+}
+
+func (c *cpusetMemsEffective) StateFields() []string {
+	return []string{
+		"cs",
+	}
+}
+
+func (c *cpusetMemsEffective) beforeSave() {}
+
+// +checklocksignore
+func (c *cpusetMemsEffective) StateSave(stateSinkObject state.Sink) {
+	c.beforeSave()
+	stateSinkObject.Save(0, &c.cs)
+}
+
+func (c *cpusetMemsEffective) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (c *cpusetMemsEffective) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &c.cs)
+}
+
 func (s *ioDevStats) StateTypeName() string {
 	return "pkg/sentry/fsimpl/cgroup2fs.ioDevStats"
 }
@@ -324,6 +431,11 @@ func (o *oomState) StateFields() []string {
 		"oomKill",
 		"oomGroupKill",
 		"eventsFile",
+		"localHitMax",
+		"localOOM",
+		"localOOMKill",
+		"localOOMGroupKill",
+		"localEventsFile",
 		"pending",
 		"gate",
 	}
@@ -339,8 +451,13 @@ func (o *oomState) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &o.oomKill)
 	stateSinkObject.Save(3, &o.oomGroupKill)
 	stateSinkObject.Save(4, &o.eventsFile)
-	stateSinkObject.Save(5, &o.pending)
-	stateSinkObject.Save(6, &o.gate)
+	stateSinkObject.Save(5, &o.localHitMax)
+	stateSinkObject.Save(6, &o.localOOM)
+	stateSinkObject.Save(7, &o.localOOMKill)
+	stateSinkObject.Save(8, &o.localOOMGroupKill)
+	stateSinkObject.Save(9, &o.localEventsFile)
+	stateSinkObject.Save(10, &o.pending)
+	stateSinkObject.Save(11, &o.gate)
 }
 
 func (o *oomState) afterLoad(context.Context) {}
@@ -352,8 +469,13 @@ func (o *oomState) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.Load(2, &o.oomKill)
 	stateSourceObject.Load(3, &o.oomGroupKill)
 	stateSourceObject.Load(4, &o.eventsFile)
-	stateSourceObject.Load(5, &o.pending)
-	stateSourceObject.Load(6, &o.gate)
+	stateSourceObject.Load(5, &o.localHitMax)
+	stateSourceObject.Load(6, &o.localOOM)
+	stateSourceObject.Load(7, &o.localOOMKill)
+	stateSourceObject.Load(8, &o.localOOMGroupKill)
+	stateSourceObject.Load(9, &o.localEventsFile)
+	stateSourceObject.Load(10, &o.pending)
+	stateSourceObject.Load(11, &o.gate)
 }
 
 func (g *oomGate) StateTypeName() string {
@@ -440,8 +562,200 @@ func (o *MemoryEnforcerOptions) StateLoad(ctx context.Context, stateSourceObject
 	stateSourceObject.LoadInt(2, &o.ScanRatio)
 }
 
+func (mm *memoryMin) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.memoryMin"
+}
+
+func (mm *memoryMin) StateFields() []string {
+	return []string{
+		"bytes",
+	}
+}
+
+func (mm *memoryMin) beforeSave() {}
+
+// +checklocksignore
+func (mm *memoryMin) StateSave(stateSinkObject state.Sink) {
+	mm.beforeSave()
+	stateSinkObject.Save(0, &mm.bytes)
+}
+
+func (mm *memoryMin) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (mm *memoryMin) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &mm.bytes)
+}
+
+func (ml *memoryLow) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.memoryLow"
+}
+
+func (ml *memoryLow) StateFields() []string {
+	return []string{
+		"bytes",
+	}
+}
+
+func (ml *memoryLow) beforeSave() {}
+
+// +checklocksignore
+func (ml *memoryLow) StateSave(stateSinkObject state.Sink) {
+	ml.beforeSave()
+	stateSinkObject.Save(0, &ml.bytes)
+}
+
+func (ml *memoryLow) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (ml *memoryLow) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ml.bytes)
+}
+
+func (ms *memorySwapMax) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.memorySwapMax"
+}
+
+func (ms *memorySwapMax) StateFields() []string {
+	return []string{
+		"bytes",
+	}
+}
+
+func (ms *memorySwapMax) beforeSave() {}
+
+// +checklocksignore
+func (ms *memorySwapMax) StateSave(stateSinkObject state.Sink) {
+	ms.beforeSave()
+	stateSinkObject.Save(0, &ms.bytes)
+}
+
+func (ms *memorySwapMax) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (ms *memorySwapMax) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ms.bytes)
+}
+
+func (ms *memorySwapHigh) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.memorySwapHigh"
+}
+
+func (ms *memorySwapHigh) StateFields() []string {
+	return []string{
+		"bytes",
+	}
+}
+
+func (ms *memorySwapHigh) beforeSave() {}
+
+// +checklocksignore
+func (ms *memorySwapHigh) StateSave(stateSinkObject state.Sink) {
+	ms.beforeSave()
+	stateSinkObject.Save(0, &ms.bytes)
+}
+
+func (ms *memorySwapHigh) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (ms *memorySwapHigh) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ms.bytes)
+}
+
+func (m *memorySwapCurrent) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.memorySwapCurrent"
+}
+
+func (m *memorySwapCurrent) StateFields() []string {
+	return []string{}
+}
+
+func (m *memorySwapCurrent) beforeSave() {}
+
+// +checklocksignore
+func (m *memorySwapCurrent) StateSave(stateSinkObject state.Sink) {
+	m.beforeSave()
+}
+
+func (m *memorySwapCurrent) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (m *memorySwapCurrent) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+}
+
+func (m *memorySwapPeak) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.memorySwapPeak"
+}
+
+func (m *memorySwapPeak) StateFields() []string {
+	return []string{}
+}
+
+func (m *memorySwapPeak) beforeSave() {}
+
+// +checklocksignore
+func (m *memorySwapPeak) StateSave(stateSinkObject state.Sink) {
+	m.beforeSave()
+}
+
+func (m *memorySwapPeak) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (m *memorySwapPeak) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+}
+
+func (m *memorySwapEvents) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.memorySwapEvents"
+}
+
+func (m *memorySwapEvents) StateFields() []string {
+	return []string{}
+}
+
+func (m *memorySwapEvents) beforeSave() {}
+
+// +checklocksignore
+func (m *memorySwapEvents) StateSave(stateSinkObject state.Sink) {
+	m.beforeSave()
+}
+
+func (m *memorySwapEvents) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (m *memorySwapEvents) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+}
+
+func (ml *memoryEventsLocal) StateTypeName() string {
+	return "pkg/sentry/fsimpl/cgroup2fs.memoryEventsLocal"
+}
+
+func (ml *memoryEventsLocal) StateFields() []string {
+	return []string{
+		"m",
+	}
+}
+
+func (ml *memoryEventsLocal) beforeSave() {}
+
+// +checklocksignore
+func (ml *memoryEventsLocal) StateSave(stateSinkObject state.Sink) {
+	ml.beforeSave()
+	stateSinkObject.Save(0, &ml.m)
+}
+
+func (ml *memoryEventsLocal) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (ml *memoryEventsLocal) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ml.m)
+}
+
 func init() {
 	state.RegisterNoHooks((*cpuBandwidth)(nil))
+	state.RegisterStruct((*cpuMaxBurst)(nil))
+	state.RegisterNoHooks((*cpuIdle)(nil))
+	state.RegisterNoHooks((*cpusetCpusEffective)(nil))
+	state.RegisterNoHooks((*cpusetMemsEffective)(nil))
 	state.RegisterNoHooks((*ioDevStats)(nil))
 	state.RegisterNoHooks((*ioMaxRule)(nil))
 	state.RegisterNoHooks((*ioCtrl)(nil))
@@ -454,4 +768,12 @@ func init() {
 	state.RegisterNoHooks((*oomGate)(nil))
 	state.RegisterNoHooks((*memoryEnforcer)(nil))
 	state.RegisterNoHooks((*MemoryEnforcerOptions)(nil))
+	state.RegisterNoHooks((*memoryMin)(nil))
+	state.RegisterNoHooks((*memoryLow)(nil))
+	state.RegisterNoHooks((*memorySwapMax)(nil))
+	state.RegisterNoHooks((*memorySwapHigh)(nil))
+	state.RegisterNoHooks((*memorySwapCurrent)(nil))
+	state.RegisterNoHooks((*memorySwapPeak)(nil))
+	state.RegisterNoHooks((*memorySwapEvents)(nil))
+	state.RegisterNoHooks((*memoryEventsLocal)(nil))
 }

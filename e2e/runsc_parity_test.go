@@ -71,6 +71,7 @@ func TestE2ERunscParityKernelFeatures(t *testing.T) {
 		"dev-fuse", "dev-net-tun", "uevent-socket", "loopback-named",
 		"new-netns-has-lo", "pivot-root", "keyring-link", "overlay-dentry-cache", "mnt-ns-setns",
 		"link-conf-directories", "link-named-like-conf-directory", "bridge-port-hairpin", "link-stats64", "ip-tables-names", "bridge-nf-call-iptables",
+		"netlink-cap-ack-and-echo", "bridge-port-isolated", "cgroup2-k3s-control-files",
 	}
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
