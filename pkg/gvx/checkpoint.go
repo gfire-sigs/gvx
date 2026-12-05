@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -617,11 +618,15 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
+	closing := s.closing || s.closed
 	files := s.ckptFiles
 	readyCh := s.kernelReady
 	doneCh := s.runDone
 	s.mu.Unlock()
 
+	if closing {
+		return ErrSandboxClosing
+	}
 	if files == nil {
 		return fmt.Errorf("%w: Config.CheckpointDir must be set before New or Restore", ErrInvalidConfig)
 	}
@@ -632,6 +637,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	select {
 	case <-readyCh:
 	case <-doneCh:
+		if s.streamAbort.Load() {
+			return ErrSandboxClosing
+		}
 		return errors.New("gvx: sandbox exited before Checkpoint started")
 	case <-ctx.Done():
 		return ctx.Err()
@@ -672,6 +680,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
+	}
+	if s.streamAbort.Load() {
+		return ErrSandboxClosing
 	}
 	if s.hasShapedNATControlTunnel() {
 		return ErrCheckpointNATTunnelActive
@@ -834,8 +845,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	})
 
 	if opts.LeaveRunning {
-		k.SetSaveSuccess(false)
-		// The deferred rollback restores the pre-checkpoint running or paused state.
+		// The deferred rollback restores the pre-checkpoint running or paused state
+		// and reports this attempt via OnCheckpointAttempt. Reserve Kernel.SaveStatus
+		// for checkpoints that terminate the run.
 		return nil
 	}
 
@@ -872,17 +884,53 @@ type bufWriteCloser struct {
 
 func (*bufWriteCloser) Close() error { return nil }
 
+const checkpointTarChunkSize = 256 << 10
+
+type abortableWriter struct {
+	dst   io.Writer
+	abort *atomic.Bool
+}
+
+func (w abortableWriter) Write(p []byte) (int, error) {
+	if w.abort != nil && w.abort.Load() {
+		return 0, ErrSandboxClosing
+	}
+	if len(p) <= checkpointTarChunkSize {
+		return w.dst.Write(p)
+	}
+	total := 0
+	for len(p) > 0 {
+		if w.abort != nil && w.abort.Load() {
+			return total, ErrSandboxClosing
+		}
+		chunk := p
+		if len(chunk) > checkpointTarChunkSize {
+			chunk = chunk[:checkpointTarChunkSize]
+		}
+		n, err := w.dst.Write(chunk)
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return total, nil
+}
+
 // CheckpointStream captures a complete checkpoint bundle in memory (manifest.json,
 // state.img, pages.meta, pages.img) without opening host files under lockdown,
 // then writes it as a tar archive to dst.
 func (s *Sandbox) CheckpointStream(ctx context.Context, opts CheckpointOptions, dst io.Writer) error {
 	return s.checkpointStreamRun(ctx, opts, func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
-		return writeCheckpointTar(dst, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes)
+		return writeCheckpointTar(dst, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes)
 	})
 }
 
-func writeCheckpointTar(dst io.Writer, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
-	tw := tar.NewWriter(dst)
+func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
+	tw := tar.NewWriter(abortableWriter{dst: dst, abort: abort})
 	now := time.Now().UTC()
 	entries := []struct {
 		name string
@@ -894,6 +942,9 @@ func writeCheckpointTar(dst io.Writer, manifestBytes, stateBytes, pagesMetaBytes
 		{checkpointPagesFileName, pagesBytes},
 	}
 	for _, entry := range entries {
+		if abort != nil && abort.Load() {
+			return fmt.Errorf("gvx: write tar header %s: %w", entry.name, ErrSandboxClosing)
+		}
 		if err := tw.WriteHeader(&tar.Header{
 			Name:    entry.name,
 			Mode:    0o600,
@@ -931,9 +982,13 @@ func (s *Sandbox) checkpointStreamRun(
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
+	closing := s.closing || s.closed
 	readyCh := s.kernelReady
 	doneCh := s.runDone
 	s.mu.Unlock()
+	if closing {
+		return ErrSandboxClosing
+	}
 	if readyCh == nil {
 		return errors.New("gvx: sandbox is not initialized for checkpoint")
 	}
@@ -941,6 +996,9 @@ func (s *Sandbox) checkpointStreamRun(
 	select {
 	case <-readyCh:
 	case <-doneCh:
+		if s.streamAbort.Load() {
+			return ErrSandboxClosing
+		}
 		return errors.New("gvx: sandbox exited before Checkpoint started")
 	case <-ctx.Done():
 		return ctx.Err()
@@ -977,6 +1035,9 @@ func (s *Sandbox) checkpointStreamRun(
 	s.mu.Unlock()
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
+	}
+	if s.streamAbort.Load() {
+		return ErrSandboxClosing
 	}
 	if s.hasShapedNATControlTunnel() {
 		return ErrCheckpointNATTunnelActive
@@ -1128,7 +1189,8 @@ func (s *Sandbox) checkpointStreamRun(
 	})
 
 	if opts.LeaveRunning {
-		k.SetSaveSuccess(false)
+		// Reserve first-write-wins Kernel.SaveStatus for checkpoints that end
+		// the run; resumeOrRestore reports this attempt via OnCheckpointAttempt.
 		if err := resumeOrRestore(nil); err != nil {
 			return err
 		}
@@ -1145,18 +1207,23 @@ func (s *Sandbox) checkpointStreamRun(
 
 	paused = false
 	s.detachRPCMountsForStop()
-	s.checkpointStopped.Store(true)
 	s.mu.Lock()
 	s.userPaused = false
 	s.userPauseQuiesced = false
 	s.mu.Unlock()
-	k.SetSaveSuccess(false)
-	k.Kill(linux.WaitStatusExit(0))
+	if streamErr == nil {
+		s.checkpointStopped.Store(true)
+		k.SetSaveSuccess(false)
+		k.Kill(linux.WaitStatusExit(0))
+	} else {
+		k.SetSaveError(streamErr)
+		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+	}
 	if dog != nil {
 		dog.Start()
 	}
 	k.Unpause()
-	k.OnCheckpointAttempt(nil)
+	k.OnCheckpointAttempt(streamErr)
 	s.clearActiveKernel()
 	ckptLocked = false
 	s.ckptMu.Unlock()

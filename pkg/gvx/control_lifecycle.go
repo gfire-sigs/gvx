@@ -36,7 +36,7 @@ import (
 // Pause pauses all guest vCPUs/tasks and optionally quiesces host network traffic.
 func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 	s.mu.Lock()
-	if s.closing || s.closed {
+	if s.closing || s.closed || s.stopping {
 		s.mu.Unlock()
 		return ErrSandboxClosing
 	}
@@ -58,7 +58,7 @@ func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 	}
 
 	s.mu.Lock()
-	if s.closing || s.closed {
+	if s.closing || s.closed || s.stopping {
 		s.mu.Unlock()
 		return ErrSandboxClosing
 	}
@@ -248,6 +248,9 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 		LeaveRunning: req.LeaveRunning,
 		Force:        req.Force,
 	}, func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
+		if s.streamAbort.Load() {
+			return ErrSandboxClosing
+		}
 		if err := stream.SendResponse(control.CheckpointStreamResponse{
 			Files: []string{
 				checkpointManifestFileName,
@@ -259,8 +262,7 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 			return err
 		}
 		w := stream.ChannelWriter(ctx, control.ChannelGeneric, req.Compress)
-		if err := writeCheckpointTar(w, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes); err != nil {
-			_ = w.Close()
+		if err := writeCheckpointTar(w, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes); err != nil {
 			return err
 		}
 		return w.Close()

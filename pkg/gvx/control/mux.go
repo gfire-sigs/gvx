@@ -76,6 +76,7 @@ type Conn struct {
 	nextID     atomic.Uint32
 	pingSeq    atomic.Uint64
 	done       chan struct{}
+	readDone   chan struct{}
 	closeOnce  sync.Once
 	inFlightWG sync.WaitGroup
 }
@@ -95,6 +96,7 @@ func newConn(raw net.Conn, prefix []byte, maxFrameBytes int, isServer, allowFDs 
 		pings:         make(map[uint64]chan struct{}),
 		onRequest:     onRequest,
 		done:          make(chan struct{}),
+		readDone:      make(chan struct{}),
 	}
 	if isServer {
 		c.nextID.Store(0)
@@ -107,6 +109,10 @@ func newConn(raw net.Conn, prefix []byte, maxFrameBytes int, isServer, allowFDs 
 func (c *Conn) startReadLoop() {
 	go c.ctrlWriteLoop()
 	go c.readLoop()
+}
+
+func (c *Conn) waitReadLoop() {
+	<-c.readDone
 }
 
 func (c *Conn) ctrlWriteLoop() {
@@ -302,6 +308,7 @@ func (c *Conn) lookupStream(id uint32) *Stream {
 }
 
 func (c *Conn) readLoop() {
+	defer close(c.readDone)
 	for {
 		f, err := ReadFrame(c.reader, c.maxFrameBytes)
 		if err != nil {
@@ -991,7 +998,7 @@ func (s *Stream) ReadData(ctx context.Context, ch Channel, dst []byte) (int, err
 		if q.eof {
 			err := s.err
 			s.rxMu.Unlock()
-			if err != nil && !errors.Is(err, ErrStreamClosed) {
+			if err != nil && !errors.Is(err, ErrStreamClosed) && !errors.Is(err, io.EOF) {
 				return 0, err
 			}
 			return 0, io.EOF
@@ -999,6 +1006,11 @@ func (s *Stream) ReadData(ctx context.Context, ch Channel, dst []byte) (int, err
 		if s.err != nil {
 			err := s.err
 			s.rxMu.Unlock()
+			// A transport EOF without FlagEndStream means the stream ended
+			// prematurely; return ErrUnexpectedEOF so io.ReadAll reports an error.
+			if errors.Is(err, io.EOF) {
+				return 0, io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
 		waitCh := q.notify
