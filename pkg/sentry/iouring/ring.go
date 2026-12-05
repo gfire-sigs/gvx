@@ -140,12 +140,13 @@ type Ring struct {
 	inflight []*Request
 	// +checklocks:mu
 	closed bool
-	// sqPollAdmissionClosed is set once the SQPOLL creator thread group
+	// sqPollAdmissionClosed is 1 once the SQPOLL creator thread group
 	// execs or loses its last task (LC-6). After that, revokedLocked
-	// refuses every request whose chain pins the creator thread group.
-	//
-	// +checklocks:mu
-	sqPollAdmissionClosed bool `state:"nosave"`
+	// refuses every request whose chain pins the creator thread group, and
+	// the poller refuses inline issues that borrow the creator identity
+	// (sqPollInlineRevoked). It is written only under mu; the poller reads
+	// it without mu.
+	sqPollAdmissionClosed atomicbitops.Uint32 `state:"nosave"`
 	// +checklocks:mu
 	clockID uint32
 	// +checklocks:mu
@@ -796,7 +797,7 @@ func (r *Ring) revokedLocked(req *Request) bool {
 			return true
 		}
 	}
-	return r.sqPollAdmissionClosed && r.sqPoll != nil && r.chainPinsThreadGroupLocked(req, r.sqPoll.creatorTG)
+	return r.sqPollAdmissionClosed.Load() != 0 && r.sqPoll != nil && r.chainPinsThreadGroupLocked(req, r.sqPoll.creatorTG)
 }
 
 // cancelTaskRequests cancels in-flight requests on r affected by t exiting or

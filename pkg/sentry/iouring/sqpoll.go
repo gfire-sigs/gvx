@@ -817,7 +817,7 @@ func (r *Ring) closeSQPollAdmission(t *kernel.Task, exec bool) {
 		return
 	}
 	r.mu.Lock()
-	r.sqPollAdmissionClosed = true
+	r.sqPollAdmissionClosed.Store(1)
 	r.mu.Unlock()
 }
 

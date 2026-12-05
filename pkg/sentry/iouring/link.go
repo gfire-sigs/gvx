@@ -1229,6 +1229,15 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		// Fast inline path: run directly on the submitter without registering
 		// on Ring.inflight.
 		if site == siteInline {
+			if r.sqPollInlineRevoked(sub, cur, needMM) {
+				failRes := cur.failedResult(ctx, linuxerr.ECANCELED, true)
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
+				continue
+			}
 			if !cur.idCaptured {
 				if needMM {
 					if t != nil {
@@ -1295,6 +1304,15 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			pollMask waiter.EventMask
 		)
 		if site == sitePoll && !asyncFlag {
+			if r.sqPollInlineRevoked(sub, cur, needMM) {
+				failRes := cur.failedResult(ctx, linuxerr.ECANCELED, true)
+				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
+				if wrote {
+					wroteAny = true
+				}
+				cur = next
+				continue
+			}
 			if !cur.idCaptured {
 				if needMM {
 					if t != nil {
@@ -1439,6 +1457,27 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		break
 	}
 	return wroteAny
+}
+
+// sqPollInlineRevoked reports whether the SQPOLL batch sub must refuse cur
+// before an inline issue (LC-6). An inline issue never joins Ring.inflight,
+// so admission cannot refuse it. Classification can block in Stat after the
+// batch started, while the creator thread group execs or exits. Once SQPOLL
+// admission is closed, cur is refused if it would borrow the batch's creator
+// memory manager or descriptor table, or if revokedLocked refuses it. A
+// request without such needs, such as a NOP, still issues.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) sqPollInlineRevoked(sub *sqPollBatch, cur *Request, needMM bool) bool {
+	if sub == nil || r.sqPollAdmissionClosed.Load() == 0 {
+		return false
+	}
+	if !cur.idCaptured && (needMM || cur.desc.Caps&OpCapNeedFDTable != 0) {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.revokedLocked(cur)
 }
 
 // completeInlineSubmitter finishes a request that completed synchronously on
