@@ -183,6 +183,16 @@ func QuiesceForSave(ctx goctx.Context, k *kernel.Kernel, timeout time.Duration) 
 			}
 		}
 
+		// A laneDrop re-arm job or a laneCont linked FUTEX_WAIT can sit in
+		// Issue during the first pass and park a fresh watcher after it.
+		// Every such job has returned now, so pause again, then wait for the
+		// jobs that a pause continuation queues for a delivered wake (M-3).
+		pauseFutexWaits(reg)
+		if err := reg.pool.waitIdleUntil(ctx, deadline); err != nil {
+			ResumeAfterSave(k)
+			return fmt.Errorf("%w: %d lifecycle pool job(s) still active", err, reg.pool.activeJobs())
+		}
+
 		// Join every remaining tracked engine goroutine (spawn.go), for
 		// example a futex re-arm helper.
 		if err := reg.goroutines.waitIdleUntil(ctx, deadline); err != nil {

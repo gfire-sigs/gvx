@@ -177,3 +177,68 @@ func TestFutexRearmRacingRollbackRearms(t *testing.T) {
 	release()
 	f.requireRearmed(t)
 }
+
+// poolWaiterPresent reports whether a caller waits for p to go idle.
+func poolWaiterPresent(p *lifecyclePool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.idleCh != nil
+}
+
+// TestQuiescePausesWatcherParkedDuringPoolWait rolls a quiesce back, then
+// starts a second quiesce while the re-arm job is inside Issue. The job
+// parks a fresh watcher only once the second quiesce waits for the pool,
+// which is after its first pauseFutexWaits pass. The second quiesce must
+// pause that watcher and succeed instead of timing out on it.
+func TestQuiescePausesWatcherParkedDuringPoolWait(t *testing.T) {
+	f := newFutexRaceFixture(t, "iouring-quiesce-late-watcher", 0x8303)
+	inIssue := make(chan struct{})
+	var held atomic.Bool
+	issue := f.req.desc.Issue
+	f.req.desc.Issue = func(ic *IssueContext, rq *Request) Result {
+		// Hold only the first re-issue, until the second quiesce waits for
+		// the pool.
+		if ic.FutexResume && held.CompareAndSwap(false, true) {
+			close(inIssue)
+			for !poolWaiterPresent(&f.reg.pool) {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		return issue(ic, rq)
+	}
+
+	w := futex.NewWaiter()
+	if err := f.fm.WaitPrepare(w, f.target, f.addr, true, 5, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+		t.Fatalf("WaitPrepare: %v", err)
+	}
+	if res := f.req.ParkFutexWait(supervisorContext(f.r.k), false, f.fm, f.target, []*futex.Waiter{w}, false); !res.Parked {
+		t.Fatal("ParkFutexWait not parked")
+	}
+	if err := QuiesceForSave(context.Background(), f.r.k, 2*time.Second); err != nil {
+		t.Fatalf("first QuiesceForSave = %v, want nil", err)
+	}
+	ResumeAfterSave(f.r.k)
+	select {
+	case <-inIssue:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ResumeAfterSave did not re-issue the paused wait")
+	}
+
+	if err := QuiesceForSave(context.Background(), f.r.k, time.Second); err != nil {
+		t.Fatalf("second QuiesceForSave = %v, want nil", err)
+	}
+	if !f.req.futexPaused || f.req.futexWS != nil || f.req.state.Load() != reqWaiting {
+		t.Fatalf("after quiesce: futexPaused %v, watcher %v, state %d; want a paused wait",
+			f.req.futexPaused, f.req.futexWS != nil, f.req.state.Load())
+	}
+	ResumeAfterSave(f.r.k)
+	f.reg.pool.waitIdle(blocker{})
+	if n, err := f.fm.Wake(f.target, f.addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 1 {
+		t.Fatalf("FUTEX_WAKE after resume = (%d, %v), want (1, nil)", n, err)
+	}
+	f.reg.goroutines.waitIdle(blocker{})
+	f.reg.pool.waitIdle(blocker{})
+	if st := f.req.state.Load(); st != reqDone {
+		t.Fatalf("req.state after wake = %d, want reqDone (%d)", st, reqDone)
+	}
+}
