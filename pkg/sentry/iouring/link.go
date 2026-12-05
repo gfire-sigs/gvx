@@ -1169,10 +1169,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		// Descriptor lookup failure (EBADF / ring-fd EINVAL) or deferred
 		// identity capture failure recorded before issue.
 		if issueErr := cur.getIssueErr(); issueErr != nil {
-			failRes, failWrote := cur.failedResult(ctx, issueErr, sub != nil)
-			if failWrote {
-				wroteAny = true
-			}
+			failRes := cur.failedResult(ctx, issueErr, sub != nil)
 			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
 				wroteAny = true
@@ -1181,10 +1178,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			continue
 		}
 		if err := r.resolveRequestFile(ctx, t, sub, cur, false); err != nil {
-			failRes, failWrote := cur.failedResult(ctx, err, sub != nil)
-			if failWrote {
-				wroteAny = true
-			}
+			failRes := cur.failedResult(ctx, err, sub != nil)
 			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
 				wroteAny = true
@@ -1210,10 +1204,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		// route them to the creator task via task work.
 		if (cur.desc.NeedsTask || (site == sitePoll && isSocket)) && t == nil {
 			if sub == nil {
-				failRes, failWrote := cur.failedResult(ctx, linuxerr.EINVAL, false)
-				if failWrote {
-					wroteAny = true
-				}
+				failRes := cur.failedResult(ctx, linuxerr.EINVAL, false)
 				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 				if wrote {
 					wroteAny = true
@@ -1224,10 +1215,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			if !cur.idCaptured {
 				needFD := cur.desc.Caps&OpCapNeedFDTable != 0
 				if err := r.captureSQPollIdentity(sub, cur, needMM, needFD, needFS); err != nil {
-					failRes, failWrote := cur.failedResult(ctx, err, true)
-					if failWrote {
-						wroteAny = true
-					}
+					failRes := cur.failedResult(ctx, err, true)
 					next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 					if wrote {
 						wroteAny = true
@@ -1237,10 +1225,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 			if !r.registerInflight(cur) {
-				failRes, failWrote := cur.failedResult(ctx, linuxerr.ECANCELED, true)
-				if failWrote {
-					wroteAny = true
-				}
+				failRes := cur.failedResult(ctx, linuxerr.ECANCELED, true)
 				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 				if wrote {
 					wroteAny = true
@@ -1367,10 +1352,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				}
 			}
 			if err != nil {
-				failRes, failWrote := cur.failedResult(ctx, err, sub != nil)
-				if failWrote {
-					wroteAny = true
-				}
+				failRes := cur.failedResult(ctx, err, sub != nil)
 				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 				if wrote {
 					wroteAny = true
@@ -1381,10 +1363,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 		}
 
 		if !r.registerInflight(cur) {
-			failRes, failWrote := cur.failedResult(ctx, linuxerr.ECANCELED, sub != nil)
-			if failWrote {
-				wroteAny = true
-			}
+			failRes := cur.failedResult(ctx, linuxerr.ECANCELED, sub != nil)
 			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
 				wroteAny = true
@@ -1490,18 +1469,13 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		cancelChain   bool
 	)
 
+	if res.HasAuxCQE {
+		r.registry.addInflight(1)
+	}
 	r.mu.Lock()
 	req.linkNext = nil
 	req.linkTimeout = nil
-	if skipCQE {
-		released = 1
-	} else {
-		wroteToCQ, released = r.postCQELocked(cqe)
-		if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
-			r.cqEventSeq++
-			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
-		}
-	}
+	wroteToCQ, released, firedTimeouts = r.postResultLocked(req, res, cqe, skipCQE)
 	if req.seqAccounted.Swap(0) == 1 {
 		r.completeSeqLocked(req.submitSeq)
 	}
@@ -1583,14 +1557,7 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		q.postFinishes = append(q.postFinishes, postFinishItem{req: res.postFinish, res: Result{Err: res.postFinishErr}})
 	}
 	if !q.empty() || q.hasDrops() {
-		hasRef := r.vfsfd.TryIncRef()
-		if sub != nil {
-			r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
-				r.runFollowUpsAndDrop(ctx, hasRef, q)
-			})
-		} else {
-			r.runFollowUpsAndDrop(ctx, hasRef, q)
-		}
+		r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), sub != nil, q)
 	}
 	return nextLink, wroteToCQ
 }
@@ -1747,6 +1714,63 @@ func (r *Ring) runFollowUpsAndDrop(ctx context.Context, hasRef bool, q followUpQ
 	q.releaseDrops(ctx, r)
 }
 
+// dispatchFollowUps runs the follow-ups of q, releases its drops, and then
+// drops the Ring reference that hasRef reports (Section 2.3 Phase 5). A
+// follow-up may block in an opcode body. A capNoBlock caller, or a caller
+// that holds a lock such as timer.mu (offload), therefore submits pending
+// follow-ups to laneCont. capTask, capWorker, capDrop, and capCont callers
+// run them inline.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) dispatchFollowUps(ctx context.Context, hasRef, offload bool, q followUpQueue) {
+	if q.empty() {
+		if !offload {
+			r.runFollowUpsAndDrop(ctx, hasRef, q)
+		} else if q.hasDrops() || hasRef {
+			// The last Ring reference must not drop under timer.mu (B-1).
+			r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) {
+				r.runFollowUpsAndDrop(dctx, hasRef, q)
+			})
+		}
+		return
+	}
+	if !offload && callerCap(ctx).kind != capNoBlock {
+		r.runFollowUpsAndDrop(ctx, hasRef, q)
+		return
+	}
+	r.registry.submitContCtx(supervisorContext(r.k), func(cctx context.Context) {
+		r.runFollowUpsAndDrop(cctx, false, q)
+		if hasRef {
+			r.decRefNoRelease()
+		}
+	})
+}
+
+// queueFiredTimeouts submits count timeouts that a CQE outside a request
+// completion fired to laneCont, with a pinned Ring reference.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) queueFiredTimeouts(fired []*Request) {
+	var q followUpQueue
+	q.appendFrom(fired, nil, nil)
+	r.dispatchFollowUps(nil, r.vfsfd.TryIncRef(), true, q)
+}
+
+// decRefNoRelease drops one Ring file reference on a goroutine that must
+// not block. Ring.Release may wait for inflight requests, so the last
+// reference drops on laneDrop, under the supervisor context: a laneCont
+// job must not hand its reusable contContext to another job.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) decRefNoRelease() {
+	if r.vfsfd.TryDecRefNotLast() {
+		return
+	}
+	r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) {
+		r.vfsfd.DecRef(dctx)
+	})
+}
+
 // issueDeferredFollowUp transitions one already-inflight deferred request
 // (from drainQueue or linkNext) to reqIssuing and runs or arms it.
 //
@@ -1760,7 +1784,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		return
 	}
 	if issueErr := req.getIssueErr(); issueErr != nil {
-		failRes, _ := req.failedResult(ctx, issueErr, true)
+		failRes := req.failedResult(ctx, issueErr, true)
 		req.finishFromIssuingCollect(ctx, failRes, true, q)
 		return
 	}
@@ -1772,7 +1796,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	}
 
 	if err := r.resolveRequestFile(ctx, ownerTask, nil, req, true); err != nil {
-		failRes, _ := req.failedResult(ctx, err, true)
+		failRes := req.failedResult(ctx, err, true)
 		req.finishFromIssuingCollect(ctx, failRes, true, q)
 		return
 	}

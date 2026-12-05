@@ -80,11 +80,14 @@ const (
 	numLaneQueues
 )
 
-// poolJob is one value-typed unit of pool work. Exactly one of fn, dropFn,
-// refs, mm, and fdt is set.
+// poolJob is one value-typed unit of pool work. Exactly one of fn, contFn,
+// dropFn, refs, mm, and fdt is set.
 type poolJob struct {
 	// fn runs a laneCont continuation.
 	fn func()
+	// contFn runs a laneCont continuation under the worker's contContext
+	// over ctx.
+	contFn func(context.Context)
 	// dropFn runs a laneDrop job under the worker's dropContext.
 	dropFn func(context.Context)
 	// refs are Pass 3 request references (files, arguments, file system
@@ -101,11 +104,17 @@ type poolJob struct {
 	n int
 }
 
-// run executes j on a worker of p. dctx is the worker's reusable drop
-// context.
-func (j *poolJob) run(p *lifecyclePool, dctx *dropContext) {
+// run executes j on a worker of p. dctx and cctx are the worker's reusable
+// drop and continuation contexts.
+func (j *poolJob) run(p *lifecyclePool, dctx *dropContext, cctx *contContext) {
 	if j.fn != nil {
 		j.fn()
+		return
+	}
+	if j.contFn != nil {
+		cctx.reset(j.ctx)
+		j.contFn(cctx)
+		cctx.Context = nil
 		return
 	}
 	dctx.reset(j.ctx, p.abortChan())
@@ -257,6 +266,7 @@ func (l *poolLane) submit(q int, j poolJob) {
 // +checklocksexclude:l.mu
 func (l *poolLane) workerLoop() {
 	var dctx dropContext
+	var cctx contContext
 	var timer *time.Timer
 	expired := false
 	l.mu.Lock()
@@ -268,7 +278,7 @@ func (l *poolLane) workerLoop() {
 				l.lowBusy++
 			}
 			l.mu.Unlock()
-			job.run(l.pool, &dctx)
+			job.run(l.pool, &dctx, &cctx)
 			l.mu.Lock()
 			l.busy--
 			if low {
@@ -361,6 +371,13 @@ func (p *lifecyclePool) init(goroutines *goroutineTracker) {
 // submitCont queues fn on laneCont. fn must not block on guest or host I/O.
 func (p *lifecyclePool) submitCont(fn func()) {
 	p.lanes[laneCont].submit(queueHigh, poolJob{fn: fn})
+}
+
+// submitContCtx queues fn on laneCont. fn receives the worker's
+// contContext over base, so callerCap reports capCont inside fn. fn must
+// not block on guest or host I/O.
+func (p *lifecyclePool) submitContCtx(base context.Context, fn func(context.Context)) {
+	p.lanes[laneCont].submit(queueHigh, poolJob{ctx: base, contFn: fn})
 }
 
 // submitDrop queues fn on laneDrop. fn receives the worker's dropContext over
@@ -535,6 +552,17 @@ func (reg *Registry) submitCont(fn func()) {
 		return
 	}
 	reg.pool.submitCont(fn)
+}
+
+// submitContCtx queues fn on reg's laneCont (see
+// lifecyclePool.submitContCtx). Without a Registry (package tests only) fn
+// runs on an untracked goroutine under base.
+func (reg *Registry) submitContCtx(base context.Context, fn func(context.Context)) {
+	if reg == nil {
+		reg.spawn(goroutineContWorker, func() { fn(base) })
+		return
+	}
+	reg.pool.submitContCtx(base, fn)
 }
 
 // submitDrop queues fn on reg's laneDrop (see lifecyclePool.submitDrop).

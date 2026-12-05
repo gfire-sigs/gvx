@@ -269,7 +269,25 @@ func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 			t.Fatalf("registerInflight failed")
 		}
 
-		// Also prepare a LINK_TIMEOUT racing armLinkTimeout vs disarm/Release.
+		// Also prepare a LINK_TIMEOUT racing armLinkTimeout against its
+		// master's completion, which disarms it, and Release.
+		if err := r.registry.tryReserveInflight(); err != nil {
+			t.Fatalf("reserve master: %v", err)
+		}
+		r.mu.Lock()
+		masterSeq, _, _ := r.assignChainSeqsLocked(1, false)
+		r.mu.Unlock()
+		master := &Request{
+			SQE:       linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 503},
+			ring:      r,
+			desc:      opTable[linux.IORING_OP_NOP],
+			submitSeq: masterSeq,
+		}
+		master.state.Store(reqIssuing)
+		master.seqAccounted.Store(1)
+		if !r.registerInflight(master) {
+			t.Fatalf("registerInflight(master) failed")
+		}
 		if err := r.registry.tryReserveInflight(); err != nil {
 			t.Fatalf("reserve lt: %v", err)
 		}
@@ -285,6 +303,8 @@ func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 		lt.SetArgs(&timeoutArgs{TS: linux.DurationToTimespec(50 * time.Millisecond)})
 		lt.state.Store(reqDeferred)
 		lt.seqAccounted.Store(1)
+		lt.linkMaster = master
+		master.linkTimeout = lt
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -323,7 +343,9 @@ func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			r.disarmLinkTimeout(ctx, lt, false, nil)
+			if master.tryWinCompletionFromIssuing() {
+				master.finalizeCollect(ctx, Result{}, true, false, nil)
+			}
 		}()
 		close(start)
 		wg.Wait()

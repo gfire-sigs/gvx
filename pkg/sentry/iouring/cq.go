@@ -101,9 +101,45 @@ func (r *Ring) flushOverflowLocked() int {
 	return flushed
 }
 
+// MoreCQE returns the IORING_CQE_F_MORE result CQE of req for res, or for
+// err if err is not nil. A SEND_ZC or SENDMSG_ZC Result carries it in
+// Result.AuxCQE.
+func MoreCQE(req *Request, res int32, err error) linux.IOUringCqe {
+	cqe := linux.IOUringCqe{UserData: req.SQE.UserData, Res: res}
+	if err != nil {
+		cqe = errorCQE(req.SQE.UserData, err)
+	}
+	cqe.Flags = linux.IORING_CQE_F_MORE
+	return cqe
+}
+
+// postResultLocked writes the CQEs of a completed request: res.AuxCQE
+// first, if any, then cqe unless skip. Each written CQE except a TIMEOUT
+// primary advances cqEventSeq, and fired returns the count timeouts that
+// they satisfy. The caller reserved one inflight unit for res.AuxCQE and
+// runs fired after it unlocks r.mu.
+//
+// +checklocks:r.mu
+func (r *Ring) postResultLocked(req *Request, res Result, cqe linux.IOUringCqe, skip bool) (wroteToCQ bool, released int, fired []*Request) {
+	if res.HasAuxCQE {
+		wroteToCQ, released = r.postCQELocked(res.AuxCQE)
+		r.cqEventSeq++
+		fired = r.collectExpiredCountTimeoutsLocked()
+	}
+	if skip {
+		return wroteToCQ, released + 1, fired
+	}
+	wrote, rel := r.postCQELocked(cqe)
+	if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
+		r.cqEventSeq++
+		fired = append(fired, r.collectExpiredCountTimeoutsLocked()...)
+	}
+	return wroteToCQ || wrote, released + rel, fired
+}
+
 // postCQE posts one CQE under r.mu, releases any reservations whose CQEs
-// reached the CQ ring, flushes satisfied count timeouts, and reports whether
-// the CQ tail advanced.
+// reached the CQ ring, queues satisfied count timeouts on laneCont, and
+// reports whether the CQ tail advanced.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) postCQE(cqe linux.IOUringCqe) bool {
@@ -114,16 +150,7 @@ func (r *Ring) postCQE(cqe linux.IOUringCqe) bool {
 	r.mu.Unlock()
 	r.registry.releaseInflight(released)
 	if len(firedTimeouts) > 0 {
-		if r.sqPoll != nil {
-			var fq followUpQueue
-			fq.appendFrom(firedTimeouts, nil, nil)
-			hasRef := r.vfsfd.TryIncRef()
-			r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
-				r.runFollowUpsAndDrop(ctx, hasRef, fq)
-			})
-		} else {
-			r.runFollowUps(nil, firedTimeouts, nil, nil)
-		}
+		r.queueFiredTimeouts(firedTimeouts)
 	}
 	return wroteToCQ
 }
@@ -133,6 +160,7 @@ func (r *Ring) postCQE(cqe linux.IOUringCqe) bool {
 // closed or the CQ ring has no space, it writes nothing and reports full=true
 // so the caller terminates the multishot request with a final CQE without
 // IORING_CQE_F_MORE.
+// Count timeouts that the CQE satisfies run on laneCont.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) postMultishotCQE(cqe linux.IOUringCqe) (posted bool, full bool) {
@@ -159,16 +187,7 @@ func (r *Ring) postMultishotCQE(cqe linux.IOUringCqe) (posted bool, full bool) {
 	r.mu.Unlock()
 	r.registry.releaseInflight(released)
 	if len(firedTimeouts) > 0 {
-		if r.sqPoll != nil {
-			var fq followUpQueue
-			fq.appendFrom(firedTimeouts, nil, nil)
-			hasRef := r.vfsfd.TryIncRef()
-			r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) {
-				r.runFollowUpsAndDrop(ctx, hasRef, fq)
-			})
-		} else {
-			r.runFollowUps(nil, firedTimeouts, nil, nil)
-		}
+		r.queueFiredTimeouts(firedTimeouts)
 	}
 	return true, false
 }

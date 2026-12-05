@@ -505,10 +505,19 @@ func setupRingForTask(task *kernel.Task, scratch hostarch.Addr, entries uint32, 
 		return 0, params, 0, 0, fmt.Errorf("params.CopyIn: %w", err)
 	}
 	ringFD := int32(rval)
+	ringsAddr, sqesAddr, err := mapRingForTask(task, ringFD, params, flags)
+	if err != nil {
+		return 0, params, 0, 0, err
+	}
+	return ringFD, params, ringsAddr, sqesAddr, nil
+}
 
+// mapRingForTask maps the SQ/CQ rings and the SQE array of ring ringFD,
+// set up with params and flags, into task's address space.
+func mapRingForTask(task *kernel.Task, ringFD int32, params linux.IOUringParams, flags uint32) (hostarch.Addr, hostarch.Addr, error) {
 	file := task.GetFile(ringFD)
 	if file == nil {
-		return 0, params, 0, 0, fmt.Errorf("GetFile(%d) returned nil", ringFD)
+		return 0, 0, fmt.Errorf("GetFile(%d) returned nil", ringFD)
 	}
 	defer file.DecRef(task)
 
@@ -521,11 +530,11 @@ func setupRingForTask(task *kernel.Task, scratch hostarch.Addr, entries uint32, 
 	}
 	ringsLen, ok := hostarch.Addr(ringsEnd).RoundUp()
 	if !ok {
-		return 0, params, 0, 0, fmt.Errorf("rings size overflow")
+		return 0, 0, fmt.Errorf("rings size overflow")
 	}
 	sqesLen, ok := hostarch.Addr(uint64(params.SqEntries) * 64).RoundUp()
 	if !ok {
-		return 0, params, 0, 0, fmt.Errorf("sqes size overflow")
+		return 0, 0, fmt.Errorf("sqes size overflow")
 	}
 
 	ringsOpts := memmap.MMapOpts{
@@ -535,14 +544,14 @@ func setupRingForTask(task *kernel.Task, scratch hostarch.Addr, entries uint32, 
 		MaxPerms: hostarch.ReadWrite,
 	}
 	if err := file.ConfigureMMap(task, &ringsOpts); err != nil {
-		return 0, params, 0, 0, fmt.Errorf("ConfigureMMap(SQ_RING): %w", err)
+		return 0, 0, fmt.Errorf("ConfigureMMap(SQ_RING): %w", err)
 	}
 	ringsAddr, err := task.MemoryManager().MMap(task, ringsOpts)
 	if ringsOpts.MappingIdentity != nil {
 		ringsOpts.MappingIdentity.DecRef(task)
 	}
 	if err != nil {
-		return 0, params, 0, 0, fmt.Errorf("MMap(SQ_RING): %w", err)
+		return 0, 0, fmt.Errorf("MMap(SQ_RING): %w", err)
 	}
 
 	sqesOpts := memmap.MMapOpts{
@@ -552,16 +561,16 @@ func setupRingForTask(task *kernel.Task, scratch hostarch.Addr, entries uint32, 
 		MaxPerms: hostarch.ReadWrite,
 	}
 	if err := file.ConfigureMMap(task, &sqesOpts); err != nil {
-		return 0, params, 0, 0, fmt.Errorf("ConfigureMMap(SQES): %w", err)
+		return 0, 0, fmt.Errorf("ConfigureMMap(SQES): %w", err)
 	}
 	sqesAddr, err := task.MemoryManager().MMap(task, sqesOpts)
 	if sqesOpts.MappingIdentity != nil {
 		sqesOpts.MappingIdentity.DecRef(task)
 	}
 	if err != nil {
-		return 0, params, 0, 0, fmt.Errorf("MMap(SQES): %w", err)
+		return 0, 0, fmt.Errorf("MMap(SQES): %w", err)
 	}
-	return ringFD, params, ringsAddr, sqesAddr, nil
+	return ringsAddr, sqesAddr, nil
 }
 
 func putUserU32(task *kernel.Task, addr hostarch.Addr, val uint32) error {

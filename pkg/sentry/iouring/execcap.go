@@ -59,9 +59,13 @@ const (
 	// IORING_REGISTER_IOWQ_MAX_WORKERS may have limited to one. Its waits end
 	// when PreQuiesceForSave, QuiesceForSave, or Shutdown aborts drops. A
 	// worker blocked in a drop holds only its own workerPool slot and its
-	// ring's worker cap slot. laneCont workers get capNoBlock, which never
-	// drops a file inline.
+	// ring's worker cap slot.
 	capWorker
+	// capCont runs a laneCont job. It runs follow-ups inline, as their
+	// bodies already run off the guest task, but drops like capNoBlock:
+	// memory managers and descriptor tables go to lanePin and other drops
+	// to laneDrop, so a lingering socket never holds laneCont.
+	capCont
 )
 
 // execCap is the execution capability of one goroutine for one call.
@@ -92,6 +96,11 @@ func callerCap(ctx context.Context) execCap {
 			return execCap{kind: capWorker, w: c}
 		}
 		return execCap{kind: capNoBlock}
+	case *contContext:
+		if c.goid == goid.Get() {
+			return execCap{kind: capCont}
+		}
+		return execCap{kind: capNoBlock}
 	}
 	if t := kernel.TaskFromContext(ctx); t != nil {
 		if id := t.GoroutineID(); id != 0 && id == goid.Get() {
@@ -119,6 +128,24 @@ type dropContext struct {
 	abort <-chan struct{}
 	// goid is the goroutine ID of the worker that runs the drop.
 	goid int64
+}
+
+// contContext is the context of a laneCont job. Value and every other
+// method delegate to the base context, the supervisor context. Each
+// laneCont worker owns one for all its jobs; a job must not keep it after
+// it returns.
+type contContext struct {
+	context.Context
+	// goid is the goroutine ID of the laneCont worker.
+	goid int64
+}
+
+// reset prepares c for one job under base on the calling goroutine.
+func (c *contContext) reset(base context.Context) {
+	c.Context = base
+	if c.goid == 0 {
+		c.goid = goid.Get()
+	}
 }
 
 // reset prepares d for one drop under base on the calling goroutine.

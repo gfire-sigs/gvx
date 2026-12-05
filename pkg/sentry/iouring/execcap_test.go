@@ -24,7 +24,8 @@ import (
 )
 
 // TestCallerCapRequiresOwningGoroutine verifies that a dropContext grants
-// capDrop only on the lane worker that runs its job, and a workerContext
+// capDrop, and a contContext capCont, only on the lane worker that runs its
+// job, and a workerContext
 // grants capWorker only on the goroutine stamped into it. Another goroutine
 // that holds the same context, while the job still runs, gets capNoBlock.
 func TestCallerCapRequiresOwningGoroutine(t *testing.T) {
@@ -53,6 +54,27 @@ func TestCallerCapRequiresOwningGoroutine(t *testing.T) {
 	close(checked)
 	if k != capNoBlock {
 		t.Fatalf("callerCap of a worker's dropContext on another goroutine = %d, want capNoBlock", k)
+	}
+
+	// A laneCont job gets capCont only on its own worker.
+	contChecked := make(chan struct{})
+	reg.pool.submitContCtx(context.Background(), func(ctx context.Context) {
+		got <- result{ctx: ctx, kind: callerCap(ctx).kind}
+		<-contChecked
+	})
+	select {
+	case r = <-got:
+	case <-time.After(poolTestWait):
+		t.Fatal("laneCont job did not run")
+	}
+	if r.kind != capCont {
+		close(contChecked)
+		t.Fatalf("callerCap on the laneCont worker = %d, want capCont", r.kind)
+	}
+	k = callerCap(r.ctx).kind
+	close(contChecked)
+	if k != capNoBlock {
+		t.Fatalf("callerCap of a laneCont contContext on another goroutine = %d, want capNoBlock", k)
 	}
 
 	w := newWorkerContext(nil)

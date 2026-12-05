@@ -112,6 +112,12 @@ type Result struct {
 	// preceding F_MORE result CQE reported an error, so non-hard linked
 	// successors cancel with ECANCELED.
 	LinkFail bool
+	// HasAuxCQE and AuxCQE carry the IORING_CQE_F_MORE result CQE of a
+	// SEND_ZC or SENDMSG_ZC request. The completer writes AuxCQE right
+	// before the primary F_NOTIF CQE in the same Ring.mu section, so no
+	// other CQE lands between them (Linux v6.12 io_uring/net.c:io_send_zc).
+	HasAuxCQE bool
+	AuxCQE    linux.IOUringCqe
 	// PollFile and PollMask optionally override the wait target when Err is
 	// linuxerr.ErrWouldBlock. Zero values default to req.File() and desc.PollMask.
 	PollFile *vfs.FileDescription

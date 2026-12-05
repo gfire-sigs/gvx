@@ -638,7 +638,7 @@ func (req *Request) canceledResult(ctx context.Context, offload bool) Result {
 	return Result{Err: linuxerr.ECANCELED}
 }
 
-func (req *Request) failedResult(ctx context.Context, err error, offload bool) (Result, bool) {
+func (req *Request) failedResult(ctx context.Context, err error, offload bool) Result {
 	if req != nil && req.desc.FailResult != nil {
 		ic := &IssueContext{
 			Ctx:        ctx,
@@ -646,10 +646,10 @@ func (req *Request) failedResult(ctx context.Context, err error, offload bool) (
 			FromSQPoll: offload,
 		}
 		if res, ok := req.desc.FailResult(ic, req, err); ok {
-			return res, ic.WroteToCQ
+			return res
 		}
 	}
-	return Result{Err: err}, false
+	return Result{Err: err}
 }
 
 // cancel marks req cancelled, interrupts any running worker, and posts
@@ -886,9 +886,9 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //     inflightWG.Done and drops it after follow-ups and external drops.
 //   - Timer callback (timeoutListener.NotifyTimer): top-level finalizeCollect
 //     (fromTimer=true) acquires TryIncRef and transfers it to the off-timer
-//     runFollowUpsAndDrop goroutine; disarmLinkTimeout forwards fromTimer and
-//     out; async master cancel acquires its own TryIncRef before spawning
-//     go master.finalizeCollect.
+//     laneCont job; a claimed LINK_TIMEOUT destroys its timer on laneCont;
+//     an expiring LINK_TIMEOUT that wins its master acquires its own
+//     TryIncRef for the laneCont job that publishes [master, lt].
 //   - Cancel goroutine (Request.spawnCancel from taskCtx.enqueue): acquires
 //     TryIncRef before spawning and DecRefs after req.cancel finishes.
 //   - Notify goroutine (Ring.runTaskWorkNotify): bounded by Ring.notifyWG.Wait
@@ -923,14 +923,14 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //     never waits on the sender. Any count timeouts fired on target spawn
 //     go target.runFollowUpsAndDrop with a freshly acquired target TryIncRef.
 //   - Fixed buffers and zero-copy notifications (ResolveFixedBuffer,
-//     Ring.PostSendZCResult, Ring.clearBuffers): fixed-buffer ops pin
-//     req.bufNode and req.bufMM (via releaseOrPinMM), detached in
-//     finalizeCollect, completeInlineSubmitterBatch, cancelDeferredChain, or
-//     failChainPrep before inflightWG.Done with tag CQEs posted while ring
-//     memory is live. PostSendZCResult runs on the owner task goroutine (pinned
-//     by io_uring_enter or runQueuedTaskWork) and offloads fired count timeouts
-//     with TryIncRef when SQPOLL is active. Ring.Release calls clearBuffers
-//     after inflightWG.Wait and before mem.release.
+//     Result.AuxCQE, Ring.clearBuffers): fixed-buffer ops pin req.bufNode
+//     and req.bufMM (via releaseOrPinMM), detached in finalizeCollect,
+//     completeInlineSubmitterBatch, cancelDeferredChain, or failChainPrep
+//     before inflightWG.Done with tag CQEs posted while ring memory is live.
+//     A SEND_ZC Result carries its F_MORE CQE in AuxCQE, which the completer
+//     posts with the F_NOTIF CQE in one Ring.mu section; their fired count
+//     timeouts join the completer's follow-ups. Ring.Release calls
+//     clearBuffers after inflightWG.Wait and before mem.release.
 //   - Ring release (Ring.Release): calls stopSQPoll(ctx) first, sets
 //     r.closed=true with vfsfd refcount 0 so TryIncRef returns false, cancels
 //     in-flight requests, waits on inflightWG and notifyWG, releases remaining
@@ -969,9 +969,11 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 		hasRef = r.vfsfd.TryIncRef()
 	}
 
-	// Disarm any attached LINK_TIMEOUT outside Ring.mu.
-	if lt := r.takeLinkTimeout(req); lt != nil {
-		r.disarmLinkTimeout(ctx, lt, fromTimer, out)
+	// Claim any attached LINK_TIMEOUT before Ring.mu, so that req's CQE
+	// and lt(-ECANCELED) post in one Ring.mu section (Section 2.4).
+	lt := r.takeLinkTimeout(req)
+	if lt != nil && !lt.claimDisarmed() {
+		lt = nil
 	}
 	if req.pbuf.active {
 		r.RecycleBuffer(req)
@@ -993,6 +995,9 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 		cancelChain   bool
 	)
 
+	if res.HasAuxCQE {
+		r.registry.addInflight(1)
+	}
 	r.mu.Lock()
 	wasInList = r.removeInflightLocked(req)
 	if req.drainSlot > 0 {
@@ -1012,23 +1017,22 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 		}
 	}
 
-	if skipCQE {
-		released = 1
-		if armedTimeout {
-			r.cqTimeouts++
-		}
-	} else {
-		wroteToCQ, released = r.postCQELocked(cqe)
-		if req.SQE.Opcode != linux.IORING_OP_TIMEOUT {
-			r.cqEventSeq++
-			firedTimeouts = append(firedTimeouts, r.collectExpiredCountTimeoutsLocked()...)
-		}
-		if armedTimeout {
-			r.cqTimeouts++
-		}
+	wroteToCQ, released, firedTimeouts = r.postResultLocked(req, res, cqe, skipCQE)
+	if armedTimeout {
+		r.cqTimeouts++
 	}
 	if req.seqAccounted.Swap(0) == 1 {
 		r.completeSeqLocked(req.submitSeq)
+	}
+	var ltDisarm disarmedLT
+	if lt != nil {
+		var ltWrote bool
+		var ltReleased int
+		var ltFired []*Request
+		ltDisarm, ltWrote, ltReleased, ltFired = r.postDisarmedLocked(lt)
+		wroteToCQ = wroteToCQ || ltWrote
+		released += ltReleased
+		firedTimeouts = append(firedTimeouts, ltFired...)
 	}
 
 	nextLink = req.linkNext
@@ -1057,6 +1061,13 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	r.registry.releaseInflight(released)
 
 	var chainDropped []droppedRefs
+	if lt != nil {
+		ltDropped, postedTag := r.finishDisarmed(ltDisarm, fromTimer)
+		wroteToCQ = wroteToCQ || postedTag
+		if !ltDropped.isEmpty() {
+			chainDropped = append(chainDropped, ltDropped)
+		}
+	}
 	if nextLink != nil && cancelChain {
 		skipLinkCQEs := req.skipSuccess && linkBreak
 		var extraDrain, extraTimeouts []*Request
@@ -1130,15 +1141,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	q.appendDropped(selfDropped)
 	q.appendDroppedSlice(chainDropped)
 
-	if fromTimer {
-		if !q.empty() || q.hasDrops() || hasRef {
-			r.registry.submitDrop(supervisorContext(r.k), func(dctx context.Context) {
-				r.runFollowUpsAndDrop(dctx, hasRef, q)
-			})
-		}
-		return wroteToCQ
-	}
-	r.runFollowUpsAndDrop(ctx, hasRef, q)
+	r.dispatchFollowUps(ctx, hasRef, fromTimer, q)
 	return wroteToCQ
 }
 
