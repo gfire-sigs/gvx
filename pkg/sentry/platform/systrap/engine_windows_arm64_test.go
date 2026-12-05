@@ -265,6 +265,24 @@ func TestNonZeroSVCTrapsToSentry(t *testing.T) {
 	mustSyscall(t, si, err, 93, r.ac)
 }
 
+// TestAnonymousPageKeepsNonZeroSVCData runs code in a writable and executable
+// anonymous page whose data at 0x400 holds two `svc #0x18` words. HotSpot keeps
+// the debug data of its compiled methods beside their code in such pages. The
+// guest loads the data from the copy that runs and must read the original
+// words.
+func TestAnonymousPageKeepsNonZeroSVCData(t *testing.T) {
+	const svc18 = 0xd4000301 // svc #0x18
+	r := newRig(t, newPlatform(t))
+	r.program(gJump(dataVA))
+	rwx := r.mapPage(dataVA, hostarch.AccessType{Read: true, Write: true, Execute: true}, gLoadFrom(dataVA+0x400), gSyscall(93))
+	copy(rwx[0x400:], words(svc18, svc18))
+	si, _, err := r.ctx.Switch(r.rctx, anonMM{r.mm}, r.ac, -1)
+	mustSyscall(t, si, err, 93, r.ac)
+	if got, want := regAcc(r.ac), uint64(svc18)<<32|svc18; got != want {
+		t.Errorf("the guest read %#x at %#x, want the original words %#x", got, dataVA+0x400, want)
+	}
+}
+
 // TestPrivilegedOp02MRSRaisesSIGILL verifies that an op0=2 debug MRS does not
 // alias an emulated op0=3 ID register and instead raises SIGILL.
 func TestPrivilegedOp02MRSRaisesSIGILL(t *testing.T) {

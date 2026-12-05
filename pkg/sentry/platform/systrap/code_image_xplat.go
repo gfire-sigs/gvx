@@ -221,7 +221,7 @@ func (c *imageCache) store(k imageKey, ci *codeImage) {
 }
 
 // codeScope says which words of a block may hold instructions that the amd64
-// scan rewrites.
+// scan rewrites, or the non-zero `svc` words that the arm64 scan rewrites.
 type codeScope struct {
 	// all is true when the memory manager cannot describe mappings, so the
 	// patcher treats the whole block as code.
@@ -257,7 +257,8 @@ func (s codeScope) containsRange(a, n uint64) bool {
 	return false
 }
 
-// scopeOf decides which bytes of the block at base the amd64 scan may rewrite.
+// scopeOf decides which bytes of the block at base the amd64 scan, and the
+// arm64 scan of non-zero `svc` words, may rewrite.
 //
 // WHY: the scan recognises instructions by their byte pattern, so it also
 // changes data that decodes as an instruction. Only bytes that provably hold
