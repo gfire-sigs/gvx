@@ -139,12 +139,12 @@ func (p *Protocol) processXplat(ctx context.Context, s *netlink.Socket, msg *nlm
 // rejectBatch answers a batch whose subsystem is not on. It reports false when
 // the batch goes to the nftables code. Linux answers a batch of an absent
 // subsystem with EOPNOTSUPP.
-func (p *Protocol) rejectBatch(ctx context.Context, s *netlink.Socket, hdr linux.NetlinkMessageHeader) (*syserr.Error, bool) {
+func (p *Protocol) rejectBatch(ctx context.Context, s *netlink.Socket, hdr linux.NetlinkMessageHeader, buf []byte) (*syserr.Error, bool) {
 	if hdr.Type != linux.NFNL_MSG_BATCH_BEGIN || nftables.IsNFTablesEnabled() {
 		return nil, false
 	}
 	ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
-	netlink.DumpErrorMessage(hdr, ms, syserr.ErrNotSupported)
+	s.DumpErrorRaw(buf[:hdr.Length], ms, int32(syserr.ErrNotSupported.ToLinux()))
 	return s.SendResponse(ctx, ms), true
 }
 

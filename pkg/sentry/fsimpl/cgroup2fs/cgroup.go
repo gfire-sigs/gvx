@@ -861,10 +861,10 @@ func (c *cgroup) populateInterfaceFiles(ctx context.Context, ctrl controller) {
 	uid := c.UID()
 	gid := c.GID()
 
-	for _, def := range ctrl.interfaceFiles() {
+	addFile := func(def interfaceFile) {
 		def.ctrl = ctrl
 		if c.parent == nil && !def.showAtRoot {
-			continue
+			return
 		}
 		inode := c.fs.newInode(ctx, uid, gid, c, def)
 
@@ -873,17 +873,29 @@ func (c *cgroup) populateInterfaceFiles(ctx context.Context, ctrl controller) {
 			ctx.Warningf("cgroup2fs: failed to insert interface file %q: %v", def.name, err)
 		}
 	}
+	for _, def := range ctrl.interfaceFiles() {
+		addFile(def)
+	}
+	for _, def := range xplatInterfaceFiles(ctrl) {
+		addFile(def)
+	}
 }
 
 func (c *cgroup) removeInterfaceFiles(ctx context.Context, ctrl controller) {
 	if ctrl == nil {
 		return
 	}
-	for _, name := range ctrl.interfaceFileNames() {
+	removeName := func(name string) {
 		if inode, err := c.OrderedChildren.Lookup(ctx, name); err == nil {
 			c.OrderedChildren.Unlink(ctx, name, inode)
 			inode.DecRef(ctx)
 		}
+	}
+	for _, name := range ctrl.interfaceFileNames() {
+		removeName(name)
+	}
+	for _, name := range xplatInterfaceFileNames(ctrl) {
+		removeName(name)
 	}
 }
 

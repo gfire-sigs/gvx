@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/cpuid"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/memutil"
@@ -148,6 +150,10 @@ func newTestKernelMemoryFile(t *testing.T, name string) *pgalloc.MemoryFile {
 }
 
 func bootTestKernelWithInitTask(t *testing.T, opts MemoryEnforcerOptions) (*kernel.Kernel, *kernel.Task, vfs.VirtualDentry) {
+	return bootTestKernelWithInitTaskCores(t, opts, 1)
+}
+
+func bootTestKernelWithInitTaskCores(t *testing.T, opts MemoryEnforcerOptions, cores uint) (*kernel.Kernel, *kernel.Task, vfs.VirtualDentry) {
 	t.Helper()
 	ensureTestLoaderEnv()
 
@@ -175,7 +181,7 @@ func bootTestKernelWithInitTask(t *testing.T, opts MemoryEnforcerOptions) (*kern
 		FeatureSet:        cpuid.HostFeatureSet(),
 		Timekeeper:        tk,
 		RootUserNamespace: userNS,
-		ApplicationCores:  1,
+		ApplicationCores:  cores,
 		Vdso:              vdso,
 		VdsoParams:        vdsoParams,
 		RootUTSNamespace:  kernel.NewUTSNamespace("host", "domain", userNS),
@@ -307,7 +313,7 @@ func TestCgroup2FSTier2KernelSaveLoadRoundTrip(t *testing.T) {
 		IdlePollInterval: 100 * time.Millisecond,
 		ScanRatio:        6,
 	}
-	kOrig, taskOrig, root := bootTestKernelWithInitTask(t, opts)
+	kOrig, taskOrig, root := bootTestKernelWithInitTaskCores(t, opts, 4)
 	sctx := kOrig.SupervisorContext()
 	creds := auth.CredentialsFromContext(sctx)
 	vfsObj := kOrig.VFS()
@@ -318,13 +324,20 @@ func TestCgroup2FSTier2KernelSaveLoadRoundTrip(t *testing.T) {
 	kOrig.SetReportedMemory(wantReportedMem)
 	kOrig.KernelLog().Printk(kernel.LogWarning, "pre-checkpoint-oom")
 
-	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/cgroup.subtree_control", "+cpu +memory\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/cgroup.subtree_control", "+cpu +memory +cpuset\n")
 	if err := vfsObj.MkdirAt(sctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/cgroup/pod")}, &vfs.MkdirOptions{Mode: 0755}); err != nil {
 		t.Fatalf("MkdirAt(/cgroup/pod): %v", err)
 	}
 	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.max", "67108864\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.min", "4194304\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.low", "8388608\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.max", "0\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.high", "16777216\n")
 	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.oom.group", "1\n")
 	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", "50000 100000\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", "25000\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.idle", "1\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpuset.cpus", "1-2\n")
 
 	// Accumulate 20 ms in the root cgroup before migrating PID 1 into /pod, then
 	// burn 75 ms inside /pod so baselineCharges and taskCPUMeters are both non-zero.
@@ -346,7 +359,23 @@ func TestCgroup2FSTier2KernelSaveLoadRoundTrip(t *testing.T) {
 	statFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.stat")
 	cpuMaxFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max")
 	cpuStatFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.stat")
-	fds := []*vfs.FileDescription{eventsFD, statFD, cpuMaxFD, cpuStatFD}
+	memMinFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.min")
+	memLowFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.low")
+	swapMaxFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.max")
+	swapHighFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.high")
+	swapCurFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.current")
+	swapPeakFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.peak")
+	swapEventsFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.swap.events")
+	localEventsFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/memory.events.local")
+	cpuBurstFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst")
+	cpuIdleFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.idle")
+	cpusetCpusEffFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpuset.cpus.effective")
+	cpusetMemsEffFD := openCgroupRead(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpuset.mems.effective")
+	fds := []*vfs.FileDescription{
+		eventsFD, statFD, cpuMaxFD, cpuStatFD,
+		memMinFD, memLowFD, swapMaxFD, swapHighFD, swapCurFD, swapPeakFD, swapEventsFD,
+		localEventsFD, cpuBurstFD, cpuIdleFD, cpusetCpusEffFD, cpusetMemsEffFD,
+	}
 	if _, err := taskOrig.FDTable().NewFDs(sctx, 3, fds, kernel.FDFlags{}); err != nil {
 		t.Fatalf("NewFDs: %v", err)
 	}
@@ -424,6 +453,18 @@ func TestCgroup2FSTier2KernelSaveLoadRoundTrip(t *testing.T) {
 	restoredStatFD := getRestoredFD(4)
 	restoredCPUMaxFD := getRestoredFD(5)
 	restoredCPUStatFD := getRestoredFD(6)
+	restoredMemMinFD := getRestoredFD(7)
+	restoredMemLowFD := getRestoredFD(8)
+	restoredSwapMaxFD := getRestoredFD(9)
+	restoredSwapHighFD := getRestoredFD(10)
+	restoredSwapCurFD := getRestoredFD(11)
+	restoredSwapPeakFD := getRestoredFD(12)
+	restoredSwapEventsFD := getRestoredFD(13)
+	restoredLocalEventsFD := getRestoredFD(14)
+	restoredCPUBurstFD := getRestoredFD(15)
+	restoredCPUIdleFD := getRestoredFD(16)
+	restoredCPUSetCpusEffFD := getRestoredFD(17)
+	restoredCPUSetMemsEffFD := getRestoredFD(18)
 
 	loadCtx := kRestored.SupervisorContext()
 	eventsText := readAllFD(t, loadCtx, restoredEventsFD)
@@ -465,8 +506,51 @@ func TestCgroup2FSTier2KernelSaveLoadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restored FindCgroup(/pod): %v", err)
 	}
-	restoredCPU, _ := podControllers(rawRestoredPod.(*cgroup))
+	restoredCPU, restoredMem := podControllers(rawRestoredPod.(*cgroup))
 	requireLimit(t, restoredCPU, 50*time.Millisecond, 100*time.Millisecond, true)
+
+	// Verify all new Tier 2 xplat interface files survived Kernel.SaveTo/LoadFrom.
+	for _, tc := range []struct {
+		name string
+		fd   *vfs.FileDescription
+		want string
+	}{
+		{"memory.min", restoredMemMinFD, "4194304\n"},
+		{"memory.low", restoredMemLowFD, "8388608\n"},
+		{"memory.swap.max", restoredSwapMaxFD, "0\n"},
+		{"memory.swap.high", restoredSwapHighFD, "16777216\n"},
+		{"memory.swap.current", restoredSwapCurFD, "0\n"},
+		{"memory.swap.peak", restoredSwapPeakFD, "0\n"},
+		{"memory.swap.events", restoredSwapEventsFD, "high 0\nmax 0\nfail 0\n"},
+		{"memory.events.local", restoredLocalEventsFD, "low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 1\nsock_throttled 0\n"},
+		{"cpu.max.burst", restoredCPUBurstFD, "25000\n"},
+		{"cpu.idle", restoredCPUIdleFD, "1\n"},
+		{"cpuset.cpus.effective", restoredCPUSetCpusEffFD, "1-2\n"},
+		{"cpuset.mems.effective", restoredCPUSetMemsEffFD, "0\n"},
+	} {
+		if got := readAllFD(t, loadCtx, tc.fd); got != tc.want {
+			t.Errorf("restored %s = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify post-restore cpu.max cross-check enforces restored cpu.max.burst (25000).
+	if err := restoredCPU.setMax(loadCtx, 20000, 100000); !errors.Is(err, linuxerr.EINVAL) {
+		t.Errorf("post-restore setMax(20000 < burst 25000) = %v, want EINVAL", err)
+	}
+
+	// Verify post-restore countOOMEvent increments memory.events.local and wakes
+	// poll/epoll readiness (EventPri = 0x2, EventErr = 0x8) on the restored FD.
+	const eventPri = 0x2
+	if ready := restoredLocalEventsFD.Readiness(eventPri); ready != 0 {
+		t.Errorf("restored memory.events.local Readiness(EventPri) after read = %v, want 0", ready)
+	}
+	restoredMem.countOOMEvent(loadCtx)
+	if ready := restoredLocalEventsFD.Readiness(eventPri); ready&eventPri == 0 {
+		t.Errorf("post-restore memory.events.local Readiness(EventPri) after countOOMEvent = %v, want EventPri", ready)
+	}
+	if got := readAllFD(t, loadCtx, restoredLocalEventsFD); !strings.Contains(got, "max 2\noom 2\n") {
+		t.Errorf("post-restore memory.events.local =\n%s\nwant max 2 and oom 2", got)
+	}
 }
 
 func TestCgroup2FSStateLoadDefersEnforcerUntilCompleteRestoreAndPreservesLogBufLen(t *testing.T) {

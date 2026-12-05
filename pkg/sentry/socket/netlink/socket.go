@@ -143,6 +143,10 @@ type Socket struct {
 	// this is just bookkeeping for tracking add/remove.
 	// +checklocks:mu
 	filter bool
+
+	// nlFlags stores boolean SOL_NETLINK socket options (ack_xplat.go).
+	// +checklocks:mu
+	nlFlags uint32
 }
 
 var _ socket.Socket = (*Socket)(nil)
@@ -579,7 +583,7 @@ func (s *Socket) Shutdown(t *kernel.Task, how int) *syserr.Error {
 }
 
 // GetSockOpt implements socket.Socket.GetSockOpt.
-func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, _ int) (marshal.Marshallable, *syserr.Error) {
+func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, outLen int) (marshal.Marshallable, *syserr.Error) {
 	switch level {
 	case linux.SOL_SOCKET:
 		switch name {
@@ -608,15 +612,15 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 			return &recvTimeout, nil
 		}
 	case linux.SOL_NETLINK:
+		if v, handled, err := s.getNetlinkSockOpt(name, outLen); handled {
+			return v, err
+		}
 		switch name {
 		case linux.NETLINK_LIST_MEMBERSHIPS:
 			return &memberships{Uint64: primitive.Uint64(s.groups.Load())}, nil
 
 		case linux.NETLINK_BROADCAST_ERROR,
-			linux.NETLINK_CAP_ACK,
 			linux.NETLINK_DUMP_STRICT_CHK,
-			linux.NETLINK_EXT_ACK,
-			linux.NETLINK_NO_ENOBUFS,
 			linux.NETLINK_PKTINFO:
 
 			// Not supported.
@@ -738,6 +742,9 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 			return nil
 		}
 	case linux.SOL_NETLINK:
+		if handled, err := s.setNetlinkSockOpt(name, opt); handled {
+			return err
+		}
 		switch name {
 		case linux.NETLINK_ADD_MEMBERSHIP:
 			if len(opt) < sizeOfInt32 {
@@ -762,11 +769,8 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 			return err
 
 		case linux.NETLINK_BROADCAST_ERROR,
-			linux.NETLINK_CAP_ACK,
 			linux.NETLINK_DUMP_STRICT_CHK,
-			linux.NETLINK_EXT_ACK,
 			linux.NETLINK_LISTEN_ALL_NSID,
-			linux.NETLINK_NO_ENOBUFS,
 			linux.NETLINK_PKTINFO:
 
 			// Not supported.
@@ -961,23 +965,20 @@ func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 	return nil
 }
 
-// DumpErrorMessage adds an error message to the message set.
+// DumpErrorMessage adds a header-only capped error message to the message set.
 func DumpErrorMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet, err *syserr.Error) {
-	m := ms.AddMessage(linux.NetlinkMessageHeader{
-		Type: linux.NLMSG_ERROR,
-	})
+	m := appendAckMessage(ms, linux.NLM_F_CAPPED, hdr.Seq)
 	m.Put(&linux.NetlinkErrorMessage{
 		Error:  int32(-err.ToLinux()),
 		Header: hdr,
 	})
 	ms.ContainsError = true
+	ms.Multi = false
 }
 
-// DumpAckMessage adds an ack message to the message set.
+// DumpAckMessage adds a capped ack message to the message set.
 func DumpAckMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet) {
-	m := ms.AddMessage(linux.NetlinkMessageHeader{
-		Type: linux.NLMSG_ERROR,
-	})
+	m := appendAckMessage(ms, linux.NLM_F_CAPPED, hdr.Seq)
 	m.Put(&linux.NetlinkErrorMessage{
 		Error:  0,
 		Header: hdr,
@@ -997,20 +998,30 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 		buf = rest
 		hdr := msg.Header()
 
-		// Ignore control messages.
+		// Control messages skip the protocol handler; Linux still honors
+		// NLM_F_ACK (net/netlink/af_netlink.c:netlink_rcv_skb).
 		if hdr.Type < linux.NLMSG_MIN_TYPE {
+			if hdr.Flags&linux.NLM_F_ACK == linux.NLM_F_ACK {
+				ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
+				s.DumpAck(hdr, ms)
+				if err := s.SendResponse(ctx, ms); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 
 		ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
 		dumping, err := s.startDump(ctx, hdr, s.protocol.ProcessMessage(ctx, s, msg, ms))
 		if err != nil {
-			DumpErrorMessage(hdr, ms, err)
+			ms.Clear()
+			ms.Multi = false
+			s.DumpError(msg, ms, err)
 		} else if hdr.Flags&linux.NLM_F_ACK == linux.NLM_F_ACK && !ms.Multi && !dumping && !ms.ContainsError {
 			// Linux does not ack a dump that started. A handler that wrote its
 			// own error message has answered the request. See
 			// net/netlink/af_netlink.c:netlink_rcv_skb.
-			DumpAckMessage(hdr, ms)
+			s.DumpAck(hdr, ms)
 		}
 
 		if err := s.SendResponse(ctx, ms); err != nil {

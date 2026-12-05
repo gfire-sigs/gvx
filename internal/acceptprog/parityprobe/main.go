@@ -172,6 +172,9 @@ func runChecks() {
 		{"link-stats64", checkLinkStats64},
 		{"ip-tables-names", checkIPTablesNames},
 		{"bridge-nf-call-iptables", checkBridgeNetfilterSysctl},
+		{"netlink-cap-ack-and-echo", checkNetlinkCapAckAndEcho},
+		{"bridge-port-isolated", checkBridgePortIsolated},
+		{"cgroup2-k3s-control-files", checkCgroup2K3sControlFiles},
 	}
 	for _, c := range checks {
 		if err := c.fn(); err != nil {

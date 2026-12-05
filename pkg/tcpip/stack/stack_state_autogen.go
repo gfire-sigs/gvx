@@ -151,6 +151,8 @@ func (p *bridgePort) StateFields() []string {
 		"bridge",
 		"nic",
 		"addr",
+		"isolated",
+		"hairpin",
 	}
 }
 
@@ -162,6 +164,8 @@ func (p *bridgePort) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &p.bridge)
 	stateSinkObject.Save(1, &p.nic)
 	stateSinkObject.Save(2, &p.addr)
+	stateSinkObject.SaveBool(3, &p.isolated)
+	stateSinkObject.SaveBool(4, &p.hairpin)
 }
 
 func (p *bridgePort) afterLoad(context.Context) {}
@@ -171,6 +175,33 @@ func (p *bridgePort) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.Load(0, &p.bridge)
 	stateSourceObject.Load(1, &p.nic)
 	stateSourceObject.Load(2, &p.addr)
+	stateSourceObject.LoadBool(3, &p.isolated)
+	stateSourceObject.LoadBool(4, &p.hairpin)
+}
+
+func (e *BridgeFDBEntry) StateTypeName() string {
+	return "pkg/tcpip/stack.BridgeFDBEntry"
+}
+
+func (e *BridgeFDBEntry) StateFields() []string {
+	return []string{
+		"port",
+	}
+}
+
+func (e *BridgeFDBEntry) beforeSave() {}
+
+// +checklocksignore
+func (e *BridgeFDBEntry) StateSave(stateSinkObject state.Sink) {
+	e.beforeSave()
+	stateSinkObject.Save(0, &e.port)
+}
+
+func (e *BridgeFDBEntry) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (e *BridgeFDBEntry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &e.port)
 }
 
 func (b *BridgeEndpoint) StateTypeName() string {
@@ -2656,6 +2687,7 @@ func init() {
 	state.RegisterNoHooks((*AddressableEndpointStateOptions)(nil))
 	state.RegisterNoHooks((*addressState)(nil))
 	state.RegisterNoHooks((*bridgePort)(nil))
+	state.RegisterNoHooks((*BridgeFDBEntry)(nil))
 	state.RegisterNoHooks((*BridgeEndpoint)(nil))
 	state.RegisterNoHooks((*tuple)(nil))
 	state.RegisterNoHooks((*tupleID)(nil))

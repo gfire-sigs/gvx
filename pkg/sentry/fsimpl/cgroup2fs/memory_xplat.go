@@ -21,6 +21,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,9 +30,11 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 // This file adds two parts of the memory controller that runc, containerd, and
@@ -119,6 +122,11 @@ func copyOOMState(dst, src *oomState) {
 	dst.oomKill.Store(src.oomKill.Load())
 	dst.oomGroupKill.Store(src.oomGroupKill.Load())
 	dst.eventsFile = src.eventsFile
+	dst.localHitMax.Store(src.localHitMax.Load())
+	dst.localOOM.Store(src.localOOM.Load())
+	dst.localOOMKill.Store(src.localOOMKill.Load())
+	dst.localOOMGroupKill.Store(src.localOOMGroupKill.Load())
+	dst.localEventsFile = src.localEventsFile
 	dst.pending = maps.Clone(src.pending)
 	dst.gate = src.gate
 }
@@ -302,6 +310,16 @@ type oomState struct {
 	// eventsFile is the memory.events file. The cgroup creation sets it under
 	// the tree lock, before any reader can find the controller.
 	eventsFile *eventFile
+
+	// The local counters of memory.events.local count only events that occur
+	// directly in this cgroup and exclude descendants.
+	localHitMax       atomicbitops.Uint64
+	localOOM          atomicbitops.Uint64
+	localOOMKill      atomicbitops.Uint64
+	localOOMGroupKill atomicbitops.Uint64
+
+	// localEventsFile is the memory.events.local file.
+	localEventsFile *eventFile
 
 	// The fields below belong to the enforcer goroutine.
 
@@ -968,8 +986,12 @@ func oomGroupMembers(candidates []oomCandidate, group *memory) []oomCandidate {
 }
 
 // countOOMEvent records one OOM event in oom and max of m and of each ancestor
-// memory controller, and wakes the readers of memory.events.
+// memory controller, and wakes the readers of memory.events. Local counters on
+// m record only events directly in m and wake memory.events.local.
 func (m *memory) countOOMEvent(ctx context.Context) {
+	m.oom.localHitMax.Add(1)
+	m.oom.localOOM.Add(1)
+	m.notifyLocalEvents(ctx)
 	for cur := m; cur != nil; cur = cur.parent {
 		cur.oom.hitMax.Add(1)
 		cur.oom.oom.Add(1)
@@ -980,6 +1002,8 @@ func (m *memory) countOOMEvent(ctx context.Context) {
 // countOOMKill records one killed process in oom_kill of m and of each
 // ancestor memory controller, and wakes the readers of memory.events.
 func (m *memory) countOOMKill(ctx context.Context) {
+	m.oom.localOOMKill.Add(1)
+	m.notifyLocalEvents(ctx)
 	for cur := m; cur != nil; cur = cur.parent {
 		cur.oom.oomKill.Add(1)
 		cur.notifyEvents(ctx)
@@ -989,6 +1013,8 @@ func (m *memory) countOOMKill(ctx context.Context) {
 // countOOMGroupKill records one kill of a whole group in oom_group_kill of m
 // and of each ancestor memory controller.
 func (m *memory) countOOMGroupKill(ctx context.Context) {
+	m.oom.localOOMGroupKill.Add(1)
+	m.notifyLocalEvents(ctx)
 	for cur := m; cur != nil; cur = cur.parent {
 		cur.oom.oomGroupKill.Add(1)
 		cur.notifyEvents(ctx)
@@ -999,4 +1025,198 @@ func (m *memory) notifyEvents(ctx context.Context) {
 	if m.oom.eventsFile != nil {
 		m.oom.eventsFile.Notify(ctx)
 	}
+}
+
+func (m *memory) notifyLocalEvents(ctx context.Context) {
+	if m.oom.localEventsFile != nil {
+		m.oom.localEventsFile.Notify(ctx)
+	}
+}
+
+func formatMemoryLimit(val int64, buf *bytes.Buffer) {
+	if val == math.MaxInt64 {
+		buf.WriteString("max\n")
+		return
+	}
+	fmt.Fprintf(buf, "%d\n", val)
+}
+
+func writeMemoryLimit(ctx context.Context, src usermem.IOSequence, target *atomicbitops.Int64) (int64, error) {
+	if src.NumBytes() > 1024 {
+		return 0, linuxerr.EINVAL
+	}
+	buf := make([]byte, src.NumBytes())
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	val, err := parseMemoryLimit(strings.TrimSpace(string(buf)))
+	if err != nil {
+		return 0, linuxerr.EINVAL
+	}
+	target.Store(val)
+	return int64(len(buf)), nil
+}
+
+// memoryMin implements memory.min as a passive page-aligned control.
+//
+// +stateify savable
+type memoryMin struct {
+	bytes atomicbitops.Int64
+}
+
+func (mm *memoryMin) Generate(_ context.Context, buf *bytes.Buffer) error {
+	formatMemoryLimit(mm.bytes.Load(), buf)
+	return nil
+}
+
+func (mm *memoryMin) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, _ int64) (int64, error) {
+	return writeMemoryLimit(ctx, src, &mm.bytes)
+}
+
+// memoryLow implements memory.low as a passive page-aligned control.
+//
+// +stateify savable
+type memoryLow struct {
+	bytes atomicbitops.Int64
+}
+
+func (ml *memoryLow) Generate(_ context.Context, buf *bytes.Buffer) error {
+	formatMemoryLimit(ml.bytes.Load(), buf)
+	return nil
+}
+
+func (ml *memoryLow) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, _ int64) (int64, error) {
+	return writeMemoryLimit(ctx, src, &ml.bytes)
+}
+
+// memorySwapMax implements memory.swap.max as a passive page-aligned control.
+//
+// +stateify savable
+type memorySwapMax struct {
+	bytes atomicbitops.Int64
+}
+
+func (ms *memorySwapMax) Generate(_ context.Context, buf *bytes.Buffer) error {
+	formatMemoryLimit(ms.bytes.Load(), buf)
+	return nil
+}
+
+func (ms *memorySwapMax) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, _ int64) (int64, error) {
+	return writeMemoryLimit(ctx, src, &ms.bytes)
+}
+
+// memorySwapHigh implements memory.swap.high as a passive page-aligned control.
+//
+// +stateify savable
+type memorySwapHigh struct {
+	bytes atomicbitops.Int64
+}
+
+func (ms *memorySwapHigh) Generate(_ context.Context, buf *bytes.Buffer) error {
+	formatMemoryLimit(ms.bytes.Load(), buf)
+	return nil
+}
+
+func (ms *memorySwapHigh) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, _ int64) (int64, error) {
+	return writeMemoryLimit(ctx, src, &ms.bytes)
+}
+
+// memorySwapCurrent implements read-only memory.swap.current (always 0).
+//
+// +stateify savable
+type memorySwapCurrent struct{}
+
+func (*memorySwapCurrent) Generate(_ context.Context, buf *bytes.Buffer) error {
+	buf.WriteString("0\n")
+	return nil
+}
+
+// memorySwapPeak implements read-only memory.swap.peak (always 0).
+//
+// +stateify savable
+type memorySwapPeak struct{}
+
+func (*memorySwapPeak) Generate(_ context.Context, buf *bytes.Buffer) error {
+	buf.WriteString("0\n")
+	return nil
+}
+
+// memorySwapEvents implements read-only memory.swap.events.
+//
+// +stateify savable
+type memorySwapEvents struct{}
+
+func (*memorySwapEvents) Generate(_ context.Context, buf *bytes.Buffer) error {
+	buf.WriteString("high 0\nmax 0\nfail 0\n")
+	return nil
+}
+
+// memoryEventsLocal implements non-hierarchical memory.events.local.
+//
+// +stateify savable
+type memoryEventsLocal struct {
+	m *memory
+}
+
+func (ml *memoryEventsLocal) Generate(_ context.Context, buf *bytes.Buffer) error {
+	o := &ml.m.oom
+	fmt.Fprintf(buf, "low 0\nhigh 0\nmax %d\noom %d\noom_kill %d\noom_group_kill %d\nsock_throttled 0\n",
+		o.localHitMax.Load(), o.localOOM.Load(), o.localOOMKill.Load(), o.localOOMGroupKill.Load())
+	return nil
+}
+
+// xplatInterfaceFiles returns Tier 2 interface files added for ctrl so
+// upstream controller files stay pristine or minimal.
+func xplatInterfaceFiles(ctrl controller) []interfaceFile {
+	switch c := ctrl.(type) {
+	case *memory:
+		swapMax := &memorySwapMax{}
+		swapMax.bytes.Store(math.MaxInt64)
+		swapHigh := &memorySwapHigh{}
+		swapHigh.bytes.Store(math.MaxInt64)
+		return []interfaceFile{
+			{name: "memory.min", source: &memoryMin{}, perm: 0644},
+			{name: "memory.low", source: &memoryLow{}, perm: 0644},
+			{name: "memory.swap.max", source: swapMax, perm: 0644},
+			{name: "memory.swap.high", source: swapHigh, perm: 0644},
+			{name: "memory.swap.current", source: &memorySwapCurrent{}, perm: 0444},
+			{name: "memory.swap.peak", source: &memorySwapPeak{}, perm: 0444},
+			{name: "memory.swap.events", source: &memorySwapEvents{}, perm: 0444, isEvent: true},
+			{
+				name:    "memory.events.local",
+				source:  &memoryEventsLocal{m: c},
+				perm:    0444,
+				isEvent: true,
+				onEventCreated: func(inode *eventFile) {
+					c.oom.localEventsFile = inode
+				},
+			},
+		}
+	case *cpu:
+		return []interfaceFile{
+			{name: "cpu.max.burst", source: &cpuMaxBurst{cc: c}, perm: 0644},
+			{name: "cpu.idle", source: &cpuIdle{}, perm: 0644},
+		}
+	case *cpuset:
+		return []interfaceFile{
+			{name: "cpuset.cpus.effective", source: &cpusetCpusEffective{cs: c}, perm: 0444, showAtRoot: true},
+			{name: "cpuset.mems.effective", source: &cpusetMemsEffective{cs: c}, perm: 0444, showAtRoot: true},
+		}
+	default:
+		return nil
+	}
+}
+
+// xplatInterfaceFileNames returns the names of every Tier 2 interface file
+// created by xplatInterfaceFiles for ctrl.
+func xplatInterfaceFileNames(ctrl controller) []string {
+	files := xplatInterfaceFiles(ctrl)
+	if len(files) == 0 {
+		return nil
+	}
+	names := make([]string, len(files))
+	for i, f := range files {
+		names[i] = f.name
+	}
+	return names
 }
