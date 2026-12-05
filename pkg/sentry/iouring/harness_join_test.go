@@ -324,3 +324,82 @@ func TestWorkerSendsOtherFilesOfRegularRequestToLaneDrop(t *testing.T) {
 		})
 	}
 }
+
+// TestWorkerSendsLastFDTableReferenceToLanePin runs a worker request that
+// holds the last reference of a descriptor table, on a ring whose bound
+// worker cap is 1. The table holds a file whose Release blocks, as the
+// table of an exited process may hold a lingering socket. The worker must
+// hand that last reference to lanePin, so a second worker request still
+// gets the only worker slot.
+func TestWorkerSendsLastFDTableReferenceToLanePin(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-worker-last-fdtable")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+	bound := [2]uint32{1, 0}
+	r.workerCap.update(&bound, 8)
+
+	vd := k.VFS().NewAnonVirtualDentry("stalled-release")
+	defer vd.DecRef(ctx)
+	file := &stalledReleaseFD{started: make(chan struct{}), release: make(chan struct{})}
+	if err := file.vfsfd.Init(file, linux.O_RDWR, nil, vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{}); err != nil {
+		t.Fatalf("vfsfd.Init: %v", err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			close(file.release)
+		}
+	}()
+	if k.MaxFDLimit.Load() == 0 {
+		k.MaxFDLimit.Store(1024)
+	}
+	fdt := k.NewFDTable()
+	if _, err := fdt.NewFD(ctx, 0, &file.vfsfd, kernel.FDFlags{}); err != nil {
+		t.Fatalf("NewFD: %v", err)
+	}
+	file.vfsfd.DecRef(ctx)
+
+	newReq := func(issue func()) *Request {
+		req := &Request{
+			ring:        r,
+			skipSuccess: true,
+			desc: OpDesc{
+				Class: ClassWorker,
+				Issue: func(*IssueContext, *Request) Result {
+					issue()
+					return Result{}
+				},
+			},
+		}
+		req.state.Store(reqQueued)
+		return req
+	}
+	// The request takes the table's only reference.
+	holder := newReq(func() {})
+	holder.extraFDTables = []*kernel.FDTable{fdt}
+	r.submitWorker(holder)
+	select {
+	case <-file.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing released the descriptor table")
+	}
+
+	ran := make(chan struct{})
+	next := newReq(func() { close(ran) })
+	r.submitWorker(next)
+	select {
+	case <-ran:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second worker request did not run: the worker that dropped the last descriptor table reference holds the only slot")
+	}
+	waitReqDone(t, next)
+
+	close(file.release)
+	released = true
+	waitReqDone(t, holder)
+}

@@ -50,10 +50,12 @@ const (
 	// worker's abortable dropContext.
 	capDrop
 	// capWorker runs on the workerPool goroutine of a request attempt. It
-	// drops memory managers and descriptor tables inline, and the files of a
-	// regular-file request too, in pass order under a drop context, as Linux
-	// io-wq runs the final fput on its worker. It sends every other file
-	// drop to laneDrop, so a lingering socket never holds an io-wq slot that
+	// drops inline the memory manager and descriptor table references that
+	// are not the last, and the files of a regular-file request, in pass
+	// order under a drop context, as Linux io-wq runs the final fput on its
+	// worker. It sends a last memory manager or descriptor table reference
+	// to lanePin and every other file drop to laneDrop, so a lingering
+	// socket never holds an io-wq slot that
 	// IORING_REGISTER_IOWQ_MAX_WORKERS may have limited to one. Its waits end
 	// when PreQuiesceForSave, QuiesceForSave, or Shutdown aborts drops. A
 	// worker blocked in a drop holds only its own workerPool slot and its

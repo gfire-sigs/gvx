@@ -224,6 +224,33 @@ func releasePinsInline(ctx context.Context, ds []droppedRefs) {
 	}
 }
 
+// releasePinsNotLast runs Pass 1 and Pass 2 of ds on a workerPool worker.
+// It drops inline each memory manager and descriptor table reference that
+// is not the last, and sends each last one to lanePin in pass order. A last
+// reference can close the files of an exited process, among them a
+// lingering socket, which must not hold the worker slot that
+// IORING_REGISTER_IOWQ_MAX_WORKERS may have limited to one.
+func releasePinsNotLast(reg *Registry, pb poolBase, ds []droppedRefs) {
+	var pins refPins
+	for i := range ds {
+		ds[i].forEachMM(func(m *mm.MemoryManager) {
+			if !m.TryDecUsersNotLast() {
+				pins.addMM(m)
+			}
+		})
+	}
+	for i := range ds {
+		ds[i].forEachFDTable(func(fdt *kernel.FDTable) {
+			if !fdt.TryDecRefNotLast() {
+				pins.addFDT(fdt)
+			}
+		})
+	}
+	if !pins.empty() {
+		pins.submit(reg, pb.context())
+	}
+}
+
 // poolBase supplies the supervisor context of pool jobs. Kernel.
 // SupervisorContext allocates, so a drop takes one only when it queues a
 // job. sctx, if set, is a supervisor context that the caller already holds.
@@ -273,7 +300,7 @@ func releaseByCap(c execCap, reg *Registry, pb poolBase, ds []droppedRefs, owned
 		return
 	case capWorker:
 		dctx := c.w.dropCtx(reg)
-		releasePinsInline(dctx, ds)
+		releasePinsNotLast(reg, pb, ds)
 		for i := range ds {
 			if ds[i].workerInline() {
 				ds[i].releaseRest(dctx)
