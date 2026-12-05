@@ -492,14 +492,10 @@ func futexWokenResult(waitv bool, idx int) Result {
 }
 
 // unwindFutexWait unqueues prepared waiters of req and returns *res before
-// req parks. fm.WaitComplete takes the futex bucket mutex, which another
-// process can hold across a blocking fault. A capNoBlock or capCont caller
-// therefore queues the unwind and the publication of *res on laneDrop and
-// returns Parked; req stays in reqIssuing on Ring.inflight until that job
-// publishes it (Section 2.5 step 5). A task, worker, or drop caller unwinds
-// inline. A nil res publishes nothing, for a caller that no longer owns req.
+// req parks. A nil res publishes nothing, for a caller that no longer owns
+// req.
 func (req *Request) unwindFutexWait(ctx context.Context, fm *futex.Manager, target futex.Target, waiters []*futex.Waiter, res *Result) Result {
-	if kind := callerCap(ctx).kind; (kind != capNoBlock && kind != capCont) || req.ring == nil {
+	return req.runFutexUnwind(ctx, res != nil, func() Result {
 		for _, w := range waiters {
 			fm.WaitComplete(w, target)
 		}
@@ -507,13 +503,51 @@ func (req *Request) unwindFutexWait(ctx context.Context, fm *futex.Manager, targ
 			return Result{Parked: true}
 		}
 		return *res
+	})
+}
+
+// UnwindFutexWaitv unqueues the waiters that a FUTEX_WAITV prepared before
+// one entry failed with fail. If a waiter was woken first, req completes with
+// its index instead, as Linux kernel/futex/waitwake.c:futex_unqueue_multiple
+// does.
+//
+// Precondition: caller owns req in reqIssuing state and every waiter in
+// waiters has been prepared via fm.WaitPrepare with target.
+func (req *Request) UnwindFutexWaitv(ctx context.Context, fm *futex.Manager, target futex.Target, waiters []*futex.Waiter, fail Result) Result {
+	return req.runFutexUnwind(ctx, true, func() Result {
+		wokenIdx := -1
+		for j, w := range waiters {
+			fm.WaitComplete(w, target)
+			if wokenIdx < 0 {
+				select {
+				case <-w.C:
+					wokenIdx = j
+				default:
+				}
+			}
+		}
+		if wokenIdx >= 0 {
+			return Result{Res: int32(wokenIdx)}
+		}
+		return fail
+	})
+}
+
+// runFutexUnwind runs unwind, which calls fm.WaitComplete and returns req's
+// result. fm.WaitComplete takes the futex bucket mutex, which another
+// process can hold across a blocking fault. A capNoBlock or capCont caller
+// therefore queues unwind and, if publish, the publication of its result on
+// laneDrop and returns Parked; req stays in reqIssuing on Ring.inflight
+// until that job publishes it (Section 2.5 step 5). A task, worker, or drop
+// caller unwinds inline and returns the result.
+func (req *Request) runFutexUnwind(ctx context.Context, publish bool, unwind func() Result) Result {
+	if kind := callerCap(ctx).kind; (kind != capNoBlock && kind != capCont) || req.ring == nil {
+		return unwind()
 	}
 	req.ring.registry.submitDrop(req.SupervisorContext(), func(dctx context.Context) {
-		for _, w := range waiters {
-			fm.WaitComplete(w, target)
-		}
-		if res != nil {
-			req.finishFromIssuing(dctx, *res, true)
+		res := unwind()
+		if publish {
+			req.finishFromIssuing(dctx, res, true)
 		}
 	})
 	return Result{Parked: true}
