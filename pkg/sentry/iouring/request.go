@@ -1109,9 +1109,9 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	}
 	if nextLink != nil && cancelChain {
 		skipLinkCQEs := req.skipSuccess && linkBreak
-		var extraDrain, extraTimeouts []*Request
-		var extraWrote bool
-		chainDropped, extraDrain, extraTimeouts, extraWrote = r.cancelDeferredChain(ctx, nextLink, skipLinkCQEs)
+		// Append: chainDropped may already hold the disarmed LINK_TIMEOUT.
+		dropped, extraDrain, extraTimeouts, extraWrote := r.cancelDeferredChain(ctx, nextLink, skipLinkCQEs)
+		chainDropped = append(chainDropped, dropped...)
 		if extraWrote {
 			wroteToCQ = true
 		}
