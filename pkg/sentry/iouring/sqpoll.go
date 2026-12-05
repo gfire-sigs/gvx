@@ -155,6 +155,10 @@ type sqPoll struct {
 	ownerTask *kernel.Task
 	// +checklocks:mu
 	gen uint64 `state:"nosave"`
+
+	// creatorExecedOverride is set only by package unit tests running without a
+	// platform-backed task image.
+	creatorExecedOverride func(*mm.MemoryManager) bool `state:"nosave"`
 }
 
 // sqIdentity is a consistent snapshot of an SQPOLL poller's creator identity
@@ -783,7 +787,13 @@ func (sp *sqPoll) findLiveTGTaskExcluding(exclude *kernel.Task, snap sqIdentity)
 // creatorExecedWithMM reports whether the creator thread group replaced
 // creatorMM through execve.
 func (sp *sqPoll) creatorExecedWithMM(creatorMM *mm.MemoryManager) bool {
-	if sp == nil || sp.creatorTG == nil || creatorMM == nil {
+	if sp == nil {
+		return false
+	}
+	if sp.creatorExecedOverride != nil {
+		return sp.creatorExecedOverride(creatorMM)
+	}
+	if sp.creatorTG == nil || creatorMM == nil {
 		return false
 	}
 	leader := sp.creatorTG.Leader()

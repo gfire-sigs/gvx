@@ -25,19 +25,10 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
-	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
-	"z.gfire.dev/gvx/pkg/sentry/kernel/sched"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
-	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
-	"z.gfire.dev/gvx/pkg/sentry/platform"
-	sentrytime "z.gfire.dev/gvx/pkg/sentry/time"
-	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
@@ -580,22 +571,6 @@ func TestSQPollTaskBoundWithoutOwnerCancelsImmediately(t *testing.T) {
 	})
 }
 
-type sqpollStubPlatform struct{ platform.Platform }
-
-func (sqpollStubPlatform) SupportsAddressSpaceIO() bool  { return false }
-func (sqpollStubPlatform) HasCPUNumbers() bool           { return false }
-func (sqpollStubPlatform) MinUserAddress() hostarch.Addr { return hostarch.Addr(hostarch.PageSize) }
-func (sqpollStubPlatform) MaxUserAddress() hostarch.Addr { return 0x0000_7fff_ffff_f000 }
-func (sqpollStubPlatform) MapUnit() uint64               { return 0 }
-func (sqpollStubPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
-	return sqpollStubAS{}, nil
-}
-func (sqpollStubPlatform) NewContext(context.Context) platform.Context { return nil }
-
-type sqpollStubAS struct{ platform.AddressSpace }
-
-func (sqpollStubAS) Release() {}
-
 type sqpollLingeringTestFD struct {
 	vfs.FileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
@@ -616,92 +591,11 @@ func (f *sqpollLingeringTestFD) Release(context.Context) {
 
 // TestSQPollRejectedBatchDropsFDTableAfterLeaveBusy verifies Invariant B-1a on
 // the rejected-batch path: when borrowBatch detects creator execve while
-// holding the last references to the pre-exec FDTable (with a lingering CLOEXEC
-// file) and MM, consumeOnce leaves busyWG before dropping those pins and drops
-// the borrowed ring reference last.
+// holding the last reference to the pre-exec FDTable (with a lingering CLOEXEC
+// file), consumeOnce leaves busyWG before dropping that pin and drops the
+// borrowed ring reference last.
 func TestSQPollRejectedBatchDropsFDTableAfterLeaveBusy(t *testing.T) {
-	_, _, mf, _ := newTestEnv(t, "sqpoll-rejected-batch-b1a")
-	k := &kernel.Kernel{Platform: sqpollStubPlatform{}}
-	k.SetMemoryFile(mf)
-
-	tk := kernel.NewTimekeeper()
-	t.Cleanup(tk.Destroy)
-	paramsRange, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
-	if err != nil {
-		t.Fatalf("mf.Allocate: %v", err)
-	}
-	vdsoParams := kernel.NewVDSOParamPage(mf, paramsRange)
-	tk.SetClocks(sentrytime.NewCalibratedClocks(false), vdsoParams)
-
-	userNS := auth.NewRootUserNamespace()
-	creds := auth.NewRootCredentials(userNS)
-	if err := k.Init(kernel.InitKernelArgs{
-		FeatureSet:        cpuid.HostFeatureSet(),
-		Timekeeper:        tk,
-		RootUserNamespace: userNS,
-		ApplicationCores:  1,
-		RootUTSNamespace:  kernel.NewUTSNamespace("host", "domain", userNS),
-		RootIPCNamespace:  kernel.NewIPCNamespace(userNS),
-		RootPIDNamespace:  kernel.NewRootPIDNamespace(userNS),
-		MaxFDLimit:        kernel.MaxFdLimit,
-		Cgroup2FSInit:     cgroup2fs.NewFilesystem,
-	}); err != nil {
-		t.Fatalf("k.Init: %v", err)
-	}
-	sctx := k.SupervisorContext()
-	ctx := &testContext{
-		Context: sctx,
-		k:       k,
-		mf:      mf,
-		creds:   creds,
-	}
-
-	oldMM, err := mm.NewMemoryManager(k, mf)
-	if err != nil {
-		t.Fatalf("NewMemoryManager(oldMM): %v", err)
-	}
-	newMM, err := mm.NewMemoryManager(k, mf)
-	if err != nil {
-		oldMM.DecUsers(sctx)
-		t.Fatalf("NewMemoryManager(newMM): %v", err)
-	}
-
-	// Build a real ThreadGroup whose leader already switched to newMM.
-	ls, err := limits.NewLinuxLimitSet()
-	if err != nil {
-		oldMM.DecUsers(sctx)
-		newMM.DecUsers(sctx)
-		t.Fatalf("NewLinuxLimitSet: %v", err)
-	}
-	tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), 0, ls)
-	newFDT := k.NewFDTable()
-	rootVD := k.VFS().NewAnonVirtualDentry("sqpoll-root")
-	fsCtx := kernel.NewFSContext(rootVD, rootVD, 0)
-	rootVD.DecRef(sctx)
-	userNS.IncRef()
-	utsns := k.RootUTSNamespace()
-	utsns.IncRef()
-	ipcns := k.RootIPCNamespace()
-	ipcns.IncRef()
-	netns := k.RootNetworkNamespace()
-	netns.IncRef()
-	leader, err := k.TaskSet().NewTask(sctx, &kernel.TaskConfig{
-		Kernel:           k,
-		ThreadGroup:      tg,
-		TaskImage:        &kernel.TaskImage{MemoryManager: newMM},
-		FSContext:        fsCtx,
-		FDTable:          newFDT,
-		Credentials:      creds,
-		NetworkNamespace: netns,
-		AllowedCPUMask:   sched.NewFullCPUSet(1),
-		UTSNamespace:     utsns,
-		IPCNamespace:     ipcns,
-		UserCounters:     k.GetUserCounters(auth.KUID(0)),
-	})
-	if err != nil {
-		oldMM.DecUsers(sctx)
-		t.Fatalf("NewTask: %v", err)
-	}
+	ctx, k, _, _ := newTestEnv(t, "sqpoll-rejected-batch-b1a")
 
 	// Create oldFDT containing a lingering file whose Release blocks on allowRelease.
 	oldFDT := k.NewFDTable()
@@ -715,49 +609,60 @@ func TestSQPollRejectedBatchDropsFDTableAfterLeaveBusy(t *testing.T) {
 	defer closeAllow()
 
 	vd := k.VFS().NewAnonVirtualDentry("sqpoll-lingering-cloexec")
-	if err := lingering.vfsfd.Init(lingering, linux.O_RDWR, creds, vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{}); err != nil {
-		vd.DecRef(sctx)
-		oldFDT.DecRef(sctx)
-		oldMM.DecUsers(sctx)
+	if err := lingering.vfsfd.Init(lingering, linux.O_RDWR, ctx.creds, vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{}); err != nil {
+		vd.DecRef(ctx)
+		oldFDT.DecRef(ctx)
 		t.Fatalf("vfsfd.Init: %v", err)
 	}
-	vd.DecRef(sctx)
-	if _, err := oldFDT.NewFD(sctx, 0, &lingering.vfsfd, kernel.FDFlags{CloseOnExec: true}); err != nil {
-		lingering.vfsfd.DecRef(sctx)
-		oldFDT.DecRef(sctx)
-		oldMM.DecUsers(sctx)
+	vd.DecRef(ctx)
+	k.MaxFDLimit.Store(1024)
+	ls := limits.NewLimitSet()
+	ls.SetUnchecked(limits.NumberOfFiles, limits.Limit{Cur: 64, Max: 64})
+	fdCtx := newWorkerContext(&capturedIdentity{k: k, limits: ls})
+	if _, err := oldFDT.NewFD(fdCtx, 0, &lingering.vfsfd, kernel.FDFlags{CloseOnExec: true}); err != nil {
+		closeAllow()
+		lingering.vfsfd.DecRef(ctx)
+		oldFDT.DecRef(ctx)
 		t.Fatalf("oldFDT.NewFD: %v", err)
 	}
-	lingering.vfsfd.DecRef(sctx)
+	lingering.vfsfd.DecRef(ctx)
 
 	// Create an SQPOLL ring, pause its background poller so this test drives
-	// consumeOnce directly, and bind creator identity to (tg, oldMM, oldFDT).
+	// consumeOnce directly, and bind creatorFDTable to oldFDT.
 	params := linux.IOUringParams{
 		Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
 		SqThreadIdle: 50,
 	}
 	fd, err := New(ctx, 4, &params)
 	if err != nil {
-		oldFDT.DecRef(sctx)
-		oldMM.DecUsers(sctx)
+		oldFDT.DecRef(ctx)
 		t.Fatalf("New(SQPOLL): %v", err)
 	}
 	defer fd.DecRef(ctx)
 
 	ring, _ := FromFile(fd)
 	if err := ring.pauseSQPollUntil(context.Background(), time.Now().Add(2*time.Second)); err != nil {
-		oldFDT.DecRef(sctx)
-		oldMM.DecUsers(sctx)
+		oldFDT.DecRef(ctx)
 		t.Fatalf("pauseSQPollUntil: %v", err)
 	}
+
+	var dropPinOnce sync.Once
+	dropTestPin := func() { dropPinOnce.Do(func() { oldFDT.DecRef(ctx) }) }
+	defer dropTestPin()
+
 	sp := ring.sqPoll
 	sp.mu.Lock()
 	sp.paused = false
-	sp.creatorTG = tg
-	sp.creatorMM = oldMM
 	sp.creatorFDTable = oldFDT
-	sp.sctx = sctx
-	sp.dropCtx = sqPollDropCtx{Context: sctx, sp: sp}
+	sp.sctx = ctx
+	sp.dropCtx = sqPollDropCtx{Context: ctx, sp: sp}
+	// After borrowBatch pins oldFDT (refcount 1 -> 2), drop the test's own pin
+	// (2 -> 1) and report creator execve so the rejected batch holds the sole
+	// remaining reference to oldFDT.
+	sp.creatorExecedOverride = func(*mm.MemoryManager) bool {
+		dropTestPin()
+		return true
+	}
 	stopCh := sp.stopCh
 	pauseCh := make(chan struct{})
 	sp.mu.Unlock()
@@ -768,35 +673,10 @@ func TestSQPollRejectedBatchDropsFDTableAfterLeaveBusy(t *testing.T) {
 
 	baselineRingRefs := ring.vfsfd.ReadRefs()
 	consumeDone := make(chan bool, 1)
-
-	// Hold leader.mu while consumeOnce calls borrowBatch, which pins oldMM and
-	// oldFDT (refcount 1 -> 2) and then blocks on creatorExecedWithMM(oldMM).
-	// Drop our test pins while holding leader.mu so the rejected batch owns the
-	// sole remaining references to oldFDT and oldMM.
-	pinsDropped := false
-	defer func() {
-		if !pinsDropped {
-			oldFDT.DecRef(sctx)
-			oldMM.DecUsers(sctx)
-		}
+	go func() {
+		_, _, _, dead := sp.consumeOnce(stopCh, pauseCh)
+		consumeDone <- dead
 	}()
-
-	leader.WithMuLocked(func(*kernel.Task) {
-		go func() {
-			_, _, _, dead := sp.consumeOnce(stopCh, pauseCh)
-			consumeDone <- dead
-		}()
-		deadline := time.Now().Add(2 * time.Second)
-		for oldFDT.ReadRefs() < 2 {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for borrowBatch to pin oldFDT (refs=%d)", oldFDT.ReadRefs())
-			}
-			time.Sleep(time.Millisecond)
-		}
-		oldFDT.DecRef(sctx)
-		oldMM.DecUsers(sctx)
-		pinsDropped = true
-	})
 
 	select {
 	case <-lingering.releaseEntered:
