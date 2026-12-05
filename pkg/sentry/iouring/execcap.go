@@ -140,8 +140,12 @@ type contContext struct {
 	goid int64
 }
 
-// reset prepares c for one job under base on the calling goroutine.
+// reset prepares c for one job under base, or context.Background for a
+// nil base, on the calling goroutine.
 func (c *contContext) reset(base context.Context) {
+	if base == nil {
+		base = context.Background()
+	}
 	c.Context = base
 	if c.goid == 0 {
 		c.goid = goid.Get()

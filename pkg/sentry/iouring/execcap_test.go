@@ -221,3 +221,28 @@ func TestDropAbortInterruptsBlockingDropJobs(t *testing.T) {
 		t.Fatal("abortDrops did not interrupt a drop after resumeDrops")
 	}
 }
+
+// TestContContextNilBaseUsesBackground queues a laneCont job with a nil
+// base context, as submitContCtx does for a Ring without a kernel. The
+// job's context must still answer Value, like a dropContext does.
+func TestContContextNilBaseUsesBackground(t *testing.T) {
+	reg := newPoolTestRegistry(t, time.Hour)
+	done := make(chan bool, 1)
+	reg.pool.submitContCtx(nil, func(ctx context.Context) {
+		panicked := true
+		defer func() {
+			recover()
+			done <- panicked
+		}()
+		_ = ctx.Value(0)
+		panicked = false
+	})
+	select {
+	case panicked := <-done:
+		if panicked {
+			t.Fatal("laneCont job context with a nil base panicked in Value")
+		}
+	case <-time.After(poolTestWait):
+		t.Fatal("laneCont job did not run")
+	}
+}
