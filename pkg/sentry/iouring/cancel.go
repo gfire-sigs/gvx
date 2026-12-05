@@ -291,10 +291,7 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 			}
 			continue
 		}
-		// A target this cancel interrupted was running when found, even if
-		// its worker has since completed it with -EINTR (Linux returns
-		// -EALREADY for IO_WQ_CANCEL_RUNNING).
-		if interrupted || cand.state.Load() != reqDone {
+		if cancelFoundRunning(cand, interrupted) {
 			already++
 			if !cancelAll {
 				return Result{Err: linuxerr.EALREADY}
@@ -315,6 +312,15 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 		return Result{Err: linuxerr.EALREADY}
 	}
 	return Result{Err: linuxerr.ENOENT}
+}
+
+// cancelFoundRunning reports whether a cancel that did not win cand found it
+// running, which ASYNC_CANCEL reports as -EALREADY (Linux
+// IO_WQ_CANCEL_RUNNING). A target this cancel interrupted was running when
+// found, even if its worker has since completed it. A completed target that
+// the cancel did not interrupt is not found (-ENOENT).
+func cancelFoundRunning(cand *Request, interrupted bool) bool {
+	return interrupted || cand.state.Load() != reqDone
 }
 
 // registerSyncCancel implements IORING_REGISTER_SYNC_CANCEL.

@@ -673,6 +673,12 @@ func (req *Request) cancelOffload(ctx context.Context) bool {
 // interrupting, the worker may complete req with -EINTR before the caller
 // reads its state; the target was still running when the cancel found it.
 func (req *Request) tryCancel(ctx context.Context, offload bool) (won, interrupted bool) {
+	// A completed request is not found, as Linux io-wq clears cur_work
+	// before it completes the work. Neither mark it nor interrupt its
+	// stale context.
+	if req.state.Load() == reqDone {
+		return false, false
+	}
 	req.cancelled.Store(1)
 	if wctx := req.workerCtx.Load(); wctx != nil {
 		wctx.Interrupt()
@@ -934,6 +940,9 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 // Precondition: caller won the atomic CAS into reqCompleting.
 func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool, fromTimer bool, out *followUpQueue) bool {
 	r := req.ring
+	// The caller won reqCompleting. Clear the worker context before reqDone,
+	// so a later cancel finds no running body to interrupt.
+	req.workerCtx.Store(nil)
 	if req.futexWS != nil || req.futexPaused {
 		r.setFutexWatch(req, nil, false)
 	}
@@ -1200,6 +1209,7 @@ func (req *Request) runOnWorker() {
 	if r != nil && req.desc.Class == ClassInline {
 		if !r.vfsfd.TryIncRef() {
 			wctx.Interrupt()
+			req.workerCtx.Store(nil)
 			req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})
 			return
 		}
@@ -1208,6 +1218,7 @@ func (req *Request) runOnWorker() {
 	if req.cancelled.Load() != 0 {
 		wctx.Interrupt()
 		if r != nil {
+			req.workerCtx.Store(nil)
 			req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})
 		}
 		return
@@ -1255,6 +1266,7 @@ func (req *Request) runOnWorker() {
 	}
 	res := req.desc.Issue(ic, req)
 	if r == nil {
+		req.workerCtx.Store(nil)
 		req.state.Store(reqDone)
 		return
 	}
@@ -1299,5 +1311,9 @@ func (req *Request) runOnWorker() {
 			res = Result{Err: linuxerr.ECANCELED}
 		}
 	}
+	// The body has returned, so a cancel can no longer interrupt it (Linux
+	// io-wq clears cur_work before it completes the work). Clear the context
+	// before the request leaves reqRunning.
+	req.workerCtx.Store(nil)
 	req.finishFromRunning(wctx, res)
 }
