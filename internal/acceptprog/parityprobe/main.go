@@ -24,6 +24,8 @@
 //	parityprobe euid       copy the probe as a set-user-ID file, run the copy
 //	                       as user 1000, and print the user IDs of the copy
 //	parityprobe ids        print the real and effective user IDs
+//	parityprobe vdso [span]   inspect [vvar], check clock accuracy, and optionally span 1 s
+//	parityprobe vdso-cr    print READY:vdso-cr, wait for stdin, then run vdso span checks
 //	parityprobe overlay-upper DIR   mount an overlay with its upper layer in DIR,
 //	                       write whiteouts and opaque directories, and verify
 //	                       the view after a new mount
@@ -65,7 +67,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: parityprobe checks|euid|ids|poweroff|restart")
+		fmt.Fprintln(os.Stderr, "usage: parityprobe checks|euid|ids|vdso|vdso-cr|poweroff|restart")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -119,6 +121,19 @@ func main() {
 		}
 	case "ids":
 		fmt.Printf("uid=%d euid=%d\n", os.Getuid(), os.Geteuid())
+	case "vdso":
+		span := len(os.Args) > 2 && os.Args[2] == "span"
+		ok := runVDSOCheck(span)
+		fmt.Println("DONE")
+		if !ok {
+			os.Exit(1)
+		}
+	case "vdso-cr":
+		ok := runVDSOCheckpointRestore()
+		fmt.Println("DONE")
+		if !ok {
+			os.Exit(1)
+		}
 	case "sleep":
 		time.Sleep(time.Minute)
 	case "poweroff":

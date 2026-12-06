@@ -47,6 +47,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/platform/hvf"
 	"z.gfire.dev/gvx/pkg/sentry/platform/whpx"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
+	sentrytime "z.gfire.dev/gvx/pkg/sentry/time"
 	"z.gfire.dev/gvx/pkg/sentry/watchdog"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
@@ -61,6 +62,9 @@ type Sandbox struct {
 	platName     string
 	fallbackFrom error
 	memFile      *pgalloc.MemoryFile
+	// bootClocks captures an early startup sample so VDSO parameters are ready
+	// before guest execution begins.
+	bootClocks sentrytime.Clocks
 	// runMemFile retains consumed backing memory until the platform closes.
 	runMemFile          *pgalloc.MemoryFile
 	resolvedImg         *oci.ResolvedImage
@@ -254,6 +258,7 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 
 	sb = &Sandbox{
 		cfg:            cfg,
+		bootClocks:     sentrytime.NewPrimedCalibratedClocks(false),
 		kernelReady:    make(chan struct{}),
 		runDone:        make(chan struct{}),
 		detachDebugLog: attachDebugLogSink(cfg.DebugLog),
