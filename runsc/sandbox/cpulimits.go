@@ -63,7 +63,7 @@ func NewCPULimits(creation, lifecycle config.SandboxCPUPolicy, res *specs.LinuxR
 	if cpuMax, ok := res.Unified["cpu.max"]; ok {
 		unifiedQuota, unifiedPeriod, err := cgroup.ParseCPUMax(cpuMax)
 		if err != nil {
-			log.Warningf("Not applying --sandbox-creation-cpu-policy=%v and --sandbox-lifecycle-cpu-policy=%v: cannot parse unified cpu.max: %v", creation, lifecycle, err)
+			log.Warningf("PERF: [Lifecycle CPU] Not applying --sandbox-creation-cpu-policy=%v and --sandbox-lifecycle-cpu-policy=%v: cannot parse unified cpu.max: %v", creation, lifecycle, err)
 			return nil
 		}
 		quota, period = unifiedQuota, uint64(unifiedPeriod)
@@ -170,6 +170,12 @@ func (s *Sandbox) applyAppCPULimit(from cpuPhase) error {
 		return s.DestroyOverCPULimit(err)
 	}
 	return nil
+}
+
+// RestoreAppCPULimit switches from the lifecycle CPU limit to the application
+// limit after the restored kernel starts.
+func (s *Sandbox) RestoreAppCPULimit() error {
+	return s.switchCPULimit(cpuPhaseLifecycle, cpuPhaseApp)
 }
 
 // DestroyOverCPULimit stops the sandbox because `err` prevents runsc from

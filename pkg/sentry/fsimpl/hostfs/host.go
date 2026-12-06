@@ -75,14 +75,19 @@ type hostBackend interface {
 	lstatAt(dir hostDirHandle, name string) (hostInfo, error)
 	// openChildAt is open for name inside dir.
 	openChildAt(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, error)
-	// mkdirAt, unlinkAt, rmdirAt, renameAt, linkAt, and chtimesAt are the
-	// mutations mkdir, unlink, rmdir, rename, link, and chtimes for names
-	// inside pinned directories. They make one host call at any depth.
+	// mkdirAt, unlinkAt, rmdirAt, renameAt, linkAt, symlinkAt, readlinkAt, and
+	// chtimesAt are the pinned-directory mutations and link reads. They make
+	// one host call at any depth.
 	mkdirAt(dir hostDirHandle, name string) error
+	mkdirModeAt(dir hostDirHandle, name string, mode uint32) error
+	chmodAt(dir hostDirHandle, name string, mode uint32, openFD *os.File) error
+	chownAt(dir hostDirHandle, name string, uid, gid int, openFD *os.File) error
 	unlinkAt(dir hostDirHandle, name string) error
 	rmdirAt(dir hostDirHandle, name string) error
 	renameAt(oldDir hostDirHandle, oldName string, newDir hostDirHandle, newName string) error
 	linkAt(oldDir hostDirHandle, oldName string, newDir hostDirHandle, newName string) error
+	symlinkAt(dir hostDirHandle, name, target string) error
+	readlinkAt(dir hostDirHandle, name string) (string, error)
 	chtimesAt(dir hostDirHandle, name string, atime, mtime *time.Time) error
 	// readDirAt lists the directory that dir names. The listing carries the
 	// type of each entry, and the inode number where the host reports it.
@@ -182,9 +187,12 @@ type hostInfo struct {
 	// blocks is the allocation size in 512-byte units.
 	blocks int64
 	nlink  uint32
-	// perm holds the host permission bits. hostfs uses them only as the
-	// default virtual mode of entries that have no .gvx_meta record.
+	// perm holds the host permission bits. In PermVirtual mode hostfs uses them
+	// only as the default virtual mode of entries that have no .gvx_meta
+	// record; in PermHost mode hostfs exposes perm, uid, and gid directly.
 	perm  uint32
+	uid   uint32
+	gid   uint32
 	atime time.Time
 	mtime time.Time
 	ctime time.Time

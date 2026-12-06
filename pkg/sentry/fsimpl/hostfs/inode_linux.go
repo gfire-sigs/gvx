@@ -17,7 +17,10 @@
 package hostfs
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"runtime"
 	"time"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -80,6 +83,8 @@ func statxToHostInfo(st *unix.Statx_t) hostInfo {
 		blocks: int64(st.Blocks),
 		nlink:  st.Nlink,
 		perm:   uint32(st.Mode) & 0o7777,
+		uid:    st.Uid,
+		gid:    st.Gid,
 		atime:  time.Unix(st.Atime.Sec, int64(st.Atime.Nsec)),
 		mtime:  time.Unix(st.Mtime.Sec, int64(st.Mtime.Nsec)),
 		ctime:  ctime,
@@ -89,4 +94,87 @@ func statxToHostInfo(st *unix.Statx_t) hostInfo {
 		info.btime = time.Unix(st.Btime.Sec, int64(st.Btime.Nsec))
 	}
 	return info
+}
+
+func (h *hostRoot) chmodAt(dir hostDirHandle, name string, mode uint32, openFD *os.File) error {
+	mode &= 0o7777
+	if openFD != nil {
+		if err := withFileFD(openFD, func(fd int) error {
+			return retryEINTR(func() error { return unix.Fchmod(fd, mode) })
+		}); err != nil {
+			return fmt.Errorf("hostfs: fchmod: %w", err)
+		}
+		return nil
+	}
+	if name == "." {
+		if err := retryEINTR(func() error { return unix.Fchmod(int(dir), mode) }); err != nil {
+			return fmt.Errorf("hostfs: chmod %q: %w", name, err)
+		}
+		return nil
+	}
+	if err := checkChildName(name); err != nil {
+		return err
+	}
+	if runtime.GOOS != "android" {
+		err := retryEINTR(func() error {
+			return unix.Fchmodat(int(dir), name, mode, unix.AT_SYMLINK_NOFOLLOW)
+		})
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EOPNOTSUPP) {
+			return fmt.Errorf("hostfs: chmod %q: %w", name, err)
+		}
+	}
+	// Fallback for Android and Linux kernels before 6.6 (without fchmodat2):
+	// open without following symlinks and call fchmod on the descriptor.
+	fd, err := openatRetry(int(dir), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if errors.Is(err, unix.EACCES) {
+		if wfd, werr := openatRetry(int(dir), name, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0); werr == nil || !errors.Is(werr, unix.EISDIR) {
+			fd, err = wfd, werr
+		}
+	}
+	if err != nil {
+		if isLinkRefusal(int(dir), name, err) {
+			return ErrPathTraversal
+		}
+		return fmt.Errorf("hostfs: chmod %q: %w", name, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	info, serr := fstatInfo(fd)
+	if serr != nil {
+		return fmt.Errorf("hostfs: fstat %q: %w", name, serr)
+	}
+	if info.kind != hostKindRegular && info.kind != hostKindDir {
+		return ErrPathTraversal
+	}
+	if err := retryEINTR(func() error { return unix.Fchmod(fd, mode) }); err != nil {
+		return fmt.Errorf("hostfs: chmod %q: %w", name, err)
+	}
+	return nil
+}
+
+func (h *hostRoot) chownAt(dir hostDirHandle, name string, uid, gid int, openFD *os.File) error {
+	const flags = unix.AT_EMPTY_PATH | unix.AT_SYMLINK_NOFOLLOW
+	if openFD != nil {
+		if err := withFileFD(openFD, func(fd int) error {
+			return retryEINTR(func() error { return unix.Fchownat(fd, "", uid, gid, flags) })
+		}); err != nil {
+			return fmt.Errorf("hostfs: fchown: %w", err)
+		}
+		return nil
+	}
+	if name == "." {
+		if err := retryEINTR(func() error { return unix.Fchownat(int(dir), "", uid, gid, flags) }); err != nil {
+			return fmt.Errorf("hostfs: chown %q: %w", name, err)
+		}
+		return nil
+	}
+	if err := checkChildName(name); err != nil {
+		return err
+	}
+	if err := retryEINTR(func() error { return unix.Fchownat(int(dir), name, uid, gid, flags) }); err != nil {
+		return fmt.Errorf("hostfs: chown %q: %w", name, err)
+	}
+	return nil
 }

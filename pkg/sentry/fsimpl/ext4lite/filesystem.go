@@ -678,6 +678,17 @@ func (fs *filesystem) IsDescendant(vfsroot, vd vfs.VirtualDentry) bool {
 	return isAncestorLocked(vfsroot.Dentry().Impl().(*dentry), vd.Dentry().Impl().(*dentry))
 }
 
+// WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.
+func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool) {
+	fs.ancestryMu.RLock()
+	defer fs.ancestryMu.RUnlock()
+	for cur := d.Impl().(*dentry); cur != nil; cur = cur.parent {
+		if !visit(&cur.vfsd) {
+			return
+		}
+	}
+}
+
 // isAncestorLocked reports whether anc is d or an ancestor of d. The caller
 // holds fs.mu or fs.ancestryMu.
 func isAncestorLocked(anc, d *dentry) bool {

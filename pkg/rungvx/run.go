@@ -352,7 +352,11 @@ func reportPublishedPorts(w io.Writer, sb *gvx.Sandbox) {
 		if p.HostSocket != "" {
 			host = "unix:" + p.HostSocket
 		}
-		_, _ = fmt.Fprintf(w, "rungvx: publishing %s -> %d/%s\n", host, p.GuestPort, p.Protocol)
+		guest := fmt.Sprintf("%d/%s", p.GuestPort, p.Protocol)
+		if p.GuestSocket != "" {
+			guest = "unix:" + p.GuestSocket
+		}
+		_, _ = fmt.Fprintf(w, "rungvx: publishing %s -> %s\n", host, guest)
 	}
 }
 

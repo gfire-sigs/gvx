@@ -156,6 +156,11 @@ until docker info >/dev/null 2>&1; do
 done
 echo DOCKERD-READY
 
+grep -q '^nodev[[:space:]]overlay$' /proc/filesystems || fail "overlay missing in /proc/filesystems"
+driver=$(docker info --format '{{.Driver}}')
+[ "$driver" = "overlayfs" ] || [ "$driver" = "overlay2" ] || fail "unexpected storage driver: $driver"
+echo OVERLAY-DRIVER-OK
+
 grep -q '^nameserver 10\.0\.2\.3$' /etc/resolv.conf || fail "resolv.conf missing 10.0.2.3"
 echo RESOLV-OK
 
@@ -202,12 +207,12 @@ echo TIMEOUT-OK
 				netRaw:        true,
 				packetWrite:   true,
 				allowSUID:     true,
-				mounts:        []gvx.Mount{{Kind: gvx.MountTmpfs, GuestPath: "/var/lib/docker", TmpfsSizeBytes: 2 << 30}},
 				cacheDir:      dindCacheDir(t),
 				timeout:       10 * time.Minute,
 			})
 			requireContains(t, "dind local docker build", out,
 				"DOCKERD-READY\n",
+				"OVERLAY-DRIVER-OK\n",
 				"RESOLV-OK\n",
 				"REPLY host-build-ok",
 				"BUILD-OK\n",

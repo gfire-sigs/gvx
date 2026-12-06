@@ -151,6 +151,8 @@ func (h *hostInfo) StateFields() []string {
 		"blocks",
 		"nlink",
 		"perm",
+		"uid",
+		"gid",
 		"atime",
 		"mtime",
 		"ctime",
@@ -171,10 +173,12 @@ func (h *hostInfo) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt64(5, &h.blocks)
 	stateSinkObject.SaveUint32(6, &h.nlink)
 	stateSinkObject.SaveUint32(7, &h.perm)
-	stateSinkObject.Save(8, &h.atime)
-	stateSinkObject.Save(9, &h.mtime)
-	stateSinkObject.Save(10, &h.ctime)
-	stateSinkObject.Save(11, &h.btime)
+	stateSinkObject.SaveUint32(8, &h.uid)
+	stateSinkObject.SaveUint32(9, &h.gid)
+	stateSinkObject.Save(10, &h.atime)
+	stateSinkObject.Save(11, &h.mtime)
+	stateSinkObject.Save(12, &h.ctime)
+	stateSinkObject.Save(13, &h.btime)
 }
 
 func (h *hostInfo) afterLoad(context.Context) {}
@@ -189,10 +193,12 @@ func (h *hostInfo) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.LoadInt64(5, &h.blocks)
 	stateSourceObject.LoadUint32(6, &h.nlink)
 	stateSourceObject.LoadUint32(7, &h.perm)
-	stateSourceObject.Load(8, &h.atime)
-	stateSourceObject.Load(9, &h.mtime)
-	stateSourceObject.Load(10, &h.ctime)
-	stateSourceObject.Load(11, &h.btime)
+	stateSourceObject.LoadUint32(8, &h.uid)
+	stateSourceObject.LoadUint32(9, &h.gid)
+	stateSourceObject.Load(10, &h.atime)
+	stateSourceObject.Load(11, &h.mtime)
+	stateSourceObject.Load(12, &h.ctime)
+	stateSourceObject.Load(13, &h.btime)
 }
 
 func (p *POSIXAttr) StateTypeName() string {
@@ -573,6 +579,7 @@ func (i *inode) StateFields() []string {
 		"refs",
 		"locks",
 		"watches",
+		"landlock",
 		"cur",
 		"data",
 		"writeCount",
@@ -597,14 +604,15 @@ func (i *inode) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(5, &i.refs)
 	stateSinkObject.Save(6, &i.locks)
 	stateSinkObject.Save(7, &i.watches)
-	stateSinkObject.Save(8, &i.cur)
-	stateSinkObject.Save(9, &i.data)
-	stateSinkObject.Save(10, &i.writeCount)
-	stateSinkObject.Save(11, &i.unlinked)
-	stateSinkObject.Save(12, &i.tmp)
-	stateSinkObject.SaveString(13, &i.savedRel)
-	stateSinkObject.SaveString(14, &i.savedTmpRel)
-	stateSinkObject.Save(15, &i.special)
+	stateSinkObject.Save(8, &i.landlock)
+	stateSinkObject.Save(9, &i.cur)
+	stateSinkObject.Save(10, &i.data)
+	stateSinkObject.Save(11, &i.writeCount)
+	stateSinkObject.Save(12, &i.unlinked)
+	stateSinkObject.Save(13, &i.tmp)
+	stateSinkObject.SaveString(14, &i.savedRel)
+	stateSinkObject.SaveString(15, &i.savedTmpRel)
+	stateSinkObject.Save(16, &i.special)
 }
 
 func (i *inode) afterLoad(context.Context) {}
@@ -619,14 +627,15 @@ func (i *inode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadInt(5, &i.refs)
 	stateSourceObject.Load(6, &i.locks)
 	stateSourceObject.Load(7, &i.watches)
-	stateSourceObject.Load(8, &i.cur)
-	stateSourceObject.Load(9, &i.data)
-	stateSourceObject.Load(10, &i.writeCount)
-	stateSourceObject.Load(11, &i.unlinked)
-	stateSourceObject.Load(12, &i.tmp)
-	stateSourceObject.LoadString(13, &i.savedRel)
-	stateSourceObject.LoadString(14, &i.savedTmpRel)
-	stateSourceObject.Load(15, &i.special)
+	stateSourceObject.Load(8, &i.landlock)
+	stateSourceObject.Load(9, &i.cur)
+	stateSourceObject.Load(10, &i.data)
+	stateSourceObject.Load(11, &i.writeCount)
+	stateSourceObject.Load(12, &i.unlinked)
+	stateSourceObject.Load(13, &i.tmp)
+	stateSourceObject.LoadString(14, &i.savedRel)
+	stateSourceObject.LoadString(15, &i.savedTmpRel)
+	stateSourceObject.Load(16, &i.special)
 }
 
 func (d *dentry) StateTypeName() string {

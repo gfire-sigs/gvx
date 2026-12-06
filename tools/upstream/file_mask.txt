@@ -21,6 +21,7 @@ PROTECT tools/upstream/**
 PROTECT tools/shiminterop/**
 PROTECT tools/gvisorlint/**
 PROTECT tools/licenses/**
+PROTECT tools/slimlink/**
 PROTECT tools/androidprobe/**
 PROTECT tools/gostateify/**
 PROTECT internal/xsys/**
@@ -49,6 +50,7 @@ PROTECT pkg/tcpip/link/vxlan/**
 PROTECT pkg/tcpip/link/wgtun/**
 PROTECT pkg/sentry/fsimpl/hostfs/**
 PROTECT pkg/sentry/fsimpl/ext4lite/**
+PROTECT pkg/sentry/fsimpl/rpcfs/**
 PROTECT e2e/**
 PROTECT pkg/sync/*_windows*
 PROTECT pkg/sync/*_darwin*

@@ -117,6 +117,7 @@ func (s *Sandbox) ControlCapabilities() []string {
 	locked := s.lockdown.Applied
 	hasCkptDir := s.ckptFiles != nil
 	hasNATPolicy := s.natPolicy != nil
+	hasPortForwarder := s.portForwarder != nil
 	cfg := s.cfg
 	s.mu.Unlock()
 
@@ -156,11 +157,14 @@ func (s *Sandbox) ControlCapabilities() []string {
 		avail = append(avail, control.CapNATPolicyRead, control.CapNATPolicyWrite)
 	}
 	if cfg.NetworkMode == NetModeNAT {
-		avail = append(avail, control.CapResourceNetwork, control.CapPortList, control.CapPortRemove)
-		if !locked || cfg.AutoPublishPorts || cfg.DynamicPorts || hasLoopbackBindAddr(cfg.DynamicPortAddrs) {
+		avail = append(avail, control.CapResourceNetwork)
+	}
+	if cfg.NetworkMode == NetModeNAT || hasPortForwarder {
+		avail = append(avail, control.CapPortList, control.CapPortRemove)
+		if !locked || (cfg.NetworkMode == NetModeNAT && (cfg.AutoPublishPorts || cfg.DynamicPorts || hasLoopbackBindAddr(cfg.DynamicPortAddrs))) {
 			avail = append(avail, control.CapPortDynamicLoopback)
 		}
-		if hasNonLoopbackBindAddr(cfg.DynamicPortAddrs) {
+		if cfg.NetworkMode == NetModeNAT && hasNonLoopbackBindAddr(cfg.DynamicPortAddrs) {
 			avail = append(avail, control.CapPortDynamicAny)
 		}
 		if !locked {
@@ -403,23 +407,40 @@ func withGuestVFS(sctx gvcontext.Context, root vfs.VirtualDentry, mntns *vfs.Mou
 }
 
 func (s *Sandbox) sandboxStateString() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return "exited"
-	}
-	if s.activeKernel == nil {
-		select {
-		case <-s.runDone:
+	for {
+		s.mu.Lock()
+		if s.closed || s.kernelExited {
+			s.mu.Unlock()
 			return "exited"
-		default:
+		}
+		if s.activeKernel == nil {
+			runDone := s.runDone
+			s.mu.Unlock()
+			if runDone != nil {
+				select {
+				case <-runDone:
+					return "exited"
+				default:
+				}
+			}
 			return "starting"
 		}
+		if startDone := s.kernelStartDone; startDone != nil {
+			select {
+			case <-startDone:
+			default:
+				s.mu.Unlock()
+				<-startDone
+				continue
+			}
+		}
+		if s.userPaused {
+			s.mu.Unlock()
+			return "paused"
+		}
+		s.mu.Unlock()
+		return "running"
 	}
-	if s.userPaused {
-		return "paused"
-	}
-	return "running"
 }
 
 func mapControlErr(err error) error {

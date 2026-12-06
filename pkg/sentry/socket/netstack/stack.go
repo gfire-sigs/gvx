@@ -243,7 +243,7 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 			}
 		case linux.IFLA_MASTER:
 		case linux.IFLA_PROTINFO, linux.IFLA_PROTINFO | linux.NLA_F_NESTED:
-		case linux.IFLA_LINKINFO:
+		case linux.IFLA_LINKINFO, linux.IFLA_LINKINFO | linux.NLA_F_NESTED:
 		case linux.IFLA_ADDRESS:
 		case linux.IFLA_MTU:
 		case linux.IFLA_NET_NS_FD:
@@ -272,7 +272,8 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 		return err
 	}
 	defer s.unlockSrcAndDst(ctx, dstNs)
-	return s.setLinkLocked(ctx, tcpip.NICID(ifinfomsg.Index), attrs, ifinfomsg.Flags, ifinfomsg.Change, dstNs)
+	_, _, err = s.setLinkLockedEx(ctx, tcpip.NICID(ifinfomsg.Index), attrs, ifinfomsg.Flags, ifinfomsg.Change, dstNs, false /* creating */, flags&linux.NLM_F_CREATE == 0)
+	return err
 }
 
 // If the linkAttrs map contains IFLA_NET_NS_FD, locks the source and
@@ -359,20 +360,33 @@ func (s *Stack) unlockSrcAndDst(ctx context.Context, ns *inet.Namespace) {
 // combineLinkFlags. Like Linux's do_setlink, setLinkLocked changes the
 // interface flags only if one of them is nonzero.
 func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map[uint16]nlmsg.BytesView, flags, change uint32, dstNs *inet.Namespace) *syserr.Error {
+	_, _, err := s.setLinkLockedEx(ctx, id, linkAttrs, flags, change, dstNs, false /* creating */, false /* applyInfoData */)
+	return err
+}
+
+func (s *Stack) setLinkLockedEx(ctx context.Context, id tcpip.NICID, linkAttrs map[uint16]nlmsg.BytesView, flags, change uint32, dstNs *inet.Namespace, creating, applyInfoData bool) (curStack *Stack, curID tcpip.NICID, retErr *syserr.Error) {
 	src := s
 	changed := false
+	defer func() {
+		curStack, curID = src, id
+		// Emit RTM_NEWLINK whenever mutations occurred, except when a newly
+		// created NIC failed setup and is about to be removed by the caller.
+		if changed && (retErr == nil || !creating) {
+			src.sendChangeEvent(ctx, id)
+		}
+	}()
 	nicInfo, ok := src.Stack.SingleNICInfo(id)
 	if !ok {
-		return syserr.ErrUnknownNICID
+		return src, id, syserr.ErrUnknownNICID
 	}
 	// Reject an unsupported flag change before any other attribute is applied.
 	setFlags := flags != 0 || change != 0
 	var want uint32
 	if setFlags {
 		var err *syserr.Error
-		if want, err = combineLinkFlags(nicInfo.Flags, flags, change); err != nil {
+		if want, err = combineLinkFlags(linuxFlags(nicInfo), flags, change); err != nil {
 			ctx.Warningf("Unsupported interface flag change: ifi_flags %#x, ifi_change %#x", flags, change)
-			return err
+			return src, id, err
 		}
 	}
 
@@ -380,29 +394,124 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	if dstNs != nil {
 		dst = dstNs.Stack().(*Stack)
 	}
+
+	// Pre-validate name, address, MTU, link info, master, and bridge port
+	// attributes before any NIC mutation (including cross-netns move) so invalid
+	// requests fail atomically without partial state updates.
+	targetName := nicInfo.Name
+	if v, ok := linkAttrs[linux.IFLA_IFNAME]; ok {
+		targetName = v.String()
+		if targetName == "" {
+			return src, id, syserr.ErrInvalidArgument
+		}
+	}
+	if dst != src {
+		if dst.Stack.HasNICName(targetName) {
+			return src, id, syserr.ErrDuplicateNICID
+		}
+	} else if targetName != nicInfo.Name {
+		if src.Stack.HasNICName(targetName) {
+			return src, id, syserr.ErrDuplicateNICID
+		}
+	}
+	if v, ok := linkAttrs[linux.IFLA_ADDRESS]; ok && len(v) != tcpip.LinkAddressSize {
+		return src, id, syserr.ErrInvalidArgument
+	}
+	if v, ok := linkAttrs[linux.IFLA_MTU]; ok {
+		mtu, ok := v.Uint32()
+		if !ok {
+			return src, id, syserr.ErrInvalidArgument
+		}
+		if err := src.Stack.ValidateNICMTU(id, mtu); err != nil {
+			return src, id, syserr.TranslateNetstackError(err)
+		}
+	}
+	var (
+		protUpdate  bridgePortUpdate
+		slaveUpdate bridgePortUpdate
+		infoData    map[uint16]nlmsg.BytesView
+	)
+	if v, ok := lookupNestedAttr(linkAttrs, linux.IFLA_PROTINFO); ok {
+		var err *syserr.Error
+		if protUpdate, err = parseBridgePortInfo(v); err != nil {
+			return src, id, err
+		}
+	}
+	if v, ok := lookupNestedAttr(linkAttrs, linux.IFLA_LINKINFO); ok {
+		parsed, err := parseLinkInfo(v)
+		if err != nil {
+			return src, id, err
+		}
+		slaveUpdate = parsed.portUpdate
+		if applyInfoData && !creating && parsed.hasInfoData {
+			var ok bool
+			infoData, ok = nlmsg.AttrsView(parsed.infoData).Parse()
+			if !ok {
+				return src, id, syserr.ErrInvalidArgument
+			}
+			if err := src.ValidateRegisteredLinkChange(nicInfo.Kind); err != nil {
+				return src, id, err
+			}
+		}
+	}
+	portUpdate := mergeBridgePortUpdate(protUpdate, slaveUpdate)
+
+	var (
+		hasMaster        bool
+		master           uint32
+		willBeBridgePort bool
+	)
+	if v, ok := linkAttrs[linux.IFLA_MASTER]; ok {
+		m, ok := v.Uint32()
+		if !ok {
+			return src, id, syserr.ErrInvalidArgument
+		}
+		hasMaster, master = true, m
+		if master != 0 {
+			var err tcpip.Error
+			if dst == src {
+				willBeBridgePort, err = src.Stack.ValidateNICCoordinator(id, tcpip.NICID(master))
+			} else if src.Stack.IsCoordinatorNIC(id) {
+				err = &tcpip.ErrNoSuchFile{}
+			} else {
+				willBeBridgePort, err = dst.Stack.ValidateCoordinatorTarget(tcpip.NICID(master))
+			}
+			if err != nil {
+				return src, id, syserr.TranslateNetstackError(err)
+			}
+		}
+	} else if dst == src {
+		_, _, willBeBridgePort = src.Stack.BridgePortFlags(id)
+	}
+	if portUpdate.present && !willBeBridgePort {
+		return src, id, syserr.ErrNotSupported
+	}
+
 	if dst != src {
 		var err tcpip.Error
 		oldID := id
 		// Linux closes a device before it moves the device to another network
 		// namespace, so the link is down in the new namespace.
 		if err := src.setLinkAdminState(ctx, id, false); err != nil {
-			return err
+			return src, id, err
 		}
-		id, err = src.Stack.SetNICStack(id, dst.Stack)
+		id, err = src.Stack.SetNICStackWithName(id, dst.Stack, targetName)
 		if err != nil {
-			return syserr.TranslateNetstackError(err)
+			return src, id, syserr.TranslateNetstackError(err)
 		}
 		dst.disableMovedLink(id, nicInfo.Kind)
 
 		src.moveLinkState(oldID, dst, id)
-		src.sendDeleteEvent(ctx, oldID, nicInfo) // inform about exit from old ns
-		changed = true                           // inform about entry into new ns
+		if !creating {
+			src.sendDeleteEvent(ctx, oldID, nicInfo) // inform about exit from old ns
+		}
+		changed = true // inform about entry into new ns
 
 		nicInfo, ok = dst.Stack.SingleNICInfo(id)
 		if !ok {
 			// Because we hold dst.linkMu, this should never happen.
 			ctx.Warningf("Newly rehomed NIC %d not found in new stack %p", id, dst.Stack)
-			return syserr.ErrUnknownNICID
+			return dst, id, syserr.ErrUnknownNICID
 		}
 		src = dst
 
@@ -418,14 +527,14 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			// dev_change_flags.
 		case linux.IFLA_ADDRESS:
 			if len(v) != tcpip.LinkAddressSize {
-				return syserr.ErrInvalidArgument
+				return src, id, syserr.ErrInvalidArgument
 			}
 			addr := tcpip.LinkAddress(v)
 			if nicInfo.LinkAddress == addr {
 				continue
 			}
 			if err := src.Stack.SetNICAddress(id, addr); err != nil {
-				return syserr.TranslateNetstackError(err)
+				return src, id, syserr.TranslateNetstackError(err)
 			}
 			changed = true
 		case linux.IFLA_IFNAME:
@@ -433,27 +542,31 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 				continue
 			}
 			if err := src.Stack.SetNICName(id, v.String()); err != nil {
-				return syserr.TranslateNetstackError(err)
+				return src, id, syserr.TranslateNetstackError(err)
 			}
 			changed = true
 		case linux.IFLA_MTU:
 			mtu, ok := v.Uint32()
 			if !ok {
-				return syserr.ErrInvalidArgument
+				return src, id, syserr.ErrInvalidArgument
 			}
 			if nicInfo.MTU == mtu {
 				continue
 			}
 			if err := src.Stack.SetNICMTU(id, mtu); err != nil {
-				return syserr.TranslateNetstackError(err)
+				return src, id, syserr.TranslateNetstackError(err)
 			}
 			changed = true
 		case linux.IFLA_TXQLEN:
 			// TODO(b/340388892): support IFLA_TXQLEN.
-		case linux.IFLA_PROTINFO, linux.IFLA_PROTINFO | linux.NLA_F_NESTED:
-			if err := src.setBridgePortInfo(id, v); err != nil {
-				return err
-			}
+		}
+	}
+
+	if infoData != nil {
+		if applied, err := src.changeRegisteredLink(ctx, id, infoData); err != nil {
+			return src, id, err
+		} else if applied {
+			changed = true
 		}
 	}
 
@@ -463,35 +576,44 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	// notification for a no-op flag change.
 	if up := want&linux.IFF_UP != 0; setFlags && up != nicInfo.Flags.Up {
 		if err := src.setUpLocked(ctx, id, up); err != nil {
-			if changed {
-				src.sendChangeEvent(ctx, id)
-			}
-			return err
+			return src, id, err
 		}
 		changed = true
 	}
 
 	// Apply enslavement (IFLA_MASTER) after the up/down change, matching
-	// Linux's do_setlink ordering.
-	if v, ok := linkAttrs[linux.IFLA_MASTER]; ok {
-		master, ok := v.Uint32()
-		if !ok {
-			return syserr.ErrInvalidArgument
-		}
-		if master != 0 {
-			if mid, ok := src.Stack.GetNICCoordinatorID(id); !ok || mid != tcpip.NICID(master) {
-				if err := src.Stack.SetNICCoordinator(id, tcpip.NICID(master)); err != nil {
-					return syserr.TranslateNetstackError(err)
-				}
+	// Linux's do_setlink ordering, and before bridge port attributes.
+	if hasMaster {
+		if master == 0 {
+			detached, err := src.Stack.ClearNICCoordinator(id)
+			if err != nil {
+				return src, id, syserr.TranslateNetstackError(err)
+			}
+			if detached {
+				changed = true
+			}
+		} else {
+			attached, err := src.Stack.EnsureNICCoordinator(id, tcpip.NICID(master))
+			if err != nil {
+				return src, id, syserr.TranslateNetstackError(err)
+			}
+			if attached {
 				changed = true
 			}
 		}
 	}
 
-	if changed {
-		src.sendChangeEvent(ctx, id)
+	if portUpdate.present {
+		portChanged, err := src.applyBridgePortUpdate(id, portUpdate)
+		if err != nil {
+			return src, id, err
+		}
+		if portChanged {
+			changed = true
+		}
 	}
-	return nil
+
+	return src, id, nil
 }
 
 // unmodeledLinkFlags are the interface flags that userspace can change on
@@ -511,8 +633,7 @@ const unmodeledLinkFlags = linux.IFF_DEBUG | linux.IFF_NOTRAILERS | linux.IFF_NO
 // combineLinkFlags returns ErrNotSupported if the request changes a flag in
 // unmodeledLinkFlags. A request that writes back the flags that it read
 // changes no such flag.
-func combineLinkFlags(cur stack.NICStateFlags, flags, change uint32) (uint32, *syserr.Error) {
-	curFlags := nicStateFlagsToLinux(cur)
+func combineLinkFlags(curFlags, flags, change uint32) (uint32, *syserr.Error) {
 	if change != 0 {
 		flags = flags&change | curFlags&^change
 	}
@@ -520,6 +641,32 @@ func combineLinkFlags(cur stack.NICStateFlags, flags, change uint32) (uint32, *s
 		return 0, syserr.ErrNotSupported
 	}
 	return flags, nil
+}
+
+// SetInterfaceFlags sets the interface flags of interface id, like
+// SIOCSIFFLAGS. flags is the complete set of interface flags. Flags that
+// userspace cannot change, such as IFF_RUNNING and IFF_LOWER_UP, are ignored;
+// see combineLinkFlags for the others.
+func (s *Stack) SetInterfaceFlags(ctx context.Context, id tcpip.NICID, flags uint32) *syserr.Error {
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
+
+	nicInfo, ok := s.Stack.SingleNICInfo(id)
+	if !ok {
+		return syserr.ErrNoDevice
+	}
+	want, err := combineLinkFlags(linuxFlags(nicInfo), flags, 0 /* change */)
+	if err != nil {
+		ctx.Debugf("Unsupported interface flag change: flags %#x", flags)
+		return err
+	}
+	if up := want&linux.IFF_UP != 0; up != nicInfo.Flags.Up {
+		if err := s.setUpLocked(ctx, id, up); err != nil {
+			return err
+		}
+		s.sendChangeEvent(ctx, id)
+	}
+	return nil
 }
 
 // setUpLocked brings interface id administratively up or down, like Linux's
@@ -722,12 +869,12 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 	if v, ok := linkAttrs[linux.IFLA_IFNAME]; ok {
 		ifname = v.String()
 	}
-	if value, ok := linkInfoAttrs[linux.IFLA_INFO_DATA]; ok {
+	if value, ok := lookupNestedAttr(linkInfoAttrs, linux.IFLA_INFO_DATA); ok {
 		linkInfoData, ok = nlmsg.AttrsView(value).Parse()
 		if !ok {
 			return syserr.ErrInvalidArgument
 		}
-		if v, ok := linkInfoData[linux.VETH_INFO_PEER]; ok {
+		if v, ok := lookupNestedAttr(linkInfoData, linux.VETH_INFO_PEER); ok {
 			if len(v) < ifinfomsg.SizeBytes() {
 				return syserr.ErrInvalidArgument
 			}
@@ -753,9 +900,19 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 					return syserr.FromError(err)
 				}
 				defer ns.DecRef(ctx)
+				if !ns.HasCapability(ctx, linux.CAP_NET_ADMIN) {
+					return syserr.ErrNotPermittedNet
+				}
 				peerStack = ns.Stack().(*Stack)
+				// Avoid re-resolving IFLA_NET_NS_FD a second time below.
+				peerLinkAttrs = maps.Clone(peerLinkAttrs)
+				delete(peerLinkAttrs, linux.IFLA_NET_NS_FD)
 			}
 		}
+	}
+
+	if err := peerStack.preValidateVethPeerAttrs(peerName, peerLinkAttrs); err != nil {
+		return err
 	}
 
 	dstNs, sysErr := s.lockSrcAndDst(ctx, linkAttrs)
@@ -781,19 +938,39 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 		peerEP.Close()
 		return syserr.TranslateNetstackError(err)
 	}
-	if err := s.setLinkLocked(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs); err != nil {
+	firstStack, firstID, setErr := s.setLinkLockedEx(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs, true /* creating */, false /* applyInfoData */)
+	if setErr != nil {
+		_ = firstStack.Stack.RemoveNIC(firstID)
 		s.unlockSrcAndDst(ctx, dstNs)
 		peerEP.Close()
-		return err
+		return setErr
+	}
+	// Pin dstNs (if any) until newVeth finishes so firstStack stays valid across
+	// rollbackFirst after unlockSrcAndDst drops lockSrcAndDst's reference, and
+	// snapshot firstInfo while firstStack.linkMu is held so rollback can still
+	// emit RTM_DELLINK even after peerEP.Close() removes firstID via onCloseAction.
+	firstInfo, haveFirst := firstStack.Stack.SingleNICInfo(firstID)
+	if dstNs != nil {
+		dstNs.IncRef()
+		defer dstNs.DecRef(ctx)
 	}
 	s.unlockSrcAndDst(ctx, dstNs)
 
+	rollbackFirst := func() {
+		firstStack.linkMu.Lock()
+		_ = firstStack.Stack.RemoveNIC(firstID)
+		if haveFirst {
+			firstStack.sendDeleteEvent(ctx, firstID, firstInfo)
+		}
+		firstStack.linkMu.Unlock()
+		peerEP.Close()
+	}
+
 	peerDstNs, sysErr := peerStack.lockSrcAndDst(ctx, peerLinkAttrs)
 	if sysErr != nil {
-		peerEP.Close()
+		rollbackFirst()
 		return sysErr
 	}
-	defer peerStack.unlockSrcAndDst(ctx, peerDstNs)
 
 	if peerName == "" {
 		peerName = peerStack.allocDeviceName("veth", peerDstNs)
@@ -807,16 +984,19 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 		Multicast: true,
 	})
 	if err != nil {
-		peerEP.Close()
+		peerStack.unlockSrcAndDst(ctx, peerDstNs)
+		rollbackFirst()
 		return syserr.TranslateNetstackError(err)
 	}
 	if peerLinkAttrs != nil {
-		if err := peerStack.setLinkLocked(ctx, peerID, peerLinkAttrs, 0 /* flags */, 0 /* change */, peerDstNs); err != nil {
-			peerStack.Stack.RemoveNIC(peerID)
-			peerEP.Close()
+		if curPeerStack, curPeerID, err := peerStack.setLinkLockedEx(ctx, peerID, peerLinkAttrs, 0 /* flags */, 0 /* change */, peerDstNs, true /* creating */, false /* applyInfoData */); err != nil {
+			_ = curPeerStack.Stack.RemoveNIC(curPeerID)
+			peerStack.unlockSrcAndDst(ctx, peerDstNs)
+			rollbackFirst()
 			return err
 		}
 	}
+	peerStack.unlockSrcAndDst(ctx, peerDstNs)
 
 	return nil
 }
@@ -849,7 +1029,8 @@ func (s *Stack) newBridge(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesV
 	if err != nil {
 		return syserr.TranslateNetstackError(err)
 	}
-	if err := s.setLinkLocked(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs); err != nil {
+	if curStack, curID, err := s.setLinkLockedEx(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs, true /* creating */, false /* applyInfoData */); err != nil {
+		_ = curStack.Stack.RemoveNIC(curID)
 		return err
 	}
 
@@ -862,7 +1043,7 @@ func (s *Stack) newInterface(ctx context.Context, msg *nlmsg.Message, linkAttrs 
 		kind          string
 	)
 
-	if v, ok := linkAttrs[linux.IFLA_LINKINFO]; ok {
+	if v, ok := lookupNestedAttr(linkAttrs, linux.IFLA_LINKINFO); ok {
 		linkInfoAttrs, ok = nlmsg.AttrsView(v).Parse()
 		if !ok {
 			return syserr.ErrInvalidArgument
@@ -873,7 +1054,8 @@ func (s *Stack) newInterface(ctx context.Context, msg *nlmsg.Message, linkAttrs 
 			switch attr {
 			case linux.IFLA_INFO_KIND:
 				kind = value.String()
-			case linux.IFLA_INFO_DATA:
+			case linux.IFLA_INFO_DATA, linux.IFLA_INFO_DATA | linux.NLA_F_NESTED:
+			case linux.IFLA_INFO_SLAVE_KIND, linux.IFLA_INFO_SLAVE_DATA, linux.IFLA_INFO_SLAVE_DATA | linux.NLA_F_NESTED:
 			default:
 				ctx.Warningf("unexpected link info attribute: %x", attr)
 				return syserr.ErrNotSupported

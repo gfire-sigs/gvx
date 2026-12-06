@@ -28,10 +28,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
@@ -121,6 +123,7 @@ type ManifestMount struct {
 	Label           string               `json:"label,omitempty"`
 	SingleFile      bool                 `json:"single_file,omitempty"`
 	Ephemeral       bool                 `json:"ephemeral,omitempty"`
+	PermMode        HostPermMode         `json:"perm_mode,omitempty"`
 	VolumeLimit     *ManifestVolumeLimit `json:"volume_limit,omitempty"`
 }
 
@@ -140,8 +143,8 @@ type CheckpointManifest struct {
 	NATPolicyRequired bool            `json:"nat_policy_required,omitempty"`
 	IOUring           bool            `json:"io_uring,omitempty"`
 	// Eth0 records the addresses, MTU, and routes that the guest set on eth0
-	// in NAT mode. A restore applies them again. The field is absent in other
-	// network modes and in bundles of older runtimes.
+	// in NAT and link modes. A restore applies them again. The field is absent
+	// in other network modes and in bundles of older runtimes.
 	Eth0 *netbackend.Eth0Config `json:"eth0,omitempty"`
 	// MemoryLimitBytes is the memory limit that the guard of the saving
 	// sandbox enforced: the configured limit, or the RAM of the host without
@@ -335,12 +338,25 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 				label = cmp.Or(sm.VolumeName, sm.hostPath)
 			}
 		case MountOverlay:
-			if sm.upperVolume != nil {
-				kind = "overlay:ext4lite"
+			if sm.workspace != nil {
+				if sm.upperVolume != nil {
+					kind = "overlay:hostfs:ext4lite"
+				} else {
+					kind = "overlay:hostfs:tmpfs"
+				}
+				label = cmp.Or(sm.hostPath, sm.HostPath)
 			} else {
-				kind = "overlay:tmpfs"
+				if sm.upperVolume != nil {
+					kind = "overlay:ext4lite"
+				} else {
+					kind = "overlay:tmpfs"
+				}
+				label = sm.Mount.volumeLabel()
 			}
-			label = sm.Mount.volumeLabel()
+		}
+		var permMode HostPermMode
+		if sm.PermMode == HostPermHost {
+			permMode = HostPermHost
 		}
 		out[i] = ManifestMount{
 			Type:            sm.Kind,
@@ -351,6 +367,7 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 			Dynamic:         sm.dynamic,
 			Label:           label,
 			Ephemeral:       sm.Ephemeral,
+			PermMode:        permMode,
 			VolumeLimit:     volLimit,
 		}
 	}
@@ -554,11 +571,83 @@ func (s *Sandbox) AcceptCheckpointConn() (net.Conn, error) {
 	return ln.Accept()
 }
 
-// saveQuiescer is a host network component that stops its traffic into the
-// guest Netstack while the kernel saves its state.
+// saveQuiescer pauses host I/O sources (network backends, rpcfs mounts, and
+// stdio readers) while a checkpoint serializes kernel state.
 type saveQuiescer interface {
 	QuiesceForSave()
 	ResumeAfterSave() error
+}
+
+// addStdioQuiescer registers one stdin pump or TTY state so checkpoint saves
+// serialize against the goroutine reading host input. The returned function
+// removes the entry when stdio shuts down.
+func (s *Sandbox) addStdioQuiescer(q saveQuiescer) func() {
+	if q == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.stdioQuiescers = append(s.stdioQuiescers, q)
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			for i, existing := range s.stdioQuiescers {
+				if existing == q {
+					last := len(s.stdioQuiescers) - 1
+					s.stdioQuiescers[i] = s.stdioQuiescers[last]
+					s.stdioQuiescers[last] = nil
+					s.stdioQuiescers = s.stdioQuiescers[:last]
+					break
+				}
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+// stdioSaveQuiescers snapshots the active host stdio readers of s.
+func (s *Sandbox) stdioSaveQuiescers() []saveQuiescer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.stdioQuiescers) == 0 {
+		return nil
+	}
+	out := make([]saveQuiescer, len(s.stdioQuiescers))
+	copy(out, s.stdioQuiescers)
+	return out
+}
+
+// saveKernelWithStdioQuiesce holds the save barrier on every active stdin pump
+// and TTY reader across k.SaveTo and always lifts it before returning.
+func (s *Sandbox) saveKernelWithStdioQuiesce(
+	k *kernel.Kernel,
+	kCtx gvcontext.Context,
+	stateWriter io.WriteCloser,
+	pagesMetaWriter io.WriteCloser,
+	pagesWriter stateio.AsyncWriter,
+	leaveRunning bool,
+) error {
+	stdioQuiescers := s.stdioSaveQuiescers()
+	for _, q := range stdioQuiescers {
+		q.QuiesceForSave()
+	}
+	defer func() {
+		for _, q := range stdioQuiescers {
+			_ = q.ResumeAfterSave()
+		}
+	}()
+	return k.SaveTo(
+		kCtx,
+		stateWriter,
+		pagesMetaWriter,
+		pagesWriter,
+		true,
+		leaveRunning,
+		nil,
+		vfs.PrepareSaveOptions{ValidateMetadata: true},
+		nil,
+	)
 }
 
 // saveQuiescersLocked returns the network components of s that must stop
@@ -574,6 +663,9 @@ func (s *Sandbox) saveQuiescersLocked() []saveQuiescer {
 	if s.portForwarder != nil {
 		out = append(out, s.portForwarder)
 	}
+	if s.packetLink != nil {
+		out = append(out, s.packetLink)
+	}
 	return out
 }
 
@@ -588,10 +680,11 @@ func (s *Sandbox) guestNICCount() int {
 	return len(st.NICInfo())
 }
 
-// snapshotEth0 returns the eth0 settings of the guest in NAT mode, or nil in
-// every other mode. The guest must be paused: a running guest can change them.
+// snapshotEth0 returns the eth0 settings of the guest in NAT or link mode, or
+// nil in every other mode. The guest must be paused: a running guest can change
+// them.
 func (s *Sandbox) snapshotEth0() *netbackend.Eth0Config {
-	if s.cfg.NetworkMode != NetModeNAT {
+	if s.cfg.NetworkMode != NetModeNAT && s.cfg.NetworkMode != NetModeLink {
 		return nil
 	}
 	s.mu.Lock()
@@ -795,6 +888,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		}
 		rpcQuiescedHere = true
 	}
+	s.drainDialedUnixConnsForSave()
 	eth0 := s.snapshotEth0()
 
 	var stateSink io.Writer = files.state
@@ -805,16 +899,13 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	pagesMetaWriter := stateio.NewBufioWriteCloser(nopCloseWriter{files.pagesMeta})
 	pagesWriter := stateio.NewIOWriter(nopCloseWriter{files.pages}, 256<<10, 64, 4)
 
-	if saveErr := k.SaveTo(
+	if saveErr := s.saveKernelWithStdioQuiesce(
+		k,
 		kCtx,
 		stateWriter,
 		pagesMetaWriter,
 		pagesWriter,
-		true,
 		opts.LeaveRunning,
-		nil,
-		vfs.PrepareSaveOptions{ValidateMetadata: true},
-		nil,
 	); saveErr != nil {
 		return fmt.Errorf("gvx: save kernel state: %w", saveErr)
 	}
@@ -1149,6 +1240,7 @@ func (s *Sandbox) checkpointStreamRun(
 		}
 		rpcQuiescedHere = true
 	}
+	s.drainDialedUnixConnsForSave()
 	eth0 := s.snapshotEth0()
 
 	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser
@@ -1156,16 +1248,13 @@ func (s *Sandbox) checkpointStreamRun(
 	pagesMetaWriter := stateio.NewBufioWriteCloser(&pagesMetaBuf)
 	pagesWriter := stateio.NewIOWriter(&pagesBuf, 256<<10, 64, 4)
 
-	if saveErr := k.SaveTo(
+	if saveErr := s.saveKernelWithStdioQuiesce(
+		k,
 		kCtx,
 		stateWriter,
 		pagesMetaWriter,
 		pagesWriter,
-		true,
 		opts.LeaveRunning,
-		nil,
-		vfs.PrepareSaveOptions{ValidateMetadata: true},
-		nil,
 	); saveErr != nil {
 		return fmt.Errorf("gvx: save kernel state: %w", saveErr)
 	}

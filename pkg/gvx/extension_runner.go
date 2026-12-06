@@ -558,16 +558,20 @@ func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Du
 	if s.natPolicy != nil {
 		s.natPolicy.Close()
 	}
-	if s.bandwidth != nil {
+	bw := s.bandwidth
+	pf := s.portForwarder
+	s.portForwarder = nil
+	if bw != nil || pf != nil {
 		s.mu.Unlock()
-		s.bandwidth.Close()
-		s.mu.Lock()
-	}
-	if s.portForwarder != nil {
-		if err := s.portForwarder.Close(); err != nil {
-			errs = append(errs, err)
+		if bw != nil {
+			bw.Close()
 		}
-		s.portForwarder = nil
+		if pf != nil {
+			if err := pf.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		s.mu.Lock()
 	}
 	if s.natForwarder != nil {
 		if err := s.natForwarder.Close(); err != nil {
@@ -581,6 +585,18 @@ func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Du
 		}
 		s.wgEndpoint = nil
 		s.netStack = nil
+	}
+	if s.packetLink != nil {
+		pl := s.packetLink
+		s.packetLink = nil
+		if s.netStack == pl.Stack() {
+			s.netStack = nil
+		}
+		s.mu.Unlock()
+		if err := pl.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.mu.Lock()
 	}
 	if s.netStack != nil {
 		s.netStack.Close()

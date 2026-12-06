@@ -520,11 +520,12 @@ func (s *Sandbox) StartRoot(conf *config.Config, spec *specs.Spec) error {
 }
 
 // StartSubcontainer starts running a sub-container inside the sandbox.
-func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) error {
+// It reports whether the restored kernel started.
+func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error) {
 	log.Debugf("Start sub-container %q in sandbox %q, PID: %d", cid, s.ID, s.Pid.Load())
 
 	if err := s.configureStdios(conf, stdios); err != nil {
-		return err
+		return false, err
 	}
 	s.fixPidns(spec)
 
@@ -533,7 +534,7 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 		var err error
 		rootfsUpperTarFile, err = os.OpenFile(path, rootfsUpperTarFlags(path), 0644)
 		if err != nil {
-			return fmt.Errorf("opening rootfs upper tar file: %v", err)
+			return false, fmt.Errorf("opening rootfs upper tar file: %v", err)
 		}
 	}
 	if rootfsUpperTarFile != nil {
@@ -568,10 +569,13 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 		IsRootfsUpperTarFilePresent: rootfsUpperTarFile != nil,
 		FilePayload:                 payload,
 	}
-	if err := s.call(sentryapi.ContMgrStartSubcontainer, &args, nil); err != nil {
-		return fmt.Errorf("starting sub-container %v: %w", spec.Process.Args, err)
+	// A sub-container started in a restoring sandbox is restored instead, and
+	// may be the last container that the restore was waiting for.
+	var reply sentryapi.RestoreReply
+	if err := s.call(sentryapi.ContMgrStartSubcontainer, &args, &reply); err != nil {
+		return false, fmt.Errorf("starting sub-container %v: %w", spec.Process.Args, err)
 	}
-	return nil
+	return reply.KernelStarted, nil
 }
 
 // DirectIO controls whether the checkpoint pages file is read with O_DIRECT.
@@ -640,7 +644,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	// TODO(fvoznika): Once `runsc create --for-restore` exists, this should
 	// become a no-op and no longer be needed:
 	if err := s.switchCPULimit(cpuPhaseCreation, cpuPhaseLifecycle); err != nil {
-		log.Warningf("[Lifecycle CPU] Restore will run under the creation CPU limit: %v. This affects gVisor restore speed.", err)
+		log.Warningf("PERF: [Lifecycle CPU] Restore will run under the creation CPU limit: %v. This affects gVisor restore speed.", err)
 	}
 
 	if !s.FSRestore && HasFSCheckpointManifest(imagePath) {
@@ -798,7 +802,7 @@ func openPagesFile(dirFD int, imagePath string, directIO DirectIO) (*os.File, er
 			return pf, err
 		}
 		// EINVAL means that the filesystem does not support O_DIRECT.
-		log.Infof("Reading pages file %q through the page cache: O_DIRECT is not supported", path.Join(imagePath, checkpointfiles.PagesFileName))
+		log.Infof("PERF: Reading pages file %q through the page cache: O_DIRECT is not supported", path.Join(imagePath, checkpointfiles.PagesFileName))
 	}
 	return openCheckpointFile(dirFD, imagePath, checkpointfiles.PagesFileName, unix.O_RDONLY)
 }
@@ -835,11 +839,12 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 }
 
 // RestoreSubcontainer sends the restore call for a sub-container in the sandbox.
-func (s *Sandbox) RestoreSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestoreFiles []*os.File, devIOFile *os.File, goferMountConf []specutils.GoferMountConf) error {
+// It reports whether the restored kernel started.
+func (s *Sandbox) RestoreSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestoreFiles []*os.File, devIOFile *os.File, goferMountConf []specutils.GoferMountConf) (bool, error) {
 	log.Debugf("Restore sub-container %q in sandbox %q, PID: %d", cid, s.ID, s.Pid.Load())
 
 	if err := s.configureStdios(conf, stdios); err != nil {
-		return err
+		return false, err
 	}
 	s.fixPidns(spec)
 
@@ -868,12 +873,9 @@ func (s *Sandbox) RestoreSubcontainer(spec *specs.Spec, conf *config.Config, cid
 	}
 	var reply sentryapi.RestoreReply
 	if err := s.call(sentryapi.ContMgrRestoreSubcontainer, &args, &reply); err != nil {
-		return fmt.Errorf("starting sub-container %v: %w", spec.Process.Args, err)
+		return false, fmt.Errorf("starting sub-container %v: %w", spec.Process.Args, err)
 	}
-	if !reply.KernelStarted {
-		return nil
-	}
-	return s.applyAppCPULimit(cpuPhaseLifecycle)
+	return reply.KernelStarted, nil
 }
 
 // Processes retrieves the list of processes and associated metadata for a
@@ -962,7 +964,7 @@ func (s *Sandbox) Execute(conf *config.Config, args *controlapi.ExecArgs) (int32
 	log.Debugf("Executing new process in container %q in sandbox %q", args.ContainerID, s.ID)
 
 	// Stdios are those files which have an FD <= 2 in the process. We do not
-	// want the ownership of other files to be changed by configureStdios.
+	// want the ownership of other files to be changed by chownStdios.
 	var stdios []*os.File
 	for i, fd := range args.GuestFDs {
 		if fd > 2 || i >= len(args.Files) {
@@ -971,13 +973,22 @@ func (s *Sandbox) Execute(conf *config.Config, args *controlapi.ExecArgs) (int32
 		stdios = append(stdios, args.Files[i])
 	}
 
-	if err := s.configureStdios(conf, stdios); err != nil {
+	if err := s.chownStdios(conf, stdios); err != nil {
 		return 0, err
 	}
 
-	// Send a message to the sandbox control server to start the container.
+	// Send a message to the sandbox control server to execute the process.
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	// Like --pass-fd at sandbox start, exec passes the files of the caller
+	// (stdio, --pass-fd and --exec-fd) to the sandbox as they are, even
+	// directories.
+	conn.CheckFiles = nil
 	var pid int32
-	if err := s.call(sentryapi.ContMgrExecuteAsync, args, &pid); err != nil {
+	if err := conn.Call(sentryapi.ContMgrExecuteAsync, args, &pid); err != nil {
 		return 0, fmt.Errorf("executing command %q in sandbox: %w", args, err)
 	}
 	return pid, nil
@@ -1040,6 +1051,8 @@ func (s *Sandbox) getControlSocketPath() string {
 	return ""
 }
 
+// sandboxConnect connects to the control server of the sandbox. The returned
+// client refuses to send a directory to the sandbox.
 func (s *Sandbox) sandboxConnect() (*urpc.Client, error) {
 	log.Debugf("Connecting to sandbox %q", s.ID)
 	path := s.getControlSocketPath()
@@ -1061,6 +1074,7 @@ func (s *Sandbox) sandboxConnect() (*urpc.Client, error) {
 	if err != nil {
 		return nil, s.connError(err)
 	}
+	conn.CheckFiles = checkNotDirectories
 	return conn, nil
 }
 
@@ -1076,6 +1090,24 @@ func (s *Sandbox) call(method string, arg, result any) error {
 
 func (s *Sandbox) connError(err error) error {
 	return fmt.Errorf("connecting to control server at PID %d: %v", s.Pid.Load(), err)
+}
+
+// checkNotDirectories returns an error if a non-nil file in files is a
+// directory.
+func checkNotDirectories(files []*os.File) error {
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("checking file %q (FD %d) before passing it to the sandbox: %w", f.Name(), f.Fd(), err)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("cannot pass directory %q (FD %d) to the sandbox", f.Name(), f.Fd())
+		}
+	}
+	return nil
 }
 
 type sandboxProcessEnvOptions struct {
@@ -1278,9 +1310,9 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	donations.DonateAndClose("mounts-fd", args.MountsFile)
 	var pinRing *os.File
 	if _, err := gvisorbinaries.FDParking.Path(); err != nil {
-		log.Warningf("Sidecar %q not found or usable (%v). This slows down gVisor sandbox teardown.", gvisorbinaries.FDParking.Name, err)
+		log.Warningf("PERF: Sidecar %q not found or usable (%v). This slows down gVisor sandbox teardown.", gvisorbinaries.FDParking.Name, err)
 	} else if ring, err := pinring.NewDisabledIOURing(); err != nil {
-		log.Warningf("Cannot create disabled io_uring ring: %v. This slows down gVisor sandbox teardown.", err)
+		log.Warningf("PERF: Cannot create disabled io_uring ring: %v. This slows down gVisor sandbox teardown.", err)
 	} else {
 		pinRing = ring
 		defer pinRing.Close()
@@ -1365,10 +1397,10 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	// nss is the set of namespaces to join or create before starting the sandbox
 	// process. Mount, IPC and UTS namespaces from the host are not used as they
 	// are virtualized inside the sandbox. Be paranoid and run inside an empty
-	// namespace for these. Don't unshare cgroup because sandbox is added to a
-	// cgroup in the caller's namespace.
-	log.Infof("Sandbox will be started in new mount, IPC and UTS namespaces")
+	// namespace for these.
+	log.Infof("Sandbox will be started in new cgroup, mount, IPC, PID and UTS namespaces")
 	nss := []specs.LinuxNamespace{
+		{Type: specs.CgroupNamespace},
 		{Type: specs.IPCNamespace},
 		{Type: specs.MountNamespace},
 		{Type: specs.UTSNamespace},
@@ -1643,7 +1675,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	}
 
 	nextFD = donations.Transfer(cmd, nextFD)
+	if err := checkNotDirectories(cmd.ExtraFiles); err != nil {
+		return err
+	}
 
+	// Files passed with --pass-fd may be directories.
 	_ = donation.DonateAndTransferCustomFiles(cmd, nextFD, args.PassFiles)
 
 	// Add container ID as the last argument.
@@ -1688,7 +1724,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 
 	if pinRing != nil {
 		if err := spawnFDParking(pinRing, cmd.Process.Pid); err != nil {
-			log.Warningf("Cannot spawn sidecar %q: %v. This slows down gVisor sandbox teardown.", gvisorbinaries.FDParking.Name, err)
+			log.Warningf("PERF: Cannot spawn sidecar %q: %v. This slows down gVisor sandbox teardown.", gvisorbinaries.FDParking.Name, err)
 		}
 	}
 	return nil
@@ -1876,7 +1912,7 @@ func (s *Sandbox) Wait(cid string) (unix.WaitStatus, error) {
 		if err == nil {
 			if s.IsRootContainer(cid) {
 				if err := s.switchCPULimit(cpuPhaseApp, cpuPhaseLifecycle); err != nil {
-					log.Warningf("[Lifecycle CPU] Sandbox teardown after root container exit will run under the application CPU limit: %v. This slows down gVisor teardown.", err)
+					log.Warningf("PERF: [Lifecycle CPU] Sandbox teardown after root container exit will run under the application CPU limit: %v. This slows down gVisor teardown.", err)
 				}
 				if err := s.waitForStopped(); err != nil {
 					return unix.WaitStatus(0), err
@@ -1978,7 +2014,7 @@ func (s *Sandbox) destroy() error {
 	if pid != 0 {
 		if running, _ := s.IsRunning(); running {
 			if err := s.switchCPULimit(cpuPhaseApp, cpuPhaseLifecycle); err != nil {
-				log.Warningf("[Lifecycle CPU] Sandbox destruction will run under the application CPU limit: %v. This slows down gVisor teardown.", err)
+				log.Warningf("PERF: [Lifecycle CPU] Sandbox destruction will run under the application CPU limit: %v. This slows down gVisor teardown.", err)
 			}
 		}
 		log.Debugf("Killing sandbox %q", s.ID)
@@ -2126,7 +2162,7 @@ func (s *Sandbox) SignalContainer(cid string, sig unix.Signal, all bool) error {
 	if sig == unix.SIGKILL && s.IsRootContainer(cid) {
 		// This stops the application.
 		if err := s.switchCPULimit(cpuPhaseApp, cpuPhaseLifecycle); err != nil {
-			log.Warningf("[Lifecycle CPU] Sandbox teardown after SIGKILL of the root container will run under the application CPU limit: %v. This slows down gVisor teardown.", err)
+			log.Warningf("PERF: [Lifecycle CPU] Sandbox teardown after SIGKILL of the root container will run under the application CPU limit: %v. This slows down gVisor teardown.", err)
 		}
 	}
 	mode := sentryapi.DeliverToProcess
@@ -2204,6 +2240,14 @@ type CheckpointOpts struct {
 	// StateEngine, when non-nil, overrides the sandbox's boot-time state
 	// serialization engine for this checkpoint.
 	StateEngine *config.StateEnginePolicy
+
+	// SkipWaitForExit, if set, makes Checkpoint return as soon as the
+	// checkpoint is complete, without waiting for the sandbox to exit.
+	// This must be set when checkpointing a paused sandbox, since its tasks
+	// cannot finish exiting until the sandbox is resumed. For example,
+	// containerd checkpoints containers by doing pause+checkpoint+resume.
+	// Ignored if Resume is set.
+	SkipWaitForExit bool
 }
 
 // Checkpoint sends the checkpoint call for a container in the sandbox.
@@ -2251,7 +2295,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	}
 
 	if err := s.switchCPULimit(cpuPhaseApp, cpuPhaseLifecycle); err != nil {
-		log.Warningf("[Lifecycle CPU] Checkpoint will run under the application CPU limit: %v. This slows down gVisor checkpointing speed.", err)
+		log.Warningf("PERF: [Lifecycle CPU] Checkpoint will run under the application CPU limit: %v. This slows down gVisor checkpointing speed.", err)
 	}
 	if err := s.call(sentryapi.ContMgrCheckpoint, &opt, nil); err != nil {
 		// The application may still be running.
@@ -2268,6 +2312,12 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	s.Checkpointed = true
 	if opts.Resume {
 		return s.applyAppCPULimit(cpuPhaseLifecycle)
+	}
+	if opts.SkipWaitForExit {
+		return nil
+	}
+	if err := s.waitForStopped(); err != nil {
+		return fmt.Errorf("waiting for checkpointed sandbox %q to exit: %w", s.ID, err)
 	}
 	return nil
 }
@@ -3158,9 +3208,18 @@ func (s *Sandbox) waitForStopped() error {
 	return specutils.WaitForNonChildExit(pid, s.PidIdentity, waitTimeout)
 }
 
-// configureStdios change stdios ownership to give access to the sandbox
-// process. This may be skipped depending on the configuration.
+// configureStdios checks that stdios are not directories, then changes their
+// owner to give the sandbox process access to them.
 func (s *Sandbox) configureStdios(conf *config.Config, stdios []*os.File) error {
+	if err := checkNotDirectories(stdios); err != nil {
+		return err
+	}
+	return s.chownStdios(conf, stdios)
+}
+
+// chownStdios changes the owner of stdios to give the sandbox process access to
+// them. This may be skipped depending on the configuration.
+func (s *Sandbox) chownStdios(conf *config.Config, stdios []*os.File) error {
 	if conf.Rootless || conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
 		// Cannot change ownership without CAP_CHOWN.
 		return nil

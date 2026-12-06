@@ -96,7 +96,10 @@ func (c *controller) registerHandlers() {
 	l := c.manager.l
 	c.srv.Register(c.manager)
 	c.srv.Register(&control.Cgroups{Kernel: l.k})
-	c.srv.Register(&control.Fs{Kernel: l.k})
+	c.srv.Register(&control.Fs{
+		Kernel:             l.k,
+		CheckDirectFSMount: l.checkDirectFSMount,
+	})
 	c.srv.Register(&control.Lifecycle{Kernel: l.k})
 	c.srv.Register(&control.Logging{})
 	c.srv.Register(&control.Proc{Kernel: l.k})
@@ -198,7 +201,7 @@ func (cm *containerManager) CreateSubcontainer(args *sentryapi.CreateArgs, _ *st
 }
 
 // StartSubcontainer runs a created container within a sandbox.
-func (cm *containerManager) StartSubcontainer(args *sentryapi.StartArgs, _ *struct{}) error {
+func (cm *containerManager) StartSubcontainer(args *sentryapi.StartArgs, reply *sentryapi.RestoreReply) error {
 	// Validate arguments.
 	if args == nil {
 		return errors.New("start missing arguments")
@@ -221,7 +224,7 @@ func (cm *containerManager) StartSubcontainer(args *sentryapi.StartArgs, _ *stru
 			// Translate the `runsc start` to `runsc restore`.
 			// TODO(b/441106898): Move this to the shim once single-shim-per-pod is implemented.
 			log.Warningf("StartSubcontainer called on a restoring sandbox, restoring subcontainer instead: id=%s", args.CID)
-			return cm.RestoreSubcontainer(args, nil)
+			return cm.RestoreSubcontainer(args, reply)
 		}
 		return fmt.Errorf("sandbox is not in started state, cannot start subcontainer: state=%s", state)
 	}
@@ -934,11 +937,12 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error 
 		Path:  fspath.Parse(dest),
 	}
 
+	// EROFS consumes the image FD even if mounting fails.
+	cu.Release()
 	if _, err := t.Kernel().VFS().MountAt(ctx, t.Credentials(), source, &pop, fstype, &opts); err != nil {
 		return err
 	}
 	log.Infof("Mounted %q to %q type: %s, internal-options: %q, in container %q", source, dest, fstype, opts.GetFilesystemOptions.Data, args.ContainerID)
-	cu.Release()
 	return nil
 }
 

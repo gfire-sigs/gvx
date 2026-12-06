@@ -17,6 +17,7 @@ package gvx
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -198,5 +199,183 @@ func TestMemoryGuardParksWhileKernelIsIdle(t *testing.T) {
 		if exceeded := <-result; !exceeded {
 			t.Fatalf("run returned false after activity resumed over limit, want true")
 		}
+	})
+}
+
+func TestMemoryGuardDefersFlushAcrossTransientIdleBounces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var flushes, killed atomic.Int32
+		var use atomic.Uint64
+		var mu sync.Mutex
+		activityCh := make(chan struct{})
+
+		g := memoryGuard{
+			limit: 100,
+			used: func() uint64 {
+				return use.Load()
+			},
+			flushScan: func() {
+				flushes.Add(1)
+				use.Store(101)
+			},
+			flushDelay: func() time.Duration {
+				return 200 * time.Millisecond
+			},
+			idleActivity: func() (<-chan struct{}, bool) {
+				mu.Lock()
+				ch := activityCh
+				mu.Unlock()
+				return ch, true
+			},
+			interval: 5 * time.Millisecond,
+			kill: func() {
+				killed.Add(1)
+			},
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan bool, 1)
+		go func() { result <- g.run(ctx) }()
+
+		// Repeated transient idle/wake cycles shorter than flushDelay (200ms)
+		// must never invoke flushScan and bypass commitScanIntervalRatio.
+		for range 20 {
+			time.Sleep(15 * time.Millisecond)
+			synctest.Wait()
+			mu.Lock()
+			old := activityCh
+			activityCh = make(chan struct{})
+			mu.Unlock()
+			close(old)
+		}
+		if got := flushes.Load(); got != 0 {
+			t.Fatalf("flushes during transient idle bounces = %d, want 0", got)
+		}
+
+		// Once the guest stays continuously idle through flushDelay, the guard
+		// performs the deferred flush scan and enforces the memory limit.
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if exceeded := <-result; !exceeded {
+			t.Fatalf("run returned false after sustained idle over limit, want true")
+		}
+		if got := flushes.Load(); got != 1 {
+			t.Fatalf("flushes after sustained idle = %d, want 1", got)
+		}
+		if got := killed.Load(); got != 1 {
+			t.Fatalf("kill count = %d, want 1", got)
+		}
+	})
+}
+
+func TestMemoryGuardWakeDuringDeferredFlush(t *testing.T) {
+	t.Run("disable_limit_skips_flush", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var flushes, killed atomic.Int32
+			var lim, usedVal atomic.Uint64
+			lim.Store(100)
+			usedVal.Store(50)
+			wakeCh := make(chan struct{}, 1)
+			activityCh := make(chan struct{})
+
+			g := memoryGuard{
+				limitFn: lim.Load,
+				wakeCh:  wakeCh,
+				used:    usedVal.Load,
+				flushScan: func() {
+					flushes.Add(1)
+				},
+				flushDelay: func() time.Duration {
+					return 200 * time.Millisecond
+				},
+				idleActivity: func() (<-chan struct{}, bool) {
+					return activityCh, true
+				},
+				interval: 5 * time.Millisecond,
+				kill: func() {
+					killed.Add(1)
+				},
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan bool, 1)
+			go func() { result <- g.run(ctx) }()
+
+			// Wait until the guard has entered the deferred flush wait.
+			time.Sleep(10 * time.Millisecond)
+			synctest.Wait()
+
+			// Clearing the limit to 0 during deferFlush skips flushScan and parks.
+			usedVal.Store(200)
+			lim.Store(0)
+			wakeCh <- struct{}{}
+			time.Sleep(300 * time.Millisecond)
+			synctest.Wait()
+			if got := flushes.Load(); got != 0 {
+				t.Fatalf("flushes after clearing limit to 0 = %d, want 0", got)
+			}
+			if got := killed.Load(); got != 0 {
+				t.Fatalf("kills after clearing limit to 0 = %d, want 0", got)
+			}
+			cancel()
+			if exceeded := <-result; exceeded {
+				t.Fatal("run returned true after limit cleared to 0")
+			}
+		})
+	})
+
+	t.Run("lower_limit_flushes_and_kills", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var flushes, killed atomic.Int32
+			var lim, usedVal atomic.Uint64
+			lim.Store(100)
+			usedVal.Store(80)
+			wakeCh := make(chan struct{}, 1)
+			activityCh := make(chan struct{})
+
+			g := memoryGuard{
+				limitFn: lim.Load,
+				wakeCh:  wakeCh,
+				used:    usedVal.Load,
+				flushScan: func() {
+					flushes.Add(1)
+					usedVal.Store(85)
+				},
+				flushDelay: func() time.Duration {
+					return 200 * time.Millisecond
+				},
+				idleActivity: func() (<-chan struct{}, bool) {
+					return activityCh, true
+				},
+				interval: 5 * time.Millisecond,
+				kill: func() {
+					killed.Add(1)
+				},
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan bool, 1)
+			go func() { result <- g.run(ctx) }()
+
+			// Wait until the guard is parked in deferFlush.
+			time.Sleep(10 * time.Millisecond)
+			synctest.Wait()
+
+			// Lowering the limit below current usage triggers an immediate flushScan and kill.
+			lim.Store(80)
+			wakeCh <- struct{}{}
+			if exceeded := <-result; !exceeded {
+				t.Fatal("run returned false after lowering limit below usage")
+			}
+			if got := flushes.Load(); got != 1 {
+				t.Fatalf("flushes after lowering limit = %d, want 1", got)
+			}
+			if got := killed.Load(); got != 1 {
+				t.Fatalf("kills after lowering limit = %d, want 1", got)
+			}
+		})
 	})
 }

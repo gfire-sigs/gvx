@@ -31,8 +31,9 @@ var errNoAddressSpace = errors.New("hvf: the memory manager has no hvf address s
 // exact permissions over whole contiguous host ranges. Stage-2 regions of a
 // memory file stay mapped after Unmap, so MapFile and Unmap of such memory
 // change only Stage-1 tables. Unmap releases the region of any other file when
-// no mapping of the address space names it, which also frees its private copy
-// of read-only memory.
+// no mapping of the address space names it, except private read-only copies of
+// ImmutableReadOnlyFile owners (such as EROFS layers), which remain cached in
+// a bounded LRU pool across releases.
 //
 // The guest reaches only the memory that a Stage-1 descriptor names. Unmap and
 // each replacement of a mapping stop every vCPU that can hold the old
@@ -55,7 +56,7 @@ func newAddressSpace(vm *vmState) (*AddressSpace, error) {
 	if err := vm.retain(); err != nil {
 		return nil, err
 	}
-	pt, err := newStage1Tables(vm, vm.kernelTables())
+	pt, err := newStage1Tables(vm, vm.kernelTables(), vm.icGenPtr())
 	if err != nil {
 		vm.release()
 		return nil, err

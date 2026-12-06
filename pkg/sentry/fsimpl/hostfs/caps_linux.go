@@ -16,7 +16,11 @@
 
 package hostfs
 
-import "z.gfire.dev/gvx/internal/xsys/unix"
+import (
+	"errors"
+
+	"z.gfire.dev/gvx/internal/xsys/unix"
+)
 
 // platformCaps returns the capabilities of a Linux workspace volume. A Linux
 // volume keeps names case-sensitive and does not normalize Unicode, so the
@@ -24,7 +28,9 @@ import "z.gfire.dev/gvx/internal/xsys/unix"
 // host filesystem already permits renameat2, fallocate, and the descriptor
 // forms of the xattr calls. A writable workspace tries each call once on
 // temporary files, before the lockdown, because a few volumes refuse them.
-// A read-only workspace keeps the defaults, which it never uses.
+// A read-only workspace probes Fgetxattr on rootDir without writing any files
+// so volumes without user.* xattr support (such as NFSv3, tmpfs, or ext4 with
+// nouser_xattr) avoid wasted xattr calls on overlay copy-up.
 func platformCaps(host hostBackend, readOnly bool) WorkspaceCaps {
 	caps := WorkspaceCaps{
 		CaseSensitive:    true,
@@ -32,9 +38,19 @@ func platformCaps(host hostBackend, readOnly bool) WorkspaceCaps {
 		NativeRenameSwap: true,
 		NativeFallocate:  true,
 	}
-	if !readOnly {
-		probeLinuxCalls(host, &caps)
+	if readOnly {
+		if dirfd := int(host.rootDir()); dirfd >= 0 {
+			err := retryEINTR(func() error {
+				_, gerr := unix.Fgetxattr(dirfd, "user.gvx.probe", nil)
+				return gerr
+			})
+			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
+				caps.NativeXattr = false
+			}
+		}
+		return caps
 	}
+	probeLinuxCalls(host, &caps)
 	return caps
 }
 

@@ -405,17 +405,17 @@ func TestExecuteMappingsAdvanceTheCodeGeneration(t *testing.T) {
 	p := newTestPlatform(t, fb, Options{})
 	as := newTestAS(t, p)
 	mem := mustHost(t, fb, 2)
-	before := as.execGen.Load()
+	before := as.p.icGen.Load()
 	if err := as.mapHost(0x400000, mem[:pageSize], hostarch.ReadWrite); err != nil {
 		t.Fatal(err)
 	}
-	if as.execGen.Load() != before {
+	if as.p.icGen.Load() != before {
 		t.Error("a data mapping advanced the code generation")
 	}
 	if err := as.mapHost(0x401000, mem[pageSize:], hostarch.AccessType{Read: true, Execute: true}); err != nil {
 		t.Fatal(err)
 	}
-	if as.execGen.Load() == before {
+	if as.p.icGen.Load() == before {
 		t.Error("an executable mapping did not advance the code generation")
 	}
 }

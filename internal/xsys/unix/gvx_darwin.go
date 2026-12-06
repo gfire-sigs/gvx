@@ -136,6 +136,17 @@ const (
 	MADV_POPULATE_WRITE = 23
 	MADV_DONTFORK       = 10
 	MADV_REMOVE         = 9
+	MADV_ZERO           = 11
+
+	// Darwin mincore(2) per-page status flags from <sys/mman.h>.
+	MINCORE_INCORE           = 0x1
+	MINCORE_REFERENCED       = 0x2
+	MINCORE_MODIFIED         = 0x4
+	MINCORE_REFERENCED_OTHER = 0x8
+	MINCORE_MODIFIED_OTHER   = 0x10
+	MINCORE_PAGED_OUT        = 0x20
+	MINCORE_COPIED           = 0x40
+	MINCORE_ANONYMOUS        = 0x80
 
 	FALLOC_FL_KEEP_SIZE  = 0x1
 	FALLOC_FL_PUNCH_HOLE = 0x2
@@ -386,18 +397,22 @@ func Fallocate(fd int, mode uint32, off int64, length int64) error {
 	}
 }
 
+//go:uintptrescapes
 func Syscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err syscall.Errno) {
 	return Syscall6(trap, a1, a2, a3, 0, 0, 0)
 }
 
+//go:uintptrescapes
 func RawSyscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err syscall.Errno) {
 	return Syscall6(trap, a1, a2, a3, 0, 0, 0)
 }
 
+//go:uintptrescapes
 func RawSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno) {
 	return Syscall6(trap, a1, a2, a3, a4, a5, a6)
 }
 
+//go:uintptrescapes
 func Syscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno) {
 	switch trap {
 	case SYS_MMAP:

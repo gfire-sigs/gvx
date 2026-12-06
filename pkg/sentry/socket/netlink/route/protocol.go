@@ -17,6 +17,8 @@ package route
 
 import (
 	"bytes"
+	"maps"
+	"slices"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -77,6 +79,10 @@ func (p *Protocol) Receive(ctx context.Context, s *netlink.Socket, buf []byte) *
 
 // dumpLinks handles RTM_GETLINK dump requests.
 func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
+	return p.dumpLinksForStack(s.Stack(), msg, ms)
+}
+
+func (p *Protocol) dumpLinksForStack(stack inet.Stack, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	// NLM_F_DUMP + RTM_GETLINK messages are supposed to include an
 	// ifinfomsg. However, Linux <3.9 only checked for rtgenmsg, and some
 	// userspace applications (including glibc) still include rtgenmsg.
@@ -91,18 +97,60 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	// The RTM_GETLINK dump response is a set of messages each containing
 	// an InterfaceInfoMessage followed by a set of netlink attributes.
 
+	var family primitive.Uint8
+	_, _ = msg.GetData(&family)
+
+	var masterFilter uint32
+	var ifi linux.InterfaceInfoMessage
+	if attrs, ok := msg.GetData(&ifi); ok {
+		for !attrs.Empty() {
+			ahdr, value, rest, ok := attrs.ParseFirst()
+			if !ok {
+				return syserr.ErrInvalidArgument
+			}
+			attrs = rest
+			if ahdr.Type == linux.IFLA_MASTER {
+				val := nlmsg.BytesView(value)
+				m, ok := val.Uint32()
+				if !ok {
+					return syserr.ErrInvalidArgument
+				}
+				masterFilter = m
+			}
+		}
+	}
+
 	// We always send back an NLMSG_DONE.
 	ms.Multi = true
 
-	stack := s.Stack()
 	if stack == nil {
 		// No network devices.
 		return nil
 	}
 
 	ifaces := stack.Interfaces()
-	for _, idx := range stack.InterfaceIDs() {
-		p.addNewLinkMessageWithStats(ms, stack, idx, ifaces[idx])
+	ids := slices.Sorted(maps.Keys(ifaces))
+	if family == linux.AF_BRIDGE {
+		for _, idx := range ids {
+			iface := ifaces[idx]
+			if masterFilter != 0 && iface.Master != masterFilter {
+				continue
+			}
+			isolated, hairpin, isPort := bridgePortFlags(stack, idx)
+			if !isPort {
+				continue
+			}
+			addBridgePortLinkMessage(ms, idx, iface, isolated, hairpin)
+		}
+		return nil
+	}
+
+	for _, idx := range ids {
+		iface := ifaces[idx]
+		if masterFilter != 0 && iface.Master != masterFilter {
+			continue
+		}
+		p.addNewLinkMessageWithStats(ms, stack, idx, iface)
 	}
 
 	return nil
@@ -110,7 +158,10 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 
 // getLinks handles RTM_GETLINK requests.
 func (p *Protocol) getLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
-	stack := s.Stack()
+	return p.getLinkForStack(s.Stack(), msg, ms)
+}
+
+func (p *Protocol) getLinkForStack(stack inet.Stack, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	if stack == nil {
 		// No network devices.
 		return nil
@@ -159,7 +210,15 @@ func (p *Protocol) getLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 			return syserr.ErrInvalidArgument
 		}
 
-		p.addNewLinkMessageWithStats(ms, stack, idx, i)
+		if ifi.Family == linux.AF_BRIDGE {
+			isolated, hairpin, isPort := bridgePortFlags(stack, idx)
+			if !isPort {
+				return syserr.ErrInvalidArgument
+			}
+			addBridgePortLinkMessage(ms, idx, i, isolated, hairpin)
+		} else {
+			p.addNewLinkMessageWithStats(ms, stack, idx, i)
+		}
 		found = true
 		break
 	}
@@ -177,9 +236,6 @@ func (p *Protocol) newLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		return syserr.ErrProtocolNotSupported
 	}
 
-	if err := changeLinkInfo(ctx, s, msg); err != nil {
-		return err
-	}
 	return stack.SetInterface(ctx, msg)
 }
 
@@ -195,9 +251,6 @@ func (p *Protocol) setLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		return syserr.ErrInvalidArgument
 	}
 
-	if err := changeLinkInfo(ctx, s, msg); err != nil {
-		return err
-	}
 	return stack.SetInterface(ctx, msg)
 }
 
@@ -253,10 +306,10 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 	m.PutAttrString(linux.IFLA_IFNAME, i.Name)
 	m.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(i.MTU))
 
-	// IFLA_OPERSTATE is RFC 2863. Report IF_OPER_UP when IFF_UP is set,
+	// IFLA_OPERSTATE is RFC 2863. Report IF_OPER_UP when IFF_RUNNING is set,
 	// otherwise IF_OPER_DOWN.
 	operState := uint8(linux.IF_OPER_DOWN)
-	if i.Flags&linux.IFF_UP != 0 {
+	if i.Flags&linux.IFF_RUNNING != 0 {
 		operState = linux.IF_OPER_UP
 	}
 	m.PutAttr(linux.IFLA_OPERSTATE, primitive.AllocateUint8(linkOperState(i, operState)))

@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,8 +47,9 @@ const (
 	// MountTmpfs mounts a memory-backed tmpfs.
 	MountTmpfs MountKind = "tmpfs"
 	// MountOverlay mounts a copy-on-write overlay filesystem over an immutable
-	// read-only ext4lite base volume with either a persistent ext4lite upper
-	// volume or an ephemeral tmpfs upper layer.
+	// read-only lower layer (an ext4lite base volume or a host directory) with
+	// either a persistent ext4lite upper volume or an ephemeral tmpfs upper
+	// layer.
 	MountOverlay MountKind = "overlay"
 	// MountRPCFS identifies a client-served rpcfs proxy mount recorded in a
 	// checkpoint manifest.
@@ -67,6 +69,73 @@ const (
 	DriverHostfs MountDriver = "hostfs"
 )
 
+// SymlinkMode selects how hostfs stores guest-created symbolic links for a
+// host directory mount.
+type SymlinkMode string
+
+const (
+	// SymlinkVirtual stores every guest-created symbolic link only in
+	// .gvx_meta. It is the default when SymlinkMode is empty.
+	SymlinkVirtual SymlinkMode = "virtual"
+
+	// SymlinkContained materializes contained relative guest symbolic links on
+	// Unix hosts via symlinkat(2). Non-eligible targets and Windows hosts fall
+	// back to virtual entries in .gvx_meta.
+	SymlinkContained SymlinkMode = "contained"
+)
+
+func parseSymlinkMode(mode SymlinkMode) (SymlinkMode, error) {
+	switch mode {
+	case "", SymlinkVirtual:
+		return SymlinkVirtual, nil
+	case SymlinkContained:
+		return SymlinkContained, nil
+	default:
+		return "", fmt.Errorf("unsupported SymlinkMode %q (use %q or %q)", mode, SymlinkVirtual, SymlinkContained)
+	}
+}
+
+func hostfsSymlinkMode(mode SymlinkMode) hostfs.SymlinkMode {
+	if mode == SymlinkContained {
+		return hostfs.SymlinkContained
+	}
+	return hostfs.SymlinkVirtual
+}
+
+// HostPermMode selects how hostfs persists file permissions and ownership for
+// a host directory mount.
+type HostPermMode string
+
+const (
+	// HostPermVirtual keeps host files owner-only (0600/0700) and stores guest
+	// POSIX permissions, ownership, and metadata in .gvx_meta. It is the
+	// default when PermMode is empty.
+	HostPermVirtual HostPermMode = "virtual"
+
+	// HostPermHost passes guest file creation modes, chmod, and chown directly
+	// to the host Unix filesystem without reading or writing .gvx_meta.
+	// Unsupported on Windows and single-file mounts.
+	HostPermHost HostPermMode = "host"
+)
+
+func parseHostPermMode(mode HostPermMode) (HostPermMode, error) {
+	switch mode {
+	case "", HostPermVirtual:
+		return HostPermVirtual, nil
+	case HostPermHost:
+		return HostPermHost, nil
+	default:
+		return "", fmt.Errorf("unsupported PermMode %q (use %q or %q)", mode, HostPermVirtual, HostPermHost)
+	}
+}
+
+func hostfsPermMode(mode HostPermMode) hostfs.PermMode {
+	if mode == HostPermHost {
+		return hostfs.PermHost
+	}
+	return hostfs.PermVirtual
+}
+
 // Mount describes one extra guest mount. New opens the host directory or the
 // host file of a bind mount, or the image of a volume mount, before the host
 // lockdown.
@@ -75,6 +144,7 @@ type Mount struct {
 	Kind MountKind
 
 	// HostPath is the host directory or the host regular file of a bind
+	// mount, or the read-only host directory lower layer of a MountOverlay
 	// mount. A relative path is relative to the working directory of the host
 	// process. A file mount exposes only that file: the guest mount point is
 	// an empty regular file, and the parent directory and the sibling files
@@ -100,9 +170,11 @@ type Mount struct {
 	// ext4lite upper image file of a MountOverlay mount.
 	UpperImagePath string
 
-	// Driver selects the filesystem of a volume mount. The zero value selects
-	// ext4lite, except for a volume that exists only as a hostfs directory
-	// from an older release. That volume keeps using hostfs.
+	// Driver selects the filesystem of a volume mount or the lower layer of a
+	// MountOverlay mount. For a volume mount, the zero value selects ext4lite,
+	// except for a volume that exists only as a hostfs directory from an older
+	// release. For a MountOverlay mount, DriverHostfs selects a read-only host
+	// directory lower and DriverExt4lite selects an ext4lite base volume.
 	Driver MountDriver
 
 	// GuestPath is the absolute, clean mount point in the guest. It is not "/".
@@ -127,8 +199,35 @@ type Mount struct {
 	// CreateHostPathIfMissing creates the host directory of a bind mount when
 	// the path does not exist. New creates it before the host lockdown.
 	// Without it, a missing path is an error. It never creates a file, and it
-	// leaves an existing file or directory as it is.
+	// leaves an existing file or directory as it is. It does not create MetaDir.
 	CreateHostPathIfMissing bool
+
+	// MetaDir optionally stores hostfs .gvx_meta, .gvx_meta.lock, and staging
+	// files in an existing host directory outside the mounted workspace root.
+	// Valid only for directory bind mounts and DriverHostfs volumes. When empty
+	// or resolving to the mounted host directory itself, metadata lives in the
+	// workspace root. MetaDir must already exist as a directory and cannot be a
+	// filesystem root or overlap any mounted host path or another MetaDir.
+	// Multiple mounts of the same host directory (for example RO and RW) may
+	// share the same MetaDir; concurrent sandboxes sharing metadata for one
+	// host directory must supply the same MetaDir.
+	MetaDir string
+
+	// SymlinkMode selects how hostfs stores guest-created symbolic links for
+	// directory bind mounts and DriverHostfs volumes. Empty defaults to
+	// SymlinkVirtual (or SymlinkContained when PermMode is HostPermHost).
+	// Multiple mounts of the same host directory must agree on their effective
+	// SymlinkMode.
+	SymlinkMode SymlinkMode
+
+	// PermMode selects how hostfs persists file permissions and ownership for
+	// directory bind mounts and DriverHostfs volumes. Empty defaults to
+	// HostPermVirtual. HostPermHost writes modes and ownership directly to the
+	// host Unix filesystem without .gvx_meta, defaults SymlinkMode to
+	// SymlinkContained, is unsupported on Windows and single-file mounts, and
+	// cannot be combined with MetaDir or SymlinkVirtual. Multiple mounts of
+	// the same host directory must agree on their effective PermMode.
+	PermMode HostPermMode
 }
 
 type cappedVolumeBinding struct {
@@ -155,6 +254,10 @@ func overlayUpperUniqueID(guestPath string) string {
 
 func (m Mount) hasOverlayUpper() bool {
 	return m.UpperVolumeName != "" || m.UpperImagePath != ""
+}
+
+func (m Mount) isOverlayHostLower() bool {
+	return m.Kind == MountOverlay && m.HostPath != ""
 }
 
 func (m Mount) overlayUpperMount() Mount {
@@ -256,9 +359,11 @@ func isHostPathSource(src string) bool {
 // ParseMount parses the value of a --mount flag. The keys are type (bind,
 // volume, tmpfs, or overlay; volume when absent), src or source, dst,
 // destination, or target, upper, readonly or ro, size, ephemeral, tmpfs-size,
-// and driver. A bind source must already exist. A volume or overlay source
-// with a path separator sets ImagePath; any other volume or overlay source is
-// a volume name.
+// and driver. A bind source must already exist. A volume source with a path
+// separator sets ImagePath; any other volume source is a volume name. An
+// overlay source with driver=hostfs, a trailing path separator, or an existing
+// host directory sets HostPath; otherwise a path separator sets ImagePath and
+// any other source is a volume name.
 func ParseMount(spec string) (Mount, error) {
 	fields, err := csv.NewReader(strings.NewReader(spec)).Read()
 	if err != nil {
@@ -276,6 +381,12 @@ func ParseMount(spec string) (Mount, error) {
 		ephemeral     bool
 		seenEphemeral bool
 		driver        string
+		symlinks      string
+		hasSymlinks   bool
+		perms         string
+		hasPerms      bool
+		metaDir       string
+		hasMetaDir    bool
 		readOnly      bool
 	)
 	for _, field := range fields {
@@ -321,6 +432,41 @@ func ParseMount(spec string) (Mount, error) {
 			tmpfsSize = value
 		case "driver":
 			driver = strings.ToLower(strings.TrimSpace(value))
+		case "symlinks":
+			if hasSymlinks {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate symlinks option", spec)
+			}
+			val := strings.ToLower(strings.TrimSpace(value))
+			if !hasValue || val == "" {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks requires a value", spec)
+			}
+			if _, serr := parseSymlinkMode(SymlinkMode(val)); serr != nil {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: %w", spec, serr)
+			}
+			hasSymlinks = true
+			symlinks = val
+		case "perms":
+			if hasPerms {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate perms option", spec)
+			}
+			val := strings.ToLower(strings.TrimSpace(value))
+			if !hasValue || val == "" {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms requires a value", spec)
+			}
+			if _, perr := parseHostPermMode(HostPermMode(val)); perr != nil {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: %w", spec, perr)
+			}
+			hasPerms = true
+			perms = val
+		case "meta-dir":
+			if hasMetaDir {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate meta-dir option", spec)
+			}
+			if !hasValue || strings.TrimSpace(value) == "" {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: meta-dir requires a value", spec)
+			}
+			hasMetaDir = true
+			metaDir = value
 		default:
 			return Mount{}, fmt.Errorf("gvx: invalid mount %q: unsupported key %q", spec, key)
 		}
@@ -333,7 +479,7 @@ func ParseMount(spec string) (Mount, error) {
 	default:
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: unsupported driver %q (use ext4lite or hostfs)", spec, driver)
 	}
-	if driver != "" && kind != MountVolume && !(kind == MountOverlay && MountDriver(driver) == DriverExt4lite) {
+	if driver != "" && kind != MountVolume && kind != MountOverlay {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: driver=%s is unsupported for type=%s", spec, driver, kind)
 	}
 	if hasUpper && kind != MountOverlay {
@@ -348,7 +494,35 @@ func ParseMount(spec string) (Mount, error) {
 	if (hasVolSize || ephemeral) && MountDriver(driver) == DriverHostfs {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: size and ephemeral require driver=ext4lite", spec)
 	}
-	m := Mount{Kind: kind, GuestPath: dst, ReadOnly: readOnly, Driver: MountDriver(driver), Ephemeral: ephemeral}
+	if hasSymlinks || hasPerms || hasMetaDir {
+		switch kind {
+		case MountBind:
+		case MountVolume:
+			if ephemeral || hasVolSize || (driver != "" && MountDriver(driver) != DriverHostfs) {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
+			}
+		default:
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
+		}
+	}
+	if HostPermMode(perms) == HostPermHost {
+		if hasMetaDir {
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms=host cannot be combined with meta-dir", spec)
+		}
+		if SymlinkMode(symlinks) == SymlinkVirtual {
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms=host cannot be combined with symlinks=virtual", spec)
+		}
+	}
+	m := Mount{
+		Kind:        kind,
+		GuestPath:   dst,
+		ReadOnly:    readOnly,
+		Driver:      MountDriver(driver),
+		Ephemeral:   ephemeral,
+		MetaDir:     metaDir,
+		SymlinkMode: SymlinkMode(symlinks),
+		PermMode:    HostPermMode(perms),
+	}
 	if hasVolSize {
 		sz, sizeErr := parseVolumeSize(volSize)
 		if sizeErr != nil {
@@ -384,6 +558,9 @@ func ParseMount(spec string) (Mount, error) {
 			if m.Driver == DriverHostfs {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: driver=hostfs needs a volume name; use type=bind for a host directory", spec)
 			}
+			if hasSymlinks || hasPerms || hasMetaDir {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
+			}
 			m.ImagePath = src
 			return m, nil
 		}
@@ -398,16 +575,39 @@ func ParseMount(spec string) (Mount, error) {
 		if src == "" {
 			return Mount{}, fmt.Errorf("gvx: invalid mount %q: src is required for type=overlay", spec)
 		}
-		if isHostPathSource(src) {
-			if strings.HasSuffix(src, "/") || strings.HasSuffix(src, `\`) {
-				return Mount{}, fmt.Errorf("gvx: invalid mount %q: lower image path %q must name a file", spec, src)
+		switch m.Driver {
+		case DriverHostfs:
+			if !isHostPathSource(src) {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: driver=hostfs on type=overlay requires a host directory path", spec)
 			}
-			m.ImagePath = src
-		} else {
-			if !volumeNamePattern.MatchString(src) {
-				return Mount{}, fmt.Errorf("gvx: invalid mount %q: invalid volume name %q", spec, src)
+			m.HostPath = src
+		case DriverExt4lite:
+			if isHostPathSource(src) {
+				if strings.HasSuffix(src, "/") || strings.HasSuffix(src, `\`) {
+					return Mount{}, fmt.Errorf("gvx: invalid mount %q: lower image path %q must name a file", spec, src)
+				}
+				m.ImagePath = src
+			} else {
+				if !volumeNamePattern.MatchString(src) {
+					return Mount{}, fmt.Errorf("gvx: invalid mount %q: invalid volume name %q", spec, src)
+				}
+				m.VolumeName = src
 			}
-			m.VolumeName = src
+		default:
+			if isHostPathSource(src) {
+				if strings.HasSuffix(src, "/") || strings.HasSuffix(src, `\`) {
+					m.HostPath = src
+				} else if info, statErr := os.Stat(src); statErr == nil && info.IsDir() {
+					m.HostPath = src
+				} else {
+					m.ImagePath = src
+				}
+			} else {
+				if !volumeNamePattern.MatchString(src) {
+					return Mount{}, fmt.Errorf("gvx: invalid mount %q: invalid volume name %q", spec, src)
+				}
+				m.VolumeName = src
+			}
 		}
 		if hasUpper {
 			if upper == "" {
@@ -563,7 +763,42 @@ func parseVolumeSize(s string) (int64, error) {
 // ErrInvalidConfig.
 func (c *Config) validateMounts() error {
 	guestPaths := make(map[string]struct{}, len(c.Mounts)+1)
+	if c.WorkspaceMetaDir != "" && c.WorkspacePath == "" {
+		return fmt.Errorf("%w: WorkspaceMetaDir requires WorkspacePath", ErrInvalidConfig)
+	}
+	if c.WorkspaceSymlinkMode != "" {
+		if c.WorkspacePath == "" {
+			return fmt.Errorf("%w: WorkspaceSymlinkMode requires WorkspacePath", ErrInvalidConfig)
+		}
+		if _, err := parseSymlinkMode(c.WorkspaceSymlinkMode); err != nil {
+			return fmt.Errorf("%w: WorkspaceSymlinkMode: %w", ErrInvalidConfig, err)
+		}
+	}
+	if c.WorkspacePermMode != "" {
+		if c.WorkspacePath == "" {
+			return fmt.Errorf("%w: WorkspacePermMode requires WorkspacePath", ErrInvalidConfig)
+		}
+		if _, err := parseHostPermMode(c.WorkspacePermMode); err != nil {
+			return fmt.Errorf("%w: WorkspacePermMode: %w", ErrInvalidConfig, err)
+		}
+		if c.WorkspacePermMode == HostPermHost {
+			if runtime.GOOS == "windows" {
+				return fmt.Errorf("%w: WorkspacePermMode %q is unsupported on Windows", ErrInvalidConfig, HostPermHost)
+			}
+			if c.WorkspaceMetaDir != "" {
+				return fmt.Errorf("%w: WorkspacePermMode %q cannot be combined with WorkspaceMetaDir", ErrInvalidConfig, HostPermHost)
+			}
+			if c.WorkspaceSymlinkMode == SymlinkVirtual {
+				return fmt.Errorf("%w: WorkspacePermMode %q cannot be combined with WorkspaceSymlinkMode %q", ErrInvalidConfig, HostPermHost, SymlinkVirtual)
+			}
+		}
+	}
 	if c.WorkspacePath != "" {
+		if c.WorkspaceMetaDir != "" {
+			if err := validateMetaDir(c.WorkspaceMetaDir); err != nil {
+				return fmt.Errorf("%w: WorkspaceMetaDir: %w", ErrInvalidConfig, err)
+			}
+		}
 		guestPaths[workspaceGuestPath] = struct{}{}
 	}
 	hasCheckpointDir := strings.TrimSpace(c.CheckpointDir) != ""
@@ -699,6 +934,15 @@ func (c *Config) validateVolumeConflicts(rootImg string) error {
 				}
 				continue
 			}
+			if m.MetaDir != "" {
+				return fmt.Errorf("%w: volume %s uses driver %q, which does not support MetaDir", ErrInvalidConfig, m.volumeLabel(), driver)
+			}
+			if m.SymlinkMode != "" {
+				return fmt.Errorf("%w: volume %s uses driver %q, which does not support SymlinkMode", ErrInvalidConfig, m.volumeLabel(), driver)
+			}
+			if m.PermMode != "" {
+				return fmt.Errorf("%w: volume %s uses driver %q, which does not support PermMode", ErrInvalidConfig, m.volumeLabel(), driver)
+			}
 			img, err := c.volumeImagePathWithMigrate(m, false)
 			if err != nil {
 				continue
@@ -713,9 +957,13 @@ func (c *Config) validateVolumeConflicts(rootImg string) error {
 				}
 			}
 		case MountOverlay:
-			lowerImg, err := c.volumeImagePathWithMigrate(m, false)
-			if err != nil {
-				continue
+			var lowerImg string
+			if !m.isOverlayHostLower() {
+				var err error
+				lowerImg, err = c.volumeImagePathWithMigrate(m, false)
+				if err != nil {
+					continue
+				}
 			}
 			if m.hasOverlayUpper() {
 				upperMount := m.overlayUpperMount()
@@ -723,15 +971,24 @@ func (c *Config) validateVolumeConflicts(rootImg string) error {
 				if err != nil {
 					continue
 				}
-				if lowerImg == upperImg {
+				if m.isOverlayHostLower() {
+					if absLower, aErr := filepath.Abs(m.HostPath); aErr == nil {
+						if sameHostPath(absLower, upperImg) || hostPathContainsStrict(absLower, upperImg) {
+							return fmt.Errorf("%w: overlay upper %s must not lie inside read-only host lower %q", ErrInvalidConfig, upperMount.volumeLabel(), m.HostPath)
+						}
+					}
+				}
+				if lowerImg != "" && lowerImg == upperImg {
 					return fmt.Errorf("%w: overlay volume %s is mounted twice as lower and upper", ErrInvalidConfig, upperMount.volumeLabel())
 				}
 				if err := checkRW(upperImg, upperMount.volumeLabel()); err != nil {
 					return err
 				}
 			}
-			if err := checkRO(lowerImg, m.volumeLabel(), 0); err != nil {
-				return err
+			if lowerImg != "" {
+				if err := checkRO(lowerImg, m.volumeLabel(), 0); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -777,11 +1034,64 @@ func (m Mount) validate() error {
 	if m.CreateHostPathIfMissing && m.Kind != MountBind {
 		return errors.New("CreateHostPathIfMissing applies to bind mounts only")
 	}
+	if m.MetaDir != "" {
+		switch m.Kind {
+		case MountBind:
+		case MountVolume:
+			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+				return errors.New("MetaDir applies to directory bind mounts and hostfs volumes only")
+			}
+		default:
+			return errors.New("MetaDir applies to directory bind mounts and hostfs volumes only")
+		}
+		if err := validateMetaDir(m.MetaDir); err != nil {
+			return err
+		}
+	}
+	if m.SymlinkMode != "" {
+		if _, err := parseSymlinkMode(m.SymlinkMode); err != nil {
+			return err
+		}
+		switch m.Kind {
+		case MountBind:
+		case MountVolume:
+			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+				return errors.New("SymlinkMode applies to directory bind mounts and hostfs volumes only")
+			}
+		default:
+			return errors.New("SymlinkMode applies to directory bind mounts and hostfs volumes only")
+		}
+	}
+	if m.PermMode != "" {
+		if _, err := parseHostPermMode(m.PermMode); err != nil {
+			return err
+		}
+		switch m.Kind {
+		case MountBind:
+		case MountVolume:
+			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+				return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
+			}
+		default:
+			return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
+		}
+		if m.PermMode == HostPermHost {
+			if runtime.GOOS == "windows" {
+				return fmt.Errorf("PermMode %q is unsupported on Windows", HostPermHost)
+			}
+			if m.MetaDir != "" {
+				return fmt.Errorf("PermMode %q cannot be combined with MetaDir", HostPermHost)
+			}
+			if m.SymlinkMode == SymlinkVirtual {
+				return fmt.Errorf("PermMode %q cannot be combined with SymlinkMode %q", HostPermHost, SymlinkVirtual)
+			}
+		}
+	}
 	if m.hasOverlayUpper() && m.Kind != MountOverlay {
 		return errors.New("UpperVolumeName and UpperImagePath apply to overlay mounts only")
 	}
-	if m.Driver != "" && m.Kind != MountVolume && !(m.Kind == MountOverlay && m.Driver == DriverExt4lite) {
-		return errors.New("Driver applies to volume mounts only")
+	if m.Driver != "" && m.Kind != MountVolume && m.Kind != MountOverlay {
+		return errors.New("Driver applies to volume and overlay mounts only")
 	}
 	switch m.Kind {
 	case MountBind:
@@ -815,17 +1125,39 @@ func (m Mount) validate() error {
 		}
 	case MountOverlay:
 		if m.HostPath != "" {
-			return errors.New("an overlay mount takes no HostPath")
-		}
-		if m.ImagePath != "" {
-			if m.VolumeName != "" {
-				return errors.New("an overlay mount takes VolumeName or ImagePath for lower base, not both")
+			if m.VolumeName != "" || m.ImagePath != "" {
+				return errors.New("an overlay mount takes HostPath, VolumeName, or ImagePath for lower base, not multiple")
 			}
-			if strings.HasSuffix(m.ImagePath, "/") || strings.HasSuffix(m.ImagePath, `\`) {
-				return fmt.Errorf("overlay lower image path %q must name a file", m.ImagePath)
+			if m.Driver != "" && m.Driver != DriverHostfs {
+				return fmt.Errorf("an overlay mount with HostPath needs driver %q, not %q", DriverHostfs, m.Driver)
 			}
-		} else if !volumeNamePattern.MatchString(m.VolumeName) {
-			return fmt.Errorf("invalid volume name %q", m.VolumeName)
+			kind, err := classifyHostPath(m.HostPath)
+			switch {
+			case err != nil:
+				return fmt.Errorf("overlay lower host directory %q: %w", m.HostPath, err)
+			case kind == hostPathMissing:
+				return fmt.Errorf("overlay lower host directory %q does not exist", m.HostPath)
+			case kind != hostPathDir:
+				return fmt.Errorf("overlay lower %q must be a directory", m.HostPath)
+			}
+		} else {
+			switch m.Driver {
+			case "", DriverExt4lite:
+			case DriverHostfs:
+				return errors.New("an overlay mount with driver=hostfs requires HostPath")
+			default:
+				return fmt.Errorf("unsupported overlay driver %q (use %q or %q)", m.Driver, DriverExt4lite, DriverHostfs)
+			}
+			if m.ImagePath != "" {
+				if m.VolumeName != "" {
+					return errors.New("an overlay mount takes VolumeName or ImagePath for lower base, not both")
+				}
+				if strings.HasSuffix(m.ImagePath, "/") || strings.HasSuffix(m.ImagePath, `\`) {
+					return fmt.Errorf("overlay lower image path %q must name a file", m.ImagePath)
+				}
+			} else if !volumeNamePattern.MatchString(m.VolumeName) {
+				return fmt.Errorf("invalid volume name %q", m.VolumeName)
+			}
 		}
 		if m.UpperImagePath != "" && m.UpperVolumeName != "" {
 			return errors.New("an overlay mount takes UpperVolumeName or UpperImagePath, not both")
@@ -869,8 +1201,101 @@ func (m Mount) validateBindSource() error {
 		return fmt.Errorf("bind source %q: %w", m.HostPath, err)
 	case kind == hostPathMissing && !m.CreateHostPathIfMissing:
 		return fmt.Errorf("bind source %q does not exist", m.HostPath)
+	case kind == hostPathFile && m.MetaDir != "":
+		return fmt.Errorf("bind source %q is a regular file: MetaDir applies to directory mounts only", m.HostPath)
+	case kind == hostPathFile && m.SymlinkMode != "":
+		return fmt.Errorf("bind source %q is a regular file: SymlinkMode applies to directory mounts only", m.HostPath)
+	case kind == hostPathFile && m.PermMode != "":
+		return fmt.Errorf("bind source %q is a regular file: PermMode applies to directory mounts only", m.HostPath)
 	}
 	return nil
+}
+
+func validateMetaDir(metaDir string) error {
+	abs, err := filepath.Abs(metaDir)
+	if err != nil {
+		return fmt.Errorf("resolve MetaDir %q: %w", metaDir, err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return fmt.Errorf("MetaDir %q: %w", metaDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("MetaDir %q must be a directory", metaDir)
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("resolve symlinks for MetaDir %q: %w", metaDir, err)
+	}
+	real = filepath.Clean(real)
+	if filepath.Dir(real) == real {
+		return fmt.Errorf("MetaDir %q must not be a filesystem root", metaDir)
+	}
+	return nil
+}
+
+func stripWindowsExtendedPrefix(p string) string {
+	if runtime.GOOS != "windows" {
+		return p
+	}
+	if rest, ok := strings.CutPrefix(p, `\\?\UNC\`); ok {
+		return `\\` + rest
+	}
+	if rest, ok := strings.CutPrefix(p, `\\?\`); ok {
+		return rest
+	}
+	return p
+}
+
+func canonicalHostPath(p string) string {
+	resolved := stripWindowsExtendedPrefix(resolveSymlinkPrefix(filepath.Clean(p)))
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(resolved)
+	}
+	return resolved
+}
+
+func sameHostPath(a, b string) bool {
+	if ai, errA := os.Stat(a); errA == nil {
+		if bi, errB := os.Stat(b); errB == nil {
+			return os.SameFile(ai, bi)
+		}
+	}
+	return canonicalHostPath(a) == canonicalHostPath(b)
+}
+
+// hostPathContainsStrict reports whether child lies strictly beneath parent,
+// combining physical filesystem identity (os.SameFile ancestor walk) with
+// lexical containment for not-yet-created path tails.
+func hostPathContainsStrict(parent, child string) bool {
+	if sameHostPath(parent, child) {
+		return false
+	}
+	resolvedParent := resolveSymlinkPrefix(filepath.Clean(parent))
+	resolvedChild := resolveSymlinkPrefix(filepath.Clean(child))
+	if parentInfo, err := os.Stat(resolvedParent); err == nil {
+		cur := resolvedChild
+		for {
+			next := filepath.Dir(cur)
+			if next == cur {
+				break
+			}
+			cur = next
+			if curInfo, serr := os.Stat(cur); serr == nil && os.SameFile(parentInfo, curInfo) {
+				return true
+			}
+		}
+	}
+	p := canonicalHostPath(resolvedParent)
+	c := canonicalHostPath(resolvedChild)
+	if p == c {
+		return false
+	}
+	rel, err := filepath.Rel(p, c)
+	if err != nil || rel == "." || rel == ".." {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // hostPathKind is the type of a host path that a bind mount names.
@@ -935,6 +1360,9 @@ func (c Config) hasHostDirs() bool {
 		switch {
 		case m.Kind == MountTmpfs:
 		case m.Kind == MountOverlay:
+			if m.isOverlayHostLower() {
+				return true
+			}
 		case m.Kind == MountVolume && m.Driver != DriverHostfs:
 		default:
 			return true
@@ -973,26 +1401,37 @@ func IssueBindAttachToken(hostPath string, readOnly bool) (string, error) {
 func (c Config) mountList() []Mount {
 	list := make([]Mount, 0, len(c.Mounts)+1)
 	if c.WorkspacePath != "" {
-		list = append(list, Mount{Kind: MountBind, HostPath: c.WorkspacePath, GuestPath: workspaceGuestPath, ReadOnly: c.WorkspaceReadOnly})
+		list = append(list, Mount{
+			Kind:        MountBind,
+			HostPath:    c.WorkspacePath,
+			GuestPath:   workspaceGuestPath,
+			ReadOnly:    c.WorkspaceReadOnly,
+			MetaDir:     c.WorkspaceMetaDir,
+			SymlinkMode: c.WorkspaceSymlinkMode,
+			PermMode:    c.WorkspacePermMode,
+		})
 	}
 	return append(list, c.Mounts...)
 }
 
 // workspaceKey identifies a hostfs workspace. A file mount and a directory
-// mount of its parent are different workspaces.
+// mount of its parent are different workspaces, and stateless IgnoreMeta or
+// PermHost mounts never share a workspace with metadata-backed mounts.
 type workspaceKey struct {
-	path     string
-	file     bool
-	readOnly bool
+	path       string
+	file       bool
+	readOnly   bool
+	ignoreMeta bool
+	permMode   HostPermMode
 }
 
 // newWorkspaceKey returns the key of a host path. It resolves symbolic links
 // when it can, so two names of one path share a key.
-func newWorkspaceKey(hostPath string, file, readOnly bool) workspaceKey {
+func newWorkspaceKey(hostPath string, file, readOnly, ignoreMeta bool, permMode HostPermMode) workspaceKey {
 	if resolved, err := filepath.EvalSymlinks(hostPath); err == nil {
 		hostPath = resolved
 	}
-	return workspaceKey{path: hostPath, file: file, readOnly: readOnly}
+	return workspaceKey{path: hostPath, file: file, readOnly: readOnly, ignoreMeta: ignoreMeta, permMode: permMode}
 }
 
 // openMounts prepares the host paths, opens one hostfs workspace for each
@@ -1028,8 +1467,235 @@ func checkNoLegacyHostfsVolume(m Mount, image string) error {
 	return nil
 }
 
+func (s *Sandbox) resolveHostPathCandidate(m Mount) (string, bool, error) {
+	if m.Kind == MountVolume {
+		root, err := s.cfg.volumeRoot()
+		if err != nil {
+			return "", false, fmt.Errorf("gvx: locate the volume directory: %w", err)
+		}
+		return filepath.Join(root, m.VolumeName), false, nil
+	}
+	abs, err := filepath.Abs(m.HostPath)
+	if err != nil {
+		return "", false, fmt.Errorf("gvx: resolve bind source %q: %w", m.HostPath, err)
+	}
+	kind, err := classifyHostPath(abs)
+	if err != nil {
+		return "", false, fmt.Errorf("gvx: bind source %q: %w", abs, err)
+	}
+	if kind == hostPathFile {
+		resolved, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return "", false, fmt.Errorf("gvx: resolve bind source %q: %w", abs, err)
+		}
+		return resolved, true, nil
+	}
+	return abs, false, nil
+}
+
+// validateHostMountPlacements verifies all hostfs mounts and their MetaDir
+// placements before any missing host directory is created on disk. It returns
+// the normalized per-mount MetaDir (empty when default/same-dir) indexed by
+// mountList position.
+func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, error) {
+	type hostMountPlacement struct {
+		guestPath   string
+		hostPath    string
+		isFile      bool
+		ignoreMeta  bool
+		usesMeta    bool
+		metaPath    string // resolved external MetaDir, or "" when in-workspace
+		effMeta     string // metaPath when non-empty, else hostPath
+		symlinkMode SymlinkMode
+		permMode    HostPermMode
+	}
+	type overlayUpperPlacement struct {
+		guestPath string
+		label     string
+		imagePath string
+	}
+	var placements []hostMountPlacement
+	var overlayUppers []overlayUpperPlacement
+	normMeta := make(map[int]string)
+
+	for i, m := range mounts {
+		switch {
+		case m.Kind == MountTmpfs:
+			continue
+		case m.Kind == MountOverlay:
+			if m.hasOverlayUpper() {
+				upperMount := m.overlayUpperMount()
+				if upperImg, uErr := s.cfg.volumeImagePathWithMigrate(upperMount, false); uErr == nil {
+					overlayUppers = append(overlayUppers, overlayUpperPlacement{
+						guestPath: m.GuestPath,
+						label:     upperMount.volumeLabel(),
+						imagePath: upperImg,
+					})
+				}
+			}
+			if !m.isOverlayHostLower() {
+				continue
+			}
+		case m.Kind == MountVolume:
+			driver, err := s.cfg.resolveVolumeDriverWithMigrate(m, false)
+			if err != nil {
+				return nil, err
+			}
+			if (m.SizeBytes > 0 || m.Ephemeral) && driver != DriverExt4lite {
+				return nil, fmt.Errorf("gvx: volume %s uses driver %q, which does not support size or ephemeral: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
+			if m.MetaDir != "" && driver != DriverHostfs {
+				return nil, fmt.Errorf("gvx: volume %s uses driver %q, which does not support MetaDir: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
+			if m.SymlinkMode != "" && driver != DriverHostfs {
+				return nil, fmt.Errorf("gvx: volume %s uses driver %q, which does not support SymlinkMode: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
+			if m.PermMode != "" && driver != DriverHostfs {
+				return nil, fmt.Errorf("gvx: volume %s uses driver %q, which does not support PermMode: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
+			if driver == DriverExt4lite {
+				continue
+			}
+		}
+
+		hostPath, isFile, err := s.resolveHostPathCandidate(m)
+		if err != nil {
+			return nil, err
+		}
+		if isFile && m.GuestPath == workspaceGuestPath && s.cfg.WorkspacePath != "" {
+			return nil, fmt.Errorf("gvx: WorkspacePath %q is a file: it must be a directory: %w", hostPath, ErrInvalidConfig)
+		}
+		if isFile && m.MetaDir != "" {
+			return nil, fmt.Errorf("gvx: mount %s is a regular file and does not support MetaDir: %w", m.GuestPath, ErrInvalidConfig)
+		}
+		if isFile && m.SymlinkMode != "" {
+			return nil, fmt.Errorf("gvx: mount %s is a regular file and does not support SymlinkMode: %w", m.GuestPath, ErrInvalidConfig)
+		}
+		if isFile && m.PermMode != "" {
+			return nil, fmt.Errorf("gvx: mount %s is a regular file and does not support PermMode: %w", m.GuestPath, ErrInvalidConfig)
+		}
+		effPermMode, err := parseHostPermMode(m.PermMode)
+		if err != nil {
+			return nil, fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+		}
+		if effPermMode == HostPermHost {
+			if runtime.GOOS == "windows" {
+				return nil, fmt.Errorf("gvx: mount %s: PermMode %q is unsupported on Windows: %w", m.GuestPath, HostPermHost, ErrInvalidConfig)
+			}
+			if m.MetaDir != "" {
+				return nil, fmt.Errorf("gvx: mount %s: PermMode %q cannot be combined with MetaDir: %w", m.GuestPath, HostPermHost, ErrInvalidConfig)
+			}
+			if m.SymlinkMode == SymlinkVirtual {
+				return nil, fmt.Errorf("gvx: mount %s: PermMode %q cannot be combined with SymlinkMode %q: %w", m.GuestPath, HostPermHost, SymlinkVirtual, ErrInvalidConfig)
+			}
+		}
+		effSymlinkMode, err := parseSymlinkMode(m.SymlinkMode)
+		if err != nil {
+			return nil, fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+		}
+		if effPermMode == HostPermHost && m.SymlinkMode == "" {
+			effSymlinkMode = SymlinkContained
+		}
+
+		metaPath := ""
+		if m.MetaDir != "" {
+			if err := validateMetaDir(m.MetaDir); err != nil {
+				return nil, fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+			}
+			absMeta, err := filepath.Abs(m.MetaDir)
+			if err != nil {
+				return nil, fmt.Errorf("gvx: mount %s: resolve MetaDir %q: %w: %w", m.GuestPath, m.MetaDir, err, ErrInvalidConfig)
+			}
+			candMeta := resolveSymlinkPrefix(filepath.Clean(absMeta))
+			if !sameHostPath(hostPath, candMeta) {
+				if hostPathContainsStrict(hostPath, candMeta) {
+					return nil, fmt.Errorf("gvx: mount %s: MetaDir %q must not lie inside host path %q: %w", m.GuestPath, m.MetaDir, hostPath, ErrInvalidConfig)
+				}
+				if hostPathContainsStrict(candMeta, hostPath) {
+					return nil, fmt.Errorf("gvx: mount %s: MetaDir %q must not be an ancestor of host path %q: %w", m.GuestPath, m.MetaDir, hostPath, ErrInvalidConfig)
+				}
+				metaPath = candMeta
+			}
+		}
+		effMeta := hostPath
+		if metaPath != "" {
+			effMeta = metaPath
+		}
+
+		ignoreMeta := m.isOverlayHostLower()
+		usesMeta := !ignoreMeta && effPermMode != HostPermHost
+		if ignoreMeta && isFile {
+			return nil, fmt.Errorf("gvx: overlay lower %q must be a directory: %w", hostPath, ErrInvalidConfig)
+		}
+		for _, prev := range placements {
+			if !isFile && !prev.isFile && !ignoreMeta && !prev.ignoreMeta {
+				sameHost := sameHostPath(hostPath, prev.hostPath)
+				if sameHost && effPermMode != prev.permMode {
+					return nil, fmt.Errorf("gvx: mounts %s and %s share host path %q with conflicting PermMode settings: %w", prev.guestPath, m.GuestPath, hostPath, ErrInvalidConfig)
+				}
+				if sameHost && effSymlinkMode != prev.symlinkMode {
+					return nil, fmt.Errorf("gvx: mounts %s and %s share host path %q with conflicting SymlinkMode settings: %w", prev.guestPath, m.GuestPath, hostPath, ErrInvalidConfig)
+				}
+				if usesMeta && prev.usesMeta {
+					sameEff := sameHostPath(effMeta, prev.effMeta)
+					if sameHost && !sameEff {
+						return nil, fmt.Errorf("gvx: mounts %s and %s share host path %q with conflicting MetaDir settings: %w", prev.guestPath, m.GuestPath, hostPath, ErrInvalidConfig)
+					}
+					if !sameHost && sameEff {
+						return nil, fmt.Errorf("gvx: mounts %s and %s target distinct host directories with the same metadata directory: %w", prev.guestPath, m.GuestPath, ErrInvalidConfig)
+					}
+				}
+			}
+			if metaPath != "" {
+				if sameHostPath(metaPath, prev.hostPath) || hostPathContainsStrict(prev.hostPath, metaPath) || hostPathContainsStrict(metaPath, prev.hostPath) {
+					return nil, fmt.Errorf("gvx: mount %s MetaDir %q overlaps mount %s host path: %w", m.GuestPath, m.MetaDir, prev.guestPath, ErrInvalidConfig)
+				}
+				if prev.metaPath != "" && (hostPathContainsStrict(prev.metaPath, metaPath) || hostPathContainsStrict(metaPath, prev.metaPath)) {
+					return nil, fmt.Errorf("gvx: mount %s MetaDir %q overlaps mount %s MetaDir: %w", m.GuestPath, m.MetaDir, prev.guestPath, ErrInvalidConfig)
+				}
+			}
+			if prev.metaPath != "" {
+				if sameHostPath(prev.metaPath, hostPath) || hostPathContainsStrict(hostPath, prev.metaPath) || hostPathContainsStrict(prev.metaPath, hostPath) {
+					return nil, fmt.Errorf("gvx: mount %s host path %q overlaps mount %s MetaDir: %w", m.GuestPath, hostPath, prev.guestPath, ErrInvalidConfig)
+				}
+			}
+		}
+
+		placements = append(placements, hostMountPlacement{
+			guestPath:   m.GuestPath,
+			hostPath:    hostPath,
+			isFile:      isFile,
+			ignoreMeta:  ignoreMeta,
+			usesMeta:    usesMeta,
+			metaPath:    metaPath,
+			effMeta:     effMeta,
+			symlinkMode: effSymlinkMode,
+			permMode:    effPermMode,
+		})
+		normMeta[i] = metaPath
+	}
+	// Reject any overlay upper image that lies inside a read-only overlay host
+	// lower directory or inside any mount's external MetaDir.
+	for _, up := range overlayUppers {
+		for _, pl := range placements {
+			if pl.ignoreMeta && (sameHostPath(pl.hostPath, up.imagePath) || hostPathContainsStrict(pl.hostPath, up.imagePath)) {
+				return nil, fmt.Errorf("gvx: overlay %s upper %s must not lie inside read-only host lower %q (%s): %w", up.guestPath, up.label, pl.hostPath, pl.guestPath, ErrInvalidConfig)
+			}
+			if pl.metaPath != "" && (sameHostPath(pl.metaPath, up.imagePath) || hostPathContainsStrict(pl.metaPath, up.imagePath)) {
+				return nil, fmt.Errorf("gvx: overlay %s upper %s overlaps mount %s MetaDir %q: %w", up.guestPath, up.label, pl.guestPath, pl.metaPath, ErrInvalidConfig)
+			}
+		}
+	}
+	return normMeta, nil
+}
+
 func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 	shared := make(map[workspaceKey]*hostfs.Workspace)
+	mountList := s.cfg.mountList()
+	normMeta, err := s.validateHostMountPlacements(mountList)
+	if err != nil {
+		return err
+	}
 	rwVolumes := make(map[string]bool)
 	roVolumes := make(map[string]*ext4lite.Volume)
 	hasROLimit := make(map[string]bool)
@@ -1095,7 +1761,7 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 		}
 		s.rootVolume = vol
 	}
-	for _, m := range s.cfg.mountList() {
+	for idx, m := range mountList {
 		if m.Kind == MountVolume {
 			driver, err := s.cfg.resolveVolumeDriver(m)
 			if err != nil {
@@ -1103,6 +1769,15 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			}
 			if (m.SizeBytes > 0 || m.Ephemeral) && driver != DriverExt4lite {
 				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support size or ephemeral: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
+			if m.MetaDir != "" && driver != DriverHostfs {
+				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support MetaDir: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
+			if m.SymlinkMode != "" && driver != DriverHostfs {
+				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support SymlinkMode: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
+			if m.PermMode != "" && driver != DriverHostfs {
+				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support PermMode: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
 			m.Driver = driver
 		}
@@ -1112,6 +1787,54 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			sm.backingReadOnly = false
 		case m.Kind == MountOverlay:
 			sm.backingReadOnly = m.ReadOnly
+			if m.isOverlayHostLower() {
+				// Validate and open the read-only host lower before opening or
+				// creating any upper ext4lite image so a lower failure never
+				// leaves an orphaned image file on disk.
+				hostPath, isFile, err := s.prepareHostPath(m)
+				if err != nil {
+					return err
+				}
+				if isFile {
+					return fmt.Errorf("gvx: overlay lower %q must be a directory: %w", hostPath, ErrInvalidConfig)
+				}
+				sm.hostPath = hostPath
+				key := newWorkspaceKey(hostPath, false, true, true, HostPermVirtual)
+				ws, ok := shared[key]
+				if !ok {
+					ws, err = hostfs.OpenWorkspaceWithOptions(hostPath, hostfs.OpenOptions{
+						ReadOnly:    true,
+						IgnoreMeta:  true,
+						RestoreMode: forRestore,
+					})
+					if err != nil {
+						return fmt.Errorf("gvx: open overlay lower %s from %q: %w", m.GuestPath, hostPath, err)
+					}
+					shared[key] = ws
+					s.workspaces = append(s.workspaces, ws)
+				}
+				sm.workspace = ws
+				if m.hasOverlayUpper() {
+					upperMount := m.overlayUpperMount()
+					upperImg, err := s.cfg.volumeImagePath(upperMount)
+					if err != nil {
+						return err
+					}
+					if sameHostPath(hostPath, upperImg) || hostPathContainsStrict(hostPath, upperImg) {
+						return fmt.Errorf("gvx: overlay upper %s must not lie inside read-only host lower %q: %w", upperMount.volumeLabel(), hostPath, ErrInvalidConfig)
+					}
+					if err := checkNoLegacyHostfsVolume(upperMount, upperImg); err != nil {
+						return err
+					}
+					upperVol, _, err := openRW(upperMount)
+					if err != nil {
+						return err
+					}
+					s.volumes = append(s.volumes, upperVol)
+					sm.upperVolume = upperVol
+				}
+				break
+			}
 			lowerImg, err := s.cfg.volumeImagePath(m)
 			if err != nil {
 				return err
@@ -1198,16 +1921,44 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			if isFile && m.GuestPath == workspaceGuestPath && s.cfg.WorkspacePath != "" {
 				return fmt.Errorf("gvx: WorkspacePath %q is a file: it must be a directory: %w", hostPath, ErrInvalidConfig)
 			}
+			if isFile && m.MetaDir != "" {
+				return fmt.Errorf("gvx: mount %s is a regular file and does not support MetaDir: %w", m.GuestPath, ErrInvalidConfig)
+			}
+			if isFile && m.SymlinkMode != "" {
+				return fmt.Errorf("gvx: mount %s is a regular file and does not support SymlinkMode: %w", m.GuestPath, ErrInvalidConfig)
+			}
+			if isFile && m.PermMode != "" {
+				return fmt.Errorf("gvx: mount %s is a regular file and does not support PermMode: %w", m.GuestPath, ErrInvalidConfig)
+			}
+			metaDir := normMeta[idx]
 			sm.hostPath = hostPath
 			sm.hostFile = isFile
-			key := newWorkspaceKey(hostPath, isFile, m.ReadOnly)
+			effPermMode, err := parseHostPermMode(m.PermMode)
+			if err != nil {
+				return fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+			}
+			key := newWorkspaceKey(hostPath, isFile, m.ReadOnly, false, effPermMode)
 			ws, ok := shared[key]
 			if !ok {
-				if forRestore {
-					ws, err = hostfs.OpenWorkspaceForRestore(hostPath, m.ReadOnly)
-				} else {
-					ws, err = hostfs.OpenWorkspace(hostPath, m.ReadOnly)
+				var openSymMode hostfs.SymlinkMode
+				var openPermMode hostfs.PermMode
+				if !isFile {
+					openPermMode = hostfsPermMode(effPermMode)
+					if m.SymlinkMode != "" {
+						openSymMode = hostfsSymlinkMode(m.SymlinkMode)
+					} else if openPermMode == hostfs.PermHost {
+						openSymMode = hostfs.SymlinkContained
+					} else {
+						openSymMode = hostfs.SymlinkVirtual
+					}
 				}
+				ws, err = hostfs.OpenWorkspaceWithOptions(hostPath, hostfs.OpenOptions{
+					ReadOnly:    m.ReadOnly,
+					MetaDir:     metaDir,
+					SymlinkMode: openSymMode,
+					PermMode:    openPermMode,
+					RestoreMode: forRestore,
+				})
 				if err != nil {
 					return fmt.Errorf("gvx: open mount %s from %q: %w", m.GuestPath, hostPath, err)
 				}
@@ -1218,7 +1969,7 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			sm.backingReadOnly = ws.ReadOnly()
 		}
 		s.mounts = append(s.mounts, sm)
-		if m.GuestPath == workspaceGuestPath {
+		if m.GuestPath == workspaceGuestPath && m.Kind != MountOverlay {
 			s.workspace = sm.workspace
 		}
 	}
@@ -1410,9 +2161,32 @@ func sortMountsByDepth(mounts []sandboxMount) {
 // the lockdown.
 func (s *Sandbox) hostMounts() []hostlockdown.HostMount {
 	var list []hostlockdown.HostMount
+	var metaIndices []int
 	for _, m := range s.mounts {
-		if m.Kind != MountTmpfs && m.Kind != MountOverlay && m.volume == nil {
+		if m.Kind == MountOverlay {
+			if m.workspace != nil {
+				list = append(list, hostlockdown.HostMount{Path: m.hostPath, ReadOnly: true, File: false})
+			}
+			continue
+		}
+		if m.Kind != MountTmpfs && m.volume == nil {
 			list = append(list, hostlockdown.HostMount{Path: m.hostPath, ReadOnly: m.ReadOnly, File: m.hostFile})
+			if m.workspace != nil {
+				if metaDir := m.workspace.MetaDir(); metaDir != "" {
+					matched := false
+					for _, idx := range metaIndices {
+						if sameHostPath(list[idx].Path, metaDir) {
+							list[idx].ReadOnly = list[idx].ReadOnly && m.ReadOnly
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						metaIndices = append(metaIndices, len(list))
+						list = append(list, hostlockdown.HostMount{Path: metaDir, ReadOnly: m.ReadOnly, File: false})
+					}
+				}
+			}
 		}
 	}
 	for _, sm := range s.serveMounts {
@@ -1427,7 +2201,7 @@ func (s *Sandbox) hostMounts() []hostlockdown.HostMount {
 // then does the Linux seccomp filter need the host filesystem rules.
 func (s *Sandbox) usesHostDirs() bool {
 	for _, m := range s.mounts {
-		if m.Kind != MountTmpfs && m.Kind != MountOverlay && m.volume == nil {
+		if m.workspace != nil || (m.Kind != MountTmpfs && m.Kind != MountOverlay && m.volume == nil) {
 			return true
 		}
 	}
@@ -1443,11 +2217,27 @@ func (s *Sandbox) openServeMountsForRestore() error {
 	for _, sm := range s.cfg.ServeMounts {
 		entry := sandboxServeMount{ServeMount: sm}
 		if sm.Client == nil {
-			cli, absHost, singleFile, err := openLocalRPCFSClient(sm.HostPath, sm.ReadOnly)
+			absHost, err := filepath.Abs(sm.HostPath)
+			if err != nil {
+				return fmt.Errorf("gvx: resolve serve mount %s path %q: %w", sm.GuestPath, sm.HostPath, err)
+			}
+			for _, m := range s.mounts {
+				if m.workspace == nil {
+					continue
+				}
+				metaDir := m.workspace.MetaDir()
+				if metaDir == "" {
+					continue
+				}
+				if sameHostPath(absHost, metaDir) || hostPathContainsStrict(absHost, metaDir) || hostPathContainsStrict(metaDir, absHost) {
+					return fmt.Errorf("gvx: serve mount %s host path %q overlaps mount %s MetaDir: %w", sm.GuestPath, sm.HostPath, m.GuestPath, ErrInvalidConfig)
+				}
+			}
+			cli, openedHost, singleFile, err := openLocalRPCFSClient(sm.HostPath, sm.ReadOnly)
 			if err != nil {
 				return err
 			}
-			entry.hostPath = absHost
+			entry.hostPath = openedHost
 			entry.SingleFile = singleFile
 			entry.localClient = cli
 			entry.Client = cli

@@ -31,6 +31,7 @@ func (s *Socket) StateFields() []string {
 		"portID",
 		"sendBufferSize",
 		"filter",
+		"nlFlags",
 	}
 }
 
@@ -54,6 +55,7 @@ func (s *Socket) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt32(14, &s.portID)
 	stateSinkObject.SaveUint32(15, &s.sendBufferSize)
 	stateSinkObject.SaveBool(16, &s.filter)
+	stateSinkObject.SaveUint32(17, &s.nlFlags)
 }
 
 // +checklocksignore
@@ -75,6 +77,7 @@ func (s *Socket) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.LoadInt32(14, &s.portID)
 	stateSourceObject.LoadUint32(15, &s.sendBufferSize)
 	stateSourceObject.LoadBool(16, &s.filter)
+	stateSourceObject.LoadUint32(17, &s.nlFlags)
 	stateSourceObject.AfterLoadTo(s)
 }
 

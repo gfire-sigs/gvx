@@ -127,11 +127,23 @@ type GoferMountConf struct {
 	Lower GoferMountConfLowerType `json:"lower"`
 	Upper GoferMountConfUpperType `json:"upper"`
 	Size  string                  `json:"size,omitempty"`
+
+	// NonDir is true if the gofer reported that the mounted target is not a
+	// directory. It is not part of the string form: ApplyResolvedMounts sets
+	// it.
+	NonDir bool `json:"nonDir,omitempty"`
+
+	// SuppressDirectFS is true if directfs is suppressed for this mount via
+	// pod mount hints or rootfs annotations.
+	SuppressDirectFS bool `json:"suppressDirectFS,omitempty"`
 }
 
 // String returns a human-readable string representing the gofer mount config.
 func (g GoferMountConf) String() string {
 	res := fmt.Sprintf("%s:%s", g.Lower, g.Upper)
+	if g.SuppressDirectFS {
+		res += ":nodirectfs"
+	}
 	if g.Size != "" {
 		res += ":size=" + g.Size
 	}
@@ -141,27 +153,32 @@ func (g GoferMountConf) String() string {
 // Set sets the value. Set(String()) should be idempotent.
 func (g *GoferMountConf) Set(v string) error {
 	parts := strings.Split(v, ":")
-	if len(parts) < 2 || len(parts) > 3 {
+	if len(parts) < 2 {
 		return fmt.Errorf("invalid gofer mount config format: %q", v)
 	}
-	if err := g.Lower.Set(parts[0]); err != nil {
+	var parsed GoferMountConf
+	if err := parsed.Lower.Set(parts[0]); err != nil {
 		return err
 	}
-	if err := g.Upper.Set(parts[1]); err != nil {
+	if err := parsed.Upper.Set(parts[1]); err != nil {
 		return err
 	}
-	g.Size = ""
-	if len(parts) >= 3 {
-		sizeArg := parts[2]
-		size, cut := strings.CutPrefix(sizeArg, "size=")
-		if !cut {
+	rest := parts[2:]
+	if len(rest) > 0 && rest[0] == "nodirectfs" {
+		parsed.SuppressDirectFS = true
+		rest = rest[1:]
+	}
+	if len(rest) > 0 {
+		size, ok := strings.CutPrefix(rest[0], "size=")
+		if !ok || len(rest) > 1 {
 			return fmt.Errorf("invalid gofer mount config format: %q", v)
 		}
-		g.Size = size
+		parsed.Size = size
 	}
-	if !g.valid() {
+	if !parsed.valid() {
 		return fmt.Errorf("invalid gofer mount config: %q", v)
 	}
+	*g = parsed
 	return nil
 }
 

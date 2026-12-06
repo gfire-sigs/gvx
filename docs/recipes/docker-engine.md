@@ -14,11 +14,10 @@ Follow the steps below to start `docker:dind`, or consult [`../cli.md`](../cli.m
 | :--- | :--- |
 | `--privileged` | Enabled by default; permits raw sockets, packet writes, and setuid binaries inside the sandbox only. |
 | `-v gvx-docker:/var/lib/docker` | Stores `dockerd` state inside `gvx-docker.ext4`, where Docker's `overlayfs` storage driver runs natively. |
-| `-p unix:~/.gvx/docker.sock:2375` | Binds an owner-only (`0600`) host Unix socket and forwards connections to `dockerd` TCP port `2375`. |
-| `--auto-publish` | Dynamically binds each `docker run -p` and `docker compose` port on `127.0.0.1:<port>` while keeping port `2375` private. |
+| `-p unix:~/.gvx/docker.sock:unix:/var/run/docker.sock` | Binds an owner-only (`0600`) host Unix socket and forwards connections directly to the guest `/var/run/docker.sock` listener. |
+| `--auto-publish` | Dynamically binds each `docker run -p` and `docker compose` port on `127.0.0.1:<port>`. |
 | `-p 127.0.0.1:9000-9019:9000-9019` | Optional static alternative to `--auto-publish` when strict lockdown with zero post-boot loopback binds is preferred. |
-| `-e DOCKER_TLS_CERTDIR=` | Instructs the image entrypoint to listen on plain TCP `2375`, reachable only through the owner-only socket. |
-| `--tls=false` | Tells `dockerd` that plain TCP is intentional, skipping its 15-second startup delay. |
+| `dockerd` | Passes `dockerd` to the image entrypoint, skipping TLS generation and TCP listeners while listening on `/var/run/docker.sock`. |
 | Docker context `gvx` | Points the host `docker` CLI at the forwarded Unix socket. |
 
 By default, host self-lockdown blocks new socket binds after startup. `--auto-publish` permits post-boot loopback (`127.0.0.1`) binds only; omitting it requires static `-p` port ranges.
@@ -27,7 +26,7 @@ By default, host self-lockdown blocks new socket binds after startup. `--auto-pu
 
 This procedure starts `dockerd` inside `gvx` and attaches the host `docker` CLI without a local Docker daemon. It requires `rungvx` (see [`../../README.md`](../../README.md#install)) and the `docker` CLI on macOS, Linux, or Windows.
 
-**Windows PowerShell notes**: Create the socket directory with `mkdir $HOME\.gvx -Force`. Create the context with `docker context create gvx --docker "host=unix://$($HOME -replace '\\','/')/.gvx/docker.sock"`. Using `unix://` on Windows requires Docker CLI 29 or newer; earlier releases require `-p 127.0.0.1:2375:2375` and `host=tcp://127.0.0.1:2375`.
+**Windows PowerShell notes**: Create the socket directory with `mkdir $HOME\.gvx -Force`. Create the context with `docker context create gvx --docker "host=unix://$($HOME -replace '\\','/')/.gvx/docker.sock"`. Using `unix://` on Windows requires Docker CLI 29 or newer; earlier releases require `-p 127.0.0.1:2375:unix:/var/run/docker.sock` and `host=tcp://127.0.0.1:2375`.
 
 > [!IMPORTANT]
 > Choose unused host ports when passing static `-p` ranges. `rungvx` exits immediately with `address already in use` if any port in the range is occupied.
@@ -43,10 +42,9 @@ This procedure starts `dockerd` inside `gvx` and attaches the host `docker` CLI 
    ```sh
    rungvx run \
      --auto-publish \
-     -p unix:~/.gvx/docker.sock:2375 \
+     -p unix:~/.gvx/docker.sock:unix:/var/run/docker.sock \
      -v gvx-docker:/var/lib/docker \
-     -e DOCKER_TLS_CERTDIR= \
-     docker:dind --tls=false
+     docker:dind dockerd
    ```
 
 3. Wait for `API listen on /var/run/docker.sock` in the terminal output.
@@ -184,11 +182,12 @@ This table summarizes practical Docker Engine boundaries inside `gvx`; see [`../
 | `docker stats` and `cgroup2` `io` | Reports memory (`memory.current`), CPU, network, and `io.stat` counters for `ext4lite` I/O (also in `rungvx stats`). `io.max` and `io.weight` throttling are not enforced. |
 | Measured memory reporting | A container holding 64 MiB reported 64 MiB on `hvf` and 101 MiB on Linux `systrap`. |
 | `docker run -m` and `--cpus` | Enforced via Sentry `memory.max` polling (Section 7.4) and `cpu.max` quotas (Section 7.5). |
-| Passive knobs | `--memory-reservation`, `--memory-swap`, and `--cpu-shares` store without enforcement; `docker run` warns on missing swap accounting. |
+| Passive knobs | `--memory-reservation`, `--memory-swap`, and `--cpu-shares` store values in `memory.low`, `memory.swap.*`, and `cpu.weight` without enforcement. |
+| Static `docker` CLI without `buildx` | Running a standalone static `docker` client binary falls back to the legacy builder. Place the `docker-buildx` plugin binary in `~/.docker/cli-plugins/docker-buildx` to enable BuildKit. |
 
 ### 7.3 Security Notes
 
-`--privileged` grants capabilities solely inside the sandbox, including for nested `docker run --privileged` containers. Raw packets remain inside the guest network stack; the host NAT forwarder relays TCP and UDP through unprivileged sockets. The forwarded host Unix socket uses mode `0600`, matching local-owner access on a native Docker daemon.
+`--privileged` grants capabilities solely inside the sandbox, including for nested `docker run --privileged` containers. Raw packets remain inside the guest network stack; the host NAT forwarder relays TCP and UDP through unprivileged sockets. The forwarded host Unix socket uses mode `0600`, matching local-owner access on a native Docker daemon. `--unix-forward` relays guest-to-host Unix sockets; `-p unix:~/.gvx/docker.sock:unix:/var/run/docker.sock` forwards host-to-guest Unix traffic without exposing guest TCP port `2375`.
 
 ### 7.4 Memory Limits of Containers
 
@@ -204,7 +203,7 @@ Setting `docker run -m SIZE` writes `memory.max` in the container's cgroup. The 
 | Retained `tmpfs` data | `tmpfs` files stay charged after victim death. If usage remains above `memory.max`, the enforcer kills the next candidate after two checks. |
 | Counted memory | Anonymous memory and `tmpfs` count against `memory.max`; page cache and mapped files do not (`docker stats` counts all). Idle Go uses 1.5 to 2.7 MiB; Alpine `sleep` uses 40 to 60 KiB. |
 | Windows `systrap` | Supported; stub residency observers query `K32QueryWorkingSetEx` during scans, unmaps, and exits to update `memory.stat`, `memory.current`, and `memory.max`. |
-| Unenforced knobs | `memory.high`, `cpu.weight`, `io.weight`, `io.max`, and `memory.swap.*`. |
+| Unenforced knobs | `memory.min`, `memory.low`, `memory.high`, `memory.swap.*`, `cpu.weight`, `cpu.max.burst`, `cpu.idle`, `io.weight`, and `io.max`. |
 
 ### 7.5 CPU Limits of Containers
 
@@ -239,3 +238,5 @@ Because a Go program demands slightly above 1.0 CPU, a 1-CPU quota throttles it 
 ## 8. Troubleshooting
 
 If `docker info` fails, ports collide, or builds fail behind a proxy, consult [`../troubleshooting.md`](../troubleshooting.md#4-docker-engine-dockerdind-failures). Re-run `rungvx` with `GVX_DEBUG_LOG=1` to inspect Sentry kernel diagnostics for opaque crashes.
+
+For copy-paste scripts targeting restricted sandboxes, see the standalone Gists for [rootless Docker without user namespaces](https://gist.github.com/lemon-mint/e5683711a5b7ae45dadcca51b741ac71), [nested `docker:dind` inside gVisor](https://gist.github.com/lemon-mint/3b76be96d84101232041110e49b090ff), and [copy-on-write `ext4lite` RL episode resets](https://gist.github.com/lemon-mint/c1fa3755ee5da85954105993a947fda0).

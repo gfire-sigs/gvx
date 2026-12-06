@@ -72,35 +72,53 @@ func TestVectorPageLayout(t *testing.T) {
 	}
 }
 
-// The first reload instruction loads the flush flags, and the branches skip
-// exactly the flush blocks that the flags do not select.
+// The reload routine reloads TTBR0_EL1 and flushes local TLB on bit 0, and
+// invalidates the instruction cache on bit 2, skipping each block when its
+// flag bit is clear.
 func TestReloadRoutineFlushBranches(t *testing.T) {
 	page := buildVectorPage()
-	at := vectorReloadOffset
-	if got, want := word(page, at), hvcommon.LDRXSP(0, int(commOffFlags)); got != want {
-		t.Fatalf("first reload word = %#08x, want LDR X0,[SP,Flags]", got)
+	// Reload order: FPSR/FPCR (4) + 16 LDP Q (16) + SP/PC/PSTATE/TLS (6) = 26 words.
+	at := vectorReloadOffset + 26*4
+	if got, want := word(page, at), hvcommon.LDRWSP(0, int(commOffFlags)); got != want {
+		t.Fatalf("flags load word = %#08x, want LDR W0,[SP,Flags] (%#08x)", got, want)
 	}
-	cbz := word(page, at+4)
-	if cbz&0xff000000 != 0xb4000000 {
-		t.Fatalf("second reload word %#08x is not CBZ", cbz)
+	if got, want := word(page, at+4), hvcommon.TBZ(0, 0, 7*4); got != want {
+		t.Errorf("TBZ(TLB) word = %#08x, want %#08x", got, want)
 	}
-	cbzTarget := at + 4 + int(int32(cbz<<8)>>13)*4
-	if got := word(page, cbzTarget); got != hvcommon.LDRXSP(0, int(commOffFPSR)) {
-		t.Errorf("CBZ target holds %#08x, want the first FPSR reload word", got)
+	if got, want := word(page, at+8), hvcommon.LDRXSP(1, int(commOffRoot)); got != want {
+		t.Errorf("word after TBZ(TLB) = %#08x, want LDR X1,[SP,Root] (%#08x)", got, want)
 	}
-	tbzTLB, tlbi := word(page, at+8), word(page, at+12)
-	if tlbi != hvcommon.TLBIVMALLE1 {
-		t.Errorf("word after the first TBZ = %#08x, want TLBI VMALLE1", tlbi)
+	if got, want := word(page, at+12), hvcommon.MSR(hvcommon.SysRegTTBR0EL1, 1); got != want {
+		t.Errorf("TTBR0 write word = %#08x, want MSR TTBR0_EL1,X1 (%#08x)", got, want)
 	}
-	tbzIC, ic := word(page, at+16), word(page, at+20)
-	if ic != hvcommon.ICIALLUIS {
-		t.Errorf("word after the second TBZ = %#08x, want IC IALLUIS", ic)
+	if got := word(page, at+16); got != hvcommon.ISB {
+		t.Errorf("post-TTBR0 barrier = %#08x, want ISB", got)
 	}
-	bitOf := func(insn uint32) uint32 { return insn >> 19 & 0x1f }
-	if bitOf(tbzTLB) != 0 || bitOf(tbzIC) != 1 {
-		t.Errorf("TBZ tests bits %d and %d, want 0 and 1", bitOf(tbzTLB), bitOf(tbzIC))
+	if got := word(page, at+20); got != hvcommon.TLBIVMALLE1 {
+		t.Errorf("TLBI word = %#08x, want TLBI VMALLE1", got)
 	}
-	if flagFlushTLB != 1<<0 || flagFlushICache != 1<<1 {
+	if got := word(page, at+24); got != hvcommon.DSBNSH {
+		t.Errorf("TLBI barrier word = %#08x, want DSB NSH", got)
+	}
+	if got := word(page, at+28); got != hvcommon.ISB {
+		t.Errorf("post-TLBI barrier = %#08x, want ISB", got)
+	}
+	if got, want := word(page, at+32), hvcommon.TBZ(0, 2, 4*4); got != want {
+		t.Errorf("TBZ(IC) word = %#08x, want %#08x", got, want)
+	}
+	if got := word(page, at+36); got != hvcommon.ICIALLUIS {
+		t.Errorf("word after TBZ(IC) = %#08x, want IC IALLUIS", got)
+	}
+	if got := word(page, at+40); got != hvcommon.DSBISH {
+		t.Errorf("IC barrier word = %#08x, want DSB ISH", got)
+	}
+	if got := word(page, at+44); got != hvcommon.ISB {
+		t.Errorf("post-IC barrier = %#08x, want ISB", got)
+	}
+	if got, want := word(page, at+48), hvcommon.LDPXSP(2, 3, hvcommon.CommOffRegs+16); got != want {
+		t.Errorf("post-flush target word = %#08x, want LDP X2,X3 (%#08x)", got, want)
+	}
+	if flagFlushTLB != hvcommon.A64FlagReloadTTBR0 || flagFlushICache != hvcommon.A64FlagFlushICache {
 		t.Errorf("flush flag values changed: TLB=%#x IC=%#x", flagFlushTLB, flagFlushICache)
 	}
 }

@@ -636,6 +636,14 @@ func (i *lisafsInode) statfs(ctx context.Context) (linux.Statfs, error) {
 }
 
 func (i *lisafsInode) restoreInode(ctx context.Context, inode *lisafs.Inode, opts *vfs.CompleteRestoreOptions, d *dentry) error {
+	if inode.Stat.Mask&linux.STATX_TYPE == 0 {
+		i.fs.client.CloseFD(ctx, inode.ControlFD, false /* flush */)
+		return vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).restoreFile: file type validation failed: file type not available", genericDebugPathname(i.fs, d), i.fs.iopts.UniqueID)}
+	}
+	if err := i.validateRestoredFileType(uint32(inode.Stat.Mode), inode.Stat.RdevMajor, inode.Stat.RdevMinor, d); err != nil {
+		i.fs.client.CloseFD(ctx, inode.ControlFD, false /* flush */)
+		return err
+	}
 	i.controlFD = i.fs.client.NewFD(inode.ControlFD)
 	if err := i.restoreInoKey(inoKeyFromStatx(&inode.Stat)); err != nil {
 		return err
@@ -681,6 +689,8 @@ func (i *lisafsInode) restoreInode(ctx context.Context, inode *lisafs.Inode, opt
 // Preconditions:
 //   - fs.renameMu must be locked.
 //   - InteropModeShared is in effect.
+//
+// +checklocksread:state.start.inode.fs.renameMu
 func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, state *revalidateState, ds **[]*dentry) error {
 	start := state.start.inode.impl.(*lisafsInode)
 
@@ -690,7 +700,7 @@ func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, st
 		state.names = append(state.names, "")
 	}
 	for _, d := range state.dentries {
-		state.names = append(state.names, d.name)
+		state.names = append(state.names, d.name) // +checklocksforce: state.start.inode.fs.renameMu is locked; d shares fs.
 	}
 
 	// Lock metadata on all dentries *before* getting attributes for them.
@@ -745,7 +755,7 @@ func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, st
 			}
 			// The file at this path has changed or no longer exists. Mark the
 			// dentry invalidated.
-			d.invalidate(ctx, vfsObj, ds)
+			d.invalidate(ctx, vfsObj, ds) // +checklocksforce: state.start.inode.fs.renameMu is locked; d shares fs.
 			return nil
 		}
 

@@ -164,7 +164,8 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		f.Close()
 		return nil, nil, err
 	}
-	cu.Add(func() { image.Close() })
+	imageCu := cleanup.Make(func() { image.Close() })
+	defer imageCu.Clean()
 
 	iopts, ok := opts.InternalData.(InternalFilesystemOptions)
 	if opts.InternalData != nil && !ok {
@@ -201,6 +202,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	fs.newBlockStats()
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
 	cu.Add(func() { fs.vfsfs.DecRef(ctx) })
+	imageCu.Release()
 
 	fs.zeroPage, err = fs.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
 	if err != nil {
@@ -384,6 +386,9 @@ type inode struct {
 
 	// Inotify watches for this inode.
 	watches vfs.Watches
+
+	// landlock holds the Landlock object of this inode.
+	landlock vfs.LandlockFileSlot
 }
 
 // getInode returns the inode identified by nid. A reference on inode is also
@@ -786,6 +791,11 @@ func (d *dentry) InotifyWithParent(ctx context.Context, events, cookie uint32, e
 // Watches implements vfs.DentryImpl.Watches.
 func (d *dentry) Watches() *vfs.Watches {
 	return &d.inode.watches
+}
+
+// LandlockSlot implements vfs.DentryImpl.LandlockSlot.
+func (d *dentry) LandlockSlot() vfs.LandlockSlot {
+	return &d.inode.landlock
 }
 
 // OnZeroWatches implements vfs.DentryImpl.OnZeroWatches.

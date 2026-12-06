@@ -240,7 +240,7 @@ When a guest stores into the very page it executes (`storestep_windows.go`), the
 
 ### 6.5 `windows/arm64` Patching and TLS
 
-The `arm64` patcher rewrites all 65,536 `svc #imm16` encodings (fast slots for `svc #0`, `brk` for non-zero immediates), 32 each of `mrs/msr tpidr_el0`, `mrs ctr_el0` (emulated as `0xb444c004` with `DIC`/`IDC` set), `ic ivau`, and 160 `dc` cache-maintenance ops (`nop`ed because copy mapping flushes I-cache). Because `CONTEXT` omits `TPIDR_EL0`, an engine-page stub writes it on debug mode; fast mode stores `winSysmsg` in hardware `TPIDR_EL0` and guest TLS in `winSysmsg.TLS`.
+The `arm64` patcher rewrites every `svc #0` (fast slot or `brk`), 32 each of `mrs/msr tpidr_el0`, `mrs ctr_el0` (emulated as `0xb444c004` with `DIC`/`IDC` set), `ic ivau`, and 160 `dc` cache-maintenance ops (`nop`ed because copy mapping flushes I-cache). It replaces the other 65,535 `svc #imm16` encodings with `brk` only inside `SHF_EXECINSTR` sections of ELF or PE images. One data word in 65,536 matches those encodings, and HotSpot stores method debug data beside JIT code in anonymous RWX pages. Because `CONTEXT` omits `TPIDR_EL0`, an engine-page stub writes it on debug mode; fast mode stores `winSysmsg` in hardware `TPIDR_EL0` and guest TLS in `winSysmsg.TLS`.
 
 ### 6.6 `windows/amd64` Patching and FS-Base Repair
 
@@ -272,7 +272,7 @@ Slots progress in strict lifecycle order: `Free`, `Allocated`, `Live`, `Quaranti
 | :--- | :--- | :--- | :--- |
 | Linux `systrap` | `seccomp` trap | No | Host kernel filter |
 | `whpx` and `hvf` | N/A | No | Hardware virtualization |
-| Windows `arm64` `systrap` | None | Yes (via `ntdll` stubs) | Restricted token, Job, mitigations, full page scan |
+| Windows `arm64` `systrap` | None | Yes (via `ntdll` stubs and non-zero `svc` outside ELF/PE code) | Restricted token, Job, mitigations, `svc #0` + ELF/PE scan |
 | Windows `amd64` `systrap` | None | Yes (via `ntdll` stubs and anonymous RWX JIT pages) | Restricted token, Job, mitigations, ELF/PE page scan |
 
 **Always state this boundary clearly**: Windows `systrap` is not a syscall sandbox. `--backend=auto` fails closed when `whpx` is unavailable unless `-allow-unconfined-systrap` opts in. Untrusted Windows workloads must run under `whpx`.
@@ -302,10 +302,10 @@ Slots progress in strict lifecycle order: `Free`, `Allocated`, `Live`, `Quaranti
 | Fixed-range guests (ASan, Wine 64-bit) | AddressSanitizer (`amd64` ~14 TiB from 2 TiB; `arm64` 8 GiB from `0xffffff000`) and Wine 64-bit (`[0x110000, 8 GiB)`) fail at startup because reservations cross holes. Run on `whpx`. |
 | Executing-page stores | Served via 3-stop store steps; `arm64` store-exclusives and trampoline-slot stores raise `SIGSEGV`; storing a byte matching a patch byte (`CC`/`90`) is not written back. |
 | Sentry memory writes | `hostwrite_windows.go` drops stale copies on `MapInternal`/chunk-cache/MM writes. |
-| `arm64` stack red zone & literal pools | Fast `svc` writes one word at `sp - 64`; `arm64` scans all executable pages so inline literal constants matching `svc` or patched system ops rewrite in the read copy. |
+| `arm64` stack red zone & literal pools | Fast `svc` writes one word at `sp - 64`; `arm64` scans all executable pages so inline literal constants matching `svc #0` or patched system ops rewrite in the read copy. Non-zero `svc` words rewrite only in image code sections. |
 | `membarrier` | Expedited global/private commands work across all stubs via thread suspend + `GetThreadContext` + resume + `FlushProcessWriteBuffers` (relying on NT APC/context-switch barriers). |
 | GS base & workspace files | `ARCH_SET_GS` virtualized via `%gs:`/`RDGSBASE`/`WRGSBASE` rewriting; `SetChunkMemory` supports writable shared `hostfs`/`ext4lite` mappings (handle-less `memmap.File` maps read-only). |
-| Unpatched syscalls | Hostile branches to `ntdll` or anonymous `amd64` RWX JIT pages invoke NT services under the restricted stub token. |
+| Unpatched syscalls | Hostile branches to `ntdll`, anonymous `amd64` RWX JIT pages, and `arm64` non-zero `svc` words outside image code invoke NT services under the restricted token. |
 | Verified JIT runtimes | Node 20/22/24 (`npm install`, `tsc`, esbuild, swc, Vite, `docker build`) and Temurin 21 (`TestE2EGateJVM`, HotSpot C2 + `membarrier`) pass on both Windows runners; Temurin 25 starts on `windows-11-arm`. Other JVMs untested. |
 | Endpoint protection | Stub host, debug object, and executable views are untested under default Microsoft Defender settings. |
 | Code self-reads & trap flag | Reading executing pages observes patched bytes; guests using the CPU trap flag directly may lose one step. |

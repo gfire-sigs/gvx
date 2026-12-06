@@ -105,14 +105,22 @@ const (
 const (
 	// flagReloadRoot asks the stub to write the page-table root and flush
 	// the TLB before it returns to user mode.
-	flagReloadRoot uint32 = 1 << 0
+	flagReloadRoot uint32 = hvcommon.A64FlagReloadTTBR0
 
 	// flagFullRestore asks the amd64 stub to return with IRETQ so RCX and R11
 	// keep their values.
 	flagFullRestore uint32 = 1 << 1
 
 	// flagICacheSync asks the arm64 stub to invalidate the instruction cache.
-	flagICacheSync uint32 = 1 << 2
+	flagICacheSync uint32 = hvcommon.A64FlagFlushICache
+
+	// flagLoadFSBase asks the amd64 stub to load FS_BASE from CommPage.TLS
+	// with WRFSBASE when CR4.FSGSBASE is enabled.
+	flagLoadFSBase uint32 = 1 << 3
+
+	// flagLoadGSBase asks the amd64 stub to load user GS_BASE from
+	// CommPage.GSBase with WRGSBASE when CR4.FSGSBASE is enabled.
+	flagLoadGSBase uint32 = 1 << 4
 )
 
 // CommPage is the 4KB page that the in-partition stub and the Sentry share.
@@ -123,6 +131,7 @@ type CommPage struct {
 	Root       uint64
 	ExitReason atomic.Uint32
 	Flags      atomic.Uint32
+	GSBase     uint64
 	_          [commTSSOff - commEnd]byte
 	TSS        [commTSSSize]byte
 	_          [pageSize - commTSSOff - commTSSSize]byte
@@ -144,7 +153,8 @@ const (
 	commOffRoot       = 0x140
 	commOffExitReason = 0x148
 	commOffFlags      = 0x14C
-	commEnd           = 0x150
+	commOffGSBase     = 0x150
+	commEnd           = 0x158
 
 	// commTSSOff holds the per-VP amd64 task state segment.
 	commTSSOff  = 0x800

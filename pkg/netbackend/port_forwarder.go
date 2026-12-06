@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,6 +68,34 @@ var ErrPortRuleNotFound = errors.New("netbackend: port forward rule not found")
 // net.forward.max_dynamic_ports.
 var ErrDynamicPortLimit = errors.New("netbackend: dynamic port limit reached")
 
+// ErrGuestUnixUnavailable reports that the guest Unix socket dialer is closed
+// or unavailable and retrying will not succeed.
+var ErrGuestUnixUnavailable = errors.New("netbackend: guest Unix socket dialer unavailable")
+
+// maxGuestUnixSocketPathLen is the maximum length of a Linux sun_path excluding
+// its terminating NUL byte (sizeof(sockaddr_un.sun_path) - 1).
+const maxGuestUnixSocketPathLen = 107
+
+// ValidateGuestUnixSocketPath validates a clean absolute Linux Unix socket path
+// inside the guest VFS.
+func ValidateGuestUnixSocketPath(p string) error {
+	switch {
+	case p == "":
+		return errors.New("guest Unix socket path must not be empty")
+	case !strings.HasPrefix(p, "/"):
+		return errors.New("guest Unix socket path must be absolute")
+	case strings.ContainsRune(p, 0):
+		return errors.New("guest Unix socket path must not contain NUL bytes")
+	case path.Clean(p) != p:
+		return errors.New("guest Unix socket path must be clean (no trailing slash, empty element, or dot element)")
+	case p == "/":
+		return errors.New("guest Unix socket path must not be /")
+	case len(p) > maxGuestUnixSocketPathLen:
+		return fmt.Errorf("guest Unix socket path length %d exceeds Linux sun_path limit %d", len(p), maxGuestUnixSocketPathLen)
+	}
+	return nil
+}
+
 // BoundPortRule pairs an active PortForwardRule with its origin ("static",
 // "auto", or "dynamic").
 type BoundPortRule struct {
@@ -74,7 +103,7 @@ type BoundPortRule struct {
 	Source string
 }
 
-// PortForwardRule defines a single host-to-guest port mapping (-p host:guest).
+// PortForwardRule defines a single host-to-guest port or Unix socket mapping.
 type PortForwardRule struct {
 	Proto     string
 	HostIP    string
@@ -83,25 +112,42 @@ type PortForwardRule struct {
 	GuestPort uint16
 
 	// HostSocket is the path of a host Unix socket that forwards each
-	// connection to GuestPort over TCP. When it is set, HostIP and HostPort
-	// are unused and Proto must be "tcp".
+	// connection to GuestPort over TCP or to GuestSocket inside the guest VFS.
+	// When it is set, HostIP and HostPort are unused.
 	HostSocket string
+
+	// GuestSocket is the absolute path of a Unix stream socket inside the
+	// guest VFS. When it is set, GuestIP and GuestPort are unused and Proto
+	// must be "unix".
+	GuestSocket string
 }
 
 // unixSocketPrefix starts a publish specification for a host Unix socket.
-const unixSocketPrefix = "unix:"
+const (
+	unixSocketPrefix      = "unix:"
+	guestUnixSocketMarker = ":unix:"
+)
 
 // ParsePortForwardSpecs parses a publish specification that can name more
 // than one forward. It accepts every form of ParsePortForwardSpec, a port
 // range on the host side and the guest side ("8000-8009:8000-8009",
-// "127.0.0.1:8000-8009:9000-9009", or a guest range alone, "8000-8009"), and
-// a host Unix socket ("unix:/path/docker.sock:2375"). Two ranges must have the
-// same length. Each port of a range takes one host socket, so the tunable
+// "127.0.0.1:8000-8009:9000-9009", or a guest range alone, "8000-8009"), a
+// host Unix socket ("unix:/path/docker.sock:2375"), and a guest Unix socket
+// ("unix:/path/docker.sock:unix:/var/run/docker.sock" or
+// "127.0.0.1:2375:unix:/var/run/docker.sock"). Two ranges must have the same
+// length. Each port of a range takes one host socket, so the tunable
 // net.forward.max_port_range limits the length of a range.
 func ParsePortForwardSpecs(spec string, allowSinglePort, strictBindIP bool, t tuning.Values) ([]PortForwardRule, error) {
 	spec = strings.TrimSpace(spec)
 	if strings.HasPrefix(spec, unixSocketPrefix) {
 		rule, err := parseUnixSocketSpec(spec)
+		if err != nil {
+			return nil, err
+		}
+		return []PortForwardRule{rule}, nil
+	}
+	if idx := strings.LastIndex(spec, guestUnixSocketMarker); idx >= 0 {
+		rule, err := parseTCPToGuestUnixSpec(spec, idx, allowSinglePort, strictBindIP)
 		if err != nil {
 			return nil, err
 		}
@@ -201,10 +247,22 @@ func parsePortRange(s string) (lo, hi uint16, err error) {
 	return uint16(l), uint16(h), nil
 }
 
-// parseUnixSocketSpec parses "unix:PATH:GUESTPORT[/tcp]". The last colon
-// ends the path, so a Windows path with a drive letter works.
+// parseUnixSocketSpec parses "unix:PATH:GUESTPORT[/tcp]" and
+// "unix:HOST_PATH:unix:GUEST_PATH". For TCP targets, the last colon ends the
+// path so a Windows path with a drive letter works.
 func parseUnixSocketSpec(spec string) (PortForwardRule, error) {
 	body := strings.TrimPrefix(spec, unixSocketPrefix)
+	if idx := strings.LastIndex(body, guestUnixSocketMarker); idx >= 0 {
+		hostPath := strings.TrimSpace(body[:idx])
+		guestPath := strings.TrimSpace(body[idx+len(guestUnixSocketMarker):])
+		if hostPath == "" {
+			return PortForwardRule{}, fmt.Errorf("netbackend: invalid port forward %q (want unix:HOST_PATH:unix:GUEST_PATH)", spec)
+		}
+		if err := ValidateGuestUnixSocketPath(guestPath); err != nil {
+			return PortForwardRule{}, fmt.Errorf("netbackend: invalid guest Unix socket %q in %q: %w", guestPath, spec, err)
+		}
+		return PortForwardRule{Proto: "unix", HostSocket: hostPath, GuestSocket: guestPath}, nil
+	}
 	if i := strings.LastIndexByte(body, '/'); i != -1 && !strings.ContainsAny(body[i:], `:\`) {
 		if proto := strings.ToLower(body[i+1:]); proto != "tcp" {
 			return PortForwardRule{}, fmt.Errorf("netbackend: invalid port forward %q: a Unix socket forwards tcp only", spec)
@@ -213,14 +271,71 @@ func parseUnixSocketSpec(spec string) (PortForwardRule, error) {
 	}
 	i := strings.LastIndexByte(body, ':')
 	if i <= 0 {
-		return PortForwardRule{}, fmt.Errorf("netbackend: invalid port forward %q (want unix:PATH:GUESTPORT)", spec)
+		return PortForwardRule{}, fmt.Errorf("netbackend: invalid port forward %q (want unix:PATH:GUESTPORT or unix:HOST_PATH:unix:GUEST_PATH)", spec)
 	}
-	path, portText := body[:i], body[i+1:]
+	hostPath, portText := strings.TrimSpace(body[:i]), body[i+1:]
+	if hostPath == "" {
+		return PortForwardRule{}, fmt.Errorf("netbackend: invalid port forward %q (want unix:PATH:GUESTPORT or unix:HOST_PATH:unix:GUEST_PATH)", spec)
+	}
 	port, err := strconv.ParseUint(strings.TrimSpace(portText), 10, 16)
 	if err != nil || port == 0 {
 		return PortForwardRule{}, fmt.Errorf("netbackend: invalid guest port %q in %q", portText, spec)
 	}
-	return PortForwardRule{Proto: "tcp", GuestIP: DefaultGuestIPv4, GuestPort: uint16(port), HostSocket: path}, nil
+	return PortForwardRule{Proto: "tcp", GuestIP: DefaultGuestIPv4, GuestPort: uint16(port), HostSocket: hostPath}, nil
+}
+
+// parseTCPToGuestUnixSpec parses "[IP:][HOST_PORT]:unix:GUEST_PATH".
+func parseTCPToGuestUnixSpec(spec string, markerIdx int, allowSinglePort, strictBindIP bool) (PortForwardRule, error) {
+	hostSpec := strings.TrimSpace(spec[:markerIdx])
+	guestPath := strings.TrimSpace(spec[markerIdx+len(guestUnixSocketMarker):])
+	if err := ValidateGuestUnixSocketPath(guestPath); err != nil {
+		return PortForwardRule{}, fmt.Errorf("netbackend: invalid guest Unix socket %q in %q: %w", guestPath, spec, err)
+	}
+	if hostSpec == "" {
+		return PortForwardRule{}, fmt.Errorf("netbackend: invalid port forward %q (want [IP:]HOST_PORT:unix:GUEST_PATH)", spec)
+	}
+	if strings.Contains(hostSpec, "-") {
+		return PortForwardRule{}, fmt.Errorf("netbackend: invalid port forward %q: port ranges are unsupported for guest Unix sockets", spec)
+	}
+	hostIP := "127.0.0.1"
+	rest := hostSpec
+	if strings.HasPrefix(rest, "[") {
+		end := strings.IndexByte(rest, ']')
+		if end < 0 || end+1 >= len(rest) || rest[end+1] != ':' {
+			return PortForwardRule{}, fmt.Errorf("netbackend: invalid port forward %q: an IPv6 address needs brackets and a port", spec)
+		}
+		hostIP, rest = rest[1:end], rest[end+2:]
+		if ip, err := netip.ParseAddr(hostIP); err != nil || !ip.Is6() {
+			return PortForwardRule{}, fmt.Errorf("netbackend: invalid IPv6 address %q in %q", hostIP, spec)
+		}
+	} else if ipPart, portPart, hasColon := strings.Cut(rest, ":"); hasColon {
+		if strings.Contains(portPart, ":") {
+			return PortForwardRule{}, fmt.Errorf("netbackend: invalid port forward format %q", spec)
+		}
+		hostIP, rest = ipPart, portPart
+		if hostIP == "" && !strictBindIP {
+			hostIP = "127.0.0.1"
+		} else if strictBindIP {
+			if ip, err := netip.ParseAddr(hostIP); err != nil || !ip.Is4() {
+				return PortForwardRule{}, fmt.Errorf("netbackend: invalid bind address %q in %q (want an IPv4 address, or an IPv6 address in brackets)", hostIP, spec)
+			}
+		}
+	}
+	var hostPort uint64
+	hostPortStr := strings.TrimSpace(rest)
+	if hostPortStr != "" || !allowSinglePort {
+		var err error
+		hostPort, err = strconv.ParseUint(hostPortStr, 10, 16)
+		if err != nil {
+			return PortForwardRule{}, fmt.Errorf("netbackend: invalid host port %q: %w", hostPortStr, err)
+		}
+	}
+	return PortForwardRule{
+		Proto:       "unix",
+		HostIP:      hostIP,
+		HostPort:    uint16(hostPort),
+		GuestSocket: guestPath,
+	}, nil
 }
 
 // listenUnixSocket binds a Unix socket at path for a forward. It removes a
@@ -239,8 +354,14 @@ func listenUnixSocket(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("netbackend: bind unix %s: %w", path, err)
 	}
+	// Disable unlink-on-close before host lockdown installs seccomp, because
+	// Close() runs after lockdown and unlinkat kills the process with SIGSYS.
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
+		_ = os.Remove(path)
 		return nil, fmt.Errorf("netbackend: restrict the socket %s to its owner: %w", path, err)
 	}
 	return ln, nil
@@ -260,6 +381,12 @@ func ParsePortForwardSpec(spec string, allowSinglePort, strictBindIP bool) (Port
 	spec = strings.TrimSpace(spec)
 	if spec == "" {
 		return PortForwardRule{}, errors.New("netbackend: empty port forward specification")
+	}
+	if strings.HasPrefix(spec, unixSocketPrefix) {
+		return parseUnixSocketSpec(spec)
+	}
+	if idx := strings.LastIndex(spec, guestUnixSocketMarker); idx >= 0 {
+		return parseTCPToGuestUnixSpec(spec, idx, allowSinglePort, strictBindIP)
 	}
 
 	proto := "tcp"
@@ -403,6 +530,7 @@ type PortForwarder struct {
 	// guestDialInterval is the pause between guest dial attempts.
 	guestDialInterval time.Duration
 	accept            func(net.Listener) (net.Conn, error)
+	guestUnixDial     func(ctx context.Context, guestPath string) (net.Conn, error)
 	log               *slog.Logger
 
 	// resumed is non-nil between QuiesceForSave and ResumeAfterSave. It
@@ -456,7 +584,11 @@ func (pf *PortForwarder) PreBind(rules []PortForwardRule) error {
 	for _, r := range rules {
 		proto := strings.ToLower(r.Proto)
 		if proto == "" {
-			proto = "tcp"
+			if r.GuestSocket != "" {
+				proto = "unix"
+			} else {
+				proto = "tcp"
+			}
 		}
 		hostIP := r.HostIP
 		if hostIP == "" {
@@ -467,6 +599,47 @@ func (pf *PortForwarder) PreBind(rules []PortForwardRule) error {
 			guestIP = DefaultGuestIPv4
 		}
 		bindAddr := net.JoinHostPort(hostIP, strconv.Itoa(int(r.HostPort)))
+
+		if r.GuestSocket != "" {
+			if proto != "unix" {
+				return fmt.Errorf("netbackend: guest Unix socket %s requires protocol unix, not %s", r.GuestSocket, proto)
+			}
+			if r.GuestPort != 0 {
+				return fmt.Errorf("netbackend: guest Unix socket %s cannot also specify guest port %d", r.GuestSocket, r.GuestPort)
+			}
+			if err := ValidateGuestUnixSocketPath(r.GuestSocket); err != nil {
+				return fmt.Errorf("netbackend: invalid guest Unix socket %q: %w", r.GuestSocket, err)
+			}
+			if r.HostSocket != "" {
+				ln, err := listenUnixSocket(r.HostSocket)
+				if err != nil {
+					return err
+				}
+				pf.tcpList = append(pf.tcpList, &boundTCPForward{
+					rule:     PortForwardRule{Proto: "unix", HostSocket: r.HostSocket, GuestSocket: r.GuestSocket},
+					listener: ln,
+				})
+				continue
+			}
+			ln, err := net.Listen("tcp", bindAddr)
+			if err != nil {
+				return fmt.Errorf("netbackend: bind tcp %s: %w", bindAddr, err)
+			}
+			actualPort := r.HostPort
+			if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+				actualPort = uint16(tcpAddr.Port)
+			}
+			pf.tcpList = append(pf.tcpList, &boundTCPForward{
+				rule: PortForwardRule{
+					Proto:       "unix",
+					HostIP:      hostIP,
+					HostPort:    actualPort,
+					GuestSocket: r.GuestSocket,
+				},
+				listener: ln,
+			})
+			continue
+		}
 
 		if r.HostSocket != "" {
 			if proto != "tcp" {
@@ -628,6 +801,14 @@ func (pf *PortForwarder) SetAccept(fn func(net.Listener) (net.Conn, error)) {
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
 	pf.accept = fn
+}
+
+// SetGuestUnixDialer sets the dialer used to connect to Unix stream sockets
+// inside the guest VFS for rules with GuestSocket set.
+func (pf *PortForwarder) SetGuestUnixDialer(fn func(ctx context.Context, guestPath string) (net.Conn, error)) {
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	pf.guestUnixDial = fn
 }
 
 // SetBandwidthShaper shares the sandbox's bandwidth budget with all port rules.
@@ -797,21 +978,29 @@ func (pf *PortForwarder) waitResumed(ctx context.Context) {
 	}
 }
 
-// quiescedGuestConn gates the writes of a relay into the guest Netstack on
-// the pause of PortForwarder.QuiesceForSave.
-type quiescedGuestConn struct {
-	*gonet.TCPConn
+// quiescedStreamConn gates the writes of a relay into the guest on the pause
+// of PortForwarder.QuiesceForSave while preserving half-close support.
+type quiescedStreamConn struct {
+	net.Conn
 	ctx  context.Context
 	wait func(context.Context)
 }
 
 // Write implements net.Conn.Write.
-func (c quiescedGuestConn) Write(p []byte) (int, error) {
+func (c quiescedStreamConn) Write(p []byte) (int, error) {
 	c.wait(c.ctx)
 	if err := c.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return c.TCPConn.Write(p)
+	return c.Conn.Write(p)
+}
+
+// CloseWrite forwards half-close to the wrapped connection when supported.
+func (c quiescedStreamConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
 
 // spawn runs fn on a tracked goroutine. It returns false after Close, so that
@@ -862,6 +1051,14 @@ func (pf *PortForwarder) serveTCP(b *boundTCPForward) {
 		pf.mu.Lock()
 		r := b.rule
 		pf.mu.Unlock()
+		if r.GuestSocket != "" {
+			guestSocket := r.GuestSocket
+			if !pf.spawn(func() { pf.relayGuestUnixClient(guestSocket, hostConn) }) {
+				_ = hostConn.Close()
+				return
+			}
+			continue
+		}
 		guestAddr := parseGuestFullAddr(r.GuestIP, r.GuestPort)
 		fallback := allowsLoopbackFallback(r.GuestIP)
 		var client netip.Addr
@@ -874,6 +1071,56 @@ func (pf *PortForwarder) serveTCP(b *boundTCPForward) {
 		if !pf.spawn(func() { pf.relayTCPClient(guestAddr, fallback, client, hostConn) }) {
 			_ = hostConn.Close()
 			return
+		}
+	}
+}
+
+// relayGuestUnixClient connects hostConn to a Unix stream socket inside the
+// guest VFS and relays both streams. It retries during guestDialWindow while
+// waiting for the guest daemon to create and listen on guestSocket.
+func (pf *PortForwarder) relayGuestUnixClient(guestSocket string, hostConn net.Conn) {
+	defer func() { _ = hostConn.Close() }()
+
+	pf.mu.Lock()
+	dialFn := pf.guestUnixDial
+	dialWindow := pf.guestDialWindow
+	dialInterval := pf.guestDialInterval
+	pf.mu.Unlock()
+	if dialFn == nil {
+		pf.log.Debug("netbackend: guest unix dialer not configured", "guest_socket", guestSocket)
+		return
+	}
+	ctx, cancel := context.WithTimeout(pf.ctx, dialWindow)
+	defer cancel()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for ctx.Err() == nil {
+		guestConn, dialErr := dialFn(ctx, guestSocket)
+		if dialErr == nil {
+			cancel()
+			defer func() { _ = guestConn.Close() }()
+			if pf.ctx.Err() == nil {
+				relayBidirectional(pf.ctx, quiescedStreamConn{Conn: guestConn, ctx: pf.ctx, wait: pf.waitResumed}, hostConn, nil)
+			}
+			return
+		}
+		if errors.Is(dialErr, ErrGuestUnixUnavailable) || ctx.Err() != nil {
+			return
+		}
+		if timer == nil {
+			timer = time.NewTimer(dialInterval)
+		} else {
+			timer.Reset(dialInterval)
+		}
+		select {
+		case <-ctx.Done():
+			pf.log.Debug("netbackend: dial guest unix socket for forwarded connection", "guest_socket", guestSocket, "error", dialErr)
+			return
+		case <-timer.C:
 		}
 	}
 }
@@ -905,7 +1152,7 @@ func (pf *PortForwarder) relayTCPClient(guestAddr tcpip.FullAddress, fallback bo
 				defer untrack()
 				defer func() { _ = guestConn.Close() }()
 				if flowCtx.Err() == nil {
-					relayBidirectional(flowCtx, quiescedGuestConn{TCPConn: guestConn, ctx: flowCtx, wait: pf.waitResumed}, hostConn, pf.bandwidth)
+					relayBidirectional(flowCtx, quiescedStreamConn{Conn: guestConn, ctx: flowCtx, wait: pf.waitResumed}, hostConn, pf.bandwidth)
 				}
 				return
 			}

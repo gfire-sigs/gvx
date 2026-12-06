@@ -2,6 +2,320 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.32.10002026113000] - 2026-12-06
+
+This release accelerates macOS (`hvf`) and Windows (`whpx`) execution across VDSO timekeeping, memory reclamation, and context switching, eliminates macOS idle CPU storms, enables default `overlay2` support for `docker:dind`, adds read-only host lowers for `MountOverlay`, and introduces opt-in Unix host permission passthrough (`perms=host`) with per-sandbox `--umask`.
+
+### macOS (`hvf`) and Memory Performance
+
+- **VDSO parameter page mapping and startup clock priming (`pkg/gvx`, `pkg/sentry/time`)** (#332, #338):
+  - Maps `vdso.ParamsFileRange()` into guest `[vvar]` and primes `PrimedCalibratedClocks` at startup using `CNTFRQ_EL0` on `arm64` and boot-span sampling on `amd64`.
+  - Cuts `darwin/arm64` guest `time.Now()` at boot from `3,615 ns` to `26 ns` (139x faster) and cuts cold 7-package `go build` wall time from `31.16 s` to `6.89 s`.
+- **EROFS Stage-2 copy caching and VM-wide I-cache tracking (`pkg/sentry/platform/hvf`, `pkg/sentry/platform/hvcommon`, `pkg/sentry/fsimpl/erofs`)** (#333, #339):
+  - Adds a bounded 64 MiB LRU idle cache for Stage-2 private read-only copies of immutable EROFS files, replaces per-switch `IC IALLUIS` with VM-wide `icGen`/`icFlushed`, enables EL1 `TTBR0_EL1` reload, and adds `lastPT` worker affinity.
+- **Anonymous RAM backing for macOS `MemoryFile` and inline counter spins (`pkg/sentry/pgalloc`, `pkg/sentry/platform/hvf`, `internal/xsys/unix`)** (#334, #342):
+  - Backs default macOS `MemoryFile` chunks with anonymous RAM reclaimed via `madvise(MADV_ZERO)` and `madvise(MADV_FREE_REUSABLE)` (with a `mincore`-filtered fallback for pre-macOS 15 hosts), removing APFS `fcntl(F_PUNCHHOLE)` contention.
+  - Pools `darwinMincore` buffers with zero allocations, replaces closure `time.Since` spin waits with direct `CNTPCT_EL0`/`YIELD` polling, and raises `memory.guard.host_poll_interval` from `100ms` to `500ms`.
+- **Idle and periodic-wakeup CPU storm elimination (`pkg/gvx`, `pkg/sentry/pgalloc`, `pkg/sentry/platform/hvf`)** (#348, #350):
+  - Adds `MemoryFile.CommitScanDelay()` and defers `memoryGuard` `FlushCommitScan()` across transient idle bounces so periodic timers no longer bypass `commitScanIntervalRatio` and saturate XNU `mincore(2)`.
+  - Switches `hvf` worker/caller hand-offs to streak-gated adaptive spinning (`4 us` cold probe, immediate park when waking a sleeping worker on a cold context, `40 us` hot budget for sustained bursts) and calls `runtime.Gosched()` on EL2 `WFE`/`WFI` exits.
+
+### Windows (`whpx`) Performance, VDSO, and Stability
+
+- **Hot-path hypercall, lock, and allocation elimination (`pkg/sentry/platform/whpx`)** (#341, #343):
+  - Removes steady-state `WHvSetVirtualProcessorRegisters` calls when WHP auto-resumes past `HLT`, swaps `FS_BASE`/`GS_BASE` in the stub via `CR4.FSGSBASE`, uses direct `syscall.SyscallN` without slice allocations, moves FP eviction outside `Platform.mu`, retains probe VP 0, and tracks partition-wide `arm64` `icGen`/`icFlushed`.
+  - Improves `windows-latest` WHPX microbenchmarks by 17% to 48% (`host_new` -48.3%, `open_close` -17.9%, `pipe_pingpong` -29.6%, `futex_pingpong` -30.6%, `fork_wait` -30.2%).
+- **Per-partition WHPX VDSO `clock_gettime` calibration (`pkg/sentry/platform/whpx`, `pkg/sentry/time`, `pkg/gvx`)** (#340, #346):
+  - Calibrates per-partition `guest - host` counter offsets (`RDTSC` on `amd64`, `CNTVCT_EL0` with `CNTKCTL_EL1` enabled on `arm64`), verifies VP synchronization at startup, translates `[vvar]` `BaseCycles` per sandbox via `GuestCounterDomain`, and fails closed on 1 Hz `CheckCounterDrift()` shifts.
+- **FIFO virtual processor hand-off and teardown locking (`pkg/sentry/platform/whpx`)** (#331, #344):
+  - Replaces broadcast VP wakeups with a zero-allocation intrusive FIFO waiter queue to prevent multi-thread starvation timeouts under heavy `mprotect`/`getpid` contention, and guards page-table teardown with `tablesMu`.
+
+### Filesystem, Overlay, Permissions, and Container Runtime
+
+- **Opt-in Unix host permission passthrough and per-sandbox umask (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`, `pkg/rungvx`)** (#337, #349):
+  - Adds `perms=host` (`hostfs.PermHost` / `gvx.HostPermHost`) for Unix `hostfs` bind mounts and `hostfs` named volumes so guest writes obey host supplementary groups, setgid inheritance, and `chmod`/`chown` without `.gvx_meta` writes, while stripping `S_ISUID`/`S_ISGID` on regular files and preserving `0600`/`0700` virtual defaults (`perms=virtual`).
+  - Exposes `meta-dir=` on `--mount` and adds `--umask <octal|host>` (`Config.Umask`) propagated per sandbox to initial and `exec` processes.
+- **Host directory read-only lower for `MountOverlay` (`pkg/gvx`, `pkg/sentry/fsimpl/hostfs`)** (#336, #347):
+  - Allows `--mount type=overlay,src=/host/dir,dst=/work` and `gvx.MountOverlay` (`Mount.HostPath`) to mount a host directory read-only under an ephemeral `tmpfs` or persistent `ext4lite` upper layer with `IgnoreMeta` and `ESTALE` translation.
+- **Default `docker:dind` `overlay2` and Kubernetes sysfs parity (`pkg/oci`, `pkg/gvx`, `pkg/sentry/fsimpl/overlay`, `pkg/sentry/socket/netlink/netfilter`, `pkg/sentry/fsimpl/sys`)** (#331, #335, #345):
+  - Extracts OCI `Config.Volumes`, auto-mounts anonymous `tmpfs` volumes at uncovered image volume paths, accepts benign `overlay2` mount options (`index=off`, `xino=off`, `redirect_dir=off`, `metacopy=off`, `volatile`, `userxattr`), and handles `NFNL_SUBSYS_CTNETLINK` probes.
+  - Links `node0` `cpuN` entries in sysfs for kubelet CPU accounting and narrows Windows `arm64` non-zero `svc` patching to file-backed executable image pages for JVM JIT compatibility.
+
+## [v0.31.10002026113000] - 2026-12-05
+
+This release fixes netlink error framing for `vishvananda/netlink` v1.3.2+, enforces Linux bridge port isolation and hairpin forwarding with full RTNetlink reporting, and adds cgroup v2 memory, CPU, and cpuset control files required by `k3s`, `kubelet`, and CNI bridge plugins.
+
+### Netlink ACK Framing and `SOL_NETLINK` Options
+
+- **Uncapped error echo, `NLM_F_CAPPED`, and `SOL_NETLINK` options (`pkg/abi/linux`, `pkg/sentry/socket/netlink`)** (#327, #330):
+  - Implements `SOL_NETLINK` `NETLINK_CAP_ACK`, `NETLINK_EXT_ACK`, and `NETLINK_NO_ENOBUFS` socket options with `stateify` checkpoint/restore persistence while keeping `NETLINK_DUMP_STRICT_CHK` at `ENOPROTOOPT`.
+  - Echoes the full 4-byte-aligned request payload inside `NLMSG_ERROR` replies when `NETLINK_CAP_ACK` is off (matching Linux `netlink_ack`), preventing slice-bounds panics in `vishvananda/netlink` v1.3.2+ and `kube-proxy`.
+  - Sets `NLM_F_CAPPED` on 16-byte header echoes for plain ACKs (`errno == 0`) and capped errors (`NETLINK_CAP_ACK=1`), clears `NLM_F_MULTI` on error replies, and replies to `NLMSG_NOOP | NLM_F_ACK`.
+  - Routes `netfilter` (`rejectBatch`, batch sub-messages, and `ipset`) through the shared netlink error and ACK helpers while keeping `ipset` `IPSET_ATTR_LINENO` batch errors uncapped.
+
+### Bridge Port Isolation, Hairpin Forwarding, and RTNetlink Parity
+
+- **Bridge port flags and coordinator lifecycle (`pkg/tcpip/stack`, `pkg/sentry/socket/netstack`, `pkg/sentry/socket/netlink/route`)** (#328, #330):
+  - Enforces `IFLA_BRPORT_ISOLATED` (`BR_ISOLATED`) and `IFLA_BRPORT_MODE` (`BR_HAIRPIN_MODE`) in bridge forwarding and `br_netfilter` (`should_deliver` before `NF_BR_FORWARD`), persisting port flags and `BridgeFDBEntry` entries across checkpoint/restore.
+  - Supports `AF_BRIDGE` `RTM_GETLINK` dumps and lookups with `IFLA_PROTINFO | NLA_F_NESTED` (`IFLA_BRPORT_STATE`, `IFLA_BRPORT_MODE`, `IFLA_BRPORT_ISOLATED`) and `IFLA_MASTER` filtering, plus `AF_UNSPEC` `IFLA_INFO_SLAVE_KIND="bridge"` and unflagged `IFLA_INFO_SLAVE_DATA`.
+  - Supports `IFLA_MASTER=0` (`nomaster`), rejects self-enslave (`EINVAL`) and conflicting re-enslave (`EBUSY`), protects cross-namespace moves against destination name collisions, removes bridge lock inversions in `BridgeEndpoint.WritePackets`, eliminates detached-port delivery races, and accepts `NLA_F_NESTED` across nested RTNetlink attributes (`IFLA_LINKINFO`, `IFLA_INFO_DATA`, `VETH_INFO_PEER`, `IFLA_INFO_SLAVE_DATA`, `RTA_METRICS`, `RTA_ENCAP`, `RTA_MULTIPATH`).
+  - Pre-validates `RTM_SETLINK` and `RTM_NEWLINK` attributes atomically under `linkMu` before mutating links, calling `ChangeRegisteredLink`, or bringing interfaces up, cleaning up NICs cleanly on failure.
+
+### Cgroup v2 Memory, CPU, and Cpuset Controls
+
+- **Cgroup v2 control files and `parseMemoryLimit` hardening (`pkg/sentry/fsimpl/cgroup2fs`, `docs/`)** (#329, #330):
+  - Adds non-root `memory.min`, `memory.low`, `memory.swap.max`, `memory.swap.high`, `memory.swap.current`, `memory.swap.peak`, `memory.swap.events`, non-hierarchical `memory.events.local`, `cpu.max.burst` (validated against `cpu.max`), `cpu.idle`, and root plus non-root `cpuset.cpus.effective` and `cpuset.mems.effective` via Tier 2 `xplatInterfaceFiles` with full `stateify` save/restore support.
+  - Fixes `parseMemoryLimit` to reject signed values and clamp decimal, shift, and near-`MaxInt64` overflows uniformly to `"max"`, matching Linux `page_counter_memparse`.
+  - Updates `docs/compatibility.md` and `docs/recipes/docker-engine.md`, and adds real guest `hvf` E2E probes in `internal/acceptprog/parityprobe/k3s_parity.go`.
+
+## [v0.30.10042026113000] - 2026-12-03
+
+This release fixes Linux host-lockdown `SIGSYS` termination during post-lockdown reaping and forced teardown of pre-lockdown helper processes, preserving guest exit codes for `--unix-forward` runs and extension helpers.
+
+### Linux Host Lockdown and Unix Forwarding
+
+- **Pre-lockdown helper reaping and forced-kill seccomp rules (`pkg/gvx`, `pkg/rungvx`, `e2e`)** (#322, #325):
+  - Adds narrow Tier 1 seccomp rules (`helperChildSeccompRules` in `pkg/gvx/syscallfilter_linux.go`) when `Config.UnixForwards` or live extension `HelperProcess` workers are configured, allowing Go's `waitid(P_PIDFD, fd, ..., WEXITED)`, fallback `waitid(P_PID, pid, ..., WEXITED|WNOWAIT, 0)` plus positive-PID `wait4`, `pidfd_send_signal(fd, SIGKILL, 0, 0)`, and live-PID pinned `kill(pid, SIGKILL)` for extension helpers while keeping `pidfd_open` and `clone(CLONE_PIDFD)` blocked.
+  - Prevents `rungvx run --unix-forward` and `rungvx restore --unix-forward` from exiting with `SIGSYS` (exit code `159`) when reaping or force-killing the pre-lockdown helper child after guest exit.
+  - Leaves `cmd.Stderr` nil in `startBootUnixForwardHelper` (`pkg/rungvx/unix_forward.go`) so `os/exec` routes child stderr directly to `os.DevNull` without an extra pipe and copy goroutine.
+  - Adds unit tests for helper seccomp rules, real Linux seccomp subprocess regression tests (`pkg/gvx/helper_lockdown_linux_test.go`), and end-to-end exit-code and stop-teardown checks (`e2e/unix_forward_e2e_test.go`, `e2e/control_e2e_test.go`).
+
+## [v0.30.10032026113000] - 2026-12-03
+
+This release syncs `gvx` to upstream gVisor `release-20261130.0` (`849d8c12510f`, tag commit `9ad4efe6c12e`) and updates the macOS GPU renderer `mesa-source` Homebrew toolchain pins to LLVM `23.1.7`. It supersedes tag `v0.30.10022026113000`, whose `gpu-renderer` release build failed before publication due to the upstream Homebrew LLVM bump.
+
+### Upstream Sync and Runtime Improvements
+
+- **gVisor `release-20261130.0` sync (`UPSTREAM_COMMIT`, `pkg/sentry/`, `pkg/tcpip/`)** (#323):
+  - Advances the tracked upstream gVisor `go` branch from `32782732de2d` (`release-20261123.2`) to `849d8c12510f` (`release-20261130.0`), updating overlay `noxattr` and `noxattrInconclusive` rename handling, `pgalloc.MemoryFileOpts.DisableSeekData`, netstack `MinimumPacketSize` cleanup and ephemeral port checks, and `urpc` peer PID validation.
+  - Refreshes `tools/upstream/sync_manifest.json` and regenerates `pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt` and `pkg/sentry/fsimpl/overlay/overlay_state_autogen.go`.
+- **Linux `systrap` seccomp listener ownership and sysmsg stack budget (`pkg/sentry/platform/systrap`, `docs/architecture.md`)** (#323):
+  - Adopts upstream `seccompNotifyFDs` ownership tracking (`ownSeccompNotifyFD`, `closeSeccompNotifyFD`) and closes listener FDs when idle stubs are destroyed in `freeSyscallThread`.
+  - Preserves `installSeccompNotifyIfFree` `EBUSY` fallback to the futex loop and adds `canCreateSysmsgThread` to combine upstream `numSysmsgStacksOutOfUse` with local `sysmsgThreadLimit`.
+  - Propagates `initSysmsgThread` `stackMayBeMapped` state through `runSysmsgThreadInit` so failed thread initialization never returns an in-use stack ID to `sysmsgStackPool`.
+  - Documents `seccompNotifyFDs` and `seccompNotifyBusy` in `docs/architecture.md` Section 3.12 and adds regression tests across `overlay`, `pgalloc`, `pkg/gvx`, and `systrap`.
+
+### macOS GPU Renderer Packaging
+
+- **Homebrew `mesa-source` toolchain pins (`ext/workers/gpu-renderer/third_party.lock`)** (#324):
+  - Updates `TOOLCHAIN.llvm.version` (`23.1.6` to `23.1.7`), `TOOLCHAIN.libclc.version` (`23.1.6` to `23.1.7`), and `TOOLCHAIN.spirv-llvm-translator.version` (`23.1.3` to `23.1.4`) to match current `macos-26` Homebrew formulas, verified with `--driver-source mesa-source`, `--selftest` (`venus` and `virgl`), and Gate G1 (`TestE2EGateGPUVulkan`).
+
+## [v0.30.10022026113000] - 2026-12-03
+
+Superseded before release publication by `v0.30.10032026113000`. This tag syncs `gvx` to upstream gVisor `release-20261130.0` (`849d8c12510f`, tag commit `9ad4efe6c12e`). It brings overlay `noxattr` probing fixes, `pgalloc` `DisableSeekData` support, Linux `systrap` seccomp listener ownership and `PTRACE_O_TRACEFORK` stub creation, and netstack ephemeral port hardening.
+
+### Upstream Sync and Runtime Improvements
+
+- **gVisor `release-20261130.0` sync (`UPSTREAM_COMMIT`, `pkg/sentry/`, `pkg/tcpip/`)** (#323):
+  - Advances the tracked upstream gVisor `go` branch from `32782732de2d` (`release-20261123.2`) to `849d8c12510f` (`release-20261130.0`), updating overlay `noxattr` and `noxattrInconclusive` rename handling, `pgalloc.MemoryFileOpts.DisableSeekData`, netstack `MinimumPacketSize` cleanup and ephemeral port checks, and `urpc` peer PID validation.
+  - Refreshes `tools/upstream/sync_manifest.json` and regenerates `pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt` and `pkg/sentry/fsimpl/overlay/overlay_state_autogen.go`.
+- **Linux `systrap` seccomp listener ownership and sysmsg stack budget (`pkg/sentry/platform/systrap`, `docs/architecture.md`)** (#323):
+  - Adopts upstream `seccompNotifyFDs` ownership tracking (`ownSeccompNotifyFD`, `closeSeccompNotifyFD`) and closes listener FDs when idle stubs are destroyed in `freeSyscallThread`.
+  - Preserves `installSeccompNotifyIfFree` `EBUSY` fallback to the futex loop and adds `canCreateSysmsgThread` to combine upstream `numSysmsgStacksOutOfUse` with local `sysmsgThreadLimit`.
+  - Propagates `initSysmsgThread` `stackMayBeMapped` state through `runSysmsgThreadInit` so failed thread initialization never returns an in-use stack ID to `sysmsgStackPool`.
+  - Documents `seccompNotifyFDs` and `seccompNotifyBusy` in `docs/architecture.md` Section 3.12 and adds regression tests across `overlay`, `pgalloc`, `pkg/gvx`, and `systrap`.
+
+## [v0.30.10012026112302] - 2026-11-29
+
+This release syncs `gvx` to upstream gVisor `release-20261123.2` (`32782732de2d`, tag commit `de7dc4736c29`), bringing upstream VFS Landlock foundations, `SIOCSIFFLAGS` support, `systrap` seccomp notify hardening, and custom `gvx` VFS and netstack seam adaptations.
+
+### Upstream Sync and VFS Landlock Support
+
+- **gVisor `release-20261123.2` sync (`UPSTREAM_COMMIT`, `pkg/sentry/`, `pkg/tcpip/`)** (#321):
+  - Updates the tracked upstream gVisor `go` branch from `83df8eae069e` (`release-20261123.0`) to `32782732de2d` (`release-20261123.2`), adding upstream VFS Landlock ABI v1 scaffolding, `SIOCSIFFLAGS` ioctl support, `systrap` seccomp listener verification (`SECCOMP_IOCTL_NOTIF_SEND`), and `testing/synctest`-compatible wait reasons.
+  - Refreshes `tools/upstream/sync_manifest.json`, protects `pkg/sentry/fsimpl/rpcfs/**` in `tools/upstream/file_mask.txt`, and regenerates `pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt`.
+- **Custom VFS Landlock parity (`pkg/sentry/fsimpl/hostfs`, `pkg/sentry/fsimpl/ext4lite`, `pkg/sentry/fsimpl/rpcfs`, `pkg/sentry/fsimpl/overlay`, `pkg/gvx`)** (#321):
+  - Implements `DentryImpl.LandlockSlot` and `FilesystemImpl.WalkAncestors` (under `ancestryMu.RLock`) on `hostfs`, `ext4lite`, and `rpcfs`.
+  - Recognizes `ext4` (`ext4lite`) and `hostfs` in `overlay.layerIdentifiesFilesByInode` so hard links on custom overlay upper layers share one Landlock object.
+  - Marks the disconnected stdio device mount `Internal: true` in `pkg/gvx/stdio_device.go` and verifies `tmpfs`, `hostfs`, `ext4lite`, `rpcfs`, and `overlay` Landlock parity.
+
+### Linux Seccomp and Netstack Compatibility
+
+- **Linux `hostfs` `utimensat` seccomp rule (`pkg/gvx/syscallfilter_linux.go`)** (#321):
+  - Allows named `utimensat(AT_SYMLINK_NOFOLLOW)` relative to non-negative host directory descriptors under `hostDirs` after upstream narrowed `runsc` `hostFilesystemFilters` to `procSelfFD`.
+- **Netlink `IFLA_OPERSTATE` and `LinkKind.Flags` parity (`pkg/sentry/socket/netlink/route`, `pkg/sentry/socket/netstack`)** (#321):
+  - Aligns `writeLinkInfoWithStack` fallback `IFLA_OPERSTATE` with upstream `IFF_RUNNING` semantics.
+  - Passes `linuxFlags(nicInfo)` into `combineLinkFlags` so `LinkKind.Flags` such as `IFF_NOARP` on WireGuard interfaces round-trip across `SIOCSIFFLAGS` and `RTM_SETLINK`.
+
+## [v0.30.10002026112300] - 2026-11-29
+
+This release adds host-to-guest Unix socket forwarding and updates the Docker Engine recipe to forward `/var/run/docker.sock` directly without plaintext TCP `2375`. It also fixes propagated-mount `EBUSY` failures in Sentry `UmountAt`, prevents `SIGSYS` on locked-down Unix socket teardown, and improves Linux host diagnostics.
+
+### Networking and Host-to-Guest Unix Socket Forwarding
+
+- **Host-to-guest Unix stream socket forwarding (`pkg/netbackend`, `pkg/gvx`, `pkg/rungvx`, `docs/`)** (#314, #318, #320):
+  - Adds `-p unix:HOST_SOCK:unix:GUEST_SOCK` and `-p [IP:]HOST_PORT:unix:GUEST_SOCK` forwarding across all network modes (`nat`, `none`, `wg`, `link`), dialing guest listeners through `VFS.BoundEndpointAt` with symlink traversal.
+  - Updates `docs/recipes/docker-engine.md` to run `docker:dind dockerd` over `-p unix:~/.gvx/docker.sock:unix:/var/run/docker.sock`, removing guest plaintext TCP `2375` listeners and Docker 29+ deprecation notices.
+  - Preserves host lockdown and checkpoint invariants with Linux seccomp rules for non-NAT stream forwards, pre-captured in-memory path resolution for `port rm`, lock-free `PortForwarder.Close()` teardown, and checkpoint draining of open dialed Unix connections.
+- **Locked-down host Unix socket teardown (`pkg/netbackend`, `pkg/gvx`)** (#312, #315, #316):
+  - Sets `SetUnlinkOnClose(false)` on pre-bound host Unix port-forward listeners so closing them under Linux `HostFSNone` seccomp does not trigger `SIGSYS` via `unlinkat` during `SIGTERM` shutdown.
+  - Removes newly created socket files if `os.Chmod` fails before lockdown, and adds a Linux seccomp teardown regression test.
+
+### Sentry VFS and Docker Engine Startup
+
+- **Propagated mount busy-reference check in `UmountAt` (`pkg/sentry/vfs`, `docs/recipes/docker-engine.md`)** (#314, #319):
+  - Passes caller reference count `1` for the target mount and `0` for propagated peer and follower mounts in `arePropMountsBusy`.
+  - Eliminates BuildKit `userxattr-check` `overlayfs` unmount `EBUSY` retries (~5 s startup delay) and dangling mounts in `docker:dind`.
+
+### Host Diagnostics and Documentation
+
+- **Landlock workaround hint and Linux `PlatformAuto` selection (`pkg/gvx`, `pkg/hostlockdown`, `docs/recipes/docker-engine.md`)** (#313, #316, #317):
+  - Appends a workaround hint (named `ext4lite` volume or `-lockdown=false`) when Linux host mounts fail due to missing Landlock LSM while preserving `ErrUnsupported` wrapping.
+  - Selects `systrap` directly for `PlatformAuto` on Linux and Android without emitting a misleading missing-hypervisor warning.
+  - Documents standalone static `docker` CLI `buildx` plugin setup in `docs/recipes/docker-engine.md`.
+
+## [v0.29.10002026112300] - 2026-11-28
+
+This release moves Windows default named volumes out of the layer cache and hardens unwritable-`HOME` cache paths. It also switches ARM64 EL0 ID register emulation to Linux-aligned allowlists and adds Linux `systrap` AppArmor diagnostics.
+
+### Storage and Host Directories
+
+- **Windows default named volumes outside cache (`pkg/gvx`, `docs/cli.md`)** (#305):
+  - Moves Windows default named volumes from `%LOCALAPPDATA%\gvx\cache\volumes` to `%LOCALAPPDATA%\gvx\volumes`. This keeps persistent volumes safe from cache cleanups, backup exclusions, and `%APPDATA%` roaming profiles.
+  - Migrates legacy `%LOCALAPPDATA%\gvx\cache\volumes` on first default use and stages an unprivileged NTFS directory junction via `MoveFileEx` for older releases, falling back to `os.Symlink` for UNC targets.
+- **Unwritable-`HOME` and read-only cache hardening (`pkg/gvx`, `pkg/rungvx`)** (#297, #302):
+  - Skips creating the default host layer cache in `loadCachedReference` when `OCICacheDir` is set and the default cache is absent or unreadable.
+  - Aligns `ephemeralVolumeRoot` precedence with `volumeRoot` (`VolumeDir`, `OCICacheDir`, `GVX_VOLUME_DIR`, platform default) and stores ephemeral images under `<VolumeDir>/.ephemeral-volumes`.
+  - Adds `openExisting` and `openExistingPullCache` so `rungvx images`, `inspect`, `rmi`, `tag`, `save`, and `push` do not create an empty cache directory when absent.
+- **Android named control socket fallback (`pkg/gvx/control`, `docs/components/android.md`)** (#305):
+  - Resolves Android named control sockets under explicit `TMPDIR` (within `sockaddr_un.sun_path` limits), `os.UserCacheDir()`, or uid-scoped `os.TempDir()` (`/data/local/tmp`) instead of non-existent `/tmp`.
+
+### ARM64 Hypervisor Emulation
+
+- **Allowlist sanitization and RAZ emulation for EL0 ARM64 ID registers (`pkg/sentry/platform/hvcommon`, `pkg/sentry/platform/hvf`, `pkg/cpuid`)** (#298, #303):
+  - Replaces partial ID register hide masks with Linux `FTR_VISIBLE` allowlist masks and safe values (including hiding `ID_AA64MMFR0_EL1.ASIDBits`). This prevents nested `linux/arm64` `rungvx` and `runsc` `SIGILL` faults on Apple M4 Pro.
+  - Emulates `MPIDR_EL1`, `ID_AA64DFR0_EL1`, and read-as-zero for untracked `Op0=3, Op1=0, CRn=0, CRm=2..7` ID registers while keeping `SIGILL` for `TCR_EL1` and writes.
+  - Adds a live `hvf` guest test verifying real EL0 `MRS` reads against all 31 `cpuid.HostFeatureSet()` `AT_HWCAP` and `AT_HWCAP2` features.
+
+### Linux Container Diagnostics and Documentation
+
+- **Stacked AppArmor and Yama `ptrace_scope` hints (`pkg/gvx`, `docs/troubleshooting.md`)** (#299, #304):
+  - Reads `/proc/self/attr/apparmor/current` and `/proc/sys/kernel/yama/ptrace_scope` before lockdown when Linux `systrap` fails. Surfaces actionable hints in backend errors and `SystemInfo.BackendWarnings`.
+  - Documents stacked AppArmor profiles (`cri-containerd.apparmor.d//&unconfined` under `kernel.apparmor_restrict_unprivileged_unconfined=1`), runtime upgrades (`containerd/containerd#14487` and `moby/profiles`), `yama.ptrace_scope`, and temporary `Unconfined` container settings.
+
+## [v0.28.10002026112300] - 2026-11-27
+
+This release adds a prebuilt `darwin/arm64-ext` archive shipping `rungvx` with compiled `ext/` extensions (including macOS GPU support for `-gpu=venus` and `-gpu=virgl`), extends deterministic `slimlink` dead-method elimination checks to `ext/cmd/rungvx`, and adds troubleshooting links to standalone recovery Gists and community Q&A discussions.
+
+### Packaging and Release Pipeline
+
+- **Prebuilt `darwin/arm64-ext` release archive (`.github/workflows/release.yml`, `README.md`, `docs/cli.md`, `AGENTS.md`)**:
+  - Adds `rungvx-<tag>-darwin-arm64-ext.tar.gz` built from `./ext/cmd/rungvx` with `CGO_ENABLED=0`, `GOARM64=v8.4`, `-tags ext_all`, `scripts/slim-build.sh`, and the `com.apple.security.hypervisor` entitlement.
+  - Preserves the single `rungvx` binary name inside the archive and verifies `build options: cgo=0 tags=ext_all extensions=gpu` and `extension gpu: modes=venus,virgl` on the macOS release runner.
+  - Pairs the archive with the existing `gvx-gpu-renderer-<tag>-darwin-arm64.tar.gz` bundle under `SHA256SUMS` and SLSA v1 Sigstore provenance attestations while keeping core `rungvx` release archives free of extensions (`extensions=none`).
+  - Publishes matching `ext/<tag>` tags alongside `<tag>` so `go version -m` and `rungvx version` record `<tag>` cleanly for `z.gfire.dev/gvx/ext` builds.
+- **Extension `slimlink` reproducibility and `<ReflectMethod>` CI gate (`.github/workflows/ext.yml`)**:
+  - Verifies deterministic SHA-256 parity across repeated `scripts/slim-build.sh` runs of `./ext/cmd/rungvx` (`-tags ext_all`) and enforces zero `<ReflectMethod>` symbols via `-ldflags=-dumpdep`.
+
+### Documentation
+
+- **Troubleshooting recovery scripts and Q&A references (`docs/troubleshooting.md`, `docs/recipes/docker-engine.md`, `docs/recipes/kubernetes.md`)**:
+  - Links runnable standalone recovery Gists for rootless Docker, nested `docker:dind` inside gVisor, `ext4lite` RL episode resets, `k3s`, and embedded Go sandboxes alongside GitHub Discussions Q&A.
+
+## [v0.27.10012026112300] - 2026-11-27
+
+This release fixes checkpoint and control-plane concurrency races, hardens island-slot allocation in Windows `systrap`, and eliminates flaky tests across the suite.
+
+### Reliability and Runtime Fixes
+
+- **Stdio quiesce barrier across checkpoints and serialized kernel startup state (`pkg/gvx`)** (#283):
+  - Quiesces host `stdinPump` and `ttyState` readers (including `SIGWINCH` resize handlers) before `Kernel.SaveTo` in `Checkpoint` and `CheckpointStream`, avoiding concurrent `waiter.Queue` mutations during state serialization.
+  - Moves `ttyState` echo writes outside `deliveryMu`, drains `deliveryMu` in `stop()`, cancels `exec` helpers before deleting sessions, and notifies restored `stdin` readers cleanly.
+  - Serializes `Sandbox.kernelStartDone` and `Sandbox.kernelExited` so `sandboxStateString` reports `"starting"`, `"running"`, and `"exited"` accurately across startup and teardown.
+- **Windows `systrap` island-slot scrubbing and retry budget (`pkg/sentry/platform/systrap`)** (#284):
+  - Makes `slotSeamSafe` a pure predicate and makes `installSlot` the sole owner of scrubbing seam-rejected slot buffers before advancing.
+  - Raises `maxInstallSlotAttempts` from 20 to 30 so trampolines tolerate up to two quarantined islands under adversarial page layouts.
+
+### Test Stability
+
+- **Deterministic synchronization and port isolation across test suites (`internal/testelf`, `pkg/sentry/fsimpl/hostfs`, `pkg/gvx`, `pkg/rungvx`, `pkg/netbackend`, `e2e`)** (#285):
+  - Updates `BuildGuestHTTPServerELF64At` on `arm64` and `amd64` to call `SYS_shutdown(SHUT_WR)` and drain peer reads before closing sockets, avoiding response truncation during teardown.
+  - Probes `hostfs` capabilities once in `TestOpenMakesNoHostCallForEachRecord`, binds ephemeral `:0` host ports in dynamic-port tests, and retries bind collisions in auto-publish tests.
+  - Guards `net.Pipe` stdin writes with deadlines, drains volume CLI sandboxes before `TempDir` removal, and replaces fixed `50ms` sleeps with causal barriers.
+
+## [v0.27.10002026112300] - 2026-11-27
+
+This release lowers `rungvx` binary sizes across all targets while keeping standard Go stack traces and runtime metadata. It gates `nvproxy` behind a build tag, removes reflection method lookups in `pkg/state` and `pkg/rungvx`, and enables linker dead-method elimination.
+
+### Packaging and Binary Size
+
+- **DCE-only overlay Go linker for release builds (`tools/slimlink`, `scripts/slim-build.sh`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`)** (#282):
+  - Adds `tools/slimlink`, which patches `cmd/link/internal/ld/deadcode.go` via `-overlay` so Go 1.27's `reflect.Type.Methods` iterator does not pin every exported method.
+  - Preserves standard `pclntab`, stack traces, `runtime.Caller`, garbage-collection maps, and `pprof` metadata in production binaries.
+  - Builds desktop, server, and Android `rungvx` archives through `scripts/slim-build.sh`, lowering compressed release archive sizes by 13% to 14%.
+  - Verifies zero `<ReflectMethod>` symbols in `cmd/rungvx` during CI audits and confirms reproducible `scripts/slim-build.sh` builds inside `gvx`.
+- **Opt-in `nvproxy` build tag across all platforms (`pkg/sentry/fsimpl/proc`, `pkg/sentry/devices/nvproxy`, `runsc/boot/filter/config`)** (#279):
+  - Excludes proxy code for NVIDIA GPU ioctls from default builds on all platforms; pass `-tags nvproxy` on Linux to include it.
+  - Fails fast when `opt.NVProxy` is enabled in a build compiled without `-tags nvproxy`.
+- **Zero-`MethodByName` `--format` template evaluator (`pkg/rungvx`)** (#281):
+  - Replaces `text/template` execution in `pkg/rungvx` with `template_eval.go`, a parser-backed evaluator that omits `reflect.Value.MethodByName` and `reflect.Value.Method`.
+  - Preserves Go template actions, pipelines, builtins, channel iteration, and `--format` output parity, verified by differential unit and fuzz tests against `text/template`.
+- **Method-reflection-free type hashing (`pkg/state`)** (#280):
+  - Updates `hashTypeSig` in `pkg/state` to hash type signatures without calling `reflect.Type.Method`, unblocking linker dead-method elimination across `pkg/state` callers.
+
+## [v0.26.10002026112300] - 2026-11-26
+
+This release adds opt-in contained host symbolic links for `hostfs` bind mounts, enforces symlink containment across mutating directory and link operations, and adds APIs to inspect virtual symbolic links.
+
+### Features
+
+- **Opt-in contained host symbolic links for `hostfs` (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`, `pkg/rungvx`)** (#267, #278):
+  - Adds `hostfs.SymlinkMode` (`SymlinkVirtual` default, `SymlinkContained` opt-in), `OpenOptions.SymlinkMode`, `Config.WorkspaceSymlinkMode`, `Mount.SymlinkMode`, and `--mount ...,symlinks=virtual|contained`.
+  - Materializes eligible contained relative guest symbolic links on Linux and macOS via `symlinkat(2)` on verified parent directory handles; falls back transparently to `.gvx_meta` for non-eligible targets and on Windows.
+  - Persists optional `UID`, `GID`, and extended attributes for native host symbolic links in identity-keyed `.gvx_meta` records while reading target strings from the host OS.
+  - Adds `Workspace.VirtualSymlinks()` and `hostfs.VirtualSymlinksAt(metaPath, workspaceDir)` to list guest symbolic links stored in `.gvx_meta`.
+
+### Reliability and Containment
+
+- **Serialized containment enforcement across `rename`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`, and `link` (`pkg/sentry/fsimpl/hostfs`)** (#278):
+  - Serializes non-virtual host mutations under `.gvx_meta.lock` with fresh parent pin verification and live entry checks while preserving same-parent O(1) syscall budgets.
+  - Durably demotes visible host symbolic links to `.gvx_meta` before unlinking when a move or exchange would break containment, keeping open `O_PATH` descriptors and VFS dentries live.
+  - Rejects directory moves and exchanges with `EACCES` when hidden or shadowed subtrees contain unsafe host symbolic links.
+
+## [v0.25.10002026112300] - 2026-11-26
+
+This release adds embedder-supplied L3 packet links, external `hostfs` metadata directories, image label metadata, and persistent EROFS layer verification caching. It also fixes a memory-manager closure escape under `-race` and a Windows `systrap` poisoned-island stall.
+
+### Features
+
+- **Image labels and config digest on resolved OCI images (`pkg/oci`, `pkg/gvx`)** (#265, #270):
+  - Exposes `Labels` on `oci.RuntimeConfig` and `ConfigDigest` on `oci.ResolvedImage` across registry pulls, cache loads, OCI layouts, and Docker archives.
+  - Keeps `ConfigDigest` empty and `Labels` nil for plain rootfs tarballs, unifying cached loads through `finishImage`.
+- **External metadata directories for `hostfs` workspaces (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`)** (#266, #271):
+  - Adds `OpenOptions.MetaDir`, `OpenWorkspaceWithOptions`, `Workspace.MetaDir`, `ReadMetaAt`, `Mount.MetaDir`, and `Config.WorkspaceMetaDir` to relocate `.gvx_meta` journals and locks outside workspaces.
+  - Isolates journal operations on a dedicated pinned directory handle, enforces physical and lexical disjointness checks, and authorizes external directories under `hostlockdown`.
+- **Embedder-supplied L3 packet stream networking (`pkg/netbackend`, `pkg/gvx`, `pkg/hostlockdown`)** (#269, #272):
+  - Adds `NetModeLink` (`"link"`), `Config.LinkConn`, `Config.LinkMTU`, `netbackend.PacketLink`, and the `net.link.queue_length` tunable for length-prefixed L3 IPv4 and IPv6 streams.
+  - Validates stream sockets on Unix and Windows, keeps outbound host networking disabled under `hostlockdown`, and preserves `Eth0Config` across checkpoint and restore.
+
+### Performance
+
+- **Persistent EROFS layer verification cache and shared `LayerCache` (`pkg/oci`, `pkg/gvx`)** (#268, #273):
+  - Stores platform file identity in sibling `.erofs.id` sidecars while keeping `.sum` integrity files compatible with `v0.24` binaries, skipping redundant layer re-hashing across starts.
+  - Adds `AlwaysVerify`, `Limits`, and `DNSServers` to `oci.CacheOptions`, plus `gvx.NewLayerCacheWithOptions` and `Config.LayerCache` for shared caches across `New` and `Restore`.
+
+### Reliability and Bug Fixes
+
+- **Non-escaping `MemoryManager` internal-mapping callbacks (`pkg/sentry/mm`)** (#274):
+  - Replaces `hostWriteWrap` and `hostWriteWrapVec` with direct `noteHostWrite` and `noteHostWriteVec` calls inside `withInternalMappings` and `withVecInternalMappings`.
+  - Prevents `-race` instrumentation from escaping callbacks holding `gohacks.Noescape` stack slices to the heap across goroutine stack growth on Linux and Windows.
+- **Windows `systrap` poisoned jump-offset islands (`pkg/sentry/platform/systrap`)** (#275):
+  - Rejects `windows/amd64` trampoline island candidates whose forward or reverse `rel32` upper 16 bits form raw kernel-exit byte pairs (`0F 05`, `CD 2E`, or `0F 34`).
+  - Filters poisoned existing islands in `allocNearLocked` and excludes repeatedly rejected islands in `installSlot` so quarantine reclaim and new island allocation do not stall.
+- **Checkpoint, extension, and CLI test hardening (`pkg/gvx`, `pkg/rungvx`)** (#276):
+  - Raises Windows `-race` timeout budgets, replaces unsynchronized `bytes.Buffer` streams with `syncBuffer`, guarantees sandbox teardown on early failure, and reports guest exit codes and `stderr`.
+
+## [v0.24.10012026112300] - 2026-11-25
+
+This release adds Tier 2 allocation statistics and releaser synchronization helpers to `pgalloc`. It also fixes external `shmem` scan interference in the Linux `systrap` idle-stub leak test.
+
+### Testing and Memory Accounting
+
+- **Deterministic `pgalloc` releaser status and `systrap` leak verification (`pkg/sentry/pgalloc`, `pkg/sentry/platform/systrap`)** (#263, #264):
+  - Adds `MemoryFile.AllocationStats()`, `MemoryFile.WaitReleaserIdle(ctx)`, and `ErrMemoryFileDestroyed` in `pkg/sentry/pgalloc/usage_stats_xplat.go` to query logical allocations and wait for releaser quiescence.
+  - Updates `TestDestroyingEveryReleasedStubLeaksNothing` to wait for releaser quiescence, assert exact allocated bytes and file size, and check `SEEK_DATA`/`SEEK_HOLE` residency on owned stub ranges.
+  - Accounts for shared host pages on 16 KiB Linux kernels and isolates leak checks from external scanners that read-fault free `memfd` offsets.
+
 ## [v0.24.10002026112300] - 2026-11-25
 
 This release moves default named volumes out of host cache directories into user data directories with automatic legacy migration. It also adds `-volume-dir` and `GVX_VOLUME_DIR` controls across the CLI and Go SDK, and resolves relative guest executables against the working directory.

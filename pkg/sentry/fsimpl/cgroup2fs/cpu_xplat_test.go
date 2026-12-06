@@ -19,14 +19,20 @@ import (
 	"errors"
 	"math"
 	"runtime"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 	"weak"
 
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 // newTestCPU returns a cpu controller in the state that newController makes,
@@ -263,4 +269,186 @@ func TestBandwidthKernelPrefersTheContextKernel(t *testing.T) {
 		t.Errorf("bandwidthKernel with a context Kernel = %p, want %p", got, other)
 	}
 	runtime.KeepAlive(saved)
+}
+
+// Property: cpu.max.burst and cpu.idle are absent on root, present on non-root
+// with mode 0644 and default "0\n", enforce Linux tg_set_cfs_bandwidth bounds
+// (burst <= quota and quota + burst <= maxCPUQuotaUSec) symmetrically across
+// cpu.max.burst and cpu.max writes without data races, and clean up on -cpu.
+// Distinct fault: ENOENT on cpu.max.burst/cpu.idle, accepting invalid burst >
+// quota or quota + burst overflow, or racing cpu.max with cpu.max.burst.
+func TestCPUMaxBurstAndIdleLifecycle(t *testing.T) {
+	k, _, root := bootTestKernelWithInitTask(t, MemoryEnforcerOptions{})
+	sctx := k.SupervisorContext()
+	creds := auth.CredentialsFromContext(sctx)
+	vfsObj := k.VFS()
+	fs := k.Cgroup2FS().(*filesystem)
+	t.Cleanup(fs.releaseXplat)
+
+	assertCgroupENOENT(t, sctx, vfsObj, creds, root, "/cgroup/cpu.max.burst")
+	assertCgroupENOENT(t, sctx, vfsObj, creds, root, "/cgroup/cpu.idle")
+
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/cgroup.subtree_control", "+cpu\n")
+	if err := vfsObj.MkdirAt(sctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/cgroup/pod")}, &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(/cgroup/pod): %v", err)
+	}
+
+	for _, name := range []string{"cpu.max.burst", "cpu.idle"} {
+		p := "/cgroup/pod/" + name
+		if got := statCgroupMode(t, sctx, vfsObj, creds, root, p); got != 0644 {
+			t.Errorf("%s perm = %#o, want 0644", p, got)
+		}
+		if got := readCgroupFile(t, sctx, vfsObj, creds, root, p); got != "0\n" {
+			t.Errorf("%s default = %q, want \"0\\n\"", p, got)
+		}
+	}
+
+	// Unlimited cpu.max allows any burst up to maxCPUQuotaUSec.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", "50000\n")
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst"); got != "50000\n" {
+		t.Errorf("cpu.max.burst = %q, want \"50000\\n\"", got)
+	}
+
+	// Setting cpu.max quota < current burst must fail EINVAL.
+	if err := writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", "40000 100000\n"); !errors.Is(err, linuxerr.EINVAL) {
+		t.Errorf("cpu.max quota < burst = %v, want EINVAL", err)
+	}
+	// Setting cpu.max quota == burst succeeds.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", "50000 100000\n")
+	// Increasing burst > quota fails EINVAL.
+	if err := writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", "50001\n"); !errors.Is(err, linuxerr.EINVAL) {
+		t.Errorf("cpu.max.burst > quota = %v, want EINVAL", err)
+	}
+	// quota + burst > maxCPUQuotaUSec fails symmetrically in both directions.
+	halfPlus := int64((maxCPUQuotaUSec / 2) + 1)
+	halfPlusStr := strconv.FormatInt(halfPlus, 10)
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", "max 100000\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", "0\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", halfPlusStr+" 100000\n")
+	if err := writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", halfPlusStr+"\n"); !errors.Is(err, linuxerr.EINVAL) {
+		t.Errorf("cpu.max.burst with quota+burst > max = %v, want EINVAL", err)
+	}
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", "max 100000\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", halfPlusStr+"\n")
+	if err := writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", halfPlusStr+" 100000\n"); !errors.Is(err, linuxerr.EINVAL) {
+		t.Errorf("cpu.max with quota+burst > max = %v, want EINVAL", err)
+	}
+
+	// Malformed burst strings rejected with EINVAL.
+	for _, bad := range []string{"-1\n", "+10\n", "abc\n", "", "18446744073709551615\n", strings.Repeat("1", 1025)} {
+		if err := writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", bad); !errors.Is(err, linuxerr.EINVAL) {
+			t.Errorf("cpu.max.burst write %q = %v, want EINVAL", bad, err)
+		}
+	}
+
+	// Concurrent cpu.max and cpu.max.burst writes must never race under -race.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", "0\n")
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", "50000 100000\n")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			_ = writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", "30000 100000\n")
+			_ = writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max", "60000 100000\n")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			_ = writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", "40000\n")
+			_ = writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst", "10000\n")
+		}
+	}()
+	wg.Wait()
+
+	// cpu.idle accepts 0/1 with whitespace and rejects everything else.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.idle", " 1 \n")
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.idle"); got != "1\n" {
+		t.Errorf("cpu.idle = %q, want \"1\\n\"", got)
+	}
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.idle", "0\n")
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.idle"); got != "0\n" {
+		t.Errorf("cpu.idle = %q, want \"0\\n\"", got)
+	}
+	for _, bad := range []string{"2\n", "-1\n", "+1\n", "true\n", "", strings.Repeat("0", 1025)} {
+		if err := writeCgroupCtxErr(sctx, vfsObj, creds, root, "/cgroup/pod/cpu.idle", bad); !errors.Is(err, linuxerr.EINVAL) {
+			t.Errorf("cpu.idle write %q = %v, want EINVAL", bad, err)
+		}
+	}
+
+	// Disabling -cpu removes both files.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/cgroup.subtree_control", "-cpu\n")
+	assertCgroupENOENT(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.max.burst")
+	assertCgroupENOENT(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpu.idle")
+}
+
+// Property: cpuset.cpus.effective and cpuset.mems.effective exist on both root
+// and non-root cgroups (mode 0444), compute hierarchical intersection with
+// parent fallback on empty or disjoint child masks, and clean up on -cpuset.
+// Distinct fault: ENOENT on kubelet cpuset.*.effective reads or ignoring parent
+// intersection / disjoint fallback.
+func TestCPUSetEffectiveFiles(t *testing.T) {
+	k, _, root := bootTestKernelWithInitTaskCores(t, MemoryEnforcerOptions{}, 4)
+	sctx := k.SupervisorContext()
+	creds := auth.CredentialsFromContext(sctx)
+	vfsObj := k.VFS()
+	fs := k.Cgroup2FS().(*filesystem)
+	t.Cleanup(fs.releaseXplat)
+
+	// Present on root with mode 0444.
+	for _, tc := range []struct{ path, want string }{
+		{"/cgroup/cpuset.cpus.effective", "0-3\n"},
+		{"/cgroup/cpuset.mems.effective", "0\n"},
+	} {
+		if got := statCgroupMode(t, sctx, vfsObj, creds, root, tc.path); got != 0444 {
+			t.Errorf("%s perm = %#o, want 0444", tc.path, got)
+		}
+		if got := readCgroupFile(t, sctx, vfsObj, creds, root, tc.path); got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/cgroup.subtree_control", "+cpuset\n")
+	if err := vfsObj.MkdirAt(sctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/cgroup/pod")}, &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(/cgroup/pod): %v", err)
+	}
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cgroup.subtree_control", "+cpuset\n")
+	if err := vfsObj.MkdirAt(sctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/cgroup/pod/child")}, &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(/cgroup/pod/child): %v", err)
+	}
+
+	// Empty cpuset inherits root's 0-3.
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus.effective"); got != "0-3\n" {
+		t.Errorf("initial child cpuset.cpus.effective = %q, want \"0-3\\n\"", got)
+	}
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.mems.effective"); got != "0\n" {
+		t.Errorf("child cpuset.mems.effective = %q, want \"0\\n\"", got)
+	}
+
+	// Restrict parent to 0,2-3: both parent and empty child see 0,2-3.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpuset.cpus", "0,2-3\n")
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cpuset.cpus.effective"); got != "0,2-3\n" {
+		t.Errorf("parent cpuset.cpus.effective = %q, want \"0,2-3\\n\"", got)
+	}
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus.effective"); got != "0,2-3\n" {
+		t.Errorf("empty child cpuset.cpus.effective = %q, want \"0,2-3\\n\"", got)
+	}
+
+	// Child sets 1-3: intersection with parent {0,2,3} is 2-3.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus", "1-3\n")
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus.effective"); got != "2-3\n" {
+		t.Errorf("intersected child cpuset.cpus.effective = %q, want \"2-3\\n\"", got)
+	}
+
+	// Child sets disjoint mask 1: falls back to parent effective 0,2-3.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus", "1\n")
+	if got := readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus.effective"); got != "0,2-3\n" {
+		t.Errorf("disjoint child cpuset.cpus.effective = %q, want \"0,2-3\\n\"", got)
+	}
+
+	// Disable -cpuset removes effective files on child.
+	writeCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/pod/cgroup.subtree_control", "-cpuset\n")
+	assertCgroupENOENT(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.cpus.effective")
+	assertCgroupENOENT(t, sctx, vfsObj, creds, root, "/cgroup/pod/child/cpuset.mems.effective")
 }

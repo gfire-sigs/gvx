@@ -130,11 +130,7 @@ func reapChild(pid int) {
 // descriptor table of the Sentry (CLONE_FILES), so the listener lives there.
 func (s *subprocess) freeSyscallThread() {
 	t := s.syscallThread
-	if t.seccompNotify != nil {
-		if err := t.seccompNotify.Close(); err != nil {
-			log.Warningf("systrap: close of seccomp listener failed: %v", err)
-		}
-	}
+	closeSeccompNotifyFD(&t.seccompNotify)
 	if t.sentryAddr != 0 {
 		unmapFromSentry(t.sentryAddr, syscallThreadMessageLen)
 		t.sentryAddr = 0
@@ -143,7 +139,9 @@ func (s *subprocess) freeSyscallThread() {
 }
 
 // freeSysmsgThreads waits for each sysmsg thread that the Sentry owns, then
-// unmaps its stack from the Sentry and releases it.
+// unmaps its stack from the Sentry and releases it. Stacks left out of use by
+// a failed initSysmsgThread stay allocated until MemoryFile destruction,
+// matching upstream's guard against use-after-free of still-mapped stub stacks.
 func (s *subprocess) freeSysmsgThreads() {
 	s.sysmsgThreadsMu.Lock()
 	defer s.sysmsgThreadsMu.Unlock()

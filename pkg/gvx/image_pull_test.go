@@ -24,6 +24,8 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -226,6 +228,10 @@ func TestResolveImageWithPolicyUsesALoadedImageWhenTheRegistryDeniesIt(t *testin
 				t.Fatalf("seed ResolveImage failed: %v", err)
 			}
 			want := seed.ManifestDigest
+			wantConfigDigest := seed.ConfigDigest
+			if !strings.HasPrefix(wantConfigDigest, "sha256:") || wantConfigDigest == want {
+				t.Fatalf("seed ConfigDigest = %q (ManifestDigest = %q), want distinct sha256: digest", wantConfigDigest, want)
+			}
 			_ = seed.Close()
 			deny.Store(true)
 
@@ -237,6 +243,9 @@ func TestResolveImageWithPolicyUsesALoadedImageWhenTheRegistryDeniesIt(t *testin
 			defer img.Close()
 			if img.ManifestDigest != want {
 				t.Errorf("digest = %q, want the cached %q", img.ManifestDigest, want)
+			}
+			if img.ConfigDigest != wantConfigDigest {
+				t.Errorf("ConfigDigest = %q, want the cached %q", img.ConfigDigest, wantConfigDigest)
 			}
 			if got := warnings.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "using the cached image") {
 				t.Errorf("warnings = %q, want one line", got)
@@ -253,6 +262,207 @@ func TestResolveImageWithPolicyUsesALoadedImageWhenTheRegistryDeniesIt(t *testin
 				t.Errorf("ResolveImageWithPolicy without a cached image succeeded, want an error")
 			}
 		})
+	}
+}
+
+// TestLoadCachedReferenceLeavesAMissingDefaultCacheAlone covers a run with
+// OCICacheDir on a host where the default cache directory does not exist and
+// cannot be created, such as a container with an unwritable HOME. The lookup
+// must report a cache miss so the pull can fill OCICacheDir, and it must not
+// create the default cache directory.
+func TestLoadCachedReferenceLeavesAMissingDefaultCacheAlone(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-home")
+	t.Setenv("HOME", missing)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(missing, ".cache"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(missing, "AppData", "Local"))
+
+	f := newPullPolicyFixture(t, false)
+	req := f.request()
+	req.explicitRegistry = false
+
+	_, err := loadCachedReference(f.cache, req)
+	if !errors.Is(err, oci.ErrNotCached) {
+		t.Fatalf("loadCachedReference err = %v, want oci.ErrNotCached", err)
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("default cache parent %q exists after the lookup (stat err = %v), want it untouched", missing, err)
+	}
+
+	img, err := resolveRegistryImage(context.Background(), f.cache, req, pullOrder{policy: PullMissing}, oci.PullRegistryImage)
+	if err != nil {
+		t.Fatalf("resolveRegistryImage with PullMissing failed: %v", err)
+	}
+	defer img.Close()
+	if _, err := f.cache.LoadCachedImage(req.baseURL, req.repo, req.tag, req.arch); err != nil {
+		t.Errorf("OCICacheDir lacks the pulled image: %v", err)
+	}
+}
+
+// TestLoadCachedReferenceTreatsUnreadableDefaultCacheAsMiss verifies that an
+// existing default cache directory without read permissions does not break
+// PullMissing when OCICacheDir is writable.
+func TestLoadCachedReferenceTreatsUnreadableDefaultCacheAsMiss(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX directory permission test requires non-root Unix")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	defaultDir, err := oci.DefaultCacheDir()
+	if err != nil {
+		t.Fatalf("DefaultCacheDir failed: %v", err)
+	}
+	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(%q) failed: %v", defaultDir, err)
+	}
+	if err := os.Chmod(defaultDir, 0o000); err != nil {
+		t.Fatalf("Chmod(%q, 0000) failed: %v", defaultDir, err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(defaultDir, 0o700) })
+
+	f := newPullPolicyFixture(t, false)
+	req := f.request()
+	req.explicitRegistry = false
+
+	_, err = loadCachedReference(f.cache, req)
+	if !errors.Is(err, oci.ErrNotCached) {
+		t.Fatalf("loadCachedReference err = %v, want oci.ErrNotCached", err)
+	}
+	img, err := resolveRegistryImage(context.Background(), f.cache, req, pullOrder{policy: PullMissing}, oci.PullRegistryImage)
+	if err != nil {
+		t.Fatalf("resolveRegistryImage with PullMissing failed: %v", err)
+	}
+	defer img.Close()
+}
+
+// TestLoadCachedReferenceTreatsUnreadableDefaultCacheRecordsAsMiss verifies
+// that a non-traversable (0444) default cache directory or an unreadable tag
+// record inside an openable default cache counts as a miss for PullMissing.
+func TestLoadCachedReferenceTreatsUnreadableDefaultCacheRecordsAsMiss(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX directory permission test requires non-root Unix")
+	}
+
+	t.Run("non-traversable 0444 default dir", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+		defaultDir, err := oci.DefaultCacheDir()
+		if err != nil {
+			t.Fatalf("DefaultCacheDir failed: %v", err)
+		}
+		if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll(%q) failed: %v", defaultDir, err)
+		}
+		if err := os.Chmod(defaultDir, 0o444); err != nil {
+			t.Fatalf("Chmod(%q, 0444) failed: %v", defaultDir, err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(defaultDir, 0o700) })
+
+		f := newPullPolicyFixture(t, false)
+		req := f.request()
+		req.explicitRegistry = false
+
+		if _, err := loadCachedReference(f.cache, req); !errors.Is(err, oci.ErrNotCached) {
+			t.Fatalf("loadCachedReference err = %v, want oci.ErrNotCached", err)
+		}
+	})
+
+	t.Run("unreadable tag record in openable default dir", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+		defaultDir, err := oci.DefaultCacheDir()
+		if err != nil {
+			t.Fatalf("DefaultCacheDir failed: %v", err)
+		}
+		defaultCache, err := NewLayerCache(defaultDir)
+		if err != nil {
+			t.Fatalf("NewLayerCache(%q) failed: %v", defaultDir, err)
+		}
+		f := newPullPolicyFixture(t, false)
+		req := f.request()
+		req.explicitRegistry = false
+
+		pulled, err := oci.PullRegistryImage(context.Background(), nil, req.baseURL, req.repo, req.tag, req.arch, defaultCache)
+		if err != nil {
+			t.Fatalf("seed default cache failed: %v", err)
+		}
+		_ = pulled.Close()
+
+		entries, err := os.ReadDir(defaultDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q) failed: %v", defaultDir, err)
+		}
+		chmodCount := 0
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "tag-") && strings.HasSuffix(e.Name(), ".json") {
+				p := filepath.Join(defaultDir, e.Name())
+				if err := os.Chmod(p, 0o000); err != nil {
+					t.Fatalf("Chmod(%q, 0000) failed: %v", p, err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
+				chmodCount++
+			}
+		}
+		if chmodCount == 0 {
+			t.Fatalf("no tag-*.json found in %q", defaultDir)
+		}
+
+		if _, err := loadCachedReference(f.cache, req); !errors.Is(err, oci.ErrNotCached) {
+			t.Fatalf("loadCachedReference err = %v, want oci.ErrNotCached", err)
+		}
+		img, err := resolveRegistryImage(context.Background(), f.cache, req, pullOrder{policy: PullMissing}, oci.PullRegistryImage)
+		if err != nil {
+			t.Fatalf("resolveRegistryImage with PullMissing failed: %v", err)
+		}
+		defer img.Close()
+	})
+}
+
+// TestLoadCachedReferenceImportsFromReadOnlyDefaultCache verifies that a
+// readable, read-only default cache still seeds OCICacheDir offline.
+func TestLoadCachedReferenceImportsFromReadOnlyDefaultCache(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX directory permission test requires non-root Unix")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	defaultDir, err := oci.DefaultCacheDir()
+	if err != nil {
+		t.Fatalf("DefaultCacheDir failed: %v", err)
+	}
+	defaultCache, err := NewLayerCache(defaultDir)
+	if err != nil {
+		t.Fatalf("NewLayerCache(%q) failed: %v", defaultDir, err)
+	}
+	f := newPullPolicyFixture(t, false)
+	req := f.request()
+	req.explicitRegistry = false
+
+	pulled, err := oci.PullRegistryImage(context.Background(), nil, req.baseURL, req.repo, req.tag, req.arch, defaultCache)
+	if err != nil {
+		t.Fatalf("seed default cache failed: %v", err)
+	}
+	_ = pulled.Close()
+
+	if err := os.Chmod(defaultDir, 0o555); err != nil {
+		t.Fatalf("Chmod(%q, 0555) failed: %v", defaultDir, err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(defaultDir, 0o700) })
+
+	img, err := loadCachedReference(f.cache, req)
+	if err != nil {
+		t.Fatalf("loadCachedReference from read-only default cache failed: %v", err)
+	}
+	defer img.Close()
+	if _, err := f.cache.LoadCachedImage(req.baseURL, req.repo, req.tag, req.arch); err != nil {
+		t.Errorf("OCICacheDir lacks the imported image: %v", err)
 	}
 }
 

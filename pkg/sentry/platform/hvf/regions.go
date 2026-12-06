@@ -83,16 +83,25 @@ type regionMap struct {
 	inner *hvcommon.RegionMap
 }
 
+// defaultMaxIdleCopyBytes bounds idle cached private copies of immutable
+// read-only files (such as EROFS layers) kept in Stage-2 across process exits.
+const defaultMaxIdleCopyBytes = 64 << 20
+
 func newRegionMap(be stage2Backend, granule uintptr, base, limit uint64) *regionMap {
+	return newRegionMapWithIdleLimit(be, granule, base, limit, defaultMaxIdleCopyBytes)
+}
+
+func newRegionMapWithIdleLimit(be stage2Backend, granule uintptr, base, limit, maxIdleCopyBytes uint64) *regionMap {
 	return &regionMap{
 		inner: hvcommon.NewRegionMap(stage2Adapter{be: be}, hvcommon.RegionMapConfig{
-			Granule:      granule,
-			Base:         base,
-			Limit:        limit,
-			LogPrefix:    "hvf",
-			ErrClosed:    errPlatformClosed,
-			ErrExhausted: errIPAExhausted,
-			ErrRejected:  errHostBlockRejected,
+			Granule:          granule,
+			Base:             base,
+			Limit:            limit,
+			MaxIdleCopyBytes: maxIdleCopyBytes,
+			LogPrefix:        "hvf",
+			ErrClosed:        errPlatformClosed,
+			ErrExhausted:     errIPAExhausted,
+			ErrRejected:      errHostBlockRejected,
 		}),
 	}
 }
@@ -125,6 +134,10 @@ func (m *regionMap) releaseRegions(dropped []*hvcommon.Region) {
 
 func (m *regionMap) release(u *regionUser) {
 	m.inner.Release(u)
+}
+
+func (m *regionMap) evictIdle() {
+	m.inner.EvictIdle()
 }
 
 func (m *regionMap) markClosed() {

@@ -28,7 +28,7 @@ import (
 
 func TestCanSkipUsageScan(t *testing.T) {
 	cgroups := map[uint32]struct{}{1: {}}
-	wantAll := runtime.GOOS != "windows"
+	wantAll := runtime.GOOS != "windows" && runtime.GOOS != "darwin"
 	if got := canSkipUsageScan(nil); got != wantAll {
 		t.Errorf("canSkipUsageScan(nil) on %s = %t, want %t", runtime.GOOS, got, wantAll)
 	}
@@ -114,5 +114,21 @@ func TestFlushCommitScanResetsNextScanTime(t *testing.T) {
 	f.FlushCommitScan()
 	if !f.nextCommitScan.IsZero() {
 		t.Fatalf("nextCommitScan = %v after FlushCommitScan, want zero time", f.nextCommitScan)
+	}
+}
+
+func TestCommitScanDelay(t *testing.T) {
+	var f MemoryFile
+	if got := f.CommitScanDelay(); got != 0 {
+		t.Fatalf("CommitScanDelay(zero) = %v, want 0", got)
+	}
+	f.nextCommitScan = time.Now().Add(-time.Second)
+	if got := f.CommitScanDelay(); got != 0 {
+		t.Fatalf("CommitScanDelay(past) = %v, want 0", got)
+	}
+	f.nextCommitScan = time.Now().Add(500 * time.Millisecond)
+	got := f.CommitScanDelay()
+	if got <= 0 || got > 500*time.Millisecond {
+		t.Fatalf("CommitScanDelay(future) = %v, want (0, 500ms]", got)
 	}
 }

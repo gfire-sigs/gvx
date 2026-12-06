@@ -40,7 +40,8 @@ import (
 //   - Channel waits on source.requests (requestStub) and s.requests
 //     (requestThread) stay outside runOnPtraceThread.
 //   - Callers acquire s.aliveMu before runOnPtraceThread; leaf locks
-//     (s.syscallThreadMu, s.sysmsgThreadsMu, memoryFile) stay inside.
+//     (s.syscallThreadMu, s.sysmsgThreadsMu, s.kickSysmsgMu, memoryFile) stay
+//     inside.
 //   - Extra runtime.LockOSThread calls balance syscallThread.detach so the
 //     worker never unlocks its OS thread.
 //   - RefreshSourceForLockdown reaps oldSource before stopping the prior worker
@@ -211,15 +212,18 @@ func (s *subprocess) runPtraceSyscallRequest(req any) {
 	})
 }
 
-func (s *subprocess) runSysmsgThreadInit(p *thread) error {
-	var err error
+func (s *subprocess) runSysmsgThreadInit(p *thread) (bool, error) {
+	var (
+		stackMayBeMapped bool
+		err              error
+	)
 	runOnPtraceThread(func() {
-		err = s.initSysmsgThread(p)
+		stackMayBeMapped, err = s.initSysmsgThread(p)
 		if err != nil {
 			unix.RawSyscall6(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(p.tid), 0, uintptr(unix.SIGSTOP), 0, 0)
 		}
 	})
-	return err
+	return stackMayBeMapped, err
 }
 
 // RefreshSourceForLockdown spawns a Landlock-confined ptrace worker and forks a

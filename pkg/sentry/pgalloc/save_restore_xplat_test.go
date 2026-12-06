@@ -142,11 +142,15 @@ type multiChunkFixture struct {
 // buildMultiChunkFixture creates a sparse 2 GiB MemoryFile spanning chunk 0
 // and chunk 1 while committing less than 256 KiB of physical pages.
 func buildMultiChunkFixture(t *testing.T) multiChunkFixture {
-	t.Helper()
-	page := uint64(hostarch.PageSize)
-	mf := newTestMemoryFile(t, MemoryFileOpts{
+	return buildMultiChunkFixtureWithOpts(t, MemoryFileOpts{
 		ExpectHugepages: true,
 	})
+}
+
+func buildMultiChunkFixtureWithOpts(t *testing.T, opts MemoryFileOpts) multiChunkFixture {
+	t.Helper()
+	page := uint64(hostarch.PageSize)
+	mf := newTestMemoryFile(t, opts)
 
 	c0Small, err := mf.Allocate(page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndCommit})
 	if err != nil {
@@ -499,7 +503,7 @@ func TestSaveRestoreSeekDataUnsupportedFallback(t *testing.T) {
 			if offset >= chunkSize {
 				return 0, unix.ENOTSUP
 			}
-			if runtime.GOOS == "windows" {
+			if runtime.GOOS == "windows" || fx.mf.usesAnonBacking() {
 				// Simulate a seeker that reports chunk 0 as data and rejects chunk 1.
 				if whence == unix.SEEK_DATA {
 					return offset, nil
@@ -661,4 +665,37 @@ func TestMultiChunkSingleExtendAndDestroy(t *testing.T) {
 		}
 	}
 	awaitDestroy(t, mf)
+}
+
+func TestSaveRestoreDisableSeekDataSkipsSeeker(t *testing.T) {
+	ctx := context.Background()
+	fx := buildMultiChunkFixtureWithOpts(t, MemoryFileOpts{
+		ExpectHugepages: true,
+		DisableSeekData: true,
+	})
+
+	seekCalls := 0
+	fx.mf.saveRestore.seekFn = func(_ int, _ int64, _ int) (int64, error) {
+		seekCalls++
+		return 0, errors.New("SEEK_DATA must not be called when DisableSeekData is set")
+	}
+
+	var buf bytes.Buffer
+	if err := fx.mf.SaveTo(ctx, &buf, &SaveOpts{
+		ExcludeCommittedZeroPages: true,
+		ExitAfterSaving:           true,
+	}); err != nil {
+		t.Fatalf("SaveTo with DisableSeekData failed: %v", err)
+	}
+	if seekCalls != 0 {
+		t.Fatalf("seekCalls = %d, want 0 when DisableSeekData is true", seekCalls)
+	}
+
+	restored := newTestMemoryFile(t, MemoryFileOpts{ExpectHugepages: true})
+	if err := restored.LoadFrom(ctx, &buf, &LoadOpts{}); err != nil {
+		t.Fatalf("LoadFrom after DisableSeekData save failed: %v", err)
+	}
+	fx.verifyMemoryFile(t, restored)
+	fx.releaseAndDestroy(t, restored)
+	fx.releaseAndDestroy(t, fx.mf)
 }

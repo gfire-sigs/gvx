@@ -118,8 +118,11 @@ func (fs *filesystem) StateFields() []string {
 		"lowerDevMinors",
 		"dirInoCache",
 		"lastDirIno",
+		"noxattr",
+		"noxattrInconclusive",
 		"maxFilenameLen",
 		"stackDepth",
+		"landlock",
 	}
 }
 
@@ -139,8 +142,11 @@ func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(8, &fs.lowerDevMinors)
 	stateSinkObject.Save(9, &fs.dirInoCache)
 	stateSinkObject.SaveUint64(10, &fs.lastDirIno)
-	stateSinkObject.SaveUint64(11, &fs.maxFilenameLen)
-	stateSinkObject.SaveInt(12, &fs.stackDepth)
+	stateSinkObject.SaveBool(11, &fs.noxattr)
+	stateSinkObject.SaveBool(12, &fs.noxattrInconclusive)
+	stateSinkObject.SaveUint64(13, &fs.maxFilenameLen)
+	stateSinkObject.SaveInt(14, &fs.stackDepth)
+	stateSinkObject.Save(15, &fs.landlock)
 }
 
 func (fs *filesystem) afterLoad(context.Context) {}
@@ -158,8 +164,11 @@ func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.Load(8, &fs.lowerDevMinors)
 	stateSourceObject.Load(9, &fs.dirInoCache)
 	stateSourceObject.LoadUint64(10, &fs.lastDirIno)
-	stateSourceObject.LoadUint64(11, &fs.maxFilenameLen)
-	stateSourceObject.LoadInt(12, &fs.stackDepth)
+	stateSourceObject.LoadBool(11, &fs.noxattr)
+	stateSourceObject.LoadBool(12, &fs.noxattrInconclusive)
+	stateSourceObject.LoadUint64(13, &fs.maxFilenameLen)
+	stateSourceObject.LoadInt(14, &fs.stackDepth)
+	stateSourceObject.Load(15, &fs.landlock)
 }
 
 func (l *layerDevNumber) StateTypeName() string {
@@ -279,6 +288,7 @@ func (d *dentry) StateFields() []string {
 		"writeCount",
 		"watches",
 		"dirInoHash",
+		"landlockLinked",
 	}
 }
 
@@ -317,6 +327,7 @@ func (d *dentry) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(24, &d.writeCount)
 	stateSinkObject.Save(25, &d.watches)
 	stateSinkObject.Save(26, &d.dirInoHash)
+	stateSinkObject.SaveBool(27, &d.landlockLinked)
 	stateSinkObject.SaveValue(5, accessACLValue)
 	stateSinkObject.SaveValue(6, defaultACLValue)
 	stateSinkObject.SaveValue(10, parentValue)
@@ -348,6 +359,7 @@ func (d *dentry) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(24, &d.writeCount)
 	stateSourceObject.Load(25, &d.watches)
 	stateSourceObject.Load(26, &d.dirInoHash)
+	stateSourceObject.LoadBool(27, &d.landlockLinked)
 	stateSourceObject.LoadValueTo(5, (**vfs.PosixACL)(nil), d)
 	stateSourceObject.LoadValueTo(6, (**vfs.PosixACL)(nil), d)
 	stateSourceObject.LoadValueTo(10, (**dentry)(nil), d)

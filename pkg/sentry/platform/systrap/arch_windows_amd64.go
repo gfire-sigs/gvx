@@ -1294,19 +1294,21 @@ func initIslandBytes(b []byte) {
 	}
 }
 
+func islandBaseSafe(site, islandBase uint64) bool {
+	return amd64IslandBaseSafe(site, islandBase)
+}
+
+func islandBaseSafeForPage(codePage, islandBase uint64) bool {
+	return amd64IslandBaseSafeForPage(codePage, islandBase)
+}
+
 func slotSeamSafe(page []byte, off, size uint32) bool {
 	lo := int(off)
 	if lo > 0 {
 		lo--
 	}
 	hi := min(len(page), int(off+size)+1)
-	if hasRawKernelExit(page[lo:hi]) {
-		for i := off; i < off+size && int(i) < len(page); i++ {
-			page[i] = amd64INT3
-		}
-		return false
-	}
-	return true
+	return !hasRawKernelExit(page[lo:hi])
 }
 
 // preWindowPatch describes a pre-window patch that patchJumpBefore installed.

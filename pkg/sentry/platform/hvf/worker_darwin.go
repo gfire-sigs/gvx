@@ -19,6 +19,8 @@ package hvf
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -47,30 +49,57 @@ import (
 // burns no CPU.
 
 const (
-	// workerSpin bounds how long an idle worker polls for a request.
+	// workerSpin bounds how long a hot idle worker polls for a request.
 	workerSpin = 40 * time.Microsecond
-	// callerSpin bounds how long Switch polls for the result before it parks.
+	// workerColdSpin is the short probe budget after an idle gap.
+	workerColdSpin = 4 * time.Microsecond
+	// callerSpin bounds how long Switch polls a hot worker before it parks.
 	callerSpin = 40 * time.Microsecond
+	// callerColdSpin is the short probe budget after an idle gap or long slice.
+	callerColdSpin = 4 * time.Microsecond
+	// handoffBurstWindow is the recency window for consecutive requests to count
+	// toward promoting a waking worker or Switch caller to the 40us hot spin
+	// budget. It covers cold-wake scheduling (~15us) plus mid-latency Sentry
+	// syscalls (4us..40us) while staying well below multi-millisecond idle gaps.
+	handoffBurstWindow = 250 * time.Microsecond
+	// handoffBurstThreshold is the number of consecutive in-window hand-offs
+	// required to promote from the 4us cold spin to the 40us hot spin. Setting
+	// this above a typical periodic-wakeup mini-burst (a few epoll/read/write
+	// calls) keeps idle heartbeat workloads cold while promoting sustained
+	// syscall bursts within ~0.2ms.
+	handoffBurstThreshold = 16
 )
 
-// spinWait polls done until it returns true or the budget ends. It yields the
-// processor periodically so a spinning goroutine cannot starve the goroutine
-// it waits for when GOMAXPROCS is small.
-func spinWait(budget time.Duration, done func() bool) bool {
-	start := time.Now()
-	for i := 1; ; i++ {
-		if done() {
-			return true
-		}
-		if i&63 == 0 {
-			if time.Since(start) >= budget {
-				return false
-			}
-			if i&1023 == 0 {
-				runtime.Gosched()
-			}
-		}
+type handoffPolicy struct {
+	workerSpin  uint64
+	workerCold  uint64
+	callerSpin  uint64
+	callerCold  uint64
+	burstWindow uint64
+}
+
+var defaultHandoffPolicy = func() handoffPolicy {
+	freq := readCounterFreq()
+	return handoffPolicy{
+		workerSpin:  spinTicks(workerSpin, freq),
+		workerCold:  spinTicks(workerColdSpin, freq),
+		callerSpin:  spinTicks(callerSpin, freq),
+		callerCold:  spinTicks(callerColdSpin, freq),
+		burstWindow: spinTicks(handoffBurstWindow, freq),
 	}
+}()
+
+// spinTicks converts a short spin budget into CNTPCT_EL0 counter ticks.
+func spinTicks(d time.Duration, freqHz uint64) uint64 {
+	if d <= 0 || freqHz == 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(d), freqHz)
+	if hi >= uint64(time.Second) {
+		return math.MaxUint64
+	}
+	ticks, _ := bits.Div64(hi, lo, uint64(time.Second))
+	return max(ticks, 1)
 }
 
 // switchReq carries one Switch call to a worker and the result back. A
@@ -88,7 +117,11 @@ type switchReq struct {
 
 	done   atomic.Uint32
 	parked atomic.Uint32
-	wake   chan struct{}
+	// burstStreak and lastDoneTick count consecutive fast guest slices within
+	// handoffBurstWindow; owned solely by the goroutine executing Switch.
+	burstStreak  uint8
+	lastDoneTick uint64
+	wake         chan struct{}
 }
 
 // contextHW is the per-Context backend state.
@@ -134,8 +167,11 @@ type vcpuWorker struct {
 	// Request hand-off.
 	req    atomic.Pointer[switchReq]
 	asleep atomic.Bool
-	wake   chan struct{}
-	quit   atomic.Bool
+	// burstStreak counts consecutive requests arriving within
+	// handoffBurstWindow; owned solely by the worker thread.
+	burstStreak uint8
+	wake        chan struct{}
+	quit        atomic.Bool
 	// exited is set when the worker thread stops reading requests.
 	exited atomic.Bool
 
@@ -143,10 +179,13 @@ type vcpuWorker struct {
 	curPT   atomic.Pointer[stage1Tables]
 	inGuest atomic.Bool
 	// exits counts the returns of hv_vcpu_run. memoryBarrier waits on it.
-	exits      atomic.Uint64
-	enterTLB   atomic.Uint64
-	cancelErr  atomic.Pointer[error]
-	destroyed  atomic.Bool
+	exits     atomic.Uint64
+	enterTLB  atomic.Uint64
+	cancelErr atomic.Pointer[error]
+	destroyed atomic.Bool
+	// lastPT records the stage1Tables.id last executed by this worker.
+	// Protected by workerPool.mu.
+	lastPT     uint64
 	archWorker // Fields that only the worker thread touches.
 }
 
@@ -188,17 +227,20 @@ func (w *vcpuWorker) awaitExit(exits uint64) {
 	}
 }
 
-// submit hands a request to an idle worker. A worker that already stopped
-// fails the request, so Switch never waits for a thread that is gone.
-func (w *vcpuWorker) submit(r *switchReq) {
+// submit hands a request to an idle worker and reports whether it had to wake
+// a parked worker thread. A worker that already stopped fails the request, so
+// Switch never waits for a thread that is gone.
+func (w *vcpuWorker) submit(r *switchReq) bool {
 	w.req.Store(r)
 	if w.exited.Load() {
 		w.failPending()
-		return
+		return false
 	}
 	if w.asleep.Load() {
 		w.poke()
+		return true
 	}
+	return false
 }
 
 // failPending completes a request that no worker thread will run. The worker
@@ -217,38 +259,175 @@ func (w *vcpuWorker) poke() {
 	}
 }
 
+// spinWaitRequest polls w.req and w.quit directly for up to budget counter
+// ticks, avoiding closure and libc clock overhead on the hot path.
+func (w *vcpuWorker) spinWaitRequest(budget uint64) bool {
+	if budget == 0 {
+		return w.req.Load() != nil || w.quit.Load()
+	}
+	return w.spinWaitRequestFrom(readSystemCounter(), budget)
+}
+
+func (w *vcpuWorker) spinWaitRequestFrom(start, budget uint64) bool {
+	if budget == 0 {
+		return w.req.Load() != nil || w.quit.Load()
+	}
+	for i := 1; ; i++ {
+		if w.req.Load() != nil || w.quit.Load() {
+			return true
+		}
+		cpuYield()
+		if i&63 == 0 {
+			if readSystemCounter()-start >= budget {
+				return false
+			}
+			if i&1023 == 0 {
+				runtime.Gosched()
+			}
+		}
+	}
+}
+
 // nextRequest waits for a request. It returns nil when the worker must exit.
+// After an idle gap (> handoffBurstWindow), burstStreak resets and the worker
+// uses workerColdSpin (4us) so periodic heartbeat mini-bursts do not burn
+// 40us before parking. Once handoffBurstThreshold consecutive requests arrive
+// within handoffBurstWindow (including mid-latency 4us..40us bursts or
+// cold-wake transitions), it promotes to workerSpin (40us).
 func (w *vcpuWorker) nextRequest() *switchReq {
+	return w.nextRequestWith(defaultHandoffPolicy)
+}
+
+func (w *vcpuWorker) nextRequestWith(p handoffPolicy) *switchReq {
+	var waitStart uint64
 	for {
 		if r := w.req.Swap(nil); r != nil {
+			if waitStart == 0 || readSystemCounter()-waitStart <= p.burstWindow {
+				if w.burstStreak < handoffBurstThreshold {
+					w.burstStreak++
+				}
+			} else {
+				w.burstStreak = 0
+			}
 			return r
 		}
 		if w.quit.Load() {
 			return nil
 		}
-		ready := func() bool { return w.req.Load() != nil || w.quit.Load() }
-		if spinWait(workerSpin, ready) {
+		budget := p.workerCold
+		if w.burstStreak >= handoffBurstThreshold {
+			budget = p.workerSpin
+		}
+		now := readSystemCounter()
+		if waitStart == 0 {
+			waitStart = now
+		}
+		if w.spinWaitRequestFrom(now, budget) {
+			waitStart = 0
 			continue
 		}
 		w.asleep.Store(true)
-		if !ready() {
+		if w.req.Load() == nil && !w.quit.Load() {
 			<-w.wake
 		}
 		w.asleep.Store(false)
 	}
 }
 
-// await waits for the worker to finish a request.
-func (r *switchReq) await() {
-	finished := func() bool { return r.done.Load() != 0 }
-	if spinWait(callerSpin, finished) {
+// spinWaitDone polls r.done directly for up to budget counter ticks.
+func (r *switchReq) spinWaitDone(budget uint64) bool {
+	if budget == 0 {
+		return r.done.Load() != 0
+	}
+	return r.spinWaitDoneFrom(readSystemCounter(), budget)
+}
+
+func (r *switchReq) spinWaitDoneFrom(start, budget uint64) bool {
+	if budget == 0 {
+		return r.done.Load() != 0
+	}
+	for i := 1; ; i++ {
+		if r.done.Load() != 0 {
+			return true
+		}
+		cpuYield()
+		if i&63 == 0 {
+			if readSystemCounter()-start >= budget {
+				return false
+			}
+			if i&1023 == 0 {
+				runtime.Gosched()
+			}
+		}
+	}
+}
+
+// await waits for the worker to finish a request. When submit had to wake a
+// parked worker OS thread on a cold Context (wokeWorker && !hot), await parks
+// immediately instead of spinning while the host kernel schedules the worker
+// thread. Once handoffBurstThreshold consecutive quick slices complete within
+// handoffBurstWindow, it promotes to callerSpin (40us) so sustained syscall
+// bursts and multi-thread ping-pong avoid caller-side wakeups.
+func (r *switchReq) await(wokeWorker bool) {
+	r.awaitWith(wokeWorker, defaultHandoffPolicy)
+}
+
+func (r *switchReq) awaitWith(wokeWorker bool, p handoffPolicy) {
+	now := readSystemCounter()
+	if r.burstStreak > 0 && now-r.lastDoneTick > p.burstWindow {
+		r.burstStreak = 0
+	}
+	hot := r.burstStreak >= handoffBurstThreshold
+	if wokeWorker && !hot {
+		if r.done.Load() != 0 {
+			if r.burstStreak < handoffBurstThreshold {
+				r.burstStreak++
+			}
+			r.lastDoneTick = now
+			return
+		}
+		r.parked.Store(1)
+		for r.done.Load() == 0 {
+			<-r.wake
+		}
+		r.parked.Store(0)
+		end := readSystemCounter()
+		if end-now <= p.burstWindow {
+			if r.burstStreak < handoffBurstThreshold {
+				r.burstStreak++
+			}
+		} else {
+			r.burstStreak = 0
+		}
+		r.lastDoneTick = end
 		return
 	}
+	budget := p.callerCold
+	if hot {
+		budget = p.callerSpin
+	}
+	if r.spinWaitDoneFrom(now, budget) {
+		if r.burstStreak < handoffBurstThreshold {
+			r.burstStreak++
+		}
+		r.lastDoneTick = now
+		return
+	}
+	parkStart := readSystemCounter()
 	r.parked.Store(1)
-	for !finished() {
+	for r.done.Load() == 0 {
 		<-r.wake
 	}
 	r.parked.Store(0)
+	end := readSystemCounter()
+	if end-parkStart <= p.burstWindow {
+		if r.burstStreak < handoffBurstThreshold {
+			r.burstStreak++
+		}
+	} else {
+		r.burstStreak = 0
+	}
+	r.lastDoneTick = end
 }
 
 // finish publishes the result of a request.
@@ -328,9 +507,11 @@ func (p *workerPool) record(err error) {
 	p.mu.Unlock()
 }
 
-// acquire returns an idle worker, starts one while slots remain, or waits for a
-// release. An interrupt ends the wait with errInterruptedWait.
-func (p *workerPool) acquire(c *Context) (*vcpuWorker, error) {
+// acquire returns an idle worker, preferring one whose lastPT matches ptID so
+// TTBR0 and the local TLB stay warm. If no idle worker exists, acquire starts
+// one while slots remain or waits for a release. An interrupt ends the wait
+// with errInterruptedWait.
+func (p *workerPool) acquire(c *Context, ptID uint64) (*vcpuWorker, error) {
 	for {
 		p.mu.Lock()
 		if p.stopping {
@@ -338,7 +519,16 @@ func (p *workerPool) acquire(c *Context) (*vcpuWorker, error) {
 			return nil, errPlatformClosed
 		}
 		if n := len(p.idle); n > 0 {
-			w := p.idle[n-1]
+			idx := n - 1
+			for i := n - 1; i >= 0; i-- {
+				if p.idle[i].lastPT == ptID {
+					idx = i
+					break
+				}
+			}
+			w := p.idle[idx]
+			copy(p.idle[idx:], p.idle[idx+1:])
+			p.idle[n-1] = nil
 			p.idle = p.idle[:n-1]
 			p.mu.Unlock()
 			return w, nil
@@ -408,10 +598,12 @@ func (p *workerPool) cancelWait(ch chan *vcpuWorker) bool {
 	return false
 }
 
-// release returns a worker, preferring the longest-waiting Switch.
-func (p *workerPool) release(w *vcpuWorker) {
+// release returns a worker, preferring the longest-waiting Switch in FIFO
+// order to prevent starvation.
+func (p *workerPool) release(w *vcpuWorker, ptID uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	w.lastPT = ptID
 	if len(p.waiters) > 0 && !p.stopping {
 		ch := p.waiters[0]
 		p.waiters = p.waiters[1:]
@@ -547,9 +739,17 @@ func (v *vmState) concurrency() int {
 	return v.pool.limit
 }
 
+// startedCount returns the number of started vCPU workers.
+func (p *workerPool) startedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.started
+}
+
 // switchContext runs one guest slice of c on a pooled vCPU.
 func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, c *Context, as *AddressSpace, ac *arch.Context64) (*linux.SignalInfo, hostarch.AccessType, error) {
-	w, err := v.pool.acquire(c)
+	ptID := as.pt.id
+	w, err := v.pool.acquire(c, ptID)
 	if err != nil {
 		if errors.Is(err, errInterruptedWait) {
 			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
@@ -565,13 +765,13 @@ func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, 
 	r := &c.hw.req
 	r.ctx, r.mm, r.c, r.as, r.ac = ctx, mm, c, as, ac
 	r.done.Store(0)
-	w.submit(r)
-	r.await()
+	woke := w.submit(r)
+	r.await(woke)
 
 	c.hw.mu.Lock()
 	c.hw.worker = nil
 	c.hw.mu.Unlock()
-	v.pool.release(w)
+	v.pool.release(w, ptID)
 
 	info, at, err := r.info, r.at, r.err
 	r.ctx, r.mm, r.c, r.as, r.ac, r.info, r.err = nil, nil, nil, nil, nil, nil, nil

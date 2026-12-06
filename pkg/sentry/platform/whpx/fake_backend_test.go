@@ -87,10 +87,11 @@ type fakeBackend struct {
 	// xsaveSetErr fails setXsave.
 	xsaveSetErr error
 
-	mapErr   func(gpa uint64) error
-	unmapErr func(gpa uint64) error
-	getErr   func(index uint32) error
-	setErr   func(index uint32) error
+	mapErr     func(gpa uint64) error
+	unmapErr   func(gpa uint64) error
+	getErr     func(index uint32) error
+	setErr     func(index uint32) error
+	onGetXsave func(index uint32) error
 
 	mapped     map[uint64]fakeMapping
 	mapCalls   int
@@ -99,6 +100,11 @@ type fakeBackend struct {
 	vps        map[uint32]*fakeVP
 	created    int
 	deleted    []uint32
+
+	// poisonFreed fills host memory with freedPoison when freeHost frees
+	// it and keeps it in freed, so a test sees a later read or write.
+	poisonFreed bool
+	freed       [][]byte
 
 	partitionOpen bool
 	closeErr      error
@@ -170,14 +176,24 @@ func (fb *fakeBackend) allocHost(size uintptr) ([]byte, error) {
 	return mem, nil
 }
 
+// freedPoison is the byte that fills host memory after freeHost.
+const freedPoison = 0xa5
+
 func (fb *fakeBackend) freeHost(mem []byte) error {
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
 	key := uintptr(unsafe.Pointer(&mem[0]))
-	if _, ok := fb.hosts[key]; !ok {
+	buf, ok := fb.hosts[key]
+	if !ok {
 		return fmt.Errorf("free of unknown host memory %#x", key)
 	}
 	delete(fb.hosts, key)
+	if fb.poisonFreed {
+		for i := range buf {
+			buf[i] = freedPoison
+		}
+		fb.freed = append(fb.freed, buf)
+	}
 	return nil
 }
 
@@ -426,6 +442,14 @@ func (fb *fakeBackend) setRegs(index uint32, b *regBatch) error {
 
 func (fb *fakeBackend) getXsave(index uint32, buf []byte) (int, error) {
 	fb.mu.Lock()
+	hook := fb.onGetXsave
+	fb.mu.Unlock()
+	if hook != nil {
+		if err := hook(index); err != nil {
+			return 0, err
+		}
+	}
+	fb.mu.Lock()
 	defer fb.mu.Unlock()
 	vp, ok := fb.vps[index]
 	if !ok {
@@ -567,7 +591,7 @@ func writeStubExit(buf []byte, pc uint64) {
 // testOptions selects the vector state from the test layout, not from the CPU
 // of the host.
 func testOptions() Options {
-	return Options{xsaveLayout: testXsaveLayout(), fpLimit: sentryFPLimit()}
+	return Options{xsaveLayout: testXsaveLayout(), fpLimit: sentryFPLimit(), skipHaltProbe: true, skipCounterCalib: true}
 }
 
 // newTestPlatform builds a platform on a fake backend and closes it at the
@@ -582,6 +606,8 @@ func newTestPlatform(t testing.TB, fb *fakeBackend, opts Options) *Platform {
 	if opts.xsaveLayout == nil {
 		opts.xsaveLayout, opts.fpLimit = testXsaveLayout(), sentryFPLimit()
 	}
+	opts.skipHaltProbe = true
+	opts.skipCounterCalib = true
 	p, err := newPlatform(fb, opts)
 	if err != nil {
 		t.Fatalf("newPlatform: %v", err)

@@ -115,6 +115,10 @@ const (
 
 	// noRootContainerKey marks a checkpoint of a sandbox with no root container.
 	noRootContainerKey = "no_root_container"
+
+	// hostFSKey is the metadata key for the access to the host filesystem
+	// that the seccomp filters of the checkpointed sandbox allow.
+	hostFSKey = "host_fs"
 )
 
 // SaveAsync starts a goroutine to save the kernel. Implements kernel.Saver.
@@ -392,6 +396,10 @@ func (r *restorer) restore(l *Loader) error {
 	if restoreHost := l.root.conf.Network == config.NetworkHost; savedHost != restoreHost {
 		return fmt.Errorf("checkpoint created with %s networking cannot be restored with %s networking", savedNetwork, l.root.conf.Network)
 	}
+	hostFS, err := l.restoreHostFSAccess(r.containers, r.metadata)
+	if err != nil {
+		return err
+	}
 	r.timer.Reached("specs validated")
 
 	tscOffset, willJumpBackwards := r.computeTSCOffset()
@@ -462,20 +470,21 @@ func (r *restorer) restore(l *Loader) error {
 	}
 
 	if err := l.pinRing.Finalize(); err != nil {
-		log.Warningf("Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
+		log.Warningf("PERF: Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
 	}
 
 	// Seccomp filters have to be applied before vfs restore and before parsing
-	// the state file.
-	if err := l.installSeccompFilters(); err != nil {
-		return err
-	}
-
+	// the state file. Hold l.mu across filter installation and recording
+	// l.hostFS, matching Loader.run.
 	l.mu.Lock()
 	cu := cleanup.Make(func() {
 		l.mu.Unlock()
 	})
 	defer cu.Clean()
+	if err := l.installSeccompFilters(hostFS); err != nil {
+		return err
+	}
+	l.hostFS = hostFS
 
 	restoreMnts := restoreMounts{
 		fdmap:             make(map[checkpoint.ResourceID]int),
@@ -925,6 +934,11 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 		}
 	}()
 
+	hostFS, err := l.hostFSAccessForSave()
+	if err != nil {
+		return err
+	}
+
 	if saveOpts.Metadata == nil {
 		saveOpts.Metadata = make(map[string]string)
 	}
@@ -937,6 +951,7 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	if l.noRootContainer.enabled {
 		saveOpts.Metadata[noRootContainerKey] = "true"
 	}
+	saveOpts.Metadata[hostFSKey] = hostFS.String()
 
 	// Save the sandbox's CPU features.
 	saveOpts.Metadata[sentryapi.CPUFeaturesKey] = strings.Join(l.k.FeatureSet().FeatureNames(), ",")

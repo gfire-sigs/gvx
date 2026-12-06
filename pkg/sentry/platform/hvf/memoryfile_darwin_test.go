@@ -202,3 +202,100 @@ func TestReusedHostVirtualAddressMapsNewPhysicalPageOnARealVM(t *testing.T) {
 		t.Fatalf("guest read fileB = (%#x, %v, %v), want %#x", got, sig, err, valB)
 	}
 }
+
+// TestMemoryFileAnonDecommitAndGuestRewriteOnARealVM verifies that an
+// anonymous macOS MemoryFile mapped into Stage-2 tracks guest writes via
+// UpdateUsage, zeroes guest-visible memory and drops committed usage on
+// Decommit without unmapping Stage-2, and tracks subsequent guest rewrites.
+func TestMemoryFileAnonDecommitAndGuestRewriteOnARealVM(t *testing.T) {
+	plat := newTestPlatform(t)
+	counter := &countingBackend{stage2Backend: hvBackend{}}
+	plat.vm.regions.setBackend(counter)
+
+	mf, err := pgalloc.NewDefaultMemoryFile(pgalloc.MemoryFileOpts{Accounting: usage.NewMemoryLocked()})
+	if err != nil {
+		t.Fatalf("NewDefaultMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	const size = 4 * hostPageSize
+	fr, err := mf.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	defer mf.DecRef(fr)
+
+	bs, err := mf.MapInternal(fr, hostarch.ReadWrite)
+	if err != nil {
+		t.Fatalf("MapInternal: %v", err)
+	}
+	host := bs.Head().ToSlice()
+
+	const insnStrX3X2 uint32 = 0xf9000043
+	g := newGuest(t, plat, insnLdrX1X0, insnStrX3X2, insnSVC0)
+	const va = hostarch.Addr(0x4100_0000)
+	if err := g.as.MapFile(va, mf, fr, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("MapFile: %v", err)
+	}
+	maps0, unmaps0 := counter.counts()
+
+	// Guest reads page 0 and writes page 1.
+	g.regs().Regs[2] = uint64(va) + hostPageSize
+	g.regs().Regs[3] = 0xdead_beef_1234_5678
+	if got, sig, err := g.read64(va); sig != nil || err != nil || got != 0 {
+		t.Fatalf("initial guest read = (%#x, %v, %v), want 0", got, sig, err)
+	}
+	if got := binary.LittleEndian.Uint64(host[hostPageSize:]); got != 0xdead_beef_1234_5678 {
+		t.Fatalf("host view of page 1 = %#x, want guest write", got)
+	}
+	if err := mf.UpdateUsage(nil); err != nil {
+		t.Fatalf("UpdateUsage after guest write: %v", err)
+	}
+	usedBefore, err := mf.TotalUsage()
+	if err != nil {
+		t.Fatalf("TotalUsage: %v", err)
+	}
+	if usedBefore < hostPageSize {
+		t.Fatalf("TotalUsage after guest write = %d, want >= %d", usedBefore, hostPageSize)
+	}
+
+	// Decommit page 1 while Stage-2 stays mapped.
+	page1FR := memmap.FileRange{Start: fr.Start + hostPageSize, End: fr.Start + 2*hostPageSize}
+	mf.Decommit(page1FR)
+	mf.FlushCommitScan()
+	usedAfterDecommit, err := mf.TotalUsage()
+	if err != nil {
+		t.Fatalf("TotalUsage after Decommit: %v", err)
+	}
+	if usedAfterDecommit >= usedBefore {
+		t.Fatalf("TotalUsage after Decommit = %d, want < %d", usedAfterDecommit, usedBefore)
+	}
+
+	// Guest reads page 1 and writes page 2: page 1 must read as zero.
+	g.regs().Regs[2] = uint64(va) + 2*hostPageSize
+	g.regs().Regs[3] = 0x1111_2222_3333_4444
+	if got, sig, err := g.read64(va + hostPageSize); sig != nil || err != nil || got != 0 {
+		t.Fatalf("guest read of decommitted page 1 = (%#x, %v, %v), want 0", got, sig, err)
+	}
+
+	// Guest rewrites page 1: host sees the new write and UpdateUsage counts it.
+	g.regs().Regs[2] = uint64(va) + hostPageSize
+	g.regs().Regs[3] = 0x5555_6666_7777_8888
+	if _, sig, err := g.read64(va + hostPageSize); sig != nil || err != nil {
+		t.Fatalf("guest rewrite of page 1 = (%v, %v)", sig, err)
+	}
+	if got := binary.LittleEndian.Uint64(host[hostPageSize:]); got != 0x5555_6666_7777_8888 {
+		t.Fatalf("host view after rewrite = %#x, want 0x5555666677778888", got)
+	}
+	mf.FlushCommitScan()
+	usedAfterRewrite, err := mf.TotalUsage()
+	if err != nil {
+		t.Fatalf("TotalUsage after rewrite: %v", err)
+	}
+	if usedAfterRewrite < 2*hostPageSize {
+		t.Fatalf("TotalUsage after rewrite = %d, want >= %d", usedAfterRewrite, 2*hostPageSize)
+	}
+	if maps, unmaps := counter.counts(); maps != maps0 || unmaps != unmaps0 {
+		t.Fatalf("Decommit+rewrite triggered Stage-2 churn (%d maps, %d unmaps), want 0", maps-maps0, unmaps-unmaps0)
+	}
+}

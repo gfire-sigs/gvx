@@ -400,6 +400,11 @@ type MemoryFileOpts struct {
 	// Accounting.
 	DisableMemoryAccounting bool
 
+	// If DisableSeekData is true, MemoryFile.SaveTo will not use
+	// lseek(SEEK_DATA/SEEK_HOLE) to skip host holes, and will instead scan all
+	// possibly-committed pages directly.
+	DisableSeekData bool
+
 	// Accounting, if not nil, receives the memory usage observed by the
 	// MemoryFile instead of usage.MemoryAccounting. A process that runs more
 	// than one Sentry kernel gives each MemoryFile its own Accounting.
@@ -978,7 +983,7 @@ func (f *MemoryFile) madviseChunkMapping(addr, len uintptr, huge bool) {
 			_, _, errno := unix.Syscall(unix.SYS_MADVISE, addr, len, unix.MADV_HUGEPAGE)
 			if errno != 0 {
 				// Log this failure but continue.
-				log.Warningf("madvise(%#x, %d, MADV_HUGEPAGE) failed: %s", addr, len, errno)
+				log.Warningf("PERF: madvise(%#x, %d, MADV_HUGEPAGE) failed: %s", addr, len, errno)
 			}
 		}
 	} else {
@@ -1013,9 +1018,9 @@ func tryPopulateMadv(b safemem.Block) bool {
 	if errno != 0 {
 		if errno == unix.EINVAL {
 			// EINVAL is expected if MADV_POPULATE_WRITE is not supported (Linux <5.14).
-			log.Infof("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: madvise failed: %s", errno)
+			log.Infof("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by MADV_POPULATE_WRITE: madvise failed: %s", errno)
 		} else {
-			log.Warningf("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: madvise failed: %s", errno)
+			log.Warningf("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by MADV_POPULATE_WRITE: madvise failed: %s", errno)
 		}
 		madvPopulateWriteDisabled.Store(1)
 		return false
@@ -1047,9 +1052,9 @@ func tryPopulateMlock(b safemem.Block) bool {
 		if errno == unix.ENOMEM || errno == unix.EPERM {
 			// These errors are expected from hitting non-zero RLIMIT_MEMLOCK, or
 			// hitting zero RLIMIT_MEMLOCK without CAP_IPC_LOCK, respectively.
-			log.Infof("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: mlock failed: %s", errno)
+			log.Infof("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by mlock: mlock failed: %s", errno)
 		} else {
-			log.Warningf("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: mlock failed: %s", errno)
+			log.Warningf("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by mlock: mlock failed: %s", errno)
 		}
 		mlockDisabled.Store(1)
 		return false

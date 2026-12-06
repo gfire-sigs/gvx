@@ -49,6 +49,7 @@
 //	subprocess.aliveMu
 //		subprocess.syscallThreadMu
 //		subprocess.sysmsgThreadsMu
+//		subprocess.kickSysmsgMu
 //
 // +checkalignedignore
 package systrap

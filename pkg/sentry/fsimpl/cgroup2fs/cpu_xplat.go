@@ -15,15 +15,23 @@
 package cgroup2fs
 
 import (
-	"context"
+	"bytes"
+	goContext "context"
+	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"z.gfire.dev/gvx/pkg/atomicbitops"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 // This file enforces cpu.max and reports the throttle counters of cpu.stat. The
@@ -55,6 +63,18 @@ func validateCPUMax(quotaUSec, periodUSec int64) error {
 	return nil
 }
 
+// validateCPUMaxBurst returns EINVAL when Linux rejects burstUSec against
+// quotaUSec (kernel/sched/core.c, tg_set_cfs_bandwidth).
+func validateCPUMaxBurst(quotaUSec, burstUSec int64) error {
+	if burstUSec < 0 || burstUSec > maxCPUQuotaUSec {
+		return linuxerr.EINVAL
+	}
+	if quotaUSec != cpuMaxUnlimited && (burstUSec > quotaUSec || burstUSec > maxCPUQuotaUSec-quotaUSec) {
+		return linuxerr.EINVAL
+	}
+	return nil
+}
+
 // bandwidthLimits converts the values of cpu.max to the arguments of
 // kernel.CPUBandwidth.SetLimits. A quota of "max" becomes a negative quota.
 func bandwidthLimits(quotaUSec, periodUSec int64) (quota, period time.Duration) {
@@ -72,8 +92,14 @@ type cpuBandwidth struct {
 	// node is the budget. The first use creates it. Reads need no lock.
 	node atomic.Pointer[kernel.CPUBandwidth] `state:".(*kernel.CPUBandwidth)"`
 
-	// mu protects the creation of node and the writes of cpu.max.
+	// mu protects the creation of node, burstUSec, and the writes of cpu.max
+	// and cpu.max.burst.
 	mu sync.Mutex `state:"nosave"`
+
+	// burstUSec mirrors the current cpu.max.burst value so setMax and
+	// cpuMaxBurst.Write cross-check quota and burst atomically under mu.
+	// +checklocks:mu
+	burstUSec int64 `state:"nosave"`
 }
 
 // saveNode is invoked by stateify.
@@ -82,7 +108,7 @@ func (b *cpuBandwidth) saveNode() *kernel.CPUBandwidth {
 }
 
 // loadNode is invoked by stateify.
-func (b *cpuBandwidth) loadNode(_ context.Context, n *kernel.CPUBandwidth) {
+func (b *cpuBandwidth) loadNode(_ goContext.Context, n *kernel.CPUBandwidth) {
 	b.node.Store(n)
 }
 
@@ -99,7 +125,7 @@ func (cc *cpu) bandwidthNode() *kernel.CPUBandwidth {
 // bandwidthKernel returns the Kernel that owns cc, or nil if it is unknown.
 // The filesystem learns its Kernel when it is created, saved, or restored. The
 // Kernel in the context of a caller takes precedence.
-func (cc *cpu) bandwidthKernel(ctx context.Context) *kernel.Kernel {
+func (cc *cpu) bandwidthKernel(ctx goContext.Context) *kernel.Kernel {
 	if ctx != nil {
 		if k, _ := ctx.Value(kernel.CtxKernel).(*kernel.Kernel); k != nil {
 			return k
@@ -115,7 +141,7 @@ func (cc *cpu) bandwidthKernel(ctx context.Context) *kernel.Kernel {
 // the limits that cc already stores. The context ctx can be nil.
 //
 // Preconditions: cc.bandwidth.mu is locked.
-func (cc *cpu) bandwidthNodeLocked(ctx context.Context) *kernel.CPUBandwidth {
+func (cc *cpu) bandwidthNodeLocked(ctx goContext.Context) *kernel.CPUBandwidth {
 	if node := cc.bandwidth.node.Load(); node != nil {
 		return node
 	}
@@ -134,12 +160,15 @@ func (cc *cpu) bandwidthNodeLocked(ctx context.Context) *kernel.CPUBandwidth {
 
 // setMax stores a new value of cpu.max and applies it to the budget. Both
 // values are in microseconds, and a quota of cpuMaxUnlimited removes the limit.
-func (cc *cpu) setMax(ctx context.Context, quotaUSec, periodUSec int64) error {
+func (cc *cpu) setMax(ctx goContext.Context, quotaUSec, periodUSec int64) error {
+	cc.bandwidth.mu.Lock()
+	defer cc.bandwidth.mu.Unlock()
 	if err := validateCPUMax(quotaUSec, periodUSec); err != nil {
 		return err
 	}
-	cc.bandwidth.mu.Lock()
-	defer cc.bandwidth.mu.Unlock()
+	if err := validateCPUMaxBurst(quotaUSec, cc.bandwidth.burstUSec); err != nil {
+		return err
+	}
 	cc.maxUSec.Store(quotaUSec)
 	cc.periodUSec.Store(periodUSec)
 	if !cc.isActive() || cc.c.deleted.Load() {
@@ -231,4 +260,96 @@ func wakeMigratedTask(t *kernel.Task, oldCPU *cpu) {
 	if oldCPU != nil && oldCPU.bandwidthNode().Throttled() {
 		t.WakeCPUBandwidth()
 	}
+}
+
+// cpuMaxBurst implements cpu.max.burst as a passive control validated against
+// cpu.max under cc.bandwidth.mu. burstUSec is persisted on this savable inode
+// source because cpu.bandwidth is marked state:"nosave" in upstream cpu.go.
+//
+// +stateify savable
+type cpuMaxBurst struct {
+	cc        *cpu
+	burstUSec atomicbitops.Int64
+}
+
+// afterLoad restores the burst mirror on cc.bandwidth after checkpoint/restore.
+func (cb *cpuMaxBurst) afterLoad(_ goContext.Context) {
+	if cb.cc == nil {
+		return
+	}
+	cb.cc.bandwidth.mu.Lock()
+	cb.cc.bandwidth.burstUSec = cb.burstUSec.Load()
+	cb.cc.bandwidth.mu.Unlock()
+}
+
+func (cb *cpuMaxBurst) Generate(_ context.Context, buf *bytes.Buffer) error {
+	fmt.Fprintf(buf, "%d\n", cb.burstUSec.Load())
+	return nil
+}
+
+func (cb *cpuMaxBurst) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, _ int64) (int64, error) {
+	if src.NumBytes() > 1024 {
+		return 0, linuxerr.EINVAL
+	}
+	buf := make([]byte, src.NumBytes())
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	str := strings.TrimSpace(string(buf))
+	if len(str) == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	for i := 0; i < len(str); i++ {
+		if str[i] < '0' || str[i] > '9' {
+			return 0, linuxerr.EINVAL
+		}
+	}
+	val, err := strconv.ParseUint(str, 10, 64)
+	if err != nil || val > uint64(maxCPUQuotaUSec) {
+		return 0, linuxerr.EINVAL
+	}
+	burst := int64(val)
+	cb.cc.bandwidth.mu.Lock()
+	defer cb.cc.bandwidth.mu.Unlock()
+	if err := validateCPUMaxBurst(cb.cc.maxUSec.Load(), burst); err != nil {
+		return 0, err
+	}
+	cb.burstUSec.Store(burst)
+	cb.cc.bandwidth.burstUSec = burst
+	return int64(len(buf)), nil
+}
+
+// cpuIdle implements cpu.idle as a passive boolean (0/1) control.
+//
+// +stateify savable
+type cpuIdle struct {
+	idle atomicbitops.Bool
+}
+
+func (ci *cpuIdle) Generate(_ context.Context, buf *bytes.Buffer) error {
+	if ci.idle.Load() {
+		buf.WriteString("1\n")
+	} else {
+		buf.WriteString("0\n")
+	}
+	return nil
+}
+
+func (ci *cpuIdle) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, _ int64) (int64, error) {
+	if src.NumBytes() > 1024 {
+		return 0, linuxerr.EINVAL
+	}
+	buf := make([]byte, src.NumBytes())
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	switch strings.TrimSpace(string(buf)) {
+	case "0":
+		ci.idle.Store(false)
+	case "1":
+		ci.idle.Store(true)
+	default:
+		return 0, linuxerr.EINVAL
+	}
+	return int64(len(buf)), nil
 }

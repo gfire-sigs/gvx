@@ -138,13 +138,16 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 				return routeRequest{}, syserr.ErrInvalidArgument
 			}
 			table = v
-		case linux.RTA_METRICS:
+		case linux.RTA_METRICS, linux.RTA_METRICS | linux.NLA_F_NESTED:
 			m, err := routeMTU(value)
 			if err != nil {
 				return routeRequest{}, err
 			}
 			mtu = m
-		case linux.RTA_MULTIPATH, linux.RTA_VIA, linux.RTA_ENCAP, linux.RTA_ENCAP_TYPE:
+		case linux.RTA_MULTIPATH, linux.RTA_MULTIPATH | linux.NLA_F_NESTED,
+			linux.RTA_VIA,
+			linux.RTA_ENCAP, linux.RTA_ENCAP | linux.NLA_F_NESTED,
+			linux.RTA_ENCAP_TYPE:
 			return routeRequest{}, syserr.ErrNotSupported
 		case linux.RTA_SRC:
 			// Linux ignores a source for the routes of this stack.

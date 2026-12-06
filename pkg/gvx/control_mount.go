@@ -155,7 +155,11 @@ func (s *Sandbox) listMountInfos() []control.MountInfo {
 			info.Mutable = true
 		case MountOverlay:
 			info.Type = "overlay"
-			info.Source = sm.Mount.volumeLabel()
+			if sm.workspace != nil {
+				info.Source = cmp.Or(sm.hostPath, sm.HostPath)
+			} else {
+				info.Source = sm.Mount.volumeLabel()
+			}
 			info.Mutable = !sm.backingReadOnly
 		case MountVolume:
 			if sm.volume != nil {

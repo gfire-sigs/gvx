@@ -426,16 +426,22 @@ const (
 // fail answers the request with an error. An error with a failing element in
 // a batch carries the line number of that element.
 func (r *ipsetRequest) fail(errno int) *syserr.Error {
-	r.failWith(errno, r.msg.Buffer())
+	r.failWith(errno, r.msg.Buffer(), false /* uncapped */)
 	return nil
 }
 
-// failWith adds the NLMSG_ERROR message that carries request.
-func (r *ipsetRequest) failWith(errno int, request []byte) {
-	m := r.ms.AddMessage(linux.NetlinkMessageHeader{Type: linux.NLMSG_ERROR})
-	m.Put(primitive.AllocateInt32(int32(-errno)))
-	m.Put(primitive.AsByteSlice(request))
-	r.ms.ContainsError = true
+// failWith adds the NLMSG_ERROR message that carries request. When uncapped is
+// true (for IPSET_ATTR_LINENO batch errors), the full 4-byte-padded request is
+// always echoed even when NETLINK_CAP_ACK is enabled on the socket, matching
+// Linux net/netfilter/ipset/ip_set_core.c:call_ad.
+func (r *ipsetRequest) failWith(errno int, request []byte, uncapped bool) {
+	if !uncapped {
+		if sock, ok := r.dumps.(*netlink.Socket); ok {
+			sock.DumpErrorRaw(request, r.ms, int32(errno))
+			return
+		}
+	}
+	netlink.DumpErrorUncappedRaw(request, r.ms, int32(errno))
 }
 
 // codeOf converts the error of the registry to a negative code.
@@ -863,7 +869,7 @@ func (r *ipsetRequest) applyOne(name string, family uint8, adt ipset.Adt, data i
 	if top, ok := r.attrs[ipsetAttrLineno]; ok && lineno != nil && binary.NativeEndian.Uint32(lineno) != 0 {
 		request := bytes.Clone(r.msg.Buffer())
 		copy(request[top.offset:top.offset+4], lineno)
-		r.failWith(-code, request)
+		r.failWith(-code, request, true /* uncapped */)
 		return codeAnswered
 	}
 	return code

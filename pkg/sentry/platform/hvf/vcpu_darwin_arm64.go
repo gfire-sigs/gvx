@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync/atomic"
 	"unsafe"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -30,9 +31,10 @@ import (
 // Design notes for the vCPU state that this backend does not virtualize.
 //
 // ASIDs: every user translation uses ASID 0, and a vCPU flushes its TLB through
-// the stub when the address space or its generation changes. Apple cores
+// the stub when the address space or its generation changes. Apple M1 cores
 // implement 8-bit ASIDs (ID_AA64MMFR0_EL1.ASIDBits is 0), so 255 live address
-// spaces would exhaust them and force a global flush protocol. TTBR1 already
+// spaces would exhaust them and force a global flush protocol. Later cores may
+// report 16-bit ASIDs; EL0 receives the Linux safe value (hvcommon.IDAA64MMFR0SafeVal). TTBR1 already
 // removes the walk-cache hazard that motivated ASIDs, and the generation check
 // already removes the per-return TLBI, so ASIDs would add cost without a gain.
 //
@@ -54,22 +56,54 @@ import (
 type syncState struct {
 	pt  uint64 // stage1Tables.id; zero means unknown.
 	tlb uint64
-	ic  uint64
 }
+
+// entryState names the translation and I-cache state the current reload entry
+// asked the stub to establish.
+type entryState struct {
+	pt         uint64
+	tlb        uint64
+	ic         uint64
+	flushedTLB bool
+	flushedIC  bool
+}
+
+type runResumeKind uint8
+
+const (
+	// resumeFromReload means the vCPU is parked at reloadAddr (initial Switch
+	// entry, HVC exit from EL1 stub, or needsReset == true). The next loop
+	// iteration must call prepareEntry and beginRun before hvVCPURun.
+	resumeFromReload runResumeKind = iota
+	// resumeMidFlight means the vCPU stopped mid-flight (at EL0 or inside the
+	// reload stub) with no pending interrupt or table invalidation. Resume
+	// hvVCPURun without modifying CommPage or w.entry, while still checking
+	// tlbGen/dead via beginRun.
+	resumeMidFlight
+	// resumeFinishSpill means the vCPU stopped inside the EL1 spill routine
+	// before HVC #0. Resume hvVCPURun directly so it finishes spilling guest
+	// registers into CommPage without modifying CommPage or w.entry.
+	resumeFinishSpill
+)
 
 // archWorker is the ARM64 state that only the worker thread touches.
 type archWorker struct {
-	ttbr0      uint64
-	ttbr0Valid bool
 	// needsReset means the vCPU does not wait at the reload stub, so the next
 	// entry must reset PC and PSTATE first.
 	needsReset bool
 	// synced is the flush state that a completed guest run confirmed. entry is
-	// the state the current entry asks the stub to establish.
-	synced, entry syncState
-	ids           hvcommon.IDRegisters
+	// the state the current reload entry asks the stub to establish.
+	synced syncState
+	entry  entryState
+	// resume records how the next iteration of runLoop should re-enter hvVCPURun.
+	resume runResumeKind
+	ids    hvcommon.IDRegisters
 	// unknownExits counts consecutive hvExitReasonUnknown exits.
 	unknownExits int
+	// icFlushCount tracks completed IC IALLUIS flushes issued by this worker.
+	icFlushCount atomic.Uint64
+	// tlbFlushCount tracks completed TTBR0/TLBI flushes issued by this worker.
+	tlbFlushCount atomic.Uint64
 }
 
 // reloadAddr is the address of the stub reload routine in the guest.
@@ -129,7 +163,8 @@ func (w *vcpuWorker) configure() error {
 	return nil
 }
 
-// readIDRegisters caches the values that EL0 reads of the ID registers.
+// readIDRegisters caches the host ID registers that hvcommon.IDRegisters
+// exposes through its EL0 allowlist masks.
 func (w *vcpuWorker) readIDRegisters() error {
 	for _, f := range []struct {
 		reg uint32
@@ -137,11 +172,8 @@ func (w *vcpuWorker) readIDRegisters() error {
 	}{
 		{hvSysRegMIDR, &w.ids.MIDR},
 		{hvSysRegIDAA64PFR0, &w.ids.PFR0},
-		{hvSysRegIDAA64PFR1, &w.ids.PFR1},
 		{hvSysRegIDAA64ISAR0, &w.ids.ISAR0},
 		{hvSysRegIDAA64ISAR1, &w.ids.ISAR1},
-		{hvSysRegIDAA64MMFR0, &w.ids.MMFR0},
-		{hvSysRegIDAA64MMFR1, &w.ids.MMFR1},
 		{hvSysRegIDAA64MMFR2, &w.ids.MMFR2},
 	} {
 		v, err := hvGetSysReg(w.id, f.reg)
@@ -157,7 +189,6 @@ func (w *vcpuWorker) readIDRegisters() error {
 // next entry rebuilds PC, PSTATE, TTBR0 and the flush state.
 func (w *vcpuWorker) invalidateState() {
 	w.needsReset = true
-	w.ttbr0Valid = false
 	w.synced = syncState{}
 }
 
@@ -240,15 +271,34 @@ func (w *vcpuWorker) runLoop(c *Context, pt *stage1Tables, ac *arch.Context64) (
 	if c.interrupted.CompareAndSwap(true, false) {
 		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 	}
+	w.resume = resumeFromReload
 	for {
-		if w.quit.Load() {
+		if w.quit.Load() && w.resume != resumeFinishSpill {
 			return nil, hostarch.NoAccess, errPlatformClosed
 		}
-		if err := w.prepareEntry(pt); err != nil {
-			return nil, hostarch.NoAccess, err
-		}
-		if !w.beginRun(pt) {
-			continue
+		switch w.resume {
+		case resumeFromReload:
+			if err := w.prepareEntry(pt); err != nil {
+				return nil, hostarch.NoAccess, err
+			}
+			if !w.beginRun(pt) {
+				continue
+			}
+		case resumeMidFlight:
+			if !w.beginRun(pt) {
+				// Table became stale or dead before we re-entered; inspect
+				// EL0 vs EL1 state via onCancel without rewriting w.entry.
+				done, info, at, err := w.onCancel(c, pt)
+				if done || err != nil {
+					return info, at, err
+				}
+				continue
+			}
+		case resumeFinishSpill:
+			// The stub is spilling guest registers into CommPage using TTBR1.
+			// Announce inGuest for memoryBarrier without rewriting w.entry or
+			// blocking on TTBR0 tlbGen.
+			w.inGuest.Swap(true)
 		}
 		runErr := hvVCPURun(w.id)
 		w.exits.Add(1)
@@ -268,10 +318,16 @@ func (w *vcpuWorker) runLoop(c *Context, pt *stage1Tables, ac *arch.Context64) (
 			// prepareEntry would reload stale registers from the CommPage.
 			return info, at, err
 		}
-		if c.interrupted.Load() {
-			// The exit left the guest live. onCancel records the state for the
-			// interrupt and consumes the flag, or it resumes the guest.
-			if done, info, at, err = w.onCancel(c, pt); done || err != nil {
+		if w.resume != resumeFinishSpill && c.interrupted.Load() {
+			if w.resume == resumeFromReload {
+				// Parked at reloadAddr with full guest state in CommPage.
+				if w.quit.Load() {
+					return nil, hostarch.NoAccess, errPlatformClosed
+				}
+				if c.interrupted.CompareAndSwap(true, false) {
+					return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+				}
+			} else if done, info, at, err = w.onCancel(c, pt); done || err != nil {
 				return info, at, err
 			}
 		}
@@ -279,6 +335,8 @@ func (w *vcpuWorker) runLoop(c *Context, pt *stage1Tables, ac *arch.Context64) (
 }
 
 // prepareEntry readies PC, PSTATE, TTBR0 and the flush flags for one entry.
+// Callers invoke prepareEntry only when the vCPU will start at reloadAddr
+// (initial entry, HVC stub exit, or w.needsReset == true).
 func (w *vcpuWorker) prepareEntry(pt *stage1Tables) error {
 	if pt.dead.Load() {
 		return errPageTableReleased
@@ -294,23 +352,28 @@ func (w *vcpuWorker) prepareEntry(pt *stage1Tables) error {
 		}
 		w.needsReset = false
 	}
-	if root := pt.RootIPA(); !w.ttbr0Valid || w.ttbr0 != root {
-		if err := hvSetSysReg(w.id, hvSysRegTTBR0, root); err != nil {
-			w.invalidateState()
-			return err
-		}
-		w.ttbr0, w.ttbr0Valid = root, true
-	}
-	tlb, ic := pt.generations()
+	tlb := pt.tlbGen.Load()
+	ic := w.vm.icGen.Load()
 	var flags uint64
+	flushedTLB := false
 	if w.synced.pt != pt.id || w.synced.tlb != tlb {
+		w.comm.view.Root = pt.RootIPA()
 		flags |= flagFlushTLB
+		flushedTLB = true
 	}
-	if w.synced.pt != pt.id || w.synced.ic != ic {
+	flushedIC := false
+	if w.vm.icFlushed.Load() < ic {
 		flags |= flagFlushICache
+		flushedIC = true
 	}
 	w.comm.view.Flags = flags
-	w.entry = syncState{pt: pt.id, tlb: tlb, ic: ic}
+	w.entry = entryState{
+		pt:         pt.id,
+		tlb:        tlb,
+		ic:         ic,
+		flushedTLB: flushedTLB,
+		flushedIC:  flushedIC,
+	}
 	return nil
 }
 
@@ -331,7 +394,18 @@ func (w *vcpuWorker) beginRun(pt *stage1Tables) bool {
 // guestRan records that the guest executed at EL0 after the entry: the stub
 // completed the flush it was asked for.
 func (w *vcpuWorker) guestRan() {
-	w.synced = w.entry
+	w.synced = syncState{pt: w.entry.pt, tlb: w.entry.tlb}
+	if w.entry.flushedTLB {
+		w.tlbFlushCount.Add(1)
+		w.entry.flushedTLB = false
+	}
+	if w.entry.flushedIC {
+		if w.vm != nil {
+			w.vm.noteICFlushed(w.entry.ic)
+		}
+		w.icFlushCount.Add(1)
+		w.entry.flushedIC = false
+	}
 }
 
 // maxUnknownExits bounds the consecutive hvExitReasonUnknown exits that
@@ -352,7 +426,7 @@ func (w *vcpuWorker) dispatchExit(c *Context, pt *stage1Tables, ac *arch.Context
 		if hvcommon.ESREC(w.exit.syndrome) == hvcommon.ECHVC64 {
 			return w.onStubExit(ac)
 		}
-		return w.onHypervisorException()
+		return w.onHypervisorException(pt)
 	case hvExitReasonUnknown:
 		// WHY: under a collector that runs often (GOGC=1), 5 of 200 runs ended
 		// with this reason, and the exit carried no information. With
@@ -388,8 +462,9 @@ func (w *vcpuWorker) onCancel(c *Context, pt *stage1Tables) (bool, *linux.Signal
 	stale := pt.tlbGen.Load() != w.entry.tlb || pt.dead.Load()
 	quit := w.quit.Load()
 	if !pending && !stale && !quit {
-		// A stale cancellation from an earlier Switch. Resume exactly where
-		// the vCPU stopped.
+		// A stale cancellation or spurious unknown exit. Resume directly where
+		// the vCPU stopped without rewriting CommPage or w.entry.
+		w.resume = resumeMidFlight
 		return false, nil, hostarch.NoAccess, nil
 	}
 	cpsr, err := hvGetReg(w.id, hvRegCPSR)
@@ -413,8 +488,10 @@ func (w *vcpuWorker) onCancel(c *Context, pt *stage1Tables) (bool, *linux.Signal
 		}
 		if inSpillRoutine(pc) {
 			// The stub holds the guest state in registers. Let it spill and
-			// reach its HVC: the stub exit then reports the state in the
-			// CommPage and the interrupt flag stays set for the next Switch.
+			// reach its HVC without rewriting CommPage or w.entry: the stub
+			// exit then reports the state in CommPage and preserves the
+			// original entry generations.
+			w.resume = resumeFinishSpill
 			return false, nil, hostarch.NoAccess, nil
 		}
 		// The reload routine only reads the CommPage, which is complete.
@@ -422,6 +499,7 @@ func (w *vcpuWorker) onCancel(c *Context, pt *stage1Tables) (bool, *linux.Signal
 		w.needsReset = true
 		w.synced = syncState{}
 	}
+	w.resume = resumeFromReload
 	switch {
 	case quit:
 		return true, nil, hostarch.NoAccess, errPlatformClosed
@@ -441,6 +519,7 @@ func (w *vcpuWorker) onStubExit(ac *arch.Context64) (bool, *linux.SignalInfo, ho
 	} else {
 		w.synced = syncState{}
 	}
+	w.resume = resumeFromReload
 	switch act.kind {
 	case exitSyscall:
 		ac.StateData().OrigR0 = comm.Regs[0]
@@ -475,7 +554,7 @@ func (w *vcpuWorker) onStubExit(ac *arch.Context64) (bool, *linux.SignalInfo, ho
 
 // onHypervisorException decodes an exception that the framework reports
 // directly, without the stub. The guest registers still sit in the hardware.
-func (w *vcpuWorker) onHypervisorException() (bool, *linux.SignalInfo, hostarch.AccessType, error) {
+func (w *vcpuWorker) onHypervisorException(pt *stage1Tables) (bool, *linux.SignalInfo, hostarch.AccessType, error) {
 	exit := w.exit
 	act := decodeHypervisorExit(exit.syndrome, exit.virtualAddress, exit.physicalAddress)
 	cpsr, err := hvGetReg(w.id, hvRegCPSR)
@@ -491,19 +570,43 @@ func (w *vcpuWorker) onHypervisorException() (bool, *linux.SignalInfo, hostarch.
 			"hvf: exception in the EL1 stub (syndrome=%#x va=%#x ipa=%#x cpsr=%#x)",
 			exit.syndrome, exit.virtualAddress, exit.physicalAddress, cpsr)
 	}
+	resumeEL0 := func() (bool, *linux.SignalInfo, hostarch.AccessType, error) {
+		if err := w.advancePC(); err != nil {
+			return true, nil, hostarch.NoAccess, err
+		}
+		// If a table change or executable mapping arrived concurrently, route
+		// the next entry through reloadAddr so the stub runs the required
+		// TLB or I-cache flush before returning to EL0.
+		needReload := pt.tlbGen.Load() != w.entry.tlb || pt.dead.Load() ||
+			(w.vm != nil && w.vm.icFlushed.Load() < w.vm.icGen.Load())
+		if needReload {
+			if err := w.captureGuest(); err != nil {
+				w.invalidateState()
+				return true, nil, hostarch.NoAccess, err
+			}
+			w.needsReset = true
+			w.resume = resumeFromReload
+			return false, nil, hostarch.NoAccess, nil
+		}
+		w.resume = resumeMidFlight
+		return false, nil, hostarch.NoAccess, nil
+	}
 	switch act.kind {
 	case exitWFx:
-		return false, nil, hostarch.NoAccess, w.advancePC()
+		w.guestRan()
+		runtime.Gosched()
+		return resumeEL0()
 	case exitSysReg:
 		iss := hvcommon.DecodeSysRegISS(exit.syndrome)
 		if val, ok := w.ids.EmulateSysRegRead(iss); ok {
+			w.guestRan()
 			if iss.Rt != 31 {
 				if err := hvSetReg(w.id, hvRegX0+iss.Rt, val); err != nil {
 					w.invalidateState()
 					return true, nil, hostarch.NoAccess, err
 				}
 			}
-			return false, nil, hostarch.NoAccess, w.advancePC()
+			return resumeEL0()
 		}
 	}
 	// A fault, an unsupported register access, or an unknown exception: report

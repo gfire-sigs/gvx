@@ -507,11 +507,15 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 		ino.data.Mappings = ino.data.savedMappings
 		ino.data.WritableMaps = ino.data.savedWritableMaps
 		if ino.tmp != nil && ino.tmp.named() {
+			ino.tmpNamed.Store(true)
 			rel := joinRelPath(ino.tmp.parent.path(), ino.tmp.leaf)
 			ino.savedTmpRel = ""
 			claimed[rel] = struct{}{}
-		} else if ino.savedTmpRel != "" {
-			claimed[ino.savedTmpRel] = struct{}{}
+		} else {
+			ino.tmpNamed.Store(false)
+			if ino.savedTmpRel != "" {
+				claimed[ino.savedTmpRel] = struct{}{}
+			}
 		}
 	}
 	fs.mu.Unlock()
@@ -545,7 +549,9 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 		}
 		ino.id = e.info.id
 		ino.update(e)
-		refreshedInodes[ino.id] = ino
+		if ino.kind != hostKindSymlink {
+			refreshedInodes[ino.id] = ino
+		}
 	}
 	fs.mu.Lock()
 	fs.inodes = refreshedInodes

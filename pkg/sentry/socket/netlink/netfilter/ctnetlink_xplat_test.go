@@ -15,6 +15,8 @@
 package netfilter
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -681,5 +683,65 @@ func TestCtnetlinkRejectsAnUnknownMessage(t *testing.T) {
 	req := request{msgType: 42}
 	if _, err := req.serve(t, &fakeTable{}, nil); err != syserr.ErrNotSupported {
 		t.Errorf("serve = %v, want EOPNOTSUPP", err)
+	}
+}
+
+func TestNFTablesDisabledProtocolAndOncePerStack(t *testing.T) {
+	p := &Protocol{}
+	sock := &netlink.Socket{}
+	ctx := context.Background()
+
+	// Protocol.processXplat returns EINVAL for disabled nftables subsystems and
+	// handles a nil network namespace without panicking.
+	for _, subsys := range []uint16{linux.NFNL_SUBSYS_NFTABLES, linux.NFNL_SUBSYS_NFT_COMPAT} {
+		hdr := linux.NetlinkMessageHeader{
+			Length: uint32(linux.NetlinkMessageHeaderSize + linux.SizeOfNetfilterGenMsg),
+			Type:   subsys<<8 | 1,
+			Flags:  linux.NLM_F_REQUEST,
+			Seq:    7,
+		}
+		var gen linux.NetFilterGenMsg
+		raw := make([]byte, hdr.SizeBytes()+gen.SizeBytes())
+		rem := hdr.MarshalUnsafe(raw)
+		gen.MarshalUnsafe(rem)
+		msg, _, ok := nlmsg.ParseMessage(raw)
+		if !ok {
+			t.Fatalf("ParseMessage(subsys=%d) failed", subsys)
+		}
+		ms := nlmsg.NewMessageSet(1, hdr.Seq)
+		err, handled := p.processXplat(ctx, sock, msg, ms)
+		if !handled || err != syserr.ErrInvalidArgument {
+			t.Fatalf("processXplat(subsys=%d) = (%v, %v), want (EINVAL, true)", subsys, err, handled)
+		}
+	}
+
+	// Nil stack never panics and returns false.
+	if markNFTablesHintLogged(nil) {
+		t.Fatal("markNFTablesHintLogged(nil) = true, want false")
+	}
+
+	// Concurrent probes against two independent stacks fire exactly once per stack.
+	stA := stack.New(stack.Options{})
+	defer stA.Close()
+	stB := stack.New(stack.Options{})
+	defer stB.Close()
+
+	var firedA, firedB atomic.Int32
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if markNFTablesHintLogged(stA) {
+				firedA.Add(1)
+			}
+			if markNFTablesHintLogged(stB) {
+				firedB.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if firedA.Load() != 1 || firedB.Load() != 1 {
+		t.Fatalf("hint fires = (stA=%d, stB=%d), want (1, 1)", firedA.Load(), firedB.Load())
 	}
 }

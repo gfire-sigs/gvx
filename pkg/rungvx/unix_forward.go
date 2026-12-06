@@ -342,7 +342,8 @@ func startBootUnixForwardHelper(ctx context.Context, forwards []gvx.UnixForward)
 		_ = inPipe.Close()
 		return nil, fmt.Errorf("unix-forward helper stdout pipe: %w", err)
 	}
-	cmd.Stderr = io.Discard
+	// Leave cmd.Stderr nil so os/exec connects fd 2 directly to os.DevNull
+	// without allocating an extra pipe and background copy goroutine.
 	if err := cmd.Start(); err != nil {
 		_ = inPipe.Close()
 		_ = outPipe.Close()

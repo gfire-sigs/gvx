@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/platform/hvf"
 	"z.gfire.dev/gvx/pkg/sentry/platform/whpx"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
+	sentrytime "z.gfire.dev/gvx/pkg/sentry/time"
 	"z.gfire.dev/gvx/pkg/sentry/watchdog"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
@@ -61,32 +63,37 @@ type Sandbox struct {
 	platName     string
 	fallbackFrom error
 	memFile      *pgalloc.MemoryFile
+	// bootClocks captures an early startup sample so VDSO parameters are ready
+	// before guest execution begins.
+	bootClocks sentrytime.Clocks
 	// runMemFile retains consumed backing memory until the platform closes.
-	runMemFile         *pgalloc.MemoryFile
-	resolvedImg        *oci.ResolvedImage
-	layerHandles       []*fd.HostHandle
-	layerDigests       []string
-	layerBytes         uint64
-	workspace          *hostfs.Workspace
-	workspaces         []*hostfs.Workspace
-	volumes            []*ext4lite.Volume
-	rootVolume         *ext4lite.Volume
-	rootUpperExisting  bool
-	hasEphemeralVolume bool
-	cappedVolumes      []cappedVolumeBinding
-	restoreBackingRO   map[string]bool
-	mounts             []sandboxMount
-	sandboxExtHandles  []int64
-	serveMounts        []sandboxServeMount
-	netStack           *stack.Stack
-	natForwarder       *netbackend.NATForwarder
-	portForwarder      *netbackend.PortForwarder
-	bandwidth          *netbackend.BandwidthShaper
-	natPolicy          *netbackend.NATPolicy
-	natTunnelGroup     *natTunnelGroup // protected by mu
-	shapedNATTunnels   int             // protected by mu
-	wgEndpoint         *netbackend.WireGuardEndpoint
-	wgPeerPort         uint16
+	runMemFile          *pgalloc.MemoryFile
+	resolvedImg         *oci.ResolvedImage
+	layerHandles        []*fd.HostHandle
+	layerDigests        []string
+	layerBytes          uint64
+	workspace           *hostfs.Workspace
+	workspaces          []*hostfs.Workspace
+	volumes             []*ext4lite.Volume
+	rootVolume          *ext4lite.Volume
+	rootUpperExisting   bool
+	hasEphemeralVolume  bool
+	cappedVolumes       []cappedVolumeBinding
+	restoreBackingRO    map[string]bool
+	mounts              []sandboxMount
+	sandboxExtHandles   []int64
+	serveMounts         []sandboxServeMount
+	netStack            *stack.Stack
+	natForwarder        *netbackend.NATForwarder
+	portForwarder       *netbackend.PortForwarder
+	bandwidth           *netbackend.BandwidthShaper
+	natPolicy           *netbackend.NATPolicy
+	natTunnelGroup      *natTunnelGroup // protected by mu
+	shapedNATTunnels    int             // protected by mu
+	wgEndpoint          *netbackend.WireGuardEndpoint
+	wgPeerPort          uint16
+	packetLink          *netbackend.PacketLink
+	linkConnTransferred bool
 	// guestResolvConf holds the guest /etc/resolv.conf text captured from the
 	// host resolver before hostlockdown.Apply runs.
 	guestResolvConf string
@@ -113,6 +120,9 @@ type Sandbox struct {
 	activeKernel         *kernel.Kernel
 	runningKernel        *kernel.Kernel
 	activeWatchdog       *watchdog.Watchdog
+	kernelStartDone      chan struct{}
+	kernelExited         bool
+	stdioQuiescers       []saveQuiescer
 	checkpointStopped    atomic.Bool
 	restoredKernel       *kernel.Kernel
 	restoredStdio        *restoreStdioCollector
@@ -136,10 +146,14 @@ type Sandbox struct {
 	unixFwdMu            sync.Mutex
 	unixForwards         map[string]*activeUnixForward
 	pendingUnixConns     map[uint64]*pendingUnixConn
+	dialedUnixConns      map[*unixEndpointConn]struct{}
+	dialedUnixIO         sync.WaitGroup
 	unixClosed           bool
 	unixCloseCh          chan struct{}
 	unixRelayWG          sync.WaitGroup
 	nextUnixConnID       atomic.Uint64
+	initWorkDir          string
+	initHomeDir          string
 	shmImporter          *shm.Importer
 	boundExts            []boundExtEntry
 	extHelpers           []*HelperProcess
@@ -179,7 +193,14 @@ func (s *Sandbox) initControlState() {
 	s.rpcMounts = make(map[string]*rpcMountEntry)
 	s.unixForwards = make(map[string]*activeUnixForward)
 	s.pendingUnixConns = make(map[uint64]*pendingUnixConn)
+	s.dialedUnixConns = make(map[*unixEndpointConn]struct{})
 	s.unixCloseCh = make(chan struct{})
+	if cwd, err := os.Getwd(); err == nil {
+		s.initWorkDir = filepath.Clean(cwd)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		s.initHomeDir = filepath.Clean(home)
+	}
 	if dir := strings.TrimSpace(s.cfg.CheckpointDir); dir != "" {
 		s.cleanCkptDir = filepath.Clean(dir)
 		if abs, err := filepath.Abs(s.cleanCkptDir); err == nil {
@@ -209,10 +230,18 @@ func (s *Sandbox) validateCheckpointDir(reqDir string) error {
 // Config.DisableHostLockdown is set. Every host handle exists before the
 // lockdown call because the lockdown denies new host file opens.
 //
-// New takes ownership of Config.CheckpointListener on every call. When New
-// fails, it closes the listener.
+// New takes ownership of Config.CheckpointListener, Config.ControlListener, and
+// Config.LinkConn on every call. When New fails, it closes them.
 func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 	initRuntimeGlobals()
+	var sb *Sandbox
+	if linkConn := cfg.LinkConn; linkConn != nil {
+		defer func() {
+			if retErr != nil && (sb == nil || !sb.linkConnTransferred) {
+				_ = linkConn.Close()
+			}
+		}()
+	}
 	if ln := cfg.ControlListener; ln != nil {
 		defer func() {
 			if retErr != nil {
@@ -238,7 +267,7 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 	}
 	applyHostMemoryDefaults()
 
-	sb := &Sandbox{
+	sb = &Sandbox{
 		cfg:            cfg,
 		kernelReady:    make(chan struct{}),
 		runDone:        make(chan struct{}),
@@ -264,6 +293,7 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 	sb.plat = opened.plat
 	sb.platName = opened.name
 	sb.fallbackFrom = opened.fallbackFrom
+	sb.bootClocks = sb.newBootClocks()
 
 	if err := sb.openExtensions(ctx); err != nil {
 		return cleanup(err)
@@ -357,12 +387,34 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 	case PlatformHVF:
 		return single(openHVF)
 	case PlatformSystrap:
-		return single(openSystrap)
+		p, err := single(openSystrap)
+		if err != nil {
+			if hint := platformFailureHint(runtime.GOOS, err); hint != "" {
+				return openedPlatform{}, fmt.Errorf("%w (%s)", err, hint)
+			}
+		}
+		return p, err
 	case PlatformAuto:
-		return openAutoForOS(runtime.GOOS, hardware, openSystrap, allowUnconfinedSystrap)
+		return openPlatformAuto(runtime.GOOS, hardware, openSystrap, allowUnconfinedSystrap)
 	default:
 		return openedPlatform{}, fmt.Errorf("%w: unknown platform %q", ErrInvalidConfig, requested)
 	}
+}
+
+// openPlatformAuto selects the default backend for PlatformAuto on goos.
+// Linux and Android use systrap directly without a hardware fallback warning.
+func openPlatformAuto(goos string, hardware, fallback opener, allowUnconfinedSystrap bool) (openedPlatform, error) {
+	if goos == "linux" || goos == "android" {
+		p, name, err := fallback()
+		if err != nil {
+			if hint := platformFailureHint(goos, err); hint != "" {
+				return openedPlatform{}, fmt.Errorf("%w (%s)", err, hint)
+			}
+			return openedPlatform{}, err
+		}
+		return openedPlatform{plat: p, name: name}, nil
+	}
+	return openAutoForOS(goos, hardware, fallback, allowUnconfinedSystrap)
 }
 
 // openAuto starts the hardware backend and falls back to the fallback backend
@@ -375,13 +427,17 @@ func openAuto(hardware, fallback opener) (openedPlatform, error) {
 // systrap requires allowUnconfinedSystrap because Windows offers no kernel
 // syscall trap for stub processes.
 func openAutoForOS(goos string, hardware, fallback opener, allowUnconfinedSystrap bool) (openedPlatform, error) {
+	return openAutoForOSWithHint(goos, hardware, fallback, allowUnconfinedSystrap, platformFailureHint)
+}
+
+func openAutoForOSWithHint(goos string, hardware, fallback opener, allowUnconfinedSystrap bool, hintFn func(string, error) string) (openedPlatform, error) {
 	p, name, hwErr := hardware()
 	if hwErr == nil {
 		return openedPlatform{plat: p, name: name}, nil
 	}
 	if goos == "windows" && !allowUnconfinedSystrap {
 		msg := "gvx: Windows Hypervisor Platform (whpx) is unavailable and Windows systrap lacks hardware or kernel syscall isolation; enable whpx or set Config.AllowUnconfinedSystrap (-allow-unconfined-systrap)"
-		if hint := platformFailureHint(goos, hwErr); hint != "" {
+		if hint := hintFn(goos, hwErr); hint != "" {
 			msg += " (" + hint + ")"
 		}
 		return openedPlatform{}, fmt.Errorf("%s: %w", msg, errors.Join(ErrPlatformUnavailable, hwErr))
@@ -389,6 +445,9 @@ func openAutoForOS(goos string, hardware, fallback opener, allowUnconfinedSystra
 	p, name, fbErr := fallback()
 	if fbErr == nil {
 		return openedPlatform{plat: p, name: name, fallbackFrom: hwErr}, nil
+	}
+	if hint := hintFn(goos, fbErr); hint != "" {
+		return openedPlatform{}, fmt.Errorf("gvx: no execution backend available (%s): %w", hint, errors.Join(hwErr, fbErr))
 	}
 	return openedPlatform{}, fmt.Errorf("gvx: no execution backend available: %w", errors.Join(hwErr, fbErr))
 }
@@ -428,13 +487,14 @@ func (s *Sandbox) lockdownOptions() hostlockdown.Options {
 		CPUQuotaMillis:       s.cfg.Resources.CPUMillis,
 		Mounts:               s.hostMounts(),
 		AllowOutboundNet:     s.cfg.NetworkMode == NetModeNAT,
+		PrewarmNetwork:       s.cfg.NetworkMode == NetModeLink,
 		AllowBindAttach:      s.cfg.AllowBindAttach,
 		TTYPath:              ttyPath,
 		InstallSyscallFilter: s.syscallFilter(),
 	}
 	if s.portForwarder != nil {
 		for _, r := range s.portForwarder.BoundRules() {
-			if r.Proto == "tcp" {
+			if r.Proto == "tcp" || r.Proto == "unix" {
 				opts.PreboundListeners++
 			}
 		}
@@ -485,9 +545,12 @@ func (s *Sandbox) FallbackReason() string {
 	return reason
 }
 
-// platformFailureHint returns the step that fixes a failure of the hardware
+// platformFailureHint returns the step that fixes a failure of an execution
 // backend, or an empty string when the cause is not one that gvx can name.
 func platformFailureHint(goos string, err error) string {
+	if err == nil {
+		return ""
+	}
 	text := err.Error()
 	switch goos {
 	case "windows":
@@ -501,8 +564,181 @@ func platformFailureHint(goos string, err error) string {
 		case strings.Contains(text, "HV_UNSUPPORTED"), strings.Contains(text, "HV_NO_DEVICE"):
 			return "this host has no hypervisor, which is the case in a virtual machine without nested virtualization"
 		}
+	case "linux":
+		if !isLinuxSystrapPermissionError(err) {
+			return ""
+		}
+		apparmor, ptraceScope := readLinuxSystrapContext()
+		return linuxSystrapFailureHint(err, apparmor, ptraceScope)
 	}
 	return ""
+}
+
+// isLinuxSystrapPermissionError reports whether err looks like a Linux systrap
+// startup failure caused by signal or ptrace confinement.
+func isLinuxSystrapPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "ptrace") ||
+		strings.Contains(lower, "subprocess died") ||
+		strings.Contains(lower, "operation not permitted") ||
+		strings.Contains(lower, "permission denied")
+}
+
+// linuxSystrapFailureHint translates the active Linux AppArmor label and
+// kernel.yama.ptrace_scope value into a remediation hint when systrap startup
+// fails due to signal or ptrace denial.
+func linuxSystrapFailureHint(err error, apparmorLabel string, ptraceScope int) string {
+	if !isLinuxSystrapPermissionError(err) {
+		return ""
+	}
+	var hints []string
+	if profile, stackedUnconfined, enforcing := parseEnforcingAppArmorLabel(apparmorLabel); enforcing {
+		switch {
+		case stackedUnconfined:
+			hints = append(hints, fmt.Sprintf(
+				"stacked AppArmor profile %q may deny intra-container signals and ptrace; upgrade containerd (PR #14487) or Docker Engine, or run with AppArmor unconfined",
+				profile,
+			))
+		case strings.Contains(profile, "//&"):
+			hints = append(hints, fmt.Sprintf(
+				"stacked AppArmor profile %q may deny systrap signals or ptrace; allow intra-container signal/ptrace or run with AppArmor unconfined",
+				profile,
+			))
+		default:
+			hints = append(hints, fmt.Sprintf(
+				"AppArmor profile %q may deny systrap signals or ptrace; allow intra-container signal/ptrace or run with AppArmor unconfined",
+				profile,
+			))
+		}
+	}
+	if ptraceScope >= 2 {
+		hints = append(hints, fmt.Sprintf(
+			"kernel.yama.ptrace_scope=%d blocks unprivileged systrap ptrace; set it to 0 or 1",
+			ptraceScope,
+		))
+	}
+	return strings.Join(hints, "; ")
+}
+
+// splitAppArmorMode splits a single AppArmor label or stack component of the
+// form "<name> (<mode>)" into name and mode. It returns ok=false when no
+// trailing mode suffix exists.
+func splitAppArmorMode(s string) (name, mode string, ok bool) {
+	if !strings.HasSuffix(s, ")") {
+		return s, "", false
+	}
+	idx := strings.LastIndex(s, " (")
+	if idx <= 0 {
+		return s, "", false
+	}
+	return strings.TrimSpace(s[:idx]), strings.TrimSpace(s[idx+2 : len(s)-1]), true
+}
+
+// isNonEnforcingAppArmorMode reports whether mode is an AppArmor mode that
+// does not block signals or ptrace.
+func isNonEnforcingAppArmorMode(mode string) bool {
+	return mode == "complain" || mode == "unconfined"
+}
+
+// parseEnforcingAppArmorLabel parses a Linux /proc/self/attr/apparmor/current
+// label and reports whether at least one profile component is enforcing.
+// Confined labels from aa_getprocattr always include a trailing "(<mode>)";
+// labels without a mode suffix (such as "unconfined" or SELinux contexts)
+// report enforcing=false.
+func parseEnforcingAppArmorLabel(raw string) (profile string, stackedUnconfined, enforcing bool) {
+	s := strings.Trim(raw, " \t\r\n\x00")
+	if s == "" || s == "unconfined" {
+		return "", false, false
+	}
+	// Uniform label-wide mode: "<profile> (<mode>)" or "<p1>//&<p2> (<mode>)".
+	// Only treat trailing "(<mode>)" as label-wide when no earlier stack
+	// component carries its own "(<mode>)".
+	lastStack := strings.LastIndex(s, "//&")
+	if strings.HasSuffix(s, ")") {
+		if idx := strings.LastIndex(s, " ("); idx > 0 && idx > lastStack {
+			name := strings.TrimSpace(s[:idx])
+			if lastStack < 0 || !strings.Contains(name, " (") {
+				mode := strings.TrimSpace(s[idx+2 : len(s)-1])
+				if name == "" || name == "unconfined" || isNonEnforcingAppArmorMode(mode) {
+					return "", false, false
+				}
+				return name, hasStackedUnconfined(name), true
+			}
+		}
+	}
+	if lastStack < 0 {
+		return "", false, false
+	}
+	// Mixed-mode stack: "<p1> (<m1>)//&<p2> (<m2>)".
+	parts := strings.Split(s, "//&")
+	names := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if part == "unconfined" {
+			names = append(names, part)
+			continue
+		}
+		name, mode, ok := splitAppArmorMode(part)
+		if !ok {
+			return "", false, false
+		}
+		names = append(names, name)
+		if name != "unconfined" && !isNonEnforcingAppArmorMode(mode) {
+			enforcing = true
+		}
+	}
+	if !enforcing {
+		return "", false, false
+	}
+	joined := strings.Join(names, "//&")
+	return joined, hasStackedUnconfined(joined), true
+}
+
+func hasStackedUnconfined(profile string) bool {
+	if !strings.Contains(profile, "//&") {
+		return false
+	}
+	for _, part := range strings.Split(profile, "//&") {
+		if strings.TrimSpace(part) == "unconfined" {
+			return true
+		}
+	}
+	return false
+}
+
+// readLinuxSystrapContext inspects the host AppArmor profile and Yama
+// ptrace_scope before lockdown. Non-Linux hosts (including Android) and
+// already locked-down processes return empty/unknown values without opening
+// procfs.
+func readLinuxSystrapContext() (apparmorLabel string, ptraceScope int) {
+	ptraceScope = -1
+	if runtime.GOOS != "linux" || hostlockdown.IsLockedDown() {
+		return "", ptraceScope
+	}
+	if raw, err := os.ReadFile("/proc/self/attr/apparmor/current"); err == nil {
+		apparmorLabel = strings.Trim(string(raw), " \t\r\n\x00")
+	} else if errors.Is(err, os.ErrNotExist) {
+		if enabled, err := os.ReadFile("/sys/module/apparmor/parameters/enabled"); err == nil && strings.HasPrefix(strings.TrimSpace(string(enabled)), "Y") {
+			if raw, err := os.ReadFile("/proc/self/attr/current"); err == nil {
+				apparmorLabel = strings.Trim(string(raw), " \t\r\n\x00")
+			}
+		}
+	}
+	if raw, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope"); err == nil {
+		if v, err := strconv.Atoi(strings.Trim(string(raw), " \t\r\n\x00")); err == nil {
+			ptraceScope = v
+		}
+	}
+	return apparmorLabel, ptraceScope
 }
 
 // SyscallIsolationMode classifies how the active backend intercepts guest
@@ -586,23 +822,27 @@ func (s *Sandbox) LayerHandles() []*fd.HostHandle {
 	return s.layerHandles
 }
 
-// PublishedPort is one host port that forwards to a guest port.
+// PublishedPort is one host port or Unix socket that forwards into the guest.
 type PublishedPort struct {
 	GuestPort uint16
-	Protocol  string // "tcp" or "udp"
+	Protocol  string // "tcp", "udp", or "unix"
 	HostAddr  string // the bind address, such as "127.0.0.1"
 	HostPort  uint16 // the port that the host socket really uses
 
 	// HostSocket is the path of the host Unix socket of the forward. When it
 	// is set, HostAddr and HostPort are unused.
 	HostSocket string
+
+	// GuestSocket is the absolute path of the target Unix stream socket inside
+	// the guest VFS. When it is set, GuestPort is unused and Protocol is "unix".
+	GuestSocket string
 }
 
 // PublishedPorts lists the bound port forwards, in rule order: the forwards of
 // Config.PortForwards first, then the image ports that Config.PublishAll added,
 // and then active dynamic ports from Config.AutoPublishPorts. A forward with
 // host port zero shows the free port that the host chose. It is empty before
-// New binds the sockets, and for a mode other than nat.
+// New binds the sockets, or when no port or Unix socket forward is configured.
 func (s *Sandbox) PublishedPorts() []PublishedPort {
 	if s.portForwarder == nil {
 		return nil
@@ -610,7 +850,14 @@ func (s *Sandbox) PublishedPorts() []PublishedPort {
 	rules := s.portForwarder.BoundRules()
 	out := make([]PublishedPort, 0, len(rules))
 	for _, r := range rules {
-		out = append(out, PublishedPort{GuestPort: r.GuestPort, Protocol: r.Proto, HostAddr: r.HostIP, HostPort: r.HostPort, HostSocket: r.HostSocket})
+		out = append(out, PublishedPort{
+			GuestPort:   r.GuestPort,
+			Protocol:    r.Proto,
+			HostAddr:    r.HostIP,
+			HostPort:    r.HostPort,
+			HostSocket:  r.HostSocket,
+			GuestSocket: r.GuestSocket,
+		})
 	}
 	return out
 }
@@ -620,11 +867,14 @@ func (s *Sandbox) PublishedPorts() []PublishedPort {
 // port that Config.PortForwards already forwards stays as the caller wrote it.
 func (s *Sandbox) effectivePortForwards() []PortForward {
 	out := append([]PortForward(nil), s.cfg.PortForwards...)
-	if !s.cfg.PublishAll || s.resolvedImg == nil {
+	if !s.cfg.PublishAll || s.resolvedImg == nil || s.cfg.NetworkMode != NetModeNAT {
 		return out
 	}
 	forwarded := make(map[string]bool, len(out))
 	for _, f := range out {
+		if f.GuestSocket != "" {
+			continue
+		}
 		forwarded[fmt.Sprintf("%d/%s", f.GuestPort, f.Protocol)] = true
 	}
 	for _, p := range s.resolvedImg.Config.ExposedPortList() {
@@ -688,7 +938,7 @@ func (s *Sandbox) Run(ctx context.Context) (int, error) {
 	s.runStarted = true
 	s.mu.Unlock()
 
-	if s.portForwarder != nil && s.netStack != nil {
+	if s.portForwarder != nil {
 		s.portForwarder.Start(s.netStack)
 	}
 	if s.hasRestoredKernel() {
@@ -823,17 +1073,23 @@ func (s *Sandbox) Close() error {
 	if s.natPolicy != nil {
 		s.natPolicy.Close()
 	}
-	if s.bandwidth != nil {
-		// Queued transfers can hold relay buffers until the shaper stops.
+	bw := s.bandwidth
+	pf := s.portForwarder
+	s.portForwarder = nil
+	if bw != nil || pf != nil {
+		// Release s.mu before closing bandwidth/portForwarder: queued transfers
+		// hold relay buffers until bw stops, and pf.Close waits for
+		// relayGuestUnixClient goroutines that acquire s.mu in dialGuestUnix.
 		s.mu.Unlock()
-		s.bandwidth.Close()
-		s.mu.Lock()
-	}
-	if s.portForwarder != nil {
-		if err := s.portForwarder.Close(); err != nil {
-			errs = append(errs, err)
+		if bw != nil {
+			bw.Close()
 		}
-		s.portForwarder = nil
+		if pf != nil {
+			if err := pf.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		s.mu.Lock()
 	}
 
 	if s.natForwarder != nil {
@@ -849,6 +1105,19 @@ func (s *Sandbox) Close() error {
 		}
 		s.wgEndpoint = nil
 		s.netStack = nil
+	}
+
+	if s.packetLink != nil {
+		pl := s.packetLink
+		s.packetLink = nil
+		if s.netStack == pl.Stack() {
+			s.netStack = nil
+		}
+		s.mu.Unlock()
+		if err := pl.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.mu.Lock()
 	}
 
 	if s.netStack != nil {

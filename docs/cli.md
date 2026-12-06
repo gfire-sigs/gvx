@@ -132,12 +132,12 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `--rm` | Accepted for compatibility; every sandbox cleans up upon exit. |
 | `-i` | Accepted for compatibility; `rungvx` stdin always feeds guest stdin. |
 | `-t` | Allocate a guest pseudo-terminal. |
-| `-p`, `--publish [IP:][HOST:]GUEST[/PROTO]` | Publish a guest port (omitting `HOST` or `0` picks free `127.0.0.1`). Supports equal ranges (`8000-8009:8000-8009`) and `unix:PATH:GUEST` (Section 4.7). |
+| `-p`, `--publish SPEC` | Publish a guest port (`[IP:][HOST:]GUEST[/PROTO]`, ranges, `unix:PATH:GUEST`) or guest Unix socket (`unix:HOST:unix:GUEST`, `[IP:]PORT:unix:GUEST`; Section 4.7). |
 | `-P` | Publish every port declared by image `EXPOSE` to free `127.0.0.1` ports. |
 | `--auto-publish` | Publish guest TCP listeners and NAT `DNAT` ports on `127.0.0.1` (or `--auto-publish-addr`). Static `-p` keeps precedence. |
 | `--auto-publish-addr IP` | Override the host bind IP literal for `--auto-publish` (requires NAT mode). |
 | `-v`, `--volume SRC:DST[:ro\|rw]` | Mount a host directory, single regular file, or named volume. Creates missing host directories before lockdown. |
-| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `driver`, `size`, `ephemeral`, `upper`, `tmpfs-size`). A `src` with a path separator names a `.ext4` file. |
+| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `symlinks`, `perms`, `meta-dir`, `driver`, `size`, `ephemeral`, `upper`, `tmpfs-size`). For `type=volume`, a path separator selects a `.ext4` image file. For `type=overlay`, `driver=hostfs`, a trailing separator, or an existing directory selects a read-only host directory lower. For Unix binds and `hostfs` volumes, `perms=host` applies modes and group ownership directly without `.gvx_meta`. Setting `meta-dir=DIR` stores `.gvx_meta` outside the mount. |
 | `--tmpfs PATH[:size=64m,ro]` | Mount an in-memory `tmpfs` directory. |
 | `--read-only` | Mount the guest root filesystem read-only (incompatible with `-rootfs-volume`). |
 | `-m`, `--memory SIZE` | Cap guest memory (`b`, `k`, `m`, `g`, `t`; minimum `6m`). |
@@ -165,6 +165,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
 | `-arch ARCH` | Legacy alias for selecting guest architecture (defaults to host CPU architecture). |
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
+| `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
 | `-net MODE`, `-wg-conf FILE`, `-isolate-lan` | Select network mode (`nat`, `wg`, `none`), WireGuard config file, or RFC1918/loopback blocking. |
 | `--net-tx-bps N`, `--net-rx-bps N` | Cap NAT egress and ingress bandwidth in bits per second (`0` removes the cap). |
@@ -224,8 +225,9 @@ Durations follow Go syntax (`250ms`, `30s`); sizes accept byte counts or binary 
 | `net.forward.dynamic_poll_interval` | duration | 200ms | 20ms to 10s | time | Pause between two scans of guest listeners and iptables NAT rules when auto-publish is on. |
 | `net.wg.queue_length` | int | 512 | 1 to 1048576 | packets | Number of packets that the eth0 queue holds in the wg network mode. |
 | `net.wg.resolve_timeout` | duration | 10s | 100ms to 10m | time | Time that the sandbox waits to resolve the host name of the WireGuard peer endpoint. |
+| `net.link.queue_length` | int | 512 | 16 to 65536 | packets | Number of packets that the eth0 queue holds in the link network mode. |
 | `memory.guard.poll_interval` | duration | 5ms | 1ms to 10s | time | Time between two readings of the guest memory use when the sandbox has a memory limit. |
-| `memory.guard.host_poll_interval` | duration | 100ms | 1ms to 10s | time | Time between two readings of the guest memory use when the limit is the RAM of the host. |
+| `memory.guard.host_poll_interval` | duration | 500ms | 1ms to 10s | time | Time between two readings of the guest memory use when the limit is the RAM of the host. |
 | `memory.cgroup.poll_interval` | duration | 5ms | 1ms to 10s | time | Shortest time between two checks of memory.max while a cgroup uses half of its limit. |
 | `memory.cgroup.idle_poll_interval` | duration | 25ms | 1ms to 10s | time | Time between two checks of memory.max while every limited cgroup uses less than half of its limit. |
 | `memory.cgroup.scan_ratio` | int | 4 | 1 to 1000 | ratio | The checks of memory.max use at most one over this number of a CPU. |
@@ -280,7 +282,7 @@ The runtime writes the guest hostname to `/etc/hostname` and maps both the hostn
 `rungvx` supports four mount classes:
 
 - **Named `ext4lite` volumes (`-v NAME:DST[:ro]`, default driver)**: Stored as `<NAME>.ext4` in the volume directory of [Section 6.2](#62-named-volumes-rungvx-volume) (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`). Images grow in 16 MiB steps up to 64 TiB and keep an ordered JBD2 journal. Mounts hold `LOCK_EX` (read-write) or `LOCK_SH` (read-only), compact trailing blocks on clean exit, and need no post-lockdown path rules. In `--mount type=volume`, a `src` with a path separator targets a host `.ext4` file directly. `size=SIZE` caps growth, while `ephemeral` creates a scratch image under the cache directory (`ephemeral-volumes/`) and disables checkpointing.
-- **Copy-on-write volume overlays (`--mount type=overlay,src=BASE,dst=PATH[,upper=BRANCH][,tmpfs-size=SIZE]`)**: Branches a shared read-only base volume into a persistent upper volume or an ephemeral `tmpfs` upper layer.
+- **Copy-on-write overlays (`--mount type=overlay,src=BASE,dst=PATH[,driver=hostfs][,upper=BRANCH][,tmpfs-size=SIZE]`)**: Branches a read-only `ext4lite` base volume or read-only host directory into a persistent `ext4lite` upper volume or an ephemeral `tmpfs` upper layer. Host directory lowers open read-only with `.gvx_meta` ignored, so the host tree stays unmodified and receives no metadata files.
 - **Host bind mounts (`-v HOST:DST[:ro]`, `--mount type=bind`, `-workspace DIR`)**: Backed by `hostfs` (see [`components/hostfs.md`](components/hostfs.md)). `-v` creates missing directories (never missing single files), whereas `--mount type=bind` and `-workspace` require existing paths. Single-file mounts expose only that regular file without writing `.gvx_meta`; Windows defaults unrecorded host files to `0755` (`0555` read-only). `-rootfs-volume NAME|PATH` mounts an `ext4lite` image as the persistent root overlay.
 - **Memory mounts (`--tmpfs PATH[:size=64m,ro]`)**: Pure in-memory directories.
 
@@ -304,7 +306,9 @@ Guests receive `/proc`, `/sys`, `/sys/fs/cgroup` (`cgroup2`), `/dev`, `/dev/pts`
 
 ### 4.7 Published Ports
 
-Static `-p` ports bind before lockdown and print one stderr line each (`rungvx: publishing 127.0.0.1:49493 -> 8080/tcp`). Equal-length ranges support up to `net.forward.max_port_range` (default `1,024`) ports. `-p unix:PATH:GUEST` binds an owner-only host Unix socket, expands leading `~/`, replaces stale socket files, and refuses commas in `PATH`.
+Static `-p` rules bind before lockdown and print one stderr line each (`rungvx: publishing 127.0.0.1:49493 -> 8080/tcp`). Equal-length port ranges support up to `net.forward.max_port_range` (default `1,024`) ports. `-p unix:PATH:GUEST` binds an owner-only (`0600`) host Unix socket, expands leading `~/`, replaces stale socket files, preserves the file on locked-down exit, and refuses commas in `PATH`.
+
+Use `-p unix:HOST_SOCK:unix:GUEST_SOCK` or `-p [IP:]HOST_PORT:unix:GUEST_SOCK` to forward host connections directly to a Unix stream socket inside the guest VFS. Guest socket paths must be clean, absolute, and at most 107 bytes; they also work with `-net=none` and `-net=wg`.
 
 With `--auto-publish`, `rungvx` polls guest TCP listeners and `iptables` NAT `DNAT` rules every `net.forward.dynamic_poll_interval` (default `200 ms`). It binds matching host `127.0.0.1` ports up to `net.forward.max_dynamic_ports` (default `64`), while static `-p` bindings keep precedence.
 
@@ -401,7 +405,7 @@ Rules evaluate first-match, unreadable fields fail closed, and `-isolate-lan` ov
 
 ### 4.15 GPU Extension (`-tags ext_gpu`)
 
-Build `ext/cmd/rungvx` with `-tags ext_gpu` (or `-tags ext_all`) to include `-gpu=venus` and `-gpu=virgl`. Both active modes require Apple Silicon (`darwin/arm64`), macOS 26 or later, the `hvf` backend, and `gvx-gpu-renderer`. Confirm support with `rungvx version -V`, which prints `extension gpu: modes=venus,virgl`.
+Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongside `gvx-gpu-renderer-<VERSION>-darwin-arm64.tar.gz`) from GitHub Releases, or build `ext/cmd/rungvx` with `-tags ext_gpu` (or `-tags ext_all`), to include `-gpu=venus` and `-gpu=virgl`. Both active modes require Apple Silicon (`darwin/arm64`), macOS 26 or later, the `hvf` backend, and `gvx-gpu-renderer`. Confirm support with `rungvx version -V`, which prints `extension gpu: modes=venus,virgl`.
 
 | Rule | Behavior |
 | :--- | :--- |
@@ -460,7 +464,7 @@ The layer cache lives under `%LOCALAPPDATA%\gvx\cache\layers` (Windows), `~/Libr
 
 `rungvx volume` inspects `ext4lite` host file locks (`ProbeVolumeLock`) and refuses to compact or delete any mounted volume.
 
-On macOS, Linux, and Android, named volumes live in the user data directory, because a host can purge its cache directory. macOS deletes the content of `~/Library/Caches` when the disk runs low. `rungvx system info` prints the active directory as `Volume Dir`.
+On every host, named volumes live outside the layer cache directory so cache cleanups and backup exclusions do not delete persistent data. macOS deletes the content of `~/Library/Caches` when the disk runs low. `rungvx system info` prints the active directory as `Volume Dir`.
 
 | Source | Volume directory |
 | :--- | :--- |
@@ -469,9 +473,9 @@ On macOS, Linux, and Android, named volumes live in the user data directory, bec
 | `GVX_VOLUME_DIR` | The given directory when neither `-volume-dir` nor `-cache-dir` is set. |
 | Default on macOS | `~/Library/Application Support/gvx/volumes`. |
 | Default on Linux and Android | `$XDG_DATA_HOME/gvx/volumes`, or `~/.local/share/gvx/volumes` when `XDG_DATA_HOME` is unset or relative. |
-| Default on Windows | `%LOCALAPPDATA%\gvx\cache\volumes`. Windows does not purge this directory. |
+| Default on Windows | `%LOCALAPPDATA%\gvx\volumes`. It stays outside `%LOCALAPPDATA%\gvx\cache` and out of `%APPDATA%` roaming profiles. |
 
-Earlier releases kept the default volume directory on macOS, Linux, and Android beside the layer cache, for example `~/Library/Caches/gvx/volumes`. The first command that uses the default directory renames that directory to the new location. It leaves a symbolic link at the earlier path, so an earlier release finds the same volumes. When the rename fails, `gvx` keeps the volumes at the earlier location.
+Earlier releases kept the default volume directory beside the layer cache (such as `~/Library/Caches/gvx/volumes` or `%LOCALAPPDATA%\gvx\cache\volumes`). The first command using the default directory renames it to the new location. It then leaves a symbolic link on Unix or an NTFS directory junction on Windows at the earlier path. When the rename fails, `gvx` keeps the volumes at the earlier location.
 
 | Command | Behavior |
 | :--- | :--- |

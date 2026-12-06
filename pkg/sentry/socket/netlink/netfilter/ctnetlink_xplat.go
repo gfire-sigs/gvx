@@ -17,6 +17,7 @@ package netfilter
 import (
 	"time"
 
+	"z.gfire.dev/gvx/internal/weakmap"
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/log"
@@ -131,6 +132,7 @@ func (p *Protocol) processXplat(ctx context.Context, s *netlink.Socket, msg *nlm
 		if nftables.IsNFTablesEnabled() {
 			return nil, false
 		}
+		logNFTablesDisabledOnce(s)
 	}
 	log.Debugf("Netfilter netlink: subsystem %d is not supported", hdr.NetFilterSubsysID())
 	return syserr.ErrInvalidArgument, true
@@ -139,13 +141,40 @@ func (p *Protocol) processXplat(ctx context.Context, s *netlink.Socket, msg *nlm
 // rejectBatch answers a batch whose subsystem is not on. It reports false when
 // the batch goes to the nftables code. Linux answers a batch of an absent
 // subsystem with EOPNOTSUPP.
-func (p *Protocol) rejectBatch(ctx context.Context, s *netlink.Socket, hdr linux.NetlinkMessageHeader) (*syserr.Error, bool) {
+func (p *Protocol) rejectBatch(ctx context.Context, s *netlink.Socket, hdr linux.NetlinkMessageHeader, buf []byte) (*syserr.Error, bool) {
 	if hdr.Type != linux.NFNL_MSG_BATCH_BEGIN || nftables.IsNFTablesEnabled() {
 		return nil, false
 	}
+	logNFTablesDisabledOnce(s)
 	ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
-	netlink.DumpErrorMessage(hdr, ms, syserr.ErrNotSupported)
+	s.DumpErrorRaw(buf[:hdr.Length], ms, int32(syserr.ErrNotSupported.ToLinux()))
 	return s.SendResponse(ctx, ms), true
+}
+
+var nftablesHintLogged weakmap.Map[stack.Stack, struct{}]
+
+// logNFTablesDisabledOnce emits one diagnostic warning per network stack
+// when a guest invokes nftables netlink while nftables is disabled.
+func logNFTablesDisabledOnce(s *netlink.Socket) {
+	if s == nil || s.NetworkNamespace() == nil {
+		return
+	}
+	ns, ok := s.Stack().(*netstack.Stack)
+	if !ok || ns == nil || ns.Stack == nil {
+		return
+	}
+	if !markNFTablesHintLogged(ns.Stack) {
+		return
+	}
+	log.Warningf("Netfilter netlink: nftables is disabled; use legacy iptables (for example, IPTABLES_MODE=legacy or /usr/local/sbin/.iptables-legacy in docker:dind)")
+}
+
+func markNFTablesHintLogged(st *stack.Stack) bool {
+	if st == nil {
+		return false
+	}
+	_, loaded := nftablesHintLogged.LoadOrStore(st, func() struct{} { return struct{}{} })
+	return !loaded
 }
 
 // processExpect answers IPCTNL_MSG_EXP_GET with an empty table. The stack has

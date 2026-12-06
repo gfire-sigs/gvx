@@ -29,13 +29,13 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 )
 
-// The SYSCALL scan of the amd64 engine changes every byte run that looks like
-// an instruction. A segment that holds code also holds data in the usual linker
-// layout: symbol tables, relocations and read-only constants share the
-// executable segment with .text. A change to a data word would corrupt the data
-// that the guest reads. So the scan touches only the executable sections of the
-// file that backs the page. The arm64 scan has no such limit (section 9 of
-// docs/systrap-windows.md).
+// The amd64 SYSCALL scan and the arm64 non-zero SVC scan change byte runs that
+// decode as those instructions. A segment that holds code also holds data in
+// the usual linker layout: symbol tables, relocations, and read-only constants
+// share the executable segment with .text, and JIT compilers store metadata
+// beside code in anonymous RWX pages. A change to a data word corrupts data
+// that the guest reads, so those scans touch only the executable sections of
+// the file that backs the page (sections 6.5 and 9 of docs/systrap-windows.md).
 
 // span is a half-open range of addresses.
 type span struct{ lo, hi uint64 }
@@ -72,7 +72,7 @@ func parseCodeImage(r io.ReaderAt) (*codeImage, error) {
 	}
 	ci := &codeImage{}
 	for _, p := range f.Progs {
-		if p.Type == elf.PT_LOAD {
+		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 {
 			ci.loads = append(ci.loads, loadSegment{vaddr: p.Vaddr, off: p.Off, filesz: p.Filesz})
 		}
 	}
@@ -136,7 +136,7 @@ func parsePECodeImage(r io.ReaderAt) (*codeImage, error) {
 	)
 	ci := &codeImage{}
 	for _, s := range f.Sections {
-		if s.Size == 0 {
+		if s.Size == 0 || s.Characteristics&(imageScnCntCode|imageScnMemExecute) == 0 {
 			continue
 		}
 		ci.loads = append(ci.loads, loadSegment{
@@ -144,16 +144,14 @@ func parsePECodeImage(r io.ReaderAt) (*codeImage, error) {
 			off:    uint64(s.Offset),
 			filesz: uint64(s.Size),
 		})
-		if s.Characteristics&(imageScnCntCode|imageScnMemExecute) != 0 {
-			execSize := uint64(s.VirtualSize)
-			if execSize == 0 || execSize > uint64(s.Size) {
-				execSize = uint64(s.Size)
-			}
-			ci.exec = append(ci.exec, span{
-				lo: uint64(s.VirtualAddress),
-				hi: uint64(s.VirtualAddress) + execSize,
-			})
+		execSize := uint64(s.VirtualSize)
+		if execSize == 0 || execSize > uint64(s.Size) {
+			execSize = uint64(s.Size)
 		}
+		ci.exec = append(ci.exec, span{
+			lo: uint64(s.VirtualAddress),
+			hi: uint64(s.VirtualAddress) + execSize,
+		})
 	}
 	if len(ci.loads) == 0 || len(ci.exec) == 0 {
 		return nil, fmt.Errorf("the PE32+ file has no executable section")
@@ -221,7 +219,7 @@ func (c *imageCache) store(k imageKey, ci *codeImage) {
 }
 
 // codeScope says which words of a block may hold instructions that the amd64
-// scan rewrites.
+// scan rewrites, or the non-zero `svc` words that the arm64 scan rewrites.
 type codeScope struct {
 	// all is true when the memory manager cannot describe mappings, so the
 	// patcher treats the whole block as code.
@@ -257,7 +255,8 @@ func (s codeScope) containsRange(a, n uint64) bool {
 	return false
 }
 
-// scopeOf decides which bytes of the block at base the amd64 scan may rewrite.
+// scopeOf decides which bytes of the block at base the amd64 scan, and the
+// arm64 scan of non-zero `svc` words, may rewrite.
 //
 // WHY: the scan recognises instructions by their byte pattern, so it also
 // changes data that decodes as an instruction. Only bytes that provably hold

@@ -137,7 +137,7 @@ func (s *Stack) newRegisteredLink(ctx context.Context, kind string, up bool, lin
 		return syserr.ErrNotSupported
 	}
 	var data map[uint16]nlmsg.BytesView
-	if v, ok := linkInfoAttrs[linux.IFLA_INFO_DATA]; ok {
+	if v, ok := lookupNestedAttr(linkInfoAttrs, linux.IFLA_INFO_DATA); ok {
 		data, ok = nlmsg.AttrsView(v).Parse()
 		if !ok {
 			return syserr.ErrInvalidArgument
@@ -174,15 +174,26 @@ func (s *Stack) newRegisteredLink(ctx context.Context, kind string, up bool, lin
 		ep.Close()
 		return syserr.TranslateNetstackError(err)
 	}
+	var flags, change uint32
 	if up && k.AdminState {
-		if err := s.setLinkAdminState(ctx, id, true); err != nil {
-			s.Stack.RemoveNIC(id)
-			return err
-		}
+		flags, change = linux.IFF_UP, linux.IFF_UP
 	}
-	if err := s.setLinkLocked(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs); err != nil {
-		s.Stack.RemoveNIC(id)
+	if curStack, curID, err := s.setLinkLockedEx(ctx, id, linkAttrs, flags, change, dstNs, true /* creating */, false /* applyInfoData */); err != nil {
+		_ = curStack.Stack.RemoveNIC(curID)
 		return err
+	}
+	return nil
+}
+
+// ValidateRegisteredLinkChange reports whether kind supports modifying link
+// parameters via IFLA_INFO_DATA.
+func (s *Stack) ValidateRegisteredLinkChange(kind string) *syserr.Error {
+	k, ok := linkKinds[kind]
+	if !ok {
+		return nil
+	}
+	if k.Change == nil {
+		return syserr.ErrNotSupported
 	}
 	return nil
 }
@@ -192,18 +203,26 @@ func (s *Stack) newRegisteredLink(ctx context.Context, kind string, up bool, lin
 // registered kind without a Change function answers EOPNOTSUPP, so the request
 // does not report success for a change that it drops.
 func (s *Stack) ChangeRegisteredLink(ctx context.Context, id tcpip.NICID, data map[uint16]nlmsg.BytesView) *syserr.Error {
+	_, err := s.changeRegisteredLink(ctx, id, data)
+	return err
+}
+
+func (s *Stack) changeRegisteredLink(ctx context.Context, id tcpip.NICID, data map[uint16]nlmsg.BytesView) (bool, *syserr.Error) {
 	info, ok := s.Stack.SingleNICInfo(id)
 	if !ok {
-		return nil
+		return false, nil
 	}
 	k, ok := linkKinds[info.Kind]
 	if !ok {
-		return nil
+		return false, nil
 	}
 	if k.Change == nil {
-		return syserr.ErrNotSupported
+		return false, syserr.ErrNotSupported
 	}
-	return k.Change(ctx, s.Stack.GetLinkEndpointByName(info.Name), data)
+	if err := k.Change(ctx, s.Stack.GetLinkEndpointByName(info.Name), data); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RemoveRegisteredLinks removes every link of stk that a registered kind

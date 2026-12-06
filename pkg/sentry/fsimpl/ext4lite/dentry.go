@@ -64,6 +64,7 @@ type inode struct {
 
 	locks      vfs.FileLocks
 	watches    vfs.Watches
+	landlock   vfs.LandlockFileSlot
 	writeCount vfs.WriteCount
 
 	// wmu serializes writes and truncation, so that O_APPEND is atomic.
@@ -275,6 +276,11 @@ func (d *dentry) Watches() *vfs.Watches {
 
 // OnZeroWatches implements vfs.DentryImpl.OnZeroWatches.
 func (d *dentry) OnZeroWatches(ctx context.Context) {}
+
+// LandlockSlot implements vfs.DentryImpl.LandlockSlot.
+func (d *dentry) LandlockSlot() vfs.LandlockSlot {
+	return &d.inode.landlock
+}
 
 // WriteCount implements vfs.WriteCounter.
 func (d *dentry) WriteCount() *vfs.WriteCount {

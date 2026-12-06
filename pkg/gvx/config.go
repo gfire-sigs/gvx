@@ -33,7 +33,9 @@ import (
 
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
+	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/oci"
 )
 
 // PlatformType selects the guest execution backend.
@@ -68,6 +70,10 @@ const (
 	NetModeWireGuard NetworkMode = "wg"
 	// NetModeNone disables external network egress (loopback only).
 	NetModeNone NetworkMode = "none"
+	// NetModeLink attaches guest eth0 to a caller-supplied pre-connected
+	// length-prefixed L3 IP packet stream (Config.LinkConn) with outbound host
+	// networking blocked under host lockdown.
+	NetModeLink NetworkMode = "link"
 
 	// NetworkNAT is an alias for NetModeNAT.
 	NetworkNAT = NetModeNAT
@@ -75,6 +81,8 @@ const (
 	NetworkWireGuard = NetModeWireGuard
 	// NetworkNone is an alias for NetModeNone.
 	NetworkNone = NetModeNone
+	// NetworkLink is an alias for NetModeLink.
+	NetworkLink = NetModeLink
 )
 
 // UnixForward specifies a reverse Unix stream socket forward from a listening
@@ -187,10 +195,15 @@ type PortForward struct {
 	BindAddress string
 
 	// HostSocket is the path of a host Unix socket that forwards each
-	// connection to GuestPort over TCP. When it is set, HostPort and
-	// BindAddress are unused. New removes a socket file that an earlier run
-	// left at the path.
+	// connection to GuestPort over TCP or to GuestSocket inside the guest VFS.
+	// When it is set, HostPort and BindAddress are unused. New removes a socket
+	// file that an earlier run left at the path.
 	HostSocket string
+
+	// GuestSocket is the absolute path of a Unix stream socket listening inside
+	// the guest VFS. When it is set, GuestPort is unused and Protocol must be
+	// empty or "unix".
+	GuestSocket string
 }
 
 // ParsePortForward parses a publish specification that names one forward.
@@ -213,7 +226,9 @@ func ParsePortForward(spec string) (PortForward, error) {
 // IPv6 address is written in brackets. A port range, such as
 // "8000-8009:8000-8009" or "8000-8009", names one forward for each port; two
 // ranges must have the same length. "unix:PATH:GUEST" forwards a host Unix
-// socket to a guest TCP port.
+// socket to a guest TCP port. "unix:HOST_PATH:unix:GUEST_PATH" and
+// "[IP:]HOST_PORT:unix:GUEST_PATH" forward host connections to a Unix stream
+// socket inside the guest VFS.
 func ParsePortForwards(spec string) ([]PortForward, error) {
 	return ParsePortForwardsWith(spec, tuning.Values{})
 }
@@ -227,7 +242,12 @@ func ParsePortForwardsWith(spec string, t tuning.Values) ([]PortForward, error) 
 	}
 	out := make([]PortForward, 0, len(rules))
 	for _, rule := range rules {
-		pf := PortForward{GuestPort: rule.GuestPort, Protocol: rule.Proto, HostSocket: rule.HostSocket}
+		pf := PortForward{
+			GuestPort:   rule.GuestPort,
+			Protocol:    rule.Proto,
+			HostSocket:  rule.HostSocket,
+			GuestSocket: rule.GuestSocket,
+		}
 		if rule.HostSocket == "" {
 			pf.HostPort, pf.BindAddress = rule.HostPort, rule.HostIP
 		}
@@ -286,8 +306,17 @@ type Config struct {
 	// syscall trap for stub processes, so untrusted workloads require whpx.
 	AllowUnconfinedSystrap bool
 
-	// NetworkMode selects the network backend ("nat", "wg", or "none").
+	// NetworkMode selects the network backend ("nat", "wg", "none", or "link").
 	NetworkMode NetworkMode
+
+	// LinkConn is the pre-connected stream carrying 4-byte big-endian
+	// length-prefixed L3 IP packets when NetworkMode is NetModeLink. New and
+	// Restore take ownership of LinkConn and close it on error or Sandbox.Close.
+	LinkConn net.Conn
+
+	// LinkMTU sets the initial L3 MTU of eth0 in NetModeLink (68..65535). Zero
+	// selects netbackend.DefaultPacketLinkMTU (1500).
+	LinkMTU uint32
 
 	// NetworkBandwidth limits guest transmit and receive in NAT mode. A zero
 	// rate leaves that direction unlimited.
@@ -357,8 +386,19 @@ type Config struct {
 	// <OCICacheDir>/volumes.
 	OCICacheDir string
 
-	// VolumeDir overrides the host directory storing named volumes. It takes
-	// precedence over OCICacheDir and VolumeDirEnv (GVX_VOLUME_DIR).
+	// LayerCache supplies a caller-owned oci.LayerCache reused across Sandbox
+	// creations and Restores in one process. Callers retain ownership; Sandbox
+	// never closes or mutates LayerCache. Cannot be combined with OCICacheDir,
+	// OCIKeepBlobs, or explicit oci.* tunables in Tuning. HostDNSServers
+	// configures only the guest DNS relay and does not mutate LayerCache; pass
+	// oci.CacheOptions.DNSServers or call SetDNSServers on the cache instead.
+	// VolumeDir does not inherit LayerCache.Dir() because a shared layer cache
+	// may be read-only.
+	LayerCache *oci.LayerCache
+
+	// VolumeDir overrides the host directory storing named volumes (and
+	// private ephemeral scratch images under <VolumeDir>/.ephemeral-volumes).
+	// It takes precedence over OCICacheDir and VolumeDirEnv (GVX_VOLUME_DIR).
 	VolumeDir string
 
 	// OCIKeepBlobs retains original image blobs in the layer cache when pulling
@@ -394,6 +434,23 @@ type Config struct {
 
 	// WorkspaceReadOnly mounts /workspace in read-only mode.
 	WorkspaceReadOnly bool
+
+	// WorkspaceMetaDir overrides the host directory storing .gvx_meta and
+	// .gvx_meta.lock for WorkspacePath. Valid only when WorkspacePath is set.
+	// The directory must already exist and cannot overlap any mounted host path.
+	WorkspaceMetaDir string
+
+	// WorkspaceSymlinkMode selects how hostfs stores guest-created symbolic
+	// links inside WorkspacePath. Valid only when WorkspacePath is set. Empty
+	// defaults to SymlinkVirtual (or SymlinkContained when WorkspacePermMode
+	// is HostPermHost).
+	WorkspaceSymlinkMode SymlinkMode
+
+	// WorkspacePermMode selects how hostfs persists permissions and ownership
+	// inside WorkspacePath. Valid only when WorkspacePath is set. Empty
+	// defaults to HostPermVirtual. HostPermHost is unsupported on Windows and
+	// cannot be combined with WorkspaceMetaDir or SymlinkVirtual.
+	WorkspacePermMode HostPermMode
 
 	// Mounts lists extra guest mounts: bind mounts of host directories, named
 	// volumes, and tmpfs mounts. WorkspacePath and WorkspaceReadOnly stay the
@@ -442,6 +499,11 @@ type Config struct {
 	// "uid:gid". The sandbox resolves names in the /etc/passwd and /etc/group
 	// of the guest. The empty string means the image User, and then root.
 	User string
+
+	// Umask sets the initial file mode creation mask (0..0777) for the initial
+	// guest process and control-socket exec processes. A nil pointer defaults
+	// to 0022.
+	Umask *uint32
 
 	// Hostname is the hostname of the guest. The default is "gvx".
 	Hostname string
@@ -629,6 +691,24 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	for _, ap := range hostDNS {
 		c.HostDNSServers = append(c.HostDNSServers, ap.String())
 	}
+	if c.LayerCache != nil {
+		if strings.TrimSpace(c.LayerCache.Dir()) == "" {
+			return fmt.Errorf("%w: LayerCache must be constructed via NewLayerCache, NewLayerCacheWithOptions, or oci.NewLayerCacheWithOptions", ErrInvalidConfig)
+		}
+		bs := c.LayerCache.BlockSize()
+		if bs <= 0 || bs%int(hostarch.PageSize) != 0 {
+			return fmt.Errorf("%w: LayerCache block size %d must be a positive multiple of Sentry page size %d", ErrInvalidConfig, bs, hostarch.PageSize)
+		}
+		if c.OCICacheDir != "" {
+			return fmt.Errorf("%w: LayerCache cannot be combined with OCICacheDir", ErrInvalidConfig)
+		}
+		if c.OCIKeepBlobs {
+			return fmt.Errorf("%w: LayerCache cannot be combined with OCIKeepBlobs; set oci.CacheOptions.KeepBlobs on the cache instead", ErrInvalidConfig)
+		}
+		if c.Tuning.HasPrefix("oci.") {
+			return fmt.Errorf("%w: LayerCache cannot be combined with oci.* tunables in Tuning; pass tuning values to NewLayerCacheWithOptions instead", ErrInvalidConfig)
+		}
+	}
 	switch c.Platform {
 	case PlatformAuto, PlatformWHPX, PlatformHVF, PlatformSystrap:
 	default:
@@ -654,9 +734,36 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 		c.NetworkMode = NetModeNAT
 	}
 	switch c.NetworkMode {
-	case NetModeNAT, NetModeWireGuard, NetModeNone:
+	case NetModeNAT, NetModeWireGuard, NetModeNone, NetModeLink:
 	default:
 		return fmt.Errorf("%w: unsupported network mode %q", ErrInvalidConfig, c.NetworkMode)
+	}
+	if c.NetworkMode == NetModeLink {
+		if c.LinkConn == nil {
+			return fmt.Errorf("%w: network mode %q requires LinkConn", ErrInvalidConfig, NetModeLink)
+		}
+		if err := netbackend.ValidatePacketLinkConn(c.LinkConn); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
+		if c.LinkMTU != 0 && (c.LinkMTU < netbackend.PacketLinkMinMTU || c.LinkMTU > netbackend.PacketLinkMaxMTU) {
+			return fmt.Errorf("%w: LinkMTU %d out of range [%d, %d]", ErrInvalidConfig, c.LinkMTU, netbackend.PacketLinkMinMTU, netbackend.PacketLinkMaxMTU)
+		}
+		if c.IsolateLAN {
+			return fmt.Errorf("%w: IsolateLAN requires network mode %q", ErrInvalidConfig, NetModeNAT)
+		}
+		if c.StreamInterceptor != nil {
+			return fmt.Errorf("%w: StreamInterceptor requires network mode %q", ErrInvalidConfig, NetModeNAT)
+		}
+		if c.WireGuardConfig != nil || c.WireGuardConfigPath != "" {
+			return fmt.Errorf("%w: WireGuardConfig requires network mode %q", ErrInvalidConfig, NetModeWireGuard)
+		}
+	} else {
+		if c.LinkConn != nil {
+			return fmt.Errorf("%w: LinkConn requires network mode %q", ErrInvalidConfig, NetModeLink)
+		}
+		if c.LinkMTU != 0 {
+			return fmt.Errorf("%w: LinkMTU requires network mode %q", ErrInvalidConfig, NetModeLink)
+		}
 	}
 	if err := c.NetworkBandwidth.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
@@ -677,12 +784,26 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 		}
 		c.compiledNATPolicy = compiled
 	}
+	hasNetPortForward := false
 	for _, pf := range c.PortForwards {
+		if pf.GuestSocket != "" {
+			if pf.GuestPort != 0 {
+				return fmt.Errorf("%w: guest Unix socket %s cannot also set GuestPort %d", ErrInvalidConfig, pf.GuestSocket, pf.GuestPort)
+			}
+			if pf.Protocol != "" && pf.Protocol != "unix" {
+				return fmt.Errorf("%w: guest Unix socket %s requires protocol unix, not %s", ErrInvalidConfig, pf.GuestSocket, pf.Protocol)
+			}
+			if err := netbackend.ValidateGuestUnixSocketPath(pf.GuestSocket); err != nil {
+				return fmt.Errorf("%w: invalid guest Unix socket %q: %w", ErrInvalidConfig, pf.GuestSocket, err)
+			}
+			continue
+		}
+		hasNetPortForward = true
 		if pf.HostSocket != "" && pf.Protocol != "" && pf.Protocol != "tcp" {
 			return fmt.Errorf("%w: the Unix socket %s forwards tcp only, not %s", ErrInvalidConfig, pf.HostSocket, pf.Protocol)
 		}
 	}
-	if len(c.PortForwards) > 0 && c.NetworkMode != NetModeNAT {
+	if hasNetPortForward && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: port forwards need network mode %q, got %q", ErrInvalidConfig, NetModeNAT, c.NetworkMode)
 	}
 	if len(c.UnixForwards) > 0 {
@@ -715,6 +836,13 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 
 	if _, _, _, err := splitUserSpec(c.User); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if c.Umask != nil {
+		if *c.Umask > 0o777 {
+			return fmt.Errorf("%w: Umask %#o out of range [0, 0777]", ErrInvalidConfig, *c.Umask)
+		}
+		mask := *c.Umask
+		c.Umask = &mask
 	}
 	if c.Name != "" && !containerNamePattern.MatchString(c.Name) {
 		return fmt.Errorf("%w: invalid container name %q (want [a-zA-Z0-9][a-zA-Z0-9_.-]+)", ErrInvalidConfig, c.Name)
@@ -841,4 +969,22 @@ func parseBareIPAddr(raw string) (netip.Addr, error) {
 		return netip.Addr{}, errors.New("want a bare IP literal without port or zone")
 	}
 	return addr.Unmap(), nil
+}
+
+// ParseUmask parses an octal file mode creation mask in [0000, 0777].
+func ParseUmask(spec string) (uint32, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return 0, errors.New("umask must not be empty")
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '7' {
+			return 0, fmt.Errorf("invalid umask %q (want octal 0000..0777)", spec)
+		}
+	}
+	v, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || v > 0o777 {
+		return 0, fmt.Errorf("invalid umask %q (want octal 0000..0777)", spec)
+	}
+	return uint32(v), nil
 }

@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 
+	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/oci"
 )
 
@@ -123,20 +125,55 @@ func resolveRegistryImage(ctx context.Context, cache *oci.LayerCache, req regist
 
 // loadCachedReference returns the cached image of a reference without network
 // access. It looks in cache first. Without a registry override, it then
-// imports the image from the default host layer cache. It returns
-// oci.ErrNotCached when neither holds the image.
+// imports the image from the default host layer cache when that cache already
+// exists. It returns oci.ErrNotCached when neither holds the image.
+//
+// The default cache is only read here. A caller that sets OCICacheDir may run
+// where the default cache directory cannot be created (for example, an
+// unwritable HOME in a container), so a missing or unreachable default cache
+// counts as a cache miss and is never created.
 func loadCachedReference(cache *oci.LayerCache, req registryRequest) (*oci.ResolvedImage, error) {
 	cached, err := cache.LoadCachedImage(req.baseURL, req.repo, req.tag, req.arch)
 	if !errors.Is(err, oci.ErrNotCached) || req.explicitRegistry {
 		return cached, err
 	}
-	defaultCache, err := NewLayerCache("")
+	defaultDir, err := oci.DefaultCacheDir()
 	if err != nil {
-		return nil, err
+		return nil, oci.ErrNotCached
+	}
+	dirFile, err := os.Open(defaultDir)
+	if err != nil {
+		return nil, oci.ErrNotCached
+	}
+	defaultInfo, statErr := dirFile.Stat()
+	_ = dirFile.Close()
+	if statErr != nil || !defaultInfo.IsDir() {
+		return nil, oci.ErrNotCached
+	}
+	if cacheInfo, err := os.Stat(cache.Dir()); err == nil && os.SameFile(defaultInfo, cacheInfo) {
+		return nil, oci.ErrNotCached
+	}
+	defaultCache, err := NewLayerCacheWithOptions(defaultDir, oci.CacheOptions{
+		BlockSize:    cache.BlockSize(),
+		AlwaysVerify: cache.AlwaysVerify(),
+	}, tuning.Values{})
+	if err != nil {
+		return nil, oci.ErrNotCached
 	}
 	if defaultCache.Dir() == cache.Dir() {
 		return nil, oci.ErrNotCached
 	}
+	// Probe the default cache before importing so a non-traversable directory
+	// (for example mode 0444) or unreadable record inside the default cache
+	// counts as a miss without masking destination cache write errors.
+	probed, err := defaultCache.LoadCachedImage(req.baseURL, req.repo, req.tag, req.arch)
+	if err != nil {
+		if errors.Is(err, oci.ErrNotCached) || errors.Is(err, os.ErrPermission) {
+			return nil, oci.ErrNotCached
+		}
+		return nil, err
+	}
+	_ = probed.Close()
 	return cache.ImportCachedImage(defaultCache, req.baseURL, req.repo, req.tag, req.arch)
 }
 

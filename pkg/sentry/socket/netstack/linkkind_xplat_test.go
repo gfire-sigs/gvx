@@ -324,3 +324,52 @@ func TestLinkOperStateNameFollowsTheNetlinkState(t *testing.T) {
 		t.Error("a veth has a rule of its own, want none")
 	}
 }
+
+func TestSetInterfaceFlagsPreservesLinkKindFlags(t *testing.T) {
+	s, ep, id := registerAdminKind(t, "test-admin-siff")
+	ctx := context.Background()
+
+	// SIOCGIFFLAGS reports LinkKind.Flags (IFF_POINTOPOINT | IFF_NOARP).
+	downFlags := linuxFlags(infoOf(t, s, id))
+	if downFlags&linux.IFF_NOARP == 0 || downFlags&linux.IFF_UP != 0 {
+		t.Fatalf("initial flags = %#x, want IFF_NOARP set and IFF_UP clear", downFlags)
+	}
+
+	// Writing back unchanged flags read from SIOCGIFFLAGS is a no-op.
+	if err := s.SetInterfaceFlags(ctx, id, downFlags); err != nil {
+		t.Fatalf("SetInterfaceFlags(unchanged downFlags=%#x) = %v, want nil", downFlags, err)
+	}
+	if ep.up != 0 {
+		t.Errorf("LinkUp ran %d times on unchanged flags, want 0", ep.up)
+	}
+
+	// Bringing the link up with SIOCGIFFLAGS | IFF_UP succeeds without EOPNOTSUPP on IFF_NOARP.
+	if err := s.SetInterfaceFlags(ctx, id, downFlags|linux.IFF_UP); err != nil {
+		t.Fatalf("SetInterfaceFlags(up) = %v, want nil", err)
+	}
+	upFlags := linuxFlags(infoOf(t, s, id))
+	if upFlags&linux.IFF_UP == 0 || ep.up != 1 {
+		t.Fatalf("after up: flags = %#x, LinkUp calls = %d, want IFF_UP and 1", upFlags, ep.up)
+	}
+
+	// Writing back upFlags via RTM_SETLINK with ifi_change=0 is also accepted.
+	if err := s.setLinkLocked(ctx, id, nil, upFlags, 0, nil); err != nil {
+		t.Fatalf("setLinkLocked(unchanged upFlags=%#x, change=0) = %v, want nil", upFlags, err)
+	}
+
+	// Clearing an unmodeled LinkKind flag (IFF_NOARP) or setting IFF_PROMISC must fail.
+	if err := s.SetInterfaceFlags(ctx, id, upFlags&^linux.IFF_NOARP); err != syserr.ErrNotSupported {
+		t.Errorf("SetInterfaceFlags(clear IFF_NOARP) = %v, want ErrNotSupported", err)
+	}
+	if err := s.SetInterfaceFlags(ctx, id, upFlags|linux.IFF_PROMISC); err != syserr.ErrNotSupported {
+		t.Errorf("SetInterfaceFlags(set IFF_PROMISC) = %v, want ErrNotSupported", err)
+	}
+
+	// Bringing the link back down preserves IFF_NOARP and runs LinkDown.
+	if err := s.SetInterfaceFlags(ctx, id, upFlags&^linux.IFF_UP); err != nil {
+		t.Fatalf("SetInterfaceFlags(down) = %v, want nil", err)
+	}
+	if linuxFlags(infoOf(t, s, id))&linux.IFF_UP != 0 || ep.down != 1 {
+		t.Errorf("after down: flags = %#x, LinkDown calls = %d, want IFF_UP clear and 1", linuxFlags(infoOf(t, s, id)), ep.down)
+	}
+}

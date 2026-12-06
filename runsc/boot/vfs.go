@@ -68,6 +68,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/timing"
+	"z.gfire.dev/gvx/runsc/boot/filter"
 	"z.gfire.dev/gvx/runsc/boot/sentryapi"
 	"z.gfire.dev/gvx/runsc/config"
 	"z.gfire.dev/gvx/runsc/specutils"
@@ -437,7 +438,13 @@ func parseMountOption(opt string, allowedKeys ...string) (bool, error) {
 	if len(kv) > 2 {
 		return false, fmt.Errorf("invalid option %q", opt)
 	}
-	return slices.Contains(allowedKeys, kv[0]), nil
+	if !slices.Contains(allowedKeys, kv[0]) {
+		return false, nil
+	}
+	if strings.ContainsRune(opt, ',') {
+		return false, fmt.Errorf("invalid option %q: contains ','", opt)
+	}
+	return true, nil
 }
 
 type fdDispenser struct {
@@ -504,6 +511,13 @@ type containerMounter struct {
 	// rootfsUpperTarFD is the file descriptor to the tar file containing the rootfs
 	// upper layer changes.
 	rootfsUpperTarFD *fd.FD
+
+	// conf is the container's configuration.
+	conf *config.Config
+
+	// hostFS is the host filesystem access that the sandbox seccomp filters
+	// allow.
+	hostFS filter.HostFSAccess
 }
 
 // +checklocks:l.mu
@@ -520,6 +534,8 @@ func (l *Loader) newContainerMounter(info *containerInfo) *containerMounter {
 		containerID:       info.cid,
 		containerName:     info.containerName,
 		rootfsUpperTarFD:  info.rootfsUpperTarFD,
+		conf:              info.conf,
+		hostFS:            l.hostFS,
 	}
 }
 
@@ -550,8 +566,13 @@ func (c *containerMounter) mountAll(rootCtx context.Context, rootCreds *auth.Cre
 	if err != nil {
 		return nil, fmt.Errorf("creating mount namespace: %w", err)
 	}
-	rootProcArgs.StartupTimeline.Reached("rootfs mounted")
 	rootProcArgs.MountNamespace = mns
+	cu := cleanup.Make(func() {
+		rootProcArgs.MountNamespace = nil
+		mns.DecRef(rootCtx)
+	})
+	defer cu.Clean()
+	rootProcArgs.StartupTimeline.Reached("rootfs mounted")
 
 	root := mns.Root(rootCtx)
 	defer root.DecRef(rootCtx)
@@ -573,13 +594,13 @@ func (c *containerMounter) mountAll(rootCtx context.Context, rootCreds *auth.Cre
 		return nil, fmt.Errorf("mounting submounts: %w", err)
 	}
 	rootProcArgs.StartupTimeline.Reached("submounts mounted")
+	cu.Release()
 
 	return mns, nil
 }
 
 // createMountNamespace creates the container's root mount and namespace.
 func (c *containerMounter) createMountNamespace(ctx context.Context, spec *specs.Spec, conf *config.Config, creds *auth.Credentials) (*vfs.MountNamespace, error) {
-	ioFD := c.goferFDs.remove()
 	rootfsConf := c.goferMountConfs[0]
 
 	rootfsHint, err := sentryapi.NewRootfsHint(spec)
@@ -587,6 +608,18 @@ func (c *containerMounter) createMountNamespace(ctx context.Context, spec *specs
 		return nil, fmt.Errorf("parsing rootfs hint: %w", err)
 	}
 	suppressDirectFS := rootfsHint != nil && rootfsHint.SuppressDirectFS
+
+	if rootfsConf.ShouldUseLisafs() && conf.DirectFS && !suppressDirectFS && !c.l.root.conf.DisableSeccomp {
+		need := filter.HostFSReadWrite
+		if rootfsConf.ShouldUseOverlayfs() {
+			need = filter.HostFSReadOnly
+		}
+		if c.hostFS < need {
+			return nil, fmt.Errorf("root mount needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", need, c.hostFS)
+		}
+	}
+
+	ioFD := c.goferFDs.remove()
 
 	var (
 		fsName string
@@ -808,8 +841,34 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		}
 	}
 
+	// Propagate the lower layer's root's owner, group, and mode to the upper
+	// layer's root for consistency with VFS1.
+	upperRootSetStat := vfs.SetStatOptions{
+		Stat: linux.Statx{
+			Mask: (linux.STATX_UID | linux.STATX_GID | linux.STATX_MODE) & stat.Mask,
+			UID:  stat.UID,
+			GID:  stat.GID,
+			Mode: stat.Mode,
+		},
+	}
+
 	// We need to hide the filestore from the containerized application.
 	if mountConf.IsSelfBacked() {
+		// The whiteout is internal and must not change the mtime of the upper
+		// layer's root, which may come from a filesystem checkpoint. Creating
+		// the whiteout does not change atime, and checkpoints do not keep ctime.
+		upperRootPop := &vfs.PathOperation{
+			Root:  upperRootVD,
+			Start: upperRootVD,
+		}
+		upperRootStat, err := c.l.k.VFS().StatAt(ctx, creds, upperRootPop, &vfs.StatOptions{
+			Mask: linux.STATX_MTIME,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to stat upper layer's root: %w", err)
+		}
+		upperRootSetStat.Stat.Mask |= linux.STATX_MTIME
+		upperRootSetStat.Stat.Mtime = upperRootStat.Mtime
 		if err := overlay.CreateWhiteout(ctx, c.l.k.VFS(), creds, &vfs.PathOperation{
 			Root:  upperRootVD,
 			Start: upperRootVD,
@@ -819,19 +878,10 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		}
 	}
 
-	// Propagate the lower layer's root's owner, group, and mode to the upper
-	// layer's root for consistency with VFS1.
 	err = c.l.k.VFS().SetStatAt(ctx, creds, &vfs.PathOperation{
 		Root:  upperRootVD,
 		Start: upperRootVD,
-	}, &vfs.SetStatOptions{
-		Stat: linux.Statx{
-			Mask: (linux.STATX_UID | linux.STATX_GID | linux.STATX_MODE) & stat.Mask,
-			UID:  stat.UID,
-			GID:  stat.GID,
-			Mode: stat.Mode,
-		},
-	})
+	}, &upperRootSetStat)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -845,7 +895,7 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 }
 
 func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, timeline *timing.Timeline) error {
-	mounts, err := c.prepareMounts()
+	mounts, err := c.prepareMounts(conf)
 	if err != nil {
 		return err
 	}
@@ -927,9 +977,12 @@ type mountInfo struct {
 	filestoreFD    *fd.FD
 }
 
-func (c *containerMounter) prepareMounts() ([]mountInfo, error) {
+func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, error) {
 	// If device gofer exists, connect to it.
 	if c.devGoferFD != nil {
+		if conf != nil && conf.DirectFS && !c.l.root.conf.DisableSeccomp && c.hostFS < filter.HostFSReadWrite {
+			return nil, fmt.Errorf("device gofer needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", filter.HostFSReadWrite, c.hostFS)
+		}
 		if err := c.l.k.AddDevGofer(c.containerName, c.devGoferFD.Release()); err != nil {
 			return nil, err
 		}
@@ -944,9 +997,18 @@ func (c *containerMounter) prepareMounts() ([]mountInfo, error) {
 			mount: &c.mounts[i],
 			hint:  c.l.mountHints.FindMount(c.mounts[i].Source),
 		}
-		specutils.MaybeConvertToBindMount(info.mount)
+		isErofs := specutils.IsErofsMount(*info.mount)
+		if !isErofs {
+			specutils.MaybeConvertToBindMount(info.mount)
+		}
 		if specutils.HasMountConfig(*info.mount) {
+			if goferMntIdx >= len(c.goferMountConfs) {
+				return nil, fmt.Errorf("missing gofer mount config for mount %q (dest: %q)", info.mount.Source, info.mount.Destination)
+			}
 			info.goferMountConf = c.goferMountConfs[goferMntIdx]
+			if !info.goferMountConf.ShouldUseTmpfs() && info.goferMountConf.ShouldUseErofs() != isErofs {
+				return nil, fmt.Errorf("mount %q (dest: %q, type: %q) does not match gofer mount config %v", info.mount.Source, info.mount.Destination, info.mount.Type, info.goferMountConf)
+			}
 			if info.goferMountConf.ShouldUseLisafs() || info.goferMountConf.ShouldUseErofs() {
 				info.goferFD = c.goferFDs.removeAsFD()
 			}
@@ -972,6 +1034,57 @@ func (c *containerMounter) prepareMounts() ([]mountInfo, error) {
 	return mounts, nil
 }
 
+func (c *containerMounter) isDirectFSBindMount(conf *config.Config, submount *mountInfo) bool {
+	return conf.DirectFS && (submount.hint == nil || !submount.hint.SuppressDirectFS) && !c.l.root.conf.DisableSeccomp && submount.mount.Type == sentryapi.Bind
+}
+
+// checkDirectFSMountAllowed verifies before mounting that the sandbox's host
+// filesystem seccomp level is sufficient for the mount configuration.
+func (c *containerMounter) checkDirectFSMountAllowed(conf *config.Config, submount *mountInfo, overlaid bool) error {
+	if !c.isDirectFSBindMount(conf, submount) {
+		return nil
+	}
+	need := filter.HostFSReadWrite
+	if overlaid {
+		need = filter.HostFSReadOnly
+	} else if submount.goferMountConf.NonDir {
+		need = filter.HostFSReadWriteExistingFiles
+	}
+	if c.hostFS < need {
+		return fmt.Errorf("mount %q (dest: %q) needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", submount.mount.Source, submount.mount.Destination, need, c.hostFS)
+	}
+	return nil
+}
+
+// checkMountRootMode verifies after mounting that the mounted root's actual
+// file type is compatible with the sandbox's host filesystem seccomp level.
+// Directories and symlinks require HostFSReadWrite (directfs uses path-based
+// utimensat on /proc/self/fd for symlinks).
+func (c *containerMounter) checkMountRootMode(conf *config.Config, submount *mountInfo, rootMode linux.FileMode, overlaid bool) error {
+	if !c.isDirectFSBindMount(conf, submount) {
+		return nil
+	}
+	if overlaid {
+		if c.hostFS < filter.HostFSReadOnly {
+			return fmt.Errorf("mount %q (dest: %q) needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", submount.mount.Source, submount.mount.Destination, filter.HostFSReadOnly, c.hostFS)
+		}
+		return nil
+	}
+	if c.hostFS >= filter.HostFSReadWrite {
+		return nil
+	}
+	if rootMode.IsDir() {
+		return fmt.Errorf("mount %q (dest: %q) is a directory and needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", submount.mount.Source, submount.mount.Destination, filter.HostFSReadWrite, c.hostFS)
+	}
+	if rootMode.FileType() == linux.S_IFLNK {
+		return fmt.Errorf("mount %q (dest: %q) is a symlink and needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", submount.mount.Source, submount.mount.Destination, filter.HostFSReadWrite, c.hostFS)
+	}
+	if c.hostFS < filter.HostFSReadWriteExistingFiles {
+		return fmt.Errorf("mount %q (dest: %q) needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", submount.mount.Source, submount.mount.Destination, filter.HostFSReadWriteExistingFiles, c.hostFS)
+	}
+	return nil
+}
+
 // getPathMode returns file mode for the specified path.
 func (c *containerMounter) getPathMode(ctx context.Context, creds *auth.Credentials, path *vfs.PathOperation) (linux.FileMode, error) {
 	stat, err := c.l.k.VFS().StatAt(ctx, creds, path, &vfs.StatOptions{
@@ -987,6 +1100,9 @@ func (c *containerMounter) getPathMode(ctx context.Context, creds *auth.Credenti
 }
 
 func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, submount *mountInfo) (*vfs.Mount, error) {
+	if err := c.checkDirectFSMountAllowed(conf, submount, submount.goferMountConf.ShouldUseOverlayfs()); err != nil {
+		return nil, err
+	}
 	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
 	if err != nil {
 		return nil, fmt.Errorf("mountOptions failed: %w", err)
@@ -1031,6 +1147,9 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 	rootMode, err := c.getPathMode(ctx, creds, rootPath)
 	if err != nil {
 		return nil, fmt.Errorf("stat mount %q (dest: %q): %w", mount.Source, mount.Destination, err)
+	}
+	if err := c.checkMountRootMode(conf, submount, rootMode, submount.goferMountConf.ShouldUseOverlayfs()); err != nil {
+		return nil, err
 	}
 	if err := c.makeMountPoint(ctx, creds, mns, mount.Destination, rootMode); err != nil {
 		return nil, fmt.Errorf("creating mount point %q: %w", mount.Destination, err)
@@ -1184,7 +1303,7 @@ func ParseMountOptions(opts []string) *vfs.MountOptions {
 	// Note: update mountHint.CheckCompatible when more options are added.
 	for _, o := range opts {
 		switch o {
-		case "ro":
+		case "ro", "rro":
 			mountOpts.ReadOnly = true
 		case "noatime":
 			mountOpts.Flags.NoATime = true
@@ -1554,6 +1673,7 @@ func (l *Loader) mountCgroupMounts(conf *config.Config, creds *auth.Credentials)
 				InternalMount: true,
 				InternalData:  internalData,
 			},
+			Internal: true,
 		}
 		fs, root, err := l.k.VFS().NewFilesystem(ctx, creds, "cgroup", cgroupfs.Name, mopts)
 		if err != nil {
@@ -1648,6 +1768,10 @@ func (c *containerMounter) mountCgroupSubmounts(ctx context.Context, spec *specs
 // mountSharedMaster mounts the master of a volume that is shared among
 // containers in a pod.
 func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Spec, conf *config.Config, mntInfo *mountInfo, creds *auth.Credentials) (*vfs.Mount, error) {
+	// mountSharedMaster never mounts an overlay on top of the master.
+	if err := c.checkDirectFSMountAllowed(conf, mntInfo, false /* overlaid */); err != nil {
+		return nil, err
+	}
 	// Mount the master using the options from the hint (mount annotations).
 	origOpts := mntInfo.mount.Options
 	mntInfo.mount.Options = mntInfo.hint.Mount.Options
@@ -1659,7 +1783,31 @@ func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Sp
 	if len(fsName) == 0 {
 		return nil, fmt.Errorf("mount type not supported %q", mntInfo.hint.Mount.Type)
 	}
-	return c.l.k.VFS().MountDisconnected(ctx, creds, "", fsName, opts)
+	mnt, err := c.l.k.VFS().MountDisconnected(ctx, creds, "", fsName, opts)
+	if err != nil {
+		return nil, err
+	}
+	if c.isDirectFSBindMount(conf, mntInfo) && c.hostFS < filter.HostFSReadWrite {
+		cu := cleanup.Make(func() {
+			mnt.DecRef(ctx)
+		})
+		defer cu.Clean()
+
+		vd := vfs.MakeVirtualDentry(mnt, mnt.Root())
+		rootPath := &vfs.PathOperation{
+			Root:  vd,
+			Start: vd,
+		}
+		rootMode, err := c.getPathMode(ctx, creds, rootPath)
+		if err != nil {
+			return nil, fmt.Errorf("stat shared mount %q (dest: %q): %w", mntInfo.mount.Source, mntInfo.mount.Destination, err)
+		}
+		if err := c.checkMountRootMode(conf, mntInfo, rootMode, false /* overlaid */); err != nil {
+			return nil, err
+		}
+		cu.Release()
+	}
+	return mnt, nil
 }
 
 // mountSharedSubmount binds mount to a previously mounted volume that is shared
@@ -1790,7 +1938,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 		}
 	}
 	// prepareMounts() consumes the remaining FDs for submounts.
-	mounts, err := c.prepareMounts()
+	mounts, err := c.prepareMounts(c.conf)
 	if err != nil {
 		return err
 	}

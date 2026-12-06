@@ -1314,30 +1314,8 @@ func (s *Stack) GetNICCoordinatorID(id tcpip.NICID) (tcpip.NICID, bool) {
 
 // SetNICCoordinator sets a coordinator device.
 func (s *Stack) SetNICCoordinator(id tcpip.NICID, mid tcpip.NICID) tcpip.Error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	nic, ok := s.nics[id]
-	if !ok {
-		return &tcpip.ErrUnknownNICID{}
-	}
-	// Setting a coordinator for a coordinator NIC is not allowed.
-	if _, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
-		return &tcpip.ErrNoSuchFile{}
-	}
-	m, ok := s.nics[mid]
-	if !ok {
-		return &tcpip.ErrUnknownNICID{}
-	}
-	b, ok := m.NetworkLinkEndpoint.(CoordinatorNIC)
-	if !ok {
-		return &tcpip.ErrNotSupported{}
-	}
-	if err := b.AddNIC(nic); err != nil {
-		return err
-	}
-	nic.Primary = m
-	return nil
+	_, err := s.EnsureNICCoordinator(id, mid)
+	return err
 }
 
 // SetNICAddress sets the hardware address which is identified by the nic ID.
@@ -2928,37 +2906,7 @@ func (s *Stack) PacketEndpointWriteSupported() bool {
 
 // SetNICStack moves the network device to the specified network namespace.
 func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Error) {
-	s.mu.Lock()
-	nic, ok := s.nics[id]
-	if !ok {
-		s.mu.Unlock()
-		return 0, &tcpip.ErrUnknownNICID{}
-	}
-	if s == peer {
-		s.mu.Unlock()
-		return id, nil
-	}
-
-	linkEp := nic.NetworkLinkEndpoint.(LinkEndpoint)
-	opts := NICOptions{
-		Name:      nic.Name(),
-		Kind:      nic.kind,
-		Multicast: nic.multicast,
-		MinMTU:    nic.minMTU,
-		MaxMTU:    nic.maxMTU,
-	}
-
-	deferAct, err := s.removeNICLocked(id, false /* closeLinkEndpoint */)
-	s.mu.Unlock()
-	if deferAct != nil {
-		deferAct()
-	}
-	if err != nil {
-		return 0, err
-	}
-
-	id = tcpip.NICID(peer.NextNICID())
-	return id, peer.CreateNICWithOptions(id, linkEp, opts)
+	return s.SetNICStackWithName(id, peer, "")
 }
 
 // SetRemoveConf sets the removeConf in stack to the given value.

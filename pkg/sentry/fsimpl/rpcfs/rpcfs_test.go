@@ -1170,3 +1170,100 @@ func TestRPCFSWatchNotificationsAndLifecycle(t *testing.T) {
 		t.Fatal("timed out waiting for Unwatch(one.txt) after unlink with open FD")
 	}
 }
+
+func TestLandlockSlotAndWalkAncestors(t *testing.T) {
+	_, _, vfsObj, rootVD, ctx, creds := setupRPCFSMount(t, false)
+	pop := func(p string) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse(p)}
+	}
+	for _, dir := range []string{"/allowed", "/allowed/sub", "/denied"} {
+		if err := vfsObj.MkdirAt(ctx, creds, pop(dir), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+			t.Fatalf("MkdirAt(%s): %v", dir, err)
+		}
+	}
+	for _, file := range []string{"/allowed/sub/file", "/allowed/stay", "/denied/file"} {
+		fd, err := vfsObj.OpenAt(ctx, creds, pop(file), &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  0o644,
+		})
+		if err != nil {
+			t.Fatalf("OpenAt(%s): %v", file, err)
+		}
+		fd.DecRef(ctx)
+	}
+
+	mustDentry := func(p string) vfs.VirtualDentry {
+		t.Helper()
+		vd, err := vfsObj.GetDentryAt(ctx, creds, pop(p), &vfs.GetDentryOptions{})
+		if err != nil {
+			t.Fatalf("GetDentryAt(%s): %v", p, err)
+		}
+		t.Cleanup(func() { vd.DecRef(ctx) })
+		return vd
+	}
+	allowedVD := mustDentry("/allowed")
+	subFileVD := mustDentry("/allowed/sub/file")
+	stayFileVD := mustDentry("/allowed/stay")
+	deniedFileVD := mustDentry("/denied/file")
+
+	// WalkAncestors must use ancestryMu and never block on fs.mu.
+	fs := rootVD.Mount().Filesystem().Impl().(*filesystem)
+	fs.mu.Lock()
+	walkDone := make(chan int, 1)
+	go func() {
+		count := 0
+		fs.WalkAncestors(subFileVD.Dentry(), func(*vfs.Dentry) bool {
+			count++
+			return true
+		})
+		walkDone <- count
+	}()
+	select {
+	case n := <-walkDone:
+		fs.mu.Unlock()
+		if n != 4 {
+			t.Fatalf("WalkAncestors(/allowed/sub/file) visited %d dentries, want 4", n)
+		}
+	case <-time.After(5 * time.Second):
+		fs.mu.Unlock()
+		t.Fatal("WalkAncestors blocked while fs.mu was held")
+	}
+
+	ruleset := vfsObj.NewLandlockRuleset(linux.LANDLOCK_ACCESS_FS_READ_FILE | linux.LANDLOCK_ACCESS_FS_WRITE_FILE)
+	defer ruleset.Release(ctx)
+	obj, err := allowedVD.Mount().Filesystem().LandlockObject(allowedVD.Dentry())
+	if err != nil {
+		t.Fatalf("LandlockObject(/allowed): %v", err)
+	}
+	ruleset.AddRule(ctx, obj, linux.LANDLOCK_ACCESS_FS_READ_FILE)
+
+	dom, err := vfs.StackLandlockDomain(nil, ruleset)
+	if err != nil {
+		t.Fatalf("StackLandlockDomain: %v", err)
+	}
+	defer dom.DecRef(ctx)
+
+	if err := dom.CheckAccessFS(ctx, subFileVD, linux.LANDLOCK_ACCESS_FS_READ_FILE, nil); err != nil {
+		t.Errorf("CheckAccessFS(/allowed/sub/file, READ_FILE) = %v, want nil", err)
+	}
+	if err := dom.CheckAccessFS(ctx, subFileVD, linux.LANDLOCK_ACCESS_FS_WRITE_FILE, nil); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("CheckAccessFS(/allowed/sub/file, WRITE_FILE) = %v, want EACCES", err)
+	}
+	if err := dom.CheckAccessFS(ctx, deniedFileVD, linux.LANDLOCK_ACCESS_FS_READ_FILE, nil); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("CheckAccessFS(/denied/file, READ_FILE) = %v, want EACCES", err)
+	}
+
+	if err := vfsObj.RenameAt(ctx, creds, pop("/allowed/sub"), pop("/moved_sub"), &vfs.RenameOptions{}); err != nil {
+		t.Fatalf("RenameAt(/allowed/sub -> /moved_sub): %v", err)
+	}
+	if err := vfsObj.RenameAt(ctx, creds, pop("/allowed"), pop("/renamed_allowed"), &vfs.RenameOptions{}); err != nil {
+		t.Fatalf("RenameAt(/allowed -> /renamed_allowed): %v", err)
+	}
+
+	if err := dom.CheckAccessFS(ctx, subFileVD, linux.LANDLOCK_ACCESS_FS_READ_FILE, nil); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("CheckAccessFS(moved-out file, READ_FILE) = %v, want EACCES", err)
+	}
+	if err := dom.CheckAccessFS(ctx, stayFileVD, linux.LANDLOCK_ACCESS_FS_READ_FILE, nil); err != nil {
+		t.Errorf("CheckAccessFS(file under renamed allowed dir, READ_FILE) = %v, want nil", err)
+	}
+}

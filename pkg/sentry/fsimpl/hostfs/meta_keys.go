@@ -35,6 +35,16 @@ func (w *Workspace) storedID(k fileKey) fileKey {
 	return k
 }
 
+// storedMetaID normalizes a file identity from the metadata directory by
+// masking w.metaDev instead of w.rootDev, so cross-volume external MetaDir
+// setups track .gvx_meta swaps independently from the workspace volume.
+func (w *Workspace) storedMetaID(k fileKey) fileKey {
+	if k.dev == w.metaDev {
+		k.dev = 0
+	}
+	return k
+}
+
 // rawID returns the identity as the host backend reports it.
 func (w *Workspace) rawID(k fileKey) fileKey {
 	if k.dev == 0 {
@@ -124,6 +134,9 @@ func (w *Workspace) recOf(rel string, info hostInfo) *rec {
 // then takes that record without a listing of the directory. A zero gone
 // proves nothing.
 func (w *Workspace) recOfGone(rel string, info hostInfo, gone recKey) *rec {
+	if w.ignoreMeta {
+		return nil
+	}
 	k := w.keyOf(rel, info)
 	if r := w.meta.get(k); r != nil {
 		// A host process that moved the file, or a rename of a parent
@@ -305,6 +318,9 @@ func (w *Workspace) ownsEntry(dirRel, leaf string, info hostInfo) bool {
 // guest path as the hint, and the identity of the directory with the entry name
 // for adoption.
 func (w *Workspace) putRec(k recKey, attr POSIXAttr, hint string) {
+	if w.ignoreMeta {
+		return
+	}
 	r := &rec{attr: attr, hint: hint}
 	if k.kind == kindInode {
 		r.parent, r.leaf = w.locOf(hint)
@@ -318,7 +334,22 @@ func (w *Workspace) putRec(k recKey, attr POSIXAttr, hint string) {
 // leaves no host file without a record. A zero key stands for a record that
 // does not exist yet.
 func (w *Workspace) checkMetaRoom(k recKey) error {
+	if w.ignoreMeta {
+		return nil
+	}
 	if w.meta.memBytes() < w.maxMetaBytes || (k != recKey{} && w.meta.has(k)) {
+		return nil
+	}
+	return errMetaFull
+}
+
+// checkMetaRoomBytes fails with errMetaFull when adding extra bytes of new
+// records would exceed maxMetaBytes.
+func (w *Workspace) checkMetaRoomBytes(extra int64) error {
+	if w.ignoreMeta || extra <= 0 {
+		return nil
+	}
+	if w.meta.memBytes()+extra <= w.maxMetaBytes {
 		return nil
 	}
 	return errMetaFull

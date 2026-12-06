@@ -33,15 +33,17 @@ jobs:
     name: test linux/${{ matrix.arch }}
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'linux'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
             runner: ubuntu-24.04
+            k3s-tests: 'SingleNode|NetworkPolicy|Calico|MultiNode(T1Join|T2Join|ControlPlaneFailover)'
           - arch: arm64
             runner: ubuntu-24.04-arm
+            k3s-tests: 'SingleNode|NetworkPolicy|Calico|MultiNode(T1Join|T2Join|ControlPlaneFailover)'
     env:
       GVX_E2E_REQUIRE_NETWORK: "1"
       # The release builds without cgo, so the image tests do too.

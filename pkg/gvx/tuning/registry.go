@@ -76,12 +76,15 @@ var (
 	// WGResolveTimeout bounds the lookup of the peer endpoint.
 	WGResolveTimeout = defineDuration("net.wg.resolve_timeout", 10*time.Second, 100*time.Millisecond, 10*time.Minute,
 		"Time that the sandbox waits to resolve the host name of the WireGuard peer endpoint.")
+	// LinkQueueLength is the length of the packet queue of eth0 in the network mode "link".
+	LinkQueueLength = defineInt("net.link.queue_length", 512, 16, 65536, "packets",
+		"Number of packets that the eth0 queue holds in the link network mode.")
 
 	// MemoryGuardPollInterval is the poll interval of the memory limit of the sandbox.
 	MemoryGuardPollInterval = defineMutableDuration("memory.guard.poll_interval", 5*time.Millisecond, time.Millisecond, 10*time.Second,
 		"Time between two readings of the guest memory use when the sandbox has a memory limit.")
 	// MemoryGuardHostPollInterval is the poll interval when the limit is the host RAM.
-	MemoryGuardHostPollInterval = defineMutableDuration("memory.guard.host_poll_interval", 100*time.Millisecond, time.Millisecond, 10*time.Second,
+	MemoryGuardHostPollInterval = defineMutableDuration("memory.guard.host_poll_interval", 500*time.Millisecond, time.Millisecond, 10*time.Second,
 		"Time between two readings of the guest memory use when the limit is the RAM of the host.")
 	// MemoryCgroupPollInterval is the poll interval of a cgroup near its memory.max.
 	MemoryCgroupPollInterval = defineDuration("memory.cgroup.poll_interval", 5*time.Millisecond, time.Millisecond, 10*time.Second,

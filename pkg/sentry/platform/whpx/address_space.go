@@ -64,22 +64,18 @@ type AddressSpace struct {
 
 	// dead is true after Release. A Switch on a released address space fails.
 	dead atomic.Bool
-
-	// execGen counts mappings with execute permission. The arm64 stub
-	// invalidates the instruction cache when it changes.
-	execGen atomic.Uint64
-
-	// activeMu guards active, the processors that run this address space.
-	activeMu sync.Mutex
-	active   map[*vcpu]struct{}
 }
 
 func newAddressSpace(p *Platform) (*AddressSpace, error) {
 	as := &AddressSpace{
-		p:      p,
-		id:     p.nextASID.Add(1),
-		alloc:  newPTAllocator(p.pool),
-		active: make(map[*vcpu]struct{}),
+		p:     p,
+		id:    p.nextASID.Add(1),
+		alloc: newPTAllocator(p.pool),
+	}
+	p.tablesMu.RLock()
+	defer p.tablesMu.RUnlock()
+	if p.tablesFreed {
+		return nil, errClosed
 	}
 	if err := as.alloc.Reserve(2); err != nil {
 		as.alloc.Drain()
@@ -91,15 +87,11 @@ func newAddressSpace(p *Platform) (*AddressSpace, error) {
 
 // addActive records that v may execute this address space.
 func (as *AddressSpace) addActive(v *vcpu) {
-	as.activeMu.Lock()
-	as.active[v] = struct{}{}
-	as.activeMu.Unlock()
+	v.curAS.Store(as)
 }
 
 func (as *AddressSpace) removeActive(v *vcpu) {
-	as.activeMu.Lock()
-	delete(as.active, v)
-	as.activeMu.Unlock()
+	v.curAS.Store(nil)
 }
 
 // invalidate makes every processor of the address space discard its cached
@@ -107,12 +99,15 @@ func (as *AddressSpace) removeActive(v *vcpu) {
 // page-table pages that the last change freed. The caller holds mu.
 func (as *AddressSpace) invalidate() {
 	as.gen.Add(1)
-	as.activeMu.Lock()
-	vps := make([]*vcpu, 0, len(as.active))
-	for v := range as.active {
-		vps = append(vps, v)
+	var buf [maxVPs]*vcpu
+	vps := buf[:0]
+	as.p.mu.Lock()
+	for _, v := range as.p.vps {
+		if v.curAS.Load() == as {
+			vps = append(vps, v)
+		}
 	}
-	as.activeMu.Unlock()
+	as.p.mu.Unlock()
 	for _, v := range vps {
 		v.kickAndWait()
 	}
@@ -215,6 +210,11 @@ func (as *AddressSpace) mapHost(addr hostarch.Addr, data []byte, at hostarch.Acc
 // installLocked writes the page-table entries of runs under as.mu. Any
 // overwritten entry flushes active processors before installLocked returns.
 func (as *AddressSpace) installLocked(addr hostarch.Addr, runs []gpaRun, at hostarch.AccessType) error {
+	as.p.tablesMu.RLock()
+	defer as.p.tablesMu.RUnlock()
+	if as.p.tablesFreed {
+		return errClosed
+	}
 	if err := as.alloc.Reserve(ptReserveForRuns(runs)); err != nil {
 		return fmt.Errorf("whpx: reserve page tables: %w", err)
 	}
@@ -228,7 +228,7 @@ func (as *AddressSpace) installLocked(addr hostarch.Addr, runs []gpaRun, at host
 		va += r.Size
 	}
 	if at.Execute {
-		as.execGen.Add(1)
+		as.p.icGen.Add(1)
 	}
 	if replaced || as.alloc.Quarantined() > 0 {
 		as.invalidate()
@@ -251,7 +251,13 @@ func (as *AddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	if end <= start {
 		return
 	}
+	as.p.tablesMu.RLock()
+	if as.p.tablesFreed {
+		as.p.tablesMu.RUnlock()
+		return
+	}
 	if err := as.alloc.Reserve(ptSplitReserve); err != nil {
+		as.p.tablesMu.RUnlock()
 		log.Warningf("whpx: %v", err)
 		panic(fmt.Sprintf("whpx: cannot reserve page tables to unmap guest memory: %v", err))
 	}
@@ -259,6 +265,7 @@ func (as *AddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	if removed || as.alloc.Quarantined() > 0 {
 		as.invalidate()
 	}
+	as.p.tablesMu.RUnlock()
 	dropped := as.regions.ClearRange(start, end)
 	as.p.mem.releaseRegions(dropped)
 }
@@ -272,10 +279,13 @@ func (as *AddressSpace) Release() {
 	}
 	as.released = true
 	as.dead.Store(true)
-	as.pt.Unmap(0, uintptr(as.p.maxUser()))
-	as.invalidate()
-	as.forgetIdleRoots()
-	as.alloc.Drain()
+	as.p.tablesMu.RLock()
+	if !as.p.tablesFreed {
+		as.invalidate()
+		as.forgetIdleRoots()
+		as.alloc.Drain()
+	}
+	as.p.tablesMu.RUnlock()
 	as.p.mem.release(&as.regions)
 	as.mu.Unlock()
 }

@@ -42,7 +42,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
-	sentrytime "z.gfire.dev/gvx/pkg/sentry/time"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
@@ -66,8 +65,8 @@ func (nopCloseReaderAt) Close() error {
 
 type restoreNetworkArgs struct {
 	sb *Sandbox
-	// eth0 holds the eth0 settings that the checkpoint recorded in NAT mode.
-	// It is nil when the manifest has none.
+	// eth0 holds the eth0 settings that the checkpoint recorded in NAT or link
+	// mode. It is nil when the manifest has none.
 	eth0 *netbackend.Eth0Config
 }
 
@@ -102,7 +101,29 @@ func (r restoreNetworkArgs) ConfigureNetwork(st inet.Stack) error {
 		if err := r.sb.wgEndpoint.AttachRestoredStack(restored); err != nil {
 			return fmt.Errorf("gvx: attach restored WireGuard stack: %w", err)
 		}
+		if r.sb.portForwarder != nil {
+			if err := r.sb.portForwarder.RebindRestore(restored); err != nil {
+				return fmt.Errorf("gvx: rebind port forwarder to restored stack: %w", err)
+			}
+		}
+	case NetModeLink:
+		if r.sb.packetLink == nil {
+			return errors.New("gvx: packet link is nil during restore")
+		}
+		if err := r.sb.packetLink.AttachRestoredStackWithConfig(restored, r.eth0); err != nil {
+			return fmt.Errorf("gvx: attach restored packet link stack: %w", err)
+		}
+		if r.sb.portForwarder != nil {
+			if err := r.sb.portForwarder.RebindRestore(restored); err != nil {
+				return fmt.Errorf("gvx: rebind port forwarder to restored stack: %w", err)
+			}
+		}
 	case NetModeNone:
+		if r.sb.portForwarder != nil {
+			if err := r.sb.portForwarder.RebindRestore(restored); err != nil {
+				return fmt.Errorf("gvx: rebind port forwarder to restored stack: %w", err)
+			}
+		}
 		if r.sb.netStack != nil && r.sb.netStack != restored {
 			r.sb.netStack.Close()
 		}
@@ -386,6 +407,16 @@ type manifestMountKey struct {
 	kind      string
 }
 
+func manifestPermModeEqual(a, b HostPermMode) bool {
+	if a == "" {
+		a = HostPermVirtual
+	}
+	if b == "" {
+		b = HostPermVirtual
+	}
+	return a == b
+}
+
 func manifestVolumeLimitEqual(a, b *ManifestVolumeLimit) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -424,7 +455,8 @@ func (s *Sandbox) validateManifestMounts(bundleMounts []ManifestMount) error {
 			return fmt.Errorf("%w: mounts mismatch: config has unexpected mount %q (bundle has %v)", ErrCheckpointManifest, wm.GuestPath, bundleMounts)
 		}
 		if (manifestMountKey{bm.Type, bm.GuestPath, bm.ReadOnly, bm.Kind}) != (manifestMountKey{wm.Type, wm.GuestPath, wm.ReadOnly, wm.Kind}) ||
-			!manifestVolumeLimitEqual(bm.VolumeLimit, wm.VolumeLimit) {
+			!manifestVolumeLimitEqual(bm.VolumeLimit, wm.VolumeLimit) ||
+			!manifestPermModeEqual(bm.PermMode, wm.PermMode) {
 			return fmt.Errorf("%w: mounts mismatch at %q: bundle has %+v, config has %+v", ErrCheckpointManifest, wm.GuestPath, bm, wm)
 		}
 		if bm.Dynamic {
@@ -482,7 +514,7 @@ func (s *Sandbox) openManifestLayers(digests []string) (err error) {
 	if len(digests) == 0 {
 		return nil
 	}
-	cache, err := NewLayerCacheWithTuning(s.cfg.OCICacheDir, s.cfg.Tuning)
+	cache, err := s.layerCache()
 	if err != nil {
 		return err
 	}
@@ -541,10 +573,18 @@ func restorePlatform(goos string, requested PlatformType, manifestPlatform strin
 // opens all host handles, validates manifest.json, and applies hostlockdown
 // before loading untrusted checkpoint pages and kernel state.
 //
-// Restore takes ownership of Config.CheckpointListener on every call. When
-// Restore fails, it closes the listener.
+// Restore takes ownership of Config.CheckpointListener, Config.ControlListener,
+// and Config.LinkConn on every call. When Restore fails, it closes them.
 func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, retErr error) {
 	initRuntimeGlobals()
+	var sb *Sandbox
+	if linkConn := cfg.LinkConn; linkConn != nil {
+		defer func() {
+			if retErr != nil && (sb == nil || !sb.linkConnTransferred) {
+				_ = linkConn.Close()
+			}
+		}()
+	}
 	if ln := cfg.ControlListener; ln != nil {
 		defer func() {
 			if retErr != nil {
@@ -611,7 +651,7 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	}
 	applyHostMemoryDefaults()
 
-	sb := &Sandbox{
+	sb = &Sandbox{
 		cfg:              cfg,
 		restoreBackingRO: restoreBackingRO,
 		kernelReady:      make(chan struct{}),
@@ -696,7 +736,7 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		return cleanup(err)
 	}
 
-	if err := sb.initNetstack(); err != nil {
+	if err := sb.initNetstackForRestore(); err != nil {
 		return cleanup(err)
 	}
 
@@ -763,22 +803,31 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		volMap[rootVolumeUniqueID] = sb.rootVolume
 	}
 	for _, sm := range sb.mounts {
-		if sm.workspace != nil {
-			id := checkpoint.ResourceID{
-				ContainerName: containerName,
-				Path:          sm.GuestPath,
-			}
-			wsMap[id] = sm.workspace
-		}
 		if sm.Kind == MountOverlay {
+			if sm.workspace != nil {
+				id := checkpoint.ResourceID{
+					ContainerName: containerName,
+					Path:          overlayLowerUniqueID(sm.GuestPath),
+				}
+				wsMap[id] = sm.workspace
+			}
 			if sm.volume != nil {
 				volMap[overlayLowerUniqueID(sm.GuestPath)] = sm.volume
 			}
 			if sm.upperVolume != nil {
 				volMap[overlayUpperUniqueID(sm.GuestPath)] = sm.upperVolume
 			}
-		} else if sm.volume != nil {
-			volMap[sm.GuestPath] = sm.volume
+		} else {
+			if sm.workspace != nil {
+				id := checkpoint.ResourceID{
+					ContainerName: containerName,
+					Path:          sm.GuestPath,
+				}
+				wsMap[id] = sm.workspace
+			}
+			if sm.volume != nil {
+				volMap[sm.GuestPath] = sm.volume
+			}
 		}
 	}
 	if len(wsMap) > 0 {
@@ -849,6 +898,11 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	}).(gvcontext.Context)
 	loadCtx = WithRestoreNetnsHook(loadCtx, nil).(gvcontext.Context)
 
+	// Capture the early boot sample before async page and state loading so
+	// architectures without a fixed counter frequency register can prime VDSO
+	// parameters immediately on restore.
+	clocks := sb.clocksForPlatform(sb.newBootClocks())
+
 	pagesMetaReader := stateio.NewBufioReadCloser(io.NopCloser(pagesMetaFile))
 	pagesAsyncReader := stateio.NewIOReader(nopCloseReaderAt{pagesFile}, 4<<20, 1024, 4)
 	asyncMFLoader := kernel.NewAsyncMFLoader(pagesMetaReader, pagesAsyncReader, mf, nil, pgalloc.AsyncPagesFileLoadOpts{})
@@ -859,7 +913,6 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		ValidateFileSizes:                  true,
 		ValidateFileModificationTimestamps: true,
 	}
-	clocks := sentrytime.NewCalibratedClocks(false)
 	loadErr := k.LoadFrom(
 		loadCtx,
 		stateReader,

@@ -588,9 +588,13 @@ type hostFileDataSeeker struct {
 	cur  memmap.FileRange
 }
 
-// newHostFileDataSeeker returns nil if f's backing file may be on a filesystem
-// whose SEEK_DATA does not report dirty page cache pages.
+// newHostFileDataSeeker returns nil if SEEK_DATA hole-skipping is disabled or
+// f's backing file may be on a filesystem whose SEEK_DATA does not report
+// dirty page cache pages.
 func (f *MemoryFile) newHostFileDataSeeker() *hostFileDataSeeker {
+	if f.opts.DisableSeekData {
+		return nil
+	}
 	if f.opts.DiskBackedFile && !f.seekDataReportsDirtyPages() {
 		return nil
 	}
@@ -604,7 +608,7 @@ func (f *MemoryFile) newHostFileDataSeeker() *hostFileDataSeeker {
 func (f *MemoryFile) seekDataReportsDirtyPages() bool {
 	var statfs unix.Statfs_t
 	if err := unix.Fstatfs(f.FD(), &statfs); err != nil {
-		log.Warningf("MemoryFile(%p): fstatfs failed, scanning all possibly committed pages: %v", f, err)
+		log.Warningf("PERF: MemoryFile(%p): fstatfs failed, scanning all possibly committed pages: %v", f, err)
 		return false
 	}
 	switch statfs.Type {

@@ -130,12 +130,14 @@ func (s *Sandbox) initNATStack() error {
 // and enables dynamic loopback publishing when Config.AutoPublishPorts is set.
 func (s *Sandbox) initPortForwarder() error {
 	s.forwards = s.effectivePortForwards()
-	if len(s.forwards) == 0 && !s.cfg.AutoPublishPorts && !s.cfg.DynamicPorts && len(s.cfg.DynamicPortAddrs) == 0 && s.controlListener() == nil {
+	nat := s.cfg.NetworkMode == NetModeNAT
+	if len(s.forwards) == 0 && (!nat || !s.cfg.AutoPublishPorts) && !s.cfg.DynamicPorts && len(s.cfg.DynamicPortAddrs) == 0 && s.controlListener() == nil {
 		return nil
 	}
 	pf := netbackend.NewPortForwarder(s.cfg.Tuning)
 	pf.SetBandwidthShaper(s.bandwidth)
 	pf.SetNATPolicy(s.natPolicy)
+	pf.SetGuestUnixDialer(s.dialGuestUnix)
 	if !s.cfg.DisableHostLockdown {
 		pf.SetAccept(hostlockdown.AcceptListener)
 	}
@@ -154,7 +156,7 @@ func (s *Sandbox) initPortForwarder() error {
 			return err
 		}
 	}
-	if s.cfg.AutoPublishPorts {
+	if nat && s.cfg.AutoPublishPorts {
 		autoBindIP := s.cfg.AutoPublishAddr
 		if autoBindIP == "" {
 			autoBindIP = "127.0.0.1"
@@ -210,6 +212,64 @@ func (s *Sandbox) initPortForwarder() error {
 	return nil
 }
 
+func cutHomePrefix(socket string) (string, bool) {
+	if rest, ok := strings.CutPrefix(socket, "~/"); ok {
+		return rest, true
+	}
+	if os.PathSeparator == '\\' {
+		if rest, ok := strings.CutPrefix(socket, `~\`); ok {
+			return rest, true
+		}
+	}
+	return "", false
+}
+
+// resolvePublishedHostSocketWith resolves leading ~/ (and ~\ on Windows) and
+// relative paths for a published host Unix socket. When allowHostLookup is
+// false (after host lockdown), it uses only pre-captured workDir and homeDir
+// without calling os.Getwd or os.UserHomeDir.
+func resolvePublishedHostSocketWith(socket, workDir, homeDir string, allowHostLookup bool) (string, error) {
+	if rest, ok := cutHomePrefix(socket); ok {
+		home := homeDir
+		if home == "" {
+			if !allowHostLookup {
+				return "", fmt.Errorf("gvx: resolve ~ in the published socket %q: home directory unavailable under host lockdown", socket)
+			}
+			var err error
+			home, err = os.UserHomeDir()
+			if err != nil {
+				return "", fmt.Errorf("gvx: resolve ~ in the published socket %q: %w", socket, err)
+			}
+		}
+		socket = filepath.Join(home, rest)
+	}
+	if filepath.IsAbs(socket) {
+		return filepath.Clean(socket), nil
+	}
+	if workDir != "" {
+		// On Windows, a rooted path without a drive letter (such as \tmp\d.sock
+		// or /tmp/d.sock) resolves against the volume of workDir, matching filepath.Abs.
+		if os.PathSeparator == '\\' && (strings.HasPrefix(socket, `\`) || strings.HasPrefix(socket, "/")) {
+			if vol := filepath.VolumeName(workDir); vol != "" {
+				return filepath.Clean(vol + filepath.FromSlash(socket)), nil
+			}
+		}
+		return filepath.Clean(filepath.Join(workDir, socket)), nil
+	}
+	if !allowHostLookup {
+		return "", fmt.Errorf("gvx: resolve relative published socket %q: working directory unavailable under host lockdown", socket)
+	}
+	abs, err := filepath.Abs(socket)
+	if err != nil {
+		return "", fmt.Errorf("gvx: resolve the published socket %q: %w", socket, err)
+	}
+	return abs, nil
+}
+
+func resolvePublishedHostSocket(socket string) (string, error) {
+	return resolvePublishedHostSocketWith(socket, "", "", true)
+}
+
 func buildPortForwardRule(pfSpec PortForward) (netbackend.PortForwardRule, error) {
 	hostIP := pfSpec.BindAddress
 	if hostIP == "" {
@@ -217,26 +277,28 @@ func buildPortForwardRule(pfSpec PortForward) (netbackend.PortForwardRule, error
 	}
 	socket := pfSpec.HostSocket
 	if socket != "" {
-		if rest, ok := strings.CutPrefix(socket, "~/"); ok {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return netbackend.PortForwardRule{}, fmt.Errorf("gvx: resolve ~ in the published socket %q: %w", socket, err)
-			}
-			socket = filepath.Join(home, rest)
-		}
-		abs, err := filepath.Abs(socket)
+		resolved, err := resolvePublishedHostSocket(socket)
 		if err != nil {
-			return netbackend.PortForwardRule{}, fmt.Errorf("gvx: resolve the published socket %q: %w", socket, err)
+			return netbackend.PortForwardRule{}, err
 		}
-		socket = abs
+		socket = resolved
+	}
+	proto := pfSpec.Protocol
+	guestIP := netbackend.DefaultGuestIPv4
+	if pfSpec.GuestSocket != "" {
+		if proto == "" {
+			proto = "unix"
+		}
+		guestIP = ""
 	}
 	return netbackend.PortForwardRule{
-		Proto:      pfSpec.Protocol,
-		HostIP:     hostIP,
-		HostPort:   pfSpec.HostPort,
-		GuestIP:    netbackend.DefaultGuestIPv4,
-		GuestPort:  pfSpec.GuestPort,
-		HostSocket: socket,
+		Proto:       proto,
+		HostIP:      hostIP,
+		HostPort:    pfSpec.HostPort,
+		GuestIP:     guestIP,
+		GuestPort:   pfSpec.GuestPort,
+		HostSocket:  socket,
+		GuestSocket: pfSpec.GuestSocket,
 	}, nil
 }
 
@@ -285,6 +347,35 @@ func (s *Sandbox) initWireGuardStack() error {
 	s.wgPeerPort = peerPort
 	s.netStack = st
 	s.guestResolvConf = wgEP.GuestResolvConf()
+	return nil
+}
+
+// initPacketLinkStack attaches guest eth0 to Config.LinkConn before lockdown.
+func (s *Sandbox) initPacketLinkStack(forRestore bool) error {
+	plCfg := netbackend.PacketLinkConfig{
+		Conn:   s.cfg.LinkConn,
+		MTU:    s.cfg.LinkMTU,
+		Stack:  s.stackOptions(),
+		Tuning: s.cfg.Tuning,
+	}
+	// Ownership transfers unconditionally to netbackend, which closes Conn on error.
+	s.linkConnTransferred = true
+	if forRestore {
+		pl, err := netbackend.NewPacketLinkForRestore(plCfg)
+		if err != nil {
+			return err
+		}
+		s.packetLink = pl
+		s.guestResolvConf = pl.GuestResolvConf()
+		return nil
+	}
+	st, pl, err := netbackend.NewPacketLinkStack(plCfg)
+	if err != nil {
+		return err
+	}
+	s.packetLink = pl
+	s.netStack = st
+	s.guestResolvConf = pl.GuestResolvConf()
 	return nil
 }
 

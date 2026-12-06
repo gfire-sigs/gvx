@@ -281,6 +281,21 @@ func (c *countingHost) mkdirAt(dir hostDirHandle, name string) error {
 	return c.hostBackend.mkdirAt(dir, name)
 }
 
+func (c *countingHost) mkdirModeAt(dir hostDirHandle, name string, mode uint32) error {
+	c.count("mkdirModeAt")
+	return c.hostBackend.mkdirModeAt(dir, name, mode)
+}
+
+func (c *countingHost) chmodAt(dir hostDirHandle, name string, mode uint32, openFD *os.File) error {
+	c.count("chmodAt")
+	return c.hostBackend.chmodAt(dir, name, mode, openFD)
+}
+
+func (c *countingHost) chownAt(dir hostDirHandle, name string, uid, gid int, openFD *os.File) error {
+	c.count("chownAt")
+	return c.hostBackend.chownAt(dir, name, uid, gid, openFD)
+}
+
 func (c *countingHost) unlinkAt(dir hostDirHandle, name string) error {
 	c.count("unlinkAt")
 	return c.hostBackend.unlinkAt(dir, name)
@@ -299,6 +314,16 @@ func (c *countingHost) renameAt(oldDir hostDirHandle, oldName string, newDir hos
 func (c *countingHost) linkAt(oldDir hostDirHandle, oldName string, newDir hostDirHandle, newName string) error {
 	c.count("linkAt")
 	return c.hostBackend.linkAt(oldDir, oldName, newDir, newName)
+}
+
+func (c *countingHost) symlinkAt(dir hostDirHandle, name, target string) error {
+	c.count("symlinkAt")
+	return c.hostBackend.symlinkAt(dir, name, target)
+}
+
+func (c *countingHost) readlinkAt(dir hostDirHandle, name string) (string, error) {
+	c.count("readlinkAt")
+	return c.hostBackend.readlinkAt(dir, name)
 }
 
 func (c *countingHost) chtimesAt(dir hostDirHandle, name string, atime, mtime *time.Time) error {

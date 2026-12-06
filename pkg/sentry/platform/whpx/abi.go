@@ -55,12 +55,14 @@ const (
 	x64RegCr4    uint32 = 0x0000001F
 	x64RegXcr0   uint32 = 0x00000027
 
+	x64RegTsc               uint32 = 0x00002000
 	x64RegEfer              uint32 = 0x00002001
 	x64RegKernelGsBase      uint32 = 0x00002002
 	x64RegStar              uint32 = 0x00002008
 	x64RegLstar             uint32 = 0x00002009
 	x64RegCstar             uint32 = 0x0000200A
 	x64RegSfmask            uint32 = 0x0000200B
+	x64RegTscVirtualOffset  uint32 = 0x00002087
 	x64RegInternalActivity  uint32 = 0x80000005
 	x64RegPendingInterrupt  uint32 = 0x80000000
 	x64RegPendingEvent      uint32 = 0x80000002
@@ -101,6 +103,7 @@ const (
 	a64RegElrEl1   uint32 = 0x00040015
 	a64RegCntkctl  uint32 = 0x00058008
 	a64RegCntvCtl  uint32 = 0x0005800E
+	a64RegCntvct   uint32 = 0x00058011
 	a64RegGicrBase uint32 = 0x00063000
 )
 
@@ -224,9 +227,10 @@ const (
 // Bits of WHV_PROCESSOR_FEATURES whose instructions use the VEX or XOP
 // encoding. They raise #UD while XCR0 does not enable the AVX state.
 const (
-	procFeatXop  uint64 = 1 << 6
-	procFeatFma4 uint64 = 1 << 19
-	procFeatF16C uint64 = 1 << 20
+	procFeatXop      uint64 = 1 << 6
+	procFeatFma4     uint64 = 1 << 19
+	procFeatF16C     uint64 = 1 << 20
+	procFeatRdWrFsGs uint64 = 1 << 22
 )
 
 // WHvVirtualProcessorStateTypeXsaveState selects the XSAVE state in

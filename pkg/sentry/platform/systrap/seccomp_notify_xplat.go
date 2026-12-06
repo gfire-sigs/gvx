@@ -18,7 +18,6 @@ package systrap
 
 import (
 	"errors"
-	"os"
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -32,20 +31,20 @@ import (
 var seccompNotifyBusy atomic.Bool
 
 // installSeccompNotifyIfFree installs the seccomp listener of the stub thread.
-// It returns a nil file and no error when the host process chain has a
-// listener already. The stub thread then uses the futex loop. Any other
+// It leaves t.seccompNotify at -1 and returns nil when the host process chain
+// already has a listener, so the stub thread uses the futex loop. Any other
 // error from the kernel is fatal for the stub thread.
-func (t *syscallThread) installSeccompNotifyIfFree() (*os.File, error) {
+func (t *syscallThread) installSeccompNotifyIfFree() error {
 	if seccompNotifyBusy.Load() {
-		return nil, nil
+		return nil
 	}
-	f, err := t.installSeccompNotify()
+	err := t.installSeccompNotify()
 	if errors.Is(err, unix.EBUSY) {
 		if seccompNotifyBusy.CompareAndSwap(false, true) {
 			log.Warningf("Another seccomp listener exists in the filter chain of the host process. " +
 				"The stub threads use the slower futex loop instead of seccomp-unotify.")
 		}
-		return nil, nil
+		return nil
 	}
-	return f, err
+	return err
 }

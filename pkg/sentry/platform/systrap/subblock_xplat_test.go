@@ -23,6 +23,7 @@ import (
 	"sync"
 	"testing"
 
+	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -518,21 +519,27 @@ func TestResolveSubBlockFault(t *testing.T) {
 }
 
 type recordingCompBlockHost struct {
-	mf        *pgalloc.MemoryFile
-	mapCalls  int
-	lastProt  int
-	compRange memmap.FileRange
+	mf         *pgalloc.MemoryFile
+	mapCalls   int
+	allocCalls int
+	lastProt   int
+	lastFD     int
+	lastOff    uint64
+	compRange  memmap.FileRange
 }
 
 func (h *recordingCompBlockHost) mapRange(addr, length uintptr, prot int, populate bool, fd int, off uint64) error {
 	h.mapCalls++
 	h.lastProt = prot
+	h.lastFD = fd
+	h.lastOff = off
 	return nil
 }
 
 func (h *recordingCompBlockHost) unmapRange(addr, length uintptr) error { return nil }
 
 func (h *recordingCompBlockHost) allocComp() (compPage, error) {
+	h.allocCalls++
 	fr, err := h.mf.AllocateAligned(subBlockSize, subBlockSize, pgalloc.AllocOpts{Kind: usage.System})
 	if err != nil {
 		return compPage{}, err
@@ -648,5 +655,76 @@ func TestCompositeWXSiblingExecCleansStubICache(t *testing.T) {
 	layer.beforeSwitch(nil, noopSubBlockPopulator{})
 	if host.mapCalls <= beforeRWX {
 		t.Fatalf("RWX store did not remap stub on beforeSwitch (%d vs %d)", host.mapCalls, beforeRWX)
+	}
+}
+
+// TestAlignedVVARBlockMapsDirectlyWithoutComposite verifies that a 16 KiB
+// aligned read-only [vvar] block maps directly into the stub on first access
+// to its last 4 KiB parameter page, never allocating a composite copy that
+// could snapshot an odd VDSO seqlock counter.
+func TestAlignedVVARBlockMapsDirectlyWithoutComposite(t *testing.T) {
+	mf, err := createMemoryFile()
+	if err != nil {
+		t.Fatalf("createMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	fr, err := mf.AllocateAligned(subBlockSize, subBlockSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("AllocateAligned: %v", err)
+	}
+	defer mf.DecRef(fr)
+
+	host := &recordingCompBlockHost{mf: mf}
+	layer := newSubBlockLayer(host)
+	defer layer.reset()
+
+	page := uint64(hostarch.PageSize)
+	const blockAddr = hostarch.Addr(0x800000)
+	pageFR := func(idx uint64) memmap.FileRange {
+		off := fr.Start + idx*page
+		return memmap.FileRange{Start: off, End: off + page}
+	}
+
+	// Simulate the initial guest fault on the parameter page at [vvar] end - 4 KiB.
+	if err := layer.mapFile(blockAddr+3*hostarch.Addr(page), mf, pageFR(3), hostarch.Read, false); err != nil {
+		t.Fatalf("mapFile sub-page 3: %v", err)
+	}
+	if host.allocCalls != 0 {
+		t.Fatalf("initial partial fault allocated %d composite pages, want 0", host.allocCalls)
+	}
+
+	pop := funcSubBlockPopulator{
+		fn: func(_ context.Context, addr hostarch.Addr) bool {
+			if addr < blockAddr || addr >= blockAddr+subBlockSize {
+				return false
+			}
+			idx := uint64(addr-blockAddr) / page
+			return layer.mapFile(addr, mf, pageFR(idx), hostarch.Read, true) == nil
+		},
+	}
+	layer.beforeSwitch(nil, pop)
+
+	if host.allocCalls != 0 {
+		t.Fatalf("aligned [vvar] block allocated %d composite pages, want 0", host.allocCalls)
+	}
+	if host.mapCalls != 1 {
+		t.Fatalf("aligned [vvar] block mapRange calls = %d, want 1", host.mapCalls)
+	}
+	if host.lastFD != mf.FD() || host.lastOff != fr.Start || host.lastProt != unix.PROT_READ {
+		t.Fatalf("direct mapping = (fd=%d, off=%#x, prot=%#x), want (fd=%d, off=%#x, prot=%#x)",
+			host.lastFD, host.lastOff, host.lastProt, mf.FD(), fr.Start, unix.PROT_READ)
+	}
+	if got := layer.pending.Load(); got != 0 {
+		t.Fatalf("aligned [vvar] block left layer.pending = %d, want 0", got)
+	}
+	layer.mu.Lock()
+	defer layer.mu.Unlock()
+	if len(layer.comps) != 0 {
+		t.Fatalf("aligned [vvar] block registered %d composite entries, want 0", len(layer.comps))
+	}
+	hb := layer.blocks[uintptr(blockAddr)]
+	if hb == nil || hb.cur.kind != stubMapDirect {
+		t.Fatalf("aligned [vvar] block stubMap kind = %v, want stubMapDirect", hb)
 	}
 }
