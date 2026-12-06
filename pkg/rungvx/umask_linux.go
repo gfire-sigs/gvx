@@ -29,7 +29,7 @@ var hostUmaskMu sync.Mutex
 
 // hostProcessUmask returns the current host process file mode creation mask.
 // It reads /proc/self/status first so concurrent goroutines never observe a
-// temporary umask swap, falling back to unix.Umask if /proc is unavailable.
+// temporary umask swap, falling back to syscall.Umask if /proc is unavailable.
 func hostProcessUmask() uint32 {
 	if data, err := os.ReadFile("/proc/self/status"); err == nil {
 		if mask, ok := parseProcStatusUmask(string(data)); ok {

@@ -814,8 +814,12 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	if _, _, _, err := splitUserSpec(c.User); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
-	if c.Umask != nil && *c.Umask > 0o777 {
-		return fmt.Errorf("%w: Umask %#o out of range [0, 0777]", ErrInvalidConfig, *c.Umask)
+	if c.Umask != nil {
+		if *c.Umask > 0o777 {
+			return fmt.Errorf("%w: Umask %#o out of range [0, 0777]", ErrInvalidConfig, *c.Umask)
+		}
+		mask := *c.Umask
+		c.Umask = &mask
 	}
 	if c.Name != "" && !containerNamePattern.MatchString(c.Name) {
 		return fmt.Errorf("%w: invalid container name %q (want [a-zA-Z0-9][a-zA-Z0-9_.-]+)", ErrInvalidConfig, c.Name)

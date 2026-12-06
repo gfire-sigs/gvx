@@ -386,3 +386,166 @@ func TestPermHostSymlinksSpecialNodesAndXattrs(t *testing.T) {
 		}
 	}
 }
+
+func TestPermHostFchmodOnHostUnlinkedAndReplacedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("PermHost is unsupported on Windows")
+	}
+	dir := resolvedTempDir(t)
+	e, _ := openEnvAt(t, dir, workspaceOptions{
+		coalesce: defaultCoalesceWindow,
+		permMode: PermHost,
+	})
+
+	// Case 1: host unlinks the file while guest holds an open FD.
+	fd1, err := e.vfsObj.OpenAt(e.ctx, e.creds, e.pop("unlinked.txt"), &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0o640,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(unlinked.txt): %v", err)
+	}
+	defer fd1.DecRef(e.ctx)
+	if err := os.Remove(e.host("unlinked.txt")); err != nil {
+		t.Fatalf("host Remove(unlinked.txt): %v", err)
+	}
+	if err := fd1.SetStat(e.ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o604},
+	}); err != nil {
+		t.Fatalf("fchmod on host-unlinked FD: %v", err)
+	}
+	st1, err := fd1.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MODE})
+	if err != nil {
+		t.Fatalf("Stat on host-unlinked FD: %v", err)
+	}
+	if got := uint32(st1.Mode) & 0o7777; got != 0o604 {
+		t.Errorf("host-unlinked FD mode = %#o, want 0604", got)
+	}
+
+	// Case 2: host replaces the file with a directory while guest holds an open FD.
+	fd2, err := e.vfsObj.OpenAt(e.ctx, e.creds, e.pop("replaced.txt"), &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0o640,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(replaced.txt): %v", err)
+	}
+	defer fd2.DecRef(e.ctx)
+	if err := os.Remove(e.host("replaced.txt")); err != nil {
+		t.Fatalf("host Remove(replaced.txt): %v", err)
+	}
+	if err := os.Mkdir(e.host("replaced.txt"), 0o700); err != nil {
+		t.Fatalf("host Mkdir(replaced.txt): %v", err)
+	}
+	if err := fd2.SetStat(e.ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o644},
+	}); err != nil {
+		t.Fatalf("fchmod on host-replaced FD: %v", err)
+	}
+	st2, err := fd2.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MODE})
+	if err != nil {
+		t.Fatalf("Stat on host-replaced FD: %v", err)
+	}
+	if got := uint32(st2.Mode) & 0o7777; got != 0o644 {
+		t.Errorf("host-replaced FD mode = %#o, want 0644", got)
+	}
+	if got := hostUnixMode(t, e.host("replaced.txt")); got != 0o700 {
+		t.Errorf("replacement directory mode = %#o, want untouched 0700", got)
+	}
+}
+
+func TestPermHostTmpfileStatAndFchmodBeforeLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("PermHost is unsupported on Windows")
+	}
+	dir := resolvedTempDir(t)
+	e, _ := openEnvAt(t, dir, workspaceOptions{
+		coalesce: defaultCoalesceWindow,
+		permMode: PermHost,
+	})
+
+	// Linkable O_TMPFILE: fstat reports requested mode while ~gvx~tmp.* stays 0600 on disk.
+	tfd, err := e.vfsObj.OpenAt(e.ctx, e.creds, e.pop("."), &vfs.OpenOptions{
+		Flags: tmpFlags | linux.O_RDWR,
+		Mode:  0o664,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(O_TMPFILE): %v", err)
+	}
+	defer tfd.DecRef(e.ctx)
+
+	st, err := tfd.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MODE})
+	if err != nil {
+		t.Fatalf("Stat(O_TMPFILE): %v", err)
+	}
+	if got := uint32(st.Mode) & 0o7777; got != 0o664 {
+		t.Errorf("O_TMPFILE initial fstat mode = %#o, want 0664", got)
+	}
+	checkTmpDiskMode := func(label string) {
+		t.Helper()
+		entries, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			t.Fatalf("ReadDir(%s): %v", label, rerr)
+		}
+		found := false
+		for _, ent := range entries {
+			if len(ent.Name()) >= len(ephemeralTmpPrefix) && ent.Name()[:len(ephemeralTmpPrefix)] == ephemeralTmpPrefix {
+				found = true
+				if got := hostUnixMode(t, filepath.Join(dir, ent.Name())); got != 0o600 {
+					t.Errorf("%s: staging file %s mode = %#o, want 0600", label, ent.Name(), got)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s: expected staging %s* file on disk", label, ephemeralTmpPrefix)
+		}
+	}
+	checkTmpDiskMode("before fchmod")
+
+	// fchmod before LinkAt updates guest fstat while keeping staging file at 0600 on disk.
+	if err := tfd.SetStat(e.ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o640},
+	}); err != nil {
+		t.Fatalf("SetStat(O_TMPFILE, 0640): %v", err)
+	}
+	st, err = tfd.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MODE})
+	if err != nil {
+		t.Fatalf("Stat(O_TMPFILE after fchmod): %v", err)
+	}
+	if got := uint32(st.Mode) & 0o7777; got != 0o640 {
+		t.Errorf("O_TMPFILE fstat after fchmod = %#o, want 0640", got)
+	}
+	checkTmpDiskMode("after fchmod")
+
+	// LinkAt publishes the fchmod'd mode to the host entry.
+	e.linkFD(tfd, "linked_after_fchmod.txt")
+	if got := hostUnixMode(t, e.host("linked_after_fchmod.txt")); got != 0o640 {
+		t.Errorf("host mode of linked_after_fchmod.txt = %#o, want 0640", got)
+	}
+
+	// Anonymous unlinked O_TMPFILE|O_EXCL applies sanitized mode immediately.
+	exclFD, err := e.vfsObj.OpenAt(e.ctx, e.creds, e.pop("."), &vfs.OpenOptions{
+		Flags: tmpFlags | linux.O_EXCL | linux.O_RDWR,
+		Mode:  0o4644,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(O_TMPFILE|O_EXCL): %v", err)
+	}
+	defer exclFD.DecRef(e.ctx)
+	exclSt, err := exclFD.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MODE})
+	if err != nil {
+		t.Fatalf("Stat(O_TMPFILE|O_EXCL): %v", err)
+	}
+	if got := uint32(exclSt.Mode) & 0o7777; got != 0o644 {
+		t.Errorf("O_TMPFILE|O_EXCL fstat mode = %#o, want 0644 (SUID stripped)", got)
+	}
+
+	// Restrictive mkdir mode (0111) succeeds via pinned directory FD.
+	if err := e.vfsObj.MkdirAt(e.ctx, e.creds, e.pop("exec_only_dir"), &vfs.MkdirOptions{Mode: 0o111}); err != nil {
+		t.Fatalf("MkdirAt(exec_only_dir, 0111): %v", err)
+	}
+	defer func() { _ = os.Chmod(e.host("exec_only_dir"), 0o755) }()
+	if got := hostUnixMode(t, e.host("exec_only_dir")); got != 0o111 {
+		t.Errorf("host mode of exec_only_dir = %#o, want 0111", got)
+	}
+}

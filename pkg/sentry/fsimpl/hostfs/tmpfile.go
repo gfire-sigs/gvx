@@ -110,13 +110,19 @@ func (w *Workspace) createTmp(parentRel string, perm, uid, gid uint32, linkable 
 	if !linkable && w.handles == nil {
 		f, err := w.host.openAnonAt(pin.h)
 		if err == nil {
+			if w.permMode == PermHost {
+				if cerr := w.host.chmodAt(0, "", sanitizeHostMode(perm, false), f); cerr != nil {
+					_ = f.Close()
+					return nil, entry{}, "", cerr
+				}
+			}
 			info, err := w.host.fstat(f)
 			if err != nil {
 				_ = f.Close()
 				return nil, entry{}, "", err
 			}
 			if w.permMode == PermHost {
-				attr = POSIXAttr{Mode: linux.S_IFREG | sanitizeHostMode(perm, false), UID: info.uid, GID: info.gid}
+				attr = POSIXAttr{Mode: linux.S_IFREG | defaultPerm(info), UID: info.uid, GID: info.gid}
 			}
 			return w.wrapLocked("", f, os.O_RDWR), entry{attr: attr, info: info}, "", nil
 		}
@@ -142,6 +148,12 @@ func (w *Workspace) createTmp(parentRel string, perm, uid, gid uint32, linkable 
 			return nil, entry{}, "", err
 		}
 		leaf = ""
+		if w.permMode == PermHost {
+			if cerr := w.host.chmodAt(0, "", sanitizeHostMode(perm, false), f); cerr != nil {
+				_ = f.Close()
+				return nil, entry{}, "", cerr
+			}
+		}
 	}
 	info, err := w.host.fstat(f)
 	if err != nil {
@@ -152,7 +164,11 @@ func (w *Workspace) createTmp(parentRel string, perm, uid, gid uint32, linkable 
 		return nil, entry{}, "", err
 	}
 	if w.permMode == PermHost {
-		attr = POSIXAttr{Mode: linux.S_IFREG | sanitizeHostMode(perm, false), UID: info.uid, GID: info.gid}
+		if leaf == "" {
+			attr = POSIXAttr{Mode: linux.S_IFREG | defaultPerm(info), UID: info.uid, GID: info.gid}
+		} else {
+			attr = POSIXAttr{Mode: linux.S_IFREG | sanitizeHostMode(perm, false), UID: info.uid, GID: info.gid}
+		}
 	}
 	registered := ""
 	if leaf != "" {
@@ -222,12 +238,17 @@ func (w *Workspace) linkTmp(t *tmpFile, rel string, attr POSIXAttr) error {
 			return perr
 		}
 		cerr := w.host.chmodAt(oldPin.h, t.leaf, sanitizeHostMode(attr.Mode, false), nil)
-		w.releasePin(oldPin)
 		if cerr != nil {
+			w.releasePin(oldPin)
 			return cerr
 		}
-	}
-	if err := w.host.rename(oldHost, dst); err != nil {
+		if err := w.host.rename(oldHost, dst); err != nil {
+			_ = w.host.chmodAt(oldPin.h, t.leaf, 0o600, nil)
+			w.releasePin(oldPin)
+			return err
+		}
+		w.releasePin(oldPin)
+	} else if err := w.host.rename(oldHost, dst); err != nil {
 		return err
 	}
 	w.handles.moveFile(oldRel, rel)

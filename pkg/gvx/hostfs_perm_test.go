@@ -244,3 +244,61 @@ func TestOpenMountsPermHostAndConflictValidation(t *testing.T) {
 		t.Fatalf("len(workspaces) = %d, want 2 (segregated PermHost vs overlay lower)", len(sbCo.workspaces))
 	}
 }
+
+func TestConfigUmaskClonedOnNormalize(t *testing.T) {
+	u := uint32(0o002)
+	cfg := Config{
+		NetworkMode: NetModeNone,
+		OCICacheDir: t.TempDir(),
+		Umask:       &u,
+	}
+	if err := cfg.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	u = 0o777
+	if cfg.Umask == nil || *cfg.Umask != 0o002 {
+		t.Fatalf("normalized Config.Umask = %v, want cloned 0002", cfg.Umask)
+	}
+}
+
+func TestCheckpointManifestPermModeValidation(t *testing.T) {
+	sbHost := &Sandbox{
+		mounts: []sandboxMount{{
+			Mount: Mount{
+				Kind:      MountBind,
+				HostPath:  t.TempDir(),
+				GuestPath: "/shared",
+				PermMode:  HostPermHost,
+			},
+		}},
+	}
+	sbVirtual := &Sandbox{
+		mounts: []sandboxMount{{
+			Mount: Mount{
+				Kind:      MountBind,
+				HostPath:  t.TempDir(),
+				GuestPath: "/shared",
+			},
+		}},
+	}
+	hostManifest := sandboxManifestMounts(sbHost.mounts)
+	if len(hostManifest) != 1 || hostManifest[0].PermMode != HostPermHost {
+		t.Fatalf("host manifest = %+v, want PermMode=host", hostManifest)
+	}
+	virtualManifest := sandboxManifestMounts(sbVirtual.mounts)
+	if len(virtualManifest) != 1 || virtualManifest[0].PermMode != "" {
+		t.Fatalf("virtual manifest = %+v, want omitted PermMode", virtualManifest)
+	}
+	if err := sbHost.validateManifestMounts(hostManifest); err != nil {
+		t.Fatalf("matching PermHost manifest rejected: %v", err)
+	}
+	if err := sbVirtual.validateManifestMounts(virtualManifest); err != nil {
+		t.Fatalf("matching virtual manifest rejected: %v", err)
+	}
+	if err := sbHost.validateManifestMounts(virtualManifest); !errors.Is(err, ErrCheckpointManifest) {
+		t.Fatalf("virtual bundle into PermHost config = %v, want ErrCheckpointManifest", err)
+	}
+	if err := sbVirtual.validateManifestMounts(hostManifest); !errors.Is(err, ErrCheckpointManifest) {
+		t.Fatalf("PermHost bundle into virtual config = %v, want ErrCheckpointManifest", err)
+	}
+}

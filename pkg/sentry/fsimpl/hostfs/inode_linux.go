@@ -130,7 +130,9 @@ func (h *hostRoot) chmodAt(dir hostDirHandle, name string, mode uint32, openFD *
 	// open without following symlinks and call fchmod on the descriptor.
 	fd, err := openatRetry(int(dir), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if errors.Is(err, unix.EACCES) {
-		fd, err = openatRetry(int(dir), name, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		if wfd, werr := openatRetry(int(dir), name, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0); werr == nil || !errors.Is(werr, unix.EISDIR) {
+			fd, err = wfd, werr
+		}
 	}
 	if err != nil {
 		if isLinkRefusal(int(dir), name, err) {

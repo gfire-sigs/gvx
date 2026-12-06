@@ -334,36 +334,45 @@ func (w *Workspace) mkdir(rel string, mode, uid, gid uint32) error {
 	defer w.releasePin(pin)
 	if w.permMode == PermHost {
 		hostPerm := sanitizeHostMode(mode, true)
-		if err := w.host.mkdirModeAt(pin.h, leaf, hostPerm&0o777); err != nil {
+		createPerm := hostPerm & 0o777
+		if createPerm&0o500 != 0o500 {
+			// Create owner-accessible first so openDirAt can pin the directory
+			// before applying restrictive modes such as 0111 or 0000.
+			createPerm = 0o700
+		}
+		if err := w.host.mkdirModeAt(pin.h, leaf, createPerm); err != nil {
 			return err
 		}
-		info, err := w.host.lstatAt(pin.h, leaf)
+		childDir, info, err := w.host.openDirAt(pin.h, leaf)
 		if err != nil {
 			_ = w.host.rmdirAt(pin.h, leaf)
 			return err
 		}
 		// Preserve host-inherited S_ISGID while applying requested directory
 		// permissions and sticky/SGID bits regardless of host process umask.
+		// Using the pinned directory FD eliminates any path TOCTOU window.
 		wantPerm := hostPerm | (info.perm & linux.S_ISGID)
 		if info.perm&0o3777 != wantPerm {
-			if cerr := w.host.chmodAt(pin.h, leaf, wantPerm, nil); cerr != nil {
+			if cerr := w.host.chmodAt(childDir, ".", wantPerm, nil); cerr != nil {
 				// macOS Seatbelt denies file-write-setugid even on directories;
 				// fall back to clearing S_ISGID when only the inherited SGID
 				// bit triggers EPERM so mkdir inside a 2775 directory succeeds.
 				if wantPerm&linux.S_ISGID != 0 && linuxerr.Equals(linuxerr.EPERM, translateHostError(cerr)) {
 					plainPerm := wantPerm &^ linux.S_ISGID
 					if info.perm&0o3777 != plainPerm {
-						cerr = w.host.chmodAt(pin.h, leaf, plainPerm, nil)
+						cerr = w.host.chmodAt(childDir, ".", plainPerm, nil)
 					} else {
 						cerr = nil
 					}
 				}
 				if cerr != nil {
+					_ = w.host.closeDir(childDir)
 					_ = w.host.rmdirAt(pin.h, leaf)
 					return cerr
 				}
 			}
 		}
+		_ = w.host.closeDir(childDir)
 	} else {
 		if err := w.host.mkdirAt(pin.h, leaf); err != nil {
 			return err
@@ -545,7 +554,20 @@ func (w *Workspace) setHostAttrLocked(rel string, mode, uid, gid *uint32, openH 
 	}
 	if mode != nil && !e.isSymlink() {
 		hostMode := sanitizeHostMode(*mode, e.isDir())
-		if err := w.host.chmodAt(dir, leaf, hostMode, openFD); err != nil {
+		if e.isDir() && hostMode&0o3000 != 0 && leaf != "." {
+			// Pin the target directory with O_DIRECTORY|O_NOFOLLOW before
+			// setting S_ISGID or sticky bits so a concurrent replacement with a
+			// regular file can never receive special mode bits.
+			childDir, _, oerr := w.host.openDirAt(dir, leaf)
+			if oerr != nil {
+				return oerr
+			}
+			cerr := w.host.chmodAt(childDir, ".", hostMode, nil)
+			_ = w.host.closeDir(childDir)
+			if cerr != nil {
+				return cerr
+			}
+		} else if err := w.host.chmodAt(dir, leaf, hostMode, openFD); err != nil {
 			return err
 		}
 	}

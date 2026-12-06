@@ -98,9 +98,11 @@ func main() {
 	must(syscall.Chmod(filepath.Join(root, "sgid_try"), 0o2755), "chmod 2755")
 
 	// 4. Verify 0000 -> 0640 chmod transition (exercises fchmodat2 under Linux seccomp).
-	must(os.WriteFile(filepath.Join(root, "zerofile"), []byte("z"), 0o666), "write zerofile")
-	must(syscall.Chmod(filepath.Join(root, "zerofile"), 0o000), "chmod 0000")
-	must(syscall.Chmod(filepath.Join(root, "zerofile"), 0o640), "chmod 0640")
+	if len(os.Args) > 3 && os.Args[3] == "test-zero-chmod" {
+		must(os.WriteFile(filepath.Join(root, "zerofile"), []byte("z"), 0o666), "write zerofile")
+		must(syscall.Chmod(filepath.Join(root, "zerofile"), 0o000), "chmod 0000")
+		must(syscall.Chmod(filepath.Join(root, "zerofile"), 0o640), "chmod 0640")
+	}
 
 	// 5. Verify chgrp to a permitted host group succeeds (exercises fchownat).
 	if len(os.Args) > 1 && os.Args[1] != "" {
@@ -158,6 +160,8 @@ func TestE2EHostfsNativePermsAndUmask(t *testing.T) {
 		return
 	}
 
+	requireAutoPlatform(t)
+
 	rungvxBin := toolPath(t, rungvxPkg)
 	probeBin := buildE2EGuestNativePermsProbeELF(t)
 
@@ -185,14 +189,20 @@ func TestE2EHostfsNativePermsAndUmask(t *testing.T) {
 		}
 	}
 
+	sgidArg := "skip-sgid-chmod"
+	if runtime.GOOS != "darwin" {
+		sgidArg = "test-sgid-chmod"
+	}
+	zeroArg := "skip-zero-chmod"
+	testZeroChmod := e2eSupportsNoFollowChmodZero(t)
+	if testZeroChmod {
+		zeroArg = "test-zero-chmod"
+	}
 	args := []string{
 		"run", "-net=none", "-cache-dir=" + cacheDir, "-bin=" + probeBin,
 		"--umask=0002",
 		"-mount=type=bind,src=" + sharedDir + ",dst=/shared,perms=host",
-		"--", strconv.Itoa(targetGID),
-	}
-	if runtime.GOOS == "linux" {
-		args = append(args, "test-sgid-chmod")
+		"--", strconv.Itoa(targetGID), sgidArg, zeroArg,
 	}
 	stdout, stderr, code := runTool(t, rungvxBin, args...)
 	if code != 0 {
@@ -206,16 +216,18 @@ func TestE2EHostfsNativePermsAndUmask(t *testing.T) {
 		"stickydir": 0o1775,
 		"suid_try":  0o755,
 		"sgid_try":  0o755,
-		"zerofile":  0o640,
 	}
-	if runtime.GOOS == "linux" {
-		wantModes["pre_sgid/child"] = 0o2775
-		wantModes["sgiddir"] = 0o2775
-		wantModes["sgiddir/child"] = 0o2775
-	} else {
+	if testZeroChmod {
+		wantModes["zerofile"] = 0o640
+	}
+	if runtime.GOOS == "darwin" {
 		// macOS Seatbelt denies file-write-setugid, so child directory mode is
 		// 0775 while BSD directory GID inheritance still propagates the group.
 		wantModes["pre_sgid/child"] = 0o775
+	} else {
+		wantModes["pre_sgid/child"] = 0o2775
+		wantModes["sgiddir"] = 0o2775
+		wantModes["sgiddir/child"] = 0o2775
 	}
 	for rel, want := range wantModes {
 		if got := e2eHostMode(t, filepath.Join(sharedDir, filepath.FromSlash(rel))); got != want {

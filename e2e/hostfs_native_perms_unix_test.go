@@ -18,8 +18,12 @@ package e2e
 
 import (
 	"os"
+	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
+
+	"z.gfire.dev/gvx/internal/xsys/unix"
 )
 
 func e2eHostMode(t *testing.T, p string) uint32 {
@@ -45,4 +49,30 @@ func e2eHostGID(t *testing.T, p string) (int, bool) {
 		return 0, false
 	}
 	return int(st.Gid), true
+}
+
+func e2eSupportsNoFollowChmodZero(t *testing.T) bool {
+	t.Helper()
+	if runtime.GOOS == "darwin" {
+		return true
+	}
+	if runtime.GOOS == "android" {
+		return false
+	}
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(probe, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile(%q): %v", probe, err)
+	}
+	if err := os.Chmod(probe, 0o000); err != nil {
+		t.Fatalf("Chmod(%q, 0000): %v", probe, err)
+	}
+	dfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dir, err)
+	}
+	defer func() { _ = unix.Close(dfd) }()
+	err = unix.Fchmodat(dfd, "probe", 0o640, unix.AT_SYMLINK_NOFOLLOW)
+	_ = os.Chmod(probe, 0o600)
+	return err == nil
 }

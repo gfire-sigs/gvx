@@ -173,7 +173,9 @@ func (fd *regularFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Stat
 	}
 	e.info = info
 	if d.fs.ws.permMode == PermHost {
-		e.attr.Mode = e.attr.Mode&linux.S_IFMT | defaultPerm(info)
+		if d.tmpOf() == nil {
+			e.attr.Mode = e.attr.Mode&linux.S_IFMT | defaultPerm(info)
+		}
 		e.attr.UID = info.uid
 		e.attr.GID = info.gid
 	}
@@ -303,11 +305,30 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 	// As with Linux, writing clears the set-user-ID and set-group-ID bits.
 	if n > 0 {
 		if mode := uint32(ino.mode()); clearSUIDAndSGID(mode) != mode {
-			m := clearSUIDAndSGID(mode) & 0o7777
-			if err := d.setAttr(&m, nil, nil, fd.h); err != nil {
-				return 0, offset, err
+			needChmod := true
+			if d.fs.ws.permMode == PermHost {
+				if info, serr := fd.h.fstat(d.fs.ws.host); serr == nil {
+					hostMode := defaultPerm(info)
+					if clearSUIDAndSGID(hostMode) == hostMode {
+						needChmod = false
+						ino.attrMu.Lock()
+						ino.cur.info = info
+						if d.tmpOf() == nil {
+							ino.cur.attr.Mode = ino.cur.attr.Mode&linux.S_IFMT | hostMode
+						}
+						ino.attrMu.Unlock()
+					}
+				}
 			}
-			_ = d.refresh()
+			if needChmod {
+				m := clearSUIDAndSGID(mode) & 0o7777
+				if err := d.setAttr(&m, nil, nil, fd.h); err != nil {
+					return 0, offset, err
+				}
+				if d.fs.ws.permMode != PermHost {
+					_ = d.refresh()
+				}
+			}
 		}
 	}
 	if n > 0 && fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0 {

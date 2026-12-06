@@ -267,6 +267,10 @@ func TestEmbedderRulesAllowFchmodat2ForHostDirsOnly(t *testing.T) {
 			t.Fatalf("fchmodat2 dirfd matcher = %q, want NonNegativeFD", r)
 		}
 	}
+	modes := fchmodat2ArgReprs(t, rules, 2)
+	if len(modes) != 1 || !containsRepr(modes, seccomp.MaskedEqual(unix.S_ISUID, 0)) {
+		t.Fatalf("fchmodat2 mode matchers = %v, want MaskedEqual(S_ISUID, 0)", modes)
+	}
 	flags := fchmodat2ArgReprs(t, rules, 3)
 	if len(flags) != 1 || !containsRepr(flags, seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW)) {
 		t.Fatalf("fchmodat2 flags matchers = %v, want only AT_SYMLINK_NOFOLLOW", flags)

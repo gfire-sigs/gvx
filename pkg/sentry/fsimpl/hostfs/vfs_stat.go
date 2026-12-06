@@ -71,6 +71,20 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, mnt *vfs.
 		return err
 	}
 	d.inode.invalidateMeta()
+	if d.fs.ws.permMode == PermHost && h != nil {
+		if info, err := h.fstat(d.fs.ws.host); err == nil {
+			d.inode.attrMu.Lock()
+			d.inode.cur.info = info
+			if d.tmpOf() == nil {
+				d.inode.cur.attr.Mode = d.inode.cur.attr.Mode&linux.S_IFMT | defaultPerm(info)
+			}
+			d.inode.cur.attr.UID = info.uid
+			d.inode.cur.attr.GID = info.gid
+			d.inode.cur.attr.Ctime = info.ctime.UnixNano()
+			d.inode.attrMu.Unlock()
+			return nil
+		}
+	}
 	return d.refresh()
 }
 
@@ -156,27 +170,36 @@ func (d *dentry) isDead() bool {
 // dentry that no longer has a name updates the open handle (in PermHost mode)
 // and the inode snapshot that open files see.
 func (d *dentry) setAttr(mode, uid, gid *uint32, h *hostHandle) error {
-	if !d.isDead() {
-		rel := d.path()
-		hostMut := d.fs.ws.permMode == PermHost
-		if hostMut && !d.inode.isDir() {
-			d.inode.guestBegin()
-		}
-		err := d.fs.ws.setAttrWithHandle(rel, mode, uid, gid, h)
-		if hostMut && !d.inode.isDir() {
-			if h != nil {
-				h.guestEnd(d.inode)
-			} else {
-				d.inode.guestEndPath(rel)
-			}
-		}
-		if err != nil {
-			return translateHostError(err)
-		}
-		d.inode.invalidateMeta()
-		return nil
-	}
 	if d.fs.ws.permMode == PermHost && h != nil {
+		if d.tmpOf() != nil {
+			// Keep linkable O_TMPFILE (~gvx~tmp.*) at 0600 on disk until LinkAt;
+			// apply owner changes to the open handle and track sanitized mode in
+			// memory until linkTmp applies it before rename.
+			var info *hostInfo
+			if uid != nil || gid != nil {
+				d.inode.guestBegin()
+				st, err := d.fs.ws.setHandleAttr(h, nil, uid, gid)
+				h.guestEnd(d.inode)
+				if err != nil {
+					return translateHostError(err)
+				}
+				info = &st
+			}
+			d.inode.attrMu.Lock()
+			if info != nil {
+				d.inode.cur.info = *info
+				d.inode.cur.attr.UID = info.uid
+				d.inode.cur.attr.GID = info.gid
+				d.inode.cur.attr.Ctime = info.ctime.UnixNano()
+			} else {
+				d.inode.cur.attr.Ctime = time.Now().UnixNano()
+			}
+			if mode != nil {
+				d.inode.cur.attr.Mode = d.inode.cur.attr.Mode&linux.S_IFMT | sanitizeHostMode(*mode, false)
+			}
+			d.inode.attrMu.Unlock()
+			return nil
+		}
 		d.inode.guestBegin()
 		info, err := d.fs.ws.setHandleAttr(h, mode, uid, gid)
 		h.guestEnd(d.inode)
@@ -190,6 +213,28 @@ func (d *dentry) setAttr(mode, uid, gid *uint32, h *hostHandle) error {
 		d.inode.cur.attr.GID = info.gid
 		d.inode.cur.attr.Ctime = info.ctime.UnixNano()
 		d.inode.attrMu.Unlock()
+		return nil
+	}
+	if !d.isDead() {
+		rel := d.path()
+		hostMut := d.fs.ws.permMode == PermHost
+		if hostMut && !d.inode.isDir() {
+			d.inode.guestBegin()
+		}
+		err := d.fs.ws.setAttrWithHandle(rel, mode, uid, gid, h)
+		if hostMut {
+			if d.inode.isDir() {
+				d.fs.ws.watchNoteInode(d.inode)
+			} else if h != nil {
+				h.guestEnd(d.inode)
+			} else {
+				d.inode.guestEndPath(rel)
+			}
+		}
+		if err != nil {
+			return translateHostError(err)
+		}
+		d.inode.invalidateMeta()
 		return nil
 	}
 	d.inode.attrMu.Lock()

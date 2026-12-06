@@ -24,6 +24,11 @@ import (
 var hostUmaskMu sync.Mutex
 
 // hostProcessUmask returns the current host process file mode creation mask.
+// Non-Linux Unix hosts lack a lock-free query API, so this temporarily swaps
+// the process-wide mask to fail-closed 0077 while serialized by hostUmaskMu.
+// Concurrent goroutines outside hostProcessUmask that create host files during
+// CLI flag parsing could observe the transient 0077 mask; pkg/gvx never calls
+// syscall.Umask directly.
 func hostProcessUmask() uint32 {
 	hostUmaskMu.Lock()
 	defer hostUmaskMu.Unlock()

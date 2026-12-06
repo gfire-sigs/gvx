@@ -18,5 +18,6 @@ package e2e
 
 import "testing"
 
-func e2eHostMode(*testing.T, string) uint32     { return 0 }
-func e2eHostGID(*testing.T, string) (int, bool) { return 0, false }
+func e2eHostMode(*testing.T, string) uint32        { return 0 }
+func e2eHostGID(*testing.T, string) (int, bool)    { return 0, false }
+func e2eSupportsNoFollowChmodZero(*testing.T) bool { return false }

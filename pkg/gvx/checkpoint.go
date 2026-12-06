@@ -113,6 +113,7 @@ type ManifestMount struct {
 	Label           string               `json:"label,omitempty"`
 	SingleFile      bool                 `json:"single_file,omitempty"`
 	Ephemeral       bool                 `json:"ephemeral,omitempty"`
+	PermMode        HostPermMode         `json:"perm_mode,omitempty"`
 	VolumeLimit     *ManifestVolumeLimit `json:"volume_limit,omitempty"`
 }
 
@@ -335,6 +336,10 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 				label = sm.Mount.volumeLabel()
 			}
 		}
+		var permMode HostPermMode
+		if sm.Kind == MountBind && sm.PermMode == HostPermHost {
+			permMode = HostPermHost
+		}
 		out[i] = ManifestMount{
 			Type:            sm.Kind,
 			GuestPath:       sm.GuestPath,
@@ -344,6 +349,7 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 			Dynamic:         sm.dynamic,
 			Label:           label,
 			Ephemeral:       sm.Ephemeral,
+			PermMode:        permMode,
 			VolumeLimit:     volLimit,
 		}
 	}
