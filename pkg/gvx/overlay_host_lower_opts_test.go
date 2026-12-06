@@ -94,3 +94,26 @@ func TestOverlayHostLowerOpensWithModes(t *testing.T) {
 		})
 	}
 }
+
+func TestOverlayParsesScratch(t *testing.T) {
+	lower := t.TempDir()
+	m, err := ParseMount("type=overlay,src=" + lower + ",dst=/w,driver=hostfs,perms=host,scratch")
+	if err != nil {
+		t.Fatalf("ParseMount: %v", err)
+	}
+	if !m.Scratch {
+		t.Fatalf("ParseMount = %+v, want Scratch", m)
+	}
+	for _, spec := range []string{
+		"type=bind,src=" + lower + ",dst=/w,scratch",
+		"type=overlay,src=" + lower + ",dst=/w,driver=hostfs,scratch=1",
+		"type=overlay,src=" + lower + ",dst=/w,driver=hostfs,scratch,scratch",
+	} {
+		if _, err := ParseMount(spec); err == nil {
+			t.Errorf("ParseMount(%q) succeeded, want an error", spec)
+		}
+	}
+	if err := (Mount{Kind: MountBind, HostPath: lower, GuestPath: "/w", Scratch: true}).validate(); err == nil {
+		t.Error("validate(bind with Scratch) = nil, want an error")
+	}
+}

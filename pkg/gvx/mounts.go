@@ -249,6 +249,12 @@ type Mount struct {
 	// cannot be combined with MetaDir or SymlinkVirtual. Multiple mounts of
 	// the same host directory must agree on their effective PermMode.
 	PermMode HostPermMode
+
+	// Scratch, for a MountOverlay mount, grants the guest write permission
+	// everywhere in the overlay, since writes only reach the upper layer.
+	// Reads keep the lower layer's permissions, and new files belong to
+	// the guest user as usual.
+	Scratch bool
 }
 
 type cappedVolumeBinding struct {
@@ -409,6 +415,7 @@ func ParseMount(spec string) (Mount, error) {
 		metaDir       string
 		hasMetaDir    bool
 		readOnly      bool
+		scratch       bool
 	)
 	for _, field := range fields {
 		key, value, hasValue := strings.Cut(field, "=")
@@ -482,6 +489,14 @@ func ParseMount(spec string) (Mount, error) {
 			}
 			hasPerms = true
 			perms = val
+		case "scratch":
+			if scratch {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate scratch option", spec)
+			}
+			if hasValue {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: scratch takes no value", spec)
+			}
+			scratch = true
 		case "meta-dir":
 			if hasMetaDir {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate meta-dir option", spec)
@@ -518,6 +533,9 @@ func ParseMount(spec string) (Mount, error) {
 	if (hasVolSize || ephemeral) && MountDriver(driver) == DriverHostfs {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: size and ephemeral require driver=ext4lite", spec)
 	}
+	if scratch && kind != MountOverlay {
+		return Mount{}, fmt.Errorf("gvx: invalid mount %q: scratch needs type=overlay", spec)
+	}
 	if hasSymlinks || hasPerms || hasMetaDir {
 		switch kind {
 		case MountBind:
@@ -551,6 +569,7 @@ func ParseMount(spec string) (Mount, error) {
 		Ephemeral:   ephemeral,
 		MetaDir:     metaDir,
 		SymlinkMode: SymlinkMode(symlinks),
+		Scratch:     scratch,
 		PermMode:    HostPermMode(perms),
 	}
 	if hasVolSize {
@@ -1038,6 +1057,9 @@ func (m Mount) validate() error {
 	}
 	if m.TmpfsSizeBytes < 0 || (m.TmpfsSizeBytes > 0 && m.Kind != MountTmpfs && (m.Kind != MountOverlay || m.hasOverlayUpper())) {
 		return errors.New("TmpfsSizeBytes must be zero or positive and applies to tmpfs or ephemeral overlay mounts only")
+	}
+	if m.Scratch && m.Kind != MountOverlay {
+		return errors.New("Scratch applies to overlay mounts only")
 	}
 	if m.SizeBytes < 0 {
 		return errors.New("SizeBytes must be zero or positive")

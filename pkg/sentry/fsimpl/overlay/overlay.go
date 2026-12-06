@@ -96,6 +96,13 @@ type FilesystemOptions struct {
 	// default is an anonymous number. The root file system of a sandbox sets
 	// them to the number of its disk (see dirdev_xplat.go).
 	DirDevMajor, DirDevMinor uint32
+
+	// Scratch makes the overlay a private scratch area: write permission is
+	// granted on every file and directory, and the sticky bit does not limit
+	// removal, because writes only reach the upper layer. Read and execute
+	// checks and ownership are unchanged, so new files belong to their
+	// creator as usual.
+	Scratch bool
 }
 
 // filesystem implements vfs.FilesystemImpl.
@@ -1214,6 +1221,12 @@ func (d *dentry) WriteCount() *vfs.WriteCount {
 }
 
 func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if d.fs.opts.Scratch {
+		ats &^= vfs.MayWrite
+		if ats == 0 {
+			return nil
+		}
+	}
 	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.mode.Load()), d.accessACL.Load(), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load()))
 }
 
@@ -1281,6 +1294,9 @@ func (d *dentry) updateAfterSetStatLocked(opts *vfs.SetStatOptions) {
 }
 
 func (d *dentry) mayDelete(creds *auth.Credentials, child *dentry) error {
+	if d.fs.opts.Scratch {
+		return nil
+	}
 	return vfs.CheckDeleteSticky(
 		creds,
 		linux.FileMode(d.mode.Load()),
