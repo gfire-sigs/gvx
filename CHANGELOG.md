@@ -2,6 +2,18 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.33.10002026113000] - 2026-12-06
+
+This release exposes runtime tuning knobs for anonymous OCI image volume boot-time copies and removes a background hostfs test flake in `hostfs` call-counting tests.
+
+### Runtime Tunables and Test Stability
+
+- **Image volume copy tunables (`pkg/gvx`, `pkg/gvx/tuning`, `docs/cli.md`)** (#351):
+  - Adds `fs.image_volume.max_count`, `fs.image_volume.max_copy_bytes`, and `fs.image_volume.max_copy_entries` to override default anonymous image volume copy limits (64 volumes, 256 MiB, and 65,536 entries) via `--tune` or `GVX_TUNE_*` while still bounding copies by available sandbox memory.
+  - Reports clear `ENOSPC` errors when a copy exceeds either the configured copy limit or available memory.
+- **Deterministic hostfs call-counting tests (`pkg/sentry/fsimpl/hostfs`)** (#351):
+  - Configures `newCountEnv` with a one-hour metadata coalesce window and disabled orphan GC so background flushes do not perturb deterministic host-call assertions.
+
 ## [v0.32.10002026113000] - 2026-12-06
 
 This release accelerates macOS (`hvf`) and Windows (`whpx`) execution across VDSO timekeeping, memory reclamation, and context switching, eliminates macOS idle CPU storms, enables default `overlay2` support for `docker:dind`, adds read-only host lowers for `MountOverlay`, and introduces opt-in Unix host permission passthrough (`perms=host`) with per-sandbox `--umask`.
