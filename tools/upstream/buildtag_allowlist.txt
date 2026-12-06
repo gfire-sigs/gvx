@@ -173,6 +173,7 @@ seam pkg/sentry/socket/netstack/netstack.go
 # /sys/class/net and /sys/module/nf_conntrack (pkg/sentry/fsimpl/sys/netclass_xplat.go).
 # /sys/block, /sys/class/block, and /sys/dev/block list the disks of the sandbox
 # (pkg/sentry/fsimpl/sys/blockclass_xplat.go).
+# /sys/devices/system/node/node0/cpuN links each CPU (pkg/sentry/fsimpl/sys/numa_xplat.go).
 seam pkg/sentry/fsimpl/sys/sys.go
 # /proc/diskstats and /proc/partitions list the disks of the sandbox
 # (pkg/sentry/fsimpl/proc/diskstats_xplat.go).

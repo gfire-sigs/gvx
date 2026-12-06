@@ -17,10 +17,14 @@
 package systrap
 
 import (
+	"bytes"
+	"debug/elf"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/platform"
 )
 
 // TestDataCacheMaintenanceRuns runs the data cache operations that JIT
@@ -281,6 +285,61 @@ func TestAnonymousPageKeepsNonZeroSVCData(t *testing.T) {
 	if got, want := regAcc(r.ac), uint64(svc18)<<32|svc18; got != want {
 		t.Errorf("the guest read %#x at %#x, want the original words %#x", got, dataVA+0x400, want)
 	}
+}
+
+// TestELFCodeSectionPatchesNonZeroSVCAndPreservesData maps a 64-bit ARM64 ELF
+// page containing an SHF_EXECINSTR section at [0, 0x400) and a read-only data
+// section at [0x400, 0x800). It verifies that a non-zero `svc #0x18` inside
+// SHF_EXECINSTR is patched to trap to Sentry while the identical word in the
+// data section remains unpatched.
+func TestELFCodeSectionPatchesNonZeroSVCAndPreservesData(t *testing.T) {
+	const svc18 = 0xd4000301 // svc #0x18
+	img := buildTestELF64(
+		[]testELFProg{
+			{flags: elf.PF_R | elf.PF_X, off: 0x1000, vaddr: 0x1000, filesz: 0x800},
+		},
+		[]testELFSection{
+			{typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x1000, off: 0x1000, size: 0x400},
+			{typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC, addr: 0x1400, off: 0x1400, size: 0x400},
+		},
+	)
+	r := newRig(t, newPlatform(t))
+	// Inside .text ([0, 0x400)): load .rodata at codeVA+0x400 into x0, then
+	// run `mov x8, #39; svc #0x18` (must trap), then exit 93.
+	page := r.program(gLoadFrom(codeVA+0x400), gConst(8, 39), words(svc18), gSyscall(93))
+	copy(page[0x400:], words(svc18, svc18))
+	mm := &elfTestMM{
+		testMM: r.mm,
+		resolve: func(addr hostarch.Addr) platform.ExecImage {
+			if uint64(addr) != codeVA {
+				return platform.ExecImage{Kind: platform.MappingAnonymous}
+			}
+			return platform.ExecImage{
+				Kind:    platform.MappingFile,
+				Device:  1,
+				Inode:   99,
+				Offset:  0x1000,
+				File:    bytes.NewReader(img),
+				Release: func() {},
+			}
+		},
+	}
+	si, _, err := r.ctx.Switch(r.rctx, mm, r.ac, -1)
+	mustSyscall(t, si, err, 39, r.ac)
+	if got, want := regAcc(r.ac), uint64(svc18)<<32|svc18; got != want {
+		t.Errorf("rodata word at %#x = %#x, want unpatched %#x", codeVA+0x400, got, want)
+	}
+	si, _, err = r.ctx.Switch(r.rctx, mm, r.ac, -1)
+	mustSyscall(t, si, err, 93, r.ac)
+}
+
+type elfTestMM struct {
+	*testMM
+	resolve func(hostarch.Addr) platform.ExecImage
+}
+
+func (m *elfTestMM) ExecImageAt(_ context.Context, addr hostarch.Addr) platform.ExecImage {
+	return m.resolve(addr)
 }
 
 // TestPrivilegedOp02MRSRaisesSIGILL verifies that an op0=2 debug MRS does not

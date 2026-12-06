@@ -23,11 +23,11 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 )
 
-// withNodeCPULinks adds a link cpuN -> ../../cpu/cpuN to the entries of
-// /sys/devices/system/node/node0 for each of the cores CPUs, as
-// drivers/base/node.c:register_cpu_under_node() does. cAdvisor counts these
-// links to find the CPUs of the machine. A node directory without them makes
-// the kubelet report a CPU capacity of 0, so no pod that requests CPU can run.
+// withNodeCPULinks adds a cpuN symlink targeting ../../cpu/cpuN to the entries
+// of /sys/devices/system/node/node0 for each of the cores CPUs, matching
+// drivers/base/node.c:register_cpu_under_node(). cAdvisor counts these links to
+// discover the CPUs of the machine. Without them, the kubelet reports zero CPU
+// capacity and pods requesting CPU remain Pending.
 func (fs *filesystem) withNodeCPULinks(ctx context.Context, creds *auth.Credentials, cores uint, entries map[string]kernfs.Inode) map[string]kernfs.Inode {
 	for i := range cores {
 		name := "cpu" + strconv.FormatUint(uint64(i), 10)

@@ -262,11 +262,12 @@ func (as *AddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 		return
 	}
 	as.p.tablesMu.RLock()
-	defer as.p.tablesMu.RUnlock()
 	if as.p.tablesFreed {
+		as.p.tablesMu.RUnlock()
 		return
 	}
 	if err := as.alloc.Reserve(ptSplitReserve); err != nil {
+		as.p.tablesMu.RUnlock()
 		log.Warningf("whpx: %v", err)
 		panic(fmt.Sprintf("whpx: cannot reserve page tables to unmap guest memory: %v", err))
 	}
@@ -274,6 +275,7 @@ func (as *AddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	if removed || as.alloc.Quarantined() > 0 {
 		as.invalidate()
 	}
+	as.p.tablesMu.RUnlock()
 	dropped := as.regions.ClearRange(start, end)
 	as.p.mem.releaseRegions(dropped)
 }

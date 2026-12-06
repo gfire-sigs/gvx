@@ -72,6 +72,7 @@ func newSystemTree(t *testing.T, cores uint) *systemTree {
 		tree.root.DecRef(ctx)
 		mnt.DecRef(ctx)
 		fs.VFSFilesystem().DecRef(ctx)
+		vfsObj.Release(ctx)
 	})
 	return tree
 }

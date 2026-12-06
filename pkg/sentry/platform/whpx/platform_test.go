@@ -17,6 +17,7 @@ package whpx
 import (
 	"errors"
 	"runtime"
+	"sync"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -207,17 +208,92 @@ func TestReleaseAfterCloseLeavesFreedTablesAlone(t *testing.T) {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Fatalf("Release after Close walked the freed page tables: %v", r)
+				t.Fatalf("Unmap or Release after Close walked the freed page tables: %v", r)
 			}
 		}()
+		as.Unmap(0x400000, 2*pageSize)
+		if err := as.mapHost(0x400000, mustHost(t, fb, 1), hostarch.ReadWrite); !errors.Is(err, errClosed) {
+			t.Errorf("mapHost after Close = %v, want %v", err, errClosed)
+		}
+		if _, err := p.NewAddressSpace(platformASOptions); !errors.Is(err, errClosed) {
+			t.Errorf("NewAddressSpace after Close = %v, want %v", err, errClosed)
+		}
 		as.Release()
 	}()
+	assertFreedPoisoned(t, fb)
+}
+
+func assertFreedPoisoned(t *testing.T, fb *fakeBackend) {
+	t.Helper()
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
 	for _, mem := range fb.freed {
 		for i, b := range mem {
 			if b != freedPoison {
-				t.Fatalf("Release after Close wrote %#x at offset %#x of freed host memory", b, i)
+				t.Fatalf("post-Close operation wrote %#x at offset %#x of freed host memory", b, i)
 			}
 		}
+	}
+}
+
+// TestCloseConcurrentWithAddressSpaceOps races Platform.Close against
+// concurrent NewAddressSpace, mapHost, Unmap, and Release calls with poisoned
+// freed table slabs so any post-teardown read or write fails immediately.
+func TestCloseConcurrentWithAddressSpaceOps(t *testing.T) {
+	for range 20 {
+		fb := newFakeBackend()
+		fb.poisonFreed = true
+		p, err := newPlatform(fb, testOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const workers = 4
+		spaces := make([]*AddressSpace, workers)
+		hosts := make([][]byte, workers)
+		for i := range workers {
+			asI, err := p.NewAddressSpace(platformASOptions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spaces[i] = asI.(*AddressSpace)
+			hosts[i] = mustHost(t, fb, 2)
+			if err := spaces[i].mapHost(0x400000, hosts[i], hostarch.ReadWrite); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(as *AddressSpace, h []byte) {
+				defer wg.Done()
+				<-start
+				_ = as.mapHost(0x600000, h, hostarch.ReadWrite)
+				as.Unmap(0x400000, pageSize)
+				as.Release()
+			}(spaces[i], hosts[i])
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if asI, err := p.NewAddressSpace(platformASOptions); err == nil {
+				asI.Release()
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := p.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+		assertFreedPoisoned(t, fb)
 	}
 }
 
