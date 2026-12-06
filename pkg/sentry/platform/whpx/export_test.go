@@ -40,12 +40,15 @@ const (
 	CommOffRootForTest       = commOffRoot
 	CommOffExitReasonForTest = commOffExitReason
 	CommOffFlagsForTest      = commOffFlags
+	CommOffGSBaseForTest     = commOffGSBase
 	CommTSSOffForTest        = commTSSOff
 	CommTSSSizeForTest       = commTSSSize
 	CommStackTopForTest      = commStackTop
 	FlagReloadRootForTest    = flagReloadRoot
 	FlagFullRestoreForTest   = flagFullRestore
 	FlagICacheSyncForTest    = flagICacheSync
+	FlagLoadFSBaseForTest    = flagLoadFSBase
+	FlagLoadGSBaseForTest    = flagLoadGSBase
 
 	A64VectorSlotsForTest    = a64VectorSlots
 	A64VectorSlotSizeForTest = a64VectorSlotSize
@@ -81,9 +84,10 @@ const (
 )
 
 var (
-	A64TCRForTest          = a64TCR
-	BuildA64StubsForTest   = buildA64Stubs
-	BuildX64StubsForTest   = buildX64Stubs
-	OverlayCommPageForTest = overlayCommPage
-	X64InitTSSForTest      = x64InitTSS
+	A64TCRForTest                   = a64TCR
+	BuildA64StubsForTest            = buildA64Stubs
+	BuildX64StubsForTest            = buildX64Stubs
+	BuildX64StubsWithOptionsForTest = buildX64StubsWithOptions
+	OverlayCommPageForTest          = overlayCommPage
+	X64InitTSSForTest               = x64InitTSS
 )

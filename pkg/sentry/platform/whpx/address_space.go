@@ -64,22 +64,13 @@ type AddressSpace struct {
 
 	// dead is true after Release. A Switch on a released address space fails.
 	dead atomic.Bool
-
-	// execGen counts mappings with execute permission. The arm64 stub
-	// invalidates the instruction cache when it changes.
-	execGen atomic.Uint64
-
-	// activeMu guards active, the processors that run this address space.
-	activeMu sync.Mutex
-	active   map[*vcpu]struct{}
 }
 
 func newAddressSpace(p *Platform) (*AddressSpace, error) {
 	as := &AddressSpace{
-		p:      p,
-		id:     p.nextASID.Add(1),
-		alloc:  newPTAllocator(p.pool),
-		active: make(map[*vcpu]struct{}),
+		p:     p,
+		id:    p.nextASID.Add(1),
+		alloc: newPTAllocator(p.pool),
 	}
 	p.tablesMu.RLock()
 	defer p.tablesMu.RUnlock()
@@ -96,15 +87,11 @@ func newAddressSpace(p *Platform) (*AddressSpace, error) {
 
 // addActive records that v may execute this address space.
 func (as *AddressSpace) addActive(v *vcpu) {
-	as.activeMu.Lock()
-	as.active[v] = struct{}{}
-	as.activeMu.Unlock()
+	v.curAS.Store(as)
 }
 
 func (as *AddressSpace) removeActive(v *vcpu) {
-	as.activeMu.Lock()
-	delete(as.active, v)
-	as.activeMu.Unlock()
+	v.curAS.Store(nil)
 }
 
 // invalidate makes every processor of the address space discard its cached
@@ -112,12 +99,15 @@ func (as *AddressSpace) removeActive(v *vcpu) {
 // page-table pages that the last change freed. The caller holds mu.
 func (as *AddressSpace) invalidate() {
 	as.gen.Add(1)
-	as.activeMu.Lock()
-	vps := make([]*vcpu, 0, len(as.active))
-	for v := range as.active {
-		vps = append(vps, v)
+	var buf [maxVPs]*vcpu
+	vps := buf[:0]
+	as.p.mu.Lock()
+	for _, v := range as.p.vps {
+		if v.curAS.Load() == as {
+			vps = append(vps, v)
+		}
 	}
-	as.activeMu.Unlock()
+	as.p.mu.Unlock()
 	for _, v := range vps {
 		v.kickAndWait()
 	}
@@ -238,7 +228,7 @@ func (as *AddressSpace) installLocked(addr hostarch.Addr, runs []gpaRun, at host
 		va += r.Size
 	}
 	if at.Execute {
-		as.execGen.Add(1)
+		as.p.icGen.Add(1)
 	}
 	if replaced || as.alloc.Quarantined() > 0 {
 		as.invalidate()
@@ -291,7 +281,6 @@ func (as *AddressSpace) Release() {
 	as.dead.Store(true)
 	as.p.tablesMu.RLock()
 	if !as.p.tablesFreed {
-		as.pt.Unmap(0, uintptr(as.p.maxUser()))
 		as.invalidate()
 		as.forgetIdleRoots()
 		as.alloc.Drain()

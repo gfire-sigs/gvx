@@ -74,6 +74,10 @@ type Options struct {
 	// that they do not depend on the CPU of the host.
 	xsaveLayout *xsaveLayout
 	fpLimit     int
+
+	// skipHaltProbe disables the startup HLT auto-advance probe in fake-backend
+	// tests that do not script onRun before newPlatform returns.
+	skipHaltProbe bool
 }
 
 // errClosed reports a Switch or an address space operation on a closed
@@ -90,6 +94,17 @@ type Platform struct {
 	arm64   bool
 	vpCount int
 	info    partitionInfo
+
+	// fsgsbase reports that amd64 guests run with CR4.FSGSBASE enabled so the
+	// stubs save and restore user FS_BASE and GS_BASE without hypervisor calls.
+	fsgsbase bool
+
+	// haltAutoResume reports that the startup HLT; HLT probe confirmed WHP
+	// resumes past HLT without WHvSetVirtualProcessorRegisters on RIP or
+	// InternalActivityState. haltExitAtInsn records whether WHP reports
+	// VpContext.Rip at HLT rather than HLT+1 on halt exits.
+	haltAutoResume bool
+	haltExitAtInsn bool
 
 	// vec is the vector state of amd64 guests.
 	vec guestVector
@@ -109,6 +124,11 @@ type Platform struct {
 	// number, not a pointer, to find out whether the last address space it
 	// ran is the current one.
 	nextASID atomic.Uint64
+
+	// icGen counts executable Stage-1 mappings across the partition on arm64.
+	// icFlushed records the highest icGen already broadcast by IC IALLUIS.
+	icGen     atomic.Uint64
+	icFlushed atomic.Uint64
 
 	// mu guards the fields below and the busy flag of every vcpu.
 	mu       sync.Mutex
@@ -240,16 +260,18 @@ func newPlatform(be backend, opts Options) (p *Platform, err error) {
 	}
 	gpaBits := selectGPABits(arm64, info.physicalAddressBits, cpuPABits)
 	p = &Platform{
-		be:      be,
-		opts:    opts,
-		arm64:   arm64,
-		vpCount: int(info.vpCount),
-		info:    info,
-		vec:     vec,
-		fpSize:  fpSize,
-		gpaBits: gpaBits,
-		gpaEnd:  uint64(1) << gpaBits,
+		be:       be,
+		opts:     opts,
+		arm64:    arm64,
+		fsgsbase: !arm64 && feats.fsgsbaseSupport && hostSupportsFSGSBase(),
+		vpCount:  int(info.vpCount),
+		info:     info,
+		vec:      vec,
+		fpSize:   fpSize,
+		gpaBits:  gpaBits,
+		gpaEnd:   uint64(1) << gpaBits,
 	}
+	p.icGen.Store(1)
 	p.cond = sync.NewCond(&p.mu)
 	defer func() {
 		if err != nil {
@@ -268,35 +290,67 @@ func newPlatform(be backend, opts Options) (p *Platform, err error) {
 	p.gpa = newGPAAllocator(gpaWindowBase, gpaTableEnd)
 	p.mem = newMemoryMap(be, gpaTableEnd, p.gpaEnd)
 	p.pool = newPTPool(be, p.gpa)
-	p.kernel, err = buildKernelRegion(be, p.gpa, p.pool, arm64, p.vpCount)
+	p.kernel, err = buildKernelRegion(be, p.gpa, p.pool, arm64, p.fsgsbase, p.vpCount)
 	if err != nil {
 		return p, fmt.Errorf("whpx: build kernel region: %w", err)
 	}
 	for i := p.vpCount - 1; i >= 0; i-- {
 		p.freeIdx = append(p.freeIdx, uint32(i))
 	}
-	if !arm64 {
-		// Bring-up checks the XSAVE layout that the hypervisor reports. A
-		// probe now makes New fail on a mismatch, so the caller can choose
-		// another platform before any guest runs.
-		v, err := newVP(p, 0)
+	if !arm64 && len(p.freeIdx) > 0 {
+		// Bring-up checks the XSAVE layout that the hypervisor reports, and
+		// probes HLT auto-advance. Keep VP 0 alive in p.vps so the first
+		// Switch avoids recreating it.
+		n := len(p.freeIdx)
+		index := p.freeIdx[n-1]
+		p.freeIdx = p.freeIdx[:n-1]
+		v, err := newVP(p, index)
 		if err != nil {
+			p.freeIdx = append(p.freeIdx, index)
 			return p, err
 		}
-		if err := v.destroy(); err != nil {
-			return p, err
+		if !opts.skipHaltProbe {
+			if p.probeHaltAutoResume(v) {
+				if err := v.destroy(); err != nil {
+					p.freeIdx = append(p.freeIdx, index)
+					return p, err
+				}
+				v, err = newVP(p, index)
+				if err != nil {
+					p.freeIdx = append(p.freeIdx, index)
+					return p, err
+				}
+			}
 		}
+		p.vps = append(p.vps, v)
 	}
 	return p, nil
 }
 
-// teardown releases the resources of a platform that has no virtual
-// processor in the hypervisor any more.
+// noteICFlushed advances icFlushed to at least gen after IC IALLUIS completes.
+func (p *Platform) noteICFlushed(gen uint64) {
+	for {
+		cur := p.icFlushed.Load()
+		if cur >= gen {
+			return
+		}
+		if p.icFlushed.CompareAndSwap(cur, gen) {
+			return
+		}
+	}
+}
+
+// teardown releases the resources of a platform whose virtual processors are
+// stopped. Any remaining virtual processors are deleted before the partition.
 func (p *Platform) teardown() error {
 	p.tablesMu.Lock()
 	p.tablesFreed = true
 	p.tablesMu.Unlock()
 	var errs []error
+	for _, v := range p.vps {
+		errs = append(errs, v.destroy())
+	}
+	p.vps = nil
 	if p.mem != nil {
 		errs = append(errs, p.mem.close())
 	}
@@ -336,6 +390,7 @@ func (p *Platform) Close() error {
 	for p.anyBusy(vps) {
 		p.cond.Wait()
 	}
+	p.vps = nil
 	p.mu.Unlock()
 
 	var errs []error
@@ -370,13 +425,15 @@ func (*Platform) HaveGlobalMemoryBarrier() bool { return true }
 // because they access guest memory for system calls in progress.
 //
 // WHY: WHvCancelRunVirtualProcessor makes a running processor exit to the host
-// and the documentation promises no memory ordering for it. The order comes from
-// runMu. leave and enter lock and unlock it, and each of those is a full barrier
-// on the thread that runs the processor. kickAndWait reads inGuest under the
-// same mutex, so either it sees the processor outside the guest and the later
-// enter follows the call, or it waits for a leave that follows the call. The
-// wait is longer than a barrier needs, because a cancel in user mode ends
-// Switch with ErrContextInterrupt and the kernel runs the task again.
+// and the documentation promises no memory ordering for it. The order comes
+// from lock-free atomic operations on inGuest and epoch: enter executes
+// inGuest.Swap(true) (full barrier), leave executes inGuest.Store(false)
+// followed by epoch.Add(1) (full barrier), and kickAndWait loads inGuest and
+// epoch. Either kickAndWait observes the processor outside the guest and any
+// later enter follows this call, or it waits until epoch advances on a leave
+// that follows this call. The wait is longer than a barrier needs, because a
+// cancel in user mode ends Switch with ErrContextInterrupt and the kernel runs
+// the task again.
 func (p *Platform) GlobalMemoryBarrier() error {
 	p.be.flushProcessWriteBuffers()
 	p.mu.Lock()

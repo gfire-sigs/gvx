@@ -29,15 +29,21 @@ func limitVPs(p *Platform, n int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.vpCount = n
-	p.freeIdx = p.freeIdx[len(p.freeIdx)-n:]
+	rem := max(n-len(p.vps), 0)
+	p.freeIdx = p.freeIdx[len(p.freeIdx)-rem:]
 }
 
 func TestAcquireCreatesProcessorsLazilyUpToTheLimit(t *testing.T) {
 	fb := newFakeBackend()
 	p := newTestPlatform(t, fb, Options{})
 	limitVPs(p, 2)
-	if len(fb.vps) != 0 {
-		t.Fatalf("%d processors exist before the first Switch", len(fb.vps))
+	wantInitial := 0
+	if !p.arm64 {
+		// amd64 retains probe VP 0 from startup.
+		wantInitial = 1
+	}
+	if len(fb.vps) != wantInitial {
+		t.Fatalf("%d processors exist before the first Switch, want %d", len(fb.vps), wantInitial)
 	}
 	a, err := p.acquire(newContext(p))
 	if err != nil {
@@ -110,7 +116,21 @@ func TestAcquirePrefersTheLastProcessor(t *testing.T) {
 func TestFailedProcessorCreationReturnsTheIndex(t *testing.T) {
 	fb := newFakeBackend()
 	p := newTestPlatform(t, fb, Options{})
-	limitVPs(p, 1)
+	base := len(fb.vps)
+	limitVPs(p, base+1)
+	var held []*vcpu
+	for range base {
+		v, err := p.acquire(newContext(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, v)
+	}
+	defer func() {
+		for _, v := range held {
+			p.release(v)
+		}
+	}()
 	boom := errors.New("create vp boom")
 	fb.vpErr = func(uint32) error { return boom }
 	if _, err := p.acquire(newContext(p)); !errors.Is(err, boom) {
@@ -121,8 +141,8 @@ func TestFailedProcessorCreationReturnsTheIndex(t *testing.T) {
 	if err != nil || v == nil {
 		t.Fatalf("the index was lost after a failed creation: %v", err)
 	}
-	if len(fb.vps) != 1 {
-		t.Errorf("%d processors exist", len(fb.vps))
+	if len(fb.vps) != base+1 {
+		t.Errorf("%d processors exist, want %d", len(fb.vps), base+1)
 	}
 	p.release(v)
 }
@@ -130,14 +150,28 @@ func TestFailedProcessorCreationReturnsTheIndex(t *testing.T) {
 func TestFailedBringUpDeletesTheProcessor(t *testing.T) {
 	fb := newFakeBackend()
 	p := newTestPlatform(t, fb, Options{})
-	limitVPs(p, 1)
+	base := len(fb.vps)
+	limitVPs(p, base+1)
+	var held []*vcpu
+	for range base {
+		v, err := p.acquire(newContext(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, v)
+	}
+	defer func() {
+		for _, v := range held {
+			p.release(v)
+		}
+	}()
 	boom := errors.New("set registers boom")
 	fb.setErr = func(uint32) error { return boom }
 	if _, err := p.acquire(newContext(p)); !errors.Is(err, boom) {
 		t.Fatalf("acquire returned %v", err)
 	}
-	if len(fb.vps) != 0 {
-		t.Errorf("a processor that failed bring-up stays in the partition")
+	if len(fb.vps) != base {
+		t.Errorf("a processor that failed bring-up stays in the partition (%d vs %d)", len(fb.vps), base)
 	}
 }
 
@@ -186,8 +220,24 @@ func TestKickAndWaitReSendsALostCancel(t *testing.T) {
 func TestAcquireSerializesProcessorCreationInOrder(t *testing.T) {
 	fb := newFakeBackend()
 	p := newTestPlatform(t, fb, Options{processors: 4})
+	base := len(fb.vps)
+	held := make([]*vcpu, base)
+	for i := range held {
+		v, err := p.acquire(newContext(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held[i] = v
+	}
+	defer func() {
+		for _, v := range held {
+			if v != nil {
+				p.release(v)
+			}
+		}
+	}()
 
-	const workers = 4
+	workers := 4 - base
 	firstEntered := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	var releaseOnce sync.Once
@@ -266,7 +316,10 @@ func TestAcquireSerializesProcessorCreationInOrder(t *testing.T) {
 	if peak := maxInFlight.Load(); peak != 1 {
 		t.Fatalf("max concurrent createVP calls = %d, want 1", peak)
 	}
-	wantOrder := []uint32{0, 1, 2, 3}
+	wantOrder := make([]uint32, workers)
+	for i := range wantOrder {
+		wantOrder[i] = uint32(base + i)
+	}
 	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("createVP index order = %v, want %v", order, wantOrder)
 	}
@@ -278,6 +331,24 @@ func TestCloseWaitsForInFlightProcessorCreation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	base := len(fb.vps)
+	held := make([]*vcpu, base)
+	for i := range held {
+		v, err := p.acquire(newContext(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held[i] = v
+	}
+	releaseHeld := func() {
+		for i, v := range held {
+			if v != nil {
+				p.release(v)
+				held[i] = nil
+			}
+		}
+	}
+	defer releaseHeld()
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -297,6 +368,8 @@ func TestCloseWaitsForInFlightProcessorCreation(t *testing.T) {
 		acqErr <- err
 	}()
 	<-entered
+	// Release pre-existing VPs so Close waits exclusively on the in-flight createVP.
+	releaseHeld()
 
 	closeErr := make(chan error, 1)
 	go func() {
@@ -353,7 +426,24 @@ func TestCloseWaitsForInFlightProcessorCreation(t *testing.T) {
 
 func TestAcquireWaiterRetriesIndexAfterFailedCreation(t *testing.T) {
 	fb := newFakeBackend()
-	p := newTestPlatform(t, fb, Options{processors: 2})
+	p := newTestPlatform(t, fb, Options{processors: 3})
+	base := len(fb.vps)
+	limitVPs(p, base+2)
+	held := make([]*vcpu, base)
+	for i := range held {
+		v, err := p.acquire(newContext(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held[i] = v
+	}
+	defer func() {
+		for _, v := range held {
+			if v != nil {
+				p.release(v)
+			}
+		}
+	}()
 
 	boom := errors.New("transient createVP failure")
 	firstEntered := make(chan struct{})
@@ -437,7 +527,7 @@ func TestAcquireWaiterRetriesIndexAfterFailedCreation(t *testing.T) {
 	if r2.err != nil || r2.v == nil {
 		t.Fatalf("second acquire = (%v, %v), want valid vcpu", r2.v, r2.err)
 	}
-	if r2.v.index != 0 {
-		t.Fatalf("retried processor index = %d, want 0", r2.v.index)
+	if r2.v.index != uint32(base) {
+		t.Fatalf("retried processor index = %d, want %d", r2.v.index, base)
 	}
 }

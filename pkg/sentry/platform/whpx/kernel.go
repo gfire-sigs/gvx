@@ -55,7 +55,7 @@ const kernelPageCount = hvcommon.KernelTablePages
 
 // buildKernelRegion creates the shared kernel mappings for slots virtual
 // processors.
-func buildKernelRegion(be backend, gpa *gpaAllocator, pool *ptPool, arm64 bool, slots int) (kr *kernelRegion, err error) {
+func buildKernelRegion(be backend, gpa *gpaAllocator, pool *ptPool, arm64, fsgsbase bool, slots int) (kr *kernelRegion, err error) {
 	kr = &kernelRegion{layout: newKernelLayout(arm64), slots: slots}
 	defer func() {
 		if err != nil {
@@ -67,7 +67,7 @@ func buildKernelRegion(be backend, gpa *gpaAllocator, pool *ptPool, arm64 bool, 
 	if arm64 {
 		kr.a64, err = buildA64Stubs()
 	} else {
-		kr.x64, err = buildX64Stubs(kr.layout.base)
+		kr.x64, err = buildX64StubsWithOptions(kr.layout.base, fsgsbase)
 	}
 	if err != nil {
 		return kr, err

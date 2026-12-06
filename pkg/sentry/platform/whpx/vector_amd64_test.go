@@ -122,8 +122,8 @@ func TestNewConfiguresThePartitionWithTheSelectedFeatures(t *testing.T) {
 	if fb.cfg.clearProcFeatures != 0 {
 		t.Errorf("an AVX partition hides ProcessorFeatures %#x", fb.cfg.clearProcFeatures)
 	}
-	if len(fb.vps) != 0 || fb.created != 1 {
-		t.Errorf("after New, %d processors exist and %d were created; want the probe processor deleted", len(fb.vps), fb.created)
+	if len(fb.vps) != 1 || fb.created != 1 {
+		t.Errorf("after New, %d processors exist and %d were created; want retained probe processor 0", len(fb.vps), fb.created)
 	}
 }
 

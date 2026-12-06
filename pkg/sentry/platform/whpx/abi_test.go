@@ -93,6 +93,7 @@ func TestExitReasonsMatchTheHeader(t *testing.T) {
 		{"Avx512Fp16Support", xsaveFeatAvx512Fp16, 1 << 25}, {"AmxTileSupport", xsaveFeatAmxTile, 1 << 27},
 		{"AvxVnniSupport", xsaveFeatAvxVnni, 1 << 30}, {"AmxFp16Support", xsaveFeatAmxFp16, 1 << 37},
 		{"XopSupport", procFeatXop, 1 << 6}, {"Fma4Support", procFeatFma4, 1 << 19}, {"F16CSupport", procFeatF16C, 1 << 20},
+		{"RdWrFsGsSupport", procFeatRdWrFsGs, 1 << 22},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s is %#x, the header says %#x", c.name, c.got, c.want)
@@ -126,6 +127,7 @@ func TestCommPageOffsets(t *testing.T) {
 		{"Root", unsafe.Offsetof(c.Root), commOffRoot},
 		{"ExitReason", unsafe.Offsetof(c.ExitReason), commOffExitReason},
 		{"Flags", unsafe.Offsetof(c.Flags), commOffFlags},
+		{"GSBase", unsafe.Offsetof(c.GSBase), commOffGSBase},
 		{"TSS", unsafe.Offsetof(c.TSS), commTSSOff},
 		{"size", commPageSize, pageSize},
 	} {

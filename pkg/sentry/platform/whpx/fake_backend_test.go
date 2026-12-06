@@ -87,10 +87,11 @@ type fakeBackend struct {
 	// xsaveSetErr fails setXsave.
 	xsaveSetErr error
 
-	mapErr   func(gpa uint64) error
-	unmapErr func(gpa uint64) error
-	getErr   func(index uint32) error
-	setErr   func(index uint32) error
+	mapErr     func(gpa uint64) error
+	unmapErr   func(gpa uint64) error
+	getErr     func(index uint32) error
+	setErr     func(index uint32) error
+	onGetXsave func(index uint32) error
 
 	mapped     map[uint64]fakeMapping
 	mapCalls   int
@@ -441,6 +442,14 @@ func (fb *fakeBackend) setRegs(index uint32, b *regBatch) error {
 
 func (fb *fakeBackend) getXsave(index uint32, buf []byte) (int, error) {
 	fb.mu.Lock()
+	hook := fb.onGetXsave
+	fb.mu.Unlock()
+	if hook != nil {
+		if err := hook(index); err != nil {
+			return 0, err
+		}
+	}
+	fb.mu.Lock()
 	defer fb.mu.Unlock()
 	vp, ok := fb.vps[index]
 	if !ok {
@@ -582,7 +591,7 @@ func writeStubExit(buf []byte, pc uint64) {
 // testOptions selects the vector state from the test layout, not from the CPU
 // of the host.
 func testOptions() Options {
-	return Options{xsaveLayout: testXsaveLayout(), fpLimit: sentryFPLimit()}
+	return Options{xsaveLayout: testXsaveLayout(), fpLimit: sentryFPLimit(), skipHaltProbe: true}
 }
 
 // newTestPlatform builds a platform on a fake backend and closes it at the
@@ -597,6 +606,7 @@ func newTestPlatform(t testing.TB, fb *fakeBackend, opts Options) *Platform {
 	if opts.xsaveLayout == nil {
 		opts.xsaveLayout, opts.fpLimit = testXsaveLayout(), sentryFPLimit()
 	}
+	opts.skipHaltProbe = true
 	p, err := newPlatform(fb, opts)
 	if err != nil {
 		t.Fatalf("newPlatform: %v", err)

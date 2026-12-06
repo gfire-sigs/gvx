@@ -20,9 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -99,6 +99,14 @@ const hvStatusAccessDenied = 0xc0350006
 type winBackend struct {
 	partition uintptr
 
+	// Pre-resolved WinHvPlatform.dll and kernel32.dll entry points for the
+	// hot Switch path so every call avoids LazyProc.Find overhead.
+	runAddr     uintptr
+	cancelAddr  uintptr
+	getRegsAddr uintptr
+	setRegsAddr uintptr
+	flushAddr   uintptr
+
 	// activityDenied is set after the hypervisor refused a write to
 	// WHvRegisterInternalActivityState. A hosted Windows runner (nested
 	// virtualization) refuses it, and then WHP resumes the processor after an
@@ -107,31 +115,33 @@ type winBackend struct {
 	activityDenied atomic.Bool
 }
 
-// withoutActivityState returns the batch without WHvRegisterInternalActivityState.
-func withoutActivityState(names []uint32, vals []byte) ([]uint32, []byte) {
-	outNames := make([]uint32, 0, len(names))
-	outVals := make([]byte, 0, len(vals))
-	for i, name := range names {
-		if name == whvRegInternalActivityState {
-			continue
-		}
-		outNames = append(outNames, name)
-		outVals = append(outVals, vals[i*regValueSize:(i+1)*regValueSize]...)
-	}
-	return outNames, outVals
-}
-
 func isAccessDenied(err error) bool {
 	var he *hresultError
 	return errors.As(err, &he) && he.hr == hvStatusAccessDenied
 }
 
-// newBackend loads WinHvPlatform.dll.
+// newBackend loads WinHvPlatform.dll and resolves hot-path entry points.
 func newBackend() (backend, error) {
 	if err := modWinHvPlatform.Load(); err != nil {
 		return nil, fmt.Errorf("%w: load WinHvPlatform.dll: %v", ErrUnsupported, err)
 	}
-	return &winBackend{}, nil
+	b := &winBackend{}
+	if err := procRunVirtualProcessor.Find(); err == nil {
+		b.runAddr = procRunVirtualProcessor.Addr()
+	}
+	if err := procCancelRunVP.Find(); err == nil {
+		b.cancelAddr = procCancelRunVP.Addr()
+	}
+	if err := procGetVPRegisters.Find(); err == nil {
+		b.getRegsAddr = procGetVPRegisters.Addr()
+	}
+	if err := procSetVPRegisters.Find(); err == nil {
+		b.setRegsAddr = procSetVPRegisters.Addr()
+	}
+	if err := procFlushProcessWriteBuffers.Find(); err == nil {
+		b.flushAddr = procFlushProcessWriteBuffers.Addr()
+	}
+	return b, nil
 }
 
 // getCapability reads a capability into buf.
@@ -170,6 +180,10 @@ func (b *winBackend) features() (hostFeatures, error) {
 	}
 	if err := getCapability(capCodeXsaveFeatures, unsafe.Pointer(&f.xsaveFeatures), 8); err != nil {
 		return f, err
+	}
+	var procFeats uint64
+	if err := getCapability(capCodeProcessorFeatures, unsafe.Pointer(&procFeats), 8); err == nil {
+		f.fsgsbaseSupport = procFeats&procFeatRdWrFsGs != 0
 	}
 	return f, nil
 }
@@ -327,21 +341,49 @@ func (b *winBackend) run(index uint32, exit []byte) error {
 	if runtime.GOARCH == "arm64" {
 		size = exitCtxSizeA64
 	}
+	if b.runAddr != 0 {
+		hr, _, _ := syscall.SyscallN(b.runAddr, b.partition, uintptr(index), uintptr(unsafe.Pointer(&exit[0])), uintptr(size))
+		runtime.KeepAlive(exit)
+		if hresultFailed(hr) {
+			return &hresultError{op: "WHvRunVirtualProcessor", hr: uint32(hr)}
+		}
+		return nil
+	}
 	return call(procRunVirtualProcessor, "WHvRunVirtualProcessor",
 		b.partition, uintptr(index), uintptr(unsafe.Pointer(&exit[0])), uintptr(size))
 }
 
 func (b *winBackend) cancel(index uint32) error {
+	if b.cancelAddr != 0 {
+		hr, _, _ := syscall.SyscallN(b.cancelAddr, b.partition, uintptr(index), 0)
+		if hresultFailed(hr) {
+			return &hresultError{op: "WHvCancelRunVirtualProcessor", hr: uint32(hr)}
+		}
+		return nil
+	}
 	return call(procCancelRunVP, "WHvCancelRunVirtualProcessor", b.partition, uintptr(index), 0)
 }
 
 func (b *winBackend) flushProcessWriteBuffers() {
+	if b.flushAddr != 0 {
+		syscall.SyscallN(b.flushAddr)
+		return
+	}
 	procFlushProcessWriteBuffers.Call()
 }
 
 func (b *winBackend) getRegs(index uint32, rb *regBatch) error {
 	names, vals := rb.view()
 	if len(names) == 0 {
+		return nil
+	}
+	if b.getRegsAddr != 0 {
+		hr, _, _ := syscall.SyscallN(b.getRegsAddr,
+			b.partition, uintptr(index), uintptr(unsafe.Pointer(&names[0])), uintptr(len(names)), uintptr(unsafe.Pointer(&vals[0])))
+		runtime.KeepAlive(rb)
+		if hresultFailed(hr) {
+			return &hresultError{op: "WHvGetVirtualProcessorRegisters", hr: uint32(hr)}
+		}
 		return nil
 	}
 	return call(procGetVPRegisters, "WHvGetVirtualProcessorRegisters",
@@ -378,24 +420,36 @@ func (b *winBackend) setXsave(index uint32, buf []byte) error {
 		b.partition, uintptr(index), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 }
 
-func (b *winBackend) setRegs(index uint32, rb *regBatch) error {
-	names, vals := rb.view()
-	if b.activityDenied.Load() {
-		names, vals = withoutActivityState(names, vals)
+func (b *winBackend) setRegsCall(index uint32, names []uint32, vals []byte, rb *regBatch) error {
+	if b.setRegsAddr != 0 {
+		hr, _, _ := syscall.SyscallN(b.setRegsAddr,
+			b.partition, uintptr(index), uintptr(unsafe.Pointer(&names[0])), uintptr(len(names)), uintptr(unsafe.Pointer(&vals[0])))
+		runtime.KeepAlive(rb)
+		if hresultFailed(hr) {
+			return &hresultError{op: "WHvSetVirtualProcessorRegisters", hr: uint32(hr)}
+		}
+		return nil
 	}
+	return call(procSetVPRegisters, "WHvSetVirtualProcessorRegisters",
+		b.partition, uintptr(index), uintptr(unsafe.Pointer(&names[0])), uintptr(len(names)), uintptr(unsafe.Pointer(&vals[0])))
+}
+
+func (b *winBackend) setRegs(index uint32, rb *regBatch) error {
+	if b.activityDenied.Load() {
+		rb.remove(whvRegInternalActivityState)
+	}
+	names, vals := rb.view()
 	if len(names) == 0 {
 		return nil
 	}
-	err := call(procSetVPRegisters, "WHvSetVirtualProcessorRegisters",
-		b.partition, uintptr(index), uintptr(unsafe.Pointer(&names[0])), uintptr(len(names)), uintptr(unsafe.Pointer(&vals[0])))
-	if err != nil && isAccessDenied(err) && slices.Contains(names, whvRegInternalActivityState) {
+	err := b.setRegsCall(index, names, vals, rb)
+	if err != nil && isAccessDenied(err) && rb.remove(whvRegInternalActivityState) {
 		b.activityDenied.Store(true)
-		names, vals = withoutActivityState(names, vals)
+		names, vals = rb.view()
 		if len(names) == 0 {
 			return nil
 		}
-		err = call(procSetVPRegisters, "WHvSetVirtualProcessorRegisters",
-			b.partition, uintptr(index), uintptr(unsafe.Pointer(&names[0])), uintptr(len(names)), uintptr(unsafe.Pointer(&vals[0])))
+		err = b.setRegsCall(index, names, vals, rb)
 	}
 	if err == nil || len(names) == 1 {
 		return err
@@ -405,8 +459,7 @@ func (b *winBackend) setRegs(index uint32, rb *regBatch) error {
 	// already in an unknown state, so the extra calls cost nothing.
 	var refused []string
 	for i := range names {
-		if one := call(procSetVPRegisters, "WHvSetVirtualProcessorRegisters",
-			b.partition, uintptr(index), uintptr(unsafe.Pointer(&names[i])), 1, uintptr(unsafe.Pointer(&vals[i*regValueSize]))); one != nil {
+		if one := b.setRegsCall(index, names[i:i+1], vals[i*regValueSize:(i+1)*regValueSize], rb); one != nil {
 			refused = append(refused, fmt.Sprintf("%#x", names[i]))
 		}
 	}

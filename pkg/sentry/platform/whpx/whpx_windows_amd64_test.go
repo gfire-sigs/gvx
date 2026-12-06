@@ -18,6 +18,7 @@ package whpx
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/sentry/arch"
@@ -165,5 +166,101 @@ func checkSyscallExit(t *testing.T, ac *arch.Context64) {
 	r := &ac.StateData().Regs
 	if r.Rax != 39 || r.Orig_rax != 39 || r.Rip != guestCodeAddr+2 || r.Rcx != guestCodeAddr+2 {
 		t.Errorf("after SYSCALL: rax=%d orig=%d rip=%#x rcx=%#x", r.Rax, r.Orig_rax, r.Rip, r.Rcx)
+	}
+}
+
+// guestSegBaseCode loads [fs:0] into RAX and [gs:0] into RDX twice across two
+// SYSCALLs so steady-state resume (zero setRegs under haltAutoResume) and
+// hardware FS_BASE/GS_BASE switching are verified inside the real guest.
+func guestSegBaseCode(fsOff, gsOff int, fsWord, gsWord uint64) []byte {
+	code := bytes.Join([][]byte{
+		{0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00}, // mov rax, [fs:0]
+		{0x65, 0x48, 0x8B, 0x14, 0x25, 0x00, 0x00, 0x00, 0x00}, // mov rdx, [gs:0]
+		{0x0F, 0x05}, // syscall #1
+		{0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00}, // mov rax, [fs:0]
+		{0x65, 0x48, 0x8B, 0x14, 0x25, 0x00, 0x00, 0x00, 0x00}, // mov rdx, [gs:0]
+		{0x0F, 0x05}, // syscall #2
+	}, nil)
+	page := make([]byte, 0x100)
+	copy(page, code)
+	binary.LittleEndian.PutUint64(page[fsOff:], fsWord)
+	binary.LittleEndian.PutUint64(page[gsOff:], gsWord)
+	return page
+}
+
+// guestFSGSBaseInsnCode exercises Ring-3 RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE.
+var guestFSGSBaseInsnCode = bytes.Join([][]byte{
+	{0xF3, 0x48, 0x0F, 0xAE, 0xC0}, // rdfsbase rax
+	{0xF3, 0x48, 0x0F, 0xAE, 0xCA}, // rdgsbase rdx
+	{0x0F, 0x05},                   // syscall #1
+	{0xF3, 0x49, 0x0F, 0xAE, 0xD0}, // wrfsbase r8
+	{0xF3, 0x49, 0x0F, 0xAE, 0xD9}, // wrgsbase r9
+	{0x0F, 0x05},                   // syscall #2
+}, nil)
+
+// TestRealHaltAutoResumeAndFSGSBase verifies steady-state syscall resumes,
+// hardware FS_BASE and GS_BASE switching across threads sharing one VP, and
+// Ring-3 WRFSBASE/WRGSBASE capture when CR4.FSGSBASE is enabled.
+func TestRealHaltAutoResumeAndFSGSBase(t *testing.T) {
+	p := newRealPlatform(t)
+	t.Logf("WHPX capabilities: haltAutoResume=%v haltExitAtInsn=%v fsgsbase=%v",
+		p.haltAutoResume, p.haltExitAtInsn, p.fsgsbase)
+
+	limitVPs(p, 1)
+	const (
+		fsWordA uint64 = 0xA1A2A3A4A5A6A7A8
+		gsWordA uint64 = 0xB1B2B3B4B5B6B7B8
+		fsWordB uint64 = 0xC1C2C3C4C5C6C7C8
+		gsWordB uint64 = 0xD1D2D3D4D5D6D7D8
+	)
+	a, mmA, acA := realGuest(t, p, guestSegBaseCode(0x80, 0x90, fsWordA, gsWordA))
+	b, mmB, acB := realGuest(t, p, guestSegBaseCode(0xA0, 0xB0, fsWordB, gsWordB))
+	// Give A and B distinct FS_BASE and GS_BASE addresses so every switch
+	// between A and B must reload both segment bases on VP 0.
+	acA.StateData().Regs.Fs_base = guestCodeAddr + 0x80
+	acA.StateData().Regs.Gs_base = guestCodeAddr + 0x90
+	acB.StateData().Regs.Fs_base = guestCodeAddr + 0xA0
+	acB.StateData().Regs.Gs_base = guestCodeAddr + 0xB0
+
+	for step := range 2 {
+		if sig, _, err := a.Switch(nil, mmA, acA, -1); err != nil || sig != nil {
+			t.Fatalf("a Switch %d: sig=%v err=%v", step, sig, err)
+		}
+		if r := &acA.StateData().Regs; r.Rax != fsWordA || r.Rdx != gsWordA {
+			t.Fatalf("a step %d read ([fs:0]=%#x, [gs:0]=%#x), want (%#x, %#x)", step, r.Rax, r.Rdx, fsWordA, gsWordA)
+		}
+		if sig, _, err := b.Switch(nil, mmB, acB, -1); err != nil || sig != nil {
+			t.Fatalf("b Switch %d: sig=%v err=%v", step, sig, err)
+		}
+		if r := &acB.StateData().Regs; r.Rax != fsWordB || r.Rdx != gsWordB {
+			t.Fatalf("b step %d read ([fs:0]=%#x, [gs:0]=%#x), want (%#x, %#x)", step, r.Rax, r.Rdx, fsWordB, gsWordB)
+		}
+	}
+
+	if !p.fsgsbase {
+		return
+	}
+	c, mmC, acC := realGuest(t, p, guestFSGSBaseInsnCode)
+	const (
+		initFS    = 0x7F0000011000
+		initGS    = 0x7F0000022000
+		mutatedFS = 0x7F0000033000
+		mutatedGS = 0x7F0000044000
+	)
+	r := &acC.StateData().Regs
+	r.Fs_base, r.Gs_base = initFS, initGS
+	if sig, _, err := c.Switch(nil, mmC, acC, -1); err != nil || sig != nil {
+		t.Fatalf("fsgsbase read Switch: sig=%v err=%v", sig, err)
+	}
+	if r.Rax != initFS || r.Rdx != initGS {
+		t.Fatalf("Ring-3 RDFSBASE/RDGSBASE = (%#x, %#x), want (%#x, %#x)", r.Rax, r.Rdx, initFS, initGS)
+	}
+	r.R8, r.R9 = mutatedFS, mutatedGS
+	if sig, _, err := c.Switch(nil, mmC, acC, -1); err != nil || sig != nil {
+		t.Fatalf("fsgsbase write Switch: sig=%v err=%v", sig, err)
+	}
+	if r.Fs_base != mutatedFS || r.Gs_base != mutatedGS {
+		t.Fatalf("after Ring-3 WRFSBASE/WRGSBASE: (Fs_base=%#x, Gs_base=%#x), want (%#x, %#x)",
+			r.Fs_base, r.Gs_base, mutatedFS, mutatedGS)
 	}
 }
