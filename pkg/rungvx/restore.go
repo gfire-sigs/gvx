@@ -119,6 +119,13 @@ func parseRestoreArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr 
 	if err != nil {
 		return usageError("%v", err)
 	}
+	if ctrlSock == "" {
+		// Only a control request can save the restored sandbox again. Without a
+		// listener, Config.CheckpointDir would open the bundle for writing to no
+		// purpose, which fails on a read-only bundle and copies pages.img up
+		// through the overlay of a container image.
+		cfg.CheckpointDir = ""
+	}
 	return restoreConfig{
 		dir:              dir,
 		cfg:              cfg,
