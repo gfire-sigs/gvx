@@ -106,7 +106,7 @@ All new root packages belong to Tier 1 or Tier 2. The only Tier 3 edit resides i
 | Path | Isolation Tier | Import Boundary Rule (`tools/upstream/boundaries.go`) |
 | :--- | :--- | :--- |
 | `cmd/rungvx` | Tier 1 | Imports only `pkg/rungvx`. |
-| `pkg/rungvx` | Tier 1 | Same bounds as former `cmd/rungv`; forbids `pkg/sentry/*`, `pkg/hostlockdown/*`, and `ext/*`. |
+| `pkg/rungvx` | Tier 1 | Same bounds as the former command package; forbids `pkg/sentry/*`, `pkg/hostlockdown/*`, and `ext/*`. |
 | `pkg/gvx/shm` | Tier 1 | Imports `pkg/sentry/memmap`, `pkg/hostarch`, and OS bindings; forbids `pkg/gvx` and `pkg/sentry/kernel`. |
 | `pkg/gvx/exttest` | Tier 1 | Test-support helpers only; production packages forbid importing it. |
 | `pkg/sentry/fsimpl/sys/ext_xplat.go` | Tier 2 | Uses existing `pkg/sentry/fsimpl/sys` Tier 2 rule; zero new Tier 3 budget. |
@@ -137,7 +137,7 @@ This section specifies the rename of `rungv` to `rungvx`, the minimal public sur
 
 ### 3.1 Rename Scope and Minimal Exported Surface
 
-The project keeps one CLI binary name, `rungvx`, instead of splitting users across `rungv` and `rungvx`. Stage 4a renames `cmd/rungv` to `cmd/rungvx` and moves the implementation into `pkg/rungvx`. Moving `cmd/rungv` (69 files, 17,421 lines) must not expose CLI internals as a public Go API.
+The project keeps one CLI binary name, `rungvx`, instead of splitting users across `rungv` and `rungvx`. Stage 4a renames the command directory to `cmd/rungvx` and moves the implementation into `pkg/rungvx`. Moving its 69 files (17,421 lines) must not expose CLI internals as a public Go API.
 
 `pkg/rungvx` exports only four symbols: `Main(args []string) int`, `MainWithPlugins(args []string, plugins ...CLIPlugin) int`, `CLIPlugin`, and `BuildInfoOptions`. All subcommand handlers remain unexported inside `pkg/rungvx`. Stage 4a updates `scripts/repro-build.sh`, `scripts/verify-repro-gvx.sh`, `tools/licenses`, `tools/upstream/boundaries.go`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `android/`, and documentation in one behavior-preserving step.
 
@@ -363,7 +363,7 @@ Execute Stages 0 through 5 in order. Each stage lands as one focused pull reques
 ### Stage 2: Shared-Memory Importer and `hvf` Backend
 
 1. Create `pkg/gvx/shm` with `Importer`, `ImportedRegion`, alignment validation, `PROT_EXEC` refusal, and byte quotas.
-2. Implement the `hvf` backend (`import_hvf_darwin.go`) and register `pkg/gvx/shm` in `tools/upstream/boundaries.go`.
+2. Implement the `hvf` backend (`pkg/gvx/shm/import_darwin.go`) and register `pkg/gvx/shm` in `tools/upstream/boundaries.go`.
 3. Verify guest reads and writes to a test-created POSIX shared-memory object on `hvf` and assert `PROT_EXEC` rejection.
 
 ### Stage 3a: Lifecycle SPI, Lockdown Guard, and Conformance Extension
@@ -386,7 +386,7 @@ Execute Stages 0 through 5 in order. Each stage lands as one focused pull reques
 
 ### Stage 4a: Rename `rungv` to `rungvx` and Extract `pkg/rungvx`
 
-1. Rename `cmd/rungv` to `cmd/rungvx` and move subcommand files into `pkg/rungvx` with zero behavior change.
+1. Rename the command directory to `cmd/rungvx` and move subcommand files into `pkg/rungvx` with zero behavior change.
 2. Export only `Main` from `pkg/rungvx` in this stage.
 3. Update `scripts/repro-build.sh`, `scripts/verify-repro-gvx.sh`, `tools/licenses`, `tools/upstream/boundaries.go`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `android/`, and docs.
 4. Verify reproducible SHA-256 builds and record the new `rungvx` baseline hash.
@@ -439,4 +439,4 @@ The items in this table stay outside Stages 0 through 5 and require dedicated is
 | **Windows GPU worker (`whpx` & `winsystrap`)** | Complete Stage 5, add `whpx` and `winsystrap` backends to `pkg/gvx/shm`, and add WARP functional CI gates. |
 | **Future hardware extensions (`display`, `audio`, `npu`, `camera`)** | Stabilize SPI v1 on `gpu` first, then add each extension under `ext/extensions/` behind its own `ext_<name>` build tag. |
 | **Ed25519 worker binary verification** | Define key ownership, signing infrastructure, and key rotation rules. |
-| **LAN Mac GPU pooling (`remote` `virgl`)** | Keep out of `gvx` core; evaluate as an experimental `ext/extensions/gpu/remote` backend only if low-rate WebGL fingerprint workloads require it. |
+| **LAN Mac GPU pooling (`remote` `virgl`)** | Keep out of `gvx` core. Evaluate it as an experimental `remote` backend below `ext/extensions/gpu` only if low-rate WebGL fingerprint workloads require it. |

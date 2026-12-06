@@ -105,7 +105,7 @@ gvx/ (Tracks google/gvisor@go)
 
 ### 2.1 Layered Subsystem Map and Import Directionality
 
-Strict top-down import directionality keeps host OS bindings out of the pure-Go Sentry kernel. `tools/upstream` (`boundaries.go`, `VerifyBoundaries`) verifies this table in CI. Foundational types (`pkg/context`, `pkg/hostarch`, `pkg/usermem`, `pkg/sentry/memmap`) are permitted across platform and VFS interfaces; exceptions require registration in `boundaries.go`.
+Strict top-down import directionality keeps host OS bindings out of the pure-Go Sentry kernel. `tools/upstream` (`boundaries.go`, `VerifyBoundaries`) checks the imports of these packages in CI against the allowlists that the table restates. Foundational types (`pkg/context`, `pkg/hostarch`, `pkg/usermem`, `pkg/sentry/memmap`) are permitted across platform and VFS interfaces; exceptions require registration in `boundaries.go`.
 
 | Package | Single Responsibility | Permitted Internal Imports | Forbidden Imports |
 | :--- | :--- | :--- | :--- |
@@ -153,10 +153,10 @@ Run `scripts/sync-upstream.sh` or the steps below to merge new commits from `goo
 > Do not hand-edit `*_linux.go` or unrecorded Tier 3 files. Unregistered edits cause merge conflicts and fail the CI audit gate. Register every Tier 3 rule in `tools/upstream/buildtag_allowlist.txt`.
 
 1. Verify the `upstream` remote targets `https://github.com/google/gvisor.git` and fetch `upstream go`.
-2. Merge `upstream/go` with `--no-commit` (or run `tools/upstream -mode=gitsync`).
+2. Merge `upstream/go` with `--no-commit`, or run `go run ./tools/upstream -mode=sync`.
 3. Regenerate state files with `./scripts/gostateify.sh`.
 4. Re-apply Tier 3 tags with `go run ./tools/upstream -mode=retag`.
-5. Run `./scripts/gostateify.sh -check` and `tools/upstream -mode=audit` to verify compliance.
+5. Run `./scripts/gostateify.sh -check` and `go run ./tools/upstream -mode=audit` to verify compliance.
 6. Update `UPSTREAM_COMMIT` and `tools/upstream/sync_manifest.json`, then compile all targets.
 
 ```bash
@@ -173,6 +173,16 @@ for t in windows/amd64 windows/arm64 darwin/arm64 linux/amd64 linux/arm64; do
 done
 ```
 
+The modes of `tools/upstream` serve these steps:
+
+| Mode | Role |
+| :--- | :--- |
+| `-mode=resolve` | Prints the latest commit of the `go` branch and the latest release. |
+| `-mode=sync` | Merges `upstream/go` into a Git fork, or overlays the archive of the `upstream/go` commit onto a tree that is not a Git fork. |
+| `-mode=retag` | Re-applies the build tags that the allowlist requires. |
+| `-mode=restore` | Undoes the edits that the allowlist does not require, then re-applies the others. |
+| `-mode=audit` | Compares the work tree with the synced commit and fails above the diff ceiling. |
+
 ---
 
 ## 3. Subsystems and Cross-Cutting Contracts
@@ -183,7 +193,7 @@ Each major subsystem has a dedicated specification under [`components/`](compone
 
 Roughly 65% of upstream gVisor (`kernel`, `arch`, `ring0`, `vfs`, `fsimpl/{tmpfs,erofs,overlay}`, `pkg/tcpip`) is OS-agnostic Go code. `tools/upstream` widens build tags on allowlisted files to `linux || windows || darwin`, while Tier 2 siblings implement host primitives:
 
-| Package | Linux Primitive | Windows Sibling (`_windows.go`) | macOS Sibling (`_darwin.go`) |
+| Package | Linux Primitive | Windows Sibling (`*_windows.go`) | macOS Sibling (`*_darwin.go`) |
 | :--- | :--- | :--- | :--- |
 | `pkg/sync` | `SYS_FUTEX` | 64-shard table over `WaitOnAddress` / `WakeByAddress*` | `__ulock_wait` / `__ulock_wake` via `syscall6` |
 | `pkg/memutil` & `pgalloc` | `memfd_create`, `mmap`, `MADV_DONTNEED`, `FALLOC_FL_PUNCH_HOLE`, `mincore` | `VirtualAlloc` (`whpx`); `CreateFileMappingW`, `MEM_RESET`, `DiscardVirtualMemory`, `K32QueryWorkingSetEx` (`systrap`) | `mmap(MAP_ANON)`, `mach_vm_remap`, `MADV_ZERO` + `MADV_FREE_REUSABLE` (default) or 16 KiB `F_PUNCHHOLE` (`DiskBackedFile`), 4 KiB `darwinMincore` |

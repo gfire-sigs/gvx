@@ -185,12 +185,12 @@ Execute this procedure on `main` after CI passes on the release commit. `release
 
 ### 5.4 Slim Linker and Dead-Method Elimination Rules
 
-Release binaries build through `scripts/slim-build.sh` and `tools/slimlink`. The wrapper patches `cmd/link/internal/ld/deadcode.go` from the active `GOROOT` via `-overlay` and preserves stock `pclntab`, stack traces, `runtime.Caller`, GC maps, and `pprof`.
+Release binaries build through `scripts/slim-build.sh` and `tools/slimlink`. The wrapper patches `GOROOT/cmd/link/internal/ld/deadcode.go` via `-overlay` and preserves stock `pclntab`, stack traces, `runtime.Caller`, GC maps, and `pprof`.
 
 > [!CAUTION]
 > Never strip `pclntab` (`funcnametab`, `filetab`, or `InlTree`) in production releases. Go runtime internals (`isSystemGoroutine`, `panicwrap`, `gorecover`, `isAsyncSafePoint`, and `reflect.makeFuncStub`) depend on undocumented `pclntab` invariants across Go versions.
 
-1. Run `go test -race ./tools/slimlink/...` after every `go.mod` Go upgrade to verify `deadcode.go` patch anchors.
+1. Run `go test -race ./tools/slimlink/...` after every `go.mod` Go upgrade to verify the patch anchors in `GOROOT/src/cmd/link/internal/ld/deadcode.go`.
 2. Keep `cmd/rungvx` and `ext/cmd/rungvx` (`-tags ext_all`) free of `<ReflectMethod>` symbols, enforced in CI via `-ldflags=-dumpdep`.
 3. Avoid adding `reflect.Type.Method`, `reflect.Value.Method`, or non-constant `MethodByName` calls under `cmd/rungvx` dependencies.
 4. Never call `reflect.Type.Methods` or `reflect.Value.Methods` solely through a generic interface constraint or `MethodByName("Methods")`.

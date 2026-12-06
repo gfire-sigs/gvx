@@ -96,7 +96,7 @@ The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128
 | Component | Location | Responsibility |
 | :--- | :--- | :--- |
 | Guest driver | Unmodified image (`libgl1-mesa-dri`, `mesa-vulkan-drivers`) | Encodes OpenGL ES or Vulkan calls into `virgl` or `venus` streams. |
-| Virtual render node | `pkg/sentry/devices/virtgpu` (proposed) | Registers DRM major `226` (minor >= `128`), serves 28 DRM and `virtio-gpu` ioctls, owns GEM handles, dma-buf PRIME FDs, and `sync_file` fences. |
+| Virtual render node | `ext/extensions/gpu/virtgpu` | Registers DRM major `226` (minor >= `128`), serves 28 DRM and `virtio-gpu` ioctls, owns GEM handles, dma-buf PRIME FDs, and `sync_file` fences. |
 | Device enumeration | Sentry `sysfs` and `devtmpfs` | Populates `/sys/class/drm` and `/sys/dev/char/226:*` required by `libdrm`. |
 | Blob memory adapter | Per-backend `memmap.File` (proposed) | Imports renderer shared sections into `hvf`, `whpx`, or `systrap` guest address spaces. |
 | Host renderer | Separate C/cgo binary (proposed) | Runs `virglrenderer` with ANGLE/Metal, ANGLE/D3D11, MoltenVK, or host Vulkan inside OS confinement. |
@@ -177,7 +177,7 @@ Adding a C renderer that parses guest command streams and calls host GPU drivers
 
 ### 8.3 Phase 2: Virtual Render Node and Confined Renderer
 
-1. Implement `pkg/sentry/devices/virtgpu`, `sysfs` DRM entries, IPC ring, and the separate renderer binary.
+1. Implement `ext/extensions/gpu/virtgpu`, `sysfs` DRM entries, IPC ring, and the separate renderer binary.
 2. Launch and confine the renderer prior to `hostlockdown.Apply()`, with negative confinement tests.
 3. Enforce resource caps and fence timeouts; add blob resources before testing `venus` (MoltenVK and host Vulkan).
 4. Ship the renderer as a separate archive; gate Windows CI on WARP and verify macOS manually on physical hardware.
