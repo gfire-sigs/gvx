@@ -44,6 +44,10 @@ type regularFileFD struct {
 	// off is the file offset.
 	// +checklocks:offMu
 	off int64
+
+	// reader is reused by Read under offMu to avoid per-read heap allocations.
+	// +checklocks:offMu
+	reader regularFileReader `state:"nosave"`
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
@@ -61,6 +65,10 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 
 	if dst.NumBytes() == 0 {
 		return 0, nil
+	}
+
+	if uint64(offset) >= fd.inode().Size() {
+		return 0, io.EOF
 	}
 
 	return dst.CopyOutFrom(ctx, &regularFileReader{ctx: ctx, inode: fd.inode(), off: uint64(offset)})
@@ -117,8 +125,25 @@ func (r *regularFileReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	if opts.Flags&^linux.RWF_HIPRI != 0 {
+		return 0, linuxerr.EOPNOTSUPP
+	}
+	if dst.NumBytes() == 0 {
+		return 0, nil
+	}
 	fd.offMu.Lock()
-	n, err := fd.PRead(ctx, dst, fd.off, opts)
+	if fd.off < 0 {
+		fd.offMu.Unlock()
+		return 0, linuxerr.EINVAL
+	}
+	inode := fd.inode()
+	if uint64(fd.off) >= inode.Size() {
+		fd.offMu.Unlock()
+		return 0, io.EOF
+	}
+	fd.reader = regularFileReader{ctx: ctx, inode: inode, off: uint64(fd.off)}
+	n, err := dst.CopyOutFrom(ctx, &fd.reader)
+	fd.reader.ctx = nil
 	fd.off += n
 	fd.offMu.Unlock()
 	return n, err
