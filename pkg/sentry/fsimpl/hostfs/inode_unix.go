@@ -253,6 +253,17 @@ func (h *hostRoot) lstatAt(dir hostDirHandle, name string) (hostInfo, error) {
 	return h.markVolumeAt(info, int(dir), name), nil
 }
 
+func (h *hostRoot) lstatAtCached(dir hostDirHandle, name string) (hostInfo, error) {
+	if err := checkChildName(name); err != nil {
+		return hostInfo{}, err
+	}
+	info, err := lstatatCachedInfo(int(dir), name)
+	if err != nil {
+		return hostInfo{}, fmt.Errorf("hostfs: lstat %q: %w", name, err)
+	}
+	return h.markVolumeAt(info, int(dir), name), nil
+}
+
 func (h *hostRoot) openChildAt(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, error) {
 	if err := checkChildName(name); err != nil {
 		return nil, err

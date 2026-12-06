@@ -451,10 +451,19 @@ func hostFilesystemFilters(access HostFSAccess, vars precompiledseccomp.Values) 
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
 		},
-		unix.SYS_STATX: seccomp.PerArg{
-			seccomp.NonNegativeFD{},
-			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT),
+		unix.SYS_STATX: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT),
+			},
+			// hostfs unlink in host metadata mode reads the client
+			// attribute cache.
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT | unix.AT_STATX_DONT_SYNC),
+			},
 		},
 		archFstatAtSysNo(): seccomp.PerArg{
 			seccomp.NonNegativeFD{},

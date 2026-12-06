@@ -53,6 +53,13 @@ func lstatatInfo(dirfd int, name string) (hostInfo, error) {
 	return statxInfo(dirfd, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT)
 }
 
+// lstatatCachedInfo is lstatatInfo with AT_STATX_DONT_SYNC, so a network file
+// system may answer from its attribute cache. The seccomp rule of the host
+// file system allows these flags as a second value.
+func lstatatCachedInfo(dirfd int, name string) (hostInfo, error) {
+	return statxInfo(dirfd, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT|unix.AT_STATX_DONT_SYNC)
+}
+
 // fstatInfo reads the metadata of the open descriptor fd. The base seccomp rule
 // allows statx on a descriptor with AT_EMPTY_PATH and an empty name.
 func fstatInfo(fd int) (hostInfo, error) {

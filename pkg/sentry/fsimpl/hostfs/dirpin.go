@@ -396,6 +396,12 @@ func (w *Workspace) closePins() error {
 // handle of that directory. It returns the same entry as lookup for the
 // joined path, with one host call when the pin of the directory exists.
 func (w *Workspace) lookupIn(parentRel, name string) (entry, error) {
+	return w.lookupInStat(parentRel, name, false)
+}
+
+// lookupInStat is lookupIn. With cached set, the host call may answer from
+// the client attribute cache of a network file system.
+func (w *Workspace) lookupInStat(parentRel, name string, cached bool) (entry, error) {
 	w.maybeRefreshMeta(false)
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -416,6 +422,9 @@ func (w *Workspace) lookupIn(parentRel, name string) (entry, error) {
 		return virtualEntry(k, r), nil
 	}
 	p, err := w.locateIn(parentRel, name, pin, func(leaf string) (hostInfo, error) {
+		if cached {
+			return w.host.lstatAtCached(pin.h, leaf)
+		}
 		return w.host.lstatAt(pin.h, leaf)
 	})
 	if err != nil {

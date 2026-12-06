@@ -332,6 +332,14 @@ func (v *volumeHost) lstatAt(dir hostDirHandle, name string) (hostInfo, error) {
 	return v.hostBackend.lstatAt(dir, s)
 }
 
+func (v *volumeHost) lstatAtCached(dir hostDirHandle, name string) (hostInfo, error) {
+	_, s, err := v.storedIn(dir, name, false)
+	if err != nil {
+		return hostInfo{}, err
+	}
+	return v.hostBackend.lstatAtCached(dir, s)
+}
+
 func (v *volumeHost) openChildAt(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, error) {
 	_, s, err := v.storedIn(dir, name, flags&os.O_CREATE != 0)
 	if err != nil {

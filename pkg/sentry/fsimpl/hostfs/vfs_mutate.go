@@ -448,7 +448,11 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if name == "." || name == ".." {
 		return linuxerr.EISDIR
 	}
-	child, hostEntry, err := fs.lookupChildCheckedLocked(parent, name)
+	// With PermHost the entry only feeds the type and permission checks and
+	// the removal, so a host lookup may use the client attribute cache: on
+	// NFS that saves a GETATTR per unlink. PermVirtual keys .gvx_meta on the
+	// link count, which must be current.
+	child, hostEntry, err := fs.lookupChildStatLocked(parent, name, fs.ws.permMode == PermHost)
 	if err != nil {
 		return err
 	}

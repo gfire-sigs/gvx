@@ -157,6 +157,11 @@ func (h *hostRoot) markVolumeAt(info hostInfo, dirfd int, name string) hostInfo 
 
 // lstatatInfo reads the metadata of name inside the directory dirfd without
 // following a link.
+// lstatatCachedInfo is lstatatInfo: there is no cheaper call here.
+func lstatatCachedInfo(dirfd int, name string) (hostInfo, error) {
+	return lstatatInfo(dirfd, name)
+}
+
 func lstatatInfo(dirfd int, name string) (hostInfo, error) {
 	var st unix.Stat_t
 	if err := retryEINTR(func() error { return unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW) }); err != nil {

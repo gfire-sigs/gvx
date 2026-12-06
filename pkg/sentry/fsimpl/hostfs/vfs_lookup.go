@@ -42,6 +42,12 @@ func (fs *filesystem) lookupChildLocked(parent *dentry, name string) (*dentry, e
 // entry when this call read it from the host, or nil when the result came
 // from the cache.
 func (fs *filesystem) lookupChildCheckedLocked(parent *dentry, name string) (*dentry, *entry, error) {
+	return fs.lookupChildStatLocked(parent, name, false)
+}
+
+// lookupChildStatLocked is lookupChildCheckedLocked. With cached set, a host
+// lookup may answer from the client attribute cache of a network file system.
+func (fs *filesystem) lookupChildStatLocked(parent *dentry, name string, cached bool) (*dentry, *entry, error) {
 	now := fs.ws.nowNano()
 	child := parent.children[name]
 	if child != nil {
@@ -55,7 +61,7 @@ func (fs *filesystem) lookupChildCheckedLocked(parent *dentry, name string) (*de
 	if child != nil {
 		seq = child.inode.beginMeta()
 	}
-	e, err := fs.ws.lookupIn(parent.relPath, name)
+	e, err := fs.ws.lookupInStat(parent.relPath, name, cached)
 	if err != nil {
 		if errors.Is(err, iofs.ErrNotExist) {
 			if child != nil {

@@ -276,6 +276,11 @@ func (c *countingHost) lstatAt(dir hostDirHandle, name string) (hostInfo, error)
 	return c.hostBackend.lstatAt(dir, name)
 }
 
+func (c *countingHost) lstatAtCached(dir hostDirHandle, name string) (hostInfo, error) {
+	c.count("lstatAtCached")
+	return c.hostBackend.lstatAtCached(dir, name)
+}
+
 func (c *countingHost) openChildAt(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, error) {
 	c.count("openChildAt")
 	return c.hostBackend.openChildAt(dir, name, flags, perm)
