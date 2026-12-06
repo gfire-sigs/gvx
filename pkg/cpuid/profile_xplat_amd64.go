@@ -26,9 +26,10 @@ const (
 	xcr0AVX = 1 << 2
 )
 
-// archProfile holds one microarchitecture level of the x86-64 psABI.
+// archProfile holds one microarchitecture level of the x86-64 psABI and the
+// features of x8664Modern.
 type archProfile struct {
-	// required lists the features of the level. A profile requires each of
+	// required lists the features of the profile. A profile requires each of
 	// them.
 	required []Feature
 
@@ -61,8 +62,21 @@ var x8664Common = []Feature{
 	X86FeatureLM,
 }
 
-// The feature lists of the x86-64 psABI microarchitecture levels. OSFXSR of
-// the baseline level is a CR4 bit and has no CPUID bit.
+// x8664Modern lists the features that no psABI level names and that the
+// processors of each level have in common since Intel Westmere and AMD
+// Bulldozer. Each profile requires them, so that a guest keeps hardware
+// cryptography and carry-less multiplication. A processor without them, such
+// as Intel Nehalem, satisfies no profile. The list omits RDRAND, because
+// Linux hides it on AMD families 15h and 16h, which include x86-64-v3
+// processors.
+var x8664Modern = []Feature{
+	X86FeaturePCLMULDQ,
+	X86FeatureAES,
+}
+
+// The feature lists of the profiles: the x86-64 psABI microarchitecture
+// levels, and x8664Modern from x86-64-v2. OSFXSR of the baseline level is a
+// CR4 bit and has no CPUID bit.
 var (
 	x8664V1 = []Feature{
 		X86FeatureFPU,
@@ -74,7 +88,7 @@ var (
 		X86FeatureSSE2,
 		X86FeatureSYSCALL,
 	}
-	x8664V2 = append(slices.Clone(x8664V1),
+	x8664V2 = slices.Concat(x8664V1, []Feature{
 		X86FeatureSSE3,
 		X86FeatureSSSE3,
 		X86FeatureCX16,
@@ -82,7 +96,7 @@ var (
 		X86FeatureSSE4_2,
 		X86FeaturePOPCNT,
 		X86FeatureLAHF64,
-	)
+	}, x8664Modern)
 	x8664V3 = append(slices.Clone(x8664V2),
 		X86FeatureFMA,
 		X86FeatureMOVBE,
@@ -98,7 +112,8 @@ var (
 )
 
 // profiles lists the profiles of amd64 from the smallest baseline to the
-// largest. The names match the x86-64 psABI and the GOAMD64 values.
+// largest. The names match the x86-64 psABI and the GOAMD64 values. Each
+// profile also holds x8664Modern.
 var profiles = []Profile{
 	{name: "x86-64-v2", arch: archProfile{required: x8664V2}},
 	{name: "x86-64-v3", arch: archProfile{required: x8664V3, xcr0: xcr0X87 | xcr0SSE | xcr0AVX}},

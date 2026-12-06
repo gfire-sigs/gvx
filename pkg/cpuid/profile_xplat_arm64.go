@@ -16,21 +16,27 @@ package cpuid
 
 import "math/bits"
 
-// archProfile holds the AT_HWCAP bits of one Arm architecture version. A
-// profile requires every bit and keeps no other bit.
+// archProfile holds the AT_HWCAP bits of one profile. A profile requires
+// every bit and keeps no other bit.
 type archProfile struct {
 	hwCap1 uint64
 }
 
-// The AT_HWCAP bits of the features that each Arm architecture version makes
-// mandatory at EL0. Every version leaves the cryptographic extensions
-// optional, so no profile keeps AES, PMULL, SHA1, or SHA2. Armv8.0 leaves
-// CRC32 optional. Armv8.1 makes CRC32, LSE, and RDM mandatory. Armv8.2 adds
-// DPB. No version up to Armv8.2 makes an AT_HWCAP2 feature mandatory, so
-// every profile clears AT_HWCAP2.
+// armCommonHWCap1 holds the AT_HWCAP bits of the features that the Arm
+// architecture leaves optional and that the processors of current hosts have
+// in common: the Armv8.0 cryptographic extensions (AES, PMULL, SHA1, and SHA2)
+// and CRC32. Each profile requires them, so that a guest keeps hardware
+// cryptography and checksums. A processor without them, such as the
+// Cortex-A72 of a Raspberry Pi 4, satisfies no profile.
+const armCommonHWCap1 = HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32
+
+// The AT_HWCAP bits of each profile: the features that the Arm architecture
+// version makes mandatory at EL0, and armCommonHWCap1. Armv8.1 makes LSE and
+// RDM mandatory. Armv8.2 adds DPB. No version up to Armv8.2 makes an
+// AT_HWCAP2 feature mandatory, so every profile clears AT_HWCAP2.
 const (
-	armv80HWCap1 = HWCAP_FP | HWCAP_ASIMD
-	armv81HWCap1 = armv80HWCap1 | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_ASIMDRDM
+	armv80HWCap1 = HWCAP_FP | HWCAP_ASIMD | armCommonHWCap1
+	armv81HWCap1 = armv80HWCap1 | HWCAP_ATOMICS | HWCAP_ASIMDRDM
 	armv82HWCap1 = armv81HWCap1 | HWCAP_DCPOP
 )
 

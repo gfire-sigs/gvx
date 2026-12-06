@@ -26,13 +26,17 @@ import (
 const xcr0AVX512 = 1<<5 | 1<<6 | 1<<7
 
 // westmereFeatures lists the features of an Intel Westmere processor: the
-// x86-64-v2 level with AES, and without XSAVE.
+// x86-64-v2 level with AES and PCLMULQDQ, and without XSAVE.
 var westmereFeatures = slices.Concat(x8664Common, x8664V2, []Feature{
 	X86FeatureVME,
 	X86FeatureHTT,
-	X86FeatureAES,
-	X86FeaturePCLMULDQ,
 	X86FeatureRDTSCP,
+})
+
+// nehalemFeatures lists the features of an Intel Nehalem processor: the
+// x86-64-v2 level of the psABI without AES and PCLMULQDQ.
+var nehalemFeatures = slices.DeleteFunc(slices.Clone(westmereFeatures), func(f Feature) bool {
+	return slices.Contains(x8664Modern, f)
 })
 
 // sapphireRapidsFeatures lists a subset of the features of an Intel Sapphire
@@ -42,8 +46,6 @@ var sapphireRapidsFeatures = slices.Concat(x8664Common, x8664V3, []Feature{
 	X86FeatureVME,
 	X86FeatureHTT,
 	X86FeatureHypervisor,
-	X86FeatureAES,
-	X86FeaturePCLMULDQ,
 	X86FeatureRDRAND,
 	X86FeatureRDTSCP,
 	X86FeatureERMS,
@@ -147,14 +149,14 @@ func TestRestrictToProfileHidesFeaturesOutsideBaseline(t *testing.T) {
 	}{
 		{
 			profile: "x86-64-v2",
-			present: []string{"fpu", "tsc", "cx8", "cmov", "clflush", "sse2", "syscall", "nx", "lm", "pni", "ssse3", "cx16", "sse4_1", "sse4_2", "popcnt", "lahf_lm"},
-			absent:  []string{"vme", "ht", "hypervisor", "aes", "pclmulqdq", "rdrand", "rdtscp", "erms", "fsgsbase", "sha_ni", "xsave", "xsaveopt", "xsavec", "xsaves", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "avx512f", "avx512vl", "avx512_bf16"},
+			present: []string{"fpu", "tsc", "cx8", "cmov", "clflush", "sse2", "syscall", "nx", "lm", "pni", "ssse3", "cx16", "sse4_1", "sse4_2", "popcnt", "lahf_lm", "aes", "pclmulqdq"},
+			absent:  []string{"vme", "ht", "hypervisor", "rdrand", "rdtscp", "erms", "fsgsbase", "sha_ni", "xsave", "xsaveopt", "xsavec", "xsaves", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "avx512f", "avx512vl", "avx512_bf16"},
 		},
 		{
 			profile: "x86-64-v3",
 			xcr0:    xcr0X87 | xcr0SSE | xcr0AVX,
-			present: []string{"fpu", "lm", "sse4_2", "popcnt", "xsave", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm"},
-			absent:  []string{"vme", "ht", "hypervisor", "aes", "pclmulqdq", "rdrand", "rdtscp", "erms", "fsgsbase", "sha_ni", "xsaveopt", "xsavec", "xsaves", "avx512f", "avx512vl", "avx512_bf16"},
+			present: []string{"fpu", "lm", "sse4_2", "popcnt", "xsave", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "aes", "pclmulqdq"},
+			absent:  []string{"vme", "ht", "hypervisor", "rdrand", "rdtscp", "erms", "fsgsbase", "sha_ni", "xsaveopt", "xsavec", "xsaves", "avx512f", "avx512vl", "avx512_bf16"},
 		},
 	} {
 		t.Run(tc.profile, func(t *testing.T) {
@@ -256,6 +258,21 @@ func TestRestrictToProfileRejectsHostBelowBaseline(t *testing.T) {
 	}
 }
 
+func TestRestrictToProfileRejectsHostWithoutTheModernFeatures(t *testing.T) {
+	for _, profile := range ProfileNames() {
+		_, err := syntheticHost(0, nehalemFeatures).RestrictToProfile(mustLookupProfile(t, profile))
+		var perr *ProfileError
+		if !errors.As(err, &perr) {
+			t.Fatalf("%s: RestrictToProfile error = %v, want a *ProfileError", profile, err)
+		}
+		for _, name := range []string{"pclmulqdq", "aes"} {
+			if !slices.Contains(perr.Missing, name) {
+				t.Errorf("%s: ProfileError.Missing = %v, want it to name %q", profile, perr.Missing, name)
+			}
+		}
+	}
+}
+
 func TestRestrictToProfileRejectsHostWithoutTheXCR0BitsOfTheProfile(t *testing.T) {
 	host := syntheticHost(xcr0X87|xcr0SSE, sapphireRapidsFeatures)
 	_, err := host.RestrictToProfile(mustLookupProfile(t, "x86-64-v3"))
@@ -303,6 +320,11 @@ func TestRestrictToProfileOnHostStaysCompatibleWithHost(t *testing.T) {
 	for _, f := range []Feature{X86FeatureXSAVE, X86FeatureAVX, X86FeatureAVX2, X86FeatureAVX512F, X86FeatureHypervisor} {
 		if restricted.HasFeature(f) {
 			t.Errorf("the portable feature set reports %v", f)
+		}
+	}
+	for _, f := range x8664Modern {
+		if !restricted.HasFeature(f) {
+			t.Errorf("the portable feature set lacks %v", f)
 		}
 	}
 }

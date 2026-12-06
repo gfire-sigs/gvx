@@ -42,7 +42,9 @@ func auxvValue(t *testing.T, auxv []byte, key uint64) uint64 {
 
 func TestPortableCPUProfileHidesHostFeaturesInGuestHWCap(t *testing.T) {
 	auxv := catInGuest(t, CPUProfilePortable, "/proc/self/auxv")
-	if got, want := auxvValue(t, auxv, linux.AT_HWCAP), uint64(cpuid.HWCAP_FP|cpuid.HWCAP_ASIMD); got != want {
+	want := uint64(cpuid.HWCAP_FP | cpuid.HWCAP_ASIMD | cpuid.HWCAP_AES | cpuid.HWCAP_PMULL |
+		cpuid.HWCAP_SHA1 | cpuid.HWCAP_SHA2 | cpuid.HWCAP_CRC32)
+	if got := auxvValue(t, auxv, linux.AT_HWCAP); got != want {
 		t.Errorf("guest AT_HWCAP = %#x, want %#x", got, want)
 	}
 	if got := auxvValue(t, auxv, linux.AT_HWCAP2); got != 0 {

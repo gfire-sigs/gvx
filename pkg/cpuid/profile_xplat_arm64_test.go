@@ -35,9 +35,18 @@ const (
 )
 
 // cortexA72HWCap1 holds the AT_HWCAP bits that Linux reports on the
-// Cortex-A72 cores of a Raspberry Pi 4, an Armv8.0 processor without the
+// Cortex-A72 cores of an AWS Graviton1, an Armv8.0 processor with the
 // cryptographic extensions.
-const cortexA72HWCap1 = HWCAP_FP | HWCAP_ASIMD | HWCAP_EVTSTRM | HWCAP_CRC32 | HWCAP_CPUID
+const cortexA72HWCap1 = HWCAP_FP | HWCAP_ASIMD | HWCAP_EVTSTRM | HWCAP_AES | HWCAP_PMULL |
+	HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_CPUID
+
+// raspberryPi4HWCap1 holds the AT_HWCAP bits that Linux reports on the
+// Cortex-A72 cores of a Raspberry Pi 4, which have no cryptographic
+// extensions.
+const raspberryPi4HWCap1 = HWCAP_FP | HWCAP_ASIMD | HWCAP_EVTSTRM | HWCAP_CRC32 | HWCAP_CPUID
+
+// armv80Features lists the /proc/cpuinfo names of the armv8.0 profile.
+var armv80Features = []string{"fp", "asimd", "aes", "pmull", "sha1", "sha2", "crc32"}
 
 func mustLookupProfile(t *testing.T, name string) Profile {
 	t.Helper()
@@ -84,9 +93,9 @@ func TestRestrictToProfileHidesFeaturesOutsideBaseline(t *testing.T) {
 		hwCap1   uint64
 		features []string
 	}{
-		{"armv8.0", HWCAP_FP | HWCAP_ASIMD, []string{"fp", "asimd"}},
-		{"armv8.1", HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_ASIMDRDM, []string{"fp", "asimd", "crc32", "atomics", "asimdrdm"}},
-		{"armv8.2", HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_ASIMDRDM | HWCAP_DCPOP, []string{"fp", "asimd", "crc32", "atomics", "asimdrdm", "dcpop"}},
+		{"armv8.0", armv80HWCap1, armv80Features},
+		{"armv8.1", armv80HWCap1 | HWCAP_ATOMICS | HWCAP_ASIMDRDM, slices.Concat(armv80Features, []string{"atomics", "asimdrdm"})},
+		{"armv8.2", armv80HWCap1 | HWCAP_ATOMICS | HWCAP_ASIMDRDM | HWCAP_DCPOP, slices.Concat(armv80Features, []string{"atomics", "asimdrdm", "dcpop"})},
 	} {
 		t.Run(tc.profile, func(t *testing.T) {
 			got, err := host.RestrictToProfile(mustLookupProfile(t, tc.profile))
@@ -124,6 +133,18 @@ func TestRestrictToProfileRejectsHostBelowBaseline(t *testing.T) {
 	}
 }
 
+func TestRestrictToProfileRejectsHostWithoutTheCommonFeatures(t *testing.T) {
+	host := FeatureSet{hwCap: hwCap{hwCap1: raspberryPi4HWCap1}}
+	_, err := host.RestrictToProfile(mustLookupProfile(t, PortableProfileName))
+	var perr *ProfileError
+	if !errors.As(err, &perr) {
+		t.Fatalf("RestrictToProfile error = %v, want a *ProfileError", err)
+	}
+	if want := []string{"aes", "pmull", "sha1", "sha2"}; !slices.Equal(perr.Missing, want) {
+		t.Errorf("ProfileError.Missing = %v, want %v", perr.Missing, want)
+	}
+}
+
 func TestRestrictedFeatureSetIsCompatibleWithOlderHost(t *testing.T) {
 	newer := FeatureSet{hwCap: hwCap{hwCap1: neoverseV1HWCap1, hwCap2: neoverseV1HWCap2}}
 	older := FeatureSet{hwCap: hwCap{hwCap1: cortexA72HWCap1}}
@@ -150,7 +171,7 @@ func TestRestrictToProfileOnHostStaysCompatibleWithHost(t *testing.T) {
 	if err := restricted.CheckHostCompatible(); err != nil {
 		t.Errorf("CheckHostCompatible: %v", err)
 	}
-	if hw := restricted.AllowedHWCap1(); hw != HWCAP_FP|HWCAP_ASIMD {
-		t.Errorf("AT_HWCAP = %#x, want %#x", hw, HWCAP_FP|HWCAP_ASIMD)
+	if hw := restricted.AllowedHWCap1(); hw != armv80HWCap1 {
+		t.Errorf("AT_HWCAP = %#x, want %#x", hw, uint64(armv80HWCap1))
 	}
 }

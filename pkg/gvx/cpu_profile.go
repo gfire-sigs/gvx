@@ -24,6 +24,11 @@ import (
 
 // CPUProfile names the set of CPU features that the Sentry reports to the
 // guest. Config.CPUProfile describes the effect and its limits.
+//
+// Each profile other than CPUProfileHost also holds the features that the
+// processors of current hosts have in common: AES and PCLMULQDQ on amd64, and
+// AES, PMULL, SHA1, SHA2, and CRC32 on arm64. A host without them satisfies
+// no profile.
 type CPUProfile string
 
 const (
@@ -34,16 +39,17 @@ const (
 	// architecture: CPUProfileX8664V2 on amd64 and CPUProfileARMv80 on arm64.
 	CPUProfilePortable CPUProfile = cpuid.PortableProfileName
 	// CPUProfileX8664V2 is the x86-64-v2 level of the x86-64 psABI (SSE4.2,
-	// SSSE3, POPCNT, and CMPXCHG16B), without XSAVE and AVX.
+	// SSSE3, POPCNT, and CMPXCHG16B) with AES and PCLMULQDQ, and without
+	// XSAVE and AVX.
 	CPUProfileX8664V2 CPUProfile = "x86-64-v2"
 	// CPUProfileX8664V3 is the x86-64-v3 level of the x86-64 psABI. It adds
 	// AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, and XSAVE.
 	CPUProfileX8664V3 CPUProfile = "x86-64-v3"
-	// CPUProfileARMv80 is the Armv8.0 baseline: floating point and Advanced
-	// SIMD.
+	// CPUProfileARMv80 is the Armv8.0 baseline: floating point, Advanced
+	// SIMD, the cryptographic extensions, and CRC32.
 	CPUProfileARMv80 CPUProfile = "armv8.0"
-	// CPUProfileARMv81 is the Armv8.1 baseline. It adds CRC32, the LSE
-	// atomic instructions, and RDM.
+	// CPUProfileARMv81 is the Armv8.1 baseline. It adds the LSE atomic
+	// instructions and RDM.
 	CPUProfileARMv81 CPUProfile = "armv8.1"
 	// CPUProfileARMv82 is the Armv8.2 baseline. It adds DC CVAP.
 	CPUProfileARMv82 CPUProfile = "armv8.2"

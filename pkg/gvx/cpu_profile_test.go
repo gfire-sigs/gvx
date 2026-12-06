@@ -121,17 +121,17 @@ func cpuinfoFeatures(t *testing.T, cpuinfo string) []string {
 func requirePortableFeatures(t *testing.T, features []string) {
 	t.Helper()
 	if runtime.GOARCH == "arm64" {
-		if want := []string{"fp", "asimd"}; !slices.Equal(features, want) {
+		if want := []string{"fp", "asimd", "aes", "pmull", "sha1", "sha2", "crc32"}; !slices.Equal(features, want) {
 			t.Fatalf("guest CPU features = %v, want %v", features, want)
 		}
 		return
 	}
-	for _, name := range []string{"sse2", "ssse3", "sse4_2", "popcnt", "cx16", "lahf_lm"} {
+	for _, name := range []string{"sse2", "ssse3", "sse4_2", "popcnt", "cx16", "lahf_lm", "aes", "pclmulqdq"} {
 		if !slices.Contains(features, name) {
 			t.Errorf("guest CPU features lack %q of x86-64-v2: %v", name, features)
 		}
 	}
-	for _, name := range []string{"xsave", "avx", "avx2", "avx512f", "aes", "hypervisor"} {
+	for _, name := range []string{"xsave", "avx", "avx2", "avx512f", "hypervisor"} {
 		if slices.Contains(features, name) {
 			t.Errorf("guest CPU features hold %q, which is outside x86-64-v2: %v", name, features)
 		}
