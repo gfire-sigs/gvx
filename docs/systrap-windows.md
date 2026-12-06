@@ -26,11 +26,14 @@ Every probe below ran as a standalone Go program using only `syscall` and runtim
 
 ## 3. Verified Findings
 
-Every entry below is an empirical measurement (averages unless noted), with CI run IDs recorded in Section 10.
+Every entry below is an empirical measurement (averages unless noted), with CI run IDs recorded in Section 10. Each table is collapsed; expand it to read the numbers.
 
 ### 3.1 Virtual Memory and Placeholders
 
 Linux requires 4 KiB mappings of shared memory inside a remote process. Probes confirmed that Windows placeholder APIs eliminate the legacy 64 KiB granularity constraint:
+
+<details>
+<summary>Table: Virtual Memory and Placeholders</summary>
 
 | Probe | `amd64` | `arm64` |
 | :--- | :--- | :--- |
@@ -45,9 +48,16 @@ Linux requires 4 KiB mappings of shared memory inside a remote process. Probes c
 | Reserve middle window + 29 HotSpot windows pre-loader | Occupied in 312/2,712 (11.5%) | Occupied in 318/2,718 (11.7%) |
 | Remote 4 KiB split, map, protect, unmap | 4.0, 2.6, 2.0, 2.9 us | 1.7, 1.4, 1.8, 7.2 us |
 
+</details>
+
 `VirtualAlloc2`, `MapViewOfFile3`, and `WaitOnAddress` export from `kernelbase.dll` rather than `kernel32.dll`; `nt_windows.go` binds them directly.
 
 ### 3.2 Cross-Process Signaling and Process Creation
+
+The tables of this section are collapsed.
+
+<details>
+<summary>Table: Cross-Process Signaling and Process Creation</summary>
 
 | Probe | `amd64` | `arm64` |
 | :--- | :--- | :--- |
@@ -55,9 +65,16 @@ Linux requires 4 KiB mappings of shared memory inside a remote process. Probes c
 | Cross-process auto-reset event pair round trip | 19.5 to 27.4 us | 12.0 to 12.6 us |
 | `CreateProcess(CREATE_SUSPENDED)`, terminate, wait | 1.2 to 2.6 ms | 2.7 to 3.0 ms |
 
+</details>
+
 Because `WaitOnAddress` maintains wait queues per process, cross-process fast-path blocking uses NT auto-reset events (Section 6.8).
 
 ### 3.3 System Call Behavior
+
+The tables of this section are collapsed.
+
+<details>
+<summary>Table: System Call Behavior</summary>
 
 | Probe | `amd64` | `arm64` |
 | :--- | :--- | :--- |
@@ -67,9 +84,16 @@ Because `WaitOnAddress` maintains wait queues per process, cross-process fast-pa
 | `SetProcessMitigationPolicy(ProcessSystemCallFilterPolicy, FilterId=1)` | `ERROR_INVALID_PARAMETER` | Fails |
 | Win32k disable via `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` | Works | Works |
 
+</details>
+
 Windows offers no unprivileged kernel syscall trap: any unpatched `syscall` or `svc` executes as an NT kernel service.
 
 ### 3.4 CPU and Register State
+
+The tables of this section are collapsed.
+
+<details>
+<summary>Table: CPU and Register State</summary>
 
 | Probe | `amd64` | `arm64` |
 | :--- | :--- | :--- |
@@ -82,9 +106,16 @@ Windows offers no unprivileged kernel syscall trap: any unpatched `syscall` or `
 | Single-step flag (`TF` / `PSTATE.SS`) | Raises single-step exception | Raises single-step exception |
 | `SetThreadContext` with `SegCs = 0` | Truncates upper 32 bits of `RIP` and `RSP` | N/A |
 
+</details>
+
 Because Windows zeroes `FS` base on context switches, `winsystrap` reloads `FS` base via a trampoline and repairs mid-run faults (Section 6.6). Every `amd64` `CONTEXT` explicitly sets `SegCs = 0x33` and `SegSs = 0x2b`.
 
 ### 3.5 Debugger Path
+
+The tables of this section are collapsed.
+
+<details>
+<summary>Table: Debugger Path</summary>
 
 | Probe | `amd64` | `arm64` |
 | :--- | :--- | :--- |
@@ -94,9 +125,16 @@ Because Windows zeroes `FS` base on context switches, `winsystrap` reloads `FS` 
 | Full debug-stop round trip in probe | 113 to 132 us | 75 to 93 us |
 | Kernel freezes whole stub while exception awaits reply | Yes | Yes |
 
+</details>
+
 Parking the faulting thread and replying immediately prevents a blocking Linux syscall from freezing sibling guest threads. On `amd64`, `CONTEXT.ContextFlags` resides at offset `48` behind six home slots.
 
 ### 3.6 Stub Process, `ntdll`, and Minimal 1 KiB PE Stub Image
+
+The tables of this section are collapsed.
+
+<details>
+<summary>Table: Stub Process, `ntdll`, and Minimal 1 KiB PE Stub Image</summary>
 
 | Probe | `amd64` | `arm64` |
 | :--- | :--- | :--- |
@@ -108,12 +146,17 @@ Parking the faulting thread and replying immediately prevents a blocking Linux s
 | Same with load-config directory (`IMAGE_GUARD_SECURITY_COOKIE_UNUSED`) and high-entropy ASLR | Runs cleanly above 4 GiB | Same |
 | Low-integrity restricted token + 1-process job + Win32k block | Works | Works |
 
+</details>
+
 Because `NtCreateThreadEx` enters `ntdll!RtlUserThreadStart`, `ntdll` must remain executable and intact. To avoid copying the full Sentry binary per stub, `buildStubImage` emits a minimal 1 KiB high-entropy-ASLR PE image with a valid load-config directory.
 
 > [!IMPORTANT]
 > The stub image executes on the host; no peer process of the same user may swap the file between creation and execution.
 
 The stub host creates the file with `CREATE_NEW` and exclusive sharing, writes it, reopens it with read-only sharing (`FILE_SHARE_READ`) kept open until exit, verifies bytes, file index, link count, and absence of reparse points, and launches stubs from its canonical handle path (falling back to the Sentry binary if policy refuses). Median timings across 8 runs on hosted runners:
+
+<details>
+<summary>Table: Stub creation, loader, and fork timing</summary>
 
 | Metric | `amd64` (Sentry Copy) | `amd64` (1 KiB PE) | `arm64` (Sentry Copy) | `arm64` (1 KiB PE) |
 | :--- | ---: | ---: | ---: | ---: |
@@ -123,9 +166,14 @@ The stub host creates the file with `CREATE_NEW` and exclusive sharing, writes i
 | `fork` and `exec` (minimal ELF) | 12.9 ms | 6.4 ms | 23.7 ms | 21.8 ms |
 | Self-test in `New` | 6 to 8 ms | 2 to 3.5 ms | 13 to 17 ms | 5.9 ms |
 
+</details>
+
 ### 3.7 Instruction Scan of Real Binaries
 
 Scanning 17 `x86-64` and 17 `aarch64` ELF files from Alpine 3.20.10 revealed:
+
+<details>
+<summary>Table: Instruction Scan of Real Binaries</summary>
 
 | Measure | `x86-64` (4.42 MB) | `aarch64` (3.81 MB) |
 | :--- | ---: | ---: |
@@ -135,9 +183,16 @@ Scanning 17 `x86-64` and 17 `aarch64` ELF files from Alpine 3.20.10 revealed:
 | Disagreements across 16 sweep start offsets | 0 | N/A |
 | Occurrences in non-executable data | 54 (27.6/MB) | 1 (0.43/MB) |
 
+</details>
+
 Blind byte replacement of `0F 05` on `x86-64` would corrupt 34 legitimate instructions; fixed-width `aarch64` exhibits zero false decoding ambiguity.
 
 ### 3.8 Engine Measurements
+
+The tables of this section are collapsed.
+
+<details>
+<summary>Table: Engine Measurements</summary>
 
 | Measurement (Hosted Runners) | `amd64` | `arm64` |
 | :--- | :--- | :--- |
@@ -151,11 +206,16 @@ Blind byte replacement of `0F 05` on `x86-64` would corrupt 34 legitimate instru
 | Debug-path trap stops in `e2e/` gates (before vs. after pre-window patching) | 22,819 reduced to 47 | Not measured |
 | `git add` 200 small files (sparse vs. dense memory file) | 8-12 s vs. 1.3 s | 12-19 s vs. 0.8 s |
 
+</details>
+
 Marking the backing NTFS memory file sparse caused severe cluster-allocation stalls on first writes; `unix.Fallocate` therefore leaves the memory file dense.
 
 ### 3.9 Cross-Backend Micro-Benchmarks and Spin Windows
 
 Median values across 3 runs of `TestE2EMicroBench` (`internal/acceptprog/microbench`; `whpx` runs nested on `windows-latest`; `hvf` ran on an 8-core Apple Silicon host):
+
+<details>
+<summary>Table: Cross-Backend Micro-Benchmarks and Spin Windows</summary>
 
 | Operation | `hvf` | `whpx` (nested) | Win `systrap` `amd64` (before) | Win `systrap` `arm64` (before) | Linux `systrap` `amd64` / `arm64` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -168,7 +228,12 @@ Median values across 3 runs of `TestE2EMicroBench` (`internal/acceptprog/microbe
 | `gvx.New` | 10 ms | 17 ms | 24-30 ms (65) | 63-73 ms (100) | 2.0 / 2.9 ms |
 | `Close` | 0.08 ms | 1.2 ms | 3-4 ms (61-65) | 5.2-5.5 ms (68-76) | 0.005 / 0.012 ms |
 
+</details>
+
 Alertable waits (`NtAlertThread`) and parallel pool termination cut `Close` latency from 60-76 ms down to 3-5.5 ms. Fixed-time spin windows calibrated against TSC (`amd64`) and `CNTVCT_EL0` (`arm64`) replaced iteration counts (which gave up after 0.2 us on `arm64` `yield`, causing 92% event wakeups). Sweeping `(stub, sentry)` windows established **64 us stub / 8 us Sentry** (`GVX_SYSTRAP_SPIN_US=64,8`) as the optimal default, lowering event wakes to 0.4% (`amd64`) and 1.0% (`arm64`):
+
+<details>
+<summary>Table: Spin window sweep</summary>
 
 | Runner | Spin Window (us) | `getpid` | `open`+`close` | Pipe | Futex | Sentry Slept | Stub Woken |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -180,6 +245,8 @@ Alertable waits (`NtAlertThread`) and parallel pool termination cut `Close` late
 | `arm64` | `16, 1` | 1.07 us | 13.4 us | 37.4 us | 20.1 us | 4.6% | 6.4% |
 | `arm64` | `64, 8` (default) | 0.98 us | 10.6 us | 15.4 us | 11.9 us | 0.2% | 1.0% |
 | `arm64` | `256, 32` | 1.06 us | 14.1 us | 11.6 us | 9.8 us | 0.1% | 0.6% |
+
+</details>
 
 A deadlock during `fork` (where `stopThread` waited for a thread blocked on a queued cold-resume or relocated-instruction fault event) was eliminated by returning immediately from `stopThread` when an event is already queued (`TestStopThreadReturnsWhenTheThreadWaitsAtAnEvent` and `TestStopThreadReturnsWhenTheThreadFaultsInASlot`; 0 hangs in 32 runs on both runners).
 
@@ -315,6 +382,11 @@ Slots progress in strict lifecycle order: `Free`, `Allocated`, `Live`, `Quaranti
 
 ## 10. Evidence Log (GitHub Actions Run IDs)
 
+The tables of this section are collapsed.
+
+<details>
+<summary>Table: Evidence Log (GitHub Actions Run IDs)</summary>
+
 | CI Run IDs | Runners | Verified Behavior |
 | :--- | :--- | :--- |
 | `39790745508`, `39791228959`, `39791535847`, `39796084304` | Both | Exports, placeholders, remote 4 KiB cost, FS loss, events, `arm64` registers, debugger latency. |
@@ -323,6 +395,8 @@ Slots progress in strict lifecycle order: `Free`, `Allocated`, `Live`, `Quaranti
 | `39845577561`, `39846215053`, `39853085199..39855645886` | `arm64` / `amd64` | Node 22 `dc civac` fix; EPYC 9V74 page-crossing `call` fix (12/12 pass). |
 | `39898594534..39905154834` | Both | Low window (`0x10000..0x7ffe0000`), `herdr` `ET_EXEC`, address-hole forwarding for Node/V8. |
 | `41719899003..41751797551` | Both | Stub layout (460 stubs), HotSpot 21 38-location middle/HotSpot windows, `TestE2EGateJVM`, ASan probe. |
+
+</details>
 
 ---
 
