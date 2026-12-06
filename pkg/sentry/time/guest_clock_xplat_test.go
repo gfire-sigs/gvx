@@ -298,24 +298,42 @@ func TestPrimedCalibratedClocksParkedWakeAfterHostSleepPreservesFrequency(t *tes
 
 	for _, tc := range []struct {
 		name              string
+		knownFreq         uint64
 		preSleepUpdates   int
 		postBootAwakeSpan stdtime.Duration
 		sleepWallJump     stdtime.Duration
 	}{
 		{
 			name:              "multi_sample_three_hour_sleep",
+			knownFreq:         trueFreq,
 			preSleepUpdates:   3,
 			postBootAwakeSpan: 2 * stdtime.Second,
 			sleepWallJump:     3 * stdtime.Hour,
 		},
 		{
 			name:              "single_sample_short_awake_three_hour_sleep",
+			knownFreq:         trueFreq,
 			preSleepUpdates:   1,
 			postBootAwakeSpan: 100 * stdtime.Millisecond,
 			sleepWallJump:     3 * stdtime.Hour,
 		},
 		{
 			name:              "backward_ntp_step_while_parked",
+			knownFreq:         trueFreq,
+			preSleepUpdates:   3,
+			postBootAwakeSpan: 2 * stdtime.Second,
+			sleepWallJump:     -10 * stdtime.Minute,
+		},
+		{
+			name:              "exact_zero_ref_interval_while_parked",
+			knownFreq:         trueFreq,
+			preSleepUpdates:   3,
+			postBootAwakeSpan: 2 * stdtime.Second,
+			sleepWallJump:     -4 * stdtime.Second,
+		},
+		{
+			name:              "unknown_freq_amd64_backward_ntp_step_while_parked",
+			knownFreq:         0,
 			preSleepUpdates:   3,
 			postBootAwakeSpan: 2 * stdtime.Second,
 			sleepWallJump:     -10 * stdtime.Minute,
@@ -332,13 +350,13 @@ func TestPrimedCalibratedClocksParkedWakeAfterHostSleepPreservesFrequency(t *tes
 			dom.gen.Store(1)
 			dom.ok.Store(true)
 
-			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), trueFreq)
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), tc.knownFreq)
 			p.domain = dom
 			p.domainGen.Store(1)
 
 			// Run initial boot Update(true) and optional periodic updates before parking.
 			for i := range tc.preSleepUpdates {
-				if i > 0 {
+				if i > 0 || tc.knownFreq == 0 {
 					fake.advance(stdtime.Second, trueFreq)
 				}
 				res := p.Update(i == 0)

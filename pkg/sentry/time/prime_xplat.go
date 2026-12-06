@@ -183,7 +183,7 @@ func (p *PrimedCalibratedClocks) updateMonotonic(parked bool) (Parameters, bool)
 		return params, true
 	}
 	if p.knownFreq > 0 {
-		return primeClockWithKnownFreq(c, p.knownFreq)
+		return primeOrReprimeWithSeedFreq(c, parked, p.knownFreq)
 	}
 	b := p.takeBootMonotonic()
 	if !b.valid {
@@ -206,7 +206,7 @@ func updateClockWithSeedFreq(c *CalibratedClock, parked bool, seedFreq uint64) (
 	if seedFreq == 0 {
 		return Parameters{}, false
 	}
-	return primeClockWithKnownFreq(c, seedFreq)
+	return primeOrReprimeWithSeedFreq(c, parked, seedFreq)
 }
 
 func freqDeviatesBeyond(got, ref, maxRelDiv uint64) bool {
@@ -294,20 +294,34 @@ func reuseRecentSingleSample(c *CalibratedClock) (params Parameters, ok bool, sk
 	return Parameters{}, false, false
 }
 
-// primeClockWithKnownFreq seeds c from its first collected sample and a
+// primeOrReprimeWithSeedFreq seeds c from its first collected sample and a
 // validated counter frequency (hardware CNTFRQ_EL0 on arm64, or monotonic's
-// validated boot frequency on amd64). The sample remains in c.ref.samples so
-// the next Update refines the clock with errorAdjust without backward jumps.
+// validated boot frequency on amd64). If a parked Update reset c (for example
+// after a backward CLOCK_REALTIME step or zero-interval muldiv64 overflow),
+// it resamples once and primes immediately. The sample remains in c.ref.samples
+// so the next Update refines the clock with errorAdjust without backward jumps.
 //
 // +checklocksexclude:c.mu
-func primeClockWithKnownFreq(c *CalibratedClock, freq uint64) (Parameters, bool) {
+func primeOrReprimeWithSeedFreq(c *CalibratedClock, parked bool, freq uint64) (Parameters, bool) {
 	if freq == 0 {
 		return Parameters{}, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ready || len(c.ref.samples) != 1 {
-		return c.params, c.ready
+	if c.ready {
+		return c.params, true
+	}
+	if len(c.ref.samples) == 0 {
+		if !parked {
+			return Parameters{}, false
+		}
+		if err := c.ref.Sample(); err != nil {
+			c.Warningf("Unable to resample clock after parked reset: %v.", err)
+			return Parameters{}, false
+		}
+	}
+	if len(c.ref.samples) != 1 {
+		return Parameters{}, false
 	}
 	newest := c.ref.samples[0]
 	c.params = Parameters{
@@ -315,6 +329,7 @@ func primeClockWithKnownFreq(c *CalibratedClock, freq uint64) (Parameters, bool)
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
 	}
+	c.errorNS = 0
 	c.ready = true
 	return c.params, true
 }
