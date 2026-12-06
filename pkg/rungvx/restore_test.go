@@ -16,6 +16,7 @@ package rungvx
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/gvx"
@@ -43,6 +44,17 @@ func TestParseRestoreServeAndAttachBindFlags(t *testing.T) {
 	}
 	if len(rc.cfg.Mounts) != 1 || rc.cfg.Mounts[0].Kind != gvx.MountBind || rc.cfg.Mounts[0].HostPath != "/host/data" || rc.cfg.Mounts[0].GuestPath != "/mnt/data" || !rc.cfg.Mounts[0].ReadOnly {
 		t.Fatalf("Mounts = %+v, want 1 ro bind mount", rc.cfg.Mounts)
+	}
+}
+
+func TestParseRestoreRejectsCPUProfileFlag(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	_, code, done := parseRestoreArgs([]string{
+		"-checkpoint-dir", t.TempDir(),
+		"--cpu-profile", "portable",
+	}, bytes.NewReader(nil), &stdout, &stderr)
+	if !done || code != 2 || !strings.Contains(stderr.String(), "cpu-profile") {
+		t.Fatalf("parseRestoreArgs = (code %d, done %v, stderr %q), want usage error 2: a restore keeps the CPU features of its bundle", code, done, stderr.String())
 	}
 }
 
