@@ -301,4 +301,44 @@ func TestCheckpointManifestPermModeValidation(t *testing.T) {
 	if err := sbVirtual.validateManifestMounts(hostManifest); !errors.Is(err, ErrCheckpointManifest) {
 		t.Fatalf("PermHost bundle into virtual config = %v, want ErrCheckpointManifest", err)
 	}
+
+	// Hostfs named volumes also record and enforce PermMode in manifests.
+	sbVolHost := &Sandbox{
+		mounts: []sandboxMount{{
+			Mount: Mount{
+				Kind:       MountVolume,
+				VolumeName: "shared",
+				Driver:     DriverHostfs,
+				GuestPath:  "/vol",
+				PermMode:   HostPermHost,
+			},
+		}},
+	}
+	sbVolVirtual := &Sandbox{
+		mounts: []sandboxMount{{
+			Mount: Mount{
+				Kind:       MountVolume,
+				VolumeName: "shared",
+				Driver:     DriverHostfs,
+				GuestPath:  "/vol",
+			},
+		}},
+	}
+	volHostManifest := sandboxManifestMounts(sbVolHost.mounts)
+	if len(volHostManifest) != 1 || volHostManifest[0].PermMode != HostPermHost {
+		t.Fatalf("hostfs volume host manifest = %+v, want PermMode=host", volHostManifest)
+	}
+	volVirtualManifest := sandboxManifestMounts(sbVolVirtual.mounts)
+	if len(volVirtualManifest) != 1 || volVirtualManifest[0].PermMode != "" {
+		t.Fatalf("hostfs volume virtual manifest = %+v, want omitted PermMode", volVirtualManifest)
+	}
+	if err := sbVolHost.validateManifestMounts(volHostManifest); err != nil {
+		t.Fatalf("matching hostfs volume PermHost manifest rejected: %v", err)
+	}
+	if err := sbVolHost.validateManifestMounts(volVirtualManifest); !errors.Is(err, ErrCheckpointManifest) {
+		t.Fatalf("virtual hostfs volume into PermHost config = %v, want ErrCheckpointManifest", err)
+	}
+	if err := sbVolVirtual.validateManifestMounts(volHostManifest); !errors.Is(err, ErrCheckpointManifest) {
+		t.Fatalf("PermHost hostfs volume into virtual config = %v, want ErrCheckpointManifest", err)
+	}
 }

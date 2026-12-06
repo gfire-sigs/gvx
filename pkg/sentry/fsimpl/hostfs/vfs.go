@@ -310,6 +310,9 @@ type inode struct {
 	// tmp holds the host state of a file that the guest created with
 	// O_TMPFILE, or nil. Protected by fs.mu. See tmpfile.go.
 	tmp *tmpFile
+	// tmpNamed mirrors tmp != nil && tmp.named() for lock-free readers holding
+	// inode locks (attrMu/wmu) without violating the fs.mu -> inode lock order.
+	tmpNamed atomicbitops.Bool `state:"nosave"`
 
 	savedRel    string
 	savedTmpRel string

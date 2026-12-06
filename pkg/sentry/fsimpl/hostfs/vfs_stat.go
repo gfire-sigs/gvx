@@ -75,7 +75,7 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, mnt *vfs.
 		if info, err := h.fstat(d.fs.ws.host); err == nil {
 			d.inode.attrMu.Lock()
 			d.inode.cur.info = info
-			if d.tmpOf() == nil {
+			if !d.inode.tmpNamed.Load() {
 				d.inode.cur.attr.Mode = d.inode.cur.attr.Mode&linux.S_IFMT | defaultPerm(info)
 			}
 			d.inode.cur.attr.UID = info.uid
@@ -171,7 +171,7 @@ func (d *dentry) isDead() bool {
 // and the inode snapshot that open files see.
 func (d *dentry) setAttr(mode, uid, gid *uint32, h *hostHandle) error {
 	if d.fs.ws.permMode == PermHost && h != nil {
-		if d.tmpOf() != nil {
+		if d.inode.tmpNamed.Load() {
 			// Keep linkable O_TMPFILE (~gvx~tmp.*) at 0600 on disk until LinkAt;
 			// apply owner changes to the open handle and track sanitized mode in
 			// memory until linkTmp applies it before rename.
@@ -194,11 +194,17 @@ func (d *dentry) setAttr(mode, uid, gid *uint32, h *hostHandle) error {
 			} else {
 				d.inode.cur.attr.Ctime = time.Now().UnixNano()
 			}
-			if mode != nil {
+			stillTmp := d.inode.tmpNamed.Load()
+			if mode != nil && stillTmp {
 				d.inode.cur.attr.Mode = d.inode.cur.attr.Mode&linux.S_IFMT | sanitizeHostMode(*mode, false)
 			}
 			d.inode.attrMu.Unlock()
-			return nil
+			if stillTmp || mode == nil {
+				return nil
+			}
+			// linkTmpLocked finished concurrently before attrMu; apply mode to
+			// the linked handle now without re-applying uid/gid.
+			uid, gid = nil, nil
 		}
 		d.inode.guestBegin()
 		info, err := d.fs.ws.setHandleAttr(h, mode, uid, gid)

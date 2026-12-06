@@ -173,7 +173,7 @@ func (fd *regularFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Stat
 	}
 	e.info = info
 	if d.fs.ws.permMode == PermHost {
-		if d.tmpOf() == nil {
+		if !d.inode.tmpNamed.Load() {
 			e.attr.Mode = e.attr.Mode&linux.S_IFMT | defaultPerm(info)
 		}
 		e.attr.UID = info.uid
@@ -313,7 +313,7 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 						needChmod = false
 						ino.attrMu.Lock()
 						ino.cur.info = info
-						if d.tmpOf() == nil {
+						if !ino.tmpNamed.Load() {
 							ino.cur.attr.Mode = ino.cur.attr.Mode&linux.S_IFMT | hostMode
 						}
 						ino.attrMu.Unlock()

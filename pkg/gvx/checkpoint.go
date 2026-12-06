@@ -337,7 +337,7 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 			}
 		}
 		var permMode HostPermMode
-		if sm.Kind == MountBind && sm.PermMode == HostPermHost {
+		if sm.PermMode == HostPermHost {
 			permMode = HostPermHost
 		}
 		out[i] = ManifestMount{

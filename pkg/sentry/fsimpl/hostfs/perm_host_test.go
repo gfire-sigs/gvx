@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -518,7 +519,9 @@ func TestPermHostTmpfileStatAndFchmodBeforeLink(t *testing.T) {
 	checkTmpDiskMode("after fchmod")
 
 	// LinkAt publishes the fchmod'd mode to the host entry.
-	e.linkFD(tfd, "linked_after_fchmod.txt")
+	if err := e.linkFD(tfd, "linked_after_fchmod.txt"); err != nil {
+		t.Fatalf("LinkAt(linked_after_fchmod.txt): %v", err)
+	}
 	if got := hostUnixMode(t, e.host("linked_after_fchmod.txt")); got != 0o640 {
 		t.Errorf("host mode of linked_after_fchmod.txt = %#o, want 0640", got)
 	}
@@ -548,4 +551,64 @@ func TestPermHostTmpfileStatAndFchmodBeforeLink(t *testing.T) {
 	if got := hostUnixMode(t, e.host("exec_only_dir")); got != 0o111 {
 		t.Errorf("host mode of exec_only_dir = %#o, want 0111", got)
 	}
+}
+
+func TestPermHostConcurrentFchmodAndStatAt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("PermHost is unsupported on Windows")
+	}
+	dir := resolvedTempDir(t)
+	e, _ := openEnvAt(t, dir, workspaceOptions{
+		coalesce: defaultCoalesceWindow,
+		permMode: PermHost,
+	})
+
+	fd, err := e.vfsObj.OpenAt(e.ctx, e.creds, e.pop("race.txt"), &vfs.OpenOptions{
+		Flags: linux.O_CREAT | linux.O_RDWR,
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(race.txt): %v", err)
+	}
+	defer fd.DecRef(e.ctx)
+
+	const iters = 100
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := range iters {
+			mode := uint16(0o640)
+			if i%2 == 0 {
+				mode = 0o644
+			}
+			if err := fd.SetStat(e.ctx, vfs.SetStatOptions{
+				Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: mode},
+			}); err != nil {
+				t.Errorf("SetStat(%#o): %v", mode, err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range iters {
+			if _, err := e.vfsObj.StatAt(e.ctx, e.creds, e.pop("race.txt"), &vfs.StatOptions{
+				Mask: linux.STATX_MODE,
+			}); err != nil {
+				t.Errorf("StatAt(race.txt): %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range iters {
+			if _, err := fd.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MODE}); err != nil {
+				t.Errorf("fd.Stat(race.txt): %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
 }

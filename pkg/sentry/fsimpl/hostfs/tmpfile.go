@@ -285,6 +285,7 @@ func (i *inode) releaseTmp() {
 		return
 	}
 	i.tmp = nil
+	i.tmpNamed.Store(false)
 	if t.named() {
 		if !i.fs.preserveSavedTmp && i.fs.ws != nil {
 			i.fs.ws.removeTmp(t)
@@ -308,6 +309,7 @@ func (d *dentry) tmpOf() *tmpFile {
 func (fs *filesystem) newTmpDentryLocked(e entry, t *tmpFile) *dentry {
 	ino := fs.inodeForLocked(e, ".")
 	ino.tmp = t
+	ino.tmpNamed.Store(t.named())
 	ino.unlinked.Store(true)
 	if t.named() {
 		t.parent.refs.Add(1)
@@ -389,6 +391,13 @@ func (fs *filesystem) linkTmpLocked(creds *auth.Credentials, src, parent *dentry
 		return translateHostError(err)
 	}
 	ino.tmp = nil
+	ino.attrMu.Lock()
+	ino.tmpNamed.Store(false)
+	curPerm := ino.cur.attr.Mode & 0o7777
+	ino.attrMu.Unlock()
+	if fs.ws.permMode == PermHost && curPerm != e.attr.Mode&0o7777 {
+		_ = fs.ws.setAttr(rel, &curPerm, nil, nil)
+	}
 	ino.savedTmpRel = ""
 	t.parent.decRefLocked()
 	ino.unlinked.Store(false)
