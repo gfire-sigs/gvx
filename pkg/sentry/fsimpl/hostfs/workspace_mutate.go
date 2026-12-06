@@ -241,7 +241,7 @@ func (w *Workspace) renameHostEntryLocked(oldRel, newRel string, haveLock bool, 
 		case hostKindSymlink:
 			safe := !(dstExists && dst.virtual && w.dstVirtualHostCollidesLocked(newRel))
 			if safe {
-				_, safe = w.hostSymlinkSafeAtLocked(newRel, dstLeaf, src.attr.Symlink, nil, badDstLeaf)
+				safe = w.hostSymlinkKeptAtLocked(newRel, dstLeaf, src.attr.Symlink, nil, badDstLeaf)
 			}
 			if !safe {
 				var derr error

@@ -84,6 +84,23 @@ func TestMountSymlinkModeConfigValidation(t *testing.T) {
 		},
 	}
 
+	hostConfigs := []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "SymlinkHost bind mount",
+			cfg:  Config{Mounts: []Mount{{Kind: MountBind, HostPath: wsDir, GuestPath: "/w", SymlinkMode: SymlinkHost}}},
+		},
+		{
+			name: "SymlinkHost workspace",
+			cfg:  Config{WorkspacePath: wsDir, WorkspaceSymlinkMode: SymlinkHost},
+		},
+	}
+	if runtime.GOOS != "linux" {
+		invalidConfigs = append(invalidConfigs, hostConfigs...)
+	}
+
 	for _, tc := range invalidConfigs {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.cfg
@@ -92,6 +109,16 @@ func TestMountSymlinkModeConfigValidation(t *testing.T) {
 				t.Fatalf("normalize() = %v, want ErrInvalidConfig", err)
 			}
 		})
+	}
+	if runtime.GOOS == "linux" {
+		for _, tc := range hostConfigs {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := tc.cfg
+				if err := cfg.normalize(); err != nil {
+					t.Fatalf("normalize() = %v, want nil", err)
+				}
+			})
+		}
 	}
 }
 
@@ -129,6 +156,48 @@ func TestOpenMountsSymlinkModeConflictValidation(t *testing.T) {
 			t.Errorf("workspace SymlinkMode() = %q, want %q", ws.SymlinkMode(), hostfs.SymlinkContained)
 		}
 	}
+
+	t.Run("SymlinkHost conflict", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("SymlinkHost is Linux only")
+		}
+		cfg := Config{Mounts: []Mount{
+			{Kind: MountBind, HostPath: wsDir, GuestPath: "/a", SymlinkMode: SymlinkHost},
+			{Kind: MountBind, HostPath: wsDir, GuestPath: "/b", SymlinkMode: SymlinkContained},
+		}}
+		if err := cfg.normalize(); err != nil {
+			t.Fatalf("normalize: %v", err)
+		}
+		sb := &Sandbox{cfg: cfg}
+		t.Cleanup(func() { _ = sb.closeMounts() })
+		if err := sb.openMounts(); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("openMounts(conflicting SymlinkMode) = %v, want ErrInvalidConfig", err)
+		}
+	})
+
+	t.Run("SymlinkHost matching", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("SymlinkHost is Linux only")
+		}
+		hostDir := t.TempDir()
+		cfg := Config{Mounts: []Mount{
+			{Kind: MountBind, HostPath: hostDir, GuestPath: "/ro", ReadOnly: true, SymlinkMode: SymlinkHost},
+			{Kind: MountBind, HostPath: hostDir, GuestPath: "/rw", SymlinkMode: SymlinkHost},
+		}}
+		if err := cfg.normalize(); err != nil {
+			t.Fatalf("normalize: %v", err)
+		}
+		sb := &Sandbox{cfg: cfg}
+		t.Cleanup(func() { _ = sb.closeMounts() })
+		if err := sb.openMounts(); err != nil {
+			t.Fatalf("openMounts: %v", err)
+		}
+		for _, ws := range sb.workspaces {
+			if ws.SymlinkMode() != hostfs.SymlinkHost {
+				t.Errorf("workspace SymlinkMode() = %q, want %q", ws.SymlinkMode(), hostfs.SymlinkHost)
+			}
+		}
+	})
 }
 
 func TestParseMountSymlinksOption(t *testing.T) {
@@ -149,7 +218,26 @@ func TestParseMountSymlinksOption(t *testing.T) {
 		t.Errorf("SymlinkMode = %q, want %q", mVol.SymlinkMode, SymlinkVirtual)
 	}
 
+	for _, spec := range []string{
+		"type=bind,src=" + wsDir + ",dst=/work,readonly,symlinks=host",
+		"type=bind,src=" + wsDir + ",dst=/work,readonly,symlinks=HOST",
+	} {
+		mHost, err := ParseMount(spec)
+		if runtime.GOOS != "linux" {
+			if err == nil {
+				t.Errorf("ParseMount(%q) succeeded off Linux, want error", spec)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("ParseMount(%q): %v", spec, err)
+		} else if mHost.SymlinkMode != SymlinkHost {
+			t.Errorf("ParseMount(%q).SymlinkMode = %q, want %q", spec, mHost.SymlinkMode, SymlinkHost)
+		}
+	}
+
 	badSpecs := []string{
+		"type=volume,src=v,dst=/v,driver=ext4lite,symlinks=host",
 		"type=bind,src=" + wsDir + ",dst=/work,symlinks=",
 		"type=bind,src=" + wsDir + ",dst=/work,symlinks",
 		"type=bind,src=" + wsDir + ",dst=/work,symlinks=bogus",

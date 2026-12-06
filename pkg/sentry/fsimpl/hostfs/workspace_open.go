@@ -670,7 +670,7 @@ func isSymlinkFallbackError(err error) bool {
 
 // Symlink creates a guest symbolic link at linkRelPath. In default
 // SymlinkVirtual mode, the link lives only in .gvx_meta. In SymlinkContained
-// mode on Unix hosts, eligible contained targets materialize via symlinkat(2),
+// or SymlinkHost mode on Unix hosts, eligible contained targets materialize via symlinkat(2),
 // while all other targets and Windows hosts fall back to .gvx_meta.
 func (w *Workspace) Symlink(target, linkRelPath string) error {
 	cleanLink, err := CleanRelativePath(linkRelPath)

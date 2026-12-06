@@ -375,8 +375,9 @@ type OpenOptions struct {
 	// defaults to SymlinkVirtual (or SymlinkContained when PermMode is
 	// PermHost). SymlinkContained materializes eligible relative symlinks on
 	// Unix hosts and falls back to virtual records for non-eligible targets
-	// and on Windows when PermMode is PermVirtual. Unsupported for single-file
-	// mounts.
+	// and on Windows when PermMode is PermVirtual. SymlinkHost also shows every
+	// host symbolic link with its host target; Linux only. Unsupported for
+	// single-file mounts.
 	SymlinkMode SymlinkMode
 
 	// PermMode selects how file permissions and ownership are persisted. Empty
@@ -559,6 +560,9 @@ func openWorkspace(hostPath string, readOnly bool, opts workspaceOptions) (*Work
 	}
 	if _, err := parseSymlinkMode(opts.symlinkMode); err != nil {
 		return nil, err
+	}
+	if opts.symlinkMode == SymlinkHost && runtime.GOOS != "linux" {
+		return nil, fmt.Errorf("hostfs: SymlinkMode %q is supported on Linux hosts only", SymlinkHost)
 	}
 	hostOS := opts.hostOS
 	if hostOS == "" {
