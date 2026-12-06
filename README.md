@@ -221,7 +221,8 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 | [`docs/glossary.md`](docs/glossary.md): Terms, backends, and deliverables | [`docs/extensions-plan.md`](docs/extensions-plan.md): Extension SPI and `ext/` submodule |
 | [`docs/recipes/docker-engine.md`](docs/recipes/docker-engine.md): Run `docker:dind` inside `gvx` | [`docs/moonshots.md`](docs/moonshots.md): Host GPU acceleration architecture |
 | [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | Component specs under `docs/components/` (`hypervisors`, `ext4lite`, `hostfs`, `netbackend`, `oci`, `hostlockdown`, `android`) |
-| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
+| [`docs/recipes/snapshot-image.md`](docs/recipes/snapshot-image.md): Pre-warmed snapshot container images | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
+| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | |
 
 ## Development and Contributing
 
