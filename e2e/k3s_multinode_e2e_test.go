@@ -119,7 +119,17 @@ checks() {
   log "NODES-READY $(( $(date +%s) - t0 ))"
   k get nodes -o wide
 
-  cat <<EOF | k apply -f - >/dev/null
+  # Wait for kube-controller-manager to create the default ServiceAccount
+  # before creating pods, matching the single-node, Calico, and NetworkPolicy
+  # k3s tests.
+  sa_t0=$(date +%s)
+  until k get serviceaccount default >/dev/null 2>&1; do
+    if [ $(( $(date +%s) - sa_t0 )) -gt 120 ]; then fail "default serviceaccount not ready"; return 1; fi
+    sleep 1
+  done
+
+  apply_workloads() {
+    k apply -f - 2>&1 <<EOF
 apiVersion: v1
 kind: Pod
 metadata: {name: pod-server, labels: {app: web}}
@@ -143,6 +153,22 @@ spec:
   selector: {app: web}
   ports: [{port: 80, targetPort: 8080}]
 EOF
+  }
+  apply_ok=0
+  apply_err=""
+  i=0
+  while [ "$i" -lt 15 ]; do
+    if apply_err=$(apply_workloads); then
+      apply_ok=1
+      break
+    fi
+    i=$((i+1))
+    if [ "$i" -lt 15 ]; then sleep 2; fi
+  done
+  if [ "$apply_ok" != 1 ]; then
+    fail "apply workloads: $apply_err"
+    return 1
+  fi
   if k wait --for=condition=Ready pod/pod-server pod/pod-agent --timeout=900s >/dev/null 2>&1; then
     log "PODS-READY $(( $(date +%s) - t0 ))"
   else
