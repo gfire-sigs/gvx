@@ -6,6 +6,43 @@ Host-specific code sits in isolated packages and OS-suffixed sibling files rathe
 
 This document defines the supported targets, package import boundaries, cross-cutting kernel contracts, and verification tooling across `main`.
 
+## Contents
+
+<!-- toc:begin -->
+- [1. Executive Summary and System Scope](#1-executive-summary-and-system-scope)
+  - [1.1 Supported Host Targets](#11-supported-host-targets)
+  - [1.2 Deliverables and Feature Map](#12-deliverables-and-feature-map)
+- [2. Repository Layout and Upstream Synchronization](#2-repository-layout-and-upstream-synchronization)
+  - [2.1 Layered Subsystem Map and Import Directionality](#21-layered-subsystem-map-and-import-directionality)
+  - [2.2 Three-Tier Upstream Isolation Model](#22-three-tier-upstream-isolation-model)
+  - [2.3 Upstream Diff and Synchronization Procedure](#23-upstream-diff-and-synchronization-procedure)
+- [3. Subsystems and Cross-Cutting Contracts](#3-subsystems-and-cross-cutting-contracts)
+  - [3.1 Host OS Primitives and Build-Tag Decoupling](#31-host-os-primitives-and-build-tag-decoupling)
+  - [3.2 Hardware Hypervisor Backends: `whpx` and `hvf`](#32-hardware-hypervisor-backends-whpx-and-hvf)
+  - [3.3 Stub-Process Execution Engine: `platform/systrap`](#33-stub-process-execution-engine-platformsystrap)
+  - [3.4 Register Preservation and Two-Tier Synchronization](#34-register-preservation-and-two-tier-synchronization)
+  - [3.5 Dual-Track Networking Backend: `pkg/netbackend`](#35-dual-track-networking-backend-pkgnetbackend)
+  - [3.6 OCI Image Compilation and Host CA Injection](#36-oci-image-compilation-and-host-ca-injection)
+  - [3.7 Host Filesystem Driver: `pkg/sentry/fsimpl/hostfs`](#37-host-filesystem-driver-pkgsentryfsimplhostfs)
+  - [3.8 Volume Filesystem Driver: `pkg/sentry/fsimpl/ext4lite`](#38-volume-filesystem-driver-pkgsentryfsimplext4lite)
+  - [3.9 Host Self-Lockdown and Security Model](#39-host-self-lockdown-and-security-model)
+  - [3.10 Optional Containerd Control Adapter](#310-optional-containerd-control-adapter)
+  - [3.11 Guest Kernel Interfaces for Docker Engine and Kubernetes](#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes)
+  - [3.12 State Shared Across Sandboxes in One Process](#312-state-shared-across-sandboxes-in-one-process)
+  - [3.13 Pre-Lockdown Checkpoint and Restore](#313-pre-lockdown-checkpoint-and-restore)
+  - [3.14 Android Host Runtime and Packaging](#314-android-host-runtime-and-packaging)
+  - [3.15 Sandbox Lifecycle](#315-sandbox-lifecycle)
+- [4. Implementation History, Verification, and Tooling](#4-implementation-history-verification-and-tooling)
+  - [4.1 Test Architecture and Native-First Verification](#41-test-architecture-and-native-first-verification)
+  - [4.2 Continuous Integration Matrix](#42-continuous-integration-matrix)
+  - [4.3 Containerd Shim Verification](#43-containerd-shim-verification)
+  - [4.4 Embedded `internal/xsys/unix` Package](#44-embedded-internalxsysunix-package)
+  - [4.5 The gVisor Static Analyzers (`tools/gvisorlint`)](#45-the-gvisor-static-analyzers-toolsgvisorlint)
+  - [4.6 Native State Code Generator (`tools/gostateify`)](#46-native-state-code-generator-toolsgostateify)
+  - [4.7 Third-Party License Collector (`tools/licenses`)](#47-third-party-license-collector-toolslicenses)
+  - [4.8 Reproducible Builds](#48-reproducible-builds)
+<!-- toc:end -->
+
 ---
 
 ## 1. Executive Summary and System Scope

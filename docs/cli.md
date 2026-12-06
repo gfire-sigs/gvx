@@ -6,6 +6,56 @@ The CLI compiles image layers into read-only EROFS files, opens all host mounts 
 
 Consult [`architecture.md`](architecture.md) for system internals, [`compatibility.md`](compatibility.md) for workload status, and [`troubleshooting.md`](troubleshooting.md) for failure diagnosis.
 
+## Contents
+
+<!-- toc:begin -->
+- [1. Execution Model](#1-execution-model)
+- [2. Subcommand Overview](#2-subcommand-overview)
+  - [2.1 Sandbox Lifecycle](#21-sandbox-lifecycle)
+  - [2.2 Live Control, Inspection, and Checkpointing](#22-live-control-inspection-and-checkpointing)
+  - [2.3 Images and Registries](#23-images-and-registries)
+  - [2.4 Filesystems, Volumes, and Networking](#24-filesystems-volumes-and-networking)
+  - [2.5 System, Diagnostics, and Licensing](#25-system-diagnostics-and-licensing)
+- [3. `rungvx run`](#3-rungvx-run)
+  - [Recommended Flag Spellings for Engine vs. Architecture](#recommended-flag-spellings-for-engine-vs-architecture)
+  - [3.1 Docker-Compatible Flags](#31-docker-compatible-flags)
+  - [3.2 `gvx`-Specific Flags](#32-gvx-specific-flags)
+  - [3.3 Tunables](#33-tunables)
+- [4. Operational Semantics of `run`](#4-operational-semantics-of-run)
+  - [4.1 Command and Environment](#41-command-and-environment)
+  - [4.2 User and Permissions](#42-user-and-permissions)
+  - [4.3 Hostname](#43-hostname)
+  - [4.4 Mounts and Volumes](#44-mounts-and-volumes)
+  - [4.5 Resource Limits](#45-resource-limits)
+  - [4.6 Guest Kernel Environment](#46-guest-kernel-environment)
+  - [4.7 Published Ports](#47-published-ports)
+  - [4.8 Raw Sockets, Netfilter, and `conntrack`](#48-raw-sockets-netfilter-and-conntrack)
+  - [4.9 Failures and Diagnostics](#49-failures-and-diagnostics)
+  - [4.10 Host Root Certificates](#410-host-root-certificates)
+  - [4.11 Checkpoint and Restore](#411-checkpoint-and-restore)
+  - [4.12 Control Socket Subcommands](#412-control-socket-subcommands)
+  - [4.13 NAT Bandwidth Limits](#413-nat-bandwidth-limits)
+  - [4.14 Host NAT Policy](#414-host-nat-policy)
+  - [4.15 GPU Extension (`-tags ext_gpu`)](#415-gpu-extension--tags-ext_gpu)
+- [5. Images, Registries, and Host DNS](#5-images-registries-and-host-dns)
+  - [5.1 Pull Policy](#51-pull-policy)
+  - [5.2 Host DNS Servers](#52-host-dns-servers)
+- [6. Storage, System, and Shell Completion Commands](#6-storage-system-and-shell-completion-commands)
+  - [6.1 Image Store (`rungvx image`)](#61-image-store-rungvx-image)
+  - [6.2 Named Volumes (`rungvx volume`)](#62-named-volumes-rungvx-volume)
+  - [6.3 System Diagnostics (`rungvx system`) and Templates](#63-system-diagnostics-rungvx-system-and-templates)
+  - [6.4 Shell Completion](#64-shell-completion)
+- [7. Summary of Differences from Docker](#7-summary-of-differences-from-docker)
+- [8. Compact Command Examples](#8-compact-command-examples)
+- [9. `rungvx license`](#9-rungvx-license)
+- [10. `rungvx version`](#10-rungvx-version)
+- [11. Nested Execution](#11-nested-execution)
+  - [11.1 `rungvx` Inside `rungvx`](#111-rungvx-inside-rungvx)
+  - [11.2 `rungvx` Inside Docker with Upstream `runsc`](#112-rungvx-inside-docker-with-upstream-runsc)
+  - [11.3 Nested Limits](#113-nested-limits)
+- [12. Android Operation](#12-android-operation)
+<!-- toc:end -->
+
 ---
 
 ## 1. Execution Model
