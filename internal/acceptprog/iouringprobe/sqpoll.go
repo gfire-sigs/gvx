@@ -608,18 +608,25 @@ func testSQPollLimitEPERM() error {
 		return fmt.Errorf("5th SQPOLL ring errno = %v, want EPERM", errno)
 	}
 
-	// Closing one releases its slot so a new SQPOLL ring succeeds.
+	// Closing one releases its slot so a new SQPOLL ring succeeds. The slot
+	// returns only after the poller exits, so retry EPERM until teardown ends.
 	rings[0].Close()
 	rings = rings[1:]
-	rNew, _, err := openRingWithParams(4, ioUringParams{
-		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
-		SQThreadIdle: 10,
-	})
-	if err != nil {
-		return fmt.Errorf("reopen after close: %w", err)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rNew, errno, err := openRingWithParams(4, ioUringParams{
+			Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
+			SQThreadIdle: 10,
+		})
+		if err == nil {
+			rings = append(rings, rNew)
+			return nil
+		}
+		if errno != unix.EPERM || time.Now().After(deadline) {
+			return fmt.Errorf("reopen after close: %w", err)
+		}
+		time.Sleep(time.Millisecond)
 	}
-	rings = append(rings, rNew)
-	return nil
 }
 
 func testSQPollCloseStopsPoller() error {
