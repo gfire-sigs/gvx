@@ -195,15 +195,26 @@ func (w *Workspace) createFileLocked(rel string, perm, uid, gid uint32) (*os.Fil
 		hostPerm = sanitizeHostMode(perm, false)
 		openPerm = os.FileMode(hostPerm)
 	}
-	f, err := w.host.openChildAt(pin.h, leaf, os.O_RDWR|os.O_CREATE|os.O_EXCL, openPerm)
-	if err != nil {
-		return nil, entry{}, err
-	}
-	info, err := w.host.fstat(f)
-	if err != nil {
-		_ = f.Close()
-		_ = w.host.unlinkAt(pin.h, leaf)
-		return nil, entry{}, err
+	var (
+		f    *os.File
+		info hostInfo
+	)
+	if opener, ok := w.host.(childInfoOpener); ok {
+		f, info, err = opener.openChildAtInfo(pin.h, leaf, os.O_RDWR|os.O_CREATE|os.O_EXCL, openPerm)
+		if err != nil {
+			return nil, entry{}, err
+		}
+	} else {
+		f, err = w.host.openChildAt(pin.h, leaf, os.O_RDWR|os.O_CREATE|os.O_EXCL, openPerm)
+		if err != nil {
+			return nil, entry{}, err
+		}
+		info, err = w.host.fstat(f)
+		if err != nil {
+			_ = f.Close()
+			_ = w.host.unlinkAt(pin.h, leaf)
+			return nil, entry{}, err
+		}
 	}
 	var attr POSIXAttr
 	key := w.keyOf(rel, info)

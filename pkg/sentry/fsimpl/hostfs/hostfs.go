@@ -190,10 +190,10 @@ type Workspace struct {
 
 	// meta holds the records of .gvx_meta. See meta_table.go.
 	meta *metaTable
-	// metaLock holds the pre-opened .gvx_meta.lock file for directory
+	// metaLock holds the pre-opened .gvx_meta.lock handle for directory
 	// workspaces, or nil in single-file mode and on read-only workspaces before
 	// any writer creates the lock file.
-	metaLock          atomic.Pointer[os.File]
+	metaLock          atomic.Pointer[metaLockHandle]
 	metaEpoch         atomic.Uint64
 	lastLockCommit    atomic.Uint64
 	lastLockCompact   atomic.Uint64
@@ -223,15 +223,20 @@ type Workspace struct {
 	// encoding of the guest name. nameMu protects it. See names.go.
 	altNames map[altKey]string
 
-	// pinMu protects pins, the sweep state, and the fields of every pin but
-	// h, id, and root. pins holds the pinned directory handles by
-	// workspace-relative path.
+	// pinMu protects pins, pinHead, pinTail, the sweep state, and the fields
+	// of every pin but h, id, key, and root. pins holds the pinned directory
+	// handles by workspace-relative path.
 	pinMu      sync.Mutex
 	pins       map[string]*dirPin
+	pinHead    *dirPin
+	pinTail    *dirPin
 	rootPin    dirPin
 	pinsClosed bool
 	sweepArmed bool
 	sweepTimer *time.Timer
+
+	// roCache caches bounded small-file contents on read-only workspaces.
+	roCache *roContentCache
 
 	// clock returns monotonic nanoseconds for cache expiry.
 	clock func() int64
@@ -743,6 +748,9 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 		symlinkMode:      symlinkMode,
 		permMode:         permMode,
 		orphans:          orphanCollector{dirsPerStep: opts.orphanDirsPerStep},
+	}
+	if readOnly && single == "" {
+		w.roCache = newROContentCache(roCacheMaxTotalBytes)
 	}
 	if opts.metaDir != "" {
 		if single != "" {
