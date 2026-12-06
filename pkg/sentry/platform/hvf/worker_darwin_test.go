@@ -18,6 +18,7 @@ package hvf
 
 import (
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -109,58 +110,109 @@ func TestSpinWaitRequestAndDone(t *testing.T) {
 	}
 }
 
-func TestSubmitAndAdaptiveAwait(t *testing.T) {
-	// submit reports woke=true only when the worker had parked (asleep=true).
+func spinDelay(d time.Duration) {
+	ticks := spinTicks(d, readCounterFreq())
+	start := readSystemCounter()
+	for readSystemCounter()-start < ticks {
+		cpuYield()
+	}
+}
+
+func TestWorkerBurstPromotionAndColdPark(t *testing.T) {
 	w := &vcpuWorker{wake: make(chan struct{}, 1)}
 	req := &switchReq{wake: make(chan struct{}, 1)}
-	if woke := w.submit(req); woke {
-		t.Fatal("submit on awake worker reported woke=true, want false")
-	}
-	w.req.Store(nil)
 
-	w.asleep.Store(true)
-	if woke := w.submit(req); !woke {
-		t.Fatal("submit on asleep worker reported woke=false, want true")
-	}
-	select {
-	case <-w.wake:
-	default:
-		t.Fatal("submit on asleep worker did not signal wake channel")
-	}
-
-	// await(true) resets hotHits and completes immediately if done is already set.
-	req.hotHits = 2
-	req.done.Store(1)
-	req.await(true)
-	if req.hotHits != 0 {
-		t.Fatalf("await(true) left hotHits=%d, want 0", req.hotHits)
-	}
-
-	// await(true) parks without missed wakeups when finish arrives asynchronously.
-	req.done.Store(0)
+	var workerParkedReplies atomic.Int32
+	done := make(chan struct{})
 	go func() {
-		time.Sleep(time.Millisecond)
-		req.finish()
+		defer close(done)
+		for {
+			r := w.nextRequest()
+			if r == nil {
+				return
+			}
+			// Simulate a 12us guest slice: longer than the 4us cold spin,
+			// well inside the 40us hot spin budget.
+			spinDelay(12 * time.Microsecond)
+			if r.parked.Load() != 0 {
+				workerParkedReplies.Add(1)
+			}
+			r.finish()
+		}
 	}()
-	req.await(true)
+	defer func() {
+		w.quit.Store(true)
+		w.poke()
+		<-done
+	}()
+
+	waitAsleep := func(label string) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for !w.asleep.Load() {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: worker did not park within 1s", label)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// Wait for the worker to park cold after startup.
+	waitAsleep("initial idle")
+
+	// Start a mid-latency burst from cold sleep: 12us inter-request spacing
+	// (longer than workerColdSpin=4us, shorter than workerSpin=40us) and 12us
+	// worker execution time (longer than callerColdSpin=4us, shorter than
+	// callerSpin=40us). After handoffBurstThreshold warm-up iterations, both
+	// sides must promote to the 40us hot budget instead of locking into
+	// cold-park ping-pong.
+	const burstIters = 50
+	var wokeCount, hotHandOffs int
+	for i := range burstIters {
+		req.done.Store(0)
+		woke := w.submit(req)
+		if i == 0 && !woke {
+			t.Fatal("first request after initial park reported woke=false, want true")
+		}
+		if woke {
+			wokeCount++
+		} else {
+			hotHandOffs++
+		}
+		req.await(woke)
+		if req.done.Load() != 1 {
+			t.Fatalf("iter %d: await returned with done=0", i)
+		}
+		spinDelay(12 * time.Microsecond)
+	}
+	wantHot := (burstIters - handoffBurstThreshold) / 2
+	if hotHandOffs < wantHot {
+		t.Fatalf("burst hot hand-offs = %d/%d (woke=%d), want at least %d; cold-wake promotion stalled",
+			hotHandOffs, burstIters, wokeCount, wantHot)
+	}
+
+	// After a multi-millisecond idle gap, the worker must park again and the
+	// next isolated request must observe woke=true and complete without missed
+	// wakeups.
+	time.Sleep(5 * time.Millisecond)
+	waitAsleep("post-burst idle")
+
+	req.done.Store(0)
+	woke := w.submit(req)
+	if !woke {
+		t.Fatal("isolated request after idle gap reported woke=false, want true")
+	}
+	req.await(woke)
 	if req.done.Load() != 1 {
-		t.Fatal("await(true) returned before done was set")
+		t.Fatal("isolated await returned with done=0")
 	}
+	waitAsleep("post-isolated idle")
 
-	// await(false) promotes hotHits on fast hit and resets on miss.
-	req.hotHits = 0
-	req.done.Store(1)
-	req.await(false)
-	if req.hotHits != 1 {
-		t.Fatalf("await(false) fast hit left hotHits=%d, want 1", req.hotHits)
-	}
-	req.done.Store(0)
-	go func() {
-		time.Sleep(5 * time.Millisecond)
-		req.finish()
-	}()
-	req.await(false)
-	if req.hotHits != 0 {
-		t.Fatalf("await(false) slow completion left hotHits=%d, want 0", req.hotHits)
+	// Verify that caller-side hot promotion also avoided parking on the bulk of
+	// the post-warmup 12us burst slices.
+	maxParked := int32(handoffBurstThreshold + (burstIters-handoffBurstThreshold)/2 + 2)
+	if parked := workerParkedReplies.Load(); parked > maxParked {
+		t.Fatalf("caller parked on %d/%d burst+isolated slices (max %d), want caller to promote to hot spin",
+			parked, burstIters+1, maxParked)
 	}
 }

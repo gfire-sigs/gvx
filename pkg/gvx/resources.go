@@ -202,12 +202,14 @@ func (g memoryGuard) run(ctx context.Context) bool {
 				default:
 				}
 			}
-			if g.flushScan != nil {
-				g.flushScan()
-			}
-			if curLim := g.currentLimit(); curLim > 0 && g.used() > curLim {
-				g.kill()
-				return true
+			if curLim := g.currentLimit(); curLim > 0 {
+				if g.flushScan != nil {
+					g.flushScan()
+				}
+				if g.used() > curLim {
+					g.kill()
+					return true
+				}
 			}
 			timer.Reset(g.currentInterval())
 		case <-timer.C:
@@ -244,12 +246,14 @@ func (g memoryGuard) run(ctx context.Context) bool {
 						return false
 					case <-g.wakeCh:
 						flushTimer.Stop()
-						if g.flushScan != nil {
-							g.flushScan()
-						}
-						if curLim := g.currentLimit(); curLim > 0 && g.used() > curLim {
-							g.kill()
-							return true
+						if curLim := g.currentLimit(); curLim > 0 {
+							if g.flushScan != nil {
+								g.flushScan()
+							}
+							if g.used() > curLim {
+								g.kill()
+								return true
+							}
 						}
 						timer.Reset(g.currentInterval())
 						continue
@@ -269,12 +273,14 @@ func (g memoryGuard) run(ctx context.Context) bool {
 				case <-ctx.Done():
 					return false
 				case <-g.wakeCh:
-					if g.flushScan != nil {
-						g.flushScan()
-					}
-					if curLim := g.currentLimit(); curLim > 0 && g.used() > curLim {
-						g.kill()
-						return true
+					if curLim := g.currentLimit(); curLim > 0 {
+						if g.flushScan != nil {
+							g.flushScan()
+						}
+						if g.used() > curLim {
+							g.kill()
+							return true
+						}
 					}
 				case <-idleCh:
 				}
