@@ -143,6 +143,8 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` (`< 4.5%` CI gate) | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
+[`tier2-index.md`](tier2-index.md) lists every non-test Tier 2 source file with the first sentence of its documentation. Run `go run ./tools/upstream -mode=index` after you add, remove, or rename a Tier 2 file. Run it again after you change the first doc comment of one.
+
 ![Upstream Synchronization Pipeline](assets/upstream-sync.svg)
 
 ### 2.3 Upstream Diff and Synchronization Procedure
