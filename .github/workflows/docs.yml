@@ -35,3 +35,15 @@ jobs:
         run: go run ./tools/upstream -mode=index -check
       - name: Check documentation references
         run: go run ./tools/upstream -mode=doccheck
+      - name: Test the documentation against the registry and the code
+        # go test passes a pattern that matches no test, so require each name in the list first.
+        # The pattern also runs a documentation test that a later change adds to the two packages.
+        run: |
+          listed="$(go test -list 'TestDocs' ./pkg/rungvx/)"
+          for test in TestDocsNameEveryRegisteredCommand TestDocsNameEveryRunFlag TestDocsFlagDestinationsOfSingleFieldRows; do
+            grep -qx "${test}" <<< "${listed}" || { echo "./pkg/rungvx lacks the test ${test}; update this step"; exit 1; }
+          done
+          # grep reads its input to the end, so go test never writes into a closed pipe.
+          go test -list 'TestDocs' ./pkg/gvx/tuning/ | grep -x 'TestDocsMatchRegistry' > /dev/null ||
+            { echo "./pkg/gvx/tuning lacks the test TestDocsMatchRegistry; update this step"; exit 1; }
+          go test ./pkg/rungvx/ ./pkg/gvx/tuning/ -run 'TestDocs' -count=1
