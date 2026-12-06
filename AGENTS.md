@@ -3,7 +3,7 @@
 This manual governs engineering sessions in the `gvx` repository. It establishes the startup protocol, package and upstream isolation boundaries, ownership invariants, prose discipline, verification procedures, and release rules. `gvx` treats Windows (`windows/amd64`, `windows/arm64`) and macOS (`darwin/arm64`) as co-equal Priority-0 hosts alongside official Linux (`linux/amd64`, `linux/arm64`) and Android (`android/arm64`) support.
 
 > [!IMPORTANT]
-> Read [`docs/architecture.md`](docs/architecture.md) at the outset of every session before planning, writing code, or reviewing changes. Identify the owning subsystem and verify its package boundaries before editing any file.
+> Read [`docs/architecture.md`](docs/architecture.md) before planning, writing code, or reviewing changes. Use the routing table in Section 1 to read only the sections that own the change. Identify the owning subsystem and verify its package boundaries before editing any file.
 
 ---
 
@@ -11,9 +11,9 @@ This manual governs engineering sessions in the `gvx` repository. It establishes
 
 Execute these steps before editing repository files.
 
-1. Read [`docs/architecture.md`](docs/architecture.md) to verify subsystem boundaries, system-call contracts, and upstream isolation rules.
+1. Read the sections of [`docs/architecture.md`](docs/architecture.md) that the routing table below names for the change.
 2. Inspect the target package and its Go build constraints (`windows`, `darwin`, `linux`, `amd64`, `arm64`).
-3. Activate the applicable engineering skills under `.agents/skills/` from the routing table below.
+3. Activate the applicable engineering skills under `.agents/skills/` from the skill table below.
 4. Implement and verify `darwin/arm64` paths natively first when working on cross-platform features, then add `windows/{amd64,arm64}` bindings and verify them in CI.
 5. Verify that modified upstream files stay below the 5.0% architectural ceiling (4.5% CI audit gate).
 
@@ -27,17 +27,49 @@ Execute these steps before editing repository files.
 | **Writing and Anti-Slop** | [`deslop`](.agents/skills/deslop/SKILL.md) & [`zero-slop`](.agents/skills/zero-slop/SKILL.md) | Controlled concise prose, zero em-dashes, zero buzzwords, and behavioral tests. |
 | **Diff and PR Review** | [`code-review`](.agents/skills/code-review/SKILL.md) | Atomic commits, risk classification, and evidence-backed verification reports. |
 
+This table names the sections and the specification that own each change target. Read them instead of the whole documentation set.
+
+| Change Target | Sections of [`architecture.md`](docs/architecture.md) | Owning Specification |
+| :--- | :--- | :--- |
+| Sandbox lifecycle, mounts, volumes, limits, or checkpoint | [3.15](docs/architecture.md#315-sandbox-lifecycle), [3.12](docs/architecture.md#312-state-shared-across-sandboxes-in-one-process), and [3.13](docs/architecture.md#313-pre-lockdown-checkpoint-and-restore) | [`components/sandbox.md`](docs/components/sandbox.md) |
+| CLI flag or subcommand | None | [`cli.md`](docs/cli.md), [`components/rungvx.md`](docs/components/rungvx.md) |
+| Tunable (`pkg/gvx/tuning`) | None | [`tunables.md`](docs/tunables.md) |
+| Control socket (`gvx-ctrl/2`) | None | [`control-protocol.md`](docs/control-protocol.md) |
+| Execution backend (`whpx`, `hvf`, `systrap`) | [3.1](docs/architecture.md#31-host-os-primitives-and-build-tag-decoupling) to [3.4](docs/architecture.md#34-register-preservation-and-two-tier-synchronization) | [`components/hypervisors.md`](docs/components/hypervisors.md), [`systrap-windows.md`](docs/systrap-windows.md) |
+| Filesystem driver (`hostfs`, `ext4lite`) or overlay mount | [3.7](docs/architecture.md#37-host-filesystem-driver-pkgsentryfsimplhostfs) and [3.8](docs/architecture.md#38-volume-filesystem-driver-pkgsentryfsimplext4lite) | [`components/hostfs.md`](docs/components/hostfs.md), [`components/ext4lite.md`](docs/components/ext4lite.md) |
+| Networking, port forwarding, VXLAN, or WireGuard link | [3.5](docs/architecture.md#35-dual-track-networking-backend-pkgnetbackend) and [3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes) | [`components/netbackend.md`](docs/components/netbackend.md) |
+| Image pull, layer cache, or host certificates | [3.6](docs/architecture.md#36-oci-image-compilation-and-host-ca-injection) | [`components/oci.md`](docs/components/oci.md) |
+| Host lockdown or `seccomp` filter | [3.9](docs/architecture.md#39-host-self-lockdown-and-security-model) | [`components/hostlockdown.md`](docs/components/hostlockdown.md) |
+| Containerd shim | [3.10](docs/architecture.md#310-optional-containerd-control-adapter) | [`components/containerd-shim.md`](docs/components/containerd-shim.md) |
+| Android host | [3.14](docs/architecture.md#314-android-host-runtime-and-packaging) | [`components/android.md`](docs/components/android.md) |
+| Linux interface inside an upstream package | [2.2](docs/architecture.md#22-three-tier-upstream-isolation-model) and [3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes) | [`tier2-index.md`](docs/tier2-index.md) |
+| CPU register or task state preservation | [3.4](docs/architecture.md#34-register-preservation-and-two-tier-synchronization) | [`components/hypervisors.md`](docs/components/hypervisors.md), [`systrap-windows.md`](docs/systrap-windows.md) |
+| Lock order or state shared across sandboxes | [3.12](docs/architecture.md#312-state-shared-across-sandboxes-in-one-process) and [3.15](docs/architecture.md#315-sandbox-lifecycle) | [`components/sandbox.md`](docs/components/sandbox.md) |
+| GPU extension | None | [`extensions-plan.md`](docs/extensions-plan.md), [`moonshots.md`](docs/moonshots.md) |
+| Upstream sync or isolation tier | [2](docs/architecture.md#2-repository-layout-and-upstream-synchronization) | [`tier2-index.md`](docs/tier2-index.md) |
+| Runtime failure with a visible symptom | None | [`troubleshooting.md`](docs/troubleshooting.md), column `Source` |
+| Environment variable | None | [`environment.md`](docs/environment.md) |
+| Shared-memory importer (`pkg/gvx/shm`) | None | [`extensions-plan.md`](docs/extensions-plan.md) Section 4.2 |
+| `e2e/` gate or test switch | None | [`environment.md`](docs/environment.md), [`compatibility.md`](docs/compatibility.md) |
+| Tier 2 index, documentation check, or `tools/upstream` mode | [2](docs/architecture.md#2-repository-layout-and-upstream-synchronization) | [`tier2-index.md`](docs/tier2-index.md); Section 2.3 of [`architecture.md`](docs/architecture.md#23-upstream-diff-and-synchronization-procedure) for the modes of `tools/upstream` |
+| CI workflow or CI variable | [4.2](docs/architecture.md#42-continuous-integration-matrix) | Section 5.1 of this document; [`environment.md`](docs/environment.md) Section 3 |
+| `internal/xsys/unix` | [4.4](docs/architecture.md#44-embedded-internalxsysunix-package) | [`architecture.md`](docs/architecture.md) Section 4.4 |
+| `tools/gostateify` or `tools/licenses` | [4.6](docs/architecture.md#46-native-state-code-generator-toolsgostateify) and [4.7](docs/architecture.md#47-third-party-license-collector-toolslicenses) | [`architecture.md`](docs/architecture.md) Sections 4.6 and 4.7 |
+| Release or version tag | None | Sections 5.2 and 5.3 of this document |
+
 ---
 
 ## 2. Layered Subsystem Map and Upstream Sync Rules
 
 `gvx` tracks the `go` branch of `https://github.com/google/gvisor.git` (`upstream/go`) and records the synced commit SHA in `UPSTREAM_COMMIT`. Host bindings remain segregated from the pure-Go Sentry kernel across three isolation tiers.
 
-| Isolation Tier | Packages and Files | Architectural Rule |
-| :--- | :--- | :--- |
-| **Tier 1: Additive Packages** | `cmd/rungvx`, `cmd/containerd-shim-gvx-v2`, `internal/gvxshim`, `pkg/rungvx`, `pkg/gvx`, `pkg/gvx/control`, `pkg/gvx/shm`, `pkg/gvx/exttest`, `pkg/oci`, `pkg/netbackend`, `pkg/hostlockdown`, `pkg/sentry/blockdev`, `pkg/sentry/platform/whpx`, `pkg/sentry/platform/hvf`, `pkg/sentry/platform/hvcommon`, `pkg/sentry/fsimpl/chunkcache`, `pkg/sentry/fsimpl/fsutilx`, `pkg/sentry/socket/netlink/genetlink`, `pkg/ipset`, `pkg/tcpip/link/vxlan`, `pkg/tcpip/link/wgtun`, `pkg/sentry/fsimpl/hostfs`, `pkg/sentry/fsimpl/ext4lite`, `pkg/sentry/fsimpl/rpcfs`, `ext/`, `e2e`, `tools/upstream`, `tools/shiminterop`, `tools/licenses`, `tools/gvisorlint`, `tools/androidprobe`, `tools/gostateify`, `tools/slimlink`, `android`, `docs/` | Owned exclusively by `gvx`; absent from `upstream/go` (0.0% merge conflict rate). |
-| **Tier 2: Sibling `_windows`, `_darwin`, and `_xplat` Files** | `pkg/sync/*_{windows,darwin,xplat}*`, `pkg/memutil/*_{windows,darwin,xplat}*`, `pkg/fd/*_{windows,darwin,xplat}*`, `pkg/{erofs,fdnotifier,syserr}/*_{windows,darwin,xplat}*`, `pkg/hostarch/*_darwin*`, `pkg/sentry/{kernel,mm}/*_xplat*`, `pkg/sentry/{pgalloc,time,hostcpu}/*_{windows,darwin}.go`, `pkg/sentry/platform/*_{windows,darwin,xplat}*`, `pkg/sentry/platform/systrap/*_{windows,darwin,xplat}*` | Placed beside unmodified `*_linux.go` files so `git merge upstream/go` never conflicts. |
-| **Tier 3: Build-Tag and Seam Patches** | Pure-Go files in `pkg/sentry/kernel`, `pkg/sentry/arch`, `pkg/ring0`, `pkg/sentry/vfs`, `pkg/sentry/fsimpl/{erofs,tmpfs,overlay}`, `pkg/tcpip`, `pkg/sentry/platform/systrap/{usertrap,sysmsg}` (`amd64` files) | Register every build-tag change (`linux \|\| windows \|\| darwin`) in `tools/upstream/buildtag_allowlist.txt`; keep modified upstream files below 5.0%. Name additive helpers in shared packages `*_xplat.go` or `*_darwin*.go` so the audit counts them as Tier 2 siblings. |
+Every file belongs to one of three isolation tiers. [`docs/architecture.md`](docs/architecture.md#22-three-tier-upstream-isolation-model) holds the canonical file lists of the tiers.
+
+1. **Tier 1 (Additive Packages)**: Packages that `gvx` owns and that `upstream/go` lacks. Place every new package here.
+2. **Tier 2 (Sibling Files)**: files with a `_windows`, `_darwin`, or `_xplat` token in their name, inside upstream packages. They cost no diff budget. [`docs/tier2-index.md`](docs/tier2-index.md) lists their non-test source files. Run `go run ./tools/upstream -mode=index` after you add, remove, or rename one or change its first doc comment.
+3. **Tier 3 (Build-Tag and Seam Patches)**: Patches in allowlisted upstream files. `tools/upstream/buildtag_allowlist.txt` lists every patched Tier 3 file. Register every build-tag change (`linux || windows || darwin`) there. Keep modified upstream files below 5.0%.
+
+Name an additive helper in a shared package `*_xplat.go` or `*_darwin*.go`. The audit then counts it as a Tier 2 sibling.
 
 The optional containerd shim (`internal/gvxshim`) owns the G3 control boundary beside M2. It must never import `pkg/gvx`, Sentry, `pkg/hostlockdown`, or the upstream `runsc` shim. The standalone SDK never imports the shim adapter, and a live control daemon does not represent a running sandbox. The isolated `tools/shiminterop` module exercises real containerd SDK `2.1.5` without importing the root module or altering root telemetry dependencies.
 
@@ -91,10 +123,12 @@ Keep `e2e/` black-box tests OS-agnostic across Windows, macOS, and Linux, isolat
 1. Format source files and run native unit and `e2e/` tests on `darwin/arm64` via `scripts/codesign-exec.sh`.
 2. Cross-compile all packages across `darwin/arm64`, `windows/amd64`, `windows/arm64`, `linux/amd64`, and `linux/arm64`.
 3. Run the upstream diff audit to confirm modified upstream files remain below 5.0%.
-4. Run `./scripts/gostateify.sh -check` to verify generated state files match source annotations.
-5. Run `scripts/gvisorlint.sh` (`checklocks`, `checkconst`, `checklinkname`) across all five targets. Consult [`docs/architecture.md`](docs/architecture.md#45-the-gvisor-static-analyzers-toolsgvisorlint) to resolve findings.
-6. Run the typographic check against all Markdown documentation files.
-7. Push the branch and inspect CI results for platforms the local host cannot execute.
+4. Run `go run ./tools/upstream -mode=index` after you add, remove, or rename a Tier 2 sibling file. Run it again after you change the first doc comment of one.
+5. Run `go run ./tools/upstream -mode=doccheck` after you edit documentation. Run it again after you move a file that documentation names. Expect a failure for a link, an anchor, a path, or a bare source file name that does not resolve. Expect one as well when a row of [`environment.md`](docs/environment.md) lacks a reader or names a file that lacks its variable.
+6. Run `./scripts/gostateify.sh -check` to verify generated state files match source annotations.
+7. Run `scripts/gvisorlint.sh` (`checklocks`, `checkconst`, `checklinkname`) across all five targets. Consult [`docs/architecture.md`](docs/architecture.md#45-the-gvisor-static-analyzers-toolsgvisorlint) to resolve findings.
+8. Run the typographic check against all Markdown documentation files.
+9. Push the branch and inspect CI results for platforms the local host cannot execute.
 
 ```bash
 # 1. Format and test natively on the active host (gojgp lint is disabled)
@@ -111,13 +145,20 @@ GOOS=linux   GOARCH=arm64 go build ./...
 # 3. Audit upstream diff budget (< 5.0% ceiling; 4.5% CI gate)
 go run ./tools/upstream -mode=audit -max-ratio=0.045
 
-# 4. Verify generated state files match source annotations
+# 4. Regenerate the Tier 2 index after a sibling file changes, then verify it
+go run ./tools/upstream -mode=index
+go run ./tools/upstream -mode=index -check
+
+# 5. Verify that documentation links, anchors, and repository paths resolve
+go run ./tools/upstream -mode=doccheck
+
+# 6. Verify generated state files match source annotations
 ./scripts/gostateify.sh -check
 
-# 5. Run gVisor static analyzers across all five targets (must produce no output)
+# 7. Run gVisor static analyzers across all five targets (must produce no output)
 scripts/gvisorlint.sh
 
-# 6. Verify zero em-dashes, spaced en-dashes, or prose arrows in documentation
+# 8. Verify zero em-dashes, spaced en-dashes, or prose arrows in documentation
 rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURITY.md docs/ 2>/dev/null
 ```
 
@@ -127,31 +168,11 @@ rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURIT
 
 Additional workflows serve specialized verification: `ext.yml` builds, vets, and tests the nested `ext/` submodule with `-tags ext_gpu` and `-tags ext_all`; `e2e-images.yml` pulls registry images weekly; `diagnose.yml` runs targeted diagnostics on demand; `pjdfstest.yml` runs the POSIX suite on `ext4lite` and `hostfs` (recording unavoidable host limits in `scripts/pjdfstest/known-failures.txt`); `android.yml` runs `scripts/android/emulator-smoke.sh` on an x86-64 Android 16 KVM emulator; `linux16k.yml` boots a Debian trixie `arm64-16k` kernel in QEMU; and `release.yml` builds, attests, and publishes tagged releases. On Linux, run `scripts/seccomp-audit.sh` whenever adding a host system call.
 
+The `docs.yml` workflow runs the Tier 2 index check, the documentation reference check, and the documentation tests on every pull request. It runs there because `ci.yml` skips documentation-only changes.
+
 Native shim tests re-execute production `Main` without `GVX_SHIM_BINARY`. Explicit interoperability tests set `GVX_SHIM_BINARY` (and `GVX_CONTAINERD_BINARY` for the external-daemon smoke test), documented in [`docs/architecture.md`](docs/architecture.md#43-containerd-shim-verification).
 
-Keep CI consumption modest. Avoid redundant jobs and reserve the following variables for CI or targeted diagnostics:
-
-| Variable | Effect |
-| :--- | :--- |
-| `GVX_ALLOW_NO_HYPERVISOR=1` | Skips hypervisor tests when `hv_vm_create` or `WHvCreatePartition` fails. |
-| `GVX_E2E_OFFLINE=1` | Skips tests that pull images from external registries. |
-| `GVX_E2E_REQUIRE_NETWORK=1` | Fails rather than skipping when a registry is unreachable. |
-| `GVX_E2E_DIND_CACHE_DIR` | Layer cache directory for `TestE2EDockerBuildDindLocalRegistry`. |
-| `GVX_PREBUILT_DIR` | Directory holding prebuilt guest binaries for `e2e.test` on VMs without a Go toolchain. |
-| `GVX_E2E_CPUMAX_CHECKS` | Comma-separated `cpumaxprobe` subtest list for `TestE2ECPUMaxEnforcement`. |
-| `GVX_E2E_BROWSER=1` | Runs the SwiftShader browser gates in `ext/e2e/gate_browser_test.go` (pulls a ~1 GB Playwright image). |
-| `GVX_E2E_BROWSER_BENCH=1` | Runs `TestE2EBrowserBench` alongside `GVX_E2E_BROWSER=1`. |
-| `GVX_E2E_GPU=1` | Runs the GPU gates in `ext/e2e/gate_gpu*_test.go` on `darwin/arm64` with `hvf` (requires `GVX_GPU_RENDERER`). |
-| `GVX_E2E_ARTIFACT_DIR` | Output directory for GPU gate records (`g1`, `g1-kill`, `g2`, `g3`, `webgl-cts`, `venus-guard`). |
-| `GVX_GPU_RENDERER` | Path to `gvx-gpu-renderer` for `-gpu=venus` and `-gpu=virgl` (`scripts/gpu/build-renderer.sh` outputs to `build/gpu/gvx-gpu-renderer/bin/`). |
-| `GVX_E2E_GPU_MODES` | Comma-separated GPU modes (`venus`, `virgl`) for `ext/e2e` GPU gates (unset runs both). |
-| `GVX_E2E_GPU_CHROMIUM_FLAGS` | Overrides `venus` Chromium flags in `TestE2EGateGPUChromium` and `TestE2EGateGPUWebGLCTS`. |
-| `GVX_E2E_GPU_CHROMIUM_VIRGL_FLAGS` | Overrides `virgl` Chromium flags in `TestE2EGateGPUChromium` and `TestE2EGateGPUWebGLCTS`. |
-| `GVX_E2E_WEBGL_CTS` | Selects `TestE2EGateGPUWebGLCTS` scope (`subset`, `full`, or `full-deqp`) when `GVX_E2E_GPU=1`. |
-| `GVX_E2E_WEBGL_CTS_PAGES` | Comma-separated subset selectors overriding `webgl-cts-subset.txt` during diagnosis runs. |
-| `GVX_DEBUG_LOG=1` | Prints Sentry kernel logs (`2` adds debug lines including unresolved guest faults). |
-| `GVX_SYSTRAP_SUBBLOCKS=1` | Exercises the 16 KiB sub-block layer of Linux `systrap` on a 4 KiB host. |
-| `GVX_SYSTRAP_TRACE=1` | Prints Windows `systrap` guest exception signals (`2` logs every stop; `3` prints stop counts and patch summaries; `4` samples hot PCs). |
+Keep CI consumption modest. Avoid redundant jobs. Reserve the variables in [`docs/environment.md`](docs/environment.md) for CI or targeted diagnostics.
 
 ### 5.2 Release Version Rule
 
@@ -185,7 +206,7 @@ Execute this procedure on `main` after CI passes on the release commit. `release
 
 ### 5.4 Slim Linker and Dead-Method Elimination Rules
 
-Release binaries build through `scripts/slim-build.sh` and `tools/slimlink`. The wrapper patches `GOROOT/cmd/link/internal/ld/deadcode.go` via `-overlay` and preserves stock `pclntab`, stack traces, `runtime.Caller`, GC maps, and `pprof`.
+Release binaries build through `scripts/slim-build.sh` and `tools/slimlink`. The wrapper patches `GOROOT/src/cmd/link/internal/ld/deadcode.go` via `-overlay` and preserves stock `pclntab`, stack traces, `runtime.Caller`, GC maps, and `pprof`.
 
 > [!CAUTION]
 > Never strip `pclntab` (`funcnametab`, `filetab`, or `InlTree`) in production releases. Go runtime internals (`isSystemGoroutine`, `panicwrap`, `gorecover`, `isAsyncSafePoint`, and `reflect.makeFuncStub`) depend on undocumented `pclntab` invariants across Go versions.

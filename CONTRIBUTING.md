@@ -71,7 +71,13 @@ go run ./tools/licenses -check
 
 If you modify tunables in `pkg/gvx/tuning`, regenerate the table in [`docs/tunables.md`](docs/tunables.md) with `go test ./pkg/gvx/tuning -run TestDocsMatchRegistry -update`. If you modify `// +stateify savable` structs, run `./scripts/gostateify.sh`.
 
-If you add, remove, or rename a `*_windows*`, `*_darwin*`, or `*_xplat*` file inside an upstream package, or change the first doc comment of one, run `go run ./tools/upstream -mode=index`. If you edit documentation or move a source file that documentation names, run `go run ./tools/upstream -mode=doccheck`.
+These checks tie the documentation to the code:
+
+- Run `go run ./tools/upstream -mode=index` after you add, remove, or rename a sibling file inside an upstream package. A sibling file carries `_windows`, `_darwin`, or `_xplat` in its name.
+- Run the same command after you change the first doc comment of such a file.
+- Run `go run ./tools/upstream -mode=doccheck` after you edit documentation. Run it again after you move a file that documentation names. Expect a failure for a link, an anchor, a path, or a bare source file name that does not resolve. Expect one as well when a row of [`environment.md`](docs/environment.md) lacks a reader or names a file that lacks its variable.
+- Add a row to [`docs/components/rungvx.md`](docs/components/rungvx.md) when you add a subcommand or a `rungvx run` flag. `go test ./pkg/rungvx` compares the tables with the registry.
+- Add a row to [`docs/environment.md`](docs/environment.md) when you add a `GVX_*` variable that a user, a test, or a script sets.
 
 ## 4. Commit, Documentation, and Review Standards
 
