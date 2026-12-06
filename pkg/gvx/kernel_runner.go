@@ -394,6 +394,13 @@ func (noVDSOClocks) TSCSnapshot() (sentrytime.TSCSnapshot, bool) {
 	return sentrytime.TSCSnapshot{}, false
 }
 
+func (s *Sandbox) newBootClocks() sentrytime.Clocks {
+	if dom, ok := s.plat.(sentrytime.GuestCounterDomain); ok && platformSupportsHostVDSO(s.plat) {
+		return sentrytime.NewPrimedCalibratedClocksForDomain(false, dom)
+	}
+	return sentrytime.NewPrimedCalibratedClocks(false)
+}
+
 func (s *Sandbox) clocksForPlatform(clocks sentrytime.Clocks) sentrytime.Clocks {
 	if platformSupportsHostVDSO(s.plat) {
 		return clocks
@@ -426,7 +433,7 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.
 	vdsoParams := kernel.NewVDSOParamPage(mf, vdso.ParamsFileRange())
 	clocks := bootClocks
 	if clocks == nil {
-		clocks = sentrytime.NewPrimedCalibratedClocks(false)
+		clocks = s.newBootClocks()
 	}
 	tk.SetClocks(s.clocksForPlatform(clocks), vdsoParams)
 

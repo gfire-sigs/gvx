@@ -116,6 +116,9 @@ func newVP(p *Platform, index uint32) (*vcpu, error) {
 		}
 		return nil, fmt.Errorf("whpx: bring up virtual processor %d: %w", index, err)
 	}
+	if index > 0 {
+		p.verifyNewVPCounter(v)
+	}
 	return v, nil
 }
 

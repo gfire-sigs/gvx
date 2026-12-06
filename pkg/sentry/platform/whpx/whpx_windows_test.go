@@ -209,3 +209,37 @@ func TestRealConcurrentAcquireSerializesVPCreation(t *testing.T) {
 		})
 	}
 }
+
+func TestRealCounterCalibration(t *testing.T) {
+	p := newRealPlatform(t)
+	off, gen, ok := p.GuestCounterState()
+	st := p.counterState.Load()
+	var driftCycles uint64
+	var exactOffset bool
+	if st != nil {
+		driftCycles = st.driftCycles
+		exactOffset = st.exactOffset
+	}
+	t.Logf("WHPX counter calibration: SupportsHostVDSO=%v offset=%d gen=%d ok=%v exact=%v driftCycles=%d reason=%q",
+		p.SupportsHostVDSO(), off, gen, ok, exactOffset, driftCycles, p.counterCalibReason())
+	if !ok {
+		return
+	}
+	v, err := p.acquire(newContext(p))
+	if err != nil {
+		t.Fatalf("acquire VP: %v", err)
+	}
+	defer p.release(v)
+	h, g, br, sampled := p.sampleVPCounter(v)
+	if !sampled {
+		t.Fatal("sampleVPCounter failed on calibrated partition")
+	}
+	measured := int64(g - h)
+	diff := absDiffInt64(measured, off)
+	t.Logf("WHPX counter spot-check: host=%d guest=%d bracket=%d measuredOffset=%d diff=%d",
+		h, g, br, measured, diff)
+	// Allow up to 2 ms of jitter (~40x the 50 us drift budget) on shared CI VMs.
+	if diff > driftCycles*40+br {
+		t.Errorf("guest counter offset drifted by %d cycles immediately after startup", diff)
+	}
+}

@@ -27,7 +27,7 @@
 //
 // The SPEC names bluepill_amd64.s and bluepill_arm64.s for this stub. The
 // stub is guest code that runs inside the partition, so the package builds
-// its bytes in Go and tests them by decoding. It has no host-side assembly.
+// its bytes in Go and tests them by decoding. The stub has no host-side assembly.
 //
 // Each address space owns its own guest page tables, built with
 // pkg/ring0/pagetables. All address spaces share the kernel region: stub
@@ -78,6 +78,15 @@ type Options struct {
 	// skipHaltProbe disables the startup HLT auto-advance probe in fake-backend
 	// tests that do not script onRun before newPlatform returns.
 	skipHaltProbe bool
+
+	// skipCounterCalib disables startup guest counter calibration in
+	// fake-backend tests that do not emulate advancing TSC/CNTVCT registers.
+	skipCounterCalib bool
+
+	// hostCounter and counterCalibWait override the host counter reader and
+	// calibration wait in unit tests.
+	hostCounter      func() uint64
+	counterCalibWait func()
 }
 
 // errClosed reports a Switch or an address space operation on a closed
@@ -129,6 +138,15 @@ type Platform struct {
 	// icFlushed records the highest icGen already broadcast by IC IALLUIS.
 	icGen     atomic.Uint64
 	icFlushed atomic.Uint64
+
+	// counterState publishes the per-partition guest counter domain
+	// (guest_counter - host_counter) for VDSO calibration. counterUpdateMu
+	// serializes startup calibration and 1 Hz drift updates; counterCheckDue
+	// triggers a one-shot drift check on the next stub exit or user-mode cancel
+	// when all VPs were busy during CheckCounterDrift.
+	counterState    atomic.Pointer[counterDomainState]
+	counterUpdateMu sync.Mutex
+	counterCheckDue atomic.Bool
 
 	// mu guards the fields below and the busy flag of every vcpu. cond wakes
 	// Close when creating or busy clears. waitHead and waitTail form the FIFO
@@ -300,10 +318,10 @@ func newPlatform(be backend, opts Options) (p *Platform, err error) {
 	for i := p.vpCount - 1; i >= 0; i-- {
 		p.freeIdx = append(p.freeIdx, uint32(i))
 	}
-	if !arm64 && len(p.freeIdx) > 0 {
-		// Bring-up checks the XSAVE layout that the hypervisor reports, and
-		// probes HLT auto-advance. Keep VP 0 alive in p.vps so the first
-		// Switch avoids recreating it.
+	if (!arm64 || !opts.skipCounterCalib) && len(p.freeIdx) > 0 {
+		// Bring-up checks the XSAVE layout on amd64, probes HLT auto-advance,
+		// and calibrates the per-partition guest counter offset for VDSO. Keep
+		// VP 0 alive in p.vps so the first Switch avoids recreating it.
 		n := len(p.freeIdx)
 		index := p.freeIdx[n-1]
 		p.freeIdx = p.freeIdx[:n-1]
@@ -312,7 +330,7 @@ func newPlatform(be backend, opts Options) (p *Platform, err error) {
 			p.freeIdx = append(p.freeIdx, index)
 			return p, err
 		}
-		if !opts.skipHaltProbe {
+		if !arm64 && !opts.skipHaltProbe {
 			if p.probeHaltAutoResume(v) {
 				if err := v.destroy(); err != nil {
 					p.freeIdx = append(p.freeIdx, index)
@@ -325,7 +343,23 @@ func newPlatform(be backend, opts Options) (p *Platform, err error) {
 				}
 			}
 		}
+		if !opts.skipCounterCalib {
+			p.calibrateCounter(v)
+		}
 		p.vps = append(p.vps, v)
+		if !opts.skipCounterCalib && p.SupportsHostVDSO() && len(p.freeIdx) > 0 {
+			// Verify a second VP during startup so hosts with unsynchronized
+			// per-VP counters fail closed before Timekeeper publishes VDSO.
+			n := len(p.freeIdx)
+			idx1 := p.freeIdx[n-1]
+			p.freeIdx = p.freeIdx[:n-1]
+			v1, err := newVP(p, idx1)
+			if err != nil {
+				p.freeIdx = append(p.freeIdx, idx1)
+				return p, err
+			}
+			p.vps = append(p.vps, v1)
+		}
 	}
 	return p, nil
 }
@@ -490,13 +524,6 @@ func (p *Platform) ConcurrencyCount() int { return p.vpCount }
 func (*Platform) SeccompInfo() platform.SeccompInfo {
 	return platform.StaticSeccompInfo{PlatformName: PlatformName}
 }
-
-// SupportsHostVDSO reports false because Windows Hypervisor Platform
-// partitions expose a partition-local virtual counter epoch that does not
-// match host Rdtsc(). Keeping the guest VDSO parameter page unpopulated routes
-// guest clock_gettime calls cleanly through Sentry timekeeping until guest
-// counter offsetting is synchronized.
-func (*Platform) SupportsHostVDSO() bool { return false }
 
 // kernelPageTables returns the shared kernel page tables.
 func (p *Platform) kernelPageTables() *pagetables.PageTables { return p.kernel.pt }

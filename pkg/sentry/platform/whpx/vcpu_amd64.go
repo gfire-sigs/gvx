@@ -455,6 +455,9 @@ func (c *Context) onStubExit(v *vcpu, ex exitInfo, ac *arch.Context64) (runResul
 		return runResult{err: fmt.Errorf("whpx: virtual processor %d halted with stub exit reason %d, rip %#x, vector %d, error code %#x",
 			v.index, reason, comm.PC, comm.Vector, comm.ESR)}, false
 	}
+	if v.p.counterCheckDue.Load() && v.p.counterCheckDue.Swap(false) {
+		v.p.checkVPCounterDrift(v)
+	}
 	if reason == ExitSyscall {
 		// SYSCALL stores the return address in RCX and the flags in R11.
 		r.Rip = r.Rcx
@@ -532,6 +535,9 @@ func (c *Context) onCancel(v *vcpu, ex exitInfo, ac *arch.Context64) (cancelActi
 			return cancelInterrupt, err
 		}
 		v.st.parked = false
+		if v.p.counterCheckDue.Load() && v.p.counterCheckDue.Swap(false) {
+			v.p.checkVPCounterDrift(v)
+		}
 		return cancelInterrupt, nil
 	}
 	entry, exc, reload := v.stubRanges()

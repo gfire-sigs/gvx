@@ -591,7 +591,7 @@ func writeStubExit(buf []byte, pc uint64) {
 // testOptions selects the vector state from the test layout, not from the CPU
 // of the host.
 func testOptions() Options {
-	return Options{xsaveLayout: testXsaveLayout(), fpLimit: sentryFPLimit(), skipHaltProbe: true}
+	return Options{xsaveLayout: testXsaveLayout(), fpLimit: sentryFPLimit(), skipHaltProbe: true, skipCounterCalib: true}
 }
 
 // newTestPlatform builds a platform on a fake backend and closes it at the
@@ -607,6 +607,7 @@ func newTestPlatform(t testing.TB, fb *fakeBackend, opts Options) *Platform {
 		opts.xsaveLayout, opts.fpLimit = testXsaveLayout(), sentryFPLimit()
 	}
 	opts.skipHaltProbe = true
+	opts.skipCounterCalib = true
 	p, err := newPlatform(fb, opts)
 	if err != nil {
 		t.Fatalf("newPlatform: %v", err)
