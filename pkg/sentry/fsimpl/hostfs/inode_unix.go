@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -259,38 +260,57 @@ func (h *hostRoot) openChildAt(dir hostDirHandle, name string, flags int, perm o
 	return openIn(int(dir), name, name, flags, perm)
 }
 
+func (h *hostRoot) openChildAtInfo(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, hostInfo, error) {
+	if err := checkChildName(name); err != nil {
+		return nil, hostInfo{}, err
+	}
+	f, info, err := openInInfo(int(dir), name, name, flags, perm)
+	if err != nil {
+		return nil, hostInfo{}, err
+	}
+	info = h.markVolumeFD(info, int(f.Fd()))
+	runtime.KeepAlive(f)
+	return f, info, nil
+}
+
 // openIn opens the entry name inside the directory descriptor parent. The
 // path rel only labels errors.
 func openIn(parent int, name, rel string, flags int, perm os.FileMode) (*os.File, error) {
+	f, _, err := openInInfo(parent, name, rel, flags, perm)
+	return f, err
+}
+
+func openInInfo(parent int, name, rel string, flags int, perm os.FileMode) (*os.File, hostInfo, error) {
 	// O_NONBLOCK keeps open from blocking on a host FIFO. The descriptor
-	// returns to blocking mode below once fstat proves a regular file.
+	// returns to blocking mode below once fstat proves a regular file so
+	// os.NewFile does not register regular files with kqueue on Darwin.
 	openFlags := flags&(unix.O_ACCMODE|unix.O_CREAT|unix.O_EXCL|unix.O_TRUNC) | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
 	fd, err := openatRetry(parent, name, openFlags, uint32(perm.Perm()))
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) && flags&unix.O_CREAT == 0 {
-			return nil, ErrPathTraversal
+			return nil, hostInfo{}, ErrPathTraversal
 		}
-		return nil, fmt.Errorf("hostfs: open %q: %w", rel, err)
+		return nil, hostInfo{}, fmt.Errorf("hostfs: open %q: %w", rel, err)
 	}
-	var st unix.Stat_t
-	if err := retryEINTR(func() error { return unix.Fstat(fd, &st) }); err != nil {
+	info, err := fstatInfo(fd)
+	if err != nil {
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("hostfs: fstat %q: %w", rel, err)
+		return nil, hostInfo{}, fmt.Errorf("hostfs: fstat %q: %w", rel, err)
 	}
-	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFREG:
-	case unix.S_IFDIR:
+	switch info.kind {
+	case hostKindRegular:
+	case hostKindDir:
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("hostfs: open %q: %w", rel, unix.EISDIR)
+		return nil, hostInfo{}, fmt.Errorf("hostfs: open %q: %w", rel, unix.EISDIR)
 	default:
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("hostfs: open %q: %w", rel, unix.ENXIO)
+		return nil, hostInfo{}, fmt.Errorf("hostfs: open %q: %w", rel, unix.ENXIO)
 	}
-	if err := unix.SetNonblock(fd, false); err != nil {
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags&unix.O_ACCMODE); err != nil {
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("hostfs: clear O_NONBLOCK on %q: %w", rel, err)
+		return nil, hostInfo{}, fmt.Errorf("hostfs: clear O_NONBLOCK on %q: %w", rel, err)
 	}
-	return os.NewFile(uintptr(fd), rel), nil
+	return os.NewFile(uintptr(fd), rel), info, nil
 }
 
 func (h *hostRoot) openDir(rel string) (*os.File, error) {

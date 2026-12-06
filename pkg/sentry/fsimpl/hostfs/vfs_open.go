@@ -37,14 +37,15 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 }
 
 func (fs *filesystem) openExistingAt(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.OpenOptions) (*vfs.FileDescription, error) {
-	fs.lock()
-	d, err := fs.resolveLocked(ctx, rp)
+	var d *dentry
+	err := fs.resolveForRead(ctx, rp, func(found *dentry) error {
+		found.IncRef()
+		d = found
+		return nil
+	})
 	if err != nil {
-		fs.unlock(ctx)
 		return nil, err
 	}
-	d.IncRef()
-	fs.unlock(ctx)
 	defer d.DecRef(ctx)
 	return d.open(ctx, rp, opts, nil)
 }

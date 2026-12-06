@@ -19,6 +19,7 @@ import (
 	"hash/fnv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
@@ -134,7 +135,7 @@ type filesystem struct {
 	// mu protects the dentry tree, dentry names and paths, the inode map, and
 	// pending. Lock order: filesystem.mu, then Workspace.mu, then inode locks.
 	// ancestryMu comes after all of them.
-	mu sync.Mutex `state:"nosave"`
+	mu sync.RWMutex `state:"nosave"`
 
 	// ancestryMu protects the parent, name, path, and dead flag of each dentry
 	// for readers without mu. Those readers are IsDescendant, PrependPath,
@@ -160,6 +161,13 @@ type filesystem struct {
 	// openFDsMu is a leaf lock protecting openFDs.
 	openFDsMu sync.Mutex `state:"nosave"`
 	openFDs   map[*regularFD]struct{}
+
+	// hasWatches is a monotonic latch set when any guest inotify watch is
+	// attached on this mount (or restored during CompleteRestore). It lets
+	// InotifyWithParent skip parent/self watch scans with one atomic load on
+	// mounts that never install watches while eliminating AddWatch/OnZeroWatches
+	// event-loss races.
+	hasWatches atomic.Bool `state:"nosave"`
 }
 
 // decRefer is the part of refs.RefCounter that hostfs needs. The VFS returns
@@ -176,7 +184,7 @@ func deferDecRef[T decRefer](fs *filesystem, list []T) {
 	}
 }
 
-// lock takes fs.mu.
+// lock takes fs.mu for writing.
 //
 // +checklocksacquire:fs.mu
 func (fs *filesystem) lock() {
@@ -193,6 +201,20 @@ func (fs *filesystem) unlock(ctx context.Context) {
 	for _, r := range pending {
 		r.DecRef(ctx)
 	}
+}
+
+// rlock takes fs.mu for reading.
+//
+// +checklocksacquireread:fs.mu
+func (fs *filesystem) rlock() {
+	fs.mu.RLock()
+}
+
+// runlock releases a read lock on fs.mu.
+//
+// +checklocksreleaseread:fs.mu
+func (fs *filesystem) runlock() {
+	fs.mu.RUnlock()
 }
 
 // snapshotInodes returns all unique live and mapped inodes in the filesystem.
@@ -412,13 +434,26 @@ func (i *inode) markValid(until int64) {
 const maxNegChildren = 1024
 
 // negHit reports whether a lookup of name in this directory failed recently.
-// Callers hold fs.mu.
+// Callers hold fs.mu for writing.
 func (i *inode) negHit(name string, now int64) bool {
 	if len(i.negChildren) == 0 {
 		return false
 	}
 	if now >= i.negUntil || i.negEpoch != i.fs.ws.metaEpoch.Load() {
 		i.negChildren = nil
+		return false
+	}
+	_, ok := i.negChildren[name]
+	return ok
+}
+
+// negHitReadOnly reports whether a lookup of name in this directory failed
+// recently without mutating negChildren. Callers hold fs.mu for reading.
+func (i *inode) negHitReadOnly(name string, now int64) bool {
+	if len(i.negChildren) == 0 {
+		return false
+	}
+	if now >= i.negUntil || i.negEpoch != i.fs.ws.metaEpoch.Load() {
 		return false
 	}
 	_, ok := i.negChildren[name]
