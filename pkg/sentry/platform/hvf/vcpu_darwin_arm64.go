@@ -163,8 +163,10 @@ func (w *vcpuWorker) configure() error {
 	return nil
 }
 
-// readIDRegisters caches the host ID registers that hvcommon.IDRegisters
-// exposes through its EL0 allowlist masks.
+// readIDRegisters caches the ID registers of the vCPU that
+// hvcommon.IDRegisters exposes through its EL0 allowlist masks. The framework
+// can hide a host feature in them, so they are not the host registers.
+// Platform.GuestFeatureSet limits AT_HWCAP to the features that they report.
 func (w *vcpuWorker) readIDRegisters() error {
 	for _, f := range []struct {
 		reg uint32

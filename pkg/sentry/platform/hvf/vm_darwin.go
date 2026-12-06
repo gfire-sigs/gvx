@@ -75,6 +75,10 @@ type vmState struct {
 	kernel kernelMap // Process-wide TTBR1 tables and vector page.
 	pool   workerPool
 
+	// featureIDs holds the ID registers of a vCPU with the default
+	// configuration. newVMState sets it and no code changes it later.
+	featureIDs hvcommon.IDRegisters
+
 	// icGen increments whenever any AddressSpace maps executable pages in this
 	// VM. icFlushed records the highest icGen for which IC IALLUIS + DSB ISH
 	// has completed across the inner-shareable domain.
@@ -143,7 +147,16 @@ func newVMState() (*vmState, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newVMStateOn(hvBackend{}, bits, maxVCPUs)
+	ids, err := hvDefaultFeatureRegisters()
+	if err != nil {
+		return nil, err
+	}
+	v, err := newVMStateOn(hvBackend{}, bits, maxVCPUs)
+	if err != nil {
+		return nil, err
+	}
+	v.featureIDs = ids
+	return v, nil
 }
 
 // newVMStateOn builds the VM state over a backend. Tests pass a backend that
