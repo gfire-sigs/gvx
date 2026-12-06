@@ -420,6 +420,10 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		}
 	}
 
+	if key, val, ok := stripBenignMountOptions(mopts); !ok {
+		ctx.Infof("overlay.FilesystemType.GetFilesystem: unsupported option %s=%q", key, val)
+		return nil, nil, linuxerr.EINVAL
+	}
 	if len(mopts) != 0 {
 		ctx.Infof("overlay.FilesystemType.GetFilesystem: unused options: %v", mopts)
 		return nil, nil, linuxerr.EINVAL

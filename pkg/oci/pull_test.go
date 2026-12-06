@@ -87,6 +87,51 @@ func TestParseRuntimeConfigLabels(t *testing.T) {
 	}
 }
 
+func TestParseRuntimeConfigVolumes(t *testing.T) {
+	t.Run("populated", func(t *testing.T) {
+		raw := []byte(`{"config":{"Volumes":{
+			"/var/lib/docker":{},
+			"/var/lib/docker/":{},
+			"/var/lib/../lib/docker":{},
+			"/var/lib":{},
+			"/data":{},
+			"/":{},
+			"/..":{},
+			"relative/path":{},
+			"/bad\u0000path":{},
+			"   ":{},
+			"":{}
+		}}}`)
+		cfg, err := ParseRuntimeConfig(raw)
+		if err != nil {
+			t.Fatalf("ParseRuntimeConfig: %v", err)
+		}
+		want := []string{"/data", "/var/lib", "/var/lib/docker"}
+		if got := cfg.VolumeList(); !reflect.DeepEqual(got, want) {
+			t.Errorf("VolumeList() = %v, want %v", got, want)
+		}
+	})
+
+	for name, raw := range map[string]string{
+		"absent": `{"config":{}}`,
+		"null":   `{"config":{"Volumes":null}}`,
+		"empty":  `{"config":{"Volumes":{}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := ParseRuntimeConfig([]byte(raw))
+			if err != nil {
+				t.Fatalf("ParseRuntimeConfig: %v", err)
+			}
+			if cfg.Volumes != nil {
+				t.Errorf("Volumes = %#v, want nil", cfg.Volumes)
+			}
+			if got := cfg.VolumeList(); len(got) != 0 {
+				t.Errorf("VolumeList() = %v, want empty", got)
+			}
+		})
+	}
+}
+
 func newLabeledTestImage(t testing.TB, arch string, labels map[string]string) *testImage {
 	t.Helper()
 	rawLayer := buildTar(t, dirEntry("etc/"), fileEntry("etc/os-release", "labeled-"+arch))
@@ -103,6 +148,7 @@ func newLabeledTestImage(t testing.TB, arch string, labels map[string]string) *t
 			"Cmd":        []string{"/bin/true"},
 			"WorkingDir": "/app",
 			"Labels":     labels,
+			"Volumes":    map[string]struct{}{"/var/lib/docker": {}},
 		},
 		"rootfs": map[string]any{
 			"type":     "layers",
@@ -148,6 +194,9 @@ func TestResolvedImageExposesLabelsAndConfigDigestAcrossPaths(t *testing.T) {
 		}
 		if !maps.Equal(img.Config.Labels, wantLabels) {
 			t.Errorf("Config.Labels = %v, want %v", img.Config.Labels, wantLabels)
+		}
+		if _, hasVol := img.Config.Volumes["/var/lib/docker"]; !hasVol {
+			t.Errorf("Config.Volumes = %v, want /var/lib/docker", img.Config.Volumes)
 		}
 	}
 

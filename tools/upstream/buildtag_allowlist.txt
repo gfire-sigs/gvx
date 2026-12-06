@@ -46,8 +46,10 @@ seam pkg/sentry/fsimpl/erofs/save_restore.go
 seam pkg/hostarch/hostarch_arm64.go
 
 # Content seam: the overlay keeps unused dentries for later lookups
-# (pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go), and layerIdentifiesFilesByInode
-# recognizes ext4 and hostfs upper layers (pkg/sentry/fsimpl/overlay/upper_xplat.go).
+# (pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go), layerIdentifiesFilesByInode
+# recognizes ext4 and hostfs upper layers (pkg/sentry/fsimpl/overlay/upper_xplat.go),
+# and stripBenignMountOptions accepts Linux no-op mount options
+# (pkg/sentry/fsimpl/overlay/mountopts_xplat.go).
 # Upstream destroys a dentry at its last reference, so every path resolution looks up
 # each component in each layer again.
 seam pkg/sentry/fsimpl/overlay/overlay.go
