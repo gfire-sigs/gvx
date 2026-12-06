@@ -76,6 +76,7 @@ func parseRunArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr io.W
 		archDefault:       runtime.GOARCH,
 		netDefault:        string(gvx.NetModeNAT),
 		includeEntrypoint: true,
+		includeCPUProfile: true,
 	})
 	for _, p := range plugins {
 		if p != nil {
