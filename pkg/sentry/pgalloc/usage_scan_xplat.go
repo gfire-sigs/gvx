@@ -143,6 +143,21 @@ func (f *MemoryFile) FlushCommitScan() {
 	}
 }
 
+// CommitScanDelay reports how long remains before UpdateUsage(nil) is allowed
+// to run another residency scan under the commitScanIntervalRatio throttle.
+func (f *MemoryFile) CommitScanDelay() time.Duration {
+	f.mu.Lock()
+	next := f.nextCommitScan
+	f.mu.Unlock()
+	if next.IsZero() {
+		return 0
+	}
+	if d := time.Until(next); d > 0 {
+		return d
+	}
+	return 0
+}
+
 // coalesceScanRangeLocked extends the scan range of maseg across subsequent
 // uncommitted segments in the same 16 MiB window and chunk, bridging committed
 // gaps of up to 64 KiB so sparse page faults do not issue thousands of

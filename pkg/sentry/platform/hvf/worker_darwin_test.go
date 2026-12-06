@@ -18,6 +18,7 @@ package hvf
 
 import (
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -106,5 +107,125 @@ func TestSpinWaitRequestAndDone(t *testing.T) {
 	}()
 	if !req.spinWaitDone(longBudget) {
 		t.Fatal("spinWaitDone missed concurrent done store")
+	}
+}
+
+func spinDelay(d time.Duration) {
+	ticks := spinTicks(d, readCounterFreq())
+	start := readSystemCounter()
+	for readSystemCounter()-start < ticks {
+		cpuYield()
+	}
+}
+
+func TestWorkerBurstPromotionAndColdPark(t *testing.T) {
+	// Scale the spin and burst windows above virtualized CI scheduler jitter
+	// while preserving cold < delay < hot < burstWindow so promotion from cold
+	// sleep is tested deterministically without mutating package globals.
+	freq := readCounterFreq()
+	policy := handoffPolicy{
+		workerCold:  spinTicks(100*time.Microsecond, freq),
+		workerSpin:  spinTicks(10*time.Millisecond, freq),
+		callerCold:  spinTicks(100*time.Microsecond, freq),
+		callerSpin:  spinTicks(10*time.Millisecond, freq),
+		burstWindow: spinTicks(50*time.Millisecond, freq),
+	}
+	const midLatencyDelay = 500 * time.Microsecond
+
+	w := &vcpuWorker{wake: make(chan struct{}, 1)}
+	req := &switchReq{wake: make(chan struct{}, 1)}
+
+	var workerParkedReplies atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			r := w.nextRequestWith(policy)
+			if r == nil {
+				return
+			}
+			// Simulate a mid-latency guest slice: 5x longer than the cold spin
+			// budget, 20x shorter than the promoted hot spin budget.
+			spinDelay(midLatencyDelay)
+			if r.parked.Load() != 0 {
+				workerParkedReplies.Add(1)
+			}
+			r.finish()
+		}
+	}()
+	defer func() {
+		w.quit.Store(true)
+		w.poke()
+		<-done
+	}()
+
+	waitAsleep := func(label string) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for !w.asleep.Load() {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: worker did not park within 1s", label)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// Wait for the worker to park cold after startup.
+	waitAsleep("initial idle")
+
+	// Start a mid-latency burst from cold sleep: 500us inter-request spacing
+	// (longer than workerCold=100us, shorter than workerSpin=10ms) and 500us
+	// worker execution time (longer than callerCold=100us, shorter than
+	// callerSpin=10ms). After handoffBurstThreshold warm-up iterations, both
+	// sides must promote to the hot budget instead of locking into cold-park
+	// ping-pong.
+	const burstIters = 40
+	var wokeCount, hotHandOffs int
+	for i := range burstIters {
+		req.done.Store(0)
+		woke := w.submit(req)
+		if i == 0 && !woke {
+			t.Fatal("first request after initial park reported woke=false, want true")
+		}
+		if woke {
+			wokeCount++
+		} else {
+			hotHandOffs++
+		}
+		req.awaitWith(woke, policy)
+		if req.done.Load() != 1 {
+			t.Fatalf("iter %d: await returned with done=0", i)
+		}
+		spinDelay(midLatencyDelay)
+	}
+	wantHot := (burstIters - handoffBurstThreshold) / 2
+	if hotHandOffs < wantHot {
+		t.Fatalf("burst hot hand-offs = %d/%d (woke=%d), want at least %d; cold-wake promotion stalled",
+			hotHandOffs, burstIters, wokeCount, wantHot)
+	}
+
+	// After an idle gap longer than policy.burstWindow (50ms), the worker must
+	// park again and the next isolated request must observe woke=true and
+	// complete without missed wakeups.
+	time.Sleep(80 * time.Millisecond)
+	waitAsleep("post-burst idle")
+
+	req.done.Store(0)
+	woke := w.submit(req)
+	if !woke {
+		t.Fatal("isolated request after idle gap reported woke=false, want true")
+	}
+	req.awaitWith(woke, policy)
+	if req.done.Load() != 1 {
+		t.Fatal("isolated await returned with done=0")
+	}
+	waitAsleep("post-isolated idle")
+
+	// Verify that caller-side hot promotion also avoided parking on the bulk of
+	// the post-warmup mid-latency burst slices.
+	maxParked := int32(handoffBurstThreshold + (burstIters-handoffBurstThreshold)/2 + 2)
+	if parked := workerParkedReplies.Load(); parked > maxParked {
+		t.Fatalf("caller parked on %d/%d burst+isolated slices (max %d), want caller to promote to hot spin",
+			parked, burstIters+1, maxParked)
 	}
 }

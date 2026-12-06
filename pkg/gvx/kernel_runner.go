@@ -812,6 +812,7 @@ func (s *Sandbox) startKernelMemoryGuard(ctx context.Context, k *kernel.Kernel, 
 			return mf.Accounting().Total()
 		},
 		flushScan:    mf.FlushCommitScan,
+		flushDelay:   mf.CommitScanDelay,
 		idleActivity: k.IdleTaskActivityChan,
 		interval:     interval,
 		intervalFn: func() time.Duration {

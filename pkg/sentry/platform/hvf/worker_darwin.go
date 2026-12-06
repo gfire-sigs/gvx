@@ -49,16 +49,45 @@ import (
 // burns no CPU.
 
 const (
-	// workerSpin bounds how long an idle worker polls for a request.
+	// workerSpin bounds how long a hot idle worker polls for a request.
 	workerSpin = 40 * time.Microsecond
-	// callerSpin bounds how long Switch polls for the result before it parks.
+	// workerColdSpin is the short probe budget after an idle gap.
+	workerColdSpin = 4 * time.Microsecond
+	// callerSpin bounds how long Switch polls a hot worker before it parks.
 	callerSpin = 40 * time.Microsecond
+	// callerColdSpin is the short probe budget after an idle gap or long slice.
+	callerColdSpin = 4 * time.Microsecond
+	// handoffBurstWindow is the recency window for consecutive requests to count
+	// toward promoting a waking worker or Switch caller to the 40us hot spin
+	// budget. It covers cold-wake scheduling (~15us) plus mid-latency Sentry
+	// syscalls (4us..40us) while staying well below multi-millisecond idle gaps.
+	handoffBurstWindow = 250 * time.Microsecond
+	// handoffBurstThreshold is the number of consecutive in-window hand-offs
+	// required to promote from the 4us cold spin to the 40us hot spin. Setting
+	// this above a typical periodic-wakeup mini-burst (a few epoll/read/write
+	// calls) keeps idle heartbeat workloads cold while promoting sustained
+	// syscall bursts within ~0.2ms.
+	handoffBurstThreshold = 16
 )
 
-var (
-	workerSpinTicks = spinTicks(workerSpin, readCounterFreq())
-	callerSpinTicks = spinTicks(callerSpin, readCounterFreq())
-)
+type handoffPolicy struct {
+	workerSpin  uint64
+	workerCold  uint64
+	callerSpin  uint64
+	callerCold  uint64
+	burstWindow uint64
+}
+
+var defaultHandoffPolicy = func() handoffPolicy {
+	freq := readCounterFreq()
+	return handoffPolicy{
+		workerSpin:  spinTicks(workerSpin, freq),
+		workerCold:  spinTicks(workerColdSpin, freq),
+		callerSpin:  spinTicks(callerSpin, freq),
+		callerCold:  spinTicks(callerColdSpin, freq),
+		burstWindow: spinTicks(handoffBurstWindow, freq),
+	}
+}()
 
 // spinTicks converts a short spin budget into CNTPCT_EL0 counter ticks.
 func spinTicks(d time.Duration, freqHz uint64) uint64 {
@@ -88,7 +117,11 @@ type switchReq struct {
 
 	done   atomic.Uint32
 	parked atomic.Uint32
-	wake   chan struct{}
+	// burstStreak and lastDoneTick count consecutive fast guest slices within
+	// handoffBurstWindow; owned solely by the goroutine executing Switch.
+	burstStreak  uint8
+	lastDoneTick uint64
+	wake         chan struct{}
 }
 
 // contextHW is the per-Context backend state.
@@ -134,8 +167,11 @@ type vcpuWorker struct {
 	// Request hand-off.
 	req    atomic.Pointer[switchReq]
 	asleep atomic.Bool
-	wake   chan struct{}
-	quit   atomic.Bool
+	// burstStreak counts consecutive requests arriving within
+	// handoffBurstWindow; owned solely by the worker thread.
+	burstStreak uint8
+	wake        chan struct{}
+	quit        atomic.Bool
 	// exited is set when the worker thread stops reading requests.
 	exited atomic.Bool
 
@@ -191,17 +227,20 @@ func (w *vcpuWorker) awaitExit(exits uint64) {
 	}
 }
 
-// submit hands a request to an idle worker. A worker that already stopped
-// fails the request, so Switch never waits for a thread that is gone.
-func (w *vcpuWorker) submit(r *switchReq) {
+// submit hands a request to an idle worker and reports whether it had to wake
+// a parked worker thread. A worker that already stopped fails the request, so
+// Switch never waits for a thread that is gone.
+func (w *vcpuWorker) submit(r *switchReq) bool {
 	w.req.Store(r)
 	if w.exited.Load() {
 		w.failPending()
-		return
+		return false
 	}
 	if w.asleep.Load() {
 		w.poke()
+		return true
 	}
+	return false
 }
 
 // failPending completes a request that no worker thread will run. The worker
@@ -226,7 +265,13 @@ func (w *vcpuWorker) spinWaitRequest(budget uint64) bool {
 	if budget == 0 {
 		return w.req.Load() != nil || w.quit.Load()
 	}
-	start := readSystemCounter()
+	return w.spinWaitRequestFrom(readSystemCounter(), budget)
+}
+
+func (w *vcpuWorker) spinWaitRequestFrom(start, budget uint64) bool {
+	if budget == 0 {
+		return w.req.Load() != nil || w.quit.Load()
+	}
 	for i := 1; ; i++ {
 		if w.req.Load() != nil || w.quit.Load() {
 			return true
@@ -244,15 +289,41 @@ func (w *vcpuWorker) spinWaitRequest(budget uint64) bool {
 }
 
 // nextRequest waits for a request. It returns nil when the worker must exit.
+// After an idle gap (> handoffBurstWindow), burstStreak resets and the worker
+// uses workerColdSpin (4us) so periodic heartbeat mini-bursts do not burn
+// 40us before parking. Once handoffBurstThreshold consecutive requests arrive
+// within handoffBurstWindow (including mid-latency 4us..40us bursts or
+// cold-wake transitions), it promotes to workerSpin (40us).
 func (w *vcpuWorker) nextRequest() *switchReq {
+	return w.nextRequestWith(defaultHandoffPolicy)
+}
+
+func (w *vcpuWorker) nextRequestWith(p handoffPolicy) *switchReq {
+	var waitStart uint64
 	for {
 		if r := w.req.Swap(nil); r != nil {
+			if waitStart == 0 || readSystemCounter()-waitStart <= p.burstWindow {
+				if w.burstStreak < handoffBurstThreshold {
+					w.burstStreak++
+				}
+			} else {
+				w.burstStreak = 0
+			}
 			return r
 		}
 		if w.quit.Load() {
 			return nil
 		}
-		if w.spinWaitRequest(workerSpinTicks) {
+		budget := p.workerCold
+		if w.burstStreak >= handoffBurstThreshold {
+			budget = p.workerSpin
+		}
+		now := readSystemCounter()
+		if waitStart == 0 {
+			waitStart = now
+		}
+		if w.spinWaitRequestFrom(now, budget) {
+			waitStart = 0
 			continue
 		}
 		w.asleep.Store(true)
@@ -268,7 +339,13 @@ func (r *switchReq) spinWaitDone(budget uint64) bool {
 	if budget == 0 {
 		return r.done.Load() != 0
 	}
-	start := readSystemCounter()
+	return r.spinWaitDoneFrom(readSystemCounter(), budget)
+}
+
+func (r *switchReq) spinWaitDoneFrom(start, budget uint64) bool {
+	if budget == 0 {
+		return r.done.Load() != 0
+	}
 	for i := 1; ; i++ {
 		if r.done.Load() != 0 {
 			return true
@@ -285,16 +362,72 @@ func (r *switchReq) spinWaitDone(budget uint64) bool {
 	}
 }
 
-// await waits for the worker to finish a request.
-func (r *switchReq) await() {
-	if r.spinWaitDone(callerSpinTicks) {
+// await waits for the worker to finish a request. When submit had to wake a
+// parked worker OS thread on a cold Context (wokeWorker && !hot), await parks
+// immediately instead of spinning while the host kernel schedules the worker
+// thread. Once handoffBurstThreshold consecutive quick slices complete within
+// handoffBurstWindow, it promotes to callerSpin (40us) so sustained syscall
+// bursts and multi-thread ping-pong avoid caller-side wakeups.
+func (r *switchReq) await(wokeWorker bool) {
+	r.awaitWith(wokeWorker, defaultHandoffPolicy)
+}
+
+func (r *switchReq) awaitWith(wokeWorker bool, p handoffPolicy) {
+	now := readSystemCounter()
+	if r.burstStreak > 0 && now-r.lastDoneTick > p.burstWindow {
+		r.burstStreak = 0
+	}
+	hot := r.burstStreak >= handoffBurstThreshold
+	if wokeWorker && !hot {
+		if r.done.Load() != 0 {
+			if r.burstStreak < handoffBurstThreshold {
+				r.burstStreak++
+			}
+			r.lastDoneTick = now
+			return
+		}
+		r.parked.Store(1)
+		for r.done.Load() == 0 {
+			<-r.wake
+		}
+		r.parked.Store(0)
+		end := readSystemCounter()
+		if end-now <= p.burstWindow {
+			if r.burstStreak < handoffBurstThreshold {
+				r.burstStreak++
+			}
+		} else {
+			r.burstStreak = 0
+		}
+		r.lastDoneTick = end
 		return
 	}
+	budget := p.callerCold
+	if hot {
+		budget = p.callerSpin
+	}
+	if r.spinWaitDoneFrom(now, budget) {
+		if r.burstStreak < handoffBurstThreshold {
+			r.burstStreak++
+		}
+		r.lastDoneTick = now
+		return
+	}
+	parkStart := readSystemCounter()
 	r.parked.Store(1)
 	for r.done.Load() == 0 {
 		<-r.wake
 	}
 	r.parked.Store(0)
+	end := readSystemCounter()
+	if end-parkStart <= p.burstWindow {
+		if r.burstStreak < handoffBurstThreshold {
+			r.burstStreak++
+		}
+	} else {
+		r.burstStreak = 0
+	}
+	r.lastDoneTick = end
 }
 
 // finish publishes the result of a request.
@@ -632,8 +765,8 @@ func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, 
 	r := &c.hw.req
 	r.ctx, r.mm, r.c, r.as, r.ac = ctx, mm, c, as, ac
 	r.done.Store(0)
-	w.submit(r)
-	r.await()
+	woke := w.submit(r)
+	r.await(woke)
 
 	c.hw.mu.Lock()
 	c.hw.worker = nil
