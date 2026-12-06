@@ -39,6 +39,14 @@ const (
 	// for boot-time frequency seeding at 0.5% (at most ~5 ms drift over the
 	// first 1 s interval, well inside MaxClockError = 250 ms).
 	maxBootRelSpreadDiv = 200
+
+	// maxParkedFreqDeviationDiv caps the allowed relative deviation (1%)
+	// between a parked Update's two-sample frequency and a known reference
+	// frequency. When the host sleeps while a sandbox is parked, wall-clock
+	// CLOCK_REALTIME jumps while a sleep-pausing guest counter pauses, which
+	// would otherwise install a collapsed frequency because CalibratedClock
+	// bypasses errorAdjust and MaxClockError when parked is true.
+	maxParkedFreqDeviationDiv = 100
 )
 
 type bootClockSample struct {
@@ -169,6 +177,9 @@ func (p *PrimedCalibratedClocks) updateMonotonic(parked bool) (Parameters, bool)
 	}
 	params, ok := c.Update(parked)
 	if ok {
+		if parked && p.knownFreq > 0 && freqDeviatesBeyond(params.Frequency, p.knownFreq, maxParkedFreqDeviationDiv) {
+			return reprimeClockWithSeedFreq(c, p.knownFreq, params.Frequency)
+		}
 		return params, true
 	}
 	if p.knownFreq > 0 {
@@ -186,10 +197,57 @@ func updateClockWithSeedFreq(c *CalibratedClock, parked bool, seedFreq uint64) (
 		return params, ok
 	}
 	params, ok := c.Update(parked)
-	if ok || seedFreq == 0 {
-		return params, ok
+	if ok {
+		if parked && seedFreq > 0 && freqDeviatesBeyond(params.Frequency, seedFreq, maxParkedFreqDeviationDiv) {
+			return reprimeClockWithSeedFreq(c, seedFreq, params.Frequency)
+		}
+		return params, true
+	}
+	if seedFreq == 0 {
+		return Parameters{}, false
 	}
 	return primeClockWithKnownFreq(c, seedFreq)
+}
+
+func freqDeviatesBeyond(got, ref, maxRelDiv uint64) bool {
+	if ref == 0 {
+		return false
+	}
+	var diff uint64
+	if got >= ref {
+		diff = got - ref
+	} else {
+		diff = ref - got
+	}
+	return diff > ref/maxRelDiv
+}
+
+// reprimeClockWithSeedFreq discards stale pre-sleep or pre-step samples after
+// a parked Update measured an implausible frequency, collects one fresh sample,
+// and immediately primes c with seedFreq so VDSO timekeeping resumes without
+// installing a distorted rate.
+//
+// +checklocksexclude:c.mu
+func reprimeClockWithSeedFreq(c *CalibratedClock, seedFreq, measuredFreq uint64) (Parameters, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetLocked("Parked clock frequency %d Hz diverged from reference frequency %d Hz.", measuredFreq, seedFreq)
+	if err := c.ref.Sample(); err != nil {
+		c.Warningf("Unable to resample clock after parked reset: %v.", err)
+		return Parameters{}, false
+	}
+	if len(c.ref.samples) != 1 {
+		return Parameters{}, false
+	}
+	newest := c.ref.samples[0]
+	c.params = Parameters{
+		Frequency:  seedFreq,
+		BaseRef:    newest.ref,
+		BaseCycles: newest.after,
+	}
+	c.errorNS = 0
+	c.ready = true
+	return c.params, true
 }
 
 // reuseRecentSingleSample guards a clock holding only one freshly collected
@@ -215,6 +273,15 @@ func reuseRecentSingleSample(c *CalibratedClock) (params Parameters, ok bool, sk
 		elapsedCycles := uint64(nowCycles - newest.after)
 		elapsedNS, mulOK := muldiv64(elapsedCycles, uint64(stdtime.Second.Nanoseconds()), c.params.Frequency)
 		if mulOK && elapsedNS < uint64(minRecalibrationInterval.Nanoseconds()) {
+			if c.ref.clockID == Realtime {
+				// Host sleep or an NTP step can advance CLOCK_REALTIME while a
+				// sleep-pausing guest counter barely moved since the single
+				// boot sample. Require wall time to stay within the same bound
+				// before reusing the cached sample.
+				if nowRef, err := c.ref.Syscall(); err != nil || nowRef < newest.ref || uint64(nowRef-newest.ref) >= uint64(minRecalibrationInterval.Nanoseconds()) {
+					return Parameters{}, false, false
+				}
+			}
 			return c.params, true, true
 		}
 		return Parameters{}, false, false

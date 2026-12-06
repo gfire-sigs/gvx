@@ -223,3 +223,188 @@ func TestPrimedCalibratedClocksForDomainGetTimeFallsBackBeforeUpdate(t *testing.
 		t.Fatalf("GetTime(99) = %v, want %v", err, wantErr)
 	}
 }
+
+type fakeDirectGuestCounterDomain struct {
+	fakeGuestCounterDomain
+	cycles atomic.Int64
+}
+
+func (d *fakeDirectGuestCounterDomain) GuestCycles() (int64, bool) {
+	if !d.ok.Load() {
+		return 0, false
+	}
+	return d.cycles.Add(10), true
+}
+
+func TestPrimedCalibratedClocksForDomainDirectGuestCounterReader(t *testing.T) {
+	const (
+		freq   uint64 = 24_000_000
+		guest0 int64  = 3_800_000_000_000
+	)
+	dom := &fakeDirectGuestCounterDomain{}
+	dom.offset.Store(-10_000_000_000_000) // Simulated 5-day host sleep gap.
+	dom.gen.Store(1)
+	dom.ok.Store(true)
+	dom.cycles.Store(guest0)
+
+	// hostCycles == nil selects GuestCounterReader directly.
+	clocks := newPrimedCalibratedClocksForDomain(false, dom, nil, freq)
+
+	res := clocks.Update(true)
+	if !res.MonotonicOk || !res.RealtimeOk {
+		t.Fatalf("initial Update not ready: %+v", res)
+	}
+	if diff := int64(res.Monotonic.BaseCycles) - guest0; diff < 0 || diff > 1000 {
+		t.Fatalf("BaseCycles = %d, want near guest domain %d", res.Monotonic.BaseCycles, guest0)
+	}
+
+	// Simulate host sleep shifting raw Rdtsc by +3 hours (changing cached offset)
+	// while guest cycles and CLOCK_UPTIME_RAW stay continuous without gen bump.
+	dom.offset.Store(-10_259_200_000_000)
+	refBefore, err := clockGettime(Monotonic)
+	if err != nil {
+		t.Fatalf("clockGettime before: %v", err)
+	}
+	got, err := clocks.GetTime(Monotonic)
+	if err != nil {
+		t.Fatalf("GetTime after host sleep: %v", err)
+	}
+	refAfter, err := clockGettime(Monotonic)
+	if err != nil {
+		t.Fatalf("clockGettime after: %v", err)
+	}
+	const slackNS = int64(50 * stdtime.Millisecond)
+	if got < int64(refBefore)-slackNS || got > int64(refAfter)+slackNS {
+		t.Fatalf("GetTime = %d, outside host reference [%d, %d] +- 50ms", got, refBefore, refAfter)
+	}
+
+	// Disabling the domain clears ready flags and falls back to syscalls cleanly.
+	dom.ok.Store(false)
+	dom.gen.Store(2)
+	if _, ok := clocks.TSCSnapshot(); ok {
+		t.Fatal("TSCSnapshot() = ok after disable, want false")
+	}
+	resOff := clocks.Update(false)
+	if resOff.MonotonicOk || resOff.RealtimeOk {
+		t.Fatalf("Update when disabled returned ready: %+v", resOff)
+	}
+	if _, err := clocks.GetTime(Monotonic); err != nil {
+		t.Fatalf("GetTime when disabled: %v", err)
+	}
+}
+
+func TestPrimedCalibratedClocksParkedWakeAfterHostSleepPreservesFrequency(t *testing.T) {
+	const trueFreq uint64 = 24_000_000
+
+	for _, tc := range []struct {
+		name              string
+		preSleepUpdates   int
+		postBootAwakeSpan stdtime.Duration
+		sleepWallJump     stdtime.Duration
+	}{
+		{
+			name:              "multi_sample_three_hour_sleep",
+			preSleepUpdates:   3,
+			postBootAwakeSpan: 2 * stdtime.Second,
+			sleepWallJump:     3 * stdtime.Hour,
+		},
+		{
+			name:              "single_sample_short_awake_three_hour_sleep",
+			preSleepUpdates:   1,
+			postBootAwakeSpan: 100 * stdtime.Millisecond,
+			sleepWallJump:     3 * stdtime.Hour,
+		},
+		{
+			name:              "backward_ntp_step_while_parked",
+			preSleepUpdates:   3,
+			postBootAwakeSpan: 2 * stdtime.Second,
+			sleepWallJump:     -10 * stdtime.Minute,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePrimedRefClocks{
+				cycles:   5_000_000,
+				monoNS:   10_000_000_000,
+				realNS:   1_700_000_000_000_000_000,
+				overhead: 2,
+			}
+			dom := &fakeDirectGuestCounterDomain{}
+			dom.gen.Store(1)
+			dom.ok.Store(true)
+
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), trueFreq)
+			p.domain = dom
+			p.domainGen.Store(1)
+
+			// Run initial boot Update(true) and optional periodic updates before parking.
+			for i := range tc.preSleepUpdates {
+				if i > 0 {
+					fake.advance(stdtime.Second, trueFreq)
+				}
+				res := p.Update(i == 0)
+				if !res.MonotonicOk || !res.RealtimeOk {
+					t.Fatalf("pre-sleep Update #%d not ready: %+v", i, res)
+				}
+			}
+
+			monoBefore, err := p.GetTime(Monotonic)
+			if err != nil {
+				t.Fatalf("GetTime(Monotonic) before sleep: %v", err)
+			}
+
+			// Simulate a host sleep while Timekeeper is parked:
+			// GuestCycles (mach_absolute_time) and CLOCK_MONOTONIC (CLOCK_UPTIME_RAW)
+			// pause during sleep and advance only by postBootAwakeSpan, while
+			// CLOCK_REALTIME jumps by sleepWallJump.
+			fake.advance(tc.postBootAwakeSpan, trueFreq)
+			fake.stepRealtime(tc.sleepWallJump)
+
+			// First Update after waking from parked state passes parked=true.
+			resWake := p.Update(true)
+			if !resWake.MonotonicOk || !resWake.RealtimeOk {
+				t.Fatalf("post-sleep parked Update not ready: %+v", resWake)
+			}
+			// CLOCK_REALTIME must NOT install a collapsed (~4,443 Hz) or zero frequency.
+			if freqDeviatesBeyond(resWake.Realtime.Frequency, trueFreq, maxParkedFreqDeviationDiv) {
+				t.Fatalf("post-sleep realtime Frequency = %d Hz, want near %d Hz", resWake.Realtime.Frequency, trueFreq)
+			}
+			if freqDeviatesBeyond(resWake.Monotonic.Frequency, trueFreq, maxParkedFreqDeviationDiv) {
+				t.Fatalf("post-sleep monotonic Frequency = %d Hz, want near %d Hz", resWake.Monotonic.Frequency, trueFreq)
+			}
+
+			// CLOCK_REALTIME BaseRef must match the post-sleep wall clock immediately,
+			// and advancing 500 ms after wake must advance realtime by ~500 ms (not hours).
+			realAtWake, err := p.GetTime(Realtime)
+			if err != nil {
+				t.Fatalf("GetTime(Realtime) at wake: %v", err)
+			}
+			if diff := realAtWake - int64(fake.realNS); diff < -int64(stdtime.Millisecond) || diff > int64(stdtime.Millisecond) {
+				t.Fatalf("GetTime(Realtime) at wake = %d, want near %d (diff=%d ns)", realAtWake, fake.realNS, diff)
+			}
+
+			fake.advance(500*stdtime.Millisecond, trueFreq)
+			realAfter500ms, err := p.GetTime(Realtime)
+			if err != nil {
+				t.Fatalf("GetTime(Realtime) +500ms: %v", err)
+			}
+			realElapsed := stdtime.Duration(realAfter500ms - realAtWake)
+			if realElapsed < 490*stdtime.Millisecond || realElapsed > 510*stdtime.Millisecond {
+				t.Fatalf("realtime advanced %v over 500ms after wake, want ~500ms (freq=%d Hz)",
+					realElapsed, resWake.Realtime.Frequency)
+			}
+
+			monoAfter, err := p.GetTime(Monotonic)
+			if err != nil {
+				t.Fatalf("GetTime(Monotonic) after wake: %v", err)
+			}
+			if monoAfter < monoBefore {
+				t.Fatalf("monotonic jumped backwards across parked wake: before=%d after=%d", monoBefore, monoAfter)
+			}
+			wantMonoAdvance := tc.postBootAwakeSpan + 500*stdtime.Millisecond
+			gotMonoAdvance := stdtime.Duration(monoAfter - monoBefore)
+			if diff := gotMonoAdvance - wantMonoAdvance; diff < -5*stdtime.Millisecond || diff > 5*stdtime.Millisecond {
+				t.Fatalf("monotonic advanced %v, want near %v", gotMonoAdvance, wantMonoAdvance)
+			}
+		})
+	}
+}

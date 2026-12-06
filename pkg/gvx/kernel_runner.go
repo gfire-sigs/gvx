@@ -395,7 +395,7 @@ func (noVDSOClocks) TSCSnapshot() (sentrytime.TSCSnapshot, bool) {
 }
 
 func (s *Sandbox) newBootClocks() sentrytime.Clocks {
-	if dom, ok := s.plat.(sentrytime.GuestCounterDomain); ok && platformSupportsHostVDSO(s.plat) {
+	if dom, ok := s.plat.(sentrytime.GuestCounterDomain); ok {
 		return sentrytime.NewPrimedCalibratedClocksForDomain(false, dom)
 	}
 	return sentrytime.NewPrimedCalibratedClocks(false)

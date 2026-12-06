@@ -24,6 +24,14 @@ TEXT ·readSystemCounter(SB), NOSPLIT, $0-8
 	MOVD	R0, ret+0(FP)
 	RET
 
+// func readHostVirtualCounter() uint64
+// ISB keeps the counter read from executing early. The WORD is MRS X0, CNTVCT_EL0.
+TEXT ·readHostVirtualCounter(SB), NOSPLIT, $0-8
+	ISB	$15
+	WORD	$0xd53be040
+	MOVD	R0, ret+0(FP)
+	RET
+
 // func readCounterFreq() uint64
 // The WORD is MRS X0, CNTFRQ_EL0.
 TEXT ·readCounterFreq(SB), NOSPLIT, $0-8

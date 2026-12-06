@@ -57,7 +57,7 @@ func parseVVARLine(out, prefix string) (vvarParsed, bool) {
 
 func assertVDSOSpanOutput(t *testing.T, backendName, out string) {
 	t.Helper()
-	if !strings.Contains(out, "PASS vdso-advance") || !strings.Contains(out, "PASS vdso-monotonic") {
+	if !strings.Contains(out, "PASS vdso-nanosleep-advance") || !strings.Contains(out, "PASS vdso-advance") || !strings.Contains(out, "PASS vdso-monotonic") {
 		t.Fatalf("vdso probe missing PASS lines:\n%s", out)
 	}
 
@@ -125,7 +125,7 @@ func TestE2EVDSOConcurrentSandboxes(t *testing.T) {
 				t.Run(fmt.Sprintf("sandbox_%d", idx), func(t *testing.T) {
 					t.Parallel()
 					code, out := runParityProbe(t, b, bin, false, "vdso")
-					if code != 0 || !strings.Contains(out, "PASS vdso-advance") {
+					if code != 0 || !strings.Contains(out, "PASS vdso-nanosleep-advance") || !strings.Contains(out, "PASS vdso-advance") {
 						t.Fatalf("sandbox %d exited %d:\n%s", idx, code, out)
 					}
 					if runtime.GOARCH == "arm64" {

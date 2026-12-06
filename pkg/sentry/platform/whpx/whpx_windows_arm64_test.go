@@ -39,7 +39,17 @@ var (
 	guestLoopCode = []byte{0x00, 0x00, 0x00, 0x14}
 	// ldr x0, [x1] with x1 pointing at unmapped memory.
 	guestFaultCode = []byte{0x20, 0x00, 0x40, 0xF9}
+	// isb; mrs x0, cntvct_el0; svc #0
+	guestReadCounterCode = []byte{
+		0xDF, 0x3F, 0x03, 0xD5, // isb
+		0x40, 0xE0, 0x3B, 0xD5, // mrs x0, cntvct_el0
+		0x01, 0x00, 0x00, 0xD4, // svc #0
+	}
 )
+
+func guestCounterResult(ac *arch.Context64) uint64 {
+	return ac.StateData().Regs.Regs[0]
+}
 
 func setGuestEntry(ac *arch.Context64, pc uintptr) {
 	r := &ac.StateData().Regs
