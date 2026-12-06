@@ -276,6 +276,26 @@ func (c *countingHost) openChildAt(dir hostDirHandle, name string, flags int, pe
 	return c.hostBackend.openChildAt(dir, name, flags, perm)
 }
 
+func (c *countingHost) openChildAtInfo(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, hostInfo, error) {
+	if opener, ok := c.hostBackend.(childInfoOpener); ok {
+		c.count("openChildAt")
+		return opener.openChildAtInfo(dir, name, flags, perm)
+	}
+	f, err := c.openChildAt(dir, name, flags, perm)
+	if err != nil {
+		return nil, hostInfo{}, err
+	}
+	info, err := c.fstat(f)
+	if err != nil {
+		_ = f.Close()
+		if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL {
+			_ = c.unlinkAt(dir, name)
+		}
+		return nil, hostInfo{}, err
+	}
+	return f, info, nil
+}
+
 func (c *countingHost) mkdirAt(dir hostDirHandle, name string) error {
 	c.count("mkdirAt")
 	return c.hostBackend.mkdirAt(dir, name)
@@ -360,15 +380,18 @@ func (c *testClock) Advance(d time.Duration) {
 }
 
 // newCountEnv mounts a workspace whose host backend counts calls and whose
-// clock only moves when the test advances it.
+// clock only moves when the test advances it. Background metadata coalescing
+// and orphan collection are disabled so asynchronous timers cannot add host
+// calls during a measured operation on slow hosts.
 func newCountEnv(t *testing.T) (*env, *countingHost, *testClock) {
 	t.Helper()
 	ch := &countingHost{}
 	clock := &testClock{}
 	clock.ns.Store(int64(time.Hour))
 	e := newEnvOpts(t, workspaceOptions{
-		coalesce: defaultCoalesceWindow,
-		clock:    clock.now,
+		coalesce:   time.Hour,
+		noOrphanGC: true,
+		clock:      clock.now,
 		wrapHost: func(b hostBackend) hostBackend {
 			ch.hostBackend = b
 			return ch

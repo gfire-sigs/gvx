@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/oci"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/overlay"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
@@ -496,4 +497,153 @@ func TestMountImageVolumesNestedVolumesAvoidDuplicationAndEnforceBudget(t *testi
 	} else if !errors.Is(err, linuxerr.ENOSPC) {
 		t.Errorf("budget error = %v, want ENOSPC", err)
 	}
+}
+
+func TestMountImageVolumesFollowsTunables(t *testing.T) {
+	t.Run("max_count", func(t *testing.T) {
+		sctx, vfsObj, creds, _, root, _ := newTestImageVolumeVFS(t)
+		tuned, err := tuning.Values{}.WithInt(tuning.FSImageVolumeMaxCount, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb := &Sandbox{
+			cfg: Config{Tuning: tuned},
+			resolvedImg: &oci.ResolvedImage{
+				Config: oci.RuntimeConfig{
+					Volumes: map[string]struct{}{
+						"/v1": {},
+						"/v2": {},
+						"/v3": {},
+					},
+				},
+			},
+		}
+		err = sb.mountImageVolumes(sctx, vfsObj, creds, root)
+		if !errors.Is(err, linuxerr.ENOSPC) || !strings.Contains(err.Error(), "fs.image_volume.max_count") {
+			t.Fatalf("mountImageVolumes(3 vols, max=2) = %v, want ENOSPC naming fs.image_volume.max_count", err)
+		}
+
+		// Raising fs.image_volume.max_count allows all three volumes to mount.
+		tuned, err = tuning.Values{}.WithInt(tuning.FSImageVolumeMaxCount, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb.cfg.Tuning = tuned
+		if err := sb.mountImageVolumes(sctx, vfsObj, creds, root); err != nil {
+			t.Fatalf("mountImageVolumes(3 vols, max=3): %v", err)
+		}
+	})
+
+	t.Run("max_copy_bytes", func(t *testing.T) {
+		sctx, vfsObj, creds, lowerVD, root, _ := newTestImageVolumeVFS(t)
+		if err := vfsEnsureDirAll(sctx, vfsObj, creds, lowerVD, "/seed", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := vfsWriteFile(sctx, vfsObj, creds, lowerVD, "/seed/blob", bytes.Repeat([]byte("z"), 2048), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		small, err := tuning.Values{}.WithSize(tuning.FSImageVolumeMaxCopyBytes, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Lowering fs.image_volume.max_copy_bytes below the 16 MiB memory floor
+		// keeps the lowered limit even when --memory is configured.
+		sb := &Sandbox{
+			cfg: Config{
+				Tuning:    small,
+				Resources: Resources{MemoryBytes: 512 << 20},
+			},
+			resolvedImg: &oci.ResolvedImage{
+				Config: oci.RuntimeConfig{Volumes: map[string]struct{}{"/seed": {}}},
+			},
+		}
+		err = sb.mountImageVolumes(sctx, vfsObj, creds, root)
+		if !errors.Is(err, linuxerr.ENOSPC) || !strings.Contains(err.Error(), "fs.image_volume.max_copy_bytes") {
+			t.Fatalf("mountImageVolumes(2KiB, max=1KiB, mem=512MiB) = %v, want ENOSPC naming fs.image_volume.max_copy_bytes", err)
+		}
+
+		large, err := tuning.Values{}.WithSize(tuning.FSImageVolumeMaxCopyBytes, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb.cfg.Tuning = large
+		if err := sb.mountImageVolumes(sctx, vfsObj, creds, root); err != nil {
+			t.Fatalf("mountImageVolumes(2KiB, max=4KiB): %v", err)
+		}
+		// Runtime writes to the mounted tmpfs are not bounded by the boot copy budget.
+		if err := vfsWriteFile(sctx, vfsObj, creds, root, "/seed/runtime", bytes.Repeat([]byte("r"), 16384), 0o644); err != nil {
+			t.Fatalf("runtime write exceeding boot copy budget failed: %v", err)
+		}
+	})
+
+	t.Run("max_copy_entries", func(t *testing.T) {
+		sctx, vfsObj, creds, lowerVD, root, _ := newTestImageVolumeVFS(t)
+		if err := vfsEnsureDirAll(sctx, vfsObj, creds, lowerVD, "/many", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"/many/a", "/many/b", "/many/c"} {
+			if err := vfsWriteFile(sctx, vfsObj, creds, lowerVD, name, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		small, err := tuning.Values{}.WithInt(tuning.FSImageVolumeMaxCopyEntries, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb := &Sandbox{
+			cfg: Config{Tuning: small},
+			resolvedImg: &oci.ResolvedImage{
+				Config: oci.RuntimeConfig{Volumes: map[string]struct{}{"/many": {}}},
+			},
+		}
+		err = sb.mountImageVolumes(sctx, vfsObj, creds, root)
+		if !errors.Is(err, linuxerr.ENOSPC) || !strings.Contains(err.Error(), "fs.image_volume.max_copy_entries") {
+			t.Fatalf("mountImageVolumes(3 files, max=2) = %v, want ENOSPC naming fs.image_volume.max_copy_entries", err)
+		}
+
+		large, err := tuning.Values{}.WithInt(tuning.FSImageVolumeMaxCopyEntries, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb.cfg.Tuning = large
+		if err := sb.mountImageVolumes(sctx, vfsObj, creds, root); err != nil {
+			t.Fatalf("mountImageVolumes(3 files, max=10): %v", err)
+		}
+	})
+
+	t.Run("memory_limit_caps_copy_bytes", func(t *testing.T) {
+		raised, err := tuning.Values{}.WithSize(tuning.FSImageVolumeMaxCopyBytes, 2<<30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sbNoMem := &Sandbox{cfg: Config{Tuning: raised}}
+		if got := sbNoMem.newImageVolumeCopyBudget().maxBytes; got != 2<<30 {
+			t.Fatalf("copy budget without --memory = %d, want 2GiB", got)
+		}
+		sbWithMem := &Sandbox{cfg: Config{
+			Tuning:    raised,
+			Resources: Resources{MemoryBytes: 512 << 20},
+		}}
+		memBudget := sbWithMem.newImageVolumeCopyBudget()
+		if memBudget.maxBytes != 256<<20 || !memBudget.cappedByMemory {
+			t.Fatalf("copy budget with --memory 512m = (%d, capped=%v), want (256MiB, true)", memBudget.maxBytes, memBudget.cappedByMemory)
+		}
+		if err := memBudget.takeBytes((256 << 20) + 1); !errors.Is(err, linuxerr.ENOSPC) || !strings.Contains(err.Error(), "--memory") {
+			t.Fatalf("capped takeBytes error = %v, want ENOSPC naming --memory", err)
+		}
+
+		// Small --memory clamps at the 16 MiB floor and still reports --memory on ENOSPC.
+		sbTinyMem := &Sandbox{cfg: Config{
+			Resources: Resources{MemoryBytes: 16 << 20},
+		}}
+		tinyBudget := sbTinyMem.newImageVolumeCopyBudget()
+		if tinyBudget.maxBytes != imageVolumeMinBudgetBytes || !tinyBudget.cappedByMemory {
+			t.Fatalf("copy budget with --memory 16m = (%d, capped=%v), want (%d, true)", tinyBudget.maxBytes, tinyBudget.cappedByMemory, imageVolumeMinBudgetBytes)
+		}
+		if err := tinyBudget.takeBytes(imageVolumeMinBudgetBytes + 1); !errors.Is(err, linuxerr.ENOSPC) || !strings.Contains(err.Error(), "--memory") {
+			t.Fatalf("tiny-memory takeBytes error = %v, want ENOSPC naming --memory", err)
+		}
+	})
 }

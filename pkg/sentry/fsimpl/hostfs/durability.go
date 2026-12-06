@@ -53,7 +53,10 @@ func (fd *regularFD) persist(withDir bool) error {
 	if err := d.inode.data.SyncData(); err != nil {
 		errs = append(errs, err)
 	}
-	if err := fd.h.sync(); err != nil {
+	h, herr := fd.ensureHandle()
+	if herr != nil {
+		errs = append(errs, herr)
+	} else if err := h.sync(); err != nil {
 		errs = append(errs, err)
 	}
 	if withDir {

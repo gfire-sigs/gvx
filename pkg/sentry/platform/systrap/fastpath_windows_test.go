@@ -348,9 +348,9 @@ func TestFastPathIslandSlotsReclaimedOnRepatchAndUnmap(t *testing.T) {
 		t.Fatalf("fast traps = %d, want %d", got, rounds+1)
 	}
 
-	r.as.mu.Lock()
+	r.as.islandsMu.RLock()
 	islandCount := len(r.as.islands)
-	r.as.mu.Unlock()
+	r.as.islandsMu.RUnlock()
 	if islandCount != 1 {
 		t.Fatalf("islands allocated after %d repatches = %d, want 1", rounds, islandCount)
 	}
@@ -370,6 +370,8 @@ func TestFastPathIslandSlotsReclaimedOnRepatchAndUnmap(t *testing.T) {
 	r.as.mu.Lock()
 	defer r.as.mu.Unlock()
 	r.as.reclaimSlotsLocked()
+	r.as.islandsMu.RLock()
+	defer r.as.islandsMu.RUnlock()
 	for base, isl := range r.as.islands {
 		for wIdx, bits := range isl.used {
 			if bits != 0 {

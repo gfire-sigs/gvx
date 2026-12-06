@@ -16,7 +16,11 @@
 
 package hvf
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+	"time"
+)
 
 // BenchmarkSwitchSyscall measures one guest SVC round trip through Switch.
 // The guest runs SVC and branches back, so every iteration is one exit and
@@ -30,5 +34,31 @@ func BenchmarkSwitchSyscall(b *testing.B) {
 		if err != nil || sig != nil {
 			b.Fatalf("Switch = (%v, %v)", sig, err)
 		}
+	}
+}
+
+// BenchmarkSwitchSyscallAfterSentryWork measures one guest SVC round trip when
+// the caller works between two Switch calls, as a system call handler does.
+// The switch-ns/op metric excludes that work.
+func BenchmarkSwitchSyscallAfterSentryWork(b *testing.B) {
+	for _, work := range []time.Duration{2 * time.Microsecond, 10 * time.Microsecond, 80 * time.Microsecond} {
+		b.Run(fmt.Sprintf("work=%dus", work.Microseconds()), func(b *testing.B) {
+			plat := newTestPlatform(b)
+			g := newGuest(b, plat, insnSVC0, 0x17ffffff) // SVC #0; B .-4
+			freq := readCounterFreq()
+			var inSwitch uint64
+			b.ResetTimer()
+			for range b.N {
+				start := readSystemCounter()
+				sig, _, err := g.switchOnce()
+				inSwitch += readSystemCounter() - start
+				if err != nil || sig != nil {
+					b.Fatalf("Switch = (%v, %v)", sig, err)
+				}
+				spinDelay(work)
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(inSwitch)/float64(freq)*1e9/float64(b.N), "switch-ns/op")
+		})
 	}
 }

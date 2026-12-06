@@ -97,10 +97,14 @@ type addressSpace struct {
 	// copies maps each block address of a copied section to its reference count.
 	copies map[uint64]*copyHold
 
-	// islands holds the pages of trampoline slots, by base address. reserved
-	// holds the island addresses that a pending mm.MMap call creates.
-	islands  map[uint64]*island
-	reserved map[uint64]struct{}
+	// islands holds the pages of trampoline slots, by base address. islandsMu
+	// is a leaf RWMutex ordered after mu so fast-path trap decoders look up
+	// slots without blocking on residency scans or VMA mutations. reserved
+	// holds the island addresses that a pending mm.MMap call creates (guarded
+	// by mu).
+	islandsMu sync.RWMutex
+	islands   map[uint64]*island
+	reserved  map[uint64]struct{}
 	// epochs tracks the threads that a freed island slot waits for. The
 	// contract in fastisland_windows.go explains the rule. It has its own leaf
 	// lock, so a thread reads and writes it without mu.
@@ -675,17 +679,13 @@ func (as *addressSpace) patchBlockOnce(ctx context.Context, mm platform.MemoryMa
 
 	pg, err := as.p.priv.alloc()
 	if err != nil {
-		as.mu.Lock()
-		discardSlotRefsLocked(slots)
-		as.mu.Unlock()
+		as.discardSlotRefs(slots)
 		return err
 	}
 	copy(pg.bytes(), copyBuf)
 	if err := flushInstructionCache(windows.CurrentProcess(), uintptr(unsafe.Pointer(&pg.bytes()[0])), blockSize); err != nil {
 		as.p.priv.release(pg)
-		as.mu.Lock()
-		discardSlotRefsLocked(slots)
-		as.mu.Unlock()
+		as.discardSlotRefs(slots)
 		return err
 	}
 
@@ -694,22 +694,22 @@ func (as *addressSpace) patchBlockOnce(ctx context.Context, mm platform.MemoryMa
 	// No branch to a slot is visible to the stub before the Map call below
 	// succeeds, so a failure before it discards the slots at once.
 	if cur := as.blocks[base]; as.released || cur != blk || blk.state != blockData || blk.src != src {
-		discardSlotRefsLocked(slots)
+		as.discardSlotRefs(slots)
 		as.p.priv.release(pg)
 		return errPatchRaced
 	}
 	if as.restartInsideLocked(base, spans) {
-		discardSlotRefsLocked(slots)
+		as.discardSlotRefs(slots)
 		as.p.priv.release(pg)
 		return errPatchRestart
 	}
 	if entry != nil && !as.p.alias.install(entry) {
-		discardSlotRefsLocked(slots)
+		as.discardSlotRefs(slots)
 		as.p.priv.release(pg)
 		return errPatchRaced
 	}
 	if err := as.win.Map(base, blockSize, &pg.chunk.ref, pg.off, viewReadExec); err != nil {
-		discardSlotRefsLocked(slots)
+		as.discardSlotRefs(slots)
 		as.p.priv.release(pg)
 		return as.mapErr(err)
 	}

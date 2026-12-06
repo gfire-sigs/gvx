@@ -241,6 +241,9 @@ Durations follow Go syntax (`250ms`, `30s`); sizes accept byte counts or binary 
 | `oci.max_archive_entries` | int | 1000000 | 1 to 1099511627776 | entries | Largest number of members in an image archive. |
 | `oci.max_zstd_window_bytes` | size | 128MiB | 1MiB to 16GiB | bytes | Largest zstd window that a layer may ask for; the decoder allocates this much memory. |
 | `oci.registry_idle_timeout` | duration | 1m | 1s to 24h | time | Time that a registry request may go without data before the pull fails. |
+| `fs.image_volume.max_count` | int | 64 | 1 to 1024 | volumes | Largest number of Config.Volumes paths from an OCI image auto-mounted as tmpfs at boot. |
+| `fs.image_volume.max_copy_bytes` | size | 512MiB | 1KiB to 64GiB | bytes | Largest total byte size copied from image layers into auto-mounted OCI volumes at boot (capped at half of --memory when smaller). |
+| `fs.image_volume.max_copy_entries` | int | 100000 | 1 to 10000000 | entries | Largest total entry count copied from image layers into auto-mounted OCI volumes at boot. |
 | `control.max_connections` | int | 64 | 1 to 1024 | connections | Largest number of concurrent client connections accepted on the control socket. |
 | `control.max_exec_sessions` | int | 32 | 1 to 512 | sessions | Largest number of concurrent exec sessions running in one sandbox. |
 | `control.handshake_timeout` | duration | 10s | 100ms to 5m | time | Time allowed for a control client to complete the initial handshake. |

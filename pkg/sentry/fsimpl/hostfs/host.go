@@ -106,6 +106,13 @@ type hostBackend interface {
 	hostOps
 }
 
+// childInfoOpener is an optional hostBackend extension that returns the
+// hostInfo fetched while validating a newly opened regular file, eliminating a
+// second fstat syscall during file creation.
+type childInfoOpener interface {
+	openChildAtInfo(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, hostInfo, error)
+}
+
 // hostKind is the file type of a host directory entry.
 type hostKind uint8
 

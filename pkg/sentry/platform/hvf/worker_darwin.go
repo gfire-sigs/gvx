@@ -47,6 +47,17 @@ import (
 // a request a moment ago still spins and takes the next request in well under
 // a microsecond. Spinning ends after a bounded budget, so an idle backend
 // burns no CPU.
+//
+// The hand-off spin loops do not call runtime.Gosched. That call moves the
+// goroutine to the global run queue, and wakep can then wake an idle thread
+// with pthread_cond_signal. On the locked thread of a worker, the call also
+// parks that thread until another thread hands a P back. Either costs more
+// than the round trip that the spin protects.
+//
+// A hot caller and a hot worker can thus keep two Ps for a long time. The Go
+// scheduler then runs no timer and no other goroutine on those Ps before
+// sysmon preempts them, which takes 10 milliseconds or more. So each hot side
+// yields one time in each handoffYieldInterval.
 
 const (
 	// workerSpin bounds how long a hot idle worker polls for a request.
@@ -68,6 +79,12 @@ const (
 	// calls) keeps idle heartbeat workloads cold while promoting sustained
 	// syscall bursts within ~0.2ms.
 	handoffBurstThreshold = 16
+	// handoffYieldInterval is the longest time that a hot side keeps its P
+	// without a pass through the Go scheduler. One yield of each side costs
+	// about 25 microseconds together, so this interval keeps the cost near 2%.
+	handoffYieldInterval = time.Millisecond
+	// handoffPolicyRefresh is the interval between two reads of GOMAXPROCS.
+	handoffPolicyRefresh = 10 * time.Millisecond
 )
 
 type handoffPolicy struct {
@@ -76,18 +93,65 @@ type handoffPolicy struct {
 	callerSpin  uint64
 	callerCold  uint64
 	burstWindow uint64
+	// yieldInterval is handoffYieldInterval in counter ticks. Zero means that
+	// a hot side never yields.
+	yieldInterval uint64
 }
 
-var defaultHandoffPolicy = func() handoffPolicy {
-	freq := readCounterFreq()
-	return handoffPolicy{
-		workerSpin:  spinTicks(workerSpin, freq),
-		workerCold:  spinTicks(workerColdSpin, freq),
-		callerSpin:  spinTicks(callerSpin, freq),
-		callerCold:  spinTicks(callerColdSpin, freq),
-		burstWindow: spinTicks(handoffBurstWindow, freq),
+var (
+	// spinHandoffPolicy applies when the Go runtime has two or more Ps, and
+	// parkHandoffPolicy applies when it has one.
+	spinHandoffPolicy = newHandoffPolicy(readCounterFreq(), 2)
+	parkHandoffPolicy = newHandoffPolicy(readCounterFreq(), 1)
+	// activeHandoffPolicy points to one of the two policies.
+	activeHandoffPolicy atomic.Pointer[handoffPolicy]
+	// handoffPolicyChecked is the counter value at the last read of GOMAXPROCS.
+	handoffPolicyChecked atomic.Uint64
+	handoffRefreshTicks  = spinTicks(handoffPolicyRefresh, readCounterFreq())
+)
+
+func init() {
+	activeHandoffPolicy.Store(handoffPolicyFor(runtime.GOMAXPROCS(0)))
+}
+
+func handoffPolicyFor(procs int) *handoffPolicy {
+	if procs < 2 {
+		return &parkHandoffPolicy
 	}
-}()
+	return &spinHandoffPolicy
+}
+
+// refreshHandoffPolicy follows a change of GOMAXPROCS. runtime.GOMAXPROCS takes
+// the scheduler lock, so only one caller in each handoffPolicyRefresh reads it.
+// A caller can read the counter before another caller refreshes. Its now is
+// then older than the refresh time, and it must not move that time back.
+func refreshHandoffPolicy(now uint64) {
+	last := handoffPolicyChecked.Load()
+	if now <= last || now-last < handoffRefreshTicks || !handoffPolicyChecked.CompareAndSwap(last, now) {
+		return
+	}
+	if p := handoffPolicyFor(runtime.GOMAXPROCS(0)); activeHandoffPolicy.Load() != p {
+		activeHandoffPolicy.Store(p)
+	}
+}
+
+// newHandoffPolicy converts the budgets into counter ticks for a Go runtime
+// with procs Ps. One P never runs the two sides of a hand-off together. A spin
+// then only delays the other side, so the policy has no spin budget.
+func newHandoffPolicy(freqHz uint64, procs int) handoffPolicy {
+	p := handoffPolicy{
+		burstWindow:   spinTicks(handoffBurstWindow, freqHz),
+		yieldInterval: spinTicks(handoffYieldInterval, freqHz),
+	}
+	if procs < 2 {
+		return p
+	}
+	p.workerSpin = spinTicks(workerSpin, freqHz)
+	p.workerCold = spinTicks(workerColdSpin, freqHz)
+	p.callerSpin = spinTicks(callerSpin, freqHz)
+	p.callerCold = spinTicks(callerColdSpin, freqHz)
+	return p
+}
 
 // spinTicks converts a short spin budget into CNTPCT_EL0 counter ticks.
 func spinTicks(d time.Duration, freqHz uint64) uint64 {
@@ -121,13 +185,19 @@ type switchReq struct {
 	// handoffBurstWindow; owned solely by the goroutine executing Switch.
 	burstStreak  uint8
 	lastDoneTick uint64
-	wake         chan struct{}
+	// hotSince is the counter value when the caller last was cold, parked, or
+	// yielded. The goroutine that executes Switch owns it.
+	hotSince uint64
+	wake     chan struct{}
 }
 
 // contextHW is the per-Context backend state.
 type contextHW struct {
-	mu     sync.Mutex
-	worker *vcpuWorker // The worker that runs this Context, if any.
+	// worker is the vcpuWorker currently executing this Context, or nil.
+	worker atomic.Pointer[vcpuWorker]
+	// lastWorker is the sticky worker hint owned solely by the goroutine
+	// executing Switch on this Context.
+	lastWorker *vcpuWorker
 	// waitIntr wakes a Switch that waits for a free worker.
 	waitIntr chan struct{}
 	req      switchReq
@@ -141,10 +211,7 @@ func (h *contextHW) init() {
 // cancel forces the worker that runs the Context out of the guest and wakes a
 // Switch that still waits for a worker.
 func (h *contextHW) cancel() {
-	h.mu.Lock()
-	w := h.worker
-	h.mu.Unlock()
-	if w != nil {
+	if w := h.worker.Load(); w != nil {
 		w.cancel()
 	}
 	select {
@@ -170,8 +237,11 @@ type vcpuWorker struct {
 	// burstStreak counts consecutive requests arriving within
 	// handoffBurstWindow; owned solely by the worker thread.
 	burstStreak uint8
-	wake        chan struct{}
-	quit        atomic.Bool
+	// hotSince is the counter value when the worker last was cold, parked, or
+	// yielded. The worker thread owns it.
+	hotSince uint64
+	wake     chan struct{}
+	quit     atomic.Bool
 	// exited is set when the worker thread stops reading requests.
 	exited atomic.Bool
 
@@ -183,15 +253,24 @@ type vcpuWorker struct {
 	enterTLB  atomic.Uint64
 	cancelErr atomic.Pointer[error]
 	destroyed atomic.Bool
-	// lastPT records the stage1Tables.id last executed by this worker.
-	// Protected by workerPool.mu.
-	lastPT     uint64
+	// busy is true while an active Switch call or waiter channel owns this
+	// worker, and false while idle in the pool. Claiming changes false to true
+	// via CompareAndSwap; releasing changes true to false via Swap before
+	// reading workerPool.waiterCount.
+	busy atomic.Bool
+	// lastPT records the last stage1Tables.id executed by this worker.
+	// lastUse stores the release CNTPCT_EL0 tick for LRU fallback on a miss.
+	lastPT     atomic.Uint64
+	lastUse    atomic.Uint64
 	archWorker // Fields that only the worker thread touches.
 }
 
 // cancel makes a running vCPU exit. When the vCPU does not run, the next
 // hv_vcpu_run returns at once without entering the guest.
 func (w *vcpuWorker) cancel() {
+	if w.vm == nil {
+		return
+	}
 	if err := hvVCPUsExit(w.id); err != nil && !w.destroyed.Load() {
 		log.Warningf("hvf: cancel vCPU %d: %v", w.id, err)
 		w.cancelErr.CompareAndSwap(nil, &err)
@@ -277,13 +356,8 @@ func (w *vcpuWorker) spinWaitRequestFrom(start, budget uint64) bool {
 			return true
 		}
 		cpuYield()
-		if i&63 == 0 {
-			if readSystemCounter()-start >= budget {
-				return false
-			}
-			if i&1023 == 0 {
-				runtime.Gosched()
-			}
+		if i&63 == 0 && readSystemCounter()-start >= budget {
+			return false
 		}
 	}
 }
@@ -295,7 +369,7 @@ func (w *vcpuWorker) spinWaitRequestFrom(start, budget uint64) bool {
 // within handoffBurstWindow (including mid-latency 4us..40us bursts or
 // cold-wake transitions), it promotes to workerSpin (40us).
 func (w *vcpuWorker) nextRequest() *switchReq {
-	return w.nextRequestWith(defaultHandoffPolicy)
+	return w.nextRequestWith(*activeHandoffPolicy.Load())
 }
 
 func (w *vcpuWorker) nextRequestWith(p handoffPolicy) *switchReq {
@@ -314,13 +388,21 @@ func (w *vcpuWorker) nextRequestWith(p handoffPolicy) *switchReq {
 		if w.quit.Load() {
 			return nil
 		}
-		budget := p.workerCold
-		if w.burstStreak >= handoffBurstThreshold {
-			budget = p.workerSpin
-		}
 		now := readSystemCounter()
 		if waitStart == 0 {
 			waitStart = now
+		}
+		budget := p.workerCold
+		if w.burstStreak >= handoffBurstThreshold {
+			budget = p.workerSpin
+			if p.yieldInterval != 0 && now-w.hotSince >= p.yieldInterval {
+				// The budget still counts from now, so a slow yield parks
+				// the worker.
+				w.hotSince = now
+				runtime.Gosched()
+			}
+		} else {
+			w.hotSince = now
 		}
 		if w.spinWaitRequestFrom(now, budget) {
 			waitStart = 0
@@ -331,6 +413,7 @@ func (w *vcpuWorker) nextRequestWith(p handoffPolicy) *switchReq {
 			<-w.wake
 		}
 		w.asleep.Store(false)
+		w.hotSince = readSystemCounter()
 	}
 }
 
@@ -351,13 +434,8 @@ func (r *switchReq) spinWaitDoneFrom(start, budget uint64) bool {
 			return true
 		}
 		cpuYield()
-		if i&63 == 0 {
-			if readSystemCounter()-start >= budget {
-				return false
-			}
-			if i&1023 == 0 {
-				runtime.Gosched()
-			}
+		if i&63 == 0 && readSystemCounter()-start >= budget {
+			return false
 		}
 	}
 }
@@ -368,16 +446,25 @@ func (r *switchReq) spinWaitDoneFrom(start, budget uint64) bool {
 // thread. Once handoffBurstThreshold consecutive quick slices complete within
 // handoffBurstWindow, it promotes to callerSpin (40us) so sustained syscall
 // bursts and multi-thread ping-pong avoid caller-side wakeups.
+//
+// A hot caller yields before it spins in two cases. In the first case it woke
+// the worker: the wake-up usually put the worker goroutine in the run queue of
+// the P of the caller, and the yield hands that P over. In the second case the
+// caller was hot for handoffYieldInterval without a park.
 func (r *switchReq) await(wokeWorker bool) {
-	r.awaitWith(wokeWorker, defaultHandoffPolicy)
+	r.awaitWith(wokeWorker, *activeHandoffPolicy.Load())
 }
 
 func (r *switchReq) awaitWith(wokeWorker bool, p handoffPolicy) {
 	now := readSystemCounter()
+	refreshHandoffPolicy(now)
 	if r.burstStreak > 0 && now-r.lastDoneTick > p.burstWindow {
 		r.burstStreak = 0
 	}
 	hot := r.burstStreak >= handoffBurstThreshold
+	if !hot {
+		r.hotSince = now
+	}
 	if wokeWorker && !hot {
 		if r.done.Load() != 0 {
 			if r.burstStreak < handoffBurstThreshold {
@@ -400,11 +487,18 @@ func (r *switchReq) awaitWith(wokeWorker bool, p handoffPolicy) {
 			r.burstStreak = 0
 		}
 		r.lastDoneTick = end
+		r.hotSince = end
 		return
 	}
 	budget := p.callerCold
 	if hot {
 		budget = p.callerSpin
+		if wokeWorker || (p.yieldInterval != 0 && now-r.hotSince >= p.yieldInterval) {
+			// The budget still counts from now, so a slow yield parks the
+			// caller.
+			r.hotSince = now
+			runtime.Gosched()
+		}
 	}
 	if r.spinWaitDoneFrom(now, budget) {
 		if r.burstStreak < handoffBurstThreshold {
@@ -428,6 +522,7 @@ func (r *switchReq) awaitWith(wokeWorker bool, p handoffPolicy) {
 		r.burstStreak = 0
 	}
 	r.lastDoneTick = end
+	r.hotSince = end
 }
 
 // finish publishes the result of a request.
@@ -471,7 +566,30 @@ func (w *vcpuWorker) run(ready chan<- error, wg *sync.WaitGroup, record func(err
 // errInterruptedWait reports that an interrupt ended a wait for a worker.
 var errInterruptedWait = errors.New("hvf: interrupted while waiting for a vCPU")
 
+type workerGrant struct {
+	w     *vcpuWorker
+	err   error
+	retry bool
+}
+
+type workerWaiter struct {
+	ch   chan workerGrant
+	ptID uint64
+}
+
 // workerPool owns the vCPU workers of a VM.
+//
+// When runnable guest threads do not exceed vCPUs (waiterCount == 0), acquire
+// and release never lock mu. Acquire claims the Context's sticky lastWorker or
+// an idle slot with one busy CAS; release swaps busy to false and reads
+// waiterCount.
+//
+// A Dekker barrier prevents lost wakeups between release and acquire-wait:
+//   - release:      (R1) w.busy.Swap(false), then (R2) p.waiterCount.Load().
+//   - acquire-wait: (A1) p.waiterCount.Add(1) under mu, then (A2) drainWaitersLocked().
+//
+// Either A2 sees w idle and wakes waiters[0], or R2 sees waiterCount > 0 and
+// wakeWaiters acquires mu to drain waiters.
 type workerPool struct {
 	vm  *vmState
 	max int
@@ -481,15 +599,26 @@ type workerPool struct {
 	// fence is the target of the full barrier that memoryBarrier runs first.
 	fence atomic.Uint64
 
+	// Read-mostly hot atomics padded away from mu to avoid false sharing on
+	// 128-byte Apple Silicon cache lines.
+	_           [128]byte
+	stopping    atomic.Bool
+	waiterCount atomic.Int32
+	highSlot    atomic.Int32
+	_           [128]byte
+
 	mu        sync.Mutex
-	stopping  bool
 	freeSlots []int
-	started   int           // Workers that run.
-	limit     int           // vCPU limit that ConcurrencyCount reports.
-	idle      []*vcpuWorker // Most recently used last.
-	waiters   []chan *vcpuWorker
+	started   int  // Workers that finished startup and run.
+	starting  int  // Workers currently executing start or startFn.
+	clamped   bool // Framework returned hvErrNoRes; limit tracks started.
+	limit     int  // vCPU limit that ConcurrencyCount reports.
+	waiters   []workerWaiter
 	errs      []error
 	wg        sync.WaitGroup
+
+	// startFn overrides worker creation in unit tests; nil in production.
+	startFn func(slot int) (*vcpuWorker, error)
 }
 
 func (p *workerPool) init(vm *vmState, max int) {
@@ -507,67 +636,211 @@ func (p *workerPool) record(err error) {
 	p.mu.Unlock()
 }
 
-// acquire returns an idle worker, preferring one whose lastPT matches ptID so
-// TTBR0 and the local TLB stay warm. If no idle worker exists, acquire starts
-// one while slots remain or waits for a release. An interrupt ends the wait
-// with errInterruptedWait.
+func (p *workerPool) raiseHighSlot(slot int) {
+	want := int32(slot + 1)
+	for {
+		cur := p.highSlot.Load()
+		if cur >= want {
+			return
+		}
+		if p.highSlot.CompareAndSwap(cur, want) {
+			return
+		}
+	}
+}
+
+// tryClaimForPT claims an idle worker without locking mu. It prefers a worker
+// whose lastPT matches ptID to keep TTBR0 and TLB entries warm, and otherwise
+// picks the least recently used idle worker.
+func (p *workerPool) tryClaimForPT(ptID uint64) *vcpuWorker {
+	n := int(p.highSlot.Load())
+	var (
+		fallback    *vcpuWorker
+		fallbackUse uint64
+	)
+	for i := range n {
+		w := p.slots[i].Load()
+		if w == nil || w.busy.Load() {
+			continue
+		}
+		if w.lastPT.Load() == ptID {
+			if w.busy.CompareAndSwap(false, true) {
+				return w
+			}
+			continue
+		}
+		use := w.lastUse.Load()
+		if fallback == nil || use < fallbackUse {
+			fallback = w
+			fallbackUse = use
+		}
+	}
+	if fallback == nil {
+		return nil
+	}
+	if fallback.busy.CompareAndSwap(false, true) {
+		return fallback
+	}
+	for i := range n {
+		w := p.slots[i].Load()
+		if w != nil && !w.busy.Load() && w.busy.CompareAndSwap(false, true) {
+			return w
+		}
+	}
+	return nil
+}
+
+// tryClaimFast tries the Context's sticky lastWorker first before scanning
+// started slots. When sticky hits, only that worker's cache line is written.
+func (p *workerPool) tryClaimFast(c *Context, ptID uint64) *vcpuWorker {
+	if w := c.hw.lastWorker; w != nil && !w.busy.Load() && w.lastPT.Load() == ptID {
+		if w.busy.CompareAndSwap(false, true) {
+			return w
+		}
+	}
+	return p.tryClaimForPT(ptID)
+}
+
+// drainWaitersLocked hands idle workers to waiting callers in strict FIFO order.
+//
+// Preconditions: p.mu is held.
+func (p *workerPool) drainWaitersLocked() {
+	for len(p.waiters) > 0 && !p.stopping.Load() {
+		w := p.tryClaimForPT(p.waiters[0].ptID)
+		if w == nil {
+			return
+		}
+		waiter := p.waiters[0]
+		p.waiters[0] = workerWaiter{}
+		p.waiters = p.waiters[1:]
+		if len(p.waiters) == 0 {
+			p.waiters = nil
+		}
+		p.waiterCount.Add(-1)
+		waiter.ch <- workerGrant{w: w}
+	}
+}
+
+func (p *workerPool) wakeWaiters() {
+	p.mu.Lock()
+	p.drainWaitersLocked()
+	p.mu.Unlock()
+}
+
+// acquire returns an idle worker, preferring c's sticky lastWorker or one whose
+// lastPT matches ptID. If no idle worker exists, acquire starts one while slots
+// remain or waits in FIFO order. An interrupt returns errInterruptedWait.
 func (p *workerPool) acquire(c *Context, ptID uint64) (*vcpuWorker, error) {
 	for {
+		if p.stopping.Load() {
+			return nil, errPlatformClosed
+		}
+		// Lock-free fast path when no waiters are queued.
+		if p.waiterCount.Load() == 0 {
+			if w := p.tryClaimFast(c, ptID); w != nil {
+				if p.stopping.Load() {
+					w.busy.Swap(false)
+					return nil, errPlatformClosed
+				}
+				return w, nil
+			}
+		}
+
 		p.mu.Lock()
-		if p.stopping {
+		if p.stopping.Load() {
 			p.mu.Unlock()
 			return nil, errPlatformClosed
 		}
-		if n := len(p.idle); n > 0 {
-			idx := n - 1
-			for i := n - 1; i >= 0; i-- {
-				if p.idle[i].lastPT == ptID {
-					idx = i
-					break
-				}
+		p.drainWaitersLocked()
+		if len(p.waiters) == 0 {
+			if w := p.tryClaimFast(c, ptID); w != nil {
+				p.mu.Unlock()
+				return w, nil
 			}
-			w := p.idle[idx]
-			copy(p.idle[idx:], p.idle[idx+1:])
-			p.idle[n-1] = nil
-			p.idle = p.idle[:n-1]
-			p.mu.Unlock()
-			return w, nil
 		}
 		if n := len(p.freeSlots); n > 0 {
 			slot := p.freeSlots[n-1]
 			p.freeSlots = p.freeSlots[:n-1]
 			// Register the worker before the lock ends: stop waits for it, so
 			// the VM cannot disappear under hv_vcpu_create.
+			p.starting++
 			p.wg.Add(1)
 			p.mu.Unlock()
-			w, err := p.start(slot)
+			var (
+				w   *vcpuWorker
+				err error
+			)
+			if p.startFn != nil {
+				w, err = p.startFn(slot)
+			} else {
+				w, err = p.start(slot)
+			}
 			if err == nil {
+				if regErr := p.registerStarted(slot, w); regErr != nil {
+					return nil, regErr
+				}
 				return w, nil
 			}
 			p.mu.Lock()
+			p.starting--
 			code, isHV := hvCode(err)
-			if !isHV || code != hvErrNoRes || p.started == 0 {
-				p.freeSlots = append(p.freeSlots, slot)
+			if isHV && code == hvErrNoRes && (p.started > 0 || p.starting > 0) {
+				// The framework refused another vCPU while other workers exist
+				// or are starting. Stop creating workers and wait for a release.
+				p.freeSlots = nil
+				p.clamped = true
+				if p.started > 0 {
+					p.limit = p.started
+				}
 				p.mu.Unlock()
-				return nil, err
+				continue
 			}
-			// The framework refused another vCPU: the process already holds as
-			// many as it may. Stop creating workers and wait for a release.
-			p.freeSlots = nil
-			p.limit = p.started
+			p.freeSlots = append(p.freeSlots, slot)
+			if p.started == 0 && p.starting == 0 && len(p.waiters) > 0 {
+				// No workers exist or remain in flight, so fail parked waiters.
+				for i, waiter := range p.waiters {
+					waiter.ch <- workerGrant{err: err}
+					p.waiters[i] = workerWaiter{}
+				}
+				p.waiters = nil
+				p.waiterCount.Store(0)
+			} else if len(p.waiters) > 0 && !p.stopping.Load() {
+				// Wake one parked waiter so it can retry the returned slot.
+				waiter := p.waiters[0]
+				p.waiters[0] = workerWaiter{}
+				p.waiters = p.waiters[1:]
+				if len(p.waiters) == 0 {
+					p.waiters = nil
+				}
+				p.waiterCount.Add(-1)
+				waiter.ch <- workerGrant{retry: true}
+			}
 			p.mu.Unlock()
-			continue
+			return nil, err
 		}
-		ch := make(chan *vcpuWorker, 1)
-		p.waiters = append(p.waiters, ch)
+		if p.started == 0 && p.starting == 0 {
+			p.mu.Unlock()
+			return nil, errPlatformClosed
+		}
+		ch := make(chan workerGrant, 1)
+		p.waiters = append(p.waiters, workerWaiter{ch: ch, ptID: ptID})
+		p.waiterCount.Add(1)
+		// Dekker re-scan paired with release's Swap(false) and waiterCount.Load().
+		p.drainWaitersLocked()
 		p.mu.Unlock()
 
 		select {
-		case w := <-ch:
-			if w == nil {
+		case g := <-ch:
+			if g.retry {
+				continue
+			}
+			if g.err != nil {
+				return nil, g.err
+			}
+			if g.w == nil {
 				return nil, errPlatformClosed
 			}
-			return w, nil
+			return g.w, nil
 		case <-c.hw.waitIntr:
 			if p.cancelWait(ch) {
 				if c.interrupted.CompareAndSwap(true, false) {
@@ -575,9 +848,19 @@ func (p *workerPool) acquire(c *Context, ptID uint64) (*vcpuWorker, error) {
 				}
 				continue // A stale wake token: wait again.
 			}
-			// A worker was handed over before the cancellation: take it.
-			if w := <-ch; w != nil {
-				return w, nil
+			// A grant was delivered before cancellation: honor it.
+			g := <-ch
+			if g.retry {
+				if c.interrupted.CompareAndSwap(true, false) {
+					return nil, errInterruptedWait
+				}
+				continue
+			}
+			if g.err != nil {
+				return nil, g.err
+			}
+			if g.w != nil {
+				return g.w, nil
 			}
 			return nil, errPlatformClosed
 		}
@@ -585,36 +868,59 @@ func (p *workerPool) acquire(c *Context, ptID uint64) (*vcpuWorker, error) {
 }
 
 // cancelWait removes ch from the waiter list. It reports false when release
-// already removed it.
-func (p *workerPool) cancelWait(ch chan *vcpuWorker) bool {
+// or stop already removed it.
+func (p *workerPool) cancelWait(ch chan workerGrant) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i, w := range p.waiters {
-		if w == ch {
-			p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
+		if w.ch == ch {
+			copy(p.waiters[i:], p.waiters[i+1:])
+			p.waiters[len(p.waiters)-1] = workerWaiter{}
+			p.waiters = p.waiters[:len(p.waiters)-1]
+			if len(p.waiters) == 0 {
+				p.waiters = nil
+			}
+			p.waiterCount.Add(-1)
 			return true
 		}
 	}
 	return false
 }
 
-// release returns a worker, preferring the longest-waiting Switch in FIFO
-// order to prevent starvation.
+// release returns a worker to the idle state and wakes the longest-waiting
+// Switch in FIFO order when waiters are queued.
 func (p *workerPool) release(w *vcpuWorker, ptID uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	w.lastPT = ptID
-	if len(p.waiters) > 0 && !p.stopping {
-		ch := p.waiters[0]
-		p.waiters = p.waiters[1:]
-		ch <- w
-		return
+	w.lastPT.Store(ptID)
+	w.lastUse.Store(readSystemCounter())
+	w.busy.Swap(false)
+	if p.waiterCount.Load() > 0 && !p.stopping.Load() {
+		p.wakeWaiters()
 	}
-	p.idle = append(p.idle, w)
+}
+
+// registerStarted publishes a newly started busy worker into slot.
+func (p *workerPool) registerStarted(slot int, w *vcpuWorker) error {
+	p.slots[slot].Store(w)
+	p.raiseHighSlot(slot)
+	p.mu.Lock()
+	p.starting--
+	p.started++
+	if p.clamped || p.limit < p.started {
+		p.limit = p.started
+	}
+	stopping := p.stopping.Load()
+	p.mu.Unlock()
+	if stopping {
+		// stop scanned the slots before this worker appeared.
+		w.quit.Store(true)
+		w.poke()
+		return errPlatformClosed
+	}
+	return nil
 }
 
 // start creates a worker and its vCPU on a new locked thread. The caller has
-// added the worker to the wait group.
+// added the worker to the wait group and registers it via registerStarted.
 func (p *workerPool) start(slot int) (*vcpuWorker, error) {
 	w := &vcpuWorker{
 		vm:   p.vm,
@@ -622,21 +928,11 @@ func (p *workerPool) start(slot int) (*vcpuWorker, error) {
 		comm: &p.vm.kernel.comm[slot],
 		wake: make(chan struct{}, 1),
 	}
+	w.busy.Store(true)
 	ready := make(chan error, 1)
 	go w.run(ready, &p.wg, p.record)
 	if err := <-ready; err != nil {
 		return nil, err
-	}
-	p.slots[slot].Store(w)
-	p.mu.Lock()
-	p.started++
-	stopping := p.stopping
-	p.mu.Unlock()
-	if stopping {
-		// stop scanned the slots before this worker appeared.
-		w.quit.Store(true)
-		w.poke()
-		return nil, errPlatformClosed
 	}
 	return w, nil
 }
@@ -644,11 +940,13 @@ func (p *workerPool) start(slot int) (*vcpuWorker, error) {
 // stop ends every worker and waits until each destroyed its vCPU.
 func (p *workerPool) stop() error {
 	p.mu.Lock()
-	p.stopping = true
-	for _, ch := range p.waiters {
-		ch <- nil
+	p.stopping.Store(true)
+	for i, waiter := range p.waiters {
+		waiter.ch <- workerGrant{err: errPlatformClosed}
+		p.waiters[i] = workerWaiter{}
 	}
 	p.waiters = nil
+	p.waiterCount.Store(0)
 	p.mu.Unlock()
 
 	for i := range p.slots[:p.max] {
@@ -758,9 +1056,8 @@ func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, 
 	}
 	// Publish the worker before the request. Interrupt then either cancels this
 	// worker or sets the flag that the worker tests before it enters the guest.
-	c.hw.mu.Lock()
-	c.hw.worker = w
-	c.hw.mu.Unlock()
+	c.hw.lastWorker = w
+	c.hw.worker.Store(w)
 
 	r := &c.hw.req
 	r.ctx, r.mm, r.c, r.as, r.ac = ctx, mm, c, as, ac
@@ -768,9 +1065,7 @@ func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, 
 	woke := w.submit(r)
 	r.await(woke)
 
-	c.hw.mu.Lock()
-	c.hw.worker = nil
-	c.hw.mu.Unlock()
+	c.hw.worker.Store(nil)
 	v.pool.release(w, ptID)
 
 	info, at, err := r.info, r.at, r.err

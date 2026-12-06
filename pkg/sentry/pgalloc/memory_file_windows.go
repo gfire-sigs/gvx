@@ -334,10 +334,32 @@ func (f *MemoryFile) expandReleaseRangeLocked(fr memmap.FileRange) memmap.FileRa
 	return fr
 }
 
+// resetSectionPages zeroes region and resets pagefile-backed section views
+// directly with VirtualAlloc(MEM_RESET) and VirtualUnlock, skipping
+// DiscardVirtualMemory which always returns ERROR_INVALID_PARAMETER on section
+// views.
+func resetSectionPages(region []byte) {
+	if len(region) == 0 {
+		return
+	}
+	clear(region)
+	alignedStart, alignedLen := alignedHostPageSpan(region)
+	if alignedLen == 0 {
+		return
+	}
+	if _, err := windows.VirtualAlloc(alignedStart, alignedLen, winMemReset, windows.PAGE_READWRITE); err == nil {
+		_ = windows.VirtualUnlock(alignedStart, alignedLen)
+	}
+}
+
 // decommitRange resets still-allocated pages in fr (for example after
 // madvise(MADV_DONTNEED) or SaveTo zero scanning) while keeping them committed.
 func (f *MemoryFile) decommitRange(fr memmap.FileRange) {
 	f.forEachMappingSlice(fr, func(bs []byte) {
+		if f.opts.SharedSection {
+			resetSectionPages(bs)
+			return
+		}
 		_ = DecommitSharedPages(bs)
 	})
 }

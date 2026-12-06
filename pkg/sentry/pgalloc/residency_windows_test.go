@@ -179,3 +179,86 @@ func TestMarkCommittedPagesWithoutAccountingSink(t *testing.T) {
 		}
 	})
 }
+
+func TestMarkCommittedPagesLocalMergePreservesNeighbors(t *testing.T) {
+	acct := usage.NewMemoryLocked()
+	mf, err := NewDefaultMemoryFile(MemoryFileOpts{
+		SharedSection: true,
+		Accounting:    acct,
+	})
+	if err != nil {
+		t.Fatalf("NewDefaultMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	const (
+		cgA = uint32(21)
+		cgB = uint32(22)
+	)
+	pageBytes := uint64(hostarch.PageSize)
+	frA, err := mf.Allocate(4*pageBytes, AllocOpts{Kind: usage.Anonymous, MemCgID: cgA})
+	if err != nil {
+		t.Fatalf("Allocate cgA: %v", err)
+	}
+	defer mf.DecRef(frA)
+	frB, err := mf.Allocate(2*pageBytes, AllocOpts{Kind: usage.Anonymous, MemCgID: cgB})
+	if err != nil {
+		t.Fatalf("Allocate cgB: %v", err)
+	}
+	defer mf.DecRef(frB)
+
+	// Commit pages 0 and 2 first (leaving 1 and 3 uncommitted).
+	ranges, seq := mf.UncommittedRanges(frA)
+	if len(ranges) != 1 || ranges[0] != frA {
+		t.Fatalf("initial UncommittedRanges = %v, want [%v]", ranges, frA)
+	}
+	mf.MarkCommittedPages(frA, []byte{1, 0, 1, 0}, seq)
+	if got := acct.TotalPerCg(cgA); got != 2*pageBytes {
+		t.Fatalf("TotalPerCg(cgA) after odd commit = %d, want %d", got, 2*pageBytes)
+	}
+	if got := acct.TotalPerCg(cgB); got != 0 {
+		t.Fatalf("TotalPerCg(cgB) = %d, want 0", got)
+	}
+
+	// Commit page 1 to bridge [0, 1) and [2, 3), leaving page 3 uncommitted.
+	midFR := memmap.FileRange{Start: frA.Start + pageBytes, End: frA.Start + 2*pageBytes}
+	_, seq2 := mf.UncommittedRanges(midFR)
+	mf.MarkCommittedPages(midFR, []byte{1}, seq2)
+	if got := acct.TotalPerCg(cgA); got != 3*pageBytes {
+		t.Fatalf("TotalPerCg(cgA) after bridge commit = %d, want %d", got, 3*pageBytes)
+	}
+
+	// Only page 3 remains uncommitted in frA, and all of frB remains uncommitted.
+	remA, _ := mf.UncommittedRanges(frA)
+	wantRemA := memmap.FileRange{Start: frA.Start + 3*pageBytes, End: frA.End}
+	if len(remA) != 1 || remA[0] != wantRemA {
+		t.Fatalf("UncommittedRanges(frA) = %v, want [%v]", remA, wantRemA)
+	}
+	remB, seqB := mf.UncommittedRanges(frB)
+	if len(remB) != 1 || remB[0] != frB {
+		t.Fatalf("UncommittedRanges(frB) = %v, want [%v]", remB, frB)
+	}
+
+	// Verify local merge coalesced pages [0, 3) into a single committed segment.
+	mf.mu.Lock()
+	seg := mf.memAcct.FindSegment(frA.Start)
+	var segRange memmap.FileRange
+	segCommitted := seg.Ok() && seg.ValuePtr().knownCommitted
+	if seg.Ok() {
+		segRange = seg.Range()
+	}
+	mf.mu.Unlock()
+	wantMerged := memmap.FileRange{Start: frA.Start, End: frA.Start + 3*pageBytes}
+	if !segCommitted || segRange != wantMerged {
+		t.Fatalf("merged segment = (committed=%v, range=%v), want (true, %v)", segCommitted, segRange, wantMerged)
+	}
+
+	// Commit frB and verify cgA accounting is unaffected.
+	mf.MarkCommittedPages(frB, []byte{1, 1}, seqB)
+	if got := acct.TotalPerCg(cgA); got != 3*pageBytes {
+		t.Fatalf("TotalPerCg(cgA) after cgB commit = %d, want %d", got, 3*pageBytes)
+	}
+	if got := acct.TotalPerCg(cgB); got != 2*pageBytes {
+		t.Fatalf("TotalPerCg(cgB) after cgB commit = %d, want %d", got, 2*pageBytes)
+	}
+}
