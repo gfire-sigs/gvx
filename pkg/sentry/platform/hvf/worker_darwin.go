@@ -70,13 +70,24 @@ const (
 	handoffBurstThreshold = 16
 )
 
-var (
-	workerSpinTicks         = spinTicks(workerSpin, readCounterFreq())
-	workerColdSpinTicks     = spinTicks(workerColdSpin, readCounterFreq())
-	callerSpinTicks         = spinTicks(callerSpin, readCounterFreq())
-	callerColdSpinTicks     = spinTicks(callerColdSpin, readCounterFreq())
-	handoffBurstWindowTicks = spinTicks(handoffBurstWindow, readCounterFreq())
-)
+type handoffPolicy struct {
+	workerSpin  uint64
+	workerCold  uint64
+	callerSpin  uint64
+	callerCold  uint64
+	burstWindow uint64
+}
+
+var defaultHandoffPolicy = func() handoffPolicy {
+	freq := readCounterFreq()
+	return handoffPolicy{
+		workerSpin:  spinTicks(workerSpin, freq),
+		workerCold:  spinTicks(workerColdSpin, freq),
+		callerSpin:  spinTicks(callerSpin, freq),
+		callerCold:  spinTicks(callerColdSpin, freq),
+		burstWindow: spinTicks(handoffBurstWindow, freq),
+	}
+}()
 
 // spinTicks converts a short spin budget into CNTPCT_EL0 counter ticks.
 func spinTicks(d time.Duration, freqHz uint64) uint64 {
@@ -279,15 +290,19 @@ func (w *vcpuWorker) spinWaitRequestFrom(start, budget uint64) bool {
 
 // nextRequest waits for a request. It returns nil when the worker must exit.
 // After an idle gap (> handoffBurstWindow), burstStreak resets and the worker
-// uses workerColdSpinTicks (4us) so periodic heartbeat mini-bursts do not burn
+// uses workerColdSpin (4us) so periodic heartbeat mini-bursts do not burn
 // 40us before parking. Once handoffBurstThreshold consecutive requests arrive
 // within handoffBurstWindow (including mid-latency 4us..40us bursts or
-// cold-wake transitions), it promotes to workerSpinTicks (40us).
+// cold-wake transitions), it promotes to workerSpin (40us).
 func (w *vcpuWorker) nextRequest() *switchReq {
+	return w.nextRequestWith(defaultHandoffPolicy)
+}
+
+func (w *vcpuWorker) nextRequestWith(p handoffPolicy) *switchReq {
 	var waitStart uint64
 	for {
 		if r := w.req.Swap(nil); r != nil {
-			if waitStart == 0 || readSystemCounter()-waitStart <= handoffBurstWindowTicks {
+			if waitStart == 0 || readSystemCounter()-waitStart <= p.burstWindow {
 				if w.burstStreak < handoffBurstThreshold {
 					w.burstStreak++
 				}
@@ -299,9 +314,9 @@ func (w *vcpuWorker) nextRequest() *switchReq {
 		if w.quit.Load() {
 			return nil
 		}
-		budget := workerColdSpinTicks
+		budget := p.workerCold
 		if w.burstStreak >= handoffBurstThreshold {
-			budget = workerSpinTicks
+			budget = p.workerSpin
 		}
 		now := readSystemCounter()
 		if waitStart == 0 {
@@ -351,11 +366,15 @@ func (r *switchReq) spinWaitDoneFrom(start, budget uint64) bool {
 // parked worker OS thread on a cold Context (wokeWorker && !hot), await parks
 // immediately instead of spinning while the host kernel schedules the worker
 // thread. Once handoffBurstThreshold consecutive quick slices complete within
-// handoffBurstWindow, it promotes to callerSpinTicks (40us) so sustained
-// syscall bursts and multi-thread ping-pong avoid caller-side wakeups.
+// handoffBurstWindow, it promotes to callerSpin (40us) so sustained syscall
+// bursts and multi-thread ping-pong avoid caller-side wakeups.
 func (r *switchReq) await(wokeWorker bool) {
+	r.awaitWith(wokeWorker, defaultHandoffPolicy)
+}
+
+func (r *switchReq) awaitWith(wokeWorker bool, p handoffPolicy) {
 	now := readSystemCounter()
-	if r.burstStreak > 0 && now-r.lastDoneTick > handoffBurstWindowTicks {
+	if r.burstStreak > 0 && now-r.lastDoneTick > p.burstWindow {
 		r.burstStreak = 0
 	}
 	hot := r.burstStreak >= handoffBurstThreshold
@@ -373,7 +392,7 @@ func (r *switchReq) await(wokeWorker bool) {
 		}
 		r.parked.Store(0)
 		end := readSystemCounter()
-		if end-now <= handoffBurstWindowTicks {
+		if end-now <= p.burstWindow {
 			if r.burstStreak < handoffBurstThreshold {
 				r.burstStreak++
 			}
@@ -383,9 +402,9 @@ func (r *switchReq) await(wokeWorker bool) {
 		r.lastDoneTick = end
 		return
 	}
-	budget := callerColdSpinTicks
+	budget := p.callerCold
 	if hot {
-		budget = callerSpinTicks
+		budget = p.callerSpin
 	}
 	if r.spinWaitDoneFrom(now, budget) {
 		if r.burstStreak < handoffBurstThreshold {
@@ -401,7 +420,7 @@ func (r *switchReq) await(wokeWorker bool) {
 	}
 	r.parked.Store(0)
 	end := readSystemCounter()
-	if end-parkStart <= handoffBurstWindowTicks {
+	if end-parkStart <= p.burstWindow {
 		if r.burstStreak < handoffBurstThreshold {
 			r.burstStreak++
 		}

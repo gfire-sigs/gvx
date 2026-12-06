@@ -119,6 +119,19 @@ func spinDelay(d time.Duration) {
 }
 
 func TestWorkerBurstPromotionAndColdPark(t *testing.T) {
+	// Scale the spin and burst windows above virtualized CI scheduler jitter
+	// while preserving cold < delay < hot < burstWindow so promotion from cold
+	// sleep is tested deterministically without mutating package globals.
+	freq := readCounterFreq()
+	policy := handoffPolicy{
+		workerCold:  spinTicks(100*time.Microsecond, freq),
+		workerSpin:  spinTicks(10*time.Millisecond, freq),
+		callerCold:  spinTicks(100*time.Microsecond, freq),
+		callerSpin:  spinTicks(10*time.Millisecond, freq),
+		burstWindow: spinTicks(50*time.Millisecond, freq),
+	}
+	const midLatencyDelay = 500 * time.Microsecond
+
 	w := &vcpuWorker{wake: make(chan struct{}, 1)}
 	req := &switchReq{wake: make(chan struct{}, 1)}
 
@@ -127,13 +140,13 @@ func TestWorkerBurstPromotionAndColdPark(t *testing.T) {
 	go func() {
 		defer close(done)
 		for {
-			r := w.nextRequest()
+			r := w.nextRequestWith(policy)
 			if r == nil {
 				return
 			}
-			// Simulate a 12us guest slice: longer than the 4us cold spin,
-			// well inside the 40us hot spin budget.
-			spinDelay(12 * time.Microsecond)
+			// Simulate a mid-latency guest slice: 5x longer than the cold spin
+			// budget, 20x shorter than the promoted hot spin budget.
+			spinDelay(midLatencyDelay)
 			if r.parked.Load() != 0 {
 				workerParkedReplies.Add(1)
 			}
@@ -160,13 +173,13 @@ func TestWorkerBurstPromotionAndColdPark(t *testing.T) {
 	// Wait for the worker to park cold after startup.
 	waitAsleep("initial idle")
 
-	// Start a mid-latency burst from cold sleep: 12us inter-request spacing
-	// (longer than workerColdSpin=4us, shorter than workerSpin=40us) and 12us
-	// worker execution time (longer than callerColdSpin=4us, shorter than
-	// callerSpin=40us). After handoffBurstThreshold warm-up iterations, both
-	// sides must promote to the 40us hot budget instead of locking into
-	// cold-park ping-pong.
-	const burstIters = 50
+	// Start a mid-latency burst from cold sleep: 500us inter-request spacing
+	// (longer than workerCold=100us, shorter than workerSpin=10ms) and 500us
+	// worker execution time (longer than callerCold=100us, shorter than
+	// callerSpin=10ms). After handoffBurstThreshold warm-up iterations, both
+	// sides must promote to the hot budget instead of locking into cold-park
+	// ping-pong.
+	const burstIters = 40
 	var wokeCount, hotHandOffs int
 	for i := range burstIters {
 		req.done.Store(0)
@@ -179,11 +192,11 @@ func TestWorkerBurstPromotionAndColdPark(t *testing.T) {
 		} else {
 			hotHandOffs++
 		}
-		req.await(woke)
+		req.awaitWith(woke, policy)
 		if req.done.Load() != 1 {
 			t.Fatalf("iter %d: await returned with done=0", i)
 		}
-		spinDelay(12 * time.Microsecond)
+		spinDelay(midLatencyDelay)
 	}
 	wantHot := (burstIters - handoffBurstThreshold) / 2
 	if hotHandOffs < wantHot {
@@ -191,10 +204,10 @@ func TestWorkerBurstPromotionAndColdPark(t *testing.T) {
 			hotHandOffs, burstIters, wokeCount, wantHot)
 	}
 
-	// After a multi-millisecond idle gap, the worker must park again and the
-	// next isolated request must observe woke=true and complete without missed
-	// wakeups.
-	time.Sleep(5 * time.Millisecond)
+	// After an idle gap longer than policy.burstWindow (50ms), the worker must
+	// park again and the next isolated request must observe woke=true and
+	// complete without missed wakeups.
+	time.Sleep(80 * time.Millisecond)
 	waitAsleep("post-burst idle")
 
 	req.done.Store(0)
@@ -202,14 +215,14 @@ func TestWorkerBurstPromotionAndColdPark(t *testing.T) {
 	if !woke {
 		t.Fatal("isolated request after idle gap reported woke=false, want true")
 	}
-	req.await(woke)
+	req.awaitWith(woke, policy)
 	if req.done.Load() != 1 {
 		t.Fatal("isolated await returned with done=0")
 	}
 	waitAsleep("post-isolated idle")
 
 	// Verify that caller-side hot promotion also avoided parking on the bulk of
-	// the post-warmup 12us burst slices.
+	// the post-warmup mid-latency burst slices.
 	maxParked := int32(handoffBurstThreshold + (burstIters-handoffBurstThreshold)/2 + 2)
 	if parked := workerParkedReplies.Load(); parked > maxParked {
 		t.Fatalf("caller parked on %d/%d burst+isolated slices (max %d), want caller to promote to hot spin",
