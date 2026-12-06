@@ -372,9 +372,7 @@ func waitInGuest(t testing.TB, c *Context) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		c.hw.mu.Lock()
-		w := c.hw.worker
-		c.hw.mu.Unlock()
+		w := c.hw.worker.Load()
 		if w != nil && w.inGuest.Load() {
 			return
 		}
