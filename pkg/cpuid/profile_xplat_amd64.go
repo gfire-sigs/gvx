@@ -27,7 +27,7 @@ const (
 )
 
 // archProfile holds one microarchitecture level of the x86-64 psABI and the
-// features of x8664Modern.
+// features of its processor generation.
 type archProfile struct {
 	// required lists the features of the profile. A profile requires each of
 	// them.
@@ -62,21 +62,41 @@ var x8664Common = []Feature{
 	X86FeatureLM,
 }
 
-// x8664Modern lists the features that no psABI level names and that the
-// processors of each level have in common since Intel Westmere and AMD
-// Bulldozer. Each profile requires them, so that a guest keeps hardware
-// cryptography and carry-less multiplication. A processor without them, such
-// as Intel Nehalem, satisfies no profile. The list omits RDRAND, because
-// Linux hides it on AMD families 15h and 16h, which include x86-64-v3
-// processors.
-var x8664Modern = []Feature{
-	X86FeaturePCLMULDQ,
-	X86FeatureAES,
-}
+// The instruction set extensions that no psABI level names and that the
+// processors of one generation have in common. A profile holds the psABI
+// level and the extensions of its generation, in the same way as an arm64
+// profile holds the extensions of the first phone processors of its Arm
+// architecture version. A host without them does not satisfy the profile.
+//
+// The lists hold only the extensions that an application executes. They omit
+// three groups:
+//
+//   - FSGSBASE: WRGSBASE of the guest changes the GS base that the systrap
+//     platform uses, so the Sentry hides the feature from guests.
+//   - XSAVEOPT and the other XSAVE variants: a profile reports the smallest
+//     XSAVE description, so that signal frames stay equal on each host.
+//   - ERMS: AMD Zen and Zen 2 do not report it.
+var (
+	// x8664V2Generation lists the extensions of Intel Westmere (2010) and
+	// AMD Bulldozer (2011). Intel Nehalem (2008) has the psABI level without
+	// AES and PCLMULQDQ, so it satisfies no profile.
+	x8664V2Generation = []Feature{
+		X86FeaturePCLMULDQ,
+		X86FeatureAES,
+		X86FeatureRDTSCP,
+	}
+
+	// x8664V3Generation lists the extensions of Intel Haswell (2013) and
+	// AMD Zen (2017). Linux hides RDRAND on AMD families 15h and 16h, so an
+	// AMD Excavator host satisfies x86-64-v2 only.
+	x8664V3Generation = []Feature{
+		X86FeatureRDRAND,
+	}
+)
 
 // The feature lists of the profiles: the x86-64 psABI microarchitecture
-// levels, and x8664Modern from x86-64-v2. OSFXSR of the baseline level is a
-// CR4 bit and has no CPUID bit.
+// levels and the extensions of their generations. OSFXSR of the baseline
+// level is a CR4 bit and has no CPUID bit.
 var (
 	x8664V1 = []Feature{
 		X86FeatureFPU,
@@ -96,8 +116,8 @@ var (
 		X86FeatureSSE4_2,
 		X86FeaturePOPCNT,
 		X86FeatureLAHF64,
-	}, x8664Modern)
-	x8664V3 = append(slices.Clone(x8664V2),
+	}, x8664V2Generation)
+	x8664V3 = slices.Concat(x8664V2, []Feature{
 		X86FeatureFMA,
 		X86FeatureMOVBE,
 		X86FeatureXSAVE,
@@ -108,12 +128,12 @@ var (
 		X86FeatureAVX2,
 		X86FeatureBMI2,
 		X86FeatureLZCNT,
-	)
+	}, x8664V3Generation)
 )
 
 // profiles lists the profiles of amd64 from the smallest baseline to the
 // largest. The names match the x86-64 psABI and the GOAMD64 values. Each
-// profile also holds x8664Modern.
+// profile also holds the extensions of its processor generation.
 var profiles = []Profile{
 	{name: "x86-64-v2", arch: archProfile{required: x8664V2}},
 	{name: "x86-64-v3", arch: archProfile{required: x8664V3, xcr0: xcr0X87 | xcr0SSE | xcr0AVX}},

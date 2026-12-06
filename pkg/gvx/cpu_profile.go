@@ -26,8 +26,9 @@ import (
 // guest. Config.CPUProfile describes the effect and its limits.
 //
 // Each profile other than CPUProfileHost also holds the features that the
-// processors of its generation have in common. On amd64, these are AES and
-// PCLMULQDQ. On arm64, a profile follows the first phone processors of its
+// processors of its generation have in common. On amd64, a profile follows
+// Intel Westmere and AMD Bulldozer (x86-64-v2), or Intel Haswell and AMD Zen
+// (x86-64-v3). On arm64, a profile follows the first phone processors of its
 // Arm architecture version. A host without these features does not satisfy
 // the profile.
 type CPUProfile string
@@ -40,11 +41,11 @@ const (
 	// architecture: CPUProfileX8664V2 on amd64 and CPUProfileARMv80 on arm64.
 	CPUProfilePortable CPUProfile = cpuid.PortableProfileName
 	// CPUProfileX8664V2 is the x86-64-v2 level of the x86-64 psABI (SSE4.2,
-	// SSSE3, POPCNT, and CMPXCHG16B) with AES and PCLMULQDQ, and without
-	// XSAVE and AVX.
+	// SSSE3, POPCNT, and CMPXCHG16B) with AES, PCLMULQDQ, and RDTSCP, and
+	// without XSAVE and AVX.
 	CPUProfileX8664V2 CPUProfile = "x86-64-v2"
 	// CPUProfileX8664V3 is the x86-64-v3 level of the x86-64 psABI. It adds
-	// AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, and XSAVE.
+	// AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, XSAVE, and RDRAND.
 	CPUProfileX8664V3 CPUProfile = "x86-64-v3"
 	// CPUProfileARMv80 is the Armv8.0 baseline of the first arm64 phones
 	// (Cortex-A53 and Cortex-A57): floating point, Advanced SIMD, the

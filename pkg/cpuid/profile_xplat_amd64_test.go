@@ -26,17 +26,23 @@ import (
 const xcr0AVX512 = 1<<5 | 1<<6 | 1<<7
 
 // westmereFeatures lists the features of an Intel Westmere processor: the
-// x86-64-v2 level with AES and PCLMULQDQ, and without XSAVE.
+// x86-64-v2 level with AES, PCLMULQDQ, and RDTSCP, and without XSAVE.
 var westmereFeatures = slices.Concat(x8664Common, x8664V2, []Feature{
 	X86FeatureVME,
 	X86FeatureHTT,
-	X86FeatureRDTSCP,
 })
 
 // nehalemFeatures lists the features of an Intel Nehalem processor: the
-// x86-64-v2 level of the psABI without AES and PCLMULQDQ.
+// x86-64-v2 level of the psABI with RDTSCP, and without AES and PCLMULQDQ.
 var nehalemFeatures = slices.DeleteFunc(slices.Clone(westmereFeatures), func(f Feature) bool {
-	return slices.Contains(x8664Modern, f)
+	return f == X86FeatureAES || f == X86FeaturePCLMULDQ
+})
+
+// excavatorFeatures lists a subset of the features that Linux reports on an
+// AMD Excavator processor: the x86-64-v3 level without RDRAND, which Linux
+// hides on AMD family 15h.
+var excavatorFeatures = slices.DeleteFunc(slices.Concat(x8664Common, x8664V3), func(f Feature) bool {
+	return f == X86FeatureRDRAND
 })
 
 // sapphireRapidsFeatures lists a subset of the features of an Intel Sapphire
@@ -46,8 +52,6 @@ var sapphireRapidsFeatures = slices.Concat(x8664Common, x8664V3, []Feature{
 	X86FeatureVME,
 	X86FeatureHTT,
 	X86FeatureHypervisor,
-	X86FeatureRDRAND,
-	X86FeatureRDTSCP,
 	X86FeatureERMS,
 	X86FeatureFSGSBase,
 	X86FeatureSHA,
@@ -149,14 +153,14 @@ func TestRestrictToProfileHidesFeaturesOutsideBaseline(t *testing.T) {
 	}{
 		{
 			profile: "x86-64-v2",
-			present: []string{"fpu", "tsc", "cx8", "cmov", "clflush", "sse2", "syscall", "nx", "lm", "pni", "ssse3", "cx16", "sse4_1", "sse4_2", "popcnt", "lahf_lm", "aes", "pclmulqdq"},
-			absent:  []string{"vme", "ht", "hypervisor", "rdrand", "rdtscp", "erms", "fsgsbase", "sha_ni", "xsave", "xsaveopt", "xsavec", "xsaves", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "avx512f", "avx512vl", "avx512_bf16"},
+			present: []string{"fpu", "tsc", "cx8", "cmov", "clflush", "sse2", "syscall", "nx", "lm", "pni", "ssse3", "cx16", "sse4_1", "sse4_2", "popcnt", "lahf_lm", "aes", "pclmulqdq", "rdtscp"},
+			absent:  []string{"vme", "ht", "hypervisor", "rdrand", "erms", "fsgsbase", "sha_ni", "xsave", "xsaveopt", "xsavec", "xsaves", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "avx512f", "avx512vl", "avx512_bf16"},
 		},
 		{
 			profile: "x86-64-v3",
 			xcr0:    xcr0X87 | xcr0SSE | xcr0AVX,
-			present: []string{"fpu", "lm", "sse4_2", "popcnt", "xsave", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "aes", "pclmulqdq"},
-			absent:  []string{"vme", "ht", "hypervisor", "rdrand", "rdtscp", "erms", "fsgsbase", "sha_ni", "xsaveopt", "xsavec", "xsaves", "avx512f", "avx512vl", "avx512_bf16"},
+			present: []string{"fpu", "lm", "sse4_2", "popcnt", "xsave", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "aes", "pclmulqdq", "rdtscp", "rdrand"},
+			absent:  []string{"vme", "ht", "hypervisor", "erms", "fsgsbase", "sha_ni", "xsaveopt", "xsavec", "xsaves", "avx512f", "avx512vl", "avx512_bf16"},
 		},
 	} {
 		t.Run(tc.profile, func(t *testing.T) {
@@ -252,13 +256,28 @@ func TestRestrictToProfileRejectsHostBelowBaseline(t *testing.T) {
 	if perr.Profile != "x86-64-v3" {
 		t.Errorf("ProfileError.Profile = %q, want x86-64-v3", perr.Profile)
 	}
-	want := []string{"fma", "movbe", "xsave", "osxsave", "avx", "f16c", "bmi1", "avx2", "bmi2", "abm"}
+	want := []string{"fma", "movbe", "xsave", "osxsave", "avx", "f16c", "bmi1", "avx2", "bmi2", "abm", "rdrand"}
 	if !slices.Equal(perr.Missing, want) {
 		t.Errorf("ProfileError.Missing = %v, want %v", perr.Missing, want)
 	}
 }
 
-func TestRestrictToProfileRejectsHostWithoutTheModernFeatures(t *testing.T) {
+func TestRestrictToProfileRejectsV3HostWithoutTheFeaturesOfItsGeneration(t *testing.T) {
+	host := syntheticHost(xcr0X87|xcr0SSE|xcr0AVX, excavatorFeatures)
+	_, err := host.RestrictToProfile(mustLookupProfile(t, "x86-64-v3"))
+	var perr *ProfileError
+	if !errors.As(err, &perr) {
+		t.Fatalf("RestrictToProfile error = %v, want a *ProfileError", err)
+	}
+	if want := []string{"rdrand"}; !slices.Equal(perr.Missing, want) {
+		t.Errorf("ProfileError.Missing = %v, want %v", perr.Missing, want)
+	}
+	if _, err := host.RestrictToProfile(mustLookupProfile(t, "x86-64-v2")); err != nil {
+		t.Errorf("the host does not satisfy x86-64-v2: %v", err)
+	}
+}
+
+func TestRestrictToProfileRejectsHostWithoutTheFeaturesOfItsGeneration(t *testing.T) {
 	for _, profile := range ProfileNames() {
 		_, err := syntheticHost(0, nehalemFeatures).RestrictToProfile(mustLookupProfile(t, profile))
 		var perr *ProfileError
@@ -322,7 +341,7 @@ func TestRestrictToProfileOnHostStaysCompatibleWithHost(t *testing.T) {
 			t.Errorf("the portable feature set reports %v", f)
 		}
 	}
-	for _, f := range x8664Modern {
+	for _, f := range x8664V2Generation {
 		if !restricted.HasFeature(f) {
 			t.Errorf("the portable feature set lacks %v", f)
 		}
