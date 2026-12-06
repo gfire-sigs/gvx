@@ -108,3 +108,59 @@ func TestSpinWaitRequestAndDone(t *testing.T) {
 		t.Fatal("spinWaitDone missed concurrent done store")
 	}
 }
+
+func TestSubmitAndAdaptiveAwait(t *testing.T) {
+	// submit reports woke=true only when the worker had parked (asleep=true).
+	w := &vcpuWorker{wake: make(chan struct{}, 1)}
+	req := &switchReq{wake: make(chan struct{}, 1)}
+	if woke := w.submit(req); woke {
+		t.Fatal("submit on awake worker reported woke=true, want false")
+	}
+	w.req.Store(nil)
+
+	w.asleep.Store(true)
+	if woke := w.submit(req); !woke {
+		t.Fatal("submit on asleep worker reported woke=false, want true")
+	}
+	select {
+	case <-w.wake:
+	default:
+		t.Fatal("submit on asleep worker did not signal wake channel")
+	}
+
+	// await(true) resets hotHits and completes immediately if done is already set.
+	req.hotHits = 2
+	req.done.Store(1)
+	req.await(true)
+	if req.hotHits != 0 {
+		t.Fatalf("await(true) left hotHits=%d, want 0", req.hotHits)
+	}
+
+	// await(true) parks without missed wakeups when finish arrives asynchronously.
+	req.done.Store(0)
+	go func() {
+		time.Sleep(time.Millisecond)
+		req.finish()
+	}()
+	req.await(true)
+	if req.done.Load() != 1 {
+		t.Fatal("await(true) returned before done was set")
+	}
+
+	// await(false) promotes hotHits on fast hit and resets on miss.
+	req.hotHits = 0
+	req.done.Store(1)
+	req.await(false)
+	if req.hotHits != 1 {
+		t.Fatalf("await(false) fast hit left hotHits=%d, want 1", req.hotHits)
+	}
+	req.done.Store(0)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		req.finish()
+	}()
+	req.await(false)
+	if req.hotHits != 0 {
+		t.Fatalf("await(false) slow completion left hotHits=%d, want 0", req.hotHits)
+	}
+}

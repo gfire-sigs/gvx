@@ -594,6 +594,7 @@ func (w *vcpuWorker) onHypervisorException(pt *stage1Tables) (bool, *linux.Signa
 	switch act.kind {
 	case exitWFx:
 		w.guestRan()
+		runtime.Gosched()
 		return resumeEL0()
 	case exitSysReg:
 		iss := hvcommon.DecodeSysRegISS(exit.syndrome)

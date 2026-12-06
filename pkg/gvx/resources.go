@@ -123,6 +123,11 @@ type memoryGuard struct {
 	// flushScan clears the commit-scan rate limit before the final scan that
 	// precedes an idle wait.
 	flushScan func()
+	// flushDelay reports the remaining commit-scan throttle window before
+	// flushScan should run during an idle transition. Deferring the unthrottled
+	// flush until the guest stays continuously idle for this window stops
+	// periodic timers from bypassing commitScanIntervalRatio.
+	flushDelay func() time.Duration
 	// idleActivity reports whether all guest tasks are asleep and returns the
 	// channel that closes when a task becomes runnable again.
 	idleActivity func() (<-chan struct{}, bool)
@@ -161,6 +166,12 @@ func (g memoryGuard) currentInterval() time.Duration {
 func (g memoryGuard) run(ctx context.Context) bool {
 	timer := time.NewTimer(g.currentInterval())
 	defer timer.Stop()
+	var flushTimer *time.Timer
+	defer func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+		}
+	}()
 	for {
 		lim := g.currentLimit()
 		if lim == 0 {
@@ -201,13 +212,19 @@ func (g memoryGuard) run(ctx context.Context) bool {
 			timer.Reset(g.currentInterval())
 		case <-timer.C:
 			var (
-				idleCh  <-chan struct{}
-				wasIdle bool
+				idleCh     <-chan struct{}
+				wasIdle    bool
+				deferFlush time.Duration
 			)
 			if g.idleActivity != nil {
 				idleCh, wasIdle = g.idleActivity()
 				if wasIdle && g.flushScan != nil {
-					g.flushScan()
+					if g.flushDelay != nil {
+						deferFlush = g.flushDelay()
+					}
+					if deferFlush <= 0 {
+						g.flushScan()
+					}
 				}
 			}
 			if curLim := g.currentLimit(); curLim > 0 && g.used() > curLim {
@@ -215,6 +232,39 @@ func (g memoryGuard) run(ctx context.Context) bool {
 				return true
 			}
 			if wasIdle {
+				if deferFlush > 0 {
+					if flushTimer == nil {
+						flushTimer = time.NewTimer(deferFlush)
+					} else {
+						flushTimer.Reset(deferFlush)
+					}
+					select {
+					case <-ctx.Done():
+						flushTimer.Stop()
+						return false
+					case <-g.wakeCh:
+						flushTimer.Stop()
+						if g.flushScan != nil {
+							g.flushScan()
+						}
+						if curLim := g.currentLimit(); curLim > 0 && g.used() > curLim {
+							g.kill()
+							return true
+						}
+						timer.Reset(g.currentInterval())
+						continue
+					case <-idleCh:
+						flushTimer.Stop()
+						timer.Reset(g.currentInterval())
+						continue
+					case <-flushTimer.C:
+						g.flushScan()
+						if curLim := g.currentLimit(); curLim > 0 && g.used() > curLim {
+							g.kill()
+							return true
+						}
+					}
+				}
 				select {
 				case <-ctx.Done():
 					return false

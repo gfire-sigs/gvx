@@ -17,6 +17,7 @@ package gvx
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -197,6 +198,73 @@ func TestMemoryGuardParksWhileKernelIsIdle(t *testing.T) {
 		close(activityCh)
 		if exceeded := <-result; !exceeded {
 			t.Fatalf("run returned false after activity resumed over limit, want true")
+		}
+	})
+}
+
+func TestMemoryGuardDefersFlushAcrossTransientIdleBounces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var flushes, killed atomic.Int32
+		var use atomic.Uint64
+		var mu sync.Mutex
+		activityCh := make(chan struct{})
+
+		g := memoryGuard{
+			limit: 100,
+			used: func() uint64 {
+				return use.Load()
+			},
+			flushScan: func() {
+				flushes.Add(1)
+				use.Store(101)
+			},
+			flushDelay: func() time.Duration {
+				return 200 * time.Millisecond
+			},
+			idleActivity: func() (<-chan struct{}, bool) {
+				mu.Lock()
+				ch := activityCh
+				mu.Unlock()
+				return ch, true
+			},
+			interval: 5 * time.Millisecond,
+			kill: func() {
+				killed.Add(1)
+			},
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan bool, 1)
+		go func() { result <- g.run(ctx) }()
+
+		// Repeated transient idle/wake cycles shorter than flushDelay (200ms)
+		// must never invoke flushScan and bypass commitScanIntervalRatio.
+		for range 20 {
+			time.Sleep(15 * time.Millisecond)
+			synctest.Wait()
+			mu.Lock()
+			old := activityCh
+			activityCh = make(chan struct{})
+			mu.Unlock()
+			close(old)
+		}
+		if got := flushes.Load(); got != 0 {
+			t.Fatalf("flushes during transient idle bounces = %d, want 0", got)
+		}
+
+		// Once the guest stays continuously idle through flushDelay, the guard
+		// performs the deferred flush scan and enforces the memory limit.
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if exceeded := <-result; !exceeded {
+			t.Fatalf("run returned false after sustained idle over limit, want true")
+		}
+		if got := flushes.Load(); got != 1 {
+			t.Fatalf("flushes after sustained idle = %d, want 1", got)
+		}
+		if got := killed.Load(); got != 1 {
+			t.Fatalf("kill count = %d, want 1", got)
 		}
 	})
 }

@@ -49,15 +49,21 @@ import (
 // burns no CPU.
 
 const (
-	// workerSpin bounds how long an idle worker polls for a request.
+	// workerSpin bounds how long a hot idle worker polls for a request.
 	workerSpin = 40 * time.Microsecond
-	// callerSpin bounds how long Switch polls for the result before it parks.
+	// workerColdSpin is the short probe budget after waking from sleep.
+	workerColdSpin = 4 * time.Microsecond
+	// callerSpin bounds how long Switch polls a hot worker before it parks.
 	callerSpin = 40 * time.Microsecond
+	// callerColdSpin is the short probe budget after a previous miss.
+	callerColdSpin = 4 * time.Microsecond
 )
 
 var (
-	workerSpinTicks = spinTicks(workerSpin, readCounterFreq())
-	callerSpinTicks = spinTicks(callerSpin, readCounterFreq())
+	workerSpinTicks     = spinTicks(workerSpin, readCounterFreq())
+	workerColdSpinTicks = spinTicks(workerColdSpin, readCounterFreq())
+	callerSpinTicks     = spinTicks(callerSpin, readCounterFreq())
+	callerColdSpinTicks = spinTicks(callerColdSpin, readCounterFreq())
 )
 
 // spinTicks converts a short spin budget into CNTPCT_EL0 counter ticks.
@@ -88,7 +94,10 @@ type switchReq struct {
 
 	done   atomic.Uint32
 	parked atomic.Uint32
-	wake   chan struct{}
+	// hotHits counts consecutive fast spin hits on the calling Context; owned
+	// solely by the goroutine executing Switch.
+	hotHits uint8
+	wake    chan struct{}
 }
 
 // contextHW is the per-Context backend state.
@@ -134,8 +143,10 @@ type vcpuWorker struct {
 	// Request hand-off.
 	req    atomic.Pointer[switchReq]
 	asleep atomic.Bool
-	wake   chan struct{}
-	quit   atomic.Bool
+	// hotHits counts consecutive fast spin hits; owned solely by the worker thread.
+	hotHits uint8
+	wake    chan struct{}
+	quit    atomic.Bool
 	// exited is set when the worker thread stops reading requests.
 	exited atomic.Bool
 
@@ -191,17 +202,20 @@ func (w *vcpuWorker) awaitExit(exits uint64) {
 	}
 }
 
-// submit hands a request to an idle worker. A worker that already stopped
-// fails the request, so Switch never waits for a thread that is gone.
-func (w *vcpuWorker) submit(r *switchReq) {
+// submit hands a request to an idle worker and reports whether it had to wake
+// a parked worker thread. A worker that already stopped fails the request, so
+// Switch never waits for a thread that is gone.
+func (w *vcpuWorker) submit(r *switchReq) bool {
 	w.req.Store(r)
 	if w.exited.Load() {
 		w.failPending()
-		return
+		return false
 	}
 	if w.asleep.Load() {
 		w.poke()
+		return true
 	}
+	return false
 }
 
 // failPending completes a request that no worker thread will run. The worker
@@ -244,6 +258,10 @@ func (w *vcpuWorker) spinWaitRequest(budget uint64) bool {
 }
 
 // nextRequest waits for a request. It returns nil when the worker must exit.
+// After parking on w.wake, the worker starts with workerColdSpinTicks and
+// promotes to workerSpinTicks once a back-to-back request arrives within the
+// spin window, keeping hot syscall bursts fast without burning 40us after
+// every blocking syscall on idle or periodic workloads.
 func (w *vcpuWorker) nextRequest() *switchReq {
 	for {
 		if r := w.req.Swap(nil); r != nil {
@@ -252,9 +270,17 @@ func (w *vcpuWorker) nextRequest() *switchReq {
 		if w.quit.Load() {
 			return nil
 		}
-		if w.spinWaitRequest(workerSpinTicks) {
+		budget := workerColdSpinTicks
+		if w.hotHits > 0 {
+			budget = workerSpinTicks
+		}
+		if w.spinWaitRequest(budget) {
+			if w.hotHits < 2 {
+				w.hotHits++
+			}
 			continue
 		}
+		w.hotHits = 0
 		w.asleep.Store(true)
 		if w.req.Load() == nil && !w.quit.Load() {
 			<-w.wake
@@ -285,10 +311,27 @@ func (r *switchReq) spinWaitDone(budget uint64) bool {
 	}
 }
 
-// await waits for the worker to finish a request.
-func (r *switchReq) await() {
-	if r.spinWaitDone(callerSpinTicks) {
-		return
+// await waits for the worker to finish a request. When submit had to wake a
+// parked worker OS thread (wokeWorker == true), await parks immediately instead
+// of spinning while the host kernel schedules the worker thread.
+func (r *switchReq) await(wokeWorker bool) {
+	if wokeWorker {
+		r.hotHits = 0
+		if r.done.Load() != 0 {
+			return
+		}
+	} else {
+		budget := callerColdSpinTicks
+		if r.hotHits > 0 {
+			budget = callerSpinTicks
+		}
+		if r.spinWaitDone(budget) {
+			if r.hotHits < 2 {
+				r.hotHits++
+			}
+			return
+		}
+		r.hotHits = 0
 	}
 	r.parked.Store(1)
 	for r.done.Load() == 0 {
@@ -632,8 +675,8 @@ func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, 
 	r := &c.hw.req
 	r.ctx, r.mm, r.c, r.as, r.ac = ctx, mm, c, as, ac
 	r.done.Store(0)
-	w.submit(r)
-	r.await()
+	woke := w.submit(r)
+	r.await(woke)
 
 	c.hw.mu.Lock()
 	c.hw.worker = nil

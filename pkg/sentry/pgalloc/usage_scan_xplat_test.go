@@ -116,3 +116,19 @@ func TestFlushCommitScanResetsNextScanTime(t *testing.T) {
 		t.Fatalf("nextCommitScan = %v after FlushCommitScan, want zero time", f.nextCommitScan)
 	}
 }
+
+func TestCommitScanDelay(t *testing.T) {
+	var f MemoryFile
+	if got := f.CommitScanDelay(); got != 0 {
+		t.Fatalf("CommitScanDelay(zero) = %v, want 0", got)
+	}
+	f.nextCommitScan = time.Now().Add(-time.Second)
+	if got := f.CommitScanDelay(); got != 0 {
+		t.Fatalf("CommitScanDelay(past) = %v, want 0", got)
+	}
+	f.nextCommitScan = time.Now().Add(500 * time.Millisecond)
+	got := f.CommitScanDelay()
+	if got <= 0 || got > 500*time.Millisecond {
+		t.Fatalf("CommitScanDelay(future) = %v, want (0, 500ms]", got)
+	}
+}
