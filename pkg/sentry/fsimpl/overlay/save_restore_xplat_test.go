@@ -816,3 +816,194 @@ func TestOverlayUnusedCacheEvictionAndConcurrentWatchRemoval(t *testing.T) {
 		t.Fatalf("overlay root refs after unmount = %d, want -1 (leaked dentry)", got)
 	}
 }
+
+// TestOverlayConcurrentRWMutexLookupAndMutation stresses shared dirMu.RLock
+// lookups (StatAt, OpenAt, AccessAt, GetDentryAt, ReadlinkAt) concurrently
+// against exclusive writers (copy-up, create, unlink, rename, mkdir, rmdir)
+// under both -race and -tags lockdep.
+func TestOverlayConcurrentRWMutexLookupAndMutation(t *testing.T) {
+	mf := newSavableMemoryFile(t)
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	ctx, _ := newSavableOverlayContext(t, mf, creds)
+
+	var vfsObj vfs.VirtualFilesystem
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VirtualFilesystem.Init: %v", err)
+	}
+	t.Cleanup(func() { vfsObj.Release(ctx) })
+	vfsObj.MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+	lowerRoot := mountDisconnectedRoot(t, ctx, &vfsObj, creds, tmpfs.Name, &vfs.MountOptions{})
+	defer lowerRoot.DecRef(ctx)
+	upperRoot := mountDisconnectedRoot(t, ctx, &vfsObj, creds, tmpfs.Name, &vfs.MountOptions{})
+	defer upperRoot.DecRef(ctx)
+
+	if err := vfsObj.MkdirAt(ctx, creds, &vfs.PathOperation{
+		Root:  lowerRoot,
+		Start: lowerRoot,
+		Path:  fspath.Parse("dir"),
+	}, &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+		t.Fatalf("MkdirAt(dir): %v", err)
+	}
+	if err := vfsObj.MkdirAt(ctx, creds, &vfs.PathOperation{
+		Root:  lowerRoot,
+		Start: lowerRoot,
+		Path:  fspath.Parse("dir/sub"),
+	}, &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+		t.Fatalf("MkdirAt(dir/sub): %v", err)
+	}
+	const fileCount = 24
+	for i := range fileCount {
+		name := fmt.Sprintf("dir/sub/f%02d.txt", i)
+		fd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{
+			Root:  lowerRoot,
+			Start: lowerRoot,
+			Path:  fspath.Parse(name),
+		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o644})
+		if err != nil {
+			t.Fatalf("OpenAt(%s): %v", name, err)
+		}
+		fd.DecRef(ctx)
+	}
+	if err := vfsObj.SymlinkAt(ctx, creds, &vfs.PathOperation{
+		Root:  lowerRoot,
+		Start: lowerRoot,
+		Path:  fspath.Parse("dir/link"),
+	}, "sub/f00.txt"); err != nil {
+		t.Fatalf("SymlinkAt: %v", err)
+	}
+
+	lowerRef := lowerRoot
+	lowerRef.IncRef()
+	upperRef := upperRoot
+	upperRef.IncRef()
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			InternalData: FilesystemOptions{
+				UpperRoot:  upperRef,
+				LowerRoots: []vfs.VirtualDentry{lowerRef},
+			},
+		},
+	}, nil)
+	if err != nil {
+		lowerRef.DecRef(ctx)
+		upperRef.DecRef(ctx)
+		t.Fatalf("NewMountNamespace(overlay): %v", err)
+	}
+	ctx = vfs.WithMountNamespace(ctx, mntns)
+	root := mntns.Root(ctx)
+	pop := func(p string) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(p)}
+	}
+
+	errCh := make(chan error, 32)
+	reportErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
+
+	var wg sync.WaitGroup
+	// Concurrent readers exercising stepReadLocked across lower, symlink, and mutated upper paths.
+	for r := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := range 120 {
+				name := fmt.Sprintf("dir/sub/f%02d.txt", (id+iter)%fileCount)
+				if _, err := vfsObj.StatAt(ctx, creds, pop(name), &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS}); err != nil {
+					reportErr(fmt.Errorf("StatAt(%s): %w", name, err))
+					return
+				}
+				if err := vfsObj.AccessAt(ctx, creds, vfs.MayRead, pop(name)); err != nil {
+					reportErr(fmt.Errorf("AccessAt(%s): %w", name, err))
+					return
+				}
+				if fd, err := vfsObj.OpenAt(ctx, creds, pop(name), &vfs.OpenOptions{Flags: linux.O_RDONLY}); err != nil {
+					reportErr(fmt.Errorf("OpenAt(%s): %w", name, err))
+					return
+				} else {
+					fd.DecRef(ctx)
+				}
+				if vd, err := vfsObj.GetDentryAt(ctx, creds, pop(name), &vfs.GetDentryOptions{}); err != nil {
+					reportErr(fmt.Errorf("GetDentryAt(%s): %w", name, err))
+					return
+				} else {
+					vd.DecRef(ctx)
+				}
+				if _, err := vfsObj.ReadlinkAt(ctx, creds, pop("dir/link")); err != nil {
+					reportErr(fmt.Errorf("ReadlinkAt: %w", err))
+					return
+				}
+				followPop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("dir/link"), FollowFinalSymlink: true}
+				if _, err := vfsObj.StatAt(ctx, creds, followPop, &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS}); err != nil {
+					reportErr(fmt.Errorf("StatAt(dir/link follow): %w", err))
+					return
+				}
+				// Probe dynamic scratch files that writers create, rename, and unlink.
+				dyn := fmt.Sprintf("dir/sub/dyn%d.txt", iter%4)
+				if fd, err := vfsObj.OpenAt(ctx, creds, pop(dyn), &vfs.OpenOptions{Flags: linux.O_RDONLY}); err == nil {
+					fd.DecRef(ctx)
+				}
+			}
+		}(r)
+	}
+
+	// Concurrent writers taking exclusive dirMu and renameMu (create, copy-up, rename, unlink).
+	for w := range 2 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := range 60 {
+				src := fmt.Sprintf("dir/sub/dyn%d.txt", id*2)
+				dst := fmt.Sprintf("dir/sub/dyn%d.txt", id*2+1)
+				fd, err := vfsObj.OpenAt(ctx, creds, pop(src), &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR | linux.O_TRUNC, Mode: 0o644})
+				if err != nil {
+					reportErr(fmt.Errorf("OpenAt(create %s): %w", src, err))
+					return
+				}
+				fd.DecRef(ctx)
+				if err := vfsObj.RenameAt(ctx, creds, pop(src), pop(dst), &vfs.RenameOptions{}); err != nil {
+					reportErr(fmt.Errorf("RenameAt(%s, %s): %w", src, dst, err))
+					return
+				}
+				if err := vfsObj.UnlinkAt(ctx, creds, pop(dst)); err != nil {
+					reportErr(fmt.Errorf("UnlinkAt(%s): %w", dst, err))
+					return
+				}
+				subDir := fmt.Sprintf("dir/sub/d%d", id)
+				if err := vfsObj.MkdirAt(ctx, creds, pop(subDir), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+					reportErr(fmt.Errorf("MkdirAt(%s): %w", subDir, err))
+					return
+				}
+				if err := vfsObj.RmdirAt(ctx, creds, pop(subDir)); err != nil {
+					reportErr(fmt.Errorf("RmdirAt(%s): %w", subDir, err))
+					return
+				}
+				// Also trigger copy-up on a shared lower file under concurrent readers.
+				cu := fmt.Sprintf("dir/sub/f%02d.txt", (id*7+iter)%fileCount)
+				if fd, err := vfsObj.OpenAt(ctx, creds, pop(cu), &vfs.OpenOptions{Flags: linux.O_RDWR}); err != nil {
+					reportErr(fmt.Errorf("OpenAt(copyup %s): %w", cu, err))
+					return
+				} else {
+					fd.DecRef(ctx)
+				}
+			}
+		}(w)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	rootD := root.Dentry().Impl().(*dentry)
+	root.DecRef(ctx)
+	mntns.DecRef(ctx)
+	if got := rootD.refs.Load(); got != -1 {
+		t.Fatalf("overlay root refs after unmount = %d, want -1", got)
+	}
+}
