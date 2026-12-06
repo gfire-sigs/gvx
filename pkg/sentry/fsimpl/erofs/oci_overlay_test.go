@@ -580,3 +580,87 @@ func TestErofsGetXattrRawCapability(t *testing.T) {
 		t.Fatalf("GetXattrAt(RawCapability=true) = %x, want %x", got, rawCap)
 	}
 }
+
+func TestErofsRegularFileReadBoundaryBehavior(t *testing.T) {
+	const payload = "erofs-small-file-boundary-payload"
+	layerPath, _ := compileTar(t, 4096, buildTar(t,
+		dirEntry("dir"),
+		fileEntry("dir/small.txt", payload),
+		fileEntry("dir/empty.txt", ""),
+	))
+
+	s := newSentry(t)
+	root := s.mountErofs(layerPath)
+	defer root.DecRef(s.ctx)
+
+	openFile := func(rel string) *vfs.FileDescription {
+		t.Helper()
+		pop := &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse(rel),
+		}
+		fd, err := s.vfs.OpenAt(s.ctx, s.creds, pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(%q): %v", rel, err)
+		}
+		return fd
+	}
+
+	// Regular small file: sequential Read, EOF, 0-byte Read at EOF, unsupported flags, and PRead boundaries.
+	fd := openFile("dir/small.txt")
+	defer fd.DecRef(s.ctx)
+
+	if _, err := fd.Read(s.ctx, usermem.BytesIOSequence(make([]byte, 4)), vfs.ReadOptions{Flags: 0xdeadbeef}); !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+		t.Fatalf("Read(unsupported flags) err = %v, want EOPNOTSUPP", err)
+	}
+
+	buf := make([]byte, len(payload)+16)
+	n, err := fd.Read(s.ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if (err != nil && err != io.EOF) || int(n) != len(payload) || string(buf[:n]) != payload {
+		t.Fatalf("first Read = (%d, %q, %v), want (%d, %q, nil|EOF)", n, buf[:n], err, len(payload), payload)
+	}
+
+	// At EOF: 0-byte Read must return (0, nil), unsupported flags must still return EOPNOTSUPP,
+	// and non-zero Read must return (0, io.EOF).
+	if n, err := fd.Read(s.ctx, usermem.BytesIOSequence(nil), vfs.ReadOptions{}); n != 0 || err != nil {
+		t.Fatalf("0-byte Read at EOF = (%d, %v), want (0, nil)", n, err)
+	}
+	if _, err := fd.Read(s.ctx, usermem.BytesIOSequence(buf[:4]), vfs.ReadOptions{Flags: 0xdeadbeef}); !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+		t.Fatalf("Read(unsupported flags at EOF) err = %v, want EOPNOTSUPP", err)
+	}
+	if n, err := fd.Read(s.ctx, usermem.BytesIOSequence(buf[:4]), vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Fatalf("Read at EOF = (%d, %v), want (0, io.EOF)", n, err)
+	}
+
+	// PRead boundaries: negative offset, mid-file slice, exact EOF, and past EOF.
+	if _, err := fd.PRead(s.ctx, usermem.BytesIOSequence(buf[:4]), -1, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("PRead(offset=-1) err = %v, want EINVAL", err)
+	}
+	var part [5]byte
+	if n, err := fd.PRead(s.ctx, usermem.BytesIOSequence(part[:]), 6, vfs.ReadOptions{}); n != 5 || err != nil || string(part[:]) != "small" {
+		t.Fatalf("PRead(offset=6) = (%d, %q, %v), want (5, %q, nil)", n, part[:], err, "small")
+	}
+	if n, err := fd.PRead(s.ctx, usermem.BytesIOSequence(part[:]), int64(len(payload)), vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Fatalf("PRead(at EOF) = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if n, err := fd.PRead(s.ctx, usermem.BytesIOSequence(part[:]), int64(len(payload)+100), vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Fatalf("PRead(past EOF) = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if n, err := fd.PRead(s.ctx, usermem.BytesIOSequence(nil), int64(len(payload)+100), vfs.ReadOptions{}); n != 0 || err != nil {
+		t.Fatalf("0-byte PRead(past EOF) = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Empty 0-byte file boundaries.
+	emptyFD := openFile("dir/empty.txt")
+	defer emptyFD.DecRef(s.ctx)
+	if n, err := emptyFD.Read(s.ctx, usermem.BytesIOSequence(nil), vfs.ReadOptions{}); n != 0 || err != nil {
+		t.Fatalf("0-byte Read on empty file = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := emptyFD.Read(s.ctx, usermem.BytesIOSequence(buf[:4]), vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Fatalf("Read on empty file = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if n, err := emptyFD.PRead(s.ctx, usermem.BytesIOSequence(buf[:4]), 0, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Fatalf("PRead(0) on empty file = (%d, %v), want (0, io.EOF)", n, err)
+	}
+}
