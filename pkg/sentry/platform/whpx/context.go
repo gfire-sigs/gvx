@@ -95,16 +95,20 @@ type Context struct {
 
 	// fpMu guards the floating-point residency below. A goroutine that
 	// holds Platform.mu may take fpMu. The reverse order never happens.
+	// fpWhere, fpVP, fpACFresh and fpHasErr are updated under fpMu and read
+	// atomically by affinityVP and the ensureFP fast path.
 	fpMu      sync.Mutex
-	fpWhere   fpWhere
-	fpVP      *vcpu
+	fpWhere   atomic.Uint32
+	fpVP      atomic.Pointer[vcpu]
 	fpSaved   []byte
-	fpACFresh bool
+	fpACFresh atomic.Bool
+	fpHasErr  atomic.Bool
 	fpErr     error
 }
 
 func newContext(p *Platform) *Context {
-	c := &Context{p: p, fpACFresh: true}
+	c := &Context{p: p}
+	c.fpACFresh.Store(true)
 	c.interrupt.Dst = c
 	return c
 }
@@ -127,29 +131,30 @@ func (c *Context) NotifyInterrupt() {
 // affinityVP returns the virtual processor that Switch must use, or the one
 // it prefers. The caller holds Platform.mu.
 func (c *Context) affinityVP() *vcpu {
-	if c.fpWhere == fpOnVP {
-		return c.fpVP
+	if fpWhere(c.fpWhere.Load()) == fpOnVP {
+		if v := c.fpVP.Load(); v != nil {
+			return v
+		}
 	}
 	return c.lastVP
 }
 
-// evict moves the floating-point state of c out of v. The caller holds
-// Platform.mu and has marked v busy, so no guest code runs on v.
-func (c *Context) evict(v *vcpu) {
-	c.fpMu.Lock()
-	defer c.fpMu.Unlock()
-	if c.fpWhere == fpOnVP && c.fpVP == v {
+// evictLocked moves the floating-point state of c out of v. The caller holds
+// c.fpMu and has marked v busy and cleared v.fpOwner, so no guest code runs
+// on v and Platform.mu is not held across the slow hypervisor state read.
+func (c *Context) evictLocked(v *vcpu) {
+	if fpWhere(c.fpWhere.Load()) == fpOnVP && c.fpVP.Load() == v {
 		if c.fpSaved == nil {
 			c.fpSaved = make([]byte, c.p.fpSize)
 		}
 		if err := v.readFP(c.fpSaved); err != nil {
 			c.fpErr = platform.NewIOContextError(fmt.Errorf("whpx: save floating-point state: %w", err))
+			c.fpHasErr.Store(true)
 		} else {
-			c.fpWhere = fpSaved
+			c.fpWhere.Store(uint32(fpSaved))
 		}
-		c.fpVP = nil
+		c.fpVP.Store(nil)
 	}
-	v.fpOwner = nil
 }
 
 // Switch implements platform.Context.Switch.
@@ -183,7 +188,7 @@ func (c *Context) Switch(_ pkgcontext.Context, mm platform.MemoryManager, ac *ar
 		}
 	}
 
-	v, err := c.p.acquire(c)
+	v, err := c.p.acquireForAS(c, as.id)
 	if err != nil {
 		return nil, hostarch.NoAccess, err
 	}
@@ -207,6 +212,9 @@ func (c *Context) run(v *vcpu, as *AddressSpace, ac *arch.Context64) runResult {
 	defer v.leave()
 	if v.p.closing.Load() {
 		return runResult{err: errClosed}
+	}
+	if as.dead.Load() {
+		return runResult{err: fmt.Errorf("whpx: address space is released")}
 	}
 
 	if r, done := c.prepareRun(v, as, ac); done {
@@ -314,28 +322,30 @@ func (c *Context) PullFullState(_ platform.AddressSpace, ac *arch.Context64) err
 	if c.fpErr != nil {
 		return c.fpErr
 	}
-	if c.fpWhere == fpInAC || c.fpACFresh {
+	where := fpWhere(c.fpWhere.Load())
+	if where == fpInAC || c.fpACFresh.Load() {
 		return nil
 	}
 	image := acImage(ac)
-	switch c.fpWhere {
+	switch where {
 	case fpOnVP:
-		if err := c.fpVP.readFP(image); err != nil {
+		if err := c.fpVP.Load().readFP(image); err != nil {
 			return platform.NewIOContextError(fmt.Errorf("whpx: pull floating-point state: %w", err))
 		}
 	case fpSaved:
 		copy(image, c.fpSaved)
 	}
-	c.fpACFresh = true
+	c.fpACFresh.Store(true)
 	return nil
 }
 
 // FullStateChanged implements platform.Context.FullStateChanged.
 func (c *Context) FullStateChanged() {
 	c.fpMu.Lock()
-	c.fpWhere = fpInAC
-	c.fpVP = nil
-	c.fpACFresh = true
+	c.fpWhere.Store(uint32(fpInAC))
+	c.fpVP.Store(nil)
+	c.fpACFresh.Store(true)
+	c.fpHasErr.Store(false)
 	c.fpErr = nil
 	c.fpMu.Unlock()
 	c.parkDirty = true
@@ -343,6 +353,9 @@ func (c *Context) FullStateChanged() {
 
 // ensureFP loads the floating-point state of c into v when v does not hold it.
 func (c *Context) ensureFP(v *vcpu, ac *arch.Context64) error {
+	if !c.fpHasErr.Load() && fpWhere(c.fpWhere.Load()) == fpOnVP && c.fpVP.Load() == v && !c.fpACFresh.Load() {
+		return nil
+	}
 	claimed, err := c.loadFP(v, ac)
 	if claimed {
 		// Platform.mu guards fpOwner. v is busy, so no other Context takes it.
@@ -361,23 +374,24 @@ func (c *Context) loadFP(v *vcpu, ac *arch.Context64) (claimed bool, err error) 
 	if c.fpErr != nil {
 		return false, c.fpErr
 	}
+	where := fpWhere(c.fpWhere.Load())
 	switch {
-	case c.fpWhere == fpOnVP && c.fpVP == v:
-		c.fpACFresh = false
+	case where == fpOnVP && c.fpVP.Load() == v:
+		c.fpACFresh.Store(false)
 		return false, nil
-	case c.fpWhere == fpOnVP:
-		return false, fmt.Errorf("whpx: floating-point state is on virtual processor %d, not %d", c.fpVP.index, v.index)
+	case where == fpOnVP:
+		return false, fmt.Errorf("whpx: floating-point state is on virtual processor %d, not %d", c.fpVP.Load().index, v.index)
 	}
 	image := acImage(ac)
-	if c.fpWhere == fpSaved {
+	if where == fpSaved {
 		image = c.fpSaved
 	}
 	if err := v.writeFP(image); err != nil {
 		return false, fmt.Errorf("whpx: load floating-point state: %w", err)
 	}
-	c.fpWhere = fpOnVP
-	c.fpVP = v
-	c.fpACFresh = false
+	c.fpVP.Store(v)
+	c.fpWhere.Store(uint32(fpOnVP))
+	c.fpACFresh.Store(false)
 	return true, nil
 }
 
@@ -390,10 +404,12 @@ func (c *Context) Preempt() { c.interrupt.Preempt() }
 // Release implements platform.Context.Release.
 func (c *Context) Release() {
 	c.fpMu.Lock()
-	v := c.fpVP
-	c.fpWhere = fpInAC
-	c.fpVP = nil
+	v := c.fpVP.Load()
+	c.fpWhere.Store(uint32(fpInAC))
+	c.fpVP.Store(nil)
 	c.fpSaved = nil
+	c.fpErr = nil
+	c.fpHasErr.Store(false)
 	c.fpMu.Unlock()
 	c.p.mu.Lock()
 	if v != nil && v.fpOwner == c {

@@ -66,7 +66,6 @@ const (
 // Offsets inside the stub code page.
 const (
 	x64CodeOffEntry    = 0x000
-	x64CodeOffReload   = 0x200
 	x64CodeOffExcStubs = 0x600
 	x64CodeOffCommon   = 0x800
 	x64ExcStubSize     = 16
@@ -91,13 +90,16 @@ type x64Stubs struct {
 	Sys  []byte
 
 	// Offsets inside Code.
-	Entry     int
-	EntryEnd  int
-	Reload    int
-	ReloadEnd int
-	Common    int
-	CommonEnd int
-	ExcStubs  int
+	Entry      int
+	EntryEnd   int
+	Reload     int
+	ReloadEnd  int
+	Common     int
+	CommonEnd  int
+	ExcStubs   int
+	ExcJump    int
+	ExcJumpEnd int
+	ProbeHalt  int
 
 	// Hlt holds the offsets of the three HLT instructions.
 	HltSyscall   int
@@ -106,15 +108,25 @@ type x64Stubs struct {
 }
 
 // buildX64Stubs generates the stub pages for a kernel region that starts at
-// kernelBase.
+// kernelBase without FSGSBASE instructions.
 func buildX64Stubs(kernelBase uint64) (*x64Stubs, error) {
+	return buildX64StubsWithOptions(kernelBase, false)
+}
+
+// buildX64StubsWithOptions generates the stub pages for a kernel region that
+// starts at kernelBase. When useFSGSBase is true, the stubs save and restore
+// user FS_BASE and GS_BASE in Ring 0 with RDFSBASE/WRFSBASE/RDGSBASE/WRGSBASE.
+//
+// Reload starts immediately after HltSyscall, and HltException is followed by
+// a JMP back to Reload. When the hypervisor advances RIP past HLT on resume,
+// steady-state syscalls and exceptions need no RIP write.
+func buildX64StubsWithOptions(kernelBase uint64, useFSGSBase bool) (*x64Stubs, error) {
 	layout := newKernelLayout(false)
 	layout.base = kernelBase
 	s := &x64Stubs{
 		Code:     make([]byte, pageSize),
 		Sys:      make([]byte, pageSize),
 		Entry:    x64CodeOffEntry,
-		Reload:   x64CodeOffReload,
 		Common:   x64CodeOffCommon,
 		ExcStubs: x64CodeOffExcStubs,
 	}
@@ -127,6 +139,14 @@ func buildX64Stubs(kernelBase uint64) (*x64Stubs, error) {
 	for _, r := range x64Regs {
 		a.movGSFromReg(commOffRegs+int32(r)*8, r)
 	}
+	if useFSGSBase {
+		a.rdfsbaseRAX()
+		a.movGSFromReg(commOffTLS, 0)
+		a.swapgs()
+		a.rdgsbaseRAX()
+		a.swapgs()
+		a.movGSFromReg(commOffGSBase, 0)
+	}
 	a.movGSImm32(commOffExitReason, uint32(ExitSyscall))
 	s.HltSyscall = x64CodeOffEntry + a.pos()
 	a.hlt()
@@ -134,11 +154,13 @@ func buildX64Stubs(kernelBase uint64) (*x64Stubs, error) {
 	if err != nil {
 		return nil, fmt.Errorf("whpx: assemble syscall entry: %w", err)
 	}
-	if len(entry) > x64CodeOffReload-x64CodeOffEntry {
-		return nil, fmt.Errorf("whpx: syscall entry is %d bytes and overlaps the reload code", len(entry))
+	if x64CodeOffEntry+len(entry) > x64CodeOffExcStubs {
+		return nil, fmt.Errorf("whpx: syscall entry is %d bytes and overlaps the exception stubs", len(entry))
 	}
 	copy(s.Code[x64CodeOffEntry:], entry)
 	s.EntryEnd = x64CodeOffEntry + len(entry)
+	// Place Reload right after HltSyscall so HLT auto-advance lands on Reload.
+	s.Reload = s.EntryEnd
 
 	// Reload path.
 	a = newX86Asm()
@@ -147,6 +169,20 @@ func buildX64Stubs(kernelBase uint64) (*x64Stubs, error) {
 	a.movRegFromGS(0, commOffRoot)
 	a.movCR3FromRAX()
 	a.label("noroot")
+	if useFSGSBase {
+		a.testGSImm32(commOffFlags, flagLoadFSBase)
+		a.jcc32(x86CondZ, "nofsbase")
+		a.movRegFromGS(0, commOffTLS)
+		a.wrfsbaseRAX()
+		a.label("nofsbase")
+		a.testGSImm32(commOffFlags, flagLoadGSBase)
+		a.jcc32(x86CondZ, "nogsbase")
+		a.movRegFromGS(0, commOffGSBase)
+		a.swapgs()
+		a.wrgsbaseRAX()
+		a.swapgs()
+		a.label("nogsbase")
+	}
 	a.testGSImm32(commOffFlags, flagFullRestore)
 	a.jcc32(x86CondNZ, "iret")
 	for _, r := range x64Regs {
@@ -171,11 +207,11 @@ func buildX64Stubs(kernelBase uint64) (*x64Stubs, error) {
 	if err != nil {
 		return nil, fmt.Errorf("whpx: assemble reload path: %w", err)
 	}
-	if len(reload) > x64CodeOffExcStubs-x64CodeOffReload {
-		return nil, fmt.Errorf("whpx: reload path is %d bytes and overlaps the exception stubs", len(reload))
+	if s.Reload+len(reload) > x64CodeOffExcStubs {
+		return nil, fmt.Errorf("whpx: reload path ends at %#x and overlaps the exception stubs at %#x", s.Reload+len(reload), x64CodeOffExcStubs)
 	}
-	copy(s.Code[x64CodeOffReload:], reload)
-	s.ReloadEnd = x64CodeOffReload + len(reload)
+	copy(s.Code[s.Reload:], reload)
+	s.ReloadEnd = s.Reload + len(reload)
 
 	// Exception stubs.
 	for v := range x64IDTVectors {
@@ -217,9 +253,22 @@ func buildX64Stubs(kernelBase uint64) (*x64Stubs, error) {
 	a.movGSFromReg(commOffFaultAddr, 0)
 	a.testGSImm32(commOffCS, 3)
 	a.jcc32(x86CondZ, "kernel")
+	if useFSGSBase {
+		a.rdfsbaseRAX()
+		a.movGSFromReg(commOffTLS, 0)
+		a.swapgs()
+		a.rdgsbaseRAX()
+		a.swapgs()
+		a.movGSFromReg(commOffGSBase, 0)
+	}
 	a.movGSImm32(commOffExitReason, uint32(ExitException))
 	s.HltException = x64CodeOffCommon + a.pos()
 	a.hlt()
+	// Jump back to Reload so HLT auto-advance after an exception resumes
+	// Reload without a host RIP write.
+	s.ExcJump = x64CodeOffCommon + a.pos()
+	a.jmpRel32(int32(s.Reload) - int32(s.ExcJump+5))
+	s.ExcJumpEnd = x64CodeOffCommon + a.pos()
 	a.label("kernel")
 	a.movGSImm32(commOffExitReason, uint32(ExitKernelFault))
 	s.HltKernel = x64CodeOffCommon + a.pos()
@@ -228,11 +277,15 @@ func buildX64Stubs(kernelBase uint64) (*x64Stubs, error) {
 	if err != nil {
 		return nil, fmt.Errorf("whpx: assemble common exception path: %w", err)
 	}
-	if x64CodeOffCommon+len(common) > pageSize {
+	if x64CodeOffCommon+len(common)+2 > pageSize {
 		return nil, fmt.Errorf("whpx: common exception path is %d bytes and overflows the page", len(common))
 	}
 	copy(s.Code[x64CodeOffCommon:], common)
 	s.CommonEnd = x64CodeOffCommon + len(common)
+	// Two consecutive HLT instructions for the startup auto-advance probe.
+	s.ProbeHalt = s.CommonEnd
+	s.Code[s.ProbeHalt] = 0xF4
+	s.Code[s.ProbeHalt+1] = 0xF4
 
 	// GDT.
 	gdt := s.Sys[x64SysOffGDT:]
@@ -339,6 +392,10 @@ func (a *x86Asm) sysretq()        { a.emit(0x48, 0x0F, 0x07) }
 func (a *x86Asm) iretq()          { a.buf = hvcommon.AppendIretq(a.buf) }
 func (a *x86Asm) movCR3FromRAX()  { a.emit(0x0F, 0x22, 0xD8) }
 func (a *x86Asm) movRAXFromCR2()  { a.emit(0x0F, 0x20, 0xD0) }
+func (a *x86Asm) rdfsbaseRAX()    { a.emit(0xF3, 0x48, 0x0F, 0xAE, 0xC0) }
+func (a *x86Asm) rdgsbaseRAX()    { a.emit(0xF3, 0x48, 0x0F, 0xAE, 0xC8) }
+func (a *x86Asm) wrfsbaseRAX()    { a.emit(0xF3, 0x48, 0x0F, 0xAE, 0xD0) }
+func (a *x86Asm) wrgsbaseRAX()    { a.emit(0xF3, 0x48, 0x0F, 0xAE, 0xD8) }
 func (a *x86Asm) jmpRel32(rel int32) {
 	a.emit(0xE9)
 	a.emit32(uint32(rel))

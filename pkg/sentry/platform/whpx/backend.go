@@ -97,6 +97,9 @@ type hostFeatures struct {
 	// xsaveFeatures is the WHV_PROCESSOR_XSAVE_FEATURES capability of an
 	// amd64 host.
 	xsaveFeatures uint64
+
+	// fsgsbaseSupport reports WHV_PROCESSOR_FEATURES.RdWrFsGsSupport on amd64.
+	fsgsbaseSupport bool
 }
 
 // partitionConfig lists the properties that createPartition sets before
@@ -215,6 +218,25 @@ func (b *regBatch) segment(i int) segmentValue {
 // view returns the names and the raw values of the first n registers.
 func (b *regBatch) view() (names []uint32, vals []byte) {
 	return b.names[:b.n], b.raw[:b.n*regValueSize]
+}
+
+// remove deletes every entry equal to name in place without allocating.
+// It reports whether at least one entry was removed.
+func (b *regBatch) remove(name uint32) bool {
+	dst := 0
+	for src := 0; src < b.n; src++ {
+		if b.names[src] == name {
+			continue
+		}
+		if dst != src {
+			b.names[dst] = b.names[src]
+			copy(b.raw[dst*regValueSize:(dst+1)*regValueSize], b.raw[src*regValueSize:(src+1)*regValueSize])
+		}
+		dst++
+	}
+	removed := dst != b.n
+	b.n = dst
+	return removed
 }
 
 // segmentValue mirrors WHV_X64_SEGMENT_REGISTER.

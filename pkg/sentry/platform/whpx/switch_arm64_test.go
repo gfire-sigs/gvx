@@ -147,8 +147,7 @@ func TestSwitchSyscallRoundTripAndResumeProtocol(t *testing.T) {
 	}
 
 	vp := e.fb.vps[0]
-	// Bring-up, the FP load and the park state are the three writes. The
-	// park state carries the root of the first address space.
+	// Bring-up, the FP load and the park state are the three writes.
 	if len(vp.setCalls) != 3 {
 		t.Fatalf("%d register writes, want bring-up, FP load and park state", len(vp.setCalls))
 	}
@@ -525,7 +524,7 @@ func TestSwitchFlushesWhenTheTranslationStateChanges(t *testing.T) {
 	// Removing a mapping advances the generation.
 	e.as.Unmap(0x400000, pageSize)
 	run(e.as)
-	// Another address space needs both.
+	// Another address space needs a TLB reload only (IC IALLUIS is partition-wide).
 	run(other)
 	run(e.as)
 	want := []uint32{
@@ -534,8 +533,8 @@ func TestSwitchFlushesWhenTheTranslationStateChanges(t *testing.T) {
 		0,                               // data mapping only
 		flagICacheSync,                  // executable mapping
 		flagReloadRoot,                  // Unmap
-		flagReloadRoot | flagICacheSync, // other address space
-		flagReloadRoot | flagICacheSync, // back again
+		flagReloadRoot,                  // other address space (no new exec mapping)
+		flagReloadRoot,                  // back again (no new exec mapping)
 	}
 	if len(flags) != len(want) {
 		t.Fatalf("flags %#x", flags)
@@ -928,5 +927,32 @@ func TestPrepareRunSanitizesA64PstateAllowlist(t *testing.T) {
 	}
 	if sawPstate != 0xa0000000 {
 		t.Fatalf("CommPage.Pstate = %#x, want 0xa0000000 (NZCV only)", sawPstate)
+	}
+}
+
+func TestICFlushedSkipsAdvancingOnEL1Fault(t *testing.T) {
+	e := newA64Env(t, 0)
+	c, ac := e.newContext()
+	icGen := e.p.icGen.Add(1)
+	e.fb.onRun = func(vp *fakeVP, exit []byte) error {
+		e.trap(vp, exit, a64SlotCurSPxSync, esr(hvcommon.ECDataAbortLower, 0x07), 0, 0x1000, nil)
+		return nil
+	}
+	if _, _, err := e.switchTo(c, ac); err == nil {
+		t.Fatal("EL1 fault succeeded, want error")
+	}
+	if got := e.p.icFlushed.Load(); got >= icGen {
+		t.Fatalf("icFlushed = %d after EL1 fault, want < %d", got, icGen)
+	}
+	// A subsequent lower-EL trap proves IC IALLUIS completed and advances icFlushed.
+	e.fb.onRun = func(vp *fakeVP, exit []byte) error {
+		e.svc(vp, exit, 0x400004, nil)
+		return nil
+	}
+	if sig, _, err := e.switchTo(c, ac); err != nil || sig != nil {
+		t.Fatalf("Switch after EL1 fault returned (%v, %v), want syscall", sig, err)
+	}
+	if got := e.p.icFlushed.Load(); got < icGen {
+		t.Fatalf("icFlushed = %d after lower-EL trap, want >= %d", got, icGen)
 	}
 }

@@ -224,9 +224,10 @@ const (
 // Bits of WHV_PROCESSOR_FEATURES whose instructions use the VEX or XOP
 // encoding. They raise #UD while XCR0 does not enable the AVX state.
 const (
-	procFeatXop  uint64 = 1 << 6
-	procFeatFma4 uint64 = 1 << 19
-	procFeatF16C uint64 = 1 << 20
+	procFeatXop      uint64 = 1 << 6
+	procFeatFma4     uint64 = 1 << 19
+	procFeatF16C     uint64 = 1 << 20
+	procFeatRdWrFsGs uint64 = 1 << 22
 )
 
 // WHvVirtualProcessorStateTypeXsaveState selects the XSAVE state in

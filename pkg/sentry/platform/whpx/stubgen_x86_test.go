@@ -450,3 +450,67 @@ func TestX64TSS(t *testing.T) {
 		t.Errorf("TSS I/O map base is %d, want %d so that no I/O bitmap exists", got, whpx.CommTSSSizeForTest)
 	}
 }
+
+func TestX64StubsContiguousReloadAndExcJump(t *testing.T) {
+	for _, useFSGS := range []bool{false, true} {
+		s, err := whpx.BuildX64StubsWithOptionsForTest(whpx.KernelBaseX64ForTest, useFSGS)
+		if err != nil {
+			t.Fatalf("fsgsbase=%v: %v", useFSGS, err)
+		}
+		if s.Reload != s.HltSyscall+1 {
+			t.Errorf("fsgsbase=%v: Reload = %#x, want HltSyscall+1 (%#x)", useFSGS, s.Reload, s.HltSyscall+1)
+		}
+		if s.ExcJump != s.HltException+1 {
+			t.Errorf("fsgsbase=%v: ExcJump = %#x, want HltException+1 (%#x)", useFSGS, s.ExcJump, s.HltException+1)
+		}
+		ins := decodeX86(t, s.Code, s.ExcJump, s.ExcJumpEnd)
+		if len(ins) != 1 || ins[0].inst.Op != x86asm.JMP {
+			t.Fatalf("fsgsbase=%v: ExcJump decoded %v, want single JMP", useFSGS, ins)
+		}
+		rel, ok := ins[0].inst.Args[0].(x86asm.Rel)
+		if !ok {
+			t.Fatalf("fsgsbase=%v: ExcJump arg %v is not Rel", useFSGS, ins[0].inst.Args[0])
+		}
+		if got := s.ExcJump + ins[0].inst.Len + int(rel); got != s.Reload {
+			t.Errorf("fsgsbase=%v: ExcJump targets %#x, want Reload (%#x)", useFSGS, got, s.Reload)
+		}
+		if s.Code[s.ProbeHalt] != 0xF4 || s.Code[s.ProbeHalt+1] != 0xF4 {
+			t.Errorf("fsgsbase=%v: ProbeHalt bytes = [%#x, %#x], want [0xf4, 0xf4]",
+				useFSGS, s.Code[s.ProbeHalt], s.Code[s.ProbeHalt+1])
+		}
+	}
+}
+
+func TestX64StubsFSGSBaseDecode(t *testing.T) {
+	s, err := whpx.BuildX64StubsWithOptionsForTest(whpx.KernelBaseX64ForTest, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	countOp := func(start, end int, op x86asm.Op) int {
+		n := 0
+		for _, in := range decodeX86(t, s.Code, start, end) {
+			if in.inst.Op == op {
+				n++
+			}
+		}
+		return n
+	}
+	if got := countOp(s.Entry, s.EntryEnd, x86asm.RDFSBASE); got != 1 {
+		t.Errorf("Entry RDFSBASE count = %d, want 1", got)
+	}
+	if got := countOp(s.Entry, s.EntryEnd, x86asm.RDGSBASE); got != 1 {
+		t.Errorf("Entry RDGSBASE count = %d, want 1", got)
+	}
+	if got := countOp(s.Common, s.CommonEnd, x86asm.RDFSBASE); got != 1 {
+		t.Errorf("Common RDFSBASE count = %d, want 1", got)
+	}
+	if got := countOp(s.Common, s.CommonEnd, x86asm.RDGSBASE); got != 1 {
+		t.Errorf("Common RDGSBASE count = %d, want 1", got)
+	}
+	if got := countOp(s.Reload, s.ReloadEnd, x86asm.WRFSBASE); got != 1 {
+		t.Errorf("Reload WRFSBASE count = %d, want 1", got)
+	}
+	if got := countOp(s.Reload, s.ReloadEnd, x86asm.WRGSBASE); got != 1 {
+		t.Errorf("Reload WRGSBASE count = %d, want 1", got)
+	}
+}

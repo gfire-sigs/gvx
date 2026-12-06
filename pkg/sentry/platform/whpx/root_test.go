@@ -52,16 +52,19 @@ type rootEnv struct {
 
 // rootEntry is the state of the processor at one guest entry.
 type rootEntry struct {
-	root  uint64
-	flags uint32
+	root     uint64
+	commRoot uint64
+	flags    uint32
 }
 
 // install sets the run script of the fake backend.
 func (e *rootEnv) install() {
 	e.fb.onRun = func(vp *fakeVP, exit []byte) error {
+		comm := e.p.kernel.commPage(int(vp.index))
 		e.entries = append(e.entries, rootEntry{
-			root:  vp.reg(rootReg),
-			flags: e.p.kernel.commPage(int(vp.index)).Flags.Load(),
+			root:     vp.reg(rootReg),
+			commRoot: comm.Root,
+			flags:    comm.Flags.Load(),
 		})
 		if e.block {
 			e.block = false
@@ -74,14 +77,15 @@ func (e *rootEnv) install() {
 
 func (e *rootEnv) newAS() *AddressSpace { return newTestAS(e.t, e.p) }
 
-// rootWrites counts the register batches that wrote the root register.
+// rootWrites counts the post-bring-up register batches that wrote the root
+// register (setCalls[0] is archBringUp, which initializes the kernel root).
 func (e *rootEnv) rootWrites() int {
 	vp, ok := e.fb.vps[0]
-	if !ok {
+	if !ok || len(vp.setCalls) <= 1 {
 		return 0
 	}
 	n := 0
-	for _, call := range vp.setCalls {
+	for _, call := range vp.setCalls[1:] {
 		for _, name := range call {
 			if name == rootReg {
 				n++
@@ -116,15 +120,22 @@ func (e *rootEnv) mustEnter(as *AddressSpace) (rootEntry, bool) {
 	return entry, e.rootWrites() > before
 }
 
-// wantRoot checks that the entry has the root of as and the reload flag, and
-// that the Switch wrote the root register on the host.
-func (e *rootEnv) wantRoot(what string, entry rootEntry, written bool, as *AddressSpace) {
+// wantRoot checks that the entry carries the root of as and the reload flag,
+// and verifies whether the host wrote the hardware root register.
+func (e *rootEnv) wantRoot(what string, entry rootEntry, written bool, as *AddressSpace, wantHostWrite bool) {
 	e.t.Helper()
-	if entry.root != as.rootValue() {
-		e.t.Errorf("%s: root register is %#x at entry, want %#x", what, entry.root, as.rootValue())
+	if entry.commRoot != as.rootValue() {
+		e.t.Errorf("%s: CommPage.Root is %#x at entry, want %#x", what, entry.commRoot, as.rootValue())
 	}
-	if !written {
-		e.t.Errorf("%s: the host did not write the root register", what)
+	if wantHostWrite {
+		if entry.root != as.rootValue() {
+			e.t.Errorf("%s: root register is %#x at entry, want %#x", what, entry.root, as.rootValue())
+		}
+		if !written {
+			e.t.Errorf("%s: the host did not write the root register", what)
+		}
+	} else if written {
+		e.t.Errorf("%s: the host redundantly wrote the root register", what)
 	}
 	if entry.flags&flagReloadRoot == 0 {
 		e.t.Errorf("%s: flags %#x lack flagReloadRoot", what, entry.flags)
@@ -135,29 +146,29 @@ func TestSwitchWritesRootRegisterWhenTranslationStateChanges(t *testing.T) {
 	e := newRootEnv(t)
 	other := e.newAS()
 	mem := mustHost(t, e.fb, 1)
-
 	entry, written := e.mustEnter(e.as)
-	e.wantRoot("first entry", entry, written, e.as)
+	e.wantRoot("first entry", entry, written, e.as, true)
 
 	entry, written = e.mustEnter(e.as)
-	if written || entry.flags&flagReloadRoot != 0 || entry.root != e.as.rootValue() {
-		t.Errorf("unchanged address space: written %v, flags %#x, root %#x", written, entry.flags, entry.root)
+	if written || entry.flags&flagReloadRoot != 0 || entry.commRoot != e.as.rootValue() {
+		t.Errorf("unchanged address space: written %v, flags %#x, commRoot %#x", written, entry.flags, entry.commRoot)
 	}
 
 	// The processor moves to a second address space and back.
 	entry, written = e.mustEnter(other)
-	e.wantRoot("second address space", entry, written, other)
+	e.wantRoot("second address space", entry, written, other, true)
 	entry, written = e.mustEnter(e.as)
-	e.wantRoot("back to the first address space", entry, written, e.as)
+	e.wantRoot("back to the first address space", entry, written, e.as, true)
 
-	// A new generation of the same address space needs the root again.
+	// A new generation of the same address space flushes via the stub without
+	// rewriting the already-live root register on the host.
 	if err := e.as.mapHost(0x400000, mem, hostarch.ReadWrite); err != nil {
 		t.Fatal(err)
 	}
 	e.mustEnter(e.as)
 	e.as.Unmap(0x400000, pageSize)
 	entry, written = e.mustEnter(e.as)
-	e.wantRoot("after Unmap", entry, written, e.as)
+	e.wantRoot("after Unmap", entry, written, e.as, false)
 }
 
 func TestSwitchAbortedByKickWritesRootOnNextEntry(t *testing.T) {
@@ -184,7 +195,7 @@ func TestSwitchAbortedByKickWritesRootOnNextEntry(t *testing.T) {
 	e.fb.setErr = nil
 
 	entry, written := e.mustEnter(other)
-	e.wantRoot("entry after the kick", entry, written, other)
+	e.wantRoot("entry after the kick", entry, written, other, true)
 }
 
 func TestCancelInsideReloadPathWritesRootOnNextEntry(t *testing.T) {
@@ -204,7 +215,7 @@ func TestCancelInsideReloadPathWritesRootOnNextEntry(t *testing.T) {
 
 	// The cancel can stop the reload before it loads the root.
 	entry, written := e.mustEnter(e.as)
-	e.wantRoot("entry after the cancel", entry, written, e.as)
+	e.wantRoot("entry after the cancel", entry, written, e.as, true)
 }
 
 func TestReleaseInvalidatesIdleProcessorsThatNameTheAddressSpace(t *testing.T) {

@@ -421,6 +421,9 @@ func TestSwitchCancelInsideTheStub(t *testing.T) {
 		{"syscall entry", code + uint64(stubs.Entry) + 0x20, false, false},
 		{"exception stub", code + uint64(stubs.ExcStubs) + 3*x64ExcStubSize, false, false},
 		{"common path", code + uint64(stubs.Common) + 4, false, false},
+		{"exc jump", code + uint64(stubs.ExcJump), true, false},
+		{"hlt syscall pre-resume", code + uint64(stubs.HltSyscall), true, false},
+		{"hlt exception pre-resume", code + uint64(stubs.HltException), true, false},
 		{"reload path", code + uint64(stubs.Reload) + 0x30, true, false},
 		{"unknown address", code + 0xF00, true, true},
 	} {
@@ -692,5 +695,310 @@ func TestFloatingPointSurvivesProcessorSharing(t *testing.T) {
 	}
 	if lo, hi := e.fb.vector(0, 0); lo != 0xB1B1 || hi != 0xB2B2 {
 		t.Errorf("b resumes with YMM0 = %#x:%#x", hi, lo)
+	}
+}
+
+func TestProbeHaltAutoResumeAndZeroSetRegs(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		exitAtInsn     bool
+		autoAdvance    bool
+		wantAutoResume bool
+	}{
+		{name: "advances_before_exit", exitAtInsn: false, autoAdvance: true, wantAutoResume: true},
+		{name: "advances_on_resume", exitAtInsn: true, autoAdvance: true, wantAutoResume: true},
+		{name: "reexecutes_hlt", exitAtInsn: true, autoAdvance: false, wantAutoResume: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cpuid.Initialize()
+			fb := newFakeBackend()
+			var probeRuns int
+			fb.onRun = func(vp *fakeVP, exit []byte) error {
+				probeRuns++
+				rip := vp.reg(x64RegRip)
+				if tc.autoAdvance {
+					if tc.exitAtInsn {
+						writeStubExit(exit, rip)
+						fb.setReg(vp.index, x64RegRip, rip+1)
+					} else {
+						fb.setReg(vp.index, x64RegRip, rip+1)
+						writeStubExit(exit, rip+1)
+					}
+				} else {
+					writeStubExit(exit, rip)
+				}
+				return nil
+			}
+			p, err := newPlatform(fb, Options{
+				processors:    2,
+				xsaveLayout:   testXsaveLayout(),
+				fpLimit:       testFPLimit,
+				skipHaltProbe: false,
+			})
+			if err != nil {
+				t.Fatalf("newPlatform: %v", err)
+			}
+			defer func() {
+				if err := p.Close(); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			}()
+			if probeRuns != 2 {
+				t.Fatalf("probe ran %d times, want 2", probeRuns)
+			}
+			if p.haltAutoResume != tc.wantAutoResume {
+				t.Fatalf("haltAutoResume = %v, want %v", p.haltAutoResume, tc.wantAutoResume)
+			}
+			if tc.wantAutoResume && p.haltExitAtInsn != tc.exitAtInsn {
+				t.Fatalf("haltExitAtInsn = %v, want %v", p.haltExitAtInsn, tc.exitAtInsn)
+			}
+
+			as := newTestAS(t, p)
+			mm := &fakeMM{as: as}
+			ac := arch.New(arch.AMD64)
+			img := make([]byte, testFPLimit+4)
+			copy(img, ac.FloatingPointData().Slice()[:xsaveLegacySize])
+			binary.LittleEndian.PutUint64(img[xsaveOffXstateBV:], xcr0Legacy)
+			*ac.FloatingPointData() = img
+			r := &ac.StateData().Regs
+			r.Rip, r.Rcx, r.Eflags, r.R11 = 0x400000, 0x400000, 0x202, 0x202
+			c := p.NewContext(nil).(*Context)
+
+			stubs := p.kernel.x64
+			code := p.kernel.layout.code()
+			syscallExitPC := code + uint64(stubs.Reload)
+			excExitPC := code + uint64(stubs.ExcJump)
+			if tc.exitAtInsn {
+				syscallExitPC = code + uint64(stubs.HltSyscall)
+				excExitPC = code + uint64(stubs.HltException)
+			}
+
+			// First syscall initializes park state; second syscall and follow-up
+			// after an exception must issue zero setRegs calls when haltAutoResume
+			// is true.
+			fb.onRun = func(vp *fakeVP, exit []byte) error {
+				comm := p.kernel.commPage(int(vp.index))
+				comm.Regs[1], comm.Regs[11] = 0x400002, 0x202
+				comm.ExitReason.Store(uint32(ExitSyscall))
+				writeStubExit(exit, syscallExitPC)
+				return nil
+			}
+			if _, _, err := c.Switch(nil, mm, ac, -1); err != nil {
+				t.Fatal(err)
+			}
+			vp := fb.vps[0]
+			beforeSyscall2 := len(vp.setCalls)
+			if _, _, err := c.Switch(nil, mm, ac, -1); err != nil {
+				t.Fatal(err)
+			}
+			gotCalls := len(vp.setCalls) - beforeSyscall2
+			wantCalls := 1
+			if tc.wantAutoResume {
+				wantCalls = 0
+			}
+			if gotCalls != wantCalls {
+				t.Errorf("steady-state syscall setRegs calls = %d, want %d", gotCalls, wantCalls)
+			}
+
+			// Exception exit followed by syscall resume.
+			fb.onRun = func(vp *fakeVP, exit []byte) error {
+				comm := p.kernel.commPage(int(vp.index))
+				comm.Vector, comm.ESR, comm.FaultAddr, comm.PC = 14, 4, 0x500000, 0x400002
+				comm.Pstate, comm.CS, comm.SS = 0x202, x64SelUserCS, x64SelUserSS
+				comm.ExitReason.Store(uint32(ExitException))
+				writeStubExit(exit, excExitPC)
+				return nil
+			}
+			if sig, _, err := c.Switch(nil, mm, ac, -1); err != platform.ErrContextSignal || sig == nil {
+				t.Fatalf("exception Switch = (%v, %v), want signal", sig, err)
+			}
+			fb.onRun = func(vp *fakeVP, exit []byte) error {
+				comm := p.kernel.commPage(int(vp.index))
+				comm.Regs[1], comm.Regs[11] = 0x400004, 0x202
+				comm.ExitReason.Store(uint32(ExitSyscall))
+				writeStubExit(exit, syscallExitPC)
+				return nil
+			}
+			beforePostExc := len(vp.setCalls)
+			if _, _, err := c.Switch(nil, mm, ac, -1); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(vp.setCalls) - beforePostExc; got != wantCalls {
+				t.Errorf("post-exception resume setRegs calls = %d, want %d", got, wantCalls)
+			}
+		})
+	}
+}
+
+func TestSwitchFSGSBaseThreadSwitchSkipsFullPark(t *testing.T) {
+	cpuid.Initialize()
+	if !hostSupportsFSGSBase() {
+		t.Skip("host CPU lacks FSGSBASE")
+	}
+	fb := newFakeBackend()
+	fb.feats.fsgsbaseSupport = true
+	p := newTestPlatform(t, fb, Options{xsaveLayout: testXsaveLayout(), fpLimit: testFPLimit})
+	limitVPs(p, 1)
+	if !p.fsgsbase {
+		t.Fatal("p.fsgsbase = false, want true")
+	}
+	p.haltAutoResume = true
+	as := newTestAS(t, p)
+	mm := &fakeMM{as: as}
+
+	newCtx := func(fsBase, gsBase uint64) (*Context, *arch.Context64) {
+		ac := arch.New(arch.AMD64)
+		img := make([]byte, testFPLimit+4)
+		copy(img, ac.FloatingPointData().Slice()[:xsaveLegacySize])
+		binary.LittleEndian.PutUint64(img[xsaveOffXstateBV:], xcr0Legacy)
+		*ac.FloatingPointData() = img
+		r := &ac.StateData().Regs
+		r.Rip, r.Rcx, r.Eflags, r.R11 = 0x400000, 0x400000, 0x202, 0x202
+		r.Fs_base, r.Gs_base = fsBase, gsBase
+		return p.NewContext(nil).(*Context), ac
+	}
+	a, acA := newCtx(0x7F0000001000, 0)
+	b, acB := newCtx(0x7F0000002000, 0x7F0000003000)
+
+	var lastFlags uint32
+	var lastTLS, lastGS uint64
+	// Run a first to park VP 0.
+	vp := fb.vps[0]
+	fb.onRun = func(vp *fakeVP, exit []byte) error {
+		comm := p.kernel.commPage(int(vp.index))
+		lastFlags = comm.Flags.Load()
+		lastTLS = comm.TLS
+		lastGS = comm.GSBase
+		comm.Regs[1], comm.Regs[11] = 0x400002, 0x202
+		comm.TLS = 0x7F0000001000
+		comm.GSBase = 0
+		comm.ExitReason.Store(uint32(ExitSyscall))
+		writeStubExit(exit, p.kernel.layout.code()+uint64(p.kernel.x64.Reload))
+		return nil
+	}
+	if _, _, err := a.Switch(nil, mm, acA, -1); err != nil {
+		t.Fatal(err)
+	}
+	// Switch to b: different Fs_base and Gs_base must use flagLoadFSBase |
+	// flagLoadGSBase with ZERO setRegs calls (no 11-reg full park!).
+	beforeB := len(vp.setCalls)
+	fb.onRun = func(vp *fakeVP, exit []byte) error {
+		comm := p.kernel.commPage(int(vp.index))
+		lastFlags = comm.Flags.Load()
+		lastTLS = comm.TLS
+		lastGS = comm.GSBase
+		comm.Regs[1], comm.Regs[11] = 0x400002, 0x202
+		// Guest mutated FS_BASE in Ring 3 via WRFSBASE.
+		comm.TLS = 0x7F0000009000
+		comm.GSBase = 0x7F0000003000
+		comm.ExitReason.Store(uint32(ExitSyscall))
+		writeStubExit(exit, p.kernel.layout.code()+uint64(p.kernel.x64.Reload))
+		return nil
+	}
+	if _, _, err := b.Switch(nil, mm, acB, -1); err != nil {
+		t.Fatal(err)
+	}
+	if len(vp.setCalls) != beforeB {
+		t.Errorf("FSGSBASE thread switch issued %d setRegs calls, want 0", len(vp.setCalls)-beforeB)
+	}
+	if lastFlags != flagLoadFSBase|flagLoadGSBase {
+		t.Errorf("FSGSBASE thread switch flags = %#x, want %#x", lastFlags, flagLoadFSBase|flagLoadGSBase)
+	}
+	if lastTLS != 0x7F0000002000 || lastGS != 0x7F0000003000 {
+		t.Errorf("FSGSBASE loaded (TLS=%#x, GS=%#x), want (0x7F0000002000, 0x7F0000003000)", lastTLS, lastGS)
+	}
+	if got := acB.StateData().Regs.Fs_base; got != 0x7F0000009000 {
+		t.Errorf("guest-mutated Fs_base = %#x, want 0x7F0000009000", got)
+	}
+}
+
+func TestSwitchCancelAfterExitReasonBeforeHLTSetsReloadRIP(t *testing.T) {
+	cpuid.Initialize()
+	fb := newFakeBackend()
+	p := newTestPlatform(t, fb, Options{xsaveLayout: testXsaveLayout(), fpLimit: testFPLimit})
+	p.haltAutoResume = true
+	p.haltExitAtInsn = true
+	limitVPs(p, 1)
+
+	as := newTestAS(t, p)
+	mm := &fakeMM{as: as}
+	ac := arch.New(arch.AMD64)
+	img := make([]byte, testFPLimit+4)
+	copy(img, ac.FloatingPointData().Slice()[:xsaveLegacySize])
+	binary.LittleEndian.PutUint64(img[xsaveOffXstateBV:], xcr0Legacy)
+	*ac.FloatingPointData() = img
+	r := &ac.StateData().Regs
+	r.Rip, r.Rcx, r.Eflags, r.R11 = 0x400000, 0x400000, 0x202, 0x202
+	c := p.NewContext(nil).(*Context)
+
+	stubs := p.kernel.x64
+	code := p.kernel.layout.code()
+	hltSyscallPC := code + uint64(stubs.HltSyscall)
+	reloadPC := code + uint64(stubs.Reload)
+
+	// Simulate a cancel arriving right after MOV [gs:ExitReason], ExitSyscall
+	// and before HLT executes. onStubExit must clear exitPC so the next Switch
+	// explicitly rewrites RIP = reloadVA instead of resuming before HLT.
+	fb.onRun = func(vp *fakeVP, exit []byte) error {
+		comm := p.kernel.commPage(int(vp.index))
+		comm.Regs[1], comm.Regs[11] = 0x400002, 0x202
+		comm.ExitReason.Store(uint32(ExitSyscall))
+		writeCancelExit(exit, 0, hltSyscallPC)
+		return nil
+	}
+	if sig, _, err := c.Switch(nil, mm, ac, -1); err != nil || sig != nil {
+		t.Fatalf("first Switch = (%v, %v), want syscall", sig, err)
+	}
+	vp := fb.vps[0]
+	beforeNext := len(vp.setCalls)
+	fb.onRun = func(vp *fakeVP, exit []byte) error {
+		comm := p.kernel.commPage(int(vp.index))
+		comm.Regs[1], comm.Regs[11] = 0x400004, 0x202
+		comm.ExitReason.Store(uint32(ExitSyscall))
+		writeStubExit(exit, hltSyscallPC)
+		return nil
+	}
+	if sig, _, err := c.Switch(nil, mm, ac, -1); err != nil || sig != nil {
+		t.Fatalf("second Switch = (%v, %v), want syscall", sig, err)
+	}
+	if len(vp.setCalls) == beforeNext {
+		t.Fatalf("second Switch issued 0 setRegs calls after pre-HLT cancel, want RIP reset to %#x", reloadPC)
+	}
+	if got := vp.reg(x64RegRip); got != reloadPC {
+		t.Errorf("second Switch RIP = %#x, want %#x", got, reloadPC)
+	}
+}
+
+func TestProbeHaltAutoResumeShortCircuitsOnHaltedActivityState(t *testing.T) {
+	cpuid.Initialize()
+	fb := newFakeBackend()
+	var probeRuns int
+	fb.onRun = func(vp *fakeVP, exit []byte) error {
+		probeRuns++
+		rip := vp.reg(x64RegRip)
+		// Simulate bare-metal WHP setting HaltSuspend (bit 1) on HLT.
+		fb.setReg(vp.index, x64RegInternalActivity, 2)
+		writeStubExit(exit, rip+1)
+		return nil
+	}
+	p, err := newPlatform(fb, Options{
+		processors:    2,
+		xsaveLayout:   testXsaveLayout(),
+		fpLimit:       testFPLimit,
+		skipHaltProbe: false,
+	})
+	if err != nil {
+		t.Fatalf("newPlatform: %v", err)
+	}
+	defer func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	if probeRuns != 1 {
+		t.Errorf("probe ran %d times on halted activity state, want 1 (immediate short-circuit)", probeRuns)
+	}
+	if p.haltAutoResume {
+		t.Error("haltAutoResume = true on halted activity state, want false")
 	}
 }
