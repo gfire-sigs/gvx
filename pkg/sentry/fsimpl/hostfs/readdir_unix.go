@@ -28,11 +28,6 @@ import (
 	"z.gfire.dev/gvx/internal/xsys/unix"
 )
 
-// direntBufferSize is the buffer size of one getdents call. A larger buffer
-// holds more entries per call, which matters on macOS: its emulation of
-// getdirentries rescans the directory from the start for each call.
-const direntBufferSize = 64 * 1024
-
 var direntBuffers = sync.Pool{New: func() any {
 	b := make([]byte, direntBufferSize)
 	return &b
