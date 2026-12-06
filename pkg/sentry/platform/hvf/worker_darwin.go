@@ -47,6 +47,17 @@ import (
 // a request a moment ago still spins and takes the next request in well under
 // a microsecond. Spinning ends after a bounded budget, so an idle backend
 // burns no CPU.
+//
+// The hand-off spin loops do not call runtime.Gosched. That call moves the
+// goroutine to the global run queue, and wakep can then wake an idle thread
+// with pthread_cond_signal. On the locked thread of a worker, the call also
+// parks that thread until another thread hands a P back. Either costs more
+// than the round trip that the spin protects.
+//
+// A hot caller and a hot worker can thus keep two Ps for a long time. The Go
+// scheduler then runs no timer and no other goroutine on those Ps before
+// sysmon preempts them, which takes 10 milliseconds or more. So each hot side
+// yields one time in each handoffYieldInterval.
 
 const (
 	// workerSpin bounds how long a hot idle worker polls for a request.
@@ -68,6 +79,12 @@ const (
 	// calls) keeps idle heartbeat workloads cold while promoting sustained
 	// syscall bursts within ~0.2ms.
 	handoffBurstThreshold = 16
+	// handoffYieldInterval is the longest time that a hot side keeps its P
+	// without a pass through the Go scheduler. One yield of each side costs
+	// about 25 microseconds together, so this interval keeps the cost near 2%.
+	handoffYieldInterval = time.Millisecond
+	// handoffPolicyRefresh is the interval between two reads of GOMAXPROCS.
+	handoffPolicyRefresh = 10 * time.Millisecond
 )
 
 type handoffPolicy struct {
@@ -76,18 +93,63 @@ type handoffPolicy struct {
 	callerSpin  uint64
 	callerCold  uint64
 	burstWindow uint64
+	// yieldInterval is handoffYieldInterval in counter ticks. Zero means that
+	// a hot side never yields.
+	yieldInterval uint64
 }
 
-var defaultHandoffPolicy = func() handoffPolicy {
-	freq := readCounterFreq()
-	return handoffPolicy{
-		workerSpin:  spinTicks(workerSpin, freq),
-		workerCold:  spinTicks(workerColdSpin, freq),
-		callerSpin:  spinTicks(callerSpin, freq),
-		callerCold:  spinTicks(callerColdSpin, freq),
-		burstWindow: spinTicks(handoffBurstWindow, freq),
+var (
+	// spinHandoffPolicy applies when the Go runtime has two or more Ps, and
+	// parkHandoffPolicy applies when it has one.
+	spinHandoffPolicy = newHandoffPolicy(readCounterFreq(), 2)
+	parkHandoffPolicy = newHandoffPolicy(readCounterFreq(), 1)
+	// activeHandoffPolicy points to one of the two policies.
+	activeHandoffPolicy atomic.Pointer[handoffPolicy]
+	// handoffPolicyChecked is the counter value at the last read of GOMAXPROCS.
+	handoffPolicyChecked atomic.Uint64
+	handoffRefreshTicks  = spinTicks(handoffPolicyRefresh, readCounterFreq())
+)
+
+func init() {
+	activeHandoffPolicy.Store(handoffPolicyFor(runtime.GOMAXPROCS(0)))
+}
+
+func handoffPolicyFor(procs int) *handoffPolicy {
+	if procs < 2 {
+		return &parkHandoffPolicy
 	}
-}()
+	return &spinHandoffPolicy
+}
+
+// refreshHandoffPolicy follows a change of GOMAXPROCS. runtime.GOMAXPROCS takes
+// the scheduler lock, so only one caller in each handoffPolicyRefresh reads it.
+func refreshHandoffPolicy(now uint64) {
+	last := handoffPolicyChecked.Load()
+	if now-last < handoffRefreshTicks || !handoffPolicyChecked.CompareAndSwap(last, now) {
+		return
+	}
+	if p := handoffPolicyFor(runtime.GOMAXPROCS(0)); activeHandoffPolicy.Load() != p {
+		activeHandoffPolicy.Store(p)
+	}
+}
+
+// newHandoffPolicy converts the budgets into counter ticks for a Go runtime
+// with procs Ps. One P never runs the two sides of a hand-off together. A spin
+// then only delays the other side, so the policy has no spin budget.
+func newHandoffPolicy(freqHz uint64, procs int) handoffPolicy {
+	p := handoffPolicy{
+		burstWindow:   spinTicks(handoffBurstWindow, freqHz),
+		yieldInterval: spinTicks(handoffYieldInterval, freqHz),
+	}
+	if procs < 2 {
+		return p
+	}
+	p.workerSpin = spinTicks(workerSpin, freqHz)
+	p.workerCold = spinTicks(workerColdSpin, freqHz)
+	p.callerSpin = spinTicks(callerSpin, freqHz)
+	p.callerCold = spinTicks(callerColdSpin, freqHz)
+	return p
+}
 
 // spinTicks converts a short spin budget into CNTPCT_EL0 counter ticks.
 func spinTicks(d time.Duration, freqHz uint64) uint64 {
@@ -121,7 +183,10 @@ type switchReq struct {
 	// handoffBurstWindow; owned solely by the goroutine executing Switch.
 	burstStreak  uint8
 	lastDoneTick uint64
-	wake         chan struct{}
+	// hotSince is the counter value when the caller last was cold, parked, or
+	// yielded. The goroutine that executes Switch owns it.
+	hotSince uint64
+	wake     chan struct{}
 }
 
 // contextHW is the per-Context backend state.
@@ -170,8 +235,11 @@ type vcpuWorker struct {
 	// burstStreak counts consecutive requests arriving within
 	// handoffBurstWindow; owned solely by the worker thread.
 	burstStreak uint8
-	wake        chan struct{}
-	quit        atomic.Bool
+	// hotSince is the counter value when the worker last was cold, parked, or
+	// yielded. The worker thread owns it.
+	hotSince uint64
+	wake     chan struct{}
+	quit     atomic.Bool
 	// exited is set when the worker thread stops reading requests.
 	exited atomic.Bool
 
@@ -277,13 +345,8 @@ func (w *vcpuWorker) spinWaitRequestFrom(start, budget uint64) bool {
 			return true
 		}
 		cpuYield()
-		if i&63 == 0 {
-			if readSystemCounter()-start >= budget {
-				return false
-			}
-			if i&1023 == 0 {
-				runtime.Gosched()
-			}
+		if i&63 == 0 && readSystemCounter()-start >= budget {
+			return false
 		}
 	}
 }
@@ -295,7 +358,7 @@ func (w *vcpuWorker) spinWaitRequestFrom(start, budget uint64) bool {
 // within handoffBurstWindow (including mid-latency 4us..40us bursts or
 // cold-wake transitions), it promotes to workerSpin (40us).
 func (w *vcpuWorker) nextRequest() *switchReq {
-	return w.nextRequestWith(defaultHandoffPolicy)
+	return w.nextRequestWith(*activeHandoffPolicy.Load())
 }
 
 func (w *vcpuWorker) nextRequestWith(p handoffPolicy) *switchReq {
@@ -314,13 +377,21 @@ func (w *vcpuWorker) nextRequestWith(p handoffPolicy) *switchReq {
 		if w.quit.Load() {
 			return nil
 		}
-		budget := p.workerCold
-		if w.burstStreak >= handoffBurstThreshold {
-			budget = p.workerSpin
-		}
 		now := readSystemCounter()
 		if waitStart == 0 {
 			waitStart = now
+		}
+		budget := p.workerCold
+		if w.burstStreak >= handoffBurstThreshold {
+			budget = p.workerSpin
+			if p.yieldInterval != 0 && now-w.hotSince >= p.yieldInterval {
+				// The budget still counts from now, so a slow yield parks
+				// the worker.
+				w.hotSince = now
+				runtime.Gosched()
+			}
+		} else {
+			w.hotSince = now
 		}
 		if w.spinWaitRequestFrom(now, budget) {
 			waitStart = 0
@@ -331,6 +402,7 @@ func (w *vcpuWorker) nextRequestWith(p handoffPolicy) *switchReq {
 			<-w.wake
 		}
 		w.asleep.Store(false)
+		w.hotSince = readSystemCounter()
 	}
 }
 
@@ -351,13 +423,8 @@ func (r *switchReq) spinWaitDoneFrom(start, budget uint64) bool {
 			return true
 		}
 		cpuYield()
-		if i&63 == 0 {
-			if readSystemCounter()-start >= budget {
-				return false
-			}
-			if i&1023 == 0 {
-				runtime.Gosched()
-			}
+		if i&63 == 0 && readSystemCounter()-start >= budget {
+			return false
 		}
 	}
 }
@@ -368,16 +435,25 @@ func (r *switchReq) spinWaitDoneFrom(start, budget uint64) bool {
 // thread. Once handoffBurstThreshold consecutive quick slices complete within
 // handoffBurstWindow, it promotes to callerSpin (40us) so sustained syscall
 // bursts and multi-thread ping-pong avoid caller-side wakeups.
+//
+// A hot caller yields before it spins in two cases. In the first case it woke
+// the worker: the wake-up usually put the worker goroutine in the run queue of
+// the P of the caller, and the yield hands that P over. In the second case the
+// caller was hot for handoffYieldInterval without a park.
 func (r *switchReq) await(wokeWorker bool) {
-	r.awaitWith(wokeWorker, defaultHandoffPolicy)
+	r.awaitWith(wokeWorker, *activeHandoffPolicy.Load())
 }
 
 func (r *switchReq) awaitWith(wokeWorker bool, p handoffPolicy) {
 	now := readSystemCounter()
+	refreshHandoffPolicy(now)
 	if r.burstStreak > 0 && now-r.lastDoneTick > p.burstWindow {
 		r.burstStreak = 0
 	}
 	hot := r.burstStreak >= handoffBurstThreshold
+	if !hot {
+		r.hotSince = now
+	}
 	if wokeWorker && !hot {
 		if r.done.Load() != 0 {
 			if r.burstStreak < handoffBurstThreshold {
@@ -400,11 +476,18 @@ func (r *switchReq) awaitWith(wokeWorker bool, p handoffPolicy) {
 			r.burstStreak = 0
 		}
 		r.lastDoneTick = end
+		r.hotSince = end
 		return
 	}
 	budget := p.callerCold
 	if hot {
 		budget = p.callerSpin
+		if wokeWorker || (p.yieldInterval != 0 && now-r.hotSince >= p.yieldInterval) {
+			// The budget still counts from now, so a slow yield parks the
+			// caller.
+			r.hotSince = now
+			runtime.Gosched()
+		}
 	}
 	if r.spinWaitDoneFrom(now, budget) {
 		if r.burstStreak < handoffBurstThreshold {
@@ -428,6 +511,7 @@ func (r *switchReq) awaitWith(wokeWorker bool, p handoffPolicy) {
 		r.burstStreak = 0
 	}
 	r.lastDoneTick = end
+	r.hotSince = end
 }
 
 // finish publishes the result of a request.
