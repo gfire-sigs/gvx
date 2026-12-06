@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"strings"
@@ -188,7 +189,13 @@ func (w *Workspace) createFileLocked(rel string, perm, uid, gid uint32) (*os.Fil
 		return nil, entry{}, err
 	}
 	defer w.releasePin(pin)
-	f, err := w.host.openChildAt(pin.h, leaf, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	openPerm := os.FileMode(0o600)
+	var hostPerm uint32
+	if w.permMode == PermHost {
+		hostPerm = sanitizeHostMode(perm, false)
+		openPerm = os.FileMode(hostPerm)
+	}
+	f, err := w.host.openChildAt(pin.h, leaf, os.O_RDWR|os.O_CREATE|os.O_EXCL, openPerm)
 	if err != nil {
 		return nil, entry{}, err
 	}
@@ -198,9 +205,29 @@ func (w *Workspace) createFileLocked(rel string, perm, uid, gid uint32) (*os.Fil
 		_ = w.host.unlinkAt(pin.h, leaf)
 		return nil, entry{}, err
 	}
-	attr := POSIXAttr{Mode: linux.S_IFREG | perm&0o7777, UID: uid, GID: gid}
+	var attr POSIXAttr
 	key := w.keyOf(rel, info)
-	w.putRec(key, attr, rel)
+	if w.permMode == PermHost {
+		// Honor the guest's post-umask creation mode even when the host process
+		// carries a stricter umask (for example host 0022 with guest --umask=0002).
+		if info.perm&0o777 != hostPerm {
+			if cerr := w.host.chmodAt(pin.h, leaf, hostPerm, f); cerr != nil {
+				_ = f.Close()
+				_ = w.host.unlinkAt(pin.h, leaf)
+				return nil, entry{}, cerr
+			}
+			info, err = w.host.fstat(f)
+			if err != nil {
+				_ = f.Close()
+				_ = w.host.unlinkAt(pin.h, leaf)
+				return nil, entry{}, err
+			}
+		}
+		attr = POSIXAttr{Mode: linux.S_IFREG | defaultPerm(info), UID: info.uid, GID: info.gid}
+	} else {
+		attr = POSIXAttr{Mode: linux.S_IFREG | perm&0o7777, UID: uid, GID: gid}
+		w.putRec(key, attr, rel)
+	}
 	parent, name := splitParent(rel)
 	w.setAlt(parent, name, leaf)
 	w.addDirNameLocked(parent, name, leaf)
@@ -305,20 +332,54 @@ func (w *Workspace) mkdir(rel string, mode, uid, gid uint32) error {
 		return err
 	}
 	defer w.releasePin(pin)
-	if err := w.host.mkdirAt(pin.h, leaf); err != nil {
-		return err
-	}
-	key := recKey{kind: kindPath, path: rel}
-	if !w.pathKeys {
-		// mkdir returns no identity, so one stat of the new directory reads it.
+	if w.permMode == PermHost {
+		hostPerm := sanitizeHostMode(mode, true)
+		if err := w.host.mkdirModeAt(pin.h, leaf, hostPerm&0o777); err != nil {
+			return err
+		}
 		info, err := w.host.lstatAt(pin.h, leaf)
 		if err != nil {
 			_ = w.host.rmdirAt(pin.h, leaf)
 			return err
 		}
-		key = w.keyOf(rel, info)
+		// Preserve host-inherited S_ISGID while applying requested directory
+		// permissions and sticky/SGID bits regardless of host process umask.
+		wantPerm := hostPerm | (info.perm & linux.S_ISGID)
+		if info.perm&0o3777 != wantPerm {
+			if cerr := w.host.chmodAt(pin.h, leaf, wantPerm, nil); cerr != nil {
+				// macOS Seatbelt denies file-write-setugid even on directories;
+				// fall back to clearing S_ISGID when only the inherited SGID
+				// bit triggers EPERM so mkdir inside a 2775 directory succeeds.
+				if wantPerm&linux.S_ISGID != 0 && linuxerr.Equals(linuxerr.EPERM, translateHostError(cerr)) {
+					plainPerm := wantPerm &^ linux.S_ISGID
+					if info.perm&0o3777 != plainPerm {
+						cerr = w.host.chmodAt(pin.h, leaf, plainPerm, nil)
+					} else {
+						cerr = nil
+					}
+				}
+				if cerr != nil {
+					_ = w.host.rmdirAt(pin.h, leaf)
+					return cerr
+				}
+			}
+		}
+	} else {
+		if err := w.host.mkdirAt(pin.h, leaf); err != nil {
+			return err
+		}
+		key := recKey{kind: kindPath, path: rel}
+		if !w.pathKeys {
+			// mkdir returns no identity, so one stat of the new directory reads it.
+			info, err := w.host.lstatAt(pin.h, leaf)
+			if err != nil {
+				_ = w.host.rmdirAt(pin.h, leaf)
+				return err
+			}
+			key = w.keyOf(rel, info)
+		}
+		w.putRec(key, POSIXAttr{Mode: linux.S_IFDIR | mode&0o7777, UID: uid, GID: gid}, rel)
 	}
-	w.putRec(key, POSIXAttr{Mode: linux.S_IFDIR | mode&0o7777, UID: uid, GID: gid}, rel)
 	parent, name := splitParent(rel)
 	w.setAlt(parent, name, leaf)
 	w.addDirNameLocked(parent, name, leaf)
@@ -354,16 +415,23 @@ func (w *Workspace) Chown(relPath string, uid, gid uint32) error {
 	return w.setAttr(cleanRel, nil, &uid, &gid)
 }
 
-// setAttr changes virtual attributes. A hard-linked file keeps one set of
-// attributes: all its names share one record, except for an entry without a
-// file identity, where setAttr copies the change to every other recorded path
-// of the same host file.
+// setAttr changes virtual attributes (or host attributes in PermHost mode). A
+// hard-linked file keeps one set of attributes: all its names share one record,
+// except for an entry without a file identity, where setAttr copies the change
+// to every other recorded path of the same host file.
 func (w *Workspace) setAttr(rel string, mode, uid, gid *uint32) error {
+	return w.setAttrWithHandle(rel, mode, uid, gid, nil)
+}
+
+func (w *Workspace) setAttrWithHandle(rel string, mode, uid, gid *uint32, openH *hostHandle) error {
 	w.maybeRefreshMeta(false)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.checkWritableLocked(rel); err != nil {
 		return err
+	}
+	if w.permMode == PermHost {
+		return w.setHostAttrLocked(rel, mode, uid, gid, openH)
 	}
 	e, err := w.lookupLocked(rel)
 	if err != nil {
@@ -421,6 +489,109 @@ func (w *Workspace) setAttr(rel string, mode, uid, gid *uint32) error {
 		}
 	}
 	return nil
+}
+
+// setHostAttrLocked applies mode and owner updates directly to the host entry
+// at rel in PermHost mode. Callers hold w.mu for writing.
+func (w *Workspace) setHostAttrLocked(rel string, mode, uid, gid *uint32, openH *hostHandle) error {
+	e, probe, err := w.lookupProbeLocked(rel)
+	if err != nil {
+		return err
+	}
+	if uid != nil && *uid == math.MaxUint32 {
+		return fs.ErrInvalid
+	}
+	if gid != nil && *gid == math.MaxUint32 {
+		return fs.ErrInvalid
+	}
+	var openFD *os.File
+	if openH != nil && !e.isDir() && !e.isSymlink() {
+		f, aerr := openH.acquire()
+		if aerr != nil {
+			return aerr
+		}
+		defer openH.release()
+		openFD = f
+	}
+	var (
+		dir  hostDirHandle
+		leaf string
+	)
+	if openFD == nil {
+		if rel == "." {
+			dir = w.host.rootDir()
+			leaf = "."
+		} else {
+			pin, perr := w.parentPinLocked(rel)
+			if perr != nil {
+				return perr
+			}
+			defer w.releasePin(pin)
+			dir = pin.h
+			leaf = probe.leaf
+		}
+	}
+	if uid != nil || gid != nil {
+		hostUID, hostGID := -1, -1
+		if uid != nil {
+			hostUID = int(*uid)
+		}
+		if gid != nil {
+			hostGID = int(*gid)
+		}
+		if err := w.host.chownAt(dir, leaf, hostUID, hostGID, openFD); err != nil {
+			return err
+		}
+	}
+	if mode != nil && !e.isSymlink() {
+		hostMode := sanitizeHostMode(*mode, e.isDir())
+		if err := w.host.chmodAt(dir, leaf, hostMode, openFD); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setHandleAttr applies mode and owner updates directly to an open regular
+// file handle in PermHost mode, supporting unlinked open files and O_TMPFILE.
+func (w *Workspace) setHandleAttr(openH *hostHandle, mode, uid, gid *uint32) (hostInfo, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.readOnly {
+		return hostInfo{}, ErrReadOnly
+	}
+	if w.closed || w.closing {
+		return hostInfo{}, os.ErrClosed
+	}
+	if uid != nil && *uid == math.MaxUint32 {
+		return hostInfo{}, fs.ErrInvalid
+	}
+	if gid != nil && *gid == math.MaxUint32 {
+		return hostInfo{}, fs.ErrInvalid
+	}
+	f, err := openH.acquire()
+	if err != nil {
+		return hostInfo{}, err
+	}
+	defer openH.release()
+	if uid != nil || gid != nil {
+		hostUID, hostGID := -1, -1
+		if uid != nil {
+			hostUID = int(*uid)
+		}
+		if gid != nil {
+			hostGID = int(*gid)
+		}
+		if err := w.host.chownAt(0, "", hostUID, hostGID, f); err != nil {
+			return hostInfo{}, err
+		}
+	}
+	if mode != nil {
+		if err := w.host.chmodAt(0, "", sanitizeHostMode(*mode, false), f); err != nil {
+			return hostInfo{}, err
+		}
+	}
+	return w.host.fstat(f)
 }
 
 // propagateLinkAttrLocked copies attr to every other recorded path that names
@@ -499,9 +670,11 @@ func (w *Workspace) symlink(target, rel string, uid, gid uint32) error {
 	if _, ok := w.canMaterializeSymlinkLocked(rel, leaf, target); ok {
 		if err := w.materializeSymlinkLocked(target, rel, leaf, uid, gid); err == nil {
 			return nil
-		} else if !errors.Is(err, errFallbackVirtual) {
+		} else if w.permMode == PermHost || !errors.Is(err, errFallbackVirtual) {
 			return err
 		}
+	} else if w.permMode == PermHost {
+		return ErrPathTraversal
 	}
 	if err := w.checkMetaRoom(recKey{}); err != nil {
 		return err
@@ -542,6 +715,9 @@ func (w *Workspace) materializeSymlinkLocked(target, rel, leaf string, uid, gid 
 			return fs.ErrExist
 		}
 		if _, ok := w.canMaterializeSymlinkLocked(rel, leaf, target); !ok {
+			if w.permMode == PermHost {
+				return ErrPathTraversal
+			}
 			return errFallbackVirtual
 		}
 		pin, err := w.parentFreshPinLocked(rel)
@@ -550,12 +726,12 @@ func (w *Workspace) materializeSymlinkLocked(target, rel, leaf string, uid, gid 
 		}
 		defer w.releasePin(pin)
 		if err := w.host.symlinkAt(pin.h, leaf, target); err != nil {
-			if isSymlinkFallbackError(err) && len(leaf) <= maxFilenameLen {
+			if w.permMode != PermHost && isSymlinkFallbackError(err) && len(leaf) <= maxFilenameLen {
 				return errFallbackVirtual
 			}
 			return err
 		}
-		if uid != 0 || gid != 0 {
+		if w.permMode != PermHost && (uid != 0 || gid != 0) {
 			info, lerr := w.host.lstatAt(pin.h, leaf)
 			if lerr != nil {
 				_ = w.host.unlinkAt(pin.h, leaf)

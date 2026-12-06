@@ -228,6 +228,14 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 			seccomp.AnyValue{},
 			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW),
 		})
+		// hostfs updates host permission bits in PermHost mode via fchmodat2
+		// without following symbolic links.
+		rules.Add(unix.SYS_FCHMODAT2, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW),
+		})
 	}
 	if volumes && !hostDirs {
 		// An ext4lite volume holds an exclusive lock on its image file. The

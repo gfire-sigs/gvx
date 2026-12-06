@@ -541,7 +541,7 @@ func (s *Sandbox) createInitialGuestProcess(ctx context.Context, sctx, sctxWithR
 		Credentials:          procCreds,
 		FDTable:              fdTable,
 		MountNamespace:       mntns,
-		Umask:                0o022,
+		Umask:                s.initialUmask(),
 		Limits:               ls,
 		MaxSymlinkTraversals: linux.MaxSymlinkTraversals,
 		UTSNamespace:         k.RootUTSNamespace(),
@@ -568,6 +568,13 @@ func (s *Sandbox) createInitialGuestProcess(ctx context.Context, sctx, sctxWithR
 		tty.startPump()
 	}
 	return tg, cleanupStdio, nil
+}
+
+func (s *Sandbox) initialUmask() uint {
+	if s.cfg.Umask != nil {
+		return uint(*s.cfg.Umask)
+	}
+	return 0o022
 }
 
 func (s *Sandbox) initialWorkingDir() string {

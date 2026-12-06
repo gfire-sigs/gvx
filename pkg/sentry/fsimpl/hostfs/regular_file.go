@@ -172,6 +172,11 @@ func (fd *regularFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Stat
 		return linux.Statx{}, translateHostError(err)
 	}
 	e.info = info
+	if d.fs.ws.permMode == PermHost {
+		e.attr.Mode = e.attr.Mode&linux.S_IFMT | defaultPerm(info)
+		e.attr.UID = info.uid
+		e.attr.GID = info.gid
+	}
 	return d.inode.statxFor(e, d.fs.devMinor), nil
 }
 
@@ -299,7 +304,7 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 	if n > 0 {
 		if mode := uint32(ino.mode()); clearSUIDAndSGID(mode) != mode {
 			m := clearSUIDAndSGID(mode) & 0o7777
-			if err := d.setAttr(&m, nil, nil); err != nil {
+			if err := d.setAttr(&m, nil, nil, fd.h); err != nil {
 				return 0, offset, err
 			}
 			_ = d.refresh()

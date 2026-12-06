@@ -17,6 +17,7 @@
 package hostfs
 
 import (
+	"fmt"
 	"os"
 	"sync"
 	"time"
@@ -190,9 +191,60 @@ func statToHostInfo(st *unix.Stat_t) hostInfo {
 		blocks: st.Blocks,
 		nlink:  uint32(st.Nlink),
 		perm:   st.Mode & 0o7777,
+		uid:    st.Uid,
+		gid:    st.Gid,
 		atime:  time.Unix(int64(st.Atim.Sec), int64(st.Atim.Nsec)),
 		mtime:  time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec)),
 		ctime:  time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec)),
 		btime:  time.Unix(int64(st.Btim.Sec), int64(st.Btim.Nsec)),
 	}
+}
+
+func (h *hostRoot) chmodAt(dir hostDirHandle, name string, mode uint32, openFD *os.File) error {
+	mode &= 0o7777
+	if openFD != nil {
+		if err := withFileFD(openFD, func(fd int) error {
+			return retryEINTR(func() error { return unix.Fchmod(fd, mode) })
+		}); err != nil {
+			return fmt.Errorf("hostfs: fchmod: %w", err)
+		}
+		return nil
+	}
+	if name == "." {
+		if err := retryEINTR(func() error { return unix.Fchmod(int(dir), mode) }); err != nil {
+			return fmt.Errorf("hostfs: chmod %q: %w", name, err)
+		}
+		return nil
+	}
+	if err := checkChildName(name); err != nil {
+		return err
+	}
+	if err := retryEINTR(func() error { return unix.Fchmodat(int(dir), name, mode, unix.AT_SYMLINK_NOFOLLOW) }); err != nil {
+		return fmt.Errorf("hostfs: chmod %q: %w", name, err)
+	}
+	return nil
+}
+
+func (h *hostRoot) chownAt(dir hostDirHandle, name string, uid, gid int, openFD *os.File) error {
+	if openFD != nil {
+		if err := withFileFD(openFD, func(fd int) error {
+			return retryEINTR(func() error { return unix.Fchown(fd, uid, gid) })
+		}); err != nil {
+			return fmt.Errorf("hostfs: fchown: %w", err)
+		}
+		return nil
+	}
+	if name == "." {
+		if err := retryEINTR(func() error { return unix.Fchown(int(dir), uid, gid) }); err != nil {
+			return fmt.Errorf("hostfs: chown %q: %w", name, err)
+		}
+		return nil
+	}
+	if err := checkChildName(name); err != nil {
+		return err
+	}
+	if err := retryEINTR(func() error { return unix.Fchownat(int(dir), name, uid, gid, unix.AT_SYMLINK_NOFOLLOW) }); err != nil {
+		return fmt.Errorf("hostfs: chown %q: %w", name, err)
+	}
+	return nil
 }

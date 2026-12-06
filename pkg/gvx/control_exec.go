@@ -369,7 +369,7 @@ func (s *Sandbox) handleExecStart(ctx context.Context, stream *control.Stream, r
 		Credentials:          procCreds,
 		FDTable:              fdTable,
 		MountNamespace:       mntns,
-		Umask:                0o022,
+		Umask:                s.initialUmask(),
 		Limits:               ls,
 		MaxSymlinkTraversals: linux.MaxSymlinkTraversals,
 		UTSNamespace:         k.RootUTSNamespace(),

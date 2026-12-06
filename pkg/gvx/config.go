@@ -422,8 +422,15 @@ type Config struct {
 
 	// WorkspaceSymlinkMode selects how hostfs stores guest-created symbolic
 	// links inside WorkspacePath. Valid only when WorkspacePath is set. Empty
-	// defaults to SymlinkVirtual.
+	// defaults to SymlinkVirtual (or SymlinkContained when WorkspacePermMode
+	// is HostPermHost).
 	WorkspaceSymlinkMode SymlinkMode
+
+	// WorkspacePermMode selects how hostfs persists permissions and ownership
+	// inside WorkspacePath. Valid only when WorkspacePath is set. Empty
+	// defaults to HostPermVirtual. HostPermHost is unsupported on Windows and
+	// cannot be combined with WorkspaceMetaDir or SymlinkVirtual.
+	WorkspacePermMode HostPermMode
 
 	// Mounts lists extra guest mounts: bind mounts of host directories, named
 	// volumes, and tmpfs mounts. WorkspacePath and WorkspaceReadOnly stay the
@@ -472,6 +479,11 @@ type Config struct {
 	// "uid:gid". The sandbox resolves names in the /etc/passwd and /etc/group
 	// of the guest. The empty string means the image User, and then root.
 	User string
+
+	// Umask sets the initial file mode creation mask (0..0777) for the initial
+	// guest process and control-socket exec processes. A nil pointer defaults
+	// to 0022.
+	Umask *uint32
 
 	// Hostname is the hostname of the guest. The default is "gvx".
 	Hostname string
@@ -802,6 +814,9 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	if _, _, _, err := splitUserSpec(c.User); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
+	if c.Umask != nil && *c.Umask > 0o777 {
+		return fmt.Errorf("%w: Umask %#o out of range [0, 0777]", ErrInvalidConfig, *c.Umask)
+	}
 	if c.Name != "" && !containerNamePattern.MatchString(c.Name) {
 		return fmt.Errorf("%w: invalid container name %q (want [a-zA-Z0-9][a-zA-Z0-9_.-]+)", ErrInvalidConfig, c.Name)
 	}
@@ -905,4 +920,22 @@ func parseBareIPAddr(raw string) (netip.Addr, error) {
 		return netip.Addr{}, errors.New("want a bare IP literal without port or zone")
 	}
 	return addr.Unmap(), nil
+}
+
+// ParseUmask parses an octal file mode creation mask in [0000, 0777].
+func ParseUmask(spec string) (uint32, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return 0, errors.New("umask must not be empty")
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '7' {
+			return 0, fmt.Errorf("invalid umask %q (want octal 0000..0777)", spec)
+		}
+	}
+	v, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || v > 0o777 {
+		return 0, fmt.Errorf("invalid umask %q (want octal 0000..0777)", spec)
+	}
+	return uint32(v), nil
 }

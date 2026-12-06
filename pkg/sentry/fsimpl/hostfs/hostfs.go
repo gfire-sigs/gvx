@@ -291,6 +291,10 @@ type Workspace struct {
 	// symlinkMode selects whether eligible guest symlinks materialize on the
 	// host filesystem. Never changes after initWorkspace returns.
 	symlinkMode SymlinkMode
+	// permMode selects whether POSIX permissions and ownership live in
+	// .gvx_meta (PermVirtual) or directly on the host filesystem (PermHost).
+	// Never changes after initWorkspace returns.
+	permMode PermMode
 }
 
 type workspaceOptions struct {
@@ -335,6 +339,8 @@ type workspaceOptions struct {
 	metaDirResolved bool
 	// symlinkMode configures how guest-created symbolic links are stored.
 	symlinkMode SymlinkMode
+	// permMode configures how file permissions and ownership are persisted.
+	permMode PermMode
 	// ignoreMeta disables .gvx_meta loading, hiding, locking, and polling.
 	ignoreMeta bool
 }
@@ -361,10 +367,20 @@ type OpenOptions struct {
 	MetaDir string
 
 	// SymlinkMode selects how guest-created symbolic links are stored. Empty
-	// defaults to SymlinkVirtual. SymlinkContained materializes eligible
-	// relative symlinks on Unix hosts and falls back to virtual records for
-	// non-eligible targets and on Windows. Unsupported for single-file mounts.
+	// defaults to SymlinkVirtual (or SymlinkContained when PermMode is
+	// PermHost). SymlinkContained materializes eligible relative symlinks on
+	// Unix hosts and falls back to virtual records for non-eligible targets
+	// and on Windows when PermMode is PermVirtual. Unsupported for single-file
+	// mounts.
 	SymlinkMode SymlinkMode
+
+	// PermMode selects how file permissions and ownership are persisted. Empty
+	// defaults to PermVirtual. PermHost writes modes and ownership directly to
+	// the host Unix filesystem without reading or writing .gvx_meta, implies
+	// IgnoreMeta, and defaults SymlinkMode to SymlinkContained. Unsupported on
+	// Windows and single-file mounts, and cannot be combined with MetaDir or
+	// SymlinkVirtual.
+	PermMode PermMode
 
 	// RestoreMode preserves unlinked ephemeral backing files during startup so
 	// CompleteRestore can reattach open unlinked inodes.
@@ -408,6 +424,7 @@ func OpenWorkspaceWithOptions(hostPath string, opts OpenOptions) (*Workspace, er
 		restoreMode: opts.RestoreMode,
 		metaDir:     opts.MetaDir,
 		symlinkMode: opts.SymlinkMode,
+		permMode:    opts.PermMode,
 		ignoreMeta:  opts.IgnoreMeta,
 	})
 }
@@ -531,10 +548,32 @@ func resolveExternalMetaDir(hostAbs, metaDir string) (string, error) {
 }
 
 func openWorkspace(hostPath string, readOnly bool, opts workspaceOptions) (*Workspace, error) {
+	permMode, err := parsePermMode(opts.permMode)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := parseSymlinkMode(opts.symlinkMode); err != nil {
 		return nil, err
 	}
-	if opts.ignoreMeta {
+	hostOS := opts.hostOS
+	if hostOS == "" {
+		hostOS = runtime.GOOS
+	}
+	if permMode == PermHost {
+		if hostOS == "windows" {
+			return nil, errors.New("hostfs: PermHost is unsupported on Windows")
+		}
+		if opts.metaDir != "" {
+			return nil, errors.New("hostfs: PermHost cannot be combined with MetaDir")
+		}
+		if opts.symlinkMode == SymlinkVirtual {
+			return nil, errors.New("hostfs: PermHost cannot be combined with SymlinkVirtual")
+		}
+		if opts.symlinkMode == "" {
+			opts.symlinkMode = SymlinkContained
+		}
+		opts.ignoreMeta = true
+	} else if opts.ignoreMeta {
 		if !readOnly {
 			return nil, errors.New("hostfs: IgnoreMeta requires ReadOnly")
 		}
@@ -552,6 +591,9 @@ func openWorkspace(hostPath string, readOnly bool, opts workspaceOptions) (*Work
 	if fi, serr := os.Stat(absPath); serr == nil && fi.Mode().IsRegular() {
 		if opts.metaDir != "" {
 			return nil, fmt.Errorf("hostfs: MetaDir is unsupported for single-file mount %q", hostPath)
+		}
+		if opts.permMode != "" {
+			return nil, fmt.Errorf("hostfs: PermMode is unsupported for single-file mount %q", hostPath)
 		}
 		if opts.symlinkMode != "" {
 			return nil, fmt.Errorf("hostfs: SymlinkMode is unsupported for single-file mount %q", hostPath)
@@ -621,22 +663,46 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 	if err != nil {
 		return nil, fmt.Errorf("hostfs: stat workspace root %q: %w", absPath, err)
 	}
+	hostOS := opts.hostOS
+	if hostOS == "" {
+		hostOS = runtime.GOOS
+	}
+	permMode, err := parsePermMode(opts.permMode)
+	if err != nil {
+		return nil, err
+	}
+	if permMode == PermHost {
+		if hostOS == "windows" {
+			return nil, errors.New("hostfs: PermHost is unsupported on Windows")
+		}
+		if single != "" {
+			return nil, fmt.Errorf("hostfs: PermMode is unsupported for single-file mount %q", absPath)
+		}
+		if opts.metaDir != "" {
+			return nil, errors.New("hostfs: PermHost cannot be combined with MetaDir")
+		}
+		if opts.symlinkMode == SymlinkVirtual {
+			return nil, errors.New("hostfs: PermHost cannot be combined with SymlinkVirtual")
+		}
+		if opts.symlinkMode == "" {
+			opts.symlinkMode = SymlinkContained
+		}
+		opts.ignoreMeta = true
+	}
 	var caps WorkspaceCaps
 	if opts.caps != nil {
 		caps = *opts.caps
 	} else {
-		// The probe of a writable workspace creates files. A single-file
-		// workspace must not write into the directory of the user.
-		caps = platformCaps(host, readOnly || single != "")
-		probeFileIDs(host, rootInfo, readOnly || single != "", &caps)
+		// The probe of a writable virtual workspace creates temporary files. A
+		// read-only, single-file, or PermHost workspace must not create probe
+		// files in the mounted directory (such as a shared NFS tree).
+		noWriteProbe := readOnly || single != "" || permMode == PermHost
+		caps = platformCaps(host, noWriteProbe)
+		probeFileIDs(host, rootInfo, noWriteProbe, &caps)
 	}
 	if single != "" {
 		// The attributes of the guest stay in memory.
 		caps.NativeXattr = false
-	}
-	hostOS := opts.hostOS
-	if hostOS == "" {
-		hostOS = runtime.GOOS
 	}
 	symlinkMode, err := parseSymlinkMode(opts.symlinkMode)
 	if err != nil {
@@ -675,6 +741,7 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 		dirTimes:         make(map[recKey]int64),
 		single:           single,
 		symlinkMode:      symlinkMode,
+		permMode:         permMode,
 		orphans:          orphanCollector{dirsPerStep: opts.orphanDirsPerStep},
 	}
 	if opts.metaDir != "" {
@@ -792,6 +859,11 @@ func (w *Workspace) MetaDir() string {
 // SymlinkMode returns the effective symbolic link storage mode of the workspace.
 func (w *Workspace) SymlinkMode() SymlinkMode {
 	return w.symlinkMode
+}
+
+// PermMode returns the effective permission storage mode of the workspace.
+func (w *Workspace) PermMode() PermMode {
+	return w.permMode
 }
 
 // ReadOnly reports whether the workspace mount disallows mutations.

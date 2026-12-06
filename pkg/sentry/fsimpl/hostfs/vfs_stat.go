@@ -64,7 +64,7 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, mnt *vfs.
 	if err := d.applyTruncateStat(opts, e, h); err != nil {
 		return err
 	}
-	if err := d.applyModeAndOwnerStat(opts, e); err != nil {
+	if err := d.applyModeAndOwnerStat(opts, e, h); err != nil {
 		return err
 	}
 	if err := d.applyTimestampStat(&opts.Stat); err != nil {
@@ -91,7 +91,7 @@ func (d *dentry) applyTruncateStat(opts *vfs.SetStatOptions, e entry, h *hostHan
 	return d.inode.truncate(d, h, int64(opts.Stat.Size))
 }
 
-func (d *dentry) applyModeAndOwnerStat(opts *vfs.SetStatOptions, e entry) error {
+func (d *dentry) applyModeAndOwnerStat(opts *vfs.SetStatOptions, e entry, h *hostHandle) error {
 	stat := &opts.Stat
 	var mode, uid, gid *uint32
 	if stat.Mask&linux.STATX_MODE != 0 {
@@ -105,16 +105,19 @@ func (d *dentry) applyModeAndOwnerStat(opts *vfs.SetStatOptions, e entry) error 
 		gid = &stat.GID
 	}
 	if opts.ClearPrivs && !d.inode.isDir() {
-		m := clearSUIDAndSGID(uint32(e.attr.Mode)) & 0o7777
+		curMode := uint32(e.attr.Mode)
 		if mode != nil {
-			m = clearSUIDAndSGID(*mode|e.attr.Mode&linux.S_IFMT) & 0o7777
+			m := clearSUIDAndSGID(*mode|curMode&linux.S_IFMT) & 0o7777
+			mode = &m
+		} else if cleared := clearSUIDAndSGID(curMode); cleared != curMode {
+			m := cleared & 0o7777
+			mode = &m
 		}
-		mode = &m
 	}
 	if mode == nil && uid == nil && gid == nil {
 		return nil
 	}
-	return d.setAttr(mode, uid, gid)
+	return d.setAttr(mode, uid, gid, h)
 }
 
 func (d *dentry) applyTimestampStat(stat *linux.Statx) error {
@@ -149,14 +152,44 @@ func (d *dentry) isDead() bool {
 	return d.dead
 }
 
-// setAttr changes virtual attributes. A dentry that no longer has a name
-// updates only the inode snapshot that open files see.
-func (d *dentry) setAttr(mode, uid, gid *uint32) error {
+// setAttr changes virtual attributes, or host attributes in PermHost mode. A
+// dentry that no longer has a name updates the open handle (in PermHost mode)
+// and the inode snapshot that open files see.
+func (d *dentry) setAttr(mode, uid, gid *uint32, h *hostHandle) error {
 	if !d.isDead() {
-		if err := d.fs.ws.setAttr(d.path(), mode, uid, gid); err != nil {
+		rel := d.path()
+		hostMut := d.fs.ws.permMode == PermHost
+		if hostMut && !d.inode.isDir() {
+			d.inode.guestBegin()
+		}
+		err := d.fs.ws.setAttrWithHandle(rel, mode, uid, gid, h)
+		if hostMut && !d.inode.isDir() {
+			if h != nil {
+				h.guestEnd(d.inode)
+			} else {
+				d.inode.guestEndPath(rel)
+			}
+		}
+		if err != nil {
 			return translateHostError(err)
 		}
 		d.inode.invalidateMeta()
+		return nil
+	}
+	if d.fs.ws.permMode == PermHost && h != nil {
+		d.inode.guestBegin()
+		info, err := d.fs.ws.setHandleAttr(h, mode, uid, gid)
+		h.guestEnd(d.inode)
+		if err != nil {
+			return translateHostError(err)
+		}
+		d.inode.attrMu.Lock()
+		d.inode.cur.info = info
+		d.inode.cur.attr.Mode = d.inode.cur.attr.Mode&linux.S_IFMT | defaultPerm(info)
+		d.inode.cur.attr.UID = info.uid
+		d.inode.cur.attr.GID = info.gid
+		d.inode.cur.attr.Ctime = info.ctime.UnixNano()
+		d.inode.attrMu.Unlock()
 		return nil
 	}
 	d.inode.attrMu.Lock()

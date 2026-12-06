@@ -115,6 +115,9 @@ func (w *Workspace) createTmp(parentRel string, perm, uid, gid uint32, linkable 
 				_ = f.Close()
 				return nil, entry{}, "", err
 			}
+			if w.permMode == PermHost {
+				attr = POSIXAttr{Mode: linux.S_IFREG | sanitizeHostMode(perm, false), UID: info.uid, GID: info.gid}
+			}
 			return w.wrapLocked("", f, os.O_RDWR), entry{attr: attr, info: info}, "", nil
 		}
 		if !anonUnsupported(err) {
@@ -147,6 +150,9 @@ func (w *Workspace) createTmp(parentRel string, perm, uid, gid uint32, linkable 
 			_ = w.host.unlink(hostPath)
 		}
 		return nil, entry{}, "", err
+	}
+	if w.permMode == PermHost {
+		attr = POSIXAttr{Mode: linux.S_IFREG | sanitizeHostMode(perm, false), UID: info.uid, GID: info.gid}
 	}
 	registered := ""
 	if leaf != "" {
@@ -208,6 +214,18 @@ func (w *Workspace) linkTmp(t *tmpFile, rel string, attr POSIXAttr) error {
 	dst, leaf, err := w.createTargetLocked(rel)
 	if err != nil {
 		return err
+	}
+	if w.permMode == PermHost {
+		oldDir := t.parent.path()
+		oldPin, perr := w.acquirePin(oldDir)
+		if perr != nil {
+			return perr
+		}
+		cerr := w.host.chmodAt(oldPin.h, t.leaf, sanitizeHostMode(attr.Mode, false), nil)
+		w.releasePin(oldPin)
+		if cerr != nil {
+			return cerr
+		}
 	}
 	if err := w.host.rename(oldHost, dst); err != nil {
 		return err

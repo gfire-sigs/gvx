@@ -257,6 +257,19 @@ func (w *Workspace) xattrSet(t xattrTarget, name string, value []byte, flags uin
 	if err := w.checkXattrWritableLocked(); err != nil {
 		return err
 	}
+	if w.permMode == PermHost {
+		if !w.nativeXattrFor(t.ino, name) {
+			return linuxerr.EOPNOTSUPP
+		}
+		err := w.nativeSetXattr(t, name, value, flags)
+		if err == nil {
+			return nil
+		}
+		if xattrRefused(err) {
+			return linuxerr.EOPNOTSUPP
+		}
+		return nativeXattrError(err)
+	}
 	cur := w.metaXattrsLocked(t)
 	if _, inMeta := cur[name]; !inMeta && w.nativeXattrFor(t.ino, name) {
 		err := w.nativeSetXattr(t, name, value, flags)
@@ -281,6 +294,22 @@ func (w *Workspace) xattrRemove(t xattrTarget, name string) error {
 	defer w.mu.Unlock()
 	if err := w.checkXattrWritableLocked(); err != nil {
 		return err
+	}
+	if w.permMode == PermHost {
+		if !w.nativeXattrFor(t.ino, name) {
+			return linuxerr.EOPNOTSUPP
+		}
+		err := w.nativeRemoveXattr(t, name)
+		switch {
+		case err == nil:
+			return nil
+		case nativeXattrNoData(err):
+			return linuxerr.ENODATA
+		case xattrRefused(err):
+			return linuxerr.EOPNOTSUPP
+		default:
+			return nativeXattrError(err)
+		}
 	}
 	removed := false
 	if next, err := removeXattrMap(w.metaXattrsLocked(t), name); err == nil {

@@ -235,6 +235,44 @@ func TestEmbedderRulesAllowUtimensatForHostDirsOnly(t *testing.T) {
 	}
 }
 
+func fchmodat2ArgReprs(t *testing.T, rules seccomp.SyscallRules, arg int) []string {
+	t.Helper()
+	var out []string
+	if err := rules.ForSingleArgument(unix.SYS_FCHMODAT2, arg, func(vm seccomp.ValueMatcher) error {
+		out = append(out, reprOf(vm))
+		return nil
+	}); err != nil {
+		t.Fatalf("ForSingleArgument(SYS_FCHMODAT2, %d): %v", arg, err)
+	}
+	return out
+}
+
+// TestEmbedderRulesAllowFchmodat2ForHostDirsOnly verifies that embedderRules
+// permits fchmodat2(AT_SYMLINK_NOFOLLOW) on non-negative descriptors only when
+// hostDirs is true.
+func TestEmbedderRulesAllowFchmodat2ForHostDirsOnly(t *testing.T) {
+	if embedderRules(Config{}, false, false).Has(unix.SYS_FCHMODAT2) {
+		t.Fatal("embedderRules(hostDirs=false, volumes=false) must not allow fchmodat2")
+	}
+	if embedderRules(Config{}, false, true).Has(unix.SYS_FCHMODAT2) {
+		t.Fatal("embedderRules(hostDirs=false, volumes=true) must not allow fchmodat2")
+	}
+
+	rules := embedderRules(Config{}, true, false)
+	if !rules.Has(unix.SYS_FCHMODAT2) {
+		t.Fatal("embedderRules(hostDirs=true, volumes=false) lacks fchmodat2")
+	}
+	for _, r := range fchmodat2ArgReprs(t, rules, 0) {
+		if r != reprOf(seccomp.NonNegativeFD{}) {
+			t.Fatalf("fchmodat2 dirfd matcher = %q, want NonNegativeFD", r)
+		}
+	}
+	flags := fchmodat2ArgReprs(t, rules, 3)
+	if len(flags) != 1 || !containsRepr(flags, seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW)) {
+		t.Fatalf("fchmodat2 flags matchers = %v, want only AT_SYMLINK_NOFOLLOW", flags)
+	}
+}
+
 // TestEmbedderRulesAllowHelperChildReapAndKillForUnixForwardsOnly verifies that
 // pre-lockdown helper reaping and forced-kill syscalls are added only when
 // UnixForwards or extension helpers are configured, never open new pidfds, and

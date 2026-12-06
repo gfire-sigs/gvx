@@ -325,3 +325,53 @@ func TestRunFlagsMountVolumeSizeAndEphemeral(t *testing.T) {
 		}
 	}
 }
+
+func TestRunFlagsUmaskAndHostfsMountOptions(t *testing.T) {
+	rcDefault, _, done, stderr := parse(t, "-image=x")
+	if done {
+		t.Fatalf("parse default ended: %s", stderr)
+	}
+	if rcDefault.cfg.Umask != nil {
+		t.Fatalf("default Umask = %v, want nil", *rcDefault.cfg.Umask)
+	}
+
+	rc, _, done, stderr := parse(t,
+		"--umask=0002",
+		"--mount", "type=bind,src=/tmp/shared,dst=/shared,perms=host",
+		"--mount", "type=bind,src=/tmp/virt,dst=/virt,meta-dir=/tmp/meta",
+		"-image=x",
+	)
+	if done {
+		t.Fatalf("parse --umask=0002 ended: %s", stderr)
+	}
+	if rc.cfg.Umask == nil || *rc.cfg.Umask != 0o002 {
+		t.Fatalf("Umask = %v, want 0002", rc.cfg.Umask)
+	}
+	wantMounts := []gvx.Mount{
+		{Kind: gvx.MountBind, HostPath: "/tmp/shared", GuestPath: "/shared", PermMode: gvx.HostPermHost},
+		{Kind: gvx.MountBind, HostPath: "/tmp/virt", GuestPath: "/virt", MetaDir: "/tmp/meta"},
+	}
+	if !reflect.DeepEqual(rc.cfg.Mounts, wantMounts) {
+		t.Fatalf("Mounts = %+v, want %+v", rc.cfg.Mounts, wantMounts)
+	}
+
+	rcHost, _, done, stderr := parse(t, "--umask=host", "-image=x")
+	if done {
+		t.Fatalf("parse --umask=host ended: %s", stderr)
+	}
+	if rcHost.cfg.Umask == nil || *rcHost.cfg.Umask != hostProcessUmask() {
+		t.Fatalf("Umask(host) = %v, want %#o", rcHost.cfg.Umask, hostProcessUmask())
+	}
+
+	for _, args := range [][]string{
+		{"--umask=", "-image=x"},
+		{"--umask=0888", "-image=x"},
+		{"--umask=1000", "-image=x"},
+		{"--mount", "type=bind,src=/a,dst=/a,perms=host,meta-dir=/m", "-image=x"},
+	} {
+		_, code, badDone, _ := parse(t, args...)
+		if !badDone || code != 2 {
+			t.Fatalf("parse(%v) = (code=%d, done=%v), want usage error 2", args, code, badDone)
+		}
+	}
+}
