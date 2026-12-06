@@ -428,15 +428,15 @@ A checkpoint stores the CPU features of the guest. `rungvx restore` refuses a ho
 | `portable` | Both | `x86-64-v2` on `amd64` and `armv8.0` on `arm64`. |
 | `x86-64-v2` | `amd64` | Level 2 of the x86-64 psABI (SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, and CMPXCHG16B) plus AES and PCLMULQDQ. XSAVE and AVX stay hidden. |
 | `x86-64-v3` | `amd64` | `x86-64-v2` plus AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, and XSAVE. XCR0 reports x87, SSE, and AVX state only. |
-| `armv8.0` | `arm64` | `fp`, `asimd`, `aes`, `pmull`, `sha1`, `sha2`, and `crc32`. |
+| `armv8.0` | `arm64` | The first `arm64` phones (Cortex-A53 and Cortex-A57, 2014): `fp`, `asimd`, `aes`, `pmull`, `sha1`, `sha2`, and `crc32`. |
 | `armv8.1` | `arm64` | `armv8.0` plus `atomics` and `asimdrdm`. |
-| `armv8.2` | `arm64` | `armv8.1` plus `dcpop`. |
+| `armv8.2` | `arm64` | The first Armv8.2 phones (Cortex-A55 and Cortex-A75, 2018): `armv8.1` plus `fphp`, `asimdhp`, `lrcpc`, `dcpop`, and `asimddp`. |
 
 | Rule | Behavior |
 | :--- | :--- |
 | **Allowlist** | A profile hides every feature outside its baseline. Hidden features include AVX-512, SHA-NI, RDRAND, the hypervisor bit, and SVE. |
-| **Common features** | Each profile keeps the cryptography and checksum features that current CPUs share. These features are AES and PCLMULQDQ on `amd64`, and AES, PMULL, SHA1, SHA2, and CRC32 on `arm64`. |
-| **Unsupported hosts** | A host without the common features satisfies no profile. Examples are Intel CPUs before Westmere and the Raspberry Pi 4. |
+| **Common features** | An `amd64` profile keeps AES and PCLMULQDQ, which CPUs share since Intel Westmere and AMD Bulldozer. An `arm64` profile keeps the features of the first phones of its Arm version, although the Arm architecture leaves several of them optional. |
+| **Unsupported hosts** | A host without the common features satisfies no profile. Examples are Intel CPUs before Westmere and the Raspberry Pi 4. An Armv8.2 host without `asimddp` or `lrcpc` can use `armv8.1`. |
 | **Host below the profile** | `rungvx run` exits with status `2` and names the absent features. |
 | **Other architecture** | `rungvx run` exits with status `2` for an `arm64` profile on `amd64`, and the reverse. |
 | **Restore** | `rungvx restore` has no `--cpu-profile` flag. The restored guest keeps the features of its bundle. |

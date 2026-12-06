@@ -95,7 +95,13 @@ func TestRestrictToProfileHidesFeaturesOutsideBaseline(t *testing.T) {
 	}{
 		{"armv8.0", armv80HWCap1, armv80Features},
 		{"armv8.1", armv80HWCap1 | HWCAP_ATOMICS | HWCAP_ASIMDRDM, slices.Concat(armv80Features, []string{"atomics", "asimdrdm"})},
-		{"armv8.2", armv80HWCap1 | HWCAP_ATOMICS | HWCAP_ASIMDRDM | HWCAP_DCPOP, slices.Concat(armv80Features, []string{"atomics", "asimdrdm", "dcpop"})},
+		{
+			"armv8.2",
+			armv80HWCap1 | HWCAP_ATOMICS | HWCAP_ASIMDRDM | HWCAP_DCPOP | HWCAP_FPHP | HWCAP_ASIMDHP | HWCAP_ASIMDDP | HWCAP_LRCPC,
+			// The order and the names match /proc/cpuinfo of a Cortex-A75
+			// phone, without evtstrm and cpuid.
+			slices.Concat(armv80Features, []string{"atomics", "fphp", "asimdhp", "asimdrdm", "lrcpc", "dcpop", "asimddp"}),
+		},
 	} {
 		t.Run(tc.profile, func(t *testing.T) {
 			got, err := host.RestrictToProfile(mustLookupProfile(t, tc.profile))
@@ -142,6 +148,24 @@ func TestRestrictToProfileRejectsHostWithoutTheCommonFeatures(t *testing.T) {
 	}
 	if want := []string{"aes", "pmull", "sha1", "sha2"}; !slices.Equal(perr.Missing, want) {
 		t.Errorf("ProfileError.Missing = %v, want %v", perr.Missing, want)
+	}
+}
+
+func TestRestrictToProfileRejectsArmv82HostWithoutThePhoneFeatures(t *testing.T) {
+	// The host has each mandatory feature of Armv8.2 and lacks the dot
+	// product instructions and LDAPR, which the Arm architecture leaves
+	// optional in that version.
+	host := FeatureSet{hwCap: hwCap{hwCap1: neoverseV1HWCap1 &^ (HWCAP_ASIMDDP | HWCAP_LRCPC)}}
+	_, err := host.RestrictToProfile(mustLookupProfile(t, "armv8.2"))
+	var perr *ProfileError
+	if !errors.As(err, &perr) {
+		t.Fatalf("RestrictToProfile error = %v, want a *ProfileError", err)
+	}
+	if want := []string{"lrcpc", "asimddp"}; !slices.Equal(perr.Missing, want) {
+		t.Errorf("ProfileError.Missing = %v, want %v", perr.Missing, want)
+	}
+	if _, err := host.RestrictToProfile(mustLookupProfile(t, "armv8.1")); err != nil {
+		t.Errorf("the host does not satisfy armv8.1: %v", err)
 	}
 }
 

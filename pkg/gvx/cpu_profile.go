@@ -26,9 +26,10 @@ import (
 // guest. Config.CPUProfile describes the effect and its limits.
 //
 // Each profile other than CPUProfileHost also holds the features that the
-// processors of current hosts have in common: AES and PCLMULQDQ on amd64, and
-// AES, PMULL, SHA1, SHA2, and CRC32 on arm64. A host without them satisfies
-// no profile.
+// processors of its generation have in common. On amd64, these are AES and
+// PCLMULQDQ. On arm64, a profile follows the first phone processors of its
+// Arm architecture version. A host without these features does not satisfy
+// the profile.
 type CPUProfile string
 
 const (
@@ -45,13 +46,16 @@ const (
 	// CPUProfileX8664V3 is the x86-64-v3 level of the x86-64 psABI. It adds
 	// AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, and XSAVE.
 	CPUProfileX8664V3 CPUProfile = "x86-64-v3"
-	// CPUProfileARMv80 is the Armv8.0 baseline: floating point, Advanced
-	// SIMD, the cryptographic extensions, and CRC32.
+	// CPUProfileARMv80 is the Armv8.0 baseline of the first arm64 phones
+	// (Cortex-A53 and Cortex-A57): floating point, Advanced SIMD, the
+	// cryptographic extensions, and CRC32.
 	CPUProfileARMv80 CPUProfile = "armv8.0"
 	// CPUProfileARMv81 is the Armv8.1 baseline. It adds the LSE atomic
 	// instructions and RDM.
 	CPUProfileARMv81 CPUProfile = "armv8.1"
-	// CPUProfileARMv82 is the Armv8.2 baseline. It adds DC CVAP.
+	// CPUProfileARMv82 is the Armv8.2 baseline of the first Armv8.2 phones
+	// (Cortex-A55 and Cortex-A75). It adds DC CVAP, half-precision floating
+	// point, the dot product instructions, and LDAPR.
 	CPUProfileARMv82 CPUProfile = "armv8.2"
 )
 

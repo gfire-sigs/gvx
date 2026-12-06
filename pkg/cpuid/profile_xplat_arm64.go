@@ -22,22 +22,29 @@ type archProfile struct {
 	hwCap1 uint64
 }
 
-// armCommonHWCap1 holds the AT_HWCAP bits of the features that the Arm
-// architecture leaves optional and that the processors of current hosts have
-// in common: the Armv8.0 cryptographic extensions (AES, PMULL, SHA1, and SHA2)
-// and CRC32. Each profile requires them, so that a guest keeps hardware
-// cryptography and checksums. A processor without them, such as the
-// Cortex-A72 of a Raspberry Pi 4, satisfies no profile.
-const armCommonHWCap1 = HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32
-
-// The AT_HWCAP bits of each profile: the features that the Arm architecture
-// version makes mandatory at EL0, and armCommonHWCap1. Armv8.1 makes LSE and
-// RDM mandatory. Armv8.2 adds DPB. No version up to Armv8.2 makes an
-// AT_HWCAP2 feature mandatory, so every profile clears AT_HWCAP2.
+// The AT_HWCAP bits of each profile. A profile holds the instruction set
+// extensions of the first phone processors of its Arm architecture version,
+// because phones are the smallest arm64 hosts that gvx supports. The Arm
+// architecture leaves several of these extensions optional, so a profile
+// holds more than the mandatory features of its version. The profiles omit
+// EVTSTRM and CPUID, which describe the kernel and not an instruction set.
+//
+//   - armv8.0: the Cortex-A53 and Cortex-A57 processors of the first arm64
+//     phones (2014): floating point, Advanced SIMD, the cryptographic
+//     extensions (AES, PMULL, SHA1, and SHA2), and CRC32. A processor without
+//     the cryptographic extensions, such as the Cortex-A72 of a Raspberry
+//     Pi 4, satisfies no profile.
+//   - armv8.1: no phone generation stopped at Armv8.1, so the profile adds
+//     only the mandatory features of the version: LSE and RDM.
+//   - armv8.2: the Cortex-A55 and Cortex-A75 processors of the first Armv8.2
+//     phones (2018): DPB, half-precision floating point, the dot product
+//     instructions, and LDAPR (RCpc).
+//
+// No profile holds an AT_HWCAP2 feature, so every profile clears AT_HWCAP2.
 const (
-	armv80HWCap1 = HWCAP_FP | HWCAP_ASIMD | armCommonHWCap1
+	armv80HWCap1 = HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32
 	armv81HWCap1 = armv80HWCap1 | HWCAP_ATOMICS | HWCAP_ASIMDRDM
-	armv82HWCap1 = armv81HWCap1 | HWCAP_DCPOP
+	armv82HWCap1 = armv81HWCap1 | HWCAP_DCPOP | HWCAP_FPHP | HWCAP_ASIMDHP | HWCAP_ASIMDDP | HWCAP_LRCPC
 )
 
 // profiles lists the profiles of arm64 from the smallest baseline to the
