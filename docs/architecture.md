@@ -108,6 +108,9 @@ gvx/ (Tracks google/gvisor@go)
  ├── AGENTS.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, README.md, SECURITY.md, CHANGELOG.md
  ├── UPSTREAM_COMMIT                        # Pinned google/gvisor go-branch commit SHA
  ├── entitlements.plist                     # com.apple.security.hypervisor entitlement for macOS
+ ├── LICENSE, go.mod, go.sum, skills-lock.json  # License, module definition, and locked skill versions
+ ├── .github/                              # Workflows and the pull request template
+ ├── .agents/                              # Engineering skills of the agent manual
  ├── android/                               # Android AAR library (dev.gfire.gvx.Gvx) and sample service
  ├── cmd/
  │   ├── rungvx/                            # Pure-Go CLI entrypoint (imports only pkg/rungvx)
@@ -117,6 +120,7 @@ gvx/ (Tracks google/gvisor@go)
  │   └── extensions/gpu/                    # Optional GPU Extension SPI plugin
  ├── docs/
  │   ├── architecture.md, cli.md, compatibility.md, control-protocol.md, glossary.md, troubleshooting.md
+ │   ├── environment.md, tunables.md, tier2-index.md
  │   ├── extensions-plan.md, systrap-windows.md, moonshots.md
  │   ├── components/                        # Standalone specifications per major subsystem
  │   ├── recipes/                           # Docker Engine and Kubernetes user recipes
@@ -136,8 +140,9 @@ gvx/ (Tracks google/gvisor@go)
  │       ├── platform/{whpx,hvf,hvcommon,systrap}/
  │       └── fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/
  ├── e2e/                                   # OS-agnostic black-box end-to-end suite
+ ├── runsc/, shim/, sandboxexec/, webhook/  # Upstream gVisor runtime sources, synced; `rungvx` links only `runsc/boot/filter/config`
  ├── scripts/                               # Build, signing, sync, lint, repro, pjdfstest, android, linux16k
- └── tools/                                 # upstream, gostateify, gvisorlint, licenses, androidprobe, shiminterop
+ └── tools/                                 # upstream, gostateify, gvisorlint, checklocks, slimlink, licenses, androidprobe, shiminterop, xdp
 ```
 
 ### 2.1 Layered Subsystem Map and Import Directionality
@@ -151,9 +156,9 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `tools/shiminterop` | Isolated containerd `2.1.5` SDK interoperability tests. | None | Root runtime, `cmd/*`, `internal/*` |
 | `tools/gostateify` | Reflection-free `pkg/state` generator and drift checker. | `golang.org/x/tools/*` | Production `pkg/*`, `cmd/*`, `internal/*` |
 | `cmd/rungvx` | Thin pure-Go CLI entrypoint. | `pkg/rungvx` | `pkg/gvx/*`, `pkg/sentry/*`, `ext/*`, `WinHvPlatform.dll` |
-| `pkg/rungvx` | CLI subcommands and `CLIPlugin` runner. | `pkg/gvx`, `pkg/gvx/control`, `pkg/oci`, `gopkg.in/yaml.v3` | `pkg/sentry/*`, `pkg/gvx/exttest`, `pkg/hostlockdown/*`, `cmd/*`, `ext/*` |
+| `pkg/rungvx` | CLI subcommands and `CLIPlugin` runner. | `pkg/gvx`, `pkg/gvx/control`, `pkg/gvx/tuning`, `pkg/oci`, `gopkg.in/yaml.v3` | `pkg/sentry/*`, `pkg/gvx/exttest`, `pkg/hostlockdown/*`, `cmd/*`, `ext/*` |
 | `ext/` | Optional compile-time extension submodule. | `ext/*`, `pkg/gvx`, `pkg/gvx/shm`, `pkg/rungvx`, `pkg/sentry/fsimpl/sys`, `pkg/sentry/vfs`, `pkg/sentry/memmap` | `internal/*`, `pkg/hostlockdown/*`, `pkg/netbackend/*`, `pkg/sentry/kernel`, `pkg/sentry/platform/*`, `cmd/*` |
-| `pkg/gvx` | Orchestrates OCI, mounts, networking, lockdown, Sentry, and C/R. | `pkg/gvx/{control,shm}`, `pkg/oci`, `pkg/netbackend`, `pkg/hostlockdown`, `pkg/sentry/*`, `pkg/fd`, `pkg/state`, `pkg/tcpip/*` | `cmd/*`, `ext/*`, `pkg/rungvx/*`, `pkg/gvx/exttest`, `internal/gvxshim/*` |
+| `pkg/gvx` | Orchestrates OCI, mounts, networking, lockdown, Sentry, and C/R. | `pkg/gvx/{control,shm,tuning,hostcerts}`, `pkg/oci`, `pkg/netbackend`, `pkg/hostlockdown`, `pkg/sentry/*`, `pkg/fd`, `pkg/state`, `pkg/tcpip/*` | `cmd/*`, `ext/*`, `pkg/rungvx/*`, `pkg/gvx/exttest`, `internal/gvxshim/*` |
 | `pkg/gvx/shm` | Cross-OS imported shared-memory regions and byte quotas. | `pkg/context`, `pkg/errors/linuxerr`, `pkg/hostarch`, `pkg/safemem`, `pkg/sentry/memmap`, OS syscalls | `pkg/gvx`, `pkg/sentry/{kernel,vfs,platform}/*`, `cmd/*`, `ext/*` |
 | `pkg/gvx/exttest` | Narrow shared test helpers for `ext/e2e`. | `pkg/gvx`, `internal/{hvtest,systraptest,testimage}` | Production packages (`cmd/*`, `pkg/gvx`, `ext/*` production files) |
 | `pkg/gvx/control` | `gvx-ctrl/2` wire framing, auth, and capability policy. | `pkg/gvx/tuning`, `internal/xsys/unix`, `windows`, `zstd` | `pkg/gvx`, `pkg/sentry/*`, `cmd/*`, `pkg/hostlockdown` |
@@ -407,7 +412,6 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 > [!IMPORTANT]
 > Add a new host resource to `New` or `Restore` before the lockdown stage. A resource that opens later fails under the active lockdown. [Section 2.1](components/sandbox.md#21-lifecycle-of-a-fresh-sandbox-new) lists the steps of `New`, and [Section 2.5](components/sandbox.md#25-restore-path) lists the differences of `Restore`.
 
-
 | Stage | Owner | Host Resources Opened or Bound |
 | :--- | :--- | :--- |
 | Configuration | `Config.normalize` | None. An invalid configuration fails before any handle opens. |
@@ -451,7 +455,7 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 | `ext.yml` (`build`, `test-*`) | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26`, `windows-latest` | Cross-compiles, vets, tests (`-race` and `CGO_ENABLED=0`), and repro-verifies `ext/` with `-tags ext_gpu` and `-tags ext_all`. |
 | `android.yml`, `linux16k.yml` | `ubuntu-24.04` (KVM), `ubuntu-24.04-arm` (QEMU) | Android 16 emulator smoke + APK launch; Debian trixie `arm64-16k` QEMU suite. |
 | `pjdfstest.yml`, `e2e-images.yml` | Linux & Windows runners | POSIX `pjdfstest` against `known-failures.txt`; weekly real-registry Docker and K3s gates. |
-| `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 7-archive SLSA-attested releases. |
+| `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 9-archive SLSA-attested releases. |
 
 Hosted macOS runners cannot execute nested VMs (`GVX_ALLOW_NO_HYPERVISOR=1`), so physical Apple Silicon hosts verify `hvf` and macOS `pjdfstest`.
 
