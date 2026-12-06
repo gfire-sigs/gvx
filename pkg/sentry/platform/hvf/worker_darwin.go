@@ -123,9 +123,11 @@ func handoffPolicyFor(procs int) *handoffPolicy {
 
 // refreshHandoffPolicy follows a change of GOMAXPROCS. runtime.GOMAXPROCS takes
 // the scheduler lock, so only one caller in each handoffPolicyRefresh reads it.
+// A caller can read the counter before another caller refreshes. Its now is
+// then older than the refresh time, and it must not move that time back.
 func refreshHandoffPolicy(now uint64) {
 	last := handoffPolicyChecked.Load()
-	if now-last < handoffRefreshTicks || !handoffPolicyChecked.CompareAndSwap(last, now) {
+	if now <= last || now-last < handoffRefreshTicks || !handoffPolicyChecked.CompareAndSwap(last, now) {
 		return
 	}
 	if p := handoffPolicyFor(runtime.GOMAXPROCS(0)); activeHandoffPolicy.Load() != p {

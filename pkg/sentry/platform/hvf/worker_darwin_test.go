@@ -106,6 +106,16 @@ func TestHandoffPolicyFollowsGOMAXPROCS(t *testing.T) {
 	if got := activeHandoffPolicy.Load(); got != &spinHandoffPolicy {
 		t.Errorf("active policy changed inside the refresh interval, got %+v", *got)
 	}
+	// A caller can read the counter before another caller refreshes. Its
+	// older value must not move the refresh time back or read GOMAXPROCS.
+	last := handoffPolicyChecked.Load()
+	refreshHandoffPolicy(last - 1)
+	if got := handoffPolicyChecked.Load(); got != last {
+		t.Errorf("refresh time after an older counter value = %d, want %d", got, last)
+	}
+	if got := activeHandoffPolicy.Load(); got != &spinHandoffPolicy {
+		t.Errorf("active policy changed for an older counter value, got %+v", *got)
+	}
 }
 
 func TestSpinWaitRequestAndDone(t *testing.T) {
