@@ -141,10 +141,13 @@ func (f *MemoryFile) MarkCommittedPages(fr memmap.FileRange, resident []byte, la
 	if f.isSaving {
 		return
 	}
+	var mergeStart, mergeEnd uint64
 	changedAny := false
 	defer func() {
 		if changedAny && !f.isSaving {
-			f.memAcct.MergeAll()
+			merged := memmap.FileRange{Start: mergeStart, End: mergeEnd}
+			f.memAcct.MergeInsideRange(merged)
+			f.memAcct.MergeOutsideRange(merged)
 		}
 	}()
 
@@ -171,14 +174,21 @@ func (f *MemoryFile) MarkCommittedPages(fr memmap.FileRange, resident []byte, la
 			if ma := maseg.ValuePtr(); !ma.wasteOrReleasing && !ma.knownCommitted && ma.commitSeq <= lastCommitSeq {
 				maseg = f.memAcct.Isolate(maseg, commitFR)
 				ma := maseg.ValuePtr()
-				amount := maseg.Range().Length()
+				segFR := maseg.Range()
+				amount := segFR.Length()
 				ma.knownCommitted = true
 				ma.commitSeq = 0
 				f.knownCommittedBytes += amount
 				if acct != nil {
 					acct.Inc(amount, ma.kind, ma.memCgID)
 				}
-				changedAny = true
+				if !changedAny {
+					mergeStart = segFR.Start
+					mergeEnd = segFR.End
+					changedAny = true
+				} else {
+					mergeEnd = segFR.End
+				}
 			}
 			maseg = maseg.NextSegment()
 		}

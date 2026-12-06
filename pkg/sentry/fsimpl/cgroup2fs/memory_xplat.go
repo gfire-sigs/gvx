@@ -254,19 +254,22 @@ func (ms *memoryStat) afterLoad(ctx goContext.Context) {
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (ms *memoryStat) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	k := kernel.KernelFromContext(ctx)
-	memCgIDs := make(map[uint32]struct{})
-	ms.m.c.fs.treeMu.RLock()
-	collectMemCgIDs(ms.m.c, memCgIDs)
-	ms.m.c.fs.treeMu.RUnlock()
-
 	var stats usage.MemoryStats
 	if k != nil && k.MemoryFile() != nil {
-		stats = getUsageStats(k, memCgIDs)
 		if ms.m.c.parent == nil {
 			// The root cgroup accounts all memory of the sandbox, also the memory of
 			// tasks that no memory cgroup owns. Linux has memory.stat at the root for
 			// this, and the cAdvisor of the kubelet reads it for the memory of the node.
+			// UpdateUsage(nil) uses the MemoryFile scan throttle instead of running an
+			// unthrottled full-tree scan whose per-cgroup sum would be discarded.
+			_ = k.MemoryFile().UpdateUsage(nil)
 			stats, _ = k.MemoryFile().Accounting().CopyPerCg(0)
+		} else {
+			memCgIDs := make(map[uint32]struct{})
+			ms.m.c.fs.treeMu.RLock()
+			collectMemCgIDs(ms.m.c, memCgIDs)
+			ms.m.c.fs.treeMu.RUnlock()
+			stats = getUsageStats(k, memCgIDs)
 		}
 	}
 	memoryStatFor(stats).writeTo(buf)

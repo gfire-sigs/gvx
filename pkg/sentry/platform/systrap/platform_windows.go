@@ -496,8 +496,8 @@ func (as *addressSpace) inPatchedCode(pc uint64) bool {
 
 // inIsland reports whether pc lies in an island.
 func (as *addressSpace) inIsland(pc uint64) bool {
-	as.mu.Lock()
-	defer as.mu.Unlock()
+	as.islandsMu.RLock()
+	defer as.islandsMu.RUnlock()
 	_, ok := as.islands[blockRound(pc)]
 	return ok
 }
@@ -541,7 +541,10 @@ func (as *addressSpace) newIslandAt(ctx context.Context, mm platform.MemoryManag
 			continue
 		}
 		as.mu.Lock()
-		if _, busy := as.reserved[stubCand]; busy || as.islands[stubCand] != nil || as.released {
+		as.islandsMu.RLock()
+		_, hasIsland := as.islands[stubCand]
+		as.islandsMu.RUnlock()
+		if _, busy := as.reserved[stubCand]; busy || hasIsland || as.released {
 			as.mu.Unlock()
 			continue
 		}

@@ -58,10 +58,11 @@ import (
 //     branch: after MapFile replaced the block, after Unmap, after
 //     returnToDataLocked, or after the stub process ended. A thread that goes
 //     online after retire cannot enter the slot.
-//  2. Only the code that holds as.mu reads or writes a record. Decode
-//     (fastTrapLocked), rewindToSite, svcSlotFault, and slotContaining read the
-//     record of a Live or Quarantined slot, and copy it before they unlock. No
-//     code reads the record of a Free or Allocated slot.
+//  2. Only code that holds as.islandsMu reads or writes a record (as.islandsMu
+//     is a leaf lock ordered after as.mu). Decode (fastTrapLocked),
+//     rewindToSite, svcSlotFault, and slotContaining read the record of a Live
+//     or Quarantined slot under as.islandsMu.RLock, and copy it before they
+//     unlock. No code reads the record of a Free or Allocated slot.
 //  3. encode writes the bytes of an Allocated slot only. The page of the slot is
 //     executable in the stub while encode writes, so no thread can be inside the
 //     slot.
@@ -130,17 +131,24 @@ func (as *addressSpace) retireSlotsLocked(refs []winSlotRef) {
 		return
 	}
 	at := as.epochs.retire()
+	as.islandsMu.Lock()
 	for _, r := range refs {
 		r.isl.retire(r.off, r.size, at)
 	}
+	as.islandsMu.Unlock()
 }
 
-// discardSlotRefsLocked frees every slot in refs at once. Use it only for slots
-// whose branch never became visible to the stub. Callers hold as.mu.
-func discardSlotRefsLocked(refs []winSlotRef) {
+// discardSlotRefs frees every slot in refs at once. Use it only for slots
+// whose branch never became visible to the stub.
+func (as *addressSpace) discardSlotRefs(refs []winSlotRef) {
+	if len(refs) == 0 {
+		return
+	}
+	as.islandsMu.Lock()
 	for _, r := range refs {
 		r.isl.discard(r.off, r.size)
 	}
+	as.islandsMu.Unlock()
 }
 
 // pinSlotLocked makes reader hold the slot that contains pc, when there is one.
@@ -151,18 +159,24 @@ func (as *addressSpace) pinSlotLocked(reader *epochReader, pc uint64) {
 	if reader == nil {
 		return
 	}
-	isl := as.islands[blockRound(pc)]
-	if isl == nil {
-		return
+	as.islandsMu.RLock()
+	var pin uint64
+	if isl := as.islands[blockRound(pc)]; isl != nil {
+		if _, off, ok := isl.containing(uint32(pc - isl.base)); ok {
+			pin = isl.base + uint64(off)
+		}
 	}
-	if _, off, ok := isl.containing(uint32(pc - isl.base)); ok {
-		reader.setPin(isl.base + uint64(off))
+	as.islandsMu.RUnlock()
+	if pin != 0 {
+		reader.setPin(pin)
 	}
 }
 
 // quarantineUnitsLocked returns the number of units that the quarantine holds.
 // Callers hold as.mu.
 func (as *addressSpace) quarantineUnitsLocked() int {
+	as.islandsMu.RLock()
+	defer as.islandsMu.RUnlock()
 	n := 0
 	for _, isl := range as.islands {
 		n += isl.quarantineUnits
@@ -177,6 +191,8 @@ func (as *addressSpace) reclaimSlotsLocked() int {
 		return 0
 	}
 	snap := as.epochs.snapshot()
+	as.islandsMu.Lock()
+	defer as.islandsMu.Unlock()
 	freed := 0
 	for _, isl := range as.islands {
 		freed += isl.reclaim(isl.base, &snap)
@@ -191,12 +207,11 @@ func (as *addressSpace) reclaimSlotsLocked() int {
 func (as *addressSpace) islandRange(va, n uint64) (skip bool, err error) {
 	as.mu.Lock()
 	defer as.mu.Unlock()
-	if len(as.reserved) == 0 && len(as.islands) == 0 {
-		return false, nil
-	}
 	if _, pending := as.reserved[va]; pending && n == blockSize {
 		return true, nil
 	}
+	as.islandsMu.RLock()
+	defer as.islandsMu.RUnlock()
 	for base := range as.islands {
 		if base < va+n && va < base+blockSize {
 			if va == base && n == blockSize {
@@ -211,27 +226,39 @@ func (as *addressSpace) islandRange(va, n uint64) (skip bool, err error) {
 // dropIslandsLocked forgets the islands in [start, end) and frees their pages.
 // Callers hold mu.
 func (as *addressSpace) dropIslandsLocked(start, end uint64) {
+	var pages []privPage
+	as.islandsMu.Lock()
 	for base, isl := range as.islands {
 		if base < end && start < base+blockSize {
 			delete(as.islands, base)
-			as.p.priv.release(isl.page)
+			pages = append(pages, isl.page)
 		}
+	}
+	as.islandsMu.Unlock()
+	for _, pg := range pages {
+		as.p.priv.release(pg)
 	}
 }
 
 // releaseIslandsLocked frees every island. Callers hold mu.
 func (as *addressSpace) releaseIslandsLocked() {
+	as.islandsMu.Lock()
+	pages := make([]privPage, 0, len(as.islands))
 	for base, isl := range as.islands {
-		as.p.priv.release(isl.page)
+		pages = append(pages, isl.page)
 		delete(as.islands, base)
+	}
+	as.islandsMu.Unlock()
+	for _, pg := range pages {
+		as.p.priv.release(pg)
 	}
 }
 
 // slotStart returns the slot that starts at pc. A Quarantined slot counts,
 // because a thread can have entered it before the free.
 func (as *addressSpace) slotStart(pc uint64) (islandSlot, bool) {
-	as.mu.Lock()
-	defer as.mu.Unlock()
+	as.islandsMu.RLock()
+	defer as.islandsMu.RUnlock()
 	isl := as.islands[blockRound(pc)]
 	if isl == nil {
 		return islandSlot{}, false
@@ -242,8 +269,8 @@ func (as *addressSpace) slotStart(pc uint64) (islandSlot, bool) {
 // slotContaining returns the slot that contains pc and the start address of
 // the slot. A Quarantined slot counts.
 func (as *addressSpace) slotContaining(pc uint64) (s islandSlot, slotVA uint64, ok bool) {
-	as.mu.Lock()
-	defer as.mu.Unlock()
+	as.islandsMu.RLock()
+	defer as.islandsMu.RUnlock()
 	isl := as.islands[blockRound(pc)]
 	if isl == nil {
 		return islandSlot{}, 0, false
@@ -298,14 +325,7 @@ func (as *addressSpace) installSlot(ctx context.Context, mm platform.MemoryManag
 		skip     map[*island]struct{}
 	)
 	defer func() {
-		if len(rejected) == 0 {
-			return
-		}
-		as.mu.Lock()
-		for _, r := range rejected {
-			r.isl.discard(r.off, r.size)
-		}
-		as.mu.Unlock()
+		as.discardSlotRefs(rejected)
 	}()
 	noteReject := func(ref winSlotRef) {
 		rejected = append(rejected, ref)
@@ -341,13 +361,11 @@ func (as *addressSpace) installSlot(ctx context.Context, mm platform.MemoryManag
 			lastErr = errors.New("island slot forms a raw kernel opcode")
 			continue
 		}
-		as.mu.Lock()
+		as.islandsMu.Lock()
 		isl.record(off, rec)
-		as.mu.Unlock()
+		as.islandsMu.Unlock()
 		if err := flushInstructionCache(as.sp.proc, uintptr(slotVA), uintptr(size)); err != nil {
-			as.mu.Lock()
-			isl.discard(off, size)
-			as.mu.Unlock()
+			as.discardSlotRefs([]winSlotRef{ref})
 			return 0, winSlotRef{}, err
 		}
 		return slotVA, ref, nil
@@ -388,6 +406,8 @@ func (as *addressSpace) allocSlotExcluding(ctx context.Context, mm platform.Memo
 // allocNearLocked allocates size bytes in an island within reach of site.
 // Callers hold as.mu.
 func (as *addressSpace) allocNearLocked(site uint64, size uint32, skip map[*island]struct{}) (*island, uint32, bool) {
+	as.islandsMu.Lock()
+	defer as.islandsMu.Unlock()
 	for _, isl := range as.islands {
 		if _, excluded := skip[isl]; excluded {
 			continue
@@ -429,6 +449,8 @@ func (as *addressSpace) installIsland(base uint64) error {
 		as.p.priv.release(pg)
 		return as.mapErr(err)
 	}
+	as.islandsMu.Lock()
 	as.islands[base] = &island{base: base, page: pg}
+	as.islandsMu.Unlock()
 	return flushInstructionCache(as.sp.proc, uintptr(base), blockSize)
 }

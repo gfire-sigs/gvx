@@ -308,8 +308,8 @@ func (as *addressSpace) continuationsIn(base uint64) []uint64 {
 		}
 	}
 	as.sp.mu.Unlock()
-	as.mu.Lock()
-	defer as.mu.Unlock()
+	as.islandsMu.RLock()
+	defer as.islandsMu.RUnlock()
 	for _, isl := range as.islands {
 		isl.resumes(func(pc uint64) {
 			if pc-base < blockSize {
@@ -1205,9 +1205,7 @@ func (as *addressSpace) patchPage(ctx context.Context, mm platform.MemoryManager
 		}
 	}
 	if _, err := patchAMD64(page, keep); err != nil {
-		as.mu.Lock()
-		discardSlotRefsLocked(slots)
-		as.mu.Unlock()
+		as.discardSlotRefs(slots)
 		return nil, nil, nil, nil, err
 	}
 	if hidden := scanAMD64HiddenExits(before, origPage, after, page); len(hidden) > 0 {
@@ -1272,9 +1270,7 @@ func (as *addressSpace) patchJump(ctx context.Context, mm platform.MemoryManager
 	})
 	if err == nil {
 		if err = patchJmpSite(page, off, spanLen, site, slotVA); err != nil {
-			as.mu.Lock()
-			ref.isl.discard(ref.off, ref.size)
-			as.mu.Unlock()
+			as.discardSlotRefs([]winSlotRef{ref})
 		}
 	}
 	if err != nil {
@@ -1339,9 +1335,7 @@ func (as *addressSpace) patchJumpBefore(ctx context.Context, mm platform.MemoryM
 	})
 	if err == nil {
 		if err = patchJmpSite(page, pl.start, off-pl.start, jmpVA, slotVA); err != nil {
-			as.mu.Lock()
-			ref.isl.discard(ref.off, ref.size)
-			as.mu.Unlock()
+			as.discardSlotRefs([]winSlotRef{ref})
 		}
 	}
 	if err != nil {
@@ -1372,9 +1366,7 @@ func (as *addressSpace) patchTLSBaseJump(ctx context.Context, mm platform.Memory
 	})
 	if err == nil {
 		if err = patchJmpSite(page, s.Offset, s.Len, site, slotVA); err != nil {
-			as.mu.Lock()
-			ref.isl.discard(ref.off, ref.size)
-			as.mu.Unlock()
+			as.discardSlotRefs([]winSlotRef{ref})
 		}
 	}
 	if err != nil {
@@ -1403,9 +1395,7 @@ func (as *addressSpace) patchGSMovJump(ctx context.Context, mm platform.MemoryMa
 	})
 	if err == nil {
 		if err = patchJmpSite(page, s.Offset, s.Len, site, slotVA); err != nil {
-			as.mu.Lock()
-			ref.isl.discard(ref.off, ref.size)
-			as.mu.Unlock()
+			as.discardSlotRefs([]winSlotRef{ref})
 		}
 	}
 	if err != nil {
