@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -85,6 +86,12 @@ func parseProbe(spec string) (probe, error) {
 			rest, p.path = rest[:i], rest[i:]
 		} else {
 			p.path = "/"
+		}
+		if strings.ContainsFunc(p.path, unicode.IsSpace) {
+			return probe{}, fmt.Errorf("invalid -ready %q: HTTP path must not contain whitespace", spec)
+		}
+		if _, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:80"+p.path, nil); err != nil {
+			return probe{}, fmt.Errorf("invalid -ready %q: %w", spec, err)
 		}
 	default:
 		return probe{}, fmt.Errorf("invalid -ready %q: unknown check %q", spec, kind)
@@ -147,17 +154,30 @@ func checkHTTP(ctx context.Context, url string) error {
 // data. A connect alone proves nothing: rungvx accepts on the published host
 // port before the guest listens.
 func checkTCP(ctx context.Context, addr string, hold time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
+	// Set the read deadline strictly to hold and let AfterFunc interrupt Read
+	// only after ctx is actually canceled or expired, avoiding a race where a
+	// clamped netpoll timer wakes Read before ctx.Err() becomes non-nil.
 	if err := conn.SetReadDeadline(time.Now().Add(hold)); err != nil {
 		return err
 	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetReadDeadline(time.Now())
+	})
+	defer stop()
 	var one [1]byte
 	_, err = conn.Read(one[:])
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 		return nil
 	}
@@ -170,7 +190,31 @@ var errGuestExited = errors.New("rungvx exited before the workload was ready")
 // maps a guest port to the host address that publishes it. The wait fails when
 // ctx ends or exited closes.
 func waitReady(ctx context.Context, probes []probe, hostAddr func(guestPort int) string, exited <-chan struct{}) error {
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	go func() {
+		select {
+		case <-exited:
+			cancelProbe()
+		case <-probeCtx.Done():
+		}
+	}()
+
+	checkTerminated := func(spec string) error {
+		select {
+		case <-exited:
+			return fmt.Errorf("-ready %s: %w", spec, errGuestExited)
+		case <-ctx.Done():
+			return fmt.Errorf("-ready %s: %w", spec, ctx.Err())
+		default:
+			return nil
+		}
+	}
+
 	for _, p := range probes {
+		if err := checkTerminated(p.spec); err != nil {
+			return err
+		}
 		if p.kind == probeDelay {
 			if err := sleepUnlessExited(ctx, p.delay, exited); err != nil {
 				return fmt.Errorf("-ready %s: %w", p.spec, err)
@@ -179,9 +223,18 @@ func waitReady(ctx context.Context, probes []probe, hostAddr func(guestPort int)
 		}
 		addr := hostAddr(p.port)
 		for {
-			lastErr := p.check(ctx, addr)
+			if err := checkTerminated(p.spec); err != nil {
+				return err
+			}
+			lastErr := p.check(probeCtx, addr)
 			if lastErr == nil {
+				if err := checkTerminated(p.spec); err != nil {
+					return err
+				}
 				break
+			}
+			if err := checkTerminated(p.spec); err != nil {
+				return fmt.Errorf("%w (last attempt: %v)", err, lastErr)
 			}
 			if err := sleepUnlessExited(ctx, probeInterval, exited); err != nil {
 				return fmt.Errorf("-ready %s: %w (last attempt: %v)", p.spec, err, lastErr)

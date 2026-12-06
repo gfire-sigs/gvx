@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -132,11 +133,16 @@ func (b *builder) warm(ctx context.Context, rungvx, cacheDir, snapshotDir string
 		"-checkpoint-dir=" + snapshotDir,
 		"-control-socket=" + sock,
 		"--cpus=" + b.opts.cpus,
-		dialWindowFlag,
+	}
+	var tokenFile string
+	if strings.HasPrefix(sock, "tcp://") {
+		// Keep the generated TCP control token inside sockDir so defer os.RemoveAll cleans it up.
+		tokenFile = filepath.Join(sockDir, "ctl.token")
+		args = append(args, "-control-token-file="+tokenFile)
 	}
 	args = append(args, publishFlags...)
 	args = append(args, b.opts.runArgs...)
-	args = append(args, b.opts.image)
+	args = append(args, dialWindowFlag, "--", b.opts.image)
 	args = append(args, b.opts.command...)
 
 	bootCtx, stopBoot := context.WithCancel(ctx)
@@ -146,12 +152,20 @@ func (b *builder) warm(ctx context.Context, rungvx, cacheDir, snapshotDir string
 	if err != nil {
 		return err
 	}
+	defer func() {
+		stopBoot()
+		<-boot.exited
+	}()
 	if err := b.awaitReady(ctx, boot, b.opts.ready, hostAddr); err != nil {
 		return fmt.Errorf("warm up %s: %w", b.opts.image, err)
 	}
 	b.logf("%s is ready after %s", b.opts.image, time.Since(start).Round(time.Millisecond))
 
-	checkpoint := exec.CommandContext(ctx, rungvx, "checkpoint", "-control-socket="+sock, "-checkpoint-dir="+snapshotDir)
+	ckptArgs := []string{"checkpoint", "-control-socket=" + sock, "-checkpoint-dir=" + snapshotDir}
+	if tokenFile != "" {
+		ckptArgs = append(ckptArgs, "--token-file="+tokenFile)
+	}
+	checkpoint := exec.CommandContext(ctx, rungvx, ckptArgs...)
 	if out, err := checkpoint.CombinedOutput(); err != nil {
 		return fmt.Errorf("rungvx checkpoint: %w: %s", err, out)
 	}
@@ -206,15 +220,14 @@ func (b *builder) verifyRestore(ctx context.Context, rungvx, cacheDir, snapshotD
 	if err != nil {
 		return err
 	}
+	defer func() {
+		stopRestore()
+		<-restored.exited
+	}()
 	if err := b.awaitReady(ctx, restored, probes, hostAddr); err != nil {
 		return err
 	}
 	b.logf("restore verified: ready %s after the start of rungvx restore", time.Since(start).Round(time.Millisecond))
-
-	// The restored guest holds no state worth keeping: stop it and ignore
-	// the exit status of the interrupt.
-	stopRestore()
-	<-restored.exited
 	return nil
 }
 

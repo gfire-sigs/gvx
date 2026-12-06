@@ -29,11 +29,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 const usageText = `usage: snapshotimage [flags] IMAGE [COMMAND [ARG...]]
@@ -147,15 +150,37 @@ func parseOptions(args []string, goos string, stderr io.Writer) (options, error)
 	if opts.readyTimeout <= 0 {
 		return options{}, errors.New("-ready-timeout must be positive")
 	}
+	if cpus, err := strconv.ParseFloat(opts.cpus, 64); err != nil || math.IsNaN(cpus) || math.IsInf(cpus, 0) || cpus <= 0 {
+		return options{}, fmt.Errorf("-cpus %q must be a positive number", opts.cpus)
+	}
+	if err := validateNoControlChars("IMAGE", opts.image); err != nil {
+		return options{}, err
+	}
+	if err := validateDockerfileToken("-base", opts.base); err != nil {
+		return options{}, err
+	}
+	if err := validateDockerfileToken("-user", opts.user); err != nil {
+		return options{}, err
+	}
 	if opts.dockerfile && goos != "linux" {
 		return options{}, fmt.Errorf("a snapshot image restores only on a linux host, and this host runs %s: run the builder on Linux, or pass -dockerfile=false to keep a local snapshot directory", goos)
 	}
 
+	seenContainer := make(map[int]bool, len(publish))
+	seenGuest := make(map[int]bool, len(publish))
 	for _, spec := range publish {
 		p, err := parsePublishedPort(spec)
 		if err != nil {
 			return options{}, err
 		}
+		if seenContainer[p.container] {
+			return options{}, fmt.Errorf("-publish %q duplicates container port %d", spec, p.container)
+		}
+		if seenGuest[p.guest] {
+			return options{}, fmt.Errorf("-publish %q duplicates guest port %d", spec, p.guest)
+		}
+		seenContainer[p.container] = true
+		seenGuest[p.guest] = true
 		opts.publish = append(opts.publish, p)
 	}
 	if len(ready) == 0 {
@@ -172,4 +197,28 @@ func parseOptions(args []string, goos string, stderr io.Writer) (options, error)
 		opts.ready = append(opts.ready, p)
 	}
 	return opts, nil
+}
+
+func validateNoControlChars(name, value string) error {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s %q must not contain control characters", name, value)
+		}
+	}
+	return nil
+}
+
+func validateDockerfileToken(flagName, value string) error {
+	if value == "" {
+		return fmt.Errorf("%s must not be empty", flagName)
+	}
+	if err := validateNoControlChars(flagName, value); err != nil {
+		return err
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("%s %q must not contain whitespace", flagName, value)
+		}
+	}
+	return nil
 }

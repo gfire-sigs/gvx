@@ -36,6 +36,7 @@ cleanup() {
 		fi
 		docker rm -f "$container" >/dev/null 2>&1 || true
 	fi
+	docker image rm -f "$app_image" >/dev/null 2>&1 || true
 	rm -rf -- "$work" || true
 	exit "$status"
 }
@@ -60,7 +61,7 @@ docker save --output "$work/app.tar" "$app_image"
 	-ready "http:$guest_port/healthz" \
 	"$work/app.tar" "-warmup=$warmup" 2>&1 | tee "$work/build.log"
 
-warm_boot_id=$(sed -n 's/^LISTENING boot_id=\([0-9a-f]*\) .*/\1/p' "$work/build.log" | head -n 1)
+warm_boot_id=$(sed -n 's/^LISTENING boot_id=\([0-9a-f]*\) .*/\1/p;T;q' "$work/build.log")
 if [ -z "$warm_boot_id" ]; then
 	printf 'snapshot-image-demo: the build log holds no boot ID\n' >&2
 	exit 1

@@ -15,7 +15,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [.github/workflows/release.yml]
+    paths: [.github/workflows/release.yml, scripts/runtime-image/Dockerfile]
   workflow_dispatch:
 
 concurrency:
@@ -369,6 +369,11 @@ jobs:
           # shellcheck disable=SC2086 # the tag flags split on spaces on purpose
           docker buildx build --platform linux/amd64,linux/arm64 \
             --provenance=false --sbom=false \
+            --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
+            --annotation "index:org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
+            --annotation "index:org.opencontainers.image.description=rungvx, the gvx sandbox runtime" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \

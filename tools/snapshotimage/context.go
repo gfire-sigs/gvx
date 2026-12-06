@@ -121,6 +121,15 @@ func imageLayout() restoreLayout {
 
 // renderDockerfile renders the Dockerfile of the build context.
 func (o options) renderDockerfile() ([]byte, error) {
+	if err := validateNoControlChars("IMAGE", o.image); err != nil {
+		return nil, err
+	}
+	if err := validateDockerfileToken("-base", o.base); err != nil {
+		return nil, err
+	}
+	if err := validateDockerfileToken("-user", o.user); err != nil {
+		return nil, err
+	}
 	entrypoint := append([]string{imageRungvx}, o.restoreFlags(imageLayout())...)
 	var entry bytes.Buffer
 	enc := json.NewEncoder(&entry)

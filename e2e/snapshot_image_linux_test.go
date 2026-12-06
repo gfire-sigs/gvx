@@ -46,6 +46,9 @@ func snapshotImageEntrypoint(t *testing.T, path string) []string {
 		}
 		return entrypoint
 	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan the Dockerfile: %v", err)
+	}
 	t.Fatalf("the Dockerfile has no ENTRYPOINT:\n%s", content)
 	return nil
 }

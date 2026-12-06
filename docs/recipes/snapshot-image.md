@@ -120,7 +120,7 @@ The image needs no capability, no device, and no privileged mode. The table list
 | AppArmor | A profile that permits `ptrace` and signals between the container processes, or `Unconfined` on older runtimes. |
 | `kernel.yama.ptrace_scope` | `0` or `1` on the host. |
 
-Do not pass `-lockdown=false` in `-restore-arg`. `rungvx` applies its host lockdown after the restore, and the lockdown confines the guest inside the container.
+Do not pass `-lockdown=false` in `-restore-arg`. `rungvx` applies host lockdown before loading the checkpoint state and pages, confining the guest inside the container.
 
 ## 7. Secrets and Shared State
 

@@ -55,7 +55,7 @@ func TestParseProbe(t *testing.T) {
 		})
 	}
 
-	for _, spec := range []string{"8080", "udp:53", "http:", "http:/healthz", "tcp:0", "tcp:65536", "tcp:http", "delay:0s", "delay:-1s", "delay:soon"} {
+	for _, spec := range []string{"8080", "udp:53", "http:", "http:/healthz", "http:8080/bad path", "http:8080/\x7f", "tcp:0", "tcp:65536", "tcp:http", "delay:0s", "delay:-1s", "delay:soon"} {
 		t.Run("reject "+spec, func(t *testing.T) {
 			if got, err := parseProbe(spec); err == nil {
 				t.Errorf("parseProbe(%q) = %+v, want an error", spec, got)
@@ -126,6 +126,17 @@ func TestParseOptions(t *testing.T) {
 		{"check of an unpublished port", "linux", []string{"-out", "ctx", "-publish", "8080", "-ready", "tcp:9090", "app:1.2"}, "no -publish flag names"},
 		{"image for a host that is not Linux", "darwin", append(slices.Clone(valid), "app:1.2"), "only on a linux host"},
 		{"zero timeout", "linux", append(slices.Clone(valid), "-ready-timeout=0s", "app:1.2"), "-ready-timeout"},
+		{"empty cpus", "linux", append(slices.Clone(valid), "-cpus=", "app:1.2"), "-cpus"},
+		{"non-numeric cpus", "linux", append(slices.Clone(valid), "-cpus=abc", "app:1.2"), "-cpus"},
+		{"non-positive cpus", "linux", append(slices.Clone(valid), "-cpus=0", "app:1.2"), "-cpus"},
+		{"duplicate container port", "linux", []string{"-out", "ctx", "-publish", "80:8080", "-publish", "80:9090", "-ready", "tcp:8080", "app:1.2"}, "duplicates container port 80"},
+		{"duplicate guest port", "linux", []string{"-out", "ctx", "-publish", "80:8080", "-publish", "81:8080", "-ready", "tcp:8080", "app:1.2"}, "duplicates guest port 8080"},
+		{"empty base", "linux", append(slices.Clone(valid), "-base=", "app:1.2"), "-base"},
+		{"base with newline", "linux", append(slices.Clone(valid), "-base=alpine\nRUN evil", "app:1.2"), "-base"},
+		{"base with space", "linux", append(slices.Clone(valid), "-base=alpine latest", "app:1.2"), "-base"},
+		{"empty user", "linux", append(slices.Clone(valid), "-user=", "app:1.2"), "-user"},
+		{"user with newline", "linux", append(slices.Clone(valid), "-user=0:0\nRUN evil", "app:1.2"), "-user"},
+		{"image with newline", "linux", append(slices.Clone(valid), "app:1.2\nRUN evil"), "IMAGE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := parseOptions(tc.args, tc.goos, io.Discard)
@@ -223,6 +234,77 @@ func TestCheckTCP(t *testing.T) {
 				t.Errorf("checkTCP error = %v, want an error: %v", err, tc.wantErr)
 			}
 		})
+	}
+
+	t.Run("rejects canceled context during hold", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		addr := serveTCP(t, func(c net.Conn) {
+			<-release
+			_ = c.Close()
+		})
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		err := checkTCP(ctx, addr, 2*time.Second)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("checkTCP error = %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("checkTCP took %s after cancel, want prompt return", elapsed)
+		}
+	})
+
+	t.Run("rejects expired deadline during hold", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		addr := serveTCP(t, func(c net.Conn) {
+			<-release
+			_ = c.Close()
+		})
+		err := checkTCP(ctx, addr, 2*time.Second)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("checkTCP error = %v, want context.DeadlineExceeded", err)
+		}
+	})
+}
+
+func TestWaitReadyAbortsHangingProbeWhenGuestExits(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	// Register srv.Close before close(release) because t.Cleanup runs LIFO:
+	// release must close first so active handler goroutines exit before srv.Close waits.
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	p, err := parseProbe("http:8080/healthz")
+	if err != nil {
+		t.Fatalf("parseProbe failed: %v", err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		<-entered
+		close(exited)
+	}()
+
+	start := time.Now()
+	err = waitReady(context.Background(), []probe{p}, func(int) string { return srv.Listener.Addr().String() }, exited)
+	if !errors.Is(err, errGuestExited) {
+		t.Fatalf("waitReady error = %v, want errGuestExited", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("waitReady took %s after guest exit, want prompt abort", elapsed)
 	}
 }
 
