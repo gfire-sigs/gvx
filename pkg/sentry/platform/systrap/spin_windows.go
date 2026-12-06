@@ -19,6 +19,7 @@ package systrap
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,15 +45,19 @@ const (
 	// window of 256 and 32 microseconds did not improve on it.
 	defaultStubSpinNs   = 64_000
 	defaultSentrySpinNs = 8_000
+	// defaultYieldIntervalNs bounds how long a hot fast-path Sentry goroutine
+	// stays on the polling path without passing through the Go scheduler.
+	defaultYieldIntervalNs = 1_000_000
 
 	// spinEnv sets both windows in microseconds, as "stub,sentry". A window of
 	// 0 means that the side never polls. Tests and the spin sweep use it.
 	spinEnv = "GVX_SYSTRAP_SPIN_US"
 )
 
-// spinWindows holds the windows in ticks of the cycle counter.
+// spinWindows holds the spin and scheduler-yield windows in ticks of the cycle
+// counter.
 type spinWindows struct {
-	stub, sentry uint64
+	stub, sentry, yield uint64
 }
 
 // spinTicksPerUs returns the ticks of the cycle counter in one microsecond. The
@@ -96,14 +101,34 @@ func parseSpinEnv(v string) (stubUs, sentryUs float64, err error) {
 	return out[0], out[1], nil
 }
 
-// newSpinWindows returns the windows in ticks. perUs is the tick rate.
+// newSpinWindows returns the windows in ticks for the host CPU count. perUs is
+// the tick rate.
 func newSpinWindows(perUs float64) (spinWindows, error) {
-	stubUs, sentryUs := float64(defaultStubSpinNs)/1000, float64(defaultSentrySpinNs)/1000
+	return newSpinWindowsForCPUs(perUs, runtime.NumCPU())
+}
+
+// newSpinWindowsForCPUs converts the spin and yield windows into ticks for a
+// host with numCPU CPUs. One CPU never runs the stub process and the Sentry
+// concurrently, so the default spin windows are zero unless GVX_SYSTRAP_SPIN_US
+// overrides them explicitly.
+func newSpinWindowsForCPUs(perUs float64, numCPU int) (spinWindows, error) {
+	var stubUs, sentryUs float64
 	if v := os.Getenv(spinEnv); v != "" {
 		var err error
 		if stubUs, sentryUs, err = parseSpinEnv(v); err != nil {
 			return spinWindows{}, err
 		}
+	} else if numCPU >= 2 {
+		stubUs = float64(defaultStubSpinNs) / 1000
+		sentryUs = float64(defaultSentrySpinNs) / 1000
 	}
-	return spinWindows{stub: uint64(stubUs * perUs), sentry: uint64(sentryUs * perUs)}, nil
+	var yieldTicks uint64
+	if perUs > 0 {
+		yieldTicks = max(uint64(float64(defaultYieldIntervalNs)/1000*perUs), 1)
+	}
+	return spinWindows{
+		stub:   uint64(stubUs * perUs),
+		sentry: uint64(sentryUs * perUs),
+		yield:  yieldTicks,
+	}, nil
 }

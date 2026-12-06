@@ -48,8 +48,9 @@ func TestParseSpinEnv(t *testing.T) {
 
 func TestNewSpinWindowsUsesTheEnvironment(t *testing.T) {
 	const perUs = 2500.0 // a 2.5 GHz counter
+	wantYield := uint64(float64(defaultYieldIntervalNs) / 1000 * perUs)
 	t.Setenv(spinEnv, "")
-	w, err := newSpinWindows(perUs)
+	w, err := newSpinWindowsForCPUs(perUs, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +60,27 @@ func TestNewSpinWindowsUsesTheEnvironment(t *testing.T) {
 	if want := uint64(defaultSentrySpinNs / 1000 * perUs); w.sentry != want {
 		t.Errorf("default Sentry window = %d ticks, want %d", w.sentry, want)
 	}
+	if w.yield != wantYield {
+		t.Errorf("default yield window = %d ticks, want %d", w.yield, wantYield)
+	}
+	// On a single-CPU host, default spin windows disable spinning because the
+	// stub process and Sentry cannot run concurrently.
+	w1, err := newSpinWindowsForCPUs(perUs, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w1.stub != 0 || w1.sentry != 0 || w1.yield != wantYield {
+		t.Errorf("single-CPU windows = %+v, want stub=0 sentry=0 yield=%d", w1, wantYield)
+	}
+	// Explicit GVX_SYSTRAP_SPIN_US overrides even on a single CPU.
 	t.Setenv(spinEnv, "4,0")
+	w, err = newSpinWindowsForCPUs(perUs, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.stub != 10000 || w.sentry != 0 || w.yield != wantYield {
+		t.Errorf("override windows = %+v, want stub=10000 sentry=0 yield=%d", w, wantYield)
+	}
 	w, err = newSpinWindows(perUs)
 	if err != nil {
 		t.Fatal(err)
