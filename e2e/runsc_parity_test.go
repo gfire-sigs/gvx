@@ -19,6 +19,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"runtime"
 	"strconv"
 	"strings"
@@ -49,17 +50,60 @@ func runParityProbe(t *testing.T, b gateBackend, bin string, allowSUID bool, arg
 		DisableHostLockdown: true,
 	})
 	skipWhenFixedAddressRefused(t, "New(parityprobe)", err)
+	closed := false
 	defer func() {
-		if err := sb.Close(); err != nil {
-			t.Errorf("Close: %v", err)
+		if !closed {
+			if err := sb.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
 		}
 	}()
-	code, err := sb.Run(ctx)
-	skipWhenFixedAddressRefused(t, "Run(parityprobe)", err)
-	if errOut.Len() > 0 {
-		t.Logf("guest stderr:\n%s", errOut.String())
+	code, runErr := sb.Run(ctx)
+	closeErr := sb.Close()
+	closed = true
+	logParityProbeOutput(t.Logf, out.String(), errOut.String(), runErr)
+	if closeErr != nil {
+		t.Errorf("Close: %v", closeErr)
 	}
+	skipWhenFixedAddressRefused(t, "Run(parityprobe)", runErr)
 	return code, out.String()
+}
+
+func logParityProbeOutput(logf func(string, ...any), stdout, stderr string, runErr error) {
+	if stderr != "" {
+		logf("guest stderr:\n%s", stderr)
+	}
+	if runErr != nil && stdout != "" {
+		logf("guest stdout before error:\n%s", stdout)
+	}
+}
+
+func TestLogParityProbeOutput(t *testing.T) {
+	var logs []string
+	logf := func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	logParityProbeOutput(logf, "START check-1\nPASS check-1\nSTART check-2\n", "stderr line\n", context.DeadlineExceeded)
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "stderr line") || !strings.Contains(joined, "START check-2") {
+		t.Fatalf("expected stderr and stdout transcript in logs, got:\n%s", joined)
+	}
+
+	var stderrOnlyLogs []string
+	logParityProbeOutput(func(format string, args ...any) {
+		stderrOnlyLogs = append(stderrOnlyLogs, fmt.Sprintf(format, args...))
+	}, "DONE\n", "warning line\n", nil)
+	if len(stderrOnlyLogs) != 1 || !strings.Contains(stderrOnlyLogs[0], "warning line") || strings.Contains(stderrOnlyLogs[0], "DONE") {
+		t.Fatalf("expected only stderr logged on clean run, got: %v", stderrOnlyLogs)
+	}
+
+	var okLogs []string
+	logParityProbeOutput(func(format string, args ...any) {
+		okLogs = append(okLogs, fmt.Sprintf(format, args...))
+	}, "DONE\n", "", nil)
+	if len(okLogs) != 0 {
+		t.Fatalf("logged %d entries on clean run without stderr, want 0: %v", len(okLogs), okLogs)
+	}
 }
 
 // TestE2ERunscParityKernelFeatures checks the guest kernel features that
