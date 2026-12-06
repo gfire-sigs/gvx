@@ -42,7 +42,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
-	sentrytime "z.gfire.dev/gvx/pkg/sentry/time"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
@@ -866,7 +865,7 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	// Capture the early boot sample before async page and state loading so
 	// architectures without a fixed counter frequency register can prime VDSO
 	// parameters immediately on restore.
-	clocks := sb.clocksForPlatform(sentrytime.NewPrimedCalibratedClocks(false))
+	clocks := sb.clocksForPlatform(sb.newBootClocks())
 
 	pagesMetaReader := stateio.NewBufioReadCloser(io.NopCloser(pagesMetaFile))
 	pagesAsyncReader := stateio.NewIOReader(nopCloseReaderAt{pagesFile}, 4<<20, 1024, 4)

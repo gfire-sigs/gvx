@@ -70,11 +70,10 @@ func assertVDSOSpanOutput(t *testing.T, backendName, out string) {
 		t.Fatalf("missing VVAR_AFTER line:\n%s", out)
 	}
 
-	if backendName == "whpx" {
-		if boot.monoReady != 0 || after.monoReady != 0 || boot.realReady != 0 || after.realReady != 0 {
-			t.Errorf("whpx published VDSO ready flags boot=(%d,%d) after=(%d,%d), want all 0",
-				boot.monoReady, boot.realReady, after.monoReady, after.realReady)
-		}
+	t.Logf("%s VDSO: boot=%+v after=%+v", backendName, boot, after)
+	if backendName == "whpx" && boot.monoReady == 0 && after.monoReady == 0 && boot.realReady == 0 && after.realReady == 0 {
+		// WHPX fails closed when the host scales the guest counter frequency or
+		// exposes unsynchronized per-vCPU offsets.
 		return
 	}
 
@@ -93,9 +92,10 @@ func assertVDSOSpanOutput(t *testing.T, backendName, out string) {
 }
 
 // TestE2EVDSOClockGettime verifies that guest [vvar] receives live calibrated
-// parameters on backends sharing the host counter (hvf and systrap), stays
-// strictly monotonic and agrees with raw SYS_CLOCK_GETTIME across the 1 s
-// calibration transition, and keeps [vvar] safely unpopulated on whpx.
+// parameters on backends with synchronized guest counters (hvf, systrap, and
+// calibrated whpx), stays strictly monotonic and agrees with raw
+// SYS_CLOCK_GETTIME across the 1 s calibration transition, and fails closed
+// safely when whpx counter calibration cannot verify a 1:1 counter domain.
 func TestE2EVDSOClockGettime(t *testing.T) {
 	bin := acceptprog.BuildParityProbe(t, runtime.GOARCH)
 	for _, b := range fixedAddressBackends() {

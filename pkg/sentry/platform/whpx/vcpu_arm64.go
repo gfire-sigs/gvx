@@ -198,6 +198,9 @@ func (c *Context) onStubExit(v *vcpu, ex exitInfo, ac *arch.Context64) (runResul
 	}
 	v.st.parked = true
 	v.st.exitPC = ex.pc
+	if v.p.counterCheckDue.Load() && v.p.counterCheckDue.Swap(false) {
+		v.p.checkVPCounterDrift(v)
+	}
 
 	var t trap
 	if emulateA64SysReg(comm, &v.ids) {
@@ -296,6 +299,9 @@ func (c *Context) onCancel(v *vcpu, _ exitInfo, ac *arch.Context64) (cancelActio
 			return cancelInterrupt, err
 		}
 		v.st.parked = false
+		if v.p.counterCheckDue.Load() && v.p.counterCheckDue.Swap(false) {
+			v.p.checkVPCounterDrift(v)
+		}
 		return cancelInterrupt, nil
 	}
 	entry, reload := v.stubRanges()

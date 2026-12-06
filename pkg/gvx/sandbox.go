@@ -258,7 +258,6 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 
 	sb = &Sandbox{
 		cfg:            cfg,
-		bootClocks:     sentrytime.NewPrimedCalibratedClocks(false),
 		kernelReady:    make(chan struct{}),
 		runDone:        make(chan struct{}),
 		detachDebugLog: attachDebugLogSink(cfg.DebugLog),
@@ -283,6 +282,7 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 	sb.plat = opened.plat
 	sb.platName = opened.name
 	sb.fallbackFrom = opened.fallbackFrom
+	sb.bootClocks = sb.newBootClocks()
 
 	if err := sb.openExtensions(ctx); err != nil {
 		return cleanup(err)

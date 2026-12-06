@@ -98,6 +98,59 @@ func TestClocksForPlatformSuppression(t *testing.T) {
 	}
 }
 
+type fakeCounterDomainPlatform struct {
+	platform.Platform
+	offset int64
+	gen    uint64
+	ok     bool
+	checks int
+}
+
+func (f *fakeCounterDomainPlatform) SupportsHostVDSO() bool { return f.ok }
+func (f *fakeCounterDomainPlatform) GuestCounterState() (int64, uint64, bool) {
+	return f.offset, f.gen, f.ok
+}
+func (f *fakeCounterDomainPlatform) CheckCounterDrift() { f.checks++ }
+
+func TestNewBootClocksUsesGuestCounterDomain(t *testing.T) {
+	const (
+		offA int64 = -1_000_000_000_000
+		offB int64 = -4_000_000_000_000
+	)
+	domA := &fakeCounterDomainPlatform{offset: offA, gen: 1, ok: true}
+	domB := &fakeCounterDomainPlatform{offset: offB, gen: 1, ok: true}
+	sbA := &Sandbox{plat: domA}
+	sbB := &Sandbox{plat: domB}
+
+	clocksA := sbA.clocksForPlatform(sbA.newBootClocks())
+	clocksB := sbB.clocksForPlatform(sbB.newBootClocks())
+	if _, isNoVDSO := clocksA.(noVDSOClocks); isNoVDSO {
+		t.Fatal("clocksForPlatform suppressed VDSO for synchronized GuestCounterDomain")
+	}
+
+	resA := clocksA.Update(true)
+	resB := clocksB.Update(true)
+	if domA.checks != 1 || domB.checks != 1 {
+		t.Fatalf("CheckCounterDrift calls = (%d, %d), want (1, 1); newBootClocks bypassed GuestCounterDomain",
+			domA.checks, domB.checks)
+	}
+	if resA.MonotonicOk && resB.MonotonicOk {
+		gotDiff := int64(resA.Monotonic.BaseCycles) - int64(resB.Monotonic.BaseCycles)
+		wantDiff := offA - offB
+		// Allow generous margin for host TSC advancing between the two calls.
+		const margin int64 = 500_000_000
+		if gotDiff < wantDiff-margin || gotDiff > wantDiff+margin {
+			t.Fatalf("BaseCycles delta (A - B) = %d, want near %d (offA - offB)", gotDiff, wantDiff)
+		}
+	}
+
+	// Disabled GuestCounterDomain must suppress VDSO publishing.
+	domA.ok = false
+	if _, isNoVDSO := sbA.clocksForPlatform(sbA.newBootClocks()).(noVDSOClocks); !isNoVDSO {
+		t.Fatal("clocksForPlatform did not suppress VDSO when GuestCounterDomain ok=false")
+	}
+}
+
 type fakeHostBlockPlatform struct {
 	platform.Platform
 	blockSize uint64

@@ -37,8 +37,9 @@ func TestRegisterNamesMatchTheHeader(t *testing.T) {
 		{"Idtr", x64RegIdtr, 0x1A}, {"Gdtr", x64RegGdtr, 0x1B},
 		{"Cr0", x64RegCr0, 0x1C}, {"Cr2", x64RegCr2, 0x1D}, {"Cr3", x64RegCr3, 0x1E}, {"Cr4", x64RegCr4, 0x1F},
 		{"XCr0", x64RegXcr0, 0x27},
-		{"Efer", x64RegEfer, 0x2001}, {"KernelGsBase", x64RegKernelGsBase, 0x2002},
+		{"Tsc", x64RegTsc, 0x2000}, {"Efer", x64RegEfer, 0x2001}, {"KernelGsBase", x64RegKernelGsBase, 0x2002},
 		{"Star", x64RegStar, 0x2008}, {"Lstar", x64RegLstar, 0x2009}, {"Cstar", x64RegCstar, 0x200A}, {"Sfmask", x64RegSfmask, 0x200B},
+		{"TscVirtualOffset", x64RegTscVirtualOffset, 0x2087},
 		{"InternalActivityState", x64RegInternalActivity, 0x80000005},
 		{"X0", a64RegX0, 0x20000}, {"Fp", a64RegFp, 0x2001D}, {"Lr", a64RegLr, 0x2001E},
 		{"Sp", a64RegSp, 0x2001F}, {"SpEl0", a64RegSpEl0, 0x20020}, {"SpEl1", a64RegSpEl1, 0x20021},
@@ -48,7 +49,7 @@ func TestRegisterNamesMatchTheHeader(t *testing.T) {
 		{"FarEl1", a64RegFar, 0x40009}, {"MairEl1", a64RegMair, 0x4000B}, {"VbarEl1", a64RegVbar, 0x4000C},
 		{"TpidrEl1", a64RegTpidrEl1, 0x4000E}, {"TpidrroEl0", a64RegTpidrro, 0x40010}, {"TpidrEl0", a64RegTpidrEl0, 0x40011},
 		{"Fpcr", a64RegFpcr, 0x40012}, {"Fpsr", a64RegFpsr, 0x40013}, {"SpsrEl1", a64RegSpsrEl1, 0x40014},
-		{"ElrEl1", a64RegElrEl1, 0x40015}, {"CntkctlEl1", a64RegCntkctl, 0x58008},
+		{"ElrEl1", a64RegElrEl1, 0x40015}, {"CntkctlEl1", a64RegCntkctl, 0x58008}, {"CntvctEl0", a64RegCntvct, 0x58011},
 	} {
 		if c.got != c.want {
 			t.Errorf("register %s is %#x, the header says %#x", c.name, c.got, c.want)

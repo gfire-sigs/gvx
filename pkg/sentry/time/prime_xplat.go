@@ -16,6 +16,7 @@ package time
 
 import (
 	"sync"
+	"sync/atomic"
 	stdtime "time"
 )
 
@@ -52,6 +53,8 @@ type bootClockSample struct {
 type PrimedCalibratedClocks struct {
 	inner     *CalibratedClocks
 	knownFreq uint64
+	domain    GuestCounterDomain
+	domainGen atomic.Uint64
 
 	bootMu sync.Mutex
 	// +checklocks:bootMu
@@ -103,6 +106,27 @@ func (p *PrimedCalibratedClocks) takeBootMonotonic() bootClockSample {
 
 // Update implements Clocks.Update.
 func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
+	var domainGenBefore uint64
+	if p.domain != nil {
+		p.domain.CheckCounterDrift()
+		_, gen, ok := p.domain.GuestCounterState()
+		if !ok {
+			p.resetAll("guest counter domain unavailable")
+			p.domainGen.Store(gen)
+			return UpdateResult{}
+		}
+		prev := p.domainGen.Load()
+		if prev != 0 && prev != gen {
+			p.resetAll("guest counter offset shifted")
+			p.domainGen.Store(gen)
+			return UpdateResult{}
+		}
+		if prev == 0 {
+			p.domainGen.Store(gen)
+		}
+		domainGenBefore = gen
+	}
+
 	var res UpdateResult
 
 	// Update and prime CLOCK_MONOTONIC first. On architectures without a fixed
@@ -119,7 +143,23 @@ func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 	if p.inner.monotonicRaw != nil {
 		res.MonotonicRaw, res.MonotonicRawOk = updateClockWithSeedFreq(p.inner.monotonicRaw, parked, seedFreq)
 	}
+
+	if p.domain != nil {
+		_, genAfter, okAfter := p.domain.GuestCounterState()
+		if !okAfter || genAfter != domainGenBefore {
+			p.resetAll("guest counter domain changed during update")
+			p.domainGen.Store(genAfter)
+			return UpdateResult{}
+		}
+	}
 	return res
+}
+
+func (p *PrimedCalibratedClocks) resetAll(reason string) {
+	_ = p.takeBootMonotonic()
+	resetClockIfPopulated(p.inner.monotonic, reason)
+	resetClockIfPopulated(p.inner.realtime, reason)
+	resetClockIfPopulated(p.inner.monotonicRaw, reason)
 }
 
 func (p *PrimedCalibratedClocks) updateMonotonic(parked bool) (Parameters, bool) {
@@ -253,7 +293,34 @@ func primeClockFromBootSample(c *CalibratedClock, boot sample) (Parameters, bool
 
 // GetTime implements Clocks.GetTime.
 func (p *PrimedCalibratedClocks) GetTime(c ClockID) (int64, error) {
-	return p.inner.GetTime(c)
+	if p.domain == nil {
+		return p.inner.GetTime(c)
+	}
+	switch c {
+	case Monotonic, Realtime:
+	case MonotonicRaw:
+		if p.inner.monotonicRaw == nil {
+			return p.inner.GetTime(c)
+		}
+	default:
+		return p.inner.GetTime(c)
+	}
+	calibratedGen := p.domainGen.Load()
+	_, gen1, ok1 := p.domain.GuestCounterState()
+	if !ok1 || calibratedGen == 0 || gen1 != calibratedGen {
+		now, err := clockGettime(c)
+		return int64(now), err
+	}
+	v, err := p.inner.GetTime(c)
+	if err != nil {
+		return 0, err
+	}
+	_, gen2, ok2 := p.domain.GuestCounterState()
+	if !ok2 || gen2 != gen1 || p.domainGen.Load() != calibratedGen {
+		now, err := clockGettime(c)
+		return int64(now), err
+	}
+	return v, nil
 }
 
 // MonotonicRawEnabled implements Clocks.MonotonicRawEnabled.
@@ -263,5 +330,21 @@ func (p *PrimedCalibratedClocks) MonotonicRawEnabled() bool {
 
 // TSCSnapshot implements Clocks.TSCSnapshot.
 func (p *PrimedCalibratedClocks) TSCSnapshot() (TSCSnapshot, bool) {
-	return p.inner.TSCSnapshot()
+	if p.domain == nil {
+		return p.inner.TSCSnapshot()
+	}
+	calibratedGen := p.domainGen.Load()
+	_, gen1, ok1 := p.domain.GuestCounterState()
+	if !ok1 || calibratedGen == 0 || gen1 != calibratedGen {
+		return TSCSnapshot{}, false
+	}
+	snap, ok := p.inner.TSCSnapshot()
+	if !ok {
+		return TSCSnapshot{}, false
+	}
+	_, gen2, ok2 := p.domain.GuestCounterState()
+	if !ok2 || gen2 != gen1 || p.domainGen.Load() != calibratedGen {
+		return TSCSnapshot{}, false
+	}
+	return snap, true
 }

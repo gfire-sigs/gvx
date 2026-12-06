@@ -730,10 +730,11 @@ func TestProbeHaltAutoResumeAndZeroSetRegs(t *testing.T) {
 				return nil
 			}
 			p, err := newPlatform(fb, Options{
-				processors:    2,
-				xsaveLayout:   testXsaveLayout(),
-				fpLimit:       testFPLimit,
-				skipHaltProbe: false,
+				processors:       2,
+				xsaveLayout:      testXsaveLayout(),
+				fpLimit:          testFPLimit,
+				skipHaltProbe:    false,
+				skipCounterCalib: true,
 			})
 			if err != nil {
 				t.Fatalf("newPlatform: %v", err)
@@ -982,10 +983,11 @@ func TestProbeHaltAutoResumeShortCircuitsOnHaltedActivityState(t *testing.T) {
 		return nil
 	}
 	p, err := newPlatform(fb, Options{
-		processors:    2,
-		xsaveLayout:   testXsaveLayout(),
-		fpLimit:       testFPLimit,
-		skipHaltProbe: false,
+		processors:       2,
+		xsaveLayout:      testXsaveLayout(),
+		fpLimit:          testFPLimit,
+		skipHaltProbe:    false,
+		skipCounterCalib: true,
 	})
 	if err != nil {
 		t.Fatalf("newPlatform: %v", err)
