@@ -48,7 +48,7 @@ The repository builds four deliverables backed by core subsystems and an isolate
 | Deliverable or Subsystem | Owning Packages | Component Specification |
 | :--- | :--- | :--- |
 | Standalone CLI (`rungvx`) | `cmd/rungvx`, `pkg/rungvx` | [`cli.md`](cli.md) |
-| Embeddable Go SDK & Control | `pkg/gvx`, `pkg/gvx/{control,shm,tuning,exttest}` | Section 3.13; [`control-protocol.md`](control-protocol.md) |
+| Embeddable Go SDK & Control | `pkg/gvx`, `pkg/gvx/{control,shm,tuning,exttest}` | [Section 3.15](#315-sandbox-lifecycle); [`components/sandbox.md`](components/sandbox.md); [`control-protocol.md`](control-protocol.md) |
 | Extension Submodule (`ext/`) | `ext/cmd/rungvx`, `ext/extensions/gpu` | [`extensions-plan.md`](extensions-plan.md) |
 | Optional Containerd Control Shim | `cmd/containerd-shim-gvx-v2`, `internal/gvxshim` | Section 3.10 |
 | Android Library (`gvx-android.aar`) | `android/`, `tools/androidprobe` | [`components/android.md`](components/android.md) |
@@ -354,13 +354,35 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `manifest.json` | `pkg/gvx` (`CheckpointManifest` v1..v3) | JSON recording version (`1`..`3`), targets, `layer_digests`, `mounts`, `net_mode`, `eth0`, `memory_limit_bytes` (`1 MiB` max). |
 | `state.img` | `pkg/state/statefile`, `pkg/sentry/state` | 8-byte `"gVisorSF"` magic, `uint64` metadata length, and `compressio` stream holding `cpuid.FeatureSet` and `kernel.Kernel`. |
 | `pages.meta` | `pkg/sentry/pgalloc` | `uint64` length + `MemoryFileMetadataProto` + private metadata keyed by `ResourceID` (`256 MiB` or `131,072` chunks max). |
-| `pages.img` | `pkg/sentry/pgalloc`, `stateio` | Non-zero 4 KiB ranges scanned with `SEEK_DATA`/`SEEK_HOLE` via `AsyncMFLoader` (`2 * memoryLimit + 1 GiB` max). |
+| `pages.img` | `pkg/sentry/pgalloc`, `stateio` | Non-zero 4 KiB ranges scanned with `SEEK_DATA`/`SEEK_HOLE` via `AsyncMFLoader`, bounded by `restoreFileLimit`. [Section 2.5](components/sandbox.md#25-restore-path) of `components/sandbox.md` states the bound. |
 
 During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and WireGuard workers, captures `stackExtState`, stages unlinked `hostfs` files (`.gvx_tmp_*`), and commits `ext4lite` JBD2 journals. Post-pause failures resume the guest (except post-NIC-teardown `LeaveRunning: false`, exiting `137`). During restore, `gvx.Restore` checks manifest equality, opens backing handles before `hostlockdown.Apply()`, and rebinds mounts, stdio, and Netstack inside lockdown.
 
 ### 3.14 Android Host Runtime and Packaging
 
 `scripts/android/build-sdk.sh` compiles `cmd/rungvx` (`GOOS=android`, `CGO_ENABLED=1`) into `jni/arm64-v8a/librungvx.so` inside `gvx-android.aar` (`minSdkVersion 31`) so PackageManager extracts it under `apk_data_file`. `dev.gfire.gvx.Gvx` passes app-private `HOME`/`TMPDIR` and active `--host-dns` servers, while `android/sample` runs inside a `specialUse` foreground service. Consult [`components/android.md`](components/android.md) for `MFD_EXEC`, 16 KiB sub-blocks, and the 32-process ceiling.
+
+### 3.15 Sandbox Lifecycle
+
+`pkg/gvx` orders the subsystems of this section so that every host handle exists before `hostlockdown.Apply()` seals the process. The table below summarizes the stages. [Section 2](components/sandbox.md#2-design-and-invariants) of [`components/sandbox.md`](components/sandbox.md) holds the ordered steps and is the source of this table.
+
+> [!IMPORTANT]
+> Add a new host resource to `New` or `Restore` before the lockdown stage. A resource that opens later fails under the active lockdown. [Section 2.1](components/sandbox.md#21-lifecycle-of-a-fresh-sandbox-new) lists the steps of `New`, and [Section 2.5](components/sandbox.md#25-restore-path) lists the differences of `Restore`.
+
+
+| Stage | Owner | Host Resources Opened or Bound |
+| :--- | :--- | :--- |
+| Configuration | `Config.normalize` | None. An invalid configuration fails before any handle opens. |
+| Host certificates | `hostcerts.Collect` | Host trust stores, when `Config.HostCACerts` is set. |
+| Platform | `openPlatform` | Hypervisor partition or `systrap` stub host. |
+| Extensions | `openExtensions` | Helper processes and shared-memory importer. |
+| Image | `initOCILayers` | One read-only handle per EROFS layer. |
+| Mounts | `openMounts` | `hostfs` workspaces and `ext4lite` images. |
+| Network | `initNetstack` | Published port listeners and the WireGuard UDP socket. |
+| Memory and checkpoints | `createKernelMemoryFile`, `openCheckpointBundleFiles` | Backing memory file and checkpoint bundle files. |
+| Lockdown | `hostlockdown.Apply` | None. The host OS rejects every later handle. |
+| Guest | `Sandbox.Run` | None. The kernel mounts the handles above and starts PID 1. |
+| Teardown | `Sandbox.Close` | Releases the handles in dependency order; the platform closes before the memory files and the mounts. |
 
 ---
 

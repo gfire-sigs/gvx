@@ -106,6 +106,7 @@ type Sandbox struct {
 	ckptFiles    *checkpointBundleFiles
 	cleanCkptDir string
 	absCkptDir   string
+	// docs/components/sandbox.md Section 2.6 restates the order below.
 	// Lock order: opMu -> mountOpMu / ckptMu -> resourceMu -> mu -> execMu / rpcMountsMu.
 	opMu                 sync.RWMutex
 	mountOpMu            sync.Mutex
