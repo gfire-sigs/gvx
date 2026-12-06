@@ -422,9 +422,10 @@ type Config struct {
 	WorkspaceMetaDir string
 
 	// WorkspaceSymlinkMode selects how hostfs stores guest-created symbolic
-	// links inside WorkspacePath. Valid only when WorkspacePath is set. Empty
-	// defaults to SymlinkVirtual (or SymlinkContained when WorkspacePermMode
-	// is HostPermHost). SymlinkHost is Linux only.
+	// links and exposes host symbolic links inside WorkspacePath. Valid only
+	// when WorkspacePath is set. Empty defaults to SymlinkVirtual (or
+	// SymlinkContained when WorkspacePermMode is HostPermHost). SymlinkHost is
+	// Linux only; with HostPermHost it writes guest links verbatim to the host.
 	WorkspaceSymlinkMode SymlinkMode
 
 	// WorkspacePermMode selects how hostfs persists permissions and ownership

@@ -98,7 +98,7 @@ func (w *Workspace) openRawHostDirLocked(rawHostRel string) (h hostDirHandle, ow
 //     name, or shadowed by a virtual symlink while unsafe at destRel
 //     causes ErrPathTraversal so a rename or exchange cannot unhide, retarget,
 //     or leave an unsafe host link on disk.
-//   - Visible host symlinks that would violate hostSymlinkSafeAtLocked at
+//   - Visible host symlinks that would violate hostSymlinkKeptAtLocked at
 //     destRel are returned for durable pre-move demotion.
 //
 // Callers hold w.mu for writing and the exclusive metadata lock.

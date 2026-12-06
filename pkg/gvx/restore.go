@@ -404,6 +404,15 @@ func manifestPermModeEqual(a, b HostPermMode) bool {
 	return a == b
 }
 
+func manifestSymlinkModeEqual(a, b SymlinkMode) bool {
+	na, errA := parseSymlinkMode(a)
+	nb, errB := parseSymlinkMode(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return (na == SymlinkHost) == (nb == SymlinkHost)
+}
+
 func manifestVolumeLimitEqual(a, b *ManifestVolumeLimit) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -443,7 +452,8 @@ func (s *Sandbox) validateManifestMounts(bundleMounts []ManifestMount) error {
 		}
 		if (manifestMountKey{bm.Type, bm.GuestPath, bm.ReadOnly, bm.Kind}) != (manifestMountKey{wm.Type, wm.GuestPath, wm.ReadOnly, wm.Kind}) ||
 			!manifestVolumeLimitEqual(bm.VolumeLimit, wm.VolumeLimit) ||
-			!manifestPermModeEqual(bm.PermMode, wm.PermMode) {
+			!manifestPermModeEqual(bm.PermMode, wm.PermMode) ||
+			!manifestSymlinkModeEqual(bm.SymlinkMode, wm.SymlinkMode) {
 			return fmt.Errorf("%w: mounts mismatch at %q: bundle has %+v, config has %+v", ErrCheckpointManifest, wm.GuestPath, bm, wm)
 		}
 		if bm.Dynamic {

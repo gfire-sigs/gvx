@@ -14,7 +14,10 @@
 
 package hostfs
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestHostSymlinkVisibleRule(t *testing.T) {
 	cases := []struct {
@@ -50,5 +53,24 @@ func TestParseSymlinkModeAcceptsHost(t *testing.T) {
 	}
 	if _, err := parseSymlinkMode("Host"); err == nil {
 		t.Fatalf("parseSymlinkMode(%q) succeeded, want error", "Host")
+	}
+}
+
+func TestSymlinkHostRejectedForNonLinuxHostOS(t *testing.T) {
+	dir := t.TempDir()
+	for _, hostOS := range []string{"android", "darwin", "windows"} {
+		t.Run(hostOS, func(t *testing.T) {
+			ws, err := openWorkspace(dir, false, workspaceOptions{
+				hostOS:      hostOS,
+				symlinkMode: SymlinkHost,
+			})
+			if err == nil {
+				_ = ws.Close()
+				t.Fatalf("openWorkspace(hostOS=%q, SymlinkHost) succeeded, want error", hostOS)
+			}
+			if !strings.Contains(err.Error(), "Linux") {
+				t.Fatalf("openWorkspace(hostOS=%q, SymlinkHost) err = %v, want Linux message", hostOS, err)
+			}
+		})
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -385,5 +386,30 @@ func TestRunFlagsUmaskAndHostfsMountOptions(t *testing.T) {
 		if !badDone || code != 2 {
 			t.Fatalf("parse(%v) = (code=%d, done=%v), want usage error 2", args, code, badDone)
 		}
+	}
+}
+
+func TestRunFlagsMountSymlinksHost(t *testing.T) {
+	wsDir := t.TempDir()
+	spec := "type=bind,src=" + wsDir + ",dst=/work,readonly,symlinks=host"
+	rc, code, done, stderr := parse(t, "--mount", spec, "-image=x")
+	if runtime.GOOS != "linux" {
+		if !done || code != 2 {
+			t.Fatalf("parse(%q) off Linux = (code=%d, done=%v, stderr=%q), want usage error 2", spec, code, done, stderr)
+		}
+		return
+	}
+	if done {
+		t.Fatalf("parse(%q) ended on Linux: %s", spec, stderr)
+	}
+	want := []gvx.Mount{{
+		Kind:        gvx.MountBind,
+		HostPath:    wsDir,
+		GuestPath:   "/work",
+		ReadOnly:    true,
+		SymlinkMode: gvx.SymlinkHost,
+	}}
+	if !reflect.DeepEqual(rc.cfg.Mounts, want) {
+		t.Fatalf("Mounts = %+v, want %+v", rc.cfg.Mounts, want)
 	}
 }

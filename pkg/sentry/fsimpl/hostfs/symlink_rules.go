@@ -59,8 +59,9 @@ const (
 	// SymlinkHost shows every host symbolic link to the guest with its host
 	// target string, including absolute targets and relative targets that leave
 	// the workspace. The Sentry resolves the target in the guest mount namespace;
-	// the host never follows it. Guest-created links follow SymlinkContained
-	// rules. Linux hosts only.
+	// the host never follows it. With PermVirtual, guest-created links obey
+	// SymlinkContained rules. With PermHost, guest-created links write targets
+	// verbatim on the host and renames keep host links native. Linux hosts only.
 	SymlinkHost SymlinkMode = "host"
 )
 
@@ -463,14 +464,15 @@ func (w *Workspace) hostSymlinkSafeAtLocked(destRel, destLeaf, target string, ov
 // hostSymlinkKeptAtLocked reports whether an existing host symbolic link with
 // host target string target may stay a native host link when it moves to
 // destRel under the host name destLeaf. In SymlinkHost mode an absolute
-// target keeps its host meaning at any path, so only the destination name is
-// checked. With PermHost as well, every target stays verbatim, as a host rename
-// would leave it, because there is no virtual store to demote into. Every
-// other case applies hostSymlinkSafeAtLocked. Callers hold w.mu.
+// target keeps its host meaning at any path, so this verifies only the
+// destination path and name (blocking hidden/internal ancestors). With
+// PermHost as well, every target stays verbatim, as a host rename would leave
+// it, because there is no virtual store to demote into. Every other case
+// applies hostSymlinkSafeAtLocked. Callers hold w.mu.
 func (w *Workspace) hostSymlinkKeptAtLocked(destRel, destLeaf, target string, overrides map[string]string, badDstLeaf map[string]struct{}) bool {
 	if w.symlinkMode == SymlinkHost && (w.permMode == PermHost || strings.HasPrefix(target, "/")) {
 		parentRel, destName := splitParent(destRel)
-		return destLeaf == destName && w.validPlainComponentLocked(parentRel, destName)
+		return destLeaf == destName && !w.targetsHiddenPathLocked(destRel) && w.validPlainComponentLocked(parentRel, destName)
 	}
 	_, ok := w.hostSymlinkSafeAtLocked(destRel, destLeaf, target, overrides, badDstLeaf)
 	return ok
