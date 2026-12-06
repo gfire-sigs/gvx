@@ -267,18 +267,32 @@ func TestROSmallFileCacheServesWithoutHostCallsAndInvalidatesOnHostEdit(t *testi
 		t.Fatalf("read after host edit + TTL = %q, want %q", got3, updatedContent)
 	}
 
-	// Replacing the host file via atomic rename (new inode) must also refresh after TTL.
+	// Replacing an unmapped cached host file via atomic rename (new inode) must
+	// also refresh after TTL. Use a dedicated file because small.txt above was
+	// passed through ConfigureMMap, whose chunkcache retains a host handle that
+	// blocks MoveFileExW replacement on Windows NTFS.
+	replacePath := filepath.Join(dir, "replace.txt")
+	if err := os.WriteFile(replacePath, []byte("before rename"), 0o644); err != nil {
+		t.Fatalf("WriteFile(replace): %v", err)
+	}
+	rfd1 := e.mustOpen("replace.txt", linux.O_RDONLY)
+	if got := e.readAll(rfd1); string(got) != "before rename" {
+		rfd1.DecRef(e.ctx)
+		t.Fatalf("replace initial read = %q, want %q", got, "before rename")
+	}
+	rfd1.DecRef(e.ctx)
+
 	replacedContent := []byte("replaced inode")
-	tmpPath := filepath.Join(dir, "small.tmp")
+	tmpPath := filepath.Join(dir, "replace.tmp")
 	if err := os.WriteFile(tmpPath, replacedContent, 0o644); err != nil {
 		t.Fatalf("WriteFile(tmp): %v", err)
 	}
-	if err := os.Rename(tmpPath, smallPath); err != nil {
-		t.Fatalf("Rename(tmp to small): %v", err)
+	if err := os.Rename(tmpPath, replacePath); err != nil {
+		t.Fatalf("Rename(tmp to replace): %v", err)
 	}
 	clock.Advance(cacheTTL + time.Millisecond)
 
-	fd4 := e.mustOpen("small.txt", linux.O_RDONLY)
+	fd4 := e.mustOpen("replace.txt", linux.O_RDONLY)
 	got4 := e.readAll(fd4)
 	fd4.DecRef(e.ctx)
 	if !bytes.Equal(got4, replacedContent) {
@@ -539,6 +553,57 @@ func TestMetaLockSharedMappingCrossWorkspaceVisibilityAndCloseRace(t *testing.T)
 	st2 := envRO.mustStat("shared.txt")
 	if got := st2.Mode & 0o777; got != 0o751 {
 		t.Fatalf("second cross-workspace mode without TTL advance = %#o, want 0751", got)
+	}
+
+	// Also verify cross-workspace appended commits when the writer uses pathKeys
+	// (e.g. coarse birth-time ext4 on Android) and the read-only peer uses ID keys.
+	mixedDir := resolvedTempDir(t)
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(mixedDir, 0o755); err != nil {
+			t.Fatalf("Chmod(mixed): %v", err)
+		}
+	}
+	mixedClock := &testClock{}
+	mixedClock.ns.Store(int64(time.Hour))
+	mixedRO, err := openWorkspace(mixedDir, true, workspaceOptions{
+		coalesce:   time.Hour,
+		noOrphanGC: true,
+		clock:      mixedClock.now,
+	})
+	if err != nil {
+		t.Fatalf("openWorkspace(mixedRO): %v", err)
+	}
+	mixedEnvRO := mountEnv(t, mixedRO, mixedDir)
+	t.Cleanup(func() {
+		mixedEnvRO.root.DecRef(mixedEnvRO.ctx)
+		if err := mixedRO.Close(); err != nil {
+			t.Errorf("mixedRO.Close: %v", err)
+		}
+	})
+	mixedEnvRW := newEnvInDirWithOptions(t, mixedDir, workspaceOptions{
+		coalesce:   time.Hour,
+		noOrphanGC: true,
+		pathKeys:   true,
+	})
+	mixedEnvRW.writeFile("mixed.txt", []byte("meta"))
+	if err := mixedEnvRW.setStat("mixed.txt", linux.Statx{Mask: linux.STATX_MODE, Mode: 0o640}); err != nil {
+		t.Fatalf("mixed setStat(0640): %v", err)
+	}
+	if err := mixedEnvRW.ws.Sync(); err != nil {
+		t.Fatalf("mixed Sync(0640): %v", err)
+	}
+	mixedClock.Advance(cacheTTL + time.Millisecond)
+	if got := mixedEnvRO.mustStat("mixed.txt").Mode & 0o777; got != 0o640 {
+		t.Fatalf("mixed first cross-workspace mode = %#o, want 0640", got)
+	}
+	if err := mixedEnvRW.setStat("mixed.txt", linux.Statx{Mask: linux.STATX_MODE, Mode: 0o751}); err != nil {
+		t.Fatalf("mixed setStat(0751): %v", err)
+	}
+	if err := mixedEnvRW.ws.Sync(); err != nil {
+		t.Fatalf("mixed Sync(0751): %v", err)
+	}
+	if got := mixedEnvRO.mustStat("mixed.txt").Mode & 0o777; got != 0o751 {
+		t.Fatalf("mixed second cross-workspace mode without TTL advance = %#o, want 0751", got)
 	}
 
 	// Concurrent maybeRefreshMeta calls racing with Workspace.Close must never crash or race.

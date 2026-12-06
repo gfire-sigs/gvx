@@ -767,6 +767,11 @@ func (w *Workspace) applyAppendedTailLocked(diskInfo hostInfo) (torn bool, err e
 	if err != nil {
 		return false, err
 	}
+	for _, op := range ops {
+		if op.key.isPath() != w.pathKeys {
+			return false, errForeignKeyKind
+		}
+	}
 	if w.meta.applyExternal(ops) {
 		w.metaEpoch.Add(1)
 	}
@@ -890,7 +895,10 @@ func (w *Workspace) journalFull(n int) bool {
 	return w.journal.ops+n > journalCompactFactor*w.meta.size()+slack || w.journal.size > journalMaxBytes
 }
 
-var errFrameTooLarge = errors.New("hostfs: metadata batch exceeds one frame")
+var (
+	errFrameTooLarge  = errors.New("hostfs: metadata batch exceeds one frame")
+	errForeignKeyKind = errors.New("hostfs: metadata journal append uses foreign key kind")
+)
 
 // appendMeta writes ops as one frame at the end of the journal and flushes the
 // file. Callers hold w.flushMu.
