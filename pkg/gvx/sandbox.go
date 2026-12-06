@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/fd"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/hostcerts"
@@ -62,7 +63,11 @@ type Sandbox struct {
 	plat         platform.Platform
 	platName     string
 	fallbackFrom error
-	memFile      *pgalloc.MemoryFile
+	// featureSet holds the CPU features that New gives to a fresh kernel: the
+	// guest features of plat, limited to Config.CPUProfile. A restored kernel
+	// loads its features from the bundle and leaves the field zero.
+	featureSet cpuid.FeatureSet
+	memFile    *pgalloc.MemoryFile
 	// bootClocks captures an early startup sample so VDSO parameters are ready
 	// before guest execution begins.
 	bootClocks sentrytime.Clocks
@@ -293,6 +298,10 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 	sb.plat = opened.plat
 	sb.platName = opened.name
 	sb.fallbackFrom = opened.fallbackFrom
+	sb.featureSet, err = restrictToCPUProfile(guestFeatureSet(sb.plat), cfg.CPUProfile)
+	if err != nil {
+		return cleanup(err)
+	}
 	sb.bootClocks = sb.newBootClocks()
 
 	if err := sb.openExtensions(ctx); err != nil {

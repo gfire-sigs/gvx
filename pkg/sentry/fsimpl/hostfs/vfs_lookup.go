@@ -162,12 +162,104 @@ func (fs *filesystem) walkParentDirLocked(ctx context.Context, rp *vfs.Resolving
 	return d, nil
 }
 
-// resolveLocked resolves rp to an existing file.
+// stepReadLocked resolves rp.Component() below d using only a shared read lock
+// on fs.mu when the child is already cached and fresh (or a fresh negative
+// cache hit). It returns hit=false when a cache miss or expired TTL requires
+// upgrading fs.mu to a write lock.
 //
-// Preconditions: fs.mu is held.
-func (fs *filesystem) resolveLocked(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, error) {
+// Preconditions: fs.mu is held for reading and !rp.Done().
+func (fs *filesystem) stepReadLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry) (next *dentry, followed bool, hit bool, err error) {
+	if !d.inode.isDir() {
+		return nil, false, true, linuxerr.ENOTDIR
+	}
+	if err := d.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+		return nil, false, true, err
+	}
+	name := rp.Component()
+	if name == "." {
+		rp.Advance()
+		return d, false, true, nil
+	}
+	if name == ".." {
+		if isRoot, err := rp.CheckRoot(ctx, &d.vfsd); err != nil {
+			return nil, false, true, err
+		} else if isRoot || d.parent == nil {
+			rp.Advance()
+			return d, false, true, nil
+		}
+		parent := d.parent
+		if err := rp.CheckMount(ctx, &parent.vfsd); err != nil {
+			return nil, false, true, err
+		}
+		rp.Advance()
+		return parent, false, true, nil
+	}
+	if len(name) > maxFilenameLen {
+		return nil, false, true, linuxerr.ENAMETOOLONG
+	}
+	now := fs.ws.nowNano()
+	child := d.children[name]
+	if child == nil {
+		if d.inode.negHitReadOnly(name, now) {
+			return nil, false, true, linuxerr.ENOENT
+		}
+		return nil, false, false, nil
+	}
+	if !child.inode.metaFresh(now) {
+		return nil, false, false, nil
+	}
+	if err := rp.CheckMount(ctx, &child.vfsd); err != nil {
+		return nil, false, true, err
+	}
+	if child.inode.isSymlink() && rp.ShouldFollowSymlink() {
+		followed, err := rp.HandleSymlink(child.inode.snapshot().attr.Symlink)
+		return d, followed, true, err
+	}
+	rp.Advance()
+	return child, false, true, nil
+}
+
+// resolveReadLocked resolves rp using only a shared read lock on fs.mu while
+// every traversed dentry is cached and fresh. When a miss occurs, it returns
+// (furthestReachedDentry, false, nil) so the caller can pin the directory,
+// upgrade to a write lock, and finish via resolveFromLocked.
+//
+// Preconditions: fs.mu is held for reading.
+func (fs *filesystem) resolveReadLocked(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, bool, error) {
 	start := rp.Start().Impl().(*dentry)
 	d := start
+	if d.inode.isSymlink() && rp.Done() && rp.ShouldFollowSymlink() {
+		if _, err := rp.HandleSymlink(d.inode.snapshot().attr.Symlink); err != nil {
+			return nil, true, err
+		}
+	} else {
+		for !rp.Done() {
+			next, _, hit, err := fs.stepReadLocked(ctx, rp, d)
+			if !hit {
+				return d, false, nil
+			}
+			if err != nil {
+				return nil, true, err
+			}
+			d = next
+		}
+		if d == start && !d.dead && !d.inode.metaFresh(fs.ws.nowNano()) {
+			return d, false, nil
+		}
+	}
+	if rp.MustBeDir() && !d.inode.isDir() {
+		return nil, true, linuxerr.ENOTDIR
+	}
+	return d, true, nil
+}
+
+// resolveFromLocked finishes resolving rp starting at cur under an exclusive
+// write lock on fs.mu.
+//
+// Preconditions: fs.mu is held for writing.
+func (fs *filesystem) resolveFromLocked(ctx context.Context, rp *vfs.ResolvingPath, cur *dentry) (*dentry, error) {
+	start := rp.Start().Impl().(*dentry)
+	d := cur
 	if d.inode.isSymlink() && rp.Done() && rp.ShouldFollowSymlink() {
 		if _, err := rp.HandleSymlink(d.inode.snapshot().attr.Symlink); err != nil {
 			return nil, err
@@ -192,43 +284,74 @@ func (fs *filesystem) resolveLocked(ctx context.Context, rp *vfs.ResolvingPath) 
 	return d, nil
 }
 
-// AccessAt implements vfs.FilesystemImpl.AccessAt.
-func (fs *filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds *auth.Credentials, ats vfs.AccessTypes) error {
-	fs.ws.maybeRefreshMeta(false)
+// resolveLocked resolves rp to an existing file.
+//
+// Preconditions: fs.mu is held for writing.
+func (fs *filesystem) resolveLocked(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, error) {
+	return fs.resolveFromLocked(ctx, rp, rp.Start().Impl().(*dentry))
+}
+
+// resolveForRead resolves rp under a shared fs.mu read lock when warm, falling
+// back to an exclusive write lock on a cache miss or expired TTL, and invokes
+// fn while holding the lock that resolved d.
+func (fs *filesystem) resolveForRead(ctx context.Context, rp *vfs.ResolvingPath, fn func(d *dentry) error) error {
+	fs.rlock()
+	d, hit, err := fs.resolveReadLocked(ctx, rp)
+	if hit {
+		if err == nil {
+			err = fn(d)
+		}
+		fs.runlock()
+		return err
+	}
+	d.IncRef()
+	fs.runlock()
+	defer d.DecRef(ctx)
+
 	fs.lock()
 	defer fs.unlock(ctx)
-	d, err := fs.resolveLocked(ctx, rp)
+	if d.dead && !rp.Done() {
+		return linuxerr.ENOENT
+	}
+	d, err = fs.resolveFromLocked(ctx, rp, d)
 	if err != nil {
 		return err
 	}
-	if err := d.inode.checkPermissions(creds, ats); err != nil {
-		return err
-	}
-	if ats.MayWrite() && fs.ws.ReadOnly() {
-		return linuxerr.EROFS
-	}
-	return vfs.CheckMountAccess(rp, ats, d.inode.mode())
+	return fn(d)
+}
+
+// AccessAt implements vfs.FilesystemImpl.AccessAt.
+func (fs *filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	fs.ws.maybeRefreshMeta(false)
+	return fs.resolveForRead(ctx, rp, func(d *dentry) error {
+		if err := d.inode.checkPermissions(creds, ats); err != nil {
+			return err
+		}
+		if ats.MayWrite() && fs.ws.ReadOnly() {
+			return linuxerr.EROFS
+		}
+		return vfs.CheckMountAccess(rp, ats, d.inode.mode())
+	})
 }
 
 // GetDentryAt implements vfs.FilesystemImpl.GetDentryAt.
 func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.GetDentryOptions) (*vfs.Dentry, error) {
 	fs.ws.maybeRefreshMeta(false)
-	fs.lock()
-	defer fs.unlock(ctx)
-	d, err := fs.resolveLocked(ctx, rp)
-	if err != nil {
-		return nil, err
-	}
-	if opts.CheckSearchable {
-		if !d.inode.isDir() {
-			return nil, linuxerr.ENOTDIR
+	var vfsd *vfs.Dentry
+	err := fs.resolveForRead(ctx, rp, func(d *dentry) error {
+		if opts.CheckSearchable {
+			if !d.inode.isDir() {
+				return linuxerr.ENOTDIR
+			}
+			if err := d.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+				return err
+			}
 		}
-		if err := d.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
-			return nil, err
-		}
-	}
-	d.IncRef()
-	return &d.vfsd, nil
+		d.IncRef()
+		vfsd = &d.vfsd
+		return nil
+	})
+	return vfsd, err
 }
 
 // GetParentDentryAt implements vfs.FilesystemImpl.GetParentDentryAt.
@@ -246,16 +369,15 @@ func (fs *filesystem) GetParentDentryAt(ctx context.Context, rp *vfs.ResolvingPa
 // ReadlinkAt implements vfs.FilesystemImpl.ReadlinkAt.
 func (fs *filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (string, error) {
 	fs.ws.maybeRefreshMeta(false)
-	fs.lock()
-	defer fs.unlock(ctx)
-	d, err := fs.resolveLocked(ctx, rp)
-	if err != nil {
-		return "", err
-	}
-	if !d.inode.isSymlink() {
-		return "", linuxerr.EINVAL
-	}
-	return d.inode.snapshot().attr.Symlink, nil
+	var target string
+	err := fs.resolveForRead(ctx, rp, func(d *dentry) error {
+		if !d.inode.isSymlink() {
+			return linuxerr.EINVAL
+		}
+		target = d.inode.snapshot().attr.Symlink
+		return nil
+	})
+	return target, err
 }
 
 // PrependPath implements vfs.FilesystemImpl.PrependPath.
@@ -317,6 +439,9 @@ func (fs *filesystem) MountOptions() string {
 
 // InotifyWithParent implements vfs.DentryImpl.InotifyWithParent.
 func (d *dentry) InotifyWithParent(ctx context.Context, events, cookie uint32, et vfs.EventType) {
+	if !d.fs.hasWatches.Load() {
+		return
+	}
 	if parent, name := d.names(); parent != nil {
 		parent.inode.watches.Notify(ctx, name, events, cookie, et, false)
 	}
@@ -340,6 +465,7 @@ func (d *dentry) AdmitInotifyWatch() error {
 
 // Watches implements vfs.DentryImpl.Watches.
 func (d *dentry) Watches() *vfs.Watches {
+	d.fs.hasWatches.Store(true)
 	if err := d.fs.ws.watchDentry(d); err != nil {
 		d.fs.ws.logWatchRefusal(d, err)
 	}

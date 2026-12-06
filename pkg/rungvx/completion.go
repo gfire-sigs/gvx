@@ -141,6 +141,10 @@ _rungvx_completions() {
                     COMPREPLY=( $(compgen -W "auto whpx hvf systrap" -- "${cur}") )
                     return 0
                     ;;
+                --cpu-profile|-cpu-profile)
+                    COMPREPLY=( $(compgen -W "host portable x86-64-v2 x86-64-v3 armv8.0 armv8.1 armv8.2" -- "${cur}") )
+                    return 0
+                    ;;
                 --platform|-platform)
                     COMPREPLY=( $(compgen -W "linux/amd64 linux/arm64" -- "${cur}") )
                     return 0
@@ -155,7 +159,7 @@ _rungvx_completions() {
                     ;;
             esac
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "-i -t -w --workdir -workspace -v --volume --mount --rootfs-volume -p -P --auto-publish --auto-publish-addr --dynamic-ports --dynamic-ports-addr --unix-forward -e --env-file -u --user --umask -m --memory --cpus --pids-limit --net --net-tx-bps --net-rx-bps --nat-policy-file --backend --platform --pull --keep-blobs --entrypoint --rm -cache-dir -volume-dir -S --control-socket --control --control-policy --control-disable --control-token-file --allow-volume-attach --allow-bind-attach --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "-i -t -w --workdir -workspace -v --volume --mount --rootfs-volume -p -P --auto-publish --auto-publish-addr --dynamic-ports --dynamic-ports-addr --unix-forward -e --env-file -u --user --umask -m --memory --cpus --pids-limit --net --net-tx-bps --net-rx-bps --nat-policy-file --backend --cpu-profile --platform --pull --keep-blobs --entrypoint --rm -cache-dir -volume-dir -S --control-socket --control --control-policy --control-disable --control-token-file --allow-volume-attach --allow-bind-attach --help" -- "${cur}") )
                 return 0
             fi
             ;;
@@ -322,6 +326,7 @@ _rungv() {
                 '--net-rx-bps[Limit NAT traffic from host to guest]:bps:' \
                 '--nat-policy-file[Read host NAT firewall policy]:file:_files' \
                 '--backend[Execution backend]:backend:(auto whpx hvf systrap)' \
+                '--cpu-profile[CPU features that the guest sees]:profile:(host portable x86-64-v2 x86-64-v3 armv8.0 armv8.1 armv8.2)' \
                 '--platform[Target image platform]:platform:(linux/amd64 linux/arm64)' \
                 '--pull[Image pull policy]:policy:(missing always never)' \
                 '--keep-blobs[Keep original image blobs in the cache]' \

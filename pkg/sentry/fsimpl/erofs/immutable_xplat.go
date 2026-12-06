@@ -19,3 +19,11 @@ package erofs
 // use this to retain Stage-2 private read-only copies in a bounded LRU cache
 // across AddressSpace releases.
 func (*imageMemmapFile) ImmutableReadOnly() bool { return true }
+
+// NoPosixACL reports that EROFS images never carry POSIX ACL extended
+// attributes, allowing overlayfs to skip redundant GetPosixACLAt lookups.
+func (*filesystem) NoPosixACL() bool { return true }
+
+// ImmutableReadOnly reports that EROFS inodes never change metadata after
+// mount, allowing overlayfs to cache lower-layer Statx results.
+func (*filesystem) ImmutableReadOnly() bool { return true }

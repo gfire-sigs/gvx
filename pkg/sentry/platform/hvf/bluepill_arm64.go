@@ -15,6 +15,7 @@
 package hvf
 
 import (
+	"encoding/binary"
 	"fmt"
 	"unsafe"
 
@@ -22,10 +23,11 @@ import (
 )
 
 const (
-	vectorSlotCount    = hvcommon.VectorSlots
-	vectorSlotSize     = hvcommon.VectorSlotSize
-	vectorCommonOffset = hvcommon.VectorCommonOffset
-	vectorReloadOffset = 0x8b8
+	vectorSlotCount          = hvcommon.VectorSlots
+	vectorSlotSize           = hvcommon.VectorSlotSize
+	vectorCommonOffset       = hvcommon.VectorCommonOffset
+	vectorReloadOffset       = 0x8b8
+	vectorCounterProbeOffset = 0xf00
 
 	vecCurrentELSPxSync = hvcommon.SlotCurrentSPxSync
 	vecLowerELSync      = hvcommon.SlotLowerSync
@@ -47,7 +49,7 @@ const (
 )
 
 func buildVectorPage() []byte {
-	page, _, reloadOff, _ := hvcommon.BuildA64VectorPage(hvcommon.A64StubOptions{
+	page, _, reloadOff, reloadEnd := hvcommon.BuildA64VectorPage(hvcommon.A64StubOptions{
 		SpillFP:     true,
 		ReloadTTBR0: true,
 		OffFlags:    int(commOffFlags),
@@ -58,6 +60,20 @@ func buildVectorPage() []byte {
 	})
 	if reloadOff != vectorReloadOffset {
 		panic(fmt.Sprintf("hvf: vector spill routine ends at %#x, want %#x", reloadOff, vectorReloadOffset))
+	}
+	if reloadEnd > vectorCounterProbeOffset {
+		panic(fmt.Sprintf("hvf: reload routine end %#x overlaps counter probe at %#x", reloadEnd, vectorCounterProbeOffset))
+	}
+	// Emit a 3-instruction EL1 probe that reads the real guest CNTVCT_EL0 into
+	// X0 and returns via HVC #0 without touching CommPage or TTBR0.
+	probe := [3]uint32{
+		hvcommon.ISB,
+		hvcommon.MRS(0, hvcommon.MakeSysReg(3, 3, 14, 0, 2)), // MRS X0, CNTVCT_EL0
+		hvcommon.HVC(0),
+	}
+	for i, insn := range probe {
+		off := vectorCounterProbeOffset + i*4
+		binary.LittleEndian.PutUint32(page[off:off+4], insn)
 	}
 	return page
 }

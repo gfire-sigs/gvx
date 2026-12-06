@@ -516,6 +516,18 @@ func (fd *fileDescription) GetXattr(ctx context.Context, opts vfs.GetXattrOption
 	return fd.dentry.getXattr(auth.CredentialsFromContext(ctx), &opts, fd.h)
 }
 
+// ListXattr implements vfs.FileDescriptionImpl.ListXattr for regular files,
+// forwarding any lazily opened host handle on read-only cached descriptions.
+func (fd *regularFD) ListXattr(ctx context.Context, size uint64) ([]string, error) {
+	return fd.dentry.listXattr(auth.CredentialsFromContext(ctx), size, fd.hostHandle())
+}
+
+// GetXattr implements vfs.FileDescriptionImpl.GetXattr for regular files,
+// forwarding any lazily opened host handle on read-only cached descriptions.
+func (fd *regularFD) GetXattr(ctx context.Context, opts vfs.GetXattrOptions) (string, error) {
+	return fd.dentry.getXattr(auth.CredentialsFromContext(ctx), &opts, fd.hostHandle())
+}
+
 // SetXattr implements vfs.FileDescriptionImpl.SetXattr.
 func (fd *fileDescription) SetXattr(ctx context.Context, opts vfs.SetXattrOptions) error {
 	if err := fd.dentry.setXattr(auth.CredentialsFromContext(ctx), fd.vfsfd.Mount(), &opts, fd.h); err != nil {

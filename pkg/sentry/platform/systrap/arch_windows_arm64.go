@@ -411,9 +411,7 @@ func (as *addressSpace) fastTLSBranch(ctx context.Context, mm platform.MemoryMan
 	var word uint32
 	if err == nil {
 		if word, err = encodeBranch(site, slotVA); err != nil {
-			as.mu.Lock()
-			ref.isl.discard(ref.off, ref.size)
-			as.mu.Unlock()
+			as.discardSlotRefs([]winSlotRef{ref})
 		}
 	}
 	if err != nil {
@@ -434,9 +432,7 @@ func (as *addressSpace) fastBranch(ctx context.Context, mm platform.MemoryManage
 	var word uint32
 	if err == nil {
 		if word, err = encodeBranch(site, slotVA); err != nil {
-			as.mu.Lock()
-			ref.isl.discard(ref.off, ref.size)
-			as.mu.Unlock()
+			as.discardSlotRefs([]winSlotRef{ref})
 		}
 	}
 	if err != nil {

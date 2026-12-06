@@ -229,8 +229,8 @@ func TestRealCounterCalibration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("acquire VP: %v", err)
 	}
-	defer p.release(v)
 	h, g, br, sampled := p.sampleVPCounter(v)
+	p.release(v)
 	if !sampled {
 		t.Fatal("sampleVPCounter failed on calibrated partition")
 	}
@@ -241,5 +241,23 @@ func TestRealCounterCalibration(t *testing.T) {
 	// Allow up to 2 ms of jitter (~40x the 50 us drift budget) on shared CI VMs.
 	if diff > driftCycles*40+br {
 		t.Errorf("guest counter offset drifted by %d cycles immediately after startup", diff)
+	}
+
+	// Verify the actual Ring-3 RDTSC (amd64) or EL0 MRS CNTVCT_EL0 (arm64)
+	// instruction executed inside a real guest agrees with hostCounter + offset.
+	c, mm, ac := realGuest(t, p, guestReadCounterCode)
+	hostBefore := p.readHostTicks()
+	sig, _, err := c.Switch(nil, mm, ac, -1)
+	hostAfter := p.readHostTicks()
+	if err != nil || sig != nil {
+		t.Fatalf("guestReadCounterCode Switch: sig=%v err=%v", sig, err)
+	}
+	guestInsn := guestCounterResult(ac)
+	slack := driftCycles*40 + (hostAfter - hostBefore)
+	wantLo := int64(hostBefore) + off - int64(slack)
+	wantHi := int64(hostAfter) + off + int64(slack)
+	if int64(guestInsn) < wantLo || int64(guestInsn) > wantHi {
+		t.Errorf("real guest counter instruction read %d, outside host+offset [%d, %d] (offset=%d)",
+			guestInsn, wantLo, wantHi, off)
 	}
 }

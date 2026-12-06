@@ -17,6 +17,7 @@
 package time
 
 import (
+	"math/bits"
 	"runtime"
 	"testing"
 	stdtime "time"
@@ -98,6 +99,17 @@ func TestCounterTicksMatchFrequency(t *testing.T) {
 	if (minClock > 0 && fromTicks < minClock*0.95) || fromTicks > maxClock*1.05 {
 		t.Fatalf("counter delta is %.0fns at %dHz, clock interval is [%.0fns, %.0fns]",
 			fromTicks, freq, minClock, maxClock)
+	}
+	// Verify ReadCounterTicks shares the absolute epoch of MonotonicNanoseconds,
+	// not just its rate (on macOS, raw CNTVCT_EL0 diverges after host sleep).
+	hi, lo := bits.Mul64(ticksEnd, 1_000_000_000)
+	if hi < freq {
+		absNS, _ := bits.Div64(hi, lo, freq)
+		const epochTol = int64(50 * stdtime.Millisecond)
+		if int64(absNS) < nsEnd0-epochTol || int64(absNS) > nsEnd1+epochTol {
+			t.Fatalf("ReadCounterTicks epoch %d ns disagrees with MonotonicNanoseconds [%d, %d]",
+				absNS, nsEnd0, nsEnd1)
+		}
 	}
 }
 

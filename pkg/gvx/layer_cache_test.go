@@ -92,10 +92,18 @@ func TestConfigNormalizeLayerCacheValidation(t *testing.T) {
 		})
 	}
 
-	// Non-oci.* tunables combine cleanly with LayerCache.
+	// Non-oci.* tunables (including fs.image_volume.*) combine cleanly with LayerCache.
 	good := Config{LayerCache: cache, Tuning: netTuned}
 	if err := good.normalize(); err != nil {
 		t.Fatalf("normalize() with LayerCache and net.* tuning: %v", err)
+	}
+	volTuned, err := tuning.Values{}.WithInt(tuning.FSImageVolumeMaxCount, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodVol := Config{LayerCache: cache, Tuning: volTuned}
+	if err := goodVol.normalize(); err != nil {
+		t.Fatalf("normalize() with LayerCache and fs.image_volume.* tuning: %v", err)
 	}
 	// VolumeDir must NOT inherit LayerCache.Dir() (shared cache may be read-only).
 	volDir, err := good.volumeRootWithMigrate(false)

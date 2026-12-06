@@ -59,7 +59,7 @@ func (l *listFlag) Set(val string) error {
 // "--" or the first positional target.
 func expandShortClusters(args []string) []string {
 	fs := flag.NewFlagSet("rungvx", flag.ContinueOnError)
-	registerSandboxFlags(fs, flagDefaults{includeEntrypoint: true})
+	registerSandboxFlags(fs, flagDefaults{includeEntrypoint: true, includeCPUProfile: true})
 	return normalizeRunArgs(fs, args)
 }
 
@@ -116,6 +116,9 @@ type flagDefaults struct {
 	archDefault       string
 	netDefault        string
 	includeEntrypoint bool
+	// includeCPUProfile registers --cpu-profile. A restore keeps the CPU
+	// features of its bundle, so only `rungvx run` sets it.
+	includeCPUProfile bool
 }
 
 // sandboxFlagValues holds raw flag values bound to a FlagSet before validation.
@@ -124,6 +127,7 @@ type sandboxFlagValues struct {
 	backend                string
 	allowUnconfinedSystrap bool
 	arch                   string
+	cpuProfile             string
 	net                    string
 	isolateLAN             bool
 	netTXBPS               uint64
@@ -208,6 +212,9 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 	fs.BoolVar(&f.allowUnconfinedSystrap, "allow-unconfined-systrap", false, "Allow -platform=auto on Windows to fall back to systrap when whpx is unavailable")
 	fs.BoolVar(&f.ioUring, "io-uring", false, "Enable the experimental in-Sentry io_uring engine (default off)")
 	fs.StringVar(&f.arch, "arch", defs.archDefault, "Guest Linux architecture: amd64 or arm64")
+	if defs.includeCPUProfile {
+		fs.StringVar(&f.cpuProfile, "cpu-profile", string(gvx.CPUProfileHost), "CPU features that the guest sees: host, portable, x86-64-v2 or x86-64-v3 (amd64), armv8.0, armv8.1, or armv8.2 (arm64)")
+	}
 	registerAlias([]string{"net", "network"}, func(n string) {
 		fs.StringVar(&f.net, n, defs.netDefault, "Network backend: nat (or bridge), wg, or none")
 	})
@@ -508,6 +515,10 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 			return gvx.Config{}, false, fmt.Errorf("--net-tx-bps and --net-rx-bps require -net=nat")
 		}
 	}
+	cpuProfile, err := gvx.ParseCPUProfile(f.cpuProfile)
+	if err != nil {
+		return gvx.Config{}, false, fmt.Errorf("--cpu-profile: %w", err)
+	}
 	priv := resolvePrivileges(fs, f.privileged, f.netRaw, f.packetWrite, f.allowSUID)
 	ctrlPolicy, err := control.ParsePolicy(f.controlPolicy)
 	if err != nil {
@@ -548,6 +559,7 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		AllowUnconfinedSystrap: f.allowUnconfinedSystrap,
 		IOUring:                gvx.IOUringConfig{Enabled: f.ioUring},
 		Architecture:           arch,
+		CPUProfile:             cpuProfile,
 		NetworkMode:            netMode,
 		NetworkPolicy:          networkPolicy,
 		IsolateLAN:             f.isolateLAN,

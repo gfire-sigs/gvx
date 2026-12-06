@@ -76,6 +76,7 @@ var tier1Prefixes = []string{
 	"tools/slimlink/",
 	"tools/gvisorlint/",
 	"tools/androidprobe/",
+	"tools/snapshotimage/",
 	"tools/gostateify/",
 	"android/",
 	"docs/",

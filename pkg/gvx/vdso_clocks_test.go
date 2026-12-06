@@ -21,6 +21,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/loader"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
+	"z.gfire.dev/gvx/pkg/sentry/platform/hvf"
 	"z.gfire.dev/gvx/pkg/sentry/platform/whpx"
 	sentrytime "z.gfire.dev/gvx/pkg/sentry/time"
 )
@@ -62,6 +63,9 @@ func (*stubClocks) TSCSnapshot() (sentrytime.TSCSnapshot, bool) {
 func TestClocksForPlatformSuppression(t *testing.T) {
 	if platformSupportsHostVDSO((*whpx.Platform)(nil)) {
 		t.Fatal("whpx.Platform reported SupportsHostVDSO() == true, want false")
+	}
+	if platformSupportsHostVDSO((*hvf.Platform)(nil)) {
+		t.Fatal("hvf.Platform reported SupportsHostVDSO() == true, want false")
 	}
 	if !platformSupportsHostVDSO(fakeDefaultPlatform{}) {
 		t.Fatal("platform without SupportsHostVDSO reported false, want default true")
@@ -144,10 +148,33 @@ func TestNewBootClocksUsesGuestCounterDomain(t *testing.T) {
 		}
 	}
 
-	// Disabled GuestCounterDomain must suppress VDSO publishing.
+	// Disabled GuestCounterDomain must suppress VDSO publishing while still
+	// binding to GuestCounterDomain so Update never calibrates against raw Rdtsc
+	// and GetTime falls back cleanly to host syscalls.
 	domA.ok = false
-	if _, isNoVDSO := sbA.clocksForPlatform(sbA.newBootClocks()).(noVDSOClocks); !isNoVDSO {
+	checksBefore := domA.checks
+	disabledClocks := sbA.clocksForPlatform(sbA.newBootClocks())
+	if _, isNoVDSO := disabledClocks.(noVDSOClocks); !isNoVDSO {
 		t.Fatal("clocksForPlatform did not suppress VDSO when GuestCounterDomain ok=false")
+	}
+	resDisabled := disabledClocks.Update(true)
+	if resDisabled.MonotonicOk || resDisabled.RealtimeOk {
+		t.Fatalf("disabled domain Update returned ready flags: %+v", resDisabled)
+	}
+	if domA.checks != checksBefore+1 {
+		t.Fatalf("disabled domain CheckCounterDrift calls = %d, want %d (newBootClocks must keep GuestCounterDomain)",
+			domA.checks, checksBefore+1)
+	}
+	if _, ok := disabledClocks.TSCSnapshot(); ok {
+		t.Fatal("disabled domain TSCSnapshot() = ok=true, want false")
+	}
+	mono, err := disabledClocks.GetTime(sentrytime.Monotonic)
+	if err != nil || mono <= 0 {
+		t.Fatalf("disabled domain GetTime(Monotonic) = (%d, %v), want >0, nil", mono, err)
+	}
+	real, err := disabledClocks.GetTime(sentrytime.Realtime)
+	if err != nil || real <= 0 {
+		t.Fatalf("disabled domain GetTime(Realtime) = (%d, %v), want >0, nil", real, err)
 	}
 }
 

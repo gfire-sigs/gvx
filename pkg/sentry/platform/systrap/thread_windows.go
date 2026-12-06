@@ -317,6 +317,7 @@ func (th *thread) releaseOrRecycle() {
 		f.slot.reader.goOffline(0)
 		f.trap = winTrap{}
 		f.resume = 0
+		f.handoff = winHandoffState{}
 		f.recycled = inSpill
 		f.traps.Store(0)
 		f.colds.Store(0)

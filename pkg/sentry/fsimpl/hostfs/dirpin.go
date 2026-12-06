@@ -25,7 +25,7 @@ import (
 const (
 	// maxDirPins bounds the open directory handles of one Workspace. A
 	// Workspace closes the least recently used idle handle above this bound.
-	maxDirPins = 256
+	maxDirPins = 512
 
 	// pinIdleTime is the idle time after which sweepPins closes a pinned
 	// directory handle. A handle that stays open blocks a delete of its
@@ -58,6 +58,14 @@ type dirPin struct {
 	// directory holds this directory under this name.
 	checkedAt int64
 	retired   bool
+	closed    bool
+
+	// rel and lruPrev/lruNext link non-root pins into Workspace's intrusive
+	// LRU list (head = most recently used, tail = least recently used).
+	// Protected by Workspace.pinMu.
+	rel     string
+	lruPrev *dirPin
+	lruNext *dirPin
 }
 
 // acquirePin returns the pinned handle of the directory rel and the caller
@@ -108,6 +116,7 @@ func (w *Workspace) acquirePinLocked(rel string, fresh bool) (*dirPin, error) {
 	if !fresh && p != nil && now-p.checkedAt < int64(cacheTTL) {
 		p.refs++
 		p.lastUse = now
+		w.touchPinLocked(p)
 		return p, nil
 	}
 	parentRel, name := splitParent(rel)
@@ -115,12 +124,16 @@ func (w *Workspace) acquirePinLocked(rel string, fresh bool) (*dirPin, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p != nil {
+	// Reload p after acquiring parentRel because opening an uncached parent may
+	// have run evictPinsLocked and retired the stale idle pin at rel.
+	p = w.pins[rel]
+	if p != nil && !p.retired {
 		if w.pinStillNamedLocked(parentRel, parent, name, p) {
 			w.releasePinLocked(parent)
 			p.checkedAt = now
 			p.refs++
 			p.lastUse = now
+			w.touchPinLocked(p)
 			return p, nil
 		}
 		w.retireSubtreeLocked(rel)
@@ -135,8 +148,9 @@ func (w *Workspace) acquirePinLocked(rel string, fresh bool) (*dirPin, error) {
 		return nil, errNotDir
 	}
 	w.evictPinsLocked()
-	p = &dirPin{h: h, id: info.id, key: w.pinKey(info), refs: 1, lastUse: now, checkedAt: now}
+	p = &dirPin{h: h, id: info.id, key: w.pinKey(info), refs: 1, lastUse: now, checkedAt: now, rel: rel}
 	w.pins[rel] = p
+	w.pushPinFrontLocked(p)
 	w.armSweepLocked()
 	return p, nil
 }
@@ -214,7 +228,8 @@ func (w *Workspace) releasePinLocked(p *dirPin) {
 		return
 	}
 	p.refs--
-	if p.refs == 0 && p.retired {
+	if p.refs == 0 && p.retired && !p.closed {
+		p.closed = true
 		_ = w.host.closeDir(p.h)
 	}
 }
@@ -225,11 +240,47 @@ func (w *Workspace) retirePinLocked(rel string, p *dirPin) error {
 	if w.pins[rel] == p {
 		delete(w.pins, rel)
 	}
+	w.unlinkPinLocked(p)
 	p.retired = true
-	if p.refs == 0 {
+	if p.refs == 0 && !p.closed {
+		p.closed = true
 		return w.host.closeDir(p.h)
 	}
 	return nil
+}
+
+func (w *Workspace) pushPinFrontLocked(p *dirPin) {
+	p.lruPrev = nil
+	p.lruNext = w.pinHead
+	if w.pinHead != nil {
+		w.pinHead.lruPrev = p
+	} else {
+		w.pinTail = p
+	}
+	w.pinHead = p
+}
+
+func (w *Workspace) touchPinLocked(p *dirPin) {
+	if w.pinHead == p {
+		return
+	}
+	w.unlinkPinLocked(p)
+	w.pushPinFrontLocked(p)
+}
+
+func (w *Workspace) unlinkPinLocked(p *dirPin) {
+	if p.lruPrev != nil {
+		p.lruPrev.lruNext = p.lruNext
+	} else if w.pinHead == p {
+		w.pinHead = p.lruNext
+	}
+	if p.lruNext != nil {
+		p.lruNext.lruPrev = p.lruPrev
+	} else if w.pinTail == p {
+		w.pinTail = p.lruPrev
+	}
+	p.lruPrev = nil
+	p.lruNext = nil
 }
 
 // closeSubtreeHandlesLocked closes the pinned directory handles of rel and of
@@ -275,21 +326,21 @@ func (w *Workspace) checkPin(rel string, id hostID, isDir bool) {
 	}
 }
 
-// evictPinsLocked makes room for one more pin. It retires the idle pin that
-// was used least recently.
+// evictPinsLocked makes room for one more pin. It retires the least recently
+// used idle pin in O(1) amortized time by walking from pinTail.
 func (w *Workspace) evictPinsLocked() {
 	for len(w.pins) >= maxDirPins {
-		var oldestRel string
-		var oldest *dirPin
-		for k, p := range w.pins {
-			if p.refs == 0 && (oldest == nil || p.lastUse < oldest.lastUse) {
-				oldestRel, oldest = k, p
+		var victim *dirPin
+		for p := w.pinTail; p != nil; p = p.lruPrev {
+			if p.refs == 0 {
+				victim = p
+				break
 			}
 		}
-		if oldest == nil {
+		if victim == nil {
 			return
 		}
-		_ = w.retirePinLocked(oldestRel, oldest)
+		_ = w.retirePinLocked(victim.rel, victim)
 	}
 }
 

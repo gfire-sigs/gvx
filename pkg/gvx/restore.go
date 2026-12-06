@@ -602,6 +602,11 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	if opts.Dir == "" {
 		return nil, fmt.Errorf("%w: RestoreOptions.Dir is empty", ErrInvalidConfig)
 	}
+	if profile, err := ParseCPUProfile(string(cfg.CPUProfile)); err != nil {
+		return nil, err
+	} else if profile != CPUProfileHost {
+		return nil, fmt.Errorf("%w: CPUProfile %q cannot apply to Restore: the bundle holds the CPU features of the saved guest", ErrInvalidConfig, profile)
+	}
 	if len(cfg.Extensions) > 0 {
 		if err := validateConfigExtensions(cfg, true); err != nil {
 			return nil, err

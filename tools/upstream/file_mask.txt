@@ -23,6 +23,7 @@ PROTECT tools/gvisorlint/**
 PROTECT tools/licenses/**
 PROTECT tools/slimlink/**
 PROTECT tools/androidprobe/**
+PROTECT tools/snapshotimage/**
 PROTECT tools/gostateify/**
 PROTECT internal/xsys/**
 PROTECT scripts/**

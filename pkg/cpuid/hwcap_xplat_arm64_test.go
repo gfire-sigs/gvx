@@ -214,3 +214,46 @@ func TestRestrictFeaturesDropsFeaturesHiddenFromGuest(t *testing.T) {
 		t.Errorf("restricted AT_HWCAP = %#x, want %#x", got.hwCap1, want)
 	}
 }
+
+func TestRestrictToGuestIDRegistersDropsOnlyFeaturesTheGuestRegistersHide(t *testing.T) {
+	// HWCAP_EVTSTRM and HWCAP2_RNG have no ID register rule in this package.
+	host := FeatureSet{hwCap: hwCap{
+		hwCap1: HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_USCAT | HWCAP_EVTSTRM,
+		hwCap2: HWCAP2_I8MM | HWCAP2_BF16 | HWCAP2_FRINT | HWCAP2_RNG,
+	}}
+	// The guest registers report FP, Advanced SIMD, AES, CRC32, LSE, FRINTTS,
+	// and BF16. They hide I8MM and LSE2, which the host reports.
+	regs := GuestIDRegisters{
+		PFR0:  0x11,
+		ISAR0: idFieldValue(1, 4) | idFieldValue(1, 16) | idFieldValue(2, 20),
+		ISAR1: idFieldValue(1, 32) | idFieldValue(1, 44),
+	}
+
+	got := host.RestrictToGuestIDRegisters(regs)
+	const want1 = HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_EVTSTRM
+	if got.hwCap.hwCap1 != want1 {
+		t.Errorf("restricted AT_HWCAP = %#x, want %#x", got.hwCap.hwCap1, uint64(want1))
+	}
+	const want2 = HWCAP2_BF16 | HWCAP2_FRINT | HWCAP2_RNG
+	if got.hwCap.hwCap2 != want2 {
+		t.Errorf("restricted AT_HWCAP2 = %#x, want %#x", got.hwCap.hwCap2, uint64(want2))
+	}
+	if host.hwCap.hwCap2&HWCAP2_I8MM == 0 {
+		t.Error("RestrictToGuestIDRegisters changed the receiver")
+	}
+}
+
+func TestRestrictToGuestIDRegistersKeepsFeaturesTheGuestRegistersReport(t *testing.T) {
+	host := FeatureSet{hwCap: hwCap{
+		hwCap1: HWCAP_FP | HWCAP_ASIMD | HWCAP_SB,
+		hwCap2: HWCAP2_I8MM | HWCAP2_DCPODP,
+	}}
+	regs := GuestIDRegisters{
+		PFR0:  0x11,
+		ISAR1: idFieldValue(2, 0) | idFieldValue(1, 36) | idFieldValue(1, 52),
+	}
+	got := host.RestrictToGuestIDRegisters(regs)
+	if got.hwCap != host.hwCap {
+		t.Errorf("restricted HWCAP = %+v, want the host value %+v", got.hwCap, host.hwCap)
+	}
+}

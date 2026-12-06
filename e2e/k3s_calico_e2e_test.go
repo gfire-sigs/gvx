@@ -116,18 +116,36 @@ case "$srvip" in 10.42.*) log "POD-IP-FROM-POOL";; *) fail "pod IP $srvip is out
 # reach prints the HTTP status that a pod gets from a URL, 000 when it gets none.
 reach() { k exec "$1" -- curl -s -m 4 -o /dev/null -w '%{http_code}' "$2" 2>/dev/null || true; }
 # until_reach waits up to 300 seconds until the pod reaches the URL (want open) or not (want blocked).
+# Polling inside one k exec session avoids spawning kubectl + runc every 2 seconds while Felix converges.
 until_reach() { # pod url want
   t0=$(date +%s)
   while :; do
-    code=$(reach "$1" "$2")
-    if [ "$3" = open ] && [ "$code" = 200 ]; then return 0; fi
-    if [ "$3" = blocked ] && [ "$code" != 200 ]; then return 0; fi
+    rem=$(( 300 - ($(date +%s) - t0) ))
+    [ "$rem" -le 0 ] && return 1
+    if k exec "$1" -- sh -c '
+      url="$1"; want="$2"; rem="$3"; start=$(date +%s)
+      while :; do
+        code=$(curl -s -m 4 -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || true)
+        if [ "$want" = open ] && [ "$code" = 200 ]; then exit 0; fi
+        if [ "$want" = blocked ] && [ "$code" != 200 ]; then exit 0; fi
+        [ $(( $(date +%s) - start )) -ge "$rem" ] && exit 1
+        sleep 2
+      done
+    ' _ "$2" "$3" "$rem" 2>/dev/null; then
+      return 0
+    fi
     [ $(( $(date +%s) - t0 )) -ge 300 ] && return 1
     sleep 2
   done
 }
 POD="http://$srvip:8080/hostname"
-if until_reach cli "$POD" open && until_reach other "$POD" open; then log "POD-TO-POD-OK"; else fail "pod to pod: $(reach cli "$POD")"; fi
+if until_reach cli "$POD" open && until_reach other "$POD" open; then
+  log "POD-TO-POD-OK"
+else
+  fail "pod to pod: cli $(reach cli "$POD") other $(reach other "$POD")"
+  k -n kube-system logs ds/calico-node -c calico-node --tail=40 2>&1 || true
+  k -n kube-system exec ds/calico-node -c calico-node -- iptables-legacy -S 2>&1 | grep -E 'cali-(pi|po|tw|fw)-' | head -30 || true
+fi
 if until_reach cli "http://srv.default.svc.cluster.local/hostname" open; then log "POD-TO-SERVICE-DNS-OK"; else fail "pod to service name"; fi
 svcip=$(k get svc srv -o jsonpath='{.spec.clusterIP}')
 if until_reach other "http://$svcip/hostname" open; then log "POD-TO-SERVICE-IP-OK"; else fail "pod to service address"; fi
