@@ -105,7 +105,7 @@ Inspect flags for any subcommand with `rungvx COMMAND --help`.
 
 ## 3. `rungvx run`
 
-The synopsis is `rungvx run [flags] IMAGE [COMMAND [ARG...]]`. The first positional argument names the OCI image; trailing arguments replace `Cmd` while keeping `Entrypoint`. To run a Linux ELF64 binary directly, invoke `rungvx run [flags] -bin=ELF [ARG...]`, where trailing arguments form its `argv`.
+The synopsis is `rungvx run [flags] IMAGE [COMMAND [ARG...]]`. The first positional argument names the OCI image; trailing arguments replace `Cmd` while keeping `Entrypoint`. To run a Linux ELF64 binary directly, invoke `rungvx run [flags] -bin=ELF [ARG...]`, where trailing arguments form its `argv`. [`components/rungvx.md`](components/rungvx.md) maps every flag to the fields of `gvx.Config` that it feeds.
 
 ### Recommended Flag Spellings for Engine vs. Architecture
 

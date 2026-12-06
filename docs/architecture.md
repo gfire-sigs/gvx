@@ -47,10 +47,10 @@ The repository builds four deliverables backed by core subsystems and an isolate
 
 | Deliverable or Subsystem | Owning Packages | Component Specification |
 | :--- | :--- | :--- |
-| Standalone CLI (`rungvx`) | `cmd/rungvx`, `pkg/rungvx` | [`cli.md`](cli.md) |
+| Standalone CLI (`rungvx`) | `cmd/rungvx`, `pkg/rungvx` | [`cli.md`](cli.md); [`components/rungvx.md`](components/rungvx.md) |
 | Embeddable Go SDK & Control | `pkg/gvx`, `pkg/gvx/{control,shm,tuning,exttest}` | [Section 3.15](#315-sandbox-lifecycle); [`components/sandbox.md`](components/sandbox.md); [`control-protocol.md`](control-protocol.md) |
 | Extension Submodule (`ext/`) | `ext/cmd/rungvx`, `ext/extensions/gpu` | [`extensions-plan.md`](extensions-plan.md) |
-| Optional Containerd Control Shim | `cmd/containerd-shim-gvx-v2`, `internal/gvxshim` | Section 3.10 |
+| Optional Containerd Control Shim | `cmd/containerd-shim-gvx-v2`, `internal/gvxshim` | [Section 3.10](#310-optional-containerd-control-adapter); [`components/containerd-shim.md`](components/containerd-shim.md) |
 | Android Library (`gvx-android.aar`) | `android/`, `tools/androidprobe` | [`components/android.md`](components/android.md) |
 | Hardware Hypervisor Backends | `pkg/sentry/platform/{whpx,hvf,hvcommon}` | [`components/hypervisors.md`](components/hypervisors.md) |
 | Windows and Linux `systrap` | `pkg/sentry/platform/systrap` | Section 3.3; [`systrap-windows.md`](systrap-windows.md) |
@@ -293,7 +293,7 @@ Linux `syscall` and `svc #0` traps preserve all general-purpose registers (excep
 
 ### 3.10 Optional Containerd Control Adapter
 
-`cmd/containerd-shim-gvx-v2` (`internal/gvxshim`) implements runtime identity `io.containerd.gvx.v2` for containerd Task v3 bootstrap and shutdown without importing `pkg/gvx` or launching guest workloads. It spawns a detached provisional child, emits JSON bootstrap version `3`, and bounds startup, handoff, drain, and cleanup to 5 seconds.
+`cmd/containerd-shim-gvx-v2` (`internal/gvxshim`) implements runtime identity `io.containerd.gvx.v2` for containerd Task v3 bootstrap and shutdown without importing `pkg/gvx` or launching guest workloads. It spawns a detached provisional child, emits JSON bootstrap version `3`, and bounds startup, handoff, drain, and cleanup to 5 seconds. [`components/containerd-shim.md`](components/containerd-shim.md) maps the lifecycle and the files.
 
 | RPC | Response | State Transition |
 | :--- | :--- | :--- |

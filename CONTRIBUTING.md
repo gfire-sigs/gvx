@@ -12,11 +12,11 @@ This table maps each deliverable and core subsystem to its owning packages, test
 
 | Deliverable or Subsystem | Entry Package | Primary Tests | Primary Specification |
 | :--- | :--- | :--- | :--- |
-| Standalone CLI (`rungvx`) | `cmd/rungvx`, `pkg/rungvx` | `pkg/rungvx/*_test.go`, `e2e/` | [`docs/cli.md`](docs/cli.md) |
-| Embeddable Go SDK | `pkg/gvx`, `pkg/gvx/shm`, `pkg/gvx/exttest` | `pkg/gvx/*_test.go`, `e2e/` | [`docs/architecture.md`](docs/architecture.md) |
+| Standalone CLI (`rungvx`) | `cmd/rungvx`, `pkg/rungvx` | `pkg/rungvx/*_test.go`, `e2e/` | [`docs/cli.md`](docs/cli.md), [`docs/components/rungvx.md`](docs/components/rungvx.md) |
+| Embeddable Go SDK | `pkg/gvx`, `pkg/gvx/shm`, `pkg/gvx/exttest` | `pkg/gvx/*_test.go`, `e2e/` | [`docs/components/sandbox.md`](docs/components/sandbox.md) |
 | Extension submodule | `ext/` (`ext/cmd/rungvx`, `ext/extensions/gpu`) | `ext/...` (CI `ext.yml`) | [`docs/extensions-plan.md`](docs/extensions-plan.md) |
 | Control protocol (`gvx-ctrl/2`) | `pkg/gvx/control` | `pkg/gvx/control/*_test.go`, `e2e/control_e2e_test.go` | [`docs/control-protocol.md`](docs/control-protocol.md) |
-| Containerd control shim | `cmd/containerd-shim-gvx-v2`, `internal/gvxshim` | `internal/gvxshim/*_test.go`, `tools/shiminterop` | [`docs/architecture.md`](docs/architecture.md#310-optional-containerd-control-adapter) |
+| Containerd control shim | `cmd/containerd-shim-gvx-v2`, `internal/gvxshim` | `internal/gvxshim/*_test.go`, `tools/shiminterop` | [`docs/components/containerd-shim.md`](docs/components/containerd-shim.md) |
 | Android library (`gvx-android.aar`) | `android/` | `scripts/android/emulator-smoke.sh` | [`docs/components/android.md`](docs/components/android.md) |
 | Hardware hypervisors | `pkg/sentry/platform/{whpx,hvf,hvcommon}` | `pkg/sentry/platform/{whpx,hvf,hvcommon}/*_test.go` | [`docs/components/hypervisors.md`](docs/components/hypervisors.md) |
 | Windows and Linux `systrap` | `pkg/sentry/platform/systrap` | `pkg/sentry/platform/systrap/*_test.go` | [`docs/systrap-windows.md`](docs/systrap-windows.md) |
