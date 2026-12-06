@@ -23,6 +23,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"path"
 	"runtime"
 	"sort"
 	"strconv"
@@ -88,6 +89,9 @@ type RuntimeConfig struct {
 	// ExposedPorts holds the keys of the image ExposedPorts map, such as
 	// "80/tcp". ExposedPortList parses them.
 	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
+	// Volumes holds the keys of the image Volumes map, such as
+	// "/var/lib/docker". VolumeList normalizes and orders them.
+	Volumes map[string]struct{} `json:"Volumes,omitempty"`
 	// Labels holds the Labels map from the OCI image config, or nil when absent
 	// or empty.
 	Labels map[string]string `json:"Labels,omitempty"`
@@ -122,6 +126,41 @@ func (c RuntimeConfig) ExposedPortList() []ExposedPort {
 		return ports[i].Protocol < ports[j].Protocol
 	})
 	return ports
+}
+
+// VolumeList returns the cleaned absolute volume paths declared by the image,
+// deduplicated and ordered by increasing path depth then lexicographically.
+// Empty, relative, and root ("/") entries are omitted.
+func (c RuntimeConfig) VolumeList() []string {
+	if len(c.Volumes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(c.Volumes))
+	vols := make([]string, 0, len(c.Volumes))
+	for raw := range c.Volumes {
+		raw = strings.TrimSpace(raw)
+		if !strings.HasPrefix(raw, "/") || strings.ContainsRune(raw, 0) {
+			continue
+		}
+		cleaned := path.Clean(raw)
+		if cleaned == "/" {
+			continue
+		}
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		vols = append(vols, cleaned)
+	}
+	sort.Slice(vols, func(i, j int) bool {
+		di := strings.Count(vols[i], "/")
+		dj := strings.Count(vols[j], "/")
+		if di != dj {
+			return di < dj
+		}
+		return vols[i] < vols[j]
+	})
+	return vols
 }
 
 // ResolvedImage holds the resolved runtime metadata, cached .erofs layer paths,
@@ -195,7 +234,7 @@ func normalizeArch(arch string) string {
 }
 
 // ParseRuntimeConfig parses Entrypoint, Cmd, Env, WorkingDir, User,
-// ExposedPorts, and Labels from an OCI Image Configuration JSON payload.
+// ExposedPorts, Volumes, and Labels from an OCI Image Configuration JSON payload.
 func ParseRuntimeConfig(configJSON []byte) (RuntimeConfig, error) {
 	_, cfg, err := parseImageConfigFile(configJSON, "", -1)
 	if err != nil {
@@ -248,6 +287,9 @@ func parseImageConfigFile(raw []byte, arch string, layers int) (ocispec.Image, R
 		WorkingDir:   parsed.Config.WorkingDir,
 		User:         parsed.Config.User,
 		ExposedPorts: parsed.Config.ExposedPorts,
+	}
+	if len(parsed.Config.Volumes) > 0 {
+		cfg.Volumes = maps.Clone(parsed.Config.Volumes)
 	}
 	if len(parsed.Config.Labels) > 0 {
 		cfg.Labels = maps.Clone(parsed.Config.Labels)

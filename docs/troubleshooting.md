@@ -101,6 +101,8 @@ See [`recipes/docker-engine.md`](recipes/docker-engine.md) for the setup procedu
 
 | Symptom | Cause | Remedy |
 | :--- | :--- | :--- |
+| `dockerd` fails creating `iptables` NAT chains or `nftables` tables | Bypassing `dockerd-entrypoint.sh` (for example via `sh -c "dockerd ..."`) leaves Alpine `iptables-nft` active while the guest kernel provides legacy `iptables`. | Run through the image entrypoint (`rungvx run ... docker:dind dockerd`), or prepend `/usr/local/sbin/.iptables-legacy` to `PATH`. |
+| `docker run` fails with `overlayfs` `invalid argument` | `/var/lib/docker` sits on an `overlay` filesystem rather than `tmpfs`, `ext4lite`, or `hostfs`. | Let `gvx` auto-mount an ephemeral `tmpfs` for the image `VOLUME /var/lib/docker`, or pass `-v gvx-docker:/var/lib/docker` for persistent storage. |
 | `docker info` fails with connection refused or missing socket | `dockerd` is still booting, or the host context targets the wrong socket. | Wait for `API listen on /var/run/docker.sock`, then run `docker context use gvx`. |
 | `docker` CLI on Windows rejects `unix://` context | Windows `unix://` Docker contexts require Docker CLI 29 or newer. | Upgrade Docker CLI, or publish `-p 127.0.0.1:2375:unix:/var/run/docker.sock` with `host=tcp://127.0.0.1:2375`. |
 | `docker pull` fails inside `docker:dind` with x509 error | The host runs behind a corporate TLS proxy or private root CA. | Pass `--host-ca-certs` to `rungvx run`. Mount `/etc/ssl/certs/ca-certificates.crt` for nested containers. |

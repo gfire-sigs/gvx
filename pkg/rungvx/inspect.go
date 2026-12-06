@@ -43,6 +43,7 @@ type inspectConfig struct {
 	WorkingDir   string              `json:"WorkingDir"`
 	User         string              `json:"User"`
 	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
+	Volumes      map[string]struct{} `json:"Volumes,omitempty"`
 }
 
 // inspectRootFS is the RootFS object of the inspect output.
@@ -72,7 +73,8 @@ func newInspectOutput(img oci.Image, sameID []oci.Image) inspectOutput {
 		Created: img.Created, Architecture: img.Architecture, Os: img.OS,
 		Config: inspectConfig{
 			Env: nonNil(img.Config.Env), Cmd: nonNil(img.Config.Cmd), Entrypoint: nonNil(img.Config.Entrypoint),
-			WorkingDir: img.Config.WorkingDir, User: img.Config.User, ExposedPorts: img.Config.ExposedPorts,
+			WorkingDir: img.Config.WorkingDir, User: img.Config.User,
+			ExposedPorts: img.Config.ExposedPorts, Volumes: img.Config.Volumes,
 		},
 		RootFS: inspectRootFS{Type: "layers", Layers: nonNil(img.DiffIDs)},
 		Size:   img.Size,

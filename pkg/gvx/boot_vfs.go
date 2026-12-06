@@ -57,7 +57,7 @@ import (
 // types. The Sentry mounts them with GetFilesystemOptions.InternalMount.
 func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace) error {
 	vfsObj.MustRegisterFilesystemType("erofs", erofs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
-	vfsObj.MustRegisterFilesystemType("overlay", overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	vfsObj.MustRegisterFilesystemType("overlay", overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType("tmpfs", tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType("proc", proc.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType("sysfs", sys.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -417,6 +417,10 @@ func (s *Sandbox) setupKernelSubmountsAndFiles(ctx context.Context, sctx gvconte
 		return err
 	}
 	if err := s.installHostCACerts(sctx, vfsObj, creds, root); err != nil {
+		return err
+	}
+
+	if err := s.mountImageVolumes(sctx, vfsObj, creds, root); err != nil {
 		return err
 	}
 
