@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -31,12 +32,9 @@ import (
 )
 
 const (
-	imageVolumeMaxCount        = 64
-	imageVolumeMaxDepth        = 64
-	imageVolumeMaxEntries      = 100_000
-	imageVolumeDefaultMaxBytes = 512 << 20
-	imageVolumeMinBudgetBytes  = 16 << 20
-	imageVolumeCopyBufSize     = 64 << 10
+	imageVolumeMaxDepth       = 64
+	imageVolumeMinBudgetBytes = 16 << 20
+	imageVolumeCopyBufSize    = 64 << 10
 )
 
 type vfsInoKey struct {
@@ -46,16 +44,17 @@ type vfsInoKey struct {
 }
 
 type imageVolumeCopyBudget struct {
-	entries    int
-	maxEntries int
-	bytes      int64
-	maxBytes   int64
+	entries        int
+	maxEntries     int
+	bytes          int64
+	maxBytes       int64
+	cappedByMemory bool
 }
 
 func (b *imageVolumeCopyBudget) takeEntry() error {
 	b.entries++
 	if b.entries > b.maxEntries {
-		return fmt.Errorf("image volume entry count exceeds limit (%d): %w", b.maxEntries, linuxerr.ENOSPC)
+		return fmt.Errorf("image volume entry count exceeds limit (%d; raise fs.image_volume.max_copy_entries): %w", b.maxEntries, linuxerr.ENOSPC)
 	}
 	return nil
 }
@@ -63,7 +62,10 @@ func (b *imageVolumeCopyBudget) takeEntry() error {
 func (b *imageVolumeCopyBudget) takeBytes(n int64) error {
 	b.bytes += n
 	if b.bytes > b.maxBytes {
-		return fmt.Errorf("image volume copied size exceeds limit (%d bytes): %w", b.maxBytes, linuxerr.ENOSPC)
+		if b.cappedByMemory {
+			return fmt.Errorf("image volume copied size exceeds limit (%d bytes, capped by --memory; raise --memory): %w", b.maxBytes, linuxerr.ENOSPC)
+		}
+		return fmt.Errorf("image volume copied size exceeds limit (%d bytes; raise fs.image_volume.max_copy_bytes): %w", b.maxBytes, linuxerr.ENOSPC)
 	}
 	return nil
 }
@@ -113,6 +115,7 @@ func (s *Sandbox) mountImageVolumes(sctx gvcontext.Context, vfsObj *vfs.VirtualF
 	// Phase 1: resolve every candidate against the live root, reject symlink
 	// escapes into "/", kernel submounts, or user mounts, and deduplicate by
 	// canonical path before modifying the mount tree.
+	maxVolumes := s.cfg.Tuning.Int(tuning.FSImageVolumeMaxCount)
 	seen := make(map[string]struct{}, len(rawVols))
 	planned := make([]plannedImageVolume, 0, len(rawVols))
 	for _, volPath := range rawVols {
@@ -131,8 +134,8 @@ func (s *Sandbox) mountImageVolumes(sctx gvcontext.Context, vfsObj *vfs.VirtualF
 		}
 		seen[target.canonical] = struct{}{}
 		planned = append(planned, target)
-		if len(planned) > imageVolumeMaxCount {
-			return fmt.Errorf("gvx: image declares more than %d volumes: %w", imageVolumeMaxCount, linuxerr.ENOSPC)
+		if len(planned) > maxVolumes {
+			return fmt.Errorf("gvx: image declares more than %d volumes (raise fs.image_volume.max_count): %w", maxVolumes, linuxerr.ENOSPC)
 		}
 	}
 	if len(planned) == 0 {
@@ -203,19 +206,19 @@ func (s *Sandbox) mountImageVolumes(sctx gvcontext.Context, vfsObj *vfs.VirtualF
 }
 
 func (s *Sandbox) newImageVolumeCopyBudget() imageVolumeCopyBudget {
-	maxBytes := int64(imageVolumeDefaultMaxBytes)
+	maxBytes := s.cfg.Tuning.Size(tuning.FSImageVolumeMaxCopyBytes)
+	cappedByMemory := false
 	if mem := s.cfg.Resources.MemoryBytes; mem > 0 {
-		half := mem / 2
-		if half < imageVolumeMinBudgetBytes {
-			half = imageVolumeMinBudgetBytes
-		}
+		half := max(mem/2, imageVolumeMinBudgetBytes)
 		if half < maxBytes {
 			maxBytes = half
+			cappedByMemory = true
 		}
 	}
 	return imageVolumeCopyBudget{
-		maxEntries: imageVolumeMaxEntries,
-		maxBytes:   maxBytes,
+		maxEntries:     s.cfg.Tuning.Int(tuning.FSImageVolumeMaxCopyEntries),
+		maxBytes:       maxBytes,
+		cappedByMemory: cappedByMemory,
 	}
 }
 
