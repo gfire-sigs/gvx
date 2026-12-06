@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,6 +49,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/uniqueid"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
@@ -93,10 +95,11 @@ func newSentry(t *testing.T) *sentry {
 	}
 	ls.SetUnchecked(limits.AS, limits.Limit{Cur: limits.Infinity, Max: limits.Infinity})
 	ctx := gvcontext.WithValues(gvcontext.Background(), map[any]any{
-		pgalloc.CtxMemoryFile:  mf,
-		ktime.CtxRealtimeClock: fixedClock{},
-		auth.CtxCredentials:    creds,
-		limits.CtxLimits:       ls,
+		pgalloc.CtxMemoryFile:     mf,
+		ktime.CtxRealtimeClock:    fixedClock{},
+		auth.CtxCredentials:       creds,
+		limits.CtxLimits:          ls,
+		uniqueid.CtxInotifyCookie: uint32(1),
 	})
 
 	v := &vfs.VirtualFilesystem{}
@@ -166,7 +169,7 @@ func (s *sentry) mountOverlay(layerPaths ...string) {
 		l.DecRef(s.ctx)
 	}
 	s.root = mntns.Root(s.ctx)
-	s.ctx = vfs.WithRoot(s.ctx, s.root)
+	s.ctx = vfs.WithMountNamespace(vfs.WithRoot(s.ctx, s.root), mntns)
 	s.t.Cleanup(func() {
 		s.root.DecRef(s.ctx)
 		mntns.DecRef(s.ctx)
@@ -662,5 +665,218 @@ func TestErofsRegularFileReadBoundaryBehavior(t *testing.T) {
 	}
 	if n, err := emptyFD.PRead(s.ctx, usermem.BytesIOSequence(buf[:4]), 0, vfs.ReadOptions{}); n != 0 || err != io.EOF {
 		t.Fatalf("PRead(0) on empty file = (%d, %v), want (0, io.EOF)", n, err)
+	}
+}
+
+// TestOverlayErofsImmutableLowerStatAndCopyUpConsistency verifies observable
+// StatAt, STATX_BTIME fallback, ACL, and copy-up metadata behavior on an
+// overlay mounted over an immutable EROFS lower layer.
+func TestOverlayErofsImmutableLowerStatAndCopyUpConsistency(t *testing.T) {
+	wantMtime := time.Unix(1_650_000_000, 0)
+	f1 := fileEntry("pkg/alpha.go", "package alpha\n")
+	f1.hdr.Mode = 0o644
+	f1.hdr.ModTime = wantMtime
+	f2 := fileEntry("pkg/beta.go", "package beta\n")
+	f2.hdr.Mode = 0o640
+	f2.hdr.ModTime = wantMtime
+	layerPath, _ := compileTar(t, int(hostarch.PageSize), buildTar(t, dirEntry("pkg"), f1, f2))
+
+	s := newSentry(t)
+	s.mountOverlay(layerPath)
+
+	// Repeated StatAt on an immutable lower file stays identical and strips
+	// STATX_ATTR_MOUNT_ROOT on non-root entries.
+	st1, err := s.stat("/pkg/alpha.go")
+	if err != nil {
+		t.Fatalf("first stat(/pkg/alpha.go): %v", err)
+	}
+	st2, err := s.stat("/pkg/alpha.go")
+	if err != nil {
+		t.Fatalf("second stat(/pkg/alpha.go): %v", err)
+	}
+	if st1 != st2 {
+		t.Fatalf("cached stat mismatch:\n first:  %+v\n second: %+v", st1, st2)
+	}
+	if st1.Size != uint64(len("package alpha\n")) || st1.Mtime.Sec != wantMtime.Unix() {
+		t.Fatalf("unexpected lower stat: size=%d mtime=%d", st1.Size, st1.Mtime.Sec)
+	}
+	if st1.Attributes&linux.STATX_ATTR_MOUNT_ROOT != 0 {
+		t.Fatal("non-root file unexpectedly reported STATX_ATTR_MOUNT_ROOT")
+	}
+
+	// Requesting a mask bit absent from EROFS's cached lowerStat.Mask
+	// (STATX_BTIME) must fall back cleanly and preserve basic stat fields.
+	stBtime, err := s.vfs.StatAt(s.ctx, s.creds, s.pop("/pkg/alpha.go"), &vfs.StatOptions{
+		Mask: linux.STATX_BASIC_STATS | linux.STATX_BTIME,
+	})
+	if err != nil {
+		t.Fatalf("StatAt(STATX_BASIC_STATS|STATX_BTIME): %v", err)
+	}
+	if stBtime.Size != st1.Size || stBtime.Mode != st1.Mode || stBtime.Mtime != st1.Mtime {
+		t.Fatalf("STATX_BTIME fallback stat mismatch: got=%+v want=%+v", stBtime, st1)
+	}
+
+	// Skipping GetPosixACLAt on EROFS keeps observable POSIX ACL behavior nil.
+	for _, aclType := range []vfs.ACLType{vfs.AccessACL, vfs.DefaultACL} {
+		acl, err := s.vfs.GetPosixACLAt(s.ctx, s.creds, s.pop("/pkg/alpha.go"), aclType)
+		if err != nil || acl != nil {
+			t.Fatalf("GetPosixACLAt(%v) = (%v, %v), want (nil, nil)", aclType, acl, err)
+		}
+	}
+
+	// Copy-up via append write must bypass cached lowerStat immediately.
+	wfd, err := s.vfs.OpenAt(s.ctx, s.creds, s.pop("/pkg/alpha.go"), &vfs.OpenOptions{
+		Flags: linux.O_WRONLY | linux.O_APPEND,
+	})
+	if err != nil {
+		t.Fatalf("open for append: %v", err)
+	}
+	const extra = "// appended\n"
+	if n, err := wfd.Write(s.ctx, usermem.BytesIOSequence([]byte(extra)), vfs.WriteOptions{}); err != nil || int(n) != len(extra) {
+		wfd.DecRef(s.ctx)
+		t.Fatalf("append Write = (%d, %v), want (%d, nil)", n, err, len(extra))
+	}
+	wfd.DecRef(s.ctx)
+
+	stAfterWrite, err := s.stat("/pkg/alpha.go")
+	if err != nil {
+		t.Fatalf("stat after copy-up write: %v", err)
+	}
+	wantSize := uint64(len("package alpha\n") + len(extra))
+	if stAfterWrite.Size != wantSize {
+		t.Fatalf("stat size after copy-up write = %d, want %d", stAfterWrite.Size, wantSize)
+	}
+
+	// Copy-up via SetStatAt (chmod + utimens) also updates StatAt immediately.
+	if _, err := s.stat("/pkg/beta.go"); err != nil {
+		t.Fatalf("warm stat(/pkg/beta.go): %v", err)
+	}
+	newMtime := linux.StatxTimestamp{Sec: 1_710_000_000, Nsec: 555}
+	if err := s.vfs.SetStatAt(s.ctx, s.creds, s.pop("/pkg/beta.go"), &vfs.SetStatOptions{
+		Stat: linux.Statx{
+			Mask:  linux.STATX_MODE | linux.STATX_MTIME,
+			Mode:  0o600,
+			Mtime: newMtime,
+		},
+	}); err != nil {
+		t.Fatalf("SetStatAt(/pkg/beta.go): %v", err)
+	}
+	stBeta, err := s.stat("/pkg/beta.go")
+	if err != nil {
+		t.Fatalf("stat(/pkg/beta.go) after SetStatAt: %v", err)
+	}
+	if stBeta.Mode&0o777 != 0o600 || stBeta.Mtime != newMtime {
+		t.Fatalf("stat(/pkg/beta.go) after SetStatAt = (mode=%#o, mtime=%+v), want (0600, %+v)",
+			stBeta.Mode&0o777, stBeta.Mtime, newMtime)
+	}
+}
+
+// TestOverlayErofsConcurrentStatReadAndMutation exercises lowerStat caching
+// alongside concurrent reads, upper mutations, and copy-up under -race.
+func TestOverlayErofsConcurrentStatReadAndMutation(t *testing.T) {
+	const (
+		numDirs  = 8
+		numFiles = 16
+	)
+	entries := []tarEntry{dirEntry("src")}
+	expected := make(map[string]string, numDirs*numFiles)
+	for d := range numDirs {
+		dir := fmt.Sprintf("src/pkg%d", d)
+		entries = append(entries, dirEntry(dir))
+		for f := range numFiles {
+			rel := fmt.Sprintf("%s/f%d.go", dir, f)
+			body := fmt.Sprintf("package pkg%d // file %d\n", d, f)
+			entries = append(entries, fileEntry(rel, body))
+			expected["/"+rel] = body
+		}
+	}
+	layerPath, _ := compileTar(t, int(hostarch.PageSize), buildTar(t, entries...))
+
+	s := newSentry(t)
+	s.mountOverlay(layerPath)
+
+	paths := make([]string, 0, len(expected))
+	for p := range expected {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+
+	for worker := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			buf := make([]byte, 128)
+			for round := range 4 {
+				for i := range paths {
+					p := paths[(i+id*7+round*3)%len(paths)]
+					want := expected[p]
+					st, err := s.stat(p)
+					if err != nil {
+						errCh <- fmt.Errorf("stat(%s): %w", p, err)
+						return
+					}
+					if st.Size != uint64(len(want)) {
+						errCh <- fmt.Errorf("stat(%s) size = %d, want %d", p, st.Size, len(want))
+						return
+					}
+					fd, err := s.vfs.OpenAt(s.ctx, s.creds, s.pop(p), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+					if err != nil {
+						errCh <- fmt.Errorf("open(%s): %w", p, err)
+						return
+					}
+					n, rerr := fd.Read(s.ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+					fd.DecRef(s.ctx)
+					if rerr != nil && rerr != io.EOF {
+						errCh <- fmt.Errorf("read(%s): %w", p, rerr)
+						return
+					}
+					if string(buf[:n]) != want {
+						errCh <- fmt.Errorf("content(%s) = %q, want %q", p, string(buf[:n]), want)
+						return
+					}
+				}
+			}
+		}(worker)
+	}
+
+	nofollowPop := func(p string) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: s.root, Start: s.root, Path: fspath.Parse(p)}
+	}
+	for worker := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				dir := fmt.Sprintf("/src/pkg%d", (id+i)%numDirs)
+				tmp := fmt.Sprintf("%s/tmp_%d_%d", dir, id, i)
+				dst := fmt.Sprintf("%s/dst_%d_%d", dir, id, i)
+				fd, err := s.vfs.OpenAt(s.ctx, s.creds, nofollowPop(tmp), &vfs.OpenOptions{
+					Flags: linux.O_CREAT | linux.O_EXCL | linux.O_RDWR,
+					Mode:  0o644,
+				})
+				if err != nil {
+					errCh <- fmt.Errorf("create(%s): %w", tmp, err)
+					return
+				}
+				fd.DecRef(s.ctx)
+				if err := s.vfs.RenameAt(s.ctx, s.creds, nofollowPop(tmp), nofollowPop(dst), &vfs.RenameOptions{}); err != nil {
+					errCh <- fmt.Errorf("rename(%s -> %s): %w", tmp, dst, err)
+					return
+				}
+				if err := s.vfs.UnlinkAt(s.ctx, s.creds, nofollowPop(dst)); err != nil {
+					errCh <- fmt.Errorf("unlink(%s): %w", dst, err)
+					return
+				}
+			}
+		}(worker)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

@@ -872,6 +872,12 @@ type dentry struct {
 	// unusedEntry links d into fs.unused. It is protected by fs.unused.mu.
 	unusedEntry dentryCacheEntry `state:"nosave"`
 
+	// lowerStat caches immutable lower-layer stat fields for non-directory
+	// files on immutable read-only lower filesystems (such as EROFS). Written
+	// once in lookupLocked before publication and read only while !isCopiedUp().
+	lowerStat    linux.Statx `state:"nosave"`
+	hasLowerStat bool        `state:"nosave"`
+
 	// landlockLinked is true if, when the dentry was looked up, its topmost
 	// layer file was a lower non-directory with more than one link in an
 	// overlay with an upper layer. Copy-up breaks such links, so each name of

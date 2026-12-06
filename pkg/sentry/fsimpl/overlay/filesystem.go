@@ -35,6 +35,20 @@ func isWhiteout(stat *linux.Statx) bool {
 	return stat.Mode&linux.S_IFMT == linux.S_IFCHR && stat.RdevMajor == 0 && stat.RdevMinor == 0
 }
 
+// noPosixACLFilesystem is implemented by layer filesystems (such as EROFS)
+// that never store POSIX ACL extended attributes, allowing lookupLocked to
+// avoid two redundant GetPosixACLAt calls per cold dentry lookup.
+type noPosixACLFilesystem interface {
+	NoPosixACL() bool
+}
+
+// immutableReadOnlyFilesystem is implemented by layer filesystems (such as
+// EROFS) whose inode metadata never changes after mount, allowing overlayfs to
+// serve StatAt for uncopied lower non-directory files from cached lookup data.
+type immutableReadOnlyFilesystem interface {
+	ImmutableReadOnly() bool
+}
+
 // DrainDentryCache implements vfs.FilesystemImpl.DrainDentryCache.
 func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
 	return linuxerr.EOPNOTSUPP
@@ -295,9 +309,17 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 		}
 		// The link count of the topmost lower file decides
 		// child.landlockLinked. Not all layers report it.
+		layerImpl := childVD.Mount().Filesystem().Impl()
 		statMask := mask
-		if topLookupLayer == lookupLayerNone && !isUpper && fs.opts.UpperRoot.Ok() {
-			statMask |= linux.STATX_NLINK
+		immutableLower := false
+		if topLookupLayer == lookupLayerNone && !isUpper {
+			if fs.opts.UpperRoot.Ok() {
+				statMask |= linux.STATX_NLINK
+			}
+			if imm, ok := layerImpl.(immutableReadOnlyFilesystem); ok && imm.ImmutableReadOnly() {
+				immutableLower = true
+				statMask |= linux.STATX_BASIC_STATS
+			}
 		}
 		stat, err := vfsObj.StatAt(ctx, fs.creds, childPop, &vfs.StatOptions{
 			Mask: statMask,
@@ -344,16 +366,19 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 				topLookupLayer = lookupLayerLower
 			}
 
-			// Fetch POSIX ACLs.
-			acl, err := vfsObj.GetPosixACLAt(ctx, fs.creds, childPop, vfs.AccessACL)
-			if err != nil {
-				lookupErr = err
-				return false
-			}
-			defaultACL, err := vfsObj.GetPosixACLAt(ctx, fs.creds, childPop, vfs.DefaultACL)
-			if err != nil {
-				lookupErr = err
-				return false
+			// Fetch POSIX ACLs unless the topmost layer never carries them.
+			var acl, defaultACL *vfs.PosixACL
+			if noACL, ok := layerImpl.(noPosixACLFilesystem); !ok || !noACL.NoPosixACL() {
+				acl, err = vfsObj.GetPosixACLAt(ctx, fs.creds, childPop, vfs.AccessACL)
+				if err != nil {
+					lookupErr = err
+					return false
+				}
+				defaultACL, err = vfsObj.GetPosixACLAt(ctx, fs.creds, childPop, vfs.DefaultACL)
+				if err != nil {
+					lookupErr = err
+					return false
+				}
 			}
 
 			child.mode = atomicbitops.FromUint32(uint32(stat.Mode))
@@ -365,6 +390,13 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			child.devMinor = atomicbitops.FromUint32(stat.DevMinor)
 			child.ino = atomicbitops.FromUint64(stat.Ino)
 			child.landlockLinked = statMask&linux.STATX_NLINK != 0 && !isDir && stat.Mask&linux.STATX_NLINK != 0 && stat.Nlink > 1
+			if immutableLower && !isDir {
+				cachedStat := stat
+				cachedStat.Attributes &^= linux.STATX_ATTR_MOUNT_ROOT
+				cachedStat.AttributesMask &^= linux.STATX_ATTR_MOUNT_ROOT
+				child.lowerStat = cachedStat
+				child.hasLowerStat = true
+			}
 		}
 
 		// For non-directory files, only the topmost layer that contains a file
@@ -1849,22 +1881,26 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 
 	var stat linux.Statx
 	if layerMask := opts.Mask &^ statInternalMask; layerMask != 0 {
-		layerVD := d.topLayer()
-		var err error
-		stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
-			Root:  layerVD,
-			Start: layerVD,
-		}, &vfs.StatOptions{
-			Mask: layerMask,
-			Sync: opts.Sync,
-		})
-		if err != nil {
-			return linux.Statx{}, err
+		if !d.isCopiedUp() && d.hasLowerStat && layerMask&^d.lowerStat.Mask == 0 {
+			stat = d.lowerStat
+		} else {
+			layerVD := d.topLayer()
+			var err error
+			stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
+				Root:  layerVD,
+				Start: layerVD,
+			}, &vfs.StatOptions{
+				Mask: layerMask,
+				Sync: opts.Sync,
+			})
+			if err != nil {
+				return linux.Statx{}, err
+			}
+			// The layer's STATX_ATTR_MOUNT_ROOT refers to the layer mount, not
+			// the overlay mount.
+			stat.Attributes &^= linux.STATX_ATTR_MOUNT_ROOT
+			stat.AttributesMask &^= linux.STATX_ATTR_MOUNT_ROOT
 		}
-		// The layer's STATX_ATTR_MOUNT_ROOT refers to the layer mount, not
-		// the overlay mount.
-		stat.Attributes &^= linux.STATX_ATTR_MOUNT_ROOT
-		stat.AttributesMask &^= linux.STATX_ATTR_MOUNT_ROOT
 	}
 	d.statInternalTo(ctx, &opts, &stat)
 	rp.AddMountRootAttr(&d.vfsd, &stat)
