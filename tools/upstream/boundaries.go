@@ -507,6 +507,12 @@ var boundaryRules = []importRule{
 		forbidden: []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "scripts/*", "runsc/*", "shim/*"},
 	},
 	{
+		pkg:       "tools/snapshotimage",
+		tier:      Tier1Additive,
+		subtree:   true,
+		forbidden: []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "scripts/*", "runsc/*", "shim/*"},
+	},
+	{
 		pkg:       "tools/androidprobe",
 		tier:      Tier1Additive,
 		subtree:   true,

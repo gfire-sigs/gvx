@@ -366,6 +366,8 @@ rungvx checkpoint -S ./ckpt.sock -checkpoint-dir=./ckpt
 rungvx restore -checkpoint-dir=./ckpt -workspace=./work
 ```
 
+Without `-S`, `rungvx restore` opens the bundle read-only. To package a warmed workload as a container image that restores on start, see [`recipes/snapshot-image.md`](recipes/snapshot-image.md).
+
 ### 4.12 Control Socket Subcommands
 
 Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n`/`--name NAME` (for `--control`), `--token` (`GVX_CONTROL_TOKEN`), `--token-file`, and `--timeout`. See [`control-protocol.md`](control-protocol.md) for wire framing and capabilities.

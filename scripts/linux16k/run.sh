@@ -25,13 +25,14 @@ build -ldflags="-s -w" -o "$work/root/init" scripts/linux16k/init.go
 build -ldflags="-s -w" -o "$work/root/rungvx" ./cmd/rungvx
 build -ldflags="-s -w" -o "$work/root/androidprobe" ./tools/androidprobe
 build -ldflags="-s -w" -o "$work/root/guests/lockdownprobe" ./internal/lockdownprobe/cmd/lockdownprobe
+build -ldflags="-s -w" -o "$work/root/guests/snapshotimage" ./tools/snapshotimage
 ln -s /rungvx "$work/root/guests/rungvx"
 ln -s /rungvx "$work/root/guests/rungvx-static"
 testbuild -o "$work/root/systrap.test" ./pkg/sentry/platform/systrap
 testbuild -o "$work/root/hostfs.test" ./pkg/sentry/fsimpl/hostfs
 testbuild -o "$work/root/ext4lite.test" ./pkg/sentry/fsimpl/ext4lite
 testbuild -o "$work/root/e2e.test" ./e2e
-for g in gostatic regprobe sigframeprobe forkprobe cowprobe codewrite spareprobe membarrierprobe eintrprobe fsfeatures voltree compatprobe microbench parityprobe nodeprobe cpumaxprobe ptracegs brkgrow checkpointprobe; do
+for g in gostatic regprobe sigframeprobe forkprobe cowprobe codewrite spareprobe membarrierprobe eintrprobe fsfeatures voltree compatprobe microbench parityprobe nodeprobe cpumaxprobe ptracegs brkgrow checkpointprobe warmhttp; do
 	build -ldflags=-linkmode=internal -o "$work/root/guests/$g" "./internal/acceptprog/$g"
 done
 build -ldflags="-linkmode=internal -T 0x1001000" -o "$work/root/guests/brkgrow-0x1001000" ./internal/acceptprog/brkgrow
