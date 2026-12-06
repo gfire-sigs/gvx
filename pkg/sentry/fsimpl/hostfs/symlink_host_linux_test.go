@@ -406,3 +406,46 @@ func TestSymlinkHostShadowedByVirtualRecord(t *testing.T) {
 		t.Errorf("readdir . = %v, want [s]", got)
 	}
 }
+
+// TestSymlinkHostPermHostCreatesVerbatim checks that PermHost with SymlinkHost
+// creates every guest symbolic link on the host with its target unchanged and
+// keeps host links native across renames, escaping relative links included.
+func TestSymlinkHostPermHostCreatesVerbatim(t *testing.T) {
+	e := openHostLinkEnvOpts(t, false, workspaceOptions{permMode: PermHost}, func(dir string) { linkFarm(t, dir) })
+
+	for _, c := range []struct{ name, target string }{
+		{"g_abs", hostLinkTarget},
+		{"g_rel", "gvxhl_real/shots"},
+		{"g_up", "../x"},
+	} {
+		if err := e.symlink(c.name, c.target); err != nil {
+			t.Fatalf("symlink %s: %v", c.name, err)
+		}
+		if got := hostReadlink(t, e.host(c.name)); got != c.target {
+			t.Errorf("host readlink %s = %q, want %q", c.name, got, c.target)
+		}
+		if got := guestReadlink(t, e, c.name); got != c.target {
+			t.Errorf("readlink %s = %q, want %q", c.name, got, c.target)
+		}
+	}
+	if got := e.readFile("g_abs/f"); string(got) != "payload" {
+		t.Errorf("read g_abs/f = %q", got)
+	}
+
+	e.mustMkdir("d")
+	if err := e.rename("farm/up", "d/up2"); err != nil {
+		t.Fatalf("rename farm/up: %v", err)
+	}
+	if got := hostReadlink(t, e.host("d/up2")); got != "../../outside" {
+		t.Errorf("host readlink d/up2 = %q", got)
+	}
+	if err := e.rename("farm", "farm2"); err != nil {
+		t.Fatalf("rename farm: %v", err)
+	}
+	if got := hostReadlink(t, e.host("farm2/abs")); got != hostLinkTarget {
+		t.Errorf("host readlink farm2/abs = %q", got)
+	}
+	if v := virtualSymlinks(t, e); len(v) != 0 {
+		t.Errorf("VirtualSymlinks = %v, want none", v)
+	}
+}

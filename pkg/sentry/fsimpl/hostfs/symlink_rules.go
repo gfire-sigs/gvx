@@ -464,9 +464,11 @@ func (w *Workspace) hostSymlinkSafeAtLocked(destRel, destLeaf, target string, ov
 // host target string target may stay a native host link when it moves to
 // destRel under the host name destLeaf. In SymlinkHost mode an absolute
 // target keeps its host meaning at any path, so only the destination name is
-// checked. Every other case applies hostSymlinkSafeAtLocked. Callers hold w.mu.
+// checked. With PermHost as well, every target stays verbatim, as a host rename
+// would leave it, because there is no virtual store to demote into. Every
+// other case applies hostSymlinkSafeAtLocked. Callers hold w.mu.
 func (w *Workspace) hostSymlinkKeptAtLocked(destRel, destLeaf, target string, overrides map[string]string, badDstLeaf map[string]struct{}) bool {
-	if w.symlinkMode == SymlinkHost && strings.HasPrefix(target, "/") {
+	if w.symlinkMode == SymlinkHost && (w.permMode == PermHost || strings.HasPrefix(target, "/")) {
 		parentRel, destName := splitParent(destRel)
 		return destLeaf == destName && w.validPlainComponentLocked(parentRel, destName)
 	}
