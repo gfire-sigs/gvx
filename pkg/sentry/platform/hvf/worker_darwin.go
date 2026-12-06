@@ -19,6 +19,8 @@ package hvf
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -53,24 +55,22 @@ const (
 	callerSpin = 40 * time.Microsecond
 )
 
-// spinWait polls done until it returns true or the budget ends. It yields the
-// processor periodically so a spinning goroutine cannot starve the goroutine
-// it waits for when GOMAXPROCS is small.
-func spinWait(budget time.Duration, done func() bool) bool {
-	start := time.Now()
-	for i := 1; ; i++ {
-		if done() {
-			return true
-		}
-		if i&63 == 0 {
-			if time.Since(start) >= budget {
-				return false
-			}
-			if i&1023 == 0 {
-				runtime.Gosched()
-			}
-		}
+var (
+	workerSpinTicks = spinTicks(workerSpin, readCounterFreq())
+	callerSpinTicks = spinTicks(callerSpin, readCounterFreq())
+)
+
+// spinTicks converts a short spin budget into CNTPCT_EL0 counter ticks.
+func spinTicks(d time.Duration, freqHz uint64) uint64 {
+	if d <= 0 || freqHz == 0 {
+		return 0
 	}
+	hi, lo := bits.Mul64(uint64(d), freqHz)
+	if hi >= uint64(time.Second) {
+		return math.MaxUint64
+	}
+	ticks, _ := bits.Div64(hi, lo, uint64(time.Second))
+	return max(ticks, 1)
 }
 
 // switchReq carries one Switch call to a worker and the result back. A
@@ -220,6 +220,29 @@ func (w *vcpuWorker) poke() {
 	}
 }
 
+// spinWaitRequest polls w.req and w.quit directly for up to budget counter
+// ticks, avoiding closure and libc clock overhead on the hot path.
+func (w *vcpuWorker) spinWaitRequest(budget uint64) bool {
+	if budget == 0 {
+		return w.req.Load() != nil || w.quit.Load()
+	}
+	start := readSystemCounter()
+	for i := 1; ; i++ {
+		if w.req.Load() != nil || w.quit.Load() {
+			return true
+		}
+		cpuYield()
+		if i&63 == 0 {
+			if readSystemCounter()-start >= budget {
+				return false
+			}
+			if i&1023 == 0 {
+				runtime.Gosched()
+			}
+		}
+	}
+}
+
 // nextRequest waits for a request. It returns nil when the worker must exit.
 func (w *vcpuWorker) nextRequest() *switchReq {
 	for {
@@ -229,26 +252,46 @@ func (w *vcpuWorker) nextRequest() *switchReq {
 		if w.quit.Load() {
 			return nil
 		}
-		ready := func() bool { return w.req.Load() != nil || w.quit.Load() }
-		if spinWait(workerSpin, ready) {
+		if w.spinWaitRequest(workerSpinTicks) {
 			continue
 		}
 		w.asleep.Store(true)
-		if !ready() {
+		if w.req.Load() == nil && !w.quit.Load() {
 			<-w.wake
 		}
 		w.asleep.Store(false)
 	}
 }
 
+// spinWaitDone polls r.done directly for up to budget counter ticks.
+func (r *switchReq) spinWaitDone(budget uint64) bool {
+	if budget == 0 {
+		return r.done.Load() != 0
+	}
+	start := readSystemCounter()
+	for i := 1; ; i++ {
+		if r.done.Load() != 0 {
+			return true
+		}
+		cpuYield()
+		if i&63 == 0 {
+			if readSystemCounter()-start >= budget {
+				return false
+			}
+			if i&1023 == 0 {
+				runtime.Gosched()
+			}
+		}
+	}
+}
+
 // await waits for the worker to finish a request.
 func (r *switchReq) await() {
-	finished := func() bool { return r.done.Load() != 0 }
-	if spinWait(callerSpin, finished) {
+	if r.spinWaitDone(callerSpinTicks) {
 		return
 	}
 	r.parked.Store(1)
-	for !finished() {
+	for r.done.Load() == 0 {
 		<-r.wake
 	}
 	r.parked.Store(0)

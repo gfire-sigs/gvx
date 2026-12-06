@@ -29,10 +29,19 @@ import (
 type windowsBacking struct{}
 
 func (f *MemoryFile) truncateBackingFile(size int64) error {
+	if f.usesAnonBacking() {
+		return nil
+	}
 	return f.file.Truncate(size)
 }
 
 func (f *MemoryFile) extendBackingChunksLocked(oldFileSize, newFileSize uint64, newChunks []chunkInfo) error {
+	if f.usesAnonBacking() {
+		if len(newChunks) == 0 {
+			return nil
+		}
+		return f.extendAnonChunksLocked(newChunks)
+	}
 	if err := f.file.Truncate(int64(newFileSize)); err != nil {
 		return err
 	}
@@ -76,6 +85,9 @@ func (f *MemoryFile) unmapBackingChunks(chunks []chunkInfo) error {
 }
 
 func (f *MemoryFile) commitFile(fr memmap.FileRange) error {
+	if f.usesAnonBacking() {
+		return f.commitAnonFile(fr)
+	}
 	// "The default operation (i.e., mode is zero) of fallocate() allocates the
 	// disk space within the range specified by offset and len." - fallocate(2)
 	return unix.Fallocate(
@@ -94,10 +106,18 @@ func (f *MemoryFile) decommitReleasedRange(fr memmap.FileRange) {
 }
 
 func (f *MemoryFile) decommitOnDestroyLocked(fr memmap.FileRange) {
+	if f.usesAnonBacking() {
+		return
+	}
 	f.decommitRange(fr)
 }
 
 func (f *MemoryFile) totalUsage() (uint64, error) {
+	if f.usesAnonBacking() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.knownCommittedBytes, nil
+	}
 	// Stat the underlying file to discover the underlying usage. stat(2)
 	// always reports the allocated block count in units of 512 bytes. This
 	// includes pages in the page cache and swapped pages.
@@ -153,6 +173,10 @@ func (f *MemoryFile) expandReleaseRangeLocked(fr memmap.FileRange) memmap.FileRa
 func (f *MemoryFile) decommitRange(fr memmap.FileRange) {
 	hostPage := uint64(unix.Getpagesize())
 	if hostPage <= uint64(hostarch.PageSize) {
+		if f.usesAnonBacking() {
+			f.decommitAnonWholeHostPages(fr)
+			return
+		}
 		if err := f.decommitFile(fr); err != nil {
 			log.Warningf("Failed to decommit %v: %v", fr, err)
 			f.manuallyZero(fr)
@@ -167,7 +191,9 @@ func (f *MemoryFile) decommitRange(fr memmap.FileRange) {
 		f.manuallyZero(head)
 	}
 	if middle := (memmap.FileRange{Start: alignedStart, End: alignedEnd}); middle.Length() > 0 {
-		if err := f.decommitFile(middle); err != nil {
+		if f.usesAnonBacking() {
+			f.decommitAnonWholeHostPages(middle)
+		} else if err := f.decommitFile(middle); err != nil {
 			log.Warningf("Failed to decommit %v: %v", middle, err)
 			f.manuallyZero(middle)
 		}

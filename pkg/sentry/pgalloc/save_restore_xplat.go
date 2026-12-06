@@ -55,6 +55,9 @@ func (f *MemoryFile) seekFileData(fd int, offset int64, whence int) (int64, erro
 	if f.saveRestore.seekFn != nil {
 		return f.saveRestore.seekFn(fd, offset, whence)
 	}
+	if f.usesAnonBacking() {
+		return 0, unix.ENOTSUP
+	}
 	return unix.Seek(fd, offset, whence)
 }
 

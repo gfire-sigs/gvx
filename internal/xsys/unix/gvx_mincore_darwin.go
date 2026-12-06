@@ -2,7 +2,20 @@
 
 package unix
 
-import "unsafe"
+import (
+	"runtime"
+	"sync"
+	"unsafe"
+)
+
+const mincorePoolPages = 1024
+
+// mincoreBufPool reuses heap-backed residency buffers for darwinMincore so
+// syscall_syscall (which lacks //go:uintptrescapes) never receives a stack
+// pointer that could become stale across a goroutine stack move.
+var mincoreBufPool = sync.Pool{
+	New: func() any { return new([mincorePoolPages]byte) },
+}
 
 //go:cgo_import_dynamic libc_mincore mincore "/usr/lib/libSystem.B.dylib"
 
@@ -26,9 +39,27 @@ func darwinMincore(addr, length, vecAddr uintptr) Errno {
 	}
 	hostPage := uintptr(Getpagesize())
 	base := addr &^ (hostPage - 1)
-	span := (addr + length - base + hostPage - 1) &^ (hostPage - 1)
-	resident := make([]byte, span/hostPage)
-	if _, _, errno := syscall_syscall(libc_mincore_trampoline_addr, base, span, uintptr(unsafe.Pointer(&resident[0]))); errno != 0 {
+	end := addr + length
+	if end < addr {
+		return ENOMEM
+	}
+	rawSpan := end - base
+	span := (rawSpan + hostPage - 1) &^ (hostPage - 1)
+	if span < rawSpan || span == 0 {
+		return ENOMEM
+	}
+	hostPages := span / hostPage
+	var resident []byte
+	if hostPages <= mincorePoolPages {
+		pooled := mincoreBufPool.Get().(*[mincorePoolPages]byte)
+		defer mincoreBufPool.Put(pooled)
+		resident = pooled[:hostPages]
+	} else {
+		resident = make([]byte, hostPages)
+	}
+	_, _, errno := syscall_syscall(libc_mincore_trampoline_addr, base, span, uintptr(unsafe.Pointer(&resident[0])))
+	runtime.KeepAlive(resident)
+	if errno != 0 {
 		return errno
 	}
 	pages := (length + MincorePageSize - 1) / MincorePageSize

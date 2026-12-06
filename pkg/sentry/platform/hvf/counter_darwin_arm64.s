@@ -23,3 +23,16 @@ TEXT ·readSystemCounter(SB), NOSPLIT, $0-8
 	WORD	$0xd53be020
 	MOVD	R0, ret+0(FP)
 	RET
+
+// func readCounterFreq() uint64
+// The WORD is MRS X0, CNTFRQ_EL0.
+TEXT ·readCounterFreq(SB), NOSPLIT, $0-8
+	WORD	$0xd53be000
+	MOVD	R0, ret+0(FP)
+	RET
+
+// func cpuYield()
+// The WORD is YIELD (HINT #1).
+TEXT ·cpuYield(SB), NOSPLIT, $0-0
+	WORD	$0xd503203f
+	RET

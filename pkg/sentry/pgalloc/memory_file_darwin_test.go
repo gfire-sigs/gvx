@@ -88,11 +88,14 @@ func TestDecommitSharedPagesRejectsEmptyRegion(t *testing.T) {
 	}
 }
 
-func TestDefaultMemoryFileDecommitPunchesHole(t *testing.T) {
+func TestDiskBackedMemoryFileDecommitPunchesHole(t *testing.T) {
 	t.Parallel()
-	mf, err := NewDefaultMemoryFile(MemoryFileOpts{DisableMemoryAccounting: true})
+	mf, err := NewDefaultMemoryFile(MemoryFileOpts{
+		DisableMemoryAccounting: true,
+		DiskBackedFile:          true,
+	})
 	if err != nil {
-		t.Fatalf("NewDefaultMemoryFile: %v", err)
+		t.Fatalf("NewDefaultMemoryFile(DiskBackedFile): %v", err)
 	}
 	defer mf.Destroy()
 
@@ -109,7 +112,7 @@ func TestDefaultMemoryFileDecommitPunchesHole(t *testing.T) {
 		slice[i] = 0x7F
 	}
 
-	// decommitFile is the native reclaim. Decommit hides its failure behind a manual zero.
+	// decommitFile is the native APFS reclaim. Decommit hides its failure behind a manual zero.
 	if err := mf.decommitFile(fr); errors.Is(err, unix.ENOTSUP) {
 		t.Skipf("temporary directory file system lacks F_PUNCHHOLE: %v", err)
 	} else if err != nil {
@@ -131,6 +134,142 @@ func TestDefaultMemoryFileDecommitPunchesHole(t *testing.T) {
 		}
 	}
 	mf.DecRef(fr)
+}
+
+func TestDefaultMemoryFileAnonDecommitAndReallocResidency(t *testing.T) {
+	t.Parallel()
+	mf, err := NewDefaultMemoryFile(MemoryFileOpts{DisableMemoryAccounting: true})
+	if err != nil {
+		t.Fatalf("NewDefaultMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	hostPage := uint64(unix.Getpagesize())
+	size := 4 * hostPage
+	fr, err := mf.Allocate(size, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	bs, err := mf.MapInternal(fr, hostarch.ReadWrite)
+	if err != nil {
+		t.Fatalf("MapInternal: %v", err)
+	}
+	slice := bs.Head().ToSlice()
+	for i := range slice {
+		slice[i] = 0x7F
+	}
+	if err := mf.UpdateUsage(nil); err != nil {
+		t.Fatalf("UpdateUsage before Decommit: %v", err)
+	}
+	if got, err := mf.TotalUsage(); err != nil || got != size {
+		t.Fatalf("TotalUsage before Decommit = (%d, %v), want (%d, nil)", got, err, size)
+	}
+
+	mf.Decommit(fr)
+	for i, b := range slice {
+		if b != 0 {
+			t.Fatalf("slice[%d] = %#x after Decommit, want 0", i, b)
+		}
+	}
+	// After MADV_ZERO + MADV_FREE_REUSABLE, untouched pages must report
+	// uncommitted so subsequent AllocateUncommitted users are not over-charged.
+	mf.mu.Lock()
+	err = mf.updateUsageLocked(nil)
+	afterCommit := mf.knownCommittedBytes
+	mf.mu.Unlock()
+	if err != nil {
+		t.Fatalf("updateUsageLocked after Decommit: %v", err)
+	}
+	if afterCommit != 0 {
+		t.Fatalf("knownCommittedBytes after Decommit = %d, want 0", afterCommit)
+	}
+
+	// Re-writing one host page commits only that page.
+	slice[hostPage] = 0x33
+	mf.mu.Lock()
+	err = mf.updateUsageLocked(nil)
+	reCommit := mf.knownCommittedBytes
+	mf.mu.Unlock()
+	if err != nil {
+		t.Fatalf("updateUsageLocked after partial rewrite: %v", err)
+	}
+	if reCommit != hostPage {
+		t.Fatalf("knownCommittedBytes after writing 1 host page = %d, want %d", reCommit, hostPage)
+	}
+	mf.DecRef(fr)
+}
+
+func TestZeroResidentHostPagesSkipsUntouchedHoles(t *testing.T) {
+	t.Parallel()
+	hostPage := unix.Getpagesize()
+	mem, err := unix.Mmap(-1, 0, 4*hostPage, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	if err != nil {
+		t.Fatalf("Mmap: %v", err)
+	}
+	defer unix.Munmap(mem)
+
+	mem[hostPage] = 0x5A
+	zeroResidentHostPages(mem)
+	if mem[hostPage] != 0 {
+		t.Fatalf("dirty host page byte = %#x after zeroResidentHostPages, want 0", mem[hostPage])
+	}
+	vec := make([]byte, len(mem)>>hostarch.PageShift)
+	if err := mincore(mem, vec); err != nil {
+		t.Fatalf("mincore: %v", err)
+	}
+	// Host pages 0, 2, and 3 were never touched and must remain non-resident.
+	for _, hp := range []int{0, 2, 3} {
+		idx := (hp * hostPage) >> hostarch.PageShift
+		if vec[idx]&unix.MINCORE_INCORE != 0 {
+			t.Fatalf("untouched host page %d became resident (%#x) during zeroResidentHostPages", hp, vec[idx])
+		}
+	}
+}
+
+func TestAnonAllocateAndCommitUnalignedCommitsStraddlingHostPages(t *testing.T) {
+	t.Parallel()
+	mf, err := NewDefaultMemoryFile(MemoryFileOpts{DisableMemoryAccounting: true})
+	if err != nil {
+		t.Fatalf("NewDefaultMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	page := uint64(hostarch.PageSize)
+	hostPage := uint64(unix.Getpagesize())
+	if hostPage <= page {
+		t.Skip("host page equals guest page; unaligned straddle case does not exist")
+	}
+
+	// Allocate two contiguous untouched host pages, then commit a 2-guest-page
+	// range that starts on the final guest page of host page 0 and ends on the
+	// first guest page of host page 1. Both straddling host pages must commit.
+	fr, err := mf.Allocate(2*hostPage, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate(2*hostPage): %v", err)
+	}
+	defer mf.DecRef(fr)
+
+	sub := memmap.FileRange{
+		Start: fr.Start + hostPage - page,
+		End:   fr.Start + hostPage + page,
+	}
+	if sub.Start%hostPage == 0 || sub.Start/hostPage == (sub.End-1)/hostPage {
+		t.Fatalf("test range %v does not straddle two %d-byte host pages", sub, hostPage)
+	}
+	if err := mf.commitAnonFile(sub); err != nil {
+		t.Fatalf("commitAnonFile(%v): %v", sub, err)
+	}
+
+	if err := mf.UpdateUsage(nil); err != nil {
+		t.Fatalf("UpdateUsage: %v", err)
+	}
+	got, err := mf.TotalUsage()
+	if err != nil {
+		t.Fatalf("TotalUsage: %v", err)
+	}
+	if got != 2*hostPage {
+		t.Fatalf("TotalUsage after straddling commitAnonFile = %d, want %d", got, 2*hostPage)
+	}
 }
 
 // TestDecommitKeepsLiveNeighboursInHostPage is a regression test for reclaim
@@ -363,140 +502,202 @@ func TestUsageScanCommitsTheTouchedPagesOnly(t *testing.T) {
 
 // TestDecommitUnalignedRangePunchesInteriorHostPages verifies that Decommit on
 // a range with 4KB-aligned ends zeroes the partial head and tail in memory and
-// punches holes in the interior whole host pages.
+// reclaims the interior whole host pages on both anonymous and disk-backed files.
 func TestDecommitUnalignedRangePunchesInteriorHostPages(t *testing.T) {
 	t.Parallel()
-	mf, err := NewDefaultMemoryFile(MemoryFileOpts{DisableMemoryAccounting: true})
-	if err != nil {
-		t.Fatalf("NewDefaultMemoryFile: %v", err)
-	}
-	defer mf.Destroy()
-
-	page := uint64(hostarch.PageSize)
-	hostPage := uint64(unix.Getpagesize())
-	const hostPages = 4
-	total := hostPages * hostPage
-	fr, err := mf.Allocate(total, AllocOpts{Kind: usage.Anonymous})
-	if err != nil {
-		t.Fatalf("Allocate: %v", err)
-	}
-	defer mf.DecRef(fr)
-
-	bs, err := mf.MapInternal(fr, hostarch.ReadWrite)
-	if err != nil {
-		t.Fatalf("MapInternal: %v", err)
-	}
-	mem := bs.Head().ToSlice()
-	for i := range mem {
-		mem[i] = 0xA5
-	}
-	if err := mf.file.Sync(); err != nil {
-		t.Fatalf("Sync: %v", err)
-	}
-	before, err := mf.TotalUsage()
-	if err != nil {
-		t.Fatalf("TotalUsage before Decommit: %v", err)
-	}
-	if before < total {
-		t.Skipf("backing file reports %d bytes before Decommit, want at least %d", before, total)
-	}
-
-	sub := memmap.FileRange{Start: fr.Start + page, End: fr.End - page}
-	mf.Decommit(sub)
-
-	for i, b := range mem {
-		off := fr.Start + uint64(i)
-		want := byte(0xA5)
-		if off >= sub.Start && off < sub.End {
-			want = 0
+	for _, diskBacked := range []bool{false, true} {
+		name := "anon"
+		if diskBacked {
+			name = "diskBacked"
 		}
-		if b != want {
-			t.Fatalf("mem[%d] = %#x, want %#x", i, b, want)
-		}
-	}
-	after, err := mf.TotalUsage()
-	if err != nil {
-		t.Fatalf("TotalUsage after Decommit: %v", err)
-	}
-	reclaimed := before - after
-	wantReclaimed := 2 * hostPage
-	if reclaimed < wantReclaimed {
-		t.Fatalf("reclaimed %d bytes from backing file, want at least %d", reclaimed, wantReclaimed)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			mf, err := NewDefaultMemoryFile(MemoryFileOpts{
+				DisableMemoryAccounting: true,
+				DiskBackedFile:          diskBacked,
+			})
+			if err != nil {
+				t.Fatalf("NewDefaultMemoryFile: %v", err)
+			}
+			defer mf.Destroy()
+
+			page := uint64(hostarch.PageSize)
+			hostPage := uint64(unix.Getpagesize())
+			const hostPages = 4
+			total := hostPages * hostPage
+			fr, err := mf.Allocate(total, AllocOpts{Kind: usage.Anonymous})
+			if err != nil {
+				t.Fatalf("Allocate: %v", err)
+			}
+			defer mf.DecRef(fr)
+
+			bs, err := mf.MapInternal(fr, hostarch.ReadWrite)
+			if err != nil {
+				t.Fatalf("MapInternal: %v", err)
+			}
+			mem := bs.Head().ToSlice()
+			for i := range mem {
+				mem[i] = 0xA5
+			}
+			if diskBacked {
+				if err := mf.file.Sync(); err != nil {
+					t.Fatalf("Sync: %v", err)
+				}
+			} else if err := mf.UpdateUsage(nil); err != nil {
+				t.Fatalf("UpdateUsage: %v", err)
+			}
+			before, err := mf.TotalUsage()
+			if err != nil {
+				t.Fatalf("TotalUsage before Decommit: %v", err)
+			}
+			if before < total {
+				t.Skipf("backing file reports %d bytes before Decommit, want at least %d", before, total)
+			}
+
+			sub := memmap.FileRange{Start: fr.Start + page, End: fr.End - page}
+			mf.Decommit(sub)
+
+			for i, b := range mem {
+				off := fr.Start + uint64(i)
+				want := byte(0xA5)
+				if off >= sub.Start && off < sub.End {
+					want = 0
+				}
+				if b != want {
+					t.Fatalf("mem[%d] = %#x, want %#x", i, b, want)
+				}
+			}
+			if !diskBacked {
+				// Re-scan residency: the two interior whole host pages must
+				// stay uncommitted while the two boundary host pages remain
+				// committed due to their untouched live sub-pages.
+				mf.mu.Lock()
+				err = mf.updateUsageLocked(nil)
+				mf.mu.Unlock()
+				if err != nil {
+					t.Fatalf("updateUsageLocked after Decommit: %v", err)
+				}
+			}
+			after, err := mf.TotalUsage()
+			if err != nil {
+				t.Fatalf("TotalUsage after Decommit: %v", err)
+			}
+			reclaimed := before - after
+			wantReclaimed := 2 * hostPage
+			if reclaimed < wantReclaimed {
+				t.Fatalf("reclaimed %d bytes from backing file, want at least %d", reclaimed, wantReclaimed)
+			}
+		})
 	}
 }
 
 // TestReleaseSubPagesCoalescesIntoWholeHostPageHolePunch verifies that
-// releasing all 4KB sub-pages of a 16KB host page one by one punches a hole in
-// the backing file once the final sub-page is released.
+// releasing all 4KB sub-pages of a 16KB host page one by one reclaims the whole
+// host page once the final sub-page is released.
 func TestReleaseSubPagesCoalescesIntoWholeHostPageHolePunch(t *testing.T) {
 	t.Parallel()
-	mf, err := NewDefaultMemoryFile(MemoryFileOpts{DisableMemoryAccounting: true})
-	if err != nil {
-		t.Fatalf("NewDefaultMemoryFile: %v", err)
-	}
-	defer mf.Destroy()
-
-	page := uint64(hostarch.PageSize)
-	hostPage := uint64(unix.Getpagesize())
-	pagesPerHost := hostPage / page
-	var subRanges []memmap.FileRange
-	for range pagesPerHost {
-		fr, err := mf.Allocate(page, AllocOpts{Kind: usage.Anonymous})
-		if err != nil {
-			t.Fatalf("Allocate: %v", err)
+	for _, diskBacked := range []bool{false, true} {
+		name := "anon"
+		if diskBacked {
+			name = "diskBacked"
 		}
-		bs, err := mf.MapInternal(fr, hostarch.ReadWrite)
-		if err != nil {
-			t.Fatalf("MapInternal: %v", err)
-		}
-		slice := bs.Head().ToSlice()
-		for i := range slice {
-			slice[i] = 0x5C
-		}
-		subRanges = append(subRanges, fr)
-	}
-	if err := mf.file.Sync(); err != nil {
-		t.Fatalf("Sync: %v", err)
-	}
-	before, err := mf.TotalUsage()
-	if err != nil {
-		t.Fatalf("TotalUsage before release: %v", err)
-	}
-	if before == 0 {
-		t.Skip("backing file reports 0 bytes before release")
-	}
-
-	// Release one sub-page at a time in non-sequential order so releaserMain
-	// handles each sub-page individually before the final sub-page completes the host page.
-	order := []int{0, int(pagesPerHost) - 1}
-	for i := 1; i < int(pagesPerHost)-1; i++ {
-		order = append(order, i)
-	}
-	if pagesPerHost == 1 {
-		order = []int{0}
-	}
-	for _, idx := range order {
-		mf.DecRef(subRanges[idx])
-		deadline := time.Now().Add(20 * time.Second)
-		for {
-			mf.mu.Lock()
-			busy := mf.haveWaste
-			mf.mu.Unlock()
-			if !busy {
-				break
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			mf, err := NewDefaultMemoryFile(MemoryFileOpts{
+				DisableMemoryAccounting: true,
+				DiskBackedFile:          diskBacked,
+			})
+			if err != nil {
+				t.Fatalf("NewDefaultMemoryFile: %v", err)
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("releaser did not drain waste within 20s at step %d", idx)
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}
+			defer mf.Destroy()
 
-	after, err := mf.TotalUsage()
-	if err != nil {
-		t.Fatalf("TotalUsage after release: %v", err)
-	}
-	if after >= before {
-		t.Fatalf("TotalUsage after releasing all sub-pages = %d, want less than %d", after, before)
+			page := uint64(hostarch.PageSize)
+			hostPage := uint64(unix.Getpagesize())
+			pagesPerHost := hostPage / page
+			var subRanges []memmap.FileRange
+			for range pagesPerHost {
+				fr, err := mf.Allocate(page, AllocOpts{Kind: usage.Anonymous})
+				if err != nil {
+					t.Fatalf("Allocate: %v", err)
+				}
+				bs, err := mf.MapInternal(fr, hostarch.ReadWrite)
+				if err != nil {
+					t.Fatalf("MapInternal: %v", err)
+				}
+				slice := bs.Head().ToSlice()
+				for i := range slice {
+					slice[i] = 0x5C
+				}
+				subRanges = append(subRanges, fr)
+			}
+			if diskBacked {
+				if err := mf.file.Sync(); err != nil {
+					t.Fatalf("Sync: %v", err)
+				}
+			} else if err := mf.UpdateUsage(nil); err != nil {
+				t.Fatalf("UpdateUsage: %v", err)
+			}
+			before, err := mf.TotalUsage()
+			if err != nil {
+				t.Fatalf("TotalUsage before release: %v", err)
+			}
+			if before == 0 {
+				t.Skip("backing file reports 0 bytes before release")
+			}
+
+			// Release one sub-page at a time in non-sequential order so releaserMain
+			// handles each sub-page individually before the final sub-page completes the host page.
+			order := []int{0, int(pagesPerHost) - 1}
+			for i := 1; i < int(pagesPerHost)-1; i++ {
+				order = append(order, i)
+			}
+			if pagesPerHost == 1 {
+				order = []int{0}
+			}
+			for _, idx := range order {
+				mf.DecRef(subRanges[idx])
+				deadline := time.Now().Add(20 * time.Second)
+				for {
+					mf.mu.Lock()
+					busy := mf.haveWaste
+					mf.mu.Unlock()
+					if !busy {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("releaser did not drain waste within 20s at step %d", idx)
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+
+			after, err := mf.TotalUsage()
+			if err != nil {
+				t.Fatalf("TotalUsage after release: %v", err)
+			}
+			if after >= before {
+				t.Fatalf("TotalUsage after releasing all sub-pages = %d, want less than %d", after, before)
+			}
+			if !diskBacked {
+				// Re-allocating the reclaimed host page without writing must
+				// not report it as committed.
+				reused, err := mf.Allocate(hostPage, AllocOpts{Kind: usage.Anonymous})
+				if err != nil {
+					t.Fatalf("re-Allocate: %v", err)
+				}
+				defer mf.DecRef(reused)
+				mf.mu.Lock()
+				err = mf.updateUsageLocked(nil)
+				gotCommitted := mf.knownCommittedBytes
+				mf.mu.Unlock()
+				if err != nil {
+					t.Fatalf("updateUsageLocked after re-Allocate: %v", err)
+				}
+				if gotCommitted != 0 {
+					t.Fatalf("knownCommittedBytes after re-allocating reclaimed host page = %d, want 0", gotCommitted)
+				}
+			}
+		})
 	}
 }
