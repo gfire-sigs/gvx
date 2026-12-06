@@ -97,3 +97,57 @@ func TestDarwinMincorePoolAndHeapFallback(t *testing.T) {
 		t.Fatalf("largeVec[%d] = %#x, want non-resident", midIdx, largeVec[midIdx])
 	}
 }
+
+// TestSyscallMincoreEscapesCallerBuffer verifies that passing a small local
+// output buffer through unix.Syscall(SYS_MINCORE, ...) stays valid even when
+// a fresh goroutine stack grows during the call (requires //go:uintptrescapes).
+func TestSyscallMincoreEscapesCallerBuffer(t *testing.T) {
+	hostPage := Getpagesize()
+	mem, err := Mmap(-1, 0, hostPage, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE)
+	if err != nil {
+		t.Fatalf("Mmap: %v", err)
+	}
+	defer Munmap(mem)
+	mem[0] = 0x5a
+	addr := uintptr(unsafe.Pointer(&mem[0]))
+
+	n := uintptr(hostPage) / MincorePageSize
+	if n > 16 {
+		t.Fatalf("hostPage/MincorePageSize = %d exceeds test buffer size 16", n)
+	}
+
+	const runs = 32
+	errs := make(chan error, runs)
+	for i := range runs {
+		go func(useRaw bool) {
+			// Fresh minimal goroutine stack forces stack growth inside Syscall.
+			var vec [16]byte
+			var errno Errno
+			if useRaw {
+				_, _, errno = RawSyscall(SYS_MINCORE, addr, uintptr(hostPage), uintptr(unsafe.Pointer(&vec[0])))
+			} else {
+				_, _, errno = Syscall(SYS_MINCORE, addr, uintptr(hostPage), uintptr(unsafe.Pointer(&vec[0])))
+			}
+			if errno != 0 {
+				errs <- errno
+				return
+			}
+			for j := range n {
+				if vec[j]&MINCORE_INCORE == 0 {
+					errs <- EINVAL
+					return
+				}
+			}
+			errs <- nil
+		}(i%2 == 1)
+	}
+	var firstErr error
+	for range runs {
+		if err := <-errs; err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		t.Fatalf("Syscall/RawSyscall(SYS_MINCORE) with fresh goroutine stack: %v", firstErr)
+	}
+}

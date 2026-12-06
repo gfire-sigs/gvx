@@ -10,9 +10,8 @@ import (
 
 const mincorePoolPages = 1024
 
-// mincoreBufPool reuses heap-backed residency buffers for darwinMincore so
-// syscall_syscall (which lacks //go:uintptrescapes) never receives a stack
-// pointer that could become stale across a goroutine stack move.
+// mincoreBufPool reuses heap-backed residency buffers across darwinMincore
+// calls to avoid per-call allocations for spans up to mincorePoolPages.
 var mincoreBufPool = sync.Pool{
 	New: func() any { return new([mincorePoolPages]byte) },
 }
@@ -30,6 +29,8 @@ var libc_mincore_trampoline_addr uintptr
 // needs a host-page-aligned address. The function queries the enclosing host
 // pages and copies each host-page result to the pages that start inside it, so
 // every byte comes from the kernel.
+//
+//go:uintptrescapes
 func darwinMincore(addr, length, vecAddr uintptr) Errno {
 	if addr&(MincorePageSize-1) != 0 {
 		return EINVAL

@@ -397,18 +397,22 @@ func Fallocate(fd int, mode uint32, off int64, length int64) error {
 	}
 }
 
+//go:uintptrescapes
 func Syscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err syscall.Errno) {
 	return Syscall6(trap, a1, a2, a3, 0, 0, 0)
 }
 
+//go:uintptrescapes
 func RawSyscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err syscall.Errno) {
 	return Syscall6(trap, a1, a2, a3, 0, 0, 0)
 }
 
+//go:uintptrescapes
 func RawSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno) {
 	return Syscall6(trap, a1, a2, a3, a4, a5, a6)
 }
 
+//go:uintptrescapes
 func Syscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno) {
 	switch trap {
 	case SYS_MMAP:
