@@ -218,6 +218,13 @@ func (w *Workspace) effectiveAttr(rel string, info hostInfo) POSIXAttr {
 	default:
 		typ = linux.S_IFREG
 	}
+	if w.permMode == PermHost {
+		return POSIXAttr{
+			Mode: typ | defaultPerm(info),
+			UID:  info.uid,
+			GID:  info.gid,
+		}
+	}
 	key := w.keyOf(rel, info)
 	if r := w.recOf(rel, info); r != nil {
 		m := r.attr
@@ -312,6 +319,11 @@ func (w *Workspace) effectiveSymlinkAttr(rel string, info hostInfo, target strin
 	a := POSIXAttr{
 		Mode:    linux.S_IFLNK | 0o777,
 		Symlink: target,
+	}
+	if w.permMode == PermHost {
+		a.UID = info.uid
+		a.GID = info.gid
+		return a
 	}
 	if r := w.recOf(rel, info); r != nil {
 		m := r.attr

@@ -394,6 +394,16 @@ type manifestMountKey struct {
 	kind      string
 }
 
+func manifestPermModeEqual(a, b HostPermMode) bool {
+	if a == "" {
+		a = HostPermVirtual
+	}
+	if b == "" {
+		b = HostPermVirtual
+	}
+	return a == b
+}
+
 func manifestVolumeLimitEqual(a, b *ManifestVolumeLimit) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -432,7 +442,8 @@ func (s *Sandbox) validateManifestMounts(bundleMounts []ManifestMount) error {
 			return fmt.Errorf("%w: mounts mismatch: config has unexpected mount %q (bundle has %v)", ErrCheckpointManifest, wm.GuestPath, bundleMounts)
 		}
 		if (manifestMountKey{bm.Type, bm.GuestPath, bm.ReadOnly, bm.Kind}) != (manifestMountKey{wm.Type, wm.GuestPath, wm.ReadOnly, wm.Kind}) ||
-			!manifestVolumeLimitEqual(bm.VolumeLimit, wm.VolumeLimit) {
+			!manifestVolumeLimitEqual(bm.VolumeLimit, wm.VolumeLimit) ||
+			!manifestPermModeEqual(bm.PermMode, wm.PermMode) {
 			return fmt.Errorf("%w: mounts mismatch at %q: bundle has %+v, config has %+v", ErrCheckpointManifest, wm.GuestPath, bm, wm)
 		}
 		if bm.Dynamic {

@@ -137,7 +137,7 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `--auto-publish` | Publish guest TCP listeners and NAT `DNAT` ports on `127.0.0.1` (or `--auto-publish-addr`). Static `-p` keeps precedence. |
 | `--auto-publish-addr IP` | Override the host bind IP literal for `--auto-publish` (requires NAT mode). |
 | `-v`, `--volume SRC:DST[:ro\|rw]` | Mount a host directory, single regular file, or named volume. Creates missing host directories before lockdown. |
-| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `symlinks`, `driver`, `size`, `ephemeral`, `upper`, `tmpfs-size`). For `type=volume`, a path separator selects a `.ext4` image file. For `type=overlay`, `driver=hostfs`, a trailing separator, or an existing directory selects a read-only host directory lower. |
+| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `symlinks`, `perms`, `meta-dir`, `driver`, `size`, `ephemeral`, `upper`, `tmpfs-size`). For `type=volume`, a path separator selects a `.ext4` image file. For `type=overlay`, `driver=hostfs`, a trailing separator, or an existing directory selects a read-only host directory lower. For Unix binds and `hostfs` volumes, `perms=host` applies modes and group ownership directly without `.gvx_meta`. Setting `meta-dir=DIR` stores `.gvx_meta` outside the mount. |
 | `--tmpfs PATH[:size=64m,ro]` | Mount an in-memory `tmpfs` directory. |
 | `--read-only` | Mount the guest root filesystem read-only (incompatible with `-rootfs-volume`). |
 | `-m`, `--memory SIZE` | Cap guest memory (`b`, `k`, `m`, `g`, `t`; minimum `6m`). |
@@ -164,6 +164,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
 | `-arch ARCH` | Legacy alias for selecting guest architecture (defaults to host CPU architecture). |
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
+| `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
 | `-net MODE`, `-wg-conf FILE`, `-isolate-lan` | Select network mode (`nat`, `wg`, `none`), WireGuard config file, or RFC1918/loopback blocking. |
 | `--net-tx-bps N`, `--net-rx-bps N` | Cap NAT egress and ingress bandwidth in bits per second (`0` removes the cap). |

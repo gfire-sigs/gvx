@@ -61,7 +61,11 @@ Exceeding the process budget returns `ENOSPC` to `inotify_add_watch(2)`.
 
 Flushes batch every 250 ms (or immediately on `fsync`/`O_SYNC`), compacting above 64 MiB or `2 * live + 1,024` operations. Table memory caps at 512 MiB (~1,100,000 records, returning `ENOSPC` above), and a sweeper reaps deleted entries after two passes. Concurrent sandboxes sharing a host directory synchronize reads and flushes via `.gvx_meta.lock` opened before lockdown.
 
-Callers can isolate `.gvx_meta`, `.gvx_meta.lock`, and staging files outside the workspace directory via `OpenOptions.MetaDir` (`Mount.MetaDir` or `Config.WorkspaceMetaDir`). `MetaDir` must already exist as a non-root directory disjoint from every mounted host path, and `hostlockdown` authorizes it before lockdown. When `MetaDir` is external, `.gvx_meta*` names stay ordinary workspace files, and `ReadMetaAt(metaPath, workspaceDir)` resolves identity-keyed records against the workspace tree.
+Callers can isolate `.gvx_meta`, `.gvx_meta.lock`, and staging files outside the workspace directory via `OpenOptions.MetaDir` (`Mount.MetaDir`, `Config.WorkspaceMetaDir`, or `--mount ...,meta-dir=DIR`). `MetaDir` must already exist as a non-root directory disjoint from every mounted host path, and `hostlockdown` authorizes it before lockdown. When `MetaDir` is external, `.gvx_meta*` names stay ordinary workspace files, and `ReadMetaAt(metaPath, workspaceDir)` resolves identity-keyed records against the workspace tree.
+
+On Linux and macOS, callers can opt into host-native permissions via `OpenOptions.PermMode = PermHost` (`Mount.PermMode`, `Config.WorkspacePermMode`, or `--mount ...,perms=host`). That mode disables `.gvx_meta` completely, skips write probes on open, and surfaces real host UIDs, GIDs, and modes. Guest file creation, `chmod`, and `chown` apply directly to host entries through pinned handles (`fchmodat2`/`fchmod` and `fchownat` on Linux; `fchmodat`/`fchmod` and `fchownat`/`fchown` on macOS).
+
+For safety, `PermHost` always strips `S_ISUID` and strips `S_ISGID` and sticky bits on non-directories, while preserving `S_ISGID` and sticky bits on directories via pinned directory descriptors. Under macOS Seatbelt lockdown, the host kernel denies setting `S_ISGID` via `chmod`, while directories still inherit parent groups natively. `PermHost` defaults `SymlinkMode` to `SymlinkContained`, rejects non-contained symlinks and special-node `mknod` calls, and is unsupported on Windows and single-file mounts. Combine `perms=host` with `--umask=0002` or `--umask=host` (`Config.Umask`) on shared-group directories so guest writes obey team `umask` and `setgid` inheritance.
 
 ### 2.6 Special Files, Symbolic Links, Extended Attributes, and Overlay Support
 
@@ -95,7 +99,7 @@ This table maps the `hostfs` package files and test suites.
 | :--- | :--- |
 | `hostfs.go`, `workspace_*.go`, `vfs*.go`, `dirpin.go`, `handle_open.go`, `handle_registry.go` | VFS2 filesystem, pinned directory handle cache, lookup cache, Windows handle registry. |
 | `inode_*.go`, `openat_*.go`, `openfd_*.go`, `posix_rename_windows.go`, `rename_flags*.go`, `allocate*.go`, `punch_windows.go` | OS-specific handle-scoped open, rename (`RENAME_EXCHANGE`, `RENAME_WHITEOUT`), `fallocate`, hole punch. |
-| `codec.go`, `clutter.go`, `names.go`, `caps*.go`, `single_file*.go`, `symlink_rules.go`, `symlink_demote.go` | Volume probing, `~gvx~` name codec, clutter hiding, single-file bind mode, symlink containment and demotion. |
+| `codec.go`, `clutter.go`, `names.go`, `caps*.go`, `single_file*.go`, `symlink_rules.go`, `symlink_demote.go`, `perm_mode.go` | Volume probing, `~gvx~` name codec, clutter hiding, single-file bind mode, symlink containment, and `PermHost` mode. |
 | `meta_*.go`, `metastore*.go`, `durability.go`, `orphans.go`, `unlinked.go` | Format v4 identity-keyed `.gvx_meta` journal, v3/JSON upgrade, multi-sandbox locking, collector. |
 | `watcher*.go`, `watchlimit*.go`, `special_node.go`, `xattr*.go`, `regular_file.go`, `save_restore.go` | Lockdown-safe `inotify` bridge, watch budget, special nodes, xattrs, `chunkcache` `mmap`, C/R. |
 | Tests | `pkg/sentry/fsimpl/hostfs/*_test.go`, `e2e/gate_m4_test.go`, `e2e/filemount_e2e_test.go`, `e2e/mounts_e2e_test.go`, `scripts/pjdfstest`. |

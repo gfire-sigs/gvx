@@ -491,7 +491,7 @@ func (w *Workspace) withMetaExclusiveLocked(fn func(lf *os.File) error) error {
 		return os.ErrClosed
 	}
 	lf := w.metaLock.Load()
-	if !w.readOnly && w.single == "" && lf == nil {
+	if !w.readOnly && w.single == "" && !w.ignoreMeta && lf == nil {
 		return os.ErrClosed
 	}
 	if lf != nil {
@@ -507,7 +507,7 @@ func (w *Workspace) withMetaExclusiveLocked(fn func(lf *os.File) error) error {
 // workspace while issuing no hostBackend calls when the lock sequence header
 // is unchanged. Callers hold w.flushMu and an exclusive lock on lf.
 func (w *Workspace) syncMetaIfChangedLocked(lf *os.File) error {
-	if w.single != "" {
+	if w.single != "" || w.ignoreMeta {
 		return nil
 	}
 	if lf != nil {
@@ -526,7 +526,7 @@ func (w *Workspace) syncMetaIfChangedLocked(lf *os.File) error {
 // flushMetaLocked persists pending metadata mutations to disk. Callers hold
 // w.flushMu and an exclusive lock on lf (when lf != nil).
 func (w *Workspace) flushMetaLocked(lf *os.File) error {
-	if w.readOnly || w.single != "" {
+	if w.readOnly || w.single != "" || w.ignoreMeta {
 		return nil
 	}
 	if w.meta.pending() == 0 {

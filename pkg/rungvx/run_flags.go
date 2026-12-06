@@ -157,6 +157,7 @@ type sandboxFlagValues struct {
 	envFileFlags           listFlag
 	entrypoint             string
 	user                   string
+	umask                  string
 	hostname               string
 	name                   string
 	memory                 string
@@ -253,7 +254,7 @@ func (f *sandboxFlagValues) registerTargetAndMountFlags(fs *flag.FlagSet) {
 	registerAlias([]string{"v", "volume"}, func(n string) {
 		fs.Var(&f.volumeFlags, n, "Mount a host directory, one host file, or a named volume (an ext4 image file): src:dst[:ro|rw]")
 	})
-	fs.Var(&f.mountFlags, "mount", "Mount with Docker syntax: type=bind|volume|tmpfs|overlay,src=...,dst=...[,upper=...][,size=...][,ephemeral][,tmpfs-size=...][,readonly][,driver=ext4lite|hostfs][,symlinks=virtual|contained]")
+	fs.Var(&f.mountFlags, "mount", "Mount with Docker syntax: type=bind|volume|tmpfs|overlay,src=...,dst=...[,upper=...][,size=...][,ephemeral][,tmpfs-size=...][,readonly][,driver=ext4lite|hostfs][,symlinks=virtual|contained][,perms=virtual|host][,meta-dir=...]")
 	fs.Var(&f.tmpfsFlags, "tmpfs", "Mount a tmpfs: /path[:size=64m,ro]")
 }
 
@@ -274,6 +275,7 @@ func (f *sandboxFlagValues) registerIdentityAndEnvFlags(fs *flag.FlagSet, defs f
 	registerAlias([]string{"u", "user"}, func(n string) {
 		fs.StringVar(&f.user, n, "", "Run as user[:group], by name or number")
 	})
+	fs.StringVar(&f.umask, "umask", "", "Initial guest umask in octal (e.g. 0002 or 0022) or \"host\" to inherit the host process umask")
 	registerAlias([]string{"h", "hostname"}, func(n string) {
 		fs.StringVar(&f.hostname, n, "", "Guest hostname")
 	})
@@ -513,6 +515,23 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 	if flagVisited(fs, "rootfs-volume") && rootVolume == "" {
 		return gvx.Config{}, false, fmt.Errorf("--rootfs-volume must not be empty")
 	}
+	var umaskPtr *uint32
+	if flagVisited(fs, "umask") || strings.TrimSpace(f.umask) != "" {
+		rawUmask := strings.TrimSpace(f.umask)
+		if rawUmask == "" {
+			return gvx.Config{}, false, fmt.Errorf("--umask must not be empty")
+		}
+		var mask uint32
+		if strings.EqualFold(rawUmask, "host") {
+			mask = hostProcessUmask()
+		} else {
+			mask, err = gvx.ParseUmask(rawUmask)
+			if err != nil {
+				return gvx.Config{}, false, fmt.Errorf("--umask: %w", err)
+			}
+		}
+		umaskPtr = &mask
+	}
 
 	warningsOut := stderr
 	stderrOut := stderr
@@ -556,6 +575,7 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		WorkDir:                strings.TrimSpace(f.workDir),
 		Envv:                   envv,
 		User:                   strings.TrimSpace(f.user),
+		Umask:                  umaskPtr,
 		Hostname:               strings.TrimSpace(f.hostname),
 		Name:                   strings.TrimSpace(f.name),
 		Resources:              resources,

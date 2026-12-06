@@ -281,6 +281,21 @@ func (c *countingHost) mkdirAt(dir hostDirHandle, name string) error {
 	return c.hostBackend.mkdirAt(dir, name)
 }
 
+func (c *countingHost) mkdirModeAt(dir hostDirHandle, name string, mode uint32) error {
+	c.count("mkdirModeAt")
+	return c.hostBackend.mkdirModeAt(dir, name, mode)
+}
+
+func (c *countingHost) chmodAt(dir hostDirHandle, name string, mode uint32, openFD *os.File) error {
+	c.count("chmodAt")
+	return c.hostBackend.chmodAt(dir, name, mode, openFD)
+}
+
+func (c *countingHost) chownAt(dir hostDirHandle, name string, uid, gid int, openFD *os.File) error {
+	c.count("chownAt")
+	return c.hostBackend.chownAt(dir, name, uid, gid, openFD)
+}
+
 func (c *countingHost) unlinkAt(dir hostDirHandle, name string) error {
 	c.count("unlinkAt")
 	return c.hostBackend.unlinkAt(dir, name)

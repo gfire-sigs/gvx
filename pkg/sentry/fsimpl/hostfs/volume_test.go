@@ -348,6 +348,36 @@ func (v *volumeHost) mkdirAt(dir hostDirHandle, name string) error {
 	return v.hostBackend.mkdirAt(dir, s)
 }
 
+func (v *volumeHost) mkdirModeAt(dir hostDirHandle, name string, mode uint32) error {
+	_, s, err := v.storedIn(dir, name, true)
+	if err != nil {
+		return err
+	}
+	return v.hostBackend.mkdirModeAt(dir, s, mode)
+}
+
+func (v *volumeHost) chmodAt(dir hostDirHandle, name string, mode uint32, openFD *os.File) error {
+	if openFD != nil || name == "." {
+		return v.hostBackend.chmodAt(dir, name, mode, openFD)
+	}
+	_, s, err := v.storedIn(dir, name, false)
+	if err != nil {
+		return err
+	}
+	return v.hostBackend.chmodAt(dir, s, mode, nil)
+}
+
+func (v *volumeHost) chownAt(dir hostDirHandle, name string, uid, gid int, openFD *os.File) error {
+	if openFD != nil || name == "." {
+		return v.hostBackend.chownAt(dir, name, uid, gid, openFD)
+	}
+	_, s, err := v.storedIn(dir, name, false)
+	if err != nil {
+		return err
+	}
+	return v.hostBackend.chownAt(dir, s, uid, gid, nil)
+}
+
 func (v *volumeHost) unlinkAt(dir hostDirHandle, name string) error {
 	_, s, err := v.storedIn(dir, name, false)
 	if err != nil {

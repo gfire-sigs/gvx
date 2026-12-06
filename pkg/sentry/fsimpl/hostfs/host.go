@@ -79,6 +79,9 @@ type hostBackend interface {
 	// chtimesAt are the pinned-directory mutations and link reads. They make
 	// one host call at any depth.
 	mkdirAt(dir hostDirHandle, name string) error
+	mkdirModeAt(dir hostDirHandle, name string, mode uint32) error
+	chmodAt(dir hostDirHandle, name string, mode uint32, openFD *os.File) error
+	chownAt(dir hostDirHandle, name string, uid, gid int, openFD *os.File) error
 	unlinkAt(dir hostDirHandle, name string) error
 	rmdirAt(dir hostDirHandle, name string) error
 	renameAt(oldDir hostDirHandle, oldName string, newDir hostDirHandle, newName string) error
@@ -184,9 +187,12 @@ type hostInfo struct {
 	// blocks is the allocation size in 512-byte units.
 	blocks int64
 	nlink  uint32
-	// perm holds the host permission bits. hostfs uses them only as the
-	// default virtual mode of entries that have no .gvx_meta record.
+	// perm holds the host permission bits. In PermVirtual mode hostfs uses them
+	// only as the default virtual mode of entries that have no .gvx_meta
+	// record; in PermHost mode hostfs exposes perm, uid, and gid directly.
 	perm  uint32
+	uid   uint32
+	gid   uint32
 	atime time.Time
 	mtime time.Time
 	ctime time.Time

@@ -83,6 +83,9 @@ func (w *Workspace) renameWhiteout(oldRel, newRel string) ([]demotedSymlink, err
 	if err := w.checkWritableLocked(oldRel, newRel); err != nil {
 		return nil, err
 	}
+	if w.permMode == PermHost {
+		return nil, errHostUnsupported
+	}
 	whiteoutBytes := int64(recOverhead + len(oldRel)*2)
 	if err := w.checkMetaRoomBytes(whiteoutBytes); err != nil {
 		return nil, err
@@ -440,7 +443,10 @@ func (w *Workspace) exchangeHostLocked(a, b entry, aRel, bRel string) error {
 // with three renames when the volume has no such call.
 func (w *Workspace) hostExchange(aHost, bHost string) error {
 	if w.caps.NativeRenameSwap {
-		return w.host.exchange(aHost, bHost)
+		err := w.host.exchange(aHost, bHost)
+		if !unsupportedByHost(err) {
+			return err
+		}
 	}
 	return w.swapThroughTemp(aHost, bHost)
 }

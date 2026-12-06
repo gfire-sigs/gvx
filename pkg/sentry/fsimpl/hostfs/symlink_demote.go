@@ -282,6 +282,9 @@ func (w *Workspace) demoteCandidatesInPlaceLocked(lf *os.File, cands []hostSymli
 	if len(cands) == 0 {
 		return nil, nil, nil
 	}
+	if w.ignoreMeta {
+		return nil, nil, ErrPathTraversal
+	}
 	now := time.Now().UnixNano()
 	recs := make([]demotedRecord, len(cands))
 	needBytes := extraMetaBytes
@@ -450,6 +453,9 @@ func (w *Workspace) finalizeDemotedLocked(recs []demotedRecord) []demotedSymlink
 // converting it directly into a virtual symlink at newRel without ever creating
 // a host symlink at newRel. Callers hold w.mu, w.flushMu, and exclusive lf.
 func (w *Workspace) demoteSingleSymlinkRenameLocked(lf *os.File, oldRel, newRel, srcPath, dstLeaf string, src, dst entry, dstExists bool, extraMetaBytes int64) ([]demotedSymlink, error) {
+	if w.ignoreMeta {
+		return nil, ErrPathTraversal
+	}
 	oldParent, oldName := splitParent(oldRel)
 	newParent, newName := splitParent(newRel)
 	srcLeaf := leafOf(srcPath)

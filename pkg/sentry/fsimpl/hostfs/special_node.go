@@ -126,6 +126,9 @@ func (w *Workspace) mknodLocked(rel string, mode, uid, gid uint32, rdev uint64) 
 	if err := w.checkWritableLocked(rel); err != nil {
 		return err
 	}
+	if w.permMode == PermHost {
+		return errHostUnsupported
+	}
 	if specialFileType(mode) == 0 {
 		return iofs.ErrInvalid
 	}

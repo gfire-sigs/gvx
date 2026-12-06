@@ -102,6 +102,40 @@ func hostfsSymlinkMode(mode SymlinkMode) hostfs.SymlinkMode {
 	return hostfs.SymlinkVirtual
 }
 
+// HostPermMode selects how hostfs persists file permissions and ownership for
+// a host directory mount.
+type HostPermMode string
+
+const (
+	// HostPermVirtual keeps host files owner-only (0600/0700) and stores guest
+	// POSIX permissions, ownership, and metadata in .gvx_meta. It is the
+	// default when PermMode is empty.
+	HostPermVirtual HostPermMode = "virtual"
+
+	// HostPermHost passes guest file creation modes, chmod, and chown directly
+	// to the host Unix filesystem without reading or writing .gvx_meta.
+	// Unsupported on Windows and single-file mounts.
+	HostPermHost HostPermMode = "host"
+)
+
+func parseHostPermMode(mode HostPermMode) (HostPermMode, error) {
+	switch mode {
+	case "", HostPermVirtual:
+		return HostPermVirtual, nil
+	case HostPermHost:
+		return HostPermHost, nil
+	default:
+		return "", fmt.Errorf("unsupported PermMode %q (use %q or %q)", mode, HostPermVirtual, HostPermHost)
+	}
+}
+
+func hostfsPermMode(mode HostPermMode) hostfs.PermMode {
+	if mode == HostPermHost {
+		return hostfs.PermHost
+	}
+	return hostfs.PermVirtual
+}
+
 // Mount describes one extra guest mount. New opens the host directory or the
 // host file of a bind mount, or the image of a volume mount, before the host
 // lockdown.
@@ -181,9 +215,19 @@ type Mount struct {
 
 	// SymlinkMode selects how hostfs stores guest-created symbolic links for
 	// directory bind mounts and DriverHostfs volumes. Empty defaults to
-	// SymlinkVirtual. Multiple mounts of the same host directory must agree on
-	// their effective SymlinkMode.
+	// SymlinkVirtual (or SymlinkContained when PermMode is HostPermHost).
+	// Multiple mounts of the same host directory must agree on their effective
+	// SymlinkMode.
 	SymlinkMode SymlinkMode
+
+	// PermMode selects how hostfs persists file permissions and ownership for
+	// directory bind mounts and DriverHostfs volumes. Empty defaults to
+	// HostPermVirtual. HostPermHost writes modes and ownership directly to the
+	// host Unix filesystem without .gvx_meta, defaults SymlinkMode to
+	// SymlinkContained, is unsupported on Windows and single-file mounts, and
+	// cannot be combined with MetaDir or SymlinkVirtual. Multiple mounts of
+	// the same host directory must agree on their effective PermMode.
+	PermMode HostPermMode
 }
 
 type cappedVolumeBinding struct {
@@ -339,6 +383,10 @@ func ParseMount(spec string) (Mount, error) {
 		driver        string
 		symlinks      string
 		hasSymlinks   bool
+		perms         string
+		hasPerms      bool
+		metaDir       string
+		hasMetaDir    bool
 		readOnly      bool
 	)
 	for _, field := range fields {
@@ -397,6 +445,28 @@ func ParseMount(spec string) (Mount, error) {
 			}
 			hasSymlinks = true
 			symlinks = val
+		case "perms":
+			if hasPerms {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate perms option", spec)
+			}
+			val := strings.ToLower(strings.TrimSpace(value))
+			if !hasValue || val == "" {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms requires a value", spec)
+			}
+			if _, perr := parseHostPermMode(HostPermMode(val)); perr != nil {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: %w", spec, perr)
+			}
+			hasPerms = true
+			perms = val
+		case "meta-dir":
+			if hasMetaDir {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate meta-dir option", spec)
+			}
+			if !hasValue || strings.TrimSpace(value) == "" {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: meta-dir requires a value", spec)
+			}
+			hasMetaDir = true
+			metaDir = value
 		default:
 			return Mount{}, fmt.Errorf("gvx: invalid mount %q: unsupported key %q", spec, key)
 		}
@@ -424,18 +494,35 @@ func ParseMount(spec string) (Mount, error) {
 	if (hasVolSize || ephemeral) && MountDriver(driver) == DriverHostfs {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: size and ephemeral require driver=ext4lite", spec)
 	}
-	if hasSymlinks {
+	if hasSymlinks || hasPerms || hasMetaDir {
 		switch kind {
 		case MountBind:
 		case MountVolume:
 			if ephemeral || hasVolSize || (driver != "" && MountDriver(driver) != DriverHostfs) {
-				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks applies to directory bind mounts and hostfs volumes only", spec)
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
 			}
 		default:
-			return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks applies to directory bind mounts and hostfs volumes only", spec)
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
 		}
 	}
-	m := Mount{Kind: kind, GuestPath: dst, ReadOnly: readOnly, Driver: MountDriver(driver), Ephemeral: ephemeral, SymlinkMode: SymlinkMode(symlinks)}
+	if HostPermMode(perms) == HostPermHost {
+		if hasMetaDir {
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms=host cannot be combined with meta-dir", spec)
+		}
+		if SymlinkMode(symlinks) == SymlinkVirtual {
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms=host cannot be combined with symlinks=virtual", spec)
+		}
+	}
+	m := Mount{
+		Kind:        kind,
+		GuestPath:   dst,
+		ReadOnly:    readOnly,
+		Driver:      MountDriver(driver),
+		Ephemeral:   ephemeral,
+		MetaDir:     metaDir,
+		SymlinkMode: SymlinkMode(symlinks),
+		PermMode:    HostPermMode(perms),
+	}
 	if hasVolSize {
 		sz, sizeErr := parseVolumeSize(volSize)
 		if sizeErr != nil {
@@ -471,8 +558,8 @@ func ParseMount(spec string) (Mount, error) {
 			if m.Driver == DriverHostfs {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: driver=hostfs needs a volume name; use type=bind for a host directory", spec)
 			}
-			if hasSymlinks {
-				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks applies to directory bind mounts and hostfs volumes only", spec)
+			if hasSymlinks || hasPerms || hasMetaDir {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
 			}
 			m.ImagePath = src
 			return m, nil
@@ -687,6 +774,25 @@ func (c *Config) validateMounts() error {
 			return fmt.Errorf("%w: WorkspaceSymlinkMode: %w", ErrInvalidConfig, err)
 		}
 	}
+	if c.WorkspacePermMode != "" {
+		if c.WorkspacePath == "" {
+			return fmt.Errorf("%w: WorkspacePermMode requires WorkspacePath", ErrInvalidConfig)
+		}
+		if _, err := parseHostPermMode(c.WorkspacePermMode); err != nil {
+			return fmt.Errorf("%w: WorkspacePermMode: %w", ErrInvalidConfig, err)
+		}
+		if c.WorkspacePermMode == HostPermHost {
+			if runtime.GOOS == "windows" {
+				return fmt.Errorf("%w: WorkspacePermMode %q is unsupported on Windows", ErrInvalidConfig, HostPermHost)
+			}
+			if c.WorkspaceMetaDir != "" {
+				return fmt.Errorf("%w: WorkspacePermMode %q cannot be combined with WorkspaceMetaDir", ErrInvalidConfig, HostPermHost)
+			}
+			if c.WorkspaceSymlinkMode == SymlinkVirtual {
+				return fmt.Errorf("%w: WorkspacePermMode %q cannot be combined with WorkspaceSymlinkMode %q", ErrInvalidConfig, HostPermHost, SymlinkVirtual)
+			}
+		}
+	}
 	if c.WorkspacePath != "" {
 		if c.WorkspaceMetaDir != "" {
 			if err := validateMetaDir(c.WorkspaceMetaDir); err != nil {
@@ -834,6 +940,9 @@ func (c *Config) validateVolumeConflicts(rootImg string) error {
 			if m.SymlinkMode != "" {
 				return fmt.Errorf("%w: volume %s uses driver %q, which does not support SymlinkMode", ErrInvalidConfig, m.volumeLabel(), driver)
 			}
+			if m.PermMode != "" {
+				return fmt.Errorf("%w: volume %s uses driver %q, which does not support PermMode", ErrInvalidConfig, m.volumeLabel(), driver)
+			}
 			img, err := c.volumeImagePathWithMigrate(m, false)
 			if err != nil {
 				continue
@@ -951,6 +1060,31 @@ func (m Mount) validate() error {
 			}
 		default:
 			return errors.New("SymlinkMode applies to directory bind mounts and hostfs volumes only")
+		}
+	}
+	if m.PermMode != "" {
+		if _, err := parseHostPermMode(m.PermMode); err != nil {
+			return err
+		}
+		switch m.Kind {
+		case MountBind:
+		case MountVolume:
+			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+				return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
+			}
+		default:
+			return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
+		}
+		if m.PermMode == HostPermHost {
+			if runtime.GOOS == "windows" {
+				return fmt.Errorf("PermMode %q is unsupported on Windows", HostPermHost)
+			}
+			if m.MetaDir != "" {
+				return fmt.Errorf("PermMode %q cannot be combined with MetaDir", HostPermHost)
+			}
+			if m.SymlinkMode == SymlinkVirtual {
+				return fmt.Errorf("PermMode %q cannot be combined with SymlinkMode %q", HostPermHost, SymlinkVirtual)
+			}
 		}
 	}
 	if m.hasOverlayUpper() && m.Kind != MountOverlay {
@@ -1071,6 +1205,8 @@ func (m Mount) validateBindSource() error {
 		return fmt.Errorf("bind source %q is a regular file: MetaDir applies to directory mounts only", m.HostPath)
 	case kind == hostPathFile && m.SymlinkMode != "":
 		return fmt.Errorf("bind source %q is a regular file: SymlinkMode applies to directory mounts only", m.HostPath)
+	case kind == hostPathFile && m.PermMode != "":
+		return fmt.Errorf("bind source %q is a regular file: PermMode applies to directory mounts only", m.HostPath)
 	}
 	return nil
 }
@@ -1272,28 +1408,30 @@ func (c Config) mountList() []Mount {
 			ReadOnly:    c.WorkspaceReadOnly,
 			MetaDir:     c.WorkspaceMetaDir,
 			SymlinkMode: c.WorkspaceSymlinkMode,
+			PermMode:    c.WorkspacePermMode,
 		})
 	}
 	return append(list, c.Mounts...)
 }
 
 // workspaceKey identifies a hostfs workspace. A file mount and a directory
-// mount of its parent are different workspaces, and a stateless IgnoreMeta
-// lower never shares a workspace with a metadata-backed mount.
+// mount of its parent are different workspaces, and stateless IgnoreMeta or
+// PermHost mounts never share a workspace with metadata-backed mounts.
 type workspaceKey struct {
 	path       string
 	file       bool
 	readOnly   bool
 	ignoreMeta bool
+	permMode   HostPermMode
 }
 
 // newWorkspaceKey returns the key of a host path. It resolves symbolic links
 // when it can, so two names of one path share a key.
-func newWorkspaceKey(hostPath string, file, readOnly, ignoreMeta bool) workspaceKey {
+func newWorkspaceKey(hostPath string, file, readOnly, ignoreMeta bool, permMode HostPermMode) workspaceKey {
 	if resolved, err := filepath.EvalSymlinks(hostPath); err == nil {
 		hostPath = resolved
 	}
-	return workspaceKey{path: hostPath, file: file, readOnly: readOnly, ignoreMeta: ignoreMeta}
+	return workspaceKey{path: hostPath, file: file, readOnly: readOnly, ignoreMeta: ignoreMeta, permMode: permMode}
 }
 
 // openMounts prepares the host paths, opens one hostfs workspace for each
@@ -1365,9 +1503,11 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 		hostPath    string
 		isFile      bool
 		ignoreMeta  bool
+		usesMeta    bool
 		metaPath    string // resolved external MetaDir, or "" when in-workspace
 		effMeta     string // metaPath when non-empty, else hostPath
 		symlinkMode SymlinkMode
+		permMode    HostPermMode
 	}
 	type overlayUpperPlacement struct {
 		guestPath string
@@ -1410,6 +1550,9 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 			if m.SymlinkMode != "" && driver != DriverHostfs {
 				return nil, fmt.Errorf("gvx: volume %s uses driver %q, which does not support SymlinkMode: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
+			if m.PermMode != "" && driver != DriverHostfs {
+				return nil, fmt.Errorf("gvx: volume %s uses driver %q, which does not support PermMode: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
 			if driver == DriverExt4lite {
 				continue
 			}
@@ -1428,9 +1571,30 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 		if isFile && m.SymlinkMode != "" {
 			return nil, fmt.Errorf("gvx: mount %s is a regular file and does not support SymlinkMode: %w", m.GuestPath, ErrInvalidConfig)
 		}
+		if isFile && m.PermMode != "" {
+			return nil, fmt.Errorf("gvx: mount %s is a regular file and does not support PermMode: %w", m.GuestPath, ErrInvalidConfig)
+		}
+		effPermMode, err := parseHostPermMode(m.PermMode)
+		if err != nil {
+			return nil, fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+		}
+		if effPermMode == HostPermHost {
+			if runtime.GOOS == "windows" {
+				return nil, fmt.Errorf("gvx: mount %s: PermMode %q is unsupported on Windows: %w", m.GuestPath, HostPermHost, ErrInvalidConfig)
+			}
+			if m.MetaDir != "" {
+				return nil, fmt.Errorf("gvx: mount %s: PermMode %q cannot be combined with MetaDir: %w", m.GuestPath, HostPermHost, ErrInvalidConfig)
+			}
+			if m.SymlinkMode == SymlinkVirtual {
+				return nil, fmt.Errorf("gvx: mount %s: PermMode %q cannot be combined with SymlinkMode %q: %w", m.GuestPath, HostPermHost, SymlinkVirtual, ErrInvalidConfig)
+			}
+		}
 		effSymlinkMode, err := parseSymlinkMode(m.SymlinkMode)
 		if err != nil {
 			return nil, fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+		}
+		if effPermMode == HostPermHost && m.SymlinkMode == "" {
+			effSymlinkMode = SymlinkContained
 		}
 
 		metaPath := ""
@@ -1459,21 +1623,27 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 		}
 
 		ignoreMeta := m.isOverlayHostLower()
+		usesMeta := !ignoreMeta && effPermMode != HostPermHost
 		if ignoreMeta && isFile {
 			return nil, fmt.Errorf("gvx: overlay lower %q must be a directory: %w", hostPath, ErrInvalidConfig)
 		}
 		for _, prev := range placements {
 			if !isFile && !prev.isFile && !ignoreMeta && !prev.ignoreMeta {
 				sameHost := sameHostPath(hostPath, prev.hostPath)
-				sameEff := sameHostPath(effMeta, prev.effMeta)
-				if sameHost && !sameEff {
-					return nil, fmt.Errorf("gvx: mounts %s and %s share host path %q with conflicting MetaDir settings: %w", prev.guestPath, m.GuestPath, hostPath, ErrInvalidConfig)
+				if sameHost && effPermMode != prev.permMode {
+					return nil, fmt.Errorf("gvx: mounts %s and %s share host path %q with conflicting PermMode settings: %w", prev.guestPath, m.GuestPath, hostPath, ErrInvalidConfig)
 				}
 				if sameHost && effSymlinkMode != prev.symlinkMode {
 					return nil, fmt.Errorf("gvx: mounts %s and %s share host path %q with conflicting SymlinkMode settings: %w", prev.guestPath, m.GuestPath, hostPath, ErrInvalidConfig)
 				}
-				if !sameHost && sameEff {
-					return nil, fmt.Errorf("gvx: mounts %s and %s target distinct host directories with the same metadata directory: %w", prev.guestPath, m.GuestPath, ErrInvalidConfig)
+				if usesMeta && prev.usesMeta {
+					sameEff := sameHostPath(effMeta, prev.effMeta)
+					if sameHost && !sameEff {
+						return nil, fmt.Errorf("gvx: mounts %s and %s share host path %q with conflicting MetaDir settings: %w", prev.guestPath, m.GuestPath, hostPath, ErrInvalidConfig)
+					}
+					if !sameHost && sameEff {
+						return nil, fmt.Errorf("gvx: mounts %s and %s target distinct host directories with the same metadata directory: %w", prev.guestPath, m.GuestPath, ErrInvalidConfig)
+					}
 				}
 			}
 			if metaPath != "" {
@@ -1496,9 +1666,11 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 			hostPath:    hostPath,
 			isFile:      isFile,
 			ignoreMeta:  ignoreMeta,
+			usesMeta:    usesMeta,
 			metaPath:    metaPath,
 			effMeta:     effMeta,
 			symlinkMode: effSymlinkMode,
+			permMode:    effPermMode,
 		})
 		normMeta[i] = metaPath
 	}
@@ -1604,6 +1776,9 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			if m.SymlinkMode != "" && driver != DriverHostfs {
 				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support SymlinkMode: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
+			if m.PermMode != "" && driver != DriverHostfs {
+				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support PermMode: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
 			m.Driver = driver
 		}
 		sm := sandboxMount{Mount: m}
@@ -1624,7 +1799,7 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 					return fmt.Errorf("gvx: overlay lower %q must be a directory: %w", hostPath, ErrInvalidConfig)
 				}
 				sm.hostPath = hostPath
-				key := newWorkspaceKey(hostPath, false, true, true)
+				key := newWorkspaceKey(hostPath, false, true, true, HostPermVirtual)
 				ws, ok := shared[key]
 				if !ok {
 					ws, err = hostfs.OpenWorkspaceWithOptions(hostPath, hostfs.OpenOptions{
@@ -1752,20 +1927,36 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			if isFile && m.SymlinkMode != "" {
 				return fmt.Errorf("gvx: mount %s is a regular file and does not support SymlinkMode: %w", m.GuestPath, ErrInvalidConfig)
 			}
+			if isFile && m.PermMode != "" {
+				return fmt.Errorf("gvx: mount %s is a regular file and does not support PermMode: %w", m.GuestPath, ErrInvalidConfig)
+			}
 			metaDir := normMeta[idx]
 			sm.hostPath = hostPath
 			sm.hostFile = isFile
-			key := newWorkspaceKey(hostPath, isFile, m.ReadOnly, false)
+			effPermMode, err := parseHostPermMode(m.PermMode)
+			if err != nil {
+				return fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+			}
+			key := newWorkspaceKey(hostPath, isFile, m.ReadOnly, false, effPermMode)
 			ws, ok := shared[key]
 			if !ok {
 				var openSymMode hostfs.SymlinkMode
+				var openPermMode hostfs.PermMode
 				if !isFile {
-					openSymMode = hostfsSymlinkMode(m.SymlinkMode)
+					openPermMode = hostfsPermMode(effPermMode)
+					if m.SymlinkMode != "" {
+						openSymMode = hostfsSymlinkMode(m.SymlinkMode)
+					} else if openPermMode == hostfs.PermHost {
+						openSymMode = hostfs.SymlinkContained
+					} else {
+						openSymMode = hostfs.SymlinkVirtual
+					}
 				}
 				ws, err = hostfs.OpenWorkspaceWithOptions(hostPath, hostfs.OpenOptions{
 					ReadOnly:    m.ReadOnly,
 					MetaDir:     metaDir,
 					SymlinkMode: openSymMode,
+					PermMode:    openPermMode,
 					RestoreMode: forRestore,
 				})
 				if err != nil {

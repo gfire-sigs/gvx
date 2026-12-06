@@ -818,6 +818,18 @@ func (h *hostRoot) mkdirAt(dir hostDirHandle, name string) error {
 	return mkdirIn(windows.Handle(dir), name, name)
 }
 
+func (h *hostRoot) mkdirModeAt(dir hostDirHandle, name string, _ uint32) error {
+	return h.mkdirAt(dir, name)
+}
+
+func (h *hostRoot) chmodAt(hostDirHandle, string, uint32, *os.File) error {
+	return errHostUnsupported
+}
+
+func (h *hostRoot) chownAt(hostDirHandle, string, int, int, *os.File) error {
+	return errHostUnsupported
+}
+
 // mkdirIn creates the directory name inside the directory handle dir. The path
 // rel only labels errors.
 func mkdirIn(dir windows.Handle, name, rel string) error {
