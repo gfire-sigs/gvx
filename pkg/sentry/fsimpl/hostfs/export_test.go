@@ -360,15 +360,18 @@ func (c *testClock) Advance(d time.Duration) {
 }
 
 // newCountEnv mounts a workspace whose host backend counts calls and whose
-// clock only moves when the test advances it.
+// clock only moves when the test advances it. Background metadata coalescing
+// and orphan collection are disabled so asynchronous timers cannot add host
+// calls during a measured operation on slow hosts.
 func newCountEnv(t *testing.T) (*env, *countingHost, *testClock) {
 	t.Helper()
 	ch := &countingHost{}
 	clock := &testClock{}
 	clock.ns.Store(int64(time.Hour))
 	e := newEnvOpts(t, workspaceOptions{
-		coalesce: defaultCoalesceWindow,
-		clock:    clock.now,
+		coalesce:   time.Hour,
+		noOrphanGC: true,
+		clock:      clock.now,
 		wrapHost: func(b hostBackend) hostBackend {
 			ch.hostBackend = b
 			return ch
