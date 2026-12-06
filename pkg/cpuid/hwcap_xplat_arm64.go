@@ -178,3 +178,33 @@ func restrictFeatures(host, guest map[string]bool) map[string]bool {
 	}
 	return out
 }
+
+// GuestIDRegisters holds the values that a guest reads at EL0 from the ID
+// registers whose fields report the features of AT_HWCAP and AT_HWCAP2.
+type GuestIDRegisters struct {
+	PFR0, ISAR0, ISAR1, MMFR2 uint64
+}
+
+// RestrictToGuestIDRegisters returns fs without the AT_HWCAP and AT_HWCAP2
+// bits of the features that regs does not report. A backend calls it when its
+// guest ID registers can hide a host feature. The guest then never reads a
+// feature bit that those registers deny. Bits that no rule of this file
+// derives from an ID register stay as they are.
+func (fs FeatureSet) RestrictToGuestIDRegisters(regs GuestIDRegisters) FeatureSet {
+	guest := hwcapFromFeatures(featuresFromIDRegisters([idRegCount]uint64{
+		idRegPFR0:  regs.PFR0,
+		idRegISAR0: regs.ISAR0,
+		idRegISAR1: regs.ISAR1,
+		idRegMMFR2: regs.MMFR2,
+	}))
+	var derived hwCap
+	for _, e := range hwcap1Entries {
+		derived.hwCap1 |= e.bit
+	}
+	for _, e := range hwcap2Entries {
+		derived.hwCap2 |= e.bit
+	}
+	fs.hwCap.hwCap1 &= guest.hwCap1 | ^derived.hwCap1
+	fs.hwCap.hwCap2 &= guest.hwCap2 | ^derived.hwCap2
+	return fs
+}

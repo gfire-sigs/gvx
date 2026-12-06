@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -370,10 +371,21 @@ func TestStaleCancellationDoesNotInterruptALaterContext(t *testing.T) {
 // waitInGuest returns when the vCPU that runs c has entered the guest.
 func waitInGuest(t testing.TB, c *Context) {
 	t.Helper()
+	waitInGuestOr(t, c, func() bool { return false })
+}
+
+// waitInGuestOr returns when the vCPU that runs c is in the guest, or when
+// ran reports that the guest of c already ran. A caller passes ran when a
+// guest slice can end before this goroutine samples it.
+func waitInGuestOr(t testing.TB, c *Context, ran func() bool) {
+	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		w := c.hw.worker.Load()
 		if w != nil && w.inGuest.Load() {
+			return
+		}
+		if ran() {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -497,6 +509,7 @@ func TestInterruptDuringSyscallExitIsNotReplayed(t *testing.T) {
 	for i := range 300 {
 		g.ac.SetIP(uintptr(guestCodeAddr))
 		res := make(chan switchResult, 1)
+		var calls atomic.Uint64
 		go func() {
 			// Each system call of the loop returns to here. Only an interruption
 			// or a signal ends the run.
@@ -506,9 +519,15 @@ func TestInterruptDuringSyscallExitIsNotReplayed(t *testing.T) {
 					res <- switchResult{sig, at, err}
 					return
 				}
+				calls.Add(1)
 			}
 		}()
-		waitInGuest(t, g.ctx)
+		// A slice of this loop ends about a microsecond after it starts. The
+		// Go runtime takes the P from a thread inside hv_vcpu_run only at a
+		// sysmon tick, which comes later. With GOMAXPROCS=1 this goroutine
+		// therefore never samples inGuest as true. A returned system call
+		// also proves that the loop runs.
+		waitInGuestOr(t, g.ctx, func() bool { return calls.Load() != 0 })
 		g.ctx.Interrupt()
 		got := receive(t, res)
 		if !errors.Is(got.err, platform.ErrContextInterrupt) {

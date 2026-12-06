@@ -89,6 +89,12 @@ type hvArchSymbols struct {
 	vcpuGetSimdFPReg    uintptr
 	vcpuGetVTimerOffset uintptr
 	vcpuSetVTimerOffset uintptr
+
+	vcpuConfigCreate        uintptr
+	vcpuConfigGetFeatureReg uintptr
+	// osRelease frees the configuration object. The framework handle resolves
+	// it through libSystem, which the framework links.
+	osRelease uintptr
 }
 
 func (s *hvSymbols) resolveArch(resolve func(string) (uintptr, error)) error {
@@ -106,6 +112,9 @@ func (s *hvSymbols) resolveArch(resolve func(string) (uintptr, error)) error {
 		{"hv_vcpu_get_sys_reg", &s.vcpuGetSysReg},
 		{"hv_vcpu_set_sys_reg", &s.vcpuSetSysReg},
 		{"hv_vcpu_get_simd_fp_reg", &s.vcpuGetSimdFPReg},
+		{"hv_vcpu_config_create", &s.vcpuConfigCreate},
+		{"hv_vcpu_config_get_feature_reg", &s.vcpuConfigGetFeatureReg},
+		{"os_release", &s.osRelease},
 	} {
 		sym, err := resolve(entry.name)
 		if err != nil {
