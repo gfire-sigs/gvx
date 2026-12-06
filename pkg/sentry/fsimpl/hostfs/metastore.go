@@ -1017,14 +1017,20 @@ func (w *Workspace) compactMeta(ops []metaOp) (err error) {
 // mid-compaction.
 func (w *Workspace) sweepStaleMetaTempsLocked() {
 	metaDir := w.metaHost.rootDir()
-	entries, err := w.metaHost.readDirAt(metaDir)
+	// List names only: a typed listing costs an lstat per entry on NFSv3,
+	// and in the default mode this directory is the workspace root.
+	names, err := w.metaHost.readDirNamesAt(metaDir)
 	if err != nil {
 		return
 	}
-	for _, e := range entries {
-		if e.kind == hostKindRegular && (isMetaTempName(e.name) || (w.externalMeta && isEphemeralName(e.name))) {
-			_ = w.metaHost.unlinkAt(metaDir, e.name)
+	for _, name := range names {
+		if !isMetaTempName(name) && !(w.externalMeta && isEphemeralName(name)) {
+			continue
 		}
+		if info, err := w.metaHost.lstatAt(metaDir, name); err != nil || info.kind != hostKindRegular {
+			continue
+		}
+		_ = w.metaHost.unlinkAt(metaDir, name)
 	}
 }
 

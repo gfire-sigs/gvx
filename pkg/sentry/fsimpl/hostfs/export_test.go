@@ -232,6 +232,16 @@ func (c *countingHost) readDir(rel string) ([]hostDirEntry, error) {
 	return c.hostBackend.readDir(rel)
 }
 
+func (c *countingHost) readDirNames(rel string) ([]string, error) {
+	c.countPath("readDirNames", rel)
+	return c.hostBackend.readDirNames(rel)
+}
+
+func (c *countingHost) readDirNamesAt(dir hostDirHandle) ([]string, error) {
+	c.count("readDirNamesAt")
+	return c.hostBackend.readDirNamesAt(dir)
+}
+
 func (c *countingHost) syncDir(rel string) error {
 	c.countPath("syncDir", rel)
 	return c.hostBackend.syncDir(rel)

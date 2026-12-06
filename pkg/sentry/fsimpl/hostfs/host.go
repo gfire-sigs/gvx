@@ -58,6 +58,10 @@ type hostBackend interface {
 	link(oldRel, newRel string) error
 	readlink(rel string) (string, error)
 	readDir(rel string) ([]hostDirEntry, error)
+	// readDirNames lists the names in rel without their types. Unlike
+	// readDir it costs no lstat for an entry whose type the listing leaves
+	// unknown, as NFSv3 does for most entries of a large directory.
+	readDirNames(rel string) ([]string, error)
 	syncDir(rel string) error
 	chtimes(rel string, atime, mtime *time.Time) error
 
@@ -101,6 +105,9 @@ type hostBackend interface {
 	// readDirAt lists the directory that dir names. The listing carries the
 	// type of each entry, and the inode number where the host reports it.
 	readDirAt(dir hostDirHandle) ([]hostDirEntry, error)
+	// readDirNamesAt lists the names in the directory that dir names, as
+	// readDirNames does for a path.
+	readDirNamesAt(dir hostDirHandle) ([]string, error)
 	// syncDirAt flushes the directory that dir names, as syncDir does for a
 	// path.
 	syncDirAt(dir hostDirHandle) error

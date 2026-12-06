@@ -42,16 +42,16 @@ func probeResolves(host hostBackend, name string) (found, ok bool) {
 // its upper-case form. The second result is false when the probe cannot tell.
 func probeFoldsCase(host hostBackend, readOnly bool) (folds, ok bool) {
 	if readOnly {
-		entries, err := host.readDir(".")
+		names, err := host.readDirNames(".")
 		if err != nil {
 			return false, false
 		}
-		for _, e := range entries {
-			variant := strings.ToUpper(e.name)
-			if variant == e.name {
-				variant = strings.ToLower(e.name)
+		for _, name := range names {
+			variant := strings.ToUpper(name)
+			if variant == name {
+				variant = strings.ToLower(name)
 			}
-			if variant == e.name {
+			if variant == name {
 				continue
 			}
 			return probeResolves(host, variant)
