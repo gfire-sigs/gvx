@@ -1,6 +1,6 @@
 # Sandbox Extension SPI, Nested Submodule, and `rungvx` Plan
 
-This document specifies the architecture and phased rollout for hardware extensions in `gvx`. The plan keeps default builds pure Go (`CGO_ENABLED=0`) inside the `gfire-sigs/gvx` monorepo. It places extensions in a nested Go submodule (`ext/go.mod`) and selects them through Go build tags. It also renames `rungv` to `rungvx` and reports compiled build options in `rungvx version`.
+This document specifies the architecture and phased rollout for hardware extensions in `gvx`. The plan keeps default builds pure Go (`CGO_ENABLED=0`) inside the `gfire-sigs/gvx` monorepo. It places extensions in a nested Go submodule (`ext/go.mod`) and selects them through Go build tags. The plan also renamed `rungv` to `rungvx` and added compiled build options to `rungvx version`.
 
 | Field | Value |
 | :--- | :--- |
@@ -9,8 +9,11 @@ This document specifies the architecture and phased rollout for hardware extensi
 | **GPU Reference Baseline** | PR #239 (`42f8c9f1`, split across PRs #252 to #255; `1,004` of `1,009` WebGL CTS pages) |
 | **Primary Build Objective** | Default pure-Go compilation (`CGO_ENABLED=0`) with zero C toolchains and zero extension entries in root `go.mod` |
 | **CLI Identity** | Single binary name `rungvx` (renamed from `rungv`) extended through build tags |
-| **Upstream Audit Policy** | `0.045` CI gate inside the `0.05` architectural ceiling (`main` is `108/2550`, `4.24%`) |
+| **Upstream Audit Policy** | `0.045` CI gate inside the `0.05` architectural ceiling; `go run ./tools/upstream -mode=audit` prints the current ratio |
 | **Companion Docs** | [`architecture.md`](architecture.md), [`moonshots.md`](moonshots.md), [`cli.md`](cli.md) |
+
+> [!NOTE]
+> Stages 0 to 5 are complete. Sections 2, 3, and 6 record the plan as it was written, including the former `rungv` name and the file counts of that time. [`architecture.md`](architecture.md) and [`components/sandbox.md`](components/sandbox.md) describe the current code.
 
 ---
 
@@ -46,7 +49,7 @@ PR #239 (`feat/gpu-macos`, head `42f8c9f1`, split into PRs #252 to #255) proved 
 | `6140054a` | Paused `Close()` unpause, retryable `Close()` on timeout, `-S ctl.sock` support | Reference behavior for the Seam 1 lifecycle runner in `pkg/gvx`. |
 | `f2bb06bf` | Reply deadline starts when the renderer can serve the oldest request | Reduces head-of-line kills on the stream socket; measure contention before any IPC rewrite. |
 | `606c76e4` & `f1a8babc` | Texture memory budgets, `FENCE_FD_OUT` ordering, `EPERM` self-test, toolchain pins | Already complete in the reference tree; preserve during Stage 5 migration. |
-| PRs #252 to #255 | 211 files, `+50,726` lines (renderer, `virtgpu`, sandbox wiring, browser/CTS gates) | Stay open as the reference tree until Stage 5 migrates them into `ext/`. |
+| PRs #252 to #255 | 211 files, `+50,726` lines (renderer, `virtgpu`, sandbox wiring, browser/CTS gates) | Served as the reference tree until Stage 5 migrated them into `ext/`. |
 
 ---
 
@@ -275,7 +278,7 @@ Extensions must satisfy four cleanup invariants:
 
 `pkg/gvx/shm` wraps host descriptors or Win32 sections into `ImportedRegion` values that implement `memmap.Mappable` and `memmap.File`. `pkg/gvx/shm` must never import `pkg/gvx`, because device packages consume it directly.
 
-Stage 2 ships the `Importer` interface, the trust contract, and the `hvf` backend (`darwin/arm64`), which is the only backend with a real producer today. Each remaining backend lands in a dedicated pull request alongside its first real producer.
+Stage 2 shipped the `Importer` interface, the trust contract, and the `hvf` backend (`darwin/arm64`). `pkg/gvx/shm` now holds one importer per host OS: `import_darwin.go`, `import_linux.go`, and `import_windows.go`.
 
 | Backend | Rollout Stage | Guest Mapping Mechanism |
 | :--- | :--- | :--- |
@@ -334,7 +337,7 @@ This section specifies how `gvx` verifies the Extension SPI against real produce
 
 Compatibility and CI hygiene obey three rules:
 
-- **Unified upstream audit gate**: Align `AGENTS.md`, `.github/workflows/ci.yml`, `scripts/sync-upstream.sh`, and `docs/architecture.md` to one **`0.045`** CI gate inside the `0.05` ceiling. Current `main` stands at `108/2550` (`4.24%`).
+- **Unified upstream audit gate**: Align `AGENTS.md`, `.github/workflows/ci.yml`, `scripts/sync-upstream.sh`, and `docs/architecture.md` to one **`0.045`** CI gate inside the `0.05` ceiling. `go run ./tools/upstream -mode=audit` prints the current ratio.
 - **Path-filtered extension CI (`.github/workflows/ext.yml`)**: Trigger automatically on pull requests touching `ext/**`, `pkg/gvx/**`, `pkg/rungvx/**`, `pkg/sentry/fsimpl/sys/**`, `pkg/sentry/vfs/**`, `pkg/sentry/memmap/**`, or `UPSTREAM_COMMIT`. The workflow runs `go build`, `go vet`, `scripts/gvisorlint.sh`, `./scripts/gostateify.sh -check`, unit tests, and license audits for `ext/` with `-tags ext_all`.
 - **Reproducible builds and licenses**: `scripts/verify-repro-gvx.sh` verifies deterministic SHA-256 builds of pure-Go `./cmd/rungvx`. A matching `ext` job verifies deterministic Go builds of `ext/cmd/rungvx` (`-tags ext_gpu`) and validates extension license notices.
 
