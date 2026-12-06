@@ -65,7 +65,22 @@ func TestVectorPageLayout(t *testing.T) {
 	if eret < 0 {
 		t.Fatal("no ERET in the reload routine")
 	}
+	wantProbe := [3]uint32{
+		hvcommon.ISB,
+		hvcommon.MRS(0, hvcommon.MakeSysReg(3, 3, 14, 0, 2)),
+		hvcommon.HVC(0),
+	}
+	for i, want := range wantProbe {
+		off := vectorCounterProbeOffset + i*4
+		if got := word(page, off); got != want {
+			t.Fatalf("counter probe word %d at %#x = %#08x, want %#08x", i, off, got, want)
+		}
+	}
+	probeEnd := vectorCounterProbeOffset + len(wantProbe)*4
 	for off := eret + 4; off < len(page); off += 4 {
+		if off >= vectorCounterProbeOffset && off < probeEnd {
+			continue
+		}
 		if word(page, off) != 0 {
 			t.Fatalf("non-zero word %#08x after ERET at %#x", word(page, off), off)
 		}

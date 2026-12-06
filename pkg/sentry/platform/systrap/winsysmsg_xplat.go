@@ -17,6 +17,7 @@
 package systrap
 
 import (
+	"runtime"
 	"sync/atomic"
 	"unsafe"
 )
@@ -246,12 +247,25 @@ const (
 	winAwaitPending
 )
 
+// winHandoffState tracks how long one Sentry goroutine has stayed on the fast
+// spin path without blocking on GuestEvent. Owned solely by the goroutine
+// executing waitNext for its fastThread.
+type winHandoffState struct {
+	hotSince uint64
+	hotInit  bool
+}
+
 // winSpin is the spin window of the Sentry. With now set, the window lasts
 // ticks of the counter that now reads. Without it, the window is polls polls.
+// When yieldTicks > 0 and handoff != nil, await yields once per yieldTicks of
+// continuous non-sleeping handoffs so hot fast-path threads do not starve
+// timers or other Go goroutines until sysmon preemption.
 type winSpin struct {
-	polls int
-	ticks uint64
-	now   func() uint64
+	polls      int
+	ticks      uint64
+	yieldTicks uint64
+	handoff    *winHandoffState
+	now        func() uint64
 }
 
 // await waits until the stub publishes winStateTrapped or pending reports
@@ -278,17 +292,34 @@ func (h *winSysmsgHeader) await(spin winSpin, sig winSignaler, pending func() bo
 			if res, ok := poll(); ok {
 				return res, nil
 			}
+			winSpinPause()
 		}
-	} else if spin.ticks > 0 {
-		// The counter read costs more than a poll, so the loop reads it once for
-		// each 16 polls.
+	} else if spin.ticks > 0 || (spin.yieldTicks > 0 && spin.handoff != nil) {
 		start := spin.now()
-		for i := 0; ; i++ {
-			if res, ok := poll(); ok {
-				return res, nil
+		if spin.yieldTicks > 0 && spin.handoff != nil {
+			if !spin.handoff.hotInit || start < spin.handoff.hotSince {
+				spin.handoff.hotSince = start
+				spin.handoff.hotInit = true
+			} else if start-spin.handoff.hotSince >= spin.yieldTicks {
+				// Keep start before runtime.Gosched so a slow yield lets the
+				// spin budget expire promptly rather than spinning a full
+				// window afterward, then re-anchor hotSince after resuming so
+				// a >= yieldTicks scheduler delay does not yield on every call.
+				runtime.Gosched()
+				spin.handoff.hotSince = spin.now()
 			}
-			if i&15 == 15 && spin.now()-start >= spin.ticks {
-				break
+		}
+		if spin.ticks > 0 {
+			// The counter read costs more than a poll, so the loop reads it
+			// once for each 16 polls.
+			for i := 0; ; i++ {
+				if res, ok := poll(); ok {
+					return res, nil
+				}
+				winSpinPause()
+				if i&15 == 15 && spin.now()-start >= spin.ticks {
+					break
+				}
 			}
 		}
 	}
@@ -302,6 +333,9 @@ func (h *winSysmsgHeader) await(spin winSpin, sig winSignaler, pending func() bo
 		if pending() {
 			waiter.Store(0)
 			return winAwaitPending, nil
+		}
+		if spin.handoff != nil {
+			spin.handoff.hotInit = false
 		}
 		err := sig.waitGuest()
 		waiter.Store(0)

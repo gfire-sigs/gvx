@@ -257,6 +257,9 @@ type fastThread struct {
 	coldTarget uint64
 	// resume is the state that the next run publishes.
 	resume uint32
+	// handoff tracks continuous spin-only handoff duration for periodic Go
+	// scheduler yields. Owned solely by the goroutine calling waitNext.
+	handoff winHandoffState
 	// traps counts the system calls that the thread served through the fast
 	// path.
 	traps atomic.Uint64
@@ -483,7 +486,13 @@ func (th *thread) waitNext() (ev debugEvent, trapped bool, err error) {
 		return ev, false, err
 	}
 	pending := func() bool { return th.evQueued.Load() > 0 || th.sp.dead.Load() }
-	res, err := f.slot.sm.winSysmsgHeader.await(winSpin{ticks: th.sp.p.spin.sentry, now: spinNow}, f.slot, pending)
+	spin := th.sp.p.spin
+	res, err := f.slot.sm.winSysmsgHeader.await(winSpin{
+		ticks:      spin.sentry,
+		yieldTicks: spin.yield,
+		handoff:    &f.handoff,
+		now:        spinNow,
+	}, f.slot, pending)
 	if err != nil {
 		if th.sp.dead.Load() {
 			return debugEvent{}, false, th.sp.deathError()
@@ -613,10 +622,8 @@ func (th *thread) inIslandPC(pc uint64) bool {
 
 // stopPin returns the address of the slot that holds the program counter of
 // the stopped thread, or 0 when the program counter lies outside every slot.
-// Callers hold th.mu. The call takes as.mu, which follows th.mu in the lock
-// order of guestPC, continueAt, and windowCodeChanged. No path takes th.mu or
-// calls park while it holds as.mu: Release unlocks as.mu before it destroys the
-// threads.
+// Callers hold th.mu. The call takes only the leaf lock as.islandsMu.RLock via
+// slotContaining and never acquires as.mu.
 func (th *thread) stopPin() uint64 {
 	as := th.sp.owner.Load()
 	if as == nil {

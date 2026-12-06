@@ -31,3 +31,11 @@ TEXT ·addrOfDlsym(SB),NOSPLIT,$0-8
 	MOVD	$·dlsymTrampoline(SB), R0
 	MOVD	R0, ret+0(FP)
 	RET
+
+TEXT ·machAbsoluteTimeTrampoline(SB),NOSPLIT,$0-0
+	JMP	libc_mach_absolute_time(SB)
+
+TEXT ·addrOfMachAbsoluteTime(SB),NOSPLIT,$0-8
+	MOVD	$·machAbsoluteTimeTrampoline(SB), R0
+	MOVD	R0, ret+0(FP)
+	RET

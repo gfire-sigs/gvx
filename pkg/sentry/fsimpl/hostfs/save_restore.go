@@ -190,8 +190,8 @@ func liveHandleForInode(ino *inode, openFDs []*regularFD) *hostHandle {
 		return mh
 	}
 	for _, fd := range openFDs {
-		if fd.dentry.inode == ino && fd.h != nil {
-			return fd.h
+		if h := fd.hostHandle(); fd.dentry.inode == ino && h != nil {
+			return h
 		}
 	}
 	return nil
@@ -603,6 +603,13 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 		_ = mh.decRef()
 		if attachErr != nil {
 			return vfs.ErrCorruption{Err: fmt.Errorf("hostfs: attach mapped handle %q during restore: %w", rel, attachErr)}
+		}
+	}
+
+	for _, ino := range inodes {
+		if ino.watches.Size() > 0 {
+			fs.hasWatches.Store(true)
+			break
 		}
 	}
 

@@ -137,7 +137,7 @@ type filesystem struct {
 	// distinguishable because they will diverge after copy-up; this isn't true
 	// for non-directory files already on the upper layer.) lowerDevMinors is
 	// protected by devMu.
-	devMu          devMutex `state:"nosave"`
+	devMu          devRWMutex `state:"nosave"`
 	lowerDevMinors map[layerDevNumber]uint32
 
 	// renameMu synchronizes renaming with non-renaming operations in order to
@@ -184,7 +184,7 @@ type filesystem struct {
 	maxFilenameLen uint64
 
 	// unused holds the dentries without references. It is protected by
-	// renameMu. See dentry_cache_xplat.go.
+	// unused.mu (leaf lock). See dentry_cache_xplat.go.
 	unused dentryCache `state:"nosave"`
 
 	// stackDepth is the 1-based overlay stacking depth of this filesystem,
@@ -721,9 +721,15 @@ func (fs *filesystem) releaseDirIno(orig layerDevNoAndIno) {
 }
 
 func (fs *filesystem) getLowerDevMinor(layerMajor, layerMinor uint32) (uint32, error) {
+	orig := layerDevNumber{layerMajor, layerMinor}
+	fs.devMu.RLock()
+	if minor, ok := fs.lowerDevMinors[orig]; ok {
+		fs.devMu.RUnlock()
+		return minor, nil
+	}
+	fs.devMu.RUnlock()
 	fs.devMu.Lock()
 	defer fs.devMu.Unlock()
-	orig := layerDevNumber{layerMajor, layerMinor}
 	if minor, ok := fs.lowerDevMinors[orig]; ok {
 		return minor, nil
 	}
@@ -784,7 +790,7 @@ type dentry struct {
 	// and dirents (if not nil) is a cache of dirents as returned by
 	// directoryFDs representing this directory. children is protected by
 	// dirMu.
-	dirMu    dirMutex `state:"nosave"`
+	dirMu    dirRWMutex `state:"nosave"`
 	children map[string]*dentry
 	dirents  []vfs.Dirent
 
@@ -863,7 +869,7 @@ type dentry struct {
 	// directories.
 	dirInoHash layerDevNoAndIno
 
-	// unusedEntry links d into fs.unused. It is protected by fs.renameMu.
+	// unusedEntry links d into fs.unused. It is protected by fs.unused.mu.
 	unusedEntry dentryCacheEntry `state:"nosave"`
 
 	// landlockLinked is true if, when the dentry was looked up, its topmost
@@ -929,6 +935,9 @@ func (d *dentry) DecRef(ctx context.Context) {
 		refs.LogDecRef(d, r)
 	}
 	if r == 0 {
+		if d.fs.tryCacheUnused(d) {
+			return
+		}
 		idx := d.fs.renameLockIndex()
 		d.fs.renameMu.NestedLock(idx)
 		d.checkDropLocked(ctx)
@@ -982,16 +991,23 @@ func (d *dentry) checkDropLocked(ctx context.Context) {
 //   - d.fs.renameMu must be locked for writing.
 //   - d.refs == 0.
 func (d *dentry) destroyLocked(ctx context.Context) {
+	// Transition d.refs to -1 and unlink from fs.unused atomically under
+	// fs.unused.mu so a concurrent tryCacheUnused cannot re-insert d after it
+	// has been marked destroyed.
+	d.fs.unused.mu.Lock()
 	switch d.refs.Load() {
 	case 0:
 		// Mark the dentry destroyed.
 		d.refs.Store(-1)
 	case -1:
+		d.fs.unused.mu.Unlock()
 		panic("overlay.dentry.destroyLocked() called on already destroyed dentry")
 	default:
+		d.fs.unused.mu.Unlock()
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
-	d.fs.unused.remove(d)
+	d.fs.unused.removeLocked(d)
+	d.fs.unused.mu.Unlock()
 
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)

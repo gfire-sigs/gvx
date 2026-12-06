@@ -31,7 +31,21 @@ var (
 	guestLoopCode = []byte{0xEB, 0xFE}
 	// movabs rax, [0x10000000]
 	guestFaultCode = []byte{0x48, 0xA1, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00}
+	// lfence; rdtsc; shl rdx, 32; or rax, rdx; mov r8, rax; mov eax, 39; syscall
+	guestReadCounterCode = []byte{
+		0x0F, 0xAE, 0xE8, // lfence
+		0x0F, 0x31, // rdtsc
+		0x48, 0xC1, 0xE2, 0x20, // shl rdx, 32
+		0x48, 0x09, 0xD0, // or rax, rdx
+		0x49, 0x89, 0xC0, // mov r8, rax
+		0xB8, 0x27, 0x00, 0x00, 0x00, // mov eax, 39
+		0x0F, 0x05, // syscall
+	}
 )
+
+func guestCounterResult(ac *arch.Context64) uint64 {
+	return ac.StateData().Regs.R8
+}
 
 func setGuestEntry(ac *arch.Context64, pc uintptr) {
 	r := &ac.StateData().Regs

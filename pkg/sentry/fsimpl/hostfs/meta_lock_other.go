@@ -18,6 +18,11 @@ package hostfs
 
 import "os"
 
+type metaLockMapping struct{}
+
+func mapMetaLock(*os.File) ([]byte, metaLockMapping) { return nil, metaLockMapping{} }
+func unmapMetaLock([]byte, metaLockMapping)          {}
+
 func lockMetaExclusive(*os.File) error            { return nil }
 func tryLockMetaExclusive(*os.File) (bool, error) { return true, nil }
 func lockMetaShared(*os.File) error               { return nil }

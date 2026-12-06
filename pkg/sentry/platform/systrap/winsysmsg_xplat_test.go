@@ -19,6 +19,7 @@ package systrap
 import (
 	"errors"
 	"runtime"
+	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -362,4 +363,249 @@ func TestWinSysmsgHeaderAtomicFieldsAndSnapshot(t *testing.T) {
 	}
 	stop.Store(true)
 	wg.Wait()
+}
+
+func winSchedulerRuns(t *testing.T) uint64 {
+	t.Helper()
+	sample := []metrics.Sample{{Name: "/sched/latencies:seconds"}}
+	metrics.Read(sample)
+	if sample[0].Value.Kind() != metrics.KindFloat64Histogram {
+		t.Fatal("the Go runtime does not report /sched/latencies:seconds")
+	}
+	var runs uint64
+	for _, count := range sample[0].Value.Float64Histogram().Counts {
+		runs += count
+	}
+	return runs
+}
+
+func TestWinHandoffStaysOutOfScheduler(t *testing.T) {
+	winSpinPause()
+	var h winSysmsgHeader
+	h.state().Store(winStateTrapped)
+	sig := newChanSignals()
+	sentry := (*sentrySide)(sig)
+
+	var tick uint64 = 100
+	nowFn := func() uint64 {
+		tick++
+		return tick
+	}
+	var handoff winHandoffState
+	const rounds = 2000
+	before := winSchedulerRuns(t)
+	start := time.Now()
+	for range rounds {
+		res, err := h.await(winSpin{
+			ticks:      1000,
+			yieldTicks: 1_000_000_000,
+			handoff:    &handoff,
+			now:        nowFn,
+		}, sentry, func() bool { return false })
+		if err != nil || res != winAwaitTrapped {
+			t.Fatalf("await = (%v, %v), want trapped", res, err)
+		}
+	}
+	elapsed := time.Since(start)
+	runs := winSchedulerRuns(t) - before
+	limit := uint64(rounds/20) + uint64(elapsed/(20*time.Millisecond))
+	if runs > limit {
+		t.Fatalf("scheduler sampled %d runs across %d hot await calls, want at most %d", runs, rounds, limit)
+	}
+}
+
+func TestWinHandoffYieldsAfterInterval(t *testing.T) {
+	var h winSysmsgHeader
+	h.state().Store(winStateTrapped)
+	sig := newChanSignals()
+	sentry := (*sentrySide)(sig)
+
+	var tick uint64 = 100
+	nowFn := func() uint64 {
+		tick++
+		return tick
+	}
+	var handoff winHandoffState
+	const rounds = 1000
+	before := winSchedulerRuns(t)
+	for range rounds {
+		res, err := h.await(winSpin{
+			ticks:      1000,
+			yieldTicks: 1,
+			handoff:    &handoff,
+			now:        nowFn,
+		}, sentry, func() bool { return false })
+		if err != nil || res != winAwaitTrapped {
+			t.Fatalf("await = (%v, %v), want trapped", res, err)
+		}
+	}
+	runs := winSchedulerRuns(t) - before
+	// Go samples 1 in 8 scheduler entries (~125 expected for 999 yields).
+	if floor := uint64(rounds / 16); runs < floor {
+		t.Fatalf("scheduler sampled %d runs across %d interval-expired awaits, want at least %d", runs, rounds, floor)
+	}
+}
+
+type notifyWaitSignaler struct {
+	inner   *sentrySide
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (n *notifyWaitSignaler) signalHost() error { return n.inner.signalHost() }
+
+func (n *notifyWaitSignaler) waitGuest() error {
+	n.once.Do(func() { close(n.entered) })
+	return n.inner.waitGuest()
+}
+
+func TestWinHandoffSlowYieldDoesNotDegradeToYieldEveryCall(t *testing.T) {
+	var h winSysmsgHeader
+	h.state().Store(winStateTrapped)
+	sig := newChanSignals()
+	sentry := (*sentrySide)(sig)
+
+	// Simulate Call 0 anchoring at 100, Call 1 expiring at 200 and experiencing
+	// a 500-tick scheduler delay across runtime.Gosched() (returning at 700),
+	// followed by 1,000 hot calls advancing 1 tick every 20 calls (well within
+	// yieldTicks = 100). If hotSince were anchored pre-yield at 200, every call
+	// after resuming at 700 would immediately yield again.
+	const yieldTicks uint64 = 100
+	var tick uint64 = 100
+	calls := 0
+	nowFn := func() uint64 {
+		calls++
+		switch calls {
+		case 1:
+			return 100 // Call 0 anchor.
+		case 2:
+			return 200 // Call 1 triggers yield (200 - 100 >= 100).
+		case 3:
+			tick = 700 // Post-yield re-anchor after 500-tick scheduler pause.
+			return tick
+		default:
+			if calls%20 == 0 {
+				tick++
+			}
+			return tick
+		}
+	}
+
+	var handoff winHandoffState
+	spin := winSpin{ticks: 1000, yieldTicks: yieldTicks, handoff: &handoff, now: nowFn}
+	for range 2 {
+		if res, err := h.await(spin, sentry, func() bool { return false }); err != nil || res != winAwaitTrapped {
+			t.Fatalf("warmup await = (%v, %v), want trapped", res, err)
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("expected post-yield re-anchor read (3 now calls), got %d", calls)
+	}
+
+	const rounds = 1000
+	before := winSchedulerRuns(t)
+	start := time.Now()
+	for range rounds {
+		if res, err := h.await(spin, sentry, func() bool { return false }); err != nil || res != winAwaitTrapped {
+			t.Fatalf("post-yield await = (%v, %v), want trapped", res, err)
+		}
+	}
+	elapsed := time.Since(start)
+	runs := winSchedulerRuns(t) - before
+	limit := uint64(rounds/20) + uint64(elapsed/(20*time.Millisecond))
+	if runs > limit {
+		t.Fatalf("scheduler sampled %d runs across %d post-yield calls, want at most %d", runs, rounds, limit)
+	}
+}
+
+func TestWinHandoffBackwardCounterDoesNotSpuriouslyYield(t *testing.T) {
+	var h winSysmsgHeader
+	h.state().Store(winStateTrapped)
+	sig := newChanSignals()
+	sentry := (*sentrySide)(sig)
+
+	// Decreasing counter ticks would underflow (start - hotSince) into a huge
+	// unsigned value and call runtime.Gosched() on every round (~125 sampled
+	// scheduler runs across 1,000 rounds) without the backward-counter guard.
+	const rounds = 1000
+	var tick uint64 = 10_000
+	nowFn := func() uint64 {
+		tick--
+		return tick
+	}
+	var handoff winHandoffState
+	before := winSchedulerRuns(t)
+	start := time.Now()
+	for range rounds {
+		res, err := h.await(winSpin{
+			ticks:      1000,
+			yieldTicks: 100,
+			handoff:    &handoff,
+			now:        nowFn,
+		}, sentry, func() bool { return false })
+		if err != nil || res != winAwaitTrapped {
+			t.Fatalf("backward-tick await = (%v, %v), want trapped", res, err)
+		}
+	}
+	elapsed := time.Since(start)
+	runs := winSchedulerRuns(t) - before
+	limit := uint64(rounds/20) + uint64(elapsed/(20*time.Millisecond))
+	if runs > limit {
+		t.Fatalf("scheduler sampled %d runs across %d decreasing-counter calls, want at most %d", runs, rounds, limit)
+	}
+}
+
+func TestWinHandoffSleepResetsYieldWindow(t *testing.T) {
+	var h winSysmsgHeader
+	sig := newChanSignals()
+	sentry := (*sentrySide)(sig)
+
+	var tick uint64 = 500
+	nowFn := func() uint64 { return tick }
+	var handoff winHandoffState
+
+	// First round hits spin path and anchors the yield window at 500.
+	h.state().Store(winStateTrapped)
+	if res, err := h.await(winSpin{ticks: 10, yieldTicks: 100, handoff: &handoff, now: nowFn}, sentry, func() bool { return false }); err != nil || res != winAwaitTrapped {
+		t.Fatalf("first await = (%v, %v), want trapped", res, err)
+	}
+
+	// Force actual entry into waitGuest() and synchronize on entered so the
+	// blocking path definitely executes before winStateTrapped is published.
+	h.state().Store(winStateIdle)
+	notify := &notifyWaitSignaler{inner: sentry, entered: make(chan struct{})}
+	done := make(chan winAwait, 1)
+	go func() {
+		res, err := h.await(winSpin{ticks: 0, yieldTicks: 100, handoff: &handoff, now: nowFn}, notify, func() bool { return false })
+		if err != nil {
+			t.Errorf("blocking await error: %v", err)
+		}
+		done <- res
+	}()
+	select {
+	case <-notify.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("await did not enter waitGuest within 10s")
+	}
+	h.state().Store(winStateTrapped)
+	sig.signalGuest()
+	if res := <-done; res != winAwaitTrapped {
+		t.Fatalf("blocking await = %v, want trapped", res)
+	}
+
+	// After waking at tick 9000, the post-wake await must re-anchor at 9000 in
+	// a single clock read rather than expiring against the pre-sleep anchor 500
+	// (which would yield and perform a second post-yield clock read).
+	tick = 9000
+	postWakeNowCalls := 0
+	postWakeNow := func() uint64 {
+		postWakeNowCalls++
+		return tick
+	}
+	if res, err := h.await(winSpin{ticks: 10, yieldTicks: 100, handoff: &handoff, now: postWakeNow}, sentry, func() bool { return false }); err != nil || res != winAwaitTrapped {
+		t.Fatalf("post-wake await = (%v, %v), want trapped", res, err)
+	}
+	if postWakeNowCalls != 1 {
+		t.Fatalf("post-wake await read clock %d times, want 1 (sleep did not reset yield window)", postWakeNowCalls)
+	}
 }

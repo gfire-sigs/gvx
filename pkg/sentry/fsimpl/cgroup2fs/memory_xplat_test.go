@@ -35,6 +35,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
+	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -658,5 +659,64 @@ func TestAllControllersPopulateRemoveParity(t *testing.T) {
 	afterDisable := listDir("/cgroup/parity")
 	if !slices.Equal(afterDisable, baseline) {
 		t.Fatalf("controller disable leaked or lost files:\n got:  %v\n want: %v", afterDisable, baseline)
+	}
+}
+
+func TestRootMemoryStatUsesThrottledScan(t *testing.T) {
+	k, _, root := bootTestKernelWithInitTask(t, MemoryEnforcerOptions{})
+	sctx := k.SupervisorContext()
+	creds := auth.CredentialsFromContext(sctx)
+	vfsObj := k.VFS()
+	fs := k.Cgroup2FS().(*filesystem)
+	t.Cleanup(fs.releaseXplat)
+
+	// Allocate and touch one page so even Linux (whose backing file tracks
+	// committed blocks) must run a residency scan on the next UpdateUsage(nil).
+	mf := k.MemoryFile()
+	fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("MemoryFile.Allocate: %v", err)
+	}
+	defer mf.DecRef(fr)
+	bs, err := mf.MapInternal(fr, hostarch.ReadWrite)
+	if err != nil {
+		t.Fatalf("MemoryFile.MapInternal: %v", err)
+	}
+	bs.Head().ToSlice()[0] = 0x5a
+
+	if delay := mf.CommitScanDelay(); delay != 0 {
+		t.Fatalf("initial CommitScanDelay = %v, want 0", delay)
+	}
+	var (
+		raw   string
+		delay time.Duration
+	)
+	for attempt := range 3 {
+		start := time.Now()
+		raw = readCgroupFile(t, sctx, vfsObj, creds, root, "/cgroup/memory.stat")
+		delay = mf.CommitScanDelay()
+		elapsed := time.Since(start)
+		if delay > 0 || elapsed < linux.ClockTick || attempt == 2 {
+			break
+		}
+		// Retry with a fresh touched page if the runner stalled past the
+		// 10 ms linux.ClockTick window between UpdateUsage and CommitScanDelay.
+		extraFR, aerr := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.Anonymous})
+		if aerr != nil {
+			t.Fatalf("retry MemoryFile.Allocate: %v", aerr)
+		}
+		defer mf.DecRef(extraFR)
+		ebs, merr := mf.MapInternal(extraFR, hostarch.ReadWrite)
+		if merr != nil {
+			t.Fatalf("retry MemoryFile.MapInternal: %v", merr)
+		}
+		ebs.Head().ToSlice()[0] = 0x5b
+	}
+	got := parseMemoryStat(t, raw)
+	if got["anon"] < uint64(hostarch.PageSize) {
+		t.Fatalf("root memory.stat anon = %d, want at least %d", got["anon"], hostarch.PageSize)
+	}
+	if delay <= 0 {
+		t.Fatalf("CommitScanDelay after reading root memory.stat = %v, want > 0 (throttled UpdateUsage(nil))", delay)
 	}
 }
