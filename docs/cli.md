@@ -429,7 +429,7 @@ A checkpoint stores the CPU features of the guest. `rungvx restore` refuses a ho
 | :--- | :--- | :--- |
 | `host` | Both | Every feature that the backend supports on the host (default). |
 | `portable` | Both | `x86-64-v2` on `amd64` and `armv8.0` on `arm64`. |
-| `x86-64-v2` | `amd64` | Intel Westmere (2010) and AMD Bulldozer (2011): level 2 of the x86-64 psABI (SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, and CMPXCHG16B) plus AES, PCLMULQDQ, and RDTSCP. XSAVE and AVX stay hidden. |
+| `x86-64-v2` | `amd64` | Intel Westmere (2010) and AMD Bulldozer (2011): x86-64 psABI level 2 (SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B) plus AES, PCLMULQDQ, and RDTSCP. XSAVE and AVX stay hidden. |
 | `x86-64-v3` | `amd64` | Intel Haswell (2013) and AMD Zen (2017): `x86-64-v2` plus AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, XSAVE, and RDRAND. XCR0 reports x87, SSE, and AVX state only. |
 | `armv8.0` | `arm64` | The first `arm64` phones (Cortex-A53 and Cortex-A57, 2014): `fp`, `asimd`, `aes`, `pmull`, `sha1`, `sha2`, and `crc32`. |
 | `armv8.1` | `arm64` | `armv8.0` plus `atomics` and `asimdrdm`. |
@@ -439,7 +439,7 @@ A checkpoint stores the CPU features of the guest. `rungvx restore` refuses a ho
 | :--- | :--- |
 | **Allowlist** | A profile hides every feature outside its baseline. Hidden features include AVX-512, SHA-NI, FSGSBASE, XSAVEOPT, ERMS, the hypervisor bit, and SVE. |
 | **Generation features** | A profile keeps the instruction set extensions that the CPUs of its generation share. The psABI levels and the Arm versions leave several of them optional. On `arm64`, the generation is the first phones of the Arm version. |
-| **Unsupported hosts** | A host without the generation features does not satisfy the profile. Intel CPUs before Westmere and the Raspberry Pi 4 satisfy no profile. An AMD Excavator host on Linux lacks `rdrand` and can use `x86-64-v2`. An Armv8.2 host without `asimddp` or `lrcpc` can use `armv8.1`. |
+| **Unsupported hosts** | A host without the generation features does not satisfy the profile. Intel CPUs before Westmere and the Raspberry Pi 4 satisfy no profile. AMD Excavator on Linux lacks `rdrand` (`x86-64-v2` only), and `windows/arm64` `whpx` lacks `asimdrdm` (`armv8.0` or `portable` only). |
 | **Host below the profile** | `rungvx run` exits with status `2` and names the absent features. |
 | **Other architecture** | `rungvx run` exits with status `2` for an `arm64` profile on `amd64`, and the reverse. |
 | **Restore** | `rungvx restore` has no `--cpu-profile` flag. The restored guest keeps the features of its bundle. |
@@ -449,13 +449,15 @@ The profile changes what the Sentry reports. It does not disable instructions on
 
 - The feature list of `/proc/cpuinfo`.
 - `AT_HWCAP` and `AT_HWCAP2` in the auxiliary vector.
-- The XSAVE layout of signal frames on `amd64`.
+- The XSAVE `xfeatures` mask and `sigreturn` validation on `amd64`.
 - The compatibility check that `rungvx restore` runs against the restore host.
 
-> [!IMPORTANT]
-> A guest `CPUID` instruction can still report host features. Under `systrap` on `amd64`, the Sentry answers `CPUID` from the profile only on a host with CPUID faulting. On other hosts, `CPUID` executes on the host CPU. Under `whpx`, the partition answers `CPUID`. On `arm64`, the ID registers of the backend answer `MRS` reads. A program that reads `CPUID` or the ID registers directly, or that executes a hidden instruction, can fail after a restore on an older CPU.
+Under `systrap` on `amd64`, the Sentry answers `CPUID` from the profile only when the host supports CPUID faulting; otherwise `CPUID` executes on the host CPU. Under `whpx`, the partition answers `CPUID`. On `arm64`, the backend ID registers answer `MRS` reads.
 
-The bundle also keeps the guest CPU count, and the count cannot change on restore. Without `--cpus`, the guest sees every CPU of the capture host. Runtimes read this count once at startup: Go sets `GOMAXPROCS` from it, and other runtimes size their thread pools from it. If you build a portable checkpoint, set `--cpus` to the CPU count of the smallest restore host.
+The bundle also keeps the guest CPU count, and the count cannot change on restore. Without `--cpus`, the guest sees every CPU of the capture host, which sizes runtime thread pools such as Go `GOMAXPROCS`. Set `--cpus` to the CPU count of the smallest restore host.
+
+> [!IMPORTANT]
+> Direct `CPUID` or ID-register reads can still report host features that the profile hides. Programs that probe those instructions directly, or execute hidden instructions, can fail after restoring on an older CPU.
 
 ```sh
 rungvx run --cpu-profile portable --cpus 2 -checkpoint-dir=./ckpt -S ./ckpt.sock alpine:3.20 sh -c "sleep 300"

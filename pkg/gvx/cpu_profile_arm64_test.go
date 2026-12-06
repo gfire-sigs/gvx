@@ -51,8 +51,11 @@ func TestPortableCPUProfileHidesHostFeaturesInGuestHWCap(t *testing.T) {
 		t.Errorf("guest AT_HWCAP2 = %#x, want 0", got)
 	}
 
-	hostAuxv := catInGuest(t, CPUProfileHost, "/proc/self/auxv")
-	if got, want := auxvValue(t, hostAuxv, linux.AT_HWCAP), cpuid.HostFeatureSet().AllowedHWCap1(); got != want {
-		t.Errorf("guest AT_HWCAP with the host profile = %#x, want the host value %#x", got, want)
+	hostAuxv, wantFS := catInGuestWithPlatformFeatures(t, CPUProfileHost, "/proc/self/auxv")
+	if got, want := auxvValue(t, hostAuxv, linux.AT_HWCAP), wantFS.AllowedHWCap1(); got != want {
+		t.Errorf("guest AT_HWCAP with the host profile = %#x, want the platform guest value %#x", got, want)
+	}
+	if got, want := auxvValue(t, hostAuxv, linux.AT_HWCAP2), wantFS.AllowedHWCap2(); got != want {
+		t.Errorf("guest AT_HWCAP2 with the host profile = %#x, want the platform guest value %#x", got, want)
 	}
 }

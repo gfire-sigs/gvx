@@ -29,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/internal/testelf"
 	"z.gfire.dev/gvx/internal/testimage"
 	"z.gfire.dev/gvx/pkg/cpuid"
+	"z.gfire.dev/gvx/pkg/sentry/platform"
 )
 
 // profileOfOtherArch names a CPU profile that the host architecture does not
@@ -89,6 +90,24 @@ func TestRestrictToCPUProfileRejectsFeaturesBelowTheProfile(t *testing.T) {
 	var perr *cpuid.ProfileError
 	if !errors.As(err, &perr) || len(perr.Missing) == 0 {
 		t.Fatalf("restrictToCPUProfile error = %v, want a *cpuid.ProfileError that names the absent features", err)
+	}
+}
+
+type hidingFeaturePlatform struct {
+	platform.Platform
+	fs cpuid.FeatureSet
+}
+
+func (p *hidingFeaturePlatform) GuestFeatureSet(cpuid.FeatureSet) cpuid.FeatureSet {
+	return p.fs
+}
+
+func TestRestrictToCPUProfileRespectsPlatformGuestFeatureSet(t *testing.T) {
+	cpuid.Initialize()
+	plat := &hidingFeaturePlatform{fs: featureSetWithoutFeatures()}
+	_, err := restrictToCPUProfile(guestFeatureSet(plat), CPUProfilePortable)
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("restrictToCPUProfile(guestFeatureSet(hidingPlat), portable) = %v, want ErrInvalidConfig", err)
 	}
 }
 
@@ -156,6 +175,15 @@ func catLayer(t *testing.T) []byte {
 // returns its standard output.
 func catInGuest(t *testing.T, profile CPUProfile, guestPath string) []byte {
 	t.Helper()
+	out, _ := catInGuestWithPlatformFeatures(t, profile, guestPath)
+	return out
+}
+
+// catInGuestWithPlatformFeatures runs the cat probe on guestPath in a sandbox
+// with profile and returns its standard output alongside the backend's
+// unrestricted guest feature set.
+func catInGuestWithPlatformFeatures(t *testing.T, profile CPUProfile, guestPath string) ([]byte, cpuid.FeatureSet) {
+	t.Helper()
 	cfg := newCheckpointTestConfig(t, t.TempDir())
 	cfg.OCILayerTars = [][]byte{catLayer(t)}
 	cfg.CPUProfile = profile
@@ -167,12 +195,13 @@ func catInGuest(t *testing.T, profile CPUProfile, guestPath string) []byte {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	platFS := guestFeatureSet(sb.plat)
 	code, runErr := sb.Run(context.Background())
 	closeErr := sb.Close()
 	if runErr != nil || closeErr != nil || code != 0 {
 		t.Fatalf("cat %s: Run = (%d, %v), Close = %v, stderr = %q", guestPath, code, runErr, closeErr, stderr.String())
 	}
-	return stdout.Bytes()
+	return stdout.Bytes(), platFS
 }
 
 func TestPortableCPUProfileHidesHostFeaturesInGuestCPUInfo(t *testing.T) {

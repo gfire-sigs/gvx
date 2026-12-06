@@ -14,7 +14,10 @@
 
 package cpuid
 
-import "math/bits"
+import (
+	"errors"
+	"math/bits"
+)
 
 // archProfile holds the AT_HWCAP bits of one profile. A profile requires
 // every bit and keeps no other bit.
@@ -60,6 +63,9 @@ var profiles = []Profile{
 // p requires. The Sentry derives /proc/cpuinfo, AT_HWCAP, and AT_HWCAP2 from
 // the result.
 func (fs FeatureSet) RestrictToProfile(p Profile) (FeatureSet, error) {
+	if p.name == "" {
+		return FeatureSet{}, errors.New("empty CPU profile")
+	}
 	if absent := p.arch.hwCap1 &^ fs.hwCap.hwCap1; absent != 0 {
 		return FeatureSet{}, &ProfileError{Profile: p.name, Missing: hwCap1Names(absent)}
 	}

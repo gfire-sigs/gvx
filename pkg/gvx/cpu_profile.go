@@ -26,9 +26,9 @@ import (
 // guest. Config.CPUProfile describes the effect and its limits.
 //
 // Each profile other than CPUProfileHost also holds the features that the
-// processors of its generation have in common. On amd64, a profile follows
+// processors of its generation have in common. On amd64, a profile matches
 // Intel Westmere and AMD Bulldozer (x86-64-v2), or Intel Haswell and AMD Zen
-// (x86-64-v3). On arm64, a profile follows the first phone processors of its
+// (x86-64-v3). On arm64, a profile matches the first phone processors of its
 // Arm architecture version. A host without these features does not satisfy
 // the profile.
 type CPUProfile string
@@ -91,7 +91,7 @@ func restrictToCPUProfile(fs cpuid.FeatureSet, profile CPUProfile) (cpuid.Featur
 	baseline, _ := cpuid.LookupProfile(string(profile))
 	restricted, err := fs.RestrictToProfile(baseline)
 	if err != nil {
-		return cpuid.FeatureSet{}, fmt.Errorf("%w: the host does not satisfy the requested CPU profile: %w", ErrInvalidConfig, err)
+		return cpuid.FeatureSet{}, fmt.Errorf("%w: the host or backend does not satisfy the requested CPU profile: %w", ErrInvalidConfig, err)
 	}
 	return restricted, nil
 }

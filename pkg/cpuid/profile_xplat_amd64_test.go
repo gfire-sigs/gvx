@@ -23,11 +23,28 @@ import (
 )
 
 // XCR0 bits of the AVX-512 state components.
-const xcr0AVX512 = 1<<5 | 1<<6 | 1<<7
+const xcr0AVX512 = XSAVEFeatureAVX512op | XSAVEFeatureAVX512zmm0 | XSAVEFeatureAVX512zmm16
+
+// ring0HostExtras lists optional Ring-0 features present on many bare-metal
+// CPUs but absent on some cloud microVM templates.
+var ring0HostExtras = []Feature{
+	X86FeatureDE,
+	X86FeaturePSE,
+	X86FeatureMSR,
+	X86FeaturePAE,
+	X86FeatureMCE,
+	X86FeatureAPIC,
+	X86FeatureSEP,
+	X86FeatureMTRR,
+	X86FeaturePGE,
+	X86FeatureMCA,
+	X86FeaturePAT,
+	X86FeaturePSE36,
+}
 
 // westmereFeatures lists the features of an Intel Westmere processor: the
 // x86-64-v2 level with AES, PCLMULQDQ, and RDTSCP, and without XSAVE.
-var westmereFeatures = slices.Concat(x8664Common, x8664V2, []Feature{
+var westmereFeatures = slices.Concat(ring0HostExtras, x8664V2, []Feature{
 	X86FeatureVME,
 	X86FeatureHTT,
 })
@@ -41,14 +58,14 @@ var nehalemFeatures = slices.DeleteFunc(slices.Clone(westmereFeatures), func(f F
 // excavatorFeatures lists a subset of the features that Linux reports on an
 // AMD Excavator processor: the x86-64-v3 level without RDRAND, which Linux
 // hides on AMD family 15h.
-var excavatorFeatures = slices.DeleteFunc(slices.Concat(x8664Common, x8664V3), func(f Feature) bool {
+var excavatorFeatures = slices.DeleteFunc(slices.Concat(ring0HostExtras, x8664V3), func(f Feature) bool {
 	return f == X86FeatureRDRAND
 })
 
 // sapphireRapidsFeatures lists a subset of the features of an Intel Sapphire
 // Rapids processor that runs as a virtual machine: the x86-64-v3 level with
 // AVX-512 and the XSAVE variants.
-var sapphireRapidsFeatures = slices.Concat(x8664Common, x8664V3, []Feature{
+var sapphireRapidsFeatures = slices.Concat(ring0HostExtras, x8664V3, []Feature{
 	X86FeatureVME,
 	X86FeatureHTT,
 	X86FeatureHypervisor,
@@ -144,7 +161,7 @@ func TestLookupProfileResolvesNamesAndPortableAlias(t *testing.T) {
 }
 
 func TestRestrictToProfileHidesFeaturesOutsideBaseline(t *testing.T) {
-	host := syntheticHost(xcr0X87|xcr0SSE|xcr0AVX|xcr0AVX512, sapphireRapidsFeatures)
+	host := syntheticHost(XSAVEFeatureX87|XSAVEFeatureSSE|XSAVEFeatureAVX|xcr0AVX512, sapphireRapidsFeatures)
 	for _, tc := range []struct {
 		profile string
 		xcr0    uint64
@@ -154,13 +171,13 @@ func TestRestrictToProfileHidesFeaturesOutsideBaseline(t *testing.T) {
 		{
 			profile: "x86-64-v2",
 			present: []string{"fpu", "tsc", "cx8", "cmov", "clflush", "sse2", "syscall", "nx", "lm", "pni", "ssse3", "cx16", "sse4_1", "sse4_2", "popcnt", "lahf_lm", "aes", "pclmulqdq", "rdtscp"},
-			absent:  []string{"vme", "ht", "hypervisor", "rdrand", "erms", "fsgsbase", "sha_ni", "xsave", "xsaveopt", "xsavec", "xsaves", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "avx512f", "avx512vl", "avx512_bf16"},
+			absent:  []string{"mtrr", "pat", "apic", "vme", "ht", "hypervisor", "rdrand", "erms", "fsgsbase", "sha_ni", "xsave", "xsaveopt", "xsavec", "xsaves", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "avx512f", "avx512vl", "avx512_bf16"},
 		},
 		{
 			profile: "x86-64-v3",
-			xcr0:    xcr0X87 | xcr0SSE | xcr0AVX,
-			present: []string{"fpu", "lm", "sse4_2", "popcnt", "xsave", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "aes", "pclmulqdq", "rdtscp", "rdrand"},
-			absent:  []string{"vme", "ht", "hypervisor", "erms", "fsgsbase", "sha_ni", "xsaveopt", "xsavec", "xsaves", "avx512f", "avx512vl", "avx512_bf16"},
+			xcr0:    XSAVEFeatureX87 | XSAVEFeatureSSE | XSAVEFeatureAVX,
+			present: []string{"fpu", "tsc", "clflush", "nx", "lm", "sse4_2", "popcnt", "xsave", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "movbe", "abm", "aes", "pclmulqdq", "rdtscp", "rdrand"},
+			absent:  []string{"mtrr", "pat", "apic", "vme", "ht", "hypervisor", "erms", "fsgsbase", "sha_ni", "xsaveopt", "xsavec", "xsaves", "avx512f", "avx512vl", "avx512_bf16"},
 		},
 	} {
 		t.Run(tc.profile, func(t *testing.T) {
@@ -193,7 +210,7 @@ func TestRestrictToProfileHidesFeaturesOutsideBaseline(t *testing.T) {
 }
 
 func TestRestrictToProfileReportsOnlyTheXSAVEComponentsOfTheProfile(t *testing.T) {
-	host := syntheticHost(xcr0X87|xcr0SSE|xcr0AVX|xcr0AVX512, sapphireRapidsFeatures)
+	host := syntheticHost(XSAVEFeatureX87|XSAVEFeatureSSE|XSAVEFeatureAVX|xcr0AVX512, sapphireRapidsFeatures)
 
 	v2 := mustRestrict(t, host, "x86-64-v2")
 	for sub := range uint32(xSaveInfoNumLeaves) {
@@ -214,7 +231,7 @@ func TestRestrictToProfileReportsOnlyTheXSAVEComponentsOfTheProfile(t *testing.T
 }
 
 func TestRestrictToProfileClearsFeatureBitsWithoutAName(t *testing.T) {
-	host := syntheticHost(xcr0X87|xcr0SSE|xcr0AVX, sapphireRapidsFeatures)
+	host := syntheticHost(XSAVEFeatureX87|XSAVEFeatureSSE|XSAVEFeatureAVX, sapphireRapidsFeatures)
 	s := host.ToStatic()
 	leaf7 := In{Eax: uint32(extendedFeatureInfo)}
 	out := s[leaf7]
@@ -236,14 +253,25 @@ func TestRestrictToProfileClearsFeatureBitsWithoutAName(t *testing.T) {
 	}
 }
 
-func TestRestrictToProfileKeepsCommonFeaturesOnlyWhenPresent(t *testing.T) {
-	features := slices.DeleteFunc(slices.Clone(westmereFeatures), func(f Feature) bool { return f == X86FeatureMTRR })
-	got := mustRestrict(t, syntheticHost(0, features), "x86-64-v2")
-	if got.HasFeature(X86FeatureMTRR) {
-		t.Error("the restricted feature set reports mtrr, which the host lacks")
+func TestRestrictToProfileOmitsOptionalRing0FeaturesForPortability(t *testing.T) {
+	hostWithMTRR := syntheticHost(0, westmereFeatures)
+	hostWithoutMTRR := syntheticHost(0, x8664V2)
+
+	restricted := mustRestrict(t, hostWithMTRR, "x86-64-v2")
+	for _, f := range ring0HostExtras {
+		if restricted.HasFeature(f) {
+			t.Errorf("restricted feature set keeps optional Ring-0 feature %v", f)
+		}
 	}
-	if !got.HasFeature(X86FeaturePAT) {
-		t.Error("the restricted feature set lacks pat, which the host has")
+	if err := saveAndLoad(restricted).checkCompatible(hostWithoutMTRR); err != nil {
+		t.Errorf("x86-64-v2 checkpoint from host with Ring-0 extras failed restore on minimal x86-64-v2 host: %v", err)
+	}
+}
+
+func TestRestrictToProfileRejectsZeroProfile(t *testing.T) {
+	host := syntheticHost(XSAVEFeatureX87|XSAVEFeatureSSE|XSAVEFeatureAVX, sapphireRapidsFeatures)
+	if _, err := host.RestrictToProfile(Profile{}); err == nil {
+		t.Fatal("RestrictToProfile(Profile{}) succeeded, want error")
 	}
 }
 
@@ -263,7 +291,7 @@ func TestRestrictToProfileRejectsHostBelowBaseline(t *testing.T) {
 }
 
 func TestRestrictToProfileRejectsV3HostWithoutTheFeaturesOfItsGeneration(t *testing.T) {
-	host := syntheticHost(xcr0X87|xcr0SSE|xcr0AVX, excavatorFeatures)
+	host := syntheticHost(XSAVEFeatureX87|XSAVEFeatureSSE|XSAVEFeatureAVX, excavatorFeatures)
 	_, err := host.RestrictToProfile(mustLookupProfile(t, "x86-64-v3"))
 	var perr *ProfileError
 	if !errors.As(err, &perr) {
@@ -293,7 +321,7 @@ func TestRestrictToProfileRejectsHostWithoutTheFeaturesOfItsGeneration(t *testin
 }
 
 func TestRestrictToProfileRejectsHostWithoutTheXCR0BitsOfTheProfile(t *testing.T) {
-	host := syntheticHost(xcr0X87|xcr0SSE, sapphireRapidsFeatures)
+	host := syntheticHost(XSAVEFeatureX87|XSAVEFeatureSSE, sapphireRapidsFeatures)
 	_, err := host.RestrictToProfile(mustLookupProfile(t, "x86-64-v3"))
 	var perr *ProfileError
 	if !errors.As(err, &perr) {
@@ -302,9 +330,9 @@ func TestRestrictToProfileRejectsHostWithoutTheXCR0BitsOfTheProfile(t *testing.T
 }
 
 func TestRestrictedCheckpointIsCompatibleWithOlderHost(t *testing.T) {
-	newer := syntheticHost(xcr0X87|xcr0SSE|xcr0AVX|xcr0AVX512, sapphireRapidsFeatures)
+	newer := syntheticHost(XSAVEFeatureX87|XSAVEFeatureSSE|XSAVEFeatureAVX|xcr0AVX512, sapphireRapidsFeatures)
 	older := syntheticHost(0, westmereFeatures)
-	haswell := syntheticHost(xcr0X87|xcr0SSE|xcr0AVX, slices.Concat(x8664Common, x8664V3))
+	haswell := syntheticHost(XSAVEFeatureX87|XSAVEFeatureSSE|XSAVEFeatureAVX, slices.Concat(ring0HostExtras, x8664V3))
 
 	if err := saveAndLoad(newer).checkCompatible(older); err == nil {
 		t.Fatal("the unrestricted checkpoint is compatible with the older host, so the test cannot show the effect of a profile")

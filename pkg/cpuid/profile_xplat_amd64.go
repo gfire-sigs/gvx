@@ -15,51 +15,21 @@
 package cpuid
 
 import (
+	"errors"
 	"fmt"
 	"slices"
-)
-
-// XCR0 bits of the state components that a profile can enable.
-const (
-	xcr0X87 = 1 << 0
-	xcr0SSE = 1 << 1
-	xcr0AVX = 1 << 2
 )
 
 // archProfile holds one microarchitecture level of the x86-64 psABI and the
 // features of its processor generation.
 type archProfile struct {
 	// required lists the features of the profile. A profile requires each of
-	// them.
+	// them and keeps no other feature bit.
 	required []Feature
 
 	// xcr0 holds the XCR0 bits of the state components that the level uses.
 	// A zero value hides XSAVE, because the level includes no XSAVE feature.
 	xcr0 uint64
-}
-
-// x8664Common lists the features that every x86-64 processor reports and that
-// no psABI level names. A profile keeps the ones that the host has, and
-// requires none, so that /proc/cpuinfo and CPUID stay plausible. The list
-// follows the kvm64 model of QEMU. It omits the features that depend on the
-// machine and not on the processor generation, such as hypervisor and ht.
-var x8664Common = []Feature{
-	X86FeatureDE,
-	X86FeaturePSE,
-	X86FeatureTSC,
-	X86FeatureMSR,
-	X86FeaturePAE,
-	X86FeatureMCE,
-	X86FeatureAPIC,
-	X86FeatureSEP,
-	X86FeatureMTRR,
-	X86FeaturePGE,
-	X86FeatureMCA,
-	X86FeaturePAT,
-	X86FeaturePSE36,
-	X86FeatureCLFSH,
-	X86FeatureNX,
-	X86FeatureLM,
 }
 
 // The instruction set extensions that no psABI level names and that the
@@ -68,13 +38,15 @@ var x8664Common = []Feature{
 // profile holds the extensions of the first phone processors of its Arm
 // architecture version. A host without them does not satisfy the profile.
 //
-// The lists hold only the extensions that an application executes. They omit
-// three groups:
+// The lists hold only user-space extensions and omit four groups:
 //
+//   - Ring-0 kernel bits (DE, PSE, MSR, PAE, MCE, APIC, SEP, MTRR, PGE, MCA,
+//     PAT, PSE36): hypervisors and minimal VM templates omit subsets of these,
+//     so copying capture-host bits would break CheckHostCompatible on restore.
 //   - FSGSBASE: WRGSBASE of the guest changes the GS base that the systrap
 //     platform uses, so the Sentry hides the feature from guests.
-//   - XSAVEOPT and the other XSAVE variants: a profile reports the smallest
-//     XSAVE description, so that signal frames stay equal on each host.
+//   - XSAVEOPT and the other XSAVE variants: profiles keep leaf 0xD uniform
+//     across hosts and avoid restore incompatibility on older XSAVE hosts.
 //   - ERMS: AMD Zen and Zen 2 do not report it.
 var (
 	// x8664V2Generation lists the extensions of Intel Westmere (2010) and
@@ -100,13 +72,17 @@ var (
 var (
 	x8664V1 = []Feature{
 		X86FeatureFPU,
+		X86FeatureTSC,
 		X86FeatureCX8,
 		X86FeatureCMOV,
+		X86FeatureCLFSH,
 		X86FeatureMMX,
 		X86FeatureFXSR,
 		X86FeatureSSE,
 		X86FeatureSSE2,
 		X86FeatureSYSCALL,
+		X86FeatureNX,
+		X86FeatureLM,
 	}
 	x8664V2 = slices.Concat(x8664V1, []Feature{
 		X86FeatureSSE3,
@@ -136,19 +112,22 @@ var (
 // profile also holds the extensions of its processor generation.
 var profiles = []Profile{
 	{name: "x86-64-v2", arch: archProfile{required: x8664V2}},
-	{name: "x86-64-v3", arch: archProfile{required: x8664V3, xcr0: xcr0X87 | xcr0SSE | xcr0AVX}},
+	{name: "x86-64-v3", arch: archProfile{required: x8664V3, xcr0: XSAVEFeatureX87 | XSAVEFeatureSSE | XSAVEFeatureAVX}},
 }
 
-// RestrictToProfile returns a copy of fs that reports only the features of p
-// and the features of x8664Common that fs has. It returns a *ProfileError
+// RestrictToProfile returns a copy of fs that reports only the required
+// features of p. It returns an error when p is empty, and a *ProfileError
 // when fs lacks a feature that p requires.
 //
 // CPUID leaf 0xD of the result reports the XCR0 bits of p, so the signal
-// frame xfeatures and the sigreturn checks of the Sentry follow p. A profile
+// frame xfeatures and the sigreturn checks of the Sentry obey p. A profile
 // without XSAVE reports no leaf 0xD. The feature registers report no bit that
 // has no Feature, so an emulated CPUID shows the guest no newer extension.
 // The vendor, the processor signature, and the brand string stay those of fs.
 func (fs FeatureSet) RestrictToProfile(p Profile) (FeatureSet, error) {
+	if p.name == "" {
+		return FeatureSet{}, errors.New("empty CPU profile")
+	}
 	var missing []string
 	for _, f := range p.arch.required {
 		if !fs.HasFeature(f) {
@@ -169,11 +148,6 @@ func (fs FeatureSet) RestrictToProfile(p Profile) (FeatureSet, error) {
 	}
 	s := base.ToStatic()
 	clearFeatureBits(s)
-	for _, f := range x8664Common {
-		if fs.HasFeature(f) {
-			s.Add(f)
-		}
-	}
 	for _, f := range p.arch.required {
 		s.Add(f)
 	}

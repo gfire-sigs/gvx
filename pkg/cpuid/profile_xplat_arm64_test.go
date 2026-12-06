@@ -199,3 +199,10 @@ func TestRestrictToProfileOnHostStaysCompatibleWithHost(t *testing.T) {
 		t.Errorf("AT_HWCAP = %#x, want %#x", hw, uint64(armv80HWCap1))
 	}
 }
+
+func TestRestrictToProfileRejectsZeroProfile(t *testing.T) {
+	host := FeatureSet{hwCap: hwCap{hwCap1: neoverseV1HWCap1, hwCap2: neoverseV1HWCap2}}
+	if _, err := host.RestrictToProfile(Profile{}); err == nil {
+		t.Fatal("RestrictToProfile(Profile{}) succeeded, want error")
+	}
+}
