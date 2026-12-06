@@ -234,7 +234,7 @@ func (w *Workspace) targetsHiddenPathLocked(resolved string) bool {
 		return true
 	}
 	for i, comp := range strings.Split(resolved, "/") {
-		if i == 0 && !w.externalMeta && isReservedRootNameFold(comp) {
+		if i == 0 && !w.externalMeta && !w.ignoreMeta && isReservedRootNameFold(comp) {
 			return true
 		}
 		if isInternalNameFold(comp) {
@@ -275,7 +275,7 @@ func (w *Workspace) validPlainComponentLocked(curLogicalDir, comp string) bool {
 	if comp == "" || comp == "." || comp == ".." {
 		return false
 	}
-	if curLogicalDir == "." && !w.externalMeta && isReservedRootNameFold(comp) {
+	if curLogicalDir == "." && !w.externalMeta && !w.ignoreMeta && isReservedRootNameFold(comp) {
 		return false
 	}
 	if isInternalNameFold(comp) {

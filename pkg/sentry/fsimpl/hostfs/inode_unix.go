@@ -652,6 +652,8 @@ func hostErrno(err error) (error, bool) {
 		return linuxerr.ENOMEM, true
 	case unix.EBADF:
 		return linuxerr.EBADF, true
+	case unix.ESTALE:
+		return linuxerr.ESTALE, true
 	}
 	return nil, false
 }

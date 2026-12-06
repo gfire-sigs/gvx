@@ -50,4 +50,15 @@ func TestLinuxProbeOfAReadOnlyWorkspaceCreatesNothing(t *testing.T) {
 	if left := hostNames(t, dir); len(left) != 0 {
 		t.Fatalf("host names = %q, want none", left)
 	}
+	// Read-only user.* xattr capability probe must match the writable probe on
+	// the same volume without creating files.
+	rw, err := OpenWorkspace(resolvedTempDir(t), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rw.Close() }()
+	if ws.Caps().NativeXattr != rw.Caps().NativeXattr {
+		t.Fatalf("read-only NativeXattr = %v, writable NativeXattr = %v on same volume",
+			ws.Caps().NativeXattr, rw.Caps().NativeXattr)
+	}
 }

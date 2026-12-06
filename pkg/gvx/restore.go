@@ -776,22 +776,31 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		volMap[rootVolumeUniqueID] = sb.rootVolume
 	}
 	for _, sm := range sb.mounts {
-		if sm.workspace != nil {
-			id := checkpoint.ResourceID{
-				ContainerName: containerName,
-				Path:          sm.GuestPath,
-			}
-			wsMap[id] = sm.workspace
-		}
 		if sm.Kind == MountOverlay {
+			if sm.workspace != nil {
+				id := checkpoint.ResourceID{
+					ContainerName: containerName,
+					Path:          overlayLowerUniqueID(sm.GuestPath),
+				}
+				wsMap[id] = sm.workspace
+			}
 			if sm.volume != nil {
 				volMap[overlayLowerUniqueID(sm.GuestPath)] = sm.volume
 			}
 			if sm.upperVolume != nil {
 				volMap[overlayUpperUniqueID(sm.GuestPath)] = sm.upperVolume
 			}
-		} else if sm.volume != nil {
-			volMap[sm.GuestPath] = sm.volume
+		} else {
+			if sm.workspace != nil {
+				id := checkpoint.ResourceID{
+					ContainerName: containerName,
+					Path:          sm.GuestPath,
+				}
+				wsMap[id] = sm.workspace
+			}
+			if sm.volume != nil {
+				volMap[sm.GuestPath] = sm.volume
+			}
 		}
 	}
 	if len(wsMap) > 0 {

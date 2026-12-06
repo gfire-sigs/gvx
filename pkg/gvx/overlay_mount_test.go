@@ -33,6 +33,7 @@ import (
 	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -186,6 +187,7 @@ func TestOverlayMountVFS2BranchIsolationWhiteoutsLinksAndPersistence(t *testing.
 		nsRoot := mntns.Root(sctx)
 		mountSubfs := func(target, fsName string, opts *vfs.MountOptions) error {
 			pop := vfs.PathOperation{Root: nsRoot, Start: nsRoot, Path: makeFPath(target)}
+			opts.GetFilesystemOptions.InternalMount = true
 			_, mErr := vfsObj.MountAt(sctx, creds, "", &pop, fsName, opts)
 			return mErr
 		}
@@ -504,5 +506,595 @@ func TestOverlayMountSandboxExecScriptAndCheckpointRestore(t *testing.T) {
 	}
 	if gotDigest := sha256.Sum256(rawAfter); gotDigest != baseDigest {
 		t.Fatalf("base-vol.ext4 mutated across sandbox & checkpoint/restore: %x != %x", gotDigest, baseDigest)
+	}
+}
+
+func snapshotHostDirTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := make(map[string]string)
+	err := filepath.Walk(dir, func(p string, info os.FileInfo, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if info.IsDir() {
+			out[rel] = "<dir>"
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		out[rel] = string(raw)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshotHostDirTree(%q): %v", dir, err)
+	}
+	return out
+}
+
+func TestOverlayMountHostLowerVFSAndLockdown(t *testing.T) {
+	// Property: MountOverlay with a host directory lower opens hostfs read-only
+	// with IgnoreMeta, reports ReadOnly=true to hostlockdown even when the
+	// overlay is writable, deduplicates shared lower workspaces in s.workspaces,
+	// isolates copy-on-write mutations/whiteouts into tmpfs or ext4lite uppers,
+	// and never mutates the host tree or creates .gvx_meta files.
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	hostLower := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(filepath.Join(hostLower, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for rel, body := range map[string]string{
+		"keep.txt":          "host-keep-v1\n",
+		"mutate.txt":        "host-mutate-v1\n",
+		"delete-me.txt":     "host-delete-v1\n",
+		"sub/nested.txt":    "host-nested-v1\n",
+		hostfs.MetaFileName: "user-literal-file\n",
+	} {
+		if err := os.WriteFile(filepath.Join(hostLower, rel), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforeTree := snapshotHostDirTree(t, hostLower)
+
+	// Verify validation rejects missing dir, regular file, bogus driver, MetaDir,
+	// SymlinkMode, CreateHostPathIfMissing, and upper image overlapping HostPath.
+	regularFile := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []Mount{
+		{Kind: MountOverlay, HostPath: filepath.Join(t.TempDir(), "missing"), GuestPath: "/w"},
+		{Kind: MountOverlay, HostPath: regularFile, GuestPath: "/w"},
+		{Kind: MountOverlay, HostPath: hostLower, Driver: DriverExt4lite, GuestPath: "/w"},
+		{Kind: MountOverlay, HostPath: hostLower, Driver: MountDriver("bogus"), GuestPath: "/w"},
+		{Kind: MountOverlay, VolumeName: "base", Driver: MountDriver("bogus"), GuestPath: "/w"},
+		{Kind: MountOverlay, ImagePath: regularFile, Driver: MountDriver("tmpfs"), GuestPath: "/w"},
+		{Kind: MountOverlay, HostPath: hostLower, VolumeName: "base", GuestPath: "/w"},
+		{Kind: MountOverlay, Driver: DriverHostfs, VolumeName: "base", GuestPath: "/w"},
+		{Kind: MountOverlay, HostPath: hostLower, MetaDir: t.TempDir(), GuestPath: "/w"},
+		{Kind: MountOverlay, HostPath: hostLower, SymlinkMode: SymlinkContained, GuestPath: "/w"},
+		{Kind: MountOverlay, HostPath: hostLower, CreateHostPathIfMissing: true, GuestPath: "/w"},
+		{Kind: MountOverlay, HostPath: hostLower, UpperImagePath: filepath.Join(hostLower, "upper.ext4"), GuestPath: "/w"},
+		{Kind: MountOverlay, HostPath: hostLower, UpperImagePath: filepath.Join(hostLower, "sub", "upper.ext4"), GuestPath: "/w"},
+	} {
+		cfg := Config{OCICacheDir: cacheDir, Mounts: []Mount{bad}}
+		if err := cfg.validateMounts(); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("validateMounts(%+v) = %v, want ErrInvalidConfig", bad, err)
+		}
+	}
+
+	// Verify upper image overlapping host lower via symlink alias or via volume
+	// cache inside hostLower, or overlapping a peer mount's MetaDir, is rejected
+	// before any upper image file is created.
+	if runtime.GOOS != "windows" {
+		symParent := t.TempDir()
+		symLower := filepath.Join(symParent, "repo-link")
+		if err := os.Symlink(hostLower, symLower); err != nil {
+			t.Fatal(err)
+		}
+		upperViaLink := filepath.Join(symLower, "sym-upper.ext4")
+		cfgSym := Config{
+			OCICacheDir: cacheDir,
+			Mounts: []Mount{
+				{Kind: MountOverlay, HostPath: hostLower, UpperImagePath: upperViaLink, GuestPath: "/w"},
+			},
+		}
+		if err := cfgSym.validateMounts(); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("validateMounts(upper inside symlinked lower) = %v, want ErrInvalidConfig", err)
+		}
+		sbSym := &Sandbox{cfg: cfgSym}
+		if err := sbSym.openMounts(); !errors.Is(err, ErrInvalidConfig) {
+			_ = sbSym.closeMounts()
+			t.Fatalf("openMounts(upper inside symlinked lower) = %v, want ErrInvalidConfig", err)
+		}
+		if _, err := os.Stat(filepath.Join(hostLower, "sym-upper.ext4")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("openMounts created sym-upper.ext4 inside read-only host lower")
+		}
+	}
+
+	// Reject UpperVolumeName when cacheDir lies inside hostLower, and reject
+	// MetaDir overlapping hostLower (both orderings) or upper image.
+	cfgCacheInside := Config{
+		OCICacheDir: filepath.Join(hostLower, "cache-inside"),
+		Mounts: []Mount{
+			{Kind: MountOverlay, HostPath: hostLower, UpperVolumeName: "u1", GuestPath: "/w"},
+		},
+	}
+	if err := cfgCacheInside.validateMounts(); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validateMounts(volume cache inside host lower) = %v, want ErrInvalidConfig", err)
+	}
+
+	peerBind := t.TempDir()
+	peerMeta := t.TempDir()
+	for _, tc := range []struct {
+		name   string
+		mounts []Mount
+	}{
+		{
+			name: "overlay_upper_in_peer_metadir",
+			mounts: []Mount{
+				{Kind: MountBind, HostPath: peerBind, MetaDir: peerMeta, GuestPath: "/b"},
+				{Kind: MountOverlay, HostPath: hostLower, UpperImagePath: filepath.Join(peerMeta, "u.ext4"), GuestPath: "/o"},
+			},
+		},
+		{
+			name: "overlay_lower_overlaps_peer_metadir_first",
+			mounts: []Mount{
+				{Kind: MountOverlay, HostPath: peerMeta, GuestPath: "/o"},
+				{Kind: MountBind, HostPath: peerBind, MetaDir: peerMeta, GuestPath: "/b"},
+			},
+		},
+		{
+			name: "overlay_lower_overlaps_peer_metadir_second",
+			mounts: []Mount{
+				{Kind: MountBind, HostPath: peerBind, MetaDir: peerMeta, GuestPath: "/b"},
+				{Kind: MountOverlay, HostPath: peerMeta, GuestPath: "/o"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{OCICacheDir: cacheDir, Mounts: tc.mounts}
+			sb := &Sandbox{cfg: cfg}
+			if err := sb.openMounts(); !errors.Is(err, ErrInvalidConfig) {
+				_ = sb.closeMounts()
+				t.Fatalf("openMounts(%s) = %v, want ErrInvalidConfig", tc.name, err)
+			}
+		})
+	}
+
+	withMountedVFS := func(mounts []Mount, fn func(sb *Sandbox, sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry)) {
+		t.Helper()
+		cfg := Config{OCICacheDir: cacheDir, Mounts: mounts}
+		if !cfg.hasHostDirs() {
+			t.Fatal("cfg.hasHostDirs() = false for host-lower MountOverlay, want true")
+		}
+		if err := cfg.normalizeWithMode(true); err != nil {
+			t.Fatalf("normalizeWithMode: %v", err)
+		}
+		sb := &Sandbox{cfg: cfg}
+		if err := sb.openMounts(); err != nil {
+			t.Fatalf("openMounts: %v", err)
+		}
+		defer func() {
+			if cErr := sb.closeMounts(); cErr != nil {
+				t.Fatalf("closeMounts: %v", cErr)
+			}
+		}()
+
+		if !sb.usesHostDirs() {
+			t.Fatal("sb.usesHostDirs() = false for host-lower MountOverlay, want true")
+		}
+		hm := sb.hostMounts()
+		if len(hm) == 0 {
+			t.Fatal("sb.hostMounts() is empty for host-lower MountOverlay")
+		}
+		for _, entry := range hm {
+			if !entry.ReadOnly {
+				t.Errorf("hostMounts() reported ReadOnly=false for overlay host lower %+v, want ReadOnly=true", entry)
+			}
+		}
+
+		mf, err := createKernelMemoryFile(0, false)
+		if err != nil {
+			t.Fatalf("createKernelMemoryFile: %v", err)
+		}
+		t.Cleanup(mf.Destroy)
+		sb.memFile = mf
+		sb.attachChunkMemory()
+
+		clock := &ktime.SyntheticClock{}
+		clock.Store(ktime.FromNanoseconds(1_700_000_000_000_000_000))
+		creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+		sctx := newTestSentryContext(t, mf, clock, creds)
+		vfsObj := &vfs.VirtualFilesystem{}
+		if err := vfsObj.Init(sctx); err != nil {
+			t.Fatalf("vfs.Init: %v", err)
+		}
+		if err := registerKernelVFS(vfsObj, nil); err != nil {
+			t.Fatalf("registerKernelVFS: %v", err)
+		}
+		mntns, err := vfsObj.NewMountNamespace(sctx, creds, "", "tmpfs", &vfs.MountOptions{}, nil)
+		if err != nil {
+			t.Fatalf("NewMountNamespace: %v", err)
+		}
+		sctx = vfs.WithMountNamespace(sctx, mntns)
+		nsRoot := mntns.Root(sctx)
+		mountSubfs := func(target, fsName string, opts *vfs.MountOptions) error {
+			pop := vfs.PathOperation{Root: nsRoot, Start: nsRoot, Path: makeFPath(target)}
+			opts.GetFilesystemOptions.InternalMount = true
+			_, mErr := vfsObj.MountAt(sctx, creds, "", &pop, fsName, opts)
+			return mErr
+		}
+		sharedRO := make(map[*ext4lite.Volume]sharedExt4FS)
+		for _, m := range sb.mounts {
+			if err := sb.mountUserMount(sctx, vfsObj, creds, nsRoot, m, mountSubfs, sharedRO); err != nil {
+				releaseSharedExt4FS(sctx, sharedRO)
+				nsRoot.DecRef(sctx)
+				mntns.DecRef(sctx)
+				vfsObj.Release(sctx)
+				t.Fatalf("mountUserMount(%s): %v", m.GuestPath, err)
+			}
+		}
+		releaseSharedExt4FS(sctx, sharedRO)
+		fn(sb, sctx, vfsObj, creds, nsRoot)
+		nsRoot.DecRef(sctx)
+		mntns.DecRef(sctx)
+		vfsObj.Release(sctx)
+	}
+
+	// Mount the same host directory beneath both a persistent ext4lite upper and
+	// an ephemeral tmpfs upper in one sandbox.
+	mounts := []Mount{
+		{Kind: MountOverlay, HostPath: hostLower, UpperVolumeName: "host-branch", GuestPath: "/persist"},
+		{Kind: MountOverlay, HostPath: hostLower, GuestPath: "/scratch", TmpfsSizeBytes: 8 << 20},
+		{Kind: MountOverlay, HostPath: hostLower, GuestPath: "/tiny", TmpfsSizeBytes: 8 << 10},
+	}
+	withMountedVFS(mounts, func(sb *Sandbox, sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry) {
+		// All three overlay mounts must share one deduplicated read-only IgnoreMeta workspace.
+		if len(sb.workspaces) != 1 {
+			t.Fatalf("len(sb.workspaces) = %d, want 1 deduplicated workspace", len(sb.workspaces))
+		}
+		if !sb.workspaces[0].ReadOnly() || !sb.workspaces[0].IgnoreMeta() {
+			t.Fatalf("lower workspace ReadOnly=%v IgnoreMeta=%v, want true/true",
+				sb.workspaces[0].ReadOnly(), sb.workspaces[0].IgnoreMeta())
+		}
+
+		// Verify .gvx_meta in host lower is visible as a normal file under IgnoreMeta.
+		if got := vfsReadAll(t, sctx, vfsObj, creds, root, "/scratch/"+hostfs.MetaFileName); got != "user-literal-file\n" {
+			t.Fatalf("/scratch/%s = %q, want literal host content", hostfs.MetaFileName, got)
+		}
+
+		// Verify writes into the tmpfs upper layer are accounted in MemoryFile (backing --memory)
+		// and bounded by TmpfsSizeBytes (ENOSPC when exceeding 8 KiB on /tiny).
+		beforeStats, _ := sb.memFile.Accounting().Copy()
+		tmpfsBefore := beforeStats.Tmpfs
+		if err := vfsWriteFile(sctx, vfsObj, creds, root, "/scratch/accounted.bin", bytes.Repeat([]byte{0x5a}, 512<<10), 0o644); err != nil {
+			t.Fatalf("write /scratch/accounted.bin: %v", err)
+		}
+		if err := sb.memFile.UpdateUsage(map[uint32]struct{}{0: {}}); err != nil {
+			t.Fatalf("UpdateUsage after: %v", err)
+		}
+		afterStats, _ := sb.memFile.Accounting().Copy()
+		tmpfsAfter := afterStats.Tmpfs
+		if tmpfsAfter <= tmpfsBefore || tmpfsAfter-tmpfsBefore < 256<<10 {
+			t.Fatalf("MemoryFile.Accounting().Tmpfs delta = %d (before=%d after=%d), want >= 256 KiB accounted for tmpfs upper",
+				tmpfsAfter-tmpfsBefore, tmpfsBefore, tmpfsAfter)
+		}
+		if err := vfsWriteFile(sctx, vfsObj, creds, root, "/tiny/fill.bin", bytes.Repeat([]byte{0x5a}, 8<<10), 0o644); err != nil {
+			t.Fatalf("fill 8 KiB tmpfs-size overlay: %v", err)
+		}
+		if err := vfsWriteFile(sctx, vfsObj, creds, root, "/tiny/overflow.bin", bytes.Repeat([]byte{0x5a}, 4<<10), 0o644); !linuxerr.Equals(linuxerr.ENOSPC, err) {
+			t.Fatalf("write past 8 KiB tmpfs-size overlay = %v, want ENOSPC", err)
+		}
+
+		// Mutate, delete (whiteout), and create files in /persist and /scratch independently.
+		if err := vfsWriteFile(sctx, vfsObj, creds, root, "/persist/mutate.txt", []byte("persist-v2\n"), 0o644); err != nil {
+			t.Fatalf("write /persist/mutate.txt: %v", err)
+		}
+		delPop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath("/persist/delete-me.txt")}
+		if err := vfsObj.UnlinkAt(sctx, creds, &delPop); err != nil {
+			t.Fatalf("unlink /persist/delete-me.txt: %v", err)
+		}
+		if err := vfsWriteFile(sctx, vfsObj, creds, root, "/scratch/mutate.txt", []byte("scratch-v2\n"), 0o644); err != nil {
+			t.Fatalf("write /scratch/mutate.txt: %v", err)
+		}
+		if err := vfsWriteFile(sctx, vfsObj, creds, root, "/scratch/ephemeral.txt", []byte("gone-after-restart\n"), 0o644); err != nil {
+			t.Fatalf("write /scratch/ephemeral.txt: %v", err)
+		}
+
+		// Verify isolation between /persist and /scratch.
+		if got := vfsReadAll(t, sctx, vfsObj, creds, root, "/persist/mutate.txt"); got != "persist-v2\n" {
+			t.Fatalf("/persist/mutate.txt = %q", got)
+		}
+		if got := vfsReadAll(t, sctx, vfsObj, creds, root, "/scratch/mutate.txt"); got != "scratch-v2\n" {
+			t.Fatalf("/scratch/mutate.txt = %q", got)
+		}
+		if got := vfsReadAll(t, sctx, vfsObj, creds, root, "/scratch/delete-me.txt"); got != "host-delete-v1\n" {
+			t.Fatalf("/scratch/delete-me.txt = %q, want untouched lower", got)
+		}
+	})
+
+	// Restart: /persist keeps changes; /scratch resets to the untouched host lower.
+	withMountedVFS(mounts, func(_ *Sandbox, sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry) {
+		if got := vfsReadAll(t, sctx, vfsObj, creds, root, "/persist/mutate.txt"); got != "persist-v2\n" {
+			t.Fatalf("restarted /persist/mutate.txt = %q", got)
+		}
+		delPop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath("/persist/delete-me.txt")}
+		if _, err := vfsObj.StatAt(sctx, creds, &delPop, &vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+			t.Fatalf("restarted /persist/delete-me.txt err = %v, want ENOENT", err)
+		}
+		if got := vfsReadAll(t, sctx, vfsObj, creds, root, "/scratch/mutate.txt"); got != "host-mutate-v1\n" {
+			t.Fatalf("restarted /scratch/mutate.txt = %q, want original host content", got)
+		}
+		ephPop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath("/scratch/ephemeral.txt")}
+		if _, err := vfsObj.StatAt(sctx, creds, &ephPop, &vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+			t.Fatalf("restarted /scratch/ephemeral.txt err = %v, want ENOENT", err)
+		}
+	})
+
+	// Host directory must be 100% untouched (no modified files, no .gvx_meta.lock).
+	afterTree := snapshotHostDirTree(t, hostLower)
+	if len(afterTree) != len(beforeTree) {
+		t.Fatalf("host directory entries changed: before=%v after=%v", beforeTree, afterTree)
+	}
+	for k, want := range beforeTree {
+		if got, ok := afterTree[k]; !ok || got != want {
+			t.Fatalf("host entry %q changed: got (%q, %v), want %q", k, got, ok, want)
+		}
+	}
+
+	// Verify host-lower MountOverlay at /workspace keeps sb.Workspace() == nil,
+	// listMountInfos reports host path source and mutability accurately, and a
+	// co-mounted RO bind mount on the same host dir uses a distinct workspace
+	// (hiding .gvx_meta) while the overlay lower exposes .gvx_meta via IgnoreMeta.
+	bindAndOverlayDir := filepath.Join(t.TempDir(), "shared")
+	if err := os.MkdirAll(bindAndOverlayDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bindAndOverlayDir, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if wsSeed, err := hostfs.OpenWorkspace(bindAndOverlayDir, false); err != nil {
+		t.Fatal(err)
+	} else {
+		if err := wsSeed.Chmod("a.txt", 0o640); err != nil {
+			_ = wsSeed.Close()
+			t.Fatal(err)
+		}
+		if err := wsSeed.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	withMountedVFS([]Mount{
+		{Kind: MountOverlay, HostPath: bindAndOverlayDir, GuestPath: "/workspace"},
+		{Kind: MountOverlay, HostPath: bindAndOverlayDir, GuestPath: "/ro-ovl", ReadOnly: true},
+		{Kind: MountBind, HostPath: bindAndOverlayDir, GuestPath: "/ro-bind", ReadOnly: true},
+	}, func(sb *Sandbox, sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry) {
+		if sb.Workspace() != nil {
+			t.Fatalf("sb.Workspace() = %v for MountOverlay at /workspace, want nil", sb.Workspace())
+		}
+		// Two workspaces: one IgnoreMeta=true shared by /workspace and /ro-ovl,
+		// and one IgnoreMeta=false for /ro-bind.
+		if len(sb.workspaces) != 2 {
+			t.Fatalf("len(sb.workspaces) = %d, want 2 (segregated IgnoreMeta)", len(sb.workspaces))
+		}
+		// /ro-bind must hide .gvx_meta, while /workspace (IgnoreMeta lower) exposes it.
+		bindMetaPop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath("/ro-bind/" + hostfs.MetaFileName)}
+		if _, err := vfsObj.StatAt(sctx, creds, &bindMetaPop, &vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+			t.Fatalf("StatAt(/ro-bind/%s) = %v, want ENOENT", hostfs.MetaFileName, err)
+		}
+		ovlMetaPop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath("/workspace/" + hostfs.MetaFileName)}
+		if _, err := vfsObj.StatAt(sctx, creds, &ovlMetaPop, &vfs.StatOptions{}); err != nil {
+			t.Fatalf("StatAt(/workspace/%s) = %v, want visible under IgnoreMeta", hostfs.MetaFileName, err)
+		}
+		infos := sb.listMountInfos()
+		foundWS, foundRO := false, false
+		for _, info := range infos {
+			switch info.Target {
+			case "/workspace":
+				foundWS = true
+				if info.Type != "overlay" || info.Source != bindAndOverlayDir || !info.Mutable || info.ReadOnly {
+					t.Errorf("listMountInfos(/workspace) = %+v, want overlay/mutable from %q", info, bindAndOverlayDir)
+				}
+			case "/ro-ovl":
+				foundRO = true
+				if info.Type != "overlay" || info.Source != bindAndOverlayDir || info.Mutable || !info.ReadOnly {
+					t.Errorf("listMountInfos(/ro-ovl) = %+v, want overlay/readonly from %q", info, bindAndOverlayDir)
+				}
+			}
+		}
+		if !foundWS || !foundRO {
+			t.Fatalf("listMountInfos missing overlay entries: %+v", infos)
+		}
+	})
+}
+
+func TestOverlayMountHostLowerCheckpointRestore(t *testing.T) {
+	// Property: Checkpoint and Restore preserve host-directory-lower MountOverlay
+	// mounts with both tmpfs (overlay:hostfs:tmpfs) and ext4lite
+	// (overlay:hostfs:ext4lite) uppers, reject mismatched lower types on restore,
+	// and never mutate the host directory.
+	requireCheckpointGuestBackend(t)
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	hostLower := filepath.Join(t.TempDir(), "host-lower")
+	if err := os.MkdirAll(hostLower, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostLower, "base.txt"), []byte("host-lower-base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeTree := snapshotHostDirTree(t, hostLower)
+
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("BuildGuestCatELF64: %v", err)
+	}
+	writeBranchELF, err := testelf.BuildGuestWriteFileELF64(runtime.GOARCH, "/mnt/persist/branch.txt", "host-upper-persist\n")
+	if err != nil {
+		t.Fatalf("BuildGuestWriteFileELF64: %v", err)
+	}
+	layer, err := testimage.Tar(
+		testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755},
+		testimage.File{Name: "bin/write-branch", Data: writeBranchELF, Mode: 0o755},
+	)
+	if err != nil {
+		t.Fatalf("testimage.Tar: %v", err)
+	}
+
+	mounts := []Mount{
+		{Kind: MountOverlay, HostPath: hostLower, UpperVolumeName: "host-ckpt-upper", GuestPath: "/mnt/persist"},
+		{Kind: MountOverlay, HostPath: hostLower, GuestPath: "/mnt/scratch", TmpfsSizeBytes: 8 << 20},
+	}
+
+	// Seed persistent upper.
+	{
+		cfg := newCheckpointTestConfig(t, cacheDir)
+		cfg.OCILayerTars = [][]byte{layer}
+		cfg.Mounts = mounts
+		cfg.Argv = []string{"/bin/write-branch"}
+		sb, nErr := New(context.Background(), cfg)
+		if nErr != nil {
+			t.Fatalf("New(seed): %v", nErr)
+		}
+		code, rErr := sb.Run(context.Background())
+		cErr := sb.Close()
+		if rErr != nil || cErr != nil || code != 0 {
+			t.Fatalf("Run(seed) = (%d, %v) Close=%v", code, rErr, cErr)
+		}
+	}
+
+	ckptDir := filepath.Join(t.TempDir(), "ckpt-host-overlay")
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+
+	stdout1 := newNotifyBuffer()
+	var stderr1 syncBuffer
+	cfgCkpt := newCheckpointTestConfig(t, cacheDir)
+	cfgCkpt.OCILayerTars = [][]byte{layer}
+	cfgCkpt.CheckpointDir = ckptDir
+	cfgCkpt.Mounts = mounts
+	cfgCkpt.Argv = []string{
+		"/bin/cat",
+		"/mnt/persist/branch.txt",
+		"/proc/self/fd/0",
+		"/mnt/persist/base.txt",
+		"/mnt/scratch/tmpfs-note.txt",
+	}
+	cfgCkpt.Stdin = stdinR
+	cfgCkpt.Stdout = stdout1
+	cfgCkpt.Stderr = &stderr1
+
+	sbCkpt, err := New(context.Background(), cfgCkpt)
+	if err != nil {
+		t.Fatalf("New(ckpt): %v", err)
+	}
+	defer sbCkpt.Close()
+
+	runCh := make(chan error, 1)
+	go func() {
+		code, rErr := sbCkpt.Run(context.Background())
+		if rErr != nil {
+			runCh <- rErr
+			return
+		}
+		if code != 0 {
+			runCh <- errors.New("non-zero checkpoint run exit")
+			return
+		}
+		runCh <- nil
+	}()
+
+	stdout1.waitForSubstring(t, "host-upper-persist\n", 15*time.Second)
+
+	// Write a file into the live tmpfs upper before Checkpoint so Restore must preserve it.
+	sbCkpt.mu.Lock()
+	liveK := sbCkpt.activeKernel
+	sbCkpt.mu.Unlock()
+	if liveK == nil {
+		t.Fatal("activeKernel is nil while running")
+	}
+	kCtx := liveK.SupervisorContext()
+	liveCreds := auth.NewRootCredentials(liveK.RootUserNamespace())
+	liveRoot := liveK.GlobalInit().Leader().MountNamespace().Root(kCtx)
+	if wErr := vfsWriteFile(kCtx, liveK.VFS(), liveCreds, liveRoot, "/mnt/scratch/tmpfs-note.txt", []byte("host-tmpfs-upper\n"), 0o644); wErr != nil {
+		liveRoot.DecRef(kCtx)
+		t.Fatalf("write live /mnt/scratch/tmpfs-note.txt: %v", wErr)
+	}
+	liveRoot.DecRef(kCtx)
+
+	if err := sbCkpt.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: false}); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := <-runCh; err != nil {
+		t.Fatalf("Run before checkpoint: %v (stderr=%q)", err, stderr1.String())
+	}
+	if err := sbCkpt.Close(); err != nil {
+		t.Fatalf("Close after checkpoint: %v", err)
+	}
+
+	// Verify manifest records overlay:hostfs:ext4lite and overlay:hostfs:tmpfs.
+	manifest, err := readAndParseManifest(ckptDir)
+	if err != nil {
+		t.Fatalf("readAndParseManifest: %v", err)
+	}
+	gotKinds := make(map[string]string)
+	for _, mm := range manifest.Mounts {
+		gotKinds[mm.GuestPath] = mm.Kind
+	}
+	if gotKinds["/mnt/persist"] != "overlay:hostfs:ext4lite" || gotKinds["/mnt/scratch"] != "overlay:hostfs:tmpfs" {
+		t.Fatalf("manifest mount kinds = %v, want overlay:hostfs:ext4lite and overlay:hostfs:tmpfs", gotKinds)
+	}
+
+	// Restoring with an ext4lite lower instead of hostfs lower must fail manifest validation.
+	seedBaseExt4Volume(t, cacheDir, "dummy-ext4-base")
+	badRestoreCfg := newCheckpointTestConfig(t, cacheDir)
+	badRestoreCfg.OCILayerTars = [][]byte{layer}
+	badRestoreCfg.Mounts = []Mount{
+		{Kind: MountOverlay, VolumeName: "dummy-ext4-base", UpperVolumeName: "host-ckpt-upper", GuestPath: "/mnt/persist"},
+		{Kind: MountOverlay, HostPath: hostLower, GuestPath: "/mnt/scratch", TmpfsSizeBytes: 8 << 20},
+	}
+	if badSB, badErr := Restore(context.Background(), badRestoreCfg, RestoreOptions{Dir: ckptDir}); !errors.Is(badErr, ErrCheckpointManifest) {
+		if badSB != nil {
+			_ = badSB.Close()
+		}
+		t.Fatalf("Restore with mismatched lower driver = %v, want ErrCheckpointManifest", badErr)
+	}
+
+	// Valid Restore with matching host-lower MountOverlay config.
+	var stdout2, stderr2 bytes.Buffer
+	restoreCfg := newCheckpointTestConfig(t, cacheDir)
+	restoreCfg.OCILayerTars = [][]byte{layer}
+	restoreCfg.Mounts = mounts
+	restoreCfg.Stdin = strings.NewReader("resumed-host-overlay\n")
+	restoreCfg.Stdout = &stdout2
+	restoreCfg.Stderr = &stderr2
+
+	restoredSB, err := Restore(context.Background(), restoreCfg, RestoreOptions{Dir: ckptDir})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	code2, rErr2 := restoredSB.Run(context.Background())
+	cErr2 := restoredSB.Close()
+	if rErr2 != nil || cErr2 != nil || code2 != 0 {
+		t.Fatalf("restored Run = (%d, %v) Close=%v stdout=%q stderr=%q", code2, rErr2, cErr2, stdout2.String(), stderr2.String())
+	}
+	wantRestored := "resumed-host-overlay\nhost-lower-base\nhost-tmpfs-upper\n"
+	if stdout2.String() != wantRestored {
+		t.Fatalf("restored stdout = %q, want %q", stdout2.String(), wantRestored)
+	}
+
+	// Host directory must remain completely untouched after checkpoint & restore.
+	afterTree := snapshotHostDirTree(t, hostLower)
+	if len(afterTree) != len(beforeTree) || afterTree["base.txt"] != beforeTree["base.txt"] {
+		t.Fatalf("hostLower mutated across checkpoint/restore: before=%v after=%v", beforeTree, afterTree)
 	}
 }

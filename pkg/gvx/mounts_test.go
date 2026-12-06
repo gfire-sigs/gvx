@@ -953,6 +953,7 @@ func TestParseMountOverlay(t *testing.T) {
 		"type=overlay,src=base-vol,upper=bad name,dst=/mnt/data",
 		"type=overlay,src=bad name,dst=/mnt/data",
 		"type=overlay,src=base-vol,dst=/mnt/data,driver=hostfs",
+		"type=overlay,src=/imgs/base/,dst=/mnt/data,driver=ext4lite",
 		"type=volume,src=base-vol,upper=branch-a,dst=/mnt/data",
 		"type=bind,src=/h,upper=branch-a,dst=/mnt/data",
 		"type=tmpfs,upper=branch-a,dst=/mnt/data",
@@ -960,6 +961,55 @@ func TestParseMountOverlay(t *testing.T) {
 		if m, err := gvx.ParseMount(spec); err == nil {
 			t.Errorf("ParseMount(%q) = %+v, want an error", spec, m)
 		}
+	}
+
+	hostDir := t.TempDir()
+	existingImg := filepath.Join(t.TempDir(), "existing.ext4")
+	if err := os.WriteFile(existingImg, []byte("img"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		spec string
+		want gvx.Mount
+	}{
+		{
+			"type=overlay,src=" + hostDir + ",dst=/work",
+			gvx.Mount{Kind: gvx.MountOverlay, HostPath: hostDir, GuestPath: "/work"},
+		},
+		{
+			"type=overlay,src=/host/dir/,dst=/work,tmpfs-size=32m",
+			gvx.Mount{Kind: gvx.MountOverlay, HostPath: "/host/dir/", GuestPath: "/work", TmpfsSizeBytes: 32 << 20},
+		},
+		{
+			`type=overlay,src=C:\host\dir\,dst=/work`,
+			gvx.Mount{Kind: gvx.MountOverlay, HostPath: `C:\host\dir\`, GuestPath: "/work"},
+		},
+		{
+			"type=overlay,src=" + hostDir + ",dst=/work,driver=hostfs,upper=branch-a",
+			gvx.Mount{Kind: gvx.MountOverlay, HostPath: hostDir, Driver: gvx.DriverHostfs, UpperVolumeName: "branch-a", GuestPath: "/work"},
+		},
+		{
+			"type=overlay,src=" + hostDir + ",dst=/work,driver=hostfs,ro",
+			gvx.Mount{Kind: gvx.MountOverlay, HostPath: hostDir, Driver: gvx.DriverHostfs, ReadOnly: true, GuestPath: "/work"},
+		},
+		{
+			"type=overlay,src=" + existingImg + ",dst=/work",
+			gvx.Mount{Kind: gvx.MountOverlay, ImagePath: existingImg, GuestPath: "/work"},
+		},
+		{
+			"type=overlay,src=/nonexistent/base.ext4,dst=/work",
+			gvx.Mount{Kind: gvx.MountOverlay, ImagePath: "/nonexistent/base.ext4", GuestPath: "/work"},
+		},
+	} {
+		t.Run("host-lower/"+tc.spec, func(t *testing.T) {
+			got, err := gvx.ParseMount(tc.spec)
+			if err != nil {
+				t.Fatalf("ParseMount(%q) failed: %v", tc.spec, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ParseMount(%q) = %+v, want %+v", tc.spec, got, tc.want)
+			}
+		})
 	}
 }
 

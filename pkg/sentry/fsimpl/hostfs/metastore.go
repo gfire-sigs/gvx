@@ -455,7 +455,7 @@ func (w *Workspace) flushLoop() {
 // nothing when no record changed. Callers wait for any flush in progress, so a
 // Sync that returns covers every mutation that completed before the call.
 func (w *Workspace) flushMeta() error {
-	if w.readOnly || w.single != "" {
+	if w.readOnly || w.single != "" || w.ignoreMeta {
 		// A single-file workspace owns no directory, so it keeps its metadata
 		// in memory and never writes .gvx_meta.
 		return nil
@@ -736,7 +736,7 @@ func (w *Workspace) reloadMetaFromDiskLocked(forWrite bool) error {
 // open, the unchanged fast path reads the 16-byte sequence header without
 // taking w.flushMu or making any hostBackend call.
 func (w *Workspace) maybeRefreshMeta(force bool) {
-	if w == nil || w.single != "" || w.closingAtomic.Load() {
+	if w == nil || w.single != "" || w.ignoreMeta || w.closingAtomic.Load() {
 		return
 	}
 	if lf := w.metaLock.Load(); lf != nil {

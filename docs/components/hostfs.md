@@ -65,7 +65,7 @@ Callers can isolate `.gvx_meta`, `.gvx_meta.lock`, and staging files outside the
 
 ### 2.6 Special Files, Symbolic Links, Extended Attributes, and Overlay Support
 
-Sockets, FIFOs, and device nodes create empty host placeholders with `.gvx_meta` records; active socket endpoints stay in Sentry memory. On Linux, `user.*` xattrs write to host files while `trusted.*`, `security.*`, and macOS/Windows xattrs stay in `.gvx_meta` (`4 KiB`/inode, `64 KiB`/value max). Both `hostfs` and `ext4lite` act as overlay upper/lower layers, and `fallocate` supports `0`, `KEEP_SIZE`, and `PUNCH_HOLE` (`FSCTL_SET_ZERO_DATA` with zero-fill fallback).
+Sockets, FIFOs, and device nodes create empty host placeholders with `.gvx_meta` records; active socket endpoints stay in Sentry memory. On Linux, `user.*` xattrs write to host files while `trusted.*`, `security.*`, and macOS/Windows xattrs stay in `.gvx_meta` (`4 KiB`/inode, `64 KiB`/value max). Both `hostfs` and `ext4lite` act as overlay upper/lower layers, and `fallocate` supports `0`, `KEEP_SIZE`, and `PUNCH_HOLE` (`FSCTL_SET_ZERO_DATA` with zero-fill fallback). When `MountOverlay` uses a host directory lower, `hostfs` opens it with `ReadOnly: true` and `IgnoreMeta: true`. That mode skips `.gvx_meta` hiding, polling, and locking so the host directory stays unmodified.
 
 `OpenOptions.SymlinkMode` (`Mount.SymlinkMode`, `Config.WorkspaceSymlinkMode`, or `--mount ...,symlinks=virtual|contained`) controls how guest-created symbolic links are persisted:
 

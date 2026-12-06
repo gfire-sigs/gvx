@@ -319,12 +319,21 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 				label = cmp.Or(sm.VolumeName, sm.hostPath)
 			}
 		case MountOverlay:
-			if sm.upperVolume != nil {
-				kind = "overlay:ext4lite"
+			if sm.workspace != nil {
+				if sm.upperVolume != nil {
+					kind = "overlay:hostfs:ext4lite"
+				} else {
+					kind = "overlay:hostfs:tmpfs"
+				}
+				label = cmp.Or(sm.hostPath, sm.HostPath)
 			} else {
-				kind = "overlay:tmpfs"
+				if sm.upperVolume != nil {
+					kind = "overlay:ext4lite"
+				} else {
+					kind = "overlay:tmpfs"
+				}
+				label = sm.Mount.volumeLabel()
 			}
-			label = sm.Mount.volumeLabel()
 		}
 		out[i] = ManifestMount{
 			Type:            sm.Kind,
