@@ -31,10 +31,12 @@ import (
 // shared view between a stub process and a memory file so scans and unmaps see
 // those resident pages.
 //
-// Lock order: addressSpace.mu comes before residencyIndex.mu (leaf) and before
-// MemoryFile.mu. scanResidency runs outside MemoryFile.mu, retains each target
-// addressSpace with residencyWG under residencyIndex.mu, and then locks
-// addressSpace.mu.
+// Lock order: addressSpace.mu comes before addressSpace.islandsMu (leaf),
+// residencyIndex.mu (leaf), and MemoryFile.mu. scanResidency runs outside
+// MemoryFile.mu, retains each target addressSpace with residencyWG under
+// residencyIndex.mu, and then locks addressSpace.mu. Fast-path slot lookups
+// acquire only addressSpace.islandsMu.RLock so residency scans never stall
+// guest system calls.
 
 const residencyBucketShift = 20
 
@@ -122,12 +124,10 @@ func (p *Platform) stopResidencyWatches() {
 	}
 }
 
-func (x *residencyIndex) addView(v *memView) {
-	if v.size == 0 {
+func (x *residencyIndex) addViewLocked(v *memView) {
+	if v == nil || v.size == 0 {
 		return
 	}
-	x.mu.Lock()
-	defer x.mu.Unlock()
 	if x.buckets == nil {
 		x.buckets = make(map[bucketKey][]*memView)
 	}
@@ -137,12 +137,10 @@ func (x *residencyIndex) addView(v *memView) {
 	}
 }
 
-func (x *residencyIndex) removeView(v *memView) {
-	if v.size == 0 {
+func (x *residencyIndex) removeViewLocked(v *memView) {
+	if v == nil || v.size == 0 {
 		return
 	}
-	x.mu.Lock()
-	defer x.mu.Unlock()
 	for n := v.fileOff >> residencyBucketShift; n <= (v.fileOff+v.size-1)>>residencyBucketShift; n++ {
 		bk := bucketKey{v.file, n}
 		list := x.buckets[bk]
@@ -156,6 +154,36 @@ func (x *residencyIndex) removeView(v *memView) {
 			x.buckets[bk] = list
 		}
 	}
+}
+
+func (x *residencyIndex) addView(v *memView) {
+	if v == nil || v.size == 0 {
+		return
+	}
+	x.mu.Lock()
+	x.addViewLocked(v)
+	x.mu.Unlock()
+}
+
+func (x *residencyIndex) removeView(v *memView) {
+	if v == nil || v.size == 0 {
+		return
+	}
+	x.mu.Lock()
+	x.removeViewLocked(v)
+	x.mu.Unlock()
+}
+
+// replaceViews atomically replaces old views with add under a single x.mu
+// acquisition so concurrent scanResidency calls never observe a gap when
+// adjacent views coalesce.
+func (x *residencyIndex) replaceViews(add *memView, remove ...*memView) {
+	x.mu.Lock()
+	for _, old := range remove {
+		x.removeViewLocked(old)
+	}
+	x.addViewLocked(add)
+	x.mu.Unlock()
 }
 
 func (x *residencyIndex) scanResidency(file uintptr, fr memmap.FileRange, resident []byte) {
@@ -316,17 +344,39 @@ func (as *addressSpace) memViewsMappedLocked(guest, length uint64, src residency
 	if src == nil || file == 0 || length == 0 {
 		return
 	}
+	i := sort.Search(len(as.memViews), func(i int) bool { return as.memViews[i].va > guest })
+	startVA, startOff, totalSize := guest, fileOff, length
+	replaceLo, replaceHi := i, i
+	var replacedBuf [2]*memView
+	replaced := replacedBuf[:0]
+	if i > 0 {
+		prev := as.memViews[i-1]
+		if prev.file == file && prev.src == src && prev.va+prev.size == startVA && prev.fileOff+prev.size == startOff {
+			replaced = append(replaced, prev)
+			startVA = prev.va
+			startOff = prev.fileOff
+			totalSize += prev.size
+			replaceLo = i - 1
+		}
+	}
+	if i < len(as.memViews) {
+		next := as.memViews[i]
+		if next.file == file && next.src == src && startVA+totalSize == next.va && startOff+totalSize == next.fileOff {
+			replaced = append(replaced, next)
+			totalSize += next.size
+			replaceHi = i + 1
+		}
+	}
 	v := &memView{
 		as:      as,
 		src:     src,
 		file:    file,
-		va:      guest,
-		fileOff: fileOff,
-		size:    length,
+		va:      startVA,
+		fileOff: startOff,
+		size:    totalSize,
 	}
-	i := sort.Search(len(as.memViews), func(i int) bool { return as.memViews[i].va > guest })
-	as.memViews = slices.Insert(as.memViews, i, v)
-	as.p.residency.addView(v)
+	as.memViews = slices.Replace(as.memViews, replaceLo, replaceHi, v)
+	as.p.residency.replaceViews(v, replaced...)
 }
 
 // +checklocks:as.mu

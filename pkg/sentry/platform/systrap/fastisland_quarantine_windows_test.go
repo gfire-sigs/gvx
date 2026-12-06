@@ -74,7 +74,11 @@ func TestQuarantineStaysBoundedWhileAThreadRunsGuestCode(t *testing.T) {
 	quarantine := func() (units, islands int) {
 		r.as.mu.Lock()
 		defer r.as.mu.Unlock()
-		return r.as.quarantineUnitsLocked(), len(r.as.islands)
+		units = r.as.quarantineUnitsLocked()
+		r.as.islandsMu.RLock()
+		islands = len(r.as.islands)
+		r.as.islandsMu.RUnlock()
+		return units, islands
 	}
 
 	var stalled int
@@ -204,9 +208,9 @@ func TestInstallSlotExcludesUnusableIsland(t *testing.T) {
 	if err := r.as.newIsland(r.rctx, r.mm, dataVA); err != nil {
 		t.Fatalf("newIsland: %v", err)
 	}
-	r.as.mu.Lock()
+	r.as.islandsMu.RLock()
 	if len(r.as.islands) != 1 {
-		r.as.mu.Unlock()
+		r.as.islandsMu.RUnlock()
 		t.Fatalf("initial islands = %d, want 1", len(r.as.islands))
 	}
 	var badBase uint64
@@ -215,7 +219,7 @@ func TestInstallSlotExcludesUnusableIsland(t *testing.T) {
 		badBase = base
 		badIsl = isl
 	}
-	r.as.mu.Unlock()
+	r.as.islandsMu.RUnlock()
 
 	slotVA, ref, err := r.as.installSlot(r.rctx, r.mm, plainSlot(dataVA, winSlotSize), func(_ []byte, va uint64) error {
 		if blockRound(va) == badBase {
@@ -230,9 +234,9 @@ func TestInstallSlotExcludesUnusableIsland(t *testing.T) {
 		t.Fatalf("installSlot returned slot %#x in rejected island %#x", slotVA, badBase)
 	}
 	// Rejected slots from badIsl must have been discarded on return.
-	r.as.mu.Lock()
+	r.as.islandsMu.RLock()
 	used := badIsl.used
-	r.as.mu.Unlock()
+	r.as.islandsMu.RUnlock()
 	for i, word := range used {
 		if word != 0 {
 			t.Fatalf("rejected island %#x retained used bits[%d] = %#x", badBase, i, word)
@@ -250,12 +254,12 @@ func TestInstallSlotExcludesTwoUnusableIslands(t *testing.T) {
 	if err := r.as.newIsland(r.rctx, r.mm, dataVA); err != nil {
 		t.Fatalf("newIsland #2: %v", err)
 	}
-	r.as.mu.Lock()
+	r.as.islandsMu.RLock()
 	badBases := make(map[uint64]*island, len(r.as.islands))
 	for base, isl := range r.as.islands {
 		badBases[base] = isl
 	}
-	r.as.mu.Unlock()
+	r.as.islandsMu.RUnlock()
 	if len(badBases) != 2 {
 		t.Fatalf("initial islands = %d, want 2", len(badBases))
 	}
@@ -273,9 +277,9 @@ func TestInstallSlotExcludesTwoUnusableIslands(t *testing.T) {
 		t.Fatalf("installSlot returned slot %#x in one of the rejected islands", slotVA)
 	}
 	for base, isl := range badBases {
-		r.as.mu.Lock()
+		r.as.islandsMu.RLock()
 		used := isl.used
-		r.as.mu.Unlock()
+		r.as.islandsMu.RUnlock()
 		for i, word := range used {
 			if word != 0 {
 				t.Fatalf("rejected island %#x retained used bits[%d] = %#x", base, i, word)
@@ -317,9 +321,9 @@ func TestInstallSlotScrubsRejectedSeamBytes(t *testing.T) {
 	if slotVA == rejectedVA {
 		t.Fatalf("second attempt reused rejected slot %#x", rejectedVA)
 	}
-	r.as.mu.Lock()
+	r.as.islandsMu.RLock()
 	rejectedIsl = r.as.islands[blockRound(rejectedVA)]
-	r.as.mu.Unlock()
+	r.as.islandsMu.RUnlock()
 	if rejectedIsl == nil {
 		t.Fatalf("missing island for rejected slot %#x", rejectedVA)
 	}
