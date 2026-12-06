@@ -7,6 +7,8 @@ name: release
 # same commit before pushing <tag> so Go stamps <tag> into the ext submodule
 # binary. A tag with a hyphen, such as v0.1.0-rc.1, publishes a pre-release.
 # Each release carries a SLSA v1 build provenance attestation for every archive.
+# It then pushes the runtime image of scripts/runtime-image/Dockerfile to
+# ghcr.io for linux/amd64 and linux/arm64, with its own attestation.
 # A pull request that changes this file, and a manual run, execute every step
 # except the publication.
 on:
@@ -286,3 +288,112 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
             --notes-file notes.md "${flags[@]}" dist/*
+
+  # The runtime image holds the static rungvx of this release on
+  # distroless/static, for UID 65532. The job runs after the release exists, so
+  # a failure here leaves a release that a new run of this job completes. A dry
+  # run builds both architectures and tests the image, but pushes nothing.
+  image:
+    name: publish runtime image
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      # Sigstore signs the attestation with the OIDC token of this run.
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Download the linux/amd64 archive
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-amd64
+          path: dist
+      - name: Download the linux/arm64 archive
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-arm64
+          path: dist
+      - name: Prepare the build context
+        run: |
+          CONTEXT="$RUNNER_TEMP/runtime-image"
+          mkdir -p "$CONTEXT/cache"
+          for arch in amd64 arm64; do
+            mkdir "$CONTEXT/$arch"
+            tar -xzf dist/rungvx-*-linux-"$arch".tar.gz -C "$CONTEXT/$arch" --strip-components=1
+            test -x "$CONTEXT/$arch/rungvx"
+          done
+          cp scripts/runtime-image/Dockerfile "$CONTEXT/"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags=(--tag "$image:dryrun")
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tags=(--tag "$image:$GITHUB_REF_NAME")
+            # A tag with a hyphen is a pre-release and does not move latest.
+            case "$GITHUB_REF_NAME" in *-*) ;; *) tags+=(--tag "$image:latest") ;; esac
+          fi
+          {
+            echo "CONTEXT=$CONTEXT"
+            echo "IMAGE=$image"
+            echo "TAG_FLAGS=${tags[*]}"
+          } >> "$GITHUB_ENV"
+      # The Dockerfile has no RUN step, so the arm64 image needs no emulator.
+      # The run as UID 65532 without capabilities proves that systrap starts
+      # in the image: the guest is the rungvx binary of the image.
+      - name: Test the linux/amd64 image
+        run: |
+          docker build --platform linux/amd64 --tag gvx-runtime:test "$CONTEXT"
+          docker run --rm gvx-runtime:test version -V | tee "$RUNNER_TEMP/version.txt"
+          grep -q "build options: cgo=0 tags=none extensions=none" "$RUNNER_TEMP/version.txt"
+          container=$(docker create gvx-runtime:test)
+          docker export "$container" | tar -tv --numeric-owner -f - cache usr/local/bin/rungvx | tee "$RUNNER_TEMP/owners.txt"
+          docker rm "$container" > /dev/null
+          [ "$(grep -c ' 65532/65532 ' "$RUNNER_TEMP/owners.txt")" = 2 ]
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges gvx-runtime:test \
+            run -net=none -bin=/usr/local/bin/rungvx -- version
+      - name: Log in to ghcr.io
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # The attestation of this job is the provenance of the image, so buildx
+      # adds none of its own to the image index.
+      - name: Build the image for both architectures
+        id: build
+        run: |
+          output=(--output "type=oci,dest=$RUNNER_TEMP/runtime-image.tar")
+          [ "$GITHUB_REF_TYPE" = tag ] && output=(--push)
+          docker buildx create --name gvx-runtime --driver docker-container --use
+          # shellcheck disable=SC2086 # the tag flags split on spaces on purpose
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --provenance=false --sbom=false \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.description=rungvx, the gvx sandbox runtime" \
+            $TAG_FLAGS --metadata-file "$RUNNER_TEMP/metadata.json" "${output[@]}" "$CONTEXT"
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+          case "$digest" in sha256:*) ;; *) echo "the build reported no image digest" >&2; exit 1 ;; esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        id: attest
+        if: github.ref_type == 'tag'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Verify provenance
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF" --deny-self-hosted-runners
