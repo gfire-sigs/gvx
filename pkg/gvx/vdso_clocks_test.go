@@ -17,6 +17,9 @@ package gvx
 import (
 	"testing"
 
+	gvcontext "z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/loader"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/pkg/sentry/platform/whpx"
 	sentrytime "z.gfire.dev/gvx/pkg/sentry/time"
@@ -92,5 +95,63 @@ func TestClocksForPlatformSuppression(t *testing.T) {
 	passthrough := sbDefault.clocksForPlatform(inner)
 	if passthrough != inner {
 		t.Fatal("clocksForPlatform wrapped clocks for platform without SupportsHostVDSO override")
+	}
+}
+
+type fakeHostBlockPlatform struct {
+	platform.Platform
+	blockSize uint64
+}
+
+func (f fakeHostBlockPlatform) HostBlockSize() uint64 { return f.blockSize }
+
+func TestPlatformHostBlockSize(t *testing.T) {
+	if got := platformHostBlockSize(fakeDefaultPlatform{}); got != 0 {
+		t.Fatalf("platformHostBlockSize(default) = %#x, want 0", got)
+	}
+	if got := platformHostBlockSize(fakeHostBlockPlatform{blockSize: 0x4000}); got != 0x4000 {
+		t.Fatalf("platformHostBlockSize(16 KiB) = %#x, want 0x4000", got)
+	}
+}
+
+func TestAlignVDSOParamPage(t *testing.T) {
+	mf, err := createKernelMemoryFile(0, false)
+	if err != nil {
+		t.Fatalf("createKernelMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	vdso, err := loader.PrepareVDSO(mf)
+	if err != nil {
+		t.Fatalf("PrepareVDSO: %v", err)
+	}
+	defer vdso.Release(gvcontext.Background())
+
+	for _, bad := range []uint64{0x3000, 0x5000, 0x6000} {
+		if err := alignVDSOParamPage(mf, vdso, bad); err == nil {
+			t.Errorf("alignVDSOParamPage(%#x) succeeded, want error", bad)
+		}
+	}
+	if err := alignVDSOParamPage(mf, vdso, 0); err != nil {
+		t.Fatalf("alignVDSOParamPage(0): %v", err)
+	}
+	if got, want := vdso.ParamPage.Length(), uint64(hostarch.PageSize); got != want {
+		t.Fatalf("default ParamPage.Length() = %#x, want %#x", got, want)
+	}
+
+	const blockSize = 0x4000
+	if err := alignVDSOParamPage(mf, vdso, blockSize); err != nil {
+		t.Fatalf("alignVDSOParamPage(%#x): %v", blockSize, err)
+	}
+	fr := vdso.ParamPage.FileRange()
+	if fr.Length() != blockSize {
+		t.Fatalf("aligned ParamPage length = %#x, want %#x", fr.Length(), blockSize)
+	}
+	if fr.Start%blockSize != 0 {
+		t.Fatalf("aligned ParamPage start %#x is not aligned to %#x", fr.Start, blockSize)
+	}
+	paramsFR := vdso.ParamsFileRange()
+	if paramsFR.Start != fr.End-uint64(hostarch.PageSize) || paramsFR.End != fr.End {
+		t.Fatalf("ParamsFileRange() = %v, want [%#x, %#x)", paramsFR, fr.End-uint64(hostarch.PageSize), fr.End)
 	}
 }

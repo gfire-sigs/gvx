@@ -31,6 +31,7 @@ import (
 	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
+	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
@@ -39,6 +40,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/loader"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netfilter"
@@ -337,6 +339,36 @@ func platformSupportsHostVDSO(p platform.Platform) bool {
 	return true
 }
 
+func platformHostBlockSize(p platform.Platform) uint64 {
+	if hbp, ok := p.(platform.HostBlockPlatform); ok {
+		return hbp.HostBlockSize()
+	}
+	return 0
+}
+
+// alignVDSOParamPage replaces vdso.ParamPage with a blockSize-aligned
+// blockSize-byte allocation when the platform maps guest memory in host blocks
+// larger than hostarch.PageSize (such as 16 KiB Linux arm64 systrap). Sizing
+// and aligning [vvar] to the host block lets the platform map [vvar] directly
+// with MAP_SHARED instead of copying it into a composite page, avoiding stale
+// parameters and odd-sequence seqlock deadlocks while keeping the parameter
+// block at ParamPage.FileRange().End - 0x1000 immediately before [vdso].
+func alignVDSOParamPage(mf *pgalloc.MemoryFile, vdso *loader.VDSO, blockSize uint64) error {
+	if blockSize <= uint64(hostarch.PageSize) {
+		return nil
+	}
+	if blockSize%uint64(hostarch.PageSize) != 0 || blockSize&(blockSize-1) != 0 {
+		return fmt.Errorf("invalid VDSO param block size %#x", blockSize)
+	}
+	paramPage, err := mf.AllocateAligned(blockSize, blockSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		return fmt.Errorf("allocate aligned VDSO param page (%#x bytes): %w", blockSize, err)
+	}
+	vdso.ParamPage.DecRef(gvcontext.Background())
+	vdso.ParamPage = mm.NewSpecialMappable("[vvar]", mf, paramPage)
+	return nil
+}
+
 // noVDSOClocks wraps a Clocks implementation for platforms whose guest counter
 // does not share the host counter epoch. Update still calibrates the inner
 // clocks for Sentry syscalls while reporting not-ready VDSO parameters so
@@ -384,6 +416,10 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.
 	vdso, err := loader.PrepareVDSO(mf)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("gvx: prepare VDSO: %w", err)
+	}
+	if err := alignVDSOParamPage(mf, vdso, platformHostBlockSize(s.plat)); err != nil {
+		vdso.Release(gvcontext.Background())
+		return nil, nil, nil, nil, fmt.Errorf("gvx: align VDSO param page: %w", err)
 	}
 
 	tk := kernel.NewTimekeeper()
