@@ -2,6 +2,40 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.34.10002026113000] - 2026-12-06
+
+This release adds portable CPU profiles for cross-host checkpoint/restore, adds the `snapshotimage` builder and `ghcr.io` runtime image pipeline for pre-warmed container snapshots, fixes macOS `hvf` VDSO clock calibration and guest `AT_HWCAP` reporting, removes Windows `systrap` residency contention stalling K3s Calico, and accelerates small-file workloads across `erofs`, `overlay`, `hostfs`, `hvf`, and `systrap`.
+
+### Portable Checkpoints and Pre-Warmed Snapshot Images
+
+- **Portable CPU profiles (`pkg/cpuid`, `pkg/gvx`, `pkg/rungvx`, `docs/cli.md`)** (#352):
+  - Adds `--cpu-profile` (`host`, `portable`, `x86-64-v2`, `x86-64-v3`, `arm64-v8.0`, `arm64-v8.2`) and `gvx.Config.CPUProfile` to mask guest CPUID, XSAVE, and `AT_HWCAP`/`AT_HWCAP2` features to a portable baseline for cross-host checkpoint/restore.
+  - Rejects `--cpu-profile` on `rungvx restore` because restored sandboxes inherit the CPU feature set recorded in the bundle.
+- **Pre-warmed snapshot image builder and `ghcr.io` runtime image (`tools/snapshotimage`, `pkg/rungvx`, `scripts/runtime-image`, `.github/workflows/release.yml`)** (#353):
+  - Adds `tools/snapshotimage` to boot a container, wait for HTTP/TCP/log readiness, capture a checkpoint, verify a warm restore, and emit a ready-to-build OCI image context.
+  - Allows `rungvx restore` to open read-only checkpoint bundles without write access when `-control-socket` is unset.
+  - Publishes multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/gfire-sigs/gvx` runtime images with SLSA attestations on tagged releases.
+
+### macOS (`hvf`) Timekeeping, Guest Features, and Scheduler Performance
+
+- **HVF VDSO guest counter calibration (`pkg/sentry/platform/hvf`, `pkg/sentry/time`, `pkg/gvx`)** (#362):
+  - Calibrates `hvf` guest `CNTVCT_EL0` against host `mach_absolute_time` via `GuestCounterDomain` so `[vvar]` `BaseCycles` matches the guest virtual counter and eliminates frozen guest vDSO clocks and HotSpot timed-wait CPU spins (#355).
+  - Fixes parked-clock `muldiv64` overflow on `amd64` when computing calibrated intervals.
+- **HVF guest feature alignment (`pkg/sentry/platform/hvf`, `pkg/gvx`)** (#357):
+  - Implements `Platform.GuestFeatureSet` on `hvf` so guest `AT_HWCAP` and `AT_HWCAP2` match the ID registers exposed to EL0, and updates `adbd` and platform feature tests.
+- **HVF hand-off and worker pool fast paths (`pkg/sentry/platform/hvf`)** (#360, #361):
+  - Moves `hvf` hand-off spin loops out of Go scheduler lock contention and switches `workerPool` acquire/release to a lock-free fast path.
+
+### Filesystem and Windows (`systrap`) Performance and Stability
+
+- **Small-file throughput across `erofs`, `overlay`, and `hostfs` (`pkg/sentry/fsimpl/{erofs,overlay,hostfs}`)** (#356, #358, #359, #363, #365):
+  - Reuses `regularFileReader`, short-circuits EOF reads, and expands the `erofs` dentry cache (#356).
+  - Caches unreferenced `overlay` dentries with batched eviction (#358), switches directory and device-map lookups to `RWMutex` (#363), and caches immutable lower `stat` metadata while skipping POSIX ACL lookups (#365).
+  - Reduces `hostfs` small-file open, stat, locking, and `.gvx_meta` host system-call overhead (#359).
+- **Windows `systrap` residency contention and hand-off spinning (`pkg/sentry/platform/systrap`, `pkg/sentry/pgalloc`, `pkg/sentry/fsimpl/cgroup2fs`)** (#354, #364):
+  - Removes Windows residency scan contention that stalled K3s Calico workloads (#354).
+  - Adds CPU pause hints, 1 ms scheduler yields, and zero-spin hand-offs on single-CPU sandboxes in Windows `systrap` (#364).
+
 ## [v0.33.10002026113000] - 2026-12-06
 
 This release exposes runtime tuning knobs for anonymous OCI image volume boot-time copies and removes a background hostfs test flake in `hostfs` call-counting tests.
