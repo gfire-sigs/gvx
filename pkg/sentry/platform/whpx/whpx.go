@@ -430,5 +430,12 @@ func (*Platform) SeccompInfo() platform.SeccompInfo {
 	return platform.StaticSeccompInfo{PlatformName: PlatformName}
 }
 
+// SupportsHostVDSO reports false because Windows Hypervisor Platform
+// partitions expose a partition-local virtual counter epoch that does not
+// match host Rdtsc(). Keeping the guest VDSO parameter page unpopulated routes
+// guest clock_gettime calls cleanly through Sentry timekeeping until guest
+// counter offsetting is synchronized.
+func (*Platform) SupportsHostVDSO() bool { return false }
+
 // kernelPageTables returns the shared kernel page tables.
 func (p *Platform) kernelPageTables() *pagetables.PageTables { return p.kernel.pt }

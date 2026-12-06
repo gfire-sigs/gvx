@@ -863,6 +863,11 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	}).(gvcontext.Context)
 	loadCtx = WithRestoreNetnsHook(loadCtx, nil).(gvcontext.Context)
 
+	// Capture the early boot sample before async page and state loading so
+	// architectures without a fixed counter frequency register can prime VDSO
+	// parameters immediately on restore.
+	clocks := sb.clocksForPlatform(sentrytime.NewPrimedCalibratedClocks(false))
+
 	pagesMetaReader := stateio.NewBufioReadCloser(io.NopCloser(pagesMetaFile))
 	pagesAsyncReader := stateio.NewIOReader(nopCloseReaderAt{pagesFile}, 4<<20, 1024, 4)
 	asyncMFLoader := kernel.NewAsyncMFLoader(pagesMetaReader, pagesAsyncReader, mf, nil, pgalloc.AsyncPagesFileLoadOpts{})
@@ -873,7 +878,6 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		ValidateFileSizes:                  true,
 		ValidateFileModificationTimestamps: true,
 	}
-	clocks := sentrytime.NewCalibratedClocks(false)
 	loadErr := k.LoadFrom(
 		loadCtx,
 		stateReader,

@@ -40,6 +40,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/loader"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netfilter"
@@ -263,6 +264,8 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 	s.mu.Lock()
 	mf := s.memFile
 	s.memFile = nil
+	bootClocks := s.bootClocks
+	s.bootClocks = nil
 	if mf != nil {
 		s.runMemFile = mf
 	}
@@ -272,7 +275,7 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 	}
 
 	hostRAM, _ := hostMemory()
-	k, tk, creds, cleanupNetLog, err := s.initFreshKernel(mf, hostRAM)
+	k, tk, creds, cleanupNetLog, err := s.initFreshKernel(mf, bootClocks, hostRAM)
 	if err != nil {
 		return 1, err
 	}
@@ -325,9 +328,82 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start Sentry kernel")
 }
 
+type hostVDSOCapable interface {
+	SupportsHostVDSO() bool
+}
+
+func platformSupportsHostVDSO(p platform.Platform) bool {
+	if hc, ok := p.(hostVDSOCapable); ok {
+		return hc.SupportsHostVDSO()
+	}
+	return true
+}
+
+func platformHostBlockSize(p platform.Platform) uint64 {
+	if hbp, ok := p.(platform.HostBlockPlatform); ok {
+		return hbp.HostBlockSize()
+	}
+	return 0
+}
+
+// alignVDSOParamPage replaces vdso.ParamPage with a blockSize-aligned
+// blockSize-byte allocation when the platform maps guest memory in host blocks
+// larger than hostarch.PageSize (such as 16 KiB Linux arm64 systrap). Sizing
+// and aligning [vvar] to the host block lets the platform map [vvar] directly
+// with MAP_SHARED instead of copying it into a composite page, avoiding stale
+// parameters and odd-sequence seqlock deadlocks while keeping the parameter
+// block at ParamPage.FileRange().End - 0x1000 immediately before [vdso].
+func alignVDSOParamPage(mf *pgalloc.MemoryFile, vdso *loader.VDSO, blockSize uint64) error {
+	if blockSize <= uint64(hostarch.PageSize) {
+		return nil
+	}
+	if blockSize%uint64(hostarch.PageSize) != 0 || blockSize&(blockSize-1) != 0 {
+		return fmt.Errorf("invalid VDSO param block size %#x", blockSize)
+	}
+	paramPage, err := mf.AllocateAligned(blockSize, blockSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		return fmt.Errorf("allocate aligned VDSO param page (%#x bytes): %w", blockSize, err)
+	}
+	vdso.ParamPage.DecRef(gvcontext.Background())
+	vdso.ParamPage = mm.NewSpecialMappable("[vvar]", mf, paramPage)
+	return nil
+}
+
+// noVDSOClocks wraps a Clocks implementation for platforms whose guest counter
+// does not share the host counter epoch. Update still calibrates the inner
+// clocks for Sentry syscalls while reporting not-ready VDSO parameters so
+// guest [vvar] keeps monotonicReady and realtimeReady cleared.
+type noVDSOClocks struct {
+	inner sentrytime.Clocks
+}
+
+func (c noVDSOClocks) Update(parked bool) sentrytime.UpdateResult {
+	_ = c.inner.Update(parked)
+	return sentrytime.UpdateResult{}
+}
+
+func (c noVDSOClocks) GetTime(id sentrytime.ClockID) (int64, error) {
+	return c.inner.GetTime(id)
+}
+
+func (c noVDSOClocks) MonotonicRawEnabled() bool {
+	return c.inner.MonotonicRawEnabled()
+}
+
+func (noVDSOClocks) TSCSnapshot() (sentrytime.TSCSnapshot, bool) {
+	return sentrytime.TSCSnapshot{}, false
+}
+
+func (s *Sandbox) clocksForPlatform(clocks sentrytime.Clocks) sentrytime.Clocks {
+	if platformSupportsHostVDSO(s.plat) {
+		return clocks
+	}
+	return noVDSOClocks{inner: clocks}
+}
+
 // initFreshKernel initializes a new Sentry kernel, timekeeper, VDSO, network
 // namespace, and VFS registry on top of mf.
-func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, hostRAM uint64) (*kernel.Kernel, *kernel.Timekeeper, *auth.Credentials, func(), error) {
+func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.Clocks, hostRAM uint64) (*kernel.Kernel, *kernel.Timekeeper, *auth.Credentials, func(), error) {
 	k := &kernel.Kernel{
 		Platform:  s.plat,
 		AllowSUID: s.cfg.AllowSUID,
@@ -341,14 +417,18 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, hostRAM uint64) (*kern
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("gvx: prepare VDSO: %w", err)
 	}
+	if err := alignVDSOParamPage(mf, vdso, platformHostBlockSize(s.plat)); err != nil {
+		vdso.Release(gvcontext.Background())
+		return nil, nil, nil, nil, fmt.Errorf("gvx: align VDSO param page: %w", err)
+	}
 
 	tk := kernel.NewTimekeeper()
-	paramsRange, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("gvx: allocate VDSO param page: %w", err)
+	vdsoParams := kernel.NewVDSOParamPage(mf, vdso.ParamsFileRange())
+	clocks := bootClocks
+	if clocks == nil {
+		clocks = sentrytime.NewPrimedCalibratedClocks(false)
 	}
-	vdsoParams := kernel.NewVDSOParamPage(mf, paramsRange)
-	tk.SetClocks(sentrytime.NewCalibratedClocks(false), vdsoParams)
+	tk.SetClocks(s.clocksForPlatform(clocks), vdsoParams)
 
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	rootNetNS, cleanupNetLog := s.initKernelRootNetworkNamespace(k, creds)

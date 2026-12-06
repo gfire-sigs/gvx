@@ -1,0 +1,267 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package time
+
+import (
+	"sync"
+	stdtime "time"
+)
+
+const (
+	// minBootSampleInterval is the shortest span accepted when seeding an
+	// initial frequency on architectures without a fixed counter register.
+	minBootSampleInterval = 2 * stdtime.Millisecond
+
+	// maxBootSampleAge caps the elapsed span between sandbox creation and first
+	// Update accepted for boot-time frequency seeding so long image pulls or
+	// host suspends fall back to normal calibration.
+	maxBootSampleAge = 10 * stdtime.Second
+
+	// minRecalibrationInterval prevents back-to-back Update calls (such as
+	// Timekeeper.endRestore followed microseconds later by Resume unparking)
+	// from running CalibratedClock.Update over a sub-millisecond span.
+	minRecalibrationInterval = 500 * stdtime.Millisecond
+
+	// maxBootRelSpreadDiv caps the allowed relative spread (maxHz-minHz)/minHz
+	// for boot-time frequency seeding at 0.5% (at most ~5 ms drift over the
+	// first 1 s interval, well inside MaxClockError = 250 ms).
+	maxBootRelSpreadDiv = 200
+)
+
+type bootClockSample struct {
+	samp  sample
+	valid bool
+}
+
+// PrimedCalibratedClocks wraps CalibratedClocks so VDSO timekeeping parameters
+// become ready on the initial startup update instead of waiting one full
+// ApproxUpdateInterval (1 s) for two samples. Subsequent updates delegate to
+// CalibratedClock.Update, where errorAdjust maintains monotonic continuity.
+type PrimedCalibratedClocks struct {
+	inner     *CalibratedClocks
+	knownFreq uint64
+
+	bootMu sync.Mutex
+	// +checklocks:bootMu
+	bootMonotonic bootClockSample
+}
+
+// NewPrimedCalibratedClocks constructs a PrimedCalibratedClocks backed by
+// NewCalibratedClocks(monotonicRawEnabled). On architectures without a fixed
+// counter register (amd64), it records a startup monotonic reference sample so
+// the first Update can seed initial parameters if enough time elapsed during
+// sandbox setup.
+func NewPrimedCalibratedClocks(monotonicRawEnabled bool) *PrimedCalibratedClocks {
+	return newPrimedCalibratedClocks(NewCalibratedClocks(monotonicRawEnabled), knownCounterFrequency())
+}
+
+func newPrimedCalibratedClocks(inner *CalibratedClocks, knownFreq uint64) *PrimedCalibratedClocks {
+	p := &PrimedCalibratedClocks{
+		inner:     inner,
+		knownFreq: knownFreq,
+	}
+	if knownFreq == 0 {
+		samp := captureBootSample(inner.monotonic)
+		p.bootMu.Lock()
+		p.bootMonotonic = samp
+		p.bootMu.Unlock()
+	}
+	return p
+}
+
+// +checklocksexclude:c.mu
+func captureBootSample(c *CalibratedClock) bootClockSample {
+	c.mu.Lock()
+	samp, err := c.ref.lowOverheadSample()
+	c.mu.Unlock()
+	if err != nil {
+		return bootClockSample{}
+	}
+	return bootClockSample{samp: samp, valid: true}
+}
+
+// +checklocksexclude:p.bootMu
+func (p *PrimedCalibratedClocks) takeBootMonotonic() bootClockSample {
+	p.bootMu.Lock()
+	b := p.bootMonotonic
+	p.bootMonotonic = bootClockSample{}
+	p.bootMu.Unlock()
+	return b
+}
+
+// Update implements Clocks.Update.
+func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
+	var res UpdateResult
+
+	// Update and prime CLOCK_MONOTONIC first. On architectures without a fixed
+	// counter frequency register, CLOCK_REALTIME and CLOCK_MONOTONIC_RAW share
+	// the same hardware counter and reuse monotonic's validated boot frequency
+	// so wall-clock NTP steps during boot cannot distort realtime frequency.
+	res.Monotonic, res.MonotonicOk = p.updateMonotonic(parked)
+
+	seedFreq := p.knownFreq
+	if seedFreq == 0 && res.MonotonicOk {
+		seedFreq = res.Monotonic.Frequency
+	}
+	res.Realtime, res.RealtimeOk = updateClockWithSeedFreq(p.inner.realtime, parked, seedFreq)
+	if p.inner.monotonicRaw != nil {
+		res.MonotonicRaw, res.MonotonicRawOk = updateClockWithSeedFreq(p.inner.monotonicRaw, parked, seedFreq)
+	}
+	return res
+}
+
+func (p *PrimedCalibratedClocks) updateMonotonic(parked bool) (Parameters, bool) {
+	c := p.inner.monotonic
+	if params, ok, skip := reuseRecentSingleSample(c); skip {
+		return params, ok
+	}
+	params, ok := c.Update(parked)
+	if ok {
+		return params, true
+	}
+	if p.knownFreq > 0 {
+		return primeClockWithKnownFreq(c, p.knownFreq)
+	}
+	b := p.takeBootMonotonic()
+	if !b.valid {
+		return Parameters{}, false
+	}
+	return primeClockFromBootSample(c, b.samp)
+}
+
+func updateClockWithSeedFreq(c *CalibratedClock, parked bool, seedFreq uint64) (Parameters, bool) {
+	if params, ok, skip := reuseRecentSingleSample(c); skip {
+		return params, ok
+	}
+	params, ok := c.Update(parked)
+	if ok || seedFreq == 0 {
+		return params, ok
+	}
+	return primeClockWithKnownFreq(c, seedFreq)
+}
+
+// reuseRecentSingleSample guards a clock holding only one freshly collected
+// sample against back-to-back Update calls separated by less than
+// minRecalibrationInterval (for example Timekeeper.endRestore followed
+// microseconds later by Resume unparking). Running CalibratedClock.Update over
+// a microsecond span can either divide by zero and reset the clock or install
+// a jitter-corrupted frequency when parked is true.
+//
+// +checklocksexclude:c.mu
+func reuseRecentSingleSample(c *CalibratedClock) (params Parameters, ok bool, skip bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.ref.samples) != 1 {
+		return Parameters{}, false, false
+	}
+	newest := c.ref.samples[0]
+	if c.ready && c.params.Frequency > 0 {
+		nowCycles := c.ref.Cycles()
+		if nowCycles < newest.after {
+			return Parameters{}, false, false
+		}
+		elapsedCycles := uint64(nowCycles - newest.after)
+		elapsedNS, mulOK := muldiv64(elapsedCycles, uint64(stdtime.Second.Nanoseconds()), c.params.Frequency)
+		if mulOK && elapsedNS < uint64(minRecalibrationInterval.Nanoseconds()) {
+			return c.params, true, true
+		}
+		return Parameters{}, false, false
+	}
+
+	nowRef, err := c.ref.Syscall()
+	if err == nil && nowRef >= newest.ref && uint64(nowRef-newest.ref) < uint64(minRecalibrationInterval.Nanoseconds()) {
+		return Parameters{}, false, true
+	}
+	return Parameters{}, false, false
+}
+
+// primeClockWithKnownFreq seeds c from its first collected sample and a
+// validated counter frequency (hardware CNTFRQ_EL0 on arm64, or monotonic's
+// validated boot frequency on amd64). The sample remains in c.ref.samples so
+// the next Update refines the clock with errorAdjust without backward jumps.
+//
+// +checklocksexclude:c.mu
+func primeClockWithKnownFreq(c *CalibratedClock, freq uint64) (Parameters, bool) {
+	if freq == 0 {
+		return Parameters{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ready || len(c.ref.samples) != 1 {
+		return c.params, c.ready
+	}
+	newest := c.ref.samples[0]
+	c.params = Parameters{
+		Frequency:  freq,
+		BaseRef:    newest.ref,
+		BaseCycles: newest.after,
+	}
+	c.ready = true
+	return c.params, true
+}
+
+// primeClockFromBootSample seeds c using an earlier startup monotonic sample
+// and the first sample collected by Update when their interval and frequency
+// spread stay inside strict bounds.
+//
+// +checklocksexclude:c.mu
+func primeClockFromBootSample(c *CalibratedClock, boot sample) (Parameters, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ready || len(c.ref.samples) != 1 {
+		return c.params, c.ready
+	}
+	newest := c.ref.samples[0]
+	if newest.before <= boot.after || newest.ref <= boot.ref {
+		return Parameters{}, false
+	}
+	refInterval := uint64(newest.ref - boot.ref)
+	if refInterval < uint64(minBootSampleInterval.Nanoseconds()) || refInterval > uint64(maxBootSampleAge.Nanoseconds()) {
+		return Parameters{}, false
+	}
+	nsPerS := uint64(stdtime.Second.Nanoseconds())
+	minCount := uint64(newest.before - boot.after)
+	maxCount := uint64(newest.after - boot.before)
+	minHz, ok := muldiv64(minCount, nsPerS, refInterval)
+	if !ok || minHz == 0 {
+		return Parameters{}, false
+	}
+	maxHz, ok := muldiv64(maxCount, nsPerS, refInterval)
+	if !ok || maxHz < minHz || maxHz-minHz > minHz/maxBootRelSpreadDiv {
+		return Parameters{}, false
+	}
+	c.params = Parameters{
+		Frequency:  minHz + (maxHz-minHz)/2,
+		BaseRef:    newest.ref,
+		BaseCycles: newest.after,
+	}
+	c.ready = true
+	return c.params, true
+}
+
+// GetTime implements Clocks.GetTime.
+func (p *PrimedCalibratedClocks) GetTime(c ClockID) (int64, error) {
+	return p.inner.GetTime(c)
+}
+
+// MonotonicRawEnabled implements Clocks.MonotonicRawEnabled.
+func (p *PrimedCalibratedClocks) MonotonicRawEnabled() bool {
+	return p.inner.MonotonicRawEnabled()
+}
+
+// TSCSnapshot implements Clocks.TSCSnapshot.
+func (p *PrimedCalibratedClocks) TSCSnapshot() (TSCSnapshot, bool) {
+	return p.inner.TSCSnapshot()
+}
