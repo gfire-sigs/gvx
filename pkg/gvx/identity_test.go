@@ -15,6 +15,8 @@
 package gvx
 
 import (
+	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -54,5 +56,62 @@ func TestHostsWithEntriesOnAnEmptyFile(t *testing.T) {
 	want := netbackend.DefaultGuestIPv4 + "\tbox\n" + netbackend.HostGatewayIPv4 + "\thost.docker.internal\n"
 	if got != want {
 		t.Errorf("hostsWithEntries(nil) = %q, want %q", got, want)
+	}
+}
+
+func TestHostIdentityUser(t *testing.T) {
+	passwd := []byte("root:x:0:0:root:/root:/bin/sh\nme:x:1000:1000::/home/me:/bin/sh\n")
+	tests := []struct {
+		name string
+		id   hostIdentity
+		want execUser
+	}{
+		{"known uid", hostIdentity{uid: 1000, gid: 1000, groups: []uint32{1000, 27, 27, 44}}, execUser{UID: 1000, GID: 1000, Home: "/home/me", ExtraGIDs: []uint32{1000, 27, 44}}},
+		{"unknown uid", hostIdentity{uid: 501, gid: 20}, execUser{UID: 501, GID: 20, Home: "/"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hostExecUser(tc.id, passwd); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("hostExecUser = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHostPermWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		uid  uint32
+		mode HostPermMode
+		warn bool
+	}{
+		{"other user", 1234, HostPermHost, true},
+		{"root", 0, HostPermHost, false},
+		{"host user", 501, HostPermHost, false},
+		{"virtual perms", 1234, HostPermVirtual, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			s := &Sandbox{
+				cfg: Config{
+					Warnings: &out,
+					Mounts:   []Mount{{Kind: MountBind, HostPath: "/h", GuestPath: "/p", PermMode: tc.mode}},
+				},
+				hostIdent: &hostIdentity{uid: 501, gid: 20},
+			}
+			s.warnHostPermUser(tc.uid)
+			got := out.String()
+			if !tc.warn {
+				if got != "" {
+					t.Fatalf("warning = %q, want none", got)
+				}
+				return
+			}
+			for _, part := range []string{"mount /p", "uid 1234", "uid 501", "--user=host"} {
+				if !strings.Contains(got, part) {
+					t.Errorf("warning %q lacks %q", got, part)
+				}
+			}
+		})
 	}
 }

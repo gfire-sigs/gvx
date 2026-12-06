@@ -70,7 +70,7 @@ func execSubcommand(ctx context.Context, args []string, streams cliIO) int {
 		fs.StringVar(&workDir, n, "", "Working directory inside the sandbox")
 	})
 	registerAlias([]string{"u", "user"}, func(n string) {
-		fs.StringVar(&user, n, "", "Guest user[:group] by name or numeric ID")
+		fs.StringVar(&user, n, "", `Guest user[:group] by name or numeric ID; "host" runs as the host user and groups (a guest user named host stays reachable by number)`)
 	})
 	fs.BoolVar(&privileged, "privileged", true, "Pass --privileged=false to drop root capabilities")
 	fs.StringVar(&detachKeys, "detach-keys", "ctrl-p,ctrl-q", "Key sequence for detaching a TTY session (empty disables)")

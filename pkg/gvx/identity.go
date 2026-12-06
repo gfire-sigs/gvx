@@ -16,7 +16,9 @@ package gvx
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	gvcontext "z.gfire.dev/gvx/pkg/context"
@@ -45,8 +47,13 @@ func (s *Sandbox) guestUser(sctx gvcontext.Context, vfsObj *vfs.VirtualFilesyste
 	if err != nil {
 		return execUser{}, nil, err
 	}
-	user, err := resolveExecUser(spec, passwd, group)
-	if err != nil {
+	var user execUser
+	if s.cfg.HostIdentity {
+		if s.hostIdent == nil {
+			return execUser{}, nil, errors.New("gvx: the host identity was not captured")
+		}
+		user = hostExecUser(*s.hostIdent, passwd)
+	} else if user, err = resolveExecUser(spec, passwd, group); err != nil {
 		return execUser{}, nil, fmt.Errorf("gvx: resolve user %q: %w", spec, err)
 	}
 	if user.UID == 0 && user.GID == 0 && len(user.ExtraGIDs) == 0 {
@@ -57,6 +64,88 @@ func (s *Sandbox) guestUser(sctx gvcontext.Context, vfsObj *vfs.VirtualFilesyste
 		extra[i] = auth.KGID(g)
 	}
 	return user, auth.NewUserCredentials(auth.KUID(user.UID), auth.KGID(user.GID), extra, nil, root.UserNamespace), nil
+}
+
+// hostIdentityUser is the user spec of an exec request that names the host
+// identity. The CLI accepts it as --user=host. A guest user of that name stays
+// reachable by number.
+const hostIdentityUser = "host"
+
+// hostIdentity is the identity of the host process: its effective user and
+// group, and its supplementary groups. New reads it before the host lockdown,
+// which does not allow getgroups. It is not part of any checkpoint, and a
+// restore reads it again.
+type hostIdentity struct {
+	uid, gid uint32
+	groups   []uint32
+}
+
+// currentHostIdentity reads the identity of the host process.
+func currentHostIdentity() hostIdentity {
+	id := hostIdentity{uid: uint32(os.Geteuid()), gid: uint32(os.Getegid())}
+	if groups, err := os.Getgroups(); err == nil {
+		for _, g := range groups {
+			id.groups = append(id.groups, uint32(g))
+		}
+	}
+	return id
+}
+
+// hostExecUser returns the guest user for the host identity. The home
+// directory comes from the guest passwd entry of the user ID, or is "/". The
+// supplementary groups are those of the host process without duplicates. The
+// primary group stays in the list when the host lists it, as Linux allows.
+func hostExecUser(id hostIdentity, passwd []byte) execUser {
+	u := execUser{UID: id.uid, GID: id.gid, Home: "/"}
+	for _, e := range parsePasswd(passwd) {
+		if e.uid == id.uid {
+			u.Home = e.home
+			break
+		}
+	}
+	seen := make(map[uint32]bool, len(id.groups))
+	for _, g := range id.groups {
+		if !seen[g] {
+			seen[g] = true
+			u.ExtraGIDs = append(u.ExtraGIDs, g)
+		}
+	}
+	return u
+}
+
+// captureHostIdentity reads the host identity when the sandbox needs it: for
+// HostIdentity, and for the warning about a perms=host mount. It must run
+// before the host lockdown.
+func (s *Sandbox) captureHostIdentity() {
+	if !s.cfg.HostIdentity && s.hostPermMount() == "" {
+		return
+	}
+	id := currentHostIdentity()
+	s.hostIdent = &id
+}
+
+// hostPermMount returns the guest path of the first mount with
+// perms=host, or "".
+func (s *Sandbox) hostPermMount() string {
+	for _, m := range s.cfg.mountList() {
+		if m.PermMode == HostPermHost {
+			return m.GuestPath
+		}
+	}
+	return ""
+}
+
+// warnHostPermUser writes one line to Config.Warnings when a mount with
+// perms=host meets a guest user that differs from the host user. Such a
+// user is "other" for the files of the host user, so the Sentry denies access
+// that the host would grant. Root passes every check of the Sentry, and the
+// host decides.
+func (s *Sandbox) warnHostPermUser(uid uint32) {
+	mount := s.hostPermMount()
+	if mount == "" || s.hostIdent == nil || s.cfg.Warnings == nil || uid == 0 || uid == s.hostIdent.uid {
+		return
+	}
+	_, _ = fmt.Fprintf(s.cfg.Warnings, "gvx: mount %s uses perms=host but the guest runs as uid %d; files owned by uid %d will be treated as another user's. Use --user=host.\n", mount, uid, s.hostIdent.uid)
 }
 
 // writeGuestHostFiles makes /etc/hostname and /etc/hosts agree with the

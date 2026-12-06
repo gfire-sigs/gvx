@@ -105,8 +105,13 @@ func (s *Sandbox) resolveExecCredentials(
 	if err != nil {
 		return execUser{}, nil, err
 	}
-	user, err := resolveExecUser(spec, passwd, group)
-	if err != nil {
+	var user execUser
+	if userSpec == hostIdentityUser || userSpec == "" && s.cfg.HostIdentity {
+		if s.hostIdent == nil {
+			return execUser{}, nil, control.NewErrorf(control.CodeInvalidArgument, "user %q needs Config.HostIdentity or a mount with perms=host", hostIdentityUser)
+		}
+		user = hostExecUser(*s.hostIdent, passwd)
+	} else if user, err = resolveExecUser(spec, passwd, group); err != nil {
 		return execUser{}, nil, control.NewErrorf(control.CodeInvalidArgument, "resolve user %q: %v", spec, err)
 	}
 	extra := make([]auth.KGID, len(user.ExtraGIDs))

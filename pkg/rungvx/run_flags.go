@@ -280,7 +280,7 @@ func (f *sandboxFlagValues) registerIdentityAndEnvFlags(fs *flag.FlagSet, defs f
 		fs.StringVar(&f.entrypoint, "entrypoint", "", "Replace the image entrypoint; an empty value clears it")
 	}
 	registerAlias([]string{"u", "user"}, func(n string) {
-		fs.StringVar(&f.user, n, "", "Run as user[:group], by name or number")
+		fs.StringVar(&f.user, n, "", `Run as user[:group], by name or number; "host" runs as the host user and groups (a guest user named host stays reachable by number)`)
 	})
 	fs.StringVar(&f.umask, "umask", "", "Initial guest umask in octal (e.g. 0002 or 0022) or \"host\" to inherit the host process umask")
 	registerAlias([]string{"h", "hostname"}, func(n string) {
@@ -544,6 +544,13 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		umaskPtr = &mask
 	}
 
+	// The exact value "host" runs the guest as the host user. Any other value,
+	// "host:host" included, is a guest user specification.
+	guestUser, hostIdentity := strings.TrimSpace(f.user), false
+	if guestUser == "host" {
+		guestUser, hostIdentity = "", true
+	}
+
 	warningsOut := stderr
 	stderrOut := stderr
 	if f.autoPublish && stderr != nil {
@@ -586,7 +593,8 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		HostCACerts:            f.hostCACerts,
 		WorkDir:                strings.TrimSpace(f.workDir),
 		Envv:                   envv,
-		User:                   strings.TrimSpace(f.user),
+		User:                   guestUser,
+		HostIdentity:           hostIdentity,
 		Umask:                  umaskPtr,
 		Hostname:               strings.TrimSpace(f.hostname),
 		Name:                   strings.TrimSpace(f.name),
