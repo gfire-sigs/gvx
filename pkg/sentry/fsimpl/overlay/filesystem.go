@@ -91,17 +91,17 @@ func (fs *filesystem) renameMuRUnlockAndCheckDrop(ctx context.Context, dsp **[]*
 	}
 	ds := **dsp
 	// Only go through calling dentry.checkDropLocked() (which requires
-	// re-locking renameMu) if we actually have any dentries with zero refs.
-	checkAny := false
-	for i := range ds {
-		if ds[i].refs.Load() == 0 {
-			checkAny = true
-			break
+	// re-locking renameMu) for dentries that tryCacheUnused could not cache
+	// under the leaf dentryCache mutex.
+	var needLock []*dentry
+	for _, d := range ds {
+		if d.refs.Load() == 0 && !fs.tryCacheUnused(d) {
+			needLock = append(needLock, d)
 		}
 	}
-	if checkAny {
+	if len(needLock) > 0 {
 		fs.renameMu.NestedLock(idx)
-		for _, d := range ds {
+		for _, d := range needLock {
 			d.checkDropLocked(ctx)
 		}
 		fs.renameMu.NestedUnlock(idx)
