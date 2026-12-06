@@ -17,7 +17,10 @@ package overlay
 import (
 	"bytes"
 	goContext "context"
+	"fmt"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -35,12 +38,11 @@ import (
 )
 
 type testUniqueIDProvider struct {
-	next uint64
+	next atomic.Uint64
 }
 
 func (p *testUniqueIDProvider) UniqueID() uint64 {
-	p.next++
-	return p.next
+	return p.next.Add(1)
 }
 
 func newSavableOverlayContext(t *testing.T, mf *pgalloc.MemoryFile, creds *auth.Credentials) (gvcontext.Context, goContext.Context) {
@@ -573,5 +575,244 @@ func TestOverlaySaveLoadPreservesNoxattrState(t *testing.T) {
 				t.Fatalf("post-restore RenameAt(pure_upper -> merged_parent) = %v, want EXDEV", gotPureErr)
 			}
 		})
+	}
+}
+
+type atomicIDContext struct {
+	gvcontext.Context
+	next *atomic.Uint64
+}
+
+func (c atomicIDContext) Value(key any) any {
+	if key == uniqueid.CtxGlobalUniqueID {
+		return c.next.Add(1)
+	}
+	return c.Context.Value(key)
+}
+
+func TestOverlayUnusedCacheEvictionAndConcurrentWatchRemoval(t *testing.T) {
+	mf := newSavableMemoryFile(t)
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	baseCtx, _ := newSavableOverlayContext(t, mf, creds)
+
+	var vfsObj vfs.VirtualFilesystem
+	if err := vfsObj.Init(baseCtx); err != nil {
+		t.Fatalf("VirtualFilesystem.Init: %v", err)
+	}
+	defer vfsObj.Release(baseCtx)
+	vfsObj.MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+	lowerRoot := mountDisconnectedRoot(t, baseCtx, &vfsObj, creds, tmpfs.Name, &vfs.MountOptions{})
+	defer lowerRoot.DecRef(baseCtx)
+	upperRoot := mountDisconnectedRoot(t, baseCtx, &vfsObj, creds, tmpfs.Name, &vfs.MountOptions{})
+	defer upperRoot.DecRef(baseCtx)
+
+	if err := vfsObj.MkdirAt(baseCtx, creds, &vfs.PathOperation{
+		Root:  lowerRoot,
+		Start: lowerRoot,
+		Path:  fspath.Parse("sub"),
+	}, &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+		t.Fatalf("MkdirAt(lower sub): %v", err)
+	}
+	if err := vfsObj.MkdirAt(baseCtx, creds, &vfs.PathOperation{
+		Root:  upperRoot,
+		Start: upperRoot,
+		Path:  fspath.Parse("sub"),
+	}, &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+		t.Fatalf("MkdirAt(upper sub): %v", err)
+	}
+	const (
+		totalFiles  = 64
+		hotWatched  = 20
+		unlinkCount = 16
+	)
+	for i := range totalFiles {
+		name := fmt.Sprintf("sub/f%03d.txt", i)
+		fd, err := vfsObj.OpenAt(baseCtx, creds, &vfs.PathOperation{
+			Root:  lowerRoot,
+			Start: lowerRoot,
+			Path:  fspath.Parse(name),
+		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o644})
+		if err != nil {
+			t.Fatalf("OpenAt(%s): %v", name, err)
+		}
+		fd.DecRef(baseCtx)
+	}
+	for i := range unlinkCount {
+		name := fmt.Sprintf("sub/u%02d.txt", i)
+		fd, err := vfsObj.OpenAt(baseCtx, creds, &vfs.PathOperation{
+			Root:  upperRoot,
+			Start: upperRoot,
+			Path:  fspath.Parse(name),
+		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o644})
+		if err != nil {
+			t.Fatalf("OpenAt(%s): %v", name, err)
+		}
+		fd.DecRef(baseCtx)
+	}
+
+	lowerRef := lowerRoot
+	lowerRef.IncRef()
+	upperRef := upperRoot
+	upperRef.IncRef()
+	mntns, err := vfsObj.NewMountNamespace(baseCtx, creds, "", Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			InternalData: FilesystemOptions{
+				UpperRoot:  upperRef,
+				LowerRoots: []vfs.VirtualDentry{lowerRef},
+			},
+		},
+	}, nil)
+	if err != nil {
+		lowerRef.DecRef(baseCtx)
+		upperRef.DecRef(baseCtx)
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	ctx := atomicIDContext{
+		Context: vfs.WithMountNamespace(baseCtx, mntns),
+		next:    new(atomic.Uint64),
+	}
+	root := mntns.Root(ctx)
+	ovFS := root.Mount().Filesystem().Impl().(*filesystem)
+	ovFS.unused.mu.Lock()
+	ovFS.unused.maxLen = 16
+	ovFS.unused.mu.Unlock()
+
+	pop := func(p string) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(p)}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	var failed atomic.Bool
+	reportErr := func(err error) {
+		if failed.CompareAndSwap(false, true) {
+			errCh <- err
+		}
+	}
+
+	// 4 lookup/open workers driving tryCacheUnused, batch eviction, and revivals.
+	for w := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := range 120 {
+				idx := (id*17 + iter) % totalFiles
+				name := fmt.Sprintf("sub/f%03d.txt", idx)
+				if _, err := vfsObj.StatAt(ctx, creds, pop(name), &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS}); err != nil {
+					reportErr(fmt.Errorf("StatAt(%s): %w", name, err))
+					return
+				}
+				fd, err := vfsObj.OpenAt(ctx, creds, pop(name), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+				if err != nil {
+					reportErr(fmt.Errorf("OpenAt(%s): %w", name, err))
+					return
+				}
+				fd.DecRef(ctx)
+				// Also probe scratch files being unlinked concurrently.
+				uName := fmt.Sprintf("sub/u%02d.txt", iter%unlinkCount)
+				_, _ = vfsObj.StatAt(ctx, creds, pop(uName), &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
+			}
+		}(w)
+	}
+
+	// 4 watch workers racing GetDentryAt/AddWatch/DecRef against RmWatch and
+	// Inotify.Release on the same hot files so DecRef(0) races watch removal.
+	for w := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := range 60 {
+				inFD, err := vfs.NewInotifyFD(ctx, &vfsObj, linux.O_NONBLOCK)
+				if err != nil {
+					reportErr(fmt.Errorf("NewInotifyFD: %w", err))
+					return
+				}
+				ino := inFD.Impl().(*vfs.Inotify)
+				idx := (id*5 + iter) % hotWatched
+				name := fmt.Sprintf("sub/f%03d.txt", idx)
+				vd, err := vfsObj.GetDentryAt(ctx, creds, pop(name), &vfs.GetDentryOptions{})
+				if err != nil {
+					inFD.DecRef(ctx)
+					reportErr(fmt.Errorf("GetDentryAt(%s): %w", name, err))
+					return
+				}
+				wd := ino.AddWatch(vd.Dentry(), linux.IN_ATTRIB|linux.IN_DELETE_SELF)
+				// Drop dentry ref while watched, then remove watch via RmWatch on
+				// even iterations or Inotify.Release on odd iterations.
+				vd.DecRef(ctx)
+				if iter%2 == 0 {
+					if err := ino.RmWatch(ctx, wd); err != nil {
+						inFD.DecRef(ctx)
+						reportErr(fmt.Errorf("RmWatch(%s): %w", name, err))
+						return
+					}
+				}
+				inFD.DecRef(ctx)
+			}
+		}(w)
+	}
+
+	// Unlink worker deleting scratch files while readers probe them.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range unlinkCount {
+			name := fmt.Sprintf("sub/u%02d.txt", i)
+			if err := vfsObj.UnlinkAt(ctx, creds, pop(name)); err != nil {
+				reportErr(fmt.Errorf("UnlinkAt(%s): %w", name, err))
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Cache length must stay bounded after concurrent eviction.
+	ovFS.unused.mu.Lock()
+	cachedLen := ovFS.unused.len
+	ovFS.unused.mu.Unlock()
+	if cachedLen > 16 {
+		t.Fatalf("fs.unused.len = %d, want <= 16", cachedLen)
+	}
+
+	// PrepareSave must drain every zero-ref unwatched dentry with zero orphans
+	// left behind in parent.children.
+	if err := ovFS.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
+		t.Fatalf("PrepareSave: %v", err)
+	}
+	ovFS.unused.mu.Lock()
+	postSaveLen := ovFS.unused.len
+	ovFS.unused.mu.Unlock()
+	if postSaveLen != 0 {
+		t.Fatalf("fs.unused.len after PrepareSave = %d, want 0", postSaveLen)
+	}
+
+	rootD := root.Dentry().Impl().(*dentry)
+	ovFS.renameMu.NestedRLock(ovFS.renameLockIndex())
+	rootD.dirMu.NestedLock(rootD.dirLockIndex(dirLockD1))
+	if len(rootD.children) != 0 {
+		names := make([]string, 0, len(rootD.children))
+		for k, child := range rootD.children {
+			names = append(names, fmt.Sprintf("%s(refs=%d,watches=%d)", k, child.refs.Load(), child.watches.Size()))
+		}
+		rootD.dirMu.NestedUnlock(rootD.dirLockIndex(dirLockD1))
+		ovFS.renameMu.NestedRUnlock(ovFS.renameLockIndex())
+		t.Fatalf("orphaned dentries left under overlay root after PrepareSave: %v", names)
+	}
+	rootD.dirMu.NestedUnlock(rootD.dirLockIndex(dirLockD1))
+	ovFS.renameMu.NestedRUnlock(ovFS.renameLockIndex())
+
+	// Unmounting the mount namespace must drop all overlay references cleanly
+	// down to root.refs == -1 (zero leaked dentries).
+	root.DecRef(ctx)
+	mntns.DecRef(ctx)
+	if got := rootD.refs.Load(); got != -1 {
+		t.Fatalf("overlay root refs after unmount = %d, want -1 (leaked dentry)", got)
 	}
 }

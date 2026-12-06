@@ -929,6 +929,9 @@ func (d *dentry) DecRef(ctx context.Context) {
 		refs.LogDecRef(d, r)
 	}
 	if r == 0 {
+		if d.fs.tryCacheUnused(d) {
+			return
+		}
 		idx := d.fs.renameLockIndex()
 		d.fs.renameMu.NestedLock(idx)
 		d.checkDropLocked(ctx)
@@ -982,16 +985,23 @@ func (d *dentry) checkDropLocked(ctx context.Context) {
 //   - d.fs.renameMu must be locked for writing.
 //   - d.refs == 0.
 func (d *dentry) destroyLocked(ctx context.Context) {
+	// Transition d.refs to -1 and unlink from fs.unused atomically under
+	// fs.unused.mu so a concurrent tryCacheUnused cannot re-insert d after it
+	// has been marked destroyed.
+	d.fs.unused.mu.Lock()
 	switch d.refs.Load() {
 	case 0:
 		// Mark the dentry destroyed.
 		d.refs.Store(-1)
 	case -1:
+		d.fs.unused.mu.Unlock()
 		panic("overlay.dentry.destroyLocked() called on already destroyed dentry")
 	default:
+		d.fs.unused.mu.Unlock()
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
-	d.fs.unused.remove(d)
+	d.fs.unused.removeLocked(d)
+	d.fs.unused.mu.Unlock()
 
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)
