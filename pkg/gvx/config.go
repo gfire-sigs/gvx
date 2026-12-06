@@ -56,6 +56,9 @@ const (
 	// It runs on Windows and Linux. macOS runs on Hypervisor.framework only, so
 	// New returns ErrPlatformUnavailable there.
 	PlatformSystrap PlatformType = "systrap"
+	// PlatformKVM selects the upstream gVisor KVM platform on Linux. It needs
+	// read and write access to /dev/kvm and performs best on bare metal.
+	PlatformKVM PlatformType = "kvm"
 )
 
 // NetworkMode selects the Netstack egress backend.
@@ -702,7 +705,7 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 		}
 	}
 	switch c.Platform {
-	case PlatformAuto, PlatformWHPX, PlatformHVF, PlatformSystrap:
+	case PlatformAuto, PlatformWHPX, PlatformHVF, PlatformSystrap, PlatformKVM:
 	default:
 		return fmt.Errorf("%w: unsupported platform %q", ErrInvalidConfig, c.Platform)
 	}

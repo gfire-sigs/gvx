@@ -392,6 +392,8 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 			}
 		}
 		return p, err
+	case PlatformKVM:
+		return single(openKVM)
 	case PlatformAuto:
 		return openPlatformAuto(runtime.GOOS, hardware, openSystrap, allowUnconfinedSystrap)
 	default:
@@ -783,7 +785,7 @@ func securityPostureFor(goos, platName string, lockdown hostlockdown.Status) Sec
 		Lockdown: lockdown,
 	}
 	switch platName {
-	case "whpx", "hvf":
+	case "whpx", "hvf", "kvm":
 		posture.SyscallIsolation = SyscallIsolationHardware
 		posture.HardwareOrKernelSyscallIsolation = true
 	case "systrap":

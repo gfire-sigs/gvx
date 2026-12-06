@@ -96,7 +96,7 @@ func TestConfigNormalizeRejectsInvalid(t *testing.T) {
 		name string
 		cfg  Config
 	}{
-		{"unknown platform", Config{Platform: "kvm"}},
+		{"unknown platform", Config{Platform: "bogus"}},
 		{"unknown network mode", Config{NetworkMode: "bridge"}},
 		{"unknown architecture", Config{Architecture: "riscv64"}},
 		{"foreign architecture on hardware backend", Config{Platform: PlatformAuto, Architecture: otherArch()}},

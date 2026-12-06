@@ -78,8 +78,8 @@ func TestRunFlagsBackendAndPlatformOrthogonality(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"unknown backend", []string{"--backend=kvm", "-image=x"}, "--backend"},
-		{"unknown platform backend", []string{"--platform=kvm", "-image=x"}, "--platform"},
+		{"unknown backend", []string{"--backend=bogus", "-image=x"}, "--backend"},
+		{"unknown platform backend", []string{"--platform=bogus", "-image=x"}, "--platform"},
 		{"conflicting backend and platform", []string{"--platform=whpx", "--backend=systrap", "-image=x"}, "conflicts"},
 		{"conflicting arch and platform", []string{"-arch=amd64", "--platform=linux/arm64", "-image=x"}, "conflicts"},
 		{"dangling value flag before double dash", []string{"-p", "--", "alpine:3.20"}, "flag needs an argument"},

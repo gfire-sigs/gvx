@@ -65,10 +65,10 @@ func expandShortClusters(args []string) []string {
 
 func parseBackend(v string) (gvx.PlatformType, error) {
 	switch b := gvx.PlatformType(strings.ToLower(strings.TrimSpace(v))); b {
-	case gvx.PlatformAuto, gvx.PlatformWHPX, gvx.PlatformHVF, gvx.PlatformSystrap:
+	case gvx.PlatformAuto, gvx.PlatformWHPX, gvx.PlatformHVF, gvx.PlatformSystrap, gvx.PlatformKVM:
 		return b, nil
 	default:
-		return "", fmt.Errorf("unsupported execution backend %q (want auto, whpx, hvf, or systrap)", v)
+		return "", fmt.Errorf("unsupported execution backend %q (want auto, whpx, hvf, systrap, or kvm)", v)
 	}
 }
 
