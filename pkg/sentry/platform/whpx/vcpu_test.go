@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"z.gfire.dev/gvx/pkg/sentry/platform"
 )
 
 // limitVPs shrinks the processor pool of a fresh platform to n processors.
@@ -529,5 +531,720 @@ func TestAcquireWaiterRetriesIndexAfterFailedCreation(t *testing.T) {
 	}
 	if r2.v.index != uint32(base) {
 		t.Fatalf("retried processor index = %d, want %d", r2.v.index, base)
+	}
+}
+
+func waitForWaiters(t *testing.T, p *Platform, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		p.mu.Lock()
+		got := p.waiters
+		p.mu.Unlock()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waiters = %d, want %d within 10s", got, want)
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestAcquireDirectHandoffFIFO(t *testing.T) {
+	fb := newFakeBackend()
+	p := newTestPlatform(t, fb, Options{})
+	limitVPs(p, 2)
+
+	v0, err := p.acquire(newContext(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, err := p.acquire(newContext(p))
+	if err != nil {
+		p.release(v0)
+		t.Fatal(err)
+	}
+	held := map[*vcpu]bool{v0: true, v1: true}
+	release := func(v *vcpu) {
+		delete(held, v)
+		p.release(v)
+	}
+
+	type res struct {
+		v   *vcpu
+		err error
+	}
+	ch := make([]chan res, 3)
+	ctxs := []*Context{newContext(p), newContext(p), newContext(p)}
+	done := make([]bool, 3)
+	for i := range ch {
+		ch[i] = make(chan res, 1)
+		go func(i int, c *Context) {
+			v, err := p.acquireForAS(c, 1)
+			ch[i] <- res{v: v, err: err}
+		}(i, ctxs[i])
+		waitForWaiters(t, p, i+1)
+	}
+	defer func() {
+		for i, c := range ctxs {
+			if !done[i] {
+				c.NotifyInterrupt()
+			}
+		}
+		for i := range ch {
+			if done[i] {
+				continue
+			}
+			if r := <-ch[i]; r.v != nil {
+				held[r.v] = true
+			}
+		}
+		for v := range held {
+			p.release(v)
+		}
+	}()
+
+	release(v0)
+	select {
+	case r := <-ch[0]:
+		done[0] = true
+		if r.v != nil {
+			held[r.v] = true
+		}
+		if r.err != nil || r.v != v0 {
+			t.Fatalf("waiter 0 got (%v, %v), want v0", r.v, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter 0 did not receive v0")
+	}
+
+	release(v1)
+	select {
+	case r := <-ch[1]:
+		done[1] = true
+		if r.v != nil {
+			held[r.v] = true
+		}
+		if r.err != nil || r.v != v1 {
+			t.Fatalf("waiter 1 got (%v, %v), want v1", r.v, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter 1 did not receive v1")
+	}
+
+	release(v0)
+	select {
+	case r := <-ch[2]:
+		done[2] = true
+		if r.v != nil {
+			held[r.v] = true
+		}
+		if r.err != nil || r.v != v0 {
+			t.Fatalf("waiter 2 got (%v, %v), want v0", r.v, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter 2 did not receive v0")
+	}
+}
+
+func TestAcquireWaiterNotStarvedByFastBargeIn(t *testing.T) {
+	fb := newFakeBackend()
+	p := newTestPlatform(t, fb, Options{})
+	limitVPs(p, 2)
+
+	// Pre-create both VPs so all goroutines compete in the steady-state pool.
+	init0, err := p.acquire(newContext(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	init1, err := p.acquire(newContext(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.release(init0)
+	p.release(init1)
+
+	var stop atomic.Bool
+	var callerAcqs atomic.Int64
+	var started sync.WaitGroup
+	var callers sync.WaitGroup
+	for range 2 {
+		started.Add(1)
+		callers.Add(1)
+		c := newContext(p)
+		go func() {
+			defer callers.Done()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			first := true
+			for !stop.Load() {
+				v, err := p.acquireForAS(c, 1)
+				if err != nil {
+					t.Errorf("caller acquire: %v", err)
+					return
+				}
+				c.lastVP = v
+				if first {
+					started.Done()
+					first = false
+				}
+				// Hold the vCPU briefly outside p.mu, matching a fast guest
+				// syscall run (~15us), so p.mu stays uncontended and release
+				// followed immediately by acquire exercises barge-in behavior.
+				until := time.Now().Add(15 * time.Microsecond)
+				for time.Now().Before(until) {
+				}
+				callerAcqs.Add(1)
+				p.release(v)
+			}
+		}()
+	}
+	started.Wait()
+
+	const wantRounds = 200
+	toggler := newContext(p)
+	var waitedCallerAcqs atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		for range wantRounds {
+			// Measure caller acquisitions strictly while toggler is waiting
+			// inside acquireForAS so host OS preemption outside acquireForAS
+			// cannot skew the fairness check on busy CI runners.
+			before := callerAcqs.Load()
+			v, err := p.acquireForAS(toggler, 1)
+			waitedCallerAcqs.Add(callerAcqs.Load() - before)
+			if err != nil {
+				t.Errorf("toggler acquire: %v", err)
+				return
+			}
+			toggler.lastVP = v
+			p.release(v)
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		stop.Store(true)
+		callers.Wait()
+		t.Fatalf("toggler starved for 5s (callers completed %d acquisitions)", callerAcqs.Load())
+	}
+	stop.Store(true)
+	callers.Wait()
+
+	delta := waitedCallerAcqs.Load()
+	// With 2 callers and 1 toggler sharing 2 VPs in FIFO handoff, callers must
+	// not barge ahead by orders of magnitude while the toggler waits.
+	if delta > wantRounds*25 {
+		t.Fatalf("callers completed %d acquisitions while toggler waited across %d rounds (ratio %.1fx > 25x): barge-in starvation",
+			delta, wantRounds, float64(delta)/float64(wantRounds))
+	}
+}
+
+func TestAcquireWaiterInterruptUnlinksFromMiddle(t *testing.T) {
+	fb := newFakeBackend()
+	p := newTestPlatform(t, fb, Options{})
+	limitVPs(p, 1)
+
+	v0, err := p.acquire(newContext(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := map[*vcpu]bool{v0: true}
+	release := func(v *vcpu) {
+		delete(held, v)
+		p.release(v)
+	}
+
+	type res struct {
+		v   *vcpu
+		err error
+	}
+	ctxs := []*Context{newContext(p), newContext(p), newContext(p)}
+	ch := make([]chan res, 3)
+	done := make([]bool, 3)
+	for i, c := range ctxs {
+		ch[i] = make(chan res, 1)
+		go func(i int, c *Context) {
+			v, err := p.acquireForAS(c, 1)
+			ch[i] <- res{v: v, err: err}
+		}(i, c)
+		waitForWaiters(t, p, i+1)
+	}
+	defer func() {
+		for i, c := range ctxs {
+			if !done[i] {
+				c.NotifyInterrupt()
+			}
+		}
+		for i := range ch {
+			if done[i] {
+				continue
+			}
+			if r := <-ch[i]; r.v != nil {
+				held[r.v] = true
+			}
+		}
+		for v := range held {
+			p.release(v)
+		}
+	}()
+
+	ctxs[1].NotifyInterrupt()
+	select {
+	case r := <-ch[1]:
+		done[1] = true
+		if r.v != nil {
+			held[r.v] = true
+		}
+		if !errors.Is(r.err, platform.ErrContextInterrupt) || r.v != nil {
+			t.Fatalf("interrupted waiter = (%v, %v), want (nil, ErrContextInterrupt)", r.v, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("interrupted middle waiter did not return")
+	}
+	waitForWaiters(t, p, 2)
+
+	release(v0)
+	r0 := <-ch[0]
+	done[0] = true
+	if r0.v != nil {
+		held[r0.v] = true
+	}
+	if r0.err != nil || r0.v != v0 {
+		t.Fatalf("waiter 0 got (%v, %v), want v0", r0.v, r0.err)
+	}
+	release(v0)
+	r2 := <-ch[2]
+	done[2] = true
+	if r2.v != nil {
+		held[r2.v] = true
+	}
+	if r2.err != nil || r2.v != v0 {
+		t.Fatalf("waiter 2 got (%v, %v), want v0", r2.v, r2.err)
+	}
+}
+
+func TestAcquireHandoffEvictsFPOutsidePlatformMutex(t *testing.T) {
+	fb := newFakeBackend()
+	p := newTestPlatform(t, fb, Options{})
+	limitVPs(p, 2)
+
+	owner := newContext(p)
+	bystander := newContext(p)
+	waiter := newContext(p)
+
+	v0, err := p.acquire(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, err := p.acquire(bystander)
+	if err != nil {
+		p.release(v0)
+		t.Fatal(err)
+	}
+	v0Released := false
+	v1Released := false
+	defer func() {
+		if !v0Released {
+			p.release(v0)
+		}
+		if !v1Released {
+			p.release(v1)
+		}
+	}()
+
+	owner.fpVP.Store(v0)
+	owner.fpWhere.Store(uint32(fpOnVP))
+	p.mu.Lock()
+	v0.fpOwner = owner
+	p.mu.Unlock()
+
+	waiterDone := make(chan *vcpu, 1)
+	go func() {
+		v, err := p.acquire(waiter)
+		if err != nil {
+			t.Errorf("waiter acquire: %v", err)
+			waiterDone <- nil
+			return
+		}
+		waiterDone <- v
+	}()
+	waitForWaiters(t, p, 1)
+
+	inEvict := make(chan struct{})
+	releaseEvict := make(chan struct{})
+	var unblockOnce sync.Once
+	unblockEvict := func() { unblockOnce.Do(func() { close(releaseEvict) }) }
+	defer unblockEvict()
+	var blockedOnce atomic.Bool
+	blockHook := func(index uint32) error {
+		if index == v0.index && blockedOnce.CompareAndSwap(false, true) {
+			close(inEvict)
+			<-releaseEvict
+		}
+		return nil
+	}
+	if p.arm64 {
+		fb.getErr = blockHook
+	} else {
+		v0.xsaveCurrent = false
+		fb.onGetXsave = blockHook
+	}
+
+	releaseDone := make(chan struct{})
+	v0Released = true
+	go func() {
+		defer close(releaseDone)
+		p.release(v0)
+	}()
+
+	select {
+	case <-inEvict:
+	case <-time.After(5 * time.Second):
+		unblockEvict()
+		<-releaseDone
+		if got := <-waiterDone; got != nil {
+			p.release(got)
+		}
+		t.Fatal("release handoff did not enter owner.evictLocked(v0)")
+	}
+
+	// While owner's release handoff is blocked inside readFP(v0), bystander
+	// must be able to release and re-acquire v1 without blocking on p.mu.
+	bystanderDone := make(chan error, 1)
+	v1Released = true
+	go func() {
+		p.release(v1)
+		v, err := p.acquire(bystander)
+		if err != nil {
+			bystanderDone <- err
+			return
+		}
+		p.release(v)
+		bystanderDone <- nil
+	}()
+	select {
+	case err := <-bystanderDone:
+		if err != nil {
+			unblockEvict()
+			<-releaseDone
+			if got := <-waiterDone; got != nil {
+				p.release(got)
+			}
+			t.Fatalf("bystander release/acquire failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		unblockEvict()
+		<-releaseDone
+		if got := <-waiterDone; got != nil {
+			p.release(got)
+		}
+		t.Fatal("bystander blocked on Platform.mu during handoff FP eviction")
+	}
+
+	unblockEvict()
+	<-releaseDone
+	got := <-waiterDone
+	if got != nil {
+		defer p.release(got)
+	}
+	if got != v0 {
+		t.Fatalf("waiter got %v, want v0", got)
+	}
+	if fpWhere(owner.fpWhere.Load()) != fpSaved {
+		t.Errorf("owner fpWhere = %d, want fpSaved", owner.fpWhere.Load())
+	}
+}
+
+func TestAcquireHandoffRespectsCloseDuringEvict(t *testing.T) {
+	fb := newFakeBackend()
+	p, err := newPlatform(fb, testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	limitVPs(p, 1)
+
+	owner := newContext(p)
+	waiter1 := newContext(p)
+	waiter2 := newContext(p)
+
+	v0, err := p.acquire(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.fpVP.Store(v0)
+	owner.fpWhere.Store(uint32(fpOnVP))
+	p.mu.Lock()
+	v0.fpOwner = owner
+	p.mu.Unlock()
+
+	err1 := make(chan error, 1)
+	go func() {
+		v, err := p.acquire(waiter1)
+		if v != nil {
+			p.release(v)
+		}
+		err1 <- err
+	}()
+	waitForWaiters(t, p, 1)
+
+	err2 := make(chan error, 1)
+	go func() {
+		v, err := p.acquire(waiter2)
+		if v != nil {
+			p.release(v)
+		}
+		err2 <- err
+	}()
+	waitForWaiters(t, p, 2)
+
+	inEvict := make(chan struct{})
+	releaseEvict := make(chan struct{})
+	var blockedOnce atomic.Bool
+	blockHook := func(index uint32) error {
+		if index == v0.index && blockedOnce.CompareAndSwap(false, true) {
+			close(inEvict)
+			<-releaseEvict
+		}
+		return nil
+	}
+	if p.arm64 {
+		fb.getErr = blockHook
+	} else {
+		v0.xsaveCurrent = false
+		fb.onGetXsave = blockHook
+	}
+
+	releaseDone := make(chan struct{})
+	go func() {
+		defer close(releaseDone)
+		p.release(v0)
+	}()
+	<-inEvict
+
+	closeErr := make(chan error, 1)
+	go func() {
+		closeErr <- p.Close()
+	}()
+
+	// waiter2 is still queued and must return errClosed immediately.
+	select {
+	case err := <-err2:
+		if !errors.Is(err, errClosed) {
+			close(releaseEvict)
+			t.Fatalf("waiter2 = %v, want errClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(releaseEvict)
+		t.Fatal("queued waiter2 did not wake on Close")
+	}
+
+	// Close must wait for v0 to finish handoff and release.
+	select {
+	case err := <-closeErr:
+		close(releaseEvict)
+		t.Fatalf("Close returned %v while handoff eviction was still in flight", err)
+	default:
+	}
+
+	close(releaseEvict)
+	<-releaseDone
+	if err := <-err1; !errors.Is(err, errClosed) {
+		t.Fatalf("waiter1 = %v, want errClosed", err)
+	}
+	if err := <-closeErr; err != nil {
+		t.Fatalf("Close = %v, want nil", err)
+	}
+}
+
+func TestAcquireReleaseDoesNotBargeAheadOfQueuedWaiter(t *testing.T) {
+	fb := newFakeBackend()
+	p := newTestPlatform(t, fb, Options{})
+	limitVPs(p, 1)
+
+	caller := newContext(p)
+	waiter := newContext(p)
+
+	v0, err := p.acquireForAS(caller, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller.lastVP = v0
+
+	waiterGot := make(chan *vcpu, 1)
+	waiterRelease := make(chan struct{})
+	var releaseWaiterOnce sync.Once
+	unblockWaiter := func() { releaseWaiterOnce.Do(func() { close(waiterRelease) }) }
+	waiterDone := make(chan struct{})
+	go func() {
+		defer close(waiterDone)
+		v, err := p.acquireForAS(waiter, 1)
+		if err != nil {
+			t.Errorf("waiter acquire: %v", err)
+			waiterGot <- nil
+			return
+		}
+		waiterGot <- v
+		<-waiterRelease
+		p.release(v)
+	}()
+	waitForWaiters(t, p, 1)
+
+	// Releasing v0 and immediately calling acquireForAS on the same goroutine
+	// must hand v0 to the queued waiter instead of barging ahead.
+	callerReacquired := make(chan *vcpu, 1)
+	callerDone := false
+	go func() {
+		p.release(v0)
+		v, err := p.acquireForAS(caller, 1)
+		if err != nil {
+			t.Errorf("caller reacquire: %v", err)
+			callerReacquired <- nil
+			return
+		}
+		callerReacquired <- v
+	}()
+	defer func() {
+		unblockWaiter()
+		<-waiterDone
+		if !callerDone {
+			if cv := <-callerReacquired; cv != nil {
+				p.release(cv)
+			}
+		}
+	}()
+
+	var wv *vcpu
+	select {
+	case wv = <-waiterGot:
+		if wv != v0 {
+			t.Fatalf("waiter got %v, want v0", wv)
+		}
+	case cv := <-callerReacquired:
+		callerDone = true
+		if cv != nil {
+			p.release(cv)
+		}
+		t.Fatal("caller barged ahead of queued waiter")
+	case <-time.After(5 * time.Second):
+		t.Fatal("neither waiter nor caller acquired v0")
+	}
+
+	// While waiter holds v0, caller must remain queued.
+	select {
+	case cv := <-callerReacquired:
+		callerDone = true
+		if cv != nil {
+			p.release(cv)
+		}
+		t.Fatal("caller acquired a vCPU while waiter held the only vCPU")
+	default:
+	}
+
+	unblockWaiter()
+	<-waiterDone
+	select {
+	case cv := <-callerReacquired:
+		callerDone = true
+		if cv != nil {
+			defer p.release(cv)
+		}
+		if cv != v0 {
+			t.Fatalf("caller reacquired %v, want v0", cv)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("caller did not reacquire v0 after waiter released it")
+	}
+}
+
+func TestAcquireHandoffForwardsOnInterruptDuringEvict(t *testing.T) {
+	fb := newFakeBackend()
+	p := newTestPlatform(t, fb, Options{})
+	limitVPs(p, 1)
+
+	owner := newContext(p)
+	waiter1 := newContext(p)
+	waiter2 := newContext(p)
+
+	v0, err := p.acquire(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.fpVP.Store(v0)
+	owner.fpWhere.Store(uint32(fpOnVP))
+	p.mu.Lock()
+	v0.fpOwner = owner
+	p.mu.Unlock()
+
+	type res struct {
+		v   *vcpu
+		err error
+	}
+	res1 := make(chan res, 1)
+	go func() {
+		v, err := p.acquire(waiter1)
+		res1 <- res{v: v, err: err}
+	}()
+	waitForWaiters(t, p, 1)
+
+	res2 := make(chan res, 1)
+	go func() {
+		v, err := p.acquire(waiter2)
+		res2 <- res{v: v, err: err}
+	}()
+	waitForWaiters(t, p, 2)
+
+	inEvict := make(chan struct{})
+	releaseEvict := make(chan struct{})
+	var unblockOnce sync.Once
+	unblockEvict := func() { unblockOnce.Do(func() { close(releaseEvict) }) }
+	defer unblockEvict()
+	var blockedOnce atomic.Bool
+	blockHook := func(index uint32) error {
+		if index == v0.index && blockedOnce.CompareAndSwap(false, true) {
+			close(inEvict)
+			<-releaseEvict
+		}
+		return nil
+	}
+	if p.arm64 {
+		fb.getErr = blockHook
+	} else {
+		v0.xsaveCurrent = false
+		fb.onGetXsave = blockHook
+	}
+
+	releaseDone := make(chan struct{})
+	go func() {
+		defer close(releaseDone)
+		p.release(v0)
+	}()
+	<-inEvict
+
+	// Interrupt waiter1 after release already dequeued it for handoff.
+	// Once eviction finishes, waiter1 must return ErrContextInterrupt and
+	// forward v0 to waiter2.
+	waiter1.NotifyInterrupt()
+	unblockEvict()
+	<-releaseDone
+
+	r1 := <-res1
+	if r1.v != nil {
+		defer p.release(r1.v)
+	}
+	if !errors.Is(r1.err, platform.ErrContextInterrupt) || r1.v != nil {
+		t.Fatalf("waiter1 = (%v, %v), want (nil, ErrContextInterrupt)", r1.v, r1.err)
+	}
+	r2 := <-res2
+	if r2.v != nil {
+		defer p.release(r2.v)
+	}
+	if r2.err != nil || r2.v != v0 {
+		t.Fatalf("waiter2 = (%v, %v), want (v0, nil)", r2.v, r2.err)
 	}
 }

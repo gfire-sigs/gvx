@@ -130,16 +130,19 @@ type Platform struct {
 	icGen     atomic.Uint64
 	icFlushed atomic.Uint64
 
-	// mu guards the fields below and the busy flag of every vcpu.
+	// mu guards the fields below and the busy flag of every vcpu. cond wakes
+	// Close when creating or busy clears. waitHead and waitTail form the FIFO
+	// handoff queue of goroutines blocked in acquireForAS, and waiters is its
+	// length.
 	mu       sync.Mutex
 	cond     *sync.Cond
 	vps      []*vcpu
 	freeIdx  []uint32
 	creating bool
 	closed   bool
-
-	// waiters counts the goroutines that wait in acquire.
-	waiters int
+	waitHead *acquireWaiter
+	waitTail *acquireWaiter
+	waiters  int
 
 	// closing mirrors closed for readers that hold no lock.
 	closing atomic.Bool
@@ -374,6 +377,7 @@ func (p *Platform) Close() error {
 	}
 	p.closed = true
 	p.closing.Store(true)
+	p.wakeAllWaitersLocked(errClosed)
 	p.cond.Broadcast()
 	for p.creating {
 		p.cond.Wait()
