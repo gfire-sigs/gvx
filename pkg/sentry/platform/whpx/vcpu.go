@@ -210,6 +210,92 @@ func (v *vcpu) kickAndWait() {
 	}
 }
 
+// acquireWaiter links a Context waiting for a virtual processor into Platform's
+// FIFO handoff queue. Queue linkage and queued belong to Platform.mu. Once a
+// wakeup unlinks the waiter (queued: true -> false) under Platform.mu, that
+// goroutine owns v and err exclusively until it signals ready.
+type acquireWaiter struct {
+	c      *Context
+	prev   *acquireWaiter
+	next   *acquireWaiter
+	queued bool
+	v      *vcpu
+	err    error
+	ready  chan struct{}
+}
+
+func (p *Platform) pushWaiterLocked(w *acquireWaiter) {
+	if w.ready == nil {
+		w.ready = make(chan struct{}, 1)
+	}
+	w.v = nil
+	w.err = nil
+	w.prev = p.waitTail
+	w.next = nil
+	if p.waitTail != nil {
+		p.waitTail.next = w
+	} else {
+		p.waitHead = w
+	}
+	p.waitTail = w
+	w.queued = true
+	p.waiters++
+}
+
+func (p *Platform) unlinkWaiterLocked(w *acquireWaiter) {
+	if w.prev != nil {
+		w.prev.next = w.next
+	} else {
+		p.waitHead = w.next
+	}
+	if w.next != nil {
+		w.next.prev = w.prev
+	} else {
+		p.waitTail = w.prev
+	}
+	w.prev = nil
+	w.next = nil
+	w.queued = false
+	p.waiters--
+}
+
+func (p *Platform) popWaiterLocked() *acquireWaiter {
+	w := p.waitHead
+	if w != nil {
+		p.unlinkWaiterLocked(w)
+	}
+	return w
+}
+
+func (p *Platform) wakeWaiterLocked(w *acquireWaiter, err error) {
+	if !w.queued {
+		return
+	}
+	p.unlinkWaiterLocked(w)
+	w.v = nil
+	w.err = err
+	w.ready <- struct{}{}
+}
+
+func (p *Platform) wakeCreatorLocked() {
+	if p.closed || p.creating || len(p.freeIdx) == 0 || p.waitHead == nil {
+		return
+	}
+	w := p.popWaiterLocked()
+	w.v = nil
+	w.err = nil
+	w.ready <- struct{}{}
+}
+
+func (p *Platform) wakeAllWaitersLocked(err error) {
+	for p.waitHead != nil {
+		w := p.popWaiterLocked()
+		w.v = nil
+		w.err = err
+		w.ready <- struct{}{}
+	}
+}
+
 // acquire returns a virtual processor that no other Switch uses, without an
 // address-space preference.
 func (p *Platform) acquire(c *Context) (*vcpu, error) {
@@ -218,8 +304,9 @@ func (p *Platform) acquire(c *Context) (*vcpu, error) {
 
 // acquireForAS returns a virtual processor that no other Switch uses. It prefers
 // the processor that holds the floating-point state of c, then an idle
-// processor without state matching asID, then any idle processor. It creates
-// processors up to the partition limit and blocks when all are busy.
+// processor without foreign FP state matching asID, then any idle processor. It
+// creates processors up to the partition limit and joins a FIFO handoff queue
+// when all are busy.
 func (p *Platform) acquireForAS(c *Context, asID uint64) (*vcpu, error) {
 	p.mu.Lock()
 	for {
@@ -227,26 +314,35 @@ func (p *Platform) acquireForAS(c *Context, asID uint64) (*vcpu, error) {
 			p.mu.Unlock()
 			return nil, errClosed
 		}
-		v := c.affinityVP()
-		if v == nil || v.busy {
-			v = p.pickIdle(c, asID)
-		}
-		if v != nil {
-			v.busy = true
-			if owner := v.fpOwner; owner != nil && owner != c {
-				v.fpOwner = nil
-				// Acquire owner.fpMu before dropping p.mu (preserving lock
-				// order p.mu -> fpMu) so slow FP reads never block other
-				// vCPUs on p.mu while preventing owner from entering loadFP
-				// before eviction completes.
-				owner.fpMu.Lock()
+		// Invariant: while !p.closed and p.waitHead != nil, every v in p.vps
+		// has v.busy == true because release hands off directly to p.waitHead.
+		if p.waitHead == nil {
+			v := c.affinityVP()
+			if v == nil || v.busy {
+				v = p.pickIdle(c, asID)
+			}
+			if v != nil {
+				v.busy = true
+				if owner := v.fpOwner; owner != nil && owner != c {
+					v.fpOwner = nil
+					// Acquire owner.fpMu before dropping p.mu (preserving lock
+					// order p.mu -> fpMu) so slow FP reads never block other
+					// vCPUs on p.mu while preventing owner from entering loadFP
+					// before eviction completes.
+					owner.fpMu.Lock()
+					p.mu.Unlock()
+					owner.evictLocked(v)
+					owner.fpMu.Unlock()
+					return v, nil
+				}
 				p.mu.Unlock()
-				owner.evictLocked(v)
-				owner.fpMu.Unlock()
 				return v, nil
 			}
+		}
+		if c.kicked.Swap(false) {
+			p.wakeCreatorLocked()
 			p.mu.Unlock()
-			return v, nil
+			return nil, platform.ErrContextInterrupt
 		}
 		// Windows on arm64 bugchecks the host hypervisor (HYPERVISOR_ERROR)
 		// when two threads call WHvCreateVirtualProcessor concurrently on one
@@ -263,6 +359,7 @@ func (p *Platform) acquireForAS(c *Context, asID uint64) (*vcpu, error) {
 			if err != nil {
 				p.creating = false
 				p.freeIdx = append(p.freeIdx, index)
+				p.wakeCreatorLocked()
 				p.cond.Broadcast()
 				p.mu.Unlock()
 				return nil, err
@@ -280,17 +377,35 @@ func (p *Platform) acquireForAS(c *Context, asID uint64) (*vcpu, error) {
 			p.creating = false
 			p.vps = append(p.vps, v)
 			v.busy = true
+			p.wakeCreatorLocked()
 			p.cond.Broadcast()
 			p.mu.Unlock()
 			return v, nil
 		}
-		if c.kicked.Swap(false) {
-			p.mu.Unlock()
-			return nil, platform.ErrContextInterrupt
+		w := &c.waiter
+		p.pushWaiterLocked(w)
+		p.mu.Unlock()
+		<-w.ready
+		v, werr := w.v, w.err
+		w.v, w.err = nil, nil
+		if v != nil {
+			if p.closing.Load() {
+				p.release(v)
+				return nil, errClosed
+			}
+			if c.kicked.Swap(false) {
+				p.release(v)
+				return nil, platform.ErrContextInterrupt
+			}
+			return v, nil
 		}
-		p.waiters++
-		p.cond.Wait()
-		p.waiters--
+		if werr != nil {
+			if werr == platform.ErrContextInterrupt {
+				c.kicked.Store(false)
+			}
+			return nil, werr
+		}
+		p.mu.Lock()
 	}
 }
 
@@ -337,11 +452,32 @@ func (p *Platform) pickIdle(c *Context, asID uint64) *vcpu {
 	return fallback
 }
 
-// release returns a virtual processor after a Switch.
+// release returns a virtual processor after a Switch. When waiters are queued,
+// it hands v directly to the oldest waiter while keeping v.busy set, preventing
+// fast-cycling callers from barging ahead of queued waiters and eliminating
+// broadcast thundering herds.
 func (p *Platform) release(v *vcpu) {
 	p.mu.Lock()
+	if !p.closed && p.waitHead != nil {
+		w := p.popWaiterLocked()
+		if owner := v.fpOwner; owner != nil && owner != w.c {
+			v.fpOwner = nil
+			// Acquire owner.fpMu before dropping p.mu (preserving lock order
+			// p.mu -> fpMu) so owner cannot enter loadFP on another vCPU before
+			// eviction completes, while slow FP reads run outside p.mu.
+			owner.fpMu.Lock()
+			p.mu.Unlock()
+			owner.evictLocked(v)
+			owner.fpMu.Unlock()
+		} else {
+			p.mu.Unlock()
+		}
+		w.v = v
+		w.ready <- struct{}{}
+		return
+	}
 	v.busy = false
-	if p.waiters > 0 || p.closed {
+	if p.closed {
 		p.cond.Broadcast()
 	}
 	p.mu.Unlock()

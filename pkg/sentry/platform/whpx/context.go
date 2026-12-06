@@ -89,6 +89,9 @@ type Context struct {
 	// goroutine and acquire (under Platform.mu) read it.
 	lastVP *vcpu
 
+	// waiter is the reusable FIFO queue node for acquireForAS.
+	waiter acquireWaiter
+
 	// parkDirty tells the next Switch that the Sentry changed register state
 	// that lives inside the virtual processor.
 	parkDirty bool
@@ -108,6 +111,7 @@ type Context struct {
 
 func newContext(p *Platform) *Context {
 	c := &Context{p: p}
+	c.waiter.c = c
 	c.fpACFresh.Store(true)
 	c.interrupt.Dst = c
 	return c
@@ -122,9 +126,7 @@ func (c *Context) NotifyInterrupt() {
 		return
 	}
 	c.p.mu.Lock()
-	if c.p.waiters > 0 {
-		c.p.cond.Broadcast()
-	}
+	c.p.wakeWaiterLocked(&c.waiter, platform.ErrContextInterrupt)
 	c.p.mu.Unlock()
 }
 
