@@ -181,7 +181,7 @@ Execute this procedure on `main` after CI passes on the release commit. `release
 3. Commit as `docs(changelog): release <tag>` and push `main`.
 4. Create annotated Git tags `ext/<tag>` and `<tag>` on that commit.
 5. Push `ext/<tag>` first, then push `<tag>` so `release.yml` stamps `<tag>` into `ext/` builds.
-6. Verify that `release.yml` publishes all archives, checksums, and SLSA attestations.
+6. Verify that `release.yml` publishes all archives, checksums, SLSA attestations, and the `ghcr.io` runtime image.
 
 ### 5.4 Slim Linker and Dead-Method Elimination Rules
 

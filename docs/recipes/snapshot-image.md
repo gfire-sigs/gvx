@@ -142,3 +142,37 @@ Every container that starts from the image resumes the same memory. Treat the im
 The server creates a random boot ID before it listens. If the container answers its first request with the boot ID of the warmed process, the script passes.
 
 The `snapshot-image` job of `.github/workflows/ci.yml` runs this script. `TestE2ESnapshotImageRestoresWarmHTTPServer` in `e2e/` makes the same check on each host OS without Docker.
+
+## 9. Runtime Image of a Release
+
+Each release pushes a runtime image to `ghcr.io/gfire-sigs/gvx` for `linux/amd64` and `linux/arm64`. `scripts/runtime-image/Dockerfile` defines the image, and `release.yml` builds it from the release archives.
+
+| Image Property | Value |
+| :--- | :--- |
+| Base | `gcr.io/distroless/static-debian12:nonroot`, which supplies the CA certificates. |
+| `/usr/local/bin/rungvx` | The static `rungvx` of the release. It is the entrypoint. |
+| `/cache` | An empty layer cache directory that UID `65532` owns (`XDG_CACHE_HOME=/cache`). |
+| User | `65532:65532`. |
+| Tags | The release tag, such as `v1.2.3`. A release without a pre-release suffix also moves `latest`. |
+
+Run a sandbox with the image as you run `rungvx` on the host. Replace `<VERSION>` with a release tag.
+
+```sh
+docker run --rm ghcr.io/gfire-sigs/gvx:<VERSION> run alpine:3.20 uname -a
+```
+
+To build a snapshot image without a Go toolchain for `rungvx`, copy the release binary out of the runtime image. Then pass it to the builder with `-rungvx ./rungvx`.
+
+```sh
+docker create --name gvx-runtime ghcr.io/gfire-sigs/gvx:<VERSION>
+docker cp gvx-runtime:/usr/local/bin/rungvx ./rungvx
+docker rm gvx-runtime
+```
+
+The image carries a SLSA build provenance attestation. Use this command to examine it.
+
+```sh
+gh attestation verify oci://ghcr.io/gfire-sigs/gvx:<VERSION> \
+  --repo gfire-sigs/gvx \
+  --signer-workflow gfire-sigs/gvx/.github/workflows/release.yml
+```
