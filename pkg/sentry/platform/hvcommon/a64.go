@@ -419,13 +419,22 @@ type A64StubOptions struct {
 	OffExitReason   int
 	ExitException   uint16
 
-	// ReloadTTBR0 reloads TTBR0_EL1 from OffRoot when bit 0 of OffFlags is set,
-	// and invalidates the instruction cache when bit 2 of OffFlags is set.
+	// ReloadTTBR0 reloads TTBR0_EL1 from OffRoot when A64FlagReloadTTBR0 is set,
+	// and invalidates the instruction cache when A64FlagFlushICache is set.
 	// When false, OffFlags is read as 64-bit with bit 0 = TLBI and bit 1 = IC.
 	ReloadTTBR0 bool
 	OffRoot     int
 	OffFlags    int
 }
+
+// OffFlags bit masks used by BuildA64VectorPage when ReloadTTBR0 is true.
+const (
+	// A64FlagReloadTTBR0 reloads TTBR0_EL1 from OffRoot and executes local
+	// TLBI VMALLE1 + DSB NSH + ISB.
+	A64FlagReloadTTBR0 = 1 << 0
+	// A64FlagFlushICache executes IC IALLUIS + DSB ISH + ISB.
+	A64FlagFlushICache = 1 << 2
+)
 
 // BuildA64VectorPage generates the 4KB ARM64 EL1 exception vector table,
 // common register spill routine, exit instruction, and reload/ERET routine.

@@ -18,6 +18,7 @@ package hvf
 
 import (
 	"errors"
+	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -76,6 +77,8 @@ func (*vmState) releaseMemory(*regionUser) {}
 func (*vmState) quiesce(*stage1Tables) {}
 
 func (*vmState) memoryBarrier() {}
+
+func (*vmState) icGenPtr() *atomic.Uint64 { return nil }
 
 func (*vmState) retire(pt *stage1Tables) {
 	pt.markDead()

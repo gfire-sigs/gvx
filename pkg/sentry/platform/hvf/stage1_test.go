@@ -71,7 +71,7 @@ func newTestKernel(a *fakeAllocator) *pagetables.PageTables {
 // newStage1On returns user tables that share kernel.
 func newStage1On(t testing.TB, a *fakeAllocator, kernel *pagetables.PageTables) *stage1Tables {
 	t.Helper()
-	s, err := newStage1Tables(a, kernel)
+	s, err := newStage1Tables(a, kernel, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestMapRangeSurfacesAllocatorFailure(t *testing.T) {
 
 	failing := newFakeAllocator()
 	failing.failAt = 1
-	if _, err := newStage1Tables(failing, nil); err == nil {
+	if _, err := newStage1Tables(failing, nil, nil); err == nil {
 		t.Error("newStage1Tables hid the root allocation failure")
 	}
 	if len(failing.live) != 0 {

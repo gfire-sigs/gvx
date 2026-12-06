@@ -35,23 +35,26 @@ const (
 
 const (
 	commOffFlags = unsafe.Offsetof(CommPage{}.Flags)
+	commOffRoot  = unsafe.Offsetof(CommPage{}.Root)
 	commOffVRegs = unsafe.Offsetof(CommPage{}.VRegs)
 	commOffFPSR  = unsafe.Offsetof(CommPage{}.FPSR)
 	commOffFPCR  = unsafe.Offsetof(CommPage{}.FPCR)
 )
 
 const (
-	flagFlushTLB    = 1 << 0
-	flagFlushICache = 1 << 1
+	flagFlushTLB    = hvcommon.A64FlagReloadTTBR0
+	flagFlushICache = hvcommon.A64FlagFlushICache
 )
 
 func buildVectorPage() []byte {
 	page, _, reloadOff, _ := hvcommon.BuildA64VectorPage(hvcommon.A64StubOptions{
-		SpillFP:  true,
-		OffFlags: int(commOffFlags),
-		OffVRegs: int(commOffVRegs),
-		OffFPSR:  int(commOffFPSR),
-		OffFPCR:  int(commOffFPCR),
+		SpillFP:     true,
+		ReloadTTBR0: true,
+		OffFlags:    int(commOffFlags),
+		OffRoot:     int(commOffRoot),
+		OffVRegs:    int(commOffVRegs),
+		OffFPSR:     int(commOffFPSR),
+		OffFPCR:     int(commOffFPCR),
 	})
 	if reloadOff != vectorReloadOffset {
 		panic(fmt.Sprintf("hvf: vector spill routine ends at %#x, want %#x", reloadOff, vectorReloadOffset))
