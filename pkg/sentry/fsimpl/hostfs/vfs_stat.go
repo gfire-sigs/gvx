@@ -218,8 +218,12 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	}
 	e := d.inode.snapshot()
 	stat := d.inode.statxFor(e, fs.devMinor)
-	if e.isDir() {
-		stat.Nlink = d.dirLinks(e, stat.Nlink)
+	if e.isDir() && fs.ws.countsDirLinks {
+		if opts.Mask&linux.STATX_NLINK != 0 {
+			stat.Nlink = d.dirLinks(e, stat.Nlink)
+		} else {
+			stat.Mask &^= linux.STATX_NLINK
+		}
 	}
 	fs.unlock(ctx)
 	rp.AddMountRootAttr(&d.vfsd, &stat)

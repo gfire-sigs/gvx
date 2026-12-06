@@ -579,18 +579,39 @@ func (s *Sandbox) mountUserMount(sctx gvcontext.Context, vfsObj *vfs.VirtualFile
 }
 
 func (s *Sandbox) mountOverlayUserMount(sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, m sandboxMount, mountSubfs func(target, fsName string, opts *vfs.MountOptions) error, sharedRO map[*ext4lite.Volume]sharedExt4FS) error {
-	lowerEntry, err := ensureSharedExt4ReadOnly(sctx, vfsObj, creds, m.volume, overlayLowerUniqueID(m.GuestPath), sharedRO)
-	if err != nil {
-		return fmt.Errorf("gvx: mount overlay lower volume for %s: %w", m.GuestPath, err)
+	var lowerVD vfs.VirtualDentry
+	if m.workspace != nil {
+		lowerFS, lowerRootDentry, err := hostfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", vfs.GetFilesystemOptions{
+			InternalMount: true,
+			InternalData: hostfs.InternalFilesystemOptions{
+				Workspace: m.workspace,
+				UniqueID: checkpoint.ResourceID{
+					ContainerName: cmp.Or(s.cfg.Name, "gvx-default"),
+					Path:          overlayLowerUniqueID(m.GuestPath),
+				},
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("gvx: mount overlay lower host directory for %s: %w", m.GuestPath, err)
+		}
+		lowerMnt := vfsObj.NewDisconnectedMount(lowerFS, lowerRootDentry, &vfs.MountOptions{ReadOnly: true})
+		lowerFS.DecRef(sctx)
+		lowerVD = vfs.MakeVirtualDentry(lowerMnt, lowerRootDentry)
+	} else {
+		lowerEntry, err := ensureSharedExt4ReadOnly(sctx, vfsObj, creds, m.volume, overlayLowerUniqueID(m.GuestPath), sharedRO)
+		if err != nil {
+			return fmt.Errorf("gvx: mount overlay lower volume for %s: %w", m.GuestPath, err)
+		}
+		lowerMnt := vfsObj.NewDisconnectedMount(lowerEntry.fs, lowerEntry.root, &vfs.MountOptions{ReadOnly: true})
+		lowerEntry.root.IncRef()
+		lowerVD = vfs.MakeVirtualDentry(lowerMnt, lowerEntry.root)
 	}
-	lowerMnt := vfsObj.NewDisconnectedMount(lowerEntry.fs, lowerEntry.root, &vfs.MountOptions{ReadOnly: true})
-	lowerEntry.root.IncRef()
-	lowerVD := vfs.MakeVirtualDentry(lowerMnt, lowerEntry.root)
 	defer lowerVD.DecRef(sctx)
 
 	var (
 		upperVD       vfs.VirtualDentry
 		initFromLower bool
+		err           error
 	)
 	if m.upperVolume != nil {
 		var upperExisting bool

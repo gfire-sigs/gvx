@@ -182,6 +182,7 @@ type Workspace struct {
 	metaDev       uint64
 	metaStableIDs bool
 	externalMeta  bool
+	ignoreMeta    bool
 	readOnly      bool
 	closed        bool
 	closing       bool
@@ -334,12 +335,21 @@ type workspaceOptions struct {
 	metaDirResolved bool
 	// symlinkMode configures how guest-created symbolic links are stored.
 	symlinkMode SymlinkMode
+	// ignoreMeta disables .gvx_meta loading, hiding, locking, and polling.
+	ignoreMeta bool
 }
 
 // OpenOptions configures OpenWorkspaceWithOptions.
 type OpenOptions struct {
 	// ReadOnly mounts the workspace read-only without writing metadata.
 	ReadOnly bool
+
+	// IgnoreMeta skips loading, hiding, locking, and polling .gvx_meta files.
+	// It is used for read-only overlay lowers so plain host or NFS trees do not
+	// pay metadata polling or advisory-lock overhead and existing .gvx_meta
+	// entries are not hidden. Requires ReadOnly and cannot be combined with
+	// MetaDir.
+	IgnoreMeta bool
 
 	// MetaDir overrides the host directory storing .gvx_meta, .gvx_meta.lock,
 	// and .gvx_meta.tmp.* staging files. When empty or resolving to the
@@ -398,6 +408,7 @@ func OpenWorkspaceWithOptions(hostPath string, opts OpenOptions) (*Workspace, er
 		restoreMode: opts.RestoreMode,
 		metaDir:     opts.MetaDir,
 		symlinkMode: opts.SymlinkMode,
+		ignoreMeta:  opts.IgnoreMeta,
 	})
 }
 
@@ -523,6 +534,14 @@ func openWorkspace(hostPath string, readOnly bool, opts workspaceOptions) (*Work
 	if _, err := parseSymlinkMode(opts.symlinkMode); err != nil {
 		return nil, err
 	}
+	if opts.ignoreMeta {
+		if !readOnly {
+			return nil, errors.New("hostfs: IgnoreMeta requires ReadOnly")
+		}
+		if opts.metaDir != "" {
+			return nil, errors.New("hostfs: IgnoreMeta cannot be combined with MetaDir")
+		}
+	}
 	absPath, err := filepath.Abs(hostPath)
 	if err != nil {
 		return nil, fmt.Errorf("hostfs: resolve workspace path %q: %w", hostPath, err)
@@ -634,6 +653,7 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 		metaLockHost:     backend,
 		metaDev:          rootInfo.fid.dev,
 		metaStableIDs:    caps.StableIDs,
+		ignoreMeta:       opts.ignoreMeta,
 		readOnly:         readOnly,
 		meta:             newMetaTable(),
 		pathKeys:         opts.pathKeys || !caps.StableIDs || single != "",
@@ -725,6 +745,10 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 		committed = true
 		return w, nil
 	}
+	if w.ignoreMeta {
+		committed = true
+		return w, nil
+	}
 	metaLockRef = w
 	if err := w.openMetaLock(); err != nil {
 		return nil, err
@@ -773,6 +797,11 @@ func (w *Workspace) SymlinkMode() SymlinkMode {
 // ReadOnly reports whether the workspace mount disallows mutations.
 func (w *Workspace) ReadOnly() bool {
 	return w.readOnly
+}
+
+// IgnoreMeta reports whether the workspace ignores .gvx_meta files.
+func (w *Workspace) IgnoreMeta() bool {
+	return w.ignoreMeta
 }
 
 // Close flushes dirty metadata (when writable), closes every pinned directory
@@ -884,10 +913,10 @@ func isReservedPath(rel string) bool {
 }
 
 // isReservedPath reports whether rel is hidden as a metadata file inside this
-// workspace. External MetaDir workspaces store no metadata inside the workspace
-// root, so no metadata names are reserved there.
+// workspace. External MetaDir and IgnoreMeta workspaces store no metadata
+// inside the workspace root, so no metadata names are reserved there.
 func (w *Workspace) isReservedPath(rel string) bool {
-	return !w.externalMeta && isReservedPath(rel)
+	return !w.externalMeta && !w.ignoreMeta && isReservedPath(rel)
 }
 
 // nowNano returns monotonic nanoseconds for cache expiry.
