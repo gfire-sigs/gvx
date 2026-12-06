@@ -27,7 +27,7 @@ This section states the architectural contracts, supported host matrix, and deli
 
 ### 1.1 Supported Host Targets
 
-Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and macOS. On Windows, `--backend=auto` fails closed without `whpx` unless `-allow-unconfined-systrap` opts into `systrap`. Untrusted Windows guests require `whpx`; Linux and Android select `systrap`, and guest architectures must match the host CPU.
+Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and macOS. On Windows, `--backend=auto` fails closed without `whpx` unless `-allow-unconfined-systrap` opts into `systrap`. Untrusted Windows guests require `whpx`; Linux selects `kvm` on bare metal with a usable `/dev/kvm` and `systrap` otherwise; Android selects `systrap`; and guest architectures must match the host CPU.
 
 `darwinsystrap` was removed because macOS forces 16 KiB user mappings and reserves a 4 GiB `PAGEZERO`, blocking 4 KiB segments and non-PIE binaries. Intel Macs (`darwin/amd64`) and Rosetta 2 are unsupported.
 

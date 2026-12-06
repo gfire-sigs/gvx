@@ -378,6 +378,8 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 		hardware = func() (platform.Platform, string, error) { return openWHPX(lockdown) }
 	case "darwin":
 		hardware = openHVF
+	case "linux":
+		hardware = openKVMAuto
 	}
 	switch requested {
 	case PlatformWHPX:
@@ -401,10 +403,22 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 	}
 }
 
+// errKVMSkipped marks a KVM auto-selection skip on a host where KVM is
+// absent or not preferred. PlatformAuto then uses systrap without a warning.
+var errKVMSkipped = errors.New("gvx: kvm not selected")
+
 // openPlatformAuto selects the default backend for PlatformAuto on goos.
-// Linux and Android use systrap directly without a hardware fallback warning.
+// Linux tries KVM first and falls back to systrap; a skip wrapping
+// errKVMSkipped falls back silently. Android uses systrap directly.
 func openPlatformAuto(goos string, hardware, fallback opener, allowUnconfinedSystrap bool) (openedPlatform, error) {
-	if goos == "linux" || goos == "android" {
+	if goos == "linux" {
+		opened, err := openAutoForOS(goos, hardware, fallback, allowUnconfinedSystrap)
+		if errors.Is(opened.fallbackFrom, errKVMSkipped) {
+			opened.fallbackFrom = nil
+		}
+		return opened, err
+	}
+	if goos == "android" {
 		p, name, err := fallback()
 		if err != nil {
 			if hint := platformFailureHint(goos, err); hint != "" {

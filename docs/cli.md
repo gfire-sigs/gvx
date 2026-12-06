@@ -323,7 +323,7 @@ Supported matches include `addrtype`, `comment`, `conntrack`, `icmp`, `icmp6`, `
 
 ### 4.9 Failures and Diagnostics
 
-`--backend=auto` selects `hvf` on macOS, `systrap` on Linux and Android, and `whpx` on Windows. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
+`--backend=auto` selects `hvf` on macOS, `whpx` on Windows, and `systrap` on Android. On Linux, `auto` selects `kvm` on bare metal when `/dev/kvm` is readable and writable; inside a VM or without `/dev/kvm` it selects `systrap` silently. A KVM start failure on an eligible host falls back to `systrap` with a warning. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
 
 `rungvx` distinguishes two exit code `137` causes: exceeding `--memory` prints a memory-limit message, while engine failures print `the execution engine stopped the guest` (`ErrEngineFault`). Set `GVX_DEBUG_LOG=1` (or `2`), `GVX_STRACE=1`, or `GVX_SYSTRAP_TRACE=1..4` for traces (see [`troubleshooting.md`](troubleshooting.md)).
 

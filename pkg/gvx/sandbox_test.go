@@ -700,8 +700,36 @@ func TestLinuxSystrapFailureHint(t *testing.T) {
 	})
 }
 
+func TestOpenPlatformAutoLinuxKVM(t *testing.T) {
+	fb := func() (platform.Platform, string, error) { return nil, "systrap", nil }
+	tests := []struct {
+		name         string
+		hwErr        error
+		wantName     string
+		wantFallback bool
+	}{
+		{"kvm usable", nil, "kvm", false},
+		{"kvm skipped", fmt.Errorf("%w: host is a virtual machine", errKVMSkipped), "systrap", false},
+		{"kvm failed", fmt.Errorf("%w: open /dev/kvm: busy", ErrPlatformUnavailable), "systrap", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hw := func() (platform.Platform, string, error) {
+				if tc.hwErr != nil {
+					return nil, "", tc.hwErr
+				}
+				return nil, "kvm", nil
+			}
+			got, err := openPlatformAuto("linux", hw, fb, false)
+			if err != nil || got.name != tc.wantName || (got.fallbackFrom != nil) != tc.wantFallback {
+				t.Fatalf("openPlatformAuto(linux) = (%q, fallback=%v, err=%v), want (%q, fallback set=%v)", got.name, got.fallbackFrom, err, tc.wantName, tc.wantFallback)
+			}
+		})
+	}
+}
+
 func TestOpenPlatformAutoLinuxAndAndroidSkipHardwareWarning(t *testing.T) {
-	for _, goos := range []string{"linux", "android"} {
+	for _, goos := range []string{"android"} {
 		t.Run(goos, func(t *testing.T) {
 			var hwCalls, fbCalls int
 			hw := func() (platform.Platform, string, error) {

@@ -17,10 +17,14 @@
 package gvx
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
+
+	"golang.org/x/sys/unix"
 
 	"z.gfire.dev/gvx/pkg/fd"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
@@ -52,4 +56,49 @@ func openKVM() (platform.Platform, string, error) {
 		return nil, "", fmt.Errorf("gvx: kvm backend: %w", err)
 	}
 	return p, string(PlatformKVM), nil
+}
+
+// openKVMAuto opens KVM for PlatformAuto. It returns an error wrapping
+// errKVMSkipped when the host is a guest VM or /dev/kvm is not usable, so the
+// caller falls back to systrap without a warning.
+func openKVMAuto() (platform.Platform, string, error) {
+	if err := kvmAutoEligible(cpuinfoPath, kvmDevice); err != nil {
+		return nil, "", err
+	}
+	return openKVM()
+}
+
+const cpuinfoPath = "/proc/cpuinfo"
+
+// kvmAutoEligible reports nil when the host runs on bare metal and the caller
+// may open devPath read-write. Nested KVM inside a guest VM is slower than
+// systrap for most workloads, so auto selection skips it.
+func kvmAutoEligible(cpuinfo, devPath string) error {
+	if isGuestVM(cpuinfo) {
+		return fmt.Errorf("%w: host is a virtual machine", errKVMSkipped)
+	}
+	if err := unix.Access(devPath, unix.R_OK|unix.W_OK); err != nil {
+		return fmt.Errorf("%w: %s: %w", errKVMSkipped, devPath, err)
+	}
+	return nil
+}
+
+// isGuestVM reports whether the cpuinfo file lists the x86 "hypervisor" CPU
+// flag. Hosts without that flag, including arm64, count as bare metal.
+func isGuestVM(cpuinfo string) bool {
+	f, err := os.Open(cpuinfo)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for sc.Scan() {
+		key, val, ok := strings.Cut(sc.Text(), ":")
+		if !ok || strings.TrimSpace(key) != "flags" {
+			continue
+		}
+		return strings.Contains(" "+val+" ", " hypervisor ")
+	}
+	return false
 }

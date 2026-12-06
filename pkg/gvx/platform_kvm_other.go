@@ -27,3 +27,8 @@ import (
 func openKVM() (platform.Platform, string, error) {
 	return nil, "", fmt.Errorf("%w: the %q backend runs on linux, not %s", ErrPlatformUnavailable, PlatformKVM, runtime.GOOS)
 }
+
+// openKVMAuto skips KVM off Linux.
+func openKVMAuto() (platform.Platform, string, error) {
+	return nil, "", fmt.Errorf("%w: no kvm on %s", errKVMSkipped, runtime.GOOS)
+}
