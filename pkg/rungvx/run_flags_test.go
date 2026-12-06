@@ -397,6 +397,7 @@ func TestRunFlagsHostUser(t *testing.T) {
 	}{
 		{"keyword", []string{"--user=host", "-image=x"}, "", true},
 		{"keyword with space", []string{"-u", " host ", "-image=x"}, "", true},
+		{"uppercase not keyword", []string{"--user=HOST", "-image=x"}, "HOST", false},
 		{"host group", []string{"--user=host:host", "-image=x"}, "host:host", false},
 		{"number", []string{"--user=1000", "-image=x"}, "1000", false},
 		{"unset", []string{"-image=x"}, "", false},

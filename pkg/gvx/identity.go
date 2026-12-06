@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 
 	gvcontext "z.gfire.dev/gvx/pkg/context"
@@ -30,10 +31,12 @@ import (
 // maxGuestIdentityFile bounds the passwd and group files that the sandbox reads.
 const maxGuestIdentityFile = 1 << 20
 
-// guestUser resolves the user of the guest process. The specification is
-// Config.User, then the User of the image, then root. It reads /etc/passwd and
-// /etc/group of the guest root. It returns the credentials of the process, which
-// are the root credentials of the kernel when the user is root with group 0.
+// guestUser resolves the user of the guest process. When Config.HostIdentity
+// is set, it uses the pre-lockdown host identity and reads only /etc/passwd
+// for the home directory, skipping /etc/group. Otherwise the specification is
+// Config.User, then the User of the image, then root, resolved against guest
+// /etc/passwd and /etc/group. It returns the kernel root credentials when the
+// user is root with group 0 and no supplementary groups.
 func (s *Sandbox) guestUser(sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, root *auth.Credentials, rootDentry vfs.VirtualDentry) (execUser, *auth.Credentials, error) {
 	spec := s.cfg.User
 	if spec == "" && s.resolvedImg != nil {
@@ -43,18 +46,20 @@ func (s *Sandbox) guestUser(sctx gvcontext.Context, vfsObj *vfs.VirtualFilesyste
 	if err != nil {
 		return execUser{}, nil, err
 	}
-	group, err := readGuestFile(sctx, vfsObj, root, rootDentry, "/etc/group", maxGuestIdentityFile)
-	if err != nil {
-		return execUser{}, nil, err
-	}
 	var user execUser
 	if s.cfg.HostIdentity {
 		if s.hostIdent == nil {
 			return execUser{}, nil, errors.New("gvx: the host identity was not captured")
 		}
 		user = hostExecUser(*s.hostIdent, passwd)
-	} else if user, err = resolveExecUser(spec, passwd, group); err != nil {
-		return execUser{}, nil, fmt.Errorf("gvx: resolve user %q: %w", spec, err)
+	} else {
+		group, err := readGuestFile(sctx, vfsObj, root, rootDentry, "/etc/group", maxGuestIdentityFile)
+		if err != nil {
+			return execUser{}, nil, err
+		}
+		if user, err = resolveExecUser(spec, passwd, group); err != nil {
+			return execUser{}, nil, fmt.Errorf("gvx: resolve user %q: %w", spec, err)
+		}
 	}
 	if user.UID == 0 && user.GID == 0 && len(user.ExtraGIDs) == 0 {
 		return user, root, nil
@@ -80,15 +85,46 @@ type hostIdentity struct {
 	groups   []uint32
 }
 
-// currentHostIdentity reads the identity of the host process.
-func currentHostIdentity() hostIdentity {
-	id := hostIdentity{uid: uint32(os.Geteuid()), gid: uint32(os.Getegid())}
-	if groups, err := os.Getgroups(); err == nil {
+// validateHostID converts a host user or group ID to a valid guest uint32 ID,
+// rejecting negative values and auth.NoID (4294967295).
+func validateHostID(kind string, id int) (uint32, error) {
+	if id < 0 || uint64(id) > maxGuestID {
+		return 0, fmt.Errorf("host %s %d is outside valid guest ID range [0, %d]", kind, id, maxGuestID)
+	}
+	return uint32(id), nil
+}
+
+// buildHostIdentity validates a host process identity tuple.
+func buildHostIdentity(euid, egid int, groups []int, groupsErr error) (hostIdentity, error) {
+	uid, err := validateHostID("uid", euid)
+	if err != nil {
+		return hostIdentity{}, err
+	}
+	gid, err := validateHostID("gid", egid)
+	if err != nil {
+		return hostIdentity{}, err
+	}
+	if groupsErr != nil {
+		return hostIdentity{}, fmt.Errorf("read host supplementary groups: %w", groupsErr)
+	}
+	id := hostIdentity{uid: uid, gid: gid}
+	if len(groups) > 0 {
+		id.groups = make([]uint32, 0, len(groups))
 		for _, g := range groups {
-			id.groups = append(id.groups, uint32(g))
+			ug, err := validateHostID("supplementary gid", g)
+			if err != nil {
+				return hostIdentity{}, err
+			}
+			id.groups = append(id.groups, ug)
 		}
 	}
-	return id
+	return id, nil
+}
+
+// currentHostIdentity reads and validates the identity of the host process.
+func currentHostIdentity() (hostIdentity, error) {
+	groups, err := os.Getgroups()
+	return buildHostIdentity(os.Geteuid(), os.Getegid(), groups, err)
 }
 
 // hostExecUser returns the guest user for the host identity. The home
@@ -99,7 +135,9 @@ func hostExecUser(id hostIdentity, passwd []byte) execUser {
 	u := execUser{UID: id.uid, GID: id.gid, Home: "/"}
 	for _, e := range parsePasswd(passwd) {
 		if e.uid == id.uid {
-			u.Home = e.home
+			if e.home != "" {
+				u.Home = e.home
+			}
 			break
 		}
 	}
@@ -116,12 +154,22 @@ func hostExecUser(id hostIdentity, passwd []byte) execUser {
 // captureHostIdentity reads the host identity when the sandbox needs it: for
 // HostIdentity, and for the warning about a perms=host mount. It must run
 // before the host lockdown.
-func (s *Sandbox) captureHostIdentity() {
-	if !s.cfg.HostIdentity && s.hostPermMount() == "" {
-		return
+func (s *Sandbox) captureHostIdentity() error {
+	if runtime.GOOS == "windows" {
+		return nil
 	}
-	id := currentHostIdentity()
+	if !s.cfg.HostIdentity && s.hostPermMount() == "" {
+		return nil
+	}
+	id, err := currentHostIdentity()
+	if err != nil {
+		if s.cfg.HostIdentity {
+			return fmt.Errorf("gvx: capture host identity: %w", err)
+		}
+		return nil
+	}
 	s.hostIdent = &id
+	return nil
 }
 
 // hostPermMount returns the guest path of the first mount with
@@ -145,7 +193,7 @@ func (s *Sandbox) warnHostPermUser(uid uint32) {
 	if mount == "" || s.hostIdent == nil || s.cfg.Warnings == nil || uid == 0 || uid == s.hostIdent.uid {
 		return
 	}
-	_, _ = fmt.Fprintf(s.cfg.Warnings, "gvx: mount %s uses perms=host but the guest runs as uid %d; files owned by uid %d will be treated as another user's. Use --user=host.\n", mount, uid, s.hostIdent.uid)
+	_, _ = fmt.Fprintf(s.cfg.Warnings, "gvx: mount %s uses perms=host but the guest runs as uid %d; files owned by uid %d will be treated as another user's. Use --user=host (Config.HostIdentity).\n", mount, uid, s.hostIdent.uid)
 }
 
 // writeGuestHostFiles makes /etc/hostname and /etc/hosts agree with the

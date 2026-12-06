@@ -485,10 +485,13 @@ type Config struct {
 	// guest process and control-socket exec processes. A nil pointer defaults
 	// to 0022.
 	Umask *uint32
-	// HostIdentity runs the guest as the effective user, effective group and
-	// supplementary groups of the host process. It excludes User, and takes
-	// the place of the image User. Use it with mounts that set perms=host,
-	// so that the checks of the Sentry and of the host kernel agree. Linux only.
+
+	// HostIdentity runs the guest as the effective user, effective group, and
+	// supplementary groups of the host process. It excludes User and overrides
+	// the image User. Use it with mounts that set perms=host so Sentry checks
+	// and host kernel checks agree. Supported on Unix hosts (Linux, macOS,
+	// Android); macOS XNU caps supplementary groups from getgroups(2) at 16.
+	// Unsupported on Windows.
 	HostIdentity bool
 
 	// Hostname is the hostname of the guest. The default is "gvx".
@@ -926,11 +929,11 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 		c.DynamicPortAddrs = normalized
 	}
 	if c.HostIdentity {
-		if c.User != "" {
+		if strings.TrimSpace(c.User) != "" {
 			return fmt.Errorf("%w: HostIdentity excludes User", ErrInvalidConfig)
 		}
-		if runtime.GOOS != "linux" {
-			return fmt.Errorf("%w: HostIdentity is supported on Linux hosts only", ErrInvalidConfig)
+		if runtime.GOOS == "windows" {
+			return fmt.Errorf("%w: HostIdentity is not supported on Windows hosts", ErrInvalidConfig)
 		}
 	}
 	if err := c.validateMounts(); err != nil {

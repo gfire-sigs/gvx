@@ -269,9 +269,11 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 		detachDebugLog: attachDebugLogSink(cfg.DebugLog),
 	}
 	sb.initControlState()
-	sb.captureHostIdentity()
 	cleanup := func(cause error) (*Sandbox, error) {
 		return nil, errors.Join(cause, sb.Close())
+	}
+	if err := sb.captureHostIdentity(); err != nil {
+		return cleanup(err)
 	}
 	if cfg.HostCACerts {
 		roots, err := hostcerts.Collect(ctx, cfg.Warnings)

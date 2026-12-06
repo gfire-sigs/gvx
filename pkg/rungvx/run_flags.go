@@ -280,7 +280,7 @@ func (f *sandboxFlagValues) registerIdentityAndEnvFlags(fs *flag.FlagSet, defs f
 		fs.StringVar(&f.entrypoint, "entrypoint", "", "Replace the image entrypoint; an empty value clears it")
 	}
 	registerAlias([]string{"u", "user"}, func(n string) {
-		fs.StringVar(&f.user, n, "", `Run as user[:group], by name or number; "host" runs as the host user and groups (a guest user named host stays reachable by number)`)
+		fs.StringVar(&f.user, n, "", `Run as user[:group] by name or ID, or "host" on Unix hosts for the host user and groups`)
 	})
 	fs.StringVar(&f.umask, "umask", "", "Initial guest umask in octal (e.g. 0002 or 0022) or \"host\" to inherit the host process umask")
 	registerAlias([]string{"h", "hostname"}, func(n string) {

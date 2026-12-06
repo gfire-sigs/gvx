@@ -87,3 +87,15 @@ func TestParseRestoreOpensBundleForWritingOnlyWithControl(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRestoreHostUser(t *testing.T) {
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	rc, code, done := parseRestoreArgs([]string{"-checkpoint-dir", dir, "--user=host"}, bytes.NewReader(nil), &stdout, &stderr)
+	if done || code != 0 {
+		t.Fatalf("parseRestoreArgs(--user=host) failed: code=%d done=%v stderr=%s", code, done, stderr.String())
+	}
+	if !rc.cfg.HostIdentity || rc.cfg.User != "" {
+		t.Fatalf("restore HostIdentity=%v User=%q, want true \"\"", rc.cfg.HostIdentity, rc.cfg.User)
+	}
+}
