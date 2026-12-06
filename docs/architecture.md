@@ -100,7 +100,7 @@ gvx/ (Tracks google/gvisor@go)
  │       └── fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/
  ├── e2e/                                   # OS-agnostic black-box end-to-end suite
  ├── scripts/                               # Build, signing, sync, lint, repro, pjdfstest, android, linux16k
- └── tools/                                 # upstream, gostateify, gvisorlint, licenses, androidprobe, shiminterop
+ └── tools/                                 # upstream, gostateify, gvisorlint, licenses, androidprobe, shiminterop, snapshotimage
 ```
 
 ### 2.1 Layered Subsystem Map and Import Directionality
@@ -354,7 +354,7 @@ Verification spans three test layers from single-package invariants to full OS-a
 | Layer | Scope | Purpose |
 | :--- | :--- | :--- |
 | Host primitive & contract unit tests | `pkg/sync`, `memutil`, `fd`, `hostlockdown`, `platform/*`, `fsimpl/*`, `oci`, `ipset` | Verifies OS syscalls, binary patchers, crash recovery, and layout invariants. |
-| Zero-dependency guest probes | `internal/acceptprog` (`acceptprog`, `lockdownprobe`, `checkpointprobe`, `cpumaxprobe`, `nodeprobe`, `microbench`) | Static `GOOS=linux` probes exercising syscalls, signals, cgroups, and C/R offline. |
+| Zero-dependency guest probes | `internal/acceptprog` (`acceptprog`, `lockdownprobe`, `checkpointprobe`, `cpumaxprobe`, `nodeprobe`, `microbench`, `warmhttp`) | Static `GOOS=linux` probes exercising syscalls, signals, cgroups, and C/R offline. |
 | Black-box E2E & POSIX suites | `e2e/` (`TestE2E*`), `scripts/pjdfstest` | Identical assertions across Windows, macOS, Linux (4/16 KiB), and Android, plus POSIX conformance. |
 
 ### 4.2 Continuous Integration Matrix
@@ -364,7 +364,7 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 | Workflow / Job | Runner | Verified Scope |
 | :--- | :--- | :--- |
 | `ci.yml` (`audit`, `build, vet, and lint`) | `ubuntu-24.04` | `gofmt`, 5-target + `android/arm64` builds, `go vet`, `gostateify -check`, `tools/licenses -check`, `gvisorlint`, `tools/upstream -max-ratio=0.045`, consumer module check. |
-| `ci.yml` (`test linux/*`, `repro`, `dind-build`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build. |
+| `ci.yml` (`test linux/*`, `repro`, `dind-build`, `snapshot-image`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build, snapshot image restore in Docker. |
 | `ci.yml` (`test darwin/arm64`, `windows/*`) | `macos-26`, `windows-latest`, `windows-11-arm` | Signed owned tests (`codesign-exec.sh`), real `whpx` + `winsystrap` (`windows/amd64`), `winsystrap` + shim (`windows/arm64`). |
 | `ext.yml` (`build`, `test-*`) | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26`, `windows-latest` | Cross-compiles, vets, tests (`-race` and `CGO_ENABLED=0`), and repro-verifies `ext/` with `-tags ext_gpu` and `-tags ext_all`. |
 | `android.yml`, `linux16k.yml` | `ubuntu-24.04` (KVM), `ubuntu-24.04-arm` (QEMU) | Android 16 emulator smoke + APK launch; Debian trixie `arm64-16k` QEMU suite. |
