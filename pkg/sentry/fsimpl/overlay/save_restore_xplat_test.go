@@ -1007,3 +1007,266 @@ func TestOverlayConcurrentRWMutexLookupAndMutation(t *testing.T) {
 		t.Fatalf("overlay root refs after unmount = %d, want -1", got)
 	}
 }
+
+type countingImmutableFSType struct {
+	statCalls *atomic.Int64
+	aclCalls  *atomic.Int64
+}
+
+func (countingImmutableFSType) Name() string { return "counting-immutable" }
+
+func (countingImmutableFSType) Release(gvcontext.Context) {}
+
+func (t countingImmutableFSType) GetFilesystem(ctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+	innerFS, innerRoot, err := (tmpfs.FilesystemType{}).GetFilesystem(ctx, vfsObj, creds, source, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrap := &countingImmutableFS{
+		FilesystemImpl: innerFS.Impl(),
+		innerFS:        innerFS,
+		statCalls:      t.statCalls,
+		aclCalls:       t.aclCalls,
+	}
+	wrap.vfsfs.Init(vfsObj, t, wrap)
+	return &wrap.vfsfs, innerRoot, nil
+}
+
+type countingImmutableFS struct {
+	vfs.FilesystemImpl
+	vfsfs     vfs.Filesystem
+	innerFS   *vfs.Filesystem
+	statCalls *atomic.Int64
+	aclCalls  *atomic.Int64
+}
+
+func (c *countingImmutableFS) NoPosixACL() bool        { return true }
+func (c *countingImmutableFS) ImmutableReadOnly() bool { return true }
+
+func (c *countingImmutableFS) Release(ctx gvcontext.Context) {
+	c.innerFS.DecRef(ctx)
+}
+
+func (c *countingImmutableFS) StatAt(ctx gvcontext.Context, rp *vfs.ResolvingPath, opts vfs.StatOptions) (linux.Statx, error) {
+	c.statCalls.Add(1)
+	st, err := c.FilesystemImpl.StatAt(ctx, rp, opts)
+	if err != nil {
+		return linux.Statx{}, err
+	}
+	// Match filesystems such as EROFS that do not populate STATX_BTIME unless
+	// explicitly requested, so tests exercise the unmasked-bit fallback path.
+	if opts.Mask&linux.STATX_BTIME == 0 {
+		st.Mask &^= linux.STATX_BTIME
+	}
+	return st, nil
+}
+
+func (c *countingImmutableFS) GetPosixACLAt(ctx gvcontext.Context, rp *vfs.ResolvingPath, aclType vfs.ACLType) (*vfs.PosixACL, error) {
+	c.aclCalls.Add(1)
+	return c.FilesystemImpl.GetPosixACLAt(ctx, rp, aclType)
+}
+
+func TestOverlayImmutableLowerFastPathsAndSaveRestoreFallback(t *testing.T) {
+	t.Run("skips_acl_caches_lower_stat_and_falls_back_on_unmasked_bits", func(t *testing.T) {
+		mf := newSavableMemoryFile(t)
+		creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+		ctx, _ := newSavableOverlayContext(t, mf, creds)
+
+		var vfsObj vfs.VirtualFilesystem
+		if err := vfsObj.Init(ctx); err != nil {
+			t.Fatalf("VirtualFilesystem.Init: %v", err)
+		}
+		t.Cleanup(func() { vfsObj.Release(ctx) })
+
+		var statCalls, aclCalls atomic.Int64
+		vfsObj.MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+		vfsObj.MustRegisterFilesystemType("counting-immutable", countingImmutableFSType{
+			statCalls: &statCalls,
+			aclCalls:  &aclCalls,
+		}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+		vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+		lowerRoot := mountDisconnectedRoot(t, ctx, &vfsObj, creds, "counting-immutable", &vfs.MountOptions{})
+		defer lowerRoot.DecRef(ctx)
+		upperRoot := mountDisconnectedRoot(t, ctx, &vfsObj, creds, tmpfs.Name, &vfs.MountOptions{})
+		defer upperRoot.DecRef(ctx)
+
+		// Populate one regular file on the lower tmpfs before mounting overlay.
+		if err := vfsObj.MknodAt(ctx, creds, &vfs.PathOperation{
+			Root:  lowerRoot,
+			Start: lowerRoot,
+			Path:  fspath.Parse("hello.txt"),
+		}, &vfs.MknodOptions{Mode: linux.S_IFREG | 0o644}); err != nil {
+			t.Fatalf("MknodAt lower hello.txt: %v", err)
+		}
+
+		// Mount overlay over counting-immutable lower with a tmpfs upper.
+		lowerMnt := lowerRoot.Mount()
+		lowerRoot.IncRef()
+		upperRoot.IncRef()
+		ovlMnt, err := vfsObj.MountDisconnected(ctx, creds, "", Name, &vfs.MountOptions{
+			GetFilesystemOptions: vfs.GetFilesystemOptions{
+				InternalData: FilesystemOptions{
+					UpperRoot:  upperRoot,
+					LowerRoots: []vfs.VirtualDentry{vfs.MakeVirtualDentry(lowerMnt, lowerRoot.Dentry())},
+				},
+			},
+		})
+		if err != nil {
+			lowerRoot.DecRef(ctx)
+			upperRoot.DecRef(ctx)
+			t.Fatalf("MountDisconnected(overlay): %v", err)
+		}
+		t.Cleanup(func() { ovlMnt.DecRef(ctx) })
+		ovlRoot := vfs.MakeVirtualDentry(ovlMnt, ovlMnt.Root())
+
+		statCalls.Store(0)
+		aclCalls.Store(0)
+		pop := func(p string) *vfs.PathOperation {
+			return &vfs.PathOperation{Root: ovlRoot, Start: ovlRoot, Path: fspath.Parse(p)}
+		}
+
+		// Cold StatAt triggers 1 lower StatAt (in lookupLocked) and 0 GetPosixACLAt calls.
+		st1, err := vfsObj.StatAt(ctx, creds, pop("hello.txt"), &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
+		if err != nil {
+			t.Fatalf("cold StatAt: %v", err)
+		}
+		if got := aclCalls.Load(); got != 0 {
+			t.Fatalf("GetPosixACLAt calls on NoPosixACL lower = %d, want 0", got)
+		}
+		if got := statCalls.Load(); got != 1 {
+			t.Fatalf("lower StatAt calls after cold lookup+stat = %d, want 1", got)
+		}
+
+		// Repeated StatAt(STATX_BASIC_STATS) must hit cached lowerStat with 0 extra lower calls.
+		for range 5 {
+			st, err := vfsObj.StatAt(ctx, creds, pop("hello.txt"), &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
+			if err != nil {
+				t.Fatalf("warm StatAt: %v", err)
+			}
+			if st != st1 {
+				t.Fatalf("warm StatAt mismatch: got=%+v want=%+v", st, st1)
+			}
+		}
+		if got := statCalls.Load(); got != 1 {
+			t.Fatalf("lower StatAt calls after 5 warm StatAt calls = %d, want 1", got)
+		}
+
+		// Requesting a mask bit absent from lowerStat.Mask (STATX_BTIME) must
+		// fall back to calling StatAt on the lower layer.
+		if _, err := vfsObj.StatAt(ctx, creds, pop("hello.txt"), &vfs.StatOptions{
+			Mask: linux.STATX_BASIC_STATS | linux.STATX_BTIME,
+		}); err != nil {
+			t.Fatalf("StatAt(STATX_BTIME): %v", err)
+		}
+		if got := statCalls.Load(); got != 2 {
+			t.Fatalf("lower StatAt calls after STATX_BTIME miss = %d, want 2", got)
+		}
+	})
+
+	t.Run("save_restore_clears_nosave_lowerStat_and_falls_back_cleanly", func(t *testing.T) {
+		mf := newSavableMemoryFile(t)
+		creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+		ctx, goCtx := newSavableOverlayContext(t, mf, creds)
+
+		var vfsObj vfs.VirtualFilesystem
+		if err := vfsObj.Init(ctx); err != nil {
+			t.Fatalf("VirtualFilesystem.Init: %v", err)
+		}
+		t.Cleanup(func() { vfsObj.Release(ctx) })
+		vfsObj.MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+		vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+		lowerRoot := mountDisconnectedRoot(t, ctx, &vfsObj, creds, tmpfs.Name, &vfs.MountOptions{})
+		defer lowerRoot.DecRef(ctx)
+		upperRoot := mountDisconnectedRoot(t, ctx, &vfsObj, creds, tmpfs.Name, &vfs.MountOptions{})
+		defer upperRoot.DecRef(ctx)
+
+		if err := vfsObj.MknodAt(ctx, creds, &vfs.PathOperation{
+			Root:  lowerRoot,
+			Start: lowerRoot,
+			Path:  fspath.Parse("kept.txt"),
+		}, &vfs.MknodOptions{Mode: linux.S_IFREG | 0o640}); err != nil {
+			t.Fatalf("MknodAt lower kept.txt: %v", err)
+		}
+
+		lowerRoot.IncRef()
+		upperRoot.IncRef()
+		ovlMnt, err := vfsObj.MountDisconnected(ctx, creds, "", Name, &vfs.MountOptions{
+			GetFilesystemOptions: vfs.GetFilesystemOptions{
+				InternalData: FilesystemOptions{
+					UpperRoot:  upperRoot,
+					LowerRoots: []vfs.VirtualDentry{lowerRoot},
+				},
+			},
+		})
+		if err != nil {
+			lowerRoot.DecRef(ctx)
+			upperRoot.DecRef(ctx)
+			t.Fatalf("MountDisconnected(overlay): %v", err)
+		}
+		t.Cleanup(func() { ovlMnt.DecRef(ctx) })
+
+		root := vfs.MakeVirtualDentry(ovlMnt, ovlMnt.Root())
+		root.IncRef()
+		defer root.DecRef(ctx)
+		pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("kept.txt")}
+
+		// Pin the lower dentry across save/restore and populate nosave lowerStat.
+		vd, err := vfsObj.GetDentryAt(ctx, creds, pop, &vfs.GetDentryOptions{})
+		if err != nil {
+			t.Fatalf("GetDentryAt(kept.txt): %v", err)
+		}
+		defer vd.DecRef(ctx)
+		stBefore, err := vfsObj.StatAt(ctx, creds, pop, &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
+		if err != nil {
+			t.Fatalf("StatAt before save: %v", err)
+		}
+		d := vd.Dentry().Impl().(*dentry)
+		d.lowerStat = stBefore
+		d.hasLowerStat = true
+
+		// Round-trip the overlay mount while kept.txt is pinned (refs > 0 so
+		// PrepareSave keeps it in root.children across save/restore).
+		if err := vfsObj.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
+			t.Fatalf("PrepareSave: %v", err)
+		}
+		var buf bytes.Buffer
+		if _, err := state.Save(goCtx, &buf, &ovlMnt); err != nil {
+			t.Fatalf("state.Save(ovlMnt): %v", err)
+		}
+
+		var restoredMnt *vfs.Mount
+		if _, err := state.Load(goCtx, bytes.NewReader(buf.Bytes()), &restoredMnt); err != nil {
+			t.Fatalf("state.Load(ovlMnt): %v", err)
+		}
+		restoredVFS := restoredMnt.Filesystem().VirtualFilesystem()
+		if err := restoredVFS.CompleteRestore(ctx, &vfs.CompleteRestoreOptions{}); err != nil {
+			t.Fatalf("CompleteRestore: %v", err)
+		}
+		t.Cleanup(func() {
+			restoredMnt.DecRef(ctx)
+			restoredVFS.Release(ctx)
+		})
+
+		restoredRoot := vfs.MakeVirtualDentry(restoredMnt, restoredMnt.Root())
+		restoredPop := &vfs.PathOperation{Root: restoredRoot, Start: restoredRoot, Path: fspath.Parse("kept.txt")}
+		restoredVD, err := restoredVFS.GetDentryAt(ctx, creds, restoredPop, &vfs.GetDentryOptions{})
+		if err != nil {
+			t.Fatalf("GetDentryAt after restore: %v", err)
+		}
+		defer restoredVD.DecRef(ctx)
+		restoredD := restoredVD.Dentry().Impl().(*dentry)
+		if restoredD.hasLowerStat {
+			t.Fatal("restored dentry retained hasLowerStat=true across save/restore, want false")
+		}
+		stAfter, err := restoredVFS.StatAt(ctx, creds, restoredPop, &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
+		if err != nil {
+			t.Fatalf("StatAt after save/restore: %v", err)
+		}
+		if stAfter.Mode != stBefore.Mode || stAfter.Size != stBefore.Size || stAfter.Ino != stBefore.Ino {
+			t.Fatalf("StatAt after restore = %+v, want mode=%#o size=%d ino=%d",
+				stAfter, stBefore.Mode, stBefore.Size, stBefore.Ino)
+		}
+	})
+}
