@@ -120,6 +120,13 @@ func (w *Workspace) dirInfo(rel string, pin *dirPin) (hostInfo, error) {
 
 // needsExactCheck reports whether the backend resolves a name that differs in
 // case from the stored name and leaves the comparison to hostfs.
+// plainNames reports that a guest name maps to one host leaf with no state:
+// no per-name table and no exact-case check. A lookup then reduces to one
+// lstat of that leaf, so a fresh host result can stand in for a second one.
+func (w *Workspace) plainNames() bool {
+	return !w.stateful && !w.needsExactCheck()
+}
+
 func (w *Workspace) needsExactCheck() bool {
 	return w.host.caseInsensitive() && !w.host.caseVerified()
 }

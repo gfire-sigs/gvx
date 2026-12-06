@@ -83,7 +83,7 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir
 		return err
 	}
 	parent.inode.negDel(name)
-	parent.inode.invalidateMeta()
+	parent.inode.noteChildrenChanged()
 	ev := linux.IN_CREATE
 	if dir {
 		ev |= linux.IN_ISDIR
@@ -420,7 +420,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		vfsObj.AbortDeleteDentry(&child.vfsd)
 		return translateHostError(err)
 	}
-	parent.inode.invalidateMeta()
+	parent.inode.noteChildrenChanged()
 	parent.inode.negAdd(name, fs.ws.nowNano())
 	for _, c := range child.children {
 		fs.dropLocked(c)
@@ -448,7 +448,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if name == "." || name == ".." {
 		return linuxerr.EISDIR
 	}
-	child, err := fs.lookupChildLocked(parent, name)
+	child, hostEntry, err := fs.lookupChildCheckedLocked(parent, name)
 	if err != nil {
 		return err
 	}
@@ -473,7 +473,14 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return err
 	}
 	links := fs.specialLinksLocked(child)
-	last, err := fs.ws.unlinkLast(child.relPath)
+	var last bool
+	if hostEntry != nil && !hostEntry.virtual && fs.ws.plainNames() {
+		// The lookup above read the name from the host under this fs.mu
+		// hold, so the workspace need not read it again.
+		last, err = fs.ws.unlinkLastKnown(child.relPath, *hostEntry)
+	} else {
+		last, err = fs.ws.unlinkLast(child.relPath)
+	}
 	if err != nil {
 		vfsObj.AbortDeleteDentry(&child.vfsd)
 		return translateHostError(err)
@@ -483,7 +490,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		child.inode.noteUnlinked()
 	}
 	child.inode.invalidateMeta()
-	parent.inode.invalidateMeta()
+	parent.inode.noteChildrenChanged()
 	parent.inode.negAdd(name, fs.ws.nowNano())
 	// Notify before the dentry dies, or the watches would be dropped first.
 	fs.ws.watchNoteInode(child.inode)

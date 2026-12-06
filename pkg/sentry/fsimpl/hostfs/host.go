@@ -46,6 +46,11 @@ type hostBackend interface {
 	openDir(rel string) (*os.File, error)
 	lstat(rel string) (hostInfo, error)
 	fstat(f *os.File) (hostInfo, error)
+	// fstatCreated reads the metadata of a file that this process has just
+	// created through f. It may answer from the attributes that the create
+	// left in the client cache instead of asking the server again, which saves
+	// an NFS GETATTR per create.
+	fstatCreated(f *os.File) (hostInfo, error)
 	mkdir(rel string) error
 	unlink(rel string) error
 	rmdir(rel string) error

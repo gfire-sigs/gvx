@@ -192,6 +192,11 @@ func (c *countingHost) fstat(f *os.File) (hostInfo, error) {
 	return c.hostBackend.fstat(f)
 }
 
+func (c *countingHost) fstatCreated(f *os.File) (hostInfo, error) {
+	c.count("fstatCreated")
+	return c.hostBackend.fstatCreated(f)
+}
+
 func (c *countingHost) mkdir(rel string) error {
 	c.countPath("mkdir", rel)
 	return c.hostBackend.mkdir(rel)

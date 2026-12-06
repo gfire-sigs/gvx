@@ -166,6 +166,11 @@ func lstatatInfo(dirfd int, name string) (hostInfo, error) {
 }
 
 // fstatInfo reads the metadata of the open descriptor fd.
+// fstatCreatedInfo is fstatInfo: the client cache has no cheaper call here.
+func fstatCreatedInfo(fd int) (hostInfo, error) {
+	return fstatInfo(fd)
+}
+
 func fstatInfo(fd int) (hostInfo, error) {
 	var st unix.Stat_t
 	if err := retryEINTR(func() error { return unix.Fstat(fd, &st) }); err != nil {

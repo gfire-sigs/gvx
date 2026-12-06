@@ -358,7 +358,7 @@ func (fs *filesystem) openTmpfile(ctx context.Context, rp *vfs.ResolvingPath, op
 	if err != nil {
 		return nil, translateHostError(err)
 	}
-	parent.inode.invalidateMeta()
+	parent.inode.noteChildrenChanged()
 	t := &tmpFile{leaf: leaf, linkable: opts.Flags&linux.O_EXCL == 0}
 	if leaf != "" {
 		t.parent = parent

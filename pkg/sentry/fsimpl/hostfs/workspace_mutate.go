@@ -573,6 +573,42 @@ func (w *Workspace) unlinkLast(rel string) (last bool, err error) {
 	if e.isDir() {
 		return false, errIsDir
 	}
+	return w.unlinkEntryLocked(rel, e)
+}
+
+// unlinkLastKnown is unlinkLast for an entry that the caller read from the
+// host in the same guest operation. It skips the second host lookup of the
+// name. The caller must only pass an entry from a host call made under the
+// same fs.mu hold, so the entry is as fresh as one that lookupLocked reads.
+func (w *Workspace) unlinkLastKnown(rel string, e entry) (last bool, err error) {
+	w.maybeRefreshMeta(false)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.checkWritableLocked(rel); err != nil {
+		return false, err
+	}
+	if rel == "." {
+		return false, errIsDir
+	}
+	if _, r := w.virtualAtLocked(rel); r != nil || e.virtual {
+		// A peer sandbox committed a virtual entry at the name since the
+		// lookup. Read it again.
+		if e, err = w.lookupLocked(rel); err != nil {
+			return false, err
+		}
+	} else {
+		e.key = w.keyOf(rel, e.info)
+	}
+	if e.isDir() {
+		return false, errIsDir
+	}
+	return w.unlinkEntryLocked(rel, e)
+}
+
+// unlinkEntryLocked removes the entry e at rel that a lookup returned.
+//
+// Preconditions: w.mu is held for writing.
+func (w *Workspace) unlinkEntryLocked(rel string, e entry) (last bool, err error) {
 	if !e.virtual {
 		parent, name := splitParent(rel)
 		leaf, err := w.hostLeaf(parent, name)

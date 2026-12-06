@@ -59,6 +59,14 @@ func fstatInfo(fd int) (hostInfo, error) {
 	return statxInfo(fd, "", unix.AT_EMPTY_PATH)
 }
 
+// fstatCreatedInfo reads the metadata of a file just created through fd.
+// AT_STATX_DONT_SYNC lets a network file system answer from the attributes
+// that the create and its reply left in the client cache. The base seccomp
+// rule allows it: it checks only the AT_EMPTY_PATH bit.
+func fstatCreatedInfo(fd int) (hostInfo, error) {
+	return statxInfo(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC)
+}
+
 func statxInfo(dirfd int, name string, flags int) (hostInfo, error) {
 	var st unix.Statx_t
 	if err := retryEINTR(func() error { return unix.Statx(dirfd, name, flags, statxMask, &st) }); err != nil {

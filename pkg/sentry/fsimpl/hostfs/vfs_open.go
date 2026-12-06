@@ -79,7 +79,20 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 		return start.open(ctx, rp, opts, nil)
 	}
 
+	finishCreate := func(parent, child *dentry, h *hostHandle, name string) (*vfs.FileDescription, error) {
+		defer child.DecRef(ctx)
+		unlock()
+		fd, err := child.open(ctx, rp, opts, h)
+		if err != nil {
+			return nil, err
+		}
+		fd.SetCreated()
+		parent.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.PathEvent, false)
+		return fd, nil
+	}
+
 	retriedExist := false
+	triedFirst := false
 	for {
 		parent, err := fs.walkParentDirLocked(ctx, rp, start)
 		if err != nil {
@@ -92,6 +105,24 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 			return nil, linuxerr.EISDIR
 		}
 		name := rp.Component()
+		if !triedFirst && fs.mayCreateFirstLocked(rp, parent, name, mustCreate) {
+			triedFirst = true
+			child, h, attempted, err := fs.createFirstForOpenLocked(rp, parent, name, opts.Mode)
+			switch {
+			case attempted && err == nil:
+				return finishCreate(parent, child, h, name)
+			case attempted && errors.Is(err, iofs.ErrExist):
+				// The name is taken: stop creating first in this directory
+				// and resolve the name as before.
+				parent.inode.createFirst = false
+				parent.inode.negDel(name)
+				if mustCreate {
+					return nil, linuxerr.EEXIST
+				}
+			case attempted:
+				return nil, translateHostError(err)
+			}
+		}
 		child, followed, err := fs.stepLocked(ctx, rp, parent)
 		if followed {
 			if mustCreate {
@@ -113,15 +144,7 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 			if createErr != nil {
 				return nil, createErr
 			}
-			defer createdChild.DecRef(ctx)
-			unlock()
-			fd, err := createdChild.open(ctx, rp, opts, createdHandle)
-			if err != nil {
-				return nil, err
-			}
-			fd.SetCreated()
-			parent.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.PathEvent, false)
-			return fd, nil
+			return finishCreate(parent, createdChild, createdHandle, name)
 		}
 		if err != nil {
 			return nil, err
@@ -162,11 +185,58 @@ func (fs *filesystem) createChildForOpenLocked(rp *vfs.ResolvingPath, parent *de
 	if err != nil {
 		return nil, nil, false, translateHostError(err)
 	}
+	return fs.attachCreatedLocked(parent, name, rel, e), f, false, nil
+}
+
+// attachCreatedLocked records a file that the guest just created in parent
+// and returns its dentry with a reference for the caller.
+func (fs *filesystem) attachCreatedLocked(parent *dentry, name, rel string, e entry) *dentry {
 	parent.inode.negDel(name)
-	parent.inode.invalidateMeta()
+	parent.inode.noteChildrenChanged()
+	parent.inode.createFirst = true
 	child := fs.attachChildLocked(parent, name, rel, e, fs.ws.nowNano()+int64(cacheTTL))
 	child.IncRef()
-	return child, f, false, nil
+	return child
+}
+
+// mayCreateFirstLocked reports whether an O_CREAT open of name in parent may
+// try the host create before it looks the name up. A cached dentry can be a
+// link to follow, a mount point or an existing file, so it always takes the
+// lookup path; so does a directory where the last attempt found the name
+// taken, unless O_EXCL makes the create the answer either way.
+func (fs *filesystem) mayCreateFirstLocked(rp *vfs.ResolvingPath, parent *dentry, name string, mustCreate bool) bool {
+	if !fs.ws.plainNames() || fs.ws.ReadOnly() {
+		return false
+	}
+	if name == "." || name == ".." || len(name) > maxFilenameLen {
+		return false
+	}
+	if parent.children[name] != nil {
+		return false
+	}
+	if !mustCreate && !parent.inode.createFirst {
+		return false
+	}
+	// Without write permission an O_CREAT open of an existing file must
+	// still succeed, so do not try.
+	return parent.inode.checkPermissions(rp.Credentials(), vfs.MayWrite) == nil
+}
+
+// createFirstForOpenLocked creates name in parent without a lookup. attempted
+// is false when the mount refused the write before any host call; the caller
+// then takes the lookup path. Otherwise err is the untranslated host error.
+func (fs *filesystem) createFirstForOpenLocked(rp *vfs.ResolvingPath, parent *dentry, name string, mode linux.FileMode) (*dentry, *hostHandle, bool, error) {
+	if err := rp.Mount().CheckBeginWrite(); err != nil {
+		return nil, nil, false, nil
+	}
+	defer rp.Mount().EndWrite()
+	rel := joinRelPath(parent.relPath, name)
+	uid, gid, _ := newOwner(parent.inode, rp.Credentials())
+	f, e, err := fs.ws.createHandle(rel, uint32(mode)&0o7777, uint32(uid), uint32(gid))
+	if err != nil {
+		return nil, nil, true, err
+	}
+	return fs.attachCreatedLocked(parent, name, rel, e), f, true, nil
 }
 
 // open creates the file description for d. created is the host handle of a

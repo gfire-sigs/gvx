@@ -316,6 +316,12 @@ type inode struct {
 	negUntil    int64               `state:"nosave"`
 	negEpoch    uint64              `state:"nosave"`
 
+	// createFirst is set on a directory when the last O_CREAT open in it
+	// created a new file, and cleared when a create-first attempt found the
+	// name taken. While it is set, an O_CREAT open of an uncached name tries
+	// the host create before any lookup. Protected by fs.mu.
+	createFirst bool `state:"nosave"`
+
 	// wmu serialises writes so that O_APPEND is atomic.
 	wmu sync.Mutex `state:"nosave"`
 
@@ -388,6 +394,14 @@ func (i *inode) markDataChanged() {
 	i.timesStale = true
 	i.metaSeq++
 	i.attrMu.Unlock()
+}
+
+// noteChildrenChanged records that the guest added or removed a name in this
+// directory. The size, link count and times of the host directory changed;
+// its identity, mode and owner did not, so a path walk through it still needs
+// no host call while identityFresh holds.
+func (i *inode) noteChildrenChanged() {
+	i.markDataChanged()
 }
 
 // invalidateMeta marks cur as stale.

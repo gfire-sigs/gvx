@@ -34,14 +34,22 @@ import (
 // host object. A change by a host process, or through another mount of the
 // same host directory, shows up after cacheTTL at the latest.
 func (fs *filesystem) lookupChildLocked(parent *dentry, name string) (*dentry, error) {
+	d, _, err := fs.lookupChildCheckedLocked(parent, name)
+	return d, err
+}
+
+// lookupChildCheckedLocked is lookupChildLocked that also returns the host
+// entry when this call read it from the host, or nil when the result came
+// from the cache.
+func (fs *filesystem) lookupChildCheckedLocked(parent *dentry, name string) (*dentry, *entry, error) {
 	now := fs.ws.nowNano()
 	child := parent.children[name]
 	if child != nil {
 		if child.inode.metaFresh(now) {
-			return child, nil
+			return child, nil, nil
 		}
 	} else if parent.inode.negHit(name, now) {
-		return nil, linuxerr.ENOENT
+		return nil, nil, linuxerr.ENOENT
 	}
 	var seq uint64
 	if child != nil {
@@ -55,17 +63,17 @@ func (fs *filesystem) lookupChildLocked(parent *dentry, name string) (*dentry, e
 			}
 			parent.inode.negAdd(name, now)
 		}
-		return nil, translateLookupError(err)
+		return nil, nil, translateLookupError(err)
 	}
 	until := now + int64(cacheTTL)
 	if child != nil {
 		if child.inode.matches(e) {
 			child.inode.commitMeta(e, seq, until)
-			return child, nil
+			return child, &e, nil
 		}
 		fs.dropLocked(child)
 	}
-	return fs.attachChildLocked(parent, name, joinRelPath(parent.relPath, name), e, until), nil
+	return fs.attachChildLocked(parent, name, joinRelPath(parent.relPath, name), e, until), &e, nil
 }
 
 // refreshLocked revalidates d against the host. It makes no host call while
@@ -94,6 +102,19 @@ func (fs *filesystem) refreshLocked(d *dentry) error {
 	}
 	d.inode.commitMeta(e, seq, now+int64(cacheTTL))
 	return nil
+}
+
+// traverseChildLocked is lookupChildLocked for one step of a path walk. A
+// cached directory that is not the last component only needs a valid
+// identity, mode and owner to be walked through, so a guest change of its
+// entries, which leaves its times stale, costs no host call here.
+func (fs *filesystem) traverseChildLocked(rp *vfs.ResolvingPath, parent *dentry, name string) (*dentry, error) {
+	if !rp.Final() {
+		if child := parent.children[name]; child != nil && child.inode.isDir() && child.inode.identityFresh(fs.ws.nowNano()) {
+			return child, nil
+		}
+	}
+	return fs.lookupChildLocked(parent, name)
 }
 
 // stepLocked resolves rp.Component() below d. The Boolean result reports that
@@ -129,7 +150,7 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 	if len(name) > maxFilenameLen {
 		return nil, false, linuxerr.ENAMETOOLONG
 	}
-	child, err := fs.lookupChildLocked(d, name)
+	child, err := fs.traverseChildLocked(rp, d, name)
 	if err != nil {
 		return nil, false, err
 	}

@@ -787,6 +787,10 @@ func withFileHandle(f *os.File, fn func(handle windows.Handle) error) error {
 	return callErr
 }
 
+func (h *hostRoot) fstatCreated(f *os.File) (hostInfo, error) {
+	return h.fstat(f)
+}
+
 func (h *hostRoot) fstat(f *os.File) (hostInfo, error) {
 	var info hostInfo
 	if err := withFileHandle(f, func(handle windows.Handle) error {
