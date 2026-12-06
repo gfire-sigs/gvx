@@ -1,7 +1,7 @@
 // Command upstream audits, retags, and synchronizes the gvx fork of google/gvisor.
 //
 // The modes follow SPEC section 2.3 where they touch upstream files: audit, retag, restore,
-// resolve, and sync. The mode index ties the documentation to the work tree.
+// resolve, and sync. The modes index and doccheck tie the documentation to the work tree.
 package main
 
 import (
@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var errUnknownMode = errors.New("unsupported mode: must be audit, retag, restore, resolve, sync, or index")
+var errUnknownMode = errors.New("unsupported mode: must be audit, retag, restore, resolve, sync, index, or doccheck")
 
 var errUnknownStrategy = errors.New("unsupported strategy: must be auto, git, or archive")
 
@@ -52,7 +52,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("upstream", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var o options
-	fs.StringVar(&o.mode, "mode", "audit", "operation mode: audit, retag, restore, resolve, sync, or index")
+	fs.StringVar(&o.mode, "mode", "audit", "operation mode: audit, retag, restore, resolve, sync, index, or doccheck")
 	fs.Float64Var(&o.maxRatio, "max-ratio", 0.05, "maximum allowed ratio of budgeted upstream files (0.05 is 5.0%)")
 	fs.BoolVar(&o.countFences, "count-fences", false, "charge Linux-only build fences against the budget (strictest reading of SPEC 2.2)")
 	fs.StringVar(&o.rootDir, "root", ".", "repository root directory")
@@ -75,9 +75,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("parse flags: %w", err)
 	}
 
+	if o.check && o.mode != "index" {
+		return fmt.Errorf("-check applies to -mode=index only, not to -mode=%s", o.mode)
+	}
 	switch o.mode {
 	case "index":
 		return indexMode(o.rootDir, o.check, stdout)
+	case "doccheck":
+		return docCheckMode(o.rootDir, stderr)
 	}
 
 	// The remaining modes rewrite or audit upstream files, so they need the allowlist.

@@ -143,7 +143,16 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` (`< 4.5%` CI gate) | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
-[`tier2-index.md`](tier2-index.md) lists every non-test Tier 2 source file with the first sentence of its documentation. Run `go run ./tools/upstream -mode=index` after you add, remove, or rename a Tier 2 file. Run it again after you change the first doc comment of one.
+[`tier2-index.md`](tier2-index.md) lists every non-test Tier 2 source file with the first sentence of its documentation. Run `go run ./tools/upstream -mode=index` after you add, remove, or rename a Tier 2 file. Run it again after you change the first doc comment of one. The `docs` workflow runs `-mode=index -check` and fails when the index is stale.
+
+`go run ./tools/upstream -mode=doccheck` ties the documentation to the tree. The `docs` workflow runs it on every pull request, and it fails on each defect below:
+
+- A relative link, a heading anchor, or an inline repository path that does not resolve.
+- A bare Go or assembly file name that no file of the repository carries.
+- Below a header cell such as ``Files in `directory``: a Go or assembly name in any column that does not exist below the directory. The header can also read `File in`, `File(s) in`, or `Registered in`.
+- Below the same header: an entry of the first column that does not exist below the directory.
+- A `toc:begin` block that lacks an entry for a heading of level 2 or 3.
+- A code fence or an HTML comment that stays open to the end of a file.
 
 ![Upstream Synchronization Pipeline](assets/upstream-sync.svg)
 
@@ -376,6 +385,7 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 | Workflow / Job | Runner | Verified Scope |
 | :--- | :--- | :--- |
 | `ci.yml` (`audit`, `build, vet, and lint`) | `ubuntu-24.04` | `gofmt`, 5-target + `android/arm64` builds, `go vet`, `gostateify -check`, `tools/licenses -check`, `gvisorlint`, `tools/upstream -max-ratio=0.045`, consumer module check. |
+| `docs.yml` (`docs`) | `ubuntu-24.04` | Tier 2 index check and documentation reference check. It runs on every change, because `ci.yml` skips documentation-only changes. |
 | `ci.yml` (`test linux/*`, `repro`, `dind-build`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build. |
 | `ci.yml` (`test darwin/arm64`, `windows/*`) | `macos-26`, `windows-latest`, `windows-11-arm` | Signed owned tests (`codesign-exec.sh`), real `whpx` + `winsystrap` (`windows/amd64`), `winsystrap` + shim (`windows/arm64`). |
 | `ext.yml` (`build`, `test-*`) | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26`, `windows-latest` | Cross-compiles, vets, tests (`-race` and `CGO_ENABLED=0`), and repro-verifies `ext/` with `-tags ext_gpu` and `-tags ext_all`. |
