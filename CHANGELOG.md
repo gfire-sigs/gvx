@@ -2,6 +2,21 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.34.10012026113000] - 2026-12-06
+
+This patch release fixes `tools/slimlink` overlay builds when `GOTOOLCHAIN=auto` downloads Go under `GOMODCACHE`, improves parity probe failure diagnostics, and extends the JVM end-to-end gate to verify timed waits and guest clock progression.
+
+### Tooling and End-to-End Diagnostics
+
+- **Slim linker `GOMODCACHE` overlay isolation (`tools/slimlink`)** (#367, #371):
+  - Invokes `<GOROOT>/bin/go` with `GOROOT=<goroot>`, `GOTOOLCHAIN=local`, and temporary `GOPATH` and `GOMODCACHE` directories outside `GOROOT` when building the patched `cmd/link`.
+  - Adds case-insensitive environment key replacement on Windows and regression tests verifying `GOMODCACHE` overlay builds.
+- **Parity probe error transcripts and `eintrprobe` watchdog (`e2e`, `internal/acceptprog/eintrprobe`)** (#369, #371):
+  - Logs captured guest `stderr` and `stdout` in `runParityProbe` before failing on sandbox errors or deadlines.
+  - Prints `START <name>` before each `eintrprobe` check and shortens the internal watchdog from 5 minutes to 2 minutes so it fires before the 3-minute host deadline.
+- **JVM timed-wait and vDSO regression coverage (`e2e/gate_jvm_test.go`)** (#370, #371):
+  - Extends `TestE2EGateJVM` to measure five `Thread.sleep(100)` intervals and four daemonized `Object.wait(50)` threads via `ThreadMXBean` so frozen guest vDSO clocks and spinning timed waits fail the gate.
+
 ## [v0.34.10002026113000] - 2026-12-06
 
 This release adds portable CPU profiles for cross-host checkpoint/restore, adds the `snapshotimage` builder and `ghcr.io` runtime image pipeline for pre-warmed container snapshots, fixes macOS `hvf` VDSO clock calibration and guest `AT_HWCAP` reporting, removes Windows `systrap` residency contention stalling K3s Calico, and accelerates small-file workloads across `erofs`, `overlay`, `hostfs`, `hvf`, and `systrap`.
