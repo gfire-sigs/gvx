@@ -2,6 +2,45 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.32.10002026113000] - 2026-12-06
+
+This release accelerates macOS (`hvf`) and Windows (`whpx`) execution across VDSO timekeeping, memory reclamation, and context switching, eliminates macOS idle CPU storms, enables default `overlay2` support for `docker:dind`, adds read-only host lowers for `MountOverlay`, and introduces opt-in Unix host permission passthrough (`perms=host`) with per-sandbox `--umask`.
+
+### macOS (`hvf`) and Memory Performance
+
+- **VDSO parameter page mapping and startup clock priming (`pkg/gvx`, `pkg/sentry/time`)** (#332, #338):
+  - Maps `vdso.ParamsFileRange()` into guest `[vvar]` and primes `PrimedCalibratedClocks` at startup using `CNTFRQ_EL0` on `arm64` and boot-span sampling on `amd64`.
+  - Cuts `darwin/arm64` guest `time.Now()` at boot from `3,615 ns` to `26 ns` (139x faster) and cuts cold 7-package `go build` wall time from `31.16 s` to `6.89 s`.
+- **EROFS Stage-2 copy caching and VM-wide I-cache tracking (`pkg/sentry/platform/hvf`, `pkg/sentry/platform/hvcommon`, `pkg/sentry/fsimpl/erofs`)** (#333, #339):
+  - Adds a bounded 64 MiB LRU idle cache for Stage-2 private read-only copies of immutable EROFS files, replaces per-switch `IC IALLUIS` with VM-wide `icGen`/`icFlushed`, enables EL1 `TTBR0_EL1` reload, and adds `lastPT` worker affinity.
+- **Anonymous RAM backing for macOS `MemoryFile` and inline counter spins (`pkg/sentry/pgalloc`, `pkg/sentry/platform/hvf`, `internal/xsys/unix`)** (#334, #342):
+  - Backs default macOS `MemoryFile` chunks with anonymous RAM reclaimed via `madvise(MADV_ZERO)` and `madvise(MADV_FREE_REUSABLE)` (with a `mincore`-filtered fallback for pre-macOS 15 hosts), removing APFS `fcntl(F_PUNCHHOLE)` contention.
+  - Pools `darwinMincore` buffers with zero allocations, replaces closure `time.Since` spin waits with direct `CNTPCT_EL0`/`YIELD` polling, and raises `memory.guard.host_poll_interval` from `100ms` to `500ms`.
+- **Idle and periodic-wakeup CPU storm elimination (`pkg/gvx`, `pkg/sentry/pgalloc`, `pkg/sentry/platform/hvf`)** (#348, #350):
+  - Adds `MemoryFile.CommitScanDelay()` and defers `memoryGuard` `FlushCommitScan()` across transient idle bounces so periodic timers no longer bypass `commitScanIntervalRatio` and saturate XNU `mincore(2)`.
+  - Switches `hvf` worker/caller hand-offs to streak-gated adaptive spinning (`4 us` cold probe, immediate park when waking a sleeping worker on a cold context, `40 us` hot budget for sustained bursts) and calls `runtime.Gosched()` on EL2 `WFE`/`WFI` exits.
+
+### Windows (`whpx`) Performance, VDSO, and Stability
+
+- **Hot-path hypercall, lock, and allocation elimination (`pkg/sentry/platform/whpx`)** (#341, #343):
+  - Removes steady-state `WHvSetVirtualProcessorRegisters` calls when WHP auto-resumes past `HLT`, swaps `FS_BASE`/`GS_BASE` in the stub via `CR4.FSGSBASE`, uses direct `syscall.SyscallN` without slice allocations, moves FP eviction outside `Platform.mu`, retains probe VP 0, and tracks partition-wide `arm64` `icGen`/`icFlushed`.
+  - Improves `windows-latest` WHPX microbenchmarks by 17% to 48% (`host_new` -48.3%, `open_close` -17.9%, `pipe_pingpong` -29.6%, `futex_pingpong` -30.6%, `fork_wait` -30.2%).
+- **Per-partition WHPX VDSO `clock_gettime` calibration (`pkg/sentry/platform/whpx`, `pkg/sentry/time`, `pkg/gvx`)** (#340, #346):
+  - Calibrates per-partition `guest - host` counter offsets (`RDTSC` on `amd64`, `CNTVCT_EL0` with `CNTKCTL_EL1` enabled on `arm64`), verifies VP synchronization at startup, translates `[vvar]` `BaseCycles` per sandbox via `GuestCounterDomain`, and fails closed on 1 Hz `CheckCounterDrift()` shifts.
+- **FIFO virtual processor hand-off and teardown locking (`pkg/sentry/platform/whpx`)** (#331, #344):
+  - Replaces broadcast VP wakeups with a zero-allocation intrusive FIFO waiter queue to prevent multi-thread starvation timeouts under heavy `mprotect`/`getpid` contention, and guards page-table teardown with `tablesMu`.
+
+### Filesystem, Overlay, Permissions, and Container Runtime
+
+- **Opt-in Unix host permission passthrough and per-sandbox umask (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`, `pkg/rungvx`)** (#337, #349):
+  - Adds `perms=host` (`hostfs.PermHost` / `gvx.HostPermHost`) for Unix `hostfs` bind mounts and `hostfs` named volumes so guest writes obey host supplementary groups, setgid inheritance, and `chmod`/`chown` without `.gvx_meta` writes, while stripping `S_ISUID`/`S_ISGID` on regular files and preserving `0600`/`0700` virtual defaults (`perms=virtual`).
+  - Exposes `meta-dir=` on `--mount` and adds `--umask <octal|host>` (`Config.Umask`) propagated per sandbox to initial and `exec` processes.
+- **Host directory read-only lower for `MountOverlay` (`pkg/gvx`, `pkg/sentry/fsimpl/hostfs`)** (#336, #347):
+  - Allows `--mount type=overlay,src=/host/dir,dst=/work` and `gvx.MountOverlay` (`Mount.HostPath`) to mount a host directory read-only under an ephemeral `tmpfs` or persistent `ext4lite` upper layer with `IgnoreMeta` and `ESTALE` translation.
+- **Default `docker:dind` `overlay2` and Kubernetes sysfs parity (`pkg/oci`, `pkg/gvx`, `pkg/sentry/fsimpl/overlay`, `pkg/sentry/socket/netlink/netfilter`, `pkg/sentry/fsimpl/sys`)** (#331, #335, #345):
+  - Extracts OCI `Config.Volumes`, auto-mounts anonymous `tmpfs` volumes at uncovered image volume paths, accepts benign `overlay2` mount options (`index=off`, `xino=off`, `redirect_dir=off`, `metacopy=off`, `volatile`, `userxattr`), and handles `NFNL_SUBSYS_CTNETLINK` probes.
+  - Links `node0` `cpuN` entries in sysfs for kubelet CPU accounting and narrows Windows `arm64` non-zero `svc` patching to file-backed executable image pages for JVM JIT compatibility.
+
 ## [v0.31.10002026113000] - 2026-12-05
 
 This release fixes netlink error framing for `vishvananda/netlink` v1.3.2+, enforces Linux bridge port isolation and hairpin forwarding with full RTNetlink reporting, and adds cgroup v2 memory, CPU, and cpuset control files required by `k3s`, `kubelet`, and CNI bridge plugins.
