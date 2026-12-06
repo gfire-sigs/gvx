@@ -45,11 +45,11 @@ This table names the sections and the specification that own each change target.
 | Linux interface inside an upstream package | [2.2](docs/architecture.md#22-three-tier-upstream-isolation-model) and [3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes) | [`tier2-index.md`](docs/tier2-index.md) |
 | CPU register or task state preservation | [3.4](docs/architecture.md#34-register-preservation-and-two-tier-synchronization) | [`components/hypervisors.md`](docs/components/hypervisors.md), [`systrap-windows.md`](docs/systrap-windows.md) |
 | Lock order or state shared across sandboxes | [3.12](docs/architecture.md#312-state-shared-across-sandboxes-in-one-process) and [3.15](docs/architecture.md#315-sandbox-lifecycle) | [`components/sandbox.md`](docs/components/sandbox.md) |
-| GPU extension | None | [`extensions-plan.md`](docs/extensions-plan.md), [`moonshots.md`](docs/moonshots.md) |
+| GPU extension (`ext/`) | None | [`components/gpu-extension.md`](docs/components/gpu-extension.md); [`extensions-plan.md`](docs/extensions-plan.md) records the plan |
 | Upstream sync or isolation tier | [2](docs/architecture.md#2-repository-layout-and-upstream-synchronization) | [`tier2-index.md`](docs/tier2-index.md) |
 | Runtime failure with a visible symptom | None | [`troubleshooting.md`](docs/troubleshooting.md), column `Source` |
 | Environment variable | None | [`environment.md`](docs/environment.md) |
-| Shared-memory importer (`pkg/gvx/shm`) | None | [`extensions-plan.md`](docs/extensions-plan.md) Section 4.2 |
+| Shared-memory importer (`pkg/gvx/shm`) | None | [`components/gpu-extension.md`](docs/components/gpu-extension.md), [`extensions-plan.md` Section 4.2](docs/extensions-plan.md#42-seam-2-zero-copy-shared-memory-importer-pkggvxshm) |
 | `e2e/` gate or test switch | None | [`environment.md`](docs/environment.md), [`compatibility.md`](docs/compatibility.md) |
 | Tier 2 index, documentation check, or `tools/upstream` mode | [2](docs/architecture.md#2-repository-layout-and-upstream-synchronization) | [`tier2-index.md`](docs/tier2-index.md); Section 2.3 of [`architecture.md`](docs/architecture.md#23-upstream-diff-and-synchronization-procedure) for the modes of `tools/upstream` |
 | CI workflow or CI variable | [4.2](docs/architecture.md#42-continuous-integration-matrix) | Section 5.1 of this document; [`environment.md`](docs/environment.md) Section 3 |

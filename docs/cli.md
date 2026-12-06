@@ -405,6 +405,8 @@ Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongs
 | **Memory cap** | Defaults to the smaller of 4 GiB and 25% of host RAM; override with `-gpu-memory-limit`. |
 | **Renderer exit** | Returns I/O errors to guest GPU calls without restarting the worker. |
 
+[`components/gpu-extension.md`](components/gpu-extension.md) maps the extension to its files.
+
 ---
 
 ## 5. Images, Registries, and Host DNS

@@ -86,7 +86,7 @@ The repository builds four deliverables backed by core subsystems and an isolate
 | :--- | :--- | :--- |
 | Standalone CLI (`rungvx`) | `cmd/rungvx`, `pkg/rungvx` | [`cli.md`](cli.md); [`components/rungvx.md`](components/rungvx.md) |
 | Embeddable Go SDK & Control | `pkg/gvx`, `pkg/gvx/{control,shm,tuning,exttest}` | [Section 3.15](#315-sandbox-lifecycle); [`components/sandbox.md`](components/sandbox.md); [`control-protocol.md`](control-protocol.md) |
-| Extension Submodule (`ext/`) | `ext/cmd/rungvx`, `ext/extensions/gpu` | [`extensions-plan.md`](extensions-plan.md) |
+| Extension Submodule (`ext/`) | `ext/cmd/rungvx`, `ext/extensions/gpu` | [`components/gpu-extension.md`](components/gpu-extension.md); [`extensions-plan.md`](extensions-plan.md) |
 | Optional Containerd Control Shim | `cmd/containerd-shim-gvx-v2`, `internal/gvxshim` | [Section 3.10](#310-optional-containerd-control-adapter); [`components/containerd-shim.md`](components/containerd-shim.md) |
 | Android Library (`gvx-android.aar`) | `android/`, `tools/androidprobe` | [`components/android.md`](components/android.md) |
 | Hardware Hypervisor Backends | `pkg/sentry/platform/{whpx,hvf,hvcommon}` | [`components/hypervisors.md`](components/hypervisors.md) |

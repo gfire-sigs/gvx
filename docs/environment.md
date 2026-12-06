@@ -76,7 +76,7 @@ CI sets some of these variables to select and shape test suites. The others are 
 
 ### 3.2 GPU and Browser Gates (`ext/`)
 
-These gates run in `ext/e2e/` and need images of about 1 GB. [`extensions-plan.md`](extensions-plan.md) and [`moonshots.md`](moonshots.md) describe the extension.
+These gates run in `ext/e2e/` and need images of about 1 GB. [`components/gpu-extension.md`](components/gpu-extension.md) maps the extension to its files.
 
 | Variable | Effect | Default | Source |
 | :--- | :--- | :--- | :--- |

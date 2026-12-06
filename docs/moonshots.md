@@ -7,7 +7,7 @@ This document outlines the architecture for giving Linux browser and GUI guests 
 | **Status** | Phase 0 browser gates and headless macOS Phase 2 (`-gpu=venus`, `-gpu=virgl`) implemented in `ext/` (`-tags ext_gpu`); Windows and Phase 3 proposed. |
 | **Isolation Tier** | Tier 1: `ext/extensions/gpu/` (`virtgpu`, `gpuproto`, `client`, `gpuprobe`), `ext/workers/gpu-renderer/`, `ext/e2e/`, and `scripts/gpu/`; Tier 2: `pkg/sentry/fsimpl/sys/ext_xplat.go`; Tier 3: existing `seam` in `pkg/sentry/fsimpl/sys/sys.go`. |
 | **Target Hosts** | `darwin/arm64` (implemented, headless), `windows/amd64`, `windows/arm64` (proposed); `linux/amd64` and `linux/arm64` optional. |
-| **Companion Specifications** | [`architecture.md`](architecture.md), [`extensions-plan.md`](extensions-plan.md), [`systrap-windows.md`](systrap-windows.md) |
+| **Companion Specifications** | [`architecture.md`](architecture.md), [`components/gpu-extension.md`](components/gpu-extension.md), [`extensions-plan.md`](extensions-plan.md), [`systrap-windows.md`](systrap-windows.md) |
 
 Execution proceeds strictly in phases; each phase begins only after the preceding phase satisfies its exit criterion.
 
@@ -90,7 +90,7 @@ No production Windows product is known to ship `virglrenderer` over ANGLE on Dir
 
 The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128`). It forwards each command to a separate confined renderer process over a socketpair, and that process alone calls host graphics APIs.
 
-The table states the architecture as implemented. Sections 5.2 and 5.3 keep the analysis of the proposal.
+The table states the architecture as implemented; [`components/gpu-extension.md`](components/gpu-extension.md) maps it to files. Sections 5.2 and 5.3 keep the analysis of the proposal.
 
 ![Moonshot GPU Acceleration Architecture](assets/moonshot-gpu.svg)
 
