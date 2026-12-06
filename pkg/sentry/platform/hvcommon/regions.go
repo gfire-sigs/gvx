@@ -56,6 +56,16 @@ type ChunkedFile interface {
 	TotalSize() uint64
 }
 
+// ImmutableReadOnlyFile is a memmap.File whose backing bytes never change for
+// the lifetime of the file instance (for example an EROFS image). When
+// RegionMapConfig.MaxIdleCopyBytes is non-zero, Stage-2 private read-only
+// copies for an ImmutableReadOnlyFile remain cached in a bounded LRU pool
+// across AddressSpace unmaps and releases.
+type ImmutableReadOnlyFile interface {
+	memmap.File
+	ImmutableReadOnly() bool
+}
+
 // HostBlock describes one contiguous host virtual memory range. Slice holds
 // the backing bytes when private-copy fallback may read them.
 type HostBlock struct {
@@ -90,6 +100,9 @@ type RegionMapConfig struct {
 	Base             uint64
 	Limit            uint64
 	SeparateReadOnly bool
+	// MaxIdleCopyBytes bounds total host bytes retained by idle private
+	// read-only copies of ImmutableReadOnlyFile owners. Zero disables caching.
+	MaxIdleCopyBytes uint64
 	LogPrefix        string
 	ErrClosed        error
 	ErrExhausted     error
@@ -106,6 +119,10 @@ type Region struct {
 	copied   []byte
 	filled   []bool
 	refs     int
+
+	idlePrev *Region
+	idleNext *Region
+	inIdle   bool
 }
 
 // Host returns the start of the mapped host virtual range.
@@ -192,12 +209,16 @@ func (l *regionList) remove(r *Region) {
 }
 
 type ownerRegions struct {
-	key        memmap.File
-	rw         regionList
-	ro         regionList
-	persistent bool
-	chunkTotal uint64
-	stored     bool
+	key           memmap.File
+	rw            regionList
+	ro            regionList
+	persistent    bool
+	cacheReadOnly bool
+	chunkTotal    uint64
+	stored        bool
+	// inUse counts active resolveBlocks calls holding a reference to this
+	// owner so evictIdleLocked cannot detach it from m.owners mid-resolve.
+	inUse int
 }
 
 func (o *ownerRegions) empty() bool {
@@ -219,19 +240,19 @@ type RegionUser struct {
 	extCounts map[*Region]int
 }
 
-func (u *RegionUser) use(r *Region) {
+func (u *RegionUser) use(r *Region) bool {
 	if u.last == r {
-		return
+		return false
 	}
 	u.last = r
 	if _, ok := u.set[r]; ok {
-		return
+		return false
 	}
 	if u.set == nil {
 		u.set = make(map[*Region]struct{})
 	}
 	u.set[r] = struct{}{}
-	r.refs++
+	return true
 }
 
 func (u *RegionUser) incExt(r *Region) bool {
@@ -347,19 +368,23 @@ type RegionMap struct {
 	granule          uintptr
 	limit            uint64
 	separateReadOnly bool
+	maxIdleCopyBytes uint64
 	logPrefix        string
 	errClosed        error
 	errExhausted     error
 	errRejected      error
 
-	mu      sync.Mutex
-	be      Stage2Backend
-	closed  bool
-	owners  map[memmap.File]*ownerRegions
-	unowned []*ownerRegions
-	free    []GPAFreeSpan
-	next    uint64
-	count   int
+	mu            sync.Mutex
+	be            Stage2Backend
+	closed        bool
+	owners        map[memmap.File]*ownerRegions
+	unowned       []*ownerRegions
+	free          []GPAFreeSpan
+	next          uint64
+	count         int
+	idleCopyBytes uint64
+	idleHead      *Region // Least recently used idle copy.
+	idleTail      *Region // Most recently used idle copy.
 }
 
 // NewRegionMap creates a RegionMap backed by be and configured by cfg.
@@ -381,6 +406,7 @@ func NewRegionMap(be Stage2Backend, cfg RegionMapConfig) *RegionMap {
 		granule:          cfg.Granule,
 		limit:            cfg.Limit,
 		separateReadOnly: cfg.SeparateReadOnly,
+		maxIdleCopyBytes: cfg.MaxIdleCopyBytes,
 		logPrefix:        prefix,
 		errClosed:        errClosed,
 		errExhausted:     errExhausted,
@@ -404,9 +430,11 @@ func (m *RegionMap) ownerLocked(f memmap.File) *ownerRegions {
 		return o
 	}
 	_, chunked := f.(ChunkedFile)
+	im, isIm := f.(ImmutableReadOnlyFile)
+	cacheRO := isIm && im.ImmutableReadOnly()
 	o, ok := m.owners[f]
 	if !ok {
-		o = &ownerRegions{key: f, persistent: chunked, stored: true}
+		o = &ownerRegions{key: f, persistent: chunked, cacheReadOnly: cacheRO, stored: true}
 		m.owners[f] = o
 	}
 	return o
@@ -452,15 +480,34 @@ func (m *RegionMap) resolveBlocks(u *RegionUser, f memmap.File, blocks []HostBlo
 		return nil, m.errClosed
 	}
 	o := m.ownerLocked(f)
+	o.inUse++
+	var tempPins []*Region
+	defer func() {
+		for _, r := range tempPins {
+			m.decRefLocked(r)
+		}
+		o.inUse--
+		m.cleanupOwnerLocked(o)
+	}()
 	if m.separateReadOnly && o.persistent {
 		write = true
 	}
 	runs := make([]GPARun, 0, len(blocks))
+	var pinned []*Region
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		for _, r := range pinned {
+			m.decRefLocked(r)
+		}
+	}()
 	for _, b := range blocks {
 		if b.Len == 0 {
 			continue
 		}
-		if err := m.coverLocked(o, f, b, write); err != nil {
+		if err := m.coverLocked(o, f, b, write, &tempPins); err != nil {
 			return nil, err
 		}
 		for off := uintptr(0); off < b.Len; {
@@ -478,23 +525,22 @@ func (m *RegionMap) resolveBlocks(u *RegionUser, f memmap.File, blocks []HostBlo
 			}
 			gpa := r.gpa + uint64(cur-r.host)
 			if pinEphemeral && !r.persistent() {
+				prevLen := len(runs)
 				runs = appendRegionRun(runs, gpa, uint64(take), r)
+				if len(runs) > prevLen {
+					m.incRefLocked(r)
+					pinned = append(pinned, r)
+				}
 			} else {
-				if u != nil {
-					u.use(r)
+				if u != nil && u.use(r) {
+					m.incRefLocked(r)
 				}
 				runs = AppendGPARun(runs, gpa, uint64(take))
 			}
 			off += take
 		}
 	}
-	if pinEphemeral {
-		for i := range runs {
-			if runs[i].region != nil {
-				runs[i].region.refs++
-			}
-		}
-	}
+	committed = true
 	return runs, nil
 }
 
@@ -507,7 +553,7 @@ func (m *RegionMap) FinishPin(runs []GPARun, acquired, dropped []*Region) {
 		return
 	}
 	for _, r := range acquired {
-		r.refs++
+		m.incRefLocked(r)
 	}
 	for _, r := range dropped {
 		m.decRefLocked(r)
@@ -544,14 +590,27 @@ func (m *RegionMap) findLocked(o *ownerRegions, addr uintptr, write bool) *Regio
 	return o.ro.find(addr)
 }
 
-func (m *RegionMap) coverLocked(o *ownerRegions, f memmap.File, b HostBlock, write bool) error {
+func (m *RegionMap) pinOverlappingLocked(list regionList, start, end uintptr, tempPins *[]*Region) {
+	i := sort.Search(len(list), func(i int) bool { return list[i].end() > start })
+	for ; i < len(list) && list[i].host < end; i++ {
+		r := list[i]
+		m.incRefLocked(r)
+		*tempPins = append(*tempPins, r)
+	}
+}
+
+func (m *RegionMap) coverLocked(o *ownerRegions, f memmap.File, b HostBlock, write bool, tempPins *[]*Region) error {
 	start, end := m.roundOut(b.Addr, b.Addr+b.Len)
+	// Pin existing regions overlapping [start, end) so evictIdleLocked during
+	// gap allocation cannot evict them out from under this resolveBlocks call.
+	m.pinOverlappingLocked(o.rw, start, end, tempPins)
 	if !m.separateReadOnly || write {
 		if o.rw.covers(start, end) {
 			return nil
 		}
 		if cf, ok := f.(ChunkedFile); ok && o.persistent {
 			m.registerChunksLocked(o, cf)
+			m.pinOverlappingLocked(o.rw, start, end, tempPins)
 			if o.rw.covers(start, end) {
 				return nil
 			}
@@ -561,18 +620,25 @@ func (m *RegionMap) coverLocked(o *ownerRegions, f memmap.File, b HostBlock, wri
 			mapWrite = true
 		}
 		for _, gap := range o.rw.gaps(start, end) {
-			if err := m.addLocked(o, &o.rw, b.Slice, gap[0], gap[1], write, mapWrite); err != nil {
+			r, err := m.addLocked(o, &o.rw, b.Slice, gap[0], gap[1], write, mapWrite)
+			if err != nil {
 				return err
 			}
+			m.incRefLocked(r)
+			*tempPins = append(*tempPins, r)
 		}
 		return nil
 	}
 
+	m.pinOverlappingLocked(o.ro, start, end, tempPins)
 	for _, rwGap := range o.rw.gaps(start, end) {
 		for _, gap := range o.ro.gaps(rwGap[0], rwGap[1]) {
-			if err := m.addLocked(o, &o.ro, b.Slice, gap[0], gap[1], false, false); err != nil {
+			r, err := m.addLocked(o, &o.ro, b.Slice, gap[0], gap[1], false, false)
+			if err != nil {
 				return err
 			}
+			m.incRefLocked(r)
+			*tempPins = append(*tempPins, r)
 		}
 	}
 	return nil
@@ -604,7 +670,7 @@ func (m *RegionMap) registerChunksLocked(o *ownerRegions, cf ChunkedFile) {
 		base := uintptr(unsafe.Pointer(unsafe.SliceData(chunk)))
 		start, end := m.roundOut(base, base+uintptr(len(chunk)))
 		for _, gap := range o.rw.gaps(start, end) {
-			if err := m.addLocked(o, &o.rw, chunk, gap[0], gap[1], true, true); err != nil {
+			if _, err := m.addLocked(o, &o.rw, chunk, gap[0], gap[1], true, true); err != nil {
 				log.Warningf("%s: map the memory file range %#x-%#x: %v", m.logPrefix, gap[0], gap[1], err)
 				break
 			}
@@ -612,9 +678,9 @@ func (m *RegionMap) registerChunksLocked(o *ownerRegions, cf ChunkedFile) {
 	}
 }
 
-func (m *RegionMap) addLocked(o *ownerRegions, list *regionList, slice []byte, start, end uintptr, reqWrite, mapWrite bool) error {
+func (m *RegionMap) addLocked(o *ownerRegions, list *regionList, slice []byte, start, end uintptr, reqWrite, mapWrite bool) (*Region, error) {
 	if end <= start {
-		return fmt.Errorf("%s: invalid host range %#x-%#x", m.logPrefix, start, end)
+		return nil, fmt.Errorf("%s: invalid host range %#x-%#x", m.logPrefix, start, end)
 	}
 	size := end - start
 	align := uint64(m.granule)
@@ -623,25 +689,25 @@ func (m *RegionMap) addLocked(o *ownerRegions, list *regionList, slice []byte, s
 	}
 	gpa, err := m.allocGPALocked(uint64(size), align)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	r := &Region{owner: o, host: start, size: size, gpa: gpa, writable: mapWrite}
 	if err := m.be.MapHost(start, gpa, size, mapWrite); err != nil {
 		if reqWrite || !m.be.RefusedMemory(err) {
 			m.freeGPALocked(gpa, uint64(size))
 			if m.errRejected != nil {
-				return fmt.Errorf("%w: %w", m.errRejected, err)
+				return nil, fmt.Errorf("%w: %w", m.errRejected, err)
 			}
-			return fmt.Errorf("%s: map host range %#x-%#x at %#x: %w", m.logPrefix, start, end, gpa, err)
+			return nil, fmt.Errorf("%s: map host range %#x-%#x at %#x: %w", m.logPrefix, start, end, gpa, err)
 		}
 		if err := m.copyLocked(r, slice); err != nil {
 			m.freeGPALocked(gpa, uint64(size))
-			return err
+			return nil, err
 		}
 	}
 	list.insert(r)
 	m.count++
-	return nil
+	return r, nil
 }
 
 func (m *RegionMap) copyLocked(r *Region, block []byte) error {
@@ -747,14 +813,85 @@ func (m *RegionMap) freeGPALocked(start, size uint64) {
 	}
 }
 
+func (m *RegionMap) incRefLocked(r *Region) {
+	if r.inIdle {
+		m.unidleLocked(r)
+	}
+	r.refs++
+}
+
+func (m *RegionMap) canCacheIdleLocked(r *Region) bool {
+	return m.maxIdleCopyBytes > 0 &&
+		r.copied != nil &&
+		r.owner != nil &&
+		r.owner.cacheReadOnly &&
+		uint64(r.size) <= m.maxIdleCopyBytes
+}
+
+func (m *RegionMap) markIdleLocked(r *Region) {
+	if r.inIdle {
+		return
+	}
+	r.inIdle = true
+	r.idlePrev = m.idleTail
+	r.idleNext = nil
+	if m.idleTail != nil {
+		m.idleTail.idleNext = r
+	} else {
+		m.idleHead = r
+	}
+	m.idleTail = r
+	m.idleCopyBytes += uint64(r.size)
+	for m.idleCopyBytes > m.maxIdleCopyBytes && m.idleHead != nil {
+		m.dropLocked(m.idleHead)
+	}
+}
+
+func (m *RegionMap) unidleLocked(r *Region) {
+	if !r.inIdle {
+		return
+	}
+	if r.idlePrev != nil {
+		r.idlePrev.idleNext = r.idleNext
+	} else {
+		m.idleHead = r.idleNext
+	}
+	if r.idleNext != nil {
+		r.idleNext.idlePrev = r.idlePrev
+	} else {
+		m.idleTail = r.idlePrev
+	}
+	r.idlePrev = nil
+	r.idleNext = nil
+	r.inIdle = false
+	m.idleCopyBytes -= uint64(r.size)
+}
+
 func (m *RegionMap) decRefLocked(r *Region) {
 	r.refs--
 	if r.refs == 0 && !r.persistent() && !m.closed {
+		if m.canCacheIdleLocked(r) {
+			m.markIdleLocked(r)
+			return
+		}
 		m.dropLocked(r)
 	}
 }
 
+func (m *RegionMap) cleanupOwnerLocked(o *ownerRegions) {
+	if !o.empty() || o.inUse > 0 {
+		return
+	}
+	if o.stored {
+		delete(m.owners, o.key)
+		o.stored = false
+	} else if i := slices.Index(m.unowned, o); i >= 0 {
+		m.unowned = slices.Delete(m.unowned, i, i+1)
+	}
+}
+
 func (m *RegionMap) dropLocked(r *Region) {
+	m.unidleLocked(r)
 	o := r.owner
 	if r.writable || !m.separateReadOnly {
 		o.rw.remove(r)
@@ -763,14 +900,7 @@ func (m *RegionMap) dropLocked(r *Region) {
 	}
 	o.chunkTotal = 0
 	m.count--
-	if o.empty() {
-		if o.stored {
-			delete(m.owners, o.key)
-			o.stored = false
-		} else if i := slices.Index(m.unowned, o); i >= 0 {
-			m.unowned = slices.Delete(m.unowned, i, i+1)
-		}
-	}
+	m.cleanupOwnerLocked(o)
 	if err := m.be.UnmapGPA(r.gpa, r.size); err != nil {
 		log.Warningf("%s: unmap guest physical range %#x: %v", m.logPrefix, r.gpa, err)
 		return
@@ -801,9 +931,20 @@ func (m *RegionMap) evictIdleLocked() bool {
 	return m.count < before
 }
 
+// EvictIdle unmaps and frees every currently unreferenced Stage-2 region,
+// including idle cached private copies of ImmutableReadOnlyFile owners.
+func (m *RegionMap) EvictIdle() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+	m.evictIdleLocked()
+}
+
 // Release drops every Stage-2 reference held by u after no vCPU runs u's
 // page tables. Non-persistent regions with zero remaining references unmap
-// immediately.
+// immediately unless eligible for the bounded idle ImmutableReadOnlyFile cache.
 func (m *RegionMap) Release(u *RegionUser) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -853,6 +994,9 @@ func (m *RegionMap) FreeAfterDestroy() {
 	m.unowned = nil
 	m.free = nil
 	m.count = 0
+	m.idleHead = nil
+	m.idleTail = nil
+	m.idleCopyBytes = 0
 }
 
 // Close marks m closed and unmaps every Stage-2 region before partition
@@ -888,7 +1032,18 @@ func (m *RegionMap) Close() error {
 	m.unowned = nil
 	m.free = nil
 	m.count = 0
+	m.idleHead = nil
+	m.idleTail = nil
+	m.idleCopyBytes = 0
 	return errs
+}
+
+// IdleCopyBytes returns the host bytes currently retained by idle cached
+// read-only copies.
+func (m *RegionMap) IdleCopyBytes() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.idleCopyBytes
 }
 
 // RegionCount returns the number of active Stage-2 regions.

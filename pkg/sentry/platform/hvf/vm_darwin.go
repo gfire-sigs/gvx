@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -74,6 +75,12 @@ type vmState struct {
 	kernel kernelMap // Process-wide TTBR1 tables and vector page.
 	pool   workerPool
 
+	// icGen increments whenever any AddressSpace maps executable pages in this
+	// VM. icFlushed records the highest icGen for which IC IALLUIS + DSB ISH
+	// has completed across the inner-shareable domain.
+	icGen     atomic.Uint64
+	icFlushed atomic.Uint64
+
 	// users counts address spaces that still use slab memory. The slab memory
 	// stays mapped until the last user releases it, even after Close.
 	users     int
@@ -109,11 +116,14 @@ func acquireVM() (*vmState, error) {
 }
 
 // releaseVM drops one Platform reference and destroys the VM with the last.
+// When another Platform keeps the shared VM open, releaseVM evicts idle
+// unreferenced Stage-2 copies so closed sandboxes do not pin dead filesystems.
 func releaseVM(v *vmState) error {
 	vmGlobal.Lock()
 	defer vmGlobal.Unlock()
 	vmGlobal.refs--
 	if vmGlobal.refs > 0 {
+		v.regions.evictIdle()
 		return nil
 	}
 	vmGlobal.vm = nil
@@ -298,6 +308,24 @@ func (v *vmState) slabStats() slabStats {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return slabStats{blocks: len(v.slabs), pagesInUse: v.pagesInUse}
+}
+
+// icGenPtr returns the VM-wide executable-code generation counter.
+func (v *vmState) icGenPtr() *atomic.Uint64 {
+	return &v.icGen
+}
+
+// noteICFlushed records that an IC IALLUIS + DSB ISH covering gen completed.
+func (v *vmState) noteICFlushed(gen uint64) {
+	for {
+		cur := v.icFlushed.Load()
+		if gen <= cur {
+			return
+		}
+		if v.icFlushed.CompareAndSwap(cur, gen) {
+			return
+		}
+	}
 }
 
 // resolveMemory returns the guest physical runs of the host blocks of bs and

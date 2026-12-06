@@ -53,22 +53,30 @@ type stage1Tables struct {
 	released bool
 
 	tlbGen atomic.Uint64
-	icGen  atomic.Uint64
+	icGen  *atomic.Uint64
 	dead   atomic.Bool
 }
 
 var nextStage1ID atomic.Uint64
 
-func newStage1Tables(pages pageAllocator, kernel *pagetables.PageTables) (*stage1Tables, error) {
+// newStage1Tables creates a Stage-1 table tree. When icGen is non-nil,
+// executable mappings increment that shared VM-wide generation counter before
+// tlbGen advances so quiesce and prepareEntry observe strict release-acquire
+// ordering.
+func newStage1Tables(pages pageAllocator, kernel *pagetables.PageTables, icGen *atomic.Uint64) (*stage1Tables, error) {
 	alloc := newTableAlloc(pages)
 	if err := alloc.Reserve(2); err != nil {
 		alloc.Drain()
 		return nil, err
 	}
+	if icGen == nil {
+		icGen = new(atomic.Uint64)
+	}
 	return &stage1Tables{
 		id:    nextStage1ID.Add(1),
 		pt:    pagetables.NewWithUpper(alloc, kernel, userUpperStart),
 		alloc: alloc,
+		icGen: icGen,
 	}, nil
 }
 
@@ -87,6 +95,9 @@ func (s *stage1Tables) mapRange(va, ipa, length uint64, at hostarch.AccessType) 
 	}
 	replaced := s.pt.Map(hostarch.Addr(va), uintptr(length), pagetables.MapOpts{AccessType: at, User: true}, uintptr(ipa))
 	if at.Execute {
+		// Advance the VM-wide icGen BEFORE noteChange advances tlbGen so any
+		// vCPU that observes the new tlbGen in prepareEntry is guaranteed to
+		// observe the new icGen as well.
 		s.icGen.Add(1)
 	}
 	return s.noteChange(replaced), nil

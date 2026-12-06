@@ -21,7 +21,7 @@ import "z.gfire.dev/gvx/pkg/sentry/platform/hvcommon"
 type CommPage struct {
 	hvcommon.CommHeader
 	Flags uint64        // 304: host-to-guest flush flags.
-	_     uint64        // 312.
+	Root  uint64        // 312: TTBR0_EL1 value reloaded when flagFlushTLB is set.
 	VRegs [32][2]uint64 // 320: V0..V31 (Q0..Q31).
 	FPSR  uint64        // 832.
 	FPCR  uint64        // 840.

@@ -143,10 +143,13 @@ type vcpuWorker struct {
 	curPT   atomic.Pointer[stage1Tables]
 	inGuest atomic.Bool
 	// exits counts the returns of hv_vcpu_run. memoryBarrier waits on it.
-	exits      atomic.Uint64
-	enterTLB   atomic.Uint64
-	cancelErr  atomic.Pointer[error]
-	destroyed  atomic.Bool
+	exits     atomic.Uint64
+	enterTLB  atomic.Uint64
+	cancelErr atomic.Pointer[error]
+	destroyed atomic.Bool
+	// lastPT records the stage1Tables.id last executed by this worker.
+	// Protected by workerPool.mu.
+	lastPT     uint64
 	archWorker // Fields that only the worker thread touches.
 }
 
@@ -328,9 +331,11 @@ func (p *workerPool) record(err error) {
 	p.mu.Unlock()
 }
 
-// acquire returns an idle worker, starts one while slots remain, or waits for a
-// release. An interrupt ends the wait with errInterruptedWait.
-func (p *workerPool) acquire(c *Context) (*vcpuWorker, error) {
+// acquire returns an idle worker, preferring one whose lastPT matches ptID so
+// TTBR0 and the local TLB stay warm. If no idle worker exists, acquire starts
+// one while slots remain or waits for a release. An interrupt ends the wait
+// with errInterruptedWait.
+func (p *workerPool) acquire(c *Context, ptID uint64) (*vcpuWorker, error) {
 	for {
 		p.mu.Lock()
 		if p.stopping {
@@ -338,7 +343,16 @@ func (p *workerPool) acquire(c *Context) (*vcpuWorker, error) {
 			return nil, errPlatformClosed
 		}
 		if n := len(p.idle); n > 0 {
-			w := p.idle[n-1]
+			idx := n - 1
+			for i := n - 1; i >= 0; i-- {
+				if p.idle[i].lastPT == ptID {
+					idx = i
+					break
+				}
+			}
+			w := p.idle[idx]
+			copy(p.idle[idx:], p.idle[idx+1:])
+			p.idle[n-1] = nil
 			p.idle = p.idle[:n-1]
 			p.mu.Unlock()
 			return w, nil
@@ -408,10 +422,12 @@ func (p *workerPool) cancelWait(ch chan *vcpuWorker) bool {
 	return false
 }
 
-// release returns a worker, preferring the longest-waiting Switch.
-func (p *workerPool) release(w *vcpuWorker) {
+// release returns a worker, preferring the longest-waiting Switch in FIFO
+// order to prevent starvation.
+func (p *workerPool) release(w *vcpuWorker, ptID uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	w.lastPT = ptID
 	if len(p.waiters) > 0 && !p.stopping {
 		ch := p.waiters[0]
 		p.waiters = p.waiters[1:]
@@ -547,9 +563,17 @@ func (v *vmState) concurrency() int {
 	return v.pool.limit
 }
 
+// startedCount returns the number of started vCPU workers.
+func (p *workerPool) startedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.started
+}
+
 // switchContext runs one guest slice of c on a pooled vCPU.
 func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, c *Context, as *AddressSpace, ac *arch.Context64) (*linux.SignalInfo, hostarch.AccessType, error) {
-	w, err := v.pool.acquire(c)
+	ptID := as.pt.id
+	w, err := v.pool.acquire(c, ptID)
 	if err != nil {
 		if errors.Is(err, errInterruptedWait) {
 			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
@@ -571,7 +595,7 @@ func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, 
 	c.hw.mu.Lock()
 	c.hw.worker = nil
 	c.hw.mu.Unlock()
-	v.pool.release(w)
+	v.pool.release(w, ptID)
 
 	info, at, err := r.info, r.at, r.err
 	r.ctx, r.mm, r.c, r.as, r.ac, r.info, r.err = nil, nil, nil, nil, nil, nil, nil

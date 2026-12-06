@@ -105,14 +105,14 @@ const (
 const (
 	// flagReloadRoot asks the stub to write the page-table root and flush
 	// the TLB before it returns to user mode.
-	flagReloadRoot uint32 = 1 << 0
+	flagReloadRoot uint32 = hvcommon.A64FlagReloadTTBR0
 
 	// flagFullRestore asks the amd64 stub to return with IRETQ so RCX and R11
 	// keep their values.
 	flagFullRestore uint32 = 1 << 1
 
 	// flagICacheSync asks the arm64 stub to invalidate the instruction cache.
-	flagICacheSync uint32 = 1 << 2
+	flagICacheSync uint32 = hvcommon.A64FlagFlushICache
 )
 
 // CommPage is the 4KB page that the in-partition stub and the Sentry share.
