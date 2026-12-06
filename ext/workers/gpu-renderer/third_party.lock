@@ -15,7 +15,7 @@ DRIVER_SOURCE_VERSION=26.3.0
 DRIVER_SOURCE_URL=https://archive.mesa3d.org/mesa-26.3.0.tar.xz
 DRIVER_SOURCE_SHA256=91d729aa68bb89e4ec857841300bbe922bcb3e52b1f97566ca83930d3b28343a
 DRIVER_SOURCE_PYTHON_REQUIREMENTS=packaging==26.3
-TOOLCHAIN.llvm.version=23.1.7
+TOOLCHAIN.llvm.version=23.1.7_1
 TOOLCHAIN.libclc.version=23.1.7
 TOOLCHAIN.spirv-llvm-translator.version=23.1.4
 TOOLCHAIN.spirv-tools.version=1.4.363.0
