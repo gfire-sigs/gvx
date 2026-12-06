@@ -53,9 +53,7 @@ func TestGlobalMemoryBarrierForcesARunningVCPUThroughAnExit(t *testing.T) {
 	g := newGuest(t, plat, insnBSelf)
 	res := g.switchAsync()
 	waitInGuest(t, g.ctx)
-	g.ctx.hw.mu.Lock()
-	w := g.ctx.hw.worker
-	g.ctx.hw.mu.Unlock()
+	w := g.ctx.hw.worker.Load()
 
 	// A barrier that finds the vCPU in the guest returns only after an exit. A
 	// later barrier can find the vCPU between two entries, so only the first
