@@ -128,6 +128,16 @@ var (
 	OCIRegistryIdleTimeout = defineDuration("oci.registry_idle_timeout", time.Minute, time.Second, 24*time.Hour,
 		"Time that a registry request may go without data before the pull fails.")
 
+	// FSImageVolumeMaxCount bounds the number of image-declared volumes mounted at boot.
+	FSImageVolumeMaxCount = defineInt("fs.image_volume.max_count", 64, 1, 1024, "volumes",
+		"Largest number of Config.Volumes paths from an OCI image auto-mounted as tmpfs at boot.")
+	// FSImageVolumeMaxCopyBytes bounds initial bytes seeded into auto-mounted image volumes.
+	FSImageVolumeMaxCopyBytes = defineSize("fs.image_volume.max_copy_bytes", 512*mib, kib, 64*gib,
+		"Largest total byte size copied from image layers into auto-mounted OCI volumes at boot (capped at half of --memory when smaller).")
+	// FSImageVolumeMaxCopyEntries bounds initial entries seeded into auto-mounted image volumes.
+	FSImageVolumeMaxCopyEntries = defineInt("fs.image_volume.max_copy_entries", 100_000, 1, 10_000_000, "entries",
+		"Largest total entry count copied from image layers into auto-mounted OCI volumes at boot.")
+
 	// ControlMaxConnections bounds concurrent connections on the control socket.
 	ControlMaxConnections = defineInt("control.max_connections", 64, 1, 1024, "connections",
 		"Largest number of concurrent client connections accepted on the control socket.")
