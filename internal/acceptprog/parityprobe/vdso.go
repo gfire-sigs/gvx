@@ -192,6 +192,95 @@ func runVDSOCheck(span bool) bool {
 		return false
 	}
 
+	// Verify monotonic advancement across short raw nanosleep intervals. Unlike
+	// time.Sleep, syscall.Nanosleep bypasses Go's vDSO-backed timer loop, so a
+	// frozen VDSO clock (such as BaseCycles ahead of guest CNTVCT_EL0) reports
+	// 0 ms VDSO elapsed while raw SYS_CLOCK_GETTIME advances by ~80 ms.
+	const nanosleepSteps = 3
+	for step := range nanosleepSteps {
+		rawMono0Lo, err := rawClockGettimeNS(linuxClockMonotonic)
+		if err != nil {
+			fmt.Println("FAIL vdso-nanosleep-advance: raw mono before-lo:", err)
+			return false
+		}
+		rawReal0Lo, err := rawClockGettimeNS(linuxClockRealtime)
+		if err != nil {
+			fmt.Println("FAIL vdso-nanosleep-advance: raw real before-lo:", err)
+			return false
+		}
+		vdso0 := time.Now()
+		rawMono0Hi, err := rawClockGettimeNS(linuxClockMonotonic)
+		if err != nil {
+			fmt.Println("FAIL vdso-nanosleep-advance: raw mono before-hi:", err)
+			return false
+		}
+		rawReal0Hi, err := rawClockGettimeNS(linuxClockRealtime)
+		if err != nil {
+			fmt.Println("FAIL vdso-nanosleep-advance: raw real before-hi:", err)
+			return false
+		}
+
+		req := syscall.Timespec{Nsec: int64(80 * time.Millisecond)}
+		for {
+			var rem syscall.Timespec
+			if err := syscall.Nanosleep(&req, &rem); err == syscall.EINTR {
+				req = rem
+				continue
+			} else if err != nil {
+				fmt.Println("FAIL vdso-nanosleep-advance: nanosleep:", err)
+				return false
+			}
+			break
+		}
+
+		rawMono1Lo, err := rawClockGettimeNS(linuxClockMonotonic)
+		if err != nil {
+			fmt.Println("FAIL vdso-nanosleep-advance: raw mono after-lo:", err)
+			return false
+		}
+		rawReal1Lo, err := rawClockGettimeNS(linuxClockRealtime)
+		if err != nil {
+			fmt.Println("FAIL vdso-nanosleep-advance: raw real after-lo:", err)
+			return false
+		}
+		vdso1 := time.Now()
+		rawMono1Hi, err := rawClockGettimeNS(linuxClockMonotonic)
+		if err != nil {
+			fmt.Println("FAIL vdso-nanosleep-advance: raw mono after-hi:", err)
+			return false
+		}
+		rawReal1Hi, err := rawClockGettimeNS(linuxClockRealtime)
+		if err != nil {
+			fmt.Println("FAIL vdso-nanosleep-advance: raw real after-hi:", err)
+			return false
+		}
+
+		vdsoMonoDt := vdso1.Sub(vdso0)
+		rawMonoMin := time.Duration(rawMono1Lo - rawMono0Hi)
+		rawMonoMax := time.Duration(rawMono1Hi - rawMono0Lo)
+		vdsoRealDt := time.Duration(vdso1.UnixNano() - vdso0.UnixNano())
+		rawRealMin := time.Duration(rawReal1Lo - rawReal0Hi)
+		rawRealMax := time.Duration(rawReal1Hi - rawReal0Lo)
+		// Require VDSO monotonic and realtime to advance meaningfully inside
+		// the 1 s update interval and remain within 100 ms of the bracketed
+		// raw syscall interval across slow CI VM scheduling jitter.
+		const (
+			minAdvance   = 20 * time.Millisecond
+			bracketSlack = 100 * time.Millisecond
+		)
+		if vdsoMonoDt < minAdvance || vdsoMonoDt < rawMonoMin-bracketSlack || vdsoMonoDt > rawMonoMax+bracketSlack {
+			fmt.Printf("FAIL vdso-nanosleep-advance: step %d mono vdso=%v raw=[%v, %v]\n",
+				step, vdsoMonoDt, rawMonoMin, rawMonoMax)
+			return false
+		}
+		if vdsoRealDt < minAdvance || vdsoRealDt < rawRealMin-bracketSlack || vdsoRealDt > rawRealMax+bracketSlack {
+			fmt.Printf("FAIL vdso-nanosleep-advance: step %d real vdso=%v raw=[%v, %v]\n",
+				step, vdsoRealDt, rawRealMin, rawRealMax)
+			return false
+		}
+	}
+	fmt.Println("PASS vdso-nanosleep-advance")
+
 	// Verify monotonic advancement across short intervals (catches frozen or
 	// wildly fast VDSO clocks).
 	prev := time.Now()

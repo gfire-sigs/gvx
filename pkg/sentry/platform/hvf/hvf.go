@@ -168,6 +168,40 @@ func (*Platform) SeccompInfo() platform.SeccompInfo {
 	return platform.StaticSeccompInfo{PlatformName: PlatformName}
 }
 
+// SupportsHostVDSO reports whether this VM verified a synchronized guest
+// CNTVCT_EL0 domain suitable for publishing VDSO timekeeping parameters.
+func (p *Platform) SupportsHostVDSO() bool {
+	if p == nil || p.vm == nil {
+		return false
+	}
+	return p.vm.supportsHostVDSO()
+}
+
+// GuestCounterState implements sentrytime.GuestCounterDomain.
+func (p *Platform) GuestCounterState() (offset int64, gen uint64, ok bool) {
+	if p == nil || p.vm == nil {
+		return 0, 0, false
+	}
+	return p.vm.guestCounterState()
+}
+
+// GuestCycles implements sentrytime.GuestCounterReader by reading the verified
+// guest CNTVCT_EL0 domain (mach_absolute_time - vtimerOffset) directly.
+func (p *Platform) GuestCycles() (int64, bool) {
+	if p == nil || p.vm == nil {
+		return 0, false
+	}
+	return p.vm.guestCycles()
+}
+
+// CheckCounterDrift implements sentrytime.GuestCounterDomain.
+func (p *Platform) CheckCounterDrift() {
+	if p == nil || p.vm == nil {
+		return
+	}
+	p.vm.checkCounterDrift()
+}
+
 // Context implements platform.Context for macOS Hypervisor.framework.
 //
 // A Context owns no vCPU. Each Switch borrows a vCPU thread from the pool for

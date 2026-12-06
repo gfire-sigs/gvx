@@ -81,6 +81,18 @@ type vmState struct {
 	icGen     atomic.Uint64
 	icFlushed atomic.Uint64
 
+	// counterState publishes the VM's calibrated guest CNTVCT_EL0 domain for
+	// VDSO timekeeping. counterUpdateMu serializes calibration and drift updates.
+	// counterCheckGen increments after each detected host-sleep shift so every
+	// live worker checks its own vtimer_offset before entering EL0.
+	counterState    atomic.Pointer[counterDomainState]
+	counterUpdateMu sync.Mutex
+	counterCheckGen atomic.Uint64
+	// Test hooks for deterministic counter calibration and sleep-shift tests.
+	machAbsFn     func() uint64
+	hostCounterFn func() uint64
+	calibWaitFn   func()
+
 	// users counts address spaces that still use slab memory. The slab memory
 	// stays mapped until the last user releases it, even after Close.
 	users     int
@@ -143,7 +155,12 @@ func newVMState() (*vmState, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newVMStateOn(hvBackend{}, bits, maxVCPUs)
+	v, err := newVMStateOn(hvBackend{}, bits, maxVCPUs)
+	if err != nil {
+		return nil, err
+	}
+	v.calibrateCounter()
+	return v, nil
 }
 
 // newVMStateOn builds the VM state over a backend. Tests pass a backend that

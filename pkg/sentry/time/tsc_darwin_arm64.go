@@ -16,10 +16,22 @@
 
 package time
 
-// ReadCounterTicks returns the virtual counter CNTVCT_EL0. It advances at
-// CounterFrequencyHz and is the counter that mach_absolute_time reads.
+func machAbsoluteTimeTrampoline()
+func addrOfMachAbsoluteTime() uintptr
+
+// libSystem exports uint64_t mach_absolute_time(void).
+//
+//go:cgo_import_dynamic libc_mach_absolute_time mach_absolute_time "/usr/lib/libSystem.B.dylib"
+
+var machAbsoluteTimeAddr = addrOfMachAbsoluteTime()
+
+// ReadCounterTicks returns mach_absolute_time ticks. It advances at
+// CounterFrequencyHz (CNTFRQ_EL0) and pauses while the host sleeps, matching
+// MonotonicNanoseconds (CLOCK_UPTIME_RAW). Host EL0 MRS CNTVCT_EL0 reads the
+// raw un-offset counter that keeps advancing across host sleep.
 func ReadCounterTicks() uint64 {
-	return uint64(Rdtsc())
+	ticks, _, _ := darwinRawSyscall6(machAbsoluteTimeAddr, 0, 0, 0, 0, 0, 0)
+	return uint64(ticks)
 }
 
 // CounterFrequencyHz returns the CNTFRQ_EL0 frequency of ReadCounterTicks.

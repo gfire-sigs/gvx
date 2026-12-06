@@ -78,15 +78,17 @@ type hvArchSymbols struct {
 	// vmConfigGetDefaultIPASize is optional: macOS 13 added it.
 	vmConfigGetDefaultIPASize uintptr
 
-	vcpuCreate       uintptr
-	vcpuDestroy      uintptr
-	vcpuRun          uintptr
-	vcpusExit        uintptr
-	vcpuGetReg       uintptr
-	vcpuSetReg       uintptr
-	vcpuGetSysReg    uintptr
-	vcpuSetSysReg    uintptr
-	vcpuGetSimdFPReg uintptr
+	vcpuCreate          uintptr
+	vcpuDestroy         uintptr
+	vcpuRun             uintptr
+	vcpusExit           uintptr
+	vcpuGetReg          uintptr
+	vcpuSetReg          uintptr
+	vcpuGetSysReg       uintptr
+	vcpuSetSysReg       uintptr
+	vcpuGetSimdFPReg    uintptr
+	vcpuGetVTimerOffset uintptr
+	vcpuSetVTimerOffset uintptr
 }
 
 func (s *hvSymbols) resolveArch(resolve func(string) (uintptr, error)) error {
@@ -111,8 +113,11 @@ func (s *hvSymbols) resolveArch(resolve func(string) (uintptr, error)) error {
 		}
 		*entry.dst = sym
 	}
-	// The default IPA size query is optional.
+	// The default IPA size query and VTimer offset accessors are optional so
+	// stripped environments still load symbols and fail closed in calibration.
 	s.vmConfigGetDefaultIPASize, _ = resolve("hv_vm_config_get_default_ipa_size")
+	s.vcpuGetVTimerOffset, _ = resolve("hv_vcpu_get_vtimer_offset")
+	s.vcpuSetVTimerOffset, _ = resolve("hv_vcpu_set_vtimer_offset")
 	return nil
 }
 
@@ -227,9 +232,56 @@ func hvGetSimdFPReg(id uint64, q uint32) ([2]uint64, error) {
 	return val, nil
 }
 
+// hvGetVTimerOffset reads the VTimer offset of a vCPU. Hypervisor.framework
+// defines guest CNTVCT_EL0 = mach_absolute_time() - vtimer_offset.
+func hvGetVTimerOffset(id uint64) (uint64, error) {
+	s, err := loadSymbols()
+	if err != nil {
+		return 0, err
+	}
+	if s.vcpuGetVTimerOffset == 0 {
+		return 0, &hvError{fn: "hv_vcpu_get_vtimer_offset", code: hvErrUnsupport}
+	}
+	var val uint64
+	r1, _, _ := darwinSyscall6(s.vcpuGetVTimerOffset, uintptr(id), uintptr(unsafe.Pointer(&val)), 0, 0, 0, 0)
+	if err := hvResult("hv_vcpu_get_vtimer_offset", r1); err != nil {
+		return 0, err
+	}
+	return val, nil
+}
+
+// hvSetVTimerOffset writes the VTimer offset of a vCPU. Only the creating
+// thread may call it.
+func hvSetVTimerOffset(id uint64, offset uint64) error {
+	s, err := loadSymbols()
+	if err != nil {
+		return err
+	}
+	if s.vcpuSetVTimerOffset == 0 {
+		return &hvError{fn: "hv_vcpu_set_vtimer_offset", code: hvErrUnsupport}
+	}
+	r1, _, _ := darwinSyscall6(s.vcpuSetVTimerOffset, uintptr(id), uintptr(offset), 0, 0, 0, 0)
+	return hvResult("hv_vcpu_set_vtimer_offset", r1)
+}
+
+func machAbsoluteTimeTrampoline()
+func addrOfMachAbsoluteTime() uintptr
+
+var machAbsoluteTimeAddr = addrOfMachAbsoluteTime()
+
+// readMachAbsoluteTime returns mach_absolute_time ticks. It pauses during host
+// sleep and shares CNTFRQ_EL0 with guest CNTVCT_EL0.
+func readMachAbsoluteTime() uint64 {
+	ticks, _, _ := darwinRawSyscall6(machAbsoluteTimeAddr, 0, 0, 0, 0, 0, 0)
+	return uint64(ticks)
+}
+
 // readSystemCounter returns CNTPCT_EL0, the hardware system counter. The host
 // may read it at EL0 on macOS.
 func readSystemCounter() uint64
+
+// readHostVirtualCounter returns host EL0 CNTVCT_EL0, matching sentrytime.Rdtsc.
+func readHostVirtualCounter() uint64
 
 // readCounterFreq returns CNTFRQ_EL0, the frequency of CNTPCT_EL0 in Hz.
 func readCounterFreq() uint64
