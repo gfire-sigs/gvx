@@ -152,6 +152,7 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 - Below a header cell such as ``Files in `directory``: a Go or assembly name in any column that does not exist below the directory. The header can also read `File in`, `File(s) in`, or `Registered in`.
 - Below the same header: an entry of the first column that does not exist below the directory.
 - A `toc:begin` block that lacks an entry for a heading of level 2 or 3.
+- A row of [`environment.md`](environment.md) that names a file without its variable. Such a row also fails when it lacks a Go or script file of the repository that reads the variable.
 - A code fence or an HTML comment that stays open to the end of a file.
 
 ![Upstream Synchronization Pipeline](assets/upstream-sync.svg)
