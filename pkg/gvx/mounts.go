@@ -525,6 +525,12 @@ func ParseMount(spec string) (Mount, error) {
 			if ephemeral || hasVolSize || (driver != "" && MountDriver(driver) != DriverHostfs) {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
 			}
+		case MountOverlay:
+			// symlinks and perms also apply to a host directory lower,
+			// checked once the source is classified below.
+			if hasMetaDir {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: meta-dir applies to directory bind mounts and hostfs volumes only", spec)
+			}
 		default:
 			return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
 		}
@@ -632,6 +638,9 @@ func ParseMount(spec string) (Mount, error) {
 				}
 				m.VolumeName = src
 			}
+		}
+		if (hasSymlinks || hasPerms) && m.HostPath == "" {
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks and perms on type=overlay need a host directory lower", spec)
 		}
 		if hasUpper {
 			if upper == "" {
@@ -1088,6 +1097,10 @@ func (m Mount) validate() error {
 			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("SymlinkMode applies to directory bind mounts and hostfs volumes only")
 			}
+		case MountOverlay:
+			if m.HostPath == "" {
+				return errors.New("SymlinkMode on an overlay mount needs a host directory lower")
+			}
 		default:
 			return errors.New("SymlinkMode applies to directory bind mounts and hostfs volumes only")
 		}
@@ -1101,6 +1114,10 @@ func (m Mount) validate() error {
 		case MountVolume:
 			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
+			}
+		case MountOverlay:
+			if m.HostPath == "" {
+				return errors.New("PermMode on an overlay mount needs a host directory lower")
 			}
 		default:
 			return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
@@ -1829,12 +1846,24 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 					return fmt.Errorf("gvx: overlay lower %q must be a directory: %w", hostPath, ErrInvalidConfig)
 				}
 				sm.hostPath = hostPath
-				key := newWorkspaceKey(hostPath, false, true, true, HostPermVirtual)
+				effPermMode, err := parseHostPermMode(m.PermMode)
+				if err != nil {
+					return fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+				}
+				key := newWorkspaceKey(hostPath, false, true, true, effPermMode)
 				ws, ok := shared[key]
 				if !ok {
+					// PermHost shows host modes and owners and ignores
+					// .gvx_meta by itself; the virtual lower ignores it too.
+					var openSymMode hostfs.SymlinkMode
+					if m.SymlinkMode != "" {
+						openSymMode = hostfsSymlinkMode(m.SymlinkMode)
+					}
 					ws, err = hostfs.OpenWorkspaceWithOptions(hostPath, hostfs.OpenOptions{
 						ReadOnly:    true,
-						IgnoreMeta:  true,
+						IgnoreMeta:  effPermMode != HostPermHost,
+						SymlinkMode: openSymMode,
+						PermMode:    hostfsPermMode(effPermMode),
 						RestoreMode: forRestore,
 					})
 					if err != nil {
