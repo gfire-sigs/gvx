@@ -69,7 +69,7 @@ go run ./tools/upstream -mode=audit -max-ratio=0.045
 go run ./tools/licenses -check
 ```
 
-If you modify tunables in `pkg/gvx/tuning`, regenerate the table in [`docs/cli.md`](docs/cli.md) with `go test ./pkg/gvx/tuning -run TestDocsMatchRegistry -update`. If you modify `// +stateify savable` structs, run `./scripts/gostateify.sh`.
+If you modify tunables in `pkg/gvx/tuning`, regenerate the table in [`docs/tunables.md`](docs/tunables.md) with `go test ./pkg/gvx/tuning -run TestDocsMatchRegistry -update`. If you modify `// +stateify savable` structs, run `./scripts/gostateify.sh`.
 
 If you add, remove, or rename a `*_windows*`, `*_darwin*`, or `*_xplat*` file inside an upstream package, or change the first doc comment of one, run `go run ./tools/upstream -mode=index`. If you edit documentation or move a source file that documentation names, run `go run ./tools/upstream -mode=doccheck`.
 

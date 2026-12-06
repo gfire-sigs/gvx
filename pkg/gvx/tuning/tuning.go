@@ -19,7 +19,7 @@
 // own sysctl files, module parameters, and netlink requests. Every entry has a
 // dotted name, a type, a default, a range, a unit, and a one-sentence
 // description. The Go SDK (gvx.Config.Tuning), the rungvx flags (--tune and
-// --tune-file), "rungvx tune list", and the table in docs/cli.md all come from
+// --tune-file), "rungvx tune list", and the table in docs/tunables.md all come from
 // the same registry.
 //
 // A Values holds the settings of one sandbox. The zero value holds the
@@ -390,7 +390,7 @@ func (e Entry) RangeText() string {
 	return e.format(e.Min) + " to " + e.format(e.Max)
 }
 
-// MarkdownTable returns the table of the registry for docs/cli.md. The test
+// MarkdownTable returns the table of the registry for docs/tunables.md. The test
 // of the package keeps the documentation equal to this text.
 func MarkdownTable() string {
 	var b strings.Builder
