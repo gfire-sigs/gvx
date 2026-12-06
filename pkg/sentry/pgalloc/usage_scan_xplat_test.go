@@ -28,7 +28,7 @@ import (
 
 func TestCanSkipUsageScan(t *testing.T) {
 	cgroups := map[uint32]struct{}{1: {}}
-	wantAll := runtime.GOOS != "windows"
+	wantAll := runtime.GOOS != "windows" && runtime.GOOS != "darwin"
 	if got := canSkipUsageScan(nil); got != wantAll {
 		t.Errorf("canSkipUsageScan(nil) on %s = %t, want %t", runtime.GOOS, got, wantAll)
 	}

@@ -2,7 +2,19 @@
 
 package unix
 
-import "unsafe"
+import (
+	"runtime"
+	"sync"
+	"unsafe"
+)
+
+const mincorePoolPages = 1024
+
+// mincoreBufPool reuses heap-backed residency buffers across darwinMincore
+// calls to avoid per-call allocations for spans up to mincorePoolPages.
+var mincoreBufPool = sync.Pool{
+	New: func() any { return new([mincorePoolPages]byte) },
+}
 
 //go:cgo_import_dynamic libc_mincore mincore "/usr/lib/libSystem.B.dylib"
 
@@ -17,6 +29,8 @@ var libc_mincore_trampoline_addr uintptr
 // needs a host-page-aligned address. The function queries the enclosing host
 // pages and copies each host-page result to the pages that start inside it, so
 // every byte comes from the kernel.
+//
+//go:uintptrescapes
 func darwinMincore(addr, length, vecAddr uintptr) Errno {
 	if addr&(MincorePageSize-1) != 0 {
 		return EINVAL
@@ -26,9 +40,27 @@ func darwinMincore(addr, length, vecAddr uintptr) Errno {
 	}
 	hostPage := uintptr(Getpagesize())
 	base := addr &^ (hostPage - 1)
-	span := (addr + length - base + hostPage - 1) &^ (hostPage - 1)
-	resident := make([]byte, span/hostPage)
-	if _, _, errno := syscall_syscall(libc_mincore_trampoline_addr, base, span, uintptr(unsafe.Pointer(&resident[0]))); errno != 0 {
+	end := addr + length
+	if end < addr {
+		return ENOMEM
+	}
+	rawSpan := end - base
+	span := (rawSpan + hostPage - 1) &^ (hostPage - 1)
+	if span < rawSpan || span == 0 {
+		return ENOMEM
+	}
+	hostPages := span / hostPage
+	var resident []byte
+	if hostPages <= mincorePoolPages {
+		pooled := mincoreBufPool.Get().(*[mincorePoolPages]byte)
+		defer mincoreBufPool.Put(pooled)
+		resident = pooled[:hostPages]
+	} else {
+		resident = make([]byte, hostPages)
+	}
+	_, _, errno := syscall_syscall(libc_mincore_trampoline_addr, base, span, uintptr(unsafe.Pointer(&resident[0])))
+	runtime.KeepAlive(resident)
+	if errno != 0 {
 		return errno
 	}
 	pages := (length + MincorePageSize - 1) / MincorePageSize

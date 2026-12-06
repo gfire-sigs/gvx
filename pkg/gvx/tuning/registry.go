@@ -84,7 +84,7 @@ var (
 	MemoryGuardPollInterval = defineMutableDuration("memory.guard.poll_interval", 5*time.Millisecond, time.Millisecond, 10*time.Second,
 		"Time between two readings of the guest memory use when the sandbox has a memory limit.")
 	// MemoryGuardHostPollInterval is the poll interval when the limit is the host RAM.
-	MemoryGuardHostPollInterval = defineMutableDuration("memory.guard.host_poll_interval", 100*time.Millisecond, time.Millisecond, 10*time.Second,
+	MemoryGuardHostPollInterval = defineMutableDuration("memory.guard.host_poll_interval", 500*time.Millisecond, time.Millisecond, 10*time.Second,
 		"Time between two readings of the guest memory use when the limit is the RAM of the host.")
 	// MemoryCgroupPollInterval is the poll interval of a cgroup near its memory.max.
 	MemoryCgroupPollInterval = defineDuration("memory.cgroup.poll_interval", 5*time.Millisecond, time.Millisecond, 10*time.Second,

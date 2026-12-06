@@ -231,6 +231,12 @@ func hvGetSimdFPReg(id uint64, q uint32) ([2]uint64, error) {
 // may read it at EL0 on macOS.
 func readSystemCounter() uint64
 
+// readCounterFreq returns CNTFRQ_EL0, the frequency of CNTPCT_EL0 in Hz.
+func readCounterFreq() uint64
+
+// cpuYield issues an ARM64 YIELD hint inside tight spin loops.
+func cpuYield()
+
 // hvVMMaxVCPUs returns the vCPU limit of the VM.
 func hvVMMaxVCPUs() (int, error) {
 	s, err := loadSymbols()

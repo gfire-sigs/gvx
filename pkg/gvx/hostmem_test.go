@@ -25,7 +25,7 @@ import (
 func TestEffectiveMemoryLimit(t *testing.T) {
 	const (
 		hostRAM                 = 8 << 30
-		hostMemoryGuardInterval = 100 * time.Millisecond
+		hostMemoryGuardInterval = 500 * time.Millisecond
 		memoryPollInterval      = 5 * time.Millisecond
 	)
 	for _, tc := range []struct {

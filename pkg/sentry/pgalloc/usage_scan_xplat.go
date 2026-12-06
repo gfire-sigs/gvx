@@ -38,15 +38,14 @@ const (
 
 // canSkipUsageScan reports whether UpdateUsage may skip its scan because the
 // usage of the memory file equals the committed bytes that it already knows.
-// On Unix, TotalUsage reads the block count of the backing file. Linux updates
-// that count when a page commits, while macOS updates it late by up to 15
-// seconds. On Windows, MemoryFile uses anonymous virtual memory and TotalUsage
-// returns knownCommittedBytes, so Windows must always run the QueryWorkingSetEx
-// scan. A host with pages larger than 4 KB commits a whole host page when one
-// guest sub-page faults, so per-cgroup scans also run whenever the host page
-// exceeds 4 KB or the host is neither Linux nor Android.
+// On Linux and Android, TotalUsage reads the block count of the backing file,
+// which updates as pages commit. On Windows and macOS, default MemoryFiles use
+// anonymous virtual memory where TotalUsage returns knownCommittedBytes, so
+// UpdateUsage must always run its residency scan. A host with pages larger
+// than 4 KB commits a whole host page when one guest sub-page faults, so
+// per-cgroup scans also run whenever the host page exceeds 4 KB.
 func canSkipUsageScan(memCgIDs map[uint32]struct{}) bool {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		return false
 	}
 	if memCgIDs == nil {
@@ -78,6 +77,7 @@ func (f *MemoryFile) queryResidentPages(fr memmap.FileRange, s, buf []byte) erro
 	if err := mincoreGuestPages(s, buf); err != nil {
 		return err
 	}
+	f.normalizeResidentBuf(buf)
 	f.scanExternalResidency(fr, buf)
 	return nil
 }

@@ -503,7 +503,7 @@ func TestSaveRestoreSeekDataUnsupportedFallback(t *testing.T) {
 			if offset >= chunkSize {
 				return 0, unix.ENOTSUP
 			}
-			if runtime.GOOS == "windows" {
+			if runtime.GOOS == "windows" || fx.mf.usesAnonBacking() {
 				// Simulate a seeker that reports chunk 0 as data and rejects chunk 1.
 				if whence == unix.SEEK_DATA {
 					return offset, nil
