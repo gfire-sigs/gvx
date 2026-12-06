@@ -163,6 +163,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-gpu-renderer PATH` | Select the `gvx-gpu-renderer` binary for `-gpu=venus` or `-gpu=virgl` (overrides `GVX_GPU_RENDERER`). |
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
 | `-arch ARCH` | Legacy alias for selecting guest architecture (defaults to host CPU architecture). |
+| `--cpu-profile PROFILE` | Limit the CPU features that the guest sees: `host` (default), `portable`, `x86-64-v2`, `x86-64-v3`, `armv8.0`, `armv8.1`, or `armv8.2` (Section 4.16). |
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
 | `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
@@ -349,6 +350,8 @@ Bundles omit NAT bandwidth caps and NAT firewall rules: pass `--net-tx-bps`/`--n
 > [!IMPORTANT]
 > Supply matching workspace, bind mounts, named volumes, and `-rootfs-volume` on `restore`. Pass `--serve HOST:GUEST[:ro|rw]` to reattach `rpcfs` mounts, and close throttled control tunnels before checkpointing.
 
+To restore a bundle on an older CPU of the same architecture, start the sandbox with `--cpu-profile` (Section 4.16).
+
 1. Start a sandbox in Terminal 1 with pre-opened `-checkpoint-dir` and `-S`.
 2. Trigger a checkpoint from Terminal 2.
 3. Restore the bundle in a new process with matching mounts.
@@ -417,6 +420,48 @@ Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongs
 | **Checkpointing** | Refuses `-checkpoint-dir`, `rungvx restore`, and control-socket checkpoints. Other control subcommands stay active. |
 | **Memory cap** | Defaults to the smaller of 4 GiB and 25% of host RAM; override with `-gpu-memory-limit`. |
 | **Renderer exit** | Returns I/O errors to guest GPU calls without restarting the worker. |
+
+### 4.16 CPU Profiles (`--cpu-profile`)
+
+A checkpoint stores the CPU features of the guest. `rungvx restore` refuses a host that lacks one of these features. `--cpu-profile` limits the guest to a fixed baseline, so a bundle from a newer CPU restores on an older CPU of the same architecture.
+
+| Profile | Architecture | Guest Features |
+| :--- | :--- | :--- |
+| `host` | Both | Every feature that the backend supports on the host (default). |
+| `portable` | Both | `x86-64-v2` on `amd64` and `armv8.0` on `arm64`. |
+| `x86-64-v2` | `amd64` | Intel Westmere (2010) and AMD Bulldozer (2011): x86-64 psABI level 2 (SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B) plus AES, PCLMULQDQ, and RDTSCP. XSAVE and AVX stay hidden. |
+| `x86-64-v3` | `amd64` | Intel Haswell (2013) and AMD Zen (2017): `x86-64-v2` plus AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, XSAVE, and RDRAND. XCR0 reports x87, SSE, and AVX state only. |
+| `armv8.0` | `arm64` | The first `arm64` phones (Cortex-A53 and Cortex-A57, 2014): `fp`, `asimd`, `aes`, `pmull`, `sha1`, `sha2`, and `crc32`. |
+| `armv8.1` | `arm64` | `armv8.0` plus `atomics` and `asimdrdm`. |
+| `armv8.2` | `arm64` | The first Armv8.2 phones (Cortex-A55 and Cortex-A75, 2018): `armv8.1` plus `fphp`, `asimdhp`, `lrcpc`, `dcpop`, and `asimddp`. |
+
+| Rule | Behavior |
+| :--- | :--- |
+| **Allowlist** | A profile hides every feature outside its baseline. Hidden features include AVX-512, SHA-NI, FSGSBASE, XSAVEOPT, ERMS, the hypervisor bit, and SVE. |
+| **Generation features** | A profile keeps the instruction set extensions that the CPUs of its generation share. The psABI levels and the Arm versions leave several of them optional. On `arm64`, the generation is the first phones of the Arm version. |
+| **Unsupported hosts** | A host without the generation features does not satisfy the profile. Intel CPUs before Westmere and the Raspberry Pi 4 satisfy no profile. AMD Excavator on Linux lacks `rdrand` (`x86-64-v2` only), and `windows/arm64` `whpx` lacks `asimdrdm` (`armv8.0` or `portable` only). |
+| **Host below the profile** | `rungvx run` exits with status `2` and names the absent features. |
+| **Other architecture** | `rungvx run` exits with status `2` for an `arm64` profile on `amd64`, and the reverse. |
+| **Restore** | `rungvx restore` has no `--cpu-profile` flag. The restored guest keeps the features of its bundle. |
+| **SDK** | `gvx.Config.CPUProfile` takes the same names. `gvx.Restore` rejects a profile other than `host`. |
+
+The profile changes what the Sentry reports. It does not disable instructions on the CPU. The Sentry applies the profile to these interfaces:
+
+- The feature list of `/proc/cpuinfo`.
+- `AT_HWCAP` and `AT_HWCAP2` in the auxiliary vector.
+- The XSAVE `xfeatures` mask and `sigreturn` validation on `amd64`.
+- The compatibility check that `rungvx restore` runs against the restore host.
+
+Under `systrap` on `amd64`, the Sentry answers `CPUID` from the profile only when the host supports CPUID faulting; otherwise `CPUID` executes on the host CPU. Under `whpx`, the partition answers `CPUID`. On `arm64`, the backend ID registers answer `MRS` reads.
+
+The bundle also keeps the guest CPU count, and the count cannot change on restore. Without `--cpus`, the guest sees every CPU of the capture host, which sizes runtime thread pools such as Go `GOMAXPROCS`. Set `--cpus` to the CPU count of the smallest restore host.
+
+> [!IMPORTANT]
+> Direct `CPUID` or ID-register reads can still report host features that the profile hides. Programs that probe those instructions directly, or execute hidden instructions, can fail after restoring on an older CPU.
+
+```sh
+rungvx run --cpu-profile portable --cpus 2 -checkpoint-dir=./ckpt -S ./ckpt.sock alpine:3.20 sh -c "sleep 300"
+```
 
 ---
 

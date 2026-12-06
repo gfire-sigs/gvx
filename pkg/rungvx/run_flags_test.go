@@ -141,6 +141,17 @@ func TestRunFlagsDockerPlatform(t *testing.T) {
 	}
 }
 
+func TestRunFlagsCPUProfile(t *testing.T) {
+	rc, _, done, stderr := parse(t, "-image=x")
+	if done || rc.cfg.CPUProfile != gvx.CPUProfileHost {
+		t.Fatalf("no --cpu-profile: done=%v CPUProfile=%q stderr=%s, want the host profile", done, rc.cfg.CPUProfile, stderr)
+	}
+	rc, _, done, stderr = parse(t, "--cpu-profile", "Portable", "-image=x")
+	if done || rc.cfg.CPUProfile != gvx.CPUProfilePortable {
+		t.Fatalf("--cpu-profile Portable: done=%v CPUProfile=%q stderr=%s, want the portable profile", done, rc.cfg.CPUProfile, stderr)
+	}
+}
+
 func TestRunFlagsRejectUnsupportedAndInvalidInput(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -152,6 +163,7 @@ func TestRunFlagsRejectUnsupportedAndInvalidInput(t *testing.T) {
 		{"host network", []string{"--network", "host", "-image=x"}, "network"},
 		{"small memory", []string{"-m", "1m", "-image=x"}, "-m"},
 		{"bad cpus", []string{"--cpus", "abc", "-image=x"}, "--cpus"},
+		{"unknown CPU profile", []string{"--cpu-profile", "pentium", "-image=x"}, "--cpu-profile"},
 		{"negative bandwidth", []string{"--net-tx-bps=-1", "-image=x"}, "net-tx-bps:"},
 		{"non-NAT bandwidth", []string{"--net=none", "--net-rx-bps=0", "-image=x"}, "require -net=nat"},
 		{"bad env name", []string{"-e", "A B=1", "-image=x"}, "-e"},
