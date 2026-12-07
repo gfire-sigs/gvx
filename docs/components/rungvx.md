@@ -136,12 +136,13 @@ This table maps every registered subcommand to its implementing function and fil
 
 ### 4.3 `rungvx run` Flags
 
-`registerSandboxFlags` in `run_flags.go` registers every row unless the file column names another file. Each destination names a `gvx.Config` field in `pkg/gvx/config.go`. `rungvx restore` uses the same flag set and adds `-serve` and `-attach-bind` in `pkg/rungvx/restore.go`.
+`registerSandboxFlags` in `run_flags.go` registers every row unless the file column names another file. Each destination names a `gvx.Config` field in `pkg/gvx/config.go`. `rungvx restore` uses the same flag set without `--cpu-profile` and adds `-serve` and `-attach-bind` in `pkg/rungvx/restore.go`.
 
 | Flag | Destination | Registered in `pkg/rungvx/` |
 | :--- | :--- | :--- |
 | `--backend`, `--platform` | `Platform` | `run_flags.go` |
 | `--platform linux/ARCH`, `--arch` | `Architecture` | `run_flags.go` |
+| `--cpu-profile` | `CPUProfile`. Only `run` registers it. | `run_flags.go` |
 | `--allow-unconfined-systrap` | `AllowUnconfinedSystrap` | `run_flags.go` |
 | `-net`, `--network` | `NetworkMode` | `run_flags.go` |
 | `-isolate-lan` | `IsolateLAN` | `run_flags.go` |

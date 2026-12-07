@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 
+	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -55,6 +56,9 @@ const (
 	// It runs on Windows and Linux. macOS runs on Hypervisor.framework only, so
 	// New returns ErrPlatformUnavailable there.
 	PlatformSystrap PlatformType = "systrap"
+	// PlatformKVM selects the upstream gVisor KVM platform on Linux. It needs
+	// read and write access to /dev/kvm and performs best on bare metal.
+	PlatformKVM PlatformType = "kvm"
 )
 
 // NetworkMode selects the Netstack egress backend.
@@ -278,7 +282,7 @@ var ErrInvalidConfig = errors.New("gvx: invalid configuration")
 
 // Config configures a gvx Sandbox instance.
 type Config struct {
-	// Platform selects the execution backend ("auto", "whpx", "hvf", or "systrap").
+	// Platform selects the execution backend ("auto", "whpx", "hvf", "kvm", or "systrap").
 	Platform PlatformType
 
 	// AllowUnconfinedSystrap permits PlatformAuto on Windows to fall back to
@@ -421,9 +425,10 @@ type Config struct {
 	WorkspaceMetaDir string
 
 	// WorkspaceSymlinkMode selects how hostfs stores guest-created symbolic
-	// links inside WorkspacePath. Valid only when WorkspacePath is set. Empty
-	// defaults to SymlinkVirtual (or SymlinkContained when WorkspacePermMode
-	// is HostPermHost).
+	// links and exposes host symbolic links inside WorkspacePath. Valid only
+	// when WorkspacePath is set. Empty defaults to SymlinkVirtual (or
+	// SymlinkContained when WorkspacePermMode is HostPermHost). SymlinkHost is
+	// Linux only; with HostPermHost it writes guest links verbatim to the host.
 	WorkspaceSymlinkMode SymlinkMode
 
 	// WorkspacePermMode selects how hostfs persists permissions and ownership
@@ -484,6 +489,14 @@ type Config struct {
 	// guest process and control-socket exec processes. A nil pointer defaults
 	// to 0022.
 	Umask *uint32
+
+	// HostIdentity runs the guest as the effective user, effective group, and
+	// supplementary groups of the host process. It excludes User and overrides
+	// the image User. Use it with mounts that set perms=host so Sentry checks
+	// and host kernel checks agree. Supported on Unix hosts (Linux, macOS,
+	// Android); macOS XNU caps supplementary groups from getgroups(2) at 16.
+	// Unsupported on Windows.
+	HostIdentity bool
 
 	// Hostname is the hostname of the guest. The default is "gvx".
 	Hostname string
@@ -583,6 +596,20 @@ type Config struct {
 	// defaults to runtime.GOARCH. The hardware backends run only the host
 	// architecture.
 	Architecture string
+
+	// CPUProfile selects the CPU features that the Sentry reports to the
+	// guest. Empty means CPUProfileHost. Every other profile reports one
+	// fixed baseline in /proc/cpuinfo, AT_HWCAP, AT_HWCAP2, the XSAVE signal
+	// frames, and each CPUID instruction that the backend traps. A checkpoint
+	// of such a guest restores on every host that has the baseline. New fails
+	// with ErrInvalidConfig when the profile has no definition on the host
+	// architecture or the host lacks one of its features.
+	//
+	// The profile does not disable an instruction. A guest that reads the
+	// processor without a trap, or that executes an instruction outside the
+	// baseline, still reaches the host processor. Restore keeps the features
+	// that the bundle saved and rejects a profile other than CPUProfileHost.
+	CPUProfile CPUProfile
 
 	// CheckpointDir is an optional host directory where New or Restore
 	// pre-opens the checkpoint bundle files (manifest.json, state.img,
@@ -687,7 +714,7 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 		}
 	}
 	switch c.Platform {
-	case PlatformAuto, PlatformWHPX, PlatformHVF, PlatformSystrap:
+	case PlatformAuto, PlatformWHPX, PlatformHVF, PlatformSystrap, PlatformKVM:
 	default:
 		return fmt.Errorf("%w: unsupported platform %q", ErrInvalidConfig, c.Platform)
 	}
@@ -700,11 +727,22 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.Architecture != runtime.GOARCH {
 		if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-			return fmt.Errorf("%w: guest architecture %s cannot run on a %s Linux host: the upstream systrap platform runs only the host architecture", ErrInvalidConfig, c.Architecture, runtime.GOARCH)
+			return fmt.Errorf("%w: guest architecture %s cannot run on a %s Linux host: the upstream kvm and systrap platforms run only the host architecture", ErrInvalidConfig, c.Architecture, runtime.GOARCH)
 		}
 		if c.Platform != PlatformSystrap {
 			return fmt.Errorf("%w: guest architecture %s needs -platform=systrap on a %s host: the hardware backends run only the host architecture", ErrInvalidConfig, c.Architecture, runtime.GOARCH)
 		}
+	}
+
+	// The check uses the features of the host processor. New repeats it with
+	// the features of the backend, which can be fewer.
+	profile, err := ParseCPUProfile(string(c.CPUProfile))
+	if err != nil {
+		return err
+	}
+	c.CPUProfile = profile
+	if _, err := restrictToCPUProfile(cpuid.HostFeatureSet(), profile); err != nil {
+		return err
 	}
 
 	if c.NetworkMode == "" {
@@ -893,6 +931,14 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 			}
 		}
 		c.DynamicPortAddrs = normalized
+	}
+	if c.HostIdentity {
+		if strings.TrimSpace(c.User) != "" {
+			return fmt.Errorf("%w: HostIdentity excludes User", ErrInvalidConfig)
+		}
+		if runtime.GOOS == "windows" {
+			return fmt.Errorf("%w: HostIdentity is not supported on Windows hosts", ErrInvalidConfig)
+		}
 	}
 	if err := c.validateMounts(); err != nil {
 		return err

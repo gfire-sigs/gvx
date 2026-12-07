@@ -23,10 +23,10 @@ import (
 // platformHWCap derives AT_HWCAP and AT_HWCAP2 from the hw.optional sysctl
 // keys that the Darwin kernel publishes for each Arm feature.
 //
-// The guest reads its ID registers through hvf and hvcommon.IDRegisters, which
-// sanitize host registers with an EL0 allowlist matching Linux FTR_VISIBLE.
-// Every feature in the HWCAP tables falls inside that allowlist, so the host
-// bits match what the guest reads.
+// The result describes the host, not the guest. The guest reads the ID
+// registers of its hvf vCPU, and Hypervisor.framework can hide a host feature
+// in them. hvf.Platform.GuestFeatureSet removes such a feature with
+// FeatureSet.RestrictToGuestIDRegisters before the Sentry builds AT_HWCAP.
 func platformHWCap() (hwCap, error) {
 	features := make(map[string]bool)
 	for _, entries := range [][]hwcapEntry{hwcap1Entries, hwcap2Entries} {

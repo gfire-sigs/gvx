@@ -1,13 +1,13 @@
 # Tier 2 Sibling Index
 
 > [!IMPORTANT]
-> `go run ./tools/upstream -mode=index` generates this file. Do not edit it. Run the command with `-check` to fail when this file differs from the work tree.
+> `go run ./tools/upstream -mode=index` generates this file. Do not edit it. Run the command with `-check` to fail when this file differs from the working tree.
 
-The table lists every non-test sibling source file inside an upstream package. A sibling file carries `_windows`, `_darwin`, or `_xplat` as a token of its name, with underscores as the delimiters.
-Entries: 335. Test files stay outside the index.
+This table lists every non-test sibling source file inside an upstream package. A sibling file carries an underscore-delimited `_windows`, `_darwin`, or `_xplat` filename token.
+The index excludes test files.
 
-Each summary quotes the first sentence of the file comment or of the first documented top-level declaration.
-Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-model) for the isolation rules of these files.
+Each summary quotes the first sentence of the file comment or the first documented top-level declaration.
+Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-model) for Tier 2 isolation rules.
 
 | File | Summary |
 | :--- | :--- |
@@ -27,6 +27,9 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/cpuid/hwcap_windows_arm64.go` | centralProcessorKey holds the ID registers that Windows publishes for processor 0. |
 | `pkg/cpuid/hwcap_xplat.go` | platformHWCap reads /proc/self/auxv on Android and returns an error on platforms without a registered HWCAP source. |
 | `pkg/cpuid/hwcap_xplat_arm64.go` | hwcapEntry maps one host feature to the AT_HWCAP or AT_HWCAP2 bit that the feature implies. |
+| `pkg/cpuid/profile_xplat.go` | PortableProfileName selects the profile with the smallest baseline of the architecture: x86-64-v2 on amd64 and armv8.0 on arm64. |
+| `pkg/cpuid/profile_xplat_amd64.go` | archProfile holds one microarchitecture level of the x86-64 psABI and the features of its processor generation. |
+| `pkg/cpuid/profile_xplat_arm64.go` | archProfile holds the AT_HWCAP bits of one profile. |
 | `pkg/erofs/xattr_xplat.go` | Sizes and flags of the on-disk xattr structures. |
 | `pkg/fd/broker_windows.go` | WindowsFileBroker performs capability-checked file operations beneath host mount handles pinned before hostlockdown.Apply(). |
 | `pkg/fd/fd_darwin.go` | HostHandle wraps a macOS file descriptor with explicit single-owner Close and Release semantics. |
@@ -66,18 +69,20 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/cgroup2fs/io_xplat.go` | ioCtrl implements the cgroup v2 "io" block I/O accounting controller. |
 | `pkg/sentry/fsimpl/cgroup2fs/memory_oom_log_xplat.go` | The OOM killer of Linux writes a report to the kernel log for each kill. |
 | `pkg/sentry/fsimpl/cgroup2fs/memory_xplat.go` | This file adds two parts of the memory controller that runc, containerd, and docker read: the file memory.stat, and the enforcement of memory.max. |
-| `pkg/sentry/fsimpl/cgroup2fs/pids_xplat.go` | SetRootPidsMax sets the tamper-proof sandbox-wide PID limit on the root cgroup2 pids controller of k. Values &lt;= 0 remove the limit (unlimited). |
-| `pkg/sentry/fsimpl/devpts/vmin_xplat.go` | vtimeUnit is the 0.1-second step of termios c_cc[VTIME]. |
+| `pkg/sentry/fsimpl/cgroup2fs/pids_xplat.go` | SetRootPidsMax sets the tamper-proof sandbox-wide PID limit on the root cgroup2 pids controller of k. |
+| `pkg/sentry/fsimpl/devpts/vmin_xplat.go` | vtimeUnit is the 0.1-second step of termios c_cc\[VTIME\]. |
 | `pkg/sentry/fsimpl/erofs/blockstats_xplat.go` | The image file of an EROFS file system is a disk of the sandbox when the mount passes InternalFilesystemOptions.BlockStats. |
 | `pkg/sentry/fsimpl/erofs/immutable_xplat.go` | ImmutableReadOnly reports that an EROFS image mapping is read-only and immutable for the lifetime of the filesystem instance. |
 | `pkg/sentry/fsimpl/erofs/xattr_xplat.go` | listXattr returns the extended attribute names visible to creds. |
 | `pkg/sentry/fsimpl/iouringfs/iouring_enosys_darwin.go` | Setup returns ENOSYS on macOS hosts so Linux guests fall back to epoll/poll. |
 | `pkg/sentry/fsimpl/iouringfs/iouring_enosys_windows.go` | Setup returns ENOSYS on Windows hosts so Linux guests fall back to epoll/poll. |
-| `pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go` | maxUnusedDentries is the number of dentries without references that a filesystem keeps for later lookups. |
+| `pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go` | defaultMaxUnusedDentries is the default number of unreferenced dentries that a filesystem keeps for later lookups. |
+| `pkg/sentry/fsimpl/overlay/dir_rwmutex_xplat.go` | dirRWMutex is a read-write lock replacing dirMutex so concurrent cached path-component lookups share d.dirMu while mutations take an exclusive write lock. |
 | `pkg/sentry/fsimpl/overlay/dirdev_xplat.go` | dirDevice returns the device numbers of the directories of an overlay. |
 | `pkg/sentry/fsimpl/overlay/io_xplat.go` | shouldAccountUpperTmpfsIO reports whether this overlay represents a block device (such as the rootfs overlay on vda) whose upper layer is tmpfs rather than a self-accounting block filesystem such as ... |
 | `pkg/sentry/fsimpl/overlay/mountopts_xplat.go` | stripBenignMountOptions removes Linux overlayfs mount options whose behavior matches gVisor's overlay implementation as a no-op, while reporting any unsupported option value so the caller returns ... |
 | `pkg/sentry/fsimpl/overlay/overlay_xplat_state_autogen.go` | automatically generated by stateify. |
+| `pkg/sentry/fsimpl/overlay/scratch_xplat.go` | scratchFilterAccess drops MayWrite on regular files, directories, and symlinks when FilesystemOptions.Scratch is enabled because mutations target the upper layer. |
 | `pkg/sentry/fsimpl/overlay/upper_xplat.go` | UpperRoot returns the writable upper root VirtualDentry of an overlay filesystem with an extra reference owned by the caller. |
 | `pkg/sentry/fsimpl/proc/diskstats_xplat.go` | /proc/diskstats and /proc/partitions list the disks of the sandbox. |
 | `pkg/sentry/fsimpl/proc/netconf_xplat.go` | The files of the IPv4 conf and neigh directories that this file lists hold one integer each. |
@@ -138,7 +143,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/pgalloc/memory_file_non_darwin_xplat.go` | No file comment. |
 | `pkg/sentry/pgalloc/memory_file_windows.go` | NewDefaultMemoryFile creates a Windows MemoryFile backed by anonymous virtual memory (or pagefile-backed sections when opts.SharedSection is set). |
 | `pkg/sentry/pgalloc/memory_file_xplat.go` | expandReleaseRangeLocked extends fr to cover the start and end host pages when their remaining 4KB sub-pages are already free in f.unfreeSmall. |
-| `pkg/sentry/pgalloc/residency_windows.go` | ObserveResidency registers fn to inspect pages that appear non-resident in the Sentry mapping of f. The callback runs with no f.mu held and sets bit 0 in resident for pages confirmed resident in ... |
+| `pkg/sentry/pgalloc/residency_windows.go` | ObserveResidency registers fn to inspect pages that appear non-resident in the Sentry mapping of f. |
 | `pkg/sentry/pgalloc/residency_xplat.go` | No file comment. |
 | `pkg/sentry/pgalloc/save_restore_xplat.go` | saveRestoreXplat stores per-file save, restore, and destruction state. |
 | `pkg/sentry/pgalloc/usage_scan_xplat.go` | canSkipUsageScan reports whether UpdateUsage may skip its scan because the usage of the memory file equals the committed bytes that it already knows. |
@@ -146,6 +151,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/platform/addrhole_xplat.go` | AddressHolePlatform is an optional interface of a Platform. |
 | `pkg/sentry/platform/context_error_xplat.go` | Unwrap returns the underlying error so errors.Is and errors.As inspect wrapped causes inside ContextError. |
 | `pkg/sentry/platform/exec_image_xplat.go` | MappingKind says what backs the virtual memory area that holds an address. |
+| `pkg/sentry/platform/kvm/machine_nocgo_xplat.go` | No file comment. |
 | `pkg/sentry/platform/mmap_min_addr_android_xplat.go` | systemMMapMinAddrSource is the source file. |
 | `pkg/sentry/platform/mmap_min_addr_darwin.go` | SystemMMapMinAddr returns the minimum guest user virtual address on macOS. |
 | `pkg/sentry/platform/mmap_min_addr_measure_xplat.go` | probeMMapMinAddrLimit bounds measureMMapMinAddr. |
@@ -171,8 +177,8 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/platform/systrap/hostpage_xplat.go` | hostPageSize is the page size of the host kernel. |
 | `pkg/sentry/platform/systrap/hostwrite_windows.go` | The Sentry writes guest memory through its own mapping of the memory file: the copy-out of read(2), recv(2), and process_vm_writev(2), a ptrace poke, and the write(2) of a file that a guest maps ... |
 | `pkg/sentry/platform/systrap/icache_xplat_amd64.go` | flushICache does nothing on amd64, whose instruction fetch sees every store. |
-| `pkg/sentry/platform/systrap/icache_xplat_arm64.go` | flushICache makes the instructions in [addr, addr+length) visible to instruction fetch through every mapping of the same memory. |
-| `pkg/sentry/platform/systrap/icache_xplat_arm64.s` | func flushICache(addr, length uintptr) Cleans the D-cache to the point of unification and invalidates the I-cache for [addr, addr+length), with the line sizes of CTR_EL0. |
+| `pkg/sentry/platform/systrap/icache_xplat_arm64.go` | flushICache makes the instructions in \[addr, addr+length) visible to instruction fetch through every mapping of the same memory. |
+| `pkg/sentry/platform/systrap/icache_xplat_arm64.s` | func flushICache(addr, length uintptr) Cleans the D-cache to the point of unification and invalidates the I-cache for \[addr, addr+length), with the line sizes of CTR_EL0. |
 | `pkg/sentry/platform/systrap/idle_stubs_android_xplat.go` | androidIdleStubs is the number of idle stubs that globalPool keeps on Android. |
 | `pkg/sentry/platform/systrap/idle_stubs_xplat.go` | defaultIdleStubLimit returns the number of idle stubs that globalPool keeps. |
 | `pkg/sentry/platform/systrap/islandarena_xplat.go` | This file holds the state machine of the trampoline slots of one address space. |
@@ -196,6 +202,9 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/platform/systrap/segmem_emul_amd64_xplat.go` | x86 EFLAGS arithmetic status bits. |
 | `pkg/sentry/platform/systrap/sites_amd64_xplat.go` | siteInfo describes one patched instruction. |
 | `pkg/sentry/platform/systrap/spin_windows.go` | The two sides of the handoff poll the handoff word for a while before they sleep on an event. |
+| `pkg/sentry/platform/systrap/spinpause_amd64_xplat.s` | No file comment. |
+| `pkg/sentry/platform/systrap/spinpause_arm64_xplat.s` | No file comment. |
+| `pkg/sentry/platform/systrap/spinpause_xplat.go` | winSpinPause issues a CPU pause or yield hint inside the Sentry fast-path polling loop so sibling hardware threads can advance the stub process without pipeline starvation or memory-order violation ... |
 | `pkg/sentry/platform/systrap/storestep_windows.go` | A guest can store into the page that holds the instruction that it runs. |
 | `pkg/sentry/platform/systrap/stubcode_amd64_xplat.go` | The Windows engine has no C toolchain step, so Go code generates the amd64 slot and the spill routine of the fast path. |
 | `pkg/sentry/platform/systrap/stubcode_arm64_xplat.go` | The Windows engine has no C toolchain step, so Go code generates the spill routine of the fast path. |
@@ -285,11 +294,11 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/time/clock_darwin.go` | clockUptimeRaw is CLOCK_UPTIME_RAW from &lt;time.h&gt;. |
 | `pkg/sentry/time/clock_darwin_amd64.s` | No file comment. |
 | `pkg/sentry/time/clock_darwin_arm64.s` | No file comment. |
-| `pkg/sentry/time/guest_clock_xplat.go` | GuestCounterDomain maps host hardware counters into a per-sandbox guest counter domain (for example, Windows WHPX virtual TSC or CNTVCT_EL0 offsets). |
+| `pkg/sentry/time/guest_clock_xplat.go` | GuestCounterDomain maps host hardware counters into a per-sandbox guest counter domain (for example, Windows WHPX virtual TSC or macOS HVF CNTVCT_EL0 domains). |
 | `pkg/sentry/time/prime_amd64_xplat.go` | knownCounterFrequency returns 0 on amd64 because RDTSC frequency is measured from host clock samples rather than read from a fixed system register. |
 | `pkg/sentry/time/prime_arm64_xplat.go` | knownCounterFrequency returns the architectural counter rate from CNTFRQ_EL0. |
 | `pkg/sentry/time/prime_xplat.go` | PrimedCalibratedClocks wraps CalibratedClocks so VDSO timekeeping parameters become ready on the initial startup update instead of waiting one full ApproxUpdateInterval (1 s) for two samples. |
-| `pkg/sentry/time/tsc_darwin_arm64.go` | ReadCounterTicks returns the virtual counter CNTVCT_EL0. |
+| `pkg/sentry/time/tsc_darwin_arm64.go` | libSystem exports uint64_t mach_absolute_time(void). |
 | `pkg/sentry/time/tsc_windows.go` | qpcFrequency returns the QueryPerformanceCounter frequency in Hz. |
 | `pkg/sentry/usage/memory_xplat.go` | NewMemoryLocked returns an accounting that no file backs. |
 | `pkg/sentry/vfs/device_xplat.go` | UnregisterDevice removes a previously registered device entry for (kind, major, minor). |

@@ -51,7 +51,9 @@ Guests observe only CPU features they can execute. One `cpuid.FeatureSet` drives
 | :--- | :--- | :--- |
 | **`whpx` (`amd64`)** | `vector.go` hides MPX, AMX, XFD, XCR1, and AVX10 while keeping `XsaveComp` and `XsaveSupervisor`. `New` probes leaf `0xD` layout on startup. | `Platform.GuestFeatureSet` strips hidden features and reports guest XCR0 in leaf `0xD`. |
 | **`whpx` (`arm64`)** | `hvcommon.DefaultIDRegisters`. | `AT_HWCAP` retains only host features reported in those ID registers. |
-| **`hvf` (`arm64`)** | Host ID registers with PAC, SVE, MTE, SME, and MPAM masked. | `AT_HWCAP` derived from `hw.optional` sysctl keys. |
+| **`hvf` (`arm64`)** | vCPU ID registers of Hypervisor.framework with PAC, SVE, MTE, SME, and MPAM masked. | `Platform.GuestFeatureSet` keeps the `hw.optional` features that those ID registers report. |
+
+`--cpu-profile` (`gvx.Config.CPUProfile`) intersects the Sentry feature set of each backend with a fixed baseline. It does not change guest CPUID or the ID registers (see [`../cli.md`](../cli.md#416-cpu-profiles---cpu-profile)).
 
 For `membarrier(2)`, `whpx` cancels virtual processors with `WHvCancelRunVirtualProcessor`, awaits `Switch` returns, and calls `FlushProcessWriteBuffers`. `hvf` cancels vCPUs with `hv_vcpus_exit` and waits for `hv_vcpu_run` exits.
 

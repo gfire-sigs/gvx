@@ -20,9 +20,50 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+type metaLockMapping struct {
+	handle windows.Handle
+	addr   uintptr
+}
+
+func metaLockPtrFromAddr(addr uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+}
+
+// mapMetaLock maps the 16-byte sequence header of f read-only so
+// maybeRefreshMeta can poll commitSeq and compactSeq without ReadFile syscalls.
+func mapMetaLock(f *os.File) ([]byte, metaLockMapping) {
+	info, err := f.Stat()
+	if err != nil || info.Size() < metaLockHeaderBytes {
+		return nil, metaLockMapping{}
+	}
+	h := windows.Handle(f.Fd())
+	mapping, err := windows.CreateFileMapping(h, nil, windows.PAGE_READONLY, 0, metaLockHeaderBytes, nil)
+	runtime.KeepAlive(f)
+	if err != nil || mapping == 0 {
+		return nil, metaLockMapping{}
+	}
+	addr, err := windows.MapViewOfFile(mapping, windows.FILE_MAP_READ, 0, 0, metaLockHeaderBytes)
+	if err != nil || addr == 0 {
+		_ = windows.CloseHandle(mapping)
+		return nil, metaLockMapping{}
+	}
+	raw := unsafe.Slice((*byte)(metaLockPtrFromAddr(addr)), metaLockHeaderBytes)
+	return raw, metaLockMapping{handle: mapping, addr: addr}
+}
+
+func unmapMetaLock(_ []byte, m metaLockMapping) {
+	if m.addr != 0 {
+		_ = windows.UnmapViewOfFile(m.addr)
+	}
+	if m.handle != 0 {
+		_ = windows.CloseHandle(m.handle)
+	}
+}
 
 // metaLockByteOffset places the Windows byte-range lock at 1 GiB so mandatory
 // byte-range locking never blocks ReadAt or WriteAt on the 16-byte sequence

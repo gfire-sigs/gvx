@@ -65,7 +65,7 @@ const (
 // +stateify savable
 type FilesystemType struct{}
 
-const defaultMaxCachedDentries = 1000
+const defaultMaxCachedDentries = 16384
 
 // filesystem implements vfs.FilesystemImpl.
 //

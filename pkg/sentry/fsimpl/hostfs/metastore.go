@@ -24,7 +24,10 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // This file persists the .gvx_meta table. The table lives in memory in
@@ -49,9 +52,9 @@ import (
 //     checking on-disk state, merging any peer appends or snapshots, and
 //     appending or compacting via a unique .gvx_meta.tmp.<hex> staging file.
 //   - .gvx_meta.lock carries a 16-byte little-endian (commitSeq, compactSeq)
-//     header at offset 0 so peer workspaces detect external commits with one
-//     lock-free 16-byte ReadAt and acquire a shared OS lock only when changes
-//     actually occurred.
+//     header at offset 0 so peer workspaces detect external commits via a
+//     read-only shared page mapping (with ReadAt fallback) and acquire a shared
+//     OS lock only when changes actually occurred.
 
 const (
 	// journalMagic opens every journal file. The oldest JSON form opens with
@@ -250,6 +253,87 @@ func appendFrame(buf, payload []byte) []byte {
 	return append(buf, payload...)
 }
 
+// metaLockHandle owns the pre-opened .gvx_meta.lock file and an optional
+// read-only shared page mapping of its 16-byte sequence header so
+// maybeRefreshMeta reads (commitSeq, compactSeq) without a host pread syscall.
+type metaLockHandle struct {
+	f *os.File
+
+	// mu guards raw and mapping against concurrent close/unmap.
+	mu      sync.RWMutex
+	raw     []byte
+	mapping metaLockMapping
+	closed  bool
+}
+
+func newMetaLockHandle(f *os.File) *metaLockHandle {
+	raw, mapping := mapMetaLock(f)
+	return &metaLockHandle{
+		f:       f,
+		raw:     raw,
+		mapping: mapping,
+	}
+}
+
+func (h *metaLockHandle) tryMap() {
+	h.mu.RLock()
+	need := len(h.raw) < metaLockHeaderBytes && !h.closed
+	h.mu.RUnlock()
+	if !need {
+		return
+	}
+	h.mu.Lock()
+	if len(h.raw) < metaLockHeaderBytes && !h.closed {
+		h.raw, h.mapping = mapMetaLock(h.f)
+	}
+	h.mu.Unlock()
+}
+
+func (h *metaLockHandle) readSeqs() (commitSeq, compactSeq uint64, ok bool) {
+	h.mu.RLock()
+	if h.closed {
+		h.mu.RUnlock()
+		return 0, 0, false
+	}
+	if len(h.raw) >= metaLockHeaderBytes {
+		// All gvx host targets (amd64, arm64) are little-endian, matching
+		// binary.LittleEndian.PutUint64 in writeMetaLockSeqs.
+		commitSeq = atomic.LoadUint64((*uint64)(unsafe.Pointer(&h.raw[0])))
+		compactSeq = atomic.LoadUint64((*uint64)(unsafe.Pointer(&h.raw[8])))
+		h.mu.RUnlock()
+		return commitSeq, compactSeq, true
+	}
+	h.mu.RUnlock()
+	return readMetaLockSeqs(h.f)
+}
+
+func (h *metaLockHandle) close() error {
+	h.mu.Lock()
+	h.closed = true
+	raw, mapping := h.raw, h.mapping
+	h.raw = nil
+	h.mapping = metaLockMapping{}
+	h.mu.Unlock()
+	unmapMetaLock(raw, mapping)
+	return h.f.Close()
+}
+
+func ensureMetaLockInitialized(f *os.File) {
+	info, err := f.Stat()
+	if err == nil && info.Size() >= metaLockHeaderBytes {
+		return
+	}
+	if err := lockMetaExclusive(f); err != nil {
+		return
+	}
+	defer func() { _ = unlockMeta(f) }()
+	if info, err := f.Stat(); err == nil && info.Size() >= metaLockHeaderBytes {
+		return
+	}
+	var zeros [metaLockHeaderBytes]byte
+	_, _ = f.WriteAt(zeros[:], 0)
+}
+
 func readMetaLockSeqs(f *os.File) (commitSeq, compactSeq uint64, ok bool) {
 	var buf [metaLockHeaderBytes]byte
 	n, err := f.ReadAt(buf[:], 0)
@@ -285,7 +369,7 @@ func (w *Workspace) openMetaLock() error {
 			}
 			return fmt.Errorf("hostfs: open %s: %w", MetaLockFileName, err)
 		}
-		w.metaLock.Store(f)
+		w.metaLock.Store(newMetaLockHandle(f))
 		return nil
 	}
 	var (
@@ -302,15 +386,16 @@ func (w *Workspace) openMetaLock() error {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	w.metaLock.Store(f)
+	ensureMetaLockInitialized(f)
+	w.metaLock.Store(newMetaLockHandle(f))
 	return nil
 }
 
 // tryOpenMetaLockReadOnlyLocked attaches .gvx_meta.lock on a read-only
 // workspace once a writable peer creates it. Callers hold w.flushMu.
-func (w *Workspace) tryOpenMetaLockReadOnlyLocked() *os.File {
-	if lf := w.metaLock.Load(); lf != nil {
-		return lf
+func (w *Workspace) tryOpenMetaLockReadOnlyLocked() *metaLockHandle {
+	if lh := w.metaLock.Load(); lh != nil {
+		return lh
 	}
 	if w.single != "" || w.closingAtomic.Load() {
 		return nil
@@ -319,16 +404,17 @@ func (w *Workspace) tryOpenMetaLockReadOnlyLocked() *os.File {
 	if err != nil {
 		return nil
 	}
-	w.metaLock.Store(f)
-	return f
+	lh := newMetaLockHandle(f)
+	w.metaLock.Store(lh)
+	return lh
 }
 
 func (w *Workspace) closeMetaLock() error {
-	f := w.metaLock.Swap(nil)
-	if f == nil {
+	lh := w.metaLock.Swap(nil)
+	if lh == nil {
 		return nil
 	}
-	return f.Close()
+	return lh.close()
 }
 
 func (w *Workspace) recordMetaDiskState(info hostInfo) {
@@ -379,12 +465,12 @@ func (w *Workspace) updateLockSeqState(commitSeq, compactSeq uint64) {
 // other key kind, converts in memory and stays on disk until the next flush of
 // a change.
 func (w *Workspace) loadMeta() error {
-	if lf := w.metaLock.Load(); lf != nil {
-		if err := lockMetaShared(lf); err != nil {
+	if lh := w.metaLock.Load(); lh != nil {
+		if err := lockMetaShared(lh.f); err != nil {
 			return fmt.Errorf("hostfs: lock %s: %w", MetaLockFileName, err)
 		}
-		defer func() { _ = unlockMeta(lf) }()
-		if commitSeq, compactSeq, ok := readMetaLockSeqs(lf); ok {
+		defer func() { _ = unlockMeta(lh.f) }()
+		if commitSeq, compactSeq, ok := lh.readSeqs(); ok {
 			w.updateLockSeqState(commitSeq, compactSeq)
 		}
 	}
@@ -467,8 +553,9 @@ func (w *Workspace) flushMeta() error {
 		return nil
 	}
 
-	lf := w.metaLock.Load()
-	if lf != nil {
+	var lf *os.File
+	if lh := w.metaLock.Load(); lh != nil {
+		lf = lh.f
 		if err := lockMetaExclusive(lf); err != nil {
 			return fmt.Errorf("hostfs: lock %s: %w", MetaLockFileName, err)
 		}
@@ -490,7 +577,10 @@ func (w *Workspace) withMetaExclusiveLocked(fn func(lf *os.File) error) error {
 	if w.closingAtomic.Load() {
 		return os.ErrClosed
 	}
-	lf := w.metaLock.Load()
+	var lf *os.File
+	if lh := w.metaLock.Load(); lh != nil {
+		lf = lh.f
+	}
 	if !w.readOnly && w.single == "" && !w.ignoreMeta && lf == nil {
 		return os.ErrClosed
 	}
@@ -677,6 +767,11 @@ func (w *Workspace) applyAppendedTailLocked(diskInfo hostInfo) (torn bool, err e
 	if err != nil {
 		return false, err
 	}
+	for _, op := range ops {
+		if op.key.isPath() != w.pathKeys {
+			return false, errForeignKeyKind
+		}
+	}
 	if w.meta.applyExternal(ops) {
 		w.metaEpoch.Add(1)
 	}
@@ -739,8 +834,8 @@ func (w *Workspace) maybeRefreshMeta(force bool) {
 	if w == nil || w.single != "" || w.ignoreMeta || w.closingAtomic.Load() {
 		return
 	}
-	if lf := w.metaLock.Load(); lf != nil {
-		commitSeq, compactSeq, ok := readMetaLockSeqs(lf)
+	if lh := w.metaLock.Load(); lh != nil {
+		commitSeq, compactSeq, ok := lh.readSeqs()
 		if ok && commitSeq == w.lastLockCommit.Load() && compactSeq == w.lastLockCompact.Load() {
 			return
 		}
@@ -764,12 +859,15 @@ func (w *Workspace) refreshMetaSlow() {
 	}
 	w.lastMetaCheckNano.Store(w.nowNano())
 
-	lf := w.metaLock.Load()
-	if lf == nil && w.readOnly {
-		lf = w.tryOpenMetaLockReadOnlyLocked()
+	lh := w.metaLock.Load()
+	if lh == nil && w.readOnly {
+		lh = w.tryOpenMetaLockReadOnlyLocked()
 	}
-	if lf != nil {
-		if commitSeq, compactSeq, ok := readMetaLockSeqs(lf); ok {
+	var lf *os.File
+	if lh != nil {
+		lh.tryMap()
+		lf = lh.f
+		if commitSeq, compactSeq, ok := lh.readSeqs(); ok {
 			if commitSeq == w.journal.lockCommitSeq && compactSeq == w.journal.lockCompactSeq {
 				w.updateLockSeqState(commitSeq, compactSeq)
 				return
@@ -797,7 +895,10 @@ func (w *Workspace) journalFull(n int) bool {
 	return w.journal.ops+n > journalCompactFactor*w.meta.size()+slack || w.journal.size > journalMaxBytes
 }
 
-var errFrameTooLarge = errors.New("hostfs: metadata batch exceeds one frame")
+var (
+	errFrameTooLarge  = errors.New("hostfs: metadata batch exceeds one frame")
+	errForeignKeyKind = errors.New("hostfs: metadata journal append uses foreign key kind")
+)
 
 // appendMeta writes ops as one frame at the end of the journal and flushes the
 // file. Callers hold w.flushMu.

@@ -508,14 +508,9 @@ func (s *Sandbox) handleFSImport(ctx context.Context, stream *control.Stream, ra
 	rootCreds := auth.NewRootCredentials(k.RootUserNamespace())
 	vfsObj := k.VFS()
 
-	var overrideUID, overrideGID *uint32
-	if req.User != "" {
-		u, _, uErr := s.resolveExecCredentials(sctxWithRoot, vfsObj, rootCreds, root, req.User, nil)
-		if uErr != nil {
-			return uErr
-		}
-		uid, gid := u.UID, u.GID
-		overrideUID, overrideGID = &uid, &gid
+	overrideUID, overrideGID, err := s.resolveFSImportOwner(sctxWithRoot, vfsObj, rootCreds, root, req.User)
+	if err != nil {
+		return err
 	}
 
 	destPop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(dest), FollowFinalSymlink: true}
@@ -737,4 +732,23 @@ func (s *Sandbox) handleFSImport(ctx context.Context, stream *control.Stream, ra
 		FilesWritten: filesWritten,
 		BytesWritten: bytesWritten,
 	})
+}
+
+func (s *Sandbox) resolveFSImportOwner(
+	sctx gvcontext.Context,
+	vfsObj *vfs.VirtualFilesystem,
+	rootCreds *auth.Credentials,
+	root vfs.VirtualDentry,
+	rawUser string,
+) (*uint32, *uint32, error) {
+	reqUser := strings.TrimSpace(rawUser)
+	if reqUser == "" {
+		return nil, nil, nil
+	}
+	u, _, err := s.resolveExecCredentials(sctx, vfsObj, rootCreds, root, reqUser, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	uid, gid := u.UID, u.GID
+	return &uid, &gid, nil
 }

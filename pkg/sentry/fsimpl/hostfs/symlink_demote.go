@@ -94,11 +94,11 @@ func (w *Workspace) openRawHostDirLocked(rawHostRel string) (h hostDirHandle, ow
 // iteratively on raw host directory handles (closing each handle right after
 // readDirAt to bound open FDs) and inspects every host symbolic link:
 //   - Hidden-name subdirectories and hidden-name symlinks are traversed rather
-//     than skipped. Any host symlink that is outside the workspace boundary,
-//     hidden by name, or shadowed by a virtual symlink while unsafe at destRel
+//     than skipped. Any host symlink that the mode does not show, hidden by
+//     name, or shadowed by a virtual symlink while unsafe at destRel
 //     causes ErrPathTraversal so a rename or exchange cannot unhide, retarget,
 //     or leave an unsafe host link on disk.
-//   - Visible host symlinks that would violate hostSymlinkSafeAtLocked at
+//   - Visible host symlinks that would violate hostSymlinkKeptAtLocked at
 //     destRel are returned for durable pre-move demotion.
 //
 // Callers hold w.mu for writing and the exclusive metadata lock.
@@ -188,13 +188,13 @@ func (w *Workspace) scanDirHostSymlinksLocked(srcDir, dstDir string, overrides m
 					releaseCur()
 					return nil, lerr
 				}
-				if validateSymlinkTarget(subRel, target) != nil {
+				if !w.hostSymlinkVisible(subRel, target) {
 					releaseCur()
 					return nil, ErrPathTraversal
 				}
 				suffix := strings.TrimPrefix(subRel, srcDir)
 				destSubRel := dstDir + suffix
-				_, safe := w.hostSymlinkSafeAtLocked(destSubRel, e.name, target, overrides, badDstLeaf)
+				safe := w.hostSymlinkKeptAtLocked(destSubRel, e.name, target, overrides, badDstLeaf)
 
 				if cur.hiddenSubtree || hiddenName {
 					if !safe {

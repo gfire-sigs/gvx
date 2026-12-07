@@ -49,6 +49,39 @@ type regularFD struct {
 	// dirSynced is set once a write through a synchronous description made
 	// the directory entry durable. See durability.go.
 	dirSynced atomic.Bool `state:".(bool)"`
+
+	// roData and roInfo hold immutable cached content and stat info for small
+	// regular files opened read-only on read-only workspaces (roCache != nil).
+	// When roData != nil, fileDescription.h is nil until ensureHandle lazily
+	// opens a host handle into lazyH for mmap, fsync, or xattr calls.
+	roData  []byte                     `state:"nosave"`
+	roInfo  hostInfo                   `state:"nosave"`
+	lazyHMu sync.Mutex                 `state:"nosave"`
+	lazyH   atomic.Pointer[hostHandle] `state:"nosave"`
+}
+
+func (fd *regularFD) hostHandle() *hostHandle {
+	if fd.h != nil {
+		return fd.h
+	}
+	return fd.lazyH.Load()
+}
+
+func (fd *regularFD) ensureHandle() (*hostHandle, error) {
+	if h := fd.hostHandle(); h != nil {
+		return h, nil
+	}
+	fd.lazyHMu.Lock()
+	defer fd.lazyHMu.Unlock()
+	if h := fd.lazyH.Load(); h != nil {
+		return h, nil
+	}
+	h, err := fd.dentry.openHost(fd.hostFlags)
+	if err != nil {
+		return nil, err
+	}
+	fd.lazyH.Store(h)
+	return h, nil
 }
 
 func (fd *regularFD) saveDirSynced() bool {
@@ -104,6 +137,12 @@ func (d *dentry) openRegular(ctx context.Context, rp *vfs.ResolvingPath, opts *v
 	h := created
 	writable := vfs.MayWriteFileWithOpenFlags(opts.Flags)
 	hostFlags := linuxAccessToHostFlags(opts.Flags)
+	if h == nil && !writable && !d.inode.unlinked.Load() && d.fs.ws.roCache != nil && opts.Flags&linux.O_TRUNC == 0 {
+		fd, handled, err := d.openRegularReadOnlyCached(ctx, rp, opts, hostFlags)
+		if handled || err != nil {
+			return fd, err
+		}
+	}
 	if h == nil {
 		var err error
 		h, err = d.openHost(hostFlags)
@@ -111,14 +150,66 @@ func (d *dentry) openRegular(ctx context.Context, rp *vfs.ResolvingPath, opts *v
 			return nil, translateHostError(err)
 		}
 	}
+	return d.initRegularFD(ctx, rp, opts, created, h, writable, hostFlags, nil, hostInfo{})
+}
+
+func (d *dentry) openRegularReadOnlyCached(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.OpenOptions, hostFlags int) (*vfs.FileDescription, bool, error) {
+	cache := d.fs.ws.roCache
+	e := d.inode.snapshot()
+	if e.info.size < 0 || e.info.size > roCacheMaxFileBytes {
+		return nil, false, nil
+	}
+	if data, info, ok := cache.get(e.info); ok {
+		fd, err := d.initRegularFD(ctx, rp, opts, nil, nil, false, hostFlags, data, info)
+		return fd, true, err
+	}
+	h, err := d.openHost(hostFlags)
+	if err != nil {
+		return nil, true, translateHostError(err)
+	}
+	info, statErr := h.fstat(d.fs.ws.host)
+	if statErr == nil && info.kind == hostKindRegular && info.size >= 0 && info.size <= roCacheMaxFileBytes {
+		buf := make([]byte, info.size+1)
+		total := 0
+		var readErr error
+		for total < len(buf) {
+			n, rerr := h.readAt(buf[total:], int64(total))
+			total += n
+			if rerr != nil {
+				readErr = rerr
+				break
+			}
+			if n == 0 {
+				break
+			}
+		}
+		if (readErr == nil || errors.Is(readErr, io.EOF)) && int64(total) == info.size {
+			data := buf[:total]
+			_ = h.decRef()
+			cache.put(info, data)
+			fd, err := d.initRegularFD(ctx, rp, opts, nil, nil, false, hostFlags, data, info)
+			return fd, true, err
+		}
+	}
+	// File is larger than roCacheMaxFileBytes or changed while reading; reuse
+	// the open handle directly for an uncached regularFD.
+	fd, err := d.initRegularFD(ctx, rp, opts, nil, h, false, hostFlags, nil, hostInfo{})
+	return fd, true, err
+}
+
+func (d *dentry) initRegularFD(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.OpenOptions, created, h *hostHandle, writable bool, hostFlags int, roData []byte, roInfo hostInfo) (*vfs.FileDescription, error) {
 	fd := &regularFD{
 		fileDescription: fileDescription{dentry: d, h: h},
 		hostFlags:       hostFlags,
+		roData:          roData,
+		roInfo:          roInfo,
 	}
 	fd.LockFD.Init(&d.inode.locks)
 	mnt := rp.Mount()
 	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), mnt, &d.vfsd, &vfs.FileDescriptionOptions{AllowDirectIO: true}); err != nil {
-		_ = h.decRef()
+		if h != nil {
+			_ = h.decRef()
+		}
 		return nil, err
 	}
 	d.fs.trackRegularFD(fd)
@@ -149,6 +240,9 @@ func (fd *regularFD) Release(ctx context.Context) {
 	if fd.h != nil {
 		_ = fd.h.decRef()
 	}
+	if lh := fd.lazyH.Swap(nil); lh != nil {
+		_ = lh.decRef()
+	}
 }
 
 // OnClose implements vfs.FileDescriptionImpl.OnClose. It reports the write-back
@@ -167,9 +261,21 @@ func (fd *regularFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Stat
 		return linux.Statx{}, err
 	}
 	e := d.inode.snapshot()
-	info, err := fd.h.fstat(d.fs.ws.host)
-	if err != nil {
-		return linux.Statx{}, translateHostError(err)
+	var (
+		info hostInfo
+		err  error
+	)
+	if fd.roData != nil && fd.hostHandle() == nil {
+		info = fd.roInfo
+	} else {
+		h, herr := fd.ensureHandle()
+		if herr != nil {
+			return linux.Statx{}, translateHostError(herr)
+		}
+		info, err = h.fstat(d.fs.ws.host)
+		if err != nil {
+			return linux.Statx{}, translateHostError(err)
+		}
 	}
 	e.info = info
 	if d.fs.ws.permMode == PermHost {
@@ -194,6 +300,13 @@ func (fd *regularFD) PRead(ctx context.Context, dst usermem.IOSequence, offset i
 	if n == 0 {
 		return 0, nil
 	}
+	if fd.roData != nil && fd.hostHandle() == nil {
+		if offset >= int64(len(fd.roData)) {
+			return 0, io.EOF
+		}
+		copied, err := dst.CopyOut(ctx, fd.roData[offset:])
+		return int64(copied), err
+	}
 	// Mapped pages that a guest wrote must reach the host file before the read.
 	end := uint64(offset) + uint64(n)
 	if end < uint64(offset) {
@@ -202,7 +315,11 @@ func (fd *regularFD) PRead(ctx context.Context, dst usermem.IOSequence, offset i
 	if err := fd.dentry.inode.data.FlushRange(uint64(offset), end); err != nil {
 		return 0, translateHostError(err)
 	}
-	r := hostFileReader{h: fd.h, off: offset}
+	h, herr := fd.ensureHandle()
+	if herr != nil {
+		return 0, translateHostError(herr)
+	}
+	r := hostFileReader{h: h, off: offset}
 	read, err := dst.CopyOutFrom(ctx, &r)
 	switch {
 	case err == nil:
@@ -356,7 +473,14 @@ func (fd *regularFD) Seek(ctx context.Context, offset int64, whence int32) (int6
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	newOff, err := seekRegular(fd.off, offset, whence, func() (int64, error) {
-		info, err := fd.h.fstat(fd.dentry.fs.ws.host)
+		if fd.roData != nil && fd.hostHandle() == nil {
+			return int64(len(fd.roData)), nil
+		}
+		h, err := fd.ensureHandle()
+		if err != nil {
+			return 0, translateHostError(err)
+		}
+		info, err := h.fstat(fd.dentry.fs.ws.host)
 		if err != nil {
 			return 0, translateHostError(err)
 		}
@@ -382,15 +506,19 @@ func (fd *regularFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) e
 	if err := fd.dentry.inode.checkMapping(opts); err != nil {
 		return err
 	}
+	h, err := fd.ensureHandle()
+	if err != nil {
+		return translateHostError(err)
+	}
 	writable := fd.vfsfd.IsWritable() && fd.vfsfd.IsReadable()
 	fd.dentry.inode.data.setSource(fd.dentry)
-	if err := fd.dentry.inode.data.attachHandle(fd.h, writable); err != nil {
+	if err := fd.dentry.inode.data.attachHandle(h, writable); err != nil {
 		return translateHostError(err)
 	}
 	if err := vfs.GenericConfigureMMap(&fd.vfsfd, &fd.dentry.inode.data, opts); err != nil {
 		return err
 	}
-	fd.dentry.inode.data.reserveHandle(fd.h, writable)
+	fd.dentry.inode.data.reserveHandle(h, writable)
 	opts.SentryOwnedContent = true
 	return nil
 }

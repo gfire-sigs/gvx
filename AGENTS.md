@@ -35,7 +35,7 @@ This table names the sections and the specification that own each change target.
 | CLI flag or subcommand | None | [`cli.md`](docs/cli.md), [`components/rungvx.md`](docs/components/rungvx.md) |
 | Tunable (`pkg/gvx/tuning`) | None | [`tunables.md`](docs/tunables.md) |
 | Control socket (`gvx-ctrl/2`) | None | [`control-protocol.md`](docs/control-protocol.md) |
-| Execution backend (`whpx`, `hvf`, `systrap`) | [3.1](docs/architecture.md#31-host-os-primitives-and-build-tag-decoupling) to [3.4](docs/architecture.md#34-register-preservation-and-two-tier-synchronization) | [`components/hypervisors.md`](docs/components/hypervisors.md), [`systrap-windows.md`](docs/systrap-windows.md) |
+| Execution backend (`whpx`, `hvf`, `systrap`, `kvm`) | [3.1](docs/architecture.md#31-host-os-primitives-and-build-tag-decoupling) to [3.4](docs/architecture.md#34-register-preservation-and-two-tier-synchronization) | [`components/hypervisors.md`](docs/components/hypervisors.md) for `whpx` and `hvf`, [`systrap-windows.md`](docs/systrap-windows.md) for `systrap`, and the host table of [Section 1.1](docs/architecture.md#11-supported-host-targets) for `kvm`, which has no page of its own |
 | Filesystem driver (`hostfs`, `ext4lite`) or overlay mount | [3.7](docs/architecture.md#37-host-filesystem-driver-pkgsentryfsimplhostfs) and [3.8](docs/architecture.md#38-volume-filesystem-driver-pkgsentryfsimplext4lite) | [`components/hostfs.md`](docs/components/hostfs.md), [`components/ext4lite.md`](docs/components/ext4lite.md) |
 | Networking, port forwarding, VXLAN, or WireGuard link | [3.5](docs/architecture.md#35-dual-track-networking-backend-pkgnetbackend) and [3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes) | [`components/netbackend.md`](docs/components/netbackend.md) |
 | Image pull, layer cache, or host certificates | [3.6](docs/architecture.md#36-oci-image-compilation-and-host-ca-injection) | [`components/oci.md`](docs/components/oci.md) |
@@ -124,7 +124,7 @@ Keep `e2e/` black-box tests OS-agnostic across Windows, macOS, and Linux, isolat
 2. Cross-compile all packages across `darwin/arm64`, `windows/amd64`, `windows/arm64`, `linux/amd64`, and `linux/arm64`.
 3. Run the upstream diff audit to confirm modified upstream files remain below 5.0%.
 4. Run `go run ./tools/upstream -mode=index` after you add, remove, or rename a Tier 2 sibling file. Run it again after you change the first doc comment of one.
-5. Run `go run ./tools/upstream -mode=doccheck` after you edit documentation. Run it again after you move a file that documentation names. Expect a failure for a link, an anchor, a path, or a bare source file name that does not resolve. Expect one as well when a row of [`environment.md`](docs/environment.md) lacks a reader or names a file that lacks its variable.
+5. Run `go run ./tools/upstream -mode=doccheck` after you edit documentation. Run it again after you move a file that documentation names. Expect a failure for a link, an anchor, a path, or a bare source file name that does not resolve. Expect one as well when a row of [`environment.md`](docs/environment.md) lacks a reader or names a file that lacks its variable. Expect one when a `GVX_` variable without a row has a reader outside test code.
 6. Run `./scripts/gostateify.sh -check` to verify generated state files match source annotations.
 7. Run `scripts/gvisorlint.sh` (`checklocks`, `checkconst`, `checklinkname`) across all five targets. Consult [`docs/architecture.md`](docs/architecture.md#45-the-gvisor-static-analyzers-toolsgvisorlint) to resolve findings.
 8. Run the typographic check against all Markdown documentation files.
@@ -202,7 +202,7 @@ Execute this procedure on `main` after CI passes on the release commit. `release
 3. Commit as `docs(changelog): release <tag>` and push `main`.
 4. Create annotated Git tags `ext/<tag>` and `<tag>` on that commit.
 5. Push `ext/<tag>` first, then push `<tag>` so `release.yml` stamps `<tag>` into `ext/` builds.
-6. Verify that `release.yml` publishes all archives, checksums, and SLSA attestations.
+6. Verify that `release.yml` publishes all archives, checksums, SLSA attestations, and the `ghcr.io` runtime image.
 
 ### 5.4 Slim Linker and Dead-Method Elimination Rules
 

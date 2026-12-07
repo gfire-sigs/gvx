@@ -159,6 +159,29 @@ func probeExecutionBackends(info *SystemInfo) {
 			}
 		}
 
+	case "linux":
+		if kvmAvail, kvmDefault, kvmDetail := probeKVMInfo(); kvmAvail {
+			info.AvailableBackends = append(info.AvailableBackends, string(PlatformKVM))
+			info.BackendDetails[string(PlatformKVM)] = kvmDetail
+			if kvmDefault {
+				info.DefaultBackend = string(PlatformKVM)
+			}
+		} else {
+			info.BackendDetails[string(PlatformKVM)] = kvmDetail
+		}
+		if _, err := probeStub(); err == nil {
+			info.AvailableBackends = append(info.AvailableBackends, string(PlatformSystrap))
+			if info.DefaultBackend == "" {
+				info.DefaultBackend = string(PlatformSystrap)
+			}
+			info.BackendDetails[string(PlatformSystrap)] = "available"
+		} else {
+			info.BackendDetails[string(PlatformSystrap)] = err.Error()
+			if hint := platformFailureHint(runtime.GOOS, err); hint != "" {
+				info.BackendWarnings = append(info.BackendWarnings, hint)
+			}
+		}
+
 	default:
 		if _, err := probeStub(); err == nil {
 			info.AvailableBackends = append(info.AvailableBackends, string(PlatformSystrap))

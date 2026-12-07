@@ -140,6 +140,12 @@ func TestPermHostModesSanitizationAndOwnership(t *testing.T) {
 		t.Skip("PermHost is unsupported on Windows")
 	}
 	dir := resolvedTempDir(t)
+	// The host keeps S_ISGID on a directory only for a member of its group.
+	// macOS gives a new directory the group of its parent. Without TMPDIR
+	// the parent is /tmp, whose group is wheel on macOS.
+	if err := os.Chown(dir, -1, os.Getegid()); err != nil {
+		t.Fatalf("chown %s to the effective group: %v", dir, err)
+	}
 	ch := &countingHost{}
 	e, _ := openEnvAt(t, dir, workspaceOptions{
 		coalesce: defaultCoalesceWindow,

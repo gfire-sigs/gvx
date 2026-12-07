@@ -928,15 +928,17 @@ const docEnvPage = "docs/environment.md"
 
 // docEnvRow matches a table row of the environment reference and returns its variable name and
 // its last cell, which holds the files that read the variable.
-var docEnvRow = regexp.MustCompile("(?m)^\\| `(GVX_[A-Z0-9_]+)` \\|.*\\|([^|]*)\\|\\s*$")
+var docEnvRow = regexp.MustCompile("(?m)^\\| `(GVX_[A-Z0-9][A-Z0-9_]*)` \\|.*\\|([^|]*)\\|\\s*$")
 
 // envSourceSuffixes lists the file suffixes whose content can read an environment variable.
 var envSourceSuffixes = []string{".go", ".js", ".mjs", ".ts", ".sh", ".bash", ".ps1", ".py", ".bats"}
 
 var (
 	// envScriptRead matches a read in a script: process.env or Deno.env.get of JavaScript, a
-	// $ reference, printenv, or $env of a shell, or environ and getenv of Python.
-	envScriptRead = regexp.MustCompile(`process\.env(?:\.|\[["'])(GVX_[A-Z0-9_]+)|\$\{#?(GVX_[A-Z0-9_]+)|\$\{?(GVX_[A-Z0-9_]+)|\$env:(GVX_[A-Z0-9_]+)|environ(?:\.get)?\(\s*["'](GVX_[A-Z0-9_]+)|environ\[\s*["'](GVX_[A-Z0-9_]+)|getenv\(\s*["'](GVX_[A-Z0-9_]+)|printenv\s+(GVX_[A-Z0-9_]+)|Deno\.env\.get\(\s*["'](GVX_[A-Z0-9_]+)`)
+	// $ reference (including ${#VAR}), printenv, or $env of a shell, or environ and getenv of Python.
+	envScriptRead = regexp.MustCompile(`process\.env(?:\.|\[["'])(GVX_[A-Z0-9][A-Z0-9_]*)|\$\{#?(GVX_[A-Z0-9][A-Z0-9_]*)|\$\{?(GVX_[A-Z0-9][A-Z0-9_]*)|\$env:(GVX_[A-Z0-9][A-Z0-9_]*)|environ(?:\.get)?\(\s*["'](GVX_[A-Z0-9][A-Z0-9_]*)|environ\[\s*["'](GVX_[A-Z0-9][A-Z0-9_]*)|getenv\(\s*["'](GVX_[A-Z0-9][A-Z0-9_]*)|printenv\s+(GVX_[A-Z0-9][A-Z0-9_]*)|Deno\.env\.get\(\s*["'](GVX_[A-Z0-9][A-Z0-9_]*)`)
+	// envVarName matches a complete GVX_ environment variable name (rejecting bare "GVX_").
+	envVarName = regexp.MustCompile(`^GVX_[A-Z0-9][A-Z0-9_]*$`)
 	// envBlockComment, envHashComment, and envSlashComment match comments of scripts. A comment
 	// marker must follow whitespace, the start of the text, or an opening delimiter, so that a URL
 	// keeps its slashes and shell `${#VAR}` length expansions are preserved.
@@ -1003,7 +1005,7 @@ func scanGoEnvFile(abs string, data []byte, dir string, reads *envReads, constan
 					continue
 				}
 				val, err := strconv.Unquote(lit.Value)
-				if err != nil || !strings.HasPrefix(val, "GVX_") {
+				if err != nil || !envVarName.MatchString(val) {
 					continue
 				}
 				if constants[val] == nil {
@@ -1031,7 +1033,7 @@ func scanGoEnvFile(abs string, data []byte, dir string, reads *envReads, constan
 		switch arg := call.Args[0].(type) {
 		case *ast.BasicLit:
 			if arg.Kind == token.STRING {
-				if val, err := strconv.Unquote(arg.Value); err == nil && val != "" {
+				if val, err := strconv.Unquote(arg.Value); err == nil && envVarName.MatchString(val) {
 					reads.direct[val] = struct{}{}
 				}
 			}
@@ -1181,7 +1183,7 @@ var envUnlistedByDesign = map[string]string{
 	"GVX_GPU_RENDERER_TEST":   "the test mode of the GPU renderer",
 }
 
-// CheckEnvVarDocs verifies the environment reference against the repository in two directions.
+// CheckEnvVarDocs verifies the environment reference against the repository in three directions.
 // Every file of a Source cell must name the variable of its row, directly or through a constant
 // that another file of the row defines with that name. Every Go or script file of the repository
 // that reads a listed variable must appear in the Source cell of the variable, directly or
@@ -1194,7 +1196,7 @@ func CheckEnvVarDocs(rootDir string) ([]DocReferenceViolation, error) {
 	data, err := os.ReadFile(filepath.Join(rootDir, filepath.FromSlash(docEnvPage)))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, fmt.Errorf("%s is missing, so the GVX_ variables have no reference", docEnvPage)
 		}
 		return nil, err
 	}
@@ -1218,7 +1220,7 @@ func CheckEnvVarDocs(rootDir string) ([]DocReferenceViolation, error) {
 		rows = append(rows, row{line: l.num, name: m[1], files: names})
 	}
 	if len(rows) == 0 {
-		return nil, nil
+		return nil, fmt.Errorf("%s holds no table row that starts with a GVX_ variable in backticks", docEnvPage)
 	}
 	readers, constants, packages, err := envReadersOf(rootDir)
 	if err != nil {

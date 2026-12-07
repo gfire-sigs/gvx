@@ -37,6 +37,7 @@ Consult [`architecture.md`](architecture.md) for system internals, [`compatibili
   - [4.13 NAT Bandwidth Limits](#413-nat-bandwidth-limits)
   - [4.14 Host NAT Policy](#414-host-nat-policy)
   - [4.15 GPU Extension (`-tags ext_gpu`)](#415-gpu-extension--tags-ext_gpu)
+  - [4.16 CPU Profiles (`--cpu-profile`)](#416-cpu-profiles---cpu-profile)
 - [5. Images, Registries, and Host DNS](#5-images-registries-and-host-dns)
   - [5.1 Pull Policy](#51-pull-policy)
   - [5.2 Host DNS Servers](#52-host-dns-servers)
@@ -161,7 +162,7 @@ The synopsis is `rungvx run [flags] IMAGE [COMMAND [ARG...]]`. The first positio
 
 Adopt these two canonical flags across scripts and automation to separate the host engine from the image architecture:
 
-- **`--backend ENGINE`** (`auto`, `whpx`, `hvf`, or `systrap`): Selects the execution engine on the host.
+- **`--backend ENGINE`** (`auto`, `whpx`, `hvf`, `kvm`, or `systrap`): Selects the execution engine on the host.
 - **`--platform linux/ARCH`** (`linux/amd64` or `linux/arm64`): Selects the OCI image architecture.
 
 Legacy aliases (`-platform ENGINE` without a slash, and `-arch ARCH`) still work. Conflicting `--backend` and `-platform ENGINE` values fail with a usage error.
@@ -175,7 +176,7 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `-e`, `--env KEY=VALUE` | Set a guest environment variable; `KEY` alone inherits the host variable if set. |
 | `--env-file FILE` | Load `KEY=VALUE` and `KEY` entries, ignoring blank lines and `#` comments. |
 | `--entrypoint PROGRAM` | Override image `Entrypoint` (empty string clears it) and discard image `Cmd`. |
-| `-u`, `--user USER[:GROUP]` | Execute as a guest user by name or numeric UID/GID. |
+| `-u`, `--user USER[:GROUP]\|host` | Run as a guest user by name or numeric UID/GID, or pass `host` on Unix to match host UID, GID, and groups. |
 | `-h`, `--hostname NAME` | Set guest hostname (default: `gvx`). |
 | `-w`, `--workdir DIR` | Set guest working directory (also accepted on `restore`). |
 | `--name NAME` | Set kernel container ID and derive the default socket path under `--control`. |
@@ -187,7 +188,7 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `--auto-publish` | Publish guest TCP listeners and NAT `DNAT` ports on `127.0.0.1` (or `--auto-publish-addr`). Static `-p` keeps precedence. |
 | `--auto-publish-addr IP` | Override the host bind IP literal for `--auto-publish` (requires NAT mode). |
 | `-v`, `--volume SRC:DST[:ro\|rw]` | Mount a host directory, single regular file, or named volume. Creates missing host directories before lockdown. |
-| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `symlinks`, `perms`, `meta-dir`, `driver`, `size`, `ephemeral`, `upper`, `tmpfs-size`). For `type=volume`, a path separator selects a `.ext4` image file. For `type=overlay`, `driver=hostfs`, a trailing separator, or an existing directory selects a read-only host directory lower. For Unix binds and `hostfs` volumes, `perms=host` applies modes and group ownership directly without `.gvx_meta`. Setting `meta-dir=DIR` stores `.gvx_meta` outside the mount. |
+| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `symlinks`, `perms`, `meta-dir`, `driver`, `size`, `ephemeral`, `upper`, `tmpfs-size`, `scratch`). For `type=volume`, a path separator selects a `.ext4` image file. For `type=overlay`, `driver=hostfs`, a trailing separator, or an existing directory selects a read-only host lower. `perms=host` and `symlinks=` apply to Unix binds, `hostfs` volumes, and host-directory overlay lowers. Setting `meta-dir=DIR` stores `.gvx_meta` outside the mount. |
 | `--tmpfs PATH[:size=64m,ro]` | Mount an in-memory `tmpfs` directory. |
 | `--read-only` | Mount the guest root filesystem read-only (incompatible with `-rootfs-volume`). |
 | `-m`, `--memory SIZE` | Cap guest memory (`b`, `k`, `m`, `g`, `t`; minimum `6m`). |
@@ -206,13 +207,14 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | Flag | Meaning |
 | :--- | :--- |
 | `-image REF`, `-bin ELF` | Specify an OCI image or local ELF64 binary by flag rather than positionally. |
-| `--backend BACKEND` | Recommended flag for the execution backend: `auto`, `whpx`, `hvf`, or `systrap`. |
+| `--backend BACKEND` | Recommended flag for the execution backend: `auto`, `whpx`, `hvf`, `kvm`, or `systrap`. |
 | `-platform BACKEND` | Legacy alias for `--backend` without a slash; values with a slash select image platform. |
 | `-allow-unconfined-systrap` | Allow Windows `--backend=auto` fallback to `systrap` when `whpx` is unavailable (trusted workloads only). |
 | `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, Section 4.15). |
 | `-gpu-renderer PATH` | Select the `gvx-gpu-renderer` binary for `-gpu=venus` or `-gpu=virgl` (overrides `GVX_GPU_RENDERER`). |
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
 | `-arch ARCH` | Legacy alias for selecting guest architecture (defaults to host CPU architecture). |
+| `--cpu-profile PROFILE` | Limit the CPU features that the guest sees: `host` (default), `portable`, `x86-64-v2`, `x86-64-v3`, `armv8.0`, `armv8.1`, or `armv8.2` (Section 4.16). |
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
 | `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
@@ -262,6 +264,8 @@ Guest `argv` concatenates `Entrypoint` and `Cmd`, with CLI flags overriding imag
 
 Guest identity resolves from `--user`, then image `User`, else `root`. Named accounts resolve against guest `/etc/passwd` and `/etc/group`; unlisted numeric UIDs receive GID `0` and home `/`. Passing `name` alone loads supplementary groups, whereas `name:group` sets none. Non-root users start without Linux capabilities, and `/` carries mode `0755`.
 
+On Unix (Linux, macOS, and Android), `--user=host` (`Config.HostIdentity`) runs the guest as the effective UID, GID, and deduplicated supplementary groups of the host process. It overrides image `User`, conflicts with `Config.User`, and is unsupported on Windows. On macOS, XNU caps `getgroups(2)` at 16 supplementary groups. Passing `--user=host` to `rungvx restore` keeps PID 1 credentials from the checkpoint and sets the default identity for subsequent `exec` calls. `rungvx exec -u host` and `rungvx cp --user=host` require a Unix sandbox started or restored with `--user=host` or a `perms=host` mount.
+
 ### 4.3 Hostname
 
 The runtime writes the guest hostname to `/etc/hostname` and maps both the hostname and `host.docker.internal` to `10.0.2.2` in `/etc/hosts`.
@@ -271,7 +275,7 @@ The runtime writes the guest hostname to `/etc/hostname` and maps both the hostn
 `rungvx` supports four mount classes:
 
 - **Named `ext4lite` volumes (`-v NAME:DST[:ro]`, default driver)**: Stored as `<NAME>.ext4` in the volume directory of [Section 6.2](#62-named-volumes-rungvx-volume) (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`). Images grow in 16 MiB steps up to 64 TiB and keep an ordered JBD2 journal. Mounts hold `LOCK_EX` (read-write) or `LOCK_SH` (read-only), compact trailing blocks on clean exit, and need no post-lockdown path rules. In `--mount type=volume`, a `src` with a path separator targets a host `.ext4` file directly. `size=SIZE` caps growth, while `ephemeral` creates a scratch image under the cache directory (`ephemeral-volumes/`) and disables checkpointing.
-- **Copy-on-write overlays (`--mount type=overlay,src=BASE,dst=PATH[,driver=hostfs][,upper=BRANCH][,tmpfs-size=SIZE]`)**: Branches a read-only `ext4lite` base volume or read-only host directory into a persistent `ext4lite` upper volume or an ephemeral `tmpfs` upper layer. Host directory lowers open read-only with `.gvx_meta` ignored, so the host tree stays unmodified and receives no metadata files.
+- **Copy-on-write overlays (`--mount type=overlay,src=BASE,dst=PATH[,driver=hostfs][,upper=BRANCH][,tmpfs-size=SIZE][,symlinks=MODE][,perms=MODE][,scratch]`)**: Branches a read-only `ext4lite` base volume or host directory into a persistent `ext4lite` upper volume or ephemeral `tmpfs` upper layer. Host directory lowers open read-only and ignore `.gvx_meta`, leaving the host tree unmodified. Host directory lowers also accept `symlinks=` and `perms=host`, exposing host modes, owners, and (on Linux) escaping links like bind mounts. `scratch` grants write, truncate, `UTIME_NOW`, `user.*` xattr, safe hard-link, and sticky-removal rights in writable overlays because writes stay upper-only. Reads, executes, owner checks (`chmod`, `chown`, explicit times), privileged xattrs, and special files keep normal permissions; new files belong to the caller.
 - **Host bind mounts (`-v HOST:DST[:ro]`, `--mount type=bind`, `-workspace DIR`)**: Backed by `hostfs` (see [`components/hostfs.md`](components/hostfs.md)). `-v` creates missing directories (never missing single files), whereas `--mount type=bind` and `-workspace` require existing paths. Single-file mounts expose only that regular file without writing `.gvx_meta`; Windows defaults unrecorded host files to `0755` (`0555` read-only). `-rootfs-volume NAME|PATH` mounts an `ext4lite` image as the persistent root overlay.
 - **Memory mounts (`--tmpfs PATH[:size=64m,ro]`)**: Pure in-memory directories.
 
@@ -309,7 +313,7 @@ Supported matches include `addrtype`, `comment`, `conntrack`, `icmp`, `icmp6`, `
 
 ### 4.9 Failures and Diagnostics
 
-`--backend=auto` selects `hvf` on macOS, `systrap` on Linux and Android, and `whpx` on Windows. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
+`--backend=auto` selects `hvf` on macOS, `whpx` on Windows, and `systrap` on Android. On 4 KiB bare-metal Linux with usable `/dev/kvm`, `auto` selects `kvm`; inside a VM, on 16 KiB hosts, or without `/dev/kvm`, it selects `systrap` silently. A KVM start failure on an eligible host falls back to `systrap` with a warning. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
 
 `rungvx` distinguishes two exit code `137` causes: exceeding `--memory` prints a memory-limit message, while engine failures print `the execution engine stopped the guest` (`ErrEngineFault`). Set `GVX_DEBUG_LOG=1` (or `2`), `GVX_STRACE=1`, or `GVX_SYSTRAP_TRACE=1..4` for traces (see [`troubleshooting.md`](troubleshooting.md)). [`environment.md`](environment.md) lists each variable with the files that read it.
 
@@ -336,6 +340,8 @@ Bundles omit NAT bandwidth caps and NAT firewall rules: pass `--net-tx-bps`/`--n
 > [!IMPORTANT]
 > Supply matching workspace, bind mounts, named volumes, and `-rootfs-volume` on `restore`. Pass `--serve HOST:GUEST[:ro|rw]` to reattach `rpcfs` mounts, and close throttled control tunnels before checkpointing.
 
+To restore a bundle on an older CPU of the same architecture, start the sandbox with `--cpu-profile` (Section 4.16).
+
 1. Start a sandbox in Terminal 1 with pre-opened `-checkpoint-dir` and `-S`.
 2. Trigger a checkpoint from Terminal 2.
 3. Restore the bundle in a new process with matching mounts.
@@ -350,6 +356,8 @@ rungvx checkpoint -S ./ckpt.sock -checkpoint-dir=./ckpt
 rungvx restore -checkpoint-dir=./ckpt -workspace=./work
 ```
 
+Without `-S`, `rungvx restore` opens the bundle read-only. To package a warmed workload as a container image that restores on start, see [`recipes/snapshot-image.md`](recipes/snapshot-image.md).
+
 ### 4.12 Control Socket Subcommands
 
 Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n`/`--name NAME` (for `--control`), `--token` (`GVX_CONTROL_TOKEN`), `--token-file`, and `--timeout`. See [`control-protocol.md`](control-protocol.md) for wire framing and capabilities.
@@ -358,7 +366,7 @@ Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n
 | :--- | :--- |
 | `exec` | `rungvx exec [-i] [-t] [-d] [-e K=V] [--env-file F] [-w DIR] [-u USER] [--privileged=BOOL] [--detach-keys K] [--pid-file F] [--] CMD [ARG...]` |
 | `pause` / `unpause` | `rungvx pause [--quiesce-net=true\|false]` and `rungvx unpause`. |
-| `cp` / `export` | `rungvx cp [-a] [-L] [-q] [-z] [--no-overwrite-dir] [--user U:G] SRC DST` and `rungvx export [--upper-only] [-z] [-o FILE\|-] [PATH]`. Host I/O runs in the client. |
+| `cp` / `export` | `rungvx cp [-a] [-L] [-q] [-z] [--no-overwrite-dir] [--user USER] SRC DST` and `rungvx export [--upper-only] [-z] [-o FILE\|-] [PATH]`. Host I/O runs in the client. |
 | `update` | `rungvx update [-m SIZE] [--force-memory] [--cpus N] [--cpu-quota US] [--cpu-period US] [--pids-limit N] [--isolate-lan=BOOL] [--net-tx-bps N] [--net-rx-bps N] [--tune K=V]...` |
 | `net-policy` | `rungvx net-policy get` and `rungvx net-policy replace --file FILE`. |
 | `port` / `port-forward` | `rungvx port <ls\|add\|rm>` (needs `--dynamic-ports` or `--auto-publish`) and `rungvx port-forward` (`pf`, tunnels over `net.dial`). |
@@ -406,6 +414,48 @@ Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongs
 | **Renderer exit** | Returns I/O errors to guest GPU calls without restarting the worker. |
 
 [`components/gpu-extension.md`](components/gpu-extension.md) maps the extension to its files.
+
+### 4.16 CPU Profiles (`--cpu-profile`)
+
+A checkpoint stores the CPU features of the guest. `rungvx restore` refuses a host that lacks one of these features. `--cpu-profile` limits the guest to a fixed baseline, so a bundle from a newer CPU restores on an older CPU of the same architecture.
+
+| Profile | Architecture | Guest Features |
+| :--- | :--- | :--- |
+| `host` | Both | Every feature that the backend supports on the host (default). |
+| `portable` | Both | `x86-64-v2` on `amd64` and `armv8.0` on `arm64`. |
+| `x86-64-v2` | `amd64` | Intel Westmere (2010) and AMD Bulldozer (2011): x86-64 psABI level 2 (SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B) plus AES, PCLMULQDQ, and RDTSCP. XSAVE and AVX stay hidden. |
+| `x86-64-v3` | `amd64` | Intel Haswell (2013) and AMD Zen (2017): `x86-64-v2` plus AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, XSAVE, and RDRAND. XCR0 reports x87, SSE, and AVX state only. |
+| `armv8.0` | `arm64` | The first `arm64` phones (Cortex-A53 and Cortex-A57, 2014): `fp`, `asimd`, `aes`, `pmull`, `sha1`, `sha2`, and `crc32`. |
+| `armv8.1` | `arm64` | `armv8.0` plus `atomics` and `asimdrdm`. |
+| `armv8.2` | `arm64` | The first Armv8.2 phones (Cortex-A55 and Cortex-A75, 2018): `armv8.1` plus `fphp`, `asimdhp`, `lrcpc`, `dcpop`, and `asimddp`. |
+
+| Rule | Behavior |
+| :--- | :--- |
+| **Allowlist** | A profile hides every feature outside its baseline. Hidden features include AVX-512, SHA-NI, FSGSBASE, XSAVEOPT, ERMS, the hypervisor bit, and SVE. |
+| **Generation features** | A profile keeps the instruction set extensions that the CPUs of its generation share. The psABI levels and the Arm versions leave several of them optional. On `arm64`, the generation is the first phones of the Arm version. |
+| **Unsupported hosts** | A host without the generation features does not satisfy the profile. Intel CPUs before Westmere and the Raspberry Pi 4 satisfy no profile. AMD Excavator on Linux lacks `rdrand` (`x86-64-v2` only), and `windows/arm64` `whpx` lacks `asimdrdm` (`armv8.0` or `portable` only). |
+| **Host below the profile** | `rungvx run` exits with status `2` and names the absent features. |
+| **Other architecture** | `rungvx run` exits with status `2` for an `arm64` profile on `amd64`, and the reverse. |
+| **Restore** | `rungvx restore` has no `--cpu-profile` flag. The restored guest keeps the features of its bundle. |
+| **SDK** | `gvx.Config.CPUProfile` takes the same names. `gvx.Restore` rejects a profile other than `host`. |
+
+The profile changes what the Sentry reports. It does not disable instructions on the CPU. The Sentry applies the profile to these interfaces:
+
+- The feature list of `/proc/cpuinfo`.
+- `AT_HWCAP` and `AT_HWCAP2` in the auxiliary vector.
+- The XSAVE `xfeatures` mask and `sigreturn` validation on `amd64`.
+- The compatibility check that `rungvx restore` runs against the restore host.
+
+Under `systrap` on `amd64`, the Sentry answers `CPUID` from the profile only when the host supports CPUID faulting; otherwise `CPUID` executes on the host CPU. Under `whpx`, the partition answers `CPUID`. On `arm64`, the backend ID registers answer `MRS` reads.
+
+The bundle also keeps the guest CPU count, and the count cannot change on restore. Without `--cpus`, the guest sees every CPU of the capture host, which sizes runtime thread pools such as Go `GOMAXPROCS`. Set `--cpus` to the CPU count of the smallest restore host.
+
+> [!IMPORTANT]
+> Direct `CPUID` or ID-register reads can still report host features that the profile hides. Programs that probe those instructions directly, or execute hidden instructions, can fail after restoring on an older CPU.
+
+```sh
+rungvx run --cpu-profile portable --cpus 2 -checkpoint-dir=./ckpt -S ./ckpt.sock alpine:3.20 sh -c "sleep 300"
+```
 
 ---
 

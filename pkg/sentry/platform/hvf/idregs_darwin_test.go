@@ -31,6 +31,19 @@ func mrsX0(op0, op1, crn, crm, op2 uint32) uint32 {
 	return 0xd5300000 | ((op0 - 2) << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5)
 }
 
+// readGuestSysReg runs the MRS instruction insn at EL0 in a guest of plat and
+// returns the value that the guest reads.
+func readGuestSysReg(t *testing.T, plat *Platform, name string, insn uint32) uint64 {
+	t.Helper()
+	g := newGuest(t, plat, insn, insnSVC0)
+	g.regs().Regs[0] = 0xdeadbeefcafebabe
+	sig, _, err := g.switchOnce()
+	if sig != nil || err != nil {
+		t.Fatalf("MRS %s (%#x): Switch = (%v, %v), want syscall", name, insn, sig, err)
+	}
+	return g.regs().Regs[0]
+}
+
 // TestGuestIDRegisterSanitizationAndHWCAPConsistency runs real EL0 MRS
 // instructions inside an hvf guest and verifies that hidden host fields never
 // leak, untracked ID registers read as zero instead of raising SIGILL,
@@ -41,13 +54,7 @@ func TestGuestIDRegisterSanitizationAndHWCAPConsistency(t *testing.T) {
 
 	readReg := func(t *testing.T, name string, insn uint32) uint64 {
 		t.Helper()
-		g := newGuest(t, plat, insn, insnSVC0)
-		g.regs().Regs[0] = 0xdeadbeefcafebabe
-		sig, _, err := g.switchOnce()
-		if sig != nil || err != nil {
-			t.Fatalf("MRS %s (%#x): Switch = (%v, %v), want syscall", name, insn, sig, err)
-		}
-		return g.regs().Regs[0]
+		return readGuestSysReg(t, plat, name, insn)
 	}
 
 	if got := readReg(t, "MIDR_EL1", mrsX0(3, 0, 0, 0, 0)); got != hvcommon.HVFMIDREL1 {
@@ -130,9 +137,11 @@ func TestGuestIDRegisterSanitizationAndHWCAPConsistency(t *testing.T) {
 
 	// Every feature advertised in AT_HWCAP / AT_HWCAP2 must remain visible in
 	// the guest's sanitized ID registers. Initialize cpuid explicitly so
-	// HostFeatureSet populates AT_HWCAP and AT_HWCAP2 before checking.
+	// HostFeatureSet populates AT_HWCAP and AT_HWCAP2 before checking. The
+	// Sentry builds the auxiliary vector from the feature set of the platform,
+	// so the test reads the same set.
 	cpuid.Initialize()
-	fs := cpuid.HostFeatureSet()
+	fs := plat.GuestFeatureSet(cpuid.HostFeatureSet())
 	hw1, hw2 := fs.AllowedHWCap1(), fs.AllowedHWCap2()
 	const baselineHWCap1 = cpuid.HWCAP_FP | cpuid.HWCAP_ASIMD | cpuid.HWCAP_ATOMICS | cpuid.HWCAP_CRC32
 	if hw1&baselineHWCap1 != baselineHWCap1 {
@@ -181,4 +190,45 @@ func TestGuestIDRegisterSanitizationAndHWCAPConsistency(t *testing.T) {
 				check.name, pfr0, isar0, isar1, mmfr2)
 		}
 	}
+}
+
+// TestGuestFeatureSetUsesTheRegistersThatTheGuestReads compares the registers
+// that GuestFeatureSet restricts AT_HWCAP with against real EL0 MRS reads. The
+// first set comes from the vCPU configuration and the second from a running
+// vCPU. A difference would let AT_HWCAP disagree with the guest registers.
+func TestGuestFeatureSetUsesTheRegistersThatTheGuestReads(t *testing.T) {
+	plat := newTestPlatform(t)
+	regs := guestIDRegisters(plat.vm.featureIDs)
+	for _, tc := range []struct {
+		name string
+		insn uint32
+		want uint64
+	}{
+		{"ID_AA64PFR0_EL1", mrsX0(3, 0, 0, 4, 0), regs.PFR0},
+		{"ID_AA64ISAR0_EL1", mrsX0(3, 0, 0, 6, 0), regs.ISAR0},
+		{"ID_AA64ISAR1_EL1", mrsX0(3, 0, 0, 6, 1), regs.ISAR1},
+		{"ID_AA64MMFR2_EL1", mrsX0(3, 0, 0, 7, 2), regs.MMFR2},
+	} {
+		if got := readGuestSysReg(t, plat, tc.name, tc.insn); got != tc.want {
+			t.Errorf("guest reads %s = %#x, GuestFeatureSet uses %#x", tc.name, got, tc.want)
+		}
+	}
+
+	// The restriction must not add a feature and must keep the baseline that
+	// every Apple silicon vCPU reports.
+	cpuid.Initialize()
+	host := cpuid.HostFeatureSet()
+	guest := plat.GuestFeatureSet(host)
+	if extra := guest.AllowedHWCap1() &^ host.AllowedHWCap1(); extra != 0 {
+		t.Errorf("GuestFeatureSet added AT_HWCAP bits %#x", extra)
+	}
+	if extra := guest.AllowedHWCap2() &^ host.AllowedHWCap2(); extra != 0 {
+		t.Errorf("GuestFeatureSet added AT_HWCAP2 bits %#x", extra)
+	}
+	const baseline = cpuid.HWCAP_FP | cpuid.HWCAP_ASIMD | cpuid.HWCAP_ATOMICS | cpuid.HWCAP_CRC32
+	if got := guest.AllowedHWCap1(); got&baseline != baseline {
+		t.Errorf("GuestFeatureSet AT_HWCAP = %#x lacks the baseline %#x", got, uint64(baseline))
+	}
+	t.Logf("host AT_HWCAP=%#x AT_HWCAP2=%#x, guest AT_HWCAP=%#x AT_HWCAP2=%#x",
+		host.AllowedHWCap1(), host.AllowedHWCap2(), guest.AllowedHWCap1(), guest.AllowedHWCap2())
 }

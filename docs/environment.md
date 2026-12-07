@@ -22,7 +22,7 @@ These variables configure or trace a running sandbox.
 | `GVX_SYSTRAP_FASTPATH` | Windows `systrap`: `1` requires the fast path and fails `New` when its self-test fails; `0` disables the fast path. | Try the fast path and fall back to the debug path | `pkg/sentry/platform/systrap/fastpath_windows.go` |
 | `GVX_SYSTRAP_SPIN_US` | Windows `systrap` spin windows as `stub,sentry` in microseconds. An invalid value fails `New`. | `64,8` | `pkg/sentry/platform/systrap/spin_windows.go` |
 | `GVX_SYSTRAP_SUBBLOCKS` | Linux `systrap`: `1` runs the 16 KiB sub-block layer on a 4 KiB host to exercise the 16 KiB host code path in CI. | On only when the host page size exceeds 4 KiB | `pkg/sentry/platform/systrap/subblock_xplat.go` |
-| `GVX_ALLOW_NO_HYPERVISOR` | `1` lets `--backend=auto` and checkpoint restore accept Windows `systrap`. Hypervisor tests skip when the hypervisor is absent. | Off | `pkg/gvx/sandbox.go`, `pkg/gvx/restore.go`, `internal/hvtest/hvtest.go`, `pkg/gvx/extension_conformance_test.go`, `pkg/sentry/platform/hvf/hvf_darwin_test.go`, `pkg/sentry/platform/hvf/hypervisor_darwin_test.go`, `e2e/sandbox_e2e_test.go`, `pkg/gvx/sandbox_hw_test.go`, `pkg/rungvx/main_hw_test.go` |
+| `GVX_ALLOW_NO_HYPERVISOR` | `1` lets `--backend=auto` and checkpoint restore accept Windows `systrap`. Hypervisor tests skip when the hypervisor is absent. | Off | `pkg/gvx/sandbox.go`, `pkg/gvx/restore.go`, `internal/hvtest/hvtest.go`, `pkg/gvx/extension_conformance_test.go`, `pkg/sentry/platform/hvf/hvf_darwin_test.go`, `pkg/sentry/platform/hvf/hypervisor_darwin_test.go`, `e2e/sandbox_e2e_test.go`, `pkg/gvx/sandbox_hw_test.go`, `pkg/rungvx/main_hw_test.go`, `pkg/gvx/guest_features_darwin_arm64_test.go`, `pkg/gvx/vdso_hvf_darwin_test.go` |
 
 `gvx` sets these three internal variables for child processes; only `GVX_HVF_SIGNED` documents a caller override.
 
@@ -113,7 +113,7 @@ These gates run in `ext/e2e/` and pull images of roughly 1 GB. Consult [`compone
 
 ## 4. Build Script Knobs
 
-The build scripts read these variables. Each has a default that keeps a build reproducible.
+The build and demo scripts read these variables. Each has a default that keeps a build reproducible.
 
 | Variable | Effect | Default | Source |
 | :--- | :--- | :--- | :--- |
@@ -133,3 +133,6 @@ The build scripts read these variables. Each has a default that keeps a build re
 | `GVX_REPRO_CACHE_DIR` | Layer cache passed as `-cache-dir`. | No cache directory | `scripts/verify-repro-gvx.sh` |
 | `GVX_GPU_DRIVER_SOURCE` | Driver source for the renderer build; overridden by `--driver-source`. | `pinned` | `scripts/gpu/build-renderer.sh` |
 | `GVX_GPU_PYTHON` | Python 3.10+ interpreter for the renderer build. | The first match among `python3`, `python3.14` to `python3.10` | `scripts/gpu/build-renderer.sh` |
+| `GVX_SNAPSHOT_DEMO_APP_IMAGE` | Tag for the application image built by the snapshot demo. | `gvx-snapshot-demo-app:local` | `scripts/snapshot-image-demo.sh` |
+| `GVX_SNAPSHOT_DEMO_IMAGE` | Tag for the snapshot image built and restored by the demo. | `gvx-snapshot-demo:local` | `scripts/snapshot-image-demo.sh` |
+| `GVX_SNAPSHOT_DEMO_WARMUP` | Warm-up delay before the demo server listens; paid on cold boot and skipped on restore. | `3s` | `scripts/snapshot-image-demo.sh` |

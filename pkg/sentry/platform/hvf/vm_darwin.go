@@ -75,11 +75,27 @@ type vmState struct {
 	kernel kernelMap // Process-wide TTBR1 tables and vector page.
 	pool   workerPool
 
+	// featureIDs holds the ID registers of a vCPU with the default
+	// configuration. newVMState sets it and no code changes it later.
+	featureIDs hvcommon.IDRegisters
+
 	// icGen increments whenever any AddressSpace maps executable pages in this
 	// VM. icFlushed records the highest icGen for which IC IALLUIS + DSB ISH
 	// has completed across the inner-shareable domain.
 	icGen     atomic.Uint64
 	icFlushed atomic.Uint64
+
+	// counterState publishes the VM's calibrated guest CNTVCT_EL0 domain for
+	// VDSO timekeeping. counterUpdateMu serializes calibration and drift updates.
+	// counterCheckGen increments after each detected host-sleep shift so every
+	// live worker checks its own vtimer_offset before entering EL0.
+	counterState    atomic.Pointer[counterDomainState]
+	counterUpdateMu sync.Mutex
+	counterCheckGen atomic.Uint64
+	// Test hooks for deterministic counter calibration and sleep-shift tests.
+	machAbsFn     func() uint64
+	hostCounterFn func() uint64
+	calibWaitFn   func()
 
 	// users counts address spaces that still use slab memory. The slab memory
 	// stays mapped until the last user releases it, even after Close.
@@ -143,7 +159,17 @@ func newVMState() (*vmState, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newVMStateOn(hvBackend{}, bits, maxVCPUs)
+	ids, err := hvDefaultFeatureRegisters()
+	if err != nil {
+		return nil, err
+	}
+	v, err := newVMStateOn(hvBackend{}, bits, maxVCPUs)
+	if err != nil {
+		return nil, err
+	}
+	v.featureIDs = ids
+	v.calibrateCounter()
+	return v, nil
 }
 
 // newVMStateOn builds the VM state over a backend. Tests pass a backend that

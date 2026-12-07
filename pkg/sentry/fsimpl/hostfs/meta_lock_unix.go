@@ -24,6 +24,35 @@ import (
 	"z.gfire.dev/gvx/internal/xsys/unix"
 )
 
+type metaLockMapping struct{}
+
+// mapMetaLock maps the first page of f read-only with MAP_SHARED when f
+// already covers the 16-byte sequence header so maybeRefreshMeta can read
+// commitSeq and compactSeq without issuing a pread syscall.
+func mapMetaLock(f *os.File) ([]byte, metaLockMapping) {
+	info, err := f.Stat()
+	if err != nil || info.Size() < metaLockHeaderBytes {
+		return nil, metaLockMapping{}
+	}
+	pageSize := os.Getpagesize()
+	if pageSize < metaLockHeaderBytes {
+		pageSize = metaLockHeaderBytes
+	}
+	fd := int(f.Fd())
+	raw, err := unix.Mmap(fd, 0, pageSize, unix.PROT_READ, unix.MAP_SHARED)
+	runtime.KeepAlive(f)
+	if err != nil {
+		return nil, metaLockMapping{}
+	}
+	return raw, metaLockMapping{}
+}
+
+func unmapMetaLock(raw []byte, _ metaLockMapping) {
+	if len(raw) > 0 {
+		_ = unix.Munmap(raw)
+	}
+}
+
 // lockMetaExclusive acquires a blocking exclusive advisory lock on f.
 func lockMetaExclusive(f *os.File) error {
 	fd := int(f.Fd())

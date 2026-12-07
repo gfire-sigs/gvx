@@ -89,6 +89,14 @@ func (*vmState) switchContext(context.Context, platform.MemoryManager, *Context,
 	return nil, hostarch.NoAccess, errUnsupportedOS
 }
 
+func (*vmState) supportsHostVDSO() bool { return false }
+
+func (*vmState) guestCounterState() (int64, uint64, bool) { return 0, 0, false }
+
+func (*vmState) guestCycles() (int64, bool) { return 0, false }
+
+func (*vmState) checkCounterDrift() {}
+
 type contextHW struct{}
 
 func (*contextHW) init() {}
