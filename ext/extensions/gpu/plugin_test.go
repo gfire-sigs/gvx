@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -144,5 +146,69 @@ func main() { fmt.Println("EXTTEST_OK") }
 	})
 	if err != nil || res.ExitCode != 0 || !strings.Contains(res.Stdout, "EXTTEST_OK") {
 		t.Fatalf("RunSandbox = (%+v, %v), want exit 0 with EXTTEST_OK", res, err)
+	}
+}
+
+func TestDocsNameEveryGPUFlag(t *testing.T) {
+	p := NewCLIPlugin()
+	fs := flag.NewFlagSet("rungvx-gpu-docs", flag.ContinueOnError)
+	p.RegisterFlags(fs)
+
+	registered := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		registered[f.Name] = true
+	})
+
+	docPath := filepath.Join("..", "..", "..", "docs", "components", "rungvx.md")
+	raw, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", docPath, err)
+	}
+	documented := map[string]bool{}
+	inFlags := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "### 4.3 `rungvx run` Flags" {
+			inFlags = true
+			continue
+		}
+		if inFlags && (strings.HasPrefix(trimmed, "## ") || strings.HasPrefix(trimmed, "### ")) {
+			break
+		}
+		if !inFlags || !strings.HasPrefix(trimmed, "|") || !strings.Contains(trimmed, "`ext/extensions/gpu/plugin.go`") {
+			continue
+		}
+		parts := strings.Split(trimmed, "|")
+		if len(parts) < 3 {
+			continue
+		}
+		cell := parts[1]
+		for {
+			start := strings.IndexByte(cell, '`')
+			if start < 0 {
+				break
+			}
+			rest := cell[start+1:]
+			end := strings.IndexByte(rest, '`')
+			if end < 0 {
+				break
+			}
+			tok := rest[:end]
+			cell = rest[end+1:]
+			if strings.HasPrefix(tok, "-") {
+				documented[strings.TrimLeft(tok, "-")] = true
+			}
+		}
+	}
+
+	for name := range registered {
+		if !documented[name] {
+			t.Errorf("GPU CLIPlugin flag -%s missing from %s (ext/extensions/gpu/plugin.go row)", name, docPath)
+		}
+	}
+	for name := range documented {
+		if !registered[name] {
+			t.Errorf("documented GPU flag -%s in %s is not registered by CLIPlugin.RegisterFlags", name, docPath)
+		}
 	}
 }
