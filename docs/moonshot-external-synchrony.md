@@ -2,11 +2,11 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, the gate of the control protocol in `pkg/gvx/control`, and the gate of `rpcfs` in `pkg/gvx`. Phase 2 now has every gate of its scope. No code exists for Phase 3.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, the gate of the control protocol in `pkg/gvx/control`, and the gate of `rpcfs` in `pkg/gvx`. Phase 2 now has every gate of its scope. Phase 3 has the gates of published ports and unix forwards. Its other parts have no code.
 
 | Field | Value |
 | :--- | :--- |
-| **Status** | Phases 0 and 1 done on `darwin/arm64`. Phase 2 has every gate of its scope there, and its tests meet the exit criterion with the limit that Section 7.3 names. Phase 3 proposed. |
+| **Status** | Phases 0 and 1 done on `darwin/arm64`. Phase 2 has every gate of its scope there, and its tests meet the exit criterion with the limit that Section 7.3 names. Phase 3 in progress. |
 | **Isolation Tier** | Tier 1: `pkg/sentry/fsimpl/ext4lite`, `pkg/netbackend`, `pkg/gvx`. No Tier 3 patch is planned. |
 | **Target Hosts** | `darwin/arm64` first, because `fcntl(F_FULLFSYNC)` costs 4 to 5 ms there. Other hosts are not measured. |
 | **Companion Specifications** | `docs/components/ext4lite.md` (2.3), `docs/components/netbackend.md`, `docs/control-protocol.md`, `docs/components/sandbox.md` |
@@ -18,7 +18,7 @@ Each phase starts only after the phase before it meets its exit criterion.
 | Phase 0 | Measure the cost of the host flush and the upper bound of the gain | Done |
 | Phase 1 | A test for the group commit that `ext4lite` already has, and a fix for a flag race | Done |
 | Phase 2 | Durability epochs and the output gate for the channels with one choke point, behind an opt-in volume option | Every gate of the scope exists |
-| Phase 3 | Remaining channels, evaluation on real workloads, and the decision about the default | Proposed |
+| Phase 3 | Remaining channels, evaluation on real workloads, and the decision about the default | In progress |
 
 ---
 
@@ -163,9 +163,9 @@ The inventory comes from a read of the code at commit `7ab9c50f`. "Single point"
 | NAT egress | `natLinkEndpoint.WritePackets` (`pkg/netbackend/nat_forwarder.go`) | Yes | Hold |
 | WireGuard egress | `wgLinkEndpoint.WritePackets` (`wireguard_endpoint.go`) | Yes | Hold |
 | Packet link, also between sandboxes | `packetLinkEndpoint.WritePackets` (`packet_link.go`) | Yes | Hold |
-| Published ports (`-p`), TCP and `unix:` | Guest-to-host pump in `relayBidirectional` | No, these connections do not cross `eth0` | Hold |
-| Published ports, UDP replies | `runUDPSession` (`port_forwarder.go`) | Yes | Hold |
-| Boot unix forwards | `relayUnixConnPair` (`pkg/gvx/unix_forward.go`) | Yes | Hold |
+| Published ports (`-p`, `port.add`), TCP and `unix:` | The host side of the relay, behind `outputgate.NewConn` (`relayTCPClient` and `relayGuestUnixClient` in `port_forwarder.go`) | Yes for each relay. These connections do not cross `eth0`. | Wait in the relay |
+| Published ports, UDP replies | `runUDPSession` (`port_forwarder.go`) | Yes | Wait in the relay |
+| Boot unix forwards | The dial of the host socket and the host side of `relayUnixConnPair` (`pkg/gvx/unix_forward.go`) | Yes | Wait in the relay |
 | `--auto-publish` listeners | `reconcileDynamicPorts` (`dynamic_forwarder.go`) | Yes, a 200 ms poll | Wait |
 | stdio | `stdioFD.Write` (`pkg/gvx/boot_stdio.go`) | Yes, except TTY echo | Hold |
 | Control protocol v2 | `Conn.waitSendGate` before `Conn.writeFrameLocked` (`pkg/gvx/control/mux.go`) | Yes | Wait |
@@ -294,9 +294,9 @@ A sandbox uses the option through `Mount.ExternalSync` (`sync=external` in `--mo
 | A canceled run | Done. The gate drops the held output, a guest write that waits for space returns, and `Run` returns the cancel. No output leaves after `Run` returned. |
 | A sandbox that its owner closes while the guest runs | Done. `Run` returns an error in place of the exit status, because the volumes flush only in `Close`. |
 | `eth0` link types (NAT, WireGuard, packet link) | Done, hold form (`pkg/netbackend/egress_gate.go`). The gate holds 4 MiB of packet data and then drops, as a full transmit queue does. The exit status waits until every promise is durable and the gate is empty. A test with a real guest covers the NAT link, also after a restore, and a test of each link type covers the stack without a guest. |
-| Control v2 | Done, wait form (`ServerConfig.SendGate`). Every frame that the server sends after the handshake waits for the promises of that moment, and so does the response of a legacy checkpoint request. The writer of the frame is a goroutine of the server, so the guest task continues until its pipe is full. After a lost change the server sends no frame, and the next frame that reaches the gate ends the connection. `Close` closes the gate before the server, so it does not wait for a flush. The sandbox does not offer the methods that publish a port or forward a unix socket, because their data does not use the frames. It does not offer the methods that add, remount, or remove a mount, because they change the mounts that the startup rules examined. A test with a real guest covers a response and the output of a started process. |
+| Control v2 | Done, wait form (`ServerConfig.SendGate`). Every frame that the server sends after the handshake waits for the promises of that moment, and so does the response of a legacy checkpoint request. The writer of the frame is a goroutine of the server, so the guest task continues until its pipe is full. After a lost change the server sends no frame, and the next frame that reaches the gate ends the connection. `Close` closes the gate before the server, so it does not wait for a flush. It does not offer the methods that add, remount, or remove a mount, because they change the mounts that the startup rules examined. A test with a real guest covers a response and the output of a started process. |
 | `rpcfs` | Done, wait form (`gateRPCFSClient`). The sandbox wraps each client that it gives to `rpcfs`: the client of `mount.serve` and the client of `Config.ServeMounts` at a restore. Every request waits for the promises of that moment, also a read, because it names a path of the guest to the peer. The guest task blocks in the call, and a signal ends the wait. A request that a signal ended does not leave later. After a lost change a request fails with `EIO`. A watch request has a limit of five seconds in `rpcfs`, so a flush that takes longer leaves the guest without change events for that path. A served host directory keeps its metadata file `.gvx_meta` with a delay. That write follows requests that passed the gate, so it depends on no later promise. A test with a real guest covers a served mount, and a second test covers a mount that a restore serves from a host directory. |
-| Phase 3 channels | Startup rejects the option with published ports, unix forwards, extensions, a mount attachment to the running sandbox, a writable workspace or bind mount, or a writable `hostfs` volume. |
+| Phase 3 channels | Startup rejects the option with extensions, a mount attachment to the running sandbox, a writable workspace or bind mount, or a writable `hostfs` volume. Section 7.4 has the state of the other channels. |
 
 The tests delay a flush with a second source of the gate, not with a slow host file. No test fills the queue of a real guest and then cancels the run. A test of the writer alone covers that wait.
 
@@ -307,6 +307,25 @@ The debug log of the Sentry (`Config.DebugLog`, `GVX_DEBUG_LOG`) and the system 
 ### 7.4 Phase 3: Remaining Channels and Evaluation
 
 Scope: published ports, unix forwards, `net.dial`, `--auto-publish`, and `hostfs`. Measurements with `pgbench`, SQLite, `apt-get install`, `pip install`, and a nested Docker build.
+
+| Part | State |
+| :--- | :--- |
+| Published ports, TCP and `unix:` (`-p`, `-P`, and the control method `port.add`) | Done. The relay writes to the host side through `outputgate.NewConn`. A write, the end of the write side, and the close each wait for the promises of that moment. The close waits because it can report that the guest closed, or that the guest does not listen. A test with a real guest covers a static TCP port and a TCP port of `port.add`. The two `unix:` forms have tests of the forwarder only, with a guest stack and without a guest kernel. |
+| Published ports, UDP | Done. A reply of the guest waits in the relay of its session. A test with a real guest covers it. |
+| `--auto-publish` | Done. The forwarder reads the listeners of the guest and then waits, before it opens or closes a listener on the host. A poll that changes no listener does not wait. A test with a real guest covers it. |
+| Boot unix forwards (`Config.UnixForwards`) | Done. The connection to the host socket waits, and the relay then uses `outputgate.NewConn`. A test with a real guest covers both. |
+| `net.unix_forward`, `net.unix_accept`, `net.dial` | No work. These methods send only frames of the control connection, and every frame waits at the gate of Phase 2. The sandbox offers the two unix methods again. |
+| `hostfs` | Open. |
+| Crash recovery tests | Open. |
+| Measurements and the decision | Open. |
+
+The relay of a port is not a task of the guest, so the wait is in the relay. The relay reads no further output of the guest while it waits. The socket buffer of the guest then fills, and the guest blocks in its write, or the stack drops a datagram. The held output of one connection therefore has the bound of one relay buffer and one socket buffer. For the guest this is the hold form.
+
+A gate does not cover the direction from the host to the guest. The host peer can see how fast the guest reads, as a change of its send window. This is a timing signal without data, and it has no gate.
+
+After a lost change the relay sends no held byte, and it closes the host connection. The peer sees the end of the connection, as it does after a power failure.
+
+A relay holds the bytes that it read, and the gate does not see them. A guest can therefore end while a relay holds its last bytes. The sandbox waits for the relays after the first process of the guest ended, and before it closes the forwards. Each socket of the guest closes then, and each relay ends its output with that. The wait has a limit of 5 seconds, because a peer that does not read keeps its relay. After the limit the sandbox drops the bytes. The wait covers a UDP reply only after its relay read it.
 
 Crash recovery tests come before the measurements. PostgreSQL, InnoDB, and SQLite run in a guest while a client records each commit reply that leaves the sandbox. The test cuts the image files at a point of the power loss model and starts the database again. The database must recover, and it must hold every commit that the client recorded. One run keeps the log and the data on one volume, and one run uses two volumes.
 

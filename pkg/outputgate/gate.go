@@ -65,6 +65,9 @@ type Gate struct {
 	// failure is the reason why the gate releases no further output.
 	failure error
 	onFail  func(error)
+	// relays is the number of relays that can still give an output of the
+	// guest to a peer. See BeginRelay.
+	relays int
 }
 
 // Source is one volume of the sandbox. It receives the durability events of
@@ -202,6 +205,52 @@ func (g *Gate) Err() error {
 // gate has no failure. The check is one atomic load.
 func (g *Gate) Idle() bool {
 	return g.busy.Load() == 0
+}
+
+// BeginRelay records a relay that can still give an output of the guest to
+// a peer outside the sandbox. A relay holds the output that it read while it
+// waits at the gate, and the gate does not see that output. The owner of the
+// sandbox therefore waits for the relays before it closes the gate, so the
+// last output of a guest that ended is not lost. Each BeginRelay needs one
+// EndRelay.
+func (g *Gate) BeginRelay() {
+	g.mu.Lock()
+	g.relays++
+	g.mu.Unlock()
+}
+
+// EndRelay records that a relay of BeginRelay gives no further output.
+func (g *Gate) EndRelay() {
+	g.mu.Lock()
+	g.relays--
+	if g.relays == 0 {
+		g.broadcastLocked()
+	}
+	g.mu.Unlock()
+}
+
+// WaitRelays blocks until no relay of BeginRelay can give a further output.
+// It returns the error of ctx when ctx ends first. A relay ends when its
+// guest socket ends, so the caller waits after the guest ended, and it sets
+// a time limit: a peer that does not read can keep a relay for any time.
+func (g *Gate) WaitRelays(ctx context.Context) error {
+	for {
+		g.mu.Lock()
+		if g.relays == 0 {
+			g.mu.Unlock()
+			return nil
+		}
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // Ticket names the promises that exist at one moment. The zero value names

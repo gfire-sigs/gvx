@@ -754,6 +754,11 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 
 	tg.WaitExited()
 	s.killActiveExecSessions(k)
+	if s.extSync != nil {
+		// A relay of a published port or of a unix forward can hold the last
+		// bytes of the guest. They leave before the forwards close.
+		s.extSync.drainRelays(ctx)
+	}
 	s.closeRPCMounts()
 	s.closeUnixForwards()
 	s.ckptMu.Lock()

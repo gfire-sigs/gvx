@@ -94,9 +94,26 @@ Before `hostlockdown.Apply()`, `NewPacketLinkStack` validates that the connectio
 | The gate holds 4 MiB of packet data | The link drops the packet, as a full transmit queue does. TCP sends it again. |
 | A volume lost a change, or the sandbox closed the gate | The link drops every packet. |
 
-The gate covers the packets from the guest to the outside. A packet from the outside to the guest needs no gate. A published port connects a host socket to a guest socket without `eth0`, so it has no gate, and `pkg/gvx` rejects it together with `ExternalSync`. A connection that an embedder opens into the guest stack has no gate for the same reason, so `Sandbox.Stack` returns nil for such a sandbox.
+The gate covers the packets from the guest to the outside. A packet from the outside to the guest needs no gate. A published port connects a host socket to a guest socket without `eth0`, so the port forwarder has its own gate (Section 2.7). A connection that an embedder opens into the guest stack has no gate for the same reason, so `Sandbox.Stack` returns nil for such a sandbox.
 
 `FlushEgress` waits until the gate is empty. The sandbox calls it after every promise is durable and before it reports the exit status of the guest.
+
+### 2.7 Output Gate of Published Ports
+
+`PortForwarder.SetOutputGate` puts the outputs of the port forwarder that depend on the guest behind the same gate. A sandbox with an `ExternalSync` volume sets it. The rule covers static `-p` rules, `port add` rules, and `--auto-publish`.
+
+| Output | Behavior while a promise waits |
+| :--- | :--- |
+| Bytes of a TCP or `unix:` stream from the guest | The relay holds the bytes that it read, and it reads no more. The guest continues until its socket buffer is full. |
+| End of the write side, and the close of the host connection | Each waits. A close can report that the guest closed, or that the guest does not listen. |
+| UDP reply | The relay of the session holds the reply that it read. The receive buffer of the session drops what does not fit. |
+| Listener of `--auto-publish` | The forwarder opens or closes the host listener after the promises of the poll are durable. A poll that changes no listener does not wait. The wait is outside the lock of the dynamic rules, so `port add` and `port rm` do not wait behind it. |
+
+The host side of a stream relay is a connection of `outputgate.NewConn`. Bytes from the host to the guest have no gate. After a lost change the relay sends no held byte and closes the host connection. `Close` of the forwarder does not wait for a promise.
+
+A close does not wait when the peer can see nothing of it. That is the case after the host connection failed, and after both sides ended their streams.
+
+The gate counts each stream relay until the guest ended its stream, and each UDP reply that a relay holds. `Gate.WaitRelays` waits for that count. The sandbox uses it after the guest ended, so the last bytes of the guest reach the peer before the forwarder closes.
 
 ---
 

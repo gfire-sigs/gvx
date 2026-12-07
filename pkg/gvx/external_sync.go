@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/gvx/control"
@@ -69,7 +70,9 @@ func (c *Config) validateExternalSync() error {
 	}
 	// The packets that the guest sends on eth0 pass the gate of the link in
 	// every network mode. A published port connects a host socket to a guest
-	// socket without eth0, so it has no gate.
+	// socket without eth0. The port forwarder holds what the guest sends
+	// there, and a boot unix forward does the same (outputgate.NewConn), so
+	// neither is in this list.
 	//
 	// A control or checkpoint listener is not in this list. The server sends
 	// every frame after the handshake and the response to a legacy
@@ -79,10 +82,6 @@ func (c *Config) validateExternalSync() error {
 	// ServeMounts is not in this list either. Each request of an rpcfs mount
 	// waits at the gate (gateRPCFSClient).
 	switch {
-	case len(c.PortForwards) > 0 || c.PublishAll || c.AutoPublishPorts || c.DynamicPorts || len(c.DynamicPortAddrs) > 0:
-		return reject("published ports")
-	case len(c.UnixForwards) > 0:
-		return reject("UnixForwards")
 	case len(c.Extensions) > 0:
 		return reject("extensions")
 	case c.AllowVolumeAttach || c.AllowBindAttach:
@@ -99,17 +98,17 @@ func (c *Config) validateExternalSync() error {
 }
 
 // ungatedControlMethod reports that a control method opens a way out of the
-// sandbox that does not use the frames of the control connection. The frames
-// wait at the output gate (controlSendGate). These methods connect the guest
-// to a host socket, or they change the set of mounts that the startup rules
-// examined. mount.serve is not one of them: each request of an rpcfs mount
-// waits at the gate (gateRPCFSClient).
+// sandbox without an output gate. These methods change the set of mounts that
+// the startup rules examined.
+//
+// The other methods have a gate. The frames of the connection wait at
+// controlSendGate, and net.unix_forward and net.unix_accept send only
+// frames. port.add publishes a port of the port forwarder, which holds what
+// the guest sends. Each request of the rpcfs mount of mount.serve waits at
+// gateRPCFSClient.
 func ungatedControlMethod(method string) bool {
 	switch method {
-	case control.MethodPortAdd,
-		control.MethodUnixForward,
-		control.MethodUnixAccept,
-		control.MethodMountAdd,
+	case control.MethodMountAdd,
 		control.MethodMountRemount,
 		control.MethodMountRemove:
 		return true
@@ -122,11 +121,7 @@ func ungatedControlMethod(method string) bool {
 // offer it.
 func ungatedControlCapability(capName string) bool {
 	switch capName {
-	case control.CapPortDynamicLoopback,
-		control.CapPortDynamicAny,
-		control.CapPortAnyBind,
-		control.CapUnixForward,
-		control.CapMountTmpfs,
+	case control.CapMountTmpfs,
 		control.CapMountBind,
 		control.CapMountBindAttach,
 		control.CapMountVolumeAttach,
@@ -161,6 +156,15 @@ func (s *Sandbox) controlSendGate() func(context.Context) error {
 		}
 		return nil
 	}
+}
+
+// outputGate returns the output gate of the sandbox. It is nil for a sandbox
+// without an ExternalSync volume.
+func (s *Sandbox) outputGate() *outputgate.Gate {
+	if s.extSync == nil {
+		return nil
+	}
+	return &s.extSync.gate
 }
 
 // externalSync is the output gate of one sandbox that has a volume with
@@ -324,6 +328,26 @@ var errClosedBeforeDurable = errors.New("gvx: the sandbox closed before the last
 // returned.
 func (x *externalSync) stop() {
 	x.gate.Close()
+}
+
+// relayDrainTime is the longest time that a sandbox waits for its relays
+// after the guest ended.
+const relayDrainTime = 5 * time.Second
+
+// drainRelays waits until the relays of published ports and of unix forwards
+// gave the last bytes of the guest to their peers. A relay holds the bytes
+// that it read while a promise waits, and the close of the sandbox drops
+// them.
+//
+// The caller runs it after the first process of the guest ended. Each socket
+// of the guest then closes, and each relay ends its output with that. The
+// wait has a time limit, because a peer that does not read keeps its relay.
+// After the limit the sandbox drops the bytes, which a relay without a gate
+// also does when the sandbox closes.
+func (x *externalSync) drainRelays(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, relayDrainTime)
+	defer cancel()
+	_ = x.gate.WaitRelays(ctx)
 }
 
 // settle waits until every output that the guest produced left the sandbox.

@@ -56,6 +56,7 @@ func main() {
 	out("READY")
 	scanner := bufio.NewScanner(os.Stdin)
 	var held *os.File
+	var unixConn net.Conn
 	chunk := make([]byte, 4<<20)
 	for i := range chunk {
 		chunk[i] = byte(i)
@@ -231,6 +232,105 @@ func main() {
 				continue
 			}
 			out("SENT")
+		case "serve":
+			// serve PORT answers each line of a TCP client with "echo:LINE".
+			if len(fields) != 2 {
+				out("ERR:bad-serve")
+				continue
+			}
+			ln, err := net.Listen("tcp", "0.0.0.0:"+fields[1])
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer c.Close()
+						lines := bufio.NewScanner(c)
+						for lines.Scan() {
+							if lines.Text() == "bye" {
+								return
+							}
+							if _, err := c.Write([]byte("echo:" + lines.Text() + "\n")); err != nil {
+								return
+							}
+						}
+					}()
+				}
+			}()
+			out("SERVING")
+		case "userve":
+			// userve PORT answers each UDP datagram with "echo:PAYLOAD".
+			if len(fields) != 2 {
+				out("ERR:bad-userve")
+				continue
+			}
+			pc, err := net.ListenPacket("udp", "0.0.0.0:"+fields[1])
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			go func() {
+				buf := make([]byte, 2048)
+				for {
+					n, from, err := pc.ReadFrom(buf)
+					if err != nil {
+						return
+					}
+					_, _ = pc.WriteTo(append([]byte("echo:"), buf[:n]...), from)
+				}
+			}()
+			out("USERVING")
+		case "uopen":
+			// uopen PATH connects to a Unix socket and keeps the connection.
+			if len(fields) != 2 {
+				out("ERR:bad-uopen")
+				continue
+			}
+			c, err := net.Dial("unix", fields[1])
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			if unixConn != nil {
+				_ = unixConn.Close()
+			}
+			unixConn = c
+			out("UOPENED")
+		case "usend":
+			// usend TEXT sends one line on the connection of uopen and
+			// prints the line that comes back.
+			if len(fields) != 2 || unixConn == nil {
+				out("ERR:bad-usend")
+				continue
+			}
+			if _, err := unixConn.Write([]byte(fields[1] + "\n")); err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			reply, err := bufio.NewReader(unixConn).ReadString('\n')
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("REPLY:" + strings.TrimSpace(reply))
+		case "uwrite":
+			// uwrite TEXT sends one line on the connection of uopen and
+			// reads no answer.
+			if len(fields) != 2 || unixConn == nil {
+				out("ERR:bad-uwrite")
+				continue
+			}
+			if _, err := unixConn.Write([]byte(fields[1] + "\n")); err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("UWROTE")
 		case "quit":
 			if held != nil {
 				_ = held.Close()

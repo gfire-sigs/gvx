@@ -122,6 +122,7 @@ func TestValidateExternalSyncRejectsOutputWithoutAGate(t *testing.T) {
 	if err := withServe.validateExternalSync(); err != nil {
 		t.Errorf("a served mount with ExternalSync: %v", err)
 	}
+	// The port forwarder and a unix forward hold what the guest sends.
 	for name, change := range map[string]func(*Config){
 		"published port":     func(c *Config) { c.PortForwards = []PortForward{{}} },
 		"dynamic ports":      func(c *Config) { c.DynamicPorts = true },
@@ -129,6 +130,14 @@ func TestValidateExternalSyncRejectsOutputWithoutAGate(t *testing.T) {
 		"publish all":        func(c *Config) { c.PublishAll = true },
 		"auto publish":       func(c *Config) { c.AutoPublishPorts = true },
 		"unix forward":       func(c *Config) { c.UnixForwards = []UnixForward{{}} },
+	} {
+		c := base()
+		change(&c)
+		if err := c.validateExternalSync(); err != nil {
+			t.Errorf("%s with ExternalSync = %v, want nil", name, err)
+		}
+	}
+	for name, change := range map[string]func(*Config){
 		"extension":          func(c *Config) { c.Extensions = []Extension{nil} },
 		"volume attachment":  func(c *Config) { c.AllowVolumeAttach = true },
 		"bind attachment":    func(c *Config) { c.AllowBindAttach = true },
@@ -803,13 +812,15 @@ func TestExternalSyncControlFramesWaitForTheFlush(t *testing.T) {
 		t.Fatalf("ping without a promise: %v", err)
 	}
 	// The sandbox does not offer the methods that have no gate.
-	for _, capName := range []string{control.CapUnixForward, control.CapMountTmpfs, control.CapMountVolumeAttach, control.CapMountRemount, control.CapMountRemove} {
+	for _, capName := range []string{control.CapMountTmpfs, control.CapMountVolumeAttach, control.CapMountRemount, control.CapMountRemove} {
 		if client.HasCapability(capName) {
 			t.Errorf("the sandbox offers the capability %s, whose methods have no gate", capName)
 		}
 	}
-	if !client.HasCapability(control.CapExec) {
-		t.Fatalf("the sandbox does not offer %s", control.CapExec)
+	for _, capName := range []string{control.CapExec, control.CapUnixForward} {
+		if !client.HasCapability(capName) {
+			t.Fatalf("the sandbox does not offer %s", capName)
+		}
 	}
 
 	delayed := r.sb.extSync.gate.NewSource("delayed")
@@ -1145,7 +1156,6 @@ func TestExternalSyncRefusesTheControlMethodsWithoutAGate(t *testing.T) {
 	r := startExternalSyncGuest(t)
 	r.stdout.waitForSubstring(t, "READY\n", 30*time.Second)
 	for _, method := range []string{
-		control.MethodPortAdd, control.MethodUnixForward, control.MethodUnixAccept,
 		control.MethodMountAdd, control.MethodMountRemount, control.MethodMountRemove,
 	} {
 		err := r.sb.HandleStream(context.Background(), nil, control.RequestEnvelope{Method: method}, nil)
