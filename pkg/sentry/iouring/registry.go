@@ -244,6 +244,7 @@ func (reg *Registry) afterLoad(_ context.Context) {
 	reg.workers = newWorkerPool(maxW, &reg.goroutines)
 	reg.workers.closeGate()
 	reg.pool.init(&reg.goroutines)
+	reg.pool.lanes[laneDrop].onJobDone = reg.wakeBacklogParked
 	reg.cbState.Store(cbQuiescingBit)
 	reg.restoredPending.Store(1)
 }
@@ -449,6 +450,7 @@ func newRegistry() *Registry {
 	}
 	reg.workers = newWorkerPool(def.MaxWorkers, &reg.goroutines)
 	reg.pool.init(&reg.goroutines)
+	reg.pool.lanes[laneDrop].onJobDone = reg.wakeBacklogParked
 	return reg
 }
 
@@ -702,6 +704,11 @@ func (reg *Registry) releaseRing() {
 // SQE. The slot stays reserved while the request runs or while its CQE waits in
 // the overflow list.
 //
+// Queued and running laneDrop jobs count against MaxInflight too (Invariant
+// LC-12). A completed request can leave a drop job behind, and laneDrop jobs
+// can block in host calls, so without the charge a guest could queue drop
+// jobs without bound.
+//
 // +checklocksexclude:reg.mu
 func (reg *Registry) tryReserveInflight() error {
 	if reg == nil {
@@ -709,11 +716,55 @@ func (reg *Registry) tryReserveInflight() error {
 	}
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	if reg.inflight >= reg.limits.MaxInflight {
+	if !reg.hasInflightRoomLocked() {
 		return linuxerr.EBUSY
 	}
 	reg.inflight++
 	return nil
+}
+
+// hasInflightRoomLocked reports whether reserved slots and laneDrop jobs
+// leave room under MaxInflight.
+//
+// +checklocks:reg.mu
+func (reg *Registry) hasInflightRoomLocked() bool {
+	return int64(reg.inflight)+reg.pool.dropJobs() < int64(reg.limits.MaxInflight)
+}
+
+// wakeBacklogParked wakes SQPOLL pollers parked on a full inflight backlog
+// after a laneDrop job finishes. The job count decrement and the load of
+// sqPollBacklogParked are sequentially consistent. A poller stores
+// backlogParked before hasInflightRoom loads the count, so either the poller
+// sees the freed slot or this load sees the parked poller.
+//
+// +checklocksexclude:reg.mu
+func (reg *Registry) wakeBacklogParked() {
+	if reg.sqPollBacklogParked.Load() == 0 {
+		return
+	}
+	reg.mu.Lock()
+	toWake := reg.backlogParkedPollersLocked()
+	reg.mu.Unlock()
+	for _, sp := range toWake {
+		sp.wake()
+	}
+}
+
+// backlogParkedPollersLocked returns the parked SQPOLL pollers when the
+// sandbox has inflight room.
+//
+// +checklocks:reg.mu
+func (reg *Registry) backlogParkedPollersLocked() []*sqPoll {
+	if !reg.hasInflightRoomLocked() || reg.sqPollBacklogParked.Load() == 0 {
+		return nil
+	}
+	var toWake []*sqPoll
+	for r := range reg.ringSet {
+		if r.sqPoll != nil && r.sqPoll.backlogParked.Load() != 0 {
+			toWake = append(toWake, r.sqPoll)
+		}
+	}
+	return toWake
 }
 
 // hasInflightRoom reports whether the sandbox has at least one free inflight
@@ -725,7 +776,7 @@ func (reg *Registry) hasInflightRoom() bool {
 		return true
 	}
 	reg.mu.Lock()
-	has := reg.inflight < reg.limits.MaxInflight
+	has := reg.hasInflightRoomLocked()
 	reg.mu.Unlock()
 	return has
 }
@@ -768,14 +819,7 @@ func (reg *Registry) releaseInflight(n int) {
 	if reg.inflight < 0 {
 		reg.inflight = 0
 	}
-	var toWake []*sqPoll
-	if reg.inflight < reg.limits.MaxInflight && reg.sqPollBacklogParked.Load() > 0 {
-		for r := range reg.ringSet {
-			if r.sqPoll != nil && r.sqPoll.backlogParked.Load() != 0 {
-				toWake = append(toWake, r.sqPoll)
-			}
-		}
-	}
+	toWake := reg.backlogParkedPollersLocked()
 	reg.mu.Unlock()
 	for _, sp := range toWake {
 		sp.wake()

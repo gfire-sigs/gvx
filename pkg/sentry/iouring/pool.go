@@ -186,6 +186,9 @@ type poolLane struct {
 	// wakeCh carries one token per wake of an idle worker. Its capacity is
 	// maxIdle.
 	wakeCh chan struct{}
+	// onJobDone, if set, runs after each job without a lock held. It is set
+	// once before the first submit.
+	onJobDone func()
 
 	mu sync.Mutex
 	// +checklocks:mu
@@ -202,6 +205,9 @@ type poolLane struct {
 	// idle counts workers that wait on wakeCh.
 	// +checklocks:mu
 	idle int
+	// jobs counts queued and running jobs of the lane. Registry charges the
+	// laneDrop count against MaxInflight (Invariant LC-12).
+	jobs atomicbitops.Int64
 }
 
 func (l *poolLane) init(p *lifecyclePool, kind goroutineKind, maxWorkers, maxLow, maxIdle int) {
@@ -243,6 +249,7 @@ func (l *poolLane) popLocked() (job poolJob, low bool, ok bool) {
 // +checklocksexclude:l.mu
 func (l *poolLane) submit(q int, j poolJob) {
 	l.pool.pending.Add(1)
+	l.jobs.Add(1)
 	l.mu.Lock()
 	l.queues[q].push(j)
 	// Wake an idle worker only for a job that it may start now. A queueLow
@@ -279,6 +286,10 @@ func (l *poolLane) workerLoop() {
 			}
 			l.mu.Unlock()
 			job.run(l.pool, &dctx, &cctx)
+			l.jobs.Add(-1)
+			if l.onJobDone != nil {
+				l.onJobDone()
+			}
 			l.mu.Lock()
 			l.busy--
 			if low {
@@ -400,6 +411,11 @@ func (p *lifecyclePool) submitMMRelease(base context.Context, m *mm.MemoryManage
 // submitFDTableRelease queues n DecRefs of fdt on the lanePin fdtQueue.
 func (p *lifecyclePool) submitFDTableRelease(base context.Context, fdt *kernel.FDTable, n int) {
 	p.lanes[lanePin].submit(queueLow, poolJob{ctx: base, fdt: fdt, n: n})
+}
+
+// dropJobs returns the queued and running laneDrop jobs.
+func (p *lifecyclePool) dropJobs() int64 {
+	return p.lanes[laneDrop].jobs.Load()
 }
 
 // abortChan returns the current drop abort channel.

@@ -304,6 +304,8 @@ Off-task lifecycle work runs on `lifecyclePool` (`pool.go`), one per sandbox. Th
 | `lanePin` | 8 | 1 | Memory manager releases (`mmQueue`) ahead of descriptor table releases (`fdtQueue`). At most 6 workers run `fdtQueue` jobs, so 2 stay free for memory managers. |
 | `laneDrop` | 32 | 2 | File drops, ring teardown with registered files, SQPOLL creator references, and futex re-arms. Each job runs under an abortable `dropContext`. |
 
+A `laneDrop` job can block in a host call, and a completed request can leave one behind. Queued and running `laneDrop` jobs therefore count against `MaxInflight` (Invariant LC-12). When drop jobs pile up, new submissions return `EBUSY` until the jobs finish.
+
 An `execCap` (`execcap.go`) states what the calling goroutine may block on when it drops request references. `callerCap` is its only source. It compares the goroutine ID with the owner of the context, so a context passed to another goroutine yields `capNoBlock`.
 
 | Capability | Goroutine | Drop Rule |
@@ -545,6 +547,7 @@ The lifecycle invariants below bound every wait that a guest task, callback, pol
 | LC-5 | After publication, `linkNext`, `linkTimeout`, `futexWS`, and `futexPaused` change only under `Ring.mu`, through the helpers in `graph.go` or inside an existing `Ring.mu` section. | `checklocks` annotations. |
 | LC-6 | Exit, `execve`, SQPOLL admission close, and `Release` publish monotonic revocation facts before they sweep `Ring.inflight`. Every admission calls `revokedLocked` under `Ring.mu`, and every SQPOLL inline issue calls `sqPollInlineRevoked` (Section 3.6). | Audit of `revokedLocked` and `sqPollInlineRevoked` callers. |
 | LC-10 | A descriptor install reads its table and then calls `revokedLocked`. The pre-exec hook increments `execGen` before `execve` replaces the table, so no request bound before the `execve` installs into the post-exec table. | `TestIOUring*NeverInstallsInPostExecTable` in `pkg/gvx`; review of `InstallFDTable` callers. |
+| LC-12 | Queued and running `laneDrop` jobs count against `MaxInflight`. A full count makes `tryReserveInflight` return `EBUSY` and parks SQPOLL pollers, and each finished job wakes parked pollers. | `TestLaneDropJobsCountAgainstMaxInflight`; review of `hasInflightRoomLocked` callers. |
 | LC-7 | Off-task drops send memory managers and descriptor tables to `lanePin` and other drops to `laneDrop`. A `laneCont` worker drops no guest file inline. A `lanePin` worker that runs `Ring.Release` inline queues SQPOLL creator references on `laneDrop`. | Review of `execcap.go` and `releaseSQPollResources`. |
 | LC-8 | Every engine goroutine starts through `goroutineTracker.spawn` or `spawnWorker`. Every foreign callback registers through a wrapper in `callbacks.go` or `wait.go`. | `checkquiesce` rejects other `go` statements, timer constructors, and direct registrations. |
 | T-1 | `releaseResources` runs once, after the last teardown reference drops (Section 3.8). | Audit of `teardownRefs` increments and `decTeardownRef` calls. |

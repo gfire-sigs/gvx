@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
 
@@ -235,4 +236,59 @@ func TestJobRingIsFIFOAcrossGrowthAndWraparound(t *testing.T) {
 	if want != next {
 		t.Fatalf("popped %d jobs, pushed %d", want, next)
 	}
+}
+
+// TestLaneDropJobsCountAgainstMaxInflight wedges laneDrop jobs, as drops of
+// files whose release blocks in a host call do. Queued and running drop jobs
+// must use up MaxInflight, so a guest cannot queue them without bound
+// (Invariant LC-12). A finished job frees its slot again.
+func TestLaneDropJobsCountAgainstMaxInflight(t *testing.T) {
+	reg := newPoolTestRegistry(t, time.Hour)
+	const maxInflight = dropMaxWorkers + 4
+	reg.mu.Lock()
+	reg.limits.MaxInflight = maxInflight
+	reg.mu.Unlock()
+
+	if err := reg.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight with an idle pool: %v", err)
+	}
+	reg.releaseInflight(1)
+
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	finished := make(chan struct{}, maxInflight)
+	for range maxInflight {
+		reg.pool.submitDrop(nil, func(context.Context) {
+			<-release
+			finished <- struct{}{}
+		})
+	}
+	if err := reg.tryReserveInflight(); !linuxerr.Equals(linuxerr.EBUSY, err) {
+		t.Fatalf("tryReserveInflight with %d wedged drop jobs = %v, want EBUSY", maxInflight, err)
+	}
+	if reg.hasInflightRoom() {
+		t.Fatal("hasInflightRoom = true with MaxInflight drop jobs queued")
+	}
+
+	close(release)
+	for range maxInflight {
+		recvWithin(t, finished, poolTestWait, "released drop job")
+	}
+	deadline := time.Now().Add(poolTestWait)
+	for reg.pool.dropJobs() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("dropJobs = %d after every job finished, want 0", reg.pool.dropJobs())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := reg.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight after the drop jobs finished: %v", err)
+	}
+	reg.releaseInflight(1)
 }
