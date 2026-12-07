@@ -2,11 +2,11 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document follows the format of `docs/moonshots.md` in the `gvx` repository. It is a proposal. No code exists for Phases 1 to 3.
+This document follows the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. No code exists for Phases 2 and 3.
 
 | Field | Value |
 | :--- | :--- |
-| **Status** | Phase 0 (measurements) done on `darwin/arm64`. Phases 1 to 3 proposed. |
+| **Status** | Phases 0 and 1 done on `darwin/arm64`. Phases 2 and 3 proposed. |
 | **Isolation Tier** | Tier 1: `pkg/sentry/fsimpl/ext4lite`, `pkg/netbackend`, `pkg/gvx`. No Tier 3 patch is planned. |
 | **Target Hosts** | `darwin/arm64` first, because `fcntl(F_FULLFSYNC)` costs 4 to 5 ms there. Other hosts are not measured. |
 | **Companion Specifications** | `docs/components/ext4lite.md` (2.3), `docs/components/netbackend.md`, `docs/control-protocol.md`, `docs/components/sandbox.md` |
@@ -16,7 +16,7 @@ Each phase starts only after the phase before it meets its exit criterion.
 | Phase | Scope | Status |
 | :--- | :--- | :--- |
 | Phase 0 | Measure the cost of the host flush and the upper bound of the gain | Done |
-| Phase 1 | A test for the group commit that `ext4lite` already has, and a fix for a flag race | Proposed |
+| Phase 1 | A test for the group commit that `ext4lite` already has, and a fix for a flag race | Done |
 | Phase 2 | Durability epochs and the output gate for the channels with one choke point, behind an opt-in volume option | Proposed |
 | Phase 3 | Remaining channels, evaluation on real workloads, and the decision about the default | Proposed |
 
@@ -208,7 +208,9 @@ The first plan for this phase was an explicit group commit. The probe in Section
 
 Scope: a test that pins this behavior, and a fix for the data flag of a write that races with a flush. The numbers `promised` and `durable` move to Phase 2, because they have no use while `fsync` waits for the flush.
 
-**Exit criterion:** The crash audit tests pass. A test with 16 concurrent `fsync` calls shows 2 host flushes at most.
+**Exit criterion:** The crash audit tests pass. A test with 16 concurrent `fsync` calls shows 2 host flushes.
+
+Done. `TestConcurrentFsyncCallsShareHostFlushes` holds the first host flush until 15 more files are dirty, and it then counts 2 host flushes. `TestDataFlagSurvivesAFlushThatRacesWithTheWrite` and `TestSyncAfterAFailedHostFlushFlushesAgain` cover the flag fixes. The tests are in `pkg/sentry/fsimpl/ext4lite`.
 
 This phase is useful alone. It stays even when Phases 2 and 3 stop.
 
