@@ -1,0 +1,37 @@
+:root {
+  --vp-c-brand-1: #2563eb;
+  --vp-c-brand-2: #1d4ed8;
+  --vp-c-brand-3: #3b82f6;
+  --vp-c-brand-soft: rgba(37, 99, 235, 0.14);
+}
+
+.dark {
+  --vp-c-brand-1: #60a5fa;
+  --vp-c-brand-2: #3b82f6;
+  --vp-c-brand-3: #2563eb;
+  --vp-c-brand-soft: rgba(96, 165, 250, 0.16);
+}
+
+/* D2 diagrams compile with light canvases; keep them crisp and framed in both themes. */
+.vp-doc img[src$='.svg'] {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 16px auto;
+  padding: 12px;
+  border-radius: 8px;
+  background-color: #ffffff;
+  border: 1px solid var(--vp-c-divider);
+}
+
+.VPHero .image-src {
+  border-radius: 10px;
+  padding: 10px;
+  background-color: #ffffff;
+  border: 1px solid var(--vp-c-divider);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+}
+
+.dark .VPHero .image-src {
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
