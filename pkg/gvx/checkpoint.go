@@ -852,6 +852,11 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 			s.userPauseIOUring = false
 			s.mu.Unlock()
 			alreadyPaused = false
+			// Resume io_uring that Pause quiesced before the killed
+			// kernel unpauses.
+			if ioUringPaused {
+				ioUringQuiescedHere = true
+			}
 		}
 		// Resume in the reverse of the quiesce order (C-8): rpcfs mounts,
 		// then the network backends, then io_uring.
@@ -1213,6 +1218,11 @@ func (s *Sandbox) checkpointStreamRun(
 			s.userPauseIOUring = false
 			s.mu.Unlock()
 			alreadyPaused = false
+			// Resume io_uring that Pause quiesced before the killed
+			// kernel unpauses.
+			if ioUringPaused {
+				ioUringQuiescedHere = true
+			}
 		}
 		// Resume in the reverse of the quiesce order (C-8): rpcfs mounts,
 		// then the network backends, then io_uring.

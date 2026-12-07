@@ -241,7 +241,8 @@ func TestJobRingIsFIFOAcrossGrowthAndWraparound(t *testing.T) {
 // TestLaneDropJobsCountAgainstMaxInflight wedges laneDrop jobs, as drops of
 // files whose release blocks in a host call do. Queued and running drop jobs
 // must use up MaxInflight, so a guest cannot queue them without bound
-// (Invariant LC-12). A finished job frees its slot again.
+// (Invariant LC-12). A second sandbox keeps its own budget, and a finished
+// job frees its slot again.
 func TestLaneDropJobsCountAgainstMaxInflight(t *testing.T) {
 	reg := newPoolTestRegistry(t, time.Hour)
 	const maxInflight = dropMaxWorkers + 4
@@ -275,6 +276,15 @@ func TestLaneDropJobsCountAgainstMaxInflight(t *testing.T) {
 	if reg.hasInflightRoom() {
 		t.Fatal("hasInflightRoom = true with MaxInflight drop jobs queued")
 	}
+	// The charge is per sandbox: a second sandbox still reserves.
+	other := newPoolTestRegistry(t, time.Hour)
+	other.mu.Lock()
+	other.limits.MaxInflight = maxInflight
+	other.mu.Unlock()
+	if err := other.tryReserveInflight(); err != nil {
+		t.Fatalf("second sandbox tryReserveInflight while the first is full: %v", err)
+	}
+	other.releaseInflight(1)
 
 	close(release)
 	for range maxInflight {

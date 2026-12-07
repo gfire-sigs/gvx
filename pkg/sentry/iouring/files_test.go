@@ -301,7 +301,8 @@ func TestConcurrentFixedFileLookupReplaceAndRelease(t *testing.T) {
 
 // TestTagCQEsStayWithinInflightLimit replaces a tagged fixed file many times
 // without reaping. MaxInflight must bound the overflow list. Extra tag CQEs
-// are dropped, counted in cq_overflow, and reported once as EBADR.
+// are dropped, counted in cq_overflow, and reported once as EBADR. A second
+// sandbox still posts its tag CQEs meanwhile.
 func TestTagCQEsStayWithinInflightLimit(t *testing.T) {
 	ctx, k, _, _ := newTestEnv(t, "iouring-tag-cqe-bound")
 	var params linux.IOUringParams
@@ -355,6 +356,42 @@ func TestTagCQEsStayWithinInflightLimit(t *testing.T) {
 	queued := view.loadWord(params.CqOff.Tail) + uint32(overflow)
 	if dropped := view.loadWord(params.CqOff.Overflow); dropped == 0 || queued+dropped != tagCQEs {
 		t.Fatalf("cq_overflow = %d with %d queued CQEs, want %d tag CQEs in all", dropped, queued, tagCQEs)
+	}
+
+	// The bound is per sandbox: a second sandbox posts its tag CQE.
+	ctx2, k2, _, _ := newTestEnv(t, "iouring-tag-cqe-bound-other")
+	var params2 linux.IOUringParams
+	rfd2, err := New(ctx2, 2, &params2)
+	if err != nil {
+		t.Fatalf("New(second sandbox): %v", err)
+	}
+	defer rfd2.DecRef(ctx2)
+	r2, _ := FromFile(rfd2)
+	if r2.registry == r.registry {
+		t.Fatal("rings share a Registry, want two sandboxes")
+	}
+	view2 := mapGuestRingView(t, ctx2, rfd2, params2)
+	if err := r2.registry.tryReserveFixedFiles(1); err != nil {
+		t.Fatalf("second sandbox tryReserveFixedFiles: %v", err)
+	}
+	r2.tableMu.Lock()
+	r2.files = fileTable{registered: true, slots: make([]*rsrcNode, 1), allocEnd: 1}
+	r2.tableMu.Unlock()
+	f2 := newTestEventFD(t, ctx2, k2.VFS())
+	if _, err := r2.InstallDirectFile(ctx2, f2, 1); err != nil {
+		t.Fatalf("second sandbox install: %v", err)
+	}
+	r2.tableMu.Lock()
+	r2.files.slots[0].tag = 0x77
+	r2.tableMu.Unlock()
+	if _, err := r2.InstallDirectFile(ctx2, f2, 1); err != nil {
+		t.Fatalf("second sandbox replace: %v", err)
+	}
+	if cqe := view2.readCQE(0); view2.loadWord(params2.CqOff.Tail) != 1 || cqe.UserData != 0x77 {
+		t.Fatalf("second sandbox tag CQE = %+v, want UserData 0x77", cqe)
+	}
+	if dropped := view2.loadWord(params2.CqOff.Overflow); dropped != 0 {
+		t.Fatalf("second sandbox cq_overflow = %d, want 0", dropped)
 	}
 
 	// Reap every CQE in order, then wait for one more.
