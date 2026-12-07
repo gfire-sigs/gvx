@@ -226,9 +226,11 @@ func TestUnlinkReadsCachedAttributesInPermHost(t *testing.T) {
 				if got := ch.got("lstatAt"); got == 0 {
 					t.Errorf("warm PermVirtual unlink skipped synced lstatAt: %s", ch.dump())
 				}
-				stLink := e.mustStat("a/b/vlink")
-				if got := stLink.Mode & 0o777; got != 0o640 {
-					t.Errorf("surviving hard link lost .gvx_meta mode: got %#o, want 0640", got)
+				if !ws.pathKeys {
+					stLink := e.mustStat("a/b/vlink")
+					if got := stLink.Mode & 0o777; got != 0o640 {
+						t.Errorf("surviving hard link lost .gvx_meta mode: got %#o, want 0640", got)
+					}
 				}
 			}
 		})

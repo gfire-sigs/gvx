@@ -132,7 +132,8 @@ func TestHostFilesystemRulesAllowTheStatxCalls(t *testing.T) {
 	}{
 		{name: "pinned_path_synced", dirfd: 3, flags: pathFlags, mask: hostfsMask, wantWith: true, wantWithout: false},
 		{name: "pinned_path_cached", dirfd: 3, flags: cachedPathFlags, mask: hostfsMask, wantWith: true, wantWithout: false},
-		{name: "pinned_path_cached_bad_mask", dirfd: 3, flags: cachedPathFlags, mask: unix.STATX_ALL, wantWith: false, wantWithout: false},
+		{name: "pinned_path_cached_narrow_mask", dirfd: 3, flags: cachedPathFlags, mask: unix.STATX_BASIC_STATS, wantWith: false, wantWithout: false},
+		{name: "pinned_path_cached_extra_mask", dirfd: 3, flags: cachedPathFlags, mask: hostfsMask | unix.STATX_MNT_ID, wantWith: false, wantWithout: false},
 		{name: "descriptor_empty_path", dirfd: 3, flags: emptyPathFlags, mask: hostfsMask, wantWith: true, wantWithout: true},
 		{name: "descriptor_created_dont_sync", dirfd: 3, flags: createdFDFlags, mask: hostfsMask, wantWith: true, wantWithout: true},
 		{name: "reject_at_fdcwd_path", dirfd: atFDCWD, flags: pathFlags, mask: hostfsMask, wantWith: false, wantWithout: false},
