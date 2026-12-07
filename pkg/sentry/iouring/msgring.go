@@ -425,9 +425,16 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	if r != nil {
 		reg = r.registry
 	}
+	// Each parked wait runs one watcher goroutine. Past maxFutexWatchers the
+	// wait fails as a Linux futex wait fails to allocate its data.
+	if !reg.tryReserveFutexWatcher() {
+		res := Result{Err: linuxerr.ENOMEM}
+		return req.unwindFutexWait(ctx, fm, target, waiters, &res)
+	}
 	r.setFutexWatch(req, ws, false)
 	if !req.tryWaitFromIssuing() {
 		r.setFutexWatch(req, nil, false)
+		reg.releaseFutexWatcher()
 		req.unwindFutexWait(ctx, fm, target, waiters, nil)
 		return Result{Parked: true}
 	}
@@ -449,6 +456,7 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	// A claimer may settle ws before the watcher starts; the watcher then
 	// sees stopCh closed and runs the continuation.
 	reg.spawn(goroutineFutexWatcher, func() {
+		defer reg.releaseFutexWatcher()
 		woken, wokenIdx := waitFutexChannels(waiters, ws.stopCh)
 		if hook := testFutexWatcherHook; hook != nil {
 			hook()

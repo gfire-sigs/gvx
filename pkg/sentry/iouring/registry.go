@@ -227,6 +227,39 @@ type Registry struct {
 	// yet removed by unregisterWaiterOnce. verifyQuiesced matches it against
 	// the requests with waitRegistered set. PrepareAfterRestore rebuilds it.
 	gatedWaiters atomicbitops.Int64 `state:"nosave"`
+
+	// futexWatchers counts live ParkFutexWait watcher goroutines, at most
+	// maxFutexWatchers.
+	futexWatchers atomicbitops.Int64 `state:"nosave"`
+}
+
+// maxFutexWatchers bounds the futex watcher goroutines of one sandbox. Each
+// parked FUTEX_WAIT or FUTEX_WAITV runs one watcher, and MaxInflight alone
+// would allow 65536 of them by default.
+const maxFutexWatchers = 4096
+
+// tryReserveFutexWatcher reserves one futex watcher goroutine. It reports
+// false when the sandbox already runs maxFutexWatchers watchers.
+func (reg *Registry) tryReserveFutexWatcher() bool {
+	if reg == nil {
+		return true
+	}
+	for {
+		n := reg.futexWatchers.Load()
+		if n >= maxFutexWatchers {
+			return false
+		}
+		if reg.futexWatchers.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// releaseFutexWatcher returns a reservation of tryReserveFutexWatcher.
+func (reg *Registry) releaseFutexWatcher() {
+	if reg != nil {
+		reg.futexWatchers.Add(-1)
+	}
 }
 
 const cbQuiescingBit uint64 = 1 << 63

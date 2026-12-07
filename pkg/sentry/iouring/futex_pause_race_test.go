@@ -32,6 +32,8 @@ import (
 // prepares a real futex.Manager waiter and parks through ParkFutexWait.
 type futexRaceFixture struct {
 	r      *Ring
+	view   *guestRingView
+	params linux.IOUringParams
 	reg    *Registry
 	fm     *futex.Manager
 	target *fakeFutexTarget
@@ -52,6 +54,8 @@ func newFutexRaceFixture(t *testing.T, name string, ud uint64) *futexRaceFixture
 	r, _ := FromFile(rfd)
 	f := &futexRaceFixture{
 		r:      r,
+		view:   mapGuestRingView(t, ctx, rfd, params),
+		params: params,
 		reg:    r.registry,
 		fm:     futex.NewManager(),
 		target: &fakeFutexTarget{Context: ctx, val: 5},
@@ -335,5 +339,54 @@ func TestQuiescePausesLinkedFutexWaitParkedDuringGoroutineWait(t *testing.T) {
 	f.reg.pool.waitIdle(blocker{})
 	if st := f2.state.Load(); st != reqDone {
 		t.Fatalf("F2 state after wake = %d, want reqDone (%d)", st, reqDone)
+	}
+}
+
+// TestFutexWatchersAreCapped fills the futex watcher budget of a sandbox. A
+// further FUTEX_WAIT must complete with ENOMEM and leave no queued waiter.
+// Below the cap, a wait parks one watcher and returns it after the wake.
+func TestFutexWatchersAreCapped(t *testing.T) {
+	f := newFutexRaceFixture(t, "iouring-futex-watcher-cap", 0x8401)
+	f.reg.futexWatchers.Store(maxFutexWatchers)
+
+	w := futex.NewWaiter()
+	if err := f.fm.WaitPrepare(w, f.target, f.addr, true, 5, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+		t.Fatalf("WaitPrepare: %v", err)
+	}
+	f.req.ParkFutexWait(supervisorContext(f.r.k), false, f.fm, f.target, []*futex.Waiter{w}, false)
+	f.reg.pool.waitIdle(blocker{})
+	if st := f.req.state.Load(); st != reqDone {
+		t.Fatalf("req.state at the watcher cap = %d, want reqDone (%d)", st, reqDone)
+	}
+	if got := f.view.loadWord(f.params.CqOff.Tail); got != 1 {
+		t.Fatalf("cq.tail = %d, want 1", got)
+	}
+	if cqe := f.view.readCQE(0); cqe.UserData != 0x8401 || cqe.Res != -int32(linuxerr.ENOMEM.Errno()) {
+		t.Fatalf("CQE at the watcher cap = %+v, want ENOMEM", cqe)
+	}
+	if n, err := f.fm.Wake(f.target, f.addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 0 {
+		t.Fatalf("FUTEX_WAKE after ENOMEM = (%d, %v), want (0, nil)", n, err)
+	}
+	if got := f.reg.futexWatchers.Load(); got != maxFutexWatchers {
+		t.Fatalf("futexWatchers after ENOMEM = %d, want %d", got, maxFutexWatchers)
+	}
+
+	g := newFutexRaceFixture(t, "iouring-futex-watcher-below-cap", 0x8402)
+	w = futex.NewWaiter()
+	if err := g.fm.WaitPrepare(w, g.target, g.addr, true, 5, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+		t.Fatalf("WaitPrepare: %v", err)
+	}
+	if res := g.req.ParkFutexWait(supervisorContext(g.r.k), false, g.fm, g.target, []*futex.Waiter{w}, false); !res.Parked {
+		t.Fatalf("ParkFutexWait below the cap = %+v, want Parked", res)
+	}
+	if got := g.reg.futexWatchers.Load(); got != 1 {
+		t.Fatalf("futexWatchers with one parked wait = %d, want 1", got)
+	}
+	if n, err := g.fm.Wake(g.target, g.addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 1 {
+		t.Fatalf("FUTEX_WAKE = (%d, %v), want (1, nil)", n, err)
+	}
+	g.reg.goroutines.waitIdle(blocker{})
+	if got := g.reg.futexWatchers.Load(); got != 0 {
+		t.Fatalf("futexWatchers after the wake = %d, want 0", got)
 	}
 }
