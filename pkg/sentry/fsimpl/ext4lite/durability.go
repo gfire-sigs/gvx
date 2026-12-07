@@ -70,8 +70,8 @@ type DurabilityObserver interface {
 
 // holdDeferredFlush stops the flusher of every deferred volume. Only the
 // tests set it, to place each host flush themselves. The flusher drops its
-// wake token while the flag is set, so a promise that waits then needs
-// another flush of the test.
+// wake token while the flag is set, and nothing sends the token again. A
+// promise that waits then needs another flush of the test.
 var holdDeferredFlush atomic.Bool
 
 // durability is the state of a volume that defers the host flush.
@@ -100,14 +100,22 @@ type durability struct {
 	wake chan struct{}
 	stop chan struct{}
 	done chan struct{}
+
+	// reclaim holds one token while the reclaim of the freed blocks waits
+	// for flushMu after a host flush. reclaimed is closed when the goroutine
+	// of the reclaim ended.
+	reclaim   chan struct{}
+	reclaimed chan struct{}
 }
 
 func newDurability(obs DurabilityObserver) *durability {
 	return &durability{
-		obs:  obs,
-		wake: make(chan struct{}, 1),
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+		obs:       obs,
+		wake:      make(chan struct{}, 1),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+		reclaim:   make(chan struct{}, 1),
+		reclaimed: make(chan struct{}),
 	}
 }
 
@@ -204,6 +212,17 @@ func (d *durability) reportFailureLocked() {
 // startDurabilityFlusher starts the goroutine that flushes the host file for
 // the promises of a deferred volume. One flush covers every promise that
 // exists when the flush starts, so the promises of a busy guest share flushes.
+//
+// Invariant: between a promise and its durable event, the flusher waits only
+// for the host flush. It takes d.mu and the mutex of the observer, and no
+// holder of these waits for anything. It takes no lock that a guest thread
+// holds across a wait. An output that waits for the durable event can
+// therefore hold locks of the guest: hostfs writes mapped pages under the
+// locks of a memory manager. flushMu is not such a lock: a sync call holds
+// it while it waits for the guest calls in the operation gate, and such a
+// call can wait in a page fault for the locks of that output. The reclaim of
+// the freed blocks needs flushMu, so a second goroutine does it. The
+// observer must keep its Durable and Failed calls free of waits.
 func (v *volume) startDurabilityFlusher() {
 	d := v.dur
 	go func() {
@@ -222,11 +241,34 @@ func (v *volume) startDurabilityFlusher() {
 			if v.hf.(*trackedFile).flushHost() != nil {
 				continue
 			}
+			select {
+			case d.reclaim <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	go func() {
+		defer close(d.reclaimed)
+		reclaim := func() {
 			v.flushMu.Lock()
 			if !v.isClosed() {
 				v.reclaimSettledLocked()
 			}
 			v.flushMu.Unlock()
+		}
+		for {
+			select {
+			case <-d.stop:
+				// The last host flush can leave a token.
+				select {
+				case <-d.reclaim:
+					reclaim()
+				default:
+				}
+				return
+			case <-d.reclaim:
+				reclaim()
+			}
 		}
 	}()
 }
@@ -238,9 +280,13 @@ func (v *volume) stopDurabilityFlusher() {
 	if d == nil {
 		return
 	}
-	d.startOnce.Do(func() { close(d.done) })
+	d.startOnce.Do(func() {
+		close(d.done)
+		close(d.reclaimed)
+	})
 	d.stopOnce.Do(func() { close(d.stop) })
 	<-d.done
+	<-d.reclaimed
 }
 
 // orderData puts a barrier behind the file data that the guest wrote. The

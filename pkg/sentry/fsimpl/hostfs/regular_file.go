@@ -342,6 +342,13 @@ func (fd *regularFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
 func (fd *regularFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
+	if ws := fd.dentry.fs.ws; ws.gate != nil {
+		return ws.gatedWrite(ctx, src, func(piece usermem.IOSequence) (int64, error) {
+			n, off, err := fd.pwrite(ctx, piece, offset, opts)
+			offset = off
+			return n, err
+		})
+	}
 	n, _, err := fd.pwrite(ctx, src, offset, opts)
 	return n, err
 }
@@ -419,6 +426,8 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 				}
 			}
 			if needChmod {
+				// The change of the mode is a part of this write, which
+				// passed the gate, so it has no wait of its own.
 				m := fsutilx.ClearSUIDAndSGID(mode) & 0o7777
 				if err := d.setAttr(&m, nil, nil, fd.h); err != nil {
 					return 0, offset, err
@@ -442,6 +451,17 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *regularFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	if ws := fd.dentry.fs.ws; ws.gate != nil {
+		// The wait at the gate is outside fd.mu, so a second thread that
+		// uses the description does not wait behind it without a way out.
+		return ws.gatedWrite(ctx, src, func(piece usermem.IOSequence) (int64, error) {
+			fd.mu.Lock()
+			defer fd.mu.Unlock()
+			n, off, err := fd.pwrite(ctx, piece, fd.off, opts)
+			fd.off = off
+			return n, err
+		})
+	}
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	n, off, err := fd.pwrite(ctx, src, fd.off, opts)
@@ -710,6 +730,9 @@ func (c *fileData) FlushLocked(start, end uint64) error {
 	if len(c.Chunks) == 0 || c.mh == nil {
 		return nil
 	}
+	if ws := c.ino.fs.ws; ws != nil && ws.gate != nil {
+		return c.flushGatedLocked(start, end)
+	}
 	var f *os.File
 	var errs []error
 	for idx, ch := range c.Chunks {
@@ -736,6 +759,88 @@ func (c *fileData) FlushLocked(start, end uint64) error {
 		c.ino.invalidateMeta()
 		ch.Dirty = c.WritableMaps > 0
 	}
+	if f != nil {
+		c.ino.guestEndFile(f)
+		c.mh.release()
+	}
+	return errors.Join(errs...)
+}
+
+// flushBatch is the amount of mapped pages that flushGatedLocked copies
+// before one wait at the gate.
+const flushBatch = 16 * chunkSize
+
+var flushBuffers = sync.Pool{New: func() any {
+	b := make([]byte, flushBatch)
+	return &b
+}}
+
+// flushGatedLocked is FlushLocked for a workspace with a change gate. The
+// guest stores into the pages of a writable mapping without a system call,
+// so the pages are an output only here. It copies a batch of dirty chunks,
+// waits at the gate, and then writes the copies. A store of the guest
+// during the wait stays in the chunk, which is still dirty or becomes dirty
+// again, and a later flush writes it.
+func (c *fileData) flushGatedLocked(start, end uint64) error {
+	ws := c.ino.fs.ws
+	type piece struct {
+		ch   *chunkcache.Chunk
+		base uint64
+		data []byte
+	}
+	bp := flushBuffers.Get().(*[]byte)
+	defer flushBuffers.Put(bp)
+	var (
+		f     *os.File
+		errs  []error
+		batch []piece
+		used  int
+	)
+	write := func() {
+		if len(batch) == 0 {
+			return
+		}
+		defer func() { batch, used = batch[:0], 0 }()
+		if err := ws.beforeLateChange(); err != nil {
+			errs = append(errs, err)
+			return
+		}
+		if f == nil {
+			var err error
+			if f, err = c.mh.acquire(); err != nil {
+				errs = append(errs, err)
+				return
+			}
+			c.ino.guestBegin()
+		}
+		for _, p := range batch {
+			if _, err := f.WriteAt(p.data, int64(p.base)); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			c.ino.invalidateMeta()
+			p.ch.Dirty = c.WritableMaps > 0
+		}
+	}
+	for idx, ch := range c.Chunks {
+		base := idx << chunkShift
+		if !ch.Dirty || base >= end || base+chunkSize <= start {
+			continue
+		}
+		if base >= uint64(c.size) {
+			ch.Dirty = c.WritableMaps > 0
+			continue
+		}
+		n := int(min(uint64(c.size)-base, chunkSize))
+		if used+n > len(*bp) {
+			write()
+		}
+		data := (*bp)[used : used+n]
+		copy(data, ch.Buf[:n])
+		used += n
+		batch = append(batch, piece{ch: ch, base: base, data: data})
+	}
+	write()
 	if f != nil {
 		c.ino.guestEndFile(f)
 		c.mh.release()

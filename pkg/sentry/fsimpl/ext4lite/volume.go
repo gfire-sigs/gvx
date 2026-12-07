@@ -558,7 +558,12 @@ func (v *volume) loadGroups(n uint32, freshFormatted bool) error {
 // metadata, truncates the host file, marks the volume clean, and releases the
 // host file. A second call returns nil.
 func (v *volume) close() error {
-	// The flusher takes flushMu, so it stops first.
+	// The goroutine of the reclaim takes flushMu, so the goroutines of a
+	// deferred volume stop first. No host flush then follows a promise until
+	// the flush below. The unmount therefore runs when no guest call runs:
+	// an output of the guest that waits for a promise would wait for this
+	// call, and this call can wait for flushMu. A sandbox closes its mounts
+	// after its platform.
 	v.stopDurabilityFlusher()
 	v.flushMu.Lock()
 	defer v.flushMu.Unlock()

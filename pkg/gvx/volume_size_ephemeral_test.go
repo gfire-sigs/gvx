@@ -46,6 +46,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
 func out(s string) {
@@ -57,6 +58,7 @@ func main() {
 	scanner := bufio.NewScanner(os.Stdin)
 	var held *os.File
 	var unixConn net.Conn
+	var mapped []byte
 	chunk := make([]byte, 4<<20)
 	for i := range chunk {
 		chunk[i] = byte(i)
@@ -331,6 +333,37 @@ func main() {
 				continue
 			}
 			out("UWROTE")
+		case "mstore":
+			// mstore PATH TEXT maps the file and stores TEXT at its start,
+			// without a system call for the store. The mapping stays.
+			if len(fields) != 3 {
+				out("ERR:bad-mstore")
+				continue
+			}
+			f, err := os.OpenFile(fields[1], os.O_RDWR, 0)
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			m, err := syscall.Mmap(int(f.Fd()), 0, 4096, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+			_ = f.Close()
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			copy(m, fields[2])
+			mapped = m
+			out("MSTORED")
+		case "msync":
+			if mapped == nil {
+				out("ERR:not-mapped")
+				continue
+			}
+			if _, _, errno := syscall.Syscall(syscall.SYS_MSYNC, uintptr(unsafe.Pointer(&mapped[0])), uintptr(len(mapped)), syscall.MS_SYNC); errno != 0 {
+				out("ERR:" + errno.Error())
+				continue
+			}
+			out("MSYNCED")
 		case "quit":
 			if held != nil {
 				_ = held.Close()

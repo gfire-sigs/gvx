@@ -30,6 +30,7 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/outputgate"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 )
 
 // ErrDurabilityLost reports that a host flush failed after a sync call of the
@@ -86,14 +87,10 @@ func (c *Config) validateExternalSync() error {
 		return reject("extensions")
 	case c.AllowVolumeAttach || c.AllowBindAttach:
 		return reject("the attachment of a mount to the running sandbox")
-	case c.WorkspacePath != "" && !c.WorkspaceReadOnly:
-		return reject("a writable WorkspacePath")
 	}
-	for _, m := range c.Mounts {
-		if m.Kind == MountBind && !m.ReadOnly {
-			return reject(fmt.Sprintf("the writable bind mount at %s", m.GuestPath))
-		}
-	}
+	// A writable host directory is not in this list: the workspace, a bind
+	// mount, and a volume with the hostfs driver. Each change of the guest
+	// there waits at the gate (hostChangeGate).
 	return nil
 }
 
@@ -165,6 +162,40 @@ func (s *Sandbox) outputGate() *outputgate.Gate {
 		return nil
 	}
 	return &s.extSync.gate
+}
+
+// hostChangeGate returns the gate for the changes of the guest to a host
+// directory of hostfs. It returns nil for a sandbox without an ExternalSync
+// volume.
+func (s *Sandbox) hostChangeGate() hostfs.ChangeGate {
+	if s.extSync == nil {
+		return nil
+	}
+	return hostChangeGate{g: &s.extSync.gate}
+}
+
+// hostChangeGate is the wait form of the output gate for hostfs. A host
+// process can read a host directory at once, so each change of the guest
+// there is an output of the sandbox.
+type hostChangeGate struct {
+	g *outputgate.Gate
+}
+
+// Idle implements hostfs.ChangeGate.Idle.
+func (c hostChangeGate) Idle() bool {
+	return c.g.Idle()
+}
+
+// Wait implements hostfs.ChangeGate.Wait. It waits for the promises of this
+// moment.
+//
+// The close of the gate does not end the wait. The sandbox closes the gate
+// before it releases its mounts, and hostfs then writes the last pages of
+// its mappings. A dropped page is lost data of the guest, not a held
+// message, so the page waits for the last host flush of the volume. After a
+// lost change, no change reaches the host.
+func (c hostChangeGate) Wait(ctx context.Context) error {
+	return c.g.WaitStored(ctx)
 }
 
 // externalSync is the output gate of one sandbox that has a volume with

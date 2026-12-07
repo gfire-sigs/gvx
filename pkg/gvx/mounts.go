@@ -1942,9 +1942,6 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			if m.ExternalSync && driver != DriverExt4lite {
 				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support ExternalSync: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
-			if s.extSync != nil && driver == DriverHostfs && !m.ReadOnly {
-				return fmt.Errorf("gvx: volume %s uses driver %q. A sandbox with an ExternalSync volume takes no writable hostfs volume, because its writes have no output gate yet: %w", m.volumeLabel(), driver, ErrInvalidConfig)
-			}
 			if m.MetaDir != "" && driver != DriverHostfs {
 				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support MetaDir: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
@@ -2154,6 +2151,7 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 					SymlinkMode: openSymMode,
 					PermMode:    openPermMode,
 					RestoreMode: forRestore,
+					ChangeGate:  s.hostChangeGate(),
 				})
 				if err != nil {
 					return fmt.Errorf("gvx: open mount %s from %q: %w", m.GuestPath, hostPath, err)

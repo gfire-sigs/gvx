@@ -138,13 +138,9 @@ func TestValidateExternalSyncRejectsOutputWithoutAGate(t *testing.T) {
 		}
 	}
 	for name, change := range map[string]func(*Config){
-		"extension":          func(c *Config) { c.Extensions = []Extension{nil} },
-		"volume attachment":  func(c *Config) { c.AllowVolumeAttach = true },
-		"bind attachment":    func(c *Config) { c.AllowBindAttach = true },
-		"writable workspace": func(c *Config) { c.WorkspacePath = "/tmp/ws" },
-		"writable bind mount": func(c *Config) {
-			c.Mounts = append(c.Mounts, Mount{Kind: MountBind, HostPath: "/tmp/b", GuestPath: "/b"})
-		},
+		"extension":         func(c *Config) { c.Extensions = []Extension{nil} },
+		"volume attachment": func(c *Config) { c.AllowVolumeAttach = true },
+		"bind attachment":   func(c *Config) { c.AllowBindAttach = true },
 	} {
 		c := base()
 		change(&c)
@@ -159,6 +155,14 @@ func TestValidateExternalSyncRejectsOutputWithoutAGate(t *testing.T) {
 		}
 	}
 	for name, change := range map[string]func(*Config){
+		// The changes of the guest to a host directory wait at the gate.
+		"writable workspace": func(c *Config) { c.WorkspacePath = "/tmp/ws" },
+		"writable bind mount": func(c *Config) {
+			c.Mounts = append(c.Mounts, Mount{Kind: MountBind, HostPath: "/tmp/b", GuestPath: "/b"})
+		},
+		"writable hostfs volume": func(c *Config) {
+			c.Mounts = append(c.Mounts, Mount{Kind: MountVolume, VolumeName: "h", GuestPath: "/h", Driver: DriverHostfs})
+		},
 		"read-only workspace": func(c *Config) { c.WorkspacePath, c.WorkspaceReadOnly = "/tmp/ws", true },
 		"read-only bind mount": func(c *Config) {
 			c.Mounts = append(c.Mounts, Mount{Kind: MountBind, HostPath: "/tmp/b", GuestPath: "/b", ReadOnly: true})
@@ -1213,13 +1217,13 @@ func TestExternalSyncNewAppliesTheStartupRules(t *testing.T) {
 	cfg.OCILayerTars = [][]byte{layer}
 	cfg.Mounts = []Mount{{Kind: MountVolume, VolumeName: "data", GuestPath: "/mnt", ExternalSync: true}}
 	cfg.Argv = []string{"/bin/volcap"}
-	cfg.WorkspacePath = t.TempDir()
+	cfg.AllowVolumeAttach = true
 	sb, err := New(context.Background(), cfg)
 	if err == nil {
 		_ = sb.Close()
 	}
 	if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(fmt.Sprint(err), "ExternalSync") {
-		t.Fatalf("New with ExternalSync and a writable workspace = %v, want ErrInvalidConfig that names ExternalSync", err)
+		t.Fatalf("New with ExternalSync and volume attachment = %v, want ErrInvalidConfig that names ExternalSync", err)
 	}
 }
 

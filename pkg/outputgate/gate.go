@@ -64,7 +64,10 @@ type Gate struct {
 	changed chan struct{}
 	// failure is the reason why the gate releases no further output.
 	failure error
-	onFail  func(error)
+	// lost is the error of the first volume that lost a promise. Unlike
+	// failure, it is also set when the gate closed first.
+	lost   error
+	onFail func(error)
 	// relays is the number of relays that can still give an output of the
 	// guest to a peer. See BeginRelay.
 	relays int
@@ -170,6 +173,11 @@ func (s *Source) Failed(err error) {
 // call has an effect.
 func (g *Gate) fail(err error) {
 	g.mu.Lock()
+	if g.lost == nil && !errors.Is(err, ErrClosed) {
+		// WaitStored needs the lost change of a closed gate too.
+		g.lost = err
+		g.broadcastLocked()
+	}
 	if g.failure != nil {
 		g.mu.Unlock()
 		return
@@ -332,4 +340,41 @@ func (g *Gate) WaitNow(ctx context.Context) error {
 		return nil
 	}
 	return g.Wait(ctx, g.Ticket())
+}
+
+// WaitStored is WaitNow for an output that goes to a store of the host, and
+// that the sandbox must not drop when it closes. The close of the gate does
+// not end the wait. It ends when every promise that exists now is durable.
+// It returns an error when a volume lost a promise, and the error of ctx
+// when ctx ends first.
+//
+// The wait needs no observer: each volume ends each of its promises as
+// durable or as lost, also after the gate closed.
+func (g *Gate) WaitStored(ctx context.Context) error {
+	if g.busy.Load() == 0 {
+		return nil
+	}
+	t := g.Ticket()
+	for {
+		g.mu.Lock()
+		if g.lost != nil {
+			err := g.lost
+			g.mu.Unlock()
+			return err
+		}
+		if g.readyLocked(t) {
+			g.mu.Unlock()
+			return nil
+		}
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }

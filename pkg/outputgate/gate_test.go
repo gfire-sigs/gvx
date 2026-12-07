@@ -20,6 +20,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 // waitResult starts a wait for t and returns a function that reports whether
@@ -220,4 +221,89 @@ func TestWaitEndsWithTheContext(t *testing.T) {
 			t.Errorf("wait with a canceled context = %v", err)
 		}
 	})
+}
+
+// TestWaitStoredDoesNotEndWithTheClose makes sure that the close of the gate
+// does not end the wait of an output for a store of the host. The sandbox
+// closes the gate before it releases its mounts, and the last pages of a
+// mapping must not be lost then.
+func TestWaitStoredDoesNotEndWithTheClose(t *testing.T) {
+	var g Gate
+	src := g.NewSource("data")
+	src.Promised(1)
+	done := make(chan error, 1)
+	go func() { done <- g.WaitStored(context.Background()) }()
+	g.Close()
+	select {
+	case err := <-done:
+		t.Fatalf("WaitStored returned %v at the close, while its promise waits", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	if err := g.WaitNow(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("WaitNow on the closed gate = %v, want ErrClosed", err)
+	}
+	// The unmount of the volume flushes it after the close of the gate.
+	src.Durable(1)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitStored after the durable event: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("WaitStored did not return after the durable event")
+	}
+	if err := g.WaitStored(context.Background()); err != nil {
+		t.Fatalf("WaitStored on a closed gate without a promise: %v", err)
+	}
+}
+
+// TestWaitStoredEndsWithALostChange makes sure that the wait ends with an
+// error when a volume loses a promise, before and after the close of the
+// gate.
+func TestWaitStoredEndsWithALostChange(t *testing.T) {
+	lostErr := errors.New("flush failed")
+	for _, closeFirst := range []bool{false, true} {
+		var g Gate
+		src := g.NewSource("data")
+		src.Promised(1)
+		done := make(chan error, 1)
+		go func() { done <- g.WaitStored(context.Background()) }()
+		if closeFirst {
+			g.Close()
+		}
+		time.Sleep(10 * time.Millisecond)
+		src.Failed(lostErr)
+		select {
+		case err := <-done:
+			if !errors.Is(err, lostErr) {
+				t.Fatalf("close first %t: WaitStored = %v, want the lost change", closeFirst, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("close first %t: WaitStored did not return after a lost change", closeFirst)
+		}
+		if err := g.WaitStored(context.Background()); !errors.Is(err, lostErr) {
+			t.Fatalf("close first %t: a later WaitStored = %v, want the lost change", closeFirst, err)
+		}
+	}
+}
+
+// TestWaitStoredEndsWithTheContext makes sure that the context of the caller
+// ends the wait.
+func TestWaitStoredEndsWithTheContext(t *testing.T) {
+	var g Gate
+	src := g.NewSource("data")
+	src.Promised(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- g.WaitStored(ctx) }()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("WaitStored = %v, want the end of its context", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("WaitStored did not return after its context ended")
+	}
+	src.Durable(1)
 }

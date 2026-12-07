@@ -2,7 +2,7 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, the gate of the control protocol in `pkg/gvx/control`, and the gate of `rpcfs` in `pkg/gvx`. Phase 2 now has every gate of its scope. Phase 3 has the gates of published ports and unix forwards. Its other parts have no code.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, the gate of the control protocol in `pkg/gvx/control`, and the gate of `rpcfs` in `pkg/gvx`. Phase 2 now has every gate of its scope. Phase 3 has the gates of published ports, of unix forwards, and of `hostfs`. Its crash recovery tests and its measurements have no code.
 
 | Field | Value |
 | :--- | :--- |
@@ -171,7 +171,7 @@ The inventory comes from a read of the code at commit `7ab9c50f`. "Single point"
 | Control protocol v2 | `Conn.waitSendGate` before `Conn.writeFrameLocked` (`pkg/gvx/control/mux.go`) | Yes | Wait |
 | Sandbox exit status | `collectKernelExitStatus` (`pkg/gvx/kernel_runner.go`) | Yes | Wait |
 | `rpcfs` | The client that `doRPC` calls (`pkg/sentry/fsimpl/rpcfs/rpcfs.go`), behind `gateRPCFSClient` (`pkg/gvx/external_sync_rpcfs.go`) | Yes | Wait |
-| `hostfs` | None: data writes, directory changes, mapped pages, and `.gvx_meta` use separate paths | No | Wait |
+| `hostfs` (workspace, bind mount, volume with the `hostfs` driver) | `Workspace.beforeChange` in each call that changes the host directory, `gatedWrite` for the data of a write, and `flushGatedLocked` for mapped pages (`pkg/sentry/fsimpl/hostfs/change_gate.go`) | No. 12 entry points share `beforeChange`. The data of a write, the mapped pages, and the hidden files have their own wait. | Wait |
 | Shared memory (`pkg/gvx/shm`) and GPU blobs | None: the guest stores into memory that the host sees | No | Not possible |
 | Checkpoint | `PrepareSave` | Yes | Already a full flush |
 
@@ -195,7 +195,7 @@ The order therefore holds between two volumes whose image files are on one host 
 | `ext4lite` volume without the option | Its image file is on the same host device, or the volume is read-only. |
 | `ephemeral` volume | No rule. The volume does not outlive the sandbox. |
 | `rpcfs` | No device rule. Its requests wait at the gate (Section 5.4). |
-| `hostfs` | Read-only until Phase 3. Startup rejects a writable `hostfs` mount together with the option. |
+| `hostfs` | No device rule. Each change of the guest waits at the gate (Section 5.4), so it reaches the host directory after the volume changes that it can depend on. A sync call on a `hostfs` file ends with its host flush, as without the option. |
 
 The sandbox applies the rules when it starts. It compares the device numbers (`st_dev`) of the image files and rejects a configuration that breaks a rule. This check is part of Phase 2. The volume engine does not know the other volumes.
 
@@ -252,7 +252,7 @@ Do not use the option for a database whose data must survive a power failure bef
 | Risk | Mitigation |
 | :--- | :--- |
 | One missed output channel breaks the guarantee | The channel table is part of the review. A test delays the flush and verifies each channel emits no early output. |
-| `hostfs` has no single point | Phase 2 rejects writable `hostfs` mounts. Phase 3 uses the wait form at `hostfs` entry points, or keeps rejecting writable `hostfs` mounts if unsound. |
+| `hostfs` has no single point | Phase 3 uses the wait form in each call of `hostfs` that changes the host directory. A test runs each such call while the gate holds, and it compares the host directory before and after. A new call without the wait is the remaining risk. Section 7.4 names the limits. |
 | Latency of interactive output | Output waits only while a promise is pending. The bound is two flushes. |
 | Gain on real workloads is smaller than on Box64 | Phase 3 measures it before any default changes. |
 | The host barrier does not give the order that its manual page states | No test cuts the power of real hardware. The decision of Phase 3 names this limit. |
@@ -296,7 +296,7 @@ A sandbox uses the option through `Mount.ExternalSync` (`sync=external` in `--mo
 | `eth0` link types (NAT, WireGuard, packet link) | Done, hold form (`pkg/netbackend/egress_gate.go`). The gate holds 4 MiB of packet data and then drops, as a full transmit queue does. The exit status waits until every promise is durable and the gate is empty. A test with a real guest covers the NAT link, also after a restore, and a test of each link type covers the stack without a guest. |
 | Control v2 | Done, wait form (`ServerConfig.SendGate`). Every frame that the server sends after the handshake waits for the promises of that moment, and so does the response of a legacy checkpoint request. The writer of the frame is a goroutine of the server, so the guest task continues until its pipe is full. After a lost change the server sends no frame, and the next frame that reaches the gate ends the connection. `Close` closes the gate before the server, so it does not wait for a flush. It does not offer the methods that add, remount, or remove a mount, because they change the mounts that the startup rules examined. A test with a real guest covers a response and the output of a started process. |
 | `rpcfs` | Done, wait form (`gateRPCFSClient`). The sandbox wraps each client that it gives to `rpcfs`: the client of `mount.serve` and the client of `Config.ServeMounts` at a restore. Every request waits for the promises of that moment, also a read, because it names a path of the guest to the peer. The guest task blocks in the call, and a signal ends the wait. A request that a signal ended does not leave later. After a lost change a request fails with `EIO`. A watch request has a limit of five seconds in `rpcfs`, so a flush that takes longer leaves the guest without change events for that path. A served host directory keeps its metadata file `.gvx_meta` with a delay. That write follows requests that passed the gate, so it depends on no later promise. A test with a real guest covers a served mount, and a second test covers a mount that a restore serves from a host directory. |
-| Phase 3 channels | Startup rejects the option with extensions, a mount attachment to the running sandbox, a writable workspace or bind mount, or a writable `hostfs` volume. Section 7.4 has the state of the other channels. |
+| Phase 3 channels | Startup rejects the option with extensions, and with a mount attachment to the running sandbox. Section 7.4 has the state of the other channels. |
 
 The tests delay a flush with a second source of the gate, not with a slow host file. No test fills the queue of a real guest and then cancels the run. A test of the writer alone covers that wait.
 
@@ -315,7 +315,7 @@ Scope: published ports, unix forwards, `net.dial`, `--auto-publish`, and `hostfs
 | `--auto-publish` | Done. The forwarder reads the listeners of the guest and then waits, before it opens or closes a listener on the host. A poll that changes no listener does not wait. A test with a real guest covers it. |
 | Boot unix forwards (`Config.UnixForwards`) | Done. The connection to the host socket waits, and the relay then uses `outputgate.NewConn`. A test with a real guest covers both. |
 | `net.unix_forward`, `net.unix_accept`, `net.dial` | No work. These methods send only frames of the control connection, and every frame waits at the gate of Phase 2. The sandbox offers the two unix methods again. |
-| `hostfs` | Open. |
+| `hostfs` (a writable workspace, a writable bind mount, and a volume with the `hostfs` driver) | Done, wait form (`hostfs.OpenOptions.ChangeGate`). The text below the table has the rules. A test with a real guest covers the three kinds of mount. |
 | Crash recovery tests | Open. |
 | Measurements and the decision | Open. |
 
@@ -326,6 +326,32 @@ A gate does not cover the direction from the host to the guest. The host peer ca
 After a lost change the relay sends no held byte, and it closes the host connection. The peer sees the end of the connection, as it does after a power failure.
 
 A relay holds the bytes that it read, and the gate does not see them. A guest can therefore end while a relay holds its last bytes. The sandbox waits for the relays after the first process of the guest ended, and before it closes the forwards. Each socket of the guest closes then, and each relay ends its output with that. The wait has a limit of 5 seconds, because a peer that does not read keeps its relay. After the limit the sandbox drops the bytes. The wait covers a UDP reply only after its relay read it.
+
+A host process can read a `hostfs` directory at once, so each change of the guest there is an output. `hostfs` has four kinds of change, and each has its rule.
+
+| Change | Rule |
+| :--- | :--- |
+| A call that changes a name or an attribute: create, `O_TRUNC`, `O_TMPFILE`, `mkdir`, `mknod`, `symlink`, `link`, `rename`, `unlink`, `rmdir`, `truncate`, `chmod`, `chown`, `utimens`, `fallocate`, and the extended attributes | The call waits before it takes a lock of `hostfs`. A signal ends the wait, and the call then changed nothing. |
+| The data of `write` and `pwrite` | The call copies at most 256 KiB from the memory of the guest, waits, and then writes the copy. A second thread of the guest cannot change bytes that wait. A write of more than 256 KiB is therefore not atomic against another write to the same file. |
+| The pages of a writable mapping | The guest stores into them without a call. They are an output when `hostfs` writes them to the host file: at `msync`, `fsync`, `munmap`, a read of the same range, and the end of the file description or the inode. The flush copies at most 1 MiB of pages, waits, and writes the copy. A store during the wait stays in the page for the next flush. |
+| The removal of the hidden host file of a file without a name (`O_TMPFILE`) | The removal waits when the inode ends. |
+
+The wait of a mapped page, and of the removal of a hidden file, has no task, so a signal does not end it. The wait of a mapped page is under locks that a page fault of another thread needs. The wait of a hidden file is under the lock of the `hostfs` file system, so the other calls on that mount wait too. Such a wait must not depend on a guest thread, and the volume guarantees that. Between a promise and its durable event, the flusher of a volume waits only for the host flush. It takes no lock that a guest thread holds across a wait. The wait therefore takes at most the rest of the flush that runs and one more flush. The reclaim of freed blocks needs `flushMu`, which a sync call can hold while it waits for a guest call, so a second goroutine does the reclaim (`startDurabilityFlusher`).
+
+The close of the gate does not end a wait of `hostfs` (`Gate.WaitStored`). A held message of a closed sandbox has no reader, but a mapped page is data of the guest. After a normal end and after a canceled run, the page reaches the host file when a host flush covers the promises of its wait. After a lost change no call changes the host directory. A call returns `EIO`, and `hostfs` drops the dirty pages of a mapping.
+
+`.gvx_meta` has no gate of its own. It holds only the results of calls that passed the gate, and `hostfs` writes it up to 250 ms later, also after a lost change.
+
+A checkpoint copies the data of a file without a name into a hidden host file. That copy waits at the gate too.
+
+Limits of the `hostfs` gate:
+
+- The offset of a `write` is the offset of the file description after the wait. A second thread that shares the description can move the offset during the wait. The bytes are then at a place that can depend on a later promise.
+- A read of a file range with dirty mapped pages flushes those pages first. That read waits as the flush does.
+- The host can set the access time of a host file when the guest reads it. The gate does not hold that.
+- A restore removes hidden host files that no restored file uses. That removal has no wait. A restored sandbox has no promise at that point.
+- The direction from the host to the guest has no gate. A change of a host process is an input of the guest.
+- The tests delay a flush with a second source of the gate. A unit test of `hostfs` covers each call, and the test with a real guest covers create, `O_TRUNC`, `write`, `unlink`, and a mapped page.
 
 Crash recovery tests come before the measurements. PostgreSQL, InnoDB, and SQLite run in a guest while a client records each commit reply that leaves the sandbox. The test cuts the image files at a point of the power loss model and starts the database again. The database must recover, and it must hold every commit that the client recorded. One run keeps the log and the data on one volume, and one run uses two volumes.
 

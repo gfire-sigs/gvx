@@ -187,6 +187,9 @@ type Workspace struct {
 	closed        bool
 	closing       bool
 	closingAtomic atomic.Bool
+	// gate holds the changes of the guest. It is nil without a gate, and it
+	// never changes after the workspace opens. See change_gate.go.
+	gate ChangeGate
 
 	// meta holds the records of .gvx_meta. See meta_table.go.
 	meta *metaTable
@@ -348,6 +351,8 @@ type workspaceOptions struct {
 	permMode PermMode
 	// ignoreMeta disables .gvx_meta loading, hiding, locking, and polling.
 	ignoreMeta bool
+	// gate is Workspace.gate.
+	gate ChangeGate
 }
 
 // OpenOptions configures OpenWorkspaceWithOptions.
@@ -393,6 +398,10 @@ type OpenOptions struct {
 	// RestoreMode preserves unlinked ephemeral backing files during startup so
 	// CompleteRestore can reattach open unlinked inodes.
 	RestoreMode bool
+
+	// ChangeGate holds each change that the guest makes to the host directory
+	// until the gate lets it pass. A nil gate applies each change at once.
+	ChangeGate ChangeGate
 }
 
 // ChunkMemory supplies the memory for the chunks of mapped files.
@@ -434,6 +443,7 @@ func OpenWorkspaceWithOptions(hostPath string, opts OpenOptions) (*Workspace, er
 		symlinkMode: opts.SymlinkMode,
 		permMode:    opts.PermMode,
 		ignoreMeta:  opts.IgnoreMeta,
+		gate:        opts.ChangeGate,
 	})
 }
 
@@ -735,6 +745,7 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 		metaStableIDs:    caps.StableIDs,
 		ignoreMeta:       opts.ignoreMeta,
 		readOnly:         readOnly,
+		gate:             opts.gate,
 		meta:             newMetaTable(),
 		pathKeys:         opts.pathKeys || !caps.StableIDs || single != "",
 		rootDev:          rootInfo.fid.dev,

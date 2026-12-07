@@ -159,6 +159,40 @@ func auMark(f *auFile) int {
 	return len(f.log)
 }
 
+// TestFlusherNeedsNoLockOfAGuestCall makes sure that a promise becomes
+// durable while a call holds flushMu. A sync call holds flushMu while it
+// waits for the guest calls in the operation gate, and such a guest call can
+// wait for a lock of the memory manager. A wait at the output gate can hold
+// that lock, so a flusher that needs flushMu closes a cycle.
+func TestFlusherNeedsNoLockOfAGuestCall(t *testing.T) {
+	f := newAuFile(newAuPages())
+	v, l := mountDeferred(t, f)
+	root := mustRoot(t, v)
+	writeAll(t, createChild(t, v, root, "file", modeRegular|0o644), 0, pattern(3, blockSize))
+	if err := v.syncGuest(); err != nil {
+		t.Fatalf("syncGuest: %v", err)
+	}
+	first, _, _ := l.state()
+	l.waitDurable(t, first)
+
+	// The test holds flushMu as a sync call that waits for a guest call.
+	// Each promise in that time must still get its host flush.
+	v.flushMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			v.flushMu.Unlock()
+		}
+	}()
+	for range 3 {
+		v.promiseLocked()
+		promised, _, _ := l.state()
+		l.waitDurable(t, promised)
+	}
+	v.flushMu.Unlock()
+	locked = false
+}
+
 // TestDeferredSyncReturnsBeforeTheHostFlush checks the sync call of a guest
 // on a deferred volume. The call commits with two barriers, one behind the
 // file data and one behind the transaction, and returns a promise while the
