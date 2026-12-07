@@ -232,8 +232,8 @@ func (vol *Volume) Close() error {
 	return vol.v.close()
 }
 
-// Sync writes every dirty metadata block in the required order and flushes the
-// host file.
+// Sync commits every dirty metadata block in the required order and makes the
+// changes before the call durable.
 func (vol *Volume) Sync() error {
 	return vol.v.sync()
 }

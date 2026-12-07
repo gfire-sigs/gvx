@@ -384,3 +384,72 @@ func TestConcurrentOperations(t *testing.T) {
 		}
 	}
 }
+
+// TestFsyncWithoutNewChangesSkipsTheHostFlush checks the fsync that finds no
+// dirty metadata and no dirty file data. The log already holds the home writes
+// of the last transaction, so the call needs no host flush. The image that a
+// power failure leaves holds no write after the last host flush, and it must
+// still show the renamed file.
+func TestFsyncWithoutNewChangesSkipsTheHostFlush(t *testing.T) {
+	auNoFlusher(t)
+	f := newAuFile(nil)
+	e := auMount(t, f, newAuModel()).e
+	e.mustMkdir("cache")
+	want := pattern(5, 40000)
+	fd := e.mustOpen("cache/new", linux.O_CREAT|linux.O_WRONLY)
+	defer fd.DecRef(e.ctx)
+	e.write(fd, want)
+	if err := fd.Sync(e.ctx); err != nil {
+		t.Fatalf("fsync of the file: %v", err)
+	}
+	if err := e.rename("cache/new", "cache/file"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	dir := e.mustOpen("cache", linux.O_RDONLY|linux.O_DIRECTORY)
+	defer dir.DecRef(e.ctx)
+	if err := dir.Sync(e.ctx); err != nil {
+		t.Fatalf("fsync of the directory: %v", err)
+	}
+
+	f.mu.Lock()
+	mark := len(f.log)
+	f.mu.Unlock()
+	for _, again := range []*vfs.FileDescription{dir, fd} {
+		if err := again.Sync(e.ctx); err != nil {
+			t.Fatalf("fsync without new changes: %v", err)
+		}
+	}
+	if n := f.syncsSince(mark); n != 0 {
+		t.Errorf("fsync without new changes flushed the host file %d times, want 0", n)
+	}
+
+	f.mu.Lock()
+	img := newAuPages()
+	last := -1
+	for i := range f.log {
+		if f.log[i].kind == auSync {
+			last = i
+		}
+	}
+	lost := 0
+	for i := range f.log {
+		if i <= last {
+			f.log[i].apply(img)
+		} else if f.log[i].kind == auWrite {
+			lost++
+		}
+	}
+	f.mu.Unlock()
+	if lost == 0 {
+		t.Fatalf("the power failure lost no write, so the image does not test the log")
+	}
+	v, err := mountHostFile(newAuFile(img), VolumeOptions{})
+	if err != nil {
+		t.Fatalf("mount after the power failure: %v", err)
+	}
+	c := mountVolume(t, &Volume{v: v}, "power-loss.ext4", vfs.MountOptions{})
+	wantBytes(t, "content after the power failure", c.readFile("cache/file"), want)
+	if _, err := c.stat("cache/new"); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("stat of the old name after the power failure = %v, want ENOENT", err)
+	}
+}

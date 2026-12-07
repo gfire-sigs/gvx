@@ -133,8 +133,8 @@ func (v *volume) throttle() error {
 	return v.sync()
 }
 
-// sync writes every dirty metadata block and flushes the host file. Callers
-// write their own dirty data before they call sync.
+// sync commits every dirty metadata block and makes the changes before the
+// call durable. Callers write their own dirty data before they call sync.
 func (v *volume) sync() error {
 	v.flushMu.Lock()
 	defer v.flushMu.Unlock()
@@ -153,8 +153,13 @@ func (v *volume) flushLocked() error {
 		return err
 	}
 	if plan.empty() {
-		if err := v.syncData(); err != nil {
-			return err
+		// The log holds the home writes of each committed transaction until
+		// resetLog or endSession flushes them. An empty plan therefore needs
+		// a host flush only for file data that no transaction covers.
+		if t, ok := v.hf.(*trackedFile); !ok || t.dataDirty.Load() {
+			if err := v.syncData(); err != nil {
+				return err
+			}
 		}
 		v.reclaimAfterFlushLocked()
 		return nil
