@@ -38,6 +38,7 @@ Absence of an automated default-CI test means runtime behavior is not establishe
 | **Browsers and GUI automation on Windows, Linux, and default builds** | Opt-in SwiftShader browser gates (`GVX_E2E_BROWSER=1`), macOS GPU gates (`GVX_E2E_GPU=1`), and Khronos WebGL CTS gates (`GVX_E2E_WEBGL_CTS`) live in `ext/e2e/` and run on physical Apple Silicon `hvf` hosts. Windows and Linux browser runs remain unverified in CI. |
 | **Calico eBPF and BIRD BGP modes** | Calico is verified only in VXLAN mode with legacy iptables (`FELIX_IPTABLESBACKEND=Legacy`). BGP and eBPF datapaths are untested. |
 | **Additional JVM releases** | Automated tests verify Eclipse Temurin 21 only. Other JVM builds and versions are untested. |
+| **`linux/amd64` programs through Box64** | No `e2e/` test runs Box64. A manual evaluation passed on `darwin/arm64` with `hvf` (see [`recipes/box64-amd64.md`](recipes/box64-amd64.md)). `linux/arm64` and `windows/arm64` hosts are untested. |
 
 ## 3. Unsupported Features and Platform Limits
 
@@ -46,7 +47,7 @@ This table is the canonical reference for omitted Linux interfaces, architecture
 | Area | Limitation | Scope and Practical Consequence |
 | :--- | :--- | :--- |
 | **Host OS: Intel macOS** | `darwin/amd64` is unsupported. | Run `gvx` only on Apple Silicon (`darwin/arm64`) Macs. |
-| **Cross-architecture execution** | Guest CPU architecture must match the host CPU architecture. | No QEMU user-mode emulation, Rosetta 2, or Prism translation exists. |
+| **Cross-architecture execution** | Guest CPU architecture must match the host CPU architecture. | No QEMU user-mode emulation, Rosetta 2, or Prism translation exists. On ARM64 hosts, Box64 can run `linux/amd64` programs as a guest program; see [`recipes/box64-amd64.md`](recipes/box64-amd64.md). |
 | **Kernel modules and eBPF** | Loadable kernel modules (`insmod`), eBPF programs, and `bpf(2)` are unsupported. | eBPF CNIs such as Cilium fail; `/sys/fs/bpf` is a directory stub only. |
 | **`nftables` and IPVS** | `nftables` and IPVS are unavailable. | Configure `dockerd`, `k3s`, `kube-proxy`, and Calico with legacy iptables (`IPTABLES_MODE=legacy`). |
 | **`io_uring`** | `io_uring_setup` and `io_uring_enter` return `ENOSYS`. | Runtimes fall back to standard `epoll` automatically. |
