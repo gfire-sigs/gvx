@@ -31,7 +31,7 @@ func init() {
 		summary: "List the images in the layer cache.\nColumns are REPOSITORY, TAG, IMAGE ID, CREATED, and SIZE.",
 		usage:   []string{"rungvx images [-a] [-q] [--no-trunc] [--digests] [--format table|json|TEMPLATE] [-cache-dir DIR] [-arch ARCH] [NAME[:TAG]]"},
 		run: func(ctx context.Context, args []string, streams cliIO) int {
-			return imagesSubcommand(ctx, args, streams.stdout, streams.stderr)
+			return runImagesCommand(ctx, "images", args, streams.stdout, streams.stderr)
 		},
 	})
 }
@@ -112,10 +112,6 @@ type imageFormatRow struct {
 	Repository   string `json:"Repository"`
 	Size         string `json:"Size"`
 	Tag          string `json:"Tag"`
-}
-
-func imagesSubcommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	return runImagesCommand(ctx, "images", args, stdout, stderr)
 }
 
 func runImagesCommand(_ context.Context, cmdName string, args []string, stdout, stderr io.Writer) int {
