@@ -1061,6 +1061,7 @@ func (s *Sandbox) Close() error {
 	}()
 
 	s.mu.Unlock()
+	s.closeOutputGate()
 	errs := s.closeControlEndpoints()
 	s.closeRPCMounts()
 	s.closeUnixForwards()
@@ -1176,11 +1177,6 @@ func (s *Sandbox) Close() error {
 		s.mu.Lock()
 	}
 
-	if s.extSync != nil {
-		// No observer waits for the output of a closed sandbox. The unmount
-		// below still flushes each volume.
-		s.extSync.gate.Close()
-	}
 	if err := s.closeMounts(); err != nil {
 		errs = append(errs, err)
 	}

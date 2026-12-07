@@ -2,7 +2,7 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, and the gate of `eth0` in `pkg/netbackend`. The control and `rpcfs` gates are open work, so the option needs a sandbox without them. No code exists for Phase 3.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, and the gate of the control protocol in `pkg/gvx/control`. The `rpcfs` gate is open work, so the option needs a sandbox without a served mount. No code exists for Phase 3.
 
 | Field | Value |
 | :--- | :--- |
@@ -133,8 +133,8 @@ The gate has two forms. A channel uses the form that fits its code.
 
 | Form | Behavior | Use |
 | :--- | :--- | :--- |
-| Hold | The gate queues the output, and the guest task continues. | Packets, stream data, control frames |
-| Wait | The guest task blocks in the call until the epoch is durable. | Channels with many write paths, such as `hostfs` |
+| Hold | The gate queues the output, and the guest task continues. | Packets, stream data |
+| Wait | The producer of the output blocks in the call until the epoch is durable. | Control frames, and channels with many write paths, such as `hostfs` |
 
 A sandbox with no pending promise pays one atomic comparison for each output.
 
@@ -168,7 +168,7 @@ The inventory comes from a read of the code at commit `7ab9c50f`. "Single point"
 | Boot unix forwards | `relayUnixConnPair` (`pkg/gvx/unix_forward.go`) | Yes | Hold |
 | `--auto-publish` listeners | `reconcileDynamicPorts` (`dynamic_forwarder.go`) | Yes, a 200 ms poll | Wait |
 | stdio | `stdioFD.Write` (`pkg/gvx/boot_stdio.go`) | Yes, except TTY echo | Hold |
-| Control protocol v2 | `Conn.writeFrameLocked` (`pkg/gvx/control/mux.go`) | Yes | Hold |
+| Control protocol v2 | `Conn.waitSendGate` before `Conn.writeFrameLocked` (`pkg/gvx/control/mux.go`) | Yes | Wait |
 | Sandbox exit status | `collectKernelExitStatus` (`pkg/gvx/kernel_runner.go`) | Yes | Wait |
 | `rpcfs` | `doRPC` (`pkg/sentry/fsimpl/rpcfs/rpcfs.go`) | Yes | Wait |
 | `hostfs` | None: data writes, directory changes, mapped pages, and `.gvx_meta` use separate paths | No | Wait |
@@ -293,14 +293,15 @@ A sandbox uses the option through `Mount.ExternalSync` (`sync=external` in `--mo
 | A canceled run | Done. The gate drops the held output, a guest write that waits for space returns, and `Run` returns the cancel. No output leaves after `Run` returned. |
 | A sandbox that its owner closes while the guest runs | Done. `Run` returns an error in place of the exit status, because the volumes flush only in `Close`. |
 | `eth0` link types (NAT, WireGuard, packet link) | Done, hold form (`pkg/netbackend/egress_gate.go`). The gate holds 4 MiB of packet data and then drops, as a full transmit queue does. The exit status waits until every promise is durable and the gate is empty. A test with a real guest covers the NAT link, also after a restore, and a test of each link type covers the stack without a guest. |
-| Control v2, `rpcfs` | Open. Startup rejects the option with a control or checkpoint listener, or a served mount. `HandleStream` refuses every request with `UNSUPPORTED`. |
+| Control v2 | Done, wait form (`ServerConfig.SendGate`). Every frame that the server sends after the handshake waits for the promises of that moment, and so does the response of a legacy checkpoint request. The writer of the frame is a goroutine of the server, so the guest task continues until its pipe is full. After a lost change the server sends no frame, and the next frame that reaches the gate ends the connection. `Close` closes the gate before the server, so it does not wait for a flush. The sandbox does not offer the methods that publish a port, forward a unix socket, or serve a mount, because their data does not use the frames. It does not offer the methods that add, remount, or remove a mount, because they change the mounts that the startup rules examined. A test with a real guest covers a response and the output of a started process. |
+| `rpcfs` | Open. Startup rejects the option with a served mount, and the `mount.serve` method is not available. |
 | Phase 3 channels | Startup rejects the option with published ports, unix forwards, extensions, a mount attachment to the running sandbox, a writable workspace or bind mount, or a writable `hostfs` volume. |
 
 The tests delay a flush with a second source of the gate, not with a slow host file. No test fills the queue of a real guest and then cancels the run. A test of the writer alone covers that wait.
 
 `Sandbox.Stack` returns nil for a sandbox with the option. A connection that an embedder opens into the guest through the stack does not cross `eth0`, so it has no gate.
 
-The debug log of the Sentry (`Config.DebugLog`, `GVX_DEBUG_LOG`) and the system call trace (`GVX_STRACE`) are not behind the gate. They are tools of the operator. Do not send them to an observer that acts on them.
+The debug log of the Sentry (`Config.DebugLog`, `GVX_DEBUG_LOG`) and the system call trace (`GVX_STRACE`) are not behind the gate. They are tools of the operator. Do not send them to an observer that acts on them. The control method `debug.log_level` changes the level of the debug log, and it stays available.
 
 ### 7.4 Phase 3: Remaining Channels and Evaluation
 

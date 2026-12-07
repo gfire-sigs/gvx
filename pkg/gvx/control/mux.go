@@ -79,6 +79,14 @@ type Conn struct {
 	readDone   chan struct{}
 	closeOnce  sync.Once
 	inFlightWG sync.WaitGroup
+
+	// sendGate, when not nil, runs before the connection sends a frame. The
+	// server sets it before the read loop starts.
+	sendGate func(context.Context) error
+	// life ends when the connection closes. A frame without a stream context
+	// waits at sendGate with it.
+	life    context.Context
+	endLife context.CancelFunc
 }
 
 func newConn(raw net.Conn, prefix []byte, maxFrameBytes int, isServer, allowFDs bool, onRequest func(incomingRequest)) *Conn {
@@ -98,6 +106,7 @@ func newConn(raw net.Conn, prefix []byte, maxFrameBytes int, isServer, allowFDs 
 		done:          make(chan struct{}),
 		readDone:      make(chan struct{}),
 	}
+	c.life, c.endLife = context.WithCancel(context.Background())
 	if isServer {
 		c.nextID.Store(0)
 	} else {
@@ -168,6 +177,7 @@ func (c *Conn) closeWithError(err error) error {
 			s.abort(err)
 		}
 		closeNetErr = c.raw.Close()
+		c.endLife()
 		close(c.done)
 	})
 	return closeNetErr
@@ -181,6 +191,13 @@ func (c *Conn) markGoingAway() {
 
 // SendGoAway informs the peer that no new streams will be accepted.
 func (c *Conn) SendGoAway(reason string) error {
+	return c.sendGoAway(c.life, reason)
+}
+
+// sendGoAway is SendGoAway with a limit for the wait at the send gate. The
+// shutdown of a server uses it, so a frame that waits does not extend the
+// time that the caller gave.
+func (c *Conn) sendGoAway(ctx context.Context, reason string) error {
 	c.mu.Lock()
 	c.goingAway = true
 	closed := c.closed
@@ -192,7 +209,12 @@ func (c *Conn) SendGoAway(reason string) error {
 	if reason != "" {
 		payload, _ = json.Marshal(NewError(CodeSandboxExiting, reason))
 	}
-	return c.writeFrame(Frame{
+	if err := c.waitSendGate(ctx); err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writeFrameLocked(Frame{
 		Type:    FrameGoAway,
 		Payload: payload,
 	})
@@ -258,7 +280,29 @@ func (c *Conn) activeStreams() int {
 	return len(c.streams)
 }
 
+// waitSendGate blocks until the send gate lets a frame leave. It returns the
+// error of the gate or of ctx, and then the caller does not send the frame. The wait is
+// outside writeMu, so a frame that waits does not hold the frames of other
+// goroutines. The frames of one goroutine keep their order, because each call
+// returns before the next one starts.
+func (c *Conn) waitSendGate(ctx context.Context) error {
+	if c.sendGate == nil {
+		return nil
+	}
+	err := c.sendGate(ctx)
+	if err != nil && ctx.Err() == nil {
+		// The gate refuses every later frame too. The peer must not wait
+		// for a frame that never comes, so the connection ends. The caller
+		// can hold a lock of the connection, so the close runs apart.
+		go func() { _ = c.closeWithError(err) }()
+	}
+	return err
+}
+
 func (c *Conn) writeFrame(f Frame) error {
+	if err := c.waitSendGate(c.life); err != nil {
+		return err
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return c.writeFrameLocked(f)
@@ -967,6 +1011,10 @@ func (s *Stream) writeData(ctx context.Context, ch Channel, p []byte, compress b
 }
 
 func (s *Stream) writeDataFrame(ctx context.Context, f Frame) error {
+	if err := s.conn.waitSendGate(ctx); err != nil {
+		s.addSendWindow(int64(len(f.Payload)))
+		return err
+	}
 	s.conn.writeMu.Lock()
 	defer s.conn.writeMu.Unlock()
 	// This check commits the frame. Cancellation after it must not split the frame.

@@ -180,6 +180,11 @@ func (s *Sandbox) ControlCapabilities() []string {
 	if supportsVolumeAttach(runtime.GOOS, locked, cfg.AllowVolumeAttach) {
 		avail = append(avail, control.CapMountVolumeAttach)
 	}
+	if s.extSync != nil {
+		// The methods behind these capabilities open a way out of the sandbox
+		// that has no output gate (ungatedControlMethod).
+		avail = slices.DeleteFunc(avail, ungatedControlCapability)
+	}
 	return control.FilterCapabilities(avail, cfg.ControlPolicy, cfg.ControlDisable)
 }
 
@@ -229,6 +234,7 @@ func (s *Sandbox) ServeControl(ctx context.Context) error {
 		HandshakeTimeout: cfg.Tuning.Duration(tuning.ControlHandshakeTimeout),
 		Handler:          s,
 		Features:         features,
+		SendGate:         s.controlSendGate(),
 	})
 	s.mu.Lock()
 	if s.closing || s.closed || s.stopping {
@@ -276,11 +282,9 @@ func (s *Sandbox) HandleStream(ctx context.Context, stream *control.Stream, req 
 		closeUnusedFDs(fds)
 		fds = nil
 	}
-	if s.extSync != nil {
-		// A control stream carries the output of the guest, and it has no
-		// output gate yet.
+	if s.extSync != nil && ungatedControlMethod(req.Method) {
 		closeUnusedFDs(fds)
-		return control.NewError(control.CodeUnsupported, "a sandbox with an ExternalSync volume has no control streams, because they have no output gate yet")
+		return control.NewErrorf(control.CodeUnsupported, "a sandbox with an ExternalSync volume does not support %s, because its output has no gate yet", req.Method)
 	}
 	switch req.Method {
 	case control.MethodPing:

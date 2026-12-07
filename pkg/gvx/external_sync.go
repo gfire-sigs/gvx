@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/outputgate"
 )
@@ -69,13 +70,16 @@ func (c *Config) validateExternalSync() error {
 	// The packets that the guest sends on eth0 pass the gate of the link in
 	// every network mode. A published port connects a host socket to a guest
 	// socket without eth0, so it has no gate.
+	//
+	// A control or checkpoint listener is not in this list. The server sends
+	// every frame after the handshake and the response to a legacy
+	// checkpoint call through the gate (controlSendGate). The handshake and
+	// the refusal of a bad request carry no state of the guest.
 	switch {
 	case len(c.PortForwards) > 0 || c.PublishAll || c.AutoPublishPorts || c.DynamicPorts || len(c.DynamicPortAddrs) > 0:
 		return reject("published ports")
 	case len(c.UnixForwards) > 0:
 		return reject("UnixForwards")
-	case c.ControlListener != nil || c.CheckpointListener != nil:
-		return reject("a control or checkpoint listener")
 	case len(c.ServeMounts) > 0:
 		return reject("ServeMounts")
 	case len(c.Extensions) > 0:
@@ -91,6 +95,72 @@ func (c *Config) validateExternalSync() error {
 		}
 	}
 	return nil
+}
+
+// ungatedControlMethod reports that a control method opens a way out of the
+// sandbox that does not use the frames of the control connection. The frames
+// wait at the output gate (controlSendGate). These methods connect the guest
+// to a host socket or to a store outside the sandbox, or they change the set
+// of mounts that the startup rules examined.
+func ungatedControlMethod(method string) bool {
+	switch method {
+	case control.MethodPortAdd,
+		control.MethodUnixForward,
+		control.MethodUnixAccept,
+		control.MethodMountAdd,
+		control.MethodMountRemount,
+		control.MethodMountRemove,
+		control.MethodMountServe:
+		return true
+	}
+	return false
+}
+
+// ungatedControlCapability reports that a capability admits only methods that
+// ungatedControlMethod refuses. A sandbox with an ExternalSync volume does not
+// offer it.
+func ungatedControlCapability(capName string) bool {
+	switch capName {
+	case control.CapPortDynamicLoopback,
+		control.CapPortDynamicAny,
+		control.CapPortAnyBind,
+		control.CapUnixForward,
+		control.CapMountTmpfs,
+		control.CapMountBind,
+		control.CapMountBindAttach,
+		control.CapMountVolumeAttach,
+		control.CapMountRemount,
+		control.CapMountRemove,
+		control.CapMountServe:
+		return true
+	}
+	return false
+}
+
+// controlSendGate returns the send gate of the control server. It returns nil
+// for a sandbox without an ExternalSync volume.
+//
+// Every frame that the server sends after the handshake waits until the
+// promises of this moment are durable. The frame can carry the state of the
+// guest, and the guest produced that state before the call. A frame after a
+// lost change or a closed gate does not leave.
+func (s *Sandbox) controlSendGate() func(context.Context) error {
+	x := s.extSync
+	if x == nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if err := x.gate.WaitNow(ctx); err != nil {
+			if errors.Is(err, outputgate.ErrClosed) {
+				return control.NewError(control.CodeSandboxExiting, "the sandbox closed its output gate")
+			}
+			if ctx.Err() != nil {
+				return err
+			}
+			return control.NewErrorf(control.CodeInternal, "%v: %v", ErrDurabilityLost, err)
+		}
+		return nil
+	}
 }
 
 // externalSync is the output gate of one sandbox that has a volume with
@@ -145,6 +215,20 @@ func (s *Sandbox) killGuestForLostDurability() {
 	}
 	s.unpauseForShutdown(k)
 	_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+}
+
+// closeOutputGate closes the output gate of a sandbox with an ExternalSync
+// volume. No observer waits for the output of a closed sandbox. A closed gate
+// also ends the wait of each control frame, so the shutdown of the control
+// server does not wait for a host flush. The unmount still flushes each
+// volume. The caller does not hold s.mu.
+func (s *Sandbox) closeOutputGate() {
+	s.mu.Lock()
+	x := s.extSync
+	s.mu.Unlock()
+	if x != nil {
+		x.gate.Close()
+	}
 }
 
 // newSource adds a volume with ExternalSync to the gate.

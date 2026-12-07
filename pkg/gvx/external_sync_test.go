@@ -17,6 +17,7 @@ package gvx
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -108,20 +109,25 @@ func TestValidateExternalSyncRejectsOutputWithoutAGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	// The frames of a control connection wait at the gate.
+	withControl := base()
+	withControl.ControlListener = listener
+	withControl.CheckpointListener = listener
+	if err := withControl.validateExternalSync(); err != nil {
+		t.Errorf("a control and checkpoint listener with ExternalSync: %v", err)
+	}
 	for name, change := range map[string]func(*Config){
-		"published port":      func(c *Config) { c.PortForwards = []PortForward{{}} },
-		"dynamic ports":       func(c *Config) { c.DynamicPorts = true },
-		"dynamic port addrs":  func(c *Config) { c.DynamicPortAddrs = []string{"127.0.0.1"} },
-		"publish all":         func(c *Config) { c.PublishAll = true },
-		"auto publish":        func(c *Config) { c.AutoPublishPorts = true },
-		"unix forward":        func(c *Config) { c.UnixForwards = []UnixForward{{}} },
-		"control listener":    func(c *Config) { c.ControlListener = listener },
-		"checkpoint listener": func(c *Config) { c.CheckpointListener = listener },
-		"served mount":        func(c *Config) { c.ServeMounts = []ServeMount{{}} },
-		"extension":           func(c *Config) { c.Extensions = []Extension{nil} },
-		"volume attachment":   func(c *Config) { c.AllowVolumeAttach = true },
-		"bind attachment":     func(c *Config) { c.AllowBindAttach = true },
-		"writable workspace":  func(c *Config) { c.WorkspacePath = "/tmp/ws" },
+		"published port":     func(c *Config) { c.PortForwards = []PortForward{{}} },
+		"dynamic ports":      func(c *Config) { c.DynamicPorts = true },
+		"dynamic port addrs": func(c *Config) { c.DynamicPortAddrs = []string{"127.0.0.1"} },
+		"publish all":        func(c *Config) { c.PublishAll = true },
+		"auto publish":       func(c *Config) { c.AutoPublishPorts = true },
+		"unix forward":       func(c *Config) { c.UnixForwards = []UnixForward{{}} },
+		"served mount":       func(c *Config) { c.ServeMounts = []ServeMount{{}} },
+		"extension":          func(c *Config) { c.Extensions = []Extension{nil} },
+		"volume attachment":  func(c *Config) { c.AllowVolumeAttach = true },
+		"bind attachment":    func(c *Config) { c.AllowBindAttach = true },
+		"writable workspace": func(c *Config) { c.WorkspacePath = "/tmp/ws" },
 		"writable bind mount": func(c *Config) {
 			c.Mounts = append(c.Mounts, Mount{Kind: MountBind, HostPath: "/tmp/b", GuestPath: "/b"})
 		},
@@ -572,6 +578,16 @@ func (r *externalSyncRun) send(t *testing.T, line string) {
 
 // waitGuestExit waits until the guest is gone. Every output of the guest
 // then exists.
+// waitRun waits until Run returned.
+func (r *externalSyncRun) waitRun(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("Run did not return (stdout %q)", r.stdout.String())
+	}
+}
+
 func (r *externalSyncRun) waitGuestExit(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
@@ -723,16 +739,268 @@ func TestExternalSyncCanceledRunReleasesNoHeldOutput(t *testing.T) {
 	}
 }
 
-// TestExternalSyncSandboxHasNoControlStream calls the control entry of a
-// sandbox with the option. It has no listener, and the direct entry must
-// refuse, because a control stream has no output gate.
-func TestExternalSyncSandboxHasNoControlStream(t *testing.T) {
+// startExternalSyncControl serves the control listener of r and connects a
+// client to it.
+func startExternalSyncControl(t *testing.T, r *externalSyncRun, ep *control.Endpoint) *control.Client {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = r.sb.ServeControl(ctx)
+	}()
+	dialCtx, dialCancel := context.WithTimeout(ctx, 20*time.Second)
+	defer dialCancel()
+	client, err := control.Dial(dialCtx, control.DialOptions{Endpoint: ep.Address, Token: ep.Token})
+	t.Cleanup(func() {
+		if client != nil {
+			_ = client.Close()
+		}
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = r.sb.ShutdownControl(drainCtx)
+		drainCancel()
+		cancel()
+		<-served
+	})
+	if err != nil {
+		t.Fatalf("control.Dial: %v", err)
+	}
+	return client
+}
+
+func externalSyncControlEndpoint(t *testing.T) *control.Endpoint {
+	t.Helper()
+	ep, err := control.Listen(shortControlSocketPath(t, "x.sock"), control.ListenOptions{})
+	if err != nil {
+		t.Fatalf("control.Listen: %v", err)
+	}
+	t.Cleanup(ep.Cleanup)
+	return ep
+}
+
+// TestExternalSyncControlFramesWaitForTheFlush runs a real guest with a
+// control listener. While a promise waits, a response and the output of a
+// process that the client started stay inside the sandbox.
+func TestExternalSyncControlFramesWaitForTheFlush(t *testing.T) {
+	ep := externalSyncControlEndpoint(t)
+	r := startExternalSyncGuestWith(t, t.TempDir(), func(cfg *Config) {
+		cfg.ControlListener = ep.Listener
+		cfg.ControlToken = ep.Token
+	})
+	r.stdout.waitForSubstring(t, "READY\n", 30*time.Second)
+	client := startExternalSyncControl(t, r, ep)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// Without a promise the server answers at once.
+	var ping control.PingResponse
+	if err := client.Call(ctx, control.MethodPing, nil, &ping); err != nil {
+		t.Fatalf("ping without a promise: %v", err)
+	}
+	// The sandbox does not offer the methods that have no gate.
+	for _, capName := range []string{control.CapUnixForward, control.CapMountTmpfs, control.CapMountVolumeAttach, control.CapMountRemount, control.CapMountRemove, control.CapMountServe} {
+		if client.HasCapability(capName) {
+			t.Errorf("the sandbox offers the capability %s, whose methods have no gate", capName)
+		}
+	}
+	if !client.HasCapability(control.CapExec) {
+		t.Fatalf("the sandbox does not offer %s", control.CapExec)
+	}
+
+	delayed := r.sb.extSync.gate.NewSource("delayed")
+	delayed.Promised(1)
+	var inspect json.RawMessage
+	var inspectErr error
+	inspected := make(chan struct{})
+	go func() {
+		defer close(inspected)
+		inspectErr = client.Call(ctx, control.MethodInspect, nil, &inspect)
+	}()
+	st, err := client.OpenStream(ctx, control.MethodExecStart, control.ExecStartRequest{Argv: []string{"/bin/volcap"}, Stdin: true})
+	if err != nil {
+		t.Fatalf("exec open: %v", err)
+	}
+	defer st.Close()
+	var execErr error
+	var execOut []byte
+	started := make(chan struct{})
+	go func() {
+		defer close(started)
+		if execErr = st.WaitResponse(ctx, nil); execErr != nil {
+			return
+		}
+		buf := make([]byte, len("READY\n"))
+		_, execErr = io.ReadFull(st.ChannelReader(ctx, control.ChannelStdout), buf)
+		execOut = buf
+	}()
+	select {
+	case <-inspected:
+		t.Fatalf("while a promise waits the server sent the response %q (%v)", inspect, inspectErr)
+	case <-started:
+		t.Fatalf("while a promise waits the server sent the output %q of a process (%v)", execOut, execErr)
+	case <-time.After(500 * time.Millisecond):
+	}
+	delayed.Durable(1)
+	for name, done := range map[string]chan struct{}{"the response": inspected, "the output of the process": started} {
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s did not arrive after the flush", name)
+		}
+	}
+	if inspectErr != nil || len(inspect) == 0 {
+		t.Fatalf("inspect after the flush = (%q, %v)", inspect, inspectErr)
+	}
+	if execErr != nil || string(execOut) != "READY\n" {
+		t.Fatalf("output of the process after the flush = (%q, %v), want READY", execOut, execErr)
+	}
+	st.Close()
+	r.send(t, "quit")
+	r.waitRun(t)
+	if r.code != 0 || r.err != nil {
+		t.Fatalf("Run = (%d, %v), want (0, nil)", r.code, r.err)
+	}
+}
+
+// TestExternalSyncControlConnectionEndsAfterALostChange fails a flush while a
+// response waits. The response never leaves, and the client sees the end of
+// the connection.
+func TestExternalSyncControlConnectionEndsAfterALostChange(t *testing.T) {
+	ep := externalSyncControlEndpoint(t)
+	r := startExternalSyncGuestWith(t, t.TempDir(), func(cfg *Config) {
+		cfg.ControlListener = ep.Listener
+		cfg.ControlToken = ep.Token
+	})
+	r.stdout.waitForSubstring(t, "READY\n", 30*time.Second)
+	client := startExternalSyncControl(t, r, ep)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	delayed := r.sb.extSync.gate.NewSource("delayed")
+	delayed.Promised(1)
+	var inspect json.RawMessage
+	var inspectErr error
+	inspected := make(chan struct{})
+	go func() {
+		defer close(inspected)
+		inspectErr = client.Call(ctx, control.MethodInspect, nil, &inspect)
+	}()
+	select {
+	case <-inspected:
+		t.Fatalf("while a promise waits the server sent the response %q (%v)", inspect, inspectErr)
+	case <-time.After(300 * time.Millisecond):
+	}
+	delayed.Failed(errors.New("injected flush failure"))
+	select {
+	case <-inspected:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the call still waits after a lost change")
+	}
+	if inspectErr == nil || len(inspect) != 0 {
+		t.Fatalf("inspect after a lost change = (%q, %v), want an error and no response", inspect, inspectErr)
+	}
+	select {
+	case <-client.Done():
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the control connection stays open after a lost change")
+	}
+	r.waitRun(t)
+	if r.code != ExitDurabilityLost || !errors.Is(r.err, ErrDurabilityLost) {
+		t.Fatalf("Run = (%d, %v), want (%d, ErrDurabilityLost)", r.code, r.err, ExitDurabilityLost)
+	}
+}
+
+// TestExternalSyncCloseDoesNotWaitForAControlFrame closes a sandbox while a
+// response waits for a flush that never ends. Close must not wait for it, and
+// the response must not leave. The sandbox never runs its guest, so the test
+// has no race between Close and a running kernel.
+func TestExternalSyncCloseDoesNotWaitForAControlFrame(t *testing.T) {
+	ep := externalSyncControlEndpoint(t)
+	cacheDir := t.TempDir()
+	cfg := newCheckpointTestConfig(t, cacheDir)
+	if _, err := CreateVolume(cacheDir, "data", DriverExt4lite); err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	_, layer := buildVolumeCapGuestLayer(t)
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.Mounts = []Mount{{Kind: MountVolume, VolumeName: "data", GuestPath: "/mnt", ExternalSync: true}}
+	cfg.Argv = []string{"/bin/volcap"}
+	cfg.ControlListener = ep.Listener
+	cfg.ControlToken = ep.Token
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	closeOnce := sync.OnceValue(sb.Close)
+	t.Cleanup(func() { _ = closeOnce() })
+	client := startExternalSyncControl(t, &externalSyncRun{sb: sb}, ep)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var ping control.PingResponse
+	if err := client.Call(ctx, control.MethodPing, nil, &ping); err != nil {
+		t.Fatalf("ping without a promise: %v", err)
+	}
+
+	sb.extSync.gate.NewSource("stalled").Promised(1)
+	var pingErr error
+	pinged := make(chan struct{})
+	go func() {
+		defer close(pinged)
+		ping = control.PingResponse{}
+		pingErr = client.Call(ctx, control.MethodPing, nil, &ping)
+	}()
+	select {
+	case <-pinged:
+		t.Fatalf("while a promise waits the server sent the response %+v (%v)", ping, pingErr)
+	case <-time.After(300 * time.Millisecond):
+	}
+	closed := make(chan error, 1)
+	start := time.Now()
+	go func() { closed <- closeOnce() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Close waits for a control frame at the gate")
+	}
+	// The shutdown of the control server has a limit of two seconds. Close
+	// must not use it up for a frame that waits at the gate.
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("Close took %v with a control frame at the gate", took)
+	}
+	select {
+	case <-pinged:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the call still waits after Close")
+	}
+	if pingErr == nil || ping.SandboxID != "" {
+		t.Fatalf("ping of a closed sandbox = (%+v, %v), want an error and no response", ping, pingErr)
+	}
+}
+
+// TestExternalSyncRefusesTheControlMethodsWithoutAGate calls the control
+// entry of a sandbox with the option. A method that connects the guest to a
+// host socket or to a store outside the sandbox, or that changes the mounts,
+// must refuse.
+func TestExternalSyncRefusesTheControlMethodsWithoutAGate(t *testing.T) {
 	r := startExternalSyncGuest(t)
 	r.stdout.waitForSubstring(t, "READY\n", 30*time.Second)
-	err := r.sb.HandleStream(context.Background(), nil, control.RequestEnvelope{Method: control.MethodPing}, nil)
-	var protoErr *control.ProtoError
-	if !errors.As(err, &protoErr) || protoErr.Code != control.CodeUnsupported {
-		t.Fatalf("HandleStream = %v, want the code %s", err, control.CodeUnsupported)
+	for _, method := range []string{
+		control.MethodPortAdd, control.MethodUnixForward, control.MethodUnixAccept,
+		control.MethodMountAdd, control.MethodMountRemount, control.MethodMountRemove, control.MethodMountServe,
+	} {
+		err := r.sb.HandleStream(context.Background(), nil, control.RequestEnvelope{Method: method}, nil)
+		var protoErr *control.ProtoError
+		if !errors.As(err, &protoErr) || protoErr.Code != control.CodeUnsupported {
+			t.Errorf("HandleStream(%s) = %v, want the code %s", method, err, control.CodeUnsupported)
+		}
+	}
+	for _, capName := range r.sb.ControlCapabilities() {
+		if ungatedControlCapability(capName) {
+			t.Errorf("the sandbox offers the capability %s, whose methods have no gate", capName)
+		}
 	}
 	r.send(t, "quit")
 	<-r.done
