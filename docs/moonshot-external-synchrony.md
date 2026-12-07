@@ -2,7 +2,7 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, the gate of the control protocol in `pkg/gvx/control`, and the gate of `rpcfs` in `pkg/gvx`. Phase 2 now has every gate of its scope. Phase 3 has the gates of published ports, of unix forwards, and of `hostfs`. Its crash recovery tests and its measurements have no code.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, the gate of the control protocol in `pkg/gvx/control`, and the gate of `rpcfs` in `pkg/gvx`. Phase 2 now has every gate of its scope. Phase 3 has the gates of published ports, of unix forwards, and of `hostfs`, and its crash recovery tests. Its measurements have no code.
 
 | Field | Value |
 | :--- | :--- |
@@ -184,7 +184,7 @@ A guest can order two writes on two volumes with a sync call between them. A dat
 With the option the order comes from the barrier, and the host defines the barrier for one device. The manual page of `fcntl` gives three facts.
 
 - `F_BARRIERFSYNC` does the work of `fsync(2)` and then issues a barrier. The writes that an `fsync(2)` flushed on the same device before persist before every write after the barrier.
-- The barrier exists on HFS and APFS, and it needs the support of the drive.
+- The barrier exists on HFS and APFS. It needs the support of the drive, and the page promises that support for the SSDs of Apple only.
 - `F_FULLFSYNC` drains the queue of the whole device.
 
 The order therefore holds between two volumes whose image files are on one host device, for every change that a sync call covered. A volume on that device without the option keeps the order too, because its sync call ends with `F_FULLFSYNC`. The order does not hold between two devices. No test of this project cuts the power of real hardware, so these statements rest on the manual page.
@@ -239,9 +239,9 @@ The design keeps the durability that a database client sees. With every gate of 
 | Statement | Evidence | Missing |
 | :--- | :--- | :--- |
 | The volume is consistent after a power failure. | The crash audit cuts a deferred volume inside every span between two barriers, with torn sectors. | A power failure on real hardware. |
-| A log record persists before the change that it describes. | A test on the same model, and the manual text of the barrier. | A test with two volumes, and a power failure on real hardware. |
+| A log record persists before the change that it describes. | A test on the same model, and the manual text of the barrier. The crash recovery tests run each engine with two volumes, and they show the need of the barrier only for SQLite (Section 7.4). | A power failure on real hardware. |
 | A failed flush stops all output. | Unit tests of the volume and of the gate. | A test with a real sandbox (Phase 2 exit criterion). |
-| A database recovers every commit that a client saw. | None. | Crash recovery tests with PostgreSQL, InnoDB, and SQLite (Phase 3). |
+| A database recovers every commit that a client saw. | The crash recovery tests with PostgreSQL, InnoDB, and SQLite on a model of the power loss (Section 7.4). | A power failure on real hardware, and a client on a published port. |
 
 Do not use the option for a database whose data must survive a power failure before the Phase 3 tests pass. Build caches, package managers, and CI jobs are the first targets, because a lost change there costs a repeat of the work. Replication and backup of a database are not examined.
 
@@ -316,7 +316,7 @@ Scope: published ports, unix forwards, `net.dial`, `--auto-publish`, and `hostfs
 | Boot unix forwards (`Config.UnixForwards`) | Done. The connection to the host socket waits, and the relay then uses `outputgate.NewConn`. A test with a real guest covers both. |
 | `net.unix_forward`, `net.unix_accept`, `net.dial` | No work. These methods send only frames of the control connection, and every frame waits at the gate of Phase 2. The sandbox offers the two unix methods again. |
 | `hostfs` (a writable workspace, a writable bind mount, and a volume with the `hostfs` driver) | Done, wait form (`hostfs.OpenOptions.ChangeGate`). The text below the table has the rules. A test with a real guest covers the three kinds of mount. |
-| Crash recovery tests | Open. |
+| Crash recovery tests | Done. The text below the table has the model, the result, and the limits. |
 | Measurements and the decision | Open. |
 
 The relay of a port is not a task of the guest, so the wait is in the relay. The relay reads no further output of the guest while it waits. The socket buffer of the guest then fills, and the guest blocks in its write, or the stack drops a datagram. The held output of one connection therefore has the bound of one relay buffer and one socket buffer. For the guest this is the hold form.
@@ -354,6 +354,56 @@ Limits of the `hostfs` gate:
 - The tests delay a flush with a second source of the gate. A unit test of `hostfs` covers each call, and the test with a real guest covers create, `O_TRUNC`, `write`, `unlink`, and a mapped page.
 
 Crash recovery tests come before the measurements. PostgreSQL, InnoDB, and SQLite run in a guest while a client records each commit reply that leaves the sandbox. The test cuts the image files at a point of the power loss model and starts the database again. The database must recover, and it must hold every commit that the client recorded. One run keeps the log and the data on one volume, and one run uses two volumes.
+
+`TestE2EExternalSyncCrashRecovery` (`e2e/external_sync_crash_e2e_test.go`) is that test. The guest commits 120 rows and prints a line after each commit. PostgreSQL and SQLite use one transaction for each row, and MariaDB uses one statement with autocommit. The line is an output behind the gate. The test is the client: it reads the standard output of the sandbox.
+
+`internal/hosttrace` records each change, barrier, and flush of the volume files of the run, in one order for all files. A change is a write, a change of the file size, or a hole punch. The test reads the position of this log when it sees a line. For a loss of power at a position, the package builds the file contents that the host can leave. The model has these rules.
+
+- The device got a change for sure when a barrier or a flush of the same file ended after the change returned.
+- A finished flush of a file makes durable the changes of that file that returned before the flush started. It also makes durable every change that the device got before the flush started.
+- A change that the device got after a finished barrier survives only together with every change that the device got before that barrier. This holds for two files too.
+- A hole punch has no order against a barrier. It is durable only after a flush of its own file.
+- Every other change that started can survive or not. A write can also survive in parts of 512 bytes.
+
+The test takes six positions in each run. Each position is the moment of a line, which is the earliest moment that must keep its row. For each position it builds nine sets of images.
+
+| Sets | Changes that are not durable |
+| :--- | :--- |
+| 1 | None survives. |
+| 2 | A random part survives, with the order of the barriers. |
+| 2 | A random part survives, and writes are torn. |
+| 2 | All survive but one, and the changes that need it. |
+| 2 | One survives, with the changes that it needs. |
+
+The test starts the database on each set in a new sandbox. The database must start, and it must hold every row whose line the test saw. Each engine also runs a check: `amcheck` of the table and its index for PostgreSQL, `CHECK TABLE ... EXTENDED` for InnoDB, and `PRAGMA integrity_check` for SQLite.
+
+| Engine | One volume | Two volumes |
+| :--- | :--- | :--- |
+| PostgreSQL 16.6 | The data directory holds the write-ahead log. | The write-ahead log is on the second volume (`initdb --waldir`). |
+| MariaDB 11.4 with InnoDB | The data directory holds the redo log. | The redo log is on the second volume (`innodb_log_group_home_dir`). |
+| SQLite (Python 3.13) | One database with a write-ahead log. | One transaction changes two database files, one on each volume. The check also compares the two files. |
+
+After the workload, the test makes sure that the record is complete. The contents that the record gives must equal each volume file, and no two writes of one file overlap in time and in bytes. Each volume needs a barrier, and the volume of the log needs one barrier for each commit.
+
+Result on the test host (macOS 26.5 on `arm64`, APFS on the internal drive): the six runs pass, with 324 recoveries. A volume made between 117 and 1,027 host flushes and between 131 and 1,316 barriers in a run, and no barrier was a flush.
+
+Two changes of the code show what the test can find. They are not a part of the repository.
+
+- Without the gate of the standard output (`gatedWriter` passes each write), each of the six runs loses the first row.
+- With a volume that issues no barrier, SQLite on one volume does not recover. PostgreSQL and InnoDB on one volume pass their 54 recoveries. The three runs with two volumes stop at the count of the barriers, before a recovery.
+
+The test therefore shows the need of the gate for each engine. It shows the need of the barrier only for SQLite.
+
+Limits of the crash recovery tests:
+
+- The loss of power is a model. It takes the manual page of `fcntl` as the truth. No test cuts the power of real hardware.
+- The model takes each host call as one change at one moment. A write that reaches the device in parts between two calls is not a case of the model.
+- The client reads the standard output. No test uses a client on a published port.
+- The positions are moments of an output. A run has 120 commits and six positions, and nine sets are a sample of the possible states.
+- The record has the calls of the volume file. The growth of a file with zero bytes is a size change in the record and a write on the host.
+- MariaDB runs with `innodb_flush_method=fsync` and without native asynchronous I/O.
+- The sandboxes of the test run without the host lockdown, and all volume files are on the internal drive of the test host.
+- The test needs `GVX_E2E_CRASH_RECOVERY=1`, the public registry, and about five minutes. No workflow of the project runs it: the image tests run on Linux and Windows, and the option has an effect on macOS only.
 
 **Exit criterion:** The crash recovery tests pass. A written decision about the default exists, based on the measurements.
 

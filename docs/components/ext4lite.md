@@ -106,4 +106,5 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | `dir.go`, `directory.go`, `dentry.go`, `node.go`, `symlink.go`, `special.go`, `tmpfile.go`, `orphan.go`, `xattr*.go` | VFS2 directory and inode operations, `O_TMPFILE`, orphan list, xattrs. |
 | `jbd2.go`, `journal.go`, `flush.go`, `flusher.go`, `gate.go`, `fsck.go` | Ordered JBD2 journal, atomic flush gate, replay, and `fsckLite` repair. |
 | `storage*.go`, `compact.go`, `trim.go`, `hostfile.go`, `blockstats.go`, `save_restore.go` | OS storage tiers, tail compaction, hole punching, block counters, checkpointing. |
-| Tests | `pkg/sentry/fsimpl/ext4lite/*_test.go`, `e2e/volume*_e2e_test.go`, `e2e/root_volume_e2e_test.go`, `e2e/overlay_upper_e2e_test.go`, `scripts/pjdfstest`. |
+| `hosttrace.go` | Optional record of the host file calls for a crash recovery test (`internal/hosttrace`). No production code starts a record. |
+| Tests | `pkg/sentry/fsimpl/ext4lite/*_test.go`, `e2e/external_sync_crash_e2e_test.go`, `e2e/volume*_e2e_test.go`, `e2e/root_volume_e2e_test.go`, `e2e/overlay_upper_e2e_test.go`, `scripts/pjdfstest`. |

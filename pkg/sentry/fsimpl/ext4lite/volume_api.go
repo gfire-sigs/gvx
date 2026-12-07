@@ -167,6 +167,15 @@ func OpenVolume(f *os.File, opts VolumeOptions) (*Volume, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	if !opts.ReadOnly {
+		// A crash recovery test records the calls to the host file.
+		traced, err := traceHostFile(hf, f.Name())
+		if err != nil {
+			_ = hf.Close()
+			return nil, err
+		}
+		hf = traced
+	}
 	v, err := mountHostFile(hf, opts)
 	if err != nil {
 		_ = hf.Close()
