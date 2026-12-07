@@ -41,6 +41,7 @@ import (
 	"testing"
 	"time"
 
+	"z.gfire.dev/gvx/internal/acceptprog"
 	"z.gfire.dev/gvx/internal/hvtest"
 	"z.gfire.dev/gvx/internal/lockdownprobe"
 	"z.gfire.dev/gvx/internal/systraptest"
@@ -1432,7 +1433,10 @@ func TestE2ESystrapPythonAlpine(t *testing.T) {
 	}
 }
 
-const e2eKVMConcurrentChildEnv = "GVX_TEST_E2E_KVM_CONCURRENT_CHILD"
+const (
+	e2eKVMConcurrentChildEnv = "GVX_TEST_E2E_KVM_CONCURRENT_CHILD"
+	e2eRequireKVMEnv         = "GVX_E2E_REQUIRE_KVM"
+)
 
 func TestE2EKVMBackend(t *testing.T) {
 	elfData, err := testelf.BuildGuestELF64(runtime.GOARCH, 0, "kvm-ok\n")
@@ -1530,6 +1534,9 @@ func TestE2EKVMBackend(t *testing.T) {
 		if !errors.Is(newErr, gvx.ErrPlatformUnavailable) {
 			t.Fatalf("gvx.New(kvm) error = %v, want ErrPlatformUnavailable", newErr)
 		}
+		if os.Getenv(e2eRequireKVMEnv) == "1" {
+			t.Fatalf("kvm backend unavailable although %s=1 (%s)", e2eRequireKVMEnv, info.BackendDetails[string(gvx.PlatformKVM)])
+		}
 		t.Skipf("kvm backend unavailable on this host (%s)", info.BackendDetails[string(gvx.PlatformKVM)])
 	}
 
@@ -1559,6 +1566,63 @@ func TestE2EKVMBackend(t *testing.T) {
 	if code != 0 || stdout != "kvm-dyn-ok\n" {
 		t.Fatalf("rungvx --backend=kvm dynamic = (code=%d stdout=%q stderr=%q)", code, stdout, stderr)
 	}
+
+	// Verify workspace writes and default host lockdown (seccomp + Landlock)
+	// under KVM in an isolated child process.
+	t.Run("lockdown_and_workspace", func(t *testing.T) {
+		probe := toolPath(t, lockdownProbePkg)
+		writeELF, err := testelf.BuildGuestWriteFileELF64(runtime.GOARCH, "/workspace/kvm.txt", "kvm-workspace-ok\n")
+		if err != nil {
+			t.Fatalf("BuildGuestWriteFileELF64: %v", err)
+		}
+		elfPath := filepath.Join(t.TempDir(), "write.elf")
+		if err := os.WriteFile(elfPath, writeELF, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		workspace := t.TempDir()
+		outside := t.TempDir()
+		secret := filepath.Join(outside, "secret.txt")
+		if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := runTool(t, probe,
+			"-platform=kvm", "-bin="+elfPath, "-workspace="+workspace,
+			"-cache-dir="+t.TempDir(), "-outside-file="+secret, "-outside-dir="+outside)
+		if code != 0 {
+			t.Fatalf("lockdownprobe -platform=kvm exit=%d\nstdout=%s\nstderr=%s", code, stdout, stderr)
+		}
+		var rep lockdownprobe.Report
+		if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+			t.Fatalf("decode lockdownprobe report %q: %v", stdout, err)
+		}
+		if rep.Platform != string(gvx.PlatformKVM) {
+			t.Errorf("Platform = %q, want %q", rep.Platform, gvx.PlatformKVM)
+		}
+		if !rep.Lockdown.Applied || !rep.LockedAPI || !rep.Lockdown.SubprocessBlocked || !rep.Lockdown.UnboundFileOpenBlocked {
+			t.Errorf("unexpected lockdown status under KVM: %+v (LockedAPI=%v)", rep.Lockdown, rep.LockedAPI)
+		}
+		if rep.ReadOutsideErr == "" {
+			t.Errorf("host read outside workspace succeeded under KVM lockdown: %q", rep.OutsideReadBytes)
+		}
+		if rep.DirfdProbed && (rep.RootDirfdReadErr == "" || rep.WorkspaceEscapeErr == "") {
+			t.Errorf("dirfd escape was not blocked under KVM lockdown: root=%q escape=%q", rep.RootDirfdReadErr, rep.WorkspaceEscapeErr)
+		}
+		got, err := os.ReadFile(filepath.Join(workspace, "kvm.txt"))
+		if err != nil || string(got) != "kvm-workspace-ok\n" {
+			t.Errorf("workspace file = (%q, %v), want (%q, nil)", got, err, "kvm-workspace-ok\\n")
+		}
+	})
+
+	// Verify multi-threaded Go guest execution and signal SA_RESTART / EINTR
+	// semantics under KVM with default host lockdown.
+	t.Run("signals_eintr", func(t *testing.T) {
+		eintrBin := acceptprog.BuildEINTRProbe(t, runtime.GOARCH)
+		stdout, stderr, code := runTool(t, rungvx, "run",
+			"--backend=kvm", "-net=none", "-cache-dir="+t.TempDir(), "-bin="+eintrBin, "checks")
+		if code != 0 || !strings.Contains(stdout, "DONE") || strings.Contains(stdout, "FAIL ") {
+			t.Fatalf("rungvx --backend=kvm eintrprobe = (code=%d)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+	})
 
 	// Run two concurrent KVM sandboxes plus a post-init subprocess exec inside
 	// an isolated child process so KVM address-space reservations never affect
