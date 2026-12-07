@@ -54,11 +54,11 @@ The Seatbelt profile permits only explicit mount paths, resolved targets, and `l
 Because `pkg/hostlockdown` forbids importing Sentry packages, `pkg/gvx` builds the `seccomp-bpf` allowlist (`runsc/boot/filter/config`) and passes `Options.InstallSyscallFilter`:
 
 1. Apply a Landlock ruleset scoped to `Options.Mounts` (ABI v1 through v5) across all threads.
-2. Build `config.Rules` for `systrap`, network mode, mounts, extension `RecvMsgFDs`, and loopback binds (`--auto-publish`/`--dynamic-ports`).
+2. Build `config.Rules` for `systrap` or `kvm`, network mode, mounts, extension `RecvMsgFDs`, and loopback binds (`--auto-publish`/`--dynamic-ports`).
 3. Append `EPERM` rules for `execve`, `execveat`, `clone`, `openat`, and `socket` so embedders receive Go errors instead of `SIGSYS`.
 4. Install the seccomp filter across all threads (`SECCOMP_FILTER_FLAG_TSYNC`) and run containment probes.
 
-In cgo builds, threads unregister `rseq` across `fork` (`rseq_xplat.go`) so child stubs avoid unmap faults. On Android, `pkg/hostlockdown` detects Zygote's seccomp filter (`PR_GET_SECCOMP == 2`), skips Landlock syscalls trapped with `SIGSYS`, and relies on per-UID SELinux domains.
+On `linux/amd64` `!cgo` builds with `kvm`, `applyHostLockdown` pre-opens `/proc/self/maps` before Landlock and splices KVM's `SYS_MMAP` trap rule into the filter. After `TSYNC`, it maps live host VMAs from that descriptor into KVM. In cgo builds, threads unregister `rseq` across `fork` (`rseq_xplat.go`) so child stubs avoid unmap faults. On Android, `pkg/hostlockdown` detects Zygote's seccomp filter (`PR_GET_SECCOMP == 2`), skips Landlock syscalls trapped with `SIGSYS`, and relies on per-UID SELinux domains.
 
 ---
 

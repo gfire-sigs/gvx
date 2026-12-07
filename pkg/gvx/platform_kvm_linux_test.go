@@ -17,189 +17,87 @@
 package gvx
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+	"unsafe"
 
+	"z.gfire.dev/gvx/internal/testelf"
+	"z.gfire.dev/gvx/internal/xsys/unix"
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/bpf"
 	"z.gfire.dev/gvx/pkg/hostlockdown"
+	"z.gfire.dev/gvx/pkg/seccomp"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sys"
+	"z.gfire.dev/gvx/pkg/sentry/platform/kvm"
+	"z.gfire.dev/gvx/pkg/sentry/platform/kvm/mmapfilter"
+	"z.gfire.dev/gvx/runsc/boot/filter/config"
 )
 
-const kvmLockdownChildEnv = "GVX_TEST_KVM_LOCKDOWN_CHILD"
-
-func TestKVMAutoEligible(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name, body string, mode os.FileMode) string {
-		p := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(body), mode); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	metal := write("metal", "processor\t: 0\nflags\t\t: fpu vme sse vmx\n", 0o600)
-	guest := write("guest", "processor\t: 0\nflags\t\t: fpu vme hypervisor sse\n", 0o600)
-	arm := write("arm", "processor\t: 0\nFeatures\t: fp asimd\n", 0o600)
-	dev := write("dev", "", 0o600)
-	roDev := write("rodev", "", 0o400)
-
-	metalDMI := filepath.Join(dir, "dmi-metal")
-	write("dmi-metal/sys_vendor", "Lenovo\n", 0o600)
-	write("dmi-metal/product_name", "ThinkSystem Xenon\n", 0o600)
-
-	ec2MetalDMI := filepath.Join(dir, "dmi-ec2-metal")
-	write("dmi-ec2-metal/sys_vendor", "Amazon EC2\n", 0o600)
-	write("dmi-ec2-metal/product_name", "c7g.metal\n", 0o600)
-
-	ec2VMDMI := filepath.Join(dir, "dmi-ec2-vm")
-	write("dmi-ec2-vm/sys_vendor", "Amazon EC2\n", 0o600)
-	write("dmi-ec2-vm/product_name", "t4g.medium\n", 0o600)
-
-	vmDMI := filepath.Join(dir, "dmi-vm")
-	write("dmi-vm/sys_vendor", "QEMU\n", 0o600)
-
-	chVMDMI := filepath.Join(dir, "dmi-ch")
-	write("dmi-ch/sys_vendor", "Cloud Hypervisor\n", 0o600)
-
-	appleVZDMI := filepath.Join(dir, "dmi-apple-vz")
-	write("dmi-apple-vz/product_name", "Apple Virtualization Generic Platform\n", 0o600)
-
-	openstackDMI := filepath.Join(dir, "dmi-openstack")
-	write("dmi-openstack/product_name", "OpenStack Nova\n", 0o600)
-
-	xenDMI := filepath.Join(dir, "dmi-xen")
-	write("dmi-xen/sys_vendor", "Xen\n", 0o600)
-
-	sysHyp := write("sys-hyp-type", "xen\n", 0o600)
-	dtMetal := write("dt-metal", "raspberrypi,5-model-b\x00brcm,bcm2712\x00", 0o600)
-	dtVM := write("dt-vm", "linux,dummy-virt\x00", 0o600)
-	absent := filepath.Join(dir, "absent")
-
-	// Verify VM detection independently of host page size (so 16 KiB arm64
-	// hosts still exercise every bare-metal vs VM marker).
-	for _, tc := range []struct {
-		name                            string
-		cpuinfo, dmiDir, sysHyp, dtComp string
-		wantVM                          bool
-	}{
-		{"x86 bare metal with Xenon substring", metal, metalDMI, absent, absent, false},
-		{"arm64 bare metal", arm, metalDMI, absent, dtMetal, false},
-		{"aws ec2 bare metal", arm, ec2MetalDMI, absent, absent, false},
-		{"aws ec2 vm", arm, ec2VMDMI, absent, absent, true},
-		{"x86 hypervisor flag", guest, metalDMI, absent, absent, true},
-		{"dmi qemu vendor", arm, vmDMI, absent, absent, true},
-		{"dmi cloud hypervisor", arm, chVMDMI, absent, absent, true},
-		{"dmi apple virtualization uefi", arm, appleVZDMI, absent, absent, true},
-		{"dmi openstack", arm, openstackDMI, absent, absent, true},
-		{"dmi xen standalone word", arm, xenDMI, absent, absent, true},
-		{"sys hypervisor type", arm, metalDMI, sysHyp, absent, true},
-		{"arm64 device-tree dummy-virt", arm, absent, absent, dtVM, true},
-	} {
-		t.Run("isGuestVM/"+tc.name, func(t *testing.T) {
-			if got := isGuestVM(tc.cpuinfo, tc.dmiDir, tc.sysHyp, tc.dtComp); got != tc.wantVM {
-				t.Fatalf("isGuestVM = %v, want %v", got, tc.wantVM)
-			}
-		})
-	}
-
-	prereqErr := kvmHostPrereqs()
-	tests := []struct {
-		name                          string
-		cpuinfo, dev, dmi, sysHyp, dt string
-		wantSkip                      bool
-	}{
-		{"bare metal", metal, dev, metalDMI, absent, dtMetal, false},
-		{"arm64 bare metal", arm, dev, metalDMI, absent, dtMetal, false},
-		{"aws ec2 bare metal", arm, dev, ec2MetalDMI, absent, absent, false},
-		{"x86 guest vm", guest, dev, metalDMI, absent, absent, true},
-		{"arm64 dmi vm", arm, dev, vmDMI, absent, absent, true},
-		{"arm64 dt vm", arm, dev, absent, absent, dtVM, true},
-		{"missing device", metal, absent, metalDMI, absent, absent, true},
-		{"read-only device", metal, roDev, metalDMI, absent, absent, os.Geteuid() != 0},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			wantSkip := tc.wantSkip || prereqErr != nil
-			err := kvmAutoEligible(tc.cpuinfo, tc.dev, tc.dmi, tc.sysHyp, tc.dt)
-			if got := errors.Is(err, errKVMSkipped); got != wantSkip {
-				t.Fatalf("kvmAutoEligible = %v, want skip=%v (prereqErr=%v)", err, wantSkip, prereqErr)
-			}
-		})
-	}
-}
+const (
+	kvmLockdownChildEnv     = "GVX_TEST_KVM_LOCKDOWN_CHILD"
+	kvmDeferredTrapChildEnv = "GVX_TEST_KVM_DEFERRED_TRAP_CHILD"
+	kvmDeferredTrapCacheEnv = "GVX_TEST_KVM_DEFERRED_TRAP_CACHE"
+	kvmRequireEnv           = "GVX_E2E_REQUIRE_KVM"
+)
 
 func TestKVMStateCacheTransitions(t *testing.T) {
 	sharedKVMState.mu.Lock()
 	savedState := sharedKVMState.state
 	savedPlat := sharedKVMState.plat
 	savedErr := sharedKVMState.err
-	savedKnown := sharedKVMState.guestVMKnown
-	savedGuestVM := sharedKVMState.guestVM
 	sharedKVMState.mu.Unlock()
 	t.Cleanup(func() {
 		sharedKVMState.mu.Lock()
 		sharedKVMState.state = savedState
 		sharedKVMState.plat = savedPlat
 		sharedKVMState.err = savedErr
-		sharedKVMState.guestVMKnown = savedKnown
-		sharedKVMState.guestVM = savedGuestVM
 		sharedKVMState.mu.Unlock()
 	})
 
 	// Failed KVM init must never poison probeKVMInfo to report available.
+	wantErr := errors.New("synthetic open /dev/kvm: no such file")
 	sharedKVMState.mu.Lock()
 	sharedKVMState.state = kvmStateFailed
 	sharedKVMState.plat = nil
-	sharedKVMState.err = errors.New("synthetic open /dev/kvm: no such file")
-	sharedKVMState.guestVMKnown = true
-	sharedKVMState.guestVM = false
+	sharedKVMState.err = wantErr
 	sharedKVMState.mu.Unlock()
 
-	if avail, def, detail := probeKVMInfo(); avail || def || !strings.Contains(detail, "synthetic") {
-		t.Fatalf("probeKVMInfo(failed) = (%v, %v, %q), want (false, false, synthetic)", avail, def, detail)
+	if avail, detail := probeKVMInfo(); avail || !strings.Contains(detail, "synthetic") {
+		t.Fatalf("probeKVMInfo(failed) = (%v, %q), want (false, synthetic)", avail, detail)
 	}
-	if _, _, err := openKVMAuto(); !errors.Is(err, errKVMSkipped) {
-		t.Fatalf("openKVMAuto(failed) = %v, want errKVMSkipped", err)
+	if _, _, err := openKVM(true); !errors.Is(err, wantErr) {
+		t.Fatalf("openKVM(failed) = %v, want cached error", err)
 	}
 
-	// Ready KVM init on bare metal reuses cached state without touching host files.
+	// Ready KVM init reuses cached state without touching host files.
 	sharedKVMState.mu.Lock()
 	sharedKVMState.state = kvmStateReady
 	sharedKVMState.plat = nil
 	sharedKVMState.err = nil
-	sharedKVMState.guestVMKnown = true
-	sharedKVMState.guestVM = false
 	sharedKVMState.mu.Unlock()
 
-	if avail, def, _ := probeKVMInfo(); !avail || !def {
-		t.Fatalf("probeKVMInfo(ready bare metal) = (%v, %v), want (true, true)", avail, def)
+	if avail, detail := probeKVMInfo(); !avail || detail != "available" {
+		t.Fatalf("probeKVMInfo(ready) = (%v, %q), want (true, \"available\")", avail, detail)
 	}
-	if _, name, err := openKVMAuto(); err != nil || name != string(PlatformKVM) {
-		t.Fatalf("openKVMAuto(ready bare metal) = (%q, %v), want (kvm, nil)", name, err)
-	}
-
-	// Ready KVM init inside a guest VM still keeps autoDefault=false and skips auto.
-	sharedKVMState.mu.Lock()
-	sharedKVMState.guestVM = true
-	sharedKVMState.mu.Unlock()
-
-	if avail, def, _ := probeKVMInfo(); !avail || def {
-		t.Fatalf("probeKVMInfo(ready guest VM) = (%v, %v), want (true, false)", avail, def)
-	}
-	if _, _, err := openKVMAuto(); !errors.Is(err, errKVMSkipped) {
-		t.Fatalf("openKVMAuto(ready guest VM) = %v, want errKVMSkipped", err)
+	if _, name, err := openKVM(true); err != nil || name != string(PlatformKVM) {
+		t.Fatalf("openKVM(ready) = (%q, %v), want (kvm, nil)", name, err)
 	}
 }
 
-// TestKVMProbesDoNotTriggerSIGSYSUnderHostLockdown verifies that calling
-// openKVM, openKVMAuto, and probeKVMInfo after hostlockdown.Apply never calls
-// SYS_FACCESSAT or triggers SIGSYS under the strict Linux seccomp allowlist,
-// both before and after a cached KVM initialization.
+// TestKVMProbesDoNotTriggerSIGSYSUnderHostLockdown verifies that openKVM and
+// probeKVMInfo never open /dev/kvm or trigger SIGSYS after hostlockdown.Apply.
+// It verifies both uninitialized and cached KVM state.
 func TestKVMProbesDoNotTriggerSIGSYSUnderHostLockdown(t *testing.T) {
 	if os.Getenv(kvmLockdownChildEnv) == "1" {
 		st, err := applyHostfsTestLockdownOpts(hostlockdown.Options{})
@@ -211,27 +109,25 @@ func TestKVMProbesDoNotTriggerSIGSYSUnderHostLockdown(t *testing.T) {
 		}
 
 		// Uninitialized under lockdown: zero host opens, fail closed cleanly.
-		if _, _, err := openKVMAuto(); !errors.Is(err, errKVMSkipped) {
-			t.Fatalf("openKVMAuto under lockdown = %v, want errKVMSkipped", err)
+		if _, _, err := openKVM(true); !errors.Is(err, ErrPlatformUnavailable) {
+			t.Fatalf("openKVM(true) under lockdown = %v, want ErrPlatformUnavailable", err)
 		}
-		if _, _, err := openKVM(); !errors.Is(err, ErrPlatformUnavailable) {
-			t.Fatalf("openKVM under lockdown = %v, want ErrPlatformUnavailable", err)
+		if _, _, err := openKVM(false); !errors.Is(err, ErrPlatformUnavailable) {
+			t.Fatalf("openKVM(false) under lockdown = %v, want ErrPlatformUnavailable", err)
 		}
-		if avail, def, _ := probeKVMInfo(); avail || def {
-			t.Fatalf("probeKVMInfo under lockdown = (avail=%v, default=%v), want (false, false)", avail, def)
+		if avail, _ := probeKVMInfo(); avail {
+			t.Fatalf("probeKVMInfo under lockdown = true, want false")
 		}
 
 		// Cached ready state under lockdown: zero host opens, reuses cached state.
 		sharedKVMState.mu.Lock()
 		sharedKVMState.state = kvmStateReady
-		sharedKVMState.guestVMKnown = true
-		sharedKVMState.guestVM = false
 		sharedKVMState.mu.Unlock()
-		if _, name, err := openKVMAuto(); err != nil || name != string(PlatformKVM) {
-			t.Fatalf("openKVMAuto(cached ready under lockdown) = (%q, %v), want (kvm, nil)", name, err)
+		if _, name, err := openKVM(true); err != nil || name != string(PlatformKVM) {
+			t.Fatalf("openKVM(cached ready under lockdown) = (%q, %v), want (kvm, nil)", name, err)
 		}
-		if avail, def, _ := probeKVMInfo(); !avail || !def {
-			t.Fatalf("probeKVMInfo(cached ready under lockdown) = (%v, %v), want (true, true)", avail, def)
+		if avail, _ := probeKVMInfo(); !avail {
+			t.Fatalf("probeKVMInfo(cached ready under lockdown) = false, want true")
 		}
 		return
 	}
@@ -240,7 +136,9 @@ func TestKVMProbesDoNotTriggerSIGSYSUnderHostLockdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	cmd := exec.Command(exe, "-test.v", "-test.run=^TestKVMProbesDoNotTriggerSIGSYSUnderHostLockdown$")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.v", "-test.run=^TestKVMProbesDoNotTriggerSIGSYSUnderHostLockdown$")
 	cmd.Env = append(os.Environ(), kvmLockdownChildEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -248,7 +146,7 @@ func TestKVMProbesDoNotTriggerSIGSYSUnderHostLockdown(t *testing.T) {
 	}
 }
 
-func TestProbeSystemInfoLinuxIncludesKVMDetail(t *testing.T) {
+func TestProbeSystemInfoLinuxDefaultsToSystrapAndReportsKVMDetail(t *testing.T) {
 	info, err := ProbeSystemInfoWithOptions(SystemInfoOptions{CacheDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("ProbeSystemInfoWithOptions: %v", err)
@@ -256,7 +154,327 @@ func TestProbeSystemInfoLinuxIncludesKVMDetail(t *testing.T) {
 	if _, ok := info.BackendDetails[string(PlatformKVM)]; !ok {
 		t.Fatalf("BackendDetails missing %q: %+v", PlatformKVM, info.BackendDetails)
 	}
-	if info.DefaultBackend == string(PlatformKVM) && !slices.Contains(info.AvailableBackends, string(PlatformKVM)) {
-		t.Fatalf("DefaultBackend is kvm but AvailableBackends=%v omits kvm", info.AvailableBackends)
+	if info.DefaultBackend == string(PlatformKVM) {
+		t.Fatalf("DefaultBackend = %q on Linux, want systrap (or unavailable when systrap fails)", info.DefaultBackend)
+	}
+	if slices.Contains(info.AvailableBackends, string(PlatformSystrap)) && info.DefaultBackend != string(PlatformSystrap) {
+		t.Fatalf("DefaultBackend = %q when systrap is available, want %q", info.DefaultBackend, PlatformSystrap)
+	}
+}
+
+// TestKVMDeferredMmapSeccompRuleOrder executes the merged BPF filter for KVM
+// host lockdown to verify rule precedence. PROT_EXEC stays denied even with
+// MAP_DENYWRITE, untrapped non-exec mmap traps, and MAP_DENYWRITE passes.
+func TestKVMDeferredMmapSeccompRuleOrder(t *testing.T) {
+	compileKVMFilter := func(t *testing.T, trapRule seccomp.RuleSet) (bpf.Program, linux.BPFAction) {
+		t.Helper()
+		opt := config.Options{
+			Platform:     (*kvm.KVM)(nil).SeccompInfo(),
+			HostFS:       config.HostFSNone,
+			ControllerFD: math.MaxUint32,
+			ProcSelfFD:   math.MaxUint32,
+			CgoEnabled:   cgoBuild,
+		}
+		rules, denyRules := config.Rules(opt)
+		rules.Merge(embedderRules(Config{}, false, false))
+		prog := buildSyscallFilterProgram(rules, denyRules, trapRule, config.SeccompOptions(opt))
+		insns, _, err := prog.Build()
+		if err != nil {
+			t.Fatalf("seccomp Program.Build: %v", err)
+		}
+		compiled, err := bpf.Compile(insns, true)
+		if err != nil {
+			t.Fatalf("bpf.Compile: %v", err)
+		}
+		wantDeny := linux.SECCOMP_RET_KILL_PROCESS
+		if seccompLogOnly {
+			wantDeny = linux.SECCOMP_RET_LOG
+		}
+		return compiled, wantDeny
+	}
+
+	execMmap := func(t *testing.T, compiled bpf.Program, prot, flags uint64) linux.BPFAction {
+		t.Helper()
+		data := linux.SeccompData{
+			Nr:   unix.SYS_MMAP,
+			Arch: testAuditArch(t),
+			Args: [6]uint64{0, 4096, prot, flags, ^uint64(0), 0},
+		}
+		buf := make([]byte, data.SizeBytes())
+		data.MarshalUnsafe(buf)
+		ret, err := bpf.Exec[bpf.NativeEndian](compiled, buf)
+		if err != nil {
+			t.Fatalf("bpf.Exec(SYS_MMAP): %v", err)
+		}
+		return linux.BPFAction(ret)
+	}
+
+	t.Run("with_mmap_trap", func(t *testing.T) {
+		trapRule := mmapfilter.Program(nil).RuleSets[0]
+		compiled, wantDeny := compileKVMFilter(t, trapRule)
+		cases := []struct {
+			name  string
+			prot  uint64
+			flags uint64
+			want  linux.BPFAction
+		}{
+			{"rw anon traps", unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS, linux.SECCOMP_RET_TRAP},
+			{"prot_none noreserve traps", unix.PROT_NONE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_NORESERVE, linux.SECCOMP_RET_TRAP},
+			{"rw anon with MAP_DENYWRITE allows", unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_DENYWRITE, linux.SECCOMP_RET_ALLOW},
+			{"prot_exec denied", unix.PROT_READ | unix.PROT_EXEC, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS, wantDeny},
+			{"prot_exec with MAP_DENYWRITE still denied", unix.PROT_READ | unix.PROT_EXEC, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_DENYWRITE, wantDeny},
+		}
+		for _, tc := range cases {
+			if got := execMmap(t, compiled, tc.prot, tc.flags); got != tc.want {
+				t.Errorf("%s: BPF action = %#x, want %#x", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("without_mmap_trap", func(t *testing.T) {
+		compiled, wantDeny := compileKVMFilter(t, seccomp.RuleSet{})
+		if got := execMmap(t, compiled, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS); got != linux.SECCOMP_RET_ALLOW {
+			t.Errorf("rw anon without trap = %#x, want SECCOMP_RET_ALLOW", got)
+		}
+		if got := execMmap(t, compiled, unix.PROT_READ|unix.PROT_EXEC, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS); got != wantDeny {
+			t.Errorf("prot_exec without trap = %#x, want %#x", got, wantDeny)
+		}
+	})
+}
+
+const kvmTestSlotMapLen = 64 << 10
+
+func currentSharedKVM() *kvm.KVM {
+	sharedKVMState.mu.Lock()
+	defer sharedKVMState.mu.Unlock()
+	return sharedKVMState.plat
+}
+
+// mapUnmappedKVMSlot finds an unmapped KVM fault block, maps 64 KiB into it
+// with MAP_FIXED_NOREPLACE and MAP_POPULATE, and returns the mapped address.
+func mapUnmappedKVMSlot(plat *kvm.KVM) (uintptr, error) {
+	var minAddr uintptr
+	for range 16 {
+		hint, ok := plat.UnmappedVirtualHint(minAddr)
+		if !ok {
+			return 0, errors.New("no unmapped KVM fault block available")
+		}
+		if plat.HasMappedVirtualAddr(hint) {
+			return 0, fmt.Errorf("HasMappedVirtualAddr(%#x) = true before mmap, want false", hint)
+		}
+		addr, _, errno := unix.Syscall6(
+			unix.SYS_MMAP,
+			hint,
+			kvmTestSlotMapLen,
+			unix.PROT_READ|unix.PROT_WRITE,
+			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_FIXED_NOREPLACE|unix.MAP_POPULATE,
+			^uintptr(0),
+			0,
+		)
+		if errno == unix.EEXIST {
+			minAddr = hint + 1
+			continue
+		}
+		if errno != 0 {
+			return 0, fmt.Errorf("mmap(hint=%#x): %w", hint, errno)
+		}
+		if addr != hint {
+			_, _, _ = unix.Syscall(unix.SYS_MUNMAP, addr, kvmTestSlotMapLen, 0)
+			return 0, fmt.Errorf("mmap(hint=%#x) returned %#x", hint, addr)
+		}
+		return addr, nil
+	}
+	return 0, errors.New("exhausted candidate unmapped KVM slots after EEXIST collisions")
+}
+
+type kvmPreLockdownProbeExtension struct {
+	helperExe      string
+	expectDeferred bool
+	gapAddr        uintptr
+}
+
+func (*kvmPreLockdownProbeExtension) Name() string                 { return "kvm-prelockdown-probe" }
+func (*kvmPreLockdownProbeExtension) Validate(ValidationEnv) error { return nil }
+
+func (e *kvmPreLockdownProbeExtension) OpenPreLockdown(ctx context.Context, env PreLockdownEnv) (BoundExtension, error) {
+	if env.PlatformName != string(PlatformKVM) {
+		return nil, fmt.Errorf("unexpected platform %q, want kvm", env.PlatformName)
+	}
+	hp, err := env.SpawnHelper(ctx, HelperSpec{
+		Name: "kvm-probe-helper",
+		Path: e.helperExe,
+		Args: []string{"-test.run=^$"},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("SpawnHelper after openPlatform(kvm): %w", err)
+	}
+	if err := hp.Wait(); err != nil {
+		return nil, fmt.Errorf("pre-lockdown helper failed (possible SIGSYS): %w", err)
+	}
+	plat := currentSharedKVM()
+	if plat == nil {
+		return nil, errors.New("shared KVM platform not initialized")
+	}
+	if e.expectDeferred {
+		// Allocate a host VMA inside an unmapped 8 GiB block between
+		// openPlatform and hostlockdown.Apply. It must stay unmapped until
+		// SealWithMmapTrap reads the pre-opened /proc/self/maps descriptor.
+		gapAddr, err := mapUnmappedKVMSlot(plat)
+		if err != nil {
+			return nil, fmt.Errorf("pre-lockdown gap mmap: %w", err)
+		}
+		if plat.HasMappedVirtualAddr(gapAddr) {
+			_, _, _ = unix.Syscall(unix.SYS_MUNMAP, gapAddr, kvmTestSlotMapLen, 0)
+			return nil, fmt.Errorf("gap VMA %#x mapped before hostlockdown.Apply (unexpected pre-lockdown trap)", gapAddr)
+		}
+		e.gapAddr = gapAddr
+		return &kvmPreLockdownProbeBound{rawAddr: gapAddr}, nil
+	}
+
+	if hint, ok := plat.UnmappedVirtualHint(0); ok {
+		return nil, fmt.Errorf("full-mapped KVM unexpectedly reported unmapped slot at %#x", hint)
+	}
+	mapping, err := unix.Mmap(-1, 0, kvmTestSlotMapLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	if err != nil {
+		return nil, fmt.Errorf("pre-lockdown gap mmap: %w", err)
+	}
+	mapping[0] = 0x5a
+	gapAddr := uintptr(unsafe.Pointer(&mapping[0]))
+	if !plat.HasMappedVirtualAddr(gapAddr) {
+		_ = unix.Munmap(mapping)
+		return nil, fmt.Errorf("full-mapped KVM did not cover gap VMA %#x", gapAddr)
+	}
+	e.gapAddr = gapAddr
+	return &kvmPreLockdownProbeBound{mapping: mapping}, nil
+}
+
+type kvmPreLockdownProbeBound struct {
+	rawAddr uintptr
+	mapping []byte
+}
+
+func (*kvmPreLockdownProbeBound) NeedsHelperSpawn() bool                         { return true }
+func (*kvmPreLockdownProbeBound) LockdownRequirements() ExtensionLockdown        { return ExtensionLockdown{} }
+func (*kvmPreLockdownProbeBound) CheckpointPolicy() CheckpointPolicy             { return CheckpointUnsupported }
+func (*kvmPreLockdownProbeBound) SysfsTopologies() []sys.TopologyAddition        { return nil }
+func (*kvmPreLockdownProbeBound) AttachKernel(context.Context, *KernelEnv) error { return nil }
+func (*kvmPreLockdownProbeBound) AbortPending()                                  {}
+func (*kvmPreLockdownProbeBound) Inspect() (json.RawMessage, error)              { return nil, nil }
+func (*kvmPreLockdownProbeBound) Stats() (json.RawMessage, error)                { return nil, nil }
+
+func (b *kvmPreLockdownProbeBound) Close(bool) error {
+	if b.rawAddr != 0 {
+		addr := b.rawAddr
+		b.rawAddr = 0
+		if _, _, errno := unix.Syscall(unix.SYS_MUNMAP, addr, kvmTestSlotMapLen, 0); errno != 0 {
+			return errno
+		}
+	}
+	if b.mapping != nil {
+		err := unix.Munmap(b.mapping)
+		b.mapping = nil
+		return err
+	}
+	return nil
+}
+
+// TestKVMDeferredMmapHelperAndTrap runs a locked-down KVM sandbox in a child
+// process. It verifies pre-lockdown helper spawning without SIGSYS and guest
+// ELF execution. On amd64 !cgo, it verifies gap VMA mapping from
+// /proc/self/maps and post-lockdown SYS_MMAP trapping into a new 8 GiB slot.
+// On cgo and arm64, it verifies eager full-space mapping.
+func TestKVMDeferredMmapHelperAndTrap(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("extra_filters_race.go widens SYS_CLONE under -race, which fails hostlockdown.Apply's clone probe")
+	}
+	if os.Getenv(kvmDeferredTrapChildEnv) == "1" {
+		elfData, err := testelf.BuildGuestELF64(runtime.GOARCH, 0, "kvm-trap-ok\n")
+		if err != nil {
+			t.Fatalf("BuildGuestELF64: %v", err)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		expectDeferred := runtime.GOARCH == "amd64" && !cgoBuild
+		probeExt := &kvmPreLockdownProbeExtension{
+			helperExe:      exe,
+			expectDeferred: expectDeferred,
+		}
+		var out, errBuf bytes.Buffer
+		sb, err := New(ctx, Config{
+			Platform:    PlatformKVM,
+			NetworkMode: NetModeNone,
+			OCICacheDir: os.Getenv(kvmDeferredTrapCacheEnv),
+			ELFBytes:    elfData,
+			Stdout:      &out,
+			Stderr:      &errBuf,
+			Extensions:  []Extension{probeExt},
+		})
+		if err != nil {
+			t.Fatalf("gvx.New(kvm, lockdown, pre-lockdown helper): %v", err)
+		}
+		defer func() { _ = sb.Close() }()
+
+		plat := currentSharedKVM()
+		if plat == nil {
+			t.Fatal("shared KVM platform nil after New")
+		}
+		if expectDeferred {
+			if !plat.HasMappedVirtualAddr(probeExt.gapAddr) {
+				t.Fatalf("pre-lockdown gap VMA %#x was not mapped into KVM by SealWithMmapTrap", probeExt.gapAddr)
+			}
+			postAddr, err := mapUnmappedKVMSlot(plat)
+			if err != nil {
+				t.Fatalf("post-lockdown unmapped slot mmap: %v", err)
+			}
+			defer func() { _, _, _ = unix.Syscall(unix.SYS_MUNMAP, postAddr, kvmTestSlotMapLen, 0) }()
+			if !plat.HasMappedVirtualAddr(postAddr) {
+				t.Fatalf("post-lockdown mmap at %#x was not mapped into KVM by SECCOMP_RET_TRAP", postAddr)
+			}
+		} else {
+			if hint, ok := plat.UnmappedVirtualHint(0); ok {
+				t.Fatalf("full-mapped KVM reported unmapped slot at %#x on arch=%s cgo=%v", hint, runtime.GOARCH, cgoBuild)
+			}
+			postMap, err := unix.Mmap(-1, 0, kvmTestSlotMapLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+			if err != nil {
+				t.Fatalf("post-lockdown mmap: %v", err)
+			}
+			postMap[0] = 0xa5
+			if err := unix.Munmap(postMap); err != nil {
+				t.Fatalf("post-lockdown munmap: %v", err)
+			}
+		}
+
+		code, err := sb.Run(ctx)
+		if err != nil || code != 0 || out.String() != "kvm-trap-ok\n" {
+			t.Fatalf("sb.Run = (code=%d out=%q err=%v stderr=%q), want (0, %q, nil)", code, out.String(), err, errBuf.String(), "kvm-trap-ok\n")
+		}
+		return
+	}
+
+	avail, detail := probeKVMInfo()
+	if !avail {
+		if os.Getenv(kvmRequireEnv) == "1" {
+			t.Fatalf("kvm unavailable although %s=1 (%s)", kvmRequireEnv, detail)
+		}
+		t.Skipf("kvm unavailable: %s", detail)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cacheDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.v", "-test.run=^TestKVMDeferredMmapHelperAndTrap$")
+	cmd.Env = append(os.Environ(), kvmDeferredTrapChildEnv+"=1", kvmDeferredTrapCacheEnv+"="+cacheDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("deferred KVM trap child failed: %v\n%s", err, out)
 	}
 }

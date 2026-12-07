@@ -24,15 +24,10 @@ import (
 )
 
 // openKVM reports that the KVM backend runs on Linux only.
-func openKVM() (platform.Platform, string, error) {
+func openKVM(bool) (platform.Platform, string, error) {
 	return nil, "", fmt.Errorf("%w: the %q backend runs on linux, not %s", ErrPlatformUnavailable, PlatformKVM, runtime.GOOS)
 }
 
-// openKVMAuto skips KVM off Linux.
-func openKVMAuto() (platform.Platform, string, error) {
-	return nil, "", fmt.Errorf("%w: no kvm on %s", errKVMSkipped, runtime.GOOS)
-}
-
-func probeKVMInfo() (available bool, autoDefault bool, detail string) {
-	return false, false, fmt.Sprintf("unsupported on %s", runtime.GOOS)
+func probeKVMInfo() (available bool, detail string) {
+	return false, fmt.Sprintf("unsupported on %s", runtime.GOOS)
 }

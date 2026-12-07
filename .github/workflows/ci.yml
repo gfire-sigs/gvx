@@ -272,7 +272,9 @@ jobs:
         env:
           CGO_ENABLED: "1"
           GVX_E2E_REQUIRE_KVM: "1"
-        run: go test -count=1 -run '^TestE2EKVMBackend$' ./e2e/
+        run: |
+          go test -count=1 -run '^TestKVMDeferredMmapHelperAndTrap$' ./pkg/gvx/
+          go test -count=1 -run '^TestE2EKVMBackend$' ./e2e/
       # A hosted runner has 4 KB pages. The variable runs the sub-block layer
       # of a 16 KB host (Android) under the guest probes.
       - name: Test the systrap sub-block layer
