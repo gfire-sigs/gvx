@@ -58,6 +58,7 @@ type NeighborGCThresholds struct {
 	Thresh1, Thresh2, Thresh3 int32
 }
 
+// DefaultNeighborGCThresholds returns the default thresholds for a neighbor table.
 func DefaultNeighborGCThresholds() NeighborGCThresholds {
 	return NeighborGCThresholds{DefaultNeighborGCThresh1, DefaultNeighborGCThresh2, DefaultNeighborGCThresh3}
 }

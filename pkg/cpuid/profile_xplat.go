@@ -63,6 +63,7 @@ func ProfileNames() []string {
 // ProfileError reports the features that a profile requires and a FeatureSet
 // lacks.
 type ProfileError struct {
+	// Profile is the name of the profile.
 	Profile string
 	// Missing lists the absent features by their /proc/cpuinfo names.
 	Missing []string

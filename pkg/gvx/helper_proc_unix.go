@@ -84,6 +84,7 @@ func (h *HelperProcess) Name() string {
 	return h.name
 }
 
+// PID returns the OS process identifier of the helper.
 func (h *HelperProcess) PID() int {
 	if h == nil {
 		return 0

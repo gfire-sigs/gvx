@@ -746,7 +746,7 @@ func (fs *filesystem) BoundEndpointAt(ctx context.Context, rp *vfs.ResolvingPath
 	if err != nil {
 		return nil, err
 	}
-	if err := d.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
+	if err := d.checkBoundEndpointPermissions(rp.Credentials()); err != nil {
 		return nil, err
 	}
 	layerVD := d.topLayer()
@@ -801,6 +801,9 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 		if old.isDir() {
 			return linuxerr.EPERM
 		}
+		if err := old.checkLinkPermissions(rp.Credentials()); err != nil {
+			return err
+		}
 		if err := old.copyUpLocked(ctx); err != nil {
 			return err
 		}
@@ -816,7 +819,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			}
 		}
 		createCreds := parent.credsForCreate(rp.Credentials(), parent.isSGIDSet())
-		if err := vfsObj.LinkAt(ctx, createCreds, &vfs.PathOperation{
+		if err := vfsObj.LinkAt(old.scratchUpperCtx(ctx), createCreds, &vfs.PathOperation{
 			Root:  old.upperVD,
 			Start: old.upperVD,
 		}, &newpop); err != nil {
@@ -911,7 +914,9 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 				return err
 			}
 		}
-		createCreds := parent.credsForCreate(rp.Credentials(), parent.isSGIDSet())
+		sgidSet := parent.isSGIDSet()
+		createCreds := parent.credsForCreate(rp.Credentials(), sgidSet)
+		opts.Mode = parent.scratchCreateMode(rp.Credentials(), opts.Mode, sgidSet)
 		if err := vfsObj.MknodAt(ctx, createCreds, &pop, &opts); err != nil {
 			if haveUpperWhiteout {
 				fs.cleanupRecreateWhiteout(ctx, vfsObj, &pop)
@@ -1071,9 +1076,13 @@ func (d *dentry) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath
 	}
 	defer rp.Mount().EndWrite()
 	if opts.Flags&linux.O_TRUNC != 0 {
-		return d.copyUpForTruncateLocked(ctx)
+		if err := d.copyUpForTruncateLocked(ctx); err != nil {
+			return err
+		}
+	} else if err := d.copyUpForWriteLocked(ctx); err != nil {
+		return err
 	}
-	return d.copyUpForWriteLocked(ctx)
+	return d.scratchClearPrivsOnWriteOpen(ctx, rp.Credentials())
 }
 
 // Preconditions: If vfs.AccessTypesForOpenFlags(opts).MayWrite() and d is not a
@@ -1147,10 +1156,11 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
 		}
 	}
 	// Create the file on the upper layer, and get an FD representing it.
-	createCreds := parent.credsForCreate(creds, parent.isSGIDSet())
+	sgidSet := parent.isSGIDSet()
+	createCreds := parent.credsForCreate(creds, sgidSet)
 	upperFD, err := vfsObj.OpenAt(ctx, createCreds, &pop, &vfs.OpenOptions{
 		Flags: opts.Flags&^vfs.FileCreationFlags | linux.O_CREAT | linux.O_EXCL,
-		Mode:  opts.Mode,
+		Mode:  parent.scratchCreateMode(creds, opts.Mode, sgidSet),
 	})
 	if err != nil {
 		if haveUpperWhiteout {
@@ -1808,8 +1818,7 @@ func (d *dentry) isNoopChown(opts *vfs.SetStatOptions) bool {
 
 // Preconditions: d.fs.renameMu must be held for reading, and the caller must hold a reference on d.
 func (d *dentry) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
-	mode := linux.FileMode(d.mode.Load())
-	if err := vfs.CheckSetStat(ctx, rp.Credentials(), &opts, mode, d.accessACL.Load(), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load())); err != nil {
+	if err := d.checkSetStat(ctx, rp.Credentials(), &opts); err != nil {
 		return err
 	}
 	if opts.NeedWritePerm {
@@ -2204,7 +2213,7 @@ func (fs *filesystem) setXattrLocked(ctx context.Context, d *dentry, mnt *vfs.Mo
 	// Notably, we use the caller's creds here rather than the filesystem's creds,
 	// since setting some xattrs includes additional UID/GID and userns-related checks
 	// and translations.
-	return vfsObj.SetXattrAt(ctx, creds, &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, opts)
+	return vfsObj.SetXattrAt(ctx, d.scratchXattrUpperCreds(creds, opts.Name), &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, opts)
 }
 
 // RemoveXattrAt implements vfs.FilesystemImpl.RemoveXattrAt.
@@ -2257,7 +2266,7 @@ func (fs *filesystem) removeXattrLocked(ctx context.Context, d *dentry, mnt *vfs
 		return err
 	}
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
-	return vfsObj.RemoveXattrAt(ctx, creds, &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, name)
+	return vfsObj.RemoveXattrAt(ctx, d.scratchXattrUpperCreds(creds, name), &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, name)
 }
 
 // GetPosixACLAt implements vfs.FilesystemImpl.GetPosixACLAt.

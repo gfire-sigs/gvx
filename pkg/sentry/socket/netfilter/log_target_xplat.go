@@ -51,6 +51,7 @@ import (
 // Sentry. Ref: struct ipt_log_info in
 // include/uapi/linux/netfilter_ipv4/ipt_LOG.h.
 
+// LogTargetName is the name of the LOG target.
 const LogTargetName = "LOG"
 
 const (

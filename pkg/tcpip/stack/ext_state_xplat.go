@@ -194,6 +194,7 @@ func (s *Stack) finishExtLoad() {
 	}
 }
 
+// ExtensionState returns the extension value stored under key for s.
 func (s *Stack) ExtensionState(key string) (any, bool) {
 	if s == nil {
 		return nil, false

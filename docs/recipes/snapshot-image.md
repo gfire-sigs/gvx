@@ -21,7 +21,7 @@ UID `65532` owns the three paths and runs `rungvx`. The restore reads the cache 
 
 ## 2. Building and Running an Image
 
-This snapshot image serves HTTP on guest port `8080`. Building it requires Go, Docker, and a `linux/amd64` or `linux/arm64` host of the same kind as the hosts that will run the image.
+The example below builds a snapshot image serving HTTP on guest port `8080`. Building it requires Go, Docker, and a `linux/amd64` or `linux/arm64` host of the same kind as the hosts that will run the image.
 
 1. Build a static `rungvx` and the builder from the repository root.
 
@@ -100,7 +100,7 @@ A published port accepts host connections before the guest listens. For this rea
 | Platform scope | `linux/amd64` and `linux/arm64` with the `systrap` backend. |
 | `rungvx` binary | The image runs the binary that saved the bundle. Rebuild the image for each new `rungvx` version. |
 | Host | Host OS, architecture, backend, and user address holes must equal the values of the build host. |
-| CPU features | The restore host must offer every CPU feature of the build host. Build on the oldest CPU model of the fleet. |
+| CPU features | The restore host must offer every CPU feature of the build host. Build on the oldest CPU model of the fleet, or pin a portable profile with `-run-arg=--cpu-profile=...` ([CLI reference](../cli.md#416-cpu-profiles---cpu-profile)). |
 | CPU count | The restore host must have at least `-cpus` CPUs. |
 | Layers and mounts | Layer digests, mounts, and the network mode must equal the values of the warm-up boot. |
 | Connections | The guest listeners survive. The application must open its connections to other hosts again. |

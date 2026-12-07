@@ -56,11 +56,15 @@ const (
 	// It runs on Windows and Linux. macOS runs on Hypervisor.framework only, so
 	// New returns ErrPlatformUnavailable there.
 	PlatformSystrap PlatformType = "systrap"
+	// PlatformKVM selects the upstream gVisor KVM platform on Linux. It needs
+	// read and write access to /dev/kvm and performs best on bare metal.
+	PlatformKVM PlatformType = "kvm"
 )
 
 // NetworkMode selects the Netstack egress backend.
 type NetworkMode string
 
+// NetMode is an alias for NetworkMode.
 type NetMode = NetworkMode
 
 const (
@@ -75,10 +79,14 @@ const (
 	// networking blocked under host lockdown.
 	NetModeLink NetworkMode = "link"
 
-	NetworkNAT       = NetModeNAT
+	// NetworkNAT is an alias for NetModeNAT.
+	NetworkNAT = NetModeNAT
+	// NetworkWireGuard is an alias for NetModeWireGuard.
 	NetworkWireGuard = NetModeWireGuard
-	NetworkNone      = NetModeNone
-	NetworkLink      = NetModeLink
+	// NetworkNone is an alias for NetModeNone.
+	NetworkNone = NetModeNone
+	// NetworkLink is an alias for NetModeLink.
+	NetworkLink = NetModeLink
 )
 
 // UnixForward specifies a reverse Unix stream socket forward from a listening
@@ -274,7 +282,7 @@ var ErrInvalidConfig = errors.New("gvx: invalid configuration")
 
 // Config configures a gvx Sandbox instance.
 type Config struct {
-	// Platform selects the execution backend ("auto", "whpx", "hvf", or "systrap").
+	// Platform selects the execution backend ("auto", "whpx", "hvf", "kvm", or "systrap").
 	Platform PlatformType
 
 	// AllowUnconfinedSystrap permits PlatformAuto on Windows to fall back to
@@ -706,7 +714,7 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 		}
 	}
 	switch c.Platform {
-	case PlatformAuto, PlatformWHPX, PlatformHVF, PlatformSystrap:
+	case PlatformAuto, PlatformWHPX, PlatformHVF, PlatformSystrap, PlatformKVM:
 	default:
 		return fmt.Errorf("%w: unsupported platform %q", ErrInvalidConfig, c.Platform)
 	}
@@ -719,7 +727,7 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.Architecture != runtime.GOARCH {
 		if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-			return fmt.Errorf("%w: guest architecture %s cannot run on a %s Linux host: the upstream systrap platform runs only the host architecture", ErrInvalidConfig, c.Architecture, runtime.GOARCH)
+			return fmt.Errorf("%w: guest architecture %s cannot run on a %s Linux host: the upstream kvm and systrap platforms run only the host architecture", ErrInvalidConfig, c.Architecture, runtime.GOARCH)
 		}
 		if c.Platform != PlatformSystrap {
 			return fmt.Errorf("%w: guest architecture %s needs -platform=systrap on a %s host: the hardware backends run only the host architecture", ErrInvalidConfig, c.Architecture, runtime.GOARCH)

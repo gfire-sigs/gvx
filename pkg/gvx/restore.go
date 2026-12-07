@@ -45,12 +45,14 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
+// RestoreOptions configures a Restore call.
 type RestoreOptions struct {
 	// Dir is the host directory containing manifest.json, state.img,
 	// pages.meta, and pages.img.
 	Dir string
 }
 
+// ErrCheckpointManifest reports a checkpoint manifest validation failure.
 var ErrCheckpointManifest = errors.New("gvx: invalid checkpoint manifest")
 
 type nopCloseReaderAt struct {
@@ -321,6 +323,11 @@ func prepareRestoreConfigMounts(cfg *Config, m CheckpointManifest) (map[string]b
 			}
 		} else if cm.SizeBytes > 0 {
 			return nil, fmt.Errorf("%w: mount %q has no saved volume limit in checkpoint bundle, cannot set size=%d on restore", ErrCheckpointManifest, cm.GuestPath, cm.SizeBytes)
+		} else if bm.Type == MountOverlay && bm.ReadOnly && bm.BackingReadOnly != nil && !*bm.BackingReadOnly {
+			if cm.Kind == MountOverlay && !cm.ReadOnly {
+				restoreBackingRO[cm.GuestPath] = false
+				cm.ReadOnly = true
+			}
 		}
 	}
 	if inherited {
@@ -449,6 +456,7 @@ func (s *Sandbox) validateManifestMounts(bundleMounts []ManifestMount) error {
 			return fmt.Errorf("%w: mounts mismatch: config has unexpected mount %q (bundle has %v)", ErrCheckpointManifest, wm.GuestPath, bundleMounts)
 		}
 		if (manifestMountKey{bm.Type, bm.GuestPath, bm.ReadOnly, bm.Kind}) != (manifestMountKey{wm.Type, wm.GuestPath, wm.ReadOnly, wm.Kind}) ||
+			bm.Scratch != wm.Scratch ||
 			!manifestVolumeLimitEqual(bm.VolumeLimit, wm.VolumeLimit) ||
 			!manifestPermModeEqual(bm.PermMode, wm.PermMode) ||
 			!manifestSymlinkModeEqual(bm.SymlinkMode, wm.SymlinkMode) {

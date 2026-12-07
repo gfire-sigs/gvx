@@ -18,6 +18,7 @@ const SizeofIovec = unsafe.Sizeof(unix.Iovec{})
 // MaxIovs is UIO_MAXIOV, the maximum number of iovecs in a single array.
 const MaxIovs = 1024
 
+// IovecFromBytes returns a unix.Iovec representing bs.
 func IovecFromBytes(bs []byte) unix.Iovec {
 	var iov unix.Iovec
 	if len(bs) > 0 {
@@ -57,6 +58,7 @@ type MMsgHdr struct {
 // SizeofMMsgHdr is the size of MMsgHdr in bytes.
 const SizeofMMsgHdr = unsafe.Sizeof(MMsgHdr{})
 
+// GetMTU returns the MTU of a network interface device.
 func GetMTU(_ string) (uint32, error) {
 	return 1500, nil
 }
@@ -143,6 +145,7 @@ func translateError(err error) unix.Errno {
 	}
 }
 
+// NonBlockingWrite writes buf to fd.
 func NonBlockingWrite(fd int, buf []byte) unix.Errno {
 	_, err := unix.Write(fd, buf)
 	if err != nil {
@@ -151,6 +154,7 @@ func NonBlockingWrite(fd int, buf []byte) unix.Errno {
 	return 0
 }
 
+// NonBlockingWriteIovec writes iovec slices to fd.
 func NonBlockingWriteIovec(fd int, iovec []unix.Iovec) unix.Errno {
 	for _, iov := range iovec {
 		if errno := NonBlockingWrite(fd, bytesFromIovec(iov)); errno != 0 {
@@ -177,6 +181,7 @@ func BlockingPoll(_ *PollEvent, _ int, _ *unix.Timespec) (int, unix.Errno) {
 	return 0, unix.ENOSYS
 }
 
+// BlockingRead reads from fd.
 func BlockingRead(fd int, b []byte) (int, unix.Errno) {
 	n, err := unix.Read(fd, b)
 	if err != nil {

@@ -352,6 +352,7 @@ void vk_selftest(const struct bundle *b,
 	f.get_device_queue(dev, 0, 0, &queue);
 	result[VK_STAGE_DEVICE] = 0;
 
+	/* Compute shader compilation exercises MTLCompilerService XPC under Seatbelt confinement. */
 	uint32_t spv_words[sizeof(gvx_selftest_spv) / sizeof(uint32_t)];
 	memcpy(spv_words, gvx_selftest_spv, sizeof(gvx_selftest_spv));
 	VkShaderModuleCreateInfo smci = {

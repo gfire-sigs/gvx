@@ -20,7 +20,7 @@ The Windows user-mode `systrap` engine (`winsystrap`) inside `pkg/sentry/platfor
 
 ## 2. Measurement Method
 
-Every probe below ran as a standalone Go program using only `syscall` and runtime-emitted machine code (requiring no C toolchain) on GitHub-hosted `windows-latest` (`amd64`) and `windows-11-arm` (`arm64`) runners. Because each result reflects one OS build per architecture, repeat the probes (Section 11) before relying on a figure on a different Windows release.
+Every probe below ran as a standalone Go program on GitHub-hosted `windows-latest` (`amd64`) and `windows-11-arm` (`arm64`) runners. Each program uses only `syscall` and runtime-emitted machine code without a C toolchain. Because each result reflects one OS build per architecture, repeat the probes (Section 11) before relying on a figure on a different Windows release.
 
 ---
 

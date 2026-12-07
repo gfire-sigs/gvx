@@ -1,6 +1,6 @@
 # Research Proposal: GPU Acceleration for Browser and GUI Guests
 
-Linux browser and GUI guests access the host GPU through three layers: unmodified Mesa drivers inside the guest, a virtual DRM render node inside the Sentry, and a confined host renderer process. The repository implements the Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `rungvx run -gpu=virgl`) inside the optional `ext/` submodule behind `-tags ext_gpu`; Windows support and Phase 3 remain proposals.
+Linux browser and GUI guests access the host GPU through three layers. These layers are guest Mesa drivers, a virtual DRM render node in the Sentry, and a confined host renderer. The optional `ext/` submodule implements Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `-gpu=virgl`) behind `-tags ext_gpu`. Windows support and Phase 3 remain proposals.
 
 | Field | Value |
 | :--- | :--- |
@@ -98,7 +98,7 @@ The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128
 | Device enumeration | Sentry `sysfs` and `devtmpfs` | Populates `/sys/class/drm` and `/sys/dev/char/226:*` required by `libdrm`. |
 | Blob memory adapter | `pkg/gvx/shm` (`hvf` implemented; other backends proposed) | Imports renderer shared sections into `hvf`, `whpx`, or `systrap` guest address spaces. |
 | Host renderer | `ext/workers/gpu-renderer` (macOS; Windows proposed) | Runs `virglrenderer` with ANGLE/Metal, ANGLE/D3D11, MoltenVK, or host Vulkan inside OS confinement. |
-| IPC transport | `ext/extensions/gpu/client` and `pkg/gvx/shm` (macOS; Windows proposed) | Shared-memory command ring and event pair carrying commands, fences, and resource metadata. |
+| IPC transport | `ext/extensions/gpu/client` and `ext/extensions/gpu/gpuproto` (macOS; Windows proposed) | Framed `AF_UNIX` stream socket (`SCM_RIGHTS`) carrying commands, fences, and resource metadata on macOS; shared-memory command ring and event pair proposed. |
 
 ### 5.2 Guest DRM Surface
 

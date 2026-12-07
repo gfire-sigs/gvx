@@ -70,6 +70,7 @@ type ConnmarkMatcher struct {
 	invert bool
 }
 
+// NewConnmarkMatcher creates a ConnmarkMatcher.
 func NewConnmarkMatcher(mark, mask uint32, invert bool) *ConnmarkMatcher {
 	return &ConnmarkMatcher{mark: mark, mask: mask, invert: invert}
 }

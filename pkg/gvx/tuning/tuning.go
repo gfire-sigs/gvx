@@ -143,6 +143,7 @@ func Entries() []Entry {
 	return slices.Clone(registry)
 }
 
+// Lookup returns the entry of a name.
 func Lookup(name string) (Entry, bool) {
 	i, ok := index[name]
 	if !ok {
@@ -165,8 +166,10 @@ func (v Values) get(slot int) int64 {
 	return e.Default
 }
 
+// Int returns the value of an Int tunable.
 func (v Values) Int(k IntKey) int { return int(v.get(k.slot)) }
 
+// Duration returns the value of a Duration tunable.
 func (v Values) Duration(k DurationKey) time.Duration { return time.Duration(v.get(k.slot)) }
 
 // Size returns the value of a Size tunable in bytes.
@@ -379,6 +382,7 @@ func formatSize(n int64) string {
 	return strconv.FormatInt(n, 10)
 }
 
+// DefaultText returns the default of the entry in its text form.
 func (e Entry) DefaultText() string { return e.format(e.Default) }
 
 // RangeText returns the range of the entry as "min to max".

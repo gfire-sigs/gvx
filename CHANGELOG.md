@@ -2,6 +2,34 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.35.10002026113000] - 2026-12-07
+
+This release adds the Linux `kvm` execution backend, `--user=host` Unix identity passthrough, Linux `hostfs` `symlinks=host` support, and `perms=host`, `symlinks=`, and `scratch` options for host-directory overlays. It also fixes the `k3s` multi-node ServiceAccount readiness race.
+
+### Execution Backends and Identity
+
+- **Linux `kvm` execution backend (`pkg/gvx`, `pkg/rungvx`, `pkg/sentry/platform/kvm`, `docs/cli.md`)** (#373):
+  - Adds `--backend=kvm` (`gvx.PlatformKVM`) on 4 KiB Linux (`amd64` and `arm64`) with automatic selection on bare-metal hosts while keeping `systrap` inside guest VMs and on 16 KiB kernels.
+  - Hardens `CGO_ENABLED=0` physical-address clamping (`amd64`), ARM64 `SIGILL` trampoline fallback (`bluepill_arm64.s`), post-lockdown probe caching, and `shm` import compatibility.
+- **Unix host identity passthrough (`pkg/gvx`, `pkg/rungvx`, `docs/cli.md`)** (#375):
+  - Adds `--user=host` (`gvx.Config.HostIdentity`) on Linux, macOS, and Android to run guest processes with the effective UID, GID, and deduplicated supplementary groups of the host process.
+  - Supports `rungvx restore --user=host`, `rungvx exec -u host`, and `rungvx cp --user=host` for sandboxes configured with `--user=host` or `perms=host`.
+
+### Filesystem and Overlay Mounts
+
+- **Linux `hostfs` `symlinks=host` mode (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`, `pkg/rungvx`, `docs/components/hostfs.md`)** (#374):
+  - Adds `--mount ...,symlinks=host` (`gvx.SymlinkHost`) on Linux to expose absolute and escaping host symbolic links through `readlink(2)` and VFS traversal while keeping host mutations pinned under `os.Root`.
+  - Records `SymlinkMode` in checkpoint manifests and validates compatibility during restore.
+- **Host-directory overlay options and `scratch` mode (`pkg/sentry/fsimpl/overlay`, `pkg/gvx`, `pkg/rungvx`, `docs/cli.md`)** (#377):
+  - Extends host-directory `MountOverlay` lowers to accept `perms=host` and `symlinks=` while keeping lowers read-only with `.gvx_meta` ignored.
+  - Adds `--mount type=overlay,...,scratch` (`gvx.Mount.Scratch`) to allow writes, truncates, `UTIME_NOW` updates, `user.*` xattrs, safe hard links, and sticky-directory removals into the upper layer while preserving read, execute, owner, setid/capability, and special-file checks.
+  - Persists `Scratch` and remount-read-only backing state in `stateify` snapshots and checkpoint manifests.
+
+### End-to-End Stability
+
+- **K3s multi-node ServiceAccount readiness (`e2e/k3s_multinode_e2e_test.go`)** (#372, #379):
+  - Waits for the `default` ServiceAccount before creating test pods in `multiNodeChecks` to eliminate startup races.
+
 ## [v0.34.10012026113000] - 2026-12-06
 
 This patch release fixes `tools/slimlink` overlay builds when `GOTOOLCHAIN=auto` downloads Go under `GOMODCACHE`, improves parity probe failure diagnostics, and extends the JVM end-to-end gate to verify timed waits and guest clock progression.
@@ -1053,11 +1081,11 @@ This release makes a `gvx` node a fuller Linux node for Kubernetes. NetworkPolic
 
 ### Known limitations
 
-- **IPv6 pods**: IPv6 has the same random choice of the NIC for a packet to a local address of another NIC, so a SYN-ACK can leave through the wrong NIC. `k3s` uses IPv4 by default, and the C5 tests use IPv4 only. [`docs/kubernetes.md`](docs/recipes/kubernetes.md), section 4.3, lists the limit.
+- **IPv6 pods**: IPv6 has the same random choice of the NIC for a packet to a local address of another NIC, so a SYN-ACK can leave through the wrong NIC. `k3s` uses IPv4 by default, and the C5 tests use IPv4 only. [`docs/kubernetes.md`](docs/kubernetes.md), section 4.3, lists the limit.
 
 ## [v0.8.10002026110200] - 2026-11-05
 
-This release lets an unmodified `k3s` node run in a sandbox (GVXIP-005). It adds the Linux kernel interfaces that the `kubelet`, `containerd`, `runc`, and `k3s` read and write (phase P1). It adds the service data path of `kube-proxy` in the iptables mode (phase P2), the `wireguard` and `vxlan` links between nodes (phase P3), and the enforcement of `cpu.max` (phase P4). It adds no flag and no SDK field. [`docs/kubernetes.md`](docs/recipes/kubernetes.md) shows how to start a single node and a cluster with two nodes.
+This release lets an unmodified `k3s` node run in a sandbox (GVXIP-005). It adds the Linux kernel interfaces that the `kubelet`, `containerd`, `runc`, and `k3s` read and write (phase P1). It adds the service data path of `kube-proxy` in the iptables mode (phase P2), the `wireguard` and `vxlan` links between nodes (phase P3), and the enforcement of `cpu.max` (phase P4). It adds no flag and no SDK field. [`docs/kubernetes.md`](docs/kubernetes.md) shows how to start a single node and a cluster with two nodes.
 
 ### Features
 
@@ -1147,7 +1175,7 @@ This release lets an unmodified `k3s` node run in a sandbox (GVXIP-005). It adds
 
 ### Known limitations
 
-- Sometimes new connections that a pod starts time out for 30 to 120 seconds, while established connections and connections from the host work. One or two `[sig-network] Services` conformance tests then fail at random. The cause is under investigation. Section 4.3 of [`docs/kubernetes.md`](docs/recipes/kubernetes.md) lists the other limits of a node.
+- Sometimes new connections that a pod starts time out for 30 to 120 seconds, while established connections and connections from the host work. One or two `[sig-network] Services` conformance tests then fail at random. The cause is under investigation. Section 4.3 of [`docs/kubernetes.md`](docs/kubernetes.md) lists the other limits of a node.
 
 ## [v0.7.10002026110200] - 2026-11-04
 
@@ -1358,7 +1386,7 @@ This release makes the `whpx` backend run guests on `windows/arm64`. The other b
 
 ## [v0.1.0] - 2026-11-01
 
-The API of `pkg/gvx`, the flags of `rungv`, and the on-disk formats of the image store and of `ext4lite` volumes can change before `v1.0.0`.
+This section describes the first release. The API of `pkg/gvx`, the flags of `rungv`, and the on-disk formats of the image store and of `ext4lite` volumes can change before `v1.0.0`.
 
 ### Features
 

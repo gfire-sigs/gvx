@@ -63,8 +63,8 @@ func statBackingFD(fd int) (uint64, error) {
 }
 
 func mapBackingFD(platformName string, fd int, offset, size uint64, writable bool) (backingView, error) {
-	if platformName != "" && platformName != "systrap" {
-		return nil, fmt.Errorf("%w: linux only supports systrap, got %q", ErrUnsupportedBackend, platformName)
+	if platformName != "" && platformName != "systrap" && platformName != "kvm" {
+		return nil, fmt.Errorf("%w: linux only supports systrap and kvm, got %q", ErrUnsupportedBackend, platformName)
 	}
 	if fd < 0 {
 		return nil, fmt.Errorf("%w: negative fd %d", ErrInvalidRange, fd)

@@ -73,13 +73,27 @@ func TestRunFlagsBackendAndPlatformOrthogonality(t *testing.T) {
 		t.Errorf("got arch=%q platform=%q auto=%v, want amd64/auto/true", rcAuto.cfg.Architecture, rcAuto.cfg.Platform, rcAuto.autoPlatform)
 	}
 
+	for _, args := range [][]string{
+		{"--backend=kvm", "-image=x"},
+		{"--platform=kvm", "-image=x"},
+		{"--platform=linux/amd64", "--backend=kvm", "alpine:3.20"},
+	} {
+		rcKVM, _, doneKVM, stderrKVM := parse(t, args...)
+		if doneKVM {
+			t.Fatalf("parseRunArgs(%v) failed: %s", args, stderrKVM)
+		}
+		if rcKVM.cfg.Platform != gvx.PlatformKVM || rcKVM.autoPlatform {
+			t.Errorf("parse(%v) = (platform=%q, auto=%v), want (kvm, false)", args, rcKVM.cfg.Platform, rcKVM.autoPlatform)
+		}
+	}
+
 	for _, tc := range []struct {
 		name string
 		args []string
 		want string
 	}{
-		{"unknown backend", []string{"--backend=kvm", "-image=x"}, "--backend"},
-		{"unknown platform backend", []string{"--platform=kvm", "-image=x"}, "--platform"},
+		{"unknown backend", []string{"--backend=bogus", "-image=x"}, "--backend"},
+		{"unknown platform backend", []string{"--platform=bogus", "-image=x"}, "--platform"},
 		{"conflicting backend and platform", []string{"--platform=whpx", "--backend=systrap", "-image=x"}, "conflicts"},
 		{"conflicting arch and platform", []string{"-arch=amd64", "--platform=linux/arm64", "-image=x"}, "conflicts"},
 		{"dangling value flag before double dash", []string{"-p", "--", "alpine:3.20"}, "flag needs an argument"},

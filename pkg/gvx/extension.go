@@ -108,7 +108,7 @@ type ValidationEnv struct {
 // PreLockdownEnv supplies per-sandbox host resources to Extension.OpenPreLockdown
 // before hostlockdown.Apply runs.
 type PreLockdownEnv struct {
-	PlatformName     string // "hvf", "whpx", or "systrap"
+	PlatformName     string // "hvf", "whpx", "kvm", or "systrap"
 	HostMappingAlign uint64 // 16384 on hvf and 16K Linux; 4096 on whpx, 4K Linux, winsystrap
 	HostRAMBytes     uint64
 	SharedMemory     *shm.Importer
