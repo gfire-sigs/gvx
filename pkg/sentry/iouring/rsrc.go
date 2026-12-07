@@ -58,12 +58,39 @@ func (n *rsrcNode) decRef() bool {
 }
 
 // postTagCQE posts one zero-result release CQE with UserData set to tag.
-// It reserves one inflight unit first so postCQELocked accounting stays exact.
+//
+// A tag CQE has no request, so it reserves its own inflight unit and may then
+// wait in the overflow list. MaxInflight therefore bounds the overflow list,
+// however often the guest replaces tagged resources without reaping. Without
+// a reservation, the CQE goes only into free CQ space. Otherwise the ring
+// drops it, as Linux drops a CQE it cannot allocate: cq_overflow counts it,
+// and the next blocking wait returns EBADR.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) postTagCQE(tag uint64) bool {
-	r.registry.addInflight(1)
-	return r.postCQE(linux.IOUringCqe{UserData: tag})
+	cqe := linux.IOUringCqe{UserData: tag}
+	if r.registry.tryReserveInflight() == nil {
+		return r.postCQE(cqe)
+	}
+	posted, _ := r.postMultishotCQE(cqe)
+	if !posted {
+		r.noteDroppedCQE()
+	}
+	return posted
+}
+
+// noteDroppedCQE records one dropped CQE in cq_overflow and arms EBADR for
+// the next blocking wait.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) noteDroppedCQE() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.cqDropped = true
+	r.mem.incCQOverflow()
 }
 
 // detachRsrcNode drops one reference on node. When that reference was the

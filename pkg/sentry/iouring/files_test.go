@@ -298,3 +298,96 @@ func TestConcurrentFixedFileLookupReplaceAndRelease(t *testing.T) {
 		t.Errorf("fixedFileCount after clearFiles = %d, want 0", got)
 	}
 }
+
+// TestTagCQEsStayWithinInflightLimit replaces a tagged fixed file many times
+// without reaping. MaxInflight must bound the overflow list. Extra tag CQEs
+// are dropped, counted in cq_overflow, and reported once as EBADR.
+func TestTagCQEsStayWithinInflightLimit(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-tag-cqe-bound")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 2, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer rfd.DecRef(ctx)
+	r, _ := FromFile(rfd)
+	view := mapGuestRingView(t, ctx, rfd, params)
+
+	const maxInflight = 8
+	r.registry.mu.Lock()
+	r.registry.limits.MaxInflight = maxInflight
+	r.registry.mu.Unlock()
+	inflight := func() int {
+		r.registry.mu.Lock()
+		defer r.registry.mu.Unlock()
+		return r.registry.inflight
+	}
+
+	if err := r.registry.tryReserveFixedFiles(1); err != nil {
+		t.Fatalf("tryReserveFixedFiles: %v", err)
+	}
+	r.tableMu.Lock()
+	r.files = fileTable{registered: true, slots: make([]*rsrcNode, 1), allocEnd: 1}
+	r.tableMu.Unlock()
+
+	f := newTestEventFD(t, ctx, k.VFS())
+	const installs = 64
+	for i := range installs {
+		if _, err := r.InstallDirectFile(ctx, f, 1); err != nil {
+			t.Fatalf("install %d: %v", i, err)
+		}
+		r.tableMu.Lock()
+		r.files.slots[0].tag = uint64(i + 1)
+		r.tableMu.Unlock()
+	}
+
+	// Every install after the first releases one tagged node.
+	const tagCQEs = installs - 1
+	r.mu.Lock()
+	overflow := r.overflowLenLocked()
+	r.mu.Unlock()
+	if overflow > maxInflight {
+		t.Fatalf("overflow list = %d CQEs, want at most MaxInflight %d", overflow, maxInflight)
+	}
+	if got := inflight(); got > maxInflight {
+		t.Fatalf("inflight = %d, want at most %d", got, maxInflight)
+	}
+	queued := view.loadWord(params.CqOff.Tail) + uint32(overflow)
+	if dropped := view.loadWord(params.CqOff.Overflow); dropped == 0 || queued+dropped != tagCQEs {
+		t.Fatalf("cq_overflow = %d with %d queued CQEs, want %d tag CQEs in all", dropped, queued, tagCQEs)
+	}
+
+	// Reap every CQE in order, then wait for one more.
+	var seen uint32
+	for {
+		tail := view.loadWord(params.CqOff.Tail)
+		for head := view.loadWord(params.CqOff.Head); head != tail; head++ {
+			seen++
+			if cqe := view.readCQE(head & (params.CqEntries - 1)); cqe.UserData != uint64(seen) {
+				t.Fatalf("CQE %d UserData = %d, want %d", seen, cqe.UserData, seen)
+			}
+		}
+		view.storeWord(params.CqOff.Head, tail)
+		if err := r.Wait(nil, WaitSpec{MinComplete: 0}); err != nil {
+			t.Fatalf("Wait(0): %v", err)
+		}
+		if view.loadWord(params.CqOff.Tail) == tail {
+			break
+		}
+	}
+	if seen != queued {
+		t.Fatalf("reaped %d CQEs, want %d", seen, queued)
+	}
+	if got := inflight(); got != 0 {
+		t.Fatalf("inflight after reaping = %d, want 0", got)
+	}
+	if err := r.Wait(nil, WaitSpec{MinComplete: 1}); !linuxerr.Equals(linuxerr.EBADR, err) {
+		t.Fatalf("Wait(1) after a dropped CQE = %v, want EBADR", err)
+	}
+	r.mu.Lock()
+	dropped := r.cqDropped
+	r.mu.Unlock()
+	if dropped {
+		t.Fatal("cqDropped still set after EBADR was reported")
+	}
+}

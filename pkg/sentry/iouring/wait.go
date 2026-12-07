@@ -108,12 +108,19 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 	flushed := r.flushOverflowLocked()
 	startTimeouts := r.cqTimeouts
 	ready := minComplete == 0 || r.cqAvailableLocked() >= minComplete
+	dropped := !ready && r.cqDropped
+	if dropped {
+		r.cqDropped = false
+	}
 	r.mu.Unlock()
 
 	if flushed > 0 {
 		r.registry.releaseInflight(flushed)
 		r.wakeCQWaiters()
 		r.flushEventFDSignal(t, false)
+	}
+	if dropped {
+		return linuxerr.EBADR
 	}
 	if ready {
 		if existing := r.registry.lookupTaskCtx(t); existing != nil {

@@ -287,6 +287,10 @@ func (m *ringMem) storeCQTail(v uint32) {
 	m.storeHeaderWord(m.cqOff.Tail, v)
 }
 
+func (m *ringMem) incCQOverflow() {
+	m.storeHeaderWord(m.cqOff.Overflow, m.loadHeaderWord(m.cqOff.Overflow)+1)
+}
+
 func (m *ringMem) loadCQFlags() uint32 {
 	return m.loadHeaderWord(m.cqOff.Flags)
 }

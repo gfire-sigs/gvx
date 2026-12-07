@@ -136,6 +136,12 @@ type Ring struct {
 	overflow []linux.IOUringCqe
 	// +checklocks:mu
 	overflowHead int
+	// cqDropped is set when the ring dropped a CQE that had neither an
+	// inflight reservation nor free CQ space. The next wait that would block
+	// clears it and returns EBADR, as Linux IO_CHECK_CQ_DROPPED_BIT does.
+	//
+	// +checklocks:mu
+	cqDropped bool
 	// +checklocks:mu
 	inflight []*Request
 	// +checklocks:mu

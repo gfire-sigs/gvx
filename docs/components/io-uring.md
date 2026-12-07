@@ -366,12 +366,12 @@ Every guest-writable word is untrusted input. The engine keeps private copies of
 | `cq.tail` | Engine | Private `Ring.cqTail`; the shared word is store-only. |
 | `sq_flags` | Engine | Atomic OR and AND on `NEED_WAKEUP`, `CQ_OVERFLOW`, and `TASKRUN`; guest writes are overwritten. |
 | `cq_flags` | Guest | `IORING_CQ_EVENTFD_DISABLED` read at each notification. |
-| `sq_dropped`, `cq_overflow` | Engine | Stored from private counters. |
+| `sq_dropped`, `cq_overflow` | Engine | `sq_dropped` is stored from a private counter. `cq_overflow` is incremented in place for each dropped tag CQE, as Linux does. |
 | Buffer ring tail and entries | Guest | Tail loaded once per selection; each entry copied once; `addr` and `len` validated before use. |
 
 ### 4.3 Completion Posting and Overflow
 
-Any goroutine posts a CQE under `Ring.mu`. When the CQ is full, the CQE joins `Ring.overflow` and the engine sets `IORING_SQ_CQ_OVERFLOW`. The engine moves overflow entries into the CQ in order on every `io_uring_enter` and clears the flag when the list empties. The engine never drops a CQE, which satisfies `IORING_FEAT_NODROP`; `cq_overflow` stays zero.
+Any goroutine posts a CQE under `Ring.mu`. When the CQ is full, the CQE joins `Ring.overflow` and the engine sets `IORING_SQ_CQ_OVERFLOW`. The engine moves overflow entries into the CQ in order on every `io_uring_enter` and clears the flag when the list empties. Every overflow entry holds one unit of `MaxInflight`, so the limit bounds the list. A request CQE uses the reservation of its request. A resource tag CQE has no request and reserves its own unit (`postTagCQE`). Without a free unit, a tag CQE goes only into free CQ space. Otherwise the engine drops it, as Linux drops a CQE that it cannot allocate. It increments `cq_overflow`, and the next `io_uring_enter` wait that would block returns `EBADR` once. Request CQEs are never dropped.
 
 Overflow memory is bounded without dropping. Each submission reserves one `Limits.MaxInflight` slot before consuming an SQE. The slot stays reserved until its CQE enters the CQ ring or the ring closes. At capacity, submission stops and returns the short count, or `EBUSY` when nothing was submitted. A multishot request that meets a full CQ posts its final CQE without `IORING_CQE_F_MORE` and stops, as Linux does. `IOSQE_CQE_SKIP_SUCCESS` suppresses the CQE when the result is not negative (`IORING_FEAT_CQE_SKIP`).
 
@@ -824,7 +824,7 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | Feature | Bit | Obligation | Milestone |
 | :--- | ---: | :--- | :--- |
 | `SINGLE_MMAP` | 0 | SQ and CQ rings share one mapping. | M1 |
-| `NODROP` | 1 | No CQE is ever dropped (Section 4.3). | M1 |
+| `NODROP` | 1 | No request CQE is dropped. A resource tag CQE beyond `MaxInflight` is dropped and reported as `EBADR` (Section 4.3). | M1 |
 | `SUBMIT_STABLE` | 2 | All user pointers are copied at submit. | M3 |
 | `RW_CUR_POS` | 3 | Offset `-1` uses and advances the file position. | M3 |
 | `CUR_PERSONALITY` | 4 | Requests run with submit-time credentials. | M3 |
