@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 )
@@ -68,6 +69,41 @@ type DurabilityObserver interface {
 	Failed(err error)
 }
 
+// DemandObserver is a DurabilityObserver that knows when an output waits for
+// a promise. The volume of such an observer delays the host flush of a
+// promise until an output waits for it, or until the lag ends. The lag is
+// durabilityMaxLag. It starts with the first promise after a host flush, or
+// with the end of that flush for a promise that arrived during it.
+//
+// On macOS a barrier that starts while a flush of the device runs takes the
+// time of that flush. A volume that flushes for each promise at once
+// therefore gives its sync calls the cost of a flush again. A guest that
+// makes many sync calls between two outputs needs one flush for them.
+type DemandObserver interface {
+	DurabilityObserver
+
+	// SetDemand gives the observer the function that it calls when an output
+	// waits for the promise epoch. The volume calls SetDemand once, before
+	// its first promise. demand does not block, and it calls no method of
+	// the observer.
+	SetDemand(demand func(epoch uint64))
+}
+
+// durabilityMaxLag is the lag of a promise that no output waits for: the
+// time between the moment when the flusher sees the promise and the start of
+// its host flush. A promise that arrives during a host flush also waits for
+// the end of that flush. A loss of power can remove the changes of that
+// time, and no observer saw an output that depends on them. A longer lag
+// leaves the device free for the barriers of the guest for a larger part of
+// the time.
+const durabilityMaxLag = 100 * time.Millisecond
+
+// durabilityLag holds durabilityMaxLag in nanoseconds. Only the tests change
+// it, to tell a flush for an output from a flush for an old promise.
+var durabilityLag atomic.Int64
+
+func init() { durabilityLag.Store(int64(durabilityMaxLag)) }
+
 // holdDeferredFlush stops the flusher of every deferred volume. Only the
 // tests set it, to place each host flush themselves. The flusher drops its
 // wake token while the flag is set, and nothing sends the token again. A
@@ -87,6 +123,11 @@ type durability struct {
 	// durable and failure need no lock.
 	mu      sync.Mutex
 	durable atomic.Uint64
+	// onDemand is true when the observer reports the outputs that wait. The
+	// flusher then delays the flush of a promise that no output waits for.
+	onDemand bool
+	// demanded is the highest promise that an output waits for.
+	demanded atomic.Uint64
 	// failure holds the error of the first host flush that failed.
 	failure atomic.Pointer[error]
 	// reported is true after the Failed call of the observer.
@@ -109,13 +150,36 @@ type durability struct {
 }
 
 func newDurability(obs DurabilityObserver) *durability {
-	return &durability{
+	d := &durability{
 		obs:       obs,
 		wake:      make(chan struct{}, 1),
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
 		reclaim:   make(chan struct{}, 1),
 		reclaimed: make(chan struct{}),
+	}
+	if demand, ok := obs.(DemandObserver); ok {
+		d.onDemand = true
+		demand.SetDemand(d.demand)
+	}
+	return d
+}
+
+// demand records that an output waits for the promise epoch, and it wakes
+// the flusher. It does not block. The observer calls it.
+func (d *durability) demand(epoch uint64) {
+	for {
+		old := d.demanded.Load()
+		if epoch <= old {
+			return
+		}
+		if d.demanded.CompareAndSwap(old, epoch) {
+			break
+		}
+	}
+	select {
+	case d.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -213,8 +277,15 @@ func (d *durability) reportFailureLocked() {
 // the promises of a deferred volume. One flush covers every promise that
 // exists when the flush starts, so the promises of a busy guest share flushes.
 //
+// With a DemandObserver the flush of a promise starts when an output waits
+// for the promise, or when the lag of the oldest promise without a flush
+// ends. A guest that makes sync calls without an output therefore gets one
+// flush in each lag, and its barriers wait for a flush only during that one.
+// Without such an observer the flush starts with the promise.
+//
 // Invariant: between a promise and its durable event, the flusher waits only
-// for the host flush. It takes d.mu and the mutex of the observer, and no
+// for an output or the end of the lag, and then for the host flush. Neither
+// wait depends on a guest thread. It takes d.mu and the mutex of the observer, and no
 // holder of these waits for anything. It takes no lock that a guest thread
 // holds across a wait. An output that waits for the durable event can
 // therefore hold locks of the guest: hostfs writes mapped pages under the
@@ -227,15 +298,35 @@ func (v *volume) startDurabilityFlusher() {
 	d := v.dur
 	go func() {
 		defer close(d.done)
+		// lag fires when the oldest promise without a flush is too old.
+		maxLag := time.Duration(durabilityLag.Load())
+		lag := time.NewTimer(maxLag)
+		lag.Stop()
+		defer lag.Stop()
+		armed, old := false, false
 		for {
 			select {
 			case <-d.stop:
 				return
 			case <-d.wake:
+			case <-lag.C:
+				armed, old = false, true
 			}
 			if holdDeferredFlush.Load() || d.settled() || d.err() != nil {
+				lag.Stop()
+				armed, old = false, false
 				continue
 			}
+			if d.onDemand && !old && d.demanded.Load() <= d.durable.Load() {
+				// No output waits for a promise. The flush waits too.
+				if !armed {
+					lag.Reset(maxLag)
+					armed = true
+				}
+				continue
+			}
+			lag.Stop()
+			armed, old = false, false
 			// The flush runs without flushMu, so a sync call does not wait for
 			// it. flushHost records the result.
 			if v.hf.(*trackedFile).flushHost() != nil {
@@ -245,6 +336,8 @@ func (v *volume) startDurabilityFlusher() {
 			case d.reclaim <- struct{}{}:
 			default:
 			}
+			// A promise or a demand that arrived after this turn took its
+			// token put a new token into wake, so the next turn sees it.
 		}
 	}()
 	go func() {

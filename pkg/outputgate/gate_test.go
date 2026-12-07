@@ -307,3 +307,132 @@ func TestWaitStoredEndsWithTheContext(t *testing.T) {
 	}
 	src.Durable(1)
 }
+
+// demands records the calls of a demand function.
+type demands struct {
+	mu     sync.Mutex
+	epochs []uint64
+}
+
+func (d *demands) record(epoch uint64) {
+	d.mu.Lock()
+	d.epochs = append(d.epochs, epoch)
+	d.mu.Unlock()
+}
+
+func (d *demands) max() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var m uint64
+	for _, e := range d.epochs {
+		m = max(m, e)
+	}
+	return m
+}
+
+// TestWaitTellsTheVolumeThatAnOutputWaits makes sure that the gate reports a
+// wait for a promise to the volume of the promise, with the promise that the
+// output needs, and that it reports nothing while no output waits. The
+// volume starts its host flush on this report.
+func TestWaitTellsTheVolumeThatAnOutputWaits(t *testing.T) {
+	for _, stored := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			var g Gate
+			a, b := g.NewSource("a"), g.NewSource("b")
+			var da, db demands
+			a.SetDemand(da.record)
+			b.SetDemand(db.record)
+			a.Promised(1)
+			a.Promised(2)
+			synctest.Wait()
+			if got := da.max(); got != 0 {
+				t.Fatalf("stored %t: the gate reported an output for promise %d while no output waits", stored, got)
+			}
+			done := make(chan error, 1)
+			go func() {
+				if stored {
+					done <- g.WaitStored(context.Background())
+				} else {
+					done <- g.WaitNow(context.Background())
+				}
+			}()
+			synctest.Wait()
+			if got := da.max(); got != 2 {
+				t.Fatalf("stored %t: the volume heard of an output for promise %d, want 2", stored, got)
+			}
+			if got := db.max(); got != 0 {
+				t.Fatalf("stored %t: a volume without a promise heard of an output for promise %d", stored, got)
+			}
+			// A later promise is not a part of the wait.
+			a.Promised(3)
+			a.Durable(2)
+			if err := <-done; err != nil {
+				t.Fatalf("stored %t: the wait returned %v", stored, err)
+			}
+			if got := da.max(); got != 2 {
+				t.Fatalf("stored %t: the volume heard of an output for promise %d, want 2", stored, got)
+			}
+			a.Durable(3)
+		})
+	}
+}
+
+// TestWaitNamesThePromiseOfTheOutput makes sure that the report names the
+// promise that the output depends on, and that a volume whose promises are
+// durable gets no report.
+func TestWaitNamesThePromiseOfTheOutput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g Gate
+		a, b := g.NewSource("a"), g.NewSource("b")
+		var da, db demands
+		a.SetDemand(da.record)
+		b.SetDemand(db.record)
+		b.Promised(1)
+		b.Durable(1)
+		a.Promised(1)
+		ticket := g.Ticket()
+		a.Promised(2)
+		done := make(chan error, 1)
+		go func() { done <- g.Wait(context.Background(), ticket) }()
+		synctest.Wait()
+		if got := da.max(); got != 1 {
+			t.Fatalf("the volume heard of an output for promise %d, want 1", got)
+		}
+		db.mu.Lock()
+		calls := len(db.epochs)
+		db.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("a volume whose promises are durable got %d reports", calls)
+		}
+		a.Durable(1)
+		if err := <-done; err != nil {
+			t.Fatalf("the wait returned %v", err)
+		}
+		a.Durable(2)
+	})
+}
+
+// TestQueueTellsTheVolumeThatAnOutputWaits makes sure that an output in a
+// queue is an output that waits.
+func TestQueueTellsTheVolumeThatAnOutputWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g Gate
+		s := g.NewSource("data")
+		var d demands
+		s.SetDemand(d.record)
+		released := make(chan string, 1)
+		q := NewQueue(&g, 1<<20, func(item string) { released <- item }, func(string) {})
+		s.Promised(1)
+		if got := q.Send("line", 4); got != Held {
+			t.Fatalf("Send = %v, want Held", got)
+		}
+		synctest.Wait()
+		if got := d.max(); got != 1 {
+			t.Fatalf("the volume heard of an output for promise %d, want 1", got)
+		}
+		s.Durable(1)
+		if got := <-released; got != "line" {
+			t.Fatalf("the queue released %q", got)
+		}
+	})
+}

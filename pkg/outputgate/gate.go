@@ -74,7 +74,7 @@ type Gate struct {
 }
 
 // Source is one volume of the sandbox. It receives the durability events of
-// the volume. The method set matches ext4lite.DurabilityObserver.
+// the volume. The method set matches ext4lite.DemandObserver.
 type Source struct {
 	g    *Gate
 	name string
@@ -84,6 +84,33 @@ type Source struct {
 	promised uint64
 	durable  uint64
 	waiting  bool
+	// demand tells the volume that an output waits for a promise. See
+	// SetDemand.
+	demand func(epoch uint64)
+}
+
+// SetDemand sets the function that the gate calls when an output waits for a
+// promise of the volume that is not durable. epoch is that promise. A volume
+// with this function can delay its host flush until an output needs it. On
+// macOS a flush that runs makes each barrier of the device wait, so a volume
+// that flushes without a pause gives its sync calls the cost of a flush again.
+//
+// The gate calls demand with its mutex held, so demand must not block and
+// must not call the gate.
+func (s *Source) SetDemand(demand func(epoch uint64)) {
+	s.g.mu.Lock()
+	defer s.g.mu.Unlock()
+	s.demand = demand
+}
+
+// demandLocked tells each volume with a promise of t that is not durable
+// that an output waits for it. The caller holds g.mu.
+func (g *Gate) demandLocked(t Ticket) {
+	for i, need := range t.need {
+		if s := g.sources[i]; need > s.durable && s.demand != nil {
+			s.demand(need)
+		}
+	}
 }
 
 // OnFailure sets the function that runs once when a source fails. The owner
@@ -319,6 +346,7 @@ func (g *Gate) Wait(ctx context.Context, t Ticket) error {
 			g.mu.Unlock()
 			return nil
 		}
+		g.demandLocked(t)
 		if g.changed == nil {
 			g.changed = make(chan struct{})
 		}
@@ -366,6 +394,7 @@ func (g *Gate) WaitStored(ctx context.Context) error {
 			g.mu.Unlock()
 			return nil
 		}
+		g.demandLocked(t)
 		if g.changed == nil {
 			g.changed = make(chan struct{})
 		}

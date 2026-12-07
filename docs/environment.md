@@ -68,7 +68,7 @@ CI sets some of these variables to select and shape test suites. The others are 
 | `GVX_E2E_BENCH_REPEAT` | Repetitions of each micro-benchmark. A value below `1` fails the test. | `3` | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_BENCH_ONLY` | Comma-separated names of the micro-benchmarks to run. | All | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_THROUGHPUT_MIB` | Size of each transfer in MiB. A value runs `TestE2ENATThroughput`. | Skip | `e2e/nat_throughput_e2e_test.go` |
-| `GVX_E2E_CRASH_RECOVERY` | `1` runs `TestE2EExternalSyncCrashRecovery`: databases on `sync=external` volumes, and their recovery after a modeled loss of power (about 5 minutes). | Skip | `e2e/external_sync_crash_e2e_test.go` |
+| `GVX_E2E_CRASH_RECOVERY` | `1` runs `TestE2EExternalSyncCrashRecovery`: databases on `sync=external` volumes, and their recovery after a modeled loss of power (about 5 minutes). It also runs `TestE2EExternalSyncCallsShareHostFlushes`. | Skip | `e2e/external_sync_crash_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE` | `1` runs the Sonobuoy conformance tests (15 minutes or longer). | Skip | `e2e/k3s_conformance_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE_FOCUS` | Replaces the focus expression of the Services conformance test. The minimum passed count becomes `1`. | `\[sig-network\] Services.*\[Conformance\]`, at least 10 passed | `e2e/k3s_conformance_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE_PROBE` | Any value starts a pod and node connectivity probe. | No probe | `e2e/k3s_conformance_e2e_test.go` |

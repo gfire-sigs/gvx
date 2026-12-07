@@ -115,11 +115,22 @@ A probe ran 16 concurrent `fsync` calls on new files with a host flush of 5 ms. 
 ### 5.2 Commit Engine
 
 1. An `fsync` writes its transaction to the journal and puts a barrier behind it. A call that finds only file data puts the barrier behind the data. The call then sets `promised` and returns.
-2. When `promised` is ahead of `durable`, the flusher starts one host flush at once. It does not wait for the 5 second interval.
+2. When an output waits for a promise, the flusher starts one host flush at once. The gate reports the wait to the volume. Without an output, the flush starts 100 ms after the flusher saw the oldest promise without a flush. A promise that arrives during a flush also waits for the end of that flush.
 3. Every transaction that arrives during the flush joins the next flush. This is group commit.
 4. After the flush, the flusher sets `durable` and wakes the gate.
 
 An output therefore waits for two flushes at most, which is about 10 ms on the test host.
+
+The first version of step 2 started a flush for each promise at once. The measurements of Phase 3 showed that this takes the gain away. On the test host, a barrier that starts while a flush of the device runs takes the time of that flush.
+
+| Host call, after a write of 4 KiB | Median time |
+| :--- | :--- |
+| `F_FULLFSYNC`, alone | 3.98 ms |
+| `F_BARRIERFSYNC`, alone | 0.18 ms |
+| `F_BARRIERFSYNC`, while a loop of `F_FULLFSYNC` runs on another file of the device | 4.54 ms |
+| `F_BARRIERFSYNC`, while a loop of `F_FULLFSYNC` runs on the same file | 7.85 ms |
+
+A guest with many sync calls kept the flusher in a flush all the time, so each sync call waited for a flush again. A guest that makes sync calls without an output now gets one flush in each 100 ms, and the device is free for its barriers in the rest of the time. A loss of power can remove the promises that no output waited for: those of the last 100 ms and of one flush before them. No observer saw an output that depends on them.
 
 The barrier of step 1 keeps the order that the host flush gives today. Everything that the call covers reaches stable storage before every write that follows the call. The transaction therefore precedes its home blocks and new data in a block that it freed. A database relies on the same order between a log record and the change that the record describes. A hole punch of a freed block has no such order, so it waits for `durable`.
 
@@ -385,7 +396,9 @@ The test starts the database on each set in a new sandbox. The database must sta
 
 After the workload, the test makes sure that the record is complete. The contents that the record gives must equal each volume file, and no two writes of one file overlap in time and in bytes. Each volume needs a barrier, and the volume of the log needs one barrier for each commit.
 
-Result on the test host (macOS 26.5 on `arm64`, APFS on the internal drive): the six runs pass, with 324 recoveries. A volume made between 117 and 1,027 host flushes and between 131 and 1,316 barriers in a run, and no barrier was a flush.
+Result on the test host (macOS 26.5 on `arm64`, APFS on the internal drive): the six runs pass, with 324 recoveries. A volume made between 18 and 148 host flushes and between 131 and 1,319 barriers in a run, and no barrier was a flush. With the first flusher of Phase 2, which flushed for each promise, the runs passed too, with between 117 and 1,029 flushes for each volume.
+
+`TestE2EExternalSyncCallsShareHostFlushes` runs with the same variable. A guest makes 400 `fsync` calls and then one output. On the test host, the volume file got 417 barriers and 7 flushes.
 
 Two changes of the code show what the test can find. They are not a part of the repository.
 

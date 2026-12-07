@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -191,6 +192,197 @@ func TestFlusherNeedsNoLockOfAGuestCall(t *testing.T) {
 	}
 	v.flushMu.Unlock()
 	locked = false
+}
+
+// demandLog is a durabilityLog that also takes the demand function of the
+// volume, as the output gate of a sandbox does.
+type demandLog struct {
+	*durabilityLog
+	demand func(epoch uint64)
+}
+
+// SetDemand implements DemandObserver.
+func (l *demandLog) SetDemand(demand func(epoch uint64)) { l.demand = demand }
+
+// mountOnDemand mounts hf as a deferred volume whose observer reports the
+// outputs that wait. lag replaces durabilityMaxLag for the test.
+func mountOnDemand(t *testing.T, hf hostFile, lag time.Duration) (*volume, *demandLog) {
+	t.Helper()
+	durabilityLag.Store(int64(lag))
+	t.Cleanup(func() { durabilityLag.Store(int64(durabilityMaxLag)) })
+	l := &demandLog{durabilityLog: newDurabilityLog()}
+	v, err := mountHostFile(hf, VolumeOptions{Durability: l})
+	if err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	if v.dur == nil || l.demand == nil {
+		t.Fatalf("the volume did not take the observer as one that reports outputs")
+	}
+	t.Cleanup(v.stopDurabilityFlusher)
+	return v, l
+}
+
+// quiet is the time for which a test looks for a host flush that must not
+// start.
+const quiet = 60 * time.Millisecond
+
+// TestDeferredFlushWaitsForAnOutput makes sure that the promises of a volume
+// get no host flush while no output waits for them, and that one flush then
+// covers all of them. A flush that runs makes each barrier of the device
+// wait, so a flush for each promise takes the gain of the deferred flush.
+func TestDeferredFlushWaitsForAnOutput(t *testing.T) {
+	f := newAuFile(newAuPages())
+	v, l := mountOnDemand(t, f, time.Hour)
+	root := mustRoot(t, v)
+	mark := auMark(f)
+	promise := func(name string) {
+		t.Helper()
+		writeAll(t, createChild(t, v, root, name, modeRegular|0o644), 0, pattern(3, blockSize))
+		if err := v.syncGuest(); err != nil {
+			t.Fatalf("syncGuest: %v", err)
+		}
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		promise(name)
+	}
+	time.Sleep(quiet)
+	if promised, durable, _ := l.state(); promised != 3 || durable != 0 {
+		t.Fatalf("without an output: promised %d, durable %d, want 3 and 0", promised, durable)
+	}
+	if n := f.syncsSince(mark); n != 0 {
+		t.Fatalf("the volume flushed the host file %d times while no output waited", n)
+	}
+
+	// An output waits for the first promise. One flush covers the three.
+	l.demand(1)
+	l.waitDurable(t, 3)
+	if n := f.syncsSince(mark); n != 1 {
+		t.Fatalf("the three promises needed %d host flushes, want 1", n)
+	}
+
+	// An output that waits for a durable promise starts no flush.
+	promise("d")
+	l.demand(3)
+	time.Sleep(quiet)
+	if n := f.syncsSince(mark); n != 1 {
+		t.Fatalf("an output of a durable promise started a host flush (%d flushes)", n)
+	}
+	l.demand(4)
+	l.waitDurable(t, 4)
+	if n := f.syncsSince(mark); n != 2 {
+		t.Fatalf("the fourth promise needed %d host flushes in all, want 2", n)
+	}
+}
+
+// firstFlushTime makes f record the time of its next host flush. The
+// result is 0 until that flush starts.
+func firstFlushTime(f *auFile) *atomic.Int64 {
+	var at atomic.Int64
+	f.mu.Lock()
+	f.fail = func(kind auOpKind, _ int) error {
+		if kind == auSync {
+			at.CompareAndSwap(0, time.Now().UnixNano())
+		}
+		return nil
+	}
+	f.mu.Unlock()
+	return &at
+}
+
+// TestDeferredFlushStartsWhenAPromiseIsOld makes sure that a promise gets
+// its host flush when the lag ends, and not before, also when no output
+// waits for it.
+func TestDeferredFlushStartsWhenAPromiseIsOld(t *testing.T) {
+	const lag = 80 * time.Millisecond
+	f := newAuFile(newAuPages())
+	v, l := mountOnDemand(t, f, lag)
+	root := mustRoot(t, v)
+	for i, name := range []string{"a", "b"} {
+		// The second promise comes after the flush of the first, so the lag
+		// starts again.
+		flushed := firstFlushTime(f)
+		writeAll(t, createChild(t, v, root, name, modeRegular|0o644), 0, pattern(3, blockSize))
+		promised := time.Now()
+		if err := v.syncGuest(); err != nil {
+			t.Fatalf("syncGuest: %v", err)
+		}
+		l.waitDurable(t, uint64(i+1))
+		// A timer does not end early, so this limit holds on a slow host.
+		if waited := time.Unix(0, flushed.Load()).Sub(promised); waited < lag {
+			t.Fatalf("the flush of promise %d started %v after the sync call, before the lag of %v ended", i+1, waited, lag)
+		}
+	}
+}
+
+// TestSteadyPromisesDoNotMoveTheLagFlush makes sure that the lag counts from
+// the oldest promise without a flush. A guest that makes a promise every few
+// milliseconds must not push the flush away, and it gets no flush before the
+// lag ends.
+func TestSteadyPromisesDoNotMoveTheLagFlush(t *testing.T) {
+	const lag = 50 * time.Millisecond
+	f := newAuFile(newAuPages())
+	v, l := mountOnDemand(t, f, lag)
+	root := mustRoot(t, v)
+	node := createChild(t, v, root, "file", modeRegular|0o644)
+	flushed := firstFlushTime(f)
+	start := time.Now()
+	for i := 0; time.Since(start) < 500*time.Millisecond; i++ {
+		writeAll(t, node, 0, pattern(byte(i), blockSize))
+		if err := v.syncGuest(); err != nil {
+			t.Fatalf("syncGuest: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, durable, _ := l.state(); durable == 0 {
+		t.Fatalf("no promise got a host flush in 500 ms of steady promises with a lag of %v", lag)
+	}
+	if waited := time.Unix(0, flushed.Load()).Sub(start); waited < lag {
+		t.Fatalf("the first flush started %v after the first sync call, before the lag of %v ended", waited, lag)
+	}
+}
+
+// TestOutputDuringAFlushGetsTheNextFlush covers a promise and its output
+// that arrive while a host flush runs. That flush does not cover the
+// promise, so the flusher must start a second flush when the first ends.
+func TestOutputDuringAFlushGetsTheNextFlush(t *testing.T) {
+	f := newHeldSyncFile()
+	l := &demandLog{durabilityLog: newDurabilityLog()}
+	durabilityLag.Store(int64(time.Hour))
+	t.Cleanup(func() { durabilityLag.Store(int64(durabilityMaxLag)) })
+	v, err := mountHostFile(f, VolumeOptions{Durability: l})
+	if err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	t.Cleanup(v.stopDurabilityFlusher)
+	// A test that fails must not leave the flusher in the held flush: the
+	// cleanup above waits for the flusher. This cleanup runs first.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(f.release) }) }
+	t.Cleanup(release)
+	root := mustRoot(t, v)
+	promise := func(name string) {
+		t.Helper()
+		writeAll(t, createChild(t, v, root, name, modeRegular|0o644), 0, pattern(3, blockSize))
+		if err := v.syncGuest(); err != nil {
+			t.Fatalf("syncGuest: %v", err)
+		}
+	}
+	promise("a")
+	mark := auMark(f.auFile)
+	f.armed.Store(true)
+	l.demand(1)
+	waitEntered(t, f.entered)
+	// The flush of promise 1 runs. Promise 2 and its output arrive now.
+	promise("b")
+	l.demand(2)
+	// An output with an older promise arrives later. It must not hide the
+	// output of promise 2.
+	l.demand(1)
+	release()
+	l.waitDurable(t, 2)
+	if n := f.syncsSince(mark); n != 2 {
+		t.Fatalf("the two promises needed %d host flushes, want 2", n)
+	}
 }
 
 // TestDeferredSyncReturnsBeforeTheHostFlush checks the sync call of a guest

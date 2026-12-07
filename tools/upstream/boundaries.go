@@ -1107,6 +1107,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/socket/netlink/genetlink/wireguard", "pkg/sentry/vfs"}, "pkg/memutil", "unit tests allocate backing memory for pgalloc.MemoryFile"},
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/rpcfs", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs"}, "pkg/sentry/uniqueid", "vfs.Init in unit tests requires uniqueid.Provider on context"},
+	{[]string{"pkg/sentry/fsimpl/ext4lite"}, "pkg/outputgate", "a unit test connects the output gate of a sandbox to the flusher of a volume"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs"}, "pkg/sentry/kernel/auth", "VFS unit tests pass auth.Credentials to OpenAt and MkdirAt"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs"}, "pkg/usermem", "cgroup2fs VFS unit tests read and write controller files via usermem"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs"}, "pkg/sentry/fsimpl/tmpfs", "VFS unit tests mount tmpfs for a minimal init ELF or propagation mount tree"},

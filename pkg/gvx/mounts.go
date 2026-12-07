@@ -29,9 +29,15 @@ import (
 	"strings"
 
 	"z.gfire.dev/gvx/pkg/hostlockdown"
+	"z.gfire.dev/gvx/pkg/outputgate"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 )
+
+// A volume delays its host flush until an output waits only when its
+// observer is a DemandObserver. Without this line, a change of one of the two
+// method sets brings back a flush for each sync call without an error.
+var _ ext4lite.DemandObserver = (*outputgate.Source)(nil)
 
 // MountKind selects the backing store of a Mount.
 type MountKind string

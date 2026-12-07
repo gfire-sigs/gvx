@@ -507,3 +507,65 @@ func recoverAfterLoss(t *testing.T, eng crashEngine, two bool, log *hosttrace.Lo
 	}
 	return rows
 }
+
+// TestE2EExternalSyncCallsShareHostFlushes makes sure that a guest with many
+// sync calls and no output between them gets few host flushes. A host flush that
+// runs makes each barrier of the device wait for it, so a flush for each
+// sync call gives the guest the cost of a flush again.
+func TestE2EExternalSyncCallsShareHostFlushes(t *testing.T) {
+	if os.Getenv(crashRecoveryEnv) != "1" {
+		t.Skipf("the test needs a container image: set %s=1", crashRecoveryEnv)
+	}
+	if !hvtest.Available() {
+		t.Skip("the test needs a hypervisor")
+	}
+	if runtime.GOOS != "darwin" {
+		t.Skip("a volume defers its host flush on macOS only")
+	}
+	requireRegistry(t)
+	const syncs = 400
+	volDir := t.TempDir()
+	if _, err := (gvx.VolumeStore{VolumeDir: volDir}).Create("data", gvx.DriverExt4lite); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(volDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := hosttrace.Start(func(path string) bool {
+		dir := filepath.Dir(path)
+		return dir == volDir || dir == resolved
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Stop()
+	eng := crashEngine{name: "sync calls without an output", image: "python:3.13-slim-trixie", shell: []string{"python3", "-c"}}
+	script := fmt.Sprintf(`import os
+fd = os.open('/data/f', os.O_CREAT | os.O_WRONLY, 0o644)
+for i in range(%d):
+    os.pwrite(fd, b'x' * 4096, 4096 * (i %% 16))
+    os.fsync(fd)
+print('DONE')
+`, syncs)
+	var out bytes.Buffer
+	start := time.Now()
+	runCrashSandbox(t, eng, false, volDir, script, nil, &out)
+	elapsed := time.Since(start)
+	log.Stop()
+	if !strings.Contains(out.String(), "DONE") {
+		t.Fatalf("the guest did not end its loop: %q", out.String())
+	}
+	n := log.Counts()
+	t.Logf("%d sync calls of the guest: %d barriers and %d flushes of the host", syncs, n.Barriers, n.Syncs)
+	if n.Barriers < syncs {
+		t.Fatalf("the volume made %d barriers for %d sync calls", n.Barriers, syncs)
+	}
+	// Without an output a volume flushes once in each lag of 100 ms. The
+	// limit allows two flushes in each lag of the run, and it is far below
+	// one flush for each sync call.
+	limit := max(10, int(elapsed/(50*time.Millisecond)))
+	if n.Syncs > limit || n.Syncs > syncs/4 {
+		t.Fatalf("the volume flushed the host file %d times for %d sync calls without an output in %v", n.Syncs, syncs, elapsed)
+	}
+}
