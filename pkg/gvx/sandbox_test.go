@@ -159,6 +159,7 @@ func TestRestorePlatform(t *testing.T) {
 		{name: "caller requests systrap on windows", goos: "windows", requested: PlatformSystrap, manifest: "systrap", want: PlatformSystrap},
 		{name: "caller request wins", goos: "windows", requested: PlatformWHPX, manifest: "systrap", want: PlatformWHPX},
 		{name: "bundle names systrap on linux", goos: "linux", requested: PlatformAuto, manifest: "systrap", want: PlatformSystrap},
+		{name: "bundle names kvm on linux", goos: "linux", requested: PlatformAuto, manifest: "kvm", want: PlatformKVM},
 		{name: "bundle names hvf on darwin", goos: "darwin", requested: PlatformAuto, manifest: "hvf", want: PlatformHVF},
 		{name: "bundle names no platform", goos: "windows", requested: PlatformAuto, want: PlatformAuto},
 	} {
@@ -254,6 +255,7 @@ func TestSecurityPostureClassifiesBackends(t *testing.T) {
 	}{
 		{"windows whpx", "windows", "whpx", SyscallIsolationHardware, true},
 		{"darwin hvf", "darwin", "hvf", SyscallIsolationHardware, true},
+		{"linux kvm", "linux", "kvm", SyscallIsolationHardware, true},
 		{"linux systrap", "linux", "systrap", SyscallIsolationKernel, true},
 		{"windows systrap unconfined", "windows", "systrap", SyscallIsolationUserModePatch, false},
 	} {
@@ -639,6 +641,12 @@ func TestLinuxSystrapFailureHint(t *testing.T) {
 			wantAll:     []string{"stacked AppArmor profile", "kernel.yama.ptrace_scope=3"},
 		},
 		{
+			name:        "kvm device permission error does not emit systrap hint",
+			err:         fmt.Errorf("gvx: kvm backend: %w: open /dev/kvm: %w", ErrPlatformUnavailable, os.ErrPermission),
+			apparmor:    "cri-containerd.apparmor.d//&unconfined (enforce)",
+			ptraceScope: 3,
+		},
+		{
 			name:        "unrelated error ignores AppArmor and ptrace_scope",
 			err:         errors.New("out of memory"),
 			apparmor:    "cri-containerd.apparmor.d//&unconfined (enforce)",
@@ -701,6 +709,14 @@ func TestLinuxSystrapFailureHint(t *testing.T) {
 }
 
 func TestOpenPlatformAutoLinuxKVM(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		if _, _, err := openKVM(); !errors.Is(err, ErrPlatformUnavailable) {
+			t.Fatalf("openKVM() off Linux = %v, want ErrPlatformUnavailable", err)
+		}
+		if _, _, err := openKVMAuto(); !errors.Is(err, errKVMSkipped) {
+			t.Fatalf("openKVMAuto() off Linux = %v, want errKVMSkipped", err)
+		}
+	}
 	fb := func() (platform.Platform, string, error) { return nil, "systrap", nil }
 	tests := []struct {
 		name         string
@@ -728,7 +744,7 @@ func TestOpenPlatformAutoLinuxKVM(t *testing.T) {
 	}
 }
 
-func TestOpenPlatformAutoLinuxAndAndroidSkipHardwareWarning(t *testing.T) {
+func TestOpenPlatformAutoAndroidSkipsHardwareWarning(t *testing.T) {
 	for _, goos := range []string{"android"} {
 		t.Run(goos, func(t *testing.T) {
 			var hwCalls, fbCalls int

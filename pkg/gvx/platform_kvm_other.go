@@ -32,3 +32,7 @@ func openKVM() (platform.Platform, string, error) {
 func openKVMAuto() (platform.Platform, string, error) {
 	return nil, "", fmt.Errorf("%w: no kvm on %s", errKVMSkipped, runtime.GOOS)
 }
+
+func probeKVMInfo() (available bool, autoDefault bool, detail string) {
+	return false, false, fmt.Sprintf("unsupported on %s", runtime.GOOS)
+}

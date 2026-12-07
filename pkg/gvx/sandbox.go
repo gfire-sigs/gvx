@@ -538,8 +538,8 @@ func (s *Sandbox) lockdownOptions() hostlockdown.Options {
 	return opts
 }
 
-// PlatformName returns the active platform backend name ("whpx", "hvf", or
-// "systrap").
+// PlatformName returns the active platform backend name ("whpx", "hvf", "kvm",
+// or "systrap").
 func (s *Sandbox) PlatformName() string {
 	return s.platName
 }
@@ -594,10 +594,13 @@ func isLinuxSystrapPermissionError(err error) bool {
 	if err == nil {
 		return false
 	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "gvx: kvm backend") || strings.Contains(lower, "/dev/kvm") {
+		return false
+	}
 	if errors.Is(err, os.ErrPermission) {
 		return true
 	}
-	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "ptrace") ||
 		strings.Contains(lower, "subprocess died") ||
 		strings.Contains(lower, "operation not permitted") ||
@@ -761,7 +764,7 @@ type SyscallIsolationMode string
 
 const (
 	// SyscallIsolationHardware intercepts guest execution in a hardware
-	// hypervisor partition (whpx or hvf).
+	// hypervisor partition (whpx, hvf, or kvm).
 	SyscallIsolationHardware SyscallIsolationMode = "hardware"
 	// SyscallIsolationKernel intercepts every unpatched guest syscall in the
 	// host kernel via seccomp user notification (Linux systrap).
@@ -775,7 +778,7 @@ const (
 // SecurityPosture summarizes the guest syscall isolation boundary and host
 // process containment of a Sandbox.
 type SecurityPosture struct {
-	// Platform is the active backend name ("whpx", "hvf", or "systrap").
+	// Platform is the active backend name ("whpx", "hvf", "kvm", or "systrap").
 	Platform string
 	// SyscallIsolation classifies the syscall interception boundary.
 	SyscallIsolation SyscallIsolationMode

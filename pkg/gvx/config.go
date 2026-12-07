@@ -282,7 +282,7 @@ var ErrInvalidConfig = errors.New("gvx: invalid configuration")
 
 // Config configures a gvx Sandbox instance.
 type Config struct {
-	// Platform selects the execution backend ("auto", "whpx", "hvf", or "systrap").
+	// Platform selects the execution backend ("auto", "whpx", "hvf", "kvm", or "systrap").
 	Platform PlatformType
 
 	// AllowUnconfinedSystrap permits PlatformAuto on Windows to fall back to
@@ -718,7 +718,7 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.Architecture != runtime.GOARCH {
 		if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-			return fmt.Errorf("%w: guest architecture %s cannot run on a %s Linux host: the upstream systrap platform runs only the host architecture", ErrInvalidConfig, c.Architecture, runtime.GOARCH)
+			return fmt.Errorf("%w: guest architecture %s cannot run on a %s Linux host: the upstream kvm and systrap platforms run only the host architecture", ErrInvalidConfig, c.Architecture, runtime.GOARCH)
 		}
 		if c.Platform != PlatformSystrap {
 			return fmt.Errorf("%w: guest architecture %s needs -platform=systrap on a %s host: the hardware backends run only the host architecture", ErrInvalidConfig, c.Architecture, runtime.GOARCH)

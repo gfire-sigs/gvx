@@ -831,6 +831,12 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{"pkg/sentry/kernel/*", "pkg/sentry/vfs/*"}, tier2UpperBans...),
 	},
 	{
+		pkg:       "pkg/sentry/platform/kvm",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/cpuid", "pkg/ring0"},
+		forbidden: append([]string{"pkg/sentry/kernel/*", "pkg/sentry/vfs/*", "pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf", "pkg/sentry/platform/systrap"}, tier2UpperBans...),
+	},
+	{
 		pkg:           "pkg/sentry/platform/systrap",
 		tier:          Tier2Sibling,
 		subtree:       true,
