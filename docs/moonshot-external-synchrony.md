@@ -2,7 +2,7 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite` and its gate in `pkg/outputgate`. No channel uses the gate yet. No code exists for Phase 3.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, and the gates for stdio and the exit status in `pkg/gvx`. The network, control, and `rpcfs` gates are open work, so the option needs a sandbox without them. No code exists for Phase 3.
 
 | Field | Value |
 | :--- | :--- |
@@ -278,9 +278,26 @@ Scope: `promised` and `durable` for each volume, and a flusher that a promise wa
 
 **Exit criterion:** For each gated channel, a test delays the host flush and observes the output on the host only after the flush. A test with a failing flush observes no output and a stopped sandbox.
 
-Progress: the commit engine is done (`VolumeOptions.Durability` and `durability.go` in `pkg/sentry/fsimpl/ext4lite`). The crash audit tests pass on a volume that defers every host flush. No sandbox sets the option yet.
+Progress: the commit engine is done (`VolumeOptions.Durability` and `durability.go` in `pkg/sentry/fsimpl/ext4lite`). The crash audit tests pass on a volume that defers every host flush.
 
-The gate itself is done (`pkg/outputgate`): `Gate` is the domain, `Source` takes the events of a volume, `Ticket` and `Wait` give the wait form, and `Queue` gives the hold form. No channel uses the gate yet.
+The gate itself is done (`pkg/outputgate`): `Gate` is the domain, `Source` takes the events of a volume, `Ticket` and `Wait` give the wait form, and `Queue` gives the hold form.
+
+A sandbox uses the option through `Mount.ExternalSync` (`sync=external` in `--mount`). The code is in `pkg/gvx/external_sync.go`.
+
+| Part | State |
+| :--- | :--- |
+| stdio, with TTY echo in the same queue | Done, hold form. A test with a real guest covers it. |
+| Exit status and the end of `Run` | Done, wait form. The same test covers it. |
+| A lost change | Done. The guest gets `SIGKILL`, held output is dropped, and `Run` returns `ErrDurabilityLost` with exit status 74. |
+| Device rule of Section 5.5 | Done at startup and at restore. |
+| A canceled run | Done. The gate drops the held output, a guest write that waits for space returns, and `Run` returns the cancel. No output leaves after `Run` returned. |
+| A sandbox that its owner closes while the guest runs | Done. `Run` returns an error in place of the exit status, because the volumes flush only in `Close`. |
+| `eth0` link types, control v2, `rpcfs` | Open. Startup rejects the option with a network mode other than `none`, a control or checkpoint listener, or a served mount. `HandleStream` refuses every request with `UNSUPPORTED`. |
+| Phase 3 channels | Startup rejects the option with published ports, unix forwards, extensions, a mount attachment to the running sandbox, a writable workspace or bind mount, or a writable `hostfs` volume. |
+
+The tests delay a flush with a second source of the gate, not with a slow host file. No test fills the queue of a real guest and then cancels the run. A test of the writer alone covers that wait.
+
+The debug log of the Sentry (`Config.DebugLog`, `GVX_DEBUG_LOG`) and the system call trace (`GVX_STRACE`) are not behind the gate. They are tools of the operator. Do not send them to an observer that acts on them.
 
 ### 7.4 Phase 3: Remaining Channels and Evaluation
 

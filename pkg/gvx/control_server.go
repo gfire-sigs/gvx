@@ -276,6 +276,12 @@ func (s *Sandbox) HandleStream(ctx context.Context, stream *control.Stream, req 
 		closeUnusedFDs(fds)
 		fds = nil
 	}
+	if s.extSync != nil {
+		// A control stream carries the output of the guest, and it has no
+		// output gate yet.
+		closeUnusedFDs(fds)
+		return control.NewError(control.CodeUnsupported, "a sandbox with an ExternalSync volume has no control streams, because they have no output gate yet")
+	}
 	switch req.Method {
 	case control.MethodPing:
 		return s.handlePing(ctx, stream)

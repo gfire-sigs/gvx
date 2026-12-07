@@ -956,6 +956,9 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	if err := c.validateRootVolume(hasManifestLayers); err != nil {
 		return err
 	}
+	if err := c.validateExternalSync(); err != nil {
+		return err
+	}
 
 	if c.Stdout == nil {
 		c.Stdout = os.Stdout
