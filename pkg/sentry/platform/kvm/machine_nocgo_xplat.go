@@ -21,15 +21,18 @@ import (
 	"z.gfire.dev/gvx/pkg/ring0"
 )
 
+// init defaults direct kvm.New callers on linux/amd64 to full bounded address
+// space mapping and clamps PhysicalAddressBits to at most 40 bits.
 func init() {
-	// gvx embeds KVM inside multi-sandbox Go binaries and spawns pre-lockdown
-	// helpers before hostlockdown applies. Installing a process-wide
-	// SECCOMP_RET_TRAP filter on SYS_MMAP would survive fork/execve and kill
-	// child processes with SIGSYS. Map the entire address space on both cgo
-	// and !cgo builds, and clamp PhysicalAddressBits to the host CPU physical
-	// width (or 40 bits) via native CPUID without touching /proc or pkg/log.
-	// This filename sorts after machine_cgo.go, so it also clamps 36/39-bit
-	// CPUs when cgo is enabled (such as under go test -race).
+	// Direct kvm.New callers (cgo, unconfined embedders, and package tests)
+	// map the bounded address space instead of installing SECCOMP_RET_TRAP on
+	// SYS_MMAP. That filter would survive fork/execve and kill child processes
+	// with SIGSYS. Locked-down linux/amd64 !cgo sandboxes opt into deferred
+	// trapping through NewDeferredMmap and SealWithMmapTrap.
+	//
+	// Clamp PhysicalAddressBits to the host CPU physical width (at most 40
+	// bits) via native CPUID without touching /proc or pkg/log. Because this
+	// file sorts after machine_cgo.go, it also clamps 36/39-bit CPUs under cgo.
 	forceMappingEntireAddressSpace = true
 	fs := cpuid.FeatureSet{Function: &cpuid.Native{}}
 	if bits := uintptr(fs.PhysicalAddressBits()); bits >= 36 && bits < 40 {

@@ -313,7 +313,7 @@ Supported matches include `addrtype`, `comment`, `conntrack`, `icmp`, `icmp6`, `
 
 ### 4.9 Failures and Diagnostics
 
-`--backend=auto` selects `hvf` on macOS, `whpx` on Windows, and `systrap` on Android. On 4 KiB bare-metal Linux with usable `/dev/kvm`, `auto` selects `kvm`; inside a VM, on 16 KiB hosts, or without `/dev/kvm`, it selects `systrap` silently. A KVM start failure on an eligible host falls back to `systrap` with a warning. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
+`--backend=auto` selects `hvf` on macOS, `whpx` on Windows, and `systrap` on Linux and Android. Pass `--backend=kvm` on 4 KiB Linux hosts with usable `/dev/kvm` to select `kvm`. `systrap` runs on 4 KiB or 16 KiB hosts and inside VMs without `/dev/kvm`; `kvm` targets bare-metal 4 KiB Linux hosts. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
 
 `rungvx` distinguishes two exit code `137` causes: exceeding `--memory` prints a memory-limit message, while engine failures print `the execution engine stopped the guest` (`ErrEngineFault`). Set `GVX_DEBUG_LOG=1` (or `2`), `GVX_STRACE=1`, or `GVX_SYSTRAP_TRACE=1..4` for traces (see [`troubleshooting.md`](troubleshooting.md)). [`environment.md`](environment.md) lists each variable with the files that read it.
 
@@ -632,7 +632,7 @@ On `amd64`, inner stub processes inherit the outer Sentry's sealed syscall-patch
 
 ## 12. Android Operation
 
-On `android/arm64`, `--backend=auto` selects `systrap` because unprivileged Android apps lack `/dev/kvm`. Android launches `librungvx.so` via `dev.gfire.gvx.Gvx` with app-private `HOME`/`TMPDIR` and active `--host-dns` resolvers; see [`components/android.md`](components/android.md) for packaging and kernel adaptations.
+On `android/arm64`, `--backend=auto` selects `systrap` (unprivileged Android apps also lack `/dev/kvm`). Android launches `librungvx.so` via `dev.gfire.gvx.Gvx` with app-private `HOME`/`TMPDIR` and active `--host-dns` resolvers; see [`components/android.md`](components/android.md) for packaging and kernel adaptations.
 
 Because Android SELinux denies `linkat` hard links on app-data files (`EACCES`), use `ext4lite` volumes for workloads needing hard links. Android 12+ also terminates child processes when system-wide app children exceed 32 (`the execution engine stopped the guest`) and throttles CPU-heavy background children.
 

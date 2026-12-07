@@ -135,7 +135,7 @@ For full container orchestration workflows, see the [Docker Engine (`docker:dind
 
 ### How It Works
 
-Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, `kvm`, and `systrap`. `hvf` targets Apple Silicon, `whpx` targets Windows, `kvm` targets 4 KiB Linux, and `systrap` covers Linux, Android, and opt-in Windows. `--backend=auto` prefers `kvm` on 4 KiB bare-metal Linux with `/dev/kvm`; pass `--backend` for an engine and `--platform linux/ARCH` for image architecture.
+Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, `kvm`, and `systrap`. `hvf` targets Apple Silicon, `whpx` targets Windows, `kvm` targets 4 KiB Linux (`--backend=kvm`), and `systrap` is the default on Linux and Android (opt-in on Windows). Pass `--backend` to select an engine and `--platform linux/ARCH` to select image architecture.
 
 ![Overview of the gvx Sandbox Architecture](docs/assets/overview.svg)
 

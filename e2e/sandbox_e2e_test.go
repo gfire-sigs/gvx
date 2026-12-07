@@ -60,34 +60,13 @@ const (
 	rungvxPkg        = "z.gfire.dev/gvx/cmd/rungvx"
 )
 
-var linuxAutoPlatformOnce = sync.OnceValue(func() gvx.PlatformType {
-	if runtime.GOOS != "linux" {
-		return gvx.PlatformSystrap
-	}
-	tmpDir, err := os.MkdirTemp("", "gvx-probe-*")
-	if err != nil {
-		return gvx.PlatformSystrap
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	if info, err := gvx.ProbeSystemInfoWithOptions(gvx.SystemInfoOptions{
-		CacheDir:  tmpDir,
-		VolumeDir: tmpDir,
-	}); err == nil && info.DefaultBackend == string(gvx.PlatformKVM) {
-		return gvx.PlatformKVM
-	}
-	return gvx.PlatformSystrap
-})
-
 // autoPlatform returns the backend that -platform=auto selects: the hardware
-// hypervisor on Windows and macOS, KVM on bare-metal 4 KiB Linux with usable
-// /dev/kvm, and upstream systrap otherwise (including Linux VMs and Android).
+// hypervisor on Windows and macOS, and upstream systrap on Linux and Android.
 func autoPlatform() gvx.PlatformType {
 	switch runtime.GOOS {
 	case "windows":
 		return gvx.PlatformWHPX
-	case "linux":
-		return linuxAutoPlatformOnce()
-	case "android":
+	case "linux", "android":
 		return gvx.PlatformSystrap
 	}
 	return gvx.PlatformHVF
@@ -315,8 +294,8 @@ func TestE2EStaticAndDynamicELF64AcrossBackends(t *testing.T) {
 		t.Fatalf("BuildDynamicGuestELF64 failed: %v", err)
 	}
 
-	// -platform=auto must resolve to the hardware backend of the host OS, or
-	// to systrap on Windows without a hypervisor.
+	// -platform=auto must resolve to the default backend of the host OS
+	// (hvf on macOS, whpx or opt-in systrap on Windows, systrap on Linux/Android).
 	wantBackend := string(resolvedAutoPlatform())
 	for _, plat := range []gvx.PlatformType{gvx.PlatformAuto, autoPlatform()} {
 		requireExplicit := func(t *testing.T) {
@@ -1449,6 +1428,9 @@ func TestE2EKVMBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildGuestELF64: %v", err)
 	}
+	if runKVMDeferredChildIfRequested(t, elfData) {
+		return
+	}
 	if os.Getenv(e2eKVMConcurrentChildEnv) == "1" {
 		var wg sync.WaitGroup
 		errs := make([]error, 2)
@@ -1674,4 +1656,6 @@ func TestE2EKVMBackend(t *testing.T) {
 			t.Fatalf("concurrent KVM child failed: %v\n%s", err, out)
 		}
 	})
+
+	runKVMDeferredSubtests(t, elfData)
 }
