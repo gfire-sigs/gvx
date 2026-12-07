@@ -119,7 +119,7 @@ This table maps the files of `pkg/gvx` to their role.
 | `command.go` | Guest `argv` from image `Entrypoint` and `Cmd`, environment merge, default `PATH`, `HOME`, and `HOSTNAME`. |
 | `resources.go` | `ParseMemory`, `ParseCPUs`, `guestCPUs`, and `memoryGuard`, which polls guest memory use and kills the guest above the limit. |
 | `hostmem.go`, `hostmem_darwin.go`, `hostmem_linux.go`, `hostmem_windows.go` | Host RAM size, reported memory total, effective memory limit, and restore file limit. |
-| `boot_vfs.go` | Filesystem registration, kernel root mount namespace, guest root overlay, `/proc`, `/sys`, `/dev`, and configured mounts. |
+| `boot_vfs.go` | Filesystem registration, the root mount namespace of the kernel, guest root overlay, `/proc`, `/sys`, `/dev`, and configured mounts. |
 | `boot_net.go` | Root network namespace, default `/etc` files, NAT and WireGuard stacks, port forwarder pre-binding, and `--auto-publish`. |
 | `state_bridge.go` | Declarations of `ttyState`, `stdinPump`, `stdioDevice`, `stdioFD`, `guestNetnsCreator`, and `memoryFileChunks` with their restore hooks. The context keys carry the restore stdio, its collector, and the hook of a network namespace. |
 | `boot_stdio.go` | `ttyState` and its methods: input translation, terminal ioctls, the window size, the kernel stdio setup, and the checkpoint save barriers. It also holds the methods of `stdioFD`, which serve the reads, writes, and ioctls of a guest standard stream. |

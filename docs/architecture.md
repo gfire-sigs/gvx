@@ -196,6 +196,7 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 - Below the same header: an entry of the first column that does not exist below the directory.
 - A `toc:begin` block that lacks an entry for a heading of level 2 or 3.
 - A row of [`environment.md`](environment.md) that names a file without its variable. Such a row also fails when it lacks a Go or script file of the repository that reads the variable.
+- A `GVX_` variable without a row that has a reader outside test code and test data.
 - A code fence or an HTML comment that stays open to the end of a file.
 
 ![Upstream Synchronization Pipeline](assets/upstream-sync.svg)
@@ -409,7 +410,7 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ### 3.15 Sandbox Lifecycle
 
-`pkg/gvx` orders the subsystems of this section so that every host handle exists before `hostlockdown.Apply()` seals the process. The table below summarizes the stages. [Section 2](components/sandbox.md#2-design-and-invariants) of [`components/sandbox.md`](components/sandbox.md) holds the ordered steps and is the source of this table.
+`pkg/gvx` orders the subsystems of this section so that every host handle exists before `hostlockdown.Apply()` seals the process. The table below summarizes the stages. [Section 2](components/sandbox.md#2-design-and-invariants) of [`components/sandbox.md`](components/sandbox.md) holds the ordered steps and is the source of this table. Steps that open no host resource, such as the capture of the host identity and the CPU profile, stand only in that section.
 
 > [!IMPORTANT]
 > Add a new host resource to `New` or `Restore` before the lockdown stage. A resource that opens later fails under the active lockdown. [Section 2.1](components/sandbox.md#21-lifecycle-of-a-fresh-sandbox-new) lists the steps of `New`, and [Section 2.5](components/sandbox.md#25-restore-path) lists the differences of `Restore`.
