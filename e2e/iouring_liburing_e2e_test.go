@@ -21,12 +21,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -51,7 +54,8 @@ const (
 	liburingExitSkip      = 77 // T_EXIT_SKIP in liburing test/helpers.h.
 	liburingSkipMarker    = "gvx-skip:"
 
-	// liburingTestdataDir holds the expectation files and patch sets.
+	// liburingTestdataDir holds the expectation files and patch sets. The
+	// test binary embeds it, so a run outside the source tree finds it.
 	liburingTestdataDir = "testdata"
 	// liburingKnownFailuresFile lists expected failures of unpatched
 	// releases, relative to liburingTestdataDir.
@@ -71,6 +75,19 @@ const (
 	// liburingBuildLogTail bounds the build log excerpt in a fatal report.
 	liburingBuildLogTail = 80
 )
+
+//go:embed testdata/liburing-known-failures.txt testdata/liburing-patches
+var liburingTestdataEmbed embed.FS
+
+// liburingTestdata returns the embedded expectation files and patch sets.
+// Android and the 16 KB kernel run the e2e binary without the source tree.
+func liburingTestdata() fs.FS {
+	sub, err := fs.Sub(liburingTestdataEmbed, liburingTestdataDir)
+	if err != nil {
+		panic(fmt.Sprintf("liburing testdata: %v", err))
+	}
+	return sub
+}
 
 // liburingLimitOverrides raises sandbox io_uring limits for single tests of
 // one patched release. Each test exceeds a documented gvx policy limit
@@ -163,44 +180,44 @@ func (p liburingProfile) classify(name string, exitCode int, timedOut bool, runE
 	return classifyLiburingResult(name, exitCode, timedOut, runErr, stdout, stderr, dur, p.known, p.mustPass)
 }
 
-// loadLiburingProfile reads the profile of version below root. A patch set
+// loadLiburingProfile reads the profile of version from fsys. A patch set
 // directory must hold at least one patch, its own expectation file, and a
 // test list that names every patched, variant, overridden, and expected-fail
 // test. Limit overrides require a patch set.
-func loadLiburingProfile(root, version string, overrides map[string]map[string]gvx.IOUringLimits) (liburingProfile, error) {
+func loadLiburingProfile(fsys fs.FS, version string, overrides map[string]map[string]gvx.IOUringLimits) (liburingProfile, error) {
 	prof := liburingProfile{version: version, limits: overrides[version], timeouts: liburingTimeoutOverrides[version]}
 	if !liburingVersionPattern.MatchString(version) {
 		return prof, fmt.Errorf("liburing release %q is not a dotted decimal version such as 2.9", version)
 	}
-	patches, err := loadLiburingPatches(root, version)
+	patches, err := loadLiburingPatches(fsys, version)
 	if err != nil {
 		return prof, err
 	}
 	prof.patches = patches
 	if len(patches) == 0 {
 		if len(prof.limits) > 0 || len(prof.timeouts) > 0 {
-			return prof, fmt.Errorf("liburing %s has limit or timeout overrides but no patch set in %s", version, filepath.Join(root, liburingPatchesDir, version))
+			return prof, fmt.Errorf("liburing %s has limit or timeout overrides but no patch set in %s", version, path.Join(liburingPatchesDir, version))
 		}
-		prof.knownPath = filepath.Join(root, liburingKnownFailuresFile)
+		prof.knownPath = liburingKnownFailuresFile
 	} else {
-		prof.knownPath = filepath.Join(root, liburingPatchesDir, version, liburingPatchSetKnownFailures)
+		prof.knownPath = path.Join(liburingPatchesDir, version, liburingPatchSetKnownFailures)
 	}
-	prof.known, err = loadLiburingKnownFailures(prof.knownPath)
+	prof.known, err = loadLiburingKnownFailures(fsys, prof.knownPath)
 	if err != nil {
 		return prof, fmt.Errorf("liburing %s expectations: %w", version, err)
 	}
 	if len(patches) == 0 {
 		return prof, nil
 	}
-	testsPath := filepath.Join(root, liburingPatchesDir, version, liburingPatchSetTests)
-	prof.tests, err = loadLiburingTestList(testsPath)
+	testsPath := path.Join(liburingPatchesDir, version, liburingPatchSetTests)
+	prof.tests, err = loadLiburingTestList(fsys, testsPath)
 	if err != nil {
 		return prof, fmt.Errorf("liburing %s test list: %w", version, err)
 	}
 	if unlisted := missingLiburingTests(prof.tests, prof.namedTests()); len(unlisted) > 0 {
 		return prof, fmt.Errorf("%s lacks named tests %v", testsPath, unlisted)
 	}
-	unpatchedKnown, err := loadLiburingKnownFailures(filepath.Join(root, liburingKnownFailuresFile))
+	unpatchedKnown, err := loadLiburingKnownFailures(fsys, liburingKnownFailuresFile)
 	if err != nil {
 		return prof, fmt.Errorf("liburing unpatched expectations: %w", err)
 	}
@@ -228,8 +245,8 @@ func loadLiburingProfile(root, version string, overrides map[string]map[string]g
 }
 
 // loadLiburingTestList reads one test name per non-comment line.
-func loadLiburingTestList(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+func loadLiburingTestList(fsys fs.FS, name string) ([]string, error) {
+	data, err := fs.ReadFile(fsys, name)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +260,7 @@ func loadLiburingTestList(path string) ([]string, error) {
 	}
 	slices.Sort(names)
 	if len(names) == 0 || len(slices.Compact(slices.Clone(names))) != len(names) {
-		return nil, fmt.Errorf("%s: empty list or duplicate names", path)
+		return nil, fmt.Errorf("%s: empty list or duplicate names", name)
 	}
 	return names, nil
 }
@@ -300,14 +317,14 @@ func missingLiburingTests(built, required []string) []string {
 	return missing
 }
 
-// loadLiburingPatches reads <root>/liburing-patches/<version>/*.patch in
+// loadLiburingPatches reads liburing-patches/<version>/*.patch of fsys in
 // name order and converts CRLF line endings to LF, so a Windows checkout
 // stages the same bytes. A missing version directory yields no patches; an
 // existing directory without a patch is an error.
-func loadLiburingPatches(root, version string) ([]liburingPatch, error) {
-	dir := filepath.Join(root, liburingPatchesDir, version)
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
+func loadLiburingPatches(fsys fs.FS, version string) ([]liburingPatch, error) {
+	dir := path.Join(liburingPatchesDir, version)
+	entries, err := fs.ReadDir(fsys, dir)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
@@ -318,7 +335,7 @@ func loadLiburingPatches(root, version string) ([]liburingPatch, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".patch") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		data, err := fs.ReadFile(fsys, path.Join(dir, e.Name()))
 		if err != nil {
 			return nil, err
 		}
@@ -519,8 +536,8 @@ func parseLiburingKnownFailures(r io.Reader) (map[string]string, error) {
 	return entries, nil
 }
 
-func loadLiburingKnownFailures(path string) (map[string]string, error) {
-	f, err := os.Open(path)
+func loadLiburingKnownFailures(fsys fs.FS, name string) (map[string]string, error) {
+	f, err := fsys.Open(name)
 	if err != nil {
 		return nil, err
 	}
@@ -902,7 +919,7 @@ func TestE2ELiburingConformance(t *testing.T) {
 	}
 	filter := parseLiburingTestFilter(os.Getenv("GVX_E2E_LIBURING_TESTS"))
 
-	prof, err := loadLiburingProfile(liburingTestdataDir, version, liburingLimitOverrides)
+	prof, err := loadLiburingProfile(liburingTestdata(), version, liburingLimitOverrides)
 	if err != nil {
 		t.Fatalf("load liburing %s profile: %v", version, err)
 	}
@@ -992,7 +1009,7 @@ func TestE2ELiburingConformance(t *testing.T) {
 // unpatched release, so the tests cover both expectation files.
 func liburingProfileVersions(t *testing.T) []string {
 	t.Helper()
-	entries, err := os.ReadDir(filepath.Join(liburingTestdataDir, liburingPatchesDir))
+	entries, err := fs.ReadDir(liburingTestdata(), liburingPatchesDir)
 	if err != nil {
 		t.Fatalf("read patch sets: %v", err)
 	}
@@ -1009,7 +1026,7 @@ func liburingProfileVersions(t *testing.T) []string {
 
 func TestLiburingKnownFailuresFileValid(t *testing.T) {
 	for _, version := range liburingProfileVersions(t) {
-		prof, err := loadLiburingProfile(liburingTestdataDir, version, liburingLimitOverrides)
+		prof, err := loadLiburingProfile(liburingTestdata(), version, liburingLimitOverrides)
 		if err != nil {
 			t.Fatalf("load liburing %s profile: %v", version, err)
 		}
@@ -1028,7 +1045,7 @@ func TestLiburingKnownFailuresFileValid(t *testing.T) {
 // validateLiburingPatch against the expectations of its own release.
 func TestLiburingPatchesValid(t *testing.T) {
 	for _, version := range liburingProfileVersions(t) {
-		prof, err := loadLiburingProfile(liburingTestdataDir, version, liburingLimitOverrides)
+		prof, err := loadLiburingProfile(liburingTestdata(), version, liburingLimitOverrides)
 		if err != nil {
 			t.Fatalf("load liburing %s profile: %v", version, err)
 		}
@@ -1043,7 +1060,7 @@ func TestLiburingPatchesValid(t *testing.T) {
 // TestLiburingPatchesValidWithCRLF checks that a CRLF checkout of a patch
 // loads as LF and that validation tolerates CR line endings.
 func TestLiburingPatchesValidWithCRLF(t *testing.T) {
-	src, err := loadLiburingProfile(liburingTestdataDir, defaultLiburingVersion, liburingLimitOverrides)
+	src, err := loadLiburingProfile(liburingTestdata(), defaultLiburingVersion, liburingLimitOverrides)
 	if err != nil {
 		t.Fatalf("load liburing %s profile: %v", defaultLiburingVersion, err)
 	}
@@ -1053,21 +1070,21 @@ func TestLiburingPatchesValidWithCRLF(t *testing.T) {
 		t.Fatal(err)
 	}
 	crlf := func(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\n"), []byte("\r\n")) }
-	knownData, err := os.ReadFile(src.knownPath)
+	knownData, err := fs.ReadFile(liburingTestdata(), src.knownPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, liburingPatchSetKnownFailures), crlf(knownData), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	testsData, err := os.ReadFile(filepath.Join(liburingTestdataDir, liburingPatchesDir, defaultLiburingVersion, liburingPatchSetTests))
+	testsData, err := fs.ReadFile(liburingTestdata(), path.Join(liburingPatchesDir, defaultLiburingVersion, liburingPatchSetTests))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, liburingPatchSetTests), crlf(testsData), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	unpatchedData, err := os.ReadFile(filepath.Join(liburingTestdataDir, liburingKnownFailuresFile))
+	unpatchedData, err := fs.ReadFile(liburingTestdata(), liburingKnownFailuresFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1082,7 +1099,7 @@ func TestLiburingPatchesValidWithCRLF(t *testing.T) {
 			t.Errorf("validate CRLF %s: %v", p.name, errs)
 		}
 	}
-	got, err := loadLiburingProfile(root, defaultLiburingVersion, liburingLimitOverrides)
+	got, err := loadLiburingProfile(os.DirFS(root), defaultLiburingVersion, liburingLimitOverrides)
 	if err != nil {
 		t.Fatalf("load CRLF profile: %v", err)
 	}
@@ -1108,11 +1125,11 @@ func TestLiburingPatchesValidWithCRLF(t *testing.T) {
 // TestLiburingProfileSelection checks that only a release with a patch set
 // uses its reduced expectations and limit overrides.
 func TestLiburingProfileSelection(t *testing.T) {
-	patched, err := loadLiburingProfile(liburingTestdataDir, defaultLiburingVersion, liburingLimitOverrides)
+	patched, err := loadLiburingProfile(liburingTestdata(), defaultLiburingVersion, liburingLimitOverrides)
 	if err != nil {
 		t.Fatalf("load %s: %v", defaultLiburingVersion, err)
 	}
-	unpatched, err := loadLiburingProfile(liburingTestdataDir, "2.5", liburingLimitOverrides)
+	unpatched, err := loadLiburingProfile(liburingTestdata(), "2.5", liburingLimitOverrides)
 	if err != nil {
 		t.Fatalf("load 2.5: %v", err)
 	}
@@ -1155,20 +1172,20 @@ func TestLiburingProfileSelection(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadLiburingProfile(root, "9.9", nil); err == nil {
+	if _, err := loadLiburingProfile(os.DirFS(root), "9.9", nil); err == nil {
 		t.Errorf("empty patch set loaded without error")
 	}
 	if err := os.WriteFile(filepath.Join(dir, "link.patch"), []byte("x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadLiburingProfile(root, "9.9", nil); err == nil {
+	if _, err := loadLiburingProfile(os.DirFS(root), "9.9", nil); err == nil {
 		t.Errorf("patch set without %s loaded without error", liburingPatchSetKnownFailures)
 	}
 	overrides := map[string]map[string]gvx.IOUringLimits{"9.8": {"poll": {MaxInflight: 1}}}
 	if err := os.WriteFile(filepath.Join(root, liburingKnownFailuresFile), []byte("poll reason\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadLiburingProfile(root, "9.8", overrides); err == nil {
+	if _, err := loadLiburingProfile(os.DirFS(root), "9.8", overrides); err == nil {
 		t.Errorf("overrides without a patch set loaded without error")
 	}
 }
@@ -1220,11 +1237,11 @@ func TestLiburingPatchValidationRejects(t *testing.T) {
 // limit-override test, or an unmasked expected failure must fail the gate;
 // an ordinary upstream skip stays a skip.
 func TestLiburingMustPassSkipIsUnexpected(t *testing.T) {
-	prof, err := loadLiburingProfile(liburingTestdataDir, defaultLiburingVersion, liburingLimitOverrides)
+	prof, err := loadLiburingProfile(liburingTestdata(), defaultLiburingVersion, liburingLimitOverrides)
 	if err != nil {
 		t.Fatalf("load %s: %v", defaultLiburingVersion, err)
 	}
-	unpatched, err := loadLiburingProfile(liburingTestdataDir, "2.5", liburingLimitOverrides)
+	unpatched, err := loadLiburingProfile(liburingTestdata(), "2.5", liburingLimitOverrides)
 	if err != nil {
 		t.Fatalf("load 2.5: %v", err)
 	}
@@ -1342,7 +1359,7 @@ func TestLiburingVersionValidation(t *testing.T) {
 		if liburingVersionPattern.MatchString(v) {
 			t.Errorf("version %q accepted", v)
 		}
-		if _, err := loadLiburingProfile(liburingTestdataDir, v, liburingLimitOverrides); err == nil {
+		if _, err := loadLiburingProfile(liburingTestdata(), v, liburingLimitOverrides); err == nil {
 			t.Errorf("loadLiburingProfile(%q) succeeded", v)
 		}
 	}
@@ -1376,7 +1393,7 @@ func TestLiburingRequiredTests(t *testing.T) {
 // binaries except the seven expected failures and nop were withheld. The
 // gate must reject it rather than report an eight-test pass.
 func TestLiburingWithheldBinaries(t *testing.T) {
-	prof, err := loadLiburingProfile(liburingTestdataDir, defaultLiburingVersion, liburingLimitOverrides)
+	prof, err := loadLiburingProfile(liburingTestdata(), defaultLiburingVersion, liburingLimitOverrides)
 	if err != nil {
 		t.Fatalf("load %s: %v", defaultLiburingVersion, err)
 	}
@@ -1410,20 +1427,20 @@ func TestLiburingWithheldBinaries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	knownData, err := os.ReadFile(prof.knownPath)
+	knownData, err := fs.ReadFile(liburingTestdata(), prof.knownPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, liburingPatchSetKnownFailures), knownData, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadLiburingProfile(root, defaultLiburingVersion, liburingLimitOverrides); err == nil {
+	if _, err := loadLiburingProfile(os.DirFS(root), defaultLiburingVersion, liburingLimitOverrides); err == nil {
 		t.Errorf("patch set without %s loaded without error", liburingPatchSetTests)
 	}
 	if err := os.WriteFile(filepath.Join(dir, liburingPatchSetTests), []byte("nop\nlink\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadLiburingProfile(root, defaultLiburingVersion, liburingLimitOverrides); err == nil {
+	if _, err := loadLiburingProfile(os.DirFS(root), defaultLiburingVersion, liburingLimitOverrides); err == nil {
 		t.Errorf("test list without the named tests loaded without error")
 	}
 }
