@@ -270,11 +270,8 @@ func (c *Client) Capset(id, version uint32) ([]byte, bool) {
 // CreateContext creates ctxID with capsetID and waits for the reply. name is
 // the guest debug name (at most 64 bytes; may be empty).
 func (c *Client) CreateContext(ctx context.Context, ctxID, capsetID uint32, name string) error {
-	if err := c.lostErr(); err != nil {
+	if err := c.requireRequestIDs(gpuproto.OpCtxCreate, ctxID); err != nil {
 		return err
-	}
-	if ctxID == 0 {
-		return &gpuproto.StatusError{Op: gpuproto.OpCtxCreate, Status: gpuproto.StatusInvalid}
 	}
 	payload, err := gpuproto.AppendCtxCreate(nil, capsetID, name)
 	if err != nil {
@@ -295,11 +292,8 @@ func (c *Client) CreateContext(ctx context.Context, ctxID, capsetID uint32, name
 
 // DestroyContext sends CTX_DESTROY and returns without waiting for the reply.
 func (c *Client) DestroyContext(ctxID uint32) error {
-	if err := c.lostErr(); err != nil {
+	if err := c.requireRequestIDs(gpuproto.OpCtxDestroy, ctxID); err != nil {
 		return err
-	}
-	if ctxID == 0 {
-		return &gpuproto.StatusError{Op: gpuproto.OpCtxDestroy, Status: gpuproto.StatusInvalid}
 	}
 	cl := &call{
 		op:      gpuproto.OpCtxDestroy,
@@ -404,11 +398,8 @@ func (c *Client) Transfer(ctx context.Context, req gpuproto.Transfer) error {
 // UnrefResource sends RES_UNREF (detach, then unref) and returns without
 // waiting for the reply.
 func (c *Client) UnrefResource(ctxID, resID uint32) error {
-	if err := c.lostErr(); err != nil {
+	if err := c.requireRequestIDs(gpuproto.OpResUnref, ctxID, resID); err != nil {
 		return err
-	}
-	if ctxID == 0 || resID == 0 {
-		return &gpuproto.StatusError{Op: gpuproto.OpResUnref, Status: gpuproto.StatusInvalid}
 	}
 	payload := gpuproto.AppendPayload(nil, gpuproto.ResUnrefRequest{ResID: resID})
 	cl := &call{
@@ -424,11 +415,8 @@ func (c *Client) UnrefResource(ctxID, resID uint32) error {
 // renderer serves earlier requests. A write that blocks past the submit
 // timeout after the renderer answered every earlier request loses the renderer.
 func (c *Client) Submit(ctxID uint32, cmd []byte, fence *gpuproto.Fence) error {
-	if err := c.lostErr(); err != nil {
+	if err := c.requireRequestIDs(gpuproto.OpSubmit, ctxID); err != nil {
 		return err
-	}
-	if ctxID == 0 {
-		return &gpuproto.StatusError{Op: gpuproto.OpSubmit, Status: gpuproto.StatusInvalid}
 	}
 	if len(cmd)%4 != 0 || len(cmd) > gpuproto.MaxSubmitBytes {
 		return &gpuproto.StatusError{Op: gpuproto.OpSubmit, Status: gpuproto.StatusInvalid}
@@ -530,6 +518,18 @@ func (c *Client) lostErr() error {
 	err := c.lost
 	c.mu.Unlock()
 	return err
+}
+
+func (c *Client) requireRequestIDs(op gpuproto.Op, ids ...uint32) error {
+	if err := c.lostErr(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if id == 0 {
+			return &gpuproto.StatusError{Op: op, Status: gpuproto.StatusInvalid}
+		}
+	}
+	return nil
 }
 
 func (c *Client) register(cl *call) (uint32, error) {
