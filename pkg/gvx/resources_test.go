@@ -17,6 +17,7 @@ package gvx
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,6 +41,12 @@ func TestParseMemory(t *testing.T) {
 		{"1t", 1 << 40},
 		{"0", 0},
 		{"0m", 0},
+		{"0.0", 0},
+		{"0.", 0},
+		{".0", 0},
+		{"0B", 0},
+		{"0.0b", 0},
+		{"0.00m", 0},
 		{" 64m ", 64 << 20},
 	} {
 		got, err := ParseMemory(tc.in)
@@ -53,6 +60,38 @@ func TestParseMemoryRejectsBadSizes(t *testing.T) {
 	for _, in := range []string{"", "m", "abc", "-1m", "1x", "1.2.3m", "5m", "6291455", "9999999999t", "nan", "inf"} {
 		if got, err := ParseMemory(in); !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("ParseMemory(%q) = (%d, %v), want an ErrInvalidConfig error", in, got, err)
+		}
+	}
+}
+
+func TestParseMemoryRejectsNonZeroBelowOneByte(t *testing.T) {
+	cases := []string{
+		"0.5b",
+		"0.5",
+		"0.9b",
+		".5",
+		".5b",
+		" 0.5B ",
+		"0.0005k",
+		"0.0005kb",
+		"0.0000005m",
+		"0.0000005mb",
+		"0.0000000005g",
+		"0.0000000005gb",
+		"0.0000000000005t",
+		"0.0000000000005tb",
+		"0." + strings.Repeat("0", 323) + "2",
+		"0." + strings.Repeat("0", 324) + "1",
+		"0." + strings.Repeat("0", 324) + "1b",
+		"0." + strings.Repeat("0", 324) + "1m",
+	}
+	for _, in := range cases {
+		got, err := ParseMemory(in)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("ParseMemory(%q) = (%d, %v), want an ErrInvalidConfig error", in, got, err)
+		}
+		if got != 0 {
+			t.Errorf("ParseMemory(%q) = %d on the error path, want 0", in, got)
 		}
 	}
 }
