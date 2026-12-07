@@ -600,7 +600,13 @@ func TestDocsFlagDestinationsOfSingleFieldRows(t *testing.T) {
 			case copied && inverted:
 				t.Errorf("the destination %q of the flag %q holds the markers and their opposites", paths[0], form)
 			case !copied && !inverted:
-				o := outcomes[0]
+				o := outcomes[len(outcomes)-1]
+				for _, candidate := range outcomes {
+					if !reflect.DeepEqual(candidate.want, baseline) {
+						o = candidate // the first marker whose copied value differs from the default
+						break
+					}
+				}
 				t.Errorf("the row of %q names %q as the destination of %q, which holds %v for the value %q", row[0], paths[0], form, o.value, o.marker)
 			}
 			if mark := strings.Contains(row[1], "(inverted)"); mark != inverted {

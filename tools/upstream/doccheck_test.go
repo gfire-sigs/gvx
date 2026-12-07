@@ -79,6 +79,8 @@ func TestCheckDocReferencesReportsUnresolvedLinksAnchorsAndPaths(t *testing.T) {
 
 func TestRunDocCheckModePrintsViolationsAndFails(t *testing.T) {
 	root, _ := writeMainRepo(t, cleanRepo())
+	writeTestFile(t, root, "docs/environment.md", "| Variable | Effect | Default | Source |\n| :--- | :--- | :--- | :--- |\n| `GVX_ONE` | Does something. | Off | `pkg/real/x.go` |\n")
+	writeTestFile(t, root, "pkg/real/x.go", "package real\n\nvar one = os.Getenv(\"GVX_ONE\")\n")
 	writeTestFile(t, root, "README.md", "[gone](docs/gone.md)\n")
 
 	_, stderr, err := runTool(t, "-mode=doccheck", "-root", root)
@@ -226,7 +228,8 @@ func TestRunDocCheckAndIndexNeedNoAllowlist(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, root, "README.md", "[ok](docs/ok.md) `pkg/real/x.go`\n")
 	writeTestFile(t, root, "docs/ok.md", "# OK\n")
-	writeTestFile(t, root, "pkg/real/x.go", "package real\n")
+	writeTestFile(t, root, "docs/environment.md", "| Variable | Effect | Default | Source |\n| :--- | :--- | :--- | :--- |\n| `GVX_ONE` | Does something. | Off | `pkg/real/x.go` |\n")
+	writeTestFile(t, root, "pkg/real/x.go", "package real\n\nvar one = os.Getenv(\"GVX_ONE\")\n")
 	if _, stderr, err := runTool(t, "-mode=doccheck", "-root", root); err != nil || stderr != "" {
 		t.Fatalf("doccheck without an allowlist: err=%v stderr=%q", err, stderr)
 	}
@@ -722,5 +725,31 @@ func TestCheckDocReferencesTreatsAnIndentedFenceMarkerAsCode(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Fatalf("CheckDocReferences reported valid Markdown:\n%v", got)
+	}
+}
+
+func TestRunDocCheckFailsWithoutEnvironmentRows(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "docs/ok.md", "# OK\n")
+	if _, _, err := runTool(t, "-mode=doccheck", "-root", root); err == nil || !strings.Contains(err.Error(), "docs/environment.md is missing") {
+		t.Fatalf("doccheck without the environment page: err=%v, want a missing-page error", err)
+	}
+	writeTestFile(t, root, "docs/environment.md", "| Variable | Effect | Default | Source |\n| :--- | :--- | :--- | :--- |\n| GVX_ONE | Does something. | Off | `pkg/real/x.go` |\n")
+	if _, _, err := runTool(t, "-mode=doccheck", "-root", root); err == nil || !strings.Contains(err.Error(), "holds no table row") {
+		t.Fatalf("doccheck with a page that holds no row: err=%v, want a missing-row error", err)
+	}
+}
+
+func TestCheckEnvVarDocsIgnoresABarePrefix(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "docs/environment.md", "| Variable | Effect | Default | Source |\n| :--- | :--- | :--- | :--- |\n| `GVX_ONE` | Does something. | Off | `pkg/real/x.go` |\n")
+	writeTestFile(t, root, "pkg/real/x.go", "package real\n\nvar joined = os.Getenv(\"GVX_\" + \"TWO\")\nvar one = os.Getenv(\"GVX_ONE\")\n")
+
+	got, err := CheckEnvVarDocs(root)
+	if err != nil {
+		t.Fatalf("CheckEnvVarDocs: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("CheckEnvVarDocs reported a bare prefix as a variable:\n%v", got)
 	}
 }
