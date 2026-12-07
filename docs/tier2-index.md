@@ -154,6 +154,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/platform/kvm/machine_nocgo_xplat.go` | init defaults direct kvm.New callers on linux/amd64 to full bounded address space mapping and clamps PhysicalAddressBits to at most 40 bits. |
 | `pkg/sentry/platform/kvm/mmap_defer_amd64_nocgo_xplat.go` | NewDeferredMmap opens KVM on linux/amd64 (!cgo) without mapping the entire address space or installing a SYS_MMAP seccomp trap yet. |
 | `pkg/sentry/platform/kvm/mmap_defer_other_xplat.go` | NewDeferredMmap delegates to New on arm64 and cgo builds, where KVM maps the full bounded address space directly instead of trapping SYS_MMAP. |
+| `pkg/sentry/platform/kvm/mmap_slots_xplat.go` | HasMappedVirtualAddr reports whether the KVM memory slot covering virtual is mapped in k. |
 | `pkg/sentry/platform/mmap_min_addr_android_xplat.go` | systemMMapMinAddrSource is the source file. |
 | `pkg/sentry/platform/mmap_min_addr_darwin.go` | SystemMMapMinAddr returns the minimum guest user virtual address on macOS. |
 | `pkg/sentry/platform/mmap_min_addr_measure_xplat.go` | probeMMapMinAddrLimit bounds measureMMapMinAddr. |

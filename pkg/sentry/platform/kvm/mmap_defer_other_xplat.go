@@ -17,6 +17,7 @@
 package kvm
 
 import (
+	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/fd"
 	"z.gfire.dev/gvx/pkg/seccomp"
 )
@@ -24,6 +25,7 @@ import (
 // NewDeferredMmap delegates to New on arm64 and cgo builds, where KVM maps the
 // full bounded address space directly instead of trapping SYS_MMAP.
 func NewDeferredMmap(deviceFile *fd.FD, config Config) (*KVM, error) {
+	cpuid.Initialize()
 	return New(deviceFile, config)
 }
 
@@ -47,10 +49,4 @@ func (*KVM) EnsureFullAddressSpaceMapped() error {
 // rule on arm64 and cgo builds.
 func (*KVM) SealWithMmapTrap(_ int, installFilter func(seccomp.RuleSet) error) error {
 	return installFilter(seccomp.RuleSet{})
-}
-
-// MmapTrapCalls returns the number of trapped host mmap calls that
-// seccompMmapHandler intercepted in this process.
-func MmapTrapCalls() uint64 {
-	return mmapCallCounter.Value()
 }

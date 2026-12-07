@@ -208,6 +208,13 @@ func TestDeferredMmapAllowsChildExecAndUpgrades(t *testing.T) {
 		if faultBlockSize != deferredFaultBlockSize {
 			t.Fatalf("faultBlockSize = %#x, want %#x", faultBlockSize, deferredFaultBlockSize)
 		}
+		hint, ok := k.UnmappedVirtualHint(0)
+		if !ok {
+			t.Fatal("UnmappedVirtualHint(0) = false after NewDeferredMmap, want unmapped 8 GiB slot")
+		}
+		if k.HasMappedVirtualAddr(hint) {
+			t.Fatalf("HasMappedVirtualAddr(%#x) = true before upgrade, want false", hint)
+		}
 
 		exe, err := os.Executable()
 		if err != nil {
@@ -227,6 +234,12 @@ func TestDeferredMmapAllowsChildExecAndUpgrades(t *testing.T) {
 		}
 		if faultBlockSize != deferredFaultBlockSize {
 			t.Fatalf("faultBlockSize mutated during upgrade: got %#x, want %#x", faultBlockSize, deferredFaultBlockSize)
+		}
+		if !k.HasMappedVirtualAddr(hint) {
+			t.Fatalf("HasMappedVirtualAddr(%#x) = false after EnsureFullAddressSpaceMapped, want true", hint)
+		}
+		if rem, ok := k.UnmappedVirtualHint(0); ok {
+			t.Fatalf("UnmappedVirtualHint(0) = (%#x, true) after EnsureFullAddressSpaceMapped, want false", rem)
 		}
 		if out, err := exec.CommandContext(ctx, exe, "-test.run=^$").CombinedOutput(); err != nil {
 			t.Fatalf("child exec after EnsureFullAddressSpaceMapped failed: %v (%s)", err, out)

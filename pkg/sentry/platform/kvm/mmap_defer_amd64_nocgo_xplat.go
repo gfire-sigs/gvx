@@ -27,6 +27,7 @@ import (
 	"weak"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
+	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/fd"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/ring0/pagetables"
@@ -74,6 +75,7 @@ func lookupDeferredEntryLocked(k *KVM) *deferredMmapEntry {
 // the same process while a deferred VM is active. If an earlier New call
 // already widened faultBlockSize to 4 TiB, NewDeferredMmap delegates to New.
 func NewDeferredMmap(deviceFile *fd.FD, config Config) (*KVM, error) {
+	cpuid.Initialize()
 	deferredMmapMu.Lock()
 	defer deferredMmapMu.Unlock()
 
@@ -222,12 +224,6 @@ func (k *KVM) SealWithMmapTrap(mapsFD int, installFilter func(seccomp.RuleSet) e
 	}
 	entry.mode = kvmMmapSealed
 	return nil
-}
-
-// MmapTrapCalls returns the number of trapped host mmap calls that
-// seccompMmapHandler intercepted in this process.
-func MmapTrapCalls() uint64 {
-	return mmapCallCounter.Value()
 }
 
 type physicalSpan struct {

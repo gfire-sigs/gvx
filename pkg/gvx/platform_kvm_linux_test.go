@@ -30,6 +30,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"z.gfire.dev/gvx/internal/testelf"
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -241,8 +242,55 @@ func TestKVMDeferredMmapSeccompRuleOrder(t *testing.T) {
 	})
 }
 
+const kvmTestSlotMapLen = 64 << 10
+
+func currentSharedKVM() *kvm.KVM {
+	sharedKVMState.mu.Lock()
+	defer sharedKVMState.mu.Unlock()
+	return sharedKVMState.plat
+}
+
+// mapUnmappedKVMSlot finds an unmapped KVM fault block, maps 64 KiB into it
+// with MAP_FIXED_NOREPLACE and MAP_POPULATE, and returns the mapped address.
+func mapUnmappedKVMSlot(plat *kvm.KVM) (uintptr, error) {
+	var minAddr uintptr
+	for range 16 {
+		hint, ok := plat.UnmappedVirtualHint(minAddr)
+		if !ok {
+			return 0, errors.New("no unmapped KVM fault block available")
+		}
+		if plat.HasMappedVirtualAddr(hint) {
+			return 0, fmt.Errorf("HasMappedVirtualAddr(%#x) = true before mmap, want false", hint)
+		}
+		addr, _, errno := unix.Syscall6(
+			unix.SYS_MMAP,
+			hint,
+			kvmTestSlotMapLen,
+			unix.PROT_READ|unix.PROT_WRITE,
+			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_FIXED_NOREPLACE|unix.MAP_POPULATE,
+			^uintptr(0),
+			0,
+		)
+		if errno == unix.EEXIST {
+			minAddr = hint + 1
+			continue
+		}
+		if errno != 0 {
+			return 0, fmt.Errorf("mmap(hint=%#x): %w", hint, errno)
+		}
+		if addr != hint {
+			_, _, _ = unix.Syscall(unix.SYS_MUNMAP, addr, kvmTestSlotMapLen, 0)
+			return 0, fmt.Errorf("mmap(hint=%#x) returned %#x", hint, addr)
+		}
+		return addr, nil
+	}
+	return 0, errors.New("exhausted candidate unmapped KVM slots after EEXIST collisions")
+}
+
 type kvmPreLockdownProbeExtension struct {
-	helperExe string
+	helperExe      string
+	expectDeferred bool
+	gapAddr        uintptr
 }
 
 func (*kvmPreLockdownProbeExtension) Name() string                 { return "kvm-prelockdown-probe" }
@@ -263,17 +311,45 @@ func (e *kvmPreLockdownProbeExtension) OpenPreLockdown(ctx context.Context, env 
 	if err := hp.Wait(); err != nil {
 		return nil, fmt.Errorf("pre-lockdown helper failed (possible SIGSYS): %w", err)
 	}
-	// Allocate a host VMA between openPlatform and hostlockdown.Apply so
-	// SealWithMmapTrap must sync it via the pre-opened /proc/self/maps FD.
-	mapping, err := unix.Mmap(-1, 0, 64<<10, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	plat := currentSharedKVM()
+	if plat == nil {
+		return nil, errors.New("shared KVM platform not initialized")
+	}
+	if e.expectDeferred {
+		// Allocate a host VMA inside an unmapped 8 GiB block between
+		// openPlatform and hostlockdown.Apply. It must stay unmapped until
+		// SealWithMmapTrap reads the pre-opened /proc/self/maps descriptor.
+		gapAddr, err := mapUnmappedKVMSlot(plat)
+		if err != nil {
+			return nil, fmt.Errorf("pre-lockdown gap mmap: %w", err)
+		}
+		if plat.HasMappedVirtualAddr(gapAddr) {
+			_, _, _ = unix.Syscall(unix.SYS_MUNMAP, gapAddr, kvmTestSlotMapLen, 0)
+			return nil, fmt.Errorf("gap VMA %#x mapped before hostlockdown.Apply (unexpected pre-lockdown trap)", gapAddr)
+		}
+		e.gapAddr = gapAddr
+		return &kvmPreLockdownProbeBound{rawAddr: gapAddr}, nil
+	}
+
+	if hint, ok := plat.UnmappedVirtualHint(0); ok {
+		return nil, fmt.Errorf("full-mapped KVM unexpectedly reported unmapped slot at %#x", hint)
+	}
+	mapping, err := unix.Mmap(-1, 0, kvmTestSlotMapLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	if err != nil {
 		return nil, fmt.Errorf("pre-lockdown gap mmap: %w", err)
 	}
 	mapping[0] = 0x5a
+	gapAddr := uintptr(unsafe.Pointer(&mapping[0]))
+	if !plat.HasMappedVirtualAddr(gapAddr) {
+		_ = unix.Munmap(mapping)
+		return nil, fmt.Errorf("full-mapped KVM did not cover gap VMA %#x", gapAddr)
+	}
+	e.gapAddr = gapAddr
 	return &kvmPreLockdownProbeBound{mapping: mapping}, nil
 }
 
 type kvmPreLockdownProbeBound struct {
+	rawAddr uintptr
 	mapping []byte
 }
 
@@ -287,6 +363,13 @@ func (*kvmPreLockdownProbeBound) Inspect() (json.RawMessage, error)             
 func (*kvmPreLockdownProbeBound) Stats() (json.RawMessage, error)                { return nil, nil }
 
 func (b *kvmPreLockdownProbeBound) Close(bool) error {
+	if b.rawAddr != 0 {
+		addr := b.rawAddr
+		b.rawAddr = 0
+		if _, _, errno := unix.Syscall(unix.SYS_MUNMAP, addr, kvmTestSlotMapLen, 0); errno != 0 {
+			return errno
+		}
+	}
 	if b.mapping != nil {
 		err := unix.Munmap(b.mapping)
 		b.mapping = nil
@@ -296,9 +379,10 @@ func (b *kvmPreLockdownProbeBound) Close(bool) error {
 }
 
 // TestKVMDeferredMmapHelperAndTrap runs a locked-down KVM sandbox in a child
-// process. It verifies pre-lockdown helper spawning without SIGSYS, VMA
-// mapping across lockdown, and guest ELF execution. It also verifies that host
-// mmap traps fire on amd64 !cgo and stay disabled on cgo and arm64.
+// process. It verifies pre-lockdown helper spawning without SIGSYS and guest
+// ELF execution. On amd64 !cgo, it verifies gap VMA mapping from
+// /proc/self/maps and post-lockdown SYS_MMAP trapping into a new 8 GiB slot.
+// On cgo and arm64, it verifies eager full-space mapping.
 func TestKVMDeferredMmapHelperAndTrap(t *testing.T) {
 	if raceDetectorEnabled {
 		t.Skip("extra_filters_race.go widens SYS_CLONE under -race, which fails hostlockdown.Apply's clone probe")
@@ -315,6 +399,11 @@ func TestKVMDeferredMmapHelperAndTrap(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
+		expectDeferred := runtime.GOARCH == "amd64" && !cgoBuild
+		probeExt := &kvmPreLockdownProbeExtension{
+			helperExe:      exe,
+			expectDeferred: expectDeferred,
+		}
 		var out, errBuf bytes.Buffer
 		sb, err := New(ctx, Config{
 			Platform:    PlatformKVM,
@@ -323,30 +412,41 @@ func TestKVMDeferredMmapHelperAndTrap(t *testing.T) {
 			ELFBytes:    elfData,
 			Stdout:      &out,
 			Stderr:      &errBuf,
-			Extensions:  []Extension{&kvmPreLockdownProbeExtension{helperExe: exe}},
+			Extensions:  []Extension{probeExt},
 		})
 		if err != nil {
 			t.Fatalf("gvx.New(kvm, lockdown, pre-lockdown helper): %v", err)
 		}
 		defer func() { _ = sb.Close() }()
 
-		before := kvm.MmapTrapCalls()
-		postMap, err := unix.Mmap(-1, 0, 64<<10, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
-		if err != nil {
-			t.Fatalf("post-lockdown mmap: %v", err)
+		plat := currentSharedKVM()
+		if plat == nil {
+			t.Fatal("shared KVM platform nil after New")
 		}
-		postMap[0] = 0xa5
-		if err := unix.Munmap(postMap); err != nil {
-			t.Fatalf("post-lockdown munmap: %v", err)
-		}
-		after := kvm.MmapTrapCalls()
-
-		expectTrap := runtime.GOARCH == "amd64" && !cgoBuild
-		if expectTrap && after <= before {
-			t.Fatalf("KVM mmap trap did not fire post-lockdown: before=%d after=%d", before, after)
-		}
-		if !expectTrap && after != before {
-			t.Fatalf("KVM mmap trap unexpectedly fired on arch=%s cgo=%v: before=%d after=%d", runtime.GOARCH, cgoBuild, before, after)
+		if expectDeferred {
+			if !plat.HasMappedVirtualAddr(probeExt.gapAddr) {
+				t.Fatalf("pre-lockdown gap VMA %#x was not mapped into KVM by SealWithMmapTrap", probeExt.gapAddr)
+			}
+			postAddr, err := mapUnmappedKVMSlot(plat)
+			if err != nil {
+				t.Fatalf("post-lockdown unmapped slot mmap: %v", err)
+			}
+			defer func() { _, _, _ = unix.Syscall(unix.SYS_MUNMAP, postAddr, kvmTestSlotMapLen, 0) }()
+			if !plat.HasMappedVirtualAddr(postAddr) {
+				t.Fatalf("post-lockdown mmap at %#x was not mapped into KVM by SECCOMP_RET_TRAP", postAddr)
+			}
+		} else {
+			if hint, ok := plat.UnmappedVirtualHint(0); ok {
+				t.Fatalf("full-mapped KVM reported unmapped slot at %#x on arch=%s cgo=%v", hint, runtime.GOARCH, cgoBuild)
+			}
+			postMap, err := unix.Mmap(-1, 0, kvmTestSlotMapLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+			if err != nil {
+				t.Fatalf("post-lockdown mmap: %v", err)
+			}
+			postMap[0] = 0xa5
+			if err := unix.Munmap(postMap); err != nil {
+				t.Fatalf("post-lockdown munmap: %v", err)
+			}
 		}
 
 		code, err := sb.Run(ctx)
