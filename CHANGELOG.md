@@ -2,6 +2,32 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.36.10002026113000] - 2026-12-07
+
+This release switches Linux `--backend=auto` back to `systrap`, defers `linux/amd64` KVM `SYS_MMAP` trapping to host lockdown, and cuts `hostfs` NFS round trips. It also rejects nonzero sub-byte memory sizes, enforces real `/dev/kvm` CI coverage, and adds automated documentation reference checks.
+
+### Execution Backends and Configuration
+
+- **Deferred KVM `SYS_MMAP` trapping and Linux `auto` backend default (`pkg/sentry/platform/kvm`, `pkg/gvx`, `docs/cli.md`)** (#383, #388):
+  - Defers `linux/amd64` (`!cgo`) KVM `SYS_MMAP` trapping until `hostlockdown.Apply` so pre-lockdown helpers avoid `SIGSYS`. Sparse 8 GiB mapping also avoids ~510 MiB `gfn_track` kernel allocations on Linux `< 6.9`.
+  - Splices KVM's `SYS_MMAP` trap rule into the single Linux seccomp program and maps pre-lockdown VMAs from a pre-opened `/proc/self/maps` descriptor after `TSYNC`.
+  - Switches Linux `--backend=auto` (`gvx.PlatformAuto`) back to `systrap` while retaining explicit `--backend=kvm` (`gvx.PlatformKVM`) and manifest-backed KVM `gvx.Restore`.
+- **Sub-byte memory validation (`pkg/gvx`)** (#386):
+  - Rejects nonzero fractional byte values (such as `0.5b`) in `ParseMemory` instead of silently rounding them down to zero.
+
+### Filesystem Performance
+
+- **NFS round-trip reductions in `hostfs` (`pkg/sentry/fsimpl/hostfs`)** (#376):
+  - Cuts NFS round trips for file creation, unlinking, workspace startup, and first directory listings while preserving `perms=host` and `.gvx_meta` behavior.
+
+### Documentation, Verification, and CI
+
+- **Code-pointer documentation and CI reference gates (`docs/`, `tools/upstream`, `.github/workflows/docs.yml`)** (#381, #382, #387):
+  - Adds `tools/upstream -mode=index` and `-mode=doccheck` with [`docs/tier2-index.md`](docs/tier2-index.md), [`docs/tunables.md`](docs/tunables.md), [`docs/environment.md`](docs/environment.md), component specifications, and the `docs.yml` CI workflow.
+  - Cleans up `gvx`-owned code, tests, and documentation (#381), and adds a Box64 recipe for running `linux/amd64` images on ARM64 ([`docs/recipes/box64-amd64.md`](docs/recipes/box64-amd64.md), #387).
+- **Linux `/dev/kvm` CI enforcement (`.github/workflows/ci.yml`, `e2e`, `pkg/gvx`)** (#384, #388):
+  - Enables `/dev/kvm` on `linux/amd64` CI runners with `GVX_E2E_REQUIRE_KVM=1` across `CGO_ENABLED=0` and `CGO_ENABLED=1` builds.
+
 ## [v0.35.10002026113000] - 2026-12-07
 
 This release adds the Linux `kvm` execution backend, `--user=host` Unix identity passthrough, Linux `hostfs` `symlinks=host` support, and `perms=host`, `symlinks=`, and `scratch` options for host-directory overlays. It also fixes the `k3s` multi-node ServiceAccount readiness race.
