@@ -32,7 +32,6 @@ const (
 	// winIslandBytes is the size of an island page. fastisland_windows.go checks
 	// that it equals the block size.
 	winIslandBytes = 4096
-	// winIslandUnits is the number of allocation units in one island page.
 	winIslandUnits = winIslandBytes / winSlotUnit
 	// winQuarantineLimit is the number of allocation units that the freed
 	// slots of an address space can hold back. Sixteen island pages cover the

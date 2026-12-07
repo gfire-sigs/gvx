@@ -114,8 +114,6 @@ func ntCheck(op string, status uintptr) error {
 	return &ntError{Op: op, Status: uint32(status)}
 }
 
-// ---- debug object ----------------------------------------------------------
-
 func ntCreateDebugObject() (windows.Handle, error) {
 	var h windows.Handle
 	st, _, _ := procNtCreateDebugObject.Call(uintptr(unsafe.Pointer(&h)), debugAllAccess, 0, debugKillOnClose)
@@ -217,8 +215,6 @@ func ntDebugContinue(dbg windows.Handle, pid, tid uint32, status uint32) error {
 	return ntCheck("NtDebugContinue", st)
 }
 
-// ---- threads and processes -------------------------------------------------
-
 // ntCreateThreadEx creates a thread in proc without loader initialization.
 // The thread starts suspended when suspended is set.
 func ntCreateThreadEx(proc windows.Handle, start uintptr, suspended bool) (windows.Handle, error) {
@@ -273,8 +269,6 @@ func dbgBreakPointAddr() (uintptr, error) {
 	}
 	return procDebugBreakAddr.Addr(), nil
 }
-
-// ---- memory ---------------------------------------------------------------
 
 // virtualAlloc2 reserves size bytes at addr in proc as one placeholder.
 func virtualAllocPlaceholder(proc windows.Handle, addr, size uintptr) error {

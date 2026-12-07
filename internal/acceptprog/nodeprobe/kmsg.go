@@ -74,7 +74,6 @@ func parseKmsgRecord(line string) (kmsgRecord, error) {
 	return kmsgRecord{prio: prio, seq: seq, usec: usec, text: m[5]}, nil
 }
 
-// readKmsgRecord reads one record from fd.
 func readKmsgRecord(fd int) (kmsgRecord, error) {
 	buf := make([]byte, 8192)
 	n, err := unix.Read(fd, buf)

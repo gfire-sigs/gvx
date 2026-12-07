@@ -24,6 +24,7 @@ import (
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 func dupFDCloexec(fd int) (int, error) {
@@ -141,18 +142,27 @@ func TestOpenWorkspaceFromDirFDHostInotify(t *testing.T) {
 
 	we := newWatchEnvOn(t, e)
 	wd := we.add("/", linux.IN_CREATE|linux.IN_MODIFY)
+	entry, ready := waiter.NewChannelEntry(waiter.ReadableEvents)
+	if err := we.in.EventRegister(&entry); err != nil {
+		t.Fatalf("EventRegister: %v", err)
+	}
+	defer we.in.EventUnregister(&entry)
 
 	if err := os.WriteFile(filepath.Join(dir, "live.txt"), []byte("from-host"), 0o644); err != nil {
 		t.Fatalf("WriteFile live.txt: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for {
 		for _, ev := range we.drain() {
 			if ev.wd == wd && ev.name == "live.txt" && ev.mask&linux.IN_CREATE != 0 {
 				return
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-ready:
+		case <-timeout.C:
+			t.Fatal("timed out waiting for host-to-guest IN_CREATE on FD-attached hostfs workspace")
+		}
 	}
-	t.Fatal("timed out waiting for host-to-guest IN_CREATE on FD-attached hostfs workspace")
 }

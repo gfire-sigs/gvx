@@ -105,7 +105,6 @@ var typeSpecs = []*typeSpec{
 	},
 }
 
-// findType returns the type with the name, and whether a type exists.
 func findType(name string) (*typeSpec, bool) {
 	for _, t := range typeSpecs {
 		if t.name == name {

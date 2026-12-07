@@ -32,7 +32,7 @@ This document defines the supported targets, package import boundaries, cross-cu
   - [3.13 Pre-Lockdown Checkpoint and Restore](#313-pre-lockdown-checkpoint-and-restore)
   - [3.14 Android Host Runtime and Packaging](#314-android-host-runtime-and-packaging)
   - [3.15 Sandbox Lifecycle](#315-sandbox-lifecycle)
-- [4. Implementation History, Verification, and Tooling](#4-implementation-history-verification-and-tooling)
+- [4. Verification and Tooling](#4-verification-and-tooling)
   - [4.1 Test Architecture and Native-First Verification](#41-test-architecture-and-native-first-verification)
   - [4.2 Continuous Integration Matrix](#42-continuous-integration-matrix)
   - [4.3 Containerd Shim Verification](#43-containerd-shim-verification)
@@ -42,12 +42,9 @@ This document defines the supported targets, package import boundaries, cross-cu
   - [4.7 Third-Party License Collector (`tools/licenses`)](#47-third-party-license-collector-toolslicenses)
   - [4.8 Reproducible Builds](#48-reproducible-builds)
 <!-- toc:end -->
-
 ---
 
 ## 1. Executive Summary and System Scope
-
-This section states the architectural contracts, supported host matrix, and deliverable boundaries that govern the system.
 
 | Architectural Property | Design Contract | Verification Boundary |
 | :--- | :--- | :--- |
@@ -80,7 +77,7 @@ Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and
 
 ### 1.2 Deliverables and Feature Map
 
-The repository builds four deliverables backed by core subsystems and an isolated extension submodule.
+The repository builds standalone, embeddable, extension, shim, and Android deliverables backed by core subsystems.
 
 | Deliverable or Subsystem | Owning Packages | Component Specification |
 | :--- | :--- | :--- |
@@ -110,7 +107,7 @@ gvx/ (Tracks google/gvisor@go)
  ├── entitlements.plist                     # com.apple.security.hypervisor entitlement for macOS
  ├── LICENSE, go.mod, go.sum, skills-lock.json  # License, module definition, and locked skill versions
  ├── .github/                              # Workflows and the pull request template
- ├── .agents/                              # Engineering skills of the agent manual
+ ├── .agents/                              # Engineering skills referenced by AGENTS.md
  ├── android/                               # Android AAR library (dev.gfire.gvx.Gvx) and sample service
  ├── cmd/
  │   ├── rungvx/                            # Pure-Go CLI entrypoint (imports only pkg/rungvx)
@@ -140,14 +137,14 @@ gvx/ (Tracks google/gvisor@go)
  │       ├── platform/{whpx,hvf,hvcommon,kvm,systrap}/
  │       └── fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/
  ├── e2e/                                   # OS-agnostic black-box end-to-end suite
- ├── runsc/, shim/, sandboxexec/, webhook/  # Upstream gVisor runtime sources, synced; `rungvx` links only `runsc/boot/filter/config`
+ ├── runsc/, shim/, sandboxexec/, webhook/  # Upstream gVisor runtime sources, synced; rungvx links only runsc/boot/filter/config
  ├── scripts/                               # Build, signing, sync, lint, repro, pjdfstest, android, linux16k
  └── tools/                                 # upstream, gostateify, gvisorlint, checklocks, slimlink, licenses, androidprobe, shiminterop, snapshotimage, xdp
 ```
 
 ### 2.1 Layered Subsystem Map and Import Directionality
 
-Strict top-down import directionality keeps host OS bindings out of the pure-Go Sentry kernel. `tools/upstream` (`boundaries.go`, `VerifyBoundaries`) checks the imports of these packages in CI against the allowlists that the table restates. Foundational types (`pkg/context`, `pkg/hostarch`, `pkg/usermem`, `pkg/sentry/memmap`) are permitted across platform and VFS interfaces; exceptions require registration in `boundaries.go`.
+Strict top-down import directionality keeps host OS bindings out of the pure-Go Sentry kernel. `tools/upstream` (`boundaries.go`, `VerifyBoundaries`) verifies these package imports in CI against the allowlists summarized below. Foundational types (`pkg/context`, `pkg/hostarch`, `pkg/usermem`, `pkg/sentry/memmap`) are permitted across platform and VFS interfaces; exceptions require registration in `boundaries.go`.
 
 | Package | Single Responsibility | Permitted Internal Imports | Forbidden Imports |
 | :--- | :--- | :--- | :--- |
@@ -186,18 +183,18 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` (`< 4.5%` CI gate) | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
-[`tier2-index.md`](tier2-index.md) lists every non-test Tier 2 source file with the first sentence of its documentation. Run `go run ./tools/upstream -mode=index` after you add, remove, or rename a Tier 2 file. Run it again after you change the first doc comment of one. The `docs` workflow runs `-mode=index -check` and fails when the index is stale.
+[`tier2-index.md`](tier2-index.md) lists every non-test Tier 2 source file with its leading doc sentence. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 file. Re-run it after editing a file's leading doc comment. The `docs` workflow runs `-mode=index -check` and fails when the index is stale.
 
-`go run ./tools/upstream -mode=doccheck` ties the documentation to the tree. The `docs` workflow runs it on every pull request, and it fails on each defect below:
+`go run ./tools/upstream -mode=doccheck` verifies documentation references against the repository. The `docs` workflow runs it on every change and fails on each defect below:
 
-- A relative link, a heading anchor, or an inline repository path that does not resolve.
-- A bare Go or assembly file name that no file of the repository carries.
-- Below a header cell such as ``Files in `directory``: a Go or assembly name in any column that does not exist below the directory. The header can also read `File in`, `File(s) in`, or `Registered in`.
-- Below the same header: an entry of the first column that does not exist below the directory.
-- A `toc:begin` block that lacks an entry for a heading of level 2 or 3.
-- A row of [`environment.md`](environment.md) that names a file without its variable. Such a row also fails when it lacks a Go or script file of the repository that reads the variable.
-- A `GVX_` variable without a row that has a reader outside test code and test data.
-- A code fence or an HTML comment that stays open to the end of a file.
+- A relative link, heading anchor, or inline repository path that does not resolve.
+- A bare Go or assembly filename matching no file in the repository.
+- Under a header such as ``Files in `directory` ``, a Go or assembly filename in that column missing from that directory. The header can also read `File in`, `File(s) in`, or `Registered in`.
+- Under the same header, a path entry in that column missing from that directory.
+- A `toc:begin` block omitting any level-2 or level-3 heading, or left unclosed at end of file.
+- An [`environment.md`](environment.md) row listing a file that omits its variable, or omitting a repository Go or script file that reads the variable.
+- An unlisted `GVX_*` variable read outside test code.
+- A code fence or HTML comment left unclosed at end of file.
 
 ![Upstream Synchronization Pipeline](assets/upstream-sync.svg)
 
@@ -229,25 +226,27 @@ for t in windows/amd64 windows/arm64 darwin/arm64 linux/amd64 linux/arm64; do
 done
 ```
 
-The modes of `tools/upstream` serve these steps:
+`tools/upstream` provides these modes:
 
 | Mode | Role |
 | :--- | :--- |
-| `-mode=resolve` | Prints the latest commit of the `go` branch and the latest release. |
-| `-mode=sync` | Merges `upstream/go` into a Git fork, or overlays the archive of the `upstream/go` commit onto a tree that is not a Git fork. |
-| `-mode=retag` | Re-applies the build tags that the allowlist requires. |
-| `-mode=restore` | Undoes the edits that the allowlist does not require, then re-applies the others. |
-| `-mode=audit` | Compares the work tree with the synced commit and fails above the diff ceiling. |
+| `-mode=resolve` | Prints the latest `go`-branch commit and upstream release tag. |
+| `-mode=sync` | Merges `upstream/go` in a Git fork, or overlays the upstream commit archive onto a non-Git working tree. |
+| `-mode=retag` | Re-applies allowlisted build tags. |
+| `-mode=restore` | Reverts unallowlisted upstream edits, then re-applies allowlisted changes. |
+| `-mode=audit` | Compares the working tree against `UPSTREAM_COMMIT` and fails above the diff ceiling. |
+| `-mode=index` | Regenerates [`tier2-index.md`](tier2-index.md), or verifies it without writing when passed `-check`. |
+| `-mode=doccheck` | Verifies documentation links, anchors, repository paths, table entries, TOCs, and [`environment.md`](environment.md) rows. |
 
 ---
 
 ## 3. Subsystems and Cross-Cutting Contracts
 
-Each major subsystem has a dedicated specification under [`components/`](components/hypervisors.md) or [`systrap-windows.md`](systrap-windows.md). This section defines the contracts spanning subsystems.
+Each major subsystem has a dedicated specification under [`components/`](components/hypervisors.md) or [`systrap-windows.md`](systrap-windows.md).
 
 ### 3.1 Host OS Primitives and Build-Tag Decoupling
 
-Roughly 65% of upstream gVisor (`kernel`, `arch`, `ring0`, `vfs`, `fsimpl/{tmpfs,erofs,overlay}`, `pkg/tcpip`) is OS-agnostic Go code. `tools/upstream` widens build tags on allowlisted files to `linux || windows || darwin`, while Tier 2 siblings implement host primitives:
+`tools/upstream` widens build tags on allowlisted files to `linux || windows || darwin`, while Tier 2 siblings implement host primitives:
 
 | Package | Linux Primitive | Windows Sibling (`*_windows.go`) | macOS Sibling (`*_darwin.go`) |
 | :--- | :--- | :--- | :--- |
@@ -338,7 +337,7 @@ Linux `syscall` and `svc #0` traps preserve all general-purpose registers (excep
 
 ### 3.10 Optional Containerd Control Adapter
 
-`cmd/containerd-shim-gvx-v2` (`internal/gvxshim`) implements runtime identity `io.containerd.gvx.v2` for containerd Task v3 bootstrap and shutdown without importing `pkg/gvx` or launching guest workloads. It spawns a detached provisional child, emits JSON bootstrap version `3`, and bounds startup, handoff, drain, and cleanup to 5 seconds. [`components/containerd-shim.md`](components/containerd-shim.md) maps the lifecycle and the files.
+`cmd/containerd-shim-gvx-v2` (`internal/gvxshim`) implements runtime identity `io.containerd.gvx.v2` for containerd Task v3 bootstrap and shutdown without importing `pkg/gvx` or launching guest workloads. It spawns a detached provisional child, emits JSON bootstrap version `3`, and bounds startup, handoff, drain, and cleanup to 5 seconds. Consult [`components/containerd-shim.md`](components/containerd-shim.md) for lifecycle details and the implementation map.
 
 | RPC | Response | State Transition |
 | :--- | :--- | :--- |
@@ -400,7 +399,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `manifest.json` | `pkg/gvx` (`CheckpointManifest` v1..v3) | JSON recording version (`1`..`3`), targets, `layer_digests`, `mounts`, `net_mode`, `eth0`, `memory_limit_bytes` (`1 MiB` max). |
 | `state.img` | `pkg/state/statefile`, `pkg/sentry/state` | 8-byte `"gVisorSF"` magic, `uint64` metadata length, and `compressio` stream holding `cpuid.FeatureSet` and `kernel.Kernel`. |
 | `pages.meta` | `pkg/sentry/pgalloc` | `uint64` length + `MemoryFileMetadataProto` + private metadata keyed by `ResourceID` (`256 MiB` or `131,072` chunks max). |
-| `pages.img` | `pkg/sentry/pgalloc`, `stateio` | Non-zero 4 KiB ranges scanned with `SEEK_DATA`/`SEEK_HOLE` via `AsyncMFLoader`, bounded by `restoreFileLimit`. [Section 2.5](components/sandbox.md#25-restore-path) of `components/sandbox.md` states the bound. |
+| `pages.img` | `pkg/sentry/pgalloc`, `stateio` | Non-zero 4 KiB ranges scanned with `SEEK_DATA`/`SEEK_HOLE` via `AsyncMFLoader`, bounded by `restoreFileLimit` (see [`components/sandbox.md` Section 2.5](components/sandbox.md#25-restore-path)). |
 
 During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and WireGuard workers, captures `stackExtState`, stages unlinked `hostfs` files (`.gvx_tmp_*`), and commits `ext4lite` JBD2 journals. Post-pause failures resume the guest (except post-NIC-teardown `LeaveRunning: false`, exiting `137`). During restore, `gvx.Restore` checks manifest equality, opens backing handles before `hostlockdown.Apply()`, and rebinds mounts, stdio, and Netstack inside lockdown.
 
@@ -410,10 +409,10 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ### 3.15 Sandbox Lifecycle
 
-`pkg/gvx` orders the subsystems of this section so that every host handle exists before `hostlockdown.Apply()` seals the process. The table below summarizes the stages. [Section 2](components/sandbox.md#2-design-and-invariants) of [`components/sandbox.md`](components/sandbox.md) holds the ordered steps and is the source of this table. Steps that open no host resource, such as the capture of the host identity and the CPU profile, stand only in that section.
+`pkg/gvx` initializes these subsystems so every host handle opens before `hostlockdown.Apply()` seals the process. This table summarizes the resource-opening stages defined in [`components/sandbox.md` Section 2](components/sandbox.md#2-design-and-invariants); steps that open no host resource (such as host-identity capture and CPU-profile selection) appear only there.
 
 > [!IMPORTANT]
-> Add a new host resource to `New` or `Restore` before the lockdown stage. A resource that opens later fails under the active lockdown. [Section 2.1](components/sandbox.md#21-lifecycle-of-a-fresh-sandbox-new) lists the steps of `New`, and [Section 2.5](components/sandbox.md#25-restore-path) lists the differences of `Restore`.
+> Open any new host resource in `New` or `Restore` before the lockdown stage. Resources opened afterward fail under active lockdown. See [`components/sandbox.md` Section 2.1](components/sandbox.md#21-lifecycle-of-a-fresh-sandbox-new) for `New` steps and [Section 2.5](components/sandbox.md#25-restore-path) for `Restore` differences.
 
 | Stage | Owner | Host Resources Opened or Bound |
 | :--- | :--- | :--- |
@@ -431,9 +430,9 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ---
 
-## 4. Implementation History, Verification, and Tooling
+## 4. Verification and Tooling
 
-`gvx` was built across five milestones (`M1` Host Primitives, `M2` WHPX/HVF Static ELF, `M3` Dynamic Linking/Netstack/OCI, `M4` `hostfs`/Lockdown, `M5` `winsystrap`), all continuously verified in CI.
+Verification runs native guest workloads under host lockdown and audits every host-specific edit against the upstream isolation boundary.
 
 ### 4.1 Test Architecture and Native-First Verification
 

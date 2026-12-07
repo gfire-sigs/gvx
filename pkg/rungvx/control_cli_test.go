@@ -812,7 +812,6 @@ func TestCLIControlSubcommandsEndToEnd(t *testing.T) {
 		return c, outB.String(), errB.String()
 	}
 
-	// ping & status & top & stats
 	if code, out, errS := runCmd(nil, "ping", "-S", sockPath, "-f", "json"); code != 0 || !strings.Contains(out, `"cli-box"`) {
 		t.Fatalf("ping = (%d, %q, %q)", code, out, errS)
 	}
@@ -826,7 +825,6 @@ func TestCLIControlSubcommandsEndToEnd(t *testing.T) {
 		t.Fatalf("stats = (%d, %q, %q)", code, out, errS)
 	}
 
-	// pause & unpause
 	if code, _, errS := runCmd(nil, "pause", "-S", sockPath); code != 0 {
 		t.Fatalf("pause = (%d, %q)", code, errS)
 	}
@@ -910,7 +908,6 @@ func TestCLIControlSubcommandsEndToEnd(t *testing.T) {
 		}
 	}
 
-	// dmesg --tail & --clear
 	if code, _, errS := runCmd(nil, "dmesg", "-S", sockPath, "--tail", "5"); code != 0 {
 		t.Fatalf("dmesg --tail 5 = (%d, %q)", code, errS)
 	}

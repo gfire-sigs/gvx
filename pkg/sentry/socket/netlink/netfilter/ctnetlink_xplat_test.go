@@ -224,7 +224,6 @@ func (r request) message(t *testing.T) *nlmsg.Message {
 	return parsed
 }
 
-// serve runs the request against the table.
 func (r request) serve(t *testing.T, table conntrackTable, dumps dumpStarter) (*nlmsg.MessageSet, *syserr.Error) {
 	t.Helper()
 	ms := nlmsg.NewMessageSet(1, 99)

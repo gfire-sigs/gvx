@@ -118,7 +118,7 @@ This table maps every registered subcommand to its implementing function and fil
 | `dmesg`, `events` | `dmesgSubcommand`, `eventsSubcommand` | `ops_cmd.go` |
 | `ping`, `debug` | `pingSubcommand`, `debugSubcommand` | `ops_cmd.go` |
 | `pull`, `push` | `pullSubcommand`, `pushSubcommand` | `pull.go`, `push.go` |
-| `images`, `inspect` | `imagesSubcommand`, `inspectSubcommand` | `images.go`, `inspect.go` |
+| `images`, `inspect` | `runImagesCommand`, `runInspectCommand` | `images.go`, `inspect.go` |
 | `tag`, `rmi` | `tagSubcommand`, `rmiSubcommand` | `tag.go`, `rmi.go` |
 | `save`, `load` | `saveSubcommand`, `loadSubcommand` | `save.go`, `load.go` |
 | `image` | `imageGroupSubcommand` | `image_group.go` |

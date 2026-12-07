@@ -403,7 +403,6 @@ func (hb *hostBlock) syncCompPages(mask uint8) (bool, error) {
 	return changed, nil
 }
 
-// isZeroPage reports whether every byte of p is zero.
 func isZeroPage(p []byte) bool {
 	for _, b := range p {
 		if b != 0 {

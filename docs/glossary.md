@@ -1,7 +1,5 @@
 # Glossary
 
-This glossary defines the technical terms, subsystems, execution backends, and deliverables used across `gvx` documentation.
-
 | Term | Definition |
 | :--- | :--- |
 | **Address space hole** | A guest virtual address range reserved by the host OS (such as `KUSER_SHARED_DATA` on Windows `systrap`). Sentry never maps guest pages there. |

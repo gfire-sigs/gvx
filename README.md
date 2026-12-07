@@ -21,7 +21,7 @@ rungvx run alpine:3.20 uname -a
 
 ## Use Cases
 
-- **Docker Engine and Kubernetes without a VM**: Run `docker:dind` or `k3s` on macOS, Windows, or Linux with no Docker Desktop, WSL2, or root ([recipes](docs/recipes/docker-engine.md)).
+- **Docker Engine and Kubernetes without a VM**: Run `docker:dind` or `k3s` on macOS, Windows, or Linux with no Docker Desktop, WSL2, or root ([Docker](docs/recipes/docker-engine.md), [Kubernetes](docs/recipes/kubernetes.md)).
 - **CI on runners without a hypervisor**: Pass `--backend=systrap` for trusted builds on hosts such as GitHub's `windows-11-arm` runner ([`systrap-windows.md`](docs/systrap-windows.md)).
 - **Untrusted Linux code in a Go service**: Embed `pkg/gvx` and confine each sandbox before guest entry ([Usage: Embed in Go](#usage-embed-in-go)).
 - **Linux toolchains inside an Android app**: Ship `gvx-android.aar` and start `rungvx` from a foreground service ([`components/android.md`](docs/components/android.md)).
@@ -130,7 +130,7 @@ For full container orchestration workflows, see the [Docker Engine (`docker:dind
 - **Single-file volumes and safe bind mounts**: Persists container state in journaled `.ext4` files (`ext4lite`) and anchors bind mounts (`hostfs`) to a pinned `os.Root` handle that blocks symlink escape.
 - **Driverless networking**: Provides outbound NAT (`-net=nat`), static and dynamic loopback port forwarding (`-p`, `--auto-publish`), NAT firewall policies, and an in-memory WireGuard tunnel (`-net=wg`) without TUN drivers.
 - **Live control and checkpointing**: Supports `exec`, `cp`, `export`, `stats`, live resource updates, and stop/live checkpoint and restore over `gvx-ctrl/2`.
-- **Verified real-world workloads**: Automated CI gates verify Alpine, `nginx`, Python 3.12, Node.js 22 (V8), OpenJDK 21 (HotSpot), Git, `docker:dind`, and single-node or multi-node `k3s` with Flannel or Calico.
+- **Verified workloads**: Automated CI gates verify Alpine, `nginx`, Python 3.12, Node.js 22 (V8), OpenJDK 21 (HotSpot), Git, and `docker:dind`. They also test single- and multi-node `k3s` with Flannel or Calico.
 - **Mobile and optional extensions**: Ships `gvx-android.aar` for `android/arm64` apps and isolates optional extensions such as macOS headless GPU rendering (`-tags ext_gpu`, `-gpu=venus` and `-gpu=virgl`) in the nested `ext/` submodule.
 
 ### How It Works
@@ -147,13 +147,13 @@ Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, 
 | **Guest Architecture** | Matches host CPU only | Matches host CPU only | Cross-arch via QEMU or Rosetta |
 | **Untrusted Code Isolation** | Hardware page tables + lockdown | Linux/Android: `seccomp` + lockdown; Windows: trusted only | Hardware VM boundary |
 
-`gvx` derives from upstream gVisor and tracks it weekly. The table names the differences that matter when choosing between the two. The `runsc` column follows the gVisor [platform guide](https://gvisor.dev/docs/architecture_guide/platforms/), [installation guide](https://gvisor.dev/docs/user_guide/install), and [compatibility page](https://gvisor.dev/docs/user_guide/compatibility).
+`gvx` derives from upstream gVisor and tracks it weekly. This table summarizes the practical differences between `gvx` and upstream `runsc`, drawing `runsc` behavior from the gVisor [platform guide](https://gvisor.dev/docs/architecture_guide/platforms/), [installation guide](https://gvisor.dev/docs/user_guide/install), and [compatibility page](https://gvisor.dev/docs/user_guide/compatibility).
 
 | Property | `gvx` | Upstream gVisor (`runsc`) |
 | :--- | :--- | :--- |
 | **Host OS** | macOS (`arm64`), Windows (`amd64`, `arm64`), Linux (`amd64`, `arm64`), Android (`arm64`) | Linux (`amd64`, `arm64`) |
 | **Invocation** | One `rungvx run` command or `gvx.New` from Go, with no container daemon | An OCI runtime that Docker or containerd starts |
-| **Nested containers** | Runs `docker:dind` and `k3s` with legacy `iptables`, bridges, and enforced `cgroup2` limits ([`architecture.md` Section 3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes)) | Supports `iptables` in part and enforces no resource limit between processes of one sandbox |
+| **Nested containers** | Runs `docker:dind` and `k3s` with legacy `iptables`, bridges, and enforced `cgroup2` limits ([`architecture.md` Section 3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes)) | Supports `iptables` only in part and enforces no resource limits between processes within one sandbox |
 | **Upstream relationship** | Tracks `google/gvisor` with a diff below 5.0% | The origin of the Sentry kernel and Netstack |
 
 ### Known Limits and Benchmarks
@@ -234,14 +234,14 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 | :--- | :--- |
 | [`docs/cli.md`](docs/cli.md): CLI flags, mounts, checkpointing, Android | [`docs/architecture.md`](docs/architecture.md): Subsystems, upstream tiers, CI matrix |
 | [`docs/tunables.md`](docs/tunables.md): Host-side tunables with defaults and ranges | [`docs/tier2-index.md`](docs/tier2-index.md): Tier 2 sibling files inside upstream packages |
-| [`docs/environment.md`](docs/environment.md): The `GVX_*` environment variables and their readers | [`docs/components/sandbox.md`](docs/components/sandbox.md): Sandbox lifecycle and the `pkg/gvx` file map |
+| [`docs/environment.md`](docs/environment.md): `GVX_*` environment variables and source readers | [`docs/components/sandbox.md`](docs/components/sandbox.md): Sandbox lifecycle and `pkg/gvx` file map |
 | [`docs/compatibility.md`](docs/compatibility.md): Verified workloads and platform limits | [`docs/control-protocol.md`](docs/control-protocol.md): `gvx-ctrl/2` wire framing and RPCs |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md): Symptom-to-remedy runtime fixes | [`docs/systrap-windows.md`](docs/systrap-windows.md): Windows `systrap` patching design |
 | [`docs/glossary.md`](docs/glossary.md): Terms, backends, and deliverables | [`docs/extensions-plan.md`](docs/extensions-plan.md): Extension SPI and `ext/` submodule |
 | [`docs/recipes/docker-engine.md`](docs/recipes/docker-engine.md): Run `docker:dind` inside `gvx` | [`docs/moonshots.md`](docs/moonshots.md): Host GPU acceleration architecture |
 | [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | Component specs: [`rungvx`](docs/components/rungvx.md), [`hypervisors`](docs/components/hypervisors.md), [`netbackend`](docs/components/netbackend.md), [`oci`](docs/components/oci.md), [`hostfs`](docs/components/hostfs.md), [`ext4lite`](docs/components/ext4lite.md), [`hostlockdown`](docs/components/hostlockdown.md), [`containerd-shim`](docs/components/containerd-shim.md), [`gpu-extension`](docs/components/gpu-extension.md), [`android`](docs/components/android.md) |
 | [`docs/recipes/snapshot-image.md`](docs/recipes/snapshot-image.md): Pre-warmed snapshot container images | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
-| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | |
+| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | [`ext/workers/gpu-renderer/README.md`](ext/workers/gpu-renderer/README.md): Build modes, toolchain pins, verification, and patches for the macOS GPU renderer |
 
 ## Development and Contributing
 

@@ -18,7 +18,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/abi/linux/netlink_xplat.go` | Netlink ACK flags from uapi/linux/netlink.h that gvx adds alongside netlink.go without modifying the upstream file. |
 | `pkg/aio/aio_darwin.go` | LinuxQueue is an alias for GoQueue on macOS. |
 | `pkg/aio/aio_windows.go` | LinuxQueue is an alias for GoQueue on Windows. |
-| `pkg/cpuid/cntfrq_xplat_arm64.s` | Read the frequency of the system counter, CNTFRQ_EL0. |
+| `pkg/cpuid/cntfrq_xplat_arm64.s` | No file comment. |
 | `pkg/cpuid/cpuinfo_darwin_arm64.go` | platformMIDR returns the MIDR_EL1 value of the guest on this host. |
 | `pkg/cpuid/cpuinfo_windows_arm64.go` | platformMIDR returns the MIDR_EL1 value of the guest on this host. |
 | `pkg/cpuid/cpuinfo_xplat_arm64.go` | readCNTFRQ returns CNTFRQ_EL0, the frequency of the system counter in Hz. |
@@ -251,7 +251,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/socket/netfilter/recent_module_xplat.go` | RecentModule holds the module parameters of xt_recent. |
 | `pkg/sentry/socket/netfilter/rpfilter_matcher_xplat.go` | This file implements the xt_rpfilter match (iptables "-m rpfilter"). |
 | `pkg/sentry/socket/netfilter/savable_xplat.go` | This file holds the state methods of the upstream matchers and targets that carry no "+stateify savable" tag. |
-| `pkg/sentry/socket/netfilter/set_matcher_xplat.go` | setMatchSize returns the size of the match data of the revision. |
+| `pkg/sentry/socket/netfilter/set_matcher_xplat.go` | setInfo is struct xt_set_info: the set and the way a packet selects the element of the set. |
 | `pkg/sentry/socket/netfilter/set_target_xplat.go` | SetTargetName is the name of the SET target, which adds the packet to a set, removes it from a set, or maps its set element to the packet mark. |
 | `pkg/sentry/socket/netfilter/statistic_matcher_xplat.go` | This file implements the xt_statistic match (iptables "-m statistic"). |
 | `pkg/sentry/socket/netfilter/zz_extensions_xplat.go` | revisionMatchMaker stamps the match revision byte into the marshalled XTEntryMatch header when the underlying matchMaker leaves it at zero. |
@@ -335,7 +335,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/tcpip/stack/listening_ports_xplat.go` | BoundEndpoint identifies a local transport endpoint registered in a Stack. |
 | `pkg/tcpip/stack/nat_bandwidth_xplat.go` | NATRelayOwner identifies packets and endpoints of one private NAT stack. |
 | `pkg/tcpip/stack/neighbor_gc_xplat.go` | This file limits dynamic entries in neighbor tables as neigh_alloc and neigh_forced_gc in Linux net/core/neighbour.c do. |
-| `pkg/tcpip/stack/neighbor_xplat.go` | neighborCacheOf returns the neighbor cache of a NIC for a network protocol. |
+| `pkg/tcpip/stack/neighbor_xplat.go` | NeighborLookup returns the entry for addr in the neighbor table of a NIC. |
 | `pkg/tcpip/stack/nic_mtu_xplat.go` | Linux stops IPv6 on a link whose MTU is below IPV6_MIN_MTU (1280): the notifier addrconf_notify removes the IPv6 addresses and the IPv6 routes of the link, and the link accepts no IPv6 address until ... |
 | `pkg/tcpip/stack/preserve_restore_xplat.go` | SetChildStackCallbacks registers callbacks invoked when s pauses, resumes, or restores. |
 | `pkg/tcpip/stack/proxyarp_xplat.go` | ProxyARPPolicy tells whether a NIC answers ARP requests for addresses that the host routes to another NIC. |

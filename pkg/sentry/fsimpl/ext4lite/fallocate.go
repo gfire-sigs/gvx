@@ -37,13 +37,6 @@ const (
 	allocInsert   = fsutilx.FallocateInsertRange
 )
 
-// parseAllocMode validates a fallocate mode as the Linux function
-// vfs_fallocate and the function ext4_fallocate do. The mode names one
-// operation and the optional flag FALLOC_FL_KEEP_SIZE.
-func parseAllocMode(mode uint64) (op allocOp, keepSize bool, err error) {
-	return fsutilx.ParseFallocateMode(mode, fsutilx.Ext4FallocateModes)
-}
-
 // zeroRange makes the bytes of [off, off+length) read as zeros. A whole block
 // of the range becomes part of an uninitialized extent, and a hole of the range
 // gets new uninitialized blocks, as ext4 does. The bytes of a partial block at

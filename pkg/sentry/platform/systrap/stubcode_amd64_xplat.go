@@ -57,8 +57,7 @@ const (
 	// winSlotLiteralOffset is the offset of the 8-byte literal that holds the
 	// address of the spill routine.
 	winSlotLiteralOffset = 32
-	// winSlotTailOffset is the offset of the slot tail.
-	winSlotTailOffset = 40
+	winSlotTailOffset    = 40
 	// winSlotEntryLen is the length of the entry code of a slot: the two stores
 	// to the TEB, the load of the tail address, and the jump to the spill
 	// routine.
@@ -323,7 +322,6 @@ func (c winSpillCode) coldExit() int {
 // guest state that the routine saved. A cold resume always loads it.
 func buildSpill() (winSpillCode, error) { return buildSpillWith(spillOptions{}) }
 
-// buildSpillWith generates the spill routine with the changes of opts.
 func buildSpillWith(opts spillOptions) (winSpillCode, error) {
 	var a x86Asm
 	const base = x86R15

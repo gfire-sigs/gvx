@@ -713,7 +713,6 @@ func (s *Stack) LookupRoute(flow RouteFlow, outputNIC tcpip.NICID, src, dst tcpi
 // ReversePathMode selects how ReversePathValid compares the interface.
 type ReversePathMode int
 
-// Reverse path modes.
 const (
 	// ReversePathStrict needs the best route to the source address to leave
 	// through the interface that received the packet.

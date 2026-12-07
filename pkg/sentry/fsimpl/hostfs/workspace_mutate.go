@@ -356,7 +356,6 @@ func (w *Workspace) finishNonDirHostRenameLocked(oldParent, oldName, newParent, 
 	w.moveRecordLocked(src, dst, dstExists, oldRel, newRel, time.Now().UnixNano())
 }
 
-// resolveRenameHostPathsLocked computes the host paths and destination leaf for a rename.
 func (w *Workspace) resolveRenameHostPathsLocked(oldRel, newRel string, src entry, dstProbe hostProbe, dstExists bool) (srcPath, dstPath, dstLeaf string, err error) {
 	oldParent, _ := splitParent(oldRel)
 	newParent, newName := splitParent(newRel)

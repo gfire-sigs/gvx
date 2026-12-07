@@ -471,7 +471,6 @@ func (th *thread) archFastRecycleStart(_ *fastThread, ac *arch.Context64) uint32
 	return winStateRunCold
 }
 
-// archPC returns the program counter of ac.
 func archPC(ac *arch.Context64) uint64 { return ac.StateData().Regs.Pc }
 
 // archAttachFast has nothing to write. The first start sets TPIDR_EL0 to the

@@ -272,42 +272,22 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-// sockFilter and sockFprog are the classic BPF program types of seccomp.
-type sockFilter struct {
-	code uint16
-	jt   uint8
-	jf   uint8
-	k    uint32
-}
-
-type sockFprog struct {
-	len    uint16
-	filter *sockFilter
-}
-
 // installFilter installs a filter that returns action for getppid and allows
 // every other system call. It sets no_new_privs first, as an unprivileged
 // process must.
 func installFilter(flags uintptr, action uint32) (uintptr, error) {
-	const (
-		bpfLdW    = 0x20 // BPF_LD | BPF_W | BPF_ABS
-		bpfJeqK   = 0x15 // BPF_JMP | BPF_JEQ | BPF_K
-		bpfRetK   = 0x06 // BPF_RET | BPF_K
-		nrOffset  = 0    // offsetof(struct seccomp_data, nr)
-		retAllow  = 0x7fff0000
-		seccompOp = 1 // SECCOMP_SET_MODE_FILTER
-	)
-	prog := []sockFilter{
-		{code: bpfLdW, k: nrOffset},
-		{code: bpfJeqK, jt: 0, jf: 1, k: uint32(unix.SYS_GETPPID)},
-		{code: bpfRetK, k: action},
-		{code: bpfRetK, k: retAllow},
+	const nrOffset = 0 // offsetof(struct seccomp_data, nr)
+	prog := []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: nrOffset},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 1, K: uint32(unix.SYS_GETPPID)},
+		{Code: unix.BPF_RET | unix.BPF_K, K: action},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
 	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return 0, fmt.Errorf("PR_SET_NO_NEW_PRIVS: %w", err)
 	}
-	fprog := sockFprog{len: uint16(len(prog)), filter: &prog[0]}
-	r, _, errno := syscall.RawSyscall(unix.SYS_SECCOMP, seccompOp, flags, uintptr(unsafe.Pointer(&fprog)))
+	fprog := unix.SockFprog{Len: uint16(len(prog)), Filter: &prog[0]}
+	r, _, errno := syscall.RawSyscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, flags, uintptr(unsafe.Pointer(&fprog)))
 	runtime.KeepAlive(prog)
 	if errno != 0 {
 		return 0, fmt.Errorf("seccomp(SET_MODE_FILTER, %#x): %w", flags, errno)

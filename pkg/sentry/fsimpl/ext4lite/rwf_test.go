@@ -21,6 +21,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	gverrors "z.gfire.dev/gvx/pkg/errors"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/fsutilx"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
@@ -51,7 +52,7 @@ func (e *env) position(fd *vfs.FileDescription) int64 {
 func TestReadWriteFlagsAcceptTheFlagsOfExt4(t *testing.T) {
 	e := newEnv(t)
 	fd := e.own(e.fileWith("f", []byte("0123456789")))
-	for _, flag := range []uint32{linux.RWF_HIPRI, linux.RWF_DSYNC, linux.RWF_SYNC, rwfNoWait, rwfAppend, rwfNoAppend} {
+	for _, flag := range []uint32{linux.RWF_HIPRI, linux.RWF_DSYNC, linux.RWF_SYNC, fsutilx.RWFNoWait, fsutilx.RWFAppend, fsutilx.RWFNoAppend} {
 		t.Run(fmt.Sprintf("flag %#x", flag), func(t *testing.T) {
 			got, err := e.preadFlags(fd, 4, 2, flag)
 			if err != nil || string(got) != "2345" {
@@ -75,7 +76,7 @@ func TestReadWriteFlagsRejectWhatLinuxRejects(t *testing.T) {
 		{"atomic write", 0x40, linuxerr.EOPNOTSUPP},
 		{"uncached io", 0x80, linuxerr.EOPNOTSUPP},
 		{"unknown high bit", 0x8000, linuxerr.EOPNOTSUPP},
-		{"append with noappend", rwfAppend | rwfNoAppend, linuxerr.EINVAL},
+		{"append with noappend", fsutilx.RWFAppend | fsutilx.RWFNoAppend, linuxerr.EINVAL},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,7 +96,7 @@ func TestAppendFlagWritesAtTheEndOfTheFile(t *testing.T) {
 	fd := e.own(e.fileWith("f", []byte("0123456789")))
 
 	// pwritev2 with an offset ignores the offset and leaves the file position.
-	if n, err := e.pwriteFlags(fd, "AB", 3, rwfAppend); err != nil || n != 2 {
+	if n, err := e.pwriteFlags(fd, "AB", 3, fsutilx.RWFAppend); err != nil || n != 2 {
 		t.Fatalf("pwrite with RWF_APPEND = (%d, %v), want 2 bytes", n, err)
 	}
 	wantBytes(t, "content", e.readAll(fd), []byte("0123456789AB"))
@@ -105,7 +106,7 @@ func TestAppendFlagWritesAtTheEndOfTheFile(t *testing.T) {
 
 	// pwritev2 with offset -1 is write(2) with the flag. It moves the position
 	// behind the data.
-	if n, err := e.writeFlags(fd, "CD", rwfAppend); err != nil || n != 2 {
+	if n, err := e.writeFlags(fd, "CD", fsutilx.RWFAppend); err != nil || n != 2 {
 		t.Fatalf("write with RWF_APPEND = (%d, %v), want 2 bytes", n, err)
 	}
 	wantBytes(t, "content", e.readAll(fd), []byte("0123456789ABCD"))
@@ -132,7 +133,7 @@ func TestNoAppendFlagWritesAtTheOffsetOfAnAppendDescription(t *testing.T) {
 	wantBytes(t, "content after pwrite on O_APPEND", e.readAll(fd), []byte("0123456789AB"))
 
 	// RWF_NOAPPEND removes O_APPEND for the call.
-	if _, err := e.pwriteFlags(fd, "xy", 2, rwfNoAppend); err != nil {
+	if _, err := e.pwriteFlags(fd, "xy", 2, fsutilx.RWFNoAppend); err != nil {
 		t.Fatal(err)
 	}
 	wantBytes(t, "content after pwrite with RWF_NOAPPEND", e.readAll(fd), []byte("01xy456789AB"))
@@ -141,7 +142,7 @@ func TestNoAppendFlagWritesAtTheOffsetOfAnAppendDescription(t *testing.T) {
 	if _, err := fd.Seek(e.ctx, 4, linux.SEEK_SET); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.writeFlags(fd, "zz", rwfNoAppend); err != nil {
+	if _, err := e.writeFlags(fd, "zz", fsutilx.RWFNoAppend); err != nil {
 		t.Fatal(err)
 	}
 	wantBytes(t, "content after write with RWF_NOAPPEND", e.readAll(fd), []byte("01xyzz6789AB"))
@@ -153,13 +154,13 @@ func TestNoAppendFlagWritesAtTheOffsetOfAnAppendDescription(t *testing.T) {
 func TestNoWaitFlagDoesNotChangeTheResult(t *testing.T) {
 	e := newEnv(t)
 	fd := e.own(e.fileWith("f", pattern(1, 3*blockSize)))
-	got, err := e.preadFlags(fd, blockSize, blockSize, rwfNoWait)
+	got, err := e.preadFlags(fd, blockSize, blockSize, fsutilx.RWFNoWait)
 	if err != nil {
 		t.Fatalf("pread with RWF_NOWAIT: %v", err)
 	}
 	wantBytes(t, "pread with RWF_NOWAIT", got, pattern(1, 3*blockSize)[blockSize:2*blockSize])
 	data := pattern(2, blockSize)
-	if n, err := fd.PWrite(e.ctx, usermem.BytesIOSequence(data), 3*blockSize, vfs.WriteOptions{Flags: rwfNoWait}); err != nil || n != blockSize {
+	if n, err := fd.PWrite(e.ctx, usermem.BytesIOSequence(data), 3*blockSize, vfs.WriteOptions{Flags: fsutilx.RWFNoWait}); err != nil || n != blockSize {
 		t.Fatalf("pwrite with RWF_NOWAIT = (%d, %v), want %d bytes", n, err, blockSize)
 	}
 	wantBytes(t, "file after pwrite with RWF_NOWAIT", e.readAll(fd), append(pattern(1, 3*blockSize), data...))

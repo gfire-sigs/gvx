@@ -204,7 +204,6 @@ func prefixMask(n, size int) Addr {
 	return m
 }
 
-// and returns the bitwise AND of a and mask.
 func (a Addr) and(mask Addr) Addr {
 	for i := range a {
 		a[i] &= mask[i]

@@ -90,7 +90,6 @@ func (ct *ConnTrack) newConnState(transProto tcpip.TransportProtocolNumber, now 
 	}
 }
 
-// timedOutAt reports whether the connection has expired at now.
 func (cn *conn) timedOutAt(now tcpip.MonotonicTime) bool {
 	cn.stateMu.RLock()
 	defer cn.stateMu.RUnlock()
@@ -248,7 +247,6 @@ func tupleOfID(id tupleID) ConntrackTuple {
 	}
 }
 
-// snapshot returns the state of the connection.
 func (cn *conn) snapshot(now tcpip.MonotonicTime) ConntrackEntry {
 	cn.mu.RLock()
 	replyID := cn.reply.tupleID

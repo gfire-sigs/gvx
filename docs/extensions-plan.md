@@ -1,6 +1,6 @@
 # Sandbox Extension SPI, Nested Submodule, and `rungvx` Plan
 
-This document specifies the architecture and phased rollout for hardware extensions in `gvx`. The plan keeps default builds pure Go (`CGO_ENABLED=0`) inside the `gfire-sigs/gvx` monorepo. It places extensions in a nested Go submodule (`ext/go.mod`) and selects them through Go build tags. The plan also renamed `rungv` to `rungvx` and added compiled build options to `rungvx version`.
+The extension architecture keeps default builds pure Go (`CGO_ENABLED=0`) inside the `gfire-sigs/gvx` monorepo. It places extensions in a nested Go submodule (`ext/go.mod`) and selects them through Go build tags. All builds use the `rungvx` binary name and report compiled build options in `rungvx version`.
 
 | Field | Value |
 | :--- | :--- |
@@ -13,13 +13,13 @@ This document specifies the architecture and phased rollout for hardware extensi
 | **Companion Docs** | [`architecture.md`](architecture.md), [`moonshots.md`](moonshots.md), [`cli.md`](cli.md) |
 
 > [!NOTE]
-> Stages 0 to 5 are complete. Sections 2, 3, and 6 record the plan as it was written, including the former `rungv` name and the file counts of that time. [`architecture.md`](architecture.md) and [`components/sandbox.md`](components/sandbox.md) describe the current code.
+> Stages 0 to 5 are complete. Sections 2, 3, and 6 preserve the original plan, including the former `rungv` name and historical file counts. [`architecture.md`](architecture.md) and [`components/sandbox.md`](components/sandbox.md) describe the current code.
 
 ---
 
 ## 1. Architectural Decision and Rationale (Descriptive Module)
 
-This section explains why `gvx` uses a monorepo, a nested Go submodule, and Go build tags instead of a separate repository. It also records the updated baseline from PR #239.
+`gvx` uses a monorepo, a nested Go submodule, and Go build tags instead of a separate repository.
 
 ### 1.1 Why Monorepo, Nested Submodule, and Build Tags
 
@@ -48,14 +48,12 @@ PR #239 (`feat/gpu-macos`, head `42f8c9f1`, split into PRs #252 to #255) proved 
 | :--- | :--- | :--- |
 | `6140054a` | Paused `Close()` unpause, retryable `Close()` on timeout, `-S ctl.sock` support | Reference behavior for the Seam 1 lifecycle runner in `pkg/gvx`. |
 | `f2bb06bf` | Reply deadline starts when the renderer can serve the oldest request | Reduces head-of-line kills on the stream socket; measure contention before any IPC rewrite. |
-| `606c76e4` & `f1a8babc` | Texture memory budgets, `FENCE_FD_OUT` ordering, `EPERM` self-test, toolchain pins | Already complete in the reference tree; preserve during Stage 5 migration. |
-| PRs #252 to #255 | 211 files, `+50,726` lines (renderer, `virtgpu`, sandbox wiring, browser/CTS gates) | Served as the reference tree until Stage 5 migrated them into `ext/`. |
+| `606c76e4` & `f1a8babc` | Texture memory budgets, `FENCE_FD_OUT` ordering, `EPERM` self-test, toolchain pins | Preserve these migrated invariants. |
+| PRs #252 to #255 | 211 files, `+50,726` lines (renderer, `virtgpu`, sandbox wiring, browser/CTS gates) | Stage 5 migrated this stack into `ext/`. |
 
 ---
 
 ## 2. Repository Layout, Module Boundaries, and Build Matrix (Reference Module)
-
-This section defines the directory trees, Go module boundaries, upstream isolation tiers, and build-tag compilation modes across the root module and the nested `ext/` submodule.
 
 ```text
 gvx/ (module z.gfire.dev/gvx, pure Go default)
@@ -136,13 +134,11 @@ Every Go build of `rungvx` compiles with `CGO_ENABLED=0`. Builders pass Go build
 
 ## 3. Unified CLI Identity (`rungvx`) and Nginx-Style Version Output (Descriptive Module)
 
-This section specifies the rename of `rungv` to `rungvx`, the minimal public surface of `pkg/rungvx`, and the nginx-style build-option format of `rungvx version`.
+Every build uses the `rungvx` binary name; `rungvx version` reports its build tags and compiled extensions so operators can distinguish artifacts.
 
 ### 3.1 Rename Scope and Minimal Exported Surface
 
-The project keeps one CLI binary name, `rungvx`, instead of splitting users across `rungv` and `rungvx`. Stage 4a renames the command directory to `cmd/rungvx` and moves the implementation into `pkg/rungvx`. Moving its 69 files (17,421 lines) must not expose CLI internals as a public Go API.
-
-`pkg/rungvx` exports only four symbols: `Main(args []string) int`, `MainWithPlugins(args []string, plugins ...CLIPlugin) int`, `CLIPlugin`, and `BuildInfoOptions`. All subcommand handlers remain unexported inside `pkg/rungvx`. Stage 4a updates `scripts/repro-build.sh`, `scripts/verify-repro-gvx.sh`, `tools/licenses`, `tools/upstream/boundaries.go`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `android/`, and documentation in one behavior-preserving step.
+`cmd/rungvx` is the only CLI entrypoint in the root module (`ext/cmd/rungvx` builds tagged extensions under the same `rungvx` binary name). `pkg/rungvx` exports only four symbols: `Main(args []string) int`, `MainWithPlugins(args []string, plugins ...CLIPlugin) int`, `CLIPlugin`, and `BuildInfoOptions`. All subcommand handlers remain unexported inside `pkg/rungvx`.
 
 ### 3.2 Nginx-Style Build Options in `rungvx version`
 
@@ -256,7 +252,7 @@ Seam 1 enforces these mandatory contracts:
 - **Immutable checkpoint policy**: Core computes checkpoint eligibility once from the bound extensions and importer usage. Both `Sandbox.Checkpoint` and `CheckpointStream` (over `-S ctl.sock` without `CheckpointDir`) enforce that cached policy, and `gvx.Restore` rejects unsupported extensions.
 - **Helper ownership**: Extensions spawn host workers exclusively through `PreLockdownEnv.SpawnHelper`, never through package-level functions. The runner tracks every helper, reports it in status, and terminates leftovers during teardown.
 - **Non-blocking telemetry**: `Inspect()` and `Stats()` return `json.RawMessage` snapshots under the extension name and never block on worker RPCs.
-- **Core shutdown state**: The runner preserves the commit `6140054a` state (`runningKernel`, `runStarted`, and the closing guard). The closing guard rejects new `Run`, `Pause`, and `ServeControl` calls, and `Close` releases `ckptMu` before `k.WaitExited`.
+- **Core shutdown state**: The runner tracks `runningKernel`, `runStarted`, and the closing guard. The closing guard rejects new `Run`, `Pause`, and `ServeControl` calls, and `Close` releases `ckptMu` before `k.WaitExited`.
 - **Zero-extension regression gate**: A sandbox with `len(Config.Extensions) == 0` executes the existing `Sandbox.Close` path unchanged.
 
 When `Sandbox.Close()` runs with active extensions, it first calls `unpauseForShutdown(k, dog)` to resume any paused kernel. It then calls `AbortPending()` on each extension and sends `SIGKILL` to all guest thread groups and `exec` sessions within a 30 s wait bound. The runner executes three teardown outcomes:
@@ -278,7 +274,7 @@ Extensions must satisfy four cleanup invariants:
 
 `pkg/gvx/shm` wraps host descriptors or Win32 sections into `ImportedRegion` values that implement `memmap.Mappable` and `memmap.File`. `pkg/gvx/shm` must never import `pkg/gvx`, because device packages consume it directly.
 
-Stage 2 shipped the `Importer` interface, the trust contract, and the `hvf` backend (`darwin/arm64`). `pkg/gvx/shm` now holds one importer per host OS: `import_darwin.go`, `import_linux.go`, and `import_windows.go`.
+`pkg/gvx/shm` includes the `Importer` interface, the trust contract, and per-OS importers (`import_darwin.go`, `import_linux.go`, `import_windows.go`), with `hvf` (`darwin/arm64`) as the first real producer. Each remaining backend requires a dedicated pull request alongside its first real producer.
 
 | Backend | Rollout Stage | Guest Mapping Mechanism |
 | :--- | :--- | :--- |
@@ -322,18 +318,16 @@ Extensions never supply raw BPF programs or raw Seatbelt SBPL text. Core owns ev
 
 `pkg/rungvx/plugin.go` defines `CLIPlugin` with four hooks: `Name() string`, `BuildSummary() string`, `RegisterFlags(fs *flag.FlagSet)`, and `ApplyConfig(cfg *gvx.Config) error` (plus optional subcommand registration). `ext/cmd/rungvx` registers compiled plugins through build-tagged files (`//go:build ext_gpu || ext_all`) and invokes `pkg/rungvx.MainWithPlugins(os.Args[1:], plugins...)`.
 
-To let `ext/e2e` run guest probes without importing root `internal/*` packages or copy-pasting harnesses, Stage 4b exports a minimal test-only package `pkg/gvx/exttest`. That package wraps the required `internal/hvtest`, `internal/acceptprog`, and `e2e` sandbox helpers behind a narrow test API. `tools/upstream/boundaries.go` forbids every production package from importing `pkg/gvx/exttest`.
+The test-only package `pkg/gvx/exttest` wraps the required `internal/hvtest`, `internal/acceptprog`, and `e2e` sandbox helpers behind a narrow test API. This prevents duplicated guest probes and root `internal/*` imports in `ext/e2e`. `tools/upstream/boundaries.go` forbids every production package from importing `pkg/gvx/exttest`.
 
 ---
 
 ## 5. Verification, Compatibility, and CI Integration (Descriptive Module)
 
-This section specifies how `gvx` verifies the Extension SPI against real producers, enforces upstream diff limits, and runs path-filtered CI for `ext/`.
-
 `AGENTS.md` Section 6 requires real producers in boundary tests. Stages 1 through 4 verify the SPI through two layers:
 
 1. **Pure-Go conformance extension (`pkg/gvx/extension_conformance_test.go`)**: Runs inside root `gvx` tests with `CGO_ENABLED=0`. It spawns a helper subprocess, imports a POSIX shared-memory object, and blocks a guest VFS operation. It then verifies all three teardown outcomes and the two-sandbox lockdown error.
-2. **Real GPU acceptance consumer (`ext/extensions/gpu` and `ext/e2e`)**: Stage 5 migrates the PR #252 to #255 GPU stack onto `gvx.Extension`, `pkg/gvx/shm`, `sys.TopologyAddition`, and `-tags ext_gpu`. The SPI reaches stability when both `venus` and `virgl` match the `1,004` of `1,009` Khronos WebGL CTS baseline on `darwin/arm64`.
+2. **Real GPU acceptance consumer (`ext/extensions/gpu` and `ext/e2e`)**: The GPU stack uses `gvx.Extension`, `pkg/gvx/shm`, `sys.TopologyAddition`, and `-tags ext_gpu`. The acceptance criterion requires both `venus` and `virgl` to match the `1,004` of `1,009` Khronos WebGL CTS baseline on `darwin/arm64`.
 
 Compatibility and CI hygiene obey three rules:
 
@@ -345,7 +339,7 @@ Compatibility and CI hygiene obey three rules:
 
 ## 6. Phased Execution Plan (Procedural Module)
 
-Execute Stages 0 through 5 in order. Each stage lands as one focused pull request that passes CI before the next stage starts.
+Execute these stages in order so each seam and extension lands in a bounded, independently verified pull request.
 
 > [!IMPORTANT]
 > Keep every pull request that modifies Tier 3 files focused on one behavior and below 400 changed production lines. Record an independent review on every pull request that changes Tier 3 files, lockdown rules, or teardown paths.
@@ -442,4 +436,4 @@ The items in this table stay outside Stages 0 through 5 and require dedicated is
 | **Windows GPU worker (`whpx` & `winsystrap`)** | Complete Stage 5, add `whpx` and `winsystrap` backends to `pkg/gvx/shm`, and add WARP functional CI gates. |
 | **Future hardware extensions (`display`, `audio`, `npu`, `camera`)** | Stabilize SPI v1 on `gpu` first, then add each extension under `ext/extensions/` behind its own `ext_<name>` build tag. |
 | **Ed25519 worker binary verification** | Define key ownership, signing infrastructure, and key rotation rules. |
-| **LAN Mac GPU pooling (`remote` `virgl`)** | Keep out of `gvx` core. Evaluate it as an experimental `remote` backend below `ext/extensions/gpu` only if low-rate WebGL fingerprint workloads require it. |
+| **LAN Mac GPU pooling (`remote` `virgl`)** | Keep out of `gvx` core. Evaluate it as an experimental `remote` backend under `ext/extensions/gpu` only if low-rate WebGL fingerprint workloads require it. |

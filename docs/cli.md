@@ -156,7 +156,7 @@ Inspect flags for any subcommand with `rungvx COMMAND --help`.
 
 ## 3. `rungvx run`
 
-The synopsis is `rungvx run [flags] IMAGE [COMMAND [ARG...]]`. The first positional argument names the OCI image; trailing arguments replace `Cmd` while keeping `Entrypoint`. To run a Linux ELF64 binary directly, invoke `rungvx run [flags] -bin=ELF [ARG...]`, where trailing arguments form its `argv`. [`components/rungvx.md`](components/rungvx.md) maps every flag to the fields of `gvx.Config` that it feeds.
+The synopsis is `rungvx run [flags] IMAGE [COMMAND [ARG...]]`. The first positional argument names the OCI image; trailing arguments replace `Cmd` while keeping `Entrypoint`. To run a Linux ELF64 binary directly, invoke `rungvx run [flags] -bin=ELF [ARG...]`, where trailing arguments form its `argv`. [`components/rungvx.md`](components/rungvx.md) maps each flag to its target `gvx.Config` fields.
 
 ### Recommended Flag Spellings for Engine vs. Architecture
 
@@ -248,13 +248,13 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 
 ### 3.3 Tunables
 
-Tunables configure host-side ceilings and timeouts for which Linux defines no guest `sysctl`. [`tunables.md`](tunables.md) lists every key with its type, default, and range, and shows how to set one with `--tune`, `--tune-file`, or `rungvx tune list`.
+Tunables configure host-side ceilings and timeouts for which Linux defines no guest `sysctl`. [`tunables.md`](tunables.md) lists every key, type, default, and range, and documents `--tune`, `--tune-file`, and `rungvx tune list`.
 
 ---
 
 ## 4. Operational Semantics of `run`
 
-This section defines how `rungvx run` resolves commands, users, mounts, resource limits, networking, certificates, checkpoints, and control operations.
+`rungvx run` opens configured host handles and listeners before lockdown; `rungvx restore` validates the saved mounts, backend, and network mode before reapplying lockdown.
 
 ### 4.1 Command and Environment
 
@@ -552,8 +552,6 @@ Activate shell completions with one of the commands below.
 ---
 
 ## 7. Summary of Differences from Docker
-
-This table summarizes places where `rungvx`'s single-process design intentionally differs from Docker.
 
 | Docker Feature | `rungvx` Behavior |
 | :--- | :--- |

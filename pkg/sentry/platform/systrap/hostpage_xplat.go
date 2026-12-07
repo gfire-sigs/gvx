@@ -39,12 +39,10 @@ var syscallStubMessageOff = max(uintptr(syscallStubMessageOffset), hostPageSize)
 // thread: the sentry message page and the stub message page.
 var syscallThreadMessageLen = 2 * syscallStubMessageOff
 
-// hostPageRoundUp rounds x up to a multiple of hostPageSize.
 func hostPageRoundUp(x uintptr) uintptr {
 	return (x + hostPageSize - 1) &^ (hostPageSize - 1)
 }
 
-// hostPageRoundDown rounds x down to a multiple of hostPageSize.
 func hostPageRoundDown(x uintptr) uintptr {
 	return x &^ (hostPageSize - 1)
 }

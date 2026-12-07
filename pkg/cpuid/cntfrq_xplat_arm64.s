@@ -17,7 +17,6 @@
 #include "textflag.h"
 
 TEXT ·readCNTFRQ(SB),NOSPLIT,$0-8
-	// Read the frequency of the system counter, CNTFRQ_EL0.
 	WORD	$0xd53be000     //MRS	CNTFRQ_EL0, R0
 	MOVD	R0, ret+0(FP)
 	RET

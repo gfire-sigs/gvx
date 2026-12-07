@@ -393,22 +393,27 @@ func ensurePatchedLinker(goBin, cacheDir, changeDir string) (string, string, err
 	return targetBin, patchKey, nil
 }
 
+// splitLeadingChangeDir splits a leading -C / --C directory flag, in separate
+// or =-joined form, from buildArgs. A -C that is not leading is left
+// untouched. The returned slices alias buildArgs without copying.
+func splitLeadingChangeDir(buildArgs []string) (string, []string, []string) {
+	if len(buildArgs) >= 2 && (buildArgs[0] == "-C" || buildArgs[0] == "--C") {
+		return buildArgs[1], buildArgs[:2], buildArgs[2:]
+	}
+	if len(buildArgs) >= 1 && strings.HasPrefix(buildArgs[0], "-C=") {
+		return strings.TrimPrefix(buildArgs[0], "-C="), buildArgs[:1], buildArgs[1:]
+	}
+	if len(buildArgs) >= 1 && strings.HasPrefix(buildArgs[0], "--C=") {
+		return strings.TrimPrefix(buildArgs[0], "--C="), buildArgs[:1], buildArgs[1:]
+	}
+	return "", nil, buildArgs
+}
+
 // validateAndExtractChangeDir inspects leading go build flags, rejects any
 // caller-supplied -toolexec flag (which would override slimlink), and returns
 // the directory specified by a leading -C / --C flag if present.
 func validateAndExtractChangeDir(buildArgs []string) (string, error) {
-	changeDir := ""
-	rest := buildArgs
-	if len(rest) >= 2 && (rest[0] == "-C" || rest[0] == "--C") {
-		changeDir = rest[1]
-		rest = rest[2:]
-	} else if len(rest) >= 1 && strings.HasPrefix(rest[0], "-C=") {
-		changeDir = strings.TrimPrefix(rest[0], "-C=")
-		rest = rest[1:]
-	} else if len(rest) >= 1 && strings.HasPrefix(rest[0], "--C=") {
-		changeDir = strings.TrimPrefix(rest[0], "--C=")
-		rest = rest[1:]
-	}
+	changeDir, _, rest := splitLeadingChangeDir(buildArgs)
 
 	for _, arg := range rest {
 		if arg == "--" {
@@ -426,17 +431,10 @@ func validateAndExtractChangeDir(buildArgs []string) (string, error) {
 }
 
 func buildGoBuildArgs(toolexecArg string, buildArgs []string) []string {
+	_, prefix, rest := splitLeadingChangeDir(buildArgs)
 	args := make([]string, 0, len(buildArgs)+2)
 	args = append(args, "build")
-	rest := buildArgs
-	// Go requires -C / --C to be the first flag after the subcommand.
-	if len(rest) >= 2 && (rest[0] == "-C" || rest[0] == "--C") {
-		args = append(args, rest[0], rest[1])
-		rest = rest[2:]
-	} else if len(rest) >= 1 && (strings.HasPrefix(rest[0], "-C=") || strings.HasPrefix(rest[0], "--C=")) {
-		args = append(args, rest[0])
-		rest = rest[1:]
-	}
+	args = append(args, prefix...)
 	args = append(args, "-toolexec="+toolexecArg)
 	args = append(args, rest...)
 	return args

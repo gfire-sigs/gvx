@@ -1,6 +1,6 @@
 # Control Socket Protocol (`gvx-ctrl/2`)
 
-This document specifies the `gvx-ctrl/2` binary wire protocol, transport authentication, server-side capability policy, lockdown compatibility matrix, and RPC methods. The protocol runs over an owner-only Unix domain socket or an authenticated loopback TCP listener bound prior to `hostlockdown.Apply()`.
+The protocol runs over an owner-only Unix domain socket or an authenticated loopback TCP listener bound prior to `hostlockdown.Apply()`.
 
 ---
 
@@ -14,7 +14,7 @@ The server examines the initial bytes of each accepted stream to select the prot
 
 | Leading Bytes | Selected Protocol | Transport Behavior |
 | :--- | :--- | :--- |
-| `'{'` (`0x7B`) | Legacy v1 JSON | Reads one bounded JSON request (`64 KiB` maximum), verifies the token inside it and the checkpoint capability, and emits one JSON status reply. |
+| `'{'` (`0x7B`) | Legacy v1 JSON | Reads one bounded JSON request (`64 KiB` maximum), verifies its embedded token and the checkpoint capability, and emits one JSON status reply. |
 | `"GVX2"` | `gvx-ctrl/2` binary framing | Reads a `HELLO` frame on stream `0`, verifies credentials, negotiates parameters, and begins multiplexed RPC dispatch. |
 
 ### 1.2 Binary Frame Format
@@ -170,7 +170,7 @@ rungvx stop -n app
 
 ## 5. Implementation Map
 
-This table maps the files of `pkg/gvx/control` to their role. The handler of each method lives in `pkg/gvx`; [`components/sandbox.md`](components/sandbox.md) maps those files.
+This table maps each file in `pkg/gvx/control` to its role. Method handlers reside in `pkg/gvx` (mapped in [`components/sandbox.md`](components/sandbox.md)).
 
 | Files in `pkg/gvx/control/` | Role |
 | :--- | :--- |
@@ -180,10 +180,10 @@ This table maps the files of `pkg/gvx/control` to their role. The handler of eac
 | `client.go` | `Client` dial, HELLO handshake, token discovery, `OpenStream`, and the unary `Call`. |
 | `types.go` | Method names, capabilities, policy parsing, and the JSON request, response, event, and rpcfs wire types. |
 | `endpoint.go` | `Endpoint`, endpoint parsing, socket directories, token creation and reading, and `Listen`. |
-| `endpoint_unix.go`, `endpoint_windows.go` | Ownership checks of the socket directory and owner-only token files for each host OS. |
-| `peercred_linux.go`, `peercred_darwin.go`, `peercred_other.go` | Verification of the Unix peer UID against the EUID that the package captures at init. The other build returns nil, because tokens are mandatory there. |
+| `endpoint_unix.go`, `endpoint_windows.go` | Socket-directory ownership checks and owner-only token files per host OS. |
+| `peercred_linux.go`, `peercred_darwin.go`, `peercred_other.go` | Verifies Unix peer UID against the package-init EUID; non-Unix builds return `nil` because tokens are mandatory there. |
 | `scm_unix.go`, `scm_other.go`, `fd_unix.go`, `fd_other.go` | `SCM_RIGHTS` descriptor passing behind a one-byte sentinel, bounded to four descriptors, and their closure. |
 | `errno_unix.go`, `errno_windows.go` | Host filesystem errors as Linux errno values for rpcfs responses. |
 | Tests | `pkg/gvx/control/*_test.go`, `e2e/control_e2e_test.go`. |
 
-Constants in `mux.go` bound every connection. Three of them are `maxConcurrentStreams` (`128`), `maxChannelsPerStream` (`4`), and `maxBufferedEvents` (`4096` per stream). The call `RecvFDs(c.raw, 4)` in the same file bounds the descriptors of one request. `protocol.go` holds `InitialStreamWindow` (`1 MiB`) and `WindowRefillThreshold` (`256 KiB`).
+Constants in `mux.go` cap concurrent streams (`maxConcurrentStreams`, `128`), channels per stream (`maxChannelsPerStream`, `4`), and buffered events (`maxBufferedEvents`, `4096` per stream). `RecvFDs(c.raw, 4)` in `mux.go` caps per-request descriptors, and `protocol.go` defines `InitialStreamWindow` (`1 MiB`) and `WindowRefillThreshold` (`256 KiB`).

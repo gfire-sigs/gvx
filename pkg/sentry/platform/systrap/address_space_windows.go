@@ -546,8 +546,6 @@ func (as *addressSpace) Release() {
 	as.mu.Unlock()
 }
 
-// ----- lazy patching ------------------------------------------------------
-
 // patchSpan is the range of page offsets [lo, hi) behind the first byte of a
 // patch. A thread must not run there, because the bytes are part of a JMP or
 // follow it. An arm64 patch is one word and has no span.

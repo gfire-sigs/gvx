@@ -1,14 +1,12 @@
 # Contributing to gvx
 
-Contributions to `gvx` are welcome across host bindings, filesystem drivers, networking, extension plugins, tests, and documentation. This guide takes a new contributor from a fresh clone to a reviewed pull request.
+Contributions to `gvx` are welcome across host bindings, filesystem drivers, networking, extension plugins, tests, and documentation.
 
-`gvx` tracks the pre-generated `go` branch of `google/gvisor` and builds with Go 1.27.4 or newer without Bazel. Keeping host primitives separated from upstream gVisor code preserves weekly upstream merges with low friction.
+`gvx` tracks the pre-generated `go` branch of `google/gvisor` and builds with Go 1.27.4 or newer without Bazel. Host primitives stay separated from upstream gVisor code to limit merge conflicts.
 
 Read [`docs/architecture.md`](docs/architecture.md) to verify owning packages and import boundaries before modifying source files, and follow [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 ## 1. Repository Orientation and Deliverables
-
-This table maps each deliverable and core subsystem to its owning packages, test suites, and primary specification.
 
 | Deliverable or Subsystem | Entry Package | Primary Tests | Primary Specification |
 | :--- | :--- | :--- | :--- |
@@ -73,15 +71,12 @@ If you modify tunables in `pkg/gvx/tuning`, regenerate the table in [`docs/tunab
 
 These checks tie the documentation to the code:
 
-- Run `go run ./tools/upstream -mode=index` after you add, remove, or rename a sibling file inside an upstream package. A sibling file carries `_windows`, `_darwin`, or `_xplat` in its name.
-- Run the same command after you change the first doc comment of such a file.
-- Run `go run ./tools/upstream -mode=doccheck` after you edit documentation. Run it again after you move a file that documentation names. Expect a failure for a link, an anchor, a path, or a bare source file name that does not resolve. Expect one as well when a row of [`environment.md`](docs/environment.md) lacks a reader or names a file that lacks its variable. Expect one when a `GVX_` variable without a row has a reader outside test code.
-- Add a row to [`docs/components/rungvx.md`](docs/components/rungvx.md) when you add a subcommand or a `rungvx run` flag. `go test ./pkg/rungvx` compares the tables with the registry.
-- Add a row to [`docs/environment.md`](docs/environment.md) when you add a `GVX_*` variable that a user, a test, or a script sets.
+- Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 sibling file. Re-run it after editing that file's leading doc comment.
+- Run `go run ./tools/upstream -mode=doccheck` after editing documentation or moving documented files. Fix any broken links, anchors, paths, filenames, [`environment.md`](docs/environment.md) rows, or unlisted non-test `GVX_*` readers.
+- Add a row to [`docs/components/rungvx.md`](docs/components/rungvx.md) when adding a subcommand or `rungvx run` flag. `go test ./pkg/rungvx` verifies those tables against the registry.
+- Add a row to [`docs/environment.md`](docs/environment.md) when adding a `GVX_*` variable for users, tests, or scripts.
 
 ## 4. Commit, Documentation, and Review Standards
-
-Consistent commits and controlled documentation keep pull-request reviews short and factual.
 
 - **Commit messages**: Use Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`) with an imperative subject of at most 72 characters. State cause and consequence in the body when non-obvious.
 - **Documentation prose**: Write concise English without em-dashes (`\u2014`), spaced en-dashes, or prose arrows (`\u2192`). Verify edits with `rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURITY.md docs/`.

@@ -8,11 +8,13 @@
 
 | Driver source | Driver origin | Intended use |
 | :--- | :--- | :--- |
-| `pinned` (default) | SHA-256-verified Homebrew bottles (`BOTTLE.*` in `third_party.lock`) | Fast local development and `ci.yml` validation |
+| `pinned` (default) | SHA-256-verified Homebrew bottles (`BOTTLE.*` in `third_party.lock`) | Local development and `ci.yml` validation |
 | `mesa-source` | Pinned Mesa tarball (`DRIVER_SOURCE_*`) with `patches/mesa/*.patch` | Release archives (`release.yml`) and full WebGL conformance runs |
 | `homebrew` | Local unpinned Homebrew formulas | Local experiments only; `package-renderer.sh` rejects it |
 
 When `build-renderer.sh` stages a driver into `build/gpu/cache/`, it writes SHA-256 digests of every staged output file to `.gvx-stage.sha256`. On later runs, the script verifies that manifest before reusing the cached directory and rebuilds the staged driver on any missing file or digest mismatch.
+
+[Mesa](patches/mesa/README.md) and [virglrenderer](patches/virglrenderer/README.md) patch notes document the pinned driver patches.
 
 ## Release Reproducibility and Toolchain Pins (Descriptive Module)
 

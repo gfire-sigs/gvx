@@ -476,13 +476,11 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	// Client -> Guest
 	go func() {
 		defer wg.Done()
 		_, _ = s.bandwidth.Copy(flowCtx, netbackend.BandwidthRX, guestConn, stream.ChannelReader(flowCtx, control.ChannelGeneric))
 		_ = guestConn.CloseWrite()
 	}()
-	// Guest -> Client
 	go func() {
 		defer wg.Done()
 		w := stream.ChannelWriter(flowCtx, control.ChannelGeneric, false)

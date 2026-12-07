@@ -149,7 +149,6 @@ type metaOp struct {
 	r   *rec
 }
 
-// appendKey encodes k at the end of buf.
 func appendKey(buf []byte, k recKey) []byte {
 	buf = append(buf, byte(k.kind))
 	switch k.kind {
@@ -179,7 +178,6 @@ func appendString(buf []byte, s string) []byte {
 	return append(buf, s...)
 }
 
-// appendOp encodes op at the end of buf.
 func appendOp(buf []byte, op metaOp) []byte {
 	if op.r == nil {
 		buf = append(buf, opDel)
