@@ -89,6 +89,18 @@ func main() {
 			}
 			_ = f.Close()
 			out("CREATED")
+		case "put":
+			// put writes a file without a sync call, for a mount that has
+			// no sync call.
+			if len(fields) < 3 {
+				out("ERR:bad-put")
+				continue
+			}
+			if err := os.WriteFile(fields[1], []byte(fields[2]), 0o644); err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("PUT")
 		case "open":
 			if len(fields) != 2 {
 				out("ERR:bad-open")

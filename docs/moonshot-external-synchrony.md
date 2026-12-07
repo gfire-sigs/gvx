@@ -2,11 +2,11 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, and the gate of the control protocol in `pkg/gvx/control`. The `rpcfs` gate is open work, so the option needs a sandbox without a served mount. No code exists for Phase 3.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, the gate of the control protocol in `pkg/gvx/control`, and the gate of `rpcfs` in `pkg/gvx`. Phase 2 now has every gate of its scope. No code exists for Phase 3.
 
 | Field | Value |
 | :--- | :--- |
-| **Status** | Phases 0 and 1 done on `darwin/arm64`. Phase 2 in progress. Phase 3 proposed. |
+| **Status** | Phases 0 and 1 done on `darwin/arm64`. Phase 2 has every gate of its scope there, and its tests meet the exit criterion with the limit that Section 7.3 names. Phase 3 proposed. |
 | **Isolation Tier** | Tier 1: `pkg/sentry/fsimpl/ext4lite`, `pkg/netbackend`, `pkg/gvx`. No Tier 3 patch is planned. |
 | **Target Hosts** | `darwin/arm64` first, because `fcntl(F_FULLFSYNC)` costs 4 to 5 ms there. Other hosts are not measured. |
 | **Companion Specifications** | `docs/components/ext4lite.md` (2.3), `docs/components/netbackend.md`, `docs/control-protocol.md`, `docs/components/sandbox.md` |
@@ -17,7 +17,7 @@ Each phase starts only after the phase before it meets its exit criterion.
 | :--- | :--- | :--- |
 | Phase 0 | Measure the cost of the host flush and the upper bound of the gain | Done |
 | Phase 1 | A test for the group commit that `ext4lite` already has, and a fix for a flag race | Done |
-| Phase 2 | Durability epochs and the output gate for the channels with one choke point, behind an opt-in volume option | In progress |
+| Phase 2 | Durability epochs and the output gate for the channels with one choke point, behind an opt-in volume option | Every gate of the scope exists |
 | Phase 3 | Remaining channels, evaluation on real workloads, and the decision about the default | Proposed |
 
 ---
@@ -170,7 +170,7 @@ The inventory comes from a read of the code at commit `7ab9c50f`. "Single point"
 | stdio | `stdioFD.Write` (`pkg/gvx/boot_stdio.go`) | Yes, except TTY echo | Hold |
 | Control protocol v2 | `Conn.waitSendGate` before `Conn.writeFrameLocked` (`pkg/gvx/control/mux.go`) | Yes | Wait |
 | Sandbox exit status | `collectKernelExitStatus` (`pkg/gvx/kernel_runner.go`) | Yes | Wait |
-| `rpcfs` | `doRPC` (`pkg/sentry/fsimpl/rpcfs/rpcfs.go`) | Yes | Wait |
+| `rpcfs` | The client that `doRPC` calls (`pkg/sentry/fsimpl/rpcfs/rpcfs.go`), behind `gateRPCFSClient` (`pkg/gvx/external_sync_rpcfs.go`) | Yes | Wait |
 | `hostfs` | None: data writes, directory changes, mapped pages, and `.gvx_meta` use separate paths | No | Wait |
 | Shared memory (`pkg/gvx/shm`) and GPU blobs | None: the guest stores into memory that the host sees | No | Not possible |
 | Checkpoint | `PrepareSave` | Yes | Already a full flush |
@@ -194,7 +194,8 @@ The order therefore holds between two volumes whose image files are on one host 
 | `ext4lite` volume with the option | Every such volume of one sandbox has its image file on one host device. |
 | `ext4lite` volume without the option | Its image file is on the same host device, or the volume is read-only. |
 | `ephemeral` volume | No rule. The volume does not outlive the sandbox. |
-| `hostfs` and `rpcfs` | No device rule. Their writes wait at the gate (Section 5.4). |
+| `rpcfs` | No device rule. Its requests wait at the gate (Section 5.4). |
+| `hostfs` | Read-only until Phase 3. Startup rejects a writable `hostfs` mount together with the option. |
 
 The sandbox applies the rules when it starts. It compares the device numbers (`st_dev`) of the image files and rejects a configuration that breaks a rule. This check is part of Phase 2. The volume engine does not know the other volumes.
 
@@ -274,7 +275,7 @@ This phase is useful alone. It stays even when Phases 2 and 3 stop.
 
 ### 7.3 Phase 2: Output Gate, Opt-In
 
-Scope: `promised` and `durable` for each volume, and a flusher that a promise wakes. A volume option that lets `fsync` return at `promised`. Gates for the three `eth0` link types, stdio, control v2, the exit status, and `rpcfs`. Startup rejects the option together with shared memory, GPU, or an ungated channel in the configuration. Startup also rejects volumes on more than one host device (Section 5.5).
+Scope: `promised` and `durable` for each volume, and a flusher that a promise wakes. A volume option that lets `fsync` return at `promised`. Gates for the three `eth0` link types, stdio, control v2, the exit status, and `rpcfs`. Startup rejects the option together with shared memory, GPU, or an ungated channel in the configuration. Shared memory and GPU come from extensions, and the check rejects every extension. Startup also rejects volumes on more than one host device (Section 5.5).
 
 **Exit criterion:** For each gated channel, a test delays the host flush and observes the output on the host only after the flush. A test with a failing flush observes no output and a stopped sandbox.
 
@@ -293,8 +294,8 @@ A sandbox uses the option through `Mount.ExternalSync` (`sync=external` in `--mo
 | A canceled run | Done. The gate drops the held output, a guest write that waits for space returns, and `Run` returns the cancel. No output leaves after `Run` returned. |
 | A sandbox that its owner closes while the guest runs | Done. `Run` returns an error in place of the exit status, because the volumes flush only in `Close`. |
 | `eth0` link types (NAT, WireGuard, packet link) | Done, hold form (`pkg/netbackend/egress_gate.go`). The gate holds 4 MiB of packet data and then drops, as a full transmit queue does. The exit status waits until every promise is durable and the gate is empty. A test with a real guest covers the NAT link, also after a restore, and a test of each link type covers the stack without a guest. |
-| Control v2 | Done, wait form (`ServerConfig.SendGate`). Every frame that the server sends after the handshake waits for the promises of that moment, and so does the response of a legacy checkpoint request. The writer of the frame is a goroutine of the server, so the guest task continues until its pipe is full. After a lost change the server sends no frame, and the next frame that reaches the gate ends the connection. `Close` closes the gate before the server, so it does not wait for a flush. The sandbox does not offer the methods that publish a port, forward a unix socket, or serve a mount, because their data does not use the frames. It does not offer the methods that add, remount, or remove a mount, because they change the mounts that the startup rules examined. A test with a real guest covers a response and the output of a started process. |
-| `rpcfs` | Open. Startup rejects the option with a served mount, and the `mount.serve` method is not available. |
+| Control v2 | Done, wait form (`ServerConfig.SendGate`). Every frame that the server sends after the handshake waits for the promises of that moment, and so does the response of a legacy checkpoint request. The writer of the frame is a goroutine of the server, so the guest task continues until its pipe is full. After a lost change the server sends no frame, and the next frame that reaches the gate ends the connection. `Close` closes the gate before the server, so it does not wait for a flush. The sandbox does not offer the methods that publish a port or forward a unix socket, because their data does not use the frames. It does not offer the methods that add, remount, or remove a mount, because they change the mounts that the startup rules examined. A test with a real guest covers a response and the output of a started process. |
+| `rpcfs` | Done, wait form (`gateRPCFSClient`). The sandbox wraps each client that it gives to `rpcfs`: the client of `mount.serve` and the client of `Config.ServeMounts` at a restore. Every request waits for the promises of that moment, also a read, because it names a path of the guest to the peer. The guest task blocks in the call, and a signal ends the wait. A request that a signal ended does not leave later. After a lost change a request fails with `EIO`. A watch request has a limit of five seconds in `rpcfs`, so a flush that takes longer leaves the guest without change events for that path. A served host directory keeps its metadata file `.gvx_meta` with a delay. That write follows requests that passed the gate, so it depends on no later promise. A test with a real guest covers a served mount, and a second test covers a mount that a restore serves from a host directory. |
 | Phase 3 channels | Startup rejects the option with published ports, unix forwards, extensions, a mount attachment to the running sandbox, a writable workspace or bind mount, or a writable `hostfs` volume. |
 
 The tests delay a flush with a second source of the gate, not with a slow host file. No test fills the queue of a real guest and then cancels the run. A test of the writer alone covers that wait.

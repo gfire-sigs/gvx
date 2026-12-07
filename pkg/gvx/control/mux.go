@@ -299,6 +299,23 @@ func (c *Conn) waitSendGate(ctx context.Context) error {
 	return err
 }
 
+// writeFrameCtx is writeFrame for a caller with a context. The wait at the
+// send gate ends with ctx, and a frame whose context ended during the wait
+// does not leave. A caller that gives up on a request therefore never sends
+// it later.
+func (c *Conn) writeFrameCtx(ctx context.Context, f Frame) error {
+	if err := c.waitSendGate(ctx); err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	// This check commits the frame.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.writeFrameLocked(f)
+}
+
 func (c *Conn) writeFrame(f Frame) error {
 	if err := c.waitSendGate(c.life); err != nil {
 		return err
@@ -1184,7 +1201,7 @@ func (s *Stream) sendEvent(ctx context.Context, eventType string, data any, flag
 		return fmt.Errorf("control: marshal event envelope: %w", err)
 	}
 	s.sentEvents.Store(true)
-	return s.conn.writeFrame(Frame{
+	return s.conn.writeFrameCtx(ctx, Frame{
 		Type:     FrameEvent,
 		Flags:    flags,
 		StreamID: s.id,

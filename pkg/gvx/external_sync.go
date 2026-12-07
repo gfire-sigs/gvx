@@ -75,13 +75,14 @@ func (c *Config) validateExternalSync() error {
 	// every frame after the handshake and the response to a legacy
 	// checkpoint call through the gate (controlSendGate). The handshake and
 	// the refusal of a bad request carry no state of the guest.
+	//
+	// ServeMounts is not in this list either. Each request of an rpcfs mount
+	// waits at the gate (gateRPCFSClient).
 	switch {
 	case len(c.PortForwards) > 0 || c.PublishAll || c.AutoPublishPorts || c.DynamicPorts || len(c.DynamicPortAddrs) > 0:
 		return reject("published ports")
 	case len(c.UnixForwards) > 0:
 		return reject("UnixForwards")
-	case len(c.ServeMounts) > 0:
-		return reject("ServeMounts")
 	case len(c.Extensions) > 0:
 		return reject("extensions")
 	case c.AllowVolumeAttach || c.AllowBindAttach:
@@ -100,8 +101,9 @@ func (c *Config) validateExternalSync() error {
 // ungatedControlMethod reports that a control method opens a way out of the
 // sandbox that does not use the frames of the control connection. The frames
 // wait at the output gate (controlSendGate). These methods connect the guest
-// to a host socket or to a store outside the sandbox, or they change the set
-// of mounts that the startup rules examined.
+// to a host socket, or they change the set of mounts that the startup rules
+// examined. mount.serve is not one of them: each request of an rpcfs mount
+// waits at the gate (gateRPCFSClient).
 func ungatedControlMethod(method string) bool {
 	switch method {
 	case control.MethodPortAdd,
@@ -109,8 +111,7 @@ func ungatedControlMethod(method string) bool {
 		control.MethodUnixAccept,
 		control.MethodMountAdd,
 		control.MethodMountRemount,
-		control.MethodMountRemove,
-		control.MethodMountServe:
+		control.MethodMountRemove:
 		return true
 	}
 	return false
@@ -130,8 +131,7 @@ func ungatedControlCapability(capName string) bool {
 		control.CapMountBindAttach,
 		control.CapMountVolumeAttach,
 		control.CapMountRemount,
-		control.CapMountRemove,
-		control.CapMountServe:
+		control.CapMountRemove:
 		return true
 	}
 	return false

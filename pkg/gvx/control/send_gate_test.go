@@ -444,3 +444,69 @@ func TestGatedConnectionKeepsItsPongs(t *testing.T) {
 		}
 	}
 }
+
+// TestEventThatEndsAtTheSendGateDoesNotLeave ends the context of an event
+// while the event waits at the gate. The event must not leave after the gate
+// opens. A served mount relies on this: a request that the guest gave up
+// must not reach the peer later.
+func TestEventThatEndsAtTheSendGateDoesNotLeave(t *testing.T) {
+	gate := newTestSendGate()
+	responded := make(chan struct{})
+	sendFirst := make(chan struct{})
+	firstErr := make(chan error, 1)
+	handler := &testHandler{
+		streamHandler: func(ctx context.Context, stream *Stream, req RequestEnvelope, fds []int) error {
+			closeFDs(fds)
+			if err := stream.SendResponse(nil); err != nil {
+				return err
+			}
+			close(responded)
+			<-sendFirst
+			eventCtx, cancel := context.WithCancel(ctx)
+			go func() {
+				<-gate.waiting
+				cancel()
+			}()
+			err := stream.SendEvent(eventCtx, "first", nil)
+			firstErr <- err
+			gate.open()
+			return stream.SendFinalEvent(ctx, "second", nil)
+		},
+	}
+	ep, _, _ := startTestServer(t, "127.0.0.1:0", ListenOptions{}, ServerConfig{
+		SandboxID: "sbx-gate",
+		Handler:   handler,
+		SendGate:  gate.wait,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, DialOptions{Endpoint: ep.Address, Token: ep.Token})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	st, err := client.OpenStream(ctx, MethodExecStart, nil)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+	if err := st.WaitResponse(ctx, nil); err != nil {
+		t.Fatalf("WaitResponse: %v", err)
+	}
+	<-responded
+	gate.hold()
+	close(sendFirst)
+	select {
+	case err := <-firstErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendEvent whose context ended at the gate = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		gate.open()
+		t.Fatalf("SendEvent still waits at the send gate after its context ended")
+	}
+	ev, err := st.RecvEvent(ctx)
+	if err != nil || ev.Type != "second" {
+		t.Fatalf("first event after the gate opened = (%+v, %v), want the event that did not end", ev, err)
+	}
+}

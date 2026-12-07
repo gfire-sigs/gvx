@@ -100,7 +100,8 @@ A sandbox with a `sync=external` volume holds its output until the volume change
 | Refusal of a bad legacy v1 request | It does not wait. It carries only an error about the request. |
 | Every later frame, and the response to a legacy v1 checkpoint call | It waits until the volume changes of that moment are on stable storage. Without such a change the cost is one atomic load. |
 | A lost change | The server sends no more frames. The next frame that reaches the gate ends the connection. The sandbox exits with status 74. |
-| `port.add`, `net.unix_forward`, `net.unix_accept`, `mount.serve` | Not available. Their data does not use the frames of the connection. |
+| `port.add`, `net.unix_forward`, `net.unix_accept` | Not available. Their data does not use the frames of the connection. |
+| `mount.serve` | Available. Each request of the mount waits in the guest call until the volume changes of that moment are on stable storage. |
 | `mount.add`, `mount.remount`, `mount.remove` | Not available. They change the mounts that the sandbox examined at startup. |
 
 The capability list leaves out the capabilities of the methods that are not available, so the server answers `FORBIDDEN_BY_POLICY`.

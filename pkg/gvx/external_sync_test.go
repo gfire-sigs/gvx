@@ -116,6 +116,12 @@ func TestValidateExternalSyncRejectsOutputWithoutAGate(t *testing.T) {
 	if err := withControl.validateExternalSync(); err != nil {
 		t.Errorf("a control and checkpoint listener with ExternalSync: %v", err)
 	}
+	// Each request of a served mount waits at the gate.
+	withServe := base()
+	withServe.ServeMounts = []ServeMount{{}}
+	if err := withServe.validateExternalSync(); err != nil {
+		t.Errorf("a served mount with ExternalSync: %v", err)
+	}
 	for name, change := range map[string]func(*Config){
 		"published port":     func(c *Config) { c.PortForwards = []PortForward{{}} },
 		"dynamic ports":      func(c *Config) { c.DynamicPorts = true },
@@ -123,7 +129,6 @@ func TestValidateExternalSyncRejectsOutputWithoutAGate(t *testing.T) {
 		"publish all":        func(c *Config) { c.PublishAll = true },
 		"auto publish":       func(c *Config) { c.AutoPublishPorts = true },
 		"unix forward":       func(c *Config) { c.UnixForwards = []UnixForward{{}} },
-		"served mount":       func(c *Config) { c.ServeMounts = []ServeMount{{}} },
 		"extension":          func(c *Config) { c.Extensions = []Extension{nil} },
 		"volume attachment":  func(c *Config) { c.AllowVolumeAttach = true },
 		"bind attachment":    func(c *Config) { c.AllowBindAttach = true },
@@ -798,7 +803,7 @@ func TestExternalSyncControlFramesWaitForTheFlush(t *testing.T) {
 		t.Fatalf("ping without a promise: %v", err)
 	}
 	// The sandbox does not offer the methods that have no gate.
-	for _, capName := range []string{control.CapUnixForward, control.CapMountTmpfs, control.CapMountVolumeAttach, control.CapMountRemount, control.CapMountRemove, control.CapMountServe} {
+	for _, capName := range []string{control.CapUnixForward, control.CapMountTmpfs, control.CapMountVolumeAttach, control.CapMountRemount, control.CapMountRemove} {
 		if client.HasCapability(capName) {
 			t.Errorf("the sandbox offers the capability %s, whose methods have no gate", capName)
 		}
@@ -980,6 +985,158 @@ func TestExternalSyncCloseDoesNotWaitForAControlFrame(t *testing.T) {
 	}
 }
 
+// expectNoFile makes sure that path does not appear for a moment.
+func expectNoFile(t *testing.T, path, when string) {
+	t.Helper()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			t.Fatalf("%s the file %s exists outside the sandbox", when, path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// expectFile waits until path holds want.
+func expectFile(t *testing.T, path, want string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		got, err := os.ReadFile(path)
+		if err == nil && string(got) == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the file %s = (%q, %v), want %q", path, got, err, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestExternalSyncServedMountWaitsForTheFlush runs a real guest with an rpcfs
+// mount that a control client serves from a host directory. While a promise
+// waits, a file that the guest creates on the mount does not reach the host
+// directory.
+func TestExternalSyncServedMountWaitsForTheFlush(t *testing.T) {
+	ep := externalSyncControlEndpoint(t)
+	r := startExternalSyncGuestWith(t, t.TempDir(), func(cfg *Config) {
+		cfg.ControlListener = ep.Listener
+		cfg.ControlToken = ep.Token
+	})
+	r.stdout.waitForSubstring(t, "READY\n", 30*time.Second)
+	client := startExternalSyncControl(t, r, ep)
+	if !client.HasCapability(control.CapMountServe) {
+		t.Fatalf("the sandbox does not offer %s", control.CapMountServe)
+	}
+	hostDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, stopServe, served := startTestRPCFSServer(t, ctx, client, hostDir, "/srv", false, false)
+	defer func() {
+		stopServe()
+		<-served
+	}()
+
+	// Without a promise a file reaches the host directory at once.
+	r.send(t, "put /srv/first one")
+	r.stdout.waitForSubstring(t, "READY\nPUT\n", 30*time.Second)
+	expectFile(t, filepath.Join(hostDir, "first"), "one")
+
+	delayed := r.sb.extSync.gate.NewSource("delayed")
+	delayed.Promised(1)
+	r.send(t, "put /srv/second two")
+	expectNoFile(t, filepath.Join(hostDir, "second"), "while a promise waits")
+	delayed.Durable(1)
+	expectFile(t, filepath.Join(hostDir, "second"), "two")
+	r.stdout.waitForSubstring(t, "READY\nPUT\nPUT\n", 30*time.Second)
+	r.send(t, "quit")
+	r.waitRun(t)
+	if r.code != 0 || r.err != nil {
+		t.Fatalf("Run = (%d, %v), want (0, nil)", r.code, r.err)
+	}
+}
+
+// TestExternalSyncRestoredServedMountWaitsForTheFlush restores a guest whose
+// rpcfs mount gets a host directory from Config.ServeMounts. The sandbox
+// serves that directory itself, without a control frame, so the request must
+// wait at the gate of the client.
+func TestExternalSyncRestoredServedMountWaitsForTheFlush(t *testing.T) {
+	ep := externalSyncControlEndpoint(t)
+	cacheDir := t.TempDir()
+	ckptDir := t.TempDir()
+	r := startExternalSyncGuestWith(t, cacheDir, func(cfg *Config) {
+		cfg.CheckpointDir = ckptDir
+		cfg.ControlListener = ep.Listener
+		cfg.ControlToken = ep.Token
+	})
+	r.stdout.waitForSubstring(t, "READY\n", 30*time.Second)
+	client := startExternalSyncControl(t, r, ep)
+	firstDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	detached, stopServe, served := startTestRPCFSServer(t, ctx, client, firstDir, "/srv", false, false)
+	r.send(t, "put /srv/before one")
+	r.stdout.waitForSubstring(t, "READY\nPUT\n", 30*time.Second)
+	expectFile(t, filepath.Join(firstDir, "before"), "one")
+	if err := r.sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: false}); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	select {
+	case <-detached:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the serving client got no end of its mount")
+	}
+	stopServe()
+	<-served
+	r.waitRun(t)
+	if err := r.sb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	secondDir := t.TempDir()
+	cfg := newCheckpointTestConfig(t, cacheDir)
+	_, layer := buildVolumeCapGuestLayer(t)
+	stdinR, stdinW := io.Pipe()
+	stdout := newNotifyBuffer()
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.Mounts = []Mount{{Kind: MountVolume, VolumeName: "data", GuestPath: "/mnt", ExternalSync: true}}
+	cfg.ServeMounts = []ServeMount{{HostPath: secondDir, GuestPath: "/srv"}}
+	cfg.Stdin = stdinR
+	cfg.Stdout = stdout
+	cfg.Stderr = io.Discard
+	sb, err := Restore(context.Background(), cfg, RestoreOptions{Dir: ckptDir})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	restored := &externalSyncRun{sb: sb, stdin: stdinW, stdout: stdout, done: make(chan struct{}), cancel: func() {}}
+	go func() {
+		defer close(restored.done)
+		restored.code, restored.err = sb.Run(context.Background())
+	}()
+	t.Cleanup(func() {
+		_ = stdinW.Close()
+		select {
+		case <-restored.done:
+		case <-time.After(30 * time.Second):
+			t.Errorf("the restored sandbox did not stop")
+		}
+		_ = sb.Close()
+	})
+
+	delayed := sb.extSync.gate.NewSource("delayed")
+	delayed.Promised(1)
+	restored.send(t, "put /srv/after two")
+	expectNoFile(t, filepath.Join(secondDir, "after"), "while a promise waits")
+	delayed.Durable(1)
+	expectFile(t, filepath.Join(secondDir, "after"), "two")
+	stdout.waitForSubstring(t, "PUT\n", 30*time.Second)
+	restored.send(t, "quit")
+	restored.waitRun(t)
+	if restored.code != 0 || restored.err != nil {
+		t.Fatalf("Run of the restored sandbox = (%d, %v), want (0, nil)", restored.code, restored.err)
+	}
+}
+
 // TestExternalSyncRefusesTheControlMethodsWithoutAGate calls the control
 // entry of a sandbox with the option. A method that connects the guest to a
 // host socket or to a store outside the sandbox, or that changes the mounts,
@@ -989,7 +1146,7 @@ func TestExternalSyncRefusesTheControlMethodsWithoutAGate(t *testing.T) {
 	r.stdout.waitForSubstring(t, "READY\n", 30*time.Second)
 	for _, method := range []string{
 		control.MethodPortAdd, control.MethodUnixForward, control.MethodUnixAccept,
-		control.MethodMountAdd, control.MethodMountRemount, control.MethodMountRemove, control.MethodMountServe,
+		control.MethodMountAdd, control.MethodMountRemount, control.MethodMountRemove,
 	} {
 		err := r.sb.HandleStream(context.Background(), nil, control.RequestEnvelope{Method: method}, nil)
 		var protoErr *control.ProtoError

@@ -871,7 +871,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	for _, sm := range sb.serveMounts {
 		label := cmp.Or(sm.HostPath, sm.hostPath)
 		rpcRestoreClients[sm.GuestPath] = rpcfs.RestoreClient{
-			Client:     sm.Client,
+			// The requests of a restored mount wait at the output gate, as
+			// those of a new mount do.
+			Client:     sb.gateRPCFSClient(sm.Client),
 			Label:      label,
 			ReadOnly:   sm.ReadOnly,
 			SingleFile: sm.SingleFile,
