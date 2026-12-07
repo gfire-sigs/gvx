@@ -1830,7 +1830,7 @@ Each row was reported with its reason and accepted in review.
 | 8 | A target runs `finishPartners` before its own `inflightWG.Done`. | The target's inflight reference keeps ring memory live while a partner finishes, even one whose insert failed on a closed ring. |
 | 8 | A futex cancel posts `1`, and partner tests expect `1`. | Linux `io_futex_cancel` returns its count (`cancelReturnsCount`). |
 | 9 | The two lingering-socket tests require `Kernel.Pause` to return and checkpoint to succeed. They no longer expect `ErrBusy` with one ring left. | PR 5 made drops abortable. |
-| 9 | An SQPOLL ring returns its `MaxRings` and `MaxSQPollRings` slots only after its poller exits. Five tests and the guest `limit-eperm` probe wait for teardown. | The slot bounds live poller goroutines, as Linux `io_ring_exit_work` frees the ring asynchronously. |
+| 9 | An SQPOLL ring returns its `MaxRings` and `MaxSQPollRings` slots only after its poller exits. Five tests and every SQPOLL setup of the guest probe wait for teardown. | The slot bounds live poller goroutines, as Linux `io_ring_exit_work` frees the ring asynchronously. |
 | 9 | The phase 1 teardown test closes a ring whose futex watcher blocks in `fm.WaitComplete`. | A ring whose SQPOLL batch stalls in `Stat` never reaches teardown, because the batch holds a ring reference. |
 | 9 | A live SQPOLL poller stays out of phase 1 (Section 9.1). | The guest still runs, so a pause would stall `IORING_ENTER_SQ_WAIT`. Phase 2 pauses the poller. |
 | 9 | `Shutdown` keeps the blocking `stopSQPoll`. | `Shutdown` is the only caller allowed to join engine goroutines (Invariant LC-3). |

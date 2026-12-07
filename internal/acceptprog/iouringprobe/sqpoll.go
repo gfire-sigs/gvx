@@ -63,8 +63,24 @@ func init() {
 	registerSubtest("sqpoll", "setup-flag-combinations", testSQPollSetupFlagCombinations)
 }
 
+// sqPollSlotWait bounds how long an SQPOLL setup retries EPERM. A closed
+// SQPOLL ring returns its MaxSQPollRings slot only after its poller exits, as
+// Linux io_ring_exit_work frees a ring asynchronously, so a ring that an
+// earlier subtest closed can still hold its slot.
+const sqPollSlotWait = 5 * time.Second
+
+// openRingWithParams sets up and maps a ring. An SQPOLL setup retries EPERM
+// for up to sqPollSlotWait while earlier rings finish teardown. A test that
+// expects EPERM calls rawSetup instead.
 func openRingWithParams(entries uint32, params ioUringParams) (*probeRing, syscall.Errno, error) {
 	fd, errno := rawSetup(entries, &params)
+	if errno == unix.EPERM && params.Flags&ioRingSetupSQPoll != 0 {
+		deadline := time.Now().Add(sqPollSlotWait)
+		for errno == unix.EPERM && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+			fd, errno = rawSetup(entries, &params)
+		}
+	}
 	if errno != 0 {
 		return nil, errno, fmt.Errorf("io_uring_setup(%d, flags=%#x): %v", entries, params.Flags, errno)
 	}
@@ -608,25 +624,19 @@ func testSQPollLimitEPERM() error {
 		return fmt.Errorf("5th SQPOLL ring errno = %v, want EPERM", errno)
 	}
 
-	// Closing one releases its slot so a new SQPOLL ring succeeds. The slot
-	// returns only after the poller exits, so retry EPERM until teardown ends.
+	// Closing one releases its slot so a new SQPOLL ring succeeds once the
+	// poller exits. openRingWithParams waits for that teardown.
 	rings[0].Close()
 	rings = rings[1:]
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		rNew, errno, err := openRingWithParams(4, ioUringParams{
-			Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
-			SQThreadIdle: 10,
-		})
-		if err == nil {
-			rings = append(rings, rNew)
-			return nil
-		}
-		if errno != unix.EPERM || time.Now().After(deadline) {
-			return fmt.Errorf("reopen after close: %w", err)
-		}
-		time.Sleep(time.Millisecond)
+	rNew, _, err := openRingWithParams(4, ioUringParams{
+		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
+		SQThreadIdle: 10,
+	})
+	if err != nil {
+		return fmt.Errorf("reopen after close: %w", err)
 	}
+	rings = append(rings, rNew)
+	return nil
 }
 
 func testSQPollCloseStopsPoller() error {
