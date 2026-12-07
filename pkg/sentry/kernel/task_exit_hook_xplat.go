@@ -22,8 +22,9 @@ type TaskExitHook func(t *Task)
 // once from package init functions. They hold no per-sandbox or guest-visible
 // mutable state.
 var (
-	taskExitHooks []TaskExitHook
-	taskExecHooks []TaskExitHook
+	taskExitHooks    []TaskExitHook
+	taskExecHooks    []TaskExitHook
+	taskPreExecHooks []TaskExitHook
 )
 
 // RegisterTaskExitHook appends h. Call it only from package init functions.
@@ -35,6 +36,13 @@ func RegisterTaskExitHook(h TaskExitHook) {
 // after execve replaces the task image. Call it only from package init.
 func RegisterTaskExecHook(h TaskExitHook) {
 	taskExecHooks = append(taskExecHooks, h)
+}
+
+// RegisterTaskPreExecHook appends h to run on the task goroutine before
+// execve replaces the file table and image of the task. The exec can still
+// fail, but only because the task was killed. Call it only from package init.
+func RegisterTaskPreExecHook(h TaskExitHook) {
+	taskPreExecHooks = append(taskPreExecHooks, h)
 }
 
 func (t *Task) runTaskExitHooks() {
@@ -49,8 +57,16 @@ func (t *Task) runTaskExecHooks() {
 	}
 }
 
+func (t *Task) runTaskPreExecHooks() {
+	for _, h := range taskPreExecHooks {
+		h(t)
+	}
+}
+
 // executeRunState advances t by one taskRunState step and dispatches the
-// registered exec and exit hooks once their transitions succeed.
+// registered exec and exit hooks once their transitions succeed. Pre-exec
+// hooks run before runExecveAfterSiblingExitStop.execute unshares the file
+// table.
 //
 // runExecveAfterSiblingExitStop.execute returns (*runSyscallExit)(nil) only on
 // a successful image switch and (*runInterrupt)(nil) when t was killed before
@@ -59,8 +75,12 @@ func (t *Task) runTaskExecHooks() {
 // execution or a ptrace-exec stop.
 func (t *Task) executeRunState() {
 	prev := t.runState
+	_, isExec := prev.(*runExecveAfterSiblingExitStop)
+	if isExec {
+		t.runTaskPreExecHooks()
+	}
 	t.runState = prev.execute(t)
-	if _, isExec := prev.(*runExecveAfterSiblingExitStop); isExec {
+	if isExec {
 		if _, ok := t.runState.(*runSyscallExit); ok {
 			t.runTaskExecHooks()
 		}

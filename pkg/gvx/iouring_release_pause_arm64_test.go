@@ -24,6 +24,7 @@ const (
 	ckptSysIOUringRegister = 427
 	ckptSysGetpid          = 172
 	ckptSysFutex           = 98
+	ckptSysUnshare         = 97
 )
 
 // ckptLoadSyscall loads sysno and args into ac as the arm64 svc #0 ABI does.

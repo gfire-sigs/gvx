@@ -232,9 +232,9 @@ func issueIOUringFixedFDInstall(ic *iouring.IssueContext, req *iouring.Request) 
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	fdt := req.AcquireInstallFDTable(ic.Task)
-	if fdt == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
+	fdt, err := req.InstallFDTable(ic.Task)
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
 	fd, err := fdt.NewFD(ic.Ctx, 0, file, kernel.FDFlags{
 		CloseOnExec: !args.NoCloexec,

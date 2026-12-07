@@ -243,38 +243,63 @@ func (req *Request) ChargePrepBytes(n uint64) error {
 	return nil
 }
 
-// AcquireInstallFDTable returns the descriptor table into which descriptor-
-// creating opcodes (OPENAT, OPENAT2, FIXED_FD_INSTALL) install new FDs.
-// On-task calls return t.FDTable() directly. Off-task workers acquire a
-// reference on the live owner task's current FDTable and defer its DecRef onto
-// req (Invariant B-1), falling back to req.id.fdTable only after exit.
-func (req *Request) AcquireInstallFDTable(t *kernel.Task) *kernel.FDTable {
-	if t != nil {
-		return t.FDTable()
-	}
+// InstallFDTable returns the descriptor table into which a descriptor-
+// creating opcode (OPENAT, OPENAT2, FIXED_FD_INSTALL, SOCKET, PIPE) installs
+// a new descriptor. It fails with ECANCELED once revokedLocked refuses req:
+// the owner called execve or exited, or the SQPOLL creator closed admission.
+//
+// On-task, it returns the current table of t, so an install after
+// unshare(CLONE_FILES) lands in the new table, as task work does on Linux.
+// Off-task, it takes a reference on the current table of the live owner and
+// defers its DecRef onto req (Invariant B-1). Without a live owner, it
+// returns the table pinned at submission. SQPOLL requests without an owner
+// use the pinned creator table.
+//
+// The revocation check runs after the table read (Invariant LC-10).
+// onTaskPreExec increments execGen before execve replaces the table under
+// the task mutex. A read that returns the post-exec table therefore sees the
+// new execGen, and the request fails. An install that races the exec lands
+// in the pre-exec table, as any open that completes before execve does.
+func (req *Request) InstallFDTable(t *kernel.Task) (*kernel.FDTable, error) {
 	if req == nil {
-		return nil
+		if t == nil {
+			return nil, linuxerr.EBADF
+		}
+		return t.FDTable(), nil
 	}
-	owner := req.ownerTask
-	if owner == nil && req.ring != nil && req.ring.sqPoll != nil {
-		owner = req.ring.sqPoll.resolveOwnerTask()
-	}
-	if owner != nil {
-		var cur *kernel.FDTable
-		owner.WithMuLocked(func(ot *kernel.Task) {
-			if ot.ExitState() == kernel.TaskExitNone {
-				if fdt := ot.FDTable(); fdt != nil && fdt.TryIncRef() {
-					cur = fdt
-				}
+	var fdt *kernel.FDTable
+	switch {
+	case t != nil:
+		fdt = t.FDTable()
+	case req.ownerTask != nil:
+		req.ownerTask.WithMuLocked(func(ot *kernel.Task) {
+			if ot.ExitState() != kernel.TaskExitNone {
+				return
+			}
+			if cur := ot.FDTable(); cur != nil && cur.TryIncRef() {
+				fdt = cur
 			}
 		})
-		if cur != nil {
-			req.extraFDTables = append(req.extraFDTables, cur)
+		if fdt != nil {
+			req.extraFDTables = append(req.extraFDTables, fdt)
 			req.hasTransientPin.Store(1)
-			return cur
 		}
 	}
-	return req.id.fdTable
+	if fdt == nil && t == nil {
+		fdt = req.id.fdTable
+	}
+	if fdt == nil {
+		return nil, linuxerr.EBADF
+	}
+	if r := req.ring; r != nil {
+		r.mu.Lock()
+		revoked := r.revokedLocked(req)
+		r.mu.Unlock()
+		if revoked {
+			return nil, linuxerr.ECANCELED
+		}
+	}
+	return fdt, nil
 }
 
 // File returns the resolved target file description for req, or nil when the

@@ -79,9 +79,10 @@ type taskCtx struct {
 	exited       bool
 	exitedAtomic atomicbitops.Uint32 `state:"nosave"`
 
-	// execGen counts execve calls by task. onTaskExec increments it before
-	// it sweeps rings, so revokedLocked refuses requests bound before the
-	// exec (LC-6).
+	// execGen counts execve calls by task. onTaskPreExec increments it
+	// before the exec replaces the file table, and onTaskExec increments it
+	// again before it sweeps rings, so revokedLocked refuses requests bound
+	// before the exec (LC-6, LC-10).
 	execGen atomicbitops.Uint64 `state:"nosave"`
 
 	// enterWakeCh wakes an active Ring.Wait, waitSQSpace, or registerSyncCancel

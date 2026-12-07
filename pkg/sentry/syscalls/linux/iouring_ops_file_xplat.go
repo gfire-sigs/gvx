@@ -699,7 +699,11 @@ func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 		return iouring.Result{Res: 0}
 	}
 
-	fds, err := ic.Task.NewFDs(0, []*vfs.FileDescription{rFile, wFile}, kernel.FDFlags{
+	fdt, err := req.InstallFDTable(ic.Task)
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	fds, err := fdt.NewFDs(ic.Task, 0, []*vfs.FileDescription{rFile, wFile}, kernel.FDFlags{
 		CloseOnExec: args.Flags&linux.O_CLOEXEC != 0,
 	})
 	if err != nil {
@@ -707,7 +711,7 @@ func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	}
 	if _, err := primitive.CopyInt32SliceOut(ic.Task, args.Addr, fds); err != nil {
 		for _, fd := range fds {
-			if file := ic.Task.FDTable().Remove(ic.Task, fd); file != nil {
+			if file := fdt.Remove(ic.Task, fd); file != nil {
 				file.DecRef(ic.Task)
 			}
 		}

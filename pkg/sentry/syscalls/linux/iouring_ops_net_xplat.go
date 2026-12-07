@@ -626,9 +626,9 @@ func issueIOUringSocket(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		}
 		return iouring.Result{Res: slot}
 	}
-	fdt := ic.Task.FDTable()
-	if fdt == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
+	fdt, err := req.InstallFDTable(ic.Task)
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
 	fd, err := fdt.NewFD(ic.Ctx, 0, s, kernel.FDFlags{
 		CloseOnExec: args.Type&linux.SOCK_CLOEXEC != 0,

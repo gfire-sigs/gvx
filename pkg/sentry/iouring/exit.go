@@ -23,6 +23,7 @@ import (
 func init() {
 	kernel.RegisterTaskExitHook(onTaskExit)
 	kernel.RegisterTaskExecHook(onTaskExec)
+	kernel.RegisterTaskPreExecHook(onTaskPreExec)
 }
 
 // onTaskExit cancels task-bound and inflight-tracked io_uring requests owned
@@ -108,6 +109,22 @@ func onTaskExit(t *kernel.Task) {
 
 	if tc != nil {
 		reg.pruneTaskCtxIfEmpty(tc)
+	}
+}
+
+// onTaskPreExec publishes an execve of t before the exec replaces the file
+// table of t. A descriptor install that reads the live table of t and then
+// sees an unchanged execGen therefore read the pre-exec table (LC-10).
+func onTaskPreExec(t *kernel.Task) {
+	if t == nil {
+		return
+	}
+	k := t.Kernel()
+	if k == nil || !k.IOUringEnabled {
+		return
+	}
+	if tc := registryFor(k).lookupTaskCtx(t); tc != nil {
+		tc.execGen.Add(1)
 	}
 }
 

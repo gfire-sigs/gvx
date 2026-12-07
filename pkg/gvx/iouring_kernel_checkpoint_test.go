@@ -24,6 +24,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,6 +97,9 @@ type ckptTestPlatformContext struct {
 	// returns as if the application executed a syscall instruction, so the
 	// kernel runs the call through doSyscall and the task run-state machine.
 	syscallCh chan func(*arch.Context64)
+	// onPrepareExecve, when set, runs inside PrepareExecve, after execve
+	// replaced the file table and before it switches the task image.
+	onPrepareExecve atomic.Pointer[func()]
 }
 
 func (*ckptTestPlatformContext) Release()                     {}
@@ -104,8 +108,13 @@ func (*ckptTestPlatformContext) Preempt()                     {}
 func (*ckptTestPlatformContext) PrepareSleep()                {}
 func (*ckptTestPlatformContext) PrepareUninterruptibleSleep() {}
 func (*ckptTestPlatformContext) PrepareStop()                 {}
-func (*ckptTestPlatformContext) PrepareExecve()               {}
 func (*ckptTestPlatformContext) PrepareExit()                 {}
+
+func (c *ckptTestPlatformContext) PrepareExecve() {
+	if fn := c.onPrepareExecve.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
 func (*ckptTestPlatformContext) PullFullState(platform.AddressSpace, *arch.Context64) error {
 	return nil
 }

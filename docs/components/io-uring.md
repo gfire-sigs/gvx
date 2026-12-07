@@ -275,7 +275,7 @@ Workers run guest bodies only. Work that cancels, completes, or releases request
 | Event | Engine Behavior |
 | :--- | :--- |
 | Owner exit | Exit hook cancels armed, queued, and waiting requests and interrupts running workers. It never waits for a worker, a futex watcher, or a poller. SQPOLL transfers task-bound ownership only to a live task sharing the creator's address space and descriptor table, cancelling orphaned requests with `ECANCELED`. |
-| `execve` | Ring descriptors close by default (`O_CLOEXEC`). The exec hook increments the owner's `taskCtx.execGen` and then cancels surviving requests. Admission refuses a request bound to an older generation, so a linked successor never issues in the new image. |
+| `execve` | Ring descriptors close by default (`O_CLOEXEC`). A pre-exec hook increments the owner's `taskCtx.execGen` before the exec replaces the descriptor table. The exec hook increments it again and then cancels surviving requests. Admission refuses a request bound to an older generation, so a linked successor never issues in the new image. |
 | `fork` | The child shares the ring descriptor; the child owns the requests it submits; `SINGLE_ISSUER` rings return `EEXIST` to the child. Registered buffers keep resolving through the registering memory manager, as Linux pinned pages do. |
 | Ring close | `Release` signals the SQPOLL poller to stop, cancels every request, and returns without a wait (Section 3.8). The actor that drops the last teardown reference frees ring memory. |
 
@@ -284,9 +284,11 @@ Exit and `execve` publish revocation facts before they sweep `Ring.inflight` (In
 | Revocation Fact | Publisher | Refused Requests |
 | :--- | :--- | :--- |
 | `Ring.closed` | `Release` (`cancelForRelease`) | Every request. |
-| `taskCtx.execGen` differs from `Request.submitExecGen` | Exec hook, before its sweep | Every request bound to the owner before the `execve`. |
+| `taskCtx.execGen` differs from `Request.submitExecGen` | Pre-exec hook, before the exec replaces the descriptor table; exec hook, before its sweep | Every request bound to the owner before the `execve`. |
 | Owner `taskCtx` exited | Exit hook, before its sweep | Requests that may not survive a thread exit (`survivesTaskExitLocked`). |
 | `Ring.sqPollAdmissionClosed` | `closeSQPollAdmission`, when the creator thread group execs or has no task left that is not exiting | Requests whose chain pins the creator thread group (`chainPinsThreadGroupLocked`). |
+
+A descriptor-creating opcode (`OPENAT`, `OPENAT2`, `FIXED_FD_INSTALL`, `SOCKET`, `PIPE`) gets its table from `Request.InstallFDTable` (Invariant LC-10). On-task, the table is the current table of the task, so an install after `unshare(CLONE_FILES)` lands in the new table, as Linux task work does. Off-task, it is the current table of the live owner, or the table pinned at submission when no owner is live. `InstallFDTable` reads the table first and then calls `revokedLocked`. `execve` replaces the table under the task mutex after the pre-exec hook, so a read of the post-exec table always sees the new `execGen`. An install that races the exec lands in the pre-exec table, as any open that completes before `execve` does.
 
 An SQPOLL inline issue never joins `Ring.inflight`, so the poller runs `sqPollInlineRevoked` after classification instead. Once SQPOLL admission is closed, it refuses a request that would borrow the batch's creator memory manager or descriptor table. It also refuses one that holds a transient pin, such as the fixed-buffer memory manager (`bufMM`) that `Prep` takes.
 
@@ -542,6 +544,7 @@ The lifecycle invariants below bound every wait that a guest task, callback, pol
 | LC-4 | `callerCap` is the only source of an `execCap`. A capability other than `capNoBlock` requires the caller to run on the goroutine that owns the context. | Review of `execcap.go`. |
 | LC-5 | After publication, `linkNext`, `linkTimeout`, `futexWS`, and `futexPaused` change only under `Ring.mu`, through the helpers in `graph.go` or inside an existing `Ring.mu` section. | `checklocks` annotations. |
 | LC-6 | Exit, `execve`, SQPOLL admission close, and `Release` publish monotonic revocation facts before they sweep `Ring.inflight`. Every admission calls `revokedLocked` under `Ring.mu`, and every SQPOLL inline issue calls `sqPollInlineRevoked` (Section 3.6). | Audit of `revokedLocked` and `sqPollInlineRevoked` callers. |
+| LC-10 | A descriptor install reads its table and then calls `revokedLocked`. The pre-exec hook increments `execGen` before `execve` replaces the table, so no request bound before the `execve` installs into the post-exec table. | `TestIOUring*NeverInstallsInPostExecTable` in `pkg/gvx`; review of `InstallFDTable` callers. |
 | LC-7 | Off-task drops send memory managers and descriptor tables to `lanePin` and other drops to `laneDrop`. A `laneCont` worker drops no guest file inline. A `lanePin` worker that runs `Ring.Release` inline queues SQPOLL creator references on `laneDrop`. | Review of `execcap.go` and `releaseSQPollResources`. |
 | LC-8 | Every engine goroutine starts through `goroutineTracker.spawn` or `spawnWorker`. Every foreign callback registers through a wrapper in `callbacks.go` or `wait.go`. | `checkquiesce` rejects other `go` statements, timer constructors, and direct registrations. |
 | T-1 | `releaseResources` runs once, after the last teardown reference drops (Section 3.8). | Audit of `teardownRefs` increments and `decTeardownRef` calls. |
@@ -1849,7 +1852,7 @@ The table compares the lifecycle design with the code in this tree. The code col
 | :--- | :--- |
 | LC-1 and LC-2 name `Ring.claim`, `parkPartnerLocked`, `publishLocked`, and `publishMoreLocked` as the only claim and publication sites. | Several helpers win `reqCompleting` by compare-and-swap (`request.go`, `poll.go`, `partner.claim`). `postCQELocked` has callers in `cq.go`, `link.go`, and `msgring.go`. Invariant I5 still holds. |
 | LC-3 deletes `Ring.inflightWG` and the SQPOLL stop join. | `Shutdown` still calls `Ring.inflightWG.Wait` and the joining `stopSQPoll` without a `blocker`. No other caller waits on either. |
-| LC-10 validates `Request.submitMM` in `AcquireInstallFDTable`. | `Request.submitMM` does not exist. Install authority is part of the residual in Section 15.4. |
+| LC-10 validates `Request.submitMM` in `AcquireInstallFDTable`. | `Request.submitMM` does not exist. `Request.InstallFDTable` checks `revokedLocked` after it reads the table, and a pre-exec hook publishes `execGen` first (Section 3.6). The checkpoint case stays open (Section 15.4). |
 | LC-11 adds `Sandbox.streamAbort` and bounded `Sandbox.Close` joins (PR 1). | The SDK close commits implement it with a single-flight `Sandbox.Close`. Section 11.7 records the stalled `CheckpointStream` writer. The `ShutdownControl` drain gap stays open (Section 15.4). |
 
 ### 15.3 Commit Message Corrections
@@ -1866,7 +1869,7 @@ Each residual names its source and the planned fix. Severity follows the review 
 
 | Source | Residual | Status and Planned Fix |
 | :--- | :--- | :--- |
-| SQPOLL identity, item 1 (P1) | An off-task descriptor install can land in a post-exec descriptor table. A worker `OPENAT` can outlive `execve` or run mid-exec. A hard-linked `SOCKET` or `FIXED_FD_INSTALL` can be promoted after the exec sweep. A stale queued `OPENAT` can survive a checkpoint. | PR 10 refuses a promoted successor bound to its owner before the `execve`, and SQPOLL successors and inline issues after admission closes. The other cases stay open. Fix them in a follow-up install-authority PR built from the held series `65ef20e5`, `5d319852`, and `d5673c98` and their tests. |
+| SQPOLL identity, item 1 (P1) | A queued `OPENAT` bound before an `execve` can survive a checkpoint. `execGen` is `nosave`, so after restore the request no longer looks revoked and can install into the post-exec table. | Invariant LC-10 covers the live cases: a worker `OPENAT` that outlives `execve` or runs mid-exec, and a hard-linked `SOCKET` or `FIXED_FD_INSTALL` promoted after the exec sweep. Fix the checkpoint case by revoking exec-stale requests in `QuiesceForSave`, as the held commit `d5673c98` does. |
 | SQPOLL identity, item 2 (P2) | In held `5d319852`, `usesLiveFDTableAuthority` treats every `SOCKET` as using the live table. A direct `SOCKET` after `unshare(CLONE_FILES)` then fails with `ECANCELED`. | Applies when the held series lands. A direct `SOCKET` updates only the ring table, so the check must follow the request variant. |
 | SQPOLL identity, item 3 | The held series slows SQPOLL `NOP` batches 1 and 8 by 16% to 18%. It slows `qd=1` SQPOLL reads by 14% to 20% (p at most 0.015). | Not attributed to one commit. It may be the layout effect of Section 12.5; this is not verified. |
 | SQPOLL identity, item 4 | In held `d5673c98`, the `QuiesceForSave` caller inventory omits `soft_quiesce_test.go` lines 88, 163, and 245. | Applies when the held series lands. |

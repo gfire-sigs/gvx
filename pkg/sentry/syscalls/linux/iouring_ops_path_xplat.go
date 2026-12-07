@@ -484,9 +484,9 @@ func issueIOUringOpenat(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		return iouring.Result{Res: slot}
 	}
 
-	fdt := req.AcquireInstallFDTable(ic.Task)
-	if fdt == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
+	fdt, err := req.InstallFDTable(ic.Task)
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
 	fd, err := fdt.NewFD(ic.Ctx, 0, file, kernel.FDFlags{
 		CloseOnExec: args.Flags&linux.O_CLOEXEC != 0,
