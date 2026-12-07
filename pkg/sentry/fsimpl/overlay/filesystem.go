@@ -914,7 +914,9 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 				return err
 			}
 		}
-		createCreds := parent.credsForCreate(rp.Credentials(), parent.isSGIDSet())
+		sgidSet := parent.isSGIDSet()
+		createCreds := parent.credsForCreate(rp.Credentials(), sgidSet)
+		opts.Mode = parent.scratchCreateMode(rp.Credentials(), opts.Mode, sgidSet)
 		if err := vfsObj.MknodAt(ctx, createCreds, &pop, &opts); err != nil {
 			if haveUpperWhiteout {
 				fs.cleanupRecreateWhiteout(ctx, vfsObj, &pop)

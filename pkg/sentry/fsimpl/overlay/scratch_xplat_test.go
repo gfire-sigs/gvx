@@ -49,6 +49,27 @@ func testFileCapV2Payload() string {
 	return string(b[:])
 }
 
+func testPosixACLV2Payload() string {
+	var b [4 + 3*8]byte
+	binary.LittleEndian.PutUint32(b[0:4], linux.POSIX_ACL_XATTR_VERSION)
+	// USER_OBJ (0644), GROUP_OBJ (0644), OTHER (0644).
+	entries := []struct {
+		tag  uint16
+		perm uint16
+	}{
+		{linux.ACL_USER_OBJ, 6},
+		{linux.ACL_GROUP_OBJ, 4},
+		{linux.ACL_OTHER, 4},
+	}
+	for i, e := range entries {
+		off := 4 + i*8
+		binary.LittleEndian.PutUint16(b[off:off+2], e.tag)
+		binary.LittleEndian.PutUint16(b[off+2:off+4], e.perm)
+		binary.LittleEndian.PutUint32(b[off+4:off+8], linux.ACL_UNDEFINED_ID)
+	}
+	return string(b[:])
+}
+
 func setupScratchTestOverlay(t *testing.T, scratch bool) (gvcontext.Context, *vfs.VirtualFilesystem, vfs.VirtualDentry, vfs.VirtualDentry, *auth.Credentials, *auth.Credentials) {
 	t.Helper()
 	mf := newSavableMemoryFile(t)
@@ -107,14 +128,18 @@ func setupScratchTestOverlay(t *testing.T, scratch bool) (gvcontext.Context, *vf
 	writeLower("dir/ro.txt", 0o444, 0, "hello world")
 	writeLower("dir/secret.txt", 0o600, 0, "topsecret")
 	writeLower("dir/suid_rw", linux.ModeSetUID|0o755, 0, "elf-suid-rw")
+	writeLower("dir/suid_fsetid", linux.ModeSetUID|0o755, 0, "elf-suid-fsetid")
 	writeLower("dir/suid_trunc", linux.ModeSetUID|0o755, 0, "elf-suid-trunc")
 	writeLower("dir/sgid_rw", linux.ModeSetGID|0o755, 0, "elf-sgid-rw")
 	writeLower("dir/cap_rw", 0o755, 0, "elf-cap-rw")
-	if err := vfsObj.SetXattrAt(rootCtx, rootCreds, pop(lowerRoot, "dir/cap_rw"), &vfs.SetXattrOptions{
-		Name:  linux.XATTR_SECURITY_CAPABILITY,
-		Value: testFileCapV2Payload(),
-	}); err != nil {
-		t.Fatalf("SetXattrAt(dir/cap_rw): %v", err)
+	writeLower("dir/cap_fsetid", 0o444, 0, "elf-cap-fsetid")
+	for _, capPath := range []string{"dir/cap_rw", "dir/cap_fsetid"} {
+		if err := vfsObj.SetXattrAt(rootCtx, rootCreds, pop(lowerRoot, capPath), &vfs.SetXattrOptions{
+			Name:  linux.XATTR_SECURITY_CAPABILITY,
+			Value: testFileCapV2Payload(),
+		}); err != nil {
+			t.Fatalf("SetXattrAt(%s): %v", capPath, err)
+		}
 	}
 
 	if err := vfsObj.MkdirAt(rootCtx, rootCreds, pop(lowerRoot, "sgid_dir"), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
@@ -358,7 +383,7 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 		if got := readAllVFS(t, userCtx, vfsObj, userCreds, ovlRoot, "dir/ro_link.txt"); got != "PAT" {
 			t.Fatalf("hard-linked dir/ro_link.txt = %q, want %q", got, "PAT")
 		}
-		for _, target := range []string{"dir/secret.txt", "dir/suid_rw", "pubfifo"} {
+		for _, target := range []string{"dir/secret.txt", "dir/suid_rw", "dir/sgid_rw", "pubfifo"} {
 			if err := vfsObj.LinkAt(userCtx, userCreds, pop(target), pop("dir/bad_link")); !linuxerr.Equals(linuxerr.EPERM, err) {
 				t.Fatalf("scratch LinkAt(%s) = %v, want EPERM", target, err)
 			}
@@ -398,7 +423,43 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			t.Fatalf("dir/cap_rw GetXattr(security.capability) after write open = %v, want ENODATA", err)
 		}
 
-		// O_CREAT with mode 02755 inside root-owned 02755 SGID dir strips S_ISGID (CVE-2018-13405).
+		// Caller holding only CAP_FSETID still loses S_ISUID (when Scratch
+		// bypassed missing DAC write permission) and always loses security.capability.
+		fsetidUser := auth.NewUserCredentials(1000, 1000, nil, &auth.TaskCapabilities{
+			EffectiveCaps: auth.CapabilitySetOf(linux.CAP_FSETID),
+			PermittedCaps: auth.CapabilitySetOf(linux.CAP_FSETID),
+		}, rootCreds.UserNamespace)
+		fsetidUserCtx := scratchVFSContext(rootCtx, fsetidUser, 0)
+		fsetidFD, err := vfsObj.OpenAt(fsetidUserCtx, fsetidUser, pop("dir/suid_fsetid"), &vfs.OpenOptions{Flags: linux.O_RDWR})
+		if err != nil {
+			t.Fatalf("scratch OpenAt(dir/suid_fsetid) as CAP_FSETID user: %v", err)
+		}
+		fsetidFD.DecRef(fsetidUserCtx)
+		fsetidSt, err := vfsObj.StatAt(rootCtx, rootCreds, pop("dir/suid_fsetid"), &vfs.StatOptions{Mask: linux.STATX_MODE})
+		if err != nil {
+			t.Fatalf("StatAt(dir/suid_fsetid): %v", err)
+		}
+		if fsetidSt.Mode&linux.ModeSetUID != 0 {
+			t.Fatalf("dir/suid_fsetid retained S_ISUID under CAP_FSETID-only Scratch bypass: mode=%#o", fsetidSt.Mode)
+		}
+		fsetidRoot := auth.NewUserCredentials(0, 0, nil, &auth.TaskCapabilities{
+			EffectiveCaps: auth.CapabilitySetOf(linux.CAP_FSETID),
+			PermittedCaps: auth.CapabilitySetOf(linux.CAP_FSETID),
+		}, rootCreds.UserNamespace)
+		fsetidRootCtx := scratchVFSContext(rootCtx, fsetidRoot, 0)
+		capFsetidFD, err := vfsObj.OpenAt(fsetidRootCtx, fsetidRoot, pop("dir/cap_fsetid"), &vfs.OpenOptions{Flags: linux.O_RDWR})
+		if err != nil {
+			t.Fatalf("scratch OpenAt(dir/cap_fsetid) as CAP_FSETID root: %v", err)
+		}
+		capFsetidFD.DecRef(fsetidRootCtx)
+		if _, err := vfsObj.GetXattrAt(rootCtx, rootCreds, pop("dir/cap_fsetid"), &vfs.GetXattrOptions{
+			Name: linux.XATTR_SECURITY_CAPABILITY,
+			Size: linux.XATTR_CAPS_SZ_3,
+		}); !linuxerr.Equals(linuxerr.ENODATA, err) {
+			t.Fatalf("dir/cap_fsetid GetXattr(security.capability) after CAP_FSETID write open = %v, want ENODATA", err)
+		}
+
+		// O_CREAT and MknodAt with mode 02755 inside root-owned 02755 SGID dir strip S_ISGID (CVE-2018-13405).
 		sgidNewFD, err := vfsObj.OpenAt(userCtx, userCreds, pop("sgid_dir/pwn"), &vfs.OpenOptions{
 			Flags: linux.O_CREAT | linux.O_RDWR | linux.O_EXCL,
 			Mode:  linux.ModeSetGID | 0o755,
@@ -407,6 +468,18 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			t.Fatalf("scratch O_CREAT in sgid_dir: %v", err)
 		}
 		sgidNewFD.DecRef(userCtx)
+		if err := vfsObj.MknodAt(userCtx, userCreds, pop("sgid_dir/pwn_mknod"), &vfs.MknodOptions{
+			Mode: linux.ModeRegular | linux.ModeSetGID | 0o755,
+		}); err != nil {
+			t.Fatalf("scratch MknodAt(S_IFREG|02755) in sgid_dir: %v", err)
+		}
+		mknodSt, err := vfsObj.StatAt(userCtx, userCreds, pop("sgid_dir/pwn_mknod"), &vfs.StatOptions{Mask: linux.STATX_MODE})
+		if err != nil {
+			t.Fatalf("StatAt(sgid_dir/pwn_mknod): %v", err)
+		}
+		if mknodSt.Mode&linux.ModeSetGID != 0 {
+			t.Fatalf("sgid_dir/pwn_mknod kept S_ISGID on mknod: mode=%#o", mknodSt.Mode)
+		}
 		sgidSt, err := vfsObj.StatAt(userCtx, userCreds, pop("sgid_dir/pwn"), &vfs.StatOptions{Mask: linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID})
 		if err != nil {
 			t.Fatalf("StatAt(sgid_dir/pwn): %v", err)
@@ -480,9 +553,9 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 		}
 		if err := vfsObj.SetXattrAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.SetXattrOptions{
 			Name:  linux.XATTR_NAME_POSIX_ACL_ACCESS,
-			Value: "bad",
-		}); !linuxerr.Equals(linuxerr.EPERM, err) && !linuxerr.Equals(linuxerr.EINVAL, err) {
-			t.Fatalf("scratch SetXattrAt(system.posix_acl_access) = %v, want EPERM or EINVAL", err)
+			Value: testPosixACLV2Payload(),
+		}); !linuxerr.Equals(linuxerr.EPERM, err) {
+			t.Fatalf("scratch SetXattrAt(system.posix_acl_access) = %v, want EPERM", err)
 		}
 
 		// 8. Read and execute checks stay enforced.

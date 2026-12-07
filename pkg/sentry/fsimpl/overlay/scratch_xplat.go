@@ -90,7 +90,8 @@ func (d *dentry) checkLinkPermissions(creds *auth.Credentials) error {
 	if vfs.CanActAsOwner(creds, kuid) {
 		return nil
 	}
-	if mode.FileType() != linux.S_IFREG || mode&linux.S_ISUID != 0 {
+	const sgidExec = linux.ModeSetGID | linux.ModeGroupExec
+	if mode.FileType() != linux.S_IFREG || mode&linux.ModeSetUID != 0 || mode&sgidExec == sgidExec {
 		return linuxerr.EPERM
 	}
 	if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, d.accessACL.Load(), kuid, kgid); err != nil {
@@ -111,31 +112,35 @@ func (d *dentry) scratchClearPrivsOnWriteOpen(ctx context.Context, creds *auth.C
 	if !d.fs.opts.Scratch || !d.isRegularFile() {
 		return nil
 	}
-	kuid := auth.KUID(d.uid.Load())
-	kgid := auth.KGID(d.gid.Load())
-	if creds.HasCapabilityOnFile(linux.CAP_FSETID, kuid, kgid) {
-		return nil
-	}
 	d.copyMu.Lock()
 	defer d.copyMu.Unlock()
 	if !d.upperVD.Ok() {
 		return nil
 	}
+	mode := d.mode.Load()
+	kuid := auth.KUID(d.uid.Load())
+	kgid := auth.KGID(d.gid.Load())
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
 	upperPop := vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}
-	mode := d.mode.Load()
-	if cleared := vfs.ClearSUIDAndSGID(mode); cleared != mode {
-		if err := vfsObj.SetStatAt(ctx, d.fs.creds, &upperPop, &vfs.SetStatOptions{
-			Stat: linux.Statx{
-				Mask: linux.STATX_MODE,
-				Mode: uint16(cleared &^ linux.S_IFMT),
-			},
-			ClearPrivs: true,
-		}); err != nil {
-			return err
+	// Clear S_ISUID/S_ISGID whenever the caller lacks CAP_FSETID or Scratch
+	// bypassed missing DAC write permission. Always strip security.capability,
+	// which CAP_FSETID never preserves on Linux (fs/inode.c:file_remove_privs).
+	clearSetid := !creds.HasCapabilityOnFile(linux.CAP_FSETID, kuid, kgid) ||
+		vfs.GenericCheckPermissions(creds, vfs.MayWrite, linux.FileMode(mode), d.accessACL.Load(), kuid, kgid) != nil
+	if clearSetid {
+		if cleared := vfs.ClearSUIDAndSGID(mode); cleared != mode {
+			if err := vfsObj.SetStatAt(ctx, d.fs.creds, &upperPop, &vfs.SetStatOptions{
+				Stat: linux.Statx{
+					Mask: linux.STATX_MODE,
+					Mode: uint16(cleared &^ linux.S_IFMT),
+				},
+				ClearPrivs: true,
+			}); err != nil {
+				return err
+			}
+			d.mode.Store(cleared)
+			return nil
 		}
-		d.mode.Store(cleared)
-		return nil
 	}
 	if err := vfsObj.RemoveXattrAt(ctx, d.fs.creds, &upperPop, linux.XATTR_SECURITY_CAPABILITY); err != nil &&
 		!linuxerr.Equals(linuxerr.ENODATA, err) && !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
