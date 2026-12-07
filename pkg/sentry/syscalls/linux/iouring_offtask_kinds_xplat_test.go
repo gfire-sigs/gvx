@@ -279,7 +279,10 @@ type offTaskRegistry struct {
 	aliases     map[string]string
 	devices     []string
 	sockets     map[int][]string
-	netlink     []int
+	// inert lists socket providers that never create a socket in a gvx
+	// kernel. The matrix does not build them.
+	inert   map[int][]string
+	netlink []int
 }
 
 // loadOffTaskRegistry parses the registry fixture at path.
@@ -288,7 +291,7 @@ func loadOffTaskRegistry(path string) (*offTaskRegistry, error) {
 	if err != nil {
 		return nil, err
 	}
-	reg := &offTaskRegistry{aliases: map[string]string{}, sockets: map[int][]string{}}
+	reg := &offTaskRegistry{aliases: map[string]string{}, sockets: map[int][]string{}, inert: map[int][]string{}}
 	for n, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -302,7 +305,7 @@ func loadOffTaskRegistry(path string) (*offTaskRegistry, error) {
 			_, perr = fmt.Sscanf(rest, "%q", &a)
 		case "netlink":
 			_, perr = fmt.Sscanf(rest, "%q", &a)
-		case "alias", "socket":
+		case "alias", "socket", "inert":
 			_, perr = fmt.Sscanf(rest, "%q %q", &a, &b)
 		default:
 			perr = fmt.Errorf("unknown kind %q", kind)
@@ -323,6 +326,12 @@ func loadOffTaskRegistry(path string) (*offTaskRegistry, error) {
 				return nil, fmt.Errorf("%s:%d: %w", path, n+1, err)
 			}
 			reg.sockets[family] = append(reg.sockets[family], b)
+		case "inert":
+			family, err := strconv.Atoi(a)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%d: %w", path, n+1, err)
+			}
+			reg.inert[family] = append(reg.inert[family], b)
 		case "netlink":
 			protocol, err := strconv.Atoi(a)
 			if err != nil {
