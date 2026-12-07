@@ -22,5 +22,4 @@ package hostfs
 // 128 MiB of buffers.
 const windowsMaxWatchedDentries = 32768
 
-// hostWatchLimit returns the cap of watched objects.
 func hostWatchLimit() int { return windowsMaxWatchedDentries }

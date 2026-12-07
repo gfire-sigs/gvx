@@ -31,7 +31,6 @@ func (mm *MemoryManager) addressHoles() []hostarch.AddrRange {
 	return nil
 }
 
-// overlapsHole reports whether ar overlaps one of the holes.
 func overlapsHole(ar hostarch.AddrRange, holes []hostarch.AddrRange) bool {
 	return slices.ContainsFunc(holes, ar.Overlaps)
 }

@@ -33,7 +33,6 @@ const (
 	// maxVolumeBytes is the size limit of a volume (64 TiB).
 	maxVolumeBytes = 64 << 40
 
-	// maxGroups is the maximum number of block groups in a volume.
 	maxGroups = maxVolumeBytes / groupBytes
 
 	// maxInodeGroups is the maximum number of block groups that can hold
@@ -271,7 +270,6 @@ func (e extent) end() uint32         { return e.lblk + e.n }
 func (e extent) pend() uint64        { return e.pblk + uint64(e.n) }
 func (e extent) pbn(l uint32) uint64 { return e.pblk + uint64(l-e.lblk) }
 
-// encodeExtentHeader writes an extent header.
 func encodeExtentHeader(b []byte, entries, max, depth int) {
 	le.PutUint16(b[0:], extMagic)
 	le.PutUint16(b[2:], uint16(entries))
@@ -318,5 +316,4 @@ func decodeExtentIdx(b []byte) (lblk uint32, leaf uint64) {
 	return le.Uint32(b[0:]), uint64(le.Uint16(b[8:]))<<32 | uint64(le.Uint32(b[4:]))
 }
 
-// roundUp4 rounds n up to a multiple of four.
 func roundUp4(n int) int { return (n + 3) &^ 3 }

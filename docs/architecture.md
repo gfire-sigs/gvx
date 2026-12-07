@@ -4,13 +4,9 @@
 
 Host-specific code sits in isolated packages and OS-suffixed sibling files rather than inside core gVisor trees. Hardware virtualization (`whpx`, `hvf`), `systrap` stubs, EROFS layer compilation, pinned host mounts, and OS lockdown keep upstream overlap below 5.0%.
 
-This document defines the supported targets, package import boundaries, cross-cutting kernel contracts, and verification tooling across `main`.
-
 ---
 
 ## 1. Executive Summary and System Scope
-
-This section states the architectural contracts, supported host matrix, and deliverable boundaries that govern the system.
 
 | Architectural Property | Design Contract | Verification Boundary |
 | :--- | :--- | :--- |
@@ -43,7 +39,7 @@ Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and
 
 ### 1.2 Deliverables and Feature Map
 
-The repository builds four deliverables backed by core subsystems and an isolated extension submodule.
+The repository builds standalone, embeddable, extension, shim, and Android deliverables backed by core subsystems.
 
 | Deliverable or Subsystem | Owning Packages | Component Specification |
 | :--- | :--- | :--- |
@@ -178,11 +174,11 @@ done
 
 ## 3. Subsystems and Cross-Cutting Contracts
 
-Each major subsystem has a dedicated specification under [`components/`](components/hypervisors.md) or [`systrap-windows.md`](systrap-windows.md). This section defines the contracts spanning subsystems.
+Each major subsystem has a dedicated specification under [`components/`](components/hypervisors.md) or [`systrap-windows.md`](systrap-windows.md).
 
 ### 3.1 Host OS Primitives and Build-Tag Decoupling
 
-Roughly 65% of upstream gVisor (`kernel`, `arch`, `ring0`, `vfs`, `fsimpl/{tmpfs,erofs,overlay}`, `pkg/tcpip`) is OS-agnostic Go code. `tools/upstream` widens build tags on allowlisted files to `linux || windows || darwin`, while Tier 2 siblings implement host primitives:
+`tools/upstream` widens build tags on allowlisted files to `linux || windows || darwin`, while Tier 2 siblings implement host primitives:
 
 | Package | Linux Primitive | Windows Sibling (`_windows.go`) | macOS Sibling (`_darwin.go`) |
 | :--- | :--- | :--- | :--- |
@@ -345,9 +341,9 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ---
 
-## 4. Implementation History, Verification, and Tooling
+## 4. Verification and Tooling
 
-`gvx` was built across five milestones (`M1` Host Primitives, `M2` WHPX/HVF Static ELF, `M3` Dynamic Linking/Netstack/OCI, `M4` `hostfs`/Lockdown, `M5` `winsystrap`), all continuously verified in CI.
+Verification runs native guest workloads under host lockdown and audits every host-specific edit against the upstream isolation boundary.
 
 ### 4.1 Test Architecture and Native-First Verification
 

@@ -2,7 +2,7 @@
 
 This guide maps common `gvx` runtime failures to their root causes and recovery commands. Every entry pairs an observable symptom with a verifiable diagnostic check or flag fix.
 
-Most failures stem from four boundaries: missing host signing, pre-lockdown mount or port constraints, guest memory limits, or legacy-iptables rules. Isolating those layers before changing container flags saves debugging time.
+Most failures stem from four boundaries: missing host signing, pre-lockdown mount or port constraints, guest memory limits, or legacy-iptables rules.
 
 Start with Section 1 to capture environment metadata and traces, then locate your symptom in the sections below.
 

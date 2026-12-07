@@ -77,7 +77,6 @@ type flushPlan struct {
 	orphanChanged bool
 }
 
-// empty reports whether the plan writes nothing.
 func (p *flushPlan) empty() bool {
 	return len(p.leaves) == 0 && len(p.inodes) == 0 && len(p.dirs) == 0 && len(p.bitmaps) == 0 &&
 		len(p.descs) == 0 && len(p.backups) == 0 && !p.hasSuper && len(p.revokes) == 0

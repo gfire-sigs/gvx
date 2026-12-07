@@ -8,7 +8,7 @@ The commands below pin `rancher/k3s:v1.31.4-k3s1` and Calico `v3.28.2` matching 
 
 ## 1. Architecture of a Node
 
-`rungvx` executes the official `rancher/k3s` image. The table below summarizes the key arguments.
+`rungvx` executes the official `rancher/k3s` image with these arguments.
 
 | Argument | Purpose |
 | :--- | :--- |
@@ -189,7 +189,7 @@ Calico replaces Flannel and enforces `NetworkPolicy` using VXLAN encapsulation a
 
 ## 5. Reference: Verified Behavior and Known Limits
 
-These tables summarize automated Kubernetes verification and platform boundaries on `gvx`.
+Verified clusters reach `Ready` and pass pod networking checks; Calico verification covers VXLAN with legacy `iptables` only, excluding eBPF and BGP.
 
 ### 5.1 Verified Single-Node Behavior
 

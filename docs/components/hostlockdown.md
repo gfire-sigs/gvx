@@ -1,6 +1,6 @@
 # Pre-Execution Host Self-Lockdown: `pkg/hostlockdown`
 
-This specification describes `pkg/hostlockdown`, the third defense boundary of `gvx`. Before guest instructions execute, `hostlockdown.Apply()` seals the host process using OS-native confinement primitives.
+`pkg/hostlockdown` is the third defense boundary of `gvx`. Before guest instructions execute, `hostlockdown.Apply()` seals the host process using OS-native confinement primitives.
 
 ---
 
@@ -9,8 +9,6 @@ This specification describes `pkg/hostlockdown`, the third defense boundary of `
 Running a sandbox inside one ordinary host process avoids VM setup, yet leaves host privileges reachable if Sentry is compromised. Without host containment, a Sentry flaw could spawn child processes, open arbitrary host paths, or open unauthorized sockets.
 
 `pkg/hostlockdown` strips OS privileges and seals forks, unbound file opens, and unauthorized sockets before guest code enters execution. Every platform translates sandbox mounts and listeners into native rules: Windows Untrusted/Restricted tokens and Job Objects, macOS Seatbelt, or Linux Landlock and `seccomp-bpf`.
-
-The ring summary and state diagram below define pre-lockdown ordering, OS sequences, and containment boundaries.
 
 | Ring | Owning Packages | Enforced Invariant |
 | :--- | :--- | :--- |
@@ -76,8 +74,6 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 ---
 
 ## 4. Implementation Map
-
-This table maps the host-lockdown source files and test suites.
 
 | Files | Role |
 | :--- | :--- |

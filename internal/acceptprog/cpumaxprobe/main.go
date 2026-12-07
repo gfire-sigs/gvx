@@ -163,7 +163,6 @@ func waitStart() {
 	}
 }
 
-// check is one named check.
 type check struct {
 	name string
 	fn   func() error

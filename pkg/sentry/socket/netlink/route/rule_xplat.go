@@ -96,7 +96,6 @@ func tableOrMain(table uint32) uint32 {
 	return table
 }
 
-// isRuleMessage reports whether the message type belongs to the routing rules.
 func isRuleMessage(typ uint16) bool {
 	return typ == linux.RTM_NEWRULE || typ == linux.RTM_DELRULE || typ == linux.RTM_GETRULE
 }

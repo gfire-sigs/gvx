@@ -99,7 +99,7 @@ func init() {
 	}
 }
 
-// ---- host side -------------------------------------------------------------
+// Stub host side.
 
 // preparedStub is a stub that the host created ahead of a request. The stub
 // is suspended and never ran, and it is not attached to the debug object yet.
@@ -979,7 +979,7 @@ func createStubJob() (windows.Handle, error) {
 	return job, nil
 }
 
-// ---- Sentry side -----------------------------------------------------------
+// Sentry side.
 
 // stubHost is the Sentry end of the host pipe.
 type stubHost struct {

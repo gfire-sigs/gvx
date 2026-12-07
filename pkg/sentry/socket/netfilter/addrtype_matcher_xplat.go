@@ -65,7 +65,6 @@ type addrResolver interface {
 	// nicIDByName returns the ID of the named NIC, or 0 if the name is empty or
 	// unknown. 0 means "no interface limit".
 	nicIDByName(name string) tcpip.NICID
-	// nicIsLoopback returns true if the NIC is a loopback NIC.
 	nicIsLoopback(id tcpip.NICID) bool
 	// addressAssigned returns true if the address is assigned to the NIC. With
 	// nicID 0, any NIC counts.

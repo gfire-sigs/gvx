@@ -38,7 +38,6 @@ import (
 // into these operations. It runs on darwin only so that the host-independent
 // logic has a fast test on the development machine.
 
-// viewProt is the protection of one view.
 type viewProt uint8
 
 const (
@@ -123,7 +122,6 @@ func (w *windowMap) fail(op string, err error) error {
 	return fmt.Errorf("%s: %w: %w", op, errWindowBroken, err)
 }
 
-// splice replaces ext[i:j] with repl.
 func (w *windowMap) splice(i, j int, repl ...extent) {
 	w.ext = slices.Replace(w.ext, i, j, repl...)
 }

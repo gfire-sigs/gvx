@@ -153,7 +153,6 @@ func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, targ
 	})
 }
 
-// mayDelete reports whether creds may remove child from parent.
 func mayDelete(creds *auth.Credentials, parent, child *inode) error {
 	if err := parent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
 		return err

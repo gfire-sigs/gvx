@@ -71,10 +71,8 @@ func (m *cpuMeter) loadTotal(_ context.Context, v int64) {
 // meterNow returns the monotonic time in nanoseconds. It is never 0.
 func meterNow() int64 { return hostBandwidthClock.now() + 1 }
 
-// start marks the start of a run.
 func (m *cpuMeter) start(now int64) { m.runStart.Store(now) }
 
-// stop ends the current run.
 func (m *cpuMeter) stop(now int64) {
 	if s := m.runStart.Swap(0); s != 0 {
 		m.total.Add(max(now-s, 0))

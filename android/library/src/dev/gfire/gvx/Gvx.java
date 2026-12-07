@@ -46,7 +46,6 @@ public final class Gvx {
     /** The file name of rungvx in the native library directory. */
     public static final String EXECUTABLE = "librungvx.so";
 
-    /** The commands of rungvx that resolve registry names. */
     private static final Set<String> PULLING_COMMANDS =
             new HashSet<>(Arrays.asList("run", "pull"));
 

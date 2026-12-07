@@ -169,7 +169,6 @@ func setFeature(link string, bit int, on bool) (int, error) {
 	return ethtoolIoctl(link, buf)
 }
 
-// featureBit returns the bit of the named feature.
 func featureBit(link, name string) (int, error) {
 	names, err := featureNames(link)
 	if err != nil {
@@ -196,7 +195,6 @@ func featureState(link, name string) (requested, active, changeable bool, err er
 	return f.requested&m != 0, f.active&m != 0, f.available&m != 0, nil
 }
 
-// expectFeature checks the state of a named feature.
 func expectFeature(link, name string, wantRequested, wantActive bool) error {
 	req, act, _, err := featureState(link, name)
 	if err != nil {

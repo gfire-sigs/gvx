@@ -293,7 +293,6 @@ func testRenameDirWithOpenDescendant(t *testing.T, variant string, oc openCase, 
 		}
 	}
 
-	// Rename the top directory.
 	moved := "moved"
 	renameDir("top", moved)
 	if _, err := e.stat("top"); !linuxerr.Equals(linuxerr.ENOENT, err) {
@@ -321,7 +320,6 @@ func testRenameDirWithOpenDescendant(t *testing.T, variant string, oc openCase, 
 		verify(moved + "/l1" + strings.TrimPrefix(cur, moved+"/m1"))
 	}
 
-	// Rename the top directory back.
 	renameDir(moved, "top")
 	verify("top" + strings.TrimPrefix(cur, moved))
 

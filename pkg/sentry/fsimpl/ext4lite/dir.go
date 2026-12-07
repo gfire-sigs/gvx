@@ -34,7 +34,6 @@ import (
 // in the directory is its cookie, and that cookie stays valid while the entry
 // lives.
 
-// maxNameLen is the longest name of a directory entry.
 const maxNameLen = 255
 
 // maxDirBlocks caps a directory at 2^20 blocks, which is 4 GiB. A larger size
@@ -85,7 +84,6 @@ type dirEnt struct {
 	next uint64
 }
 
-// validName reports whether name can be a directory entry name.
 func validName(name string) error {
 	switch {
 	case name == "" || strings.ContainsAny(name, "/\x00"):
@@ -358,7 +356,6 @@ func (b *dirBlock) remove(e *dirEntry) {
 	b.dirty = true
 }
 
-// emptyWithout reports whether the block holds no entry besides e.
 func (b *dirBlock) emptyWithout(e *dirEntry) bool {
 	return len(b.entries) == 0 || len(b.entries) == 1 && b.entries[0] == e
 }
@@ -544,7 +541,6 @@ func (n *node) replaceEntry(name string, ino uint32, ft uint8) error {
 	return nil
 }
 
-// setParent points the entry .. at the inode parent.
 func (n *node) setParent(parent uint32) error {
 	return n.replaceEntry("..", parent, ftDir)
 }

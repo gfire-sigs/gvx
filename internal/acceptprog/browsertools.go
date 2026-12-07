@@ -136,7 +136,6 @@ func FetchElectron(tb testing.TB, goarch string) string {
 // tree gets its final name, so a tree with a manifest was complete at that time.
 const treeManifestName = ".gvx-tree-manifest"
 
-// writeTreeManifest writes the manifest of the tree at dir.
 func writeTreeManifest(dir string) error {
 	var b strings.Builder
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {

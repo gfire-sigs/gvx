@@ -1,14 +1,12 @@
 # Contributing to gvx
 
-Contributions to `gvx` are welcome across host bindings, filesystem drivers, networking, extension plugins, tests, and documentation. This guide takes a new contributor from a fresh clone to a reviewed pull request.
+Contributions to `gvx` are welcome across host bindings, filesystem drivers, networking, extension plugins, tests, and documentation.
 
-`gvx` tracks the pre-generated `go` branch of `google/gvisor` and builds with Go 1.27.4 or newer without Bazel. Keeping host primitives separated from upstream gVisor code preserves weekly upstream merges with low friction.
+`gvx` tracks the pre-generated `go` branch of `google/gvisor` and builds with Go 1.27.4 or newer without Bazel. Host primitives stay separated from upstream gVisor code to limit merge conflicts.
 
 Read [`docs/architecture.md`](docs/architecture.md) to verify owning packages and import boundaries before modifying source files, and follow [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 ## 1. Repository Orientation and Deliverables
-
-This table maps each deliverable and core subsystem to its owning packages, test suites, and primary specification.
 
 | Deliverable or Subsystem | Entry Package | Primary Tests | Primary Specification |
 | :--- | :--- | :--- | :--- |
@@ -72,8 +70,6 @@ go run ./tools/licenses -check
 If you modify tunables in `pkg/gvx/tuning`, regenerate the table in [`docs/cli.md`](docs/cli.md) with `go test ./pkg/gvx/tuning -run TestDocsMatchRegistry -update`. If you modify `// +stateify savable` structs, run `./scripts/gostateify.sh`.
 
 ## 4. Commit, Documentation, and Review Standards
-
-Consistent commits and controlled documentation keep pull-request reviews short and factual.
 
 - **Commit messages**: Use Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`) with an imperative subject of at most 72 characters. State cause and consequence in the body when non-obvious.
 - **Documentation prose**: Write concise English without em-dashes (`\u2014`), spaced en-dashes, or prose arrows (`\u2192`). Verify edits with `rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURITY.md docs/`.

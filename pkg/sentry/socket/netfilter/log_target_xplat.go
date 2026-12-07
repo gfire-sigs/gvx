@@ -173,7 +173,6 @@ func (t *logTarget) level() int {
 	return int(t.raw[logOffLevel])
 }
 
-// prefix returns the prefix of the rule.
 func (t *logTarget) prefix() string {
 	p := t.raw[logOffPrefix : logOffPrefix+logPrefixLen]
 	if end := bytes.IndexByte(p, 0); end >= 0 {

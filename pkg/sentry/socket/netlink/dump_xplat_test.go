@@ -120,7 +120,6 @@ func newDumpSocket(t *testing.T, d *testDumper) (*Socket, context.Context) {
 	return s, ctx
 }
 
-// dumpRequest returns a request with the given flags.
 func dumpRequest(flags uint16) []byte {
 	m := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: testItemType, Flags: flags, Seq: testSeq})
 	return m.Finalize()

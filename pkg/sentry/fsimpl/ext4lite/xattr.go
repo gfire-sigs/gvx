@@ -45,7 +45,6 @@ const (
 	xattrBlockTerminate = 4
 )
 
-// xattrEntry is one attribute.
 type xattrEntry struct {
 	index uint8
 	name  string
@@ -419,7 +418,6 @@ func (n *node) getXattr(full string) ([]byte, error) {
 	return nil, linuxerr.ENODATA
 }
 
-// listXattr returns the names of the attributes.
 func (n *node) listXattr() ([]string, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -485,7 +483,6 @@ func (n *node) setXattrPolicy(full string, value []byte, create, replace bool, p
 	return n.installXattrsLocked(next, policy)
 }
 
-// removeXattr deletes the attribute.
 func (n *node) removeXattr(full string) error {
 	return n.removeXattrPolicy(full, allocReuseHeld)
 }

@@ -532,7 +532,6 @@ func TestRPCFSFullVFSContractAndRenameRebase(t *testing.T) {
 			}
 			t.Fatalf("OpenAt(O_NOFOLLOW|O_TRUNC) on symlink = %v, want ELOOP", err)
 		}
-		// Target file must still be untouched ("after").
 		if gotTarget, err := os.ReadFile(filepath.Join(hostDir, "dirB", "child.txt")); err != nil || string(gotTarget) != "after" {
 			t.Fatalf("O_NOFOLLOW symlink open clobbered target: (%q, %v)", gotTarget, err)
 		}

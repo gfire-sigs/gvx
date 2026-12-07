@@ -369,7 +369,6 @@ func TestCheckpointRestoreWithLiveRPCFSAndDynamicMounts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	// Add dynamic tmpfs mount.
 	var tmpInfo control.MountInfo
 	if err := rs.client.Call(ctx, control.MethodMountAdd, control.MountAddRequest{
 		Type:   "tmpfs",

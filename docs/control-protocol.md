@@ -1,6 +1,6 @@
 # Control Socket Protocol (`gvx-ctrl/2`)
 
-This document specifies the `gvx-ctrl/2` binary wire protocol, transport authentication, server-side capability policy, lockdown compatibility matrix, and RPC methods. The protocol runs over an owner-only Unix domain socket or an authenticated loopback TCP listener bound prior to `hostlockdown.Apply()`.
+The protocol runs over an owner-only Unix domain socket or an authenticated loopback TCP listener bound prior to `hostlockdown.Apply()`.
 
 ---
 

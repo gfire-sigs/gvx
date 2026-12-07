@@ -71,7 +71,6 @@ func init() {
 	}
 }
 
-// setMatchSize returns the size of the match data of the revision.
 func setMatchSize(rev uint8) int {
 	switch rev {
 	case setMatchRevision3:

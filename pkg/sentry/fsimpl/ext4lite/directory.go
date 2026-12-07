@@ -40,7 +40,6 @@ type dirFD struct {
 	pos int64
 }
 
-// openDir creates the file description of a directory.
 func (d *dentry) openDir(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.OpenOptions, ats vfs.AccessTypes) (*vfs.FileDescription, error) {
 	// A directory opens neither for writing nor with O_CREAT.
 	if opts.Flags&linux.O_CREAT != 0 || ats&vfs.MayWrite != 0 {

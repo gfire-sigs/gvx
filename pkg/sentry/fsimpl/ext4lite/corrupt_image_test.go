@@ -354,7 +354,6 @@ func TestCorruptGroupDescriptor(t *testing.T) {
 	}
 }
 
-// TestCorruptExtentLeaf damages an extent leaf block.
 func TestCorruptExtentLeaf(t *testing.T) {
 	v, path := newTestVolume(t, platformTier)
 	root := mustRoot(t, v)

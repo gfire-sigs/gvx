@@ -271,7 +271,6 @@ func TestSymlinkContainedBlocksMultiHopAndDirSubstitution(t *testing.T) {
 	e, cleanup := openContainedEnv(t, dir)
 	defer cleanup()
 
-	// Setup a/b/c/d/dir.
 	e.mkdirChain("a/b/c/d/dir")
 
 	// Dynamic directory-to-symlink substitution test:

@@ -266,7 +266,7 @@ Durations follow Go syntax (`250ms`, `30s`); sizes accept byte counts or binary 
 
 ## 4. Operational Semantics of `run`
 
-This section defines how `rungvx run` resolves commands, users, mounts, resource limits, networking, certificates, checkpoints, and control operations.
+`rungvx run` opens configured host handles and listeners before lockdown; `rungvx restore` validates the saved mounts, backend, and network mode before reapplying lockdown.
 
 ### 4.1 Command and Environment
 
@@ -562,8 +562,6 @@ Activate shell completions with one of the commands below.
 ---
 
 ## 7. Summary of Differences from Docker
-
-This table summarizes places where `rungvx`'s single-process design intentionally differs from Docker.
 
 | Docker Feature | `rungvx` Behavior |
 | :--- | :--- |

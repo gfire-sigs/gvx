@@ -343,7 +343,6 @@ void vk_selftest(const struct bundle *b,
 	struct timespec compile_t1;
 	(void)clock_gettime(CLOCK_MONOTONIC, &compile_t0);
 
-	/* Stage 1: Vulkan instance and device creation. */
 	if (create_probe_device(b, &f, &inst, &dev, err, err_len) != 0) {
 		goto cleanup;
 	}
@@ -353,7 +352,7 @@ void vk_selftest(const struct bundle *b,
 	f.get_device_queue(dev, 0, 0, &queue);
 	result[VK_STAGE_DEVICE] = 0;
 
-	/* Stage 2: compute shader compilation through MTLCompilerService. */
+	/* Compute shader compilation exercises MTLCompilerService XPC under Seatbelt confinement. */
 	uint32_t spv_words[sizeof(gvx_selftest_spv) / sizeof(uint32_t)];
 	memcpy(spv_words, gvx_selftest_spv, sizeof(gvx_selftest_spv));
 	VkShaderModuleCreateInfo smci = {
@@ -419,7 +418,6 @@ void vk_selftest(const struct bundle *b,
 	}
 	result[VK_STAGE_SHADER] = 0;
 
-	/* Stage 3: POSIX shm creation and host-pointer import. */
 	char shm_name[64];
 	snprintf(shm_name, sizeof(shm_name), "/vkr-selftest-%d-%x", (int)getpid(), arc4random());
 	shm_fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -492,7 +490,6 @@ void vk_selftest(const struct bundle *b,
 	}
 	result[VK_STAGE_SHM_IMPORT] = 0;
 
-	/* Stage 4: compute dispatch and readback through the shm view. */
 	VkDescriptorPoolSize ps = {
 		.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		.descriptorCount = 1,
