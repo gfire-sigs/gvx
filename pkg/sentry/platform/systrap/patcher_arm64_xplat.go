@@ -174,7 +174,6 @@ func decodeBranch(from uint64, insn uint32) (uint64, bool) {
 	return uint64(int64(from) + imm*4), true
 }
 
-// slotSizeFor returns the slot size of a site kind.
 func slotSizeFor(k siteKind) int {
 	if k == siteMRS || k == siteCTR {
 		return loadSlotSize

@@ -177,11 +177,17 @@ func (w *Workspace) createFileLocked(rel string, perm, uid, gid uint32) (*os.Fil
 	if rel == "." {
 		return nil, entry{}, errIsDir
 	}
-	if err := w.checkMetaRoom(recKey{}); err != nil {
-		return nil, entry{}, err
+	if w.plainNames() {
+		f, e, done, err := w.createFirstLocked(rel, perm, uid, gid)
+		if done {
+			return f, e, err
+		}
 	}
 	_, leaf, err := w.createTargetLocked(rel)
 	if err != nil {
+		return nil, entry{}, err
+	}
+	if err := w.checkMetaRoom(recKey{}); err != nil {
 		return nil, entry{}, err
 	}
 	pin, err := w.parentPinLocked(rel)
@@ -189,33 +195,84 @@ func (w *Workspace) createFileLocked(rel string, perm, uid, gid uint32) (*os.Fil
 		return nil, entry{}, err
 	}
 	defer w.releasePin(pin)
+	f, info, hostPerm, err := w.openNewFileLocked(pin, leaf, perm)
+	if err != nil {
+		return nil, entry{}, err
+	}
+	return w.finishCreateLocked(rel, leaf, pin, f, info, hostPerm, perm, uid, gid)
+}
+
+// openNewFileLocked creates leaf exclusively in the directory that pin holds
+// and returns it open with its host attributes. hostPerm is the host mode the
+// file must carry in PermHost mode.
+func (w *Workspace) openNewFileLocked(pin *dirPin, leaf string, perm uint32) (*os.File, hostInfo, uint32, error) {
 	openPerm := os.FileMode(0o600)
 	var hostPerm uint32
 	if w.permMode == PermHost {
 		hostPerm = sanitizeHostMode(perm, false)
 		openPerm = os.FileMode(hostPerm)
 	}
-	var (
-		f    *os.File
-		info hostInfo
-	)
 	if opener, ok := w.host.(childInfoOpener); ok {
-		f, info, err = opener.openChildAtInfo(pin.h, leaf, os.O_RDWR|os.O_CREATE|os.O_EXCL, openPerm)
-		if err != nil {
-			return nil, entry{}, err
-		}
-	} else {
-		f, err = w.host.openChildAt(pin.h, leaf, os.O_RDWR|os.O_CREATE|os.O_EXCL, openPerm)
-		if err != nil {
-			return nil, entry{}, err
-		}
-		info, err = w.host.fstat(f)
-		if err != nil {
-			_ = f.Close()
-			_ = w.host.unlinkAt(pin.h, leaf)
-			return nil, entry{}, err
-		}
+		f, info, err := opener.openChildAtInfo(pin.h, leaf, os.O_RDWR|os.O_CREATE|os.O_EXCL, openPerm)
+		return f, info, hostPerm, err
 	}
+	f, err := w.host.openChildAt(pin.h, leaf, os.O_RDWR|os.O_CREATE|os.O_EXCL, openPerm)
+	if err != nil {
+		return nil, hostInfo{}, 0, err
+	}
+	info, err := w.host.fstat(f)
+	if err != nil {
+		_ = f.Close()
+		_ = w.host.unlinkAt(pin.h, leaf)
+		return nil, hostInfo{}, 0, err
+	}
+	return f, info, hostPerm, nil
+}
+
+// createFirstLocked tries the exclusive host create before any host lookup of
+// the name. done is false when the caller must take the lookup path: the name
+// exists and may be host clutter, or the create failed for another reason that
+// the lookup path classifies (NFS can report EACCES for an existing name when
+// O_EXCL skips its lookup).
+//
+// Preconditions: w.mu is held for writing and w.plainNames().
+func (w *Workspace) createFirstLocked(rel string, perm, uid, gid uint32) (f *os.File, e entry, done bool, err error) {
+	if _, r := w.virtualAtLocked(rel); r != nil {
+		return nil, entry{}, true, fs.ErrExist
+	}
+	if err := w.checkMetaRoom(recKey{}); err != nil {
+		// Fall through to createTargetLocked so an existing entry still
+		// reports fs.ErrExist before errMetaFull is returned.
+		return nil, entry{}, false, nil
+	}
+	parent, name := splitParent(rel)
+	leaf, err := w.hostLeaf(parent, name)
+	if err != nil {
+		return nil, entry{}, false, nil
+	}
+	pin, err := w.parentPinLocked(rel)
+	if err != nil {
+		return nil, entry{}, false, nil
+	}
+	defer w.releasePin(pin)
+	f, info, hostPerm, err := w.openNewFileLocked(pin, leaf, perm)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) && !w.clutter.candidate(leaf) {
+			return nil, entry{}, true, fs.ErrExist
+		}
+		return nil, entry{}, false, nil
+	}
+	f, e, err = w.finishCreateLocked(rel, leaf, pin, f, info, hostPerm, perm, uid, gid)
+	return f, e, true, err
+}
+
+// finishCreateLocked records a file that openNewFileLocked just created at
+// leaf in the directory that pin holds. On failure it removes the file. The
+// caller keeps the pin.
+//
+// Preconditions: w.mu is held for writing.
+func (w *Workspace) finishCreateLocked(rel, leaf string, pin *dirPin, f *os.File, info hostInfo, hostPerm, perm, uid, gid uint32) (*os.File, entry, error) {
+	var err error
 	var attr POSIXAttr
 	key := w.keyOf(rel, info)
 	if w.permMode == PermHost {

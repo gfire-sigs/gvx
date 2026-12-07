@@ -51,7 +51,6 @@ type bindError struct {
 
 func (e *bindError) Error() string { return "wireguard: " + e.err.String() }
 
-// newBindError returns the bindError of an error of the stack.
 func newBindError(terr tcpip.Error) *bindError {
 	return &bindError{err: syserr.TranslateNetstackError(terr), terr: terr}
 }
@@ -180,7 +179,6 @@ func (b *netBind) openLocked(port uint16) (*bindSession, error) {
 	}
 }
 
-// incomingPort returns the stored port.
 func (b *netBind) incomingPort() uint16 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -279,7 +277,6 @@ func (b *netBind) listen(proto tcpip.NetworkProtocolNumber, port uint16) (*gonet
 	return gonet.NewUDPConn(&wq, ep), ep, local.Port, nil
 }
 
-// receive returns the receive function of one UDP endpoint.
 func receive(s *bindSession, c *gonet.UDPConn) conn.ReceiveFunc {
 	return func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		if len(bufs) == 0 || len(sizes) < len(bufs) || len(eps) < len(bufs) {

@@ -60,7 +60,6 @@ const (
 // nlAlign rounds n up to a multiple of 4, the alignment of netlink.
 func nlAlign(n int) int { return (n + 3) &^ 3 }
 
-// nlAttr returns one netlink attribute.
 func nlAttr(typ uint16, data []byte) []byte {
 	b := binary.NativeEndian.AppendUint16(nil, uint16(4+len(data)))
 	b = binary.NativeEndian.AppendUint16(b, typ)

@@ -68,7 +68,6 @@ func TestRestoreNATClosesTheInitialGuestStack(t *testing.T) {
 	}
 }
 
-// closeCountingListener counts Close calls.
 type closeCountingListener struct {
 	net.Listener
 	closed int

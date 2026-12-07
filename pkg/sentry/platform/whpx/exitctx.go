@@ -111,7 +111,6 @@ func (e exitInfo) inKernel(arm64 bool) bool {
 	return e.cpl != 3
 }
 
-// decodeExitX64 decodes an x64 exit context.
 func decodeExitX64(buf []byte) (exitInfo, error) {
 	if len(buf) < exitCtxSizeX64 {
 		return exitInfo{}, fmt.Errorf("whpx: x64 exit context is %d bytes, want %d", len(buf), exitCtxSizeX64)
@@ -141,7 +140,6 @@ func decodeExitX64(buf []byte) (exitInfo, error) {
 	return e, nil
 }
 
-// decodeExitA64 decodes an arm64 exit context.
 func decodeExitA64(buf []byte) (exitInfo, error) {
 	if len(buf) < exitCtxSizeA64 {
 		return exitInfo{}, fmt.Errorf("whpx: arm64 exit context is %d bytes, want %d", len(buf), exitCtxSizeA64)

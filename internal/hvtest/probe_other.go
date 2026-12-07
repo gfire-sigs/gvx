@@ -18,5 +18,4 @@ package hvtest
 
 import "errors"
 
-// probe reports that this OS has no hardware hypervisor backend.
 func probe() error { return errors.New("this OS has no hardware hypervisor backend") }

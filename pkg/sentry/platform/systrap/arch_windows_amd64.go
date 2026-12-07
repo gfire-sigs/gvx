@@ -1481,7 +1481,6 @@ func (th *thread) archFastRecycleStart(f *fastThread, ac *arch.Context64) uint32
 	return winStateRunHot
 }
 
-// archPC returns the program counter of ac.
 func archPC(ac *arch.Context64) uint64 { return ac.StateData().Regs.Rip }
 
 // archAttachFast names the winSysmsg to the spill routine through the TEB.

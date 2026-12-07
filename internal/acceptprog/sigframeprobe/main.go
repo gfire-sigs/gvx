@@ -284,7 +284,6 @@ func checkFault(permission bool) error {
 	return guestcpu.Compare(&in, &out)
 }
 
-// readCode returns the bytes of the code at addr.
 func readCode(addr uint64, n int) ([]byte, error) {
 	b, err := guestcpu.ReadMemory(uintptr(addr), n)
 	if err != nil {

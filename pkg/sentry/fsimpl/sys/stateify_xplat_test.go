@@ -153,7 +153,6 @@ func TestSysfsAndBPFFSTier2NodesSaveLoadRoundTrip(t *testing.T) {
 		vfsObj.Release(ctx)
 	})
 
-	// Create a directory inside bpffs before save.
 	if err := vfsObj.MkdirAt(ctx, creds, &vfs.PathOperation{Root: bpfRoot, Start: bpfRoot, Path: fspath.Parse("/pinned")}, &vfs.MkdirOptions{Mode: 0755}); err != nil {
 		t.Fatalf("MkdirAt(bpffs /pinned): %v", err)
 	}

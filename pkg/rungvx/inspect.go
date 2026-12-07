@@ -30,7 +30,7 @@ func init() {
 		summary: "Print the details of cached images as a JSON array or Go template.\nThe fields follow docker image inspect.",
 		usage:   []string{"rungvx inspect [-f|--format TEMPLATE] [-cache-dir DIR] [-arch ARCH] IMAGE..."},
 		run: func(ctx context.Context, args []string, streams cliIO) int {
-			return inspectSubcommand(ctx, args, streams.stdout, streams.stderr)
+			return runInspectCommand(ctx, "inspect", args, streams.stdout, streams.stderr)
 		},
 	})
 }
@@ -104,10 +104,6 @@ func nonNil[T any](s []T) []T {
 		return []T{}
 	}
 	return s
-}
-
-func inspectSubcommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	return runInspectCommand(ctx, "inspect", args, stdout, stderr)
 }
 
 func runInspectCommand(_ context.Context, cmdName string, args []string, stdout, stderr io.Writer) int {

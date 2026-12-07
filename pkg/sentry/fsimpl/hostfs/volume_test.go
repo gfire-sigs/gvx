@@ -260,6 +260,14 @@ func (v *volumeHost) readDir(rel string) ([]hostDirEntry, error) {
 	return v.hostBackend.readDir(p)
 }
 
+func (v *volumeHost) readDirNames(rel string) ([]string, error) {
+	p, err := v.lookupPath(rel)
+	if err != nil {
+		return nil, err
+	}
+	return v.hostBackend.readDirNames(p)
+}
+
 func (v *volumeHost) syncDir(rel string) error {
 	p, err := v.lookupPath(rel)
 	if err != nil {
@@ -330,6 +338,14 @@ func (v *volumeHost) lstatAt(dir hostDirHandle, name string) (hostInfo, error) {
 		return hostInfo{}, err
 	}
 	return v.hostBackend.lstatAt(dir, s)
+}
+
+func (v *volumeHost) lstatAtCached(dir hostDirHandle, name string) (hostInfo, error) {
+	_, s, err := v.storedIn(dir, name, false)
+	if err != nil {
+		return hostInfo{}, err
+	}
+	return v.hostBackend.lstatAtCached(dir, s)
 }
 
 func (v *volumeHost) openChildAt(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, error) {

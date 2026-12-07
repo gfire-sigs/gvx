@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/safemem"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/chunkcache"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/fsutilx"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -421,12 +422,12 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 	}
 	// As with Linux, writing clears the set-user-ID and set-group-ID bits.
 	if n > 0 {
-		if mode := uint32(ino.mode()); clearSUIDAndSGID(mode) != mode {
+		if mode := uint32(ino.mode()); fsutilx.ClearSUIDAndSGID(mode) != mode {
 			needChmod := true
 			if d.fs.ws.permMode == PermHost {
 				if info, serr := fd.h.fstat(d.fs.ws.host); serr == nil {
 					hostMode := defaultPerm(info)
-					if clearSUIDAndSGID(hostMode) == hostMode {
+					if fsutilx.ClearSUIDAndSGID(hostMode) == hostMode {
 						needChmod = false
 						ino.attrMu.Lock()
 						ino.cur.info = info
@@ -438,7 +439,7 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 				}
 			}
 			if needChmod {
-				m := clearSUIDAndSGID(mode) & 0o7777
+				m := fsutilx.ClearSUIDAndSGID(mode) & 0o7777
 				if err := d.setAttr(&m, nil, nil, fd.h); err != nil {
 					return 0, offset, err
 				}
@@ -472,7 +473,7 @@ func (fd *regularFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs
 func (fd *regularFD) Seek(ctx context.Context, offset int64, whence int32) (int64, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	newOff, err := seekRegular(fd.off, offset, whence, func() (int64, error) {
+	newOff, err := fsutilx.SeekRegular(fd.off, offset, whence, func() (int64, error) {
 		if fd.roData != nil && fd.hostHandle() == nil {
 			return int64(len(fd.roData)), nil
 		}

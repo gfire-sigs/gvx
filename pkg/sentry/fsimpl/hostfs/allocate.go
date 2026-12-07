@@ -18,7 +18,6 @@ import (
 	"errors"
 	"math"
 	"os"
-	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -45,32 +44,6 @@ import (
 
 // zeroChunk is the write size of the zero-fill emulation.
 const zeroChunk = 64 << 10
-
-func clearSUIDAndSGID(mode uint32) uint32 {
-	return fsutilx.ClearSUIDAndSGID(mode)
-}
-
-func statxTime(ts linux.StatxTimestamp, now time.Time) time.Time {
-	return fsutilx.ResolveStatxTime(ts, now)
-}
-
-func statxTimestamp(t time.Time) linux.StatxTimestamp {
-	return fsutilx.StatxTimestampFromTime(t)
-}
-
-func checkTruncateFileType(mode uint32) error {
-	return fsutilx.CheckTruncateFileType(mode)
-}
-
-func newHostfsStatx(a fsutilx.StatxAttr) linux.Statx {
-	return fsutilx.NewStatx(a)
-}
-
-func seekRegular(cur, offset int64, whence int32, sizeFn func() (int64, error)) (int64, error) {
-	return fsutilx.SeekRegular(cur, offset, whence, sizeFn)
-}
-
-type hostfsStatxAttr = fsutilx.StatxAttr
 
 // ServesFallocateModes marks the description for the fallocate system call. The
 // call forwards a mode other than 0 only to a description with this method.

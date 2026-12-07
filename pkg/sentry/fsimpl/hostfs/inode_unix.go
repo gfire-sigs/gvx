@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -253,6 +252,17 @@ func (h *hostRoot) lstatAt(dir hostDirHandle, name string) (hostInfo, error) {
 	return h.markVolumeAt(info, int(dir), name), nil
 }
 
+func (h *hostRoot) lstatAtCached(dir hostDirHandle, name string) (hostInfo, error) {
+	if err := checkChildName(name); err != nil {
+		return hostInfo{}, err
+	}
+	info, err := lstatatCachedInfo(int(dir), name)
+	if err != nil {
+		return hostInfo{}, fmt.Errorf("hostfs: lstat %q: %w", name, err)
+	}
+	return h.markVolumeAt(info, int(dir), name), nil
+}
+
 func (h *hostRoot) openChildAt(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, error) {
 	if err := checkChildName(name); err != nil {
 		return nil, err
@@ -268,8 +278,10 @@ func (h *hostRoot) openChildAtInfo(dir hostDirHandle, name string, flags int, pe
 	if err != nil {
 		return nil, hostInfo{}, err
 	}
-	info = h.markVolumeFD(info, int(f.Fd()))
-	runtime.KeepAlive(f)
+	_ = withFileFD(f, func(fd int) error {
+		info = h.markVolumeFD(info, fd)
+		return nil
+	})
 	return f, info, nil
 }
 
@@ -281,6 +293,9 @@ func openIn(parent int, name, rel string, flags int, perm os.FileMode) (*os.File
 }
 
 func openInInfo(parent int, name, rel string, flags int, perm os.FileMode) (*os.File, hostInfo, error) {
+	if flags&(unix.O_CREAT|unix.O_EXCL) == unix.O_CREAT|unix.O_EXCL {
+		return createIn(parent, name, rel, flags, perm)
+	}
 	// O_NONBLOCK keeps open from blocking on a host FIFO. The descriptor
 	// returns to blocking mode below once fstat proves a regular file so
 	// os.NewFile does not register regular files with kqueue on Darwin.
@@ -309,6 +324,26 @@ func openInInfo(parent int, name, rel string, flags int, perm os.FileMode) (*os.
 	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags&unix.O_ACCMODE); err != nil {
 		_ = unix.Close(fd)
 		return nil, hostInfo{}, fmt.Errorf("hostfs: clear O_NONBLOCK on %q: %w", rel, err)
+	}
+	return os.NewFile(uintptr(fd), rel), info, nil
+}
+
+// createIn creates name inside parent with O_CREAT|O_EXCL. An exclusive
+// create with O_NOFOLLOW fails on any existing entry, links included, so a
+// success is always a new regular file: no FIFO can block the open, and no
+// O_NONBLOCK round or type check is needed. The fstat only reports
+// the new file's attributes.
+func createIn(parent int, name, rel string, flags int, perm os.FileMode) (*os.File, hostInfo, error) {
+	openFlags := flags&(unix.O_ACCMODE|unix.O_CREAT|unix.O_EXCL|unix.O_TRUNC) | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := openatRetry(parent, name, openFlags, uint32(perm.Perm()))
+	if err != nil {
+		return nil, hostInfo{}, fmt.Errorf("hostfs: open %q: %w", rel, err)
+	}
+	info, err := fstatCreatedInfo(fd)
+	if err != nil {
+		_ = unix.Close(fd)
+		_ = retryEINTR(func() error { return unix.Unlinkat(parent, name, 0) })
+		return nil, hostInfo{}, fmt.Errorf("hostfs: fstat %q: %w", rel, err)
 	}
 	return os.NewFile(uintptr(fd), rel), info, nil
 }

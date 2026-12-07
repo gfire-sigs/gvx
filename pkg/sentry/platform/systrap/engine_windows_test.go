@@ -173,7 +173,6 @@ func (r *rig) allocFrames(n int, content ...[]byte) (memmap.FileRange, []byte) {
 	return fr, mem
 }
 
-// mapRange maps fr at va with the access at.
 func (r *rig) mapRange(va uint64, fr memmap.FileRange, at hostarch.AccessType) {
 	r.t.Helper()
 	if err := r.as.MapFile(hostarch.Addr(va), r.mf, fr, at, false); err != nil {

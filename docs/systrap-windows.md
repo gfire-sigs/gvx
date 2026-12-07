@@ -1,6 +1,6 @@
 # Windows `systrap` Engine: Measured Behavior and Design
 
-This specification documents the Windows user-mode `systrap` engine (`winsystrap`) inside `pkg/sentry/platform/systrap`. The engine executes unmodified Linux ELF64 guests natively inside unprivileged stub processes without hardware virtualization. It records the empirical measurements gathered on Windows hosts, the resulting architecture, its security boundaries, its known limits, and the procedures to reproduce every probe. Consult [`architecture.md`](architecture.md#33-stub-process-execution-engine-platformsystrap) first for shared `systrap` principles.
+The Windows user-mode `systrap` engine (`winsystrap`) inside `pkg/sentry/platform/systrap` executes unmodified Linux ELF64 guests natively inside unprivileged stub processes without hardware virtualization. Section 3 records measurements from Windows hosts, and Section 11 provides the reproduction procedures. Consult [`architecture.md`](architecture.md#33-stub-process-execution-engine-platformsystrap) first for shared `systrap` principles.
 
 | Topic | Summary |
 | :--- | :--- |
@@ -20,7 +20,7 @@ This specification documents the Windows user-mode `systrap` engine (`winsystrap
 
 ## 2. Measurement Method
 
-Every probe below ran as a standalone Go program using only `syscall` and runtime-emitted machine code (requiring no C toolchain) on throwaway orphan branches across GitHub-hosted `windows-latest` (`amd64`) and `windows-11-arm` (`arm64`) runners. Because each result reflects one OS build per architecture, repeat the probes (Section 11) before relying on a figure on a different Windows release.
+Every probe below ran as a standalone Go program on GitHub-hosted `windows-latest` (`amd64`) and `windows-11-arm` (`arm64`) runners. Each program uses only `syscall` and runtime-emitted machine code without a C toolchain. Because each result reflects one OS build per architecture, repeat the probes (Section 11) before relying on a figure on a different Windows release.
 
 ---
 
@@ -248,7 +248,7 @@ Alertable waits (`NtAlertThread`) and parallel pool termination cut `Close` late
 
 </details>
 
-A deadlock during `fork` (where `stopThread` waited for a thread blocked on a queued cold-resume or relocated-instruction fault event) was eliminated by returning immediately from `stopThread` when an event is already queued (`TestStopThreadReturnsWhenTheThreadWaitsAtAnEvent` and `TestStopThreadReturnsWhenTheThreadFaultsInASlot`; 0 hangs in 32 runs on both runners).
+`stopThread` returns immediately when an event is already queued, preventing a queued cold-resume or relocated-instruction fault from deadlocking `fork`. `TestStopThreadReturnsWhenTheThreadWaitsAtAnEvent` and `TestStopThreadReturnsWhenTheThreadFaultsInASlot` cover both paths.
 
 ### 3.10 Stub Address Space Between 4 GiB and 16 TiB
 

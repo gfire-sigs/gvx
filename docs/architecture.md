@@ -32,7 +32,7 @@ This document defines the supported targets, package import boundaries, cross-cu
   - [3.13 Pre-Lockdown Checkpoint and Restore](#313-pre-lockdown-checkpoint-and-restore)
   - [3.14 Android Host Runtime and Packaging](#314-android-host-runtime-and-packaging)
   - [3.15 Sandbox Lifecycle](#315-sandbox-lifecycle)
-- [4. Implementation History, Verification, and Tooling](#4-implementation-history-verification-and-tooling)
+- [4. Verification and Tooling](#4-verification-and-tooling)
   - [4.1 Test Architecture and Native-First Verification](#41-test-architecture-and-native-first-verification)
   - [4.2 Continuous Integration Matrix](#42-continuous-integration-matrix)
   - [4.3 Containerd Shim Verification](#43-containerd-shim-verification)
@@ -46,8 +46,6 @@ This document defines the supported targets, package import boundaries, cross-cu
 ---
 
 ## 1. Executive Summary and System Scope
-
-This section states the architectural contracts, supported host matrix, and deliverable boundaries that govern the system.
 
 | Architectural Property | Design Contract | Verification Boundary |
 | :--- | :--- | :--- |
@@ -80,7 +78,7 @@ Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and
 
 ### 1.2 Deliverables and Feature Map
 
-The repository builds four deliverables backed by core subsystems and an isolated extension submodule.
+The repository builds standalone, embeddable, extension, shim, and Android deliverables backed by core subsystems.
 
 | Deliverable or Subsystem | Owning Packages | Component Specification |
 | :--- | :--- | :--- |
@@ -243,11 +241,11 @@ The modes of `tools/upstream` serve these steps:
 
 ## 3. Subsystems and Cross-Cutting Contracts
 
-Each major subsystem has a dedicated specification under [`components/`](components/hypervisors.md) or [`systrap-windows.md`](systrap-windows.md). This section defines the contracts spanning subsystems.
+Each major subsystem has a dedicated specification under [`components/`](components/hypervisors.md) or [`systrap-windows.md`](systrap-windows.md).
 
 ### 3.1 Host OS Primitives and Build-Tag Decoupling
 
-Roughly 65% of upstream gVisor (`kernel`, `arch`, `ring0`, `vfs`, `fsimpl/{tmpfs,erofs,overlay}`, `pkg/tcpip`) is OS-agnostic Go code. `tools/upstream` widens build tags on allowlisted files to `linux || windows || darwin`, while Tier 2 siblings implement host primitives:
+`tools/upstream` widens build tags on allowlisted files to `linux || windows || darwin`, while Tier 2 siblings implement host primitives:
 
 | Package | Linux Primitive | Windows Sibling (`*_windows.go`) | macOS Sibling (`*_darwin.go`) |
 | :--- | :--- | :--- | :--- |
@@ -431,9 +429,9 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ---
 
-## 4. Implementation History, Verification, and Tooling
+## 4. Verification and Tooling
 
-`gvx` was built across five milestones (`M1` Host Primitives, `M2` WHPX/HVF Static ELF, `M3` Dynamic Linking/Netstack/OCI, `M4` `hostfs`/Lockdown, `M5` `winsystrap`), all continuously verified in CI.
+Verification runs native guest workloads under host lockdown and audits every host-specific edit against the upstream isolation boundary.
 
 ### 4.1 Test Architecture and Native-First Verification
 
@@ -453,7 +451,7 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 | :--- | :--- | :--- |
 | `ci.yml` (`audit`, `build, vet, and lint`) | `ubuntu-24.04` | `gofmt`, 5-target + `android/arm64` builds, `go vet`, `gostateify -check`, `tools/licenses -check`, `gvisorlint`, `tools/upstream -max-ratio=0.045`, consumer module check. |
 | `docs.yml` (`docs`) | `ubuntu-24.04` | Tier 2 index check, documentation reference check, and the documentation tests. It runs on every change, because `ci.yml` skips documentation-only changes. |
-| `ci.yml` (`test linux/*`, `repro`, `dind-build`, `snapshot-image`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build, snapshot image restore in Docker. |
+| `ci.yml` (`test linux/*`, `repro`, `dind-build`, `snapshot-image`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, a required KVM `e2e/` on `linux/amd64`, SHA-256 reproducible build, local-registry `docker:dind` build, snapshot image restore in Docker. |
 | `ci.yml` (`test darwin/arm64`, `windows/*`) | `macos-26`, `windows-latest`, `windows-11-arm` | Signed owned tests (`codesign-exec.sh`), real `whpx` + `winsystrap` (`windows/amd64`), `winsystrap` + shim (`windows/arm64`). |
 | `ext.yml` (`build`, `test-*`) | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26`, `windows-latest` | Cross-compiles, vets, tests (`-race` and `CGO_ENABLED=0`), and repro-verifies `ext/` with `-tags ext_gpu` and `-tags ext_all`. |
 | `android.yml`, `linux16k.yml` | `ubuntu-24.04` (KVM), `ubuntu-24.04-arm` (QEMU) | Android 16 emulator smoke + APK launch; Debian trixie `arm64-16k` QEMU suite. |

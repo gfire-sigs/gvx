@@ -1037,7 +1037,6 @@ func (v *vmState) concurrency() int {
 	return v.pool.limit
 }
 
-// startedCount returns the number of started vCPU workers.
 func (p *workerPool) startedCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()

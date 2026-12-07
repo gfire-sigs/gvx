@@ -4,8 +4,6 @@ This reference defines which Linux workloads run on `gvx`, which remain untested
 
 Black-box integration suites exercise `pkg/gvx` and `rungvx` across Windows, macOS, Linux (4 KiB and 16 KiB pages), and Android. Separate `pjdfstest` runs validate POSIX filesystem semantics on both `ext4lite` and `hostfs` across Linux and Windows.
 
-Review the verified workloads, unverified targets, and canonical platform limits below before deploying specialized software.
-
 ## 1. Verified Workloads (`e2e/`)
 
 The `e2e/` suite tests `pkg/gvx` and `rungvx` end-to-end across `linux/{amd64,arm64}`, `windows/{amd64,arm64}`, `darwin/arm64`, and `android/arm64` smoke environments.

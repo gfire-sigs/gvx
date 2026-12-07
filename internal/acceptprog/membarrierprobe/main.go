@@ -113,7 +113,6 @@ func expectErrno(op string, err error, want syscall.Errno) error {
 	return fmt.Errorf("%s returned %v, want %v", op, err, want)
 }
 
-// expectOK runs command cmd and returns an error unless it succeeds.
 func expectOK(op string, cmd int) error {
 	if _, err := membarrier(cmd, 0); err != nil {
 		return fmt.Errorf("%s: %w", op, err)

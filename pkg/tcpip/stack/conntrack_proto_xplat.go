@@ -97,7 +97,6 @@ var tcpTransitions = [2][6][nTCP]uint8{
 	},
 }
 
-// tcpStateTimeout maps a TCP state to the timeout of the state.
 var tcpStateTimeout = [nTCP]ConntrackTimeout{
 	ConntrackTCPSynSent:     ConntrackTimeoutTCPSynSent,
 	ConntrackTCPSynRecv:     ConntrackTimeoutTCPSynRecv,

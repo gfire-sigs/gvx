@@ -18,7 +18,6 @@ trap 'rm -rf "$work"' EXIT
 
 android_go_lib "$work" librungvx.so ./cmd/rungvx
 
-# The library archive: classes.jar, a library manifest, and jni/<abi>/*.so.
 android_javac "$work/lib-classes" "$android_root/android/library/src"
 mkdir -p "$work/aar/jni/$android_abi"
 "${android_java_bin}jar" --create --file "$work/aar/classes.jar" -C "$work/lib-classes" .
@@ -34,7 +33,6 @@ EOF
 rm -f "$out/gvx-android.aar"
 (cd "$work/aar" && zip -q -r "$out/gvx-android.aar" AndroidManifest.xml classes.jar jni)
 
-# The sample app compiles against the library sources.
 android_javac "$work/sample-classes" "$android_root/android/library/src" "$android_root/android/sample/src"
 android_apk "$out/gvx-sample.apk" "$android_root/android/sample/AndroidManifest.xml" "$work/sample-classes" "$work"
 echo "$out/gvx-android.aar"

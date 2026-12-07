@@ -1,6 +1,6 @@
 # Pinned Host Filesystem Driver: `hostfs`
 
-This specification describes `pkg/sentry/fsimpl/hostfs`, the in-process VFS2 driver backing host directory and single-file mounts (`-workspace`, `-v HOST:GUEST`, `--mount type=bind`) without spawning an external `gofer` server.
+`pkg/sentry/fsimpl/hostfs` is the in-process VFS2 driver backing host directory and single-file mounts (`-workspace`, `-v HOST:GUEST`, `--mount type=bind`) without spawning an external `gofer` server.
 
 ---
 
@@ -9,8 +9,6 @@ This specification describes `pkg/sentry/fsimpl/hostfs`, the in-process VFS2 dri
 Upstream gVisor shares host directories through an out-of-process 9P/`lisafs` server (`gofer`). Because `gvx` locks its host process before guest entry across Windows, macOS, Linux, and Android, an external server cannot run inside the same sandbox boundary.
 
 `hostfs` pins mounted host directories and files through `os.OpenRoot` handles opened before `hostlockdown.Apply()`. It blocks symlink escapes, encodes host-incompatible filenames, stores POSIX attributes in `.gvx_meta`, and relays host changes to guest `inotify`.
-
-The sections below define handle traversal, caching, single-file mounts, watch budgets, `.gvx_meta` journaling, and component limits.
 
 ---
 
@@ -96,8 +94,6 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 ---
 
 ## 4. Implementation Map
-
-This table maps the `hostfs` package files and test suites.
 
 | Files in `pkg/sentry/fsimpl/hostfs/` | Role |
 | :--- | :--- |

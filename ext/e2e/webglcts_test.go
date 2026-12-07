@@ -1196,7 +1196,6 @@ func writeCTSQA(w io.Writer, rec *ctsRecord, modeResults map[string]*ctsModeResu
 	var sb strings.Builder
 	modeOrder := []string{"swiftshader", "venus", "virgl"}
 
-	// Part 1: Verdict, scope, CTS commit, and flags of each mode.
 	fmt.Fprintf(&sb, "# Gate WebGL CTS Review\n\n")
 	fmt.Fprintf(&sb, "Automatic verdict: `pass=%v`. Scope: `%s`. CTS commit: `%s`. Pages: %d.\n\n",
 		rec.Pass, rec.Scope, rec.CTSCommit, rec.Pages)
@@ -1219,7 +1218,6 @@ func writeCTSQA(w io.Writer, rec *ctsRecord, modeResults map[string]*ctsModeResu
 	}
 	sb.WriteString("\n")
 
-	// Part 2: Mode summary table.
 	sb.WriteString("## Mode Summary\n\n")
 	sb.WriteString("| Mode | Pages | Pass | Fail | Timeout | Crash | Not-run | Flaky | Wall (s) | Renderer |\n")
 	sb.WriteString("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |\n")
@@ -1235,7 +1233,6 @@ func writeCTSQA(w io.Writer, rec *ctsRecord, modeResults map[string]*ctsModeResu
 	}
 	sb.WriteString("\n")
 
-	// Part 3: Unexpected regressions and degradations grouped by mode and directory.
 	sb.WriteString("## Unexpected Regressions and Degradations\n\n")
 	unexpectedCount := 0
 	for _, m := range []string{"venus", "virgl"} {
@@ -1277,7 +1274,6 @@ func writeCTSQA(w io.Writer, rec *ctsRecord, modeResults map[string]*ctsModeResu
 		sb.WriteString("None.\n\n")
 	}
 
-	// Part 4: Expected deltas with reasons.
 	sb.WriteString("## Expected Deltas\n\n")
 	expectedCount := 0
 	for _, d := range deltas {
@@ -1293,7 +1289,6 @@ func writeCTSQA(w io.Writer, rec *ctsRecord, modeResults map[string]*ctsModeResu
 		sb.WriteString("\n")
 	}
 
-	// Part 5: SwiftShader failures, flaky pages, stale expectations.
 	sb.WriteString("## SwiftShader Non-Pass Pages, Flaky Pages, and Stale Expectations\n\n")
 	sb.WriteString("SwiftShader non-pass pages:\n\n")
 	if len(swFailures) == 0 {
@@ -1344,7 +1339,6 @@ func writeCTSQA(w io.Writer, rec *ctsRecord, modeResults map[string]*ctsModeResu
 		sb.WriteString("\n")
 	}
 
-	// Part 6: Refused ioctls, KD-1 counts, and host events.
 	sb.WriteString("## Refused Ioctls, KD-1 Counts, and Host Events\n\n")
 	sb.WriteString("Refused ioctls:\n\n")
 	refusedAny := false
@@ -1401,7 +1395,6 @@ func writeCTSQA(w io.Writer, rec *ctsRecord, modeResults map[string]*ctsModeResu
 		sb.WriteString("\n")
 	}
 
-	// Part 7: Reviewer classification instruction.
 	sb.WriteString("## Reviewer Action\n\n")
 	sb.WriteString("Classify each unexpected delta into one of three categories:\n\n")
 	sb.WriteString("1. A gvx defect: record it in `known-defects.md` and report it to the parent session.\n")

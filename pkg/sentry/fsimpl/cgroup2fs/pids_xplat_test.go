@@ -61,7 +61,6 @@ func TestRootPidsMaxEnforcesLimitRollbackRaiseAndHierarchy(t *testing.T) {
 		auth.CtxCredentials:    fs.rootCreds,
 	})
 
-	// Set root limit to 2 tasks.
 	if err := setRootPidsMax(root, 2); err != nil {
 		t.Fatalf("setRootPidsMax(2): %v", err)
 	}

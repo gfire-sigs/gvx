@@ -1,6 +1,6 @@
 # Research Proposal: GPU Acceleration for Browser and GUI Guests
 
-This document outlines the architecture for giving Linux browser and GUI guests access to the host GPU on macOS and Windows. The design comprises three layers: unmodified Mesa drivers inside the guest, a virtual DRM render node inside the Sentry, and a confined host renderer process. The repository implements the Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `rungvx run -gpu=virgl`) inside the optional `ext/` submodule behind `-tags ext_gpu`; Windows support and Phase 3 remain proposals.
+Linux browser and GUI guests access the host GPU through three layers. These layers are guest Mesa drivers, a virtual DRM render node in the Sentry, and a confined host renderer. The optional `ext/` submodule implements Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `-gpu=virgl`) behind `-tags ext_gpu`. Windows support and Phase 3 remain proposals.
 
 | Field | Value |
 | :--- | :--- |
@@ -22,15 +22,15 @@ Execution proceeds strictly in phases; each phase begins only after the precedin
 
 ## 1. Scope and Objectives
 
-Target workloads are Chromium-based browsers, browser automation frameworks (Playwright and Puppeteer), and Electron applications. Because Chromium deprecates automatic WebGL fallback to CPU SwiftShader (requiring `--enable-unsafe-swiftshader` when no GPU exists), hardware acceleration becomes essential for WebGL and GPU-composited workloads.
+Target workloads are Chromium-based browsers, browser automation frameworks (Playwright and Puppeteer), and Electron applications. Chromium deprecates automatic WebGL fallback to CPU SwiftShader and requires `--enable-unsafe-swiftshader` when no GPU exists.
 
 | Objective | Requirement |
 | :--- | :--- |
-| G1 | Headless Chromium renders WebGL and compositing on the host GPU on macOS and Windows. |
-| G2 | The `rungvx` binary remains pure Go (`CGO_ENABLED=0`) without linking host C graphics libraries. |
-| G3 | GPU access is strictly opt-in; default sandboxes retain their existing security posture. |
-| G4 | Guests run unmodified distribution packages (Mesa, Chromium, Electron). |
-| G5 | A subsequent phase presents guest windows on the host desktop if user demand warrants it. |
+| Headless rendering | Headless Chromium renders WebGL and compositing on the host GPU on macOS and Windows. |
+| Pure-Go runtime | The `rungvx` binary remains pure Go (`CGO_ENABLED=0`) without linking host C graphics libraries. |
+| Opt-in isolation | GPU access is strictly opt-in; default sandboxes retain their existing security posture. |
+| Unmodified guests | Guests run unmodified distribution packages (Mesa, Chromium, Electron). |
+| Desktop display | A subsequent phase presents guest windows on the host desktop if user demand warrants it. |
 
 Out of scope: GPU machine-learning compute (CUDA, ROCm, Metal compute), hardware video codecs, native macOS/Windows guest apps, and full Linux desktop session managers.
 
@@ -42,18 +42,16 @@ Linux guest browsers are ELF64 binaries served by the Sentry; they cannot `dlope
 
 ### 2.1 Evidence in `gvx`
 
-The proposal started without any browser test. Phase 0 then added gates for Chromium, Playwright, and Electron to `ext/e2e/`, and Phase 2 added the DRM render node behind `-tags ext_gpu`.
+Opt-in `ext/e2e/` gates cover Chromium, Playwright, and Electron under software rendering. Browser benchmarks measure startup, tab creation, and SwiftShader CPU time before GPU changes.
 
 | Aspect | State |
 | :--- | :--- |
-| Browser and Electron gates | `ext/e2e/gate_browser_test.go` runs Chromium, Playwright, and Electron with software rendering on request (`GVX_E2E_BROWSER=1`). No CI job runs them; the variable turns them on. |
+| Browser or Electron `e2e/` gate | `ext/e2e/gate_browser_test.go` covers Chromium, Playwright, and Electron; `ext/e2e/bench_browser_e2e_test.go` provides benchmarks. |
 | GPU gates | `ext/e2e/gate_gpu_chromium_test.go` and `ext/e2e/gate_gpu_webglcts_test.go` run the `venus` and `virgl` modes on `darwin/arm64` on request (`GVX_E2E_GPU=1`). |
-| `/dev/shm` | Mounted as `tmpfs` without a size option. |
-| Registered guest devices | `memdev`, `/dev/kmsg`, `ttydev`, `/dev/fuse`, and `tundev`. `nvproxy`, `rdmaproxy`, and `tpuproxy` exist in upstream code but stay unregistered. |
-| DRM device (`/dev/dri/*`) | `ext/extensions/gpu/virtgpu` adds `/dev/dri/renderD128` in a `-tags ext_gpu` build. Default builds have none. |
-| `fork` + `exec` cost on Windows `systrap` | 6.4 ms (`amd64`) and 22 ms (`arm64`) on hosted runners when the proposal was written ([`systrap-windows.md`](systrap-windows.md#39-cross-backend-micro-benchmarks-and-spin-windows)). |
-
-Because Chromium forks separate renderer and GPU utility processes, Windows `systrap` process-creation latency will likely affect tab startup time (inference, not a measurement).
+| `/dev/shm` | Mounted as `tmpfs` with no fixed size limit (inherits Linux's 50% of host RAM default). |
+| Registered guest devices | `memdev`, `/dev/kmsg`, `ttydev`, `/dev/fuse`, and `tundev` (`nvproxy`, `rdmaproxy`, `tpuproxy` exist in upstream code but are unregistered). |
+| DRM device (`/dev/dri/*`) | Tagged GPU extension builds register `/dev/dri/renderD128`; default builds register no DRM device. |
+| `fork` + `exec` cost on Windows `systrap` | 6.4 ms (`amd64`) and 22 ms (`arm64`) on hosted runners ([`systrap-windows.md`](systrap-windows.md#39-cross-backend-micro-benchmarks-and-spin-windows)). |
 
 ---
 
@@ -68,7 +66,7 @@ Four existing systems illustrate relevant command-stream translation and confine
 | `crosvm` | Linux | Mesa `virgl`, `venus`, cross-domain | Confined `virglrenderer` process | Demonstrates renderer confinement and Wayland forwarding (`sommelier`). |
 | WSLg | Windows | Mesa `d3d12` | DirectX 12 via `/dev/dxg` (`dxgkrnl`) | Requires `D3DKMT` calls through `win32k`, which conflict with `gvx`'s Sentry lockdown (inference). |
 
-No production Windows product is known to ship `virglrenderer` over ANGLE on Direct3D 11; Phase 1 must verify that stack experimentally before Phase 2 commits to it.
+Phase 1 must verify `virglrenderer` over ANGLE on Direct3D 11 experimentally before Phase 2 commits to it.
 
 ---
 
@@ -107,7 +105,7 @@ The table states the architecture as implemented; [`components/gpu-extension.md`
 
 ### 5.2 Guest DRM Surface
 
-An earlier draft estimated ~10 ioctls; actual Mesa requirements encompass 28 ioctls plus two new file types (`dma-buf` and `sync_file`) and `sysfs` entries:
+Mesa requires 28 ioctls plus two file types (`dma-buf` and `sync_file`) and `sysfs` entries:
 
 | Group | Requests | Purpose |
 | :--- | :--- | :--- |

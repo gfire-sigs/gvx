@@ -298,7 +298,6 @@ func readCounterFreq() uint64
 // cpuYield issues an ARM64 YIELD hint inside tight spin loops.
 func cpuYield()
 
-// hvVMMaxVCPUs returns the vCPU limit of the VM.
 func hvVMMaxVCPUs() (int, error) {
 	s, err := loadSymbols()
 	if err != nil {

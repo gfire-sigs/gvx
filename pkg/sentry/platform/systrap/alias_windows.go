@@ -314,8 +314,6 @@ func (x *aliasIndex) removeView(v *writeView) {
 	}
 }
 
-// ---- address space side ----------------------------------------------------
-
 // frameID returns the key of the frame that the block copies. It returns false
 // for a block that has no host file frame, because only a frame of a host file
 // can have another view.

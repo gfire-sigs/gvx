@@ -42,41 +42,27 @@ func newService(id instanceIdentity, generation string, pid uint32, state *contr
 	return &service{identity: id, generation: generation, pid: pid, state: state}, nil
 }
 
+func unaryMethod[Req any, Resp any](handler func(context.Context, *Req) (*Resp, error)) ttrpc.Method {
+	return func(ctx context.Context, unmarshal func(any) error) (any, error) {
+		var req Req
+		if err := unmarshal(&req); err != nil {
+			return nil, err
+		}
+		return handler(ctx, &req)
+	}
+}
+
 func (s *service) Register(server *ttrpc.Server) {
 	server.RegisterService("containerd.task.v3.Task", &ttrpc.ServiceDesc{
 		Methods: map[string]ttrpc.Method{
-			"Connect": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
-				var req task.ConnectRequest
-				if err := unmarshal(&req); err != nil {
-					return nil, err
-				}
-				return s.Connect(ctx, &req)
-			},
-			"Shutdown": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
-				var req task.ShutdownRequest
-				if err := unmarshal(&req); err != nil {
-					return nil, err
-				}
-				return s.Shutdown(ctx, &req)
-			},
+			"Connect":  unaryMethod(s.Connect),
+			"Shutdown": unaryMethod(s.Shutdown),
 		},
 	})
 	server.RegisterService("containerd.runtime.sandbox.v1.Sandbox", &ttrpc.ServiceDesc{
 		Methods: map[string]ttrpc.Method{
-			"CreateSandbox": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
-				var req sandbox.CreateSandboxRequest
-				if err := unmarshal(&req); err != nil {
-					return nil, err
-				}
-				return s.CreateSandbox(ctx, &req)
-			},
-			"ShutdownSandbox": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
-				var req sandbox.ShutdownSandboxRequest
-				if err := unmarshal(&req); err != nil {
-					return nil, err
-				}
-				return s.ShutdownSandbox(ctx, &req)
-			},
+			"CreateSandbox":   unaryMethod(s.CreateSandbox),
+			"ShutdownSandbox": unaryMethod(s.ShutdownSandbox),
 		},
 	})
 }

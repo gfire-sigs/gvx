@@ -82,7 +82,6 @@ func (fs *filesystem) stopFlusher() {
 	}
 }
 
-// isClosed reports whether the volume has been closed.
 func (v *volume) isClosed() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
