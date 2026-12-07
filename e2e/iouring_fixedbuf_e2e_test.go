@@ -68,6 +68,9 @@ func TestE2EIOUringBufferBytesArePerSandbox(t *testing.T) {
 	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
+			if b.plat == gvx.PlatformWHPX {
+				t.Skip("WHPX allows one partition per host process")
+			}
 			requireFixedAddressBackend(t, b)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()

@@ -209,6 +209,11 @@ func TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatalf("guest hung after second checkpoint")
 	}
+	// Release the original VM before Restore opens another one. Windows WHPX
+	// allows one partition per process.
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close original sandbox: %v", err)
+	}
 
 	// Restoring with IOUring disabled must fail preflight with ErrInvalidConfig.
 	badCfg := newCheckpointTestConfig(t, cacheDir)
@@ -305,6 +310,11 @@ func TestRestoreV1BundleIOUringDisabled(t *testing.T) {
 		t.Fatalf("Checkpoint(v1): %v", err)
 	}
 	<-runDone
+	// Release the original VM before Restore opens another one. Windows WHPX
+	// allows one partition per process.
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close original sandbox: %v", err)
+	}
 
 	manifest, err := readAndParseManifest(ckptDir)
 	if err != nil {
