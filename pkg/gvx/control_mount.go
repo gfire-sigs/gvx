@@ -887,22 +887,6 @@ func errnoToLinuxErr(errno int) error {
 	}
 }
 
-func toRPCFSEntry(e control.RPCFSEntry) rpcfs.Entry {
-	return rpcfs.Entry{
-		Name:       e.Name,
-		Ino:        e.Ino,
-		Mode:       e.Mode,
-		Size:       e.Size,
-		Nlink:      e.Nlink,
-		UID:        e.UID,
-		GID:        e.GID,
-		AtimeNS:    e.AtimeNS,
-		MtimeNS:    e.MtimeNS,
-		CtimeNS:    e.CtimeNS,
-		LinkTarget: e.LinkTarget,
-	}
-}
-
 func (c *streamRPCFSClient) roundTrip(ctx context.Context, req control.RPCFSRequest) (control.RPCFSResponse, error) {
 	id := c.nextID.Add(1)
 	req.ID = id
@@ -955,7 +939,7 @@ func (c *streamRPCFSClient) Stat(ctx context.Context, rel string) (rpcfs.Entry, 
 	if resp.Entry == nil {
 		return rpcfs.Entry{}, linuxerr.EIO
 	}
-	return toRPCFSEntry(*resp.Entry), nil
+	return rpcfs.Entry(*resp.Entry), nil
 }
 
 const (
@@ -977,7 +961,7 @@ func (c *streamRPCFSClient) Readdir(ctx context.Context, rel string) ([]rpcfs.En
 			return nil, linuxerr.EIO
 		}
 		for _, e := range resp.Entries {
-			out = append(out, toRPCFSEntry(e))
+			out = append(out, rpcfs.Entry(e))
 		}
 		if !resp.HasMore {
 			return out, nil
@@ -1014,7 +998,7 @@ func (c *streamRPCFSClient) Create(ctx context.Context, rel string, mode, flags 
 	if resp.Entry == nil {
 		return rpcfs.Entry{}, linuxerr.EIO
 	}
-	return toRPCFSEntry(*resp.Entry), nil
+	return rpcfs.Entry(*resp.Entry), nil
 }
 
 func (c *streamRPCFSClient) Mkdir(ctx context.Context, rel string, mode uint32) error {
