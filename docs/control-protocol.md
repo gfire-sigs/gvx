@@ -14,7 +14,7 @@ The server examines the initial bytes of each accepted stream to select the prot
 
 | Leading Bytes | Selected Protocol | Transport Behavior |
 | :--- | :--- | :--- |
-| `'{'` (`0x7B`) | Legacy v1 JSON | Reads one bounded JSON checkpoint request (64 KiB maximum) and emits one JSON status reply. |
+| `'{'` (`0x7B`) | Legacy v1 JSON | Reads one bounded JSON request (`64 KiB` maximum), verifies its embedded token and the checkpoint capability, and emits one JSON status reply. |
 | `"GVX2"` | `gvx-ctrl/2` binary framing | Reads a `HELLO` frame on stream `0`, verifies credentials, negotiates parameters, and begins multiplexed RPC dispatch. |
 
 ### 1.2 Binary Frame Format
@@ -40,7 +40,7 @@ Every `gvx-ctrl/2` frame starts with a 12-byte big-endian header followed by `Le
 | `Type` | 1 byte | Opcode: `HELLO` (`0x01`), `REQUEST` (`0x02`), `RESPONSE` (`0x03`), `DATA` (`0x04`), `EVENT` (`0x05`), `WINDOW_UPDATE` (`0x06`), `CANCEL` (`0x07`), `PING` (`0x08`), `PONG` (`0x09`), `GOAWAY` (`0x0A`). |
 | `Flags` | 1 byte | Bitmask: `END_STREAM` (`0x01`), `COMPRESSED_ZSTD` (`0x02`), `HAS_FDS` (`0x04`). |
 | `Channel` | 2 bytes | Sub-stream selector inside `DATA` frames: `0` (generic), `1` (stdin), `2` (stdout), `3` (stderr). |
-| `StreamID` | 4 bytes | `0` for connection control; odd IDs (`1, 3, 5...`) for client RPCs; even IDs for server-initiated calls. |
+| `StreamID` | 4 bytes | `0` for connection control; odd IDs (`1, 3, 5...`) for client RPCs. Even IDs are reserved for server-initiated streams, which no method in Section 3 opens. |
 | `Length` | 4 bytes | Payload length capped at `64 KiB` prior to `HELLO` and `control.max_frame_bytes` (default `256 KiB`, hard limit `4 MiB`) thereafter. |
 
 Each stream maintains a credit-based flow-control window initialized to `1 MiB`; receivers transmit `WINDOW_UPDATE` once at least `256 KiB` has been consumed. Setting `COMPRESSED_ZSTD` is valid on `DATA` frames only, with both compressed and decompressed lengths bounded by `max_frame_bytes`. Setting `HAS_FDS` is valid on Unix-socket `REQUEST` frames only when `mount.volume_attach` (or bind attach) is permitted; ancillary descriptors immediately follow via `SCM_RIGHTS`.
@@ -165,3 +165,25 @@ rungvx mount serve -n app "$PWD":/mnt/host
 rungvx checkpoint -n app -z -o ./app-ckpt --leave-running
 rungvx stop -n app
 ```
+
+---
+
+## 5. Implementation Map
+
+This table maps each file in `pkg/gvx/control` to its role. Method handlers reside in `pkg/gvx` (mapped in [`components/sandbox.md`](components/sandbox.md)).
+
+| Files in `pkg/gvx/control/` | Role |
+| :--- | :--- |
+| `protocol.go` | Frame layout, opcodes, flags, channels, `ProtoError` codes, and the zstd-aware `ReadFrame` and `WriteFrame`. |
+| `mux.go` | `Conn` loops, frame dispatch, `Stream` channels, credit flow control, events, and cancellation. |
+| `server.go` | `Handler`, `ServerConfig`, the `Server` accept loop, HELLO handshake, legacy v1 path, capability gate, and request dispatch. |
+| `client.go` | `Client` dial, HELLO handshake, token discovery, `OpenStream`, and the unary `Call`. |
+| `types.go` | Method names, capabilities, policy parsing, and the JSON request, response, event, and rpcfs wire types. |
+| `endpoint.go` | `Endpoint`, endpoint parsing, socket directories, token creation and reading, and `Listen`. |
+| `endpoint_unix.go`, `endpoint_windows.go` | Socket-directory ownership checks and owner-only token files per host OS. |
+| `peercred_linux.go`, `peercred_darwin.go`, `peercred_other.go` | Verifies Unix peer UID against the package-init EUID; non-Unix builds return `nil` because tokens are mandatory there. |
+| `scm_unix.go`, `scm_other.go`, `fd_unix.go`, `fd_other.go` | `SCM_RIGHTS` descriptor passing behind a one-byte sentinel, bounded to four descriptors, and their closure. |
+| `errno_unix.go`, `errno_windows.go` | Host filesystem errors as Linux errno values for rpcfs responses. |
+| Tests | `pkg/gvx/control/*_test.go`, `e2e/control_e2e_test.go`. |
+
+Constants in `mux.go` cap concurrent streams (`maxConcurrentStreams`, `128`), channels per stream (`maxChannelsPerStream`, `4`), and buffered events (`maxBufferedEvents`, `4096` per stream). `RecvFDs(c.raw, 4)` in `mux.go` caps per-request descriptors, and `protocol.go` defines `InitialStreamWindow` (`1 MiB`) and `WindowRefillThreshold` (`256 KiB`).

@@ -7,7 +7,7 @@ Linux browser and GUI guests access the host GPU through three layers. These lay
 | **Status** | Phase 0 browser gates and headless macOS Phase 2 (`-gpu=venus`, `-gpu=virgl`) implemented in `ext/` (`-tags ext_gpu`); Windows and Phase 3 proposed. |
 | **Isolation Tier** | Tier 1: `ext/extensions/gpu/` (`virtgpu`, `gpuproto`, `client`, `gpuprobe`), `ext/workers/gpu-renderer/`, `ext/e2e/`, and `scripts/gpu/`; Tier 2: `pkg/sentry/fsimpl/sys/ext_xplat.go`; Tier 3: existing `seam` in `pkg/sentry/fsimpl/sys/sys.go`. |
 | **Target Hosts** | `darwin/arm64` (implemented, headless), `windows/amd64`, `windows/arm64` (proposed); `linux/amd64` and `linux/arm64` optional. |
-| **Companion Specifications** | [`architecture.md`](architecture.md), [`extensions-plan.md`](extensions-plan.md), [`systrap-windows.md`](systrap-windows.md) |
+| **Companion Specifications** | [`architecture.md`](architecture.md), [`components/gpu-extension.md`](components/gpu-extension.md), [`extensions-plan.md`](extensions-plan.md), [`systrap-windows.md`](systrap-windows.md) |
 
 Execution proceeds strictly in phases; each phase begins only after the preceding phase satisfies its exit criterion.
 
@@ -40,17 +40,20 @@ Out of scope: GPU machine-learning compute (CUDA, ROCm, Metal compute), hardware
 
 Linux guest browsers are ELF64 binaries served by the Sentry; they cannot `dlopen` host Mach-O `Metal.framework` or PE `d3d11.dll`. Standard virtualization architectures serialize guest graphics calls into a command stream decoded by a host renderer (`virtio-gpu` paired with `virglrenderer`).
 
-### 2.1 Current Evidence in `gvx`
+### 2.1 Evidence in `gvx`
 
-Opt-in `ext/e2e/` gates cover Chromium, Playwright, and Electron under software rendering. Browser benchmarks measure startup, tab creation, and SwiftShader CPU time before GPU changes.
+Opt-in `ext/e2e/` gates cover Chromium, Playwright, and Electron under software rendering, and Phase 2 added the DRM render node behind `-tags ext_gpu`. Browser benchmarks measure startup, tab creation, and SwiftShader CPU time.
 
-| Aspect | Current Repository State |
+| Aspect | State |
 | :--- | :--- |
-| Browser or Electron `e2e/` gate | `ext/e2e/gate_browser_test.go` covers Chromium, Playwright, and Electron; `ext/e2e/bench_browser_e2e_test.go` provides benchmarks. |
+| Browser and Electron gates | `ext/e2e/gate_browser_test.go` runs Chromium, Playwright, and Electron with software rendering on demand (`GVX_E2E_BROWSER=1`), and `ext/e2e/bench_browser_e2e_test.go` provides benchmarks; no CI job enables them by default. |
+| GPU gates | `ext/e2e/gate_gpu_chromium_test.go` and `ext/e2e/gate_gpu_webglcts_test.go` run the `venus` and `virgl` modes on `darwin/arm64` on demand (`GVX_E2E_GPU=1`). |
 | `/dev/shm` | Mounted as `tmpfs` with no fixed size limit (inherits Linux's 50% of host RAM default). |
-| Registered guest devices | `memdev`, `/dev/kmsg`, `ttydev`, `/dev/fuse`, and `tundev` (`nvproxy`, `rdmaproxy`, `tpuproxy` exist in upstream code but are unregistered). |
-| DRM device (`/dev/dri/*`) | Tagged GPU extension builds register `/dev/dri/renderD128`; default builds register no DRM device. |
+| Registered guest devices | `memdev`, `/dev/kmsg`, `ttydev`, `/dev/fuse`, and `tundev` (`nvproxy`, `rdmaproxy`, `tpuproxy` exist in upstream code but stay unregistered). |
+| DRM device (`/dev/dri/*`) | `ext/extensions/gpu/virtgpu` registers `/dev/dri/renderD128` in `-tags ext_gpu` builds; default builds register no DRM device. |
 | `fork` + `exec` cost on Windows `systrap` | 6.4 ms (`amd64`) and 22 ms (`arm64`) on hosted runners ([`systrap-windows.md`](systrap-windows.md#39-cross-backend-micro-benchmarks-and-spin-windows)). |
+
+Because Chromium forks separate renderer and GPU utility processes, Windows `systrap` process-creation latency will likely affect tab startup time (inference, not a measurement).
 
 ---
 
@@ -83,9 +86,11 @@ Phase 1 must verify `virglrenderer` over ANGLE on Direct3D 11 experimentally bef
 
 ---
 
-## 5. Proposed Architecture
+## 5. Architecture
 
-The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128`) and forwards serialized command streams over shared-memory IPC to a separate confined renderer process, which alone invokes host graphics APIs.
+The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128`). It forwards each command to a separate confined renderer process over a socketpair, and that process alone calls host graphics APIs.
+
+The table states the architecture as implemented; [`components/gpu-extension.md`](components/gpu-extension.md) maps it to files. Sections 5.2 and 5.3 retain the original proposal analysis.
 
 ![Moonshot GPU Acceleration Architecture](assets/moonshot-gpu.svg)
 
@@ -94,11 +99,11 @@ The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128
 | Component | Location | Responsibility |
 | :--- | :--- | :--- |
 | Guest driver | Unmodified image (`libgl1-mesa-dri`, `mesa-vulkan-drivers`) | Encodes OpenGL ES or Vulkan calls into `virgl` or `venus` streams. |
-| Virtual render node | `ext/extensions/gpu/virtgpu` (macOS; Windows proposed) | Registers DRM major `226` (minor >= `128`), serves 28 DRM and `virtio-gpu` ioctls, owns GEM handles, dma-buf PRIME FDs, and `sync_file` fences. |
-| Device enumeration | Sentry `sysfs` and `devtmpfs` | Populates `/sys/class/drm` and `/sys/dev/char/226:*` required by `libdrm`. |
-| Blob memory adapter | `pkg/gvx/shm` (`hvf` implemented; other backends proposed) | Imports renderer shared sections into `hvf`, `whpx`, or `systrap` guest address spaces. |
-| Host renderer | `ext/workers/gpu-renderer` (macOS; Windows proposed) | Runs `virglrenderer` with ANGLE/Metal, ANGLE/D3D11, MoltenVK, or host Vulkan inside OS confinement. |
-| IPC transport | `ext/extensions/gpu/client` and `ext/extensions/gpu/gpuproto` (macOS; Windows proposed) | Framed `AF_UNIX` stream socket (`SCM_RIGHTS`) carrying commands, fences, and resource metadata on macOS; shared-memory command ring and event pair proposed. |
+| Virtual render node | `ext/extensions/gpu/virtgpu` | Registers DRM major `226` at minor `128`, serves 14 DRM and `virtio-gpu` ioctls, and owns GEM handles, blobs, contexts, and `sync_file` fences. |
+| Device enumeration | `ext/extensions/gpu/virtgpu/sysfs.go` | Publishes the device's PCI and virtio identity in `/sys` so `libdrm` and Mesa discover `/dev/dri/renderD128`. |
+| Blob memory adapter | `pkg/gvx/shm` | Imports renderer shared-memory descriptors into guest memory. |
+| Host renderer | `ext/workers/gpu-renderer` | Runs `virglrenderer` on `darwin/arm64`, with `venus` through KosmicKrisp or Metal and `virgl` through Apple OpenGL, inside a Seatbelt profile. |
+| IPC transport | `ext/extensions/gpu/gpuproto`, `ext/extensions/gpu/client` | Carries framed messages over one `AF_UNIX` `SOCK_STREAM` socketpair; blob replies pass a shared-memory descriptor. |
 
 ### 5.2 Guest DRM Surface
 
@@ -111,6 +116,8 @@ Mesa requires 28 ioctls plus two file types (`dma-buf` and `sync_file`) and `sys
 | Sync objects (12) | `DRM_IOCTL_SYNCOBJ_*` and `EXECBUFFER` fences | GPU-CPU and cross-process synchronization. |
 | `virtio-gpu` (11) | `VIRTGPU_{GETPARAM,GET_CAPS,CONTEXT_INIT,RESOURCE_CREATE,RESOURCE_CREATE_BLOB,RESOURCE_INFO,MAP,EXECBUFFER,TRANSFER_TO_HOST,TRANSFER_FROM_HOST,WAIT}` | Context creation, resource transfers, and command submission. |
 | File operations | `mmap`, `poll`, `read` | Mapped GEM buffers and completion events. |
+
+The implemented node in Section 5.1 serves 14 of these 28 requests and rejects the rest.
 
 ### 5.3 Command Streams, Memory Mapping, and Display Paths
 
@@ -175,7 +182,7 @@ Adding a C renderer that parses guest command streams and calls host GPU drivers
 
 ### 8.3 Phase 2: Virtual Render Node and Confined Renderer
 
-1. Implement `ext/extensions/gpu/virtgpu`, `sysfs` DRM entries, IPC ring, and the separate renderer binary.
+1. Implement `ext/extensions/gpu/virtgpu`, `sysfs` DRM entries, IPC transport, and the separate renderer binary.
 2. Launch and confine the renderer prior to `hostlockdown.Apply()`, with negative confinement tests.
 3. Enforce resource caps and fence timeouts; add blob resources before testing `venus` (MoltenVK and host Vulkan).
 4. Ship the renderer as a separate archive; gate Windows CI on WARP and verify macOS manually on physical hardware.

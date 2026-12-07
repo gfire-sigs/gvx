@@ -18,6 +18,10 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -144,5 +148,77 @@ func main() { fmt.Println("EXTTEST_OK") }
 	})
 	if err != nil || res.ExitCode != 0 || !strings.Contains(res.Stdout, "EXTTEST_OK") {
 		t.Fatalf("RunSandbox = (%+v, %v), want exit 0 with EXTTEST_OK", res, err)
+	}
+}
+
+func TestDocsNameEveryGPUFlag(t *testing.T) {
+	p := NewCLIPlugin()
+	fs := flag.NewFlagSet("rungvx-gpu-docs", flag.ContinueOnError)
+	p.RegisterFlags(fs)
+
+	registered := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		registered[f.Name] = true
+	})
+
+	docPath := filepath.Join("..", "..", "..", "docs", "components", "rungvx.md")
+	raw, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", docPath, err)
+	}
+	documented := map[string]bool{}
+	inFlags := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "### 4.3 `rungvx run` Flags" {
+			inFlags = true
+			continue
+		}
+		if inFlags && (strings.HasPrefix(trimmed, "## ") || strings.HasPrefix(trimmed, "### ")) {
+			break
+		}
+		if !inFlags || !strings.HasPrefix(trimmed, "|") || !strings.Contains(trimmed, "`ext/extensions/gpu/plugin.go`") {
+			continue
+		}
+		// Extract the first cell between unescaped `|` delimiters.
+		var firstCell string
+		if len(trimmed) > 1 {
+			rest := trimmed[1:]
+			for i := 0; i < len(rest); i++ {
+				if rest[i] == '|' && (i == 0 || rest[i-1] != '\\') {
+					firstCell = rest[:i]
+					break
+				}
+			}
+		}
+		cell := firstCell
+		for {
+			start := strings.IndexByte(cell, '`')
+			if start < 0 {
+				break
+			}
+			rest := cell[start+1:]
+			end := strings.IndexByte(rest, '`')
+			if end < 0 {
+				break
+			}
+			tok := rest[:end]
+			cell = rest[end+1:]
+			fields := strings.Fields(tok)
+			if len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
+				documented[strings.TrimLeft(fields[0], "-")] = true
+			}
+		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(registered)) {
+		if !documented[name] {
+			t.Errorf("GPU CLIPlugin flag -%s missing from %s (ext/extensions/gpu/plugin.go row)", name, docPath)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(documented)) {
+		if !registered[name] {
+			t.Errorf("documented GPU flag -%s in %s is not registered by CLIPlugin.RegisterFlags", name, docPath)
+		}
 	}
 }

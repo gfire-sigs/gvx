@@ -55,11 +55,11 @@ sentry: "Sentry (Pure Go)" {
     bold: true
   }
 
-  node: "/dev/dri/renderD128\n(pkg/sentry/devices/virtgpu)" {
+  node: "/dev/dri/renderD128\n(ext/extensions/gpu/virtgpu)" {
     class: box
     style.stroke: "#16A34A"
   }
-  mem: "Blob Memory\n(memmap.File per backend)" {
+  mem: "Blob Memory\n(pkg/gvx/shm)" {
     class: box
     style.stroke: "#16A34A"
   }

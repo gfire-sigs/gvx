@@ -9,8 +9,11 @@ The extension architecture keeps default builds pure Go (`CGO_ENABLED=0`) inside
 | **GPU Reference Baseline** | PR #239 (`42f8c9f1`, split across PRs #252 to #255; `1,004` of `1,009` WebGL CTS pages) |
 | **Primary Build Objective** | Default pure-Go compilation (`CGO_ENABLED=0`) with zero C toolchains and zero extension entries in root `go.mod` |
 | **CLI Identity** | Single binary name `rungvx` (renamed from `rungv`) extended through build tags |
-| **Upstream Audit Policy** | `0.045` CI gate inside the `0.05` architectural ceiling |
+| **Upstream Audit Policy** | `0.045` CI gate inside the `0.05` architectural ceiling; `go run ./tools/upstream -mode=audit` prints the current ratio |
 | **Companion Docs** | [`architecture.md`](architecture.md), [`moonshots.md`](moonshots.md), [`cli.md`](cli.md) |
+
+> [!NOTE]
+> Stages 0 to 5 are complete. Sections 2, 3, and 6 preserve the original plan, including the former `rungv` name and historical file counts. [`architecture.md`](architecture.md) and [`components/sandbox.md`](components/sandbox.md) describe the current code.
 
 ---
 
@@ -104,7 +107,7 @@ All new root packages belong to Tier 1 or Tier 2. The only Tier 3 edit resides i
 | Path | Isolation Tier | Import Boundary Rule (`tools/upstream/boundaries.go`) |
 | :--- | :--- | :--- |
 | `cmd/rungvx` | Tier 1 | Imports only `pkg/rungvx`. |
-| `pkg/rungvx` | Tier 1 | Same bounds as former `cmd/rungv`; forbids `pkg/sentry/*`, `pkg/hostlockdown/*`, and `ext/*`. |
+| `pkg/rungvx` | Tier 1 | Same bounds as the former command package; forbids `pkg/sentry/*`, `pkg/hostlockdown/*`, and `ext/*`. |
 | `pkg/gvx/shm` | Tier 1 | Imports `pkg/sentry/memmap`, `pkg/hostarch`, and OS bindings; forbids `pkg/gvx` and `pkg/sentry/kernel`. |
 | `pkg/gvx/exttest` | Tier 1 | Test-support helpers only; production packages forbid importing it. |
 | `pkg/sentry/fsimpl/sys/ext_xplat.go` | Tier 2 | Uses existing `pkg/sentry/fsimpl/sys` Tier 2 rule; zero new Tier 3 budget. |
@@ -271,7 +274,7 @@ Extensions must satisfy four cleanup invariants:
 
 `pkg/gvx/shm` wraps host descriptors or Win32 sections into `ImportedRegion` values that implement `memmap.Mappable` and `memmap.File`. `pkg/gvx/shm` must never import `pkg/gvx`, because device packages consume it directly.
 
-`pkg/gvx/shm` includes the `Importer` interface, the trust contract, and the `hvf` backend (`darwin/arm64`), the only backend with a real producer. Each remaining backend requires a dedicated pull request alongside its first real producer.
+`pkg/gvx/shm` includes the `Importer` interface, the trust contract, and per-OS importers (`import_darwin.go`, `import_linux.go`, `import_windows.go`), with `hvf` (`darwin/arm64`) as the first real producer. Each remaining backend requires a dedicated pull request alongside its first real producer.
 
 | Backend | Rollout Stage | Guest Mapping Mechanism |
 | :--- | :--- | :--- |
@@ -328,7 +331,7 @@ The test-only package `pkg/gvx/exttest` wraps the required `internal/hvtest`, `i
 
 Compatibility and CI hygiene obey three rules:
 
-- **Unified upstream audit gate**: Align `AGENTS.md`, `.github/workflows/ci.yml`, `scripts/sync-upstream.sh`, and `docs/architecture.md` to one **`0.045`** CI gate inside the `0.05` ceiling.
+- **Unified upstream audit gate**: Align `AGENTS.md`, `.github/workflows/ci.yml`, `scripts/sync-upstream.sh`, and `docs/architecture.md` to one **`0.045`** CI gate inside the `0.05` ceiling. `go run ./tools/upstream -mode=audit` prints the current ratio.
 - **Path-filtered extension CI (`.github/workflows/ext.yml`)**: Trigger automatically on pull requests touching `ext/**`, `pkg/gvx/**`, `pkg/rungvx/**`, `pkg/sentry/fsimpl/sys/**`, `pkg/sentry/vfs/**`, `pkg/sentry/memmap/**`, or `UPSTREAM_COMMIT`. The workflow runs `go build`, `go vet`, `scripts/gvisorlint.sh`, `./scripts/gostateify.sh -check`, unit tests, and license audits for `ext/` with `-tags ext_all`.
 - **Reproducible builds and licenses**: `scripts/verify-repro-gvx.sh` verifies deterministic SHA-256 builds of pure-Go `./cmd/rungvx`. A matching `ext` job verifies deterministic Go builds of `ext/cmd/rungvx` (`-tags ext_gpu`) and validates extension license notices.
 
@@ -357,7 +360,7 @@ Execute these stages in order so each seam and extension lands in a bounded, ind
 ### Stage 2: Shared-Memory Importer and `hvf` Backend
 
 1. Create `pkg/gvx/shm` with `Importer`, `ImportedRegion`, alignment validation, `PROT_EXEC` refusal, and byte quotas.
-2. Implement the `hvf` backend (`import_hvf_darwin.go`) and register `pkg/gvx/shm` in `tools/upstream/boundaries.go`.
+2. Implement the `hvf` backend (`pkg/gvx/shm/import_darwin.go`) and register `pkg/gvx/shm` in `tools/upstream/boundaries.go`.
 3. Verify guest reads and writes to a test-created POSIX shared-memory object on `hvf` and assert `PROT_EXEC` rejection.
 
 ### Stage 3a: Lifecycle SPI, Lockdown Guard, and Conformance Extension
@@ -380,7 +383,7 @@ Execute these stages in order so each seam and extension lands in a bounded, ind
 
 ### Stage 4a: Rename `rungv` to `rungvx` and Extract `pkg/rungvx`
 
-1. Rename `cmd/rungv` to `cmd/rungvx` and move subcommand files into `pkg/rungvx` with zero behavior change.
+1. Rename the command directory to `cmd/rungvx` and move subcommand files into `pkg/rungvx` with zero behavior change.
 2. Export only `Main` from `pkg/rungvx` in this stage.
 3. Update `scripts/repro-build.sh`, `scripts/verify-repro-gvx.sh`, `tools/licenses`, `tools/upstream/boundaries.go`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `android/`, and docs.
 4. Verify reproducible SHA-256 builds and record the new `rungvx` baseline hash.
@@ -433,4 +436,4 @@ The items in this table stay outside Stages 0 through 5 and require dedicated is
 | **Windows GPU worker (`whpx` & `winsystrap`)** | Complete Stage 5, add `whpx` and `winsystrap` backends to `pkg/gvx/shm`, and add WARP functional CI gates. |
 | **Future hardware extensions (`display`, `audio`, `npu`, `camera`)** | Stabilize SPI v1 on `gpu` first, then add each extension under `ext/extensions/` behind its own `ext_<name>` build tag. |
 | **Ed25519 worker binary verification** | Define key ownership, signing infrastructure, and key rotation rules. |
-| **LAN Mac GPU pooling (`remote` `virgl`)** | Keep out of `gvx` core; evaluate as an experimental `ext/extensions/gpu/remote` backend only if low-rate WebGL fingerprint workloads require it. |
+| **LAN Mac GPU pooling (`remote` `virgl`)** | Keep out of `gvx` core. Evaluate it as an experimental `remote` backend under `ext/extensions/gpu` only if low-rate WebGL fingerprint workloads require it. |

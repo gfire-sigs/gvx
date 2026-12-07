@@ -19,6 +19,14 @@ rungvx run alpine:3.20 uname -a
 # Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 aarch64 Linux
 ```
 
+## Use Cases
+
+- **Docker Engine and Kubernetes without a VM**: Run `docker:dind` or `k3s` on macOS, Windows, or Linux with no Docker Desktop, WSL2, or root ([Docker](docs/recipes/docker-engine.md), [Kubernetes](docs/recipes/kubernetes.md)).
+- **CI on runners without a hypervisor**: Pass `--backend=systrap` for trusted builds on hosts such as GitHub's `windows-11-arm` runner ([`systrap-windows.md`](docs/systrap-windows.md)).
+- **Untrusted Linux code in a Go service**: Embed `pkg/gvx` and confine each sandbox before guest entry ([Usage: Embed in Go](#usage-embed-in-go)).
+- **Linux toolchains inside an Android app**: Ship `gvx-android.aar` and start `rungvx` from a foreground service ([`components/android.md`](docs/components/android.md)).
+- **Headless GPU-accelerated browsers**: Run Chromium with `-gpu=venus` or `-gpu=virgl` on Apple Silicon ([`cli.md` Section 4.15](docs/cli.md#415-gpu-extension--tags-ext_gpu)).
+
 ## Install
 
 ### Prebuilt Binary (macOS and Linux)
@@ -73,7 +81,7 @@ CGO_ENABLED=0 go install z.gfire.dev/gvx/cmd/rungvx@latest
 <details>
 <summary>Verify checksums and SLSA provenance</summary>
 
-Each release publishes nine archives (seven core `rungvx` targets, `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` with compiled extensions, plus `gvx-gpu-renderer` for macOS), `SHA256SUMS`, and a Sigstore attestation bundle (`rungvx-<VERSION>.sigstore.json`).
+Each release publishes nine archives, `SHA256SUMS`, and a Sigstore attestation bundle (`rungvx-<VERSION>.sigstore.json`). Six archives hold `rungvx` without extensions: one for each of the five host targets and one for the `linux/arm64v8.2` variant. The remaining three are the `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` build with compiled extensions, the `rungvx-<VERSION>-android-arm64.tar.gz` build with `gvx-android.aar`, and `gvx-gpu-renderer` for macOS.
 
 ```sh
 BASE="https://github.com/gfire-sigs/gvx/releases/download/${VERSION}"
@@ -138,6 +146,15 @@ Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, 
 | **Runtime Privileges** | Standard user account | Standard user account | Initial VM or driver setup |
 | **Guest Architecture** | Matches host CPU only | Matches host CPU only | Cross-arch via QEMU or Rosetta |
 | **Untrusted Code Isolation** | Hardware page tables + lockdown | Linux/Android: `seccomp` + lockdown; Windows: trusted only | Hardware VM boundary |
+
+`gvx` derives from upstream gVisor and tracks it weekly. This table summarizes the practical differences between `gvx` and upstream `runsc`, drawing `runsc` behavior from the gVisor [platform guide](https://gvisor.dev/docs/architecture_guide/platforms/), [installation guide](https://gvisor.dev/docs/user_guide/install), and [compatibility page](https://gvisor.dev/docs/user_guide/compatibility).
+
+| Property | `gvx` | Upstream gVisor (`runsc`) |
+| :--- | :--- | :--- |
+| **Host OS** | macOS (`arm64`), Windows (`amd64`, `arm64`), Linux (`amd64`, `arm64`), Android (`arm64`) | Linux (`amd64`, `arm64`) |
+| **Invocation** | One `rungvx run` command or `gvx.New` from Go, with no container daemon | An OCI runtime that Docker or containerd starts |
+| **Nested containers** | Runs `docker:dind` and `k3s` with legacy `iptables`, bridges, and enforced `cgroup2` limits ([`architecture.md` Section 3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes)) | Supports `iptables` only in part and enforces no resource limits between processes within one sandbox |
+| **Upstream relationship** | Tracks `google/gvisor` with a diff below 5.0% | The origin of the Sentry kernel and Netstack |
 
 ### Known Limits and Benchmarks
 
@@ -215,12 +232,14 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 
 | User Guides | Architecture and Internals |
 | :--- | :--- |
-| [`docs/cli.md`](docs/cli.md): CLI flags, tunables, mounts, checkpointing, Android | [`docs/architecture.md`](docs/architecture.md): Subsystems, upstream tiers, CI matrix |
+| [`docs/cli.md`](docs/cli.md): CLI flags, mounts, checkpointing, Android | [`docs/architecture.md`](docs/architecture.md): Subsystems, upstream tiers, CI matrix |
+| [`docs/tunables.md`](docs/tunables.md): Host-side tunables with defaults and ranges | [`docs/tier2-index.md`](docs/tier2-index.md): Tier 2 sibling files inside upstream packages |
+| [`docs/environment.md`](docs/environment.md): `GVX_*` environment variables and source readers | [`docs/components/sandbox.md`](docs/components/sandbox.md): Sandbox lifecycle and `pkg/gvx` file map |
 | [`docs/compatibility.md`](docs/compatibility.md): Verified workloads and platform limits | [`docs/control-protocol.md`](docs/control-protocol.md): `gvx-ctrl/2` wire framing and RPCs |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md): Symptom-to-remedy runtime fixes | [`docs/systrap-windows.md`](docs/systrap-windows.md): Windows `systrap` patching design |
 | [`docs/glossary.md`](docs/glossary.md): Terms, backends, and deliverables | [`docs/extensions-plan.md`](docs/extensions-plan.md): Extension SPI and `ext/` submodule |
 | [`docs/recipes/docker-engine.md`](docs/recipes/docker-engine.md): Run `docker:dind` inside `gvx` | [`docs/moonshots.md`](docs/moonshots.md): Host GPU acceleration architecture |
-| [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | Component specs under `docs/components/` (`hypervisors`, `ext4lite`, `hostfs`, `netbackend`, `oci`, `hostlockdown`, `android`) |
+| [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | Component specs: [`rungvx`](docs/components/rungvx.md), [`hypervisors`](docs/components/hypervisors.md), [`netbackend`](docs/components/netbackend.md), [`oci`](docs/components/oci.md), [`hostfs`](docs/components/hostfs.md), [`ext4lite`](docs/components/ext4lite.md), [`hostlockdown`](docs/components/hostlockdown.md), [`containerd-shim`](docs/components/containerd-shim.md), [`gpu-extension`](docs/components/gpu-extension.md), [`android`](docs/components/android.md) |
 | [`docs/recipes/snapshot-image.md`](docs/recipes/snapshot-image.md): Pre-warmed snapshot container images | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
 | [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | [`ext/workers/gpu-renderer/README.md`](ext/workers/gpu-renderer/README.md): Build modes, toolchain pins, verification, and patches for the macOS GPU renderer |
 

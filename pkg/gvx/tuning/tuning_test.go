@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-var update = flag.Bool("update", false, "rewrite the tunables table in docs/cli.md")
+var update = flag.Bool("update", false, "rewrite the tunables table in docs/tunables.md")
 
 const (
 	tableBegin = "<!-- tuning:begin -->"
@@ -259,7 +259,7 @@ func TestRegistryEntriesAreWellFormed(t *testing.T) {
 }
 
 func TestDocsMatchRegistry(t *testing.T) {
-	path := filepath.Join("..", "..", "..", "docs", "cli.md")
+	path := filepath.Join("..", "..", "..", "docs", "tunables.md")
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

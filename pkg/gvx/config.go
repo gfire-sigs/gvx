@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package gvx provides the embeddable Go SDK for running isolated Linux ELF64
-// binaries and multi-arch OCI container images on Windows and macOS.
+// binaries and multi-arch OCI container images on Linux, macOS, Windows, and Android.
 package gvx
 
 import (

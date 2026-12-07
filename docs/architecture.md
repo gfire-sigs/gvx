@@ -4,6 +4,45 @@
 
 Host-specific code sits in isolated packages and OS-suffixed sibling files rather than inside core gVisor trees. Hardware virtualization (`whpx`, `hvf`), `systrap` stubs, EROFS layer compilation, pinned host mounts, and OS lockdown keep upstream overlap below 5.0%.
 
+This document defines the supported targets, package import boundaries, cross-cutting kernel contracts, and verification tooling across `main`.
+
+## Contents
+
+<!-- toc:begin -->
+- [1. Executive Summary and System Scope](#1-executive-summary-and-system-scope)
+  - [1.1 Supported Host Targets](#11-supported-host-targets)
+  - [1.2 Deliverables and Feature Map](#12-deliverables-and-feature-map)
+- [2. Repository Layout and Upstream Synchronization](#2-repository-layout-and-upstream-synchronization)
+  - [2.1 Layered Subsystem Map and Import Directionality](#21-layered-subsystem-map-and-import-directionality)
+  - [2.2 Three-Tier Upstream Isolation Model](#22-three-tier-upstream-isolation-model)
+  - [2.3 Upstream Diff and Synchronization Procedure](#23-upstream-diff-and-synchronization-procedure)
+- [3. Subsystems and Cross-Cutting Contracts](#3-subsystems-and-cross-cutting-contracts)
+  - [3.1 Host OS Primitives and Build-Tag Decoupling](#31-host-os-primitives-and-build-tag-decoupling)
+  - [3.2 Hardware Hypervisor Backends: `whpx` and `hvf`](#32-hardware-hypervisor-backends-whpx-and-hvf)
+  - [3.3 Stub-Process Execution Engine: `platform/systrap`](#33-stub-process-execution-engine-platformsystrap)
+  - [3.4 Register Preservation and Two-Tier Synchronization](#34-register-preservation-and-two-tier-synchronization)
+  - [3.5 Dual-Track Networking Backend: `pkg/netbackend`](#35-dual-track-networking-backend-pkgnetbackend)
+  - [3.6 OCI Image Compilation and Host CA Injection](#36-oci-image-compilation-and-host-ca-injection)
+  - [3.7 Host Filesystem Driver: `pkg/sentry/fsimpl/hostfs`](#37-host-filesystem-driver-pkgsentryfsimplhostfs)
+  - [3.8 Volume Filesystem Driver: `pkg/sentry/fsimpl/ext4lite`](#38-volume-filesystem-driver-pkgsentryfsimplext4lite)
+  - [3.9 Host Self-Lockdown and Security Model](#39-host-self-lockdown-and-security-model)
+  - [3.10 Optional Containerd Control Adapter](#310-optional-containerd-control-adapter)
+  - [3.11 Guest Kernel Interfaces for Docker Engine and Kubernetes](#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes)
+  - [3.12 State Shared Across Sandboxes in One Process](#312-state-shared-across-sandboxes-in-one-process)
+  - [3.13 Pre-Lockdown Checkpoint and Restore](#313-pre-lockdown-checkpoint-and-restore)
+  - [3.14 Android Host Runtime and Packaging](#314-android-host-runtime-and-packaging)
+  - [3.15 Sandbox Lifecycle](#315-sandbox-lifecycle)
+- [4. Verification and Tooling](#4-verification-and-tooling)
+  - [4.1 Test Architecture and Native-First Verification](#41-test-architecture-and-native-first-verification)
+  - [4.2 Continuous Integration Matrix](#42-continuous-integration-matrix)
+  - [4.3 Containerd Shim Verification](#43-containerd-shim-verification)
+  - [4.4 Embedded `internal/xsys/unix` Package](#44-embedded-internalxsysunix-package)
+  - [4.5 The gVisor Static Analyzers (`tools/gvisorlint`)](#45-the-gvisor-static-analyzers-toolsgvisorlint)
+  - [4.6 Native State Code Generator (`tools/gostateify`)](#46-native-state-code-generator-toolsgostateify)
+  - [4.7 Third-Party License Collector (`tools/licenses`)](#47-third-party-license-collector-toolslicenses)
+  - [4.8 Reproducible Builds](#48-reproducible-builds)
+<!-- toc:end -->
+
 ---
 
 ## 1. Executive Summary and System Scope
@@ -43,10 +82,10 @@ The repository builds standalone, embeddable, extension, shim, and Android deliv
 
 | Deliverable or Subsystem | Owning Packages | Component Specification |
 | :--- | :--- | :--- |
-| Standalone CLI (`rungvx`) | `cmd/rungvx`, `pkg/rungvx` | [`cli.md`](cli.md) |
-| Embeddable Go SDK & Control | `pkg/gvx`, `pkg/gvx/{control,shm,tuning,exttest}` | Section 3.13; [`control-protocol.md`](control-protocol.md) |
-| Extension Submodule (`ext/`) | `ext/cmd/rungvx`, `ext/extensions/gpu` | [`extensions-plan.md`](extensions-plan.md) |
-| Optional Containerd Control Shim | `cmd/containerd-shim-gvx-v2`, `internal/gvxshim` | Section 3.10 |
+| Standalone CLI (`rungvx`) | `cmd/rungvx`, `pkg/rungvx` | [`cli.md`](cli.md); [`components/rungvx.md`](components/rungvx.md) |
+| Embeddable Go SDK & Control | `pkg/gvx`, `pkg/gvx/{control,shm,tuning,exttest}` | [Section 3.15](#315-sandbox-lifecycle); [`components/sandbox.md`](components/sandbox.md); [`control-protocol.md`](control-protocol.md) |
+| Extension Submodule (`ext/`) | `ext/cmd/rungvx`, `ext/extensions/gpu` | [`components/gpu-extension.md`](components/gpu-extension.md); [`extensions-plan.md`](extensions-plan.md) |
+| Optional Containerd Control Shim | `cmd/containerd-shim-gvx-v2`, `internal/gvxshim` | [Section 3.10](#310-optional-containerd-control-adapter); [`components/containerd-shim.md`](components/containerd-shim.md) |
 | Android Library (`gvx-android.aar`) | `android/`, `tools/androidprobe` | [`components/android.md`](components/android.md) |
 | Hardware Hypervisor Backends | `pkg/sentry/platform/{whpx,hvf,hvcommon}` | [`components/hypervisors.md`](components/hypervisors.md) |
 | Windows and Linux `systrap` | `pkg/sentry/platform/systrap` | Section 3.3; [`systrap-windows.md`](systrap-windows.md) |
@@ -67,6 +106,9 @@ gvx/ (Tracks google/gvisor@go)
  ├── AGENTS.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, README.md, SECURITY.md, CHANGELOG.md
  ├── UPSTREAM_COMMIT                        # Pinned google/gvisor go-branch commit SHA
  ├── entitlements.plist                     # com.apple.security.hypervisor entitlement for macOS
+ ├── LICENSE, go.mod, go.sum, skills-lock.json  # License, module definition, and locked skill versions
+ ├── .github/                              # Workflows and the pull request template
+ ├── .agents/                              # Engineering skills referenced by AGENTS.md
  ├── android/                               # Android AAR library (dev.gfire.gvx.Gvx) and sample service
  ├── cmd/
  │   ├── rungvx/                            # Pure-Go CLI entrypoint (imports only pkg/rungvx)
@@ -76,6 +118,7 @@ gvx/ (Tracks google/gvisor@go)
  │   └── extensions/gpu/                    # Optional GPU Extension SPI plugin
  ├── docs/
  │   ├── architecture.md, cli.md, compatibility.md, control-protocol.md, glossary.md, troubleshooting.md
+ │   ├── environment.md, tunables.md, tier2-index.md
  │   ├── extensions-plan.md, systrap-windows.md, moonshots.md
  │   ├── components/                        # Standalone specifications per major subsystem
  │   ├── recipes/                           # Docker Engine and Kubernetes user recipes
@@ -95,13 +138,14 @@ gvx/ (Tracks google/gvisor@go)
  │       ├── platform/{whpx,hvf,hvcommon,kvm,systrap}/
  │       └── fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/
  ├── e2e/                                   # OS-agnostic black-box end-to-end suite
+ ├── runsc/, shim/, sandboxexec/, webhook/  # Upstream gVisor runtime sources, synced; rungvx links only runsc/boot/filter/config
  ├── scripts/                               # Build, signing, sync, lint, repro, pjdfstest, android, linux16k
- └── tools/                                 # upstream, gostateify, gvisorlint, licenses, androidprobe, shiminterop, snapshotimage
+ └── tools/                                 # upstream, gostateify, gvisorlint, checklocks, slimlink, licenses, androidprobe, shiminterop, snapshotimage, xdp
 ```
 
 ### 2.1 Layered Subsystem Map and Import Directionality
 
-Strict top-down import directionality keeps host OS bindings out of the pure-Go Sentry kernel. `tools/upstream` (`boundaries.go`, `VerifyBoundaries`) verifies this table in CI. Foundational types (`pkg/context`, `pkg/hostarch`, `pkg/usermem`, `pkg/sentry/memmap`) are permitted across platform and VFS interfaces; exceptions require registration in `boundaries.go`.
+Strict top-down import directionality keeps host OS bindings out of the pure-Go Sentry kernel. `tools/upstream` (`boundaries.go`, `VerifyBoundaries`) verifies these package imports in CI against the allowlists summarized below. Foundational types (`pkg/context`, `pkg/hostarch`, `pkg/usermem`, `pkg/sentry/memmap`) are permitted across platform and VFS interfaces; exceptions require registration in `boundaries.go`.
 
 | Package | Single Responsibility | Permitted Internal Imports | Forbidden Imports |
 | :--- | :--- | :--- | :--- |
@@ -110,9 +154,9 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `tools/shiminterop` | Isolated containerd `2.1.5` SDK interoperability tests. | None | Root runtime, `cmd/*`, `internal/*` |
 | `tools/gostateify` | Reflection-free `pkg/state` generator and drift checker. | `golang.org/x/tools/*` | Production `pkg/*`, `cmd/*`, `internal/*` |
 | `cmd/rungvx` | Thin pure-Go CLI entrypoint. | `pkg/rungvx` | `pkg/gvx/*`, `pkg/sentry/*`, `ext/*`, `WinHvPlatform.dll` |
-| `pkg/rungvx` | CLI subcommands and `CLIPlugin` runner. | `pkg/gvx`, `pkg/gvx/control`, `pkg/oci`, `gopkg.in/yaml.v3` | `pkg/sentry/*`, `pkg/gvx/exttest`, `pkg/hostlockdown/*`, `cmd/*`, `ext/*` |
+| `pkg/rungvx` | CLI subcommands and `CLIPlugin` runner. | `pkg/gvx`, `pkg/gvx/control`, `pkg/gvx/tuning`, `pkg/oci`, `gopkg.in/yaml.v3` | `pkg/sentry/*`, `pkg/gvx/exttest`, `pkg/hostlockdown/*`, `cmd/*`, `ext/*` |
 | `ext/` | Optional compile-time extension submodule. | `ext/*`, `pkg/gvx`, `pkg/gvx/shm`, `pkg/rungvx`, `pkg/sentry/fsimpl/sys`, `pkg/sentry/vfs`, `pkg/sentry/memmap` | `internal/*`, `pkg/hostlockdown/*`, `pkg/netbackend/*`, `pkg/sentry/kernel`, `pkg/sentry/platform/*`, `cmd/*` |
-| `pkg/gvx` | Orchestrates OCI, mounts, networking, lockdown, Sentry, and C/R. | `pkg/gvx/{control,shm}`, `pkg/oci`, `pkg/netbackend`, `pkg/hostlockdown`, `pkg/sentry/*`, `pkg/fd`, `pkg/state`, `pkg/tcpip/*` | `cmd/*`, `ext/*`, `pkg/rungvx/*`, `pkg/gvx/exttest`, `internal/gvxshim/*` |
+| `pkg/gvx` | Orchestrates OCI, mounts, networking, lockdown, Sentry, and C/R. | `pkg/gvx/{control,shm,tuning,hostcerts}`, `pkg/oci`, `pkg/netbackend`, `pkg/hostlockdown`, `pkg/sentry/*`, `pkg/fd`, `pkg/state`, `pkg/tcpip/*` | `cmd/*`, `ext/*`, `pkg/rungvx/*`, `pkg/gvx/exttest`, `internal/gvxshim/*` |
 | `pkg/gvx/shm` | Cross-OS imported shared-memory regions and byte quotas. | `pkg/context`, `pkg/errors/linuxerr`, `pkg/hostarch`, `pkg/safemem`, `pkg/sentry/memmap`, OS syscalls | `pkg/gvx`, `pkg/sentry/{kernel,vfs,platform}/*`, `cmd/*`, `ext/*` |
 | `pkg/gvx/exttest` | Narrow shared test helpers for `ext/e2e`. | `pkg/gvx`, `internal/{hvtest,systraptest,testimage}` | Production packages (`cmd/*`, `pkg/gvx`, `ext/*` production files) |
 | `pkg/gvx/control` | `gvx-ctrl/2` wire framing, auth, and capability policy. | `pkg/gvx/tuning`, `internal/xsys/unix`, `windows`, `zstd` | `pkg/gvx`, `pkg/sentry/*`, `cmd/*`, `pkg/hostlockdown` |
@@ -140,6 +184,19 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` (`< 4.5%` CI gate) | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
+[`tier2-index.md`](tier2-index.md) lists every non-test Tier 2 source file with its leading doc sentence. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 file. Re-run it after editing a file's leading doc comment. The `docs` workflow runs `-mode=index -check` and fails when the index is stale.
+
+`go run ./tools/upstream -mode=doccheck` verifies documentation references against the repository. The `docs` workflow runs it on every change and fails on each defect below:
+
+- A relative link, heading anchor, or inline repository path that does not resolve.
+- A bare Go or assembly filename matching no file in the repository.
+- Under a header such as ``Files in `directory` ``, a Go or assembly filename in that column missing from that directory. The header can also read `File in`, `File(s) in`, or `Registered in`.
+- Under the same header, a path entry in that column missing from that directory.
+- A `toc:begin` block omitting any level-2 or level-3 heading, or left unclosed at end of file.
+- An [`environment.md`](environment.md) row listing a file that omits its variable, or omitting a repository Go or script file that reads the variable.
+- An unlisted `GVX_*` variable read outside test code.
+- A code fence or HTML comment left unclosed at end of file.
+
 ![Upstream Synchronization Pipeline](assets/upstream-sync.svg)
 
 ### 2.3 Upstream Diff and Synchronization Procedure
@@ -150,10 +207,10 @@ Run `scripts/sync-upstream.sh` or the steps below to merge new commits from `goo
 > Do not hand-edit `*_linux.go` or unrecorded Tier 3 files. Unregistered edits cause merge conflicts and fail the CI audit gate. Register every Tier 3 rule in `tools/upstream/buildtag_allowlist.txt`.
 
 1. Verify the `upstream` remote targets `https://github.com/google/gvisor.git` and fetch `upstream go`.
-2. Merge `upstream/go` with `--no-commit` (or run `tools/upstream -mode=gitsync`).
+2. Merge `upstream/go` with `--no-commit`, or run `go run ./tools/upstream -mode=sync`.
 3. Regenerate state files with `./scripts/gostateify.sh`.
 4. Re-apply Tier 3 tags with `go run ./tools/upstream -mode=retag`.
-5. Run `./scripts/gostateify.sh -check` and `tools/upstream -mode=audit` to verify compliance.
+5. Run `./scripts/gostateify.sh -check` and `go run ./tools/upstream -mode=audit` to verify compliance.
 6. Update `UPSTREAM_COMMIT` and `tools/upstream/sync_manifest.json`, then compile all targets.
 
 ```bash
@@ -170,6 +227,18 @@ for t in windows/amd64 windows/arm64 darwin/arm64 linux/amd64 linux/arm64; do
 done
 ```
 
+`tools/upstream` provides these modes:
+
+| Mode | Role |
+| :--- | :--- |
+| `-mode=resolve` | Prints the latest `go`-branch commit and upstream release tag. |
+| `-mode=sync` | Merges `upstream/go` in a Git fork, or overlays the upstream commit archive onto a non-Git working tree. |
+| `-mode=retag` | Re-applies allowlisted build tags. |
+| `-mode=restore` | Reverts unallowlisted upstream edits, then re-applies allowlisted changes. |
+| `-mode=audit` | Compares the working tree against `UPSTREAM_COMMIT` and fails above the diff ceiling. |
+| `-mode=index` | Regenerates [`tier2-index.md`](tier2-index.md), or verifies it without writing when passed `-check`. |
+| `-mode=doccheck` | Verifies documentation links, anchors, repository paths, table entries, TOCs, and [`environment.md`](environment.md) rows. |
+
 ---
 
 ## 3. Subsystems and Cross-Cutting Contracts
@@ -180,7 +249,7 @@ Each major subsystem has a dedicated specification under [`components/`](compone
 
 `tools/upstream` widens build tags on allowlisted files to `linux || windows || darwin`, while Tier 2 siblings implement host primitives:
 
-| Package | Linux Primitive | Windows Sibling (`_windows.go`) | macOS Sibling (`_darwin.go`) |
+| Package | Linux Primitive | Windows Sibling (`*_windows.go`) | macOS Sibling (`*_darwin.go`) |
 | :--- | :--- | :--- | :--- |
 | `pkg/sync` | `SYS_FUTEX` | 64-shard table over `WaitOnAddress` / `WakeByAddress*` | `__ulock_wait` / `__ulock_wake` via `syscall6` |
 | `pkg/memutil` & `pgalloc` | `memfd_create`, `mmap`, `MADV_DONTNEED`, `FALLOC_FL_PUNCH_HOLE`, `mincore` | `VirtualAlloc` (`whpx`); `CreateFileMappingW`, `MEM_RESET`, `DiscardVirtualMemory`, `K32QueryWorkingSetEx` (`systrap`) | `mmap(MAP_ANON)`, `mach_vm_remap`, `MADV_ZERO` + `MADV_FREE_REUSABLE` (default) or 16 KiB `F_PUNCHHOLE` (`DiskBackedFile`), 4 KiB `darwinMincore` |
@@ -269,7 +338,7 @@ Linux `syscall` and `svc #0` traps preserve all general-purpose registers (excep
 
 ### 3.10 Optional Containerd Control Adapter
 
-`cmd/containerd-shim-gvx-v2` (`internal/gvxshim`) implements runtime identity `io.containerd.gvx.v2` for containerd Task v3 bootstrap and shutdown without importing `pkg/gvx` or launching guest workloads. It spawns a detached provisional child, emits JSON bootstrap version `3`, and bounds startup, handoff, drain, and cleanup to 5 seconds.
+`cmd/containerd-shim-gvx-v2` (`internal/gvxshim`) implements runtime identity `io.containerd.gvx.v2` for containerd Task v3 bootstrap and shutdown without importing `pkg/gvx` or launching guest workloads. It spawns a detached provisional child, emits JSON bootstrap version `3`, and bounds startup, handoff, drain, and cleanup to 5 seconds. Consult [`components/containerd-shim.md`](components/containerd-shim.md) for lifecycle details and the implementation map.
 
 | RPC | Response | State Transition |
 | :--- | :--- | :--- |
@@ -331,13 +400,34 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `manifest.json` | `pkg/gvx` (`CheckpointManifest` v1..v3) | JSON recording version (`1`..`3`), targets, `layer_digests`, `mounts`, `net_mode`, `eth0`, `memory_limit_bytes` (`1 MiB` max). |
 | `state.img` | `pkg/state/statefile`, `pkg/sentry/state` | 8-byte `"gVisorSF"` magic, `uint64` metadata length, and `compressio` stream holding `cpuid.FeatureSet` and `kernel.Kernel`. |
 | `pages.meta` | `pkg/sentry/pgalloc` | `uint64` length + `MemoryFileMetadataProto` + private metadata keyed by `ResourceID` (`256 MiB` or `131,072` chunks max). |
-| `pages.img` | `pkg/sentry/pgalloc`, `stateio` | Non-zero 4 KiB ranges scanned with `SEEK_DATA`/`SEEK_HOLE` via `AsyncMFLoader` (`2 * memoryLimit + 1 GiB` max). |
+| `pages.img` | `pkg/sentry/pgalloc`, `stateio` | Non-zero 4 KiB ranges scanned with `SEEK_DATA`/`SEEK_HOLE` via `AsyncMFLoader`, bounded by `restoreFileLimit` (see [`components/sandbox.md` Section 2.5](components/sandbox.md#25-restore-path)). |
 
 During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and WireGuard workers, captures `stackExtState`, stages unlinked `hostfs` files (`.gvx_tmp_*`), and commits `ext4lite` JBD2 journals. Post-pause failures resume the guest (except post-NIC-teardown `LeaveRunning: false`, exiting `137`). During restore, `gvx.Restore` checks manifest equality, opens backing handles before `hostlockdown.Apply()`, and rebinds mounts, stdio, and Netstack inside lockdown.
 
 ### 3.14 Android Host Runtime and Packaging
 
 `scripts/android/build-sdk.sh` compiles `cmd/rungvx` (`GOOS=android`, `CGO_ENABLED=1`) into `jni/arm64-v8a/librungvx.so` inside `gvx-android.aar` (`minSdkVersion 31`) so PackageManager extracts it under `apk_data_file`. `dev.gfire.gvx.Gvx` passes app-private `HOME`/`TMPDIR` and active `--host-dns` servers, while `android/sample` runs inside a `specialUse` foreground service. Consult [`components/android.md`](components/android.md) for `MFD_EXEC`, 16 KiB sub-blocks, and the 32-process ceiling.
+
+### 3.15 Sandbox Lifecycle
+
+`pkg/gvx` initializes these subsystems so every host handle opens before `hostlockdown.Apply()` seals the process. This table summarizes the resource-opening stages defined in [`components/sandbox.md` Section 2](components/sandbox.md#2-design-and-invariants). Steps that open no host resource (such as host-identity capture and CPU-profile selection) appear only there.
+
+> [!IMPORTANT]
+> Open any new host resource in `New` or `Restore` before the lockdown stage. Resources opened afterward fail under active lockdown. See [`components/sandbox.md` Section 2.1](components/sandbox.md#21-lifecycle-of-a-fresh-sandbox-new) for `New` steps and [Section 2.5](components/sandbox.md#25-restore-path) for `Restore` differences.
+
+| Stage | Owner | Host Resources Opened or Bound |
+| :--- | :--- | :--- |
+| Configuration | `Config.normalize` | None. An invalid configuration fails before any handle opens. |
+| Host certificates | `hostcerts.Collect` | Host trust stores, when `Config.HostCACerts` is set. |
+| Platform | `openPlatform` | Hypervisor partition or `systrap` stub host. |
+| Extensions | `openExtensions` | Helper processes and shared-memory importer. |
+| Image | `initOCILayers` | One read-only handle per EROFS layer. |
+| Mounts | `openMounts` | `hostfs` workspaces and `ext4lite` images. |
+| Network | `initNetstack` | Published port listeners and the WireGuard UDP socket. |
+| Memory and checkpoints | `createKernelMemoryFile`, `openCheckpointBundleFiles` | Backing memory file and checkpoint bundle files. |
+| Lockdown | `hostlockdown.Apply` | None. The host OS rejects every later handle. |
+| Guest | `Sandbox.Run` | None. The kernel mounts the handles above and starts PID 1. |
+| Teardown | `Sandbox.Close` | Releases the handles in dependency order; the platform closes before the memory files and the mounts. |
 
 ---
 
@@ -362,12 +452,13 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 | Workflow / Job | Runner | Verified Scope |
 | :--- | :--- | :--- |
 | `ci.yml` (`audit`, `build, vet, and lint`) | `ubuntu-24.04` | `gofmt`, 5-target + `android/arm64` builds, `go vet`, `gostateify -check`, `tools/licenses -check`, `gvisorlint`, `tools/upstream -max-ratio=0.045`, consumer module check. |
-| `ci.yml` (`test linux/*`, `repro`, `dind-build`, `snapshot-image`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build, snapshot image restore in Docker. |
+| `docs.yml` (`docs`) | `ubuntu-24.04` | Tier 2 index check, documentation reference check, third-party license check, and documentation tests. Runs on every change because `ci.yml` skips documentation-only changes. |
+| `ci.yml` (`test linux/*`, `repro`, `dind-build`, `snapshot-image`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, required `linux/amd64` KVM `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build, snapshot image restore in Docker. |
 | `ci.yml` (`test darwin/arm64`, `windows/*`) | `macos-26`, `windows-latest`, `windows-11-arm` | Signed owned tests (`codesign-exec.sh`), real `whpx` + `winsystrap` (`windows/amd64`), `winsystrap` + shim (`windows/arm64`). |
 | `ext.yml` (`build`, `test-*`) | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26`, `windows-latest` | Cross-compiles, vets, tests (`-race` and `CGO_ENABLED=0`), and repro-verifies `ext/` with `-tags ext_gpu` and `-tags ext_all`. |
 | `android.yml`, `linux16k.yml` | `ubuntu-24.04` (KVM), `ubuntu-24.04-arm` (QEMU) | Android 16 emulator smoke + APK launch; Debian trixie `arm64-16k` QEMU suite. |
 | `pjdfstest.yml`, `e2e-images.yml` | Linux & Windows runners | POSIX `pjdfstest` against `known-failures.txt`; weekly real-registry Docker and K3s gates. |
-| `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 7-archive SLSA-attested releases and the `ghcr.io` runtime image. |
+| `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 9-archive SLSA-attested releases and the `ghcr.io` runtime image. |
 
 Hosted macOS runners cannot execute nested VMs (`GVX_ALLOW_NO_HYPERVISOR=1`), so physical Apple Silicon hosts verify `hvf` and macOS `pjdfstest`.
 

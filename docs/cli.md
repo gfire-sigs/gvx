@@ -6,6 +6,57 @@ The CLI compiles image layers into read-only EROFS files, opens all host mounts 
 
 Consult [`architecture.md`](architecture.md) for system internals, [`compatibility.md`](compatibility.md) for workload status, and [`troubleshooting.md`](troubleshooting.md) for failure diagnosis.
 
+## Contents
+
+<!-- toc:begin -->
+- [1. Execution Model](#1-execution-model)
+- [2. Subcommand Overview](#2-subcommand-overview)
+  - [2.1 Sandbox Lifecycle](#21-sandbox-lifecycle)
+  - [2.2 Live Control, Inspection, and Checkpointing](#22-live-control-inspection-and-checkpointing)
+  - [2.3 Images and Registries](#23-images-and-registries)
+  - [2.4 Filesystems, Volumes, and Networking](#24-filesystems-volumes-and-networking)
+  - [2.5 System, Diagnostics, and Licensing](#25-system-diagnostics-and-licensing)
+- [3. `rungvx run`](#3-rungvx-run)
+  - [Recommended Flag Spellings for Engine vs. Architecture](#recommended-flag-spellings-for-engine-vs-architecture)
+  - [3.1 Docker-Compatible Flags](#31-docker-compatible-flags)
+  - [3.2 `gvx`-Specific Flags](#32-gvx-specific-flags)
+  - [3.3 Tunables](#33-tunables)
+- [4. Operational Semantics of `run`](#4-operational-semantics-of-run)
+  - [4.1 Command and Environment](#41-command-and-environment)
+  - [4.2 User and Permissions](#42-user-and-permissions)
+  - [4.3 Hostname](#43-hostname)
+  - [4.4 Mounts and Volumes](#44-mounts-and-volumes)
+  - [4.5 Resource Limits](#45-resource-limits)
+  - [4.6 Guest Kernel Environment](#46-guest-kernel-environment)
+  - [4.7 Published Ports](#47-published-ports)
+  - [4.8 Raw Sockets, Netfilter, and `conntrack`](#48-raw-sockets-netfilter-and-conntrack)
+  - [4.9 Failures and Diagnostics](#49-failures-and-diagnostics)
+  - [4.10 Host Root Certificates](#410-host-root-certificates)
+  - [4.11 Checkpoint and Restore](#411-checkpoint-and-restore)
+  - [4.12 Control Socket Subcommands](#412-control-socket-subcommands)
+  - [4.13 NAT Bandwidth Limits](#413-nat-bandwidth-limits)
+  - [4.14 Host NAT Policy](#414-host-nat-policy)
+  - [4.15 GPU Extension (`-tags ext_gpu`)](#415-gpu-extension--tags-ext_gpu)
+  - [4.16 CPU Profiles (`--cpu-profile`)](#416-cpu-profiles---cpu-profile)
+- [5. Images, Registries, and Host DNS](#5-images-registries-and-host-dns)
+  - [5.1 Pull Policy](#51-pull-policy)
+  - [5.2 Host DNS Servers](#52-host-dns-servers)
+- [6. Storage, System, and Shell Completion Commands](#6-storage-system-and-shell-completion-commands)
+  - [6.1 Image Store (`rungvx image`)](#61-image-store-rungvx-image)
+  - [6.2 Named Volumes (`rungvx volume`)](#62-named-volumes-rungvx-volume)
+  - [6.3 System Diagnostics (`rungvx system`) and Templates](#63-system-diagnostics-rungvx-system-and-templates)
+  - [6.4 Shell Completion](#64-shell-completion)
+- [7. Summary of Differences from Docker](#7-summary-of-differences-from-docker)
+- [8. Compact Command Examples](#8-compact-command-examples)
+- [9. `rungvx license`](#9-rungvx-license)
+- [10. `rungvx version`](#10-rungvx-version)
+- [11. Nested Execution](#11-nested-execution)
+  - [11.1 `rungvx` Inside `rungvx`](#111-rungvx-inside-rungvx)
+  - [11.2 `rungvx` Inside Docker with Upstream `runsc`](#112-rungvx-inside-docker-with-upstream-runsc)
+  - [11.3 Nested Limits](#113-nested-limits)
+- [12. Android Operation](#12-android-operation)
+<!-- toc:end -->
+
 ---
 
 ## 1. Execution Model
@@ -105,7 +156,7 @@ Inspect flags for any subcommand with `rungvx COMMAND --help`.
 
 ## 3. `rungvx run`
 
-The synopsis is `rungvx run [flags] IMAGE [COMMAND [ARG...]]`. The first positional argument names the OCI image; trailing arguments replace `Cmd` while keeping `Entrypoint`. To run a Linux ELF64 binary directly, invoke `rungvx run [flags] -bin=ELF [ARG...]`, where trailing arguments form its `argv`.
+The synopsis is `rungvx run [flags] IMAGE [COMMAND [ARG...]]`. The first positional argument names the OCI image; trailing arguments replace `Cmd` while keeping `Entrypoint`. To run a Linux ELF64 binary directly, invoke `rungvx run [flags] -bin=ELF [ARG...]`, where trailing arguments form its `argv`. [`components/rungvx.md`](components/rungvx.md) maps each flag to its target `gvx.Config` fields.
 
 ### Recommended Flag Spellings for Engine vs. Architecture
 
@@ -197,70 +248,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 
 ### 3.3 Tunables
 
-Tunables configure host-side ceilings and timeouts for which Linux defines no guest `sysctl`. Guest kernel settings continue to use `sysctl`, `/sys/module`, and netlink. One central registry in `pkg/gvx/tuning` drives `gvx.Config.Tuning`, `--tune`, `--tune-file`, `rungvx tune list`, and the reference table below.
-
-Durations follow Go syntax (`250ms`, `30s`); sizes accept byte counts or binary suffixes (`64MiB`). Invalid keys, malformed values, or out-of-range settings fail immediately with the valid range.
-
-1. Run `rungvx tune list` to list every key, default, and range.
-2. Pass `--tune net.nat.mtu=9000` (repeatable) or `--tune-file FILE` with JSON.
-3. Supply `--tune` to `rungvx pull` or `rungvx load` when adjusting `oci.*` limits.
-
-`TestDocsMatchRegistry` in `pkg/gvx/tuning` checks synchronization between the registry and the table below. After editing `pkg/gvx/tuning`, regenerate the table with `go test ./pkg/gvx/tuning -run TestDocsMatchRegistry -update`.
-
-<!-- tuning:begin -->
-| Key | Type | Default | Range | Unit | Description |
-| :--- | :--- | ---: | :--- | :--- | :--- |
-| `net.nat.mtu` | int | 1500 | 68 to 65535 | bytes | MTU of eth0 in the nat network mode at the start of the guest. |
-| `net.nat.udp_sessions` | int | 512 | 1 to 1048576 | sessions | Number of guest UDP flows that the NAT relays at once; a new flow ends the oldest one. |
-| `net.udp.idle_timeout` | duration | 30s | 10ms to 24h | time | Time without a datagram in either direction after which the NAT or a published UDP port ends a session. |
-| `net.nat.dial_timeout` | duration | 10s | 100ms to 10m | time | Time that the NAT waits for a host TCP connection before it refuses the guest connection. |
-| `net.nat.syn_backlog` | int | 1024 | 1 to 1048576 | connections | Number of guest TCP connection requests that the NAT holds while it dials the host. |
-| `net.dns.timeout` | duration | 4s | 100ms to 1m | time | Time that the DNS relay at 10.0.2.3 waits for a guest query, a host lookup, and a reply. |
-| `net.dns.upstream_timeout` | duration | 2s | 100ms to 1m | time | Time that one exchange of the DNS relay with one host DNS server may take. |
-| `net.forward.udp_sessions` | int | 1024 | 1 to 1048576 | sessions | Number of host client sessions that one published UDP port relays at once. |
-| `net.forward.guest_dial_window` | duration | 3s | 10ms to 10m | time | Time that a published TCP port waits for the guest to listen before it closes the host client. |
-| `net.forward.guest_dial_interval` | duration | 15ms | 1ms to 10s | time | Pause between two attempts of a published TCP port to reach the guest listener. |
-| `net.forward.max_port_range` | int | 1024 | 1 to 65535 | ports | Largest number of ports in one range of a publish specification, such as 30000-32767. |
-| `net.forward.max_dynamic_ports` | int | 64 | 1 to 256 | ports | Largest number of host loopback ports that auto-publish opens at once. |
-| `net.forward.dynamic_poll_interval` | duration | 200ms | 20ms to 10s | time | Pause between two scans of guest listeners and iptables NAT rules when auto-publish is on. |
-| `net.wg.queue_length` | int | 512 | 1 to 1048576 | packets | Number of packets that the eth0 queue holds in the wg network mode. |
-| `net.wg.resolve_timeout` | duration | 10s | 100ms to 10m | time | Time that the sandbox waits to resolve the host name of the WireGuard peer endpoint. |
-| `net.link.queue_length` | int | 512 | 16 to 65536 | packets | Number of packets that the eth0 queue holds in the link network mode. |
-| `memory.guard.poll_interval` | duration | 5ms | 1ms to 10s | time | Time between two readings of the guest memory use when the sandbox has a memory limit. |
-| `memory.guard.host_poll_interval` | duration | 500ms | 1ms to 10s | time | Time between two readings of the guest memory use when the limit is the RAM of the host. |
-| `memory.cgroup.poll_interval` | duration | 5ms | 1ms to 10s | time | Shortest time between two checks of memory.max while a cgroup uses half of its limit. |
-| `memory.cgroup.idle_poll_interval` | duration | 25ms | 1ms to 10s | time | Time between two checks of memory.max while every limited cgroup uses less than half of its limit. |
-| `memory.cgroup.scan_ratio` | int | 4 | 1 to 1000 | ratio | The checks of memory.max use at most one over this number of a CPU. |
-| `kernel.log_buf_len` | size | 128KiB | 4KiB to 2GiB | bytes | Size of the guest kernel log ring that /dev/kmsg and dmesg read, rounded up to a power of two. |
-| `oci.max_json_bytes` | size | 8MiB | 64KiB to 1GiB | bytes | Largest index, manifest, or config body that a pull accepts. |
-| `oci.max_blob_bytes` | size | 32GiB | 1MiB to 1TiB | bytes | Largest compressed layer that a pull accepts. |
-| `oci.max_layer_bytes` | size | 64GiB | 1MiB to 1TiB | bytes | Largest decompressed tar stream of one layer. |
-| `oci.max_image_bytes` | size | 128GiB | 1MiB to 1TiB | bytes | Largest sum of the decompressed layers of one image. |
-| `oci.max_entry_bytes` | size | 32GiB | 1KiB to 1TiB | bytes | Largest regular file in a layer. |
-| `oci.max_entries` | int | 2000000 | 1 to 1099511627776 | entries | Largest number of tar entries in one layer. |
-| `oci.max_archive_entries` | int | 1000000 | 1 to 1099511627776 | entries | Largest number of members in an image archive. |
-| `oci.max_zstd_window_bytes` | size | 128MiB | 1MiB to 16GiB | bytes | Largest zstd window that a layer may ask for; the decoder allocates this much memory. |
-| `oci.registry_idle_timeout` | duration | 1m | 1s to 24h | time | Time that a registry request may go without data before the pull fails. |
-| `fs.image_volume.max_count` | int | 64 | 1 to 1024 | volumes | Largest number of Config.Volumes paths from an OCI image auto-mounted as tmpfs at boot. |
-| `fs.image_volume.max_copy_bytes` | size | 512MiB | 1KiB to 64GiB | bytes | Largest total byte size copied from image layers into auto-mounted OCI volumes at boot (capped at half of --memory when smaller). |
-| `fs.image_volume.max_copy_entries` | int | 100000 | 1 to 10000000 | entries | Largest total entry count copied from image layers into auto-mounted OCI volumes at boot. |
-| `control.max_connections` | int | 64 | 1 to 1024 | connections | Largest number of concurrent client connections accepted on the control socket. |
-| `control.max_exec_sessions` | int | 32 | 1 to 512 | sessions | Largest number of concurrent exec sessions running in one sandbox. |
-| `control.handshake_timeout` | duration | 10s | 100ms to 5m | time | Time allowed for a control client to complete the initial handshake. |
-| `control.max_frame_bytes` | size | 256KiB | 16KiB to 4MiB | bytes | Largest payload frame accepted on the control socket. |
-<!-- tuning:end -->
-
-`kernel.log_buf_len` rounds up to a power of two and drops oldest records when full. Guest processes adjust log policy through `/proc/sys/kernel/printk_devkmsg` (`on`, `off`, `ratelimit`), `dmesg_restrict`, and `printk`.
-
-`net.nat.mtu` sets the initial NAT `eth0` MTU; WireGuard mode reads `MTU` from `[Interface]` (default `1420`). Dropping a link MTU below `1280` strips its IPv6 addresses and routes until raised again. Changing MTU inside the guest requires `CAP_NET_ADMIN` (`ip link set dev eth0 mtu 1400` or `ifconfig eth0 mtu 1400`).
-
-| Guest Link | Permitted MTU Range |
-| :--- | :--- |
-| `eth0` (NAT mode) | `68` to `65535` |
-| `eth0` (WireGuard mode, Linux and macOS) | `68` to `65503` |
-| `eth0` (WireGuard mode, Windows) | `68` to `1984` |
-| Guest `veth` or `bridge` | `68` to `65535` |
-| `lo` | Accepts request and retains `65536` |
+Tunables configure host-side ceilings and timeouts for which Linux defines no guest `sysctl`. [`tunables.md`](tunables.md) lists every key, type, default, and range, and documents `--tune`, `--tune-file`, and `rungvx tune list`.
 
 ---
 
@@ -327,7 +315,7 @@ Supported matches include `addrtype`, `comment`, `conntrack`, `icmp`, `icmp6`, `
 
 `--backend=auto` selects `hvf` on macOS, `whpx` on Windows, and `systrap` on Android. On 4 KiB bare-metal Linux with usable `/dev/kvm`, `auto` selects `kvm`; inside a VM, on 16 KiB hosts, or without `/dev/kvm`, it selects `systrap` silently. A KVM start failure on an eligible host falls back to `systrap` with a warning. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
 
-`rungvx` distinguishes two exit code `137` causes: exceeding `--memory` prints a memory-limit message, while engine failures print `the execution engine stopped the guest` (`ErrEngineFault`). Set `GVX_DEBUG_LOG=1` (or `2`), `GVX_STRACE=1`, or `GVX_SYSTRAP_TRACE=1..4` for traces (see [`troubleshooting.md`](troubleshooting.md)).
+`rungvx` distinguishes two exit code `137` causes: exceeding `--memory` prints a memory-limit message, while engine failures print `the execution engine stopped the guest` (`ErrEngineFault`). Set `GVX_DEBUG_LOG=1` (or `2`), `GVX_STRACE=1`, or `GVX_SYSTRAP_TRACE=1..4` for traces (see [`troubleshooting.md`](troubleshooting.md)). [`environment.md`](environment.md) lists each variable with the files that read it.
 
 ### 4.10 Host Root Certificates
 
@@ -424,6 +412,8 @@ Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongs
 | **Checkpointing** | Refuses `-checkpoint-dir`, `rungvx restore`, and control-socket checkpoints. Other control subcommands stay active. |
 | **Memory cap** | Defaults to the smaller of 4 GiB and 25% of host RAM; override with `-gpu-memory-limit`. |
 | **Renderer exit** | Returns I/O errors to guest GPU calls without restarting the worker. |
+
+[`components/gpu-extension.md`](components/gpu-extension.md) maps the extension to its files.
 
 ### 4.16 CPU Profiles (`--cpu-profile`)
 
