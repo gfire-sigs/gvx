@@ -109,19 +109,19 @@ func (c *countingHost) syscalls() int {
 	return n
 }
 
-// listings counts the directory listings, by path and through a pinned handle.
+// listings counts typed directory listings, by path and through a pinned handle.
 func (c *countingHost) listings() int {
 	return c.got("readDir") + c.got("readDirAt")
 }
 
-// Listings counts the directory listings, by path and through a pinned handle.
+// Listings counts typed directory listings, by path and through a pinned handle.
 func (c *countingHost) Listings() int { return c.listings() }
 
 // pathCalls names the counted calls that take a workspace path.
 var pathCalls = map[string]bool{
 	"open": true, "openDir": true, "lstat": true, "mkdir": true, "unlink": true,
 	"rmdir": true, "rename": true, "link": true, "readlink": true, "readDir": true,
-	"syncDir": true, "chtimes": true,
+	"readDirNames": true, "syncDir": true, "chtimes": true,
 }
 
 func (c *countingHost) got(name string) int {
@@ -227,6 +227,11 @@ func (c *countingHost) readDir(rel string) ([]hostDirEntry, error) {
 	return c.hostBackend.readDir(rel)
 }
 
+func (c *countingHost) readDirNames(rel string) ([]string, error) {
+	c.countPath("readDirNames", rel)
+	return c.hostBackend.readDirNames(rel)
+}
+
 func (c *countingHost) syncDir(rel string) error {
 	c.countPath("syncDir", rel)
 	return c.hostBackend.syncDir(rel)
@@ -269,6 +274,11 @@ func (c *countingHost) fstatDir(dir hostDirHandle) (hostInfo, error) {
 func (c *countingHost) lstatAt(dir hostDirHandle, name string) (hostInfo, error) {
 	c.count("lstatAt")
 	return c.hostBackend.lstatAt(dir, name)
+}
+
+func (c *countingHost) lstatAtCached(dir hostDirHandle, name string) (hostInfo, error) {
+	c.count("lstatAtCached")
+	return c.hostBackend.lstatAtCached(dir, name)
 }
 
 func (c *countingHost) openChildAt(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, error) {

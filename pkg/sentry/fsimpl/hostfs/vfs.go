@@ -99,7 +99,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	hfs.vfsfs.Init(vfsObj, fsType, hfs)
 	hfs.mu.Lock()
-	hfs.root = hfs.newDentryLocked(nil, "", ".", hfs.inodeForLocked(rootEntry, "."))
+	hfs.root = hfs.newDentryLocked(nil, "", ".", hfs.inodeForLocked(rootEntry, ".", true))
 	// One reference for the filesystem and one for the mount.
 	hfs.root.refs.Add(1)
 	hfs.mu.Unlock()
@@ -316,6 +316,12 @@ type inode struct {
 	negUntil    int64               `state:"nosave"`
 	negEpoch    uint64              `state:"nosave"`
 
+	// createFirst is set on a directory when the last O_CREAT open in it
+	// created a new file, and cleared when a create-first attempt found the
+	// name taken. While it is set, an O_CREAT open of an uncached name tries
+	// the host create before any lookup. Protected by fs.mu.
+	createFirst bool `state:"nosave"`
+
 	// wmu serialises writes so that O_APPEND is atomic.
 	wmu sync.Mutex `state:"nosave"`
 
@@ -390,6 +396,14 @@ func (i *inode) markDataChanged() {
 	i.attrMu.Unlock()
 }
 
+// noteChildrenChanged records that the guest added or removed a name in this
+// directory. The size, link count and times of the host directory changed;
+// its identity, mode and owner did not, so a path walk through it still needs
+// no host call while identityFresh holds.
+func (i *inode) noteChildrenChanged() {
+	i.markDataChanged()
+}
+
 // invalidateMeta marks cur as stale.
 func (i *inode) invalidateMeta() {
 	i.attrMu.Lock()
@@ -406,8 +420,12 @@ func (i *inode) beginMeta() uint64 {
 }
 
 // commitMeta stores e and marks it valid until the given time, unless a
-// mutation invalidated the inode after beginMeta returned seq.
+// mutation invalidated the inode after beginMeta returned seq. A zero until
+// represents unsynced attributes and is never committed.
 func (i *inode) commitMeta(e entry, seq uint64, until int64) {
+	if until == 0 {
+		return
+	}
 	epoch := i.fs.ws.metaEpoch.Load()
 	i.attrMu.Lock()
 	i.cur = e
@@ -631,8 +649,9 @@ func virtualInoFor(rel string) uint64 {
 }
 
 // inodeForLocked returns the inode for e, creating it when no dentry names
-// the host file yet.
-func (fs *filesystem) inodeForLocked(e entry, rel string) *inode {
+// the host file yet. When updateExisting is false (for example an unsynced
+// client-cache lookup), an existing live inode keeps its current attributes.
+func (fs *filesystem) inodeForLocked(e entry, rel string, updateExisting bool) *inode {
 	// Symbolic links do not share file data, locks, or mappings, and keeping
 	// one inode per symlink dentry prevents a demotion from mutating a
 	// pre-existing hard-linked sibling symlink.
@@ -640,7 +659,9 @@ func (fs *filesystem) inodeForLocked(e entry, rel string) *inode {
 		// An unlinked inode never names a file of the host again. The host
 		// can reuse its inode number once nothing holds the file open.
 		if ino, ok := fs.inodes[e.info.id]; ok && ino.kind == e.info.kind && !ino.unlinked.Load() {
-			ino.update(e)
+			if updateExisting {
+				ino.update(e)
+			}
 			return ino
 		}
 	}

@@ -21,15 +21,15 @@ import "testing"
 // system call for each path component, and a pinned call counts one. See
 // countingHost.syscalls.
 var syscallBudget = map[string]int{
-	"create small file at depth 5":    5,
+	"create small file at depth 5":    4,
 	"stat warm at depth 5":            0,
 	"readdir and stat of 100 entries": 1,
 	"rename at depth 5":               8,
 	"chmod at depth 5":                2,
 	"utimens at depth 5":              3,
-	"hard link at depth 5":            7,
-	"symlink at depth 5":              3,
-	"append 4 KiB and fsync":          5,
+	"hard link at depth 5":            6,
+	"symlink at depth 5":              2,
+	"append 4 KiB and fsync":          4,
 }
 
 // TestOperationsStayWithinHostCallBudget bounds the host system calls of each
@@ -64,12 +64,12 @@ func TestOperationsStayWithinHostCallBudget(t *testing.T) {
 // the steady budget leaves out. A change that adds a call to the cold path, as
 // a check of the table against the host would, fails here.
 var firstTouchBudget = map[string]int{
-	"create small file at depth 5": 6,
-	"rename at depth 5":            11,
-	"chmod at depth 5":             7,
-	"utimens at depth 5":           9,
-	"hard link at depth 5":         10,
-	"symlink at depth 5":           4,
+	"create small file at depth 5": 5,
+	"rename at depth 5":            9,
+	"chmod at depth 5":             5,
+	"utimens at depth 5":           6,
+	"hard link at depth 5":         8,
+	"symlink at depth 5":           3,
 	"append 4 KiB and fsync":       15,
 }
 

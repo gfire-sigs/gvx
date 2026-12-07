@@ -236,6 +236,14 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 			seccomp.MaskedEqual(unix.S_ISUID, 0),
 			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW),
 		})
+		// hostfs may stat entries in PermHost mode with AT_STATX_DONT_SYNC so
+		// NFS can answer from the client attribute cache.
+		rules.Add(unix.SYS_STATX, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT | unix.AT_STATX_DONT_SYNC),
+			seccomp.EqualTo(unix.STATX_BASIC_STATS | unix.STATX_BTIME),
+		})
 	}
 	if volumes && !hostDirs {
 		// An ext4lite volume holds an exclusive lock on its image file. The

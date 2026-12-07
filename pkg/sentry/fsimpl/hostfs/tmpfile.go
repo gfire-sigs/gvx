@@ -307,7 +307,7 @@ func (d *dentry) tmpOf() *tmpFile {
 // named file keeps a reference on its directory until the file dies or gets a
 // name.
 func (fs *filesystem) newTmpDentryLocked(e entry, t *tmpFile) *dentry {
-	ino := fs.inodeForLocked(e, ".")
+	ino := fs.inodeForLocked(e, ".", true)
 	ino.tmp = t
 	ino.tmpNamed.Store(t.named())
 	ino.unlinked.Store(true)
@@ -358,7 +358,7 @@ func (fs *filesystem) openTmpfile(ctx context.Context, rp *vfs.ResolvingPath, op
 	if err != nil {
 		return nil, translateHostError(err)
 	}
-	parent.inode.invalidateMeta()
+	parent.inode.noteChildrenChanged()
 	t := &tmpFile{leaf: leaf, linkable: opts.Flags&linux.O_EXCL == 0}
 	if leaf != "" {
 		t.parent = parent
