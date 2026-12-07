@@ -189,6 +189,8 @@ Calico replaces Flannel and enforces `NetworkPolicy` using VXLAN encapsulation a
 
 ## 5. Reference: Verified Behavior and Known Limits
 
+Verified clusters reach `Ready` and pass pod networking checks; Calico verification is limited to VXLAN with legacy `iptables`, excluding eBPF and BGP.
+
 ### 5.1 Verified Single-Node Behavior
 
 `TestE2EK3sSingleNode`, `TestE2EK3sNetworkPolicy`, and `TestE2EK3sCalico` verify single-node `k3s`, built-in `kube-router` policies, and Calico VXLAN.

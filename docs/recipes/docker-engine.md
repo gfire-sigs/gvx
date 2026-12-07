@@ -155,6 +155,8 @@ If only `dockerd` pulls from a private registry, steps 2 through 4 are unnecessa
 
 ## 7. Reference and Known Limits
 
+`ext4lite` persists Docker state; Sentry enforces memory and CPU limits through polling and quotas, but `io.max`, `io.weight`, and `cpu.weight` remain unenforced.
+
 ### 7.1 Storage Options
 
 `dockerd` supports three backing stores under `gvx`, all compatible with Docker's `overlayfs` driver. Times below reflect single runs on an Apple M1 host using `hvf`.

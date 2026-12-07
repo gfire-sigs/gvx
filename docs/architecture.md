@@ -341,6 +341,8 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ## 4. Implementation History, Verification, and Tooling
 
+Verification runs native guest workloads under host lockdown and audits every host-specific edit against the upstream isolation boundary.
+
 ### 4.1 Test Architecture and Native-First Verification
 
 Verification spans three test layers from single-package invariants to full OS-agnostic guest workloads:

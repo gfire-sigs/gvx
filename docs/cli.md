@@ -266,6 +266,8 @@ Durations follow Go syntax (`250ms`, `30s`); sizes accept byte counts or binary 
 
 ## 4. Operational Semantics of `run`
 
+`rungvx run` opens configured host handles and listeners before lockdown; `rungvx restore` validates the saved mounts, backend, and network mode before reapplying it.
+
 ### 4.1 Command and Environment
 
 Guest `argv` concatenates `Entrypoint` and `Cmd`, with CLI flags overriding image defaults. Passing `--entrypoint` discards image `Cmd`, matching Docker. Environment variables apply in order: image `Env`, `--env-file`, then `-e`. Default `PATH`, `HOME`, and `HOSTNAME` populate when absent, and `-t` adds `TERM=xterm`.

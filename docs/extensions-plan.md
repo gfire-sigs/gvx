@@ -131,6 +131,8 @@ Every Go build of `rungvx` compiles with `CGO_ENABLED=0`. Builders pass Go build
 
 ## 3. Unified CLI Identity (`rungvx`) and Nginx-Style Version Output (Descriptive Module)
 
+Every build is named `rungvx`; `rungvx version` reports its build tags and compiled extensions so operators can distinguish artifacts.
+
 ### 3.1 Rename Scope and Minimal Exported Surface
 
 `cmd/rungvx` is the only CLI entrypoint. `pkg/rungvx` exports only four symbols: `Main(args []string) int`, `MainWithPlugins(args []string, plugins ...CLIPlugin) int`, `CLIPlugin`, and `BuildInfoOptions`. All subcommand handlers remain unexported inside `pkg/rungvx`.
