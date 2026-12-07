@@ -801,6 +801,9 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 		if old.isDir() {
 			return linuxerr.EPERM
 		}
+		if err := old.checkLinkPermissions(rp.Credentials()); err != nil {
+			return err
+		}
 		if err := old.copyUpLocked(ctx); err != nil {
 			return err
 		}
@@ -816,7 +819,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			}
 		}
 		createCreds := parent.credsForCreate(rp.Credentials(), parent.isSGIDSet())
-		if err := vfsObj.LinkAt(ctx, createCreds, &vfs.PathOperation{
+		if err := vfsObj.LinkAt(old.scratchUpperCtx(ctx), createCreds, &vfs.PathOperation{
 			Root:  old.upperVD,
 			Start: old.upperVD,
 		}, &newpop); err != nil {
@@ -1071,9 +1074,13 @@ func (d *dentry) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath
 	}
 	defer rp.Mount().EndWrite()
 	if opts.Flags&linux.O_TRUNC != 0 {
-		return d.copyUpForTruncateLocked(ctx)
+		if err := d.copyUpForTruncateLocked(ctx); err != nil {
+			return err
+		}
+	} else if err := d.copyUpForWriteLocked(ctx); err != nil {
+		return err
 	}
-	return d.copyUpForWriteLocked(ctx)
+	return d.scratchClearPrivsOnWriteOpen(ctx, rp.Credentials())
 }
 
 // Preconditions: If vfs.AccessTypesForOpenFlags(opts).MayWrite() and d is not a
@@ -1147,10 +1154,11 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
 		}
 	}
 	// Create the file on the upper layer, and get an FD representing it.
-	createCreds := parent.credsForCreate(creds, parent.isSGIDSet())
+	sgidSet := parent.isSGIDSet()
+	createCreds := parent.credsForCreate(creds, sgidSet)
 	upperFD, err := vfsObj.OpenAt(ctx, createCreds, &pop, &vfs.OpenOptions{
 		Flags: opts.Flags&^vfs.FileCreationFlags | linux.O_CREAT | linux.O_EXCL,
-		Mode:  opts.Mode,
+		Mode:  parent.scratchCreateMode(creds, opts.Mode, sgidSet),
 	})
 	if err != nil {
 		if haveUpperWhiteout {

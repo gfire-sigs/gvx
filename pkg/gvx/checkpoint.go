@@ -322,6 +322,10 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 				label = cmp.Or(sm.VolumeName, sm.hostPath)
 			}
 		case MountOverlay:
+			if sm.ReadOnly && !sm.backingReadOnly {
+				ro := sm.backingReadOnly
+				backingReadOnly = &ro
+			}
 			if sm.workspace != nil {
 				if sm.upperVolume != nil {
 					kind = "overlay:hostfs:ext4lite"

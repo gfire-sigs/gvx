@@ -97,11 +97,10 @@ type FilesystemOptions struct {
 	// them to the number of its disk (see dirdev_xplat.go).
 	DirDevMajor, DirDevMinor uint32
 
-	// Scratch makes the overlay a private scratch area: write permission is
-	// granted on every file and directory, and the sticky bit does not limit
-	// removal, because writes only reach the upper layer. Read and execute
-	// checks and ownership are unchanged, so new files belong to their
-	// creator as usual.
+	// Scratch grants write permission on regular files and directories, and
+	// ignores the sticky bit on removal, because writes stay in the upper
+	// layer. Read, execute, owner, privileged xattr, and special-file checks
+	// remain unchanged, and new files belong to their creator.
 	Scratch bool
 }
 
@@ -442,6 +441,10 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	if len(fsopts.LowerRoots) < 2 && !fsopts.UpperRoot.Ok() {
 		ctx.Infof("overlay.FilesystemType.GetFilesystem: at least two lower layers are required when no upper layer is present")
+		return nil, nil, linuxerr.EINVAL
+	}
+	if fsopts.Scratch && !fsopts.UpperRoot.Ok() {
+		ctx.Infof("overlay.FilesystemType.GetFilesystem: scratch requires an upper layer")
 		return nil, nil, linuxerr.EINVAL
 	}
 	stackDepth := computeStackDepth(fsopts)

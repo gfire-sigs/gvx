@@ -235,29 +235,30 @@ type Mount struct {
 	// host directory must supply the same MetaDir.
 	MetaDir string
 
-	// SymlinkMode selects how hostfs stores guest-created symbolic links for
-	// directory bind mounts and DriverHostfs volumes. Empty defaults to
-	// SymlinkVirtual (or SymlinkContained when PermMode is HostPermHost).
-	// SymlinkHost (Linux only) also shows host symbolic links with absolute or
-	// escaping targets. Multiple mounts of the same host directory must agree
-	// on their effective SymlinkMode.
+	// SymlinkMode selects how hostfs exposes symbolic links for bind mounts,
+	// DriverHostfs volumes, and host-directory MountOverlay lowers. Empty
+	// defaults to SymlinkVirtual, or SymlinkContained when PermMode is
+	// HostPermHost. SymlinkHost (Linux only) exposes absolute and escaping host
+	// links. Non-overlay mounts sharing one host directory must use the same
+	// effective SymlinkMode; read-only overlay lowers ignore .gvx_meta and may
+	// differ.
 	SymlinkMode SymlinkMode
 
-	// PermMode selects how hostfs persists file permissions and ownership for
-	// directory bind mounts and DriverHostfs volumes. Empty defaults to
-	// HostPermVirtual. HostPermHost writes modes and ownership directly to the
-	// host Unix filesystem without .gvx_meta, defaults SymlinkMode to
-	// SymlinkContained, is unsupported on Windows and single-file mounts, and
-	// cannot be combined with MetaDir or SymlinkVirtual. Multiple mounts of
-	// the same host directory must agree on their effective PermMode.
+	// PermMode selects how hostfs exposes permissions and ownership for bind
+	// mounts, DriverHostfs volumes, and host-directory MountOverlay lowers.
+	// Empty defaults to HostPermVirtual. HostPermHost reads and writes host
+	// Unix modes without .gvx_meta, defaults SymlinkMode to SymlinkContained,
+	// is unsupported on Windows and single-file mounts, and conflicts with
+	// MetaDir and SymlinkVirtual. Non-overlay mounts sharing one host directory
+	// must agree on PermMode; read-only overlay lowers may differ.
 	PermMode HostPermMode
 
-	// Scratch, for a writable MountOverlay mount, grants the guest write
-	// permission everywhere in the overlay (writes, truncates, UTIME_NOW
-	// timestamp updates, user.* xattrs, and sticky-directory removals), since
-	// writes only reach the upper layer. Reads, executes, ownership checks
-	// (chmod, chown, explicit timestamps), privileged xattrs, and Unix socket
-	// connects keep normal permissions, and new files belong to the guest user.
+	// Scratch grants write permission everywhere in a writable MountOverlay
+	// mount because writes stay in the upper layer. It covers writes,
+	// truncates, UTIME_NOW timestamps, user.* xattrs, safe hard links, and
+	// sticky-directory removals. Reads, executes, owner checks (chmod, chown,
+	// explicit times), privileged xattrs, and special files keep normal
+	// permissions. New files belong to the guest user.
 	Scratch bool
 }
 
@@ -387,15 +388,15 @@ func isHostPathSource(src string) bool {
 	return strings.ContainsAny(src, `/\`) || filepath.IsAbs(src) || hasDrivePrefix(src)
 }
 
-// ParseMount parses the value of a --mount flag. The keys are type (bind,
-// volume, tmpfs, or overlay; volume when absent), src or source, dst,
-// destination, or target, upper, readonly or ro, size, ephemeral, tmpfs-size,
-// driver, symlinks (virtual, contained, or host), perms (virtual or host),
-// meta-dir, and scratch. A bind source must already exist. A volume source
-// with a path separator sets ImagePath; any other volume source is a volume
-// name. An overlay source with driver=hostfs, a trailing path separator, or an
-// existing host directory sets HostPath; otherwise a path separator sets
-// ImagePath and any other source is a volume name.
+// ParseMount parses the value of a --mount flag. Supported keys are type
+// (bind, volume, tmpfs, or overlay; volume when absent), src/source, and
+// dst/destination/target. Optional keys are upper, readonly/ro, size,
+// ephemeral, tmpfs-size, driver, symlinks, perms, meta-dir, and scratch. A
+// bind source must already exist. A volume source with a path separator sets
+// ImagePath; any other volume source is a volume name. An overlay source with
+// driver=hostfs, a trailing path separator, or an existing host directory sets
+// HostPath; otherwise a path separator sets ImagePath and any other source is
+// a volume name.
 func ParseMount(spec string) (Mount, error) {
 	fields, err := csv.NewReader(strings.NewReader(spec)).Read()
 	if err != nil {
@@ -1880,6 +1881,9 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			sm.backingReadOnly = false
 		case m.Kind == MountOverlay:
 			sm.backingReadOnly = m.ReadOnly
+			if backingRO, ok := s.restoreBackingRO[m.GuestPath]; ok {
+				sm.backingReadOnly = backingRO
+			}
 			if m.isOverlayHostLower() {
 				// Validate and open the read-only host lower before opening or
 				// creating any upper ext4lite image so a lower failure never

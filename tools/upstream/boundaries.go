@@ -754,7 +754,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/fsimpl/overlay",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/sentry/blockdev", "pkg/sentry/kernel/auth", "pkg/sentry/uniqueid", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/sync/locking", "pkg/usermem"},
+		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/sentry/blockdev", "pkg/sentry/kernel/auth", "pkg/sentry/uniqueid", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/sync/locking", "pkg/usermem"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{

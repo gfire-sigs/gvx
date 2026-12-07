@@ -19,15 +19,17 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
-// scratchFilterAccess drops MayWrite when FilesystemOptions.Scratch is enabled
-// because every filesystem mutation targets the private upper layer. Read and
-// execute checks remain enforced against the underlying mode, ACL, and owner.
+// scratchFilterAccess drops MayWrite on regular files, directories, and
+// symlinks when FilesystemOptions.Scratch is enabled because mutations target
+// the upper layer. Special files (FIFOs, sockets, devices) keep normal write
+// checks because opening them reaches live endpoints directly.
 func (d *dentry) scratchFilterAccess(ats vfs.AccessTypes) vfs.AccessTypes {
-	if d.fs.opts.Scratch {
+	if d.fs.opts.Scratch && !linux.FileMode(d.mode.Load()).IsSpecialFile() {
 		ats &^= vfs.MayWrite
 	}
 	return ats
@@ -48,14 +50,14 @@ func (d *dentry) checkBoundEndpointPermissions(creds *auth.Credentials) error {
 }
 
 // checkSetStat validates metadata changes, honoring FilesystemOptions.Scratch
-// for operations that require only file write permission (truncate and
-// UTIME_NOW timestamp updates) while preserving RLIMIT_FSIZE, owner checks
-// (chmod, chown, explicit timestamps), and SGID clearing.
+// on non-special files for operations that require only file write permission
+// (truncate and UTIME_NOW timestamp updates) while preserving RLIMIT_FSIZE,
+// owner checks (chmod, chown, explicit timestamps), and SGID clearing.
 func (d *dentry) checkSetStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions) error {
 	mode := linux.FileMode(d.mode.Load())
 	kuid := auth.KUID(d.uid.Load())
 	kgid := auth.KGID(d.gid.Load())
-	if !d.fs.opts.Scratch {
+	if !d.fs.opts.Scratch || mode.IsSpecialFile() {
 		return vfs.CheckSetStat(ctx, creds, opts, mode, d.accessACL.Load(), kuid, kgid)
 	}
 	checkOpts := *opts
@@ -74,9 +76,87 @@ func (d *dentry) checkSetStat(ctx context.Context, creds *auth.Credentials, opts
 	return nil
 }
 
+// checkLinkPermissions validates hard-link creation on d when Scratch mode is
+// enabled. It preserves vfs.MayLink rules (owner, S_IFREG, no S_ISUID, and
+// MayRead) while relaxing only MayWrite before copying up and linking on the
+// upper layer.
+func (d *dentry) checkLinkPermissions(creds *auth.Credentials) error {
+	if !d.fs.opts.Scratch {
+		return nil
+	}
+	mode := linux.FileMode(d.mode.Load())
+	kuid := auth.KUID(d.uid.Load())
+	kgid := auth.KGID(d.gid.Load())
+	if vfs.CanActAsOwner(creds, kuid) {
+		return nil
+	}
+	if mode.FileType() != linux.S_IFREG || mode&linux.S_ISUID != 0 {
+		return linuxerr.EPERM
+	}
+	if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, d.accessACL.Load(), kuid, kgid); err != nil {
+		return linuxerr.EPERM
+	}
+	return nil
+}
+
+// scratchClearPrivsOnWriteOpen clears S_ISUID, S_ISGID, and
+// security.capability from a copied-up regular file when an unprivileged
+// caller opens it for write or truncation under Scratch mode. This closes
+// privilege escalation through O_TRUNC, fallocate, and MAP_SHARED writes.
+//
+// Preconditions:
+//   - d.fs.renameMu must be held for reading.
+//   - d must be a copied-up regular file and the caller must hold a ref on d.
+func (d *dentry) scratchClearPrivsOnWriteOpen(ctx context.Context, creds *auth.Credentials) error {
+	if !d.fs.opts.Scratch || !d.isRegularFile() {
+		return nil
+	}
+	kuid := auth.KUID(d.uid.Load())
+	kgid := auth.KGID(d.gid.Load())
+	if creds.HasCapabilityOnFile(linux.CAP_FSETID, kuid, kgid) {
+		return nil
+	}
+	d.copyMu.Lock()
+	defer d.copyMu.Unlock()
+	if !d.upperVD.Ok() {
+		return nil
+	}
+	vfsObj := d.fs.vfsfs.VirtualFilesystem()
+	upperPop := vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}
+	mode := d.mode.Load()
+	if cleared := vfs.ClearSUIDAndSGID(mode); cleared != mode {
+		if err := vfsObj.SetStatAt(ctx, d.fs.creds, &upperPop, &vfs.SetStatOptions{
+			Stat: linux.Statx{
+				Mask: linux.STATX_MODE,
+				Mode: uint16(cleared &^ linux.S_IFMT),
+			},
+			ClearPrivs: true,
+		}); err != nil {
+			return err
+		}
+		d.mode.Store(cleared)
+		return nil
+	}
+	if err := vfsObj.RemoveXattrAt(ctx, d.fs.creds, &upperPop, linux.XATTR_SECURITY_CAPABILITY); err != nil &&
+		!linuxerr.Equals(linuxerr.ENODATA, err) && !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+		return err
+	}
+	return nil
+}
+
+// scratchCreateMode strips S_ISGID when creating a regular file inside a
+// setgid directory whose group does not belong to the unprivileged caller
+// (CVE-2018-13405).
+func (d *dentry) scratchCreateMode(creds *auth.Credentials, mode linux.FileMode, sgidSet bool) linux.FileMode {
+	if sgidSet && vfs.ShouldClearSGID(creds, mode, creds.FilesystemKUID, auth.KGID(d.gid.Load())) {
+		mode &^= linux.S_ISGID
+	}
+	return mode
+}
+
 // scratchUpperCtx attaches the overlay filesystem's mounter credentials for
-// upper-layer FD operations (such as wrappedFD.SetStat) after checkSetStat has
-// validated the caller under Scratch mode.
+// upper-layer operations (wrappedFD.SetStat, LinkAt) after overlay validation
+// passes under Scratch mode.
 func (d *dentry) scratchUpperCtx(ctx context.Context) context.Context {
 	if !d.fs.opts.Scratch {
 		return ctx
@@ -85,11 +165,11 @@ func (d *dentry) scratchUpperCtx(ctx context.Context) context.Context {
 }
 
 // scratchXattrAllowsWriteBypass reports whether name is in the user.* extended
-// attribute namespace, whose file-write check Scratch mode relaxes. Privileged
-// namespaces (security.*, trusted.*, system.*) always enforce real caller
-// permissions and credentials.
+// attribute namespace on a non-special file, whose file-write check Scratch
+// mode relaxes. Privileged namespaces (security.*, trusted.*, system.*) always
+// enforce real caller permissions and credentials.
 func (d *dentry) scratchXattrAllowsWriteBypass(name string) bool {
-	return d.fs.opts.Scratch && strings.HasPrefix(name, linux.XATTR_USER_PREFIX)
+	return d.fs.opts.Scratch && !linux.FileMode(d.mode.Load()).IsSpecialFile() && strings.HasPrefix(name, linux.XATTR_USER_PREFIX)
 }
 
 func (d *dentry) checkXattrFilePermissions(creds *auth.Credentials, name string, ats vfs.AccessTypes, mode linux.FileMode, kuid auth.KUID, kgid auth.KGID) error {

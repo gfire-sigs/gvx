@@ -16,6 +16,7 @@ package overlay
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -39,6 +40,13 @@ func scratchVFSContext(ctx gvcontext.Context, creds *auth.Credentials, fileSizeL
 		auth.CtxCredentials: creds,
 		limits.CtxLimits:    ls,
 	})
+}
+
+func testFileCapV2Payload() string {
+	var b [linux.XATTR_CAPS_SZ_2]byte
+	binary.LittleEndian.PutUint32(b[0:4], linux.VFS_CAP_REVISION_2|linux.VFS_CAP_FLAGS_EFFECTIVE)
+	binary.LittleEndian.PutUint32(b[4:8], 1<<linux.CAP_NET_BIND_SERVICE)
+	return string(b[:])
 }
 
 func setupScratchTestOverlay(t *testing.T, scratch bool) (gvcontext.Context, *vfs.VirtualFilesystem, vfs.VirtualDentry, vfs.VirtualDentry, *auth.Credentials, *auth.Credentials) {
@@ -70,7 +78,7 @@ func setupScratchTestOverlay(t *testing.T, scratch bool) (gvcontext.Context, *vf
 		t.Helper()
 		fd, err := vfsObj.OpenAt(rootCtx, rootCreds, pop(lowerRoot, rel), &vfs.OpenOptions{
 			Flags: linux.O_CREAT | linux.O_RDWR | linux.O_EXCL,
-			Mode:  mode,
+			Mode:  mode & 0o777,
 		})
 		if err != nil {
 			t.Fatalf("OpenAt(%s): %v", rel, err)
@@ -98,16 +106,34 @@ func setupScratchTestOverlay(t *testing.T, scratch bool) (gvcontext.Context, *vf
 	}
 	writeLower("dir/ro.txt", 0o444, 0, "hello world")
 	writeLower("dir/secret.txt", 0o600, 0, "topsecret")
+	writeLower("dir/suid_rw", linux.ModeSetUID|0o755, 0, "elf-suid-rw")
+	writeLower("dir/suid_trunc", linux.ModeSetUID|0o755, 0, "elf-suid-trunc")
+	writeLower("dir/sgid_rw", linux.ModeSetGID|0o755, 0, "elf-sgid-rw")
+	writeLower("dir/cap_rw", 0o755, 0, "elf-cap-rw")
+	if err := vfsObj.SetXattrAt(rootCtx, rootCreds, pop(lowerRoot, "dir/cap_rw"), &vfs.SetXattrOptions{
+		Name:  linux.XATTR_SECURITY_CAPABILITY,
+		Value: testFileCapV2Payload(),
+	}); err != nil {
+		t.Fatalf("SetXattrAt(dir/cap_rw): %v", err)
+	}
+
+	if err := vfsObj.MkdirAt(rootCtx, rootCreds, pop(lowerRoot, "sgid_dir"), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+		t.Fatalf("MkdirAt(sgid_dir): %v", err)
+	}
+	if err := vfsObj.SetStatAt(rootCtx, rootCreds, pop(lowerRoot, "sgid_dir"), &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: uint16(linux.ModeSetGID | 0o755)},
+	}); err != nil {
+		t.Fatalf("SetStatAt(sgid_dir): %v", err)
+	}
 
 	if err := vfsObj.MkdirAt(rootCtx, rootCreds, pop(lowerRoot, "noexec"), &vfs.MkdirOptions{Mode: 0o700}); err != nil {
 		t.Fatalf("MkdirAt(noexec): %v", err)
 	}
 	writeLower("noexec/inside.txt", 0o644, 0, "hidden")
 
-	if err := vfsObj.MkdirAt(rootCtx, rootCreds, pop(lowerRoot, "sticky"), &vfs.MkdirOptions{Mode: linux.ModeSticky | 0o777}); err != nil {
+	if err := vfsObj.MkdirAt(rootCtx, rootCreds, pop(lowerRoot, "sticky"), &vfs.MkdirOptions{Mode: 0o777}); err != nil {
 		t.Fatalf("MkdirAt(sticky): %v", err)
 	}
-	// Ensure sticky bit is applied explicitly (MkdirAt may clear sticky in some layers).
 	if err := vfsObj.SetStatAt(rootCtx, rootCreds, pop(lowerRoot, "sticky"), &vfs.SetStatOptions{
 		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: uint16(linux.ModeSticky | 0o777)},
 	}); err != nil {
@@ -119,6 +145,23 @@ func setupScratchTestOverlay(t *testing.T, scratch bool) (gvcontext.Context, *vf
 		Mode: linux.ModeSocket | 0o600,
 	}); err != nil {
 		t.Fatalf("MknodAt(sock): %v", err)
+	}
+	if err := vfsObj.MknodAt(rootCtx, rootCreds, pop(lowerRoot, "chrdev"), &vfs.MknodOptions{
+		Mode:     linux.ModeCharacterDevice | 0o600,
+		DevMajor: 1,
+		DevMinor: 3,
+	}); err != nil {
+		t.Fatalf("MknodAt(chrdev): %v", err)
+	}
+	if err := vfsObj.MknodAt(rootCtx, rootCreds, pop(lowerRoot, "pubfifo"), &vfs.MknodOptions{
+		Mode: linux.ModeNamedPipe | 0o666,
+	}); err != nil {
+		t.Fatalf("MknodAt(pubfifo): %v", err)
+	}
+	if err := vfsObj.MknodAt(rootCtx, rootCreds, pop(upperRoot, "rootfifo"), &vfs.MknodOptions{
+		Mode: linux.ModeNamedPipe | 0o600,
+	}); err != nil {
+		t.Fatalf("MknodAt(upper rootfifo): %v", err)
 	}
 
 	lowerRef := lowerRoot
@@ -167,9 +210,48 @@ func readAllVFS(t *testing.T, ctx gvcontext.Context, vfsObj *vfs.VirtualFilesyst
 	return string(buf[:n])
 }
 
+func TestScratchRequiresUpperLayer(t *testing.T) {
+	mf := newSavableMemoryFile(t)
+	rootCreds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	baseCtx, _ := newSavableOverlayContext(t, mf, rootCreds)
+	rootCtx := scratchVFSContext(baseCtx, rootCreds, 0)
+
+	var vfsObj vfs.VirtualFilesystem
+	if err := vfsObj.Init(rootCtx); err != nil {
+		t.Fatalf("VirtualFilesystem.Init: %v", err)
+	}
+	t.Cleanup(func() { vfsObj.Release(rootCtx) })
+	vfsObj.MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+	l1 := mountDisconnectedRoot(t, rootCtx, &vfsObj, rootCreds, tmpfs.Name, &vfs.MountOptions{})
+	defer l1.DecRef(rootCtx)
+	l2 := mountDisconnectedRoot(t, rootCtx, &vfsObj, rootCreds, tmpfs.Name, &vfs.MountOptions{})
+	defer l2.DecRef(rootCtx)
+
+	l1Ref, l2Ref := l1, l2
+	l1Ref.IncRef()
+	l2Ref.IncRef()
+	mnt, err := vfsObj.MountDisconnected(rootCtx, rootCreds, "", Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			InternalData: FilesystemOptions{
+				LowerRoots: []vfs.VirtualDentry{l1Ref, l2Ref},
+				Scratch:    true,
+			},
+		},
+	})
+	if err == nil {
+		mnt.DecRef(rootCtx)
+		t.Fatal("MountDisconnected(Scratch=true without UpperRoot) succeeded, want EINVAL")
+	}
+	l1Ref.DecRef(rootCtx)
+	l2Ref.DecRef(rootCtx)
+	if !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("MountDisconnected(Scratch=true without UpperRoot) = %v, want EINVAL", err)
+	}
+}
+
 func TestScratchRealOverlayOperations(t *testing.T) {
-	// Control check: without Scratch, unprivileged user cannot write, truncate,
-	// touch, unlink in sticky dir, or set user.* xattrs on root-owned files.
 	t.Run("default_denies_mutations", func(t *testing.T) {
 		rootCtx, vfsObj, _, ovlRoot, _, userCreds := setupScratchTestOverlay(t, false)
 		userCtx := scratchVFSContext(rootCtx, userCreds, 0)
@@ -197,9 +279,6 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 		}
 	})
 
-	// Scratch mode: allows writes/truncates/UTIME_NOW/create/rename/unlink/user.* xattrs
-	// into the upper layer while keeping lower unchanged and preserving read, exec,
-	// owner, privileged xattr, RLIMIT_FSIZE, and Unix socket connect checks.
 	t.Run("scratch_allows_upper_mutations_and_keeps_boundaries", func(t *testing.T) {
 		rootCtx, vfsObj, lowerRoot, ovlRoot, rootCreds, userCreds := setupScratchTestOverlay(t, true)
 		userCtx := scratchVFSContext(rootCtx, userCreds, 0)
@@ -207,7 +286,7 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			return &vfs.PathOperation{Root: ovlRoot, Start: ovlRoot, Path: fspath.Parse(rel)}
 		}
 
-		// 1. Write to root-owned 0444 lower file; lower must remain unmodified.
+		// 1. Write, ftruncate, futimens(UTIME_NOW), and FD user.* xattrs on root 0444 lower file.
 		fd, err := vfsObj.OpenAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.OpenOptions{Flags: linux.O_RDWR})
 		if err != nil {
 			t.Fatalf("scratch OpenAt(O_RDWR) on 0444: %v", err)
@@ -216,7 +295,6 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			fd.DecRef(userCtx)
 			t.Fatalf("scratch Write on 0444: %v", err)
 		}
-		// 2. ftruncate and futimens(UTIME_NOW) via regularFileFD.SetStat.
 		if err := fd.SetStat(userCtx, vfs.SetStatOptions{
 			Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: 5},
 		}); err != nil {
@@ -233,6 +311,14 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			fd.DecRef(userCtx)
 			t.Fatalf("scratch futimens(UTIME_NOW) on 0444: %v", err)
 		}
+		if err := fd.SetXattr(userCtx, &vfs.SetXattrOptions{Name: "user.fdtag", Value: "fdval"}); err != nil {
+			fd.DecRef(userCtx)
+			t.Fatalf("scratch fsetxattr(user.fdtag): %v", err)
+		}
+		if err := fd.RemoveXattr(userCtx, "user.fdtag"); err != nil {
+			fd.DecRef(userCtx)
+			t.Fatalf("scratch fremovexattr(user.fdtag): %v", err)
+		}
 		fd.DecRef(userCtx)
 
 		if got := readAllVFS(t, userCtx, vfsObj, userCreds, ovlRoot, "dir/ro.txt"); got != "PATCH" {
@@ -242,7 +328,10 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			t.Fatalf("lower dir/ro.txt mutated to %q, want %q", got, "hello world")
 		}
 
-		// 3. Path-based truncate (NeedWritePerm=true) and utimensat(UTIME_NOW).
+		// 2. Path-based truncate (NeedWritePerm=true), utimensat(UTIME_NOW), and AccessAt(MayWrite).
+		if err := vfsObj.AccessAt(userCtx, userCreds, vfs.MayWrite, pop("dir/ro.txt")); err != nil {
+			t.Fatalf("scratch AccessAt(MayWrite) on 0444: %v", err)
+		}
 		if err := vfsObj.SetStatAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.SetStatOptions{
 			Stat:          linux.Statx{Mask: linux.STATX_SIZE, Size: 3},
 			NeedWritePerm: true,
@@ -262,7 +351,87 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			t.Fatalf("scratch SetStatAt(UTIME_NOW): %v", err)
 		}
 
-		// 4. Create file inside root-owned 0755 dir; new file belongs to UID 1000.
+		// 3. Hard-link safe readable lower file; reject unreadable, SUID, and FIFO targets.
+		if err := vfsObj.LinkAt(userCtx, userCreds, pop("dir/ro.txt"), pop("dir/ro_link.txt")); err != nil {
+			t.Fatalf("scratch LinkAt(dir/ro.txt): %v", err)
+		}
+		if got := readAllVFS(t, userCtx, vfsObj, userCreds, ovlRoot, "dir/ro_link.txt"); got != "PAT" {
+			t.Fatalf("hard-linked dir/ro_link.txt = %q, want %q", got, "PAT")
+		}
+		for _, target := range []string{"dir/secret.txt", "dir/suid_rw", "pubfifo"} {
+			if err := vfsObj.LinkAt(userCtx, userCreds, pop(target), pop("dir/bad_link")); !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Fatalf("scratch LinkAt(%s) = %v, want EPERM", target, err)
+			}
+		}
+
+		// 4. SUID, SGID, and security.capability clearing on write/O_TRUNC opens and O_CREAT in SGID dir.
+		for _, tc := range []struct {
+			path  string
+			flags uint32
+		}{
+			{"dir/suid_rw", linux.O_RDWR},
+			{"dir/suid_trunc", linux.O_WRONLY | linux.O_TRUNC},
+			{"dir/sgid_rw", linux.O_RDWR},
+		} {
+			wfd, err := vfsObj.OpenAt(userCtx, userCreds, pop(tc.path), &vfs.OpenOptions{Flags: tc.flags})
+			if err != nil {
+				t.Fatalf("scratch OpenAt(%s, %#x): %v", tc.path, tc.flags, err)
+			}
+			wfd.DecRef(userCtx)
+			st, err := vfsObj.StatAt(userCtx, userCreds, pop(tc.path), &vfs.StatOptions{Mask: linux.STATX_MODE})
+			if err != nil {
+				t.Fatalf("StatAt(%s): %v", tc.path, err)
+			}
+			if st.Mode&(linux.ModeSetUID|linux.ModeSetGID) != 0 {
+				t.Fatalf("%s retained setid bits after write open: mode=%#o", tc.path, st.Mode)
+			}
+		}
+		capFD, err := vfsObj.OpenAt(userCtx, userCreds, pop("dir/cap_rw"), &vfs.OpenOptions{Flags: linux.O_RDWR})
+		if err != nil {
+			t.Fatalf("scratch OpenAt(dir/cap_rw, O_RDWR): %v", err)
+		}
+		capFD.DecRef(userCtx)
+		if _, err := vfsObj.GetXattrAt(rootCtx, rootCreds, pop("dir/cap_rw"), &vfs.GetXattrOptions{
+			Name: linux.XATTR_SECURITY_CAPABILITY,
+			Size: linux.XATTR_CAPS_SZ_3,
+		}); !linuxerr.Equals(linuxerr.ENODATA, err) {
+			t.Fatalf("dir/cap_rw GetXattr(security.capability) after write open = %v, want ENODATA", err)
+		}
+
+		// O_CREAT with mode 02755 inside root-owned 02755 SGID dir strips S_ISGID (CVE-2018-13405).
+		sgidNewFD, err := vfsObj.OpenAt(userCtx, userCreds, pop("sgid_dir/pwn"), &vfs.OpenOptions{
+			Flags: linux.O_CREAT | linux.O_RDWR | linux.O_EXCL,
+			Mode:  linux.ModeSetGID | 0o755,
+		})
+		if err != nil {
+			t.Fatalf("scratch O_CREAT in sgid_dir: %v", err)
+		}
+		sgidNewFD.DecRef(userCtx)
+		sgidSt, err := vfsObj.StatAt(userCtx, userCreds, pop("sgid_dir/pwn"), &vfs.StatOptions{Mask: linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID})
+		if err != nil {
+			t.Fatalf("StatAt(sgid_dir/pwn): %v", err)
+		}
+		if sgidSt.Mode&linux.ModeSetGID != 0 {
+			t.Fatalf("sgid_dir/pwn kept S_ISGID on create: mode=%#o", sgidSt.Mode)
+		}
+		if sgidSt.UID != 1000 || sgidSt.GID != 0 {
+			t.Fatalf("sgid_dir/pwn owner = %d:%d, want 1000:0", sgidSt.UID, sgidSt.GID)
+		}
+		// Owner chmod(02755) on file with GID 0 clears S_ISGID via ShouldClearSGID.
+		if err := vfsObj.SetStatAt(userCtx, userCreds, pop("sgid_dir/pwn"), &vfs.SetStatOptions{
+			Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: uint16(linux.ModeSetGID | 0o755)},
+		}); err != nil {
+			t.Fatalf("owner chmod on sgid_dir/pwn: %v", err)
+		}
+		sgidSt, err = vfsObj.StatAt(userCtx, userCreds, pop("sgid_dir/pwn"), &vfs.StatOptions{Mask: linux.STATX_MODE})
+		if err != nil {
+			t.Fatalf("StatAt after owner chmod: %v", err)
+		}
+		if sgidSt.Mode&linux.ModeSetGID != 0 {
+			t.Fatalf("owner chmod retained S_ISGID for non-member group 0: mode=%#o", sgidSt.Mode)
+		}
+
+		// 5. Create file inside root-owned 0755 dir; new file belongs to UID 1000.
 		newFD, err := vfsObj.OpenAt(userCtx, userCreds, pop("dir/created.txt"), &vfs.OpenOptions{
 			Flags: linux.O_CREAT | linux.O_RDWR | linux.O_EXCL,
 			Mode:  0o644,
@@ -279,19 +448,18 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			t.Fatalf("created.txt owner = %d:%d, want 1000:1000", st.UID, st.GID)
 		}
 
-		// 5. Rename and unlink another user's file in a sticky directory.
+		// 6. Rename and unlink another user's file in a sticky directory.
 		if err := vfsObj.RenameAt(userCtx, userCreds, pop("sticky/other.txt"), pop("sticky/moved.txt"), &vfs.RenameOptions{}); err != nil {
 			t.Fatalf("scratch rename in sticky dir: %v", err)
 		}
 		if err := vfsObj.UnlinkAt(userCtx, userCreds, pop("sticky/moved.txt")); err != nil {
 			t.Fatalf("scratch unlink in sticky dir: %v", err)
 		}
-		// Lower sticky/other.txt must still exist.
 		if got := readAllVFS(t, rootCtx, vfsObj, rootCreds, lowerRoot, "sticky/other.txt"); got != "victim" {
 			t.Fatalf("lower sticky/other.txt = %q, want %q", got, "victim")
 		}
 
-		// 6. user.* xattr set, get, and remove on root-owned 0444 file.
+		// 7. user.* xattr set, get, and remove on root-owned 0444 file; sticky dir & ACL denied.
 		if err := vfsObj.SetXattrAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.SetXattrOptions{
 			Name:  "user.note",
 			Value: "scratch-ok",
@@ -304,8 +472,20 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 		if err := vfsObj.RemoveXattrAt(userCtx, userCreds, pop("dir/ro.txt"), "user.note"); err != nil {
 			t.Fatalf("scratch RemoveXattrAt(user.note): %v", err)
 		}
+		if err := vfsObj.SetXattrAt(userCtx, userCreds, pop("sticky"), &vfs.SetXattrOptions{
+			Name:  "user.sticky",
+			Value: "no",
+		}); !linuxerr.Equals(linuxerr.EPERM, err) {
+			t.Fatalf("scratch SetXattrAt(sticky, user.*) = %v, want EPERM", err)
+		}
+		if err := vfsObj.SetXattrAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.SetXattrOptions{
+			Name:  linux.XATTR_NAME_POSIX_ACL_ACCESS,
+			Value: "bad",
+		}); !linuxerr.Equals(linuxerr.EPERM, err) && !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Fatalf("scratch SetXattrAt(system.posix_acl_access) = %v, want EPERM or EINVAL", err)
+		}
 
-		// 7. Read and execute checks stay enforced.
+		// 8. Read and execute checks stay enforced.
 		for _, flags := range []uint32{linux.O_RDONLY, linux.O_RDWR} {
 			if badFD, err := vfsObj.OpenAt(userCtx, userCreds, pop("dir/secret.txt"), &vfs.OpenOptions{Flags: flags}); !linuxerr.Equals(linuxerr.EACCES, err) {
 				if badFD != nil {
@@ -324,7 +504,7 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			t.Fatalf("OpenAt(noexec/inside.txt) = %v, want EACCES", err)
 		}
 
-		// 8. Owner checks (chmod, chown, explicit timestamps) stay enforced.
+		// 9. Owner checks (chmod, chown, explicit timestamps) stay enforced.
 		if err := vfsObj.SetStatAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.SetStatOptions{
 			Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o666},
 		}); !linuxerr.Equals(linuxerr.EPERM, err) {
@@ -344,18 +524,16 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			t.Fatalf("scratch explicit timestamp on root file = %v, want EPERM", err)
 		}
 
-		// 9. Privileged xattrs (trusted.* and security.capability) stay denied.
+		// 10. Privileged xattrs (trusted.* and security.capability) stay denied.
 		if err := vfsObj.SetXattrAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.SetXattrOptions{
 			Name:  "trusted.secret",
 			Value: "x",
 		}); !linuxerr.Equals(linuxerr.EACCES, err) && !linuxerr.Equals(linuxerr.EPERM, err) {
 			t.Fatalf("scratch SetXattrAt(trusted.secret) = %v, want EACCES or EPERM", err)
 		}
-		capPayload := make([]byte, linux.XATTR_CAPS_SZ_2)
-		capPayload[0] = 2 // VFS_CAP_REVISION_2 low byte
 		if err := vfsObj.SetXattrAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.SetXattrOptions{
 			Name:  linux.XATTR_SECURITY_CAPABILITY,
-			Value: string(capPayload),
+			Value: testFileCapV2Payload(),
 		}); !linuxerr.Equals(linuxerr.EACCES, err) && !linuxerr.Equals(linuxerr.EPERM, err) {
 			t.Fatalf("scratch SetXattrAt(security.capability) = %v, want EACCES or EPERM", err)
 		}
@@ -363,18 +541,73 @@ func TestScratchRealOverlayOperations(t *testing.T) {
 			t.Fatalf("scratch RemoveXattrAt(security.capability) = %v, want EACCES or EPERM", err)
 		}
 
-		// 10. Unix socket BoundEndpointAt preserves real MayWrite DAC check.
+		// 11. Special files (Unix socket, upper FIFO, lower char device) keep real DAC checks.
 		if _, err := vfsObj.BoundEndpointAt(userCtx, userCreds, pop("sock"), &vfs.BoundEndpointOptions{}); !linuxerr.Equals(linuxerr.EACCES, err) {
 			t.Fatalf("scratch BoundEndpointAt(0600 root sock) = %v, want EACCES", err)
 		}
+		for _, special := range []string{"sock", "rootfifo", "chrdev"} {
+			if err := vfsObj.AccessAt(userCtx, userCreds, vfs.MayWrite, pop(special)); !linuxerr.Equals(linuxerr.EACCES, err) {
+				t.Fatalf("scratch AccessAt(MayWrite, %s) = %v, want EACCES", special, err)
+			}
+			if err := vfsObj.SetStatAt(userCtx, userCreds, pop(special), &vfs.SetStatOptions{
+				Stat: linux.Statx{
+					Mask:  linux.STATX_MTIME,
+					Mtime: linux.StatxTimestamp{Nsec: linux.UTIME_NOW},
+				},
+			}); !linuxerr.Equals(linuxerr.EACCES, err) {
+				t.Fatalf("scratch SetStatAt(UTIME_NOW, %s) = %v, want EACCES", special, err)
+			}
+		}
+		if badFD, err := vfsObj.OpenAt(userCtx, userCreds, pop("rootfifo"), &vfs.OpenOptions{Flags: linux.O_WRONLY | linux.O_NONBLOCK}); !linuxerr.Equals(linuxerr.EACCES, err) {
+			if badFD != nil {
+				badFD.DecRef(userCtx)
+			}
+			t.Fatalf("scratch OpenAt(upper 0600 rootfifo, O_WRONLY|O_NONBLOCK) = %v, want EACCES", err)
+		}
+		if badFD, err := vfsObj.OpenAt(userCtx, userCreds, pop("chrdev"), &vfs.OpenOptions{Flags: linux.O_WRONLY}); !linuxerr.Equals(linuxerr.EACCES, err) {
+			if badFD != nil {
+				badFD.DecRef(userCtx)
+			}
+			t.Fatalf("scratch OpenAt(lower 0600 chrdev, O_WRONLY) = %v, want EACCES", err)
+		}
 
-		// 11. RLIMIT_FSIZE stays enforced on truncate.
+		// 12. RLIMIT_FSIZE and ETXTBSY stay enforced on truncate.
 		limitedCtx := scratchVFSContext(rootCtx, userCreds, 4)
 		if err := vfsObj.SetStatAt(limitedCtx, userCreds, pop("dir/ro.txt"), &vfs.SetStatOptions{
 			Stat:          linux.Statx{Mask: linux.STATX_SIZE, Size: 8},
 			NeedWritePerm: true,
 		}); !linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
 			t.Fatalf("scratch truncate past RLIMIT_FSIZE = %v, want ErrExceedsFileSizeLimit", err)
+		}
+		execFD, err := vfsObj.OpenAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(dir/ro.txt) for ETXTBSY: %v", err)
+		}
+		execFD.DenyWriteAccess()
+		if err := vfsObj.SetStatAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.SetStatOptions{
+			Stat:          linux.Statx{Mask: linux.STATX_SIZE, Size: 1},
+			NeedWritePerm: true,
+		}); !linuxerr.Equals(linuxerr.ETXTBSY, err) {
+			execFD.AllowWriteAccess()
+			execFD.DecRef(userCtx)
+			t.Fatalf("scratch truncate on executing file = %v, want ETXTBSY", err)
+		}
+		execFD.AllowWriteAccess()
+		execFD.DecRef(userCtx)
+
+		// 13. Read-only remount returns EROFS even when Scratch is enabled.
+		if err := vfsObj.SetMountReadOnly(ovlRoot.Mount(), true); err != nil {
+			t.Fatalf("SetMountReadOnly(true): %v", err)
+		}
+		defer vfsObj.SetMountReadOnly(ovlRoot.Mount(), false)
+		if err := vfsObj.AccessAt(userCtx, userCreds, vfs.MayWrite, pop("dir/ro.txt")); !linuxerr.Equals(linuxerr.EROFS, err) {
+			t.Fatalf("scratch AccessAt(MayWrite) after RO remount = %v, want EROFS", err)
+		}
+		if badFD, err := vfsObj.OpenAt(userCtx, userCreds, pop("dir/ro.txt"), &vfs.OpenOptions{Flags: linux.O_RDWR}); !linuxerr.Equals(linuxerr.EROFS, err) {
+			if badFD != nil {
+				badFD.DecRef(userCtx)
+			}
+			t.Fatalf("scratch OpenAt(O_RDWR) after RO remount = %v, want EROFS", err)
 		}
 	})
 }
