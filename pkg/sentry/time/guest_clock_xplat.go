@@ -19,7 +19,8 @@ import (
 )
 
 // GuestCounterDomain maps host hardware counters into a per-sandbox guest
-// counter domain (for example, Windows WHPX virtual TSC or CNTVCT_EL0 offsets).
+// counter domain (for example, Windows WHPX virtual TSC or macOS HVF
+// CNTVCT_EL0 domains).
 type GuestCounterDomain interface {
 	// GuestCounterState returns the additive offset (guest - host), a
 	// monotonically increasing generation bumped on any shift, and whether the
@@ -30,8 +31,18 @@ type GuestCounterDomain interface {
 	CheckCounterDrift()
 }
 
+// GuestCounterReader is an optional extension to GuestCounterDomain for
+// platforms that read the guest counter domain directly in host user space
+// without shifting raw Rdtsc by a cached additive offset.
+type GuestCounterReader interface {
+	// GuestCycles returns the current counter value in the guest domain and
+	// whether the domain is synchronized.
+	GuestCycles() (int64, bool)
+}
+
 type domainReferenceClocks struct {
 	domain     GuestCounterDomain
+	reader     GuestCounterReader
 	hostCycles func() TSCValue
 }
 
@@ -43,6 +54,11 @@ func (sc domainReferenceClocks) readHost() TSCValue {
 }
 
 func (sc domainReferenceClocks) Cycles() TSCValue {
+	if sc.reader != nil {
+		if cycles, ok := sc.reader.GuestCycles(); ok {
+			return TSCValue(cycles)
+		}
+	}
 	offset, _, ok := sc.domain.GuestCounterState()
 	if !ok {
 		return sc.readHost()
@@ -51,13 +67,25 @@ func (sc domainReferenceClocks) Cycles() TSCValue {
 }
 
 func (sc domainReferenceClocks) Sample(c ClockID) (sample, error) {
+	var s sample
+	if sc.reader != nil {
+		if before, ok := sc.reader.GuestCycles(); ok {
+			var ts unix.Timespec
+			vdsoClockGettime(c, &ts)
+			if after, ok := sc.reader.GuestCycles(); ok {
+				s.before = TSCValue(before)
+				s.after = TSCValue(after)
+				s.ref = ReferenceNS(ts.Nano())
+				return s, nil
+			}
+		}
+	}
 	// Capture one offset across both reads so a concurrent offset shift cannot
 	// distort sampler.overhead or trigger spurious backward-TSC warnings.
 	offset, _, ok := sc.domain.GuestCounterState()
 	if !ok {
 		offset = 0
 	}
-	var s sample
 	s.before = TSCValue(int64(sc.readHost()) + offset)
 	var ts unix.Timespec
 	vdsoClockGettime(c, &ts)
@@ -97,7 +125,11 @@ func NewPrimedCalibratedClocksForDomain(monotonicRawEnabled bool, domain GuestCo
 }
 
 func newPrimedCalibratedClocksForDomain(monotonicRawEnabled bool, domain GuestCounterDomain, hostCycles func() TSCValue, knownFreq uint64) *PrimedCalibratedClocks {
-	ref := domainReferenceClocks{domain: domain, hostCycles: hostCycles}
+	var reader GuestCounterReader
+	if hostCycles == nil {
+		reader, _ = domain.(GuestCounterReader)
+	}
+	ref := domainReferenceClocks{domain: domain, reader: reader, hostCycles: hostCycles}
 	inner := newCalibratedClocksWithRef(monotonicRawEnabled, ref)
 	p := &PrimedCalibratedClocks{
 		inner:     inner,

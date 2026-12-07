@@ -155,8 +155,9 @@ type guestFeatureSetter interface {
 	GuestFeatureSet(host cpuid.FeatureSet) cpuid.FeatureSet
 }
 
-// guestFeatureSet returns the CPU features that guests of plat can use. The
-// Sentry derives /proc/cpuinfo, signal frames, and sigreturn checks from it.
+// guestFeatureSet returns the CPU features that guests of plat can use. New
+// limits them to Config.CPUProfile. The Sentry derives /proc/cpuinfo, signal
+// frames, and sigreturn checks from the result.
 func guestFeatureSet(plat platform.Platform) cpuid.FeatureSet {
 	if g, ok := plat.(guestFeatureSetter); ok {
 		return g.GuestFeatureSet(cpuid.HostFeatureSet())
@@ -395,7 +396,7 @@ func (noVDSOClocks) TSCSnapshot() (sentrytime.TSCSnapshot, bool) {
 }
 
 func (s *Sandbox) newBootClocks() sentrytime.Clocks {
-	if dom, ok := s.plat.(sentrytime.GuestCounterDomain); ok && platformSupportsHostVDSO(s.plat) {
+	if dom, ok := s.plat.(sentrytime.GuestCounterDomain); ok {
 		return sentrytime.NewPrimedCalibratedClocksForDomain(false, dom)
 	}
 	return sentrytime.NewPrimedCalibratedClocks(false)
@@ -456,7 +457,7 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.
 func (s *Sandbox) initKernelInstance(k *kernel.Kernel, tk *kernel.Timekeeper, creds *auth.Credentials, rootNetNS *inet.Namespace, vdso *loader.VDSO, vdsoParams *kernel.VDSOParamPage) error {
 	maxCPUs := max(runtime.NumCPU(), 1)
 	if err := k.Init(kernel.InitKernelArgs{
-		FeatureSet:           guestFeatureSet(s.plat),
+		FeatureSet:           s.featureSet,
 		Timekeeper:           tk,
 		RootUserNamespace:    creds.UserNamespace,
 		RootNetworkNamespace: rootNetNS,
@@ -513,6 +514,7 @@ func (s *Sandbox) createInitialGuestProcess(ctx context.Context, sctx, sctxWithR
 	if err != nil {
 		return nil, nil, err
 	}
+	s.warnHostPermUser(user.UID)
 
 	fdTable := k.NewFDTable()
 	tty, cleanupStdio, err := s.setupKernelStdio(ctx, sctx, vfsObj, creds, fdTable)

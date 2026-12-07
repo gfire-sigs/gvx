@@ -565,7 +565,7 @@ func TestOverlayMountHostLowerVFSAndLockdown(t *testing.T) {
 	beforeTree := snapshotHostDirTree(t, hostLower)
 
 	// Verify validation rejects missing dir, regular file, bogus driver, MetaDir,
-	// SymlinkMode, CreateHostPathIfMissing, and upper image overlapping HostPath.
+	// CreateHostPathIfMissing, and upper image overlapping HostPath.
 	regularFile := filepath.Join(t.TempDir(), "file.txt")
 	if err := os.WriteFile(regularFile, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -580,7 +580,6 @@ func TestOverlayMountHostLowerVFSAndLockdown(t *testing.T) {
 		{Kind: MountOverlay, HostPath: hostLower, VolumeName: "base", GuestPath: "/w"},
 		{Kind: MountOverlay, Driver: DriverHostfs, VolumeName: "base", GuestPath: "/w"},
 		{Kind: MountOverlay, HostPath: hostLower, MetaDir: t.TempDir(), GuestPath: "/w"},
-		{Kind: MountOverlay, HostPath: hostLower, SymlinkMode: SymlinkContained, GuestPath: "/w"},
 		{Kind: MountOverlay, HostPath: hostLower, CreateHostPathIfMissing: true, GuestPath: "/w"},
 		{Kind: MountOverlay, HostPath: hostLower, UpperImagePath: filepath.Join(hostLower, "upper.ext4"), GuestPath: "/w"},
 		{Kind: MountOverlay, HostPath: hostLower, UpperImagePath: filepath.Join(hostLower, "sub", "upper.ext4"), GuestPath: "/w"},

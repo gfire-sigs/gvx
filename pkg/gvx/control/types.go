@@ -409,16 +409,18 @@ type CheckpointStreamResponse struct {
 
 // ExecStartRequest configures MethodExecStart.
 type ExecStartRequest struct {
-	Argv       []string `json:"argv"`
-	Env        []string `json:"env,omitempty"`
-	WorkDir    string   `json:"workdir,omitempty"`
-	User       string   `json:"user,omitempty"`
-	Stdin      bool     `json:"stdin,omitempty"`
-	TTY        bool     `json:"tty,omitempty"`
-	Rows       uint16   `json:"rows,omitempty"`
-	Cols       uint16   `json:"cols,omitempty"`
-	Detach     bool     `json:"detach,omitempty"`
-	Privileged *bool    `json:"privileged,omitempty"`
+	Argv    []string `json:"argv"`
+	Env     []string `json:"env,omitempty"`
+	WorkDir string   `json:"workdir,omitempty"`
+	// User overrides the guest user specification ("name", "uid", "user:group",
+	// "uid:gid", or "host" on Unix sandboxes with HostIdentity or perms=host).
+	User       string `json:"user,omitempty"`
+	Stdin      bool   `json:"stdin,omitempty"`
+	TTY        bool   `json:"tty,omitempty"`
+	Rows       uint16 `json:"rows,omitempty"`
+	Cols       uint16 `json:"cols,omitempty"`
+	Detach     bool   `json:"detach,omitempty"`
+	Privileged *bool  `json:"privileged,omitempty"`
 }
 
 // ExecStartResponse reports the spawned guest PID.
@@ -480,8 +482,10 @@ type FSImportRequest struct {
 	DestPath       string `json:"dest_path"`
 	Archive        bool   `json:"archive,omitempty"`
 	NoOverwriteDir bool   `json:"no_overwrite_dir,omitempty"`
-	User           string `json:"user,omitempty"`
-	Compress       bool   `json:"compress,omitempty"`
+	// User overrides imported file ownership ("name", "uid", "user:group",
+	// "uid:gid", or "host" on Unix sandboxes with HostIdentity or perms=host).
+	User     string `json:"user,omitempty"`
+	Compress bool   `json:"compress,omitempty"`
 }
 
 // FSImportResponse summarizes an import operation.

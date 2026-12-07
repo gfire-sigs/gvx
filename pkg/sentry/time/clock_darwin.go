@@ -41,8 +41,8 @@ func addrOfClockGettimeNsecNp() uintptr
 var clockGettimeNsecNpAddr = addrOfClockGettimeNsecNp()
 
 // MonotonicNanoseconds returns the host monotonic clock in nanoseconds.
-// It reads clock_gettime_nsec_np(CLOCK_UPTIME_RAW), the same mach_absolute_time
-// domain that the CPU counter behind Rdtsc advances in. The call is a short
+// It reads clock_gettime_nsec_np(CLOCK_UPTIME_RAW), the mach_absolute_time
+// domain that pauses while the host sleeps. The call is a short
 // non-blocking libSystem function, so it skips the runtime syscall bookkeeping.
 func MonotonicNanoseconds() int64 {
 	ns, _, _ := darwinRawSyscall6(clockGettimeNsecNpAddr, clockUptimeRaw, 0, 0, 0, 0, 0)

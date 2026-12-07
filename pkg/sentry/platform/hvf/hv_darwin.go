@@ -57,6 +57,9 @@ const (
 //go:linkname darwinSyscall6 syscall.syscall6
 func darwinSyscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno)
 
+//go:linkname darwinRawSyscall6 syscall.rawSyscall6
+func darwinRawSyscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno)
+
 func dlopenTrampoline()
 func addrOfDlopen() uintptr
 
@@ -227,3 +230,4 @@ func hvVMUnmap(ipa uint64, size uintptr) error {
 
 //go:cgo_import_dynamic libc_dlopen dlopen "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_dlsym dlsym "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic libc_mach_absolute_time mach_absolute_time "/usr/lib/libSystem.B.dylib"

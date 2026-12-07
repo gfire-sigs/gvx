@@ -28,15 +28,17 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 `New` in `pkg/gvx/sandbox.go` performs these steps in order. From step 2 on, each failed step calls `Sandbox.Close` through one `cleanup` function.
 
 1. `Config.normalize` validates the configuration, and `applyHostMemoryDefaults` reads the host RAM (`pkg/gvx/config.go`, `pkg/gvx/hostmem.go`).
-2. `hostcerts.Collect` collects the host certificates when `Config.HostCACerts` is set (`pkg/gvx/sandbox.go`, `pkg/gvx/hostcerts`).
-3. `openPlatform` opens the execution backend, and `newBootClocks` primes the guest clocks (`pkg/gvx/sandbox.go`, `pkg/gvx/kernel_runner.go`).
-4. `openExtensions` validates and binds each entry of `Config.Extensions` (`pkg/gvx/extension_runner.go`).
-5. `initOCILayers` compiles the image layers and opens one read-only handle per layer (`pkg/gvx/image.go`).
-6. `openMounts` opens the `hostfs` workspace or the `ext4lite` image of every mount (`pkg/gvx/mounts.go`).
-7. `initNetstack` builds the Netstack and binds every host socket (`pkg/gvx/netstack.go`, `pkg/gvx/boot_net.go`).
-8. `createKernelMemoryFile` allocates the backing memory, and `attachChunkMemory` routes file chunks into it (`pkg/gvx/kernel_runner.go`, `pkg/gvx/chunkmemory.go`).
-9. `openCheckpointBundleFiles` runs when `Config.CheckpointDir` is set (`pkg/gvx/checkpoint.go`).
-10. `hostlockdown.Apply` seals the host process, and `SetThreadInit` binds new platform threads (`pkg/gvx/sandbox.go`, `pkg/hostlockdown`).
+2. `captureHostIdentity` reads the host user and groups when `Config.HostIdentity` or a `perms=host` mount needs them (`pkg/gvx/identity.go`).
+3. `hostcerts.Collect` collects the host certificates when `Config.HostCACerts` is set (`pkg/gvx/sandbox.go`, `pkg/gvx/hostcerts`).
+4. `openPlatform` opens the execution backend (`pkg/gvx/sandbox.go`).
+5. `guestFeatureSet` reads the CPU features of the platform, `restrictToCPUProfile` limits them to `Config.CPUProfile`, and `newBootClocks` primes the guest clocks (`pkg/gvx/kernel_runner.go`, `pkg/gvx/cpu_profile.go`).
+6. `openExtensions` validates and binds each entry of `Config.Extensions` (`pkg/gvx/extension_runner.go`).
+7. `initOCILayers` compiles the image layers and opens one read-only handle per layer (`pkg/gvx/image.go`).
+8. `openMounts` opens the `hostfs` workspace or the `ext4lite` image of every mount (`pkg/gvx/mounts.go`).
+9. `initNetstack` builds the Netstack and binds every host socket (`pkg/gvx/netstack.go`, `pkg/gvx/boot_net.go`).
+10. `createKernelMemoryFile` allocates the backing memory, and `attachChunkMemory` routes file chunks into it (`pkg/gvx/kernel_runner.go`, `pkg/gvx/chunkmemory.go`).
+11. `openCheckpointBundleFiles` runs when `Config.CheckpointDir` is set (`pkg/gvx/checkpoint.go`).
+12. `hostlockdown.Apply` seals the host process, and `SetThreadInit` binds new platform threads (`pkg/gvx/sandbox.go`, `pkg/hostlockdown`).
 
 ### 2.2 Lifecycle of a Fresh Sandbox: `Run`
 
@@ -78,7 +80,7 @@ The SDK leaves four tasks to its caller. `rungvx run` performs all of them in `p
 
 `gvx.Restore` in `pkg/gvx/restore.go` follows the steps of `New` in [Section 2.1](#21-lifecycle-of-a-fresh-sandbox-new). It differs in the host resources below.
 
-1. **Configuration**: `Restore` rejects a `Config` with extensions or with an ephemeral mount before any handle opens. A restore supports neither.
+1. **Configuration**: `Restore` rejects a `Config` with extensions or with an ephemeral mount before any handle opens. A restore supports neither. It rejects a `CPUProfile` other than `host` as well, because the bundle holds the CPU features of the saved guest.
 2. **Manifest**: `Restore` reads and validates `manifest.json` next. An empty `NetworkMode` or `Architecture` field of the `Config` takes the value of the manifest. `restorePlatform` derives the platform, and `inheritRestoreMountLimits` derives the mount limits.
 3. **Checkpoint bundle**: `Restore` opens `state.img`, `pages.meta`, and `pages.img` read-only before the lockdown. It loads the pages and the kernel state after the lockdown.
 4. **Image**: `openManifestLayers` opens the layers that the manifest names when `hasLayerSource` is false. It is false when the `Config` names no layer tar, no image, no ELF bytes, and no binary path. Otherwise `Restore` runs `initOCILayers` as `New` does.
@@ -124,7 +126,7 @@ This table maps the files of `pkg/gvx` to their role.
 | `stdio_device.go` | `Open` of the guest stdio devices, which creates their file descriptions. |
 | `stdin_pump.go` | Methods of `stdinPump`: the host reads behind guest stdin and the checkpoint save barriers. |
 | `tty_export.go`, `tty_darwin.go`, `tty_linux.go`, `tty_windows.go` | Host terminal detection, size, raw mode, and resize events. |
-| `identity.go`, `user.go`, `guestfile.go` | Hostname and `/etc/hosts`, guest user resolution from `/etc/passwd` and `/etc/group`, guest file reader. |
+| `identity.go`, `user.go`, `guestfile.go` | Hostname and `/etc/hosts`, guest user resolution from `/etc/passwd` and `/etc/group`, guest file reader, and `captureHostIdentity` for `Config.HostIdentity` and `perms=host` mounts. |
 | `reboot.go`, `keyctl.go` | Syscall table entries for `reboot(2)` and `keyctl(2)`. |
 | `elfheader.go`, `nonpie.go` | ELF64 header parsing for `-bin`, lowest load address, and the non-PIE failure hint. |
 | `image.go`, `image_pull.go` | Layer cache constructors, `initOCILayers`, `ResolveImage`, pull policy, and registry resolution order. |
@@ -141,6 +143,8 @@ This table maps the files of `pkg/gvx` to their role.
 | `unix_forward.go` | Guest Unix socket adapters, `dialGuestUnix`, boot-time forwards, and the save-time drain. |
 | `rpcfs_local.go` | `ServeMount` of a restore with `rungvx mount serve`, and the local `rpcfs` client over a pre-opened `hostfs.Workspace`. |
 | `platform_systrap_linux.go`, `platform_systrap_native.go`, `platform_systrap_other.go` | `openSystrap` and `probeStub` for each host OS. |
+| `platform_kvm_linux.go`, `platform_kvm_other.go` | `openKVM`, `openKVMAuto`, `probeKVMInfo`, and the detection of a guest VM that decides whether `auto` may pick KVM; the stubs for other hosts. |
+| `cpu_profile.go` | `CPUProfile`, `ParseCPUProfile`, and `restrictToCPUProfile`, which limit the CPU features that the Sentry reports to the guest. |
 | `syscallfilter_linux.go`, `syscallfilter_other.go` | Linux `seccomp` program of the Sentry and the nil variant for other hosts. |
 | `seccomp_enforce_linux.go`, `seccomp_log_linux.go`, `cgo_linux.go`, `nocgo_linux.go` | Build constants: `seccompLogOnly` behind the `gvx_seccomp_log` tag and `cgoBuild` for the C runtime. |
 | `lockdown_bridge_other.go`, `lockdown_bridge_windows.go` | Post-lockdown file broker and thread binder. |

@@ -12,10 +12,10 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Run one job family: all, build, repro, dind, linux, darwin, or windows"
+        description: "Run one job family: all, build, repro, dind, snapshot, linux, darwin, or windows"
         type: choice
         default: all
-        options: [all, build, repro, dind, linux, darwin, windows]
+        options: [all, build, repro, dind, snapshot, linux, darwin, windows]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -36,7 +36,7 @@ env:
   OWNED_RUNTIME: >-
     ./pkg/gvx/...
   OWNED_CORE: >-
-    ./cmd/... ./internal/... ./tools/upstream/... ./tools/licenses/... ./tools/gvisorlint/... ./tools/gostateify/... ./tools/slimlink/...
+    ./cmd/... ./internal/... ./tools/upstream/... ./tools/licenses/... ./tools/gvisorlint/... ./tools/gostateify/... ./tools/slimlink/... ./tools/snapshotimage/...
     ./pkg/rungvx/... ./pkg/oci/... ./pkg/netbackend/... ./pkg/hostlockdown/... ./pkg/ipset/... ./pkg/tcpip/link/vxlan/... ./pkg/tcpip/link/wgtun/...
     ./pkg/abi/linux/... ./pkg/cpuid/... ./pkg/erofs/... ./pkg/fd/... ./pkg/fdnotifier/... ./pkg/fsutil/... ./pkg/hostarch/...
     ./pkg/memutil/... ./pkg/rawfile/... ./pkg/ring0/... ./pkg/state/... ./pkg/sync/... ./pkg/syserr/...
@@ -49,7 +49,7 @@ env:
   # Packages that gvx wrote. Upstream packages carry vet findings that the
   # project does not fix.
   VET: >-
-    ./cmd/... ./internal/... ./tools/upstream/... ./tools/licenses/... ./tools/gvisorlint/... ./tools/gostateify/... ./tools/slimlink/...
+    ./cmd/... ./internal/... ./tools/upstream/... ./tools/licenses/... ./tools/gvisorlint/... ./tools/gostateify/... ./tools/slimlink/... ./tools/snapshotimage/...
     ./pkg/gvx/... ./pkg/rungvx/... ./pkg/oci/... ./pkg/netbackend/... ./pkg/hostlockdown/... ./pkg/ipset/... ./pkg/tcpip/link/vxlan/... ./pkg/tcpip/link/wgtun/...
     ./pkg/sentry/blockdev/... ./pkg/sentry/socket/netlink/genetlink/...
     ./pkg/sentry/platform/hvcommon/... ./pkg/sentry/platform/hvf/... ./pkg/sentry/platform/whpx/...
@@ -74,7 +74,7 @@ jobs:
           go-version-file: go.mod
       - name: Check Go formatting
         run: |
-          unformatted=$(gofmt -l cmd e2e internal scripts tools/upstream tools/licenses tools/gvisorlint tools/androidprobe tools/gostateify tools/slimlink \
+          unformatted=$(gofmt -l cmd e2e internal scripts tools/upstream tools/licenses tools/gvisorlint tools/androidprobe tools/gostateify tools/slimlink tools/snapshotimage \
             pkg/gvx pkg/rungvx pkg/oci pkg/netbackend pkg/hostlockdown pkg/syserr pkg/ipset pkg/tcpip/link/vxlan pkg/tcpip/link/wgtun \
             pkg/sentry/blockdev pkg/sentry/socket/netlink/genetlink pkg/sentry/platform/hvcommon \
             pkg/sentry/platform/hvf pkg/sentry/platform/whpx pkg/sentry/fsimpl/chunkcache \
@@ -250,14 +250,14 @@ jobs:
         run: go test -race -count=1 $OWNED_STORAGE
       - name: Test core and runtime packages
         if: matrix.shard == 'runtime'
-        run: go test -race -count=1 $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/...
+        run: go test -race -count=1 $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/... ./pkg/sentry/platform/kvm/...
       # The release builds without cgo, so the steps below do too. The race
       # step above runs the systrap package in a cgo build.
       - name: Test systrap engine and end-to-end suite
         if: matrix.shard == 'runtime'
         env:
           CGO_ENABLED: "0"
-        run: go test -count=1 ./pkg/hostlockdown/ ./pkg/gvx/ ./pkg/sentry/platform/systrap/ ./e2e/
+        run: go test -count=1 ./pkg/hostlockdown/ ./pkg/gvx/ ./pkg/sentry/platform/systrap/ ./pkg/sentry/platform/kvm/ ./e2e/
       # A hosted runner has 4 KB pages. The variable runs the sub-block layer
       # of a 16 KB host (Android) under the guest probes.
       - name: Test the systrap sub-block layer
@@ -508,3 +508,18 @@ jobs:
         run: |
           mkdir -p "$HOME/.cache/gvx/dind-layers"
           GVX_E2E_DIND_CACHE_DIR="$HOME/.cache/gvx/dind-layers" go test -v -count=1 -timeout 15m -run '^TestE2EDockerBuildDindLocalRegistry$' ./e2e
+
+  snapshot-image:
+    name: snapshot image build and restore in docker
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'snapshot'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build a pre-warmed snapshot image and restore it in a container
+        run: ./scripts/snapshot-image-demo.sh

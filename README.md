@@ -135,13 +135,13 @@ For full container orchestration workflows, see the [Docker Engine (`docker:dind
 
 ### How It Works
 
-Three execution backends run guest machine code directly on the host CPU: `hvf` (`Hypervisor.framework` on Apple Silicon macOS), `whpx` (Windows Hypervisor Platform), and `systrap` (isolated stub processes on Linux, Android, and opt-in Windows). Select an engine with `--backend` and an image architecture with `--platform linux/ARCH`.
+Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, `kvm`, and `systrap`. `hvf` targets Apple Silicon, `whpx` targets Windows, `kvm` targets 4 KiB Linux, and `systrap` covers Linux, Android, and opt-in Windows. `--backend=auto` prefers `kvm` on 4 KiB bare-metal Linux with `/dev/kvm`; pass `--backend` for an engine and `--platform linux/ARCH` for image architecture.
 
 ![Overview of the gvx Sandbox Architecture](docs/assets/overview.svg)
 
-| Property | `gvx` (`hvf` / `whpx`) | `gvx` (`systrap`) | WSL2 / Lima / Docker Desktop |
+| Property | `gvx` (`hvf` / `whpx` / `kvm`) | `gvx` (`systrap`) | WSL2 / Lima / Docker Desktop |
 | :--- | :--- | :--- | :--- |
-| **Host OS** | macOS (`arm64`), Windows (`amd64`, `arm64`) | Linux (`amd64`, `arm64`), Android (`arm64`), Windows (opt-in) | Windows, macOS |
+| **Host OS** | macOS (`arm64`), Windows (`amd64`, `arm64`), Linux (`amd64`, `arm64`, 4 KiB) | Linux (`amd64`, `arm64`), Android (`arm64`), Windows (opt-in) | Windows, macOS |
 | **Background VM / Daemon** | None (one process per sandbox) | None (one process plus stub processes) | Persistent Linux VM and daemon |
 | **Runtime Privileges** | Standard user account | Standard user account | Initial VM or driver setup |
 | **Guest Architecture** | Matches host CPU only | Matches host CPU only | Cross-arch via QEMU or Rosetta |
@@ -240,7 +240,8 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 | [`docs/glossary.md`](docs/glossary.md): Terms, backends, and deliverables | [`docs/extensions-plan.md`](docs/extensions-plan.md): Extension SPI and `ext/` submodule |
 | [`docs/recipes/docker-engine.md`](docs/recipes/docker-engine.md): Run `docker:dind` inside `gvx` | [`docs/moonshots.md`](docs/moonshots.md): Host GPU acceleration architecture |
 | [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | Component specs: [`rungvx`](docs/components/rungvx.md), [`hypervisors`](docs/components/hypervisors.md), [`netbackend`](docs/components/netbackend.md), [`oci`](docs/components/oci.md), [`hostfs`](docs/components/hostfs.md), [`ext4lite`](docs/components/ext4lite.md), [`hostlockdown`](docs/components/hostlockdown.md), [`containerd-shim`](docs/components/containerd-shim.md), [`gpu-extension`](docs/components/gpu-extension.md), [`android`](docs/components/android.md) |
-| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
+| [`docs/recipes/snapshot-image.md`](docs/recipes/snapshot-image.md): Pre-warmed snapshot container images | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
+| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | |
 
 ## Development and Contributing
 

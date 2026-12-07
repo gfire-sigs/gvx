@@ -104,6 +104,8 @@ type archWorker struct {
 	icFlushCount atomic.Uint64
 	// tlbFlushCount tracks completed TTBR0/TLBI flushes issued by this worker.
 	tlbFlushCount atomic.Uint64
+	// checkedCounterGen is the highest vm.counterCheckGen verified on this vCPU.
+	checkedCounterGen uint64
 }
 
 // reloadAddr is the address of the stub reload routine in the guest.
@@ -121,6 +123,7 @@ func (w *vcpuWorker) initVCPU() error {
 		w.destroyed.Store(true)
 		return errors.Join(err, hvVCPUDestroy(id))
 	}
+	w.verifyCounter()
 	return nil
 }
 
@@ -158,13 +161,15 @@ func (w *vcpuWorker) configure() error {
 	if err := w.readIDRegisters(); err != nil {
 		return err
 	}
-	w.ids.Counter = readSystemCounter
+	w.ids.Counter = w.vm.guestCounterValue
 	w.needsReset = true
 	return nil
 }
 
-// readIDRegisters caches the host ID registers that hvcommon.IDRegisters
-// exposes through its EL0 allowlist masks.
+// readIDRegisters caches the ID registers of the vCPU that
+// hvcommon.IDRegisters exposes through its EL0 allowlist masks. The framework
+// can hide a host feature in them, so they are not the host registers.
+// Platform.GuestFeatureSet limits AT_HWCAP to the features that they report.
 func (w *vcpuWorker) readIDRegisters() error {
 	for _, f := range []struct {
 		reg uint32
@@ -341,6 +346,11 @@ func (w *vcpuWorker) prepareEntry(pt *stage1Tables) error {
 	if pt.dead.Load() {
 		return errPageTableReleased
 	}
+	if w.vm != nil {
+		if gen := w.vm.counterCheckGen.Load(); w.checkedCounterGen != gen {
+			w.checkCounterAfterWake(gen)
+		}
+	}
 	if w.needsReset {
 		if err := hvSetReg(w.id, hvRegCPSR, hvcommon.PstateEL1h); err != nil {
 			w.invalidateState()
@@ -461,6 +471,11 @@ func (w *vcpuWorker) onCancel(c *Context, pt *stage1Tables) (bool, *linux.Signal
 	pending := c.interrupted.Load()
 	stale := pt.tlbGen.Load() != w.entry.tlb || pt.dead.Load()
 	quit := w.quit.Load()
+	if !quit && w.vm != nil {
+		if gen := w.vm.counterCheckGen.Load(); w.checkedCounterGen != gen {
+			w.checkCounterAfterWake(gen)
+		}
+	}
 	if !pending && !stale && !quit {
 		// A stale cancellation or spurious unknown exit. Resume directly where
 		// the vCPU stopped without rewriting CommPage or w.entry.
@@ -520,6 +535,11 @@ func (w *vcpuWorker) onStubExit(ac *arch.Context64) (bool, *linux.SignalInfo, ho
 		w.synced = syncState{}
 	}
 	w.resume = resumeFromReload
+	if !w.quit.Load() && w.vm != nil {
+		if gen := w.vm.counterCheckGen.Load(); w.checkedCounterGen != gen {
+			w.checkCounterAfterWake(gen)
+		}
+	}
 	switch act.kind {
 	case exitSyscall:
 		ac.StateData().OrigR0 = comm.Regs[0]

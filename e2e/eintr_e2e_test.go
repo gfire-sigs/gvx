@@ -53,6 +53,9 @@ func TestE2EBlockedSocketCallSurvivesSignal(t *testing.T) {
 				t.Fatalf("eintrprobe checks exited with %d\n%s", code, out)
 			}
 			for _, name := range want {
+				if !strings.Contains(out, "START "+name+"\n") {
+					t.Errorf("check %s did not log START line\n%s", name, out)
+				}
 				if !strings.Contains(out, "PASS "+name+"\n") {
 					t.Errorf("check %s did not pass\n%s", name, out)
 				}

@@ -35,6 +35,20 @@ func isWhiteout(stat *linux.Statx) bool {
 	return stat.Mode&linux.S_IFMT == linux.S_IFCHR && stat.RdevMajor == 0 && stat.RdevMinor == 0
 }
 
+// noPosixACLFilesystem is implemented by layer filesystems (such as EROFS)
+// that never store POSIX ACL extended attributes, allowing lookupLocked to
+// avoid two redundant GetPosixACLAt calls per cold dentry lookup.
+type noPosixACLFilesystem interface {
+	NoPosixACL() bool
+}
+
+// immutableReadOnlyFilesystem is implemented by layer filesystems (such as
+// EROFS) whose inode metadata never changes after mount, allowing overlayfs to
+// serve StatAt for uncopied lower non-directory files from cached lookup data.
+type immutableReadOnlyFilesystem interface {
+	ImmutableReadOnly() bool
+}
+
 // DrainDentryCache implements vfs.FilesystemImpl.DrainDentryCache.
 func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
 	return linuxerr.EOPNOTSUPP
@@ -91,17 +105,17 @@ func (fs *filesystem) renameMuRUnlockAndCheckDrop(ctx context.Context, dsp **[]*
 	}
 	ds := **dsp
 	// Only go through calling dentry.checkDropLocked() (which requires
-	// re-locking renameMu) if we actually have any dentries with zero refs.
-	checkAny := false
-	for i := range ds {
-		if ds[i].refs.Load() == 0 {
-			checkAny = true
-			break
+	// re-locking renameMu) for dentries that tryCacheUnused could not cache
+	// under the leaf dentryCache mutex.
+	var needLock []*dentry
+	for _, d := range ds {
+		if d.refs.Load() == 0 && !fs.tryCacheUnused(d) {
+			needLock = append(needLock, d)
 		}
 	}
-	if checkAny {
+	if len(needLock) > 0 {
 		fs.renameMu.NestedLock(idx)
-		for _, d := range ds {
+		for _, d := range needLock {
 			d.checkDropLocked(ctx)
 		}
 		fs.renameMu.NestedUnlock(idx)
@@ -121,6 +135,62 @@ func (fs *filesystem) renameMuUnlockAndCheckDrop(ctx context.Context, ds **[]*de
 	}
 	fs.renameMu.NestedUnlock(idx)
 	putDentrySlice(*ds)
+}
+
+// stepReadLocked resolves rp.Component() using only a read lock on d.dirMu
+// when the child is already cached in d.children (or is "." or ".."). It
+// returns hit=false on a cache miss so the caller can upgrade to a write lock.
+//
+// Preconditions:
+//   - fs.renameMu must be locked.
+//   - d.dirMu must be locked for reading.
+//   - !rp.Done().
+func (fs *filesystem) stepReadLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry) (*dentry, lookupLayer, bool, bool, error) {
+	if !d.isDir() {
+		return nil, lookupLayerNone, false, true, linuxerr.ENOTDIR
+	}
+	if err := d.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+		return nil, lookupLayerNone, false, true, err
+	}
+	name := rp.Component()
+	if name == "." {
+		rp.Advance()
+		return d, d.topLookupLayer(), false, true, nil
+	}
+	if name == ".." {
+		parent := d.parent.Load()
+		if isRoot, err := rp.CheckRoot(ctx, &d.vfsd); err != nil {
+			return nil, lookupLayerNone, false, true, err
+		} else if isRoot || parent == nil {
+			rp.Advance()
+			return d, d.topLookupLayer(), false, true, nil
+		}
+		if err := rp.CheckMount(ctx, &parent.vfsd); err != nil {
+			return nil, lookupLayerNone, false, true, err
+		}
+		rp.Advance()
+		return parent, parent.topLookupLayer(), false, true, nil
+	}
+	if uint64(len(name)) > fs.maxFilenameLen {
+		return nil, lookupLayerNone, false, true, linuxerr.ENAMETOOLONG
+	}
+	child, ok := d.children[name]
+	if !ok {
+		return nil, lookupLayerNone, false, false, nil
+	}
+	if err := rp.CheckMount(ctx, &child.vfsd); err != nil {
+		return nil, lookupLayerNone, false, true, err
+	}
+	if child.isSymlink() && rp.ShouldFollowSymlink() {
+		target, err := child.readlink(ctx)
+		if err != nil {
+			return nil, lookupLayerNone, false, true, err
+		}
+		followedSymlink, err := rp.HandleSymlink(target)
+		return d, child.topLookupLayer(), followedSymlink, true, err
+	}
+	rp.Advance()
+	return child, child.topLookupLayer(), false, true, nil
 }
 
 // stepLocked resolves rp.Component() to an existing file, starting from the
@@ -239,9 +309,17 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 		}
 		// The link count of the topmost lower file decides
 		// child.landlockLinked. Not all layers report it.
+		layerImpl := childVD.Mount().Filesystem().Impl()
 		statMask := mask
-		if topLookupLayer == lookupLayerNone && !isUpper && fs.opts.UpperRoot.Ok() {
-			statMask |= linux.STATX_NLINK
+		immutableLower := false
+		if topLookupLayer == lookupLayerNone && !isUpper {
+			if fs.opts.UpperRoot.Ok() {
+				statMask |= linux.STATX_NLINK
+			}
+			if imm, ok := layerImpl.(immutableReadOnlyFilesystem); ok && imm.ImmutableReadOnly() {
+				immutableLower = true
+				statMask |= linux.STATX_BASIC_STATS
+			}
 		}
 		stat, err := vfsObj.StatAt(ctx, fs.creds, childPop, &vfs.StatOptions{
 			Mask: statMask,
@@ -288,16 +366,19 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 				topLookupLayer = lookupLayerLower
 			}
 
-			// Fetch POSIX ACLs.
-			acl, err := vfsObj.GetPosixACLAt(ctx, fs.creds, childPop, vfs.AccessACL)
-			if err != nil {
-				lookupErr = err
-				return false
-			}
-			defaultACL, err := vfsObj.GetPosixACLAt(ctx, fs.creds, childPop, vfs.DefaultACL)
-			if err != nil {
-				lookupErr = err
-				return false
+			// Fetch POSIX ACLs unless the topmost layer never carries them.
+			var acl, defaultACL *vfs.PosixACL
+			if noACL, ok := layerImpl.(noPosixACLFilesystem); !ok || !noACL.NoPosixACL() {
+				acl, err = vfsObj.GetPosixACLAt(ctx, fs.creds, childPop, vfs.AccessACL)
+				if err != nil {
+					lookupErr = err
+					return false
+				}
+				defaultACL, err = vfsObj.GetPosixACLAt(ctx, fs.creds, childPop, vfs.DefaultACL)
+				if err != nil {
+					lookupErr = err
+					return false
+				}
 			}
 
 			child.mode = atomicbitops.FromUint32(uint32(stat.Mode))
@@ -309,6 +390,13 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			child.devMinor = atomicbitops.FromUint32(stat.DevMinor)
 			child.ino = atomicbitops.FromUint64(stat.Ino)
 			child.landlockLinked = statMask&linux.STATX_NLINK != 0 && !isDir && stat.Mask&linux.STATX_NLINK != 0 && stat.Nlink > 1
+			if immutableLower && !isDir {
+				cachedStat := stat
+				cachedStat.Attributes &^= linux.STATX_ATTR_MOUNT_ROOT
+				cachedStat.AttributesMask &^= linux.STATX_ATTR_MOUNT_ROOT
+				child.lowerStat = cachedStat
+				child.hasLowerStat = true
+			}
 		}
 
 		// For non-directory files, only the topmost layer that contains a file
@@ -471,9 +559,14 @@ func (ll lookupLayer) existsInOverlay() bool {
 func (fs *filesystem) walkParentDirLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry, ds **[]*dentry) (*dentry, error) {
 	dirIdx := d.dirLockIndex(dirLockD1)
 	for !rp.Final() {
-		d.dirMu.NestedLock(dirIdx)
-		next, _, _, err := fs.stepLocked(ctx, rp, d, ds)
-		d.dirMu.NestedUnlock(dirIdx)
+		d.dirMu.NestedRLock(dirIdx)
+		next, _, _, hit, err := fs.stepReadLocked(ctx, rp, d)
+		d.dirMu.NestedRUnlock(dirIdx)
+		if !hit {
+			d.dirMu.NestedLock(dirIdx)
+			next, _, _, err = fs.stepLocked(ctx, rp, d, ds)
+			d.dirMu.NestedUnlock(dirIdx)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -492,9 +585,14 @@ func (fs *filesystem) resolveLocked(ctx context.Context, rp *vfs.ResolvingPath, 
 	d := rp.Start().Impl().(*dentry)
 	dirIdx := d.dirLockIndex(dirLockD1)
 	for !rp.Done() {
-		d.dirMu.NestedLock(dirIdx)
-		next, _, _, err := fs.stepLocked(ctx, rp, d, ds)
-		d.dirMu.NestedUnlock(dirIdx)
+		d.dirMu.NestedRLock(dirIdx)
+		next, _, _, hit, err := fs.stepReadLocked(ctx, rp, d)
+		d.dirMu.NestedRUnlock(dirIdx)
+		if !hit {
+			d.dirMu.NestedLock(dirIdx)
+			next, _, _, err = fs.stepLocked(ctx, rp, d, ds)
+			d.dirMu.NestedUnlock(dirIdx)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -648,7 +746,7 @@ func (fs *filesystem) BoundEndpointAt(ctx context.Context, rp *vfs.ResolvingPath
 	if err != nil {
 		return nil, err
 	}
-	if err := d.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
+	if err := d.checkBoundEndpointPermissions(rp.Credentials()); err != nil {
 		return nil, err
 	}
 	layerVD := d.topLayer()
@@ -703,6 +801,9 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 		if old.isDir() {
 			return linuxerr.EPERM
 		}
+		if err := old.checkLinkPermissions(rp.Credentials()); err != nil {
+			return err
+		}
 		if err := old.copyUpLocked(ctx); err != nil {
 			return err
 		}
@@ -718,7 +819,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			}
 		}
 		createCreds := parent.credsForCreate(rp.Credentials(), parent.isSGIDSet())
-		if err := vfsObj.LinkAt(ctx, createCreds, &vfs.PathOperation{
+		if err := vfsObj.LinkAt(old.scratchUpperCtx(ctx), createCreds, &vfs.PathOperation{
 			Root:  old.upperVD,
 			Start: old.upperVD,
 		}, &newpop); err != nil {
@@ -813,7 +914,9 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 				return err
 			}
 		}
-		createCreds := parent.credsForCreate(rp.Credentials(), parent.isSGIDSet())
+		sgidSet := parent.isSGIDSet()
+		createCreds := parent.credsForCreate(rp.Credentials(), sgidSet)
+		opts.Mode = parent.scratchCreateMode(rp.Credentials(), opts.Mode, sgidSet)
 		if err := vfsObj.MknodAt(ctx, createCreds, &pop, &opts); err != nil {
 			if haveUpperWhiteout {
 				fs.cleanupRecreateWhiteout(ctx, vfsObj, &pop)
@@ -877,12 +980,23 @@ afterTrailingSymlink:
 	if mayCreate && rp.MustBeDir() {
 		return nil, linuxerr.EISDIR
 	}
-	// Determine whether or not we need to create a file.
+	// Determine whether or not we need to create a file. Fast-path warm lookups
+	// under a shared dirMu read lock before falling back to an exclusive write lock.
 	dirIdx := parent.dirLockIndex(dirLockD1)
-	parent.dirMu.NestedLock(dirIdx)
-	child, topLookupLayer, followedSymlink, err := fs.stepLocked(ctx, rp, parent, &ds)
-	if followedSymlink {
+	parent.dirMu.NestedRLock(dirIdx)
+	child, topLookupLayer, followedSymlink, hit, err := fs.stepReadLocked(ctx, rp, parent)
+	parent.dirMu.NestedRUnlock(dirIdx)
+	if !hit {
+		parent.dirMu.NestedLock(dirIdx)
+		child, topLookupLayer, followedSymlink, err = fs.stepLocked(ctx, rp, parent, &ds)
+		if !followedSymlink && linuxerr.Equals(linuxerr.ENOENT, err) && mayCreate {
+			fd, err := fs.createAndOpenLocked(ctx, rp, parent, &opts, &ds, topLookupLayer == lookupLayerUpperWhiteout)
+			parent.dirMu.NestedUnlock(dirIdx)
+			return fd, err
+		}
 		parent.dirMu.NestedUnlock(dirIdx)
+	}
+	if followedSymlink {
 		if mustCreate {
 			// EEXIST must be returned if an existing symlink is opened with O_EXCL.
 			return nil, linuxerr.EEXIST
@@ -895,12 +1009,6 @@ afterTrailingSymlink:
 		start = parent
 		goto afterTrailingSymlink
 	}
-	if linuxerr.Equals(linuxerr.ENOENT, err) && mayCreate {
-		fd, err := fs.createAndOpenLocked(ctx, rp, parent, &opts, &ds, topLookupLayer == lookupLayerUpperWhiteout)
-		parent.dirMu.NestedUnlock(dirIdx)
-		return fd, err
-	}
-	parent.dirMu.NestedUnlock(dirIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -968,9 +1076,13 @@ func (d *dentry) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath
 	}
 	defer rp.Mount().EndWrite()
 	if opts.Flags&linux.O_TRUNC != 0 {
-		return d.copyUpForTruncateLocked(ctx)
+		if err := d.copyUpForTruncateLocked(ctx); err != nil {
+			return err
+		}
+	} else if err := d.copyUpForWriteLocked(ctx); err != nil {
+		return err
 	}
-	return d.copyUpForWriteLocked(ctx)
+	return d.scratchClearPrivsOnWriteOpen(ctx, rp.Credentials())
 }
 
 // Preconditions: If vfs.AccessTypesForOpenFlags(opts).MayWrite() and d is not a
@@ -1044,10 +1156,11 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
 		}
 	}
 	// Create the file on the upper layer, and get an FD representing it.
-	createCreds := parent.credsForCreate(creds, parent.isSGIDSet())
+	sgidSet := parent.isSGIDSet()
+	createCreds := parent.credsForCreate(creds, sgidSet)
 	upperFD, err := vfsObj.OpenAt(ctx, createCreds, &pop, &vfs.OpenOptions{
 		Flags: opts.Flags&^vfs.FileCreationFlags | linux.O_CREAT | linux.O_EXCL,
-		Mode:  opts.Mode,
+		Mode:  parent.scratchCreateMode(creds, opts.Mode, sgidSet),
 	})
 	if err != nil {
 		if haveUpperWhiteout {
@@ -1705,8 +1818,7 @@ func (d *dentry) isNoopChown(opts *vfs.SetStatOptions) bool {
 
 // Preconditions: d.fs.renameMu must be held for reading, and the caller must hold a reference on d.
 func (d *dentry) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
-	mode := linux.FileMode(d.mode.Load())
-	if err := vfs.CheckSetStat(ctx, rp.Credentials(), &opts, mode, d.accessACL.Load(), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load())); err != nil {
+	if err := d.checkSetStat(ctx, rp.Credentials(), &opts); err != nil {
 		return err
 	}
 	if opts.NeedWritePerm {
@@ -1778,22 +1890,26 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 
 	var stat linux.Statx
 	if layerMask := opts.Mask &^ statInternalMask; layerMask != 0 {
-		layerVD := d.topLayer()
-		var err error
-		stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
-			Root:  layerVD,
-			Start: layerVD,
-		}, &vfs.StatOptions{
-			Mask: layerMask,
-			Sync: opts.Sync,
-		})
-		if err != nil {
-			return linux.Statx{}, err
+		if !d.isCopiedUp() && d.hasLowerStat && layerMask&^d.lowerStat.Mask == 0 {
+			stat = d.lowerStat
+		} else {
+			layerVD := d.topLayer()
+			var err error
+			stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
+				Root:  layerVD,
+				Start: layerVD,
+			}, &vfs.StatOptions{
+				Mask: layerMask,
+				Sync: opts.Sync,
+			})
+			if err != nil {
+				return linux.Statx{}, err
+			}
+			// The layer's STATX_ATTR_MOUNT_ROOT refers to the layer mount, not
+			// the overlay mount.
+			stat.Attributes &^= linux.STATX_ATTR_MOUNT_ROOT
+			stat.AttributesMask &^= linux.STATX_ATTR_MOUNT_ROOT
 		}
-		// The layer's STATX_ATTR_MOUNT_ROOT refers to the layer mount, not
-		// the overlay mount.
-		stat.Attributes &^= linux.STATX_ATTR_MOUNT_ROOT
-		stat.AttributesMask &^= linux.STATX_ATTR_MOUNT_ROOT
 	}
 	d.statInternalTo(ctx, &opts, &stat)
 	rp.AddMountRootAttr(&d.vfsd, &stat)
@@ -2097,7 +2213,7 @@ func (fs *filesystem) setXattrLocked(ctx context.Context, d *dentry, mnt *vfs.Mo
 	// Notably, we use the caller's creds here rather than the filesystem's creds,
 	// since setting some xattrs includes additional UID/GID and userns-related checks
 	// and translations.
-	return vfsObj.SetXattrAt(ctx, creds, &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, opts)
+	return vfsObj.SetXattrAt(ctx, d.scratchXattrUpperCreds(creds, opts.Name), &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, opts)
 }
 
 // RemoveXattrAt implements vfs.FilesystemImpl.RemoveXattrAt.
@@ -2150,7 +2266,7 @@ func (fs *filesystem) removeXattrLocked(ctx context.Context, d *dentry, mnt *vfs
 		return err
 	}
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
-	return vfsObj.RemoveXattrAt(ctx, creds, &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, name)
+	return vfsObj.RemoveXattrAt(ctx, d.scratchXattrUpperCreds(creds, name), &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, name)
 }
 
 // GetPosixACLAt implements vfs.FilesystemImpl.GetPosixACLAt.

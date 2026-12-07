@@ -81,10 +81,21 @@ run_test_suite "e2e.test (shell)" e2e.test 30m 1
 
 # Switch adbd to root only for the hostfs and overlay hard-link suites, because
 # Android's shell SELinux domain denies linkat(2) on /data/local/tmp.
+#
+# adbd closes the connection when it restarts as another user, so the adb
+# client can report an error although the switch succeeds. The function
+# ignores the status of the command for that reason. It reads the user ID of
+# the adb shell, and it sends the command again while the user ID is wrong.
 switch_adb_uid() {
-	local want_uid=$1 mode=$2 uid=""
-	adb "$mode" >/dev/null 2>&1 || return 1
-	for _ in $(seq 1 30); do
+	local want_uid=$1 mode=$2 uid="" out="" attempt
+	for attempt in $(seq 1 30); do
+		if [ $((attempt % 10)) -eq 1 ]; then
+			out=$(adb "$mode" 2>&1) || true
+			# A user build has no root adbd, and a retry does not change that.
+			if grep -qF "production builds" <<<"$out"; then
+				return 1
+			fi
+		fi
 		adb wait-for-device >/dev/null 2>&1 || true
 		uid=$(adb shell id -u 2>/dev/null | tr -d '\r' || true)
 		if [ "$uid" = "$want_uid" ]; then
@@ -92,6 +103,7 @@ switch_adb_uid() {
 		fi
 		sleep 1
 	done
+	echo "adb $mode: the adb shell user ID is ${uid:-unknown}, want $want_uid: $out" >&2
 	return 1
 }
 

@@ -420,8 +420,9 @@ func TestDocsNameEveryRunFlag(t *testing.T) {
 			}
 		}
 	}
+	// The defaults are those of parseRunArgsWithPlugins, so the set holds every flag of run.
 	fs := flag.NewFlagSet("rungvx", flag.ContinueOnError)
-	registerSandboxFlags(fs, flagDefaults{includeEntrypoint: true})
+	registerSandboxFlags(fs, flagDefaults{includeEntrypoint: true, includeCPUProfile: true})
 	fs.VisitAll(func(f *flag.Flag) {
 		registered = append(registered, f.Name)
 	})
@@ -472,14 +473,14 @@ func comparableKind(typ reflect.Type) bool {
 	return false
 }
 
-// markersForFlag returns the markers that the named flag of the shared flag set accepts. A
+// markersForFlag returns the markers that the named flag of the shared flag set of run accepts. A
 // boolean flag accepts both of its values, so that the test can pick the one that differs from
 // the default of the destination. A flag of another kind accepts its first fitting candidate,
 // so the marker follows the type of the flag and not the destination that the page claims.
 func markersForFlag(name string) []string {
 	accepts := func(candidate string) bool {
 		fresh := flag.NewFlagSet("rungvx", flag.ContinueOnError)
-		registerSandboxFlags(fresh, flagDefaults{includeEntrypoint: true})
+		registerSandboxFlags(fresh, flagDefaults{includeEntrypoint: true, includeCPUProfile: true})
 		f := fresh.Lookup(name)
 		return f != nil && f.Value.Set(candidate) == nil
 	}

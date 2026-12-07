@@ -599,6 +599,7 @@ func (c *Context) hintStubSleep() {
 	if th := c.th.Load(); th != nil {
 		if f := th.fast.Load(); f != nil {
 			f.slot.sm.sleepHint().Store(1)
+			f.handoff.hotInit = false
 		}
 	}
 }

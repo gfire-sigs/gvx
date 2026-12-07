@@ -161,8 +161,8 @@ func (d *dentry) applyTimestampStat(stat *linux.Statx) error {
 }
 
 func (d *dentry) isDead() bool {
-	d.fs.mu.Lock()
-	defer d.fs.mu.Unlock()
+	d.fs.mu.RLock()
+	defer d.fs.mu.RUnlock()
 	return d.dead
 }
 
@@ -294,22 +294,26 @@ func (d *dentry) refreshAs(identityOnly bool) error {
 // StatAt implements vfs.FilesystemImpl.StatAt.
 func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.StatOptions) (linux.Statx, error) {
 	fs.ws.maybeRefreshMeta(false)
-	fs.lock()
-	d, err := fs.resolveLocked(ctx, rp)
+	var (
+		stat linux.Statx
+		d    *dentry
+	)
+	err := fs.resolveForRead(ctx, rp, func(found *dentry) error {
+		d = found
+		e := found.inode.snapshot()
+		stat = found.inode.statxFor(e, fs.devMinor)
+		if e.isDir() && fs.ws.countsDirLinks {
+			if opts.Mask&linux.STATX_NLINK != 0 {
+				stat.Nlink = found.dirLinks(e, stat.Nlink)
+			} else {
+				stat.Mask &^= linux.STATX_NLINK
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		fs.unlock(ctx)
 		return linux.Statx{}, err
 	}
-	e := d.inode.snapshot()
-	stat := d.inode.statxFor(e, fs.devMinor)
-	if e.isDir() && fs.ws.countsDirLinks {
-		if opts.Mask&linux.STATX_NLINK != 0 {
-			stat.Nlink = d.dirLinks(e, stat.Nlink)
-		} else {
-			stat.Mask &^= linux.STATX_NLINK
-		}
-	}
-	fs.unlock(ctx)
 	rp.AddMountRootAttr(&d.vfsd, &stat)
 	return stat, nil
 }

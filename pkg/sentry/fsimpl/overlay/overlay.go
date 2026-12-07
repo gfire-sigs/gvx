@@ -96,6 +96,12 @@ type FilesystemOptions struct {
 	// default is an anonymous number. The root file system of a sandbox sets
 	// them to the number of its disk (see dirdev_xplat.go).
 	DirDevMajor, DirDevMinor uint32
+
+	// Scratch grants write permission on regular files and directories, and
+	// ignores the sticky bit on removal, because writes stay in the upper
+	// layer. Read, execute, owner, privileged xattr, and special-file checks
+	// remain unchanged, and new files belong to their creator.
+	Scratch bool
 }
 
 // filesystem implements vfs.FilesystemImpl.
@@ -137,7 +143,7 @@ type filesystem struct {
 	// distinguishable because they will diverge after copy-up; this isn't true
 	// for non-directory files already on the upper layer.) lowerDevMinors is
 	// protected by devMu.
-	devMu          devMutex `state:"nosave"`
+	devMu          devRWMutex `state:"nosave"`
 	lowerDevMinors map[layerDevNumber]uint32
 
 	// renameMu synchronizes renaming with non-renaming operations in order to
@@ -184,7 +190,7 @@ type filesystem struct {
 	maxFilenameLen uint64
 
 	// unused holds the dentries without references. It is protected by
-	// renameMu. See dentry_cache_xplat.go.
+	// unused.mu (leaf lock). See dentry_cache_xplat.go.
 	unused dentryCache `state:"nosave"`
 
 	// stackDepth is the 1-based overlay stacking depth of this filesystem,
@@ -435,6 +441,10 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	if len(fsopts.LowerRoots) < 2 && !fsopts.UpperRoot.Ok() {
 		ctx.Infof("overlay.FilesystemType.GetFilesystem: at least two lower layers are required when no upper layer is present")
+		return nil, nil, linuxerr.EINVAL
+	}
+	if fsopts.Scratch && !fsopts.UpperRoot.Ok() {
+		ctx.Infof("overlay.FilesystemType.GetFilesystem: scratch requires an upper layer")
 		return nil, nil, linuxerr.EINVAL
 	}
 	stackDepth := computeStackDepth(fsopts)
@@ -721,9 +731,15 @@ func (fs *filesystem) releaseDirIno(orig layerDevNoAndIno) {
 }
 
 func (fs *filesystem) getLowerDevMinor(layerMajor, layerMinor uint32) (uint32, error) {
+	orig := layerDevNumber{layerMajor, layerMinor}
+	fs.devMu.RLock()
+	if minor, ok := fs.lowerDevMinors[orig]; ok {
+		fs.devMu.RUnlock()
+		return minor, nil
+	}
+	fs.devMu.RUnlock()
 	fs.devMu.Lock()
 	defer fs.devMu.Unlock()
-	orig := layerDevNumber{layerMajor, layerMinor}
 	if minor, ok := fs.lowerDevMinors[orig]; ok {
 		return minor, nil
 	}
@@ -784,7 +800,7 @@ type dentry struct {
 	// and dirents (if not nil) is a cache of dirents as returned by
 	// directoryFDs representing this directory. children is protected by
 	// dirMu.
-	dirMu    dirMutex `state:"nosave"`
+	dirMu    dirRWMutex `state:"nosave"`
 	children map[string]*dentry
 	dirents  []vfs.Dirent
 
@@ -863,8 +879,14 @@ type dentry struct {
 	// directories.
 	dirInoHash layerDevNoAndIno
 
-	// unusedEntry links d into fs.unused. It is protected by fs.renameMu.
+	// unusedEntry links d into fs.unused. It is protected by fs.unused.mu.
 	unusedEntry dentryCacheEntry `state:"nosave"`
+
+	// lowerStat caches immutable lower-layer stat fields for non-directory
+	// files on immutable read-only lower filesystems (such as EROFS). Written
+	// once in lookupLocked before publication and read only while !isCopiedUp().
+	lowerStat    linux.Statx `state:"nosave"`
+	hasLowerStat bool        `state:"nosave"`
 
 	// landlockLinked is true if, when the dentry was looked up, its topmost
 	// layer file was a lower non-directory with more than one link in an
@@ -929,6 +951,9 @@ func (d *dentry) DecRef(ctx context.Context) {
 		refs.LogDecRef(d, r)
 	}
 	if r == 0 {
+		if d.fs.tryCacheUnused(d) {
+			return
+		}
 		idx := d.fs.renameLockIndex()
 		d.fs.renameMu.NestedLock(idx)
 		d.checkDropLocked(ctx)
@@ -982,16 +1007,23 @@ func (d *dentry) checkDropLocked(ctx context.Context) {
 //   - d.fs.renameMu must be locked for writing.
 //   - d.refs == 0.
 func (d *dentry) destroyLocked(ctx context.Context) {
+	// Transition d.refs to -1 and unlink from fs.unused atomically under
+	// fs.unused.mu so a concurrent tryCacheUnused cannot re-insert d after it
+	// has been marked destroyed.
+	d.fs.unused.mu.Lock()
 	switch d.refs.Load() {
 	case 0:
 		// Mark the dentry destroyed.
 		d.refs.Store(-1)
 	case -1:
+		d.fs.unused.mu.Unlock()
 		panic("overlay.dentry.destroyLocked() called on already destroyed dentry")
 	default:
+		d.fs.unused.mu.Unlock()
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
-	d.fs.unused.remove(d)
+	d.fs.unused.removeLocked(d)
+	d.fs.unused.mu.Unlock()
 
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)
@@ -1192,6 +1224,9 @@ func (d *dentry) WriteCount() *vfs.WriteCount {
 }
 
 func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats = d.scratchFilterAccess(ats); ats == 0 {
+		return nil
+	}
 	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.mode.Load()), d.accessACL.Load(), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load()))
 }
 
@@ -1202,7 +1237,7 @@ func (d *dentry) checkXattrPermissions(creds *auth.Credentials, name string, ats
 	// Linux only skips the read permission check for reads of security.*,
 	// system.*, and trusted.* xattrs, see fs/xattr.c:xattr_permission().
 	if ats.MayWrite() || vfs.XattrReadNeedsFilePermission(name) {
-		if err := vfs.GenericCheckPermissions(creds, ats, mode, d.accessACL.Load(), kuid, kgid); err != nil {
+		if err := d.checkXattrFilePermissions(creds, name, ats, mode, kuid, kgid); err != nil {
 			return err
 		}
 	}
@@ -1259,6 +1294,9 @@ func (d *dentry) updateAfterSetStatLocked(opts *vfs.SetStatOptions) {
 }
 
 func (d *dentry) mayDelete(creds *auth.Credentials, child *dentry) error {
+	if d.fs.opts.Scratch {
+		return nil
+	}
 	return vfs.CheckDeleteSticky(
 		creds,
 		linux.FileMode(d.mode.Load()),

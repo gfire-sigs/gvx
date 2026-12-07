@@ -64,7 +64,7 @@ This section states the architectural contracts, supported host matrix, and deli
 
 ### 1.1 Supported Host Targets
 
-Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and macOS. On Windows, `--backend=auto` fails closed without `whpx` unless `-allow-unconfined-systrap` opts into `systrap`. Untrusted Windows guests require `whpx`; Linux and Android select `systrap`, and guest architectures must match the host CPU.
+Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and macOS. On Windows, `--backend=auto` fails closed without `whpx` unless `-allow-unconfined-systrap` opts into `systrap`. Untrusted Windows guests require `whpx`, and guest architectures must match the host CPU. On 4 KiB bare-metal Linux with usable `/dev/kvm`, `--backend=auto` selects `kvm`; other Linux hosts and Android select `systrap`.
 
 `darwinsystrap` was removed because macOS forces 16 KiB user mappings and reserves a 4 GiB `PAGEZERO`, blocking 4 KiB segments and non-PIE binaries. Intel Macs (`darwin/amd64`) and Rosetta 2 are unsupported.
 
@@ -74,8 +74,8 @@ Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and
 | `windows/arm64` | `whpx` (`Arm64Support`, 4 KiB Stage-2) | `systrap` (opt-in; trusted only) | 4 KiB page / 64 KiB reserve | Windows 11 24H2 (`Build 26100.3915+`) for `whpx`. |
 | `darwin/arm64` | `hvf` (`Hypervisor.framework`, Stage-1 4 KiB) | None (`ErrUnavailable`) | 16 KiB page | Apple Silicon with `com.apple.security.hypervisor`. |
 | `darwin/amd64` | None | None | None | Unsupported. |
-| `linux/amd64` | Upstream `systrap` | None | 4 KiB page | Official target; full CI `e2e/` and POSIX suites. |
-| `linux/arm64` | Upstream `systrap` (4 KiB or 16 KiB sub-blocks) | None | 4 KiB or 16 KiB page | Official target; 4 KiB native and 16 KiB QEMU CI. |
+| `linux/amd64` | Upstream `kvm` (bare metal, 4 KiB) or `systrap` | `systrap` | 4 KiB page | Official target; full CI `e2e/` and POSIX suites. |
+| `linux/arm64` | Upstream `kvm` (bare metal, 4 KiB) or `systrap` (4 KiB or 16 KiB sub-blocks) | `systrap` | 4 KiB or 16 KiB page | Official target; 4 KiB native and 16 KiB QEMU CI. |
 | `android/arm64` | None (lacks `/dev/kvm`) | Upstream `systrap` (`MFD_EXEC`) | 4 KiB or 16 KiB page | Packaged as `librungvx.so` in `gvx-android.aar` (`minSdkVersion 31`). |
 
 ### 1.2 Deliverables and Feature Map
@@ -137,12 +137,12 @@ gvx/ (Tracks google/gvisor@go)
  │   └── sentry/
  │       ├── blockdev/                      # Lock-free 17-field disk statistics
  │       ├── socket/netlink/genetlink/      # Generic Netlink router and in-guest WireGuard family
- │       ├── platform/{whpx,hvf,hvcommon,systrap}/
+ │       ├── platform/{whpx,hvf,hvcommon,kvm,systrap}/
  │       └── fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/
  ├── e2e/                                   # OS-agnostic black-box end-to-end suite
  ├── runsc/, shim/, sandboxexec/, webhook/  # Upstream gVisor runtime sources, synced; `rungvx` links only `runsc/boot/filter/config`
  ├── scripts/                               # Build, signing, sync, lint, repro, pjdfstest, android, linux16k
- └── tools/                                 # upstream, gostateify, gvisorlint, checklocks, slimlink, licenses, androidprobe, shiminterop, xdp
+ └── tools/                                 # upstream, gostateify, gvisorlint, checklocks, slimlink, licenses, androidprobe, shiminterop, snapshotimage, xdp
 ```
 
 ### 2.1 Layered Subsystem Map and Import Directionality
@@ -169,6 +169,7 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `pkg/sentry/platform/hvcommon` | Shared Stage-2 GPA mapper, `CommHeader`, Stage-1 pool, encoders. | `pkg/hostarch`, `pkg/sentry/memmap` | `pkg/sentry/kernel`, `pkg/sentry/vfs` |
 | `pkg/sentry/platform/whpx` | Windows Hypervisor Platform backend (`amd64`, `arm64`). | `pkg/sentry/platform`, `hvcommon`, `pkg/memutil`, `pkg/abi/linux`, `windows` | `pkg/sentry/kernel`, `pkg/sentry/vfs` |
 | `pkg/sentry/platform/hvf` | macOS `Hypervisor.framework` backend (`arm64`). | `pkg/sentry/platform`, `hvcommon`, `pkg/memutil`, `pkg/abi/linux`, `internal/xsys/unix` | `pkg/sentry/kernel`, `pkg/sentry/vfs` |
+| `pkg/sentry/platform/kvm` | Linux 4 KiB KVM hypervisor backend (`amd64`, `arm64`). | `pkg/cpuid`, `pkg/ring0` | `pkg/sentry/kernel`, `pkg/sentry/vfs`, `whpx`, `hvf`, `systrap` |
 | `pkg/sentry/platform/systrap` | Linux (4 KiB/16 KiB) and Windows stub execution engine. | `pkg/sentry/platform`, `hvcommon`, `pkg/memutil`, `pkg/abi/linux`, `golang.org/x/arch/*` | `pkg/sentry/kernel`, `whpx`, `hvf` |
 | `pkg/sentry/fsimpl/hostfs` | Pinned host directory/file VFS2 driver and `.gvx_meta` journal. | `pkg/sentry/vfs`, `chunkcache`, `fsutilx`, `pkg/abi/linux`, `pkg/fd`, `pkg/hostlockdown` | `pkg/sentry/platform/*` |
 | `pkg/sentry/fsimpl/ext4lite` | Single-file JBD2-journaled ext4 volume driver. | `pkg/sentry/vfs`, `pkg/sentry/blockdev`, `chunkcache`, `fsutilx`, `pkg/abi/linux`, `pkg/fd` | `pkg/sentry/platform/*`, `cmd/*` |
@@ -372,6 +373,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | Host RAM bounds (`usage.Minimum/MaximumTotalMemoryBytes`, `tmpfs.totalHostMem`) | `usage`, `tmpfs`, `pkg/gvx` | Physical host RAM is constant; sandboxes override reported RAM via `SetReportedMemory`. |
 | Global `usage.MemoryAccounting` / `DirtyMemoryAccounting` | `usage` | `gvx` charges per-sandbox `MemoryFile.Accounting`; globals cover unused `gofer` paths only. |
 | `systrap` `sealedHoles`, dispatcher, thread budgets, `globalPool`, `seccompNotifyFDs`, `seccompNotifyBusy`, `sharedSystrap` | `platform/systrap`, `pkg/gvx` | Host address holes, FD ownership, listener fallback latch, and stub pool capped at compile time (`2` Android; `4..32` Linux). |
+| `kvm` `sharedKVMState`, `globalOnce`, `machinePool` | `platform/kvm`, `pkg/gvx` | Upstream Linux KVM platform keeps process-wide physical-map and machine-pool state shared by all KVM sandboxes in one process. |
 | `hvf` shared VM (`vmGlobal`) | `platform/hvf` | XNU permits one VM per process; platforms reference-count it with separate page tables. |
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
 | Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `extLockdownRecvMsgFD`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown (`ErrLockdownActive` on incompatible spawns), or `CapDebug` logging. |
@@ -439,7 +441,7 @@ Verification spans three test layers from single-package invariants to full OS-a
 | Layer | Scope | Purpose |
 | :--- | :--- | :--- |
 | Host primitive & contract unit tests | `pkg/sync`, `memutil`, `fd`, `hostlockdown`, `platform/*`, `fsimpl/*`, `oci`, `ipset` | Verifies OS syscalls, binary patchers, crash recovery, and layout invariants. |
-| Zero-dependency guest probes | `internal/acceptprog` (`acceptprog`, `lockdownprobe`, `checkpointprobe`, `cpumaxprobe`, `nodeprobe`, `microbench`) | Static `GOOS=linux` probes exercising syscalls, signals, cgroups, and C/R offline. |
+| Zero-dependency guest probes | `internal/acceptprog` (`acceptprog`, `lockdownprobe`, `checkpointprobe`, `cpumaxprobe`, `nodeprobe`, `microbench`, `warmhttp`) | Static `GOOS=linux` probes exercising syscalls, signals, cgroups, and C/R offline. |
 | Black-box E2E & POSIX suites | `e2e/` (`TestE2E*`), `scripts/pjdfstest` | Identical assertions across Windows, macOS, Linux (4/16 KiB), and Android, plus POSIX conformance. |
 
 ### 4.2 Continuous Integration Matrix
@@ -450,12 +452,12 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 | :--- | :--- | :--- |
 | `ci.yml` (`audit`, `build, vet, and lint`) | `ubuntu-24.04` | `gofmt`, 5-target + `android/arm64` builds, `go vet`, `gostateify -check`, `tools/licenses -check`, `gvisorlint`, `tools/upstream -max-ratio=0.045`, consumer module check. |
 | `docs.yml` (`docs`) | `ubuntu-24.04` | Tier 2 index check, documentation reference check, and the documentation tests. It runs on every change, because `ci.yml` skips documentation-only changes. |
-| `ci.yml` (`test linux/*`, `repro`, `dind-build`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build. |
+| `ci.yml` (`test linux/*`, `repro`, `dind-build`, `snapshot-image`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build, snapshot image restore in Docker. |
 | `ci.yml` (`test darwin/arm64`, `windows/*`) | `macos-26`, `windows-latest`, `windows-11-arm` | Signed owned tests (`codesign-exec.sh`), real `whpx` + `winsystrap` (`windows/amd64`), `winsystrap` + shim (`windows/arm64`). |
 | `ext.yml` (`build`, `test-*`) | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26`, `windows-latest` | Cross-compiles, vets, tests (`-race` and `CGO_ENABLED=0`), and repro-verifies `ext/` with `-tags ext_gpu` and `-tags ext_all`. |
 | `android.yml`, `linux16k.yml` | `ubuntu-24.04` (KVM), `ubuntu-24.04-arm` (QEMU) | Android 16 emulator smoke + APK launch; Debian trixie `arm64-16k` QEMU suite. |
 | `pjdfstest.yml`, `e2e-images.yml` | Linux & Windows runners | POSIX `pjdfstest` against `known-failures.txt`; weekly real-registry Docker and K3s gates. |
-| `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 9-archive SLSA-attested releases. |
+| `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 9-archive SLSA-attested releases and the `ghcr.io` runtime image. |
 
 Hosted macOS runners cannot execute nested VMs (`GVX_ALLOW_NO_HYPERVISOR=1`), so physical Apple Silicon hosts verify `hvf` and macOS `pjdfstest`.
 

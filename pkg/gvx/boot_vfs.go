@@ -657,6 +657,7 @@ func (s *Sandbox) mountOverlayUserMount(sctx gvcontext.Context, vfsObj *vfs.Virt
 			InternalData: overlay.FilesystemOptions{
 				UpperRoot:  upperVD,
 				LowerRoots: []vfs.VirtualDentry{lowerVD},
+				Scratch:    m.Scratch,
 			},
 		},
 	})

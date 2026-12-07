@@ -190,10 +190,10 @@ type Workspace struct {
 
 	// meta holds the records of .gvx_meta. See meta_table.go.
 	meta *metaTable
-	// metaLock holds the pre-opened .gvx_meta.lock file for directory
+	// metaLock holds the pre-opened .gvx_meta.lock handle for directory
 	// workspaces, or nil in single-file mode and on read-only workspaces before
 	// any writer creates the lock file.
-	metaLock          atomic.Pointer[os.File]
+	metaLock          atomic.Pointer[metaLockHandle]
 	metaEpoch         atomic.Uint64
 	lastLockCommit    atomic.Uint64
 	lastLockCompact   atomic.Uint64
@@ -223,15 +223,20 @@ type Workspace struct {
 	// encoding of the guest name. nameMu protects it. See names.go.
 	altNames map[altKey]string
 
-	// pinMu protects pins, the sweep state, and the fields of every pin but
-	// h, id, and root. pins holds the pinned directory handles by
-	// workspace-relative path.
+	// pinMu protects pins, pinHead, pinTail, the sweep state, and the fields
+	// of every pin but h, id, key, and root. pins holds the pinned directory
+	// handles by workspace-relative path.
 	pinMu      sync.Mutex
 	pins       map[string]*dirPin
+	pinHead    *dirPin
+	pinTail    *dirPin
 	rootPin    dirPin
 	pinsClosed bool
 	sweepArmed bool
 	sweepTimer *time.Timer
+
+	// roCache caches bounded small-file contents on read-only workspaces.
+	roCache *roContentCache
 
 	// clock returns monotonic nanoseconds for cache expiry.
 	clock func() int64
@@ -366,12 +371,15 @@ type OpenOptions struct {
 	// hidden inside the workspace namespace.
 	MetaDir string
 
-	// SymlinkMode selects how guest-created symbolic links are stored. Empty
-	// defaults to SymlinkVirtual (or SymlinkContained when PermMode is
-	// PermHost). SymlinkContained materializes eligible relative symlinks on
-	// Unix hosts and falls back to virtual records for non-eligible targets
-	// and on Windows when PermMode is PermVirtual. Unsupported for single-file
-	// mounts.
+	// SymlinkMode selects how guest-created symbolic links are stored and which
+	// host symbolic links are visible. Empty defaults to SymlinkVirtual (or
+	// SymlinkContained when PermMode is PermHost). SymlinkContained materializes
+	// eligible relative symlinks on Unix hosts and falls back to virtual records
+	// for non-eligible targets and on Windows when PermMode is PermVirtual.
+	// SymlinkHost (Linux only, excluding Android) exposes every host symbolic
+	// link with its raw target. Under PermVirtual, guest creation obeys
+	// SymlinkContained rules. Under PermHost, guest creation writes targets
+	// verbatim on the host. Unsupported for single-file mounts.
 	SymlinkMode SymlinkMode
 
 	// PermMode selects how file permissions and ownership are persisted. Empty
@@ -559,6 +567,9 @@ func openWorkspace(hostPath string, readOnly bool, opts workspaceOptions) (*Work
 	if hostOS == "" {
 		hostOS = runtime.GOOS
 	}
+	if opts.symlinkMode == SymlinkHost && hostOS != "linux" {
+		return nil, fmt.Errorf("hostfs: SymlinkMode %q is supported on Linux hosts only", SymlinkHost)
+	}
 	if permMode == PermHost {
 		if hostOS == "windows" {
 			return nil, errors.New("hostfs: PermHost is unsupported on Windows")
@@ -708,6 +719,9 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 	if err != nil {
 		return nil, err
 	}
+	if symlinkMode == SymlinkHost && hostOS != "linux" {
+		return nil, fmt.Errorf("hostfs: SymlinkMode %q is supported on Linux hosts only", SymlinkHost)
+	}
 	if single != "" && opts.symlinkMode != "" {
 		return nil, fmt.Errorf("hostfs: SymlinkMode is unsupported for single-file mount %q", absPath)
 	}
@@ -743,6 +757,9 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 		symlinkMode:      symlinkMode,
 		permMode:         permMode,
 		orphans:          orphanCollector{dirsPerStep: opts.orphanDirsPerStep},
+	}
+	if readOnly && single == "" {
+		w.roCache = newROContentCache(roCacheMaxTotalBytes)
 	}
 	if opts.metaDir != "" {
 		if single != "" {

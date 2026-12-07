@@ -16,6 +16,7 @@ package rungvx
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/gvx"
@@ -43,5 +44,58 @@ func TestParseRestoreServeAndAttachBindFlags(t *testing.T) {
 	}
 	if len(rc.cfg.Mounts) != 1 || rc.cfg.Mounts[0].Kind != gvx.MountBind || rc.cfg.Mounts[0].HostPath != "/host/data" || rc.cfg.Mounts[0].GuestPath != "/mnt/data" || !rc.cfg.Mounts[0].ReadOnly {
 		t.Fatalf("Mounts = %+v, want 1 ro bind mount", rc.cfg.Mounts)
+	}
+}
+
+func TestParseRestoreRejectsCPUProfileFlag(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	_, code, done := parseRestoreArgs([]string{
+		"-checkpoint-dir", t.TempDir(),
+		"--cpu-profile", "portable",
+	}, bytes.NewReader(nil), &stdout, &stderr)
+	if !done || code != 2 || !strings.Contains(stderr.String(), "cpu-profile") {
+		t.Fatalf("parseRestoreArgs = (code %d, done %v, stderr %q), want usage error 2: a restore keeps the CPU features of its bundle", code, done, stderr.String())
+	}
+}
+
+// TestParseRestoreOpensBundleForWritingOnlyWithControl verifies that restore
+// keeps Config.CheckpointDir only when a control listener can request a new
+// checkpoint. A read-only bundle, such as one in a container image, must
+// restore without write access.
+func TestParseRestoreOpensBundleForWritingOnlyWithControl(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantDir string
+	}{
+		{name: "no control socket", args: []string{"-checkpoint-dir", dir}, wantDir: ""},
+		{name: "control socket", args: []string{"-checkpoint-dir", dir, "-control-socket", "127.0.0.1:0"}, wantDir: dir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			rc, code, done := parseRestoreArgs(tc.args, bytes.NewReader(nil), &stdout, &stderr)
+			if done || code != 0 {
+				t.Fatalf("parseRestoreArgs failed: code=%d done=%v stderr=%s", code, done, stderr.String())
+			}
+			if rc.dir != dir {
+				t.Errorf("restore source dir = %q, want %q", rc.dir, dir)
+			}
+			if rc.cfg.CheckpointDir != tc.wantDir {
+				t.Errorf("Config.CheckpointDir = %q, want %q", rc.cfg.CheckpointDir, tc.wantDir)
+			}
+		})
+	}
+}
+
+func TestParseRestoreHostUser(t *testing.T) {
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	rc, code, done := parseRestoreArgs([]string{"-checkpoint-dir", dir, "--user=host"}, bytes.NewReader(nil), &stdout, &stderr)
+	if done || code != 0 {
+		t.Fatalf("parseRestoreArgs(--user=host) failed: code=%d done=%v stderr=%s", code, done, stderr.String())
+	}
+	if !rc.cfg.HostIdentity || rc.cfg.User != "" {
+		t.Fatalf("restore HostIdentity=%v User=%q, want true \"\"", rc.cfg.HostIdentity, rc.cfg.User)
 	}
 }

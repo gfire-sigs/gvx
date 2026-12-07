@@ -2,6 +2,83 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.35.10002026113000] - 2026-12-07
+
+This release adds the Linux `kvm` execution backend, `--user=host` Unix identity passthrough, Linux `hostfs` `symlinks=host` support, and `perms=host`, `symlinks=`, and `scratch` options for host-directory overlays. It also fixes the `k3s` multi-node ServiceAccount readiness race.
+
+### Execution Backends and Identity
+
+- **Linux `kvm` execution backend (`pkg/gvx`, `pkg/rungvx`, `pkg/sentry/platform/kvm`, `docs/cli.md`)** (#373):
+  - Adds `--backend=kvm` (`gvx.PlatformKVM`) on 4 KiB Linux (`amd64` and `arm64`) with automatic selection on bare-metal hosts while keeping `systrap` inside guest VMs and on 16 KiB kernels.
+  - Hardens `CGO_ENABLED=0` physical-address clamping (`amd64`), ARM64 `SIGILL` trampoline fallback (`bluepill_arm64.s`), post-lockdown probe caching, and `shm` import compatibility.
+- **Unix host identity passthrough (`pkg/gvx`, `pkg/rungvx`, `docs/cli.md`)** (#375):
+  - Adds `--user=host` (`gvx.Config.HostIdentity`) on Linux, macOS, and Android to run guest processes with the effective UID, GID, and deduplicated supplementary groups of the host process.
+  - Supports `rungvx restore --user=host`, `rungvx exec -u host`, and `rungvx cp --user=host` for sandboxes configured with `--user=host` or `perms=host`.
+
+### Filesystem and Overlay Mounts
+
+- **Linux `hostfs` `symlinks=host` mode (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`, `pkg/rungvx`, `docs/components/hostfs.md`)** (#374):
+  - Adds `--mount ...,symlinks=host` (`gvx.SymlinkHost`) on Linux to expose absolute and escaping host symbolic links through `readlink(2)` and VFS traversal while keeping host mutations pinned under `os.Root`.
+  - Records `SymlinkMode` in checkpoint manifests and validates compatibility during restore.
+- **Host-directory overlay options and `scratch` mode (`pkg/sentry/fsimpl/overlay`, `pkg/gvx`, `pkg/rungvx`, `docs/cli.md`)** (#377):
+  - Extends host-directory `MountOverlay` lowers to accept `perms=host` and `symlinks=` while keeping lowers read-only with `.gvx_meta` ignored.
+  - Adds `--mount type=overlay,...,scratch` (`gvx.Mount.Scratch`) to allow writes, truncates, `UTIME_NOW` updates, `user.*` xattrs, safe hard links, and sticky-directory removals into the upper layer while preserving read, execute, owner, setid/capability, and special-file checks.
+  - Persists `Scratch` and remount-read-only backing state in `stateify` snapshots and checkpoint manifests.
+
+### End-to-End Stability
+
+- **K3s multi-node ServiceAccount readiness (`e2e/k3s_multinode_e2e_test.go`)** (#372, #379):
+  - Waits for the `default` ServiceAccount before creating test pods in `multiNodeChecks` to eliminate startup races.
+
+## [v0.34.10012026113000] - 2026-12-06
+
+This patch release fixes `tools/slimlink` overlay builds when `GOTOOLCHAIN=auto` downloads Go under `GOMODCACHE`, improves parity probe failure diagnostics, and extends the JVM end-to-end gate to verify timed waits and guest clock progression.
+
+### Tooling and End-to-End Diagnostics
+
+- **Slim linker `GOMODCACHE` overlay isolation (`tools/slimlink`)** (#367, #371):
+  - Invokes `<GOROOT>/bin/go` with `GOROOT=<goroot>`, `GOTOOLCHAIN=local`, and temporary `GOPATH` and `GOMODCACHE` directories outside `GOROOT` when building the patched `cmd/link`.
+  - Adds case-insensitive environment key replacement on Windows and regression tests verifying `GOMODCACHE` overlay builds.
+- **Parity probe error transcripts and `eintrprobe` watchdog (`e2e`, `internal/acceptprog/eintrprobe`)** (#369, #371):
+  - Logs captured guest `stderr` and `stdout` in `runParityProbe` before failing on sandbox errors or deadlines.
+  - Prints `START <name>` before each `eintrprobe` check and shortens the internal watchdog from 5 minutes to 2 minutes so it fires before the 3-minute host deadline.
+- **JVM timed-wait and vDSO regression coverage (`e2e/gate_jvm_test.go`)** (#370, #371):
+  - Extends `TestE2EGateJVM` to measure five `Thread.sleep(100)` intervals and four daemonized `Object.wait(50)` threads via `ThreadMXBean` so frozen guest vDSO clocks and spinning timed waits fail the gate.
+
+## [v0.34.10002026113000] - 2026-12-06
+
+This release adds portable CPU profiles for cross-host checkpoint/restore, adds the `snapshotimage` builder and `ghcr.io` runtime image pipeline for pre-warmed container snapshots, fixes macOS `hvf` VDSO clock calibration and guest `AT_HWCAP` reporting, removes Windows `systrap` residency contention stalling K3s Calico, and accelerates small-file workloads across `erofs`, `overlay`, `hostfs`, `hvf`, and `systrap`.
+
+### Portable Checkpoints and Pre-Warmed Snapshot Images
+
+- **Portable CPU profiles (`pkg/cpuid`, `pkg/gvx`, `pkg/rungvx`, `docs/cli.md`)** (#352):
+  - Adds `--cpu-profile` (`host`, `portable`, `x86-64-v2`, `x86-64-v3`, `arm64-v8.0`, `arm64-v8.2`) and `gvx.Config.CPUProfile` to mask guest CPUID, XSAVE, and `AT_HWCAP`/`AT_HWCAP2` features to a portable baseline for cross-host checkpoint/restore.
+  - Rejects `--cpu-profile` on `rungvx restore` because restored sandboxes inherit the CPU feature set recorded in the bundle.
+- **Pre-warmed snapshot image builder and `ghcr.io` runtime image (`tools/snapshotimage`, `pkg/rungvx`, `scripts/runtime-image`, `.github/workflows/release.yml`)** (#353):
+  - Adds `tools/snapshotimage` to boot a container, wait for HTTP/TCP/log readiness, capture a checkpoint, verify a warm restore, and emit a ready-to-build OCI image context.
+  - Allows `rungvx restore` to open read-only checkpoint bundles without write access when `-control-socket` is unset.
+  - Publishes multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/gfire-sigs/gvx` runtime images with SLSA attestations on tagged releases.
+
+### macOS (`hvf`) Timekeeping, Guest Features, and Scheduler Performance
+
+- **HVF VDSO guest counter calibration (`pkg/sentry/platform/hvf`, `pkg/sentry/time`, `pkg/gvx`)** (#362):
+  - Calibrates `hvf` guest `CNTVCT_EL0` against host `mach_absolute_time` via `GuestCounterDomain` so `[vvar]` `BaseCycles` matches the guest virtual counter and eliminates frozen guest vDSO clocks and HotSpot timed-wait CPU spins (#355).
+  - Fixes parked-clock `muldiv64` overflow on `amd64` when computing calibrated intervals.
+- **HVF guest feature alignment (`pkg/sentry/platform/hvf`, `pkg/gvx`)** (#357):
+  - Implements `Platform.GuestFeatureSet` on `hvf` so guest `AT_HWCAP` and `AT_HWCAP2` match the ID registers exposed to EL0, and updates `adbd` and platform feature tests.
+- **HVF hand-off and worker pool fast paths (`pkg/sentry/platform/hvf`)** (#360, #361):
+  - Moves `hvf` hand-off spin loops out of Go scheduler lock contention and switches `workerPool` acquire/release to a lock-free fast path.
+
+### Filesystem and Windows (`systrap`) Performance and Stability
+
+- **Small-file throughput across `erofs`, `overlay`, and `hostfs` (`pkg/sentry/fsimpl/{erofs,overlay,hostfs}`)** (#356, #358, #359, #363, #365):
+  - Reuses `regularFileReader`, short-circuits EOF reads, and expands the `erofs` dentry cache (#356).
+  - Caches unreferenced `overlay` dentries with batched eviction (#358), switches directory and device-map lookups to `RWMutex` (#363), and caches immutable lower `stat` metadata while skipping POSIX ACL lookups (#365).
+  - Reduces `hostfs` small-file open, stat, locking, and `.gvx_meta` host system-call overhead (#359).
+- **Windows `systrap` residency contention and hand-off spinning (`pkg/sentry/platform/systrap`, `pkg/sentry/pgalloc`, `pkg/sentry/fsimpl/cgroup2fs`)** (#354, #364):
+  - Removes Windows residency scan contention that stalled K3s Calico workloads (#354).
+  - Adds CPU pause hints, 1 ms scheduler yields, and zero-spin hand-offs on single-CPU sandboxes in Windows `systrap` (#364).
+
 ## [v0.33.10002026113000] - 2026-12-06
 
 This release exposes runtime tuning knobs for anonymous OCI image volume boot-time copies and removes a background hostfs test flake in `hostfs` call-counting tests.
