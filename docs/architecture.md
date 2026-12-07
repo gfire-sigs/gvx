@@ -119,7 +119,7 @@ gvx/ (Tracks google/gvisor@go)
  ├── docs/
  │   ├── architecture.md, cli.md, compatibility.md, control-protocol.md, glossary.md, troubleshooting.md
  │   ├── environment.md, tunables.md, tier2-index.md
- │   ├── extensions-plan.md, systrap-windows.md, moonshots.md
+ │   ├── extensions-plan.md, systrap-windows.md, moonshots.md, moonshot-external-synchrony.md
  │   ├── components/                        # Standalone specifications per major subsystem
  │   ├── recipes/                           # Docker Engine and Kubernetes user recipes
  │   └── assets/                            # D2 diagram sources and compiled SVGs
