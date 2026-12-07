@@ -88,7 +88,7 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | Files in `pkg/sentry/fsimpl/ext4lite/` | Role |
 | :--- | :--- |
 | `mkfs.go`, `ondisk.go`, `geometry.go`, `open.go`, `volume.go`, `volume_api.go` | Image creation, superblock and `meta_bg` geometry, lock probing, mount API. |
-| `alloc.go`, `bitmap.go`, `extent.go`, `data.go`, `regular_file.go`, `mmap.go`, `fallocate.go`, `rwf.go` | Block/inode allocator, extent tree, `chunkcache` `mmap`, `fallocate`, `RWF_*` I/O. |
+| `alloc.go`, `bitmap.go`, `extent.go`, `data.go`, `regular_file.go`, `mmap.go`, `fallocate.go` | Block/inode allocator, extent tree, `chunkcache` `mmap`, `fallocate`, `RWF_*` I/O. |
 | `dir.go`, `directory.go`, `dentry.go`, `node.go`, `symlink.go`, `special.go`, `tmpfile.go`, `orphan.go`, `xattr*.go` | VFS2 directory and inode operations, `O_TMPFILE`, orphan list, xattrs. |
 | `jbd2.go`, `journal.go`, `flush.go`, `flusher.go`, `gate.go`, `fsck.go` | Ordered JBD2 journal, atomic flush gate, replay, and `fsckLite` repair. |
 | `storage*.go`, `compact.go`, `trim.go`, `hostfile.go`, `blockstats.go`, `save_restore.go` | OS storage tiers, tail compaction, hole punching, block counters, checkpointing. |
