@@ -341,13 +341,30 @@ func ensurePatchedLinker(goBin, cacheDir, changeDir string) (string, string, err
 	}
 
 	tmpOut := filepath.Join(tmpDir, binName)
-	buildCmd := exec.Command(goBin, "build", "-overlay="+overlayFile, "-o", tmpOut, "cmd/link")
+	goExeName := "go"
+	if runtime.GOOS == "windows" {
+		goExeName = "go.exe"
+	}
+	// Invoke the selected GOROOT's own go binary with GOTOOLCHAIN=local and an
+	// isolated GOMODCACHE outside GOROOT. When GOTOOLCHAIN=auto downloaded the
+	// toolchain under GOMODCACHE, Go rejects -overlay replacements for files
+	// beneath GOMODCACHE; cmd/link builds strictly from GOROOT/src.
+	linkGoBin := goBin
+	candidate := filepath.Join(goroot, "bin", goExeName)
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		linkGoBin = candidate
+	}
+	buildCmd := exec.Command(linkGoBin, "build", "-overlay="+overlayFile, "-o", tmpOut, "cmd/link")
 	buildCmd.Dir = filepath.Join(goroot, "src")
 	// Build the linker for the host OS/architecture with target microarch and
 	// experiment flags scrubbed so cross-compilation never poisons the host cache.
 	buildCmd.Env = replaceEnv(os.Environ(), map[string]string{
 		"GOOS":         runtime.GOOS,
 		"GOARCH":       runtime.GOARCH,
+		"GOROOT":       goroot,
+		"GOTOOLCHAIN":  "local",
+		"GOPATH":       filepath.Join(tmpDir, "gopath"),
+		"GOMODCACHE":   filepath.Join(tmpDir, "gomodcache"),
 		"GOAMD64":      "",
 		"GOARM64":      "",
 		"GO386":        "",
@@ -469,13 +486,28 @@ func joinToolexecArgs(args []string) (string, error) {
 }
 
 func replaceEnv(env []string, overrides map[string]string) []string {
+	return replaceEnvWithCase(env, overrides, runtime.GOOS == "windows")
+}
+
+func replaceEnvWithCase(env []string, overrides map[string]string, caseInsensitive bool) []string {
+	dropKey := func(key string) bool {
+		if _, drop := overrides[key]; drop {
+			return true
+		}
+		if caseInsensitive {
+			for k := range overrides {
+				if strings.EqualFold(key, k) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	out := make([]string, 0, len(env)+len(overrides))
 	for _, kv := range env {
 		key, _, ok := strings.Cut(kv, "=")
-		if ok {
-			if _, drop := overrides[key]; drop {
-				continue
-			}
+		if ok && dropKey(key) {
+			continue
 		}
 		out = append(out, kv)
 	}

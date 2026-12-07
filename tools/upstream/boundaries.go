@@ -754,7 +754,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/fsimpl/overlay",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/sentry/blockdev", "pkg/sentry/uniqueid", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/sync/locking", "pkg/usermem"},
+		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/sentry/blockdev", "pkg/sentry/kernel/auth", "pkg/sentry/uniqueid", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/sync/locking", "pkg/usermem"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -829,6 +829,12 @@ var boundaryRules = []importRule{
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"},
 		forbidden: append([]string{"pkg/sentry/kernel/*", "pkg/sentry/vfs/*"}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/platform/kvm",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/cpuid", "pkg/ring0"},
+		forbidden: append([]string{"pkg/sentry/kernel/*", "pkg/sentry/vfs/*", "pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf", "pkg/sentry/platform/systrap"}, tier2UpperBans...),
 	},
 	{
 		pkg:           "pkg/sentry/platform/systrap",
@@ -1073,12 +1079,12 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/erofs", "pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/memmap", "unit tests construct or exercise memmap mappable implementations"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs"}, "pkg/fspath", "VFS unit tests parse virtual paths with fspath.Parse"},
 	{[]string{"pkg/sentry/fsimpl/overlay"}, "pkg/sentry/fsimpl/tmpfs", "overlay save and restore tests mount tmpfs layers"},
-	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/sys", "pkg/sentry/mm", "pkg/sentry/loader"}, "pkg/sentry/limits", "unit tests attach a limits.LimitSet to test contexts"},
+	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/sys", "pkg/sentry/mm", "pkg/sentry/loader"}, "pkg/sentry/limits", "unit tests attach a limits.LimitSet to test contexts"},
 	{[]string{"pkg/sentry/fsimpl/sys"}, "pkg/syserr", "sysfs unit tests compare syserr error codes"},
 	{[]string{"pkg/sentry/mm", "pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/arch", "unit tests construct arch.Context64 address spaces or syscall tables"},
 	{[]string{"pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts"}, "pkg/abi", "unit tests pass abi.Linux to arch or syscall table registration"},
 	{[]string{"pkg/sentry/loader", "pkg/sentry/mm"}, "pkg/abi/linux", "unit tests construct Linux ABI headers and exercise marshal CopyIn/CopyOut paths"},
-	{[]string{"pkg/sentry/fsimpl/overlay", "pkg/sentry/loader"}, "pkg/sentry/kernel/auth", "unit tests supply auth.NewRootCredentials to VFS"},
+	{[]string{"pkg/sentry/loader"}, "pkg/sentry/kernel/auth", "unit tests supply auth.NewRootCredentials to VFS"},
 	{[]string{"pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/platform", "unit tests provide a minimal platform.Platform stub"},
 	{[]string{"pkg/sentry/fsimpl/devpts"}, "pkg/sentry/fsimpl/cgroup2fs", "devpts VFS unit tests pass cgroup2fs.NewFilesystem to Kernel.Init"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},

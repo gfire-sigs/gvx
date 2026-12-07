@@ -376,7 +376,7 @@ func (w *Workspace) entryFromInfoAt(rel, leaf string, pin *dirPin, info hostInfo
 		if err != nil {
 			return entry{}, err
 		}
-		if validateSymlinkTarget(rel, target) != nil {
+		if !w.hostSymlinkVisible(rel, target) {
 			return entry{}, ErrPathTraversal
 		}
 		attr := w.effectiveSymlinkAttr(rel, info, target)
@@ -550,13 +550,16 @@ func (w *Workspace) classifyDirEntryLocked(pin *dirPin, rel, hostDir string, dir
 	}
 	guest := w.listName(rel, e.name)
 	if e.kind == hostKindSymlink {
-		full := joinRelPath(rel, guest)
 		if w.meta.has(dirKey.withName(guest)) {
 			return dirListing{}, false, false
 		}
-		target, err := w.host.readlinkAt(pin.h, e.name)
-		if err != nil || validateSymlinkTarget(full, target) != nil {
-			return dirListing{}, false, false
+		// SymlinkHost shows every host link, so the listing needs no target.
+		if w.symlinkMode != SymlinkHost {
+			full := joinRelPath(rel, guest)
+			target, err := w.host.readlinkAt(pin.h, e.name)
+			if err != nil || !w.hostSymlinkVisible(full, target) {
+				return dirListing{}, false, false
+			}
 		}
 	}
 	l := dirListing{name: guest, kind: e.kind, ino: e.ino, leaf: e.name}

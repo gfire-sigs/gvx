@@ -722,8 +722,10 @@ func isSymlinkFallbackError(err error) bool {
 
 // Symlink creates a guest symbolic link at linkRelPath. In default
 // SymlinkVirtual mode, the link lives only in .gvx_meta. In SymlinkContained
-// mode on Unix hosts, eligible contained targets materialize via symlinkat(2),
-// while all other targets and Windows hosts fall back to .gvx_meta.
+// mode (or SymlinkHost with PermVirtual) on Unix hosts, eligible contained
+// targets materialize via symlinkat(2) and other targets fall back to
+// .gvx_meta. When PermHost and SymlinkHost are both active, valid link names
+// materialize verbatim on the host with their target unchanged.
 func (w *Workspace) Symlink(target, linkRelPath string) error {
 	cleanLink, err := CleanRelativePath(linkRelPath)
 	if err != nil {
@@ -751,6 +753,9 @@ func (w *Workspace) symlink(target, rel string, uid, gid uint32) error {
 	_, leaf, err := w.createTargetLocked(rel)
 	if err != nil {
 		return err
+	}
+	if w.permMode == PermHost && w.symlinkMode == SymlinkHost {
+		return w.hostSymlinkVerbatimLocked(target, rel, leaf)
 	}
 	if _, ok := w.canMaterializeSymlinkLocked(rel, leaf, target); ok {
 		if err := w.materializeSymlinkLocked(target, rel, leaf, uid, gid); err == nil {
@@ -780,6 +785,31 @@ func (w *Workspace) symlink(target, rel string, uid, gid uint32) error {
 	}, rel)
 	parent, _ := splitParent(rel)
 	w.touchDirLocked(parent, now)
+	return nil
+}
+
+// hostSymlinkVerbatimLocked creates a host symbolic link at leaf with target
+// unchanged, absolute and escaping targets included. PermHost with SymlinkHost
+// has no virtual store to fall back to, and SymlinkHost resolves every host
+// link in the guest mount view. Link paths still reject hidden/internal
+// ancestors and obey validPlainComponentLocked so guests cannot plant hidden
+// ephemeral or un-renamable codec-escaped links. The owner is the host user.
+// Callers hold w.mu for writing.
+func (w *Workspace) hostSymlinkVerbatimLocked(target, rel, leaf string) error {
+	parent, name := splitParent(rel)
+	if leaf != name || w.targetsHiddenPathLocked(rel) || !w.validPlainComponentLocked(parent, name) {
+		return ErrPathTraversal
+	}
+	pin, err := w.parentFreshPinLocked(rel)
+	if err != nil {
+		return err
+	}
+	defer w.releasePin(pin)
+	if err := w.host.symlinkAt(pin.h, leaf, target); err != nil {
+		return err
+	}
+	w.setAlt(parent, name, leaf)
+	w.addDirNameLocked(parent, name, leaf)
 	return nil
 }
 

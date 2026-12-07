@@ -139,8 +139,10 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 }
 
 // SymlinkAt implements vfs.FilesystemImpl.SymlinkAt. In default SymlinkVirtual
-// mode, guest symlinks live only in .gvx_meta. In opt-in SymlinkContained mode
-// on Unix hosts, eligible relative targets materialize via symlinkat(2).
+// mode, guest symlinks live only in .gvx_meta. In SymlinkContained mode (or
+// SymlinkHost with PermVirtual) on Unix hosts, eligible relative targets
+// materialize via symlinkat(2). With PermHost and SymlinkHost, valid link names
+// materialize verbatim on the host.
 func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, target string) error {
 	return fs.doCreateAt(ctx, rp, false, func(parent *dentry, name, rel string) error {
 		uid, gid, _ := newOwner(parent.inode, rp.Credentials())

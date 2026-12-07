@@ -65,10 +65,10 @@ func expandShortClusters(args []string) []string {
 
 func parseBackend(v string) (gvx.PlatformType, error) {
 	switch b := gvx.PlatformType(strings.ToLower(strings.TrimSpace(v))); b {
-	case gvx.PlatformAuto, gvx.PlatformWHPX, gvx.PlatformHVF, gvx.PlatformSystrap:
+	case gvx.PlatformAuto, gvx.PlatformWHPX, gvx.PlatformHVF, gvx.PlatformSystrap, gvx.PlatformKVM:
 		return b, nil
 	default:
-		return "", fmt.Errorf("unsupported execution backend %q (want auto, whpx, hvf, or systrap)", v)
+		return "", fmt.Errorf("unsupported execution backend %q (want auto, whpx, hvf, kvm, or systrap)", v)
 	}
 }
 
@@ -206,8 +206,8 @@ func registerSandboxFlags(fs *flag.FlagSet, defs flagDefaults) *sandboxFlagValue
 }
 
 func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs flagDefaults) {
-	fs.StringVar(&f.platform, "platform", string(gvx.PlatformAuto), "Execution backend (auto, whpx, hvf, or systrap) or image platform (linux/amd64 or linux/arm64)")
-	fs.StringVar(&f.backend, "backend", "", "Execution backend: auto, whpx, hvf, or systrap")
+	fs.StringVar(&f.platform, "platform", string(gvx.PlatformAuto), "Execution backend (auto, whpx, hvf, kvm, or systrap) or image platform (linux/amd64 or linux/arm64)")
+	fs.StringVar(&f.backend, "backend", "", "Execution backend: auto, whpx, hvf, kvm, or systrap")
 	fs.BoolVar(&f.allowUnconfinedSystrap, "allow-unconfined-systrap", false, "Allow -platform=auto on Windows to fall back to systrap when whpx is unavailable")
 	fs.StringVar(&f.arch, "arch", defs.archDefault, "Guest Linux architecture: amd64 or arm64")
 	if defs.includeCPUProfile {
@@ -261,7 +261,7 @@ func (f *sandboxFlagValues) registerTargetAndMountFlags(fs *flag.FlagSet) {
 	registerAlias([]string{"v", "volume"}, func(n string) {
 		fs.Var(&f.volumeFlags, n, "Mount a host directory, one host file, or a named volume (an ext4 image file): src:dst[:ro|rw]")
 	})
-	fs.Var(&f.mountFlags, "mount", "Mount with Docker syntax: type=bind|volume|tmpfs|overlay,src=...,dst=...[,upper=...][,size=...][,ephemeral][,tmpfs-size=...][,readonly][,driver=ext4lite|hostfs][,symlinks=virtual|contained][,perms=virtual|host][,meta-dir=...]")
+	fs.Var(&f.mountFlags, "mount", "Mount with Docker syntax: type=bind|volume|tmpfs|overlay,src=...,dst=...[,upper=...][,size=...][,ephemeral][,tmpfs-size=...][,readonly][,driver=ext4lite|hostfs][,symlinks=virtual|contained|host][,perms=virtual|host][,meta-dir=...][,scratch]")
 	fs.Var(&f.tmpfsFlags, "tmpfs", "Mount a tmpfs: /path[:size=64m,ro]")
 }
 
@@ -280,7 +280,7 @@ func (f *sandboxFlagValues) registerIdentityAndEnvFlags(fs *flag.FlagSet, defs f
 		fs.StringVar(&f.entrypoint, "entrypoint", "", "Replace the image entrypoint; an empty value clears it")
 	}
 	registerAlias([]string{"u", "user"}, func(n string) {
-		fs.StringVar(&f.user, n, "", "Run as user[:group], by name or number")
+		fs.StringVar(&f.user, n, "", `Run as user[:group] by name or ID, or "host" on Unix hosts for the host user and groups`)
 	})
 	fs.StringVar(&f.umask, "umask", "", "Initial guest umask in octal (e.g. 0002 or 0022) or \"host\" to inherit the host process umask")
 	registerAlias([]string{"h", "hostname"}, func(n string) {
@@ -544,6 +544,13 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		umaskPtr = &mask
 	}
 
+	// The exact value "host" runs the guest as the host user. Any other value,
+	// "host:host" included, is a guest user specification.
+	guestUser, hostIdentity := strings.TrimSpace(f.user), false
+	if guestUser == "host" {
+		guestUser, hostIdentity = "", true
+	}
+
 	warningsOut := stderr
 	stderrOut := stderr
 	if f.autoPublish && stderr != nil {
@@ -586,7 +593,8 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		HostCACerts:            f.hostCACerts,
 		WorkDir:                strings.TrimSpace(f.workDir),
 		Envv:                   envv,
-		User:                   strings.TrimSpace(f.user),
+		User:                   guestUser,
+		HostIdentity:           hostIdentity,
 		Umask:                  umaskPtr,
 		Hostname:               strings.TrimSpace(f.hostname),
 		Name:                   strings.TrimSpace(f.name),

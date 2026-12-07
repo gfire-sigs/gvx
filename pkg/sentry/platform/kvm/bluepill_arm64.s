@@ -77,24 +77,39 @@ right_vCPU:
 // 	R1 - Pointer to siginfo_t structure.
 // 	R2 - Pointer to ucontext structure.
 //
-TEXT ·sighandler(SB),NOSPLIT,$0
+TEXT ·sighandler(SB),NOSPLIT|NOFRAME,$0
 	// si_signo should be sigill.
 	MOVD	SIGINFO_SIGNO(R1), R7
 	CMPW	$4, R7
 	BNE	fallback
 
+	// Only intercept the MRS TPIDR_EL1, R10 instruction inside bluepill;
+	// forward all other SIGILLs to the previous signal handler with RSP,
+	// R29, R30, R0-R2, and callee-saved registers intact.
 	MOVD	CONTEXT_PC(R2), R7
-	CMPW	$0, R7
-	BEQ	fallback
+	MOVD	$·bluepill(SB), R6
+	SUB	R6, R7, R6
+	CMP	$64, R6
+	BHS	fallback
+	MOVWU	(R7), R6
+	MOVW	$0xd538d08a, R5
+	CMPW	R5, R6
+	BNE	fallback
 
+	// Allocate a 16-byte-aligned call frame only on the matched bluepill path.
+	MOVD.W	R30, -32(RSP)
+	MOVD	R29, 16(RSP)
+	ADD	$16, RSP, R29
 	MOVD	R2, 8(RSP)
 	BL	·bluepillHandler(SB)   // Call the handler.
-
+	MOVD	16(RSP), R29
+	MOVD.P	32(RSP), R30
 	RET
 
 fallback:
-	// Jump to the previous signal handler.
-	MOVD	·savedHandler(SB), R7
+	// Jump to the previous signal handler without altering RSP or R27.
+	MOVD	$·savedHandler(SB), R7
+	MOVD	(R7), R7
 	B	(R7)
 
 // func addrOfSighandler() uintptr

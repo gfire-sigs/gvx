@@ -15,6 +15,7 @@
 package main
 
 import (
+	"encoding/json"
 	"go/parser"
 	"go/token"
 	"os"
@@ -448,5 +449,108 @@ func main() {
 	}
 	if strings.Contains(string(nmOn), "UnusedExportedA") {
 		t.Fatalf("slim binary retained UnusedExportedA despite -fix-reflect-methods=true")
+	}
+}
+
+func TestEnsurePatchedLinkerWhenGOROOTIsUnderGOMODCACHE(t *testing.T) {
+	goroot, err := goEnvValue("go", "", "GOROOT")
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+
+	// Simulate GOTOOLCHAIN=auto placing GOROOT beneath GOMODCACHE by pointing
+	// GOMODCACHE at GOROOT itself, which encloses GOROOT/src/cmd/link/internal/ld/deadcode.go
+	// without enclosing t.TempDir().
+	deadcodePath := filepath.Join(goroot, "src", "cmd", "link", "internal", "ld", "deadcode.go")
+	deadcodeRaw, err := os.ReadFile(deadcodePath)
+	if err != nil {
+		t.Fatalf("read deadcode.go: %v", err)
+	}
+	deadcodePatched, err := patchDeadcodeSource(string(deadcodeRaw))
+	if err != nil {
+		t.Fatalf("patchDeadcodeSource: %v", err)
+	}
+
+	probeDir := t.TempDir()
+	patchedFile := filepath.Join(probeDir, "deadcode.go")
+	if err := os.WriteFile(patchedFile, []byte(deadcodePatched), 0o600); err != nil {
+		t.Fatalf("write patched deadcode.go: %v", err)
+	}
+	overlayBytes, err := json.Marshal(goOverlay{
+		Replace: map[string]string{deadcodePath: patchedFile},
+	})
+	if err != nil {
+		t.Fatalf("marshal overlay: %v", err)
+	}
+	overlayFile := filepath.Join(probeDir, "overlay.json")
+	if err := os.WriteFile(overlayFile, overlayBytes, 0o600); err != nil {
+		t.Fatalf("write overlay.json: %v", err)
+	}
+
+	// Verify the precondition: raw go build -overlay rejects replacing a file
+	// beneath GOMODCACHE when GOMODCACHE encloses GOROOT.
+	goExeName := "go"
+	if runtime.GOOS == "windows" {
+		goExeName = "go.exe"
+	}
+	rawGoBin := "go"
+	candidate := filepath.Join(goroot, "bin", goExeName)
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		rawGoBin = candidate
+	}
+	rawCmd := exec.Command(rawGoBin, "build", "-overlay="+overlayFile, "-o", filepath.Join(probeDir, "raw-link"), "cmd/link")
+	rawCmd.Dir = filepath.Join(goroot, "src")
+	rawCmd.Env = replaceEnv(os.Environ(), map[string]string{
+		"GOROOT":      goroot,
+		"GOTOOLCHAIN": "local",
+		"GOPATH":      goroot,
+		"GOMODCACHE":  goroot,
+		"GOWORK":      "off",
+		"GOFLAGS":     "",
+		"GOENV":       "off",
+	})
+	rawOut, rawErr := rawCmd.CombinedOutput()
+	if rawErr == nil || !strings.Contains(string(rawOut), "GOMODCACHE") {
+		t.Fatalf("expected raw go build -overlay under GOMODCACHE to fail mentioning GOMODCACHE; err=%v output:\n%s", rawErr, rawOut)
+	}
+
+	// ensurePatchedLinker must succeed even when the ambient environment has
+	// GOMODCACHE and GOPATH enclosing GOROOT.
+	t.Setenv("GOMODCACHE", goroot)
+	t.Setenv("GOPATH", goroot)
+	cacheDir := t.TempDir()
+	patchedLink, patchKey, err := ensurePatchedLinker("go", cacheDir, "")
+	if err != nil {
+		t.Fatalf("ensurePatchedLinker failed when GOROOT is under GOMODCACHE: %v", err)
+	}
+	if patchKey == "" {
+		t.Fatal("ensurePatchedLinker returned empty patchKey")
+	}
+	verOut, err := exec.Command(patchedLink, "-V=full").CombinedOutput()
+	if err != nil {
+		t.Fatalf("patched link -V=full failed: %v\n%s", err, verOut)
+	}
+	if !strings.Contains(string(verOut), "link version") {
+		t.Fatalf("unexpected patched link -V=full output: %q", string(verOut))
+	}
+}
+
+func TestReplaceEnvWithCase(t *testing.T) {
+	base := []string{"=C:=C:\\work", "GoModCache=/old/mod", "GOPATH=/old/go", "KEEP=1"}
+	overrides := map[string]string{"GOMODCACHE": "/new/mod"}
+
+	ci := replaceEnvWithCase(base, overrides, true)
+	gotCI := strings.Join(ci, "\n")
+	if !strings.Contains(gotCI, "=C:=C:\\work") || !strings.Contains(gotCI, "KEEP=1") {
+		t.Fatalf("case-insensitive replaceEnv dropped unrelated entries: %v", ci)
+	}
+	if strings.Contains(gotCI, "/old/mod") || !strings.Contains(gotCI, "GOMODCACHE=/new/mod") {
+		t.Fatalf("case-insensitive replaceEnv failed to replace mixed-case key: %v", ci)
+	}
+
+	cs := replaceEnvWithCase(base, overrides, false)
+	gotCS := strings.Join(cs, "\n")
+	if !strings.Contains(gotCS, "GoModCache=/old/mod") || !strings.Contains(gotCS, "GOMODCACHE=/new/mod") {
+		t.Fatalf("case-sensitive replaceEnv unexpectedly dropped mixed-case key: %v", cs)
 	}
 }

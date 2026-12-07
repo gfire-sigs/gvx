@@ -323,6 +323,11 @@ func prepareRestoreConfigMounts(cfg *Config, m CheckpointManifest) (map[string]b
 			}
 		} else if cm.SizeBytes > 0 {
 			return nil, fmt.Errorf("%w: mount %q has no saved volume limit in checkpoint bundle, cannot set size=%d on restore", ErrCheckpointManifest, cm.GuestPath, cm.SizeBytes)
+		} else if bm.Type == MountOverlay && bm.ReadOnly && bm.BackingReadOnly != nil && !*bm.BackingReadOnly {
+			if cm.Kind == MountOverlay && !cm.ReadOnly {
+				restoreBackingRO[cm.GuestPath] = false
+				cm.ReadOnly = true
+			}
 		}
 	}
 	if inherited {
@@ -404,6 +409,15 @@ func manifestPermModeEqual(a, b HostPermMode) bool {
 	return a == b
 }
 
+func manifestSymlinkModeEqual(a, b SymlinkMode) bool {
+	na, errA := parseSymlinkMode(a)
+	nb, errB := parseSymlinkMode(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return (na == SymlinkHost) == (nb == SymlinkHost)
+}
+
 func manifestVolumeLimitEqual(a, b *ManifestVolumeLimit) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -442,8 +456,10 @@ func (s *Sandbox) validateManifestMounts(bundleMounts []ManifestMount) error {
 			return fmt.Errorf("%w: mounts mismatch: config has unexpected mount %q (bundle has %v)", ErrCheckpointManifest, wm.GuestPath, bundleMounts)
 		}
 		if (manifestMountKey{bm.Type, bm.GuestPath, bm.ReadOnly, bm.Kind}) != (manifestMountKey{wm.Type, wm.GuestPath, wm.ReadOnly, wm.Kind}) ||
+			bm.Scratch != wm.Scratch ||
 			!manifestVolumeLimitEqual(bm.VolumeLimit, wm.VolumeLimit) ||
-			!manifestPermModeEqual(bm.PermMode, wm.PermMode) {
+			!manifestPermModeEqual(bm.PermMode, wm.PermMode) ||
+			!manifestSymlinkModeEqual(bm.SymlinkMode, wm.SymlinkMode) {
 			return fmt.Errorf("%w: mounts mismatch at %q: bundle has %+v, config has %+v", ErrCheckpointManifest, wm.GuestPath, bm, wm)
 		}
 		if bm.Dynamic {
@@ -648,6 +664,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		detachDebugLog:   attachDebugLogSink(cfg.DebugLog),
 	}
 	sb.initControlState()
+	if err := sb.captureHostIdentity(); err != nil {
+		return nil, errors.Join(err, sb.Close())
+	}
 	if cfg.HostCACerts {
 		roots, err := hostcerts.Collect(ctx, cfg.Warnings)
 		if err != nil {

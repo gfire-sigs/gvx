@@ -38,6 +38,10 @@ import (
 //     SymlinkContained mode on Unix hosts, hostfs materializes guest-created
 //     symbolic links via symlinkat(2) when all containment invariants hold;
 //     non-eligible targets and Windows hosts stay virtual in .gvx_meta.
+//   - In opt-in SymlinkHost mode on Linux hosts, every host symbolic link is
+//     shown to the guest with its host target string, including absolute and
+//     workspace-escaping targets. The Sentry resolves it in the guest mount
+//     namespace; the host never follows it.
 
 // SymlinkMode selects how hostfs stores guest-created symbolic links.
 type SymlinkMode string
@@ -51,6 +55,14 @@ const (
 	// Unix hosts via symlinkat(2). Non-eligible targets and Windows hosts fall
 	// back to virtual entries in .gvx_meta.
 	SymlinkContained SymlinkMode = "contained"
+
+	// SymlinkHost shows every host symbolic link to the guest with its host
+	// target string, including absolute targets and relative targets that leave
+	// the workspace. The Sentry resolves the target in the guest mount namespace;
+	// the host never follows it. With PermVirtual, guest-created links obey
+	// SymlinkContained rules. With PermHost, guest-created links write targets
+	// verbatim on the host and renames keep host links native. Linux hosts only.
+	SymlinkHost SymlinkMode = "host"
 )
 
 // VirtualSymlink describes one guest-created symbolic link stored only in
@@ -96,8 +108,10 @@ func parseSymlinkMode(mode SymlinkMode) (SymlinkMode, error) {
 		return SymlinkVirtual, nil
 	case SymlinkContained:
 		return SymlinkContained, nil
+	case SymlinkHost:
+		return SymlinkHost, nil
 	default:
-		return "", fmt.Errorf("hostfs: unsupported SymlinkMode %q (want %q or %q)", mode, SymlinkVirtual, SymlinkContained)
+		return "", fmt.Errorf("hostfs: unsupported SymlinkMode %q (want %q, %q or %q)", mode, SymlinkVirtual, SymlinkContained, SymlinkHost)
 	}
 }
 
@@ -112,6 +126,17 @@ func validateGuestSymlinkTarget(target string) error {
 		return errSymlinkNUL
 	}
 	return nil
+}
+
+// hostSymlinkVisible reports whether a host symbolic link at the cleaned
+// workspace-relative path rel with host target string target is shown to the
+// guest. SymlinkHost shows every non-empty target. Other modes show only
+// targets that stay inside the workspace.
+func (w *Workspace) hostSymlinkVisible(rel, target string) bool {
+	if w.symlinkMode == SymlinkHost {
+		return target != ""
+	}
+	return validateSymlinkTarget(rel, target) == nil
 }
 
 // relDepth returns the directory depth of a cleaned workspace-relative
@@ -436,11 +461,28 @@ func (w *Workspace) hostSymlinkSafeAtLocked(destRel, destLeaf, target string, ov
 	return ct, true
 }
 
+// hostSymlinkKeptAtLocked reports whether an existing host symbolic link with
+// host target string target may stay a native host link when it moves to
+// destRel under the host name destLeaf. In SymlinkHost mode an absolute
+// target keeps its host meaning at any path, so this verifies only the
+// destination path and name (blocking hidden/internal ancestors). With
+// PermHost as well, every target stays verbatim, as a host rename would leave
+// it, because there is no virtual store to demote into. Every other case
+// applies hostSymlinkSafeAtLocked. Callers hold w.mu.
+func (w *Workspace) hostSymlinkKeptAtLocked(destRel, destLeaf, target string, overrides map[string]string, badDstLeaf map[string]struct{}) bool {
+	if w.symlinkMode == SymlinkHost && (w.permMode == PermHost || strings.HasPrefix(target, "/")) {
+		parentRel, destName := splitParent(destRel)
+		return destLeaf == destName && !w.targetsHiddenPathLocked(destRel) && w.validPlainComponentLocked(parentRel, destName)
+	}
+	_, ok := w.hostSymlinkSafeAtLocked(destRel, destLeaf, target, overrides, badDstLeaf)
+	return ok
+}
+
 // canMaterializeSymlinkLocked reports whether a newly created guest symlink at
 // rel with host leaf and target may be materialized as a real host symlink.
-// Callers hold w.mu.
+// Only SymlinkContained and SymlinkHost materialize. Callers hold w.mu.
 func (w *Workspace) canMaterializeSymlinkLocked(rel, leaf, target string) (containedTarget, bool) {
-	if w.symlinkMode != SymlinkContained || runtime.GOOS == "windows" {
+	if (w.symlinkMode != SymlinkContained && w.symlinkMode != SymlinkHost) || runtime.GOOS == "windows" {
 		return containedTarget{}, false
 	}
 	if runtime.GOOS == "darwin" && len(target) > darwinMaxSymlinkTargetLen {

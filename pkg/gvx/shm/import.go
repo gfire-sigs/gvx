@@ -66,7 +66,7 @@ func DefaultQuotaBytes(hostRAM uint64) uint64 {
 
 // Options configures one per-sandbox Importer.
 type Options struct {
-	// PlatformName identifies the active backend ("hvf", "whpx", or "systrap").
+	// PlatformName identifies the active backend ("hvf", "whpx", "kvm", or "systrap").
 	PlatformName string
 	// HostMappingAlign is the required offset and size alignment in bytes
 	// (16384 on hvf and 16K Linux; 4096 on whpx, 4K Linux, and winsystrap).
