@@ -2,11 +2,11 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, the gate of the control protocol in `pkg/gvx/control`, and the gate of `rpcfs` in `pkg/gvx`. Phase 2 now has every gate of its scope. Phase 3 has the gates of published ports, of unix forwards, and of `hostfs`, and its crash recovery tests. Its measurements have no code.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, the gate of `eth0` in `pkg/netbackend`, the gate of the control protocol in `pkg/gvx/control`, and the gate of `rpcfs` in `pkg/gvx`. Phase 2 now has every gate of its scope. Phase 3 has the gates of published ports, of unix forwards, and of `hostfs`, its crash recovery tests, its measurements, and the decision about the default: the option stays opt-in (Section 7.4).
 
 | Field | Value |
 | :--- | :--- |
-| **Status** | Phases 0 and 1 done on `darwin/arm64`. Phase 2 has every gate of its scope there, and its tests meet the exit criterion with the limit that Section 7.3 names. Phase 3 in progress. |
+| **Status** | Phases 0 and 1 done on `darwin/arm64`. Phase 2 has every gate of its scope there, and its tests meet the exit criterion with the limit that Section 7.3 names. Phase 3 done there: the crash recovery tests pass on a model of the power loss, and the default does not change. |
 | **Isolation Tier** | Tier 1: `pkg/sentry/fsimpl/ext4lite`, `pkg/netbackend`, `pkg/gvx`. No Tier 3 patch is planned. |
 | **Target Hosts** | `darwin/arm64` first, because `fcntl(F_FULLFSYNC)` costs 4 to 5 ms there. Other hosts are not measured. |
 | **Companion Specifications** | `docs/components/ext4lite.md` (2.3), `docs/components/netbackend.md`, `docs/control-protocol.md`, `docs/components/sandbox.md` |
@@ -18,7 +18,7 @@ Each phase starts only after the phase before it meets its exit criterion.
 | Phase 0 | Measure the cost of the host flush and the upper bound of the gain | Done |
 | Phase 1 | A test for the group commit that `ext4lite` already has, and a fix for a flag race | Done |
 | Phase 2 | Durability epochs and the output gate for the channels with one choke point, behind an opt-in volume option | Every gate of the scope exists |
-| Phase 3 | Remaining channels, evaluation on real workloads, and the decision about the default | In progress |
+| Phase 3 | Remaining channels, evaluation on real workloads, and the decision about the default | Done. The option stays opt-in. |
 
 ---
 
@@ -254,7 +254,7 @@ The design keeps the durability that a database client sees. With every gate of 
 | A failed flush stops all output. | Unit tests of the volume and of the gate. | A test with a real sandbox (Phase 2 exit criterion). |
 | A database recovers every commit that a client saw. | The crash recovery tests with PostgreSQL, InnoDB, and SQLite on a model of the power loss (Section 7.4). | A power failure on real hardware, and a client on a published port. |
 
-Do not use the option for a database whose data must survive a power failure before the Phase 3 tests pass. Build caches, package managers, and CI jobs are the first targets, because a lost change there costs a repeat of the work. Replication and backup of a database are not examined.
+The Phase 3 tests pass on a model of the power loss, and no test cuts the power of real hardware. Until such a test exists, the project does not recommend the option for a database whose data must survive a power failure. Build caches, package managers, and CI jobs are the first targets, because a lost change there costs a repeat of the work. Replication and backup of a database are not examined.
 
 ---
 
@@ -328,7 +328,7 @@ Scope: published ports, unix forwards, `net.dial`, `--auto-publish`, and `hostfs
 | `net.unix_forward`, `net.unix_accept`, `net.dial` | No work. These methods send only frames of the control connection, and every frame waits at the gate of Phase 2. The sandbox offers the two unix methods again. |
 | `hostfs` (a writable workspace, a writable bind mount, and a volume with the `hostfs` driver) | Done, wait form (`hostfs.OpenOptions.ChangeGate`). The text below the table has the rules. A test with a real guest covers the three kinds of mount. |
 | Crash recovery tests | Done. The text below the table has the model, the result, and the limits. |
-| Measurements and the decision | Open. |
+| Measurements and the decision | Done. The text below the table has the results and the decision. |
 
 The relay of a port is not a task of the guest, so the wait is in the relay. The relay reads no further output of the guest while it waits. The socket buffer of the guest then fills, and the guest blocks in its write, or the stack drops a datagram. The held output of one connection therefore has the bound of one relay buffer and one socket buffer. For the guest this is the hold form.
 
@@ -418,7 +418,78 @@ Limits of the crash recovery tests:
 - The sandboxes of the test run without the host lockdown, and all volume files are on the internal drive of the test host.
 - The test needs `GVX_E2E_CRASH_RECOVERY=1`, the public registry, and about five minutes. No workflow of the project runs it: the image tests run on Linux and Windows, and the option has an effect on macOS only.
 
-**Exit criterion:** The crash recovery tests pass. A written decision about the default exists, based on the measurements.
+Measurements follow the crash recovery tests. `TestE2EExternalSyncMeasure` (`e2e/external_sync_measure_e2e_test.go`) runs each workload on an `ext4lite` volume, without the option and with it. Each run has a new volume of 8 GiB and a new sandbox. The test reports the median of three rounds, and it makes no assertion about the values.
+
+| Workload | Content |
+| :--- | :--- |
+| `pgbench` | PostgreSQL 16.6 with its data directory on the volume. Scale 2, one client with 1,500 transactions, then eight clients with 400 transactions each. |
+| SQLite | Python 3.13. 2,000 commits with a write-ahead log, and 1,000 commits with a rollback journal, both with `synchronous=full`. |
+| `apt-get install` | `git`, `make`, `patch`, and `curl` (53 packages) from packages that are already in the guest. The root volume has no option, so the test copies the root to the volume and installs with `chroot`. |
+| `pip install` | `flask`, `requests`, and `numpy` from wheels that are already in the guest, into a directory of the volume. |
+| Nested Docker build | A Docker daemon in the guest with `/var/lib/docker` on the volume. A build with five steps, without the build cache. |
+| Service with a client outside | A Python service in the guest commits one row to SQLite for each request and then answers. A client on the host uses a published port, with one connection and with eight. |
+| Output during `fsync` calls | One thread of the guest calls `fsync` in a loop. A second thread prints a line with its clock every 2 ms. The host measures the delay of each line. |
+
+Result on the test host (Mac Studio with Apple M4 Max, macOS 26.5, `hvf` backend, internal drive), with the flusher of Section 5.2:
+
+| Workload | Metric | Without the option | With the option | Ratio |
+| :--- | :--- | ---: | ---: | ---: |
+| `pgbench`, one client | Transactions per second | 162 | 686 | 4.2 |
+| `pgbench`, eight clients | Transactions per second | 202 | 853 | 4.2 |
+| SQLite, write-ahead log | Commits per second | 174 | 694 | 4.0 |
+| SQLite, rollback journal | Commits per second | 58 | 249 | 4.3 |
+| `apt-get install` | Seconds | 9.69 | 6.03 | 0.62 |
+| `pip install` | Seconds | 1.62 | 1.61 | 0.99 |
+| Nested Docker build | Seconds | 4.96 | 2.36 | 0.48 |
+| Service, one client outside | Commits per second | 152 | 144 | 0.95 |
+| Service, eight clients outside | Commits per second | 173 | 159 | 0.92 |
+| Output during `fsync` calls | `fsync` calls per second | 205 | 301 | 1.47 |
+| Output during `fsync` calls | Median delay of a line | 0.03 ms | 2.36 ms | |
+| Output during `fsync` calls | Delay of a line, 99th percentile | 0.18 ms | 6.65 ms | |
+| Output during `fsync` calls | Largest delay of a line | 1.80 ms | 15.82 ms | |
+
+The measurements show four facts.
+
+- A workload with many sync calls between two outputs gains. The databases run 4.0 to 4.3 times faster. The package installation takes 38 percent less time, and the image build takes 52 percent less time.
+- `pip install` does not change.
+- A service that answers a client outside after each commit loses 5 to 8 percent. Each answer needs a host flush, as before, and the sync call adds a barrier before it.
+- Every output of the sandbox waits while a promise waits. A line of a thread that writes no file waited 2.4 ms in the median, and up to 21 ms in one round.
+
+The first run of these workloads used the flusher that flushed for each promise. It showed no gain: `pgbench` with one client ran at 169 and 183 transactions per second. Section 5.2 has the cause and the change.
+
+Limits of the measurements:
+
+- One host, one drive, and three rounds. For the database workloads with the option, the rounds differ by up to 41 percent of the median.
+- The databases run their client in the guest, so no output leaves the sandbox during the run. This is the best case of the option.
+- The root volume has no option. A package installation into the root of a container gets no gain without the copy that the test makes.
+- The lag of 100 ms is one value. No measurement compares it with other values.
+- The program that measured the time of a barrier during a flush (Section 5.2) is not a part of the repository.
+- The test needs `GVX_E2E_EXTERNAL_SYNC_MEASURE=1`, the public registry, and about eight minutes. No workflow of the project runs it.
+
+#### Decision About the Default
+
+The default of a volume does not change. `sync=external` stays an option that the user sets for a volume.
+
+| Reason | Evidence |
+| :--- | :--- |
+| The option is slower for a service with a client outside. | 5 to 8 percent fewer commits per second. |
+| The option delays every output of the sandbox, also of a process that writes no file. | The delay of a line rises from 0.03 ms to 2.4 ms in the median. Per-process tracking is not a part of this design (Section 8). |
+| The option changes what a sync call means for the guest. | Section 6.1. After a power failure the volume can lack the last changes that a sync call returned for. An error of a host flush stops the sandbox. |
+| The evidence for a power loss is a model. | No test cuts the power of real hardware. The crash recovery tests show the need of the barrier only for SQLite. |
+| The option has an effect on one host type. | macOS only. The flush cost of Linux and Windows hosts is not measured. |
+| A sandbox with the option has more startup rules. | All volumes with write access must be on one host device (Section 5.5). A sandbox with a shared-memory import, a GPU device, or an extension cannot use the option. |
+
+The stop conditions of Section 7.5 do not hold. Every channel has a gate or a startup rejection. The held output has a bound. The workloads with many sync calls gain more than 1.5 times, except `pip install`, which does not change. No crash recovery test lost a commit.
+
+Use the option for a volume of a build, a package installation, a CI job, or a bulk load of a database. Do not use it for a service whose clients are outside the sandbox and wait for each commit.
+
+The default becomes a new question when these three results exist.
+
+- A crash recovery test with a power cut of real hardware.
+- A design that keeps the output of an unrelated process free of the delay.
+- The option for the root volume.
+
+**Exit criterion:** The crash recovery tests pass. A written decision about the default exists, based on the measurements. Both hold, with the limits that this section names.
 
 ### 7.5 Stop Conditions
 
@@ -433,8 +504,8 @@ Stop the work and keep only Phase 1 when one of these holds.
 
 ## 8. Open Questions and Alternatives
 
-- **One domain or per-process tracking:** One domain is simple. A sandbox with an unrelated chatty process pays extra latency for it. Phase 3 measures this.
-- **Default:** The mode is a candidate for the default only when every channel has a gate.
+- **One domain or per-process tracking:** One domain is simple. A sandbox with an unrelated chatty process pays extra latency for it. Phase 3 measured a median delay of 2.4 ms for each line of such a process (Section 7.4).
+- **Default:** Every channel has a gate now. The decision of Phase 3 keeps the option opt-in, and Section 7.4 names what a new decision needs.
 - **Volumes on two host devices:** A gate on the writes to the other device can replace the startup rejection. It is not planned.
 - **Linux and Windows hosts:** The flush cost there is not measured, so the gain is unknown.
 - **Weaker opt-in mode:** Using `F_BARRIERFSYNC` for every flush speeds up Box64 loops by 2.8 to 3.4 times with a small change. It drops the guarantee for outside observers after a power failure. It is an alternative for scratch data, not a part of this proposal.
