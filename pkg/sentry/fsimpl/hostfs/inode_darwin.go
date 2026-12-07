@@ -165,6 +165,11 @@ func lstatatInfo(dirfd int, name string) (hostInfo, error) {
 	return statToHostInfo(&st), nil
 }
 
+// lstatatCachedInfo is lstatatInfo: there is no cheaper call here.
+func lstatatCachedInfo(dirfd int, name string) (hostInfo, error) {
+	return lstatatInfo(dirfd, name)
+}
+
 // fstatInfo reads the metadata of the open descriptor fd.
 func fstatInfo(fd int) (hostInfo, error) {
 	var st unix.Stat_t
@@ -172,6 +177,11 @@ func fstatInfo(fd int) (hostInfo, error) {
 		return hostInfo{}, err
 	}
 	return statToHostInfo(&st), nil
+}
+
+// fstatCreatedInfo is fstatInfo: the client cache has no cheaper call here.
+func fstatCreatedInfo(fd int) (hostInfo, error) {
+	return fstatInfo(fd)
 }
 
 // statToHostInfo converts a stat result. The identity holds the device and the

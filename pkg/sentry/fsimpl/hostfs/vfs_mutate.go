@@ -83,7 +83,7 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir
 		return err
 	}
 	parent.inode.negDel(name)
-	parent.inode.invalidateMeta()
+	parent.inode.noteChildrenChanged()
 	ev := linux.IN_CREATE
 	if dir {
 		ev |= linux.IN_ISDIR
@@ -422,7 +422,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		vfsObj.AbortDeleteDentry(&child.vfsd)
 		return translateHostError(err)
 	}
-	parent.inode.invalidateMeta()
+	parent.inode.noteChildrenChanged()
 	parent.inode.negAdd(name, fs.ws.nowNano())
 	for _, c := range child.children {
 		fs.dropLocked(c)
@@ -442,6 +442,16 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if err != nil {
 		return err
 	}
+	if parent.dead {
+		return linuxerr.ENOENT
+	}
+	now := fs.ws.nowNano()
+	if !parent.inode.identityFresh(now) {
+		if err := fs.refreshLocked(parent); err != nil {
+			return err
+		}
+		now = fs.ws.nowNano()
+	}
 	creds := rp.Credentials()
 	if err := parent.inode.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
 		return err
@@ -450,7 +460,21 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if name == "." || name == ".." {
 		return linuxerr.EISDIR
 	}
-	child, err := fs.lookupChildLocked(parent, name)
+	// With PermHost on a fresh non-sticky directory, the entry only feeds the
+	// type check and removal when no open FD or hard link keeps the inode alive
+	// past unlink, so a host lookup may use the client attribute cache (saving
+	// an NFS GETATTR per unlink). Sticky directories revalidate owner UID
+	// against current host metadata, surviving inodes need a synced nlink check,
+	// and PermVirtual keys .gvx_meta on the current link count.
+	useCached := fs.ws.permMode == PermHost &&
+		parent.inode.identityFresh(now) &&
+		linux.FileMode(parent.inode.snapshot().attr.Mode)&linux.ModeSticky == 0
+	if useCached {
+		if existing := parent.children[name]; existing != nil && (existing.refs.Load() > 1 || existing.inode.refs > 1) {
+			useCached = false
+		}
+	}
+	child, hostEntry, err := fs.lookupChildStatLocked(parent, name, useCached)
 	if err != nil {
 		return err
 	}
@@ -475,7 +499,27 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return err
 	}
 	links := fs.specialLinksLocked(child)
-	last, err := fs.ws.unlinkLast(child.relPath)
+	survives := child.refs.Load() > 1 || child.inode.refs > 1
+	if useCached && survives {
+		// An uncached hard-link name resolved onto an existing live inode;
+		// drop the unsynced entry so unlinkLast runs a synced lstatAt.
+		hostEntry = nil
+	} else if useCached && hostEntry == nil && !survives {
+		// In PermHost mode (.gvx_meta disabled), a fresh cache hit with no
+		// open FD or sibling hard link reuses the cached snapshot to avoid a
+		// redundant synced lstatAt on create-then-unlink. PermVirtual always
+		// uses unlinkLast so live host hard links never lose .gvx_meta records.
+		snap := child.inode.snapshot()
+		hostEntry = &snap
+	}
+	var last bool
+	if hostEntry != nil && !hostEntry.virtual && fs.ws.plainNames() {
+		// The lookup above read (or confirmed under cacheTTL) the entry under
+		// this fs.mu hold, so the workspace need not stat it again.
+		last, err = fs.ws.unlinkLastKnown(child.relPath, *hostEntry)
+	} else {
+		last, err = fs.ws.unlinkLast(child.relPath)
+	}
 	if err != nil {
 		vfsObj.AbortDeleteDentry(&child.vfsd)
 		return translateHostError(err)
@@ -485,7 +529,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		child.inode.noteUnlinked()
 	}
 	child.inode.invalidateMeta()
-	parent.inode.invalidateMeta()
+	parent.inode.noteChildrenChanged()
 	parent.inode.negAdd(name, fs.ws.nowNano())
 	// Notify before the dentry dies, or the watches would be dropped first.
 	fs.ws.watchNoteInode(child.inode)

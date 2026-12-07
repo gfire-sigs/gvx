@@ -192,6 +192,14 @@ func (h *identityHost) lstatAt(dir hostDirHandle, name string) (hostInfo, error)
 	return h.apply(info, err)
 }
 
+func (h *identityHost) lstatAtCached(dir hostDirHandle, name string) (hostInfo, error) {
+	info, err := h.hostBackend.lstatAtCached(dir, name)
+	if err == nil {
+		h.markAt(dir, name, info)
+	}
+	return h.apply(info, err)
+}
+
 func (h *identityHost) openDirAt(dir hostDirHandle, name string) (hostDirHandle, hostInfo, error) {
 	handle, info, err := h.hostBackend.openDirAt(dir, name)
 	if err != nil {

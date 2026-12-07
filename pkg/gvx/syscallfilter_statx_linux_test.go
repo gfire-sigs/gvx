@@ -17,33 +17,19 @@
 package gvx
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
-
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/bpf"
 	"z.gfire.dev/gvx/pkg/seccomp"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/runsc/boot/filter/config"
 )
 
-// statxArgReprs returns the Repr string of every matcher that the rules hold
-// for one argument of statx.
-func statxArgReprs(t *testing.T, rules seccomp.SyscallRules, arg int) []string {
-	t.Helper()
-	var reprs []string
-	err := rules.ForSingleArgument(unix.SYS_STATX, arg, func(vm seccomp.ValueMatcher) error {
-		var sb strings.Builder
-		vm.Repr(&sb)
-		reprs = append(reprs, sb.String())
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("read the statx rules: %v", err)
-	}
-	return reprs
-}
-
+// reprOf and containsRepr are shared with syscallfilter_hostfs_linux_test.go.
 func reprOf(vm seccomp.ValueMatcher) string {
 	var sb strings.Builder
 	vm.Repr(&sb)
@@ -60,43 +46,112 @@ func containsRepr(reprs []string, vm seccomp.ValueMatcher) bool {
 	return false
 }
 
-// TestHostFilesystemRulesAllowTheStatxCalls pins the two forms of statx that
-// hostfs makes after the lockdown. A path form names an entry inside a pinned
-// directory and passes AT_SYMLINK_NOFOLLOW and AT_NO_AUTOMOUNT. A descriptor
-// form passes an empty path and AT_EMPTY_PATH. The path form needs the rule of
-// the host filesystem, and the descriptor form needs only the base rule.
-func TestHostFilesystemRulesAllowTheStatxCalls(t *testing.T) {
+func testAuditArch(t *testing.T) uint32 {
+	t.Helper()
+	switch runtime.GOARCH {
+	case "amd64":
+		return linux.AUDIT_ARCH_X86_64
+	case "arm64":
+		return linux.AUDIT_ARCH_AARCH64
+	}
+	t.Skipf("unsupported GOARCH %s", runtime.GOARCH)
+	return 0
+}
+
+func compileStatxFilter(t *testing.T, hostDirs bool) bpf.Program {
+	t.Helper()
 	plat := platform.StaticSeccompInfo{PlatformName: "test", Filters: seccomp.NewSyscallRules()}
-	with, _ := config.Rules(config.Options{Platform: plat, HostFS: config.HostFSReadWrite})
-	without, _ := config.Rules(config.Options{Platform: plat})
-	if !with.Has(unix.SYS_STATX) {
-		t.Fatal("the host filesystem rules lack statx, so hostfs stat calls kill the process after the lockdown")
+	opt := config.Options{Platform: plat}
+	if hostDirs {
+		opt.HostFS = config.HostFSReadWrite
 	}
-	if !without.Has(unix.SYS_STATX) {
-		t.Fatal("the base rules lack statx, so descriptor stat calls of hostfs kill the process after the lockdown")
+	merged, deny := config.Rules(opt)
+	merged.Merge(embedderRules(Config{}, hostDirs, false))
+	prog := &seccomp.Program{
+		RuleSets: []seccomp.RuleSet{
+			{Rules: deny},
+			{Rules: merged, Action: seccomp.Allow},
+			{Rules: rejectedRules(), Action: seccomp.ReturnError.Code(uint16(unix.EPERM))},
+		},
+		Options: config.SeccompOptions(opt),
+	}
+	insns, _, err := prog.Build()
+	if err != nil {
+		t.Fatalf("seccomp Program.Build(hostDirs=%v): %v", hostDirs, err)
+	}
+	compiled, err := bpf.Compile(insns, true)
+	if err != nil {
+		t.Fatalf("bpf.Compile(hostDirs=%v): %v", hostDirs, err)
+	}
+	return compiled
+}
+
+func execStatx(t *testing.T, compiled bpf.Program, dirfd, flags, mask uint64) linux.BPFAction {
+	t.Helper()
+	data := linux.SeccompData{
+		Nr:   unix.SYS_STATX,
+		Arch: testAuditArch(t),
+		Args: [6]uint64{dirfd, 0x1000, flags, mask, 0x2000, 0},
+	}
+	buf := make([]byte, data.SizeBytes())
+	data.MarshalUnsafe(buf)
+	ret, err := bpf.Exec[bpf.NativeEndian](compiled, buf)
+	if err != nil {
+		t.Fatalf("bpf.Exec: %v", err)
+	}
+	return linux.BPFAction(ret)
+}
+
+// TestHostFilesystemRulesAllowTheStatxCalls compiles and executes the real
+// seccomp BPF filter to verify all three statx forms that hostfs issues after
+// lockdown: pinned path lookup (AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT), pinned
+// cached path lookup (+AT_STATX_DONT_SYNC with pinned mask), and descriptor
+// stat (AT_EMPTY_PATH and AT_EMPTY_PATH|AT_STATX_DONT_SYNC). The two path
+// forms require mounted host directories; negative descriptors and raw flags
+// are always rejected.
+func TestHostFilesystemRulesAllowTheStatxCalls(t *testing.T) {
+	const (
+		pathFlags       = uint64(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT)
+		cachedPathFlags = uint64(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT | unix.AT_STATX_DONT_SYNC)
+		emptyPathFlags  = uint64(unix.AT_EMPTY_PATH)
+		createdFDFlags  = uint64(unix.AT_EMPTY_PATH | unix.AT_STATX_DONT_SYNC)
+		hostfsMask      = uint64(unix.STATX_BASIC_STATS | unix.STATX_BTIME)
+		atFDCWD         = ^uint64(0) - 99 // uint64(int64(AT_FDCWD)) == -100
+	)
+
+	with := compileStatxFilter(t, true)
+	without := compileStatxFilter(t, false)
+
+	cases := []struct {
+		name        string
+		dirfd       uint64
+		flags       uint64
+		mask        uint64
+		wantWith    bool
+		wantWithout bool
+	}{
+		{name: "pinned_path_synced", dirfd: 3, flags: pathFlags, mask: hostfsMask, wantWith: true, wantWithout: false},
+		{name: "pinned_path_cached", dirfd: 3, flags: cachedPathFlags, mask: hostfsMask, wantWith: true, wantWithout: false},
+		{name: "pinned_path_cached_narrow_mask", dirfd: 3, flags: cachedPathFlags, mask: unix.STATX_BASIC_STATS, wantWith: false, wantWithout: false},
+		{name: "pinned_path_cached_extra_mask", dirfd: 3, flags: cachedPathFlags, mask: hostfsMask | unix.STATX_MNT_ID, wantWith: false, wantWithout: false},
+		{name: "descriptor_empty_path", dirfd: 3, flags: emptyPathFlags, mask: hostfsMask, wantWith: true, wantWithout: true},
+		{name: "descriptor_created_dont_sync", dirfd: 3, flags: createdFDFlags, mask: hostfsMask, wantWith: true, wantWithout: true},
+		{name: "reject_at_fdcwd_path", dirfd: atFDCWD, flags: pathFlags, mask: hostfsMask, wantWith: false, wantWithout: false},
+		{name: "reject_at_fdcwd_cached", dirfd: atFDCWD, flags: cachedPathFlags, mask: hostfsMask, wantWith: false, wantWithout: false},
+		{name: "reject_zero_flags", dirfd: 3, flags: 0, mask: hostfsMask, wantWith: false, wantWithout: false},
+		{name: "reject_force_sync", dirfd: 3, flags: pathFlags | unix.AT_STATX_FORCE_SYNC, mask: hostfsMask, wantWith: false, wantWithout: false},
 	}
 
-	pathFlags := seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT)
-	emptyPath := seccomp.MaskedEqual(unix.AT_EMPTY_PATH, unix.AT_EMPTY_PATH)
-
-	flags := statxArgReprs(t, with, 2)
-	if !containsRepr(flags, pathFlags) {
-		t.Errorf("the host filesystem rules lack statx with flags AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT; flag matchers: %v", flags)
-	}
-	if !containsRepr(flags, emptyPath) {
-		t.Errorf("the host filesystem rules lack statx with AT_EMPTY_PATH; flag matchers: %v", flags)
-	}
-	for _, r := range statxArgReprs(t, with, 0) {
-		if r != reprOf(seccomp.NonNegativeFD{}) {
-			t.Errorf("statx accepts a descriptor matcher %q that is not a non-negative descriptor", r)
-		}
-	}
-
-	baseFlags := statxArgReprs(t, without, 2)
-	if !containsRepr(baseFlags, emptyPath) {
-		t.Errorf("the base rules lack statx with AT_EMPTY_PATH; flag matchers: %v", baseFlags)
-	}
-	if containsRepr(baseFlags, pathFlags) {
-		t.Errorf("the base rules allow the path form of statx without a host directory")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotWith := execStatx(t, with, tc.dirfd, tc.flags, tc.mask) == linux.SECCOMP_RET_ALLOW
+			if gotWith != tc.wantWith {
+				t.Errorf("hostDirs=true allow=%v, want %v", gotWith, tc.wantWith)
+			}
+			gotWithout := execStatx(t, without, tc.dirfd, tc.flags, tc.mask) == linux.SECCOMP_RET_ALLOW
+			if gotWithout != tc.wantWithout {
+				t.Errorf("hostDirs=false allow=%v, want %v", gotWithout, tc.wantWithout)
+			}
+		})
 	}
 }
