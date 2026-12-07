@@ -240,6 +240,7 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 | [`docs/glossary.md`](docs/glossary.md): Terms, backends, and deliverables | [`docs/extensions-plan.md`](docs/extensions-plan.md): Extension SPI and `ext/` submodule |
 | [`docs/recipes/docker-engine.md`](docs/recipes/docker-engine.md): Run `docker:dind` inside `gvx` | [`docs/moonshots.md`](docs/moonshots.md): Host GPU acceleration architecture |
 | [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | Component specs: [`rungvx`](docs/components/rungvx.md), [`hypervisors`](docs/components/hypervisors.md), [`netbackend`](docs/components/netbackend.md), [`oci`](docs/components/oci.md), [`hostfs`](docs/components/hostfs.md), [`ext4lite`](docs/components/ext4lite.md), [`hostlockdown`](docs/components/hostlockdown.md), [`containerd-shim`](docs/components/containerd-shim.md), [`gpu-extension`](docs/components/gpu-extension.md), [`android`](docs/components/android.md) |
+| [`docs/recipes/box64-amd64.md`](docs/recipes/box64-amd64.md): Run `linux/amd64` images on `arm64` hosts through Box64 | |
 | [`docs/recipes/snapshot-image.md`](docs/recipes/snapshot-image.md): Pre-warmed snapshot container images | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
 | [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | [`ext/workers/gpu-renderer/README.md`](ext/workers/gpu-renderer/README.md): Build modes, toolchain pins, verification, and patches for the macOS GPU renderer |
 
