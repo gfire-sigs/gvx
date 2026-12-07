@@ -111,7 +111,7 @@ The synopsis is `rungvx run [flags] IMAGE [COMMAND [ARG...]]`. The first positio
 
 Adopt these two canonical flags across scripts and automation to separate the host engine from the image architecture:
 
-- **`--backend ENGINE`** (`auto`, `whpx`, `hvf`, or `systrap`): Selects the execution engine on the host.
+- **`--backend ENGINE`** (`auto`, `whpx`, `hvf`, `kvm`, or `systrap`): Selects the execution engine on the host.
 - **`--platform linux/ARCH`** (`linux/amd64` or `linux/arm64`): Selects the OCI image architecture.
 
 Legacy aliases (`-platform ENGINE` without a slash, and `-arch ARCH`) still work. Conflicting `--backend` and `-platform ENGINE` values fail with a usage error.
@@ -137,7 +137,7 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `--auto-publish` | Publish guest TCP listeners and NAT `DNAT` ports on `127.0.0.1` (or `--auto-publish-addr`). Static `-p` keeps precedence. |
 | `--auto-publish-addr IP` | Override the host bind IP literal for `--auto-publish` (requires NAT mode). |
 | `-v`, `--volume SRC:DST[:ro\|rw]` | Mount a host directory, single regular file, or named volume. Creates missing host directories before lockdown. |
-| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `symlinks`, `perms`, `meta-dir`, `driver`, `size`, `ephemeral`, `upper`, `tmpfs-size`). For `type=volume`, a path separator selects a `.ext4` image file. For `type=overlay`, `driver=hostfs`, a trailing separator, or an existing directory selects a read-only host directory lower. For Unix binds and `hostfs` volumes, `perms=host` applies modes and group ownership directly without `.gvx_meta`. Setting `meta-dir=DIR` stores `.gvx_meta` outside the mount. |
+| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `symlinks`, `perms`, `meta-dir`, `driver`, `size`, `ephemeral`, `upper`, `tmpfs-size`, `scratch`). For `type=volume`, a path separator selects a `.ext4` image file. For `type=overlay`, `driver=hostfs`, a trailing separator, or an existing directory selects a read-only host lower. `perms=host` and `symlinks=` apply to Unix binds, `hostfs` volumes, and host-directory overlay lowers. Setting `meta-dir=DIR` stores `.gvx_meta` outside the mount. |
 | `--tmpfs PATH[:size=64m,ro]` | Mount an in-memory `tmpfs` directory. |
 | `--read-only` | Mount the guest root filesystem read-only (incompatible with `-rootfs-volume`). |
 | `-m`, `--memory SIZE` | Cap guest memory (`b`, `k`, `m`, `g`, `t`; minimum `6m`). |
@@ -156,7 +156,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | Flag | Meaning |
 | :--- | :--- |
 | `-image REF`, `-bin ELF` | Specify an OCI image or local ELF64 binary by flag rather than positionally. |
-| `--backend BACKEND` | Recommended flag for the execution backend: `auto`, `whpx`, `hvf`, or `systrap`. |
+| `--backend BACKEND` | Recommended flag for the execution backend: `auto`, `whpx`, `hvf`, `kvm`, or `systrap`. |
 | `-platform BACKEND` | Legacy alias for `--backend` without a slash; values with a slash select image platform. |
 | `-allow-unconfined-systrap` | Allow Windows `--backend=auto` fallback to `systrap` when `whpx` is unavailable (trusted workloads only). |
 | `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, Section 4.15). |
@@ -287,7 +287,7 @@ The runtime writes the guest hostname to `/etc/hostname` and maps both the hostn
 `rungvx` supports four mount classes:
 
 - **Named `ext4lite` volumes (`-v NAME:DST[:ro]`, default driver)**: Stored as `<NAME>.ext4` in the volume directory of [Section 6.2](#62-named-volumes-rungvx-volume) (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`). Images grow in 16 MiB steps up to 64 TiB and keep an ordered JBD2 journal. Mounts hold `LOCK_EX` (read-write) or `LOCK_SH` (read-only), compact trailing blocks on clean exit, and need no post-lockdown path rules. In `--mount type=volume`, a `src` with a path separator targets a host `.ext4` file directly. `size=SIZE` caps growth, while `ephemeral` creates a scratch image under the cache directory (`ephemeral-volumes/`) and disables checkpointing.
-- **Copy-on-write overlays (`--mount type=overlay,src=BASE,dst=PATH[,driver=hostfs][,upper=BRANCH][,tmpfs-size=SIZE]`)**: Branches a read-only `ext4lite` base volume or read-only host directory into a persistent `ext4lite` upper volume or an ephemeral `tmpfs` upper layer. Host directory lowers open read-only with `.gvx_meta` ignored, so the host tree stays unmodified and receives no metadata files.
+- **Copy-on-write overlays (`--mount type=overlay,src=BASE,dst=PATH[,driver=hostfs][,upper=BRANCH][,tmpfs-size=SIZE][,symlinks=MODE][,perms=MODE][,scratch]`)**: Branches a read-only `ext4lite` base volume or host directory into a persistent `ext4lite` upper volume or ephemeral `tmpfs` upper layer. Host directory lowers open read-only and ignore `.gvx_meta`, leaving the host tree unmodified. Host directory lowers also accept `symlinks=` and `perms=host`, exposing host modes, owners, and (on Linux) escaping links like bind mounts. `scratch` grants write, truncate, `UTIME_NOW`, `user.*` xattr, safe hard-link, and sticky-removal rights in writable overlays because writes stay upper-only. Reads, executes, owner checks (`chmod`, `chown`, explicit times), privileged xattrs, and special files keep normal permissions; new files belong to the caller.
 - **Host bind mounts (`-v HOST:DST[:ro]`, `--mount type=bind`, `-workspace DIR`)**: Backed by `hostfs` (see [`components/hostfs.md`](components/hostfs.md)). `-v` creates missing directories (never missing single files), whereas `--mount type=bind` and `-workspace` require existing paths. Single-file mounts expose only that regular file without writing `.gvx_meta`; Windows defaults unrecorded host files to `0755` (`0555` read-only). `-rootfs-volume NAME|PATH` mounts an `ext4lite` image as the persistent root overlay.
 - **Memory mounts (`--tmpfs PATH[:size=64m,ro]`)**: Pure in-memory directories.
 
@@ -325,7 +325,7 @@ Supported matches include `addrtype`, `comment`, `conntrack`, `icmp`, `icmp6`, `
 
 ### 4.9 Failures and Diagnostics
 
-`--backend=auto` selects `hvf` on macOS, `systrap` on Linux and Android, and `whpx` on Windows. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
+`--backend=auto` selects `hvf` on macOS, `whpx` on Windows, and `systrap` on Android. On 4 KiB bare-metal Linux with usable `/dev/kvm`, `auto` selects `kvm`; inside a VM, on 16 KiB hosts, or without `/dev/kvm`, it selects `systrap` silently. A KVM start failure on an eligible host falls back to `systrap` with a warning. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
 
 `rungvx` distinguishes two exit code `137` causes: exceeding `--memory` prints a memory-limit message, while engine failures print `the execution engine stopped the guest` (`ErrEngineFault`). Set `GVX_DEBUG_LOG=1` (or `2`), `GVX_STRACE=1`, or `GVX_SYSTRAP_TRACE=1..4` for traces (see [`troubleshooting.md`](troubleshooting.md)).
 

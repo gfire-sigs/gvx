@@ -65,10 +65,10 @@ func expandShortClusters(args []string) []string {
 
 func parseBackend(v string) (gvx.PlatformType, error) {
 	switch b := gvx.PlatformType(strings.ToLower(strings.TrimSpace(v))); b {
-	case gvx.PlatformAuto, gvx.PlatformWHPX, gvx.PlatformHVF, gvx.PlatformSystrap:
+	case gvx.PlatformAuto, gvx.PlatformWHPX, gvx.PlatformHVF, gvx.PlatformSystrap, gvx.PlatformKVM:
 		return b, nil
 	default:
-		return "", fmt.Errorf("unsupported execution backend %q (want auto, whpx, hvf, or systrap)", v)
+		return "", fmt.Errorf("unsupported execution backend %q (want auto, whpx, hvf, kvm, or systrap)", v)
 	}
 }
 
@@ -205,8 +205,8 @@ func registerSandboxFlags(fs *flag.FlagSet, defs flagDefaults) *sandboxFlagValue
 }
 
 func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs flagDefaults) {
-	fs.StringVar(&f.platform, "platform", string(gvx.PlatformAuto), "Execution backend (auto, whpx, hvf, or systrap) or image platform (linux/amd64 or linux/arm64)")
-	fs.StringVar(&f.backend, "backend", "", "Execution backend: auto, whpx, hvf, or systrap")
+	fs.StringVar(&f.platform, "platform", string(gvx.PlatformAuto), "Execution backend (auto, whpx, hvf, kvm, or systrap) or image platform (linux/amd64 or linux/arm64)")
+	fs.StringVar(&f.backend, "backend", "", "Execution backend: auto, whpx, hvf, kvm, or systrap")
 	fs.BoolVar(&f.allowUnconfinedSystrap, "allow-unconfined-systrap", false, "Allow -platform=auto on Windows to fall back to systrap when whpx is unavailable")
 	fs.StringVar(&f.arch, "arch", defs.archDefault, "Guest Linux architecture: amd64 or arm64")
 	if defs.includeCPUProfile {
@@ -260,7 +260,7 @@ func (f *sandboxFlagValues) registerTargetAndMountFlags(fs *flag.FlagSet) {
 	registerAlias([]string{"v", "volume"}, func(n string) {
 		fs.Var(&f.volumeFlags, n, "Mount a host directory, one host file, or a named volume (an ext4 image file): src:dst[:ro|rw]")
 	})
-	fs.Var(&f.mountFlags, "mount", "Mount with Docker syntax: type=bind|volume|tmpfs|overlay,src=...,dst=...[,upper=...][,size=...][,ephemeral][,tmpfs-size=...][,readonly][,driver=ext4lite|hostfs][,symlinks=virtual|contained|host][,perms=virtual|host][,meta-dir=...]")
+	fs.Var(&f.mountFlags, "mount", "Mount with Docker syntax: type=bind|volume|tmpfs|overlay,src=...,dst=...[,upper=...][,size=...][,ephemeral][,tmpfs-size=...][,readonly][,driver=ext4lite|hostfs][,symlinks=virtual|contained|host][,perms=virtual|host][,meta-dir=...][,scratch]")
 	fs.Var(&f.tmpfsFlags, "tmpfs", "Mount a tmpfs: /path[:size=64m,ro]")
 }
 

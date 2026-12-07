@@ -59,7 +59,7 @@ func TestParseMountPermsAndMetaDir(t *testing.T) {
 		"type=bind,src=/tmp/a,dst=/a,perms=host,symlinks=virtual",
 		"type=tmpfs,dst=/t,perms=host",
 		"type=tmpfs,dst=/t,meta-dir=/tmp/m",
-		"type=overlay,src=/tmp/a/,dst=/ov,perms=host",
+		"type=overlay,src=base,dst=/ov,perms=host",
 		"type=overlay,src=/tmp/a/,dst=/ov,meta-dir=/tmp/m",
 		"type=volume,src=v,dst=/v,driver=ext4lite,perms=host",
 		"type=volume,src=v,dst=/v,driver=ext4lite,meta-dir=/tmp/m",
@@ -149,8 +149,8 @@ func TestMountPermModeAndUmaskConfigValidation(t *testing.T) {
 			cfg:  Config{Mounts: []Mount{{Kind: MountTmpfs, GuestPath: "/t", PermMode: HostPermHost}}},
 		},
 		{
-			name: "PermMode on overlay",
-			cfg:  Config{Mounts: []Mount{{Kind: MountOverlay, HostPath: wsDir, GuestPath: "/ov", PermMode: HostPermHost}}},
+			name: "PermMode on overlay volume lower",
+			cfg:  Config{Mounts: []Mount{{Kind: MountOverlay, VolumeName: "base", GuestPath: "/ov", PermMode: HostPermHost}}},
 		},
 		{
 			name: "PermMode on ext4lite volume",

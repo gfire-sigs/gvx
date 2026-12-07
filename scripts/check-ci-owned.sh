@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verifies that OWNED_* groups in .github/workflows/ci.yml cover every package
-# with a Go test file outside e2e and pkg/sentry/platform/systrap, without
-# duplicate patterns across shards.
+# with a Go test file outside e2e, pkg/sentry/platform/systrap, and
+# pkg/sentry/platform/kvm, without duplicate patterns across shards.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -37,7 +37,7 @@ fi
 # shellcheck disable=SC2086
 covered=$(
 	for target in linux/amd64 linux/arm64 darwin/arm64 windows/amd64 windows/arm64; do
-		GOOS=${target%/*} GOARCH=${target#*/} go list -e -f '{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' $OWNED ./e2e ./pkg/sentry/platform/systrap/...
+		GOOS=${target%/*} GOARCH=${target#*/} go list -e -f '{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' $OWNED ./e2e ./pkg/sentry/platform/systrap/... ./pkg/sentry/platform/kvm/...
 	done | awk 'NF' | sort -u
 )
 

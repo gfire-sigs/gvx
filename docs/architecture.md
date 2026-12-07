@@ -23,7 +23,7 @@ Host-specific code sits in isolated packages and OS-suffixed sibling files rathe
 
 ### 1.1 Supported Host Targets
 
-Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and macOS. On Windows, `--backend=auto` fails closed without `whpx` unless `-allow-unconfined-systrap` opts into `systrap`. Untrusted Windows guests require `whpx`; Linux and Android select `systrap`, and guest architectures must match the host CPU.
+Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and macOS. On Windows, `--backend=auto` fails closed without `whpx` unless `-allow-unconfined-systrap` opts into `systrap`. Untrusted Windows guests require `whpx`, and guest architectures must match the host CPU. On 4 KiB bare-metal Linux with usable `/dev/kvm`, `--backend=auto` selects `kvm`; other Linux hosts and Android select `systrap`.
 
 `darwinsystrap` was removed because macOS forces 16 KiB user mappings and reserves a 4 GiB `PAGEZERO`, blocking 4 KiB segments and non-PIE binaries. Intel Macs (`darwin/amd64`) and Rosetta 2 are unsupported.
 
@@ -33,8 +33,8 @@ Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and
 | `windows/arm64` | `whpx` (`Arm64Support`, 4 KiB Stage-2) | `systrap` (opt-in; trusted only) | 4 KiB page / 64 KiB reserve | Windows 11 24H2 (`Build 26100.3915+`) for `whpx`. |
 | `darwin/arm64` | `hvf` (`Hypervisor.framework`, Stage-1 4 KiB) | None (`ErrUnavailable`) | 16 KiB page | Apple Silicon with `com.apple.security.hypervisor`. |
 | `darwin/amd64` | None | None | None | Unsupported. |
-| `linux/amd64` | Upstream `systrap` | None | 4 KiB page | Official target; full CI `e2e/` and POSIX suites. |
-| `linux/arm64` | Upstream `systrap` (4 KiB or 16 KiB sub-blocks) | None | 4 KiB or 16 KiB page | Official target; 4 KiB native and 16 KiB QEMU CI. |
+| `linux/amd64` | Upstream `kvm` (bare metal, 4 KiB) or `systrap` | `systrap` | 4 KiB page | Official target; full CI `e2e/` and POSIX suites. |
+| `linux/arm64` | Upstream `kvm` (bare metal, 4 KiB) or `systrap` (4 KiB or 16 KiB sub-blocks) | `systrap` | 4 KiB or 16 KiB page | Official target; 4 KiB native and 16 KiB QEMU CI. |
 | `android/arm64` | None (lacks `/dev/kvm`) | Upstream `systrap` (`MFD_EXEC`) | 4 KiB or 16 KiB page | Packaged as `librungvx.so` in `gvx-android.aar` (`minSdkVersion 31`). |
 
 ### 1.2 Deliverables and Feature Map
@@ -92,7 +92,7 @@ gvx/ (Tracks google/gvisor@go)
  │   └── sentry/
  │       ├── blockdev/                      # Lock-free 17-field disk statistics
  │       ├── socket/netlink/genetlink/      # Generic Netlink router and in-guest WireGuard family
- │       ├── platform/{whpx,hvf,hvcommon,systrap}/
+ │       ├── platform/{whpx,hvf,hvcommon,kvm,systrap}/
  │       └── fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/
  ├── e2e/                                   # OS-agnostic black-box end-to-end suite
  ├── scripts/                               # Build, signing, sync, lint, repro, pjdfstest, android, linux16k
@@ -123,6 +123,7 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `pkg/sentry/platform/hvcommon` | Shared Stage-2 GPA mapper, `CommHeader`, Stage-1 pool, encoders. | `pkg/hostarch`, `pkg/sentry/memmap` | `pkg/sentry/kernel`, `pkg/sentry/vfs` |
 | `pkg/sentry/platform/whpx` | Windows Hypervisor Platform backend (`amd64`, `arm64`). | `pkg/sentry/platform`, `hvcommon`, `pkg/memutil`, `pkg/abi/linux`, `windows` | `pkg/sentry/kernel`, `pkg/sentry/vfs` |
 | `pkg/sentry/platform/hvf` | macOS `Hypervisor.framework` backend (`arm64`). | `pkg/sentry/platform`, `hvcommon`, `pkg/memutil`, `pkg/abi/linux`, `internal/xsys/unix` | `pkg/sentry/kernel`, `pkg/sentry/vfs` |
+| `pkg/sentry/platform/kvm` | Linux 4 KiB KVM hypervisor backend (`amd64`, `arm64`). | `pkg/cpuid`, `pkg/ring0` | `pkg/sentry/kernel`, `pkg/sentry/vfs`, `whpx`, `hvf`, `systrap` |
 | `pkg/sentry/platform/systrap` | Linux (4 KiB/16 KiB) and Windows stub execution engine. | `pkg/sentry/platform`, `hvcommon`, `pkg/memutil`, `pkg/abi/linux`, `golang.org/x/arch/*` | `pkg/sentry/kernel`, `whpx`, `hvf` |
 | `pkg/sentry/fsimpl/hostfs` | Pinned host directory/file VFS2 driver and `.gvx_meta` journal. | `pkg/sentry/vfs`, `chunkcache`, `fsutilx`, `pkg/abi/linux`, `pkg/fd`, `pkg/hostlockdown` | `pkg/sentry/platform/*` |
 | `pkg/sentry/fsimpl/ext4lite` | Single-file JBD2-journaled ext4 volume driver. | `pkg/sentry/vfs`, `pkg/sentry/blockdev`, `chunkcache`, `fsutilx`, `pkg/abi/linux`, `pkg/fd` | `pkg/sentry/platform/*`, `cmd/*` |
@@ -304,6 +305,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | Host RAM bounds (`usage.Minimum/MaximumTotalMemoryBytes`, `tmpfs.totalHostMem`) | `usage`, `tmpfs`, `pkg/gvx` | Physical host RAM is constant; sandboxes override reported RAM via `SetReportedMemory`. |
 | Global `usage.MemoryAccounting` / `DirtyMemoryAccounting` | `usage` | `gvx` charges per-sandbox `MemoryFile.Accounting`; globals cover unused `gofer` paths only. |
 | `systrap` `sealedHoles`, dispatcher, thread budgets, `globalPool`, `seccompNotifyFDs`, `seccompNotifyBusy`, `sharedSystrap` | `platform/systrap`, `pkg/gvx` | Host address holes, FD ownership, listener fallback latch, and stub pool capped at compile time (`2` Android; `4..32` Linux). |
+| `kvm` `sharedKVMState`, `globalOnce`, `machinePool` | `platform/kvm`, `pkg/gvx` | Upstream Linux KVM platform keeps process-wide physical-map and machine-pool state shared by all KVM sandboxes in one process. |
 | `hvf` shared VM (`vmGlobal`) | `platform/hvf` | XNU permits one VM per process; platforms reference-count it with separate page tables. |
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
 | Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `extLockdownRecvMsgFD`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown (`ErrLockdownActive` on incompatible spawns), or `CapDebug` logging. |
