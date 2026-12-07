@@ -252,10 +252,12 @@ type Mount struct {
 	// the same host directory must agree on their effective PermMode.
 	PermMode HostPermMode
 
-	// Scratch, for a MountOverlay mount, grants the guest write permission
-	// everywhere in the overlay, since writes only reach the upper layer.
-	// Reads keep the lower layer's permissions, and new files belong to
-	// the guest user as usual.
+	// Scratch, for a writable MountOverlay mount, grants the guest write
+	// permission everywhere in the overlay (writes, truncates, UTIME_NOW
+	// timestamp updates, user.* xattrs, and sticky-directory removals), since
+	// writes only reach the upper layer. Reads, executes, ownership checks
+	// (chmod, chown, explicit timestamps), privileged xattrs, and Unix socket
+	// connects keep normal permissions, and new files belong to the guest user.
 	Scratch bool
 }
 
@@ -388,12 +390,12 @@ func isHostPathSource(src string) bool {
 // ParseMount parses the value of a --mount flag. The keys are type (bind,
 // volume, tmpfs, or overlay; volume when absent), src or source, dst,
 // destination, or target, upper, readonly or ro, size, ephemeral, tmpfs-size,
-// driver, and symlinks (virtual, contained, or host). A bind source must
-// already exist. A volume source with a path separator sets ImagePath; any
-// other volume source is a volume name. An overlay source with driver=hostfs,
-// a trailing path separator, or an existing host directory sets HostPath;
-// otherwise a path separator sets ImagePath and any other source is a volume
-// name.
+// driver, symlinks (virtual, contained, or host), perms (virtual or host),
+// meta-dir, and scratch. A bind source must already exist. A volume source
+// with a path separator sets ImagePath; any other volume source is a volume
+// name. An overlay source with driver=hostfs, a trailing path separator, or an
+// existing host directory sets HostPath; otherwise a path separator sets
+// ImagePath and any other source is a volume name.
 func ParseMount(spec string) (Mount, error) {
 	fields, err := csv.NewReader(strings.NewReader(spec)).Read()
 	if err != nil {
@@ -538,6 +540,9 @@ func ParseMount(spec string) (Mount, error) {
 	}
 	if scratch && kind != MountOverlay {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: scratch needs type=overlay", spec)
+	}
+	if scratch && readOnly {
+		return Mount{}, fmt.Errorf("gvx: invalid mount %q: scratch cannot be combined with readonly", spec)
 	}
 	if hasSymlinks || hasPerms || hasMetaDir {
 		switch kind {
@@ -1061,8 +1066,13 @@ func (m Mount) validate() error {
 	if m.TmpfsSizeBytes < 0 || (m.TmpfsSizeBytes > 0 && m.Kind != MountTmpfs && (m.Kind != MountOverlay || m.hasOverlayUpper())) {
 		return errors.New("TmpfsSizeBytes must be zero or positive and applies to tmpfs or ephemeral overlay mounts only")
 	}
-	if m.Scratch && m.Kind != MountOverlay {
-		return errors.New("Scratch applies to overlay mounts only")
+	if m.Scratch {
+		if m.Kind != MountOverlay {
+			return errors.New("Scratch applies to overlay mounts only")
+		}
+		if m.ReadOnly {
+			return errors.New("Scratch cannot be combined with ReadOnly")
+		}
 	}
 	if m.SizeBytes < 0 {
 		return errors.New("SizeBytes must be zero or positive")

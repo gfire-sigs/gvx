@@ -451,6 +451,7 @@ func (s *Sandbox) validateManifestMounts(bundleMounts []ManifestMount) error {
 			return fmt.Errorf("%w: mounts mismatch: config has unexpected mount %q (bundle has %v)", ErrCheckpointManifest, wm.GuestPath, bundleMounts)
 		}
 		if (manifestMountKey{bm.Type, bm.GuestPath, bm.ReadOnly, bm.Kind}) != (manifestMountKey{wm.Type, wm.GuestPath, wm.ReadOnly, wm.Kind}) ||
+			bm.Scratch != wm.Scratch ||
 			!manifestVolumeLimitEqual(bm.VolumeLimit, wm.VolumeLimit) ||
 			!manifestPermModeEqual(bm.PermMode, wm.PermMode) ||
 			!manifestSymlinkModeEqual(bm.SymlinkMode, wm.SymlinkMode) {

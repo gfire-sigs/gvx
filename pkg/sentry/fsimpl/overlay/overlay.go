@@ -1221,11 +1221,8 @@ func (d *dentry) WriteCount() *vfs.WriteCount {
 }
 
 func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
-	if d.fs.opts.Scratch {
-		ats &^= vfs.MayWrite
-		if ats == 0 {
-			return nil
-		}
+	if ats = d.scratchFilterAccess(ats); ats == 0 {
+		return nil
 	}
 	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.mode.Load()), d.accessACL.Load(), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load()))
 }
@@ -1237,7 +1234,7 @@ func (d *dentry) checkXattrPermissions(creds *auth.Credentials, name string, ats
 	// Linux only skips the read permission check for reads of security.*,
 	// system.*, and trusted.* xattrs, see fs/xattr.c:xattr_permission().
 	if ats.MayWrite() || vfs.XattrReadNeedsFilePermission(name) {
-		if err := vfs.GenericCheckPermissions(creds, ats, mode, d.accessACL.Load(), kuid, kgid); err != nil {
+		if err := d.checkXattrFilePermissions(creds, name, ats, mode, kuid, kgid); err != nil {
 			return err
 		}
 	}

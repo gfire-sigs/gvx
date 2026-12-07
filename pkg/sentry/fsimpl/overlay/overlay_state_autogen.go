@@ -77,6 +77,7 @@ func (f *FilesystemOptions) StateFields() []string {
 		"LowerRoots",
 		"DirDevMajor",
 		"DirDevMinor",
+		"Scratch",
 	}
 }
 
@@ -89,6 +90,7 @@ func (f *FilesystemOptions) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &f.LowerRoots)
 	stateSinkObject.SaveUint32(2, &f.DirDevMajor)
 	stateSinkObject.SaveUint32(3, &f.DirDevMinor)
+	stateSinkObject.SaveBool(4, &f.Scratch)
 }
 
 func (f *FilesystemOptions) afterLoad(context.Context) {}
@@ -99,6 +101,7 @@ func (f *FilesystemOptions) StateLoad(ctx context.Context, stateSourceObject sta
 	stateSourceObject.Load(1, &f.LowerRoots)
 	stateSourceObject.LoadUint32(2, &f.DirDevMajor)
 	stateSourceObject.LoadUint32(3, &f.DirDevMinor)
+	stateSourceObject.LoadBool(4, &f.Scratch)
 }
 
 func (fs *filesystem) StateTypeName() string {

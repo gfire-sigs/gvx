@@ -746,7 +746,7 @@ func (fs *filesystem) BoundEndpointAt(ctx context.Context, rp *vfs.ResolvingPath
 	if err != nil {
 		return nil, err
 	}
-	if err := d.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
+	if err := d.checkBoundEndpointPermissions(rp.Credentials()); err != nil {
 		return nil, err
 	}
 	layerVD := d.topLayer()
@@ -1808,8 +1808,7 @@ func (d *dentry) isNoopChown(opts *vfs.SetStatOptions) bool {
 
 // Preconditions: d.fs.renameMu must be held for reading, and the caller must hold a reference on d.
 func (d *dentry) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
-	mode := linux.FileMode(d.mode.Load())
-	if err := vfs.CheckSetStat(ctx, rp.Credentials(), &opts, mode, d.accessACL.Load(), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load())); err != nil {
+	if err := d.checkSetStat(ctx, rp.Credentials(), &opts); err != nil {
 		return err
 	}
 	if opts.NeedWritePerm {
@@ -2204,7 +2203,7 @@ func (fs *filesystem) setXattrLocked(ctx context.Context, d *dentry, mnt *vfs.Mo
 	// Notably, we use the caller's creds here rather than the filesystem's creds,
 	// since setting some xattrs includes additional UID/GID and userns-related checks
 	// and translations.
-	return vfsObj.SetXattrAt(ctx, creds, &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, opts)
+	return vfsObj.SetXattrAt(ctx, d.scratchXattrUpperCreds(creds, opts.Name), &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, opts)
 }
 
 // RemoveXattrAt implements vfs.FilesystemImpl.RemoveXattrAt.
@@ -2257,7 +2256,7 @@ func (fs *filesystem) removeXattrLocked(ctx context.Context, d *dentry, mnt *vfs
 		return err
 	}
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
-	return vfsObj.RemoveXattrAt(ctx, creds, &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, name)
+	return vfsObj.RemoveXattrAt(ctx, d.scratchXattrUpperCreds(creds, name), &vfs.PathOperation{Root: d.upperVD, Start: d.upperVD}, name)
 }
 
 // GetPosixACLAt implements vfs.FilesystemImpl.GetPosixACLAt.
