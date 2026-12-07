@@ -546,7 +546,10 @@ func (s *Sandbox) mountUserMount(sctx gvcontext.Context, vfsObj *vfs.VirtualFile
 			if err != nil {
 				return fmt.Errorf("gvx: mount read-only volume at %s: %w", m.GuestPath, err)
 			}
-			mnt := vfsObj.NewDisconnectedMount(entry.fs, entry.root, &vfs.MountOptions{ReadOnly: true})
+			mnt := vfsObj.NewDisconnectedMount(entry.fs, entry.root, &vfs.MountOptions{
+				Flags:    vfs.MountFlags{NoATime: m.NoAtime},
+				ReadOnly: true,
+			})
 			defer mnt.DecRef(sctx)
 			pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(m.GuestPath)}
 			if err := vfsObj.ConnectMountAt(sctx, creds, mnt, &pop); err != nil {
@@ -555,6 +558,7 @@ func (s *Sandbox) mountUserMount(sctx gvcontext.Context, vfsObj *vfs.VirtualFile
 			return nil
 		}
 		return mountSubfs(m.GuestPath, ext4lite.Name, &vfs.MountOptions{
+			Flags:    vfs.MountFlags{NoATime: m.NoAtime},
 			ReadOnly: false,
 			GetFilesystemOptions: vfs.GetFilesystemOptions{
 				InternalData: ext4lite.InternalFilesystemOptions{
