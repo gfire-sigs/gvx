@@ -46,6 +46,7 @@ PROTECT pkg/sentry/fsimpl/chunkcache/**
 PROTECT pkg/sentry/fsimpl/fsutilx/**
 PROTECT pkg/sentry/socket/netlink/genetlink/**
 PROTECT pkg/ipset/**
+PROTECT pkg/outputgate/**
 PROTECT pkg/tcpip/link/vxlan/**
 PROTECT pkg/tcpip/link/wgtun/**
 PROTECT pkg/sentry/fsimpl/hostfs/**

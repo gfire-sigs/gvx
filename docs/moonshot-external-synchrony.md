@@ -2,7 +2,7 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`. No code exists for the output gate and for Phase 3.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite` and its gate in `pkg/outputgate`. No channel uses the gate yet. No code exists for Phase 3.
 
 | Field | Value |
 | :--- | :--- |
@@ -278,7 +278,9 @@ Scope: `promised` and `durable` for each volume, and a flusher that a promise wa
 
 **Exit criterion:** For each gated channel, a test delays the host flush and observes the output on the host only after the flush. A test with a failing flush observes no output and a stopped sandbox.
 
-Progress: the commit engine is done (`VolumeOptions.Durability` and `durability.go` in `pkg/sentry/fsimpl/ext4lite`). The crash audit tests pass on a volume that defers every host flush. No sandbox sets the option, because the output gate does not exist yet.
+Progress: the commit engine is done (`VolumeOptions.Durability` and `durability.go` in `pkg/sentry/fsimpl/ext4lite`). The crash audit tests pass on a volume that defers every host flush. No sandbox sets the option yet.
+
+The gate itself is done (`pkg/outputgate`): `Gate` is the domain, `Source` takes the events of a volume, `Ticket` and `Wait` give the wait form, and `Queue` gives the hold form. No channel uses the gate yet.
 
 ### 7.4 Phase 3: Remaining Channels and Evaluation
 
