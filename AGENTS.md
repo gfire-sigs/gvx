@@ -3,7 +3,7 @@
 This manual governs engineering sessions in the `gvx` repository. It establishes the startup protocol, package and upstream isolation boundaries, ownership invariants, prose discipline, verification procedures, and release rules. `gvx` treats Windows (`windows/amd64`, `windows/arm64`) and macOS (`darwin/arm64`) as co-equal Priority-0 hosts alongside official Linux (`linux/amd64`, `linux/arm64`) and Android (`android/arm64`) support.
 
 > [!IMPORTANT]
-> Read [`docs/architecture.md`](docs/architecture.md) before planning, writing code, or reviewing changes. Use the routing table in Section 1 to read only the sections that own the change. Identify the owning subsystem and verify its package boundaries before editing any file.
+> Read [`docs/architecture.md`](docs/architecture.md) before planning, writing code, or reviewing changes. Use the routing table in Section 1 to read only the sections covering your change. Identify the owning subsystem and verify its package boundaries before editing any file.
 
 ---
 
@@ -11,7 +11,7 @@ This manual governs engineering sessions in the `gvx` repository. It establishes
 
 Execute these steps before editing repository files.
 
-1. Read the sections of [`docs/architecture.md`](docs/architecture.md) that the routing table below names for the change.
+1. Read the [`docs/architecture.md`](docs/architecture.md) sections listed in the routing table below for your change.
 2. Inspect the target package and its Go build constraints (`windows`, `darwin`, `linux`, `amd64`, `arm64`).
 3. Activate the applicable engineering skills under `.agents/skills/` from the skill table below.
 4. Implement and verify `darwin/arm64` paths natively first when working on cross-platform features, then add `windows/{amd64,arm64}` bindings and verify them in CI.
@@ -27,7 +27,7 @@ Execute these steps before editing repository files.
 | **Writing and Anti-Slop** | [`deslop`](.agents/skills/deslop/SKILL.md) & [`zero-slop`](.agents/skills/zero-slop/SKILL.md) | Controlled concise prose, zero em-dashes, zero buzzwords, and behavioral tests. |
 | **Diff and PR Review** | [`code-review`](.agents/skills/code-review/SKILL.md) | Atomic commits, risk classification, and evidence-backed verification reports. |
 
-This table names the sections and the specification that own each change target. Read them instead of the whole documentation set.
+This table maps each change target to its [`architecture.md`](docs/architecture.md) sections and owning specification. Read those entries instead of the full documentation set.
 
 | Change Target | Sections of [`architecture.md`](docs/architecture.md) | Owning Specification |
 | :--- | :--- | :--- |
@@ -35,7 +35,7 @@ This table names the sections and the specification that own each change target.
 | CLI flag or subcommand | None | [`cli.md`](docs/cli.md), [`components/rungvx.md`](docs/components/rungvx.md) |
 | Tunable (`pkg/gvx/tuning`) | None | [`tunables.md`](docs/tunables.md) |
 | Control socket (`gvx-ctrl/2`) | None | [`control-protocol.md`](docs/control-protocol.md) |
-| Execution backend (`whpx`, `hvf`, `systrap`, `kvm`) | [3.1](docs/architecture.md#31-host-os-primitives-and-build-tag-decoupling) to [3.4](docs/architecture.md#34-register-preservation-and-two-tier-synchronization) | [`components/hypervisors.md`](docs/components/hypervisors.md) for `whpx` and `hvf`, [`systrap-windows.md`](docs/systrap-windows.md) for `systrap`, and the host table of [Section 1.1](docs/architecture.md#11-supported-host-targets) for `kvm`, which has no page of its own |
+| Execution backend (`whpx`, `hvf`, `systrap`, `kvm`) | [3.1](docs/architecture.md#31-host-os-primitives-and-build-tag-decoupling) to [3.4](docs/architecture.md#34-register-preservation-and-two-tier-synchronization) | [`components/hypervisors.md`](docs/components/hypervisors.md) (`whpx`, `hvf`), [`systrap-windows.md`](docs/systrap-windows.md) (`systrap`), and [`architecture.md` Section 1.1](docs/architecture.md#11-supported-host-targets) (`kvm`) |
 | Filesystem driver (`hostfs`, `ext4lite`) or overlay mount | [3.7](docs/architecture.md#37-host-filesystem-driver-pkgsentryfsimplhostfs) and [3.8](docs/architecture.md#38-volume-filesystem-driver-pkgsentryfsimplext4lite) | [`components/hostfs.md`](docs/components/hostfs.md), [`components/ext4lite.md`](docs/components/ext4lite.md) |
 | Networking, port forwarding, VXLAN, or WireGuard link | [3.5](docs/architecture.md#35-dual-track-networking-backend-pkgnetbackend) and [3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes) | [`components/netbackend.md`](docs/components/netbackend.md) |
 | Image pull, layer cache, or host certificates | [3.6](docs/architecture.md#36-oci-image-compilation-and-host-ca-injection) | [`components/oci.md`](docs/components/oci.md) |
@@ -51,7 +51,7 @@ This table names the sections and the specification that own each change target.
 | Environment variable | None | [`environment.md`](docs/environment.md) |
 | Shared-memory importer (`pkg/gvx/shm`) | None | [`components/gpu-extension.md`](docs/components/gpu-extension.md), [`extensions-plan.md` Section 4.2](docs/extensions-plan.md#42-seam-2-zero-copy-shared-memory-importer-pkggvxshm) |
 | `e2e/` gate or test switch | None | [`environment.md`](docs/environment.md), [`compatibility.md`](docs/compatibility.md) |
-| Tier 2 index, documentation check, or `tools/upstream` mode | [2](docs/architecture.md#2-repository-layout-and-upstream-synchronization) | [`tier2-index.md`](docs/tier2-index.md); Section 2.3 of [`architecture.md`](docs/architecture.md#23-upstream-diff-and-synchronization-procedure) for the modes of `tools/upstream` |
+| Tier 2 index, documentation check, or `tools/upstream` mode | [2](docs/architecture.md#2-repository-layout-and-upstream-synchronization) | [`tier2-index.md`](docs/tier2-index.md); [`architecture.md` Section 2.3](docs/architecture.md#23-upstream-diff-and-synchronization-procedure) for `tools/upstream` modes |
 | CI workflow or CI variable | [4.2](docs/architecture.md#42-continuous-integration-matrix) | Section 5.1 of this document; [`environment.md`](docs/environment.md) Section 3 |
 | `internal/xsys/unix` | [4.4](docs/architecture.md#44-embedded-internalxsysunix-package) | [`architecture.md`](docs/architecture.md) Section 4.4 |
 | `tools/gostateify` or `tools/licenses` | [4.6](docs/architecture.md#46-native-state-code-generator-toolsgostateify) and [4.7](docs/architecture.md#47-third-party-license-collector-toolslicenses) | [`architecture.md`](docs/architecture.md) Sections 4.6 and 4.7 |
@@ -63,10 +63,10 @@ This table names the sections and the specification that own each change target.
 
 `gvx` tracks the `go` branch of `https://github.com/google/gvisor.git` (`upstream/go`) and records the synced commit SHA in `UPSTREAM_COMMIT`. Host bindings remain segregated from the pure-Go Sentry kernel across three isolation tiers.
 
-Every file belongs to one of three isolation tiers. [`docs/architecture.md`](docs/architecture.md#22-three-tier-upstream-isolation-model) holds the canonical file lists of the tiers.
+Every file belongs to one of three isolation tiers; [`docs/architecture.md`](docs/architecture.md#22-three-tier-upstream-isolation-model) holds the canonical package and file lists.
 
 1. **Tier 1 (Additive Packages)**: Packages that `gvx` owns and that `upstream/go` lacks. Place every new package here.
-2. **Tier 2 (Sibling Files)**: files with a `_windows`, `_darwin`, or `_xplat` token in their name, inside upstream packages. They cost no diff budget. [`docs/tier2-index.md`](docs/tier2-index.md) lists their non-test source files. Run `go run ./tools/upstream -mode=index` after you add, remove, or rename one or change its first doc comment.
+2. **Tier 2 (Sibling Files)**: Files inside upstream packages carrying a `_windows`, `_darwin`, or `_xplat` filename token. They use zero diff budget; [`docs/tier2-index.md`](docs/tier2-index.md) lists all non-test source files. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a sibling file, or editing its leading doc comment.
 3. **Tier 3 (Build-Tag and Seam Patches)**: Patches in allowlisted upstream files. `tools/upstream/buildtag_allowlist.txt` lists every patched Tier 3 file. Register every build-tag change (`linux || windows || darwin`) there. Keep modified upstream files below 5.0%.
 
 Name an additive helper in a shared package `*_xplat.go` or `*_darwin*.go`. The audit then counts it as a Tier 2 sibling.
@@ -123,8 +123,8 @@ Keep `e2e/` black-box tests OS-agnostic across Windows, macOS, and Linux, isolat
 1. Format source files and run native unit and `e2e/` tests on `darwin/arm64` via `scripts/codesign-exec.sh`.
 2. Cross-compile all packages across `darwin/arm64`, `windows/amd64`, `windows/arm64`, `linux/amd64`, and `linux/arm64`.
 3. Run the upstream diff audit to confirm modified upstream files remain below 5.0%.
-4. Run `go run ./tools/upstream -mode=index` after you add, remove, or rename a Tier 2 sibling file. Run it again after you change the first doc comment of one.
-5. Run `go run ./tools/upstream -mode=doccheck` after you edit documentation. Run it again after you move a file that documentation names. Expect a failure for a link, an anchor, a path, or a bare source file name that does not resolve. Expect one as well when a row of [`environment.md`](docs/environment.md) lacks a reader or names a file that lacks its variable. Expect one when a `GVX_` variable without a row has a reader outside test code.
+4. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 file. Re-run it after editing a file's leading doc comment.
+5. Run `go run ./tools/upstream -mode=doccheck` after editing documentation or moving documented files. Resolve any broken links, anchors, paths, filenames, [`environment.md`](docs/environment.md) rows, or unlisted non-test `GVX_*` readers.
 6. Run `./scripts/gostateify.sh -check` to verify generated state files match source annotations.
 7. Run `scripts/gvisorlint.sh` (`checklocks`, `checkconst`, `checklinkname`) across all five targets. Consult [`docs/architecture.md`](docs/architecture.md#45-the-gvisor-static-analyzers-toolsgvisorlint) to resolve findings.
 8. Run the typographic check against all Markdown documentation files.
@@ -168,7 +168,7 @@ rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURIT
 
 Additional workflows serve specialized verification: `ext.yml` builds, vets, and tests the nested `ext/` submodule with `-tags ext_gpu` and `-tags ext_all`; `e2e-images.yml` pulls registry images weekly; `diagnose.yml` runs targeted diagnostics on demand; `pjdfstest.yml` runs the POSIX suite on `ext4lite` and `hostfs` (recording unavoidable host limits in `scripts/pjdfstest/known-failures.txt`); `android.yml` runs `scripts/android/emulator-smoke.sh` on an x86-64 Android 16 KVM emulator; `linux16k.yml` boots a Debian trixie `arm64-16k` kernel in QEMU; and `release.yml` builds, attests, and publishes tagged releases. On Linux, run `scripts/seccomp-audit.sh` whenever adding a host system call.
 
-The `docs.yml` workflow runs the Tier 2 index check, the documentation reference check, and the documentation tests on every pull request. It runs there because `ci.yml` skips documentation-only changes.
+The `docs.yml` workflow runs the Tier 2 index check, reference check, third-party license check, and documentation tests on `main` pushes and pull requests. It runs unconditionally because `ci.yml` skips documentation-only changes.
 
 Native shim tests re-execute production `Main` without `GVX_SHIM_BINARY`. Explicit interoperability tests set `GVX_SHIM_BINARY` (and `GVX_CONTAINERD_BINARY` for the external-daemon smoke test), documented in [`docs/architecture.md`](docs/architecture.md#43-containerd-shim-verification).
 
