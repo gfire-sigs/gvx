@@ -3,14 +3,6 @@ name: pages
 on:
   push:
     branches: [main, website]
-    paths:
-      - "docs/**"
-      - "website/**"
-      - "README.md"
-      - "SECURITY.md"
-      - "CONTRIBUTING.md"
-      - "CHANGELOG.md"
-      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
