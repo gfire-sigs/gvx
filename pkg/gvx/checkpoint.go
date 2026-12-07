@@ -113,6 +113,7 @@ type ManifestMount struct {
 	Label           string               `json:"label,omitempty"`
 	SingleFile      bool                 `json:"single_file,omitempty"`
 	Ephemeral       bool                 `json:"ephemeral,omitempty"`
+	Scratch         bool                 `json:"scratch,omitempty"`
 	PermMode        HostPermMode         `json:"perm_mode,omitempty"`
 	SymlinkMode     SymlinkMode          `json:"symlink_mode,omitempty"`
 	VolumeLimit     *ManifestVolumeLimit `json:"volume_limit,omitempty"`
@@ -321,6 +322,10 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 				label = cmp.Or(sm.VolumeName, sm.hostPath)
 			}
 		case MountOverlay:
+			if sm.ReadOnly && !sm.backingReadOnly {
+				ro := sm.backingReadOnly
+				backingReadOnly = &ro
+			}
 			if sm.workspace != nil {
 				if sm.upperVolume != nil {
 					kind = "overlay:hostfs:ext4lite"
@@ -354,6 +359,7 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 			Dynamic:         sm.dynamic,
 			Label:           label,
 			Ephemeral:       sm.Ephemeral,
+			Scratch:         sm.Scratch,
 			PermMode:        permMode,
 			SymlinkMode:     symlinkMode,
 			VolumeLimit:     volLimit,
