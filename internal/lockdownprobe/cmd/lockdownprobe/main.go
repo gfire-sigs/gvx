@@ -64,7 +64,7 @@ func run() int {
 	cacheDir := flag.String("cache-dir", "", "layer cache directory")
 	outsideFile := flag.String("outside-file", "", "existing host file outside the workspace")
 	outsideDir := flag.String("outside-dir", "", "host directory outside the workspace")
-	platformName := flag.String("platform", string(gvx.PlatformAuto), "execution backend: auto, hvf, whpx, or systrap")
+	platformName := flag.String("platform", string(gvx.PlatformAuto), "execution backend: auto, hvf, whpx, kvm, or systrap")
 	netMode := flag.String("net", string(gvx.NetModeNone), "network mode: none, nat, or wg")
 	dialTarget := flag.String("dial-target", "", "host TCP address to dial after the lockdown")
 	wgPrivate := flag.String("wg-private", "", "hex WireGuard private key of the guest")
