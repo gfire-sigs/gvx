@@ -453,3 +453,106 @@ func TestFsyncWithoutNewChangesSkipsTheHostFlush(t *testing.T) {
 		t.Errorf("stat of the old name after the power failure = %v, want ENOENT", err)
 	}
 }
+
+// TestFsyncOfANewFileOrdersItsDataWithABarrier checks the commit that makes new
+// blocks reachable. The file data needs only an order before the transaction,
+// so the commit puts one barrier behind the data and flushes the host file
+// once, after the transaction. The test then cuts the power before the
+// barrier, at the barrier, inside the transaction, and at the flush. Before
+// the flush, the image shows the whole file or no file.
+func TestFsyncOfANewFileOrdersItsDataWithABarrier(t *testing.T) {
+	auNoFlusher(t)
+	f := newAuFile(nil)
+	e := auMount(t, f, newAuModel()).e
+	e.mustMkdir("cache")
+	dir := e.mustOpen("cache", linux.O_RDONLY|linux.O_DIRECTORY)
+	defer dir.DecRef(e.ctx)
+	if err := dir.Sync(e.ctx); err != nil {
+		t.Fatalf("fsync of the directory: %v", err)
+	}
+
+	mark := f.mark()
+	want := pattern(9, 300000)
+	fd := e.mustOpen("cache/file", linux.O_CREAT|linux.O_WRONLY)
+	defer fd.DecRef(e.ctx)
+	e.write(fd, want)
+	if err := fd.Sync(e.ctx); err != nil {
+		t.Fatalf("fsync of the new file: %v", err)
+	}
+
+	f.mu.Lock()
+	base := newAuPages()
+	for i := range f.log[:mark] {
+		f.log[i].apply(base)
+	}
+	ops := append([]auOp(nil), f.log[mark:]...)
+	f.mu.Unlock()
+	barrier, flush, dataBytes := -1, -1, 0
+	for i, op := range ops {
+		switch op.kind {
+		case auBarrier:
+			if barrier >= 0 {
+				t.Fatalf("host call %d is a second barrier", i)
+			}
+			barrier = i
+		case auSync:
+			if flush >= 0 {
+				t.Fatalf("host call %d is a second flush, want one flush for the fsync", i)
+			}
+			flush = i
+		case auWrite:
+			if barrier < 0 {
+				dataBytes += len(op.data)
+			}
+		}
+	}
+	if barrier < 0 || flush < barrier {
+		t.Fatalf("barrier at host call %d and flush at host call %d, want a barrier before the one flush", barrier, flush)
+	}
+	// The transaction is the one write between the barrier and the flush.
+	if flush != barrier+2 || ops[barrier+1].kind != auWrite || len(ops[barrier+1].data) < 2*blockSize {
+		t.Fatalf("%d host calls lie between the barrier and the flush, want the one write of the transaction", flush-barrier-1)
+	}
+	txn := ops[barrier+1]
+	if dataBytes < len(want) {
+		t.Fatalf("%d bytes reached the host file before the barrier, want the %d bytes of the file", dataBytes, len(want))
+	}
+
+	for _, cut := range []struct {
+		name string
+		ops  int
+		// torn is the number of bytes of the transaction that reached the
+		// host file after the first cut.ops calls.
+		torn    int
+		durable bool
+	}{
+		{"before the barrier", barrier / 2, 0, false},
+		{"at the barrier", barrier, 0, false},
+		{"inside the transaction", barrier, len(txn.data) / 2 / blockSize * blockSize, false},
+		{"before the commit block", barrier, len(txn.data) - blockSize, false},
+		{"at the flush", flush, 0, true},
+	} {
+		t.Run(cut.name, func(t *testing.T) {
+			img := base.clone()
+			for i := range cut.ops {
+				ops[i].apply(img)
+			}
+			if cut.torn > 0 {
+				img.writeAt(txn.data[:cut.torn], txn.off)
+			}
+			v, err := mountHostFile(newAuFile(img), VolumeOptions{})
+			if err != nil {
+				t.Fatalf("mount after the power failure: %v", err)
+			}
+			c := mountVolume(t, &Volume{v: v}, "power-loss.ext4", vfs.MountOptions{})
+			_, err = c.stat("cache/file")
+			if !cut.durable && linuxerr.Equals(linuxerr.ENOENT, err) {
+				return
+			}
+			if err != nil {
+				t.Fatalf("stat after the power failure: %v", err)
+			}
+			wantBytes(t, "content after the power failure", c.readFile("cache/file"), want)
+		})
+	}
+}

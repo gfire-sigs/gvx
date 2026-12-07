@@ -69,7 +69,8 @@ type flushPlan struct {
 	// transaction of the log can hold.
 	revokes []uint64
 	// allocated is true when the guest allocated a block since the last
-	// snapshot. Such a transaction needs the file data to be durable first.
+	// snapshot. Such a transaction needs the file data on stable storage
+	// before the transaction itself.
 	allocated bool
 	// snapshot of the flags that a failure restores
 	sbDirty, descDirty, journalInode bool

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -601,4 +602,66 @@ func TestStorageConcurrentUse(t *testing.T) {
 			t.Errorf("Size() = %d, want at least %d", got, 32*mib)
 		}
 	})
+}
+
+func replaceNativeBarrier(t *testing.T, fn func(f *os.File) error) {
+	t.Helper()
+	old := nativeBarrier
+	nativeBarrier = fn
+	t.Cleanup(func() { nativeBarrier = old })
+}
+
+func TestStorageBarrierUsesTheNativeCall(t *testing.T) {
+	var calls int
+	replaceNativeBarrier(t, func(*os.File) error {
+		calls++
+		return nil
+	})
+	h := newTestHostFile(t, true)
+	for range 3 {
+		if err := barrierHost(h); err != nil {
+			t.Fatalf("Barrier() failed: %v", err)
+		}
+	}
+	if calls != 3 {
+		t.Errorf("the native barrier ran %d times, want 3", calls)
+	}
+}
+
+func TestStorageBarrierFlushesWhenTheHostRejectsTheCall(t *testing.T) {
+	var calls int
+	replaceNativeBarrier(t, func(*os.File) error {
+		calls++
+		return errors.ErrUnsupported
+	})
+	h := newTestHostFile(t, true)
+	if _, err := h.WriteAt([]byte("data"), 0); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := barrierHost(h); err != nil {
+			t.Fatalf("Barrier() failed after the host rejected the native call: %v", err)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("the native barrier ran %d times, want 1 call before the flush takes over", calls)
+	}
+}
+
+func TestStorageNativeBarrierOnThisHost(t *testing.T) {
+	f := openTestFile(t, filepath.Join(t.TempDir(), "volume.ext4"))
+	defer f.Close()
+	if _, err := f.WriteAt([]byte("data"), 0); err != nil {
+		t.Fatal(err)
+	}
+	err := osNativeBarrier(f)
+	if runtime.GOOS != "darwin" {
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("osNativeBarrier() = %v, want errors.ErrUnsupported on %s", err, runtime.GOOS)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("osNativeBarrier() failed on the test volume: %v", err)
+	}
 }

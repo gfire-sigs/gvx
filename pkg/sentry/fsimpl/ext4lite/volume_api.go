@@ -368,6 +368,12 @@ func (t *trackedFile) Sync() error {
 	return t.hostFile.Sync()
 }
 
+// Barrier implements hostBarrier. The flag keeps its value, because the file
+// data is not durable before the next Sync.
+func (t *trackedFile) Barrier() error {
+	return barrierHost(t.hostFile)
+}
+
 // ReadAt implements io.ReaderAt. It returns the blocks of a failed home write
 // in place of the stale host blocks.
 func (t *trackedFile) ReadAt(p []byte, off int64) (int, error) {
