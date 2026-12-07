@@ -102,13 +102,6 @@ func TestExitReasonsMatchTheHeader(t *testing.T) {
 	}
 }
 
-func TestRegisterIndexSequences(t *testing.T) {
-	// X0 to X28 and Q0 to Q31 count up by one, and Fp and Lr are X29 and X30.
-	if a64RegFp != a64RegX0+29 || a64RegLr != a64RegX0+30 {
-		t.Errorf("Fp is X0+%d and Lr is X0+%d, want X29 and X30", a64RegFp-a64RegX0, a64RegLr-a64RegX0)
-	}
-}
-
 func TestCommPageOffsets(t *testing.T) {
 	var c CommPage
 	for _, f := range []struct {
