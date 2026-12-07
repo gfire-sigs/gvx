@@ -42,6 +42,7 @@ This document defines the supported targets, package import boundaries, cross-cu
   - [4.7 Third-Party License Collector (`tools/licenses`)](#47-third-party-license-collector-toolslicenses)
   - [4.8 Reproducible Builds](#48-reproducible-builds)
 <!-- toc:end -->
+
 ---
 
 ## 1. Executive Summary and System Scope
@@ -409,7 +410,7 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ### 3.15 Sandbox Lifecycle
 
-`pkg/gvx` initializes these subsystems so every host handle opens before `hostlockdown.Apply()` seals the process. This table summarizes the resource-opening stages defined in [`components/sandbox.md` Section 2](components/sandbox.md#2-design-and-invariants); steps that open no host resource (such as host-identity capture and CPU-profile selection) appear only there.
+`pkg/gvx` initializes these subsystems so every host handle opens before `hostlockdown.Apply()` seals the process. This table summarizes the resource-opening stages defined in [`components/sandbox.md` Section 2](components/sandbox.md#2-design-and-invariants). Steps that open no host resource (such as host-identity capture and CPU-profile selection) appear only there.
 
 > [!IMPORTANT]
 > Open any new host resource in `New` or `Restore` before the lockdown stage. Resources opened afterward fail under active lockdown. See [`components/sandbox.md` Section 2.1](components/sandbox.md#21-lifecycle-of-a-fresh-sandbox-new) for `New` steps and [Section 2.5](components/sandbox.md#25-restore-path) for `Restore` differences.
@@ -451,7 +452,7 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 | Workflow / Job | Runner | Verified Scope |
 | :--- | :--- | :--- |
 | `ci.yml` (`audit`, `build, vet, and lint`) | `ubuntu-24.04` | `gofmt`, 5-target + `android/arm64` builds, `go vet`, `gostateify -check`, `tools/licenses -check`, `gvisorlint`, `tools/upstream -max-ratio=0.045`, consumer module check. |
-| `docs.yml` (`docs`) | `ubuntu-24.04` | Tier 2 index check, documentation reference check, and the documentation tests. It runs on every change, because `ci.yml` skips documentation-only changes. |
+| `docs.yml` (`docs`) | `ubuntu-24.04` | Tier 2 index check, documentation reference check, third-party license check, and documentation tests. Runs on every change because `ci.yml` skips documentation-only changes. |
 | `ci.yml` (`test linux/*`, `repro`, `dind-build`, `snapshot-image`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build, snapshot image restore in Docker. |
 | `ci.yml` (`test darwin/arm64`, `windows/*`) | `macos-26`, `windows-latest`, `windows-11-arm` | Signed owned tests (`codesign-exec.sh`), real `whpx` + `winsystrap` (`windows/amd64`), `winsystrap` + shim (`windows/arm64`). |
 | `ext.yml` (`build`, `test-*`) | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26`, `windows-latest` | Cross-compiles, vets, tests (`-race` and `CGO_ENABLED=0`), and repro-verifies `ext/` with `-tags ext_gpu` and `-tags ext_all`. |

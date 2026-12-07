@@ -47,7 +47,7 @@ Before normal dispatch, a leading `__unix-forward-helper` argument runs the inte
 5. Calls `startSandboxControl` to serve `gvx-ctrl/2` in a goroutine.
 6. Calls `Sandbox.Run`, then `ShutdownControl` with a 5-second drain.
 
-`restore` in `restore.go` performs the same steps around `gvx.Restore`. It omits `--entrypoint` and adds `--serve` and `--attach-bind`.
+`restore` in `restore.go` performs the same steps around `gvx.Restore`. It omits `--entrypoint` and `--cpu-profile`, and adds `--serve` and `--attach-bind`.
 
 ### 2.3 Control Subcommands Are Clients
 
@@ -136,7 +136,7 @@ This table maps every registered subcommand to its implementing function and fil
 
 ### 4.3 `rungvx run` Flags
 
-`registerSandboxFlags` in `run_flags.go` registers every row unless the file column names another file. Each destination names a `gvx.Config` field in `pkg/gvx/config.go`. `rungvx restore` uses the same flag set without `--cpu-profile` and adds `-serve` and `-attach-bind` in `pkg/rungvx/restore.go`.
+`registerSandboxFlags` in `run_flags.go` registers every row unless the file column names another file. Each destination names a `gvx.Config` field in `pkg/gvx/config.go`. `rungvx restore` uses the same flag set without `--entrypoint` and `--cpu-profile`, and adds `-serve` and `-attach-bind` in `pkg/rungvx/restore.go`.
 
 | Flag | Destination | Registered in `pkg/rungvx/` |
 | :--- | :--- | :--- |
@@ -167,7 +167,7 @@ This table maps every registered subcommand to its implementing function and fil
 | `--lockdown` | `DisableHostLockdown` (inverted) | `run_flags.go` |
 | `-t`, `--it` | `TTY` | `run_flags.go` |
 | `-e`, `--env`, `--env-file` | `Envv` | `run_flags.go` |
-| `--entrypoint` | `Entrypoint`, `EntrypointSet` | `run_flags.go` |
+| `--entrypoint` | `Entrypoint`, `EntrypointSet`. Only `run` registers it. | `run_flags.go` |
 | `-u`, `--user` | `User` | `run_flags.go` |
 | `--umask` | `Umask` | `run_flags.go` |
 | `-h`, `--hostname` | `Hostname` | `run_flags.go` |

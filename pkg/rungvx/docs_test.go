@@ -585,7 +585,8 @@ func TestDocsFlagDestinationsOfSingleFieldRows(t *testing.T) {
 			// Each outcome holds the value of the destination for one marker that the flag
 			// accepted at parse time.
 			type outcome struct {
-				marker, value, want any
+				marker      string
+				value, want any
 			}
 			var outcomes []outcome
 			for _, marker := range markersForFlag(strings.TrimLeft(form, "-")) {
@@ -626,7 +627,7 @@ func TestDocsFlagDestinationsOfSingleFieldRows(t *testing.T) {
 			}
 			copied, copiedInfo, copiedMismatch := hypothesis(false)
 			copied = copied && copiedInfo > 0
-			inverted, invertedInfo, _ := hypothesis(true)
+			inverted, invertedInfo, invertedMismatch := hypothesis(true)
 			inverted = inverted && invertedInfo > 0
 			if copiedInfo == 0 && invertedInfo == 0 {
 				continue // every accepted marker matched the default; nothing informative to assert
@@ -636,6 +637,9 @@ func TestDocsFlagDestinationsOfSingleFieldRows(t *testing.T) {
 				t.Errorf("the destination %q of the flag %q holds the markers and their opposites", paths[0], form)
 			case !copied && !inverted:
 				o := copiedMismatch
+				if o.marker == "" {
+					o = invertedMismatch
+				}
 				if o.marker == "" {
 					o = outcomes[0]
 				}

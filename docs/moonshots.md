@@ -54,6 +54,7 @@ Opt-in `ext/e2e/` gates cover Chromium, Playwright, and Electron under software 
 | `fork` + `exec` cost on Windows `systrap` | 6.4 ms (`amd64`) and 22 ms (`arm64`) on hosted runners ([`systrap-windows.md`](systrap-windows.md#39-cross-backend-micro-benchmarks-and-spin-windows)). |
 
 Because Chromium forks separate renderer and GPU utility processes, Windows `systrap` process-creation latency will likely affect tab startup time (inference, not a measurement).
+
 ---
 
 ## 3. Prior Art

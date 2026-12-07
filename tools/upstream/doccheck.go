@@ -48,8 +48,8 @@ var (
 	docLinkText = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]*\)`)
 	// docTableSeparator matches the separator row of a Markdown table.
 	docTableSeparator = regexp.MustCompile(`^\|\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|$`)
-	// docFilesHeader matches the header cell that names the directory of the entries of the
-	// first column, such as "Files in `pkg/gvx/`" or "Registered in `pkg/rungvx/`". A cell of
+	// docFilesHeader matches a table header cell naming the directory for entries in that
+	// column, such as "Files in `pkg/gvx/`" or "Registered in `pkg/rungvx/`". A cell of
 	// another kind, such as "Self-test in `New`", names no directory.
 	docFilesHeader = regexp.MustCompile("^(?:Files?|File\\(s\\)|Registered) in `([^`]+)`$")
 	// docBareFile matches a Go or assembly file name without a directory, such as run.go.
@@ -93,9 +93,9 @@ func (v DocReferenceViolation) String() string {
 //   - Every link fragment matches a heading anchor of its Markdown target.
 //   - Every inline code span that names a repository path names an existing file or directory.
 //     Below a table header cell of the form "Files in `directory`", "File in", "File(s) in", or
-//     "Registered in", a Go or assembly name in any column and an entry of the first column
-//     count against that directory. Elsewhere, a bare Go or assembly file name must be the
-//     name of a file somewhere in the repository.
+//     "Registered in", bare Go or assembly filenames and path entries in that column resolve
+//     against that directory. In other columns and outside such tables, a bare Go or assembly
+//     filename must match a file somewhere in the repository.
 //   - A file with a block between the markers toc:begin and toc:end links every heading of
 //     level 2 and 3 from that block.
 //
@@ -307,14 +307,6 @@ type mdHeading struct {
 	level int
 }
 
-// scanMarkdown splits text into its visible lines and its headings.
-//
-// It drops fenced code, also inside a block quote, indented code, and the content of HTML
-// comments, and it names a code fence or a comment that stays open to the end of the text.
-// Indented code cannot interrupt a paragraph, so an indented line that follows a line of prose
-// counts as text. Inside an open list item, the indentation counts from the content of the item.
-// A marker line of a table of contents is an HTML comment, so the caller reads markers from the
-// raw line.
 // columnWidth returns the visual column width of prefix, expanding tabs to 4-column stops.
 func columnWidth(prefix string) int {
 	col := 0
@@ -343,19 +335,28 @@ func stripBlockQuote(line string) string {
 	}
 }
 
+// scanMarkdown splits text into its visible lines and its headings.
+//
+// It drops fenced code, also inside a block quote, indented code, and the content of HTML
+// comments, and it names a code fence or a comment that stays open to the end of the text.
+// Indented code cannot interrupt a paragraph, so an indented line that follows a line of prose
+// counts as text. Inside an open list item, the indentation counts from the content of the item.
+// A marker line of a table of contents is an HTML comment, so the caller reads markers from the
+// raw line.
 func scanMarkdown(text string) ([]mdLine, []mdHeading, string) {
 	text = strings.TrimPrefix(text, "\ufeff")
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	var (
-		lines      []mdLine
-		headings   []mdHeading
-		fence      codeFence
-		comment    htmlComment
-		itemIndent = -1   // content indent of the open list item, or -1
-		paragraph  = -1   // index in lines of the first line of the open paragraph, or -1
-		inItem     bool   // that paragraph continues inside an open list item
-		prose      bool   // the previous visible line held prose
-		open       string // "code fence" or "HTML comment" when either stays open to the end
+		lines        []mdLine
+		headings     []mdHeading
+		fence        codeFence
+		fenceInQuote bool
+		comment      htmlComment
+		itemIndent   = -1   // content indent of the open list item, or -1
+		paragraph    = -1   // index in lines of the first line of the open paragraph, or -1
+		inItem       bool   // that paragraph continues inside an open list item
+		prose        bool   // the previous visible line held prose
+		open         string // "code fence" or "HTML comment" when either stays open to the end
 	)
 	for i, raw := range strings.Split(text, "\n") {
 		indent := columnWidth(raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))])
@@ -365,9 +366,17 @@ func scanMarkdown(text string) ([]mdLine, []mdHeading, string) {
 		}
 		if fence.char != 0 {
 			// A fence closes only with its own character indented fewer than 4 columns relative
-			// to its container; never strip list markers inside a fence (such as "- ```" in diff).
+			// to its container; never strip list markers inside a fence (such as "- ```" in diff),
+			// and only strip blockquote markers when the fence itself opened inside a blockquote.
 			if relative < 4 {
-				fence.line(strings.TrimSpace(stripBlockQuote(raw)))
+				candidate := raw
+				if fenceInQuote {
+					candidate = stripBlockQuote(raw)
+				}
+				fence.line(strings.TrimSpace(candidate))
+				if fence.char == 0 {
+					fenceInQuote = false
+				}
 			}
 			paragraph, prose = -1, false
 			continue
@@ -384,6 +393,7 @@ func scanMarkdown(text string) ([]mdLine, []mdHeading, string) {
 		}
 		if relative < 4 {
 			if bare := bareText(strings.TrimSpace(visible)); bare != "" && fence.line(bare) {
+				fenceInQuote = strings.HasPrefix(strings.TrimLeft(visible, " "), ">")
 				if marker := docListMarker.FindStringIndex(raw); marker != nil {
 					itemIndent = columnWidth(raw[:marker[1]])
 				}
@@ -565,8 +575,11 @@ func checkDocFile(paths *repoPathLookup, rel, text string, anchorsOf func(string
 		}
 
 		masked := maskCodeSpans(l.text, spans)
-		for _, m := range docInlineLink.FindAllStringSubmatch(masked, -1) {
-			target := m[1]
+		for _, idx := range docInlineLink.FindAllStringSubmatchIndex(masked, -1) {
+			if precededByOddBackslashes(masked, idx[0]) {
+				continue
+			}
+			target := masked[idx[2]:idx[3]]
 			if docScheme.MatchString(target) {
 				continue
 			}
@@ -888,8 +901,8 @@ func countTrailingHashes(text string) int {
 	return n
 }
 
-// stripOutsideCodeSpans replaces HTML tags only outside inline code spans so headings such as
-// "Using `<name>`" retain the text inside the code span as on GitHub.
+// stripHTMLOutsideCodeSpans replaces HTML tags only outside inline code spans so headings such
+// as "Using `<name>`" retain the text inside the code span as on GitHub.
 func stripHTMLOutsideCodeSpans(text string) string {
 	spans := codeSpans(text)
 	if len(spans) == 0 {
@@ -958,7 +971,7 @@ type envReads struct {
 // scanGoEnvFile parses one Go source file with go/parser and extracts direct Getenv/LookupEnv
 // string literals, identifier/selector arguments, package-level GVX_ constants/vars, import
 // aliases, and the non-_test package name.
-func scanGoEnvFile(abs string, data []byte, dir string, reads *envReads, constants map[string]map[string]struct{}, packages map[string]string) error {
+func scanGoEnvFile(abs, rel string, data []byte, dir string, reads *envReads, constants map[string]map[string]struct{}, constFiles map[string]map[string][]string, packages map[string]string) error {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, abs, data, 0)
 	if err != nil {
@@ -1012,6 +1025,10 @@ func scanGoEnvFile(abs string, data []byte, dir string, reads *envReads, constan
 					constants[val] = map[string]struct{}{}
 				}
 				constants[val][dir+":"+name.Name] = struct{}{}
+				if constFiles[val] == nil {
+					constFiles[val] = map[string][]string{}
+				}
+				constFiles[val][rel] = append(constFiles[val][rel], name.Name)
 			}
 		}
 	}
@@ -1053,10 +1070,11 @@ func scanGoEnvFile(abs string, data []byte, dir string, reads *envReads, constan
 // literal name and the identifiers that it passes to os.Getenv or os.LookupEnv. It returns as
 // well, for every variable, the constants that hold its name as "directory:identifier", and for
 // every directory that holds Go files, the name of its package.
-func envReadersOf(rootDir string) (map[string]envReads, map[string]map[string]struct{}, map[string]string, error) {
+func envReadersOf(rootDir string) (map[string]envReads, map[string]map[string]struct{}, map[string]map[string][]string, map[string]string, error) {
 	rootDir = filepath.Clean(cmp.Or(rootDir, "."))
 	readers := map[string]envReads{}
 	constants := map[string]map[string]struct{}{}
+	constFiles := map[string]map[string][]string{}
 	packages := map[string]string{}
 	err := filepath.WalkDir(rootDir, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -1103,7 +1121,7 @@ func envReadersOf(rootDir string) (map[string]envReads, map[string]map[string]st
 		}
 		reads := envReads{dir: dir, direct: map[string]struct{}{}}
 		if goSource {
-			if err := scanGoEnvFile(abs, data, dir, &reads, constants, packages); err != nil {
+			if err := scanGoEnvFile(abs, rel, data, dir, &reads, constants, constFiles, packages); err != nil {
 				return fmt.Errorf("parse %s: %w", rel, err)
 			}
 		} else {
@@ -1127,7 +1145,7 @@ func envReadersOf(rootDir string) (map[string]envReads, map[string]map[string]st
 		}
 		return nil
 	})
-	return readers, constants, packages, err
+	return readers, constants, constFiles, packages, err
 }
 
 // envReadersOfVariables maps every GVX_ variable to the source files that read it. A file reads
@@ -1162,8 +1180,13 @@ func envReadersOfVariables(readers map[string]envReads, constants map[string]map
 					if qualifier != "" {
 						if hasImport {
 							qualified = dir == impPath || strings.HasSuffix(impPath, "/"+dir)
-						} else {
-							qualified = packages[dir] == qualifier
+						} else if packages[dir] == qualifier {
+							for _, p := range reads.imports {
+								if dir == p || strings.HasSuffix(p, "/"+dir) {
+									qualified = true
+									break
+								}
+							}
 						}
 					}
 					if samePackage || qualified {
@@ -1222,7 +1245,7 @@ func CheckEnvVarDocs(rootDir string) ([]DocReferenceViolation, error) {
 	if len(rows) == 0 {
 		return nil, fmt.Errorf("%s holds no table row that starts with a GVX_ variable in backticks", docEnvPage)
 	}
-	readers, constants, packages, err := envReadersOf(rootDir)
+	readers, constants, constFiles, packages, err := envReadersOf(rootDir)
 	if err != nil {
 		return nil, err
 	}
@@ -1231,14 +1254,16 @@ func CheckEnvVarDocs(rootDir string) ([]DocReferenceViolation, error) {
 	var violations []DocReferenceViolation
 	for _, r := range rows {
 		var sources [][]byte
+		var extraWords []string
 		for _, file := range r.files {
 			source, err := os.ReadFile(filepath.Join(rootDir, filepath.FromSlash(file)))
 			if err != nil {
 				source = nil
 			}
 			sources = append(sources, source)
+			extraWords = append(extraWords, constFiles[r.name][file]...)
 		}
-		if len(sources) == 0 || !everySourceNames(sources, r.name) {
+		if len(sources) == 0 || !everySourceNames(sources, r.name, extraWords) {
 			violations = append(violations, DocReferenceViolation{
 				File:    docEnvPage,
 				Line:    r.line,
@@ -1275,16 +1300,22 @@ func CheckEnvVarDocs(rootDir string) ([]DocReferenceViolation, error) {
 	return violations, nil
 }
 
-// everySourceNames reports whether each file holds the name of the variable or the name of a
-// constant that one of the files defines with that value.
-func everySourceNames(files [][]byte, name string) bool {
-	words := []string{name}
-	definition := regexp.MustCompile("(?m)^\\s*(?:(?:const|var)\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*(?:[A-Za-z_][A-Za-z0-9_.\\[\\]*]*\\s*)?=\\s*[\"`]" + regexp.QuoteMeta(name) + "[\"`]")
-	for _, file := range files {
-		for _, m := range definition.FindAllSubmatch(file, -1) {
-			words = append(words, string(m[1]))
-		}
+// precededByOddBackslashes reports whether s[pos] is escaped by an odd run of backslashes.
+func precededByOddBackslashes(s string, pos int) bool {
+	n := 0
+	for pos > 0 && s[pos-1] == '\\' {
+		n++
+		pos--
 	}
+	return n%2 == 1
+}
+
+// everySourceNames reports whether each file holds the name of the variable or the name of a
+// constant (extracted via AST by scanGoEnvFile) that one of the row's files defines with that value.
+func everySourceNames(files [][]byte, name string, extraWords []string) bool {
+	words := make([]string, 0, 1+len(extraWords))
+	words = append(words, name)
+	words = append(words, extraWords...)
 	quoted := make([]string, len(words))
 	for i, word := range words {
 		quoted[i] = regexp.QuoteMeta(word)

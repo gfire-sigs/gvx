@@ -828,3 +828,74 @@ func TestCheckEnvVarDocsIgnoresABarePrefix(t *testing.T) {
 		t.Fatalf("CheckEnvVarDocs reported a bare prefix as a variable:\n%v", got)
 	}
 }
+
+func TestTier2IndexEscapedBracketsRoundTripWithDocCheck(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "docs/architecture.md", "# Arch\n\n## 2.2 Three-Tier Upstream Isolation Model\n")
+	writeTestFile(t, root, "pkg/sync/foo_xplat.go", "// Package sync links [ref](gone.md) and calls handlers[0](ctx).\npackage sync\n")
+
+	entries, err := CollectTier2Index(root)
+	if err != nil {
+		t.Fatalf("CollectTier2Index: %v", err)
+	}
+	writeTestFile(t, root, "docs/tier2-index.md", string(RenderTier2Index(entries)))
+
+	got, err := CheckDocReferences(root)
+	if err != nil {
+		t.Fatalf("CheckDocReferences: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("CheckDocReferences rejected RenderTier2Index output:\n%v", got)
+	}
+}
+
+func TestDocCheckSlugsCollisionsQuotedHeadingsFencesAndMultiNameEnv(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "docs/page.md", strings.Join([]string{
+		"# Title",
+		"",
+		"<!-- toc:begin -->",
+		"- [Foo](#foo)",
+		"- [Foo 1](#foo-1)",
+		"- [Foo](#foo-2)",
+		"- [Using `<name>`](#using-name)",
+		"- [Quoted](#quoted)",
+		"<!-- toc:end -->",
+		"",
+		"## Foo",
+		"## Foo 1",
+		"## Foo",
+		"## Using `<name>`",
+		"> ## Quoted",
+		"",
+		"```markdown",
+		"> ```",
+		"[inside-fence](gone.md)",
+		"```",
+	}, "\n"))
+	got, err := CheckDocReferences(root)
+	if err != nil {
+		t.Fatalf("CheckDocReferences: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("CheckDocReferences unexpected violations:\n%v", got)
+	}
+
+	writeTestFile(t, root, "docs/environment.md", strings.Join([]string{
+		"| Variable | Effect | Default | Source |",
+		"| :--- | :--- | :--- | :--- |",
+		"| `GVX_MULTI_A` | First. | Off | `pkg/a/a.go`, `pkg/b/b.go` |",
+		"| `GVX_MULTI_B` | Second. | Off | `pkg/a/a.go`, `pkg/b/b.go` |",
+	}, "\n"))
+	writeTestFile(t, root, "pkg/a/a.go", "package a\n\nconst EnvA, EnvB = \"GVX_MULTI_A\", \"GVX_MULTI_B\"\n")
+	writeTestFile(t, root, "pkg/b/b.go", "package b\n\nimport (\n\t\"os\"\n\t\"example.com/repo/pkg/a\"\n)\n\nvar _ = os.Getenv(a.EnvA) + os.Getenv(a.EnvB)\n")
+	writeTestFile(t, root, "pkg/c/c.go", "package c\n\nimport \"os\"\n\ntype holder struct{ EnvA string }\n\nfunc f(a holder) string { return os.Getenv(a.EnvA) }\n")
+
+	envGot, err := CheckEnvVarDocs(root)
+	if err != nil {
+		t.Fatalf("CheckEnvVarDocs: %v", err)
+	}
+	if len(envGot) != 0 {
+		t.Fatalf("CheckEnvVarDocs unexpected violations:\n%v", envGot)
+	}
+}

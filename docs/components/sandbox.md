@@ -93,7 +93,7 @@ The SDK leaves four tasks to its caller. `rungvx run` performs all of them in `p
 
 The `Sandbox` struct comment in `pkg/gvx/sandbox.go` defines the lock order: `opMu`, then `mountOpMu` or `ckptMu`, then `resourceMu`, then `mu`, then `execMu` or `rpcMountsMu`. Per-sandbox state stays in `Sandbox`; [`architecture.md`](../architecture.md#312-state-shared-across-sandboxes-in-one-process) lists the intentional process-wide state.
 
-Two helpers turn a startup failure into a remedy. `platformFailureHint` and `linuxSystrapFailureHint` in `pkg/gvx/sandbox.go` explain a missing hypervisor or a denied `systrap` start. `nonPIEHintForGuestFile` in `pkg/gvx/nonpie.go` explains why a non-PIE `ET_EXEC` binary links below `systrap`'s minimum guest address and recommends a hardware engine when available.
+Three helpers turn a startup failure into a remedy. `platformFailureHint` and `linuxSystrapFailureHint` in `pkg/gvx/sandbox.go` explain a missing hypervisor or a denied `systrap` start. `nonPIEHintForGuestFile` in `pkg/gvx/nonpie.go` explains why a non-PIE `ET_EXEC` binary links below `systrap`'s minimum guest address and recommends a hardware engine when available.
 
 ---
 

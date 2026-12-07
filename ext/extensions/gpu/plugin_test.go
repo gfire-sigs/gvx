@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -178,11 +180,18 @@ func TestDocsNameEveryGPUFlag(t *testing.T) {
 		if !inFlags || !strings.HasPrefix(trimmed, "|") || !strings.Contains(trimmed, "`ext/extensions/gpu/plugin.go`") {
 			continue
 		}
-		parts := strings.Split(trimmed, "|")
-		if len(parts) < 3 {
-			continue
+		// Extract the first cell between unescaped `|` delimiters.
+		var firstCell string
+		if len(trimmed) > 1 {
+			rest := trimmed[1:]
+			for i := 0; i < len(rest); i++ {
+				if rest[i] == '|' && (i == 0 || rest[i-1] != '\\') {
+					firstCell = rest[:i]
+					break
+				}
+			}
 		}
-		cell := parts[1]
+		cell := firstCell
 		for {
 			start := strings.IndexByte(cell, '`')
 			if start < 0 {
@@ -195,18 +204,19 @@ func TestDocsNameEveryGPUFlag(t *testing.T) {
 			}
 			tok := rest[:end]
 			cell = rest[end+1:]
-			if strings.HasPrefix(tok, "-") {
-				documented[strings.TrimLeft(tok, "-")] = true
+			fields := strings.Fields(tok)
+			if len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
+				documented[strings.TrimLeft(fields[0], "-")] = true
 			}
 		}
 	}
 
-	for name := range registered {
+	for _, name := range slices.Sorted(maps.Keys(registered)) {
 		if !documented[name] {
 			t.Errorf("GPU CLIPlugin flag -%s missing from %s (ext/extensions/gpu/plugin.go row)", name, docPath)
 		}
 	}
-	for name := range documented {
+	for _, name := range slices.Sorted(maps.Keys(documented)) {
 		if !registered[name] {
 			t.Errorf("documented GPU flag -%s in %s is not registered by CLIPlugin.RegisterFlags", name, docPath)
 		}
