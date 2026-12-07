@@ -111,7 +111,7 @@ The synopsis is `rungvx run [flags] IMAGE [COMMAND [ARG...]]`. The first positio
 
 Adopt these two canonical flags across scripts and automation to separate the host engine from the image architecture:
 
-- **`--backend ENGINE`** (`auto`, `whpx`, `hvf`, or `systrap`): Selects the execution engine on the host.
+- **`--backend ENGINE`** (`auto`, `whpx`, `hvf`, `kvm`, or `systrap`): Selects the execution engine on the host.
 - **`--platform linux/ARCH`** (`linux/amd64` or `linux/arm64`): Selects the OCI image architecture.
 
 Legacy aliases (`-platform ENGINE` without a slash, and `-arch ARCH`) still work. Conflicting `--backend` and `-platform ENGINE` values fail with a usage error.
@@ -156,7 +156,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | Flag | Meaning |
 | :--- | :--- |
 | `-image REF`, `-bin ELF` | Specify an OCI image or local ELF64 binary by flag rather than positionally. |
-| `--backend BACKEND` | Recommended flag for the execution backend: `auto`, `whpx`, `hvf`, or `systrap`. |
+| `--backend BACKEND` | Recommended flag for the execution backend: `auto`, `whpx`, `hvf`, `kvm`, or `systrap`. |
 | `-platform BACKEND` | Legacy alias for `--backend` without a slash; values with a slash select image platform. |
 | `-allow-unconfined-systrap` | Allow Windows `--backend=auto` fallback to `systrap` when `whpx` is unavailable (trusted workloads only). |
 | `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, Section 4.15). |
@@ -325,7 +325,7 @@ Supported matches include `addrtype`, `comment`, `conntrack`, `icmp`, `icmp6`, `
 
 ### 4.9 Failures and Diagnostics
 
-`--backend=auto` selects `hvf` on macOS, `systrap` on Linux and Android, and `whpx` on Windows. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
+`--backend=auto` selects `hvf` on macOS, `whpx` on Windows, and `systrap` on Android. On 4 KiB bare-metal Linux with usable `/dev/kvm`, `auto` selects `kvm`; inside a VM, on 16 KiB hosts, or without `/dev/kvm`, it selects `systrap` silently. A KVM start failure on an eligible host falls back to `systrap` with a warning. On Windows, `auto` fails closed when WHP is absent unless `-allow-unconfined-systrap` opts into `systrap`, emitting a warning and setting `Sandbox.FallbackReason`.
 
 `rungvx` distinguishes two exit code `137` causes: exceeding `--memory` prints a memory-limit message, while engine failures print `the execution engine stopped the guest` (`ErrEngineFault`). Set `GVX_DEBUG_LOG=1` (or `2`), `GVX_STRACE=1`, or `GVX_SYSTRAP_TRACE=1..4` for traces (see [`troubleshooting.md`](troubleshooting.md)).
 

@@ -382,6 +382,8 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 		hardware = func() (platform.Platform, string, error) { return openWHPX(lockdown) }
 	case "darwin":
 		hardware = openHVF
+	case "linux":
+		hardware = openKVMAuto
 	}
 	switch requested {
 	case PlatformWHPX:
@@ -396,6 +398,8 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 			}
 		}
 		return p, err
+	case PlatformKVM:
+		return single(openKVM)
 	case PlatformAuto:
 		return openPlatformAuto(runtime.GOOS, hardware, openSystrap, allowUnconfinedSystrap)
 	default:
@@ -403,10 +407,22 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 	}
 }
 
+// errKVMSkipped marks a KVM auto-selection skip on a host where KVM is
+// absent or not preferred. PlatformAuto then uses systrap without a warning.
+var errKVMSkipped = errors.New("gvx: kvm not selected")
+
 // openPlatformAuto selects the default backend for PlatformAuto on goos.
-// Linux and Android use systrap directly without a hardware fallback warning.
+// Linux tries KVM first and falls back to systrap; a skip wrapping
+// errKVMSkipped falls back silently. Android uses systrap directly.
 func openPlatformAuto(goos string, hardware, fallback opener, allowUnconfinedSystrap bool) (openedPlatform, error) {
-	if goos == "linux" || goos == "android" {
+	if goos == "linux" {
+		opened, err := openAutoForOS(goos, hardware, fallback, allowUnconfinedSystrap)
+		if errors.Is(opened.fallbackFrom, errKVMSkipped) {
+			opened.fallbackFrom = nil
+		}
+		return opened, err
+	}
+	if goos == "android" {
 		p, name, err := fallback()
 		if err != nil {
 			if hint := platformFailureHint(goos, err); hint != "" {
@@ -526,8 +542,8 @@ func (s *Sandbox) lockdownOptions() hostlockdown.Options {
 	return opts
 }
 
-// PlatformName returns the active platform backend name ("whpx", "hvf", or
-// "systrap").
+// PlatformName returns the active platform backend name ("whpx", "hvf", "kvm",
+// or "systrap").
 func (s *Sandbox) PlatformName() string {
 	return s.platName
 }
@@ -582,10 +598,13 @@ func isLinuxSystrapPermissionError(err error) bool {
 	if err == nil {
 		return false
 	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "gvx: kvm backend") || strings.Contains(lower, "/dev/kvm") {
+		return false
+	}
 	if errors.Is(err, os.ErrPermission) {
 		return true
 	}
-	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "ptrace") ||
 		strings.Contains(lower, "subprocess died") ||
 		strings.Contains(lower, "operation not permitted") ||
@@ -749,7 +768,7 @@ type SyscallIsolationMode string
 
 const (
 	// SyscallIsolationHardware intercepts guest execution in a hardware
-	// hypervisor partition (whpx or hvf).
+	// hypervisor partition (whpx, hvf, or kvm).
 	SyscallIsolationHardware SyscallIsolationMode = "hardware"
 	// SyscallIsolationKernel intercepts every unpatched guest syscall in the
 	// host kernel via seccomp user notification (Linux systrap).
@@ -763,7 +782,7 @@ const (
 // SecurityPosture summarizes the guest syscall isolation boundary and host
 // process containment of a Sandbox.
 type SecurityPosture struct {
-	// Platform is the active backend name ("whpx", "hvf", or "systrap").
+	// Platform is the active backend name ("whpx", "hvf", "kvm", or "systrap").
 	Platform string
 	// SyscallIsolation classifies the syscall interception boundary.
 	SyscallIsolation SyscallIsolationMode
@@ -787,7 +806,7 @@ func securityPostureFor(goos, platName string, lockdown hostlockdown.Status) Sec
 		Lockdown: lockdown,
 	}
 	switch platName {
-	case "whpx", "hvf":
+	case "whpx", "hvf", "kvm":
 		posture.SyscallIsolation = SyscallIsolationHardware
 		posture.HardwareOrKernelSyscallIsolation = true
 	case "systrap":

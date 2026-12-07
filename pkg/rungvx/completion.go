@@ -138,7 +138,7 @@ _rungvx_completions() {
                     return 0
                     ;;
                 --backend|-backend)
-                    COMPREPLY=( $(compgen -W "auto whpx hvf systrap" -- "${cur}") )
+                    COMPREPLY=( $(compgen -W "auto whpx hvf kvm systrap" -- "${cur}") )
                     return 0
                     ;;
                 --cpu-profile|-cpu-profile)
@@ -356,7 +356,7 @@ _rungv() {
                 '--net-tx-bps[Limit NAT traffic from guest to host]:bps:' \
                 '--net-rx-bps[Limit NAT traffic from host to guest]:bps:' \
                 '--nat-policy-file[Read host NAT firewall policy]:file:_files' \
-                '--backend[Execution backend]:backend:(auto whpx hvf systrap)' \
+                '--backend[Execution backend]:backend:(auto whpx hvf kvm systrap)' \
                 '--cpu-profile[CPU features that the guest sees]:profile:(host portable x86-64-v2 x86-64-v3 armv8.0 armv8.1 armv8.2)' \
                 '--platform[Target image platform]:platform:(linux/amd64 linux/arm64)' \
                 '--pull[Image pull policy]:policy:(missing always never)' \

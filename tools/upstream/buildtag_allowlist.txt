@@ -306,6 +306,12 @@ linux-only pkg/sentry/devices/tpuproxy/accel/
 # kvm and slimvm import pkg/hostsyscall; ptrace uses unix.SYS_RT_TGSIGQUEUEINFO.
 # slimvm exists for amd64 only, so its fence also keeps arm64 Linux builds clean.
 linux-only pkg/sentry/platform/kvm/
+# Content seams: defer arm64 SIGILL replacement from init() to KVM initialization
+# and restrict sighandler to bluepill's MRS TPIDR_EL1, R10 instruction so non-KVM
+# processes and unrelated SIGILL faults stay unaffected.
+seam pkg/sentry/platform/kvm/bluepill_arm64.go
+seam pkg/sentry/platform/kvm/bluepill_arm64.s
+seam pkg/sentry/platform/kvm/kvm_arm64.go
 linux-only pkg/sentry/platform/ptrace/
 linux-only pkg/sentry/platform/slimvm/ amd64
 # systrap: imports pkg/hostsyscall. The _windows, _darwin, and _xplat siblings supply the other hosts.

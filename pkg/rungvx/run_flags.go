@@ -65,10 +65,10 @@ func expandShortClusters(args []string) []string {
 
 func parseBackend(v string) (gvx.PlatformType, error) {
 	switch b := gvx.PlatformType(strings.ToLower(strings.TrimSpace(v))); b {
-	case gvx.PlatformAuto, gvx.PlatformWHPX, gvx.PlatformHVF, gvx.PlatformSystrap:
+	case gvx.PlatformAuto, gvx.PlatformWHPX, gvx.PlatformHVF, gvx.PlatformSystrap, gvx.PlatformKVM:
 		return b, nil
 	default:
-		return "", fmt.Errorf("unsupported execution backend %q (want auto, whpx, hvf, or systrap)", v)
+		return "", fmt.Errorf("unsupported execution backend %q (want auto, whpx, hvf, kvm, or systrap)", v)
 	}
 }
 
@@ -206,8 +206,8 @@ func registerSandboxFlags(fs *flag.FlagSet, defs flagDefaults) *sandboxFlagValue
 }
 
 func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs flagDefaults) {
-	fs.StringVar(&f.platform, "platform", string(gvx.PlatformAuto), "Execution backend (auto, whpx, hvf, or systrap) or image platform (linux/amd64 or linux/arm64)")
-	fs.StringVar(&f.backend, "backend", "", "Execution backend: auto, whpx, hvf, or systrap")
+	fs.StringVar(&f.platform, "platform", string(gvx.PlatformAuto), "Execution backend (auto, whpx, hvf, kvm, or systrap) or image platform (linux/amd64 or linux/arm64)")
+	fs.StringVar(&f.backend, "backend", "", "Execution backend: auto, whpx, hvf, kvm, or systrap")
 	fs.BoolVar(&f.allowUnconfinedSystrap, "allow-unconfined-systrap", false, "Allow -platform=auto on Windows to fall back to systrap when whpx is unavailable")
 	fs.StringVar(&f.arch, "arch", defs.archDefault, "Guest Linux architecture: amd64 or arm64")
 	if defs.includeCPUProfile {
