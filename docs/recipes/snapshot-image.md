@@ -21,7 +21,7 @@ UID `65532` owns the three paths and runs `rungvx`. The restore reads the cache 
 
 ## 2. Building and Running an Image
 
-This snapshot image serves HTTP on guest port `8080`. Building it requires Go, Docker, and a `linux/amd64` or `linux/arm64` host of the same kind as the hosts that will run the image.
+The example below builds a snapshot image serving HTTP on guest port `8080`. Building it requires Go, Docker, and a `linux/amd64` or `linux/arm64` host of the same kind as the hosts that will run the image.
 
 1. Build a static `rungvx` and the builder from the repository root.
 

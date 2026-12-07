@@ -266,7 +266,7 @@ Durations follow Go syntax (`250ms`, `30s`); sizes accept byte counts or binary 
 
 ## 4. Operational Semantics of `run`
 
-`rungvx run` opens configured host handles and listeners before lockdown; `rungvx restore` validates the saved mounts, backend, and network mode before reapplying it.
+`rungvx run` opens configured host handles and listeners before lockdown; `rungvx restore` validates the saved mounts, backend, and network mode before reapplying lockdown.
 
 ### 4.1 Command and Environment
 

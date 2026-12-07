@@ -1,6 +1,6 @@
 # Sandbox Extension SPI, Nested Submodule, and `rungvx` Plan
 
-The extension architecture keeps default builds pure Go (`CGO_ENABLED=0`) inside the `gfire-sigs/gvx` monorepo. It places extensions in a nested Go submodule (`ext/go.mod`) and selects them through Go build tags. It also renames `rungv` to `rungvx` and reports compiled build options in `rungvx version`.
+The extension architecture keeps default builds pure Go (`CGO_ENABLED=0`) inside the `gfire-sigs/gvx` monorepo. It places extensions in a nested Go submodule (`ext/go.mod`) and selects them through Go build tags. All builds use the `rungvx` binary name and report compiled build options in `rungvx version`.
 
 | Field | Value |
 | :--- | :--- |
@@ -131,11 +131,11 @@ Every Go build of `rungvx` compiles with `CGO_ENABLED=0`. Builders pass Go build
 
 ## 3. Unified CLI Identity (`rungvx`) and Nginx-Style Version Output (Descriptive Module)
 
-Every build is named `rungvx`; `rungvx version` reports its build tags and compiled extensions so operators can distinguish artifacts.
+Every build uses the `rungvx` binary name; `rungvx version` reports its build tags and compiled extensions so operators can distinguish artifacts.
 
 ### 3.1 Rename Scope and Minimal Exported Surface
 
-`cmd/rungvx` is the only CLI entrypoint. `pkg/rungvx` exports only four symbols: `Main(args []string) int`, `MainWithPlugins(args []string, plugins ...CLIPlugin) int`, `CLIPlugin`, and `BuildInfoOptions`. All subcommand handlers remain unexported inside `pkg/rungvx`.
+`cmd/rungvx` is the only CLI entrypoint in the root module (`ext/cmd/rungvx` builds tagged extensions under the same `rungvx` binary name). `pkg/rungvx` exports only four symbols: `Main(args []string) int`, `MainWithPlugins(args []string, plugins ...CLIPlugin) int`, `CLIPlugin`, and `BuildInfoOptions`. All subcommand handlers remain unexported inside `pkg/rungvx`.
 
 ### 3.2 Nginx-Style Build Options in `rungvx version`
 

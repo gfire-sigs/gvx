@@ -98,7 +98,7 @@ The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128
 | Device enumeration | Sentry `sysfs` and `devtmpfs` | Populates `/sys/class/drm` and `/sys/dev/char/226:*` required by `libdrm`. |
 | Blob memory adapter | `pkg/gvx/shm` (`hvf` implemented; other backends proposed) | Imports renderer shared sections into `hvf`, `whpx`, or `systrap` guest address spaces. |
 | Host renderer | `ext/workers/gpu-renderer` (macOS; Windows proposed) | Runs `virglrenderer` with ANGLE/Metal, ANGLE/D3D11, MoltenVK, or host Vulkan inside OS confinement. |
-| IPC transport | `ext/extensions/gpu/client` and `pkg/gvx/shm` (macOS; Windows proposed) | Shared-memory command ring and event pair carrying commands, fences, and resource metadata. |
+| IPC transport | `ext/extensions/gpu/client` and `ext/extensions/gpu/gpuproto` (macOS; Windows proposed) | Framed `AF_UNIX` stream socket (`SCM_RIGHTS`) carrying commands, fences, and resource metadata on macOS; shared-memory command ring and event pair proposed. |
 
 ### 5.2 Guest DRM Surface
 

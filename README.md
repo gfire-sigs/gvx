@@ -222,7 +222,7 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 | [`docs/recipes/docker-engine.md`](docs/recipes/docker-engine.md): Run `docker:dind` inside `gvx` | [`docs/moonshots.md`](docs/moonshots.md): Host GPU acceleration architecture |
 | [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | Component specs under `docs/components/` (`hypervisors`, `ext4lite`, `hostfs`, `netbackend`, `oci`, `hostlockdown`, `android`) |
 | [`docs/recipes/snapshot-image.md`](docs/recipes/snapshot-image.md): Pre-warmed snapshot container images | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
-| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | [`ext/workers/gpu-renderer/README.md`](ext/workers/gpu-renderer/README.md): macOS GPU renderer build, confinement, and patch contracts |
+| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | [`ext/workers/gpu-renderer/README.md`](ext/workers/gpu-renderer/README.md): Build modes, toolchain pins, verification, and patches for the macOS GPU renderer |
 
 ## Development and Contributing
 

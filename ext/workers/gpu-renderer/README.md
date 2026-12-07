@@ -14,7 +14,7 @@
 
 When `build-renderer.sh` stages a driver into `build/gpu/cache/`, it writes SHA-256 digests of every staged output file to `.gvx-stage.sha256`. On later runs, the script verifies that manifest before reusing the cached directory and rebuilds the staged driver on any missing file or digest mismatch.
 
-[Mesa patches](patches/mesa/README.md) and [virglrenderer patches](patches/virglrenderer/README.md) document the pinned driver patches.
+[Mesa](patches/mesa/README.md) and [virglrenderer](patches/virglrenderer/README.md) patch notes document the pinned driver patches.
 
 ## Release Reproducibility and Toolchain Pins (Descriptive Module)
 
