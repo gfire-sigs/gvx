@@ -92,7 +92,35 @@ The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128
 
 The table states the architecture as implemented; [`components/gpu-extension.md`](components/gpu-extension.md) maps it to files. Sections 5.2 and 5.3 retain the original proposal analysis.
 
-![Moonshot GPU Acceleration Architecture](assets/moonshot-gpu.svg)
+```mermaid
+flowchart LR
+    subgraph guest["Guest (Linux ELF)"]
+        app["Chromium / Electron<br/>(Unmodified Guest Binary)"]
+        mesa["Mesa virtio_gpu Driver<br/>(virgl or venus stream)"]
+        app -->|"GLES / Vulkan"| mesa
+    end
+
+    subgraph sentry["Sentry (Pure Go)"]
+        node["/dev/dri/renderD128<br/>(ext/extensions/gpu/virtgpu)"]
+        mem["Blob Memory<br/>(pkg/gvx/shm)"]
+    end
+
+    subgraph renderer["Confined Host Renderer Process (C)"]
+        virgl["virglrenderer<br/>(Stream Decoder)"]
+        angle["ANGLE"]
+        vk["KosmicKrisp (macOS) or<br/>Host Vulkan"]
+        virgl -->|"GLES"| angle
+        virgl -->|"Vulkan"| vk
+    end
+
+    api["Host GPU API<br/>Metal (macOS) /<br/>Direct3D 11 & Vulkan (Windows)"]
+
+    mesa -->|"DRM ioctl"| node
+    node -->|"Unix socketpair"| virgl
+    mem <-->|"Shared blob memory"| virgl
+    angle -->|"Native GPU"| api
+    vk -->|"Native GPU"| api
+```
 
 ### 5.1 Subsystem Boundaries
 

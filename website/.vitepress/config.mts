@@ -74,6 +74,15 @@ export default defineConfig({
         tokens[idx].attrSet('v-pre', '');
         return defaultCodeInline(tokens, idx, options, env, self);
       };
+
+      const defaultFence = md.renderer.rules.fence!;
+      md.renderer.rules.fence = (tokens, idx, options, env, self) => {
+        const token = tokens[idx];
+        if (token.info.trim().toLowerCase() === 'mermaid') {
+          return `<MermaidDiagram code="${encodeURIComponent(token.content)}" />\n`;
+        }
+        return defaultFence(tokens, idx, options, env, self);
+      };
     },
   },
 

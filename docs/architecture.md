@@ -58,7 +58,38 @@ This document defines the supported targets, package import boundaries, cross-cu
 | **Lockdown-Safe C/R** | Pre-opens bundles and `gvx-ctrl/2` listeners before `hostlockdown.Apply()`, validating untrusted manifests. | Restores tasks, memory, `hostfs`, `ext4lite`, and netns under containment. |
 | **Upstream Isolation** | Separates host logic into Tier 1 packages, Tier 2 siblings, and isolated `ext/`. | Enforces a `< 4.5%` CI diff gate; builds pure Go with Go 1.27.4+ without Bazel. |
 
-![gvx Subsystem Architecture Overview](assets/arch-overview.svg)
+```mermaid
+flowchart TD
+    hostapp["1. Host Caller (cmd/rungvx, pkg/gvx, or android/library)<br/>Run, Checkpoint, and Restore Lifecycle + Per-Sandbox Tuning"]
+    oci["2. pkg/oci & pkg/gvx/hostcerts<br/>Multi-Arch OCI Pull, In-Memory Tar-to-EROFS Cache, and Host CA Bundle"]
+    lockdown["3. pkg/hostlockdown<br/>Windows RestrictedToken/JobObject, macOS Seatbelt, Linux Landlock+seccomp"]
+    sentry["4. pkg/sentry/kernel (Pure-Go Linux Syscall, Task, Cgroup v2, & State Engine: amd64 & arm64)"]
+
+    hostapp -->|"Pull & compile layers"| oci
+    oci -->|"Pre-open handles & lock down"| lockdown
+    lockdown -->|"Enter guest execution"| sentry
+
+    subgraph vfs["pkg/sentry/vfs (VFS2 Layer)"]
+        overlay["fsimpl/overlay<br/>tmpfs Upper + Multi-Layer EROFS Lower"]
+        ext4lite["fsimpl/ext4lite<br/>Single host .ext4 file with jbd2 journal"]
+        hostfs["fsimpl/hostfs<br/>os.Root + NtCreateFile / openat + .gvx_meta"]
+    end
+
+    subgraph net["pkg/tcpip, pkg/netbackend, & pkg/ipset (Pure-Go Netstack)"]
+        nat["Track A (-net=nat)<br/>L4 Go net NAT, -p Port Forwarder, & DNS Relay"]
+        wg["Track B (-net=wg) & Overlay Links<br/>L3 wgtun + wireguard-go, VXLAN, Bridge, Conntrack, & IPSet"]
+    end
+
+    subgraph platform["pkg/sentry/platform (Execution Backend)"]
+        whpx["platform/whpx<br/>Windows WinHvPlatform.dll 4KB EPT/Stage-2 (amd64 & arm64)"]
+        hvf["platform/hvf<br/>macOS Hypervisor.framework 4KB Stage-1 / 16KB Stage-2 (arm64)"]
+        systrap["platform/systrap<br/>Linux upstream (4KB & 16KB sub-blocks) + Windows winsystrap"]
+    end
+
+    sentry -->|"VFS2 Calls"| vfs
+    sentry -->|"Socket I/O"| net
+    sentry -->|"Context.Switch & Memory Map"| platform
+```
 
 ### 1.1 Supported Host Targets
 
@@ -121,8 +152,7 @@ gvx/ (Tracks google/gvisor@go)
  │   ├── environment.md, tunables.md, tier2-index.md
  │   ├── extensions-plan.md, systrap-windows.md, moonshots.md
  │   ├── components/                        # Standalone specifications per major subsystem
- │   ├── recipes/                           # Docker Engine and Kubernetes user recipes
- │   └── assets/                            # D2 diagram sources and compiled SVGs
+ │   └── recipes/                           # Docker Engine and Kubernetes user recipes
  ├── internal/                              # gvxshim, acceptprog probes, weakmap, embedded xsys/unix
  ├── pkg/
  │   ├── rungvx/                            # Standalone CLI implementation and CLIPlugin interface
@@ -197,7 +227,19 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 - An unlisted `GVX_*` variable read outside test code.
 - A code fence or HTML comment left unclosed at end of file.
 
-![Upstream Synchronization Pipeline](assets/upstream-sync.svg)
+```mermaid
+flowchart LR
+    upstream["1. google/gvisor<br/>(upstream/go branch)"]
+    merge["2. git merge --no-commit<br/>upstream/go + gostateify"]
+    retag["3. tools/upstream -mode=retag<br/>Rewrite //go:build linux || windows || darwin"]
+    audit["4. tools/upstream -mode=audit<br/>Verify touched upstream files &lt; 5.0%"]
+    verify["5. Update UPSTREAM_COMMIT<br/>Build & test all 5 OS/Arch targets"]
+
+    upstream -->|"git fetch"| merge
+    merge -->|"retag"| retag
+    retag -->|"audit"| audit
+    audit -->|"&lt; 5.0%"| verify
+```
 
 ### 2.3 Upstream Diff and Synchronization Procedure
 
@@ -265,13 +307,56 @@ On 16 KiB hosts (macOS, Android 16, Debian `arm64-16k`), `pgalloc` aligns alloca
 
 `platform/whpx` (`windows/{amd64,arm64}`) and `platform/hvf` (`darwin/arm64`) share `platform/hvcommon` (`RegionTable`, `PageTablePool`, 304-byte `CommHeader`, and encoders). Both map `pgalloc.MemoryFile` chunks into Stage-2 once and resolve subsequent faults in 4 KiB guest page tables without hypervisor calls. Consult [`components/hypervisors.md`](components/hypervisors.md) for paging invariants, CPUID masking, `membarrier`, measurements, and files.
 
-![Hypervisor Fast-Path Syscall and Fault Sequence](assets/hypervisor-trap.svg)
+```mermaid
+sequenceDiagram
+    participant guest as Guest Ring-3 / EL0 ELF<br/>(amd64 or arm64)
+    participant stub as In-Partition Ring-0 / EL1 Stub<br/>(bluepill & stubgen)
+    participant comm as Shared 4 KB CommPage<br/>(Host & Guest Mapped)
+    participant hv as WHPX (WinHvPlatform.dll)<br/>or HVF (Hypervisor.framework)
+    participant sentry as Go Sentry Kernel<br/>(Task Goroutine)
+
+    guest->>stub: 1. SYSCALL / SVC #0 or Page Fault
+    stub->>comm: 2. Spill GPRs, PC, and SP
+    stub->>hv: 3. HLT / GPA-0 load / HVC #0
+    hv->>sentry: 4. Return from vCPU run
+    sentry->>comm: 5. Read spilled registers
+    sentry->>sentry: 6. Dispatch syscall or VMA fault
+    sentry->>comm: 7. Write return regs and PC/SP
+    sentry->>hv: 8. Resume vCPU
+    hv->>stub: 9. Resume reload routine
+    stub->>comm: 10. Reload registers
+    stub->>guest: 11. Return via SYSRETQ / ERET
+```
 
 ### 3.3 Stub-Process Execution Engine: `platform/systrap`
 
 `platform/systrap` runs guest instructions natively inside isolated stub processes on Linux (4 KiB and 16 KiB pages), Android, and opt-in Windows (`winsystrap`). Consult [`systrap-windows.md`](systrap-windows.md) for Windows binary patching, fast paths, measurements, island reclamation, and security limits.
 
-![Windows systrap Lazy Page-Trap and Fast-Path Syscall Sequence](assets/winsystrap-flow.svg)
+```mermaid
+sequenceDiagram
+    participant guest as Guest Thread<br/>(Stub Process)
+    participant island as Trampoline Island &<br/>Spill Routine
+    participant sysmsg as Shared winSysmsg Page<br/>& Event Pair
+    participant debug as NT Debug Object<br/>(Faults & Signals)
+    participant sentry as Go Sentry Kernel<br/>Process
+
+    rect rgba(225, 29, 72, 0.08)
+        Note over guest,sentry: First Execution of a Code Page (Lazy Page-Trap)
+        guest->>debug: 1. Execute fault on non-RX view
+        debug->>sentry: 2. Exception event
+        sentry->>guest: 3. Patch private copy, map RX, resume
+    end
+
+    rect rgba(22, 163, 74, 0.08)
+        Note over guest,sentry: Fast-Path Syscall (Default)
+        guest->>island: 4. Branch to island slot
+        island->>sysmsg: 5. Spill state; set Trapped
+        island->>sentry: 6. Spin (64 us) or signal event
+        sentry->>sysmsg: 7. Run syscall, write return state
+        sentry->>island: 8. Set RunHot / RunCold
+        island->>guest: 9. Reload state & return
+    end
+```
 
 #### 4 KiB Guest Pages on 16 KiB Linux and Android Hosts (`subblock_xplat.go`)
 
@@ -314,13 +399,48 @@ Linux `syscall` and `svc #0` traps preserve all general-purpose registers (excep
 
 `pkg/netbackend` bridges Netstack to Track A (`-net=nat`: L2 pipe, Go dialers, `-p`, `--auto-publish`, DNS relay, token buckets, NAT policy). Track B (`-net=wg`) attaches `wireguard-go` over `wgtun.Endpoint`. Consult [`components/netbackend.md`](components/netbackend.md) for session caps, MTU bounds, TCP error synthesis, and files.
 
-![Dual-Track Netstack Backend](assets/netbackend.svg)
+```mermaid
+flowchart LR
+    subgraph inputs["Traffic Sources"]
+        host_port["Host Listener<br/>(-p 8080:80 / unix:PATH:PORT)"]
+        guest_app["Guest Workload<br/>(nginx, dockerd, k3s, git)"]
+    end
+
+    netstack["pkg/tcpip<br/>Pure-Go Netstack<br/>(eth0, lo, bridge, veth, iptables)"]
+
+    subgraph track_a["Track A: Driverless L4 NAT (-net=nat)"]
+        nat["nat_forwarder.go<br/>L4 TCP/UDP Forwarder &<br/>10.0.2.2 Host Gateway"]
+        gonet["Go Runtime Poller<br/>Unprivileged Host Sockets<br/>(IOCP / kqueue / epoll)"]
+        nat -->|"net.DialContext"| gonet
+    end
+
+    subgraph track_b["Track B: Driverless L3 WireGuard (-net=wg)"]
+        wg["wireguard-go<br/>In-Memory ChaCha20-Poly1305<br/>(channel.Endpoint)"]
+        udp["Encrypted WireGuard Peer<br/>(Pre-Opened Host UDP Socket)"]
+        wg -->|"UDP Datagrams"| udp
+    end
+
+    host_port -->|"gonet.DialTCP"| netstack
+    guest_app -->|"socket / connect"| netstack
+    netstack -->|"L4 Forwarder"| nat
+    netstack -->|"L3 IP Packets"| wg
+```
 
 ### 3.6 OCI Image Compilation and Host CA Injection
 
 `pkg/oci` resolves multi-arch manifests, verifies digests, and compiles `.tar.gz`/`.tar.zst` streams directly into cached 4 KiB EROFS images under `tmpfs` or `ext4lite`. `pkg/gvx/hostcerts` optionally collects host root CAs before lockdown and merges them into guest upper layers. Consult [`components/oci.md`](components/oci.md) for details.
 
-![OCI Tar-to-EROFS Layer Compilation Pipeline](assets/oci-erofs.svg)
+```mermaid
+flowchart LR
+    source["1. OCI Registry or Archive<br/>(linux/amd64 or linux/arm64<br/>.tar.gz / .tar.zst layers)"]
+    compiler["2. pkg/oci/tar2erofs.go<br/>In-Memory Stream Compiler<br/>(Case, uid/gid, xattrs, whiteouts)"]
+    cache["3. Host Layer Cache<br/>&lt;sha256&gt;.gvx-erofs-v3-b4096.erofs<br/>(Immutable binary file per layer)"]
+    overlay["4. Sentry VFS2 fsimpl/overlay<br/>tmpfs Writable Upper +<br/>Ordered EROFS Lower Layers"]
+
+    source -->|"Host GOARCH"| compiler
+    compiler -->|"Write .erofs"| cache
+    cache -->|"Pre-open FD"| overlay
+```
 
 ### 3.7 Host Filesystem Driver: `pkg/sentry/fsimpl/hostfs`
 
@@ -334,7 +454,27 @@ Linux `syscall` and `svc #0` traps preserve all general-purpose registers (excep
 
 `pkg/hostlockdown` seals the host process before guest entry across three concentric rings. Ring 1 isolates code in hardware page tables or Linux `seccomp` stubs, while Ring 2 confines syscalls and VFS I/O in Go. Ring 3 strips OS tokens, forks, unbound paths, and sockets. Consult [`components/hostlockdown.md`](components/hostlockdown.md) for OS-specific steps.
 
-![Host Self-Lockdown State Transition](assets/host-lockdown.svg)
+```mermaid
+flowchart TD
+    pre_init["1. Pre-Initialization<br/>Launch rungvx or pkg/gvx under unprivileged user account"]
+    handles_open["2. Pre-Open All Host Resources<br/>Open WHPX/HVF partition (or pre-spawn systrap stub host),<br/>cached .erofs layers, .ext4 volumes, -p listeners, and pinned os.Root handles"]
+
+    subgraph lockdown["3. Apply Irreversible Host OS Containment (hostlockdown.Apply)"]
+        win["Windows Lockdown<br/>Pinned Handle Broker + SE_PRIVILEGE_REMOVED +<br/>NULL_SID Restricted Token + JobObject (ActiveProcess=1) + NoWin32k"]
+        mac["macOS Lockdown<br/>sandbox_init Seatbelt Profile<br/>(deny process-fork, process-exec, unbound file-*) + RLIMIT_NPROC=0"]
+        linux["Linux Lockdown<br/>Landlock FS Ruleset (mounted paths only) +<br/>PR_SET_NO_NEW_PRIVS + seccomp-bpf Allowlist on all threads"]
+    end
+
+    guest_running["4. Guest Execution Loop<br/>Enter Linux ELF64 Entrypoint (amd64 or arm64) inside Locked-Down Process"]
+
+    pre_init -->|"Resolve image & mounts"| handles_open
+    handles_open -->|"Windows"| win
+    handles_open -->|"macOS"| mac
+    handles_open -->|"Linux"| linux
+    win -->|"Locked"| guest_running
+    mac -->|"Locked"| guest_running
+    linux -->|"Locked"| guest_running
+```
 
 ### 3.10 Optional Containerd Control Adapter
 
@@ -393,7 +533,30 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 
 `Sandbox.Checkpoint` (`pkg/gvx/checkpoint.go`) and `gvx.Restore` (`pkg/gvx/restore.go`) save and resume sandboxes on identical host OS, architecture, and backend without relaxing `hostlockdown`.
 
-![Pre-Lockdown Checkpoint and Restore Pipeline](assets/checkpoint-restore.svg)
+```mermaid
+flowchart TD
+    save_init["1. Pre-Lockdown Sandbox Boot (gvx.New / rungvx run)<br/>Pre-open CheckpointDir descriptors and bind -control-socket (Unix 0600 or loopback TCP)"]
+    save_lock["2. Host Self-Lockdown Applied (hostlockdown.Apply)<br/>No new host path opens or child processes permitted during save"]
+    save_exec["3. Sandbox.Checkpoint(ctx, opts)<br/>Pause kernel, freeze TCP queues, flush hostfs/ext4lite chunks, quiesce WireGuard, stream state & pages"]
+
+    subgraph bundle["4. Checkpoint Bundle Directory (-checkpoint-dir)"]
+        manifest["manifest.json<br/>GOOS, GOARCH, Platform, Arch,<br/>AddressHoles, LayerDigests, Mounts, NetMode"]
+        state["state.img<br/>gostateify object graph<br/>(tasks, VFS2, Netstack, cgroups, ipset)"]
+        pmeta["pages.meta<br/>Sparse MemoryFile metadata<br/>& multi-chunk offsets"]
+        pimg["pages.img<br/>Committed guest 4KB pages<br/>(256 KiB async writer / 4 MiB async reader)"]
+    end
+
+    restore_open["5. Pre-Lockdown Restore Setup (gvx.Restore / rungvx restore)<br/>Validate manifest.json, pre-open bundle FDs, engine, verified EROFS layers, os.Root, ext4lite, and sockets"]
+    restore_lock["6. Host Self-Lockdown Before Untrusted Decode (hostlockdown.Apply)<br/>Lock down restore process before Kernel.LoadFrom parses state.img or pages.img"]
+    restore_run["7. Kernel.LoadFrom & AsyncMFLoader<br/>Rebind EROFS FDs, hostfs inodes, ext4lite deferred orphans, Netstack NAT/WG/ports, and resume tasks"]
+
+    save_init -->|"Pin descriptors"| save_lock
+    save_lock -->|"Control RPC or SDK call"| save_exec
+    save_exec -->|"Write & fsync"| bundle
+    bundle -->|"Read manifest.json"| restore_open
+    restore_open -->|"All handles pinned"| restore_lock
+    restore_lock -->|"Decode under lockdown"| restore_run
+```
 
 | Bundle File | Producer / Consumer | Wire Format and Bounds |
 | :--- | :--- | :--- |

@@ -12,26 +12,32 @@
   --vp-c-brand-soft: rgba(96, 165, 250, 0.16);
 }
 
-/* D2 diagrams compile with light canvases; keep them crisp and framed in both themes. */
-.vp-doc img[src$='.svg'] {
-  display: block;
+.mermaid-diagram {
+  margin: 1.25rem 0;
+  padding: 1rem;
+  border-radius: 8px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+}
+
+.mermaid-svg {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
+.mermaid-diagram svg {
   max-width: 100%;
   height: auto;
-  margin: 16px auto;
-  padding: 12px;
-  border-radius: 8px;
-  background-color: #ffffff;
-  border: 1px solid var(--vp-c-divider);
 }
 
-.VPHero .image-src {
-  border-radius: 10px;
-  padding: 10px;
-  background-color: #ffffff;
-  border: 1px solid var(--vp-c-divider);
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
-}
-
-.dark .VPHero .image-src {
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+.mermaid-error,
+.mermaid-fallback {
+  width: 100%;
+  margin: 0;
+  font-size: 0.85rem;
+  white-space: pre-wrap;
 }

@@ -114,21 +114,10 @@ export function syncDocs() {
     expectedFiles.add(path.relative(contentDir, dest));
   }
 
-  // 2. Public hero SVG
-  const overviewSrc = path.join(repoRoot, 'docs', 'assets', 'overview.svg');
-  if (fs.existsSync(overviewSrc)) {
-    const dest = path.join(contentDir, 'public', 'overview.svg');
-    writeIfChanged(dest, fs.readFileSync(overviewSrc));
-    expectedFiles.add(path.relative(contentDir, dest));
-  }
-
-  // 3. Stage docs/**/*.md and docs/assets/*.svg (skip .d2 sources)
+  // 2. Stage docs/**/*.md and any remaining static assets
   const docsSrcDir = path.join(repoRoot, 'docs');
   for (const rel of collectFiles(docsSrcDir)) {
     const posixRel = rel.split(path.sep).join('/');
-    if (posixRel.endsWith('.d2')) {
-      continue;
-    }
     if (!posixRel.endsWith('.md') && !posixRel.endsWith('.svg')) {
       continue;
     }

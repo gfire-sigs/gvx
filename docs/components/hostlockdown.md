@@ -16,7 +16,27 @@ Running a sandbox inside one ordinary host process avoids VM setup, yet leaves h
 | **Ring 2: Application Kernel** | `pkg/sentry/kernel`, `hostfs`, `ext4lite`, `pkg/netbackend` | Serves Linux syscalls in Go, pins workspaces to `os.Root`, and confines volumes to open files. |
 | **Ring 3: Host OS Containment** | `pkg/hostlockdown` | Blocks child creation, unbound file opens, and unauthorized sockets inside the host OS kernel. |
 
-![Host Self-Lockdown State Transition](../assets/host-lockdown.svg)
+```mermaid
+flowchart TD
+    pre_init["1. Pre-Initialization<br/>Launch rungvx or pkg/gvx under unprivileged user account"]
+    handles_open["2. Pre-Open All Host Resources<br/>Open WHPX/HVF partition (or pre-spawn systrap stub host),<br/>cached .erofs layers, .ext4 volumes, -p listeners, and pinned os.Root handles"]
+
+    subgraph lockdown["3. Apply Irreversible Host OS Containment (hostlockdown.Apply)"]
+        win["Windows Lockdown<br/>Pinned Handle Broker + SE_PRIVILEGE_REMOVED +<br/>NULL_SID Restricted Token + JobObject (ActiveProcess=1) + NoWin32k"]
+        mac["macOS Lockdown<br/>sandbox_init Seatbelt Profile<br/>(deny process-fork, process-exec, unbound file-*) + RLIMIT_NPROC=0"]
+        linux["Linux Lockdown<br/>Landlock FS Ruleset (mounted paths only) +<br/>PR_SET_NO_NEW_PRIVS + seccomp-bpf Allowlist on all threads"]
+    end
+
+    guest_running["4. Guest Execution Loop<br/>Enter Linux ELF64 Entrypoint (amd64 or arm64) inside Locked-Down Process"]
+
+    pre_init -->|"Resolve image & mounts"| handles_open
+    handles_open -->|"Windows"| win
+    handles_open -->|"macOS"| mac
+    handles_open -->|"Linux"| linux
+    win -->|"Locked"| guest_running
+    mac -->|"Locked"| guest_running
+    linux -->|"Locked"| guest_running
+```
 
 ---
 

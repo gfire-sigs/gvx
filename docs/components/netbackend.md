@@ -21,7 +21,32 @@ Guest containers expect full Linux networking, including raw sockets, bridges, l
 
 ## 2. Design and Invariants
 
-![Dual-Track Netstack Backend](../assets/netbackend.svg)
+```mermaid
+flowchart LR
+    subgraph inputs["Traffic Sources"]
+        host_port["Host Listener<br/>(-p 8080:80 / unix:PATH:PORT)"]
+        guest_app["Guest Workload<br/>(nginx, dockerd, k3s, git)"]
+    end
+
+    netstack["pkg/tcpip<br/>Pure-Go Netstack<br/>(eth0, lo, bridge, veth, iptables)"]
+
+    subgraph track_a["Track A: Driverless L4 NAT (-net=nat)"]
+        nat["nat_forwarder.go<br/>L4 TCP/UDP Forwarder &<br/>10.0.2.2 Host Gateway"]
+        gonet["Go Runtime Poller<br/>Unprivileged Host Sockets<br/>(IOCP / kqueue / epoll)"]
+        nat -->|"net.DialContext"| gonet
+    end
+
+    subgraph track_b["Track B: Driverless L3 WireGuard (-net=wg)"]
+        wg["wireguard-go<br/>In-Memory ChaCha20-Poly1305<br/>(channel.Endpoint)"]
+        udp["Encrypted WireGuard Peer<br/>(Pre-Opened Host UDP Socket)"]
+        wg -->|"UDP Datagrams"| udp
+    end
+
+    host_port -->|"gonet.DialTCP"| netstack
+    guest_app -->|"socket / connect"| netstack
+    netstack -->|"L4 Forwarder"| nat
+    netstack -->|"L3 IP Packets"| wg
+```
 
 ### 2.1 Track A: L2-Bridged NAT Relay, MTU, and Error Translation
 
