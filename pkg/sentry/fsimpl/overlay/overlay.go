@@ -96,6 +96,12 @@ type FilesystemOptions struct {
 	// default is an anonymous number. The root file system of a sandbox sets
 	// them to the number of its disk (see dirdev_xplat.go).
 	DirDevMajor, DirDevMinor uint32
+
+	// Scratch grants write permission on regular files and directories, and
+	// ignores the sticky bit on removal, because writes stay in the upper
+	// layer. Read, execute, owner, privileged xattr, and special-file checks
+	// remain unchanged, and new files belong to their creator.
+	Scratch bool
 }
 
 // filesystem implements vfs.FilesystemImpl.
@@ -435,6 +441,10 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	if len(fsopts.LowerRoots) < 2 && !fsopts.UpperRoot.Ok() {
 		ctx.Infof("overlay.FilesystemType.GetFilesystem: at least two lower layers are required when no upper layer is present")
+		return nil, nil, linuxerr.EINVAL
+	}
+	if fsopts.Scratch && !fsopts.UpperRoot.Ok() {
+		ctx.Infof("overlay.FilesystemType.GetFilesystem: scratch requires an upper layer")
 		return nil, nil, linuxerr.EINVAL
 	}
 	stackDepth := computeStackDepth(fsopts)
@@ -1214,6 +1224,9 @@ func (d *dentry) WriteCount() *vfs.WriteCount {
 }
 
 func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats = d.scratchFilterAccess(ats); ats == 0 {
+		return nil
+	}
 	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.mode.Load()), d.accessACL.Load(), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load()))
 }
 
@@ -1224,7 +1237,7 @@ func (d *dentry) checkXattrPermissions(creds *auth.Credentials, name string, ats
 	// Linux only skips the read permission check for reads of security.*,
 	// system.*, and trusted.* xattrs, see fs/xattr.c:xattr_permission().
 	if ats.MayWrite() || vfs.XattrReadNeedsFilePermission(name) {
-		if err := vfs.GenericCheckPermissions(creds, ats, mode, d.accessACL.Load(), kuid, kgid); err != nil {
+		if err := d.checkXattrFilePermissions(creds, name, ats, mode, kuid, kgid); err != nil {
 			return err
 		}
 	}
@@ -1281,6 +1294,9 @@ func (d *dentry) updateAfterSetStatLocked(opts *vfs.SetStatOptions) {
 }
 
 func (d *dentry) mayDelete(creds *auth.Credentials, child *dentry) error {
+	if d.fs.opts.Scratch {
+		return nil
+	}
 	return vfs.CheckDeleteSticky(
 		creds,
 		linux.FileMode(d.mode.Load()),

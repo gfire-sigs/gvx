@@ -82,6 +82,14 @@ const (
 	// Unix hosts via symlinkat(2). Non-eligible targets and Windows hosts fall
 	// back to virtual entries in .gvx_meta.
 	SymlinkContained SymlinkMode = "contained"
+
+	// SymlinkHost exposes every host symbolic link of the mount to the guest
+	// with its host target string, including absolute and escaping relative
+	// targets. The guest resolves targets in its own mount namespace, so mount
+	// target trees at matching guest paths. Under HostPermVirtual, guest-created
+	// links obey SymlinkContained; under HostPermHost, guest-created links write
+	// verbatim to the host. Linux hosts only (excluding Android).
+	SymlinkHost SymlinkMode = "host"
 )
 
 func parseSymlinkMode(mode SymlinkMode) (SymlinkMode, error) {
@@ -90,16 +98,30 @@ func parseSymlinkMode(mode SymlinkMode) (SymlinkMode, error) {
 		return SymlinkVirtual, nil
 	case SymlinkContained:
 		return SymlinkContained, nil
+	case SymlinkHost:
+		return SymlinkHost, nil
 	default:
-		return "", fmt.Errorf("unsupported SymlinkMode %q (use %q or %q)", mode, SymlinkVirtual, SymlinkContained)
+		return "", fmt.Errorf("unsupported SymlinkMode %q (use %q, %q or %q)", mode, SymlinkVirtual, SymlinkContained, SymlinkHost)
 	}
 }
 
-func hostfsSymlinkMode(mode SymlinkMode) hostfs.SymlinkMode {
-	if mode == SymlinkContained {
-		return hostfs.SymlinkContained
+// checkSymlinkModeHost rejects SymlinkHost on hosts other than Linux.
+func checkSymlinkModeHost(mode SymlinkMode) error {
+	if mode == SymlinkHost && runtime.GOOS != "linux" {
+		return fmt.Errorf("SymlinkMode %q is supported on Linux hosts only", SymlinkHost)
 	}
-	return hostfs.SymlinkVirtual
+	return nil
+}
+
+func hostfsSymlinkMode(mode SymlinkMode) hostfs.SymlinkMode {
+	switch mode {
+	case SymlinkContained:
+		return hostfs.SymlinkContained
+	case SymlinkHost:
+		return hostfs.SymlinkHost
+	default:
+		return hostfs.SymlinkVirtual
+	}
 }
 
 // HostPermMode selects how hostfs persists file permissions and ownership for
@@ -213,21 +235,31 @@ type Mount struct {
 	// host directory must supply the same MetaDir.
 	MetaDir string
 
-	// SymlinkMode selects how hostfs stores guest-created symbolic links for
-	// directory bind mounts and DriverHostfs volumes. Empty defaults to
-	// SymlinkVirtual (or SymlinkContained when PermMode is HostPermHost).
-	// Multiple mounts of the same host directory must agree on their effective
-	// SymlinkMode.
+	// SymlinkMode selects how hostfs exposes symbolic links for bind mounts,
+	// DriverHostfs volumes, and host-directory MountOverlay lowers. Empty
+	// defaults to SymlinkVirtual, or SymlinkContained when PermMode is
+	// HostPermHost. SymlinkHost (Linux only) exposes absolute and escaping host
+	// links. Non-overlay mounts sharing one host directory must use the same
+	// effective SymlinkMode; read-only overlay lowers ignore .gvx_meta and may
+	// differ.
 	SymlinkMode SymlinkMode
 
-	// PermMode selects how hostfs persists file permissions and ownership for
-	// directory bind mounts and DriverHostfs volumes. Empty defaults to
-	// HostPermVirtual. HostPermHost writes modes and ownership directly to the
-	// host Unix filesystem without .gvx_meta, defaults SymlinkMode to
-	// SymlinkContained, is unsupported on Windows and single-file mounts, and
-	// cannot be combined with MetaDir or SymlinkVirtual. Multiple mounts of
-	// the same host directory must agree on their effective PermMode.
+	// PermMode selects how hostfs exposes permissions and ownership for bind
+	// mounts, DriverHostfs volumes, and host-directory MountOverlay lowers.
+	// Empty defaults to HostPermVirtual. HostPermHost reads and writes host
+	// Unix modes without .gvx_meta, defaults SymlinkMode to SymlinkContained,
+	// is unsupported on Windows and single-file mounts, and conflicts with
+	// MetaDir and SymlinkVirtual. Non-overlay mounts sharing one host directory
+	// must agree on PermMode; read-only overlay lowers may differ.
 	PermMode HostPermMode
+
+	// Scratch grants write permission everywhere in a writable MountOverlay
+	// mount because writes stay in the upper layer. It covers writes,
+	// truncates, UTIME_NOW timestamps, user.* xattrs, safe hard links, and
+	// sticky-directory removals. Reads, executes, owner checks (chmod, chown,
+	// explicit times), privileged xattrs, and special files keep normal
+	// permissions. New files belong to the guest user.
+	Scratch bool
 }
 
 type cappedVolumeBinding struct {
@@ -356,14 +388,15 @@ func isHostPathSource(src string) bool {
 	return strings.ContainsAny(src, `/\`) || filepath.IsAbs(src) || hasDrivePrefix(src)
 }
 
-// ParseMount parses the value of a --mount flag. The keys are type (bind,
-// volume, tmpfs, or overlay; volume when absent), src or source, dst,
-// destination, or target, upper, readonly or ro, size, ephemeral, tmpfs-size,
-// and driver. A bind source must already exist. A volume source with a path
-// separator sets ImagePath; any other volume source is a volume name. An
-// overlay source with driver=hostfs, a trailing path separator, or an existing
-// host directory sets HostPath; otherwise a path separator sets ImagePath and
-// any other source is a volume name.
+// ParseMount parses the value of a --mount flag. Supported keys are type
+// (bind, volume, tmpfs, or overlay; volume when absent), src/source, and
+// dst/destination/target. Optional keys are upper, readonly/ro, size,
+// ephemeral, tmpfs-size, driver, symlinks, perms, meta-dir, and scratch. A
+// bind source must already exist. A volume source with a path separator sets
+// ImagePath; any other volume source is a volume name. An overlay source with
+// driver=hostfs, a trailing path separator, or an existing host directory sets
+// HostPath; otherwise a path separator sets ImagePath and any other source is
+// a volume name.
 func ParseMount(spec string) (Mount, error) {
 	fields, err := csv.NewReader(strings.NewReader(spec)).Read()
 	if err != nil {
@@ -388,6 +421,7 @@ func ParseMount(spec string) (Mount, error) {
 		metaDir       string
 		hasMetaDir    bool
 		readOnly      bool
+		scratch       bool
 	)
 	for _, field := range fields {
 		key, value, hasValue := strings.Cut(field, "=")
@@ -443,6 +477,9 @@ func ParseMount(spec string) (Mount, error) {
 			if _, serr := parseSymlinkMode(SymlinkMode(val)); serr != nil {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: %w", spec, serr)
 			}
+			if serr := checkSymlinkModeHost(SymlinkMode(val)); serr != nil {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: %w", spec, serr)
+			}
 			hasSymlinks = true
 			symlinks = val
 		case "perms":
@@ -458,6 +495,14 @@ func ParseMount(spec string) (Mount, error) {
 			}
 			hasPerms = true
 			perms = val
+		case "scratch":
+			if scratch {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate scratch option", spec)
+			}
+			if hasValue {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: scratch takes no value", spec)
+			}
+			scratch = true
 		case "meta-dir":
 			if hasMetaDir {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate meta-dir option", spec)
@@ -494,12 +539,24 @@ func ParseMount(spec string) (Mount, error) {
 	if (hasVolSize || ephemeral) && MountDriver(driver) == DriverHostfs {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: size and ephemeral require driver=ext4lite", spec)
 	}
+	if scratch && kind != MountOverlay {
+		return Mount{}, fmt.Errorf("gvx: invalid mount %q: scratch needs type=overlay", spec)
+	}
+	if scratch && readOnly {
+		return Mount{}, fmt.Errorf("gvx: invalid mount %q: scratch cannot be combined with readonly", spec)
+	}
 	if hasSymlinks || hasPerms || hasMetaDir {
 		switch kind {
 		case MountBind:
 		case MountVolume:
 			if ephemeral || hasVolSize || (driver != "" && MountDriver(driver) != DriverHostfs) {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
+			}
+		case MountOverlay:
+			// symlinks and perms also apply to a host directory lower,
+			// checked once the source is classified below.
+			if hasMetaDir {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: meta-dir applies to directory bind mounts and hostfs volumes only", spec)
 			}
 		default:
 			return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
@@ -521,6 +578,7 @@ func ParseMount(spec string) (Mount, error) {
 		Ephemeral:   ephemeral,
 		MetaDir:     metaDir,
 		SymlinkMode: SymlinkMode(symlinks),
+		Scratch:     scratch,
 		PermMode:    HostPermMode(perms),
 	}
 	if hasVolSize {
@@ -608,6 +666,9 @@ func ParseMount(spec string) (Mount, error) {
 				}
 				m.VolumeName = src
 			}
+		}
+		if (hasSymlinks || hasPerms) && m.HostPath == "" {
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks and perms on type=overlay need a host directory lower", spec)
 		}
 		if hasUpper {
 			if upper == "" {
@@ -771,6 +832,9 @@ func (c *Config) validateMounts() error {
 			return fmt.Errorf("%w: WorkspaceSymlinkMode requires WorkspacePath", ErrInvalidConfig)
 		}
 		if _, err := parseSymlinkMode(c.WorkspaceSymlinkMode); err != nil {
+			return fmt.Errorf("%w: WorkspaceSymlinkMode: %w", ErrInvalidConfig, err)
+		}
+		if err := checkSymlinkModeHost(c.WorkspaceSymlinkMode); err != nil {
 			return fmt.Errorf("%w: WorkspaceSymlinkMode: %w", ErrInvalidConfig, err)
 		}
 	}
@@ -1003,6 +1067,14 @@ func (m Mount) validate() error {
 	if m.TmpfsSizeBytes < 0 || (m.TmpfsSizeBytes > 0 && m.Kind != MountTmpfs && (m.Kind != MountOverlay || m.hasOverlayUpper())) {
 		return errors.New("TmpfsSizeBytes must be zero or positive and applies to tmpfs or ephemeral overlay mounts only")
 	}
+	if m.Scratch {
+		if m.Kind != MountOverlay {
+			return errors.New("Scratch applies to overlay mounts only")
+		}
+		if m.ReadOnly {
+			return errors.New("Scratch cannot be combined with ReadOnly")
+		}
+	}
 	if m.SizeBytes < 0 {
 		return errors.New("SizeBytes must be zero or positive")
 	}
@@ -1052,11 +1124,18 @@ func (m Mount) validate() error {
 		if _, err := parseSymlinkMode(m.SymlinkMode); err != nil {
 			return err
 		}
+		if err := checkSymlinkModeHost(m.SymlinkMode); err != nil {
+			return err
+		}
 		switch m.Kind {
 		case MountBind:
 		case MountVolume:
 			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("SymlinkMode applies to directory bind mounts and hostfs volumes only")
+			}
+		case MountOverlay:
+			if m.HostPath == "" {
+				return errors.New("SymlinkMode on an overlay mount needs a host directory lower")
 			}
 		default:
 			return errors.New("SymlinkMode applies to directory bind mounts and hostfs volumes only")
@@ -1071,6 +1150,10 @@ func (m Mount) validate() error {
 		case MountVolume:
 			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
+			}
+		case MountOverlay:
+			if m.HostPath == "" {
+				return errors.New("PermMode on an overlay mount needs a host directory lower")
 			}
 		default:
 			return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
@@ -1415,23 +1498,31 @@ func (c Config) mountList() []Mount {
 }
 
 // workspaceKey identifies a hostfs workspace. A file mount and a directory
-// mount of its parent are different workspaces, and stateless IgnoreMeta or
-// PermHost mounts never share a workspace with metadata-backed mounts.
+// mount of its parent are different workspaces, and mounts differing in access,
+// metadata isolation, PermMode, or SymlinkMode never share one workspace.
 type workspaceKey struct {
-	path       string
-	file       bool
-	readOnly   bool
-	ignoreMeta bool
-	permMode   HostPermMode
+	path        string
+	file        bool
+	readOnly    bool
+	ignoreMeta  bool
+	permMode    HostPermMode
+	symlinkMode SymlinkMode
 }
 
 // newWorkspaceKey returns the key of a host path. It resolves symbolic links
 // when it can, so two names of one path share a key.
-func newWorkspaceKey(hostPath string, file, readOnly, ignoreMeta bool, permMode HostPermMode) workspaceKey {
+func newWorkspaceKey(hostPath string, file, readOnly, ignoreMeta bool, permMode HostPermMode, symlinkMode SymlinkMode) workspaceKey {
 	if resolved, err := filepath.EvalSymlinks(hostPath); err == nil {
 		hostPath = resolved
 	}
-	return workspaceKey{path: hostPath, file: file, readOnly: readOnly, ignoreMeta: ignoreMeta, permMode: permMode}
+	return workspaceKey{
+		path:        hostPath,
+		file:        file,
+		readOnly:    readOnly,
+		ignoreMeta:  ignoreMeta,
+		permMode:    permMode,
+		symlinkMode: symlinkMode,
+	}
 }
 
 // openMounts prepares the host paths, opens one hostfs workspace for each
@@ -1591,6 +1682,9 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 		}
 		effSymlinkMode, err := parseSymlinkMode(m.SymlinkMode)
 		if err != nil {
+			return nil, fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+		}
+		if err := checkSymlinkModeHost(effSymlinkMode); err != nil {
 			return nil, fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
 		}
 		if effPermMode == HostPermHost && m.SymlinkMode == "" {
@@ -1787,6 +1881,9 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			sm.backingReadOnly = false
 		case m.Kind == MountOverlay:
 			sm.backingReadOnly = m.ReadOnly
+			if backingRO, ok := s.restoreBackingRO[m.GuestPath]; ok {
+				sm.backingReadOnly = backingRO
+			}
 			if m.isOverlayHostLower() {
 				// Validate and open the read-only host lower before opening or
 				// creating any upper ext4lite image so a lower failure never
@@ -1799,12 +1896,26 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 					return fmt.Errorf("gvx: overlay lower %q must be a directory: %w", hostPath, ErrInvalidConfig)
 				}
 				sm.hostPath = hostPath
-				key := newWorkspaceKey(hostPath, false, true, true, HostPermVirtual)
+				effPermMode, err := parseHostPermMode(m.PermMode)
+				if err != nil {
+					return fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
+				}
+				effSymlinkMode := m.SymlinkMode
+				if effSymlinkMode == "" {
+					if effPermMode == HostPermHost {
+						effSymlinkMode = SymlinkContained
+					} else {
+						effSymlinkMode = SymlinkVirtual
+					}
+				}
+				key := newWorkspaceKey(hostPath, false, true, true, effPermMode, effSymlinkMode)
 				ws, ok := shared[key]
 				if !ok {
 					ws, err = hostfs.OpenWorkspaceWithOptions(hostPath, hostfs.OpenOptions{
 						ReadOnly:    true,
 						IgnoreMeta:  true,
+						SymlinkMode: hostfsSymlinkMode(effSymlinkMode),
+						PermMode:    hostfsPermMode(effPermMode),
 						RestoreMode: forRestore,
 					})
 					if err != nil {
@@ -1937,20 +2048,24 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			if err != nil {
 				return fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
 			}
-			key := newWorkspaceKey(hostPath, isFile, m.ReadOnly, false, effPermMode)
+			var effSymlinkMode SymlinkMode
+			if !isFile {
+				if m.SymlinkMode != "" {
+					effSymlinkMode = m.SymlinkMode
+				} else if effPermMode == HostPermHost {
+					effSymlinkMode = SymlinkContained
+				} else {
+					effSymlinkMode = SymlinkVirtual
+				}
+			}
+			key := newWorkspaceKey(hostPath, isFile, m.ReadOnly, false, effPermMode, effSymlinkMode)
 			ws, ok := shared[key]
 			if !ok {
 				var openSymMode hostfs.SymlinkMode
 				var openPermMode hostfs.PermMode
 				if !isFile {
 					openPermMode = hostfsPermMode(effPermMode)
-					if m.SymlinkMode != "" {
-						openSymMode = hostfsSymlinkMode(m.SymlinkMode)
-					} else if openPermMode == hostfs.PermHost {
-						openSymMode = hostfs.SymlinkContained
-					} else {
-						openSymMode = hostfs.SymlinkVirtual
-					}
+					openSymMode = hostfsSymlinkMode(effSymlinkMode)
 				}
 				ws, err = hostfs.OpenWorkspaceWithOptions(hostPath, hostfs.OpenOptions{
 					ReadOnly:    m.ReadOnly,

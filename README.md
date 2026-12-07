@@ -127,13 +127,13 @@ For full container orchestration workflows, see the [Docker Engine (`docker:dind
 
 ### How It Works
 
-Three execution backends run guest machine code directly on the host CPU: `hvf` (`Hypervisor.framework` on Apple Silicon macOS), `whpx` (Windows Hypervisor Platform), and `systrap` (isolated stub processes on Linux, Android, and opt-in Windows). Select an engine with `--backend` and an image architecture with `--platform linux/ARCH`.
+Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, `kvm`, and `systrap`. `hvf` targets Apple Silicon, `whpx` targets Windows, `kvm` targets 4 KiB Linux, and `systrap` covers Linux, Android, and opt-in Windows. `--backend=auto` prefers `kvm` on 4 KiB bare-metal Linux with `/dev/kvm`; pass `--backend` for an engine and `--platform linux/ARCH` for image architecture.
 
 ![Overview of the gvx Sandbox Architecture](docs/assets/overview.svg)
 
-| Property | `gvx` (`hvf` / `whpx`) | `gvx` (`systrap`) | WSL2 / Lima / Docker Desktop |
+| Property | `gvx` (`hvf` / `whpx` / `kvm`) | `gvx` (`systrap`) | WSL2 / Lima / Docker Desktop |
 | :--- | :--- | :--- | :--- |
-| **Host OS** | macOS (`arm64`), Windows (`amd64`, `arm64`) | Linux (`amd64`, `arm64`), Android (`arm64`), Windows (opt-in) | Windows, macOS |
+| **Host OS** | macOS (`arm64`), Windows (`amd64`, `arm64`), Linux (`amd64`, `arm64`, 4 KiB) | Linux (`amd64`, `arm64`), Android (`arm64`), Windows (opt-in) | Windows, macOS |
 | **Background VM / Daemon** | None (one process per sandbox) | None (one process plus stub processes) | Persistent Linux VM and daemon |
 | **Runtime Privileges** | Standard user account | Standard user account | Initial VM or driver setup |
 | **Guest Architecture** | Matches host CPU only | Matches host CPU only | Cross-arch via QEMU or Rosetta |

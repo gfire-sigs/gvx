@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux && (arm64)
+//go:build linux && arm64
 
 package kvm
 
 import (
 	"fmt"
+	gosync "sync"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/ring0"
@@ -138,9 +139,19 @@ func inKernelMode() bool {
 	return currentEL() == 1
 }
 
-func init() {
-	// Install the handler.
-	if err := sighandling.ReplaceSignalHandler(bluepillSignal, addrOfSighandler(), &savedHandler); err != nil {
-		panic(fmt.Sprintf("Unable to set handler for signal %d: %v", bluepillSignal, err))
-	}
+var (
+	bluepillHandlerOnce gosync.Once
+	bluepillHandlerErr  error
+)
+
+// installBluepillHandler installs the arm64 SIGILL bluepill handler on first
+// KVM initialization instead of package init so non-KVM processes do not alter
+// the host SIGILL handler.
+func installBluepillHandler() error {
+	bluepillHandlerOnce.Do(func() {
+		if err := sighandling.ReplaceSignalHandler(bluepillSignal, addrOfSighandler(), &savedHandler); err != nil {
+			bluepillHandlerErr = fmt.Errorf("unable to set handler for signal %d: %w", bluepillSignal, err)
+		}
+	})
+	return bluepillHandlerErr
 }

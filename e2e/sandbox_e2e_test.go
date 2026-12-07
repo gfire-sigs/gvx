@@ -34,6 +34,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,14 +59,34 @@ const (
 	rungvxPkg        = "z.gfire.dev/gvx/cmd/rungvx"
 )
 
+var linuxAutoPlatformOnce = sync.OnceValue(func() gvx.PlatformType {
+	if runtime.GOOS != "linux" {
+		return gvx.PlatformSystrap
+	}
+	tmpDir, err := os.MkdirTemp("", "gvx-probe-*")
+	if err != nil {
+		return gvx.PlatformSystrap
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	if info, err := gvx.ProbeSystemInfoWithOptions(gvx.SystemInfoOptions{
+		CacheDir:  tmpDir,
+		VolumeDir: tmpDir,
+	}); err == nil && info.DefaultBackend == string(gvx.PlatformKVM) {
+		return gvx.PlatformKVM
+	}
+	return gvx.PlatformSystrap
+})
+
 // autoPlatform returns the backend that -platform=auto selects: the hardware
-// hypervisor on Windows and macOS, and the upstream systrap platform on Linux
-// and Android.
+// hypervisor on Windows and macOS, KVM on bare-metal 4 KiB Linux with usable
+// /dev/kvm, and upstream systrap otherwise (including Linux VMs and Android).
 func autoPlatform() gvx.PlatformType {
 	switch runtime.GOOS {
 	case "windows":
 		return gvx.PlatformWHPX
-	case "linux", "android":
+	case "linux":
+		return linuxAutoPlatformOnce()
+	case "android":
 		return gvx.PlatformSystrap
 	}
 	return gvx.PlatformHVF
@@ -292,7 +313,7 @@ func TestE2EStaticAndDynamicELF64AcrossBackends(t *testing.T) {
 	wantBackend := string(resolvedAutoPlatform())
 	for _, plat := range []gvx.PlatformType{gvx.PlatformAuto, autoPlatform()} {
 		requireExplicit := func(t *testing.T) {
-			if plat != gvx.PlatformAuto && plat != gvx.PlatformSystrap {
+			if plat != gvx.PlatformAuto && plat != gvx.PlatformSystrap && plat != gvx.PlatformKVM {
 				hvtest.Require(t)
 			}
 		}
@@ -1409,4 +1430,149 @@ func TestE2ESystrapPythonAlpine(t *testing.T) {
 	if !strings.Contains(got, `"sha256": "6ca05ce9"`) {
 		t.Fatalf("python stdout = %q, want the sha256 prefix", got)
 	}
+}
+
+const e2eKVMConcurrentChildEnv = "GVX_TEST_E2E_KVM_CONCURRENT_CHILD"
+
+func TestE2EKVMBackend(t *testing.T) {
+	elfData, err := testelf.BuildGuestELF64(runtime.GOARCH, 0, "kvm-ok\n")
+	if err != nil {
+		t.Fatalf("BuildGuestELF64: %v", err)
+	}
+	if os.Getenv(e2eKVMConcurrentChildEnv) == "1" {
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		outs := make([]string, 2)
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				var out, errBuf bytes.Buffer
+				sb, err := gvx.New(ctx, gvx.Config{
+					Platform:            gvx.PlatformKVM,
+					NetworkMode:         gvx.NetModeNone,
+					OCICacheDir:         t.TempDir(),
+					ELFBytes:            elfData,
+					Stdout:              &out,
+					Stderr:              &errBuf,
+					DisableHostLockdown: true,
+				})
+				if err != nil {
+					errs[idx] = err
+					return
+				}
+				defer func() { _ = sb.Close() }()
+				code, err := sb.Run(ctx)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
+				if code != 0 {
+					errs[idx] = fmt.Errorf("exit %d: %s", code, errBuf.String())
+					return
+				}
+				outs[idx] = out.String()
+			}(i)
+		}
+		wg.Wait()
+		for i := range 2 {
+			if errs[i] != nil || outs[i] != "kvm-ok\n" {
+				t.Fatalf("concurrent kvm sandbox %d = (%q, %v), want (\"kvm-ok\\n\", nil)", i, outs[i], errs[i])
+			}
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		if out, err := exec.Command(exe, "-test.run=^$").CombinedOutput(); err != nil {
+			t.Fatalf("subprocess exec after KVM init failed (possible SIGSYS mmap trap): %v (%s)", err, out)
+		}
+		return
+	}
+
+	if runtime.GOOS != "linux" {
+		sb, err := gvx.New(context.Background(), gvx.Config{
+			Platform:            gvx.PlatformKVM,
+			NetworkMode:         gvx.NetModeNone,
+			OCICacheDir:         t.TempDir(),
+			ELFBytes:            elfData,
+			DisableHostLockdown: true,
+		})
+		if err == nil {
+			_ = sb.Close()
+			t.Fatalf("gvx.New(kvm) succeeded on %s, want ErrPlatformUnavailable", runtime.GOOS)
+		}
+		if !errors.Is(err, gvx.ErrPlatformUnavailable) {
+			t.Fatalf("gvx.New(kvm) error = %v, want ErrPlatformUnavailable", err)
+		}
+		return
+	}
+
+	info, err := gvx.ProbeSystemInfoWithOptions(gvx.SystemInfoOptions{CacheDir: t.TempDir(), VolumeDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("ProbeSystemInfoWithOptions: %v", err)
+	}
+	if !slices.Contains(info.AvailableBackends, string(gvx.PlatformKVM)) {
+		// Verify explicit PlatformKVM still fails cleanly with ErrPlatformUnavailable.
+		sb, newErr := gvx.New(context.Background(), gvx.Config{
+			Platform:            gvx.PlatformKVM,
+			NetworkMode:         gvx.NetModeNone,
+			OCICacheDir:         t.TempDir(),
+			ELFBytes:            elfData,
+			DisableHostLockdown: true,
+		})
+		if newErr == nil {
+			_ = sb.Close()
+			t.Fatal("gvx.New(kvm) succeeded although ProbeSystemInfo omitted kvm")
+		}
+		if !errors.Is(newErr, gvx.ErrPlatformUnavailable) {
+			t.Fatalf("gvx.New(kvm) error = %v, want ErrPlatformUnavailable", newErr)
+		}
+		t.Skipf("kvm backend unavailable on this host (%s)", info.BackendDetails[string(gvx.PlatformKVM)])
+	}
+
+	// Verify rungvx --backend=kvm runs static and dynamic ELFs under default
+	// host lockdown (seccomp + Landlock).
+	rungvx := toolPath(t, rungvxPkg)
+	staticPath := filepath.Join(t.TempDir(), "static.elf")
+	if err := os.WriteFile(staticPath, elfData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := runTool(t, rungvx, "run",
+		"--backend=kvm", "-net=none", "-cache-dir="+t.TempDir(), staticPath)
+	if code != 0 || stdout != "kvm-ok\n" {
+		t.Fatalf("rungvx --backend=kvm static = (code=%d stdout=%q stderr=%q)", code, stdout, stderr)
+	}
+
+	dynELF, err := testelf.BuildDynamicGuestELF64(runtime.GOARCH, 0, "kvm-dyn-ok\n")
+	if err != nil {
+		t.Fatalf("BuildDynamicGuestELF64: %v", err)
+	}
+	dynPath := filepath.Join(t.TempDir(), "dyn.elf")
+	if err := os.WriteFile(dynPath, dynELF, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code = runTool(t, rungvx, "run",
+		"--backend=kvm", "-net=none", "-cache-dir="+t.TempDir(), dynPath)
+	if code != 0 || stdout != "kvm-dyn-ok\n" {
+		t.Fatalf("rungvx --backend=kvm dynamic = (code=%d stdout=%q stderr=%q)", code, stdout, stderr)
+	}
+
+	// Run two concurrent KVM sandboxes plus a post-init subprocess exec inside
+	// an isolated child process so KVM address-space reservations never affect
+	// other tests in e2e.test (and verify CGO_ENABLED=0 when e2e runs without cgo).
+	t.Run("concurrent_and_exec_safe", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		cmd := exec.Command(exe, "-test.v", "-test.run=^TestE2EKVMBackend$")
+		cmd.Env = append(os.Environ(), e2eKVMConcurrentChildEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("concurrent KVM child failed: %v\n%s", err, out)
+		}
+	})
 }
