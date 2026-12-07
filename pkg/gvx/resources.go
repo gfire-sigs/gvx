@@ -42,7 +42,7 @@ var memoryUnits = map[string]float64{
 }
 
 // ParseMemory parses a memory size such as "512m", "1.5g", or "4194304". The
-// units are binary and case-insensitive. A "0" means no limit and returns 0.
+// units are binary and case-insensitive. A size of zero means no limit and returns 0.
 // Any other size below MinMemoryLimit is an error.
 func ParseMemory(s string) (int64, error) {
 	raw := strings.ToLower(strings.TrimSpace(s))
@@ -66,10 +66,10 @@ func ParseMemory(s string) (int64, error) {
 	if bytes >= math.MaxInt64 {
 		return 0, fmt.Errorf("%w: memory size %q is too large", ErrInvalidConfig, s)
 	}
-	limit := int64(bytes)
-	if limit == 0 {
+	if n == 0 {
 		return 0, nil
 	}
+	limit := int64(bytes)
 	if limit < MinMemoryLimit {
 		return 0, fmt.Errorf("%w: memory size %q is below the minimum of 6m", ErrInvalidConfig, s)
 	}

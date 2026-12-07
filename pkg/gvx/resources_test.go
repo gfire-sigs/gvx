@@ -40,6 +40,8 @@ func TestParseMemory(t *testing.T) {
 		{"1t", 1 << 40},
 		{"0", 0},
 		{"0m", 0},
+		{"0.0b", 0},
+		{"0.00m", 0},
 		{" 64m ", 64 << 20},
 	} {
 		got, err := ParseMemory(tc.in)
@@ -53,6 +55,18 @@ func TestParseMemoryRejectsBadSizes(t *testing.T) {
 	for _, in := range []string{"", "m", "abc", "-1m", "1x", "1.2.3m", "5m", "6291455", "9999999999t", "nan", "inf"} {
 		if got, err := ParseMemory(in); !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("ParseMemory(%q) = (%d, %v), want an ErrInvalidConfig error", in, got, err)
+		}
+	}
+}
+
+func TestParseMemoryRejectsNonZeroBelowOneByte(t *testing.T) {
+	for _, in := range []string{"0.5b", "0.5", "0.9b"} {
+		got, err := ParseMemory(in)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("ParseMemory(%q) = (%d, %v), want an ErrInvalidConfig error", in, got, err)
+		}
+		if got != 0 {
+			t.Errorf("ParseMemory(%q) = %d on the error path, want 0", in, got)
 		}
 	}
 }
