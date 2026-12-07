@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestOpenSweepStatsOnlyEphemeralNames checks that the startup sweep of
@@ -51,7 +52,8 @@ func TestOpenSweepStatsOnlyEphemeralNames(t *testing.T) {
 
 	ch := &countingHost{}
 	ws, err := openWorkspace(dir, false, workspaceOptions{
-		coalesce: defaultCoalesceWindow,
+		coalesce:   time.Hour,
+		noOrphanGC: true,
 		wrapHost: func(b hostBackend) hostBackend {
 			ch.hostBackend = b
 			return ch
@@ -78,15 +80,13 @@ func TestOpenSweepStatsOnlyEphemeralNames(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "f0000")); err != nil {
 		t.Errorf("sweep removed a plain file: %v", err)
 	}
-	ch.mu.Lock()
-	defer ch.mu.Unlock()
-	if ch.calls["readDirNames"] == 0 || ch.calls["readDirNamesAt"] == 0 {
-		t.Errorf("sweep did not list names via readDirNames and readDirNamesAt: calls=%v", ch.calls)
+	if got := ch.got("readDirNames"); got < 2 {
+		t.Errorf("sweep made %d readDirNames calls %s, want >= 2 (meta temp + ephemeral sweeps)", got, ch.dump())
 	}
-	if n := ch.calls["readDir"] + ch.calls["readDirAt"]; n != 0 {
-		t.Errorf("startup made %d typed listings, want 0: calls=%v", n, ch.calls)
+	if n := ch.listings(); n != 0 {
+		t.Errorf("startup made %d typed listings %s, want 0", n, ch.dump())
 	}
-	if n := ch.calls["lstat"]; n > 4 {
-		t.Errorf("startup made %d lstat calls for %d entries, want a few: calls=%v", n, plain+3, ch.calls)
+	if n := ch.got("lstat") + ch.got("lstatAt"); n > 5 {
+		t.Errorf("startup made %d lstat/lstatAt calls for %d entries %s, want at most 5", n, plain+3, ch.dump())
 	}
 }

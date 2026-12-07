@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -279,8 +278,10 @@ func (h *hostRoot) openChildAtInfo(dir hostDirHandle, name string, flags int, pe
 	if err != nil {
 		return nil, hostInfo{}, err
 	}
-	info = h.markVolumeFD(info, int(f.Fd()))
-	runtime.KeepAlive(f)
+	_ = withFileFD(f, func(fd int) error {
+		info = h.markVolumeFD(info, fd)
+		return nil
+	})
 	return f, info, nil
 }
 
@@ -341,7 +342,7 @@ func createIn(parent int, name, rel string, flags int, perm os.FileMode) (*os.Fi
 	info, err := fstatCreatedInfo(fd)
 	if err != nil {
 		_ = unix.Close(fd)
-		_ = unix.Unlinkat(parent, name, 0)
+		_ = retryEINTR(func() error { return unix.Unlinkat(parent, name, 0) })
 		return nil, hostInfo{}, fmt.Errorf("hostfs: fstat %q: %w", rel, err)
 	}
 	return os.NewFile(uintptr(fd), rel), info, nil
@@ -415,19 +416,6 @@ func (h *hostRoot) fstat(f *os.File) (hostInfo, error) {
 	if err := withFileFD(f, func(fd int) error {
 		var err error
 		info, err = fstatInfo(fd)
-		info = h.markVolumeFD(info, fd)
-		return err
-	}); err != nil {
-		return hostInfo{}, fmt.Errorf("hostfs: fstat: %w", err)
-	}
-	return info, nil
-}
-
-func (h *hostRoot) fstatCreated(f *os.File) (hostInfo, error) {
-	var info hostInfo
-	if err := withFileFD(f, func(fd int) error {
-		var err error
-		info, err = fstatCreatedInfo(fd)
 		info = h.markVolumeFD(info, fd)
 		return err
 	}); err != nil {

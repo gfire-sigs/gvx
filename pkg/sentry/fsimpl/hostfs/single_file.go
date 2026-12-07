@@ -102,11 +102,6 @@ func (s *singleHost) readDirAt(hostDirHandle) ([]hostDirEntry, error) {
 	return nil, nil
 }
 
-// readDirNamesAt lists nothing, as readDirAt does.
-func (s *singleHost) readDirNamesAt(hostDirHandle) ([]string, error) {
-	return nil, nil
-}
-
 // symlinkAt refuses symlink creation in the bound file's parent directory.
 func (s *singleHost) symlinkAt(hostDirHandle, string, string) error {
 	return errNotPermitted

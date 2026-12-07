@@ -242,6 +242,7 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 			seccomp.NonNegativeFD{},
 			seccomp.AnyValue{},
 			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT | unix.AT_STATX_DONT_SYNC),
+			seccomp.EqualTo(unix.STATX_BASIC_STATS | unix.STATX_BTIME),
 		})
 	}
 	if volumes && !hostDirs {

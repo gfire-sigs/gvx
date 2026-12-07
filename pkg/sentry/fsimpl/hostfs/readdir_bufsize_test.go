@@ -19,17 +19,18 @@ package hostfs
 import (
 	"runtime"
 	"testing"
+	"unsafe"
+
+	"z.gfire.dev/gvx/internal/xsys/unix"
 )
 
 // TestDirentBufferSize checks that one getdents buffer holds the largest
-// directory record, and that Linux keeps it small enough for the NFS client to
-// see lstats between reads.
+// directory record of the host OS, and that Linux keeps it small enough for
+// the NFS client to see lstats between reads.
 func TestDirentBufferSize(t *testing.T) {
-	// A linux_dirent64 record: 19 bytes of header, a 255-byte name, its NUL,
-	// rounded up to 8 bytes.
-	const maxRecord = 280
+	maxRecord := int(unsafe.Sizeof(unix.Dirent{}))
 	if direntBufferSize < maxRecord {
-		t.Fatalf("direntBufferSize = %d, below one maximal record (%d)", direntBufferSize, maxRecord)
+		t.Fatalf("direntBufferSize = %d, below one maximal host dirent (%d)", direntBufferSize, maxRecord)
 	}
 	if runtime.GOOS == "linux" && direntBufferSize > 8*1024 {
 		t.Fatalf("direntBufferSize = %d on linux, want at most 8 KiB", direntBufferSize)

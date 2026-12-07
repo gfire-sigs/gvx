@@ -46,11 +46,6 @@ type hostBackend interface {
 	openDir(rel string) (*os.File, error)
 	lstat(rel string) (hostInfo, error)
 	fstat(f *os.File) (hostInfo, error)
-	// fstatCreated reads the metadata of a file that this process has just
-	// created through f. It may answer from the attributes that the create
-	// left in the client cache instead of asking the server again, which saves
-	// an NFS GETATTR per create.
-	fstatCreated(f *os.File) (hostInfo, error)
 	mkdir(rel string) error
 	unlink(rel string) error
 	rmdir(rel string) error
@@ -105,9 +100,6 @@ type hostBackend interface {
 	// readDirAt lists the directory that dir names. The listing carries the
 	// type of each entry, and the inode number where the host reports it.
 	readDirAt(dir hostDirHandle) ([]hostDirEntry, error)
-	// readDirNamesAt lists the names in the directory that dir names, as
-	// readDirNames does for a path.
-	readDirNamesAt(dir hostDirHandle) ([]string, error)
 	// syncDirAt flushes the directory that dir names, as syncDir does for a
 	// path.
 	syncDirAt(dir hostDirHandle) error

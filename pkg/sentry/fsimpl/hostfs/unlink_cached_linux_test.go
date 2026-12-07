@@ -12,19 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build linux
+
 package hostfs
 
 import (
 	"os"
 	"testing"
+	"time"
 
+	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 )
 
 // TestUnlinkReadsCachedAttributesInPermHost checks that a guest unlink with
-// PermHost looks the name up with lstatAtCached, which may answer
-// from the NFS client cache, and that PermVirtual, which keys .gvx_meta
-// on the link count, keeps the current lstatAt.
+// PermHost uses lstatAtCached for uncached non-surviving files in non-sticky
+// directories, skips AT_STATX_DONT_SYNC for sticky directories, open FDs, and
+// PermVirtual, avoids leaking unsynced attributes on failed unlinks (including
+// hard links), and reuses fresh cache entries for warm create-then-unlink.
 func TestUnlinkReadsCachedAttributesInPermHost(t *testing.T) {
 	for _, tc := range []struct {
 		mode             PermMode
@@ -38,9 +43,12 @@ func TestUnlinkReadsCachedAttributesInPermHost(t *testing.T) {
 			if err := os.Chmod(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			clock := &testClock{}
+			clock.advance(time.Hour)
 			ch := &countingHost{}
 			ws, err := openWorkspace(dir, false, workspaceOptions{
-				coalesce:   defaultCoalesceWindow,
+				coalesce:   time.Hour,
+				clock:      clock.now,
 				permMode:   tc.mode,
 				noOrphanGC: true,
 				wrapHost: func(b hostBackend) hostBackend {
@@ -78,6 +86,18 @@ func TestUnlinkReadsCachedAttributesInPermHost(t *testing.T) {
 			}
 
 			if tc.mode == PermHost {
+				// Warm create-then-unlink within cacheTTL reuses the fresh snapshot
+				// without issuing either lstatAt or lstatAtCached.
+				e.writeFile("a/b/warm", []byte("w"))
+				_ = e.mustStat("a/b/warm")
+				ch.reset()
+				if err := e.unlink("a/b/warm"); err != nil {
+					t.Fatalf("warm unlink: %v", err)
+				}
+				if got := ch.got("lstatAt") + ch.got("lstatAtCached"); got != 0 {
+					t.Errorf("warm unlink made %d stat calls %s, want 0", got, ch.dump())
+				}
+
 				// Failed unlink (EISDIR) must not cache unsynced attributes as fresh.
 				if err := os.Mkdir(dir+"/a/b/subdir", 0o755); err != nil {
 					t.Fatal(err)
@@ -89,6 +109,49 @@ func TestUnlinkReadsCachedAttributesInPermHost(t *testing.T) {
 				_ = e.mustStat("a/b/subdir")
 				if got := ch.got("lstatAt"); got == 0 {
 					t.Errorf("stat after failed cached unlink reused unsynced cache: %s", ch.dump())
+				}
+
+				// Failed unlink of an uncached hard link must not clobber the
+				// fresh cached attributes of its sibling link.
+				if err := os.WriteFile(dir+"/a/b/hl_a", []byte("12345"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				stBefore := e.mustStat("a/b/hl_a")
+				if err := os.Link(dir+"/a/b/hl_a", dir+"/a/b/hl_b"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dir+"/a/b/hl_a", []byte("1234567890"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				// Trailing slash triggers ENOTDIR after lookupChildStatLocked attaches hl_b.
+				if err := e.unlink("a/b/hl_b/"); !linuxerr.Equals(linuxerr.ENOTDIR, err) {
+					t.Fatalf("unlink(hl_b/) = %v, want ENOTDIR", err)
+				}
+				ch.reset()
+				stAfter := e.mustStat("a/b/hl_a")
+				if stAfter.Size != stBefore.Size {
+					t.Errorf("failed cached unlink of hard link clobbered fresh sibling size: got %d, want %d", stAfter.Size, stBefore.Size)
+				}
+				if got := ch.got("lstatAt"); got != 0 {
+					t.Errorf("fresh hard link unexpectedly re-statted: %s", ch.dump())
+				}
+
+				// Unlinking a file with an open FD must use synced lstatAt so
+				// nlink and inode.unlinked are not decided from unsynced cache.
+				openFD := e.mustOpen("a/b/openf", linux.O_CREAT|linux.O_RDWR)
+				clock.advance(2 * cacheTTL)
+				_ = e.mustStat("a/b")
+				ch.reset()
+				if err := e.unlink("a/b/openf"); err != nil {
+					openFD.DecRef(e.ctx)
+					t.Fatalf("unlink(openf): %v", err)
+				}
+				openFD.DecRef(e.ctx)
+				if got := ch.got("lstatAtCached"); got != 0 {
+					t.Errorf("unlink of open FD made %d lstatAtCached calls %s, want 0", got, ch.dump())
+				}
+				if got := ch.got("lstatAt"); got == 0 {
+					t.Errorf("unlink of open FD made 0 lstatAt calls %s, want >= 1", ch.dump())
 				}
 
 				// Sticky directories revalidate owner metadata without AT_STATX_DONT_SYNC.

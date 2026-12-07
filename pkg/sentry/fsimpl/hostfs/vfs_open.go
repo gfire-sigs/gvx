@@ -97,6 +97,9 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 		if err != nil {
 			return nil, err
 		}
+		if parent.dead {
+			return nil, linuxerr.ENOENT
+		}
 		if err := parent.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
 			return nil, err
 		}
@@ -120,7 +123,10 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 					return nil, linuxerr.EEXIST
 				}
 			case attempted:
-				return nil, translateHostError(err)
+				// Fall back to lookup so an existing uncached file still
+				// opens (or reports EEXIST for O_EXCL) when create fails
+				// before checking existence (for example errMetaFull).
+				parent.inode.createFirst = false
 			}
 		}
 		child, followed, err := fs.stepLocked(ctx, rp, parent)
@@ -167,6 +173,9 @@ func (fs *filesystem) createChildForOpenLocked(rp *vfs.ResolvingPath, parent *de
 	if name == "." || name == ".." {
 		return nil, nil, false, linuxerr.EISDIR
 	}
+	if parent.dead {
+		return nil, nil, false, linuxerr.ENOENT
+	}
 	if err := parent.inode.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
 		return nil, nil, false, err
 	}
@@ -206,7 +215,7 @@ func (fs *filesystem) attachCreatedLocked(parent *dentry, name, rel string, e en
 // lookup path; so does a directory where the last attempt found the name
 // taken, unless O_EXCL makes the create the answer either way.
 func (fs *filesystem) mayCreateFirstLocked(rp *vfs.ResolvingPath, parent *dentry, name string, mustCreate bool) bool {
-	if !fs.ws.plainNames() || fs.ws.ReadOnly() {
+	if parent.dead || !fs.ws.plainNames() || fs.ws.ReadOnly() {
 		return false
 	}
 	if name == "." || name == ".." || len(name) > maxFilenameLen {

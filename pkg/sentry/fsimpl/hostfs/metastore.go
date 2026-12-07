@@ -1019,7 +1019,7 @@ func (w *Workspace) sweepStaleMetaTempsLocked() {
 	metaDir := w.metaHost.rootDir()
 	// List names only: a typed listing costs an lstat per entry on NFSv3,
 	// and in the default mode this directory is the workspace root.
-	names, err := w.metaHost.readDirNamesAt(metaDir)
+	names, err := w.metaHost.readDirNames(".")
 	if err != nil {
 		return
 	}

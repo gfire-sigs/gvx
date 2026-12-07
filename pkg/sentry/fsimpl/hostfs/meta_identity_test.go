@@ -180,10 +180,6 @@ func (h *identityHost) fstat(f *os.File) (hostInfo, error) {
 	return h.apply(h.hostBackend.fstat(f))
 }
 
-func (h *identityHost) fstatCreated(f *os.File) (hostInfo, error) {
-	return h.apply(h.hostBackend.fstatCreated(f))
-}
-
 func (h *identityHost) fstatDir(dir hostDirHandle) (hostInfo, error) {
 	return h.apply(h.hostBackend.fstatDir(dir))
 }

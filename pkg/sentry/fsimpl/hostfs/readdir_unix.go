@@ -74,11 +74,7 @@ func (h *hostRoot) readDirNames(rel string) ([]string, error) {
 	defer func() {
 		_ = dir.Close()
 	}()
-	names, err := dir.Readdirnames(-1)
-	if err != nil {
-		return nil, fmt.Errorf("hostfs: read directory %q: %w", rel, err)
-	}
-	return names, nil
+	return readDirNamesFile(dir, rel)
 }
 
 func (h *hostRoot) readDirAt(dir hostDirHandle) ([]hostDirEntry, error) {
@@ -92,19 +88,66 @@ func (h *hostRoot) readDirAt(dir hostDirHandle) ([]hostDirEntry, error) {
 	return readDirFile(f, ".")
 }
 
-func (h *hostRoot) readDirNamesAt(dir hostDirHandle) ([]string, error) {
-	f, err := reopenDir(dir)
+// readDirNamesFile lists the entry names in open directory f using the pooled
+// getdents buffer directly without lstat calls or libc fdopendir overhead.
+func readDirNamesFile(f *os.File, rel string) ([]string, error) {
+	bufp := direntBuffers.Get().(*[]byte)
+	defer direntBuffers.Put(bufp)
+	buf := *bufp
+	var out []string
+	err := withFileFD(f, func(fd int) error {
+		for {
+			var n int
+			if err := retryEINTR(func() error {
+				var rerr error
+				n, rerr = unix.ReadDirent(fd, buf)
+				return rerr
+			}); err != nil {
+				return err
+			}
+			if n <= 0 {
+				return nil
+			}
+			var perr error
+			if out, perr = parseDirentNames(buf[:n], out); perr != nil {
+				return perr
+			}
+		}
+	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("hostfs: read directory %q: %w", rel, err)
 	}
-	defer func() {
-		_ = f.Close()
-	}()
-	names, err := f.Readdirnames(-1)
-	if err != nil {
-		return nil, fmt.Errorf("hostfs: read directory: %w", err)
+	return out, nil
+}
+
+// parseDirentNames appends entry names from one getdents buffer to out,
+// skipping "." and ".." without calling lstat on unknown-type entries.
+func parseDirentNames(buf []byte, out []string) ([]string, error) {
+	for len(buf) > 0 {
+		if len(buf) < int(direntNameOffset) {
+			return out, errMalformedDirent
+		}
+		reclen := int(binary.NativeEndian.Uint16(buf[direntReclenOffset:]))
+		if reclen < int(direntNameOffset) || reclen > len(buf) {
+			return out, errMalformedDirent
+		}
+		rec := buf[:reclen]
+		buf = buf[reclen:]
+		ino := binary.NativeEndian.Uint64(rec[direntInoOffset:])
+		if ino == 0 {
+			continue
+		}
+		nameBytes := rec[direntNameOffset:]
+		if i := bytes.IndexByte(nameBytes, 0); i >= 0 {
+			nameBytes = nameBytes[:i]
+		}
+		name := string(nameBytes)
+		if name == "" || name == "." || name == ".." {
+			continue
+		}
+		out = append(out, name)
 	}
-	return names, nil
+	return out, nil
 }
 
 // readDirFile lists the open directory f. It takes the type and the inode

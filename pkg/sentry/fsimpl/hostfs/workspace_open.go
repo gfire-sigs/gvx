@@ -177,9 +177,6 @@ func (w *Workspace) createFileLocked(rel string, perm, uid, gid uint32) (*os.Fil
 	if rel == "." {
 		return nil, entry{}, errIsDir
 	}
-	if err := w.checkMetaRoom(recKey{}); err != nil {
-		return nil, entry{}, err
-	}
 	if w.plainNames() {
 		f, e, done, err := w.createFirstLocked(rel, perm, uid, gid)
 		if done {
@@ -188,6 +185,9 @@ func (w *Workspace) createFileLocked(rel string, perm, uid, gid uint32) (*os.Fil
 	}
 	_, leaf, err := w.createTargetLocked(rel)
 	if err != nil {
+		return nil, entry{}, err
+	}
+	if err := w.checkMetaRoom(recKey{}); err != nil {
 		return nil, entry{}, err
 	}
 	pin, err := w.parentPinLocked(rel)
@@ -220,7 +220,7 @@ func (w *Workspace) openNewFileLocked(pin *dirPin, leaf string, perm uint32) (*o
 	if err != nil {
 		return nil, hostInfo{}, 0, err
 	}
-	info, err := w.host.fstatCreated(f)
+	info, err := w.host.fstat(f)
 	if err != nil {
 		_ = f.Close()
 		_ = w.host.unlinkAt(pin.h, leaf)
@@ -239,6 +239,11 @@ func (w *Workspace) openNewFileLocked(pin *dirPin, leaf string, perm uint32) (*o
 func (w *Workspace) createFirstLocked(rel string, perm, uid, gid uint32) (f *os.File, e entry, done bool, err error) {
 	if _, r := w.virtualAtLocked(rel); r != nil {
 		return nil, entry{}, true, fs.ErrExist
+	}
+	if err := w.checkMetaRoom(recKey{}); err != nil {
+		// Fall through to createTargetLocked so an existing entry still
+		// reports fs.ErrExist before errMetaFull is returned.
+		return nil, entry{}, false, nil
 	}
 	parent, name := splitParent(rel)
 	leaf, err := w.hostLeaf(parent, name)

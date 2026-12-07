@@ -307,7 +307,7 @@ func (d *dentry) tmpOf() *tmpFile {
 // named file keeps a reference on its directory until the file dies or gets a
 // name.
 func (fs *filesystem) newTmpDentryLocked(e entry, t *tmpFile) *dentry {
-	ino := fs.inodeForLocked(e, ".")
+	ino := fs.inodeForLocked(e, ".", true)
 	ino.tmp = t
 	ino.tmpNamed.Store(t.named())
 	ino.unlinked.Store(true)

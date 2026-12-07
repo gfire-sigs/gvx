@@ -434,7 +434,9 @@ func (w *Workspace) lookupInStat(parentRel, name string, cached bool) (entry, er
 		w.checkPin(rel, hostID{}, false)
 		return entry{}, p.missingError(rel)
 	}
-	w.checkPin(rel, p.info.id, p.info.kind == hostKindDir)
+	if !cached {
+		w.checkPin(rel, p.info.id, p.info.kind == hostKindDir)
+	}
 	return w.entryFromInfoAt(rel, p.leaf, pin, p.info)
 }
 
