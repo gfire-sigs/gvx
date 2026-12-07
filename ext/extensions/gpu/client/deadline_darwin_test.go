@@ -156,7 +156,7 @@ func TestDeadlineSlowHeadDoesNotExpireQueuedRequests(t *testing.T) {
 			t.Fatalf("CreateContext behind slow Submit failed: %v", err)
 		}
 	case <-time.After(8 * time.Second):
-		t.Fatal("CreateContext did not return within 2s")
+		t.Fatal("CreateContext did not return before the test deadline")
 	}
 
 	select {
@@ -202,8 +202,8 @@ func TestDeadlineBackToBackSubmitsExceedSingleBudget(t *testing.T) {
 		submitHdrs[i] = hdr
 	}
 
-	// Total work (1050ms) exceeds one submitTimeout (600ms), while each submit
-	// finishes well inside its own 600ms budget.
+	// Total work (submitCount * perSubmitWork) exceeds one submitTimeout, while
+	// each submit (perSubmitWork) finishes inside its own submitTimeout budget.
 	for _, hdr := range submitHdrs {
 		time.Sleep(perSubmitWork)
 		writePeerOKReply(t, peerFD, hdr, sink)
@@ -226,7 +226,7 @@ func TestDeadlineBackToBackSubmitsExceedSingleBudget(t *testing.T) {
 			t.Fatalf("CreateContext after back-to-back Submits failed: %v", err)
 		}
 	case <-time.After(8 * time.Second):
-		t.Fatal("CreateContext did not return within 2s")
+		t.Fatal("CreateContext did not return before the test deadline")
 	}
 
 	select {
@@ -263,10 +263,10 @@ func TestDeadlineHungHeadLosesRenderer(t *testing.T) {
 				t.Fatalf("CreateContext error = %v, want ErrRendererLost and ErrRendererHung", err)
 			}
 			if elapsed < reqTimeout || elapsed >= 8*time.Second {
-				t.Fatalf("hung elapsed = %s, want [%s, 2s)", elapsed, reqTimeout)
+				t.Fatalf("hung elapsed = %s, want [%s, %s)", elapsed, reqTimeout, 8*time.Second)
 			}
 		case <-time.After(8 * time.Second):
-			t.Fatal("hung CreateContext did not time out within 2s")
+			t.Fatal("hung CreateContext did not time out before the test deadline")
 		}
 
 		lostErr := waitRendererLost(t, sink)
@@ -309,10 +309,10 @@ func TestDeadlineHungHeadLosesRenderer(t *testing.T) {
 				t.Fatalf("CreateContext error = %v, want ErrRendererLost and ErrRendererHung", err)
 			}
 			if afterHead < reqTimeout || afterHead >= 8*time.Second {
-				t.Fatalf("follower elapsed after head reply = %s, want [%s, 2s)", afterHead, reqTimeout)
+				t.Fatalf("follower elapsed after head reply = %s, want [%s, %s)", afterHead, reqTimeout, 8*time.Second)
 			}
 		case <-time.After(8 * time.Second):
-			t.Fatal("hung follower CreateContext did not time out within 2s")
+			t.Fatal("hung follower CreateContext did not time out before the test deadline")
 		}
 
 		lostErr := waitRendererLost(t, sink)
@@ -366,8 +366,8 @@ func TestDeadlineStartsAtWriteCompletion(t *testing.T) {
 		t.Fatal("Submit did not return after peer drained socket")
 	}
 
-	// Delay past writeDelay+serviceWork (950ms > 800ms submitTimeout) from
-	// registration, while staying inside 800ms from write completion (550ms).
+	// From registration, writeDelay+serviceWork exceeds submitTimeout. From write
+	// completion, serviceWork stays inside submitTimeout.
 	time.Sleep(serviceWork)
 	writePeerOKReply(t, peerFD, submitHdr, sink)
 
