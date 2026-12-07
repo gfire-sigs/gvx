@@ -209,7 +209,7 @@ func configurePacketLinkNIC(s *stack.Stack, chEP *channel.Endpoint, quiesced *at
 		Endpoint: chEP,
 		quiesced: quiesced,
 	}
-	if err := createNamedNICWithMTURange(s, Eth0NICID, Eth0NICName, linkEP, PacketLinkMinMTU, PacketLinkMaxMTU); err != nil {
+	if err := createNamedNICWithMTURange(s, Eth0NICID, Eth0NICName, gateEgress(linkEP, cfg.stackOpts.EgressGate), PacketLinkMinMTU, PacketLinkMaxMTU); err != nil {
 		return err
 	}
 	if !eth0.useSavedAddresses() {

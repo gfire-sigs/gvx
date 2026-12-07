@@ -95,16 +95,23 @@ func TestValidateExternalSyncRejectsOutputWithoutAGate(t *testing.T) {
 	if err := func() error { c := base(); return c.validateExternalSync() }(); err != nil {
 		t.Fatalf("the base configuration: %v", err)
 	}
+	// The link of every network mode has a gate.
+	for _, mode := range []NetworkMode{NetModeNAT, NetModeWireGuard, NetModeLink} {
+		c := base()
+		c.NetworkMode = mode
+		if err := c.validateExternalSync(); err != nil {
+			t.Errorf("network mode %q with ExternalSync: %v", mode, err)
+		}
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
 	for name, change := range map[string]func(*Config){
-		"NAT network":         func(c *Config) { c.NetworkMode = NetModeNAT },
-		"WireGuard network":   func(c *Config) { c.NetworkMode = NetModeWireGuard },
-		"link network":        func(c *Config) { c.NetworkMode = NetModeLink },
 		"published port":      func(c *Config) { c.PortForwards = []PortForward{{}} },
+		"dynamic ports":       func(c *Config) { c.DynamicPorts = true },
+		"dynamic port addrs":  func(c *Config) { c.DynamicPortAddrs = []string{"127.0.0.1"} },
 		"publish all":         func(c *Config) { c.PublishAll = true },
 		"auto publish":        func(c *Config) { c.AutoPublishPorts = true },
 		"unix forward":        func(c *Config) { c.UnixForwards = []UnixForward{{}} },
@@ -441,6 +448,40 @@ func TestSettleEndsWithTheContext(t *testing.T) {
 	}
 }
 
+// TestSettleFlushesTheLinkGate makes sure that the exit status waits for the
+// packets that the gate of eth0 holds.
+func TestSettleFlushesTheLinkGate(t *testing.T) {
+	x := &externalSync{}
+	src := x.gate.NewSource("data")
+	calls := 0
+	idleAtFlush := false
+	x.flushLinks = func(context.Context) error {
+		calls++
+		idleAtFlush = x.gate.Idle()
+		return nil
+	}
+	// The flush of the link gate comes after the wait for the promises. A
+	// flush before it leaves the packets that arrive during the wait.
+	src.Promised(1)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		src.Durable(1)
+	}()
+	if err := x.settle(context.Background()); err != nil || calls != 1 {
+		t.Fatalf("settle = %v with %d flushes of the link gate, want nil and 1", err, calls)
+	}
+	if !idleAtFlush {
+		t.Fatalf("settle flushed the link gate while a promise waited")
+	}
+	flushErr := errors.New("injected flush failure")
+	src.Promised(2)
+	src.Failed(flushErr)
+	x.flushLinks = func(context.Context) error { return x.gate.Err() }
+	if err := x.settle(context.Background()); !errors.Is(err, ErrDurabilityLost) || !errors.Is(err, flushErr) {
+		t.Fatalf("settle after a failed flush of the link gate = %v, want ErrDurabilityLost with the flush error", err)
+	}
+}
+
 // TestSettleOfAClosedSandboxKeepsTheExitStatus closes the gate while a promise
 // waits, as Close does. That is not a lost change, and the exit status of the
 // guest must not leave.
@@ -737,13 +778,13 @@ func TestExternalSyncNewAppliesTheStartupRules(t *testing.T) {
 	cfg.OCILayerTars = [][]byte{layer}
 	cfg.Mounts = []Mount{{Kind: MountVolume, VolumeName: "data", GuestPath: "/mnt", ExternalSync: true}}
 	cfg.Argv = []string{"/bin/volcap"}
-	cfg.NetworkMode = NetModeNAT
+	cfg.WorkspacePath = t.TempDir()
 	sb, err := New(context.Background(), cfg)
 	if err == nil {
 		_ = sb.Close()
 	}
 	if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(fmt.Sprint(err), "ExternalSync") {
-		t.Fatalf("New with ExternalSync and a NAT network = %v, want ErrInvalidConfig that names ExternalSync", err)
+		t.Fatalf("New with ExternalSync and a writable workspace = %v, want ErrInvalidConfig that names ExternalSync", err)
 	}
 }
 
@@ -753,7 +794,19 @@ func TestExternalSyncNewAppliesTheStartupRules(t *testing.T) {
 func TestExternalSyncSurvivesARestore(t *testing.T) {
 	cacheDir := t.TempDir()
 	ckptDir := t.TempDir()
-	r := startExternalSyncGuestWith(t, cacheDir, func(cfg *Config) { cfg.CheckpointDir = ckptDir })
+	host, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	target := fmt.Sprintf("10.0.2.2:%d", host.LocalAddr().(*net.UDPAddr).Port)
+	r := startExternalSyncGuestWith(t, cacheDir, func(cfg *Config) {
+		cfg.CheckpointDir = ckptDir
+		cfg.NetworkMode = NetModeNAT
+	})
+	if r.sb.Stack() != nil {
+		t.Fatalf("Stack() of a sandbox with ExternalSync returned the guest stack, which has no output gate")
+	}
 	r.stdout.waitForSubstring(t, "READY\n", 30*time.Second)
 	r.send(t, "create /mnt/before one")
 	r.stdout.waitForSubstring(t, "READY\nCREATED\n", 30*time.Second)
@@ -771,6 +824,7 @@ func TestExternalSyncSurvivesARestore(t *testing.T) {
 	stdout := newNotifyBuffer()
 	cfg.OCILayerTars = [][]byte{layer}
 	cfg.Mounts = []Mount{{Kind: MountVolume, VolumeName: "data", GuestPath: "/mnt", ExternalSync: true}}
+	cfg.NetworkMode = NetModeNAT
 	cfg.Stdin = stdinR
 	cfg.Stdout = stdout
 	cfg.Stderr = io.Discard
@@ -800,11 +854,28 @@ func TestExternalSyncSurvivesARestore(t *testing.T) {
 	delayed.Promised(1)
 	restored.send(t, "create /mnt/after two")
 	restored.waitHeld(t)
+	// The eth0 link of the restored stack is behind the gate again. The
+	// program prints SENT after its datagram entered the stack, and that
+	// line waits in the gate too, so the test waits a moment for the packet.
+	restored.send(t, "send "+target+" datagram")
+	if err := host.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [64]byte
+	if n, err := host.Read(buf[:]); err == nil {
+		t.Fatalf("while a promise waits the restored sandbox sent the datagram %q", buf[:n])
+	}
 	if got := stdout.String(); got != "" {
 		t.Fatalf("while a promise waits the restored sandbox released %q", got)
 	}
 	delayed.Durable(1)
-	stdout.waitForSubstring(t, "CREATED\n", 30*time.Second)
+	stdout.waitForSubstring(t, "CREATED\nSENT\n", 30*time.Second)
+	if err := host.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := host.Read(buf[:]); err != nil || string(buf[:n]) != "datagram" {
+		t.Fatalf("after the flush the host read (%q, %v), want the datagram", buf[:n], err)
+	}
 	restored.send(t, "quit")
 	select {
 	case <-restored.done:
@@ -813,5 +884,60 @@ func TestExternalSyncSurvivesARestore(t *testing.T) {
 	}
 	if restored.code != 0 || restored.err != nil {
 		t.Fatalf("Run of the restored sandbox = (%d, %v), want (0, nil)", restored.code, restored.err)
+	}
+}
+
+// TestExternalSyncHoldsGuestPacketsUntilTheFlush runs a guest with a NAT
+// network on a volume with ExternalSync. The guest creates a file with a sync
+// call and then sends a datagram to a host socket. While a promise waits, the
+// datagram stays in the gate of eth0. It reaches the host after the durable
+// event.
+func TestExternalSyncHoldsGuestPacketsUntilTheFlush(t *testing.T) {
+	host, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	// The NAT forwarder maps the gateway address to the loopback of the host.
+	target := fmt.Sprintf("10.0.2.2:%d", host.LocalAddr().(*net.UDPAddr).Port)
+	read := func(wait time.Duration) (string, error) {
+		if err := host.SetReadDeadline(time.Now().Add(wait)); err != nil {
+			t.Fatal(err)
+		}
+		var buf [256]byte
+		n, err := host.Read(buf[:])
+		return string(buf[:n]), err
+	}
+
+	r := startExternalSyncGuestWith(t, t.TempDir(), func(cfg *Config) { cfg.NetworkMode = NetModeNAT })
+	r.stdout.waitForSubstring(t, "READY\n", 30*time.Second)
+	// Without a promise the datagram leaves at once.
+	r.send(t, "send "+target+" first")
+	if got, err := read(30 * time.Second); err != nil || got != "first" {
+		t.Fatalf("the host read (%q, %v), want the first datagram", got, err)
+	}
+	r.stdout.waitForSubstring(t, "SENT\n", 30*time.Second)
+
+	delayed := r.sb.extSync.gate.NewSource("delayed")
+	delayed.Promised(1)
+	r.send(t, "create /mnt/file data")
+	r.send(t, "send "+target+" second")
+	r.send(t, "quit")
+	// The guest exits after the send, so the datagram is in the gate now.
+	r.waitGuestExit(t)
+	if got, err := read(200 * time.Millisecond); err == nil {
+		t.Fatalf("while a promise waits the host read the datagram %q", got)
+	}
+	delayed.Durable(1)
+	if got, err := read(30 * time.Second); err != nil || got != "second" {
+		t.Fatalf("after the flush the host read (%q, %v), want the second datagram", got, err)
+	}
+	select {
+	case <-r.done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("Run did not return after the durable event")
+	}
+	if r.code != 0 || r.err != nil {
+		t.Fatalf("Run = (%d, %v), want (0, nil)", r.code, r.err)
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
+	"z.gfire.dev/gvx/pkg/outputgate"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
@@ -456,7 +457,11 @@ func configureNATNIC(s *stack.Stack, nicID tcpip.NICID, ep, peer stack.LinkEndpo
 		nf:           nf,
 		peer:         peer,
 	}
-	if err := createNamedNICWithMTURange(s, nicID, Eth0NICName, linkEP, header.IPv4MinimumMTU, MaxLinkMTU); err != nil {
+	var gate *outputgate.Gate
+	if nf != nil {
+		gate = nf.cfg.Stack.EgressGate
+	}
+	if err := createNamedNICWithMTURange(s, nicID, Eth0NICName, gateEgress(linkEP, gate), header.IPv4MinimumMTU, MaxLinkMTU); err != nil {
 		return err
 	}
 	if !eth0.useSavedAddresses() {

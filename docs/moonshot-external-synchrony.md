@@ -2,7 +2,7 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, and the gates for stdio and the exit status in `pkg/gvx`. The network, control, and `rpcfs` gates are open work, so the option needs a sandbox without them. No code exists for Phase 3.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. Phase 2 has its commit engine in `ext4lite`, its gate in `pkg/outputgate`, the gates for stdio and the exit status in `pkg/gvx`, and the gate of `eth0` in `pkg/netbackend`. The control and `rpcfs` gates are open work, so the option needs a sandbox without them. No code exists for Phase 3.
 
 | Field | Value |
 | :--- | :--- |
@@ -292,10 +292,13 @@ A sandbox uses the option through `Mount.ExternalSync` (`sync=external` in `--mo
 | Device rule of Section 5.5 | Done at startup and at restore. |
 | A canceled run | Done. The gate drops the held output, a guest write that waits for space returns, and `Run` returns the cancel. No output leaves after `Run` returned. |
 | A sandbox that its owner closes while the guest runs | Done. `Run` returns an error in place of the exit status, because the volumes flush only in `Close`. |
-| `eth0` link types, control v2, `rpcfs` | Open. Startup rejects the option with a network mode other than `none`, a control or checkpoint listener, or a served mount. `HandleStream` refuses every request with `UNSUPPORTED`. |
+| `eth0` link types (NAT, WireGuard, packet link) | Done, hold form (`pkg/netbackend/egress_gate.go`). The gate holds 4 MiB of packet data and then drops, as a full transmit queue does. The exit status waits until every promise is durable and the gate is empty. A test with a real guest covers the NAT link, also after a restore, and a test of each link type covers the stack without a guest. |
+| Control v2, `rpcfs` | Open. Startup rejects the option with a control or checkpoint listener, or a served mount. `HandleStream` refuses every request with `UNSUPPORTED`. |
 | Phase 3 channels | Startup rejects the option with published ports, unix forwards, extensions, a mount attachment to the running sandbox, a writable workspace or bind mount, or a writable `hostfs` volume. |
 
 The tests delay a flush with a second source of the gate, not with a slow host file. No test fills the queue of a real guest and then cancels the run. A test of the writer alone covers that wait.
+
+`Sandbox.Stack` returns nil for a sandbox with the option. A connection that an embedder opens into the guest through the stack does not cross `eth0`, so it has no gate.
 
 The debug log of the Sentry (`Config.DebugLog`, `GVX_DEBUG_LOG`) and the system call trace (`GVX_STRACE`) are not behind the gate. They are tools of the operator. Do not send them to an observer that acts on them.
 

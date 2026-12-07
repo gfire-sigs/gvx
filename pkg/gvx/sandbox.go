@@ -841,7 +841,14 @@ func (s *Sandbox) LockdownStatus() hostlockdown.Status {
 }
 
 // Stack returns the Sandbox's pure-Go Netstack instance.
+//
+// It returns nil for a sandbox with an ExternalSync volume. A connection that
+// the caller opens into the guest through the stack does not cross eth0, so
+// the data that the guest sends on it has no output gate.
 func (s *Sandbox) Stack() *stack.Stack {
+	if s.extSync != nil {
+		return nil
+	}
 	return s.netStack
 }
 

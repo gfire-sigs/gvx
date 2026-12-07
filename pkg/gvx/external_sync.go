@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/outputgate"
 )
 
@@ -65,10 +66,11 @@ func (c *Config) validateExternalSync() error {
 	reject := func(what string) error {
 		return fmt.Errorf("%w: a volume mount with ExternalSync cannot be combined with %s, because that output has no gate yet", ErrInvalidConfig, what)
 	}
+	// The packets that the guest sends on eth0 pass the gate of the link in
+	// every network mode. A published port connects a host socket to a guest
+	// socket without eth0, so it has no gate.
 	switch {
-	case c.NetworkMode != NetModeNone:
-		return reject(fmt.Sprintf("NetworkMode %q (use %q)", c.NetworkMode, NetModeNone))
-	case len(c.PortForwards) > 0 || c.PublishAll || c.AutoPublishPorts:
+	case len(c.PortForwards) > 0 || c.PublishAll || c.AutoPublishPorts || c.DynamicPorts || len(c.DynamicPortAddrs) > 0:
 		return reject("published ports")
 	case len(c.UnixForwards) > 0:
 		return reject("UnixForwards")
@@ -98,6 +100,9 @@ func (c *Config) validateExternalSync() error {
 type externalSync struct {
 	gate outputgate.Gate
 
+	// flushLinks waits until the gate of the eth0 link holds no packet.
+	flushLinks func(context.Context) error
+
 	mu      sync.Mutex
 	writers []*gatedWriter
 	images  []syncImage
@@ -121,6 +126,9 @@ type syncImage struct {
 // guest.
 func newExternalSync(s *Sandbox) *externalSync {
 	x := &externalSync{}
+	x.flushLinks = func(ctx context.Context) error {
+		return netbackend.FlushEgress(ctx, s.netStack)
+	}
 	x.gate.OnFailure(func(err error) {
 		x.lost.Store(&err)
 		s.killGuestForLostDurability()
@@ -240,6 +248,11 @@ func (x *externalSync) stop() {
 // ErrDurabilityLost when a volume lost a change, and nil for a canceled run
 // after it dropped the held output.
 func (x *externalSync) settle(ctx context.Context) error {
+	// The guest is gone, so no new promise arrives. After this wait the gate
+	// holds an output only until its queue sent it.
+	if err := x.gate.WaitNow(ctx); err != nil {
+		return x.settleError(ctx, err)
+	}
 	x.mu.Lock()
 	writers := append([]*gatedWriter(nil), x.writers...)
 	x.mu.Unlock()
@@ -248,8 +261,13 @@ func (x *externalSync) settle(ctx context.Context) error {
 			return x.settleError(ctx, err)
 		}
 	}
-	if err := x.gate.WaitNow(ctx); err != nil {
-		return x.settleError(ctx, err)
+	if x.flushLinks != nil {
+		// The last packets of the guest leave before the exit status. A
+		// packet that the stack sends later finds no promise and an empty
+		// queue, so it leaves at once.
+		if err := x.flushLinks(ctx); err != nil {
+			return x.settleError(ctx, err)
+		}
 	}
 	return nil
 }

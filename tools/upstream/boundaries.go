@@ -295,7 +295,7 @@ var boundaryRules = []importRule{
 		pkg:               "pkg/netbackend",
 		tier:              Tier1Additive,
 		subtree:           true,
-		allowed:           []string{"pkg/state", "pkg/tcpip/*"},
+		allowed:           []string{"pkg/outputgate", "pkg/state", "pkg/tcpip/*"},
 		forbidden:         append([]string{pkgSentryAll, "pkg/gvx/*", "pkg/oci/*", "pkg/hostlockdown/*"}, runtimeOuterBans...),
 		forbiddenExcept:   []string{"pkg/gvx/tuning"},
 		forbiddenLiterals: []string{winHvDLL},
