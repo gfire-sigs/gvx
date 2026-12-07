@@ -426,10 +426,11 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		reg = r.registry
 	}
 	// Each parked wait runs one watcher goroutine. Past maxFutexWatchers the
-	// wait fails as a Linux futex wait fails to allocate its data.
+	// wait fails as a Linux futex wait fails to allocate its data. The
+	// waiters are already queued, so a FUTEX_WAKE may have consumed one of
+	// them. UnwindFutexWaitv then completes req as woken, and no wake is lost.
 	if !reg.tryReserveFutexWatcher() {
-		res := Result{Err: linuxerr.ENOMEM}
-		return req.unwindFutexWait(ctx, fm, target, waiters, &res)
+		return req.UnwindFutexWaitv(ctx, fm, target, waiters, Result{Err: linuxerr.ENOMEM})
 	}
 	r.setFutexWatch(req, ws, false)
 	if !req.tryWaitFromIssuing() {

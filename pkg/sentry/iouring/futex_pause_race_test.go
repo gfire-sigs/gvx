@@ -343,8 +343,9 @@ func TestQuiescePausesLinkedFutexWaitParkedDuringGoroutineWait(t *testing.T) {
 }
 
 // TestFutexWatchersAreCapped fills the futex watcher budget of a sandbox. A
-// further FUTEX_WAIT must complete with ENOMEM and leave no queued waiter.
-// Below the cap, a wait parks one watcher and returns it after the wake.
+// further FUTEX_WAIT must complete with ENOMEM and leave no queued waiter,
+// unless a wake already reached it. A second sandbox keeps its own budget:
+// a wait there parks one watcher and returns it after the wake.
 func TestFutexWatchersAreCapped(t *testing.T) {
 	f := newFutexRaceFixture(t, "iouring-futex-watcher-cap", 0x8401)
 	f.reg.futexWatchers.Store(maxFutexWatchers)
@@ -371,7 +372,29 @@ func TestFutexWatchersAreCapped(t *testing.T) {
 		t.Fatalf("futexWatchers after ENOMEM = %d, want %d", got, maxFutexWatchers)
 	}
 
+	// A FUTEX_WAKE that lands between WaitPrepare and the cap check consumes
+	// the queued waiter. The wait must complete as woken, not with ENOMEM,
+	// or the wake is lost.
+	h := newFutexRaceFixture(t, "iouring-futex-watcher-cap-woken", 0x8403)
+	h.reg.futexWatchers.Store(maxFutexWatchers)
+	w = futex.NewWaiter()
+	if err := h.fm.WaitPrepare(w, h.target, h.addr, true, 5, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+		t.Fatalf("WaitPrepare: %v", err)
+	}
+	if n, err := h.fm.Wake(h.target, h.addr, true, linux.FUTEX_BITSET_MATCH_ANY, 1); err != nil || n != 1 {
+		t.Fatalf("FUTEX_WAKE before the cap check = (%d, %v), want (1, nil)", n, err)
+	}
+	h.req.ParkFutexWait(supervisorContext(h.r.k), false, h.fm, h.target, []*futex.Waiter{w}, false)
+	h.reg.pool.waitIdle(blocker{})
+	if cqe := h.view.readCQE(0); h.view.loadWord(h.params.CqOff.Tail) != 1 || cqe.UserData != 0x8403 || cqe.Res != 0 {
+		t.Fatalf("CQE of a woken wait at the watcher cap = %+v, want Res 0", cqe)
+	}
+
+	// Each sandbox has its own budget: g parks while f's sandbox is full.
 	g := newFutexRaceFixture(t, "iouring-futex-watcher-below-cap", 0x8402)
+	if g.reg == f.reg {
+		t.Fatal("fixtures share a Registry, want two sandboxes")
+	}
 	w = futex.NewWaiter()
 	if err := g.fm.WaitPrepare(w, g.target, g.addr, true, 5, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
 		t.Fatalf("WaitPrepare: %v", err)
