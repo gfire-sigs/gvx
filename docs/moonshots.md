@@ -1,6 +1,6 @@
 # Research Proposal: GPU Acceleration for Browser and GUI Guests
 
-This document outlines the architecture for giving Linux browser and GUI guests access to the host GPU on macOS and Windows. The design comprises three layers: unmodified Mesa drivers inside the guest, a virtual DRM render node inside the Sentry, and a confined host renderer process. The repository implements the Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `rungvx run -gpu=virgl`) inside the optional `ext/` submodule behind `-tags ext_gpu`; Windows support and Phase 3 remain proposals.
+Linux browser and GUI guests access the host GPU through three layers: unmodified Mesa drivers inside the guest, a virtual DRM render node inside the Sentry, and a confined host renderer process. The repository implements the Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `rungvx run -gpu=virgl`) inside the optional `ext/` submodule behind `-tags ext_gpu`; Windows support and Phase 3 remain proposals.
 
 | Field | Value |
 | :--- | :--- |
@@ -22,15 +22,15 @@ Execution proceeds strictly in phases; each phase begins only after the precedin
 
 ## 1. Scope and Objectives
 
-Target workloads are Chromium-based browsers, browser automation frameworks (Playwright and Puppeteer), and Electron applications. Because Chromium deprecates automatic WebGL fallback to CPU SwiftShader (requiring `--enable-unsafe-swiftshader` when no GPU exists), hardware acceleration becomes essential for WebGL and GPU-composited workloads.
+Target workloads are Chromium-based browsers, browser automation frameworks (Playwright and Puppeteer), and Electron applications. Chromium deprecates automatic WebGL fallback to CPU SwiftShader and requires `--enable-unsafe-swiftshader` when no GPU exists.
 
 | Objective | Requirement |
 | :--- | :--- |
-| G1 | Headless Chromium renders WebGL and compositing on the host GPU on macOS and Windows. |
-| G2 | The `rungvx` binary remains pure Go (`CGO_ENABLED=0`) without linking host C graphics libraries. |
-| G3 | GPU access is strictly opt-in; default sandboxes retain their existing security posture. |
-| G4 | Guests run unmodified distribution packages (Mesa, Chromium, Electron). |
-| G5 | A subsequent phase presents guest windows on the host desktop if user demand warrants it. |
+| Headless rendering | Headless Chromium renders WebGL and compositing on the host GPU on macOS and Windows. |
+| Pure-Go runtime | The `rungvx` binary remains pure Go (`CGO_ENABLED=0`) without linking host C graphics libraries. |
+| Opt-in isolation | GPU access is strictly opt-in; default sandboxes retain their existing security posture. |
+| Unmodified guests | Guests run unmodified distribution packages (Mesa, Chromium, Electron). |
+| Desktop display | A subsequent phase presents guest windows on the host desktop if user demand warrants it. |
 
 Out of scope: GPU machine-learning compute (CUDA, ROCm, Metal compute), hardware video codecs, native macOS/Windows guest apps, and full Linux desktop session managers.
 
@@ -42,17 +42,15 @@ Linux guest browsers are ELF64 binaries served by the Sentry; they cannot `dlope
 
 ### 2.1 Current Evidence in `gvx`
 
-The repository contains no end-to-end test for Chromium, Playwright, Puppeteer, or Electron. Their behavior under software rendering on each backend is therefore unknown and must be measured before evaluating GPU speedups.
+Opt-in `ext/e2e/` gates cover Chromium, Playwright, and Electron under software rendering. Browser benchmarks measure startup, tab creation, and SwiftShader CPU time before GPU changes.
 
 | Aspect | Current Repository State |
 | :--- | :--- |
-| Browser or Electron `e2e/` gate | None. |
+| Browser or Electron `e2e/` gate | `ext/e2e/gate_browser_test.go` covers Chromium, Playwright, and Electron; `ext/e2e/bench_browser_e2e_test.go` provides benchmarks. |
 | `/dev/shm` | Mounted as `tmpfs` with no fixed size limit (inherits Linux's 50% of host RAM default). |
 | Registered guest devices | `memdev`, `/dev/kmsg`, `ttydev`, `/dev/fuse`, and `tundev` (`nvproxy`, `rdmaproxy`, `tpuproxy` exist in upstream code but are unregistered). |
-| DRM device (`/dev/dri/*`) | None. |
+| DRM device (`/dev/dri/*`) | Tagged GPU extension builds register `/dev/dri/renderD128`; default builds register no DRM device. |
 | `fork` + `exec` cost on Windows `systrap` | 6.4 ms (`amd64`) and 22 ms (`arm64`) on hosted runners ([`systrap-windows.md`](systrap-windows.md#39-cross-backend-micro-benchmarks-and-spin-windows)). |
-
-Because Chromium forks separate renderer and GPU utility processes, Windows `systrap` process-creation latency will likely affect tab startup time (inference; to be measured in Phase 0).
 
 ---
 
@@ -67,7 +65,7 @@ Four existing systems illustrate relevant command-stream translation and confine
 | `crosvm` | Linux | Mesa `virgl`, `venus`, cross-domain | Confined `virglrenderer` process | Demonstrates renderer confinement and Wayland forwarding (`sommelier`). |
 | WSLg | Windows | Mesa `d3d12` | DirectX 12 via `/dev/dxg` (`dxgkrnl`) | Requires `D3DKMT` calls through `win32k`, which conflict with `gvx`'s Sentry lockdown (inference). |
 
-No production Windows product is known to ship `virglrenderer` over ANGLE on Direct3D 11; Phase 1 must verify that stack experimentally before Phase 2 commits to it.
+Phase 1 must verify `virglrenderer` over ANGLE on Direct3D 11 experimentally before Phase 2 commits to it.
 
 ---
 
@@ -96,15 +94,15 @@ The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128
 | Component | Location | Responsibility |
 | :--- | :--- | :--- |
 | Guest driver | Unmodified image (`libgl1-mesa-dri`, `mesa-vulkan-drivers`) | Encodes OpenGL ES or Vulkan calls into `virgl` or `venus` streams. |
-| Virtual render node | `pkg/sentry/devices/virtgpu` (proposed) | Registers DRM major `226` (minor >= `128`), serves 28 DRM and `virtio-gpu` ioctls, owns GEM handles, dma-buf PRIME FDs, and `sync_file` fences. |
+| Virtual render node | `ext/extensions/gpu/virtgpu` (macOS; Windows proposed) | Registers DRM major `226` (minor >= `128`), serves 28 DRM and `virtio-gpu` ioctls, owns GEM handles, dma-buf PRIME FDs, and `sync_file` fences. |
 | Device enumeration | Sentry `sysfs` and `devtmpfs` | Populates `/sys/class/drm` and `/sys/dev/char/226:*` required by `libdrm`. |
-| Blob memory adapter | Per-backend `memmap.File` (proposed) | Imports renderer shared sections into `hvf`, `whpx`, or `systrap` guest address spaces. |
-| Host renderer | Separate C/cgo binary (proposed) | Runs `virglrenderer` with ANGLE/Metal, ANGLE/D3D11, MoltenVK, or host Vulkan inside OS confinement. |
-| IPC transport | Dedicated Tier 1 package (proposed) | Shared-memory command ring and event pair carrying commands, fences, and resource metadata. |
+| Blob memory adapter | `pkg/gvx/shm` (`hvf` implemented; other backends proposed) | Imports renderer shared sections into `hvf`, `whpx`, or `systrap` guest address spaces. |
+| Host renderer | `ext/workers/gpu-renderer` (macOS; Windows proposed) | Runs `virglrenderer` with ANGLE/Metal, ANGLE/D3D11, MoltenVK, or host Vulkan inside OS confinement. |
+| IPC transport | `ext/extensions/gpu/client` and `pkg/gvx/shm` (macOS; Windows proposed) | Shared-memory command ring and event pair carrying commands, fences, and resource metadata. |
 
 ### 5.2 Guest DRM Surface
 
-An earlier draft estimated ~10 ioctls; actual Mesa requirements encompass 28 ioctls plus two new file types (`dma-buf` and `sync_file`) and `sysfs` entries:
+Mesa requires 28 ioctls plus two file types (`dma-buf` and `sync_file`) and `sysfs` entries:
 
 | Group | Requests | Purpose |
 | :--- | :--- | :--- |
@@ -177,7 +175,7 @@ Adding a C renderer that parses guest command streams and calls host GPU drivers
 
 ### 8.3 Phase 2: Virtual Render Node and Confined Renderer
 
-1. Implement `pkg/sentry/devices/virtgpu`, `sysfs` DRM entries, IPC ring, and the separate renderer binary.
+1. Implement `ext/extensions/gpu/virtgpu`, `sysfs` DRM entries, IPC ring, and the separate renderer binary.
 2. Launch and confine the renderer prior to `hostlockdown.Apply()`, with negative confinement tests.
 3. Enforce resource caps and fence timeouts; add blob resources before testing `venus` (MoltenVK and host Vulkan).
 4. Ship the renderer as a separate archive; gate Windows CI on WARP and verify macOS manually on physical hardware.

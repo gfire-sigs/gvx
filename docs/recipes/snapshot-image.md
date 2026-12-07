@@ -21,7 +21,7 @@ UID `65532` owns the three paths and runs `rungvx`. The restore reads the cache 
 
 ## 2. Building and Running an Image
 
-This procedure builds a snapshot image of a web server that listens on guest port `8080`. It requires Go, Docker, and a `linux/amd64` or `linux/arm64` host of the same kind as the hosts that will run the image.
+This snapshot image serves HTTP on guest port `8080`. Building it requires Go, Docker, and a `linux/amd64` or `linux/arm64` host of the same kind as the hosts that will run the image.
 
 1. Build a static `rungvx` and the builder from the repository root.
 
@@ -104,8 +104,6 @@ A published port accepts host connections before the guest listens. For this rea
 | CPU count | The restore host must have at least `-cpus` CPUs. |
 | Layers and mounts | Layer digests, mounts, and the network mode must equal the values of the warm-up boot. |
 | Connections | The guest listeners survive. The application must open its connections to other hosts again. |
-
-A portable CPU profile will relax the CPU feature limit (issue `#300`). Until then, a bundle from a newer CPU model can fail on an older model.
 
 ## 6. Container Settings
 

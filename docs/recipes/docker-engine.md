@@ -24,7 +24,7 @@ By default, host self-lockdown blocks new socket binds after startup. `--auto-pu
 
 ## 2. Starting Docker Engine
 
-This procedure starts `dockerd` inside `gvx` and attaches the host `docker` CLI without a local Docker daemon. It requires `rungvx` (see [`../../README.md`](../../README.md#install)) and the `docker` CLI on macOS, Linux, or Windows.
+Starting `dockerd` requires `rungvx` (see [`../../README.md`](../../README.md#install)) and the `docker` CLI on macOS, Linux, or Windows. The host CLI needs no local Docker daemon.
 
 **Windows PowerShell notes**: Create the socket directory with `mkdir $HOME\.gvx -Force`. Create the context with `docker context create gvx --docker "host=unix://$($HOME -replace '\\','/')/.gvx/docker.sock"`. Using `unix://` on Windows requires Docker CLI 29 or newer; earlier releases require `-p 127.0.0.1:2375:unix:/var/run/docker.sock` and `host=tcp://127.0.0.1:2375`.
 
@@ -155,8 +155,6 @@ If only `dockerd` pulls from a private registry, steps 2 through 4 are unnecessa
 
 ## 7. Reference and Known Limits
 
-This section documents storage options, known limits, security properties, and measured container resource controls.
-
 ### 7.1 Storage Options
 
 `dockerd` supports three backing stores under `gvx`, all compatible with Docker's `overlayfs` driver. Times below reflect single runs on an Apple M1 host using `hvf`.
@@ -172,7 +170,7 @@ Prefer an `ext4lite` volume unless you need direct inspection of host files. Res
 
 ### 7.2 Known Limits
 
-This table summarizes practical Docker Engine boundaries inside `gvx`; see [`../compatibility.md`](../compatibility.md) for host-wide limits.
+See [`../compatibility.md`](../compatibility.md) for host-wide limits.
 
 | Limit | Observed Effect |
 | :--- | :--- |

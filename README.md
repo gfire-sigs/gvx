@@ -122,7 +122,7 @@ For full container orchestration workflows, see the [Docker Engine (`docker:dind
 - **Single-file volumes and safe bind mounts**: Persists container state in journaled `.ext4` files (`ext4lite`) and anchors bind mounts (`hostfs`) to a pinned `os.Root` handle that blocks symlink escape.
 - **Driverless networking**: Provides outbound NAT (`-net=nat`), static and dynamic loopback port forwarding (`-p`, `--auto-publish`), NAT firewall policies, and an in-memory WireGuard tunnel (`-net=wg`) without TUN drivers.
 - **Live control and checkpointing**: Supports `exec`, `cp`, `export`, `stats`, live resource updates, and stop/live checkpoint and restore over `gvx-ctrl/2`.
-- **Verified real-world workloads**: Automated CI gates verify Alpine, `nginx`, Python 3.12, Node.js 22 (V8), OpenJDK 21 (HotSpot), Git, `docker:dind`, and single-node or multi-node `k3s` with Flannel or Calico.
+- **Verified workloads**: Automated CI gates verify Alpine, `nginx`, Python 3.12, Node.js 22 (V8), OpenJDK 21 (HotSpot), Git, `docker:dind`, and single-node or multi-node `k3s` with Flannel or Calico.
 - **Mobile and optional extensions**: Ships `gvx-android.aar` for `android/arm64` apps and isolates optional extensions such as macOS headless GPU rendering (`-tags ext_gpu`, `-gpu=venus` and `-gpu=virgl`) in the nested `ext/` submodule.
 
 ### How It Works
@@ -223,6 +223,7 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 | [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | Component specs under `docs/components/` (`hypervisors`, `ext4lite`, `hostfs`, `netbackend`, `oci`, `hostlockdown`, `android`) |
 | [`docs/recipes/snapshot-image.md`](docs/recipes/snapshot-image.md): Pre-warmed snapshot container images | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
 | [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | |
+| | [GPU renderer](ext/workers/gpu-renderer/README.md): macOS build, confinement, and patch contracts |
 
 ## Development and Contributing
 

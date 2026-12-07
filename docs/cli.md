@@ -266,8 +266,6 @@ Durations follow Go syntax (`250ms`, `30s`); sizes accept byte counts or binary 
 
 ## 4. Operational Semantics of `run`
 
-This section defines how `rungvx run` resolves commands, users, mounts, resource limits, networking, certificates, checkpoints, and control operations.
-
 ### 4.1 Command and Environment
 
 Guest `argv` concatenates `Entrypoint` and `Cmd`, with CLI flags overriding image defaults. Passing `--entrypoint` discards image `Cmd`, matching Docker. Environment variables apply in order: image `Env`, `--env-file`, then `-e`. Default `PATH`, `HOME`, and `HOSTNAME` populate when absent, and `-t` adds `TERM=xterm`.
@@ -560,8 +558,6 @@ Activate shell completions with one of the commands below.
 ---
 
 ## 7. Summary of Differences from Docker
-
-This table summarizes places where `rungvx`'s single-process design intentionally differs from Docker.
 
 | Docker Feature | `rungvx` Behavior |
 | :--- | :--- |

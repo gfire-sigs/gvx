@@ -1,6 +1,6 @@
 # Single-File Journaled Volume Driver: `ext4lite`
 
-This specification describes `pkg/sentry/fsimpl/ext4lite`, the pure-Go VFS2 driver backing named volumes (`-v name:/path`), `-rootfs-volume`, and copy-on-write overlays (`--mount type=overlay`). Each volume resides in a single host `.ext4` file opened prior to `hostlockdown.Apply()`.
+`pkg/sentry/fsimpl/ext4lite` is the pure-Go VFS2 driver backing named volumes (`-v name:/path`), `-rootfs-volume`, and copy-on-write overlays (`--mount type=overlay`). Each volume resides in a single host `.ext4` file opened prior to `hostlockdown.Apply()`.
 
 ---
 
@@ -84,8 +84,6 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 ---
 
 ## 5. Implementation Map
-
-This table maps the `ext4lite` package files and test suites.
 
 | Files in `pkg/sentry/fsimpl/ext4lite/` | Role |
 | :--- | :--- |
