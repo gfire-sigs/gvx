@@ -8,7 +8,7 @@ Durations follow Go syntax (`250ms`, `30s`); sizes accept byte counts or binary 
 
 ## 1. Setting a Tunable
 
-Set tunables through `--tune` flags, a `--tune-file` document, or `gvx.Config.Tuning`. Each setting is validated when it is set.
+Set tunables through `--tune` flags, a `--tune-file` document, or `gvx.Config.Tuning`. `gvx` validates each setting immediately.
 
 1. Run `rungvx tune list` to list every key, default, and range.
 2. Pass `--tune net.nat.mtu=9000` (repeatable) or `--tune-file FILE` with JSON.
@@ -18,7 +18,7 @@ Set tunables through `--tune` flags, a `--tune-file` document, or `gvx.Config.Tu
 
 ## 2. Reference Table
 
-`TestDocsMatchRegistry` in `pkg/gvx/tuning` checks that the table below equals the registry. After editing `pkg/gvx/tuning`, regenerate the table with `go test ./pkg/gvx/tuning -run TestDocsMatchRegistry -update`.
+`TestDocsMatchRegistry` in `pkg/gvx/tuning` verifies that the table below matches the registry. After editing `pkg/gvx/tuning`, regenerate the table with `go test ./pkg/gvx/tuning -run TestDocsMatchRegistry -update`.
 
 <!-- tuning:begin -->
 | Key | Type | Default | Range | Unit | Description |

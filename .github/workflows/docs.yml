@@ -11,7 +11,7 @@ on:
 
 concurrency:
   group: docs-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
           for test in TestDocsNameEveryRegisteredCommand TestDocsNameEveryRunFlag TestDocsFlagDestinationsOfSingleFieldRows; do
             grep -qx "${test}" <<< "${listed}" || { echo "./pkg/rungvx lacks the test ${test}; update this step"; exit 1; }
           done
-          # grep reads its input to the end, so go test never writes into a closed pipe.
-          go test -list 'TestDocs' ./pkg/gvx/tuning/ | grep -x 'TestDocsMatchRegistry' > /dev/null ||
+          tuning_listed="$(go test -list 'TestDocs' ./pkg/gvx/tuning/)"
+          grep -qx 'TestDocsMatchRegistry' <<< "${tuning_listed}" ||
             { echo "./pkg/gvx/tuning lacks the test TestDocsMatchRegistry; update this step"; exit 1; }
-          go test ./pkg/rungvx/ ./pkg/gvx/tuning/ -run 'TestDocs' -count=1
+          go test -count=1 -run '^TestDocs' ./pkg/rungvx/ ./pkg/gvx/tuning/

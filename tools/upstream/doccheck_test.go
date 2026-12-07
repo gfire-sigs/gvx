@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -697,8 +698,9 @@ func TestCheckDocReferencesIgnoresTheRootCloneOfTheUpstreamRepository(t *testing
 
 func TestCheckDocReferencesReportsAMissingFileWhoseNameStartsWithACapital(t *testing.T) {
 	root := t.TempDir()
-	writeTestFile(t, root, "docs/caps.md", "`android/sample/AndroidManifest.xml` is missing, `pkg/real/CAPS.md` exists, and `pkg/gvx/New` names a symbol.\n")
+	writeTestFile(t, root, "docs/caps.md", "`android/sample/AndroidManifest.xml` is missing, `pkg/real/CAPS.md` exists, `pkg/gvx/New` names a symbol, and `pkg/deleted/New` lacks its dir.\n")
 	writeTestFile(t, root, "pkg/real/CAPS.md", "# Caps\n")
+	writeTestFile(t, root, "pkg/gvx/doc.go", "package gvx\n")
 
 	got, err := CheckDocReferences(root)
 	if err != nil {
@@ -706,6 +708,7 @@ func TestCheckDocReferencesReportsAMissingFileWhoseNameStartsWithACapital(t *tes
 	}
 	want := []DocReferenceViolation{
 		{File: "docs/caps.md", Line: 1, Message: "repository path android/sample/AndroidManifest.xml does not exist"},
+		{File: "docs/caps.md", Line: 1, Message: "repository path pkg/deleted/New does not exist"},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("CheckDocReferences =\n%v\nwant\n%v", got, want)
@@ -722,5 +725,77 @@ func TestCheckDocReferencesTreatsAnIndentedFenceMarkerAsCode(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Fatalf("CheckDocReferences reported valid Markdown:\n%v", got)
+	}
+}
+
+func TestCheckDocReferencesHandlesBackslashCodeSpansDiffFencesParentEscapesAndColumns(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "pkg/alpha/a.go", "package alpha\n")
+	writeTestFile(t, root, "pkg/beta/b.go", "package beta\n")
+	writeTestFile(t, root, "docs/peer.md", "# Peer\n")
+	writeTestFile(t, root, "docs/edge.md", strings.Join([]string{
+		"Windows path `C:\\dir\\` precedes [broken](gone.md).",
+		"",
+		"10. ```diff",
+		"    - ```",
+		"    [inside](gone.md)",
+		"    ```",
+		"",
+		"Escape [outside](../../outside.md) and wrong case [peer](Peer.md).",
+		"",
+		"| Flag | Notes | Registered in `pkg/alpha` |",
+		"| :--- | :--- | :--- |",
+		"| `--platform=linux/ARCH` | Uses `b.go` | `a.go` |",
+		"| `--missing` |ok | `missing.go` |",
+		"",
+		"<!-- toc:begin -->",
+		"- [Missing End](#missing-end)",
+		"",
+		"## Missing End",
+	}, "\n"))
+
+	got, err := CheckDocReferences(root + string(filepath.Separator))
+	if err != nil {
+		t.Fatalf("CheckDocReferences: %v", err)
+	}
+	want := []DocReferenceViolation{
+		{File: "docs/edge.md", Line: 1, Message: "link target gone.md does not exist"},
+		{File: "docs/edge.md", Line: 8, Message: "link target ../../outside.md does not exist"},
+		{File: "docs/edge.md", Line: 8, Message: "link target Peer.md does not exist"},
+		{File: "docs/edge.md", Line: 13, Message: "repository path pkg/alpha/missing.go does not exist"},
+		{File: "docs/edge.md", Line: 15, Message: "an unclosed <!-- toc:begin --> marker lacks a matching <!-- toc:end -->"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("CheckDocReferences =\n%v\nwant\n%v", got, want)
+	}
+}
+
+func TestCheckEnvVarDocsASTAndShellEdgeCases(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "docs/environment.md", strings.Join([]string{
+		"# Environment Variables",
+		"",
+		"```markdown",
+		"| `GVX_EXAMPLE_IN_FENCE` | Ignored | Off | `pkg/gone/x.go` |",
+		"```",
+		"",
+		"| Variable | Effect | Default | Source |",
+		"| :--- | :--- | :--- | :--- |",
+		"| `GVX_REAL` | Real variable. | Off | `pkg/foo/a.go`, `pkg/bar/b.go`, `scripts/check.sh` |",
+	}, "\n"))
+	writeTestFile(t, root, "pkg/foo/a.go", "package foo\n\ntype envKey string\n\nconst Key envKey = \"GVX_REAL\"\n")
+	writeTestFile(t, root, "pkg/foo/z_test.go", "package foo_test\n\nimport \"os\"\n\nvar _ = os.Getenv(\"PATH\")\n")
+	writeTestFile(t, root, "pkg/bar/b.go", "package bar\n\nimport (\n\t\"os\"\n\tf \"example.com/repo/pkg/foo\"\n)\n\nvar _ = os.Getenv(f.Key)\n")
+	writeTestFile(t, root, "pkg/bar/local.go", "package bar\n\nimport \"os\"\n\nfunc helper() string {\n\tkey := \"GVX_LOCAL_ONLY\"\n\treturn os.Getenv(key)\n}\n")
+	writeTestFile(t, root, "scripts/check.sh", "case \"$p\" in /*) : ;; esac\nx=${y#*/}\nif [ \"${#GVX_REAL}\" -gt 0 ]; then :; fi\n")
+	writeTestFile(t, root, "vendor/lib/v.go", "package lib\n\nimport \"os\"\n\nvar _ = os.Getenv(\"GVX_VENDORED\")\n")
+	writeTestFile(t, root, "build/gpu/tool.sh", "echo \"$GVX_BUILD_ARTIFACT\"\n")
+
+	got, err := CheckEnvVarDocs(root + string(filepath.Separator))
+	if err != nil {
+		t.Fatalf("CheckEnvVarDocs: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("CheckEnvVarDocs unexpected violations:\n%v", got)
 	}
 }

@@ -3,8 +3,10 @@ package rungvx
 import (
 	"flag"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -52,7 +54,14 @@ func specPage(t *testing.T) string {
 // specSection returns the text of the page from heading up to the next heading of level 2 or 3.
 func specSection(t *testing.T, page, heading string) string {
 	t.Helper()
-	start := strings.Index(page, heading)
+	start := -1
+	if strings.HasPrefix(page, heading+"\n") || page == heading {
+		start = 0
+	} else if idx := strings.Index(page, "\n"+heading+"\n"); idx >= 0 {
+		start = idx + 1
+	} else if strings.HasSuffix(page, "\n"+heading) {
+		start = len(page) - len(heading)
+	}
 	if start < 0 {
 		t.Fatalf("%s lacks the heading %q", cliSpecPath, heading)
 	}
@@ -63,6 +72,30 @@ func specSection(t *testing.T, page, heading string) string {
 	return rest
 }
 
+// splitTableCells splits a Markdown table row on unescaped pipe delimiters.
+func splitTableCells(line string) []string {
+	trimmed := strings.TrimSpace(line)
+	trimmed = strings.TrimPrefix(trimmed, "|")
+	trimmed = strings.TrimSuffix(trimmed, "|")
+	var cells []string
+	var cur strings.Builder
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == '\\' && i+1 < len(trimmed) && trimmed[i+1] == '|' {
+			cur.WriteString(`\|`)
+			i++
+			continue
+		}
+		if trimmed[i] == '|' {
+			cells = append(cells, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(trimmed[i])
+	}
+	cells = append(cells, strings.TrimSpace(cur.String()))
+	return cells
+}
+
 // specTable returns the rows of the table in section. Each row holds its cells without the pipes.
 func specTable(t *testing.T, section string) [][]string {
 	t.Helper()
@@ -71,10 +104,7 @@ func specTable(t *testing.T, section string) [][]string {
 		if !strings.HasPrefix(line, "| `") {
 			continue
 		}
-		cells := strings.Split(strings.Trim(line, "| "), "|")
-		for i := range cells {
-			cells[i] = strings.TrimSpace(cells[i])
-		}
+		cells := splitTableCells(line)
 		if len(cells) < 3 {
 			t.Errorf("%s has a table row with %d cells, want at least three: %q", cliSpecPath, len(cells), line)
 			continue
@@ -131,21 +161,12 @@ func reportNameDiff(t *testing.T, got, want []string, what string) {
 
 // configFieldExists reports whether path names a field of gvx.Config or of one of its sub-structures.
 func configFieldExists(path string) bool {
-	t := reflect.TypeOf(gvx.Config{})
-	for _, part := range strings.Split(path, ".") {
-		if t.Kind() != reflect.Struct {
-			return false
-		}
-		field, ok := t.FieldByName(part)
-		if !ok {
-			return false
-		}
-		t = field.Type
-	}
-	return true
+	_, _, ok := configFieldIndex(path)
+	return ok
 }
 
-// packageFiles returns the parsed sources of this package by file name, without test files.
+// packageFiles returns the parsed non-test sources of this package matching the current build
+// target, keyed by file name.
 func packageFiles(t *testing.T) map[string]*ast.File {
 	t.Helper()
 	sources, err := filepath.Glob("*.go")
@@ -156,6 +177,13 @@ func packageFiles(t *testing.T) map[string]*ast.File {
 	fset := token.NewFileSet()
 	for _, source := range sources {
 		if strings.HasSuffix(source, "_test.go") {
+			continue
+		}
+		match, err := build.Default.MatchFile(".", source)
+		if err != nil {
+			t.Fatalf("match build constraints %s: %v", source, err)
+		}
+		if !match {
 			continue
 		}
 		file, err := parser.ParseFile(fset, source, nil, 0)
@@ -186,7 +214,8 @@ func rowFile(t *testing.T, files map[string]*ast.File, row, name string) *ast.Fi
 // field of its register call names or calls.
 func registeredRunFunctions(files map[string]*ast.File) map[string][]string {
 	result := map[string][]string{}
-	for _, file := range files {
+	for _, fileName := range slices.Sorted(maps.Keys(files)) {
+		file := files[fileName]
 		ast.Inspect(file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok || identName(call.Fun) != "register" || len(call.Args) != 1 {
@@ -231,7 +260,9 @@ func calledFunctions(expr ast.Expr) []string {
 		var functions []string
 		ast.Inspect(expr.Body, func(node ast.Node) bool {
 			if call, ok := node.(*ast.CallExpr); ok {
-				functions = append(functions, identName(call.Fun))
+				if name := identName(call.Fun); name != "" {
+					functions = append(functions, name)
+				}
 			}
 			return true
 		})
@@ -260,10 +291,10 @@ func declaredFunctions(file *ast.File) []string {
 
 // flagNameArgument maps each defining method of flag.FlagSet to the index of the flag name.
 var flagNameArgument = map[string]int{
-	"Bool": 0, "Duration": 0, "Float64": 0, "Func": 0, "Int": 0, "Int64": 0, "String": 0,
-	"Uint": 0, "Uint64": 0, "Var": 1,
+	"Bool": 0, "BoolFunc": 0, "Duration": 0, "Float64": 0, "Func": 0, "Int": 0, "Int64": 0,
+	"String": 0, "Uint": 0, "Uint64": 0, "Var": 1,
 	"BoolVar": 1, "DurationVar": 1, "Float64Var": 1, "IntVar": 1, "Int64Var": 1,
-	"StringVar": 1, "UintVar": 1, "Uint64Var": 1,
+	"StringVar": 1, "TextVar": 1, "UintVar": 1, "Uint64Var": 1,
 }
 
 // registeredFlagNames returns the names that a file passes to the defining methods of a flag
@@ -573,12 +604,12 @@ func TestDocsFlagDestinationsOfSingleFieldRows(t *testing.T) {
 			// A hypothesis says whether the code copies the marker or writes its opposite. It
 			// holds when the destination holds the expected value for every marker whose
 			// expected value differs from the default, because the other markers prove nothing.
-			hypothesis := func(invert bool) (holds bool, informative int) {
+			hypothesis := func(invert bool) (holds bool, informative int, mismatch outcome) {
 				for _, o := range outcomes {
 					expected := o.want
 					if invert {
 						if typ.Kind() != reflect.Bool {
-							return false, 0
+							return false, 0, outcome{}
 						}
 						expected = reflect.ValueOf(!reflect.ValueOf(o.want).Bool()).Convert(typ).Interface()
 					}
@@ -587,19 +618,26 @@ func TestDocsFlagDestinationsOfSingleFieldRows(t *testing.T) {
 					}
 					informative++
 					if !reflect.DeepEqual(o.value, expected) {
-						return false, informative
+						return false, informative, o
 					}
 				}
-				return true, informative
+				return true, informative, outcome{}
 			}
-			copied, _ := hypothesis(false)
-			inverted, informative := hypothesis(true)
-			inverted = inverted && informative > 0
+			copied, copiedInfo, copiedMismatch := hypothesis(false)
+			copied = copied && copiedInfo > 0
+			inverted, invertedInfo, _ := hypothesis(true)
+			inverted = inverted && invertedInfo > 0
+			if copiedInfo == 0 && invertedInfo == 0 {
+				continue // every accepted marker matched the default; nothing informative to assert
+			}
 			switch {
 			case copied && inverted:
 				t.Errorf("the destination %q of the flag %q holds the markers and their opposites", paths[0], form)
 			case !copied && !inverted:
-				o := outcomes[0]
+				o := copiedMismatch
+				if o.marker == "" {
+					o = outcomes[0]
+				}
 				t.Errorf("the row of %q names %q as the destination of %q, which holds %v for the value %q", row[0], paths[0], form, o.value, o.marker)
 			}
 			if mark := strings.Contains(row[1], "(inverted)"); mark != inverted {

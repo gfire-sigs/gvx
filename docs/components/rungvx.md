@@ -1,6 +1,6 @@
 # Standalone CLI Implementation: `pkg/rungvx`
 
-This specification describes `pkg/rungvx`, the implementation of the `rungvx` command line. It maps every subcommand to its function and file. It maps every `rungvx run` flag to the fields of `gvx.Config` that receive its value.
+This specification describes `pkg/rungvx`, the implementation of the `rungvx` command line. It maps every subcommand to its function and file. It maps every `rungvx run` flag to its target `gvx.Config` fields.
 
 ---
 
@@ -14,40 +14,38 @@ This specification describes `pkg/rungvx`, the implementation of the `rungvx` co
 
 ## 2. Design and Invariants
 
-`pkg/rungvx` is a registry of independent commands and a thin client of `pkg/gvx`. The subsections below cover dispatch, the path from flags to a sandbox, and the control subcommands.
+`pkg/rungvx` is a registry of independent commands and a thin wrapper around `pkg/gvx`. The subsections below cover dispatch, flag-to-sandbox startup, and control subcommands.
 
 ### 2.1 Command Registry and Dispatch
 
 Each subcommand registers itself in an `init` function through `register(command{...})` in `main.go`. The registry holds 43 primary names and 4 aliases: `snapshot`, `resume`, `pf`, and `uf`. Section 4.2 lists every entry.
 
-`executeCLIWithPlugins` in `main.go`, two calls below `Main`, dispatches on the first argument:
+Before normal dispatch, a leading `__unix-forward-helper` argument runs the internal `--unix-forward` helper process (`main.go`, `unix_forward.go`). Otherwise, `executeCLIWithPlugins` in `main.go` dispatches on the first argument in order:
 
-1. Match `help`, `-h`, or `--help` and print the usage.
-2. Match `-version`, `--version`, or `-V` and run `version`.
-3. Match a registered name and run that command.
-4. Match the name or an alias of a `PluginCommand` of a `CommandPlugin` through `findPluginCommand`.
-5. Treat a first argument that starts with `-` as `run`, so the `run` word is optional.
-6. Print `unknown subcommand` and exit with code `2`.
-
-Before this dispatch, `__unix-forward-helper` as the first argument runs the hidden helper process of `--unix-forward` (`main.go`, `unix_forward.go`).
+1. `help`, `-h`, or `--help` prints usage text.
+2. `-version`, `--version`, or `-V` runs `version`.
+3. A registered subcommand name runs that command.
+4. `findPluginCommand` matches a `CommandPlugin`'s `PluginCommand` name or alias.
+5. A leading `-` implies `run`, making the `run` subcommand optional.
+6. Any other value prints `unknown subcommand` and exits with code `2`.
 
 `flagparse.go` rewrites `argv` before `flag.Parse`. `normalizeRunArgs` expands short clusters such as `-itP` and attached values such as `-eKEY=VAL` before `--` or the first positional target. `normalizeCommandArgs` also lifts flags ahead of positional arguments in management commands.
 
 ### 2.2 From Flags to a Sandbox
 
-`run` and `restore` share one flag set. `registerSandboxFlags` in `run_flags.go` registers it, and `buildBaseConfig` copies the values into `gvx.Config`. Section 4.3 lists the destination of every flag.
+`run` and `restore` share one flag set. `registerSandboxFlags` in `run_flags.go` registers it, and `buildBaseConfig` copies the values into `gvx.Config`. Section 4.3 maps each flag to its destination.
 
 > [!IMPORTANT]
 > Bind the control listener before `gvx.New`. The lockdown that `gvx.New` applies rejects every later socket bind.
 
 `runSubcommandWithPlugins` in `run.go` executes these steps in order:
 
-1. Parse the arguments and resolve the image or ELF target (`parseRunArgsWithPlugins`, `resolveRunTarget`).
-2. Call `bindControlSocket` to bind the control listener with `control.Listen`.
-3. Start the pre-lockdown helper process of `--unix-forward`.
-4. Call `gvx.New` and defer `Sandbox.Close`.
-5. Call `startSandboxControl` to serve `gvx-ctrl/2` in a goroutine.
-6. Call `Sandbox.Run`, then `ShutdownControl` with a 5 second drain.
+1. Parses arguments and resolves the image or ELF target (`parseRunArgsWithPlugins`, `resolveRunTarget`).
+2. Calls `bindControlSocket` to bind the control listener via `control.Listen`.
+3. Starts the pre-lockdown `--unix-forward` helper process.
+4. Calls `gvx.New` and defers `Sandbox.Close`.
+5. Calls `startSandboxControl` to serve `gvx-ctrl/2` in a goroutine.
+6. Calls `Sandbox.Run`, then `ShutdownControl` with a 5-second drain.
 
 `restore` in `restore.go` performs the same steps around `gvx.Restore`. It omits `--entrypoint` and adds `--serve` and `--attach-bind`.
 
@@ -63,7 +61,7 @@ The control subcommands never enter a sandbox in-process. `control_client.go` di
 
 Consult [`cli.md`](../cli.md#7-summary-of-differences-from-docker) for the behavior that differs from Docker; the invariants below apply specifically to `pkg/rungvx`:
 
-- **Compatibility flags**: `-i` and `--rm` change nothing. `-d` fails with a usage error, because `run` keeps no container.
+- **Compatibility flags**: `-i` and `--rm` are no-ops. `-d` fails with a usage error because `run` keeps no background container.
 - **Help spelling**: `-h` sets the guest hostname on `run` and `restore`. Pass `--help` to print the usage.
 - **Extension flags**: The `-gpu` flags come from the plugin in `ext/extensions/gpu`. Only a build with `-tags ext_gpu` or `-tags ext_all` includes them.
 
@@ -71,11 +69,11 @@ Consult [`cli.md`](../cli.md#7-summary-of-differences-from-docker) for the behav
 
 ## 4. Implementation Map
 
-The three tables below map files, subcommands, and `rungvx run` flags. `go test ./pkg/rungvx` verifies that the subcommand and flag tables name every registered entry. It also verifies the function that each command calls and the file that registers each flag. For a row with one destination field, it sets each flag to a test value and compares that field with the value. A flag that rejects the test value, such as a platform name, stays outside that comparison. A destination of another kind than boolean, string, integer, or duration stays outside it, and so does a row with several destination fields.
+The three tables below map files, subcommands, and `rungvx run` flags. `go test ./pkg/rungvx` verifies that the subcommand and flag tables cover every registered entry, handler function, and registration file. For single-field rows with boolean, string, integer, or duration destinations, the test sets each flag to a probe value and compares the resulting field. The value comparison skips flags that reject the probe value (such as platform names), non-scalar destinations, and multi-field rows.
 
 ### 4.1 Files
 
-This table maps the files of `pkg/rungvx` to their role.
+This table maps each file in `pkg/rungvx` to its role.
 
 | File(s) in `pkg/rungvx/` | Role |
 | :--- | :--- |
@@ -104,7 +102,7 @@ This table maps the files of `pkg/rungvx` to their role.
 
 ### 4.2 Subcommands
 
-This table lists every registered name with the function and the file in `pkg/rungvx/` that implement it.
+This table maps every registered subcommand to its implementing function and file in `pkg/rungvx/`.
 
 | Subcommand | Implementing Function | File in `pkg/rungvx/` |
 | :--- | :--- | :--- |
@@ -138,7 +136,7 @@ This table lists every registered name with the function and the file in `pkg/ru
 
 ### 4.3 `rungvx run` Flags
 
-`registerSandboxFlags` in `run_flags.go` registers every row unless the file column names another file. The destination is the field of `gvx.Config` in `pkg/gvx/config.go`. `rungvx restore` uses the same flag set and adds `-serve` and `-attach-bind` in `pkg/rungvx/restore.go`.
+`registerSandboxFlags` in `run_flags.go` registers every row unless the file column names another file. Each destination names a `gvx.Config` field in `pkg/gvx/config.go`. `rungvx restore` uses the same flag set and adds `-serve` and `-attach-bind` in `pkg/rungvx/restore.go`.
 
 | Flag | Destination | Registered in `pkg/rungvx/` |
 | :--- | :--- | :--- |

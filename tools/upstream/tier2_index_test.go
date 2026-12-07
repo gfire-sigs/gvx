@@ -70,6 +70,7 @@ func TestFirstDocSentenceStopsAtSentenceEndsAndBoundsLength(t *testing.T) {
 		{name: "length bound", text: long, want: strings.TrimSpace(strings.Repeat("word ", 40)) + " ..."},
 		{name: "length bound ends on a word boundary", text: strings.Repeat("abcdefg ", 60) + "end. More.", want: strings.TrimSpace(strings.Repeat("abcdefg ", 25)) + " ..."},
 		{name: "a period before a lowercase word ends the sentence", text: "Runs on this host. whpx serves the guest.", want: "Runs on this host."},
+		{name: "single-letter identifier before period ends the sentence", text: "Maps the file of f. The callback runs unlocked.", want: "Maps the file of f."},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,14 +83,13 @@ func TestFirstDocSentenceStopsAtSentenceEndsAndBoundsLength(t *testing.T) {
 
 func TestRenderTier2IndexEscapesTableCells(t *testing.T) {
 	entries := []Tier2IndexEntry{
-		{Path: "pkg/a/b_xplat.go", Summary: "Serves `a|b <link>` with *raw_underscores*."},
+		{Path: "pkg/a/b_xplat.go", Summary: "Serves `a|b <link>` with *raw_underscores* and [ref](gone.md)."},
 		{Path: "pkg/a/c_xplat.go", Summary: "Reads CNTFRQ_EL0 and _leading_, then trailing_."},
 	}
 	got := string(RenderTier2Index(entries))
 	for _, want := range []string{
-		"Entries: 2.",
-		"Test files stay outside the index.",
-		"| `pkg/a/b_xplat.go` | Serves a\\|b &lt;link&gt; with \\*raw_underscores\\*. |",
+		"The index excludes test files.",
+		"| `pkg/a/b_xplat.go` | Serves a\\|b &lt;link&gt; with \\*raw_underscores\\* and \\[ref\\](gone.md). |",
 		"| `pkg/a/c_xplat.go` | Reads CNTFRQ_EL0 and \\_leading\\_, then trailing\\_. |",
 	} {
 		if !strings.Contains(got, want) {
@@ -189,15 +189,21 @@ func TestCollectTier2IndexSortsByPathRatherThanByVisit(t *testing.T) {
 func TestCollectTier2IndexSkipsUpstreamAtTheRootOnly(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, root, "upstream/pkg/real/root_xplat.go", "package real\n")
+	writeTestFile(t, root, "build/gpu/cache/mesa_darwin.go", "package cache\n")
+	writeTestFile(t, root, "vendor/example.com/lib/vendored_windows.go", "package lib\n")
+	writeTestFile(t, root, "third_party/lib/dep_darwin.go", "package lib\n")
+	writeTestFile(t, root, "testdata/fixture_xplat.go", "package fixture\n")
 	writeTestFile(t, root, "pkg/real/upstream/nested_xplat.go", "package real\n\n// Nested stays in the index.\n")
+	writeTestFile(t, root, "pkg/real/build/nested_xplat.go", "package real\n\n// Nested build stays in the index.\n")
 	writeTestFile(t, root, "pkg/real/testdata/asset_xplat.go", "package real\n")
 	writeTestFile(t, root, "pkg/real/kept_xplat.go", "package real\n\n// Kept is a sibling.\n")
 
-	entries, err := CollectTier2Index(root)
+	entries, err := CollectTier2Index(root + string(filepath.Separator))
 	if err != nil {
 		t.Fatalf("CollectTier2Index: %v", err)
 	}
 	want := []Tier2IndexEntry{
+		{Path: "pkg/real/build/nested_xplat.go", Summary: "Nested build stays in the index."},
 		{Path: "pkg/real/kept_xplat.go", Summary: "Kept is a sibling."},
 		{Path: "pkg/real/upstream/nested_xplat.go", Summary: "Nested stays in the index."},
 	}

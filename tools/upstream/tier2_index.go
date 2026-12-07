@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -22,7 +24,7 @@ const Tier2IndexRelPath = "docs/tier2-index.md"
 // tier2IndexSummaryLimit bounds one summary cell so that the table stays readable.
 const tier2IndexSummaryLimit = 200
 
-var errTier2IndexStale = errors.New("differs from the work tree; run: go run ./tools/upstream -mode=index")
+var errTier2IndexStale = errors.New("differs from the working tree; run: go run ./tools/upstream -mode=index")
 
 // Tier2IndexEntry describes one non-test sibling file that ClassifyFile assigns to Tier 2.
 type Tier2IndexEntry struct {
@@ -32,6 +34,7 @@ type Tier2IndexEntry struct {
 
 // CollectTier2Index returns every Tier 2 Go and assembly source file below rootDir, sorted by path.
 func CollectTier2Index(rootDir string) ([]Tier2IndexEntry, error) {
+	rootDir = filepath.Clean(cmp.Or(rootDir, "."))
 	var entries []Tier2IndexEntry
 	err := filepath.WalkDir(rootDir, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -46,7 +49,7 @@ func CollectTier2Index(rootDir string) ([]Tier2IndexEntry, error) {
 			if rel == "." {
 				return nil
 			}
-			atRoot := filepath.Dir(rel) == "."
+			atRoot := path.Dir(rel) == "."
 			if skippedByAudit(atRoot, d.Name()) || strings.HasPrefix(d.Name(), ".") || ClassifyFile(rel+"/") == Tier1Additive {
 				return filepath.SkipDir
 			}
@@ -69,19 +72,20 @@ func CollectTier2Index(rootDir string) ([]Tier2IndexEntry, error) {
 	return entries, nil
 }
 
-// skippedByAudit reports whether the audit walks leave a directory of this name out, so that the
-// index and the audit see the same files. Both walks leave upstream and .upstream out at the
-// root only, and they leave .git, .agents, vendor, third_party, and testdata out at any depth.
+// skippedByAudit reports whether repository walks skip a directory of this name, so the
+// index, doccheck, and audit see the same files. Walks skip upstream, .upstream, and local
+// build output at the root only, and skip .git, .agents, vendor, third_party, and testdata
+// at every depth.
 func skippedByAudit(atRoot bool, name string) bool {
-	if atRoot {
-		return name == "upstream" || name == ".upstream"
+	if atRoot && (name == "upstream" || name == ".upstream" || name == "build") {
+		return true
 	}
 	return slices.Contains([]string{".git", ".agents", "vendor", "third_party", "testdata"}, name)
 }
 
 // isTier2IndexSource reports whether relSlash is a Go or assembly source file other than a test.
 func isTier2IndexSource(relSlash string) bool {
-	switch filepath.Ext(relSlash) {
+	switch path.Ext(relSlash) {
 	case ".go":
 		return !isTestFile(relSlash)
 	case ".s":
@@ -229,18 +233,22 @@ func firstDocSentence(text string) string {
 	return sentence
 }
 
-// isDottedAbbreviation reports whether w consists of single letters and dots, such as "e.g.".
+// isDottedAbbreviation reports whether w is a multi-part dotted abbreviation such as "e.g."
+// or a known shorthand ("vs.", "etc."). Single-letter words like "k." or "f." end sentences.
 func isDottedAbbreviation(w string) bool {
 	if w == "vs." || w == "etc." {
 		return true
 	}
+	if len(w) < 4 || len(w)%2 != 0 {
+		return false
+	}
 	for i := 0; i < len(w); i += 2 {
 		letter := w[i] | 0x20
-		if letter < 'a' || letter > 'z' || i+1 >= len(w) || w[i+1] != '.' {
+		if letter < 'a' || letter > 'z' || w[i+1] != '.' {
 			return false
 		}
 	}
-	return w != ""
+	return true
 }
 
 // RenderTier2Index returns the Markdown text of the index for entries.
@@ -249,11 +257,11 @@ func RenderTier2Index(entries []Tier2IndexEntry) []byte {
 	b.WriteString("# Tier 2 Sibling Index\n\n")
 	b.WriteString("> [!IMPORTANT]\n")
 	b.WriteString("> `go run ./tools/upstream -mode=index` generates this file. Do not edit it.")
-	b.WriteString(" Run the command with `-check` to fail when this file differs from the work tree.\n\n")
-	fmt.Fprintf(&b, "The table lists every non-test sibling source file inside an upstream package. A sibling file carries `_windows`, `_darwin`, or `_xplat` as a token of its name, with underscores as the delimiters.\n")
-	fmt.Fprintf(&b, "Entries: %d. Test files stay outside the index.\n\n", len(entries))
-	b.WriteString("Each summary quotes the first sentence of the file comment or of the first documented top-level declaration.\n")
-	b.WriteString("Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-model) for the isolation rules of these files.\n\n")
+	b.WriteString(" Run the command with `-check` to fail when this file differs from the working tree.\n\n")
+	b.WriteString("This table lists every non-test sibling source file inside an upstream package. A sibling file carries an underscore-delimited `_windows`, `_darwin`, or `_xplat` filename token.\n")
+	b.WriteString("The index excludes test files.\n\n")
+	b.WriteString("Each summary quotes the first sentence of the file comment or the first documented top-level declaration.\n")
+	b.WriteString("Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-model) for Tier 2 isolation rules.\n\n")
 	b.WriteString("| File | Summary |\n| :--- | :--- |\n")
 	for _, e := range entries {
 		fmt.Fprintf(&b, "| `%s` | %s |\n", e.Path, tier2IndexCell(e.Summary))
@@ -261,13 +269,12 @@ func RenderTier2Index(entries []Tier2IndexEntry) []byte {
 	return b.Bytes()
 }
 
-// tier2IndexCell makes text a plain table cell: it drops the code spans of a source comment and
-// escapes the characters that Markdown would read as a table boundary, HTML, or emphasis. An
-// underscore inside a word opens no emphasis, so it stays as it is and the raw index keeps its
-// searchable names.
+// tier2IndexCell makes text a plain table cell: it drops backticks and escapes characters that
+// Markdown would read as table boundaries, links, HTML, or emphasis. An underscore inside a
+// word opens no emphasis, so it stays as written and the raw index keeps searchable names.
 func tier2IndexCell(text string) string {
 	text = strings.ReplaceAll(text, "`", "")
-	text = strings.NewReplacer("|", "\\|", "<", "&lt;", ">", "&gt;", "*", "\\*").Replace(text)
+	text = strings.NewReplacer("\\", "\\\\", "|", "\\|", "<", "&lt;", ">", "&gt;", "*", "\\*", "[", "\\[", "]", "\\]").Replace(text)
 	var cell strings.Builder
 	for i := 0; i < len(text); i++ {
 		if text[i] == '_' && !(insideWord(text, i-1) && insideWord(text, i+1)) {
@@ -297,16 +304,19 @@ func indexMode(rootDir string, check bool, stdout io.Writer) error {
 	path := filepath.Join(rootDir, filepath.FromSlash(Tier2IndexRelPath))
 	want := RenderTier2Index(entries)
 	have, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read %s: %w", Tier2IndexRelPath, err)
+	}
 	// A Windows checkout can turn the line feeds of the file into CR LF.
 	have = bytes.ReplaceAll(have, []byte("\r\n"), []byte("\n"))
 	if check {
-		if err != nil || !bytes.Equal(want, have) {
+		if errors.Is(err, os.ErrNotExist) || !bytes.Equal(want, have) {
 			return fmt.Errorf("%s %w", Tier2IndexRelPath, errTier2IndexStale)
 		}
 		fmt.Fprintf(stdout, "index passed: files=%d\n", len(entries))
 		return nil
 	}
-	changed := !bytes.Equal(want, have)
+	changed := errors.Is(err, os.ErrNotExist) || !bytes.Equal(want, have)
 	if changed {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return fmt.Errorf("create directory of %s: %w", Tier2IndexRelPath, err)

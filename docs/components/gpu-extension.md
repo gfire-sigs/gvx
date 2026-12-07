@@ -8,29 +8,30 @@ This specification describes the optional GPU extension. It covers the CLI plugi
 
 Browser and GUI guests need a DRM render node and a host GPU behind it. The extension gives the guest `/dev/dri/renderD128` and serves its DRM and `virtio-gpu` ioctls inside the Sentry. It forwards each command to `gvx-gpu-renderer`, a separate confined host process.
 
-[`cli.md`](../cli.md#415-gpu-extension--tags-ext_gpu) defines the flags and the host requirements. [`SECURITY.md`](../../SECURITY.md) states the trust boundary of the renderer. [`extensions-plan.md`](../extensions-plan.md) and [`moonshots.md`](../moonshots.md) record the plan. This specification maps the parts to files.
+[`cli.md`](../cli.md#415-gpu-extension--tags-ext_gpu) defines the flags and host requirements. [`SECURITY.md`](../../SECURITY.md) defines the renderer trust boundary. [`extensions-plan.md`](../extensions-plan.md) and [`moonshots.md`](../moonshots.md) record the plan. This specification maps each component to its source files.
 
 ---
 
 ## 2. Design and Invariants
 
-Three parts share one protocol and one lifetime: the plugin and its client, the render node, and the renderer. The subsections below cover the processes, the lookup of the renderer, the memory budgets, and the exit of the renderer.
+Three components share one protocol and lifecycle: the plugin and client, the render node, and the host renderer. The subsections below cover process topology, renderer lookup, memory budgets, and renderer exit.
 
 ### 2.1 Process Topology and Lifecycle
 
 The renderer is a separate C11 host process. It runs only on `darwin/arm64`; on every other host, `Start` returns `ErrUnsupported` (`ext/extensions/gpu/client/doc.go`).
 
 > [!IMPORTANT]
-> Open a GPU sandbox only in a process whose lockdown is not active yet. The extension needs a helper process, so `openExtensions` returns `ErrLockdownActive` under a lockdown that an earlier sandbox applied (`pkg/gvx/extension_runner.go`).
+> Open a GPU sandbox only in a process not yet under host lockdown. Because the extension spawns a helper process, `openExtensions` returns `ErrLockdownActive` if an earlier sandbox already applied lockdown (`pkg/gvx/extension_runner.go`).
 
-1. Call `CLIPlugin.ApplyConfig` to parse `-gpu` and append one `Extension` to `gvx.Config.Extensions` (`ext/extensions/gpu/plugin.go`).
-2. Let `Extension.Validate` reject a restore, a checkpoint directory, and any host but `darwin/arm64` on macOS 26 or later (`ext/extensions/gpu/plugin.go`).
-3. Let the same method reject every backend except `auto` and `hvf`.
-4. Let `Extension.OpenPreLockdown` locate the renderer and start it through `PreLockdownEnv.SpawnHelper` (`ext/extensions/gpu/client/process_darwin.go`).
-5. Add the sysfs topology when the kernel mounts `/sys`. Attach the render node before `devtmpfs` mounts, so `/dev` lists it (`pkg/gvx/boot_vfs.go`).
-6. Call `AbortPending` in `closeWithExtensions`, then stop the renderer with the other helper processes (`pkg/gvx/extension_runner.go`). Step 4 runs before `hostlockdown.Apply()`.
+A GPU sandbox progresses through five runtime stages:
 
-The extension requests no lockdown grant, because `LockdownRequirements` returns the empty value. It reports `CheckpointUnsupported`, so checkpointing refuses a GPU sandbox (`ext/extensions/gpu/plugin.go`).
+1. `CLIPlugin.ApplyConfig` parses `-gpu` and appends an `Extension` to `gvx.Config.Extensions` (`ext/extensions/gpu/plugin.go`).
+2. `Extension.Validate` rejects restore, checkpoint directories, hosts other than `darwin/arm64` on macOS 26+, and backends other than `auto` or `hvf` (`ext/extensions/gpu/plugin.go`).
+3. Before `hostlockdown.Apply()`, `Extension.OpenPreLockdown` locates the renderer and starts it via `PreLockdownEnv.SpawnHelper` (`ext/extensions/gpu/client/process_darwin.go`).
+4. During kernel boot, `pkg/gvx/boot_vfs.go` adds the `sysfs` topology under `/sys` and attaches the render node before `devtmpfs` mounts.
+5. During teardown, `closeWithExtensions` calls `AbortPending` and stops the renderer alongside other helper processes (`pkg/gvx/extension_runner.go`).
+
+The extension requests no lockdown grant, because `LockdownRequirements` returns a zero value. It reports `CheckpointUnsupported`, so checkpointing rejects GPU sandboxes (`ext/extensions/gpu/plugin.go`).
 
 ### 2.2 Flags and Renderer Lookup
 
@@ -39,18 +40,18 @@ The plugin registers three flags on `run` and `restore` (`ext/extensions/gpu/plu
 | Flag | Effect |
 | :--- | :--- |
 | `-gpu` | Selects `off`, `venus`, or `virgl`. An empty value equals `off` and adds no extension. |
-| `-gpu-renderer` | Explicit path of the renderer. The lookup then checks only that path. |
-| `-gpu-memory-limit` | Byte budget of the device for blobs, with suffixes such as `512m` and `2g`. |
+| `-gpu-renderer` | Explicit path to the renderer binary; restricts lookup to that path. |
+| `-gpu-memory-limit` | Device byte budget for blobs, accepting suffixes such as `512m` and `2g`. |
 
-`ApplyConfig` rejects `-gpu-renderer` and `-gpu-memory-limit` without `-gpu` with `gvx.ErrInvalidConfig`. `Locate` in `ext/extensions/gpu/client/locate.go` runs the lookup order.
+`ApplyConfig` returns `gvx.ErrInvalidConfig` when a caller sets `-gpu-renderer` or `-gpu-memory-limit` without `-gpu`. `Locate` in `ext/extensions/gpu/client/locate.go` implements the lookup order.
 
 ### 2.3 Shared Memory and Budgets
 
-A blob reply carries one POSIX shared-memory descriptor in an `SCM_RIGHTS` message (`ext/extensions/gpu/client/doc.go`, `ext/extensions/gpu/client/wire_darwin.go`). Two budgets bound that memory. `Limits` in `ext/extensions/gpu/virtgpu/limits.go` reserves the size of a blob before its request under the byte budget of the device. The `shm.Importer` of `pkg/gvx` charges each imported region under its own quota. [`extensions-plan.md` Section 4.2](../extensions-plan.md#42-seam-2-zero-copy-shared-memory-importer-pkggvxshm) specifies the importer. [`components/sandbox.md`](sandbox.md) places it in the teardown order of `Close`.
+A blob reply carries one POSIX shared-memory descriptor via `SCM_RIGHTS` (`ext/extensions/gpu/client/doc.go`, `ext/extensions/gpu/client/wire_darwin.go`). Two budgets bound this memory. `Limits` (`ext/extensions/gpu/virtgpu/limits.go`) reserves each blob size against the device byte budget before issuing the request. `pkg/gvx`'s `shm.Importer` charges each imported region against its own quota (see [`extensions-plan.md` Section 4.2](../extensions-plan.md#42-seam-2-zero-copy-shared-memory-importer-pkggvxshm) and [`components/sandbox.md`](sandbox.md) for `Close` teardown ordering).
 
 ### 2.4 Renderer Exit
 
-The renderer is untrusted. A protocol violation, an end of file, a process exit, or a reply timeout loses the renderer. The client kills the process, fails every pending and later call with `gpuproto.ErrRendererLost`, and reports the loss once (`ext/extensions/gpu/client/doc.go`). The client never starts a second process.
+The renderer is untrusted. A protocol violation, unexpected EOF, process exit, or reply timeout marks the renderer as lost. The client kills the process, fails every pending and later call with `gpuproto.ErrRendererLost`, and reports the loss once (`ext/extensions/gpu/client/doc.go`). The client never starts a second process.
 
 The render node marks every context as lost and fails its fences (`ext/extensions/gpu/virtgpu/events.go`). `rendererErrno` maps `ErrRendererLost` to `EIO` for the guest (`ext/extensions/gpu/virtgpu/renderer.go`).
 
@@ -70,7 +71,7 @@ Consult [`../cli.md`](../cli.md#415-gpu-extension--tags-ext_gpu) for the host re
 
 ## 4. Implementation Map
 
-The tables below map the six parts of the extension to their files. `ext/e2e/` holds the gates, and `scripts/gpu/` holds the build scripts of the renderer.
+The tables below map the six extension components to their files; `ext/e2e/` holds the test gates and `scripts/gpu/` holds the renderer build scripts.
 
 ### 4.1 CLI and Plugin
 
@@ -87,7 +88,7 @@ The tables below map the six parts of the extension to their files. `ext/e2e/` h
 | :--- | :--- |
 | `doc.go` | Package contract: start before lockdown, descriptor 3, untrusted renderer, and the loss rules. |
 | `options.go` | `EnvRenderer`, timeouts, `Options`, and the error values. |
-| `locate.go` | `Locate`, the lookup of the renderer binary. |
+| `locate.go` | `Locate`, the renderer binary lookup. |
 | `client_darwin.go`, `client_other.go` | `Client` with handshake, RPC calls, reply matching, deadlines, and loss; the stub for other hosts. |
 | `process_darwin.go` | Renderer arguments, scrubbed environment, socketpair, process start, wait, and kill. |
 | `wire_darwin.go` | Frame reads with `SCM_RIGHTS`, the write lock, and frame writes. |
@@ -128,10 +129,10 @@ The tables below map the six parts of the extension to their files. `ext/e2e/` h
 
 | Files | Role |
 | :--- | :--- |
-| `ext/e2e/gate_gpu_test.go`, `ext/e2e/gate_gpu_chromium_test.go`, `ext/e2e/gate_gpu_gl_test.go` | GPU gates G1 to G3 of the test files: Vulkan, Chromium, and OpenGL. |
-| `ext/e2e/gate_gpu_guard_test.go`, `ext/e2e/gate_gpu_kill_test.go`, `ext/e2e/gate_gpu_webglcts_test.go`, `ext/e2e/webglcts_test.go` | Venus guard, renderer kill, and the WebGL CTS run with its helpers. |
-| `ext/e2e/gate_browser_test.go`, `ext/e2e/bench_browser_e2e_test.go` | Browser gates with software rendering and the browser benchmark. |
-| `ext/e2e/harness_test.go`, `ext/e2e/testdata/` | Shared test helpers of the gates and the embedded guest assets. |
+| `ext/e2e/gate_gpu_test.go`, `ext/e2e/gate_gpu_chromium_test.go`, `ext/e2e/gate_gpu_gl_test.go` | GPU gates G1 to G3: Vulkan, Chromium, and OpenGL. |
+| `ext/e2e/gate_gpu_guard_test.go`, `ext/e2e/gate_gpu_kill_test.go`, `ext/e2e/gate_gpu_webglcts_test.go`, `ext/e2e/webglcts_test.go` | Venus guard, renderer kill, and WebGL CTS runner and helpers. |
+| `ext/e2e/gate_browser_test.go`, `ext/e2e/bench_browser_e2e_test.go` | Software-rendering browser gates and browser benchmark. |
+| `ext/e2e/harness_test.go`, `ext/e2e/testdata/` | Shared gate test helpers and embedded guest assets. |
 | `ext/extensions/gpu/gpuprobe/` | Linux guest probe that exercises the render node and its sysfs tree. |
 | `scripts/gpu/build-renderer.sh`, `scripts/gpu/stage_driver.py`, `scripts/gpu/package-renderer.sh` | Renderer build, driver staging, and bundle packaging. |
 | `scripts/gpu/gen_vkr_format_table.py`, `scripts/gpu/ci-metal-probe.sh` | A generated table for one virglrenderer patch, and a host GPU diagnostic. |

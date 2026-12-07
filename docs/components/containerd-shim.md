@@ -1,20 +1,20 @@
 # Containerd Control Shim: `internal/gvxshim`
 
-This specification describes `cmd/containerd-shim-gvx-v2` and `internal/gvxshim`, the optional control-plane shim that answers containerd Task v3 bootstrap and shutdown for runtime `io.containerd.gvx.v2`. The shim creates no sandbox and launches no guest workload.
+This specification describes `cmd/containerd-shim-gvx-v2` and `internal/gvxshim`, the optional control-plane shim implementing containerd Task v3 bootstrap and shutdown for runtime `io.containerd.gvx.v2`. The shim creates no sandbox and launches no guest workload.
 
 ---
 
 ## 1. Purpose and Scope
 
-containerd starts one shim process per container before it creates a task. A runtime that cannot answer that bootstrap cannot register with containerd. The shim answers the bootstrap, holds the endpoints, and reports `Unimplemented` for every request that needs a guest.
+containerd starts one shim process per container before it creates a task. A runtime that cannot complete that bootstrap cannot register with containerd. The shim completes bootstrap, holds the endpoints, and returns `Unimplemented` for every request that needs a guest.
 
-[`architecture.md`](../architecture.md#310-optional-containerd-control-adapter) lists the RPC surface, the response of each RPC, and the endpoint paths. [`architecture.md`](../architecture.md#43-containerd-shim-verification) records the integration evidence. This specification maps the lifecycle and the files.
+[`architecture.md`](../architecture.md#310-optional-containerd-control-adapter) lists the RPC surface, each RPC response, and the endpoint paths. [`architecture.md`](../architecture.md#43-containerd-shim-verification) records the integration evidence. This specification documents the shim lifecycle and file layout.
 
 ---
 
 ## 2. Design and Invariants
 
-One binary answers three actions. Two lock files coordinate them, and a barrier holds each shutdown reply until the peer reads it. The subsections below follow one shim from `start` to `delete`.
+One binary implements three actions. Two lock files coordinate them, and a barrier holds each shutdown reply until the peer reads it. The subsections below trace a shim instance from `start` to `delete`.
 
 ### 2.1 Three Actions, One Binary
 
@@ -32,14 +32,14 @@ containerd invokes the shim binary with one action (`main.go`). `start` requires
 
 Two lock files coordinate the actions (`platform_common.go`):
 
-- **`command.lock`**: `start` takes it without blocking. A held lock makes `start` fail with `duplicate start` and makes `delete` wait.
-- **`lease`**: The serving process holds it for its whole lifetime. `start` reports `duplicate start` when the lease is held. `delete` waits on it to learn that the daemon exited.
+- **`command.lock`**: `start` acquires it without blocking. A held lock causes `start` to fail with `duplicate start` and causes `delete` to wait.
+- **`lease`**: The serving process holds it for its entire lifetime. `start` reports `duplicate start` while the lease is held; `delete` waits on it to detect daemon exit.
 
-`<bundle>/.gvx-shim/state.json` holds the version 1 record with the phases `prepared` and `ready` (`types.go`, `state.go`). `publishRecord` writes a synced temporary file and renames it over the record after it validates the pinned identities again.
+`<bundle>/.gvx-shim/state.json` holds the version 1 record with the phases `prepared` and `ready` (`types.go`, `state.go`). `publishRecord` writes a synced temporary file and renames it over the record after revalidating the pinned identities.
 
 ### 2.3 Shutdown Barrier
 
-A containerd `Shutdown` call must read its response before the shim exits. `BeginRPCStop` in `control.go` counts one pending reply for each `Shutdown` and `ShutdownSandbox` request. `taskConnection.Write` in `replybarrier.go` parses each outbound ttRPC frame and reports a completed empty response through `ReplyWritten`.
+containerd must receive the `Shutdown` response before the shim exits. `BeginRPCStop` in `control.go` counts one pending reply for each `Shutdown` and `ShutdownSandbox` request. `taskConnection.Write` in `replybarrier.go` parses each outbound ttRPC frame and reports a completed empty response through `ReplyWritten`.
 
 `drainServer` in `lifecycle.go` then runs three steps in order: `WaitAndSeal`, `server.Shutdown`, and `AwaitConnections`. A connection that wrote bytes stays open until the peer closes it or `peerCloseGrace` (`1 s`) passes.
 
@@ -63,23 +63,22 @@ Consult [`../architecture.md`](../architecture.md#310-optional-containerd-contro
 
 ## 4. Implementation Map
 
-This table maps the shim files to their role.
+`cmd/containerd-shim-gvx-v2/main.go` is the binary entry point calling `gvxshim.Main`. This table maps each file in `internal/gvxshim/` to its role.
 
-| File in `internal/gvxshim/` | Role |
+| File(s) in `internal/gvxshim/` | Role |
 | :--- | :--- |
-| `cmd/containerd-shim-gvx-v2/main.go` | Entry point that calls `gvxshim.Main`. |
-| `internal/gvxshim/main.go` | Action parsing, the timeout context, the instance identity, and private JSON framing over pipes. |
-| `internal/gvxshim/types.go` | Instance identity, file identity, owned entries, state record, pinned directory, lock, endpoint, and phase types. |
-| `internal/gvxshim/lifecycle.go` | `startInstance` and `serveInstance`: record, spawn, report, probe, bootstrap, listen, serve, hand off, and drain. |
-| `internal/gvxshim/control.go` | Attach state, handoff expiry, stop requests, shutdown reply counting, and sealing. |
-| `internal/gvxshim/service.go` | Task v3 `Connect` and `Shutdown`, Sandbox `CreateSandbox` and `ShutdownSandbox`, and the namespace and ID validation. |
-| `internal/gvxshim/stop.go` | Token-checked stop listener, independent stop request, transient cleanup, and `deleteInstance`. |
-| `internal/gvxshim/replybarrier.go` | Task listener wrapper, connection cap, and the parser that discharges shutdown replies. |
-| `internal/gvxshim/state.go` | Identity and record validation, endpoint key, `state.json` read and publish. |
-| `internal/gvxshim/platform_common.go` | Pinned directories through `os.Root`, path revalidation, private files, locks, and owned removal. |
-| `internal/gvxshim/platform_unix.go`, `platform_linux.go`, `platform_darwin.go` | Unix addresses, `openat` primitives, `flock`, pinned socket bind, and peer UID checks. |
-| `internal/gvxshim/platform_windows.go` | SID owner identity, named pipes, `NtCreateFile` relative opens, DACL validation, and `LockFileEx`. |
-| `internal/gvxshim/lifecycle_io_unix.go`, `lifecycle_io_windows.go` | Blocking stdio pipe I/O bounded by the context deadline. |
-| `internal/gvxshim/log_common.go`, `log_unix.go`, `log_windows.go` | Bounded diagnostic queue and delivery to the containerd FIFO, the log pipe, or `diagnostics.log`. |
-| `internal/gvxshim/pipe_listener_windows.go` | Retry of the go-winio listener close. |
+| `main.go` | Action parsing, timeout context, instance identity, and private JSON framing over pipes. |
+| `types.go` | Instance identity, file identity, owned entries, state record, pinned directory, lock, endpoint, and phase types. |
+| `lifecycle.go` | `startInstance` and `serveInstance`: record, spawn, report, probe, bootstrap, listen, serve, hand off, and drain. |
+| `control.go` | Attach state, handoff expiry, stop requests, shutdown reply counting, and sealing. |
+| `service.go` | Task v3 `Connect` and `Shutdown`, Sandbox `CreateSandbox` and `ShutdownSandbox`, and namespace and ID validation. |
+| `stop.go` | Token-checked stop listener, independent stop request, transient cleanup, and `deleteInstance`. |
+| `replybarrier.go` | Task listener wrapper, connection cap, and parser that discharges shutdown replies. |
+| `state.go` | Identity and record validation, endpoint key, and `state.json` read and publish. |
+| `platform_common.go` | Pinned directories through `os.Root`, path revalidation, private files, locks, and owned removal. |
+| `platform_unix.go`, `platform_linux.go`, `platform_darwin.go` | Unix addresses, `openat` primitives, `flock`, pinned socket bind, and peer UID checks. |
+| `platform_windows.go` | SID owner identity, named pipes, `NtCreateFile` relative opens, DACL validation, and `LockFileEx`. |
+| `lifecycle_io_unix.go`, `lifecycle_io_windows.go` | Blocking stdio pipe I/O bounded by the context deadline. |
+| `log_common.go`, `log_unix.go`, `log_windows.go` | Bounded diagnostic queue and delivery to the containerd FIFO, the log pipe, or `diagnostics.log`. |
+| `pipe_listener_windows.go` | Retries closing the `go-winio` pipe listener. |
 | Tests | `internal/gvxshim/*_test.go`, `tools/shiminterop`. |

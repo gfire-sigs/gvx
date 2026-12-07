@@ -8,31 +8,31 @@ This specification describes `pkg/gvx`, the Go SDK that turns one `Config` into 
 
 `rungvx` and Go embedders need one call that resolves an image, opens every host handle, builds a Sentry kernel, and confines the process. `pkg/gvx` runs that sequence and holds the resulting `Sandbox` value.
 
-One `Sandbox` coordinates six resource groups. They are the execution platform, the EROFS layers, the mounts and volumes, the network stack, the control socket, and the checkpoint files. [`architecture.md`](../architecture.md#315-sandbox-lifecycle) states the ordering contract between the groups. This specification maps that contract to files.
+Each `Sandbox` coordinates six resource groups: execution platform, EROFS layers, mounts and volumes, network stack, control socket, and checkpoint files. [`architecture.md`](../architecture.md#315-sandbox-lifecycle) states the ordering contract; this specification maps it to source files.
 
-The sections below define the lifecycle of a fresh sandbox, the duties of the embedder, the restore path, the lock order, and the file map.
+The sections below cover fresh sandbox startup, embedder duties, the restore path, lock order, and the file map.
 
 ---
 
 ## 2. Design and Invariants
 
-The lifecycle has three phases: open every host handle, execute the guest, and release the handles in dependency order. The subsections below follow one sandbox through the phases and name the file of each step.
+The lifecycle has three phases: open every host handle, execute the guest, and release the handles in dependency order. The subsections below trace one sandbox through these phases and identify the owning file for each step.
 
 ### 2.1 Lifecycle of a Fresh Sandbox: `New`
 
 `gvx.New` and `Sandbox.Run` split the lifecycle into two phases. `New` returns when every host handle exists and the host process is locked down. `Run` then builds the kernel and executes the guest.
 
 > [!IMPORTANT]
-> Open every host resource inside `New`, before `hostlockdown.Apply()` runs. The lockdown is process-wide and irreversible, so a resource that opens later fails with a lockdown error.
+> Open every host resource inside `New`, before `hostlockdown.Apply()` runs. The lockdown is process-wide and irreversible, so any later resource open fails with a lockdown error.
 
-`New` in `pkg/gvx/sandbox.go` performs these steps in order. From step 2 on, each failed step calls `Sandbox.Close` through one `cleanup` function.
+`New` in `pkg/gvx/sandbox.go` performs these steps in order. From step 2 onward, any failure invokes `Sandbox.Close` through a shared `cleanup` helper.
 
 1. `Config.normalize` validates the configuration, and `applyHostMemoryDefaults` reads the host RAM (`pkg/gvx/config.go`, `pkg/gvx/hostmem.go`).
 2. `hostcerts.Collect` collects the host certificates when `Config.HostCACerts` is set (`pkg/gvx/sandbox.go`, `pkg/gvx/hostcerts`).
 3. `openPlatform` opens the execution backend, and `newBootClocks` primes the guest clocks (`pkg/gvx/sandbox.go`, `pkg/gvx/kernel_runner.go`).
-4. `openExtensions` validates and binds each entry of `Config.Extensions` (`pkg/gvx/extension_runner.go`).
+4. `openExtensions` validates and binds each entry in `Config.Extensions` (`pkg/gvx/extension_runner.go`).
 5. `initOCILayers` compiles the image layers and opens one read-only handle per layer (`pkg/gvx/image.go`).
-6. `openMounts` opens the `hostfs` workspace or the `ext4lite` image of every mount (`pkg/gvx/mounts.go`).
+6. `openMounts` opens each mount's `hostfs` workspace or `ext4lite` image (`pkg/gvx/mounts.go`).
 7. `initNetstack` builds the Netstack and binds every host socket (`pkg/gvx/netstack.go`, `pkg/gvx/boot_net.go`).
 8. `createKernelMemoryFile` allocates the backing memory, and `attachChunkMemory` routes file chunks into it (`pkg/gvx/kernel_runner.go`, `pkg/gvx/chunkmemory.go`).
 9. `openCheckpointBundleFiles` runs when `Config.CheckpointDir` is set (`pkg/gvx/checkpoint.go`).
@@ -40,7 +40,7 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 
 ### 2.2 Lifecycle of a Fresh Sandbox: `Run`
 
-`Sandbox.Run` in `pkg/gvx/sandbox.go` consumes the sandbox once and returns the Linux exit code of the guest. It hands the guest to `runWithKernel` in `pkg/gvx/kernel_runner.go`.
+`Sandbox.Run` in `pkg/gvx/sandbox.go` consumes the sandbox once and returns the guest's Linux exit code. It delegates execution to `runWithKernel` in `pkg/gvx/kernel_runner.go`.
 
 1. `portForwarder.Start` accepts the published host ports.
 2. `runWithKernel` takes the memory file; a second `Run` returns `errRunConsumed`.
@@ -59,11 +59,11 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 1. The checkpoint files, the control server, the `rpcfs` mounts, the Unix forwards, and the control listeners.
 2. The NAT policy, the bandwidth shaper, the port forwarder, and the NAT forwarder.
 3. The WireGuard endpoint, the packet link, and the Netstack.
-4. The execution platform. A failed platform close keeps the memory and the mounts and returns the error.
+4. The execution platform. If closing the platform fails, `Close` retains memory and mounts and returns the error.
 5. The shared-memory importer, the extension helpers, the workspaces, the volumes, and the EROFS layer handles.
 6. The image, the kernel memory files, and the debug log sink.
 
-A sandbox with bound extensions takes `closeWithExtensions` in `pkg/gvx/extension_runner.go` instead. [`extensions-plan.md`](../extensions-plan.md#41-seam-1-lifecycle-process-wide-lockdown-and-deterministic-teardown) specifies its three teardown outcomes.
+A sandbox with bound extensions uses `closeWithExtensions` in `pkg/gvx/extension_runner.go` instead. [`extensions-plan.md`](../extensions-plan.md#41-seam-1-lifecycle-process-wide-lockdown-and-deterministic-teardown) specifies its three teardown outcomes.
 
 ### 2.4 Duties of the Embedder
 
@@ -72,26 +72,26 @@ The SDK leaves four tasks to its caller. `rungvx run` performs all of them in `p
 - **Call `Close`**: Call `Sandbox.Close` after `Run` returns. `New` and `Restore` call `Close` themselves when they fail.
 - **Serve the control socket**: `Run` never serves `Config.ControlListener`. Start `ServeControl` in a goroutine and call `ShutdownControl` at exit; see [`control-protocol.md`](../control-protocol.md).
 - **Pass owned listeners**: `New` and `Restore` take ownership of `Config.ControlListener`, `Config.CheckpointListener`, and `Config.LinkConn` on every call.
-- **Run once**: `Run` executes once per `Sandbox`, and `Wait` is an alias of `Run`.
+- **Run once**: `Run` executes once per `Sandbox`, and `Wait` is an alias for `Run`.
 
 ### 2.5 Restore Path
 
-`gvx.Restore` in `pkg/gvx/restore.go` follows the steps of `New` in [Section 2.1](#21-lifecycle-of-a-fresh-sandbox-new). It differs in the host resources below.
+`gvx.Restore` in `pkg/gvx/restore.go` mirrors the `New` sequence in [Section 2.1](#21-lifecycle-of-a-fresh-sandbox-new), with the following differences:
 
 1. **Configuration**: `Restore` rejects a `Config` with extensions or with an ephemeral mount before any handle opens. A restore supports neither.
-2. **Manifest**: `Restore` reads and validates `manifest.json` next. An empty `NetworkMode` or `Architecture` field of the `Config` takes the value of the manifest. `restorePlatform` derives the platform, and `inheritRestoreMountLimits` derives the mount limits.
-3. **Checkpoint bundle**: `Restore` opens `state.img`, `pages.meta`, and `pages.img` read-only before the lockdown. It loads the pages and the kernel state after the lockdown.
-4. **Image**: `openManifestLayers` opens the layers that the manifest names when `hasLayerSource` is false. It is false when the `Config` names no layer tar, no image, no ELF bytes, and no binary path. Otherwise `Restore` runs `initOCILayers` as `New` does.
+2. **Manifest**: `Restore` reads and validates `manifest.json` next. When `Config.NetworkMode` or `Config.Architecture` is empty, `Restore` inherits the manifest value. `restorePlatform` derives the platform, and `inheritRestoreMountLimits` derives the mount limits.
+3. **Checkpoint bundle**: `Restore` opens `state.img`, `pages.meta`, and `pages.img` read-only before lockdown. It loads the pages and kernel state after lockdown.
+4. **Image**: When `Config` specifies no layer tar, image, ELF bytes, or binary path (`hasLayerSource` is false), `openManifestLayers` opens the manifest's layers. Otherwise, `Restore` calls `initOCILayers` as in `New`.
 5. **Mounts and network**: `openMountsForRestore` and `openServeMountsForRestore` reopen the saved mounts. `validateCheckpointManifest` compares them with the manifest. `initNetstackForRestore` rebuilds the Netstack in place of `initNetstack`.
-6. **Memory**: `createKernelMemoryFile` receives `restoreFileLimit`, which covers twice the larger of the effective and the saved memory limit plus 1 GiB.
+6. **Memory**: `createKernelMemoryFile` receives `restoreFileLimit`, equal to twice the larger of the effective and saved memory limits plus 1 GiB.
 
 `Run` then calls `runRestoredKernel` in `pkg/gvx/kernel_runner.go` instead of `runWithKernel`. [`architecture.md` Section 3.13](../architecture.md#313-pre-lockdown-checkpoint-and-restore) lists the bundle files and their bounds.
 
 ### 2.6 Lock Order and Failure Diagnostics
 
-The field comment of `Sandbox` in `pkg/gvx/sandbox.go` fixes one lock order: `opMu`, then `mountOpMu` or `ckptMu`, then `resourceMu`, then `mu`, then `execMu` or `rpcMountsMu`. Per-sandbox state stays in `Sandbox`; [`architecture.md`](../architecture.md#312-state-shared-across-sandboxes-in-one-process) lists the intentional process-wide state.
+The `Sandbox` struct comment in `pkg/gvx/sandbox.go` defines the lock order: `opMu`, then `mountOpMu` or `ckptMu`, then `resourceMu`, then `mu`, then `execMu` or `rpcMountsMu`. Per-sandbox state stays in `Sandbox`; [`architecture.md`](../architecture.md#312-state-shared-across-sandboxes-in-one-process) lists the intentional process-wide state.
 
-Two helpers turn a startup failure into a remedy. `platformFailureHint` and `linuxSystrapFailureHint` in `pkg/gvx/sandbox.go` explain a missing hypervisor or a denied `systrap` start. `nonPIEHintForGuestFile` in `pkg/gvx/nonpie.go` explains why an `ET_EXEC` binary does not fit the address holes of a hardware engine.
+Two helpers turn a startup failure into a remedy. `platformFailureHint` and `linuxSystrapFailureHint` in `pkg/gvx/sandbox.go` explain a missing hypervisor or a denied `systrap` start. `nonPIEHintForGuestFile` in `pkg/gvx/nonpie.go` explains why a non-PIE `ET_EXEC` binary links below `systrap`'s minimum guest address and recommends a hardware engine when available.
 
 ---
 
@@ -101,13 +101,13 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 
 - **Irreversible lockdown**: `hostlockdown.Apply` runs once per process. A later `New` or `Restore` in the same process fails when it needs a resource that the active lockdown denies.
 - **One-shot execution**: A `Sandbox` runs one guest. Start a new `Sandbox` to run the image again.
-- **Save barriers**: Host terminal input and stdin reads park during a checkpoint save. `QuiesceForSave` and `ResumeAfterSave` in `pkg/gvx/boot_stdio.go` and `pkg/gvx/stdin_pump.go` hold that host input still until the save ends.
+- **Save barriers**: Host terminal input and stdin reads park during a checkpoint save. `QuiesceForSave` and `ResumeAfterSave` in `pkg/gvx/boot_stdio.go` and `pkg/gvx/stdin_pump.go` pause host input reads until the save completes.
 
 ---
 
 ## 4. Implementation Map
 
-This table maps the files of `pkg/gvx` to their role.
+This table maps each file in `pkg/gvx` to its role.
 
 | Files in `pkg/gvx/` | Role |
 | :--- | :--- |
@@ -119,40 +119,40 @@ This table maps the files of `pkg/gvx` to their role.
 | `hostmem.go`, `hostmem_darwin.go`, `hostmem_linux.go`, `hostmem_windows.go` | Host RAM size, reported memory total, effective memory limit, and restore file limit. |
 | `boot_vfs.go` | Filesystem registration, kernel root mount namespace, guest root overlay, `/proc`, `/sys`, `/dev`, and configured mounts. |
 | `boot_net.go` | Root network namespace, default `/etc` files, NAT and WireGuard stacks, port forwarder pre-binding, and `--auto-publish`. |
-| `state_bridge.go` | Declarations of `ttyState`, `stdinPump`, `stdioDevice`, `stdioFD`, `guestNetnsCreator`, and `memoryFileChunks` with their restore hooks. The context keys carry the restore stdio, its collector, and the hook of a network namespace. |
-| `boot_stdio.go` | `ttyState` and its methods: input translation, terminal ioctls, the window size, the kernel stdio setup, and the checkpoint save barriers. It also holds the methods of `stdioFD`, which serve the reads, writes, and ioctls of a guest standard stream. |
-| `stdio_device.go` | `Open` of the guest stdio devices, which creates their file descriptions. |
-| `stdin_pump.go` | Methods of `stdinPump`: the host reads behind guest stdin and the checkpoint save barriers. |
+| `state_bridge.go` | Declarations of `ttyState`, `stdinPump`, `stdioDevice`, `stdioFD`, `guestNetnsCreator`, and `memoryFileChunks` with restore hooks. Context keys carry restore stdio, its collector, and the network-namespace hook. |
+| `boot_stdio.go` | `ttyState` methods: input translation, terminal ioctls, window size, kernel stdio setup, and checkpoint save barriers. Also defines `stdioFD` methods for guest standard-stream reads, writes, and ioctls. |
+| `stdio_device.go` | Guest stdio device `Open`, creating file descriptions for standard streams. |
+| `stdin_pump.go` | `stdinPump` methods: host reads backing guest stdin and checkpoint save barriers. |
 | `tty_export.go`, `tty_darwin.go`, `tty_linux.go`, `tty_windows.go` | Host terminal detection, size, raw mode, and resize events. |
 | `identity.go`, `user.go`, `guestfile.go` | Hostname and `/etc/hosts`, guest user resolution from `/etc/passwd` and `/etc/group`, guest file reader. |
 | `reboot.go`, `keyctl.go` | Syscall table entries for `reboot(2)` and `keyctl(2)`. |
 | `elfheader.go`, `nonpie.go` | ELF64 header parsing for `-bin`, lowest load address, and the non-PIE failure hint. |
 | `image.go`, `image_pull.go` | Layer cache constructors, `initOCILayers`, `ResolveImage`, pull policy, and registry resolution order. |
 | `image_volumes.go` | Anonymous `tmpfs` volumes for OCI `Config.Volumes` paths and their copy budget. |
-| `erofs_restore.go` | `EROFSLayerMount` and the restore descriptor maps of EROFS layers. |
+| `erofs_restore.go` | `EROFSLayerMount` and EROFS layer restore descriptor maps. |
 | `hostcacerts.go` | Installs the collected host root certificates into the guest upper layer. |
 | `mounts.go` | `Mount` kinds and options, `ParseVolume`, `ParseMount`, `ParseTmpfs`, `openMounts` with its restore variant, `closeMounts`. |
 | `volumes.go`, `volumes_unix.go`, `volumes_windows.go`, `volumes_other.go` | `VolumeStore`: create, list, inspect, compact, remove, prune, and disk usage of named volumes. |
-| `volume_dir.go`, `volume_dir_link_other.go`, `volume_dir_link_windows.go` | Volume directory precedence and the migration of the directory of earlier releases. |
+| `volume_dir.go`, `volume_dir_link_other.go`, `volume_dir_link_windows.go` | Volume directory precedence and migration from earlier-release directories. |
 | `ephemeral_volume.go`, `ephemeral_volume_unix.go`, `ephemeral_volume_darwin.go`, `ephemeral_volume_linux.go`, `ephemeral_volume_windows.go` | Ephemeral `ext4lite` scratch images: root directory, staging files, and per-host file creation. |
-| `chunkmemory.go` | Backs the file chunks of `hostfs` and `ext4lite` with the kernel memory file. |
-| `netstack.go` | `stackOptions`, `initNetstack` with its restore variant, and the parsing of WireGuard peer ports. |
-| `nat_policy.go` | `NATPolicyConfig` parsing and the handlers of `net.policy_get` and `net.policy_set`. |
-| `unix_forward.go` | Guest Unix socket adapters, `dialGuestUnix`, boot-time forwards, and the save-time drain. |
-| `rpcfs_local.go` | `ServeMount` of a restore with `rungvx mount serve`, and the local `rpcfs` client over a pre-opened `hostfs.Workspace`. |
+| `chunkmemory.go` | Backs `hostfs` and `ext4lite` file chunks with the kernel memory file. |
+| `netstack.go` | `stackOptions`, `initNetstack` (and restore variant), and WireGuard peer-port parsing. |
+| `nat_policy.go` | `NATPolicyConfig` parsing and `net.policy_get` / `net.policy_set` handlers. |
+| `unix_forward.go` | Guest Unix socket adapters, `dialGuestUnix`, boot-time forwards, and save-time drain. |
+| `rpcfs_local.go` | Restore `ServeMount` for `rungvx mount serve`, and local `rpcfs` client over a pre-opened `hostfs.Workspace`. |
 | `platform_systrap_linux.go`, `platform_systrap_native.go`, `platform_systrap_other.go` | `openSystrap` and `probeStub` for each host OS. |
-| `syscallfilter_linux.go`, `syscallfilter_other.go` | Linux `seccomp` program of the Sentry and the nil variant for other hosts. |
+| `syscallfilter_linux.go`, `syscallfilter_other.go` | Sentry Linux `seccomp` program and the no-op stub for other hosts. |
 | `seccomp_enforce_linux.go`, `seccomp_log_linux.go`, `cgo_linux.go`, `nocgo_linux.go` | Build constants: `seccompLogOnly` behind the `gvx_seccomp_log` tag and `cgoBuild` for the C runtime. |
 | `lockdown_bridge_other.go`, `lockdown_bridge_windows.go` | Post-lockdown file broker and thread binder. |
 | `stub_probe.go` | `ProbeStub`, which starts one `systrap` stub for `rungvx stub`. |
 | `enginefault.go`, `enginefault_android.go`, `enginefault_other.go` | `ErrEngineFault` and the Android note that explains a killed stub. |
 | `control_server.go`, `control_ops.go` | `ServeControl`, `ShutdownControl`, capability list, event hub, and the ping, inspect, stats, process, event, and log handlers. |
-| `control_exec.go`, `control_fs.go`, `control_lifecycle.go`, `control_mount.go`, `control_net.go` | Handlers of one control RPC group each: `exec`, filesystem, lifecycle, mounts, and networking. |
+| `control_exec.go`, `control_fs.go`, `control_lifecycle.go`, `control_mount.go`, `control_net.go` | Control RPC handlers by group: `exec`, filesystem, lifecycle, mounts, and networking. |
 | `extension.go`, `extension_runner.go` | Extension SPI types, validation, `openExtensions`, `attachKernelExtensions`, and `closeWithExtensions`. |
-| `helper_proc_unix.go`, `helper_proc_windows.go` | `HelperProcess`, the pre-lockdown host worker of an extension. |
+| `helper_proc_unix.go`, `helper_proc_windows.go` | `HelperProcess` for pre-lockdown extension host workers. |
 | `checkpoint.go`, `checkpoint_bundle_file.go` | `CheckpointOptions`, `CheckpointManifest` (versions 1 to 3), bundle file handles, `Checkpoint`, and `CheckpointStream`. |
 | `restore.go` | `Restore`, manifest reading and validation, and restore platform selection. |
 | `system_info.go` | `ProbeSystemInfo`, the probe behind `rungvx system info`. |
-| `gvx_state_autogen.go` | Generated `pkg/state` methods of the savable `gvx` types. Regenerate it with `./scripts/gostateify.sh`. |
-| `control/`, `hostcerts/`, `shm/`, `tuning/`, `exttest/` | The subpackages with their owning pages: [`control-protocol.md`](../control-protocol.md) specifies `control`, and [`components/oci.md`](oci.md) the host certificates of `hostcerts`. [`extensions-plan.md` Section 4.2](../extensions-plan.md#42-seam-2-zero-copy-shared-memory-importer-pkggvxshm) specifies the importer `shm`, and [`tunables.md`](../tunables.md) the registry `tuning`. [`architecture.md` Section 2.1](../architecture.md#21-layered-subsystem-map-and-import-directionality) specifies the test helpers of `exttest`. |
+| `gvx_state_autogen.go` | Generated `pkg/state` methods for savable `gvx` types; regenerate with `./scripts/gostateify.sh`. |
+| `control/`, `hostcerts/`, `shm/`, `tuning/`, `exttest/` | Subpackage specifications: `control` ([`control-protocol.md`](../control-protocol.md)), `hostcerts` ([`components/oci.md`](oci.md)), `shm` ([`extensions-plan.md` Section 4.2](../extensions-plan.md#42-seam-2-zero-copy-shared-memory-importer-pkggvxshm)), `tuning` ([`tunables.md`](../tunables.md)), and `exttest` ([`architecture.md` Section 2.1](../architecture.md#21-layered-subsystem-map-and-import-directionality)). |
 | Tests | `pkg/gvx/*_test.go`, `e2e/sandbox_e2e_test.go`, `e2e/checkpoint_e2e_test.go`, `e2e/control_e2e_test.go`. |
