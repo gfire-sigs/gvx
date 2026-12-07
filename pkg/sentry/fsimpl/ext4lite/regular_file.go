@@ -114,7 +114,7 @@ func (fd *regularFD) PRead(ctx context.Context, dst usermem.IOSequence, offset i
 	if offset < 0 {
 		return 0, linuxerr.EINVAL
 	}
-	if err := checkRWFlags(opts.Flags); err != nil {
+	if err := fsutilx.CheckRWFlags(opts.Flags); err != nil {
 		return 0, err
 	}
 	n := dst.NumBytes()
@@ -205,7 +205,7 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 		return 0, offset, linuxerr.EINVAL
 	}
 	// RWF_DSYNC and RWF_SYNC behave as O_DSYNC and O_SYNC for this call.
-	if err := checkRWFlags(opts.Flags); err != nil {
+	if err := fsutilx.CheckRWFlags(opts.Flags); err != nil {
 		return 0, offset, err
 	}
 	d := fd.dentry
@@ -280,7 +280,7 @@ func (fd *regularFD) pwriteGated(ctx context.Context, src usermem.IOSequence, of
 			return 0, offset, false, nil
 		}
 	}
-	if appendsWrite(fd.vfsfd.StatusFlags(), opts.Flags) {
+	if fsutilx.AppendsWrite(fd.vfsfd.StatusFlags(), opts.Flags) {
 		ino.n.mu.RLock()
 		offset = int64(ino.n.size)
 		ino.n.mu.RUnlock()
@@ -303,7 +303,7 @@ func (fd *regularFD) pwriteGated(ctx context.Context, src usermem.IOSequence, of
 		now := d.fs.now()
 		ino.mutate(func(nd *node) {
 			nd.mtime, nd.ctime = now, now
-			nd.mode = writeClearPrivsMode(ctx, nd.mode, nd.uid, nd.gid)
+			nd.mode = clearPrivsMode(auth.CredentialsFromContext(ctx), nd.mode, nd.uid, nd.gid)
 		})
 		if kerr := ino.killCapabilityPolicy(policy); kerr != nil {
 			return n, offset + n, true, kerr
@@ -414,7 +414,7 @@ func (fd *regularFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 // FALLOC_FL_KEEP_SIZE, FALLOC_FL_COLLAPSE_RANGE, and FALLOC_FL_INSERT_RANGE.
 // The checks and their order follow vfs_fallocate and ext4_fallocate.
 func (fd *regularFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
-	op, keepSize, err := parseAllocMode(mode)
+	op, keepSize, err := fsutilx.ParseFallocateMode(mode, fsutilx.Ext4FallocateModes)
 	if err != nil {
 		return err
 	}
