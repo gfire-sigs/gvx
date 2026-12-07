@@ -68,7 +68,9 @@ func containsRepr(reprs []string, vm seccomp.ValueMatcher) bool {
 func TestHostFilesystemRulesAllowTheStatxCalls(t *testing.T) {
 	plat := platform.StaticSeccompInfo{PlatformName: "test", Filters: seccomp.NewSyscallRules()}
 	with, _ := config.Rules(config.Options{Platform: plat, HostFS: config.HostFSReadWrite})
+	with.Merge(embedderRules(Config{}, true, false))
 	without, _ := config.Rules(config.Options{Platform: plat})
+	without.Merge(embedderRules(Config{}, false, false))
 	if !with.Has(unix.SYS_STATX) {
 		t.Fatal("the host filesystem rules lack statx, so hostfs stat calls kill the process after the lockdown")
 	}
@@ -77,11 +79,15 @@ func TestHostFilesystemRulesAllowTheStatxCalls(t *testing.T) {
 	}
 
 	pathFlags := seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT)
+	cachedPathFlags := seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT | unix.AT_STATX_DONT_SYNC)
 	emptyPath := seccomp.MaskedEqual(unix.AT_EMPTY_PATH, unix.AT_EMPTY_PATH)
 
 	flags := statxArgReprs(t, with, 2)
 	if !containsRepr(flags, pathFlags) {
 		t.Errorf("the host filesystem rules lack statx with flags AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT; flag matchers: %v", flags)
+	}
+	if !containsRepr(flags, cachedPathFlags) {
+		t.Errorf("the host filesystem rules lack statx with flags AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT|AT_STATX_DONT_SYNC; flag matchers: %v", flags)
 	}
 	if !containsRepr(flags, emptyPath) {
 		t.Errorf("the host filesystem rules lack statx with AT_EMPTY_PATH; flag matchers: %v", flags)
@@ -98,5 +104,8 @@ func TestHostFilesystemRulesAllowTheStatxCalls(t *testing.T) {
 	}
 	if containsRepr(baseFlags, pathFlags) {
 		t.Errorf("the base rules allow the path form of statx without a host directory")
+	}
+	if containsRepr(baseFlags, cachedPathFlags) {
+		t.Errorf("the base rules allow the cached path form of statx without a host directory")
 	}
 }

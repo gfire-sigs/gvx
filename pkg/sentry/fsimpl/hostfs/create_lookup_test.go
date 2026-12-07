@@ -65,14 +65,14 @@ func TestCreateAndUnlinkSkipParentRevalidation(t *testing.T) {
 // TestParentStatAfterCreateSeesNewTimes checks that the parent directory's own
 // attributes still refresh after a guest create, so its mtime is current.
 func TestParentStatAfterCreateSeesNewTimes(t *testing.T) {
-	e := newEnv(t)
+	e, _, clock := newCountEnv(t)
 	e.mustMkdir("d")
 	old := time.Unix(1_000_000, 0)
 	if err := os.Chtimes(e.host("d"), old, old); err != nil {
 		t.Fatal(err)
 	}
-	// Let the guest cache of d expire, so it rereads the old mtime.
-	time.Sleep(cacheTTL + 100*time.Millisecond)
+	// Advance past cacheTTL so the guest rereads the old mtime.
+	clock.advance(2 * cacheTTL)
 	before := e.mustStat("d")
 	if before.Mtime.Sec != old.Unix() {
 		t.Fatalf("mtime before = %d, want %d", before.Mtime.Sec, old.Unix())
@@ -81,6 +81,25 @@ func TestParentStatAfterCreateSeesNewTimes(t *testing.T) {
 	after := e.mustStat("d")
 	if after.Mtime.Sec == old.Unix() {
 		t.Fatalf("parent mtime after create = %d, still the old value", after.Mtime.Sec)
+	}
+}
+
+// TestReadLookupThroughMutatedDirStaysWarm checks that read-side lookups
+// through a directory whose timesStale flag was set by a guest create stay on
+// the shared RLock path without host calls.
+func TestReadLookupThroughMutatedDirStaysWarm(t *testing.T) {
+	e, ch, _ := newCountEnv(t)
+	e.mustMkdir("d")
+	e.writeFile("d/existing", []byte("ok"))
+	_ = e.mustStat("d/existing")
+	e.createN("d", 0, 1)
+	ch.reset()
+	st := e.mustStat("d/existing")
+	if st.Size != 2 {
+		t.Fatalf("size = %d, want 2", st.Size)
+	}
+	if got := ch.total(); got != 0 {
+		t.Errorf("stat through mutated parent made %d host calls %s, want 0", got, ch.dump())
 	}
 }
 
@@ -191,13 +210,16 @@ func TestExclusiveCreateOfHostEntriesFails(t *testing.T) {
 	if err := os.WriteFile(e.host("d/file"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("missing", e.host("d/dangling")); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.Mkdir(e.host("d/sub"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"file", "dangling", "sub"} {
+	names := []string{"file", "sub"}
+	if err := os.Symlink("missing", e.host("d/dangling")); err == nil {
+		names = append(names, "dangling")
+	} else {
+		t.Logf("skipping dangling symlink subcase (host cannot create symlinks: %v)", err)
+	}
+	for _, name := range names {
 		fd, err := e.open("d/"+name, linux.O_CREAT|linux.O_EXCL|linux.O_WRONLY, 0o644)
 		if err == nil {
 			fd.DecRef(e.ctx)

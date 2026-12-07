@@ -72,6 +72,12 @@ func (fs *filesystem) lookupChildStatLocked(parent *dentry, name string, cached 
 		return nil, nil, translateLookupError(err)
 	}
 	until := now + int64(cacheTTL)
+	if cached {
+		// Do not mark unsynced NFS client-cache attributes fresh so a failed
+		// unlink (EISDIR, EPERM, EROFS, EBUSY) never leaks stale metadata to
+		// subsequent stat or open calls.
+		until = 0
+	}
 	if child != nil {
 		if child.inode.matches(e) {
 			child.inode.commitMeta(e, seq, until)
@@ -233,7 +239,9 @@ func (fs *filesystem) stepReadLocked(ctx context.Context, rp *vfs.ResolvingPath,
 		return nil, false, false, nil
 	}
 	if !child.inode.metaFresh(now) {
-		return nil, false, false, nil
+		if rp.Final() || !child.inode.isDir() || !child.inode.identityFresh(now) {
+			return nil, false, false, nil
+		}
 	}
 	if err := rp.CheckMount(ctx, &child.vfsd); err != nil {
 		return nil, false, true, err

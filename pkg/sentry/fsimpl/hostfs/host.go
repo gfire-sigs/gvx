@@ -82,9 +82,9 @@ type hostBackend interface {
 	fstatDir(dir hostDirHandle) (hostInfo, error)
 	// lstatAt is lstat for name inside dir.
 	lstatAt(dir hostDirHandle, name string) (hostInfo, error)
-	// lstatAtCached is lstatAt that may answer from the attributes in the
-	// client cache of a network file system instead of asking the server.
-	// The result can be a few seconds old.
+	// lstatAtCached is lstatAt with AT_STATX_DONT_SYNC on Linux so a network
+	// file system may answer from its client attribute cache without server
+	// revalidation. Cached attributes may be arbitrarily stale while resident.
 	lstatAtCached(dir hostDirHandle, name string) (hostInfo, error)
 	// openChildAt is open for name inside dir.
 	openChildAt(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, error)

@@ -341,6 +341,7 @@ func createIn(parent int, name, rel string, flags int, perm os.FileMode) (*os.Fi
 	info, err := fstatCreatedInfo(fd)
 	if err != nil {
 		_ = unix.Close(fd)
+		_ = unix.Unlinkat(parent, name, 0)
 		return nil, hostInfo{}, fmt.Errorf("hostfs: fstat %q: %w", rel, err)
 	}
 	return os.NewFile(uintptr(fd), rel), info, nil

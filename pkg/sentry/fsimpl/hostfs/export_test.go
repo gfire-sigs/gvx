@@ -121,7 +121,7 @@ func (c *countingHost) Listings() int { return c.listings() }
 var pathCalls = map[string]bool{
 	"open": true, "openDir": true, "lstat": true, "mkdir": true, "unlink": true,
 	"rmdir": true, "rename": true, "link": true, "readlink": true, "readDir": true,
-	"syncDir": true, "chtimes": true,
+	"readDirNames": true, "syncDir": true, "chtimes": true,
 }
 
 func (c *countingHost) got(name string) int {
@@ -305,7 +305,12 @@ func (c *countingHost) openChildAtInfo(dir hostDirHandle, name string, flags int
 	if err != nil {
 		return nil, hostInfo{}, err
 	}
-	info, err := c.fstat(f)
+	var info hostInfo
+	if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL {
+		info, err = c.fstatCreated(f)
+	} else {
+		info, err = c.fstat(f)
+	}
 	if err != nil {
 		_ = f.Close()
 		if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL {

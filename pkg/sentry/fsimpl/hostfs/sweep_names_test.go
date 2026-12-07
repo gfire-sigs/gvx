@@ -44,6 +44,10 @@ func TestOpenSweepStatsOnlyEphemeralNames(t *testing.T) {
 	if err := os.Mkdir(ephemeralDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	staleMetaTmp := filepath.Join(dir, MetaFileName+".tmp.stale")
+	if err := os.WriteFile(staleMetaTmp, []byte("tmp"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	ch := &countingHost{}
 	ws, err := openWorkspace(dir, false, workspaceOptions{
@@ -65,6 +69,9 @@ func TestOpenSweepStatsOnlyEphemeralNames(t *testing.T) {
 	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
 		t.Errorf("stale ephemeral file survived the sweep (err=%v)", err)
 	}
+	if _, err := os.Stat(staleMetaTmp); !os.IsNotExist(err) {
+		t.Errorf("stale meta temp file survived the sweep (err=%v)", err)
+	}
 	if _, err := os.Stat(ephemeralDir); err != nil {
 		t.Errorf("sweep removed a directory with an ephemeral name: %v", err)
 	}
@@ -73,13 +80,13 @@ func TestOpenSweepStatsOnlyEphemeralNames(t *testing.T) {
 	}
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	if ch.calls["readDirNames"] == 0 {
-		t.Errorf("sweep did not list names: calls=%v", ch.calls)
+	if ch.calls["readDirNames"] == 0 || ch.calls["readDirNamesAt"] == 0 {
+		t.Errorf("sweep did not list names via readDirNames and readDirNamesAt: calls=%v", ch.calls)
 	}
 	if n := ch.calls["readDir"] + ch.calls["readDirAt"]; n != 0 {
 		t.Errorf("startup made %d typed listings, want 0: calls=%v", n, ch.calls)
 	}
 	if n := ch.calls["lstat"]; n > 4 {
-		t.Errorf("startup made %d lstat calls for %d entries, want a few: calls=%v", n, plain+2, ch.calls)
+		t.Errorf("startup made %d lstat calls for %d entries, want a few: calls=%v", n, plain+3, ch.calls)
 	}
 }

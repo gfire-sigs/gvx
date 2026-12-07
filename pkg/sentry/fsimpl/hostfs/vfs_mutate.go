@@ -450,11 +450,14 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if name == "." || name == ".." {
 		return linuxerr.EISDIR
 	}
-	// With PermHost the entry only feeds the type and permission checks and
-	// the removal, so a host lookup may use the client attribute cache: on
-	// NFS that saves a GETATTR per unlink. PermVirtual keys .gvx_meta on the
-	// link count, which must be current.
-	child, hostEntry, err := fs.lookupChildStatLocked(parent, name, fs.ws.permMode == PermHost)
+	// With PermHost on a non-sticky directory, the entry only feeds the type
+	// check and removal, so a host lookup may use the client attribute cache
+	// (saving an NFS GETATTR per unlink). Sticky directories revalidate owner
+	// UID against current host metadata, and PermVirtual keys .gvx_meta on the
+	// current link count. (A remote NFS hard link added concurrently while
+	// cached nlink stays 1 is an accepted PermHost client-cache tradeoff.)
+	useCached := fs.ws.permMode == PermHost && linux.FileMode(parent.inode.snapshot().attr.Mode)&linux.ModeSticky == 0
+	child, hostEntry, err := fs.lookupChildStatLocked(parent, name, useCached)
 	if err != nil {
 		return err
 	}

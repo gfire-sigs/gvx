@@ -81,7 +81,6 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 
 	finishCreate := func(parent, child *dentry, h *hostHandle, name string) (*vfs.FileDescription, error) {
 		defer child.DecRef(ctx)
-		unlock()
 		fd, err := child.open(ctx, rp, opts, h)
 		if err != nil {
 			return nil, err
@@ -110,6 +109,7 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 			child, h, attempted, err := fs.createFirstForOpenLocked(rp, parent, name, opts.Mode)
 			switch {
 			case attempted && err == nil:
+				unlock()
 				return finishCreate(parent, child, h, name)
 			case attempted && errors.Is(err, iofs.ErrExist):
 				// The name is taken: stop creating first in this directory
@@ -144,6 +144,7 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 			if createErr != nil {
 				return nil, createErr
 			}
+			unlock()
 			return finishCreate(parent, createdChild, createdHandle, name)
 		}
 		if err != nil {

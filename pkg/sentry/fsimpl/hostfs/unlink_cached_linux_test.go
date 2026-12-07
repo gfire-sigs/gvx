@@ -17,6 +17,8 @@ package hostfs
 import (
 	"os"
 	"testing"
+
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 )
 
 // TestUnlinkReadsCachedAttributesInPermHost checks that a guest unlink with
@@ -56,7 +58,7 @@ func TestUnlinkReadsCachedAttributesInPermHost(t *testing.T) {
 			})
 			e.mkdirChain("a/b")
 			e.writeFile("a/b/f", []byte("x"))
-			// The host removes the file behind the guest, so the guest
+			// The host creates the file behind the guest, so the guest
 			// lookup of the name has no cached entry to reuse.
 			if err := os.WriteFile(dir+"/a/b/g", []byte("x"), 0o644); err != nil {
 				t.Fatal(err)
@@ -73,6 +75,43 @@ func TestUnlinkReadsCachedAttributesInPermHost(t *testing.T) {
 			}
 			if _, err := os.Lstat(dir + "/a/b/g"); !os.IsNotExist(err) {
 				t.Errorf("host file still there after unlink: %v", err)
+			}
+
+			if tc.mode == PermHost {
+				// Failed unlink (EISDIR) must not cache unsynced attributes as fresh.
+				if err := os.Mkdir(dir+"/a/b/subdir", 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.unlink("a/b/subdir"); !linuxerr.Equals(linuxerr.EISDIR, err) {
+					t.Fatalf("unlink(dir) = %v, want EISDIR", err)
+				}
+				ch.reset()
+				_ = e.mustStat("a/b/subdir")
+				if got := ch.got("lstatAt"); got == 0 {
+					t.Errorf("stat after failed cached unlink reused unsynced cache: %s", ch.dump())
+				}
+
+				// Sticky directories revalidate owner metadata without AT_STATX_DONT_SYNC.
+				if err := os.Mkdir(dir+"/a/sticky", 0o777); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir+"/a/sticky", os.ModeSticky|0o777); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dir+"/a/sticky/k", []byte("x"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				_ = e.mustStat("a/sticky")
+				ch.reset()
+				if err := e.unlink("a/sticky/k"); err != nil {
+					t.Fatalf("unlink in sticky dir: %v", err)
+				}
+				if got := ch.got("lstatAtCached"); got != 0 {
+					t.Errorf("unlink in sticky dir made %d lstatAtCached calls %s, want 0", got, ch.dump())
+				}
+				if got := ch.got("lstatAt"); got == 0 {
+					t.Errorf("unlink in sticky dir made 0 lstatAt calls %s, want >= 1", ch.dump())
+				}
 			}
 		})
 	}

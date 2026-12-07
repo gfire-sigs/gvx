@@ -33,9 +33,14 @@ func TestCreateReadsCachedAttributes(t *testing.T) {
 	if got := ch.got("openChildAt"); got != 1 {
 		t.Errorf("create made %d openChildAt calls %s, want 1", got, ch.dump())
 	}
-	for _, op := range []string{"fstat", "fstatCreated"} {
-		if got := ch.got(op); got != 0 {
-			t.Errorf("create made %d %s calls %s, want 0", got, op, ch.dump())
-		}
+	if got := ch.got("fstat"); got != 0 {
+		t.Errorf("create made %d fstat calls %s, want 0", got, ch.dump())
+	}
+	wantCreated := 1
+	if _, ok := ch.hostBackend.(childInfoOpener); ok {
+		wantCreated = 0
+	}
+	if got := ch.got("fstatCreated"); got != wantCreated {
+		t.Errorf("create made %d fstatCreated calls %s, want %d", got, ch.dump(), wantCreated)
 	}
 }
