@@ -554,17 +554,24 @@ func (w *Workspace) sweepEphemeralExcept(claimed map[string]struct{}) {
 		if err != nil {
 			continue
 		}
-		entries, err := w.host.readDir(hostDir)
+		// List names only: a typed listing costs an lstat per entry on
+		// NFSv3, and ephemeral names are rare.
+		names, err := w.host.readDirNames(hostDir)
 		if err != nil {
 			continue
 		}
-		for _, e := range entries {
-			if e.kind == hostKindRegular && isEphemeralName(e.name) {
-				if _, keep := claimed[joinRelPath(dir, e.name)]; keep {
-					continue
-				}
-				_ = w.host.unlink(hostChild(hostDir, e.name))
+		for _, name := range names {
+			if !isEphemeralName(name) {
+				continue
 			}
+			if _, keep := claimed[joinRelPath(dir, name)]; keep {
+				continue
+			}
+			child := hostChild(hostDir, name)
+			if info, err := w.host.lstat(child); err != nil || info.kind != hostKindRegular {
+				continue
+			}
+			_ = w.host.unlink(child)
 		}
 	}
 }

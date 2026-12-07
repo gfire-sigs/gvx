@@ -53,10 +53,26 @@ func lstatatInfo(dirfd int, name string) (hostInfo, error) {
 	return statxInfo(dirfd, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT)
 }
 
+// lstatatCachedInfo is lstatatInfo with AT_STATX_DONT_SYNC, so a network file
+// system may answer from its attribute cache. embedderRules in
+// pkg/gvx/syscallfilter_linux.go allows these flags when host directories are
+// mounted.
+func lstatatCachedInfo(dirfd int, name string) (hostInfo, error) {
+	return statxInfo(dirfd, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT|unix.AT_STATX_DONT_SYNC)
+}
+
 // fstatInfo reads the metadata of the open descriptor fd. The base seccomp rule
 // allows statx on a descriptor with AT_EMPTY_PATH and an empty name.
 func fstatInfo(fd int) (hostInfo, error) {
 	return statxInfo(fd, "", unix.AT_EMPTY_PATH)
+}
+
+// fstatCreatedInfo reads the metadata of a file just created through fd.
+// AT_STATX_DONT_SYNC lets a network file system answer from the attributes
+// that the create and its reply left in the client cache. The base seccomp
+// rule allows it: it checks only the AT_EMPTY_PATH bit.
+func fstatCreatedInfo(fd int) (hostInfo, error) {
+	return statxInfo(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC)
 }
 
 func statxInfo(dirfd int, name string, flags int) (hostInfo, error) {

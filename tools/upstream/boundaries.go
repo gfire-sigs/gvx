@@ -1069,6 +1069,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/pgalloc", "unit tests allocate pgalloc.MemoryFile for guest pages"},
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/hostlockdown"}, "pkg/seccomp", "Linux lockdown tests install a seccomp filter via Options.InstallSyscallFilter"},
+	{[]string{"pkg/gvx"}, "pkg/bpf", "Linux seccomp filter tests compile and execute built BPF programs"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/hostlockdown", "Windows lockdown test verifies stub execution after hostlockdown.Apply"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/hostlockdown", "Darwin watcher test verifies hostfs operation after hostlockdown.Apply"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/waiter", "FIFO unit test blocks inside VFS via waiter.Queue"},
