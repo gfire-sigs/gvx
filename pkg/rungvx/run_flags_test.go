@@ -389,6 +389,32 @@ func TestRunFlagsUmaskAndHostfsMountOptions(t *testing.T) {
 	}
 }
 
+func TestRunFlagsHostUser(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantUser string
+		wantHost bool
+	}{
+		{"keyword", []string{"--user=host", "-image=x"}, "", true},
+		{"keyword with space", []string{"-u", " host ", "-image=x"}, "", true},
+		{"uppercase not keyword", []string{"--user=HOST", "-image=x"}, "HOST", false},
+		{"host group", []string{"--user=host:host", "-image=x"}, "host:host", false},
+		{"number", []string{"--user=1000", "-image=x"}, "1000", false},
+		{"unset", []string{"-image=x"}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, _, done, stderr := parse(t, tc.args...)
+			if done {
+				t.Fatalf("parseRunArgs ended the command: %s", stderr)
+			}
+			if rc.cfg.User != tc.wantUser || rc.cfg.HostIdentity != tc.wantHost {
+				t.Fatalf("User = %q, HostIdentity = %v, want %q, %v", rc.cfg.User, rc.cfg.HostIdentity, tc.wantUser, tc.wantHost)
+			}
+		})
+	}
+}
+
 func TestRunFlagsMountSymlinksHost(t *testing.T) {
 	wsDir := t.TempDir()
 	spec := "type=bind,src=" + wsDir + ",dst=/work,readonly,symlinks=host"

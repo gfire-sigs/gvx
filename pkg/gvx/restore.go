@@ -658,6 +658,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		detachDebugLog:   attachDebugLogSink(cfg.DebugLog),
 	}
 	sb.initControlState()
+	if err := sb.captureHostIdentity(); err != nil {
+		return nil, errors.Join(err, sb.Close())
+	}
 	if cfg.HostCACerts {
 		roots, err := hostcerts.Collect(ctx, cfg.Warnings)
 		if err != nil {

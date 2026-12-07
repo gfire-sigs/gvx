@@ -514,6 +514,7 @@ func (s *Sandbox) createInitialGuestProcess(ctx context.Context, sctx, sctxWithR
 	if err != nil {
 		return nil, nil, err
 	}
+	s.warnHostPermUser(user.UID)
 
 	fdTable := k.NewFDTable()
 	tty, cleanupStdio, err := s.setupKernelStdio(ctx, sctx, vfsObj, creds, fdTable)
