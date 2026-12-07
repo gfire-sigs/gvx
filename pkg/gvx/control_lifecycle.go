@@ -30,10 +30,14 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
 
-// Pause pauses all guest vCPUs/tasks and optionally quiesces host network traffic.
+// Pause pauses all guest vCPUs/tasks and optionally quiesces host network
+// traffic. It also quiesces io_uring, so no worker, poller, or timer runs
+// guest-visible work while the sandbox is paused. It returns
+// ErrPauseIOUringBusy when io_uring work does not stop in time.
 func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 	s.mu.Lock()
 	if s.closing || s.closed || s.stopping {
@@ -70,10 +74,23 @@ func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 	quiescers := s.saveQuiescersLocked()
 	s.mu.Unlock()
 
+	// Quiesce in the checkpoint order (C-8): io_uring phase 1 before
+	// Kernel.Pause, io_uring phase 2 after it, then the network backends.
+	if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
+		return pauseIOUringError(err)
+	}
 	if dog != nil {
 		dog.Stop()
 	}
 	k.Pause()
+	if err := iouring.QuiesceForSave(ctx, k, 500*time.Millisecond); err != nil {
+		// QuiesceForSave already resumed io_uring.
+		if dog != nil {
+			dog.Start()
+		}
+		k.Unpause()
+		return pauseIOUringError(err)
+	}
 	if quiesceNet {
 		for _, q := range quiescers {
 			q.QuiesceForSave()
@@ -83,6 +100,7 @@ func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 	s.mu.Lock()
 	s.userPaused = true
 	s.userPauseQuiesced = quiesceNet
+	s.userPauseIOUring = true
 	s.mu.Unlock()
 
 	s.emitEvent("lifecycle", "pause", map[string]string{
@@ -116,15 +134,21 @@ func (s *Sandbox) Unpause(ctx context.Context) error {
 	}
 	dog := s.activeWatchdog
 	wasQuiesced := s.userPauseQuiesced
+	ioUringPaused := s.userPauseIOUring
 	quiescers := s.saveQuiescersLocked()
 	s.userPaused = false
 	s.userPauseQuiesced = false
+	s.userPauseIOUring = false
 	s.mu.Unlock()
 
+	// Resume in the reverse of the Pause order.
 	if wasQuiesced {
 		for _, q := range quiescers {
 			_ = q.ResumeAfterSave()
 		}
+	}
+	if ioUringPaused {
+		iouring.ResumeAfterSave(k)
 	}
 	if dog != nil {
 		dog.Start()
@@ -133,6 +157,14 @@ func (s *Sandbox) Unpause(ctx context.Context) error {
 
 	s.emitEvent("lifecycle", "unpause", nil)
 	return nil
+}
+
+// pauseIOUringError maps an io_uring quiesce error of Pause.
+func pauseIOUringError(err error) error {
+	if errors.Is(err, iouring.ErrBusy) {
+		return ErrPauseIOUringBusy
+	}
+	return fmt.Errorf("gvx: quiesce io_uring for pause: %w", err)
 }
 
 func (s *Sandbox) handlePause(ctx context.Context, stream *control.Stream, raw json.RawMessage) error {

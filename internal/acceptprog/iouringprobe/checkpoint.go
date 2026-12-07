@@ -1053,3 +1053,58 @@ func runCheckpointTwoRings() error {
 	fmt.Println("VERIFIED:two-rings")
 	return nil
 }
+
+// runPauseLinkedWrite submits a 1 s TIMEOUT hard-linked to a WRITE of
+// "FIRED\n" to stdout and prints READY:pause-write. The host pauses the
+// sandbox before the timeout expires. While the sandbox stays paused,
+// io_uring must not run the timer or the write.
+func runPauseLinkedWrite() error {
+	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	ts := kernelTimespec{Sec: 1}
+	msg := []byte("FIRED\n")
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpTimeout,
+		Flags:    ioSQEIOHardlink,
+		Addr:     uint64(uintptr(unsafe.Pointer(&ts))),
+		Len:      1,
+		UserData: 1,
+	})
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpWrite,
+		FD:       1,
+		Addr:     uint64(uintptr(unsafe.Pointer(&msg[0]))),
+		Len:      uint32(len(msg)),
+		Off:      ^uint64(0),
+		UserData: 2,
+	})
+	if n, errno := r.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
+		return fmt.Errorf("submit timeout+write = (%d, %v)", n, errno)
+	}
+	fmt.Println("READY:pause-write")
+	for {
+		_, errno := r.enter(0, 2, ioRingEnterGetEvents, nil, 0)
+		if errno == unix.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return fmt.Errorf("wait for timeout+write: %v", errno)
+		}
+		break
+	}
+	cqes, err := readCQEsWithTimeout(r, 2, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	if cqes[0].UserData != 1 || cqes[0].Res != -int32(unix.ETIME) {
+		return fmt.Errorf("timeout cqe = %+v, want -ETIME", cqes[0])
+	}
+	if cqes[1].UserData != 2 || cqes[1].Res != int32(len(msg)) {
+		return fmt.Errorf("write cqe = %+v, want %d", cqes[1], len(msg))
+	}
+	return nil
+}

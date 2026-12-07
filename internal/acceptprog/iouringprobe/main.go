@@ -130,6 +130,12 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("DONE")
+	case "pause-linked-write":
+		if err := runPauseLinkedWrite(); err != nil {
+			fmt.Printf("FAIL pause-linked-write: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("DONE")
 	case "checkpoint-two-rings":
 		if err := runCheckpointTwoRings(); err != nil {
 			fmt.Printf("FAIL checkpoint-two-rings: %v\n", err)

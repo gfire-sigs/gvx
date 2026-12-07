@@ -583,6 +583,10 @@ A live SQPOLL poller stays out of phase 1. The guest still runs then, so a pause
 
 `ResumeAfterSave` clears queued worker tags and reopens drops and the pool before it reopens foreign callbacks. For each ring, `resumeRingActive` resumes timers, re-arms paused futex waits on `laneDrop`, and enqueues every armed request once. `ResumeAfterSave` then dispatches ready workers, resumes SQPOLL, and opens the worker gate last. `WaitPrepare` can fault on guest memory, so a re-arm never runs on the resume goroutine or a watcher.
 
+A checkpoint resumes in the reverse of the quiesce order: `rpcfs` mounts, then network backends, then `ResumeAfterSave`, then `Kernel.Unpause`.
+
+`Sandbox.Pause` runs both phases in the same order as a checkpoint, so no worker, poller, or timer runs guest-visible work while the sandbox is paused. When a phase returns `ErrBusy`, `Pause` leaves the sandbox running and returns `ErrPauseIOUringBusy`. A checkpoint of a paused sandbox skips both phases, and its rollback leaves `io_uring` quiesced. `Unpause` resumes the network backends, then `io_uring`, then the kernel.
+
 Section 9.2 defines how a running worker reaches a quiescent state. `Ring.Release`, task exit, and `execve` never wait for a worker, a watcher, or a poller (Section 3.8). `Kernel.Pause` therefore never waits behind a blocked host call.
 
 Performance notes: `Registry.cbState` is a single registry-wide atomic word shared across every foreign `pollCallback.NotifyEvent` cache line in the sandbox. The unconditional post-checkpoint rescan of `reqArmed` requests enqueues each armed request once, interrupting each owning task once on resume or restore.

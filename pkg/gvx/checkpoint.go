@@ -67,6 +67,10 @@ var ErrCheckpointEphemeralVolume = errors.New("gvx: sandboxes with ephemeral ext
 // checkpoint save.
 var ErrCheckpointIOUringBusy = errors.New("gvx: in-flight io_uring work prevents checkpoint")
 
+// ErrPauseIOUringBusy reports that active io_uring state prevents Pause from
+// stopping io_uring work.
+var ErrPauseIOUringBusy = errors.New("gvx: in-flight io_uring work prevents pause")
+
 const (
 	// CheckpointManifestVersion is the version for bundles without a NAT policy
 	// or capped ext4lite volume mounts.
@@ -779,6 +783,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	quiescers := s.saveQuiescersLocked()
 	alreadyPaused := s.userPaused
 	alreadyQuiesced := s.userPauseQuiesced
+	ioUringPaused := s.userPauseIOUring
 	s.mu.Unlock()
 	if files == nil {
 		return fmt.Errorf("%w: Config.CheckpointDir must be set before New or Restore", ErrInvalidConfig)
@@ -808,13 +813,17 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	// Phase 1 of two-phase io_uring quiesce runs before Kernel.Pause so the
 	// guest does not stall for the full timeout when a worker blocks in a
 	// non-interruptible host call (C-2).
-	if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
-		if errors.Is(err, iouring.ErrBusy) {
-			return ErrCheckpointIOUringBusy
+	// A Pause already quiesced io_uring and keeps it quiesced until Unpause.
+	ioUringQuiescedHere := false
+	if !ioUringPaused {
+		if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
+			if errors.Is(err, iouring.ErrBusy) {
+				return ErrCheckpointIOUringBusy
+			}
+			return fmt.Errorf("gvx: pre-quiesce io_uring for checkpoint: %w", err)
 		}
-		return fmt.Errorf("gvx: pre-quiesce io_uring for checkpoint: %w", err)
+		ioUringQuiescedHere = true
 	}
-	ioUringQuiescedHere := true
 
 	if !alreadyPaused {
 		if dog != nil {
@@ -840,11 +849,18 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 			s.mu.Lock()
 			s.userPaused = false
 			s.userPauseQuiesced = false
+			s.userPauseIOUring = false
 			s.mu.Unlock()
 			alreadyPaused = false
 		}
-		if ioUringQuiescedHere {
-			iouring.ResumeAfterSave(k)
+		// Resume in the reverse of the quiesce order (C-8): rpcfs mounts,
+		// then the network backends, then io_uring.
+		if rpcQuiescedHere {
+			for _, q := range rpcQuiescers {
+				if err := q.ResumeAfterSave(); err != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", err))
+				}
+			}
 		}
 		if quiescedHere {
 			for _, q := range quiescers {
@@ -853,12 +869,8 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 				}
 			}
 		}
-		if rpcQuiescedHere {
-			for _, q := range rpcQuiescers {
-				if err := q.ResumeAfterSave(); err != nil {
-					retErr = errors.Join(retErr, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", err))
-				}
-			}
+		if ioUringQuiescedHere {
+			iouring.ResumeAfterSave(k)
 		}
 		if !alreadyPaused {
 			if dog != nil {
@@ -874,12 +886,14 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	// Quiesce order requirement (C-8): io_uring quiesce MUST run strictly
 	// before network and rpcfs quiescers so any in-flight io_uring socket or
 	// rpcfs operation drains before those backends pause.
-	if err := iouring.QuiesceForSave(ctx, k, 500*time.Millisecond); err != nil {
-		ioUringQuiescedHere = false
-		if errors.Is(err, iouring.ErrBusy) {
-			return ErrCheckpointIOUringBusy
+	if ioUringQuiescedHere {
+		if err := iouring.QuiesceForSave(ctx, k, 500*time.Millisecond); err != nil {
+			ioUringQuiescedHere = false
+			if errors.Is(err, iouring.ErrBusy) {
+				return ErrCheckpointIOUringBusy
+			}
+			return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
 		}
-		return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
 	}
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
@@ -960,6 +974,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	s.mu.Lock()
 	s.userPaused = false
 	s.userPauseQuiesced = false
+	s.userPauseIOUring = false
 	s.mu.Unlock()
 	k.SetSaveSuccess(false)
 	k.Kill(linux.WaitStatusExit(0))
@@ -1135,6 +1150,7 @@ func (s *Sandbox) checkpointStreamRun(
 	quiescers := s.saveQuiescersLocked()
 	alreadyPaused := s.userPaused
 	alreadyQuiesced := s.userPauseQuiesced
+	ioUringPaused := s.userPauseIOUring
 	s.mu.Unlock()
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
@@ -1159,13 +1175,17 @@ func (s *Sandbox) checkpointStreamRun(
 	}
 
 	// Phase 1 of two-phase io_uring quiesce runs before Kernel.Pause (C-2).
-	if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
-		if errors.Is(err, iouring.ErrBusy) {
-			return ErrCheckpointIOUringBusy
+	// A Pause already quiesced io_uring and keeps it quiesced until Unpause.
+	ioUringQuiescedHere := false
+	if !ioUringPaused {
+		if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
+			if errors.Is(err, iouring.ErrBusy) {
+				return ErrCheckpointIOUringBusy
+			}
+			return fmt.Errorf("gvx: pre-quiesce io_uring for checkpoint: %w", err)
 		}
-		return fmt.Errorf("gvx: pre-quiesce io_uring for checkpoint: %w", err)
+		ioUringQuiescedHere = true
 	}
-	ioUringQuiescedHere := true
 
 	if !alreadyPaused {
 		if dog != nil {
@@ -1190,11 +1210,18 @@ func (s *Sandbox) checkpointStreamRun(
 			s.mu.Lock()
 			s.userPaused = false
 			s.userPauseQuiesced = false
+			s.userPauseIOUring = false
 			s.mu.Unlock()
 			alreadyPaused = false
 		}
-		if ioUringQuiescedHere {
-			iouring.ResumeAfterSave(k)
+		// Resume in the reverse of the quiesce order (C-8): rpcfs mounts,
+		// then the network backends, then io_uring.
+		if rpcQuiescedHere {
+			for _, q := range rpcQuiescers {
+				if rErr := q.ResumeAfterSave(); rErr != nil {
+					err = errors.Join(err, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", rErr))
+				}
+			}
 		}
 		if quiescedHere {
 			for _, q := range quiescers {
@@ -1203,12 +1230,8 @@ func (s *Sandbox) checkpointStreamRun(
 				}
 			}
 		}
-		if rpcQuiescedHere {
-			for _, q := range rpcQuiescers {
-				if rErr := q.ResumeAfterSave(); rErr != nil {
-					err = errors.Join(err, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", rErr))
-				}
-			}
+		if ioUringQuiescedHere {
+			iouring.ResumeAfterSave(k)
 		}
 		if !alreadyPaused {
 			if dog != nil {
@@ -1230,12 +1253,14 @@ func (s *Sandbox) checkpointStreamRun(
 	}
 	// Quiesce order requirement (C-8): io_uring quiesce MUST run strictly
 	// before network and rpcfs quiescers.
-	if err := iouring.QuiesceForSave(ctx, k, 500*time.Millisecond); err != nil {
-		ioUringQuiescedHere = false
-		if errors.Is(err, iouring.ErrBusy) {
-			return ErrCheckpointIOUringBusy
+	if ioUringQuiescedHere {
+		if err := iouring.QuiesceForSave(ctx, k, 500*time.Millisecond); err != nil {
+			ioUringQuiescedHere = false
+			if errors.Is(err, iouring.ErrBusy) {
+				return ErrCheckpointIOUringBusy
+			}
+			return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
 		}
-		return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
 	}
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
@@ -1311,6 +1336,7 @@ func (s *Sandbox) checkpointStreamRun(
 	s.mu.Lock()
 	s.userPaused = false
 	s.userPauseQuiesced = false
+	s.userPauseIOUring = false
 	s.mu.Unlock()
 	if streamErr == nil {
 		s.checkpointStopped.Store(true)

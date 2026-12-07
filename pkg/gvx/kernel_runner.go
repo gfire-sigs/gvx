@@ -810,8 +810,10 @@ func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
 	s.mu.Lock()
 	wasPaused := s.userPaused
 	wasQuiesced := s.userPauseQuiesced
+	ioUringPaused := s.userPauseIOUring
 	s.userPaused = false
 	s.userPauseQuiesced = false
+	s.userPauseIOUring = false
 	quiescers := s.saveQuiescersLocked()
 	s.mu.Unlock()
 	if !wasPaused {
@@ -821,6 +823,9 @@ func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
 		for _, q := range quiescers {
 			_ = q.ResumeAfterSave()
 		}
+	}
+	if ioUringPaused {
+		iouring.ResumeAfterSave(k)
 	}
 	if dog != nil {
 		dog.Start()
