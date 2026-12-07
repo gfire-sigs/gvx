@@ -195,6 +195,7 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 - A `toc:begin` block omitting any level-2 or level-3 heading, or left unclosed at end of file.
 - An [`environment.md`](environment.md) row listing a file that omits its variable, or omitting a repository Go or script file that reads the variable.
 - An unlisted `GVX_*` variable read outside test code.
+- A README documentation table or AGENTS skill table omitting one of its files, or an exemption naming a file that no longer exists.
 - A code fence or HTML comment left unclosed at end of file.
 
 ![Upstream Synchronization Pipeline](assets/upstream-sync.svg)
@@ -237,7 +238,7 @@ done
 | `-mode=restore` | Reverts unallowlisted upstream edits, then re-applies allowlisted changes. |
 | `-mode=audit` | Compares the working tree against `UPSTREAM_COMMIT` and fails above the diff ceiling. |
 | `-mode=index` | Regenerates [`tier2-index.md`](tier2-index.md), or verifies it without writing when passed `-check`. |
-| `-mode=doccheck` | Verifies documentation links, anchors, repository paths, table entries, TOCs, and [`environment.md`](environment.md) rows. |
+| `-mode=doccheck` | Verifies documentation links, anchors, repository paths, table entries, TOCs, hub inventories, and [`environment.md`](environment.md) rows. |
 
 ---
 

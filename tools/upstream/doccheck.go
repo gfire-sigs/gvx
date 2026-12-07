@@ -1331,6 +1331,144 @@ func everySourceNames(files [][]byte, name string, extraWords []string) bool {
 	return true
 }
 
+// docHubInventory describes one documentation index that claims to list a whole set of files.
+type docHubInventory struct {
+	hub    string                                             // the index file, relative to the repository root with slash separators
+	role   string                                             // the name of the listed set, as a violation message names it
+	member func(rootDir string, hub string) ([]string, error) // the set the index claims to list
+	exempt map[string]string                                  // member -> why the index may stay silent about it
+}
+
+// docHubMembersDocs lists every file that the README documentation table claims to list: the
+// root documentation files and everything below docs. The .github forms and the ext submodule
+// keep their own links, and CHANGELOG.md records history, so none of them belongs to the table.
+func docHubMembersDocs(rootDir string, hub string) ([]string, error) {
+	files, err := docCheckFiles(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	var members []string
+	for _, f := range files {
+		if f == hub || strings.HasPrefix(f, ".github/") || strings.HasPrefix(f, "ext/") {
+			continue
+		}
+		members = append(members, f)
+	}
+	return members, nil
+}
+
+// docHubMembersSkills lists one entry per skill below .agents/skills, so that the skill table of
+// AGENTS.md cannot fall behind the synced skill set.
+func docHubMembersSkills(rootDir string, _ string) ([]string, error) {
+	matches, err := filepath.Glob(filepath.Join(rootDir, ".agents", "skills", "*", "SKILL.md"))
+	if err != nil {
+		return nil, err
+	}
+	members := make([]string, 0, len(matches))
+	for _, m := range matches {
+		rel, err := filepath.Rel(rootDir, m)
+		if err != nil {
+			return nil, err
+		}
+		members = append(members, filepath.ToSlash(rel))
+	}
+	return members, nil
+}
+
+// docHubInventories declares each index that claims completeness. An exemption must name a
+// member that exists, so that removing a file also removes its exemption.
+var docHubInventories = []docHubInventory{
+	{
+		hub:    "README.md",
+		role:   "documentation table",
+		member: docHubMembersDocs,
+	},
+	{
+		hub:    "AGENTS.md",
+		role:   "skill table",
+		member: docHubMembersSkills,
+		exempt: map[string]string{
+			".agents/skills/cpp-practices/SKILL.md":   "gvx owns no C++ build; the ext trees belong to their upstream projects",
+			".agents/skills/java-practices/SKILL.md":  "the repository holds no Java sources",
+			".agents/skills/shell-practices/SKILL.md": "no task category of the routing table maps to shell work",
+		},
+	},
+}
+
+// CheckHubInventories verifies that every index that claims to list a whole set of files lists
+// every member of that set. A member counts as listed when the hub resolves a relative link to
+// it or names it in a repository path span. The check reports an omission and reports an
+// exemption whose member no longer exists.
+func CheckHubInventories(rootDir string) ([]DocReferenceViolation, error) {
+	return checkHubInventories(rootDir, docHubInventories)
+}
+
+func checkHubInventories(rootDir string, inventories []docHubInventory) ([]DocReferenceViolation, error) {
+	rootDir = filepath.Clean(cmp.Or(rootDir, "."))
+	var violations []DocReferenceViolation
+	for _, inv := range inventories {
+		data, err := os.ReadFile(filepath.Join(rootDir, filepath.FromSlash(inv.hub)))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue // a tree without the hub file claims no inventory
+			}
+			return nil, err
+		}
+		mdLines, _, _ := scanMarkdown(string(data))
+		base := filepath.Dir(filepath.Join(rootDir, filepath.FromSlash(inv.hub)))
+		listed := map[string]bool{}
+		for _, l := range mdLines {
+			for _, m := range docInlineLink.FindAllStringSubmatch(l.text, -1) {
+				dest := m[1]
+				if docScheme.MatchString(dest) {
+					continue // an external link names no member of the repository
+				}
+				if i := strings.IndexByte(dest, '#'); i >= 0 {
+					dest = dest[:i]
+				}
+				if dest == "" {
+					continue // a same-page anchor names no member
+				}
+				target, err := filepath.Rel(rootDir, filepath.Join(base, filepath.FromSlash(dest)))
+				if err != nil {
+					continue
+				}
+				listed[filepath.ToSlash(target)] = true
+			}
+			for _, m := range docInlineCode.FindAllStringSubmatch(l.text, -1) {
+				if docPathPrefix.MatchString(m[1]) {
+					listed[m[1]] = true
+				}
+			}
+		}
+		members, err := inv.member(rootDir, inv.hub)
+		if err != nil {
+			return nil, err
+		}
+		for _, member := range members {
+			if listed[member] {
+				continue
+			}
+			if _, ok := inv.exempt[member]; ok {
+				continue
+			}
+			violations = append(violations, DocReferenceViolation{
+				File:    inv.hub,
+				Message: fmt.Sprintf("the %s omits %s; link it, remove the file, or exempt it with a reason", inv.role, member),
+			})
+		}
+		for _, member := range slices.Sorted(maps.Keys(inv.exempt)) {
+			if !slices.Contains(members, member) {
+				violations = append(violations, DocReferenceViolation{
+					File:    inv.hub,
+					Message: fmt.Sprintf("the %s exempts %s, but no such file exists", inv.role, member),
+				})
+			}
+		}
+	}
+	return violations, nil
+}
+
 // docCheckMode prints every violation and fails when the documentation has one.
 func docCheckMode(rootDir string, stderr io.Writer) error {
 	rootDir = filepath.Clean(cmp.Or(rootDir, "."))
@@ -1350,6 +1488,11 @@ func docCheckMode(rootDir string, stderr io.Writer) error {
 		return err
 	}
 	violations = append(violations, envViolations...)
+	hubViolations, err := CheckHubInventories(rootDir)
+	if err != nil {
+		return err
+	}
+	violations = append(violations, hubViolations...)
 	for _, v := range violations {
 		fmt.Fprintf(stderr, "  violation: %v\n", v)
 	}

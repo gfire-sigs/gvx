@@ -124,7 +124,7 @@ Keep `e2e/` black-box tests OS-agnostic across Windows, macOS, and Linux, isolat
 2. Cross-compile all packages across `darwin/arm64`, `windows/amd64`, `windows/arm64`, `linux/amd64`, and `linux/arm64`.
 3. Run the upstream diff audit to confirm modified upstream files remain below 5.0%.
 4. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 file. Re-run it after editing a file's leading doc comment.
-5. Run `go run ./tools/upstream -mode=doccheck` after editing documentation or moving documented files. Resolve any broken links, anchors, paths, filenames, [`environment.md`](docs/environment.md) rows, or unlisted non-test `GVX_*` readers.
+5. Run `go run ./tools/upstream -mode=doccheck` after editing documentation or moving documented files. Resolve any broken links, anchors, paths, filenames, hub omissions, [`environment.md`](docs/environment.md) rows, or unlisted non-test `GVX_*` readers.
 6. Run `./scripts/gostateify.sh -check` to verify generated state files match source annotations.
 7. Run `scripts/gvisorlint.sh` (`checklocks`, `checkconst`, `checklinkname`) across all five targets. Consult [`docs/architecture.md`](docs/architecture.md#45-the-gvisor-static-analyzers-toolsgvisorlint) to resolve findings.
 8. Run the typographic check against all Markdown documentation files.

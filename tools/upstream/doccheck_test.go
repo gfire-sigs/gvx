@@ -82,20 +82,75 @@ func TestRunDocCheckModePrintsViolationsAndFails(t *testing.T) {
 	root, _ := writeMainRepo(t, cleanRepo())
 	writeTestFile(t, root, "docs/environment.md", "| Variable | Effect | Default | Source |\n| :--- | :--- | :--- | :--- |\n| `GVX_ONE` | Does something. | Off | `pkg/real/x.go` |\n")
 	writeTestFile(t, root, "pkg/real/x.go", "package real\n\nvar one = os.Getenv(\"GVX_ONE\")\n")
-	writeTestFile(t, root, "README.md", "[gone](docs/gone.md)\n")
+	writeTestFile(t, root, "README.md", "[environment](docs/environment.md)\n[gone](docs/gone.md)\n")
 
 	_, stderr, err := runTool(t, "-mode=doccheck", "-root", root)
 	if err == nil || !strings.Contains(err.Error(), "documentation references failed with 1 finding(s)") {
 		t.Fatalf("doccheck err = %v, want one finding", err)
 	}
-	if !strings.Contains(stderr, "README.md:1: link target docs/gone.md does not exist") {
+	if !strings.Contains(stderr, "README.md:2: link target docs/gone.md does not exist") {
 		t.Fatalf("stderr lacks the violation:\n%s", stderr)
 	}
 
 	writeTestFile(t, root, "docs/ok.md", "# OK\n\n## Details\n")
-	writeTestFile(t, root, "README.md", "[ok](docs/ok.md#details) `docs/ok.md`\n")
+	writeTestFile(t, root, "README.md", "[environment](docs/environment.md)\n[ok](docs/ok.md#details) `docs/ok.md`\n")
 	if _, stderr, err := runTool(t, "-mode=doccheck", "-root", root); err != nil || stderr != "" {
 		t.Fatalf("doccheck of a consistent tree: err=%v stderr=%q", err, stderr)
+	}
+}
+
+func TestCheckHubInventoriesRequiresEachIndexToListItsMembers(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "docs/guide.md", "# Guide\n")
+	writeTestFile(t, root, "docs/lone.md", "# Lone\n")
+	writeTestFile(t, root, ".github/pull_request_template.md", "# Template\n")
+	inventories := []docHubInventory{
+		{hub: "README.md", role: "documentation table", member: docHubMembersDocs},
+		{
+			hub:    "AGENTS.md",
+			role:   "skill table",
+			member: docHubMembersSkills,
+			exempt: map[string]string{
+				".agents/skills/go-practices/SKILL.md":      "exempt members stay unlisted on purpose",
+				".agents/skills/removed-practices/SKILL.md": "the exemption outlived its file",
+			},
+		},
+	}
+
+	// A tree without a hub file claims no inventory, so the check skips it.
+	got, err := checkHubInventories(root, inventories)
+	if err != nil {
+		t.Fatalf("checkHubInventories: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("checkHubInventories =\n%v\nwant no findings for a tree without hubs", got)
+	}
+
+	writeTestFile(t, root, "README.md", "[guide](docs/guide.md)\n[template](.github/pull_request_template.md)\n[agents](AGENTS.md)\n")
+	writeTestFile(t, root, "AGENTS.md", "[go](.agents/skills/go-practices/SKILL.md)\n")
+	writeTestFile(t, root, ".agents/skills/go-practices/SKILL.md", "# Go\n")
+	got, err = checkHubInventories(root, inventories)
+	if err != nil {
+		t.Fatalf("checkHubInventories: %v", err)
+	}
+	want := []DocReferenceViolation{
+		{File: "README.md", Message: "the documentation table omits docs/lone.md; link it, remove the file, or exempt it with a reason"},
+		{File: "AGENTS.md", Message: "the skill table exempts .agents/skills/removed-practices/SKILL.md, but no such file exists"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("checkHubInventories =\n%v\nwant\n%v", got, want)
+	}
+
+	// A repository path span lists a member just as a relative link does, and an exempt member
+	// may stay unlisted.
+	writeTestFile(t, root, "README.md", "[guide](docs/guide.md)\n[template](.github/pull_request_template.md)\n[agents](AGENTS.md)\n`docs/lone.md`\n")
+	got, err = checkHubInventories(root, inventories)
+	if err != nil {
+		t.Fatalf("checkHubInventories: %v", err)
+	}
+	want = want[1:]
+	if !slices.Equal(got, want) {
+		t.Fatalf("checkHubInventories =\n%v\nwant\n%v", got, want)
 	}
 }
 
@@ -227,7 +282,7 @@ func TestCheckEnvVarDocsRequiresEverySourceFileToNameTheVariable(t *testing.T) {
 
 func TestRunDocCheckAndIndexNeedNoAllowlist(t *testing.T) {
 	root := t.TempDir()
-	writeTestFile(t, root, "README.md", "[ok](docs/ok.md) `pkg/real/x.go`\n")
+	writeTestFile(t, root, "README.md", "[ok](docs/ok.md) `pkg/real/x.go`\n[environment](docs/environment.md)\n")
 	writeTestFile(t, root, "docs/ok.md", "# OK\n")
 	writeTestFile(t, root, "docs/environment.md", "| Variable | Effect | Default | Source |\n| :--- | :--- | :--- | :--- |\n| `GVX_ONE` | Does something. | Off | `pkg/real/x.go` |\n")
 	writeTestFile(t, root, "pkg/real/x.go", "package real\n\nvar one = os.Getenv(\"GVX_ONE\")\n")
