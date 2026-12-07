@@ -250,14 +250,14 @@ jobs:
         run: go test -race -count=1 $OWNED_STORAGE
       - name: Test core and runtime packages
         if: matrix.shard == 'runtime'
-        run: go test -race -count=1 $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/...
+        run: go test -race -count=1 $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/... ./pkg/sentry/platform/kvm/...
       # The release builds without cgo, so the steps below do too. The race
       # step above runs the systrap package in a cgo build.
       - name: Test systrap engine and end-to-end suite
         if: matrix.shard == 'runtime'
         env:
           CGO_ENABLED: "0"
-        run: go test -count=1 ./pkg/hostlockdown/ ./pkg/gvx/ ./pkg/sentry/platform/systrap/ ./e2e/
+        run: go test -count=1 ./pkg/hostlockdown/ ./pkg/gvx/ ./pkg/sentry/platform/systrap/ ./pkg/sentry/platform/kvm/ ./e2e/
       # A hosted runner has 4 KB pages. The variable runs the sub-block layer
       # of a 16 KB host (Android) under the guest probes.
       - name: Test the systrap sub-block layer
