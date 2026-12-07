@@ -36,7 +36,7 @@ func init() {
 		name:    "cp",
 		summary: "Copy files or directories between the host and a running sandbox.",
 		usage: []string{
-			"rungvx cp [-S <socket>|-n <name>] [-a] [-L] [-z] [--no-overwrite-dir] [--user U:G] SRC_HOST :DST_GUEST",
+			"rungvx cp [-S <socket>|-n <name>] [-a] [-L] [-z] [--no-overwrite-dir] [--user USER] SRC_HOST :DST_GUEST",
 			"rungvx cp [-S <socket>|-n <name>] [-a] [-L] [-z] :SRC_GUEST DST_HOST",
 		},
 		run: cpSubcommand,
@@ -109,7 +109,7 @@ func cpSubcommand(ctx context.Context, args []string, streams cliIO) int {
 		fs.BoolVar(&compress, n, false, "Compress transfer frames with zstd")
 	})
 	fs.BoolVar(&noOverwriteDir, "no-overwrite-dir", false, "Do not overwrite an existing non-directory with a directory")
-	fs.StringVar(&user, "user", "", "Default owner UID[:GID] for host-to-guest copy without -a")
+	fs.StringVar(&user, "user", "", `Default owner user[:group] by name or ID for host-to-guest copy without -a, or "host" on Unix sandboxes started with --user=host or perms=host`)
 	registerAlias([]string{"q", "quiet"}, func(n string) {
 		fs.BoolVar(&quiet, n, false, "Suppress non-fatal copy warnings")
 	})

@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -90,24 +91,36 @@ func (s *Sandbox) resolveExecCredentials(
 	userSpec string,
 	privileged *bool,
 ) (execUser, *auth.Credentials, error) {
-	spec := strings.TrimSpace(userSpec)
+	reqUser := strings.TrimSpace(userSpec)
+	useHostIdent := reqUser == hostIdentityUser || (reqUser == "" && s.cfg.HostIdentity)
+	spec := reqUser
 	if spec == "" {
 		spec = s.cfg.User
 		if spec == "" && s.resolvedImg != nil {
 			spec = s.resolvedImg.Config.User
 		}
 	}
+	if useHostIdent && s.hostIdent == nil {
+		if runtime.GOOS == "windows" {
+			return execUser{}, nil, control.NewErrorf(control.CodeInvalidArgument, "user %q is not supported on Windows hosts", hostIdentityUser)
+		}
+		return execUser{}, nil, control.NewErrorf(control.CodeInvalidArgument, "user %q requires Config.HostIdentity or a mount with perms=host", hostIdentityUser)
+	}
 	passwd, err := readGuestFile(sctx, vfsObj, rootCreds, rootDentry, "/etc/passwd", maxGuestIdentityFile)
 	if err != nil {
 		return execUser{}, nil, err
 	}
-	group, err := readGuestFile(sctx, vfsObj, rootCreds, rootDentry, "/etc/group", maxGuestIdentityFile)
-	if err != nil {
-		return execUser{}, nil, err
-	}
-	user, err := resolveExecUser(spec, passwd, group)
-	if err != nil {
-		return execUser{}, nil, control.NewErrorf(control.CodeInvalidArgument, "resolve user %q: %v", spec, err)
+	var user execUser
+	if useHostIdent {
+		user = hostExecUser(*s.hostIdent, passwd)
+	} else {
+		group, err := readGuestFile(sctx, vfsObj, rootCreds, rootDentry, "/etc/group", maxGuestIdentityFile)
+		if err != nil {
+			return execUser{}, nil, err
+		}
+		if user, err = resolveExecUser(spec, passwd, group); err != nil {
+			return execUser{}, nil, control.NewErrorf(control.CodeInvalidArgument, "resolve user %q: %v", spec, err)
+		}
 	}
 	extra := make([]auth.KGID, len(user.ExtraGIDs))
 	for i, g := range user.ExtraGIDs {
