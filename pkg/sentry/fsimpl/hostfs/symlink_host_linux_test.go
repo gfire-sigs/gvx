@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux
+//go:build linux && !android
 
 package hostfs
 
@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"sync"
 	"testing"
 	"time"
 
@@ -60,14 +59,11 @@ func openHostLinkEnvOpts(t *testing.T, readOnly bool, opts workspaceOptions, set
 		t.Fatalf("openWorkspace: %v", err)
 	}
 	e := mountEnv(t, ws, dir)
-	var once sync.Once
 	t.Cleanup(func() {
-		once.Do(func() {
-			e.root.DecRef(e.ctx)
-			if err := ws.Close(); err != nil {
-				t.Errorf("Workspace.Close: %v", err)
-			}
-		})
+		e.root.DecRef(e.ctx)
+		if err := ws.Close(); err != nil {
+			t.Errorf("Workspace.Close: %v", err)
+		}
 	})
 	return e
 }
@@ -144,7 +140,9 @@ func TestSymlinkHostModeOpensOnLinux(t *testing.T) {
 	if got := ws.SymlinkMode(); got != SymlinkHost {
 		t.Errorf("SymlinkMode() = %q, want %q", got, SymlinkHost)
 	}
-	ws.Close()
+	if err := ws.Close(); err != nil {
+		t.Errorf("Workspace.Close: %v", err)
+	}
 
 	f := t.TempDir() + "/single"
 	mustWrite(t, f, "x")
@@ -439,13 +437,191 @@ func TestSymlinkHostPermHostCreatesVerbatim(t *testing.T) {
 	if got := hostReadlink(t, e.host("d/up2")); got != "../../outside" {
 		t.Errorf("host readlink d/up2 = %q", got)
 	}
+	// Create a fresh escaping link inside farm so directory rename exercises
+	// moving both an absolute and an escaping relative link under PermHost.
+	if err := e.symlink("farm/up_stay", "../../outside2"); err != nil {
+		t.Fatalf("symlink farm/up_stay: %v", err)
+	}
 	if err := e.rename("farm", "farm2"); err != nil {
 		t.Fatalf("rename farm: %v", err)
 	}
 	if got := hostReadlink(t, e.host("farm2/abs")); got != hostLinkTarget {
 		t.Errorf("host readlink farm2/abs = %q", got)
 	}
+	if got := hostReadlink(t, e.host("farm2/up_stay")); got != "../../outside2" {
+		t.Errorf("host readlink farm2/up_stay = %q, want ../../outside2", got)
+	}
 	if v := virtualSymlinks(t, e); len(v) != 0 {
 		t.Errorf("VirtualSymlinks = %v, want none", v)
+	}
+}
+
+func TestSymlinkHostPermHostRejectsInternalNames(t *testing.T) {
+	e := openHostLinkEnvOpts(t, false, workspaceOptions{permMode: PermHost}, func(dir string) {
+		if err := os.MkdirAll(dir+"/d", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, hostLinkTarget, dir+"/d/abs")
+		if err := os.MkdirAll(dir+"/with_hidden/~gvx~tmp.sub", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, "/etc/passwd", dir+"/with_hidden/~gvx~tmp.sub/abs")
+	})
+
+	for _, name := range []string{"~gvx~tmp.evil", ".gvx_tmp_evil", "~gvx~escaped"} {
+		err := e.symlink(name, "/etc/passwd")
+		wantErrno(t, "symlink "+name, err, linuxerr.EACCES)
+		wantHostMissing(t, e.host(name))
+	}
+
+	// Hidden/internal ancestor directories must not receive verbatim symlinks.
+	e.mustMkdir("~gvx~escaped")
+	wantErrno(t, "symlink under ~gvx~escaped", e.symlink("~gvx~escaped/link", "/etc/passwd"), linuxerr.EACCES)
+	wantHostMissing(t, e.host("~gvx~escaped/link"))
+
+	// Invalid targets and overwrites obey standard POSIX errors under PermHost.
+	wantErrno(t, "empty target", e.symlink("bad_empty", ""), linuxerr.ENOENT)
+	wantErrno(t, "nul target", e.symlink("bad_nul", "a\x00b"), linuxerr.EINVAL)
+	e.writeFile("existing_file", []byte("hi"))
+	e.mustMkdir("existing_dir")
+	if err := e.symlink("plain", "/etc/passwd"); err != nil {
+		t.Fatalf("symlink plain: %v", err)
+	}
+	wantErrno(t, "overwrite file", e.symlink("existing_file", "/x"), linuxerr.EEXIST)
+	wantErrno(t, "overwrite dir", e.symlink("existing_dir", "/x"), linuxerr.EEXIST)
+	wantErrno(t, "overwrite symlink", e.symlink("plain", "/x"), linuxerr.EEXIST)
+
+	for _, dst := range []string{"~gvx~tmp.evil", ".gvx_tmp_evil", "~gvx~escaped_dst"} {
+		err := e.rename("plain", dst)
+		wantErrno(t, "rename plain -> "+dst, err, linuxerr.EACCES)
+		wantHostMissing(t, e.host(dst))
+	}
+	// Renaming a directory holding a host symlink to an internal/hidden name
+	// must fail under PermHost instead of planting a hidden host symlink.
+	for _, dst := range []string{"~gvx~tmp.evil", ".gvx_tmp_evil", "~gvx~escaped_dir"} {
+		err := e.rename("d", dst)
+		wantErrno(t, "rename d -> "+dst, err, linuxerr.EACCES)
+		wantHostMissing(t, e.host(dst))
+	}
+	// Renaming a directory holding a hidden-subtree symlink fails with EACCES.
+	wantErrno(t, "rename with_hidden", e.rename("with_hidden", "with_hidden2"), linuxerr.EACCES)
+	wantHostMissing(t, e.host("with_hidden2"))
+
+	// RENAME_EXCHANGE keeps escaping relative symlinks native under PermHost,
+	// rejects exchange into an internal/escaped filename, and RENAME_WHITEOUT
+	// returns EOPNOTSUPP because PermHost has no .gvx_meta store.
+	if err := e.symlink("up_link", "../../outside"); err != nil {
+		t.Fatalf("symlink up_link: %v", err)
+	}
+	if err := e.renameFlags("up_link", "existing_file", linux.RENAME_EXCHANGE); err != nil {
+		t.Fatalf("exchange up_link <-> existing_file under PermHost: %v", err)
+	}
+	if got := hostReadlink(t, e.host("existing_file")); got != "../../outside" {
+		t.Errorf("host readlink existing_file = %q, want ../../outside", got)
+	}
+	e.writeFile("~gvx~escaped_file", []byte("f"))
+	wantErrno(t, "exchange into ~gvx~escaped_file", e.renameFlags("plain", "~gvx~escaped_file", linux.RENAME_EXCHANGE), linuxerr.EACCES)
+	wantErrno(t, "whiteout under PermHost", e.renameFlags("plain", "plain_moved", linux.RENAME_WHITEOUT), linuxerr.EOPNOTSUPP)
+
+	if got := hostReadlink(t, e.host("plain")); got != "/etc/passwd" {
+		t.Errorf("host readlink plain = %q, want /etc/passwd", got)
+	}
+}
+
+func TestSymlinkHostRenameAndOpsEdgeCases(t *testing.T) {
+	outside := t.TempDir()
+	if err := os.Chmod(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e := openHostLinkEnv(t, false, func(dir string) {
+		linkFarm(t, dir)
+		mustSymlink(t, "loop", dir+"/loop")
+		mustSymlink(t, outside, dir+"/hostabs")
+		if err := os.MkdirAll(dir+"/dir_abs", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, hostLinkTarget, dir+"/dir_abs/abs")
+		if err := os.MkdirAll(dir+"/with_hidden/~gvx~tmp.sub", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, "/etc/passwd", dir+"/with_hidden/~gvx~tmp.sub/abs")
+	})
+
+	// Self-referential host symlink returns ELOOP instead of escaping or hanging.
+	_, err := e.open("loop", linux.O_RDONLY, 0)
+	wantErrno(t, "open loop", err, linuxerr.ELOOP)
+
+	// Reserved metadata names remain rejected with EPERM under PermVirtual.
+	wantErrno(t, "symlink .gvx_meta", e.symlink(MetaFileName, "/x"), linuxerr.EPERM)
+	wantErrno(t, "rename to .gvx_meta", e.rename("farm/abs", MetaFileName), linuxerr.EPERM)
+
+	// Hidden-subtree host symlinks reject directory rename with EACCES.
+	wantErrno(t, "rename with_hidden", e.rename("with_hidden", "with_hidden2"), linuxerr.EACCES)
+	wantHostMissing(t, e.host("with_hidden2"))
+
+	// Moving a directory containing an absolute symlink to a hidden name
+	// demotes the symlink so no host symlink is planted inside the hidden dir.
+	if err := e.rename("dir_abs", "~gvx~tmp.evil"); err != nil {
+		t.Fatalf("rename dir_abs -> ~gvx~tmp.evil: %v", err)
+	}
+	wantHostMissing(t, e.host("~gvx~tmp.evil/abs"))
+
+	// RENAME_EXCHANGE on an escaping relative link demotes it to .gvx_meta
+	// under PermVirtual while preserving the swapped regular file on disk.
+	if err := e.renameFlags("farm/up", "file", linux.RENAME_EXCHANGE); err != nil {
+		t.Fatalf("exchange farm/up <-> file: %v", err)
+	}
+	wantHostMissing(t, e.host("file"))
+	if got := guestReadlink(t, e, "file"); got != "../../outside" {
+		t.Errorf("readlink exchanged file = %q, want ../../outside", got)
+	}
+	if data, err := os.ReadFile(e.host("farm/up")); err != nil || string(data) != "x" {
+		t.Errorf("host farm/up = %q, %v; want regular file \"x\"", data, err)
+	}
+
+	// RENAME_WHITEOUT moves an absolute host symlink cleanly and leaves a
+	// whiteout marker at the source.
+	if err := e.renameFlags("farm/abs", "abs_moved", linux.RENAME_WHITEOUT); err != nil {
+		t.Fatalf("rename whiteout farm/abs: %v", err)
+	}
+	if got := hostReadlink(t, e.host("abs_moved")); got != hostLinkTarget {
+		t.Errorf("host readlink abs_moved = %q, want %q", got, hostLinkTarget)
+	}
+	st, err := e.lstat("farm/abs")
+	if err != nil {
+		t.Fatalf("lstat whiteout farm/abs: %v", err)
+	}
+	if st.Mode&linux.S_IFMT != linux.S_IFCHR || st.RdevMajor != 0 || st.RdevMinor != 0 {
+		t.Errorf("whiteout farm/abs = mode %#o rdev %d:%d, want char 0:0", st.Mode, st.RdevMajor, st.RdevMinor)
+	}
+
+	// chmod(2) follows the final symlink in the guest mount namespace and
+	// never dereferences a host-absolute target onto the host filesystem.
+	if err := e.vfsObj.SetStatAt(e.ctx, e.creds, e.fpop("abs_moved"), &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o750},
+	}); err != nil {
+		t.Fatalf("chmod via abs_moved: %v", err)
+	}
+	if got := e.perm("gvxhl_real/shots"); got != 0o750 {
+		t.Errorf("perm gvxhl_real/shots after chmod via symlink = %#o, want 0750", got)
+	}
+	err = e.vfsObj.SetStatAt(e.ctx, e.creds, e.fpop("hostabs"), &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o777},
+	})
+	wantErrno(t, "chmod via hostabs", err, linuxerr.ENOENT)
+	if fi, serr := os.Stat(outside); serr != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("outside host dir mode = %#o (err=%v), want unchanged 0700", fi.Mode().Perm(), serr)
+	}
+
+	// Hard-linking a symlink directly (no follow) returns EPERM in hostfs,
+	// while linking a regular file reached through the absolute symlink
+	// resolves inside the guest namespace.
+	wantErrno(t, "link symlink abs_moved", e.link("abs_moved", "abs_hardlink"), linuxerr.EPERM)
+	wantHostMissing(t, e.host("abs_hardlink"))
+	if err := e.link("abs_moved/f", "file_hardlink"); err != nil {
+		t.Fatalf("link abs_moved/f: %v", err)
+	}
+	if got := string(e.readFile("file_hardlink")); got != "payload" {
+		t.Errorf("read file_hardlink = %q, want payload", got)
 	}
 }

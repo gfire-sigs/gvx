@@ -543,12 +543,12 @@ func (w *Workspace) classifyDirEntryLocked(pin *dirPin, rel, hostDir string, dir
 	}
 	guest := w.listName(rel, e.name)
 	if e.kind == hostKindSymlink {
-		full := joinRelPath(rel, guest)
 		if w.meta.has(dirKey.withName(guest)) {
 			return dirListing{}, false, false
 		}
 		// SymlinkHost shows every host link, so the listing needs no target.
 		if w.symlinkMode != SymlinkHost {
+			full := joinRelPath(rel, guest)
 			target, err := w.host.readlinkAt(pin.h, e.name)
 			if err != nil || !w.hostSymlinkVisible(full, target) {
 				return dirListing{}, false, false

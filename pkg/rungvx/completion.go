@@ -157,6 +157,10 @@ _rungvx_completions() {
                     COMPREPLY=( $(compgen -W "default readonly checkpoint-only" -- "${cur}") )
                     return 0
                     ;;
+                -u|--user|-user)
+                    COMPREPLY=( $(compgen -W "host" -- "${cur}") )
+                    return 0
+                    ;;
             esac
             if [[ "${cur}" == -* ]]; then
                 COMPREPLY=( $(compgen -W "-i -t -w --workdir -workspace -v --volume --mount --rootfs-volume -p -P --auto-publish --auto-publish-addr --dynamic-ports --dynamic-ports-addr --unix-forward -e --env-file -u --user --umask -m --memory --cpus --pids-limit --net --net-tx-bps --net-rx-bps --nat-policy-file --backend --cpu-profile --platform --pull --keep-blobs --entrypoint --rm -cache-dir -volume-dir -S --control-socket --control --control-policy --control-disable --control-token-file --allow-volume-attach --allow-bind-attach --help" -- "${cur}") )
@@ -164,8 +168,26 @@ _rungvx_completions() {
             fi
             ;;
         exec)
+            case "${prev}" in
+                -u|--user|-user)
+                    COMPREPLY=( $(compgen -W "host" -- "${cur}") )
+                    return 0
+                    ;;
+            esac
             if [[ "${cur}" == -* ]]; then
                 COMPREPLY=( $(compgen -W "-S --control-socket -n --name --token --token-file --timeout -i -t -it -d -e --env-file -w --workdir -u --user --privileged --detach-keys --pid-file --help" -- "${cur}") )
+                return 0
+            fi
+            ;;
+        cp)
+            case "${prev}" in
+                --user|-user)
+                    COMPREPLY=( $(compgen -W "host" -- "${cur}") )
+                    return 0
+                    ;;
+            esac
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "-S --control-socket -n --name --token --token-file --timeout -a --archive -L --follow-link -z --compress --no-overwrite-dir --user -q --quiet --help" -- "${cur}") )
                 return 0
             fi
             ;;
@@ -176,10 +198,18 @@ _rungvx_completions() {
             fi
             ;;
         restore|resume)
-            if [[ "${prev}" == --nat-policy-file || "${prev}" == -nat-policy-file ]]; then
-                COMPREPLY=( $(compgen -f -- "${cur}") )
-            elif [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--net-tx-bps --net-rx-bps --nat-policy-file -cache-dir -volume-dir" -- "${cur}") )
+            case "${prev}" in
+                --nat-policy-file|-nat-policy-file)
+                    COMPREPLY=( $(compgen -f -- "${cur}") )
+                    return 0
+                    ;;
+                -u|--user|-user)
+                    COMPREPLY=( $(compgen -W "host" -- "${cur}") )
+                    return 0
+                    ;;
+            esac
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "-u --user --net-tx-bps --net-rx-bps --nat-policy-file -cache-dir -volume-dir" -- "${cur}") )
             fi
             ;;
     esac
@@ -308,7 +338,8 @@ _rungv() {
                 '*--unix-forward[Forward a guest Unix socket to a host Unix socket]:spec:' \
                 '*-e[Set guest environment variable]:env:' \
                 '*--env-file[Read environment variables from file]:file:_files' \
-                '-u[Guest user or UID:GID]:user:' \
+                '-u[Guest user, UID:GID, or host]:user:(host)' \
+                '--user[Guest user, UID:GID, or host]:user:(host)' \
                 '--umask[Initial guest process umask (octal or host)]:umask:' \
                 '-m[Guest memory limit]:bytes:' \
                 '--cpus[Guest CPU quota]:cpus:' \
@@ -333,8 +364,52 @@ _rungv() {
                 '-cache-dir[EROFS layer cache directory]:dir:_files -/' \
                 '-volume-dir[Named volume directory]:dir:_files -/'
             ;;
+        exec)
+            _arguments \
+                '-S[Control socket]:socket:' \
+                '--control-socket[Control socket]:socket:' \
+                '(-n --name)'{-n,--name}'[Sandbox name]:name:' \
+                '--token[Control token]:token:' \
+                '--token-file[Control token file]:file:_files' \
+                '--timeout[RPC timeout]:duration:' \
+                '-i[Keep stdin open]' \
+                '-t[Allocate a pseudo-TTY]' \
+                '-d[Run detached]' \
+                '*-e[Set environment variable]:env:' \
+                '*--env-file[Read environment variables from file]:file:_files' \
+                '-w[Working directory inside guest]:dir:' \
+                '--workdir[Working directory inside guest]:dir:' \
+                '-u[Guest user, UID:GID, or host]:user:(host)' \
+                '--user[Guest user, UID:GID, or host]:user:(host)' \
+                '--privileged[Grant full capabilities]' \
+                '--detach-keys[Detach key sequence]:keys:' \
+                '--pid-file[Write guest PID to file]:file:_files' \
+                '--help[Print command usage]'
+            ;;
+        cp)
+            _arguments \
+                '-S[Control socket]:socket:' \
+                '--control-socket[Control socket]:socket:' \
+                '(-n --name)'{-n,--name}'[Sandbox name]:name:' \
+                '--token[Control token]:token:' \
+                '--token-file[Control token file]:file:_files' \
+                '--timeout[RPC timeout]:duration:' \
+                '-a[Preserve mode, ownership, and timestamps]' \
+                '--archive[Preserve mode, ownership, and timestamps]' \
+                '-L[Always follow symbolic link in source]' \
+                '--follow-link[Always follow symbolic link in source]' \
+                '-z[Compress transfer frames with zstd]' \
+                '--compress[Compress transfer frames with zstd]' \
+                '--no-overwrite-dir[Do not overwrite non-directory with directory]' \
+                '--user[Default owner user, UID:GID, or host]:user:(host)' \
+                '-q[Suppress non-fatal copy warnings]' \
+                '--quiet[Suppress non-fatal copy warnings]' \
+                '--help[Print command usage]'
+            ;;
         restore|resume)
             _arguments \
+                '-u[Default exec user, UID:GID, or host]:user:(host)' \
+                '--user[Default exec user, UID:GID, or host]:user:(host)' \
                 '--net-tx-bps[Limit NAT traffic from guest to host]:bps:' \
                 '--net-rx-bps[Limit NAT traffic from host to guest]:bps:' \
                 '--nat-policy-file[Read host NAT firewall policy]:file:_files' \

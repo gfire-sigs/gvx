@@ -20,10 +20,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -331,6 +333,328 @@ func TestE2EConcurrentSandboxesPerSandboxUmask(t *testing.T) {
 				}
 				if got := e2eHostMode(t, filepath.Join(j.dir, "u.txt")); got != j.wantMode {
 					t.Errorf("sandbox %d host mode = %#o, want %#o", i, got, j.wantMode)
+				}
+			}
+		})
+	}
+}
+
+func buildE2EGuestIdentityProbeELF(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain unavailable for compiling guest identity probe")
+	}
+	srcDir := t.TempDir()
+	src := `package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func main() {
+	groups, err := os.Getgroups()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "getgroups: %v\n", err)
+		os.Exit(1)
+	}
+	slices.Sort(groups)
+	parts := make([]string, len(groups))
+	for i, g := range groups {
+		parts[i] = strconv.Itoa(g)
+	}
+	fmt.Printf("uid=%d gid=%d groups=%s\n", os.Geteuid(), os.Getegid(), strings.Join(parts, ","))
+
+	if len(os.Args) > 1 && os.Args[1] == "touch" {
+		p := filepath.Join("/shared", "secret.txt")
+		data, err := os.ReadFile(p)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read secret.txt: %v\n", err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(p, append(data, []byte("-ok")...), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "write secret.txt: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("touch=ok")
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "wait" {
+		fmt.Println("ready")
+		time.Sleep(2 * time.Minute)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module e2eidentprobe\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	outPath := filepath.Join(srcDir, "identprobe")
+	cmd := exec.Command("go", "build", "-ldflags=-linkmode=internal", "-o", outPath, ".")
+	cmd.Dir = srcDir
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build guest identity probe: %v\n%s", err, out)
+	}
+	return outPath
+}
+
+func formatSortedUniqueGroups(groups []int) string {
+	seen := make(map[int]bool, len(groups))
+	uniq := make([]int, 0, len(groups))
+	for _, g := range groups {
+		if !seen[g] {
+			seen[g] = true
+			uniq = append(uniq, g)
+		}
+	}
+	slices.Sort(uniq)
+	parts := make([]string, len(uniq))
+	for i, g := range uniq {
+		parts[i] = strconv.Itoa(g)
+	}
+	return strings.Join(parts, ",")
+}
+
+// TestE2EHostIdentityUnderLockdown verifies --user=host / Config.HostIdentity
+// under full host lockdown on Unix hosts (Linux and macOS), verifies exec user
+// inheritance including whitespace-only user specs, verifies the perms=host
+// UID mismatch warning, and verifies Windows rejects HostIdentity.
+func TestE2EHostIdentityUnderLockdown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err := gvx.New(ctx, gvx.Config{
+			NetworkMode:  gvx.NetModeNone,
+			OCICacheDir:  t.TempDir(),
+			HostIdentity: true,
+		})
+		if !errors.Is(err, gvx.ErrInvalidConfig) {
+			t.Fatalf("Windows gvx.New(HostIdentity) = %v, want ErrInvalidConfig", err)
+		}
+		return
+	}
+
+	requireAutoPlatform(t)
+
+	rungvxBin := toolPath(t, rungvxPkg)
+	probeBin := buildE2EGuestIdentityProbeELF(t)
+
+	hostUID := os.Geteuid()
+	hostGID := os.Getegid()
+	hostGroups, err := os.Getgroups()
+	if err != nil {
+		t.Fatalf("os.Getgroups: %v", err)
+	}
+	wantLine := fmt.Sprintf("uid=%d gid=%d groups=%s\n", hostUID, hostGID, formatSortedUniqueGroups(hostGroups))
+
+	t.Run("run_and_perms_host", func(t *testing.T) {
+		sharedDir := t.TempDir()
+		secretPath := filepath.Join(sharedDir, "secret.txt")
+		if err := os.WriteFile(secretPath, []byte("host"), 0o600); err != nil {
+			t.Fatalf("write secret.txt: %v", err)
+		}
+		stdout, stderr, code := runTool(t, rungvxBin,
+			"run", "-net=none", "-cache-dir="+t.TempDir(), "-bin="+probeBin,
+			"--user=host",
+			"-mount=type=bind,src="+sharedDir+",dst=/shared,perms=host",
+			"--", "touch",
+		)
+		if code != 0 {
+			t.Fatalf("rungvx --user=host exit=%d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		requireContains(t, "identprobe output", stdout, wantLine, "touch=ok\n")
+		if strings.Contains(stderr, "perms=host") {
+			t.Errorf("unexpected perms=host mismatch warning when --user=host matches host uid:\n%s", stderr)
+		}
+		gotData, err := os.ReadFile(secretPath)
+		if err != nil || string(gotData) != "host-ok" {
+			t.Fatalf("host secret.txt = (%q, %v), want host-ok", string(gotData), err)
+		}
+	})
+
+	otherID := 65534
+	if hostUID == otherID {
+		otherID = 65533
+	}
+	otherSpec := fmt.Sprintf("%d:%d", otherID, otherID)
+	wantOtherPrefix := fmt.Sprintf("uid=%d gid=%d ", otherID, otherID)
+
+	t.Run("mismatch_warning", func(t *testing.T) {
+		stdout, stderr, code := runTool(t, rungvxBin,
+			"run", "-net=none", "-cache-dir="+t.TempDir(), "-bin="+probeBin,
+			"--user="+otherSpec,
+			"-mount=type=bind,src="+t.TempDir()+",dst=/shared,perms=host",
+		)
+		if code != 0 {
+			t.Fatalf("rungvx --user=%s exit=%d\nstdout:\n%s\nstderr:\n%s", otherSpec, code, stdout, stderr)
+		}
+		requireContains(t, "identprobe stdout", stdout, wantOtherPrefix)
+		requireContains(t, "perms=host warning", stderr, "mount /shared", "--user=host", "Config.HostIdentity")
+	})
+
+	t.Run("control_exec_under_lockdown", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		sockDir := shortCheckpointSocketDir(t)
+		controlAddr := filepath.Join(sockDir, "c.sock")
+		if !canBindUnixControlSocket(sockDir) {
+			controlAddr = freeLoopbackControlSocketAddr(t)
+		}
+		cmd := exec.CommandContext(ctx, rungvxBin,
+			"run", "-net=none", "-cache-dir="+t.TempDir(), "-bin="+probeBin,
+			"--user=host",
+			"-control-socket="+controlAddr,
+			"--", "wait",
+		)
+		outBuf := newCheckpointNotifyBuffer()
+		errBuf := newCheckpointNotifyBuffer()
+		cmd.Stdout = outBuf
+		cmd.Stderr = errBuf
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start rungvx: %v", err)
+		}
+		waitDone := make(chan struct{})
+		var waitErr error
+		go func() {
+			waitErr = cmd.Wait()
+			close(waitDone)
+		}()
+		t.Cleanup(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			<-waitDone
+		})
+
+		ready := false
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-waitDone:
+				t.Fatalf("rungvx exited before control socket became ready (%v)\nstdout:\n%s\nstderr:\n%s", waitErr, outBuf.String(), errBuf.String())
+			default:
+			}
+			if _, _, pCode := runTool(t, rungvxBin, "ping", "-S", controlAddr); pCode == 0 {
+				ready = true
+				break
+			}
+			select {
+			case <-waitDone:
+				t.Fatalf("rungvx exited before control socket became ready (%v)\nstdout:\n%s\nstderr:\n%s", waitErr, outBuf.String(), errBuf.String())
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		if !ready {
+			t.Fatalf("control socket did not become ready\nstdout:\n%s\nstderr:\n%s", outBuf.String(), errBuf.String())
+		}
+
+		execCases := []struct {
+			name string
+			args []string
+		}{
+			{name: "default", args: []string{"exec", "-S", controlAddr, "--", "/bin/app"}},
+			{name: "whitespace", args: []string{"exec", "-S", controlAddr, "-u", "   ", "--", "/bin/app"}},
+			{name: "host", args: []string{"exec", "-S", controlAddr, "-u", "host", "--", "/bin/app"}},
+			{name: "padded_host", args: []string{"exec", "-S", controlAddr, "-u", " host ", "--", "/bin/app"}},
+		}
+		for _, ec := range execCases {
+			execOut, execErr, execCode := runTool(t, rungvxBin, ec.args...)
+			if execCode != 0 {
+				t.Fatalf("rungvx %s exit=%d\nstdout:\n%s\nstderr:\n%s", ec.name, execCode, execOut, execErr)
+			}
+			requireContains(t, "exec "+ec.name, execOut, wantLine)
+		}
+	})
+}
+
+// TestE2EConcurrentSandboxesHostIdentity verifies Config.HostIdentity stays
+// isolated per sandbox when running alongside another sandbox with an explicit
+// Config.User in the same host process.
+func TestE2EConcurrentSandboxesHostIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("HostIdentity is unsupported on Windows")
+	}
+	probeBin := buildE2EGuestIdentityProbeELF(t)
+	hostUID := os.Geteuid()
+	hostGID := os.Getegid()
+	hostGroups, err := os.Getgroups()
+	if err != nil {
+		t.Fatalf("os.Getgroups: %v", err)
+	}
+	wantHostLine := fmt.Sprintf("uid=%d gid=%d groups=%s\n", hostUID, hostGID, formatSortedUniqueGroups(hostGroups))
+	otherID := 65534
+	if hostUID == otherID {
+		otherID = 65533
+	}
+	otherSpec := fmt.Sprintf("%d:%d", otherID, otherID)
+	wantOtherLine := fmt.Sprintf("uid=%d gid=%d groups=\n", otherID, otherID)
+
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			type job struct {
+				hostIdent bool
+				user      string
+				wantOut   string
+			}
+			jobs := []job{
+				{hostIdent: true, wantOut: wantHostLine},
+				{user: otherSpec, wantOut: wantOtherLine},
+			}
+			var wg sync.WaitGroup
+			errs := make([]error, len(jobs))
+			outs := make([]string, len(jobs))
+			for i := range jobs {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					j := jobs[idx]
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+					defer cancel()
+					var stdout, stderr bytes.Buffer
+					sb, err := gvx.New(ctx, gvx.Config{
+						Platform:            b.plat,
+						NetworkMode:         gvx.NetModeNone,
+						OCICacheDir:         t.TempDir(),
+						BinaryPath:          probeBin,
+						Argv:                []string{"/bin/app"},
+						HostIdentity:        j.hostIdent,
+						User:                j.user,
+						Stdout:              &stdout,
+						Stderr:              &stderr,
+						DisableHostLockdown: true,
+					})
+					if err != nil {
+						errs[idx] = err
+						return
+					}
+					defer func() { _ = sb.Close() }()
+					code, err := sb.Run(ctx)
+					if err != nil {
+						errs[idx] = err
+						return
+					}
+					if code != 0 {
+						errs[idx] = errors.New("exit " + strconv.Itoa(code) + ": " + stderr.String())
+						return
+					}
+					outs[idx] = stdout.String()
+				}(i)
+			}
+			wg.Wait()
+
+			for i, j := range jobs {
+				skipWhenFixedAddressRefused(t, "concurrent host-identity sandbox", errs[i])
+				if !strings.Contains(outs[i], j.wantOut) {
+					t.Errorf("sandbox %d stdout = %q, want substring %q", i, outs[i], j.wantOut)
 				}
 			}
 		})

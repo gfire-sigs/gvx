@@ -17,8 +17,8 @@
 // Command eintrprobe checks that a blocking socket call survives a signal in a
 // guest. Linux restarts a blocked call after a signal with a handler that has
 // SA_RESTART and after a signal that the process ignores. It returns EINTR only
-// for a handler without SA_RESTART. Each check prints "PASS name" or
-// "FAIL name: reason".
+// for a handler without SA_RESTART. Each check prints "START name" before
+// running, followed by "PASS name" or "FAIL name: reason".
 //
 // Usage:
 //
@@ -53,8 +53,10 @@ const (
 	releaseWait = 20 * time.Second
 	// eintrWait is the time that a call without SA_RESTART gets to return EINTR.
 	eintrWait = 20 * time.Second
-	watchdog  = 5 * time.Minute
-	payload   = "hello"
+	// watchdog stays shorter than runParityProbe's 3-minute host deadline so a
+	// hanging check emits its failure line before the host cancels the sandbox.
+	watchdog = 2 * time.Minute
+	payload  = "hello"
 )
 
 // outcome is the result of one blocking call.
@@ -143,6 +145,7 @@ func runChecks(count int) bool {
 	for _, src := range sources {
 		for _, c := range calls {
 			name := c.name + "-" + src.name
+			fmt.Printf("START %s\n", name)
 			ok = report(name, checkRestarts(c, src.sig, count)) && ok
 		}
 	}
@@ -151,8 +154,9 @@ func runChecks(count int) bool {
 	if err := clearRestartFlag(syscall.SIGUSR1); err != nil {
 		return report("handler-without-restart-sigusr1", err) && ok
 	}
-	ok = report("recvfrom-peek-trunc-seqpacket-handler-without-restart-sigusr1",
-		checkInterrupts(calls[0], syscall.SIGUSR1)) && ok
+	const negName = "recvfrom-peek-trunc-seqpacket-handler-without-restart-sigusr1"
+	fmt.Printf("START %s\n", negName)
+	ok = report(negName, checkInterrupts(calls[0], syscall.SIGUSR1)) && ok
 	return ok
 }
 

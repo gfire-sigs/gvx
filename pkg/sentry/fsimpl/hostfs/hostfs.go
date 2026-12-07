@@ -371,13 +371,15 @@ type OpenOptions struct {
 	// hidden inside the workspace namespace.
 	MetaDir string
 
-	// SymlinkMode selects how guest-created symbolic links are stored. Empty
-	// defaults to SymlinkVirtual (or SymlinkContained when PermMode is
-	// PermHost). SymlinkContained materializes eligible relative symlinks on
-	// Unix hosts and falls back to virtual records for non-eligible targets
-	// and on Windows when PermMode is PermVirtual. SymlinkHost also shows every
-	// host symbolic link with its host target; Linux only. Unsupported for
-	// single-file mounts.
+	// SymlinkMode selects how guest-created symbolic links are stored and which
+	// host symbolic links are visible. Empty defaults to SymlinkVirtual (or
+	// SymlinkContained when PermMode is PermHost). SymlinkContained materializes
+	// eligible relative symlinks on Unix hosts and falls back to virtual records
+	// for non-eligible targets and on Windows when PermMode is PermVirtual.
+	// SymlinkHost (Linux only, excluding Android) exposes every host symbolic
+	// link with its raw target. Under PermVirtual, guest creation obeys
+	// SymlinkContained rules. Under PermHost, guest creation writes targets
+	// verbatim on the host. Unsupported for single-file mounts.
 	SymlinkMode SymlinkMode
 
 	// PermMode selects how file permissions and ownership are persisted. Empty
@@ -561,12 +563,12 @@ func openWorkspace(hostPath string, readOnly bool, opts workspaceOptions) (*Work
 	if _, err := parseSymlinkMode(opts.symlinkMode); err != nil {
 		return nil, err
 	}
-	if opts.symlinkMode == SymlinkHost && runtime.GOOS != "linux" {
-		return nil, fmt.Errorf("hostfs: SymlinkMode %q is supported on Linux hosts only", SymlinkHost)
-	}
 	hostOS := opts.hostOS
 	if hostOS == "" {
 		hostOS = runtime.GOOS
+	}
+	if opts.symlinkMode == SymlinkHost && hostOS != "linux" {
+		return nil, fmt.Errorf("hostfs: SymlinkMode %q is supported on Linux hosts only", SymlinkHost)
 	}
 	if permMode == PermHost {
 		if hostOS == "windows" {
@@ -716,6 +718,9 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 	symlinkMode, err := parseSymlinkMode(opts.symlinkMode)
 	if err != nil {
 		return nil, err
+	}
+	if symlinkMode == SymlinkHost && hostOS != "linux" {
+		return nil, fmt.Errorf("hostfs: SymlinkMode %q is supported on Linux hosts only", SymlinkHost)
 	}
 	if single != "" && opts.symlinkMode != "" {
 		return nil, fmt.Errorf("hostfs: SymlinkMode is unsupported for single-file mount %q", absPath)
