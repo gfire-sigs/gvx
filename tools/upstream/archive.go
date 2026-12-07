@@ -115,6 +115,7 @@ func DefaultArchiveCacheDir() (string, error) {
 	return filepath.Join(base, "gvx", "upstream"), nil
 }
 
+// CachePath returns the cache file path for sha.
 func (s ArchiveSource) CachePath(sha string) (string, error) {
 	dir := s.CacheDir
 	if dir == "" {
@@ -126,6 +127,7 @@ func (s ArchiveSource) CachePath(sha string) (string, error) {
 	return filepath.Join(dir, sha+archiveCacheSuffix), nil
 }
 
+// Load returns the upstream tree for sha.
 func (s ArchiveSource) Load(ctx context.Context, sha string) (*UpstreamTree, error) {
 	sha, err := ValidateCommitSHA(sha)
 	if err != nil {

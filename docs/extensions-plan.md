@@ -336,6 +336,8 @@ Compatibility and CI hygiene obey three rules:
 
 ## 6. Phased Execution Plan (Procedural Module)
 
+Execute these stages in order so each seam and extension lands in a bounded, independently verified pull request.
+
 > [!IMPORTANT]
 > Keep every pull request that modifies Tier 3 files focused on one behavior and below 400 changed production lines. Record an independent review on every pull request that changes Tier 3 files, lockdown rules, or teardown paths.
 

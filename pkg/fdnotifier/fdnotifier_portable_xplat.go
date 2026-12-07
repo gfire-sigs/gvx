@@ -40,6 +40,7 @@ func ensureSharedNotifier() {
 	})
 }
 
+// AddFD adds an FD to the list of observed FDs.
 func AddFD(fd int32, queue *waiter.Queue) error {
 	ensureSharedNotifier()
 	n := shared.notifier
@@ -69,6 +70,7 @@ func UpdateFD(fd int32) error {
 	return nil
 }
 
+// RemoveFD removes an FD from the list of observed FDs.
 func RemoveFD(fd int32) {
 	ensureSharedNotifier()
 	n := shared.notifier
@@ -78,6 +80,7 @@ func RemoveFD(fd int32) {
 	delete(n.fdMap, fd)
 }
 
+// HasFD returns true if the FD is in the list of observed FDs.
 func HasFD(fd int32) bool {
 	ensureSharedNotifier()
 	n := shared.notifier

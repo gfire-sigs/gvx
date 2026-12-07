@@ -37,7 +37,8 @@ const (
 	MaxCapsets = 8
 	// MaxCapsetVersion is the largest max_version that a capset can report.
 	MaxCapsetVersion = 4
-	MaxCapsetBytes   = 4096
+	// MaxCapsetBytes is the largest capset size.
+	MaxCapsetBytes = 4096
 	// MaxContextNameBytes is the largest context debug name.
 	MaxContextNameBytes = 64
 	// MaxSubmitBytes is the largest command buffer of one SUBMIT.
@@ -182,6 +183,7 @@ const (
 	WatchdogPeriodMillis = 250
 )
 
+// Op is an operation code.
 type Op uint16
 
 const (
@@ -235,6 +237,7 @@ func (o Op) IsRequest() bool {
 	return (o >= OpHello && o <= OpSubmit) || o == OpTestConfine || o == OpResCreate || o == OpTransfer
 }
 
+// IsEvent reports whether o is an event operation.
 func (o Op) IsEvent() bool {
 	return o == OpFenceDone || o == OpCtxLost
 }

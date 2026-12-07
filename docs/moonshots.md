@@ -1,6 +1,6 @@
 # Research Proposal: GPU Acceleration for Browser and GUI Guests
 
-Linux browser and GUI guests access the host GPU through three layers: unmodified Mesa drivers inside the guest, a virtual DRM render node inside the Sentry, and a confined host renderer process. The repository implements the Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `rungvx run -gpu=virgl`) inside the optional `ext/` submodule behind `-tags ext_gpu`; Windows support and Phase 3 remain proposals.
+Linux browser and GUI guests access the host GPU through three layers. These layers are guest Mesa drivers, a virtual DRM render node in the Sentry, and a confined host renderer. The optional `ext/` submodule implements Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `-gpu=virgl`) behind `-tags ext_gpu`. Windows support and Phase 3 remain proposals.
 
 | Field | Value |
 | :--- | :--- |

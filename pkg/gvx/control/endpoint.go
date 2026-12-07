@@ -52,6 +52,7 @@ type Endpoint struct {
 	Cleanup func()
 }
 
+// ListenOptions configures Listen.
 type ListenOptions struct {
 	// TokenFile overrides the default token file path and forces token auth even
 	// on POSIX Unix domain sockets.

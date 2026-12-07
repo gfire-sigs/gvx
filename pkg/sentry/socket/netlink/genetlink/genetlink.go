@@ -75,6 +75,7 @@ type Request struct {
 	// the namespace of the request.
 	Socket *netlink.Socket
 
+	// Header is the netlink header of the request.
 	Header linux.NetlinkMessageHeader
 
 	// Cmd and Version are the fields of struct genlmsghdr.
@@ -239,6 +240,7 @@ type Family struct {
 	// Name is the family name. It has at most 15 bytes.
 	Name string
 
+	// Version is the version of the family.
 	Version uint8
 
 	// HdrSize is the size of the family header after struct genlmsghdr.

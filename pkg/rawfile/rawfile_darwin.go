@@ -14,6 +14,7 @@ const SizeofIovec = unsafe.Sizeof(unix.Iovec{})
 // MaxIovs is UIO_MAXIOV, the maximum number of iovecs in a single array.
 const MaxIovs = 1024
 
+// IovecFromBytes returns a unix.Iovec representing bs.
 func IovecFromBytes(bs []byte) unix.Iovec {
 	var iov unix.Iovec
 	if len(bs) > 0 {

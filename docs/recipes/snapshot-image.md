@@ -100,7 +100,7 @@ A published port accepts host connections before the guest listens. For this rea
 | Platform scope | `linux/amd64` and `linux/arm64` with the `systrap` backend. |
 | `rungvx` binary | The image runs the binary that saved the bundle. Rebuild the image for each new `rungvx` version. |
 | Host | Host OS, architecture, backend, and user address holes must equal the values of the build host. |
-| CPU features | The restore host must offer every CPU feature of the build host. Build on the oldest CPU model of the fleet. |
+| CPU features | The restore host must offer every CPU feature of the build host. Build on the oldest CPU model of the fleet, or pin a portable profile with `-run-arg=--cpu-profile=...` ([CLI reference](../cli.md#416-cpu-profiles---cpu-profile)). |
 | CPU count | The restore host must have at least `-cpus` CPUs. |
 | Layers and mounts | Layer digests, mounts, and the network mode must equal the values of the warm-up boot. |
 | Connections | The guest listeners survive. The application must open its connections to other hosts again. |

@@ -1081,11 +1081,11 @@ This release makes a `gvx` node a fuller Linux node for Kubernetes. NetworkPolic
 
 ### Known limitations
 
-- **IPv6 pods**: IPv6 has the same random choice of the NIC for a packet to a local address of another NIC, so a SYN-ACK can leave through the wrong NIC. `k3s` uses IPv4 by default, and the C5 tests use IPv4 only. [`docs/kubernetes.md`](docs/recipes/kubernetes.md), section 4.3, lists the limit.
+- **IPv6 pods**: IPv6 has the same random choice of the NIC for a packet to a local address of another NIC, so a SYN-ACK can leave through the wrong NIC. `k3s` uses IPv4 by default, and the C5 tests use IPv4 only. [`docs/kubernetes.md`](docs/kubernetes.md), section 4.3, lists the limit.
 
 ## [v0.8.10002026110200] - 2026-11-05
 
-This release lets an unmodified `k3s` node run in a sandbox (GVXIP-005). It adds the Linux kernel interfaces that the `kubelet`, `containerd`, `runc`, and `k3s` read and write (phase P1). It adds the service data path of `kube-proxy` in the iptables mode (phase P2), the `wireguard` and `vxlan` links between nodes (phase P3), and the enforcement of `cpu.max` (phase P4). It adds no flag and no SDK field. [`docs/kubernetes.md`](docs/recipes/kubernetes.md) shows how to start a single node and a cluster with two nodes.
+This release lets an unmodified `k3s` node run in a sandbox (GVXIP-005). It adds the Linux kernel interfaces that the `kubelet`, `containerd`, `runc`, and `k3s` read and write (phase P1). It adds the service data path of `kube-proxy` in the iptables mode (phase P2), the `wireguard` and `vxlan` links between nodes (phase P3), and the enforcement of `cpu.max` (phase P4). It adds no flag and no SDK field. [`docs/kubernetes.md`](docs/kubernetes.md) shows how to start a single node and a cluster with two nodes.
 
 ### Features
 
@@ -1175,7 +1175,7 @@ This release lets an unmodified `k3s` node run in a sandbox (GVXIP-005). It adds
 
 ### Known limitations
 
-- Sometimes new connections that a pod starts time out for 30 to 120 seconds, while established connections and connections from the host work. One or two `[sig-network] Services` conformance tests then fail at random. The cause is under investigation. Section 4.3 of [`docs/kubernetes.md`](docs/recipes/kubernetes.md) lists the other limits of a node.
+- Sometimes new connections that a pod starts time out for 30 to 120 seconds, while established connections and connections from the host work. One or two `[sig-network] Services` conformance tests then fail at random. The cause is under investigation. Section 4.3 of [`docs/kubernetes.md`](docs/kubernetes.md) lists the other limits of a node.
 
 ## [v0.7.10002026110200] - 2026-11-04
 
@@ -1386,7 +1386,7 @@ This release makes the `whpx` backend run guests on `windows/arm64`. The other b
 
 ## [v0.1.0] - 2026-11-01
 
-The API of `pkg/gvx`, the flags of `rungv`, and the on-disk formats of the image store and of `ext4lite` volumes can change before `v1.0.0`.
+This section describes the first release. The API of `pkg/gvx`, the flags of `rungv`, and the on-disk formats of the image store and of `ext4lite` volumes can change before `v1.0.0`.
 
 ### Features
 

@@ -45,12 +45,14 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
+// RestoreOptions configures a Restore call.
 type RestoreOptions struct {
 	// Dir is the host directory containing manifest.json, state.img,
 	// pages.meta, and pages.img.
 	Dir string
 }
 
+// ErrCheckpointManifest reports a checkpoint manifest validation failure.
 var ErrCheckpointManifest = errors.New("gvx: invalid checkpoint manifest")
 
 type nopCloseReaderAt struct {

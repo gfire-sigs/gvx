@@ -64,6 +64,7 @@ const (
 // NetworkMode selects the Netstack egress backend.
 type NetworkMode string
 
+// NetMode is an alias for NetworkMode.
 type NetMode = NetworkMode
 
 const (
@@ -78,10 +79,14 @@ const (
 	// networking blocked under host lockdown.
 	NetModeLink NetworkMode = "link"
 
-	NetworkNAT       = NetModeNAT
+	// NetworkNAT is an alias for NetModeNAT.
+	NetworkNAT = NetModeNAT
+	// NetworkWireGuard is an alias for NetModeWireGuard.
 	NetworkWireGuard = NetModeWireGuard
-	NetworkNone      = NetModeNone
-	NetworkLink      = NetModeLink
+	// NetworkNone is an alias for NetModeNone.
+	NetworkNone = NetModeNone
+	// NetworkLink is an alias for NetModeLink.
+	NetworkLink = NetModeLink
 )
 
 // UnixForward specifies a reverse Unix stream socket forward from a listening

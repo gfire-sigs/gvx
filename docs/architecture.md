@@ -341,7 +341,7 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ---
 
-## 4. Implementation History, Verification, and Tooling
+## 4. Verification and Tooling
 
 Verification runs native guest workloads under host lockdown and audits every host-specific edit against the upstream isolation boundary.
 
