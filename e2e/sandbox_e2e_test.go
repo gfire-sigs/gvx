@@ -198,7 +198,13 @@ func runTool(t *testing.T, bin string, args ...string) (stdout, stderr string, c
 // runToolWithEnv runs bin with extra environment overrides replacing matching keys in os.Environ().
 func runToolWithEnv(t *testing.T, extraEnv []string, bin string, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	return runToolWithTimeout(t, 2*time.Minute, extraEnv, bin, args...)
+}
+
+// runToolWithTimeout runs bin with an explicit timeout and optional environment overrides.
+func runToolWithTimeout(t *testing.T, timeout time.Duration, extraEnv []string, bin string, args ...string) (stdout, stderr string, code int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if len(extraEnv) > 0 {
@@ -1543,29 +1549,33 @@ func TestE2EKVMBackend(t *testing.T) {
 	// Verify rungvx --backend=kvm runs static and dynamic ELFs under default
 	// host lockdown (seccomp + Landlock).
 	rungvx := toolPath(t, rungvxPkg)
-	staticPath := filepath.Join(t.TempDir(), "static.elf")
-	if err := os.WriteFile(staticPath, elfData, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	stdout, stderr, code := runTool(t, rungvx, "run",
-		"--backend=kvm", "-net=none", "-cache-dir="+t.TempDir(), staticPath)
-	if code != 0 || stdout != "kvm-ok\n" {
-		t.Fatalf("rungvx --backend=kvm static = (code=%d stdout=%q stderr=%q)", code, stdout, stderr)
-	}
+	t.Run("static", func(t *testing.T) {
+		staticPath := filepath.Join(t.TempDir(), "static.elf")
+		if err := os.WriteFile(staticPath, elfData, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := runTool(t, rungvx, "run",
+			"--backend=kvm", "-net=none", "-cache-dir="+t.TempDir(), staticPath)
+		if code != 0 || stdout != "kvm-ok\n" {
+			t.Fatalf("rungvx --backend=kvm static = (code=%d stdout=%q stderr=%q)", code, stdout, stderr)
+		}
+	})
 
-	dynELF, err := testelf.BuildDynamicGuestELF64(runtime.GOARCH, 0, "kvm-dyn-ok\n")
-	if err != nil {
-		t.Fatalf("BuildDynamicGuestELF64: %v", err)
-	}
-	dynPath := filepath.Join(t.TempDir(), "dyn.elf")
-	if err := os.WriteFile(dynPath, dynELF, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	stdout, stderr, code = runTool(t, rungvx, "run",
-		"--backend=kvm", "-net=none", "-cache-dir="+t.TempDir(), dynPath)
-	if code != 0 || stdout != "kvm-dyn-ok\n" {
-		t.Fatalf("rungvx --backend=kvm dynamic = (code=%d stdout=%q stderr=%q)", code, stdout, stderr)
-	}
+	t.Run("dynamic", func(t *testing.T) {
+		dynELF, err := testelf.BuildDynamicGuestELF64(runtime.GOARCH, 0, "kvm-dyn-ok\n")
+		if err != nil {
+			t.Fatalf("BuildDynamicGuestELF64: %v", err)
+		}
+		dynPath := filepath.Join(t.TempDir(), "dyn.elf")
+		if err := os.WriteFile(dynPath, dynELF, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := runTool(t, rungvx, "run",
+			"--backend=kvm", "-net=none", "-cache-dir="+t.TempDir(), dynPath)
+		if code != 0 || stdout != "kvm-dyn-ok\n" {
+			t.Fatalf("rungvx --backend=kvm dynamic = (code=%d stdout=%q stderr=%q)", code, stdout, stderr)
+		}
+	})
 
 	// Verify workspace writes and default host lockdown (seccomp + Landlock)
 	// under KVM in an isolated child process.
@@ -1604,12 +1614,34 @@ func TestE2EKVMBackend(t *testing.T) {
 		if rep.ReadOutsideErr == "" {
 			t.Errorf("host read outside workspace succeeded under KVM lockdown: %q", rep.OutsideReadBytes)
 		}
-		if rep.DirfdProbed && (rep.RootDirfdReadErr == "" || rep.WorkspaceEscapeErr == "") {
-			t.Errorf("dirfd escape was not blocked under KVM lockdown: root=%q escape=%q", rep.RootDirfdReadErr, rep.WorkspaceEscapeErr)
+		if rep.WriteOutsideErr == "" {
+			t.Errorf("host write outside workspace succeeded under KVM lockdown")
+		}
+		if _, err := os.Stat(filepath.Join(outside, "escape.txt")); !os.IsNotExist(err) {
+			t.Errorf("escape.txt exists outside workspace under KVM lockdown: stat err = %v", err)
+		}
+		if rep.SpawnErr == "" {
+			t.Errorf("host process spawn succeeded under KVM lockdown")
+		}
+		if !rep.DirfdProbed {
+			t.Errorf("expected dirfd escape probes to run on Linux")
+		} else {
+			if rep.RootDirfdReadErr == "" {
+				t.Errorf("descriptor-relative open through / succeeded under KVM lockdown")
+			}
+			if rep.WorkspaceEscapeErr == "" {
+				t.Errorf("descriptor-relative traversal out of workspace succeeded under KVM lockdown")
+			}
+			if rep.WorkspaceRWProbeErr != "" {
+				t.Errorf("workspace read/write probe after KVM lockdown failed: %s", rep.WorkspaceRWProbeErr)
+			}
+		}
+		if rep.GuestRunErr != "" || rep.GuestExitCode != 0 {
+			t.Errorf("guest run = (code %d, err %q), want (0, none) under KVM lockdown", rep.GuestExitCode, rep.GuestRunErr)
 		}
 		got, err := os.ReadFile(filepath.Join(workspace, "kvm.txt"))
 		if err != nil || string(got) != "kvm-workspace-ok\n" {
-			t.Errorf("workspace file = (%q, %v), want (%q, nil)", got, err, "kvm-workspace-ok\\n")
+			t.Errorf("workspace file = (%q, %v), want (%q, nil)", got, err, "kvm-workspace-ok\n")
 		}
 	})
 
@@ -1617,11 +1649,12 @@ func TestE2EKVMBackend(t *testing.T) {
 	// semantics under KVM with default host lockdown.
 	t.Run("signals_eintr", func(t *testing.T) {
 		eintrBin := acceptprog.BuildEINTRProbe(t, runtime.GOARCH)
-		stdout, stderr, code := runTool(t, rungvx, "run",
+		stdout, stderr, code := runToolWithTimeout(t, 3*time.Minute, nil, rungvx, "run",
 			"--backend=kvm", "-net=none", "-cache-dir="+t.TempDir(), "-bin="+eintrBin, "checks")
-		if code != 0 || !strings.Contains(stdout, "DONE") || strings.Contains(stdout, "FAIL ") {
+		if code != 0 {
 			t.Fatalf("rungvx --backend=kvm eintrprobe = (code=%d)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 		}
+		assertEINTRProbeOutput(t, stdout)
 	})
 
 	// Run two concurrent KVM sandboxes plus a post-init subprocess exec inside
@@ -1632,7 +1665,9 @@ func TestE2EKVMBackend(t *testing.T) {
 		if err != nil {
 			t.Fatalf("os.Executable: %v", err)
 		}
-		cmd := exec.Command(exe, "-test.v", "-test.run=^TestE2EKVMBackend$")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, exe, "-test.v", "-test.run=^TestE2EKVMBackend$")
 		cmd.Env = append(os.Environ(), e2eKVMConcurrentChildEnv+"=1")
 		out, err := cmd.CombinedOutput()
 		if err != nil {

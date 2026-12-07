@@ -136,6 +136,7 @@ Keep CI consumption modest. Avoid redundant jobs and reserve the following varia
 | `GVX_ALLOW_NO_HYPERVISOR=1` | Skips hypervisor tests when `hv_vm_create` or `WHvCreatePartition` fails. |
 | `GVX_E2E_OFFLINE=1` | Skips tests that pull images from external registries. |
 | `GVX_E2E_REQUIRE_NETWORK=1` | Fails rather than skipping when a registry is unreachable. |
+| `GVX_E2E_REQUIRE_KVM=1` | Fails `TestE2EKVMBackend` on Linux rather than skipping when `/dev/kvm` is unavailable. |
 | `GVX_E2E_DIND_CACHE_DIR` | Layer cache directory for `TestE2EDockerBuildDindLocalRegistry`. |
 | `GVX_PREBUILT_DIR` | Directory holding prebuilt guest binaries for `e2e.test` on VMs without a Go toolchain. |
 | `GVX_E2E_CPUMAX_CHECKS` | Comma-separated `cpumaxprobe` subtest list for `TestE2ECPUMaxEnforcement`. |
