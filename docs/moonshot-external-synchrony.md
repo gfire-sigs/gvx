@@ -179,7 +179,13 @@ In-guest tunnels (`vxlan`, WireGuard links, `/dev/net/tun`) send through the gue
 
 A guest can order two writes on two volumes with a sync call between them. A database with its log on one volume and its data on another volume does this. Without the option the sync call ends with a host flush, so the order holds on every device.
 
-With the option the order comes from the barrier, and the host defines the barrier for one device. The manual page of `fcntl` says that the writes before a barrier persist before every later write on the same device. It also says that `F_FULLFSYNC` drains the queue of the whole device. The order therefore holds between two volumes whose image files are on one host device. It also holds for a volume on that device that does not use the option. It does not hold between two devices.
+With the option the order comes from the barrier, and the host defines the barrier for one device. The manual page of `fcntl` gives three facts.
+
+- `F_BARRIERFSYNC` does the work of `fsync(2)` and then issues a barrier. The writes that an `fsync(2)` flushed on the same device before persist before every write after the barrier.
+- The barrier exists on HFS and APFS, and it needs the support of the drive.
+- `F_FULLFSYNC` drains the queue of the whole device.
+
+The order therefore holds between two volumes whose image files are on one host device, for every change that a sync call covered. A volume on that device without the option keeps the order too, because its sync call ends with `F_FULLFSYNC`. The order does not hold between two devices. No test of this project cuts the power of real hardware, so these statements rest on the manual page.
 
 | Store that the guest can write | Rule |
 | :--- | :--- |
@@ -188,7 +194,7 @@ With the option the order comes from the barrier, and the host defines the barri
 | `ephemeral` volume | No rule. The volume does not outlive the sandbox. |
 | `hostfs` and `rpcfs` | No device rule. Their writes wait at the gate (Section 5.4). |
 
-Startup compares the device numbers (`st_dev`) of the image files. It rejects a sandbox that breaks a rule.
+The sandbox applies the rules when it starts. It compares the device numbers (`st_dev`) of the image files and rejects a configuration that breaks a rule. This check is part of Phase 2. The volume engine does not know the other volumes.
 
 A host process that copies the image file of a running sandbox reads past the gate. Such a copy can hold a change that the volume loses in a power failure. Today this is true for a change that no sync call covered. The option extends it to a change that a sync call returned for.
 
@@ -225,7 +231,7 @@ A guest program that reads the result of `fsync` as proof of stable storage is w
 
 ### 6.2 Database Workloads
 
-The design keeps the durability that a database client sees. The client gets its commit reply only after the host flush. The design also keeps the order between the log and the data on one host device.
+The design keeps the durability that a database client sees. With every gate of Phases 2 and 3 in place, the client gets its commit reply only after the host flush. The design also keeps the order between the log and the data on one host device.
 
 | Statement | Evidence | Missing |
 | :--- | :--- | :--- |
