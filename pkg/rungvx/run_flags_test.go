@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -385,5 +386,56 @@ func TestRunFlagsUmaskAndHostfsMountOptions(t *testing.T) {
 		if !badDone || code != 2 {
 			t.Fatalf("parse(%v) = (code=%d, done=%v), want usage error 2", args, code, badDone)
 		}
+	}
+}
+
+func TestRunFlagsHostUser(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantUser string
+		wantHost bool
+	}{
+		{"keyword", []string{"--user=host", "-image=x"}, "", true},
+		{"keyword with space", []string{"-u", " host ", "-image=x"}, "", true},
+		{"uppercase not keyword", []string{"--user=HOST", "-image=x"}, "HOST", false},
+		{"host group", []string{"--user=host:host", "-image=x"}, "host:host", false},
+		{"number", []string{"--user=1000", "-image=x"}, "1000", false},
+		{"unset", []string{"-image=x"}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, _, done, stderr := parse(t, tc.args...)
+			if done {
+				t.Fatalf("parseRunArgs ended the command: %s", stderr)
+			}
+			if rc.cfg.User != tc.wantUser || rc.cfg.HostIdentity != tc.wantHost {
+				t.Fatalf("User = %q, HostIdentity = %v, want %q, %v", rc.cfg.User, rc.cfg.HostIdentity, tc.wantUser, tc.wantHost)
+			}
+		})
+	}
+}
+
+func TestRunFlagsMountSymlinksHost(t *testing.T) {
+	wsDir := t.TempDir()
+	spec := "type=bind,src=" + wsDir + ",dst=/work,readonly,symlinks=host"
+	rc, code, done, stderr := parse(t, "--mount", spec, "-image=x")
+	if runtime.GOOS != "linux" {
+		if !done || code != 2 {
+			t.Fatalf("parse(%q) off Linux = (code=%d, done=%v, stderr=%q), want usage error 2", spec, code, done, stderr)
+		}
+		return
+	}
+	if done {
+		t.Fatalf("parse(%q) ended on Linux: %s", spec, stderr)
+	}
+	want := []gvx.Mount{{
+		Kind:        gvx.MountBind,
+		HostPath:    wsDir,
+		GuestPath:   "/work",
+		ReadOnly:    true,
+		SymlinkMode: gvx.SymlinkHost,
+	}}
+	if !reflect.DeepEqual(rc.cfg.Mounts, want) {
+		t.Fatalf("Mounts = %+v, want %+v", rc.cfg.Mounts, want)
 	}
 }

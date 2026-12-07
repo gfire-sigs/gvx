@@ -125,7 +125,7 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `-e`, `--env KEY=VALUE` | Set a guest environment variable; `KEY` alone inherits the host variable if set. |
 | `--env-file FILE` | Load `KEY=VALUE` and `KEY` entries, ignoring blank lines and `#` comments. |
 | `--entrypoint PROGRAM` | Override image `Entrypoint` (empty string clears it) and discard image `Cmd`. |
-| `-u`, `--user USER[:GROUP]` | Execute as a guest user by name or numeric UID/GID. |
+| `-u`, `--user USER[:GROUP]\|host` | Run as a guest user by name or numeric UID/GID, or pass `host` on Unix to match host UID, GID, and groups. |
 | `-h`, `--hostname NAME` | Set guest hostname (default: `gvx`). |
 | `-w`, `--workdir DIR` | Set guest working directory (also accepted on `restore`). |
 | `--name NAME` | Set kernel container ID and derive the default socket path under `--control`. |
@@ -276,6 +276,8 @@ Guest `argv` concatenates `Entrypoint` and `Cmd`, with CLI flags overriding imag
 
 Guest identity resolves from `--user`, then image `User`, else `root`. Named accounts resolve against guest `/etc/passwd` and `/etc/group`; unlisted numeric UIDs receive GID `0` and home `/`. Passing `name` alone loads supplementary groups, whereas `name:group` sets none. Non-root users start without Linux capabilities, and `/` carries mode `0755`.
 
+On Unix (Linux, macOS, and Android), `--user=host` (`Config.HostIdentity`) runs the guest as the effective UID, GID, and deduplicated supplementary groups of the host process. It overrides image `User`, conflicts with `Config.User`, and is unsupported on Windows. On macOS, XNU caps `getgroups(2)` at 16 supplementary groups. Passing `--user=host` to `rungvx restore` keeps PID 1 credentials from the checkpoint and sets the default identity for subsequent `exec` calls. `rungvx exec -u host` and `rungvx cp --user=host` require a Unix sandbox started or restored with `--user=host` or a `perms=host` mount.
+
 ### 4.3 Hostname
 
 The runtime writes the guest hostname to `/etc/hostname` and maps both the hostname and `host.docker.internal` to `10.0.2.2` in `/etc/hosts`.
@@ -376,7 +378,7 @@ Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n
 | :--- | :--- |
 | `exec` | `rungvx exec [-i] [-t] [-d] [-e K=V] [--env-file F] [-w DIR] [-u USER] [--privileged=BOOL] [--detach-keys K] [--pid-file F] [--] CMD [ARG...]` |
 | `pause` / `unpause` | `rungvx pause [--quiesce-net=true\|false]` and `rungvx unpause`. |
-| `cp` / `export` | `rungvx cp [-a] [-L] [-q] [-z] [--no-overwrite-dir] [--user U:G] SRC DST` and `rungvx export [--upper-only] [-z] [-o FILE\|-] [PATH]`. Host I/O runs in the client. |
+| `cp` / `export` | `rungvx cp [-a] [-L] [-q] [-z] [--no-overwrite-dir] [--user USER] SRC DST` and `rungvx export [--upper-only] [-z] [-o FILE\|-] [PATH]`. Host I/O runs in the client. |
 | `update` | `rungvx update [-m SIZE] [--force-memory] [--cpus N] [--cpu-quota US] [--cpu-period US] [--pids-limit N] [--isolate-lan=BOOL] [--net-tx-bps N] [--net-rx-bps N] [--tune K=V]...` |
 | `net-policy` | `rungvx net-policy get` and `rungvx net-policy replace --file FILE`. |
 | `port` / `port-forward` | `rungvx port <ls\|add\|rm>` (needs `--dynamic-ports` or `--auto-publish`) and `rungvx port-forward` (`pf`, tunnels over `net.dial`). |

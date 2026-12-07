@@ -238,7 +238,7 @@ func (w *Workspace) exchangeLocked(aRel, bRel string) ([]demotedSymlink, error) 
 		if !a.virtual && a.isSymlink() {
 			if !bDestOK {
 				demoteA = true
-			} else if _, safe := w.hostSymlinkSafeAtLocked(bRel, bDestLeaf, a.attr.Symlink, overrides, badDstLeaf); !safe {
+			} else if !w.hostSymlinkKeptAtLocked(bRel, bDestLeaf, a.attr.Symlink, overrides, badDstLeaf) {
 				demoteA = true
 			}
 			if demoteA {
@@ -258,7 +258,7 @@ func (w *Workspace) exchangeLocked(aRel, bRel string) ([]demotedSymlink, error) 
 		if !b.virtual && b.isSymlink() {
 			if !aDestOK {
 				demoteB = true
-			} else if _, safe := w.hostSymlinkSafeAtLocked(aRel, aDestLeaf, b.attr.Symlink, overrides, badDstLeaf); !safe {
+			} else if !w.hostSymlinkKeptAtLocked(aRel, aDestLeaf, b.attr.Symlink, overrides, badDstLeaf) {
 				demoteB = true
 			}
 			if demoteB {
