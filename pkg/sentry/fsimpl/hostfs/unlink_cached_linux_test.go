@@ -23,6 +23,8 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/fspath"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 // TestUnlinkReadsCachedAttributesInPermHost checks that a guest unlink with
@@ -174,6 +176,59 @@ func TestUnlinkReadsCachedAttributesInPermHost(t *testing.T) {
 				}
 				if got := ch.got("lstatAt"); got == 0 {
 					t.Errorf("unlink in sticky dir made 0 lstatAt calls %s, want >= 1", ch.dump())
+				}
+
+				// UnlinkAt reached via ".." must refresh an expired parent before
+				// checking ModeSticky (for example unlinkat(subfd, "../victim")).
+				if err := os.MkdirAll(dir+"/a/parent/child", 0o777); err != nil {
+					t.Fatal(err)
+				}
+				childFD := e.mustOpen("a/parent/child", linux.O_RDONLY|linux.O_DIRECTORY)
+				defer childFD.DecRef(e.ctx)
+				if err := os.Chmod(dir+"/a/parent", os.ModeSticky|0o777); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dir+"/a/parent/victim", []byte("v"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				clock.advance(2 * cacheTTL)
+				ch.reset()
+				if err := e.vfsObj.UnlinkAt(e.ctx, e.creds, &vfs.PathOperation{
+					Root:  e.root,
+					Start: childFD.VirtualDentry(),
+					Path:  fspath.Parse("../victim"),
+				}); err != nil {
+					t.Fatalf("UnlinkAt(childFD, ../victim): %v", err)
+				}
+				if got := ch.got("lstatAtCached"); got != 0 {
+					t.Errorf("unlink via .. in newly sticky parent made %d lstatAtCached calls %s, want 0", got, ch.dump())
+				}
+				if got := ch.got("lstatAt"); got == 0 {
+					t.Errorf("unlink via .. in newly sticky parent made 0 lstatAt calls %s, want >= 1", ch.dump())
+				}
+			} else {
+				// In PermVirtual, warm unlink must still check live host nlink
+				// via lstatAt so an external hard link created within cacheTTL
+				// does not lose its .gvx_meta record.
+				fd := e.mustOpen("a/b/vkeep", linux.O_CREAT|linux.O_RDWR)
+				fd.DecRef(e.ctx)
+				if err := e.SetStat("a/b/vkeep", linux.Statx{Mask: linux.STATX_MODE, Mode: 0o640}); err != nil {
+					t.Fatalf("SetStat(vkeep): %v", err)
+				}
+				_ = e.mustStat("a/b/vkeep")
+				if err := os.Link(dir+"/a/b/vkeep", dir+"/a/b/vlink"); err != nil {
+					t.Fatal(err)
+				}
+				ch.reset()
+				if err := e.unlink("a/b/vkeep"); err != nil {
+					t.Fatalf("warm PermVirtual unlink: %v", err)
+				}
+				if got := ch.got("lstatAt"); got == 0 {
+					t.Errorf("warm PermVirtual unlink skipped synced lstatAt: %s", ch.dump())
+				}
+				stLink := e.mustStat("a/b/vlink")
+				if got := stLink.Mode & 0o777; got != 0o640 {
+					t.Errorf("surviving hard link lost .gvx_meta mode: got %#o, want 0640", got)
 				}
 			}
 		})

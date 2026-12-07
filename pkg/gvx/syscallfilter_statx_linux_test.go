@@ -29,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/runsc/boot/filter/config"
 )
 
+// reprOf and containsRepr are shared with syscallfilter_hostfs_linux_test.go.
 func reprOf(vm seccomp.ValueMatcher) string {
 	var sb strings.Builder
 	vm.Repr(&sb)

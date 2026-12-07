@@ -438,8 +438,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error {
 	fs.lock()
 	defer fs.unlock(ctx)
-	start := rp.Start().Impl().(*dentry)
-	parent, err := fs.walkParentDirLocked(ctx, rp, start)
+	parent, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
 	if err != nil {
 		return err
 	}
@@ -447,7 +446,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return linuxerr.ENOENT
 	}
 	now := fs.ws.nowNano()
-	if parent == start && !parent.inode.identityFresh(now) {
+	if !parent.inode.identityFresh(now) {
 		if err := fs.refreshLocked(parent); err != nil {
 			return err
 		}
@@ -505,9 +504,11 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		// An uncached hard-link name resolved onto an existing live inode;
 		// drop the unsynced entry so unlinkLast runs a synced lstatAt.
 		hostEntry = nil
-	} else if hostEntry == nil && !survives {
-		// Fresh cache hit with no open FD or sibling hard link: reuse the
-		// cached snapshot to avoid a redundant synced lstatAt on create-then-unlink.
+	} else if useCached && hostEntry == nil && !survives {
+		// In PermHost mode (.gvx_meta disabled), a fresh cache hit with no
+		// open FD or sibling hard link reuses the cached snapshot to avoid a
+		// redundant synced lstatAt on create-then-unlink. PermVirtual always
+		// uses unlinkLast so live host hard links never lose .gvx_meta records.
 		snap := child.inode.snapshot()
 		hostEntry = &snap
 	}

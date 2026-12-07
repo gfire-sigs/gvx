@@ -97,9 +97,6 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 		if err != nil {
 			return nil, err
 		}
-		if parent.dead {
-			return nil, linuxerr.ENOENT
-		}
 		if err := parent.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
 			return nil, err
 		}
@@ -107,6 +104,9 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 			return nil, linuxerr.EISDIR
 		}
 		name := rp.Component()
+		if parent.dead && name != "." && name != ".." {
+			return nil, linuxerr.ENOENT
+		}
 		if !triedFirst && fs.mayCreateFirstLocked(rp, parent, name, mustCreate) {
 			triedFirst = true
 			child, h, attempted, err := fs.createFirstForOpenLocked(rp, parent, name, opts.Mode)
