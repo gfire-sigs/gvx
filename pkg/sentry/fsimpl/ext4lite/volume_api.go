@@ -320,7 +320,11 @@ type trackedFile struct {
 	v *volume
 
 	// dataDirty is true while a write of file data waits for a host flush.
-	// The ordered mode of the journal reads it.
+	// The ordered mode of the journal reads it. The flag is true whenever a
+	// write returned and no successful host flush started after that return.
+	// Sync clears the flag before its host call, so the flag can be clear
+	// while that call runs. Every reader and every Sync holds flushMu, so no
+	// reader sees that state.
 	dataDirty atomic.Bool
 
 	// pmu protects pending.
@@ -341,10 +345,15 @@ func (t *trackedFile) PunchDisabled() bool {
 	return isPunchDisabled(t.hostFile)
 }
 
-// WriteAt implements io.WriterAt. It counts as a write of file data.
+// WriteAt implements io.WriterAt. It counts as a write of file data. The
+// second mark follows the host call. A flush that starts during the call
+// clears the first mark and need not cover the write, and the second mark
+// makes the next flush cover it.
 func (t *trackedFile) WriteAt(p []byte, off int64) (int, error) {
 	t.dataDirty.Store(true)
-	return t.writeMeta(p, off)
+	n, err := t.writeMeta(p, off)
+	t.dataDirty.Store(true)
+	return n, err
 }
 
 // writeMeta writes metadata. It marks the blocks for a live migration, but it
@@ -362,10 +371,15 @@ func (t *trackedFile) writeMeta(p []byte, off int64) (int, error) {
 }
 
 // Sync implements hostFile. The flag clears before the host call, so a write
-// that races with the flush keeps the flag.
+// that ends after the clear keeps the flag. A failed flush covers no write,
+// so it sets the flag again.
 func (t *trackedFile) Sync() error {
 	t.dataDirty.Store(false)
-	return t.hostFile.Sync()
+	err := t.hostFile.Sync()
+	if err != nil {
+		t.dataDirty.Store(true)
+	}
+	return err
 }
 
 // Barrier implements hostBarrier. The flag keeps its value, because the file
