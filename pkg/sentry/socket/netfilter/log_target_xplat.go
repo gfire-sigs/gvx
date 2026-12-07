@@ -51,7 +51,6 @@ import (
 // Sentry. Ref: struct ipt_log_info in
 // include/uapi/linux/netfilter_ipv4/ipt_LOG.h.
 
-// LogTargetName is the name of the LOG target.
 const LogTargetName = "LOG"
 
 const (
@@ -173,7 +172,6 @@ func (t *logTarget) level() int {
 	return int(t.raw[logOffLevel])
 }
 
-// prefix returns the prefix of the rule.
 func (t *logTarget) prefix() string {
 	p := t.raw[logOffPrefix : logOffPrefix+logPrefixLen]
 	if end := bytes.IndexByte(p, 0); end >= 0 {

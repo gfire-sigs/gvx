@@ -41,7 +41,6 @@ const (
 	// IFNAMSIZ bytes, invert, and bitmask.
 	physdevInfoSize = 4*physdevNameLen + 2
 
-	// physdevNameLen is IFNAMSIZ.
 	physdevNameLen = linux.IFNAMSIZ
 
 	// The flags of invert and bitmask.

@@ -577,7 +577,6 @@ func newStream(parent context.Context, conn *Conn, id uint32) *Stream {
 	return s
 }
 
-// ID returns the stream identifier.
 func (s *Stream) ID() uint32 {
 	return s.id
 }

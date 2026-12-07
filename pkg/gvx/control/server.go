@@ -36,7 +36,6 @@ type Handler interface {
 	HandleLegacyCheckpoint(ctx context.Context, req LegacyCheckpointRequest) error
 }
 
-// ServerConfig configures a Server instance.
 type ServerConfig struct {
 	SandboxID        string
 	Token            string
@@ -64,7 +63,6 @@ type Server struct {
 	wg      sync.WaitGroup
 }
 
-// NewServer constructs a control server bound to ln.
 func NewServer(ln net.Listener, cfg ServerConfig) *Server {
 	if cfg.MaxConnections <= 0 {
 		cfg.MaxConnections = 64
@@ -345,7 +343,6 @@ func (s *Server) dispatchStream(serverCtx context.Context, req incomingRequest) 
 		return
 	}
 
-	// Tie handler context to both serverCtx and stream cancellation.
 	hctx, cancel := context.WithCancel(serverCtx)
 	defer cancel()
 	go func() {

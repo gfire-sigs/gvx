@@ -102,8 +102,7 @@ const (
 
 var (
 	errJournalCorrupt = errors.New("ext4lite: the journal is damaged")
-	// errJournalTooBig reports a transaction that does not fit into the journal.
-	errJournalTooBig = errors.New("ext4lite: the transaction does not fit into the journal")
+	errJournalTooBig  = errors.New("ext4lite: the transaction does not fit into the journal")
 )
 
 // crc32beTable is the table of the big-endian CRC-32 that JBD2 uses for the
@@ -208,7 +207,6 @@ func (s *journalSuper) tagBytes() int {
 	return 8
 }
 
-// revokeRecordBytes returns the size of a revoke record.
 func (s *journalSuper) revokeRecordBytes() int {
 	if s.incompat&jbd2Incompat64bit != 0 {
 		return 8
@@ -216,7 +214,6 @@ func (s *journalSuper) revokeRecordBytes() int {
 	return 4
 }
 
-// logHeader writes the header of a log block.
 func logHeader(b []byte, blockType, tid uint32) {
 	be.PutUint32(b[0:], jbd2Magic)
 	be.PutUint32(b[4:], blockType)

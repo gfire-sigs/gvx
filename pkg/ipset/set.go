@@ -188,7 +188,6 @@ func newSet(reg *Registry, p *CreateParams) (*Set, int) {
 	return s, 0
 }
 
-// Name returns the name of the set.
 func (s *Set) Name() string { return s.name }
 
 // now returns the time of the registry clock.

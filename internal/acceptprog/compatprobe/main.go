@@ -862,7 +862,6 @@ func probeNetEpollLoopback() (string, string, error) {
 		return "", "", fmt.Errorf("tcp read: %w", err)
 	}
 
-	// UDP loopback check.
 	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		return "", "", fmt.Errorf("listen udp: %w", err)

@@ -434,7 +434,6 @@ func (fd *regularFD) Allocate(ctx context.Context, mode, offset, length uint64) 
 // call forwards a mode other than 0 only to a description with this method.
 func (fd *regularFD) ServesFallocateModes() {}
 
-// size returns the size of the file.
 func (i *inode) size() uint64 {
 	i.n.mu.RLock()
 	defer i.n.mu.RUnlock()

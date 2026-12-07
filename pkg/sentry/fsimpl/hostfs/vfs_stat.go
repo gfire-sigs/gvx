@@ -318,7 +318,6 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	return stat, nil
 }
 
-// statxFor builds the stat result for entry e of this inode.
 func (i *inode) statxFor(e entry, devMinor uint32) linux.Statx {
 	info := e.info
 	nlink := info.nlink

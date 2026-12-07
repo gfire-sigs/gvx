@@ -16,7 +16,6 @@ package stack
 
 import "z.gfire.dev/gvx/pkg/tcpip"
 
-// neighborCacheOf returns the neighbor cache of a NIC for a network protocol.
 func (s *Stack) neighborCacheOf(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber) (*neighborCache, tcpip.Error) {
 	s.mu.RLock()
 	nic, ok := s.nics[nicID]

@@ -48,7 +48,6 @@ type handleOps interface {
 	flush(h *hostHandle)
 	// identify returns the host identity of the open file f.
 	identify(f *os.File) (hostID, error)
-	// closeFile closes f.
 	closeFile(f *os.File) error
 	// reopen opens the file at the workspace-relative path rel with the
 	// access mode flags. It never creates or truncates a file.
@@ -129,7 +128,6 @@ func (r *winHandleRegistry) moveFile(oldRel, newRel string) {
 	}
 }
 
-// pathOf returns the registered path of h.
 func (r *winHandleRegistry) pathOf(h *hostHandle) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()

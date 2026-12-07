@@ -165,7 +165,6 @@ func lstatatInfo(dirfd int, name string) (hostInfo, error) {
 	return statToHostInfo(&st), nil
 }
 
-// fstatInfo reads the metadata of the open descriptor fd.
 func fstatInfo(fd int) (hostInfo, error) {
 	var st unix.Stat_t
 	if err := retryEINTR(func() error { return unix.Fstat(fd, &st) }); err != nil {

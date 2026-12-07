@@ -261,7 +261,6 @@ func (s *Sandbox) handleExecStart(ctx context.Context, stream *control.Stream, r
 	rootCreds := auth.NewRootCredentials(k.RootUserNamespace())
 	vfsObj := k.VFS()
 
-	// Build merged environment (sandbox env + exec -e overrides).
 	mergedEnv := mergeExecEnv(s.cfg.Envv, req.Env)
 	workDir := strings.TrimSpace(req.WorkDir)
 	if workDir == "" {
@@ -423,7 +422,6 @@ func (s *Sandbox) handleExecStart(ctx context.Context, stream *control.Stream, r
 	})
 
 	if req.Detach {
-		// Reap detached exec resources asynchronously on exit.
 		go func() {
 			tg.WaitExited()
 			ws := tg.ExitStatus()

@@ -163,7 +163,6 @@ func (n *Namespace) effectiveCreator() NetworkStackCreator {
 	return creatorFromStack(n.stack)
 }
 
-// Creator returns the NetworkStackCreator configured for n.
 func (n *Namespace) Creator() NetworkStackCreator {
 	return n.effectiveCreator()
 }

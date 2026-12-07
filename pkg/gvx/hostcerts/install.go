@@ -51,7 +51,6 @@ type GuestFS interface {
 	// ReadFile returns the content of a file and follows a symbolic link. The
 	// result found is false, with no error, when the path does not exist.
 	ReadFile(path string) (data []byte, found bool, err error)
-	// DirExists reports whether the path is a directory.
 	DirExists(path string) (bool, error)
 	// WriteFile replaces the content of a file, or creates it with the mode
 	// 0644, and creates the missing directories. It follows a symbolic link.

@@ -518,7 +518,6 @@ func (s *Stack) moveLinkFeatures(id tcpip.NICID, dst *Stack, newID tcpip.NICID) 
 type ethtoolUserBuffer interface {
 	// CopyIn reads len(dst) bytes at offset off.
 	CopyIn(off int, dst []byte) error
-	// CopyOut writes src at offset off.
 	CopyOut(off int, src []byte) error
 }
 

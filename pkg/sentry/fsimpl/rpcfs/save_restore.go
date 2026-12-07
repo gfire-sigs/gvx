@@ -123,7 +123,6 @@ func (h *Handle) Label() string {
 	return label
 }
 
-// ReadOnly reports whether the filesystem is read-only.
 func (h *Handle) ReadOnly() bool {
 	return h.fs.isReadOnly(nil)
 }

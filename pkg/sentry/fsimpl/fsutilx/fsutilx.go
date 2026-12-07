@@ -285,7 +285,6 @@ func NewStatx(a StatxAttr) linux.Statx {
 	}
 }
 
-// StatxTimestampFromTime converts a time.Time to a linux.StatxTimestamp.
 func StatxTimestampFromTime(t time.Time) linux.StatxTimestamp {
 	return linux.StatxTimestamp{Sec: t.Unix(), Nsec: uint32(t.Nanosecond())}
 }

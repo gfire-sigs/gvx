@@ -133,8 +133,6 @@ var fastTraps atomic.Uint64
 // shorter than the time the other side needs to answer.
 var fastSentrySleeps, fastStubWakes atomic.Uint64
 
-// ---- platform --------------------------------------------------------------
-
 // prepareFast builds the spill routine and finds the ntdll functions that it
 // calls. It runs before the platform brings up an address space.
 func (p *Platform) prepareFast() error {
@@ -188,8 +186,6 @@ func (p *Platform) inSpillCode(pc uint64) bool {
 	}
 	return false
 }
-
-// ---- slots -----------------------------------------------------------------
 
 // fastSlot is the winSysmsg page, the stub stack, and the event pair of one
 // guest thread.
@@ -473,8 +469,6 @@ func (th *thread) releaseFast() {
 	}
 	th.sp.putSlot(f.slot)
 }
-
-// ---- Sentry side of the handoff --------------------------------------------
 
 // waitNext waits for the next stop of the thread. A fast thread stops in one
 // of two ways: the spill routine publishes a trap, or the debugger delivers an

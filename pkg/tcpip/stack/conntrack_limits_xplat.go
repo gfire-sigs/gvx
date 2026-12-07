@@ -176,7 +176,6 @@ func (l *ConntrackLimit) Max() uint32 {
 	return l.max.Load()
 }
 
-// SetMax sets the limit.
 func (l *ConntrackLimit) SetMax(max uint32) {
 	l.max.Store(max)
 }
@@ -190,7 +189,6 @@ func (ct *ConnTrack) maxEntries() uint32 {
 	return 0
 }
 
-// ConntrackTimeout returns the timeout of the stack.
 func (s *Stack) ConntrackTimeout(t ConntrackTimeout) time.Duration {
 	return s.tables.connections.config().timeouts[t]
 }

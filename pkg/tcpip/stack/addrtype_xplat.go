@@ -36,7 +36,6 @@ func (s *Stack) NICIDByName(name string) tcpip.NICID {
 	return 0
 }
 
-// NICIsLoopback returns true if the NIC with the given ID is a loopback NIC.
 func (s *Stack) NICIsLoopback(id tcpip.NICID) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -35,7 +35,6 @@ import (
 // bytes for iptables-save, and logs nothing. No NFLOG group receives packets.
 // Ref: struct xt_nflog_info in include/uapi/linux/netfilter/xt_NFLOG.h.
 
-// NFLogTargetName is the name of the NFLOG target.
 const NFLogTargetName = "NFLOG"
 
 const (

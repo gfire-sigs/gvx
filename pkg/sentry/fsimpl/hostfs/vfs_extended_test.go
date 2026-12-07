@@ -151,8 +151,6 @@ func forEachExtVariant(t *testing.T, names []string, fn func(t *testing.T, e *en
 
 var exchangeVariants = []string{"native", "swapfile", "registry", "registry-swapfile"}
 
-// ---- Guest symbolic links (section 4.1) ----
-
 func TestGuestSymlinkTargetsAreUnrestricted(t *testing.T) {
 	e := newEnv(t)
 	for name, target := range map[string]string{
@@ -254,8 +252,6 @@ func TestGuestSymlinkSurvivesAReopen(t *testing.T) {
 		}
 	}
 }
-
-// ---- RENAME_EXCHANGE ----
 
 func TestExchangeFiles(t *testing.T) {
 	forEachExtVariant(t, exchangeVariants, func(t *testing.T, e *env) {
@@ -594,8 +590,6 @@ func TestExchangeNotifiesBothNamesAndLeavesNoEcho(t *testing.T) {
 	w.expectNone("echo of the exchange")
 }
 
-// ---- RENAME_WHITEOUT ----
-
 func TestRenameWhiteout(t *testing.T) {
 	e := newEnv(t)
 	e.writeFile("src", []byte("data"))
@@ -711,8 +705,6 @@ func TestRenameWhiteoutPersistsAndLeavesNoEcho(t *testing.T) {
 		t.Fatalf("reloaded whiteout = (%+v, %v), want a character device", attr, err)
 	}
 }
-
-// ---- fallocate ----
 
 func allocate(e *env, fd *vfs.FileDescription, mode, off, length uint64) error {
 	return fd.Allocate(e.ctx, mode, off, length)
@@ -914,8 +906,6 @@ func TestAllocateLeavesNoEcho(t *testing.T) {
 		}
 	}
 }
-
-// ---- O_TMPFILE ----
 
 const tmpFlags = linux.O_TMPFILE | linux.O_DIRECTORY
 
@@ -1175,8 +1165,6 @@ func TestTmpfileLeavesNoEcho(t *testing.T) {
 	}
 }
 
-// ---- Link count of an unlinked file ----
-
 func TestUnlinkedOpenFileReportsZeroLinks(t *testing.T) {
 	e := newEnv(t)
 	e.writeFile("f", []byte("still here"))
@@ -1249,8 +1237,6 @@ func TestRenameOverAnOpenFileReportsZeroLinks(t *testing.T) {
 		t.Fatalf("link count of the new target = %d, want 1", got)
 	}
 }
-
-// ---- ETXTBSY ----
 
 func TestExecutingFileRefusesWriters(t *testing.T) {
 	e := newEnv(t)
@@ -1326,8 +1312,6 @@ func TestHardLinksShareTheExecutingCount(t *testing.T) {
 	fd.DecRef(e.ctx)
 }
 
-// ---- Volume space ----
-
 func TestStatFSReportsTheHostVolume(t *testing.T) {
 	e := newEnv(t)
 	e.writeFile("f", []byte("x"))
@@ -1400,8 +1384,6 @@ func TestStatFSOfAReadOnlyMountReportsTheFlag(t *testing.T) {
 		t.Fatalf("StatFSAt of a read-only mount = (flags %#x, %v), want ST_RDONLY", st.Flags, err)
 	}
 }
-
-// ---- Durability (section 6) ----
 
 func TestCoalesceWindowIs250Milliseconds(t *testing.T) {
 	if defaultCoalesceWindow != 250*time.Millisecond {
@@ -1685,8 +1667,6 @@ func TestFilesystemSyncFlushesTheTable(t *testing.T) {
 		t.Fatalf("table after sync = (%o, %v)", mode, ok)
 	}
 }
-
-// ---- More temporary file and exchange cases ----
 
 func TestTmpfileOpensAgainThroughItsDescriptor(t *testing.T) {
 	e := newEnv(t)

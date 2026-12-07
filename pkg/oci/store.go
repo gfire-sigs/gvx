@@ -64,8 +64,7 @@ type Image struct {
 	Tags []string
 	// Pinned reports a reference by digest, as in "name@sha256:...".
 	Pinned bool
-	// OS is the operating system of the config.
-	OS string
+	OS     string
 	// Created is the creation time of the config. It is zero when the config
 	// has none.
 	Created time.Time
@@ -76,8 +75,7 @@ type Image struct {
 	LayerDigests []string
 	// DiffIDs lists the digests of the uncompressed layers.
 	DiffIDs []string
-	// Config is the runtime config of the image.
-	Config RuntimeConfig
+	Config  RuntimeConfig
 	// Source is "archive" for an image that came from an archive, or empty for
 	// an image that a registry pull recorded.
 	Source string
@@ -87,7 +85,6 @@ type Image struct {
 	legacyTagged bool
 }
 
-// FromArchive reports whether the image came from an archive.
 func (i Image) FromArchive() bool { return i.Source == sourceArchive }
 
 // Named reports whether the image has a repository.

@@ -642,7 +642,6 @@ type Eth0Config struct {
 	Routes []Eth0Route `json:"routes,omitempty"`
 }
 
-// Eth0Route is one route of eth0.
 type Eth0Route struct {
 	// Destination is the prefix of the route in CIDR form.
 	Destination string `json:"destination"`

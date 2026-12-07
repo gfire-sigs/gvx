@@ -64,14 +64,12 @@ func gLoadFrom(addr uint64) []byte {
 	return append(c, 0x48, 0x8B, 0x1A)   // mov rbx, [rdx]
 }
 
-// gStoreTo stores v at addr.
 func gStoreTo(addr, v uint64) []byte {
 	c := imm64([]byte{0x48, 0xBB}, addr) // mov rbx, addr
 	c = append(c, imm64([]byte{0x48, 0xB8}, v)...)
 	return append(c, 0x48, 0x89, 0x03) // mov [rbx], rax
 }
 
-// gJump jumps to addr.
 func gJump(addr uint64) []byte {
 	c := imm64([]byte{0x48, 0xB8}, addr)
 	return append(c, 0xFF, 0xE0) // jmp rax
@@ -106,7 +104,6 @@ func gTraceBreak() []byte { return []byte{0xCC} }
 // gIllegal executes an instruction that does not exist.
 func gIllegal() []byte { return []byte{0x0F, 0x0B} } // ud2
 
-// gDivZero divides by zero.
 func gDivZero() []byte {
 	return []byte{0x31, 0xC9, 0x48, 0x31, 0xD2, 0xB8, 1, 0, 0, 0, 0x48, 0xF7, 0xF1} // xor ecx,ecx; xor rdx,rdx; mov eax,1; div rcx
 }

@@ -33,7 +33,6 @@ var linkCounters = []string{
 	"rx_errors", "tx_errors", "rx_dropped", "tx_dropped",
 }
 
-// linkCounter returns one counter of a link.
 func linkCounter(link, name string) (uint64, error) {
 	text, err := readValue("/sys/class/net/" + link + "/statistics/" + name)
 	if err != nil {

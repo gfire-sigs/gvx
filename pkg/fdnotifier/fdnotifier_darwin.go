@@ -66,7 +66,6 @@ func fromDarwinPoll(revents int16, mask waiter.EventMask) waiter.EventMask {
 	return out
 }
 
-// NonBlockingPoll polls the given FD in non-blocking fashion.
 func NonBlockingPoll(fd int32, mask waiter.EventMask) waiter.EventMask {
 	e := struct {
 		fd      int32

@@ -267,7 +267,6 @@ func (t *tupleSpec) full() bool {
 	return t.hasSrc && t.hasDst && t.hasProtocol && t.hasSrcPort && t.hasDstPort
 }
 
-// matches reports whether the tuple of a connection fits the spec.
 func (t *tupleSpec) matches(c stack.ConntrackTuple) bool {
 	switch {
 	case t.netProto != 0 && t.netProto != c.NetProto,

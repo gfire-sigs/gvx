@@ -127,7 +127,6 @@ func probeBoundary(f *os.File, content []byte, boundary unsafe.Pointer, prot, i 
 		return fmt.Errorf("mmap: %w", errno)
 	}
 	defer syscall.Syscall(syscall.SYS_MUNMAP, uintptr(mappedAt), length, 0)
-	// The mapping, as a slice of the address range that it names.
 	mapped := unsafe.Slice((*byte)(mappedAt), length)
 
 	// The first access is a plain store, so no read fault installs the pages.

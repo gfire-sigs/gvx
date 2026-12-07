@@ -30,7 +30,6 @@ import (
 // xt_connmark_tginfo1 and xt_connmark_tginfo2 in
 // include/uapi/linux/netfilter/xt_connmark.h.
 
-// ConnmarkTargetName is the name of the CONNMARK target.
 const ConnmarkTargetName = "CONNMARK"
 
 const (

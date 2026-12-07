@@ -91,7 +91,6 @@ func (i *inode) isDir() bool     { return i.kind == modeDir }
 func (i *inode) isRegular() bool { return i.kind == modeRegular }
 func (i *inode) isSymlink() bool { return i.kind == modeSymlink }
 
-// attr returns the attributes of the node.
 func (i *inode) attr() attr {
 	n := i.n
 	n.mu.RLock()
@@ -103,7 +102,6 @@ func (i *inode) attr() attr {
 	}
 }
 
-// owner returns the mode and owner of the node.
 func (i *inode) owner() (linux.FileMode, auth.KUID, auth.KGID) {
 	n := i.n
 	n.mu.RLock()
@@ -324,7 +322,6 @@ func (fs *filesystem) maybePruneLocked(ctx context.Context) {
 	}
 }
 
-// moveLocked moves d below newParent under newName.
 func (fs *filesystem) moveLocked(ctx context.Context, d, newParent *dentry, newName string) {
 	oldParent := d.parent
 	if oldParent.children[d.name] == d {

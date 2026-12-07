@@ -292,10 +292,6 @@ bool server_fence_seen(uint32_t ctx_id, uint64_t fence_id)
 	return g_server.last_fence_ctx == ctx_id && g_server.last_fence_id == fence_id;
 }
 
-/*
- * Maps a virglrenderer return value (negative or positive host errno, as its
- * functions mix both) to a closed GVX_GPU_STATUS_* value.
- */
 int32_t renderer_status_from_ret(int ret)
 {
 	if (ret == INT_MIN) {

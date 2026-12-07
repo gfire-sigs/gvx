@@ -188,7 +188,6 @@ type sandboxFlagValues struct {
 	allowBindAttach        bool
 }
 
-// registerAlias binds a registration callback to each flag name in names.
 func registerAlias(names []string, define func(name string)) {
 	for _, n := range names {
 		define(n)

@@ -53,7 +53,6 @@ const (
 	WindowRefillThreshold = 256 << 10
 )
 
-// FrameType identifies the semantic role of one wire frame.
 type FrameType uint8
 
 const (
@@ -69,7 +68,6 @@ const (
 	FrameGoAway       FrameType = 0x0A
 )
 
-// FrameFlags carries per-frame modifiers.
 type FrameFlags uint8
 
 const (
@@ -91,7 +89,6 @@ const (
 	ChannelStderr  Channel = 3
 )
 
-// ErrorCode classifies structured control protocol errors.
 type ErrorCode string
 
 const (
@@ -130,12 +127,10 @@ func (e *ProtoError) Error() string {
 	return string(e.Code)
 }
 
-// NewError builds a structured ProtoError.
 func NewError(code ErrorCode, msg string) *ProtoError {
 	return &ProtoError{Code: code, Message: msg}
 }
 
-// NewErrorf builds a formatted structured ProtoError.
 func NewErrorf(code ErrorCode, format string, args ...any) *ProtoError {
 	return &ProtoError{Code: code, Message: fmt.Sprintf(format, args...)}
 }
@@ -149,10 +144,8 @@ func IsCode(err error, code ErrorCode) bool {
 // ErrFrameTooLarge reports a frame payload exceeding the negotiated ceiling.
 var ErrFrameTooLarge = errors.New("control: frame payload exceeds maximum size")
 
-// ErrStreamClosed reports an operation on a closed control stream.
 var ErrStreamClosed = errors.New("control: stream closed")
 
-// ErrConnClosed reports an operation on a closed control connection.
 var ErrConnClosed = errors.New("control: connection closed")
 
 // Frame is one decoded wire message.

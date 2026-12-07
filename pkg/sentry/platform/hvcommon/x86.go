@@ -191,13 +191,10 @@ func IDTGate(handler uint64, dpl int) [16]byte {
 // slice. The stubs address the CommPage through the GS segment, because
 // SWAPGS exchanges the user GS base with the CommPage address.
 
-// AppendSwapgs appends SWAPGS.
 func AppendSwapgs(b []byte) []byte { return append(b, 0x0F, 0x01, 0xF8) }
 
-// AppendHlt appends HLT.
 func AppendHlt(b []byte) []byte { return append(b, 0xF4) }
 
-// AppendIretq appends IRETQ.
 func AppendIretq(b []byte) []byte { return append(b, 0x48, 0xCF) }
 
 // AppendGSOperand appends the ModRM and SIB bytes of an absolute disp32

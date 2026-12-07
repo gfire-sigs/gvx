@@ -213,7 +213,6 @@ func buildX64StubsWithOptions(kernelBase uint64, useFSGSBase bool) (*x64Stubs, e
 	copy(s.Code[s.Reload:], reload)
 	s.ReloadEnd = s.Reload + len(reload)
 
-	// Exception stubs.
 	for v := range x64IDTVectors {
 		stub := newX86Asm()
 		if !hvcommon.VectorHasErrorCode(v) {
@@ -287,7 +286,6 @@ func buildX64StubsWithOptions(kernelBase uint64, useFSGSBase bool) (*x64Stubs, e
 	s.Code[s.ProbeHalt] = 0xF4
 	s.Code[s.ProbeHalt+1] = 0xF4
 
-	// GDT.
 	gdt := s.Sys[x64SysOffGDT:]
 	for i, d := range []uint64{
 		0,

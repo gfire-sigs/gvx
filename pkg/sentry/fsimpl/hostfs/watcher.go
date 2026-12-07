@@ -189,7 +189,6 @@ func (hw *hostWatcher) setPollInterval(d time.Duration) {
 	hw.mu.Unlock()
 }
 
-// watchedCount returns the number of watched objects.
 func (hw *hostWatcher) watchedCount() int {
 	return int(hw.active.Load())
 }

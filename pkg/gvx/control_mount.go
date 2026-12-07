@@ -583,7 +583,6 @@ func (s *Sandbox) handleMountRemount(ctx context.Context, stream *control.Stream
 	if !found {
 		return control.NewErrorf(control.CodeNotFound, "mount target %q is not a managed mount point", target)
 	}
-	// Refuse remount rw when the host backing store was opened read-only.
 	if !req.ReadOnly && !matched.Mutable {
 		return control.NewErrorf(control.CodeLockdownDenied, "mount %q was opened read-only on the host and cannot be remounted read-write", target)
 	}
@@ -744,7 +743,6 @@ func (s *Sandbox) handleMountRemove(ctx context.Context, stream *control.Stream,
 	return stream.Reply(map[string]string{"removed": target})
 }
 
-// streamRPCFSClient bridges rpcfs.Client calls over a bidirectional control.Stream.
 type streamRPCFSClient struct {
 	ctx    context.Context
 	cancel context.CancelFunc
