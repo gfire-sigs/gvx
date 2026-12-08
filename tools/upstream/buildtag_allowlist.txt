@@ -226,6 +226,11 @@ seam pkg/tcpip/stack/stack_state_autogen.go
 # address without forwarding, as in Linux. The seam is the field Route.weakHost and one condition
 # in isValidForOutgoingRLocked; route_xplat.go sets the field.
 seam pkg/tcpip/stack/route.go
+# Content seam: a TCP bind or listen fails, as in Linux, while a listener on the same port has an
+# overlapping local address and shares no SO_REUSEPORT. One of the two addresses is the wildcard
+# address (pkg/tcpip/stack/listening_ports_xplat.go). The seams are one call in singleCheckEndpoint
+# and one in singleRegisterEndpoint.
+seam pkg/tcpip/stack/transport_demuxer.go
 # Content seams: the private NAT peer meters packet-only traffic through
 # nat_bandwidth_xplat.go. Reassembly keeps original IP byte counts. The UDP
 # forwarder sets the relay owner before registration.

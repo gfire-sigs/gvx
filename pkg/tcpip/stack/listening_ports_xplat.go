@@ -17,6 +17,7 @@ package stack
 import (
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
+	"z.gfire.dev/gvx/pkg/tcpip/ports"
 )
 
 // BoundEndpoint identifies a local transport endpoint registered in a Stack.
@@ -75,6 +76,37 @@ func (s *Stack) HasBoundEndpoint(netProto tcpip.NetworkProtocolNumber, transProt
 	_, found := eps.endpoints[id]
 	eps.mu.RUnlock()
 	return found
+}
+
+// checkOverlappingListenersLocked returns ErrPortInUse when a TCP listener on
+// the port of id blocks a TCP endpoint with id. It blocks the endpoint when one
+// of the two local addresses is the wildcard address and they share no
+// SO_REUSEPORT on bindToDevice. Linux ignores SO_REUSEADDR when the existing
+// socket listens. An id with a remote address or port belongs to a connection
+// and never conflicts here. The caller checks the listener with the same local
+// address. Other protocols never conflict here: the port manager checks a UDP
+// bind, and Linux never rechecks the bind of a UDP socket on disconnect.
+//
+// +checklocksread:eps.mu
+func (eps *transportEndpoints) checkOverlappingListenersLocked(protocol tcpip.TransportProtocolNumber, id TransportEndpointID, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
+	if protocol != header.TCPProtocolNumber || id.RemotePort != 0 || id.RemoteAddress.Len() != 0 {
+		return nil
+	}
+	if id.LocalAddress.Len() != 0 {
+		if epsByNIC, ok := eps.endpoints[TransportEndpointID{LocalPort: id.LocalPort}]; ok {
+			return epsByNIC.checkEndpoint(flags, bindToDevice)
+		}
+		return nil
+	}
+	for lid, epsByNIC := range eps.endpoints {
+		if lid.LocalPort != id.LocalPort || lid.LocalAddress.Len() == 0 || lid.RemotePort != 0 || lid.RemoteAddress.Len() != 0 {
+			continue
+		}
+		if err := epsByNIC.checkEndpoint(flags, bindToDevice); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // IsDNATTarget reports that DNATTarget (and any wrapper type embedding it,

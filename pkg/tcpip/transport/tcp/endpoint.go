@@ -2974,9 +2974,10 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	port, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, func(p uint16) (bool, tcpip.Error) {
 		id := e.TransportEndpointInfo.ID
 		id.LocalPort = p
-		// CheckRegisterTransportEndpoint should only return an error if there is a
-		// listening endpoint bound with the same id and portFlags and bindToDevice
-		// options.
+		// CheckRegisterTransportEndpoint should only return an error if a
+		// listening endpoint on this port blocks id: its local address is the
+		// same or one of the two is the wildcard address, and it shares no
+		// SO_REUSEPORT on bindToDevice.
 		//
 		// NOTE: Only listening and connected endpoint register with
 		// demuxer. Further connected endpoints always have a remote
