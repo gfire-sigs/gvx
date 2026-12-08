@@ -27,20 +27,20 @@ import (
 // Pre-exec hooks run once before that state executes, whether or not the exec
 // then commits.
 func TestTaskExecHookDoesNotFireOnKilledExecve(t *testing.T) {
-	savedHooks := append([]TaskExitHook(nil), taskExecHooks...)
-	savedPreHooks := append([]TaskExitHook(nil), taskPreExecHooks...)
+	savedHooks := append([]TaskHook(nil), taskExecHooks...)
+	savedPreHooks := append([]TaskHook(nil), taskPreExecHooks...)
 	t.Cleanup(func() {
 		taskExecHooks = savedHooks
 		taskPreExecHooks = savedPreHooks
 	})
 
 	var hookCalls, preHookCalls atomic.Int32
-	taskExecHooks = []TaskExitHook{
+	taskExecHooks = []TaskHook{
 		func(*Task) {
 			hookCalls.Add(1)
 		},
 	}
-	taskPreExecHooks = []TaskExitHook{
+	taskPreExecHooks = []TaskHook{
 		func(*Task) {
 			preHookCalls.Add(1)
 		},
@@ -76,5 +76,53 @@ func TestTaskExecHookDoesNotFireOnKilledExecve(t *testing.T) {
 	}
 	if got := preHookCalls.Load(); got != 1 {
 		t.Fatalf("pre-exec hook fired %d time(s), want 1", got)
+	}
+}
+
+// stepState is a taskRunState whose execute returns next.
+type stepState struct {
+	next taskRunState
+}
+
+func (s *stepState) execute(*Task) taskRunState { return s.next }
+
+// TestTaskHooksIgnoreOtherStatesAndRunExitOnce verifies that executeRunState
+// runs no pre-exec or exec hook for a state other than
+// runExecveAfterSiblingExitStop, even when that state returns
+// *runSyscallExit, and runs exit hooks once, on the step that returns nil.
+func TestTaskHooksIgnoreOtherStatesAndRunExitOnce(t *testing.T) {
+	savedExec := append([]TaskHook(nil), taskExecHooks...)
+	savedPre := append([]TaskHook(nil), taskPreExecHooks...)
+	savedExit := append([]TaskHook(nil), taskExitHooks...)
+	t.Cleanup(func() {
+		taskExecHooks = savedExec
+		taskPreExecHooks = savedPre
+		taskExitHooks = savedExit
+	})
+
+	var execCalls, preCalls, exitCalls atomic.Int32
+	taskExecHooks = []TaskHook{func(*Task) { execCalls.Add(1) }}
+	taskPreExecHooks = []TaskHook{func(*Task) { preCalls.Add(1) }}
+	var exited *Task
+	taskExitHooks = []TaskHook{func(task *Task) {
+		exitCalls.Add(1)
+		exited = task
+	}}
+
+	task := &Task{runState: &stepState{next: (*runSyscallExit)(nil)}}
+	task.executeRunState()
+	if execCalls.Load() != 0 || preCalls.Load() != 0 || exitCalls.Load() != 0 {
+		t.Fatalf("hooks after a non-exec step = (exec %d, pre-exec %d, exit %d), want none",
+			execCalls.Load(), preCalls.Load(), exitCalls.Load())
+	}
+
+	task.runState = &stepState{next: &stepState{}}
+	task.executeRunState()
+	if exitCalls.Load() != 0 {
+		t.Fatalf("exit hooks ran %d time(s) while the run state is non-nil, want 0", exitCalls.Load())
+	}
+	task.executeRunState()
+	if got := exitCalls.Load(); got != 1 || exited != task {
+		t.Fatalf("exit hooks ran %d time(s) for %p, want once for %p", got, exited, task)
 	}
 }

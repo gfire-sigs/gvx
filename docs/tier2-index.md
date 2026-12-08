@@ -127,7 +127,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/kernel/syslog_xplat.go` | This file implements the kernel log ring of the guest that printk populates in Linux. |
 | `pkg/sentry/kernel/task_activity_xplat.go` | IdleTaskActivityChan reports whether no task is running and returns the channel that closes when the next task becomes runnable. |
 | `pkg/sentry/kernel/task_cpu_bandwidth_xplat.go` | CPUBandwidthProvider is the optional interface of a Cgroup2 node that has a CPU budget. |
-| `pkg/sentry/kernel/task_exit_hook_xplat.go` | TaskExitHook runs on the task goroutine after the task released its memory manager and file table and before the goroutine leaves the task set. |
+| `pkg/sentry/kernel/task_exit_hook_xplat.go` | TaskHook runs on the goroutine of the task t that it is called for. |
 | `pkg/sentry/kernel/task_pull_state_xplat.go` | PullFullStateChecked captures full platform register and floating-point state for all tasks and returns any platform errors. |
 | `pkg/sentry/kernel/total_memory_xplat.go` | reportedTotals caches the total memory that each Kernel reports without retaining dropped Kernels strongly. |
 | `pkg/sentry/loader/elf_sharedpage_xplat.go` | mergeSharedPagePerms grants the union of permissions to any host page that holds parts of two or more PT_LOAD segments. |
