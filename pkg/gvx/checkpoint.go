@@ -1193,6 +1193,9 @@ func (s *Sandbox) checkpointStreamRun(
 		s.ckptMu.Unlock()
 		opLocked = false
 		s.opMu.Unlock()
+		// The save ended, so admit dials again before the transfer. The
+		// deferred Resume repeats this and keeps the error paths covered.
+		s.guestTCP.Resume()
 		return streamFn(manifestBytes, stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
 	}
 
