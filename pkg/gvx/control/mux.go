@@ -826,7 +826,9 @@ func (s *Stream) SendError(err error) error {
 }
 
 // WaitResponse waits for the server's FrameResponse and unmarshals Result into out
-// when out is non-nil.
+// when out is non-nil. When ctx ends first, WaitResponse returns ctx.Err() and
+// leaves the stream open: the caller can still send on it, wait again, or end
+// it with Cancel.
 func (s *Stream) WaitResponse(ctx context.Context, out any) error {
 	select {
 	case env := <-s.respCh:
@@ -843,7 +845,6 @@ func (s *Stream) WaitResponse(ctx context.Context, out any) error {
 		}
 		return nil
 	case <-ctx.Done():
-		s.Cancel(ctx.Err())
 		return ctx.Err()
 	case <-s.done:
 		// Check whether a response arrived concurrently before close.

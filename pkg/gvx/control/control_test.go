@@ -783,6 +783,98 @@ func TestControlMaxConnectionsHandshakeTimeoutAndCancel(t *testing.T) {
 	}
 }
 
+// TestWaitResponseContextEndKeepsStream verifies that ending a WaitResponse
+// wait leaves the stream open, so the caller can still signal the server and
+// read its response on the same stream.
+func TestWaitResponseContextEndKeepsStream(t *testing.T) {
+	handler := &testHandler{
+		streamHandler: func(ctx context.Context, stream *Stream, req RequestEnvelope, fds []int) error {
+			closeFDs(fds)
+			ev, err := stream.RecvEvent(ctx)
+			if err != nil {
+				return err
+			}
+			var sig ExecSignalEvent
+			if err := json.Unmarshal(ev.Data, &sig); err != nil {
+				return err
+			}
+			return stream.Reply(map[string]string{"signal": sig.Signal})
+		},
+	}
+	ep, _, _ := startTestServer(t, "127.0.0.1:0", ListenOptions{}, ServerConfig{
+		SandboxID: "sbx-wait",
+		Handler:   handler,
+	})
+	client, err := Dial(context.Background(), DialOptions{Endpoint: ep.Address})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := client.OpenStream(ctx, MethodExecStart, ExecStartRequest{Argv: []string{"/bin/sleep", "60"}})
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+
+	waitCtx, stopWait := context.WithCancel(ctx)
+	stopWait()
+	if err := st.WaitResponse(waitCtx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitResponse(ended context) = %v, want context.Canceled", err)
+	}
+	if err := st.SendEvent(ctx, "exec.signal", ExecSignalEvent{Signal: "SIGKILL"}); err != nil {
+		t.Fatalf("SendEvent after ended wait: %v", err)
+	}
+	var resp map[string]string
+	if err := st.WaitResponse(ctx, &resp); err != nil {
+		t.Fatalf("WaitResponse after signal: %v", err)
+	}
+	if resp["signal"] != "SIGKILL" {
+		t.Fatalf("server received signal %q, want SIGKILL", resp["signal"])
+	}
+}
+
+// TestCallContextEndCancelsServerHandler verifies that Call, which owns its
+// stream, cancels the server handler when the caller's context ends.
+func TestCallContextEndCancelsServerHandler(t *testing.T) {
+	started := make(chan struct{})
+	handlerCanceled := make(chan struct{})
+	handler := &testHandler{
+		streamHandler: func(ctx context.Context, stream *Stream, req RequestEnvelope, fds []int) error {
+			closeFDs(fds)
+			close(started)
+			<-ctx.Done()
+			close(handlerCanceled)
+			return ctx.Err()
+		},
+	}
+	ep, _, _ := startTestServer(t, "127.0.0.1:0", ListenOptions{}, ServerConfig{
+		SandboxID: "sbx-call",
+		Handler:   handler,
+	})
+	client, err := Dial(context.Background(), DialOptions{Endpoint: ep.Address})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+	if err := client.Call(ctx, MethodInspect, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Call(canceled) = %v, want context.Canceled", err)
+	}
+	select {
+	case <-handlerCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server handler context was not canceled after Call's context ended")
+	}
+}
+
 func TestControlEndpointsTokensAndValidation(t *testing.T) {
 	// Single-character sandbox name must be accepted by NamedSocketPath.
 	if p, err := NamedSocketPath("a"); err != nil || p == "" {

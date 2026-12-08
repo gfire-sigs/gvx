@@ -372,7 +372,7 @@ func startBootUnixForwardHelper(ctx context.Context, forwards []gvx.UnixForward)
 				return nil, err
 			}
 			if err := st.WaitResponse(dctx, nil); err != nil {
-				st.Close()
+				st.Cancel(err)
 				return nil, err
 			}
 			return newStreamNetConn(context.Background(), st), nil

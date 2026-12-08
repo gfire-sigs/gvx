@@ -45,6 +45,8 @@ Every `gvx-ctrl/2` frame starts with a 12-byte big-endian header followed by `Le
 
 Each stream maintains a credit-based flow-control window initialized to `1 MiB`; receivers transmit `WINDOW_UPDATE` once at least `256 KiB` has been consumed. Setting `COMPRESSED_ZSTD` is valid on `DATA` frames only, with both compressed and decompressed lengths bounded by `max_frame_bytes`. Setting `HAS_FDS` is valid on Unix-socket `REQUEST` frames only when `mount.volume_attach` (or bind attach) is permitted; ancillary descriptors immediately follow via `SCM_RIGHTS`.
 
+A client sends `CANCEL` to end a stream before the server finishes it; the server then cancels its handler context. The Go client sends it from `Stream.Cancel`, and from `Client.Call` when the caller's context ends. A context that ends a wait in `Stream.WaitResponse`, `ReadData`, or `RecvEvent` leaves the stream open.
+
 ---
 
 ## 2. Authentication, Capability Policy, and Lockdown Matrix

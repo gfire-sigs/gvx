@@ -264,5 +264,9 @@ func (c *Client) Call(ctx context.Context, method string, params, out any, fds .
 		return err
 	}
 	defer stream.Close()
-	return stream.WaitResponse(ctx, out)
+	err = stream.WaitResponse(ctx, out)
+	if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
+		stream.Cancel(ctxErr)
+	}
+	return err
 }
