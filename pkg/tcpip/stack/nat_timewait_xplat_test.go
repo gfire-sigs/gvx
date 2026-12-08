@@ -26,21 +26,26 @@ import (
 )
 
 type fakeReopenMeter struct {
-	allow bool
+	allow       bool
+	allowsCalls int
 }
 
-func (m *fakeReopenMeter) Enabled() bool                                           { return true }
-func (m *fakeReopenMeter) Allows(*PacketBuffer) bool                               { return m.allow }
+func (m *fakeReopenMeter) Enabled() bool { return true }
+func (m *fakeReopenMeter) Allows(*PacketBuffer) bool {
+	m.allowsCalls++
+	return m.allow
+}
 func (m *fakeReopenMeter) Run(deliver func()) bool                                 { deliver(); return true }
 func (m *fakeReopenMeter) Enqueue(*PacketBuffer, int, func(*PacketBuffer), func()) {}
 
 type fakeTimeWaitEndpoint struct {
 	TransportEndpoint
+	uid      uint64
 	relay    *NATRelayOwner
 	reopened int
 }
 
-func (e *fakeTimeWaitEndpoint) UniqueID() uint64                 { return 1 }
+func (e *fakeTimeWaitEndpoint) UniqueID() uint64                 { return e.uid }
 func (e *fakeTimeWaitEndpoint) NATRelayOwner() *NATRelayOwner    { return e.relay }
 func (e *fakeTimeWaitEndpoint) ReopenTimeWaitForForwarder() bool { e.reopened++; return true }
 func (*fakeTimeWaitEndpoint) Abort()                             {}
@@ -120,7 +125,7 @@ func TestReopenTimeWaitForDefaultHandlerGuards(t *testing.T) {
 		RemotePort:    40000,
 	}
 	relay := &NATRelayOwner{}
-	ep := &fakeTimeWaitEndpoint{relay: relay}
+	ep := &fakeTimeWaitEndpoint{uid: 1, relay: relay}
 	if err := s.demux.registerEndpoint([]tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber}, header.TCPProtocolNumber, id, ep, ports.Flags{}, 1); err != nil {
 		t.Fatalf("registerEndpoint: %v", err)
 	}
@@ -134,18 +139,37 @@ func TestReopenTimeWaitForDefaultHandlerGuards(t *testing.T) {
 		t.Fatalf("broadcast SYN reopened endpoint %d times; want 0", ep.reopened)
 	}
 
-	// Unspecified remote address must be ignored.
+	// Non-SYN TCP packets must exit before invoking the policy meter.
+	ackMeter := &fakeReopenMeter{allow: true}
+	ackInput := NewNATPacketInput(ackMeter, relay)
+	ackPkt := makeValidSYNPacket(id, 0)
+	header.TCP(ackPkt.TransportHeader().Slice()).SetFlags(uint8(header.TCPFlagAck))
+	n.reopenTimeWaitForDefaultHandler(header.TCPProtocolNumber, id, ackPkt, ackInput)
+	ackPkt.DecRef()
+	if ackMeter.allowsCalls != 0 {
+		t.Fatalf("non-SYN packet called meter.Allows %d times; want 0", ackMeter.allowsCalls)
+	}
+	if ep.reopened != 0 {
+		t.Fatalf("non-SYN packet reopened endpoint %d times; want 0", ep.reopened)
+	}
+
+	// Unspecified remote address must be ignored even if registered in demux.
 	unspecID := id
 	unspecID.RemoteAddress = tcpip.AddrFrom4([4]byte{0, 0, 0, 0})
+	unspecEP := &fakeTimeWaitEndpoint{uid: 2, relay: relay}
+	if err := s.demux.registerEndpoint([]tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber}, header.TCPProtocolNumber, unspecID, unspecEP, ports.Flags{}, 1); err != nil {
+		t.Fatalf("registerEndpoint(unspecID): %v", err)
+	}
 	unspec := makeValidSYNPacket(unspecID, 0)
 	n.reopenTimeWaitForDefaultHandler(header.TCPProtocolNumber, unspecID, unspec, nil)
 	unspec.DecRef()
-	if ep.reopened != 0 {
-		t.Fatalf("unspecified-source SYN reopened endpoint %d times; want 0", ep.reopened)
+	if unspecEP.reopened != 0 {
+		t.Fatalf("unspecified-source SYN reopened endpoint %d times; want 0", unspecEP.reopened)
 	}
 
-	// Oversized payload (> uint16 TCP length) must be ignored.
+	// Oversized payload (> uint16 TCP length) must be ignored even with checksum offload.
 	oversize := makeValidSYNPacket(id, math.MaxUint16)
+	oversize.RXChecksumValidated = true
 	n.reopenTimeWaitForDefaultHandler(header.TCPProtocolNumber, id, oversize, nil)
 	oversize.DecRef()
 	if ep.reopened != 0 {

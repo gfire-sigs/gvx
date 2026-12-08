@@ -328,18 +328,18 @@ func (n *nic) reopenTimeWaitForDefaultHandler(protocol tcpip.TransportProtocolNu
 	if protocol != header.TCPProtocolNumber {
 		return
 	}
-	if !isSpecified(id.LocalAddress) || !isSpecified(id.RemoteAddress) || isInboundMulticastOrBroadcast(pkt, id.LocalAddress) {
-		return
-	}
-	if input != nil && (input.Stale() || (input.scope.meter != nil && !input.scope.meter.Allows(pkt))) {
-		return
-	}
 	hdr := header.TCP(pkt.TransportHeader().Slice())
 	if len(hdr) < header.TCPMinimumSize {
 		return
 	}
 	flags := hdr.Flags()
 	if !flags.Contains(header.TCPFlagSyn) || flags.Intersects(header.TCPFlagAck|header.TCPFlagRst|header.TCPFlagFin) {
+		return
+	}
+	if !isSpecified(id.LocalAddress) || !isSpecified(id.RemoteAddress) || isInboundMulticastOrBroadcast(pkt, id.LocalAddress) {
+		return
+	}
+	if input != nil && (input.Stale() || (input.scope.meter != nil && !input.scope.meter.Allows(pkt))) {
 		return
 	}
 	if pkt.Data().Size() > math.MaxUint16-len(hdr) {

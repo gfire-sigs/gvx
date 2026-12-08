@@ -232,6 +232,9 @@ func TestNATForwarderReopensTimeWaitOnSameSourcePort(t *testing.T) {
 			return s.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, guestID, Eth0NICID) == nil
 		})
 		twBefore := nf.stack.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, hostID, hostNICID)
+		if twBefore == nil {
+			t.Fatal("hostStack TIME_WAIT endpoint missing before policy switch")
+		}
 
 		// Deny policy must drop the third SYN without reopening TIME_WAIT.
 		if err := policy.Replace(compileNATPolicyForTest(t, NATPolicyConfig{
