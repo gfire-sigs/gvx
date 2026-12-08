@@ -437,12 +437,12 @@ func (s *Sandbox) runCloseStop(readyCh, doneCh, stopDone chan struct{}) {
 }
 
 // beginCloseControlEndpoints stops accepting new control connections and
-// cancels active endpoints without joining blocked handlers. The drain channel
-// stays on s.controlDrain so a retry joins it before releasing resources.
+// cancels active endpoints without joining blocked handlers. s.controlSrv
+// remains visible until s.controlDrain is published under s.mu so a concurrent
+// ShutdownControl cannot observe both fields nil before draining completes.
 func (s *Sandbox) beginCloseControlEndpoints() []error {
 	s.mu.Lock()
 	srv := s.controlSrv
-	s.controlSrv = nil
 	ctrlLn := s.cfg.ControlListener
 	ckptLn := s.cfg.CheckpointListener
 	if ckptLn == ctrlLn {
@@ -456,6 +456,9 @@ func (s *Sandbox) beginCloseControlEndpoints() []error {
 		drain := srv.BeginClose()
 		s.mu.Lock()
 		s.controlDrain = drain
+		if s.controlSrv == srv {
+			s.controlSrv = nil
+		}
 		s.mu.Unlock()
 	}
 
@@ -476,9 +479,7 @@ func (s *Sandbox) beginCloseControlEndpoints() []error {
 func (s *Sandbox) closeControlEndpoints() []error {
 	s.mu.Lock()
 	srv := s.controlSrv
-	s.controlSrv = nil
 	drain := s.controlDrain
-	s.controlDrain = nil
 	ctrlLn := s.cfg.ControlListener
 	ckptLn := s.cfg.CheckpointListener
 	if ckptLn == ctrlLn {
@@ -494,6 +495,16 @@ func (s *Sandbox) closeControlEndpoints() []error {
 	}
 	if drain != nil {
 		<-drain
+	}
+	if srv != nil || drain != nil {
+		s.mu.Lock()
+		if s.controlSrv == srv {
+			s.controlSrv = nil
+		}
+		if s.controlDrain == drain {
+			s.controlDrain = nil
+		}
+		s.mu.Unlock()
 	}
 	if ctrlLn != nil {
 		if err := ctrlLn.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {

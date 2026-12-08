@@ -1276,8 +1276,17 @@ func TestExtensionCloseTimeoutWithQueuedUnpauseRPCBoundsCloseAndDrainsOnRetry(t 
 		t.Fatal("queued Unpause client call did not observe canceled control endpoint")
 	}
 
+	// ShutdownControl must still wait on the pending drain rather than returning
+	// nil while the queued Unpause handler remains blocked on opMu.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	if err := sb.ShutdownControl(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		shortCancel()
+		t.Fatalf("ShutdownControl while queued Unpause handler is blocked = %v, want context.DeadlineExceeded", err)
+	}
+	shortCancel()
+
 	// Release stalled writer; CheckpointStream aborts and frees opMu so the
-	// queued Unpause handler drains, then retry Close tears down cleanly.
+	// queued Unpause handler drains, then ShutdownControl and retry Close finish.
 	w.unblock()
 	select {
 	case err := <-streamErrCh:
@@ -1287,6 +1296,13 @@ func TestExtensionCloseTimeoutWithQueuedUnpauseRPCBoundsCloseAndDrainsOnRetry(t 
 	case <-time.After(15 * time.Second):
 		t.Fatal("CheckpointStream did not return after unblock")
 	}
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := sb.ShutdownControl(drainCtx); err != nil {
+		drainCancel()
+		t.Fatalf("ShutdownControl after queued Unpause handler drained = %v, want nil", err)
+	}
+	drainCancel()
 
 	sb.mu.Lock()
 	sb.extStopTimeout = 10 * time.Second

@@ -1106,6 +1106,35 @@ func (c *notifyWriteConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
+type legacyClosingReadConn struct {
+	net.Conn
+	onRead  func()
+	once    sync.Once
+	mu      sync.Mutex
+	written bytes.Buffer
+}
+
+func (c *legacyClosingReadConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.onRead != nil {
+		c.once.Do(c.onRead)
+	}
+	return n, err
+}
+
+func (c *legacyClosingReadConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.written.Write(p)
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func (c *legacyClosingReadConn) writtenString() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.written.String()
+}
+
 func (l *pipeListener) dialNotifyWrite() (net.Conn, <-chan struct{}) {
 	c, s := net.Pipe()
 	writing := make(chan struct{})
@@ -1121,6 +1150,19 @@ func (l *pipeListener) dialNotifyWrite() (net.Conn, <-chan struct{}) {
 		_ = c.Close()
 		_ = s.Close()
 		return nil, writing
+	}
+}
+
+func (l *pipeListener) dialWrapped(wrap func(net.Conn) net.Conn) net.Conn {
+	c, s := net.Pipe()
+	wrapped := wrap(s)
+	select {
+	case l.ch <- wrapped:
+		return c
+	case <-l.closed:
+		_ = c.Close()
+		_ = s.Close()
+		return nil
 	}
 }
 
@@ -1327,15 +1369,29 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		serveDone := make(chan error, 1)
 		go func() { serveDone <- srv.Serve(context.Background()) }()
 
-		clientConn := ln.dial()
+		drainCh := make(chan (<-chan struct{}), 1)
+		var serverSide *legacyClosingReadConn
+		clientConn := ln.dialWrapped(func(s net.Conn) net.Conn {
+			serverSide = &legacyClosingReadConn{
+				Conn: s,
+				onRead: func() {
+					// Trigger BeginClose after the full valid JSON line is read
+					// into bufio.Reader so serveLegacyV1 passes Decode/auth and
+					// hits the s.closed promotion guard.
+					drainCh <- srv.BeginClose()
+				},
+			}
+			return serverSide
+		})
 		defer clientConn.Close()
-		// Send only the opening '{' so serveConn enters serveLegacyV1 and waits
-		// for the newline while still registered in s.rawConn.
-		if _, err := clientConn.Write([]byte("{")); err != nil {
-			t.Fatal(err)
+
+		sendLegacyReq(t, clientConn, "v1-tok")
+		var drain <-chan struct{}
+		select {
+		case drain = <-drainCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("server did not read legacy request")
 		}
-		// Close the server before the legacy line finishes so s.closed is true.
-		drain := srv.BeginClose()
 		select {
 		case <-drain:
 		case <-time.After(3 * time.Second):
@@ -1344,6 +1400,9 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		<-serveDone
 		if got := handlerCalls.Load(); got != 0 {
 			t.Fatalf("legacy handler invoked %d times during Close, want 0", got)
+		}
+		if got := serverSide.writtenString(); !bytes.Contains([]byte(got), []byte(`"server closing"`)) {
+			t.Fatalf("legacy response = %q, want %q from s.closed promotion guard", got, "server closing")
 		}
 	})
 }
