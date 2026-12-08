@@ -696,9 +696,13 @@ func (s *Sandbox) snapshotEth0() *netbackend.Eth0Config {
 }
 
 // hasOpenPublishedUDPSessions reports whether any published UDP port still
-// has a live relay session. A checkpoint refuses while one is open.
+// has a live relay session. A checkpoint refuses while one is open. It copies
+// the forwarder under s.mu: Close clears the field under the same lock.
 func (s *Sandbox) hasOpenPublishedUDPSessions() bool {
-	return s.portForwarder != nil && s.portForwarder.HasOpenUDPSessions()
+	s.mu.Lock()
+	pf := s.portForwarder
+	s.mu.Unlock()
+	return pf != nil && pf.HasOpenUDPSessions()
 }
 
 // Checkpoint saves the running sandbox state into the pre-opened bundle files
