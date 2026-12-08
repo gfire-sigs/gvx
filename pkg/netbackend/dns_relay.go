@@ -43,10 +43,15 @@ const (
 	// DefaultDNSPort is the standard UDP and TCP port for the virtual DNS relay.
 	DefaultDNSPort = 53
 
-	defaultDNSTTL = 60
+	defaultDNSTTL     = 60
+	classicDNSUDPSize = 512
 
 	// maxDNSMessage is the largest DNS message that a UDP or TCP exchange carries.
 	maxDNSMessage = 65535
+
+	// The virtual DNS sockets use IPv4. The total length includes both headers.
+	maxGuestDNSUDPPayload  = 0xffff - header.IPv4MinimumSize - header.UDPMinimumSize
+	guestDNSUDPReceiveSize = 4096
 
 	// maxConcurrentDNS bounds concurrent in-flight DNS queries per endpoint.
 	maxConcurrentDNS = 64
@@ -244,7 +249,7 @@ func (nf *NATForwarder) serveUDPDNS(ctx context.Context, conn net.Conn, flow NAT
 
 	sem := nf.dnsSemaphore()
 	var writeMu sync.Mutex
-	buf := make([]byte, 4096)
+	buf := make([]byte, guestDNSUDPReceiveSize)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))
 		n, err := conn.Read(buf)
@@ -554,7 +559,7 @@ func (r dnsRelay) answerQuery(ctx context.Context, req []byte, viaTCP bool) []by
 	return reply.wire
 }
 
-func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) dnsReply {
+func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) (reply dnsReply) {
 	if ctx.Err() != nil || !r.policy.Allows(r.virtual) {
 		return dnsReply{}
 	}
@@ -579,6 +584,11 @@ func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) dnsReply {
 	}
 	if err != nil {
 		return local(buildDNSErrorResponse(reqHdr, nil, dnsmessage.RCodeFormatError), false)
+	}
+	if !viaTCP {
+		defer func() {
+			reply.wire = limitDNSUDPReply(req, reply.wire, q)
+		}()
 	}
 	name := q.Name.String()
 
@@ -996,7 +1006,7 @@ func (w *WireGuardEndpoint) serveUDPDNS(ctx context.Context, conn *gonet.UDPConn
 
 	sem := w.dnsSemaphore()
 	var writeMu sync.Mutex
-	buf := make([]byte, 4096)
+	buf := make([]byte, guestDNSUDPReceiveSize)
 	for {
 		n, addr, err := conn.ReadFrom(buf)
 		if err != nil {
@@ -1087,6 +1097,76 @@ func parseDNSResponse(msg []byte, wantID uint16, wantQ dnsmessage.Question) (dns
 		return dnsmessage.Header{}, false
 	}
 	return hdr, true
+}
+
+func limitDNSUDPReply(req, wire []byte, q dnsmessage.Question) []byte {
+	if len(wire) <= classicDNSUDPSize {
+		return wire
+	}
+	var p dnsmessage.Parser
+	_, _ = p.Start(req)
+	reqOPT, edns := findDNSOPT(&p)
+	limit := min(maxGuestDNSUDPPayload, max(classicDNSUDPSize, int(reqOPT.Class)))
+	if len(wire) <= limit {
+		return wire
+	}
+
+	hdr, _ := p.Start(wire)
+	hdr.Truncated = true
+	var opt dnsmessage.ResourceHeader
+	if edns {
+		var found bool
+		opt, found = findDNSOPT(&p)
+		if !found {
+			_ = opt.SetEDNS0(guestDNSUDPReceiveSize, hdr.RCode, reqOPT.DNSSECAllowed())
+		}
+	}
+
+	// Repack a minimal response, since compressed names can refer to omitted records.
+	b := dnsmessage.NewBuilder(wire[:0], hdr)
+	if err := b.StartQuestions(); err != nil {
+		return nil
+	}
+	if err := b.Question(q); err != nil {
+		return nil
+	}
+	if edns {
+		// RFC 6891 requires an OPT record even when TC is set.
+		if err := b.StartAdditionals(); err != nil {
+			return nil
+		}
+		if err := b.OPTResource(opt, dnsmessage.OPTResource{}); err != nil {
+			return nil
+		}
+	}
+	out, err := b.Finish()
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+func findDNSOPT(p *dnsmessage.Parser) (dnsmessage.ResourceHeader, bool) {
+	if p.SkipAllQuestions() != nil || p.SkipAllAnswers() != nil || p.SkipAllAuthorities() != nil {
+		return dnsmessage.ResourceHeader{}, false
+	}
+	var opt dnsmessage.ResourceHeader
+	for {
+		hdr, err := p.AdditionalHeader()
+		if err == dnsmessage.ErrSectionDone {
+			return opt, opt.Type == dnsmessage.TypeOPT
+		}
+		if err != nil || p.SkipAdditional() != nil {
+			return dnsmessage.ResourceHeader{}, false
+		}
+		if hdr.Type != dnsmessage.TypeOPT {
+			continue
+		}
+		if opt.Type == dnsmessage.TypeOPT || hdr.Name.Length != 1 || hdr.Name.Data[0] != '.' {
+			return dnsmessage.ResourceHeader{}, false
+		}
+		opt = hdr
+	}
 }
 
 func buildDNSErrorResponse(reqHdr dnsmessage.Header, q *dnsmessage.Question, rcode dnsmessage.RCode) []byte {
