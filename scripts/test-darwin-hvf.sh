@@ -2,8 +2,9 @@
 # Runs the darwin/arm64 tests on hvf. A hosted macOS runner cannot create a
 # nested VM, so CI skips every test that needs Hypervisor.framework. Run this
 # script on a physical Apple Silicon Mac before each release (AGENTS.md 5.3).
-# It unsets GVX_ALLOW_NO_HYPERVISOR, so a hypervisor that does not start fails
-# the run instead of skipping the tests.
+# It clears every exported GVX_* variable and sets GOFLAGS, so no setting in the
+# caller's shell can skip, narrow, or replace what runs. A hypervisor that does
+# not start, or a registry or download that fails, then fails the run.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -19,7 +20,10 @@ if [ -n "$dirty" ]; then
 	exit 2
 fi
 
-unset GVX_ALLOW_NO_HYPERVISOR
+for name in $(compgen -e); do
+	case $name in GVX_*) unset "$name" ;; esac
+done
+export GVX_E2E_REQUIRE_NETWORK=1 GOFLAGS=-mod=readonly
 exec_signed="$PWD/scripts/codesign-exec.sh"
 owned=$(scripts/ci-owned.sh)
 
