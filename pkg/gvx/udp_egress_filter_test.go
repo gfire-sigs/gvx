@@ -157,8 +157,9 @@ func TestUDPEgressFilterDropsGuestDatagram(t *testing.T) {
 	if got := <-echoed; got != "allowed" {
 		t.Fatalf("allowed port received %q, want %q", got, "allowed")
 	}
-	// The sandbox is closed and every relay has ended, so a relayed datagram
-	// would already wait in the socket buffer.
+	// This read can miss a relayed datagram, because Close may cancel a relay
+	// before it writes. TestNATUDPEgressFilterDropsDeniedFlowBeforeHostDial in
+	// pkg/netbackend records each host dial, so it proves the drop.
 	if err := denied.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
