@@ -53,6 +53,9 @@ const (
 	maxGuestDNSUDPPayload  = 0xffff - header.IPv4MinimumSize - header.UDPMinimumSize
 	guestDNSUDPReceiveSize = 4096
 
+	dnsCookieOptionCode = 10
+	dnsCookieMaxSize    = 40
+
 	// maxConcurrentDNS bounds concurrent in-flight DNS queries per endpoint.
 	maxConcurrentDNS = 64
 )
@@ -1103,26 +1106,39 @@ func limitDNSUDPReply(req, wire []byte, q dnsmessage.Question) []byte {
 	if len(wire) <= classicDNSUDPSize {
 		return wire
 	}
-	var p dnsmessage.Parser
-	_, _ = p.Start(req)
-	reqOPT, edns := findDNSOPT(&p)
-	limit := min(maxGuestDNSUDPPayload, max(classicDNSUDPSize, int(reqOPT.Class)))
+	reqOPT, edns := findDNSOPT(req)
+	limit := min(maxGuestDNSUDPPayload, max(classicDNSUDPSize, int(reqOPT.udpSize)))
 	if len(wire) <= limit {
 		return wire
 	}
 
+	var p dnsmessage.Parser
 	hdr, _ := p.Start(wire)
 	hdr.Truncated = true
 	var opt dnsmessage.ResourceHeader
+	var cookie [dnsCookieMaxSize]byte
+	var options [1]dnsmessage.Option
+	var optBody dnsmessage.OPTResource
 	if edns {
-		var found bool
-		opt, found = findDNSOPT(&p)
-		if !found {
-			_ = opt.SetEDNS0(guestDNSUDPReceiveSize, hdr.RCode, reqOPT.DNSSECAllowed())
+		if upstream, found := findDNSOPT(wire); found {
+			opt = dnsmessage.ResourceHeader{
+				Name:  dnsmessage.MustNewName("."),
+				Class: dnsmessage.Class(min(upstream.udpSize, guestDNSUDPReceiveSize)),
+				TTL:   upstream.ttl,
+			}
+			// Save the COOKIE before the builder overwrites the upstream buffer.
+			if n := copy(cookie[:], dnsResponseCookie(upstream.options)); n != 0 {
+				options[0] = dnsmessage.Option{Code: dnsCookieOptionCode, Data: cookie[:n]}
+				optBody.Options = options[:]
+			}
+		} else {
+			const dnssecOK = 1 << 15
+			_ = opt.SetEDNS0(guestDNSUDPReceiveSize, hdr.RCode, reqOPT.ttl&dnssecOK != 0)
 		}
 	}
 
-	// Repack a minimal response, since compressed names can refer to omitted records.
+	// Repack names that could refer to omitted records. One question and one
+	// OPT with a COOKIE fit even in the classic 512-byte allowance.
 	b := dnsmessage.NewBuilder(wire[:0], hdr)
 	if err := b.StartQuestions(); err != nil {
 		return nil
@@ -1135,7 +1151,7 @@ func limitDNSUDPReply(req, wire []byte, q dnsmessage.Question) []byte {
 		if err := b.StartAdditionals(); err != nil {
 			return nil
 		}
-		if err := b.OPTResource(opt, dnsmessage.OPTResource{}); err != nil {
+		if err := b.OPTResource(opt, optBody); err != nil {
 			return nil
 		}
 	}
@@ -1146,27 +1162,126 @@ func limitDNSUDPReply(req, wire []byte, q dnsmessage.Question) []byte {
 	return out
 }
 
-func findDNSOPT(p *dnsmessage.Parser) (dnsmessage.ResourceHeader, bool) {
-	if p.SkipAllQuestions() != nil || p.SkipAllAnswers() != nil || p.SkipAllAuthorities() != nil {
-		return dnsmessage.ResourceHeader{}, false
+type dnsOPT struct {
+	udpSize uint16
+	ttl     uint32
+	options []byte
+}
+
+// findDNSOPT returns the single root OPT in the additional section. The option
+// bytes alias msg and are bounded by RDLENGTH. Walk names on the wire because
+// dnsmessage's dotted Name cannot represent a literal dot inside a label.
+func findDNSOPT(msg []byte) (dnsOPT, bool) {
+	const headerSize = 12
+	if len(msg) < headerSize {
+		return dnsOPT{}, false
 	}
-	var opt dnsmessage.ResourceHeader
-	for {
-		hdr, err := p.AdditionalHeader()
-		if err == dnsmessage.ErrSectionDone {
-			return opt, opt.Type == dnsmessage.TypeOPT
-		}
-		if err != nil || p.SkipAdditional() != nil {
-			return dnsmessage.ResourceHeader{}, false
-		}
-		if hdr.Type != dnsmessage.TypeOPT {
-			continue
-		}
-		if opt.Type == dnsmessage.TypeOPT || hdr.Name.Length != 1 || hdr.Name.Data[0] != '.' {
-			return dnsmessage.ResourceHeader{}, false
-		}
-		opt = hdr
+	additionals := int(binary.BigEndian.Uint16(msg[10:12]))
+	if additionals == 0 {
+		return dnsOPT{}, false
 	}
+	off := headerSize
+	for range binary.BigEndian.Uint16(msg[4:6]) {
+		off = skipDNSWireName(msg, off)
+		const questionTailSize = 4 // QTYPE and QCLASS.
+		if off < 0 || len(msg)-off < questionTailSize {
+			return dnsOPT{}, false
+		}
+		off += questionTailSize
+	}
+	preceding := int(binary.BigEndian.Uint16(msg[6:8])) + int(binary.BigEndian.Uint16(msg[8:10]))
+	var opt dnsOPT
+	var found bool
+	for i := range preceding + additionals {
+		owner := off
+		off = skipDNSWireName(msg, off)
+		const rrTailSize = 10 // TYPE, CLASS, TTL, and RDLENGTH.
+		if off < 0 || len(msg)-off < rrTailSize {
+			return dnsOPT{}, false
+		}
+		fields := msg[off:][:rrTailSize]
+		off += rrTailSize
+		rdlen := int(binary.BigEndian.Uint16(fields[8:10]))
+		if rdlen > len(msg)-off {
+			return dnsOPT{}, false
+		}
+		end := off + rdlen
+		if i >= preceding && binary.BigEndian.Uint16(fields[:2]) == uint16(dnsmessage.TypeOPT) {
+			if found || !dnsWireNameIsRoot(msg, owner) {
+				return dnsOPT{}, false
+			}
+			opt = dnsOPT{
+				udpSize: binary.BigEndian.Uint16(fields[2:4]),
+				ttl:     binary.BigEndian.Uint32(fields[4:8]),
+				options: msg[off:end],
+			}
+			found = true
+		}
+		off = end
+	}
+	return opt, found
+}
+
+// skipDNSWireName skips the encoded name without expanding compression pointers.
+func skipDNSWireName(msg []byte, off int) int {
+	const maxNameSize = 255
+	for start := off; off < len(msg) && off-start < maxNameSize; {
+		n := msg[off]
+		switch {
+		case n == 0:
+			return off + 1
+		case n < 0x40:
+			off += 1 + int(n)
+		case n >= 0xc0 && off+1 < len(msg):
+			return off + 2
+		default:
+			return -1
+		}
+	}
+	return -1
+}
+
+func dnsWireNameIsRoot(msg []byte, off int) bool {
+	// Match dnsmessage's limit of ten pointers when resolving a name.
+	for range 11 {
+		if off >= len(msg) {
+			return false
+		}
+		if msg[off] == 0 {
+			return true
+		}
+		if msg[off] < 0xc0 || off+1 >= len(msg) {
+			return false
+		}
+		off = int(binary.BigEndian.Uint16(msg[off:off+2]) & 0x3fff)
+	}
+	return false
+}
+
+func dnsResponseCookie(options []byte) []byte {
+	const optionHeaderSize = 4
+	var cookie []byte
+	for len(options) != 0 {
+		if len(options) < optionHeaderSize {
+			return nil
+		}
+		code := binary.BigEndian.Uint16(options[:2])
+		size := int(binary.BigEndian.Uint16(options[2:4]))
+		options = options[optionHeaderSize:]
+		if size > len(options) {
+			return nil
+		}
+		if code == dnsCookieOptionCode && cookie == nil {
+			// RFC 7873 uses only the first COOKIE. A response needs the
+			// eight-byte client cookie plus 8 to 32 bytes of server cookie.
+			if size < 16 || size > dnsCookieMaxSize {
+				return nil
+			}
+			cookie = options[:size]
+		}
+		options = options[size:]
+	}
+	return cookie
 }
 
 func buildDNSErrorResponse(reqHdr dnsmessage.Header, q *dnsmessage.Question, rcode dnsmessage.RCode) []byte {
