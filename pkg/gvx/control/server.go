@@ -484,6 +484,7 @@ func (s *Server) serveLegacyV1(ctx context.Context, nc net.Conn, br *bufio.Reade
 	delete(s.rawConn, nc)
 	if s.closed {
 		s.mu.Unlock()
+		writeResp(false, "server closing")
 		return
 	}
 	s.legacyConn[nc] = struct{}{}
