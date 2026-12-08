@@ -18,10 +18,10 @@ import (
 	goContext "context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
-	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
@@ -29,20 +29,36 @@ import (
 	"z.gfire.dev/gvx/pkg/usermem"
 )
 
-// noSpaceWriteClient is a local peer whose Write applies nothing and fails
-// with ENOSPC.
+// noSpaceWriteClient rejects every Write with ENOSPC without transferring data.
 type noSpaceWriteClient struct {
 	*localRootClient
+	statCalls atomic.Int32
+}
+
+func (c *noSpaceWriteClient) Stat(ctx goContext.Context, rel string) (Entry, error) {
+	c.statCalls.Add(1)
+	return c.localRootClient.Stat(ctx, rel)
 }
 
 func (*noSpaceWriteClient) Write(goContext.Context, string, int64, []byte) (int64, error) {
 	return 0, linuxerr.ENOSPC
 }
 
-// TestAppendWriteErrorKeepsFileOffset verifies that an O_APPEND write at the
-// current position that fails with zero bytes keeps the file offset, as Linux
-// vfs_write does. Before the fix, rpcfs moved the offset to the end of the
-// file that it read for the append, although it wrote nothing.
+// partialWriteClient writes only the first limit bytes and returns a short count.
+type partialWriteClient struct {
+	*localRootClient
+	limit int
+}
+
+func (c *partialWriteClient) Write(ctx goContext.Context, rel string, offset int64, data []byte) (int64, error) {
+	if len(data) > c.limit {
+		data = data[:c.limit]
+	}
+	return c.localRootClient.Write(ctx, rel, offset, data)
+}
+
+// TestAppendWriteErrorKeepsFileOffset verifies that a failing O_APPEND write
+// that transfers zero bytes preserves the file offset, matching Linux vfs_write.
 func TestAppendWriteErrorKeepsFileOffset(t *testing.T) {
 	const existing = "0123456789"
 	dir := t.TempDir()
@@ -56,21 +72,8 @@ func TestAppendWriteErrorKeepsFileOffset(t *testing.T) {
 	client := &noSpaceWriteClient{localRootClient: &localRootClient{root: root}}
 	t.Cleanup(func() { _ = client.Close() })
 
-	ctx := gvcontext.Background()
+	ctx, vfsObj, rootVD := mountTestRPCFS(t, client, false)
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
-	var vfsObj vfs.VirtualFilesystem
-	if err := vfsObj.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { vfsObj.Release(ctx) })
-	fs, rootD, err := NewFilesystem(ctx, &vfsObj, client, "host-dir", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mnt := vfsObj.NewDisconnectedMount(fs, rootD, &vfs.MountOptions{})
-	fs.DecRef(ctx)
-	rootVD := vfs.MakeVirtualDentry(mnt, rootD)
-	t.Cleanup(func() { rootVD.DecRef(ctx) })
 
 	fd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse("f")}, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_APPEND})
 	if err != nil {
@@ -82,14 +85,67 @@ func TestAppendWriteErrorKeepsFileOffset(t *testing.T) {
 		t.Fatalf("Seek(%d, SEEK_SET) = (%d, %v)", start, off, err)
 	}
 
-	n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("tail")), vfs.WriteOptions{})
+	// Zero-byte O_APPEND write must keep the file offset and issue no Stat RPC.
+	statsBefore := client.statCalls.Load()
+	n, err := fd.Write(ctx, usermem.BytesIOSequence(nil), vfs.WriteOptions{})
+	if n != 0 || err != nil {
+		t.Fatalf("empty Write = (%d, %v), want (0, nil)", n, err)
+	}
+	if got := client.statCalls.Load(); got != statsBefore {
+		t.Fatalf("empty O_APPEND Write issued %d Stat RPCs, want 0", got-statsBefore)
+	}
+	if off, err := fd.Seek(ctx, 0, linux.SEEK_CUR); err != nil || off != start {
+		t.Fatalf("file offset after empty O_APPEND write = (%d, %v), want (%d, nil)", off, err, start)
+	}
+
+	// Failing non-empty O_APPEND write must also preserve the file offset.
+	n, err = fd.Write(ctx, usermem.BytesIOSequence([]byte("tail")), vfs.WriteOptions{})
 	if n != 0 || !linuxerr.Equals(linuxerr.ENOSPC, err) {
 		t.Fatalf("Write = (%d, %v), want (0, ENOSPC)", n, err)
 	}
 	if off, err := fd.Seek(ctx, 0, linux.SEEK_CUR); err != nil || off != start {
-		t.Fatalf("file offset after a failed O_APPEND write = (%d, %v), want (%d, nil)", off, err, start)
+		t.Fatalf("file offset after failed O_APPEND write = (%d, %v), want (%d, nil)", off, err, start)
 	}
 	if raw, err := os.ReadFile(filepath.Join(dir, "f")); err != nil || string(raw) != existing {
 		t.Fatalf("host file = (%q, %v), want %q", raw, err, existing)
+	}
+}
+
+// TestAppendPartialWriteAdvancesOffsetToAppendedEnd verifies that a partial
+// O_APPEND write advances the file offset to existingSize + n.
+func TestAppendPartialWriteAdvancesOffsetToAppendedEnd(t *testing.T) {
+	const existing = "0123456789"
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte(existing), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &partialWriteClient{localRootClient: &localRootClient{root: root}, limit: 2}
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx, vfsObj, rootVD := mountTestRPCFS(t, client, false)
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+
+	fd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse("f")}, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_APPEND})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	if off, err := fd.Seek(ctx, 2, linux.SEEK_SET); err != nil || off != 2 {
+		t.Fatalf("Seek(2) = (%d, %v)", off, err)
+	}
+	n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("abcd")), vfs.WriteOptions{})
+	if n != 2 || err != nil {
+		t.Fatalf("partial Write = (%d, %v), want (2, nil)", n, err)
+	}
+	wantOff := int64(len(existing)) + 2
+	if off, err := fd.Seek(ctx, 0, linux.SEEK_CUR); err != nil || off != wantOff {
+		t.Fatalf("file offset after partial O_APPEND write = (%d, %v), want (%d, nil)", off, err, wantOff)
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "f")); err != nil || string(raw) != existing+"ab" {
+		t.Fatalf("host file = (%q, %v), want %q", raw, err, existing+"ab")
 	}
 }

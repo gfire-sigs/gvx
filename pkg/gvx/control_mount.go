@@ -991,7 +991,14 @@ func (c *streamRPCFSClient) Write(ctx context.Context, rel string, offset int64,
 }
 
 func (c *streamRPCFSClient) Create(ctx context.Context, rel string, mode, flags uint32) (rpcfs.Entry, error) {
-	resp, err := c.roundTrip(ctx, control.RPCFSRequest{Op: "create", Path: rel, Mode: mode, Flags: flags})
+	var wireFlags uint32
+	if flags&linux.O_EXCL != 0 {
+		wireFlags |= control.LinuxOExcl
+	}
+	if flags&linux.O_TRUNC != 0 {
+		wireFlags |= control.LinuxOTrunc
+	}
+	resp, err := c.roundTrip(ctx, control.RPCFSRequest{Op: "create", Path: rel, Mode: mode, Flags: wireFlags})
 	if err != nil {
 		return rpcfs.Entry{}, err
 	}

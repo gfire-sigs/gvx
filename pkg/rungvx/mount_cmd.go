@@ -977,19 +977,27 @@ func serveRPCFSRequestWithConfig(cfg rpcfsServeConfig, req control.RPCFSRequest)
 		}
 		defer beginMut(rel)()
 		perm := os.FileMode(req.Mode & 0o777)
-		flags := os.O_CREATE | os.O_RDWR
-		if req.Flags&control.LinuxOExcl != 0 {
-			flags |= os.O_EXCL
-		}
-		// The rpcfs Create contract: an existing file is truncated in the
-		// same open, so the client never sends a second Truncate.
-		if req.Flags&control.LinuxOTrunc != 0 {
-			flags |= os.O_TRUNC
-		}
-		f, err := root.OpenFile(rel, flags, perm)
+		// Attempt exclusive creation first so symlinks and non-regular files
+		// are never opened or truncated via os.Root's symlink resolution.
+		f, err := root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_RDWR, perm)
 		if err != nil {
-			resp.Errno = control.HostErrorToLinuxErrno(err)
-			return resp
+			if !errors.Is(err, os.ErrExist) || req.Flags&control.LinuxOExcl != 0 {
+				resp.Errno = control.HostErrorToLinuxErrno(err)
+				return resp
+			}
+			if errno := lstatRegularInRoot(root, rel); errno != 0 {
+				resp.Errno = errno
+				return resp
+			}
+			openFlags := os.O_RDWR
+			if req.Flags&control.LinuxOTrunc != 0 {
+				openFlags |= os.O_TRUNC
+			}
+			f, err = root.OpenFile(rel, openFlags, perm)
+			if err != nil {
+				resp.Errno = control.HostErrorToLinuxErrno(err)
+				return resp
+			}
 		}
 		_ = f.Close()
 		fi, err := root.Lstat(rel)

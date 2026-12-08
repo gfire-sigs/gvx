@@ -123,7 +123,7 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 
 In `HELLO`, the `net_qos` feature advertises support for optional unsigned integer fields `net_tx_bps` and `net_rx_bps` on `resource.update` (requiring `resource.network`; omitted fields remain unchanged, `0` removes the limit, and both apply atomically).
 
-An `rpcfs.req` `create` request carries the Linux `O_EXCL` (`0o200`) and `O_TRUNC` (`0o1000`) bits in `flags`. The serving host truncates an existing file in the same open when `O_TRUNC` is set, and the sandbox then sends no `truncate`. A `create` reaches an existing file only when a host process creates that name after the guest lookup. An older `rungvx mount serve` binary speaks the same `gvx-ctrl/2` protocol but ignores `O_TRUNC`. A guest `open(O_CREAT|O_TRUNC)` that races such a host create then keeps the host data. Upgrade the serving `rungvx` binary together with the sandbox.
+An `rpcfs.req` `create` request carries only the Linux `O_EXCL` (`0o200`) and `O_TRUNC` (`0o1000`) bits in `flags`. The sandbox always sends `O_EXCL` for `create` and retries lookup on `EEXIST` when the guest open omits `O_EXCL`. Racing host or guest creations therefore undergo symlink and guest VFS permission checks and stay compatible with older `rungvx mount serve` peers. When a wire `create` request omits `O_EXCL`, `rungvx mount serve` rejects symlinks and non-regular files before opening or truncating an existing regular file.
 
 ### 3.1 Structured Error Codes
 
