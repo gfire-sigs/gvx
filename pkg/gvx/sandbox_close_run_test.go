@@ -18,6 +18,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1396,9 +1397,9 @@ func TestCloseWithoutRunUnblocksLegacyCheckpointAndRejectsDirectCheckpointStream
 
 	closeErrCh := make(chan error, 1)
 	go func() { closeErrCh <- sb.Close() }()
-	// The legacy checkpoint handler must unblock via runDone and write its
-	// ErrSandboxClosing response before Server.Close's 2s timeout can abort the
-	// socket, even if Platform.Close takes longer on slow runners.
+	// The legacy handler must unblock via runDone and write ErrSandboxClosing
+	// before Server.Close's 2s timeout aborts the socket. Platform.Close can
+	// take longer on slow runners, so bound it separately below.
 	select {
 	case resp := <-respCh:
 		if resp.OK || !strings.Contains(resp.Error, ErrSandboxClosing.Error()) {
@@ -1831,10 +1832,75 @@ func TestSandboxCloseDoesNotDeadlockOnStalledLeaveRunningCheckpointStream(t *tes
 	<-ctrlDone
 }
 
+type holdEndStreamListener struct {
+	net.Listener
+	enterOnce       sync.Once
+	entered         chan struct{}
+	releaseOnce     sync.Once
+	release         chan struct{}
+	failedEndStream atomic.Bool
+}
+
+func newHoldEndStreamListener(ln net.Listener) *holdEndStreamListener {
+	return &holdEndStreamListener{
+		Listener: ln,
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+}
+
+func (l *holdEndStreamListener) Accept() (net.Conn, error) {
+	nc, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &holdEndStreamConn{Conn: nc, parent: l, closed: make(chan struct{})}, nil
+}
+
+func (l *holdEndStreamListener) unblock() {
+	l.releaseOnce.Do(func() { close(l.release) })
+}
+
+type holdEndStreamConn struct {
+	net.Conn
+	parent           *holdEndStreamListener
+	remainingPayload int
+	closeOnce        sync.Once
+	closed           chan struct{}
+}
+
+func (c *holdEndStreamConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() { close(c.closed) })
+	return err
+}
+
+func (c *holdEndStreamConn) Write(p []byte) (int, error) {
+	if c.remainingPayload > 0 {
+		c.remainingPayload -= len(p)
+		return c.Conn.Write(p)
+	}
+	if len(p) == control.FrameHeaderSize {
+		payloadLen := int(binary.BigEndian.Uint32(p[8:12]))
+		if control.FrameType(p[0]) == control.FrameData && control.FrameFlags(p[1])&control.FlagEndStream != 0 && payloadLen == 0 {
+			c.parent.enterOnce.Do(func() { close(c.parent.entered) })
+			select {
+			case <-c.closed:
+				c.parent.failedEndStream.Store(true)
+				return 0, net.ErrClosed
+			case <-c.parent.release:
+			}
+		} else {
+			c.remainingPayload = payloadLen
+		}
+	}
+	return c.Conn.Write(p)
+}
+
 // TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero verifies that a
-// non-leave-running control checkpoint.stream still stops the sandbox with exit
-// code 0 when the client closes its connection right after reading the tar EOF
-// trailer without waiting for the trailing FlagEndStream frame.
+// non-leave-running control checkpoint.stream stops the sandbox with exit 0
+// when the client closes at tar EOF. It holds the trailing FlagEndStream write
+// until the peer closes so w.Close deterministically fails with net.ErrClosed.
 func TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero(t *testing.T) {
 	requireCheckpointGuestBackend(t)
 	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
@@ -1854,6 +1920,7 @@ func TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero(t *testing.T) {
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
 	}
+	holdLn := newHoldEndStreamListener(rawLn)
 
 	stdinR, stdinW := net.Pipe()
 	defer stdinR.Close()
@@ -1868,7 +1935,7 @@ func TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero(t *testing.T) {
 	cfg.Stdin = stdinR
 	cfg.Stdout = stdout
 	cfg.Stderr = &stderr
-	cfg.ControlListener = rawLn
+	cfg.ControlListener = holdLn
 	cfg.ControlToken = "test-tar-eof-close-token"
 
 	sb, err := New(context.Background(), cfg)
@@ -1885,6 +1952,7 @@ func TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero(t *testing.T) {
 	}
 	runCh := make(chan runRes, 1)
 	t.Cleanup(func() {
+		holdLn.unblock()
 		cancelCtrl()
 		cancelRun()
 		_ = sb.Close()
@@ -1921,8 +1989,8 @@ func TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero(t *testing.T) {
 		t.Fatalf("WaitResponse: %v", err)
 	}
 
-	// Drain only the tar entries and EOF trailer, then immediately close the
-	// stream and client socket without reading the trailing FlagEndStream frame.
+	// Drain only the tar entries and EOF trailer, wait for the server to enter
+	// w.Close() (FlagEndStream), then close the client socket so w.Close fails.
 	tr := tar.NewReader(stream.ChannelReader(context.Background(), control.ChannelGeneric))
 	files := 0
 	for {
@@ -1942,6 +2010,13 @@ func TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero(t *testing.T) {
 		}
 		files++
 	}
+	select {
+	case <-holdLn.entered:
+	case <-time.After(5 * time.Second):
+		stream.Close()
+		_ = client.Close()
+		t.Fatal("timed out waiting for server to write FlagEndStream")
+	}
 	stream.Close()
 	_ = client.Close()
 	if files != 4 {
@@ -1955,6 +2030,9 @@ func TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("Run did not exit after streamed checkpoint")
+	}
+	if !holdLn.failedEndStream.Load() {
+		t.Fatal("FlagEndStream write did not fail after client close; test did not exercise w.Close() error path")
 	}
 
 	if err := sb.Close(); err != nil {

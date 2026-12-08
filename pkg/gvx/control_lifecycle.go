@@ -269,9 +269,8 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 				return ErrSandboxClosing
 			}
 			// Every tar entry and the EOF trailer already crossed the wire. A
-			// client that extracts the tar stream may close its socket on tar
-			// EOF before consuming the trailing FlagEndStream frame; treat the
-			// delivered bundle as complete so the sandbox still exits 0.
+			// tar client can close its socket at tar EOF before FlagEndStream.
+			// Treat the delivered bundle as complete so the sandbox exits 0.
 			return nil
 		}
 		return nil
