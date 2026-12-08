@@ -438,6 +438,11 @@ seam pkg/sentry/kernel/shm/shm_state_autogen.go
 seam pkg/sentry/fsimpl/devpts/master.go
 seam pkg/sentry/fsimpl/devpts/replica.go
 
+# Content seam: NewSCMRights consults registered SCM_RIGHTS file filters at the single
+# descriptor resolution point (pkg/sentry/socket/control/scm_rights_filter_xplat.go),
+# refusing io_uring descriptors with EINVAL without a second user-memory fetch.
+seam pkg/sentry/socket/control/control.go
+
 # Host NVIDIA GPU proxy code is unused by gvx sandboxes on all platforms.
 # Gate it behind linux && nvproxy with Tier 2 xplat helpers in proc, nvconf,
 # and runsc/boot/filter/config (nvproxy_stub_xplat.go, hostdriver_stub_xplat.go,

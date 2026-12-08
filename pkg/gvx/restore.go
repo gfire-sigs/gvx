@@ -187,7 +187,7 @@ func validateManifestNATPolicy(m CheckpointManifest, supplied bool) error {
 			return fmt.Errorf("%w: this bundle requires a NAT policy; pass --nat-policy-file", ErrCheckpointManifest)
 		}
 		return nil
-	case checkpointManifestVolumeLimitVersion:
+	case checkpointManifestVolumeLimitVersion, checkpointManifestIOUringVersion:
 		if m.NATPolicyRequired {
 			if m.NetMode != NetModeNAT {
 				return fmt.Errorf("%w: version %d with nat_policy_required requires NAT", ErrCheckpointManifest, m.Version)
@@ -200,6 +200,19 @@ func validateManifestNATPolicy(m CheckpointManifest, supplied bool) error {
 	default:
 		return fmt.Errorf("%w: unsupported version %d", ErrCheckpointManifest, m.Version)
 	}
+}
+
+func validateManifestIOUring(m CheckpointManifest, enabled bool) error {
+	if m.Version < checkpointManifestIOUringVersion && m.IOUring {
+		return fmt.Errorf("%w: version %d cannot set io_uring", ErrCheckpointManifest, m.Version)
+	}
+	if m.Version == checkpointManifestIOUringVersion && !m.IOUring {
+		return fmt.Errorf("%w: version %d requires io_uring=true", ErrCheckpointManifest, m.Version)
+	}
+	if m.IOUring != enabled {
+		return fmt.Errorf("%w: restore IOUring.Enabled (%v) disagrees with checkpoint manifest (%v)", ErrInvalidConfig, enabled, m.IOUring)
+	}
+	return nil
 }
 
 func validateManifestMountsPreflight(m CheckpointManifest) error {
@@ -631,6 +644,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	if err := validateManifestMountsPreflight(manifest); err != nil {
 		return nil, err
 	}
+	if err := validateManifestIOUring(manifest, cfg.IOUring.Enabled); err != nil {
+		return nil, err
+	}
 	allowUnconfined := cfg.AllowUnconfinedSystrap || os.Getenv("GVX_ALLOW_NO_HYPERVISOR") == "1"
 	if cfg.Platform, err = restorePlatform(runtime.GOOS, cfg.Platform, manifest.Platform, allowUnconfined); err != nil {
 		return nil, err
@@ -939,6 +955,12 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 			tk.Destroy()
 		}
 		return cleanup(errors.Join(loadErr, waitErr, closeErr))
+	}
+	if k.IOUringEnabled != sb.cfg.IOUring.Enabled {
+		if tk := k.Timekeeper(); tk != nil {
+			tk.Destroy()
+		}
+		return cleanup(fmt.Errorf("%w: restore IOUring.Enabled (%v) disagrees with checkpointed kernel (%v)", ErrInvalidConfig, sb.cfg.IOUring.Enabled, k.IOUringEnabled))
 	}
 
 	k.IncCheckpointGenOnRestore()

@@ -1,0 +1,34 @@
+# Known failures for the upstream liburing conformance gate on releases
+# without a patch set in liburing-patches/<version>/ (for example 2.5). A
+# release with a patch set uses liburing-patches/<version>/known-failures.txt
+# instead, because its patches unmask subcases that this list expects to fail.
+# The reasons were recorded against liburing 2.9.
+#
+# Format: <test-name> <reason>
+# Every entry must reference a documented Section 11.7 divergence or refused
+# feature in docs/components/io-uring.md, or a host/guest Linux kernel feature
+# outside gvx io_uring scope. Engine defects do not belong in this file.
+
+# Section 11.7 refused feature: IORING_SETUP_IOPOLL
+500f9fbadef8 Section 11.7 refused feature: IORING_SETUP_IOPOLL
+cq-overflow Section 11.7 refused feature: IORING_SETUP_IOPOLL (poll=1 subcase; hidden subcases: later defer/overflow/file-io loops)
+defer Section 11.7 refused feature: IORING_SETUP_IOPOLL (poll_ring; hidden subcases: test_overflow_hung, test_dropped_hung, test_drain_with_linked_timeout)
+iopoll Section 11.7 refused feature: IORING_SETUP_IOPOLL
+iopoll-overflow Section 11.7 refused feature: IORING_SETUP_IOPOLL
+link Section 11.7 refused feature: IORING_SETUP_IOPOLL (poll_ring; hidden subcases: test_single_link, test_double_link, test_double_chain, test_single_hardlink)
+msg-ring Section 11.7 refused feature: IORING_SETUP_IOPOLL (pring; hidden subcases: DEFER_TASKRUN msg-ring subcases)
+msg-ring-overflow Section 11.7 refused feature: IORING_SETUP_IOPOLL
+read-before-exit Section 11.7 refused feature: IORING_SETUP_IOPOLL (hidden subcases: IORING_SETUP_SQPOLL loop)
+rsrc_tags Section 11.7 refused feature: IORING_SETUP_IOPOLL (ring_flags[1]; hidden subcases: SQPOLL/DEFER_TASKRUN file tags, test_buffers_update, test_buffers_empty_buffers)
+
+# Section 11.7 refused feature: IORING_OP_URING_CMD
+bind-listen Section 11.7 refused feature: IORING_OP_URING_CMD (SOCKET_URING_OP_SETSOCKOPT)
+
+# Section 7 documented sandbox limit: Limits.MaxSQPollRings
+sq-poll-dup Section 7 sandbox limit: test(0,0) dups rings[0].ring_fd without closing original fd (close_ring=0), so test(0,1) creates a 5th concurrent live SQPOLL ring rejected by MaxSQPollRings=4 (gvx uses one goroutine per ring rather than sharing io_sq_data across ATTACH_WQ; hidden subcases: test(1,0))
+
+# Non-io_uring guest network stack scope
+connect-rep Non-io_uring netstack scope: pkg/tcpip TCP reconnect after ECONNREFUSED returns ECONNABORTED (reproduced with plain connect(2))
+poll Non-io_uring unix transport scope: pkg/sentry/socket/unix/transport/unix.go clamps SO_SNDBUF=1 to 4096 with payload-only accounting so 2-byte send leaves POLLOUT ready (reproduced with plain send(2)+poll(2))
+send-zerocopy Non-io_uring NetModeNone scope: pkg/netbackend NewLoopbackStack omits the IPv6 ::1 route (EADDRNOTAVAIL; reproduced with plain connect(2) on AF_INET6 ::1)
+socket-getsetsock-cmd Non-io_uring netstack scope: pkg/sentry/socket/netstack/netstack.go GetSockOptSocket has no SO_PEERNAME case, so the plain getsockopt(2) in run_get_peername returns ENOPROTOOPT and aborts on assert(err == 0) at line 148 before the first IORING_OP_URING_CMD; every later subcase submits the refused IORING_OP_URING_CMD (Section 11.7), so no supported subcase is hidden

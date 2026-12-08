@@ -29,6 +29,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -37,6 +38,7 @@ import (
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
@@ -61,6 +63,14 @@ var ErrCheckpointNATTunnelActive = errors.New("gvx: close active NAT control tun
 // started with an ephemeral ext4lite volume.
 var ErrCheckpointEphemeralVolume = errors.New("gvx: sandboxes with ephemeral ext4lite volumes cannot be checkpointed")
 
+// ErrCheckpointIOUringBusy reports that active io_uring state prevents a
+// checkpoint save.
+var ErrCheckpointIOUringBusy = errors.New("gvx: in-flight io_uring work prevents checkpoint")
+
+// ErrPauseIOUringBusy reports that active io_uring state prevents Pause from
+// stopping io_uring work.
+var ErrPauseIOUringBusy = errors.New("gvx: in-flight io_uring work prevents pause")
+
 const (
 	// CheckpointManifestVersion is the version for bundles without a NAT policy
 	// or capped ext4lite volume mounts.
@@ -72,6 +82,10 @@ const (
 	// checkpointManifestVolumeLimitVersion is the manifest version for bundles
 	// with one or more size-capped persistent ext4lite volumes.
 	checkpointManifestVolumeLimitVersion = 3
+
+	// checkpointManifestIOUringVersion is the manifest version for bundles
+	// saved with io_uring enabled.
+	checkpointManifestIOUringVersion = 4
 
 	checkpointManifestFileName  = "manifest.json"
 	checkpointStateFileName     = "state.img"
@@ -133,6 +147,7 @@ type CheckpointManifest struct {
 	Mounts            []ManifestMount `json:"mounts,omitempty"`
 	NetMode           NetMode         `json:"net_mode"`
 	NATPolicyRequired bool            `json:"nat_policy_required,omitempty"`
+	IOUring           bool            `json:"io_uring,omitempty"`
 	// Eth0 records the addresses, MTU, and routes that the guest set on eth0
 	// in NAT and link modes. A restore applies them again. The field is absent
 	// in other network modes and in bundles of older runtimes.
@@ -146,16 +161,17 @@ type CheckpointManifest struct {
 	CreatedAt        time.Time `json:"created_at"`
 }
 
-// MarshalJSON writes nat_policy_required explicitly for version 3 manifests
-// while omitting it in version 1 and version 2 manifests.
+// MarshalJSON writes nat_policy_required explicitly for version 3 and newer
+// manifests while omitting it in version 1 and version 2 manifests.
 func (m CheckpointManifest) MarshalJSON() ([]byte, error) {
 	if m.Version < checkpointManifestVolumeLimitVersion {
 		type legacyManifest CheckpointManifest
 		cp := legacyManifest(m)
 		cp.NATPolicyRequired = false
+		cp.IOUring = false
 		return json.Marshal(cp)
 	}
-	type v3Manifest struct {
+	type modernManifest struct {
 		Version           int                    `json:"version"`
 		GOOS              string                 `json:"goos"`
 		GOARCH            string                 `json:"goarch"`
@@ -167,11 +183,12 @@ func (m CheckpointManifest) MarshalJSON() ([]byte, error) {
 		Mounts            []ManifestMount        `json:"mounts,omitempty"`
 		NetMode           NetMode                `json:"net_mode"`
 		NATPolicyRequired bool                   `json:"nat_policy_required"`
+		IOUring           bool                   `json:"io_uring,omitempty"`
 		Eth0              *netbackend.Eth0Config `json:"eth0,omitempty"`
 		MemoryLimitBytes  uint64                 `json:"memory_limit_bytes,omitempty"`
 		CreatedAt         time.Time              `json:"created_at"`
 	}
-	return json.Marshal(v3Manifest(m))
+	return json.Marshal(modernManifest(m))
 }
 
 type checkpointBundleFiles struct {
@@ -185,6 +202,11 @@ type checkpointBundleFiles struct {
 	// written. Tests set it to inject a post-save failure. Production code
 	// leaves it nil.
 	afterSave func() error
+
+	// stateWriterOverride replaces the state.img writer passed to Kernel.SaveTo.
+	// Tests set it to inject a SaveTo serialization failure. Production code
+	// leaves it nil.
+	stateWriterOverride io.Writer
 }
 
 func openCheckpointBundleFiles(dir string) (*checkpointBundleFiles, error) {
@@ -263,10 +285,10 @@ func (f *checkpointBundleFiles) Close() error {
 	return errors.Join(errs...)
 }
 
-// nopCloseWriter wraps an *os.File so stateio writers flush buffered bytes on
+// nopCloseWriter wraps an io.Writer so stateio writers flush buffered bytes on
 // Close without closing the underlying pre-opened descriptor.
 type nopCloseWriter struct {
-	*os.File
+	io.Writer
 }
 
 func (nopCloseWriter) Close() error {
@@ -391,7 +413,12 @@ func (s *Sandbox) buildCheckpointManifest() CheckpointManifest {
 	}
 	version := CheckpointManifestVersion
 	natPolicyField := false
-	if hasVolumeLimit {
+	ioUringField := false
+	if s.cfg.IOUring.Enabled {
+		version = checkpointManifestIOUringVersion
+		natPolicyField = natReq
+		ioUringField = true
+	} else if hasVolumeLimit {
 		version = checkpointManifestVolumeLimitVersion
 		natPolicyField = natReq
 	} else if natReq {
@@ -430,6 +457,7 @@ func (s *Sandbox) buildCheckpointManifest() CheckpointManifest {
 		Mounts:            mounts,
 		NetMode:           netMode,
 		NATPolicyRequired: natPolicyField,
+		IOUring:           ioUringField,
 		CreatedAt:         time.Now().UTC(),
 	}
 }
@@ -699,11 +727,15 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
+	closing := s.closing || s.closed
 	files := s.ckptFiles
 	readyCh := s.kernelReady
 	doneCh := s.runDone
 	s.mu.Unlock()
 
+	if closing {
+		return ErrSandboxClosing
+	}
 	if files == nil {
 		return fmt.Errorf("%w: Config.CheckpointDir must be set before New or Restore", ErrInvalidConfig)
 	}
@@ -714,6 +746,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	select {
 	case <-readyCh:
 	case <-doneCh:
+		if s.streamAbort.Load() {
+			return ErrSandboxClosing
+		}
 		return errors.New("gvx: sandbox exited before Checkpoint started")
 	case <-ctx.Done():
 		return ctx.Err()
@@ -748,12 +783,16 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	quiescers := s.saveQuiescersLocked()
 	alreadyPaused := s.userPaused
 	alreadyQuiesced := s.userPauseQuiesced
+	ioUringPaused := s.userPauseIOUring
 	s.mu.Unlock()
 	if files == nil {
 		return fmt.Errorf("%w: Config.CheckpointDir must be set before New or Restore", ErrInvalidConfig)
 	}
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
+	}
+	if s.streamAbort.Load() {
+		return ErrSandboxClosing
 	}
 	if s.hasShapedNATControlTunnel() {
 		return ErrCheckpointNATTunnelActive
@@ -769,6 +808,21 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		if err := s.forceStopExecSessions(ctx, k); err != nil {
 			return err
 		}
+	}
+
+	// Phase 1 of two-phase io_uring quiesce runs before Kernel.Pause so the
+	// guest does not stall for the full timeout when a worker blocks in a
+	// non-interruptible host call (C-2).
+	// A Pause already quiesced io_uring and keeps it quiesced until Unpause.
+	ioUringQuiescedHere := false
+	if !ioUringPaused {
+		if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
+			if errors.Is(err, iouring.ErrBusy) {
+				return ErrCheckpointIOUringBusy
+			}
+			return fmt.Errorf("gvx: pre-quiesce io_uring for checkpoint: %w", err)
+		}
+		ioUringQuiescedHere = true
 	}
 
 	if !alreadyPaused {
@@ -795,8 +849,23 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 			s.mu.Lock()
 			s.userPaused = false
 			s.userPauseQuiesced = false
+			s.userPauseIOUring = false
 			s.mu.Unlock()
 			alreadyPaused = false
+			// Resume io_uring that Pause quiesced before the killed
+			// kernel unpauses.
+			if ioUringPaused {
+				ioUringQuiescedHere = true
+			}
+		}
+		// Resume in the reverse of the quiesce order (C-8): rpcfs mounts,
+		// then the network backends, then io_uring.
+		if rpcQuiescedHere {
+			for _, q := range rpcQuiescers {
+				if err := q.ResumeAfterSave(); err != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", err))
+				}
+			}
 		}
 		if quiescedHere {
 			for _, q := range quiescers {
@@ -805,12 +874,8 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 				}
 			}
 		}
-		if rpcQuiescedHere {
-			for _, q := range rpcQuiescers {
-				if err := q.ResumeAfterSave(); err != nil {
-					retErr = errors.Join(retErr, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", err))
-				}
-			}
+		if ioUringQuiescedHere {
+			iouring.ResumeAfterSave(k)
 		}
 		if !alreadyPaused {
 			if dog != nil {
@@ -822,6 +887,18 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}()
 	if err := k.ReceiveTaskStatesChecked(); err != nil {
 		return fmt.Errorf("gvx: capture task states for checkpoint: %w", err)
+	}
+	// Quiesce order requirement (C-8): io_uring quiesce MUST run strictly
+	// before network and rpcfs quiescers so any in-flight io_uring socket or
+	// rpcfs operation drains before those backends pause.
+	if ioUringQuiescedHere {
+		if err := iouring.QuiesceForSave(ctx, k, 500*time.Millisecond); err != nil {
+			ioUringQuiescedHere = false
+			if errors.Is(err, iouring.ErrBusy) {
+				return ErrCheckpointIOUringBusy
+			}
+			return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
+		}
 	}
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
@@ -845,7 +922,11 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	s.drainDialedUnixConnsForSave()
 	eth0 := s.snapshotEth0()
 
-	stateWriter := stateio.NewBufioWriteCloser(nopCloseWriter{files.state})
+	var stateSink io.Writer = files.state
+	if files.stateWriterOverride != nil {
+		stateSink = files.stateWriterOverride
+	}
+	stateWriter := stateio.NewBufioWriteCloser(nopCloseWriter{stateSink})
 	pagesMetaWriter := stateio.NewBufioWriteCloser(nopCloseWriter{files.pagesMeta})
 	pagesWriter := stateio.NewIOWriter(nopCloseWriter{files.pages}, 256<<10, 64, 4)
 
@@ -886,8 +967,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	})
 
 	if opts.LeaveRunning {
-		k.SetSaveSuccess(false)
-		// The deferred rollback restores the pre-checkpoint running or paused state.
+		// The deferred rollback restores the pre-checkpoint running or paused state
+		// and reports this attempt via OnCheckpointAttempt. Reserve Kernel.SaveStatus
+		// for checkpoints that terminate the run.
 		return nil
 	}
 
@@ -897,6 +979,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	s.mu.Lock()
 	s.userPaused = false
 	s.userPauseQuiesced = false
+	s.userPauseIOUring = false
 	s.mu.Unlock()
 	k.SetSaveSuccess(false)
 	k.Kill(linux.WaitStatusExit(0))
@@ -924,17 +1007,53 @@ type bufWriteCloser struct {
 
 func (*bufWriteCloser) Close() error { return nil }
 
+const checkpointTarChunkSize = 256 << 10
+
+type abortableWriter struct {
+	dst   io.Writer
+	abort *atomic.Bool
+}
+
+func (w abortableWriter) Write(p []byte) (int, error) {
+	if w.abort != nil && w.abort.Load() {
+		return 0, ErrSandboxClosing
+	}
+	if len(p) <= checkpointTarChunkSize {
+		return w.dst.Write(p)
+	}
+	total := 0
+	for len(p) > 0 {
+		if w.abort != nil && w.abort.Load() {
+			return total, ErrSandboxClosing
+		}
+		chunk := p
+		if len(chunk) > checkpointTarChunkSize {
+			chunk = chunk[:checkpointTarChunkSize]
+		}
+		n, err := w.dst.Write(chunk)
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return total, nil
+}
+
 // CheckpointStream captures a complete checkpoint bundle in memory (manifest.json,
 // state.img, pages.meta, pages.img) without opening host files under lockdown,
 // then writes it as a tar archive to dst.
 func (s *Sandbox) CheckpointStream(ctx context.Context, opts CheckpointOptions, dst io.Writer) error {
 	return s.checkpointStreamRun(ctx, opts, func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
-		return writeCheckpointTar(dst, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes)
+		return writeCheckpointTar(dst, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes)
 	})
 }
 
-func writeCheckpointTar(dst io.Writer, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
-	tw := tar.NewWriter(dst)
+func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
+	tw := tar.NewWriter(abortableWriter{dst: dst, abort: abort})
 	now := time.Now().UTC()
 	entries := []struct {
 		name string
@@ -946,6 +1065,9 @@ func writeCheckpointTar(dst io.Writer, manifestBytes, stateBytes, pagesMetaBytes
 		{checkpointPagesFileName, pagesBytes},
 	}
 	for _, entry := range entries {
+		if abort != nil && abort.Load() {
+			return fmt.Errorf("gvx: write tar header %s: %w", entry.name, ErrSandboxClosing)
+		}
 		if err := tw.WriteHeader(&tar.Header{
 			Name:    entry.name,
 			Mode:    0o600,
@@ -983,9 +1105,13 @@ func (s *Sandbox) checkpointStreamRun(
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
+	closing := s.closing || s.closed
 	readyCh := s.kernelReady
 	doneCh := s.runDone
 	s.mu.Unlock()
+	if closing {
+		return ErrSandboxClosing
+	}
 	if readyCh == nil {
 		return errors.New("gvx: sandbox is not initialized for checkpoint")
 	}
@@ -993,6 +1119,9 @@ func (s *Sandbox) checkpointStreamRun(
 	select {
 	case <-readyCh:
 	case <-doneCh:
+		if s.streamAbort.Load() {
+			return ErrSandboxClosing
+		}
 		return errors.New("gvx: sandbox exited before Checkpoint started")
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1026,9 +1155,13 @@ func (s *Sandbox) checkpointStreamRun(
 	quiescers := s.saveQuiescersLocked()
 	alreadyPaused := s.userPaused
 	alreadyQuiesced := s.userPauseQuiesced
+	ioUringPaused := s.userPauseIOUring
 	s.mu.Unlock()
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
+	}
+	if s.streamAbort.Load() {
+		return ErrSandboxClosing
 	}
 	if s.hasShapedNATControlTunnel() {
 		return ErrCheckpointNATTunnelActive
@@ -1044,6 +1177,19 @@ func (s *Sandbox) checkpointStreamRun(
 		if err := s.forceStopExecSessions(ctx, k); err != nil {
 			return err
 		}
+	}
+
+	// Phase 1 of two-phase io_uring quiesce runs before Kernel.Pause (C-2).
+	// A Pause already quiesced io_uring and keeps it quiesced until Unpause.
+	ioUringQuiescedHere := false
+	if !ioUringPaused {
+		if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
+			if errors.Is(err, iouring.ErrBusy) {
+				return ErrCheckpointIOUringBusy
+			}
+			return fmt.Errorf("gvx: pre-quiesce io_uring for checkpoint: %w", err)
+		}
+		ioUringQuiescedHere = true
 	}
 
 	if !alreadyPaused {
@@ -1069,8 +1215,23 @@ func (s *Sandbox) checkpointStreamRun(
 			s.mu.Lock()
 			s.userPaused = false
 			s.userPauseQuiesced = false
+			s.userPauseIOUring = false
 			s.mu.Unlock()
 			alreadyPaused = false
+			// Resume io_uring that Pause quiesced before the killed
+			// kernel unpauses.
+			if ioUringPaused {
+				ioUringQuiescedHere = true
+			}
+		}
+		// Resume in the reverse of the quiesce order (C-8): rpcfs mounts,
+		// then the network backends, then io_uring.
+		if rpcQuiescedHere {
+			for _, q := range rpcQuiescers {
+				if rErr := q.ResumeAfterSave(); rErr != nil {
+					err = errors.Join(err, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", rErr))
+				}
+			}
 		}
 		if quiescedHere {
 			for _, q := range quiescers {
@@ -1079,12 +1240,8 @@ func (s *Sandbox) checkpointStreamRun(
 				}
 			}
 		}
-		if rpcQuiescedHere {
-			for _, q := range rpcQuiescers {
-				if rErr := q.ResumeAfterSave(); rErr != nil {
-					err = errors.Join(err, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", rErr))
-				}
-			}
+		if ioUringQuiescedHere {
+			iouring.ResumeAfterSave(k)
 		}
 		if !alreadyPaused {
 			if dog != nil {
@@ -1103,6 +1260,17 @@ func (s *Sandbox) checkpointStreamRun(
 
 	if err := k.ReceiveTaskStatesChecked(); err != nil {
 		return fmt.Errorf("gvx: capture task states for checkpoint: %w", err)
+	}
+	// Quiesce order requirement (C-8): io_uring quiesce MUST run strictly
+	// before network and rpcfs quiescers.
+	if ioUringQuiescedHere {
+		if err := iouring.QuiesceForSave(ctx, k, 500*time.Millisecond); err != nil {
+			ioUringQuiescedHere = false
+			if errors.Is(err, iouring.ErrBusy) {
+				return ErrCheckpointIOUringBusy
+			}
+			return fmt.Errorf("gvx: quiesce io_uring for checkpoint: %w", err)
+		}
 	}
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
@@ -1157,7 +1325,8 @@ func (s *Sandbox) checkpointStreamRun(
 	})
 
 	if opts.LeaveRunning {
-		k.SetSaveSuccess(false)
+		// Reserve first-write-wins Kernel.SaveStatus for checkpoints that end
+		// the run; resumeOrRestore reports this attempt via OnCheckpointAttempt.
 		if err := resumeOrRestore(nil); err != nil {
 			return err
 		}
@@ -1174,18 +1343,24 @@ func (s *Sandbox) checkpointStreamRun(
 
 	paused = false
 	s.detachRPCMountsForStop()
-	s.checkpointStopped.Store(true)
 	s.mu.Lock()
 	s.userPaused = false
 	s.userPauseQuiesced = false
+	s.userPauseIOUring = false
 	s.mu.Unlock()
-	k.SetSaveSuccess(false)
-	k.Kill(linux.WaitStatusExit(0))
+	if streamErr == nil {
+		s.checkpointStopped.Store(true)
+		k.SetSaveSuccess(false)
+		k.Kill(linux.WaitStatusExit(0))
+	} else {
+		k.SetSaveError(streamErr)
+		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+	}
 	if dog != nil {
 		dog.Start()
 	}
 	k.Unpause()
-	k.OnCheckpointAttempt(nil)
+	k.OnCheckpointAttempt(streamErr)
 	s.clearActiveKernel()
 	ckptLocked = false
 	s.ckptMu.Unlock()

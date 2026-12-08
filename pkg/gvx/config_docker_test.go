@@ -15,6 +15,7 @@
 package gvx
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"strings"
@@ -67,5 +68,36 @@ func TestNormalizeAcceptsDockerRunSettings(t *testing.T) {
 	}
 	if err := cfg.normalize(); err != nil {
 		t.Fatalf("normalize: %v", err)
+	}
+}
+
+func TestConfigRejectsNegativeIOUringLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		limits IOUringLimits
+		want   string
+	}{
+		{"negative MaxRings", IOUringLimits{MaxRings: -1}, "MaxRings"},
+		{"negative MaxInflight", IOUringLimits{MaxInflight: -1}, "MaxInflight"},
+		{"negative MaxWorkers", IOUringLimits{MaxWorkers: -1}, "MaxWorkers"},
+		{"negative MaxSQPollRings", IOUringLimits{MaxSQPollRings: -1}, "MaxSQPollRings"},
+		{"negative MaxRegisteredBufferBytes", IOUringLimits{MaxRegisteredBufferBytes: -1}, "MaxRegisteredBufferBytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb, err := New(context.Background(), Config{
+				NetworkMode:         NetModeNone,
+				DisableHostLockdown: true,
+				IOUring: IOUringConfig{
+					Enabled: true,
+					Limits:  tc.limits,
+				},
+			})
+			if sb != nil {
+				_ = sb.Close()
+			}
+			if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("New() err = %v, want ErrInvalidConfig mentioning %q", err, tc.want)
+			}
+		})
 	}
 }

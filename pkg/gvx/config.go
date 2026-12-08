@@ -276,6 +276,26 @@ type Resources struct {
 	PidsLimit int64
 }
 
+// IOUringConfig enables the in-Sentry io_uring engine for one sandbox.
+type IOUringConfig struct {
+	// Enabled exposes io_uring_setup, io_uring_enter, and io_uring_register.
+	// When false, the three syscalls return ENOSYS.
+	Enabled bool
+
+	// Limits bounds engine resources. A zero field selects its default; a
+	// negative field fails New with ErrInvalidConfig.
+	Limits IOUringLimits
+}
+
+// IOUringLimits bounds io_uring resources of one sandbox.
+type IOUringLimits struct {
+	MaxRings                 int
+	MaxInflight              int
+	MaxWorkers               int
+	MaxSQPollRings           int
+	MaxRegisteredBufferBytes int64
+}
+
 // ErrInvalidConfig marks a Config that New rejects before it opens any host
 // handle. Callers separate usage errors from runtime failures with errors.Is.
 var ErrInvalidConfig = errors.New("gvx: invalid configuration")
@@ -649,6 +669,9 @@ type Config struct {
 	// Sandbox instance before host lockdown. Core defines no global registry;
 	// every caller supplies extensions explicitly per sandbox.
 	Extensions []Extension
+
+	// IOUring configures the opt-in in-Sentry io_uring engine for this sandbox.
+	IOUring IOUringConfig
 }
 
 // defaultHostname is the guest hostname when Config.Hostname is empty.
@@ -878,6 +901,9 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	if p := c.Resources.PidsLimit; p < 0 || p > maxPidsLimit {
 		return fmt.Errorf("%w: pids limit %d out of range [0, %d]", ErrInvalidConfig, p, maxPidsLimit)
 	}
+	if err := validateIOUringLimits(c.IOUring.Limits); err != nil {
+		return err
+	}
 	ctrlPolicy, err := control.ParsePolicy(string(c.ControlPolicy))
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
@@ -959,6 +985,25 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 		} else {
 			c.WorkDir = "/"
 		}
+	}
+	return nil
+}
+
+func validateIOUringLimits(l IOUringLimits) error {
+	if l.MaxRings < 0 {
+		return fmt.Errorf("%w: io_uring MaxRings %d must not be negative", ErrInvalidConfig, l.MaxRings)
+	}
+	if l.MaxInflight < 0 {
+		return fmt.Errorf("%w: io_uring MaxInflight %d must not be negative", ErrInvalidConfig, l.MaxInflight)
+	}
+	if l.MaxWorkers < 0 {
+		return fmt.Errorf("%w: io_uring MaxWorkers %d must not be negative", ErrInvalidConfig, l.MaxWorkers)
+	}
+	if l.MaxSQPollRings < 0 {
+		return fmt.Errorf("%w: io_uring MaxSQPollRings %d must not be negative", ErrInvalidConfig, l.MaxSQPollRings)
+	}
+	if l.MaxRegisteredBufferBytes < 0 {
+		return fmt.Errorf("%w: io_uring MaxRegisteredBufferBytes %d must not be negative", ErrInvalidConfig, l.MaxRegisteredBufferBytes)
 	}
 	return nil
 }

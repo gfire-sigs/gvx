@@ -29,6 +29,10 @@ const (
 	arm64Fallocate       = 47
 	arm64Syslog          = 116
 	arm64Sysinfo         = 179
+
+	ioUringSetupNo    = 425
+	ioUringEnterNo    = 426
+	ioUringRegisterNo = 427
 )
 
 func replaceSyscallFn(amd64No, arm64No uintptr, fn kernel.SyscallFn) {
@@ -41,7 +45,7 @@ func replaceSyscallFn(amd64No, arm64No uintptr, fn kernel.SyscallFn) {
 	ARM64.Table[arm64No] = entry
 }
 
-// init binds the gvx syscall handlers into AMD64 and ARM64 after linux64.go
+// init binds the gvx syscall entry points into AMD64 and ARM64 after linux64.go
 // registers the upstream tables, keeping the upstream syscall files pristine.
 func init() {
 	AMD64.Table[amd64Syslog] = syscalls.Supported("syslog", syslogXplat)
@@ -49,6 +53,12 @@ func init() {
 	replaceSyscallFn(amd64Sysinfo, arm64Sysinfo, sysinfoXplat)
 	replaceSyscallFn(amd64InotifyAddWatch, arm64InotifyAddWatch, inotifyAddWatchXplat)
 	replaceSyscallFn(amd64Fallocate, arm64Fallocate, fallocateXplat)
+	AMD64.Table[ioUringSetupNo] = syscalls.PartiallySupported("io_uring_setup", ioUringSetupXplat, "See docs/components/io-uring.md.", nil)
+	ARM64.Table[ioUringSetupNo] = AMD64.Table[ioUringSetupNo]
+	AMD64.Table[ioUringEnterNo] = syscalls.PartiallySupported("io_uring_enter", ioUringEnterXplat, "See docs/components/io-uring.md.", nil)
+	ARM64.Table[ioUringEnterNo] = AMD64.Table[ioUringEnterNo]
+	AMD64.Table[ioUringRegisterNo] = syscalls.PartiallySupported("io_uring_register", ioUringRegisterXplat, "See docs/components/io-uring.md.", nil)
+	ARM64.Table[ioUringRegisterNo] = AMD64.Table[ioUringRegisterNo]
 	AMD64.Init()
 	ARM64.Init()
 }

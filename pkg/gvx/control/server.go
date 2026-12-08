@@ -57,11 +57,14 @@ type Server struct {
 
 	sem chan struct{}
 
-	mu      sync.Mutex
-	conns   map[*Conn]struct{}
-	rawConn map[net.Conn]struct{}
-	closed  bool
-	wg      sync.WaitGroup
+	mu          sync.Mutex
+	conns       map[*Conn]struct{}
+	rawConn     map[net.Conn]struct{}
+	legacyConn  map[net.Conn]struct{}
+	closed      bool
+	serveCancel context.CancelFunc
+	closeDone   chan struct{}
+	wg          sync.WaitGroup
 }
 
 // NewServer constructs a control server bound to ln.
@@ -76,21 +79,38 @@ func NewServer(ln net.Listener, cfg ServerConfig) *Server {
 		cfg.HandshakeTimeout = 10 * time.Second
 	}
 	return &Server{
-		cfg:      cfg,
-		listener: ln,
-		sem:      make(chan struct{}, cfg.MaxConnections),
-		conns:    make(map[*Conn]struct{}),
-		rawConn:  make(map[net.Conn]struct{}),
+		cfg:        cfg,
+		listener:   ln,
+		sem:        make(chan struct{}, cfg.MaxConnections),
+		conns:      make(map[*Conn]struct{}),
+		rawConn:    make(map[net.Conn]struct{}),
+		legacyConn: make(map[net.Conn]struct{}),
 	}
 }
 
 // Serve accepts connections until ctx is canceled or Close/Shutdown is called.
 func (s *Server) Serve(ctx context.Context) error {
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.serveCancel = cancelServe
+	alreadyClosed := s.closed
+	s.mu.Unlock()
+	if alreadyClosed {
+		cancelServe()
+	}
+	defer func() {
+		s.mu.Lock()
+		closed := s.closed
+		s.mu.Unlock()
+		if !closed {
+			cancelServe()
+		}
+	}()
 	serveDone := make(chan struct{})
 	defer close(serveDone)
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-serveCtx.Done():
 			_ = s.listener.Close()
 		case <-serveDone:
 		}
@@ -101,7 +121,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			s.mu.Lock()
 			closed := s.closed
 			s.mu.Unlock()
-			if closed || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if closed || serveCtx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return err
@@ -131,16 +151,34 @@ func (s *Server) Serve(ctx context.Context) error {
 				<-s.sem
 				s.wg.Done()
 			}()
-			s.serveConn(ctx, nc)
+			s.serveConn(serveCtx, nc)
 		}(conn)
 	}
 }
 
-// Shutdown stops accepting new connections, sends GOAWAY to active v2 peers,
-// closes idle connections, and waits up to ctx for in-flight RPCs to drain.
-func (s *Server) Shutdown(ctx context.Context) error {
+func (s *Server) ensureCloseDoneLocked() chan struct{} {
+	if s.closeDone == nil {
+		done := make(chan struct{})
+		s.closeDone = done
+		cancelServe := s.serveCancel
+		go func() {
+			s.wg.Wait()
+			if cancelServe != nil {
+				cancelServe()
+			}
+			close(done)
+		}()
+	}
+	return s.closeDone
+}
+
+// BeginClose stops accepting new connections, cancels active server contexts,
+// and closes active connections without waiting for in-flight handlers. The
+// returned channel closes once every connection and handler goroutine exits.
+func (s *Server) BeginClose() <-chan struct{} {
 	s.mu.Lock()
 	s.closed = true
+	cancelServe := s.serveCancel
 	conns := make([]*Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
@@ -149,6 +187,44 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for rc := range s.rawConn {
 		raws = append(raws, rc)
 	}
+	legacies := make([]net.Conn, 0, len(s.legacyConn))
+	for lc := range s.legacyConn {
+		legacies = append(legacies, lc)
+	}
+	done := s.ensureCloseDoneLocked()
+	s.mu.Unlock()
+
+	if cancelServe != nil {
+		cancelServe()
+	}
+	_ = s.listener.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	for _, rc := range raws {
+		_ = rc.Close()
+	}
+	for _, lc := range legacies {
+		_ = lc.Close()
+	}
+	return done
+}
+
+// Shutdown stops accepting new connections, sends GOAWAY to active v2 peers,
+// closes idle connections, and waits up to ctx for in-flight RPCs to drain.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	cancelServe := s.serveCancel
+	conns := make([]*Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	raws := make([]net.Conn, 0, len(s.rawConn))
+	for rc := range s.rawConn {
+		raws = append(raws, rc)
+	}
+	done := s.ensureCloseDoneLocked()
 	s.mu.Unlock()
 
 	_ = s.listener.Close()
@@ -164,21 +240,27 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		_ = rc.SetDeadline(time.Now())
 	}
 
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-
 	select {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		if cancelServe != nil {
+			cancelServe()
+		}
+		s.mu.Lock()
+		legacies := make([]net.Conn, 0, len(s.legacyConn))
+		for lc := range s.legacyConn {
+			legacies = append(legacies, lc)
+		}
+		s.mu.Unlock()
 		for _, c := range conns {
 			_ = c.Close()
 		}
 		for _, rc := range raws {
 			_ = rc.Close()
+		}
+		for _, lc := range legacies {
+			_ = lc.Close()
 		}
 		<-done
 		return ctx.Err()
@@ -311,6 +393,7 @@ func (s *Server) serveConn(ctx context.Context, nc net.Conn) {
 
 	c.startReadLoop()
 	<-c.Done()
+	c.waitReadLoop()
 	c.inFlightWG.Wait()
 }
 
@@ -394,10 +477,23 @@ func (s *Server) serveLegacyV1(ctx context.Context, nc net.Conn, br *bufio.Reade
 		writeResp(false, "control handler not configured")
 		return
 	}
-	// Handshake is complete; keep the response writable during graceful shutdown.
+	// Handshake is complete; move nc from rawConn to legacyConn so graceful
+	// Shutdown keeps the response writable while BeginClose and forced Shutdown
+	// expiry can still abort a blocked response write.
 	s.mu.Lock()
 	delete(s.rawConn, nc)
+	if s.closed {
+		s.mu.Unlock()
+		writeResp(false, "server closing")
+		return
+	}
+	s.legacyConn[nc] = struct{}{}
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.legacyConn, nc)
+		s.mu.Unlock()
+	}()
 	_ = nc.SetDeadline(time.Time{})
 	if err := s.cfg.Handler.HandleLegacyCheckpoint(ctx, req); err != nil {
 		writeResp(false, err.Error())

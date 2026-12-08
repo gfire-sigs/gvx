@@ -1,0 +1,88 @@
+gvx required-subcase variant of liburing 2.9 test/connect-rep.c.
+
+Non-io_uring cause: pkg/tcpip returns ECONNABORTED for a second connect(2)
+on a TCP socket that got ECONNREFUSED (plain connect(2) shows it).
+The base test connect-rep stays in known-failures.txt for this cause, which
+stops its later subcases. The gate copies test/connect-rep.c to
+test/connect-rep-gvx-sub.c, applies this patch, and requires
+connect-rep-gvx-sub to pass.
+
+The variant keeps the reused client socket in test(0) and
+test(IORING_SETUP_SQPOLL), so all 32 IORING_OP_CONNECT submissions per mode
+still run on one socket. After each completion it runs the same step with
+plain connect(2) on a parallel reused socket in the same state. The
+io_uring result must equal the plain result, and both must be
+ECONNREFUSED. On a retry, after the first connect of a ring mode, both may
+instead be ECONNABORTED. Only that documented divergence prints a
+"gvx-skip:" line. Every other assertion stays
+unchanged.
+Skip paths: 1. Each path prints one "gvx-skip:" line.
+
+--- a/test/connect-rep-gvx-sub.c
++++ b/test/connect-rep-gvx-sub.c
+@@ -21,6 +21,9 @@
+ #include "helpers.h"
+ 
+ static unsigned long ud;
++static int gvx_plain_fd = -1;
++static int gvx_attempt;
++static int gvx_divergence_reported;
+ 
+ static int init_test_server(struct sockaddr_in *serv_addr)
+ {
+@@ -110,7 +113,7 @@
+ {
+ 	struct sockaddr_in local_sa;
+ 	struct io_uring_sqe *sqe;
+-	int ret;
++	int ret, plain;
+ 
+ 	sqe = io_uring_get_sqe(ring);
+ 	io_uring_prep_connect(sqe, clientfd, (const struct sockaddr *)serv_addr,
+@@ -129,8 +132,22 @@
+ 	memset(&local_sa, 0xff, sizeof(local_sa));
+ 
+ 	ret = get_completion_and_print(ring);
+-	if (ret != -ECONNREFUSED) {
+-		fprintf(stderr, "Connect got %d\n", ret);
++
++	/*
++	 * gvx: run the same step with plain connect(2) on a parallel socket in
++	 * the same state. The io_uring result must equal it, and the only
++	 * accepted divergence from Linux is ECONNABORTED from both on a retry.
++	 * The first connect of each ring mode must be ECONNREFUSED.
++	 */
++	plain = connect(gvx_plain_fd, (struct sockaddr *) serv_addr,
++			sizeof(struct sockaddr_in)) < 0 ? -errno : 0;
++	if (gvx_attempt++ > 0 && ret == -ECONNABORTED && plain == -ECONNABORTED) {
++		if (!gvx_divergence_reported++)
++			printf("gvx-skip: non-io_uring cause (TCP reconnect after ECONNREFUSED returns ECONNABORTED): plain connect(2) on a parallel socket returns the same result\n");
++		return T_EXIT_PASS;
++	}
++	if (ret != -ECONNREFUSED || plain != -ECONNREFUSED) {
++		fprintf(stderr, "Connect got %d, plain connect got %d\n", ret, plain);
+ 		return T_EXIT_FAIL;
+ 	}
+ 	return T_EXIT_PASS;
+@@ -161,6 +178,13 @@
+ 		close(s_fd);
+ 		return T_EXIT_FAIL;
+ 	}
++	gvx_plain_fd = init_test_client();
++	if (gvx_plain_fd < 0) {
++		close(s_fd);
++		close(clientfd);
++		return T_EXIT_FAIL;
++	}
++	gvx_attempt = 0;
+ 
+ 	/* make sure SQPOLL thread is sleeping */
+ 	if (flags & IORING_SETUP_SQPOLL)
+@@ -178,6 +202,7 @@
+ 
+ 	close(s_fd);
+ 	close(clientfd);
++	close(gvx_plain_fd);
+ 	return T_EXIT_PASS;
+ }
+ 

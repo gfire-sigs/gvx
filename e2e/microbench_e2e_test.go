@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -46,14 +47,95 @@ import (
 //
 //	GVX_E2E_BENCH=1 go test -run TestE2EMicroBench -v ./e2e/ | grep MBRESULT
 //
-// The guest numbers come from internal/acceptprog/microbench. The host numbers
-// come from this file: they time gvx.New, Run, and Close of a guest that exits
-// at once.
+// The guest numbers come from internal/acceptprog/microbench. The guest
+// calibrates the count of each benchmark, then prints MICROBENCH_WINDOW_START,
+// runs the measured pass, and prints its result. The host CPU columns cover
+// the time between those two lines, the same pass that ns_per_op covers. The
+// cold-start numbers come from this file: they time gvx.New, Run, and Close of
+// a guest that exits at once.
+//
+// Each backend runs twice: once with io_uring off (backend=hvf, for example)
+// and once with io_uring on (backend=hvf+uring). Every MBRESULT, MBSUMMARY,
+// MBSKIP, and MBDONE line also carries iouring=off or iouring=on, so a script
+// can pair the rows. GVX_E2E_BENCH_IOURING=off, on, or both (the default)
+// selects the configurations. The uring_ cases skip with io_uring off and must
+// produce a result with io_uring on. MBDIAG lines carry the guest counts of
+// io_uring_enter calls that returned before their batch completed. scripts/bench/iouring-compare.sh prints
+// the ratios.
 
 // benchTimeout is the time that one benchmark of the guest can take.
 const benchTimeout = 60 * time.Second
 
 const microBenchEnv = "GVX_E2E_BENCH"
+
+// microBenchIOUringEnv selects the io_uring configurations: off, on, or both.
+const microBenchIOUringEnv = "GVX_E2E_BENCH_IOURING"
+
+// benchConfig is one backend with io_uring off or on.
+type benchConfig struct {
+	backend gateBackend
+	iouring bool
+}
+
+// name returns the backend name of the configuration, for example hvf or
+// hvf+uring.
+func (c benchConfig) name() string {
+	if c.iouring {
+		return c.backend.name + "+uring"
+	}
+	return c.backend.name
+}
+
+// iouringField returns the value of the iouring field of a result line.
+func (c benchConfig) iouringField() string {
+	if c.iouring {
+		return "on"
+	}
+	return "off"
+}
+
+// gvxConfig returns the sandbox configuration of c without the guest.
+func (c benchConfig) gvxConfig() gvx.Config {
+	return gvx.Config{
+		Platform:            c.backend.plat,
+		NetworkMode:         gvx.NetModeNone,
+		DisableHostLockdown: true,
+		IOUring:             gvx.IOUringConfig{Enabled: c.iouring},
+	}
+}
+
+// benchIOUringModes returns the io_uring settings that GVX_E2E_BENCH_IOURING
+// selects.
+func benchIOUringModes(tb testing.TB) []bool {
+	tb.Helper()
+	switch v := os.Getenv(microBenchIOUringEnv); v {
+	case "", "both":
+		return []bool{false, true}
+	case "off":
+		return []bool{false}
+	case "on":
+		return []bool{true}
+	default:
+		tb.Fatalf("%s=%q is not off, on, or both", microBenchIOUringEnv, v)
+		return nil
+	}
+}
+
+// benchConfigs returns every backend in every io_uring setting.
+func benchConfigs(tb testing.TB) []benchConfig {
+	tb.Helper()
+	var out []benchConfig
+	for _, b := range fixedAddressBackends() {
+		for _, on := range benchIOUringModes(tb) {
+			out = append(out, benchConfig{backend: b, iouring: on})
+		}
+	}
+	return out
+}
+
+// errBenchSkipped reports that the guest skipped a benchmark, which it does
+// for a uring_ case when io_uring_setup returns ENOSYS.
+var errBenchSkipped = errors.New("guest skipped the benchmark")
 
 type benchLine struct {
 	Name    string  `json:"name"`
@@ -121,11 +203,11 @@ func TestE2EMicroBench(t *testing.T) {
 		t.Fatalf("BuildGuestELF64: %v", err)
 	}
 
-	for _, b := range fixedAddressBackends() {
-		t.Run(b.name, func(t *testing.T) {
-			requireFixedAddressBackend(t, b)
-			benchHostColdStart(t, b, exitELF, max(repeat, 5))
-			benchGuest(t, b, bin, repeat)
+	for _, c := range benchConfigs(t) {
+		t.Run(c.name(), func(t *testing.T) {
+			requireFixedAddressBackend(t, c.backend)
+			benchHostColdStart(t, c, exitELF, max(repeat, 5))
+			benchGuest(t, c, bin, repeat)
 		})
 	}
 }
@@ -137,22 +219,19 @@ func BenchmarkE2EHostColdStart(b *testing.B) {
 	if err != nil {
 		b.Fatalf("BuildGuestELF64: %v", err)
 	}
-	for _, backend := range fixedAddressBackends() {
-		b.Run(backend.name, func(b *testing.B) {
-			requireBenchBackend(b, backend)
+	for _, c := range benchConfigs(b) {
+		b.Run(c.name(), func(b *testing.B) {
+			requireBenchBackend(b, c.backend)
 			cache := b.TempDir()
 			var newTotal, runTotal, closeTotal time.Duration
 			b.ResetTimer()
 			for range b.N {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				cfg := c.gvxConfig()
+				cfg.OCICacheDir = cache
+				cfg.ELFBytes = exitELF
 				t0 := time.Now()
-				sb, err := gvx.New(ctx, gvx.Config{
-					Platform:            backend.plat,
-					NetworkMode:         gvx.NetModeNone,
-					OCICacheDir:         cache,
-					ELFBytes:            exitELF,
-					DisableHostLockdown: true,
-				})
+				sb, err := gvx.New(ctx, cfg)
 				t1 := time.Now()
 				if err != nil {
 					cancel()
@@ -165,7 +244,7 @@ func BenchmarkE2EHostColdStart(b *testing.B) {
 				t3 := time.Now()
 				cancel()
 				if err != nil || code != 0 || cerr != nil {
-					b.Fatalf("exit guest on %s: code %d, run error %v, close error %v", backend.name, code, err, cerr)
+					b.Fatalf("exit guest on %s: code %d, run error %v, close error %v", c.name(), code, err, cerr)
 				}
 				newTotal += t1.Sub(t0)
 				runTotal += t2.Sub(t1)
@@ -188,22 +267,25 @@ func BenchmarkE2EGuestMicroBench(b *testing.B) {
 	if only := benchOnly(); only != nil {
 		names = only
 	}
-	for _, backend := range fixedAddressBackends() {
+	for _, c := range benchConfigs(b) {
 		for _, name := range names {
-			b.Run(backend.name+"/"+name, func(b *testing.B) {
-				requireBenchBackend(b, backend)
+			b.Run(c.name()+"/"+name, func(b *testing.B) {
+				requireBenchBackend(b, c.backend)
 				var nsPerOpSum, userMsSum, sysMsSum, cpuPctSum float64
 				b.ResetTimer()
 				for range b.N {
-					sample, detail, err := runBenchOnce(backend, bin, name)
+					sample, detail, err := runBenchOnce(c, bin, name)
+					if errors.Is(err, errBenchSkipped) && !c.iouring {
+						b.Skipf("%v", err)
+					}
 					if err != nil {
 						if strings.Contains(err.Error(), "not position-independent") {
 							b.Skipf("this engine cannot hold the guest: %v", err)
 						}
-						b.Fatalf("runBenchOnce(%s, %s): %v%s", backend.name, name, err, detail)
+						b.Fatalf("runBenchOnce(%s, %s): %v%s", c.name(), name, err, detail)
 					}
 					if sample.iters < 1 || sample.nsPerOp <= 0 {
-						b.Fatalf("runBenchOnce(%s, %s) produced non-positive sample: %+v", backend.name, name, sample)
+						b.Fatalf("runBenchOnce(%s, %s) produced non-positive sample: %+v", c.name(), name, sample)
 					}
 					nsPerOpSum += sample.nsPerOp
 					userMsSum += sample.userMs
@@ -223,19 +305,16 @@ func BenchmarkE2EGuestMicroBench(b *testing.B) {
 
 // benchHostColdStart times the three steps of a sandbox that runs a guest which
 // exits at once.
-func benchHostColdStart(t *testing.T, b gateBackend, elfData []byte, reps int) {
+func benchHostColdStart(t *testing.T, c benchConfig, elfData []byte, reps int) {
 	t.Helper()
 	var newNs, runNs, closeNs []float64
 	for range reps {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		cfg := c.gvxConfig()
+		cfg.OCICacheDir = sharedCacheDir(t)
+		cfg.ELFBytes = elfData
 		t0 := time.Now()
-		sb, err := gvx.New(ctx, gvx.Config{
-			Platform:            b.plat,
-			NetworkMode:         gvx.NetModeNone,
-			OCICacheDir:         sharedCacheDir(t),
-			ELFBytes:            elfData,
-			DisableHostLockdown: true,
-		})
+		sb, err := gvx.New(ctx, cfg)
 		t1 := time.Now()
 		if err != nil {
 			cancel()
@@ -248,7 +327,7 @@ func benchHostColdStart(t *testing.T, b gateBackend, elfData []byte, reps int) {
 		t3 := time.Now()
 		cancel()
 		if err != nil || code != 0 || cerr != nil {
-			t.Fatalf("exit guest on %s: code %d, run error %v, close error %v", b.name, code, err, cerr)
+			t.Fatalf("exit guest on %s: code %d, run error %v, close error %v", c.name(), code, err, cerr)
 		}
 		newNs = append(newNs, float64(t1.Sub(t0)))
 		runNs = append(runNs, float64(t2.Sub(t1)))
@@ -259,21 +338,48 @@ func benchHostColdStart(t *testing.T, b gateBackend, elfData []byte, reps int) {
 		v    []float64
 	}{{"host_new", newNs}, {"host_run_exit", runNs}, {"host_close", closeNs}} {
 		if len(r.v) != reps {
-			t.Fatalf("backend %s stage %s collected %d samples, want %d", b.name, r.name, len(r.v), reps)
+			t.Fatalf("backend %s stage %s collected %d samples, want %d", c.name(), r.name, len(r.v), reps)
 		}
 		med := median(r.v)
 		if med <= 0 {
-			t.Fatalf("backend %s stage %s median_ns = %v, want > 0", b.name, r.name, med)
+			t.Fatalf("backend %s stage %s median_ns = %v, want > 0", c.name(), r.name, med)
 		}
-		t.Logf("MBRESULT backend=%s name=%s median_ns=%.0f runs=%d", b.name, r.name, med, len(r.v))
+		t.Logf("MBRESULT backend=%s iouring=%s name=%s median_ns=%.0f runs=%d", c.name(), c.iouringField(), r.name, med, len(r.v))
 	}
 }
 
 // benchNames lists the benchmarks of the guest. Each runs in its own sandbox,
-// so a crash in one of them costs only that number.
-var benchNames = []string{"getpid", "open_close", "pipe_pingpong", "futex_pingpong", "fork_wait", "fork_exec_true", "shm_sparse_idle"}
+// so a crash in one of them costs only that number. The uring_ cases measure
+// io_uring; each has a plain system call baseline in the list (see
+// ioURingBaselines).
+var benchNames = []string{
+	"getpid", "open_close", "pipe_pingpong", "futex_pingpong", "fork_wait", "fork_exec_true", "shm_sparse_idle",
+	"pread4k", "pwrite4k",
+	"uring_nop_b1", "uring_nop_b32",
+	"uring_pread4k_qd1", "uring_pread4k_qd32", "uring_pwrite4k_qd1",
+	"uring_sqpoll_pread4k_qd32", "uring_fixed_pread4k_qd32",
+	"uring_pipe_pingpong",
+}
+
+// ioURingBaselines maps each uring_ case to the plain system call case that
+// does the same work. The MBRESULT and MBSUMMARY lines of a uring_ case carry
+// it as baseline=<name>, so scripts/bench/iouring-compare.sh needs no copy of
+// this table.
+var ioURingBaselines = map[string]string{
+	"uring_nop_b1":              "getpid",
+	"uring_nop_b32":             "getpid",
+	"uring_pread4k_qd1":         "pread4k",
+	"uring_pread4k_qd32":        "pread4k",
+	"uring_pwrite4k_qd1":        "pwrite4k",
+	"uring_sqpoll_pread4k_qd32": "pread4k",
+	"uring_fixed_pread4k_qd32":  "pread4k",
+	"uring_pipe_pingpong":       "pipe_pingpong",
+}
 
 type benchSample struct {
+	// diag holds the MICROBENCH_DIAG lines of the guest: counts of
+	// io_uring_enter returns that left the batch incomplete.
+	diag    []string
 	iters   int
 	totalNs int64
 	nsPerOp float64
@@ -346,57 +452,75 @@ func (w *benchOutputTap) snapshot() benchTapState {
 
 // benchGuest runs each benchmark of the microbench guest repeat times and
 // prints each result and the median of each benchmark.
-func benchGuest(t *testing.T, b gateBackend, bin string, repeat int) {
+func benchGuest(t *testing.T, c benchConfig, bin string, repeat int) {
 	t.Helper()
 	names := benchNames
 	if only := benchOnly(); only != nil {
 		names = only
 	}
+	backend, iouring := c.name(), c.iouringField()
 	failures := 0
 	for _, name := range names {
 		var samples []float64
 		var cpuSamples []float64
+		skipped := false
+		pair := ""
+		if base, ok := ioURingBaselines[name]; ok {
+			pair = " baseline=" + base
+		}
 		for rep := range repeat {
-			sample, detail, err := runBenchOnce(b, bin, name)
+			sample, detail, err := runBenchOnce(c, bin, name)
+			if errors.Is(err, errBenchSkipped) && !c.iouring {
+				// A uring_ case without io_uring: one run is enough to know.
+				t.Logf("MBSKIP backend=%s iouring=%s name=%s reason=%q", backend, iouring, name, err.Error())
+				skipped = true
+				break
+			}
 			if err != nil {
 				if strings.Contains(err.Error(), "not position-independent") {
 					t.Skipf("this engine cannot hold the guest: %v", err)
 				}
 				failures++
-				t.Errorf("MBFAIL backend=%s name=%s rep=%d %v%s", b.name, name, rep, err, detail)
+				t.Errorf("MBFAIL backend=%s iouring=%s name=%s rep=%d %v%s", backend, iouring, name, rep, err, detail)
 				continue
 			}
 			if sample.iters < 1 || sample.nsPerOp <= 0 {
 				failures++
-				t.Errorf("MBFAIL backend=%s name=%s rep=%d invalid sample %+v", b.name, name, rep, sample)
+				t.Errorf("MBFAIL backend=%s iouring=%s name=%s rep=%d invalid sample %+v", backend, iouring, name, rep, sample)
 				continue
+			}
+			for _, d := range sample.diag {
+				t.Logf("MBDIAG backend=%s iouring=%s name=%s rep=%d %s", backend, iouring, name, rep, d)
 			}
 			samples = append(samples, sample.nsPerOp)
 			cpuSamples = append(cpuSamples, sample.cpuPct)
-			t.Logf("MBRESULT backend=%s name=%s rep=%d ns_per_op=%.0f host_user_ms=%.2f host_sys_ms=%.2f cpu_pct=%.2f",
-				b.name, name, rep, sample.nsPerOp, sample.userMs, sample.sysMs, sample.cpuPct)
+			t.Logf("MBRESULT backend=%s iouring=%s name=%s rep=%d ns_per_op=%.0f host_user_ms=%.2f host_sys_ms=%.2f cpu_pct=%.2f%s",
+				backend, iouring, name, rep, sample.nsPerOp, sample.userMs, sample.sysMs, sample.cpuPct, pair)
+		}
+		if skipped {
+			continue
 		}
 		if len(samples) == 0 {
-			t.Errorf("backend %s benchmark %s produced 0 valid samples out of %d runs", b.name, name, repeat)
+			t.Errorf("backend %s benchmark %s produced 0 valid samples out of %d runs", backend, name, repeat)
 			continue
 		}
 		med := median(samples)
 		if med <= 0 {
-			t.Errorf("backend %s benchmark %s median_ns_per_op = %v, want > 0", b.name, name, med)
+			t.Errorf("backend %s benchmark %s median_ns_per_op = %v, want > 0", backend, name, med)
 		}
-		t.Logf("MBSUMMARY backend=%s name=%s median_ns_per_op=%.0f median_cpu_pct=%.2f runs=%d of %d",
-			b.name, name, med, median(cpuSamples), len(samples), repeat)
+		t.Logf("MBSUMMARY backend=%s iouring=%s name=%s median_ns_per_op=%.0f median_cpu_pct=%.2f runs=%d of %d%s",
+			backend, iouring, name, med, median(cpuSamples), len(samples), repeat, pair)
 	}
-	t.Logf("MBDONE backend=%s failures=%d", b.name, failures)
+	t.Logf("MBDONE backend=%s iouring=%s failures=%d", backend, iouring, failures)
 	if failures != 0 {
-		t.Fatalf("backend %s had %d micro-benchmark failures", b.name, failures)
+		t.Fatalf("backend %s had %d micro-benchmark failures", backend, failures)
 	}
 }
 
 // runBenchOnce runs one benchmark of the guest in a new sandbox and returns its
 // time for each operation. On failure, detail holds the head of the guest
 // error output.
-func runBenchOnce(b gateBackend, bin, name string) (sample benchSample, detail string, err error) {
+func runBenchOnce(c benchConfig, bin, name string) (sample benchSample, detail string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), benchTimeout)
 	defer cancel()
 	var outTap benchOutputTap
@@ -405,17 +529,14 @@ func runBenchOnce(b gateBackend, bin, name string) (sample benchSample, detail s
 	if name == "shm_sparse_idle" {
 		memLimit = 1 << 30
 	}
-	sb, err := gvx.New(ctx, gvx.Config{
-		Platform:            b.plat,
-		NetworkMode:         gvx.NetModeNone,
-		OCICacheDir:         os.TempDir(),
-		BinaryPath:          bin,
-		Argv:                []string{name},
-		Stdout:              &outTap,
-		Stderr:              &errBuf,
-		Resources:           gvx.Resources{MemoryBytes: memLimit},
-		DisableHostLockdown: true,
-	})
+	cfg := c.gvxConfig()
+	cfg.OCICacheDir = os.TempDir()
+	cfg.BinaryPath = bin
+	cfg.Argv = []string{name}
+	cfg.Stdout = &outTap
+	cfg.Stderr = &errBuf
+	cfg.Resources = gvx.Resources{MemoryBytes: memLimit}
+	sb, err := gvx.New(ctx, cfg)
 	if err != nil {
 		return benchSample{}, "", err
 	}
@@ -457,12 +578,22 @@ func runBenchOnce(b gateBackend, bin, name string) (sample benchSample, detail s
 		cpuPct = 100 * float64(userDur+sysDur) / float64(wallDur)
 	}
 	code, runErr, closeErr := rr.code, rr.runErr, rr.closeErr
+	var diag []string
+	for _, line := range strings.Split(tap.output, "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "MICROBENCH_DIAG "); ok {
+			diag = append(diag, rest)
+		}
+	}
 	fail := func(format string, args ...any) (benchSample, string, error) {
 		head := errBuf.String()
 		if len(head) > 600 {
 			head = head[:600]
 		}
-		return benchSample{}, "\nstderr: " + strings.ReplaceAll(head, "\n", " | "), fmt.Errorf(format, args...)
+		detail := "\nstderr: " + strings.ReplaceAll(head, "\n", " | ")
+		for _, d := range diag {
+			detail += "\ndiag: " + d
+		}
+		return benchSample{}, detail, fmt.Errorf(format, args...)
 	}
 	if runErr != nil {
 		return fail("run: %v", runErr)
@@ -478,6 +609,9 @@ func runBenchOnce(b gateBackend, bin, name string) (sample benchSample, detail s
 		if strings.HasPrefix(line, "MICROBENCH_ERR ") {
 			return fail("%s", line)
 		}
+		if rest, ok := strings.CutPrefix(line, "MICROBENCH_SKIP "); ok {
+			return benchSample{}, "", fmt.Errorf("%w: %s", errBenchSkipped, rest)
+		}
 		if rest, ok := strings.CutPrefix(line, "MICROBENCH "); ok && !strings.HasPrefix(line, "MICROBENCH_") {
 			var r benchLine
 			if err := json.Unmarshal([]byte(rest), &r); err != nil {
@@ -486,7 +620,12 @@ func runBenchOnce(b gateBackend, bin, name string) (sample benchSample, detail s
 			if r.Name != name || r.Iters < 1 || r.TotalNs <= 0 || r.NsPerOp <= 0 {
 				return fail("invalid benchmark record %+v for %q", r, name)
 			}
+			// The host CPU columns must cover the run that the guest timed.
+			if !tap.hasStart || !tap.hasEnd {
+				return fail("result of %q without a MICROBENCH_WINDOW_START line", name)
+			}
 			return benchSample{
+				diag:    diag,
 				iters:   r.Iters,
 				totalNs: r.TotalNs,
 				nsPerOp: r.NsPerOp,

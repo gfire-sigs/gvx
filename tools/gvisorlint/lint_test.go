@@ -116,6 +116,12 @@ func TestVetTool(t *testing.T) {
 			want:    []string{"fixture.go:12:", "invalid field access, mu"},
 		},
 		{name: "checklocks accepts a forced line", fixture: "locks_forced"},
+		{
+			name:    "checkquiesce rejects a go statement in pkg/sentry/iouring",
+			fixture: "quiesce_violation",
+			want:    []string{"fixture.go:9:", "go statement outside a +checkquiesce:wrapper function"},
+		},
+		{name: "checkquiesce accepts a go statement in a wrapper function", fixture: "quiesce_wrapper"},
 		{name: "checklocks accepts held locks and lock preconditions", fixture: "locks_clean"},
 		{name: "checklocks drops a suggestion for an annotation", fixture: "locks_suppressed"},
 		{

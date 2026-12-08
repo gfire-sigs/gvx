@@ -1,0 +1,115 @@
+gvx required-subcase variant of liburing 2.9 test/send-zerocopy.c.
+
+Non-io_uring cause: pkg/netbackend NewLoopbackStack has no IPv6 ::1 route (plain
+connect(2) returns EADDRNOTAVAIL), and pkg/tcpip/transport/internal/network
+rejects UDP MSG_MORE with EINVAL (plain sendto(2) shows it).
+The base test send-zerocopy stays in known-failures.txt for this cause, which stops
+its later subcases. The gate copies test/send-zerocopy.c to test/send-zerocopy-gvx-sub.c,
+applies this patch, and requires send-zerocopy-gvx-sub to pass.
+
+A plain-syscall probe detects the cause. Only when the probe reports it,
+the variant prints a "gvx-skip:" line and skips the IPv6 test_inet_send cases and the UDP cork cases, and
+runs the IPv6-only socket pairs of the basic tests over IPv4.
+Every other subcase and assertion stays unchanged.
+Skip paths: 2. Each path prints one "gvx-skip:" line.
+
+--- a/test/send-zerocopy-gvx-sub.c
++++ b/test/send-zerocopy-gvx-sub.c
+@@ -253,8 +253,55 @@
+ 	}
+ 
+ 	return T_EXIT_PASS;
++}
++
++static int gvx_no_ipv6, gvx_no_udp_cork;
++
++/*
++ * gvx: return 1 when a plain TCP connect(2) to ::1 fails with
++ * EADDRNOTAVAIL because the guest loopback has no IPv6 route.
++ */
++static int gvx_ipv6_loopback_missing(void)
++{
++	struct sockaddr_in6 sa = { };
++	int fd, ret;
++
++	fd = socket(AF_INET6, SOCK_STREAM, 0);
++	if (fd < 0)
++		return 0;
++	sa.sin6_family = AF_INET6;
++	sa.sin6_port = htons(9);
++	inet_pton(AF_INET6, HOSTV6, &sa.sin6_addr);
++	ret = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
++	ret = ret < 0 && errno == EADDRNOTAVAIL;
++	close(fd);
++	return ret;
+ }
+ 
++/* gvx: return 1 when a plain UDP sendto(2) with MSG_MORE fails with EINVAL. */
++static int gvx_udp_more_rejected(void)
++{
++	struct sockaddr_in sa = { };
++	socklen_t len = sizeof(sa);
++	char c = 0;
++	int fd, ret;
++
++	fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0)
++		return 0;
++	sa.sin_family = AF_INET;
++	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) ||
++	    getsockname(fd, (struct sockaddr *)&sa, &len)) {
++		close(fd);
++		return 0;
++	}
++	ret = sendto(fd, &c, 1, MSG_MORE, (struct sockaddr *)&sa, sizeof(sa));
++	ret = ret < 0 && errno == EINVAL;
++	close(fd);
++	return ret;
++}
++
+ static int create_socketpair_ip(struct sockaddr_storage *addr,
+ 				int *sock_client, int *sock_server,
+ 				bool ipv6, bool client_connect,
+@@ -264,6 +311,9 @@
+ 	int family, sock, listen_sock = -1;
+ 	int ret;
+ 
++	if (ipv6 && gvx_no_ipv6)
++		ipv6 = false;
++
+ 	memset(addr, 0, sizeof(*addr));
+ 	if (ipv6) {
+ 		struct sockaddr_in6 *saddr = (struct sockaddr_in6 *)addr;
+@@ -583,6 +633,8 @@
+ 
+ 		if (tcp && !client_connect)
+ 			continue;
++		if (ipv6 && gvx_no_ipv6)
++			continue;
+ 		if (swap_sockets && !tcp)
+ 			continue;
+ #ifndef SO_ZEROCOPY
+@@ -631,6 +683,8 @@
+ 					continue;
+ 			}
+ 			if (tcp && (conf.cork || conf.addr))
++				continue;
++			if (!tcp && conf.cork && gvx_no_udp_cork)
+ 				continue;
+ 			if (conf.mix_register && (!conf.cork || conf.fixed_buf))
+ 				continue;
+@@ -918,6 +972,13 @@
+ 		return T_EXIT_SKIP;
+ 	}
+ 
++	gvx_no_ipv6 = gvx_ipv6_loopback_missing();
++	if (gvx_no_ipv6)
++		printf("gvx-skip: non-io_uring cause (no IPv6 ::1 loopback route, EADDRNOTAVAIL): IPv6 test_inet_send cases; IPv6-only socket pairs use IPv4\n");
++	gvx_no_udp_cork = gvx_udp_more_rejected();
++	if (gvx_no_udp_cork)
++		printf("gvx-skip: non-io_uring cause (UDP MSG_MORE returns EINVAL): UDP cork test_inet_send cases\n");
++
+ 	page_sz = sysconf(_SC_PAGESIZE);
+ 
+ 	len = LARGE_BUF_SIZE;

@@ -36,6 +36,7 @@ PROTECT pkg/oci/**
 PROTECT pkg/netbackend/**
 PROTECT pkg/hostlockdown/**
 PROTECT pkg/sentry/blockdev/**
+PROTECT pkg/sentry/iouring/**
 PROTECT pkg/sentry/platform/whpx/**
 PROTECT pkg/sentry/platform/hvf/**
 PROTECT pkg/sentry/platform/hvcommon/**
@@ -64,8 +65,6 @@ PROTECT pkg/sentry/time/*_windows*
 PROTECT pkg/sentry/time/*_darwin*
 PROTECT pkg/sentry/hostcpu/*_windows*
 PROTECT pkg/sentry/hostcpu/*_darwin*
-PROTECT pkg/sentry/fsimpl/iouringfs/*_windows*
-PROTECT pkg/sentry/fsimpl/iouringfs/*_darwin*
 PROTECT pkg/ring0/*_windows*
 PROTECT pkg/ring0/*_darwin*
 PROTECT pkg/ring0/pagetables/*_windows*

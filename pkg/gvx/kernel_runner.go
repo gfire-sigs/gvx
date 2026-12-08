@@ -36,6 +36,7 @@ import (
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
@@ -326,7 +327,7 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 	mntns.DecRef(sctx)
 	mntnsOwned = false
 
-	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start Sentry kernel")
+	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start Sentry kernel", false)
 }
 
 type hostVDSOCapable interface {
@@ -413,8 +414,9 @@ func (s *Sandbox) clocksForPlatform(clocks sentrytime.Clocks) sentrytime.Clocks 
 // namespace, and VFS registry on top of mf.
 func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.Clocks, hostRAM uint64) (*kernel.Kernel, *kernel.Timekeeper, *auth.Credentials, func(), error) {
 	k := &kernel.Kernel{
-		Platform:  s.plat,
-		AllowSUID: s.cfg.AllowSUID,
+		Platform:       s.plat,
+		AllowSUID:      s.cfg.AllowSUID,
+		IOUringEnabled: s.cfg.IOUring.Enabled,
 	}
 	k.SetMemoryFile(mf)
 	if s.cfg.Resources.MemoryBytes > 0 {
@@ -496,6 +498,16 @@ func (s *Sandbox) applyInitialKernelLimits(k *kernel.Kernel) error {
 		if err := cgroup2fs.SetRootPidsMax(k, s.cfg.Resources.PidsLimit); err != nil {
 			return fmt.Errorf("gvx: apply initial pids limit %d: %w", s.cfg.Resources.PidsLimit, err)
 		}
+	}
+	ioLimits := iouring.Limits{
+		MaxRings:                 s.cfg.IOUring.Limits.MaxRings,
+		MaxInflight:              s.cfg.IOUring.Limits.MaxInflight,
+		MaxWorkers:               s.cfg.IOUring.Limits.MaxWorkers,
+		MaxSQPollRings:           s.cfg.IOUring.Limits.MaxSQPollRings,
+		MaxRegisteredBufferBytes: uint64(s.cfg.IOUring.Limits.MaxRegisteredBufferBytes),
+	}
+	if err := iouring.SetLimits(k, ioLimits); err != nil {
+		return fmt.Errorf("gvx: apply initial io_uring limits: %w", err)
 	}
 	return nil
 }
@@ -654,6 +666,11 @@ func (s *Sandbox) runRestoredKernel(ctx context.Context) (int, error) {
 	if err := s.applyInitialKernelLimits(k); err != nil {
 		return 1, err
 	}
+	if k.IOUringEnabled {
+		if err := iouring.PrepareAfterRestore(ctx, k); err != nil {
+			return 1, fmt.Errorf("gvx: prepare restored io_uring state: %w", err)
+		}
+	}
 	if len(s.cfg.UnixForwards) > 0 {
 		sctx := k.SupervisorContext()
 		root, mntns, err := s.guestRoot(sctx, k)
@@ -670,12 +687,12 @@ func (s *Sandbox) runRestoredKernel(ctx context.Context) (int, error) {
 		defer s.closeUnixForwards()
 	}
 	hostRAM, _ := hostMemory()
-	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start restored Sentry kernel")
+	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start restored Sentry kernel", k.IOUringEnabled)
 }
 
 // executeActiveKernel starts k, attaches the watchdog and memory guard, waits
 // for guest exit or cancellation, and translates the exit status.
-func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg *kernel.ThreadGroup, mf *pgalloc.MemoryFile, hostRAM uint64, startErrPrefix string) (int, error) {
+func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg *kernel.ThreadGroup, mf *pgalloc.MemoryFile, hostRAM uint64, startErrPrefix string, restoredIOUring bool) (int, error) {
 	// The watchdog logs the stacks of a task that stays in the Sentry for a
 	// long time. GVX_DEBUG_LOG shows the log.
 	dog := watchdog.New(k, watchdog.DefaultOpts)
@@ -683,6 +700,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	// Publish activeKernel before k.Start() while holding opMu so guest stdout
 	// never races ahead of control state. Closing kernelStartDone after k.Start()
 	// and dog.Start() keeps sandboxStateString from reporting "running" early.
+	// Mutating RPCs (exec, pause, checkpoint, mounts) wait until startup ends.
 	startErr := func() error {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
@@ -700,8 +718,24 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 		s.kernelStartDone = startDone
 		s.mu.Unlock()
 		s.setActiveKernel(k, dog)
+		if restoredIOUring {
+			// M-6: Park restored tasks at Task.doStop across Kernel.Start so every
+			// task has a live platform context before StartAfterRestore activates
+			// io_uring timers, futexes, armed requests, workers, and SQPOLL.
+			k.Pause()
+		}
 		if err := k.Start(); err != nil {
+			if restoredIOUring {
+				k.Unpause()
+			}
 			return fmt.Errorf("%s: %w", startErrPrefix, err)
+		}
+		if restoredIOUring {
+			if err := iouring.StartAfterRestore(ctx, k); err != nil {
+				k.Unpause()
+				return fmt.Errorf("gvx: start restored io_uring: %w", err)
+			}
+			k.Unpause()
 		}
 		dog.Start()
 		started = true
@@ -716,9 +750,21 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	s.emitEvent("sandbox", "started", nil)
 
 	doneCh := make(chan struct{})
+	cancelDone := make(chan struct{})
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
+			// select picks at random when the kernel exits as ctx ends. An
+			// exited kernel needs no shutdown, so re-check doneCh first.
+			select {
+			case <-doneCh:
+				return
+			default:
+			}
+			s.mu.Lock()
+			s.stopping = true
+			s.mu.Unlock()
 			s.unpauseForShutdown(k, dog)
 			s.abortExtensions()
 			s.closeRPCMounts()
@@ -743,7 +789,9 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	k.WaitExited()
 	s.clearRunningKernel()
 	close(doneCh)
+	<-cancelDone
 	k.Pause()
+	iouring.Shutdown(k.SupervisorContext(), k)
 	s.emitEvent("sandbox", "exited", nil)
 
 	return s.collectKernelExitStatus(ctx, k, tg, &memoryExceeded)
@@ -769,8 +817,10 @@ func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
 	s.mu.Lock()
 	wasPaused := s.userPaused
 	wasQuiesced := s.userPauseQuiesced
+	ioUringPaused := s.userPauseIOUring
 	s.userPaused = false
 	s.userPauseQuiesced = false
+	s.userPauseIOUring = false
 	quiescers := s.saveQuiescersLocked()
 	s.mu.Unlock()
 	if !wasPaused {
@@ -780,6 +830,9 @@ func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
 		for _, q := range quiescers {
 			_ = q.ResumeAfterSave()
 		}
+	}
+	if ioUringPaused {
+		iouring.ResumeAfterSave(k)
 	}
 	if dog != nil {
 		dog.Start()
@@ -824,6 +877,9 @@ func (s *Sandbox) startKernelMemoryGuard(ctx context.Context, k *kernel.Kernel, 
 		kill: func() {
 			memoryExceeded.Store(true)
 			s.emitEvent("resource", "oom", nil)
+			s.mu.Lock()
+			s.stopping = true
+			s.mu.Unlock()
 			s.unpauseForShutdown(k, dog)
 			_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
 		},

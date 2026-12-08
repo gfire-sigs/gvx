@@ -1,0 +1,24 @@
+gvx skip patch for liburing 2.9 test/rsrc_tags.c.
+
+Refused feature: IORING_SETUP_IOPOLL, docs/components/io-uring.md
+Section 11.7 row "IOPOLL, HYBRID_IOPOLL".
+
+When io_uring_queue_init with IORING_SETUP_IOPOLL returns -EINVAL, the
+patched test prints a "gvx-skip:" line, skips the IOPOLL ring of test_files,
+and runs the remaining subcases. Every assertion of a supported subcase
+stays unchanged.
+Skip paths: 1. Each path prints one "gvx-skip:" line.
+
+--- a/test/rsrc_tags.c
++++ b/test/rsrc_tags.c
+@@ -332,6 +332,10 @@
+ 		return 1;
+ 
+ 	ret = io_uring_queue_init(1, &ring, ring_flags);
++	if (ret == -EINVAL && (ring_flags & IORING_SETUP_IOPOLL)) {
++		printf("gvx-skip: IORING_SETUP_IOPOLL refused (Section 11.7): test_files(IORING_SETUP_IOPOLL)\n");
++		return 0;
++	}
+ 	if (ret) {
+ 		printf("ring setup failed\n");
+ 		return 1;

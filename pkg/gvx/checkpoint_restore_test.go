@@ -33,6 +33,7 @@ import (
 	"z.gfire.dev/gvx/internal/systraptest"
 	"z.gfire.dev/gvx/internal/testelf"
 	"z.gfire.dev/gvx/internal/testimage"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 )
 
 func requireCheckpointGuestBackend(t *testing.T) {
@@ -620,6 +621,104 @@ func TestRestoreManifestValidationRejectsMismatch(t *testing.T) {
 			t.Fatalf("Restore error = %v, want ErrCheckpointManifest with unsupported version", rErr)
 		}
 	})
+}
+
+func TestRestoreIOUringConfigAgreementAndLimits(t *testing.T) {
+	cacheDir := t.TempDir()
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("BuildGuestCatELF64: %v", err)
+	}
+	layer, err := testimage.Tar(testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755})
+	if err != nil {
+		t.Fatalf("testimage.Tar: %v", err)
+	}
+
+	checkpointOne := func(t *testing.T, enabled bool) string {
+		t.Helper()
+		ckptDir := filepath.Join(t.TempDir(), "bundle")
+		stdinR, stdinW := net.Pipe()
+		defer stdinR.Close()
+		defer stdinW.Close()
+
+		stdout := newNotifyBuffer()
+		var stderr syncBuffer
+		cfg := newCheckpointTestConfig(t, cacheDir)
+		cfg.OCILayerTars = [][]byte{layer}
+		cfg.CheckpointDir = ckptDir
+		cfg.IOUring = IOUringConfig{Enabled: enabled}
+		cfg.Argv = []string{"/bin/cat", "/etc/hostname", "/proc/self/fd/0"}
+		cfg.Stdin = stdinR
+		cfg.Stdout = stdout
+		cfg.Stderr = &stderr
+
+		sb, err := New(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("New(enabled=%v): %v", enabled, err)
+		}
+		defer sb.Close()
+
+		runCh := make(chan error, 1)
+		go func() {
+			_, rErr := sb.Run(context.Background())
+			runCh <- rErr
+		}()
+		// Wait until cat has written /etc/hostname and is blocked on stdin.
+		stdout.waitForSubstring(t, "\n", 15*time.Second)
+
+		if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: false}); err != nil {
+			t.Fatalf("Checkpoint(enabled=%v): %v", enabled, err)
+		}
+		if rErr := <-runCh; rErr != nil {
+			t.Fatalf("Run(enabled=%v): %v (stderr=%q)", enabled, rErr, stderr.String())
+		}
+		if err := sb.Close(); err != nil {
+			t.Fatalf("Close(enabled=%v): %v", enabled, err)
+		}
+		return ckptDir
+	}
+
+	// 1. Checkpointed with Enabled=false, restored with Enabled=true -> ErrInvalidConfig.
+	ckptDisabled := checkpointOne(t, false)
+	cfgMismatchTrue := newCheckpointTestConfig(t, cacheDir)
+	cfgMismatchTrue.OCILayerTars = [][]byte{layer}
+	cfgMismatchTrue.IOUring = IOUringConfig{Enabled: true}
+	if _, err := Restore(context.Background(), cfgMismatchTrue, RestoreOptions{Dir: ckptDisabled}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Restore(ckpt=false, cfg=true) err = %v, want ErrInvalidConfig", err)
+	}
+
+	// 2. Checkpointed with Enabled=true, restored with Enabled=false -> ErrInvalidConfig.
+	ckptEnabled := checkpointOne(t, true)
+	cfgMismatchFalse := newCheckpointTestConfig(t, cacheDir)
+	cfgMismatchFalse.OCILayerTars = [][]byte{layer}
+	cfgMismatchFalse.IOUring = IOUringConfig{Enabled: false}
+	if _, err := Restore(context.Background(), cfgMismatchFalse, RestoreOptions{Dir: ckptEnabled}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Restore(ckpt=true, cfg=false) err = %v, want ErrInvalidConfig", err)
+	}
+
+	// 3. Matching Enabled=true succeeds and applies the restore config's IOUring.Limits.
+	cfgMatch := newCheckpointTestConfig(t, cacheDir)
+	cfgMatch.OCILayerTars = [][]byte{layer}
+	cfgMatch.Stdin = strings.NewReader("ok\n")
+	cfgMatch.IOUring = IOUringConfig{
+		Enabled: true,
+		Limits: IOUringLimits{
+			MaxRings:   7,
+			MaxWorkers: 5,
+		},
+	}
+	restoredSB, err := Restore(context.Background(), cfgMatch, RestoreOptions{Dir: ckptEnabled})
+	if err != nil {
+		t.Fatalf("Restore(ckpt=true, cfg=true): %v", err)
+	}
+	defer restoredSB.Close()
+	if err := restoredSB.applyInitialKernelLimits(restoredSB.restoredKernel); err != nil {
+		t.Fatalf("applyInitialKernelLimits: %v", err)
+	}
+	gotLim := iouring.LimitsOf(restoredSB.restoredKernel)
+	if gotLim.MaxRings != 7 || gotLim.MaxWorkers != 5 {
+		t.Fatalf("restored Limits = %+v, want MaxRings=7 MaxWorkers=5", gotLim)
+	}
 }
 
 // failedCheckpointCase describes one Checkpoint call that fails after

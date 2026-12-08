@@ -752,3 +752,65 @@ func TestSandboxCPULimitEnforcesLiveUpdatesAndIsolation(t *testing.T) {
 		t.Fatal("kA.cpuBandwidthLimited() = true after clearing sandbox CPU limit")
 	}
 }
+
+type fakeBandwidthCgroup struct {
+	Cgroup2
+	bw *CPUBandwidth
+}
+
+func (f fakeBandwidthCgroup) CPUBandwidth() *CPUBandwidth { return f.bw }
+
+// TestClearSpuriousInterruptScopesThrottleToTask verifies that a CPU bandwidth
+// throttle in an unrelated cgroup does not prevent ClearSpuriousInterrupt from
+// clearing a synthetic interrupt on an unthrottled task, while a throttle on
+// the task's own cgroup, ancestor cgroup, or sandbox root preserves it.
+func TestClearSpuriousInterruptScopesThrottleToTask(t *testing.T) {
+	var clock fakeBandwidthClock
+	k := &Kernel{}
+
+	bwA := newCPUBandwidth(nil, clock.clock())
+	bwA.SetLimits(k, 30*time.Millisecond, period)
+	t.Cleanup(func() { bwA.SetLimits(k, -1, period) })
+
+	bwChild := newCPUBandwidth(bwA, clock.clock())
+	bwB := newCPUBandwidth(nil, clock.clock())
+
+	ran(&clock, bwA, 45*ms)
+	if !bwA.Throttled() {
+		t.Fatal("bwA not throttled after exceeding quota")
+	}
+
+	taskA := &Task{k: k, interruptChan: make(chan struct{}, 1)}
+	taskA.SetCgroup2(fakeBandwidthCgroup{bw: bwA})
+	taskChild := &Task{k: k, interruptChan: make(chan struct{}, 1)}
+	taskChild.SetCgroup2(fakeBandwidthCgroup{bw: bwChild})
+	taskB := &Task{k: k, interruptChan: make(chan struct{}, 1)}
+	taskB.SetCgroup2(fakeBandwidthCgroup{bw: bwB})
+	taskNone := &Task{k: k, interruptChan: make(chan struct{}, 1)}
+
+	if !taskA.hasPendingRealInterrupt() {
+		t.Error("throttled taskA reports hasPendingRealInterrupt() = false")
+	}
+	if !taskChild.hasPendingRealInterrupt() {
+		t.Error("taskChild under throttled ancestor reports hasPendingRealInterrupt() = false")
+	}
+	if taskB.hasPendingRealInterrupt() {
+		t.Error("unthrottled taskB reports hasPendingRealInterrupt() = true due to sibling cgroup throttle")
+	}
+	if taskNone.hasPendingRealInterrupt() {
+		t.Error("taskNone without cgroup reports hasPendingRealInterrupt() = true due to unrelated cgroup throttle")
+	}
+
+	// Sandbox root throttle applies to every task in k.
+	rootBW := newCPUBandwidth(nil, clock.clock())
+	rootBW.SetLimits(k, 20*time.Millisecond, period)
+	bandwidthCountersOf(k).sandboxRoot.Store(rootBW)
+	t.Cleanup(func() {
+		bandwidthCountersOf(k).sandboxRoot.Store(nil)
+		rootBW.SetLimits(k, -1, period)
+	})
+	ran(&clock, rootBW, 35*ms)
+	if !taskB.hasPendingRealInterrupt() {
+		t.Error("taskB reports hasPendingRealInterrupt() = false while sandbox root is throttled")
+	}
+}

@@ -250,6 +250,29 @@ func TestRunFlagsAllowUnconfinedSystrapIsOptIn(t *testing.T) {
 	}
 }
 
+func TestRunFlagsIOUringIsOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"default", []string{"-image=x"}, false},
+		{"single dash", []string{"-io-uring", "-image=x"}, true},
+		{"double dash", []string{"--io-uring", "-image=x"}, true},
+		{"explicit false", []string{"--io-uring=false", "-image=x"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, _, done, stderr := parse(t, tc.args...)
+			if done {
+				t.Fatalf("parseRunArgs ended the command: %s", stderr)
+			}
+			if rc.cfg.IOUring.Enabled != tc.want {
+				t.Errorf("IOUring.Enabled = %v, want %v", rc.cfg.IOUring.Enabled, tc.want)
+			}
+		})
+	}
+}
+
 func TestRunFlagsOverlayMount(t *testing.T) {
 	rc, _, done, stderr := parse(t,
 		"--mount", "type=overlay,src=base-vol,upper=branch-a,dst=/mnt/persist",

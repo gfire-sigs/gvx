@@ -67,6 +67,11 @@ CI sets some of these variables to select and shape test suites. The others are 
 | `GVX_E2E_BENCH` | `1` runs `TestE2EMicroBench`. | Skip | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_BENCH_REPEAT` | Repetitions of each micro-benchmark. A value below `1` fails the test. | `3` | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_BENCH_ONLY` | Comma-separated names of the micro-benchmarks to run. | All | `e2e/microbench_e2e_test.go` |
+| `GVX_E2E_BENCH_IOURING` | `off`, `on`, or `both` selects the `io_uring` configurations of `TestE2EMicroBench`. | `both` | `e2e/microbench_e2e_test.go` |
+| `GVX_E2E_LIBURING` | `1` runs the liburing conformance gate `TestE2ELiburingConformance`. | Skip | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_VERSION` | liburing release tag that the gate builds. | `2.9` | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_TESTS` | Comma-separated liburing tests that the gate runs. | All listed tests | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_CACHE_DIR` | Cache directory for the liburing source and build. | Shared temporary directory | `e2e/iouring_liburing_e2e_test.go` |
 | `GVX_E2E_THROUGHPUT_MIB` | Size of each transfer in MiB. A value runs `TestE2ENATThroughput`. | Skip | `e2e/nat_throughput_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE` | `1` runs the Sonobuoy conformance tests (15 minutes or longer). | Skip | `e2e/k3s_conformance_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE_FOCUS` | Replaces the focus expression of the Services conformance test. The minimum passed count becomes `1`. | `\[sig-network\] Services.*\[Conformance\]`, at least 10 passed | `e2e/k3s_conformance_e2e_test.go` |
@@ -107,6 +112,7 @@ These gates run in `ext/e2e/` and pull images of roughly 1 GB. Consult [`compone
 | `GVX_PROBE_LAYOUT` | Enables the stub layout measurement. The value is the stub count. | Skip | `pkg/sentry/platform/systrap/probe_layout_windows_test.go` |
 | `GVX_PROBE_BRINGUP` | Enables the stub bring-up measurement. The value is the number of requests. | Skip | `pkg/sentry/platform/systrap/probe_bringup_windows_test.go` |
 | `GVX_SLOT_STRESS_SECONDS` | Duration for the Windows `systrap` fast-path slot stress test. A positive value overrides the default. | `3` seconds | `pkg/sentry/platform/systrap/fastisland_reclaim_windows_test.go` |
+| `GVX_IOURING_PATH_ROOT` | Parent directory for the temporary directories of the `iouringprobe` path tests. | `os.TempDir()` | `internal/acceptprog/iouringprobe/path.go` |
 
 [`systrap-windows.md`](systrap-windows.md#11-reproduction-procedures) shows the commands that use the two probes.
 
