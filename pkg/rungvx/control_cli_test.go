@@ -473,6 +473,63 @@ func startMockCLIServer(t *testing.T, caps []string, fn func(ctx context.Context
 	return ep
 }
 
+// TestServeRPCFSCreateObeysOTrunc verifies that serveRPCFSRequest handles
+// create flags safely: O_TRUNC truncates an existing regular file only when
+// O_EXCL is absent, O_EXCL|O_TRUNC fails with EEXIST without truncating, and
+// symlinks are rejected with ELOOP without truncating their targets.
+func TestServeRPCFSCreateObeysOTrunc(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, tc := range []struct {
+		name      string
+		flags     uint32
+		wantErrno int
+		wantSize  int64
+	}{
+		{name: "keep.txt", wantSize: 4},
+		{name: "trunc.txt", flags: control.LinuxOTrunc, wantSize: 0},
+		{name: "excl.txt", flags: control.LinuxOExcl | control.LinuxOTrunc, wantErrno: control.LinuxEEXIST, wantSize: 4},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, tc.name), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resp := serveRPCFSRequest(root, false, 1024, control.RPCFSRequest{Op: "create", Path: "/" + tc.name, Mode: 0o644, Flags: tc.flags})
+		if resp.Errno != tc.wantErrno {
+			t.Fatalf("create %s flags %#o errno = %d, want %d", tc.name, tc.flags, resp.Errno, tc.wantErrno)
+		}
+		if tc.wantErrno == 0 {
+			if resp.Entry == nil || resp.Entry.Size != tc.wantSize {
+				t.Fatalf("create %s flags %#o entry = %+v, want size %d", tc.name, tc.flags, resp.Entry, tc.wantSize)
+			}
+		}
+		st, err := os.Stat(filepath.Join(dir, tc.name))
+		if err != nil || st.Size() != tc.wantSize {
+			t.Fatalf("host %s after create = (%v, %v), want size %d", tc.name, st, err, tc.wantSize)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		const targetBody = "do-not-truncate"
+		if err := os.WriteFile(filepath.Join(dir, "target.txt"), []byte(targetBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("target.txt", filepath.Join(dir, "goodlink")); err != nil {
+			t.Fatal(err)
+		}
+		resp := serveRPCFSRequest(root, false, 1024, control.RPCFSRequest{Op: "create", Path: "/goodlink", Mode: 0o644, Flags: control.LinuxOTrunc})
+		if resp.Errno != control.LinuxELOOP {
+			t.Fatalf("create /goodlink with O_TRUNC errno = %d, want LinuxELOOP (%d)", resp.Errno, control.LinuxELOOP)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "target.txt")); err != nil || string(got) != targetBody {
+			t.Fatalf("target.txt after symlink create = (%q, %v), want intact %q", got, err, targetBody)
+		}
+	}
+}
+
 func TestCPHostToGuestEarlyRejectionLargeUploadNoDeadlock(t *testing.T) {
 	ep := startMockCLIServer(t, []string{control.CapFSExport, control.CapFSImport}, func(_ context.Context, stream *control.Stream, req control.RequestEnvelope) error {
 		if req.Method == control.MethodFSStat {
