@@ -659,7 +659,7 @@ func (l *pauseAfterFirstDataListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &pauseAfterFirstDataConn{Conn: nc, parent: l}, nil
+	return &pauseAfterFirstDataConn{Conn: nc, parent: l, closed: make(chan struct{})}, nil
 }
 
 func (l *pauseAfterFirstDataListener) unblock() {
@@ -671,6 +671,15 @@ type pauseAfterFirstDataConn struct {
 	parent     *pauseAfterFirstDataListener
 	sawDataHdr atomic.Bool
 	paused     atomic.Bool
+	closeOnce  sync.Once
+	closed     chan struct{}
+}
+
+// Close also releases a write paused in this connection, as closing a socket
+// fails a write that blocks on a full send buffer.
+func (c *pauseAfterFirstDataConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }
 
 func (c *pauseAfterFirstDataConn) Write(p []byte) (int, error) {
@@ -686,9 +695,129 @@ func (c *pauseAfterFirstDataConn) Write(p []byte) (int, error) {
 	// tar header) so Close runs after the client receives a complete frame.
 	if c.sawDataHdr.Load() && c.paused.CompareAndSwap(false, true) {
 		c.parent.enterOnce.Do(func() { close(c.parent.entered) })
-		<-c.parent.release
+		select {
+		case <-c.parent.release:
+		case <-c.closed:
+			return n, net.ErrClosed
+		}
 	}
 	return n, nil
+}
+
+// TestControlCheckpointStreamStallCloseRetryWithoutExtensions stalls a control
+// CheckpointStream(LeaveRunning=false) of a sandbox without extensions after
+// the first tar data frame. The stalled handler holds ckptMu, so the first
+// Close times out. That Close must still begin closing the control endpoints:
+// it fails the stalled write, the handler releases ckptMu, and a retried Close
+// succeeds without any release of the stall.
+func TestControlCheckpointStreamStallCloseRetryWithoutExtensions(t *testing.T) {
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("BuildGuestCatELF64: %v", err)
+	}
+	layer, err := testimage.Tar(testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755})
+	if err != nil {
+		t.Fatalf("testimage.Tar: %v", err)
+	}
+	hostDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDir, "ready.txt"), []byte("ready\n"), 0o600); err != nil {
+		t.Fatalf("write ready.txt: %v", err)
+	}
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	pauseLn := newPauseAfterFirstDataListener(rawLn)
+
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+	var stderr syncBuffer
+
+	cfg := newCheckpointTestConfig(t, t.TempDir())
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.Mounts = []Mount{{Kind: MountBind, HostPath: hostDir, GuestPath: "/mnt/host"}}
+	cfg.Argv = []string{"/bin/cat", "/mnt/host/ready.txt", "/proc/self/fd/0"}
+	cfg.Stdin = stdinR
+	cfg.Stdout = stdout
+	cfg.Stderr = &stderr
+	cfg.ControlListener = pauseLn
+	cfg.ControlToken = "test-ctrl-stall-token"
+
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sb.extStopTimeout = 500 * time.Millisecond
+
+	ctrlCtx, cancelCtrl := context.WithCancel(context.Background())
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runCh := make(chan error, 1)
+	ctrlDone := make(chan error, 1)
+	t.Cleanup(func() {
+		pauseLn.unblock()
+		cancelCtrl()
+		cancelRun()
+		sb.mu.Lock()
+		sb.extStopTimeout = 10 * time.Second
+		sb.mu.Unlock()
+		_ = sb.Close()
+	})
+
+	go func() { ctrlDone <- sb.ServeControl(ctrlCtx) }()
+	go func() {
+		_, rErr := sb.Run(runCtx)
+		runCh <- rErr
+	}()
+	stdout.waitForSubstring(t, "ready\n", 15*time.Second)
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	client, err := control.Dial(dialCtx, control.DialOptions{
+		Endpoint: "tcp://" + rawLn.Addr().String(),
+		Token:    cfg.ControlToken,
+	})
+	if err != nil {
+		t.Fatalf("control.Dial: %v", err)
+	}
+	defer client.Close()
+	st, err := client.OpenStream(context.Background(), control.MethodCheckpointStream, control.CheckpointStreamRequest{
+		LeaveRunning: false,
+	})
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+	var resp control.CheckpointStreamResponse
+	if err := st.WaitResponse(context.Background(), &resp); err != nil {
+		t.Fatalf("WaitResponse: %v", err)
+	}
+	go func() { _, _ = io.Copy(io.Discard, st.ChannelReader(context.Background(), control.ChannelGeneric)) }()
+	select {
+	case <-pauseLn.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for first checkpoint tar data frame")
+	}
+
+	if err := sb.Close(); err == nil || !strings.Contains(err.Error(), "did not exit within") {
+		t.Fatalf("first Close = %v, want stop timeout error", err)
+	}
+	// The stall stays in place. Only the endpoint close of the first Close
+	// can end the stalled write.
+	sb.mu.Lock()
+	sb.extStopTimeout = 10 * time.Second
+	sb.mu.Unlock()
+	if err := sb.Close(); err != nil {
+		t.Fatalf("retry Close with the stream still stalled: %v", err)
+	}
+	select {
+	case <-runCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after retry Close")
+	}
+	cancelCtrl()
+	<-ctrlDone
 }
 
 // TestControlCheckpointStreamAbortPropagatesCancelErrorToClient aborts an
