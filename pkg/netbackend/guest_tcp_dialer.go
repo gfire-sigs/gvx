@@ -219,9 +219,9 @@ func (c *GuestTCPConn) enter(end bool) (guestStream, bool) {
 	return c.stream, true
 }
 
-// Read implements net.Conn.Read. When a local Close or Drain unblocks a
-// gonet.TCPConn.Read, gonet returns io.EOF; Read translates that to
-// net.ErrClosed so relay loops abort rather than treating it as a peer FIN.
+// Read implements net.Conn.Read. A local Close or Drain makes
+// gonet.TCPConn.Read return io.EOF. Read translates that to net.ErrClosed so
+// relays do not mistake it for a peer FIN.
 func (c *GuestTCPConn) Read(p []byte) (int, error) {
 	conn, ok := c.enter(false)
 	if !ok {

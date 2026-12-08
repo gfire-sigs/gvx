@@ -492,7 +492,7 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 	}()
 	go func() {
 		defer wg.Done()
-		w := stream.ChannelWriter(flowCtx, control.ChannelGeneric, false)
+		w := stream.ChannelWriter(copyCtx, control.ChannelGeneric, false)
 		_, _ = s.bandwidth.Copy(copyCtx, netbackend.BandwidthTX, w, guestConn)
 		_ = w.Close()
 	}()

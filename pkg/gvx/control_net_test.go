@@ -200,10 +200,9 @@ func TestNetDialRefusedByCheckpointDrainIsBusy(t *testing.T) {
 	dialGuestEcho(ctx, t, rs.client, guestStack(rs.sb), 18084)
 }
 
-// TestCheckpointStreamLeaveRunningExitDoesNotClobberLaterDrain verifies that
-// once a leave-running CheckpointStream unlocks ckptMu to transfer its bundle,
-// finishing the transfer does not call guestTCP.Resume and clear a subsequent
-// checkpoint's drain.
+// TestCheckpointStreamLeaveRunningExitDoesNotClobberLaterDrain verifies that a
+// leave-running CheckpointStream finishing its transfer does not call
+// guestTCP.Resume and clear a later checkpoint drain.
 func TestCheckpointStreamLeaveRunningExitDoesNotClobberLaterDrain(t *testing.T) {
 	cacheDir, regURL, imgRef := buildControlTestImage(t)
 	rs := startControlTestSandbox(t, Config{
@@ -261,8 +260,8 @@ func TestCheckpointStreamLeaveRunningExitDoesNotClobberLaterDrain(t *testing.T) 
 }
 
 // TestCheckpointShapedNetDialDoesNotStallSubsequentRX verifies that draining a
-// net.dial tunnel parked in the shared RX bandwidth shaper cancels its RX pump
-// immediately so a follow-up tunnel is not delayed behind the drained bytes.
+// shaped net.dial tunnel cancels its RX pump so later tunnels do not wait
+// behind drained bytes.
 func TestCheckpointShapedNetDialDoesNotStallSubsequentRX(t *testing.T) {
 	cacheDir, regURL, imgRef := buildControlTestImage(t)
 	rs := startControlTestSandbox(t, Config{
@@ -299,6 +298,65 @@ func TestCheckpointShapedNetDialDoesNotStallSubsequentRX(t *testing.T) {
 	}
 }
 
+// TestCheckpointShapedNetDialDoesNotStallSubsequentTX verifies that draining a
+// shaped net.dial tunnel cancels its TX pump so later tunnels do not wait
+// behind drained bytes.
+func TestCheckpointShapedNetDialDoesNotStallSubsequentTX(t *testing.T) {
+	cacheDir, regURL, imgRef := buildControlTestImage(t)
+	rs := startControlTestSandbox(t, Config{
+		Name:             "net-dial-shaped-tx",
+		OCIImage:         imgRef,
+		OCICacheDir:      cacheDir,
+		RegistryBaseURL:  regURL,
+		NetworkMode:      NetModeNAT,
+		CheckpointDir:    t.TempDir(),
+		NetworkBandwidth: netbackend.BandwidthRates{TXBPS: 8000},
+	})
+	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	st := guestStack(rs.sb)
+
+	tunnel1, guest1 := dialGuestEcho(ctx, t, rs.client, st, 18090)
+	payload := make([]byte, 64<<10)
+	if _, err := guest1.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	// Drain any initial burst credit until the TX pump parks in the shaper.
+	buf := make([]byte, 4096)
+	var received int
+	for {
+		rctx, rcancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		n, err := tunnel1.ReadData(rctx, control.ChannelGeneric, buf)
+		rcancel()
+		received += n
+		if errors.Is(err, context.DeadlineExceeded) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tunnel1 read under TX limit after %d bytes: %v", received, err)
+		}
+		if received >= len(payload) {
+			t.Fatalf("tunnel1 received all %d bytes without hitting TX limit", received)
+		}
+	}
+
+	if err := rs.sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: true}); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	fastCtx, fastCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer fastCancel()
+	tunnel2, guest2 := dialGuestEcho(fastCtx, t, rs.client, st, 18091)
+	if _, err := guest2.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	var got [2]byte
+	if _, err := io.ReadFull(tunnel2.ChannelReader(fastCtx, control.ChannelGeneric), got[:]); err != nil || string(got[:]) != "ok" {
+		t.Fatalf("tunnel2 TX after drained shaped tunnel = %q, %v; want ok", got, err)
+	}
+}
+
 func TestCheckpointGuestTCPDrainTimeoutIsBusy(t *testing.T) {
 	err := fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, context.DeadlineExceeded)
 	if got := mapControlErr(err); !control.IsCode(got, control.CodeBusy) {
@@ -312,10 +370,9 @@ func TestCheckpointPublishedUDPActiveIsBusy(t *testing.T) {
 	}
 }
 
-// TestCheckpointIgnoresStalledNetDialClient stops reading the control socket of
-// a tunnel client after the guest filled the tunnel, so the relay blocks in a
-// socket write that has no deadline. The checkpoint must not wait for it, and
-// must still end the tunnel.
+// TestCheckpointIgnoresStalledNetDialClient stops reading a tunnel client's
+// control socket after the guest fills the tunnel. The relay blocks without a
+// write deadline, yet checkpoint must still finish and end the tunnel.
 func TestCheckpointIgnoresStalledNetDialClient(t *testing.T) {
 	cacheDir, regURL, imgRef := buildControlTestImage(t)
 	rs := startControlTestSandbox(t, Config{

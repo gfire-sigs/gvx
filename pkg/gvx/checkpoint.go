@@ -828,6 +828,10 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 			s.mu.Unlock()
 			alreadyPaused = false
 		}
+		if guestTCPDrained {
+			guestTCPDrained = false
+			s.guestTCP.Resume()
+		}
 		if quiescedHere {
 			for _, q := range quiescers {
 				if err := q.ResumeAfterSave(); err != nil {
@@ -847,10 +851,6 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 				dog.Start()
 			}
 			k.Unpause()
-		}
-		if guestTCPDrained {
-			guestTCPDrained = false
-			s.guestTCP.Resume()
 		}
 		k.OnCheckpointAttempt(retErr)
 	}()
@@ -1163,6 +1163,10 @@ func (s *Sandbox) checkpointStreamRun(
 			s.mu.Unlock()
 			alreadyPaused = false
 		}
+		if guestTCPDrained {
+			guestTCPDrained = false
+			s.guestTCP.Resume()
+		}
 		if quiescedHere {
 			for _, q := range quiescers {
 				if rErr := q.ResumeAfterSave(); rErr != nil {
@@ -1182,10 +1186,6 @@ func (s *Sandbox) checkpointStreamRun(
 				dog.Start()
 			}
 			k.Unpause()
-		}
-		if guestTCPDrained {
-			guestTCPDrained = false
-			s.guestTCP.Resume()
 		}
 		k.OnCheckpointAttempt(err)
 		return err

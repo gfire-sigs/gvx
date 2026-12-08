@@ -353,9 +353,10 @@ func TestPortForwarderUDPSessionLimit(t *testing.T) {
 		t.Fatalf("guest received %q, want the probe only: the third client is over the limit", got.payload)
 	}
 }
+
 func TestPortForwarderHasOpenUDPSessions(t *testing.T) {
 	s := newForwardStack(t)
-	tv, err := (tuning.Values{}).WithDuration(tuning.UDPIdleTimeout, 150*time.Millisecond)
+	tv, err := (tuning.Values{}).WithDuration(tuning.UDPIdleTimeout, 300*time.Millisecond)
 	if err != nil {
 		t.Fatalf("WithDuration: %v", err)
 	}

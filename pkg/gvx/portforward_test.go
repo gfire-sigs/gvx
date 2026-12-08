@@ -290,15 +290,14 @@ func TestCheckpointEndsIdlePublishedTCPConnection(t *testing.T) {
 	connect(published[1])
 }
 
-// TestCheckpointFailsWithIdlePublishedUDPSession records a limit of the
-// checkpoint drain. The drain ends guest TCP relays only, so Checkpoint
-// refuses while a published UDP session is open, leaves prior checkpoint files
-// and open TCP tunnels intact, returns BUSY over control RPC, and succeeds
-// after net.udp.idle_timeout expires.
+// TestCheckpointFailsWithIdlePublishedUDPSession verifies the checkpoint drain
+// boundary for published UDP. Checkpoint refuses while a UDP session is open,
+// keeps prior files and TCP tunnels intact, returns BUSY, and succeeds once
+// net.udp.idle_timeout expires.
 func TestCheckpointFailsWithIdlePublishedUDPSession(t *testing.T) {
 	cacheDir, regURL, imgRef := buildControlTestImage(t)
 	ckptDir := t.TempDir()
-	tv, err := (tuning.Values{}).WithDuration(tuning.UDPIdleTimeout, 300*time.Millisecond)
+	tv, err := (tuning.Values{}).WithDuration(tuning.UDPIdleTimeout, 500*time.Millisecond)
 	if err != nil {
 		t.Fatalf("WithDuration: %v", err)
 	}

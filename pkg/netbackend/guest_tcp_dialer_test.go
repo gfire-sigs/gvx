@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -190,16 +191,23 @@ func TestGuestTCPDrainTieWithCanceledContextKeepsDraining(t *testing.T) {
 			}()
 			synctest.Wait()
 
-			ctx, cancel := context.WithCancel(t.Context())
-			drained := make(chan error, 1)
-			go func() { drained <- d.Drain(ctx) }()
-			synctest.Wait()
-
-			// Release the call and cancel ctx together so select hits ctx.Done().
-			close(s.release)
-			<-readDone
-			cancel()
-			if err := <-drained; err != nil {
+			baseCtx, cancel := context.WithCancel(t.Context())
+			var once sync.Once
+			// When Drain evaluates ctx.Done() for its select, finish the sole
+			// in-flight call and cancel baseCtx so both select cases are ready.
+			// Over 64 runs, select chooses ctx.Done() roughly half the time and
+			// must recheck d.calls == 0 under d.mu instead of clearing draining.
+			ctx := releaseOnDoneCtx{
+				Context: baseCtx,
+				onDone: func() {
+					once.Do(func() {
+						close(s.release)
+						<-readDone
+						cancel()
+					})
+				},
+			}
+			if err := d.Drain(ctx); err != nil {
 				t.Fatalf("Drain when calls reached 0 at cancel = %v; want nil", err)
 			}
 			// Because Drain returned nil, draining must remain set until Resume.
@@ -209,6 +217,16 @@ func TestGuestTCPDrainTieWithCanceledContextKeepsDraining(t *testing.T) {
 			d.Resume()
 		}
 	})
+}
+
+type releaseOnDoneCtx struct {
+	context.Context
+	onDone func()
+}
+
+func (c releaseOnDoneCtx) Done() <-chan struct{} {
+	c.onDone()
+	return c.Context.Done()
 }
 
 // requireDrainWaits runs call, which waits until release closes, and fails t
