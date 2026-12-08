@@ -166,6 +166,10 @@ type PacketBuffer struct {
 	// safely skipped.
 	RXChecksumValidated bool
 
+	// LocalUDPPortUnreachable records an inline IPv4 UDP rejection on the
+	// original outgoing packet. It does not propagate to copies.
+	LocalUDPPortUnreachable bool `state:"nosave"`
+
 	// GROSegmentSize is the payload size of the TCP segments that GRO
 	// coalesced into an incoming packet, or zero.
 	GROSegmentSize uint16

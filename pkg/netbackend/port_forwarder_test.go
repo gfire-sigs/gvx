@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
+	"z.gfire.dev/gvx/pkg/tcpip/link/channel"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
@@ -209,6 +211,13 @@ func TestPortForwarderUDPBandwidthKeepsEstablishedSession(t *testing.T) {
 	}
 
 	first := exchange("before")
+	loopbackAddr := guestLoopbackAddr(5300)
+	loopback, err := gonet.DialUDP(s, &loopbackAddr, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("bind competing loopback listener: %v", err)
+	}
+	t.Cleanup(func() { _ = loopback.Close() })
+
 	shaper.SetRates(BandwidthRates{TXBPS: 8_000_000, RXBPS: 8_000_000})
 	next := exchange("after")
 	if next.from != first.from {
@@ -254,6 +263,298 @@ func TestPortForwarderUDPSessionExpiresWhenIdle(t *testing.T) {
 	}
 	if got := recvFrom(t, client); got != "two#0" {
 		t.Fatalf("reply after expiry = %q, want two#0", got)
+	}
+}
+
+func TestPortForwarderUDPLateLoopbackListener(t *testing.T) {
+	const (
+		guestPort     = 12439
+		packetTimeout = 2 * time.Second
+	)
+	s := newForwardStack(t)
+	pf, hostAddr := preBoundUDPForward(t, guestPort)
+	pf.Start(s)
+
+	send := func(client *net.UDPConn, payload string) {
+		t.Helper()
+		if err := client.SetWriteDeadline(time.Now().Add(packetTimeout)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.WriteToUDP([]byte(payload), hostAddr); err != nil {
+			t.Fatalf("send %q from %s: %v", payload, client.LocalAddr(), err)
+		}
+	}
+
+	original := newClientSocket(t)
+	unknownPorts := s.Stats().UDP.UnknownPortErrors
+	beforeProbe := unknownPorts.Value()
+	send(original, "before-listen")
+
+	// This is the only datagram on the stack. Wait for guest demux to reject
+	// it so binding the listener cannot race with its dispatch.
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.Now().Add(packetTimeout)
+	for unknownPorts.Value() == beforeProbe {
+		if time.Now().After(deadline) {
+			t.Fatalf("guest stack did not reject the pre-listener probe from %s", original.LocalAddr())
+		}
+		<-tick.C
+	}
+
+	addr := guestLoopbackAddr(guestPort)
+	listener, err := gonet.DialUDP(s, &addr, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("bind guest loopback UDP port %d: %v", guestPort, err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	var buf [64]byte
+	for _, probe := range []struct {
+		client  *net.UDPConn
+		payload string
+	}{
+		{newClientSocket(t), "fresh-client"},
+		{original, "original-client"},
+	} {
+		before := unknownPorts.Value()
+		send(probe.client, probe.payload)
+		if err := listener.SetReadDeadline(time.Now().Add(packetTimeout)); err != nil {
+			t.Fatal(err)
+		}
+		n, peer, err := listener.ReadFrom(buf[:])
+		if err != nil {
+			t.Fatalf("guest loopback did not receive %q from %s (UDP unknown-port drops: %d): %v", probe.payload, probe.client.LocalAddr(), unknownPorts.Value()-before, err)
+		}
+		if got := string(buf[:n]); got != probe.payload {
+			t.Fatalf("guest loopback received %q, want %q from %s", got, probe.payload, probe.client.LocalAddr())
+		}
+		if _, err := listener.WriteTo(buf[:n], peer); err != nil {
+			t.Fatalf("reply to %s: %v", probe.client.LocalAddr(), err)
+		}
+		if got := recvFrom(t, probe.client); got != probe.payload {
+			t.Fatalf("host received %q, want %q", got, probe.payload)
+		}
+	}
+}
+
+type udpDestinationPort uint16
+
+func (port udpDestinationPort) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
+	udp := header.UDP(pkt.TransportHeader().Slice())
+	return len(udp) >= header.UDPMinimumSize && udp.DestinationPort() == uint16(port), false
+}
+
+func TestPortForwarderUDPOneWayDNATSurvivesLateLoopbackListener(t *testing.T) {
+	const (
+		forwardPort   = 12440
+		receiverPort  = 12441
+		packetTimeout = 2 * time.Second
+	)
+	s, err := NewLoopbackStack(StackOptions{})
+	if err != nil {
+		t.Fatalf("NewLoopbackStack: %v", err)
+	}
+	t.Cleanup(s.Close)
+	guest := guestFullAddr(receiverPort)
+	link := channel.New(0, 1500, "")
+	t.Cleanup(link.Close)
+	if err := s.CreateNIC(guest.NIC, link); err != nil {
+		t.Fatalf("create guest NIC: %s", err)
+	}
+	if err := s.AddProtocolAddress(guest.NIC, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: guest.Addr.WithPrefix(),
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("add guest address %s: %s", guest.Addr, err)
+	}
+
+	table := s.IPTables().GetTable(stack.NATID, false)
+	output := table.BuiltinChains[stack.Output]
+	rule := stack.Rule{
+		Filter:   stack.EmptyFilter4(),
+		Matchers: []stack.Matcher{udpDestinationPort(forwardPort)},
+		Target: &stack.DNATTarget{
+			NetworkProtocol: ipv4.ProtocolNumber,
+			Port:            receiverPort,
+			ChangePort:      true,
+		},
+	}
+	rule.Filter.Protocol = header.UDPProtocolNumber
+	rule.Filter.CheckProtocol = true
+	rule.Filter.Dst = guest.Addr
+	rule.Filter.DstMask = tcpip.AddrFrom4([4]byte{255, 255, 255, 255})
+	table.Rules = slices.Insert(table.Rules, output, rule)
+	for hook := range table.BuiltinChains {
+		if table.BuiltinChains[hook] > output {
+			table.BuiltinChains[hook]++
+		}
+		if table.Underflows[hook] >= output {
+			table.Underflows[hook]++
+		}
+	}
+	s.IPTables().ForceReplaceTable(stack.NATID, table, false)
+
+	receiver, err := gonet.DialUDP(s, &guest, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = receiver.Close() })
+	pf, hostAddr := preBoundUDPForward(t, forwardPort)
+	pf.Start(s)
+	client := newClientSocket(t)
+	if err := client.SetWriteDeadline(time.Now().Add(2 * packetTimeout)); err != nil {
+		t.Fatal(err)
+	}
+
+	send := func(payload string) string {
+		t.Helper()
+		if _, err := client.WriteToUDP([]byte(payload), hostAddr); err != nil {
+			t.Fatalf("send %q to %s: %v", payload, hostAddr, err)
+		}
+		if err := receiver.SetReadDeadline(time.Now().Add(packetTimeout)); err != nil {
+			t.Fatal(err)
+		}
+		var buf [64]byte
+		n, peer, err := receiver.ReadFrom(buf[:])
+		if err != nil {
+			t.Fatalf("one-way receiver did not receive %q: %v", payload, err)
+		}
+		if got := string(buf[:n]); got != payload {
+			t.Fatalf("one-way receiver got %q, want %q", got, payload)
+		}
+		return peer.String()
+	}
+
+	firstPeer := send("before loopback bind")
+	loopbackAddr := guestLoopbackAddr(forwardPort)
+	loopback, err := gonet.DialUDP(s, &loopbackAddr, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = loopback.Close() })
+	if got := send("after loopback bind"); got != firstPeer {
+		t.Errorf("one-way receiver saw peer %s after loopback bind, want %s", got, firstPeer)
+	}
+}
+
+func TestPortForwarderUDPReplyDuringHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		replyFirst bool
+	}{
+		{"reply first", true},
+		{"retirement first", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const port = 12303
+			s := newForwardStack(t)
+			pf, _ := preBoundUDPForward(t, port)
+			pf.Start(s)
+			b := pf.udpList[0]
+			host := newClientSocket(t)
+			client := host.LocalAddr().(*net.UDPAddr).AddrPort()
+			old := pf.udpSession(b, client)
+			if old == nil {
+				t.Fatal("open initial published UDP session")
+			}
+			pf.forwardUDPToGuest(b, old, []byte("before bind"))
+
+			// The reply pump has admitted an empty datagram but has not delivered it yet.
+			if !old.clock.beginSend() {
+				t.Fatal("initial session closed before reply admission")
+			}
+			defer old.clock.finishSend(false)
+
+			addr := guestLoopbackAddr(port)
+			listener, err := gonet.DialUDP(s, &addr, nil, ipv4.ProtocolNumber)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			if tc.replyFirst {
+				if err := pf.replyUDPToHost(b, old, nil); err != nil {
+					t.Fatalf("deliver reply before handoff: %v", err)
+				}
+				if got := recvFrom(t, host); got != "" {
+					t.Fatalf("host received %q, want an empty UDP datagram", got)
+				}
+				if current := pf.udpSession(b, client); current != old {
+					t.Error("replaced the endpoint after its first reply reached the client")
+				}
+				return
+			}
+			current := pf.udpSession(b, client)
+			if current == nil || current.target != addr {
+				t.Fatal("did not select the newly bound loopback endpoint")
+			}
+			if err := pf.replyUDPToHost(b, old, nil); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("retired endpoint delivered a pending reply: got %v, want net.ErrClosed", err)
+			}
+			const replacementReply = "replacement reply"
+			if err := pf.replyUDPToHost(b, current, []byte(replacementReply)); err != nil {
+				t.Fatalf("deliver reply from replacement: %v", err)
+			}
+			if got := recvFrom(t, host); got != replacementReply {
+				t.Errorf("host received %q first, want %q", got, replacementReply)
+			}
+		})
+	}
+}
+
+func TestPortForwarderUDPQueuedDeliverySupersedesRefusal(t *testing.T) {
+	const port = 12304
+	s := newForwardStack(t)
+	pf, _ := preBoundUDPForward(t, port)
+	shaper := NewBandwidthShaper(BandwidthRates{RXBPS: 1 << 20})
+	t.Cleanup(shaper.Close)
+	pf.SetBandwidthShaper(shaper)
+	pf.Start(s)
+	b := pf.udpList[0]
+	host := newClientSocket(t)
+	client := host.LocalAddr().(*net.UDPAddr).AddrPort()
+	old := pf.udpSession(b, client)
+	if old == nil {
+		t.Fatal("open initial published UDP session")
+	}
+	if _, err := pf.sendPublishedDatagram(b, old, []byte("before bind")); err != nil {
+		t.Fatalf("send before bind: %v", err)
+	}
+
+	guest := guestFullAddr(port)
+	receiver, err := gonet.DialUDP(s, &guest, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = receiver.Close() })
+	if err := receiver.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	const delivered = "delivered without reply"
+	pf.forwardUDPToGuest(b, old, []byte(delivered))
+	var buf [64]byte
+	n, _, err := receiver.ReadFrom(buf[:])
+	if err != nil {
+		t.Fatalf("receive queued datagram: %v", err)
+	}
+	if got := string(buf[:n]); got != delivered {
+		t.Fatalf("guest received %q, want %q", got, delivered)
+	}
+	// Local delivery can wake the receiver before the write returns.
+	pf.udpHandoff.Lock()
+	pf.udpHandoff.Unlock()
+	if err := receiver.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	loopbackAddr := guestLoopbackAddr(port)
+	loopback, err := gonet.DialUDP(s, &loopbackAddr, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = loopback.Close() })
+	if current := pf.udpSession(b, client); current != old {
+		t.Error("replaced the default endpoint after a newer queued datagram was delivered")
 	}
 }
 
