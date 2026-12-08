@@ -55,17 +55,11 @@ const (
 	// fileDeleteChild is FILE_DELETE_CHILD (0x40).
 	fileDeleteChild = 0x40
 
-	// fileRenameInformationClass is FileRenameInformation (10) for NtSetInformationFile.
-	fileRenameInformationClass = 10
-
 	// fileLinkInformationClass is FileLinkInformation (11) for NtSetInformationFile.
 	fileLinkInformationClass = 11
 
 	// fileRenameInformationExClass is FileRenameInformationEx (65) for NtSetInformationFile.
 	fileRenameInformationExClass = 65
-
-	// fileRenameIgnoreReadonlyAttribute is FILE_RENAME_IGNORE_READONLY_ATTRIBUTE (0x40).
-	fileRenameIgnoreReadonlyAttribute = 0x40
 
 	// brokerDispositionInfoExSize is sizeof(FILE_DISPOSITION_INFO_EX).
 	brokerDispositionInfoExSize = 4
@@ -116,7 +110,7 @@ const (
 	allowedBrokerRenameFlags = uint32(
 		windows.FILE_RENAME_REPLACE_IF_EXISTS |
 			windows.FILE_RENAME_POSIX_SEMANTICS |
-			fileRenameIgnoreReadonlyAttribute,
+			windows.FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
 	)
 )
 
@@ -229,7 +223,7 @@ func validateBrokerTargetParams(access, flags, infoClass uint32) error {
 			return windows.ERROR_ACCESS_DENIED
 		}
 		return nil
-	case fileRenameInformationClass:
+	case windows.FileRenameInformation:
 		if flags != 0 && flags != 1 {
 			return windows.ERROR_ACCESS_DENIED
 		}

@@ -53,4 +53,12 @@ func TestCloseSandboxAndReport(t *testing.T) {
 			t.Fatalf("exit code = %d, stderr = %q; want 0, empty", got, stderr.String())
 		}
 	})
+
+	t.Run("nonzero guest exit with clean close preserves exit code with no stderr", func(t *testing.T) {
+		var stderr bytes.Buffer
+		got := closeSandboxAndReport(func() error { return nil }, "rungvx run", &stderr, 42)
+		if got != 42 || stderr.Len() != 0 {
+			t.Fatalf("exit code = %d, stderr = %q; want 42, empty", got, stderr.String())
+		}
+	})
 }

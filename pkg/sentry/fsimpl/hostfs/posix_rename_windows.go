@@ -30,9 +30,6 @@ const (
 	// NtSetInformationFile.
 	fileLinkInformation = 11
 
-	// fileRenameIgnoreReadonlyAttribute is FILE_RENAME_IGNORE_READONLY_ATTRIBUTE (0x40).
-	fileRenameIgnoreReadonlyAttribute = 0x40
-
 	// fileDispositionInfoExSize is sizeof(FILE_DISPOSITION_INFO_EX).
 	fileDispositionInfoExSize = 4
 )
@@ -174,7 +171,7 @@ var (
 		access: windows.DELETE | windows.FILE_READ_ATTRIBUTES,
 		flags: windows.FILE_RENAME_REPLACE_IF_EXISTS |
 			windows.FILE_RENAME_POSIX_SEMANTICS |
-			fileRenameIgnoreReadonlyAttribute,
+			windows.FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
 		infoClass: fd.FileRenameInformationEx,
 	}
 	// linkTarget keeps ReplaceIfExists at zero: an existing destination
@@ -263,6 +260,7 @@ func isRenameExUnsupported(err error) bool {
 		case windows.STATUS_INVALID_PARAMETER,
 			windows.STATUS_INVALID_INFO_CLASS,
 			windows.STATUS_NOT_SUPPORTED,
+			windows.STATUS_NOT_IMPLEMENTED,
 			windows.STATUS_INVALID_DEVICE_REQUEST:
 			return true
 		}

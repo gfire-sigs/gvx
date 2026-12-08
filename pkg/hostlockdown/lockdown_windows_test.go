@@ -219,10 +219,10 @@ func TestBrokerParameterAllowlists(t *testing.T) {
 		wantErr   bool
 	}{
 		{"valid posix rename", windows.DELETE | windows.FILE_READ_ATTRIBUTES, windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS, fileRenameInformationExClass, false},
-		{"valid posix rename ignore readonly", windows.DELETE | windows.FILE_READ_ATTRIBUTES, windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS | fileRenameIgnoreReadonlyAttribute, fileRenameInformationExClass, false},
-		{"valid classic rename replace", windows.DELETE | windows.FILE_READ_ATTRIBUTES, 1, fileRenameInformationClass, false},
-		{"valid classic rename no replace", windows.DELETE | windows.FILE_READ_ATTRIBUTES, 0, fileRenameInformationClass, false},
-		{"reject classic rename invalid flag", windows.DELETE | windows.FILE_READ_ATTRIBUTES, 2, fileRenameInformationClass, true},
+		{"valid posix rename ignore readonly", windows.DELETE | windows.FILE_READ_ATTRIBUTES, windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS | windows.FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, fileRenameInformationExClass, false},
+		{"valid classic rename replace", windows.DELETE | windows.FILE_READ_ATTRIBUTES, 1, windows.FileRenameInformation, false},
+		{"valid classic rename no replace", windows.DELETE | windows.FILE_READ_ATTRIBUTES, 0, windows.FileRenameInformation, false},
+		{"reject classic rename invalid flag", windows.DELETE | windows.FILE_READ_ATTRIBUTES, 2, windows.FileRenameInformation, true},
 		{"valid hard link", windows.FILE_WRITE_ATTRIBUTES, 0, fileLinkInformationClass, false},
 		{"reject zero access", 0, 0, fileLinkInformationClass, true},
 		{"reject data write access", windows.FILE_WRITE_DATA, 0, fileLinkInformationClass, true},
@@ -1303,5 +1303,18 @@ func TestBrokerExistsByIDInconclusiveClassification(t *testing.T) {
 				t.Fatalf("brokerExistsByIDPathResult(%q, %v) = (%t, %v), want (%t, err=%t)", tc.ntPath, tc.pathErr, present, err, tc.wantPresent, tc.wantErr)
 			}
 		})
+	}
+
+	for _, err := range []error{
+		windows.ERROR_INVALID_PARAMETER,
+		windows.ERROR_NOT_SUPPORTED,
+		windows.ERROR_INVALID_FUNCTION,
+	} {
+		if !isBrokerDispositionExUnsupported(err) {
+			t.Errorf("isBrokerDispositionExUnsupported(%v) = false, want true", err)
+		}
+	}
+	if isBrokerDispositionExUnsupported(windows.ERROR_ACCESS_DENIED) {
+		t.Error("isBrokerDispositionExUnsupported(ERROR_ACCESS_DENIED) = true, want false")
 	}
 }

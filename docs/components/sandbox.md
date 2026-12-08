@@ -61,7 +61,7 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 1. The checkpoint files, the control server, the `rpcfs` mounts, the Unix forwards, and the control listeners.
 2. The NAT policy, the bandwidth shaper, the port forwarder, and the NAT forwarder.
 3. The WireGuard endpoint, the packet link, and the Netstack.
-4. The execution platform. If closing the platform fails, `Close` retains memory and mounts and returns the error.
+4. The execution platform. If closing the platform fails, `Close` flushes dirty `hostfs` metadata, retains memory and mounts, and returns the error.
 5. The shared-memory importer, the extension helpers, the workspaces, the volumes, and the EROFS layer handles.
 6. The image, the kernel memory files, and the debug log sink.
 

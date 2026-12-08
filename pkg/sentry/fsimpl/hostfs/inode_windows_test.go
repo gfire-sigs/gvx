@@ -1260,43 +1260,43 @@ func TestWindowsMetaCompactionReplacesReadOnlyMetaFile(t *testing.T) {
 		_ = ws.Close()
 		t.Fatalf("Chown #1: %v", err)
 	}
-	if err := ws.Sync(); err != nil {
-		_ = ws.Close()
-		t.Fatalf("Sync #1: %v", err)
+	if err := ws.Close(); err != nil {
+		t.Fatalf("Close #1: %v", err)
 	}
 
-	// Mark .gvx_meta read-only on the host, then force compaction and ensure
-	// the updated owner persists across reopen.
+	// Mark .gvx_meta read-only on the host, then reopen via the public API
+	// (starting in append mode), update ownership, and close. flushMetaLocked
+	// must fall back from append open denial to compaction with
+	// FILE_RENAME_IGNORE_READONLY_ATTRIBUTE.
 	metaPath := filepath.Join(rootDir, MetaFileName)
 	metaPtr, err := windows.UTF16PtrFromString(metaPath)
 	if err != nil {
-		_ = ws.Close()
 		t.Fatalf("UTF16PtrFromString: %v", err)
 	}
 	if err := windows.SetFileAttributes(metaPtr, windows.FILE_ATTRIBUTE_READONLY); err != nil {
-		_ = ws.Close()
 		t.Fatalf("SetFileAttributes(READONLY): %v", err)
 	}
 	t.Cleanup(func() { _ = windows.SetFileAttributes(metaPtr, windows.FILE_ATTRIBUTE_NORMAL) })
-
-	ws.mu.Lock()
-	ws.journal.compact = true
-	ws.mu.Unlock()
-	if err := ws.Chown("owned.txt", 2000, 2000); err != nil {
-		_ = ws.Close()
-		t.Fatalf("Chown #2: %v", err)
-	}
-	if err := ws.Close(); err != nil {
-		t.Fatalf("Close #1 with read-only .gvx_meta: %v", err)
-	}
 
 	ws2, err := OpenWorkspace(rootDir, false)
 	if err != nil {
 		t.Fatalf("OpenWorkspace #2: %v", err)
 	}
-	defer func() { _ = ws2.Close() }()
+	if err := ws2.Chown("owned.txt", 2000, 2000); err != nil {
+		_ = ws2.Close()
+		t.Fatalf("Chown #2: %v", err)
+	}
+	if err := ws2.Close(); err != nil {
+		t.Fatalf("Close #2 with read-only .gvx_meta: %v", err)
+	}
 
-	meta, _, err := ws2.Stat("owned.txt")
+	ws3, err := OpenWorkspace(rootDir, false)
+	if err != nil {
+		t.Fatalf("OpenWorkspace #3: %v", err)
+	}
+	defer func() { _ = ws3.Close() }()
+
+	meta, _, err := ws3.Stat("owned.txt")
 	if err != nil {
 		t.Fatalf("Stat(owned.txt): %v", err)
 	}
@@ -1305,15 +1305,72 @@ func TestWindowsMetaCompactionReplacesReadOnlyMetaFile(t *testing.T) {
 	}
 }
 
+type transientRenameHost struct {
+	hostBackend
+	remaining int
+	calls     int
+}
+
+func (h *transientRenameHost) renameAt(oldDir hostDirHandle, oldName string, newDir hostDirHandle, newName string) error {
+	h.calls++
+	if newName == MetaFileName && h.remaining > 0 {
+		h.remaining--
+		return hostError2("rename", oldName, newName, windows.STATUS_SHARING_VIOLATION)
+	}
+	return h.hostBackend.renameAt(oldDir, oldName, newDir, newName)
+}
+
+func TestWindowsCompactMetaRetriesTransientRenameAt(t *testing.T) {
+	rootDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rootDir, "owned.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatalf("write owned.txt: %v", err)
+	}
+	host := &transientRenameHost{remaining: 2}
+	ws, err := openWorkspace(rootDir, false, workspaceOptions{
+		wrapHost: func(b hostBackend) hostBackend {
+			host.hostBackend = b
+			return host
+		},
+	})
+	if err != nil {
+		t.Fatalf("openWorkspace: %v", err)
+	}
+	if err := ws.Chown("owned.txt", 3000, 3000); err != nil {
+		_ = ws.Close()
+		t.Fatalf("Chown: %v", err)
+	}
+	if err := ws.Close(); err != nil {
+		t.Fatalf("Close with transient renameAt sharing violations: %v", err)
+	}
+	if host.calls < 3 {
+		t.Fatalf("renameAt calls = %d, want >= 3", host.calls)
+	}
+
+	ws2, err := OpenWorkspace(rootDir, false)
+	if err != nil {
+		t.Fatalf("OpenWorkspace #2: %v", err)
+	}
+	defer func() { _ = ws2.Close() }()
+	meta, _, err := ws2.Stat("owned.txt")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if meta.UID != 3000 || meta.GID != 3000 {
+		t.Fatalf("owner after reopen = %d:%d, want 3000:3000", meta.UID, meta.GID)
+	}
+}
+
 func TestWindowsRenameFallbackAndTransientErrorClassification(t *testing.T) {
 	for _, err := range []error{
 		windows.STATUS_INVALID_PARAMETER,
 		windows.STATUS_INVALID_INFO_CLASS,
 		windows.STATUS_NOT_SUPPORTED,
+		windows.STATUS_NOT_IMPLEMENTED,
 		windows.STATUS_INVALID_DEVICE_REQUEST,
 		windows.ERROR_INVALID_PARAMETER,
 		windows.ERROR_NOT_SUPPORTED,
 		windows.ERROR_INVALID_FUNCTION,
+		hostError2("rename", "a", "b", windows.STATUS_NOT_IMPLEMENTED),
 	} {
 		if !isRenameExUnsupported(err) {
 			t.Errorf("isRenameExUnsupported(%v) = false, want true", err)
@@ -1330,12 +1387,14 @@ func TestWindowsRenameFallbackAndTransientErrorClassification(t *testing.T) {
 		windows.ERROR_SHARING_VIOLATION,
 		windows.ERROR_ACCESS_DENIED,
 		windows.ERROR_LOCK_VIOLATION,
+		hostError2("rename", ".gvx_meta.tmp", MetaFileName, windows.STATUS_SHARING_VIOLATION),
+		hostError2("rename", ".gvx_meta.tmp", MetaFileName, windows.ERROR_SHARING_VIOLATION),
 	} {
 		if !isTransientMetaRenameError(err) {
 			t.Errorf("isTransientMetaRenameError(%v) = false, want true", err)
 		}
 	}
-	if isTransientMetaRenameError(windows.ERROR_FILE_NOT_FOUND) {
+	if isTransientMetaRenameError(hostError2("rename", "a", "b", windows.ERROR_FILE_NOT_FOUND)) {
 		t.Error("isTransientMetaRenameError(ERROR_FILE_NOT_FOUND) = true, want false")
 	}
 }

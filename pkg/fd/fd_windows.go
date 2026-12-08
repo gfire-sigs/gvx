@@ -166,7 +166,7 @@ func (h *HostHandle) Close() error {
 }
 
 // FileRenameInformation is the FileRenameInformation class of NtSetInformationFile.
-const FileRenameInformation = 10
+const FileRenameInformation = windows.FileRenameInformation
 
 // FileRenameInformationEx is the FileRenameInformationEx class of NtSetInformationFile.
 const FileRenameInformationEx = 65
