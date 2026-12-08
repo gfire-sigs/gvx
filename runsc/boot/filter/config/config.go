@@ -101,8 +101,8 @@ type Options struct {
 	VendorSyscalls        precompiledseccomp.VarSyscallNumbers
 	// OmitInstrumentation leaves out the rules that -race, -msan, and -asan
 	// builds add. gvx sets it: each set allows clone with any arguments, and
-	// the race set also allows openat and open. In the gvx host process that
-	// defeats hostlockdown.
+	// the race set also allows openat (and open on amd64). In the gvx host
+	// process, that defeats hostlockdown.
 	OmitInstrumentation bool
 }
 
