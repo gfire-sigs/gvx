@@ -335,6 +335,8 @@ type trackedFile struct {
 	pending map[uint64][]byte
 }
 
+var _ hostBarrier = (*trackedFile)(nil)
+
 // PunchGranularity forwards the host hole-punch alignment granularity.
 func (t *trackedFile) PunchGranularity() int64 {
 	return punchGranularityOf(t.hostFile)

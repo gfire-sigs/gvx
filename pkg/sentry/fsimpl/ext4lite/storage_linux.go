@@ -95,3 +95,7 @@ func nativeUnsupported(err error) bool {
 func punchUnsupported(err error) bool {
 	return nativeUnsupported(err)
 }
+
+func barrierUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported)
+}

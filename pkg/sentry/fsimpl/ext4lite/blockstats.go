@@ -32,6 +32,8 @@ type countedFile struct {
 	stats *blockdev.Stats
 }
 
+var _ hostBarrier = (*countedFile)(nil)
+
 // ReadAt implements io.ReaderAt.
 func (c *countedFile) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {

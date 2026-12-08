@@ -78,7 +78,10 @@ type osHostFile struct {
 	closeErr  error
 }
 
-var _ hostFile = (*osHostFile)(nil)
+var (
+	_ hostFile    = (*osHostFile)(nil)
+	_ hostBarrier = (*osHostFile)(nil)
+)
 
 // newHostFile takes the exclusive lock of the volume file f and returns a
 // hostFile on top of it. It returns errVolumeInUse at once when another
@@ -185,13 +188,17 @@ func (h *osHostFile) Sync() error {
 }
 
 // Barrier implements hostBarrier. A host without a barrier call, or a host
-// volume that rejects the call, gets a flush to stable storage, which gives the
-// same order. Any error of the native call turns the barrier off for this file,
-// so a failure costs speed and never the order.
+// volume that rejects the call as unsupported, falls back to a host flush for
+// the lifetime of the handle. Fatal I/O errors return unchanged without hiding
+// writeback failures behind a fallback flush.
 func (h *osHostFile) Barrier() error {
 	if !h.barrierDisabled.Load() {
-		if err := nativeBarrier(h.f); err == nil {
+		err := nativeBarrier(h.f)
+		if err == nil {
 			return nil
+		}
+		if !barrierUnsupported(err) {
+			return err
 		}
 		h.barrierDisabled.Store(true)
 	}

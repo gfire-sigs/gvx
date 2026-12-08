@@ -435,8 +435,8 @@ func (w auWindow) epochs() [][2]int {
 // powerLoss returns an image that a host crash can leave inside the epoch
 // [lo, hi). The image holds everything before lo. A sync before lo made it
 // durable. A barrier before lo only ordered it, but the image holds a write of
-// the epoch after the barrier, so the writes before the barrier are there too. Each write of the epoch survives with probability keep. When
-// sectors is true, each 512-byte sector of a write survives on its own, which
+// the epoch after the barrier, so the writes before the barrier are there too.
+// Each write of the epoch survives with probability keep. When sectors is true, each 512-byte sector of a write survives on its own, which
 // models a torn write. Size changes of the host file are always durable.
 func (w auWindow) powerLoss(lo, hi int, rng *rand.Rand, keep float64, sectors bool) *auPages {
 	p := w.prefix(lo)

@@ -2,7 +2,7 @@
 
 A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
 
-This document follows the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. No code exists for Phases 2 and 3.
+This document conforms to the format of `docs/moonshots.md` in the `gvx` repository. Phase 1 is done. No code exists for Phases 2 and 3.
 
 | Field | Value |
 | :--- | :--- |
@@ -58,7 +58,7 @@ The first table uses a throwaway build that replaces the host flush call. Values
 | No host call | 2.1 s | 4.8 s | 1.2 ms | None |
 | Cache directory on `tmpfs` (upper bound) | 1.5 s | 4.2 s | Not applicable | Not applicable |
 
-The row "No host call" is the upper bound for this proposal: 4.4 times faster for the `fork` and `exec` loop and about 16 times for the `fsync` pattern.
+The row "No host call" sets the upper bound for this proposal. It runs 4.4 times faster on the `fork` and `exec` loop and 16 times faster on the `fsync` pattern.
 
 The second table shows the two changes that are ready now. They keep the durability of each `fsync`. Values are the median of 3 rounds.
 
@@ -98,6 +98,8 @@ Not measured: Linux and Windows hosts, database workloads, and package installs.
 ---
 
 ## 5. Architecture
+
+External synchrony decouples guest `fsync` completion from host drive flushes using durability epochs, a barrier-ordered commit engine, and a sandbox-wide output gate. Sections 5.1 to 5.4 specify each mechanism and list every output channel of a sandbox.
 
 ### 5.1 Durability Epochs
 
@@ -193,8 +195,8 @@ The second row is the one real change of semantics. It matters only for an obser
 
 | Risk | Mitigation |
 | :--- | :--- |
-| One missed output channel breaks the guarantee | The channel table is part of the review. A test delays the flush and checks each channel for early output. |
-| `hostfs` has no single point | Phase 2 uses the wait form at the system call entry points of `hostfs`. If that is not sound, the mode rejects sandboxes with writable `hostfs` mounts. |
+| One missed output channel breaks the guarantee | The channel table is part of the review. A test delays the flush and verifies each channel emits no early output. |
+| `hostfs` has no single point | Phase 2 rejects writable `hostfs` mounts. Phase 3 uses the wait form at `hostfs` entry points, or keeps rejecting writable `hostfs` mounts if unsound. |
 | Latency of interactive output | Output waits only while a promise is pending. The bound is two flushes. |
 | Gain on real workloads is smaller than on Box64 | Phase 3 measures it before any default changes. |
 
@@ -241,7 +243,7 @@ Stop the work and keep only Phase 1 when one of these holds.
 - **One domain or per-process tracking:** One domain is simple. A sandbox with an unrelated chatty process pays extra latency for it. Phase 3 measures this.
 - **Default:** The mode is a candidate for the default only when every channel has a gate.
 - **Linux and Windows hosts:** The flush cost there is not measured, so the gain is unknown.
-- **Weaker opt-in mode:** A volume option that uses `F_BARRIERFSYNC` for every flush gives 2.8 to 3.4 times on the Box64 loops with a small change. It drops the guarantee for outside observers after a power failure. It is an alternative for scratch data, not a part of this proposal.
+- **Weaker opt-in mode:** Using `F_BARRIERFSYNC` for every flush speeds up Box64 loops by 2.8 to 3.4 times with a small change. It drops the guarantee for outside observers after a power failure. It is an alternative for scratch data, not a part of this proposal.
 - **Ephemeral volumes:** An `ephemeral` volume does not outlive its sandbox. It probably needs no host flush at all. This is not verified against the checkpoint and migration paths.
 - **`relatime`:** `ext4lite` sets the access time on every read. A `relatime` default reduces dirty inodes for most workloads, but not for Box64, which changes the directory before each read.
 

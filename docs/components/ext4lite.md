@@ -50,7 +50,7 @@ Inode `8` reserves a 1,024-block (4 MiB) big-endian JBD2 journal in group `0` ru
 
 1. Put a write barrier behind newly allocated data blocks before committing metadata so stale blocks never appear after crashes. macOS hosts use `fcntl(F_BARRIERFSYNC)`; other hosts flush the host file.
 2. Pause guest mutations briefly at the operation gate to snapshot dirty metadata blocks.
-3. Write revoke, descriptor, metadata, and CRC-32 commit blocks to the journal, then sync the host file, which makes the data blocks and the transaction durable together.
+3. Write revoke, descriptor, metadata, and CRC-32 commit blocks to the journal. Sync the host file to make data blocks and transaction durable together.
 4. Write home blocks asynchronously; the next commit, file data flush, or journal wrap makes them durable.
 5. Keep freed blocks in `heldBlocks` until the freeing commit is durable, and link unlinked open inodes into `s_last_orphan`.
 

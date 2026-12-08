@@ -16,46 +16,68 @@ package ext4lite
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 )
 
-// writeHeldFile is a hostFile that holds a write inside the host call.
+// writeHeldFile is a hostFile that holds one armed write inside the host call.
 type writeHeldFile struct {
 	*auFile
+	armed   atomic.Bool
 	entered chan struct{}
 	release chan struct{}
 }
 
 // WriteAt implements io.WriterAt.
 func (w *writeHeldFile) WriteAt(p []byte, off int64) (int, error) {
-	close(w.entered)
-	<-w.release
+	if w.armed.Swap(false) {
+		close(w.entered)
+		<-w.release
+	}
 	return w.auFile.WriteAt(p, off)
 }
 
-// TestDataFlagSurvivesAFlushThatRacesWithTheWrite checks the flag that tells a
-// sync call that file data waits for a host flush. A host flush starts and
-// ends while a write is inside its host call. The flush does not cover the
-// write, so the flag must be set when the write returns. Without the flag, a
-// sync call after the write skips the host flush.
+// TestDataFlagSurvivesAFlushThatRacesWithTheWrite verifies that a sync call
+// after a write still flushes the host file when an earlier host flush ran
+// while that write was in flight.
 func TestDataFlagSurvivesAFlushThatRacesWithTheWrite(t *testing.T) {
 	inner := &writeHeldFile{auFile: newAuFile(nil), entered: make(chan struct{}), release: make(chan struct{})}
-	tf := &trackedFile{hostFile: inner, v: &volume{}}
+	v, err := mountHostFile(inner, VolumeOptions{})
+	if err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	n := createChild(t, v, mustRoot(t, v), "data", modeRegular|0o644)
+	writeAll(t, n, 0, pattern(1, blockSize))
+	if err := v.sync(); err != nil {
+		t.Fatalf("sync of the new file: %v", err)
+	}
+	n.mu.RLock()
+	off := int64(n.exts[0].pblk) * blockSize
+	n.mu.RUnlock()
+
+	inner.armed.Store(true)
 	done := make(chan error, 1)
 	go func() {
-		_, err := tf.WriteAt(make([]byte, blockSize), 0)
+		_, err := v.hf.WriteAt(pattern(2, blockSize), off)
 		done <- err
 	}()
 	<-inner.entered
-	if err := tf.Sync(); err != nil {
-		t.Fatalf("flush: %v", err)
+	if err := v.sync(); err != nil {
+		t.Fatalf("racing sync: %v", err)
 	}
 	close(inner.release)
 	if err := <-done; err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	if !tf.dataDirty.Load() {
-		t.Errorf("the data flag is clear after a write that no host flush covers")
+
+	inner.mu.Lock()
+	mark := len(inner.log)
+	inner.mu.Unlock()
+	if err := v.sync(); err != nil {
+		t.Fatalf("post-write sync: %v", err)
+	}
+	if got := inner.syncsSince(mark); got != 1 {
+		t.Errorf("post-write sync flushed the host file %d times, want 1", got)
 	}
 }
 

@@ -158,6 +158,10 @@ func punchUnsupported(err error) bool {
 		errors.Is(err, windows.ERROR_FILE_SYSTEM_LIMITATION)
 }
 
+func barrierUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported)
+}
+
 // lockFile takes an exclusive lock on the whole range of f without blocking.
 // It retries briefly so a concurrent probe in ProbeVolumeLock cannot abort
 // OpenVolume, and returns errVolumeInUse when another handle holds a lock.

@@ -648,6 +648,31 @@ func TestStorageBarrierFlushesWhenTheHostRejectsTheCall(t *testing.T) {
 	}
 }
 
+func TestStorageBarrierReturnsFatalNativeErrors(t *testing.T) {
+	for _, want := range testFatalErrors {
+		t.Run(want.Error(), func(t *testing.T) {
+			var calls int
+			replaceNativeBarrier(t, func(*os.File) error {
+				calls++
+				if calls == 1 {
+					return want
+				}
+				return nil
+			})
+			h := newTestHostFile(t, true)
+			if err := barrierHost(h); !errors.Is(err, want) {
+				t.Fatalf("first Barrier() = %v, want %v", err, want)
+			}
+			if err := barrierHost(h); err != nil {
+				t.Fatalf("second Barrier() = %v, want nil (barriers must remain enabled after fatal error)", err)
+			}
+			if calls != 2 {
+				t.Errorf("native barrier ran %d times, want 2", calls)
+			}
+		})
+	}
+}
+
 func TestStorageNativeBarrierOnThisHost(t *testing.T) {
 	f := openTestFile(t, filepath.Join(t.TempDir(), "volume.ext4"))
 	defer f.Close()
@@ -662,6 +687,9 @@ func TestStorageNativeBarrierOnThisHost(t *testing.T) {
 		return
 	}
 	if err != nil {
+		if barrierUnsupported(err) {
+			t.Skipf("test volume does not support F_BARRIERFSYNC: %v", err)
+		}
 		t.Fatalf("osNativeBarrier() failed on the test volume: %v", err)
 	}
 }
