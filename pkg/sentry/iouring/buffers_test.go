@@ -1,0 +1,335 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"math"
+	"sync"
+	"testing"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/atomicbitops"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+)
+
+func TestFixedBufferRangeAndAccountMath(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+
+	// Empty range accounts zero bytes.
+	if got, ok := bufferAccountBytes(hostarch.AddrRange{Start: 0x1000, End: 0x1000}); !ok || got != 0 {
+		t.Errorf("bufferAccountBytes(empty) = (%d, %v), want (0, true)", got, ok)
+	}
+	// Single byte inside one page accounts one full page.
+	if got, ok := bufferAccountBytes(hostarch.AddrRange{Start: hostarch.Addr(page + 7), End: hostarch.Addr(page + 8)}); !ok || got != page {
+		t.Errorf("bufferAccountBytes(1B) = (%d, %v), want (%d, true)", got, ok, page)
+	}
+	// Unaligned page-sized range spans two pages.
+	if got, ok := bufferAccountBytes(hostarch.AddrRange{Start: hostarch.Addr(page + 1), End: hostarch.Addr(2*page + 1)}); !ok || got != 2*page {
+		t.Errorf("bufferAccountBytes(cross-page) = (%d, %v), want (%d, true)", got, ok, 2*page)
+	}
+
+	fb := FixedBuffer{Range: hostarch.AddrRange{Start: 0x2000, End: 0x3000}}
+	// Valid sub-range and zero-length boundary inside [Start, End].
+	if ar, err := fb.SliceRange(0x2100, 0x200); err != nil || ar != (hostarch.AddrRange{Start: 0x2100, End: 0x2300}) {
+		t.Errorf("SliceRange(valid) = (%v, %v), want ([0x2100,0x2300), nil)", ar, err)
+	}
+	if ar, err := fb.SliceRange(0x3000, 0); err != nil || ar.Length() != 0 {
+		t.Errorf("SliceRange(end, 0) = (%v, %v), want (empty, nil)", ar, err)
+	}
+	// Out-of-bounds zero-length and overflow return EFAULT (Linux io_import_reg_buf).
+	for _, tc := range []struct {
+		name string
+		addr hostarch.Addr
+		len  uint64
+	}{
+		{"below-start-zero", 0x1fff, 0},
+		{"above-end-zero", 0x3001, 0},
+		{"past-end", 0x2f00, 0x200},
+		{"before-start", 0x1f00, 0x200},
+		{"overflow", 0x2000, math.MaxUint64},
+	} {
+		if _, err := fb.SliceRange(tc.addr, tc.len); !linuxerr.Equals(linuxerr.EFAULT, err) {
+			t.Errorf("SliceRange(%s) err = %v, want EFAULT", tc.name, err)
+		}
+	}
+
+	// ContainsRanges ignores zero-length entries and rejects any out-of-bounds range.
+	if !fb.ContainsRanges([]hostarch.AddrRange{
+		{Start: 0x2000, End: 0x2400},
+		{Start: 0x9000, End: 0x9000},
+		{Start: 0x2800, End: 0x3000},
+	}) {
+		t.Error("ContainsRanges(valid + empty) = false, want true")
+	}
+	if fb.ContainsRanges([]hostarch.AddrRange{
+		{Start: 0x2000, End: 0x2400},
+		{Start: 0x2f00, End: 0x3001},
+	}) {
+		t.Error("ContainsRanges(oob) = true, want false")
+	}
+}
+
+func TestFixedBufferLimitsAreScopedToKernel(t *testing.T) {
+	ctxA, kA, _, _ := newTestEnv(t, "iouring-fbuf-lim-a")
+	ctxB, _, _, _ := newTestEnv(t, "iouring-fbuf-lim-b")
+
+	if err := SetLimits(kA, Limits{MaxFixedBuffers: -1}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("SetLimits(negative MaxFixedBuffers) err = %v, want EINVAL", err)
+	}
+	page := uint64(hostarch.PageSize)
+	if err := SetLimits(kA, Limits{
+		MaxFixedBuffers:          4,
+		MaxRegisteredBufferBytes: 2 * page,
+	}); err != nil {
+		t.Fatalf("SetLimits(kA): %v", err)
+	}
+
+	var pA, pB linux.IOUringParams
+	fdA, err := New(ctxA, 4, &pA)
+	if err != nil {
+		t.Fatalf("New(kA): %v", err)
+	}
+	rA, _ := FromFile(fdA)
+
+	fdB, err := New(ctxB, 4, &pB)
+	if err != nil {
+		fdA.DecRef(ctxA)
+		t.Fatalf("New(kB): %v", err)
+	}
+	defer fdB.DecRef(ctxB)
+	rB, _ := FromFile(fdB)
+
+	// Slot limit on kA does not affect kB.
+	if err := rA.registry.tryReserveFixedBuffers(5); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("kA reserve slots(5) err = %v, want ENOMEM", err)
+	}
+	if err := rA.registry.tryReserveFixedBuffers(4); err != nil {
+		t.Fatalf("kA reserve slots(4): %v", err)
+	}
+	if err := rA.registry.tryReserveFixedBufBytes(2*page, true, auth.KUID(1000), 2*page); err != nil {
+		t.Fatalf("kA reserve bytes(2 pages): %v", err)
+	}
+	if err := rA.registry.tryReserveFixedBufBytes(page, true, auth.KUID(1000), 4*page); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("kA reserve bytes(+1 page at cap) err = %v, want ENOMEM", err)
+	}
+	fbA := &fixedBuf{
+		ar:             hostarch.AddrRange{Start: 0x1000, End: hostarch.Addr(0x1000 + 2*page)},
+		acctBytes:      2 * page,
+		memlockCharged: true,
+		memlockUID:     auth.KUID(1000),
+		reg:            rA.registry,
+		refs:           atomicbitops.FromInt64(1),
+	}
+	rA.tableMu.Lock()
+	rA.bufs = bufTable{
+		registered: true,
+		slots:      []*rsrcNode{newBufRsrcNode(fbA, 0), nil, nil, nil},
+	}
+	rA.tableMu.Unlock()
+
+	// kB stays completely independent while kA is at both caps.
+	if err := rB.registry.tryReserveFixedBuffers(16); err != nil {
+		t.Fatalf("kB reserve slots(16) while kA at cap: %v", err)
+	}
+	if err := rB.registry.tryReserveFixedBufBytes(8*page, true, auth.KUID(1000), 8*page); err != nil {
+		t.Fatalf("kB reserve bytes(8 pages) while kA at cap: %v", err)
+	}
+	rB.registry.releaseFixedBufBytes(8*page, true, auth.KUID(1000))
+	rB.registry.releaseFixedBuffers(16)
+
+	// Releasing rA returns both slot and byte accounting to zero.
+	fdA.DecRef(ctxA)
+	if got := rA.registry.fixedBufferCount(); got != 0 {
+		t.Errorf("kA fixedBufferCount after Release = %d, want 0", got)
+	}
+	if got := rA.registry.registeredBufferBytesCount(); got != 0 {
+		t.Errorf("kA registeredBufferBytesCount after Release = %d, want 0", got)
+	}
+}
+
+func TestFixedBufferCloneSharesAccountingAndLocalTags(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-fbuf-clone-acct")
+	page := uint64(hostarch.PageSize)
+
+	var p1, p2 linux.IOUringParams
+	fd1, err := New(ctx, 8, &p1)
+	if err != nil {
+		t.Fatalf("New(1): %v", err)
+	}
+	r1, _ := FromFile(fd1)
+	view1 := mapGuestRingView(t, ctx, fd1, p1)
+
+	fd2, err := New(ctx, 8, &p2)
+	if err != nil {
+		fd1.DecRef(ctx)
+		t.Fatalf("New(2): %v", err)
+	}
+	r2, _ := FromFile(fd2)
+	view2 := mapGuestRingView(t, ctx, fd2, p2)
+
+	if err := r1.registry.tryReserveFixedBuffers(2); err != nil {
+		t.Fatalf("tryReserveFixedBuffers: %v", err)
+	}
+	if err := r1.registry.tryReserveFixedBufBytes(page, false, 0, 0); err != nil {
+		t.Fatalf("tryReserveFixedBufBytes: %v", err)
+	}
+	fb := &fixedBuf{
+		ar:        hostarch.AddrRange{Start: 0x4000, End: hostarch.Addr(0x4000 + page)},
+		acctBytes: page,
+		reg:       r1.registry,
+		refs:      atomicbitops.FromInt64(1),
+	}
+	r1.tableMu.Lock()
+	r1.bufs = bufTable{
+		registered: true,
+		slots:      []*rsrcNode{newBufRsrcNode(fb, 0xaa01), nil},
+	}
+	r1.tableMu.Unlock()
+
+	// Snapshot from r1 and install into r2: shared fixedBuf does not double-charge.
+	cloned, err := r1.snapshotFixedBuffers(0, 0, 0)
+	if err != nil {
+		t.Fatalf("snapshotFixedBuffers: %v", err)
+	}
+	if err := r2.installClonedBuffers(nil, cloned, 0, false); err != nil {
+		t.Fatalf("installClonedBuffers: %v", err)
+	}
+	if got := r1.registry.registeredBufferBytesCount(); got != page {
+		t.Errorf("registeredBufferBytes after clone = %d, want %d", got, page)
+	}
+	if got := r1.registry.fixedBufferCount(); got != 4 {
+		t.Errorf("fixedBufferCount after clone = %d, want 4", got)
+	}
+
+	// Unregister r1: posts r1's tag CQE, keeps byte charge alive while r2 holds fb.
+	if _, err := r1.unregisterBuffers(nil, 0, 0); err != nil {
+		t.Fatalf("r1.unregisterBuffers: %v", err)
+	}
+	if got := view1.loadWord(p1.CqOff.Tail); got != 1 {
+		t.Fatalf("r1 cq.tail = %d, want 1", got)
+	}
+	if cqe := view1.readCQE(0); cqe.UserData != 0xaa01 || cqe.Res != 0 {
+		t.Errorf("r1 tag CQE = %+v, want {UserData:0xaa01 Res:0}", cqe)
+	}
+	if got := r1.registry.registeredBufferBytesCount(); got != page {
+		t.Errorf("registeredBufferBytes while r2 still holds clone = %d, want %d", got, page)
+	}
+
+	// Unregister r2: cloned slot had tag 0 (no CQE), and byte charge drops to 0.
+	if _, err := r2.unregisterBuffers(nil, 0, 0); err != nil {
+		t.Fatalf("r2.unregisterBuffers: %v", err)
+	}
+	if got := view2.loadWord(p2.CqOff.Tail); got != 0 {
+		t.Errorf("r2 cq.tail = %d, want 0 (cloned buffers have tag 0)", got)
+	}
+	if got := r1.registry.registeredBufferBytesCount(); got != 0 {
+		t.Errorf("registeredBufferBytes after both unregister = %d, want 0", got)
+	}
+	if got := r1.registry.fixedBufferCount(); got != 0 {
+		t.Errorf("fixedBufferCount after both unregister = %d, want 0", got)
+	}
+
+	fd2.DecRef(ctx)
+	fd1.DecRef(ctx)
+}
+
+func TestConcurrentFixedBufferLookupCloneAndRelease(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-fbuf-race")
+	page := uint64(hostarch.PageSize)
+
+	var p1, p2 linux.IOUringParams
+	fd1, err := New(ctx, 16, &p1)
+	if err != nil {
+		t.Fatalf("New(1): %v", err)
+	}
+	defer fd1.DecRef(ctx)
+	r1, _ := FromFile(fd1)
+
+	fd2, err := New(ctx, 16, &p2)
+	if err != nil {
+		t.Fatalf("New(2): %v", err)
+	}
+	defer fd2.DecRef(ctx)
+	r2, _ := FromFile(fd2)
+
+	const numSlots = 4
+	if err := r1.registry.tryReserveFixedBuffers(numSlots); err != nil {
+		t.Fatalf("tryReserveFixedBuffers: %v", err)
+	}
+	slots := make([]*rsrcNode, numSlots)
+	for i := range numSlots {
+		if err := r1.registry.tryReserveFixedBufBytes(page, false, 0, 0); err != nil {
+			t.Fatalf("tryReserveFixedBufBytes: %v", err)
+		}
+		fb := &fixedBuf{
+			ar:        hostarch.AddrRange{Start: hostarch.Addr(uint64(i+1) * page), End: hostarch.Addr(uint64(i+2) * page)},
+			acctBytes: page,
+			reg:       r1.registry,
+			refs:      atomicbitops.FromInt64(1),
+		}
+		slots[i] = newBufRsrcNode(fb, uint64(0x200+i))
+	}
+	r1.tableMu.Lock()
+	r1.bufs = bufTable{registered: true, slots: slots}
+	r1.tableMu.Unlock()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 32 {
+				node, err := r1.getFixedBuffer(uint16(i % numSlots))
+				if err != nil {
+					continue
+				}
+				r1.detachRsrcNode(node)
+			}
+		}()
+	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 16 {
+			cloned, err := r1.snapshotFixedBuffers(0, 0, 0)
+			if err != nil {
+				continue
+			}
+			_ = r2.installClonedBuffers(nil, cloned, 0, true)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 16 {
+			node, err := r2.getFixedBuffer(uint16(i % numSlots))
+			if err != nil {
+				continue
+			}
+			r2.detachRsrcNode(node)
+		}
+	}()
+	wg.Wait()
+
+	r1.clearBuffers(ctx)
+	r2.clearBuffers(ctx)
+	if got := r1.registry.fixedBufferCount(); got != 0 {
+		t.Errorf("fixedBufferCount after clearBuffers = %d, want 0", got)
+	}
+	if got := r1.registry.registeredBufferBytesCount(); got != 0 {
+		t.Errorf("registeredBufferBytes after clearBuffers = %d, want 0", got)
+	}
+}

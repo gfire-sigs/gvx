@@ -1,0 +1,898 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iouring
+
+import (
+	"math"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
+)
+
+const (
+	// maxFixedFilesPerRing matches Linux IORING_MAX_FIXED_FILES (1 << 20).
+	maxFixedFilesPerRing = 1 << 20
+
+	// fileCopyChunk bounds stack buffers when copying fd and tag arrays.
+	fileCopyChunk = 256
+)
+
+// fileTable stores per-ring registered fixed files and the active allocation
+// range for IORING_FILE_INDEX_ALLOC.
+//
+// +stateify savable
+type fileTable struct {
+	registered bool
+	slots      []*rsrcNode
+	allocStart uint32
+	allocEnd   uint32
+}
+
+func init() {
+	RegisterRegisterOp(linux.IORING_REGISTER_FILES, func(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+		return r.registerFiles(t, arg, 0, nrArgs, 0)
+	})
+	RegisterRegisterOp(linux.IORING_UNREGISTER_FILES, func(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+		return r.unregisterFiles(t, arg, nrArgs)
+	})
+	RegisterRegisterOp(linux.IORING_REGISTER_FILES_UPDATE, func(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+		return r.registerFilesUpdate(t, arg, nrArgs)
+	})
+	RegisterRegisterOp(linux.IORING_REGISTER_FILES2, func(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+		return r.registerFiles2(t, arg, nrArgs)
+	})
+	RegisterRegisterOp(linux.IORING_REGISTER_FILES_UPDATE2, func(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+		return r.registerFilesUpdate2(t, arg, nrArgs)
+	})
+	RegisterRegisterOp(linux.IORING_REGISTER_FILE_ALLOC_RANGE, func(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
+		return r.registerFileAllocRange(t, arg, nrArgs)
+	})
+}
+
+func elemAddr(base hostarch.Addr, index uint32, elemSize uint64) (hostarch.Addr, bool) {
+	off := uint64(index) * elemSize
+	addr, ok := base.AddLength(off)
+	if !ok {
+		return 0, false
+	}
+	if _, ok := addr.AddLength(elemSize); !ok {
+		return 0, false
+	}
+	return addr, true
+}
+
+func copyInUser(ctx context.Context, uio usermem.IO, addr hostarch.Addr, dst []byte) error {
+	if uio == nil || addr == 0 {
+		return linuxerr.EFAULT
+	}
+	_, err := uio.CopyIn(ctx, addr, dst, usermem.IOOpts{})
+	if err != nil {
+		return linuxerr.EFAULT
+	}
+	return nil
+}
+
+func copyOutUser(ctx context.Context, uio usermem.IO, addr hostarch.Addr, src []byte) error {
+	if uio == nil || addr == 0 {
+		return linuxerr.EFAULT
+	}
+	_, err := uio.CopyOut(ctx, addr, src, usermem.IOOpts{})
+	if err != nil {
+		return linuxerr.EFAULT
+	}
+	return nil
+}
+
+// +checklocksexclude:r.tableMu
+func (r *Ring) fileTableLen() (int, bool) {
+	r.tableMu.RLock()
+	registered := r.files.registered
+	n := len(r.files.slots)
+	r.tableMu.RUnlock()
+	return n, registered
+}
+
+// getFixedFile resolves a fixed file slot and acquires one reference on its
+// rsrcNode under r.tableMu.RLock.
+//
+// +checklocksexclude:r.tableMu
+func (r *Ring) getFixedFile(fd int32) (*rsrcNode, error) {
+	if fd < 0 {
+		return nil, linuxerr.EBADF
+	}
+	idx := uint32(fd)
+	r.tableMu.RLock()
+	if !r.files.registered || uint64(idx) >= uint64(len(r.files.slots)) {
+		r.tableMu.RUnlock()
+		return nil, linuxerr.EBADF
+	}
+	node := r.files.slots[idx]
+	if node == nil {
+		r.tableMu.RUnlock()
+		return nil, linuxerr.EBADF
+	}
+	node.incRef()
+	r.tableMu.RUnlock()
+	return node, nil
+}
+
+// validateFixedFileCount verifies nr against zero, per-ring limits, and
+// RLIMIT_NOFILE.
+func validateFixedFileCount(t *kernel.Task, nr uint32) error {
+	if nr == 0 {
+		return linuxerr.EINVAL
+	}
+	if nr > maxFixedFilesPerRing {
+		return linuxerr.EMFILE
+	}
+	if t != nil {
+		if limSet := t.Limits(); limSet != nil {
+			lim := limSet.Get(limits.NumberOfFiles)
+			if lim.Cur != limits.Infinity && uint64(nr) > lim.Cur {
+				return linuxerr.EMFILE
+			}
+		}
+	}
+	return nil
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) registerFiles2(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if t == nil {
+		return 0, linuxerr.EINVAL
+	}
+	var reg linux.IOUringRsrcRegister
+	if nrArgs != uint32(reg.SizeBytes()) {
+		return 0, linuxerr.EINVAL
+	}
+	var buf [32]byte
+	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {
+		return 0, err
+	}
+	reg.UnmarshalBytes(buf[:])
+	if reg.Resv2 != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if reg.Flags&^uint32(linux.IORING_RSRC_REGISTER_SPARSE) != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if reg.Flags&linux.IORING_RSRC_REGISTER_SPARSE != 0 && (reg.Data != 0 || reg.Tags != 0) {
+		return 0, linuxerr.EINVAL
+	}
+	return r.registerFiles(t, hostarch.Addr(reg.Data), hostarch.Addr(reg.Tags), reg.Nr, reg.Flags)
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) registerFiles(t *kernel.Task, dataAddr, tagsAddr hostarch.Addr, nr, flags uint32) (int, error) {
+	if t == nil {
+		return 0, linuxerr.EINVAL
+	}
+	if _, exists := r.fileTableLen(); exists {
+		return 0, linuxerr.EBUSY
+	}
+	if err := validateFixedFileCount(t, nr); err != nil {
+		return 0, err
+	}
+	if err := r.registry.tryReserveFixedFiles(int(nr)); err != nil {
+		return 0, err
+	}
+
+	slots := make([]*rsrcNode, nr)
+	dropPrepared := func() {
+		for _, node := range slots {
+			if node != nil && node.file != nil {
+				node.file.DecRef(t)
+			}
+		}
+		r.registry.releaseFixedFiles(int(nr))
+	}
+
+	if flags&linux.IORING_RSRC_REGISTER_SPARSE == 0 {
+		if dataAddr == 0 {
+			dropPrepared()
+			return 0, linuxerr.EFAULT
+		}
+		if err := populateFileSlots(t, dataAddr, tagsAddr, slots); err != nil {
+			dropPrepared()
+			return 0, err
+		}
+	}
+
+	r.tableMu.Lock()
+	if r.files.registered {
+		r.tableMu.Unlock()
+		dropPrepared()
+		return 0, linuxerr.EBUSY
+	}
+	r.files = fileTable{
+		registered: true,
+		slots:      slots,
+		allocStart: 0,
+		allocEnd:   nr,
+	}
+	r.tableMu.Unlock()
+	return 0, nil
+}
+
+func populateFileSlots(t *kernel.Task, dataAddr, tagsAddr hostarch.Addr, slots []*rsrcNode) error {
+	var (
+		fdBytes  [fileCopyChunk * 4]byte
+		tagBytes [fileCopyChunk * 8]byte
+	)
+	total := uint32(len(slots))
+	for off := uint32(0); off < total; off += fileCopyChunk {
+		chunk := min(total-off, uint32(fileCopyChunk))
+		fdStart, ok := elemAddr(dataAddr, off, 4)
+		if !ok {
+			return linuxerr.EFAULT
+		}
+		if _, ok := fdStart.AddLength(uint64(chunk) * 4); !ok {
+			return linuxerr.EFAULT
+		}
+		if _, err := t.CopyInBytes(fdStart, fdBytes[:chunk*4]); err != nil {
+			return linuxerr.EFAULT
+		}
+		if tagsAddr != 0 {
+			tagStart, ok := elemAddr(tagsAddr, off, 8)
+			if !ok {
+				return linuxerr.EFAULT
+			}
+			if _, ok := tagStart.AddLength(uint64(chunk) * 8); !ok {
+				return linuxerr.EFAULT
+			}
+			if _, err := t.CopyInBytes(tagStart, tagBytes[:chunk*8]); err != nil {
+				return linuxerr.EFAULT
+			}
+		}
+		for i := uint32(0); i < chunk; i++ {
+			fd := int32(hostarch.ByteOrder.Uint32(fdBytes[i*4 : (i+1)*4]))
+			var tag uint64
+			if tagsAddr != 0 {
+				tag = hostarch.ByteOrder.Uint64(tagBytes[i*8 : (i+1)*8])
+			}
+			if fd == -1 {
+				if tag != 0 {
+					return linuxerr.EINVAL
+				}
+				continue
+			}
+			file := t.GetFile(fd)
+			if file == nil {
+				return linuxerr.EBADF
+			}
+			if _, isRing := FromFile(file); isRing {
+				file.DecRef(t)
+				return linuxerr.EBADF
+			}
+			slots[off+i] = newFileRsrcNode(file, tag)
+		}
+	}
+	return nil
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) unregisterFiles(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if arg != 0 || nrArgs != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	r.tableMu.Lock()
+	if !r.files.registered {
+		r.tableMu.Unlock()
+		return 0, linuxerr.ENXIO
+	}
+	oldSlots := r.files.slots
+	r.files = fileTable{}
+	r.tableMu.Unlock()
+
+	r.registry.releaseFixedFiles(len(oldSlots))
+	r.releaseRsrcNodes(t, oldSlots)
+	return 0, nil
+}
+
+// clearFiles drops every fixed file slot during ring teardown without posting
+// tag CQEs because the ring is already closed. Only releaseResources calls
+// it, either on laneDrop or inline when releaseInlineSafe saw no fixed file,
+// so its inline DecRef never runs a lingering release on a task or poller.
+//
+// +checklocksexclude:r.tableMu
+func (r *Ring) clearFiles(ctx context.Context) {
+	r.tableMu.Lock()
+	if !r.files.registered {
+		r.tableMu.Unlock()
+		return
+	}
+	oldSlots := r.files.slots
+	r.files = fileTable{}
+	r.tableMu.Unlock()
+
+	r.registry.releaseFixedFiles(len(oldSlots))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, node := range oldSlots {
+		if node == nil || !node.decRef() {
+			continue
+		}
+		f := node.file
+		node.file = nil
+		if f != nil {
+			f.DecRef(ctx)
+		}
+	}
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) registerFilesUpdate(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if t == nil || nrArgs == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	var up linux.IOUringFilesUpdate
+	var buf [16]byte
+	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {
+		return 0, err
+	}
+	up.UnmarshalBytes(buf[:])
+	if up.Resv != 0 || up.Offset == linux.IORING_FILE_INDEX_ALLOC {
+		return 0, linuxerr.EINVAL
+	}
+	return r.updateFilesRange(t, t.FDTable(), t.MemoryManager(), up.Offset, hostarch.Addr(up.Fds), 0, nrArgs)
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) registerFilesUpdate2(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if t == nil {
+		return 0, linuxerr.EINVAL
+	}
+	var up linux.IOUringRsrcUpdate2
+	if nrArgs != uint32(up.SizeBytes()) {
+		return 0, linuxerr.EINVAL
+	}
+	var buf [32]byte
+	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {
+		return 0, err
+	}
+	up.UnmarshalBytes(buf[:])
+	if up.Nr == 0 || up.Resv != 0 || up.Resv2 != 0 || up.Offset == linux.IORING_FILE_INDEX_ALLOC {
+		return 0, linuxerr.EINVAL
+	}
+	return r.updateFilesRange(t, t.FDTable(), t.MemoryManager(), up.Offset, hostarch.Addr(up.Data), hostarch.Addr(up.Tags), up.Nr)
+}
+
+// UpdateFilesFromOp executes an IORING_OP_FILES_UPDATE request against r,
+// supporting both explicit offsets and IORING_FILE_INDEX_ALLOC.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) UpdateFilesFromOp(ctx context.Context, fdt *kernel.FDTable, uio usermem.IO, offset uint32, alloc bool, addr hostarch.Addr, nrArgs uint32) (int, error) {
+	if nrArgs == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if alloc {
+		return r.updateFilesAlloc(ctx, fdt, uio, addr, nrArgs)
+	}
+	return r.updateFilesRange(ctx, fdt, uio, offset, addr, 0, nrArgs)
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio usermem.IO, offset uint32, dataAddr, tagsAddr hostarch.Addr, nr uint32) (int, error) {
+	if nr == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	tableLen, registered := r.fileTableLen()
+	if !registered {
+		return 0, linuxerr.ENXIO
+	}
+	if uint64(offset)+uint64(nr) > uint64(tableLen) {
+		return 0, linuxerr.EINVAL
+	}
+
+	var (
+		done    int
+		loopErr error
+		dropped []*rsrcNode
+		fdBuf   [4]byte
+		tagBuf  [8]byte
+	)
+	for i := uint32(0); i < nr; i++ {
+		fd := int32(-1)
+		if dataAddr != 0 {
+			entryAddr, ok := elemAddr(dataAddr, i, 4)
+			if !ok {
+				loopErr = linuxerr.EFAULT
+				break
+			}
+			if err := copyInUser(ctx, uio, entryAddr, fdBuf[:]); err != nil {
+				loopErr = err
+				break
+			}
+			fd = int32(hostarch.ByteOrder.Uint32(fdBuf[:]))
+		}
+		var tag uint64
+		if tagsAddr != 0 {
+			entryAddr, ok := elemAddr(tagsAddr, i, 8)
+			if !ok {
+				loopErr = linuxerr.EFAULT
+				break
+			}
+			if err := copyInUser(ctx, uio, entryAddr, tagBuf[:]); err != nil {
+				loopErr = err
+				break
+			}
+			tag = hostarch.ByteOrder.Uint64(tagBuf[:])
+		}
+
+		if fd == linux.IORING_REGISTER_FILES_SKIP {
+			done++
+			continue
+		}
+		if fd == -1 && tag != 0 {
+			loopErr = linuxerr.EINVAL
+			break
+		}
+
+		var newNode *rsrcNode
+		if fd != -1 {
+			if fdt == nil {
+				loopErr = linuxerr.EBADF
+				break
+			}
+			file, _ := fdt.Get(fd)
+			if file == nil {
+				loopErr = linuxerr.EBADF
+				break
+			}
+			if _, isRing := FromFile(file); isRing {
+				file.DecRef(ctx)
+				loopErr = linuxerr.EBADF
+				break
+			}
+			newNode = newFileRsrcNode(file, tag)
+		}
+
+		slot := offset + i
+		r.tableMu.Lock()
+		if !r.files.registered {
+			r.tableMu.Unlock()
+			if newNode != nil {
+				newNode.file.DecRef(ctx)
+			}
+			loopErr = linuxerr.ENXIO
+			break
+		}
+		if uint64(slot) >= uint64(len(r.files.slots)) {
+			r.tableMu.Unlock()
+			if newNode != nil {
+				newNode.file.DecRef(ctx)
+			}
+			loopErr = linuxerr.EINVAL
+			break
+		}
+		oldNode := r.files.slots[slot]
+		r.files.slots[slot] = newNode
+		r.tableMu.Unlock()
+
+		if oldNode != nil {
+			dropped = append(dropped, oldNode)
+		}
+		done++
+	}
+
+	r.releaseRsrcNodes(ctx, dropped)
+	if done > 0 {
+		return done, nil
+	}
+	return 0, loopErr
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio usermem.IO, dataAddr hostarch.Addr, nr uint32) (int, error) {
+	if _, registered := r.fileTableLen(); !registered {
+		return 0, linuxerr.ENXIO
+	}
+	if dataAddr == 0 || uio == nil {
+		return 0, linuxerr.EFAULT
+	}
+
+	var (
+		done    int
+		loopErr error
+		fdBuf   [4]byte
+	)
+	for i := uint32(0); i < nr; i++ {
+		entryAddr, ok := elemAddr(dataAddr, i, 4)
+		if !ok {
+			loopErr = linuxerr.EFAULT
+			break
+		}
+		if err := copyInUser(ctx, uio, entryAddr, fdBuf[:]); err != nil {
+			loopErr = err
+			break
+		}
+		fd := int32(hostarch.ByteOrder.Uint32(fdBuf[:]))
+		if fd < 0 {
+			loopErr = linuxerr.EINVAL
+			break
+		}
+		if fdt == nil {
+			loopErr = linuxerr.EBADF
+			break
+		}
+		file, _ := fdt.Get(fd)
+		if file == nil {
+			loopErr = linuxerr.EBADF
+			break
+		}
+		if _, isRing := FromFile(file); isRing {
+			file.DecRef(ctx)
+			loopErr = linuxerr.EBADF
+			break
+		}
+		newNode := newFileRsrcNode(file, 0)
+
+		r.tableMu.Lock()
+		slot, allocErr := r.allocFreeSlotLocked(newNode)
+		r.tableMu.Unlock()
+		if allocErr != nil {
+			file.DecRef(ctx)
+			loopErr = allocErr
+			break
+		}
+
+		hostarch.ByteOrder.PutUint32(fdBuf[:], slot)
+		if err := copyOutUser(ctx, uio, entryAddr, fdBuf[:]); err != nil {
+			r.rollbackAllocSlot(ctx, slot, newNode)
+			loopErr = err
+			break
+		}
+		done++
+	}
+
+	if done > 0 {
+		return done, nil
+	}
+	return 0, loopErr
+}
+
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) rollbackAllocSlot(ctx context.Context, slot uint32, expected *rsrcNode) {
+	var removed *rsrcNode
+	r.tableMu.Lock()
+	if r.files.registered && uint64(slot) < uint64(len(r.files.slots)) && r.files.slots[slot] == expected {
+		r.files.slots[slot] = nil
+		removed = expected
+	}
+	r.tableMu.Unlock()
+	if removed != nil {
+		r.releaseRsrcNodes(ctx, []*rsrcNode{removed})
+	}
+}
+
+// allocFreeSlotLocked finds the lowest empty slot inside [allocStart, allocEnd)
+// and installs node there. Returns ENFILE when no fixed file table is
+// registered or when no free slot exists, matching Linux v6.12
+// io_uring/filetable.c:io_file_bitmap_get.
+//
+// +checklocks:r.tableMu
+func (r *Ring) allocFreeSlotLocked(node *rsrcNode) (uint32, error) {
+	if !r.files.registered {
+		return 0, linuxerr.ENFILE
+	}
+	end := min(r.files.allocEnd, uint32(len(r.files.slots)))
+	for idx := r.files.allocStart; idx < end; idx++ {
+		if r.files.slots[idx] == nil {
+			r.files.slots[idx] = node
+			return idx, nil
+		}
+	}
+	return 0, linuxerr.ENFILE
+}
+
+// +checklocksexclude:r.tableMu
+func (r *Ring) registerFileAllocRange(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	if t == nil || arg == 0 || nrArgs != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	var rng linux.IOUringFileIndexRange
+	var buf [16]byte
+	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {
+		return 0, err
+	}
+	rng.UnmarshalBytes(buf[:])
+	if rng.Resv != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	end64 := uint64(rng.Off) + uint64(rng.Len)
+	if end64 > math.MaxUint32 {
+		return 0, linuxerr.EOVERFLOW
+	}
+	end := uint32(end64)
+
+	r.tableMu.Lock()
+	if !r.files.registered {
+		r.tableMu.Unlock()
+		return 0, linuxerr.ENXIO
+	}
+	if uint64(end) > uint64(len(r.files.slots)) {
+		r.tableMu.Unlock()
+		return 0, linuxerr.EINVAL
+	}
+	r.files.allocStart = rng.Off
+	r.files.allocEnd = end
+	r.tableMu.Unlock()
+	return 0, nil
+}
+
+// CloseDirectFile removes the direct descriptor at zero-based slot and releases
+// its resource node outside engine locks.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) CloseDirectFile(ctx context.Context, slot uint32) error {
+	r.tableMu.Lock()
+	if !r.files.registered {
+		r.tableMu.Unlock()
+		return linuxerr.ENXIO
+	}
+	if uint64(slot) >= uint64(len(r.files.slots)) {
+		r.tableMu.Unlock()
+		return linuxerr.EINVAL
+	}
+	oldNode := r.files.slots[slot]
+	if oldNode == nil {
+		r.tableMu.Unlock()
+		return linuxerr.EBADF
+	}
+	r.files.slots[slot] = nil
+	r.tableMu.Unlock()
+
+	r.releaseRsrcNodes(ctx, []*rsrcNode{oldNode})
+	return nil
+}
+
+// InstallDirectFile installs file into the ring's fixed file table using the
+// Linux file_index encoding. It acquires its own reference on file on success.
+//
+// When fileIndex equals IORING_FILE_INDEX_ALLOC, it allocates the lowest empty
+// slot in the active allocation range and returns that zero-based slot index.
+// When fileIndex is nonzero and not IORING_FILE_INDEX_ALLOC, it installs file
+// at slot fileIndex-1 (replacing any existing entry) and returns 0.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) InstallDirectFile(ctx context.Context, file *vfs.FileDescription, fileIndex uint32) (int32, error) {
+	if fileIndex == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if file == nil {
+		return 0, linuxerr.EBADF
+	}
+	if _, isRing := FromFile(file); isRing {
+		return 0, linuxerr.EBADF
+	}
+
+	if fileIndex == linux.IORING_FILE_INDEX_ALLOC {
+		file.IncRef()
+		node := newFileRsrcNode(file, 0)
+		r.tableMu.Lock()
+		slot, err := r.allocFreeSlotLocked(node)
+		r.tableMu.Unlock()
+		if err != nil {
+			file.DecRef(ctx)
+			return 0, err
+		}
+		return int32(slot), nil
+	}
+
+	slot := fileIndex - 1
+	file.IncRef()
+	node := newFileRsrcNode(file, 0)
+
+	r.tableMu.Lock()
+	if !r.files.registered {
+		r.tableMu.Unlock()
+		file.DecRef(ctx)
+		return 0, linuxerr.ENXIO
+	}
+	if uint64(slot) >= uint64(len(r.files.slots)) {
+		r.tableMu.Unlock()
+		file.DecRef(ctx)
+		return 0, linuxerr.EINVAL
+	}
+	oldNode := r.files.slots[slot]
+	r.files.slots[slot] = node
+	r.tableMu.Unlock()
+
+	if oldNode != nil {
+		r.releaseRsrcNodes(ctx, []*rsrcNode{oldNode})
+	}
+	return 0, nil
+}
+
+// InstallDirectPipe installs a connected pipe pair (rFile, wFile) into the
+// ring's fixed file table and copies the two zero-based slot indices to user
+// memory at addr.
+//
+// When fileIndex equals IORING_FILE_INDEX_ALLOC, it allocates two free slots
+// inside [allocStart, allocEnd). Otherwise it installs rFile at fileIndex-1
+// and wFile at fileIndex, requiring both slots to be in range and empty.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) InstallDirectPipe(ctx context.Context, uio usermem.IO, addr hostarch.Addr, rFile, wFile *vfs.FileDescription, fileIndex uint32) error {
+	if fileIndex == 0 {
+		return linuxerr.EINVAL
+	}
+	if rFile == nil || wFile == nil {
+		return linuxerr.EBADF
+	}
+	if uio == nil || addr == 0 {
+		return linuxerr.EFAULT
+	}
+
+	rFile.IncRef()
+	wFile.IncRef()
+	rNode := newFileRsrcNode(rFile, 0)
+	wNode := newFileRsrcNode(wFile, 0)
+
+	var (
+		slot0 uint32
+		slot1 uint32
+	)
+	r.tableMu.Lock()
+	if fileIndex == linux.IORING_FILE_INDEX_ALLOC {
+		var err error
+		slot0, err = r.allocFreeSlotLocked(rNode)
+		if err != nil {
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return err
+		}
+		slot1, err = r.allocFreeSlotLocked(wNode)
+		if err != nil {
+			r.files.slots[slot0] = nil
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return err
+		}
+	} else {
+		if !r.files.registered {
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return linuxerr.ENXIO
+		}
+		slot0 = fileIndex - 1
+		if uint64(slot0)+1 >= uint64(len(r.files.slots)) {
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return linuxerr.EINVAL
+		}
+		slot1 = slot0 + 1
+		if r.files.slots[slot0] != nil || r.files.slots[slot1] != nil {
+			r.tableMu.Unlock()
+			rFile.DecRef(ctx)
+			wFile.DecRef(ctx)
+			return linuxerr.EEXIST
+		}
+		r.files.slots[slot0] = rNode
+		r.files.slots[slot1] = wNode
+	}
+	r.tableMu.Unlock()
+
+	var outBuf [8]byte
+	hostarch.ByteOrder.PutUint32(outBuf[0:4], slot0)
+	hostarch.ByteOrder.PutUint32(outBuf[4:8], slot1)
+	if err := copyOutUser(ctx, uio, addr, outBuf[:]); err != nil {
+		r.rollbackAllocSlot(ctx, slot0, rNode)
+		r.rollbackAllocSlot(ctx, slot1, wNode)
+		return err
+	}
+	return nil
+}
+
+// InstallDirectFileForRequest installs file into the ring's fixed file table
+// using the Linux file_index encoding while obeying the off-task file drop
+// invariant (B-1 / B2): any replaced file description drops via
+// req.DeferFileDrop rather than synchronously on a worker goroutine.
+//
+// +checklocksexclude:r.submitMu
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) InstallDirectFileForRequest(ctx context.Context, req *Request, file *vfs.FileDescription, fileIndex uint32) (int32, error) {
+	if fileIndex == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if file == nil {
+		return 0, linuxerr.EBADF
+	}
+	if _, isRing := FromFile(file); isRing {
+		return 0, linuxerr.EBADF
+	}
+
+	if fileIndex == linux.IORING_FILE_INDEX_ALLOC {
+		node := newFileRsrcNode(file, 0)
+		r.tableMu.Lock()
+		slot, err := r.allocFreeSlotLocked(node)
+		if err == nil {
+			file.IncRef()
+		}
+		r.tableMu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+		return int32(slot), nil
+	}
+
+	slot := fileIndex - 1
+	node := newFileRsrcNode(file, 0)
+	r.tableMu.Lock()
+	if !r.files.registered {
+		r.tableMu.Unlock()
+		return 0, linuxerr.ENXIO
+	}
+	if uint64(slot) >= uint64(len(r.files.slots)) {
+		r.tableMu.Unlock()
+		return 0, linuxerr.EINVAL
+	}
+	file.IncRef()
+	oldNode := r.files.slots[slot]
+	r.files.slots[slot] = node
+	r.tableMu.Unlock()
+
+	if oldNode != nil {
+		oldFile, posted := r.detachRsrcNode(oldNode)
+		if posted {
+			r.wakeCQWaiters()
+			r.flushEventFDSignal(ctx, true)
+		}
+		if oldFile != nil {
+			if req != nil {
+				req.DeferFileDrop(oldFile)
+			} else {
+				oldFile.DecRef(ctx)
+			}
+		}
+	}
+	return 0, nil
+}
