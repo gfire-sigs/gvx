@@ -104,6 +104,8 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 - **Irreversible lockdown**: `hostlockdown.Apply` runs once per process. A later `New` or `Restore` in the same process fails when it needs a resource that the active lockdown denies.
 - **One-shot execution**: A `Sandbox` runs one guest. Start a new `Sandbox` to run the image again.
 - **Save barriers**: Host terminal input and stdin reads park during a checkpoint save. `QuiesceForSave` and `ResumeAfterSave` in `pkg/gvx/boot_stdio.go` and `pkg/gvx/stdin_pump.go` pause host input reads until the save completes.
+- **Guest TCP drain**: A checkpoint closes the guest end of every open `net.dial` tunnel and published TCP connection before the save. `GuestTCPDialer.Drain` in `pkg/netbackend/guest_tcp_dialer.go` then waits until no relay of these connections has a call in flight on the guest Netstack. The state encoder cannot save the channel waiter of such a call. When a Go caller's context ends first, such as at a deadline, `Checkpoint` fails with `ErrCheckpointNATTunnelActive` and restores the guest's prior pause state. A control checkpoint request carries no timeout, so only a client cancel or a control server stop ends its drain early.
+- **Published UDP sessions**: The drain skips published UDP ports. The relay of a session waits in a read on the guest Netstack until `net.udp.idle_timeout` passes without a datagram. A checkpoint in that window fails in the save with `type "waiter.ChannelNotifier" is not registered`. Without `LeaveRunning`, the failed save also stops the guest, because it already removed the guest network configuration. `TestCheckpointFailsWithIdlePublishedUDPSession` in `pkg/gvx/portforward_test.go` records this limit.
 
 ---
 

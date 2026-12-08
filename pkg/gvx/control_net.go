@@ -30,9 +30,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/tcpip"
-	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
-	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 )
 
 func toPortRuleInfo(b netbackend.BoundPortRule) control.PortRuleInfo {
@@ -358,13 +356,6 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 	if _, _, err := s.activeKernelChecked(ctx); err != nil {
 		return err
 	}
-	tunnels, err := s.admitNATControlTunnel()
-	if err != nil {
-		return err
-	}
-	if tunnels != nil {
-		defer s.releaseNATControlTunnel(tunnels)
-	}
 	s.mu.Lock()
 	st := s.netStack
 	netMode := s.cfg.NetworkMode
@@ -397,7 +388,7 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 
 	var flowCtx context.Context
 	var untrack func()
-	dialAddr := func(ipStr string) (*gonet.TCPConn, string, error) {
+	dialAddr := func(ipStr string) (*netbackend.GuestTCPConn, string, error) {
 		addr, err := netip.ParseAddr(ipStr)
 		if err != nil || !addr.Is4() {
 			return nil, "", control.NewErrorf(control.CodeInvalidArgument, "invalid guest IPv4 %q", ipStr)
@@ -430,7 +421,7 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 			}
 			return nil, "", control.NewError(control.CodeForbiddenByPolicy, "NAT policy denied net.dial")
 		}
-		conn, dErr := gonet.DialContextTCP(attemptCtx, st, full, ipv4.ProtocolNumber)
+		conn, dErr := s.guestTCP.Dial(attemptCtx, st, full)
 		if dErr != nil {
 			if cause := context.Cause(attemptCtx); cause != nil {
 				dErr = cause
@@ -467,6 +458,9 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if errors.Is(err, net.ErrClosed) {
+			return control.NewError(control.CodeBusy, "a checkpoint is in progress")
+		}
 		return control.NewErrorf(control.CodeNotFound, "dial guest %s:%d: %v", guestIP, req.GuestPort, err)
 	}
 
@@ -494,71 +488,4 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 func netDialCanceled(err error) bool {
 	return errors.Is(err, netbackend.ErrNATPolicyRevoked) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-}
-
-// A tunnel stays in its group until it closes. Clearing both limits starts
-// a new group without releasing old tunnels that can still have queued writes.
-type natTunnelGroup struct {
-	active int
-	shaped bool
-}
-
-func (s *Sandbox) admitNATControlTunnel() (*natTunnelGroup, error) {
-	if s.bandwidth == nil {
-		return nil, nil
-	}
-	if !s.opMu.TryRLock() {
-		return nil, control.NewError(control.CodeBusy, "sandbox lifecycle operation is active")
-	}
-	defer s.opMu.RUnlock() // +checklocksforce: TryRLock succeeds on this path.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.activeKernel == nil {
-		return nil, control.NewError(control.CodeBusy, "sandbox is not running")
-	}
-	if s.natTunnelGroup == nil {
-		s.natTunnelGroup = &natTunnelGroup{shaped: s.bandwidth.Rates() != (netbackend.BandwidthRates{})}
-	}
-	g := s.natTunnelGroup
-	g.active++
-	if g.shaped {
-		s.shapedNATTunnels++
-	}
-	return g, nil
-}
-
-func (s *Sandbox) releaseNATControlTunnel(g *natTunnelGroup) {
-	s.mu.Lock()
-	g.active--
-	if g.shaped {
-		s.shapedNATTunnels--
-	}
-	if g.active == 0 && g == s.natTunnelGroup {
-		s.natTunnelGroup = nil
-	}
-	s.mu.Unlock()
-}
-
-// The caller holds opMu for reading. Checkpoint takes it for writing.
-func (s *Sandbox) setNATBandwidth(rates netbackend.BandwidthRates) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if g := s.natTunnelGroup; g != nil {
-		if rates == (netbackend.BandwidthRates{}) {
-			if g.shaped {
-				s.natTunnelGroup = nil
-			}
-		} else if !g.shaped {
-			g.shaped = true
-			s.shapedNATTunnels += g.active
-		}
-	}
-	s.bandwidth.SetRates(rates)
-}
-
-// Checkpoint holds opMu to exclude rate changes and new tunnel admission.
-func (s *Sandbox) hasShapedNATControlTunnel() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.shapedNATTunnels != 0
 }

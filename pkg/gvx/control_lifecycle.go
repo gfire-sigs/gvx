@@ -523,7 +523,7 @@ func (s *Sandbox) applyResourceUpdate(k *kernel.Kernel, req control.ResourceUpda
 		attrs["tuning_keys"] = strconv.Itoa(len(req.Tuning))
 	}
 	if updateQoS {
-		s.setNATBandwidth(rates)
+		s.bandwidth.SetRates(rates)
 		if req.NetTXBPS != nil {
 			attrs["net_tx_bps"] = strconv.FormatUint(rates.TXBPS, 10)
 		}

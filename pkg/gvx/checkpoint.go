@@ -54,8 +54,11 @@ var ErrCheckpointExecActive = errors.New("gvx: active exec sessions prevent chec
 // Deprecated: Checkpoint now quiesces and records active rpcfs mounts.
 var ErrCheckpointRPCFSActive = errors.New("gvx: unmount active rpcfs proxy mounts before checkpointing")
 
-// ErrCheckpointNATTunnelActive reports that a NAT tunnel still needs to drain.
-var ErrCheckpointNATTunnelActive = errors.New("gvx: close active NAT control tunnels that used bandwidth limits before checkpointing")
+// ErrCheckpointNATTunnelActive reports that a relay of a net.dial tunnel or a
+// published TCP connection still called into the guest Netstack when the
+// checkpoint context ended. The checkpoint fails and restores the prior pause
+// state of the guest.
+var ErrCheckpointNATTunnelActive = errors.New("gvx: a guest TCP relay did not drain before the checkpoint context ended")
 
 // ErrCheckpointEphemeralVolume reports that checkpointing rejects sandboxes
 // started with an ephemeral ext4lite volume.
@@ -755,9 +758,6 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
 	}
-	if s.hasShapedNATControlTunnel() {
-		return ErrCheckpointNATTunnelActive
-	}
 	rpcQuiescers := s.rpcSaveQuiescers()
 	if s.activeExecCount() > 0 {
 		if !opts.Force {
@@ -843,6 +843,10 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		rpcQuiescedHere = true
 	}
 	s.drainDialedUnixConnsForSave()
+	if err := s.guestTCP.Drain(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
+	}
+	defer s.guestTCP.Resume()
 	eth0 := s.snapshotEth0()
 
 	stateWriter := stateio.NewBufioWriteCloser(nopCloseWriter{files.state})
@@ -1030,9 +1034,6 @@ func (s *Sandbox) checkpointStreamRun(
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
 	}
-	if s.hasShapedNATControlTunnel() {
-		return ErrCheckpointNATTunnelActive
-	}
 	rpcQuiescers := s.rpcSaveQuiescers()
 	if s.activeExecCount() > 0 {
 		if !opts.Force {
@@ -1120,6 +1121,10 @@ func (s *Sandbox) checkpointStreamRun(
 		rpcQuiescedHere = true
 	}
 	s.drainDialedUnixConnsForSave()
+	if err := s.guestTCP.Drain(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
+	}
+	defer s.guestTCP.Resume()
 	eth0 := s.snapshotEth0()
 
 	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser

@@ -93,8 +93,7 @@ type Sandbox struct {
 	portForwarder       *netbackend.PortForwarder
 	bandwidth           *netbackend.BandwidthShaper
 	natPolicy           *netbackend.NATPolicy
-	natTunnelGroup      *natTunnelGroup // protected by mu
-	shapedNATTunnels    int             // protected by mu
+	guestTCP            netbackend.GuestTCPDialer
 	wgEndpoint          *netbackend.WireGuardEndpoint
 	wgPeerPort          uint16
 	packetLink          *netbackend.PacketLink

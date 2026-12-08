@@ -15,16 +15,23 @@
 package gvx
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
+	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 )
 
 func TestParsePortForwardDockerForms(t *testing.T) {
@@ -224,4 +231,111 @@ func TestSandboxCloseConcurrentGuestUnixDialNoDeadlock(t *testing.T) {
 		t.Fatal("Sandbox.Close() deadlocked against concurrent dialGuestUnix")
 	}
 	dialWG.Wait()
+}
+
+// TestCheckpointEndsIdlePublishedTCPConnection checkpoints while a published
+// TCP connection is idle, so its relay waits in a read on the guest Netstack.
+func TestCheckpointEndsIdlePublishedTCPConnection(t *testing.T) {
+	cacheDir, regURL, imgRef := buildControlTestImage(t)
+	rs := startControlTestSandbox(t, Config{
+		Name:            "pf-ckpt",
+		OCIImage:        imgRef,
+		OCICacheDir:     cacheDir,
+		RegistryBaseURL: regURL,
+		NetworkMode:     NetModeNAT,
+		CheckpointDir:   t.TempDir(),
+		PortForwards: []PortForward{
+			{GuestPort: 18090, Protocol: "tcp", BindAddress: "127.0.0.1"},
+			{GuestPort: 18091, Protocol: "tcp", BindAddress: "127.0.0.1"},
+		},
+	})
+	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	st := guestStack(rs.sb)
+	published := rs.sb.PublishedPorts()
+
+	connect := func(p PublishedPort) net.Conn {
+		var host net.Conn
+		guest := acceptGuestTCP(ctx, t, st, tcpip.FullAddress{Port: p.GuestPort}, func() {
+			var err error
+			if host, err = new(net.Dialer).DialContext(ctx, "tcp", net.JoinHostPort(p.HostAddr, strconv.Itoa(int(p.HostPort)))); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = host.Close() })
+		})
+		if _, err := guest.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if err := host.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(host, b[:]); err != nil || b[0] != 'x' {
+			t.Fatalf("published read on guest port %d = %q, %v; want x", p.GuestPort, b, err)
+		}
+		return host
+	}
+
+	host := connect(published[0])
+	if err := rs.sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: true}); err != nil {
+		t.Fatalf("Checkpoint with an idle published connection: %v", err)
+	}
+	if err := host.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := host.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("published read after checkpoint = %d bytes, %v; want EOF", n, err)
+	}
+	connect(published[1])
+}
+
+// TestCheckpointFailsWithIdlePublishedUDPSession records a limit of the
+// checkpoint drain. The relay of a published UDP session waits in a read on its
+// guest Netstack endpoint until the session idles out, so the save fails.
+func TestCheckpointFailsWithIdlePublishedUDPSession(t *testing.T) {
+	cacheDir, regURL, imgRef := buildControlTestImage(t)
+	rs := startControlTestSandbox(t, Config{
+		Name:            "pf-udp-ckpt",
+		OCIImage:        imgRef,
+		OCICacheDir:     cacheDir,
+		RegistryBaseURL: regURL,
+		NetworkMode:     NetModeNAT,
+		CheckpointDir:   t.TempDir(),
+		PortForwards:    []PortForward{{GuestPort: 18092, Protocol: "udp", BindAddress: "127.0.0.1"}},
+	})
+	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	p := rs.sb.PublishedPorts()[0]
+	guest, err := gonet.DialUDP(guestStack(rs.sb), &tcpip.FullAddress{Port: p.GuestPort}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = guest.Close() })
+	host, err := net.Dial("udp", net.JoinHostPort(p.HostAddr, strconv.Itoa(int(p.HostPort))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+	exchange := func(b byte) {
+		t.Helper()
+		if _, err := host.Write([]byte{b}); err != nil {
+			t.Fatal(err)
+		}
+		if err := guest.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var got [1]byte
+		if n, _, err := guest.ReadFrom(got[:]); err != nil || n != 1 || got[0] != b {
+			t.Fatalf("guest datagram = %q, %v; want %q", got[:n], err, b)
+		}
+	}
+
+	exchange('x')
+	err = rs.sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: true})
+	if err == nil || !strings.Contains(err.Error(), `"waiter.ChannelNotifier" is not registered`) {
+		t.Fatalf("Checkpoint with an idle published UDP session = %v; want a save failure on the waiter of the relay read. Update docs/components/sandbox.md when the drain covers published UDP", err)
+	}
+	exchange('y')
 }

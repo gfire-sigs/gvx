@@ -137,6 +137,7 @@ func (s *Sandbox) initPortForwarder() error {
 	pf := netbackend.NewPortForwarder(s.cfg.Tuning)
 	pf.SetBandwidthShaper(s.bandwidth)
 	pf.SetNATPolicy(s.natPolicy)
+	pf.SetGuestTCPDialer(&s.guestTCP)
 	pf.SetGuestUnixDialer(s.dialGuestUnix)
 	if !s.cfg.DisableHostLockdown {
 		pf.SetAccept(hostlockdown.AcceptListener)
