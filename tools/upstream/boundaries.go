@@ -328,6 +328,23 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{"pkg/sentry/platform/*", "pkg/sentry/kernel/*"}, tier2UpperBans...),
 	},
 	{
+		pkg:  "pkg/sentry/iouring",
+		tier: Tier1Additive,
+		allowed: []string{
+			"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr",
+			"pkg/hostarch", "pkg/ilist", "pkg/log", "pkg/safemem",
+			"pkg/sentry/fsimpl/eventfd", "pkg/sentry/inet", "pkg/sentry/kernel",
+			"pkg/sentry/kernel/auth", "pkg/sentry/kernel/futex", "pkg/sentry/kernel/ipc",
+			"pkg/sentry/ktime", "pkg/sentry/limits",
+			"pkg/sentry/memmap", "pkg/sentry/mm", "pkg/sentry/pgalloc", "pkg/sentry/usage",
+			"pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/usermem", "pkg/waiter",
+		},
+		forbidden: append([]string{
+			"pkg/sentry/syscalls/*", "pkg/sentry/socket/*", "pkg/sentry/platform/*",
+			"pkg/sentry/fsimpl/iouringfs",
+		}, tier2UpperBans...),
+	},
+	{
 		pkg:           "pkg/sentry/fsimpl/hostfs",
 		tier:          Tier1Additive,
 		subtree:       true,
@@ -950,6 +967,7 @@ func tier2AllPackages() []string {
 // sentryAPIUsers lists gvx-owned packages that implement or call Sentry interfaces.
 var sentryAPIUsers = []string{
 	"pkg/gvx",
+	"pkg/sentry/iouring",
 	"pkg/sentry/fsimpl/hostfs",
 	"pkg/sentry/fsimpl/ext4lite",
 	"pkg/sentry/fsimpl/rpcfs",
@@ -1035,6 +1053,9 @@ var boundaryExceptions = []importException{
 
 	// pkg/tcpip/link/vxlan: the bound on transmit nesting.
 	{[]string{"pkg/tcpip/link/vxlan"}, "pkg/goid", "VXLAN transmit counts its nesting for each goroutine to stop a route loop"},
+
+	// pkg/sentry/iouring: the execution capability of a goroutine.
+	{[]string{"pkg/sentry/iouring"}, "pkg/goid", "reference drops verify that the caller runs on the task or lane worker goroutine it claims"},
 }
 
 // boundaryTestExceptions apply to _test.go files only.
@@ -1058,7 +1079,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"e2e"}, "golang.zx2c4.com/wireguard/*", "WireGuard e2e tests pair sandboxes with an in-memory peer"},
 	{[]string{"pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf", "pkg/sentry/platform/hvcommon"}, "golang.org/x/arch/*", "unit tests disassemble generated guest stubs"},
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/socket/netlink/genetlink/wireguard", "pkg/sentry/vfs"}, "pkg/sentry/pgalloc", "unit tests back mapped file chunks or kernel memory with pgalloc.MemoryFile"},
-	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/socket/netlink/genetlink/wireguard", "pkg/sentry/vfs"}, "pkg/memutil", "unit tests allocate backing memory for pgalloc.MemoryFile"},
+	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/socket/netlink/genetlink/wireguard", "pkg/sentry/vfs", "pkg/sentry/iouring"}, "pkg/memutil", "unit tests allocate backing memory for pgalloc.MemoryFile"},
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/rpcfs", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs"}, "pkg/sentry/uniqueid", "vfs.Init in unit tests requires uniqueid.Provider on context"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs"}, "pkg/sentry/kernel/auth", "VFS unit tests pass auth.Credentials to OpenAt and MkdirAt"},

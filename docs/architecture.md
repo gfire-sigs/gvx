@@ -134,6 +134,7 @@ gvx/ (Tracks google/gvisor@go)
  │   ├── sync/, memutil/, fd/, fdnotifier/  # Cross-platform host OS primitives (Tier 2 siblings)
  │   └── sentry/
  │       ├── blockdev/                      # Lock-free 17-field disk statistics
+ │       ├── iouring/                       # Pure-Go Linux io_uring engine
  │       ├── socket/netlink/genetlink/      # Generic Netlink router and in-guest WireGuard family
  │       ├── platform/{whpx,hvf,hvcommon,kvm,systrap}/
  │       └── fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/
@@ -164,6 +165,7 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `pkg/netbackend` | Bridges Netstack to NAT forwarders or `wireguard-go`. | `pkg/state`, `pkg/tcpip/*`, `pkg/gvx/tuning` | `pkg/sentry/*`, `pkg/hostlockdown`, `WinHvPlatform.dll` |
 | `pkg/hostlockdown` | Host self-lockdown across Windows, macOS, Linux, and Android. | `golang.org/x/sys/windows`, `internal/xsys/unix` | `pkg/sentry/*`, `pkg/tcpip/*`, `pkg/gvx/*` |
 | `pkg/sentry/kernel` | OS-agnostic Linux tasks, signals, and syscalls (`amd64`, `arm64`). | `pkg/abi/linux`, `pkg/sentry/platform`, `pkg/sentry/vfs`, `pkg/sync`, `internal/weakmap` | `golang.org/x/sys/windows`, `pkg/hostlockdown` |
+| `pkg/sentry/iouring` | Pure-Go Linux `io_uring` rings, queues, workers, and SQPOLL. | `pkg/abi/linux`, `pkg/sentry/{kernel,vfs,mm,pgalloc,ktime,limits}`, `pkg/state`, `pkg/sync`, `pkg/waiter` | `pkg/sentry/syscalls/*`, `pkg/sentry/socket/*`, `pkg/sentry/platform/*`, `pkg/sentry/fsimpl/iouringfs` |
 | `pkg/sentry/platform/hvcommon` | Shared Stage-2 GPA mapper, `CommHeader`, Stage-1 pool, encoders. | `pkg/hostarch`, `pkg/sentry/memmap` | `pkg/sentry/kernel`, `pkg/sentry/vfs` |
 | `pkg/sentry/platform/whpx` | Windows Hypervisor Platform backend (`amd64`, `arm64`). | `pkg/sentry/platform`, `hvcommon`, `pkg/memutil`, `pkg/abi/linux`, `windows` | `pkg/sentry/kernel`, `pkg/sentry/vfs` |
 | `pkg/sentry/platform/hvf` | macOS `Hypervisor.framework` backend (`arm64`). | `pkg/sentry/platform`, `hvcommon`, `pkg/memutil`, `pkg/abi/linux`, `internal/xsys/unix` | `pkg/sentry/kernel`, `pkg/sentry/vfs` |
@@ -180,7 +182,7 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 
 | Isolation Tier | File Paths | Upstream Overlap | Maintenance Rule |
 | :--- | :--- | ---: | :--- |
-| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
+| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/iouring/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` (`< 4.5%` CI gate) | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
@@ -379,12 +381,13 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | Code-only task hook slices (`RegisterTaskExitHook`, `RegisterTaskExecHook`, `RegisterTaskPreExecHook`) | `pkg/sentry/kernel` | Appended during `init` only; callbacks carry no per-sandbox mutable state and dispatch against the exiting or execing `kernel.Task`. |
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
 | Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `extLockdownRecvMsgFD`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown (`ErrLockdownActive` on incompatible spawns), or `CapDebug` logging. |
+| `io_uring` test hooks (`test*Hook` function variables) and `quiesceMaxPasses` | `pkg/sentry/iouring` | Only package tests set them; production code leaves each hook nil and the pass bound at 16. They hold no guest-visible state. |
 | Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
 | Per-Sandbox Owned State | Owning Key |
 | :--- | :--- |
 | Memory usage accounting, `/proc/meminfo`, `memory.current`/`memory.stat`, OOM enforcer, WireGuard memory charge | `pgalloc.MemoryFile.Accounting` |
-| Engine fault cause, reported total memory, `/dev/kmsg` ring (`kernelExtState`), node sysctls, `shm_rmid_forced`, cgroup registry | `kernel.Kernel` or namespace |
+| Engine fault cause, reported total memory, `/dev/kmsg` ring (`kernelExtState`), node sysctls, `shm_rmid_forced`, cgroup registry, `io_uring` `Registry` (limits, rings, inflight accounting) | `kernel.Kernel` or namespace |
 | Policy-routing FIB, `rp_filter`, proxy ARP, bridge netfilter switches, `xt_recent`, `ipset`, `vxlan`, WireGuard links, `stackExtState`, disk registry | Network stack or VFS |
 
 > [!IMPORTANT]
@@ -479,7 +482,7 @@ Integration evidence covers commit `f3b7ef4` (post-upstream `90a2f3f7`) across f
 
 ### 4.5 The gVisor Static Analyzers (`tools/gvisorlint`)
 
-`scripts/gvisorlint.sh` runs `checklocks`, `checkconst`, and `checklinkname` via `go vet` across all five targets. Fix real lock-order or field-guard bugs first. Add `// +checklocksforce:` or `// +checklocksignore:` only with justification when SSA cannot prove a valid lock path. `tools/gvisorlint/baseline.txt` records accepted upstream findings only.
+`scripts/gvisorlint.sh` runs `checklocks`, `checkconst`, `checklinkname`, and the `gvx` analyzer `checkquiesce` via `go vet` across all five targets. `checkquiesce` rejects untracked goroutines, timers, and foreign callback registrations in the `io_uring` engine and opcode files. It also rejects a `blocker` value minted outside `Shutdown`, so only `Shutdown` joins engine goroutines without a deadline. Fix real lock-order or field-guard bugs first. Add `// +checklocksforce:` or `// +checklocksignore:` only with justification when SSA cannot prove a valid lock path. `tools/gvisorlint/baseline.txt` records accepted upstream findings only.
 
 ### 4.6 Native State Code Generator (`tools/gostateify`)
 
