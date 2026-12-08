@@ -112,7 +112,7 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 | `resource.update` | Unary | Update memory, CPU bandwidth, PIDs, LAN isolation, NAT rates (`net_tx_bps`, `net_rx_bps`), or mutable tunables. |
 | `port.list` | Unary | List static, auto-published, and dynamic port and guest Unix socket rules (`guest_socket`). |
 | `port.add` / `port.remove` | Unary | Add or remove host-to-guest NAT port rules and guest Unix socket rules. |
-| `net.dial` | Bidirectional stream | Dial a guest TCP endpoint inside Netstack and relay bytes on channel `0`. |
+| `net.dial` | Bidirectional stream | Dial a guest TCP endpoint inside Netstack and relay bytes on channel `0`. A checkpoint closes the guest connection, so channel `0` reads EOF. |
 | `net.policy_get` / `net.policy_set` | Unary | Read (`net.policy.read`) or atomically replace (`net.policy.write`) the active JSON host NAT policy (bounded by 64 KiB and negotiated frame size). |
 | `net.unix_forward` / `net.unix_accept` | Event / bidirectional stream | Bind a guest Unix listener, emit `unix.accept` events, and claim each `conn_id` stream. |
 | `mount.list` / `mount.add` / `mount.remount` / `mount.remove` | Unary (optional FD) | Inspect, attach (`tmpfs`, `SCM_RIGHTS` `ext4lite`, or bind), toggle `ro`/`rw`, or unmount targets. |
@@ -138,7 +138,7 @@ Failed RPCs return a `ProtoError` carrying `code`, `message`, optional Linux `er
 | `UNSUPPORTED` | `1` | Unavailable on the active host OS, transport, or configuration (such as checkpointing an ephemeral `ext4lite` volume). |
 | `ALREADY_PAUSED` / `NOT_PAUSED` | `1` | Sandbox pause state disagrees with the request (paused sandboxes also reject `exec.start`). |
 | `NOT_FOUND` / `ALREADY_EXISTS` | `1` | Target PID, path, port, or mount is absent or conflicts with an existing entry. |
-| `BUSY` | `1` | Resource in use, or bandwidth-shaped NAT tunnels active during checkpoint. |
+| `BUSY` | `1` | Resource in use, an open published UDP session at checkpoint, a canceled or timed-out guest TCP drain, or `net.dial` during a checkpoint drain. |
 | `LIMIT_EXCEEDED` | `1` | Concurrency or resource ceiling exceeded (such as shrinking memory below usage without `--force-memory`). |
 | `EXEC_ACTIVE` | `1` | Active `exec` sessions block checkpointing without `--force`. |
 | `SANDBOX_EXITING` | `1` | Sandbox is terminating and accepts no new streams. |

@@ -55,8 +55,18 @@ var ErrCheckpointExecActive = errors.New("gvx: active exec sessions prevent chec
 // Deprecated: Checkpoint now quiesces and records active rpcfs mounts.
 var ErrCheckpointRPCFSActive = errors.New("gvx: unmount active rpcfs proxy mounts before checkpointing")
 
-// ErrCheckpointNATTunnelActive reports that a NAT tunnel still needs to drain.
-var ErrCheckpointNATTunnelActive = errors.New("gvx: close active NAT control tunnels that used bandwidth limits before checkpointing")
+// ErrCheckpointNATTunnelActive reports that a relay of a net.dial tunnel or a
+// published TCP connection still called into the guest Netstack when the
+// checkpoint context ended. The checkpoint fails and restores the prior pause
+// state of the guest.
+var ErrCheckpointNATTunnelActive = errors.New("gvx: a guest TCP relay did not drain before the checkpoint context ended")
+
+// ErrCheckpointPublishedUDPActive reports that a published UDP port still has
+// an open session. The checkpoint drain ends guest TCP relays only, so the
+// session relay still waits in a read on the guest Netstack. The checkpoint
+// fails and restores the prior pause state of the guest. The session ends
+// after net.udp.idle_timeout passes without a datagram.
+var ErrCheckpointPublishedUDPActive = errors.New("gvx: a published UDP session is still open")
 
 // ErrCheckpointEphemeralVolume reports that checkpointing rejects sandboxes
 // started with an ephemeral ext4lite volume.
@@ -686,6 +696,16 @@ func (s *Sandbox) snapshotEth0() *netbackend.Eth0Config {
 	return &cfg
 }
 
+// hasOpenPublishedUDPSessions reports whether any published UDP port still
+// has a live relay session. A checkpoint refuses while one is open. It copies
+// the forwarder under s.mu: Close clears the field under the same lock.
+func (s *Sandbox) hasOpenPublishedUDPSessions() bool {
+	s.mu.Lock()
+	pf := s.portForwarder
+	s.mu.Unlock()
+	return pf != nil && pf.HasOpenUDPSessions()
+}
+
 // Checkpoint saves the running sandbox state into the pre-opened bundle files
 // under Config.CheckpointDir. When opts.LeaveRunning is true, Checkpoint
 // resumes the sandbox after writing the bundle. When opts.LeaveRunning is
@@ -767,9 +787,6 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
 	}
-	if s.hasShapedNATControlTunnel() {
-		return ErrCheckpointNATTunnelActive
-	}
 	rpcQuiescers := s.rpcSaveQuiescers()
 	if s.activeExecCount() > 0 {
 		if !opts.Force {
@@ -796,6 +813,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
+	guestTCPDrained := false
 	defer func() {
 		if !paused {
 			return
@@ -809,6 +827,10 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 			s.userPauseQuiesced = false
 			s.mu.Unlock()
 			alreadyPaused = false
+		}
+		if guestTCPDrained {
+			guestTCPDrained = false
+			s.guestTCP.Resume()
 		}
 		if quiescedHere {
 			for _, q := range quiescers {
@@ -838,15 +860,15 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}
-	if err := files.rewindAndTruncate(); err != nil {
-		return err
-	}
 
 	if !alreadyQuiesced {
 		for _, q := range quiescers {
 			q.QuiesceForSave()
 		}
 		quiescedHere = true
+	}
+	if s.hasOpenPublishedUDPSessions() {
+		return ErrCheckpointPublishedUDPActive
 	}
 	if len(rpcQuiescers) > 0 {
 		for _, q := range rpcQuiescers {
@@ -855,6 +877,13 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		rpcQuiescedHere = true
 	}
 	s.drainDialedUnixConnsForSave()
+	if err := s.guestTCP.Drain(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
+	}
+	guestTCPDrained = true
+	if err := files.rewindAndTruncate(); err != nil {
+		return err
+	}
 	eth0 := s.snapshotEth0()
 
 	stateWriter := stateio.NewBufioWriteCloser(nopCloseWriter{files.state})
@@ -905,6 +934,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 
 	paused = false
+	guestTCPDrained = false
 	s.detachRPCMountsForStop()
 	s.checkpointStopped.Store(true)
 	s.mu.Lock()
@@ -1093,9 +1123,6 @@ func (s *Sandbox) checkpointStreamRun(
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
 	}
-	if s.hasShapedNATControlTunnel() {
-		return ErrCheckpointNATTunnelActive
-	}
 	rpcQuiescers := s.rpcSaveQuiescers()
 	if s.activeExecCount() > 0 {
 		if !opts.Force {
@@ -1120,6 +1147,7 @@ func (s *Sandbox) checkpointStreamRun(
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
+	guestTCPDrained := false
 	resumeOrRestore := func(err error) error {
 		if !paused {
 			return err
@@ -1134,6 +1162,10 @@ func (s *Sandbox) checkpointStreamRun(
 			s.userPauseQuiesced = false
 			s.mu.Unlock()
 			alreadyPaused = false
+		}
+		if guestTCPDrained {
+			guestTCPDrained = false
+			s.guestTCP.Resume()
 		}
 		if quiescedHere {
 			for _, q := range quiescers {
@@ -1176,6 +1208,9 @@ func (s *Sandbox) checkpointStreamRun(
 		}
 		quiescedHere = true
 	}
+	if s.hasOpenPublishedUDPSessions() {
+		return ErrCheckpointPublishedUDPActive
+	}
 	if len(rpcQuiescers) > 0 {
 		for _, q := range rpcQuiescers {
 			q.QuiesceForSave()
@@ -1183,6 +1218,10 @@ func (s *Sandbox) checkpointStreamRun(
 		rpcQuiescedHere = true
 	}
 	s.drainDialedUnixConnsForSave()
+	if err := s.guestTCP.Drain(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
+	}
+	guestTCPDrained = true
 	eth0 := s.snapshotEth0()
 
 	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser
@@ -1237,6 +1276,7 @@ func (s *Sandbox) checkpointStreamRun(
 	streamErr := streamFn(manifestBytes, stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
 
 	paused = false
+	guestTCPDrained = false
 	s.detachRPCMountsForStop()
 	s.mu.Lock()
 	s.userPaused = false
