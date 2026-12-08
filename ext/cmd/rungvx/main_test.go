@@ -40,7 +40,7 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			wantLines: []string{
 				"rungvx ",
 				"build options: cgo=0 tags=none extensions=none",
-				"spi: 1",
+				"spi: 2",
 			},
 		},
 		{
@@ -49,7 +49,7 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			wantLines: []string{
 				"rungvx ",
 				"build options: cgo=0 tags=ext_gpu extensions=gpu",
-				"spi: 1",
+				"spi: 2",
 				"extension gpu: modes=venus,virgl",
 			},
 		},
@@ -59,7 +59,7 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			wantLines: []string{
 				"rungvx ",
 				"build options: cgo=0 tags=ext_all extensions=gpu",
-				"spi: 1",
+				"spi: 2",
 				"extension gpu: modes=venus,virgl",
 			},
 		},

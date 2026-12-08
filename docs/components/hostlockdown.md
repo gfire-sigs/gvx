@@ -73,8 +73,8 @@ The Seatbelt profile permits only explicit mount paths, resolved targets, and `l
 
 Because `pkg/hostlockdown` forbids importing Sentry packages, `pkg/gvx` builds the `seccomp-bpf` allowlist (`runsc/boot/filter/config`) and passes `Options.InstallSyscallFilter`:
 
-1. Apply a Landlock ruleset scoped to `Options.Mounts` (ABI v1 through v5) across all threads.
-2. Build `config.Rules` for `systrap` or `kvm`, network mode, mounts, extension `RecvMsgFDs`, and loopback binds (`--auto-publish`/`--dynamic-ports`).
+1. Apply a Landlock ruleset scoped to `Options.Mounts` (ABI v1 through v5) across all threads. A `HostMount` with `Device` set names one character device and receives `READ_FILE`, `WRITE_FILE`, and, from ABI v5 on, `IOCTL_DEV` only. `Status.LandlockABI` reports the ABI of the enforced ruleset, or zero when `Apply` enforced none.
+2. Build `config.Rules` for `systrap` or `kvm`, network mode, mounts, extension `RecvMsgFDs`, extension device grants, and loopback binds (`--auto-publish`/`--dynamic-ports`).
 3. Append `EPERM` rules for `execve`, `execveat`, `clone`, `openat`, and `socket` so embedders receive Go errors instead of `SIGSYS`.
 4. Install the seccomp filter across all threads (`SECCOMP_FILTER_FLAG_TSYNC`) and run containment probes.
 
@@ -94,7 +94,8 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 
 - **Windows primary-token revert**: Compromised host code could call `SetThreadToken(nil, 0)` to drop thread restricted SIDs. The Untrusted primary token still blocks raw sockets, `NO_READ_UP` reads, and Low/Medium writes.
 - **Linux seccomp socket addresses**: `seccomp-bpf` cannot inspect `sockaddr` pointers, so Linux cannot pin a WireGuard peer UDP endpoint like macOS Seatbelt.
-- **One-way process-wide lockdown**: `hostlockdown.Apply()` is process-global; a subsequent sandbox needing helper spawns or ungranted `RecvMsgFDs` fails with `ErrLockdownActive`.
+- **One-way process-wide lockdown**: `hostlockdown.Apply()` is process-global; a subsequent sandbox needing helper spawns, ungranted `RecvMsgFDs`, or ungranted `HostDevices` or `DeviceFilters` fails with `ErrLockdownActive`.
+- **Extension device grants need Landlock ABI v5**: `ExtensionLockdown.HostDevices` adds `openat(2)` relative to one pinned `/dev` descriptor. Without Landlock `IOCTL_DEV`, that rule would reach every host device, so `pkg/gvx` refuses device grants under lockdown when the kernel lacks Landlock ABI v5, on Android, and with `--allow-bind-attach`. `LandlockABI()` probes the kernel before `Apply`, and `pkg/gvx` checks `Status.LandlockABI` again after it.
 - **Opt-out flag**: `-lockdown=false` disables confinement for debugging and emits a stderr warning.
 
 ---

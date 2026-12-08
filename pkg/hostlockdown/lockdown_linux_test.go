@@ -850,34 +850,34 @@ func TestAddLandlockMountRuleRejectsSymlinkAndMismatchedType(t *testing.T) {
 		t.Fatalf("Symlink(dir): %v", err)
 	}
 
-	if err := addLandlockMountRule(rulesetFD, subDir, handled, false, true); err == nil {
+	if err := addLandlockMountRule(rulesetFD, subDir, handled, HostMount{File: true}); err == nil {
 		t.Fatal("addLandlockMountRule accepted a directory for a file mount")
 	}
-	if err := addLandlockMountRule(rulesetFD, fifoPath, handled, false, true); err == nil {
+	if err := addLandlockMountRule(rulesetFD, fifoPath, handled, HostMount{File: true}); err == nil {
 		t.Fatal("addLandlockMountRule accepted a FIFO for a file mount")
 	}
-	if err := addLandlockMountRule(rulesetFD, targetFile, handled, false, false); err == nil {
+	if err := addLandlockMountRule(rulesetFD, targetFile, handled, HostMount{File: false}); err == nil {
 		t.Fatal("addLandlockMountRule accepted a regular file for a directory mount")
 	}
-	if err := addLandlockMountRule(rulesetFD, fileLink, handled, false, true); err == nil || !errors.Is(err, unix.ELOOP) {
+	if err := addLandlockMountRule(rulesetFD, fileLink, handled, HostMount{File: true}); err == nil || !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("addLandlockMountRule(file symlink, isFile=true) = %v, want ELOOP", err)
 	}
-	if err := addLandlockMountRule(rulesetFD, dirLink, handled, false, true); err == nil || !errors.Is(err, unix.ELOOP) {
+	if err := addLandlockMountRule(rulesetFD, dirLink, handled, HostMount{File: true}); err == nil || !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("addLandlockMountRule(dir symlink, isFile=true) = %v, want ELOOP", err)
 	}
-	if err := addLandlockMountRule(rulesetFD, fileLink, handled, false, false); err == nil || (!errors.Is(err, unix.ELOOP) && !errors.Is(err, unix.ENOTDIR)) {
+	if err := addLandlockMountRule(rulesetFD, fileLink, handled, HostMount{File: false}); err == nil || (!errors.Is(err, unix.ELOOP) && !errors.Is(err, unix.ENOTDIR)) {
 		t.Fatalf("addLandlockMountRule(file symlink, isFile=false) = %v, want ELOOP or ENOTDIR", err)
 	}
-	if err := addLandlockMountRule(rulesetFD, dirLink, handled, false, false); err == nil || (!errors.Is(err, unix.ELOOP) && !errors.Is(err, unix.ENOTDIR)) {
+	if err := addLandlockMountRule(rulesetFD, dirLink, handled, HostMount{File: false}); err == nil || (!errors.Is(err, unix.ELOOP) && !errors.Is(err, unix.ENOTDIR)) {
 		t.Fatalf("addLandlockMountRule(dir symlink, isFile=false) = %v, want ELOOP or ENOTDIR", err)
 	}
-	if err := addLandlockMountRule(rulesetFD, filepath.Join(dirLink, "target.txt"), handled, false, true); err == nil || !errors.Is(err, unix.ELOOP) {
+	if err := addLandlockMountRule(rulesetFD, filepath.Join(dirLink, "target.txt"), handled, HostMount{File: true}); err == nil || !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("addLandlockMountRule(intermediate symlink, isFile=true) = %v, want ELOOP", err)
 	}
-	if err := addLandlockMountRule(rulesetFD, targetFile, handled, false, true); err != nil {
+	if err := addLandlockMountRule(rulesetFD, targetFile, handled, HostMount{File: true}); err != nil {
 		t.Fatalf("addLandlockMountRule(regular file) = %v, want nil", err)
 	}
-	if err := addLandlockMountRule(rulesetFD, subDir, handled, false, false); err != nil {
+	if err := addLandlockMountRule(rulesetFD, subDir, handled, HostMount{File: false}); err != nil {
 		t.Fatalf("addLandlockMountRule(directory) = %v, want nil", err)
 	}
 }
@@ -1169,4 +1169,45 @@ func TestProbeLandlockABIAfterLockdown(t *testing.T) {
 	// invoking SYS_LANDLOCK_CREATE_RULESET under seccomp (which would trigger SIGSYS).
 	abi, probeErr := ProbeLandlockABI()
 	verifyProbe("post-apply", abi, probeErr)
+}
+
+func TestLandlockDeviceMountAccess(t *testing.T) {
+	for _, abi := range []int{1, 4, 5, 6} {
+		handled := landlockHandledAccessFS(abi)
+		got := landlockRuleAccessFS(handled, HostMount{Path: "/dev/null", Device: true})
+		want := uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE)
+		if abi >= 5 {
+			want |= unix.LANDLOCK_ACCESS_FS_IOCTL_DEV
+		}
+		if got != want {
+			t.Fatalf("ABI v%d device mask = %#x, want %#x", abi, got, want)
+		}
+		file := landlockRuleAccessFS(handled, HostMount{Path: "/f", File: true})
+		if file&unix.LANDLOCK_ACCESS_FS_IOCTL_DEV != 0 {
+			t.Fatalf("ABI v%d file mask = %#x has IOCTL_DEV", abi, file)
+		}
+	}
+}
+
+func TestValidateMountsDevice(t *testing.T) {
+	if _, err := os.Stat("/dev/null"); err != nil {
+		t.Skip("no /dev/null")
+	}
+	if err := validateMounts([]HostMount{{Path: "/dev/null", Device: true}}); err != nil {
+		t.Fatalf("device mount of /dev/null: %v", err)
+	}
+	file := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []HostMount{
+		{Path: file, Device: true},
+		{Path: "/dev/null", Device: true, ReadOnly: true},
+		{Path: "/dev/null", Device: true, File: true},
+		{Path: "/dev/null", File: true},
+	} {
+		if err := validateMounts([]HostMount{m}); err == nil {
+			t.Errorf("validateMounts(%+v) accepted the mount", m)
+		}
+	}
 }

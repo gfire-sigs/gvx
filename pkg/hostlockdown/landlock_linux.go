@@ -111,6 +111,23 @@ func landlockMountAccessFS(handled uint64, readOnly, isFile bool) uint64 {
 	return landlockDirWriteAccessFS & handled
 }
 
+// landlockDeviceAccessFS is the access of a device mount: read, write, and
+// device ioctl. Landlock handles IOCTL_DEV from ABI v5 on; the mask drops it
+// on older kernels, where Landlock does not restrict ioctl(2) at all.
+const landlockDeviceAccessFS = unix.LANDLOCK_ACCESS_FS_READ_FILE |
+	unix.LANDLOCK_ACCESS_FS_WRITE_FILE |
+	unix.LANDLOCK_ACCESS_FS_IOCTL_DEV
+
+// landlockRuleAccessFS returns the Landlock access rights for m, masked to
+// handled. A device mount receives landlockDeviceAccessFS; every other mount
+// receives landlockMountAccessFS.
+func landlockRuleAccessFS(handled uint64, m HostMount) uint64 {
+	if m.Device {
+		return landlockDeviceAccessFS & handled
+	}
+	return landlockMountAccessFS(handled, m.ReadOnly, m.File)
+}
+
 var (
 	errProbeAfterLockdown = errors.New("hostlockdown: cannot probe Landlock after lockdown")
 
@@ -217,15 +234,16 @@ func formatLandlockMountError(cause error) error {
 
 // applyLandlock confines filesystem path lookups to mounts before seccomp
 // blocks the Landlock system calls. It returns the symlink-resolved mount
-// paths in order.
+// paths in order and the ABI version of the enforced ruleset, or zero when it
+// enforced none.
 //
 // Preconditions: lockdownMu must be held.
-func applyLandlock(mounts []HostMount) ([]string, error) {
+func applyLandlock(mounts []HostMount) ([]string, int, error) {
 	mountsReal := make([]string, 0, len(mounts))
 	for _, m := range mounts {
 		_, real, err := resolveMountPath(m.Path)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		mountsReal = append(mountsReal, real)
 	}
@@ -233,7 +251,7 @@ func applyLandlock(mounts []HostMount) ([]string, error) {
 	// Android skips Landlock even with host mounts; prime the cache only.
 	if runtime.GOOS == "android" {
 		_, _ = probeLandlockABILocked()
-		return mountsReal, nil
+		return mountsReal, 0, nil
 	}
 
 	abi, err := probeLandlockABILocked()
@@ -241,16 +259,16 @@ func applyLandlock(mounts []HostMount) ([]string, error) {
 		var errno syscall.Errno
 		if errors.As(err, &errno) && isLandlockUnavailableErrno(errno) {
 			if len(mounts) == 0 {
-				return mountsReal, nil
+				return mountsReal, 0, nil
 			}
-			return nil, formatLandlockMountError(errno)
+			return nil, 0, formatLandlockMountError(errno)
 		}
-		return nil, err
+		return nil, 0, err
 	}
 
 	handled := landlockHandledAccessFS(abi)
 	if handled == 0 {
-		return nil, fmt.Errorf("hostlockdown: unsupported Landlock ABI version %d", abi)
+		return nil, 0, fmt.Errorf("hostlockdown: unsupported Landlock ABI version %d", abi)
 	}
 
 	attr := landlockRulesetAttrFS{handledAccessFS: handled}
@@ -262,21 +280,21 @@ func applyLandlock(mounts []HostMount) ([]string, error) {
 	)
 	runtime.KeepAlive(&attr)
 	if errno != 0 {
-		return nil, fmt.Errorf("hostlockdown: create Landlock ruleset: %w", errno)
+		return nil, 0, fmt.Errorf("hostlockdown: create Landlock ruleset: %w", errno)
 	}
 	rulesetFD := int(fdRaw)
 	defer unix.Close(rulesetFD)
 
 	for i, m := range mounts {
-		if err := addLandlockMountRule(rulesetFD, mountsReal[i], handled, m.ReadOnly, m.File); err != nil {
-			return nil, err
+		if err := addLandlockMountRule(rulesetFD, mountsReal[i], handled, m); err != nil {
+			return nil, 0, err
 		}
 	}
 
 	if err := restrictProcessLandlock(rulesetFD); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return mountsReal, nil
+	return mountsReal, abi, nil
 }
 
 func openatRetry(dirfd int, name string, openFlags int) (int, error) {
@@ -380,11 +398,17 @@ func openMountNoSymlinks(realPath string, openFlags int) (int, error) {
 // verifies that the opened descriptor matches the expected file or directory
 // mount type.
 func openLandlockMountPath(realPath string, isFile bool) (int, error) {
+	return openLandlockMountPathType(realPath, isFile, false)
+}
+
+// openLandlockMountPathType is openLandlockMountPath that also accepts a
+// character device when isDevice is set.
+func openLandlockMountPathType(realPath string, isFile, isDevice bool) (int, error) {
 	if !filepath.IsAbs(realPath) || realPath != filepath.Clean(realPath) || filepath.Dir(realPath) == realPath {
 		return -1, fmt.Errorf("hostlockdown: mount path %q for Landlock must be a clean non-root absolute path", realPath)
 	}
 	openFlags := unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC
-	if !isFile {
+	if !isFile && !isDevice {
 		openFlags |= unix.O_DIRECTORY
 	}
 	pathFD, err := openMountNoSymlinks(realPath, openFlags)
@@ -401,6 +425,13 @@ func openLandlockMountPath(realPath string, isFile bool) (int, error) {
 		_ = unix.Close(pathFD)
 		return -1, fmt.Errorf("hostlockdown: open mount %q for Landlock: %w", realPath, unix.ELOOP)
 	}
+	if isDevice {
+		if fileType != unix.S_IFCHR {
+			_ = unix.Close(pathFD)
+			return -1, fmt.Errorf("hostlockdown: device mount %q is not a character device (mode %#o)", realPath, fileType)
+		}
+		return pathFD, nil
+	}
 	if isFile && fileType != unix.S_IFREG {
 		_ = unix.Close(pathFD)
 		return -1, fmt.Errorf("hostlockdown: file mount %q is not a regular file (mode %#o)", realPath, fileType)
@@ -412,15 +443,15 @@ func openLandlockMountPath(realPath string, isFile bool) (int, error) {
 	return pathFD, nil
 }
 
-func addLandlockMountRule(rulesetFD int, realPath string, handled uint64, readOnly, isFile bool) error {
-	pathFD, err := openLandlockMountPath(realPath, isFile)
+func addLandlockMountRule(rulesetFD int, realPath string, handled uint64, m HostMount) error {
+	pathFD, err := openLandlockMountPathType(realPath, m.File, m.Device)
 	if err != nil {
 		return err
 	}
 	defer unix.Close(pathFD)
 
 	rule := unix.LandlockPathBeneathAttr{
-		Allowed_access: landlockMountAccessFS(handled, readOnly, isFile),
+		Allowed_access: landlockRuleAccessFS(handled, m),
 		Parent_fd:      int32(pathFD),
 	}
 	_, _, errno := unix.Syscall6(

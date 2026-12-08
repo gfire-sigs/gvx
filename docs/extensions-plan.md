@@ -176,7 +176,7 @@ Verbose output (`rungvx version -V`) appends deterministic key-value lines:
 compiler: gc
 buildmode: exe
 trimpath: true
-spi: 1
+spi: 2
 extension gpu: modes=venus,virgl
 ```
 
@@ -197,7 +197,9 @@ Host lockdown (`hostlockdown.Apply`) is process-wide and irreversible. On every 
 package gvx
 
 // SPIVersion increments when an exported Extension SPI contract changes.
-const SPIVersion = 1
+// Version 2 added ExtensionLockdown.HostDevices, ExtensionLockdown.DeviceFilters,
+// and KernelEnv.HostDevDirFD.
+const SPIVersion = 2
 
 // Extension configures an optional host-backed capability for one Sandbox.
 // Implementations must be immutable and safe to reuse across Sandboxes.
@@ -229,6 +231,7 @@ type KernelEnv struct {
 	VFS          *vfs.VirtualFilesystem
 	SharedMemory *shm.Importer
 	Logf         func(format string, args ...any)
+	HostDevDirFD int // core-pinned O_PATH /dev descriptor, or -1
 }
 
 type BoundExtension interface {
@@ -246,7 +249,7 @@ type BoundExtension interface {
 
 Seam 1 enforces these mandatory contracts:
 
-- **Process-wide lockdown guard**: Before calling `OpenPreLockdown`, the runner reads `hostlockdown.IsLockedDown()`. When the process is locked down, `gvx.New` returns a typed `ErrLockdownActive` error if an extension needs helper spawning. It also returns that error if a requested grant is absent from the recorded status. Non-spawning extensions whose grants already hold remain allowed. Record this rule in `docs/architecture.md` Section 3.12.
+- **Process-wide lockdown guard**: Before calling `OpenPreLockdown`, the runner reads `hostlockdown.IsLockedDown()`. When the process is locked down, `gvx.New` returns a typed `ErrLockdownActive` error if an extension needs helper spawning. It also returns that error if a requested grant (a `RecvMsgFDs` descriptor, a `HostDevices` path, or a `DeviceFilters` rule set or nvproxy capability) is absent from the recorded status. Non-spawning extensions whose grants already hold remain allowed. Record this rule in `docs/architecture.md` Section 3.12.
 - **No global registry**: Callers pass extensions per sandbox via `Config.Extensions`. Core defines no `init()` extension registry.
 - **Kernel attachment order**: The runner calls `AttachKernel` once per kernel immediately before mounting `devtmpfs` so character render nodes register on time. `KernelEnv` never exposes `*kernel.Kernel`.
 - **Immutable checkpoint policy**: Core computes checkpoint eligibility once from the bound extensions and importer usage. Both `Sandbox.Checkpoint` and `CheckpointStream` (over `-S ctl.sock` without `CheckpointDir`) enforce that cached policy, and `gvx.Restore` rejects unsupported extensions.
@@ -310,6 +313,7 @@ Extensions never supply raw BPF programs or raw Seatbelt SBPL text. Core owns ev
 
 | Host OS | Core Mechanism | Security Constraint |
 | :--- | :--- | :--- |
+| **Linux device grants (`pkg/gvx/extension_devices.go`, `pkg/gvx/extension_devices_linux.go`)** | `ExtensionLockdown.HostDevices` lists absolute, clean paths below `/dev`. Core pins one `O_PATH` `/dev` descriptor per process, passes it as `KernelEnv.HostDevDirFD`, grants Landlock `READ_FILE`, `WRITE_FILE`, and `IOCTL_DEV` on exactly those paths, and allows `openat(2)` relative to that descriptor only. `ExtensionLockdown.DeviceFilters` names core-owned seccomp rule sets: `nvproxy` or `nvproxy:<caps>` enables the nvproxy ioctl, `mmap`, and `mremap` rules. | Core refuses device grants under lockdown unless Landlock ABI v5 or later is enforced, so a kernel without Landlock, an older ABI, Android, and `AllowBindAttach` fail. Unknown filter names fail, and `nvproxy` fails in builds without `-tags nvproxy`. Core never closes the pinned descriptor, because the seccomp rule names its number. |
 | **Linux (`pkg/gvx/syscallfilter_linux.go`)** | `ExtensionLockdown.RecvMsgFDs` registers pre-opened socketpair descriptor numbers before lockdown. | Allow `SYS_RECVMSG` pinned to each reserved FD with `seccomp.EqualTo`. Do not allow `SYS_SENDMSG`, because seccomp cannot inspect `SCM_RIGHTS` payloads and a compromised Sentry could leak `os.Root` or layer FDs. Defer `AllowSharedFutex`, because `runsc/boot/filter/config/config_main.go` already allows non-private `FUTEX_WAIT` and `FUTEX_WAKE`. |
 | **macOS (`pkg/hostlockdown/lockdown_darwin.go`)** | Zero Seatbelt profile edits required. | `OpenPreLockdown` opens descriptors and `mmap` rings before `sandbox_init_with_parameters`; `(allow signal (target children))` already allows worker termination. |
 | **Windows (`pkg/gvx/helper_proc_windows.go`)** | `PreLockdownEnv.SpawnHelper` launches workers before Sentry enters its single-process job. | Core confines every worker with a restricted token and a dedicated job carrying UI limits and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Sentry retains `PROCESS_DUP_HANDLE` toward the worker; the worker receives no duplication right into Sentry. |

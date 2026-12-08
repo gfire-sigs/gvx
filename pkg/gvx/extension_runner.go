@@ -56,6 +56,7 @@ var procLockdownMu sync.RWMutex
 var (
 	extLockdownMu        sync.Mutex
 	extLockdownRecvMsgFD map[int]struct{}
+	extLockdownDevices   deviceGrants
 
 	liveHelpersMu sync.Mutex
 	liveHelpers   map[*HelperProcess]struct{}
@@ -115,7 +116,7 @@ func isProcessLockedDownSyncedWith(isLockedFn func() bool) bool {
 	return isLockedFn()
 }
 
-func recordProcessExtensionLockdown(recvMsgFDs []int) {
+func recordProcessExtensionLockdown(recvMsgFDs []int, devices deviceGrants) {
 	extLockdownMu.Lock()
 	defer extLockdownMu.Unlock()
 	if extLockdownRecvMsgFD != nil {
@@ -128,10 +129,18 @@ func recordProcessExtensionLockdown(recvMsgFDs []int) {
 		}
 	}
 	extLockdownRecvMsgFD = m
+	extLockdownDevices = deviceGrants{
+		paths:       slices.Clone(devices.paths),
+		nvproxy:     devices.nvproxy,
+		nvproxyCaps: devices.nvproxyCaps,
+	}
 }
 
-func extensionLockdownGrantSatisfied(req ExtensionLockdown) bool {
-	if len(req.RecvMsgFDs) == 0 {
+// extensionLockdownGrantSatisfied reports whether the lockdown recorded for
+// this process already grants req and its validated device grants: every
+// RecvMsgFD, every host device path, and every device filter.
+func extensionLockdownGrantSatisfied(req ExtensionLockdown, devices deviceGrants) bool {
+	if len(req.RecvMsgFDs) == 0 && devices.empty() {
 		return true
 	}
 	extLockdownMu.Lock()
@@ -144,7 +153,18 @@ func extensionLockdownGrantSatisfied(req ExtensionLockdown) bool {
 			return false
 		}
 	}
-	return true
+	return extLockdownDevices.covers(devices)
+}
+
+func (s *Sandbox) snapshotExtDevices() deviceGrants {
+	s.mu.Lock()
+	d := deviceGrants{
+		paths:       slices.Clone(s.extDevices.paths),
+		nvproxy:     s.extDevices.nvproxy,
+		nvproxyCaps: s.extDevices.nvproxyCaps,
+	}
+	s.mu.Unlock()
+	return d
 }
 
 func (s *Sandbox) snapshotExtRecvMsgFDs() []int {
@@ -156,7 +176,7 @@ func (s *Sandbox) snapshotExtRecvMsgFDs() []int {
 
 func (s *Sandbox) hasExtensionLockdownState() bool {
 	s.mu.Lock()
-	has := len(s.boundExts) > 0 || len(s.extHelpers) > 0 || len(s.extRecvMsgFDs) > 0
+	has := len(s.boundExts) > 0 || len(s.extHelpers) > 0 || len(s.extRecvMsgFDs) > 0 || !s.extDevices.empty()
 	s.mu.Unlock()
 	return has
 }
@@ -170,20 +190,30 @@ func (s *Sandbox) verifyActiveExtensionLockdown() error {
 	exts := slices.Clone(s.boundExts)
 	hasHelpers := len(s.extHelpers) > 0
 	recvMsgFDs := slices.Clone(s.extRecvMsgFDs)
+	devices := deviceGrants{
+		paths:       slices.Clone(s.extDevices.paths),
+		nvproxy:     s.extDevices.nvproxy,
+		nvproxyCaps: s.extDevices.nvproxyCaps,
+	}
 	s.mu.Unlock()
 
 	for _, entry := range exts {
 		if entry.bound.NeedsHelperSpawn() {
 			return fmt.Errorf("gvx: extension %q requires helper spawn: %w", entry.name, ErrLockdownActive)
 		}
-		if !extensionLockdownGrantSatisfied(entry.bound.LockdownRequirements()) {
+		reqs := entry.bound.LockdownRequirements()
+		extDevices, err := extensionDeviceGrants(runtime.GOOS, reqs, nvproxyFiltersBuilt)
+		if err != nil {
+			return fmt.Errorf("gvx: extension %q: %w", entry.name, err)
+		}
+		if !extensionLockdownGrantSatisfied(reqs, extDevices) {
 			return fmt.Errorf("gvx: extension %q requires lockdown grants not present in active lockdown: %w", entry.name, ErrLockdownActive)
 		}
 	}
 	if hasHelpers {
 		return fmt.Errorf("gvx: extension helper processes were not included in active lockdown: %w", ErrLockdownActive)
 	}
-	if len(recvMsgFDs) > 0 && !extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: recvMsgFDs}) {
+	if (len(recvMsgFDs) > 0 || !devices.empty()) && !extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: recvMsgFDs}, devices) {
 		return fmt.Errorf("gvx: extension requires lockdown grants not present in active lockdown: %w", ErrLockdownActive)
 	}
 	return nil
@@ -248,6 +278,7 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 	var (
 		allTopos   []sys.TopologyAddition
 		recvMsgFDs []int
+		devices    deviceGrants
 	)
 	for _, ext := range s.cfg.Extensions {
 		extName := strings.TrimSpace(ext.Name())
@@ -291,6 +322,11 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 				return fmt.Errorf("%w: extension %q requested negative RecvMsgFD %d", ErrInvalidConfig, extName, fd)
 			}
 		}
+		extDevices, err := extensionDeviceGrants(runtime.GOOS, reqs, nvproxyFiltersBuilt)
+		if err != nil {
+			return fmt.Errorf("gvx: extension %q: %w", extName, err)
+		}
+		devices.merge(extDevices)
 
 		for _, fd := range reqs.RecvMsgFDs {
 			if !slices.Contains(recvMsgFDs, fd) {
@@ -323,9 +359,40 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 		}
 		s.extSysfsTopologies = allTopos
 	}
+	if err := s.openExtensionDevices(devices, alreadyLocked); err != nil {
+		return err
+	}
 	if s.shmImporter.HasImported() {
 		s.extCheckpointBlocked = true
 	}
+	return nil
+}
+
+// openExtensionDevices checks the merged device grants of the bound
+// extensions and pins the /dev descriptor for them. Under a host lockdown that
+// this Sandbox applies, it refuses grants that Landlock would not enforce at
+// minDeviceLandlockABI or later. An active lockdown was checked when it was
+// recorded.
+func (s *Sandbox) openExtensionDevices(devices deviceGrants, alreadyLocked bool) error {
+	if devices.empty() {
+		return nil
+	}
+	if err := checkHostDevices(devices.paths); err != nil {
+		return err
+	}
+	if !s.cfg.DisableHostLockdown && !alreadyLocked {
+		if err := checkDeviceLockdown(devices, runtime.GOOS, s.cfg.AllowBindAttach, landlockABI()); err != nil {
+			return fmt.Errorf("gvx: extension host devices: %w", err)
+		}
+	}
+	if len(devices.paths) > 0 {
+		if _, err := pinHostDevDir(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.extDevices = devices
+	s.mu.Unlock()
 	return nil
 }
 
@@ -353,6 +420,7 @@ func (s *Sandbox) attachKernelExtensions(ctx context.Context, vfsObj *vfs.Virtua
 		kenv := &KernelEnv{
 			VFS:          vfsObj,
 			SharedMemory: imp,
+			HostDevDirFD: s.extensionHostDevDirFD(),
 			Logf: func(format string, args ...any) {
 				log.Infof("ext[%s]: "+format, append([]any{extName}, args...)...)
 			},

@@ -85,7 +85,7 @@ jobs:
           test "$sha1" = "$sha2"
           /tmp/rungvx-ext-1 version -V | tee /tmp/ext-version.txt
           grep -q "build options: cgo=0 tags=ext_gpu extensions=gpu" /tmp/ext-version.txt
-          grep -q "spi: 1" /tmp/ext-version.txt
+          grep -q "spi: 2" /tmp/ext-version.txt
           grep -q "extension gpu: modes=venus,virgl" /tmp/ext-version.txt
 
           ./scripts/repro-build.sh /tmp/rungvx-pure ./cmd/rungvx
