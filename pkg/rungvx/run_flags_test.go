@@ -204,7 +204,7 @@ func TestNetworkForAcceptsOnlyCLIModes(t *testing.T) {
 		want     []string
 		mustOmit string
 	}{
-		{"host", []string{"own network stack", "--auto-publish", "-p", "host.docker.internal"}, ""},
+		{"host", []string{"own network stack", "--auto-publish", "or -p", "host.docker.internal"}, ""},
 		{"container", []string{"own network stack"}, "host.docker.internal"},
 		{"container:db", []string{"own network stack"}, "host.docker.internal"},
 		{"mynet", []string{"nat (or bridge), wg, or none"}, ""},
