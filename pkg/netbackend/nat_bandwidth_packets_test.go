@@ -74,7 +74,7 @@ func newNATPacketTestStack(t *testing.T, f natPacketFamily, cfg NATConfig) (*sta
 	if err := configureLoopbackNIC(s, LoopbackNICID); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureNATNIC(s, Eth0NICID, checksumOffloadEndpoint{guest}, checksumOffloadEndpoint{host}, nf); err != nil {
+	if err := configureNATNIC(s, Eth0NICID, checksumOffloadEndpoint{guest}, checksumOffloadEndpoint{host}, nf, nil); err != nil {
 		t.Fatal(err)
 	}
 	forwarder := udp.NewForwarder(nf.stack, nf.handleUDP)

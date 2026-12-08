@@ -362,7 +362,7 @@ func NewNATStack(cfg NATConfig) (*stack.Stack, *NATForwarder, error) {
 	}
 	fwd.stack = hostStack
 	fwd.guestStack = s
-	if err := configureNATNIC(s, Eth0NICID, checksumOffloadEndpoint{guestEP}, checksumOffloadEndpoint{hostEP}, fwd); err != nil {
+	if err := configureNATNIC(s, Eth0NICID, checksumOffloadEndpoint{guestEP}, checksumOffloadEndpoint{hostEP}, fwd, nil); err != nil {
 		_ = fwd.Close()
 		s.Close()
 		return nil, nil, err
@@ -444,7 +444,7 @@ func configureLoopbackNIC(s *stack.Stack, nicID tcpip.NICID) error {
 	return nil
 }
 
-func configureNATNIC(s *stack.Stack, nicID tcpip.NICID, ep, peer stack.LinkEndpoint, nf *NATForwarder) error {
+func configureNATNIC(s *stack.Stack, nicID tcpip.NICID, ep, peer stack.LinkEndpoint, nf *NATForwarder, eth0 *Eth0Config) error {
 	linkEP := &natLinkEndpoint{
 		LinkEndpoint: ep,
 		nf:           nf,
@@ -453,15 +453,17 @@ func configureNATNIC(s *stack.Stack, nicID tcpip.NICID, ep, peer stack.LinkEndpo
 	if err := createNamedNICWithMTURange(s, nicID, Eth0NICName, linkEP, header.IPv4MinimumMTU, MaxLinkMTU); err != nil {
 		return err
 	}
-	ethAddr := tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4([4]byte{10, 0, 2, 15}),
-			PrefixLen: 24,
-		},
-	}
-	if err := s.AddProtocolAddress(nicID, ethAddr, stack.AddressProperties{}); err != nil {
-		return fmt.Errorf("netbackend: add 10.0.2.15/24 to eth0: %s", err)
+	if !eth0.useSavedAddresses() {
+		ethAddr := tcpip.ProtocolAddress{
+			Protocol: ipv4.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{
+				Address:   tcpip.AddrFrom4([4]byte{10, 0, 2, 15}),
+				PrefixLen: 24,
+			},
+		}
+		if err := s.AddProtocolAddress(nicID, ethAddr, stack.AddressProperties{}); err != nil {
+			return fmt.Errorf("netbackend: add 10.0.2.15/24 to eth0: %s", err)
+		}
 	}
 	s.SetRouteTable([]tcpip.Route{
 		{
@@ -698,19 +700,20 @@ func SnapshotEth0Config(s *stack.Stack) (Eth0Config, bool) {
 	return cfg, true
 }
 
-// apply sets cfg on s after configureNATNIC gave eth0 its defaults. Its error
-// joins each setting that is invalid or that Netstack rejected. A setting
-// that fails does not stop the others.
-func (cfg Eth0Config) apply(s *stack.Stack) error {
-	return cfg.applyWithDefault(s, tcpip.AddrFrom4([4]byte{10, 0, 2, 15}))
+func (cfg *Eth0Config) exceedsLimits() bool {
+	return len(cfg.Addresses) > maxEth0Addresses || len(cfg.Routes) > maxEth0Routes
 }
 
-func (cfg Eth0Config) applyWithDefault(s *stack.Stack, defaultAddr tcpip.Address) error {
-	if len(cfg.Addresses) > maxEth0Addresses || len(cfg.Routes) > maxEth0Routes {
+// Netstack rejects two permanent addresses with the same IP, even if their prefixes differ.
+func (cfg *Eth0Config) useSavedAddresses() bool {
+	return cfg != nil && len(cfg.Addresses) > 0 && !cfg.exceedsLimits()
+}
+
+func (cfg *Eth0Config) apply(s *stack.Stack) error {
+	if cfg.exceedsLimits() {
 		return fmt.Errorf("netbackend: eth0 config has %d addresses and %d routes, above the limits %d and %d", len(cfg.Addresses), len(cfg.Routes), maxEth0Addresses, maxEth0Routes)
 	}
 	var errs []error
-	haveDefault := false
 	for _, text := range cfg.Addresses {
 		prefix, err := netip.ParsePrefix(text)
 		if err != nil {
@@ -724,17 +727,8 @@ func (cfg Eth0Config) applyWithDefault(s *stack.Stack, defaultAddr tcpip.Address
 		if prefix.Addr().Is6() {
 			pa.Protocol = ipv6.ProtocolNumber
 		}
-		if pa.AddressWithPrefix.Address == defaultAddr {
-			haveDefault = true
-			continue
-		}
 		if err := s.AddProtocolAddress(Eth0NICID, pa, stack.AddressProperties{}); err != nil {
 			errs = append(errs, fmt.Errorf("add %s to eth0: %s", prefix, err))
-		}
-	}
-	if len(cfg.Addresses) > 0 && !haveDefault {
-		if err := s.RemoveAddress(Eth0NICID, defaultAddr); err != nil {
-			errs = append(errs, fmt.Errorf("remove %s from eth0: %s", defaultAddr, err))
 		}
 	}
 	if cfg.MTU != 0 {
@@ -778,10 +772,9 @@ func (nf *NATForwarder) AttachRestoredStack(restored *stack.Stack) error {
 	return nf.AttachRestoredStackWithConfig(restored, nil)
 }
 
-// AttachRestoredStackWithConfig is AttachRestoredStack followed by the
-// settings of eth0 in eth0 that the guest had set before the checkpoint. A nil
-// eth0 keeps the defaults of NewNATStack. A setting that Netstack rejects is
-// logged and skipped, so one bad entry never fails the restore.
+// AttachRestoredStackWithConfig rebinds the restored stack with the saved eth0
+// settings. A nil config keeps the defaults. Netstack errors on individual
+// settings are logged and do not prevent the remaining settings from applying.
 func (nf *NATForwarder) AttachRestoredStackWithConfig(restored *stack.Stack, eth0 *Eth0Config) error {
 	if restored == nil {
 		return errors.New("netbackend: restored stack is nil")
@@ -805,7 +798,7 @@ func (nf *NATForwarder) AttachRestoredStackWithConfig(restored *stack.Stack, eth
 		hostEP.Close()
 		return err
 	}
-	if err := configureNATNIC(restored, Eth0NICID, checksumOffloadEndpoint{guestEP}, checksumOffloadEndpoint{hostEP}, nf); err != nil {
+	if err := configureNATNIC(restored, Eth0NICID, checksumOffloadEndpoint{guestEP}, checksumOffloadEndpoint{hostEP}, nf, eth0); err != nil {
 		guestEP.Close()
 		hostEP.Close()
 		return err

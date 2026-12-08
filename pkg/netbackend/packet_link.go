@@ -204,7 +204,7 @@ func (e *packetLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcp
 	return e.Endpoint.WritePackets(pkts)
 }
 
-func configurePacketLinkNIC(s *stack.Stack, chEP *channel.Endpoint, quiesced *atomic.Bool, cfg normalizedPacketLinkConfig) error {
+func configurePacketLinkNIC(s *stack.Stack, chEP *channel.Endpoint, quiesced *atomic.Bool, cfg normalizedPacketLinkConfig, eth0 *Eth0Config) error {
 	linkEP := &packetLinkEndpoint{
 		Endpoint: chEP,
 		quiesced: quiesced,
@@ -212,15 +212,17 @@ func configurePacketLinkNIC(s *stack.Stack, chEP *channel.Endpoint, quiesced *at
 	if err := createNamedNICWithMTURange(s, Eth0NICID, Eth0NICName, linkEP, PacketLinkMinMTU, PacketLinkMaxMTU); err != nil {
 		return err
 	}
-	v4 := tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4(cfg.guestIPv4.Addr().As4()),
-			PrefixLen: cfg.guestIPv4.Bits(),
-		},
-	}
-	if err := s.AddProtocolAddress(Eth0NICID, v4, stack.AddressProperties{}); err != nil {
-		return fmt.Errorf("netbackend: add packet link guest IPv4 address: %s", err)
+	if !eth0.useSavedAddresses() {
+		v4 := tcpip.ProtocolAddress{
+			Protocol: ipv4.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{
+				Address:   tcpip.AddrFrom4(cfg.guestIPv4.Addr().As4()),
+				PrefixLen: cfg.guestIPv4.Bits(),
+			},
+		}
+		if err := s.AddProtocolAddress(Eth0NICID, v4, stack.AddressProperties{}); err != nil {
+			return fmt.Errorf("netbackend: add packet link guest IPv4 address: %s", err)
+		}
 	}
 	defaultRoute := tcpip.Route{
 		Destination: header.IPv4EmptySubnet,
@@ -302,7 +304,7 @@ func NewPacketLinkStack(cfg PacketLinkConfig) (*stack.Stack, *PacketLink, error)
 		return nil, nil, err
 	}
 	chEP := channel.New(pl.cfg.queueLen, pl.cfg.mtu, "")
-	if err := configurePacketLinkNIC(s, chEP, &pl.quiesced, pl.cfg); err != nil {
+	if err := configurePacketLinkNIC(s, chEP, &pl.quiesced, pl.cfg, nil); err != nil {
 		chEP.Close()
 		s.Close()
 		_ = pl.Close()
@@ -351,12 +353,12 @@ func (l *PacketLink) AttachRestoredStackWithConfig(restored *stack.Stack, eth0 *
 		return err
 	}
 	chEP := channel.New(l.cfg.queueLen, l.cfg.mtu, "")
-	if err := configurePacketLinkNIC(restored, chEP, &l.quiesced, l.cfg); err != nil {
+	if err := configurePacketLinkNIC(restored, chEP, &l.quiesced, l.cfg, eth0); err != nil {
 		chEP.Close()
 		return err
 	}
 	if eth0 != nil {
-		_ = eth0.applyWithDefault(restored, tcpip.AddrFrom4(l.cfg.guestIPv4.Addr().As4()))
+		_ = eth0.apply(restored)
 	}
 	restored.Restore()
 	l.stack = restored
