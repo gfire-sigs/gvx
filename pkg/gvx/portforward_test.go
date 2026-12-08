@@ -22,7 +22,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -291,8 +290,8 @@ func TestCheckpointEndsIdlePublishedTCPConnection(t *testing.T) {
 }
 
 // TestCheckpointFailsWithIdlePublishedUDPSession records a limit of the
-// checkpoint drain. The relay of a published UDP session waits in a read on its
-// guest Netstack endpoint until the session idles out, so the save fails.
+// checkpoint drain. The drain ends guest TCP relays only, so Checkpoint
+// refuses while a published UDP session is open.
 func TestCheckpointFailsWithIdlePublishedUDPSession(t *testing.T) {
 	cacheDir, regURL, imgRef := buildControlTestImage(t)
 	rs := startControlTestSandbox(t, Config{
@@ -334,8 +333,8 @@ func TestCheckpointFailsWithIdlePublishedUDPSession(t *testing.T) {
 
 	exchange('x')
 	err = rs.sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: true})
-	if err == nil || !strings.Contains(err.Error(), `"waiter.ChannelNotifier" is not registered`) {
-		t.Fatalf("Checkpoint with an idle published UDP session = %v; want a save failure on the waiter of the relay read. Update docs/components/sandbox.md when the drain covers published UDP", err)
+	if !errors.Is(err, ErrCheckpointPublishedUDPActive) {
+		t.Fatalf("Checkpoint with an idle published UDP session = %v; want %v. Update docs/components/sandbox.md when the drain covers published UDP", err, ErrCheckpointPublishedUDPActive)
 	}
 	exchange('y')
 }

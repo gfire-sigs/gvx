@@ -60,6 +60,13 @@ var ErrCheckpointRPCFSActive = errors.New("gvx: unmount active rpcfs proxy mount
 // state of the guest.
 var ErrCheckpointNATTunnelActive = errors.New("gvx: a guest TCP relay did not drain before the checkpoint context ended")
 
+// ErrCheckpointPublishedUDPActive reports that a published UDP port still has
+// an open session. The checkpoint drain ends guest TCP relays only, so the
+// session relay still waits in a read on the guest Netstack. The checkpoint
+// fails and restores the prior pause state of the guest. The session ends
+// after `net.udp.idle_timeout` passes without a datagram.
+var ErrCheckpointPublishedUDPActive = errors.New("gvx: a published UDP session is still open")
+
 // ErrCheckpointEphemeralVolume reports that checkpointing rejects sandboxes
 // started with an ephemeral ext4lite volume.
 var ErrCheckpointEphemeralVolume = errors.New("gvx: sandboxes with ephemeral ext4lite volumes cannot be checkpointed")
@@ -688,6 +695,12 @@ func (s *Sandbox) snapshotEth0() *netbackend.Eth0Config {
 	return &cfg
 }
 
+// hasOpenPublishedUDPSessions reports whether any published UDP port still
+// has a live relay session. A checkpoint refuses while one is open.
+func (s *Sandbox) hasOpenPublishedUDPSessions() bool {
+	return s.portForwarder != nil && s.portForwarder.HasOpenUDPSessions()
+}
+
 // Checkpoint saves the running sandbox state into the pre-opened bundle files
 // under Config.CheckpointDir. When opts.LeaveRunning is true, Checkpoint
 // resumes the sandbox after writing the bundle. When opts.LeaveRunning is
@@ -847,6 +860,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
 	}
 	defer s.guestTCP.Resume()
+	if s.hasOpenPublishedUDPSessions() {
+		return ErrCheckpointPublishedUDPActive
+	}
 	eth0 := s.snapshotEth0()
 
 	stateWriter := stateio.NewBufioWriteCloser(nopCloseWriter{files.state})
@@ -1125,6 +1141,9 @@ func (s *Sandbox) checkpointStreamRun(
 		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
 	}
 	defer s.guestTCP.Resume()
+	if s.hasOpenPublishedUDPSessions() {
+		return ErrCheckpointPublishedUDPActive
+	}
 	eth0 := s.snapshotEth0()
 
 	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser

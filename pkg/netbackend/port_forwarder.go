@@ -1458,6 +1458,31 @@ func (pf *PortForwarder) runUDPSession(b *boundUDPForward, sess *udpForwardSessi
 	}, sess.clock, udpIdle)
 }
 
+// HasOpenUDPSessions reports whether any published UDP port still has a live
+// relay session in its table. A checkpoint refuses while one is open: the
+// relay waits in a read on the guest Netstack, and the state encoder cannot
+// save its channel waiter.
+func (pf *PortForwarder) HasOpenUDPSessions() bool {
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	for _, b := range pf.udpList {
+		if len(b.sessions) > 0 {
+			return true
+		}
+	}
+	for _, b := range pf.manualUDP {
+		if len(b.sessions) > 0 {
+			return true
+		}
+	}
+	for _, b := range pf.dynUDP {
+		if len(b.sessions) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 var guestLoopbackIPv4 = tcpip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 func guestLoopbackAddr(port uint16) tcpip.FullAddress {

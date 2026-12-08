@@ -335,7 +335,7 @@ SSL_CERT_FILE=$PWD/corp-root.pem rungvx run --host-ca-certs alpine:3.20 wget -qO
 
 A checkpoint directory holds four files (`manifest.json`, `state.img`, `pages.meta`, `pages.img`). Pre-open `-checkpoint-dir` and `-control-socket` at startup (or stream with `rungvx checkpoint -o`), because lockdown blocks new host opens. `rungvx restore` validates host OS, architecture, backend, address holes, layer digests, mounts, `root_volume`, and network mode before re-applying lockdown.
 
-Bundles omit NAT bandwidth caps and NAT firewall rules: pass `--net-tx-bps`/`--net-rx-bps` or `--nat-policy-file` explicitly on restore. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore. A checkpoint fails while a published UDP port has an open session. Without `-leave-running`, the sandbox then stops even though the checkpoint failed. The session ends after `net.udp.idle_timeout` passes without a datagram.
+Bundles omit NAT bandwidth caps and NAT firewall rules: pass `--net-tx-bps`/`--net-rx-bps` or `--nat-policy-file` explicitly on restore. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore. A checkpoint fails while a published UDP port has an open session. The refused checkpoint restores the prior pause state, so the sandbox keeps running. The session ends after `net.udp.idle_timeout` passes without a datagram.
 
 > [!IMPORTANT]
 > Supply matching workspace, bind mounts, named volumes, and `-rootfs-volume` on `restore`. Pass `--serve HOST:GUEST[:ro|rw]` to reattach `rpcfs` mounts. A checkpoint closes open `port-forward` tunnels and published TCP connections.

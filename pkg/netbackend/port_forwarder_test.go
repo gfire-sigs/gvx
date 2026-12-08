@@ -18,6 +18,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"testing"
@@ -349,6 +350,33 @@ func TestPortForwarderUDPSessionLimit(t *testing.T) {
 	}
 	if got := <-seen; got.payload != "probe" {
 		t.Fatalf("guest received %q, want the probe only: the third client is over the limit", got.payload)
+	}
+}
+func TestPortForwarderHasOpenUDPSessions(t *testing.T) {
+	pf := NewPortForwarder(tuning.Values{})
+	// No Start and no bound sockets: the tables below are the whole state.
+	if pf.HasOpenUDPSessions() {
+		t.Fatal("HasOpenUDPSessions() = true with no rules; want false")
+	}
+	client := func(port int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(port))
+	}
+	pf.udpList = []*boundUDPForward{{sessions: map[netip.AddrPort]*udpForwardSession{
+		client(1): {},
+	}}}
+	pf.manualUDP = []*boundUDPForward{{sessions: map[netip.AddrPort]*udpForwardSession{}}}
+	pf.dynUDP = map[dynPortKey]*boundUDPForward{
+		{proto: "Udp", port: 5300}: {sessions: map[netip.AddrPort]*udpForwardSession{
+			client(2): {},
+		}},
+	}
+	if !pf.HasOpenUDPSessions() {
+		t.Fatal("HasOpenUDPSessions() = false with static and auto sessions; want true")
+	}
+	pf.udpList = nil
+	pf.dynUDP = nil
+	if pf.HasOpenUDPSessions() {
+		t.Fatal("HasOpenUDPSessions() = true with only an empty manual rule; want false")
 	}
 }
 

@@ -159,6 +159,12 @@ func TestCheckpointGuestTCPDrainTimeoutIsBusy(t *testing.T) {
 	}
 }
 
+func TestCheckpointPublishedUDPActiveIsBusy(t *testing.T) {
+	if got := mapControlErr(ErrCheckpointPublishedUDPActive); !control.IsCode(got, control.CodeBusy) {
+		t.Fatalf("mapControlErr(%v) = %v; want BUSY", ErrCheckpointPublishedUDPActive, got)
+	}
+}
+
 // TestCheckpointIgnoresStalledNetDialClient stops reading the control socket of
 // a tunnel client after the guest filled the tunnel, so the relay blocks in a
 // socket write that has no deadline. The checkpoint must not wait for it, and
