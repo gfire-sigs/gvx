@@ -382,7 +382,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
 | Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `extLockdownRecvMsgFD`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown (`ErrLockdownActive` on incompatible spawns), or `CapDebug` logging. |
 | `io_uring` test hooks (`test*Hook` function variables) and `quiesceMaxPasses` | `pkg/sentry/iouring` | Only package tests set them; production code leaves each hook nil and the pass bound at 16. They hold no guest-visible state. |
-| Code-only task hook slices (`RegisterTaskExitHook`, `RegisterTaskExecHook`) | `pkg/sentry/kernel` | Appended during `init` only; callbacks carry no per-sandbox mutable state and dispatch against the exiting or execing `kernel.Task`. |
+| Code-only task hook slices (`RegisterTaskExitHook`, `RegisterTaskExecHook`, `RegisterTaskPreExecHook`) | `pkg/sentry/kernel` | Appended during `init` only; callbacks carry no per-sandbox mutable state and dispatch against the exiting or execing `kernel.Task`. |
 | Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
 | Per-Sandbox Owned State | Owning Key |

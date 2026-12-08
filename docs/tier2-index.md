@@ -129,7 +129,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/kernel/syslog_xplat.go` | This file implements the kernel log ring of the guest that printk populates in Linux. |
 | `pkg/sentry/kernel/task_activity_xplat.go` | IdleTaskActivityChan reports whether no task is running and returns the channel that closes when the next task becomes runnable. |
 | `pkg/sentry/kernel/task_cpu_bandwidth_xplat.go` | CPUBandwidthProvider is the optional interface of a Cgroup2 node that has a CPU budget. |
-| `pkg/sentry/kernel/task_exit_hook_xplat.go` | TaskExitHook runs on the task goroutine after the task released its memory manager and file table and before the goroutine leaves the task set. |
+| `pkg/sentry/kernel/task_exit_hook_xplat.go` | TaskHook runs on the goroutine of the task t that it is called for. |
 | `pkg/sentry/kernel/task_interrupt_xplat.go` | ClearSpuriousInterrupt clears a pending interrupt on t when no signal, stop, freeze, kill, exit, or CPU-bandwidth throttle requires t to leave a blocking wait. |
 | `pkg/sentry/kernel/task_pull_state_xplat.go` | PullFullStateChecked captures full platform register and floating-point state for all tasks and returns any platform errors. |
 | `pkg/sentry/kernel/thread_group_events_xplat.go` | SupervisorInfraValue returns the value for sandbox-global non-identity infrastructure keys from k.SupervisorContext(), and nil for every task-identity key (credentials, filesystem root/cwd, ... |
