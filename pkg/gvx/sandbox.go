@@ -1103,6 +1103,15 @@ func (s *Sandbox) Close() error {
 	if s.plat != nil {
 		if closer, ok := s.plat.(io.Closer); ok {
 			if err := closer.Close(); err != nil {
+				// Flush dirty hostfs metadata before returning early so guest
+				// chmod/chown updates survive a platform teardown failure.
+				for _, ws := range s.workspaces {
+					if ws != nil {
+						if syncErr := ws.Sync(); syncErr != nil {
+							errs = append(errs, syncErr)
+						}
+					}
+				}
 				// Retain backing memory and mounts when platform teardown fails.
 				s.closeErr = errors.Join(append(errs, err)...)
 				return s.closeErr

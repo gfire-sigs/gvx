@@ -517,8 +517,19 @@ func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Durat
 			s.mu.Unlock()
 			platErr := plat.Close()
 			if platErr != nil {
-				// Outcome 3: Platform.Close failed. Call Close(false) in reverse
-				// open order, retain backing memory and mounts, and return joined errors.
+				// Outcome 3: Platform.Close failed. Flush dirty hostfs metadata,
+				// call Close(false) in reverse open order, retain backing memory
+				// and mounts, and return joined errors.
+				s.mu.Lock()
+				wss := slices.Clone(s.workspaces)
+				s.mu.Unlock()
+				for _, ws := range wss {
+					if ws != nil {
+						if syncErr := ws.Sync(); syncErr != nil {
+							errs = append(errs, syncErr)
+						}
+					}
+				}
 				extErr := s.closeBoundExtensions(false)
 				s.mu.Lock()
 				s.closed = true

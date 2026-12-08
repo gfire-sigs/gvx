@@ -229,6 +229,10 @@ func (h *hostRoot) existsByID(fileKey) (bool, error) {
 	return false, errHostUnsupported
 }
 
+func isTransientMetaRenameError(error) bool {
+	return false
+}
+
 func (h *hostRoot) closeDir(dir hostDirHandle) error {
 	return unix.Close(int(dir))
 }
