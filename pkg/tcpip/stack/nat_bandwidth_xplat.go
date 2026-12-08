@@ -15,6 +15,7 @@
 package stack
 
 import (
+	"math"
 	"sync"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -320,11 +321,17 @@ func (d *transportDemuxer) deliverNATPacketTo(ep TransportEndpoint, protos proto
 	ep.HandlePacket(id, pkt)
 }
 
-// reopenTimeWaitForDefaultHandler closes a lingering TIME_WAIT endpoint when a
-// valid bare TCP SYN arrives on a stack using a default transport handler (such
-// as a NAT TCP forwarder without a listening socket).
-func (n *nic) reopenTimeWaitForDefaultHandler(protocol tcpip.TransportProtocolNumber, id TransportEndpointID, pkt *PacketBuffer) {
+// reopenTimeWaitForDefaultHandler closes a lingering TIME_WAIT endpoint on a
+// valid bare TCP SYN. This lets a TCP forwarder without a listening socket
+// accept a reused 4-tuple.
+func (n *nic) reopenTimeWaitForDefaultHandler(protocol tcpip.TransportProtocolNumber, id TransportEndpointID, pkt *PacketBuffer, input *NATPacketInput) {
 	if protocol != header.TCPProtocolNumber {
+		return
+	}
+	if !isSpecified(id.LocalAddress) || !isSpecified(id.RemoteAddress) || isInboundMulticastOrBroadcast(pkt, id.LocalAddress) {
+		return
+	}
+	if input != nil && (input.Stale() || (input.scope.meter != nil && !input.scope.meter.Allows(pkt))) {
 		return
 	}
 	hdr := header.TCP(pkt.TransportHeader().Slice())
@@ -332,7 +339,10 @@ func (n *nic) reopenTimeWaitForDefaultHandler(protocol tcpip.TransportProtocolNu
 		return
 	}
 	flags := hdr.Flags()
-	if !flags.Contains(header.TCPFlagSyn) || flags.Contains(header.TCPFlagAck) || flags.Contains(header.TCPFlagRst) {
+	if !flags.Contains(header.TCPFlagSyn) || flags.Intersects(header.TCPFlagAck|header.TCPFlagRst|header.TCPFlagFin) {
+		return
+	}
+	if pkt.Data().Size() > math.MaxUint16-len(hdr) {
 		return
 	}
 	_, csumValid, ok := header.TCPValid(
@@ -347,6 +357,9 @@ func (n *nic) reopenTimeWaitForDefaultHandler(protocol tcpip.TransportProtocolNu
 		return
 	}
 	ep := n.stack.demux.findTransportEndpoint(pkt.NetworkProtocolNumber, protocol, id, pkt.NICID)
+	if ep == nil || (input != nil && !input.relayed(ep)) {
+		return
+	}
 	if tw, ok := ep.(interface{ ReopenTimeWaitForForwarder() bool }); ok {
 		tw.ReopenTimeWaitForForwarder()
 	}

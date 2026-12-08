@@ -1032,7 +1032,7 @@ func (n *nic) deliverTransportPacket(protocol tcpip.TransportProtocolNumber, pkt
 		RemoteAddress: src,
 	}
 	if state.defaultHandler != nil && (input == nil || state.natRelay) {
-		n.reopenTimeWaitForDefaultHandler(protocol, id, pkt)
+		n.reopenTimeWaitForDefaultHandler(protocol, id, pkt, input)
 	}
 	if input == nil && n.stack.demux.deliverPacket(protocol, pkt, id) ||
 		input != nil && n.stack.demux.deliverNATPacket(protocol, pkt, id, input) {
