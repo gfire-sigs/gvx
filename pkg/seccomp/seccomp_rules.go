@@ -922,6 +922,80 @@ func (pa PerArg) Repr(sb *strings.Builder) {
 	}
 }
 
+// SumAtMost implements `SyscallRule` and matches system calls for which the
+// sum of two arguments is at most `Max`, and doesn't overflow 64 bits.
+type SumAtMost struct {
+	// Arg1 and Arg2 are the indexes of the two arguments to add.
+	Arg1, Arg2 int
+
+	// Max is the (inclusive) upper bound of the sum.
+	Max uintptr
+}
+
+// Render implements `SyscallRule.Render`.
+func (s SumAtMost) Render(program *syscallProgram, labelSet *labelSet) {
+	if s.Arg1 < 0 || s.Arg1 >= RuleIP || s.Arg2 < 0 || s.Arg2 >= RuleIP {
+		panic(fmt.Sprintf("invalid argument indexes in %v", s))
+	}
+	// lowSum is the scratch memory slot of the low 32 bits of the sum.
+	const lowSum = 0
+	noCarry := labelSet.NewLabel()
+	compare := labelSet.NewLabel()
+
+	// addHalves sets A to the 32-bit sum of the two values at the given
+	// offsets, and X to the second value. The sum wrapped if and only if
+	// A < X.
+	addHalves := func(offset1, offset2 uint32) {
+		program.Stmt(bpf.Ld|bpf.Abs|bpf.W, offset2)
+		program.Stmt(bpf.Misc|bpf.Tax, 0)
+		program.Stmt(bpf.Ld|bpf.Abs|bpf.W, offset1)
+		program.Stmt(bpf.Alu|bpf.Add|bpf.X, 0)
+	}
+	// addHigh sets A to the sum of the high halves.
+	// Does not add the carry of the low halves.
+	addHigh := func() {
+		addHalves(seccompDataOffsetArgHigh(s.Arg1), seccompDataOffsetArgHigh(s.Arg2))
+		program.IfNot(bpf.Jmp|bpf.Jge|bpf.X, 0, labelSet.Mismatched())
+	}
+
+	addHalves(seccompDataOffsetArgLow(s.Arg1), seccompDataOffsetArgLow(s.Arg2))
+	program.Stmt(bpf.St, lowSum)
+	program.If(bpf.Jmp|bpf.Jge|bpf.X, 0, noCarry)
+	// The low halves carry, so add 1 to the sum of the high halves.
+	// The result is 0 iff it wrapped.
+	addHigh()
+	program.Stmt(bpf.Alu|bpf.Add|bpf.K, 1)
+	program.If(bpf.Jmp|bpf.Jeq|bpf.K, 0, labelSet.Mismatched())
+	program.JumpTo(compare)
+	program.Label(noCarry)
+	addHigh()
+	program.Label(compare)
+	// A is the high half of the sum.
+	program.If(bpf.Jmp|bpf.Jgt|bpf.K, high32Bits(s.Max), labelSet.Mismatched())
+	program.IfNot(bpf.Jmp|bpf.Jeq|bpf.K, high32Bits(s.Max), labelSet.Matched())
+	program.Stmt(bpf.Ld|bpf.Mem, lowSum)
+	program.If(bpf.Jmp|bpf.Jgt|bpf.K, low32Bits(s.Max), labelSet.Mismatched())
+	program.JumpTo(labelSet.Matched())
+}
+
+// Copy implements `SyscallRule.Copy`.
+func (s SumAtMost) Copy() SyscallRule {
+	return s
+}
+
+// Recurse implements `SyscallRule.Recurse`.
+func (SumAtMost) Recurse(func(SyscallRule) SyscallRule) {}
+
+// String implements `SyscallRule.String`.
+func (s SumAtMost) String() string {
+	return fmt.Sprintf("arg[%d] + arg[%d] <= %#x", s.Arg1, s.Arg2, s.Max)
+}
+
+// Repr implements `SyscallRule.Repr`.
+func (s SumAtMost) Repr(sb *strings.Builder) {
+	fmt.Fprintf(sb, "SumAtMost(%d,%d,%#x)", s.Arg1, s.Arg2, s.Max)
+}
+
 // SyscallRules maps syscall numbers to their corresponding rules.
 //
 // For example:

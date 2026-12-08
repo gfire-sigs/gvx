@@ -41,7 +41,7 @@ func (e *endpoint) deliverForOtherNIC(owner *endpoint, h header.IPv4, pkt *stack
 	dstAddr := h.DestinationAddress()
 	if addressEndpoint := owner.AcquireAssignedAddress(srcAddr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
 		subnet := addressEndpoint.Subnet()
-		if subnet.IsBroadcast(srcAddr) {
+		if header.IsIPv4SubnetBroadcast(subnet, srcAddr) {
 			owner.stats.ip.InvalidSourceAddressesReceived.Increment()
 			return
 		}
@@ -50,8 +50,8 @@ func (e *endpoint) deliverForOtherNIC(owner *endpoint, h header.IPv4, pkt *stack
 	// found first, and a random value changes the answer to a ping.
 	pkt.NetworkPacketInfo.LocalAddressBroadcast = dstAddr == header.IPv4Broadcast
 	if addressEndpoint := owner.AcquireAssignedAddress(dstAddr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
-		subnet := addressEndpoint.AddressWithPrefix().Subnet()
-		pkt.NetworkPacketInfo.LocalAddressBroadcast = subnet.IsBroadcast(dstAddr) || dstAddr == header.IPv4Broadcast
+		subnet := addressEndpoint.AddressWithPrefix().Masked()
+		pkt.NetworkPacketInfo.LocalAddressBroadcast = header.IsIPv4SubnetBroadcast(subnet, dstAddr) || dstAddr == header.IPv4Broadcast
 	}
 	e.deliverPacketLocally(h, pkt, e.nic.Name(), localUDPPortUnreachable)
 }

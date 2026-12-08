@@ -69,21 +69,17 @@ type Inotify struct {
 	// becomes readable or writable.
 	queue waiter.Queue
 
-	// evMu protects the events list and serialization scratch buffer. A
-	// separate lock is needed while queuing events: using mu may violate lock
-	// ordering, since the calling goroutine may already hold Watches.mu.
+	// evMu protects the events list. A separate lock is needed while queuing
+	// events: using mu may violate lock ordering, since the calling goroutine
+	// may already hold Watches.mu. The calling goroutine may also hold
+	// filesystem locks that are ordered after memory manager locks, so do not
+	// access application memory while holding evMu.
 	evMu inotifyEventMutex `state:"nosave"`
 
 	// A list of pending events for this inotify instance.
 	//
 	// +checklocks:evMu
 	events eventList
-
-	// A scratch buffer, used to serialize inotify events. Allocate this
-	// ahead of time for the sake of performance.
-	//
-	// +checklocks:evMu
-	scratch []byte
 
 	mu inotifyMutex `state:"nosave"`
 
@@ -114,7 +110,6 @@ func NewInotifyFD(ctx context.Context, vfsObj *VirtualFilesystem, flags uint32) 
 	defer vd.DecRef(ctx)
 	fd := &Inotify{
 		id:      id,
-		scratch: make([]byte, inotifyEventBaseSize),
 		watches: make(map[int32]*Watch),
 	}
 	if err := fd.vfsfd.Init(fd, flags, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &FileDescriptionOptions{
@@ -216,47 +211,37 @@ func (i *Inotify) Read(ctx context.Context, dst usermem.IOSequence, opts ReadOpt
 		return 0, linuxerr.EINVAL
 	}
 
-	i.evMu.Lock()
-	defer i.evMu.Unlock()
-
-	if i.events.Empty() {
-		// Nothing to read yet, tell caller to block.
-		return 0, linuxerr.ErrWouldBlock
-	}
-
 	var writeLen int64
-	for it := i.events.Front(); it != nil; {
-		// Advance `it` before the element is removed from the list, or else
-		// it.Next() will always be nil.
-		event := it
-		it = it.Next()
-
-		// Does the buffer have enough remaining space to hold the event we're
-		// about to write out?
-		if dst.NumBytes() < int64(event.sizeOf()) {
-			if writeLen > 0 {
-				// Buffer wasn't big enough for all pending events, but we did
-				// write some events out.
+	for {
+		// Dequeue one event at a time and release evMu before copying it out.
+		i.evMu.Lock()
+		event := i.events.Front()
+		if event == nil || dst.NumBytes() < int64(event.sizeOf()) {
+			i.evMu.Unlock()
+			switch {
+			case writeLen > 0:
 				return writeLen, nil
+			case event == nil:
+				// Nothing to read yet, tell caller to block.
+				return 0, linuxerr.ErrWouldBlock
+			default:
+				// The first event does not fit in dst.
+				return 0, linuxerr.EINVAL
 			}
-			return 0, linuxerr.EINVAL
 		}
-
 		// Linux always dequeues an available event as long as there's enough
 		// buffer space to copy it out, even if the copy below fails. Emulate
 		// this behaviour.
 		i.events.Remove(event)
+		i.evMu.Unlock()
 
-		// Buffer has enough space, copy event to the read buffer.
-		n, err := event.CopyTo(ctx, i.scratch, dst)
+		n, err := event.CopyTo(ctx, dst)
 		if err != nil {
 			return 0, err
 		}
-
 		writeLen += n
 		dst = dst.DropFirst64(n)
 	}
-	return writeLen, nil
 }
 
 // Ioctl implements FileDescriptionImpl.Ioctl.
@@ -569,20 +554,16 @@ func (w *Watch) Notify(name string, events uint32, cookie uint32) bool {
 	return false
 }
 
-// Event represents a struct inotify_event from linux.
+// Event represents a struct inotify_event from linux. All fields except
+// for eventEntry are immutable.
 //
 // +stateify savable
 type Event struct {
 	eventEntry
 
-	wd     int32
-	mask   uint32
-	cookie uint32
-
-	// len is computed based on the name field is set automatically by
-	// Event.setName. It should be 0 when no name is set; otherwise it is the
-	// length of the name slice.
-	len uint32
+	// hdr is the serialized struct inotify_event, excluding the name. setName
+	// sets its len field.
+	hdr [inotifyEventBaseSize]byte
 
 	// The name field has special padding requirements and should only be set by
 	// calling Event.setName.
@@ -590,14 +571,13 @@ type Event struct {
 }
 
 func newEvent(wd int32, name string, events, cookie uint32) *Event {
-	e := &Event{
-		wd:     wd,
-		mask:   events,
-		cookie: cookie,
-	}
+	e := &Event{}
 	if name != "" {
 		e.setName(name)
 	}
+	hostarch.ByteOrder.PutUint32(e.hdr[0:], uint32(wd))
+	hostarch.ByteOrder.PutUint32(e.hdr[4:], events)
+	hostarch.ByteOrder.PutUint32(e.hdr[8:], cookie)
 	return e
 }
 
@@ -623,41 +603,31 @@ func (e *Event) setName(name string) {
 	// multiple of inotifyEventBaseSize.
 	unpaddedLen := len(name) + 1
 	// Round up to nearest multiple of inotifyEventBaseSize.
-	e.len = uint32((unpaddedLen + inotifyEventBaseSize - 1) & ^(inotifyEventBaseSize - 1))
+	paddedLen := uint32((unpaddedLen + inotifyEventBaseSize - 1) & ^(inotifyEventBaseSize - 1))
 	// Make sure we haven't overflowed and wrapped around when rounding.
-	if unpaddedLen > int(e.len) {
+	if unpaddedLen > int(paddedLen) {
 		panic("Overflow when rounding inotify event size, the 'name' field was too big.")
 	}
-	e.name = paddedBytes(name, e.len)
+	e.name = paddedBytes(name, paddedLen)
+	hostarch.ByteOrder.PutUint32(e.hdr[12:], paddedLen)
 }
 
 func (e *Event) sizeOf() int {
-	s := inotifyEventBaseSize + int(e.len)
-	if s < inotifyEventBaseSize {
-		panic("Overflowed event size")
-	}
-	return s
+	return inotifyEventBaseSize + len(e.name)
 }
 
-// CopyTo serializes this event to dst. buf is used as a scratch buffer to
-// construct the output. We use a buffer allocated ahead of time for
-// performance. buf must be at least inotifyEventBaseSize bytes.
-func (e *Event) CopyTo(ctx context.Context, buf []byte, dst usermem.IOSequence) (int64, error) {
-	hostarch.ByteOrder.PutUint32(buf[0:], uint32(e.wd))
-	hostarch.ByteOrder.PutUint32(buf[4:], e.mask)
-	hostarch.ByteOrder.PutUint32(buf[8:], e.cookie)
-	hostarch.ByteOrder.PutUint32(buf[12:], e.len)
-
+// CopyTo copies this event to dst.
+func (e *Event) CopyTo(ctx context.Context, dst usermem.IOSequence) (int64, error) {
 	writeLen := 0
 
-	n, err := dst.CopyOut(ctx, buf)
+	n, err := dst.CopyOut(ctx, e.hdr[:])
 	if err != nil {
 		return 0, err
 	}
 	writeLen += n
 	dst = dst.DropFirst(n)
 
-	if e.len > 0 {
+	if len(e.name) > 0 {
 		n, err = dst.CopyOut(ctx, e.name)
 		if err != nil {
 			return 0, err
@@ -674,11 +644,7 @@ func (e *Event) CopyTo(ctx context.Context, buf []byte, dst usermem.IOSequence) 
 }
 
 func (e *Event) equals(other *Event) bool {
-	return e.wd == other.wd &&
-		e.mask == other.mask &&
-		e.cookie == other.cookie &&
-		e.len == other.len &&
-		bytes.Equal(e.name, other.name)
+	return e.hdr == other.hdr && bytes.Equal(e.name, other.name)
 }
 
 // InotifyEventFromStatMask generates the appropriate events for an operation

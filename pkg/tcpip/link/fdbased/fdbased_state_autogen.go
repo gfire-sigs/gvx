@@ -210,7 +210,6 @@ func (d *packetMMapDispatcher) StateFields() []string {
 		"StopFD",
 		"fd",
 		"e",
-		"ringBuffer",
 		"ringOffset",
 		"mgr",
 	}
@@ -224,9 +223,8 @@ func (d *packetMMapDispatcher) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &d.StopFD)
 	stateSinkObject.SaveInt(1, &d.fd)
 	stateSinkObject.Save(2, &d.e)
-	stateSinkObject.Save(3, &d.ringBuffer)
-	stateSinkObject.SaveInt(4, &d.ringOffset)
-	stateSinkObject.Save(5, &d.mgr)
+	stateSinkObject.SaveInt(3, &d.ringOffset)
+	stateSinkObject.Save(4, &d.mgr)
 }
 
 func (d *packetMMapDispatcher) afterLoad(context.Context) {}
@@ -236,9 +234,8 @@ func (d *packetMMapDispatcher) StateLoad(ctx context.Context, stateSourceObject 
 	stateSourceObject.Load(0, &d.StopFD)
 	stateSourceObject.LoadInt(1, &d.fd)
 	stateSourceObject.Load(2, &d.e)
-	stateSourceObject.Load(3, &d.ringBuffer)
-	stateSourceObject.LoadInt(4, &d.ringOffset)
-	stateSourceObject.Load(5, &d.mgr)
+	stateSourceObject.LoadInt(3, &d.ringOffset)
+	stateSourceObject.Load(4, &d.mgr)
 }
 
 func (b *iovecBuffer) StateTypeName() string {

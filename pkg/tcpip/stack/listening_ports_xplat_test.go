@@ -15,6 +15,7 @@
 package stack_test
 
 import (
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -43,13 +44,13 @@ func TestListeningEndpointsAndHasBoundEndpoint(t *testing.T) {
 	loAddr := tcpip.AddrFrom4([4]byte{127, 0, 0, 1})
 	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: loAddr, PrefixLen: 8},
+		AddressWithPrefix: netip.PrefixFrom(loAddr, 8),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(v4): %s", err)
 	}
 	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: header.IPv6Loopback, PrefixLen: 128},
+		AddressWithPrefix: netip.PrefixFrom(header.IPv6Loopback, 128),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(v6): %s", err)
 	}
@@ -111,7 +112,7 @@ func TestListeningEndpointsAndHasBoundEndpoint(t *testing.T) {
 	}
 	var sawV4, sawV6 bool
 	for _, ep := range s.ListeningEndpoints() {
-		if ep.LocalPort == 25435 && ep.LocalAddr.Len() == 0 {
+		if ep.LocalPort == 25435 && !ep.LocalAddr.IsValid() {
 			if ep.NetProto == header.IPv4ProtocolNumber {
 				sawV4 = true
 			}
@@ -208,7 +209,7 @@ func TestUDPBindBesideOverlappingAddressMatchesLinux(t *testing.T) {
 			}
 			if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
 				Protocol:          ipv4.ProtocolNumber,
-				AddressWithPrefix: tcpip.AddressWithPrefix{Address: loAddr, PrefixLen: 8},
+				AddressWithPrefix: netip.PrefixFrom(loAddr, 8),
 			}, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress: %s", err)
 			}

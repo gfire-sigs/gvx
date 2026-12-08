@@ -17,6 +17,7 @@ package ipv4_test
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/buffer"
@@ -44,7 +45,7 @@ func TestRouteLocalnetOfOneEndpointLeavesOtherEndpointsFiltered(t *testing.T) {
 		if err := s.CreateNIC(id, eps[id]); err != nil {
 			t.Fatalf("CreateNIC(%d): %v", id, err)
 		}
-		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addrs[id], PrefixLen: 24}}
+		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(addrs[id], 24)}
 		if err := s.AddProtocolAddress(id, pa, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d): %v", id, err)
 		}
@@ -111,7 +112,7 @@ func TestAllowMartianLoopbackSurvivesSaveLoad(t *testing.T) {
 		}
 		pa := tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: addrs[id], PrefixLen: 24},
+			AddressWithPrefix: netip.PrefixFrom(addrs[id], 24),
 		}
 		if err := s.AddProtocolAddress(id, pa, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d): %v", id, err)

@@ -2683,6 +2683,27 @@ func (r *runInterruptAfterSignalDeliveryStop) afterLoad(context.Context) {}
 func (r *runInterruptAfterSignalDeliveryStop) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 }
 
+func (r *runSyscallAfterPtraceEventSeccomp) StateTypeName() string {
+	return "pkg/sentry/kernel.runSyscallAfterPtraceEventSeccomp"
+}
+
+func (r *runSyscallAfterPtraceEventSeccomp) StateFields() []string {
+	return []string{}
+}
+
+func (r *runSyscallAfterPtraceEventSeccomp) beforeSave() {}
+
+// +checklocksignore
+func (r *runSyscallAfterPtraceEventSeccomp) StateSave(stateSinkObject state.Sink) {
+	r.beforeSave()
+}
+
+func (r *runSyscallAfterPtraceEventSeccomp) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (r *runSyscallAfterPtraceEventSeccomp) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+}
+
 func (r *runSyscallAfterSyscallEnterStop) StateTypeName() string {
 	return "pkg/sentry/kernel.runSyscallAfterSyscallEnterStop"
 }
@@ -3427,6 +3448,7 @@ func init() {
 	state.RegisterNoHooks((*frozenStop)(nil))
 	state.RegisterNoHooks((*runInterrupt)(nil))
 	state.RegisterNoHooks((*runInterruptAfterSignalDeliveryStop)(nil))
+	state.RegisterNoHooks((*runSyscallAfterPtraceEventSeccomp)(nil))
 	state.RegisterNoHooks((*runSyscallAfterSyscallEnterStop)(nil))
 	state.RegisterNoHooks((*runSyscallAfterSysemuStop)(nil))
 	state.RegisterNoHooks((*runSyscallReinvoke)(nil))

@@ -432,11 +432,8 @@ func configureLoopbackNIC(s *stack.Stack, nicID tcpip.NICID) error {
 		return err
 	}
 	loAddr := tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4([4]byte{127, 0, 0, 1}),
-			PrefixLen: 8,
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
 	}
 	if err := s.AddProtocolAddress(nicID, loAddr, stack.AddressProperties{}); err != nil {
 		return fmt.Errorf("netbackend: add 127.0.0.1/8 to lo: %s", err)
@@ -444,10 +441,7 @@ func configureLoopbackNIC(s *stack.Stack, nicID tcpip.NICID) error {
 	return nil
 }
 
-var defaultNATGuestIPv4 = tcpip.AddressWithPrefix{
-	Address:   tcpip.AddrFrom4([4]byte{10, 0, 2, 15}),
-	PrefixLen: 24,
-}
+var defaultNATGuestIPv4 = netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 2, 15}), 24)
 
 func configureNATNIC(s *stack.Stack, nicID tcpip.NICID, ep, peer stack.LinkEndpoint, nf *NATForwarder, eth0 *Eth0Config) error {
 	linkEP := &natLinkEndpoint{
@@ -669,18 +663,17 @@ func SnapshotEth0Config(s *stack.Stack) (Eth0Config, bool) {
 	var cfg Eth0Config
 	hasIPv4 := false
 	for _, pa := range info.ProtocolAddresses {
-		addr := pa.AddressWithPrefix.Address
+		addr := pa.AddressWithPrefix.Addr()
 		if pa.Protocol == ipv4.ProtocolNumber {
 			hasIPv4 = true
 		} else if header.IsV6LinkLocalUnicastAddress(addr) {
 			// Netstack derives the link-local address of eth0 itself.
 			continue
 		}
-		ip, ok := netip.AddrFromSlice(addr.AsSlice())
-		if !ok || len(cfg.Addresses) >= maxEth0Addresses {
+		if !pa.AddressWithPrefix.IsValid() || len(cfg.Addresses) >= maxEth0Addresses {
 			continue
 		}
-		cfg.Addresses = append(cfg.Addresses, netip.PrefixFrom(ip, pa.AddressWithPrefix.PrefixLen).String())
+		cfg.Addresses = append(cfg.Addresses, pa.AddressWithPrefix.String())
 	}
 	if !hasIPv4 {
 		return Eth0Config{}, false
@@ -690,12 +683,12 @@ func SnapshotEth0Config(s *stack.Stack) (Eth0Config, bool) {
 		if r.NIC != Eth0NICID || r.TableID() != tcpip.RouteTableMain || r.RouteType() != tcpip.RouteTypeUnicast || len(cfg.Routes) >= maxEth0Routes {
 			continue
 		}
-		er := Eth0Route{Destination: r.Destination.String(), MTU: r.MTU}
-		if gw, ok := netip.AddrFromSlice(r.Gateway.AsSlice()); ok {
-			er.Gateway = gw.String()
-		}
-		if _, err := netip.ParsePrefix(er.Destination); err != nil {
+		if !r.Destination.IsValid() {
 			continue
+		}
+		er := Eth0Route{Destination: r.Destination.String(), MTU: r.MTU}
+		if r.Gateway.IsValid() {
+			er.Gateway = r.Gateway.String()
 		}
 		cfg.Routes = append(cfg.Routes, er)
 	}
@@ -736,7 +729,7 @@ func (cfg *Eth0Config) apply(s *stack.Stack, fallbackIPv4 tcpip.AddressWithPrefi
 		}
 		pa := tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFromSlice(prefix.Addr().AsSlice()), PrefixLen: prefix.Bits()},
+			AddressWithPrefix: prefix,
 		}
 		if prefix.Addr().Is6() {
 			pa.Protocol = ipv6.ProtocolNumber
@@ -745,8 +738,8 @@ func (cfg *Eth0Config) apply(s *stack.Stack, fallbackIPv4 tcpip.AddressWithPrefi
 			errs = append(errs, fmt.Errorf("add %s to eth0: %s", prefix, err))
 		}
 	}
-	if fallbackIPv4.Address.BitLen() != 0 {
-		if main, tErr := s.GetMainNICAddress(Eth0NICID, ipv4.ProtocolNumber); tErr == nil && main.Address.BitLen() == 0 {
+	if fallbackIPv4.IsValid() {
+		if main, tErr := s.GetMainNICAddress(Eth0NICID, ipv4.ProtocolNumber); tErr == nil && !main.IsValid() {
 			pa := tcpip.ProtocolAddress{
 				Protocol:          ipv4.ProtocolNumber,
 				AddressWithPrefix: fallbackIPv4,
@@ -770,7 +763,7 @@ func (cfg *Eth0Config) apply(s *stack.Stack, fallbackIPv4 tcpip.AddressWithPrefi
 				continue
 			}
 			route := tcpip.Route{
-				Destination: tcpip.AddressWithPrefix{Address: tcpip.AddrFromSlice(prefix.Masked().Addr().AsSlice()), PrefixLen: prefix.Bits()}.Subnet(),
+				Destination: prefix.Masked(),
 				NIC:         Eth0NICID,
 				MTU:         er.MTU,
 			}
@@ -780,7 +773,7 @@ func (cfg *Eth0Config) apply(s *stack.Stack, fallbackIPv4 tcpip.AddressWithPrefi
 					errs = append(errs, fmt.Errorf("eth0 route gateway %q: %w", er.Gateway, err))
 					continue
 				}
-				route.Gateway = tcpip.AddrFromSlice(gw.AsSlice())
+				route.Gateway = gw.WithZone("")
 			}
 			table = append(table, route)
 		}
@@ -956,28 +949,27 @@ func allowsNATHostDial(proto tcpip.TransportProtocolNumber, target netip.AddrPor
 var errNATOutboundDenied = errors.New("netbackend: NAT denies outbound target")
 
 func natEgressFlow(id stack.TransportEndpointID, protocol uint8, remote netip.Addr) NATPolicyFlow {
-	guest, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
 	return NATPolicyFlow{
 		Direction: NATPolicyEgress,
 		Protocol:  protocol,
-		Guest:     guest,
+		Guest:     id.Remote.Addr(),
 		Remote:    remote,
-		Port:      id.LocalPort,
+		Port:      id.Local.Port(),
 		PortKnown: true,
 	}
 }
 
 func (nf *NATForwarder) handleTCP(r *tcp.ForwarderRequest) {
 	id := r.ID()
-	dstIP, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
-	if !ok {
+	dstIP := id.Local.Addr()
+	if !dstIP.IsValid() {
 		r.CompleteNATRejection(nil)
 		return
 	}
 
 	flow := natEgressFlow(id, uint8(header.TCPProtocolNumber), dstIP)
 	// Intercept TCP DNS queries to the virtual DNS relay (10.0.2.3:53).
-	if dstIP.Unmap() == natVirtualDNSIP && id.LocalPort == DefaultDNSPort {
+	if dstIP.Unmap() == natVirtualDNSIP && id.Local.Port() == DefaultDNSPort {
 		ctx, release, allowed := nf.cfg.Policy.Track(nf.ctx, flow)
 		if !allowed {
 			r.Complete(false)
@@ -1016,7 +1008,7 @@ func (nf *NATForwarder) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	target, err := nf.resolveOutboundTarget(header.TCPProtocolNumber, dstIP, id.LocalPort)
+	target, err := nf.resolveOutboundTarget(header.TCPProtocolNumber, dstIP, id.Local.Port())
 	if err != nil {
 		nf.log.Debug("netbackend: reject guest TCP connection", "error", err)
 		if errors.Is(err, errNATOutboundDenied) {
@@ -1107,14 +1099,14 @@ func (nf *NATForwarder) relayTCP(r *tcp.ForwarderRequest, targetAddr string, flo
 func (nf *NATForwarder) handleUDP(r *udp.ForwarderRequest) bool {
 	defer r.Release()
 	id := r.ID()
-	dstIP, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
-	if !ok {
+	dstIP := id.Local.Addr()
+	if !dstIP.IsValid() {
 		return false
 	}
 
 	flow := natEgressFlow(id, uint8(header.UDPProtocolNumber), dstIP)
 	// Intercept UDP DNS queries to the virtual DNS relay (10.0.2.3:53).
-	if dstIP.Unmap() == natVirtualDNSIP && id.LocalPort == DefaultDNSPort {
+	if dstIP.Unmap() == natVirtualDNSIP && id.Local.Port() == DefaultDNSPort {
 		ctx, release, allowed := nf.cfg.Policy.Track(nf.ctx, flow)
 		if !allowed {
 			// A policy denial is a drop, not an unknown-port ICMP error.
@@ -1146,7 +1138,7 @@ func (nf *NATForwarder) handleUDP(r *udp.ForwarderRequest) bool {
 		return true
 	}
 
-	target, err := nf.resolveOutboundTarget(header.UDPProtocolNumber, dstIP, id.LocalPort)
+	target, err := nf.resolveOutboundTarget(header.UDPProtocolNumber, dstIP, id.Local.Port())
 	if err != nil {
 		nf.log.Debug("netbackend: reject guest UDP flow", "error", err)
 		return false

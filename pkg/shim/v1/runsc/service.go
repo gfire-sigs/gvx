@@ -34,7 +34,6 @@ import (
 	cgroupsv2 "github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/containerd/containerd/api/events"
 	task "github.com/containerd/containerd/api/runtime/task/v3"
-	runctypes "github.com/containerd/containerd/api/types/runc/options"
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
 	"github.com/containerd/containerd/v2/core/runtime"
@@ -48,9 +47,9 @@ import (
 	"github.com/containerd/errdefs"
 	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
-	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"z.gfire.dev/gvx/internal/xsys/unix"
+
 	"z.gfire.dev/gvx/pkg/shim/v1/extension"
 	"z.gfire.dev/gvx/pkg/shim/v1/proc"
 	"z.gfire.dev/gvx/pkg/shim/v1/runsccmd"
@@ -517,7 +516,9 @@ func (s *runscService) Kill(ctx context.Context, r *task.KillRequest) (*types.Em
 	return empty, nil
 }
 
-// Pids returns all pids inside the container.
+// Pids returns the host PID of the sandbox process that runs the container.
+// The PIDs that processes of the container have inside the sandbox are not
+// host PIDs.
 //
 // +checklocksexclude:s.mu
 func (s *runscService) Pids(ctx context.Context, r *task.PidsRequest) (*task.PidsResponse, error) {
@@ -525,32 +526,12 @@ func (s *runscService) Pids(ctx context.Context, r *task.PidsRequest) (*task.Pid
 	if err != nil {
 		return nil, err
 	}
-	pids, err := s.getContainerPids(ctx, c)
+	pid, err := s.getSandboxPid(ctx, c)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
-	var processes []*tasktypes.ProcessInfo
-	for _, pid := range pids {
-		pInfo := tasktypes.ProcessInfo{
-			Pid: pid,
-		}
-		for _, p := range c.ExecdProcesses() {
-			if p.Pid() == int(pid) {
-				d := &runctypes.ProcessDetails{
-					ExecID: p.ID(),
-				}
-				a, err := typeurl.MarshalAnyToProto(d)
-				if err != nil {
-					return nil, fmt.Errorf("failed to marshal process %d info: %w", pid, err)
-				}
-				pInfo.Info = a
-				break
-			}
-		}
-		processes = append(processes, &pInfo)
-	}
 	return &task.PidsResponse{
-		Processes: processes,
+		Processes: []*tasktypes.ProcessInfo{{Pid: pid}},
 	}, nil
 }
 
@@ -756,25 +737,28 @@ func (s *runscService) allProcessesForAllContainers() (o []process.Process) {
 	return o
 }
 
-func (s *runscService) getContainerPids(ctx context.Context, c *Container) ([]uint32, error) {
+// getSandboxPid returns the host PID of the sandbox process that runs the
+// container.
+func (s *runscService) getSandboxPid(ctx context.Context, c *Container) (uint32, error) {
 	p, err := c.Process("")
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	var ps []int
-	err = p.(*proc.Init).RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
-		var err error
-		ps, err = runtime.Ps(ctx, c.ID)
-		return err
+	initProc := p.(*proc.Init)
+	// `runsc ps` fails when `runsc`'s state does not have the container as
+	// running or paused, or when the sandbox process is gone, which is the
+	// property we want here.
+	err = initProc.RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
+		return runtime.Ps(ctx, c.ID)
 	})
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	pids := make([]uint32, 0, len(ps))
-	for _, pid := range ps {
-		pids = append(pids, uint32(pid))
+	pid := initProc.Pid()
+	if pid <= 0 {
+		return 0, fmt.Errorf("container %q has no sandbox process", c.ID)
 	}
-	return pids, nil
+	return uint32(pid), nil
 }
 
 // forward publishes events until s.events is closed on shutdown, then closes

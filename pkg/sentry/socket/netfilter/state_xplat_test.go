@@ -17,6 +17,7 @@ package netfilter
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -43,7 +44,7 @@ func configureNICsForFilterStack(t *testing.T, s *stack.Stack) {
 	}
 	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr4("127.0.0.1"), PrefixLen: 8},
+		AddressWithPrefix: netip.PrefixFrom(addr4("127.0.0.1"), 8),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(lo): %v", err)
 	}
@@ -52,16 +53,12 @@ func configureNICsForFilterStack(t *testing.T, s *stack.Stack) {
 	}
 	if err := s.AddProtocolAddress(2, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr4("10.0.2.15"), PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(addr4("10.0.2.15"), 24),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(eth0): %v", err)
 	}
-	sub, err := tcpip.NewSubnet(addr4("10.0.2.0"), tcpip.MaskFromBytes([]byte{255, 255, 255, 0}))
-	if err != nil {
-		t.Fatalf("NewSubnet: %v", err)
-	}
 	s.SetRouteTable([]tcpip.Route{
-		{Destination: sub, NIC: 2},
+		{Destination: netip.PrefixFrom(addr4("10.0.2.0"), 24), NIC: 2},
 	})
 }
 

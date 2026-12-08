@@ -183,16 +183,13 @@ func archPhysicalRegions(physicalRegions []physicalRegion) []physicalRegion {
 	return regions
 }
 
-// nonCanonical generates a canonical address return.
-//
-//go:nosplit
-func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
+// +checkescape:hard
+func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) {
 	*info = linux.SignalInfo{
 		Signo: signal,
 		Code:  linux.SI_KERNEL,
 	}
-	info.SetAddr(addr) // Include address.
-	return hostarch.NoAccess, platform.ErrContextSignal
+	info.SetAddr(addr)
 }
 
 // fault generates an appropriate fault return.
@@ -230,20 +227,16 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 	return accessType, platform.ErrContextSignal
 }
 
-// getMaxVCPU get max vCPU number
-func (m *machine) getMaxVCPU() {
+// initVCPUCounts sets m.userVCPUs and m.maxVCPUs.
+func (m *machine) initVCPUCounts() {
 	rmaxVCPUs := runtime.NumCPU()
 	smaxVCPUs, errno := hostsyscall.RawSyscall(unix.SYS_IOCTL, uintptr(m.fd), KVM_CHECK_EXTENSION, _KVM_CAP_MAX_VCPUS)
-	// compare the max vcpu number from runtime and syscall, use smaller one.
 	if errno != 0 {
-		m.maxVCPUs = rmaxVCPUs
-	} else {
-		if rmaxVCPUs < int(smaxVCPUs) {
-			m.maxVCPUs = rmaxVCPUs
-		} else {
-			m.maxVCPUs = int(smaxVCPUs)
-		}
+		smaxVCPUs = _KVM_NR_VCPUS
 	}
+	// The number of vCPUs that can run application code is the smaller of
+	// the host CPU count and the KVM limit.
+	m.setVCPUCounts(min(rmaxVCPUs, int(smaxVCPUs)), int(smaxVCPUs))
 }
 
 const mapEntireAddressSpaceDefault = true

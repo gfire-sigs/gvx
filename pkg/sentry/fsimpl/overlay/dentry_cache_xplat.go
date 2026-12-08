@@ -18,10 +18,7 @@ import (
 	"sync"
 
 	"z.gfire.dev/gvx/pkg/context"
-	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
-
-var _ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
 
 // defaultMaxUnusedDentries is the default number of unreferenced dentries that
 // a filesystem keeps for later lookups.
@@ -53,9 +50,11 @@ type dentryCache struct {
 	len        int
 	// maxLen overrides defaultMaxUnusedDentries when positive (used by tests).
 	maxLen int
-	// closed is true after the filesystem started its release or PrepareSave
-	// drain. A dentry that drops its last reference then is destroyed at once.
+	// closed is true while the filesystem is in PrepareSave or after release.
+	// A dentry that drops its last reference then is destroyed at once.
 	closed bool
+	// released is true once evictUnusedDentries permanently closes the cache.
+	released bool
 }
 
 func (c *dentryCache) limit() int {
@@ -199,16 +198,33 @@ func (fs *filesystem) cacheOrDestroyLocked(ctx context.Context, d *dentry) {
 // further caching. The list holds references on the parents of its dentries,
 // and through them on the layers, so the filesystem must empty it at release.
 func (fs *filesystem) evictUnusedDentries(ctx context.Context) {
+	fs.unused.mu.Lock()
+	fs.unused.released = true
+	fs.unused.mu.Unlock()
 	fs.drainUnusedDentries(ctx, true)
 }
 
-func (fs *filesystem) drainUnusedDentries(ctx context.Context, closeCache bool) {
+// prepareSaveUnusedDentries drains unwatched zero-reference dentries and keeps
+// the cache closed until BeforeResume so save does not serialize stale entries.
+func (fs *filesystem) prepareSaveUnusedDentries(ctx context.Context) {
+	fs.drainUnusedDentries(ctx, false)
+}
+
+// beforeResumeUnusedDentries reopens the unused cache unless release closed it.
+func (fs *filesystem) beforeResumeUnusedDentries() {
+	fs.unused.mu.Lock()
+	if !fs.unused.released {
+		fs.unused.closed = false
+	}
+	fs.unused.mu.Unlock()
+}
+
+func (fs *filesystem) drainUnusedDentries(ctx context.Context, destroyWatched bool) {
 	renameIdx := fs.renameLockIndex()
 	fs.renameMu.NestedLock(renameIdx)
 	defer fs.renameMu.NestedUnlock(renameIdx)
 
 	fs.unused.mu.Lock()
-	wasClosed := fs.unused.closed
 	fs.unused.closed = true
 	for {
 		victim := fs.unused.tail
@@ -217,27 +233,10 @@ func (fs *filesystem) drainUnusedDentries(ctx context.Context, closeCache bool) 
 		}
 		fs.unused.removeLocked(victim)
 		fs.unused.mu.Unlock()
-		if victim.refs.Load() == 0 && (closeCache || victim.vfsd.IsDead() || victim.watches.Size() == 0) {
+		if victim.refs.Load() == 0 && (destroyWatched || victim.vfsd.IsDead() || victim.watches.Size() == 0) {
 			victim.destroyLocked(ctx)
 		}
 		fs.unused.mu.Lock()
 	}
-	if !closeCache {
-		fs.unused.closed = wasClosed
-	}
 	fs.unused.mu.Unlock()
-}
-
-// PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
-func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions) error {
-	fs.drainUnusedDentries(ctx, false)
-	return nil
-}
-
-// BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.
-func (fs *filesystem) BeforeResume(context.Context) {}
-
-// CompleteRestore implements vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
-func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOptions) error {
-	return nil
 }

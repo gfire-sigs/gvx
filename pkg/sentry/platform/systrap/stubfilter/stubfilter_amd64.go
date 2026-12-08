@@ -27,16 +27,16 @@ func setSysmsgThreadArchVars(vars precompiledseccomp.Values, stubStart uint64) {
 	vars.SetUint64(stubStartVar, stubStart)
 }
 
-func stubProcessArchRules() []seccomp.RuleSet {
+func stubProcessArchRules(stubSysmsgStart, stubExecMapEnd uint64) []seccomp.RuleSet {
 	return []seccomp.RuleSet{
 		{
 			Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-				unix.SYS_ARCH_PRCTL: seccomp.Or{
+				unix.SYS_ARCH_PRCTL: ipInRange(stubSysmsgStart, stubExecMapEnd, seccomp.Or{
 					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_SET_FS)},
 					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_GET_FS)},
 					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_SET_GS)},
 					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_GET_GS)},
-				},
+				}),
 			}),
 			Action: seccomp.Allow,
 		},

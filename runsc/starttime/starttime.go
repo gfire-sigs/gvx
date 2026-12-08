@@ -62,6 +62,8 @@ func timeFromEnv(key string) time.Time {
 	return time.Unix(0, nanos)
 }
 
+// LINT.IfChange
+
 // Get returns the time the `runsc` command started on a best-effort basis.
 // If the RUNSC_START_TIME_NANOS environment variable is set, it is used.
 // Otherwise, it tries to get the time from /proc/self/status.
@@ -115,6 +117,8 @@ func SpawnEnviron(env []string) []string {
 	})
 	return append(env, fmt.Sprintf("%s=%d", envStartTimeKey, time.Now().UnixNano()))
 }
+
+// LINT.ThenChange(../container/boot_bench_test.go)
 
 // ReexecEnviron returns a copy of env for `runsc` to re-exec itself with. The
 // re-exec'd process keeps this process's start time (see Get), and records the

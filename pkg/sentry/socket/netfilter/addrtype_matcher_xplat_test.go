@@ -59,13 +59,11 @@ func newAddrtypeStack(t *testing.T) *stack.Stack {
 		}
 		for _, a := range n.addrs {
 			prefix := netip.MustParsePrefix(a)
-			pa := tcpip.ProtocolAddress{AddressWithPrefix: tcpip.AddressWithPrefix{PrefixLen: prefix.Bits()}}
+			pa := tcpip.ProtocolAddress{AddressWithPrefix: prefix}
 			if prefix.Addr().Is4() {
 				pa.Protocol = ipv4.ProtocolNumber
-				pa.AddressWithPrefix.Address = tcpip.AddrFrom4(prefix.Addr().As4())
 			} else {
 				pa.Protocol = ipv6.ProtocolNumber
-				pa.AddressWithPrefix.Address = tcpip.AddrFrom16(prefix.Addr().As16())
 			}
 			if err := s.AddProtocolAddress(n.id, pa, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%s): %v", a, err)

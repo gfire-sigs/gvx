@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"time"
 
@@ -159,7 +160,7 @@ func passtFramePayload(frame []byte) ([]byte, bool) {
 // address-only check. Malformed packets are not allowed.
 func passtPacketAllowed(f *egressfilter.Filter, pkt []byte) bool {
 	var (
-		dst      tcpip.Address
+		dst      netip.Addr
 		proto    tcpip.TransportProtocolNumber
 		payload  []byte
 		hasPorts bool

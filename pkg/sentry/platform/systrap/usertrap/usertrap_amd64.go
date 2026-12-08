@@ -125,9 +125,26 @@ func (s *State) trapAddr(trap uint32) hostarch.Addr {
 	return s.tableAddr + hostarch.Addr(trapSize*trap)
 }
 
+// allocTrapIndexLocked returns the index of the next unused trap that is on
+// one page, and advances s.nextTrap past it.
+// Returns false if the table has no such trap.
+//
+// +checklocks:s.mu
+func (s *State) allocTrapIndexLocked() (uint32, bool) {
+	for trap := s.nextTrap; trap < trapNR; trap++ {
+		// An entire trap has to be on the same page to avoid memory faults.
+		addr := s.trapAddr(trap)
+		if addr/hostarch.PageSize == (addr+trapSize-1)/hostarch.PageSize {
+			s.nextTrap = trap + 1
+			return trap, true
+		}
+	}
+	return 0, false
+}
+
 // newTrapLocked allocates a new trap entry.
 //
-// Preconditions: s.mu must be locked.
+// +checklocks:s.mu
 func (s *State) newTrapLocked(ctx context.Context, mm memoryManager) (hostarch.Addr, error) {
 	var hdr header
 	task := kernel.TaskFromContext(ctx)
@@ -167,18 +184,10 @@ func (s *State) newTrapLocked(ctx context.Context, mm memoryManager) (hostarch.A
 		}
 	}
 	ctx.Debugf("Allocate a new trap: %p %d", s, s.nextTrap)
-	if s.nextTrap >= trapNR {
+	trap, ok := s.allocTrapIndexLocked()
+	if !ok {
 		ctx.Warningf("No space in the trap table")
 		return 0, fmt.Errorf("no space in the trap table")
-	}
-	trap := s.nextTrap
-	s.nextTrap++
-
-	// An entire trap has to be on the same page to avoid memory faults.
-	addr := s.trapAddr(trap)
-	if addr/hostarch.PageSize != (addr+trapSize)/hostarch.PageSize {
-		trap = s.nextTrap
-		s.nextTrap++
 	}
 	hdr = header{
 		nextTrap: s.nextTrap,
@@ -443,7 +452,8 @@ func (s *State) recoverPatchesLocked(ctx context.Context, mm memoryManager) erro
 		trapBuf := tableBuf[trap*trapSize : (trap+1)*trapSize]
 
 		// The first eight bytes of every trap point to its ninth byte. Some traps
-		// are skipped by NewTrapLocked because they would cross a page boundary.
+		// are skipped by allocTrapIndexLocked because they would cross a page
+		// boundary.
 		if binary.LittleEndian.Uint64(trapBuf[:8]) != uint64(trapAddr)+8 {
 			continue
 		}

@@ -15,6 +15,8 @@
 package stack
 
 import (
+	"net/netip"
+
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/ports"
@@ -44,12 +46,12 @@ func (s *Stack) ListeningEndpoints() []BoundEndpoint {
 		}
 		eps.mu.RLock()
 		for id := range eps.endpoints {
-			if id.LocalPort != 0 && id.RemotePort == 0 && id.RemoteAddress.Len() == 0 {
+			if id.Local.Port() != 0 && id.Remote == (netip.AddrPort{}) {
 				out = append(out, BoundEndpoint{
 					NetProto:   netProto,
 					TransProto: header.TCPProtocolNumber,
-					LocalAddr:  id.LocalAddress,
-					LocalPort:  id.LocalPort,
+					LocalAddr:  id.Local.Addr(),
+					LocalPort:  id.Local.Port(),
 				})
 			}
 		}
@@ -69,8 +71,7 @@ func (s *Stack) HasBoundEndpoint(netProto tcpip.NetworkProtocolNumber, transProt
 		return false
 	}
 	id := TransportEndpointID{
-		LocalPort:    localPort,
-		LocalAddress: localAddr,
+		Local: netip.AddrPortFrom(localAddr, localPort),
 	}
 	eps.mu.RLock()
 	_, found := eps.endpoints[id]
@@ -116,11 +117,11 @@ func (epsByNIC *endpointsByNIC) checkOverlappingDevice(flags ports.Flags, bindTo
 //
 // +checklocksread:eps.mu
 func (eps *transportEndpoints) checkOverlappingListenersLocked(protocol tcpip.TransportProtocolNumber, id TransportEndpointID, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
-	if protocol != header.TCPProtocolNumber || id.RemotePort != 0 || id.RemoteAddress.Len() != 0 {
+	if protocol != header.TCPProtocolNumber || id.Remote != (netip.AddrPort{}) {
 		return nil
 	}
-	if id.LocalAddress.Len() != 0 {
-		if epsByNIC, ok := eps.endpoints[TransportEndpointID{LocalPort: id.LocalPort}]; ok {
+	if id.Local.Addr().IsValid() {
+		if epsByNIC, ok := eps.endpoints[TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, id.Local.Port())}]; ok {
 			if err := epsByNIC.checkOverlappingDevice(flags, bindToDevice); err != nil {
 				return err
 			}
@@ -131,7 +132,7 @@ func (eps *transportEndpoints) checkOverlappingListenersLocked(protocol tcpip.Tr
 		return nil
 	}
 	for lid, epsByNIC := range eps.endpoints {
-		if lid.LocalPort != id.LocalPort || lid.RemotePort != 0 || lid.RemoteAddress.Len() != 0 {
+		if lid.Local.Port() != id.Local.Port() || lid.Remote != (netip.AddrPort{}) {
 			continue
 		}
 		if err := epsByNIC.checkOverlappingDevice(flags, bindToDevice); err != nil {

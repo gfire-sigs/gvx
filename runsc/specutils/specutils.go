@@ -21,6 +21,7 @@ package specutils
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -653,6 +654,33 @@ func IsErofsMount(m specs.Mount) bool {
 	return m.Type == "erofs"
 }
 
+// OpenRegularFile opens the regular file at path for reading. It checks the
+// file's type through an O_PATH FD first, so a FIFO can't block the open and a
+// device node's driver never runs.
+func OpenRegularFile(path string) (*os.File, error) {
+	p, err := os.OpenFile(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer p.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(p.Fd()), &st); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	// Check the type bits themselves, because Linux reports none for pidfds
+	// and other anonymous inodes, and os.FileMode.IsRegular accepts that.
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode: %#o)", st.Mode)}
+	}
+	// Reopening through the O_PATH FD opens the file that was checked, even if
+	// path now names another file.
+	f, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", p.Fd()))
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: errors.Unwrap(err)}
+	}
+	return f, nil
+}
+
 // HasMountConfig returns true if the given mount has an associated GoferMountConf.
 func HasMountConfig(m specs.Mount) bool {
 	return IsGoferMount(m) || IsErofsMount(m)
@@ -857,6 +885,14 @@ func OpenDebugLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
 		logPattern += "runsc.log.%TIMESTAMP%.%COMMAND%.txt"
 	}
 	return log.OpenFile(logPattern, os.O_WRONLY|os.O_CREATE|os.O_APPEND, opts)
+}
+
+// OpenTruncatedLogFile expands logPattern with opts, creates missing parent
+// directories, and opens a regular file for writing and truncation. It rejects
+// trailing symlinks and non-regular files to avoid overwriting unexpected
+// targets or blocking on special files.
+func OpenTruncatedLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
+	return log.OpenFileWith(logPattern, opts, OpenAndTruncateRegularFile)
 }
 
 // LogFileOpts implements log.FileOpts for runsc log files.
@@ -1085,15 +1121,6 @@ func RetryEintr(f func() (uintptr, uintptr, error)) (uintptr, uintptr, error) {
 			return r1, r2, err
 		}
 	}
-}
-
-// GetOOMScoreAdj reads the given process' oom_score_adj
-func GetOOMScoreAdj(pid int) (int, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid))
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(strings.TrimSpace(string(data)))
 }
 
 // EnvVar looks for a variable value in the env slice assuming the following

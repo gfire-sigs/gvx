@@ -45,16 +45,17 @@ type Filesystem struct {
 	fsType FilesystemType
 
 	// landlockMu serializes creating, releasing and detaching the
-	// LandlockObjects of files on this filesystem.
+	// LandlockObjects of files on this filesystem. Dentry.mu may be locked
+	// with landlockMu locked.
 	landlockMu sync.Mutex `state:"nosave"`
 
 	// landlockObjects contains every live LandlockObject of a file on this
 	// filesystem. landlockObjects is protected by landlockMu.
-	landlockObjects map[*LandlockObject]struct{} `state:"nosave"`
+	landlockObjects map[*LandlockObject]struct{}
 
 	// landlockDetached is true once detachLandlockObjects has run.
 	// landlockDetached is protected by landlockMu.
-	landlockDetached bool `state:"nosave"`
+	landlockDetached bool
 
 	// impl is the FilesystemImpl associated with this Filesystem. impl is
 	// immutable. This should be the last field in Dentry.
@@ -575,6 +576,15 @@ type FilesystemImpl interface {
 	//
 	// Preconditions: d is a dentry of this filesystem.
 	WalkAncestors(d *Dentry, visit func(*Dentry) bool)
+
+	// CachedChild returns the child named name of the directory d if this
+	// filesystem holds a dentry for it in memory, and takes a reference on
+	// it. Otherwise, it returns nil. CachedChild checks no permissions,
+	// performs no I/O, and does not revalidate the child. A dentry that a
+	// Mount uses as its mount point is always held in memory.
+	//
+	// Preconditions: d is a dentry of this filesystem.
+	CachedChild(d *Dentry, name string) *Dentry
 
 	// MountOptions returns mount options for the current filesystem. This
 	// should only return options specific to the filesystem (i.e. don't return

@@ -213,16 +213,12 @@ func TestNATForwarderReopensTimeWaitOnSameSourcePort(t *testing.T) {
 		}
 
 		hostID := stack.TransportEndpointID{
-			LocalAddress:  remoteAddr.Addr,
-			LocalPort:     remoteAddr.Port,
-			RemoteAddress: localAddr.Addr,
-			RemotePort:    localAddr.Port,
+			Local:  netip.AddrPortFrom(remoteAddr.Addr, remoteAddr.Port),
+			Remote: netip.AddrPortFrom(localAddr.Addr, localAddr.Port),
 		}
 		guestID := stack.TransportEndpointID{
-			LocalAddress:  localAddr.Addr,
-			LocalPort:     localAddr.Port,
-			RemoteAddress: remoteAddr.Addr,
-			RemotePort:    remoteAddr.Port,
+			Local:  netip.AddrPortFrom(localAddr.Addr, localAddr.Port),
+			Remote: netip.AddrPortFrom(remoteAddr.Addr, remoteAddr.Port),
 		}
 		waitUntil(t, 2*time.Second, "hostStack TIME_WAIT and guest port release", func() bool {
 			hostEP, ok := nf.stack.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, hostID, hostNICID).(*tcp.Endpoint)
@@ -274,8 +270,8 @@ func injectTCPv4Packet(
 		TotalLength: uint16(len(raw)),
 		TTL:         64,
 		Protocol:    uint8(tcp.ProtocolNumber),
-		SrcAddr:     id.RemoteAddress,
-		DstAddr:     id.LocalAddress,
+		SrcAddr:     id.Remote.Addr(),
+		DstAddr:     id.Local.Addr(),
 	})
 	ip.SetChecksum(^ip.CalculateChecksum())
 
@@ -283,15 +279,15 @@ func injectTCPv4Packet(
 	if fields.DataOffset == 0 {
 		fields.DataOffset = uint8(hdrLen)
 	}
-	fields.SrcPort = id.RemotePort
-	fields.DstPort = id.LocalPort
+	fields.SrcPort = id.Remote.Port()
+	fields.DstPort = id.Local.Port()
 	if fields.WindowSize == 0 {
 		fields.WindowSize = 65535
 	}
 	seg.Encode(&fields)
 	copy(raw[header.IPv4MinimumSize+hdrLen:], payload)
 
-	xsum := header.PseudoHeaderChecksum(tcp.ProtocolNumber, id.RemoteAddress, id.LocalAddress, uint16(hdrLen+len(payload)))
+	xsum := header.PseudoHeaderChecksum(tcp.ProtocolNumber, id.Remote.Addr(), id.Local.Addr(), uint16(hdrLen+len(payload)))
 	csum := ^checksum.Checksum(raw[header.IPv4MinimumSize:], xsum)
 	if corruptChecksum {
 		csum ^= 0xffff
@@ -322,10 +318,8 @@ func readReplyTCP(t *testing.T, link *channel.Endpoint) (header.TCPFlags, uint32
 func TestNATForwarderReopenTimeWaitGuards(t *testing.T) {
 	const nic = 1
 	id := stack.TransportEndpointID{
-		LocalAddress:  tcpip.AddrFrom4([4]byte{192, 0, 2, 1}),
-		LocalPort:     8080,
-		RemoteAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 2}),
-		RemotePort:    40000,
+		Local:  netip.AddrPortFrom(tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), 8080),
+		Remote: netip.AddrPortFrom(tcpip.AddrFrom4([4]byte{192, 0, 2, 2}), 40000),
 	}
 
 	link := channel.New(16, 1500, "")
@@ -343,7 +337,7 @@ func TestNATForwarderReopenTimeWaitGuards(t *testing.T) {
 	}
 	addr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: id.LocalAddress.WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(id.Local.Addr(), 32),
 	}
 	if err := s.AddProtocolAddress(nic, addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %v", err)

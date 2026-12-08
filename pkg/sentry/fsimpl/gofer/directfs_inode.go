@@ -140,24 +140,39 @@ type directfsInode struct {
 //
 // newDirectfsDentry takes ownership of controlFD
 func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
+	d, _, err := fs.newDirectfsDentryImpl(controlFD, inoKey{}, nil /* endpoint */)
+	return d, err
+}
+
+// newDirectfsDentryForBoundSocket creates a directfs dentry for a bound socket.
+func (fs *filesystem) newDirectfsDentryForBoundSocket(controlFD int, expectedKey inoKey, endpoint transport.BoundEndpoint) (*dentry, bool, error) {
+	return fs.newDirectfsDentryImpl(controlFD, expectedKey, endpoint)
+}
+
+// newDirectfsDentryImpl creates a directfs dentry and takes ownership of controlFD.
+func (fs *filesystem) newDirectfsDentryImpl(controlFD int, expectedKey inoKey, endpoint transport.BoundEndpoint) (*dentry, bool, error) {
 	var stat unix.Statx_t
 	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
 		log.Warningf("failed to stat FD %d: %v", controlFD, err)
 		_ = unix.Close(controlFD)
-		return nil, err
+		return nil, false, err
 	}
 	if err := checkSupportedFileType(uint32(stat.Mode)); err != nil {
 		log.Warningf("checkSupportedFileType() failed for controlFD %d with mode %#o: %v", controlFD, stat.Mode, err)
 		_ = unix.Close(controlFD)
-		return nil, err
+		return nil, false, err
 	}
 	fileType := uint32(stat.Mode) & linux.FileTypeMask
-	isDir := fileType == linux.ModeDirectory
 	inoKey := inoKeyFromUnixStatx(&stat)
+	if endpoint != nil && (fileType != linux.ModeSocket || inoKey != expectedKey) {
+		_ = unix.Close(controlFD)
+		return nil, false, unix.EIO
+	}
+	isDir := fileType == linux.ModeDirectory
 	devMinor, err := fs.devMinorFromKey(inoKey)
 	if err != nil {
 		_ = unix.Close(controlFD)
-		return nil, err
+		return nil, true, err
 	}
 
 	// Common case. Performance hack which is used to allocate the dentry
@@ -173,8 +188,11 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 	// This also avoids a correctness issue when a directory is bind-mounted on the host:
 	// different paths (e.g., /mnt/ and /mnt/a/b/c if /mnt/a/b/c is a bind mount of /mnt/)
 	// can return the same device ID and inode number from a stat call.
-	var cacheHit bool
-	temp.d.inode = fs.getOrCreateInode(inoKey, fileType, isDir, /* dontCache */
+	var (
+		cacheHit    bool
+		hasEndpoint bool
+	)
+	temp.d.inode, hasEndpoint = fs.getOrCreateInode(inoKey, fileType, isDir /* dontCache */, endpoint,
 		func() {
 			cacheHit = true
 			_ = unix.Close(controlFD)
@@ -195,6 +213,7 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 					readFD:    atomicbitops.FromInt32(-1),
 					writeFD:   atomicbitops.FromInt32(-1),
 					mmapFD:    atomicbitops.FromInt32(-1),
+					endpoint:  endpoint,
 				},
 				controlFD: controlFD,
 			}
@@ -251,21 +270,23 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 	}
 
 	temp.d.init()
-	// If this dentry adopted a cached inode that already carries a bound-socket
-	// endpoint (a hard link to, or re-walk of, an existing bound socket), hold
-	// the extra reference that dentry.refs keeps for endpoint-bearing dentries.
-	// The bind path takes this reference itself, over a fresh inode.
-	if temp.d.inode.endpoint != nil {
+	// Pin bound socket dentries so cache eviction does not drop inode.endpoint.
+	if hasEndpoint {
+		temp.d.hasEndpointRef = true
 		temp.d.IncRef()
 	}
 	fs.syncMu.Lock()
 	fs.syncableDentries.PushBack(&temp.d.syncableListEntry)
 	fs.syncMu.Unlock()
-	return &temp.d, nil
-
+	return &temp.d, true, nil
 }
 
 func (i *directfsInode) openHandle(flags uint32) (handle, error) {
+	if i.fileType() == linux.S_IFIFO {
+		// The host open of a named pipe must never wait for a peer:
+		// openSpecialFile emulates blocking opens of named pipes.
+		flags |= unix.O_NONBLOCK
+	}
 	openFD, err := reopenFD(i.controlFD, int(flags))
 	if err != nil {
 		return noHandle, err
@@ -732,24 +753,48 @@ func (i *directfsInode) bindAt(ctx context.Context, name string, creds *auth.Cre
 		return nil, err
 	}
 	i.fs.client.CloseFD(ctx, childInode.ControlFD, true /* flush */)
+	// Do not unlink name if BindAt returned a non socket or incomplete stat.
+	const reqMask = linux.STATX_TYPE | linux.STATX_INO
+	if childInode.Stat.Mask&reqMask != reqMask || uint32(childInode.Stat.Mode)&linux.FileTypeMask != linux.ModeSocket {
+		boundSocketFD.Close(ctx)
+		return nil, unix.EIO
+	}
+	expectedKey := inoKeyFromStatx(&childInode.Stat)
+	cleanupSocket := func() {
+		if err := unix.Unlinkat(i.controlFD, name, 0 /* flags */); err != nil {
+			log.Warningf("error unlinking newly created socket %q after failure: %v", filepath.Join(genericDebugPathname(i.fs, d), name), err)
+		}
+	}
 	// Update opts.Endpoint that it is bound.
 	hbep := opts.Endpoint.(transport.HostBoundEndpoint)
 	if err := hbep.SetBoundSocketFD(ctx, boundSocketFD); err != nil {
-		if err := unix.Unlinkat(i.controlFD, name, 0); err != nil {
-			log.Warningf("error unlinking newly created socket %q after failure: %v", filepath.Join(genericDebugPathname(i.fs, d), name), err)
+		cleanupSocket()
+		return nil, err
+	}
+	succeeded := false
+	unlinkOnErr := true
+	defer func() {
+		if !succeeded {
+			if unlinkOnErr {
+				cleanupSocket()
+			}
+			hbep.ResetBoundSocketFD(ctx)
 		}
-		return nil, err
-	}
-	// Socket already has the right UID/GID set, so use uid = gid = -1.
-	child, err := i.getCreatedChild(name, auth.NoID /* uid */, auth.NoID /* gid */, false /* isDir */, true /* createDentry */, d)
+	}()
+	// Socket already has the right UID/GID set, so open it directly without chown.
+	childFD, err := tryOpen(func(flags int) (int, error) {
+		return unix.Openat(i.controlFD, name, flags, 0 /* mode */)
+	})
 	if err != nil {
-		hbep.ResetBoundSocketFD(ctx)
+		unlinkOnErr = err != unix.ENOENT && err != unix.ELOOP
 		return nil, err
 	}
-	// Set the endpoint on the newly created child dentry, and take the
-	// corresponding extra dentry reference.
-	child.inode.endpoint = opts.Endpoint
-	child.IncRef()
+	child, matched, err := i.fs.newDirectfsDentryForBoundSocket(childFD, expectedKey, opts.Endpoint)
+	if err != nil {
+		unlinkOnErr = matched
+		return nil, err
+	}
+	succeeded = true
 	return child, nil
 }
 
@@ -943,6 +988,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 
 		// Note that synthetic dentries will always fail this comparison check.
 		if !found ||
+			d.inode.superseded.Load() ||
 			d.inode.inoKey != inoKeyFromUnixStatx(&stat) ||
 			uint32(stat.Mode)&unix.S_IFMT != d.inode.fileType() {
 			d.inode.metadataMu.Unlock()

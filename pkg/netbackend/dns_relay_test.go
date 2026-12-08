@@ -1691,7 +1691,7 @@ func TestDNSRelaySuppressesExternalAAAAWithoutGuestIPv6Route(t *testing.T) {
 	guestV6 := tcpip.AddrFrom16(netip.MustParseAddr("2001:db8::2").As16())
 	pa := tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: guestV6, PrefixLen: 64},
+		AddressWithPrefix: netip.PrefixFrom(guestV6, 64),
 	}
 	if err := s.AddProtocolAddress(Eth0NICID, pa, stack.AddressProperties{}); err != nil {
 		t.Fatalf("add IPv6 address: %s", err)

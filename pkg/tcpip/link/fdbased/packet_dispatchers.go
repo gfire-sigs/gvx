@@ -153,10 +153,10 @@ func (b *iovecBuffer) pullBuffer(n int) buffer.Buffer {
 }
 
 func (b *iovecBuffer) release() {
-	for _, v := range b.views {
-		if v != nil {
-			v.Release()
-			v = nil
+	for i := range b.views {
+		if b.views[i] != nil {
+			b.views[i].Release()
+			b.views[i] = nil
 		}
 	}
 }
@@ -289,6 +289,11 @@ func newRecvMMsgDispatcher(fd int, e *endpoint, opts *Options) (linkDispatcher, 
 func (d *recvMMsgDispatcher) release() {
 	for _, iov := range d.bufs {
 		iov.release()
+	}
+	// dispatch treats a nonzero Iovlen as an already prepared header, so clear
+	// it to make the next dispatch rebuild the iovecs from fresh views.
+	for k := range d.msgHdrs {
+		d.msgHdrs[k].Msg.Iovlen = 0
 	}
 	d.mgr.close()
 }

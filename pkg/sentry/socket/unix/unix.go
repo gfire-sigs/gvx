@@ -39,6 +39,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/sentry/socket/unix/transport"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/syserr"
 	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
@@ -65,6 +66,11 @@ type Socket struct {
 	// bound, they cannot be modified.
 	abstractName  string
 	abstractBound bool
+
+	// bindMu serializes Bind, so that the endpoint's bound state that Bind
+	// checks before reserving an address or creating a socket file holds
+	// until Bind binds the endpoint.
+	bindMu sync.Mutex `state:"nosave"`
 }
 
 var _ = socket.Socket(&Socket{})
@@ -228,6 +234,15 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 		return syserr.ErrInvalidArgument
 	}
 
+	// A bound socket fails before any address is reserved or any socket file
+	// is created. Only Bind binds the endpoint, so with bindMu held, binding
+	// it below cannot fail because it is bound.
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	if addr, _ := s.ep.GetLocalAddress(); addr.Addr != "" {
+		return syserr.ErrAlreadyBound
+	}
+
 	// If path is empty, the socket is autobound to an abstract address.
 	if isAbstract(p) {
 		// Abstract socket. See net/unix/af_unix.c:unix_bind_abstract().
@@ -277,9 +292,10 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 		return syserr.FromError(err)
 	}
 	if err := s.ep.Bind(transport.Address{Addr: p}); err != nil {
-		if unlinkErr := t.Kernel().VFS().UnlinkAt(t, t.Credentials(), &pop); unlinkErr != nil {
-			log.Warningf("failed to unlink socket file created for bind(%q): %v", p, unlinkErr)
-		}
+		// The checks above rule this out. The socket file stays: by now,
+		// another task may have put a different file at the path, and bind
+		// never removes a file.
+		log.Warningf("bind(%q) failed after creating the socket file: %v", p, err)
 		return err
 	}
 	return nil

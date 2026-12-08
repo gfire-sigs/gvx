@@ -87,8 +87,14 @@ func (fd *regularFileFD) currentFDLocked(ctx context.Context) (*vfs.FileDescript
 	d := fd.dentry()
 	statusFlags := fd.vfsfd.StatusFlags()
 	if !fd.copiedUp && d.isCopiedUp() {
-		// Switch to the copied-up file.
+		// Switch to the copied-up file. The switch opens the upper file with
+		// fd's own flags, so it needs the rights that this open needs from
+		// fs's creator's domain. A denied switch leaves fd on the lower
+		// file, and fails each later operation that needs the switch.
 		upperVD := d.topLayer()
+		if err := d.fs.checkLayerOpen(ctx, upperVD, &vfs.OpenOptions{Flags: statusFlags}); err != nil {
+			return nil, err
+		}
 		upperFD, err := fd.filesystem().vfsfs.VirtualFilesystem().OpenAt(ctx, d.fs.creds, &vfs.PathOperation{
 			Root:  upperVD,
 			Start: upperVD,
@@ -421,6 +427,16 @@ func (fd *regularFileFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintpt
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
 func (fd *regularFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
+	if fd.dentry().fs.creatorLandlock != nil {
+		// A mapping reaches the top layer file's data even if the file was
+		// mapped before, so it needs the rights of switching fd to the
+		// copied-up file, like read(2) does.
+		wrappedFD, err := fd.getCurrentFD(ctx)
+		if err != nil {
+			return err
+		}
+		wrappedFD.DecRef(ctx)
+	}
 	if err := fd.ensureMappable(ctx, opts); err != nil {
 		return err
 	}

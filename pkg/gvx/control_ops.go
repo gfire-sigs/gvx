@@ -75,8 +75,8 @@ func (s *Sandbox) handleInspect(_ context.Context, stream *control.Stream) error
 		if info, ok := st.NICInfo()[netbackend.Eth0NICID]; ok {
 			eth0MTU = info.MTU
 			for _, pa := range info.ProtocolAddresses {
-				if pa.AddressWithPrefix.Address.Len() == 4 {
-					eth0IP = pa.AddressWithPrefix.Address.String()
+				if pa.AddressWithPrefix.Addr().Is4() {
+					eth0IP = pa.AddressWithPrefix.Addr().String()
 					break
 				}
 			}

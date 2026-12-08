@@ -15,8 +15,11 @@
 package vfs
 
 import (
+	"cmp"
 	goContext "context"
 	"fmt"
+	"slices"
+	"sort"
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/context"
@@ -63,18 +66,55 @@ type FilesystemImplSaveRestoreExtension interface {
 	CompleteRestore(ctx context.Context, opts CompleteRestoreOptions) error
 }
 
+// LandlockDetachingFilesystemImpl is an optional extension to FilesystemImpl
+// for filesystems that cannot save a deleted file while only a LandlockObject
+// keeps it alive.
+type LandlockDetachingFilesystemImpl interface {
+	// LandlockDetachDeletedOnSave returns true if VFS must detach the
+	// LandlockObjects of the filesystem's deleted files before a checkpoint,
+	// so that the checkpoint does not fail on them. The rules on such a file
+	// then match nothing, also if the sandbox continues after the checkpoint.
+	// For example, gofer filesystems return true: they can save a deleted
+	// file only while an open file description keeps it alive.
+	LandlockDetachDeletedOnSave() bool
+
+	// LandlockFileDeletedOnSave returns true if the file that d, a dentry on
+	// the filesystem, represents counts as deleted when the filesystem saves
+	// it, so that VFS must detach the LandlockObject attached to d before a
+	// checkpoint. A file counts as deleted once d is dead, even if another
+	// hard link or an open file description keeps the file alive. A
+	// filesystem built on others also counts a file as deleted if it keeps a
+	// file of another filesystem alive that counts as deleted there; for
+	// example, an overlay file whose lower layer file was deleted on the
+	// layer's gofer filesystem. VFS calls LandlockFileDeletedOnSave only if
+	// LandlockDetachDeletedOnSave returns true, while it holds a reference on
+	// d.
+	LandlockFileDeletedOnSave(d *Dentry) bool
+
+	// LandlockStackDepth returns the number of filesystems stacked beneath
+	// the filesystem: 0 for a filesystem not built on others, and one more
+	// than the largest depth among its layers for an overlay.
+	LandlockStackDepth() int
+}
+
+// FilesystemImplStackDepth is an optional extension to FilesystemImpl for
+// stacked filesystems layered over other filesystems.
+type FilesystemImplStackDepth interface {
+	// StackDepth returns the stacking depth of this filesystem: 0 for
+	// unstacked filesystems, and strictly greater than the StackDepth of each
+	// underlying filesystem for stacked filesystems.
+	StackDepth() int
+}
+
 // PrepareSave prepares all filesystems for serialization.
 func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
-	// Landlock rulesets and domains cannot be saved yet.
-	if n := vfs.landlockLive.Load(); n != 0 {
-		return fmt.Errorf("cannot save %d Landlock rulesets and domains", n)
-	}
 	fss := vfs.GetFilesystems()
 	defer func() {
 		for _, fs := range fss {
 			fs.DecRef(ctx)
 		}
 	}()
+	vfs.detachDeletedLandlockObjects(ctx, fss)
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.PrepareSave(ctx, opts); err != nil {
@@ -83,6 +123,37 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 		}
 	}
 	return nil
+}
+
+// detachDeletedLandlockObjects detaches, on each filesystem in fss that asks
+// for it, the LandlockObjects of deleted files; see
+// LandlockDetachingFilesystemImpl.
+//
+// It runs before any filesystem prepares, so that no LandlockObject keeps a
+// deleted file alive that a filesystem cannot save. It processes filesystems
+// stacked on others before the filesystems they are built on, in decreasing
+// LandlockStackDepth, so that an overlay drops the references that its
+// detached objects hold on files of its layers before the layers'
+// filesystems detach their own objects. Whether a file counts as deleted does
+// not depend on this order, since an overlay asks its layers' filesystems
+// about its layer files.
+func (vfs *VirtualFilesystem) detachDeletedLandlockObjects(ctx context.Context, fss []*Filesystem) {
+	type detaching struct {
+		fs  *Filesystem
+		ext LandlockDetachingFilesystemImpl
+	}
+	var ds []detaching
+	for _, fs := range fss {
+		if ext, ok := fs.impl.(LandlockDetachingFilesystemImpl); ok && ext.LandlockDetachDeletedOnSave() {
+			ds = append(ds, detaching{fs, ext})
+		}
+	}
+	sort.SliceStable(ds, func(i, j int) bool {
+		return ds[i].ext.LandlockStackDepth() > ds[j].ext.LandlockStackDepth()
+	})
+	for _, d := range ds {
+		d.fs.detachDeletedLandlockObjects(ctx, d.ext.LandlockFileDeletedOnSave)
+	}
 }
 
 // PrepareSaveOptions contains options to
@@ -106,6 +177,13 @@ func (vfs *VirtualFilesystem) BeforeResume(ctx context.Context) {
 	}
 }
 
+func filesystemStackDepth(fs *Filesystem) int {
+	if sd, ok := fs.impl.(FilesystemImplStackDepth); ok {
+		return sd.StackDepth()
+	}
+	return 0
+}
+
 // CompleteRestore completes restoration from checkpoint for all filesystems
 // after deserialization.
 func (vfs *VirtualFilesystem) CompleteRestore(ctx context.Context, opts *CompleteRestoreOptions) error {
@@ -115,6 +193,12 @@ func (vfs *VirtualFilesystem) CompleteRestore(ctx context.Context, opts *Complet
 			fs.DecRef(ctx)
 		}
 	}()
+	// Restore filesystems in ascending stacking depth so lower-layer
+	// filesystems complete restore before stacked filesystems (such as
+	// overlayfs) layered over them.
+	slices.SortFunc(fss, func(a, b *Filesystem) int {
+		return cmp.Compare(filesystemStackDepth(a), filesystemStackDepth(b))
+	})
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.CompleteRestore(ctx, *opts); err != nil {
@@ -185,6 +269,43 @@ func (mnt *Mount) loadKey(_ goContext.Context, vd VirtualDentry) { mnt.setKey(vd
 func (vfs *VirtualFilesystem) loadMountPromises(_ goContext.Context, mps map[VirtualDentry]*mountPromise) {
 	for vd, mp := range mps {
 		vfs.mountPromises.Store(vd, mp)
+	}
+}
+
+// saveAtt is called by stateify.
+func (o *LandlockObject) saveAtt() *landlockAttachment {
+	return o.att.Load()
+}
+
+// loadAtt is called by stateify.
+func (o *LandlockObject) loadAtt(_ goContext.Context, att *landlockAttachment) {
+	o.att.Store(att)
+}
+
+// savePtr is called by stateify.
+func (s *LandlockFileSlot) savePtr() *LandlockObject {
+	return s.ptr.Load()
+}
+
+// loadPtr is called by stateify.
+func (s *LandlockFileSlot) loadPtr(_ goContext.Context, obj *LandlockObject) {
+	s.ptr.Store(obj)
+}
+
+// saveObjs is called by stateify.
+func (m *LandlockKeyMap) saveObjs() []landlockKeyEntry {
+	var entries []landlockKeyEntry
+	m.objs.Range(func(key any, obj *LandlockObject) bool {
+		entries = append(entries, landlockKeyEntry{key: key, obj: obj})
+		return true
+	})
+	return entries
+}
+
+// loadObjs is called by stateify.
+func (m *LandlockKeyMap) loadObjs(_ goContext.Context, entries []landlockKeyEntry) {
+	for _, e := range entries {
+		m.objs.Store(e.key, e.obj)
 	}
 }
 

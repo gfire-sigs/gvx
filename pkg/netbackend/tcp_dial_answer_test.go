@@ -99,7 +99,7 @@ func startGuestConnectProto(t *testing.T, s *stack.Stack, proto tcpip.NetworkPro
 		t.Fatalf("create a guest TCP endpoint: %s", err)
 	}
 	t.Cleanup(ep.Close)
-	if local.Len() != 0 {
+	if local.IsValid() {
 		if err := ep.Bind(tcpip.FullAddress{Addr: local}); err != nil {
 			t.Fatalf("bind the guest TCP endpoint to %v: %s", local, err)
 		}
@@ -274,7 +274,7 @@ func addSourceNAT(t *testing.T, s *stack.Stack, from, to tcpip.Address) {
 func TestNATUnreachableAnswerReachesASocketBehindGuestNAT(t *testing.T) {
 	s := newFailingDialNATStack(t, func() error { return errnoDialError(hostUnreachableErrno) })
 	container := tcpip.AddrFrom4([4]byte{172, 17, 0, 2})
-	containerAddr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: container.WithPrefix()}
+	containerAddr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(container, 32)}
 	if err := s.AddProtocolAddress(Eth0NICID, containerAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("add %v to eth0: %s", container, err)
 	}
@@ -394,7 +394,7 @@ func TestNATUnreachableIPv6DialGetsNoReset(t *testing.T) {
 	guestV6 := tcpip.AddrFrom16(netip.MustParseAddr("2001:db8::2").As16())
 	pa := tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: guestV6, PrefixLen: 64},
+		AddressWithPrefix: netip.PrefixFrom(guestV6, 64),
 	}
 	if err := s.AddProtocolAddress(Eth0NICID, pa, stack.AddressProperties{}); err != nil {
 		t.Fatalf("add %v to eth0: %s", guestV6, err)

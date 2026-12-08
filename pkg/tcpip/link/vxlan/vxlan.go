@@ -180,7 +180,7 @@ func (c *Config) MaxMTU() uint32 {
 
 // IPv6 reports whether the outer packets use IPv6.
 func (c *Config) IPv6() bool {
-	return c.Local.Len() == header.IPv6AddressSize || c.Group.Len() == header.IPv6AddressSize
+	return c.Local.Is6() || c.Group.Is6()
 }
 
 // anyAddress returns the unspecified address of the outer family.
@@ -290,19 +290,19 @@ func New(s *stack.Stack, cfg Config) (*Endpoint, error) {
 	if cfg.VNI > MaxVNI {
 		return nil, fmt.Errorf("vxlan: VNI %d is larger than %d", cfg.VNI, MaxVNI)
 	}
-	if cfg.Local.Len() != 0 && cfg.Group.Len() != 0 && cfg.Local.Len() != cfg.Group.Len() {
+	if cfg.Local.IsValid() && cfg.Group.IsValid() && cfg.Local.BitLen() != cfg.Group.BitLen() {
 		return nil, ErrBadAddress
 	}
 	if cfg.Port == 0 {
 		cfg.Port = DefaultPort
 	}
-	if cfg.Local.Len() == 0 || cfg.Group.Len() == 0 {
+	if !cfg.Local.IsValid() || !cfg.Group.IsValid() {
 		// Normalize an empty address to the unspecified address of the family.
 		unspecified := cfg.anyAddress()
-		if cfg.Local.Len() == 0 {
+		if !cfg.Local.IsValid() {
 			cfg.Local = unspecified
 		}
-		if cfg.Group.Len() == 0 {
+		if !cfg.Group.IsValid() {
 			cfg.Group = unspecified
 		}
 	}
@@ -319,7 +319,7 @@ func New(s *stack.Stack, cfg Config) (*Endpoint, error) {
 		return nil, ErrBadMTU
 	}
 	e.mtu.Store(e.initialMTU(s))
-	if !cfg.Group.Unspecified() {
+	if cfg.Group.IsValid() && !cfg.Group.IsUnspecified() {
 		if header.IsV4MulticastAddress(cfg.Group) || header.IsV6MulticastAddress(cfg.Group) {
 			return nil, ErrNotSupported
 		}
@@ -473,11 +473,11 @@ func (e *Endpoint) ageing() time.Duration {
 // normalizeRemote checks the family of the remote and turns an empty address
 // into the unspecified address of the family of the link.
 func (e *Endpoint) normalizeRemote(r Remote) (Remote, error) {
-	switch r.IP.Len() {
+	switch r.IP.BitLen() {
 	case 0:
 		r.IP = e.cfg.anyAddress()
-	case header.IPv4AddressSize, header.IPv6AddressSize:
-		if r.IP.Len() != e.cfg.anyAddress().Len() {
+	case header.IPv4AddressSizeBits, header.IPv6AddressSizeBits:
+		if r.IP.BitLen() != e.cfg.anyAddress().BitLen() {
 			return r, ErrBadAddress
 		}
 	default:
@@ -533,7 +533,7 @@ func (e *Endpoint) transmit(pkt *stack.PacketBuffer) {
 // send writes one encapsulated copy of the frame to the remote. It sends
 // nothing for a remote with the unspecified address.
 func (e *Endpoint) send(frame *buffer.Buffer, r Remote, sport uint16) {
-	if r.IP.Unspecified() {
+	if !r.IP.IsValid() || r.IP.IsUnspecified() {
 		return
 	}
 	stk := e.stack.Value()
@@ -541,7 +541,7 @@ func (e *Endpoint) send(frame *buffer.Buffer, r Remote, sport uint16) {
 		return
 	}
 	var local tcpip.Address
-	if !e.cfg.Local.Unspecified() {
+	if e.cfg.Local.IsValid() && !e.cfg.Local.IsUnspecified() {
 		local = e.cfg.Local
 	}
 	route, err := stk.FindRoute(0, local, r.IP, e.proto, false /* multicastLoop */)

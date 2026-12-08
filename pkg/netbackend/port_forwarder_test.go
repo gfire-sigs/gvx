@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"sync"
@@ -347,7 +348,7 @@ func TestPortForwarderUDPOneWayDNATSurvivesLateLoopbackListener(t *testing.T) {
 	}
 	if err := s.AddProtocolAddress(guest.NIC, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: guest.Addr.WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(guest.Addr, 32),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("add guest address %s: %s", guest.Addr, err)
 	}

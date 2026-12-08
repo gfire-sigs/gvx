@@ -1304,14 +1304,14 @@ func (pf *PortForwarder) dialGuestTCP(ctx context.Context, s *stack.Stack, guest
 
 func (pf *PortForwarder) trackPublishedFlow(proto tcpip.TransportProtocolNumber, client netip.Addr, target tcpip.FullAddress) (context.Context, func(), bool) {
 	guest := target.Addr
-	if guest.Unspecified() {
+	if !guest.IsValid() || guest.IsUnspecified() {
 		// Netstack connects an unbound endpoint with an unspecified destination to loopback.
 		guest = guestLoopbackIPv4
 	}
 	return pf.natPolicy.Track(pf.ctx, NATPolicyFlow{
 		Direction: NATPolicyIngress,
 		Protocol:  uint8(proto),
-		Guest:     netip.AddrFrom4(guest.As4()),
+		Guest:     guest,
 		Remote:    client,
 		Port:      target.Port,
 		PortKnown: true,

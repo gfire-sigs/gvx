@@ -17,6 +17,7 @@ package state
 import (
 	"encoding"
 	"math"
+	"net/netip"
 	"reflect"
 	"slices"
 	"time"
@@ -535,4 +536,7 @@ func validateTypeInfo(info wire.Type) {
 
 func init() {
 	registerBinary((*time.Time)(nil))
+	registerBinary((*netip.Addr)(nil))
+	registerBinary((*netip.Prefix)(nil))
+	registerBinary((*netip.AddrPort)(nil))
 }

@@ -59,7 +59,7 @@ type machine struct {
 	// kernel is the set of global structures.
 	kernel ring0.Kernel
 
-	// applicationCores is used to calculate maxVCPUs.
+	// applicationCores is used to calculate userVCPUs.
 	applicationCores int
 
 	// mu protects vCPUs.
@@ -80,8 +80,25 @@ type machine struct {
 	// vCPUsByID pool.
 	usedVCPUs int
 
-	// maxVCPUs is the maximum number of vCPUs supported by the machine.
+	// maxVCPUs is the number of vCPUs in the machine, including the vCPUs
+	// that are reserved for page table updates.
 	maxVCPUs int
+
+	// userVCPUs is the number of vCPUs that can run application code:
+	// vCPUsByID[:userVCPUs]. The vCPUs in vCPUsByID[userVCPUs:] are reserved
+	// for page table updates (see getForPageTables). They are never in
+	// vCPUsByTID, and they are free when their state is vCPUReady.
+	userVCPUs int
+
+	// reservedAvailable is notified when a vCPU is released while
+	// getForPageTables callers wait.
+	reservedAvailable sync.Cond
+
+	// reservedWaiters is the number of getForPageTables callers that wait on
+	// reservedAvailable.
+	//
+	// +checklocks:mu
+	reservedWaiters int
 
 	// maxSlots is the maximum number of memory slots supported by the machine.
 	maxSlots int
@@ -139,6 +156,7 @@ var (
 	getVCPUAcquisitionReused     = metric.FieldValue{"reused"}
 	getVCPUAcquisitionUnused     = metric.FieldValue{"unused"}
 	getVCPUAcquisitionStolen     = metric.FieldValue{"stolen"}
+	getVCPUAcquisitionReserved   = metric.FieldValue{"reserved"}
 )
 
 var (
@@ -178,15 +196,15 @@ var (
 			Description: "KVM seccompMmapSyscall calls.",
 		})
 
-	// getVCPUCounter is a metric that tracks how many times different paths of
-	// machine.Get() are triggered.
+	// getVCPUCounter is a metric that tracks how many times different vCPU
+	// acquisition paths are triggered.
 	getVCPUCounter = KVMProfiling.MustCreateNewUint64Metric(
 		"/kvm/get_vcpu",
 		metric.Uint64Metadata{
 			Cumulative:  true,
-			Description: "KVM machine.Get() calls per CPU acquisition path.",
+			Description: "KVM vCPU acquisitions per acquisition path.",
 			Fields: []metric.Field{
-				metric.NewField("acquisition_type", &getVCPUAcquisitionFastReused, &getVCPUAcquisitionReused, &getVCPUAcquisitionUnused, &getVCPUAcquisitionStolen),
+				metric.NewField("acquisition_type", &getVCPUAcquisitionFastReused, &getVCPUAcquisitionReused, &getVCPUAcquisitionUnused, &getVCPUAcquisitionStolen, &getVCPUAcquisitionReserved),
 			},
 		})
 
@@ -308,14 +326,15 @@ func newMachine(vm int, config *Config) (*machine, error) {
 		tscOffset:        config.TSCOffset,
 	}
 	m.available.L = &m.mu
+	m.reservedAvailable.L = &m.mu
 
 	if err := m.applyConfig(config); err != nil {
 		panic(fmt.Sprintf("error setting config parameters: %s", err))
 	}
 
-	// Pull the maximum vCPUs.
-	m.getMaxVCPU()
-	log.Debugf("The maximum number of vCPUs is %d.", m.maxVCPUs)
+	// Set the number of vCPUs.
+	m.initVCPUCounts()
+	log.Debugf("The maximum number of vCPUs is %d, %d of which can run application code.", m.maxVCPUs, m.userVCPUs)
 	m.vCPUsByTID = make(map[uint64]*vCPU)
 	m.vCPUsByID = make([]*vCPU, m.maxVCPUs)
 	m.kernel.Init(m.maxVCPUs)
@@ -467,7 +486,7 @@ func newMachine(vm int, config *Config) (*machine, error) {
 	enableAsyncPreemption()
 	config.StartupTimer.Reached("kvm virtual regions mapped")
 
-	// Initialize architecture state.
+	// Initialize architecture state. This creates all vCPUs.
 	if err := m.initArchState(); err != nil {
 		m.Destroy()
 		return nil, err
@@ -586,15 +605,21 @@ func (m *machine) Destroy() {
 	}
 }
 
-// Get gets an available vCPU.
+// Get gets an available vCPU that can run application code.
 //
 // This will return with the OS thread locked.
 //
-// It is guaranteed that if any OS thread TID is in guest, m.vCPUs[TID] points
-// to the vCPU in which the OS thread TID is running. So if Get() returns with
-// the current context in guest, the vCPU of it must be the same as what
-// Get() returns.
+// It is guaranteed that if any OS thread TID is in guest, m.vCPUsByTID[TID]
+// points to the vCPU in which the OS thread TID is running, unless TID holds a
+// reserved vCPU from getForPageTables. So if Get() returns with the current
+// context in guest, the vCPU of it must be the same as what Get() returns.
 func (m *machine) Get() *vCPU {
+	return m.get(false /* reserved */)
+}
+
+// get implements Get and getForPageTables. If reserved is true, get can return
+// a reserved vCPU.
+func (m *machine) get(reserved bool) *vCPU {
 	m.mu.RLock()
 	runtime.LockOSThread()
 	tid := hosttid.Current()
@@ -630,7 +655,7 @@ func (m *machine) Get() *vCPU {
 		}
 
 		// Get vCPU from the m.vCPUsByID pool.
-		if m.usedVCPUs < m.maxVCPUs {
+		if m.usedVCPUs < m.userVCPUs {
 			c := m.vCPUsByID[m.usedVCPUs]
 			m.usedVCPUs++
 			c.lock()
@@ -680,13 +705,32 @@ func (m *machine) Get() *vCPU {
 			return c
 		}
 
+		if reserved {
+			// This thread has no vCPU in m.vCPUsByTID, so it is not in
+			// guest mode (see Get and putForPageTables).
+			for _, c := range m.vCPUsByID[m.userVCPUs:] {
+				if c.state.CompareAndSwap(vCPUReady, vCPUUser) {
+					m.mu.Unlock()
+					c.loadSegments(tid)
+					getVCPUCounter.Increment(&getVCPUAcquisitionReserved)
+					return c
+				}
+			}
+		}
+
 		// Everything is executing in user mode. Wait until something is
 		// available. As with m.mu.Lock() above, unlock the OS thread while we
 		// do this to avoid spawning additional system threads. Note that
 		// signaling the condition variable will have the extra effect of
 		// kicking the vCPUs out of guest mode if that's where they were.
 		runtime.UnlockOSThread()
-		m.available.Wait()
+		if reserved {
+			m.reservedWaiters++
+			m.reservedAvailable.Wait()
+			m.reservedWaiters--
+		} else {
+			m.available.Wait()
+		}
 	}
 }
 
@@ -697,13 +741,86 @@ func (m *machine) Put(c *vCPU) {
 
 	m.mu.RLock()
 	m.available.Signal()
+	if m.reservedWaiters > 0 {
+		m.reservedAvailable.Signal()
+	}
 	m.mu.RUnlock()
+}
+
+// getForPageTables gets a vCPU for page table updates.
+//
+// Unlike Get, getForPageTables does not wait for a vCPU that runs application
+// code: application code can run without a return to the Sentry for an
+// unbounded time. If all vCPUs that can run application code are in use,
+// getForPageTables uses a reserved vCPU. Reserved vCPUs never run application
+// code, and each caller holds one for one page table update only.
+//
+// This will return with the OS thread locked. The caller must release the vCPU
+// with putForPageTables.
+func (m *machine) getForPageTables() *vCPU {
+	return m.get(true /* reserved */)
+}
+
+// putForPageTables puts a vCPU returned by getForPageTables.
+func (m *machine) putForPageTables(c *vCPU) {
+	if c.id < m.userVCPUs {
+		m.Put(c)
+		return
+	}
+
+	// Leave guest mode, because reserved vCPUs are not in m.vCPUsByTID (see
+	// Get). This also leaves c in vCPUReady, which makes it free.
+	redpill()
+	c.unlock()
+	runtime.UnlockOSThread()
+
+	m.mu.RLock()
+	if m.reservedWaiters > 0 {
+		m.reservedAvailable.Signal()
+	}
+	m.mu.RUnlock()
+}
+
+const (
+	// userVCPUsPerReservedVCPU is the number of vCPUs that can run
+	// application code for each vCPU that is reserved for page table
+	// updates.
+	userVCPUsPerReservedVCPU = 16
+
+	// maxReservedVCPUs is the maximum number of vCPUs that are reserved for
+	// page table updates.
+	maxReservedVCPUs = 4
+)
+
+// reservedVCPUsFor returns the number of vCPUs to reserve for page table
+// updates if userVCPUs vCPUs can run application code.
+func reservedVCPUsFor(userVCPUs int) int {
+	return min(max(1, userVCPUs/userVCPUsPerReservedVCPU), maxReservedVCPUs)
+}
+
+// setVCPUCounts sets m.userVCPUs and m.maxVCPUs. userVCPUs is the requested
+// number of vCPUs that can run application code, and must be between 1 and
+// limit. limit is the maximum number of vCPUs that KVM supports.
+func (m *machine) setVCPUCounts(userVCPUs, limit int) {
+	if limit < 2 {
+		log.Warningf("KVM supports only %d vCPU(s); no vCPU is reserved for page table updates, so memory management can stall while application code runs", limit)
+		m.userVCPUs, m.maxVCPUs = limit, limit
+		return
+	}
+	// If necessary, take the reserved vCPUs from the vCPUs that can run
+	// application code. This loops at most maxReservedVCPUs times.
+	for userVCPUs+reservedVCPUsFor(userVCPUs) > limit {
+		userVCPUs--
+	}
+	m.userVCPUs = userVCPUs
+	m.maxVCPUs = userVCPUs + reservedVCPUsFor(userVCPUs)
 }
 
 // newDirtySet returns a new dirty set.
 func (m *machine) newDirtySet() *dirtySet {
+	// Reserved vCPUs never run application code, so they are never dirty.
 	return &dirtySet{
-		vCPUMasks: make([]atomicbitops.Uint64, (m.maxVCPUs+63)/64),
+		vCPUMasks: make([]atomicbitops.Uint64, (m.userVCPUs+63)/64),
 	}
 }
 

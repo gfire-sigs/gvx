@@ -229,10 +229,10 @@ func DeliverNATLocalTransportPacket(d TransportDispatcher, protocol tcpip.Transp
 
 func (d *transportDemuxer) deliverNATPacket(protocol tcpip.TransportProtocolNumber, pkt *PacketBuffer, id TransportEndpointID, input *NATPacketInput) bool {
 	protos := protocolIDs{pkt.NetworkProtocolNumber, protocol}
-	if protocol == header.UDPProtocolNumber && isInboundMulticastOrBroadcast(pkt, id.LocalAddress) {
+	if protocol == header.UDPProtocolNumber && isInboundMulticastOrBroadcast(pkt, id.Local.Addr()) {
 		return d.deliverNATMulticastUDP(protos, pkt, id, input)
 	}
-	if protocol == header.TCPProtocolNumber && (!isSpecified(id.LocalAddress) || !isSpecified(id.RemoteAddress) || isInboundMulticastOrBroadcast(pkt, id.LocalAddress)) {
+	if protocol == header.TCPProtocolNumber && (!isSpecified(id.Local.Addr()) || !isSpecified(id.Remote.Addr()) || isInboundMulticastOrBroadcast(pkt, id.Local.Addr())) {
 		return d.deliverPacket(protocol, pkt, id)
 	}
 	ep := d.findTransportEndpoint(pkt.NetworkProtocolNumber, protocol, id, pkt.NICID)
@@ -336,7 +336,7 @@ func (n *nic) reopenTimeWaitForDefaultHandler(protocol tcpip.TransportProtocolNu
 	if !flags.Contains(header.TCPFlagSyn) || flags.Intersects(header.TCPFlagAck|header.TCPFlagRst|header.TCPFlagFin) {
 		return
 	}
-	if !isSpecified(id.LocalAddress) || !isSpecified(id.RemoteAddress) || isInboundMulticastOrBroadcast(pkt, id.LocalAddress) {
+	if !isSpecified(id.Local.Addr()) || !isSpecified(id.Remote.Addr()) || isInboundMulticastOrBroadcast(pkt, id.Local.Addr()) {
 		return
 	}
 	if input != nil && (input.Stale() || (input.scope.meter != nil && !input.scope.meter.Allows(pkt))) {
@@ -349,8 +349,8 @@ func (n *nic) reopenTimeWaitForDefaultHandler(protocol tcpip.TransportProtocolNu
 		hdr,
 		func() uint16 { return pkt.Data().Checksum() },
 		uint16(pkt.Data().Size()),
-		id.RemoteAddress,
-		id.LocalAddress,
+		id.Remote.Addr(),
+		id.Local.Addr(),
 		pkt.RXChecksumValidated,
 	)
 	if !ok || !csumValid {

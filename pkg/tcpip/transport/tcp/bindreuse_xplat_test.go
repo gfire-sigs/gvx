@@ -15,6 +15,7 @@
 package tcp_test
 
 import (
+	"net/netip"
 	"sync"
 	"testing"
 
@@ -187,14 +188,14 @@ func newDualStackMultiNICStack(t *testing.T) *stack.Stack {
 		{
 			id: 1,
 			addrs: []tcpip.ProtocolAddress{
-				{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: loopbackAddr.WithPrefix()},
-				{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: loopbackIPv6.WithPrefix()},
+				{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(loopbackAddr, 32)},
+				{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(loopbackIPv6, 128)},
 			},
 		},
 		{
 			id: 2,
 			addrs: []tcpip.ProtocolAddress{
-				{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: altIPv4Addr.WithPrefix()},
+				{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(altIPv4Addr, 32)},
 			},
 		},
 	} {
@@ -203,7 +204,7 @@ func newDualStackMultiNICStack(t *testing.T) *stack.Stack {
 		}
 		for _, pa := range nic.addrs {
 			if err := s.AddProtocolAddress(nic.id, pa, stack.AddressProperties{}); err != nil {
-				t.Fatalf("AddProtocolAddress(%d, %s): %s", nic.id, pa.AddressWithPrefix.Address, err)
+				t.Fatalf("AddProtocolAddress(%d, %s): %s", nic.id, pa.AddressWithPrefix.Addr(), err)
 			}
 		}
 	}

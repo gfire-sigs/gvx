@@ -17,6 +17,7 @@ package netstack
 import (
 	"errors"
 	"maps"
+	"net/netip"
 	"slices"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -199,8 +200,8 @@ func routeDestination(dst []byte, dstLen uint8, zero []byte) (tcpip.Subnet, *sys
 	if dst != nil {
 		addr = tcpip.AddrFromSlice(dst)
 	}
-	subnet := tcpip.AddressWithPrefix{Address: addr, PrefixLen: int(dstLen)}.Subnet()
-	if len(zero) == header.IPv4AddressSize && !subnet.ID().Equal(addr) {
+	subnet := netip.PrefixFrom(addr, int(dstLen)).Masked()
+	if len(zero) == header.IPv4AddressSize && subnet.Addr() != addr {
 		return tcpip.Subnet{}, syserr.ErrInvalidArgument
 	}
 	return subnet, nil
@@ -278,8 +279,9 @@ func (s *Stack) loopbackID() tcpip.NICID {
 // makeInetRouteXplat converts a netstack route into the inet.Route format that
 // RTM_GETROUTE reports.
 func makeInetRouteXplat(rt tcpip.Route) (inet.Route, bool) {
+	dstAddr := rt.Destination.Masked().Addr()
 	var family uint8
-	switch rt.Destination.ID().BitLen() {
+	switch dstAddr.BitLen() {
 	case header.IPv4AddressSizeBits:
 		family = linux.AF_INET
 	case header.IPv6AddressSizeBits:
@@ -289,10 +291,9 @@ func makeInetRouteXplat(rt tcpip.Route) (inet.Route, bool) {
 		return inet.Route{}, false
 	}
 
-	dstAddr := rt.Destination.ID()
 	out := inet.Route{
 		Family:          family,
-		DstLen:          uint8(rt.Destination.Prefix()), // The CIDR prefix for the destination.
+		DstLen:          uint8(max(rt.Destination.Bits(), 0)), // The CIDR prefix for the destination.
 		TOS:             rt.TOS,
 		Table:           rt.TableID(),
 		Protocol:        rt.Protocol,
@@ -387,7 +388,7 @@ func (s *Stack) checkGatewayXplat(msg *nlmsg.Message, route *tcpip.Route) *syser
 		return syserr.ErrInvalidArgument
 	}
 	gw := route.Gateway
-	if gw.Unspecified() || header.IsV6LinkLocalUnicastAddress(gw) || rtMsg.Flags&linux.RTNH_F_ONLINK != 0 {
+	if !gw.IsValid() || gw.IsUnspecified() || header.IsV6LinkLocalUnicastAddress(gw) || rtMsg.Flags&linux.RTNH_F_ONLINK != 0 {
 		return nil
 	}
 	// fib_check_nh() searches the table of the route first and every table
@@ -398,7 +399,7 @@ func (s *Stack) checkGatewayXplat(msg *nlmsg.Message, route *tcpip.Route) *syser
 			if ownTable && rt.TableID() != route.TableID() {
 				continue
 			}
-			if !rt.Gateway.Unspecified() || !rt.Destination.Contains(gw) {
+			if (rt.Gateway.IsValid() && !rt.Gateway.IsUnspecified()) || !rt.Destination.Contains(gw) {
 				continue
 			}
 			if rt.RouteType() != tcpip.RouteTypeUnicast {
@@ -416,7 +417,7 @@ func (s *Stack) checkGatewayXplat(msg *nlmsg.Message, route *tcpip.Route) *syser
 			continue
 		}
 		for _, a := range nics[id].ProtocolAddresses {
-			if subnet := a.AddressWithPrefix.Subnet(); subnet.Contains(gw) {
+			if subnet := a.AddressWithPrefix.Masked(); subnet.Contains(gw) {
 				route.NIC = id
 				return nil
 			}
@@ -431,21 +432,21 @@ func (s *Stack) checkGatewayXplat(msg *nlmsg.Message, route *tcpip.Route) *syser
 // addPrefixRoute inserts the main-table subnet route for a new interface
 // address and emits a kernel route event.
 func (s *Stack) addPrefixRoute(ctx context.Context, addr tcpip.AddressWithPrefix, nicID tcpip.NICID) {
-	localRoute := prefixRoute(addr.Subnet(), nicID)
+	localRoute := prefixRoute(addr.Masked(), nicID)
 
 	sameDst := false
 	for _, rt := range s.Stack.GetRouteTable() {
 		if isPrefixRoute(rt, localRoute) {
 			return
 		}
-		if rt.Destination.Equal(localRoute.Destination) {
+		if rt.Destination == localRoute.Destination {
 			sameDst = true
 		}
 	}
 
 	s.Stack.AddRoute(localRoute)
 	var reqFlags uint16
-	if addr.Address.Len() == header.IPv4AddressSize {
+	if addr.Addr().Is4() {
 		reqFlags = linux.NLM_F_APPEND
 	}
 	s.sendRouteEvent(inet.WithNetlinkOrigin(ctx, inet.NetlinkOrigin{}), localRoute, true /* added */, newRouteFlags(localRoute, sameDst, reqFlags))
@@ -454,7 +455,7 @@ func (s *Stack) addPrefixRoute(ctx context.Context, addr tcpip.AddressWithPrefix
 // removePrefixRoute removes the main-table subnet route for a deleted interface
 // address and emits kernel route events.
 func (s *Stack) removePrefixRoute(ctx context.Context, protocolAddress tcpip.ProtocolAddress, nicID tcpip.NICID) {
-	localRoute := prefixRoute(protocolAddress.AddressWithPrefix.Subnet(), nicID)
+	localRoute := prefixRoute(protocolAddress.AddressWithPrefix.Masked(), nicID)
 	var removed []tcpip.Route
 	s.Stack.RemoveRoutes(func(rt tcpip.Route) bool {
 		if !isPrefixRoute(rt, localRoute) {
@@ -513,7 +514,7 @@ func prefixRoute(subnet tcpip.Subnet, nicID tcpip.NICID) tcpip.Route {
 			Type:     tcpip.RouteTypeUnicast,
 		},
 	}
-	if subnet.ID().BitLen() == header.IPv6AddressSizeBits {
+	if subnet.Addr().Is6() {
 		rt.Metric = ipv6AddrconfMetric
 	}
 	return rt

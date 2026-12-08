@@ -65,6 +65,19 @@ func prepareSeccompRules(stubSysmsgStart,
 	copySeccompRulesToStub(instrs, stubSyscallRules, stubSyscallRulesLen)
 }
 
+// stubLayout returns the layout of the stub mapping.
+func stubLayout() stubfilter.StubLayout {
+	return stubfilter.StubLayout{
+		MaxUserAddress: uint64(maxStubUserAddress),
+		Start:          uint64(stubStart),
+		SysmsgStart:    uint64(stubSysmsgStart),
+		SigreturnIP:    uint64(stubSysmsgStart) + uint64(sysmsg.Sighandler_blob_offset____export_restore_rt_end),
+		ExecMapEnd:     uint64(stubSysmsgRules),
+		SyscallRules:   uint64(stubSyscallRules),
+		ROMapEnd:       uint64(stubROMapEnd),
+	}
+}
+
 // renderStubFilter renders the precompiled stubfilter program with the given
 // name.
 func renderStubFilter(name string, vars precompiledseccomp.Values) []bpf.Instruction {
@@ -181,6 +194,17 @@ func parseMaps(stubAreaStart, stubAreaEnd, minLen uintptr) ([]mapsRegion, error)
 	return regions, nil
 }
 
+// alignStubStart returns the lowest address (>= start) such that all
+// addresses in `[addr, addr+length]` have the same upper 32 bits.
+//
+// Precondition: `length` < 4 GiB.
+func alignStubStart(start, length uintptr) uintptr {
+	if start>>32 == (start+length)>>32 {
+		return start
+	}
+	return (start + length) &^ 0xffffffff
+}
+
 // stubInit allocates and  initializes the stub memory region which includes:
 //   - the stub code to do initial initialization of a stub process.
 //   - the sysmsg signal handler code to notify sentry about new events such as
@@ -272,6 +296,9 @@ func stubInit() {
 				stubStart += hostPageRoundDown(uintptr(rand.Uint64()) * hostPageSize % (r.end - stubStart - stubROMapEnd))
 			}
 		}
+		// The StubProcess seccomp program requires all addresses in
+		// [stubStart, stubStart+stubROMapEnd] to have the same upper 32 bits.
+		stubStart = alignStubStart(stubStart, stubROMapEnd)
 		// Map the target address for the stub.
 		addr, _ := hostsyscall.RawSyscall6(
 			unix.SYS_MMAP,

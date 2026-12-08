@@ -16,6 +16,7 @@ package ipv4_test
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -65,22 +66,22 @@ func newNode(t *testing.T, forwarding, withEth1 bool) *node {
 		ep   stack.LinkEndpoint
 		addr tcpip.AddressWithPrefix
 	}{
-		{nodeLoID, loopback.New(), tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), PrefixLen: 8}},
-		{nodeEthID, n.eth, tcpip.AddressWithPrefix{Address: nodeEthAddr, PrefixLen: 24}},
-		{nodeBridgeID, n.bridge, tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, 42, 0, 1}), PrefixLen: 24}},
+		{nodeLoID, loopback.New(), netip.PrefixFrom(tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), 8)},
+		{nodeEthID, n.eth, netip.PrefixFrom(nodeEthAddr, 24)},
+		{nodeBridgeID, n.bridge, netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 42, 0, 1}), 24)},
 	}
 	routes := []tcpip.Route{
 		{Destination: header.IPv4LoopbackSubnet, NIC: nodeLoID},
-		{Destination: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, 42, 0, 0}), PrefixLen: 24}.Subnet(), NIC: nodeBridgeID},
-		{Destination: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, 0, 2, 0}), PrefixLen: 24}.Subnet(), NIC: nodeEthID},
+		{Destination: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 42, 0, 0}), 24), NIC: nodeBridgeID},
+		{Destination: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 0, 2, 0}), 24), NIC: nodeEthID},
 	}
 	if withEth1 {
 		nics = append(nics, struct {
 			id   tcpip.NICID
 			ep   stack.LinkEndpoint
 			addr tcpip.AddressWithPrefix
-		}{nodeEth1ID, n.eth1, tcpip.AddressWithPrefix{Address: nodeEth1Addr, PrefixLen: 24}})
-		routes = append(routes, tcpip.Route{Destination: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{192, 168, 1, 0}), PrefixLen: 24}.Subnet(), NIC: nodeEth1ID})
+		}{nodeEth1ID, n.eth1, netip.PrefixFrom(nodeEth1Addr, 24)})
+		routes = append(routes, tcpip.Route{Destination: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{192, 168, 1, 0}), 24), NIC: nodeEth1ID})
 	}
 	routes = append(routes, tcpip.Route{Destination: header.IPv4EmptySubnet, Gateway: tcpip.AddrFrom4([4]byte{10, 0, 2, 2}), NIC: nodeEthID})
 	for _, nic := range nics {

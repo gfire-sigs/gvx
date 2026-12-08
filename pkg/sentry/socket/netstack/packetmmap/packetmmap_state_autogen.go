@@ -14,11 +14,11 @@ func (m *Endpoint) StateTypeName() string {
 
 func (m *Endpoint) StateFields() []string {
 	return []string{
-		"MappableNoTrackMappings",
 		"MappableNoHugepages",
 		"rxRingBuffer",
 		"txRingBuffer",
-		"mapped",
+		"mappedBytes",
+		"closing",
 		"mode",
 		"cooked",
 		"stack",
@@ -37,11 +37,11 @@ func (m *Endpoint) beforeSave() {}
 // +checklocksignore
 func (m *Endpoint) StateSave(stateSinkObject state.Sink) {
 	m.beforeSave()
-	stateSinkObject.Save(0, &m.MappableNoTrackMappings)
-	stateSinkObject.Save(1, &m.MappableNoHugepages)
-	stateSinkObject.Save(2, &m.rxRingBuffer)
-	stateSinkObject.Save(3, &m.txRingBuffer)
-	stateSinkObject.Save(4, &m.mapped)
+	stateSinkObject.Save(0, &m.MappableNoHugepages)
+	stateSinkObject.Save(1, &m.rxRingBuffer)
+	stateSinkObject.Save(2, &m.txRingBuffer)
+	stateSinkObject.SaveUint64(3, &m.mappedBytes)
+	stateSinkObject.SaveBool(4, &m.closing)
 	stateSinkObject.SaveUint(5, (*uint)(&m.mode))
 	stateSinkObject.SaveBool(6, &m.cooked)
 	stateSinkObject.Save(7, &m.stack)
@@ -58,11 +58,11 @@ func (m *Endpoint) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (m *Endpoint) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &m.MappableNoTrackMappings)
-	stateSourceObject.Load(1, &m.MappableNoHugepages)
-	stateSourceObject.Load(2, &m.rxRingBuffer)
-	stateSourceObject.Load(3, &m.txRingBuffer)
-	stateSourceObject.Load(4, &m.mapped)
+	stateSourceObject.Load(0, &m.MappableNoHugepages)
+	stateSourceObject.Load(1, &m.rxRingBuffer)
+	stateSourceObject.Load(2, &m.txRingBuffer)
+	stateSourceObject.LoadUint64(3, &m.mappedBytes)
+	stateSourceObject.LoadBool(4, &m.closing)
 	stateSourceObject.LoadUint(5, (*uint)(&m.mode))
 	stateSourceObject.LoadBool(6, &m.cooked)
 	stateSourceObject.Load(7, &m.stack)

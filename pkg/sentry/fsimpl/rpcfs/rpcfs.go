@@ -649,6 +649,30 @@ func (fs *filesystem) Sync(context.Context) error             { return nil }
 func (fs *filesystem) DrainDentryCache(context.Context) error { return nil }
 func (fs *filesystem) MountOptions() string                   { return "" }
 
+// CachedChild implements vfs.FilesystemImpl.CachedChild. It inspects cached
+// children without issuing RPC calls.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	if d == nil || name == "" || name == "." || name == ".." {
+		return nil
+	}
+	parent, ok := d.Impl().(*dentry)
+	if !ok {
+		return nil
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.ancestryMu.RLock()
+	defer fs.ancestryMu.RUnlock()
+	if parent.dead || parent.children == nil {
+		return nil
+	}
+	child := parent.children[name]
+	if child == nil || child.dead || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
+}
+
 // +stateify savable
 type dentry struct {
 	vfsd vfs.Dentry

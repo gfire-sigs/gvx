@@ -50,7 +50,7 @@ type ctSegment struct {
 // ctPacket builds the IPv4 packet of a segment.
 func ctPacket(s ctSegment) *PacketBuffer {
 	src, dst := ctClientAddr, ctServerAddr
-	if s.server.Len() != 0 {
+	if s.server.IsValid() {
 		dst = s.server
 	}
 	srcPort, dstPort := uint16(ctClientPort), uint16(ctServerPort)

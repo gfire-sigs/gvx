@@ -173,9 +173,9 @@ func (k *KVM) NewAddressSpace(opts platform.AddressSpaceOptions) (platform.Addre
 }
 
 // ConcurrencyCount implements platform.Platform.ConcurrencyCount.
-// KVM can't run more than maxVCPUs contexts concurrently.
+// KVM can't run more than userVCPUs contexts concurrently.
 func (k *KVM) ConcurrencyCount() int {
-	return k.machine.maxVCPUs
+	return k.machine.userVCPUs
 }
 
 // HasCPUNumbers implements platform.Platform.HasCPUNumbers.
@@ -188,7 +188,7 @@ func (k *KVM) NumCPUs() int {
 	if !k.HasCPUNumbers() {
 		panic("platform is not configured to use CPU numbers")
 	}
-	return k.machine.maxVCPUs
+	return k.machine.userVCPUs
 }
 
 // DetectsCPUPreemption implements platform.Platform.DetectsCPUPreemption.
@@ -198,7 +198,8 @@ func (*KVM) DetectsCPUPreemption() bool {
 
 // PreemptAllCPUs implements platform.Platform.PreemptAllCPUs.
 func (k *KVM) PreemptAllCPUs() error {
-	for _, c := range k.machine.vCPUsByID {
+	// Reserved vCPUs never run application code.
+	for _, c := range k.machine.vCPUsByID[:k.machine.userVCPUs] {
 		c.lastCtx.Store(nil)
 		c.BounceToHost()
 	}

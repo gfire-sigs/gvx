@@ -2071,6 +2071,21 @@ func (k *Kernel) SendExternalSignalProcessGroup(pg *ProcessGroup, info *linux.Si
 	return firstErr
 }
 
+// HasNonExitingContainerTasks returns true if any task in the container
+// identified by cid has not yet begun exiting.
+//
+// +checklocksexclude:k.tasks.mu
+func (k *Kernel) HasNonExitingContainerTasks(cid string) bool {
+	k.tasks.mu.RLock()
+	defer k.tasks.mu.RUnlock()
+	for tg := range k.tasks.Root.tgids {
+		if tg.leader.ContainerID() == cid && tg.anyNonExitingTaskLocked() != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // SendContainerSignal sends the given signal to all processes inside the
 // namespace that match the given container ID.
 func (k *Kernel) SendContainerSignal(cid string, info *linux.SignalInfo) error {

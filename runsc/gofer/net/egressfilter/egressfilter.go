@@ -24,7 +24,6 @@ import (
 	"net"
 	"net/netip"
 
-	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 )
 
@@ -44,12 +43,12 @@ type Options struct {
 // Filter validates whether a destination is permitted for outbound traffic.
 type Filter struct {
 	allowLoopback bool
-	localAddrs    map[tcpip.Address]struct{}
+	localAddrs    map[netip.Addr]struct{}
 }
 
 // New creates a new Filter with the given options.
 func New(opts Options) (*Filter, error) {
-	localAddrs := make(map[tcpip.Address]struct{})
+	localAddrs := make(map[netip.Addr]struct{})
 	if opts.LocalAddrs != nil {
 		for _, ip := range opts.LocalAddrs {
 			recordLocalIP(localAddrs, ip)
@@ -76,24 +75,15 @@ func New(opts Options) (*Filter, error) {
 	}, nil
 }
 
-func recordLocalIP(m map[tcpip.Address]struct{}, ip net.IP) {
-	if ip == nil {
-		return
-	}
-	netAddr, ok := netip.AddrFromSlice(ip)
-	if !ok || !netAddr.IsValid() || (netAddr.BitLen() != 32 && netAddr.BitLen() != 128) || netAddr.IsLoopback() {
-		return
-	}
-	netAddr = netAddr.Unmap()
-	if netAddr.BitLen() == 32 {
-		m[tcpip.AddrFrom4(netAddr.As4())] = struct{}{}
-	} else if netAddr.BitLen() == 128 {
-		m[tcpip.AddrFrom16(netAddr.As16())] = struct{}{}
+func recordLocalIP(m map[netip.Addr]struct{}, ip net.IP) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if ok && !addr.IsLoopback() {
+		m[addr.Unmap()] = struct{}{}
 	}
 }
 
 // Allows reports whether the destination (addr, port) is permitted.
-func (f *Filter) Allows(addr tcpip.Address, port uint16) bool {
+func (f *Filter) Allows(addr netip.Addr, port uint16) bool {
 	if port == 0 {
 		return false
 	}
@@ -103,30 +93,18 @@ func (f *Filter) Allows(addr tcpip.Address, port uint16) bool {
 // AllowsAddr reports whether the destination address is permitted. It applies
 // the same address rules as Allows, but no port rule. Use it for traffic that
 // has no port, for example ICMP or IP fragments after the first.
-func (f *Filter) AllowsAddr(addr tcpip.Address) bool {
-	if f == nil {
+func (f *Filter) AllowsAddr(addr netip.Addr) bool {
+	if f == nil || !addr.IsValid() {
 		return false
 	}
-	if addr.BitLen() != header.IPv4AddressSizeBits && addr.BitLen() != header.IPv6AddressSizeBits {
-		return false
-	}
-	netAddr, ok := netip.AddrFromSlice(addr.AsSlice())
-	if !ok || !netAddr.IsValid() || (netAddr.BitLen() != 32 && netAddr.BitLen() != 128) {
-		return false
-	}
-	netAddr = netAddr.Unmap()
-	if netAddr.BitLen() == 32 {
-		addr = tcpip.AddrFrom4(netAddr.As4())
-	} else {
-		addr = tcpip.AddrFrom16(netAddr.As16())
-	}
+	addr = addr.WithZone("").Unmap()
 	if _, isLocal := f.localAddrs[addr]; isLocal {
 		return false
 	}
-	if netAddr.IsLoopback() {
+	if addr.IsLoopback() {
 		return f.allowLoopback
 	}
-	if netAddr.IsUnspecified() || netAddr.IsMulticast() || netAddr.IsLinkLocalUnicast() || netAddr.IsLinkLocalMulticast() || netAddr.IsInterfaceLocalMulticast() {
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() {
 		return false
 	}
 	if addr == header.IPv4Broadcast || header.IPv4CurrentNetworkSubnet.Contains(addr) {
