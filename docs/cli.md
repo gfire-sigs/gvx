@@ -559,6 +559,7 @@ Activate shell completions with one of the commands below.
 | `docker build`, `compose`, `network` | Unavailable directly; run `docker:dind` inside `gvx` (see [`recipes/docker-engine.md`](recipes/docker-engine.md)). |
 | Image `VOLUME`, `HEALTHCHECK`, `STOPSIGNAL`, labels | Ignored. |
 | `--network host` | Refused; the guest owns its network stack, so guest `localhost` is the guest loopback. Publish guest TCP listeners on the same host port with `--auto-publish`, or use `-p` for UDP and fixed ports. Reach host loopback services at `host.docker.internal` (`10.0.2.2`, NAT mode); `-isolate-lan` blocks it. |
+| `--network container:NAME` | Refused; each guest owns its network stack, so two guests cannot share one. |
 | `-p HOST-RANGE:PORT` | Refused; port ranges must share equal length. |
 | `--privileged` | On by default; privileges remain strictly inside the sandbox. |
 | Docker manifest schema 1 | Rejected with an error. |
