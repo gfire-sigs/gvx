@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -1610,4 +1611,145 @@ func TestServerShutdownDoesNotDeadlockOnStalledV2Stream(t *testing.T) {
 		t.Fatal("Server.Shutdown deadlocked on stalled v2 stream holding writeMu")
 	}
 	<-serveDone
+}
+
+// TestClientCloseCancelsOpenServerStream closes client streams in three states
+// and checks whether the server stream sees a cancel.
+func TestClientCloseCancelsOpenServerStream(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		serve      func(*Stream) error
+		finish     func(context.Context, *Stream) error
+		wantCancel bool
+	}{
+		{
+			name:       "open_stream",
+			serve:      func(s *Stream) error { return s.SendResponse(nil) },
+			wantCancel: true,
+		},
+		{
+			name:  "terminal_response",
+			serve: func(s *Stream) error { return s.Reply(nil) },
+		},
+		{
+			name: "peer_closed_channel",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				return s.CloseChannel(ChannelGeneric)
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if _, err := s.ReadData(ctx, ChannelGeneric, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("client read = %v; want EOF", err)
+				}
+				return nil
+			},
+			wantCancel: true,
+		},
+		{
+			name: "channel_closed_both_ways",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				return s.CloseChannel(ChannelGeneric)
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if err := s.WriteData(ctx, ChannelGeneric, []byte("tail"), false); err != nil {
+					return err
+				}
+				if err := s.CloseChannel(ChannelGeneric); err != nil {
+					return err
+				}
+				if _, err := s.ReadData(ctx, ChannelGeneric, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("client read = %v; want EOF", err)
+				}
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			clientRaw, serverRaw := net.Pipe()
+			requests := make(chan *Stream, 1)
+			server := newConn(serverRaw, nil, DefaultMaxFrameBytes, true, false, func(req incomingRequest) {
+				requests <- req.stream
+			})
+			client := &Client{conn: newConn(clientRaw, nil, DefaultMaxFrameBytes, false, false, nil)}
+			server.startReadLoop()
+			client.conn.startReadLoop()
+			defer func() {
+				_ = client.Close()
+				_ = server.Close()
+			}()
+
+			cs, err := client.OpenStream(ctx, MethodNetDial, NetDialRequest{GuestPort: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ss := <-requests
+			if err := tc.serve(ss); err != nil {
+				t.Fatal(err)
+			}
+			if err := cs.WaitResponse(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			if tc.finish != nil {
+				if err := tc.finish(ctx, cs); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cs.Close()
+			// The server reads frames in order, so the pong follows any cancel.
+			if err := client.Ping(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if canceled := ss.Context().Err() != nil; canceled != tc.wantCancel {
+				t.Fatalf("server stream canceled = %v after client Close; want %v", canceled, tc.wantCancel)
+			}
+			if !tc.wantCancel && tc.finish != nil {
+				data, err := io.ReadAll(ss.ChannelReader(ctx, ChannelGeneric))
+				if err != nil || string(data) != "tail" {
+					t.Fatalf("server read = %q, %v; want tail", data, err)
+				}
+			}
+		})
+	}
+}
+
+// TestConnCloseDoesNotWaitForBlockedStreamClose closes a connection while a
+// stream Close is blocked writing its cancel to a peer that stopped reading.
+func TestConnCloseDoesNotWaitForBlockedStreamClose(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	conn := newConn(raw, nil, DefaultMaxFrameBytes, false, false, nil)
+	s, err := conn.allocStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		s.Close()
+	}()
+	// net.Pipe holds the cancel write until the peer reads all of it.
+	if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	connClosed := make(chan struct{})
+	go func() {
+		defer close(connClosed)
+		_ = conn.Close()
+	}()
+	select {
+	case <-connClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Conn.Close waited for a stream Close blocked on its cancel write")
+	}
+	<-closed
 }

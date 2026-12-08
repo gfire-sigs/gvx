@@ -554,9 +554,10 @@ type Stream struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	respCh   chan ResponseEnvelope
-	respOnce sync.Once
-	respSent atomic.Bool
+	respCh    chan ResponseEnvelope
+	respOnce  sync.Once
+	respSent  atomic.Bool
+	peerEnded bool // +checklocks:rxMu
 
 	sendMu     sync.Mutex
 	sendWindow int64
@@ -621,13 +622,20 @@ func (s *Stream) PeerAddr() net.Addr {
 }
 
 // Close terminates the local stream state and detaches it from its connection.
+// A client stream that the server has not ended also sends FrameCancel, so the
+// server stops the request. Close sends nothing after a terminal response, after
+// a cancel in either direction, or once both sides closed one data channel.
 func (s *Stream) Close() {
+	abandoned := false
 	s.closeOnce.Do(func() {
 		s.rxMu.Lock()
+		abandoned = !s.conn.isServer && s.err == nil && !s.peerEnded
 		if s.err == nil {
 			s.err = ErrStreamClosed
 		}
+		var peerClosed [maxChannelsPerStream]bool
 		for i := range s.queues {
+			peerClosed[i] = s.queues[i].eof
 			close(s.queues[i].notify)
 			s.queues[i].notify = make(chan struct{})
 		}
@@ -636,6 +644,11 @@ func (s *Stream) Close() {
 		s.rxMu.Unlock()
 
 		s.sendMu.Lock()
+		for ch, sent := range s.closedSend {
+			if sent && peerClosed[ch] {
+				abandoned = false
+			}
+		}
 		close(s.sendNotify)
 		s.sendNotify = make(chan struct{})
 		s.sendMu.Unlock()
@@ -644,6 +657,11 @@ func (s *Stream) Close() {
 		close(s.done)
 		s.conn.removeStream(s.id)
 	})
+	// Write outside closeOnce: Conn.closeWithError closes every stream before
+	// the socket, so a write blocked here must not hold up another Close.
+	if abandoned {
+		_ = s.conn.writeFrame(Frame{Type: FrameCancel, StreamID: s.id})
+	}
 }
 
 // Cancel sends FrameCancel to the peer with an optional error and closes the stream.
@@ -692,6 +710,7 @@ func (s *Stream) deliverResponse(env ResponseEnvelope, endStream bool) {
 	})
 	if endStream {
 		s.rxMu.Lock()
+		s.peerEnded = true
 		for i := range s.queues {
 			s.queues[i].eof = true
 			close(s.queues[i].notify)
