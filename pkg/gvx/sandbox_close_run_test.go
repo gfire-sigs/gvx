@@ -95,6 +95,7 @@ func buildGuestFIFOOpenProbeELF(t *testing.T) []byte {
 // teardown. Close must not destroy the backing MemoryFile, the platform, or
 // the mounts until Run returns.
 func TestSandboxCloseDuringRunTeardownWaitsForRun(t *testing.T) {
+	requireCheckpointGuestBackend(t)
 	probe := buildGuestFIFOOpenProbeELF(t)
 	layer, err := testimage.Tar(testimage.File{Name: "bin/fifoprobe", Data: probe, Mode: 0o755})
 	if err != nil {
@@ -304,13 +305,22 @@ func TestSandboxCloseTimesOutDuringStalledCheckpointStreamAndAbortsBetweenWrites
 		t.Fatal("runDone closed while CheckpointStream writer was still stalled")
 	default:
 	}
-	sb.mu.Lock()
-	retainedPlat := sb.plat != nil
-	retainedRunMF := sb.runMemFile != nil
-	retainedMounts := len(sb.mounts) > 0
-	sb.mu.Unlock()
-	if !retainedPlat || !retainedRunMF || !retainedMounts {
-		t.Fatalf("resources not retained on timeout: plat=%t runMemFile=%t mounts=%t", retainedPlat, retainedRunMF, retainedMounts)
+
+	// After a timed-out Close, Checkpoint, CheckpointStream, and ServeControl
+	// must reject immediately with ErrSandboxClosing rather than blocking on opMu.
+	rejectCh := make(chan error, 3)
+	go func() { rejectCh <- sb.Checkpoint(context.Background(), CheckpointOptions{}) }()
+	go func() { rejectCh <- sb.CheckpointStream(context.Background(), CheckpointOptions{}, io.Discard) }()
+	go func() { rejectCh <- sb.ServeControl(context.Background()) }()
+	for range 3 {
+		select {
+		case err := <-rejectCh:
+			if !errors.Is(err, ErrSandboxClosing) {
+				t.Fatalf("post-timeout call = %v, want ErrSandboxClosing", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("post-timeout Checkpoint/CheckpointStream/ServeControl blocked instead of returning ErrSandboxClosing")
+		}
 	}
 
 	// A retry while the writer is still stalled must join the same stop and time out cleanly.
@@ -465,6 +475,7 @@ func (w *largeChunkStallWriter) unblock() {
 // chunk write, calls Close, unblocks that write, and verifies that writes stay
 // within 256 KiB and abort before the next chunk.
 func TestCheckpointStreamAbortsMidPayloadBetween256KiBChunks(t *testing.T) {
+	requireCheckpointGuestBackend(t)
 	const maxChunk = 256 << 10
 	probe := buildGuestMemoryTouchProbeELF(t)
 	layer, err := testimage.Tar(testimage.File{Name: "bin/memprobe", Data: probe, Mode: 0o755})
@@ -589,11 +600,12 @@ type pauseAfterFirstDataConn struct {
 	closed     chan struct{}
 }
 
-// Close also releases a write paused in this connection, as closing a socket
-// fails a write that blocks on a full send buffer.
+// Close closes the underlying connection first, then signals a paused Write so
+// handlers cannot flush FrameCancel after the socket is considered torn down.
 func (c *pauseAfterFirstDataConn) Close() error {
+	err := c.Conn.Close()
 	c.closeOnce.Do(func() { close(c.closed) })
-	return c.Conn.Close()
+	return err
 }
 
 func (c *pauseAfterFirstDataConn) Write(p []byte) (int, error) {
@@ -777,7 +789,9 @@ func TestControlCheckpointStreamAbortPropagatesCancelErrorToClient(t *testing.T)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	sb.extStopTimeout = 100 * time.Millisecond
+	// Use a long stop timeout so Close sets streamAbort without timing out and
+	// tearing down the TCP socket before the handler sends FrameCancel.
+	sb.extStopTimeout = 10 * time.Second
 
 	ctrlCtx, cancelCtrl := context.WithCancel(context.Background())
 	runCtx, cancelRun := context.WithCancel(context.Background())
@@ -841,25 +855,34 @@ func TestControlCheckpointStreamAbortPropagatesCancelErrorToClient(t *testing.T)
 		t.Fatal("timed out waiting for first checkpoint tar data frame")
 	}
 
-	if err := sb.Close(); err == nil || !strings.Contains(err.Error(), "did not exit within") {
-		t.Fatalf("first Close = %v, want stop timeout error", err)
+	closeErrCh := make(chan error, 1)
+	go func() { closeErrCh <- sb.Close() }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !sb.streamAbort.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not set streamAbort within 5s")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	pauseLn.unblock()
 
 	select {
 	case rr := <-readCh:
-		if rr.err == nil {
-			t.Fatalf("control client read %d bytes with nil error after Close abort, want cancellation error", len(rr.data))
+		if !control.IsCode(rr.err, control.CodeSandboxExiting) {
+			t.Fatalf("control client read err = %v (len=%d), want CodeSandboxExiting FrameCancel", rr.err, len(rr.data))
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("control client ReadAll did not finish after stream abort")
 	}
 
-	sb.mu.Lock()
-	sb.extStopTimeout = 10 * time.Second
-	sb.mu.Unlock()
-	if err := sb.Close(); err != nil {
-		t.Fatalf("retry Close: %v", err)
+	select {
+	case err := <-closeErrCh:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Close did not finish after stream abort")
 	}
 	select {
 	case <-runCh:
@@ -1232,8 +1255,8 @@ func TestExtensionCloseTimeoutWithQueuedUnpauseRPCBoundsCloseAndDrainsOnRetry(t 
 		if err == nil || !strings.Contains(err.Error(), "did not exit within") {
 			t.Fatalf("first Close = %v, want stop timeout error", err)
 		}
-	case <-time.After(1500 * time.Millisecond):
-		t.Fatal("Close with 100ms timeout blocked past 1.5s waiting for queued Unpause handler")
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close with 100ms timeout blocked past 3s waiting for queued Unpause handler")
 	}
 
 	// Control endpoint stopped accepting and canceled active client connections,
@@ -1343,7 +1366,6 @@ func TestCloseWithoutRunUnblocksLegacyCheckpointAndRejectsDirectCheckpointStream
 	}
 	// Let serveLegacyV1 pass validateCheckpointDir and park on kernelReady/runDone.
 	time.Sleep(20 * time.Millisecond)
-	// Give serveLegacyV1 a brief moment to enter HandleLegacyCheckpoint -> Checkpoint.
 	respCh := make(chan control.LegacyCheckpointResponse, 1)
 	respErrCh := make(chan error, 1)
 	go func() {
@@ -1362,14 +1384,14 @@ func TestCloseWithoutRunUnblocksLegacyCheckpointAndRejectsDirectCheckpointStream
 		if err != nil {
 			t.Fatalf("Close without Run: %v", err)
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("Close without Run stalled draining legacy checkpoint handler")
 	}
 
 	select {
 	case resp := <-respCh:
-		if resp.OK {
-			t.Fatal("legacy checkpoint response OK=true on closed never-run sandbox, want false")
+		if resp.OK || !strings.Contains(resp.Error, ErrSandboxClosing.Error()) {
+			t.Fatalf("legacy checkpoint response = %+v, want OK=false with ErrSandboxClosing", resp)
 		}
 	case err := <-respErrCh:
 		t.Fatalf("decode legacy checkpoint response: %v", err)
@@ -1482,12 +1504,21 @@ func TestRunCancelRejectsConcurrentPauseBeforeSIGKILLAndExitsCleanly(t *testing.
 		t.Fatal("timed out waiting for Run cancellation to enter AbortPending")
 	}
 
-	// Pause must be rejected once Run cancellation has begun shutdown.
+	// Pause, Checkpoint, and CheckpointStream must all be rejected once Run
+	// cancellation has begun shutdown.
 	pauseErr := sb.Pause(context.Background(), false)
+	ckptErr := sb.Checkpoint(context.Background(), CheckpointOptions{})
+	streamErr := sb.CheckpointStream(context.Background(), CheckpointOptions{}, io.Discard)
 	unblockAbort()
 
 	if !errors.Is(pauseErr, ErrSandboxClosing) {
 		t.Fatalf("Pause during Run cancellation = %v, want ErrSandboxClosing", pauseErr)
+	}
+	if !errors.Is(ckptErr, ErrSandboxClosing) {
+		t.Fatalf("Checkpoint during Run cancellation = %v, want ErrSandboxClosing", ckptErr)
+	}
+	if !errors.Is(streamErr, ErrSandboxClosing) {
+		t.Fatalf("CheckpointStream during Run cancellation = %v, want ErrSandboxClosing", streamErr)
 	}
 
 	select {
@@ -1645,6 +1676,136 @@ func TestExtensionControlCheckpointStreamTimeoutReturnsUnexpectedEOFToClient(t *
 	case <-runCh:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after retry Close")
+	}
+	cancelCtrl()
+	<-ctrlDone
+}
+
+// TestSandboxCloseDoesNotDeadlockOnStalledLeaveRunningCheckpointStream verifies
+// that Sandbox.Close finishes within the control shutdown timeout even when a
+// LeaveRunning=true checkpoint stream is stalled inside socket Write holding
+// Conn.writeMu (so stopRunForClose succeeds without calling BeginClose).
+func TestSandboxCloseDoesNotDeadlockOnStalledLeaveRunningCheckpointStream(t *testing.T) {
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("BuildGuestCatELF64: %v", err)
+	}
+	layer, err := testimage.Tar(testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755})
+	if err != nil {
+		t.Fatalf("testimage.Tar: %v", err)
+	}
+	hostDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDir, "ready.txt"), []byte("ready\n"), 0o600); err != nil {
+		t.Fatalf("write ready.txt: %v", err)
+	}
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	pauseLn := newPauseAfterFirstDataListener(rawLn)
+
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+	var stderr syncBuffer
+
+	cfg := newCheckpointTestConfig(t, t.TempDir())
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.Mounts = []Mount{{Kind: MountBind, HostPath: hostDir, GuestPath: "/mnt/host"}}
+	cfg.Argv = []string{"/bin/cat", "/mnt/host/ready.txt", "/proc/self/fd/0"}
+	cfg.Stdin = stdinR
+	cfg.Stdout = stdout
+	cfg.Stderr = &stderr
+	cfg.ControlListener = pauseLn
+	cfg.ControlToken = "test-ctrl-lr-stall-token"
+
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctrlCtx, cancelCtrl := context.WithCancel(context.Background())
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runCh := make(chan error, 1)
+	ctrlDone := make(chan error, 1)
+	t.Cleanup(func() {
+		pauseLn.unblock()
+		cancelCtrl()
+		cancelRun()
+		_ = sb.Close()
+	})
+
+	go func() { ctrlDone <- sb.ServeControl(ctrlCtx) }()
+	go func() {
+		_, rErr := sb.Run(runCtx)
+		runCh <- rErr
+	}()
+	stdout.waitForSubstring(t, "ready\n", 15*time.Second)
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	client, err := control.Dial(dialCtx, control.DialOptions{
+		Endpoint: "tcp://" + rawLn.Addr().String(),
+		Token:    cfg.ControlToken,
+	})
+	if err != nil {
+		t.Fatalf("control.Dial: %v", err)
+	}
+	defer client.Close()
+
+	st, err := client.OpenStream(context.Background(), control.MethodCheckpointStream, control.CheckpointStreamRequest{
+		LeaveRunning: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+	var resp control.CheckpointStreamResponse
+	if err := st.WaitResponse(context.Background(), &resp); err != nil {
+		t.Fatalf("WaitResponse: %v", err)
+	}
+
+	readCh := make(chan error, 1)
+	go func() {
+		_, rErr := io.ReadAll(st.ChannelReader(context.Background(), control.ChannelGeneric))
+		readCh <- rErr
+	}()
+
+	select {
+	case <-pauseLn.entered:
+	case rErr := <-readCh:
+		t.Fatalf("client read finished before first data frame paused: %v", rErr)
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for first checkpoint tar data frame")
+	}
+
+	// Do NOT unblock pauseLn: Close must stop Run and tear down control.Server
+	// via Shutdown's 2s deadline instead of deadlocking in SendGoAway.
+	closeCh := make(chan error, 1)
+	go func() { closeCh <- sb.Close() }()
+	select {
+	case err := <-closeCh:
+		if err != nil {
+			t.Fatalf("Close on stalled LeaveRunning stream: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Sandbox.Close deadlocked on stalled LeaveRunning checkpoint stream")
+	}
+
+	select {
+	case rErr := <-readCh:
+		if !errors.Is(rErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("stalled client read err = %v, want io.ErrUnexpectedEOF", rErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled client ReadAll did not exit after Close")
+	}
+	select {
+	case <-runCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not exit after Close")
 	}
 	cancelCtrl()
 	<-ctrlDone

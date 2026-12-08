@@ -1094,6 +1094,36 @@ func (l *pipeListener) dial() net.Conn {
 	}
 }
 
+type notifyWriteConn struct {
+	net.Conn
+	onWrite func()
+}
+
+func (c *notifyWriteConn) Write(p []byte) (int, error) {
+	if c.onWrite != nil {
+		c.onWrite()
+	}
+	return c.Conn.Write(p)
+}
+
+func (l *pipeListener) dialNotifyWrite() (net.Conn, <-chan struct{}) {
+	c, s := net.Pipe()
+	writing := make(chan struct{})
+	var once sync.Once
+	wrapped := &notifyWriteConn{
+		Conn:    s,
+		onWrite: func() { once.Do(func() { close(writing) }) },
+	}
+	select {
+	case l.ch <- wrapped:
+		return c, writing
+	case <-l.closed:
+		_ = c.Close()
+		_ = s.Close()
+		return nil, writing
+	}
+}
+
 func (l *pipeListener) Accept() (net.Conn, error) {
 	select {
 	case nc := <-l.ch:
@@ -1145,7 +1175,7 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		serveDone := make(chan error, 1)
 		go func() { serveDone <- srv.Serve(context.Background()) }()
 
-		clientConn := ln.dial()
+		clientConn, writing := ln.dialNotifyWrite()
 		defer clientConn.Close()
 		sendLegacyReq(t, clientConn, "v1-tok")
 
@@ -1154,8 +1184,11 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		case <-time.After(3 * time.Second):
 			t.Fatal("HandleLegacyCheckpoint did not run")
 		}
-		// Give serveLegacyV1 a moment to enter nc.Write on the unbuffered pipe.
-		time.Sleep(15 * time.Millisecond)
+		select {
+		case <-writing:
+		case <-time.After(3 * time.Second):
+			t.Fatal("serveLegacyV1 did not enter response Write")
+		}
 
 		drain := srv.BeginClose()
 		select {
@@ -1184,7 +1217,7 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		serveDone := make(chan error, 1)
 		go func() { serveDone <- srv.Serve(context.Background()) }()
 
-		clientConn := ln.dial()
+		clientConn, writing := ln.dialNotifyWrite()
 		defer clientConn.Close()
 		sendLegacyReq(t, clientConn, "v1-tok")
 
@@ -1193,7 +1226,11 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		case <-time.After(3 * time.Second):
 			t.Fatal("HandleLegacyCheckpoint did not run")
 		}
-		time.Sleep(15 * time.Millisecond)
+		select {
+		case <-writing:
+		case <-time.After(3 * time.Second):
+			t.Fatal("serveLegacyV1 did not enter response Write")
+		}
 
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer shutCancel()
@@ -1249,6 +1286,11 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		shutCh := make(chan error, 1)
 		go func() { shutCh <- srv.Shutdown(shutCtx) }()
 
+		select {
+		case <-ln.closed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Shutdown did not close listener before handler release")
+		}
 		close(release)
 		var resp LegacyCheckpointResponse
 		if err := json.NewDecoder(clientConn).Decode(&resp); err != nil {
@@ -1267,4 +1309,154 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		}
 		<-serveDone
 	})
+
+	t.Run("LegacyV1_during_Close_rejected_without_handler", func(t *testing.T) {
+		ln := newPipeListener()
+		var handlerCalls atomic.Int32
+		srv := NewServer(ln, ServerConfig{
+			SandboxID:    "sbx-v1-closing",
+			Token:        "v1-tok",
+			Capabilities: []string{CapCheckpointLocal},
+			Handler: &testHandler{
+				legacyHandler: func(ctx context.Context, req LegacyCheckpointRequest) error {
+					handlerCalls.Add(1)
+					return nil
+				},
+			},
+		})
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(context.Background()) }()
+
+		clientConn := ln.dial()
+		defer clientConn.Close()
+		// Send only the opening '{' so serveConn enters serveLegacyV1 and waits
+		// for the newline while still registered in s.rawConn.
+		if _, err := clientConn.Write([]byte("{")); err != nil {
+			t.Fatal(err)
+		}
+		// Close the server before the legacy line finishes so s.closed is true.
+		drain := srv.BeginClose()
+		select {
+		case <-drain:
+		case <-time.After(3 * time.Second):
+			t.Fatal("BeginClose did not drain pre-promotion legacy connection")
+		}
+		<-serveDone
+		if got := handlerCalls.Load(); got != 0 {
+			t.Fatalf("legacy handler invoked %d times during Close, want 0", got)
+		}
+	})
+}
+
+// blockOnDataFrameConn stalls Write inside c.raw.Write (while Conn.writeMu is
+// held) on the first FrameData frame until Close is called.
+type blockOnDataFrameConn struct {
+	net.Conn
+	stalled     chan struct{}
+	closed      chan struct{}
+	stallOnce   sync.Once
+	closeOnce   sync.Once
+	sawDataHead atomic.Bool
+}
+
+func (c *blockOnDataFrameConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() { close(c.closed) })
+	return err
+}
+
+func (c *blockOnDataFrameConn) Write(p []byte) (int, error) {
+	if len(p) == FrameHeaderSize && FrameType(p[0]) == FrameData {
+		c.sawDataHead.Store(true)
+	} else if c.sawDataHead.Load() {
+		c.stallOnce.Do(func() { close(c.stalled) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+type blockOnDataListener struct {
+	net.Listener
+	stalled chan struct{}
+}
+
+func (l *blockOnDataListener) Accept() (net.Conn, error) {
+	nc, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &blockOnDataFrameConn{
+		Conn:    nc,
+		stalled: l.stalled,
+		closed:  make(chan struct{}),
+	}, nil
+}
+
+// TestServerShutdownDoesNotDeadlockOnStalledV2Stream verifies that
+// Server.Shutdown respects its context deadline even when a v2 stream handler
+// blocks inside c.raw.Write while holding c.writeMu.
+func TestServerShutdownDoesNotDeadlockOnStalledV2Stream(t *testing.T) {
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	stalled := make(chan struct{})
+	ln := &blockOnDataListener{Listener: rawLn, stalled: stalled}
+
+	srv := NewServer(ln, ServerConfig{
+		SandboxID:    "sbx-v2-stalled-shut",
+		Token:        "v2-tok",
+		Capabilities: []string{CapCheckpointStream},
+		Handler: &testHandler{
+			streamHandler: func(ctx context.Context, stream *Stream, _ RequestEnvelope, _ []int) error {
+				if err := stream.SendResponse(CheckpointStreamResponse{}); err != nil {
+					return err
+				}
+				return stream.WriteData(ctx, ChannelGeneric, bytes.Repeat([]byte("x"), 1024), false)
+			},
+		},
+	})
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(context.Background()) }()
+
+	client, err := Dial(context.Background(), DialOptions{
+		Endpoint: "tcp://" + rawLn.Addr().String(),
+		Token:    "v2-tok",
+	})
+	if err != nil {
+		_ = srv.Close()
+		<-serveDone
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	st, err := client.OpenStream(context.Background(), MethodCheckpointStream, CheckpointStreamRequest{LeaveRunning: true})
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+	if err := st.WaitResponse(context.Background(), nil); err != nil {
+		t.Fatalf("WaitResponse: %v", err)
+	}
+
+	select {
+	case <-stalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream handler did not stall in FrameData Write")
+	}
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer shutCancel()
+	shutCh := make(chan error, 1)
+	go func() { shutCh <- srv.Shutdown(shutCtx) }()
+	select {
+	case err := <-shutCh:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Shutdown(150ms) = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Shutdown deadlocked on stalled v2 stream holding writeMu")
+	}
+	<-serveDone
 }

@@ -229,11 +229,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	_ = s.listener.Close()
 
+	// Mark every v2 connection going away synchronously so no new stream is
+	// admitted, then dispatch FrameGoAway asynchronously so a stalled stream
+	// holding c.writeMu cannot block Shutdown from reaching ctx.Done().
+	var goAwayWG sync.WaitGroup
 	for _, c := range conns {
-		_ = c.SendGoAway("sandbox exiting")
-		if c.activeStreams() == 0 {
-			_ = c.Close()
-		}
+		c.markGoingAway()
+		goAwayWG.Add(1)
+		go func(c *Conn) {
+			defer goAwayWG.Done()
+			_ = c.SendGoAway("sandbox exiting")
+			if c.activeStreams() == 0 {
+				_ = c.Close()
+			}
+		}(c)
 	}
 	// Close connections still stuck in pre-auth handshake immediately.
 	for _, rc := range raws {
@@ -242,6 +251,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
+		goAwayWG.Wait()
 		return nil
 	case <-ctx.Done():
 		if cancelServe != nil {
@@ -263,6 +273,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			_ = lc.Close()
 		}
 		<-done
+		goAwayWG.Wait()
 		return ctx.Err()
 	}
 }

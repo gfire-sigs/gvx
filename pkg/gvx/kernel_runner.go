@@ -731,7 +731,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 			s.mu.Lock()
 			s.stopping = true
 			s.mu.Unlock()
-			s.unpauseForShutdown(k, dog)
+			s.unpauseForShutdown(k)
 			s.abortExtensions()
 			s.closeRPCMounts()
 			s.closeUnixForwards()
@@ -742,7 +742,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	}()
 
 	var memoryExceeded atomic.Bool
-	stopGuard := s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded)
+	stopGuard := sync.OnceFunc(s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded))
 	defer stopGuard()
 
 	tg.WaitExited()
@@ -756,6 +756,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	s.clearRunningKernel()
 	close(doneCh)
 	<-cancelDone
+	stopGuard()
 	k.Pause()
 	s.emitEvent("sandbox", "exited", nil)
 
@@ -776,7 +777,7 @@ func (s *Sandbox) killActiveExecSessions(k *kernel.Kernel) {
 	}
 }
 
-func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
+func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel) {
 	s.ckptMu.Lock()
 	defer s.ckptMu.Unlock()
 	s.mu.Lock()
@@ -785,6 +786,10 @@ func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
 	s.userPaused = false
 	s.userPauseQuiesced = false
 	quiescers := s.saveQuiescersLocked()
+	var activeDog *watchdog.Watchdog
+	if s.activeKernel == k {
+		activeDog = s.activeWatchdog
+	}
 	s.mu.Unlock()
 	if !wasPaused {
 		return
@@ -794,8 +799,8 @@ func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
 			_ = q.ResumeAfterSave()
 		}
 	}
-	if dog != nil {
-		dog.Start()
+	if activeDog != nil {
+		activeDog.Start()
 	}
 	k.Unpause()
 }
@@ -840,7 +845,7 @@ func (s *Sandbox) startKernelMemoryGuard(ctx context.Context, k *kernel.Kernel, 
 			s.mu.Lock()
 			s.stopping = true
 			s.mu.Unlock()
-			s.unpauseForShutdown(k, dog)
+			s.unpauseForShutdown(k)
 			_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
 		},
 	}

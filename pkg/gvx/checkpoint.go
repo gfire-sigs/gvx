@@ -700,7 +700,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
-	closing := s.closing || s.closed
+	closing := s.closing || s.closed || s.stopping || s.streamAbort.Load()
 	files := s.ckptFiles
 	readyCh := s.kernelReady
 	doneCh := s.runDone
@@ -750,6 +750,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 
 	s.mu.Lock()
+	closing = s.closing || s.closed || s.stopping || s.streamAbort.Load()
 	files = s.ckptFiles
 	k := s.activeKernel
 	dog := s.activeWatchdog
@@ -757,14 +758,14 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	alreadyPaused := s.userPaused
 	alreadyQuiesced := s.userPauseQuiesced
 	s.mu.Unlock()
+	if closing {
+		return ErrSandboxClosing
+	}
 	if files == nil {
 		return fmt.Errorf("%w: Config.CheckpointDir must be set before New or Restore", ErrInvalidConfig)
 	}
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
-	}
-	if s.streamAbort.Load() {
-		return ErrSandboxClosing
 	}
 	if s.hasShapedNATControlTunnel() {
 		return ErrCheckpointNATTunnelActive
@@ -1034,7 +1035,7 @@ func (s *Sandbox) checkpointStreamRun(
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
-	closing := s.closing || s.closed
+	closing := s.closing || s.closed || s.stopping || s.streamAbort.Load()
 	readyCh := s.kernelReady
 	doneCh := s.runDone
 	s.mu.Unlock()
@@ -1079,17 +1080,18 @@ func (s *Sandbox) checkpointStreamRun(
 	}
 
 	s.mu.Lock()
+	closing = s.closing || s.closed || s.stopping || s.streamAbort.Load()
 	k := s.activeKernel
 	dog := s.activeWatchdog
 	quiescers := s.saveQuiescersLocked()
 	alreadyPaused := s.userPaused
 	alreadyQuiesced := s.userPauseQuiesced
 	s.mu.Unlock()
+	if closing {
+		return ErrSandboxClosing
+	}
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
-	}
-	if s.streamAbort.Load() {
-		return ErrSandboxClosing
 	}
 	if s.hasShapedNATControlTunnel() {
 		return ErrCheckpointNATTunnelActive

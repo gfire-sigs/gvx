@@ -343,10 +343,7 @@ func (s *Sandbox) handleProcSignal(ctx context.Context, stream *control.Stream, 
 
 	if req.All {
 		if sig == linux.SIGKILL {
-			s.mu.Lock()
-			dog := s.activeWatchdog
-			s.mu.Unlock()
-			s.unpauseForShutdown(k, dog)
+			s.unpauseForShutdown(k)
 		}
 		pidns := k.TaskSet().Root
 		count := 0
@@ -371,10 +368,7 @@ func (s *Sandbox) handleProcSignal(ctx context.Context, stream *control.Stream, 
 		}
 		targetTG = t.ThreadGroup()
 	} else if sig == linux.SIGKILL {
-		s.mu.Lock()
-		dog := s.activeWatchdog
-		s.mu.Unlock()
-		s.unpauseForShutdown(k, dog)
+		s.unpauseForShutdown(k)
 	}
 
 	if err := k.SendExternalSignalThreadGroup(targetTG, &linux.SignalInfo{Signo: int32(sig)}); err != nil {

@@ -1031,6 +1031,7 @@ func (s *Sandbox) Close() error {
 		s.mu.Lock()
 	}
 	s.closed = true
+	s.closeErr = nil
 	defer func() {
 		err := s.closeErr
 		s.closing = false
@@ -1038,6 +1039,12 @@ func (s *Sandbox) Close() error {
 		attempt.err = err
 		close(attempt.done)
 	}()
+
+	s.mu.Unlock()
+	errs := s.closeControlEndpoints()
+	s.closeRPCMounts()
+	s.closeUnixForwards()
+	s.mu.Lock()
 
 	if s.restoredKernel != nil {
 		if tk := s.restoredKernel.Timekeeper(); tk != nil {
@@ -1053,7 +1060,6 @@ func (s *Sandbox) Close() error {
 		netstack.RemoveRegisteredLinks(s.netStack)
 	}
 
-	var errs []error
 	if s.ckptFiles != nil {
 		if err := s.ckptFiles.Close(); err != nil {
 			errs = append(errs, err)
@@ -1061,43 +1067,7 @@ func (s *Sandbox) Close() error {
 		s.ckptFiles = nil
 	}
 
-	if s.controlSrv != nil || s.controlDrain != nil {
-		srv := s.controlSrv
-		s.controlSrv = nil
-		drain := s.controlDrain
-		s.controlDrain = nil
-		s.mu.Unlock()
-		if srv != nil {
-			_ = srv.Close()
-		}
-		if drain != nil {
-			<-drain
-		}
-		s.mu.Lock()
-	}
-
-	s.mu.Unlock()
-	s.closeRPCMounts()
-	s.closeUnixForwards()
-	s.mu.Lock()
 	s.closeServeMounts()
-
-	if s.cfg.ControlListener != nil {
-		if err := s.cfg.ControlListener.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
-		}
-		if s.cfg.CheckpointListener == s.cfg.ControlListener {
-			s.cfg.CheckpointListener = nil
-		}
-		s.cfg.ControlListener = nil
-	}
-
-	if s.cfg.CheckpointListener != nil {
-		if err := s.cfg.CheckpointListener.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
-		}
-		s.cfg.CheckpointListener = nil
-	}
 
 	if s.natPolicy != nil {
 		s.natPolicy.Close()

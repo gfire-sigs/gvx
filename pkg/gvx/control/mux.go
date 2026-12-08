@@ -173,11 +173,21 @@ func (c *Conn) closeWithError(err error) error {
 	return closeNetErr
 }
 
+func (c *Conn) markGoingAway() {
+	c.mu.Lock()
+	c.goingAway = true
+	c.mu.Unlock()
+}
+
 // SendGoAway informs the peer that no new streams will be accepted.
 func (c *Conn) SendGoAway(reason string) error {
 	c.mu.Lock()
 	c.goingAway = true
+	closed := c.closed
 	c.mu.Unlock()
+	if closed {
+		return ErrConnClosed
+	}
 	var payload []byte
 	if reason != "" {
 		payload, _ = json.Marshal(NewError(CodeSandboxExiting, reason))
@@ -1105,6 +1115,9 @@ func (s *Stream) RecvEvent(ctx context.Context) (EventEnvelope, error) {
 			}
 			return EventEnvelope{}, io.EOF
 		}
+		// Unlike ReadData (which maps abrupt transport EOF to ErrUnexpectedEOF
+		// so partial archives fail), long-lived event streams such as stats,
+		// events, and logs treat clean sandbox exit on transport EOF as io.EOF.
 		if s.err != nil {
 			err := s.err
 			s.rxMu.Unlock()

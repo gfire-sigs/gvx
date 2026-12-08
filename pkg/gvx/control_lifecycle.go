@@ -183,12 +183,11 @@ func (s *Sandbox) handleStop(ctx context.Context, stream *control.Stream, raw js
 		return err
 	}
 	s.mu.Lock()
-	dog := s.activeWatchdog
 	doneCh := s.runDone
 	s.mu.Unlock()
 
 	// Unpause first so PID 1 can receive and handle the stop signal.
-	s.unpauseForShutdown(k, dog)
+	s.unpauseForShutdown(k)
 
 	if err := k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(sig)}); err != nil {
 		return control.NewErrorf(control.CodeInternal, "deliver %s: %v", sigName, err)

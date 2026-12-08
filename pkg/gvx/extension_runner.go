@@ -420,11 +420,10 @@ func (s *Sandbox) runCloseStop(readyCh, doneCh, stopDone chan struct{}) {
 	if k == nil {
 		k = s.activeKernel
 	}
-	dog := s.activeWatchdog
 	s.mu.Unlock()
 
 	if k != nil {
-		s.unpauseForShutdown(k, dog)
+		s.unpauseForShutdown(k)
 		s.abortExtensions()
 		s.closeRPCMounts()
 		s.closeUnixForwards()
