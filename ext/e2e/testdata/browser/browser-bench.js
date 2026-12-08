@@ -19,10 +19,25 @@ const now = () => Number(process.hrtime.bigint()) / 1e6;
 const median = (a) => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
 const CLK_TCK = 100;
 
-// PAGE_TIMEOUT_MS bounds the load and the result of one WebGL page. A page
-// with sync=1 draws every frame before its load event, so page.goto needs the
-// same bound as the wait for the result.
-const PAGE_TIMEOUT_MS = 600000;
+// PAGE_TIMEOUT_MS bounds one WebGL page, from the start of its load to its
+// result. A page with sync=1 draws every frame before its load event, so
+// page.goto and the wait for the result share one deadline. The slowest page
+// took at most 77 s on linux/amd64. Three pages at this bound use half of the
+// 30-minute guest timeout of TestE2EBrowserBench.
+const PAGE_TIMEOUT_MS = 300000;
+
+// STEP_TIMEOUT_MS bounds Playwright calls that carry no built-in timeout, such
+// as newContext, newPage, pdf, and close. A hung call fails before the outer
+// guest timeout.
+const STEP_TIMEOUT_MS = 60000;
+
+function raceTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 // threadTimes returns a map from "pid/tid" to {type, comm, cpu} for every
 // thread of every Chromium process. cpu is utime + stime in milliseconds.
@@ -80,22 +95,26 @@ function report(name, wall, d) {
     const t0 = now();
     const b = await chromium.launch({ args });
     launches.push(now() - t0);
-    await b.close();
+    await raceTimeout(b.close(), STEP_TIMEOUT_MS, 'browser.close');
   }
   console.log(`GVX-BENCH launch_ms median=${Math.round(median(launches))} runs=${launches.map(Math.round).join(',')}`);
 
   const browser = await chromium.launch({ args });
   console.log('GVX-BENCH version=' + browser.version());
-  const ctx = await browser.newContext({ viewport: { width: 1024, height: 768 }, deviceScaleFactor: 1 });
+  const ctx = await raceTimeout(
+    browser.newContext({ viewport: { width: 1024, height: 768 }, deviceScaleFactor: 1 }),
+    STEP_TIMEOUT_MS,
+    'browser.newContext',
+  );
   const tabs = [], gotos = [];
   for (let i = 0; i < 10; i++) {
     const t0 = now();
-    const p = await ctx.newPage();
+    const p = await raceTimeout(ctx.newPage(), STEP_TIMEOUT_MS, 'ctx.newPage');
     const t1 = now();
     await p.goto(base + 'hello.html');
     tabs.push(t1 - t0);
     gotos.push(now() - t1);
-    await p.close();
+    await raceTimeout(p.close(), STEP_TIMEOUT_MS, 'page.close');
   }
   console.log(`GVX-BENCH newtab_ms median=${Math.round(median(tabs))} runs=${tabs.map(Math.round).join(',')}`);
   console.log(`GVX-BENCH goto_ms median=${Math.round(median(gotos))} runs=${gotos.map(Math.round).join(',')}`);
@@ -103,27 +122,30 @@ function report(name, wall, d) {
   const frames = process.env.GVX_BENCH_FRAMES || '60';
   const pages = (process.env.GVX_BENCH_WEBGL || 'n=20000&size=0.05&iters=16;sync=1&n=200&size=1.0&iters=64').split(';');
   for (const q of pages.filter(Boolean)) {
-    const p = await ctx.newPage();
+    const p = await raceTimeout(ctx.newPage(), STEP_TIMEOUT_MS, 'ctx.newPage');
     const before = threadTimes();
     const t0 = now();
+    const deadline = t0 + PAGE_TIMEOUT_MS;
     await p.goto(`${base}webgl-load.html?frames=${frames}&${q}`, { timeout: PAGE_TIMEOUT_MS });
-    await p.waitForFunction(() => document.getElementById('out').textContent.includes('done'), null, { timeout: PAGE_TIMEOUT_MS });
+    // Playwright reads a timeout of 0 as no bound, so keep at least 1 ms.
+    await p.waitForFunction(() => document.getElementById('out').textContent.includes('done'), null,
+      { timeout: Math.max(1, Math.ceil(deadline - now())) });
     const wall = now() - t0;
     console.log(`GVX-BENCH webgl_result [${q}] ` + await p.textContent('#out'));
     report(`webgl[${q}]`, wall, cpuDelta(before, threadTimes()));
-    await p.close();
+    await raceTimeout(p.close(), STEP_TIMEOUT_MS, 'page.close');
   }
 
   const rounds = Number(process.env.GVX_BENCH_ROUNDS || '10');
-  const p = await ctx.newPage();
+  const p = await raceTimeout(ctx.newPage(), STEP_TIMEOUT_MS, 'ctx.newPage');
   const before = threadTimes();
   const t0 = now();
   for (let i = 0; i < rounds; i++) {
     await p.goto(base + 'automation-doc.html');
     await p.screenshot({ fullPage: true });
-    await p.pdf();
+    await raceTimeout(p.pdf(), STEP_TIMEOUT_MS, 'page.pdf');
   }
   report(`automation[rounds=${rounds}]`, now() - t0, cpuDelta(before, threadTimes()));
-  await browser.close();
+  await raceTimeout(browser.close(), STEP_TIMEOUT_MS, 'browser.close');
   console.log('GVX-BENCH done');
 })().catch((err) => { console.error('GVX-BENCH error ' + (err && err.stack || err)); process.exit(1); });
