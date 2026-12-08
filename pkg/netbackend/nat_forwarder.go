@@ -93,6 +93,14 @@ const (
 // credentials).
 type StreamInterceptor func(ctx context.Context, dstAddr string, guestConn, hostConn net.Conn) error
 
+// UDPEgressFilter reports whether the forwarder may relay a guest UDP flow to
+// the host address dst, the address it would dial. The forwarder calls it
+// before it dials a new flow. It drops the datagrams of a denied flow and
+// calls the filter again for each later datagram of that flow. It runs on the
+// packet path of the guest stack, so it must return quickly and be safe for
+// concurrent use. Queries to the virtual resolver at 10.0.2.3:53 bypass it.
+type UDPEgressFilter func(dst netip.AddrPort) bool
+
 // NATConfig configures the Track A L4 NAT forwarder.
 type NATConfig struct {
 	// IsolateLAN blocks outbound connections to RFC1918 private networks,
@@ -124,6 +132,10 @@ type NATConfig struct {
 
 	// StreamInterceptor optionally relays traffic between guestConn and hostConn.
 	StreamInterceptor StreamInterceptor
+
+	// UDPEgressFilter optionally admits or drops each outbound UDP flow. A nil
+	// filter admits every flow.
+	UDPEgressFilter UDPEgressFilter
 
 	// ControlTCPAddr blocks outbound TCP dials to the management listener
 	// independently of Policy. An invalid address adds no restriction.
@@ -1125,6 +1137,9 @@ func (nf *NATForwarder) handleUDP(r *udp.ForwarderRequest) bool {
 	if err != nil {
 		nf.log.Debug("netbackend: reject guest UDP flow", "error", err)
 		return false
+	}
+	if nf.cfg.UDPEgressFilter != nil && !nf.cfg.UDPEgressFilter(target) {
+		return true
 	}
 	if target.Addr() != dstIP {
 		flow.RemoteAlias = target.Addr()

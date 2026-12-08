@@ -107,6 +107,7 @@ func (s *Sandbox) initNATStack() error {
 		IsolateLAN:        s.cfg.IsolateLAN,
 		DNSServers:        s.cfg.HostDNSServers,
 		StreamInterceptor: s.cfg.StreamInterceptor,
+		UDPEgressFilter:   s.cfg.UDPEgressFilter,
 		Stack:             s.stackOptions(),
 		Tuning:            s.cfg.Tuning,
 		Bandwidth:         s.bandwidth,
