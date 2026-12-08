@@ -99,15 +99,22 @@ func splitPlatform(v string) (backend gvx.PlatformType, arch string, err error) 
 	return gvx.PlatformAuto, arch, nil
 }
 
-// networkFor maps a Docker network name to a gvx network mode.
+// networkFor maps a Docker network name to a gvx network mode. It accepts only
+// the modes a command line can configure; gvx.NetModeLink needs a Go caller's
+// LinkConn. An empty value selects the NAT default.
 func networkFor(v string) (gvx.NetworkMode, error) {
 	switch v = strings.ToLower(strings.TrimSpace(v)); v {
-	case "bridge", "default":
+	case "", "bridge", "default", string(gvx.NetModeNAT):
 		return gvx.NetModeNAT, nil
-	case "host", "container":
+	case string(gvx.NetModeWireGuard), string(gvx.NetModeNone):
+		return gvx.NetworkMode(v), nil
+	case "host":
+		return "", fmt.Errorf("network %q is not available: the guest has its own network stack; publish guest ports with --auto-publish or -p, and reach host services at host.docker.internal", v)
+	}
+	if v == "container" || strings.HasPrefix(v, "container:") {
 		return "", fmt.Errorf("network %q is not available: the guest has its own network stack", v)
 	}
-	return gvx.NetworkMode(v), nil
+	return "", fmt.Errorf("unknown network %q: use nat (or bridge), wg, or none", v)
 }
 
 // flagDefaults configures the subcommand-specific flag defaults and aliases

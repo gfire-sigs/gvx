@@ -194,7 +194,7 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `-m`, `--memory SIZE` | Cap guest memory (`b`, `k`, `m`, `g`, `t`; minimum `6m`). |
 | `--cpus N` | Set rounded-up online guest CPUs and Sentry CFS quota (decimal, such as `1.5`). |
 | `--pids-limit N` | Cap total guest tasks via root `cgroup2` `pids.max` (`0` means unlimited). |
-| `--network NAME` | `bridge` and `nat` select NAT; `none` and `wg` select isolated or WireGuard; `host` is refused. |
+| `--network NAME` | `bridge`, `default`, and `nat` select NAT; `none` and `wg` select isolated or WireGuard. Other names, such as `host` and `container:NAME`, are refused (Section 7). |
 | `--platform linux/ARCH` | Recommended flag for OCI image architecture (`linux/amd64` or `linux/arm64`). |
 | `--pull POLICY` | Registry resolution policy: `missing` (default), `always`, or `never` (Section 5.1). |
 
@@ -268,7 +268,7 @@ On Unix (Linux, macOS, and Android), `--user=host` (`Config.HostIdentity`) runs 
 
 ### 4.3 Hostname
 
-The runtime writes the guest hostname to `/etc/hostname` and maps both the hostname and `host.docker.internal` to `10.0.2.2` in `/etc/hosts`.
+The runtime writes the guest hostname to `/etc/hostname`. In `/etc/hosts`, it maps the hostname to the guest address `10.0.2.15` and `host.docker.internal` to `10.0.2.2`.
 
 ### 4.4 Mounts and Volumes
 
@@ -558,7 +558,7 @@ Activate shell completions with one of the commands below.
 | `-d`, `ps`, `logs`, `rm`, `restart` | Unavailable (no daemon); live commands require `-S`/`--control-socket` or `--control`. |
 | `docker build`, `compose`, `network` | Unavailable directly; run `docker:dind` inside `gvx` (see [`recipes/docker-engine.md`](recipes/docker-engine.md)). |
 | Image `VOLUME`, `HEALTHCHECK`, `STOPSIGNAL`, labels | Ignored. |
-| `--network host` | Refused; guest owns an isolated network stack. |
+| `--network host` | Refused; the guest owns its network stack, so guest `localhost` is the guest loopback. Publish guest TCP listeners on the same host port with `--auto-publish`, or use `-p` for UDP and fixed ports. Reach host loopback services at `host.docker.internal` (`10.0.2.2`, NAT mode); `-isolate-lan` blocks it. |
 | `-p HOST-RANGE:PORT` | Refused; port ranges must share equal length. |
 | `--privileged` | On by default; privileges remain strictly inside the sandbox. |
 | Docker manifest schema 1 | Rejected with an error. |
