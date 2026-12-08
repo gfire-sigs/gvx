@@ -54,6 +54,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/rawfile/rawfile_windows.go` | SizeofIovec is the size of a unix.Iovec in bytes. |
 | `pkg/ring0/bluepill_darwin.go` | BluepillExitReason identifies why the in-partition Ring-0 / EL1 stub exited to Sentry. |
 | `pkg/ring0/bluepill_windows.go` | BluepillExitReason identifies why the in-partition Ring-0 / EL1 stub exited to Sentry. |
+| `pkg/ring0/pagetables/pcids_asid_xplat.go` | linuxASIDBits is the ASID width that sizes limitPCID on Linux hosts. |
 | `pkg/ring0/pagetables/pcids_darwin_arm64.go` | GetASIDBits returns 16 on Apple Silicon ARMv8.6-A CPUs. |
 | `pkg/ring0/pagetables/pcids_windows_arm64.go` | GetASIDBits returns 16 on Windows ARM64 CPUs. |
 | `pkg/safecopy/safecopy_xplat.go` | Package safecopy copies data across memory regions and translates fault errors into EFAULT. |

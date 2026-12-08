@@ -284,8 +284,12 @@ linux-only pkg/safecopy/sighandler_amd64.s
 linux-only pkg/safecopy/sighandler_arm64.s
 linux-only pkg/rawfile/blockingpoll_amd64.s
 linux-only pkg/rawfile/blockingpoll_arm64.s
-linux-only pkg/ring0/pagetables/pcids_aarch64.go
 linux-only pkg/ring0/pagetables/pcids_aarch64.s
+
+# Content seam: init sizes limitPCID from linuxASIDBits (pcids_asid_xplat.go) instead of an MRS of
+# ID_AA64MMFR0_EL1. Linux before 4.11 raises SIGILL on that MRS, and later Linux hides the ASID width.
+# The seam also carries the Linux fence of the file.
+seam pkg/ring0/pagetables/pcids_aarch64.go
 
 # pkg/coretag: undefined: unix.Gettid on darwin.
 linux-only pkg/coretag/
