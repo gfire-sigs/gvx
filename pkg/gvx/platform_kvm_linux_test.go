@@ -118,6 +118,19 @@ func TestKVMRejectedInRaceBuild(t *testing.T) {
 		sharedKVMState.mu.Unlock()
 	})
 
+	// Probe first: openKVM caches the failure, and a later probe reads the
+	// cache instead of reaching the guard in probeKVMInfo.
+	info, err := ProbeSystemInfoWithOptions(SystemInfoOptions{CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("ProbeSystemInfoWithOptions: %v", err)
+	}
+	if slices.Contains(info.AvailableBackends, string(PlatformKVM)) {
+		t.Errorf("AvailableBackends = %v in a -race build, want no %q", info.AvailableBackends, PlatformKVM)
+	}
+	if detail := info.BackendDetails[string(PlatformKVM)]; !strings.Contains(detail, errKVMRaceBuild.Error()) {
+		t.Errorf("BackendDetails[kvm] = %q, want it to contain %q", detail, errKVMRaceBuild.Error())
+	}
+
 	for _, lockdown := range []bool{true, false} {
 		if _, _, err := openKVM(lockdown); !errors.Is(err, ErrPlatformUnavailable) || !errors.Is(err, errKVMRaceBuild) {
 			t.Errorf("openKVM(%v) = %v, want ErrPlatformUnavailable and errKVMRaceBuild", lockdown, err)
@@ -143,17 +156,6 @@ func TestKVMRejectedInRaceBuild(t *testing.T) {
 	}
 	if !errors.Is(err, ErrPlatformUnavailable) || !errors.Is(err, errKVMRaceBuild) {
 		t.Fatalf("New(PlatformKVM) = %v, want ErrPlatformUnavailable and errKVMRaceBuild", err)
-	}
-
-	info, err := ProbeSystemInfoWithOptions(SystemInfoOptions{CacheDir: t.TempDir()})
-	if err != nil {
-		t.Fatalf("ProbeSystemInfoWithOptions: %v", err)
-	}
-	if slices.Contains(info.AvailableBackends, string(PlatformKVM)) {
-		t.Errorf("AvailableBackends = %v in a -race build, want no %q", info.AvailableBackends, PlatformKVM)
-	}
-	if detail := info.BackendDetails[string(PlatformKVM)]; !strings.Contains(detail, errKVMRaceBuild.Error()) {
-		t.Errorf("BackendDetails[kvm] = %q, want it to contain %q", detail, errKVMRaceBuild.Error())
 	}
 }
 
