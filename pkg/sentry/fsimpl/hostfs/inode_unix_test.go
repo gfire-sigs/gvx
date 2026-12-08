@@ -262,3 +262,51 @@ func closeIfOpen(f *os.File) {
 		_ = f.Close()
 	}
 }
+
+// TestCreateInRefusesEveryExistingEntry checks that the exclusive create path,
+// which skips the file type check, still fails on an existing file, link,
+// FIFO or directory, and creates a regular file in blocking mode.
+func TestCreateInRefusesEveryExistingEntry(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", filepath.Join(dir, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(dir, "fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(d)
+	flags := unix.O_RDWR | unix.O_CREAT | unix.O_EXCL
+	for _, name := range []string{"file", "dangling", "fifo", "sub"} {
+		if f, err := openIn(d, name, name, flags, 0o600); !errors.Is(err, unix.EEXIST) {
+			if f != nil {
+				f.Close()
+			}
+			t.Errorf("openIn(%s, O_EXCL) = %v, want EEXIST", name, err)
+		}
+	}
+	f, err := openIn(d, "new", "new", flags, 0o600)
+	if err != nil {
+		t.Fatalf("openIn(new): %v", err)
+	}
+	defer f.Close()
+	fl, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fl&unix.O_NONBLOCK != 0 {
+		t.Errorf("new file is in non-blocking mode")
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("new file stat = %v, %v; want a regular file", fi, err)
+	}
+}

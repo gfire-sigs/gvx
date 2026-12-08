@@ -1,6 +1,6 @@
 # Driverless Networking Backend: `netbackend` and Guest Overlays
 
-This specification describes `pkg/netbackend` alongside guest overlay packages `pkg/tcpip/link/vxlan`, `pkg/tcpip/link/wgtun`, `pkg/ipset`, and `pkg/sentry/socket/netlink/genetlink`. Together they provide unprivileged networking, port forwarding, DNS relay, bandwidth shaping, host firewalling, and Kubernetes-grade guest overlays.
+`pkg/netbackend` and the guest packages `pkg/tcpip/link/vxlan`, `pkg/tcpip/link/wgtun`, `pkg/ipset`, and `pkg/sentry/socket/netlink/genetlink` provide unprivileged networking, port forwarding, DNS relay, bandwidth shaping, host firewalling, and guest overlays.
 
 ---
 
@@ -9,8 +9,6 @@ This specification describes `pkg/netbackend` alongside guest overlay packages `
 Guest containers expect full Linux networking, including raw sockets, bridges, legacy `iptables`, VXLAN, and WireGuard interfaces. Standard host virtual-network drivers require administrator rights or kernel extensions that break single-process sandboxing.
 
 `pkg/netbackend` attaches gVisor's pure-Go `pkg/tcpip` (Netstack) directly to unprivileged host sockets, an in-memory `wireguard-go` endpoint, or a caller-supplied framed packet stream. All guest packet switching, NAT state tracking, and netfilter chains execute inside Go memory without host TUN devices.
-
-The table below contrasts the three driverless attachment tracks supported by `netbackend`.
 
 | Attribute | Track A: NAT and Port Forwarder (`-net=nat`, default) | Track B: In-Memory WireGuard (`-net=wg`) | Track C: Embedder Packet Link (`NetModeLink`) |
 | :--- | :--- | :--- | :--- |
@@ -75,8 +73,6 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 ---
 
 ## 4. Implementation Map
-
-This table maps the networking packages, implementation files, and test suites.
 
 | Package and Files | Role |
 | :--- | :--- |

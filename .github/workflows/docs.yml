@@ -1,0 +1,55 @@
+name: docs
+
+# ci.yml skips documentation-only changes through its paths-ignore filter. This workflow runs
+# the checks that tie the documentation to the code on every change, because a moved source
+# file breaks a reference in the documentation as surely as a documentation edit does.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  docs:
+    name: documentation references
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Check Tier 2 index
+        run: go run ./tools/upstream -mode=index -check
+      - name: Check documentation references
+        run: go run ./tools/upstream -mode=doccheck
+      - name: Check third-party license notices
+        run: go run ./tools/licenses -check
+      - name: Test the documentation against the registry and the code
+        # go test passes a pattern that matches no test, so require each name in the list first.
+        # The pattern also runs a documentation test that a later change adds to the three packages.
+        run: |
+          listed="$(go test -list '^TestDocs' ./pkg/rungvx/)"
+          for test in TestDocsNameEveryRegisteredCommand TestDocsNameEveryRunFlag TestDocsFlagDestinationsOfSingleFieldRows; do
+            grep -qx "${test}" <<< "${listed}" || { echo "./pkg/rungvx lacks the test ${test}; update this step"; exit 1; }
+          done
+          tuning_listed="$(go test -list '^TestDocs' ./pkg/gvx/tuning/)"
+          grep -qx 'TestDocsMatchRegistry' <<< "${tuning_listed}" ||
+            { echo "./pkg/gvx/tuning lacks the test TestDocsMatchRegistry; update this step"; exit 1; }
+          gpu_listed="$(go -C ext test -list '^TestDocs' ./extensions/gpu/)"
+          grep -qx 'TestDocsNameEveryGPUFlag' <<< "${gpu_listed}" ||
+            { echo "./ext/extensions/gpu lacks the test TestDocsNameEveryGPUFlag; update this step"; exit 1; }
+          go test -count=1 -run '^TestDocs' ./pkg/rungvx/ ./pkg/gvx/tuning/
+          go -C ext test -count=1 -run '^TestDocs' ./extensions/gpu/

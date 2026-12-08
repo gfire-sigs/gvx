@@ -31,8 +31,7 @@ import (
 // process that blocks in recvfrom(2) on its sync socket got EINTR in a k3s node
 // and the container failed to start. The guest program also checks that a
 // handler without SA_RESTART still gives EINTR.
-func TestE2EBlockedSocketCallSurvivesSignal(t *testing.T) {
-	bin := acceptprog.BuildEINTRProbe(t, runtime.GOARCH)
+func eintrExpectedChecks() []string {
 	var want []string
 	for _, source := range []string{
 		"handler-restart-sigurg", "handler-restart-sigusr1",
@@ -44,25 +43,37 @@ func TestE2EBlockedSocketCallSurvivesSignal(t *testing.T) {
 			want = append(want, call+"-"+source)
 		}
 	}
-	want = append(want, "recvfrom-peek-trunc-seqpacket-handler-without-restart-sigusr1")
+	return append(want, "recvfrom-peek-trunc-seqpacket-handler-without-restart-sigusr1")
+}
+
+func assertEINTRProbeOutput(t *testing.T, out string) {
+	t.Helper()
+	if !strings.Contains(out, "DONE") {
+		t.Fatalf("eintrprobe output missing DONE:\n%s", out)
+	}
+	for _, name := range eintrExpectedChecks() {
+		if !strings.Contains(out, "START "+name+"\n") {
+			t.Errorf("check %s did not log START line\n%s", name, out)
+		}
+		if !strings.Contains(out, "PASS "+name+"\n") {
+			t.Errorf("check %s did not pass\n%s", name, out)
+		}
+	}
+	if strings.Contains(out, "FAIL ") {
+		t.Errorf("failed checks:\n%s", out)
+	}
+}
+
+func TestE2EBlockedSocketCallSurvivesSignal(t *testing.T) {
+	bin := acceptprog.BuildEINTRProbe(t, runtime.GOARCH)
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireFixedAddressBackend(t, b)
 			code, out := runParityProbe(t, b, bin, false, "checks")
-			if code != 0 || !strings.Contains(out, "DONE") {
+			if code != 0 {
 				t.Fatalf("eintrprobe checks exited with %d\n%s", code, out)
 			}
-			for _, name := range want {
-				if !strings.Contains(out, "START "+name+"\n") {
-					t.Errorf("check %s did not log START line\n%s", name, out)
-				}
-				if !strings.Contains(out, "PASS "+name+"\n") {
-					t.Errorf("check %s did not pass\n%s", name, out)
-				}
-			}
-			if strings.Contains(out, "FAIL ") {
-				t.Errorf("failed checks:\n%s", out)
-			}
+			assertEINTRProbeOutput(t, out)
 		})
 	}
 }

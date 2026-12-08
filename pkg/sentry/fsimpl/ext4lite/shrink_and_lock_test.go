@@ -681,7 +681,6 @@ func TestCheckpointRestorePreservesPunchedVolumeAndGuardsReallocation(t *testing
 		t.Fatalf("CompleteRestore: %v", err)
 	}
 
-	// Read from the restored open FD!
 	gotBuf := make([]byte, len(keepData))
 	if n, err := rbundle.fds[0].PRead(re.ctx, usermem.BytesIOSequence(gotBuf), 0, vfs.ReadOptions{}); err != nil || int(n) != len(keepData) || !bytes.Equal(gotBuf, keepData) {
 		t.Fatalf("PRead on restored FD = (%d, %v), payload match=%v", n, err, bytes.Equal(gotBuf, keepData))

@@ -89,6 +89,13 @@ func (s *singleHost) readDir(rel string) ([]hostDirEntry, error) {
 	return s.hostBackend.readDir(rel)
 }
 
+func (s *singleHost) readDirNames(rel string) ([]string, error) {
+	if rel == "." {
+		return nil, nil
+	}
+	return s.hostBackend.readDirNames(rel)
+}
+
 // readDirAt lists nothing: the pinned directory is the parent of the file, and
 // the mount shows no sibling.
 func (s *singleHost) readDirAt(hostDirHandle) ([]hostDirEntry, error) {

@@ -17,14 +17,98 @@
 package gvx
 
 import (
+	"fmt"
 	"math"
+	"sync"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/seccomp"
 	"z.gfire.dev/gvx/runsc/boot/filter/config"
 )
+
+type deferredMmapSealer interface {
+	NeedsDeferredMmapTrap() bool
+	SealError() error
+	SealWithMmapTrap(mapsFD int, installFilter func(seccomp.RuleSet) error) error
+}
+
+// procLockdownMu serializes pre-lockdown /proc/self/maps opening and
+// hostlockdown.Apply across concurrent Sandboxes in one process.
+var procLockdownMu sync.Mutex
+
+// applyHostLockdown applies Landlock and seccomp containment. For deferred KVM
+// mmap trapping, it opens /proc/self/maps before Landlock runs. SealWithMmapTrap
+// then maps pre-lockdown VMAs right after hostlockdown.Apply installs seccomp.
+func (s *Sandbox) applyHostLockdown() (hostlockdown.Status, error) {
+	procLockdownMu.Lock()
+	defer procLockdownMu.Unlock()
+
+	opts := s.lockdownOptions()
+	mapsFD := -1
+	sealer, hasSealer := s.plat.(deferredMmapSealer)
+	if hasSealer {
+		if err := sealer.SealError(); err != nil {
+			return hostlockdown.Status{}, err
+		}
+	}
+	if hasSealer && sealer.NeedsDeferredMmapTrap() {
+		if hostlockdown.IsLockedDown() {
+			return hostlockdown.Status{}, fmt.Errorf("kvm deferred mmap trap unavailable: %w", ErrLockdownActive)
+		}
+		fd, err := unix.Open("/proc/self/maps", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return hostlockdown.Status{}, fmt.Errorf("open /proc/self/maps for kvm lockdown: %w", err)
+		}
+		defer unix.Close(fd)
+		mapsFD = fd
+	}
+	opts.InstallSyscallFilter = s.syscallFilterWithMapsFD(mapsFD)
+	st, err := hostlockdown.Apply(opts)
+	if err != nil {
+		return st, err
+	}
+	// Guard against a direct hostlockdown.Apply racing between IsLockedDown and
+	// Apply above, which skips InstallSyscallFilter and leaves KVM unsealed.
+	if hasSealer && sealer.NeedsDeferredMmapTrap() {
+		return hostlockdown.Status{}, fmt.Errorf("kvm deferred mmap trap unavailable: %w", ErrLockdownActive)
+	}
+	return st, nil
+}
+
+// buildSyscallFilterProgram assembles the single Linux seccomp program for a
+// Sandbox. When trapRule is non-empty, it sits between denyRules and Allow.
+// Non-exec mmap calls trap to SIGSYS, while MAP_DENYWRITE re-executions pass.
+func buildSyscallFilterProgram(rules, denyRules seccomp.SyscallRules, trapRule seccomp.RuleSet, seccompOpts seccomp.ProgramOptions) *seccomp.Program {
+	sets := []seccomp.RuleSet{
+		{Rules: denyRules},
+	}
+	if trapRule.Rules.Size() > 0 {
+		sets = append(sets, trapRule)
+	}
+	sets = append(sets, seccomp.RuleSet{Rules: rules, Action: seccomp.Allow})
+	if cgoBuild {
+		sets = append(sets, seccomp.RuleSet{
+			Rules:  seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{unix.SYS_CLONE3: seccomp.MatchAll{}}),
+			Action: seccomp.ReturnError.Code(uint16(unix.ENOSYS)),
+		})
+	}
+	// The calls that hostlockdown probes, and the calls that code in the
+	// embedding process may try, return EPERM. The Sentry kills the
+	// process for them, but a Go program that embeds gvx expects an error
+	// from os/exec or os.Open.
+	sets = append(sets, seccomp.RuleSet{Rules: rejectedRules(), Action: seccomp.ReturnError.Code(uint16(unix.EPERM))})
+
+	if seccompLogOnly {
+		seccompOpts.DefaultAction = seccomp.Log
+	}
+	return &seccomp.Program{
+		RuleSets: sets,
+		Options:  seccompOpts,
+	}
+}
 
 // syscallFilter returns the function that installs the seccomp program of the
 // Sentry on every thread of the process. The program is the one that runsc
@@ -35,6 +119,10 @@ import (
 // relative to a directory descriptor only. An ext4lite volume adds none, because
 // its image file is open already.
 func (s *Sandbox) syscallFilter() func() error {
+	return s.syscallFilterWithMapsFD(-1)
+}
+
+func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 	return func() error {
 		// Landlock is active when InstallSyscallFilter runs; refresh the source
 		// stub before seccomp blocks clone so PTRACE_SEIZE shares the domain.
@@ -75,31 +163,18 @@ func (s *Sandbox) syscallFilter() func() error {
 			// back to clone with the thread flags that embedderRules allows.
 			rules.Remove(unix.SYS_CLONE3)
 		}
-		sets := []seccomp.RuleSet{
-			{Rules: denyRules},
-			{Rules: rules, Action: seccomp.Allow},
+		install := func(trapRule seccomp.RuleSet) error {
+			return buildSyscallFilterProgram(rules, denyRules, trapRule, config.SeccompOptions(opt)).Install(nil)
 		}
-		if cgoBuild {
-			sets = append(sets, seccomp.RuleSet{
-				Rules:  seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{unix.SYS_CLONE3: seccomp.MatchAll{}}),
-				Action: seccomp.ReturnError.Code(uint16(unix.ENOSYS)),
-			})
+		if sealer, ok := s.plat.(deferredMmapSealer); ok {
+			if err := sealer.SealError(); err != nil {
+				return err
+			}
+			if sealer.NeedsDeferredMmapTrap() {
+				return sealer.SealWithMmapTrap(mapsFD, install)
+			}
 		}
-		// The calls that hostlockdown probes, and the calls that code in the
-		// embedding process may try, return EPERM. The Sentry kills the
-		// process for them, but a Go program that embeds gvx expects an error
-		// from os/exec or os.Open.
-		sets = append(sets, seccomp.RuleSet{Rules: rejectedRules(), Action: seccomp.ReturnError.Code(uint16(unix.EPERM))})
-
-		seccompOpts := config.SeccompOptions(opt)
-		if seccompLogOnly {
-			seccompOpts.DefaultAction = seccomp.Log
-		}
-		program := &seccomp.Program{
-			RuleSets: sets,
-			Options:  seccompOpts,
-		}
-		return program.Install(nil)
+		return install(seccomp.RuleSet{})
 	}
 }
 
@@ -235,6 +310,14 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 			seccomp.AnyValue{},
 			seccomp.MaskedEqual(unix.S_ISUID, 0),
 			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW),
+		})
+		// hostfs may stat entries in PermHost mode with AT_STATX_DONT_SYNC so
+		// NFS can answer from the client attribute cache.
+		rules.Add(unix.SYS_STATX, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT | unix.AT_STATX_DONT_SYNC),
+			seccomp.EqualTo(unix.STATX_BASIC_STATS | unix.STATX_BTIME),
 		})
 	}
 	if volumes && !hostDirs {

@@ -54,7 +54,6 @@ func addVeth(name, peer string) error {
 	return nil
 }
 
-// delLink deletes the link with the name.
 func delLink(name string) error {
 	link, err := netlink.LinkByName(name)
 	if err != nil {

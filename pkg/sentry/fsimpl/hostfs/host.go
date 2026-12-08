@@ -53,6 +53,10 @@ type hostBackend interface {
 	link(oldRel, newRel string) error
 	readlink(rel string) (string, error)
 	readDir(rel string) ([]hostDirEntry, error)
+	// readDirNames lists the names in rel without their types. Unlike
+	// readDir it costs no lstat for an entry whose type the listing leaves
+	// unknown, as NFSv3 does for most entries of a large directory.
+	readDirNames(rel string) ([]string, error)
 	syncDir(rel string) error
 	chtimes(rel string, atime, mtime *time.Time) error
 
@@ -73,6 +77,10 @@ type hostBackend interface {
 	fstatDir(dir hostDirHandle) (hostInfo, error)
 	// lstatAt is lstat for name inside dir.
 	lstatAt(dir hostDirHandle, name string) (hostInfo, error)
+	// lstatAtCached is lstatAt with AT_STATX_DONT_SYNC on Linux so a network
+	// file system may answer from its client attribute cache without server
+	// revalidation. Cached attributes may be arbitrarily stale while resident.
+	lstatAtCached(dir hostDirHandle, name string) (hostInfo, error)
 	// openChildAt is open for name inside dir.
 	openChildAt(dir hostDirHandle, name string, flags int, perm os.FileMode) (*os.File, error)
 	// mkdirAt, unlinkAt, rmdirAt, renameAt, linkAt, symlinkAt, readlinkAt, and

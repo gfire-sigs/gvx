@@ -301,7 +301,6 @@ func (m Mount) overlayUpperMount() Mount {
 	}
 }
 
-// volumeNamePattern is the set of valid volume names.
 var volumeNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // reservedGuestDirs are the guest directories that the kernel mounts itself.
@@ -383,7 +382,6 @@ func hasDrivePrefix(s string) bool {
 	return c >= 'a' && c <= 'z'
 }
 
-// isHostPathSource reports whether a volume source names a host path.
 func isHostPathSource(src string) bool {
 	return strings.ContainsAny(src, `/\`) || filepath.IsAbs(src) || hasDrivePrefix(src)
 }

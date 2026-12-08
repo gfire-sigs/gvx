@@ -1,6 +1,6 @@
 # Hardware Hypervisor Backends: `whpx`, `hvf`, and `hvcommon`
 
-This specification describes `platform/whpx` on Windows (`amd64` and `arm64`), `platform/hvf` on macOS (`arm64`), and their shared foundation `platform/hvcommon`. Both backends execute unmodified Linux ELF64 instructions at Ring-3 or EL0 inside an unprivileged hardware virtualization partition.
+`platform/whpx` on Windows (`amd64` and `arm64`) and `platform/hvf` on macOS (`arm64`) share `platform/hvcommon`. Both backends execute unmodified Linux ELF64 instructions at Ring-3 or EL0 inside an unprivileged hardware virtualization partition.
 
 ---
 
@@ -9,8 +9,6 @@ This specification describes `platform/whpx` on Windows (`amd64` and `arm64`), `
 Linux ELF64 binaries map segments at 4 KiB (`0x1000`) boundaries, while Windows `VirtualAlloc` reserves 64 KiB and Apple Silicon enforces 16 KiB pages. Without hardware translation, those host memory rules break standard Linux executables and dynamically linked programs.
 
 `whpx` and `hvf` run guest code inside hardware two-stage page tables using 4 KiB guest mappings over the host's native pages. Both backends isolate guest virtual memory from the Go heap without kernel drivers or root privileges.
-
-The table below compares the host APIs, privilege models, paging structures, and VM lifetimes across both backends.
 
 | Property | `platform/whpx` (Windows) | `platform/hvf` (macOS) |
 | :--- | :--- | :--- |
@@ -81,8 +79,6 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 ---
 
 ## 5. Implementation Map
-
-This table maps the hypervisor package files and test suites.
 
 | Package and Files | Role |
 | :--- | :--- |

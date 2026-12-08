@@ -292,7 +292,6 @@ func (d *debugger) unregister(pid uint32) {
 	d.mu.Unlock()
 }
 
-// stubs returns the stub processes that the debugger knows.
 func (d *debugger) stubs() []*stubProc {
 	d.mu.Lock()
 	defer d.mu.Unlock()

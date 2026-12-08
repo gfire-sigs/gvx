@@ -1,6 +1,6 @@
 # OCI Image Compiler, Registry Client, and Host CA Injector: `pkg/oci` and `pkg/gvx/hostcerts`
 
-This specification describes `pkg/oci` and `pkg/gvx/hostcerts`. `pkg/oci` resolves, pulls, pushes, saves, loads, caches, and compiles multi-arch OCI images into EROFS files in memory. `pkg/gvx/hostcerts` collects host root CAs before lockdown.
+`pkg/oci` resolves, pulls, pushes, saves, loads, caches, and compiles multi-arch OCI images into EROFS files in memory. `pkg/gvx/hostcerts` collects host root CAs before lockdown.
 
 ---
 
@@ -9,8 +9,6 @@ This specification describes `pkg/oci` and `pkg/gvx/hostcerts`. `pkg/oci` resolv
 Extracting Linux container `.tar` layers onto Windows NTFS or case-insensitive APFS breaks case-sensitive filenames (`Makefile` vs. `makefile`) and Windows reserved names (`CON`, `AUX`, `NUL`). Unpacking onto host filesystems also discards POSIX ownership bits and requires elevation for special device nodes.
 
 `pkg/oci` bypasses host filesystem extraction by streaming compressed layers into cached read-only 4 KiB EROFS images. `gvx` opens those EROFS files as read-only descriptors before `hostlockdown.Apply()` seals the process.
-
-The diagram and sections below detail reference parsing, Tar-to-EROFS compilation, blob caching, host CA injection, and component limits.
 
 ---
 
@@ -64,8 +62,6 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 ---
 
 ## 4. Implementation Map
-
-This table maps the OCI compiler, cache, and host certificate package files.
 
 | Files | Role |
 | :--- | :--- |

@@ -214,7 +214,6 @@ func (h *osHostFile) EnsureSize(size int64) error {
 	return h.f.Truncate(target)
 }
 
-// Truncate sets the size of the file to size.
 func (h *osHostFile) Truncate(size int64) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -316,7 +315,6 @@ func (h *osHostFile) AvailBytes() (uint64, error) {
 	return availBytes(h.f)
 }
 
-// Tier returns the current storage tier.
 func (h *osHostFile) Tier() storageTier {
 	return storageTier(h.tier.Load())
 }

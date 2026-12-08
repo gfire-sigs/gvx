@@ -20,8 +20,10 @@ fi
 cd -- "$repo_root"
 go run ./tools/upstream -mode=sync -root=. -max-ratio=0.045 -regen-stateify "$@"
 
-# Step 7: verify stateify drift, all five host targets, Android arm64, and gVisor analyzers.
+# Step 7: verify stateify drift, Tier 2 index, all five host targets, Android arm64, and gVisor analyzers.
 "$script_dir/gostateify.sh" -check
+go run ./tools/upstream -mode=index -root=.
+go run ./tools/upstream -mode=index -check
 targets=(linux/amd64 linux/arm64 darwin/arm64 windows/amd64 windows/arm64)
 for target in "${targets[@]}"; do
   printf 'building %s\n' "$target"

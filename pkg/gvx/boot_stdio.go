@@ -39,10 +39,6 @@ import (
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
-func newDefaultTTYState() *ttyState {
-	return newTTYState(nil, nil, false, 24, 80)
-}
-
 func newTTYState(in io.Reader, out io.Writer, rawHost bool, rows, cols uint16) *ttyState {
 	if rows == 0 {
 		rows = 24

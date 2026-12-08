@@ -197,11 +197,6 @@ func clearPrivsMode(creds *auth.Credentials, mode uint16, uid, gid uint32) uint1
 	return uint16(fsutilx.ClearPrivsMode(creds, uint32(mode), uid, gid))
 }
 
-// writeClearPrivsMode is clearPrivsMode for a write by the caller of ctx.
-func writeClearPrivsMode(ctx context.Context, mode uint16, uid, gid uint32) uint16 {
-	return clearPrivsMode(auth.CredentialsFromContext(ctx), mode, uid, gid)
-}
-
 // clearPrivsAfterTruncate removes the set-user-ID and set-group-ID bits and the
 // file capabilities after O_TRUNC, as Linux does when a truncate changes a
 // file. It runs after the truncate, so the caller has the write permission.

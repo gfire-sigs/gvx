@@ -785,7 +785,7 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		if cfg.AllowBindAttach {
 			hostfs.WarmWatchLimit()
 		}
-		st, lErr := hostlockdown.Apply(sb.lockdownOptions())
+		st, lErr := sb.applyHostLockdown()
 		if lErr != nil {
 			return cleanup(fmt.Errorf("gvx: apply host lockdown: %w", lErr))
 		}

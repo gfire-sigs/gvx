@@ -281,7 +281,6 @@ func (s *Sandbox) resolveImageVolumeTarget(sctx gvcontext.Context, vfsObj *vfs.V
 			return plannedImageVolume{}, false, lerr
 		}
 
-		// The entry exists; follow it if it is a symlink.
 		followPop := vfs.PathOperation{
 			Root:               root,
 			Start:              cur,

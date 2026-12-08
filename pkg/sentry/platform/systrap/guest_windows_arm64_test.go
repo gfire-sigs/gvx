@@ -83,14 +83,12 @@ func gLoadFrom(addr uint64) []byte {
 	return append(c, wordBytes(0xf9400020)...) // ldr x0, [x1]
 }
 
-// gStoreTo stores v at addr.
 func gStoreTo(addr, v uint64) []byte {
 	c := gConst(1, addr)
 	c = append(c, gConst(0, v)...)
 	return append(c, wordBytes(0xf9000020)...) // str x0, [x1]
 }
 
-// gJump jumps to addr.
 func gJump(addr uint64) []byte {
 	c := gConst(16, addr)
 	return append(c, wordBytes(0xd61f0200)...) // br x16

@@ -145,7 +145,6 @@ type auOp struct {
 	size int64
 }
 
-// apply performs op on p.
 func (op *auOp) apply(p *auPages) {
 	switch op.kind {
 	case auWrite:

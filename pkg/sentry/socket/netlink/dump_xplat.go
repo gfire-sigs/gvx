@@ -99,7 +99,6 @@ type dumpState struct {
 	queue [][][]byte
 }
 
-// chunkLimit returns the size limit of the next chunk.
 func (d *dumpState) chunkLimit() int {
 	return min(max(d.maxRecvLen, minDumpChunkBytes), maxDumpChunkBytes)
 }

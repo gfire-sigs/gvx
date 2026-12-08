@@ -16,6 +16,13 @@
 
 package gvx
 
+import "z.gfire.dev/gvx/pkg/hostlockdown"
+
+// applyHostLockdown applies OS-native host containment on non-Linux hosts.
+func (s *Sandbox) applyHostLockdown() (hostlockdown.Status, error) {
+	return hostlockdown.Apply(s.lockdownOptions())
+}
+
 // syscallFilter is nil on Windows and macOS. Their lockdown does not use
 // seccomp.
 func (s *Sandbox) syscallFilter() func() error { return nil }

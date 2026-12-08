@@ -1,6 +1,6 @@
 # Android Host Runtime and Library Packaging: `android/` and `tools/androidprobe`
 
-This specification describes `gvx-android.aar`, its Java launcher (`dev.gfire.gvx.Gvx`), its sample service (`android/sample`), and the capability probe (`tools/androidprobe`). Android executes `gvx` on `android/arm64` (and `android/amd64` in CI emulators) using Linux `systrap`.
+Android executes `gvx` on `android/arm64` (and `android/amd64` in CI emulators) using Linux `systrap`.
 
 ---
 
@@ -9,8 +9,6 @@ This specification describes `gvx-android.aar`, its Java launcher (`dev.gfire.gv
 Unprivileged Android apps (`untrusted_app`) cannot open `/dev/kvm`, lack `/etc/resolv.conf`, and cannot execute binaries downloaded into writable app directories under SELinux W^X. Copying standard Linux CLI installers onto Android fails at `execve` or DNS resolution.
 
 `scripts/android/build-sdk.sh` compiles `cmd/rungvx` into `jni/arm64-v8a/librungvx.so` inside `gvx-android.aar`, so PackageManager extracts it into the executable `apk_data_file` library directory. The Java wrapper passes app-private storage directories and active `--host-dns` resolvers before Sentry self-lockdown begins.
-
-The sections below document library packaging, DNS injection, `systrap` adaptations, emulator verification, and Android-specific limits.
 
 ---
 
@@ -64,8 +62,6 @@ Consult [`../compatibility.md`](../compatibility.md) and [`../cli.md`](../cli.md
 ---
 
 ## 5. Implementation Map
-
-This table maps the Android runtime, sample app, build scripts, and kernel probe files.
 
 | Files | Role |
 | :--- | :--- |

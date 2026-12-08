@@ -130,9 +130,6 @@ func (c *Client) readExact(buf []byte, allowFirstFD bool, deadlineArmed *bool) (
 	}
 
 	timeout := c.opts.RequestTimeout
-	if timeout <= 0 {
-		timeout = DefaultRequestTimeout
-	}
 	armDeadline := func() error {
 		if *deadlineArmed {
 			return nil

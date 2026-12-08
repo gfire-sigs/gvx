@@ -67,7 +67,7 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/sentry/syscalls/linux/iouring_ops_net_xplat.go` | 2 | Socket opcodes. | M9 | 0 |
 | `pkg/sentry/syscalls/linux/iouring_ops_path_xplat.go` | 2 | Path and xattr opcodes. | M10a | 0 |
 | `pkg/sentry/syscalls/linux/iouring_ops_file_xplat.go` | 2 | `FALLOCATE`, `FTRUNCATE`, `FADVISE`, `MADVISE`, `SYNC_FILE_RANGE`, `SPLICE`, `TEE`, `PIPE`. | M10b | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_wait_xplat.go` | 2 | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAITV`, `WAITID`. | M11 | 0 |
+| `pkg/sentry/syscalls/linux/iouring_ops_futex_xplat.go`, `iouring_ops_waitid_xplat.go` | 2 | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAITV`, `WAITID`. | M11 | 0 |
 | `pkg/sentry/kernel/task_exit_hook_xplat.go` | 2 | `RegisterTaskExitHook` and `runTaskExitHooks`. | M4 | 0 |
 | `pkg/sentry/kernel/task_run.go` | 3 | Call `t.runTaskExitHooks()` when the run state becomes nil. | M4 | 0 (registered seam) |
 | `pkg/sentry/kernel/thread_group_events_xplat.go` | 2 | Child-event waiter registration for `WAITID`. | M11 | 0 |
@@ -76,7 +76,7 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/gvx/{checkpoint,kernel_runner,sandbox}.go` | 1 | Quiesce, restore resume, shutdown, manifest field. | M13 | 0 |
 | `pkg/rungvx/run_flags.go`, `docs/cli.md` | 1 | `-io-uring` flag and its CLI row. | M2 | 0 |
 | `internal/acceptprog/iouringprobe/*`, `internal/acceptprog/acceptprog.go` | 1 | Guest probe and `BuildIOUringProbe`. | M2, then one file per milestone | 0 |
-| `e2e/iouring_*_e2e_test.go`, `e2e/liburing_e2e_test.go` | 1 | Backend-matrix tests and the conformance gate. | M2 to M14 | 0 |
+| `e2e/iouring_*_e2e_test.go` | 1 | Backend-matrix tests and the conformance gate. | M2 to M14 | 0 |
 | `tools/upstream/{boundaries.go,file_mask.txt}`, `tools/gostateify/{packages.txt,stateify/tier.go}`, `.github/workflows/ci.yml` | 1 | Rules, prefixes, and CI package list. | M1, M3 | 0 |
 
 ### 2.3 Syscall Table Binding
@@ -157,7 +157,7 @@ M1 also makes four tooling edits. It adds `"pkg/sentry/iouring"` to `sentryAPIUs
 
 ### 2.6 State Generation
 
-M1 lists `pkg/sentry/iouring tier1` in `tools/gostateify/packages.txt`, so `./scripts/gostateify.sh` emits `iouring_state_autogen.go`. M3 adds `pkg/sentry/syscalls/linux tier2` for the savable per-opcode argument types, which produces `linux_xplat_state_autogen.go` beside the untouched upstream autogen file. Savable engine types are non-generic: request lists use `pkg/ilist` or slices. No `_xplat.go` file declares `beforeSave` or `afterLoad` on an upstream struct.
+M1 lists `pkg/sentry/iouring tier1` in `tools/gostateify/packages.txt`, so `./scripts/gostateify.sh` emits `iouring_state_autogen.go`. M3 adds `pkg/sentry/syscalls/linux tier2` for the savable per-opcode argument types, which produces `linux_xplat_state_autogen.go` beside the untouched upstream autogen file. Savable engine types are non-generic: request lists use `pkg/ilist` or slices. No sibling file declares `beforeSave` or `afterLoad` on an upstream struct.
 
 ---
 
@@ -1628,7 +1628,7 @@ M7a adds the fixed file table, direct descriptors, and file resource tags.
 M7b adds registered buffers by memory manager and range (Section 5.2).
 
 - **Behavior**: register opcodes 0, 1, 15, 16, 30; opcodes `READ_FIXED`, `WRITE_FIXED`, `READV_FIXED`, `WRITEV_FIXED`; feature `RSRC_TAGS`.
-- **Files**: create `pkg/sentry/iouring/buffers.go`, `iouring_ops_fixed_xplat.go`, `iouringprobe/buffers.go`, and `e2e/iouring_buffers_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/buffers.go`, `iouring_ops_fixed_xplat.go`, `iouringprobe/buffers.go`, and `e2e/iouring_fixedbuf_e2e_test.go`. Upstream cost: 0.
 - **Estimate**: 550 lines.
 
 | Test | Proves |
@@ -1665,7 +1665,7 @@ M8 adds buffer groups, buffer rings, and multishot reads.
 M9 adds all socket opcodes, multishot receive and accept, and zero-copy emulation.
 
 - **Behavior**: opcodes 9, 10, 13, 16, 26, 27, 34, 45, 47, 48, 56, 57 with the flags of Section 11.5.
-- **Files**: create `pkg/sentry/iouring/net.go`, `iouring_ops_net_xplat.go`, `pkg/sentry/socket/control/scm_rights_filter_xplat.go`, `iouringprobe/net.go`, and `e2e/iouring_net_e2e_test.go`; edit `pkg/sentry/socket/control/control.go` (5-line `SCM_RIGHTS` filter seam; upstream cost: 1).
+- **Files**: create `iouring_ops_net_xplat.go`, `pkg/sentry/socket/control/scm_rights_filter_xplat.go`, `iouringprobe/net.go`, and `e2e/iouring_net_e2e_test.go`; edit `pkg/sentry/socket/control/control.go` (5-line `SCM_RIGHTS` filter seam; upstream cost: 1).
 - **Estimate**: 1,300 lines.
 
 | Test | Proves |
@@ -1701,7 +1701,7 @@ M10b adds descriptor-based file opcodes and `PIPE`.
 M11 adds cross-ring messages and the wait opcodes.
 
 - **Behavior**: opcodes 40, 50 to 53; register opcode 31. `WAITID` arms through a new child-event registration on the thread group.
-- **Files**: create `pkg/sentry/iouring/msgring.go`, `iouring_ops_wait_xplat.go`, `pkg/sentry/kernel/thread_group_events_xplat.go`, `iouringprobe/wait.go`, and `e2e/iouring_wait_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/msgring.go`, `iouring_ops_futex_xplat.go`, `iouring_ops_waitid_xplat.go`, `pkg/sentry/kernel/thread_group_events_xplat.go`, `iouringprobe/wait.go`, and `e2e/iouring_msg_e2e_test.go`. Upstream cost: 0.
 - **Estimate**: 750 lines.
 
 ```go

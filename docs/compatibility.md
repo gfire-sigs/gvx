@@ -4,8 +4,6 @@ This reference defines which Linux workloads run on `gvx`, which remain untested
 
 Black-box integration suites exercise `pkg/gvx` and `rungvx` across Windows, macOS, Linux (4 KiB and 16 KiB pages), and Android. Separate `pjdfstest` runs validate POSIX filesystem semantics on both `ext4lite` and `hostfs` across Linux and Windows.
 
-Review the verified workloads, unverified targets, and canonical platform limits below before deploying specialized software.
-
 ## 1. Verified Workloads (`e2e/`)
 
 The `e2e/` suite tests `pkg/gvx` and `rungvx` end-to-end across `linux/{amd64,arm64}`, `windows/{amd64,arm64}`, `darwin/arm64`, and `android/arm64` smoke environments.
@@ -40,6 +38,7 @@ Absence of an automated default-CI test means runtime behavior is not establishe
 | **Browsers and GUI automation on Windows, Linux, and default builds** | Opt-in SwiftShader browser gates (`GVX_E2E_BROWSER=1`), macOS GPU gates (`GVX_E2E_GPU=1`), and Khronos WebGL CTS gates (`GVX_E2E_WEBGL_CTS`) live in `ext/e2e/` and run on physical Apple Silicon `hvf` hosts. Windows and Linux browser runs remain unverified in CI. |
 | **Calico eBPF and BIRD BGP modes** | Calico is verified only in VXLAN mode with legacy iptables (`FELIX_IPTABLESBACKEND=Legacy`). BGP and eBPF datapaths are untested. |
 | **Additional JVM releases** | Automated tests verify Eclipse Temurin 21 only. Other JVM builds and versions are untested. |
+| **`linux/amd64` programs through Box64** | No `e2e/` test runs Box64. A manual evaluation passed on `darwin/arm64` with `hvf` (see [`recipes/box64-amd64.md`](recipes/box64-amd64.md)). `linux/arm64` and `windows/arm64` hosts are untested. |
 
 ## 3. Unsupported Features and Platform Limits
 
@@ -48,7 +47,7 @@ This table is the canonical reference for omitted Linux interfaces, architecture
 | Area | Limitation | Scope and Practical Consequence |
 | :--- | :--- | :--- |
 | **Host OS: Intel macOS** | `darwin/amd64` is unsupported. | Run `gvx` only on Apple Silicon (`darwin/arm64`) Macs. |
-| **Cross-architecture execution** | Guest CPU architecture must match the host CPU architecture. | No QEMU user-mode emulation, Rosetta 2, or Prism translation exists. |
+| **Cross-architecture execution** | Guest CPU architecture must match the host CPU architecture. | No QEMU user-mode emulation, Rosetta 2, or Prism translation exists. On ARM64 hosts, Box64 can run `linux/amd64` programs as a guest program; see [`recipes/box64-amd64.md`](recipes/box64-amd64.md). |
 | **Kernel modules and eBPF** | Loadable kernel modules (`insmod`), eBPF programs, and `bpf(2)` are unsupported. | eBPF CNIs such as Cilium fail; `/sys/fs/bpf` is a directory stub only. |
 | **`nftables` and IPVS** | `nftables` and IPVS are unavailable. | Configure `dockerd`, `k3s`, `kube-proxy`, and Calico with legacy iptables (`IPTABLES_MODE=legacy`). |
 | **`io_uring`** | Disabled by default (`ENOSYS`); enable with `-io-uring` or `gvx.Config.IOUring`. `IOPOLL`, `HYBRID_IOPOLL`, `SQE128`, `CQE32`, `NO_MMAP`, `REGISTERED_FD_ONLY`, `URING_CMD`, `RECV_ZC`, `ZCRX_IFQ`, `NAPI`, `RESIZE_RINGS`, `MEM_REGION`, `RECVSEND_BUNDLE`, `IOU_PBUF_RING_INC`, `ABS_TIMER`, `EXT_ARG_REG`, and `min_wait_usec` return `EINVAL`. | Runtimes fall back to `epoll` by default. Checkpoint and restore save open rings, armed requests, timers, futex waits, and `SQPOLL` rings; blocked non-idempotent workers and non-interruptible host calls return `ErrCheckpointIOUringBusy`. Checkpoints do not cross `gvx` versions: a checkpoint taken before M13 cannot be restored by this build and is rejected by the schema fingerprint. Fixed buffers and guest buffer rings read live virtual mappings rather than pinned pages, so `munmap` returns `EFAULT`. See [`components/io-uring.md`](components/io-uring.md#117-scope-decisions-and-divergences). |

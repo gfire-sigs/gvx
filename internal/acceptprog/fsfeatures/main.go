@@ -70,7 +70,6 @@ func blocks(seed byte, n int) []byte {
 	return out
 }
 
-// wantErrno fails unless err is the errno.
 func wantErrno(what string, err error, want syscall.Errno) error {
 	if !errors.Is(err, want) {
 		return fmt.Errorf("%s = %v, want %v", what, err, want)
@@ -78,7 +77,6 @@ func wantErrno(what string, err error, want syscall.Errno) error {
 	return nil
 }
 
-// nlink returns the link count of the open file fd.
 func nlink(fd int) (uint64, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {

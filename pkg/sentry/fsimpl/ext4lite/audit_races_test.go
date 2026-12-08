@@ -53,7 +53,6 @@ func auRaceWithFlush(t *testing.T, d *auDrv, blocker *node, op func() error) (fl
 		}
 		time.Sleep(time.Millisecond)
 	}
-	time.Sleep(20 * time.Millisecond)
 
 	opDone := make(chan struct{})
 	go func() {

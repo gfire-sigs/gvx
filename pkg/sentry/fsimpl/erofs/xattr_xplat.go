@@ -48,7 +48,6 @@ func (i *inode) listXattr(creds *auth.Credentials, size uint64) ([]string, error
 	return names, nil
 }
 
-// getXattr returns the value of the extended attribute named by opts.Name.
 func (i *inode) getXattr(creds *auth.Credentials, opts *vfs.GetXattrOptions) (string, error) {
 	// Linux fs/xattr.c:xattr_permission() verifies read permission on the file
 	// before namespace permissions.

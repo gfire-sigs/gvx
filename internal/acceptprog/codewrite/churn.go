@@ -74,12 +74,10 @@ func newChurnRegion() (*churnRegion, error) {
 // runnerPage is the index of the page that the runner executes.
 const runnerPage = 3 * churnWorkers
 
-// page returns page i of the region.
 func (r *churnRegion) page(i int) []byte {
 	return r.mem[i*r.pageSize : (i+1)*r.pageSize : (i+1)*r.pageSize]
 }
 
-// prot sets the protection of page i.
 func (r *churnRegion) prot(i, prot int) error {
 	return syscall.Mprotect(r.page(i), prot)
 }

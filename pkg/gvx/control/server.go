@@ -428,7 +428,6 @@ func (s *Server) dispatchStream(serverCtx context.Context, req incomingRequest) 
 		return
 	}
 
-	// Tie handler context to both serverCtx and stream cancellation.
 	hctx, cancel := context.WithCancel(serverCtx)
 	defer cancel()
 	go func() {

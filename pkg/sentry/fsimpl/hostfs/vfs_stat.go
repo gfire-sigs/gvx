@@ -20,6 +20,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/fsutilx"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
@@ -92,7 +93,7 @@ func (d *dentry) applyTruncateStat(opts *vfs.SetStatOptions, e entry, h *hostHan
 	if opts.Stat.Mask&linux.STATX_SIZE == 0 {
 		return nil
 	}
-	if err := checkTruncateFileType(uint32(e.attr.Mode)); err != nil {
+	if err := fsutilx.CheckTruncateFileType(uint32(e.attr.Mode)); err != nil {
 		return err
 	}
 	if opts.NeedWritePerm {
@@ -121,9 +122,9 @@ func (d *dentry) applyModeAndOwnerStat(opts *vfs.SetStatOptions, e entry, h *hos
 	if opts.ClearPrivs && !d.inode.isDir() {
 		curMode := uint32(e.attr.Mode)
 		if mode != nil {
-			m := clearSUIDAndSGID(*mode|curMode&linux.S_IFMT) & 0o7777
+			m := fsutilx.ClearSUIDAndSGID(*mode|curMode&linux.S_IFMT) & 0o7777
 			mode = &m
-		} else if cleared := clearSUIDAndSGID(curMode); cleared != curMode {
+		} else if cleared := fsutilx.ClearSUIDAndSGID(curMode); cleared != curMode {
 			m := cleared & 0o7777
 			mode = &m
 		}
@@ -141,11 +142,11 @@ func (d *dentry) applyTimestampStat(stat *linux.Statx) error {
 	now := time.Now()
 	var at, mt *time.Time
 	if stat.Mask&linux.STATX_ATIME != 0 {
-		t := statxTime(stat.Atime, now)
+		t := fsutilx.ResolveStatxTime(stat.Atime, now)
 		at = &t
 	}
 	if stat.Mask&linux.STATX_MTIME != 0 {
-		t := statxTime(stat.Mtime, now)
+		t := fsutilx.ResolveStatxTime(stat.Mtime, now)
 		mt = &t
 	}
 	if d.isDead() {
@@ -318,7 +319,6 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	return stat, nil
 }
 
-// statxFor builds the stat result for entry e of this inode.
 func (i *inode) statxFor(e entry, devMinor uint32) linux.Statx {
 	info := e.info
 	nlink := info.nlink
@@ -348,7 +348,7 @@ func (i *inode) statxFor(e entry, devMinor uint32) linux.Statx {
 		blocks = (uint64(info.size) + 511) / 512
 	}
 	rdevMajor, rdevMinor := unpackRdev(e.attr.Rdev)
-	return newHostfsStatx(hostfsStatxAttr{
+	return fsutilx.NewStatx(fsutilx.StatxAttr{
 		Blksize:   4096,
 		Nlink:     nlink,
 		UID:       e.attr.UID,
@@ -357,10 +357,10 @@ func (i *inode) statxFor(e entry, devMinor uint32) linux.Statx {
 		Ino:       i.inoNum(),
 		Size:      uint64(info.size),
 		Blocks:    blocks,
-		Atime:     statxTimestamp(info.atime),
-		Mtime:     statxTimestamp(mtime),
-		Ctime:     statxTimestamp(ctime),
-		Btime:     statxTimestamp(btime),
+		Atime:     fsutilx.StatxTimestampFromTime(info.atime),
+		Mtime:     fsutilx.StatxTimestampFromTime(mtime),
+		Ctime:     fsutilx.StatxTimestampFromTime(ctime),
+		Btime:     fsutilx.StatxTimestampFromTime(btime),
 		DevMajor:  0,
 		DevMinor:  devMinor,
 		RdevMajor: rdevMajor,
