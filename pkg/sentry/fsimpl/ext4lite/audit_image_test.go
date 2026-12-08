@@ -135,6 +135,8 @@ const (
 	auEnsure
 	auTrunc
 	auPunch
+	// auBarrier orders the writes around it, but it makes nothing durable.
+	auBarrier
 )
 
 // auOp is one call that reached the host file.
@@ -234,6 +236,17 @@ func (f *auFile) Sync() error {
 		return err
 	}
 	f.log = append(f.log, auOp{kind: auSync})
+	return nil
+}
+
+// Barrier implements hostBarrier.
+func (f *auFile) Barrier() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.check(auBarrier); err != nil {
+		return err
+	}
+	f.log = append(f.log, auOp{kind: auBarrier})
 	return nil
 }
 
@@ -344,11 +357,20 @@ func (f *auFile) snapshot() *auPages {
 
 // syncsSince returns the number of host flush calls since mark.
 func (f *auFile) syncsSince(mark int) int {
+	return f.callsSince(mark, auSync)
+}
+
+// barriersSince returns the number of host barrier calls since mark.
+func (f *auFile) barriersSince(mark int) int {
+	return f.callsSince(mark, auBarrier)
+}
+
+func (f *auFile) callsSince(mark int, kind auOpKind) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n := 0
 	for _, op := range f.log[mark:] {
-		if op.kind == auSync {
+		if op.kind == kind {
 			n++
 		}
 	}
@@ -395,12 +417,14 @@ func (w auWindow) prefix(n int) *auPages {
 }
 
 // epochs returns the half-open ranges [lo, hi) of the writes between two
-// syncs.
+// syncs or barriers. A barrier ends an epoch like a sync: when a write after
+// the barrier is on stable storage, every write before the barrier is there
+// too.
 func (w auWindow) epochs() [][2]int {
 	var out [][2]int
 	lo := 0
 	for i, op := range w.ops {
-		if op.kind == auSync {
+		if op.kind == auSync || op.kind == auBarrier {
 			out = append(out, [2]int{lo, i})
 			lo = i + 1
 		}
@@ -409,9 +433,10 @@ func (w auWindow) epochs() [][2]int {
 }
 
 // powerLoss returns an image that a host crash can leave inside the epoch
-// [lo, hi). Everything before lo is durable, because a sync ended the epoch
-// before. Each write of the epoch survives with probability keep. When
-// sectors is true, each 512-byte sector of a write survives on its own, which
+// [lo, hi). The image holds everything before lo. A sync before lo made it
+// durable. A barrier before lo only ordered it, but the image holds a write of
+// the epoch after the barrier, so the writes before the barrier are there too.
+// Each write of the epoch survives with probability keep. When sectors is true, each 512-byte sector of a write survives on its own, which
 // models a torn write. Size changes of the host file are always durable.
 func (w auWindow) powerLoss(lo, hi int, rng *rand.Rand, keep float64, sectors bool) *auPages {
 	p := w.prefix(lo)

@@ -48,13 +48,13 @@ Space reclamation operates in two modes:
 
 Inode `8` reserves a 1,024-block (4 MiB) big-endian JBD2 journal in group `0` running in ordered mode:
 
-1. Flush newly allocated data blocks before committing metadata so stale blocks never appear after crashes.
+1. Put a write barrier behind newly allocated data blocks before committing metadata so stale blocks never appear after crashes. macOS hosts use `fcntl(F_BARRIERFSYNC)`; other hosts flush the host file.
 2. Pause guest mutations briefly at the operation gate to snapshot dirty metadata blocks.
-3. Write revoke, descriptor, metadata, and CRC-32 commit blocks to the journal, then sync the host file.
-4. Write home blocks asynchronously; the next sync or journal wrap makes them durable.
+3. Write revoke, descriptor, metadata, and CRC-32 commit blocks to the journal. Sync the host file to make data blocks and transaction durable together.
+4. Write home blocks asynchronously; the next commit, file data flush, or journal wrap makes them durable.
 5. Keep freed blocks in `heldBlocks` until the freeing commit is durable, and link unlinked open inodes into `s_last_orphan`.
 
-`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately; a background worker commits every 5 seconds or 96 dirty nodes. Legacy unjournaled images upgrade at writable mount when group `0` has 1,024 free blocks, or else use ordered writes and `fsckLite`.
+`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately; a background worker commits every 5 seconds or 96 dirty nodes. A commit takes every dirty node of the volume, so calls that wait for the flush of another call share the next host flush. Legacy unjournaled images upgrade at writable mount when group `0` has 1,024 free blocks, or else use ordered writes and `fsckLite`.
 
 ### 2.4 Shared Locks, Overlays, Block Statistics, and Validation
 

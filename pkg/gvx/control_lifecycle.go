@@ -36,7 +36,7 @@ import (
 // Pause pauses all guest vCPUs/tasks and optionally quiesces host network traffic.
 func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 	s.mu.Lock()
-	if s.closing || s.closed {
+	if s.closing || s.closed || s.stopping {
 		s.mu.Unlock()
 		return ErrSandboxClosing
 	}
@@ -58,7 +58,7 @@ func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 	}
 
 	s.mu.Lock()
-	if s.closing || s.closed {
+	if s.closing || s.closed || s.stopping {
 		s.mu.Unlock()
 		return ErrSandboxClosing
 	}
@@ -183,12 +183,11 @@ func (s *Sandbox) handleStop(ctx context.Context, stream *control.Stream, raw js
 		return err
 	}
 	s.mu.Lock()
-	dog := s.activeWatchdog
 	doneCh := s.runDone
 	s.mu.Unlock()
 
 	// Unpause first so PID 1 can receive and handle the stop signal.
-	s.unpauseForShutdown(k, dog)
+	s.unpauseForShutdown(k)
 
 	if err := k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(sig)}); err != nil {
 		return control.NewErrorf(control.CodeInternal, "deliver %s: %v", sigName, err)
@@ -248,6 +247,9 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 		LeaveRunning: req.LeaveRunning,
 		Force:        req.Force,
 	}, func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
+		if s.streamAbort.Load() {
+			return ErrSandboxClosing
+		}
 		if err := stream.SendResponse(control.CheckpointStreamResponse{
 			Files: []string{
 				checkpointManifestFileName,
@@ -259,11 +261,19 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 			return err
 		}
 		w := stream.ChannelWriter(ctx, control.ChannelGeneric, req.Compress)
-		if err := writeCheckpointTar(w, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes); err != nil {
-			_ = w.Close()
+		if err := writeCheckpointTar(w, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes); err != nil {
 			return err
 		}
-		return w.Close()
+		if err := w.Close(); err != nil {
+			if s.streamAbort.Load() {
+				return ErrSandboxClosing
+			}
+			// Every tar entry and the EOF trailer already crossed the wire. A
+			// tar client can close its socket at tar EOF before FlagEndStream.
+			// Treat the delivered bundle as complete so the sandbox exits 0.
+			return nil
+		}
+		return nil
 	})
 	return mapControlErr(err)
 }

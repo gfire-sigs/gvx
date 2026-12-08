@@ -26,6 +26,7 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 	"z.gfire.dev/gvx/pkg/tcpip/transport/tcp"
 	"z.gfire.dev/gvx/pkg/tcpip/transport/udp"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 func TestListeningEndpointsAndHasBoundEndpoint(t *testing.T) {
@@ -137,5 +138,109 @@ func TestListeningEndpointsAndHasBoundEndpoint(t *testing.T) {
 	_ = v6Ln.Close()
 	if got := s.ListeningEndpoints(); len(got) != 0 {
 		t.Fatalf("ListeningEndpoints after Close = %+v, want empty", got)
+	}
+}
+
+// TestUDPBindBesideOverlappingAddressMatchesLinux checks UDP binds of a
+// loopback endpoint and a wildcard endpoint on one port. In the disconnect
+// cases, the first endpoint connects, clears SO_REUSEADDR, and disconnects
+// beside the second. Linux never rechecks the bind of a UDP socket on
+// disconnect, so the TCP listener check must not apply to UDP. The bindInUse
+// values and the successful disconnects are the results of the same calls on
+// Linux 7.0. The Linux-oracle control cases pass whether or not the TCP
+// listener check applies to UDP; the disconnect cases fail when it does.
+func TestUDPBindBesideOverlappingAddressMatchesLinux(t *testing.T) {
+	const (
+		nicID    = tcpip.NICID(1)
+		port     = 25436
+		peerPort = 25437
+	)
+	loAddr := tcpip.AddrFrom4([4]byte{127, 0, 0, 1})
+	wildcard := tcpip.Address{}
+	for _, tc := range []struct {
+		name       string
+		reuseAddr  bool
+		addrs      [2]tcpip.Address
+		bindInUse  bool
+		disconnect bool
+	}{
+		{
+			name:      "Linux-oracle control: SO_REUSEADDR wildcard bind beside a bound loopback endpoint",
+			reuseAddr: true,
+			addrs:     [2]tcpip.Address{loAddr, wildcard},
+		},
+		{
+			name:      "Linux-oracle control: SO_REUSEADDR loopback bind beside a bound wildcard endpoint",
+			reuseAddr: true,
+			addrs:     [2]tcpip.Address{wildcard, loAddr},
+		},
+		{
+			name:      "Linux-oracle control: wildcard bind beside a bound loopback endpoint",
+			addrs:     [2]tcpip.Address{loAddr, wildcard},
+			bindInUse: true,
+		},
+		{
+			name:      "Linux-oracle control: loopback bind beside a bound wildcard endpoint",
+			addrs:     [2]tcpip.Address{wildcard, loAddr},
+			bindInUse: true,
+		},
+		{
+			name:       "loopback endpoint disconnects without SO_REUSEADDR beside a wildcard endpoint",
+			reuseAddr:  true,
+			addrs:      [2]tcpip.Address{loAddr, wildcard},
+			disconnect: true,
+		},
+		{
+			name:       "wildcard endpoint disconnects without SO_REUSEADDR beside a loopback endpoint",
+			reuseAddr:  true,
+			addrs:      [2]tcpip.Address{wildcard, loAddr},
+			disconnect: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			t.Cleanup(s.Close)
+			if err := s.CreateNIC(nicID, loopback.New()); err != nil {
+				t.Fatalf("CreateNIC: %s", err)
+			}
+			if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: tcpip.AddressWithPrefix{Address: loAddr, PrefixLen: 8},
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %s", err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+
+			var eps [2]tcpip.Endpoint
+			for i := range eps {
+				ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, new(waiter.Queue))
+				if err != nil {
+					t.Fatalf("NewEndpoint: %s", err)
+				}
+				t.Cleanup(ep.Close)
+				ep.SocketOptions().SetReuseAddress(tc.reuseAddr)
+				eps[i] = ep
+			}
+			if err := eps[0].Bind(tcpip.FullAddress{Addr: tc.addrs[0], Port: port}); err != nil {
+				t.Fatalf("Bind(%s) on endpoint 0: %s", tc.addrs[0], err)
+			}
+			err := eps[1].Bind(tcpip.FullAddress{Addr: tc.addrs[1], Port: port})
+			if _, inUse := err.(*tcpip.ErrPortInUse); inUse != tc.bindInUse || (err != nil && !inUse) {
+				t.Fatalf("Bind(%s) on endpoint 1: got error %v, want ErrPortInUse %t", tc.addrs[1], err, tc.bindInUse)
+			}
+			if !tc.disconnect {
+				return
+			}
+			if err := eps[0].Connect(tcpip.FullAddress{Addr: loAddr, Port: peerPort}); err != nil {
+				t.Fatalf("Connect on endpoint 0: %s", err)
+			}
+			eps[0].SocketOptions().SetReuseAddress(false)
+			if err := eps[0].Disconnect(); err != nil {
+				t.Fatalf("Disconnect on endpoint 0: got error %s, want nil", err)
+			}
+		})
 	}
 }

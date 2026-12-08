@@ -189,7 +189,8 @@ func restoreSubcommandWithPlugins(ctx context.Context, args []string, stdin io.R
 	if rc.cfg.Stderr != nil {
 		errOut = rc.cfg.Stderr
 	}
-	return executeSandboxWithControl(ctx, sb, &rc.cfg, rc.autoPlatform, "rungvx restore", errOut)
+	code := executeSandboxWithControl(ctx, sb, &rc.cfg, rc.autoPlatform, "rungvx restore", errOut)
+	return closeSandboxAndReport(sb.Close, "rungvx restore", errOut, code)
 }
 
 func parseAttachBindSpec(spec string) (gvx.Mount, error) {

@@ -844,13 +844,25 @@ func handleTestRPCFS(root *os.Root, req control.RPCFSRequest) control.RPCFSRespo
 		}
 		resp.Data = buf[:n]
 	case "create":
-		f, err := root.OpenFile(rel, os.O_CREATE|os.O_RDWR, 0o644)
+		flags := os.O_CREATE | os.O_RDWR
+		if req.Flags&control.LinuxOExcl != 0 {
+			flags |= os.O_EXCL
+		}
+		if req.Flags&control.LinuxOTrunc != 0 {
+			flags |= os.O_TRUNC
+		}
+		f, err := root.OpenFile(rel, flags, 0o644)
 		if err != nil {
 			resp.Errno = control.HostErrorToLinuxErrno(err)
 			return resp
 		}
+		fi, statErr := f.Stat()
 		_ = f.Close()
-		resp.Entry = &control.RPCFSEntry{Name: filepath.Base(rel), Ino: 20, Mode: 0o100644, Nlink: 1}
+		var size int64
+		if statErr == nil {
+			size = fi.Size()
+		}
+		resp.Entry = &control.RPCFSEntry{Name: filepath.Base(rel), Ino: 20, Mode: 0o100644, Nlink: 1, Size: size}
 	case "write":
 		f, err := root.OpenFile(rel, os.O_WRONLY, 0)
 		if err != nil {
@@ -2347,5 +2359,95 @@ func TestControlDynamicPortAddrCapabilitiesAndPolicy(t *testing.T) {
 		dynamicBindAddrAllowed(sbLoopOnly.cfg.DynamicPortAddrs, "::1") ||
 		dynamicBindAddrAllowed(sbLoopOnly.cfg.DynamicPortAddrs, "0.0.0.0") {
 		t.Fatalf("dynamicBindAddrAllowed mismatch for [127.0.0.1]")
+	}
+}
+
+type rpcfsWireMaskHandler struct {
+	fn func(ctx context.Context, stream *control.Stream) error
+}
+
+func (h rpcfsWireMaskHandler) HandleStream(ctx context.Context, stream *control.Stream, _ control.RequestEnvelope, _ []int) error {
+	return h.fn(ctx, stream)
+}
+
+func (rpcfsWireMaskHandler) HandleLegacyCheckpoint(context.Context, control.LegacyCheckpointRequest) error {
+	return control.NewError(control.CodeUnsupported, "not supported")
+}
+
+func TestStreamRPCFSClientCreateMasksWireFlags(t *testing.T) {
+	if control.LinuxOExcl != linux.O_EXCL || control.LinuxOTrunc != linux.O_TRUNC {
+		t.Fatalf("wire constants (%#o, %#o) differ from Linux ABI (%#o, %#o)",
+			control.LinuxOExcl, control.LinuxOTrunc, linux.O_EXCL, linux.O_TRUNC)
+	}
+	sockPath := shortControlSocketPath(t, "rpcfs-flags.sock")
+	ep, err := control.Listen(sockPath, control.ListenOptions{})
+	if err != nil {
+		t.Fatalf("control.Listen: %v", err)
+	}
+	t.Cleanup(ep.Cleanup)
+
+	gotFlags := make(chan uint32, 2)
+	srv := control.NewServer(ep.Listener, control.ServerConfig{
+		Token:        ep.Token,
+		Capabilities: []string{control.CapMountServe},
+		Handler: rpcfsWireMaskHandler{fn: func(ctx context.Context, stream *control.Stream) error {
+			if err := stream.SendResponse(control.MountServeResponse{}); err != nil {
+				return err
+			}
+			cli := newStreamRPCFSClient(ctx, stream)
+			defer cli.Close()
+			if _, err := cli.Create(ctx, "a.txt", 0o644, linux.O_RDWR|linux.O_CREAT|linux.O_EXCL|linux.O_APPEND|linux.O_NOFOLLOW); err != nil {
+				return err
+			}
+			if _, err := cli.Create(ctx, "b.txt", 0o644, linux.O_WRONLY|linux.O_CREAT|linux.O_TRUNC|linux.O_NONBLOCK); err != nil {
+				return err
+			}
+			return nil
+		}},
+	})
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(context.Background()) }()
+	defer func() {
+		_ = srv.Close()
+		<-serveDone
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cc, err := control.Dial(ctx, control.DialOptions{Endpoint: sockPath, Token: ep.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+
+	stream, err := cc.OpenStream(ctx, control.MethodMountServe, control.MountServeRequest{Target: "/mnt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.WaitResponse(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		ev, err := stream.RecvEvent(ctx)
+		if err != nil {
+			t.Fatalf("RecvEvent: %v", err)
+		}
+		var req control.RPCFSRequest
+		if err := json.Unmarshal(ev.Data, &req); err != nil {
+			t.Fatalf("unmarshal rpcfs.req: %v", err)
+		}
+		gotFlags <- req.Flags
+		if err := stream.SendEvent(ctx, "rpcfs.resp", control.RPCFSResponse{
+			ID:    req.ID,
+			Entry: &control.RPCFSEntry{Name: filepath.Base(req.Path), Ino: 1, Mode: linux.S_IFREG | 0o644, Nlink: 1},
+		}); err != nil {
+			t.Fatalf("SendEvent: %v", err)
+		}
+	}
+	if f1 := <-gotFlags; f1 != control.LinuxOExcl {
+		t.Fatalf("first create wire flags = %#o, want %#o", f1, control.LinuxOExcl)
+	}
+	if f2 := <-gotFlags; f2 != control.LinuxOTrunc {
+		t.Fatalf("second create wire flags = %#o, want %#o", f2, control.LinuxOTrunc)
 	}
 }

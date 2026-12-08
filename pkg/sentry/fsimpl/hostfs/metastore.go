@@ -28,6 +28,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 )
 
 // This file persists the .gvx_meta table. The table lives in memory in
@@ -642,8 +644,10 @@ func (w *Workspace) flushMetaLocked(lf *os.File) error {
 		err = w.compactMeta(ops)
 	} else {
 		err = w.appendMeta(ops)
-		if errors.Is(err, errFrameTooLarge) {
-			// The batch cannot stay atomic in one frame. A snapshot can.
+		if errors.Is(err, errFrameTooLarge) || errors.Is(err, errAppendOpenPermission) {
+			// Either the batch exceeds one atomic frame or .gvx_meta cannot be
+			// opened for append (for example because it carries a read-only
+			// attribute). Replace it atomically with a full snapshot instead.
 			var more []recKey
 			ops, more = w.meta.takeBatch(true)
 			dirty = append(dirty, more...)
@@ -896,9 +900,18 @@ func (w *Workspace) journalFull(n int) bool {
 }
 
 var (
-	errFrameTooLarge  = errors.New("hostfs: metadata batch exceeds one frame")
-	errForeignKeyKind = errors.New("hostfs: metadata journal append uses foreign key kind")
+	errFrameTooLarge        = errors.New("hostfs: metadata batch exceeds one frame")
+	errForeignKeyKind       = errors.New("hostfs: metadata journal append uses foreign key kind")
+	errAppendOpenPermission = errors.New("hostfs: metadata journal open denied for append")
 )
+
+func isPermissionError(err error) bool {
+	if errors.Is(err, fs.ErrPermission) {
+		return true
+	}
+	errno, ok := hostErrno(err)
+	return ok && (errno == linuxerr.EACCES || errno == linuxerr.EPERM)
+}
 
 // appendMeta writes ops as one frame at the end of the journal and flushes the
 // file. Callers hold w.flushMu.
@@ -916,6 +929,9 @@ func (w *Workspace) appendMeta(ops []metaOp) error {
 		f, err := w.metaHost.openChildAt(w.metaHost.rootDir(), MetaFileName, os.O_WRONLY, 0)
 		if err != nil {
 			j.compact = true
+			if isPermissionError(err) {
+				return fmt.Errorf("%w: %w", errAppendOpenPermission, err)
+			}
 			return fmt.Errorf("hostfs: open %s for append: %w", MetaFileName, err)
 		}
 		j.f = f
@@ -987,7 +1003,11 @@ func (w *Workspace) compactMeta(ops []metaOp) (err error) {
 		}
 	}
 	_ = w.closeJournal()
-	if rerr := w.metaHost.renameAt(metaDir, tempName, metaDir, MetaFileName); rerr != nil {
+	if rerr := renameMetaWithRetry(
+		func() error { return w.metaHost.renameAt(metaDir, tempName, metaDir, MetaFileName) },
+		isTransientMetaRenameError,
+		time.Sleep,
+	); rerr != nil {
 		return fmt.Errorf("hostfs: replace %s: %w", MetaFileName, rerr)
 	}
 	renamed = true
@@ -1008,6 +1028,25 @@ func (w *Workspace) compactMeta(ops []metaOp) (err error) {
 	}
 	w.journal.compact = false
 	return nil
+}
+
+const metaRenameMaxAttempts = 5
+
+// renameMetaWithRetry calls rename up to metaRenameMaxAttempts times when
+// retryable reports transient Windows sharing or access contention on the
+// freshly closed metadata temp file.
+func renameMetaWithRetry(rename func() error, retryable func(error) bool, sleep func(time.Duration)) error {
+	var err error
+	for attempt := range metaRenameMaxAttempts {
+		if attempt > 0 && sleep != nil {
+			sleep(time.Duration(attempt) * 10 * time.Millisecond)
+		}
+		err = rename()
+		if err == nil || retryable == nil || !retryable(err) {
+			return err
+		}
+	}
+	return err
 }
 
 // sweepStaleMetaTempsLocked unlinks orphaned .gvx_meta.tmp or

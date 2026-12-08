@@ -334,14 +334,48 @@ func (s *Sandbox) closeExtensionHelpers() error {
 	return errors.Join(errs...)
 }
 
-func (s *Sandbox) stopKernelForExtensionClose(stopTimeout time.Duration) error {
+// stopRunForClose stops a Run in progress before Close releases resources.
+// At most one stop goroutine runs per Sandbox; retries join its stopDone
+// channel alongside runDone. Both waits share one stopTimeout deadline so a
+// stalled CheckpointStream holding ckptMu never hangs Close. On timeout, the
+// caller keeps every resource so a later Close can retry.
+func (s *Sandbox) stopRunForClose(stopTimeout time.Duration) error {
 	s.mu.Lock()
 	runStarted := s.runStarted
 	readyCh := s.kernelReady
 	doneCh := s.runDone
-	s.mu.Unlock()
 	if !runStarted || doneCh == nil {
+		s.mu.Unlock()
 		return nil
+	}
+	stopDone := s.stopDone
+	if !s.stopActive {
+		select {
+		case <-doneCh:
+			s.mu.Unlock()
+			return nil
+		default:
+		}
+		stopDone = make(chan struct{})
+		s.stopActive = true
+		s.stopDone = stopDone
+		go s.runCloseStop(readyCh, doneCh, stopDone)
+	}
+	s.mu.Unlock()
+
+	if stopDone != nil {
+		select {
+		case <-stopDone:
+			stopDone = nil
+		default:
+		}
+	}
+	if stopDone == nil {
+		select {
+		case <-doneCh:
+			return nil
+		default:
+		}
 	}
 
 	if stopTimeout <= 0 {
@@ -350,14 +384,35 @@ func (s *Sandbox) stopKernelForExtensionClose(stopTimeout time.Duration) error {
 	timer := time.NewTimer(stopTimeout)
 	defer timer.Stop()
 
+	if stopDone != nil {
+		select {
+		case <-stopDone:
+		case <-timer.C:
+			return fmt.Errorf("gvx: guest kernel did not exit within %s during close", stopTimeout)
+		}
+	}
+	select {
+	case <-doneCh:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("gvx: guest kernel did not exit within %s during close", stopTimeout)
+	}
+}
+
+func (s *Sandbox) runCloseStop(readyCh, doneCh, stopDone chan struct{}) {
+	defer close(stopDone)
+
+	select {
+	case <-doneCh:
+		return
+	default:
+	}
 	// If Run has started but not yet published runningKernel, wait for either
 	// kernel startup or Run completion before signaling guest tasks.
 	select {
 	case <-doneCh:
-		return nil
+		return
 	case <-readyCh:
-	case <-timer.C:
-		return fmt.Errorf("gvx: timed out waiting %s for sandbox startup to finish before close", stopTimeout)
 	}
 
 	s.mu.Lock()
@@ -365,11 +420,10 @@ func (s *Sandbox) stopKernelForExtensionClose(stopTimeout time.Duration) error {
 	if k == nil {
 		k = s.activeKernel
 	}
-	dog := s.activeWatchdog
 	s.mu.Unlock()
 
 	if k != nil {
-		s.unpauseForShutdown(k, dog)
+		s.unpauseForShutdown(k)
 		s.abortExtensions()
 		s.closeRPCMounts()
 		s.closeUnixForwards()
@@ -380,19 +434,52 @@ func (s *Sandbox) stopKernelForExtensionClose(stopTimeout time.Duration) error {
 	} else {
 		s.abortExtensions()
 	}
+}
 
-	select {
-	case <-doneCh:
-		return nil
-	case <-timer.C:
-		return fmt.Errorf("gvx: guest kernel did not exit within %s during extension teardown", stopTimeout)
+// beginCloseControlEndpoints stops accepting new control connections and
+// cancels active endpoints without joining blocked handlers. s.controlSrv
+// remains visible until s.controlDrain is published under s.mu so a concurrent
+// ShutdownControl cannot observe both fields nil before draining completes.
+func (s *Sandbox) beginCloseControlEndpoints() []error {
+	s.mu.Lock()
+	srv := s.controlSrv
+	ctrlLn := s.cfg.ControlListener
+	ckptLn := s.cfg.CheckpointListener
+	if ckptLn == ctrlLn {
+		ckptLn = nil
 	}
+	s.cfg.ControlListener = nil
+	s.cfg.CheckpointListener = nil
+	s.mu.Unlock()
+
+	if srv != nil {
+		drain := srv.BeginClose()
+		s.mu.Lock()
+		s.controlDrain = drain
+		if s.controlSrv == srv {
+			s.controlSrv = nil
+		}
+		s.mu.Unlock()
+	}
+
+	var errs []error
+	if ctrlLn != nil {
+		if err := ctrlLn.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+	if ckptLn != nil {
+		if err := ckptLn.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }
 
 func (s *Sandbox) closeControlEndpoints() []error {
 	s.mu.Lock()
 	srv := s.controlSrv
-	s.controlSrv = nil
+	drain := s.controlDrain
 	ctrlLn := s.cfg.ControlListener
 	ckptLn := s.cfg.CheckpointListener
 	if ckptLn == ctrlLn {
@@ -405,6 +492,19 @@ func (s *Sandbox) closeControlEndpoints() []error {
 	var errs []error
 	if srv != nil {
 		_ = srv.Close()
+	}
+	if drain != nil {
+		<-drain
+	}
+	if srv != nil || drain != nil {
+		s.mu.Lock()
+		if s.controlSrv == srv {
+			s.controlSrv = nil
+		}
+		if s.controlDrain == drain {
+			s.controlDrain = nil
+		}
+		s.mu.Unlock()
 	}
 	if ctrlLn != nil {
 		if err := ctrlLn.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
@@ -422,21 +522,23 @@ func (s *Sandbox) closeControlEndpoints() []error {
 // closeWithExtensions executes the three-outcome teardown protocol for
 // Sandboxes with one or more bound extensions. The caller sets s.closing=true
 // and releases s.mu before calling closeWithExtensions.
-func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Duration) error {
+func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Duration) error {
 	// Phase 1: wake paused kernel, abort pending extension work, kill guest tasks.
-	stopErr := s.stopKernelForExtensionClose(stopTimeout)
+	stopErr := s.stopRunForClose(stopTimeout)
 	if stopErr != nil {
 		// Outcome 2: kernel did not stop within timeout. Close extensions with
-		// guestUnmapped=false, close control endpoints, retain platform, memory,
-		// and mounts, and keep Sandbox open for a retryable second Close().
+		// guestUnmapped=false, stop accepting and cancel control endpoints
+		// without joining blocked handlers, retain platform, memory, and
+		// mounts, and keep Sandbox open for a retryable second Close().
 		extErr := s.closeBoundExtensions(false)
-		ctrlErrs := s.closeControlEndpoints()
+		ctrlErrs := s.beginCloseControlEndpoints()
 		allErr := errors.Join(append([]error{stopErr, extErr}, ctrlErrs...)...)
 		s.mu.Lock()
 		s.closing = false
 		s.closeErr = allErr
 		s.mu.Unlock()
-		close(done)
+		attempt.err = allErr
+		close(attempt.done)
 		return allErr
 	}
 
@@ -517,8 +619,19 @@ func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Durat
 			s.mu.Unlock()
 			platErr := plat.Close()
 			if platErr != nil {
-				// Outcome 3: Platform.Close failed. Call Close(false) in reverse
-				// open order, retain backing memory and mounts, and return joined errors.
+				// Outcome 3: Platform.Close failed. Flush dirty hostfs metadata,
+				// call Close(false) in reverse open order, retain backing memory
+				// and mounts, and return joined errors.
+				s.mu.Lock()
+				wss := slices.Clone(s.workspaces)
+				s.mu.Unlock()
+				for _, ws := range wss {
+					if ws != nil {
+						if syncErr := ws.Sync(); syncErr != nil {
+							errs = append(errs, syncErr)
+						}
+					}
+				}
 				extErr := s.closeBoundExtensions(false)
 				s.mu.Lock()
 				s.closed = true
@@ -526,7 +639,8 @@ func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Durat
 				s.closeErr = errors.Join(append(errs, platErr, extErr)...)
 				err := s.closeErr
 				s.mu.Unlock()
-				close(done)
+				attempt.err = err
+				close(attempt.done)
 				return err
 			}
 			s.mu.Lock()
@@ -584,6 +698,7 @@ func (s *Sandbox) closeWithExtensions(done chan struct{}, stopTimeout time.Durat
 	s.closeErr = errors.Join(errs...)
 	err := s.closeErr
 	s.mu.Unlock()
-	close(done)
+	attempt.err = err
+	close(attempt.done)
 	return err
 }

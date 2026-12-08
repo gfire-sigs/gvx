@@ -609,7 +609,7 @@ func statHandle(handle windows.Handle) (hostInfo, error) {
 		info.size = int64(uint64(bhfi.FileSizeHigh)<<32 | uint64(bhfi.FileSizeLow))
 		info.blocks = (info.size + 511) / 512
 	}
-	if bhfi.FileAttributes&windows.FILE_ATTRIBUTE_READONLY != 0 {
+	if kind != hostKindDir && bhfi.FileAttributes&windows.FILE_ATTRIBUTE_READONLY != 0 {
 		info.perm &^= 0o222
 	}
 	info.fid, info.fidOK = fileIdentity(handle, bhfi)

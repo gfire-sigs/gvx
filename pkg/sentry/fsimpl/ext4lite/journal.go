@@ -21,8 +21,9 @@ package ext4lite
 // file makes them durable too.
 //
 // Only metadata goes through the log. When a transaction makes new blocks
-// reachable, the flush first flushes the file data, as the ordered mode of ext4
-// does. A transaction that frees a block that an earlier transaction of the same
+// reachable, the flush first puts a barrier behind the file data, so that the
+// data reaches stable storage before the transaction, as the ordered mode of
+// ext4 requires. A transaction that frees a block that an earlier transaction of the same
 // log holds writes a revoke record, or a replay would write the old metadata over
 // new file data. The log is linear. When it is full, the journal flushes the home
 // blocks and starts again with a higher sequence number.
@@ -420,9 +421,11 @@ func (v *volume) resetLog() error {
 }
 
 // commitTxn writes the images and the revoke records as one transaction and
-// flushes the host file. When barrier is true, it first flushes the file data
-// that the guest wrote, so that a new block never becomes reachable before its
-// data is durable. The caller holds flushMu.
+// flushes the host file. When barrier is true, it first puts a barrier behind
+// the file data that the guest wrote, so that a new block never becomes
+// reachable before its data is on stable storage. The flush after the
+// transaction makes the data and the transaction durable together. The caller
+// holds flushMu.
 func (v *volume) commitTxn(images []blockWrite, revokes []uint64, barrier bool) error {
 	j := v.j
 	need := txnBlocks(len(images), len(revokes))
@@ -435,10 +438,11 @@ func (v *volume) commitTxn(images []blockWrite, revokes []uint64, barrier bool) 
 		}
 	}
 	if barrier {
-		if err := v.hf.Sync(); err != nil {
+		// The barrier does not make the home blocks durable, so j.unsynced
+		// keeps its value until the flush below.
+		if err := barrierHost(v.hf); err != nil {
 			return hostError(err)
 		}
-		j.unsynced = false
 	}
 	txn := encodeTxn(j.seq, v.fsUUID(), images, revokes, v.now().Unix())
 	if err := v.writeLog(j, j.head, txn.buf); err != nil {
