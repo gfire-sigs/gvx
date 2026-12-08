@@ -32,7 +32,9 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 	cases := []struct {
 		name      string
 		tags      string
+		linux     bool // the case needs a Linux host
 		wantLines []string
+		notWant   []string
 	}{
 		{
 			name: "default no tags",
@@ -58,15 +60,52 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			tags: "ext_all",
 			wantLines: []string{
 				"rungvx ",
-				"build options: cgo=0 tags=ext_all extensions=gpu",
+				"build options: cgo=0 tags=ext_all extensions=gpu\n",
 				"spi: 2",
 				"extension gpu: modes=venus,virgl",
+			},
+			notWant: []string{"extension nvproxy"},
+		},
+		{
+			name: "ext_nvproxy tag without nvproxy",
+			tags: "ext_nvproxy",
+			wantLines: []string{
+				"rungvx ",
+				"build options: cgo=0 tags=ext_nvproxy extensions=none",
+				"spi: 2",
+			},
+			notWant: []string{"extension nvproxy"},
+		},
+		{
+			name:  "ext_nvproxy and nvproxy tags",
+			tags:  "ext_nvproxy,nvproxy",
+			linux: true,
+			wantLines: []string{
+				"rungvx ",
+				"build options: cgo=0 tags=ext_nvproxy,nvproxy extensions=nvproxy",
+				"spi: 2",
+				"extension nvproxy: devices=nvidia",
+			},
+		},
+		{
+			name:  "ext_all and nvproxy tags",
+			tags:  "ext_all,nvproxy",
+			linux: true,
+			wantLines: []string{
+				"rungvx ",
+				"build options: cgo=0 tags=ext_all,nvproxy extensions=gpu,nvproxy",
+				"spi: 2",
+				"extension gpu: modes=venus,virgl",
+				"extension nvproxy: devices=nvidia",
 			},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.linux && runtime.GOOS != "linux" {
+				t.Skip("needs a Linux host")
+			}
 			bin := filepath.Join(tmp, strings.ReplaceAll(tc.name, " ", "_")+extSuffix)
 			args := []string{"build", "-o", bin}
 			if tc.tags != "" {
@@ -87,6 +126,11 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			for _, want := range tc.wantLines {
 				if !strings.Contains(text, want) {
 					t.Fatalf("output =\n%s\nmissing %q", text, want)
+				}
+			}
+			for _, bad := range tc.notWant {
+				if strings.Contains(text, bad) {
+					t.Fatalf("output =\n%s\nhas %q", text, bad)
 				}
 			}
 		})

@@ -58,6 +58,12 @@ type Options struct {
 
 	// If UseDevGofer is true, open device files via gofer.
 	UseDevGofer bool
+
+	// DeviceFileMinors, when non-nil, names the /dev/nvidia<N> minors whose
+	// device files devtmpfs creates, along with /dev/nvidiactl and
+	// /dev/nvidia-uvm (and /dev/nvidia-uvm-tools with CapProfiling). Nil
+	// leaves device file creation to the caller.
+	DeviceFileMinors []uint32
 }
 
 // Register registers all devices implemented by this package, and specified by
@@ -101,6 +107,8 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		nvp.regularDevs[minor] = dev
 		if err := vfsObj.RegisterDevice(vfs.CharDevice, nvgpu.NV_MAJOR_DEVICE_NUMBER, minor, dev, &vfs.RegisterDeviceOptions{
 			GroupName: "nvidia",
+			Pathname:  opts.regularDevicePathname(minor),
+			FilePerms: 0666,
 		}); err != nil {
 			return nil, err
 		}
@@ -110,6 +118,8 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		minor: nvgpu.NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE,
 	}, &vfs.RegisterDeviceOptions{
 		GroupName: "nvidiactl",
+		Pathname:  opts.devicePathname("nvidiactl"),
+		FilePerms: 0666,
 	}); err != nil {
 		return nil, err
 	}
@@ -123,6 +133,8 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		nvp: nvp,
 	}, &vfs.RegisterDeviceOptions{
 		GroupName: "nvidia-uvm",
+		Pathname:  opts.devicePathname("nvidia-uvm"),
+		FilePerms: 0666,
 	}); err != nil {
 		return nil, err
 	}
@@ -131,6 +143,8 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 			nvp: nvp,
 		}, &vfs.RegisterDeviceOptions{
 			GroupName: "nvidia-uvm",
+			Pathname:  opts.devicePathname("nvidia-uvm-tools"),
+			FilePerms: 0666,
 		}); err != nil {
 			return nil, err
 		}
@@ -324,10 +338,45 @@ func openHostDevFile(ctx context.Context, relpath string, useDevGofer bool, open
 		return int32(hostFD), containerName, nil
 	}
 	abspath := filepath.Join("/dev", relpath)
-	hostFD, err := unix.Openat(-1, abspath, int(openFlags&unix.O_ACCMODE|unix.O_NOFOLLOW), 0)
+	hostFD, err := openHostDev(relpath, openFlags)
 	if err != nil {
 		ctx.Warningf("nvproxy: failed to open host %s: %v", abspath, err)
 		return -1, "", err
 	}
 	return int32(hostFD), "", nil
+}
+
+// HostDevDirFD, when non-negative, is a descriptor of the host /dev directory.
+// Without a device gofer, host device files are then opened relative to it,
+// so an embedder that confines opens to pinned directory descriptors can
+// still serve them. Set it before Register; it is never closed here.
+var HostDevDirFD = -1
+
+// openHostDev opens the host device file /dev/relpath.
+func openHostDev(relpath string, openFlags uint32) (int, error) {
+	flags := int(openFlags&unix.O_ACCMODE | unix.O_NOFOLLOW | unix.O_CLOEXEC)
+	if HostDevDirFD >= 0 {
+		return unix.Openat(HostDevDirFD, relpath, flags, 0)
+	}
+	return unix.Openat(-1, filepath.Join("/dev", relpath), flags, 0)
+}
+
+// devicePathname returns the devtmpfs pathname for name when opts asks for
+// device files, else "".
+func (opts *Options) devicePathname(name string) string {
+	if opts.DeviceFileMinors == nil {
+		return ""
+	}
+	return name
+}
+
+// regularDevicePathname returns the devtmpfs pathname of /dev/nvidia<minor>
+// when opts lists that minor, else "".
+func (opts *Options) regularDevicePathname(minor uint32) string {
+	for _, m := range opts.DeviceFileMinors {
+		if m == minor {
+			return fmt.Sprintf("nvidia%d", minor)
+		}
+	}
+	return ""
 }

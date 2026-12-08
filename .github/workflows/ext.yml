@@ -1,8 +1,8 @@
 name: ext
 
 # Builds, vets, and tests the nested Go extension submodule (ext/go.mod) with
-# compile-time build tags (-tags ext_gpu and -tags ext_all), independently from
-# the pure-Go core CI pipeline.
+# compile-time build tags (-tags ext_gpu, -tags ext_all, and on Linux
+# -tags ext_all,nvproxy), independently from the pure-Go core CI pipeline.
 on:
   push:
     branches: [main]
@@ -14,6 +14,7 @@ on:
       - "pkg/sentry/fsimpl/sys/**"
       - "pkg/sentry/vfs/**"
       - "pkg/sentry/memmap/**"
+      - "pkg/sentry/devices/nvproxy/**"
       - "scripts/repro-build.sh"
       - "scripts/slim-build.sh"
       - "UPSTREAM_COMMIT"
@@ -27,6 +28,7 @@ on:
       - "pkg/sentry/fsimpl/sys/**"
       - "pkg/sentry/vfs/**"
       - "pkg/sentry/memmap/**"
+      - "pkg/sentry/devices/nvproxy/**"
       - "scripts/repro-build.sh"
       - "scripts/slim-build.sh"
       - "UPSTREAM_COMMIT"
@@ -66,6 +68,7 @@ jobs:
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build ./...
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build -tags ext_gpu ./...
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build -tags ext_all ./...
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build -tags ext_all,nvproxy ./...
             echo "::endgroup::"
           done
       - name: Vet ext across all target platforms
@@ -73,6 +76,7 @@ jobs:
           for target in linux/amd64 linux/arm64 darwin/arm64 windows/amd64 windows/arm64; do
             echo "::group::vet ext $target"
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext vet -tags ext_all ./...
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext vet -tags ext_all,nvproxy ./...
             echo "::endgroup::"
           done
       - name: Verify deterministic ext repro build and nginx-style version output
@@ -87,6 +91,11 @@ jobs:
           grep -q "build options: cgo=0 tags=ext_gpu extensions=gpu" /tmp/ext-version.txt
           grep -q "spi: 2" /tmp/ext-version.txt
           grep -q "extension gpu: modes=venus,virgl" /tmp/ext-version.txt
+
+          GVX_BUILD_TAGS=ext_all,nvproxy ./scripts/repro-build.sh /tmp/rungvx-ext-nvproxy ./ext/cmd/rungvx
+          /tmp/rungvx-ext-nvproxy version -V | tee /tmp/ext-nvproxy-version.txt
+          grep -q "build options: cgo=0 tags=ext_all,nvproxy extensions=gpu,nvproxy" /tmp/ext-nvproxy-version.txt
+          grep -q "extension nvproxy: devices=nvidia" /tmp/ext-nvproxy-version.txt
 
           ./scripts/repro-build.sh /tmp/rungvx-pure ./cmd/rungvx
           /tmp/rungvx-pure version -V | tee /tmp/pure-version.txt
