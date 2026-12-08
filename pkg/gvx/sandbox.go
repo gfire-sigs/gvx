@@ -1005,7 +1005,7 @@ func (s *Sandbox) Close() error {
 		s.mu.Unlock()
 		return s.closeWithExtensions(attempt, stopTimeout)
 	}
-	// A Run in progress owns the kernel, the MemoryFile, and io_uring until it
+	// A Run in progress owns the kernel and the MemoryFile until it
 	// returns. Stop it first; on timeout keep every resource so a second
 	// Close can retry and join the same stop.
 	if s.runStarted {
