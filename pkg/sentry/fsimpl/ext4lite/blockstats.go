@@ -62,6 +62,15 @@ func (c *countedFile) Sync() error {
 	return err
 }
 
+// Barrier implements hostBarrier. It counts as a flush, because the host gets
+// a flush request on every operating system.
+func (c *countedFile) Barrier() error {
+	r := c.stats.Begin()
+	err := barrierHost(c.hostFile)
+	c.stats.End(blockdev.Flush, r, 0)
+	return err
+}
+
 // Truncate implements hostFile. A shrink releases the tail on the host volume,
 // as a discard releases a range on a disk. A call that does not shrink the file
 // moves no data and does not count.

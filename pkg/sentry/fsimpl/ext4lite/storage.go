@@ -39,6 +39,11 @@ var nativeGrow = osNativeGrow
 // already-sized host file. Tests replace it to inject host disk-full errors.
 var nativeAllocateRange = osNativeAllocateRange
 
+// nativeBarrier orders the writes of the file around the call without a wait
+// for stable storage. It returns an error on a host that has no such call.
+// Tests replace it to observe the call or to inject a failure.
+var nativeBarrier = osNativeBarrier
+
 // nativePunch releases physical backing for [off, off+n) without changing the
 // file size. Tests replace it to observe or fault-inject punch calls.
 var nativePunch = osNativePunch
@@ -64,6 +69,10 @@ type osHostFile struct {
 
 	// punchDisabled becomes true when the host filesystem rejects hole punching.
 	punchDisabled atomic.Bool
+
+	// barrierDisabled becomes true when the host rejects the barrier call.
+	// Barrier then flushes the file.
+	barrierDisabled atomic.Bool
 
 	closeOnce sync.Once
 	closeErr  error
@@ -172,6 +181,20 @@ func (h *osHostFile) WriteAt(p []byte, off int64) (int, error) {
 
 // Sync flushes the file to stable storage.
 func (h *osHostFile) Sync() error {
+	return h.f.Sync()
+}
+
+// Barrier implements hostBarrier. A host without a barrier call, or a host
+// volume that rejects the call, gets a flush to stable storage, which gives the
+// same order. Any error of the native call turns the barrier off for this file,
+// so a failure costs speed and never the order.
+func (h *osHostFile) Barrier() error {
+	if !h.barrierDisabled.Load() {
+		if err := nativeBarrier(h.f); err == nil {
+			return nil
+		}
+		h.barrierDisabled.Store(true)
+	}
 	return h.f.Sync()
 }
 

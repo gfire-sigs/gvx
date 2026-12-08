@@ -152,6 +152,21 @@ func preallocate(fd uintptr, flags uint32, n int64) error {
 	}
 }
 
+// osNativeBarrier calls fcntl(F_BARRIERFSYNC). The call writes the file like
+// fsync and then sends a barrier to the drive: every write before the barrier
+// reaches stable storage before any write after it. The call does not wait for
+// the drive cache, which fcntl(F_FULLFSYNC) does.
+func osNativeBarrier(f *os.File) error {
+	fd := f.Fd()
+	defer runtime.KeepAlive(f)
+	for {
+		_, err := unix.FcntlInt(fd, unix.F_BARRIERFSYNC, 0)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
 // nativeUnsupported reports whether err means that the host volume does not
 // support preallocation.
 func nativeUnsupported(err error) bool {

@@ -232,8 +232,8 @@ func (vol *Volume) Close() error {
 	return vol.v.close()
 }
 
-// Sync writes every dirty metadata block in the required order and flushes the
-// host file.
+// Sync commits every dirty metadata block in the required order and makes the
+// changes before the call durable.
 func (vol *Volume) Sync() error {
 	return vol.v.sync()
 }
@@ -366,6 +366,12 @@ func (t *trackedFile) writeMeta(p []byte, off int64) (int, error) {
 func (t *trackedFile) Sync() error {
 	t.dataDirty.Store(false)
 	return t.hostFile.Sync()
+}
+
+// Barrier implements hostBarrier. The flag keeps its value, because the file
+// data is not durable before the next Sync.
+func (t *trackedFile) Barrier() error {
+	return barrierHost(t.hostFile)
 }
 
 // ReadAt implements io.ReaderAt. It returns the blocks of a failed home write

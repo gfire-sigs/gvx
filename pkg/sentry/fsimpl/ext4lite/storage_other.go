@@ -55,6 +55,12 @@ func availBytes(*os.File) (uint64, error) {
 	return 0, errors.ErrUnsupported
 }
 
+// osNativeBarrier reports that the host has no call that orders writes without
+// a flush to stable storage.
+func osNativeBarrier(*os.File) error {
+	return errors.ErrUnsupported
+}
+
 // osNativeGrow is never called, because platformTier is tierFallback. It
 // exists so that nativeGrow has a default value.
 func osNativeGrow(*os.File, int64, int64) error {
