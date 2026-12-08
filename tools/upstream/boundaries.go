@@ -794,6 +794,12 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{
+		pkg:       "pkg/sentry/kernel/futex",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/errors/linuxerr", "pkg/hostarch"},
+		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
+	},
+	{
 		pkg:       "pkg/sentry/kernel/shm",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/atomicbitops"},
@@ -891,7 +897,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/syscalls/linux",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/arch", "pkg/sentry/kernel", "pkg/sentry/limits", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/waiter"},
+		allowed:   []string{"pkg/abi/linux", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/arch", "pkg/sentry/kernel", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/waiter"},
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{
