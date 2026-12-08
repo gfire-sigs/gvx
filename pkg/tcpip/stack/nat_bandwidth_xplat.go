@@ -319,3 +319,35 @@ func (d *transportDemuxer) deliverNATPacketTo(ep TransportEndpoint, protos proto
 	}
 	ep.HandlePacket(id, pkt)
 }
+
+// reopenTimeWaitForDefaultHandler closes a lingering TIME_WAIT endpoint when a
+// valid bare TCP SYN arrives on a stack using a default transport handler (such
+// as a NAT TCP forwarder without a listening socket).
+func (n *nic) reopenTimeWaitForDefaultHandler(protocol tcpip.TransportProtocolNumber, id TransportEndpointID, pkt *PacketBuffer) {
+	if protocol != header.TCPProtocolNumber {
+		return
+	}
+	hdr := header.TCP(pkt.TransportHeader().Slice())
+	if len(hdr) < header.TCPMinimumSize {
+		return
+	}
+	flags := hdr.Flags()
+	if !flags.Contains(header.TCPFlagSyn) || flags.Contains(header.TCPFlagAck) || flags.Contains(header.TCPFlagRst) {
+		return
+	}
+	_, csumValid, ok := header.TCPValid(
+		hdr,
+		func() uint16 { return pkt.Data().Checksum() },
+		uint16(pkt.Data().Size()),
+		id.RemoteAddress,
+		id.LocalAddress,
+		pkt.RXChecksumValidated,
+	)
+	if !ok || !csumValid {
+		return
+	}
+	ep := n.stack.demux.findTransportEndpoint(pkt.NetworkProtocolNumber, protocol, id, pkt.NICID)
+	if tw, ok := ep.(interface{ ReopenTimeWaitForForwarder() bool }); ok {
+		tw.ReopenTimeWaitForForwarder()
+	}
+}
