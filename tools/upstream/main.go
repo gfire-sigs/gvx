@@ -1,7 +1,8 @@
 // Command upstream audits, retags, and synchronizes the gvx fork of google/gvisor.
 //
 // The modes follow SPEC section 2.3 where they touch upstream files: audit, retag, restore,
-// resolve, and sync. The modes index and doccheck tie the documentation to the work tree.
+// resolve, and sync. The modes index, doccheck, and versioncheck tie documentation and
+// release tags to the work tree.
 package main
 
 import (
@@ -16,7 +17,7 @@ import (
 	"time"
 )
 
-var errUnknownMode = errors.New("unsupported mode: must be audit, retag, restore, resolve, sync, index, or doccheck")
+var errUnknownMode = errors.New("unsupported mode: must be audit, retag, restore, resolve, sync, index, doccheck, or versioncheck")
 
 var errUnknownStrategy = errors.New("unsupported strategy: must be auto, git, or archive")
 
@@ -46,13 +47,14 @@ type options struct {
 	timeout              time.Duration
 	maxFindings          int
 	check                bool
+	tag                  string
 }
 
 func run(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("upstream", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var o options
-	fs.StringVar(&o.mode, "mode", "audit", "operation mode: audit, retag, restore, resolve, sync, index, or doccheck")
+	fs.StringVar(&o.mode, "mode", "audit", "operation mode: audit, retag, restore, resolve, sync, index, doccheck, or versioncheck")
 	fs.Float64Var(&o.maxRatio, "max-ratio", 0.05, "maximum allowed ratio of budgeted upstream files (0.05 is 5.0%)")
 	fs.BoolVar(&o.countFences, "count-fences", false, "charge Linux-only build fences against the budget (strictest reading of SPEC 2.2)")
 	fs.StringVar(&o.rootDir, "root", ".", "repository root directory")
@@ -70,6 +72,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs.DurationVar(&o.timeout, "timeout", 2*time.Minute, "network timeout for download, resolve, and sync modes")
 	fs.IntVar(&o.maxFindings, "max-findings", 60, "audit findings to print; 0 prints all (the exit status still counts all)")
 	fs.BoolVar(&o.check, "check", false, "with -mode=index, fail when the generated index differs from the work tree instead of writing it")
+	fs.StringVar(&o.tag, "tag", "", "with -mode=versioncheck, release tag to validate (empty checks history and dry-run next tags)")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
@@ -78,11 +81,18 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if o.check && o.mode != "index" {
 		return fmt.Errorf("-check applies to -mode=index only, not to -mode=%s", o.mode)
 	}
+	if o.tag != "" && o.mode != "versioncheck" {
+		return fmt.Errorf("-tag applies to -mode=versioncheck only, not to -mode=%s", o.mode)
+	}
 	switch o.mode {
 	case "index":
 		return indexMode(o.rootDir, o.check, stdout)
 	case "doccheck":
 		return docCheckMode(o.rootDir, stderr)
+	case "versioncheck":
+		ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+		defer cancel()
+		return versionCheckMode(ctx, o.rootDir, o.tag, stdout)
 	}
 
 	// The remaining modes rewrite or audit upstream files, so they need the allowlist.

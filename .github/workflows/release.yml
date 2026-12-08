@@ -15,7 +15,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [.github/workflows/release.yml, scripts/runtime-image/Dockerfile]
+    paths: [.github/workflows/release.yml, scripts/runtime-image/Dockerfile, tools/upstream/versioncheck.go, tools/upstream/versioncheck_test.go]
   workflow_dispatch:
 
 concurrency:
@@ -29,8 +29,32 @@ env:
   GOFLAGS: -mod=readonly
 
 jobs:
+  validate:
+    name: validate release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Validate release version rule
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            go run ./tools/upstream -mode=versioncheck -tag "$GITHUB_REF_NAME"
+          else
+            go run ./tools/upstream -mode=versioncheck
+            go test -race -count=1 ./tools/upstream/... -run 'TestValidateRelease|TestVersionCheck'
+          fi
+
   build:
     name: build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.arch_suffix }}
+    needs: [validate]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
@@ -125,6 +149,7 @@ jobs:
   # signature from this run.
   android:
     name: build android/arm64
+    needs: [validate]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -177,6 +202,7 @@ jobs:
   # repository variable GVX_CI_METAL is 1 (see diagnose.yml).
   gpu-renderer:
     name: build gpu-renderer darwin/arm64
+    needs: [validate]
     runs-on: macos-26
     timeout-minutes: 90
     steps:
@@ -227,6 +253,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - name: Download archives
         uses: actions/download-artifact@v8
         with:
@@ -285,7 +314,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           flags=()
-          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          case "$GITHUB_REF_NAME" in
+            *-*) flags+=(--prerelease) ;;
+            *)
+              latest=$(git tag -l 'v*' --sort=-v:refname | awk 'index($0, "-") == 0 && !found { print; found = 1 }')
+              if [ -n "$latest" ] && [ "$GITHUB_REF_NAME" != "$latest" ]; then
+                flags+=(--latest=false)
+              fi
+              ;;
+          esac
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
             --notes-file notes.md "${flags[@]}" dist/*
 
@@ -307,6 +344,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - name: Download the linux/amd64 archive
         uses: actions/download-artifact@v8
         with:
@@ -331,8 +371,16 @@ jobs:
           tags=(--tag "$image:dryrun")
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             tags=(--tag "$image:$GITHUB_REF_NAME")
-            # A tag with a hyphen is a pre-release and does not move latest.
-            case "$GITHUB_REF_NAME" in *-*) ;; *) tags+=(--tag "$image:latest") ;; esac
+            # A pre-release or an older re-run tag does not move latest.
+            case "$GITHUB_REF_NAME" in
+              *-*) ;;
+              *)
+                latest=$(git tag -l 'v*' --sort=-v:refname | awk 'index($0, "-") == 0 && !found { print; found = 1 }')
+                if [ -z "$latest" ] || [ "$GITHUB_REF_NAME" = "$latest" ]; then
+                  tags+=(--tag "$image:latest")
+                fi
+                ;;
+            esac
           fi
           {
             echo "CONTEXT=$CONTEXT"
