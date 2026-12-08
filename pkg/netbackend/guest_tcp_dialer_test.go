@@ -128,6 +128,87 @@ func TestGuestTCPDrainStopsWaitingWhenContextEnds(t *testing.T) {
 	})
 }
 
+func TestGuestTCPConnReadTranslatesEOFOnDrainAndPreservesPeerFIN(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d GuestTCPDialer
+
+		// Peer FIN while open returns io.EOF and leaves Done open.
+		peerStream := &blockingStream{release: make(chan struct{})}
+		peerConn := dialStream(t, &d, peerStream)
+		close(peerStream.release)
+		if n, err := peerConn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("Read on peer FIN = %d, %v; want 0, io.EOF", n, err)
+		}
+		select {
+		case <-peerConn.Done():
+			t.Fatal("Done closed on peer FIN while connection was still open")
+		default:
+		}
+		_ = peerConn.Close()
+		select {
+		case <-peerConn.Done():
+		default:
+			t.Fatal("Done did not close after Close")
+		}
+
+		// Local Drain unblocking a Read that returns io.EOF translates to net.ErrClosed.
+		drainStream := &blockingStream{release: make(chan struct{}), releaseOnClose: true}
+		drainConn := dialStream(t, &d, drainStream)
+		readErr := make(chan error, 1)
+		go func() {
+			_, err := drainConn.Read(make([]byte, 1))
+			readErr <- err
+		}()
+		synctest.Wait()
+		if err := d.Drain(t.Context()); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		if err := <-readErr; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Read unblocked by Drain = %v; want net.ErrClosed", err)
+		}
+		select {
+		case <-drainConn.Done():
+		default:
+			t.Fatal("Done did not close after Drain")
+		}
+		if err := drainConn.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("SetReadDeadline after Drain = %v; want net.ErrClosed", err)
+		}
+	})
+}
+
+func TestGuestTCPDrainTieWithCanceledContextKeepsDraining(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d GuestTCPDialer
+		s := &blockingStream{release: make(chan struct{})}
+		c := dialStream(t, &d, s)
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			_, _ = c.Read(make([]byte, 1))
+		}()
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		drained := make(chan error, 1)
+		go func() { drained <- d.Drain(ctx) }()
+		synctest.Wait()
+
+		// Release the call and cancel ctx together so select may pick ctx.Done().
+		close(s.release)
+		<-readDone
+		cancel()
+		if err := <-drained; err != nil {
+			t.Fatalf("Drain when calls reached 0 at cancel = %v; want nil", err)
+		}
+		// Because Drain returned nil, draining must remain set until Resume.
+		if _, err := d.dial(t.Context(), func(context.Context) (guestStream, error) { return &blockingStream{}, nil }); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("dial while drained = %v; want net.ErrClosed", err)
+		}
+		d.Resume()
+	})
+}
+
 // requireDrainWaits runs call, which waits until release closes, and fails t
 // when Drain returns before call does. It returns the error of call. Run it
 // in a synctest bubble.
@@ -167,9 +248,9 @@ func dialStream(t *testing.T, d *GuestTCPDialer, s *blockingStream) *GuestTCPCon
 // release closes, as a call that has not yet seen Close does. Close waits too
 // when blockClose is set.
 type blockingStream struct {
-	net.Conn
-	release    chan struct{}
-	blockClose bool
+	release        chan struct{}
+	blockClose     bool
+	releaseOnClose bool
 }
 
 func (s *blockingStream) Read([]byte) (int, error) {
@@ -188,8 +269,17 @@ func (s *blockingStream) CloseWrite() error {
 }
 
 func (s *blockingStream) Close() error {
+	if s.releaseOnClose {
+		close(s.release)
+	}
 	if s.blockClose {
 		<-s.release
 	}
 	return nil
 }
+
+func (s *blockingStream) LocalAddr() net.Addr              { return nil }
+func (s *blockingStream) RemoteAddr() net.Addr             { return nil }
+func (s *blockingStream) SetDeadline(time.Time) error      { return nil }
+func (s *blockingStream) SetReadDeadline(time.Time) error  { return nil }
+func (s *blockingStream) SetWriteDeadline(time.Time) error { return nil }

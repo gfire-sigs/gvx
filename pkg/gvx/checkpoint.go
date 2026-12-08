@@ -64,7 +64,7 @@ var ErrCheckpointNATTunnelActive = errors.New("gvx: a guest TCP relay did not dr
 // an open session. The checkpoint drain ends guest TCP relays only, so the
 // session relay still waits in a read on the guest Netstack. The checkpoint
 // fails and restores the prior pause state of the guest. The session ends
-// after `net.udp.idle_timeout` passes without a datagram.
+// after net.udp.idle_timeout passes without a datagram.
 var ErrCheckpointPublishedUDPActive = errors.New("gvx: a published UDP session is still open")
 
 // ErrCheckpointEphemeralVolume reports that checkpointing rejects sandboxes
@@ -801,6 +801,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
+	guestTCPDrained := false
 	defer func() {
 		if !paused {
 			return
@@ -835,6 +836,10 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 			}
 			k.Unpause()
 		}
+		if guestTCPDrained {
+			guestTCPDrained = false
+			s.guestTCP.Resume()
+		}
 		k.OnCheckpointAttempt(retErr)
 	}()
 	if err := k.ReceiveTaskStatesChecked(); err != nil {
@@ -843,15 +848,15 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}
-	if err := files.rewindAndTruncate(); err != nil {
-		return err
-	}
 
 	if !alreadyQuiesced {
 		for _, q := range quiescers {
 			q.QuiesceForSave()
 		}
 		quiescedHere = true
+	}
+	if s.hasOpenPublishedUDPSessions() {
+		return ErrCheckpointPublishedUDPActive
 	}
 	if len(rpcQuiescers) > 0 {
 		for _, q := range rpcQuiescers {
@@ -863,9 +868,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if err := s.guestTCP.Drain(ctx); err != nil {
 		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
 	}
-	defer s.guestTCP.Resume()
-	if s.hasOpenPublishedUDPSessions() {
-		return ErrCheckpointPublishedUDPActive
+	guestTCPDrained = true
+	if err := files.rewindAndTruncate(); err != nil {
+		return err
 	}
 	eth0 := s.snapshotEth0()
 
@@ -916,6 +921,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 
 	paused = false
+	guestTCPDrained = false
 	s.detachRPCMountsForStop()
 	s.checkpointStopped.Store(true)
 	s.mu.Lock()
@@ -1078,6 +1084,7 @@ func (s *Sandbox) checkpointStreamRun(
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
+	guestTCPDrained := false
 	resumeOrRestore := func(err error) error {
 		if !paused {
 			return err
@@ -1113,6 +1120,10 @@ func (s *Sandbox) checkpointStreamRun(
 			}
 			k.Unpause()
 		}
+		if guestTCPDrained {
+			guestTCPDrained = false
+			s.guestTCP.Resume()
+		}
 		k.OnCheckpointAttempt(err)
 		return err
 	}
@@ -1134,6 +1145,9 @@ func (s *Sandbox) checkpointStreamRun(
 		}
 		quiescedHere = true
 	}
+	if s.hasOpenPublishedUDPSessions() {
+		return ErrCheckpointPublishedUDPActive
+	}
 	if len(rpcQuiescers) > 0 {
 		for _, q := range rpcQuiescers {
 			q.QuiesceForSave()
@@ -1144,10 +1158,7 @@ func (s *Sandbox) checkpointStreamRun(
 	if err := s.guestTCP.Drain(ctx); err != nil {
 		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
 	}
-	defer s.guestTCP.Resume()
-	if s.hasOpenPublishedUDPSessions() {
-		return ErrCheckpointPublishedUDPActive
-	}
+	guestTCPDrained = true
 	eth0 := s.snapshotEth0()
 
 	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser
@@ -1193,9 +1204,6 @@ func (s *Sandbox) checkpointStreamRun(
 		s.ckptMu.Unlock()
 		opLocked = false
 		s.opMu.Unlock()
-		// The save ended, so admit dials again before the transfer. The
-		// deferred Resume repeats this and keeps the error paths covered.
-		s.guestTCP.Resume()
 		return streamFn(manifestBytes, stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
 	}
 
@@ -1204,6 +1212,7 @@ func (s *Sandbox) checkpointStreamRun(
 	streamErr := streamFn(manifestBytes, stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
 
 	paused = false
+	guestTCPDrained = false
 	s.detachRPCMountsForStop()
 	s.checkpointStopped.Store(true)
 	s.mu.Lock()

@@ -434,10 +434,10 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 	}
 
 	guestConn, remoteAddr, err := dialAddr(guestIP)
-	if err != nil && fallback && guestIP != "127.0.0.1" && ctx.Err() == nil && !netDialCanceled(err) {
+	if err != nil && fallback && guestIP != "127.0.0.1" && ctx.Err() == nil && !netDialCanceled(err) && !errors.Is(err, net.ErrClosed) {
 		if fbConn, fbAddr, fbErr := dialAddr("127.0.0.1"); fbErr == nil {
 			guestConn, remoteAddr, err = fbConn, fbAddr, nil
-		} else if netDialCanceled(fbErr) || control.IsCode(fbErr, control.CodeForbiddenByPolicy) {
+		} else if netDialCanceled(fbErr) || control.IsCode(fbErr, control.CodeForbiddenByPolicy) || errors.Is(fbErr, net.ErrClosed) {
 			err = fbErr
 		}
 	}
@@ -468,11 +468,26 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 		return err
 	}
 
+	rxCtx, cancelRX := context.WithCancel(flowCtx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-guestConn.Done():
+			cancelRX()
+		case <-rxCtx.Done():
+		}
+	}()
+	defer func() {
+		cancelRX()
+		<-watchDone
+	}()
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = s.bandwidth.Copy(flowCtx, netbackend.BandwidthRX, guestConn, stream.ChannelReader(flowCtx, control.ChannelGeneric))
+		_, _ = s.bandwidth.Copy(rxCtx, netbackend.BandwidthRX, guestConn, stream.ChannelReader(rxCtx, control.ChannelGeneric))
 		_ = guestConn.CloseWrite()
 	}()
 	go func() {

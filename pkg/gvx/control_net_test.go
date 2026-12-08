@@ -181,16 +181,121 @@ func TestNetDialRefusedByCheckpointDrainIsBusy(t *testing.T) {
 	if err := rs.sb.guestTCP.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	tunnel, err := rs.client.OpenStream(ctx, control.MethodNetDial, control.NetDialRequest{GuestIP: "127.0.0.1", GuestPort: 18084})
+	for _, req := range []control.NetDialRequest{
+		{GuestIP: "127.0.0.1", GuestPort: 18084},
+		{GuestIP: "", GuestPort: 18084},
+	} {
+		tunnel, err := rs.client.OpenStream(ctx, control.MethodNetDial, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tunnel.WaitResponse(ctx, nil); !control.IsCode(err, control.CodeBusy) {
+			tunnel.Close()
+			t.Fatalf("net.dial(%q) during a checkpoint drain = %v; want BUSY", req.GuestIP, err)
+		}
+		tunnel.Close()
+	}
+	rs.sb.guestTCP.Resume()
+	dialGuestEcho(ctx, t, rs.client, guestStack(rs.sb), 18084)
+}
+
+// TestCheckpointStreamLeaveRunningExitDoesNotClobberLaterDrain verifies that
+// once a leave-running CheckpointStream unlocks ckptMu to transfer its bundle,
+// finishing the transfer does not call guestTCP.Resume and clear a subsequent
+// checkpoint's drain.
+func TestCheckpointStreamLeaveRunningExitDoesNotClobberLaterDrain(t *testing.T) {
+	cacheDir, regURL, imgRef := buildControlTestImage(t)
+	rs := startControlTestSandbox(t, Config{
+		Name:            "net-dial-ckpt-stream-race",
+		OCIImage:        imgRef,
+		OCICacheDir:     cacheDir,
+		RegistryBaseURL: regURL,
+		NetworkMode:     NetModeNAT,
+	})
+	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	inStream := make(chan struct{})
+	releaseStream := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- rs.sb.checkpointStreamRun(ctx, CheckpointOptions{LeaveRunning: true}, func(_, _, _, _ []byte) error {
+			close(inStream)
+			<-releaseStream
+			return nil
+		})
+	}()
+	select {
+	case <-inStream:
+	case err := <-done:
+		t.Fatalf("checkpointStreamRun returned early: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for streamFn: %v", ctx.Err())
+	}
+
+	// Simulate a second checkpoint entering its drain while the first still transfers.
+	if err := rs.sb.guestTCP.Drain(ctx); err != nil {
+		close(releaseStream)
+		<-done
+		t.Fatalf("second Drain: %v", err)
+	}
+	defer rs.sb.guestTCP.Resume()
+
+	// Let the first checkpoint stream return completely.
+	close(releaseStream)
+	if err := <-done; err != nil {
+		t.Fatalf("checkpointStreamRun: %v", err)
+	}
+
+	// The second drain must still hold: net.dial must fail with BUSY.
+	tunnel, err := rs.client.OpenStream(ctx, control.MethodNetDial, control.NetDialRequest{GuestIP: "127.0.0.1", GuestPort: 18087})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tunnel.Close()
 	if err := tunnel.WaitResponse(ctx, nil); !control.IsCode(err, control.CodeBusy) {
-		t.Fatalf("net.dial during a checkpoint drain = %v; want BUSY", err)
+		t.Fatalf("net.dial while second drain is active = %v; want BUSY", err)
 	}
-	rs.sb.guestTCP.Resume()
-	dialGuestEcho(ctx, t, rs.client, guestStack(rs.sb), 18084)
+}
+
+// TestCheckpointShapedNetDialDoesNotStallSubsequentRX verifies that draining a
+// net.dial tunnel parked in the shared RX bandwidth shaper cancels its RX pump
+// immediately so a follow-up tunnel is not delayed behind the drained bytes.
+func TestCheckpointShapedNetDialDoesNotStallSubsequentRX(t *testing.T) {
+	cacheDir, regURL, imgRef := buildControlTestImage(t)
+	rs := startControlTestSandbox(t, Config{
+		Name:             "net-dial-shaped-rx",
+		OCIImage:         imgRef,
+		OCICacheDir:      cacheDir,
+		RegistryBaseURL:  regURL,
+		NetworkMode:      NetModeNAT,
+		CheckpointDir:    t.TempDir(),
+		NetworkBandwidth: netbackend.BandwidthRates{RXBPS: 8000},
+	})
+	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	st := guestStack(rs.sb)
+
+	tunnel1, guest1 := dialGuestEcho(ctx, t, rs.client, st, 18088)
+	holdWriteInShaper(ctx, t, tunnel1, guest1)
+
+	if err := rs.sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: true}); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	tunnel2, guest2 := dialGuestEcho(ctx, t, rs.client, st, 18089)
+	if err := tunnel2.WriteData(ctx, control.ChannelGeneric, []byte("ok"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := guest2.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var got [2]byte
+	if _, err := io.ReadFull(guest2, got[:]); err != nil || string(got[:]) != "ok" {
+		t.Fatalf("guest2 RX after drained shaped tunnel = %q, %v; want ok", got, err)
+	}
 }
 
 func TestCheckpointGuestTCPDrainTimeoutIsBusy(t *testing.T) {
@@ -300,7 +405,6 @@ func checkpointWithin(ctx context.Context, t *testing.T, sb *Sandbox, unblock fu
 	go func() { done <- sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: true}) }()
 	select {
 	case err := <-done:
-		t.Logf("Checkpoint returned after %v", time.Since(start))
 		if err != nil {
 			t.Fatalf("Checkpoint: %v", err)
 		}

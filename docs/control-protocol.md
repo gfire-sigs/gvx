@@ -136,7 +136,7 @@ Failed RPCs return a `ProtoError` carrying `code`, `message`, optional Linux `er
 | `UNSUPPORTED` | `1` | Unavailable on the active host OS, transport, or configuration (such as checkpointing an ephemeral `ext4lite` volume). |
 | `ALREADY_PAUSED` / `NOT_PAUSED` | `1` | Sandbox pause state disagrees with the request (paused sandboxes also reject `exec.start`). |
 | `NOT_FOUND` / `ALREADY_EXISTS` | `1` | Target PID, path, port, or mount is absent or conflicts with an existing entry. |
-| `BUSY` | `1` | Resource in use, an open published UDP session at checkpoint, or `net.dial` during the guest TCP drain of a checkpoint. |
+| `BUSY` | `1` | Resource in use, an open published UDP session at checkpoint, a guest TCP drain that does not finish before checkpoint cancellation, or `net.dial` during the guest TCP drain of a checkpoint. |
 | `LIMIT_EXCEEDED` | `1` | Concurrency or resource ceiling exceeded (such as shrinking memory below usage without `--force-memory`). |
 | `EXEC_ACTIVE` | `1` | Active `exec` sessions block checkpointing without `--force`. |
 | `SANDBOX_EXITING` | `1` | Sandbox is terminating and accepts no new streams. |

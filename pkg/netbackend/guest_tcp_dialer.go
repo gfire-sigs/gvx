@@ -16,11 +16,14 @@ package netbackend
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"slices"
 	"sync"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
@@ -66,7 +69,7 @@ func (d *GuestTCPDialer) Dial(ctx context.Context, s *stack.Stack, addr tcpip.Fu
 func (d *GuestTCPDialer) dial(ctx context.Context, connect func(context.Context) (guestStream, error)) (*GuestTCPConn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := &GuestTCPConn{dialer: d, cancelDial: cancel}
+	c := &GuestTCPConn{dialer: d, cancelDial: cancel, done: make(chan struct{})}
 	d.mu.Lock()
 	if d.draining {
 		d.mu.Unlock()
@@ -84,9 +87,13 @@ func (d *GuestTCPDialer) dial(ctx context.Context, connect func(context.Context)
 	c.mu.Lock()
 	ended := c.ended
 	if err == nil && !ended {
-		c.guestStream = conn
+		c.stream = conn
+		c.localAddr = conn.LocalAddr()
+		c.remoteAddr = conn.RemoteAddr()
+	} else if !ended {
+		c.ended = true
+		close(c.done)
 	}
-	c.ended = ended || err != nil
 	c.mu.Unlock()
 	if err == nil && !ended {
 		return c, nil
@@ -104,7 +111,9 @@ func (d *GuestTCPDialer) dial(ctx context.Context, connect func(context.Context)
 // Drain ends every connection of d and refuses new dials. It returns nil once
 // no dial and no connection call is in flight, and d refuses dials until
 // Resume. When ctx ends first, Drain accepts dials again and returns an error
-// that wraps the cause of ctx. The calls still in flight keep running.
+// that wraps the cause of ctx. The calls still in flight keep running. Callers
+// must serialize Drain and Resume calls; Sandbox.Checkpoint enforces this via
+// ckptMu.
 func (d *GuestTCPDialer) Drain(ctx context.Context) error {
 	d.mu.Lock()
 	d.draining = true
@@ -129,6 +138,10 @@ func (d *GuestTCPDialer) Drain(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 	d.mu.Lock()
+	if d.calls == 0 {
+		d.mu.Unlock()
+		return nil
+	}
 	d.draining = false
 	calls := d.calls
 	d.mu.Unlock()
@@ -160,13 +173,30 @@ func (d *GuestTCPDialer) forget(c *GuestTCPConn) {
 }
 
 // GuestTCPConn is a connection of a GuestTCPDialer. Read, Write, CloseWrite,
-// and Close count as calls for Drain, and fail with net.ErrClosed after Close.
+// Close, and deadline setters count as calls for Drain, and fail with
+// net.ErrClosed after Close.
 type GuestTCPConn struct {
-	guestStream
+	stream     guestStream
+	localAddr  net.Addr
+	remoteAddr net.Addr
 	dialer     *GuestTCPDialer
 	cancelDial context.CancelFunc
+	done       chan struct{}
 	mu         sync.Mutex
 	ended      bool // +checklocks:mu
+}
+
+var _ net.Conn = (*GuestTCPConn)(nil)
+
+// Done returns a channel that closes when c is closed or drained.
+func (c *GuestTCPConn) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *GuestTCPConn) isEnded() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ended
 }
 
 // enter admits one call until c ends, and ends c when end is set. The caller
@@ -177,21 +207,32 @@ func (c *GuestTCPConn) enter(end bool) (guestStream, bool) {
 	if c.ended {
 		return nil, false
 	}
-	c.ended = end
+	if end {
+		c.ended = true
+		if c.done != nil {
+			close(c.done)
+		}
+	}
 	c.dialer.mu.Lock()
 	c.dialer.calls++
 	c.dialer.mu.Unlock()
-	return c.guestStream, true
+	return c.stream, true
 }
 
-// Read implements net.Conn.Read.
+// Read implements net.Conn.Read. When a local Close or Drain unblocks a
+// gonet.TCPConn.Read, gonet returns io.EOF; Read translates that to
+// net.ErrClosed so relay loops abort rather than treating it as a peer FIN.
 func (c *GuestTCPConn) Read(p []byte) (int, error) {
 	conn, ok := c.enter(false)
 	if !ok {
 		return 0, net.ErrClosed
 	}
 	defer c.dialer.exit()
-	return conn.Read(p)
+	n, err := conn.Read(p)
+	if n == 0 && errors.Is(err, io.EOF) && c.isEnded() {
+		return 0, net.ErrClosed
+	}
+	return n, err
 }
 
 // Write implements net.Conn.Write.
@@ -202,6 +243,46 @@ func (c *GuestTCPConn) Write(p []byte) (int, error) {
 	}
 	defer c.dialer.exit()
 	return conn.Write(p)
+}
+
+// LocalAddr implements net.Conn.LocalAddr.
+func (c *GuestTCPConn) LocalAddr() net.Addr {
+	return c.localAddr
+}
+
+// RemoteAddr implements net.Conn.RemoteAddr.
+func (c *GuestTCPConn) RemoteAddr() net.Addr {
+	return c.remoteAddr
+}
+
+// SetDeadline implements net.Conn.SetDeadline.
+func (c *GuestTCPConn) SetDeadline(t time.Time) error {
+	conn, ok := c.enter(false)
+	if !ok {
+		return net.ErrClosed
+	}
+	defer c.dialer.exit()
+	return conn.SetDeadline(t)
+}
+
+// SetReadDeadline implements net.Conn.SetReadDeadline.
+func (c *GuestTCPConn) SetReadDeadline(t time.Time) error {
+	conn, ok := c.enter(false)
+	if !ok {
+		return net.ErrClosed
+	}
+	defer c.dialer.exit()
+	return conn.SetReadDeadline(t)
+}
+
+// SetWriteDeadline implements net.Conn.SetWriteDeadline.
+func (c *GuestTCPConn) SetWriteDeadline(t time.Time) error {
+	conn, ok := c.enter(false)
+	if !ok {
+		return net.ErrClosed
+	}
+	defer c.dialer.exit()
+	return conn.SetWriteDeadline(t)
 }
 
 // CloseWrite half-closes the connection.

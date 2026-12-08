@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -291,21 +292,44 @@ func TestCheckpointEndsIdlePublishedTCPConnection(t *testing.T) {
 
 // TestCheckpointFailsWithIdlePublishedUDPSession records a limit of the
 // checkpoint drain. The drain ends guest TCP relays only, so Checkpoint
-// refuses while a published UDP session is open.
+// refuses while a published UDP session is open, leaves prior checkpoint files
+// and open TCP tunnels intact, returns BUSY over control RPC, and succeeds
+// after net.udp.idle_timeout expires.
 func TestCheckpointFailsWithIdlePublishedUDPSession(t *testing.T) {
 	cacheDir, regURL, imgRef := buildControlTestImage(t)
+	ckptDir := t.TempDir()
+	tv, err := (tuning.Values{}).WithDuration(tuning.UDPIdleTimeout, 300*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WithDuration: %v", err)
+	}
 	rs := startControlTestSandbox(t, Config{
 		Name:            "pf-udp-ckpt",
 		OCIImage:        imgRef,
 		OCICacheDir:     cacheDir,
 		RegistryBaseURL: regURL,
 		NetworkMode:     NetModeNAT,
-		CheckpointDir:   t.TempDir(),
+		CheckpointDir:   ckptDir,
+		Tuning:          tv,
 		PortForwards:    []PortForward{{GuestPort: 18092, Protocol: "udp", BindAddress: "127.0.0.1"}},
 	})
 	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+
+	// Seed a valid prior checkpoint bundle to verify a refused checkpoint does
+	// not truncate or corrupt existing files.
+	if err := rs.sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: true}); err != nil {
+		t.Fatalf("initial Checkpoint: %v", err)
+	}
+	manifestPath := filepath.Join(ckptDir, checkpointManifestFileName)
+	wantManifest, err := os.ReadFile(manifestPath)
+	if err != nil || len(wantManifest) == 0 {
+		t.Fatalf("read initial manifest: %d bytes, %v", len(wantManifest), err)
+	}
+
+	// Open a live net.dial TCP tunnel that must remain open when Checkpoint refuses.
+	tunnel, tcpGuest := dialGuestEcho(ctx, t, rs.client, guestStack(rs.sb), 18093)
+
 	p := rs.sb.PublishedPorts()[0]
 	guest, err := gonet.DialUDP(guestStack(rs.sb), &tcpip.FullAddress{Port: p.GuestPort}, nil, ipv4.ProtocolNumber)
 	if err != nil {
@@ -336,5 +360,44 @@ func TestCheckpointFailsWithIdlePublishedUDPSession(t *testing.T) {
 	if !errors.Is(err, ErrCheckpointPublishedUDPActive) {
 		t.Fatalf("Checkpoint with an idle published UDP session = %v; want %v. Update docs/components/sandbox.md when the drain covers published UDP", err, ErrCheckpointPublishedUDPActive)
 	}
+
+	// Prior checkpoint bundle must remain intact.
+	gotManifest, err := os.ReadFile(manifestPath)
+	if err != nil || string(gotManifest) != string(wantManifest) {
+		t.Fatalf("manifest after refused Checkpoint changed or truncated (len=%d, want %d, err=%v)", len(gotManifest), len(wantManifest), err)
+	}
+
+	// Existing TCP tunnel must still be alive because UDP refusal precedes TCP drain.
+	if _, err := tcpGuest.Write([]byte("z")); err != nil {
+		t.Fatalf("tcpGuest.Write after UDP refusal: %v", err)
+	}
+	var tcpByte [1]byte
+	if _, err := io.ReadFull(tunnel.ChannelReader(ctx, control.ChannelGeneric), tcpByte[:]); err != nil || tcpByte[0] != 'z' {
+		t.Fatalf("tunnel read after UDP refusal = %q, %v; want z", tcpByte, err)
+	}
+
+	// Wire-level control checkpoint.stream must return BUSY while the UDP session is active.
 	exchange('y')
+	ckptStream, err := rs.client.OpenStream(ctx, control.MethodCheckpointStream, control.CheckpointStreamRequest{LeaveRunning: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ckptStream.WaitResponse(ctx, nil); !control.IsCode(err, control.CodeBusy) {
+		ckptStream.Close()
+		t.Fatalf("checkpoint.stream with active UDP session = %v; want BUSY", err)
+	}
+	ckptStream.Close()
+
+	// After net.udp.idle_timeout expires without datagrams, Checkpoint succeeds.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err = rs.sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: true})
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrCheckpointPublishedUDPActive) || time.Now().After(deadline) {
+			t.Fatalf("Checkpoint after UDP idle timeout = %v; want nil", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

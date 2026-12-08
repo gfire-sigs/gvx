@@ -539,6 +539,10 @@ type PortForwarder struct {
 	// closes when the pause ends. PortForwarder.mu guards it.
 	resumed chan struct{}
 
+	// udpSessionsActive counts live runUDPSession goroutines until their
+	// guest Netstack endpoints have closed. Guarded by mu.
+	udpSessionsActive int
+
 	// Dynamic host loopback publishing state. dynMu serializes
 	// reconcileDynamicPorts calls (lock order: dynMu before mu); mu guards the
 	// fields below.
@@ -835,9 +839,13 @@ func (pf *PortForwarder) SetNATPolicy(policy *NATPolicy) {
 }
 
 // SetGuestTCPDialer shares the sandbox's guest TCP dialer with all port rules,
-// so that a checkpoint can drain published TCP connections. It has no effect
-// after the forwarder starts or closes.
+// so that a checkpoint can drain published TCP connections. Passing nil resets
+// the forwarder to a fresh internal dialer. It has no effect after the
+// forwarder starts or closes.
 func (pf *PortForwarder) SetGuestTCPDialer(d *GuestTCPDialer) {
+	if d == nil {
+		d = new(GuestTCPDialer)
+	}
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
 	if !pf.started && !pf.closed {
@@ -1158,6 +1166,10 @@ func (pf *PortForwarder) relayTCPClient(guestAddr tcpip.FullAddress, fallback bo
 		}
 	}()
 	for ctx.Err() == nil {
+		pf.waitResumed(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		var err error
 		if s := pf.targetStack(); s != nil {
 			guestConn, flowCtx, untrack, dialErr := pf.dialGuestTCP(ctx, s, guestAddr, fallback, client)
@@ -1166,7 +1178,19 @@ func (pf *PortForwarder) relayTCPClient(guestAddr tcpip.FullAddress, fallback bo
 				defer untrack()
 				defer func() { _ = guestConn.Close() }()
 				if flowCtx.Err() == nil {
-					relayBidirectional(flowCtx, quiescedStreamConn{Conn: guestConn, ctx: flowCtx, wait: pf.waitResumed}, hostConn, pf.bandwidth)
+					relayCtx, cancelRelay := context.WithCancel(flowCtx)
+					watchDone := make(chan struct{})
+					go func() {
+						defer close(watchDone)
+						select {
+						case <-guestConn.Done():
+							cancelRelay()
+						case <-relayCtx.Done():
+						}
+					}()
+					relayBidirectional(relayCtx, quiescedStreamConn{Conn: guestConn, ctx: relayCtx, wait: pf.waitResumed}, hostConn, pf.bandwidth)
+					cancelRelay()
+					<-watchDone
 				}
 				return
 			}
@@ -1315,8 +1339,6 @@ func (pf *PortForwarder) forwardUDPToGuest(b *boundUDPForward, sess *udpForwardS
 	var err error
 	if sess.ctx.Err() != nil {
 		err = net.ErrClosed
-	} else if shaper == nil {
-		_, err = sess.guest.Write(p)
 	} else {
 		_, err = pf.sendPublishedDatagram(b, sess, p)
 	}
@@ -1345,10 +1367,14 @@ func (pf *PortForwarder) sendPublishedDatagram(b *boundUDPForward, sess *udpForw
 
 // udpSession returns the session of client. It creates the session and its
 // reply goroutine on the first datagram. It returns nil when the forwarder is
-// closed, the rule is at its session limit, or the guest endpoint fails.
+// closed or quiesced for save, the rule is at its session limit, or the guest
+// endpoint fails.
 func (pf *PortForwarder) udpSession(b *boundUDPForward, client netip.AddrPort) *udpForwardSession {
+	pf.udpHandoff.RLock()
+	defer pf.udpHandoff.RUnlock()
+
 	pf.mu.Lock()
-	if pf.closed || b.closed || pf.stack == nil {
+	if pf.closed || b.closed || pf.stack == nil || pf.resumed != nil {
 		pf.mu.Unlock()
 		return nil
 	}
@@ -1379,45 +1405,33 @@ func (pf *PortForwarder) udpSession(b *boundUDPForward, client netip.AddrPort) *
 	if !allowed {
 		return nil
 	}
-	var ep tcpip.Endpoint
-	var guest *gonet.UDPConn
-	if pf.bandwidth == nil {
-		var err error
-		guest, err = gonet.DialUDP(s, nil, &target, ipv4.ProtocolNumber)
-		if err != nil {
-			untrack()
-			pf.log.Debug("netbackend: open guest UDP endpoint", "client", client, "error", err)
-			return nil
-		}
-	} else {
-		var wq waiter.Queue
-		var err tcpip.Error
-		ep, err = s.NewEndpoint(header.UDPProtocolNumber, ipv4.ProtocolNumber, &wq)
-		if err != nil {
-			untrack()
-			pf.log.Debug("netbackend: open guest UDP endpoint", "client", client, "error", err.String())
-			return nil
-		}
-		if err := ep.Connect(target); err != nil {
-			ep.Close()
-			untrack()
-			pf.log.Debug("netbackend: connect guest UDP endpoint", "client", client, "error", err.String())
-			return nil
-		}
-		guest = gonet.NewUDPConn(&wq, ep)
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(header.UDPProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		untrack()
+		pf.log.Debug("netbackend: open guest UDP endpoint", "client", client, "error", err.String())
+		return nil
 	}
+	if err := ep.Connect(target); err != nil {
+		ep.Close()
+		untrack()
+		pf.log.Debug("netbackend: connect guest UDP endpoint", "client", client, "error", err.String())
+		return nil
+	}
+	guest := gonet.NewUDPConn(&wq, ep)
 	sess := &udpForwardSession{client: client, guest: guest, ep: ep, ctx: flowCtx, clock: newActivityClock()}
 
 	// Only this rule's serveUDP goroutine inserts sessions, so the earlier
 	// lookup cannot race with another insert for the same key.
 	pf.mu.Lock()
-	if pf.closed || b.closed || pf.stack != s || b.rule != r || flowCtx.Err() != nil {
+	if pf.closed || b.closed || pf.stack != s || pf.resumed != nil || b.rule != r || flowCtx.Err() != nil {
 		pf.mu.Unlock()
 		untrack()
 		_ = guest.Close()
 		return nil
 	}
 	b.sessions[client] = sess
+	pf.udpSessionsActive++
 	pf.wg.Add(1)
 	pf.mu.Unlock()
 	go pf.runUDPSession(b, sess, untrack)
@@ -1440,6 +1454,9 @@ func (pf *PortForwarder) runUDPSession(b *boundUDPForward, sess *udpForwardSessi
 		}
 		pf.mu.Unlock()
 		sess.close()
+		pf.mu.Lock()
+		pf.udpSessionsActive--
+		pf.mu.Unlock()
 	}()
 	pf.mu.Lock()
 	udpIdle := pf.udpIdle
@@ -1459,12 +1476,15 @@ func (pf *PortForwarder) runUDPSession(b *boundUDPForward, sess *udpForwardSessi
 }
 
 // HasOpenUDPSessions reports whether any published UDP port still has a live
-// relay session in its table. A checkpoint refuses while one is open: the
-// relay waits in a read on the guest Netstack, and the state encoder cannot
-// save its channel waiter.
+// relay session or a closing session goroutine that has not yet released its
+// guest Netstack endpoint. A checkpoint refuses while one is open because the
+// state encoder cannot save a gonet channel waiter.
 func (pf *PortForwarder) HasOpenUDPSessions() bool {
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
+	if pf.udpSessionsActive > 0 {
+		return true
+	}
 	for _, b := range pf.udpList {
 		if len(b.sessions) > 0 {
 			return true
