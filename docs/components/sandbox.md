@@ -38,7 +38,7 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 9. `initNetstack` builds the Netstack and binds every host socket (`pkg/gvx/netstack.go`, `pkg/gvx/boot_net.go`).
 10. `createKernelMemoryFile` allocates the backing memory, and `attachChunkMemory` routes file chunks into it (`pkg/gvx/kernel_runner.go`, `pkg/gvx/chunkmemory.go`).
 11. `openCheckpointBundleFiles` runs when `Config.CheckpointDir` is set (`pkg/gvx/checkpoint.go`).
-12. `hostlockdown.Apply` seals the host process, and `SetThreadInit` binds new platform threads (`pkg/gvx/sandbox.go`, `pkg/hostlockdown`).
+12. `applyHostLockdown` runs `hostlockdown.Apply` (splicing deferred KVM `SYS_MMAP` traps on Linux), and `SetThreadInit` binds platform threads (`pkg/gvx/syscallfilter_linux.go`, `pkg/gvx/syscallfilter_other.go`, `pkg/hostlockdown`).
 
 ### 2.2 Lifecycle of a Fresh Sandbox: `Run`
 
@@ -143,9 +143,9 @@ This table maps each file in `pkg/gvx` to its role.
 | `unix_forward.go` | Guest Unix socket adapters, `dialGuestUnix`, boot-time forwards, and save-time drain. |
 | `rpcfs_local.go` | Restore `ServeMount` for `rungvx mount serve`, and local `rpcfs` client over a pre-opened `hostfs.Workspace`. |
 | `platform_systrap_linux.go`, `platform_systrap_native.go`, `platform_systrap_other.go` | `openSystrap` and `probeStub` for each host OS. |
-| `platform_kvm_linux.go`, `platform_kvm_other.go` | `openKVM`, `openKVMAuto`, `probeKVMInfo`, guest-VM detection governing `auto` KVM selection, and stubs for other hosts. |
+| `platform_kvm_linux.go`, `platform_kvm_other.go` | `openKVM` (deferred `SYS_MMAP` mode and unconfined full-mapping upgrade), `probeKVMInfo`, and stubs for other hosts. |
 | `cpu_profile.go` | `CPUProfile`, `ParseCPUProfile`, and `restrictToCPUProfile`, limiting CPU features reported to the guest. |
-| `syscallfilter_linux.go`, `syscallfilter_other.go` | Sentry Linux `seccomp` program and the no-op stub for other hosts. |
+| `syscallfilter_linux.go`, `syscallfilter_other.go` | `applyHostLockdown`, Linux `seccomp` program for Sentry with deferred `SYS_MMAP` trap handoff for KVM, and non-Linux lockdown dispatch. |
 | `seccomp_enforce_linux.go`, `seccomp_log_linux.go`, `cgo_linux.go`, `nocgo_linux.go` | Build constants: `seccompLogOnly` behind the `gvx_seccomp_log` tag and `cgoBuild` for the C runtime. |
 | `lockdown_bridge_other.go`, `lockdown_bridge_windows.go` | Post-lockdown file broker and thread binder. |
 | `stub_probe.go` | `ProbeStub`, which starts one `systrap` stub for `rungvx stub`. |

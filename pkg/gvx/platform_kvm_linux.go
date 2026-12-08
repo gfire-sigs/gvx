@@ -17,14 +17,8 @@
 package gvx
 
 import (
-	"bufio"
-	"bytes"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
-	"slices"
-	"strings"
 	"sync"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -36,14 +30,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/platform/kvm"
 )
 
-const (
-	kvmDevice         = "/dev/kvm"
-	cpuinfoPath       = "/proc/cpuinfo"
-	dmiIDDir          = "/sys/class/dmi/id"
-	sysHypervisorPath = "/sys/hypervisor/type"
-	dtCompatiblePath  = "/proc/device-tree/compatible"
-	maxProbeFileBytes = 4096
-)
+const kvmDevice = "/dev/kvm"
 
 type kvmInitState uint8
 
@@ -53,18 +40,16 @@ const (
 	kvmStateFailed
 )
 
-// sharedKVMState caches the process-wide KVM platform and host VM detection
-// result. The upstream KVM platform owns process-wide global state
-// (machinePool, globalOnce), so all KVM sandboxes in one process share one
-// instance. Explicit state tracking guarantees post-lockdown calls never open
-// host files and failed opens never poison ProbeSystemInfo.
+// sharedKVMState caches the process-wide KVM platform. The upstream KVM
+// platform owns process-wide global state (machinePool, globalOnce), so all
+// KVM sandboxes in one process share one instance. Explicit state tracking
+// guarantees post-lockdown calls never open host files and failed opens never
+// poison ProbeSystemInfo.
 var sharedKVMState struct {
-	mu           sync.Mutex
-	state        kvmInitState
-	plat         platform.Platform
-	err          error
-	guestVMKnown bool
-	guestVM      bool
+	mu    sync.Mutex
+	state kvmInitState
+	plat  *kvm.KVM
+	err   error
 }
 
 func kvmHostPrereqs() error {
@@ -77,35 +62,25 @@ func kvmHostPrereqs() error {
 	return nil
 }
 
-// hostIsGuestVM returns the cached bare-metal vs guest-VM classification.
-// When host lockdown is already active and no pre-lockdown probe ran, it
-// reports ok=false without opening any host files.
-func hostIsGuestVM() (guestVM bool, known bool) {
-	sharedKVMState.mu.Lock()
-	if sharedKVMState.guestVMKnown {
-		v := sharedKVMState.guestVM
-		sharedKVMState.mu.Unlock()
-		return v, true
-	}
-	sharedKVMState.mu.Unlock()
-
-	if hostlockdown.IsLockedDown() {
-		return false, false
-	}
-	v := isGuestVM(cpuinfoPath, dmiIDDir, sysHypervisorPath, dtCompatiblePath)
-	sharedKVMState.mu.Lock()
-	sharedKVMState.guestVM = v
-	sharedKVMState.guestVMKnown = true
-	sharedKVMState.mu.Unlock()
-	return v, true
-}
-
-func getOrInitSharedKVM() (platform.Platform, error) {
+func getOrInitSharedKVM(deferMmap bool) (platform.Platform, error) {
 	sharedKVMState.mu.Lock()
 	defer sharedKVMState.mu.Unlock()
 
 	switch sharedKVMState.state {
 	case kvmStateReady:
+		if sharedKVMState.plat != nil {
+			if err := sharedKVMState.plat.SealError(); err != nil {
+				return nil, fmt.Errorf("%w: %w", ErrPlatformUnavailable, err)
+			}
+			if !deferMmap {
+				if sharedKVMState.plat.NeedsDeferredMmapTrap() && hostlockdown.IsLockedDown() {
+					return nil, fmt.Errorf("%w: kvm deferred mmap trap unavailable: %w", ErrPlatformUnavailable, ErrLockdownActive)
+				}
+				if err := sharedKVMState.plat.EnsureFullAddressSpaceMapped(); err != nil {
+					return nil, fmt.Errorf("%w: %w", ErrPlatformUnavailable, err)
+				}
+			}
+		}
 		return sharedKVMState.plat, nil
 	case kvmStateFailed:
 		return nil, sharedKVMState.err
@@ -119,10 +94,6 @@ func getOrInitSharedKVM() (platform.Platform, error) {
 	if hostlockdown.IsLockedDown() {
 		return nil, fmt.Errorf("%w: cannot open %s after host lockdown", ErrPlatformUnavailable, kvmDevice)
 	}
-	if !sharedKVMState.guestVMKnown {
-		sharedKVMState.guestVM = isGuestVM(cpuinfoPath, dmiIDDir, sysHypervisorPath, dtCompatiblePath)
-		sharedKVMState.guestVMKnown = true
-	}
 	dev, err := fd.Open(kvmDevice, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		sharedKVMState.err = fmt.Errorf("%w: open %s: %w", ErrPlatformUnavailable, kvmDevice, err)
@@ -131,7 +102,13 @@ func getOrInitSharedKVM() (platform.Platform, error) {
 	}
 	defer func() { _ = dev.Close() }()
 
-	p, err := kvm.New(dev, kvm.Config{ApplicationCores: max(runtime.NumCPU(), 1)})
+	cfg := kvm.Config{ApplicationCores: max(runtime.NumCPU(), 1)}
+	var p *kvm.KVM
+	if deferMmap {
+		p, err = kvm.NewDeferredMmap(dev, cfg)
+	} else {
+		p, err = kvm.New(dev, cfg)
+	}
 	if err != nil {
 		sharedKVMState.err = fmt.Errorf("%w: %w", ErrPlatformUnavailable, err)
 		sharedKVMState.state = kvmStateFailed
@@ -142,218 +119,49 @@ func getOrInitSharedKVM() (platform.Platform, error) {
 	return p, nil
 }
 
-// openKVM starts the upstream gVisor KVM platform. New calls it before the
-// host lockdown, so /dev/kvm is open before Landlock and seccomp apply.
-func openKVM() (platform.Platform, string, error) {
-	p, err := getOrInitSharedKVM()
+// openKVM starts the upstream gVisor KVM platform. New calls it before host
+// lockdown, so /dev/kvm is open before Landlock and seccomp apply. When
+// lockdown is true on linux/amd64 (!cgo), KVM defers SYS_MMAP trapping until
+// host lockdown seals subprocess creation.
+func openKVM(lockdown bool) (platform.Platform, string, error) {
+	p, err := getOrInitSharedKVM(lockdown)
 	if err != nil {
 		return nil, "", fmt.Errorf("gvx: kvm backend: %w", err)
 	}
 	return p, string(PlatformKVM), nil
 }
 
-// openKVMAuto opens KVM for PlatformAuto. It returns an error wrapping
-// errKVMSkipped when host lockdown is already active without a cached KVM
-// instance, host page/VA prerequisites are unmet, the host runs inside a guest
-// VM, or /dev/kvm is not usable, so PlatformAuto falls back to systrap
-// without a warning.
-func openKVMAuto() (platform.Platform, string, error) {
+// probeKVMInfo reports KVM availability for ProbeSystemInfo without creating a
+// KVM VM.
+func probeKVMInfo() (available bool, detail string) {
 	sharedKVMState.mu.Lock()
 	state := sharedKVMState.state
-	cachedPlat := sharedKVMState.plat
-	cachedErr := sharedKVMState.err
-	guestVMKnown := sharedKVMState.guestVMKnown
-	guestVM := sharedKVMState.guestVM
-	sharedKVMState.mu.Unlock()
-
-	switch state {
-	case kvmStateReady:
-		if guestVMKnown && guestVM {
-			return nil, "", fmt.Errorf("%w: host is a virtual machine", errKVMSkipped)
-		}
-		return cachedPlat, string(PlatformKVM), nil
-	case kvmStateFailed:
-		return nil, "", fmt.Errorf("%w: %w", errKVMSkipped, cachedErr)
-	}
-
-	if hostlockdown.IsLockedDown() {
-		return nil, "", fmt.Errorf("%w: host lockdown is active", errKVMSkipped)
-	}
-	if err := kvmAutoEligible(cpuinfoPath, kvmDevice, dmiIDDir, sysHypervisorPath, dtCompatiblePath); err != nil {
-		return nil, "", err
-	}
-	return openKVM()
-}
-
-// probeKVMInfo reports KVM availability and PlatformAuto eligibility for
-// ProbeSystemInfo without creating a KVM VM.
-func probeKVMInfo() (available bool, autoDefault bool, detail string) {
-	sharedKVMState.mu.Lock()
-	state := sharedKVMState.state
+	plat := sharedKVMState.plat
 	cachedErr := sharedKVMState.err
 	sharedKVMState.mu.Unlock()
 
 	switch state {
 	case kvmStateReady:
-		guestVM, known := hostIsGuestVM()
-		if known && guestVM {
-			return true, false, "available (skipped by auto inside guest VM)"
+		if plat != nil {
+			if err := plat.SealError(); err != nil {
+				return false, err.Error()
+			}
 		}
-		return true, true, "available"
+		return true, "available"
 	case kvmStateFailed:
-		return false, false, cachedErr.Error()
+		return false, cachedErr.Error()
 	}
 
 	if err := kvmHostPrereqs(); err != nil {
-		return false, false, err.Error()
+		return false, err.Error()
 	}
 	if hostlockdown.IsLockedDown() {
-		return false, false, "unavailable after host lockdown"
+		return false, "unavailable after host lockdown"
 	}
 	dev, err := fd.Open(kvmDevice, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return false, false, fmt.Sprintf("open %s: %v", kvmDevice, err)
+		return false, fmt.Sprintf("open %s: %v", kvmDevice, err)
 	}
 	_ = dev.Close()
-	if guestVM, _ := hostIsGuestVM(); guestVM {
-		return true, false, "available (skipped by auto inside guest VM)"
-	}
-	return true, true, "available"
-}
-
-// kvmAutoEligible reports nil when the host supports KVM page granularity and
-// VA width, runs on bare metal, and can open devPath read-write with
-// O_CLOEXEC. Nested KVM inside a guest VM is slower than systrap for most
-// workloads, so auto selection skips it.
-func kvmAutoEligible(cpuinfo, devPath, dmiDir, sysHyp, dtCompat string) error {
-	if err := kvmHostPrereqs(); err != nil {
-		return fmt.Errorf("%w: %w", errKVMSkipped, err)
-	}
-	if isGuestVM(cpuinfo, dmiDir, sysHyp, dtCompat) {
-		return fmt.Errorf("%w: host is a virtual machine", errKVMSkipped)
-	}
-	dev, err := fd.Open(devPath, unix.O_RDWR|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("%w: %s: %w", errKVMSkipped, devPath, err)
-	}
-	_ = dev.Close()
-	return nil
-}
-
-// guestVMMarkers identifies hypervisor strings reported via DMI or device-tree
-// compatible properties on x86_64 and arm64 guest VMs.
-var guestVMMarkers = []string{
-	"qemu",
-	"kvm",
-	"vmware",
-	"virtualbox",
-	"innotek",
-	"xenserver",
-	"hvm domu",
-	"bhyve",
-	"parallels",
-	"bochs",
-	"virtual machine",
-	"cloud hypervisor",
-	"cloud-hypervisor",
-	"openstack",
-	"google compute engine",
-	"apple virtualization",
-	"apple,virtualization",
-	"linux,dummy-virt",
-}
-
-// isGuestVM reports whether the host runs inside a virtual machine based on
-// the x86 cpuinfo "hypervisor" flag, /sys/hypervisor/type, DMI vendor/product
-// strings, or arm64 device-tree compatible entries. AWS Nitro bare-metal
-// instances report "Amazon EC2" vendor strings alongside a ".metal" product
-// name and count as bare metal.
-func isGuestVM(cpuinfo, dmiDir, sysHyp, dtCompat string) bool {
-	if cpuinfoHasHypervisorFlag(cpuinfo) {
-		return true
-	}
-	if sysHyp != "" && len(bytes.TrimSpace(readSmallFile(sysHyp))) > 0 {
-		return true
-	}
-	if dmiDir != "" {
-		sysVendor := normalizeProbeString(readSmallFile(filepath.Join(dmiDir, "sys_vendor")))
-		productName := normalizeProbeString(readSmallFile(filepath.Join(dmiDir, "product_name")))
-		biosVendor := normalizeProbeString(readSmallFile(filepath.Join(dmiDir, "bios_vendor")))
-		for _, field := range []string{sysVendor, productName, biosVendor} {
-			if containsGuestVMMarker(field) {
-				return true
-			}
-		}
-		// Match systemd detect_vm_dmi: AWS EC2 VMs identify as "Amazon EC2",
-		// while Nitro bare-metal instances carry ".metal" in product_name.
-		if (strings.Contains(sysVendor, "amazon ec2") || strings.Contains(biosVendor, "amazon ec2")) &&
-			!strings.Contains(productName, ".metal") {
-			return true
-		}
-	}
-	if dtCompat != "" && containsGuestVMMarker(normalizeProbeString(readSmallFile(dtCompat))) {
-		return true
-	}
-	return false
-}
-
-func cpuinfoHasHypervisorFlag(cpuinfo string) bool {
-	f, err := os.Open(cpuinfo)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for sc.Scan() {
-		key, val, ok := strings.Cut(sc.Text(), ":")
-		if !ok || strings.TrimSpace(key) != "flags" {
-			continue
-		}
-		return slices.Contains(strings.Fields(val), "hypervisor")
-	}
-	return false
-}
-
-func readSmallFile(path string) []byte {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	buf := make([]byte, maxProbeFileBytes)
-	n, _ := f.Read(buf)
-	if n <= 0 {
-		return nil
-	}
-	return buf[:n]
-}
-
-func normalizeProbeString(data []byte) string {
-	if len(data) == 0 {
-		return ""
-	}
-	// Replace NUL separators (common in /proc/device-tree/compatible) with spaces.
-	return strings.ToLower(strings.ReplaceAll(string(data), "\x00", " "))
-}
-
-func containsGuestVMMarker(normalized string) bool {
-	if normalized == "" {
-		return false
-	}
-	for _, marker := range guestVMMarkers {
-		if strings.Contains(normalized, marker) {
-			return true
-		}
-	}
-	// Anchor bare "xen" as a standalone word so hardware names like "Xenon"
-	// do not false-positive.
-	for _, tok := range strings.FieldsFunc(normalized, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' || r == '-' || r == '_'
-	}) {
-		if tok == "xen" {
-			return true
-		}
-	}
-	return false
+	return true, "available"
 }

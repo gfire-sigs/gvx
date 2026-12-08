@@ -333,7 +333,7 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 		if cfg.AllowBindAttach {
 			hostfs.WarmWatchLimit()
 		}
-		st, err := hostlockdown.Apply(sb.lockdownOptions())
+		st, err := sb.applyHostLockdown()
 		if err != nil {
 			return cleanup(fmt.Errorf("gvx: apply host lockdown: %w", err))
 		}
@@ -365,11 +365,13 @@ type openedPlatform struct {
 }
 
 // openPlatform opens the requested backend. PlatformAuto prefers the hardware
-// hypervisor of the host OS. On Windows, PlatformAuto falls back to systrap
-// only when allowUnconfinedSystrap is true; otherwise it returns an error
-// wrapping ErrPlatformUnavailable. An explicit PlatformSystrap opens the
-// engine directly. The lockdown argument binds vCPU threads to the restricted
-// token.
+// hypervisor of the host OS on Windows and macOS, and uses upstream systrap on
+// Linux and Android. On Windows, PlatformAuto falls back to systrap only when
+// allowUnconfinedSystrap is true; otherwise it returns an error wrapping
+// ErrPlatformUnavailable. An explicit PlatformSystrap or PlatformKVM opens that
+// engine directly. The lockdown argument binds Windows vCPU threads to the
+// restricted token and lets Linux KVM defer SYS_MMAP trapping until host
+// lockdown seals subprocess creation.
 func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool) (openedPlatform, error) {
 	hardware := func() (platform.Platform, string, error) {
 		return nil, "", fmt.Errorf("%w: no hypervisor backend for %s", ErrPlatformUnavailable, runtime.GOOS)
@@ -383,8 +385,6 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 		hardware = func() (platform.Platform, string, error) { return openWHPX(lockdown) }
 	case "darwin":
 		hardware = openHVF
-	case "linux":
-		hardware = openKVMAuto
 	}
 	switch requested {
 	case PlatformWHPX:
@@ -400,7 +400,7 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 		}
 		return p, err
 	case PlatformKVM:
-		return single(openKVM)
+		return single(func() (platform.Platform, string, error) { return openKVM(lockdown) })
 	case PlatformAuto:
 		return openPlatformAuto(runtime.GOOS, hardware, openSystrap, allowUnconfinedSystrap)
 	default:
@@ -408,22 +408,11 @@ func openPlatform(requested PlatformType, lockdown, allowUnconfinedSystrap bool)
 	}
 }
 
-// errKVMSkipped marks a KVM auto-selection skip on a host where KVM is
-// absent or not preferred. PlatformAuto then uses systrap without a warning.
-var errKVMSkipped = errors.New("gvx: kvm not selected")
-
 // openPlatformAuto selects the default backend for PlatformAuto on goos.
-// Linux tries KVM first and falls back to systrap; a skip wrapping
-// errKVMSkipped falls back silently. Android uses systrap directly.
+// Linux and Android use upstream systrap directly without probing KVM or
+// emitting a fallback warning; callers opt into KVM via PlatformKVM.
 func openPlatformAuto(goos string, hardware, fallback opener, allowUnconfinedSystrap bool) (openedPlatform, error) {
-	if goos == "linux" {
-		opened, err := openAutoForOS(goos, hardware, fallback, allowUnconfinedSystrap)
-		if errors.Is(opened.fallbackFrom, errKVMSkipped) {
-			opened.fallbackFrom = nil
-		}
-		return opened, err
-	}
-	if goos == "android" {
+	if goos == "linux" || goos == "android" {
 		p, name, err := fallback()
 		if err != nil {
 			if hint := platformFailureHint(goos, err); hint != "" {
