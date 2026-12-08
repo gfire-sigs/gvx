@@ -136,6 +136,7 @@ type Sandbox struct {
 	startedAt            time.Time
 	events               *eventHub
 	controlSrv           *control.Server
+	controlDrain         <-chan struct{} // protected by mu
 	execMu               sync.Mutex
 	execReserved         int
 	execSessions         map[int32]*execSession
@@ -166,10 +167,19 @@ type Sandbox struct {
 	extSysfsTopologies   []sys.TopologyAddition
 	extCheckpointBlocked bool
 	extStopTimeout       time.Duration
+	streamAbort          atomic.Bool
+	stopping             bool          // protected by mu: terminal shutdown started; rejects new Pause
+	stopActive           bool          // protected by mu: single-flight Close stop goroutine started
+	stopDone             chan struct{} // protected by mu
 	closing              bool
 	closed               bool
-	closeDone            chan struct{}
+	closeAttempt         *closeAttempt
 	closeErr             error
+}
+
+type closeAttempt struct {
+	done chan struct{}
+	err  error
 }
 
 func (s *Sandbox) controlListener() net.Listener {
@@ -961,36 +971,80 @@ func (s *Sandbox) Run(ctx context.Context) (int, error) {
 // Close releases all host handles owned by the Sandbox: port forwarders,
 // WireGuard endpoint, Netstack, the os.Root of every mount, EROFS layer handles, and
 // the hypervisor platform.
+//
+// When the guest kernel does not stop in time, Close keeps those resources,
+// stops the control endpoints, and returns an error. The Sandbox then stays
+// open but rejects Pause and Checkpoint. Call Close again to finish.
 func (s *Sandbox) Close() error {
+	s.streamAbort.Store(true)
 	s.mu.Lock()
-	if s.closed || s.closing {
-		done := s.closeDone
+	if s.closing {
+		attempt := s.closeAttempt
 		s.mu.Unlock()
-		if done != nil {
-			<-done
+		if attempt != nil {
+			<-attempt.done
+			return attempt.err
 		}
 		s.mu.Lock()
 		err := s.closeErr
 		s.mu.Unlock()
 		return err
 	}
-	if len(s.boundExts) > 0 {
-		s.closing = true
-		done := make(chan struct{})
-		s.closeDone = done
-		stopTimeout := s.extStopTimeout
+	if s.closed {
+		err := s.closeErr
 		s.mu.Unlock()
-		return s.closeWithExtensions(done, stopTimeout)
+		return err
 	}
+	attempt := &closeAttempt{done: make(chan struct{})}
 	s.closing = true
+	s.stopping = true
+	s.closeAttempt = attempt
+	stopTimeout := s.extStopTimeout
+	if !s.runStarted {
+		// Run can never start once Close enters with !runStarted. Signal
+		// startup waiters on runDone before draining ServeControl.
+		s.closeRunDone()
+	}
+	if len(s.boundExts) > 0 {
+		s.mu.Unlock()
+		return s.closeWithExtensions(attempt, stopTimeout)
+	}
+	// A Run in progress owns the kernel and the MemoryFile until it
+	// returns. Stop it first; on timeout keep every resource so a second
+	// Close can retry and join the same stop.
+	if s.runStarted {
+		s.mu.Unlock()
+		if err := s.stopRunForClose(stopTimeout); err != nil {
+			// A control handler blocked in a stalled write can hold ckptMu
+			// and keep the kernel from stopping. Stop accepting and cancel
+			// the control endpoints without joining blocked handlers, as
+			// closeWithExtensions does, so a retried Close can finish.
+			err = errors.Join(append([]error{err}, s.beginCloseControlEndpoints()...)...)
+			s.mu.Lock()
+			s.closing = false
+			s.closeErr = err
+			s.mu.Unlock()
+			attempt.err = err
+			close(attempt.done)
+			return err
+		}
+		s.mu.Lock()
+	}
 	s.closed = true
-	done := make(chan struct{})
-	s.closeDone = done
+	s.closeErr = nil
 	defer func() {
+		err := s.closeErr
 		s.closing = false
 		s.mu.Unlock()
-		close(done)
+		attempt.err = err
+		close(attempt.done)
 	}()
+
+	s.mu.Unlock()
+	errs := s.closeControlEndpoints()
+	s.closeRPCMounts()
+	s.closeUnixForwards()
+	s.mu.Lock()
 
 	if s.restoredKernel != nil {
 		if tk := s.restoredKernel.Timekeeper(); tk != nil {
@@ -1006,7 +1060,6 @@ func (s *Sandbox) Close() error {
 		netstack.RemoveRegisteredLinks(s.netStack)
 	}
 
-	var errs []error
 	if s.ckptFiles != nil {
 		if err := s.ckptFiles.Close(); err != nil {
 			errs = append(errs, err)
@@ -1014,36 +1067,7 @@ func (s *Sandbox) Close() error {
 		s.ckptFiles = nil
 	}
 
-	if s.controlSrv != nil {
-		srv := s.controlSrv
-		s.controlSrv = nil
-		s.mu.Unlock()
-		_ = srv.Close()
-		s.mu.Lock()
-	}
-
-	s.mu.Unlock()
-	s.closeRPCMounts()
-	s.closeUnixForwards()
-	s.mu.Lock()
 	s.closeServeMounts()
-
-	if s.cfg.ControlListener != nil {
-		if err := s.cfg.ControlListener.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
-		}
-		if s.cfg.CheckpointListener == s.cfg.ControlListener {
-			s.cfg.CheckpointListener = nil
-		}
-		s.cfg.ControlListener = nil
-	}
-
-	if s.cfg.CheckpointListener != nil {
-		if err := s.cfg.CheckpointListener.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
-		}
-		s.cfg.CheckpointListener = nil
-	}
 
 	if s.natPolicy != nil {
 		s.natPolicy.Close()
