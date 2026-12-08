@@ -1,6 +1,8 @@
 // Package main is a `go vet` tool that runs the gVisor analyzers on plain `go`.
 //
-// Upstream gVisor runs these analyzers through Bazel and nogo. This tool runs
+// The tool also runs checkquiesce, a gvx analyzer that keeps the io_uring
+// quiesce postcondition mechanical. Upstream gVisor runs its analyzers
+// through Bazel and nogo. This tool runs
 // them through `go vet -vettool`, so the Go build cache stores the results and
 // each GOOS and GOARCH pair uses the files of its own build. The tool applies
 // the suppressions of upstream `nogo.yaml` and the narrow baseline in
@@ -23,6 +25,7 @@ import (
 	"z.gfire.dev/gvx/tools/checklocks"
 	"z.gfire.dev/gvx/tools/gvisorlint/checkconst"
 	"z.gfire.dev/gvx/tools/gvisorlint/checklinkname"
+	"z.gfire.dev/gvx/tools/gvisorlint/checkquiesce"
 )
 
 // analyzers lists every analyzer that the tool runs.
@@ -31,6 +34,7 @@ func analyzers() []*analysis.Analyzer {
 		checklocksOnMainModule(),
 		skipStandardLibrary(checkconst.Analyzer),
 		checklinkname.Analyzer,
+		skipStandardLibrary(checkquiesce.Analyzer),
 	}
 	for _, a := range list {
 		filterReports(a, defaultFilter)
