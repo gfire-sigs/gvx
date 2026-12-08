@@ -1,0 +1,306 @@
+# Research Proposal: External Synchrony for `ext4lite` Volumes
+
+A guest `fsync` on an `ext4lite` volume returns before the host flush finishes. The sandbox holds every output that an outside observer can see until that flush is done. An observer outside the sandbox therefore sees the same durability as today.
+
+This document follows the format of `docs/moonshots.md` in the `gvx` repository. It is a proposal. No code exists for Phases 1 to 3.
+
+| Field | Value |
+| :--- | :--- |
+| **Status** | Phase 0 (measurements) done on `darwin/arm64`. Phases 1 to 3 proposed. |
+| **Isolation Tier** | Tier 1: `pkg/sentry/fsimpl/ext4lite`, `pkg/netbackend`, `pkg/gvx`. No Tier 3 patch is planned. |
+| **Target Hosts** | `darwin/arm64` first, because `fcntl(F_FULLFSYNC)` costs 4 to 5 ms there. Other hosts are not measured. |
+| **Companion Specifications** | `docs/components/ext4lite.md` (2.3), `docs/components/netbackend.md`, `docs/control-protocol.md`, `docs/components/sandbox.md` |
+
+Each phase starts only after the phase before it meets its exit criterion.
+
+| Phase | Scope | Status |
+| :--- | :--- | :--- |
+| Phase 0 | Measure the cost of the host flush and the upper bound of the gain | Done |
+| Phase 1 | A test for the group commit that `ext4lite` already has, and a fix for a flag race | Proposed |
+| Phase 2 | Durability epochs and the output gate for the channels with one choke point, behind an opt-in volume option | Proposed |
+| Phase 3 | Remaining channels, evaluation on real workloads, and the decision about the default | Proposed |
+
+---
+
+## 1. Scope and Objectives
+
+The target workloads call `fsync` many times between two outputs. Examples are package managers, build caches, `git`, image builds in a nested Docker daemon, and the translation cache of Box64.
+
+| Objective | Requirement |
+| :--- | :--- |
+| Same external guarantee | An outside observer never sees an output that depends on a change that a power failure can still remove. |
+| Same write order | Everything that a sync call covers reaches stable storage before every write that follows the call. |
+| No per-call flush | The wall-clock cost of `fsync` in the guest is the cost of the journal write, not of the host flush. |
+| Fail-stop on flush errors | When a host flush fails after `fsync` returned, the sandbox releases no further output and stops. |
+| Opt-in first | The default durability of a volume does not change before Phase 3 decides it. |
+| Unmodified guests | Guests need no new system call, mount flag, or library. |
+
+Out of scope: `hostfs` durability, volumes without a journal, and weaker modes that drop the external guarantee (see Section 8).
+
+The option does not keep the POSIX meaning of a sync call. Section 6.1 lists what changes for the guest.
+
+---
+
+## 2. Background and Measured State
+
+`ext4lite` keeps an ordered JBD2 journal in one host file. `fsync`, `fdatasync`, `sync`, and `O_SYNC` commit a transaction and flush the host file before they return. On macOS the flush is `fcntl(F_FULLFSYNC)`.
+
+The physical floor is one host flush for each durable commit. On the test host one flush takes 4.1 to 5.1 ms. A faster flush does not exist, so a large gain can only come from a change of who waits for the flush.
+
+### 2.1 Phase 0 Measurements
+
+Host: Mac Studio (Apple M4 Max), macOS 26.5.1, `hvf` backend. The Box64 loops start with an empty translation cache. Each Box64 process writes its cache with `fsync`, `rename`, and two directory `fsync` calls.
+
+The first table uses a throwaway build that replaces the host flush call. Values are the mean of 2 rounds. The build included the first commit of pull request #389.
+
+| Host call for each flush | 200 subshells | 200 `fork` and `exec` calls | `fsync`, `rename`, 2 directory `fsync` | Durability |
+| :--- | :--- | :--- | :--- | :--- |
+| `F_FULLFSYNC` (today) | 11.5 s | 21.2 s | 19.8 ms | Survives power loss |
+| `F_BARRIERFSYNC` | 3.4 s | 7.6 s | 3.0 ms | Order only |
+| `fsync(2)` | 2.3 s | 5.2 s | 1.7 ms | Lost on power loss |
+| No host call | 2.1 s | 4.8 s | 1.2 ms | None |
+| Cache directory on `tmpfs` (upper bound) | 1.5 s | 4.2 s | Not applicable | Not applicable |
+
+The row "No host call" is the upper bound for this proposal: 4.4 times faster for the `fork` and `exec` loop and about 16 times for the `fsync` pattern.
+
+The second table shows the two changes that are ready now. They keep the durability of each `fsync`. Values are the median of 3 rounds.
+
+| Build | 200 subshells | 200 `fork` and `exec` calls | `fsync`, `rename`, 2 directory `fsync` |
+| :--- | :--- | :--- | :--- |
+| `main` | 11.9 s | 21.4 s | 24.4 ms |
+| Pull request #389 (skip redundant flush, data barrier) | 9.7 s | 17.9 s | 15.1 ms |
+| The same with `noatime` (pull request #390) | 7.2 s | 14.1 s | 15.4 ms |
+
+Not measured: Linux and Windows hosts, database workloads, and package installs.
+
+---
+
+## 3. Prior Art
+
+| Work | Relevance |
+| :--- | :--- |
+| Nightingale, Veeraraghavan, Chen, and Flinn, "Rethink the Sync", OSDI 2006 | Defines external synchrony. The `xsyncfs` file system returns from a synchronous write early and holds external output until the commit is durable. It tracks which process depends on which commit. |
+| Group commit in databases and in JBD2 | Several waiters share one flush. `ext4lite` already has an implicit form of it (see Section 5.1). |
+| `fcntl(F_BARRIERFSYNC)` on macOS | Orders writes without a wait for the drive cache. Pull request #389 uses it for the data barrier of a commit. |
+| `libeatmydata` and similar tools | Turn `fsync` into a no-op. They give the speed but drop the guarantee. This proposal keeps the guarantee for outside observers. |
+
+`xsyncfs` tracks dependencies for each process, which needs changes across the kernel. This proposal uses one dependency domain for the whole sandbox. The Sentry owns every exit of the sandbox, so the coarse domain needs no tracking inside the guest kernel.
+
+---
+
+## 4. Constraints Imposed by `gvx`
+
+| Constraint | Consequence |
+| :--- | :--- |
+| Three-tier isolation rule | The gate lives in `gvx` packages. A hook in upstream system call code is not acceptable. |
+| Host lockdown | The design uses only the open volume file. It adds no path-based host call. |
+| Each volume has its own `flushMu`, flusher, and journal sequence | The gate waits for every volume that has a pending promise. The volumes share no sequence, so the order between two volumes comes from the host device (Section 5.5). |
+| Checkpoint | `PrepareSave` already flushes under `flushMu`. A checkpoint therefore sees only durable epochs. |
+| Process crash of the Sentry | Completed writes stay in the host page cache. Only a power failure or a host kernel panic can remove a promised change. |
+
+---
+
+## 5. Architecture
+
+### 5.1 Durability Epochs
+
+Each volume keeps two numbers. `promised` is the last transaction that an `fsync` returned for. `durable` is the last transaction that a host flush covered. Today the two are always equal when `fsync` returns.
+
+The journal already has a sequence number (`j.seq` in `journal.go`), `flushMu`, and one flusher goroutine for each file system. Concurrent `fsync` calls queue on `flushMu`. A snapshot takes every dirty node of the volume. A queued call therefore often finds its change in the transaction of an earlier call, and it then needs no flush.
+
+A probe ran 16 concurrent `fsync` calls on new files with a host flush of 5 ms. It needed 4 to 5 host flushes on `main` and 2 with pull request #389. `ext4lite` therefore has group commit already.
+
+### 5.2 Commit Engine
+
+1. An `fsync` writes its transaction to the journal and puts a barrier behind it. A call that finds only file data puts the barrier behind the data. The call then sets `promised` and returns.
+2. When `promised` is ahead of `durable`, the flusher starts one host flush at once. It does not wait for the 5 second interval.
+3. Every transaction that arrives during the flush joins the next flush. This is group commit.
+4. After the flush, the flusher sets `durable` and wakes the gate.
+
+An output therefore waits for two flushes at most, which is about 10 ms on the test host.
+
+The barrier of step 1 keeps the order that the host flush gives today. Everything that the call covers reaches stable storage before every write that follows the call. The transaction therefore precedes its home blocks and new data in a block that it freed. A database relies on the same order between a log record and the change that the record describes. A hole punch of a freed block has no such order, so it waits for `durable`.
+
+The barrier needs a host call that orders writes without a wait. Only macOS has one (`fcntl(F_BARRIERFSYNC)`). On other hosts a volume keeps the flush inside `fsync`, and the option changes nothing.
+
+### 5.3 Output Gate
+
+The sandbox is one dependency domain. Each output records the `promised` value of every volume at the moment the guest emits it. The gate releases the output when `durable` reaches that value on every volume.
+
+The gate has two forms. A channel uses the form that fits its code.
+
+| Form | Behavior | Use |
+| :--- | :--- | :--- |
+| Hold | The gate queues the output, and the guest task continues. | Packets, stream data, control frames |
+| Wait | The guest task blocks in the call until the epoch is durable. | Channels with many write paths, such as `hostfs` |
+
+A sandbox with no pending promise pays one atomic comparison for each output.
+
+```mermaid
+sequenceDiagram
+    participant G as Guest task
+    participant V as ext4lite volume
+    participant F as Flusher
+    participant O as Output gate
+    participant X as Outside observer
+    G->>V: write, fsync
+    V-->>G: return (promised = 7)
+    G->>O: send "COMMIT OK" (needs 7)
+    V->>F: promised ahead of durable
+    F->>V: one host flush
+    F-->>O: durable = 7
+    O->>X: "COMMIT OK"
+```
+
+### 5.4 Output Channels
+
+The inventory comes from a read of the code at commit `7ab9c50f`. "Single point" means that every output of the channel passes one function.
+
+| Channel | Candidate gate | Single point | Form |
+| :--- | :--- | :--- | :--- |
+| NAT egress | `natLinkEndpoint.WritePackets` (`pkg/netbackend/nat_forwarder.go`) | Yes | Hold |
+| WireGuard egress | `wgLinkEndpoint.WritePackets` (`wireguard_endpoint.go`) | Yes | Hold |
+| Packet link, also between sandboxes | `packetLinkEndpoint.WritePackets` (`packet_link.go`) | Yes | Hold |
+| Published ports (`-p`), TCP and `unix:` | Guest-to-host pump in `relayBidirectional` | No, these connections do not cross `eth0` | Hold |
+| Published ports, UDP replies | `runUDPSession` (`port_forwarder.go`) | Yes | Hold |
+| Boot unix forwards | `relayUnixConnPair` (`pkg/gvx/unix_forward.go`) | Yes | Hold |
+| `--auto-publish` listeners | `reconcileDynamicPorts` (`dynamic_forwarder.go`) | Yes, a 200 ms poll | Wait |
+| stdio | `stdioFD.Write` (`pkg/gvx/boot_stdio.go`) | Yes, except TTY echo | Hold |
+| Control protocol v2 | `Conn.writeFrameLocked` (`pkg/gvx/control/mux.go`) | Yes | Hold |
+| Sandbox exit status | `collectKernelExitStatus` (`pkg/gvx/kernel_runner.go`) | Yes | Wait |
+| `rpcfs` | `doRPC` (`pkg/sentry/fsimpl/rpcfs/rpcfs.go`) | Yes | Wait |
+| `hostfs` | None: data writes, directory changes, mapped pages, and `.gvx_meta` use separate paths | No | Wait |
+| Shared memory (`pkg/gvx/shm`) and GPU blobs | None: the guest stores into memory that the host sees | No | Not possible |
+| Checkpoint | `PrepareSave` | Yes | Already a full flush |
+
+In-guest tunnels (`vxlan`, WireGuard links, `/dev/net/tun`) send through the guest stack, so the `eth0` gates cover them.
+
+### 5.5 Several Volumes and Devices
+
+A guest can order two writes on two volumes with a sync call between them. A database with its log on one volume and its data on another volume does this. Without the option the sync call ends with a host flush, so the order holds on every device.
+
+With the option the order comes from the barrier, and the host defines the barrier for one device. The manual page of `fcntl` gives three facts.
+
+- `F_BARRIERFSYNC` does the work of `fsync(2)` and then issues a barrier. The writes that an `fsync(2)` flushed on the same device before persist before every write after the barrier.
+- The barrier exists on HFS and APFS, and it needs the support of the drive.
+- `F_FULLFSYNC` drains the queue of the whole device.
+
+The order therefore holds between two volumes whose image files are on one host device, for every change that a sync call covered. A volume on that device without the option keeps the order too, because its sync call ends with `F_FULLFSYNC`. The order does not hold between two devices. No test of this project cuts the power of real hardware, so these statements rest on the manual page.
+
+| Store that the guest can write | Rule |
+| :--- | :--- |
+| `ext4lite` volume with the option | Every such volume of one sandbox has its image file on one host device. |
+| `ext4lite` volume without the option | Its image file is on the same host device, or the volume is read-only. |
+| `ephemeral` volume | No rule. The volume does not outlive the sandbox. |
+| `hostfs` and `rpcfs` | No device rule. Their writes wait at the gate (Section 5.4). |
+
+The sandbox applies the rules when it starts. It compares the device numbers (`st_dev`) of the image files and rejects a configuration that breaks a rule. This check is part of Phase 2. The volume engine does not know the other volumes.
+
+A host process that copies the image file of a running sandbox reads past the gate. Such a copy can hold a change that the volume loses in a power failure. Today this is true for a change that no sync call covered. The option extends it to a change that a sync call returned for.
+
+---
+
+## 6. Durability and Failure Analysis
+
+| Topic | Result |
+| :--- | :--- |
+| Outside observer | Sees no output that depends on a non-durable change. A database client gets "COMMIT OK" only after the flush. |
+| Guest process | Can see `fsync` return before the change is durable. After a power failure the whole guest is gone, so no guest process keeps that knowledge. |
+| Volume after power loss | Consistent. The journal order does not change. The volume can lack promised transactions, but no observer saw an output that depends on them. |
+| Flush error after `fsync` returned | The volume enters an error state. The gate releases nothing more, and the sandbox stops with a distinct exit status. |
+| Memory of held output | Each channel has a bound. A full queue makes the guest task wait. |
+| Channels with no gate | A sandbox with a shared-memory import or a GPU device cannot use the mode. Startup rejects the combination. |
+
+The second row is the one real change of semantics. It matters only for an observer that survives the power failure, and every such observer is behind the gate.
+
+### 6.1 Contract of a Volume With the Option
+
+The option replaces the POSIX meaning of a sync call with a guarantee for the outside observer. The table lists each guarantee that a storage engine uses.
+
+| Guarantee | Without the option | With the option |
+| :--- | :--- | :--- |
+| `fsync`, `fdatasync`, `sync`, `O_SYNC`, and `fsync` of a directory | The change is on stable storage when the call returns. | Not kept. The change is behind a barrier when the call returns. It is on stable storage before any later output leaves the sandbox. |
+| Order between a sync call and a later write | The change of the call is durable first. | Kept on one host device (Sections 5.2 and 5.5). Not kept between two devices, so startup rejects that configuration. |
+| Crash consistency of the volume | The journal gives it. | Kept. The barrier keeps the journal order. |
+| Atomic `rename` | One journal transaction. | Kept. The transaction does not change. |
+| Torn write of a journal block | The CRC-32 of the commit block detects it, and replay does not apply that transaction. | Kept. A torn page of file data is the business of the guest program, as today. |
+| Error of a host flush | The sync call returns `EIO`. | Not kept for the call that already returned. Every later sync call returns `EIO`, the gate releases no further output, and the sandbox stops. |
+| State after a power failure | Holds every change that a sync call returned for. | Can lack the last such changes. No outside observer saw an output that depends on them. |
+
+A guest program that reads the result of `fsync` as proof of stable storage is wrong until the flush ends. This is safe only because a power failure removes the guest too, and the gate covers every observer that survives.
+
+### 6.2 Database Workloads
+
+The design keeps the durability that a database client sees. With every gate of Phases 2 and 3 in place, the client gets its commit reply only after the host flush. The design also keeps the order between the log and the data on one host device.
+
+| Statement | Evidence | Missing |
+| :--- | :--- | :--- |
+| The volume is consistent after a power failure. | The crash audit cuts a deferred volume inside every span between two barriers, with torn sectors. | A power failure on real hardware. |
+| A log record persists before the change that it describes. | A test on the same model, and the manual text of the barrier. | A test with two volumes, and a power failure on real hardware. |
+| A failed flush stops all output. | Unit tests of the volume and of the gate. | A test with a real sandbox (Phase 2 exit criterion). |
+| A database recovers every commit that a client saw. | None. | Crash recovery tests with PostgreSQL, InnoDB, and SQLite (Phase 3). |
+
+Do not use the option for a database whose data must survive a power failure before the Phase 3 tests pass. Build caches, package managers, and CI jobs are the first targets, because a lost change there costs a repeat of the work. Replication and backup of a database are not examined.
+
+---
+
+## 7. Risks and Phased Exit Criteria
+
+| Risk | Mitigation |
+| :--- | :--- |
+| One missed output channel breaks the guarantee | The channel table is part of the review. A test delays the flush and checks each channel for early output. |
+| `hostfs` has no single point | Phase 2 uses the wait form at the system call entry points of `hostfs`. If that is not sound, the mode rejects sandboxes with writable `hostfs` mounts. |
+| Latency of interactive output | Output waits only while a promise is pending. The bound is two flushes. |
+| Gain on real workloads is smaller than on Box64 | Phase 3 measures it before any default changes. |
+| The host barrier does not give the order that its manual page states | No test cuts the power of real hardware. The decision of Phase 3 names this limit. |
+
+### 7.1 Phase 0: Measurements
+
+Done. Section 2.1 holds the results.
+
+### 7.2 Phase 1: Group Commit
+
+The first plan for this phase was an explicit group commit. The probe in Section 5.1 shows that the snapshot already gives one.
+
+Scope: a test that pins this behavior, and a fix for the data flag of a write that races with a flush. The numbers `promised` and `durable` move to Phase 2, because they have no use while `fsync` waits for the flush.
+
+**Exit criterion:** The crash audit tests pass. A test with 16 concurrent `fsync` calls shows 2 host flushes at most.
+
+This phase is useful alone. It stays even when Phases 2 and 3 stop.
+
+### 7.3 Phase 2: Output Gate, Opt-In
+
+Scope: `promised` and `durable` for each volume, and a flusher that a promise wakes. A volume option that lets `fsync` return at `promised`. Gates for the three `eth0` link types, stdio, control v2, the exit status, and `rpcfs`. Startup rejects the option together with shared memory, GPU, or an ungated channel in the configuration. Startup also rejects volumes on more than one host device (Section 5.5).
+
+**Exit criterion:** For each gated channel, a test delays the host flush and observes the output on the host only after the flush. A test with a failing flush observes no output and a stopped sandbox.
+
+### 7.4 Phase 3: Remaining Channels and Evaluation
+
+Scope: published ports, unix forwards, `net.dial`, `--auto-publish`, and `hostfs`. Measurements with `pgbench`, SQLite, `apt-get install`, `pip install`, and a nested Docker build.
+
+Crash recovery tests come before the measurements. PostgreSQL, InnoDB, and SQLite run in a guest while a client records each commit reply that leaves the sandbox. The test cuts the image files at a point of the power loss model and starts the database again. The database must recover, and it must hold every commit that the client recorded. One run keeps the log and the data on one volume, and one run uses two volumes.
+
+**Exit criterion:** The crash recovery tests pass. A written decision about the default exists, based on the measurements.
+
+### 7.5 Stop Conditions
+
+Stop the work and keep only Phase 1 when one of these holds.
+
+- A channel has no gate, and the configuration cannot exclude it.
+- The memory of held output has no bound.
+- The fsync-heavy workloads of Phase 3 gain less than 1.5 times.
+- A crash recovery test of Phase 3 loses a commit that a client saw, and no fix exists.
+
+---
+
+## 8. Open Questions and Alternatives
+
+- **One domain or per-process tracking:** One domain is simple. A sandbox with an unrelated chatty process pays extra latency for it. Phase 3 measures this.
+- **Default:** The mode is a candidate for the default only when every channel has a gate.
+- **Volumes on two host devices:** A gate on the writes to the other device can replace the startup rejection. It is not planned.
+- **Linux and Windows hosts:** The flush cost there is not measured, so the gain is unknown.
+- **Weaker opt-in mode:** A volume option that uses `F_BARRIERFSYNC` for every flush gives 2.8 to 3.4 times on the Box64 loops with a small change. It drops the guarantee for outside observers after a power failure. It is an alternative for scratch data, not a part of this proposal.
+- **Ephemeral volumes:** An `ephemeral` volume does not outlive its sandbox. It probably needs no host flush at all. This is not verified against the checkpoint and migration paths.
+- **`relatime`:** `ext4lite` sets the access time on every read. A `relatime` default reduces dirty inodes for most workloads, but not for Box64, which changes the directory before each read.
+
+Source for Section 3: E. B. Nightingale, K. Veeraraghavan, P. M. Chen, and J. Flinn, "Rethink the Sync", 7th USENIX Symposium on Operating Systems Design and Implementation (OSDI), 2006.
