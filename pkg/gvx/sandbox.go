@@ -971,6 +971,10 @@ func (s *Sandbox) Run(ctx context.Context) (int, error) {
 // Close releases all host handles owned by the Sandbox: port forwarders,
 // WireGuard endpoint, Netstack, the os.Root of every mount, EROFS layer handles, and
 // the hypervisor platform.
+//
+// When the guest kernel does not stop in time, Close keeps those resources,
+// stops the control endpoints, and returns an error. The Sandbox then stays
+// open but rejects Pause and Checkpoint. Call Close again to finish.
 func (s *Sandbox) Close() error {
 	s.streamAbort.Store(true)
 	s.mu.Lock()
@@ -1011,6 +1015,11 @@ func (s *Sandbox) Close() error {
 	if s.runStarted {
 		s.mu.Unlock()
 		if err := s.stopRunForClose(stopTimeout); err != nil {
+			// A control handler blocked in a stalled write can hold ckptMu
+			// and keep the kernel from stopping. Stop accepting and cancel
+			// the control endpoints without joining blocked handlers, as
+			// closeWithExtensions does, so a retried Close can finish.
+			err = errors.Join(append([]error{err}, s.beginCloseControlEndpoints()...)...)
 			s.mu.Lock()
 			s.closing = false
 			s.closeErr = err
