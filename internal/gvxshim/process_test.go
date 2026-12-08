@@ -169,7 +169,12 @@ func (f *processFixture) started(out []byte, stderr string) stateRecord {
 
 func readProcessRecord(t *testing.T, bundle string) stateRecord {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(bundle, ".gvx-shim", "state.json"))
+	root, err := os.OpenRoot(bundle)
+	if err != nil {
+		t.Fatalf("open bundle root: %v", err)
+	}
+	defer root.Close()
+	data, err := root.ReadFile(filepath.Join(".gvx-shim", "state.json"))
 	if err != nil {
 		t.Fatalf("read shim state: %v", err)
 	}
@@ -388,15 +393,21 @@ func TestProcessConcurrentStarts(t *testing.T) {
 	workers.Wait()
 	close(results)
 	var winner result
+	var all []result
 	var successes int
 	for got := range results {
+		all = append(all, got)
 		if got.err == nil {
 			successes++
 			winner = got
 		}
 	}
 	if successes != 1 {
-		t.Fatalf("concurrent start successes=%d, want exactly one", successes)
+		var details strings.Builder
+		for i, got := range all {
+			fmt.Fprintf(&details, "\nworker %d: err=%v stdout=%q stderr=%q", i, got.err, got.out, got.stderr)
+		}
+		t.Fatalf("concurrent start successes=%d, want exactly one%s", successes, details.String())
 	}
 	record := f.started(winner.out, winner.stderr)
 	client, rpcCtx := processClient(t, record)
@@ -528,17 +539,15 @@ func testBlockedProcessBootstrap(t *testing.T, killLauncher bool) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	waited := false
 	t.Cleanup(func() {
-		select {
-		case <-done:
-		default:
-			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-				t.Errorf("kill original launcher: %v", err)
-			}
-			<-done
+		if waited {
+			return
 		}
+		cancel()
+		<-done
 	})
-	record := awaitReadyProcessRecord(t, ctx, f.bundle)
+	record := awaitReadyProcessRecord(t, ctx, f.bundle, done, &waited, &stderr)
 	lease := holdProcessLease(t, record)
 	if killLauncher {
 		if err := cmd.Process.Kill(); err != nil {
@@ -547,7 +556,7 @@ func testBlockedProcessBootstrap(t *testing.T, killLauncher bool) {
 	}
 	select {
 	case err := <-done:
-		done <- err
+		waited = true
 		if err == nil {
 			t.Fatal("launcher succeeded without writing bootstrap")
 		}
@@ -557,14 +566,21 @@ func testBlockedProcessBootstrap(t *testing.T, killLauncher bool) {
 	awaitProcessExit(t, lease, record)
 }
 
-func awaitReadyProcessRecord(t *testing.T, ctx context.Context, bundle string) stateRecord {
+func awaitReadyProcessRecord(t *testing.T, ctx context.Context, bundle string, done <-chan error, waited *bool, stderr *bytes.Buffer) stateRecord {
 	t.Helper()
+	// Open through os.Root so Windows reads include FILE_SHARE_DELETE and do
+	// not cause the launcher's atomic state.json rename to fail.
+	root, err := os.OpenRoot(bundle)
+	if err != nil {
+		t.Fatalf("open bundle root: %v", err)
+	}
+	defer root.Close()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
-	path := filepath.Join(bundle, ".gvx-shim", "state.json")
+	relPath := filepath.Join(".gvx-shim", "state.json")
 	var lastErr error
 	for {
-		data, err := os.ReadFile(path)
+		data, err := root.ReadFile(relPath)
 		if err == nil {
 			var record stateRecord
 			if err := json.Unmarshal(data, &record); err != nil {
@@ -573,13 +589,14 @@ func awaitReadyProcessRecord(t *testing.T, ctx context.Context, bundle string) s
 			if record.Phase == recordReady {
 				return record
 			}
-		} else if !os.IsNotExist(err) {
-			// Windows refuses a read while the shim replaces the file, so a
-			// read error only counts when the deadline ends the wait.
+		} else if !errors.Is(err, os.ErrNotExist) {
 			lastErr = err
 		}
 		select {
 		case <-ticker.C:
+		case err := <-done:
+			*waited = true
+			t.Fatalf("launcher exited before ready state while output was blocked: %v; stderr=%s (last read error: %v)", err, stderr.String(), lastErr)
 		case <-ctx.Done():
 			t.Fatalf("no ready child while launcher output was blocked: %v (last read error: %v)", ctx.Err(), lastErr)
 		}
