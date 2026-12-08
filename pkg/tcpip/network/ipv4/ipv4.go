@@ -1046,13 +1046,13 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	// CheckPrerouting can modify the backing storage of the packet, so refresh
 	// the header.
 	h = header.IPv4(pkt.NetworkHeader().Slice())
-	e.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
+	e.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */, nil)
 }
 
 // handleLocalPacket is like HandlePacket except it does not perform the
 // prerouting iptables hook or check for loopback traffic that originated from
 // outside of the netstack (i.e. martian loopback packets).
-func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum bool) {
+func (e *endpoint) handleLocalPacket(outPkt *stack.PacketBuffer, canSkipRXChecksum bool) {
 	stats := e.stats.ip
 	stats.PacketsReceived.Increment()
 
@@ -1061,7 +1061,7 @@ func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum 
 		return
 	}
 
-	pkt = pkt.CloneToInbound()
+	pkt := outPkt.CloneToInbound()
 	defer pkt.DecRef()
 	pkt.RXChecksumValidated = canSkipRXChecksum
 
@@ -1073,7 +1073,11 @@ func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum 
 	h := header.IPv4(hView.AsSlice())
 	defer hView.Release()
 
-	e.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
+	var localUDPPortUnreachable *bool
+	if !outPkt.NetworkPacketInfo.IsForwardedPacket {
+		localUDPPortUnreachable = &outPkt.LocalUDPPortUnreachable
+	}
+	e.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */, localUDPPortUnreachable)
 }
 
 func validateAddressesForForwarding(h header.IPv4) ip.ForwardingError {
@@ -1261,7 +1265,7 @@ func (e *endpoint) forwardMulticastPacketForOutgoingInterface(pkt *stack.PacketB
 	return e.forwardPacketWithRoute(route, pkt, true /* updateOptions */)
 }
 
-func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer, inNICName string) {
+func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer, inNICName string, localUDPPortUnreachable *bool) {
 	pkt.NICID = e.nic.ID()
 
 	// Raw socket packets are delivered based solely on the transport protocol
@@ -1307,7 +1311,7 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 		}
 
 		if e.IsInGroup(dstAddr) {
-			e.deliverPacketLocally(h, pkt, inNICName)
+			e.deliverPacketLocally(h, pkt, inNICName, nil)
 			return
 		}
 
@@ -1328,9 +1332,9 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 		pkt.NetworkPacketInfo.LocalAddressTemporary = addressEndpoint.Temporary()
 		subnet := addressEndpoint.AddressWithPrefix().Subnet()
 		pkt.NetworkPacketInfo.LocalAddressBroadcast = subnet.IsBroadcast(dstAddr) || dstAddr == header.IPv4Broadcast
-		e.deliverPacketLocally(h, pkt, inNICName)
+		e.deliverPacketLocally(h, pkt, inNICName, localUDPPortUnreachable)
 	} else if owner := e.protocol.findEndpointWithAddress(dstAddr); owner != nil && owner.Enabled() {
-		e.deliverForOtherNIC(owner, h, pkt)
+		e.deliverForOtherNIC(owner, h, pkt, localUDPPortUnreachable)
 	} else if e.Forwarding() {
 		e.handleForwardingError(e.forwardUnicastPacket(pkt))
 	} else {
@@ -1380,7 +1384,7 @@ func (e *endpoint) handleForwardingError(err ip.ForwardingError) {
 	stats.Forwarding.Errors.Increment()
 }
 
-func (e *endpoint) deliverPacketLocally(h header.IPv4, pkt *stack.PacketBuffer, inNICName string) {
+func (e *endpoint) deliverPacketLocally(h header.IPv4, pkt *stack.PacketBuffer, inNICName string, localUDPPortUnreachable *bool) {
 	stats := e.stats
 	stk := e.protocol.stack
 	// iptables filtering. All packets that reach here are intended for
@@ -1465,6 +1469,8 @@ func (e *endpoint) deliverPacketLocally(h header.IPv4, pkt *stack.PacketBuffer, 
 		}
 		pkt = resPkt
 		h = header.IPv4(pkt.NetworkHeader().Slice())
+		// The reassembled packet does not belong to a single write.
+		localUDPPortUnreachable = nil
 
 		// The reassembler doesn't take care of fixing up the header, so we need
 		// to do it here.
@@ -1533,7 +1539,12 @@ func (e *endpoint) deliverPacketLocally(h header.IPv4, pkt *stack.PacketBuffer, 
 		stack.DeliverNATLocalTransportPacket(e.dispatcher, p, pkt, e.localTransportDisposition)
 		return
 	}
-	e.localTransportDisposition(pkt, e.dispatcher.DeliverTransportPacket(p, pkt))
+	disposition := e.dispatcher.DeliverTransportPacket(p, pkt)
+	if disposition == stack.TransportPacketDestinationPortUnreachable && p == header.UDPProtocolNumber &&
+		localUDPPortUnreachable != nil && !pkt.NetworkPacketInfo.LocalAddressBroadcast {
+		*localUDPPortUnreachable = true
+	}
+	e.localTransportDisposition(pkt, disposition)
 }
 
 func (e *endpoint) deliverIGMP(pkt *stack.PacketBuffer, hasRouterAlertOption bool) {

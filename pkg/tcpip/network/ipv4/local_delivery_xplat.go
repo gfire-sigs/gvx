@@ -36,7 +36,7 @@ import (
 // owner is a NIC that owns the destination address. It tells whether the
 // destination is a broadcast address, and it checks the source address, as
 // handleValidatedPacket does for a packet that arrives on the owner.
-func (e *endpoint) deliverForOtherNIC(owner *endpoint, h header.IPv4, pkt *stack.PacketBuffer) {
+func (e *endpoint) deliverForOtherNIC(owner *endpoint, h header.IPv4, pkt *stack.PacketBuffer, localUDPPortUnreachable *bool) {
 	srcAddr := h.SourceAddress()
 	dstAddr := h.DestinationAddress()
 	if addressEndpoint := owner.AcquireAssignedAddress(srcAddr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
@@ -53,5 +53,5 @@ func (e *endpoint) deliverForOtherNIC(owner *endpoint, h header.IPv4, pkt *stack
 		subnet := addressEndpoint.AddressWithPrefix().Subnet()
 		pkt.NetworkPacketInfo.LocalAddressBroadcast = subnet.IsBroadcast(dstAddr) || dstAddr == header.IPv4Broadcast
 	}
-	e.deliverPacketLocally(h, pkt, e.nic.Name())
+	e.deliverPacketLocally(h, pkt, e.nic.Name(), localUDPPortUnreachable)
 }

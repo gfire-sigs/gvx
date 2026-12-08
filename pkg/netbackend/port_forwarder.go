@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
@@ -482,8 +483,18 @@ func (b *boundUDPForward) detachSessions(dst []*udpForwardSession) []*udpForward
 	return dst
 }
 
-// udpForwardSession carries the datagrams of one host client. It owns one
-// guest UDP endpoint, so the guest sees one stable source port per client.
+const (
+	udpTargetPinned uint32 = iota
+	udpTargetProvisional
+	udpTargetRefused
+)
+
+type udpLocalRejections interface {
+	LocalPortRejections() uint64
+}
+
+// udpForwardSession owns a connected guest UDP endpoint for one host client.
+// Reusing the session keeps the source port stable for its guest target.
 type udpForwardSession struct {
 	client netip.AddrPort
 	guest  *gonet.UDPConn
@@ -491,11 +502,45 @@ type udpForwardSession struct {
 	ctx    context.Context
 	clock  *activityClock
 	rx     BandwidthFlow
+
+	target     tcpip.FullAddress
+	rejections udpLocalRejections
+	// Pinning and retirement are serialized by PortForwarder.mu.
+	targetState atomic.Uint32
+	closeOnce   sync.Once
 }
 
 func (s *udpForwardSession) close() {
-	s.clock.stop()
-	_ = s.guest.Close()
+	s.closeOnce.Do(func() {
+		s.clock.stop()
+		_ = s.guest.Close()
+	})
+}
+
+func (s *udpForwardSession) tryWrite(p []byte) (int, error) {
+	state := s.targetState.Load()
+	var before uint64
+	if state != udpTargetPinned {
+		// A prior socket error can preempt this write, but cannot prove this
+		// datagram was rejected.
+		s.ep.LastError()
+		before = s.rejections.LocalPortRejections()
+	}
+	n, err := s.ep.Write(bytes.NewReader(p), tcpip.WriteOptions{Atomic: true})
+	if err != nil {
+		return int(n), errors.New(err.String())
+	}
+	if state != udpTargetPinned {
+		next := udpTargetProvisional
+		if s.rejections.LocalPortRejections() != before {
+			next = udpTargetRefused
+		}
+		if next != state {
+			// A reply can pin the session while the write is in progress.
+			s.targetState.CompareAndSwap(state, next)
+		}
+	}
+	return int(n), nil
 }
 
 // PortForwarder binds host TCP listeners and UDP packet sockets prior to
@@ -517,7 +562,7 @@ type PortForwarder struct {
 	// Set before starting the relay workers. The sandbox owns the dialer.
 	guestTCP *GuestTCPDialer
 
-	// UDP sends share this gate. Save, rebind, and close drain active guest writes.
+	// UDP opens and writes share this gate. Save, rebind, and close exclude both.
 	// Acquire it before mu when an operation needs both.
 	udpHandoff sync.RWMutex
 
@@ -1224,7 +1269,7 @@ func (pf *PortForwarder) dialGuestTCP(ctx context.Context, s *stack.Stack, guest
 	if fallback {
 		targets[1] = guestLoopbackAddr(guestAddr.Port)
 		count++
-		if prefersGuestLoopback(s, header.TCPProtocolNumber, guestAddr) {
+		if target, _ := selectGuestTarget(s, header.TCPProtocolNumber, guestAddr); target != guestAddr {
 			targets[0], targets[1] = targets[1], targets[0]
 		}
 	}
@@ -1336,12 +1381,7 @@ func (pf *PortForwarder) forwardUDPToGuest(b *boundUDPForward, sess *udpForwardS
 		}, func() { sess.clock.finishSend(attempted) })
 		return
 	}
-	var err error
-	if sess.ctx.Err() != nil {
-		err = net.ErrClosed
-	} else {
-		_, err = pf.sendPublishedDatagram(b, sess, p)
-	}
+	_, err := pf.sendPublishedDatagram(b, sess, p)
 	sess.clock.finishSend(!errors.Is(err, net.ErrClosed))
 	if err != nil && !errors.Is(err, net.ErrClosed) {
 		pf.log.Debug("netbackend: write forwarded datagram to guest", "client", sess.client, "error", err)
@@ -1357,34 +1397,41 @@ func (pf *PortForwarder) sendPublishedDatagram(b *boundUDPForward, sess *udpForw
 	if !active || sess.ctx.Err() != nil {
 		return 0, net.ErrClosed
 	}
-	// The scheduler must not wait on gonet's writable event when the endpoint cannot send.
-	n, err := sess.ep.Write(bytes.NewReader(p), tcpip.WriteOptions{Atomic: true})
-	if err != nil {
-		return int(n), errors.New(err.String())
-	}
-	return int(n), nil
+	return sess.tryWrite(p)
 }
 
-// udpSession returns the session of client. It creates the session and its
-// reply goroutine on the first datagram. It returns nil when the forwarder is
-// closed or quiesced for save, the rule is at its session limit, or the guest
-// endpoint fails.
+// udpSession returns the client's cached session or opens one unless quiesced.
+// Only a refused provisional session can switch to a new loopback target.
 func (pf *PortForwarder) udpSession(b *boundUDPForward, client netip.AddrPort) *udpForwardSession {
 	pf.udpHandoff.RLock()
-	defer pf.udpHandoff.RUnlock()
 
 	pf.mu.Lock()
 	if pf.closed || b.closed || pf.stack == nil || pf.resumed != nil {
 		pf.mu.Unlock()
+		pf.udpHandoff.RUnlock()
 		return nil
 	}
-	if sess, ok := b.sessions[client]; ok {
-		if sess.ctx.Err() == nil {
+	sess := b.sessions[client]
+	if sess != nil {
+		if sess.ctx.Err() != nil {
+			delete(b.sessions, client)
+		} else if sess.targetState.Load() != udpTargetRefused {
 			pf.mu.Unlock()
+			pf.udpHandoff.RUnlock()
 			return sess
+		} else {
+			s, r := pf.stack, b.rule
+			pf.mu.Unlock()
+			// Avoid draining writers unless a listener appeared.
+			_, listenerKnown := selectGuestTarget(s, header.UDPProtocolNumber, sess.target)
+			pf.udpHandoff.RUnlock()
+			if !listenerKnown {
+				return sess
+			}
+			return pf.reprobeUDPSession(b, sess, s, r)
 		}
-		delete(b.sessions, client)
 	}
+	defer pf.udpHandoff.RUnlock()
 	if len(b.sessions) >= pf.udpMaxSessions {
 		hostPort := b.rule.HostPort
 		pf.mu.Unlock()
@@ -1395,12 +1442,54 @@ func (pf *PortForwarder) udpSession(b *boundUDPForward, client netip.AddrPort) *
 	r := b.rule
 	pf.mu.Unlock()
 
-	guestAddr := parseGuestFullAddr(r.GuestIP, r.GuestPort)
-	fallback := allowsLoopbackFallback(r.GuestIP)
-	target := guestAddr
-	if fallback && prefersGuestLoopback(s, header.UDPProtocolNumber, guestAddr) {
-		target = guestLoopbackAddr(guestAddr.Port)
+	target := parseGuestFullAddr(r.GuestIP, r.GuestPort)
+	established := true
+	if allowsLoopbackFallback(r.GuestIP) {
+		target, established = selectGuestTarget(s, header.UDPProtocolNumber, target)
 	}
+	return pf.openUDPSession(b, client, s, r, target, established)
+}
+
+func (pf *PortForwarder) reprobeUDPSession(b *boundUDPForward, sess *udpForwardSession, s *stack.Stack, r PortForwardRule) *udpForwardSession {
+	// Drain writes before acting on the refusal: a newer send can supersede it.
+	pf.udpHandoff.Lock()
+	defer pf.udpHandoff.Unlock()
+	pf.mu.Lock()
+	if pf.closed || b.closed || pf.stack != s || pf.resumed != nil || b.rule != r {
+		pf.mu.Unlock()
+		return nil
+	}
+	current := b.sessions[sess.client]
+	if current != nil && (current != sess || sess.targetState.Load() != udpTargetRefused) {
+		pf.mu.Unlock()
+		return current
+	}
+	// Refresh the listener lookup after taking the exclusive gate. A save
+	// or rebind could have run after the first lookup.
+	target, listenerKnown := selectGuestTarget(s, header.UDPProtocolNumber, sess.target)
+	if current == nil {
+		pf.mu.Unlock()
+		return pf.openUDPSession(b, sess.client, s, r, target, listenerKnown)
+	}
+	if !listenerKnown {
+		pf.mu.Unlock()
+		return sess
+	}
+	if target == sess.target {
+		// A pending error from the probe would consume the first write to this listener.
+		sess.ep.LastError()
+		sess.targetState.Store(udpTargetPinned)
+		pf.mu.Unlock()
+		return sess
+	}
+	delete(b.sessions, sess.client)
+	pf.mu.Unlock()
+	sess.close()
+	return pf.openUDPSession(b, sess.client, s, r, target, listenerKnown)
+}
+
+// openUDPSession requires udpHandoff to be held through setup and publication.
+func (pf *PortForwarder) openUDPSession(b *boundUDPForward, client netip.AddrPort, s *stack.Stack, r PortForwardRule, target tcpip.FullAddress, established bool) *udpForwardSession {
 	flowCtx, untrack, allowed := pf.trackPublishedFlow(header.UDPProtocolNumber, client.Addr().Unmap(), target)
 	if !allowed {
 		return nil
@@ -1418,8 +1507,20 @@ func (pf *PortForwarder) udpSession(b *boundUDPForward, client netip.AddrPort) *
 		pf.log.Debug("netbackend: connect guest UDP endpoint", "client", client, "error", err.String())
 		return nil
 	}
-	guest := gonet.NewUDPConn(&wq, ep)
-	sess := &udpForwardSession{client: client, guest: guest, ep: ep, ctx: flowCtx, clock: newActivityClock()}
+	sess := &udpForwardSession{
+		client: client,
+		guest:  gonet.NewUDPConn(&wq, ep),
+		ep:     ep,
+		ctx:    flowCtx,
+		clock:  newActivityClock(),
+		target: target,
+	}
+	if !established {
+		if rejections, ok := ep.(udpLocalRejections); ok {
+			sess.rejections = rejections
+			sess.targetState.Store(udpTargetProvisional)
+		}
+	}
 
 	// Only this rule's serveUDP goroutine inserts sessions, so the earlier
 	// lookup cannot race with another insert for the same key.
@@ -1427,7 +1528,7 @@ func (pf *PortForwarder) udpSession(b *boundUDPForward, client netip.AddrPort) *
 	if pf.closed || b.closed || pf.stack != s || pf.resumed != nil || b.rule != r || flowCtx.Err() != nil {
 		pf.mu.Unlock()
 		untrack()
-		_ = guest.Close()
+		sess.close()
 		return nil
 	}
 	b.sessions[client] = sess
@@ -1444,7 +1545,7 @@ func (pf *PortForwarder) runUDPSession(b *boundUDPForward, sess *udpForwardSessi
 	defer pf.wg.Done()
 	defer untrack()
 	if pf.natPolicy != nil {
-		stop := context.AfterFunc(sess.ctx, func() { _ = sess.guest.Close() })
+		stop := context.AfterFunc(sess.ctx, sess.close)
 		defer stop()
 	}
 	defer func() {
@@ -1462,16 +1563,7 @@ func (pf *PortForwarder) runUDPSession(b *boundUDPForward, sess *udpForwardSessi
 	udpIdle := pf.udpIdle
 	pf.mu.Unlock()
 	pumpDatagrams(sess.guest, func(p []byte) error {
-		err := sendRelayDatagram(sess.ctx, sess.clock, pf.bandwidth, BandwidthTX, len(p), func() (int, error) {
-			if sess.ctx.Err() != nil {
-				return 0, net.ErrClosed
-			}
-			return b.packetConn.WriteToUDPAddrPort(p, sess.client)
-		})
-		if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errBandwidthQueueFull) {
-			pf.log.Debug("netbackend: write guest reply to host client", "client", sess.client, "error", err)
-		}
-		return err
+		return pf.replyUDPToHost(b, sess, p)
 	}, sess.clock, udpIdle)
 }
 
@@ -1503,6 +1595,31 @@ func (pf *PortForwarder) HasOpenUDPSessions() bool {
 	return false
 }
 
+func (pf *PortForwarder) replyUDPToHost(b *boundUDPForward, sess *udpForwardSession, p []byte) error {
+	// Claim the reply before any bandwidth wait. Deletion and confirmation
+	// use the same lock, so a retired endpoint cannot claim a reply.
+	pf.mu.Lock()
+	if b.sessions[sess.client] != sess || sess.ctx.Err() != nil {
+		pf.mu.Unlock()
+		return net.ErrClosed
+	}
+	sess.targetState.Store(udpTargetPinned)
+	pf.mu.Unlock()
+	err := sendRelayDatagram(sess.ctx, sess.clock, pf.bandwidth, BandwidthTX, len(p), func() (int, error) {
+		pf.mu.Lock()
+		active := b.sessions[sess.client] == sess
+		pf.mu.Unlock()
+		if !active || sess.ctx.Err() != nil {
+			return 0, net.ErrClosed
+		}
+		return b.packetConn.WriteToUDPAddrPort(p, sess.client)
+	})
+	if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errBandwidthQueueFull) {
+		pf.log.Debug("netbackend: write guest reply to host client", "client", sess.client, "error", err)
+	}
+	return err
+}
+
 var guestLoopbackIPv4 = tcpip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 func guestLoopbackAddr(port uint16) tcpip.FullAddress {
@@ -1517,14 +1634,15 @@ func allowsLoopbackFallback(guestIP string) bool {
 	return guestIP == "" || guestIP == DefaultGuestIPv4
 }
 
-func prefersGuestLoopback(s *stack.Stack, transProto tcpip.TransportProtocolNumber, guestAddr tcpip.FullAddress) bool {
-	if s.HasBoundEndpoint(header.IPv4ProtocolNumber, transProto, guestAddr.Addr, guestAddr.Port) {
-		return false
+func selectGuestTarget(s *stack.Stack, transProto tcpip.TransportProtocolNumber, guestAddr tcpip.FullAddress) (target tcpip.FullAddress, listenerKnown bool) {
+	if s.HasBoundEndpoint(header.IPv4ProtocolNumber, transProto, guestAddr.Addr, guestAddr.Port) ||
+		s.HasBoundEndpoint(header.IPv4ProtocolNumber, transProto, tcpip.Address{}, guestAddr.Port) {
+		return guestAddr, true
 	}
-	if s.HasBoundEndpoint(header.IPv4ProtocolNumber, transProto, tcpip.Address{}, guestAddr.Port) {
-		return false
+	if s.HasBoundEndpoint(header.IPv4ProtocolNumber, transProto, guestLoopbackIPv4, guestAddr.Port) {
+		return guestLoopbackAddr(guestAddr.Port), true
 	}
-	return s.HasBoundEndpoint(header.IPv4ProtocolNumber, transProto, guestLoopbackIPv4, guestAddr.Port)
+	return guestAddr, false
 }
 
 func parseGuestFullAddr(ipStr string, port uint16) tcpip.FullAddress {
