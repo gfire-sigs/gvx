@@ -16,6 +16,7 @@ package gvx
 
 import (
 	"fmt"
+	"io"
 	"path"
 	"slices"
 	"strings"
@@ -33,6 +34,14 @@ const hostDevRoot = "/dev"
 // LANDLOCK_ACCESS_FS_IOCTL_DEV. Device grants need it, because an older ABI
 // leaves ioctl(2) on every opened device unrestricted.
 const minDeviceLandlockABI = 5
+
+// minDeviceLandlockABIOptIn is the oldest Landlock ABI that
+// Config.DeviceLandlockV4 accepts.
+const minDeviceLandlockABIOptIn = 4
+
+// deviceLandlockV4Warning is written to Config.Warnings when device grants
+// rely on Config.DeviceLandlockV4.
+const deviceLandlockV4Warning = "gvx: warning: extension host devices under Landlock ABI v%d: opens are limited to the granted paths and seccomp limits ioctl commands, but without IOCTL_DEV (ABI v5) an allowed ioctl command is not scoped to one device\n"
 
 // deviceFilterNVProxy names the core-owned nvproxy seccomp rule set.
 const deviceFilterNVProxy = "nvproxy"
@@ -172,24 +181,28 @@ func parseDeviceFilter(name string, nvproxyFilters bool) (deviceGrants, error) {
 // not enforce Landlock at minDeviceLandlockABI or later. Without that ABI, an
 // openat(2) relative to the pinned /dev descriptor could reach every host
 // device. abi is the Landlock ABI of the running kernel, or of the ruleset
-// that hostlockdown.Apply enforced.
-func checkDeviceLockdown(g deviceGrants, goos string, allowBindAttach bool, abi int) error {
+// that hostlockdown.Apply enforced. With allowV4, ABI v4 is accepted and
+// weak reports it so the caller can warn.
+func checkDeviceLockdown(g deviceGrants, goos string, allowBindAttach bool, abi int, allowV4 bool) (weak bool, err error) {
 	if g.empty() {
-		return nil
+		return false, nil
 	}
 	if goos == "android" {
-		return fmt.Errorf("%w: extension host devices need Landlock, which Android skips", ErrInvalidConfig)
+		return false, fmt.Errorf("%w: extension host devices need Landlock, which Android skips", ErrInvalidConfig)
 	}
 	if allowBindAttach {
-		return fmt.Errorf("%w: extension host devices need Landlock, which AllowBindAttach skips", ErrInvalidConfig)
+		return false, fmt.Errorf("%w: extension host devices need Landlock, which AllowBindAttach skips", ErrInvalidConfig)
 	}
 	if abi < minDeviceLandlockABI {
-		if abi == 0 {
-			return fmt.Errorf("%w: extension host devices need Landlock ABI v%d or later; Landlock is not available", ErrPlatformUnavailable, minDeviceLandlockABI)
+		if allowV4 && abi >= minDeviceLandlockABIOptIn {
+			return true, nil
 		}
-		return fmt.Errorf("%w: extension host devices need Landlock ABI v%d or later; the kernel has v%d", ErrPlatformUnavailable, minDeviceLandlockABI, abi)
+		if abi == 0 {
+			return false, fmt.Errorf("%w: extension host devices need Landlock ABI v%d or later; Landlock is not available", ErrPlatformUnavailable, minDeviceLandlockABI)
+		}
+		return false, fmt.Errorf("%w: extension host devices need Landlock ABI v%d or later; the kernel has v%d (set DeviceLandlockV4 to accept v%d)", ErrPlatformUnavailable, minDeviceLandlockABI, abi, minDeviceLandlockABIOptIn)
 	}
-	return nil
+	return false, nil
 }
 
 // The host /dev directory descriptor that core pins for device grants. It is
@@ -235,4 +248,11 @@ func (s *Sandbox) extensionDeviceMounts() []hostlockdown.HostMount {
 		out = append(out, hostlockdown.HostMount{Path: p, Device: true})
 	}
 	return out
+}
+
+// warnDeviceLandlockV4 writes deviceLandlockV4Warning to w when weak is set.
+func warnDeviceLandlockV4(w io.Writer, weak bool, abi int) {
+	if weak && w != nil {
+		fmt.Fprintf(w, deviceLandlockV4Warning, abi)
+	}
 }

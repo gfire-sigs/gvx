@@ -28,6 +28,12 @@ import (
 // one tested setting can export it once instead of passing the flag per run.
 const EnvDriverVersion = "GVX_GPU_DRIVER_VERSION"
 
+// EnvAllowLandlockV4 names the environment variable that accepts a host
+// lockdown with Landlock ABI v4, which lacks IOCTL_DEV, for --gpus. "1" or
+// "true" sets gvx.Config.DeviceLandlockV4; gvx then warns on every run that
+// relies on it.
+const EnvAllowLandlockV4 = "GVX_GPU_ALLOW_LANDLOCK_V4"
+
 // ErrUnsupportedDriver reports a host driver that nvproxy does not support
 // and that no explicit driver version overrides.
 var ErrUnsupportedDriver = errors.New("nvproxy: unsupported host NVIDIA driver")

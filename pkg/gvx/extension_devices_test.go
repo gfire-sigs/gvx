@@ -119,30 +119,63 @@ func TestExtensionDeviceFilterNVProxyNeedsTag(t *testing.T) {
 }
 
 func TestCheckDeviceLockdownNeedsLandlockV5(t *testing.T) {
+	chk := func(g deviceGrants, goos string, allowBindAttach bool, abi int) error {
+		_, err := checkDeviceLockdown(g, goos, allowBindAttach, abi, false)
+		return err
+	}
 	g := deviceGrants{paths: []string{"/dev/nvidiactl"}}
-	if err := checkDeviceLockdown(deviceGrants{}, "linux", true, 0); err != nil {
+	if err := chk(deviceGrants{}, "linux", true, 0); err != nil {
 		t.Fatalf("no grants: %v", err)
 	}
-	if err := checkDeviceLockdown(g, "linux", false, minDeviceLandlockABI); err != nil {
+	if err := chk(g, "linux", false, minDeviceLandlockABI); err != nil {
 		t.Fatalf("ABI v%d: %v", minDeviceLandlockABI, err)
 	}
-	if err := checkDeviceLockdown(g, "linux", false, 7); err != nil {
+	if err := chk(g, "linux", false, 7); err != nil {
 		t.Fatalf("ABI v7: %v", err)
 	}
 	for _, abi := range []int{0, 1, 4} {
-		if err := checkDeviceLockdown(g, "linux", false, abi); !errors.Is(err, ErrPlatformUnavailable) {
+		if err := chk(g, "linux", false, abi); !errors.Is(err, ErrPlatformUnavailable) {
 			t.Errorf("ABI v%d: err = %v, want ErrPlatformUnavailable", abi, err)
 		}
 	}
-	if err := checkDeviceLockdown(g, "linux", true, 6); !errors.Is(err, ErrInvalidConfig) {
+	if err := chk(g, "linux", true, 6); !errors.Is(err, ErrInvalidConfig) {
 		t.Errorf("AllowBindAttach: err = %v, want ErrInvalidConfig", err)
 	}
-	if err := checkDeviceLockdown(g, "android", false, 6); !errors.Is(err, ErrInvalidConfig) {
+	if err := chk(g, "android", false, 6); !errors.Is(err, ErrInvalidConfig) {
 		t.Errorf("android: err = %v, want ErrInvalidConfig", err)
 	}
 	filtersOnly := deviceGrants{nvproxy: true, nvproxyCaps: nvconf.DefaultDriverCaps}
-	if err := checkDeviceLockdown(filtersOnly, "linux", false, 4); err == nil {
+	if err := chk(filtersOnly, "linux", false, 4); err == nil {
 		t.Error("filters only on ABI v4 accepted")
+	}
+}
+
+func TestCheckDeviceLockdownLandlockV4OptIn(t *testing.T) {
+	g := deviceGrants{paths: []string{"/dev/nvidiactl"}}
+	weak, err := checkDeviceLockdown(g, "linux", false, 4, true)
+	if err != nil || !weak {
+		t.Fatalf("ABI v4 with opt-in: weak=%t err=%v, want weak and no error", weak, err)
+	}
+	for _, abi := range []int{0, 1, 3} {
+		if _, err := checkDeviceLockdown(g, "linux", false, abi, true); !errors.Is(err, ErrPlatformUnavailable) {
+			t.Errorf("ABI v%d with opt-in: err = %v, want ErrPlatformUnavailable", abi, err)
+		}
+	}
+	if weak, err := checkDeviceLockdown(g, "linux", false, minDeviceLandlockABI, true); err != nil || weak {
+		t.Errorf("ABI v%d with opt-in: weak=%t err=%v, want neither", minDeviceLandlockABI, weak, err)
+	}
+	if _, err := checkDeviceLockdown(g, "linux", true, 4, true); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("AllowBindAttach with opt-in: err = %v, want ErrInvalidConfig", err)
+	}
+	var buf strings.Builder
+	warnDeviceLandlockV4(&buf, true, 4)
+	if !strings.Contains(buf.String(), "IOCTL_DEV") {
+		t.Errorf("warning %q does not name IOCTL_DEV", buf.String())
+	}
+	buf.Reset()
+	warnDeviceLandlockV4(&buf, false, 6)
+	if buf.Len() != 0 {
+		t.Errorf("warning written for a v6 lockdown: %q", buf.String())
 	}
 }
 

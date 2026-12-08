@@ -381,7 +381,7 @@ func (s *Sandbox) openExtensionDevices(devices deviceGrants, alreadyLocked bool)
 		return err
 	}
 	if !s.cfg.DisableHostLockdown && !alreadyLocked {
-		if err := checkDeviceLockdown(devices, runtime.GOOS, s.cfg.AllowBindAttach, landlockABI()); err != nil {
+		if _, err := checkDeviceLockdown(devices, runtime.GOOS, s.cfg.AllowBindAttach, landlockABI(), s.cfg.DeviceLandlockV4); err != nil {
 			return fmt.Errorf("gvx: extension host devices: %w", err)
 		}
 	}

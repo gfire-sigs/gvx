@@ -700,6 +700,14 @@ type Config struct {
 	// work must set this field.
 	DisableHostLockdown bool
 
+	// DeviceLandlockV4 accepts extension host devices under a lockdown whose
+	// Landlock ABI is v4, which lacks IOCTL_DEV. Landlock still limits opens
+	// to the granted device paths and seccomp still limits ioctl commands, but
+	// an allowed ioctl command is not scoped to one device. New writes a
+	// warning to Warnings when it relies on this. ABI v5 or later needs no
+	// setting.
+	DeviceLandlockV4 bool
+
 	// Extensions lists optional host-backed sandbox extensions bound to this
 	// Sandbox instance before host lockdown. Core defines no global registry;
 	// every caller supplies extensions explicitly per sandbox.

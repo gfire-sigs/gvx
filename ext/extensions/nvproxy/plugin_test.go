@@ -137,3 +137,22 @@ func TestLockdownRequirements(t *testing.T) {
 		t.Errorf("DeviceFilters = %q, want %q", got.DeviceFilters, want)
 	}
 }
+
+func TestCLIPluginAllowLandlockV4(t *testing.T) {
+	cfg, err := applyArgs(t, map[string]string{EnvAllowLandlockV4: "1"})
+	if err != nil || cfg.DeviceLandlockV4 {
+		t.Fatalf("no --gpus: DeviceLandlockV4=%t err=%v, want unset", cfg.DeviceLandlockV4, err)
+	}
+	for _, tc := range []struct {
+		val  string
+		want bool
+	}{{"", false}, {"0", false}, {"false", false}, {"1", true}, {"true", true}, {"TRUE", true}} {
+		cfg, err := applyArgs(t, map[string]string{EnvAllowLandlockV4: tc.val}, "--gpus=all")
+		if err != nil || cfg.DeviceLandlockV4 != tc.want {
+			t.Errorf("%s=%q: DeviceLandlockV4=%t err=%v, want %t", EnvAllowLandlockV4, tc.val, cfg.DeviceLandlockV4, err, tc.want)
+		}
+	}
+	if _, err := applyArgs(t, map[string]string{EnvAllowLandlockV4: "yes"}, "--gpus=all"); !errors.Is(err, gvx.ErrInvalidConfig) {
+		t.Errorf("%s=yes: err %v, want ErrInvalidConfig", EnvAllowLandlockV4, err)
+	}
+}

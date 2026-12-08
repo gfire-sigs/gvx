@@ -23,6 +23,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"z.gfire.dev/gvx/pkg/gvx"
 )
@@ -124,6 +125,15 @@ func (p *CLIPlugin) ApplyConfig(cfg *gvx.Config) error {
 	version := p.driverVersion
 	if version == "" && p.getenv != nil {
 		version = p.getenv(EnvDriverVersion)
+	}
+	if p.getenv != nil {
+		switch strings.ToLower(strings.TrimSpace(p.getenv(EnvAllowLandlockV4))) {
+		case "", "0", "false":
+		case "1", "true":
+			cfg.DeviceLandlockV4 = true
+		default:
+			return fmt.Errorf("%w: %s=%q: want 1 or true", gvx.ErrInvalidConfig, EnvAllowLandlockV4, p.getenv(EnvAllowLandlockV4))
+		}
 	}
 	cfg.Extensions = append(cfg.Extensions, NewExtension(Options{DriverVersion: version, Caps: p.caps}))
 	return nil

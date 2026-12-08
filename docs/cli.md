@@ -476,7 +476,7 @@ rungvx run --gpus all IMAGE nvidia-smi   # IMAGE carries the user-space librarie
 | **Devices** | `--gpus all` exposes `/dev/nvidiactl`, `/dev/nvidia-uvm`, and each host `/dev/nvidia<N>`; `profiling` adds `/dev/nvidia-uvm-tools`. |
 | **Driver version** | A supported host driver needs no setting. An unsupported one fails and names the closest supported release on the same branch. `--gpu-driver-version` or `GVX_GPU_DRIVER_VERSION` selects a supported version explicitly; nothing is substituted silently, because nvproxy matches the ioctl structures of the driver exactly. |
 | **Capabilities** | `--gpu-caps` takes `compute`, `utility`, `graphics`, `video`, `ngx`, `profiling`, `rdma`, or `all`. The default is `compute,utility`. |
-| **Host lockdown** | Needs Landlock ABI v5 or later (Linux 6.10) for `IOCTL_DEV`. Under lockdown, `rungvx` refuses `--gpus` on older kernels and with `--allow-bind-attach`. The Sentry opens the devices relative to one pinned `/dev` descriptor; seccomp allows the nvproxy ioctls for the selected capabilities only. |
+| **Host lockdown** | Needs Landlock ABI v5 or later (Linux 6.10) for `IOCTL_DEV`. Under lockdown, `rungvx` refuses `--gpus` on older kernels and with `--allow-bind-attach`. `GVX_GPU_ALLOW_LANDLOCK_V4=1` accepts ABI v4 (Linux 6.7 to 6.9) with a warning: opens stay limited to the device paths and ioctl commands to the nvproxy set, but commands are not scoped to one device. The Sentry opens the devices relative to one pinned `/dev` descriptor; seccomp allows the nvproxy ioctls for the selected capabilities only. |
 | **Checkpointing** | Refuses `-checkpoint-dir`, `rungvx restore`, and control-socket checkpoints. |
 
 [`components/nvproxy-extension.md`](components/nvproxy-extension.md) maps the extension to its files.
