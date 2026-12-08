@@ -371,7 +371,8 @@ func writeImage(dst io.WriterAt, root *fsNode, l *imageLayout) error {
 	}
 
 	// Metadata area.
-	mw := bufio.NewWriterSize(io.NewOffsetWriter(dst, int64(l.metaBlk)*int64(l.bs)), 1<<20)
+	metaPadded := (l.metaBytes + uint64(l.bs) - 1) &^ (uint64(l.bs) - 1)
+	mw := bufio.NewWriterSize(io.NewOffsetWriter(dst, int64(l.metaBlk)*int64(l.bs)), int(min(metaPadded, 1<<20)))
 	var pos uint64
 	pad := func(to uint64) error {
 		var zeros [erofsInodeAlign]byte
