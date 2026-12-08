@@ -360,7 +360,8 @@ type Config struct {
 	// UDPEgressFilter optionally admits or drops each outbound NAT UDP flow
 	// by its host destination. StreamInterceptor sees only TCP streams, so an
 	// embedder that owns egress through it decides UDP here. It requires
-	// NetModeNAT.
+	// NetModeNAT. A checkpoint does not record the filter, so set it again in
+	// the Config passed to Restore.
 	UDPEgressFilter netbackend.UDPEgressFilter
 
 	// OCIImage specifies an OCI image reference, OCI archive tar path, or
