@@ -107,6 +107,47 @@ func testCheckpointEndsOpenNetDialTunnel(t *testing.T, mode NetworkMode, stream,
 	}
 }
 
+// TestCheckpointStreamResumesNetDialBeforeTransfer dials a new net.dial tunnel
+// while a leave-running checkpoint stream still transfers its bundle. The save
+// already ended, so the dial must succeed instead of failing with BUSY.
+func TestCheckpointStreamResumesNetDialBeforeTransfer(t *testing.T) {
+	cacheDir, regURL, imgRef := buildControlTestImage(t)
+	cfg := Config{
+		Name:            "net-dial-ckpt-stream-resume",
+		OCIImage:        imgRef,
+		OCICacheDir:     cacheDir,
+		RegistryBaseURL: regURL,
+		NetworkMode:     NetModeNAT,
+	}
+	rs := startControlTestSandbox(t, cfg)
+	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	st := guestStack(rs.sb)
+
+	tunnel, _ := dialGuestEcho(ctx, t, rs.client, st, 18081)
+
+	ckpt, err := rs.client.OpenStream(ctx, control.MethodCheckpointStream, control.CheckpointStreamRequest{LeaveRunning: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ckpt.Close()
+	if err := ckpt.WaitResponse(ctx, nil); err != nil {
+		t.Fatalf("checkpoint_stream with an open net.dial tunnel: %v", err)
+	}
+	// The save ended before the transfer, so a new dial must succeed while
+	// the bundle still transfers.
+	dialGuestEcho(ctx, t, rs.client, st, 18082)
+
+	var b [1]byte
+	if n, err := tunnel.ReadData(ctx, control.ChannelGeneric, b[:]); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("tunnel read after checkpoint = %d bytes, %v; want EOF", n, err)
+	}
+	if data, err := io.ReadAll(ckpt.ChannelReader(ctx, control.ChannelGeneric)); err != nil || len(data) == 0 {
+		t.Fatalf("checkpoint_stream bundle = %d bytes, %v", len(data), err)
+	}
+}
+
 // holdWriteInShaper sends client bytes into tunnel and verifies that none
 // reach guest, so the relay waits for receive bandwidth.
 func holdWriteInShaper(ctx context.Context, t *testing.T, tunnel *control.Stream, guest net.Conn) {
