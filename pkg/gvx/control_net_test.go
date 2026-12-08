@@ -15,6 +15,7 @@
 package gvx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -451,6 +452,79 @@ func TestCheckpointEndsNetDialTunnelBlockedInGuestWrite(t *testing.T) {
 		}
 	}
 	checkpointWithin(ctx, t, rs.sb, func() { _ = guest.Close() })
+}
+
+// TestNetDialClientCloseEndsGuestConnection closes the client side of a
+// net.dial stream and expects the guest connection to end.
+func TestNetDialClientCloseEndsGuestConnection(t *testing.T) {
+	cacheDir, regURL, imgRef := buildControlTestImage(t)
+	rs := startControlTestSandbox(t, Config{
+		Name:            "net-dial-close",
+		OCIImage:        imgRef,
+		OCICacheDir:     cacheDir,
+		RegistryBaseURL: regURL,
+		NetworkMode:     NetModeNAT,
+	})
+	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	tunnel, guest := dialGuestEcho(ctx, t, rs.client, guestStack(rs.sb), 18092)
+	tunnel.Close()
+	if err := guest.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := guest.Read(make([]byte, 1))
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		t.Fatal("the guest connection stayed open 5 s after the client closed the net.dial stream")
+	}
+	if n != 0 || err == nil {
+		t.Fatalf("guest read after the client closed the stream = %d bytes, %v; want EOF or reset", n, err)
+	}
+}
+
+// TestNetDialClientCloseAfterHalfClosesKeepsQueuedBytes closes the client
+// stream after both sides half-closed while the receive limit still holds
+// client bytes in the sandbox. The guest must receive every byte.
+func TestNetDialClientCloseAfterHalfClosesKeepsQueuedBytes(t *testing.T) {
+	cacheDir, regURL, imgRef := buildControlTestImage(t)
+	rs := startControlTestSandbox(t, Config{
+		Name:             "net-dial-close-half",
+		OCIImage:         imgRef,
+		OCICacheDir:      cacheDir,
+		RegistryBaseURL:  regURL,
+		NetworkMode:      NetModeNAT,
+		NetworkBandwidth: netbackend.BandwidthRates{RXBPS: 1_000_000},
+	})
+	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	tunnel, guest := dialGuestEcho(ctx, t, rs.client, guestStack(rs.sb), 18093)
+	if err := guest.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := tunnel.ReadData(ctx, control.ChannelGeneric, make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("tunnel read after the guest half-closed = %d bytes, %v; want EOF", n, err)
+	}
+	tail := make([]byte, 256<<10)
+	for i := range tail {
+		tail[i] = byte(i)
+	}
+	if err := tunnel.WriteData(ctx, control.ChannelGeneric, tail, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := tunnel.CloseChannel(control.ChannelGeneric); err != nil {
+		t.Fatal(err)
+	}
+	tunnel.Close()
+	if err := guest.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(guest)
+	if err != nil || !bytes.Equal(got, tail) {
+		t.Fatalf("guest read %d of %d bytes, %v; want all bytes and EOF", len(got), len(tail), err)
+	}
 }
 
 // checkpointWithin runs a checkpoint that leaves sb running and fails when it

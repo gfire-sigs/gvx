@@ -45,7 +45,7 @@ Every `gvx-ctrl/2` frame starts with a 12-byte big-endian header followed by `Le
 
 Each stream maintains a credit-based flow-control window initialized to `1 MiB`; receivers transmit `WINDOW_UPDATE` once at least `256 KiB` has been consumed. Setting `COMPRESSED_ZSTD` is valid on `DATA` frames only, with both compressed and decompressed lengths bounded by `max_frame_bytes`. Setting `HAS_FDS` is valid on Unix-socket `REQUEST` frames only when `mount.volume_attach` (or bind attach) is permitted; ancillary descriptors immediately follow via `SCM_RIGHTS`.
 
-A client sends `CANCEL` to end a stream before the server finishes it; the server then cancels its handler context. The Go client sends it from `Stream.Cancel`, and from `Client.Call` when the caller's context ends. A context that ends a wait in `Stream.WaitResponse`, `ReadData`, or `RecvEvent` leaves the stream open.
+A client sends `CANCEL` to end a stream before the server finishes it; the server then cancels its handler context. The Go client sends `CANCEL` from `Stream.Cancel`, from `Client.Call` when its context ends, and from `Stream.Close` on unfinished client streams. `Stream.Close` sends no `CANCEL` after a terminal `RESPONSE`, a `CANCEL`, or a finished event stream. It also sends none once every active data channel has closed in both directions without open events. A context that ends a wait in `Stream.WaitResponse`, `ReadData`, `WriteData`, or `RecvEvent` leaves the stream open.
 
 ---
 
@@ -114,7 +114,7 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 | `resource.update` | Unary | Update memory, CPU bandwidth, PIDs, LAN isolation, NAT rates (`net_tx_bps`, `net_rx_bps`), or mutable tunables. |
 | `port.list` | Unary | List static, auto-published, and dynamic port and guest Unix socket rules (`guest_socket`). |
 | `port.add` / `port.remove` | Unary | Add or remove host-to-guest NAT port rules and guest Unix socket rules. |
-| `net.dial` | Bidirectional stream | Dial a guest TCP endpoint inside Netstack and relay bytes on channel `0`. A checkpoint closes the guest connection, so channel `0` reads EOF. |
+| `net.dial` | Bidirectional stream | Dial a guest TCP endpoint inside Netstack and relay bytes on channel `0`. Closing the client stream ends the guest connection. A checkpoint closes the guest connection, so channel `0` reads EOF. |
 | `net.policy_get` / `net.policy_set` | Unary | Read (`net.policy.read`) or atomically replace (`net.policy.write`) the active JSON host NAT policy (bounded by 64 KiB and negotiated frame size). |
 | `net.unix_forward` / `net.unix_accept` | Event / bidirectional stream | Bind a guest Unix listener, emit `unix.accept` events, and claim each `conn_id` stream. |
 | `mount.list` / `mount.add` / `mount.remount` / `mount.remove` | Unary (optional FD) | Inspect, attach (`tmpfs`, `SCM_RIGHTS` `ext4lite`, or bind), toggle `ro`/`rw`, or unmount targets. |

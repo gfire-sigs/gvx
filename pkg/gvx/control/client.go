@@ -251,7 +251,7 @@ func (c *Client) OpenStream(ctx context.Context, method string, params any, fds 
 		Payload:  payload,
 		FDs:      fds,
 	}); err != nil {
-		stream.Close()
+		stream.abort(err)
 		return nil, err
 	}
 	return stream, nil
