@@ -45,6 +45,7 @@ func newLoopbackNICStack(t *testing.T) *stack.Stack {
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 	})
+	t.Cleanup(s.Close)
 	if err := s.CreateNIC(1, loopback.New()); err != nil {
 		t.Fatalf("CreateNIC: %s", err)
 	}

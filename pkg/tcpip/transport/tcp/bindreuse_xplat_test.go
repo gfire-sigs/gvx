@@ -15,10 +15,15 @@
 package tcp_test
 
 import (
+	"sync"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/header"
+	"z.gfire.dev/gvx/pkg/tcpip/link/loopback"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
+	"z.gfire.dev/gvx/pkg/tcpip/network/ipv6"
+	"z.gfire.dev/gvx/pkg/tcpip/stack"
 	"z.gfire.dev/gvx/pkg/tcpip/transport/tcp"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -158,5 +163,311 @@ func TestReuseAddrBindBesideConnectedEndpoint(t *testing.T) {
 	}
 	if err := eps[1].Listen(1); err != nil {
 		t.Fatalf("Listen(wildcard): %s", err)
+	}
+}
+
+var (
+	altIPv4Addr     = tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	loopbackIPv6    = tcpip.AddrFrom16([16]byte{15: 1})
+	v4MappedLoopIP6 = tcpip.AddrFrom16([16]byte{10: 0xff, 11: 0xff, 12: 127, 13: 0, 14: 0, 15: 1})
+)
+
+func newDualStackMultiNICStack(t *testing.T) *stack.Stack {
+	t.Helper()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+	})
+	t.Cleanup(s.Close)
+
+	for _, nic := range []struct {
+		id    tcpip.NICID
+		addrs []tcpip.ProtocolAddress
+	}{
+		{
+			id: 1,
+			addrs: []tcpip.ProtocolAddress{
+				{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: loopbackAddr.WithPrefix()},
+				{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: loopbackIPv6.WithPrefix()},
+			},
+		},
+		{
+			id: 2,
+			addrs: []tcpip.ProtocolAddress{
+				{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: altIPv4Addr.WithPrefix()},
+			},
+		},
+	} {
+		if err := s.CreateNIC(nic.id, loopback.New()); err != nil {
+			t.Fatalf("CreateNIC(%d): %s", nic.id, err)
+		}
+		for _, pa := range nic.addrs {
+			if err := s.AddProtocolAddress(nic.id, pa, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(%d, %s): %s", nic.id, pa.AddressWithPrefix.Address, err)
+			}
+		}
+	}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: 1},
+		{Destination: header.IPv6EmptySubnet, NIC: 1},
+	})
+	return s
+}
+
+type epSpec struct {
+	netProto     tcpip.NetworkProtocolNumber
+	v6Only       bool
+	reuseAddr    bool
+	reusePort    bool
+	bindToDevice tcpip.NICID
+}
+
+func TestBindListenConflictExtendedMatrix(t *testing.T) {
+	wildcard := tcpip.Address{}
+	for _, tc := range []struct {
+		name  string
+		specs [2]epSpec
+		calls []socketCall
+	}{
+		{
+			name: "dual-stack IPv6 wildcard listener blocks IPv4 loopback bind with SO_REUSEADDR",
+			specs: [2]epSpec{
+				{netProto: ipv6.ProtocolNumber, v6Only: false, reuseAddr: true},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true},
+			},
+			calls: []socketCall{bindCall(0, wildcard, false), listenCall(0, false), bindCall(1, loopbackAddr, true)},
+		},
+		{
+			name: "IPv4 loopback listener blocks dual-stack IPv6 wildcard bind with SO_REUSEADDR",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true},
+				{netProto: ipv6.ProtocolNumber, v6Only: false, reuseAddr: true},
+			},
+			calls: []socketCall{bindCall(0, loopbackAddr, false), listenCall(0, false), bindCall(1, wildcard, true)},
+		},
+		{
+			name: "V6Only IPv6 wildcard listener allows IPv4 loopback bind and listen",
+			specs: [2]epSpec{
+				{netProto: ipv6.ProtocolNumber, v6Only: true, reuseAddr: true},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true},
+			},
+			calls: []socketCall{bindCall(0, wildcard, false), listenCall(0, false), bindCall(1, loopbackAddr, false), listenCall(1, false)},
+		},
+		{
+			name: "IPv6 loopback listener blocks IPv6 wildcard bind with SO_REUSEADDR",
+			specs: [2]epSpec{
+				{netProto: ipv6.ProtocolNumber, v6Only: false, reuseAddr: true},
+				{netProto: ipv6.ProtocolNumber, v6Only: false, reuseAddr: true},
+			},
+			calls: []socketCall{bindCall(0, loopbackIPv6, false), listenCall(0, false), bindCall(1, wildcard, true)},
+		},
+		{
+			name: "IPv4-mapped IPv6 listener blocks IPv4 wildcard bind with SO_REUSEADDR",
+			specs: [2]epSpec{
+				{netProto: ipv6.ProtocolNumber, v6Only: false, reuseAddr: true},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true},
+			},
+			calls: []socketCall{bindCall(0, v4MappedLoopIP6, false), listenCall(0, false), bindCall(1, wildcard, true)},
+		},
+		{
+			name: "IPv4-mapped IPv6 listener blocks dual-stack IPv6 wildcard bind with SO_REUSEADDR",
+			specs: [2]epSpec{
+				{netProto: ipv6.ProtocolNumber, v6Only: false, reuseAddr: true},
+				{netProto: ipv6.ProtocolNumber, v6Only: false, reuseAddr: true},
+			},
+			calls: []socketCall{bindCall(0, v4MappedLoopIP6, false), listenCall(0, false), bindCall(1, wildcard, true)},
+		},
+		{
+			name: "distinct specific IPv4 addresses on two NICs both listen",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true},
+			},
+			calls: []socketCall{bindCall(0, loopbackAddr, false), listenCall(0, false), bindCall(1, altIPv4Addr, false), listenCall(1, false)},
+		},
+		{
+			name: "SO_BINDTODEVICE nic1 specific listener blocks unbound wildcard bind",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 1},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 0},
+			},
+			calls: []socketCall{bindCall(0, loopbackAddr, false), listenCall(0, false), bindCall(1, wildcard, true)},
+		},
+		{
+			name: "unbound wildcard listener blocks SO_BINDTODEVICE nic1 specific bind",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 0},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 1},
+			},
+			calls: []socketCall{bindCall(0, wildcard, false), listenCall(0, false), bindCall(1, loopbackAddr, true)},
+		},
+		{
+			name: "unbound wildcard listener blocks SO_BINDTODEVICE nic1 wildcard bind",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 0},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 1},
+			},
+			calls: []socketCall{bindCall(0, wildcard, false), listenCall(0, false), bindCall(1, wildcard, true)},
+		},
+		{
+			name: "SO_BINDTODEVICE nic1 and nic2 wildcard listeners do not conflict",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 1},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 2},
+			},
+			calls: []socketCall{bindCall(0, wildcard, false), listenCall(0, false), bindCall(1, wildcard, false), listenCall(1, false)},
+		},
+		{
+			name: "SO_BINDTODEVICE same nic1 specific listener blocks nic1 wildcard bind",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 1},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, bindToDevice: 1},
+			},
+			calls: []socketCall{bindCall(0, loopbackAddr, false), listenCall(0, false), bindCall(1, wildcard, true)},
+		},
+		{
+			name: "asymmetric SO_REUSEPORT on listener only rejects non-REUSEPORT bind",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, reusePort: true},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, reusePort: false},
+			},
+			calls: []socketCall{bindCall(0, loopbackAddr, false), listenCall(0, false), bindCall(1, wildcard, true)},
+		},
+		{
+			name: "asymmetric SO_REUSEPORT on second socket only rejects bind",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, reusePort: false},
+				{netProto: ipv4.ProtocolNumber, reuseAddr: true, reusePort: true},
+			},
+			calls: []socketCall{bindCall(0, loopbackAddr, false), listenCall(0, false), bindCall(1, wildcard, true)},
+		},
+		{
+			name: "SO_REUSEPORT wildcard listener first allows loopback bind and listen",
+			specs: [2]epSpec{
+				{netProto: ipv4.ProtocolNumber, reusePort: true},
+				{netProto: ipv4.ProtocolNumber, reusePort: true},
+			},
+			calls: []socketCall{bindCall(0, wildcard, false), listenCall(0, false), bindCall(1, loopbackAddr, false), listenCall(1, false)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newDualStackMultiNICStack(t)
+			var eps [2]tcpip.Endpoint
+			for i, spec := range tc.specs {
+				ep, err := s.NewEndpoint(tcp.ProtocolNumber, spec.netProto, new(waiter.Queue))
+				if err != nil {
+					t.Fatalf("NewEndpoint(%d): %s", i, err)
+				}
+				t.Cleanup(ep.Close)
+				if spec.netProto == ipv6.ProtocolNumber {
+					ep.SocketOptions().SetV6Only(spec.v6Only)
+				}
+				ep.SocketOptions().SetReuseAddress(spec.reuseAddr)
+				ep.SocketOptions().SetReusePort(spec.reusePort)
+				if spec.bindToDevice != 0 {
+					if err := ep.SocketOptions().SetBindToDevice(int32(spec.bindToDevice)); err != nil {
+						t.Fatalf("SetBindToDevice(%d): %s", spec.bindToDevice, err)
+					}
+				}
+				eps[i] = ep
+			}
+			for i, c := range tc.calls {
+				var err tcpip.Error
+				if c.listen {
+					err = eps[c.ep].Listen(1)
+				} else {
+					err = eps[c.ep].Bind(tcpip.FullAddress{Addr: c.addr, Port: displayPort})
+				}
+				_, inUse := err.(*tcpip.ErrPortInUse)
+				if err != nil && !inUse {
+					t.Fatalf("call %d on endpoint %d: %s", i+1, c.ep, err)
+				}
+				if inUse != c.inUse {
+					t.Fatalf("call %d on endpoint %d: got error %v, want ErrPortInUse %t", i+1, c.ep, err, c.inUse)
+				}
+			}
+		})
+	}
+}
+
+func TestClosedListenerAllowsOverlappingBind(t *testing.T) {
+	s := newLoopbackNICStack(t)
+	ep0, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, new(waiter.Queue))
+	if err != nil {
+		t.Fatalf("NewEndpoint(0): %s", err)
+	}
+	ep0.SocketOptions().SetReuseAddress(true)
+	if err := ep0.Bind(tcpip.FullAddress{Addr: loopbackAddr, Port: displayPort}); err != nil {
+		t.Fatalf("Bind(0): %s", err)
+	}
+	if err := ep0.Listen(1); err != nil {
+		t.Fatalf("Listen(0): %s", err)
+	}
+	ep0.Close()
+
+	ep1, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, new(waiter.Queue))
+	if err != nil {
+		t.Fatalf("NewEndpoint(1): %s", err)
+	}
+	t.Cleanup(ep1.Close)
+	ep1.SocketOptions().SetReuseAddress(true)
+	if err := ep1.Bind(tcpip.FullAddress{Port: displayPort}); err != nil {
+		t.Fatalf("Bind(1) after close: %s", err)
+	}
+	if err := ep1.Listen(1); err != nil {
+		t.Fatalf("Listen(1) after close: %s", err)
+	}
+}
+
+func TestConcurrentOverlappingListenAllowsExactlyOne(t *testing.T) {
+	for iter := range 20 {
+		s := newLoopbackNICStack(t)
+		var eps [2]tcpip.Endpoint
+		addrs := [2]tcpip.Address{loopbackAddr, {}}
+		for i := range eps {
+			ep, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, new(waiter.Queue))
+			if err != nil {
+				t.Fatalf("iter %d NewEndpoint(%d): %s", iter, i, err)
+			}
+			ep.SocketOptions().SetReuseAddress(true)
+			if err := ep.Bind(tcpip.FullAddress{Addr: addrs[i], Port: displayPort}); err != nil {
+				ep.Close()
+				t.Fatalf("iter %d Bind(%d): %s", iter, i, err)
+			}
+			eps[i] = ep
+		}
+
+		start := make(chan struct{})
+		var errs [2]tcpip.Error
+		var wg sync.WaitGroup
+		for i := range eps {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				errs[idx] = eps[idx].Listen(1)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		for _, ep := range eps {
+			ep.Close()
+		}
+
+		succeeded := 0
+		inUseCount := 0
+		for i, err := range errs {
+			if err == nil {
+				succeeded++
+			} else if _, ok := err.(*tcpip.ErrPortInUse); ok {
+				inUseCount++
+			} else {
+				t.Fatalf("iter %d Listen(%d): unexpected error %s", iter, i, err)
+			}
+		}
+		if succeeded != 1 || inUseCount != 1 {
+			t.Fatalf("iter %d: got succeeded=%d inUse=%d (errs=%v), want 1 and 1", iter, succeeded, inUseCount, errs)
+		}
 	}
 }
