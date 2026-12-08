@@ -31,6 +31,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -589,7 +590,10 @@ func probeWine64NtdllSyncSignal() (string, string, error) {
 	var futexWord uint32
 	ready := make(chan struct{})
 	done := make(chan error, 1)
+	var waiterWG sync.WaitGroup
+	waiterWG.Add(1)
 	go func() {
+		defer waiterWG.Done()
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		close(ready)
@@ -602,30 +606,17 @@ func probeWine64NtdllSyncSignal() (string, string, error) {
 			0,
 			bitsetMask,
 		)
-		if errno != 0 && errno != syscall.EAGAIN {
+		if errno != 0 {
 			done <- fmt.Errorf("FUTEX_WAIT_BITSET: %v", errno)
 			return
 		}
 		done <- nil
 	}()
-	<-ready
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		n, _, _ := syscall.Syscall6(
-			syscall.SYS_FUTEX,
-			uintptr(unsafe.Pointer(&futexWord)),
-			futexWakeBitsetPrivate,
-			1,
-			0,
-			0,
-			bitsetMask,
-		)
-		if n >= 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			atomic.StoreUint32(&futexWord, 1)
-			syscall.Syscall6(
+	unblockWaiter := func() {
+		atomic.StoreUint32(&futexWord, 1)
+		stopAt := time.Now().Add(2 * time.Second)
+		for time.Now().Before(stopAt) {
+			_, _, _ = syscall.Syscall6(
 				syscall.SYS_FUTEX,
 				uintptr(unsafe.Pointer(&futexWord)),
 				futexWakeBitsetPrivate,
@@ -634,12 +625,63 @@ func probeWine64NtdllSyncSignal() (string, string, error) {
 				0,
 				bitsetMask,
 			)
+			select {
+			case <-done:
+				waiterWG.Wait()
+				return
+			default:
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
+	<-ready
+	deadline := time.Now().Add(10 * time.Second)
+	woke := false
+	for {
+		select {
+		case err := <-done:
+			waiterWG.Wait()
+			if err != nil {
+				return "", "", err
+			}
+			return "", "", errors.New("FUTEX_WAIT_BITSET returned before FUTEX_WAKE_BITSET")
+		default:
+		}
+		n, _, errno := syscall.Syscall6(
+			syscall.SYS_FUTEX,
+			uintptr(unsafe.Pointer(&futexWord)),
+			futexWakeBitsetPrivate,
+			1,
+			0,
+			0,
+			bitsetMask,
+		)
+		if errno != 0 {
+			unblockWaiter()
+			return "", "", fmt.Errorf("FUTEX_WAKE_BITSET: %v", errno)
+		}
+		if n >= 1 {
+			woke = true
+			break
+		}
+		if time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(500 * time.Microsecond)
 	}
-	if err := <-done; err != nil {
-		return "", "", err
+	if !woke {
+		unblockWaiter()
+		return "", "", errors.New("FUTEX_WAKE_BITSET did not wake waiter before deadline")
+	}
+	select {
+	case err := <-done:
+		waiterWG.Wait()
+		if err != nil {
+			return "", "", err
+		}
+	case <-time.After(5 * time.Second):
+		unblockWaiter()
+		return "", "", errors.New("FUTEX_WAIT_BITSET waiter did not return after FUTEX_WAKE_BITSET reported n >= 1")
 	}
 
 	// 2. Guard-page PROT_NONE fault -> SA_SIGINFO ucontext_t recovery -> mprotect RW.

@@ -440,7 +440,7 @@ func TestVerifyBoundariesFailsClosedOnUncoveredPackages(t *testing.T) {
 		Files: map[string][]byte{
 			"pkg/rand/rng.go":              []byte("package rand\n"),
 			"pkg/sentry/kernel/kernel.go":  []byte("package kernel\n"),
-			"pkg/sentry/kernel/futex/f.go": []byte("package futex\n"),
+			"pkg/sentry/kernel/pipe/p.go":  []byte("package pipe\n"),
 			"pkg/sync/mutex.go":            []byte("package sync\n"),
 			"tools/checklocks/analyzer.go": []byte("package checklocks\n"),
 		},
@@ -488,10 +488,10 @@ func TestVerifyBoundariesFailsClosedOnUncoveredPackages(t *testing.T) {
 		{
 			name: "unlisted Tier 2 windows sibling under parent subtree rule",
 			files: map[string]string{
-				"pkg/sentry/kernel/futex/f.go":         "package futex\n",
-				"pkg/sentry/kernel/futex/f_windows.go": "package futex\n",
+				"pkg/sentry/kernel/pipe/p.go":         "package pipe\n",
+				"pkg/sentry/kernel/pipe/p_windows.go": "package pipe\n",
 			},
-			wantPkg:  "pkg/sentry/kernel/futex",
+			wantPkg:  "pkg/sentry/kernel/pipe",
 			wantTier: Tier2Sibling,
 		},
 		{

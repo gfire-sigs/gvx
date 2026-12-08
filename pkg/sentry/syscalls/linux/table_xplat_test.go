@@ -39,6 +39,8 @@ func TestXplatSyscallTableBindings(t *testing.T) {
 		{"arm64 inotify_add_watch", ARM64, arm64InotifyAddWatch, "inotify_add_watch", inotifyAddWatchXplat, kernel.SupportPartial, true},
 		{"amd64 fallocate", AMD64, amd64Fallocate, "fallocate", fallocateXplat, kernel.SupportPartial, false},
 		{"arm64 fallocate", ARM64, arm64Fallocate, "fallocate", fallocateXplat, kernel.SupportPartial, false},
+		{"amd64 futex", AMD64, amd64Futex, "futex", futexXplat, kernel.SupportPartial, false},
+		{"arm64 futex", ARM64, arm64Futex, "futex", futexXplat, kernel.SupportPartial, false},
 	}
 
 	for _, tc := range cases {

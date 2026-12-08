@@ -22,11 +22,13 @@ import (
 const (
 	amd64Sysinfo         = 99
 	amd64Syslog          = 103
+	amd64Futex           = 202
 	amd64InotifyAddWatch = 254
 	amd64Fallocate       = 285
 
 	arm64InotifyAddWatch = 27
 	arm64Fallocate       = 47
+	arm64Futex           = 98
 	arm64Syslog          = 116
 	arm64Sysinfo         = 179
 )
@@ -49,6 +51,7 @@ func init() {
 	replaceSyscallFn(amd64Sysinfo, arm64Sysinfo, sysinfoXplat)
 	replaceSyscallFn(amd64InotifyAddWatch, arm64InotifyAddWatch, inotifyAddWatchXplat)
 	replaceSyscallFn(amd64Fallocate, arm64Fallocate, fallocateXplat)
+	replaceSyscallFn(amd64Futex, arm64Futex, futexXplat)
 	AMD64.Init()
 	ARM64.Init()
 }
