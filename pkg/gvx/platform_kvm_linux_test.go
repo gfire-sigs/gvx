@@ -95,6 +95,68 @@ func TestKVMStateCacheTransitions(t *testing.T) {
 	}
 }
 
+// TestKVMRejectedInRaceBuild verifies that a -race build refuses the KVM
+// backend before it opens /dev/kvm. The race detector instruments the Go code
+// that KVM runs in guest ring 0, and the vCPU then never returns (#440).
+func TestKVMRejectedInRaceBuild(t *testing.T) {
+	if !raceDetectorEnabled {
+		t.Skip("needs a -race build")
+	}
+	sharedKVMState.mu.Lock()
+	savedState := sharedKVMState.state
+	savedPlat := sharedKVMState.plat
+	savedErr := sharedKVMState.err
+	sharedKVMState.state = kvmStateUninitialized
+	sharedKVMState.plat = nil
+	sharedKVMState.err = nil
+	sharedKVMState.mu.Unlock()
+	t.Cleanup(func() {
+		sharedKVMState.mu.Lock()
+		sharedKVMState.state = savedState
+		sharedKVMState.plat = savedPlat
+		sharedKVMState.err = savedErr
+		sharedKVMState.mu.Unlock()
+	})
+
+	for _, lockdown := range []bool{true, false} {
+		if _, _, err := openKVM(lockdown); !errors.Is(err, ErrPlatformUnavailable) || !errors.Is(err, errKVMRaceBuild) {
+			t.Errorf("openKVM(%v) = %v, want ErrPlatformUnavailable and errKVMRaceBuild", lockdown, err)
+		}
+	}
+
+	elfData, err := testelf.BuildGuestELF64(runtime.GOARCH, 0, "kvm-ok\n")
+	if err != nil {
+		t.Fatalf("BuildGuestELF64: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sb, err := New(ctx, Config{
+		Platform:            PlatformKVM,
+		NetworkMode:         NetModeNone,
+		OCICacheDir:         t.TempDir(),
+		ELFBytes:            elfData,
+		DisableHostLockdown: true,
+	})
+	if err == nil {
+		_ = sb.Close()
+		t.Fatal("New(PlatformKVM) succeeded in a -race build, want errKVMRaceBuild")
+	}
+	if !errors.Is(err, ErrPlatformUnavailable) || !errors.Is(err, errKVMRaceBuild) {
+		t.Fatalf("New(PlatformKVM) = %v, want ErrPlatformUnavailable and errKVMRaceBuild", err)
+	}
+
+	info, err := ProbeSystemInfoWithOptions(SystemInfoOptions{CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("ProbeSystemInfoWithOptions: %v", err)
+	}
+	if slices.Contains(info.AvailableBackends, string(PlatformKVM)) {
+		t.Errorf("AvailableBackends = %v in a -race build, want no %q", info.AvailableBackends, PlatformKVM)
+	}
+	if detail := info.BackendDetails[string(PlatformKVM)]; !strings.Contains(detail, errKVMRaceBuild.Error()) {
+		t.Errorf("BackendDetails[kvm] = %q, want it to contain %q", detail, errKVMRaceBuild.Error())
+	}
+}
+
 // TestKVMProbesDoNotTriggerSIGSYSUnderHostLockdown verifies that openKVM and
 // probeKVMInfo never open /dev/kvm or trigger SIGSYS after hostlockdown.Apply.
 // It verifies both uninitialized and cached KVM state.
@@ -384,9 +446,6 @@ func (b *kvmPreLockdownProbeBound) Close(bool) error {
 // /proc/self/maps and post-lockdown SYS_MMAP trapping into a new 8 GiB slot.
 // On cgo and arm64, it verifies eager full-space mapping.
 func TestKVMDeferredMmapHelperAndTrap(t *testing.T) {
-	if raceDetectorEnabled {
-		t.Skip("a KVM guest hangs in Sandbox.Run under -race, with or without the host lockdown (#440)")
-	}
 	if os.Getenv(kvmDeferredTrapChildEnv) == "1" {
 		elfData, err := testelf.BuildGuestELF64(runtime.GOARCH, 0, "kvm-trap-ok\n")
 		if err != nil {
