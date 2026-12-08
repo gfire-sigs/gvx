@@ -180,32 +180,34 @@ func TestGuestTCPConnReadTranslatesEOFOnDrainAndPreservesPeerFIN(t *testing.T) {
 func TestGuestTCPDrainTieWithCanceledContextKeepsDraining(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var d GuestTCPDialer
-		s := &blockingStream{release: make(chan struct{})}
-		c := dialStream(t, &d, s)
-		readDone := make(chan struct{})
-		go func() {
-			defer close(readDone)
-			_, _ = c.Read(make([]byte, 1))
-		}()
-		synctest.Wait()
+		for range 64 {
+			s := &blockingStream{release: make(chan struct{})}
+			c := dialStream(t, &d, s)
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				_, _ = c.Read(make([]byte, 1))
+			}()
+			synctest.Wait()
 
-		ctx, cancel := context.WithCancel(t.Context())
-		drained := make(chan error, 1)
-		go func() { drained <- d.Drain(ctx) }()
-		synctest.Wait()
+			ctx, cancel := context.WithCancel(t.Context())
+			drained := make(chan error, 1)
+			go func() { drained <- d.Drain(ctx) }()
+			synctest.Wait()
 
-		// Release the call and cancel ctx together so select may pick ctx.Done().
-		close(s.release)
-		<-readDone
-		cancel()
-		if err := <-drained; err != nil {
-			t.Fatalf("Drain when calls reached 0 at cancel = %v; want nil", err)
+			// Release the call and cancel ctx together so select hits ctx.Done().
+			close(s.release)
+			<-readDone
+			cancel()
+			if err := <-drained; err != nil {
+				t.Fatalf("Drain when calls reached 0 at cancel = %v; want nil", err)
+			}
+			// Because Drain returned nil, draining must remain set until Resume.
+			if _, err := d.dial(t.Context(), func(context.Context) (guestStream, error) { return &blockingStream{}, nil }); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("dial while drained = %v; want net.ErrClosed", err)
+			}
+			d.Resume()
 		}
-		// Because Drain returned nil, draining must remain set until Resume.
-		if _, err := d.dial(t.Context(), func(context.Context) (guestStream, error) { return &blockingStream{}, nil }); !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("dial while drained = %v; want net.ErrClosed", err)
-		}
-		d.Resume()
 	})
 }
 

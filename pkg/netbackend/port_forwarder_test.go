@@ -525,14 +525,28 @@ func TestPortForwarderRelayTCPAbortsShapedAndHalfClosedOnDrain(t *testing.T) {
 	defer host1.Close()
 	guest1 := <-accepted
 	defer guest1.Close()
-	// Half-close from guest side so TX pump exits while RX stays alive.
+	// Half-close from guest side and wait for host1 to observe EOF so TX exits
+	// while RX stays alive.
 	if err := guest1.(*gonet.TCPConn).CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
-	// Queue 64 KiB on RX (would take ~64s at 8000 bps if Drain did not abort RX).
+	if err := host1.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := host1.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("host1 read after guest half-close = %d, %v; want 0, io.EOF", n, err)
+	}
+	// Queue 64 KiB on RX and wait until the RX pump blocks in the shaper (would
+	// take ~64s at 8000 bps if Drain did not abort RX).
 	if _, err := host1.Write(make([]byte, 64<<10)); err != nil {
 		t.Fatal(err)
 	}
+	waitUntil(t, 3*time.Second, "RX pump queued in bandwidth shaper", func() bool {
+		shaper.mu.Lock()
+		queued := shaper.queues[BandwidthRX].head != nil
+		shaper.mu.Unlock()
+		return queued
+	})
 	if err := dialer.Drain(context.Background()); err != nil {
 		t.Fatalf("Drain: %v", err)
 	}

@@ -173,6 +173,7 @@ func TestNetDialRefusedByCheckpointDrainIsBusy(t *testing.T) {
 		OCIImage:        imgRef,
 		OCICacheDir:     cacheDir,
 		RegistryBaseURL: regURL,
+		NetworkMode:     NetModeNAT,
 	})
 	rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

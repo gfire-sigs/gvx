@@ -468,18 +468,18 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 		return err
 	}
 
-	rxCtx, cancelRX := context.WithCancel(flowCtx)
+	copyCtx, cancelCopy := context.WithCancel(flowCtx)
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
 		select {
 		case <-guestConn.Done():
-			cancelRX()
-		case <-rxCtx.Done():
+			cancelCopy()
+		case <-copyCtx.Done():
 		}
 	}()
 	defer func() {
-		cancelRX()
+		cancelCopy()
 		<-watchDone
 	}()
 
@@ -487,13 +487,13 @@ func (s *Sandbox) handleNetDial(ctx context.Context, stream *control.Stream, raw
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = s.bandwidth.Copy(rxCtx, netbackend.BandwidthRX, guestConn, stream.ChannelReader(rxCtx, control.ChannelGeneric))
+		_, _ = s.bandwidth.Copy(copyCtx, netbackend.BandwidthRX, guestConn, stream.ChannelReader(copyCtx, control.ChannelGeneric))
 		_ = guestConn.CloseWrite()
 	}()
 	go func() {
 		defer wg.Done()
 		w := stream.ChannelWriter(flowCtx, control.ChannelGeneric, false)
-		_, _ = s.bandwidth.Copy(flowCtx, netbackend.BandwidthTX, w, guestConn)
+		_, _ = s.bandwidth.Copy(copyCtx, netbackend.BandwidthTX, w, guestConn)
 		_ = w.Close()
 	}()
 	wg.Wait()
