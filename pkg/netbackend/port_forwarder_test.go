@@ -257,6 +257,72 @@ func TestPortForwarderUDPSessionExpiresWhenIdle(t *testing.T) {
 	}
 }
 
+func TestPortForwarderUDPLateLoopbackListener(t *testing.T) {
+	const (
+		guestPort     = 12439
+		packetTimeout = 2 * time.Second
+	)
+	s := newForwardStack(t)
+	pf, hostAddr := preBoundUDPForward(t, guestPort)
+	pf.Start(s)
+
+	send := func(client *net.UDPConn, payload string) {
+		t.Helper()
+		if err := client.SetWriteDeadline(time.Now().Add(packetTimeout)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.WriteToUDP([]byte(payload), hostAddr); err != nil {
+			t.Fatalf("send %q from %s: %v", payload, client.LocalAddr(), err)
+		}
+	}
+
+	original := newClientSocket(t)
+	unknownPorts := s.Stats().UDP.UnknownPortErrors
+	beforeProbe := unknownPorts.Value()
+	send(original, "before-listen")
+
+	// This is the only datagram on the stack. Wait for guest demux to reject
+	// it so binding the listener cannot race with its dispatch.
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.Now().Add(packetTimeout)
+	for unknownPorts.Value() == beforeProbe {
+		if time.Now().After(deadline) {
+			t.Fatalf("guest stack did not reject the pre-listener probe from %s", original.LocalAddr())
+		}
+		<-tick.C
+	}
+
+	addr := guestLoopbackAddr(guestPort)
+	listener, err := gonet.DialUDP(s, &addr, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("bind guest loopback UDP port %d: %v", guestPort, err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	var buf [64]byte
+	for _, probe := range []struct {
+		client  *net.UDPConn
+		payload string
+	}{
+		{newClientSocket(t), "fresh-client"},
+		{original, "original-client"},
+	} {
+		before := unknownPorts.Value()
+		send(probe.client, probe.payload)
+		if err := listener.SetReadDeadline(time.Now().Add(packetTimeout)); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err := listener.ReadFrom(buf[:])
+		if err != nil {
+			t.Fatalf("guest loopback did not receive %q from %s (UDP unknown-port drops: %d): %v", probe.payload, probe.client.LocalAddr(), unknownPorts.Value()-before, err)
+		}
+		if got := string(buf[:n]); got != probe.payload {
+			t.Fatalf("guest loopback received %q, want %q from %s", got, probe.payload, probe.client.LocalAddr())
+		}
+	}
+}
+
 // waitForSessions blocks until the first UDP rule holds n sessions.
 func waitForSessions(t *testing.T, pf *PortForwarder, n int) {
 	t.Helper()
