@@ -702,6 +702,156 @@ func TestNATDNSRelayEndToEndThroughGuestSockets(t *testing.T) {
 	}
 }
 
+func TestDNSRelayRespectsGuestUDPSizeAfterTCPFallback(t *testing.T) {
+	const (
+		id       = 0x7676
+		ednsSize = 1232
+	)
+	questions := []dnsmessage.Question{{
+		Name:  dnsmessage.MustNewName("large.example.test."),
+		Type:  dnsmessage.TypeTXT,
+		Class: dnsmessage.ClassINET,
+	}}
+	txt := make([]string, 5)
+	for i := range txt {
+		txt[i] = strings.Repeat(string(rune('a'+i)), 250)
+	}
+	var tcpQueries atomic.Int32
+	srv := startFakeDNSServer(t, func(req []byte, viaTCP bool) []byte {
+		var msg dnsmessage.Message
+		if err := msg.Unpack(req); err != nil {
+			t.Errorf("decode upstream DNS query: %v", err)
+			return nil
+		}
+		msg.Response = true
+		msg.RecursionAvailable = true
+		msg.Truncated = !viaTCP
+		if viaTCP {
+			msg.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.TXTResource{TXT: txt},
+			}}
+			tcpQueries.Add(1)
+		}
+		wire, err := msg.Pack()
+		if err != nil {
+			t.Errorf("pack upstream DNS reply: %v", err)
+			return nil
+		}
+		return wire
+	})
+	s, nf, err := NewNATStack(NATConfig{DNSServers: []string{srv.addr}})
+	if err != nil {
+		t.Fatalf("NewNATStack: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = nf.Close()
+		s.Close()
+	})
+	resolver := netip.MustParseAddr(HostDNSIPv4)
+	dns := fullAddr(resolver, DefaultDNSPort)
+	ctx := testContext(t)
+	deadline, _ := ctx.Deadline()
+
+	query := func(t *testing.T, ednsSize uint16) []byte {
+		t.Helper()
+		msg := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
+			Questions: questions,
+		}
+		if ednsSize != 0 {
+			msg.Additionals = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Class: dnsmessage.Class(ednsSize)},
+				Body:   &dnsmessage.OPTResource{},
+			}}
+		}
+		wire, err := msg.Pack()
+		if err != nil {
+			t.Fatalf("pack guest DNS query: %v", err)
+		}
+		return wire
+	}
+	decodeReply := func(t *testing.T, wire []byte) dnsmessage.Message {
+		t.Helper()
+		var msg dnsmessage.Message
+		if err := msg.Unpack(wire); err != nil {
+			t.Fatalf("decode %d-byte guest DNS reply: %v", len(wire), err)
+		}
+		if !msg.Response || msg.RCode != dnsmessage.RCodeSuccess || msg.ID != id || !slices.Equal(msg.Questions, questions) {
+			t.Errorf("%d-byte guest DNS reply: QR=%t, RCODE=%v, ID=%#x, questions=%v; want a NOERROR reply with ID %#x and questions %v",
+				len(wire), msg.Response, msg.RCode, msg.ID, msg.Questions, id, questions)
+		}
+		return msg
+	}
+	t.Run("TCP", func(t *testing.T) {
+		conn, err := dialTCP(ctx, t, s, resolver, DefaultDNSPort)
+		if err != nil {
+			t.Fatalf("dial guest TCP DNS: %v", err)
+		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		req := query(t, 0)
+		prefix := binary.BigEndian.AppendUint16(nil, uint16(len(req)))
+		if _, err := conn.Write(append(prefix, req...)); err != nil {
+			t.Fatalf("write guest TCP query: %v", err)
+		}
+		if _, err := io.ReadFull(conn, prefix); err != nil {
+			t.Fatalf("read guest TCP reply length: %v", err)
+		}
+		wire := make([]byte, binary.BigEndian.Uint16(prefix))
+		if _, err := io.ReadFull(conn, wire); err != nil {
+			t.Fatalf("read %d-byte guest TCP reply: %v", len(wire), err)
+		}
+		msg := decodeReply(t, wire)
+		if msg.Truncated || len(wire) <= ednsSize || len(msg.Answers) != 1 {
+			t.Fatalf("guest TCP reply: %d bytes, TC=%t, %d answers; want more than %d bytes, TC=false, one answer",
+				len(wire), msg.Truncated, len(msg.Answers), ednsSize)
+		}
+		rr := msg.Answers[0]
+		body, ok := rr.Body.(*dnsmessage.TXTResource)
+		if !ok || rr.Header.Name != questions[0].Name || rr.Header.Class != dnsmessage.ClassINET || !slices.Equal(body.TXT, txt) {
+			t.Fatalf("%d-byte guest TCP reply did not preserve the complete TXT record", len(wire))
+		}
+		t.Logf("complete guest TCP reply: %d bytes", len(wire))
+	})
+	for _, tc := range []struct {
+		name  string
+		edns  uint16
+		limit int
+	}{
+		{name: "UDP_without_EDNS", limit: 512},
+		{name: "UDP_with_EDNS", edns: ednsSize, limit: ednsSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := gonet.DialUDP(s, nil, &dns, ipv4.ProtocolNumber)
+			if err != nil {
+				t.Fatalf("dial guest UDP DNS: %v", err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			before := tcpQueries.Load()
+			if _, err := conn.Write(query(t, tc.edns)); err != nil {
+				t.Fatalf("write guest UDP query: %v", err)
+			}
+			var buf [64 << 10]byte
+			n, err := conn.Read(buf[:])
+			if err != nil {
+				t.Fatalf("read guest UDP reply: %v", err)
+			}
+			msg := decodeReply(t, buf[:n])
+			if n > tc.limit || !msg.Truncated {
+				t.Errorf("guest UDP reply: %d bytes, TC=%t; want at most %d bytes and TC=true", n, msg.Truncated, tc.limit)
+			}
+			if tcpQueries.Load() == before {
+				t.Error("upstream did not receive a TCP retry after truncating its UDP reply")
+			}
+		})
+	}
+}
+
 func TestWireGuardDNSRelayForwardsToHostDNSServers(t *testing.T) {
 	srv := startFakeDNSServer(t, answerWith("198.51.100.43"))
 	guestKey, peerKey := newWGKeyPair(t), newWGKeyPair(t)
