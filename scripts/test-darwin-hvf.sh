@@ -12,8 +12,10 @@ if [ "$(uname -s)/$(uname -m)" != Darwin/arm64 ]; then
 	echo "test-darwin-hvf.sh: run on a physical Apple Silicon Mac, not $(uname -s)/$(uname -m)" >&2
 	exit 2
 fi
-if ! git diff --quiet HEAD --; then
-	echo "test-darwin-hvf.sh: commit or discard tracked changes; the result must describe one commit" >&2
+dirty=$(git status --porcelain)
+if [ -n "$dirty" ]; then
+	echo "test-darwin-hvf.sh: commit, discard, or remove these changes; the result must describe one commit:" >&2
+	printf '%s\n' "$dirty" >&2
 	exit 2
 fi
 
