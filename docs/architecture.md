@@ -460,7 +460,7 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 | `pjdfstest.yml`, `e2e-images.yml` | Linux & Windows runners | POSIX `pjdfstest` against `known-failures.txt`; weekly real-registry Docker and K3s gates. |
 | `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 9-archive SLSA-attested releases and the `ghcr.io` runtime image. |
 
-Hosted macOS runners cannot execute nested VMs (`GVX_ALLOW_NO_HYPERVISOR=1`), so physical Apple Silicon hosts verify `hvf` and macOS `pjdfstest`.
+Hosted macOS runners cannot execute nested VMs (`GVX_ALLOW_NO_HYPERVISOR=1`), so physical Apple Silicon hosts verify `hvf` and macOS `pjdfstest`. Before each release, `scripts/test-darwin-hvf.sh` runs the `hvf` tests on such a host ([`AGENTS.md` Section 5.3](../AGENTS.md#53-release-procedure)).
 
 ### 4.3 Containerd Shim Verification
 

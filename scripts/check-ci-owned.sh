@@ -6,19 +6,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-if [ -z "${OWNED:-}" ]; then
-	OWNED=$(awk '
-		/^  OWNED(_[A-Z0-9_]+)?: >-/ { in_owned = 1; next }
-		/^  OWNED(_[A-Z0-9_]+)?: [^>]/ {
-			sub(/^  OWNED(_[A-Z0-9_]+)?:[[:space:]]*/, "")
-			printf "%s ", $0
-			in_owned = 0
-			next
-		}
-		in_owned && /^    / { sub(/^    /, ""); printf "%s ", $0; next }
-		in_owned { in_owned = 0 }
-	' .github/workflows/ci.yml)
-fi
+OWNED=${OWNED:-$(scripts/ci-owned.sh)}
 
 if [ -z "${OWNED// /}" ]; then
 	echo "OWNED is empty" >&2
