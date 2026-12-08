@@ -1613,15 +1613,22 @@ func TestServerShutdownDoesNotDeadlockOnStalledV2Stream(t *testing.T) {
 	<-serveDone
 }
 
-// TestClientCloseCancelsOpenServerStream closes client streams in three states
-// and checks whether the server stream sees a cancel.
+// TestClientCloseCancelsOpenServerStream closes client streams in each
+// lifecycle state and verifies whether the server stream receives a cancel.
 func TestClientCloseCancelsOpenServerStream(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		noResponse bool
 		serve      func(*Stream) error
 		finish     func(context.Context, *Stream) error
 		wantCancel bool
+		wantTail   bool
 	}{
+		{
+			name:       "before_response",
+			noResponse: true,
+			wantCancel: true,
+		},
 		{
 			name:       "open_stream",
 			serve:      func(s *Stream) error { return s.SendResponse(nil) },
@@ -1667,6 +1674,75 @@ func TestClientCloseCancelsOpenServerStream(t *testing.T) {
 				}
 				return nil
 			},
+			wantTail: true,
+		},
+		{
+			name: "server_closed_events_after_peer_data_eof",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				if err := s.CloseChannel(ChannelStdout); err != nil {
+					return err
+				}
+				return s.SendFinalEvent(s.Context(), "exec.exit", map[string]int{"exit_code": 0})
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if err := s.WriteData(ctx, ChannelStdin, []byte("in"), false); err != nil {
+					return err
+				}
+				if _, err := s.ReadData(ctx, ChannelStdout, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("stdout read = %v; want EOF", err)
+				}
+				if _, err := s.RecvEvent(ctx); err != nil {
+					return fmt.Errorf("recv final event: %w", err)
+				}
+				return nil
+			},
+		},
+		{
+			name: "multi_channel_partial_close_still_cancels",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				return s.CloseChannel(ChannelGeneric)
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if err := s.CloseChannel(ChannelGeneric); err != nil {
+					return err
+				}
+				if _, err := s.ReadData(ctx, ChannelGeneric, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("generic read = %v; want EOF", err)
+				}
+				return s.WriteData(ctx, ChannelStdin, []byte("open"), false)
+			},
+			wantCancel: true,
+		},
+		{
+			name: "closed_channel_with_open_event_stream_still_cancels",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				if err := s.SendEvent(s.Context(), "tick", nil); err != nil {
+					return err
+				}
+				return s.CloseChannel(ChannelGeneric)
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if _, err := s.RecvEvent(ctx); err != nil {
+					return fmt.Errorf("recv tick event: %w", err)
+				}
+				if err := s.CloseChannel(ChannelGeneric); err != nil {
+					return err
+				}
+				if _, err := s.ReadData(ctx, ChannelGeneric, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("generic read = %v; want EOF", err)
+				}
+				return nil
+			},
+			wantCancel: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1690,11 +1766,15 @@ func TestClientCloseCancelsOpenServerStream(t *testing.T) {
 				t.Fatal(err)
 			}
 			ss := <-requests
-			if err := tc.serve(ss); err != nil {
-				t.Fatal(err)
+			if tc.serve != nil {
+				if err := tc.serve(ss); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if err := cs.WaitResponse(ctx, nil); err != nil {
-				t.Fatal(err)
+			if !tc.noResponse {
+				if err := cs.WaitResponse(ctx, nil); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.finish != nil {
 				if err := tc.finish(ctx, cs); err != nil {
@@ -1709,7 +1789,7 @@ func TestClientCloseCancelsOpenServerStream(t *testing.T) {
 			if canceled := ss.Context().Err() != nil; canceled != tc.wantCancel {
 				t.Fatalf("server stream canceled = %v after client Close; want %v", canceled, tc.wantCancel)
 			}
-			if !tc.wantCancel && tc.finish != nil {
+			if tc.wantTail {
 				data, err := io.ReadAll(ss.ChannelReader(ctx, ChannelGeneric))
 				if err != nil || string(data) != "tail" {
 					t.Fatalf("server read = %q, %v; want tail", data, err)
@@ -1717,6 +1797,166 @@ func TestClientCloseCancelsOpenServerStream(t *testing.T) {
 			}
 		})
 	}
+}
+
+type failWriteConn struct {
+	net.Conn
+	writes atomic.Int32
+	err    error
+}
+
+func (c *failWriteConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return 0, c.err
+}
+
+// TestClientCallSendsNoCancelAfterTerminalResponse runs many unary calls and
+// verifies that no server stream sees a cancel after its terminal response.
+// The race it guards is short, so it needs many calls to fail reliably.
+func TestClientCallSendsNoCancelAfterTerminalResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	clientRaw, serverRaw := net.Pipe()
+	requests := make(chan *Stream, 1)
+	server := newConn(serverRaw, nil, DefaultMaxFrameBytes, true, false, func(req incomingRequest) {
+		requests <- req.stream
+	})
+	client := &Client{conn: newConn(clientRaw, nil, DefaultMaxFrameBytes, false, false, nil)}
+	server.startReadLoop()
+	client.conn.startReadLoop()
+	defer func() {
+		_ = client.Close()
+		_ = server.Close()
+	}()
+
+	for i := range 2000 {
+		callErr := make(chan error, 1)
+		go func() { callErr <- client.Call(ctx, MethodPing, nil, nil) }()
+		var ss *Stream
+		select {
+		case ss = <-requests:
+		case err := <-callErr:
+			t.Fatalf("call %d returned before the server saw it: %v", i, err)
+		}
+		if err := ss.Reply(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-callErr; err != nil {
+			t.Fatal(err)
+		}
+		// The server reads frames in order, so the pong follows any cancel.
+		if err := client.Ping(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := ss.Context().Err(); err != nil {
+			t.Fatalf("call %d: server stream canceled after its terminal response", i)
+		}
+		ss.Close()
+	}
+}
+
+// TestStreamCloseFrameGuarantees verifies wire-level cancel frame invariants.
+// Failed OpenStream writes, server closes, and post-cancel closes emit no
+// cancel, while concurrent Cancel and Close emit one frame.
+func TestStreamCloseFrameGuarantees(t *testing.T) {
+	readFrames := func(t *testing.T, peer net.Conn) chan Frame {
+		t.Helper()
+		frames := make(chan Frame, 8)
+		go func() {
+			defer close(frames)
+			for {
+				f, err := ReadFrame(peer, DefaultMaxFrameBytes)
+				if err != nil {
+					return
+				}
+				frames <- f
+			}
+		}()
+		return frames
+	}
+
+	t.Run("open_stream_write_failure_sends_no_cancel", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer raw.Close()
+		defer peer.Close()
+		fc := &failWriteConn{Conn: raw, err: errors.New("write failed")}
+		client := &Client{conn: newConn(fc, nil, DefaultMaxFrameBytes, false, false, nil)}
+		if _, err := client.OpenStream(t.Context(), MethodPing, nil); err == nil {
+			t.Fatal("OpenStream succeeded on failing transport")
+		}
+		if got := fc.writes.Load(); got != 1 {
+			t.Fatalf("transport Write count = %d, want 1 (no FrameCancel after failed FrameRequest)", got)
+		}
+	})
+
+	t.Run("server_close_sends_no_cancel", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer peer.Close()
+		frames := readFrames(t, peer)
+		conn := newConn(raw, nil, DefaultMaxFrameBytes, true, false, nil)
+		s := newStream(t.Context(), conn, 1)
+		conn.mu.Lock()
+		conn.streams[1] = s
+		conn.mu.Unlock()
+		s.Close()
+		_ = conn.Close()
+		for f := range frames {
+			if f.Type == FrameCancel {
+				t.Fatalf("server Stream.Close emitted unexpected FrameCancel: %+v", f)
+			}
+		}
+	})
+
+	t.Run("close_after_received_cancel_sends_no_echo", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer peer.Close()
+		frames := readFrames(t, peer)
+		conn := newConn(raw, nil, DefaultMaxFrameBytes, false, false, nil)
+		s, err := conn.allocStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.abort(ErrStreamClosed)
+		s.Close()
+		_ = conn.Close()
+		for f := range frames {
+			if f.Type == FrameCancel {
+				t.Fatalf("Close after abort emitted unexpected FrameCancel: %+v", f)
+			}
+		}
+	})
+
+	t.Run("cancel_and_close_emit_at_most_one_cancel", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer peer.Close()
+		frames := readFrames(t, peer)
+		conn := newConn(raw, nil, DefaultMaxFrameBytes, false, false, nil)
+		s, err := conn.allocStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			s.Cancel(errors.New("stop"))
+		}()
+		go func() {
+			defer wg.Done()
+			s.Close()
+		}()
+		wg.Wait()
+		_ = conn.Close()
+		cancels := 0
+		for f := range frames {
+			if f.Type == FrameCancel {
+				cancels++
+			}
+		}
+		if cancels != 1 {
+			t.Fatalf("concurrent Cancel and Close emitted %d FrameCancel frames, want 1", cancels)
+		}
+	})
 }
 
 // TestConnCloseDoesNotWaitForBlockedStreamClose closes a connection while a
@@ -1738,8 +1978,23 @@ func TestConnCloseDoesNotWaitForBlockedStreamClose(t *testing.T) {
 	if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+	var first [1]byte
+	if _, err := io.ReadFull(peer, first[:]); err != nil {
 		t.Fatal(err)
+	}
+	if FrameType(first[0]) != FrameCancel {
+		t.Fatalf("first wire byte = %#x, want FrameCancel (%#x)", first[0], FrameCancel)
+	}
+	// Verify a concurrent abort does not block on closeOnce while Close writes.
+	aborted := make(chan struct{})
+	go func() {
+		defer close(aborted)
+		s.abort(ErrConnClosed)
+	}()
+	select {
+	case <-aborted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream.abort blocked on closeOnce while Close wrote FrameCancel")
 	}
 	connClosed := make(chan struct{})
 	go func() {
@@ -1751,5 +2006,9 @@ func TestConnCloseDoesNotWaitForBlockedStreamClose(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Conn.Close waited for a stream Close blocked on its cancel write")
 	}
-	<-closed
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream.Close did not return after Conn.Close unblocked the pipe")
+	}
 }
