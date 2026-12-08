@@ -59,56 +59,23 @@ func applyHelperChildTestLockdown(cfg Config, helperPIDs []int) error {
 				}),
 			}
 			opt := config.Options{
-				Platform:     plat,
-				HostFS:       config.HostFSNone,
-				ControllerFD: math.MaxUint32,
-				ProcSelfFD:   math.MaxUint32,
-				CgoEnabled:   cgoBuild,
+				Platform:            plat,
+				HostFS:              config.HostFSNone,
+				ControllerFD:        math.MaxUint32,
+				ProcSelfFD:          math.MaxUint32,
+				CgoEnabled:          cgoBuild,
+				OmitInstrumentation: true,
 			}
 			rules, denyRules := config.Rules(opt)
+			rules.Merge(raceRuntimeRules())
 			rules.Merge(embedderRules(cfg, false, false))
 			if len(helperPIDs) > 0 {
 				rules.Merge(helperChildSeccompRules(helperPIDs))
 			}
-			const runtimeThread = unix.CLONE_VM |
-				unix.CLONE_FS |
-				unix.CLONE_FILES |
-				unix.CLONE_SIGHAND |
-				unix.CLONE_SYSVSEM |
-				unix.CLONE_THREAD
-			const libcThread = runtimeThread |
-				unix.CLONE_SETTLS |
-				unix.CLONE_PARENT_SETTID |
-				unix.CLONE_CHILD_CLEARTID
-			rules.Remove(unix.SYS_CLONE)
-			rules.Set(unix.SYS_CLONE, seccomp.Or{
-				seccomp.PerArg{seccomp.EqualTo(runtimeThread)},
-				seccomp.PerArg{seccomp.EqualTo(runtimeThread | unix.CLONE_SETTLS)},
-				seccomp.PerArg{seccomp.EqualTo(libcThread)},
-				seccomp.PerArg{seccomp.EqualTo(libcThread | unix.CLONE_DETACHED)},
-			})
 			if cgoBuild {
 				rules.Remove(unix.SYS_CLONE3)
 			}
-			sets := []seccomp.RuleSet{
-				{Rules: denyRules},
-				{Rules: rules, Action: seccomp.Allow},
-			}
-			if cgoBuild {
-				sets = append(sets, seccomp.RuleSet{
-					Rules:  seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{unix.SYS_CLONE3: seccomp.MatchAll{}}),
-					Action: seccomp.ReturnError.Code(uint16(unix.ENOSYS)),
-				})
-			}
-			sets = append(sets, seccomp.RuleSet{
-				Rules:  rejectedRules(),
-				Action: seccomp.ReturnError.Code(uint16(unix.EPERM)),
-			})
-			program := &seccomp.Program{
-				RuleSets: sets,
-				Options:  config.SeccompOptions(opt),
-			}
-			return program.Install(nil)
+			return buildSyscallFilterProgram(rules, denyRules, seccomp.RuleSet{}, config.SeccompOptions(opt)).Install(nil)
 		},
 	})
 	return err
