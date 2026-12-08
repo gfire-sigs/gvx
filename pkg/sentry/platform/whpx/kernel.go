@@ -128,6 +128,7 @@ func buildKernelRegion(be backend, gpa *gpaAllocator, pool *ptPool, arm64, fsgsb
 	if err = kr.alloc.Reserve(kernelPageCount); err != nil {
 		return kr, err
 	}
+	archInit()
 	kr.pt = pagetables.New(kr.alloc)
 	kernel := func(at hostarch.AccessType) pagetables.MapOpts {
 		return pagetables.MapOpts{AccessType: at, Global: true}
