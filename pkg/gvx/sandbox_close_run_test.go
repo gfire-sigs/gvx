@@ -15,6 +15,7 @@
 package gvx
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -1395,15 +1396,9 @@ func TestCloseWithoutRunUnblocksLegacyCheckpointAndRejectsDirectCheckpointStream
 
 	closeErrCh := make(chan error, 1)
 	go func() { closeErrCh <- sb.Close() }()
-	select {
-	case err := <-closeErrCh:
-		if err != nil {
-			t.Fatalf("Close without Run: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("Close without Run stalled draining legacy checkpoint handler")
-	}
-
+	// The legacy checkpoint handler must unblock via runDone and write its
+	// ErrSandboxClosing response before Server.Close's 2s timeout can abort the
+	// socket, even if Platform.Close takes longer on slow runners.
 	select {
 	case resp := <-respCh:
 		if resp.OK || !strings.Contains(resp.Error, ErrSandboxClosing.Error()) {
@@ -1412,7 +1407,16 @@ func TestCloseWithoutRunUnblocksLegacyCheckpointAndRejectsDirectCheckpointStream
 	case err := <-respErrCh:
 		t.Fatalf("decode legacy checkpoint response: %v", err)
 	case <-time.After(3 * time.Second):
-		t.Fatal("legacy checkpoint client did not receive response after Close")
+		t.Fatal("legacy checkpoint client did not receive response promptly after Close")
+	}
+
+	select {
+	case err := <-closeErrCh:
+		if err != nil {
+			t.Fatalf("Close without Run: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Close without Run stalled draining legacy checkpoint handler or closing platform")
 	}
 
 	// A direct CheckpointStream on the closed never-run sandbox must return
@@ -1825,4 +1829,140 @@ func TestSandboxCloseDoesNotDeadlockOnStalledLeaveRunningCheckpointStream(t *tes
 	}
 	cancelCtrl()
 	<-ctrlDone
+}
+
+// TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero verifies that a
+// non-leave-running control checkpoint.stream still stops the sandbox with exit
+// code 0 when the client closes its connection right after reading the tar EOF
+// trailer without waiting for the trailing FlagEndStream frame.
+func TestControlCheckpointStreamClientClosesAfterTarEOFExitsZero(t *testing.T) {
+	requireCheckpointGuestBackend(t)
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("BuildGuestCatELF64: %v", err)
+	}
+	layer, err := testimage.Tar(testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755})
+	if err != nil {
+		t.Fatalf("testimage.Tar: %v", err)
+	}
+	hostDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDir, "ready.txt"), []byte("ready\n"), 0o600); err != nil {
+		t.Fatalf("write ready.txt: %v", err)
+	}
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+	var stderr syncBuffer
+
+	cfg := newCheckpointTestConfig(t, t.TempDir())
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.Mounts = []Mount{{Kind: MountBind, HostPath: hostDir, GuestPath: "/mnt/host"}}
+	cfg.Argv = []string{"/bin/cat", "/mnt/host/ready.txt", "/proc/self/fd/0"}
+	cfg.Stdin = stdinR
+	cfg.Stdout = stdout
+	cfg.Stderr = &stderr
+	cfg.ControlListener = rawLn
+	cfg.ControlToken = "test-tar-eof-close-token"
+
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctrlCtx, cancelCtrl := context.WithCancel(context.Background())
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	ctrlDone := make(chan error, 1)
+	type runRes struct {
+		code int
+		err  error
+	}
+	runCh := make(chan runRes, 1)
+	t.Cleanup(func() {
+		cancelCtrl()
+		cancelRun()
+		_ = sb.Close()
+	})
+
+	go func() { ctrlDone <- sb.ServeControl(ctrlCtx) }()
+	go func() {
+		code, rErr := sb.Run(runCtx)
+		runCh <- runRes{code: code, err: rErr}
+	}()
+	stdout.waitForSubstring(t, "ready\n", 15*time.Second)
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	client, err := control.Dial(dialCtx, control.DialOptions{
+		Endpoint: "tcp://" + rawLn.Addr().String(),
+		Token:    cfg.ControlToken,
+	})
+	if err != nil {
+		t.Fatalf("control.Dial: %v", err)
+	}
+
+	stream, err := client.OpenStream(context.Background(), control.MethodCheckpointStream, control.CheckpointStreamRequest{
+		LeaveRunning: false,
+		Compress:     true,
+	})
+	if err != nil {
+		_ = client.Close()
+		t.Fatalf("OpenStream: %v", err)
+	}
+	if err := stream.WaitResponse(context.Background(), nil); err != nil {
+		stream.Close()
+		_ = client.Close()
+		t.Fatalf("WaitResponse: %v", err)
+	}
+
+	// Drain only the tar entries and EOF trailer, then immediately close the
+	// stream and client socket without reading the trailing FlagEndStream frame.
+	tr := tar.NewReader(stream.ChannelReader(context.Background(), control.ChannelGeneric))
+	files := 0
+	for {
+		hdr, nextErr := tr.Next()
+		if errors.Is(nextErr, io.EOF) {
+			break
+		}
+		if nextErr != nil {
+			stream.Close()
+			_ = client.Close()
+			t.Fatalf("tar.Next: %v", nextErr)
+		}
+		if _, err := io.Copy(io.Discard, tr); err != nil {
+			stream.Close()
+			_ = client.Close()
+			t.Fatalf("read tar entry %s: %v", hdr.Name, err)
+		}
+		files++
+	}
+	stream.Close()
+	_ = client.Close()
+	if files != 4 {
+		t.Fatalf("tar entry count = %d, want 4", files)
+	}
+
+	select {
+	case rr := <-runCh:
+		if rr.err != nil || rr.code != 0 {
+			t.Fatalf("Run after streamed checkpoint = (code=%d, err=%v), want (0, nil)", rr.code, rr.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run did not exit after streamed checkpoint")
+	}
+
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-ctrlDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeControl did not return after Close")
+	}
 }

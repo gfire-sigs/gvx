@@ -206,6 +206,11 @@ func checkpointStreamCLI(ctx context.Context, ca checkpointArgs, stdout, stderr 
 	if err := extractTarToHostDir(tarReader, ca.output, hostExtractOptions{}); err != nil {
 		return controlFail(stderr, "checkpoint", err)
 	}
+	// Consume the server's FlagEndStream frame before closing the stream so a
+	// non-leave-running checkpoint does not observe a premature peer close.
+	if _, err := io.Copy(io.Discard, tarReader); err != nil {
+		return controlFail(stderr, "checkpoint", err)
+	}
 	return 0
 }
 

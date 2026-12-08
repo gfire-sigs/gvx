@@ -264,7 +264,17 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 		if err := writeCheckpointTar(w, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes); err != nil {
 			return err
 		}
-		return w.Close()
+		if err := w.Close(); err != nil {
+			if s.streamAbort.Load() {
+				return ErrSandboxClosing
+			}
+			// Every tar entry and the EOF trailer already crossed the wire. A
+			// client that extracts the tar stream may close its socket on tar
+			// EOF before consuming the trailing FlagEndStream frame; treat the
+			// delivered bundle as complete so the sandbox still exits 0.
+			return nil
+		}
+		return nil
 	})
 	return mapControlErr(err)
 }
