@@ -19,6 +19,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -147,6 +148,65 @@ func TestNATAttachRestoredStackReappliesEth0Config(t *testing.T) {
 	if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "ping" {
 		t.Fatalf("echo after restore = (%q, %v), want ping", buf, err)
 	}
+}
+
+func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
+	check := func(t *testing.T, orig *stack.Stack, quiesce func(), attach func(*stack.Stack, *Eth0Config) error) {
+		t.Helper()
+		want := tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, 0, 2, 15}), PrefixLen: 32}
+		if err := orig.RemoveAddress(Eth0NICID, want.Address); err != nil {
+			t.Fatalf("remove original eth0 address: %s", err)
+		}
+		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: want}
+		if err := orig.AddProtocolAddress(Eth0NICID, pa, stack.AddressProperties{}); err != nil {
+			t.Fatalf("assign %s to eth0: %s", want, err)
+		}
+
+		quiesce()
+		snap, ok := SnapshotEth0Config(orig)
+		if !ok || !slices.Contains(snap.Addresses, want.String()) {
+			t.Fatalf("checkpoint eth0 addresses = %v, want %s", snap.Addresses, want)
+		}
+		restored := saveAndRestoreStack(t, orig)
+		if err := attach(restored, &snap); err != nil {
+			t.Fatalf("attach restored eth0: %v", err)
+		}
+		got, err := restored.GetMainNICAddress(Eth0NICID, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("read restored eth0 address: %s", err)
+		}
+		if got != want {
+			t.Errorf("restored eth0 address = %s, checkpoint contains %s", got, want)
+		}
+	}
+
+	t.Run("NAT", func(t *testing.T) {
+		s, nf, err := NewNATStack(NATConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Destroy()
+		defer nf.Close()
+		check(t, s, nf.QuiesceForSave, nf.AttachRestoredStackWithConfig)
+	})
+	t.Run("NetModeLink", func(t *testing.T) {
+		config := func() PacketLinkConfig {
+			conn, peer := net.Pipe()
+			t.Cleanup(func() { _ = peer.Close() })
+			return PacketLinkConfig{Conn: conn}
+		}
+		s, src, err := NewPacketLinkStack(config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer src.Close()
+		dst, err := NewPacketLinkForRestore(config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dst.Close()
+		check(t, s, src.QuiesceForSave, dst.AttachRestoredStackWithConfig)
+	})
 }
 
 func mustSubnet(t *testing.T, addr [4]byte, prefix int) tcpip.Subnet {
