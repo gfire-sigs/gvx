@@ -721,6 +721,13 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
+			// select picks at random when the kernel exits as ctx ends. An
+			// exited kernel needs no shutdown, so re-check doneCh first.
+			select {
+			case <-doneCh:
+				return
+			default:
+			}
 			s.mu.Lock()
 			s.stopping = true
 			s.mu.Unlock()
