@@ -110,6 +110,8 @@ type Endpoint struct {
 	//
 	// +checklocks:sendBufferSizeInUseMu
 	sendBufferSizeInUse int64 `state:"nosave"`
+
+	localPortRejections tcpip.StatCounter `state:"nosave"`
 }
 
 // +stateify savable
@@ -372,6 +374,9 @@ func (c *WriteContext) WritePacket(pkt *stack.PacketBuffer, headerIncluded bool)
 		DF:                    c.df,
 		ExperimentOptionValue: expOptVal,
 	}, pkt)
+	if err == nil && c.e.transProto == header.UDPProtocolNumber && pkt.LocalUDPPortUnreachable {
+		c.e.localPortRejections.Increment()
+	}
 
 	if _, ok := err.(*tcpip.ErrNoBufferSpace); ok {
 		var recvErr bool

@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/link/pipe"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
@@ -51,7 +52,10 @@ func TestLocalUDPPortRejectionDistinguishesLinkRefusal(t *testing.T) {
 		if err := s.AddProtocolAddress(nicID, pa, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%s): %v", addr, err)
 		}
-		s.SetRouteTable([]tcpip.Route{{Destination: prefix.Subnet(), NIC: nicID}})
+		s.SetRouteTable([]tcpip.Route{
+			{Destination: prefix.Subnet(), NIC: nicID},
+			{Destination: header.IPv4EmptySubnet, NIC: nicID},
+		})
 		return s
 	}
 	senderLink, peerLink := pipe.New("", "", 1500)
@@ -131,5 +135,30 @@ func TestLocalUDPPortRejectionDistinguishesLinkRefusal(t *testing.T) {
 	}
 	if got := remote.LocalPortRejections(); got != 0 {
 		t.Errorf("LocalPortRejections after peer port refusal = %d, want 0", got)
+	}
+
+	bcast := connect(tcpip.AddrFrom4([4]byte{192, 0, 2, 255}))
+	bcast.SocketOptions().SetBroadcast(true)
+	beforeBcast := unknownPorts.Value()
+	write(bcast, "closed broadcast port")
+	if got := unknownPorts.Value() - beforeBcast; got != 1 {
+		t.Errorf("UnknownPortErrors increase for broadcast send = %d, want 1", got)
+	}
+	if got := bcast.LocalPortRejections(); got != 0 {
+		t.Errorf("LocalPortRejections after broadcast send = %d, want 0", got)
+	}
+
+	mcastAddr := tcpip.AddrFrom4([4]byte{224, 0, 0, 251})
+	if err := sender.JoinGroup(ipv4.ProtocolNumber, nicID, mcastAddr); err != nil {
+		t.Fatalf("JoinGroup(%s): %v", mcastAddr, err)
+	}
+	mcast := connect(mcastAddr)
+	beforeMcast := unknownPorts.Value()
+	write(mcast, "closed multicast port")
+	if got := unknownPorts.Value() - beforeMcast; got != 1 {
+		t.Errorf("UnknownPortErrors increase for multicast send = %d, want 1", got)
+	}
+	if got := mcast.LocalPortRejections(); got != 0 {
+		t.Errorf("LocalPortRejections after multicast send = %d, want 0", got)
 	}
 }

@@ -67,8 +67,6 @@ type endpoint struct {
 	stats       tcpip.TransportEndpointStats
 	ops         tcpip.SocketOptions
 
-	localPortRejections tcpip.StatCounter `state:"nosave"`
-
 	// The following fields are used to manage the receive queue.
 	rcvMu sync.Mutex `state:"nosave"`
 
@@ -565,9 +563,6 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	if err := udpInfo.ctx.WritePacket(pkt, false /* headerIncluded */); err != nil {
 		e.stack.Stats().UDP.PacketSendErrors.Increment()
 		return 0, err
-	}
-	if pkt.LocalUDPPortUnreachable {
-		e.localPortRejections.Increment()
 	}
 
 	// Track count of packets sent.
@@ -1165,12 +1160,6 @@ func (e *endpoint) Info() tcpip.EndpointInfo {
 // Stats returns a pointer to the endpoint stats.
 func (e *endpoint) Stats() tcpip.EndpointStats {
 	return &e.stats
-}
-
-// LocalPortRejections counts writes that found no UDP receiver during local
-// IPv4 delivery. With one writer, a change in the count identifies that write.
-func (e *endpoint) LocalPortRejections() uint64 {
-	return e.localPortRejections.Value()
 }
 
 // Wait implements tcpip.Endpoint.

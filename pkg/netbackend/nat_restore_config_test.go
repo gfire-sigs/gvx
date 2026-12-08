@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
+	"z.gfire.dev/gvx/pkg/tcpip/network/ipv6"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
@@ -166,6 +167,7 @@ func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read original eth0 primary address: %s", err)
 		}
+		origAddrs := slices.Clone(orig.NICInfo()[Eth0NICID].ProtocolAddresses)
 
 		quiesce()
 		snap, ok := SnapshotEth0Config(orig)
@@ -183,8 +185,8 @@ func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
 		if got != main {
 			t.Errorf("restored eth0 primary address = %s, want %s", got, main)
 		}
-		if addrs := restored.NICInfo()[Eth0NICID].ProtocolAddresses; !slices.Contains(addrs, pa) {
-			t.Errorf("restored eth0 addresses = %v, checkpoint contains %s", addrs, want)
+		if addrs := restored.NICInfo()[Eth0NICID].ProtocolAddresses; !slices.Equal(addrs, origAddrs) {
+			t.Errorf("restored eth0 addresses = %v, want %v", addrs, origAddrs)
 		}
 	}
 
@@ -195,7 +197,13 @@ func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
 		}
 		defer s.Destroy()
 		defer nf.Close()
-		check(t, s, nf.QuiesceForSave, nf.AttachRestoredStackWithConfig, defaultChanged)
+		dstStack, dst, err := NewNATStack(NATConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dstStack.Destroy()
+		defer dst.Close()
+		check(t, s, nf.QuiesceForSave, dst.AttachRestoredStackWithConfig, defaultChanged)
 	})
 	checkLink := func(t *testing.T, initial netip.Prefix, want tcpip.AddressWithPrefix, extra ...tcpip.ProtocolAddress) {
 		t.Helper()
@@ -231,6 +239,75 @@ func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
 			AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{198, 51, 100, 17}), PrefixLen: 28},
 		}
 		checkLink(t, netip.MustParsePrefix("192.0.2.15/27"), changed, extra)
+	})
+	t.Run("FallbackKeepsDefaultIPv4", func(t *testing.T) {
+		var nilCfg *Eth0Config
+		if nilCfg.exceedsLimits() {
+			t.Fatal("nil Eth0Config reported exceedsLimits() = true")
+		}
+		if err := nilCfg.apply(nil, defaultNATGuestIPv4); err != nil {
+			t.Fatalf("nil Eth0Config apply returned %v", err)
+		}
+		wantDefault := defaultNATGuestIPv4
+		const defaultMTU = 1500
+		overRouteLimit := &Eth0Config{
+			Addresses: []string{"10.0.2.15/32"},
+			MTU:       1400,
+			Routes:    make([]Eth0Route, maxEth0Routes+1),
+		}
+		overAddrLimit := &Eth0Config{
+			Addresses: slices.Repeat([]string{"10.0.2.15/32"}, maxEth0Addresses+1),
+			MTU:       1400,
+		}
+		for _, tc := range []struct {
+			name     string
+			cfg      *Eth0Config
+			wantMTU  uint32
+			wantIPv6 tcpip.Address
+		}{
+			{name: "empty_addresses", cfg: &Eth0Config{MTU: 1400}, wantMTU: 1400},
+			{name: "invalid_address_only", cfg: &Eth0Config{Addresses: []string{"not-a-cidr"}, MTU: 1400}, wantMTU: 1400},
+			{name: "ipv6_only", cfg: &Eth0Config{Addresses: []string{"2001:db8::1/64"}, MTU: 1400}, wantMTU: 1400, wantIPv6: tcpip.AddrFrom16(netip.MustParseAddr("2001:db8::1").As16())},
+			{name: "exceeds_route_limit", cfg: overRouteLimit, wantMTU: defaultMTU},
+			{name: "exceeds_address_limit", cfg: overAddrLimit, wantMTU: defaultMTU},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, nf, err := NewNATStack(NATConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Destroy()
+				defer nf.Close()
+				nf.QuiesceForSave()
+				restored := saveAndRestoreStack(t, s)
+				dstStack, dst, err := NewNATStack(NATConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dstStack.Destroy()
+				defer dst.Close()
+				if err := dst.AttachRestoredStackWithConfig(restored, tc.cfg); err != nil {
+					t.Fatalf("AttachRestoredStackWithConfig: %v", err)
+				}
+				got, tErr := restored.GetMainNICAddress(Eth0NICID, ipv4.ProtocolNumber)
+				if tErr != nil {
+					t.Fatalf("read restored eth0 primary address: %s", tErr)
+				}
+				if got != wantDefault {
+					t.Errorf("restored eth0 primary address = %s, want default %s", got, wantDefault)
+				}
+				info := restored.NICInfo()[Eth0NICID]
+				if info.MTU != tc.wantMTU {
+					t.Errorf("restored eth0 MTU = %d, want %d", info.MTU, tc.wantMTU)
+				}
+				if tc.wantIPv6 != (tcpip.Address{}) {
+					gotV6, tErr := restored.GetMainNICAddress(Eth0NICID, ipv6.ProtocolNumber)
+					if tErr != nil || gotV6.Address != tc.wantIPv6 || gotV6.PrefixLen != 64 {
+						t.Errorf("restored eth0 IPv6 address = (%s, %v), want %s/64", gotV6, tErr, tc.wantIPv6)
+					}
+				}
+			})
+		}
 	})
 }
 

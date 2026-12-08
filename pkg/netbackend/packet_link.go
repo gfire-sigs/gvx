@@ -358,7 +358,11 @@ func (l *PacketLink) AttachRestoredStackWithConfig(restored *stack.Stack, eth0 *
 		return err
 	}
 	if eth0 != nil {
-		_ = eth0.apply(restored)
+		fallbackIPv4 := tcpip.AddressWithPrefix{
+			Address:   tcpip.AddrFrom4(l.cfg.guestIPv4.Addr().As4()),
+			PrefixLen: l.cfg.guestIPv4.Bits(),
+		}
+		_ = eth0.apply(restored, fallbackIPv4)
 	}
 	restored.Restore()
 	l.stack = restored
