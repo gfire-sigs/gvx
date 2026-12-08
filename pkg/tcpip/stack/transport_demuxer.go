@@ -495,6 +495,9 @@ func (d *transportDemuxer) singleRegisterEndpoint(netProto tcpip.NetworkProtocol
 
 	eps.mu.Lock()
 	defer eps.mu.Unlock()
+	if err := eps.checkOverlappingListenersLocked(protocol, id, flags, bindToDevice); err != nil {
+		return err
+	}
 	epsByNIC, ok := eps.endpoints[id]
 	if !ok {
 		epsByNIC = &endpointsByNIC{
@@ -526,6 +529,9 @@ func (d *transportDemuxer) singleCheckEndpoint(netProto tcpip.NetworkProtocolNum
 	eps.mu.RLock()
 	defer eps.mu.RUnlock()
 
+	if err := eps.checkOverlappingListenersLocked(protocol, id, flags, bindToDevice); err != nil {
+		return err
+	}
 	epsByNIC, ok := eps.endpoints[id]
 	if !ok {
 		return nil
