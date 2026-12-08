@@ -77,7 +77,7 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | Package and Files | Role |
 | :--- | :--- |
 | `pkg/netbackend/` (`nat_forwarder.go`, `udp_sessions.go`, `tcp_dial_answer*.go`, `udp_sendbuf*.go`, `stack_options.go`) | Track A NAT relay, UDP table, Linux dial-error synthesis, macOS send-buffer raise. |
-| `pkg/netbackend/` (`port_forwarder.go`, `dynamic_forwarder.go`, `dynamic_control.go`, `dns_relay.go`, `dns_servers_*.go`) | Static `-p`, `--auto-publish`, runtime `port add/rm`, DNS relay and resolver discovery. |
+| `pkg/netbackend/` (`port_forwarder.go`, `dynamic_forwarder.go`, `dynamic_control.go`, `guest_tcp_dialer.go`, `dns_relay.go`, `dns_servers_*.go`) | Static `-p`, `--auto-publish`, runtime `port add/rm`, guest TCP dials that a checkpoint drains, DNS relay and resolver discovery. |
 | `pkg/netbackend/` (`bandwidth.go`, `nat_bandwidth_packets.go`, `nat_policy.go`, `nat_policy_packets.go`) | Per-sandbox token buckets and immutable host NAT firewall policy. |
 | `pkg/netbackend/` (`wireguard_endpoint.go`, `wireguard_bind.go`, `wireguard_tun.go`) & `pkg/tcpip/link/wgtun/` | Track B `-net=wg` tunnel and shared `wireguard-go` link endpoint. |
 | `pkg/netbackend/` (`packet_link.go`, `packet_link_sock_*.go`) | Track C `NetModeLink` length-prefixed L3 packet stream bridge. |

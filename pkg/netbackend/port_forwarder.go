@@ -514,6 +514,8 @@ type PortForwarder struct {
 	bandwidth *BandwidthShaper
 	// Set before starting the relay workers. The sandbox owns the policy.
 	natPolicy *NATPolicy
+	// Set before starting the relay workers. The sandbox owns the dialer.
+	guestTCP *GuestTCPDialer
 
 	// UDP sends share this gate. Save, rebind, and close drain active guest writes.
 	// Acquire it before mu when an operation needs both.
@@ -568,6 +570,7 @@ func NewPortForwarder(t tuning.Values) *PortForwarder {
 		guestDialWindow:   t.Duration(tuning.ForwardGuestDialWindow),
 		guestDialInterval: t.Duration(tuning.ForwardGuestDialInterval),
 		maxDynamicPorts:   t.Int(tuning.ForwardMaxDynamicPorts),
+		guestTCP:          new(GuestTCPDialer),
 		log:               discardLogger,
 	}
 }
@@ -828,6 +831,17 @@ func (pf *PortForwarder) SetNATPolicy(policy *NATPolicy) {
 	defer pf.mu.Unlock()
 	if !pf.started && !pf.closed {
 		pf.natPolicy = policy
+	}
+}
+
+// SetGuestTCPDialer shares the sandbox's guest TCP dialer with all port rules,
+// so that a checkpoint can drain published TCP connections. It has no effect
+// after the forwarder starts or closes.
+func (pf *PortForwarder) SetGuestTCPDialer(d *GuestTCPDialer) {
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if !pf.started && !pf.closed {
+		pf.guestTCP = d
 	}
 }
 
@@ -1180,7 +1194,7 @@ func (pf *PortForwarder) relayTCPClient(guestAddr tcpip.FullAddress, fallback bo
 	}
 }
 
-func (pf *PortForwarder) dialGuestTCP(ctx context.Context, s *stack.Stack, guestAddr tcpip.FullAddress, fallback bool, client netip.Addr) (*gonet.TCPConn, context.Context, func(), error) {
+func (pf *PortForwarder) dialGuestTCP(ctx context.Context, s *stack.Stack, guestAddr tcpip.FullAddress, fallback bool, client netip.Addr) (*GuestTCPConn, context.Context, func(), error) {
 	targets := [2]tcpip.FullAddress{guestAddr}
 	count := 1
 	if fallback {
@@ -1206,7 +1220,7 @@ func (pf *PortForwarder) dialGuestTCP(ctx context.Context, s *stack.Stack, guest
 			deadline, _ := ctx.Deadline()
 			dialCtx, cancel = context.WithDeadline(flowCtx, deadline)
 		}
-		conn, err := gonet.DialContextTCP(dialCtx, s, target, ipv4.ProtocolNumber)
+		conn, err := pf.guestTCP.Dial(dialCtx, s, target)
 		if cancel != nil {
 			cancel()
 		}
