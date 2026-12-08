@@ -78,6 +78,12 @@ func osNativePunch(f *os.File, off, n int64) (int64, int64, error) {
 	}
 }
 
+// osNativeBarrier reports that the host has no call that orders writes without
+// a flush to stable storage.
+func osNativeBarrier(*os.File) error {
+	return errors.ErrUnsupported
+}
+
 // nativeUnsupported reports whether err means that the host volume does not
 // support preallocation.
 func nativeUnsupported(err error) bool {
@@ -88,4 +94,8 @@ func nativeUnsupported(err error) bool {
 
 func punchUnsupported(err error) bool {
 	return nativeUnsupported(err)
+}
+
+func barrierUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported)
 }

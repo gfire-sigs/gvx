@@ -102,3 +102,20 @@ type hostFile interface {
 	// Close releases the exclusive lock and closes the handle.
 	Close() error
 }
+
+// hostBarrier is an optional call of a hostFile. Barrier orders the writes
+// around it: every write that returned before the call reaches stable storage
+// before any write that starts after the call. Barrier does not wait until the
+// earlier writes are on stable storage, so only Sync makes a change durable.
+type hostBarrier interface {
+	Barrier() error
+}
+
+// barrierHost orders the writes of hf with Barrier. A hostFile without the
+// call gets a Sync, which gives the same order.
+func barrierHost(hf hostFile) error {
+	if b, ok := hf.(hostBarrier); ok {
+		return b.Barrier()
+	}
+	return hf.Sync()
+}
