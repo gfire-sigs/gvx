@@ -367,15 +367,7 @@ func startBootUnixForwardHelper(ctx context.Context, forwards []gvx.UnixForward)
 	for i := range forwards {
 		idx := uint64(i + 1)
 		forwards[i].Dial = func(dctx context.Context) (net.Conn, error) {
-			st, err := client.OpenStream(dctx, control.MethodUnixAccept, control.UnixAcceptRequest{ConnID: idx})
-			if err != nil {
-				return nil, err
-			}
-			if err := st.WaitResponse(dctx, nil); err != nil {
-				st.Cancel(err)
-				return nil, err
-			}
-			return newStreamNetConn(context.Background(), st), nil
+			return dialHelperUnixAccept(dctx, client, idx)
 		}
 	}
 
@@ -398,6 +390,22 @@ func startBootUnixForwardHelper(ctx context.Context, forwards []gvx.UnixForward)
 		})
 	}
 	return stop, nil
+}
+
+// dialHelperUnixAccept asks the boot helper to dial host socket idx and
+// returns the relayed connection. A failed wait cancels the stream, so a dial
+// whose ctx ends before the helper answers makes the helper close its host
+// connection.
+func dialHelperUnixAccept(ctx context.Context, client *control.Client, idx uint64) (net.Conn, error) {
+	st, err := client.OpenStream(ctx, control.MethodUnixAccept, control.UnixAcceptRequest{ConnID: idx})
+	if err != nil {
+		return nil, err
+	}
+	if err := st.WaitResponse(ctx, nil); err != nil {
+		st.Cancel(err)
+		return nil, err
+	}
+	return newStreamNetConn(context.Background(), st), nil
 }
 
 type unixForwardHelperHandler struct {
