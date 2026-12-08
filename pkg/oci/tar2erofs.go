@@ -188,6 +188,7 @@ type compiler struct {
 
 func newCompiler(stream *boundedReader, dst ImageFile, lim Limits, bs int) *compiler {
 	copyBlocks := max(1, copyBytes/bs)
+	minHoleBlocks := max(1, minHoleBytes/bs)
 	return &compiler{
 		dst:           dst,
 		stream:        stream,
@@ -195,10 +196,10 @@ func newCompiler(stream *boundedReader, dst ImageFile, lim Limits, bs int) *comp
 		bs:            bs,
 		root:          newDir(nil),
 		nextBlk:       1,
-		minHoleBlocks: uint32(max(1, minHoleBytes/bs)),
+		minHoleBlocks: uint32(minHoleBlocks),
 		copyBlocks:    uint64(copyBlocks),
 		buf:           make([]byte, copyBlocks*bs),
-		zeroBlock:     make([]byte, copyBlocks*bs),
+		zeroBlock:     make([]byte, max(bs, (minHoleBlocks-1)*bs)),
 	}
 }
 
