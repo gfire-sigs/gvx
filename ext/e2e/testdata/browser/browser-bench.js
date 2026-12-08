@@ -19,6 +19,11 @@ const now = () => Number(process.hrtime.bigint()) / 1e6;
 const median = (a) => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
 const CLK_TCK = 100;
 
+// PAGE_TIMEOUT_MS bounds the load and the result of one WebGL page. A page
+// with sync=1 draws every frame before its load event, so page.goto needs the
+// same bound as the wait for the result.
+const PAGE_TIMEOUT_MS = 600000;
+
 // threadTimes returns a map from "pid/tid" to {type, comm, cpu} for every
 // thread of every Chromium process. cpu is utime + stime in milliseconds.
 function threadTimes() {
@@ -101,8 +106,8 @@ function report(name, wall, d) {
     const p = await ctx.newPage();
     const before = threadTimes();
     const t0 = now();
-    await p.goto(`${base}webgl-load.html?frames=${frames}&${q}`);
-    await p.waitForFunction(() => document.getElementById('out').textContent.includes('done'), null, { timeout: 600000 });
+    await p.goto(`${base}webgl-load.html?frames=${frames}&${q}`, { timeout: PAGE_TIMEOUT_MS });
+    await p.waitForFunction(() => document.getElementById('out').textContent.includes('done'), null, { timeout: PAGE_TIMEOUT_MS });
     const wall = now() - t0;
     console.log(`GVX-BENCH webgl_result [${q}] ` + await p.textContent('#out'));
     report(`webgl[${q}]`, wall, cpuDelta(before, threadTimes()));
