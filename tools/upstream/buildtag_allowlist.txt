@@ -457,6 +457,8 @@ seam pkg/sentry/fsimpl/devpts/replica.go
 # and nvproxy_filters_xplat.go) so default builds exclude nvproxy and abi/nvgpu.
 expr pkg/sentry/fsimpl/proc/nvproxy.go linux && nvproxy
 expr pkg/sentry/devices/nvproxy/nvconf/hostdriver_unsafe.go linux && nvproxy
+# Content seam: gates nvproxyFilters via nvproxy_filters_xplat.go, and adds
+# Options.OmitInstrumentation so pkg/gvx omits runsc's wide -race/-msan/-asan rules.
 seam runsc/boot/filter/config/config.go
 
 # Content seam: hashTypeSig hashes interface types with NumMethod and String rather than

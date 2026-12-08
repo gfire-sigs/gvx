@@ -147,8 +147,12 @@ func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 			// The C library of a cgo build creates threads with clone3 or with
 			// its own clone flags.
 			CgoEnabled: cgoBuild,
+			// The race rules of runsc allow clone and openat with any arguments.
+			// raceRuntimeRules adds the one call that the race runtime needs.
+			OmitInstrumentation: true,
 		}
 		rules, denyRules := config.Rules(opt)
+		rules.Merge(raceRuntimeRules())
 		rules.Merge(embedderRules(s.cfg, hostDirs, len(s.volumes) > 0 || s.rootVolume != nil))
 		if len(s.extRecvMsgFDs) > 0 {
 			rules.Merge(extensionSeccompRules(s.extRecvMsgFDs))

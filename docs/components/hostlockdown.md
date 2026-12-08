@@ -60,6 +60,8 @@ Because `pkg/hostlockdown` forbids importing Sentry packages, `pkg/gvx` builds t
 
 On `linux/amd64` `!cgo` builds with `kvm`, `applyHostLockdown` pre-opens `/proc/self/maps` before Landlock and splices KVM's `SYS_MMAP` trap rule into the filter. After `TSYNC`, it maps live host VMAs from that descriptor into KVM. In cgo builds, threads unregister `rseq` across `fork` (`rseq_xplat.go`) so child stubs avoid unmap faults. On Android, `pkg/hostlockdown` detects Zygote's seccomp filter (`PR_GET_SECCOMP == 2`), skips Landlock syscalls trapped with `SIGSYS`, and relies on per-UID SELinux domains.
 
+A `-race` build keeps the same containment. `pkg/gvx` sets `config.Options.OmitInstrumentation`, because the runsc race rules allow `clone` and `openat` (and `open` on `amd64`) with any arguments. It adds one rule instead: the anonymous `MAP_FIXED|MAP_NORESERVE` `mmap` that the race runtime uses for shadow memory (`pkg/gvx/syscallfilter_race_linux.go`). `-asan` and `-msan` builds also lose their runsc rules and get no replacement rules. Those builds are untested, so a sanitizer call outside the allowlist can still kill the process.
+
 ---
 
 ## 3. Component Limits
@@ -80,5 +82,5 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | `pkg/hostlockdown/lockdown.go`, `mountpaths.go`, `dial*.go`, `bind_other.go` | Shared `Options`, `Status`, mount path normalization, broker dispatch wrappers. |
 | `pkg/hostlockdown/lockdown_windows.go`, `token_windows.go`, `job_windows.go`, `broker_windows.go`, `netbroker_windows.go`, `workspace_windows.go`, `probe_windows.go` | Windows tokens, Job Object, Win32k block, file and socket brokers, probes. |
 | `pkg/hostlockdown/lockdown_darwin.go`, `lockdown_darwin_*.s`, `extension_darwin.go`, `probe_darwin.go` | macOS Seatbelt generator, `sandbox_init` trampolines, file-extension tokens, probes. |
-| `pkg/hostlockdown/lockdown_linux.go`, `landlock*_linux.go`, `pkg/gvx/syscallfilter_linux.go` | Linux Landlock ABI v1-v5 rulesets, `seccomp-bpf` allowlist, `scripts/seccomp-audit.sh`. |
+| `pkg/hostlockdown/lockdown_linux.go`, `landlock*_linux.go`, `pkg/gvx/syscallfilter_linux.go`, `pkg/gvx/syscallfilter_race_linux.go` | Linux Landlock ABI v1-v5 rulesets, `seccomp-bpf` allowlist, `scripts/seccomp-audit.sh`. |
 | Tests | `pkg/hostlockdown/*_test.go`, `e2e/gate_m4_test.go`, `e2e/sandbox_e2e_test.go`, `e2e/checkpoint_e2e_test.go`. |

@@ -69,10 +69,10 @@ func TestExtensionLockdownSecondSandboxHelper(t *testing.T) {
 		recvMsgFDs:       []int{42},
 	}
 
-	// On Linux, apply the race-safe Landlock + seccomp lockdown helper directly
-	// because extra_filters_race.go widens SYS_CLONE under -race. On macOS and
-	// Windows, open a real first sandbox with lockdown enabled (falling back to
-	// direct Seatbelt on hosted macOS runners without nested HVF).
+	// On Linux, apply the lightweight Landlock and seccomp helper directly so
+	// the child can test second-sandbox extension guards without booting a full
+	// sandbox. On macOS and Windows, open a real first sandbox with lockdown
+	// enabled, or fall back to direct Seatbelt on macOS runners without HVF.
 	var sb1 *Sandbox
 	platName := "hvf"
 	if handled, lerr := applyExtensionTestLockdown(); handled {

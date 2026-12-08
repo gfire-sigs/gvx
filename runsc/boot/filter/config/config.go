@@ -99,6 +99,11 @@ type Options struct {
 	CgoEnabled            bool
 	PluginNetwork         bool
 	VendorSyscalls        precompiledseccomp.VarSyscallNumbers
+	// OmitInstrumentation leaves out the rules that -race, -msan, and -asan
+	// builds add. gvx sets it: each set allows clone with any arguments, and
+	// the race set also allows openat (and open on amd64). In the gvx host
+	// process, that defeats hostlockdown.
+	OmitInstrumentation bool
 }
 
 // vendorSyscalls is the set of vendor-specific syscalls that the Sentry may
@@ -135,7 +140,7 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "HostNetworkRawSockets=%t ", opt.HostNetworkRawSockets)
 	fmt.Fprintf(&sb, "HostFS=%v ", opt.HostFS)
 	fmt.Fprintf(&sb, "ProfileEnable=%t ", opt.ProfileEnable)
-	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
+	fmt.Fprintf(&sb, "Instrumentation=%t ", !opt.OmitInstrumentation && isInstrumentationEnabled())
 	fmt.Fprintf(&sb, "NVProxy=%t ", opt.NVProxy)
 	fmt.Fprintf(&sb, "NVProxyCaps=%v ", opt.NVProxyCaps)
 	fmt.Fprintf(&sb, "TPUProxy=%t ", opt.TPUProxy)
@@ -163,7 +168,7 @@ func Warnings(opt Options) []string {
 	if opt.HostFS != HostFSNone {
 		warnings = append(warnings, "host filesystem enabled: syscall filters less restrictive!")
 	}
-	if isInstrumentationEnabled() {
+	if !opt.OmitInstrumentation && isInstrumentationEnabled() {
 		warnings = append(warnings, "instrumentation enabled: syscall filters less restrictive!")
 	}
 	if opt.NVProxy {
@@ -216,7 +221,9 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 
 	// Set of additional filters used by -race and -msan. Returns empty
 	// when not enabled.
-	s.Merge(instrumentationFilters())
+	if !opt.OmitInstrumentation {
+		s.Merge(instrumentationFilters())
+	}
 
 	if opt.HostNetwork {
 		s.Merge(hostInetFilters(opt.HostNetworkRawSockets))
