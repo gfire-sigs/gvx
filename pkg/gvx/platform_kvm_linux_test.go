@@ -385,7 +385,7 @@ func (b *kvmPreLockdownProbeBound) Close(bool) error {
 // On cgo and arm64, it verifies eager full-space mapping.
 func TestKVMDeferredMmapHelperAndTrap(t *testing.T) {
 	if raceDetectorEnabled {
-		t.Skip("a KVM guest hangs in Sandbox.Run under -race, with or without the host lockdown")
+		t.Skip("a KVM guest hangs in Sandbox.Run under -race, with or without the host lockdown (#440)")
 	}
 	if os.Getenv(kvmDeferredTrapChildEnv) == "1" {
 		elfData, err := testelf.BuildGuestELF64(runtime.GOARCH, 0, "kvm-trap-ok\n")
