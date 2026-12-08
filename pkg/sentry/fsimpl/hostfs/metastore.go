@@ -987,7 +987,11 @@ func (w *Workspace) compactMeta(ops []metaOp) (err error) {
 		}
 	}
 	_ = w.closeJournal()
-	if rerr := w.metaHost.renameAt(metaDir, tempName, metaDir, MetaFileName); rerr != nil {
+	if rerr := renameMetaWithRetry(
+		func() error { return w.metaHost.renameAt(metaDir, tempName, metaDir, MetaFileName) },
+		isTransientMetaRenameError,
+		time.Sleep,
+	); rerr != nil {
 		return fmt.Errorf("hostfs: replace %s: %w", MetaFileName, rerr)
 	}
 	renamed = true
@@ -1008,6 +1012,25 @@ func (w *Workspace) compactMeta(ops []metaOp) (err error) {
 	}
 	w.journal.compact = false
 	return nil
+}
+
+const metaRenameMaxAttempts = 5
+
+// renameMetaWithRetry calls rename up to metaRenameMaxAttempts times when
+// retryable reports transient Windows sharing or access contention on the
+// freshly closed metadata temp file.
+func renameMetaWithRetry(rename func() error, retryable func(error) bool, sleep func(time.Duration)) error {
+	var err error
+	for attempt := range metaRenameMaxAttempts {
+		if attempt > 0 && sleep != nil {
+			sleep(time.Duration(attempt) * 10 * time.Millisecond)
+		}
+		err = rename()
+		if err == nil || retryable == nil || !retryable(err) {
+			return err
+		}
+	}
+	return err
 }
 
 // sweepStaleMetaTempsLocked unlinks orphaned .gvx_meta.tmp or

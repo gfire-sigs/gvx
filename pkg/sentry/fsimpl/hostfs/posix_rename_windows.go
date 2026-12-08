@@ -18,6 +18,7 @@ package hostfs
 
 import (
 	"errors"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -28,6 +29,9 @@ const (
 	// fileLinkInformation is the FileLinkInformation class of
 	// NtSetInformationFile.
 	fileLinkInformation = 11
+
+	// fileRenameIgnoreReadonlyAttribute is FILE_RENAME_IGNORE_READONLY_ATTRIBUTE (0x40).
+	fileRenameIgnoreReadonlyAttribute = 0x40
 
 	// fileDispositionInfoExSize is sizeof(FILE_DISPOSITION_INFO_EX).
 	fileDispositionInfoExSize = 4
@@ -116,6 +120,15 @@ func removeIn(op string, dir windows.Handle, name, rel string, wantDir bool) err
 		windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
 	if err := windows.SetFileInformationByHandle(handle, windows.FileDispositionInfoEx,
 		(*byte)(unsafe.Pointer(&disposition)), fileDispositionInfoExSize); err != nil {
+		if isDispositionExUnsupported(err) {
+			deleteFile := byte(1)
+			if fbErr := windows.SetFileInformationByHandle(handle, windows.FileDispositionInfo,
+				&deleteFile, 1); fbErr == nil {
+				return nil
+			} else {
+				err = fbErr
+			}
+		}
 		return hostError(op, rel, err)
 	}
 	return nil
@@ -128,9 +141,10 @@ func removeIn(op string, dir windows.Handle, name, rel string, wantDir bool) err
 // takes DELETE access, which a rename requires. The caller checks type
 // compatibility of source and destination.
 //
-// FILE_RENAME_POSIX_SEMANTICS replaces a destination that other handles
-// hold open. A destination with the read-only attribute still fails with an
-// access error, which hostfs reports as EACCES.
+// FILE_RENAME_POSIX_SEMANTICS replaces a destination that other handles hold
+// open, and FILE_RENAME_IGNORE_READONLY_ATTRIBUTE replaces a destination with
+// the read-only attribute, matching POSIX rename semantics. Volumes without
+// FileRenameInformationEx fall back to FileRenameInformation.
 // Source: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information
 func (h *hostRoot) rename(oldRel, newRel string) error {
 	return h.setTargetName("rename", oldRel, newRel, windows.ERROR_SHARING_VIOLATION, renameTarget)
@@ -157,8 +171,10 @@ type targetOp struct {
 var (
 	// renameTarget replaces an existing destination.
 	renameTarget = targetOp{
-		access:    windows.DELETE | windows.FILE_READ_ATTRIBUTES,
-		flags:     windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS,
+		access: windows.DELETE | windows.FILE_READ_ATTRIBUTES,
+		flags: windows.FILE_RENAME_REPLACE_IF_EXISTS |
+			windows.FILE_RENAME_POSIX_SEMANTICS |
+			fileRenameIgnoreReadonlyAttribute,
 		infoClass: fd.FileRenameInformationEx,
 	}
 	// linkTarget keeps ReplaceIfExists at zero: an existing destination
@@ -206,8 +222,16 @@ func (h *hostRoot) setTargetName(op, oldRel, newRel string, rootErr error, t tar
 // setTargetNameIn gives the entry oldParent.name the name newParent.name. The
 // paths oldRel and newRel only label errors.
 func setTargetNameIn(op, oldRel, newRel string, oldParent, newParent parentDir, t targetOp) error {
+	var replaceFlag uint32
+	if t.flags&windows.FILE_RENAME_REPLACE_IF_EXISTS != 0 {
+		replaceFlag = 1
+	}
 	if b := fd.ActiveWindowsFileBroker(); b != nil {
-		if err := b.SetTargetNameAt(oldParent.handle, oldParent.name, newParent.handle, newParent.name, t.access, t.flags, t.infoClass); err != nil {
+		err := b.SetTargetNameAt(oldParent.handle, oldParent.name, newParent.handle, newParent.name, t.access, t.flags, t.infoClass)
+		if err != nil && t.infoClass == fd.FileRenameInformationEx && isRenameExUnsupported(err) {
+			err = b.SetTargetNameAt(oldParent.handle, oldParent.name, newParent.handle, newParent.name, t.access, replaceFlag, fd.FileRenameInformation)
+		}
+		if err != nil {
 			return hostError2(op, oldRel, newRel, err)
 		}
 		return nil
@@ -218,8 +242,74 @@ func setTargetNameIn(op, oldRel, newRel string, oldParent, newParent parentDir, 
 		return hostError2(op, oldRel, newRel, err)
 	}
 	defer closeHandle(src)
-	if err := fd.SetFileTargetName(src, newParent.handle, newParent.name, t.flags, t.infoClass); err != nil {
+	err = fd.SetFileTargetName(src, newParent.handle, newParent.name, t.flags, t.infoClass)
+	if err != nil && t.infoClass == fd.FileRenameInformationEx && isRenameExUnsupported(err) {
+		err = fd.SetFileTargetName(src, newParent.handle, newParent.name, replaceFlag, fd.FileRenameInformation)
+	}
+	if err != nil {
 		return hostError2(op, oldRel, newRel, err)
 	}
 	return nil
+}
+
+// isRenameExUnsupported reports whether NtSetInformationFile rejected
+// FileRenameInformationEx because the volume or Windows version does not
+// support extended rename semantics (for example FAT32, exFAT, SMB, or
+// pre-1809 Windows).
+func isRenameExUnsupported(err error) bool {
+	var status windows.NTStatus
+	if errors.As(err, &status) {
+		switch status {
+		case windows.STATUS_INVALID_PARAMETER,
+			windows.STATUS_INVALID_INFO_CLASS,
+			windows.STATUS_NOT_SUPPORTED,
+			windows.STATUS_INVALID_DEVICE_REQUEST:
+			return true
+		}
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case windows.ERROR_INVALID_PARAMETER,
+			windows.ERROR_NOT_SUPPORTED,
+			windows.ERROR_INVALID_FUNCTION:
+			return true
+		}
+	}
+	return false
+}
+
+// isDispositionExUnsupported reports whether SetFileInformationByHandle
+// rejected FileDispositionInfoEx on a volume or OS without POSIX delete
+// semantics.
+func isDispositionExUnsupported(err error) bool {
+	return isRenameExUnsupported(err)
+}
+
+// isTransientMetaRenameError reports a Windows sharing or access contention
+// error when replacing .gvx_meta (for example an antivirus or search indexer
+// briefly opening the freshly closed temporary file).
+func isTransientMetaRenameError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var status windows.NTStatus
+	if errors.As(err, &status) {
+		switch status {
+		case windows.STATUS_SHARING_VIOLATION,
+			windows.STATUS_ACCESS_DENIED,
+			windows.STATUS_DELETE_PENDING:
+			return true
+		}
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case windows.ERROR_SHARING_VIOLATION,
+			windows.ERROR_ACCESS_DENIED,
+			windows.ERROR_LOCK_VIOLATION:
+			return true
+		}
+	}
+	return false
 }

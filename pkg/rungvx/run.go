@@ -232,7 +232,18 @@ func runSubcommandWithPlugins(ctx context.Context, args []string, stdin io.Reade
 	if rc.cfg.Stderr != nil {
 		errOut = rc.cfg.Stderr
 	}
-	return executeSandboxWithControl(ctx, sb, &rc.cfg, rc.autoPlatform, "rungvx run", errOut)
+	code := executeSandboxWithControl(ctx, sb, &rc.cfg, rc.autoPlatform, "rungvx run", errOut)
+	return closeSandboxAndReport(sb.Close, "rungvx run", errOut, code)
+}
+
+func closeSandboxAndReport(closeFn func() error, cmdPrefix string, errOut io.Writer, exitCode int) int {
+	if closeErr := closeFn(); closeErr != nil {
+		_, _ = fmt.Fprintf(errOut, "%s: close sandbox: %v\n", cmdPrefix, closeErr)
+		if exitCode == 0 {
+			return 1
+		}
+	}
+	return exitCode
 }
 
 // bindControlSocket opens the control listener before host lockdown when requested.

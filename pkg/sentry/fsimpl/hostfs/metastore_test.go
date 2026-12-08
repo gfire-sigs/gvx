@@ -807,3 +807,59 @@ func TestFailedDirectoryFlushKeepsTheCompactionPending(t *testing.T) {
 		t.Fatalf("%d compactions after the directory flush recovered, want 2", n)
 	}
 }
+
+func TestRenameMetaWithRetry(t *testing.T) {
+	transient := errors.New("transient sharing violation")
+	permanent := errors.New("permanent permission denied")
+	isTransient := func(err error) bool { return errors.Is(err, transient) }
+
+	t.Run("succeeds after transient errors", func(t *testing.T) {
+		var attempts int
+		var sleeps []time.Duration
+		err := renameMetaWithRetry(func() error {
+			attempts++
+			if attempts < 3 {
+				return transient
+			}
+			return nil
+		}, isTransient, func(d time.Duration) { sleeps = append(sleeps, d) })
+		if err != nil {
+			t.Fatalf("renameMetaWithRetry = %v, want nil", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts)
+		}
+		if len(sleeps) != 2 || sleeps[0] != 10*time.Millisecond || sleeps[1] != 20*time.Millisecond {
+			t.Fatalf("sleeps = %v, want [10ms 20ms]", sleeps)
+		}
+	})
+
+	t.Run("stops immediately on non-transient error", func(t *testing.T) {
+		var attempts int
+		var slept bool
+		err := renameMetaWithRetry(func() error {
+			attempts++
+			return permanent
+		}, isTransient, func(time.Duration) { slept = true })
+		if !errors.Is(err, permanent) {
+			t.Fatalf("renameMetaWithRetry = %v, want %v", err, permanent)
+		}
+		if attempts != 1 || slept {
+			t.Fatalf("attempts = %d, slept = %v; want 1, false", attempts, slept)
+		}
+	})
+
+	t.Run("gives up after max attempts", func(t *testing.T) {
+		var attempts int
+		err := renameMetaWithRetry(func() error {
+			attempts++
+			return transient
+		}, isTransient, func(time.Duration) {})
+		if !errors.Is(err, transient) {
+			t.Fatalf("renameMetaWithRetry = %v, want %v", err, transient)
+		}
+		if attempts != metaRenameMaxAttempts {
+			t.Fatalf("attempts = %d, want %d", attempts, metaRenameMaxAttempts)
+		}
+	})
+}
