@@ -74,7 +74,7 @@ func TestIgnoreMetaSkipsHidingLockingAndPolling(t *testing.T) {
 		t.Fatalf("listDir(.): %v", err)
 	}
 	var names []string
-	for _, e := range entries {
+	for _, e := range entries.entries {
 		names = append(names, e.name)
 	}
 	for _, want := range []string{"hello.txt", MetaFileName, MetaLockFileName} {

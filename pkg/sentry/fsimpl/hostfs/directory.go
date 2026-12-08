@@ -17,8 +17,6 @@ package hostfs
 import (
 	goContext "context"
 	"errors"
-	"slices"
-	"strings"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -154,21 +152,19 @@ func (fd *dirFD) load() ([]vfs.Dirent, error) {
 	// A cached entry that the listing shows with the same identity keeps its
 	// metadata until the cache lifetime ends. Any other entry is stale now.
 	for name, c := range d.children {
-		i, found := slices.BinarySearchFunc(children, name, func(l dirListing, name string) int {
-			return strings.Compare(l.name, name)
-		})
-		if !found || !c.inode.matchesListing(children[i]) {
+		l, found := children.byName[name]
+		if !found || !c.inode.matchesListing(l) {
 			c.inode.invalidateMeta()
 		}
 	}
 	fs.mu.Unlock()
-	snap := make([]vfs.Dirent, 0, len(children)+2)
+	snap := make([]vfs.Dirent, 0, len(children.entries)+2)
 	snap = append(snap,
 		vfs.Dirent{Name: ".", Type: linux.DT_DIR, Ino: d.inode.ino},
 		vfs.Dirent{Name: "..", Type: linux.DT_DIR, Ino: parentIno},
 	)
 	rel := d.path()
-	for _, c := range children {
+	for _, c := range children.entries {
 		ino := c.ino
 		switch {
 		case c.virtual:
