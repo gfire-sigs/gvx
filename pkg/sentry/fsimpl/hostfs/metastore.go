@@ -28,6 +28,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 )
 
 // This file persists the .gvx_meta table. The table lives in memory in
@@ -903,6 +905,14 @@ var (
 	errAppendOpenPermission = errors.New("hostfs: metadata journal open denied for append")
 )
 
+func isPermissionError(err error) bool {
+	if errors.Is(err, fs.ErrPermission) {
+		return true
+	}
+	errno, ok := hostErrno(err)
+	return ok && (errno == linuxerr.EACCES || errno == linuxerr.EPERM)
+}
+
 // appendMeta writes ops as one frame at the end of the journal and flushes the
 // file. Callers hold w.flushMu.
 func (w *Workspace) appendMeta(ops []metaOp) error {
@@ -919,7 +929,7 @@ func (w *Workspace) appendMeta(ops []metaOp) error {
 		f, err := w.metaHost.openChildAt(w.metaHost.rootDir(), MetaFileName, os.O_WRONLY, 0)
 		if err != nil {
 			j.compact = true
-			if errors.Is(err, fs.ErrPermission) {
+			if isPermissionError(err) {
 				return fmt.Errorf("%w: %w", errAppendOpenPermission, err)
 			}
 			return fmt.Errorf("hostfs: open %s for append: %w", MetaFileName, err)

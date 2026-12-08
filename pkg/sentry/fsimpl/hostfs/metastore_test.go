@@ -901,6 +901,10 @@ func TestFlushReplacesReadOnlyMetaFileViaCompaction(t *testing.T) {
 		_ = ws2.Close()
 		t.Fatalf("Chown #2: %v", err)
 	}
+	if err := ws2.Sync(); err != nil {
+		_ = ws2.Close()
+		t.Fatalf("Sync #2 with read-only .gvx_meta: %v", err)
+	}
 	if err := ws2.Close(); err != nil {
 		t.Fatalf("Close #2 with read-only .gvx_meta: %v", err)
 	}

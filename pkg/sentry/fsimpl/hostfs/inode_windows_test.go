@@ -481,6 +481,9 @@ func TestWindowsHostErrnoMapping(t *testing.T) {
 	if err := error(&ntError{op: "mkdir", path: "p", status: windows.STATUS_OBJECT_NAME_COLLISION}); !errors.Is(err, fs.ErrExist) {
 		t.Errorf("errors.Is(ntError(NAME_COLLISION), fs.ErrExist) = false, want true")
 	}
+	if err := error(&ntError{op: "open", path: "p", status: windows.STATUS_ACCESS_DENIED}); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("errors.Is(ntError(ACCESS_DENIED), fs.ErrPermission) = false, want true")
+	}
 }
 
 func TestWindowsHostBasicOperations(t *testing.T) {
@@ -1285,6 +1288,10 @@ func TestWindowsMetaCompactionReplacesReadOnlyMetaFile(t *testing.T) {
 	if err := ws2.Chown("owned.txt", 2000, 2000); err != nil {
 		_ = ws2.Close()
 		t.Fatalf("Chown #2: %v", err)
+	}
+	if err := ws2.Sync(); err != nil {
+		_ = ws2.Close()
+		t.Fatalf("Sync #2 with read-only .gvx_meta: %v", err)
 	}
 	if err := ws2.Close(); err != nil {
 		t.Fatalf("Close #2 with read-only .gvx_meta: %v", err)
