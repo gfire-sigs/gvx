@@ -196,3 +196,44 @@ func TestPortForwarderQuiesceHoldsNewClientsUntilResume(t *testing.T) {
 		}
 	}
 }
+
+func TestPortForwarderUDPQuiesceDropsDatagramForSelectedSession(t *testing.T) {
+	const port = 12441
+	s := newForwardStack(t)
+	guestAddr := guestFullAddr(port)
+	guest, err := gonet.DialUDP(s, &guestAddr, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("bind guest UDP listener: %v", err)
+	}
+	t.Cleanup(func() { _ = guest.Close() })
+
+	pf, _ := preBoundUDPForward(t, port)
+	pf.Start(s)
+	b := pf.udpList[0]
+	client := newClientSocket(t).LocalAddr().(*net.UDPAddr).AddrPort()
+	sess := pf.udpSession(b, client)
+	if sess == nil {
+		t.Fatal("select published UDP session")
+	}
+
+	pf.QuiesceForSave()
+	// Use the selected session directly so the host receive loop cannot defer the send before selection.
+	pf.forwardUDPToGuest(b, sess, []byte("sent during pause"))
+	if err := pf.ResumeAfterSave(); err != nil {
+		t.Fatalf("resume UDP forwarding: %v", err)
+	}
+	const resumed = "sent after resume"
+	pf.forwardUDPToGuest(b, sess, []byte(resumed))
+
+	if err := guest.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [64]byte
+	n, _, err := guest.ReadFrom(buf[:])
+	if err != nil {
+		t.Fatalf("read first guest UDP datagram after resume: %v", err)
+	}
+	if got := string(buf[:n]); got != resumed {
+		t.Fatalf("guest received %q first, want %q", got, resumed)
+	}
+}

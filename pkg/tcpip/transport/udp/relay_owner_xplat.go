@@ -30,3 +30,10 @@ func (r *ForwarderRequest) Release() {
 		r.pkt = nil
 	}
 }
+
+// LocalPortRejections counts writes that found no UDP receiver during inline
+// local IPv4 delivery (PacketLoop or OUTPUT DNAT; excludes loopback-NIC link
+// delivery). With one writer, a change identifies that write.
+func (e *endpoint) LocalPortRejections() uint64 {
+	return e.net.LocalPortRejections()
+}

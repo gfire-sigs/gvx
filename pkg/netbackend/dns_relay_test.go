@@ -872,8 +872,9 @@ func TestDNSRelayRespectsGuestUDPSizeAfterTCPFallback(t *testing.T) {
 					t.Errorf("%d-byte guest UDP reply did not preserve the complete TXT record", n)
 				}
 			} else {
-				if n > tc.limit || !msg.Truncated {
-					t.Errorf("guest UDP reply: %d bytes, TC=%t; want at most %d bytes and TC=true", n, msg.Truncated, tc.limit)
+				if n > tc.limit || !msg.Truncated || len(msg.Answers) != 0 || len(msg.Authorities) != 0 {
+					t.Errorf("guest UDP reply: %d bytes, TC=%t, %d/%d answers/authorities; want at most %d bytes, TC=true, 0/0",
+						n, msg.Truncated, len(msg.Answers), len(msg.Authorities), tc.limit)
 				}
 				if tc.edns == 0 {
 					if len(msg.Additionals) != 0 {
@@ -886,6 +887,9 @@ func TestDNSRelayRespectsGuestUDPSizeAfterTCPFallback(t *testing.T) {
 					opt, ok := rr.Body.(*dnsmessage.OPTResource)
 					if !ok || rr.Header.Name != dnsmessage.MustNewName(".") || len(opt.Options) != 0 {
 						t.Errorf("truncated EDNS reply: got %v, want a minimal root OPT", rr)
+					}
+					if tc.edns == ednsSize && rr.Header.Class != ednsSize {
+						t.Errorf("rebuilt OPT advertises %d bytes, want upstream %d", rr.Header.Class, ednsSize)
 					}
 					if tc.edns == maxEDNSSize && rr.Header.Class != 4096 {
 						t.Errorf("synthesized OPT advertises %d bytes, want 4096", rr.Header.Class)
@@ -935,6 +939,145 @@ func TestWireGuardDNSRelayForwardsToHostDNSServers(t *testing.T) {
 	}
 	if got := answerIPs(t, buf[:n]); len(got) != 1 || got[0] != netip.MustParseAddr("198.51.100.43") {
 		t.Fatalf("answer = %v, want [198.51.100.43] from the host DNS server %s", got, srv.addr)
+	}
+}
+
+func TestWireGuardDNSRelayRespectsGuestUDPSizeLimit(t *testing.T) {
+	const (
+		ednsSmall = 1232
+		ednsRoomy = 1400
+	)
+	questions := []dnsmessage.Question{{
+		Name:  dnsmessage.MustNewName("wg-large.example.test."),
+		Type:  dnsmessage.TypeTXT,
+		Class: dnsmessage.ClassINET,
+	}}
+	txt := []string{
+		strings.Repeat("a", 250),
+		strings.Repeat("b", 250),
+		strings.Repeat("c", 250),
+		strings.Repeat("d", 250),
+		strings.Repeat("e", 250),
+	}
+	srv := startFakeDNSServer(t, func(req []byte, viaTCP bool) []byte {
+		var p dnsmessage.Parser
+		hdr, err := p.Start(req)
+		if err != nil {
+			t.Errorf("parse upstream WG DNS query: %v", err)
+			return nil
+		}
+		reply := dnsmessage.Message{
+			Header: dnsmessage.Header{
+				ID:                 hdr.ID,
+				Response:           true,
+				RecursionDesired:   hdr.RecursionDesired,
+				RecursionAvailable: true,
+				Truncated:          !viaTCP,
+			},
+			Questions: questions,
+		}
+		if viaTCP {
+			reply.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.TXTResource{TXT: txt},
+			}}
+		}
+		wire, err := reply.Pack()
+		if err != nil {
+			t.Errorf("pack upstream WG DNS reply: %v", err)
+			return nil
+		}
+		return wire
+	})
+	guestKey, peerKey := newWGKeyPair(t), newWGKeyPair(t)
+	w, err := NewWireGuardEndpoint(WireGuardConfig{
+		PrivateKey:     guestKey.private,
+		PeerPublicKey:  peerKey.public,
+		HostDNSServers: []string{srv.addr},
+	})
+	if err != nil {
+		t.Fatalf("NewWireGuardEndpoint: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+	s, err := w.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	dns := tcpip.FullAddress{NIC: Eth0NICID, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 3}), Port: 53}
+	makeQuery := func(t *testing.T, edns uint16) []byte {
+		t.Helper()
+		msg := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: 0x5151, RecursionDesired: true},
+			Questions: questions,
+		}
+		if edns != 0 {
+			msg.Additionals = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Class: dnsmessage.Class(edns)},
+				Body:   &dnsmessage.OPTResource{},
+			}}
+		}
+		return packEDNSTestMessage(t, msg)
+	}
+	for _, tc := range []struct {
+		name  string
+		edns  uint16
+		limit int
+		full  bool
+	}{
+		{name: "without_EDNS", limit: 512},
+		{name: "with_small_EDNS", edns: ednsSmall, limit: ednsSmall},
+		{name: "with_roomy_EDNS", edns: ednsRoomy, limit: ednsRoomy, full: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := gonet.DialUDP(s, nil, &dns, ipv4.ProtocolNumber)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer u.Close()
+			if err := u.SetDeadline(time.Now().Add(testTimeout)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := u.Write(makeQuery(t, tc.edns)); err != nil {
+				t.Fatal(err)
+			}
+			var buf [4096]byte
+			n, err := u.Read(buf[:])
+			if err != nil {
+				t.Fatalf("read UDP DNS reply over WireGuard: %v", err)
+			}
+			var msg dnsmessage.Message
+			if err := msg.Unpack(buf[:n]); err != nil {
+				t.Fatalf("unpack WG DNS reply: %v", err)
+			}
+			if msg.ID != 0x5151 || !msg.Response || msg.RCode != dnsmessage.RCodeSuccess || len(msg.Authorities) != 0 {
+				t.Fatalf("unexpected header/authorities: ID=%#x Response=%t RCode=%s Authorities=%d",
+					msg.ID, msg.Response, msg.RCode, len(msg.Authorities))
+			}
+			if tc.full {
+				if n <= 512 || n > tc.limit || msg.Truncated || len(msg.Answers) != 1 {
+					t.Fatalf("WG roomy EDNS reply = %d bytes TC=%t answers=%d; want 513..%d TC=false 1", n, msg.Truncated, len(msg.Answers), tc.limit)
+				}
+				ans, ok := msg.Answers[0].Body.(*dnsmessage.TXTResource)
+				if !ok || !slices.Equal(ans.TXT, txt) {
+					t.Fatalf("WG roomy EDNS TXT answer = %#v, want %q", msg.Answers[0].Body, txt)
+				}
+				return
+			}
+			if n > tc.limit || !msg.Truncated || len(msg.Answers) != 0 {
+				t.Fatalf("WG truncated reply = %d bytes TC=%t answers=%d; want <=%d TC=true 0", n, msg.Truncated, len(msg.Answers), tc.limit)
+			}
+			if tc.edns == 0 {
+				if len(msg.Additionals) != 0 {
+					t.Fatalf("classic truncated reply had %d additionals, want 0", len(msg.Additionals))
+				}
+				return
+			}
+			if len(msg.Additionals) != 1 || msg.Additionals[0].Header.Name.String() != "." ||
+				msg.Additionals[0].Header.Type != dnsmessage.TypeOPT || uint16(msg.Additionals[0].Header.Class) != 4096 {
+				t.Fatalf("small-EDNS truncated additionals = %+v, want single root OPT with class 4096", msg.Additionals)
+			}
+		})
 	}
 }
 

@@ -444,6 +444,11 @@ func configureLoopbackNIC(s *stack.Stack, nicID tcpip.NICID) error {
 	return nil
 }
 
+var defaultNATGuestIPv4 = tcpip.AddressWithPrefix{
+	Address:   tcpip.AddrFrom4([4]byte{10, 0, 2, 15}),
+	PrefixLen: 24,
+}
+
 func configureNATNIC(s *stack.Stack, nicID tcpip.NICID, ep, peer stack.LinkEndpoint, nf *NATForwarder, eth0 *Eth0Config) error {
 	linkEP := &natLinkEndpoint{
 		LinkEndpoint: ep,
@@ -455,11 +460,8 @@ func configureNATNIC(s *stack.Stack, nicID tcpip.NICID, ep, peer stack.LinkEndpo
 	}
 	if !eth0.useSavedAddresses() {
 		ethAddr := tcpip.ProtocolAddress{
-			Protocol: ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom4([4]byte{10, 0, 2, 15}),
-				PrefixLen: 24,
-			},
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: defaultNATGuestIPv4,
 		}
 		if err := s.AddProtocolAddress(nicID, ethAddr, stack.AddressProperties{}); err != nil {
 			return fmt.Errorf("netbackend: add 10.0.2.15/24 to eth0: %s", err)
@@ -701,15 +703,27 @@ func SnapshotEth0Config(s *stack.Stack) (Eth0Config, bool) {
 }
 
 func (cfg *Eth0Config) exceedsLimits() bool {
-	return len(cfg.Addresses) > maxEth0Addresses || len(cfg.Routes) > maxEth0Routes
+	return cfg != nil && (len(cfg.Addresses) > maxEth0Addresses || len(cfg.Routes) > maxEth0Routes)
 }
 
 // Netstack rejects two permanent addresses with the same IP, even if their prefixes differ.
 func (cfg *Eth0Config) useSavedAddresses() bool {
-	return cfg != nil && len(cfg.Addresses) > 0 && !cfg.exceedsLimits()
+	if cfg == nil || cfg.exceedsLimits() {
+		return false
+	}
+	for _, text := range cfg.Addresses {
+		prefix, err := netip.ParsePrefix(text)
+		if err == nil && prefix.Addr().Is4() && !prefix.Addr().IsUnspecified() {
+			return true
+		}
+	}
+	return false
 }
 
-func (cfg *Eth0Config) apply(s *stack.Stack) error {
+func (cfg *Eth0Config) apply(s *stack.Stack, fallbackIPv4 tcpip.AddressWithPrefix) error {
+	if cfg == nil {
+		return nil
+	}
 	if cfg.exceedsLimits() {
 		return fmt.Errorf("netbackend: eth0 config has %d addresses and %d routes, above the limits %d and %d", len(cfg.Addresses), len(cfg.Routes), maxEth0Addresses, maxEth0Routes)
 	}
@@ -729,6 +743,17 @@ func (cfg *Eth0Config) apply(s *stack.Stack) error {
 		}
 		if err := s.AddProtocolAddress(Eth0NICID, pa, stack.AddressProperties{}); err != nil {
 			errs = append(errs, fmt.Errorf("add %s to eth0: %s", prefix, err))
+		}
+	}
+	if fallbackIPv4.Address.BitLen() != 0 {
+		if main, tErr := s.GetMainNICAddress(Eth0NICID, ipv4.ProtocolNumber); tErr == nil && main.Address.BitLen() == 0 {
+			pa := tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: fallbackIPv4,
+			}
+			if tErr := s.AddProtocolAddress(Eth0NICID, pa, stack.AddressProperties{}); tErr != nil {
+				errs = append(errs, fmt.Errorf("restore default eth0 IPv4 address %s: %s", fallbackIPv4, tErr))
+			}
 		}
 	}
 	if cfg.MTU != 0 {
@@ -773,8 +798,8 @@ func (nf *NATForwarder) AttachRestoredStack(restored *stack.Stack) error {
 }
 
 // AttachRestoredStackWithConfig rebinds the restored stack with the saved eth0
-// settings. A nil config keeps the defaults. Netstack errors on individual
-// settings are logged and do not prevent the remaining settings from applying.
+// settings. A nil config keeps the defaults. The method logs invalid or
+// rejected settings and applies the rest; oversized configs keep the defaults.
 func (nf *NATForwarder) AttachRestoredStackWithConfig(restored *stack.Stack, eth0 *Eth0Config) error {
 	if restored == nil {
 		return errors.New("netbackend: restored stack is nil")
@@ -804,7 +829,7 @@ func (nf *NATForwarder) AttachRestoredStackWithConfig(restored *stack.Stack, eth
 		return err
 	}
 	if eth0 != nil {
-		if err := eth0.apply(restored); err != nil {
+		if err := eth0.apply(restored, defaultNATGuestIPv4); err != nil {
 			nf.log.Warn("netbackend: reapply the saved eth0 settings", "error", err)
 		}
 	}

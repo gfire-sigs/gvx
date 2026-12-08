@@ -505,7 +505,7 @@ type udpForwardSession struct {
 
 	target     tcpip.FullAddress
 	rejections udpLocalRejections
-	// Pinning and retirement are serialized by PortForwarder.mu.
+	// PortForwarder.mu serializes pinning and retirement.
 	targetState atomic.Uint32
 	closeOnce   sync.Once
 }
@@ -1459,7 +1459,13 @@ func (pf *PortForwarder) reprobeUDPSession(b *boundUDPForward, sess *udpForwardS
 		pf.mu.Unlock()
 		return nil
 	}
+	var revoked *udpForwardSession
 	current := b.sessions[sess.client]
+	if current != nil && current.ctx.Err() != nil {
+		revoked = current
+		delete(b.sessions, sess.client)
+		current = nil
+	}
 	if current != nil && (current != sess || sess.targetState.Load() != udpTargetRefused) {
 		pf.mu.Unlock()
 		return current
@@ -1468,7 +1474,19 @@ func (pf *PortForwarder) reprobeUDPSession(b *boundUDPForward, sess *udpForwardS
 	// or rebind could have run after the first lookup.
 	target, listenerKnown := selectGuestTarget(s, header.UDPProtocolNumber, sess.target)
 	if current == nil {
+		if len(b.sessions) >= pf.udpMaxSessions {
+			hostPort := b.rule.HostPort
+			pf.mu.Unlock()
+			if revoked != nil {
+				revoked.close()
+			}
+			pf.log.Warn("netbackend: UDP forward session limit reached", "port", hostPort, "client", sess.client)
+			return nil
+		}
 		pf.mu.Unlock()
+		if revoked != nil {
+			revoked.close()
+		}
 		return pf.openUDPSession(b, sess.client, s, r, target, listenerKnown)
 	}
 	if !listenerKnown {

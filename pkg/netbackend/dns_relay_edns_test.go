@@ -94,19 +94,13 @@ func TestDNSRelayPreservesEDNSOnTruncation(t *testing.T) {
 		t.Fatalf("guest UDP additional has owner %v and type %v, want root OPT", rr.Header.Name, rr.Header.Type)
 	}
 	t.Run("upstream_COOKIE", func(t *testing.T) {
-		for _, option := range opt.Options {
-			if option.Code == cookieCode {
-				if !bytes.Equal(option.Data, []byte(upstreamCookie)) {
-					t.Errorf("guest OPT COOKIE data = %x, want exact upstream data %x", option.Data, upstreamCookie)
-				}
-				return
-			}
+		if len(opt.Options) != 1 || opt.Options[0].Code != cookieCode || !bytes.Equal(opt.Options[0].Data, []byte(upstreamCookie)) {
+			t.Errorf("guest OPT options = %v, want only COOKIE %x", opt.Options, upstreamCookie)
 		}
-		t.Errorf("guest OPT missing COOKIE option %d with upstream data %x", cookieCode, upstreamCookie)
 	})
 	t.Run("virtual_UDP_limit", func(t *testing.T) {
-		if rr.Header.Class > virtualSize {
-			t.Errorf("rebuilt OPT CLASS advertises %d bytes, virtual DNS server receives at most %d", rr.Header.Class, virtualSize)
+		if rr.Header.Class != virtualSize {
+			t.Errorf("rebuilt OPT CLASS = %d, want %d", rr.Header.Class, virtualSize)
 		}
 		if rcode := uint16(rr.Header.TTL>>24)<<4 | uint16(reply.RCode); rcode != badCookie {
 			t.Errorf("rebuilt reply RCODE = %d, want upstream BADCOOKIE (%d)", rcode, badCookie)
@@ -188,20 +182,48 @@ func TestDNSRelayUDPBudgetRequiresOneRootOPT(t *testing.T) {
 	opt := func(owner []byte, dataLen byte) []byte {
 		return append(owner, 0, byte(dnsmessage.TypeOPT), 0x04, 0xd0, 0, 0, 0, 0, 0, dataLen)
 	}
+	nsRecord := func(owner []byte) []byte {
+		return append(owner, 0, byte(dnsmessage.TypeNS), 0, 1, 0, 0, 0, 0, 0, 1, 0)
+	}
+	compressedName := func(prefixLen int) []byte {
+		var name []byte
+		for rem := prefixLen; rem > 0; {
+			n := min(rem-1, 63)
+			name = append(name, byte(n))
+			name = append(name, bytes.Repeat([]byte{'a'}, n)...)
+			rem -= n + 1
+		}
+		return append(name, 0xc0, 12)
+	}
 	root := opt([]byte{0}, 0)
+	trailingRoot := []byte{0, 0, byte(dnsmessage.TypeTXT), 0, 1, 0, 0, 0, 0, 0, 2, 1, 'x'}
 	for _, tc := range []struct {
-		name     string
-		records  [][]byte
-		wantFull bool
+		name        string
+		records     [][]byte
+		answerCount uint16
+		nsCount     uint16
+		wantFull    bool
 	}{
 		{name: "compressed root", records: [][]byte{opt([]byte{0xc0, 12}, 0)}, wantFull: true},
 		{name: "duplicate OPT", records: [][]byte{root, root}},
 		{name: "non-root OPT", records: [][]byte{opt([]byte{1, '.', 0}, 0)}},
 		{name: "truncated RDATA", records: [][]byte{opt([]byte{0}, 1)}},
+		{name: "header pointer", records: [][]byte{opt([]byte{0xc0, 6}, 0)}},
+		{name: "self pointer loop", records: [][]byte{opt([]byte{0xc0, byte(len(query))}, 0)}},
+		{name: "forward pointer", records: [][]byte{opt([]byte{0xc0, byte(len(query) + 12)}, 0), trailingRoot}},
+		{name: "OPT in answer section", answerCount: 1, records: [][]byte{root, root}},
+		{name: "OPT in authority section", nsCount: 1, records: [][]byte{root, root}},
+		{name: "authority before valid OPT", nsCount: 1, records: [][]byte{nsRecord([]byte{0}), root}, wantFull: true},
+		{name: "compressed 255-byte owner before OPT", nsCount: 1, records: [][]byte{nsRecord(compressedName(253)), root}, wantFull: true},
+		{name: "compressed 256-byte owner before OPT", nsCount: 1, records: [][]byte{nsRecord(compressedName(254)), root}},
+		{name: "reserved label bits 0x40 before OPT", nsCount: 1, records: [][]byte{nsRecord([]byte{0x40, 0}), root}},
+		{name: "reserved label bits 0x80 before OPT", nsCount: 1, records: [][]byte{nsRecord([]byte{0x80, 0}), root}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := bytes.Clone(query)
-			binary.BigEndian.PutUint16(req[10:12], uint16(len(tc.records)))
+			binary.BigEndian.PutUint16(req[6:8], tc.answerCount)
+			binary.BigEndian.PutUint16(req[8:10], tc.nsCount)
+			binary.BigEndian.PutUint16(req[10:12], uint16(len(tc.records))-tc.answerCount-tc.nsCount)
 			for _, rr := range tc.records {
 				req = append(req, rr...)
 			}
@@ -216,8 +238,138 @@ func TestDNSRelayUDPBudgetRequiresOneRootOPT(t *testing.T) {
 			if err := reply.Unpack(got); err != nil {
 				t.Fatal(err)
 			}
-			if len(got) > 512 || !reply.Truncated || len(reply.Additionals) != 0 {
-				t.Errorf("guest received %d bytes, TC=%t, %d additionals; want a truncated classic DNS reply", len(got), reply.Truncated, len(reply.Additionals))
+			if len(got) > 512 || !reply.Truncated || len(reply.Answers) != 0 || len(reply.Authorities) != 0 || len(reply.Additionals) != 0 {
+				t.Errorf("guest received %d bytes, TC=%t, %d/%d/%d sections; want a truncated classic DNS reply",
+					len(got), reply.Truncated, len(reply.Answers), len(reply.Authorities), len(reply.Additionals))
+			}
+		})
+	}
+}
+
+func TestDNSRelayTruncatedOPTBoundsAndFallback(t *testing.T) {
+	const dnssecOK = 1 << 15
+	maxLabels := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61) + "."
+	maxQ := dnsmessage.Question{Name: dnsmessage.MustNewName(maxLabels), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}
+	bigTXT := []string{strings.Repeat("x", 250), strings.Repeat("y", 250)}
+	maxCookie := bytes.Repeat([]byte{'c'}, 40)
+	for _, tc := range []struct {
+		name          string
+		q             dnsmessage.Question
+		reqClass      uint16
+		reqTTL        uint32
+		upRCode       dnsmessage.RCode
+		upstreamClass uint16
+		upstreamOPT   bool
+		wantClass     uint16
+		wantTTL       uint32
+		wantCookie    []byte
+	}{
+		{
+			name:          "upstream_class_below_512_clamps_to_512",
+			q:             dnsmessage.Question{Name: dnsmessage.MustNewName("low.example.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+			reqClass:      512,
+			upstreamClass: 256,
+			upstreamOPT:   true,
+			wantClass:     512,
+		},
+		{
+			name:          "upstream_class_below_4096_preserved",
+			q:             dnsmessage.Question{Name: dnsmessage.MustNewName("mid.example.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+			reqClass:      512,
+			upstreamClass: 1232,
+			upstreamOPT:   true,
+			wantClass:     1232,
+		},
+		{
+			name:        "synthesized_opt_preserves_DO_for_edns0",
+			q:           dnsmessage.Question{Name: dnsmessage.MustNewName("do1.example.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+			reqClass:    512,
+			reqTTL:      dnssecOK,
+			upRCode:     dnsmessage.RCodeNameError,
+			upstreamOPT: false,
+			wantClass:   4096,
+			wantTTL:     dnssecOK,
+		},
+		{
+			name:        "synthesized_opt_clears_DO_when_unset",
+			q:           dnsmessage.Question{Name: dnsmessage.MustNewName("do0.example.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+			reqClass:    512,
+			reqTTL:      0,
+			upstreamOPT: false,
+			wantClass:   4096,
+			wantTTL:     0,
+		},
+		{
+			name:        "synthesized_opt_ignores_DO_for_nonzero_edns_version",
+			q:           dnsmessage.Question{Name: dnsmessage.MustNewName("ver1.example.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+			reqClass:    512,
+			reqTTL:      (1 << 16) | dnssecOK,
+			upstreamOPT: false,
+			wantClass:   4096,
+			wantTTL:     0,
+		},
+		{
+			name:          "max_255_qname_with_40_byte_cookie_fits_512",
+			q:             maxQ,
+			reqClass:      512,
+			upstreamClass: 4096,
+			upstreamOPT:   true,
+			wantClass:     4096,
+			wantCookie:    maxCookie,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := packEDNSTestMessage(t, dnsmessage.Message{
+				Questions: []dnsmessage.Question{tc.q},
+				Additionals: []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Class: dnsmessage.Class(tc.reqClass), TTL: tc.reqTTL},
+					Body:   &dnsmessage.OPTResource{},
+				}},
+			})
+			upMsg := dnsmessage.Message{
+				Header:    dnsmessage.Header{Response: true, RCode: tc.upRCode},
+				Questions: []dnsmessage.Question{tc.q},
+				Answers: []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: tc.q.Name, Class: tc.q.Class},
+					Body:   &dnsmessage.TXTResource{TXT: bigTXT},
+				}},
+			}
+			if tc.upstreamOPT {
+				optRes := &dnsmessage.OPTResource{}
+				if tc.wantCookie != nil {
+					optRes.Options = []dnsmessage.Option{{Code: 10, Data: tc.wantCookie}}
+				}
+				upMsg.Additionals = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Class: dnsmessage.Class(tc.upstreamClass)},
+					Body:   optRes,
+				}}
+			}
+			got := limitDNSUDPReply(req, packEDNSTestMessage(t, upMsg), tc.q)
+			var reply dnsmessage.Message
+			if err := reply.Unpack(got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got) > 512 || !reply.Truncated || reply.RCode != tc.upRCode || len(reply.Answers) != 0 || len(reply.Authorities) != 0 || len(reply.Additionals) != 1 {
+				t.Fatalf("got %d bytes TC=%t RCode=%s sections=%d/%d/%d; want <=512 TC=true RCode=%s 0/0/1",
+					len(got), reply.Truncated, reply.RCode, len(reply.Answers), len(reply.Authorities), len(reply.Additionals), tc.upRCode)
+			}
+			rr := reply.Additionals[0]
+			if rr.Header.Name.String() != "." || rr.Header.Type != dnsmessage.TypeOPT {
+				t.Fatalf("additional record = (%q, %s), want (\".\", TypeOPT)", rr.Header.Name.String(), rr.Header.Type)
+			}
+			if uint16(rr.Header.Class) != tc.wantClass || rr.Header.TTL != tc.wantTTL {
+				t.Errorf("OPT class=%d TTL=%#08x; want class=%d TTL=%#08x", rr.Header.Class, rr.Header.TTL, tc.wantClass, tc.wantTTL)
+			}
+			optBody, ok := rr.Body.(*dnsmessage.OPTResource)
+			if !ok {
+				t.Fatalf("additional body = %T, want *dnsmessage.OPTResource", rr.Body)
+			}
+			if tc.wantCookie != nil {
+				if len(optBody.Options) != 1 || optBody.Options[0].Code != 10 || !bytes.Equal(optBody.Options[0].Data, tc.wantCookie) {
+					t.Errorf("OPT options = %+v, want single 40-byte COOKIE", optBody.Options)
+				}
+			} else if len(optBody.Options) != 0 {
+				t.Errorf("OPT options = %+v, want none", optBody.Options)
 			}
 		})
 	}
@@ -244,11 +396,16 @@ func TestDNSRelayTruncatedReplyKeepsOnlyBoundedResponseCOOKIE(t *testing.T) {
 		tail       []byte
 		wantCookie bool
 	}{
+		{name: "minimum response cookie", cookieSize: 16, cookie: "client01server01", wantCookie: true},
+		{name: "short 15-byte cookie", cookieSize: 15, cookie: "client01server0"},
 		{name: "maximum response cookie", cookieSize: 40, cookie: strings.Repeat("c", 40), wantCookie: true},
 		{name: "client cookie only", cookieSize: 8, cookie: "client01"},
 		{name: "overlong cookie", cookieSize: 41, cookie: strings.Repeat("c", 41)},
 		{name: "cookie crosses RDLENGTH into next record", cookieSize: 16, cookie: "client01"},
 		{name: "incomplete option after cookie", cookieSize: 16, cookie: "client01server01", tail: []byte{0, 12}},
+		{name: "overflowing option after cookie", cookieSize: 16, cookie: "client01server01", tail: []byte{0, 12, 0, 8, 1, 2}},
+		{name: "duplicate valid cookie keeps first", cookieSize: 16, cookie: "client01server01", tail: append([]byte{0, 10, 0, 16}, []byte("second01second02")...), wantCookie: true},
+		{name: "invalid first cookie rejects second", cookieSize: 8, cookie: "client01", tail: append([]byte{0, 10, 0, 16}, []byte("second01second02")...)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wire := packEDNSTestMessage(t, dnsmessage.Message{Header: dnsmessage.Header{Response: true}})
@@ -326,7 +483,7 @@ func exchangeEDNSTestUDP(t *testing.T, query, udpReply, tcpReply []byte) []byte 
 	conn := dialUDP(t, s, netip.MustParseAddr(HostDNSIPv4), DefaultDNSPort)
 	deadline, _ := testContext(t).Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
-		t.Fatalf("set guest UDP DNS deadline: %v", err)
+		t.Fatalf("set deadline for guest UDP DNS: %v", err)
 	}
 	if _, err := conn.Write(query); err != nil {
 		t.Fatalf("write guest UDP query: %v", err)

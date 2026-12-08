@@ -1123,7 +1123,7 @@ func limitDNSUDPReply(req, wire []byte, q dnsmessage.Question) []byte {
 		if upstream, found := findDNSOPT(wire); found {
 			opt = dnsmessage.ResourceHeader{
 				Name:  dnsmessage.MustNewName("."),
-				Class: dnsmessage.Class(min(upstream.udpSize, guestDNSUDPReceiveSize)),
+				Class: dnsmessage.Class(max(classicDNSUDPSize, min(int(upstream.udpSize), guestDNSUDPReceiveSize))),
 				TTL:   upstream.ttl,
 			}
 			// Save the COOKIE before the builder overwrites the upstream buffer.
@@ -1133,7 +1133,8 @@ func limitDNSUDPReply(req, wire []byte, q dnsmessage.Question) []byte {
 			}
 		} else {
 			const dnssecOK = 1 << 15
-			_ = opt.SetEDNS0(guestDNSUDPReceiveSize, hdr.RCode, reqOPT.ttl&dnssecOK != 0)
+			ednsVersion := (reqOPT.ttl >> 16) & 0xff
+			_ = opt.SetEDNS0(guestDNSUDPReceiveSize, 0, ednsVersion == 0 && reqOPT.ttl&dnssecOK != 0)
 		}
 	}
 
@@ -1168,8 +1169,8 @@ type dnsOPT struct {
 	options []byte
 }
 
-// findDNSOPT returns the single root OPT in the additional section. The option
-// bytes alias msg and are bounded by RDLENGTH. Walk names on the wire because
+// findDNSOPT returns the single root OPT in the additional section. RDLENGTH
+// bounds the option bytes, which alias msg. Walk names on the wire because
 // dnsmessage's dotted Name cannot represent a literal dot inside a label.
 func findDNSOPT(msg []byte) (dnsOPT, bool) {
 	const headerSize = 12
@@ -1206,8 +1207,8 @@ func findDNSOPT(msg []byte) (dnsOPT, bool) {
 			return dnsOPT{}, false
 		}
 		end := off + rdlen
-		if i >= preceding && binary.BigEndian.Uint16(fields[:2]) == uint16(dnsmessage.TypeOPT) {
-			if found || !dnsWireNameIsRoot(msg, owner) {
+		if binary.BigEndian.Uint16(fields[:2]) == uint16(dnsmessage.TypeOPT) {
+			if i < preceding || found || !dnsWireNameIsRoot(msg, owner) {
 				return dnsOPT{}, false
 			}
 			opt = dnsOPT{
@@ -1232,7 +1233,7 @@ func skipDNSWireName(msg []byte, off int) int {
 			return off + 1
 		case n < 0x40:
 			off += 1 + int(n)
-		case n >= 0xc0 && off+1 < len(msg):
+		case n >= 0xc0 && off+1 < len(msg) && off-start+2 <= maxNameSize:
 			return off + 2
 		default:
 			return -1
@@ -1242,6 +1243,7 @@ func skipDNSWireName(msg []byte, off int) int {
 }
 
 func dnsWireNameIsRoot(msg []byte, off int) bool {
+	const headerSize = 12
 	// Match dnsmessage's limit of ten pointers when resolving a name.
 	for range 11 {
 		if off >= len(msg) {
@@ -1253,7 +1255,11 @@ func dnsWireNameIsRoot(msg []byte, off int) bool {
 		if msg[off] < 0xc0 || off+1 >= len(msg) {
 			return false
 		}
-		off = int(binary.BigEndian.Uint16(msg[off:off+2]) & 0x3fff)
+		next := int(binary.BigEndian.Uint16(msg[off:off+2]) & 0x3fff)
+		if next < headerSize || next >= off {
+			return false
+		}
+		off = next
 	}
 	return false
 }
