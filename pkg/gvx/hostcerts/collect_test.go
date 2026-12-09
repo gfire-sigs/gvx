@@ -97,9 +97,6 @@ func TestCollectFailsWhenNoSourceHasACertificate(t *testing.T) {
 }
 
 func TestCollectReadsChangedSourcesOnEveryCall(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("other platforms also read system stores")
-	}
 	dir := t.TempDir()
 	file := filepath.Join(dir, "bundle.pem")
 	extra := filepath.Join(dir, "extra.pem")
@@ -107,6 +104,10 @@ func TestCollectReadsChangedSourcesOnEveryCall(t *testing.T) {
 	invalid := []byte("not a certificate")
 	t.Setenv("SSL_CERT_FILE", file)
 	t.Setenv("SSL_CERT_DIR", dir)
+
+	hasRoot := func(roots [][]byte, want []byte) bool {
+		return slices.ContainsFunc(roots, func(der []byte) bool { return bytes.Equal(der, want) })
+	}
 
 	// SSL_CERT_DIR includes the file already read through SSL_CERT_FILE.
 	if err := os.WriteFile(file, pemOf(first, invalid, first, invalid), 0o600); err != nil {
@@ -116,8 +117,17 @@ func TestCollectReadsChangedSourcesOnEveryCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	roots, err := Collect(t.Context(), nil)
-	if err != nil || !sameDER(roots, [][]byte{first, second}) {
-		t.Fatalf("Collect() = %d roots, err %v; want [first second]", len(roots), err)
+	if err != nil {
+		t.Fatalf("Collect() error = %v", err)
+	}
+	if runtime.GOOS == "linux" {
+		if !sameDER(roots, [][]byte{first, second}) {
+			t.Fatalf("Collect() = %d roots; want [first second]", len(roots))
+		}
+	} else {
+		if !hasRoot(roots, first) || !hasRoot(roots, second) || hasRoot(roots, invalid) || len(dedupe(roots)) != len(roots) {
+			t.Fatalf("Collect() = %d roots (%d distinct); want first and second present without invalid or duplicates", len(roots), len(dedupe(roots)))
+		}
 	}
 
 	if err := os.WriteFile(file, pemOf(second, second, invalid), 0o600); err != nil {
@@ -127,7 +137,52 @@ func TestCollectReadsChangedSourcesOnEveryCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	roots, err = Collect(t.Context(), nil)
-	if err != nil || !sameDER(roots, [][]byte{second}) {
-		t.Fatalf("Collect() after overwriting the sources = %d roots, err %v; want [second]", len(roots), err)
+	if err != nil {
+		t.Fatalf("Collect() after overwriting sources error = %v", err)
+	}
+	if runtime.GOOS == "linux" {
+		if !sameDER(roots, [][]byte{second}) {
+			t.Fatalf("Collect() after overwriting the sources = %d roots; want [second]", len(roots))
+		}
+	} else {
+		if hasRoot(roots, first) || !hasRoot(roots, second) || hasRoot(roots, invalid) || len(dedupe(roots)) != len(roots) {
+			t.Fatalf("Collect() after overwriting sources = %d roots (%d distinct); want second without first, invalid, or duplicates", len(roots), len(dedupe(roots)))
+		}
+	}
+}
+
+func TestRootCollectorRejectsMismatchedFingerprintCacheEntry(t *testing.T) {
+	cached := makeRoot(t, "cached")
+	other := makeRoot(t, "other")
+	invalid := []byte("not a certificate")
+
+	// Seed an unselected cache entry under invalid's fingerprint with valid DER.
+	invalidFP := fingerprintOf(invalid)
+	c := rootCollector{
+		seen: map[fingerprint]collectedFingerprint{
+			invalidFP: {validatedDER: cached, selfSigned: true, selected: false},
+		},
+	}
+	c.addDER(invalid)
+	if len(c.roots) != 0 {
+		t.Fatalf("addDER accepted invalid DER colliding with cached fingerprint: got %d roots", len(c.roots))
+	}
+	if c.seen[invalidFP].selected || !bytes.Equal(c.seen[invalidFP].validatedDER, cached) {
+		t.Fatal("addDER mutated cached entry on invalid DER mismatch")
+	}
+
+	// Seed an unselected cache entry under other's fingerprint with cached DER.
+	otherFP := fingerprintOf(other)
+	c2 := rootCollector{
+		seen: map[fingerprint]collectedFingerprint{
+			otherFP: {validatedDER: cached, selfSigned: true, selected: false},
+		},
+	}
+	c2.addDER(other)
+	if !sameDER(c2.roots, [][]byte{other}) {
+		t.Fatalf("addDER with valid colliding DER = %d roots; want [other]", len(c2.roots))
+	}
+	if !c2.seen[otherFP].selected || !bytes.Equal(c2.seen[otherFP].validatedDER, cached) {
+		t.Fatal("addDER overwrote existing validatedDER or failed to mark entry selected")
 	}
 }

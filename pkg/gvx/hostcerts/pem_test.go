@@ -33,7 +33,31 @@ func TestParsePEMKeepsOnlyParsableCertificates(t *testing.T) {
 
 	got := ParsePEM(data)
 	if len(got) != 3 || !bytes.Equal(got[0], a) || !bytes.Equal(got[1], b) || !bytes.Equal(got[2], a) {
-		t.Fatalf("ParsePEM returned %d certificates, want [a b a]: a block of another type, a block with headers, and a broken certificate are skipped", len(got))
+		t.Fatalf("ParsePEM returned %d certificates, want [a b a]; ParsePEM skips non-certificate, headered, and invalid blocks while keeping duplicates", len(got))
+	}
+}
+
+func TestCertificateBlocksIsReplayableAndHonorsEarlyBreak(t *testing.T) {
+	a, b := makeRoot(t, "a"), makeRoot(t, "b")
+	seq := certificateBlocks(pemOf(a, b))
+
+	var first [][]byte
+	for der := range seq {
+		first = append(first, der)
+		break
+	}
+	if !sameDER(first, [][]byte{a}) {
+		t.Fatalf("early break yielded %d blocks; want [a]", len(first))
+	}
+
+	for pass := 1; pass <= 2; pass++ {
+		var got [][]byte
+		for der := range seq {
+			got = append(got, der)
+		}
+		if !sameDER(got, [][]byte{a, b}) {
+			t.Fatalf("pass %d yielded %d blocks; want [a b]", pass, len(got))
+		}
 	}
 }
 

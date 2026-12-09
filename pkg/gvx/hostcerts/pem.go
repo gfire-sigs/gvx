@@ -41,11 +41,15 @@ func ParsePEM(data []byte) [][]byte {
 	return out
 }
 
+// certificateBlocks yields the raw, unvalidated DER bytes of each headerless
+// CERTIFICATE PEM block in data. Unlike ParsePEM, it does not parse each block
+// with crypto/x509.
 func certificateBlocks(data []byte) iter.Seq[[]byte] {
 	return func(yield func([]byte) bool) {
+		rest := data
 		for {
 			var block *pem.Block
-			block, data = pem.Decode(data)
+			block, rest = pem.Decode(rest)
 			if block == nil {
 				return
 			}
@@ -114,6 +118,7 @@ func missingFrom(set derSet, ders [][]byte) [][]byte {
 // dedupe returns ders without a repeated certificate, in first-seen order.
 func dedupe(ders [][]byte) [][]byte { return missingFrom(nil, ders) }
 
+// readCertFile reads one PEM file and adds its valid certificates to c.
 func (c *rootCollector) readCertFile(path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -148,8 +153,8 @@ func (c *rootCollector) readCertDir(dir string) error {
 	return errors.Join(errs...)
 }
 
-// readEnvRoots reads the sources named by the variables SSL_CERT_FILE and
-// SSL_CERT_DIR. dirSep separates the directories of SSL_CERT_DIR.
+// readEnvRoots reads the sources that SSL_CERT_FILE and SSL_CERT_DIR name.
+// dirSep separates the directories of SSL_CERT_DIR.
 func (c *rootCollector) readEnvRoots(getenv func(string) string, dirSep string) error {
 	var errs []error
 	if file := getenv("SSL_CERT_FILE"); file != "" {
