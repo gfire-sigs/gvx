@@ -60,6 +60,8 @@ type measureWorkload struct {
 	// results. The guest prints "READY" before the client starts.
 	client  func(t *testing.T, addr string) map[string]float64
 	timeout time.Duration
+	// scope is the scope of the output gate for the run with the option.
+	scope gvx.ExternalSyncScope
 }
 
 // measureClock returns shell text that puts the uptime of the guest, in
@@ -144,6 +146,31 @@ while time.time() < end:
     time.sleep(0.002)
 stop = True
 th.join()
+`
+	// The same work in two processes that share no data. The first process
+	// of the guest starts both, so it is the creator of neither output.
+	measureChattyProcesses = `import os, sys, time
+def printer():
+    end = time.time() + 6
+    while time.time() < end:
+        sys.stdout.write('STAMP %.6f\n' % time.time())
+        sys.stdout.flush()
+        time.sleep(0.002)
+def syncer():
+    fd = os.open('/data/f', os.O_CREAT | os.O_WRONLY, 0o644)
+    end = time.time() + 6
+    n = 0
+    while time.time() < end:
+        os.pwrite(fd, b'x' * 4096, 0)
+        os.fsync(fd)
+        n += 1
+    print('RESULT chatty_fsync_per_s %.1f' % (n / 6.0), flush=True)
+for work in (printer, syncer):
+    if os.fork() == 0:
+        work()
+        os._exit(0)
+os.wait()
+os.wait()
 `
 )
 
@@ -260,6 +287,20 @@ docker build -q --no-cache -t measured /tmp/ctx >/tmp/build.log 2>&1 || { tail -
 			guestPath: "/data",
 			script:    "python3 -u -c \"$PY\"\n",
 		},
+		{
+			name:      "output of another process, sandbox scope",
+			image:     "python:3.13-slim-trixie",
+			guestPath: "/data",
+			script:    "python3 -u -c \"$PY\"\n",
+			scope:     gvx.ExternalSyncScopeSandbox,
+		},
+		{
+			name:      "output of another process, process scope",
+			image:     "python:3.13-slim-trixie",
+			guestPath: "/data",
+			script:    "python3 -u -c \"$PY\"\n",
+			scope:     gvx.ExternalSyncScopeProcess,
+		},
 	}
 }
 
@@ -272,6 +313,8 @@ func measurePython(name string) string {
 		return measureService
 	case "output during fsync calls":
 		return measureChatty
+	case "output of another process, sandbox scope", "output of another process, process scope":
+		return measureChattyProcesses
 	}
 	return ""
 }
@@ -397,6 +440,9 @@ func measureOnce(t *testing.T, w measureWorkload, external bool) map[string]floa
 		Stdout:              out,
 		Stderr:              &stderr,
 		DisableHostLockdown: true,
+	}
+	if external {
+		cfg.ExternalSyncScope = w.scope
 	}
 	if w.net != "" {
 		cfg.NetworkMode = w.net
