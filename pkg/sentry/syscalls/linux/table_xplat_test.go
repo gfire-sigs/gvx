@@ -41,6 +41,10 @@ func TestXplatSyscallTableBindings(t *testing.T) {
 		{"arm64 fallocate", ARM64, arm64Fallocate, "fallocate", fallocateXplat, kernel.SupportPartial, false},
 		{"amd64 futex", AMD64, amd64Futex, "futex", futexXplat, kernel.SupportPartial, false},
 		{"arm64 futex", ARM64, arm64Futex, "futex", futexXplat, kernel.SupportPartial, false},
+		{"amd64 recvmsg", AMD64, amd64RecvMsg, "recvmsg", recvMsgXplat, kernel.SupportFull, false},
+		{"arm64 recvmsg", ARM64, arm64RecvMsg, "recvmsg", recvMsgXplat, kernel.SupportFull, false},
+		{"amd64 recvmmsg", AMD64, amd64RecvMMsg, "recvmmsg", recvMMsgXplat, kernel.SupportFull, false},
+		{"arm64 recvmmsg", ARM64, arm64RecvMMsg, "recvmmsg", recvMMsgXplat, kernel.SupportFull, false},
 	}
 
 	for _, tc := range cases {
