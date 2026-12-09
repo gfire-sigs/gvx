@@ -42,7 +42,7 @@ const (
 // an administrator added. The user domain names the roots of the login user.
 // The command `security` is the only interface that needs neither cgo nor a
 // private framework call.
-func collectSystem(ctx context.Context) ([][]byte, error) {
+func (c *rootCollector) collectSystem(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, securityTimeout)
 	defer cancel()
 
@@ -54,32 +54,27 @@ func collectSystem(ctx context.Context) ([][]byte, error) {
 			keychains = append(keychains, login)
 		}
 	}
-	var candidates [][]byte
 	for _, keychain := range keychains {
 		out, err := runSecurity(ctx, "find-certificate", "-a", "-p", keychain)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		candidates = append(candidates, ParsePEM(out)...)
+		for der := range certificateBlocks(out) {
+			c.addDER(der)
+		}
 	}
 
 	lists, err := exportTrustLists(ctx)
 	if err != nil {
 		errs = append(errs, err)
 	}
-	var trusted [][]byte
-	for _, der := range dedupe(candidates) {
-		if trustedForSSL(lists, der) {
-			trusted = append(trusted, der)
-		}
-	}
+	c.filterSystemRoots(lists)
 
-	extra, err := envRoots(os.Getenv, ":")
-	if err != nil {
+	if err := c.readEnvRoots(os.Getenv, ":"); err != nil {
 		errs = append(errs, err)
 	}
-	return append(trusted, extra...), errors.Join(errs...)
+	return errors.Join(errs...)
 }
 
 // exportTrustLists returns the trust lists of the user, admin, and system

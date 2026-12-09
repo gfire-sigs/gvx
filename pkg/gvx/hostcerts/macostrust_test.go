@@ -115,8 +115,11 @@ KoZIhvdjZAED
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			list := mustTrustList(t, map[string]string{sha1Key(tc.der): tc.settings})
-			if got := trustedForSSL([]trustList{list}, tc.der); got != tc.want {
-				t.Errorf("trustedForSSL = %v, want %v", got, tc.want)
+			var collection rootCollector
+			collection.addDER(tc.der)
+			collection.filterSystemRoots([]trustList{list})
+			if got := len(collection.roots) != 0; got != tc.want {
+				t.Errorf("filterSystemRoots = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -143,10 +146,27 @@ func TestTrustedForSSLUsesTheDomainOrder(t *testing.T) {
 		{"only undecided entries", []trustList{basicOnly}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := trustedForSSL(tc.lists, root); got != tc.want {
-				t.Errorf("trustedForSSL = %v, want %v", got, tc.want)
+			var collection rootCollector
+			collection.addDER(root)
+			collection.filterSystemRoots(tc.lists)
+			if got := len(collection.roots) != 0; got != tc.want {
+				t.Errorf("filterSystemRoots = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestKeychainRejectionDoesNotExcludeEnvironmentRoots(t *testing.T) {
+	root := makeRoot(t, "root")
+	kept := makeRoot(t, "kept")
+	list := mustTrustList(t, map[string]string{sha1Key(kept): ""})
+	var collection rootCollector
+	collection.addDER(root)
+	collection.addDER(kept)
+	collection.filterSystemRoots([]trustList{list})
+	collection.addDER(root)
+	if !sameDER(collection.roots, [][]byte{kept, root}) {
+		t.Errorf("got %d roots, want [accepted keychain root, explicit root]", len(collection.roots))
 	}
 }
 

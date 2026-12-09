@@ -95,3 +95,39 @@ func TestCollectFailsWhenNoSourceHasACertificate(t *testing.T) {
 		t.Fatal("Collect returned no error although no source has a certificate")
 	}
 }
+
+func TestCollectReadsChangedSourcesOnEveryCall(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("other platforms also read system stores")
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "bundle.pem")
+	extra := filepath.Join(dir, "extra.pem")
+	first, second := makeRoot(t, "first"), makeRoot(t, "second")
+	invalid := []byte("not a certificate")
+	t.Setenv("SSL_CERT_FILE", file)
+	t.Setenv("SSL_CERT_DIR", dir)
+
+	// SSL_CERT_DIR includes the file already read through SSL_CERT_FILE.
+	if err := os.WriteFile(file, pemOf(first, invalid, first, invalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extra, pemOf(first, second, invalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := Collect(t.Context(), nil)
+	if err != nil || !sameDER(roots, [][]byte{first, second}) {
+		t.Fatalf("Collect() = %d roots, err %v; want [first second]", len(roots), err)
+	}
+
+	if err := os.WriteFile(file, pemOf(second, second, invalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extra, pemOf(second, invalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roots, err = Collect(t.Context(), nil)
+	if err != nil || !sameDER(roots, [][]byte{second}) {
+		t.Fatalf("Collect() after overwriting the sources = %d roots, err %v; want [second]", len(roots), err)
+	}
+}
