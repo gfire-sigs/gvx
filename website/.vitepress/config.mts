@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitepress';
@@ -15,6 +16,17 @@ function normalizeBase(raw?: string): string {
   const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
   return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
 }
+
+function normalizeSiteUrl(raw: string | undefined, base: string): string {
+  const fallback = `https://gfire-sigs.github.io${base === '/' ? '/gvx/' : base}`;
+  const trimmed = (raw ?? fallback).trim();
+  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+}
+
+const siteBase = normalizeBase(process.env.VITEPRESS_BASE);
+const siteUrl = normalizeSiteUrl(process.env.VITEPRESS_SITE_URL, siteBase);
+const siteDescription =
+  'Run unmodified Linux containers and ELF64 binaries inside one unprivileged process on macOS, Windows, Linux, and Android.';
 
 function watchRepoDocsPlugin() {
   const watchedPaths = [
@@ -48,13 +60,82 @@ function watchRepoDocsPlugin() {
 }
 
 export default defineConfig({
-  base: normalizeBase(process.env.VITEPRESS_BASE),
+  base: siteBase,
   srcDir: '.content',
   title: 'gvx',
-  description:
-    'Run unmodified Linux containers and ELF64 binaries inside one unprivileged process on macOS, Windows, Linux, and Android.',
+  description: siteDescription,
   cleanUrls: true,
   lastUpdated: false,
+
+  sitemap: {
+    hostname: siteUrl,
+  },
+
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: `${siteBase}favicon.svg` }],
+    ['meta', { name: 'theme-color', content: '#2563eb' }],
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:site_name', content: 'gvx' }],
+    ['meta', { property: 'og:locale', content: 'en_US' }],
+    ['meta', { property: 'og:image:width', content: '1200' }],
+    ['meta', { property: 'og:image:height', content: '630' }],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+  ],
+
+  transformPageData(pageData) {
+    const rel = pageData.relativePath.replace(/\\/g, '/');
+    let routePath = '';
+    if (rel === 'index.md') {
+      routePath = '';
+    } else if (rel.endsWith('/index.md')) {
+      routePath = rel.slice(0, -'index.md'.length);
+    } else if (rel.endsWith('.md')) {
+      routePath = rel.slice(0, -'.md'.length);
+    } else {
+      routePath = rel;
+    }
+
+    const canonicalUrl = `${siteUrl}${routePath}`;
+    const ogImageUrl = `${siteUrl}og-image.png`;
+    const pageTitle = pageData.title
+      ? `${pageData.title} | gvx`
+      : 'gvx: Linux containers in one unprivileged process';
+    const pageDesc = (pageData.description || siteDescription).trim();
+
+    pageData.frontmatter.head ??= [];
+    pageData.frontmatter.head.push(
+      ['link', { rel: 'canonical', href: canonicalUrl }],
+      ['meta', { property: 'og:title', content: pageTitle }],
+      ['meta', { property: 'og:description', content: pageDesc }],
+      ['meta', { property: 'og:url', content: canonicalUrl }],
+      ['meta', { property: 'og:image', content: ogImageUrl }],
+      ['meta', { name: 'twitter:title', content: pageTitle }],
+      ['meta', { name: 'twitter:description', content: pageDesc }],
+      ['meta', { name: 'twitter:image', content: ogImageUrl }],
+    );
+
+    if (rel === 'index.md') {
+      pageData.frontmatter.head.push([
+        'script',
+        { type: 'application/ld+json' },
+        JSON.stringify({
+          '@context': 'https://schema.org',
+          '@type': 'SoftwareApplication',
+          name: 'gvx',
+          applicationCategory: 'DeveloperApplication',
+          operatingSystem: 'macOS, Windows, Linux, Android',
+          description: siteDescription,
+          url: siteUrl,
+          codeRepository: 'https://github.com/gfire-sigs/gvx',
+        }),
+      ]);
+    }
+  },
+
+  buildEnd(siteConfig) {
+    const robots = `User-agent: *\nAllow: /\n\nSitemap: ${siteUrl}sitemap.xml\n`;
+    fs.writeFileSync(path.join(siteConfig.outDir, 'robots.txt'), robots, 'utf8');
+  },
 
   rewrites: {
     'README.md': 'getting-started.md',

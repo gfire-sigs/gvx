@@ -144,7 +144,18 @@ export function syncDocs() {
     expectedFiles.add(path.relative(contentDir, dest));
   }
 
-  // 5. Prune stale staged files
+  // 5. Stage website/public/* into .content/public/*
+  const publicSrcDir = path.join(websiteDir, 'public');
+  if (fs.existsSync(publicSrcDir)) {
+    for (const rel of collectFiles(publicSrcDir)) {
+      const src = path.join(publicSrcDir, rel);
+      const dest = path.join(contentDir, 'public', rel);
+      writeIfChanged(dest, fs.readFileSync(src));
+      expectedFiles.add(path.relative(contentDir, dest));
+    }
+  }
+
+  // 6. Prune stale staged files
   for (const existingRel of collectFiles(contentDir)) {
     if (!expectedFiles.has(existingRel)) {
       fs.rmSync(path.join(contentDir, existingRel), { force: true });

@@ -39,6 +39,7 @@ jobs:
         working-directory: website
         env:
           VITEPRESS_BASE: ${{ steps.pages.outputs.base_path }}
+          VITEPRESS_SITE_URL: ${{ steps.pages.outputs.base_url }}
         run: npm run build
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
