@@ -45,6 +45,9 @@ func TestE2EVolumePersistsAcrossSandboxes(t *testing.T) {
 		{"named", func(cacheDir, _ string) (string, string) {
 			return "-volume=testvol:/data", filepath.Join(cacheDir, "volumes", "testvol.ext4")
 		}},
+		{"named-noatime", func(cacheDir, _ string) (string, string) {
+			return "-mount=type=volume,src=testvol,dst=/data,noatime", filepath.Join(cacheDir, "volumes", "testvol.ext4")
+		}},
 		{"image-path", func(_, imageDir string) (string, string) {
 			image := filepath.Join(imageDir, "data.ext4")
 			return "-mount=type=volume,src=" + image + ",dst=/data", image

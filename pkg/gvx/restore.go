@@ -216,6 +216,9 @@ func validateManifestMountsPreflight(m CheckpointManifest) error {
 		if mm.Ephemeral {
 			return fmt.Errorf("%w: manifest mount %q names an ephemeral volume", ErrCheckpointManifest, mm.GuestPath)
 		}
+		if mm.NoAtime && (mm.Type != MountVolume || mm.Kind != "ext4lite") {
+			return fmt.Errorf("%w: manifest noatime at %q requires type=volume and kind=ext4lite", ErrCheckpointManifest, mm.GuestPath)
+		}
 		if mm.BackingReadOnly != nil && *mm.BackingReadOnly && !mm.ReadOnly {
 			return fmt.Errorf("%w: manifest mount %q has a writable guest view with a read-only backing file", ErrCheckpointManifest, mm.GuestPath)
 		}
@@ -440,6 +443,9 @@ func (s *Sandbox) validateManifestMounts(bundleMounts []ManifestMount) error {
 		if mm.Ephemeral {
 			return fmt.Errorf("%w: manifest mount %q names an ephemeral volume", ErrCheckpointManifest, mm.GuestPath)
 		}
+		if mm.NoAtime && (mm.Type != MountVolume || mm.Kind != "ext4lite") {
+			return fmt.Errorf("%w: manifest noatime at %q requires type=volume and kind=ext4lite", ErrCheckpointManifest, mm.GuestPath)
+		}
 		if mm.Type == MountRPCFS {
 			bundleRPC[mm.GuestPath] = mm
 		} else {
@@ -456,6 +462,7 @@ func (s *Sandbox) validateManifestMounts(bundleMounts []ManifestMount) error {
 			return fmt.Errorf("%w: mounts mismatch: config has unexpected mount %q (bundle has %v)", ErrCheckpointManifest, wm.GuestPath, bundleMounts)
 		}
 		if (manifestMountKey{bm.Type, bm.GuestPath, bm.ReadOnly, bm.Kind}) != (manifestMountKey{wm.Type, wm.GuestPath, wm.ReadOnly, wm.Kind}) ||
+			bm.NoAtime != wm.NoAtime ||
 			bm.Scratch != wm.Scratch ||
 			!manifestVolumeLimitEqual(bm.VolumeLimit, wm.VolumeLimit) ||
 			!manifestPermModeEqual(bm.PermMode, wm.PermMode) ||

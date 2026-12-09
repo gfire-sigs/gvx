@@ -115,6 +115,9 @@ func mountListSubcommand(ctx context.Context, args []string, stdout, stderr io.W
 			if m.ReadOnly {
 				mode = "ro"
 			}
+			if m.NoAtime {
+				mode += ",noatime"
+			}
 			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", m.Target, m.Type, mode, m.Source)
 		}
 		return tw.Flush()
@@ -134,7 +137,7 @@ func mountAddSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	target := addControlFlags(fs, 10*time.Second)
 
 	var mountType, src, dst, sizeStr, cacheDir, volumeDir string
-	var readOnly bool
+	var readOnly, noAtime bool
 	fs.StringVar(&mountType, "type", "", "Mount type: tmpfs, volume, or bind")
 	registerAlias([]string{"src", "source"}, func(n string) {
 		fs.StringVar(&src, n, "", "Source host directory, named volume, or .ext4 image path")
@@ -145,6 +148,7 @@ func mountAddSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	registerAlias([]string{"ro", "readonly"}, func(n string) {
 		fs.BoolVar(&readOnly, n, false, "Mount read-only")
 	})
+	fs.BoolVar(&noAtime, "noatime", false, "Mount an ext4lite volume with MS_NOATIME")
 	registerAlias([]string{"size", "tmpfs-size"}, func(n string) {
 		fs.StringVar(&sizeStr, n, "", "Maximum tmpfs size (e.g. 64m)")
 	})
@@ -164,12 +168,16 @@ func mountAddSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	if kind == "" || dst == "" {
 		return controlUsageError(stderr, cmdName, "specify --type=<tmpfs|volume|bind> and --dst=<guest-path>")
 	}
+	if noAtime && kind != "volume" {
+		return controlUsageError(stderr, cmdName, "--noatime requires --type=volume")
+	}
 
 	req := control.MountAddRequest{
 		Type:     kind,
 		Source:   src,
 		Target:   dst,
 		ReadOnly: readOnly,
+		NoAtime:  noAtime,
 	}
 	if strings.TrimSpace(sizeStr) != "" {
 		tmpMnt, err := gvx.ParseTmpfs("/x:size=" + strings.TrimSpace(sizeStr))
@@ -247,6 +255,9 @@ func mountAddSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	mode := "rw"
 	if info.ReadOnly {
 		mode = "ro"
+	}
+	if info.NoAtime {
+		mode += ",noatime"
 	}
 	_, _ = fmt.Fprintf(stdout, "mounted %s (%s, %s)\n", info.Target, info.Type, mode)
 	return 0

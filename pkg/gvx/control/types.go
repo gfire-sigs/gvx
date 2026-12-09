@@ -622,6 +622,7 @@ type MountInfo struct {
 	Type     string `json:"type"`   // "tmpfs", "hostfs", "ext4lite", "overlay", "rpcfs", "erofs"
 	Source   string `json:"source"` // volume name, host path, or label
 	ReadOnly bool   `json:"read_only"`
+	NoAtime  bool   `json:"noatime,omitempty"`
 	Mutable  bool   `json:"mutable"` // whether host backing allows remount rw
 }
 
@@ -636,6 +637,7 @@ type MountAddRequest struct {
 	Source         string `json:"source,omitempty"`
 	Target         string `json:"target"`
 	ReadOnly       bool   `json:"read_only,omitempty"`
+	NoAtime        bool   `json:"noatime,omitempty"`
 	TmpfsSizeBytes int64  `json:"tmpfs_size_bytes,omitempty"`
 	SingleFileName string `json:"single_file_name,omitempty"`
 	SandboxToken   string `json:"sandbox_token,omitempty"`

@@ -37,6 +37,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
@@ -126,11 +127,16 @@ func (s *Sandbox) closeRPCMounts() {
 }
 
 func (s *Sandbox) listMountInfos() []control.MountInfo {
+	return s.listMountInfosWithKernel(nil)
+}
+
+func (s *Sandbox) listMountInfosWithKernel(k *kernel.Kernel) []control.MountInfo {
 	s.mu.Lock()
 	mounts := append([]sandboxMount(nil), s.mounts...)
 	roRoot := s.cfg.ReadOnlyRoot
 	hasImage := len(s.layerDigests) > 0
 	s.mu.Unlock()
+	liveNoAtime := s.inspectLiveVolumeNoAtime(k, mounts)
 
 	rootType := "tmpfs"
 	if hasImage {
@@ -166,6 +172,11 @@ func (s *Sandbox) listMountInfos() []control.MountInfo {
 				info.Type = "ext4lite"
 				info.Source = cmp.Or(sm.VolumeName, sm.ImagePath, "volume")
 				info.Mutable = !sm.backingReadOnly
+				if live, ok := liveNoAtime[sm.GuestPath]; ok {
+					info.NoAtime = live
+				} else {
+					info.NoAtime = sm.NoAtime
+				}
 			} else {
 				info.Type = "hostfs"
 				info.Source = cmp.Or(sm.VolumeName, sm.hostPath)
@@ -194,7 +205,11 @@ func (s *Sandbox) listMountInfos() []control.MountInfo {
 }
 
 func (s *Sandbox) handleMountList(_ context.Context, stream *control.Stream) error {
-	return stream.Reply(control.MountListResponse{Mounts: s.listMountInfos()})
+	s.opMu.RLock()
+	k, _, _ := s.activeKernelNow()
+	mounts := s.listMountInfosWithKernel(k)
+	s.opMu.RUnlock()
+	return stream.Reply(control.MountListResponse{Mounts: mounts})
 }
 
 func (s *Sandbox) mountTargetExistsLocked(target string) bool {
@@ -222,6 +237,9 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 	kind := strings.ToLower(strings.TrimSpace(req.Type))
 	if kind == "" {
 		kind = "tmpfs"
+	}
+	if req.NoAtime && kind != "volume" {
+		return control.NewError(control.CodeInvalidArgument, "noatime applies to volume mounts only")
 	}
 
 	if _, _, err := s.activeKernelChecked(ctx); err != nil {
@@ -337,6 +355,7 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 		}
 		pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
 		if _, err := vfsObj.MountAt(sctxWithRoot, creds, "", &pop, ext4lite.Name, &vfs.MountOptions{
+			Flags:    vfs.MountFlags{NoATime: req.NoAtime},
 			ReadOnly: req.ReadOnly,
 			GetFilesystemOptions: vfs.GetFilesystemOptions{
 				InternalMount: true,
@@ -358,6 +377,7 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 				ImagePath: req.Source,
 				GuestPath: target,
 				ReadOnly:  req.ReadOnly,
+				NoAtime:   req.NoAtime,
 			},
 			backingReadOnly: req.ReadOnly,
 			dynamic:         true,
@@ -367,7 +387,7 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 		s.mu.Unlock()
 		s.emitEvent("mount", "add", map[string]string{"type": "ext4lite", "target": target})
 		return stream.Reply(control.MountInfo{
-			Target: target, Type: "ext4lite", Source: cmp.Or(req.Source, "volume"), ReadOnly: req.ReadOnly, Mutable: !req.ReadOnly,
+			Target: target, Type: "ext4lite", Source: cmp.Or(req.Source, "volume"), ReadOnly: req.ReadOnly, NoAtime: req.NoAtime, Mutable: !req.ReadOnly,
 		})
 
 	case "bind":

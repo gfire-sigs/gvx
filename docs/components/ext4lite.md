@@ -59,7 +59,7 @@ Inode `8` reserves a 1,024-block (4 MiB) big-endian JBD2 journal in group `0` ru
 ### 2.4 Shared Locks, Overlays, Block Statistics, and Validation
 
 - **File locking**: Writable mounts hold non-blocking `LOCK_EX`; read-only mounts hold `LOCK_SH`, permitting concurrent readers across sandboxes. Read-only mounts fail if a dirty journal needs replay.
-- **Access times**: A read sets the access time of the file or directory on each call, and the next journal commit writes the inode. `--mount type=volume,...,noatime` (`Mount.NoAtime`) sets the `noatime` mount flag, and reads then change no inode.
+- **Access times**: Writable mounts update `atime` on non-empty file reads, directory listings, and symlink `readlink` calls, marking the inode dirty. `--mount type=volume,...,noatime` (`gvx.Mount.NoAtime`) sets `MS_NOATIME`, so reads mark no inode dirty. Explicit `utimensat` calls still set `atime`, and read-only mounts already skip read updates.
 - **Overlay branching**: `--mount type=overlay,src=base,upper=branch,dst=/path` stacks a read-only base volume beneath a persistent `branch` or ephemeral `tmpfs` upper layer.
 - **Untrusted image checks**: `isValidDataBlock` rejects blocks overlapping superblocks, descriptors, bitmaps, or inode tables. Directory `rec_len`, extent bounds, inode sizes, and journal checksums validate before use, returning `EUCLEAN` on corruption.
 - **Block statistics and migration**: `countedFile` records 17-field atomic counters for `/proc/diskstats`, `/proc/partitions`, `/sys/block/vd*`, `cgroup2` `io.stat`, and `rungvx stats`. `EnableMigrationTracking` and `DrainDirtyBlocks` track dirty blocks for pre-copy migration.

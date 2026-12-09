@@ -218,9 +218,12 @@ type Mount struct {
 	// Ephemeral selects a new private image for this sandbox run.
 	Ephemeral bool
 
-	// NoAtime mounts an ext4lite volume with the noatime flag: a read of a
-	// file or a directory keeps its access time. Without it, each read
-	// changes the inode, and the next commit of the volume writes it.
+	// NoAtime mounts an ext4lite volume with MS_NOATIME. Writable mounts
+	// otherwise update access times on non-empty file reads, directory
+	// listings, and symlink readlink calls, dirtying those inodes. Explicit
+	// utimensat calls still update access times, and read-only mounts already
+	// skip read updates. Restore requires NoAtime to match the checkpoint
+	// manifest.
 	NoAtime bool
 
 	// CreateHostPathIfMissing creates the host directory of a bind mount when
@@ -395,8 +398,7 @@ func isHostPathSource(src string) bool {
 // (bind, volume, tmpfs, or overlay; volume when absent), src/source, and
 // dst/destination/target. Optional keys are upper, readonly/ro, size,
 // ephemeral, noatime, tmpfs-size, driver, symlinks, perms, meta-dir, and
-// scratch. A
-// bind source must already exist. A volume source with a path separator sets
+// scratch. A bind source must already exist. A volume source with a path separator sets
 // ImagePath; any other volume source is a volume name. An overlay source with
 // driver=hostfs, a trailing path separator, or an existing host directory sets
 // HostPath; otherwise a path separator sets ImagePath and any other source is
@@ -568,7 +570,7 @@ func ParseMount(spec string) (Mount, error) {
 		switch kind {
 		case MountBind:
 		case MountVolume:
-			if ephemeral || hasVolSize || (driver != "" && MountDriver(driver) != DriverHostfs) {
+			if ephemeral || hasVolSize || noAtime || (driver != "" && MountDriver(driver) != DriverHostfs) {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
 			}
 		case MountOverlay:
@@ -1130,7 +1132,7 @@ func (m Mount) validate() error {
 		if m.Kind != MountVolume {
 			return errors.New("NoAtime applies to volume mounts only")
 		}
-		if m.Driver == DriverHostfs {
+		if m.Driver != "" && m.Driver != DriverExt4lite {
 			return errors.New("NoAtime requires the ext4lite volume driver")
 		}
 	}
@@ -1141,7 +1143,7 @@ func (m Mount) validate() error {
 		switch m.Kind {
 		case MountBind:
 		case MountVolume:
-			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+			if m.Ephemeral || m.NoAtime || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("MetaDir applies to directory bind mounts and hostfs volumes only")
 			}
 		default:
@@ -1161,7 +1163,7 @@ func (m Mount) validate() error {
 		switch m.Kind {
 		case MountBind:
 		case MountVolume:
-			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+			if m.Ephemeral || m.NoAtime || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("SymlinkMode applies to directory bind mounts and hostfs volumes only")
 			}
 		case MountOverlay:
@@ -1179,7 +1181,7 @@ func (m Mount) validate() error {
 		switch m.Kind {
 		case MountBind:
 		case MountVolume:
-			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+			if m.Ephemeral || m.NoAtime || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
 			}
 		case MountOverlay:
