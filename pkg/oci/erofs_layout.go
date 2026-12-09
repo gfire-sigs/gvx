@@ -385,6 +385,7 @@ func writeImage(dst io.WriterAt, root *fsNode, l *imageLayout) error {
 		}
 		return nil
 	}
+	var inlineDirBlk []byte
 	for _, ln := range l.nodes {
 		if err := pad(ln.metaOff); err != nil {
 			return fmt.Errorf("oci: write EROFS metadata: %w", err)
@@ -401,9 +402,12 @@ func writeImage(dst io.WriterAt, root *fsNode, l *imageLayout) error {
 
 		switch {
 		case ln.n.isDir() && ln.dataLayout == erofs.InodeDataLayoutFlatInline:
-			blk := make([]byte, l.bs)
-			fillDirBlock(blk, ln, len(ln.starts)-1, nid)
-			if _, err := mw.Write(blk[:ln.last]); err != nil {
+			if inlineDirBlk == nil {
+				inlineDirBlk = make([]byte, l.bs)
+			}
+			tail := inlineDirBlk[:ln.last]
+			fillDirBlock(tail, ln, len(ln.starts)-1, nid)
+			if _, err := mw.Write(tail); err != nil {
 				return fmt.Errorf("oci: write EROFS directory: %w", err)
 			}
 			pos += uint64(ln.last)
