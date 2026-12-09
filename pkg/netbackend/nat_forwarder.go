@@ -220,18 +220,13 @@ func (e *natLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.
 	var filtered stack.PacketBufferList
 	dropped := 0
 	for _, pkt := range pkts.AsSlice() {
-		if pkt.NetworkProtocolNumber == ipv4.ProtocolNumber {
-			netHdr := pkt.NetworkHeader().Slice()
-			if len(netHdr) >= header.IPv4MinimumSize {
-				ipHdr := header.IPv4(netHdr)
-				if ipHdr.TransportProtocol() == header.ICMPv4ProtocolNumber {
-					dstAddr := ipHdr.DestinationAddress()
-					dstIP, ok := netip.AddrFromSlice(dstAddr.AsSlice())
-					if ok && dstIP != natVirtualDNSIP {
-						if _, err := e.nf.resolveOutboundTarget(0, dstIP, 0); err != nil {
-							dropped++
-							continue
-						}
+		if flow, ok := natPacketPolicyFlow(pkt, NATPolicyEgress); ok {
+			switch tcpip.TransportProtocolNumber(flow.Protocol) {
+			case header.ICMPv4ProtocolNumber, header.ICMPv6ProtocolNumber:
+				if flow.Remote.Unmap() != natVirtualDNSIP {
+					if _, err := e.nf.resolveOutboundTarget(0, flow.Remote, 0); err != nil {
+						dropped++
+						continue
 					}
 				}
 			}
@@ -905,8 +900,8 @@ func (nf *NATForwarder) spawn(fn func()) bool {
 }
 
 // ResolveOutboundTarget maps a guest TCP destination to a host address.
-// It rejects guest-local addresses and applies IsolateLAN and the control
-// listener exclusion.
+// It rejects port 0, guest-local, broadcast, and zoned addresses and enforces
+// IsolateLAN and the control listener exclusion.
 func (nf *NATForwarder) ResolveOutboundTarget(dstIP netip.Addr, dstPort uint16) (string, error) {
 	target, err := nf.resolveOutboundTarget(header.TCPProtocolNumber, dstIP, dstPort)
 	if err != nil {
@@ -915,19 +910,35 @@ func (nf *NATForwarder) ResolveOutboundTarget(dstIP netip.Addr, dstPort uint16) 
 	return target.String(), nil
 }
 
+func isIPv4ThisNetwork(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.Is4() && ip.As4()[0] == 0
+}
+
+func isIPv4LimitedBroadcast(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.Is4() && ip.As4() == [4]byte{255, 255, 255, 255}
+}
+
 func (nf *NATForwarder) resolveOutboundTarget(proto tcpip.TransportProtocolNumber, dstIP netip.Addr, dstPort uint16) (netip.AddrPort, error) {
-	dstIP = dstIP.Unmap()
-	if !dstIP.IsValid() {
+	if !dstIP.IsValid() || dstIP.Zone() != "" {
 		return netip.AddrPort{}, errors.New("netbackend: invalid outbound address")
 	}
-	if dstIP == dnsGuestAddr || dstIP.IsLoopback() || dstIP.IsUnspecified() {
+	dstIP = dstIP.Unmap()
+	if proto != 0 && dstPort == 0 {
+		return netip.AddrPort{}, errors.New("netbackend: outbound target port 0 is invalid")
+	}
+	if dstIP == dnsGuestAddr || dstIP.IsLoopback() || dstIP.IsUnspecified() || isIPv4ThisNetwork(dstIP) {
 		return netip.AddrPort{}, fmt.Errorf("netbackend: %s is an address of the guest itself, and no guest socket listens on it; use the host gateway %s to reach the host", dstIP, dnsGatewayAddr)
+	}
+	if isIPv4LimitedBroadcast(dstIP) {
+		return netip.AddrPort{}, fmt.Errorf("netbackend: outbound access to broadcast address %s is not allowed", dstIP)
 	}
 	if nf.IsolateLAN() {
 		switch {
 		case dstIP == dnsGatewayAddr:
 			return netip.AddrPort{}, fmt.Errorf("netbackend: outbound access to host gateway %s blocked by -isolate-lan", dstIP)
-		case dstIP.IsPrivate(), dstIP.IsLinkLocalUnicast(), dstIP.IsLinkLocalMulticast():
+		case dstIP.IsPrivate(), dstIP.IsLinkLocalUnicast(), dstIP.IsMulticast():
 			return netip.AddrPort{}, fmt.Errorf("netbackend: outbound access to private/local address %s blocked by -isolate-lan", dstIP)
 		}
 	}
@@ -942,7 +953,10 @@ func (nf *NATForwarder) resolveOutboundTarget(proto tcpip.TransportProtocolNumbe
 }
 
 func allowsNATHostDial(proto tcpip.TransportProtocolNumber, target netip.AddrPort, policy *NATPolicy, controlTCPAddr netip.AddrPort) bool {
-	return proto != header.TCPProtocolNumber || target.Port() == 0 ||
+	if !target.IsValid() || (proto != 0 && target.Port() == 0) {
+		return false
+	}
+	return proto != header.TCPProtocolNumber ||
 		(policy.AllowsHostDial(proto, target) && allowsNATControlTCPDial(controlTCPAddr, target))
 }
 

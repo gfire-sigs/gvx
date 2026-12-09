@@ -516,15 +516,21 @@ func (p *NATPolicy) Allows(flow NATPolicyFlow) bool {
 
 // AllowsHostDial denies TCP self-dials even when the firewall is inactive.
 func (p *NATPolicy) AllowsHostDial(proto tcpip.TransportProtocolNumber, target netip.AddrPort) bool {
+	if !target.IsValid() || (proto != 0 && target.Port() == 0) {
+		return false
+	}
 	return p == nil || proto != header.TCPProtocolNumber || allowsNATControlTCPDial(p.controlAddr, target)
 }
 
 func allowsNATControlTCPDial(listener, target netip.AddrPort) bool {
+	if !target.IsValid() || target.Port() == 0 {
+		return false
+	}
 	if !listener.IsValid() || target.Port() != listener.Port() {
 		return true
 	}
 	addr, control := natPolicyAddr(target.Addr()), natPolicyAddr(listener.Addr())
-	if !addr.IsValid() || addr.IsUnspecified() {
+	if !addr.IsValid() || addr.IsUnspecified() || isIPv4ThisNetwork(addr) {
 		return false
 	}
 	if control.IsUnspecified() {

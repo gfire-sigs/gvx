@@ -1216,6 +1216,15 @@ func TestDNSRelayLookupHookIsolateLANBlocksRebinding(t *testing.T) {
 					netip.MustParseAddr("10.0.2.15"),
 					netip.MustParseAddr("169.254.169.254"),
 					netip.MustParseAddr("::ffff:127.0.0.1"),
+					netip.MustParseAddr("0.0.0.1"),
+					netip.MustParseAddr("::ffff:0.0.0.2"),
+					netip.MustParseAddr("255.255.255.255"),
+					netip.MustParseAddr("::ffff:255.255.255.255"),
+					netip.MustParseAddr("239.255.255.250"),
+					netip.MustParseAddr("ff05::2"),
+					netip.MustParseAddr("fe80::1%eth0"),
+					netip.MustParseAddr("2001:db8::1%eth0"),
+					netip.MustParseAddr("::ffff:1.1.1.1%eth0"),
 					netip.MustParseAddr("198.51.100.88"),
 				}, nil
 			case "rebind.test":
@@ -1245,6 +1254,87 @@ func TestDNSRelayLookupHookIsolateLANBlocksRebinding(t *testing.T) {
 	}
 	if srv.queries.Load() != 0 {
 		t.Fatalf("upstream queries = %d, want 0", srv.queries.Load())
+	}
+}
+
+func TestDNSRelayRejectsDisallowedUpstreamTargetsBeforeDial(t *testing.T) {
+	badServers := []string{
+		"0.0.0.0:53",
+		"0.0.0.1:53",
+		"[::ffff:0.0.0.1]:53",
+		"255.255.255.255:53",
+		"[::ffff:255.255.255.255]:53",
+		"[::%lo0]:53",
+		"[::ffff:1.1.1.1%eth0]:53",
+		"1.1.1.1:0",
+	}
+	allowAll := compileNATPolicyForTest(t, NATPolicyConfig{
+		Egress:  NATPolicyDirectionConfig{Default: "allow"},
+		Ingress: NATPolicyDirectionConfig{Default: "allow"},
+	})
+	ctrlAddr := netip.MustParseAddrPort("127.0.0.1:7401")
+
+	for _, mode := range []string{"no-policy", "policy", "control-addr"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, server := range badServers {
+				var dialCalls atomic.Int32
+				cfg := NATConfig{
+					DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+						dialCalls.Add(1)
+						return nil, errors.New("unexpected dial")
+					},
+				}
+				switch mode {
+				case "policy":
+					p := NewNATPolicy(allowAll, ctrlAddr)
+					t.Cleanup(p.Close)
+					cfg.Policy = p
+				case "control-addr":
+					cfg.ControlTCPAddr = ctrlAddr
+				}
+				nf := newTestForwarder(t, cfg, server)
+				resp := nf.handleDNSQuery(t.Context(), buildDNSQuery(42, "example.test", dnsTypeA))
+				if dnsRCode(resp) != dnsRCodeSrv {
+					t.Errorf("mode=%s server=%q rcode = %d, want SERVFAIL", mode, server, dnsRCode(resp))
+				}
+				if got := dialCalls.Load(); got != 0 {
+					t.Errorf("mode=%s server=%q invoked DialContext %d times, want 0", mode, server, got)
+				}
+				// Verify TCP DNS path rejects the same server before dialing.
+				relay := nf.dnsRelay()
+				var sent bool
+				req := buildDNSQuery(43, "example.test", dnsTypeA)
+				_, _, err := relay.queryUpstream(
+					t.Context(),
+					cfg.DialContext,
+					"tcp",
+					server,
+					req,
+					43,
+					dnsmessage.Question{Name: dnsmessage.MustNewName("example.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+					&sent,
+				)
+				if err == nil {
+					t.Errorf("mode=%s tcp queryUpstream(%q) succeeded, want error", mode, server)
+				}
+				if got := dialCalls.Load(); got != 0 {
+					t.Errorf("mode=%s tcp server=%q invoked DialContext %d times, want 0", mode, server, got)
+				}
+			}
+		})
+	}
+
+	// Zoned link-local IPv6 DNS servers on the host remain dialable.
+	var gotAddr string
+	nf := newTestForwarder(t, NATConfig{
+		DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+			gotAddr = addr
+			return nil, errors.New("dial stopped by spy")
+		},
+	}, "[fe80::1%en0]:53")
+	_ = nf.handleDNSQuery(t.Context(), buildDNSQuery(44, "example.test", dnsTypeA))
+	if gotAddr != "[fe80::1%en0]:53" {
+		t.Fatalf("zoned link-local IPv6 DNS dial target = %q, want [fe80::1%%en0]:53", gotAddr)
 	}
 }
 

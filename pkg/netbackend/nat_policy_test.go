@@ -481,6 +481,9 @@ func TestNATPolicyDeniesManagementEndpointIndependently(t *testing.T) {
 		{"cross-family unspecified dial to concrete IPv4", "127.0.0.1:7401", "[::]:7401", "[::1]:7401"},
 		{"cross-family unspecified dial to wildcard IPv4", "0.0.0.0:7401", "[::]:7401", "[::1]:7401"},
 		{"cross-family mapped unspecified dial to IPv6", "[::1]:7401", "[::ffff:0.0.0.0]:7401", "127.0.0.1:7401"},
+		{"this-network dial", "127.0.0.1:7401", "0.0.0.1:7401", "192.0.2.8:7401"},
+		{"mapped this-network dial", "127.0.0.1:7401", "[::ffff:0.0.0.1]:7401", "192.0.2.8:7401"},
+		{"this-network dial to IPv6 listener", "[::1]:7401", "0.0.0.1:7401", "127.0.0.1:7401"},
 		{"dual-stack wildcard listener", "[::]:7401", "127.0.0.1:7401", "127.0.0.1:7402"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -500,5 +503,39 @@ func TestNATPolicyDeniesManagementEndpointIndependently(t *testing.T) {
 				t.Errorf("TCP management listener must not block UDP to %s", denied)
 			}
 		})
+	}
+}
+
+func TestNATPolicyAllowsHostDialRejectsInvalidAndPortZero(t *testing.T) {
+	listener := netip.MustParseAddrPort("127.0.0.1:7401")
+	p := NewNATPolicy(nil, listener)
+	t.Cleanup(p.Close)
+	var nilPolicy *NATPolicy
+
+	badTargets := []netip.AddrPort{
+		{},
+		netip.MustParseAddrPort("127.0.0.1:0"),
+		netip.MustParseAddrPort("0.0.0.1:0"),
+		netip.MustParseAddrPort("1.1.1.1:0"),
+	}
+	for _, target := range badTargets {
+		if p.AllowsHostDial(header.TCPProtocolNumber, target) {
+			t.Errorf("p.AllowsHostDial(TCP, %v) = true, want false", target)
+		}
+		if nilPolicy.AllowsHostDial(header.TCPProtocolNumber, target) {
+			t.Errorf("nil.AllowsHostDial(TCP, %v) = true, want false", target)
+		}
+		if p.AllowsHostDial(header.UDPProtocolNumber, target) {
+			t.Errorf("p.AllowsHostDial(UDP, %v) = true, want false", target)
+		}
+		if allowsNATControlTCPDial(listener, target) {
+			t.Errorf("allowsNATControlTCPDial(%v, %v) = true, want false", listener, target)
+		}
+	}
+	if p.AllowsHostDial(0, netip.AddrPort{}) {
+		t.Error("p.AllowsHostDial(proto=0, invalid) = true, want false")
+	}
+	if !p.AllowsHostDial(0, netip.MustParseAddrPort("1.1.1.1:0")) {
+		t.Error("p.AllowsHostDial(proto=0, 1.1.1.1:0) = false, want true")
 	}
 }

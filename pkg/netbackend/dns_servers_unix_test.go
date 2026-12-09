@@ -30,6 +30,11 @@ NameServer 2001:db8::53
 nameserver fe80::1%en0
 ; nameserver 192.0.2.99
 nameserver 0.0.0.0
+nameserver 0.0.0.1
+nameserver ::ffff:0.0.0.1
+nameserver 255.255.255.255
+nameserver ::%lo0
+nameserver ::ffff:1.1.1.1%eth0
 nameserver not-an-address
 nameserver
 options ndots:2

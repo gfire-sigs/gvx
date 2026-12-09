@@ -104,7 +104,12 @@ func parseResolvConfConfig(text string) hostDNSConfig {
 		switch strings.ToLower(fields[0]) {
 		case "nameserver":
 			addr, err := netip.ParseAddr(fields[1])
-			if err != nil || addr.IsUnspecified() {
+			if err != nil || (addr.Is4In6() && addr.Zone() != "") {
+				continue
+			}
+			addr = addr.Unmap()
+			bare := addr.WithZone("")
+			if bare.IsUnspecified() || isIPv4ThisNetwork(bare) || isIPv4LimitedBroadcast(bare) {
 				continue
 			}
 			cfg.servers = append(cfg.servers, net.JoinHostPort(addr.String(), "53"))
