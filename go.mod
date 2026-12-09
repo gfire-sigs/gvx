@@ -1,6 +1,6 @@
 module z.gfire.dev/gvx
 
-go 1.27.4
+go 1.27.5
 
 require (
 	cloud.google.com/go/auth v0.20.0

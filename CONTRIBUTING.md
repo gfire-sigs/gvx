@@ -2,7 +2,7 @@
 
 Contributions to `gvx` are welcome across host bindings, filesystem drivers, networking, extension plugins, tests, and documentation.
 
-`gvx` tracks the pre-generated `go` branch of `google/gvisor` and builds with Go 1.27.4 or newer without Bazel. Host primitives stay separated from upstream gVisor code to limit merge conflicts.
+`gvx` tracks the pre-generated `go` branch of `google/gvisor` and builds with Go 1.27.5 or newer without Bazel. Host primitives stay separated from upstream gVisor code to limit merge conflicts.
 
 Read [`docs/architecture.md`](docs/architecture.md) to verify owning packages and import boundaries before modifying source files, and follow [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 

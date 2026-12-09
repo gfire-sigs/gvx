@@ -60,7 +60,7 @@ Unblock-File ".\rungvx-$Version-$Target\rungvx.exe"
 
 ### Install with Go
 
-Requires Go 1.27.4 or newer.
+Requires Go 1.27.5 or newer.
 
 ```sh
 CGO_ENABLED=0 go install z.gfire.dev/gvx/cmd/rungvx@latest
@@ -245,7 +245,7 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 
 ## Development and Contributing
 
-Build deterministically from a checkout with Go 1.27.4+ and run tests with the macOS codesign wrapper (omit `-exec` on Linux and Windows):
+Build deterministically with Go 1.27.5 or newer. Run tests through the macOS codesign wrapper (omit `-exec` on Linux and Windows):
 
 ```sh
 ./scripts/repro-build.sh ./rungvx ./cmd/rungvx
