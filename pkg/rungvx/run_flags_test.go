@@ -161,7 +161,9 @@ func TestRunFlagsRejectUnsupportedAndInvalidInput(t *testing.T) {
 	}{
 		{"detach", []string{"-d", "-image=x"}, "-d is not supported"},
 		{"windows image platform", []string{"--platform", "windows/amd64", "-image=x"}, "image platform"},
-		{"host network", []string{"--network", "host", "-image=x"}, "network"},
+		{"host network", []string{"--network", "host", "-image=x"}, "--auto-publish"},
+		{"container network", []string{"--network", "container:db", "-image=x"}, "own network stack"},
+		{"unknown network", []string{"--network", "mynet", "-image=x"}, "nat (or bridge), wg, or none"},
 		{"small memory", []string{"-m", "1m", "-image=x"}, "-m"},
 		{"bad cpus", []string{"--cpus", "abc", "-image=x"}, "--cpus"},
 		{"unknown CPU profile", []string{"--cpu-profile", "pentium", "-image=x"}, "--cpu-profile"},
@@ -177,6 +179,50 @@ func TestRunFlagsRejectUnsupportedAndInvalidInput(t *testing.T) {
 				t.Fatalf("parseRunArgs(%v) = (code %d, done %v, stderr %q), want usage error 2 that mentions %q", tc.args, code, done, stderr, tc.want)
 			}
 		})
+	}
+}
+
+func TestNetworkForAcceptsOnlyCLIModes(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want gvx.NetworkMode
+	}{
+		{"nat", gvx.NetModeNAT},
+		{"bridge", gvx.NetModeNAT},
+		{" Default ", gvx.NetModeNAT},
+		{"", gvx.NetModeNAT},
+		{"wg", gvx.NetModeWireGuard},
+		{"NONE", gvx.NetModeNone},
+	} {
+		got, err := networkFor(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("networkFor(%q) = (%q, %v), want %q", tc.in, got, err, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		in       string
+		want     []string
+		mustOmit string
+	}{
+		{"host", []string{"own network stack", "--auto-publish", "or -p", "host.docker.internal"}, ""},
+		{"container", []string{"own network stack"}, "host.docker.internal"},
+		{"container:db", []string{"own network stack"}, "host.docker.internal"},
+		{"mynet", []string{"nat (or bridge), wg, or none"}, ""},
+		{"link", []string{"nat (or bridge), wg, or none"}, ""},
+	} {
+		got, err := networkFor(tc.in)
+		if err == nil {
+			t.Errorf("networkFor(%q) = %q, want an error", tc.in, got)
+			continue
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("networkFor(%q) error %q does not mention %q", tc.in, err, w)
+			}
+		}
+		if tc.mustOmit != "" && strings.Contains(err.Error(), tc.mustOmit) {
+			t.Errorf("networkFor(%q) error %q mentions %q", tc.in, err, tc.mustOmit)
+		}
 	}
 }
 
