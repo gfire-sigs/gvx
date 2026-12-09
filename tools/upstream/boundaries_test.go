@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"go/token"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -66,6 +67,16 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 			name: "pkg/rungvx may import gvx and oci only", file: "pkg/rungvx/main.go",
 			imports: []string{m + "pkg/gvx", m + "pkg/oci", "flag"},
 			bad:     []string{m + "pkg/netbackend", m + "pkg/hostlockdown", m + "pkg/sentry/kernel", m + "pkg/log", m + "pkg/gvx/exttest"},
+		},
+		{
+			name: "ext module composes extensions without kernel or internal imports", file: "ext/extensions/gpu/plugin.go",
+			imports: []string{m + "pkg/gvx", m + "pkg/gvx/shm", m + "pkg/fd", m + "pkg/sentry/fsimpl/sys", "golang.org/x/sys/unix"},
+			bad:     []string{m + "pkg/sentry/kernel", m + "pkg/sentry/platform/hvf", m + "pkg/hostlockdown", m + "pkg/gvx/exttest", m + "internal/xsys/unix", m + "ext/extensions/gpu/client/gpurendertest"},
+		},
+		{
+			name: "ext virtgpu driver isolates renderer client and platform backends", file: "ext/extensions/gpu/virtgpu/blob.go",
+			imports: []string{m + "ext/extensions/gpu/gpuproto", m + "pkg/gvx/shm", m + "pkg/sentry/vfs", m + "pkg/sentry/memmap", m + "pkg/sentry/kernel", m + "pkg/fd"},
+			bad:     []string{m + "pkg/gvx", m + "pkg/gvx/control", m + "pkg/gvx/exttest", m + "pkg/sentry/platform/hvf", m + "pkg/sentry/mm", m + "ext/extensions/gpu/client", m + "ext/extensions/gpu/client/gpurendertest", m + "internal/xsys/unix", "golang.org/x/sys/unix"},
 		},
 		{
 			name: "pkg/gvx coordinates the subsystems", file: "pkg/gvx/sandbox.go",
@@ -417,8 +428,26 @@ func TestVerifyBoundariesLiveRepository(t *testing.T) {
 	if report.VerifiedFiles < 3000 {
 		t.Errorf("verified %d Go files, want at least 3000", report.VerifiedFiles)
 	}
+	if report.SubmoduleFiles["ext"] < 80 {
+		t.Errorf("verified %d ext submodule Go files, want at least 80", report.SubmoduleFiles["ext"])
+	}
+	if report.SubmoduleFiles["tools/shiminterop"] < 1 {
+		t.Errorf("verified %d tools/shiminterop Go files, want at least 1", report.SubmoduleFiles["tools/shiminterop"])
+	}
 	if slices.Contains(report.Tier1Packages, "tools/shiminterop") {
 		t.Errorf("isolated tools/shiminterop module appeared in root Tier 1 package list")
+	}
+	for _, pkg := range report.Tier1Packages {
+		if inTree(pkg, "ext") {
+			t.Errorf("isolated ext module package %q appeared in root Tier 1 package list", pkg)
+		}
+	}
+	for _, rule := range boundaryRules {
+		for _, skip := range rule.skipTrees {
+			if !hasCoveringRule(skip, Tier1Additive) && !hasCoveringRule(skip, Tier2Sibling) {
+				t.Errorf("skipTrees entry %q on rule %q has no covering rule", skip, rule.pkg)
+			}
+		}
 	}
 	for _, pkg := range append(slices.Clone(report.Tier1Packages), report.Tier2Packages...) {
 		if strings.Contains(pkg, "testdata") {
@@ -566,9 +595,11 @@ func TestVerifyBoundariesFailsClosedOnUncoveredPackages(t *testing.T) {
 			"docs/probes/submod/main.go":              "package main\n",
 			"tools/shiminterop/go.mod":                "module z.gfire.dev/gvx/tools/shiminterop\n\ngo 1.27.4\n",
 			"tools/shiminterop/interop_linux_test.go": "package shiminterop\n",
-			"pkg/rand/rng.go":                         "package rand\n",
-			"pkg/rand/rng_xplat_test.go":              "package rand\n",
-			"tools/checklocks/analyzer.go":            "package checklocks\n",
+			"ext/go.mod":                   "module z.gfire.dev/gvx/ext\n\ngo 1.27.4\n",
+			"ext/cmd/rungvx/main.go":       "package main\n",
+			"pkg/rand/rng.go":              "package rand\n",
+			"pkg/rand/rng_xplat_test.go":   "package rand\n",
+			"tools/checklocks/analyzer.go": "package checklocks\n",
 		} {
 			writeTestFile(t, root, rel, body)
 		}
@@ -578,6 +609,9 @@ func TestVerifyBoundariesFailsClosedOnUncoveredPackages(t *testing.T) {
 		}
 		if len(report.Tier1Packages) != 0 || len(report.Tier2Packages) != 0 {
 			t.Fatalf("unexpected discovered packages: tier1=%v tier2=%v", report.Tier1Packages, report.Tier2Packages)
+		}
+		if report.SubmoduleFiles["ext"] != 1 || report.SubmoduleFiles["tools/shiminterop"] != 1 {
+			t.Fatalf("SubmoduleFiles = %v, want ext=1 and tools/shiminterop=1", report.SubmoduleFiles)
 		}
 	})
 }
@@ -645,6 +679,9 @@ func TestVerifyBoundariesEnforcesArchitecturalRules(t *testing.T) {
 			if ClassifyFile(tc.file) == Tier2Sibling {
 				writeTestFile(t, root, filepath.ToSlash(filepath.Join(filepath.Dir(tc.file), "upstream.go")), "package p\n")
 			}
+			if inTree(path.Dir(tc.file), "ext") {
+				writeTestFile(t, root, "ext/go.mod", "module z.gfire.dev/gvx/ext\n\ngo 1.27.4\n")
+			}
 			writeTestFile(t, root, tc.file, importLines(tc.imp))
 			_, err := VerifyBoundaries(BoundaryConfig{RootDir: root})
 			if !errors.Is(err, errForbiddenImport) {
@@ -661,6 +698,108 @@ func TestVerifyBoundariesEnforcesArchitecturalRules(t *testing.T) {
 		writeTestFile(t, root, "pkg/ring0/bluepill_windows.go", "package p\n")
 		if _, err := VerifyBoundaries(BoundaryConfig{RootDir: root}); err != nil {
 			t.Fatalf("VerifyBoundaries returned unexpected error: %v", err)
+		}
+	})
+}
+
+func TestVerifyBoundariesAuditsExtSubmoduleWithGoMod(t *testing.T) {
+	t.Parallel()
+
+	m := modulePrefix
+	const extGoMod = "module z.gfire.dev/gvx/ext\n\ngo 1.27.4\n"
+
+	forbiddenCases := []struct {
+		name      string
+		file      string
+		extraFile string
+		imp       string
+	}{
+		{name: "ext plugin importing exttest", file: "ext/extensions/gpu/plugin.go", imp: m + "pkg/gvx/exttest"},
+		{name: "ext plugin importing gpurendertest", file: "ext/extensions/gpu/plugin.go", imp: m + "ext/extensions/gpu/client/gpurendertest"},
+		{name: "ext plugin importing kernel", file: "ext/extensions/gpu/plugin.go", imp: m + "pkg/sentry/kernel"},
+		{name: "ext plugin importing hostlockdown", file: "ext/extensions/gpu/plugin.go", imp: m + "pkg/hostlockdown"},
+		{name: "ext plugin importing internal", file: "ext/extensions/gpu/plugin.go", imp: m + "internal/hvtest"},
+		{name: "ext plugin importing internal xsys unix", file: "ext/extensions/gpu/plugin.go", imp: m + "internal/xsys/unix"},
+		{name: "ext plugin importing platform hvf", file: "ext/extensions/gpu/plugin.go", imp: m + "pkg/sentry/platform/hvf"},
+		{name: "ext cmd importing kernel", file: "ext/cmd/rungvx/main.go", imp: m + "pkg/sentry/kernel"},
+		{name: "ext gpuproto prod importing linux errno", file: "ext/extensions/gpu/gpuproto/api.go", imp: m + "pkg/abi/linux/errno"},
+		{name: "nested go.mod inside ext importing kernel", file: "ext/extensions/foo/foo.go", extraFile: "ext/extensions/foo/go.mod", imp: m + "pkg/sentry/kernel"},
+		{name: "virtgpu prod importing platform hvf", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "pkg/sentry/platform/hvf"},
+		{name: "virtgpu prod importing platform", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "pkg/sentry/platform"},
+		{name: "virtgpu prod importing pkg/gvx", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "pkg/gvx"},
+		{name: "virtgpu prod importing pkg/gvx/control", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "pkg/gvx/control"},
+		{name: "virtgpu prod importing pkg/gvx/tuning", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "pkg/gvx/tuning"},
+		{name: "virtgpu prod importing pkg/rungvx", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "pkg/rungvx"},
+		{name: "virtgpu prod importing exttest", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "pkg/gvx/exttest"},
+		{name: "virtgpu prod importing sentry mm", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "pkg/sentry/mm"},
+		{name: "virtgpu prod importing kernel pipe", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "pkg/sentry/kernel/pipe"},
+		{name: "virtgpu prod importing client", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "ext/extensions/gpu/client"},
+		{name: "virtgpu prod importing gpurendertest", file: "ext/extensions/gpu/virtgpu/blob.go", imp: m + "ext/extensions/gpu/client/gpurendertest"},
+		{name: "virtgpu prod importing unix", file: "ext/extensions/gpu/virtgpu/blob.go", imp: "golang.org/x/sys/unix"},
+		{name: "virtgpu test importing internal xsys unix", file: "ext/extensions/gpu/virtgpu/blob_darwin_test.go", imp: m + "internal/xsys/unix"},
+		{name: "virtgpu test importing platform whpx", file: "ext/extensions/gpu/virtgpu/blob_test.go", imp: m + "pkg/sentry/platform/whpx"},
+		{name: "virtgpu test importing hostlockdown", file: "ext/extensions/gpu/virtgpu/blob_test.go", imp: m + "pkg/hostlockdown"},
+		{name: "virtgpu test importing pkg/gvx", file: "ext/extensions/gpu/virtgpu/blob_test.go", imp: m + "pkg/gvx"},
+		{name: "virtgpu test importing internal", file: "ext/extensions/gpu/virtgpu/blob_test.go", imp: m + "internal/hvtest"},
+		{name: "virtgpu subpkg prod importing platform", file: "ext/extensions/gpu/virtgpu/sub/x.go", imp: m + "pkg/sentry/platform/hvf"},
+	}
+	for _, tc := range forbiddenCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			writeTestFile(t, root, "ext/go.mod", extGoMod)
+			if tc.extraFile != "" {
+				writeTestFile(t, root, tc.extraFile, "module z.gfire.dev/gvx/ext/extensions/foo\n\ngo 1.27.4\n")
+			}
+			writeTestFile(t, root, tc.file, importLines(tc.imp))
+			_, err := VerifyBoundaries(BoundaryConfig{RootDir: root})
+			if !errors.Is(err, errForbiddenImport) {
+				t.Fatalf("VerifyBoundaries(%s importing %s) err = %v, want %v", tc.file, tc.imp, err, errForbiddenImport)
+			}
+		})
+	}
+
+	t.Run("valid ext files pass without entering root Tier 1 packages", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeTestFile(t, root, "ext/go.mod", extGoMod)
+		writeTestFile(t, root, "ext/extensions/gpu/plugin.go", importLines(m+"pkg/gvx", m+"pkg/fd", "golang.org/x/sys/unix"))
+		writeTestFile(t, root, "ext/e2e/gpu_test.go", importLines(m+"pkg/gvx", m+"pkg/gvx/exttest"))
+		writeTestFile(t, root, "ext/extensions/gpu/virtgpu/execbuffer.go", importLines(m+"ext/extensions/gpu/gpuproto", m+"pkg/sentry/kernel", m+"pkg/sentry/vfs"))
+		writeTestFile(t, root, "ext/extensions/gpu/virtgpu/blob_hvf_darwin_test.go", importLines(m+"ext/extensions/gpu/client", m+"ext/extensions/gpu/client/gpurendertest", m+"pkg/gvx/exttest", m+"pkg/sentry/platform", m+"pkg/sentry/platform/hvf", m+"pkg/sentry/mm", m+"pkg/memutil", "golang.org/x/sys/unix"))
+		report, err := VerifyBoundaries(BoundaryConfig{RootDir: root})
+		if err != nil {
+			t.Fatalf("VerifyBoundaries returned unexpected error: %v", err)
+		}
+		if report.VerifiedFiles != 4 || report.SubmoduleFiles["ext"] != 4 {
+			t.Fatalf("VerifiedFiles=%d SubmoduleFiles=%v, want 4", report.VerifiedFiles, report.SubmoduleFiles)
+		}
+		if len(report.Tier1Packages) != 0 || len(report.Tier2Packages) != 0 {
+			t.Fatalf("ext submodule leaked into root packages: tier1=%v tier2=%v", report.Tier1Packages, report.Tier2Packages)
+		}
+	})
+
+	t.Run("uncovered package inside audited submodule fails closed", func(t *testing.T) {
+		t.Parallel()
+		rulesWithGap := []importRule{
+			{
+				pkg:       "ext",
+				tier:      Tier1Additive,
+				subtree:   true,
+				skipTrees: []string{"ext/extensions/unlisted"},
+			},
+		}
+		errs := verifySubmoduleCoverage(map[string]struct{}{
+			"ext/extensions/gpu":      {},
+			"ext/extensions/unlisted": {},
+		}, rulesWithGap)
+		err := errors.Join(errs...)
+		if !errors.Is(err, errUncoveredPackage) {
+			t.Fatalf("verifySubmoduleCoverage(skipTrees gap) err = %v, want %v", err, errUncoveredPackage)
+		}
+		var uncov UncoveredPackageError
+		if !errors.As(err, &uncov) || uncov.Package != "ext/extensions/unlisted" || uncov.Tier != Tier1Additive {
+			t.Fatalf("got uncovered %+v, want Package=ext/extensions/unlisted Tier=Tier1Additive", uncov)
 		}
 	})
 }
