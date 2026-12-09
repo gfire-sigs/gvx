@@ -242,6 +242,9 @@ func (g guestSpec) config(cache string, stdout, stderr io.Writer) gvx.Config {
 func runGuest(t *testing.T, g guestSpec) (code int, stdout, stderr string) {
 	t.Helper()
 	timeout := g.timeout
+	if timeout < 0 {
+		t.Fatalf("runGuest(%s, %s): negative timeout %s", g.plat, g.image, timeout)
+	}
 	if timeout == 0 {
 		timeout = 5 * time.Minute
 	}
