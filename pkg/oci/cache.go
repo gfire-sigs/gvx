@@ -465,7 +465,6 @@ func (c *LayerCache) CompileAndStore(dgst string, tarStream io.Reader) (string, 
 	return c.compileAndStore(layerSpec{key: hexKey, blobHex: hexKey, blobSize: -1}, tarStream)
 }
 
-// hashingReader hashes, counts, and optionally tees the bytes that pass through it.
 type hashingReader struct {
 	r io.Reader
 	h hash.Hash
@@ -476,7 +475,9 @@ type hashingReader struct {
 func (h *hashingReader) Read(p []byte) (int, error) {
 	n, err := h.r.Read(p)
 	if n > 0 {
-		h.h.Write(p[:n])
+		if h.h != nil {
+			h.h.Write(p[:n])
+		}
 		h.n += int64(n)
 		if h.w != nil {
 			if _, wErr := h.w.Write(p[:n]); wErr != nil {
@@ -544,15 +545,17 @@ func (c *LayerCache) compileAndStore(spec layerSpec, src io.Reader) (string, Com
 		}()
 	}
 
-	// The hash covers every byte that the compiler and the final drain read,
-	// so it equals the hash of the whole stream.
 	limits := c.getLimits()
-	digester := digest.SHA256.Digester()
+	var digester digest.Digester
 	var tee io.Writer
 	if blobTmp != nil {
 		tee = blobTmp
 	}
-	in := &hashingReader{r: newBoundedReader(src, "compressed layer size", limits.MaxBlobBytes, nil), h: digester.Hash(), w: tee}
+	in := &hashingReader{r: newBoundedReader(src, "compressed layer size", limits.MaxBlobBytes, nil), w: tee}
+	if spec.blobHex != "" || blobTmp != nil {
+		digester = digest.SHA256.Digester()
+		in.h = digester.Hash()
+	}
 	var diff *diffVerifier
 	if spec.diffID != "" {
 		diff = newDiffVerifier(spec.diffID)
@@ -567,7 +570,10 @@ func (c *LayerCache) compileAndStore(spec layerSpec, src io.Reader) (string, Com
 	if spec.blobSize >= 0 && in.n != spec.blobSize {
 		return "", CompileStats{}, fmt.Errorf("%w: layer has %d bytes, descriptor says %d", ErrDigestMismatch, in.n, spec.blobSize)
 	}
-	gotBlobHex := digester.Digest().Encoded()
+	gotBlobHex := ""
+	if digester != nil {
+		gotBlobHex = digester.Digest().Encoded()
+	}
 	if spec.blobHex != "" && gotBlobHex != spec.blobHex {
 		return "", CompileStats{}, fmt.Errorf("%w: layer sha256 is %s, want %s", ErrDigestMismatch, gotBlobHex, spec.blobHex)
 	}
