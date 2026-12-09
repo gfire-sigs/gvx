@@ -164,7 +164,7 @@ rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURIT
 
 ### 5.1 Continuous Integration
 
-`.github/workflows/ci.yml` builds and vets all five targets, runs `gvisorlint`, audits the upstream diff, verifies third-party licenses, and tests `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`. Its `repro` job executes `scripts/verify-repro-gvx.sh` to confirm identical SHA-256 hashes between host and in-`gvx` builds. Its `dind-build` job runs `TestE2EDockerBuildDindLocalRegistry` against cached `docker:dind` layers. Hosted macOS and `windows-11-arm` runners lack nested hypervisors and therefore skip hypervisor-only tests.
+`.github/workflows/ci.yml` builds and vets all five targets, runs `gvisorlint`, audits the upstream diff, verifies third-party licenses, and tests `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`. Its `repro` job executes `scripts/verify-repro-gvx.sh` to confirm identical SHA-256 hashes between host and in-`gvx` builds. Its `dind-build` job runs `TestE2EDockerBuildDindLocalRegistry` against cached `docker:dind` layers. Hosted macOS and `windows-11-arm` runners lack nested hypervisors and therefore skip hypervisor-only tests. Step 1 of Section 5.3 runs the skipped `hvf` tests on a physical Mac.
 
 Additional workflows serve specialized verification: `ext.yml` builds, vets, and tests the nested `ext/` submodule with `-tags ext_gpu` and `-tags ext_all`; `e2e-images.yml` pulls registry images weekly; `diagnose.yml` runs targeted diagnostics on demand; `pjdfstest.yml` runs the POSIX suite on `ext4lite` and `hostfs` (recording unavoidable host limits in `scripts/pjdfstest/known-failures.txt`); `android.yml` runs `scripts/android/emulator-smoke.sh` on an x86-64 Android 16 KVM emulator; `linux16k.yml` boots a Debian trixie `arm64-16k` kernel in QEMU; and `release.yml` builds, attests, and publishes tagged releases. On Linux, run `scripts/seccomp-audit.sh` whenever adding a host system call.
 
@@ -195,14 +195,15 @@ For example, an upstream sync after `v0.36.10002026113000` on the `0.36` series 
 
 ### 5.3 Release Procedure
 
-Execute this procedure on `main` after CI passes on the release commit. `release.yml` extracts release notes from `CHANGELOG.md`.
+Execute this procedure on `main` after CI passes on the release commit. CI skips every `hvf` test, so step 1 runs them on a physical Apple Silicon Mac. `release.yml` extracts release notes from `CHANGELOG.md`.
 
-1. Compute the next version tag using Section 5.2.
-2. Rename `## [Unreleased]` in `CHANGELOG.md` to `## [<tag>] - <YYYY-MM-DD>`.
-3. Commit as `docs(changelog): release <tag>` and push `main`.
-4. Create annotated Git tags `ext/<tag>` and `<tag>` on that commit.
-5. Push `ext/<tag>` first, then push `<tag>` so `release.yml` stamps `<tag>` into `ext/` builds.
-6. Verify that `release.yml` publishes all archives, checksums, SLSA attestations, and the `ghcr.io` runtime image.
+1. Run `scripts/test-darwin-hvf.sh` at that commit on a physical Apple Silicon Mac. Stop the release if it fails.
+2. Compute the next version tag using Section 5.2.
+3. Rename `## [Unreleased]` in `CHANGELOG.md` to `## [<tag>] - <YYYY-MM-DD>`.
+4. Commit as `docs(changelog): release <tag>` and push `main`.
+5. Create annotated Git tags `ext/<tag>` and `<tag>` on that commit. Paste the last output line of step 1, which names the parent commit, into the `<tag>` message.
+6. Push `ext/<tag>` first, then push `<tag>` so `release.yml` stamps `<tag>` into `ext/` builds.
+7. Verify that `release.yml` publishes all archives, checksums, SLSA attestations, and the `ghcr.io` runtime image.
 
 ### 5.4 Slim Linker and Dead-Method Elimination Rules
 
