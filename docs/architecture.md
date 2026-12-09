@@ -56,7 +56,7 @@ This document defines the supported targets, package import boundaries, cross-cu
 | **Driverless Networking** | Connects Netstack to Go `net` NAT (`-net=nat`) or an in-memory `wireguard-go` tunnel (`-net=wg`). | Runs `docker:dind`, single-node and multi-node `k3s`, Flannel, and Calico VXLAN. |
 | **Direct OCI Compilation** | Compiles `.tar.gz`/`.tar.zst` layers into cached read-only EROFS files under `tmpfs` or `ext4lite`. | Runs unmodified images without unpacking Linux metadata onto NTFS or APFS. |
 | **Lockdown-Safe C/R** | Pre-opens bundles and `gvx-ctrl/2` listeners before `hostlockdown.Apply()`, validating untrusted manifests. | Restores tasks, memory, `hostfs`, `ext4lite`, and netns under containment. |
-| **Upstream Isolation** | Separates host logic into Tier 1 packages, Tier 2 siblings, and isolated `ext/`. | Enforces a `< 5.0%` CI diff gate; builds pure Go with Go 1.27.4+ without Bazel. |
+| **Upstream Isolation** | Separates host logic into Tier 1 packages, Tier 2 siblings, and isolated `ext/`. | Enforces a `< 5.0%` CI diff gate; builds pure Go with Go 1.27.5+ without Bazel. |
 
 ![gvx Subsystem Architecture Overview](assets/arch-overview.svg)
 

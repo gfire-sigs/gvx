@@ -265,8 +265,9 @@ func TestPartitionByTierSharedAndTier1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	writeTestFile(t, filepath.Join(tmpRoot, "go.mod"), "module example.com/testgvx\n\ngo 1.27.4\n")
-	writeTestFile(t, filepath.Join(tmpRoot, "go.work"), fmt.Sprintf("go 1.27.4\n\nuse (\n\t%q\n\t%q\n)\n", tmpRoot, root))
+	goVer := rootGoVersion(t, root)
+	writeTestFile(t, filepath.Join(tmpRoot, "go.mod"), fmt.Sprintf("module example.com/testgvx\n\ngo %s\n", goVer))
+	writeTestFile(t, filepath.Join(tmpRoot, "go.work"), fmt.Sprintf("go %s\n\nuse (\n\t%q\n\t%q\n)\n", goVer, tmpRoot, root))
 
 	sharedDir := filepath.Join(tmpRoot, "pkg", "sharedsample")
 	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
@@ -675,4 +676,18 @@ func readTestFile(t *testing.T, path string) string {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	return string(data)
+}
+
+func rootGoVersion(t *testing.T, root string) string {
+	t.Helper()
+	for _, line := range strings.Split(readTestFile(t, filepath.Join(root, "go.mod")), "\n") {
+		if ver, ok := strings.CutPrefix(strings.TrimSpace(line), "go "); ok {
+			ver = strings.TrimSpace(ver)
+			if ver != "" {
+				return ver
+			}
+		}
+	}
+	t.Fatalf("go.mod in %s does not declare a go version", root)
+	return ""
 }
