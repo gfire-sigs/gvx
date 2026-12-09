@@ -350,7 +350,7 @@ sequenceDiagram
     rect rgba(22, 163, 74, 0.08)
         Note over guest,sentry: Fast-Path Syscall (Default)
         guest->>island: 4. Branch to island slot
-        island->>sysmsg: 5. Spill state; set Trapped
+        island->>sysmsg: 5. Spill state, set Trapped
         island->>sentry: 6. Spin (64 us) or signal event
         sentry->>sysmsg: 7. Run syscall, write return state
         sentry->>island: 8. Set RunHot / RunCold
