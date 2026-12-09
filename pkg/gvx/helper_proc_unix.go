@@ -44,11 +44,14 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if hostlockdown.IsLockedDown() {
-		return nil, ErrLockdownActive
-	}
 	if spec.Path == "" {
 		return nil, fmt.Errorf("%w: helper spec path is empty", ErrInvalidConfig)
+	}
+
+	procLockdownMu.RLock()
+	defer procLockdownMu.RUnlock()
+	if hostlockdown.IsLockedDown() {
+		return nil, ErrLockdownActive
 	}
 
 	cmd := exec.Command(spec.Path, spec.Args...)
@@ -69,8 +72,10 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 		pid:    cmd.Process.Pid,
 		doneCh: make(chan struct{}),
 	}
+	registerLiveHelperProcess(hp)
 	go func() {
 		hp.waitErr = cmd.Wait()
+		unregisterLiveHelperProcess(hp)
 		close(hp.doneCh)
 	}()
 	return hp, nil

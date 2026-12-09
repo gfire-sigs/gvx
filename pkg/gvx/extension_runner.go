@@ -45,13 +45,75 @@ type boundExtEntry struct {
 	bound BoundExtension
 }
 
+// procLockdownMu serializes hostlockdown.Apply, pre-lockdown opening of
+// /proc/self/maps for Linux KVM, pre-lockdown helper launches, and recording
+// of process-wide extension grants across concurrent Sandboxes.
+var procLockdownMu sync.RWMutex
+
 // Process-wide lockdown grants recorded the first time hostlockdown.Apply
 // succeeds in this process. Subsequent Sandboxes in the same process verify
 // their extension requirements against these recorded grants.
 var (
 	extLockdownMu        sync.Mutex
 	extLockdownRecvMsgFD map[int]struct{}
+
+	liveHelpersMu sync.Mutex
+	liveHelpers   map[*HelperProcess]struct{}
 )
+
+func registerLiveHelperProcess(hp *HelperProcess) {
+	if hp == nil {
+		return
+	}
+	liveHelpersMu.Lock()
+	if liveHelpers == nil {
+		liveHelpers = make(map[*HelperProcess]struct{})
+	}
+	liveHelpers[hp] = struct{}{}
+	liveHelpersMu.Unlock()
+}
+
+func unregisterLiveHelperProcess(hp *HelperProcess) {
+	if hp == nil {
+		return
+	}
+	liveHelpersMu.Lock()
+	delete(liveHelpers, hp)
+	liveHelpersMu.Unlock()
+}
+
+func liveExtensionHelperPIDs() []int {
+	liveHelpersMu.Lock()
+	defer liveHelpersMu.Unlock()
+	if len(liveHelpers) == 0 {
+		return nil
+	}
+	pids := make([]int, 0, len(liveHelpers))
+	for hp := range liveHelpers {
+		if hp == nil {
+			continue
+		}
+		select {
+		case <-hp.Done():
+			continue
+		default:
+		}
+		if pid := hp.PID(); pid > 0 {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func isProcessLockedDownSynced() bool {
+	return isProcessLockedDownSyncedWith(hostlockdown.IsLockedDown)
+}
+
+func isProcessLockedDownSyncedWith(isLockedFn func() bool) bool {
+	procLockdownMu.RLock()
+	defer procLockdownMu.RUnlock()
+	return isLockedFn()
+}
 
 func recordProcessExtensionLockdown(recvMsgFDs []int) {
 	extLockdownMu.Lock()
@@ -83,6 +145,48 @@ func extensionLockdownGrantSatisfied(req ExtensionLockdown) bool {
 		}
 	}
 	return true
+}
+
+func (s *Sandbox) snapshotExtRecvMsgFDs() []int {
+	s.mu.Lock()
+	fds := slices.Clone(s.extRecvMsgFDs)
+	s.mu.Unlock()
+	return fds
+}
+
+func (s *Sandbox) hasExtensionLockdownState() bool {
+	s.mu.Lock()
+	has := len(s.boundExts) > 0 || len(s.extHelpers) > 0 || len(s.extRecvMsgFDs) > 0
+	s.mu.Unlock()
+	return has
+}
+
+// verifyActiveExtensionLockdown confirms that the active process lockdown
+// satisfies all extension requirements of s. Callers release procLockdownMu
+// before invoking it so external BoundExtension callbacks never run under
+// process-wide locks.
+func (s *Sandbox) verifyActiveExtensionLockdown() error {
+	s.mu.Lock()
+	exts := slices.Clone(s.boundExts)
+	hasHelpers := len(s.extHelpers) > 0
+	recvMsgFDs := slices.Clone(s.extRecvMsgFDs)
+	s.mu.Unlock()
+
+	for _, entry := range exts {
+		if entry.bound.NeedsHelperSpawn() {
+			return fmt.Errorf("gvx: extension %q requires helper spawn: %w", entry.name, ErrLockdownActive)
+		}
+		if !extensionLockdownGrantSatisfied(entry.bound.LockdownRequirements()) {
+			return fmt.Errorf("gvx: extension %q requires lockdown grants not present in active lockdown: %w", entry.name, ErrLockdownActive)
+		}
+	}
+	if hasHelpers {
+		return fmt.Errorf("gvx: extension helper processes were not included in active lockdown: %w", ErrLockdownActive)
+	}
+	if len(recvMsgFDs) > 0 && !extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: recvMsgFDs}) {
+		return fmt.Errorf("gvx: extension requires lockdown grants not present in active lockdown: %w", ErrLockdownActive)
+	}
+	return nil
 }
 
 func hostMappingAlignForPlatform(platName string) uint64 {
@@ -188,18 +292,23 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 			}
 		}
 
-		if alreadyLocked {
-			if bound.NeedsHelperSpawn() {
-				return fmt.Errorf("gvx: extension %q requires helper spawn: %w", extName, ErrLockdownActive)
-			}
-			if !extensionLockdownGrantSatisfied(reqs) {
-				return fmt.Errorf("gvx: extension %q requires lockdown grants not present in active lockdown: %w", extName, ErrLockdownActive)
-			}
-		}
-
 		for _, fd := range reqs.RecvMsgFDs {
 			if !slices.Contains(recvMsgFDs, fd) {
 				recvMsgFDs = append(recvMsgFDs, fd)
+			}
+		}
+		s.mu.Lock()
+		s.extRecvMsgFDs = slices.Clone(recvMsgFDs)
+		s.mu.Unlock()
+
+		if alreadyLocked || hostlockdown.IsLockedDown() {
+			alreadyLocked = true
+			// Synchronize with any in-flight applyHostLockdown so recorded
+			// process grants are visible before validating all opened extensions.
+			procLockdownMu.RLock()
+			procLockdownMu.RUnlock()
+			if err := s.verifyActiveExtensionLockdown(); err != nil {
+				return err
 			}
 		}
 		if bound.CheckpointPolicy() != CheckpointSupported {
@@ -214,7 +323,6 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 		}
 		s.extSysfsTopologies = allTopos
 	}
-	s.extRecvMsgFDs = recvMsgFDs
 	if s.shmImporter.HasImported() {
 		s.extCheckpointBlocked = true
 	}
