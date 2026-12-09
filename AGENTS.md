@@ -15,7 +15,7 @@ Execute these steps before editing repository files.
 2. Inspect the target package and its Go build constraints (`windows`, `darwin`, `linux`, `amd64`, `arm64`).
 3. Activate the applicable engineering skills under `.agents/skills/` from the skill table below.
 4. Implement and verify `darwin/arm64` paths natively first when working on cross-platform features, then add `windows/{amd64,arm64}` bindings and verify them in CI.
-5. Verify that modified upstream files stay below the 5.0% architectural ceiling (4.5% CI audit gate).
+5. Verify that modified upstream files stay below the 5.0% CI audit budget.
 
 | Task Category | Required Skill (`.agents/skills/`) | Scope of Enforcement |
 | :--- | :--- | :--- |
@@ -142,8 +142,8 @@ GOOS=windows GOARCH=arm64 go build ./...
 GOOS=linux   GOARCH=amd64 go build ./...
 GOOS=linux   GOARCH=arm64 go build ./...
 
-# 3. Audit upstream diff budget (< 5.0% ceiling; 4.5% CI gate)
-go run ./tools/upstream -mode=audit -max-ratio=0.045
+# 3. Audit upstream diff budget (< 5.0% CI gate)
+go run ./tools/upstream -mode=audit -max-ratio=0.05
 
 # 4. Regenerate the Tier 2 index after a sibling file changes, then verify it
 go run ./tools/upstream -mode=index

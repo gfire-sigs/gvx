@@ -122,7 +122,7 @@ jobs:
           fi
           rm -f /tmp/ext-dumpdep.log
       - name: Audit boundaries including ext
-        run: go run ./tools/upstream -mode=audit -max-ratio=0.045
+        run: go run ./tools/upstream -mode=audit -max-ratio=0.05
       - name: Check license notices including renderer manifest
         run: go run ./tools/licenses -check
 

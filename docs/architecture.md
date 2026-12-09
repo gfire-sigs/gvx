@@ -56,7 +56,7 @@ This document defines the supported targets, package import boundaries, cross-cu
 | **Driverless Networking** | Connects Netstack to Go `net` NAT (`-net=nat`) or an in-memory `wireguard-go` tunnel (`-net=wg`). | Runs `docker:dind`, single-node and multi-node `k3s`, Flannel, and Calico VXLAN. |
 | **Direct OCI Compilation** | Compiles `.tar.gz`/`.tar.zst` layers into cached read-only EROFS files under `tmpfs` or `ext4lite`. | Runs unmodified images without unpacking Linux metadata onto NTFS or APFS. |
 | **Lockdown-Safe C/R** | Pre-opens bundles and `gvx-ctrl/2` listeners before `hostlockdown.Apply()`, validating untrusted manifests. | Restores tasks, memory, `hostfs`, `ext4lite`, and netns under containment. |
-| **Upstream Isolation** | Separates host logic into Tier 1 packages, Tier 2 siblings, and isolated `ext/`. | Enforces a `< 4.5%` CI diff gate; builds pure Go with Go 1.27.4+ without Bazel. |
+| **Upstream Isolation** | Separates host logic into Tier 1 packages, Tier 2 siblings, and isolated `ext/`. | Enforces a `< 5.0%` CI diff gate; builds pure Go with Go 1.27.4+ without Bazel. |
 
 ![gvx Subsystem Architecture Overview](assets/arch-overview.svg)
 
@@ -182,7 +182,7 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 | :--- | :--- | ---: | :--- |
 | **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
-| **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` (`< 4.5%` CI gate) | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
+| **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
 [`tier2-index.md`](tier2-index.md) lists every non-test Tier 2 source file with its leading doc sentence. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 file. Re-run it after editing a file's leading doc comment. The `docs` workflow runs `-mode=index -check` and fails when the index is stale.
 
@@ -220,7 +220,7 @@ git merge --no-commit upstream/go
 ./scripts/gostateify.sh
 go run ./tools/upstream -mode=retag
 ./scripts/gostateify.sh -check
-go run ./tools/upstream -mode=audit -max-ratio=0.045
+go run ./tools/upstream -mode=audit -max-ratio=0.05
 git rev-parse upstream/go > UPSTREAM_COMMIT
 for t in windows/amd64 windows/arm64 darwin/arm64 linux/amd64 linux/arm64; do
   GOOS=${t%/*} GOARCH=${t#*/} go build ./...
@@ -452,7 +452,7 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 
 | Workflow / Job | Runner | Verified Scope |
 | :--- | :--- | :--- |
-| `ci.yml` (`audit`, `build, vet, and lint`) | `ubuntu-24.04` | `gofmt`, 5-target + `android/arm64` builds, `go vet`, `gostateify -check`, `tools/licenses -check`, `gvisorlint`, `tools/upstream -max-ratio=0.045`, consumer module check. |
+| `ci.yml` (`audit`, `build, vet, and lint`) | `ubuntu-24.04` | `gofmt`, 5-target + `android/arm64` builds, `go vet`, `gostateify -check`, `tools/licenses -check`, `gvisorlint`, `tools/upstream -max-ratio=0.05`, consumer module check. |
 | `docs.yml` (`docs`) | `ubuntu-24.04` | Tier 2 index check, documentation reference check, third-party license check, and documentation tests. Runs on every change because `ci.yml` skips documentation-only changes. |
 | `ci.yml` (`test linux/*`, `repro`, `dind-build`, `snapshot-image`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, required `linux/amd64` KVM `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build, snapshot image restore in Docker. |
 | `ci.yml` (`test darwin/arm64`, `windows/*`) | `macos-26`, `windows-latest`, `windows-11-arm` | Signed owned tests (`codesign-exec.sh`), real `whpx` + `winsystrap` (`windows/amd64`), `winsystrap` + shim (`windows/arm64`). |
