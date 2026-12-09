@@ -63,11 +63,14 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if hostlockdown.IsLockedDown() {
-		return nil, ErrLockdownActive
-	}
 	if spec.Path == "" {
 		return nil, fmt.Errorf("%w: helper spec path is empty", ErrInvalidConfig)
+	}
+
+	procLockdownMu.RLock()
+	defer procLockdownMu.RUnlock()
+	if hostlockdown.IsLockedDown() {
+		return nil, ErrLockdownActive
 	}
 
 	job, err := createHelperJob()
@@ -158,6 +161,7 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 		job:    job,
 		doneCh: make(chan struct{}),
 	}
+	registerLiveHelperProcess(hp)
 	go func(procHandle windows.Handle) {
 		_, waitErr := windows.WaitForSingleObject(procHandle, windows.INFINITE)
 		if waitErr != nil {
@@ -170,6 +174,7 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 				hp.waitErr = fmt.Errorf("helper %q exited with status %d", hp.name, code)
 			}
 		}
+		unregisterLiveHelperProcess(hp)
 		close(hp.doneCh)
 	}(pi.Process)
 	return hp, nil

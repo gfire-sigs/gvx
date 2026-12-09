@@ -20,7 +20,40 @@ import "z.gfire.dev/gvx/pkg/hostlockdown"
 
 // applyHostLockdown applies OS-native host containment on non-Linux hosts.
 func (s *Sandbox) applyHostLockdown() (hostlockdown.Status, error) {
-	return hostlockdown.Apply(s.lockdownOptions())
+	return s.applyHostLockdownWith(hostlockdown.Apply, hostlockdown.IsLockedDown, nil)
+}
+
+func (s *Sandbox) applyHostLockdownWith(
+	applyFn func(hostlockdown.Options) (hostlockdown.Status, error),
+	_ func() bool,
+	_ func() error,
+) (hostlockdown.Status, error) {
+	recvMsgFDs := s.snapshotExtRecvMsgFDs()
+	st, installedBySelf, err := func() (hostlockdown.Status, bool, error) {
+		procLockdownMu.Lock()
+		defer procLockdownMu.Unlock()
+
+		opts := s.lockdownOptions()
+		installed := false
+		opts.OnApplied = func() {
+			installed = true
+			recordProcessExtensionLockdown(recvMsgFDs)
+		}
+		st, err := applyFn(opts)
+		if err != nil {
+			return st, false, err
+		}
+		return st, installed, nil
+	}()
+	if err != nil {
+		return st, err
+	}
+	if !installedBySelf {
+		if err := s.verifyActiveExtensionLockdown(); err != nil {
+			return hostlockdown.Status{}, err
+		}
+	}
+	return st, nil
 }
 
 // syscallFilter is nil on Windows and macOS. Their lockdown does not use

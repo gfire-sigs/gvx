@@ -16,6 +16,10 @@
 
 package gvx
 
+func extensionTestSyscallFilter() func() error {
+	return nil
+}
+
 func applyExtensionTestLockdown() (bool, error) {
 	return false, nil
 }

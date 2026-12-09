@@ -376,10 +376,10 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | Host RAM bounds (`usage.Minimum/MaximumTotalMemoryBytes`, `tmpfs.totalHostMem`) | `usage`, `tmpfs`, `pkg/gvx` | Physical host RAM is constant; sandboxes override reported RAM via `SetReportedMemory`. |
 | Global `usage.MemoryAccounting` / `DirtyMemoryAccounting` | `usage` | `gvx` charges per-sandbox `MemoryFile.Accounting`; globals cover unused `gofer` paths only. |
 | `systrap` `sealedHoles`, dispatcher, thread budgets, `globalPool`, `seccompNotifyFDs`, `seccompNotifyBusy`, `sharedSystrap` | `platform/systrap`, `pkg/gvx` | Host address holes, FD ownership, listener fallback latch, and stub pool capped at compile time (`2` Android; `4..32` Linux). |
-| `kvm` `sharedKVMState`, `globalOnce`, `machinePool`, `deferredMmapEntries`, `sigsysHandlerOnce`, `procLockdownMu` | `platform/kvm`, `pkg/gvx` | Upstream Linux KVM keeps process-wide physical-map and machine-pool state; `gvx` tracks deferred `SYS_MMAP` trapping and lockdown serialization across sandboxes. |
+| `kvm` `sharedKVMState`, `globalOnce`, `machinePool`, `deferredMmapEntries`, `sigsysHandlerOnce` | `platform/kvm`, `pkg/gvx` | Upstream Linux KVM keeps process-wide physical-map and machine-pool state; `gvx` tracks deferred `SYS_MMAP` trapping across sandboxes. |
 | `hvf` shared VM (`vmGlobal`) | `platform/hvf` | XNU permits one VM per process; platforms reference-count it with separate page tables. |
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
-| Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `extLockdownRecvMsgFD`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown (`ErrLockdownActive` on incompatible spawns), or `CapDebug` logging. |
+| Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), or `CapDebug` logging. |
 | Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
 | Per-Sandbox Owned State | Owning Key |

@@ -133,6 +133,12 @@ type Options struct {
 	// package must not import. The function must install the program on every
 	// thread of the process.
 	InstallSyscallFilter func() error
+
+	// OnApplied runs once inside the winning Apply call after OS containment
+	// succeeds and before IsLockedDown transitions to true. It runs under the
+	// internal lockdown mutex and must not call Apply. Later idempotent Apply
+	// calls do not invoke it.
+	OnApplied func()
 }
 
 // Status reports the containment primitives enforced by Apply. Apply sets a
@@ -224,6 +230,9 @@ func Apply(opts Options) (Status, error) {
 		allowedBindAddrs.Store(&copied)
 	} else {
 		allowedBindAddrs.Store(nil)
+	}
+	if opts.OnApplied != nil {
+		opts.OnApplied()
 	}
 	lockedDownFlag.Store(true)
 	return st, nil

@@ -55,53 +55,57 @@ func applyHostfsTestLockdownOpts(opts hostlockdown.Options) (hostlockdown.Status
 	return hostlockdown.Apply(opts)
 }
 
+func extensionTestSyscallFilter() func() error {
+	return func() error {
+		const runtimeThread = unix.CLONE_VM |
+			unix.CLONE_FS |
+			unix.CLONE_FILES |
+			unix.CLONE_SIGHAND |
+			unix.CLONE_SYSVSEM |
+			unix.CLONE_THREAD
+		const libcThread = runtimeThread |
+			unix.CLONE_SETTLS |
+			unix.CLONE_PARENT_SETTID |
+			unix.CLONE_CHILD_CLEARTID
+		rejected := seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+			unix.SYS_EXECVE:   seccomp.MatchAll{},
+			unix.SYS_EXECVEAT: seccomp.MatchAll{},
+			unix.SYS_CLONE:    seccomp.MatchAll{},
+			unix.SYS_SOCKET:   seccomp.MatchAll{},
+			unix.SYS_OPENAT:   seccomp.MatchAll{},
+		})
+		sets := []seccomp.RuleSet{
+			{
+				Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+					unix.SYS_CLONE: seccomp.Or{
+						seccomp.PerArg{seccomp.EqualTo(runtimeThread)},
+						seccomp.PerArg{seccomp.EqualTo(runtimeThread | unix.CLONE_SETTLS)},
+						seccomp.PerArg{seccomp.EqualTo(libcThread)},
+						seccomp.PerArg{seccomp.EqualTo(libcThread | unix.CLONE_DETACHED)},
+					},
+				}),
+				Action: seccomp.Allow,
+			},
+			{
+				Rules:  rejected,
+				Action: seccomp.ReturnError.Code(uint16(unix.EPERM)),
+			},
+		}
+		program := &seccomp.Program{
+			RuleSets: sets,
+			Options:  seccomp.ProgramOptions{DefaultAction: seccomp.Allow},
+		}
+		return program.Install(nil)
+	}
+}
+
 // applyExtensionTestLockdown applies real Linux Landlock and seccomp lockdown
 // (blocking execve, execveat, non-thread clone, openat, and socket with EPERM)
 // while keeping DefaultAction Allow so the Go -race test runtime does not die
 // with SIGSYS during post-lockdown test assertions and teardown.
 func applyExtensionTestLockdown() (bool, error) {
 	_, err := hostlockdown.Apply(hostlockdown.Options{
-		InstallSyscallFilter: func() error {
-			const runtimeThread = unix.CLONE_VM |
-				unix.CLONE_FS |
-				unix.CLONE_FILES |
-				unix.CLONE_SIGHAND |
-				unix.CLONE_SYSVSEM |
-				unix.CLONE_THREAD
-			const libcThread = runtimeThread |
-				unix.CLONE_SETTLS |
-				unix.CLONE_PARENT_SETTID |
-				unix.CLONE_CHILD_CLEARTID
-			rejected := seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-				unix.SYS_EXECVE:   seccomp.MatchAll{},
-				unix.SYS_EXECVEAT: seccomp.MatchAll{},
-				unix.SYS_CLONE:    seccomp.MatchAll{},
-				unix.SYS_SOCKET:   seccomp.MatchAll{},
-				unix.SYS_OPENAT:   seccomp.MatchAll{},
-			})
-			sets := []seccomp.RuleSet{
-				{
-					Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-						unix.SYS_CLONE: seccomp.Or{
-							seccomp.PerArg{seccomp.EqualTo(runtimeThread)},
-							seccomp.PerArg{seccomp.EqualTo(runtimeThread | unix.CLONE_SETTLS)},
-							seccomp.PerArg{seccomp.EqualTo(libcThread)},
-							seccomp.PerArg{seccomp.EqualTo(libcThread | unix.CLONE_DETACHED)},
-						},
-					}),
-					Action: seccomp.Allow,
-				},
-				{
-					Rules:  rejected,
-					Action: seccomp.ReturnError.Code(uint16(unix.EPERM)),
-				},
-			}
-			program := &seccomp.Program{
-				RuleSets: sets,
-				Options:  seccomp.ProgramOptions{DefaultAction: seccomp.Allow},
-			}
-			return program.Install(nil)
-		},
+		InstallSyscallFilter: extensionTestSyscallFilter(),
 	})
 	return true, err
 }

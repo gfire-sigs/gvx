@@ -346,11 +346,14 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 		if err != nil {
 			return cleanup(fmt.Errorf("gvx: apply host lockdown: %w", err))
 		}
-		recordProcessExtensionLockdown(sb.extRecvMsgFDs)
 		sb.lockdown = st
 		installHostLockdownBridges()
 		if tb, ok := sb.plat.(interface{ SetThreadInit(func() error) }); ok {
 			tb.SetThreadInit(hostlockdown.BindThread)
+		}
+	} else if sb.hasExtensionLockdownState() && isProcessLockedDownSynced() {
+		if extErr := sb.verifyActiveExtensionLockdown(); extErr != nil {
+			return cleanup(extErr)
 		}
 	}
 
