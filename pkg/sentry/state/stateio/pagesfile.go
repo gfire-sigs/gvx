@@ -23,8 +23,11 @@ const (
 	pagesFileFDMaxReads             = 12
 	pagesFileFDMinReads             = 4
 	pagesFileFDDefaultMaxWriteBytes = 256 << 10
-	pagesFileFDDefaultMaxWrites     = 128
 )
+
+// PagesFileFDDefaultMaxWrites is the `maxParallel` of
+// `NewPagesFileFDWriterDefault`.
+const PagesFileFDDefaultMaxWrites = 128
 
 // NewPagesFileFDReader returns a FDReader that reads a pages file from the
 // given host file descriptor. It takes ownership of the file descriptor.
@@ -58,12 +61,13 @@ func NewPagesFileFDReaderDefault(fd int32, cpus int) *FDReader {
 }
 
 // NewPagesFileFDWriter returns a FDWriter that writes a pages file to the
-// given host file descriptor. It takes ownership of the file descriptor.
+// given host file descriptor. It takes ownership of the file descriptor, even
+// if it returns an error. See `NewFDWriter`.
 //
 // Preconditions:
 // - hostarch.PageSize <= maxWriteBytes <= linux.MAX_RW_COUNT.
 // - maxParallel > 0.
-func NewPagesFileFDWriter(fd int32, maxWriteBytes uint64, maxParallel int) *FDWriter {
+func NewPagesFileFDWriter(fd int32, maxWriteBytes uint64, maxParallel int) (*FDWriter, error) {
 	// Provision one range per page of maxWriteBytes, since this is the maximum
 	// number of ranges that async page saving will use.
 	return NewFDWriter(fd, maxWriteBytes, int(maxWriteBytes>>hostarch.PageShift), maxParallel)
@@ -71,7 +75,8 @@ func NewPagesFileFDWriter(fd int32, maxWriteBytes uint64, maxParallel int) *FDWr
 
 // NewPagesFileFDWriterDefault returns a FDWriter that writes to the given host
 // file descriptor, using defaults for MaxWriteBytes and MaxParallel. It takes
-// ownership of the file descriptor.
-func NewPagesFileFDWriterDefault(fd int32) *FDWriter {
-	return NewPagesFileFDWriter(fd, pagesFileFDDefaultMaxWriteBytes, pagesFileFDDefaultMaxWrites)
+// ownership of the file descriptor, even if it returns an error. See
+// `NewFDWriter`.
+func NewPagesFileFDWriterDefault(fd int32) (*FDWriter, error) {
+	return NewPagesFileFDWriter(fd, pagesFileFDDefaultMaxWriteBytes, PagesFileFDDefaultMaxWrites)
 }

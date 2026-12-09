@@ -96,7 +96,7 @@ func (*FSCheckpoint) Usage() string {
 func (c *FSCheckpoint) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.imagePath, "image-path", "", "directory path to saved filesystem checkpoint")
 	f.BoolVar(&c.leaveRunning, "leave-running", false, "if true, resume containers after checkpointing; if false, containers exit with status 0 after checkpointing")
-	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint files")
+	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint files. Needs a sandbox that started with the runsc flag --checkpointable=directio.")
 	f.Var(&c.paths, "path", `path inside the container to save to the checkpoint (can be repeated). Format: [<prefix>=][<container_id>:]<path>. Without <prefix>, the files are written unprefixed; otherwise as <prefix>_*, or into a <prefix>/ subdirectory if <prefix> ends with "/". Paths containing "=" require an explicit prefix. The special path value "all-tmpfs" saves all tmpfs mounts from the OCI spec that are disk-backed. Defaults to "/" if not specified.`)
 }
 

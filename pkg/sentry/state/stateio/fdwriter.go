@@ -15,6 +15,7 @@
 package stateio
 
 import (
+	"errors"
 	"io"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -25,6 +26,19 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/hostfd"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 )
+
+// directWrites is true if `NewFDWriter` accepts `O_DIRECT` file descriptors.
+var directWrites bool
+
+// SetDirectWrites sets whether `NewFDWriter` accepts `O_DIRECT` file
+// descriptors.
+// `FDWriter` writes to them through Linux AIO.
+//
+// Preconditions:
+// - No call to `NewFDWriter` is in progress.
+func SetDirectWrites(allowed bool) {
+	directWrites = allowed
+}
 
 // FDWriter implements AsyncWriter for a host file descriptor.
 type FDWriter struct {
@@ -68,7 +82,10 @@ type fdWrite struct {
 }
 
 // NewFDWriter returns an FDWriter that writes to the given host file
-// descriptor. It takes ownership of the file descriptor.
+// descriptor. It takes ownership of the file descriptor, even if it returns an
+// error.
+//
+// Fails if `fd` is `O_DIRECT` and `SetDirectWrites(true)` was not called.
 //
 // Note that FDWriter.MaxWriteBytes()/MaxRanges() may be less than
 // maxWriteBytes/maxRanges respectively, due to implementation constraints.
@@ -78,7 +95,7 @@ type fdWrite struct {
 // - maxWriteBytes > 0.
 // - maxRanges > 0.
 // - maxParallel > 0.
-func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) *FDWriter {
+func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) (*FDWriter, error) {
 	if maxWriteBytes <= 0 {
 		panic("invalid maxWriteBytes")
 	}
@@ -95,6 +112,10 @@ func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) *FD
 		// leave direct false
 	} else {
 		direct = (statusFlags & unix.O_DIRECT) != 0
+	}
+	if direct && !directWrites {
+		_ = unix.Close(int(fd))
+		return nil, errors.New("cannot write to an O_DIRECT file: the sandbox did not start with --checkpointable=directio")
 	}
 
 	var q aio.Queue
@@ -134,7 +155,7 @@ func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) *FD
 		q:             q,
 		inflight:      make([]fdWrite, maxParallel),
 		cs:            make([]aio.Completion, 0, maxParallel),
-	}
+	}, nil
 }
 
 // Close implements AsyncWriter.Close.

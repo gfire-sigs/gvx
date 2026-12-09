@@ -145,6 +145,11 @@ func Filters(enabledCaps nvconf.DriverCaps) seccomp.SyscallRules {
 	ioctlRules = append(ioctlRules, uvmIoctlFilters(enabledCaps)...)
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		unix.SYS_IOCTL: seccomp.Or(ioctlRules),
+		unix.SYS_MADVISE: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.MADV_POPULATE_READ),
+		},
 		unix.SYS_MMAP: seccomp.PerArg{
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},

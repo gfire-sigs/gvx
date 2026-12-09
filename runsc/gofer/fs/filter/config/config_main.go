@@ -48,16 +48,17 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		},
 		seccomp.PerArg{
 			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.F_SETFL),
-		},
-		seccomp.PerArg{
-			seccomp.AnyValue{},
 			seccomp.EqualTo(unix.F_GETFD),
 		},
 		// Used by flipcall.PacketWindowAllocator.Init().
 		seccomp.PerArg{
 			seccomp.AnyValue{},
 			seccomp.EqualTo(unix.F_ADD_SEALS),
+		},
+		seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.F_SETFL),
+			seccomp.BitsAllowlist(linux.O_ACCMODE | linux.O_NONBLOCK | linux.O_LARGEFILE | linux.O_NOFOLLOW | linux.O_PATH),
 		},
 	},
 	unix.SYS_STATX: seccomp.PerArg{
@@ -111,7 +112,12 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 	unix.SYS_LREMOVEXATTR: seccomp.MatchAll{},
 	unix.SYS_LSETXATTR:    seccomp.MatchAll{},
 	unix.SYS_LSEEK:        seccomp.MatchAll{},
-	unix.SYS_MADVISE:      seccomp.MatchAll{},
+	unix.SYS_MADVISE: seccomp.Or{
+		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_DONTNEED)},
+		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_FREE)},
+		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_HUGEPAGE)},
+		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_NOHUGEPAGE)},
+	},
 	unix.SYS_MEMFD_CREATE: seccomp.MatchAll{}, // Used by flipcall.PacketWindowAllocator.Init().
 	unix.SYS_MMAP: seccomp.Or{
 		seccomp.PerArg{

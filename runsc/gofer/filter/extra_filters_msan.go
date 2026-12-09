@@ -26,6 +26,7 @@ import (
 func InstrumentationFilters() seccomp.SyscallRules {
 	log.Warningf("*** SECCOMP WARNING: MSAN is enabled: syscall filters less restrictive!")
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+		unix.SYS_MADVISE:           seccomp.MatchAll{},
 		unix.SYS_SCHED_GETAFFINITY: seccomp.MatchAll{},
 		unix.SYS_SET_ROBUST_LIST:   seccomp.MatchAll{},
 	})
