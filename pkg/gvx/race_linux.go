@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux && !race
+//go:build linux && race
 
 package gvx
 
-const raceDetectorEnabled = false
+// raceDetectorEnabled reports a build with the race detector (-race).
+const raceDetectorEnabled = true

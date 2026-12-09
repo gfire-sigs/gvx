@@ -62,7 +62,7 @@ This document defines the supported targets, package import boundaries, cross-cu
 
 ### 1.1 Supported Host Targets
 
-Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and macOS. On Windows, `--backend=auto` fails closed without `whpx` unless `-allow-unconfined-systrap` opts into `systrap`. Untrusted Windows guests require `whpx`, and guest architectures must match the host CPU. On Linux and Android, `--backend=auto` selects `systrap`; pass `--backend=kvm` on 4 KiB Linux with usable `/dev/kvm` to select `kvm`.
+Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and macOS. On Windows, `--backend=auto` fails closed without `whpx` unless `-allow-unconfined-systrap` opts into `systrap`. Untrusted Windows guests require `whpx`, and guest architectures must match the host CPU. On Linux and Android, `--backend=auto` selects `systrap`; pass `--backend=kvm` on 4 KiB Linux with usable `/dev/kvm` to select `kvm`. A `-race` build rejects `kvm` with `ErrPlatformUnavailable`, because the race detector instruments guest ring-0 code.
 
 `darwinsystrap` was removed because macOS forces 16 KiB user mappings and reserves a 4 GiB `PAGEZERO`, blocking 4 KiB segments and non-PIE binaries. Intel Macs (`darwin/amd64`) and Rosetta 2 are unsupported.
 
