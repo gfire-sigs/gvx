@@ -87,7 +87,7 @@ func adapterDNSConfig() (hostDNSConfig, error) {
 				continue
 			}
 			addr = addr.Unmap()
-			if addr.IsUnspecified() || isSiteLocalDNSPlaceholder(addr) {
+			if addr.IsUnspecified() || isIPv4ThisNetwork(addr) || isIPv4LimitedBroadcast(addr) || isSiteLocalDNSPlaceholder(addr) {
 				continue
 			}
 			if addr.Is6() && addr.IsLinkLocalUnicast() {

@@ -687,10 +687,10 @@ func (r dnsRelay) lookupHookAddrs(ctx context.Context, qname string) (addrs []ne
 }
 
 // isBlockedHostAddr reports whether addr targets a host loopback, unspecified,
-// private, link-local, multicast, guest, or gateway address that IsolateLAN
-// forbids reaching.
+// this-network, broadcast, private, link-local, multicast, zoned, guest, or
+// gateway address that IsolateLAN forbids reaching.
 func isBlockedHostAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	ip := addr.Unmap()
@@ -698,9 +698,10 @@ func isBlockedHostAddr(addr netip.Addr) bool {
 		ip == dnsGuestAddr ||
 		ip.IsLoopback() ||
 		ip.IsUnspecified() ||
+		isIPv4ThisNetwork(ip) ||
+		isIPv4LimitedBroadcast(ip) ||
 		ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
 		ip.IsMulticast()
 }
 
@@ -764,15 +765,21 @@ func (r dnsRelay) queryUpstream(ctx context.Context, dial func(context.Context, 
 	if network == "tcp" {
 		proto = header.TCPProtocolNumber
 	}
+	target, err := netip.ParseAddrPort(server)
+	if err != nil || target.Port() == 0 {
+		return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: invalid numeric DNS target %q", server)
+	}
+	if target.Addr().Is4In6() && target.Addr().Zone() != "" {
+		return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: disallowed DNS target %q", server)
+	}
+	addr := target.Addr().Unmap()
+	bare := addr.WithZone("")
+	if bare.IsUnspecified() || isIPv4ThisNetwork(bare) || isIPv4LimitedBroadcast(bare) {
+		return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: disallowed DNS target %q", server)
+	}
+	target = netip.AddrPortFrom(addr, target.Port())
+	server = target.String()
 	if r.policy != nil || (proto == header.TCPProtocolNumber && r.controlTCPAddr.IsValid()) {
-		target, err := netip.ParseAddrPort(server)
-		if err != nil || target.Port() == 0 {
-			return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: invalid numeric DNS target %q", server)
-		}
-		target = netip.AddrPortFrom(target.Addr().Unmap(), target.Port())
-		if target.Addr().IsUnspecified() {
-			return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: unspecified DNS target %q", server)
-		}
 		if !allowsNATHostDial(proto, target, r.policy, r.controlTCPAddr) {
 			return dnsReply{}, dnsmessage.Header{}, errNATOutboundDenied
 		}
@@ -786,7 +793,6 @@ func (r dnsRelay) queryUpstream(ctx context.Context, dial func(context.Context, 
 			}
 			reply.upstreamCtx = ctx
 		}
-		server = target.String()
 	}
 	wire, hdr, err := r.exchangeUpstream(ctx, dial, network, server, req, guestTxID, wantQ, sent)
 	if err == nil {

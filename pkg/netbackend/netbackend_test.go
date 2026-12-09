@@ -22,12 +22,16 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
+	"z.gfire.dev/gvx/pkg/tcpip/checksum"
+	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 )
 
@@ -307,5 +311,310 @@ func TestNATVirtualDNSRelayUDPAndTCP(t *testing.T) {
 	gotTCPIP := netip.AddrFrom4([4]byte{tcpResp[len(tcpResp)-4], tcpResp[len(tcpResp)-3], tcpResp[len(tcpResp)-2], tcpResp[len(tcpResp)-1]})
 	if gotTCPIP != netip.MustParseAddr("198.51.100.42") {
 		t.Fatalf("resolved TCP DNS IP = %s, want 198.51.100.42", gotTCPIP)
+	}
+}
+
+func TestNATResolveOutboundTargetRejectsSpecialAddresses(t *testing.T) {
+	alwaysBlocked := []string{
+		"0.0.0.0",
+		"0.0.0.1",
+		"0.123.45.67",
+		"0.255.255.255",
+		"::ffff:0.0.0.1",
+		"::ffff:0.255.255.255",
+		"255.255.255.255",
+		"::ffff:255.255.255.255",
+		"fe80::1%eth0",
+		"2001:db8::1%eth0",
+		"::ffff:1.1.1.1%eth0",
+		"::ffff:10.0.2.2%eth0",
+	}
+	for _, isolateLAN := range []bool{false, true} {
+		nf := &NATForwarder{cfg: NATConfig{IsolateLAN: isolateLAN}}
+		for _, ipStr := range alwaysBlocked {
+			ip := netip.MustParseAddr(ipStr)
+			if _, err := nf.ResolveOutboundTarget(ip, 443); err == nil {
+				t.Errorf("ResolveOutboundTarget(%s, 443) with IsolateLAN=%v succeeded, want error", ipStr, isolateLAN)
+			}
+			if _, err := nf.resolveOutboundTarget(header.UDPProtocolNumber, ip, 53); err == nil {
+				t.Errorf("resolveOutboundTarget(UDP, %s, 53) with IsolateLAN=%v succeeded, want error", ipStr, isolateLAN)
+			}
+			if _, err := nf.resolveOutboundTarget(0, ip, 0); err == nil {
+				t.Errorf("resolveOutboundTarget(proto=0, %s, 0) with IsolateLAN=%v succeeded, want error", ipStr, isolateLAN)
+			}
+		}
+
+		// IP-only proto=0 lookups keep public ICMP destinations allowed.
+		for _, ipStr := range []string{"1.1.1.1", "2606:4700:4700::1111"} {
+			ip := netip.MustParseAddr(ipStr)
+			got, err := nf.resolveOutboundTarget(0, ip, 0)
+			if err != nil {
+				t.Errorf("resolveOutboundTarget(proto=0, %s, 0) with IsolateLAN=%v failed: %v", ipStr, isolateLAN, err)
+			} else if got != netip.AddrPortFrom(ip, 0) {
+				t.Errorf("resolveOutboundTarget(proto=0, %s, 0) = %v, want %v", ipStr, got, netip.AddrPortFrom(ip, 0))
+			}
+		}
+	}
+
+	// Verify the IsolateLAN false vs true differential matrix for gateway and multicast.
+	nfOpen := &NATForwarder{cfg: NATConfig{IsolateLAN: false}}
+	nfIsolated := &NATForwarder{cfg: NATConfig{IsolateLAN: true}}
+
+	gw := netip.MustParseAddr(HostGatewayIPv4)
+	if got, err := nfOpen.ResolveOutboundTarget(gw, 8080); err != nil || got != "127.0.0.1:8080" {
+		t.Errorf("open ResolveOutboundTarget(gateway, 8080) = (%q, %v), want 127.0.0.1:8080", got, err)
+	}
+	if got, err := nfOpen.resolveOutboundTarget(header.UDPProtocolNumber, gw, 8080); err != nil || got != netip.MustParseAddrPort("127.0.0.1:8080") {
+		t.Errorf("open resolveOutboundTarget(UDP, gateway, 8080) = (%v, %v), want 127.0.0.1:8080", got, err)
+	}
+	if got, err := nfOpen.resolveOutboundTarget(0, gw, 0); err != nil || got != netip.MustParseAddrPort("127.0.0.1:0") {
+		t.Errorf("open resolveOutboundTarget(proto=0, gateway, 0) = (%v, %v), want 127.0.0.1:0", got, err)
+	}
+	if _, err := nfIsolated.ResolveOutboundTarget(gw, 8080); err == nil {
+		t.Error("isolated ResolveOutboundTarget(gateway, 8080) succeeded, want error")
+	}
+	if _, err := nfIsolated.resolveOutboundTarget(header.UDPProtocolNumber, gw, 8080); err == nil {
+		t.Error("isolated resolveOutboundTarget(UDP, gateway, 8080) succeeded, want error")
+	}
+	if _, err := nfIsolated.resolveOutboundTarget(0, gw, 0); err == nil {
+		t.Error("isolated resolveOutboundTarget(proto=0, gateway, 0) succeeded, want error")
+	}
+
+	// IsolateLAN rejects multicast destinations while non-isolated mode allows them.
+	multicast := []string{"239.255.255.250", "::ffff:239.255.255.250", "ff05::2", "ff01::1"}
+	for _, ipStr := range multicast {
+		ip := netip.MustParseAddr(ipStr)
+		if _, err := nfOpen.ResolveOutboundTarget(ip, 1900); err != nil {
+			t.Errorf("open ResolveOutboundTarget(%s, 1900) failed: %v", ipStr, err)
+		}
+		if _, err := nfOpen.resolveOutboundTarget(header.UDPProtocolNumber, ip, 1900); err != nil {
+			t.Errorf("open resolveOutboundTarget(UDP, %s, 1900) failed: %v", ipStr, err)
+		}
+		if _, err := nfOpen.resolveOutboundTarget(0, ip, 0); err != nil {
+			t.Errorf("open resolveOutboundTarget(proto=0, %s, 0) failed: %v", ipStr, err)
+		}
+		if _, err := nfIsolated.ResolveOutboundTarget(ip, 1900); err == nil {
+			t.Errorf("isolated ResolveOutboundTarget(%s, 1900) succeeded, want error", ipStr)
+		}
+		if _, err := nfIsolated.resolveOutboundTarget(header.UDPProtocolNumber, ip, 1900); err == nil {
+			t.Errorf("isolated resolveOutboundTarget(UDP, %s, 1900) succeeded, want error", ipStr)
+		}
+		if _, err := nfIsolated.resolveOutboundTarget(0, ip, 0); err == nil {
+			t.Errorf("isolated resolveOutboundTarget(proto=0, %s, 0) succeeded, want error", ipStr)
+		}
+	}
+
+	// isBlockedHostAddr matches the special addresses that resolveOutboundTarget rejects.
+	for _, ipStr := range append(append([]string(nil), alwaysBlocked...), multicast...) {
+		if !isBlockedHostAddr(netip.MustParseAddr(ipStr)) {
+			t.Errorf("isBlockedHostAddr(%s) = false, want true", ipStr)
+		}
+	}
+	for _, ipStr := range []string{"1.1.1.1", "::ffff:1.1.1.1", "2606:4700:4700::1111"} {
+		if isBlockedHostAddr(netip.MustParseAddr(ipStr)) {
+			t.Errorf("isBlockedHostAddr(%s) = true, want false", ipStr)
+		}
+	}
+}
+
+func TestNATResolveOutboundTargetRejectsPortZeroWithPolicy(t *testing.T) {
+	ctrlAddr := netip.MustParseAddrPort("127.0.0.1:7401")
+	compiled := compileNATPolicyForTest(t, NATPolicyConfig{
+		Egress:  NATPolicyDirectionConfig{Default: "allow"},
+		Ingress: NATPolicyDirectionConfig{Default: "allow"},
+	})
+	policy := NewNATPolicy(compiled, ctrlAddr)
+	t.Cleanup(policy.Close)
+
+	forwarders := []struct {
+		name string
+		nf   *NATForwarder
+	}{
+		{"no-policy", &NATForwarder{}},
+		{"policy-with-control", &NATForwarder{cfg: NATConfig{Policy: policy}}},
+		{"standalone-control", &NATForwarder{cfg: NATConfig{ControlTCPAddr: ctrlAddr}}},
+		{"isolated-with-policy", &NATForwarder{cfg: NATConfig{IsolateLAN: true, Policy: policy}}},
+	}
+	for _, tc := range forwarders {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, ipStr := range []string{"1.1.1.1", HostGatewayIPv4, "::ffff:1.1.1.1"} {
+				ip := netip.MustParseAddr(ipStr)
+				if _, err := tc.nf.ResolveOutboundTarget(ip, 0); err == nil {
+					t.Errorf("ResolveOutboundTarget(%s, 0) succeeded, want error", ipStr)
+				}
+				if _, err := tc.nf.resolveOutboundTarget(header.UDPProtocolNumber, ip, 0); err == nil {
+					t.Errorf("resolveOutboundTarget(UDP, %s, 0) succeeded, want error", ipStr)
+				}
+			}
+			if tc.name != "no-policy" {
+				if _, err := tc.nf.ResolveOutboundTarget(netip.MustParseAddr(HostGatewayIPv4), ctrlAddr.Port()); err == nil {
+					t.Errorf("ResolveOutboundTarget(gateway, %d) reached control listener", ctrlAddr.Port())
+				}
+			}
+		})
+	}
+
+	// allowsNATHostDial rejects port 0 and invalid targets for TCP and UDP.
+	for _, target := range []netip.AddrPort{
+		{},
+		netip.MustParseAddrPort("127.0.0.1:0"),
+		netip.MustParseAddrPort("1.1.1.1:0"),
+	} {
+		if allowsNATHostDial(header.TCPProtocolNumber, target, policy, ctrlAddr) {
+			t.Errorf("allowsNATHostDial(TCP, %v, policy) = true, want false", target)
+		}
+		if allowsNATHostDial(header.UDPProtocolNumber, target, policy, ctrlAddr) {
+			t.Errorf("allowsNATHostDial(UDP, %v, policy) = true, want false", target)
+		}
+	}
+	if allowsNATHostDial(0, netip.AddrPort{}, policy, ctrlAddr) {
+		t.Error("allowsNATHostDial(proto=0, invalid) = true, want false")
+	}
+	if !allowsNATHostDial(0, netip.MustParseAddrPort("1.1.1.1:0"), policy, ctrlAddr) {
+		t.Error("allowsNATHostDial(proto=0, 1.1.1.1:0) = false, want true")
+	}
+}
+
+func TestNATForwarderLivePacketsBlockSpecialTargetsAndPortZero(t *testing.T) {
+	t.Run("tcp", func(t *testing.T) {
+		var mu sync.Mutex
+		var dialed []string
+		s, nf, err := NewNATStack(NATConfig{
+			IsolateLAN: true,
+			DNSServers: []string{"192.0.2.53:53"},
+			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				mu.Lock()
+				dialed = append(dialed, addr)
+				mu.Unlock()
+				return nil, net.ErrClosed
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewNATStack: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = nf.Close()
+			s.Close()
+		})
+
+		blocked := []struct {
+			ip   [4]byte
+			port uint16
+		}{
+			{[4]byte{0, 0, 0, 1}, 80},
+			{[4]byte{255, 255, 255, 255}, 80},
+			{[4]byte{239, 255, 255, 250}, 1900},
+			{[4]byte{1, 1, 1, 1}, 0},
+			{[4]byte{10, 0, 2, 2}, 0},
+		}
+		for _, dst := range blocked {
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			conn, dialErr := gonet.DialContextTCP(ctx, s, tcpip.FullAddress{
+				Addr: tcpip.AddrFrom4(dst.ip),
+				Port: dst.port,
+			}, ipv4.ProtocolNumber)
+			cancel()
+			if dialErr == nil {
+				_ = conn.Close()
+				t.Fatalf("guest TCP dial to %v:%d succeeded, want failure", dst.ip, dst.port)
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+		conn, _ := gonet.DialContextTCP(ctx, s, tcpip.FullAddress{
+			Addr: tcpip.AddrFrom4([4]byte{198, 51, 100, 1}),
+			Port: 80,
+		}, ipv4.ProtocolNumber)
+		cancel()
+		if conn != nil {
+			_ = conn.Close()
+		}
+
+		mu.Lock()
+		got := slices.Clone(dialed)
+		mu.Unlock()
+		if !slices.Equal(got, []string{"198.51.100.1:80"}) {
+			t.Fatalf("TCP dialed targets = %v, want [198.51.100.1:80]", got)
+		}
+	})
+
+	t.Run("udp", func(t *testing.T) {
+		var mu sync.Mutex
+		var dialed []string
+		f := natPacketFamilies()[0]
+		s, _ := newNATPacketTestStack(t, f, NATConfig{
+			IsolateLAN: true,
+			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				mu.Lock()
+				dialed = append(dialed, addr)
+				mu.Unlock()
+				return nil, net.ErrClosed
+			},
+		})
+		cases := []struct {
+			dst  tcpip.Address
+			port uint16
+		}{
+			{tcpip.AddrFrom4([4]byte{0, 0, 0, 1}), 53},
+			{tcpip.AddrFrom4([4]byte{255, 255, 255, 255}), 53},
+			{tcpip.AddrFrom4([4]byte{239, 255, 255, 250}), 1900},
+			{tcpip.AddrFrom4([4]byte{1, 1, 1, 1}), 0},
+			{hostGatewayAddr, 0},
+			{tcpip.AddrFrom4([4]byte{198, 51, 100, 1}), 5353},
+		}
+		for _, tc := range cases {
+			udp := natTestUDP(f.guest, tc.dst, 40001, tc.port, "payload")
+			f.send(t, s, Eth0NICID, f.packet(f.guest, tc.dst, header.UDPProtocolNumber, udp, 0, false))
+		}
+		mu.Lock()
+		got := slices.Clone(dialed)
+		mu.Unlock()
+		if !slices.Equal(got, []string{"198.51.100.1:5353"}) {
+			t.Fatalf("UDP dialed targets = %v, want [198.51.100.1:5353]", got)
+		}
+	})
+
+	for _, withPolicy := range []bool{false, true} {
+		name := "icmp-no-policy"
+		if withPolicy {
+			name = "icmp-with-policy"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := natPacketFamilies()[0]
+			cfg := NATConfig{IsolateLAN: true}
+			if withPolicy {
+				compiled := compileNATPolicyForTest(t, NATPolicyConfig{
+					Egress:  NATPolicyDirectionConfig{Default: "allow"},
+					Ingress: NATPolicyDirectionConfig{Default: "allow"},
+				})
+				p := NewNATPolicy(compiled, netip.AddrPort{})
+				t.Cleanup(p.Close)
+				cfg.Policy = p
+			}
+			s, nf := newNATPacketTestStack(t, f, cfg)
+			buildEcho := func() []byte {
+				p := make([]byte, header.ICMPv4MinimumSize+4)
+				icmp := header.ICMPv4(p)
+				icmp.SetType(header.ICMPv4Echo)
+				icmp.SetChecksum(^checksum.Checksum(p, 0))
+				return p
+			}
+			for _, dst := range [][4]byte{
+				{0, 0, 0, 1},
+				{255, 255, 255, 255},
+				{239, 255, 255, 250},
+			} {
+				addr := tcpip.AddrFrom4(dst)
+				f.send(t, s, Eth0NICID, f.packet(f.guest, addr, header.ICMPv4ProtocolNumber, buildEcho(), 0, false))
+			}
+			if got := nf.stack.Stats().ICMP.V4.PacketsReceived.EchoRequest.Value(); got != 0 {
+				t.Fatalf("blocked ICMP echo requests delivered = %d, want 0", got)
+			}
+			pub := tcpip.AddrFrom4([4]byte{198, 51, 100, 1})
+			f.send(t, s, Eth0NICID, f.packet(f.guest, pub, header.ICMPv4ProtocolNumber, buildEcho(), 0, false))
+			if got := nf.stack.Stats().ICMP.V4.PacketsReceived.EchoRequest.Value(); got != 1 {
+				t.Fatalf("public ICMP echo requests delivered = %d, want 1", got)
+			}
+		})
 	}
 }
