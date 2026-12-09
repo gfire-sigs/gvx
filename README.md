@@ -137,7 +137,29 @@ For full container orchestration workflows, see the [Docker Engine (`docker:dind
 
 Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, `kvm`, and `systrap`. `hvf` targets Apple Silicon, `whpx` targets Windows, `kvm` targets 4 KiB Linux (`--backend=kvm`), and `systrap` is the default on Linux and Android (opt-in on Windows). Pass `--backend` to select an engine and `--platform linux/ARCH` to select image architecture.
 
-![Overview of the gvx Sandbox Architecture](docs/assets/overview.svg)
+```mermaid
+flowchart TD
+    caller["Caller (rungvx CLI or pkg/gvx Go SDK)"]
+    subgraph sandbox["Unprivileged Host Process (Restricted Token + Job Object / Seatbelt / Landlock + seccomp)"]
+        guest["Linux ELF64 Workload (Docker / k3s / App)"]
+        engine["Execution Engine (WHPX / HVF / systrap)"]
+        sentry["gVisor Sentry Kernel (Pure Go)"]
+        subgraph vfs["VFS2 Filesystem Layer"]
+            erofs["OCI Rootfs<br/>(Cached .erofs + tmpfs Overlay)"]
+            ext4["Named Volumes<br/>(ext4lite Single-File .ext4 + jbd2)"]
+            hostfs["Host Bind Mounts<br/>(-workspace & -v via Pinned os.Root)"]
+        end
+        subgraph net["User-Space Netstack (TCP/IP)"]
+            nat["L4 NAT & Port Forwarder<br/>(-net=nat, -p, host.docker.internal)"]
+            wg["L3 WireGuard Tunnel<br/>(-net=wg, User-Space UDP)"]
+        end
+        guest -->|"Syscalls & 4 KB Page Faults"| engine
+        engine -->|"Fast-Path CommPage / sysmsg"| sentry
+        sentry -->|"File & Mount Operations"| vfs
+        sentry -->|"Socket & Packet Operations"| net
+    end
+    caller -->|"Pre-open handles, lock down host process, enter guest"| guest
+```
 
 | Property | `gvx` (`hvf` / `whpx` / `kvm`) | `gvx` (`systrap`) | WSL2 / Lima / Docker Desktop |
 | :--- | :--- | :--- | :--- |

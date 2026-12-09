@@ -6,9 +6,9 @@ name: ci
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**", "ext/**", ".github/workflows/benchmark.yml", ".github/workflows/diagnose.yml", ".github/workflows/docs.yml", ".github/workflows/e2e-images.yml", ".github/workflows/ext.yml", ".github/workflows/pjdfstest.yml"]
+    paths-ignore: ["**.md", "docs/**", "ext/**", "website/**", ".github/workflows/benchmark.yml", ".github/workflows/diagnose.yml", ".github/workflows/docs.yml", ".github/workflows/e2e-images.yml", ".github/workflows/ext.yml", ".github/workflows/pages.yml", ".github/workflows/pjdfstest.yml"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "ext/**", ".github/workflows/benchmark.yml", ".github/workflows/diagnose.yml", ".github/workflows/docs.yml", ".github/workflows/e2e-images.yml", ".github/workflows/ext.yml", ".github/workflows/pjdfstest.yml"]
+    paths-ignore: ["**.md", "docs/**", "ext/**", "website/**", ".github/workflows/benchmark.yml", ".github/workflows/diagnose.yml", ".github/workflows/docs.yml", ".github/workflows/e2e-images.yml", ".github/workflows/ext.yml", ".github/workflows/pages.yml", ".github/workflows/pjdfstest.yml"]
   workflow_dispatch:
     inputs:
       only:
