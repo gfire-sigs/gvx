@@ -31,6 +31,7 @@ func instrumentationFilters() seccomp.SyscallRules {
 		unix.SYS_CLONE:             seccomp.MatchAll{},
 		unix.SYS_CLONE3:            seccomp.MatchAll{},
 		unix.SYS_FUTEX:             seccomp.MatchAll{},
+		unix.SYS_MADVISE:           seccomp.MatchAll{},
 		unix.SYS_MMAP:              seccomp.MatchAll{},
 		unix.SYS_MUNLOCK:           seccomp.MatchAll{},
 		unix.SYS_NANOSLEEP:         seccomp.MatchAll{},

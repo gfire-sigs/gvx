@@ -152,7 +152,11 @@ func setKernelFSSaveBundleFilesForLocalCheckpoint(args *sentryapi.FSSaveArgs, of
 	bundle.ManifestFile = stateio.NewBufioWriteCloser(manifestFile)
 	bundle.MultiTarFile = stateio.NewBufioWriteCloser(multiTarFile)
 	bundle.PagesMetadataFile = stateio.NewBufioWriteCloser(pagesMetadataFile)
-	bundle.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFile.Release()))
+	pagesFileWriter, err := stateio.NewPagesFileFDWriterDefault(int32(pagesFile.Release()))
+	if err != nil {
+		return err
+	}
+	bundle.PagesFile = pagesFileWriter
 	return nil
 }
 

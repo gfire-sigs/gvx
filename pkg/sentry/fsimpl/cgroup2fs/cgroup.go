@@ -709,13 +709,20 @@ func (c *cgroup) CanEnter(ctx context.Context, t *kernel.Task) (func(), func(), 
 	return rollback, commit, nil
 }
 
-// Exit is called when a task dies.
-func (c *cgroup) Exit(ctx context.Context, t *kernel.Task) {
-	c.fs.tasksMu.Lock()
+// removeTaskLocked removes a task and updates the populated state.
+//
+// +checklocks:c.fs.tasksMu
+func (c *cgroup) removeTaskLocked(ctx context.Context, t *kernel.Task) {
 	delete(c.tasks, t)
 	if c.tasksCount.Add(-1) == 0 {
 		c.updatePopulated(ctx, false)
 	}
+}
+
+// Exit is called when a task dies.
+func (c *cgroup) Exit(ctx context.Context, t *kernel.Task) {
+	c.fs.tasksMu.Lock()
+	c.removeTaskLocked(ctx, t)
 	// Retract any credit t still holds -- it may die unparked (e.g.
 	// SIGKILLed while frozen) and nothing else would resolve it.
 	// Applied inline: Exit() already holds fs.tasksMu.
@@ -820,10 +827,8 @@ func (c *cgroup) attach(ctx context.Context, actx *attachCtx) {
 			panic("cgroup tree inconsistency: task has no cgroup2 node")
 		}
 
-		delete(oldNode.tasks, t)             // +checklocksforce: c.fs.tasksMu is locked
-		if oldNode.tasksCount.Add(-1) == 0 { // +checklocksforce: c.fs.tasksMu is locked
-			oldNode.updatePopulated(ctx, false) // +checklocksforce: c.fs.tasksMu is locked
-		}
+		// Both cgroups belong to the kernel's singleton cgroup2 filesystem.
+		oldNode.removeTaskLocked(ctx, t) // +checklocksignore: oldNode.fs.tasksMu aliases c.fs.tasksMu.
 
 		c.tasks[t] = struct{}{}
 		if c.tasksCount.Add(1) == 1 {

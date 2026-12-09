@@ -104,6 +104,15 @@ func optionsToPrecompile() ([]Options, error) {
 			return []Options{readWrite, readWriteExistingFiles, readOnly, none}, nil
 		},
 
+		// Expand checkpoints with direct I/O vs not.
+		func(opt Options) ([]Options, error) {
+			directIOYes := opt
+			directIOYes.CheckpointDirectIO = true
+			directIONo := opt
+			directIONo.CheckpointDirectIO = false
+			return []Options{directIOYes, directIONo}, nil
+		},
+
 		// Expand NVProxy and its possible configurations.
 		func(opt Options) ([]Options, error) {
 			// Add the "NVProxy disabled" configuration.

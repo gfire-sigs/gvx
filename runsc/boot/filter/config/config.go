@@ -89,6 +89,7 @@ type Options struct {
 	HostNetwork           bool
 	HostNetworkRawSockets bool
 	HostFS                HostFSAccess
+	CheckpointDirectIO    bool
 	ProcSelfFD            uint32
 	ProfileEnable         bool
 	NVProxy               bool
@@ -139,6 +140,7 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "HostNetwork=%t ", opt.HostNetwork)
 	fmt.Fprintf(&sb, "HostNetworkRawSockets=%t ", opt.HostNetworkRawSockets)
 	fmt.Fprintf(&sb, "HostFS=%v ", opt.HostFS)
+	fmt.Fprintf(&sb, "CheckpointDirectIO=%t ", opt.CheckpointDirectIO)
 	fmt.Fprintf(&sb, "ProfileEnable=%t ", opt.ProfileEnable)
 	fmt.Fprintf(&sb, "Instrumentation=%t ", !opt.OmitInstrumentation && isInstrumentationEnabled())
 	fmt.Fprintf(&sb, "NVProxy=%t ", opt.NVProxy)
@@ -167,6 +169,9 @@ func Warnings(opt Options) []string {
 	}
 	if opt.HostFS != HostFSNone {
 		warnings = append(warnings, "host filesystem enabled: syscall filters less restrictive!")
+	}
+	if opt.CheckpointDirectIO {
+		warnings = append(warnings, "direct I/O checkpoints enabled: syscall filters less restrictive!")
 	}
 	if !opt.OmitInstrumentation && isInstrumentationEnabled() {
 		warnings = append(warnings, "instrumentation enabled: syscall filters less restrictive!")
@@ -234,6 +239,9 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	}
 	if opt.HostFS != HostFSNone {
 		s.Merge(hostFilesystemFilters(opt.HostFS, vars))
+	}
+	if opt.CheckpointDirectIO {
+		s.Merge(checkpointAIOFilters())
 	}
 	if opt.NVProxy {
 		s.Merge(nvproxyFilters(opt.NVProxyCaps))

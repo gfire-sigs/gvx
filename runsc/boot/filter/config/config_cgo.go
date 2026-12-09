@@ -37,6 +37,7 @@ func cgoFilters() seccomp.SyscallRules {
 			seccomp.AnyValue{}, // child_tid (amd64), tls (arm64)
 			seccomp.AnyValue{}, // tls (amd64), child_tid (arm64)
 		},
+		unix.SYS_MADVISE: seccomp.MatchAll{},
 		unix.SYS_MMAP: seccomp.Or{
 			seccomp.PerArg{
 				seccomp.AnyValue{},

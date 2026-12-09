@@ -79,6 +79,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack" // Top-level inet provider.
 	"z.gfire.dev/gvx/pkg/sentry/socket/plugin"
 	_ "z.gfire.dev/gvx/pkg/sentry/socket/unix"
+	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
 	"z.gfire.dev/gvx/pkg/sentry/time"
 	"z.gfire.dev/gvx/pkg/sentry/uniqueid"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
@@ -820,6 +821,7 @@ func New(args Args) (*Loader, error) {
 		gofer.SetProcSelfFD(args.ProcSelfFD)
 	}
 	l.procSelfFD = args.ProcSelfFD
+	stateio.SetDirectWrites(args.Conf.Checkpointable == config.CheckpointableDirectIO)
 
 	for _, customFD := range args.PassFDs {
 		l.root.passFDs = append(l.root.passFDs, fdMapping{
@@ -1557,6 +1559,7 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
 			HostFS:                hostFS,
+			CheckpointDirectIO:    l.root.conf.Checkpointable == config.CheckpointableDirectIO,
 			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,

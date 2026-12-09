@@ -2917,6 +2917,15 @@ func (s *Sandbox) maybeStartCheckpointGoferAndGetSocket(conf *config.Config, cg 
 	return clientSockFile, nil
 }
 
+// checkDirectCheckpoint returns an error if a sandbox with `conf` refuses
+// checkpoint writes with `O_DIRECT`.
+func checkDirectCheckpoint(conf *config.Config) error {
+	if conf.Checkpointable != config.CheckpointableDirectIO {
+		return errors.New("the direct checkpoint annotation needs the --checkpointable=directio flag")
+	}
+	return nil
+}
+
 func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerSave(conf *config.Config, args *Args, cmd *exec.Cmd, donations *donation.Agency) error {
 	path, err := sentryapi.GetAnnotationCheckpointPath(conf, args.Spec)
 	if err != nil {
@@ -2942,6 +2951,11 @@ func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerSave(conf *confi
 		cmd.Args = append(cmd.Args, "-save-checkpoint-gofer")
 		log.Infof("Enabling workload-trigger saving to GCS via checkpoint gofer")
 	} else {
+		if direct && comp == statefile.CompressionLevelNone {
+			if err := checkDirectCheckpoint(conf); err != nil {
+				return err
+			}
+		}
 		files, err := createSaveFiles(path, direct, comp)
 		if err != nil {
 			return fmt.Errorf("failed to create auto save files: %w", err)
@@ -2978,7 +2992,13 @@ func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerFSSave(conf *con
 		cmd.Args = append(cmd.Args, "-fs-save-checkpoint-gofer")
 		log.Infof("Enabling workload-trigger filesystem checkpoint saving to GCS via checkpoint gofer")
 	} else {
-		files, err := createFSCheckpointBundlesLocalFiles(path, bundles, sentryapi.GetAnnotationFSCheckpointDirect(args.Spec))
+		direct := sentryapi.GetAnnotationFSCheckpointDirect(args.Spec)
+		if direct {
+			if err := checkDirectCheckpoint(conf); err != nil {
+				return err
+			}
+		}
+		files, err := createFSCheckpointBundlesLocalFiles(path, bundles, direct)
 		if err != nil {
 			return fmt.Errorf("failed to create auto fs save files: %w", err)
 		}

@@ -126,7 +126,11 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 		if err != nil {
 			return err
 		}
-		saveOpts.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
+		pagesFile, err := stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
+		if err != nil {
+			return err
+		}
+		saveOpts.PagesFile = pagesFile
 	}
 
 	if len(o.SplitFSCheckpointPaths) > 0 {
@@ -157,7 +161,11 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 			if err != nil {
 				return err
 			}
-			bundle.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
+			pagesFile, err := stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
+			if err != nil {
+				return err
+			}
+			bundle.PagesFile = pagesFile
 		}
 	}
 	return nil

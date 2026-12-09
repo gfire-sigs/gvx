@@ -406,6 +406,9 @@ type Config struct {
 	// exists, but is mostly idle. Not supported in rootless mode.
 	DirectFS bool `flag:"directfs"`
 
+	// Checkpointable tells which kinds of checkpoint the sandbox can take.
+	Checkpointable Checkpointable `flag:"checkpointable"`
+
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
@@ -1621,6 +1624,54 @@ func (o *Overlay2) SubMountOverlaySize() string {
 // Medium returns the overlay medium config.
 func (o Overlay2) Medium() OverlayMedium {
 	return o.medium
+}
+
+// Checkpointable tells which kinds of checkpoint a sandbox can take.
+type Checkpointable int
+
+// Checkpointable values.
+const (
+	// CheckpointableDefault allows checkpoints without `O_DIRECT`.
+	CheckpointableDefault Checkpointable = iota
+
+	// CheckpointableDirectIO also allows checkpoints that write with
+	// `O_DIRECT`.
+	CheckpointableDirectIO
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (c *Checkpointable) Set(v string) error {
+	switch v {
+	case "default":
+		*c = CheckpointableDefault
+	case "directio":
+		*c = CheckpointableDirectIO
+	default:
+		return fmt.Errorf("invalid checkpointable value %q", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to a copy of c.
+func (c Checkpointable) Ptr() *Checkpointable {
+	return &c
+}
+
+// Get implements flag.Getter.
+func (c *Checkpointable) Get() any {
+	return *c
+}
+
+// String implements flag.Value.
+func (c Checkpointable) String() string {
+	switch c {
+	case CheckpointableDefault:
+		return "default"
+	case CheckpointableDirectIO:
+		return "directio"
+	default:
+		panic(fmt.Sprintf("invalid checkpointable value %d", c))
+	}
 }
 
 // HostSettingsPolicy dictates how host settings should be handled.
