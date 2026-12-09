@@ -384,11 +384,13 @@ func (c *fileData) beforeSave() {}
 // +checklocksignore
 func (c *fileData) StateSave(stateSinkObject state.Sink) {
 	c.beforeSave()
+	srcValue := c.saveSrc()
+	_ = (*dentry)(srcValue)
 	stateSinkObject.Save(0, &c.ino)
 	stateSinkObject.SaveInt64(1, &c.size)
 	stateSinkObject.Save(2, &c.savedMappings)
 	stateSinkObject.SaveInt(3, &c.savedWritableMaps)
-	stateSinkObject.Save(4, &c.src)
+	stateSinkObject.SaveValue(4, srcValue)
 }
 
 func (c *fileData) afterLoad(context.Context) {}
@@ -399,7 +401,15 @@ func (c *fileData) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.LoadInt64(1, &c.size)
 	stateSourceObject.Load(2, &c.savedMappings)
 	stateSourceObject.LoadInt(3, &c.savedWritableMaps)
-	stateSourceObject.Load(4, &c.src)
+	stateSourceObject.LoadValueTo(4, (**dentry)(nil), c)
+}
+
+// +checklocksignore
+func (c *fileData) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 4:
+		c.loadSrc(ctx, stateValue.(*dentry))
+	}
 }
 
 func (s *specialState) StateTypeName() string {

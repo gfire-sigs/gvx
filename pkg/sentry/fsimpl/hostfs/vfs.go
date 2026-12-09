@@ -134,7 +134,9 @@ type filesystem struct {
 
 	// mu protects the dentry tree, dentry names and paths, the inode map, and
 	// pending. Lock order: filesystem.mu, then Workspace.mu, then inode locks.
-	// ancestryMu comes after all of them.
+	// Mapping reopen may acquire Workspace.mu under mm.mappingMu or overlay
+	// mapsMu, so Workspace.mu must never acquire mm.mappingMu, mm.activeMu,
+	// fileData.MapsMu, or vfs.mountMu. ancestryMu comes after all of them.
 	mu sync.RWMutex `state:"nosave"`
 
 	// ancestryMu protects the parent, name, path, and dead flag of each dentry
@@ -294,6 +296,10 @@ type inode struct {
 	// refs counts the dentries that name this inode. Protected by fs.mu.
 	refs int
 
+	// dentries lists every live dentry referencing this inode. Writers hold
+	// fs.mu and fs.ancestryMu; lock-free readers hold fs.ancestryMu.
+	dentries []*dentry `state:"nosave"`
+
 	locks    vfs.FileLocks
 	watches  vfs.Watches
 	landlock vfs.LandlockFileSlot
@@ -335,14 +341,16 @@ type inode struct {
 	// more.
 	unlinked atomicbitops.Bool
 
-	// tmp holds the host state of a file that the guest created with
-	// O_TMPFILE, or nil. Protected by fs.mu. See tmpfile.go.
+	// tmp holds the host state of an O_TMPFILE, or nil. Writers hold fs.mu
+	// and fs.ancestryMu; readers without fs.mu hold fs.ancestryMu.
 	tmp *tmpFile
-	// tmpNamed mirrors tmp != nil && tmp.named() for lock-free readers holding
-	// inode locks (attrMu/wmu) without violating the fs.mu -> inode lock order.
+	// tmpNamed mirrors tmp != nil && tmp.named() for readers holding attrMu
+	// or wmu without taking fs.mu.
 	tmpNamed atomicbitops.Bool `state:"nosave"`
 
-	savedRel    string
+	savedRel string
+	// savedTmpRel names the staged unlinked backing file during save/restore.
+	// Writers hold fs.ancestryMu; readers without fs.mu hold fs.ancestryMu.
 	savedTmpRel string
 
 	// special holds the in-memory state of a socket, a FIFO, or a device
@@ -723,6 +731,9 @@ func (fs *filesystem) newDentryLocked(parent *dentry, name, rel string, ino *ino
 	d.vfsd.Init(d)
 	d.refs.Store(1)
 	ino.refs++
+	fs.ancestryMu.Lock()
+	ino.dentries = append(ino.dentries, d)
+	fs.ancestryMu.Unlock()
 	fs.dentryCount++
 	if parent != nil {
 		parent.refs.Add(1)
@@ -778,6 +789,17 @@ func (d *dentry) decRefLocked() {
 func (fs *filesystem) destroyLocked(d *dentry) {
 	fs.dentryCount--
 	ino := d.inode
+	fs.ancestryMu.Lock()
+	for i, cur := range ino.dentries {
+		if cur == d {
+			last := len(ino.dentries) - 1
+			ino.dentries[i] = ino.dentries[last]
+			ino.dentries[last] = nil
+			ino.dentries = ino.dentries[:last]
+			break
+		}
+	}
+	fs.ancestryMu.Unlock()
 	ino.refs--
 	if ino.refs == 0 {
 		delete(fs.liveInodes, ino)
