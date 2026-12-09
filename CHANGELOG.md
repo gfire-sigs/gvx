@@ -2,6 +2,48 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.38.10002026120701] - 2026-12-09
+
+This release adds `noatime` for `ext4lite` volumes, outbound NAT UDP filtering for embedders, Go `1.27.5`, and upstream gVisor `release-20261207.1`. It also ships security, locking, performance, and release-gate improvements while keeping checkpoint compatibility with `v0.37.x` bundles.
+
+### Storage, Networking, and Embedder Features
+
+- **`noatime` option for `ext4lite` volumes (`pkg/gvx`, `pkg/gvx/control`, `pkg/rungvx`, `docs/`)** (#390):
+  - Adds `--mount type=volume,...,noatime` (`gvx.Mount.NoAtime`) and `rungvx mount add --type=volume --noatime` to set `MS_NOATIME` on `ext4lite` volumes.
+  - Suppresses read-triggered access-time updates on files, directories, and symlink `readlink` calls so reads mark no inode dirty while keeping `mtime`, `ctime`, and explicit `utimensat` updates.
+  - Records live `noatime` state in `mount.list`, `sandbox.inspect`, and checkpoint `manifest.json`, and requires matching `noatime` options on restore.
+- **Outbound NAT UDP filtering for embedders (`pkg/gvx`, `pkg/netbackend`, `docs/components/netbackend.md`)** (#433):
+  - Adds `gvx.Config.UDPEgressFilter` so embedders can filter guest-initiated NAT UDP datagrams at the host forwarder boundary.
+
+### Upstream Sync, Toolchain, and Performance
+
+- **Upstream `release-20261207.1` sync (`UPSTREAM_COMMIT`, `runsc/boot/filter`, `pkg/sentry/pgalloc`, `pkg/rungvx/licenses`)** (#470):
+  - Advances upstream gVisor to `16a404ab5cda` (`release-20261207.1` seccomp hardening) with tightened `madvise(2)`, AIO, and `fcntl(F_SETFL)` allowlists.
+  - Regenerates `pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt` and adapts `save_restore_xplat_test.go` to the new `stateio.NewPagesFileFDWriterDefault` error signature.
+- **Upgrade to Go `1.27.5` (`go.mod`, `ext/go.mod`, `.github/workflows/`, `scripts/`)** (#469):
+  - Upgrades the Go baseline from `1.27.4` to `1.27.5` with six standard-library security fixes and verifies `slimlink` compatibility.
+- **Startup, OCI, `hostfs`, DNS, and certificate collection speedups (`pkg/oci`, `pkg/sentry/fsimpl/hostfs`, `pkg/netbackend`, `pkg/gvx/hostcerts`)** (#450, #468, #471):
+  - Reduces allocations and hashing overhead in OCI layer metadata, `hostfs` directory revalidation, and receive buffers for UDP DNS (#450).
+  - Reuses certificate validation within a single `hostcerts.Collect` call while keeping `GODEBUG` policy-dependent certificates uncached and making `certificateBlocks` replayable (#468, #471).
+
+### Security, Reliability, and Correctness Fixes
+
+- **Host lockdown, networking, and storage safety (`pkg/hostlockdown`, `pkg/gvx`, `pkg/netbackend`, `pkg/sentry`)** (#458, #459, #460, #461, #462):
+  - Enforces `O_NOFOLLOW` and file-type validation for Landlock mounts (#460) and serializes extension lockdown recording while re-verifying grants (#461).
+  - Blocks `0.0.0.0/8`, broadcast, zoned IPv6, and port-0 outbound NAT targets (#462) and omits `SCM_CREDENTIALS` at packet `AF_UNIX` EOF (#459).
+  - Preserves `hostfs` and `chunkcache` mapping handles across split VMA unmaps (#458).
+- **Platform, `systrap`, and 16 KiB fixes (`pkg/sentry/platform/systrap`, `internal/acceptprog/cowprobe`)** (#466, #467):
+  - Eliminates a `noteHostWrite` recency race and spare-page leaks in cross-platform `systrap` sub-blocks (#467).
+  - Keeps `cowprobe` `MAP_FIXED` probes inside the reserved range and restores `PROT_NONE` on 16 KiB ARM64 kernels (#466).
+
+### Release Gate, Tooling, and Documentation
+
+- **HVF release gate on Apple Silicon and audit tooling (`scripts/test-darwin-hvf.sh`, `tools/upstream`, `AGENTS.md`)** (#446, #453, #463):
+  - Adds `scripts/test-darwin-hvf.sh` to run root and `ext/` `hvf` tests on a physical Apple Silicon Mac before each release (#446).
+  - Audits the `ext/` submodule in `VerifyBoundaries` (#463) and raises the Tier 3 diff budget to `5.0%` (#453).
+- **Documentation site and Mermaid diagrams (`website/`, `.github/workflows/pages.yml`, `docs/`)** (#479):
+  - Adds the VitePress documentation site and replaces static D2 SVG diagrams with Mermaid diagrams across `docs/` and `website/`.
+
 ## [v0.37.10002026120700] - 2026-12-09
 
 This release syncs upstream gVisor to `release-20261207.0` and ships lifecycle, networking, filesystem, and `-race` lockdown fixes. Upstream `net/netip` state changes break binary checkpoint compatibility with `v0.36.x` bundles, while workspaces and `ext4lite` volumes stay compatible.
