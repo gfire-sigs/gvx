@@ -98,6 +98,11 @@ func (s *Sandbox) handleInspect(_ context.Context, stream *control.Stream) error
 		autoPublishAddr = "127.0.0.1"
 	}
 
+	s.opMu.RLock()
+	liveK, _, _ := s.activeKernelNow()
+	mounts := s.listMountInfosWithKernel(liveK)
+	s.opMu.RUnlock()
+
 	return stream.Reply(control.InspectResponse{
 		ID:                 cmp.Or(cfg.Name, "gvx-default"),
 		Name:               cfg.Name,
@@ -114,7 +119,7 @@ func (s *Sandbox) handleInspect(_ context.Context, stream *control.Stream) error
 		Ports:              s.listPortRuleInfos(),
 		DynamicBindAddrs:   slices.Clone(cfg.DynamicPortAddrs),
 		AutoPublishAddr:    autoPublishAddr,
-		Mounts:             s.listMountInfos(),
+		Mounts:             mounts,
 		ActiveExecSessions: s.activeExecCount(),
 		PIDCount:           pidCount,
 		Capabilities:       s.ControlCapabilities(),

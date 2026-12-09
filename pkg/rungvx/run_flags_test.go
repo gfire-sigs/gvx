@@ -485,3 +485,39 @@ func TestRunFlagsMountSymlinksHost(t *testing.T) {
 		t.Fatalf("Mounts = %+v, want %+v", rc.cfg.Mounts, want)
 	}
 }
+
+func TestRunFlagsMountNoAtime(t *testing.T) {
+	rc, _, done, stderr := parse(t, "--mount", "type=volume,src=data,dst=/v,noatime", "-image=x")
+	if done {
+		t.Fatalf("parseRunArgs failed: %s", stderr)
+	}
+	want := []gvx.Mount{{
+		Kind:       gvx.MountVolume,
+		VolumeName: "data",
+		GuestPath:  "/v",
+		NoAtime:    true,
+	}}
+	if !reflect.DeepEqual(rc.cfg.Mounts, want) {
+		t.Fatalf("Mounts = %+v, want %+v", rc.cfg.Mounts, want)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		spec    string
+		wantErr string
+	}{
+		{"bind", "type=bind,src=/tmp,dst=/g,noatime", "noatime needs type=volume"},
+		{"tmpfs", "type=tmpfs,dst=/t,noatime", "noatime needs type=volume"},
+		{"overlay", "type=overlay,src=base,dst=/o,noatime", "noatime needs type=volume"},
+		{"value", "type=volume,src=data,dst=/v,noatime=true", "noatime takes no value"},
+		{"hostfs", "type=volume,src=data,dst=/v,driver=hostfs,noatime", "noatime requires driver=ext4lite"},
+		{"perms conflict", "type=volume,src=data,dst=/v,noatime,perms=host", "hostfs volumes only"},
+	} {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			_, code, done, stderr := parse(t, "--mount", tc.spec, "-image=x")
+			if !done || code != 2 || !strings.Contains(stderr, tc.wantErr) {
+				t.Fatalf("parse(--mount %q) = (code=%d, done=%v, stderr=%q), want code 2 containing %q", tc.spec, code, done, stderr, tc.wantErr)
+			}
+		})
+	}
+}

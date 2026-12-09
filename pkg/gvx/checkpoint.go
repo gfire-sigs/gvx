@@ -124,6 +124,7 @@ type ManifestMount struct {
 	Label           string               `json:"label,omitempty"`
 	SingleFile      bool                 `json:"single_file,omitempty"`
 	Ephemeral       bool                 `json:"ephemeral,omitempty"`
+	NoAtime         bool                 `json:"noatime,omitempty"`
 	Scratch         bool                 `json:"scratch,omitempty"`
 	PermMode        HostPermMode         `json:"perm_mode,omitempty"`
 	SymlinkMode     SymlinkMode          `json:"symlink_mode,omitempty"`
@@ -370,6 +371,7 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 			Dynamic:         sm.dynamic,
 			Label:           label,
 			Ephemeral:       sm.Ephemeral,
+			NoAtime:         sm.NoAtime && sm.Kind == MountVolume && sm.volume != nil,
 			Scratch:         sm.Scratch,
 			PermMode:        permMode,
 			SymlinkMode:     symlinkMode,
@@ -552,6 +554,75 @@ func (s *Sandbox) syncAndVerifyCappedVolumes(k *kernel.Kernel) error {
 		s.mu.Unlock()
 	}
 	return nil
+}
+
+// inspectLiveVolumeNoAtime queries the live VFS NoATime flag for each mounted
+// ext4lite volume in mounts. It skips entries that the guest unmounted or
+// overmounted.
+func (s *Sandbox) inspectLiveVolumeNoAtime(k *kernel.Kernel, mounts []sandboxMount) map[string]bool {
+	if k == nil {
+		return nil
+	}
+	hasExt4 := false
+	for _, sm := range mounts {
+		if sm.Kind == MountVolume && sm.volume != nil {
+			hasExt4 = true
+			break
+		}
+	}
+	if !hasExt4 {
+		return nil
+	}
+	sctx := k.SupervisorContext()
+	root, mntns, err := s.guestRoot(sctx, k)
+	if err != nil {
+		return nil
+	}
+	defer root.DecRef(sctx)
+	defer mntns.DecRef(sctx)
+	sctxWithRoot := withGuestVFS(sctx, root, mntns)
+	creds := auth.NewRootCredentials(k.RootUserNamespace())
+	vfsObj := k.VFS()
+
+	out := make(map[string]bool)
+	for _, sm := range mounts {
+		if sm.Kind != MountVolume || sm.volume == nil {
+			continue
+		}
+		pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(sm.GuestPath), FollowFinalSymlink: false}
+		vd, err := vfsObj.GetDentryAt(sctxWithRoot, creds, &pop, &vfs.GetDentryOptions{})
+		if err != nil {
+			continue
+		}
+		isMountRoot := vd.Dentry() == vd.Mount().Root() && ext4lite.FilesystemUsesVolume(vd.Mount().Filesystem(), sm.volume)
+		noAtime := vd.Mount().Options().Flags.NoATime
+		vd.DecRef(sctxWithRoot)
+		if isMountRoot {
+			out[sm.GuestPath] = noAtime
+		}
+	}
+	return out
+}
+
+// syncLiveVolumeMountFlags refreshes recorded NoAtime flags on live ext4lite
+// volume mounts from the paused kernel VFS before writing manifest.json.
+func (s *Sandbox) syncLiveVolumeMountFlags(k *kernel.Kernel) {
+	s.mu.Lock()
+	mounts := append([]sandboxMount(nil), s.mounts...)
+	s.mu.Unlock()
+	liveNoAtime := s.inspectLiveVolumeNoAtime(k, mounts)
+	if len(liveNoAtime) == 0 {
+		return
+	}
+	s.mu.Lock()
+	for i := range s.mounts {
+		if s.mounts[i].Kind == MountVolume && s.mounts[i].volume != nil {
+			if noAtime, ok := liveNoAtime[s.mounts[i].GuestPath]; ok {
+				s.mounts[i].NoAtime = noAtime
+			}
+		}
+	}
+	s.mu.Unlock()
 }
 
 // AcceptCheckpointConn accepts one connection from Config.ControlListener or
@@ -860,6 +931,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}
+	s.syncLiveVolumeMountFlags(k)
 
 	if !alreadyQuiesced {
 		for _, q := range quiescers {
@@ -1202,6 +1274,7 @@ func (s *Sandbox) checkpointStreamRun(
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}
+	s.syncLiveVolumeMountFlags(k)
 	if !alreadyQuiesced {
 		for _, q := range quiescers {
 			q.QuiesceForSave()

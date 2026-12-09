@@ -86,7 +86,7 @@ Operations incompatible with active host containment fail with `LOCKDOWN_DENIED`
 | `port add` | Permitted on loopback or explicitly listed IP literals only; unlisted addresses and `unix:` binds return `LOCKDOWN_DENIED`. | `--dynamic-ports`, `--auto-publish`, or `--dynamic-ports-addr IP`. |
 | `mount add --type tmpfs`, `mount rm` | Permitted; opens no host paths. | None. |
 | `mount remount` | `rw` to `ro` always permitted; `ro` to `rw` requires host backing opened writable before lockdown. | Initial writable backing. |
-| `mount add --type volume` | Permitted over POSIX `AF_UNIX` via `SCM_RIGHTS`; server validates `S_IFREG` before opening `ext4lite`. | `--allow-volume-attach` (Linux seccomp). |
+| `mount add --type volume` | Permitted over POSIX `AF_UNIX` via `SCM_RIGHTS` (supports `--noatime`); server validates `S_IFREG` before opening `ext4lite`. | `--allow-volume-attach` (Linux seccomp). |
 | `mount serve` (`rpcfs`) | Permitted on all host OSes; unlocked client serves an `os.Root`-pinned directory or single file with paginated `readdir` and host-to-guest `inotify`. | None. |
 | `mount add --type bind` | Permitted over POSIX `AF_UNIX` via `SCM_RIGHTS` directory FD (with macOS Seatbelt extension tokens; skips Linux Landlock while retaining seccomp). Unsupported under Windows lockdown. | `--allow-bind-attach` (POSIX) or `-lockdown=false`. |
 

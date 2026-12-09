@@ -186,6 +186,11 @@ func (b *checkpointBundle) StateLoad(_ stdctx.Context, src state.Source) {
 
 func newNamedEnv(t *testing.T, path, uniqueID string, vopts VolumeOptions) *env {
 	t.Helper()
+	return newNamedEnvWithMountOptions(t, path, uniqueID, vopts, vfs.MountOptions{})
+}
+
+func newNamedEnvWithMountOptions(t *testing.T, path, uniqueID string, vopts VolumeOptions, mopts vfs.MountOptions) *env {
+	t.Helper()
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		t.Fatalf("open %s: %v", path, err)
@@ -204,13 +209,9 @@ func newNamedEnv(t *testing.T, path, uniqueID string, vopts VolumeOptions) *env 
 		t.Fatalf("vfsObj.Init: %v", err)
 	}
 	vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
-	mopts := vfs.MountOptions{
-		GetFilesystemOptions: vfs.GetFilesystemOptions{
-			InternalData: InternalFilesystemOptions{
-				Volume:   vol,
-				UniqueID: uniqueID,
-			},
-		},
+	mopts.GetFilesystemOptions.InternalData = InternalFilesystemOptions{
+		Volume:   vol,
+		UniqueID: uniqueID,
 	}
 	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &mopts, testNamespaceGetter{})
 	if err != nil {
@@ -1240,5 +1241,81 @@ func TestFileDataAfterLoadRecountsLegacyWritableMaps(t *testing.T) {
 	}
 	if !data.Active.Load() {
 		t.Fatal("Active = false after ext4lite afterLoad with active mapping")
+	}
+}
+
+func TestSaveRestorePreservesNoAtimeFlag(t *testing.T) {
+	const mountID = "/noatime"
+	imgPath := filepath.Join(t.TempDir(), "noatime.ext4")
+	old := linux.StatxTimestamp{Sec: 1_000_000}
+
+	e := newNamedEnvWithMountOptions(t, imgPath, mountID, VolumeOptions{}, vfs.MountOptions{
+		Flags: vfs.MountFlags{NoATime: true},
+	})
+	e.writeFile("f", []byte("hello"))
+	e.mustMkdir("d")
+	e.writeFile("d/child", []byte("x"))
+	if err := e.symlink("f", "s"); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	for _, p := range []string{"f", "d", "s"} {
+		if err := e.vfsObj.SetStatAt(e.ctx, e.creds, e.pop(p), &vfs.SetStatOptions{
+			Stat: linux.Statx{Mask: linux.STATX_ATIME, Atime: old},
+		}); err != nil {
+			t.Fatalf("SetStatAt(%q): %v", p, err)
+		}
+	}
+	if err := e.vol.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	rawState := saveBundle(t, e.ctx, &checkpointBundle{
+		vfsObj: e.vfsObj,
+		mntns:  e.mntns,
+		root:   e.root,
+		creds:  e.creds,
+	})
+	e.unmount()
+
+	rf, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rvol, err := OpenVolume(rf, VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rvol.v.now = fakeClock()
+	re, _, err := restoreBundle(t, rawState, map[string]*Volume{mountID: rvol})
+	if err != nil {
+		t.Fatalf("restoreBundle: %v", err)
+	}
+	if !re.root.Mount().Options().Flags.NoATime {
+		t.Fatal("restored VFS mount lost Flags.NoATime")
+	}
+
+	if got := re.readFile("f"); string(got) != "hello" {
+		t.Fatalf("restored readFile(f) = %q, want hello", got)
+	}
+	if got := re.readdir("d"); len(got) != 1 || got[0] != "child" {
+		t.Fatalf("restored readdir(d) = %v, want [child]", got)
+	}
+	if got, err := re.vfsObj.ReadlinkAt(re.ctx, re.creds, re.pop("s")); err != nil || got != "f" {
+		t.Fatalf("restored ReadlinkAt(s) = (%q, %v), want (f, nil)", got, err)
+	}
+	for _, p := range []string{"f", "d", "s"} {
+		st, err := re.lstat(p)
+		if err != nil {
+			t.Fatalf("restored lstat(%q): %v", p, err)
+		}
+		if st.Atime != old {
+			t.Fatalf("restored %s atime = %+v, want %+v", p, st.Atime, old)
+		}
+	}
+	re.fs.v.nodeMu.Lock()
+	dirty := len(re.fs.v.dirtyNodes)
+	re.fs.v.nodeMu.Unlock()
+	if dirty != 0 {
+		t.Fatalf("restored dirtyNodes after reads = %d, want 0", dirty)
 	}
 }
