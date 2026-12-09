@@ -12,13 +12,130 @@
   --vp-c-brand-soft: rgba(96, 165, 250, 0.16);
 }
 
-.mermaid-diagram {
+/* Keep scrolled content from bleeding behind the sticky top navbar. */
+.VPNavBar:not(.home.top) {
+  background-color: color-mix(in srgb, var(--vp-c-bg) 90%, transparent) !important;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+@media (min-width: 960px) {
+  .VPNavBar.has-sidebar {
+    background-color: color-mix(in srgb, var(--vp-c-bg) 90%, transparent) !important;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  /* Reclaim collapsed right-aside width below 1280px and trim double padding. */
+  .VPContent .VPDoc.has-aside .content-container {
+    max-width: 820px;
+  }
+}
+
+@media (min-width: 960px) and (max-width: 1279px) {
+  .VPContent .VPDoc.has-aside .content {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .VPContent .VPDoc.has-aside .content-container {
+    max-width: 920px;
+  }
+}
+
+/* Lighten inline code pills inside H1 headings so identifiers sit naturally. */
+.vp-doc h1 code {
+  font-size: 0.88em;
+  padding: 2px 7px;
+  background-color: var(--vp-c-default-soft);
+  border: 1px solid var(--vp-c-divider);
+}
+
+/* Allow wide tables to scroll cleanly on narrow viewports. */
+@media (max-width: 640px) {
+  .vp-doc table {
+    display: block;
+    overflow-x: auto;
+    max-width: 100%;
+    scrollbar-width: thin;
+  }
+}
+
+.mermaid-diagram-wrap {
+  position: relative;
   margin: 1.5rem 0;
+}
+
+.mermaid-diagram {
   padding: 1.5rem 1rem;
   border-radius: 12px;
   border: 1px solid var(--vp-c-divider);
   background: var(--vp-c-bg-soft);
   overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--vp-c-border) transparent;
+}
+
+.mermaid-diagram::-webkit-scrollbar {
+  height: 8px;
+}
+
+.mermaid-diagram::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mermaid-diagram::-webkit-scrollbar-thumb {
+  background-color: var(--vp-c-border);
+  border-radius: 999px;
+}
+
+.mermaid-diagram-wrap.can-scroll-left::before,
+.mermaid-diagram-wrap.can-scroll-right::after {
+  content: '';
+  position: absolute;
+  top: 1px;
+  bottom: 9px;
+  width: 28px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.mermaid-diagram-wrap.can-scroll-left::before {
+  left: 1px;
+  border-radius: 11px 0 0 11px;
+  background: linear-gradient(to right, var(--vp-c-bg-soft), transparent);
+}
+
+.mermaid-diagram-wrap.can-scroll-right::after {
+  right: 1px;
+  border-radius: 0 11px 11px 0;
+  background: linear-gradient(to left, var(--vp-c-bg-soft), transparent);
+}
+
+.mermaid-expand-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-2);
+  cursor: pointer;
+  opacity: 0.75;
+  transition: opacity 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.mermaid-diagram-wrap:hover .mermaid-expand-btn,
+.mermaid-expand-btn:focus-visible {
+  opacity: 1;
+  color: var(--vp-c-text-1);
+  border-color: var(--vp-c-brand-1);
 }
 
 .mermaid-svg {
@@ -31,38 +148,12 @@
   height: auto;
 }
 
-/* Keep .vp-doc typography out of Mermaid labels; Mermaid sizes each label
-   before these rules apply, so extra margin or line-height clips the text. */
+/* Keep .vp-doc typography aligned with Mermaid's themeCSS measurement. */
 .vp-doc .mermaid-diagram p,
 .vp-doc .mermaid-diagram span,
 .vp-doc .mermaid-diagram div {
   margin: 0;
-  line-height: 1.5;
-}
-
-/* Rounded nodes and softer strokes that match the VitePress card style. */
-.mermaid-diagram .node rect,
-.mermaid-diagram .node polygon {
-  rx: 8px;
-  ry: 8px;
-  stroke-width: 1.5px;
-}
-
-.mermaid-diagram .cluster rect {
-  rx: 12px;
-  ry: 12px;
-  stroke-dasharray: 4 4;
-}
-
-.mermaid-diagram .edgeLabel,
-.mermaid-diagram .edgeLabel p {
-  font-size: 12px;
-  color: var(--vp-c-text-2);
-}
-
-.mermaid-diagram .actor {
-  rx: 8px;
-  ry: 8px;
+  line-height: 1.4;
 }
 
 .mermaid-error,
@@ -71,4 +162,101 @@
   margin: 0;
   font-size: 0.85rem;
   white-space: pre-wrap;
+}
+
+.mermaid-fallback {
+  max-height: 240px;
+  overflow: hidden;
+  color: var(--vp-c-text-3);
+}
+
+@media (max-width: 640px) {
+  .mermaid-diagram-wrap {
+    margin: 1.5rem -24px;
+  }
+
+  .mermaid-diagram {
+    padding: 1rem 0.75rem;
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+  }
+
+  .mermaid-diagram-wrap.can-scroll-left::before,
+  .mermaid-diagram-wrap.can-scroll-right::after {
+    border-radius: 0;
+  }
+}
+
+/* Lightbox modal for inspecting dense diagrams at 100%+ scale. */
+.mermaid-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(4px);
+}
+
+.mermaid-lightbox-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(96vw, 1320px);
+  max-height: 92vh;
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+
+.mermaid-lightbox-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-alt);
+}
+
+.mermaid-lightbox-zoom-label {
+  margin-right: auto;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--vp-c-text-2);
+}
+
+.mermaid-lb-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.mermaid-lb-btn:hover {
+  border-color: var(--vp-c-brand-1);
+}
+
+.mermaid-lb-close {
+  border-color: var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1);
+}
+
+.mermaid-lightbox-canvas {
+  flex: 1;
+  overflow: auto;
+  padding: 24px;
+  background: var(--vp-c-bg-soft);
+}
+
+.mermaid-lightbox-canvas svg {
+  display: block;
+  margin: 0 auto;
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, useId, useTemplateRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, useTemplateRef, watch } from 'vue';
 import { useData } from 'vitepress';
+import { renderMermaidSvg } from './mermaidRuntime';
 
 const props = defineProps<{
   code: string;
@@ -11,114 +12,87 @@ const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
 const svg = ref('');
 const errorMsg = ref('');
 const decodedCode = computed(() => decodeURIComponent(props.code));
+
+const wrapperRef = useTemplateRef<HTMLDivElement>('wrapperRef');
+const scrollHost = useTemplateRef<HTMLDivElement>('scrollHost');
 const svgHost = useTemplateRef<HTMLDivElement>('svgHost');
+const lightboxHost = useTemplateRef<HTMLDivElement>('lightboxHost');
+
+const canScrollLeft = ref(false);
+const canScrollRight = ref(false);
+const isVisible = ref(false);
+const isLightboxOpen = ref(false);
+const zoom = ref(1);
+const naturalWidth = ref(0);
+
 let renderSeq = 0;
+let intersectionObserver: IntersectionObserver | null = null;
+let resizeObserver: ResizeObserver | null = null;
 
-// Wide diagrams shrink to the column width. Stop at 75% of the natural size so
-// labels stay legible; the container scrolls horizontally past that point.
+// Wide diagrams shrink to the column width on desktop/tablet, stopping at 75%
+// of natural width so labels stay legible. On mobile (<= 640px), diagrams fit
+// the viewport cleanly and can be inspected at 100%+ in the lightbox.
 const MIN_SCALE = 0.75;
+const MOBILE_BREAKPOINT = 640;
 
-async function applyMinWidth() {
-  await nextTick();
+function updateScrollState() {
+  const el = scrollHost.value;
+  if (!el) {
+    canScrollLeft.value = false;
+    canScrollRight.value = false;
+    return;
+  }
+  const maxScroll = el.scrollWidth - el.clientWidth;
+  canScrollLeft.value = el.scrollLeft > 4;
+  canScrollRight.value = maxScroll > 4 && el.scrollLeft < maxScroll - 4;
+}
+
+function applySvgSizing() {
   const el = svgHost.value?.querySelector('svg');
   if (!el) {
     return;
   }
-  const natural = parseFloat(el.style.maxWidth) || el.viewBox.baseVal.width;
-  if (natural > 0) {
-    el.style.minWidth = `${Math.round(natural * MIN_SCALE)}px`;
+  const parsed = parseFloat(el.style.maxWidth) || el.viewBox.baseVal.width;
+  if (parsed > 0) {
+    naturalWidth.value = parsed;
+    if (window.innerWidth <= MOBILE_BREAKPOINT) {
+      el.style.minWidth = '0px';
+    } else {
+      el.style.minWidth = `${Math.round(parsed * MIN_SCALE)}px`;
+    }
   }
+  updateScrollState();
 }
 
-// Mermaid derives shades from concrete colors, so resolve the VitePress CSS
-// variables to computed values instead of passing var() references.
-function readThemeVariables(dark: boolean) {
-  const style = getComputedStyle(document.documentElement);
-  const v = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
-
-  const bg = v('--vp-c-bg', dark ? '#1b1b1f' : '#ffffff');
-  const bgAlt = v('--vp-c-bg-alt', dark ? '#161618' : '#f6f6f7');
-  const bgSoft = v('--vp-c-bg-soft', dark ? '#202127' : '#f6f6f7');
-  const text1 = v('--vp-c-text-1', dark ? '#dfdfd6' : '#3c3c43');
-  const text2 = v('--vp-c-text-2', dark ? '#98989f' : '#67676c');
-  const divider = v('--vp-c-divider', dark ? '#2e2e32' : '#e2e2e3');
-  const brand1 = v('--vp-c-brand-1', dark ? '#60a5fa' : '#2563eb');
-  const brandSoft = dark ? 'rgba(96, 165, 250, 0.10)' : 'rgba(37, 99, 235, 0.06)';
-  const font = v('--vp-font-family-base', 'Inter, ui-sans-serif, system-ui, sans-serif');
-
-  return {
-    darkMode: dark,
-    fontFamily: font,
-    fontSize: '14px',
-    background: 'transparent',
-
-    // Flowchart nodes and edges
-    primaryColor: bg,
-    primaryTextColor: text1,
-    primaryBorderColor: brand1,
-    secondaryColor: bgAlt,
-    tertiaryColor: bgSoft,
-    lineColor: text2,
-    textColor: text1,
-    mainBkg: bg,
-    nodeBorder: brand1,
-    nodeTextColor: text1,
-    clusterBkg: brandSoft,
-    clusterBorder: divider,
-    titleColor: text1,
-    edgeLabelBackground: bgSoft,
-
-    // Sequence diagrams
-    actorBkg: bg,
-    actorBorder: brand1,
-    actorTextColor: text1,
-    actorLineColor: divider,
-    signalColor: text2,
-    signalTextColor: text1,
-    labelBoxBkgColor: bg,
-    labelBoxBorderColor: brand1,
-    labelTextColor: text1,
-    loopTextColor: text1,
-    noteBkgColor: bgAlt,
-    noteBorderColor: divider,
-    noteTextColor: text1,
-    activationBkgColor: bgAlt,
-    activationBorderColor: brand1,
-    sequenceNumberColor: bg,
-  };
+function applyLightboxSizing() {
+  const el = lightboxHost.value?.querySelector('svg');
+  if (!el) {
+    return;
+  }
+  const baseWidth = naturalWidth.value || el.viewBox.baseVal.width || 800;
+  el.style.maxWidth = 'none';
+  el.style.minWidth = '0px';
+  el.style.width = `${Math.round(baseWidth * zoom.value)}px`;
+  el.style.height = 'auto';
 }
 
 async function renderDiagram() {
+  if (!isVisible.value) {
+    return;
+  }
   const seq = ++renderSeq;
   try {
     await nextTick();
-    const { default: mermaid } = await import('mermaid');
-    mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: 'loose',
-      theme: 'base',
-      themeVariables: readThemeVariables(isDark.value),
-      flowchart: {
-        htmlLabels: true,
-        curve: 'basis',
-        padding: 14,
-        nodeSpacing: 40,
-        rankSpacing: 50,
-      },
-      sequence: {
-        actorMargin: 40,
-        boxMargin: 8,
-        noteMargin: 10,
-        messageMargin: 32,
-        mirrorActors: false,
-      },
-    });
     const renderId = `mermaid-${uid}-${seq}`;
-    const result = await mermaid.render(renderId, decodedCode.value);
+    const rendered = await renderMermaidSvg(renderId, decodedCode.value, isDark.value);
     if (seq === renderSeq) {
-      svg.value = result.svg;
+      svg.value = rendered;
       errorMsg.value = '';
-      await applyMinWidth();
+      await nextTick();
+      applySvgSizing();
+      if (isLightboxOpen.value) {
+        applyLightboxSizing();
+      }
     }
   } catch (err) {
     if (seq === renderSeq) {
@@ -127,19 +101,131 @@ async function renderDiagram() {
   }
 }
 
+function openLightbox() {
+  if (!svg.value) {
+    return;
+  }
+  zoom.value = 1;
+  isLightboxOpen.value = true;
+  nextTick(() => {
+    applyLightboxSizing();
+  });
+}
+
+function closeLightbox() {
+  isLightboxOpen.value = false;
+}
+
+function adjustZoom(delta: number) {
+  zoom.value = Math.min(2.5, Math.max(0.5, Number((zoom.value + delta).toFixed(2))));
+  nextTick(() => {
+    applyLightboxSizing();
+  });
+}
+
+function resetZoom() {
+  zoom.value = 1;
+  nextTick(() => {
+    applyLightboxSizing();
+  });
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && isLightboxOpen.value) {
+    closeLightbox();
+  }
+}
+
 onMounted(() => {
-  void renderDiagram();
+  window.addEventListener('keydown', onKeydown);
+
+  if (typeof ResizeObserver !== 'undefined' && scrollHost.value) {
+    resizeObserver = new ResizeObserver(() => {
+      applySvgSizing();
+    });
+    resizeObserver.observe(scrollHost.value);
+  }
+
+  if (typeof IntersectionObserver !== 'undefined' && wrapperRef.value) {
+    intersectionObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          isVisible.value = true;
+          intersectionObserver?.disconnect();
+          intersectionObserver = null;
+          void renderDiagram();
+        }
+      },
+      { rootMargin: '400px 0px' },
+    );
+    intersectionObserver.observe(wrapperRef.value);
+  } else {
+    isVisible.value = true;
+    void renderDiagram();
+  }
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown);
+  intersectionObserver?.disconnect();
+  resizeObserver?.disconnect();
 });
 
 watch(isDark, () => {
-  void renderDiagram();
+  if (isVisible.value) {
+    void renderDiagram();
+  }
 });
 </script>
 
 <template>
-  <div class="mermaid-diagram">
-    <div v-if="svg" ref="svgHost" class="mermaid-svg" v-html="svg" />
-    <pre v-else-if="errorMsg" class="mermaid-error">{{ errorMsg }}&#10;&#10;{{ decodedCode }}</pre>
-    <pre v-else class="mermaid-fallback">{{ decodedCode }}</pre>
+  <div
+    ref="wrapperRef"
+    class="mermaid-diagram-wrap"
+    :class="{
+      'can-scroll-left': canScrollLeft,
+      'can-scroll-right': canScrollRight,
+    }"
+  >
+    <button
+      v-if="svg"
+      type="button"
+      class="mermaid-expand-btn"
+      aria-label="Expand diagram"
+      title="Expand diagram"
+      @click="openLightbox"
+    >
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+      </svg>
+    </button>
+
+    <div ref="scrollHost" class="mermaid-diagram" @scroll.passive="updateScrollState">
+      <div v-if="svg" ref="svgHost" class="mermaid-svg" v-html="svg" />
+      <pre v-else-if="errorMsg" class="mermaid-error">{{ errorMsg }}&#10;&#10;{{ decodedCode }}</pre>
+      <pre v-else class="mermaid-fallback">{{ decodedCode }}</pre>
+    </div>
+
+    <Teleport to="body">
+      <div
+        v-if="isLightboxOpen"
+        class="mermaid-lightbox-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Expanded diagram view"
+        @click.self="closeLightbox"
+      >
+        <div class="mermaid-lightbox-panel">
+          <div class="mermaid-lightbox-toolbar">
+            <span class="mermaid-lightbox-zoom-label">{{ Math.round(zoom * 100) }}%</span>
+            <button type="button" class="mermaid-lb-btn" aria-label="Zoom out" @click="adjustZoom(-0.25)">-</button>
+            <button type="button" class="mermaid-lb-btn" @click="resetZoom">Reset</button>
+            <button type="button" class="mermaid-lb-btn" aria-label="Zoom in" @click="adjustZoom(0.25)">+</button>
+            <button type="button" class="mermaid-lb-btn mermaid-lb-close" aria-label="Close" @click="closeLightbox">Close</button>
+          </div>
+          <div ref="lightboxHost" class="mermaid-lightbox-canvas" v-html="svg" />
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
