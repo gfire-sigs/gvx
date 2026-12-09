@@ -189,6 +189,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/platform/systrap/islandarena_xplat.go` | This file holds the state machine of the trampoline slots of one address space. |
 | `pkg/sentry/platform/systrap/islandslot_xplat.go` | islandSlot describes one trampoline slot of the Windows engine. |
 | `pkg/sentry/platform/systrap/membarrier_windows.go` | NT statuses of a call on a thread or a process that is ending. |
+| `pkg/sentry/platform/systrap/mseal_probe_xplat.go` | msealTrapped reports whether the seccomp filter of the process answers mseal(2) with SIGSYS, which crashes the Go runtime. |
 | `pkg/sentry/platform/systrap/nt_windows.go` | This file binds the Windows calls of the engine. |
 | `pkg/sentry/platform/systrap/patcher_amd64_xplat.go` | The amd64 patcher rewrites two instruction classes of a Linux guest. |
 | `pkg/sentry/platform/systrap/patcher_arm64_xplat.go` | The arm64 patcher rewrites four instruction classes of a Linux guest. |
