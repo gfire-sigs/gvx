@@ -213,6 +213,8 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/platform/systrap/storestep_windows.go` | A guest can store into the page that holds the instruction that it runs. |
 | `pkg/sentry/platform/systrap/stubcode_amd64_xplat.go` | The Windows engine has no C toolchain step, so Go code generates the amd64 slot and the spill routine of the fast path. |
 | `pkg/sentry/platform/systrap/stubcode_arm64_xplat.go` | The Windows engine has no C toolchain step, so Go code generates the spill routine of the fast path. |
+| `pkg/sentry/platform/systrap/stubfilter/stubfilter_amd64_xplat.go` | StubProcessWithInitGSBase returns StubProcess plus an allow rule for arch_prctl(ARCH_SET_GS) from initStubProcess with a stub stack address. |
+| `pkg/sentry/platform/systrap/stubfilter/stubfilter_noarch_xplat.go` | RuntimePrecompiledPrograms compiles the architecture-specific stub seccomp programs at runtime on non-amd64 hosts. |
 | `pkg/sentry/platform/systrap/stubfilter_lookup_xplat.go` | The go branch of gVisor checks in stubfilter_precompiled.go, which its generator built on amd64. |
 | `pkg/sentry/platform/systrap/stubhost_windows.go` | The Sentry cannot start a process after hostlockdown.Apply, because the lockdown job allows one process. |
 | `pkg/sentry/platform/systrap/stubimage_windows.go` | stubImageNamePrefix starts the name of every stub image file. |
