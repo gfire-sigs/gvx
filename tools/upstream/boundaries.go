@@ -43,9 +43,10 @@ type BoundaryConfig struct {
 
 // BoundaryReport summarizes discovered Tier 1 and Tier 2 packages and verified files.
 type BoundaryReport struct {
-	Tier1Packages []string
-	Tier2Packages []string
-	VerifiedFiles int
+	Tier1Packages  []string
+	Tier2Packages  []string
+	VerifiedFiles  int
+	SubmoduleFiles map[string]int
 }
 
 // allTargets lists the five supported target OS and architecture pairs.
@@ -199,9 +200,18 @@ var boundaryRules = []importRule{
 		pkg:           "ext",
 		tier:          Tier1Additive,
 		subtree:       true,
-		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/gvx/exttest", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem"},
+		skipTrees:     []string{"ext/extensions/gpu/virtgpu"},
+		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem", "pkg/fd", xSysUnix},
 		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
-		forbiddenProd: []string{"pkg/gvx/exttest"},
+		forbiddenProd: []string{"pkg/gvx/exttest", "ext/extensions/gpu/client/gpurendertest"},
+	},
+	{
+		pkg:           "ext/extensions/gpu/virtgpu",
+		tier:          Tier1Additive,
+		subtree:       true,
+		allowed:       []string{"ext/extensions/gpu/gpuproto", "pkg/gvx/shm", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/fsutil", "pkg/sentry/arch", "pkg/sentry/kernel/auth", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/fd", "pkg/hostarch", "pkg/log", "pkg/safemem", "pkg/sync", "pkg/usermem", "pkg/waiter"},
+		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/gvx", "pkg/rungvx/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+		forbiddenProd: []string{"pkg/gvx/exttest", "pkg/sentry/platform/*", "ext/extensions/gpu/client/gpurendertest"},
 	},
 	{
 		pkg:       "pkg/gvx",
@@ -1052,6 +1062,9 @@ var boundaryExceptions = []importException{
 
 	// pkg/tcpip/link/vxlan: the bound on transmit nesting.
 	{[]string{"pkg/tcpip/link/vxlan"}, "pkg/goid", "VXLAN transmit counts its nesting for each goroutine to stop a route loop"},
+
+	// ext/extensions/gpu/virtgpu: EXECBUFFER installs DRM sync_file descriptors into kernel.FDTable.
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/kernel", "EXECBUFFER FENCE_FD_OUT installs sync_file descriptors into kernel.FDTable"},
 }
 
 // boundaryTestExceptions apply to _test.go files only.
@@ -1121,6 +1134,23 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/sentry/state/stateio", "save and restore unit tests construct stateio async page streams"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/compressio", "save and restore unit tests round-trip streams through compressio"},
 	{[]string{"pkg/gvx"}, "pkg/state", "EROFS restore tests round-trip VFS mounts and open file descriptions"},
+	{[]string{"ext"}, "pkg/gvx/exttest", "tests in ext use shared exttest harness helpers"},
+	{[]string{"ext"}, "pkg/abi/linux/errno", "gpuproto unit tests assert Linux errno values"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "ext/extensions/gpu/client", "integration tests for virtgpu drive the host renderer client"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "ext/extensions/gpu/client/gpurendertest", "integration tests for virtgpu launch the test renderer binary"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, xSysUnix, "Darwin tests for virtgpu allocate host shared-memory descriptors with unix"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/gvx/exttest", "Darwin HVF tests for virtgpu use exttest hypervisor helpers"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/fspath", "VFS unit tests for virtgpu parse virtual paths with fspath.Parse"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/memutil", "blob tests for virtgpu map host shared memory with memutil"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/fsimpl/dev", "VFS fixtures for virtgpu mount devtmpfs for render nodes"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/fsimpl/tmpfs", "VFS fixtures for virtgpu mount tmpfs as the test root"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/ktime", "VFS fixtures for virtgpu supply a synthetic kernel clock"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/limits", "VFS and mm tests for virtgpu attach a limits.LimitSet"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/mm", "blob mm tests for virtgpu map blobs into mm.MemoryManager"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/pgalloc", "blob and VFS tests for virtgpu allocate pgalloc.MemoryFile"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform", "blob tests for virtgpu exercise platform.AddressSpace mappings"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform/hvf", "Darwin HVF tests for virtgpu map shared blobs into HVF"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/uniqueid", "VFS fixtures for virtgpu provide uniqueid.Provider on test contexts"},
 }
 
 func exceptionApplies(ex importException, pkg, imp string) bool {
@@ -1143,12 +1173,20 @@ func (v BoundaryViolation) Unwrap() error { return errForbiddenImport }
 
 // normalizeImport strips module prefixes and maps embedded unix paths to their canonical form.
 func normalizeImport(impPath string) string {
-	trimmed := strings.TrimPrefix(impPath, modulePrefix)
-	trimmed = strings.TrimPrefix(trimmed, legacyModulePrefix)
+	trimmed := normalizeImportRaw(impPath)
 	if trimmed == "internal/xsys/unix" {
 		return "golang.org/x/sys/unix"
 	}
 	return trimmed
+}
+
+func normalizeImportRaw(impPath string) string {
+	trimmed := strings.TrimPrefix(impPath, modulePrefix)
+	return strings.TrimPrefix(trimmed, legacyModulePrefix)
+}
+
+func isIsolatedSubmoduleDir(pkgDir string) bool {
+	return inTree(pkgDir, "ext") || inTree(pkgDir, "tools/shiminterop")
 }
 
 func isStdlibImport(impPath string) bool {
@@ -1188,7 +1226,11 @@ func ruleAppliesToDir(rule importRule, pkgDir string) bool {
 }
 
 func hasCoveringRule(pkgDir string, tier IsolationTier) bool {
-	for _, rule := range boundaryRules {
+	return hasCoveringRuleIn(pkgDir, tier, boundaryRules)
+}
+
+func hasCoveringRuleIn(pkgDir string, tier IsolationTier, rules []importRule) bool {
+	for _, rule := range rules {
 		switch tier {
 		case Tier1Additive:
 			if rule.tier == Tier1Additive && ruleAppliesToDir(rule, pkgDir) {
@@ -1201,6 +1243,21 @@ func hasCoveringRule(pkgDir string, tier IsolationTier) bool {
 		}
 	}
 	return false
+}
+
+func verifySubmoduleCoverage(subPkgs map[string]struct{}, rules []importRule) []error {
+	subDirs := make([]string, 0, len(subPkgs))
+	for dir := range subPkgs {
+		subDirs = append(subDirs, dir)
+	}
+	slices.Sort(subDirs)
+	var errs []error
+	for _, dir := range subDirs {
+		if !hasCoveringRuleIn(dir, Tier1Additive, rules) {
+			errs = append(errs, UncoveredPackageError{Package: dir, Tier: Tier1Additive})
+		}
+	}
+	return errs
 }
 
 func dirNeedsASTBody(pkgDir string) bool {
@@ -1218,6 +1275,9 @@ func verifyGlobalBoundaries(relSlash, pkgDir string, tier IsolationTier, impPath
 		return BoundaryViolation{}, false
 	}
 	imp := normalizeImport(impPath)
+	if isIsolatedSubmoduleDir(pkgDir) {
+		imp = normalizeImportRaw(impPath)
+	}
 	if !inTree(pkgDir, "e2e") && matchImportPattern("e2e/*", imp) {
 		return BoundaryViolation{File: relSlash, Import: impPath, Package: pkgDir, Reason: "package must never import e2e suite"}, true
 	}
@@ -1283,6 +1343,9 @@ func validateOneImport(relSlash, pkgDir string, tier IsolationTier, rule importR
 		return BoundaryViolation{}, false
 	}
 	imp := normalizeImport(impPath)
+	if isIsolatedSubmoduleDir(pkgDir) {
+		imp = normalizeImportRaw(impPath)
+	}
 	if pattern, bad := matchAny(rule.forbidden, imp); bad {
 		if _, exempt := matchAny(rule.forbiddenExcept, imp); !exempt {
 			return BoundaryViolation{File: relSlash, Import: impPath, Package: rule.pkg, Reason: "forbidden by SPEC 2.1 (" + pattern + ")"}, true
@@ -1458,9 +1521,9 @@ func matchesAnyTarget(name string, header []byte) (bool, error) {
 }
 
 type boundaryFileJob struct {
-	abs       string
-	relSlash  string
-	submodule bool
+	abs           string
+	relSlash      string
+	submoduleRoot string
 }
 
 type boundaryFileResult struct {
@@ -1508,7 +1571,7 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 			}
 			if relSlash != "." {
 				if _, statErr := os.Stat(filepath.Join(abs, "go.mod")); statErr == nil {
-					if relSlash == "tools/shiminterop" {
+					if relSlash == "tools/shiminterop" || relSlash == "ext" {
 						return collectSubmoduleJobs(abs, relSlash, &jobs)
 					}
 					return filepath.SkipDir
@@ -1545,6 +1608,7 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 	wg.Wait()
 
 	pkgs := make(map[string]*discoveredPkg)
+	subPkgs := make(map[string]struct{})
 	var errs []error
 	for i, job := range jobs {
 		res := results[i]
@@ -1554,7 +1618,15 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 		for _, v := range res.violations {
 			errs = append(errs, v)
 		}
-		if job.submodule || !res.matchedTarget {
+		if job.submoduleRoot != "" {
+			if report.SubmoduleFiles == nil {
+				report.SubmoduleFiles = make(map[string]int)
+			}
+			report.SubmoduleFiles[job.submoduleRoot]++
+			subPkgs[path.Dir(job.relSlash)] = struct{}{}
+			continue
+		}
+		if !res.matchedTarget {
 			continue
 		}
 		pkgDir := path.Dir(job.relSlash)
@@ -1607,6 +1679,8 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 		}
 	}
 
+	errs = append(errs, verifySubmoduleCoverage(subPkgs, boundaryRules)...)
+
 	return report, errors.Join(errs...)
 }
 
@@ -1616,14 +1690,14 @@ func verifyOneBoundaryJob(fset *token.FileSet, job boundaryFileJob) boundaryFile
 		return boundaryFileResult{err: fmt.Errorf("read %s: %w", job.relSlash, err)}
 	}
 	tier := Tier1Additive
-	if !job.submodule {
+	if job.submoduleRoot == "" {
 		tier = ClassifyFile(job.relSlash)
 	}
 	vs, pkgEnd, err := parseAndAuditSource(fset, job.abs, job.relSlash, tier, src)
 	if err != nil {
 		return boundaryFileResult{err: err}
 	}
-	if job.submodule {
+	if job.submoduleRoot != "" {
 		return boundaryFileResult{violations: vs, tier: tier}
 	}
 	matched, err := matchesAnyTarget(path.Base(job.relSlash), src[:pkgEnd])
@@ -1633,8 +1707,8 @@ func verifyOneBoundaryJob(fset *token.FileSet, job boundaryFileJob) boundaryFile
 	return boundaryFileResult{violations: vs, matchedTarget: matched, tier: tier}
 }
 
-// collectSubmoduleJobs queues Go files inside tools/shiminterop for SPEC 2.1 verification
-// while excluding the isolated module from root-module discovery.
+// collectSubmoduleJobs queues Go files inside audited nested Go modules for
+// SPEC 2.1 verification while excluding them from root-module discovery.
 func collectSubmoduleJobs(subRoot, subRel string, jobs *[]boundaryFileJob) error {
 	err := filepath.WalkDir(subRoot, func(abs string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -1642,7 +1716,7 @@ func collectSubmoduleJobs(subRoot, subRel string, jobs *[]boundaryFileJob) error
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "vendor", "testdata":
+			case ".git", ".agents", "vendor", "third_party", "testdata":
 				return filepath.SkipDir
 			}
 			return nil
@@ -1655,9 +1729,9 @@ func collectSubmoduleJobs(subRoot, subRel string, jobs *[]boundaryFileJob) error
 			return relErr
 		}
 		*jobs = append(*jobs, boundaryFileJob{
-			abs:       abs,
-			relSlash:  subRel + "/" + filepath.ToSlash(rel),
-			submodule: true,
+			abs:           abs,
+			relSlash:      subRel + "/" + filepath.ToSlash(rel),
+			submoduleRoot: subRel,
 		})
 		return nil
 	})
