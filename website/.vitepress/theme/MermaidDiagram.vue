@@ -156,7 +156,7 @@ onMounted(() => {
           void renderDiagram();
         }
       },
-      { rootMargin: '400px 0px' },
+      { rootMargin: '900px 0px' },
     );
     intersectionObserver.observe(wrapperRef.value);
   } else {
