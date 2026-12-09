@@ -284,6 +284,11 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 	}
 	defer tk.Destroy()
 	defer cleanupNetLog()
+	untrack, err := s.trackProcesses(k)
+	if err != nil {
+		return 1, err
+	}
+	defer untrack()
 
 	sctx := k.SupervisorContext()
 	mntns, err := s.buildKernelRootMountNamespace(sctx, k, creds)

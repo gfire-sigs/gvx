@@ -27,10 +27,13 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/gvx/control"
+	"z.gfire.dev/gvx/pkg/gvx/procdeps"
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/outputgate"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
 
 // ErrDurabilityLost reports that a host flush failed after a sync call of the
@@ -41,6 +44,25 @@ var ErrDurabilityLost = errors.New("gvx: a volume lost a change that a sync call
 // ExitDurabilityLost is the exit status of a sandbox that ends with
 // ErrDurabilityLost. It is EX_IOERR of sysexits.h.
 const ExitDurabilityLost = 74
+
+// ExternalSyncScope is the unit that the output gate of a sandbox with an
+// ExternalSync volume uses.
+type ExternalSyncScope string
+
+const (
+	// ExternalSyncScopeSandbox makes every output of the sandbox wait for
+	// every sync call that returned before its host flush.
+	ExternalSyncScopeSandbox ExternalSyncScope = "sandbox"
+
+	// ExternalSyncScopeProcess makes an output of a guest process wait only
+	// for the sync calls that the process depends on: its own, and those of
+	// each process whose data reached it. The sandbox follows the system
+	// calls of the guest to find them (package procdeps). An output that it
+	// cannot give to one process waits as in the sandbox scope. Today that
+	// is every output except the standard streams of the guest. A restored
+	// sandbox uses the sandbox scope.
+	ExternalSyncScopeProcess ExternalSyncScope = "process"
+)
 
 // stdioGateLimit is the largest amount of guest output, in bytes, that one
 // host stream holds while a promise waits. A guest that writes more waits in
@@ -63,7 +85,15 @@ func (c *Config) hasExternalSync() bool {
 // leaves through such a way can depend on a change that a power failure still
 // removes.
 func (c *Config) validateExternalSync() error {
+	switch c.ExternalSyncScope {
+	case "", ExternalSyncScopeSandbox, ExternalSyncScopeProcess:
+	default:
+		return fmt.Errorf("%w: unknown ExternalSyncScope %q (use %q or %q)", ErrInvalidConfig, c.ExternalSyncScope, ExternalSyncScopeSandbox, ExternalSyncScopeProcess)
+	}
 	if !c.hasExternalSync() {
+		if c.ExternalSyncScope != "" {
+			return fmt.Errorf("%w: ExternalSyncScope needs a volume mount with ExternalSync", ErrInvalidConfig)
+		}
 		return nil
 	}
 	reject := func(what string) error {
@@ -216,6 +246,10 @@ type externalSync struct {
 
 	// lost holds the failure of the gate.
 	lost atomic.Pointer[error]
+
+	// tracker finds the promises that each guest process depends on. It is
+	// nil in the sandbox scope.
+	tracker *procdeps.Tracker
 }
 
 // syncImage describes the image file of a volume that outlives the sandbox.
@@ -239,6 +273,43 @@ func newExternalSync(s *Sandbox) *externalSync {
 		s.killGuestForLostDurability()
 	})
 	return x
+}
+
+// trackProcesses makes the output gate follow the processes of k when the
+// configuration asks for the process scope. The caller runs it before the
+// first task of k starts, and it calls the returned function after the last
+// task ended.
+func (s *Sandbox) trackProcesses(k *kernel.Kernel) (stop func(), err error) {
+	x := s.extSync
+	if x == nil || s.cfg.ExternalSyncScope != ExternalSyncScopeProcess {
+		return func() {}, nil
+	}
+	if s.cfg.TTY {
+		// A terminal stops and continues processes without a system call of
+		// a process, and its three streams share their modes. Neither has a
+		// rule, so the sandbox keeps the sandbox scope.
+		return func() {}, nil
+	}
+	tr := procdeps.New(&x.gate)
+	if err := tr.Attach(k); err != nil {
+		return nil, err
+	}
+	x.mu.Lock()
+	x.tracker = tr
+	x.mu.Unlock()
+	return func() { procdeps.Detach(k) }, nil
+}
+
+// ticketFor returns the promises that an output of the task of ctx depends
+// on.
+func (x *externalSync) ticketFor(ctx gvcontext.Context) outputgate.Ticket {
+	x.mu.Lock()
+	tr := x.tracker
+	x.mu.Unlock()
+	if tr == nil {
+		return x.gate.Ticket()
+	}
+	return tr.TicketFor(ctx)
 }
 
 // killGuestForLostDurability ends the guest with SIGKILL. A guest that
@@ -450,8 +521,28 @@ type gatedWriter struct {
 	q  *outputgate.Queue[[]byte]
 }
 
-// Write implements io.Writer.Write.
+// Write implements io.Writer.Write. The output depends on every promise of
+// the sandbox.
 func (g *gatedWriter) Write(p []byte) (int, error) {
+	return g.write(p, nil)
+}
+
+// WriteFor writes an output of the guest task of ctx. In the process scope
+// the output waits only for the promises that the task depends on.
+func (g *gatedWriter) WriteFor(ctx gvcontext.Context, p []byte) (int, error) {
+	if len(p) == 0 || g.q.Idle() {
+		return g.write(p, nil)
+	}
+	// The ticket names what the task depended on when it made the output.
+	// The task can depend on more by the time the queue takes the output,
+	// and that is no reason for this output to wait.
+	t := g.x.ticketFor(ctx)
+	return g.write(p, &t)
+}
+
+// write sends p with the ticket t, or with every promise of the sandbox when
+// t is nil.
+func (g *gatedWriter) write(p []byte, t *outputgate.Ticket) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -461,8 +552,14 @@ func (g *gatedWriter) Write(p []byte) (int, error) {
 		return g.w.Write(p)
 	}
 	held := bytes.Clone(p)
+	send := func() outputgate.SendResult {
+		if t != nil {
+			return g.q.SendTicket(held, len(held), *t)
+		}
+		return g.q.Send(held, len(held))
+	}
 	for {
-		switch g.q.Send(held, len(held)) {
+		switch send() {
 		case outputgate.Pass:
 			return g.w.Write(p)
 		case outputgate.Held:

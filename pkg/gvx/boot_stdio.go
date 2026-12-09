@@ -785,7 +785,12 @@ func (f *stdioFD) Write(ctx gvcontext.Context, src usermem.IOSequence, _ vfs.Wri
 			out = translateONLCR(out)
 		}
 		f.mu.Lock()
-		_, wErr := f.writer.Write(out)
+		var wErr error
+		if gw, ok := f.writer.(*gatedWriter); ok {
+			_, wErr = gw.WriteFor(ctx, out)
+		} else {
+			_, wErr = f.writer.Write(out)
+		}
 		f.mu.Unlock()
 		if wErr != nil {
 			return 0, linuxerr.EIO
@@ -793,6 +798,9 @@ func (f *stdioFD) Write(ctx gvcontext.Context, src usermem.IOSequence, _ vfs.Wri
 	}
 	return int64(n), inErr
 }
+
+// OutputSink implements procdeps.Sink.
+func (f *stdioFD) OutputSink() {}
 
 func (f *stdioFD) PWrite(ctx gvcontext.Context, src usermem.IOSequence, _ int64, opts vfs.WriteOptions) (int64, error) {
 	return f.Write(ctx, src, opts)

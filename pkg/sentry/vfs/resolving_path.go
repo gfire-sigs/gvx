@@ -226,6 +226,7 @@ func (rp *ResolvingPath) Copy() *ResolvingPath {
 
 // Release decrements references if needed and returns the object to the pool.
 func (rp *ResolvingPath) Release(ctx context.Context) {
+	rp.observeEnd(ctx)
 	rp.deferred.Release(ctx)
 	rp.root = VirtualDentry{}
 	rp.decRefStartAndMount(ctx)
@@ -608,6 +609,7 @@ func (rp *ResolvingPath) HandleJump(target VirtualDentry) (bool, error) {
 }
 
 func (rp *ResolvingPath) handleError(ctx context.Context, err error) bool {
+	defer rp.observeSwitch(ctx, rp.mount)
 	switch err.(type) {
 	case resolveMountRootOrJumpError:
 		// Switch to the new Mount. We hold references on the Mount and Dentry.

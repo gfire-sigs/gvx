@@ -38,8 +38,9 @@ var keyctlSysno = map[arch.Arch]uintptr{
 // with KeyringMode=shared, such as run-lock.mount, and fails the unit with
 // status 237/KEYRING when keyctl(2) returns ENOSYS. The Sentry has no user
 // keyring and cannot add a key to any keyring, so the user keyring is always
-// empty. This init lets that one link succeed as a no-op.
-func init() {
+// empty. This function lets that one link succeed as a no-op.
+// installSyscalls calls it.
+func installKeyctl() {
 	for _, table := range kernel.SyscallTables() {
 		sysno, ok := keyctlSysno[table.Arch]
 		if !ok {

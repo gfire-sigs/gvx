@@ -563,6 +563,11 @@ type Config struct {
 	// Requires AutoPublishPorts and the nat network mode.
 	AutoPublishAddr string
 
+	// ExternalSyncScope selects what the output of the guest waits for in a
+	// sandbox with an ExternalSync volume. The zero value is
+	// ExternalSyncScopeSandbox.
+	ExternalSyncScope ExternalSyncScope
+
 	// DynamicPorts enables runtime loopback port publishing (`port add`) under
 	// host lockdown without automatic guest port polling. It needs nat mode.
 	DynamicPorts bool

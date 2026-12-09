@@ -154,6 +154,7 @@ This table maps every registered subcommand to its implementing function and fil
 | `--host-dns` | `HostDNSServers` | `imagecmd.go` |
 | `-p`, `--publish` | `PortForwards` | `run_flags.go` |
 | `-P`, `--auto-publish`, `--auto-publish-addr` | `PublishAll`, `AutoPublishPorts`, `AutoPublishAddr` | `run_flags.go` |
+| `--external-sync-scope` | `ExternalSyncScope` | `run_flags.go` |
 | `--dynamic-ports`, `--dynamic-ports-addr` | `DynamicPorts`, `DynamicPortAddrs` | `run_flags.go` |
 | `--unix-forward` | `UnixForwards` | `run_flags.go` |
 | `-image`, `-bin` | `OCIImage`, `BinaryPath` | `run_flags.go` |

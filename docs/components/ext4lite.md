@@ -67,7 +67,7 @@ Inode `8` reserves a 1,024-block (4 MiB) big-endian JBD2 journal in group `0` ru
 | A volume without a journal defers only the sync of file data. | Its metadata flush has no log, so it keeps the host flush. |
 | A host without a barrier call keeps the flush inside each sync call. | Only macOS has such a call, on HFS and APFS. The mount probes it. |
 
-A sandbox sets the option for a volume mount with `sync=external` (`Mount.ExternalSync`, `pkg/gvx/external_sync.go`). [`moonshot-external-synchrony.md`](../moonshot-external-synchrony.md) describes the output gate that the option needs.
+A sandbox sets the option for a volume mount with `sync=external` (`Mount.ExternalSync`, `pkg/gvx/external_sync.go`). [`moonshot-external-synchrony.md`](../moonshot-external-synchrony.md) describes the output gate that the option needs. `Config.ExternalSyncScope` selects what an output waits for: every sync call of the sandbox, or only the sync calls that its process depends on (Section 7.5 there, `pkg/gvx/procdeps`).
 
 ### 2.4 Shared Locks, Overlays, Block Statistics, and Validation
 

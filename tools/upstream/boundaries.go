@@ -216,8 +216,24 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "pkg/outputgate", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/procdeps", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "pkg/outputgate", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
+	},
+	{
+		// The tracker of the process scope of external synchrony reads the
+		// kernel of the guest and gives tickets of the output gate.
+		pkg:     "pkg/gvx/procdeps",
+		tier:    Tier1Additive,
+		allowed: []string{"internal/weakmap", "pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/outputgate", pkgSentryAll},
+		forbidden: append([]string{
+			"pkg/gvx",
+			"pkg/gvx/control/*",
+			"pkg/oci/*",
+			"pkg/netbackend/*",
+			"pkg/hostlockdown/*",
+			"pkg/tcpip/*",
+			"pkg/sentry/platform/*",
+		}, runtimeOuterBans...),
 	},
 	{
 		pkg:       "pkg/gvx/exttest",
