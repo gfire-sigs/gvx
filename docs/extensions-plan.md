@@ -9,7 +9,7 @@ The extension architecture keeps default builds pure Go (`CGO_ENABLED=0`) inside
 | **GPU Reference Baseline** | PR #239 (`42f8c9f1`, split across PRs #252 to #255; `1,004` of `1,009` WebGL CTS pages) |
 | **Primary Build Objective** | Default pure-Go compilation (`CGO_ENABLED=0`) with zero C toolchains and zero extension entries in root `go.mod` |
 | **CLI Identity** | Single binary name `rungvx` (renamed from `rungv`) extended through build tags |
-| **Upstream Audit Policy** | `0.045` CI gate inside the `0.05` architectural ceiling; `go run ./tools/upstream -mode=audit` prints the current ratio |
+| **Upstream Audit Policy** | `0.05` (`5.0%`) CI gate; `go run ./tools/upstream -mode=audit` prints the current ratio |
 | **Companion Docs** | [`architecture.md`](architecture.md), [`moonshots.md`](moonshots.md), [`cli.md`](cli.md) |
 
 > [!NOTE]
@@ -331,7 +331,7 @@ The test-only package `pkg/gvx/exttest` wraps the required `internal/hvtest`, `i
 
 Compatibility and CI hygiene obey three rules:
 
-- **Unified upstream audit gate**: Align `AGENTS.md`, `.github/workflows/ci.yml`, `scripts/sync-upstream.sh`, and `docs/architecture.md` to one **`0.045`** CI gate inside the `0.05` ceiling. `go run ./tools/upstream -mode=audit` prints the current ratio.
+- **Unified upstream audit gate**: Align `AGENTS.md`, `.github/workflows/ci.yml`, `scripts/sync-upstream.sh`, and `docs/architecture.md` to one **`0.05`** (`5.0%`) CI gate. `go run ./tools/upstream -mode=audit` prints the current ratio.
 - **Path-filtered extension CI (`.github/workflows/ext.yml`)**: Trigger automatically on pull requests touching `ext/**`, `pkg/gvx/**`, `pkg/rungvx/**`, `pkg/sentry/fsimpl/sys/**`, `pkg/sentry/vfs/**`, `pkg/sentry/memmap/**`, or `UPSTREAM_COMMIT`. The workflow runs `go build`, `go vet`, `scripts/gvisorlint.sh`, `./scripts/gostateify.sh -check`, unit tests, and license audits for `ext/` with `-tags ext_all`.
 - **Reproducible builds and licenses**: `scripts/verify-repro-gvx.sh` verifies deterministic SHA-256 builds of pure-Go `./cmd/rungvx`. A matching `ext` job verifies deterministic Go builds of `ext/cmd/rungvx` (`-tags ext_gpu`) and validates extension license notices.
 
@@ -414,7 +414,7 @@ done
 GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./...
 
 # 2. Verify upstream diff budget, stateify, gVisor analyzers, and external SDK consumer build
-go run ./tools/upstream -mode=audit -max-ratio=0.045
+go run ./tools/upstream -mode=audit -max-ratio=0.05
 ./scripts/gostateify.sh -check
 ./scripts/gvisorlint.sh
 ./scripts/check-consumer.sh

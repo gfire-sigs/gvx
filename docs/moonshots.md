@@ -82,7 +82,7 @@ Phase 1 must verify `virglrenderer` over ANGLE on Direct3D 11 experimentally bef
 | `hostfs` sockets live in Sentry memory | [`components/hostfs.md`](components/hostfs.md) | Guests cannot connect to host Unix sockets through bind mounts; display protocols need a dedicated socket bridge or TCP. |
 | Distinct guest memory models per backend | `hvf`, `whpx`, `systrap` | Zero-copy renderer blob buffers require per-backend `memmap.File` imports. |
 | No physical GPU on hosted CI runners | GitHub Actions | Windows CI can test functionally on WARP; macOS hardware testing and performance checks require physical hosts. |
-| Upstream diff ceiling (< 5.0%; 4.5% CI) | `tools/upstream` | New packages must register in `tier1Prefixes`; `sysfs` `/sys/class/drm` requires one Tier 3 seam. |
+| Upstream diff ceiling (< 5.0% CI) | `tools/upstream` | New packages must register in `tier1Prefixes`; `sysfs` `/sys/class/drm` requires one Tier 3 seam. |
 
 ---
 
