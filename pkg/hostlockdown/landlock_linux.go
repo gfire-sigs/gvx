@@ -17,8 +17,11 @@
 package hostlockdown
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -174,14 +177,143 @@ func applyLandlock(mounts []HostMount) ([]string, error) {
 	return mountsReal, nil
 }
 
-func addLandlockMountRule(rulesetFD int, realPath string, handled uint64, readOnly, isFile bool) error {
-	openFlags := unix.O_PATH | unix.O_CLOEXEC
+func openatRetry(dirfd int, name string, openFlags int) (int, error) {
+	for range 32 {
+		fd, err := unix.Openat(dirfd, name, openFlags, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return -1, err
+		}
+		return fd, nil
+	}
+	return -1, unix.EINTR
+}
+
+func fstatRetry(fd int, st *unix.Stat_t) error {
+	for range 32 {
+		err := unix.Fstat(fd, st)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err
+	}
+	return unix.EINTR
+}
+
+// openMountNoSymlinksWalk resolves a clean non-root absolute path component by
+// component from "/" without traversing any symbolic link.
+func openMountNoSymlinksWalk(realPath string, openFlags int) (int, error) {
+	if !filepath.IsAbs(realPath) || realPath != filepath.Clean(realPath) || filepath.Dir(realPath) == realPath {
+		return -1, unix.EINVAL
+	}
+	parts := strings.Split(strings.TrimPrefix(realPath, "/"), "/")
+	if len(parts) == 0 {
+		return -1, unix.EINVAL
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return -1, unix.EINVAL
+		}
+	}
+
+	dirFD, err := openatRetry(unix.AT_FDCWD, "/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC)
+	if err != nil {
+		return -1, err
+	}
+	const dirFlags = unix.O_PATH | unix.O_NOFOLLOW | unix.O_DIRECTORY | unix.O_CLOEXEC
+	for _, seg := range parts[:len(parts)-1] {
+		nextFD, err := openatRetry(dirFD, seg, dirFlags)
+		if err != nil {
+			if errors.Is(err, unix.ENOTDIR) {
+				var st unix.Stat_t
+				if statErr := unix.Fstatat(dirFD, seg, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil && (st.Mode&unix.S_IFMT) == unix.S_IFLNK {
+					err = unix.ELOOP
+				}
+			}
+			_ = unix.Close(dirFD)
+			return -1, err
+		}
+		_ = unix.Close(dirFD)
+		dirFD = nextFD
+	}
+
+	fd, err := openatRetry(dirFD, parts[len(parts)-1], openFlags)
+	_ = unix.Close(dirFD)
+	if err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
+
+// openMountNoSymlinks opens realPath without traversing symbolic links.
+// It uses openat2 with RESOLVE_NO_SYMLINKS on Linux and walks components with
+// openat on Android or when openat2 returns ENOSYS or EPERM.
+func openMountNoSymlinks(realPath string, openFlags int) (int, error) {
+	if runtime.GOOS == "android" {
+		return openMountNoSymlinksWalk(realPath, openFlags)
+	}
+	how := unix.OpenHow{
+		Flags:   uint64(uint32(openFlags)),
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	}
+	for range 32 {
+		fd, err := unix.Openat2(unix.AT_FDCWD, realPath, &how)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+			return openMountNoSymlinksWalk(realPath, openFlags)
+		}
+		if err != nil {
+			return -1, err
+		}
+		return fd, nil
+	}
+	return -1, unix.EINTR
+}
+
+// openLandlockMountPath opens realPath without following symbolic links and
+// verifies that the opened descriptor matches the expected file or directory
+// mount type.
+func openLandlockMountPath(realPath string, isFile bool) (int, error) {
+	if !filepath.IsAbs(realPath) || realPath != filepath.Clean(realPath) || filepath.Dir(realPath) == realPath {
+		return -1, fmt.Errorf("hostlockdown: mount path %q for Landlock must be a clean non-root absolute path", realPath)
+	}
+	openFlags := unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	if !isFile {
 		openFlags |= unix.O_DIRECTORY
 	}
-	pathFD, err := unix.Open(realPath, openFlags, 0)
+	pathFD, err := openMountNoSymlinks(realPath, openFlags)
 	if err != nil {
-		return fmt.Errorf("hostlockdown: open mount %q for Landlock: %w", realPath, err)
+		return -1, fmt.Errorf("hostlockdown: open mount %q for Landlock: %w", realPath, err)
+	}
+	var st unix.Stat_t
+	if err := fstatRetry(pathFD, &st); err != nil {
+		_ = unix.Close(pathFD)
+		return -1, fmt.Errorf("hostlockdown: stat mount %q for Landlock: %w", realPath, err)
+	}
+	fileType := st.Mode & unix.S_IFMT
+	if fileType == unix.S_IFLNK {
+		_ = unix.Close(pathFD)
+		return -1, fmt.Errorf("hostlockdown: open mount %q for Landlock: %w", realPath, unix.ELOOP)
+	}
+	if isFile && fileType != unix.S_IFREG {
+		_ = unix.Close(pathFD)
+		return -1, fmt.Errorf("hostlockdown: file mount %q is not a regular file (mode %#o)", realPath, fileType)
+	}
+	if !isFile && fileType != unix.S_IFDIR {
+		_ = unix.Close(pathFD)
+		return -1, fmt.Errorf("hostlockdown: directory mount %q is not a directory (mode %#o)", realPath, fileType)
+	}
+	return pathFD, nil
+}
+
+func addLandlockMountRule(rulesetFD int, realPath string, handled uint64, readOnly, isFile bool) error {
+	pathFD, err := openLandlockMountPath(realPath, isFile)
+	if err != nil {
+		return err
 	}
 	defer unix.Close(pathFD)
 
