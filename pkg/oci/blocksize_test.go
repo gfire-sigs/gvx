@@ -29,7 +29,7 @@ import (
 	"z.gfire.dev/gvx/pkg/erofs"
 )
 
-var allBlockSizes = []int{4096, 16384, 65536}
+var allBlockSizes = []int{4096, 8192, 16384, 32768, 65536}
 
 // compileTarWithBlockSize compiles raw with an explicit block size. It skips
 // the test when pkg/erofs refuses images of that size in the current build,
