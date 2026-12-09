@@ -30,6 +30,12 @@
 // ticket only waits longer, so a channel can take the ticket at any point
 // after the guest produced the output.
 //
+// The ticket of Gate.Ticket names every promise of the sandbox, which is
+// right for an output whose producer is not known. A Deps is the set of
+// promises that one part of the guest depends on, for example one process.
+// An output of that part takes the ticket of its Deps, and it does not wait
+// for a promise that the part never saw.
+//
 // A channel uses one of two forms. Wait blocks the producer until the ticket
 // is durable. A Queue holds the output and lets the producer continue.
 package outputgate
@@ -325,6 +331,64 @@ func (g *Gate) readyLocked(t Ticket) bool {
 		}
 	}
 	return true
+}
+
+// Ready reports whether every promise of t is durable. It reports false for
+// a gate with a failure, because such a gate releases no output.
+func (g *Gate) Ready(t Ticket) bool {
+	if t.need == nil && g.busy.Load() < failedBit {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.failure == nil && g.readyLocked(t)
+}
+
+// ReadyEach reports for each ticket of ts whether every promise of it was
+// durable at one moment. It reports false for each ticket of a gate with a
+// failure. It appends to ready[:0] and returns the result.
+func (g *Gate) ReadyEach(ts []Ticket, ready []bool) []bool {
+	ready = ready[:0]
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, t := range ts {
+		ready = append(ready, g.failure == nil && g.readyLocked(t))
+	}
+	return ready
+}
+
+// WaitAny blocks until every promise of one ticket of ts is durable. It
+// tells each volume that an output waits for its promise. It returns the
+// failure of the gate when a volume lost a promise or the gate closed, and
+// the error of ctx when ctx ends first.
+func (g *Gate) WaitAny(ctx context.Context, ts []Ticket) error {
+	for {
+		g.mu.Lock()
+		if g.failure != nil {
+			err := g.failure
+			g.mu.Unlock()
+			return err
+		}
+		for _, t := range ts {
+			if g.readyLocked(t) {
+				g.mu.Unlock()
+				return nil
+			}
+		}
+		for _, t := range ts {
+			g.demandLocked(t)
+		}
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // Wait blocks until every promise of t is durable. It returns the failure of
