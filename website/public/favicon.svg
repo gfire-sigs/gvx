@@ -1,12 +1,49 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2563eb" />
-      <stop offset="100%" stop-color="#1d4ed8" />
-    </linearGradient>
-  </defs>
-  <rect width="64" height="64" rx="14" fill="url(#bg)" />
-  <rect x="14" y="14" width="36" height="36" rx="8" stroke="#ffffff" stroke-width="3" stroke-opacity="0.35" />
-  <path d="M22 24h20v16H22z" rx="3" fill="#ffffff" fill-opacity="0.14" stroke="#ffffff" stroke-width="2.5" />
-  <path d="M27 32h10M32 27v10" stroke="#93c5fd" stroke-width="2.5" stroke-linecap="round" />
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <!-- Matte charcoal tile matching OG thumbnail -->
+  <rect width="64" height="64" rx="14" fill="#09090b" />
+
+  <!-- Outer protective hexagon boundary -->
+  <polygon
+    points="32,7 54,19.5 54,44.5 32,57 10,44.5 10,19.5"
+    fill="#18181b"
+    fill-opacity="0.65"
+    stroke="#52525b"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+
+  <!-- Inner isometric cube faces -->
+  <!-- Top face -->
+  <polygon
+    points="32,16 46,24 32,32 18,24"
+    fill="#334155"
+    fill-opacity="0.7"
+  />
+  <!-- Left face (cobalt-blue accent) -->
+  <polygon
+    points="18,24 32,32 32,48 18,40"
+    fill="#2563eb"
+    fill-opacity="0.85"
+  />
+  <!-- Right face -->
+  <polygon
+    points="32,32 46,24 46,40 32,48"
+    fill="#1e293b"
+    fill-opacity="0.85"
+  />
+
+  <!-- Crisp wireframe edges -->
+  <polygon
+    points="32,16 46,24 46,40 32,48 18,40 18,24"
+    stroke="#93c5fd"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M18 24 L32 32 L46 24 M32 32 L32 48"
+    stroke="#93c5fd"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
 </svg>
