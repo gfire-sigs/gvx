@@ -29,6 +29,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 
@@ -601,4 +602,381 @@ func TestLinuxApplyWithAllowBindAttach(t *testing.T) {
 		t.Fatalf("Openat(dirFD, ok.txt) = %v, want nil", err)
 	}
 	_ = unix.Close(fd)
+}
+
+func TestOpenLandlockMountPathEnforcesNoSymlinksAndFileType(t *testing.T) {
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	subDir := filepath.Join(realDir, "sub")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	nestedDir := filepath.Join(subDir, "nested")
+	if err := os.Mkdir(nestedDir, 0o700); err != nil {
+		t.Fatalf("Mkdir(nested): %v", err)
+	}
+	targetFile := filepath.Join(subDir, "target.txt")
+	if err := os.WriteFile(targetFile, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	fifoPath := filepath.Join(realDir, "pipe")
+	hasFIFO := true
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		if runtime.GOOS == "android" && isAccessDenied(err) {
+			hasFIFO = false
+		} else {
+			t.Fatalf("Mkfifo: %v", err)
+		}
+	}
+	sockDir, err := os.MkdirTemp("", "gvx-ll-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp(sock): %v", err)
+	}
+	defer os.RemoveAll(sockDir)
+	realSockDir, err := filepath.EvalSymlinks(sockDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(sockDir): %v", err)
+	}
+	sockPath := filepath.Join(realSockDir, "s")
+	sockLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Listen(unix): %v", err)
+	}
+	defer sockLn.Close()
+
+	fileLink := filepath.Join(realDir, "file-link")
+	if err := os.Symlink(targetFile, fileLink); err != nil {
+		t.Fatalf("Symlink(file): %v", err)
+	}
+	dirLink := filepath.Join(realDir, "dir-link")
+	if err := os.Symlink(subDir, dirLink); err != nil {
+		t.Fatalf("Symlink(dir): %v", err)
+	}
+	danglingLink := filepath.Join(realDir, "dangling-link")
+	if err := os.Symlink(filepath.Join(realDir, "missing"), danglingLink); err != nil {
+		t.Fatalf("Symlink(dangling): %v", err)
+	}
+
+	fd, err := openLandlockMountPath(targetFile, true)
+	if err != nil {
+		t.Fatalf("openLandlockMountPath(regular file, isFile=true) = %v, want nil", err)
+	}
+	_ = unix.Close(fd)
+
+	fd, err = openLandlockMountPath(subDir, false)
+	if err != nil {
+		t.Fatalf("openLandlockMountPath(directory, isFile=false) = %v, want nil", err)
+	}
+	_ = unix.Close(fd)
+
+	if fd, err := openLandlockMountPath(subDir, true); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("openLandlockMountPath(directory, isFile=true) succeeded, want rejection")
+	} else if !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("openLandlockMountPath(directory, isFile=true) = %v, want not a regular file", err)
+	}
+
+	if hasFIFO {
+		if fd, err := openLandlockMountPath(fifoPath, true); err == nil {
+			_ = unix.Close(fd)
+			t.Fatal("openLandlockMountPath(fifo, isFile=true) succeeded, want rejection")
+		} else if !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("openLandlockMountPath(fifo, isFile=true) = %v, want not a regular file", err)
+		}
+	}
+
+	if fd, err := openLandlockMountPath(sockPath, true); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("openLandlockMountPath(unix socket, isFile=true) succeeded, want rejection")
+	} else if !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("openLandlockMountPath(unix socket, isFile=true) = %v, want not a regular file", err)
+	}
+
+	if fd, err := openLandlockMountPath(targetFile, false); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("openLandlockMountPath(regular file, isFile=false) succeeded, want ENOTDIR")
+	} else if !errors.Is(err, unix.ENOTDIR) {
+		t.Errorf("openLandlockMountPath(regular file, isFile=false) = %v, want ENOTDIR", err)
+	}
+
+	for _, tc := range []struct {
+		label string
+		path  string
+	}{
+		{"file symlink", fileLink},
+		{"dir symlink", dirLink},
+		{"dangling symlink", danglingLink},
+	} {
+		if fd, err := openLandlockMountPath(tc.path, true); err == nil {
+			_ = unix.Close(fd)
+			t.Fatalf("openLandlockMountPath(%s, isFile=true) succeeded, want ELOOP", tc.label)
+		} else if !errors.Is(err, unix.ELOOP) {
+			t.Errorf("openLandlockMountPath(%s, isFile=true) = %v, want ELOOP", tc.label, err)
+		}
+		if fd, err := openLandlockMountPath(tc.path, false); err == nil {
+			_ = unix.Close(fd)
+			t.Fatalf("openLandlockMountPath(%s, isFile=false) succeeded, want ELOOP or ENOTDIR", tc.label)
+		} else if !errors.Is(err, unix.ELOOP) && !errors.Is(err, unix.ENOTDIR) {
+			t.Errorf("openLandlockMountPath(%s, isFile=false) = %v, want ELOOP or ENOTDIR", tc.label, err)
+		}
+	}
+
+	for _, badPath := range []string{
+		"relative/path",
+		"/",
+		"//",
+		"/tmp/..",
+		dirLink + "/",
+		subDir + "/.",
+	} {
+		if fd, err := openLandlockMountPath(badPath, false); err == nil {
+			_ = unix.Close(fd)
+			t.Fatalf("openLandlockMountPath(%q, isFile=false) succeeded, want rejection", badPath)
+		}
+		if fd, err := openLandlockMountPath(badPath, true); err == nil {
+			_ = unix.Close(fd)
+			t.Fatalf("openLandlockMountPath(%q, isFile=true) succeeded, want rejection", badPath)
+		}
+	}
+
+	viaLink := filepath.Join(dirLink, "target.txt")
+	if fd, err := openLandlockMountPath(viaLink, true); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("openLandlockMountPath(intermediate symlink file) succeeded, want ELOOP")
+	} else if !errors.Is(err, unix.ELOOP) {
+		t.Errorf("openLandlockMountPath(intermediate symlink file) = %v, want ELOOP", err)
+	}
+	viaLinkDir := filepath.Join(dirLink, "nested")
+	if fd, err := openLandlockMountPath(viaLinkDir, false); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("openLandlockMountPath(intermediate symlink dir) succeeded, want ELOOP")
+	} else if !errors.Is(err, unix.ELOOP) {
+		t.Errorf("openLandlockMountPath(intermediate symlink dir) = %v, want ELOOP", err)
+	}
+
+	// Exercise the component-by-component openat fallback directly so both
+	// openat2 and fallback paths verify intermediate symlink rejection.
+	const fileFlags = unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	const dirFlags = fileFlags | unix.O_DIRECTORY
+	if fd, err := openMountNoSymlinksWalk(targetFile, fileFlags); err != nil {
+		t.Fatalf("openMountNoSymlinksWalk(targetFile) = %v, want nil", err)
+	} else {
+		_ = unix.Close(fd)
+	}
+	if fd, err := openMountNoSymlinksWalk(nestedDir, dirFlags); err != nil {
+		t.Fatalf("openMountNoSymlinksWalk(nestedDir) = %v, want nil", err)
+	} else {
+		_ = unix.Close(fd)
+	}
+	if fd, err := openMountNoSymlinksWalk(viaLink, fileFlags); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("openMountNoSymlinksWalk(intermediate symlink file) succeeded, want ELOOP")
+	} else if !errors.Is(err, unix.ELOOP) {
+		t.Errorf("openMountNoSymlinksWalk(intermediate symlink file) = %v, want ELOOP", err)
+	}
+	if fd, err := openMountNoSymlinksWalk(viaLinkDir, dirFlags); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("openMountNoSymlinksWalk(intermediate symlink dir) succeeded, want ELOOP")
+	} else if !errors.Is(err, unix.ELOOP) {
+		t.Errorf("openMountNoSymlinksWalk(intermediate symlink dir) = %v, want ELOOP", err)
+	}
+	if fd, err := openMountNoSymlinksWalk(filepath.Join(targetFile, "child"), fileFlags); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("openMountNoSymlinksWalk(intermediate regular file) succeeded, want ENOTDIR")
+	} else if !errors.Is(err, unix.ENOTDIR) {
+		t.Errorf("openMountNoSymlinksWalk(intermediate regular file) = %v, want ENOTDIR", err)
+	}
+	for _, badPath := range []string{"/", "/tmp/..", dirLink + "/", "relative/path"} {
+		if fd, err := openMountNoSymlinksWalk(badPath, dirFlags); err == nil {
+			_ = unix.Close(fd)
+			t.Fatalf("openMountNoSymlinksWalk(%q) succeeded, want EINVAL", badPath)
+		} else if !errors.Is(err, unix.EINVAL) {
+			t.Errorf("openMountNoSymlinksWalk(%q) = %v, want EINVAL", badPath, err)
+		}
+	}
+}
+
+func TestAddLandlockMountRuleRejectsSymlinkAndMismatchedType(t *testing.T) {
+	if runtime.GOOS == "android" {
+		t.Skip("Android Zygote seccomp traps Landlock calls")
+	}
+	abiRaw, _, errno := unix.Syscall(
+		unix.SYS_LANDLOCK_CREATE_RULESET,
+		0,
+		0,
+		unix.LANDLOCK_CREATE_RULESET_VERSION,
+	)
+	if errno == unix.ENOSYS || errno == unix.EOPNOTSUPP {
+		t.Skipf("Landlock unavailable on this kernel: %v", errno)
+	}
+	if errno != 0 {
+		t.Fatalf("query Landlock ABI: %v", errno)
+	}
+	handled := landlockHandledAccessFS(int(abiRaw))
+	attr := landlockRulesetAttrFS{handledAccessFS: handled}
+	fdRaw, _, errno := unix.Syscall(
+		unix.SYS_LANDLOCK_CREATE_RULESET,
+		uintptr(unsafe.Pointer(&attr)),
+		unsafe.Sizeof(attr),
+		0,
+	)
+	runtime.KeepAlive(&attr)
+	if errno != 0 {
+		t.Fatalf("create Landlock ruleset: %v", errno)
+	}
+	rulesetFD := int(fdRaw)
+	defer unix.Close(rulesetFD)
+
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	subDir := filepath.Join(realDir, "sub")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	targetFile := filepath.Join(subDir, "target.txt")
+	if err := os.WriteFile(targetFile, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	fifoPath := filepath.Join(realDir, "pipe")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	fileLink := filepath.Join(realDir, "file-link")
+	if err := os.Symlink(targetFile, fileLink); err != nil {
+		t.Fatalf("Symlink(file): %v", err)
+	}
+	dirLink := filepath.Join(realDir, "dir-link")
+	if err := os.Symlink(subDir, dirLink); err != nil {
+		t.Fatalf("Symlink(dir): %v", err)
+	}
+
+	if err := addLandlockMountRule(rulesetFD, subDir, handled, false, true); err == nil {
+		t.Fatal("addLandlockMountRule accepted a directory for a file mount")
+	}
+	if err := addLandlockMountRule(rulesetFD, fifoPath, handled, false, true); err == nil {
+		t.Fatal("addLandlockMountRule accepted a FIFO for a file mount")
+	}
+	if err := addLandlockMountRule(rulesetFD, targetFile, handled, false, false); err == nil {
+		t.Fatal("addLandlockMountRule accepted a regular file for a directory mount")
+	}
+	if err := addLandlockMountRule(rulesetFD, fileLink, handled, false, true); err == nil || !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("addLandlockMountRule(file symlink, isFile=true) = %v, want ELOOP", err)
+	}
+	if err := addLandlockMountRule(rulesetFD, dirLink, handled, false, true); err == nil || !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("addLandlockMountRule(dir symlink, isFile=true) = %v, want ELOOP", err)
+	}
+	if err := addLandlockMountRule(rulesetFD, fileLink, handled, false, false); err == nil || (!errors.Is(err, unix.ELOOP) && !errors.Is(err, unix.ENOTDIR)) {
+		t.Fatalf("addLandlockMountRule(file symlink, isFile=false) = %v, want ELOOP or ENOTDIR", err)
+	}
+	if err := addLandlockMountRule(rulesetFD, dirLink, handled, false, false); err == nil || (!errors.Is(err, unix.ELOOP) && !errors.Is(err, unix.ENOTDIR)) {
+		t.Fatalf("addLandlockMountRule(dir symlink, isFile=false) = %v, want ELOOP or ENOTDIR", err)
+	}
+	if err := addLandlockMountRule(rulesetFD, filepath.Join(dirLink, "target.txt"), handled, false, true); err == nil || !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("addLandlockMountRule(intermediate symlink, isFile=true) = %v, want ELOOP", err)
+	}
+	if err := addLandlockMountRule(rulesetFD, targetFile, handled, false, true); err != nil {
+		t.Fatalf("addLandlockMountRule(regular file) = %v, want nil", err)
+	}
+	if err := addLandlockMountRule(rulesetFD, subDir, handled, false, false); err != nil {
+		t.Fatalf("addLandlockMountRule(directory) = %v, want nil", err)
+	}
+}
+
+func TestLinuxApplyWithSymlinkToSingleFileMountBlocksSiblingFiles(t *testing.T) {
+	if os.Getenv(childEnv) == "" {
+		out, err := runChild(
+			t,
+			"TestLinuxApplyWithSymlinkToSingleFileMountBlocksSiblingFiles",
+			"GVX_TARGET_DIR="+t.TempDir(),
+			"GVX_LINK_DIR="+t.TempDir(),
+		)
+		if err != nil {
+			t.Fatalf("child failed: %v\n%s", err, out)
+		}
+		return
+	}
+	targetDir := os.Getenv("GVX_TARGET_DIR")
+	linkDir := os.Getenv("GVX_LINK_DIR")
+	targetPath := filepath.Join(targetDir, "target.txt")
+	targetSiblingPath := filepath.Join(targetDir, "sibling.txt")
+	linkSiblingPath := filepath.Join(linkDir, "link-sibling.txt")
+	linkPath := filepath.Join(linkDir, "link-to-target.txt")
+	if err := os.WriteFile(targetPath, []byte("before"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetSiblingPath, []byte("secret-target-sibling"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(linkSiblingPath, []byte("secret-link-sibling"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	realTargetDir, err := filepath.EvalSymlinks(targetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realLinkDir, err := filepath.EvalSymlinks(linkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetParentFD, err := unix.Open(realTargetDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(targetParentFD)
+	linkParentFD, err := unix.Open(realLinkDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(linkParentFD)
+
+	st, err := Apply(Options{
+		Mounts:               []HostMount{{Path: linkPath, File: true}},
+		AllowOutboundNet:     true,
+		InstallSyscallFilter: installTestFilter(true),
+	})
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if st.UnboundFileOpenBlocked != (runtime.GOOS != "android") {
+		t.Errorf("UnboundFileOpenBlocked = %v, want %v", st.UnboundFileOpenBlocked, runtime.GOOS != "android")
+	}
+
+	fd, err := unix.Openat(targetParentFD, "target.txt", unix.O_RDWR|unix.O_TRUNC|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open resolved target file through targetParentFD: %v", err)
+	}
+	if _, err := unix.Write(fd, []byte("after")); err != nil {
+		_ = unix.Close(fd)
+		t.Fatalf("write target file: %v", err)
+	}
+	_ = unix.Close(fd)
+
+	if runtime.GOOS == "android" {
+		return
+	}
+	if sfd, sErr := unix.Openat(targetParentFD, "sibling.txt", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); sErr == nil {
+		_ = unix.Close(sfd)
+		t.Error("open sibling.txt in target directory succeeded under symlink single-file mount")
+	} else if !isAccessDenied(sErr) {
+		t.Errorf("open sibling.txt = %v, want EACCES or EPERM", sErr)
+	}
+	if sfd, sErr := unix.Openat(linkParentFD, "link-sibling.txt", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); sErr == nil {
+		_ = unix.Close(sfd)
+		t.Error("open link-sibling.txt in symlink directory succeeded under symlink single-file mount")
+	} else if !isAccessDenied(sErr) {
+		t.Errorf("open link-sibling.txt = %v, want EACCES or EPERM", sErr)
+	}
+	if nfd, nErr := unix.Openat(targetParentFD, "created.txt", unix.O_CREAT|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600); nErr == nil {
+		_ = unix.Close(nfd)
+		t.Error("create file in target parent directory succeeded under symlink single-file mount")
+	} else if !isAccessDenied(nErr) {
+		t.Errorf("create file in target parent directory = %v, want EACCES or EPERM", nErr)
+	}
 }
