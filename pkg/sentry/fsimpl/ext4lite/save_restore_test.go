@@ -1225,3 +1225,20 @@ func TestSaveRestorePreservesDeferredWritebackErrorAndRollbackSafety(t *testing.
 		t.Fatalf("restored Sync() = %v, want ENOSPC from preserved WBErr", err)
 	}
 }
+
+func TestFileDataAfterLoadRecountsLegacyWritableMaps(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	var data fileData
+	ms := &savedMappingSpace{}
+	ar := hostarch.AddrRange{Start: 0x10000, End: 0x10000 + hostarch.Addr(4*page)}
+	data.Mappings.AddMapping(ms, ar, 0, true)
+	// Legacy checkpoints stored VMA count 1 instead of page count 4.
+	data.WritableMaps = 1
+	data.afterLoad(stdctx.Background())
+	if data.WritableMaps != 4 {
+		t.Fatalf("WritableMaps after ext4lite afterLoad = %d, want 4", data.WritableMaps)
+	}
+	if !data.Active.Load() {
+		t.Fatal("Active = false after ext4lite afterLoad with active mapping")
+	}
+}

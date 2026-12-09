@@ -294,8 +294,9 @@ func TestCachePrepareSaveZeroMemoryFileLeakAndCompleteRestoreFaults(t *testing.T
 	if restoredCache.Mappings.IsEmpty() {
 		t.Fatal("restored Cache lost active Mappings")
 	}
-	if restoredCache.WritableMaps != 1 {
-		t.Fatalf("restored WritableMaps = %d, want 1", restoredCache.WritableMaps)
+	wantWritablePages := writablePages(vmaRange)
+	if restoredCache.WritableMaps != wantWritablePages {
+		t.Fatalf("restored WritableMaps = %d, want %d", restoredCache.WritableMaps, wantWritablePages)
 	}
 
 	memPost := &memoryFileChunks{MemoryFile: mfPost}
@@ -474,5 +475,78 @@ func TestDirCursorStateRoundTrip(t *testing.T) {
 	}
 	if loadCalls != 2 || len(rewound.got) != 4 {
 		t.Fatalf("after rewind: loadCalls=%d len=%d, want loadCalls=2 len=4", loadCalls, len(rewound.got))
+	}
+}
+
+func TestCacheWritableMapsSplitMergeMRemapAndRecount(t *testing.T) {
+	ctx := context.Background()
+	page := uint64(hostarch.PageSize)
+	total := 4 * page
+	disk := bytes.Repeat([]byte("A"), int(total))
+
+	var c Cache
+	backend := &rwSliceBackend{cache: &c, disk: disk, writable: true}
+	c.Init(backend)
+
+	ms := &testMappingSpace{ID: 1}
+	base := hostarch.Addr(0x100000)
+
+	// Add two adjacent 2-page writable mappings and unmap them as one merged 4-page VMA.
+	if err := c.AddMapping(ctx, ms, hostarch.AddrRange{Start: base, End: base + hostarch.Addr(2*page)}, 0, true); err != nil {
+		t.Fatalf("AddMapping first half: %v", err)
+	}
+	if err := c.AddMapping(ctx, ms, hostarch.AddrRange{Start: base + hostarch.Addr(2*page), End: base + hostarch.Addr(total)}, 2*page, true); err != nil {
+		t.Fatalf("AddMapping second half: %v", err)
+	}
+	if c.WritableMaps != 4 {
+		t.Fatalf("WritableMaps after two 2-page adds = %d, want 4", c.WritableMaps)
+	}
+	c.RemoveMapping(ctx, ms, hostarch.AddrRange{Start: base, End: base + hostarch.Addr(total)}, 0, true)
+	if c.WritableMaps != 0 {
+		t.Fatalf("WritableMaps after merged 4-page unmap = %d, want 0", c.WritableMaps)
+	}
+
+	// Simulate MRemap grow (copy 2 pages to new 2-page range + extend 2 pages) and shrink (unmap tail 2 pages).
+	srcAR := hostarch.AddrRange{Start: base, End: base + hostarch.Addr(2*page)}
+	dstBase := hostarch.Addr(0x200000)
+	dstCopyAR := hostarch.AddrRange{Start: dstBase, End: dstBase + hostarch.Addr(2*page)}
+	dstGrowAR := hostarch.AddrRange{Start: dstCopyAR.End, End: dstBase + hostarch.Addr(total)}
+	if err := c.AddMapping(ctx, ms, srcAR, 0, true); err != nil {
+		t.Fatalf("AddMapping src: %v", err)
+	}
+	if err := c.CopyMapping(ctx, ms, srcAR, dstCopyAR, 0, true); err != nil {
+		t.Fatalf("CopyMapping dst: %v", err)
+	}
+	c.RemoveMapping(ctx, ms, srcAR, 0, true)
+	if err := c.AddMapping(ctx, ms, dstGrowAR, 2*page, true); err != nil {
+		t.Fatalf("AddMapping grow: %v", err)
+	}
+	if c.WritableMaps != 4 {
+		t.Fatalf("WritableMaps after mremap grow = %d, want 4", c.WritableMaps)
+	}
+	c.RemoveMapping(ctx, ms, dstGrowAR, 2*page, true)
+	if c.WritableMaps != 2 {
+		t.Fatalf("WritableMaps after mremap shrink = %d, want 2", c.WritableMaps)
+	}
+
+	// Simulate restoring a pre-fix checkpoint whose saved WritableMaps stored VMA count 1 for 2 mapped pages.
+	c.MapsMu.Lock()
+	c.DataMu.Lock()
+	c.WritableMaps = 1
+	if err := c.RearmMappedLocked(backend); err != nil {
+		c.DataMu.Unlock()
+		c.MapsMu.Unlock()
+		t.Fatalf("RearmMappedLocked: %v", err)
+	}
+	recounted := c.WritableMaps
+	c.DataMu.Unlock()
+	c.MapsMu.Unlock()
+	if recounted != 2 {
+		t.Fatalf("WritableMaps after RearmMappedLocked recount = %d, want 2", recounted)
+	}
+
+	c.RemoveMapping(ctx, ms, dstCopyAR, 0, true)
+	if c.WritableMaps != 0 {
+		t.Fatalf("WritableMaps after final unmap = %d, want 0", c.WritableMaps)
 	}
 }

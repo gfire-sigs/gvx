@@ -95,6 +95,11 @@ func (c *fileData) loadWbErrErrno(_ context.Context, errno int32) {
 
 func (c *fileData) afterLoad(context.Context) {
 	c.Init(c)
+	c.MapsMu.Lock()
+	c.DataMu.Lock()
+	c.RecountWritableLocked()
+	c.DataMu.Unlock()
+	c.MapsMu.Unlock()
 	if !c.Mappings.IsEmpty() || c.WritableMaps > 0 {
 		c.Chunks = make(map[uint64]*cacheChunk)
 		c.Active.Store(true)
