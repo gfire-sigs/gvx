@@ -79,8 +79,9 @@ func (c *rootCollector) addDER(der []byte) {
 		if err != nil {
 			return
 		}
-		// Negative serials depend on GODEBUG and can increment a runtime counter.
-		if entry.validatedDER == nil && cert.SerialNumber.Sign() >= 0 {
+		// Negative serials and certificates with URI names depend on
+		// GODEBUG and can increment a runtime counter.
+		if entry.validatedDER == nil && cert.SerialNumber.Sign() >= 0 && len(cert.URIs) == 0 {
 			entry.validatedDER = der
 			entry.selfSigned = bytes.Equal(cert.RawIssuer, cert.RawSubject)
 		}
