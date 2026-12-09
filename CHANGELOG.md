@@ -2,6 +2,48 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.37.10002026120700] - 2026-12-09
+
+This release syncs upstream gVisor to `release-20261207.0` and ships lifecycle, networking, filesystem, and `-race` lockdown fixes. Upstream `net/netip` state changes break binary checkpoint compatibility with `v0.36.x` bundles, while workspaces and `ext4lite` volumes stay compatible.
+
+### Upstream gVisor Sync and Checkpoint Compatibility
+
+- **Upstream `release-20261207.0` sync (`UPSTREAM_COMMIT`, `pkg/tcpip`, `pkg/netbackend`, `pkg/sentry`)** (#447):
+  - Advances the upstream gVisor baseline from `release-20261130.0` to `release-20261207.0` (`477588b4b4be`) and migrates `tcpip` address and subnet types to `net/netip`.
+  - Integrates `vfs.MayLink` into `overlay` `Scratch` mode and adds `CachedChild` lookup hooks across `hostfs`, `ext4lite`, and `rpcfs`.
+  - Allows `initStubProcess` `arch_prctl(ARCH_SET_GS)` calls in `amd64` `systrap` seccomp filters and retains `stubInitErr` across repeated `systrap.New` calls.
+  - **Breaking checkpoint schema change**: Recreate checkpoint bundles saved on `v0.36.x` before restoring on `v0.37.x` because `net/netip` changed serialized network state types.
+
+### Execution Backends, Lockdown, and Sandbox Lifecycle
+
+- **Race-build lockdown and KVM rejection (`pkg/gvx`, `docs/`)** (#434, #449):
+  - Keeps Linux host lockdown active in `-race` builds with a race-aware seccomp allowlist (#434).
+  - Rejects `PlatformKVM` in `-race` builds with `ErrPlatformUnavailable` instead of hanging (#449).
+- **Platform startup and futex correctness (`pkg/sentry/platform/whpx`, `pkg/ring0/pagetables`, `pkg/sentry/kernel/futex`)** (#416, #418, #420):
+  - Defers `whpx` `DisableLA57` setup until platform creation (#418).
+  - Sizes ARM64 ASIDs without executing an `MRS` instruction during package initialization (#416).
+  - Preserves concurrent `futex` wakeups across signal interrupts and timeouts (#420).
+- **Control stream and shutdown hardening (`pkg/gvx`, `pkg/gvx/control`, `pkg/rungvx`)** (#407, #413, #430, #436, #442, #448):
+  - Makes `Sandbox.Close` safe during active `Run` calls, stream stalls, and close timeouts, and closes guest TCP relays before checkpoint saves (#407, #413).
+  - Keeps control streams open when `WaitResponse` ends, cancels server requests on client stream close, and covers boot-helper dial cancellation (#430, #436, #442).
+  - Restricts `rungvx` `--network` to CLI modes and names `--auto-publish`, `-p`, and `host.docker.internal` when rejecting `host` (#448).
+
+### Networking and Filesystems
+
+- **Netstack and `netbackend` reliability (`pkg/tcpip`, `pkg/netbackend`)** (#412, #419, #425, #426, #427, #435):
+  - Rejects TCP binds that overlap an existing listener address and reopens `TIME_WAIT` endpoints for TCP forwarders on incoming `SYN` packets (#412, #419).
+  - Bounds DNS UDP replies to the negotiated EDNS payload size, replays saved `eth0` prefixes in primary order, and reprobes refused UDP loopback forwards (#425, #426, #427, #435).
+- **Storage durability and Windows metadata (`pkg/sentry/fsimpl/ext4lite`, `pkg/sentry/fsimpl/rpcfs`, `pkg/sentry/fsimpl/hostfs`)** (#392, #405, #417):
+  - Preserves the `ext4lite` data flag when a flush misses a write (#392).
+  - Applies `O_TRUNC` inside `rpcfs` `Create` and preserves empty `O_APPEND` write offsets (#405).
+  - Hardens Windows `.gvx_meta` persistence, lockdown cleanup, and close error reporting (#417).
+
+### Release Tooling and Verification
+
+- **Release versioning and test bounds (`tools/upstream`, `.github/workflows/release.yml`, `internal/gvxshim`, `ext/e2e`)** (#421, #438, #443, #445):
+  - Enforces unconditional release counter increments whenever `MINOR` does not advance (#443).
+  - Reads `gvxshim` `state.json` through `os.Root` in Windows-safe tests and nests browser and WebGL benchmark timeouts (#421, #438, #445).
+
 ## [v0.36.10002026113000] - 2026-12-07
 
 This release switches Linux `--backend=auto` back to `systrap`, defers `linux/amd64` KVM `SYS_MMAP` trapping to host lockdown, and cuts `hostfs` NFS round trips. It also rejects nonzero sub-byte memory sizes, enforces real `/dev/kvm` CI coverage, and adds automated documentation reference checks.
