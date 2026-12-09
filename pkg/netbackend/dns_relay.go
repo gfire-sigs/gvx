@@ -46,9 +46,6 @@ const (
 	defaultDNSTTL     = 60
 	classicDNSUDPSize = 512
 
-	// maxDNSMessage is the largest DNS message that a UDP or TCP exchange carries.
-	maxDNSMessage = 65535
-
 	// The virtual DNS sockets use IPv4. The total length includes both headers.
 	maxGuestDNSUDPPayload  = 0xffff - header.IPv4MinimumSize - header.UDPMinimumSize
 	guestDNSUDPReceiveSize = 4096
@@ -875,7 +872,9 @@ func (r dnsRelay) exchangeUpstream(ctx context.Context, dial func(ctx context.Co
 	if err := write(upstreamReq); err != nil {
 		return nil, dnsmessage.Header{}, err
 	}
-	buf := make([]byte, maxDNSMessage)
+	bp := datagramBuffers.Get().(*[]byte)
+	defer datagramBuffers.Put(bp)
+	buf := *bp
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
