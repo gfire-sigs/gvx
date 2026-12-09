@@ -64,7 +64,7 @@ func TestNATAttachRestoredStackReappliesEth0Config(t *testing.T) {
 
 	extra := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, 0, 2, 77}), PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 0, 2, 77}), 24),
 	}
 	if err := origStack.AddProtocolAddress(Eth0NICID, extra, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %s", err)
@@ -97,10 +97,10 @@ func TestNATAttachRestoredStackReappliesEth0Config(t *testing.T) {
 	info := restored.NICInfo()[Eth0NICID]
 	var haveDefault, haveExtra bool
 	for _, pa := range info.ProtocolAddresses {
-		switch pa.AddressWithPrefix.Address {
+		switch pa.AddressWithPrefix.Addr() {
 		case tcpip.AddrFrom4([4]byte{10, 0, 2, 15}):
 			haveDefault = true
-		case extra.AddressWithPrefix.Address:
+		case extra.AddressWithPrefix.Addr():
 			haveExtra = true
 		}
 	}
@@ -115,7 +115,7 @@ func TestNATAttachRestoredStackReappliesEth0Config(t *testing.T) {
 		if r.Destination == extraRoute.Destination && r.NIC == Eth0NICID {
 			haveRoute = true
 		}
-		if r.Destination.Equal(mustSubnet(t, [4]byte{}, 0)) && r.NIC == Eth0NICID {
+		if r.Destination == mustSubnet(t, [4]byte{}, 0) && r.NIC == Eth0NICID {
 			haveDefaultRoute = true
 		}
 	}
@@ -153,10 +153,10 @@ func TestNATAttachRestoredStackReappliesEth0Config(t *testing.T) {
 }
 
 func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
-	defaultChanged := tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, 0, 2, 15}), PrefixLen: 32}
+	defaultChanged := netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 0, 2, 15}), 32)
 	check := func(t *testing.T, orig *stack.Stack, quiesce func(), attach func(*stack.Stack, *Eth0Config) error, want tcpip.AddressWithPrefix) {
 		t.Helper()
-		if err := orig.RemoveAddress(Eth0NICID, want.Address); err != nil {
+		if err := orig.RemoveAddress(Eth0NICID, want.Addr()); err != nil {
 			t.Fatalf("remove original eth0 address: %s", err)
 		}
 		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: want}
@@ -233,10 +233,10 @@ func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
 		checkLink(t, netip.Prefix{}, defaultChanged)
 	})
 	t.Run("NetModeLinkCustom", func(t *testing.T) {
-		changed := tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{192, 0, 2, 15}), PrefixLen: 24}
+		changed := netip.PrefixFrom(tcpip.AddrFrom4([4]byte{192, 0, 2, 15}), 24)
 		extra := tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{198, 51, 100, 17}), PrefixLen: 28},
+			AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{198, 51, 100, 17}), 28),
 		}
 		checkLink(t, netip.MustParsePrefix("192.0.2.15/27"), changed, extra)
 	})
@@ -302,7 +302,7 @@ func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
 				}
 				if tc.wantIPv6 != (tcpip.Address{}) {
 					gotV6, tErr := restored.GetMainNICAddress(Eth0NICID, ipv6.ProtocolNumber)
-					if tErr != nil || gotV6.Address != tc.wantIPv6 || gotV6.PrefixLen != 64 {
+					if tErr != nil || gotV6.Addr() != tc.wantIPv6 || gotV6.Bits() != 64 {
 						t.Errorf("restored eth0 IPv6 address = (%s, %v), want %s/64", gotV6, tErr, tc.wantIPv6)
 					}
 				}
@@ -313,18 +313,9 @@ func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
 
 func mustSubnet(t *testing.T, addr [4]byte, prefix int) tcpip.Subnet {
 	t.Helper()
-	a := tcpip.AddrFrom4(addr)
-	sub, err := tcpip.NewSubnet(a, tcpip.MaskFromBytes(prefixMask(prefix)))
-	if err != nil {
-		t.Fatal(err)
+	sub := netip.PrefixFrom(tcpip.AddrFrom4(addr), prefix).Masked()
+	if !sub.IsValid() {
+		t.Fatalf("invalid subnet %v/%d", addr, prefix)
 	}
 	return sub
-}
-
-func prefixMask(prefix int) []byte {
-	m := make([]byte, 4)
-	for i := range prefix {
-		m[i/8] |= 0x80 >> (i % 8)
-	}
-	return m
 }

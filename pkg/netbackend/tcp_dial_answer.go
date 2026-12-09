@@ -96,7 +96,7 @@ func (nf *NATForwarder) answerFailedDial(r *tcp.ForwarderRequest, targetAddr str
 	code, unreachable := answer.icmpCode()
 	if unreachable {
 		id := r.ID()
-		if id.LocalAddress.Len() != header.IPv4AddressSize || id.RemoteAddress.Len() != header.IPv4AddressSize {
+		if !id.Local.Addr().Is4() || !id.Remote.Addr().Is4() {
 			answer = answerNone
 		}
 	}
@@ -124,7 +124,7 @@ func (nf *NATForwarder) answerFailedDial(r *tcp.ForwarderRequest, targetAddr str
 // number in the quote is 0. The method reports false when id is not IPv4 or
 // the host stack does not take the message.
 func (nf *NATForwarder) sendDestinationUnreachable(id stack.TransportEndpointID, code header.ICMPv4Code) bool {
-	if id.LocalAddress.Len() != header.IPv4AddressSize || id.RemoteAddress.Len() != header.IPv4AddressSize {
+	if !id.Local.Addr().Is4() || !id.Remote.Addr().Is4() {
 		return false
 	}
 	const quoteLen = header.IPv4MinimumSize + header.TCPMinimumSize
@@ -137,7 +137,7 @@ func (nf *NATForwarder) sendDestinationUnreachable(id stack.TransportEndpointID,
 		TTL:         defaultTTL,
 		Protocol:    uint8(header.ICMPv4ProtocolNumber),
 		SrcAddr:     hostGatewayAddr,
-		DstAddr:     id.RemoteAddress,
+		DstAddr:     id.Remote.Addr(),
 	})
 	outer.SetChecksum(^outer.CalculateChecksum())
 
@@ -151,13 +151,13 @@ func (nf *NATForwarder) sendDestinationUnreachable(id stack.TransportEndpointID,
 		TotalLength: quoteLen,
 		TTL:         defaultTTL,
 		Protocol:    uint8(header.TCPProtocolNumber),
-		SrcAddr:     id.RemoteAddress,
-		DstAddr:     id.LocalAddress,
+		SrcAddr:     id.Remote.Addr(),
+		DstAddr:     id.Local.Addr(),
 	})
 	quotedIP.SetChecksum(^quotedIP.CalculateChecksum())
 	header.TCP(quote[header.IPv4MinimumSize:]).Encode(&header.TCPFields{
-		SrcPort:    id.RemotePort,
-		DstPort:    id.LocalPort,
+		SrcPort:    id.Remote.Port(),
+		DstPort:    id.Local.Port(),
 		DataOffset: header.TCPMinimumSize,
 		Flags:      header.TCPFlagSyn,
 	})

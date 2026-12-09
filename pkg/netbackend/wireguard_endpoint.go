@@ -392,11 +392,8 @@ func (w *WireGuardEndpoint) startDNSRelayLocked(_ *stack.Stack) error {
 		return fmt.Errorf("netbackend: create WireGuard virtual DNS NIC: %s", err)
 	}
 	dnsProto := tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4(dnsAddr.As4()),
-			PrefixLen: 32,
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(dnsAddr, 32),
 	}
 	if err := dnsStack.AddProtocolAddress(Eth0NICID, dnsProto, stack.AddressProperties{}); err != nil {
 		dnsStack.Close()
@@ -531,7 +528,7 @@ func (e *wgLinkEndpoint) SetMTU(mtu uint32) {
 }
 
 func (e *wgLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
-	if e.dnsAddr.Len() == 0 || e.dnsLink == nil {
+	if !e.dnsAddr.IsValid() || e.dnsLink == nil {
 		return e.Endpoint.WritePackets(pkts)
 	}
 	var forward stack.PacketBufferList
@@ -595,11 +592,8 @@ func (w *WireGuardEndpoint) configureEth0Locked(s *stack.Stack) (*channelTUN, er
 		return fail(err)
 	}
 	v4 := tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4(w.cfg.GuestIPv4.Addr().As4()),
-			PrefixLen: w.cfg.GuestIPv4.Bits(),
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: w.cfg.GuestIPv4,
 	}
 	if err := s.AddProtocolAddress(Eth0NICID, v4, stack.AddressProperties{}); err != nil {
 		return fail(fmt.Errorf("netbackend: add WireGuard guest IPv4 address: %s", err))
@@ -610,11 +604,8 @@ func (w *WireGuardEndpoint) configureEth0Locked(s *stack.Stack) (*channelTUN, er
 	}
 	if w.cfg.GuestIPv6.IsValid() {
 		v6 := tcpip.ProtocolAddress{
-			Protocol: ipv6.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom16(w.cfg.GuestIPv6.Addr().As16()),
-				PrefixLen: w.cfg.GuestIPv6.Bits(),
-			},
+			Protocol:          ipv6.ProtocolNumber,
+			AddressWithPrefix: w.cfg.GuestIPv6,
 		}
 		if err := s.AddProtocolAddress(Eth0NICID, v6, stack.AddressProperties{}); err != nil {
 			return fail(fmt.Errorf("netbackend: add WireGuard guest IPv6 address: %s", err))

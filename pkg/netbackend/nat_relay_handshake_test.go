@@ -16,6 +16,7 @@ package netbackend
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -42,13 +43,13 @@ func TestNATRelayCancelsPendingHandshake(t *testing.T) {
 	})
 	const nic = 1
 	id := stack.TransportEndpointID{
-		LocalAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), LocalPort: 8080,
-		RemoteAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 2}), RemotePort: 40000,
+		Local:  netip.AddrPortFrom(tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), 8080),
+		Remote: netip.AddrPortFrom(tcpip.AddrFrom4([4]byte{192, 0, 2, 2}), 40000),
 	}
 	if err := s.CreateNIC(nic, link); err != nil {
 		t.Fatalf("create NIC: %v", err)
 	}
-	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: id.LocalAddress.WithPrefix()}
+	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(id.Local.Addr(), 32)}
 	if err := s.AddProtocolAddress(nic, addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("add local address: %v", err)
 	}
@@ -71,15 +72,15 @@ func TestNATRelayCancelsPendingHandshake(t *testing.T) {
 	ip := header.IPv4(raw)
 	ip.Encode(&header.IPv4Fields{
 		TotalLength: uint16(len(raw)), TTL: 64, Protocol: uint8(tcp.ProtocolNumber),
-		SrcAddr: id.RemoteAddress, DstAddr: id.LocalAddress,
+		SrcAddr: id.Remote.Addr(), DstAddr: id.Local.Addr(),
 	})
 	ip.SetChecksum(^ip.CalculateChecksum())
 	syn := header.TCP(raw[header.IPv4MinimumSize:])
 	syn.Encode(&header.TCPFields{
-		SrcPort: id.RemotePort, DstPort: id.LocalPort, SeqNum: 1000,
+		SrcPort: id.Remote.Port(), DstPort: id.Local.Port(), SeqNum: 1000,
 		DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagSyn, WindowSize: 65535,
 	})
-	xsum := header.PseudoHeaderChecksum(tcp.ProtocolNumber, id.RemoteAddress, id.LocalAddress, header.TCPMinimumSize)
+	xsum := header.PseudoHeaderChecksum(tcp.ProtocolNumber, id.Remote.Addr(), id.Local.Addr(), header.TCPMinimumSize)
 	syn.SetChecksum(^syn.CalculateChecksum(xsum))
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(raw)})
 	link.InjectInbound(ipv4.ProtocolNumber, pkt)

@@ -16,6 +16,7 @@ package vxlan
 
 import (
 	"errors"
+	"net/netip"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -63,7 +64,7 @@ func newNodes(t *testing.T, cfgA, cfgB Config) (a, b *node) {
 			t.Fatalf("CreateNIC(underlay): %v", err)
 		}
 		addAddress := func(nic tcpip.NICID, addr tcpip.Address) {
-			pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: 24}}
+			pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(addr, 24)}
 			if err := s.AddProtocolAddress(nic, pa, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d): %v", nic, err)
 			}
@@ -94,11 +95,7 @@ func newNodes(t *testing.T, cfgA, cfgB Config) (a, b *node) {
 
 // subnetRoute returns the route of the /24 around addr.
 func subnetRoute(addr tcpip.Address, nic tcpip.NICID) tcpip.Route {
-	subnet, err := tcpip.NewSubnet(tcpip.AddrFrom4([4]byte{addr.As4()[0], addr.As4()[1], addr.As4()[2], 0}), tcpip.MaskFromBytes([]byte{255, 255, 255, 0}))
-	if err != nil {
-		panic(err)
-	}
-	return tcpip.Route{Destination: subnet, NIC: nic}
+	return tcpip.Route{Destination: netip.PrefixFrom(addr, 24).Masked(), NIC: nic}
 }
 
 // connect gives each node a permanent neighbor entry and an FDB entry for the

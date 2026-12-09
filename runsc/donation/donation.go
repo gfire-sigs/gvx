@@ -61,13 +61,26 @@ func (f *Agency) DonateAndClose(flag string, files ...*os.File) {
 }
 
 // DonateLogFile is similar to DonateAndClose but handles the opening of
-// the file using specutils.OpenLogFile() for convenience. It's a noop, if
-// path is empty.
+// the file using log.OpenFile() for convenience. If flags includes
+// os.O_TRUNC, flags must be os.O_CREATE|os.O_WRONLY|os.O_TRUNC, and the file
+// is opened with specutils.OpenTruncatedLogFile(). It does nothing if
+// logPattern is empty.
 func (f *Agency) DonateLogFile(flag, logPattern string, flags int, opts log.FileOpts) error {
 	if len(logPattern) == 0 {
 		return nil
 	}
-	file, err := log.OpenFile(logPattern, flags, opts)
+	var (
+		file *os.File
+		err  error
+	)
+	switch {
+	case flags&os.O_TRUNC == 0:
+		file, err = log.OpenFile(logPattern, flags, opts)
+	case flags == os.O_CREATE|os.O_WRONLY|os.O_TRUNC:
+		file, err = specutils.OpenTruncatedLogFile(logPattern, opts)
+	default:
+		return fmt.Errorf("unsupported flags %#x for %q: os.O_TRUNC requires exact flags os.O_CREATE|os.O_WRONLY|os.O_TRUNC", flags, flag)
+	}
 	if err != nil {
 		return err
 	}

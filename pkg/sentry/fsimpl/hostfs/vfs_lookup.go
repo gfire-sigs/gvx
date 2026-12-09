@@ -461,6 +461,28 @@ func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool)
 	}
 }
 
+// CachedChild implements vfs.FilesystemImpl.CachedChild. It performs a lock-safe
+// cache lookup without host I/O or metadata revalidation.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	if d == nil || name == "" || name == "." || name == ".." {
+		return nil
+	}
+	parent, ok := d.Impl().(*dentry)
+	if !ok {
+		return nil
+	}
+	fs.rlock()
+	defer fs.runlock()
+	if parent.dead || parent.children == nil {
+		return nil
+	}
+	child := parent.children[name]
+	if child == nil || child.dead || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
+}
+
 // MountOptions implements vfs.FilesystemImpl.MountOptions.
 func (fs *filesystem) MountOptions() string {
 	return ""

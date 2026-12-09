@@ -29,7 +29,7 @@ func (es *graphEncodeState) index(obj int32) {
 		if !ok {
 			head = -1
 		}
-		es.blockEntries = append(es.blockEntries, blockEntry{addr: o.addr, end: o.end, obj: obj, next: head})
+		es.blockEntries = append(es.blockEntries, blockEntry{obj: obj, next: head})
 		es.blocks.set(b, int32(len(es.blockEntries)-1))
 	}
 }
@@ -52,11 +52,8 @@ func (es *graphEncodeState) query(addr, end uintptr) []int32 {
 		}
 		for ; e >= 0; e = es.blockEntries[e].next {
 			be := &es.blockEntries[e]
-			if be.addr >= end || addr >= be.end {
-				continue
-			}
 			o := es.obj(be.obj)
-			if o.parent >= 0 || o.dead || o.stamp == es.stamp {
+			if o.addr >= end || addr >= o.end || o.parent >= 0 || o.dead || o.stamp == es.stamp {
 				continue
 			}
 			o.stamp = es.stamp
@@ -483,10 +480,7 @@ func (es *graphEncodeState) ptrTarget(p unsafe.Pointer, ti *typeInfo) int32 {
 		// Zero-sized values may share addresses with other values, so they
 		// are not objects. They are resolved once all objects are known.
 		tid = es.newTarget(-1, 0, ti)
-		t := es.target(tid)
-		t.ptr = p
-		t.addr = addr
-		es.zeroTargets = append(es.zeroTargets, tid)
+		es.zeroTargets = append(es.zeroTargets, zeroTarget{ptr: p, id: tid})
 	} else {
 		end := addr + ti.size
 		ov := es.query(addr, end)

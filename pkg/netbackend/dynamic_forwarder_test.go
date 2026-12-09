@@ -17,6 +17,7 @@ package netbackend
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"sync"
@@ -476,19 +477,19 @@ func TestDynamicLoopbackSkipsIPv6OnlyAndReconcilesGuestIPChange(t *testing.T) {
 	}
 	if err := s.AddProtocolAddress(LoopbackNICID, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: guestLoopbackIPv4, PrefixLen: 8},
+		AddressWithPrefix: netip.PrefixFrom(guestLoopbackIPv4, 8),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(lo v4): %s", err)
 	}
 	if err := s.AddProtocolAddress(LoopbackNICID, tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: header.IPv6Loopback, PrefixLen: 128},
+		AddressWithPrefix: netip.PrefixFrom(header.IPv6Loopback, 128),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(lo v6): %s", err)
 	}
 	if err := s.AddProtocolAddress(Eth0NICID, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: defaultGuestIPv4Addr, PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(defaultGuestIPv4Addr, 24),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(eth0 v4): %s", err)
 	}
@@ -560,7 +561,7 @@ func TestDynamicForwarderCustomBindIPAndBindError(t *testing.T) {
 	}
 	if err := s.AddProtocolAddress(Eth0NICID, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: defaultGuestIPv4Addr, PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(defaultGuestIPv4Addr, 24),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(eth0): %s", err)
 	}

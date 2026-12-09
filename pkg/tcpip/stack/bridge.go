@@ -267,7 +267,6 @@ func (b *BridgeEndpoint) Attach(dispatcher NetworkDispatcher) {
 	if len(b.ports) > 0 {
 		detached = make([]*bridgePort, 0, len(b.ports))
 		for _, p := range b.ports {
-			p.nic.Primary = nil
 			detached = append(detached, p)
 		}
 	}

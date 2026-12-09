@@ -17,6 +17,7 @@ package tcpip_test
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/state"
@@ -24,13 +25,7 @@ import (
 )
 
 func TestRouteAttrsStateRoundTrip(t *testing.T) {
-	dest, err := tcpip.NewSubnet(
-		tcpip.AddrFrom4([4]byte{10, 244, 2, 0}),
-		tcpip.MaskFromBytes([]byte{255, 255, 255, 0}),
-	)
-	if err != nil {
-		t.Fatalf("NewSubnet: %v", err)
-	}
+	dest := netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 244, 2, 0}), 24)
 
 	orig := tcpip.Route{
 		RouteAttrs: tcpip.RouteAttrs{
@@ -73,7 +68,7 @@ func TestRouteAttrsStateRoundTrip(t *testing.T) {
 	if got := restored.RouteType(); got != tcpip.RouteTypeProhibit || !got.IsReject() {
 		t.Fatalf("restored.RouteType() = %d (IsReject=%v), want %d (true)", got, got.IsReject(), tcpip.RouteTypeProhibit)
 	}
-	if !restored.Destination.Equal(orig.Destination) {
+	if restored.Destination != orig.Destination {
 		t.Fatalf("restored.Destination = %s, want %s", restored.Destination, orig.Destination)
 	}
 	if restored.Gateway != orig.Gateway || restored.NIC != orig.NIC || restored.SourceHint != orig.SourceHint || restored.MTU != orig.MTU {

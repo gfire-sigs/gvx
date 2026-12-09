@@ -214,11 +214,8 @@ func configurePacketLinkNIC(s *stack.Stack, chEP *channel.Endpoint, quiesced *at
 	}
 	if !eth0.useSavedAddresses() {
 		v4 := tcpip.ProtocolAddress{
-			Protocol: ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom4(cfg.guestIPv4.Addr().As4()),
-				PrefixLen: cfg.guestIPv4.Bits(),
-			},
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: cfg.guestIPv4,
 		}
 		if err := s.AddProtocolAddress(Eth0NICID, v4, stack.AddressProperties{}); err != nil {
 			return fmt.Errorf("netbackend: add packet link guest IPv4 address: %s", err)
@@ -358,11 +355,7 @@ func (l *PacketLink) AttachRestoredStackWithConfig(restored *stack.Stack, eth0 *
 		return err
 	}
 	if eth0 != nil {
-		fallbackIPv4 := tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4(l.cfg.guestIPv4.Addr().As4()),
-			PrefixLen: l.cfg.guestIPv4.Bits(),
-		}
-		_ = eth0.apply(restored, fallbackIPv4)
+		_ = eth0.apply(restored, l.cfg.guestIPv4)
 	}
 	restored.Restore()
 	l.stack = restored

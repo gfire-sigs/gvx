@@ -132,7 +132,9 @@ func initRuntimeGlobals() {
 			strace.EnableAll(strace.SinkTypeLog)
 		}
 		cpuid.Initialize()
-		_ = usage.Init()
+		if runtime.GOOS == "linux" {
+			_ = usage.Init()
+		}
 		if usage.MemoryAccounting == nil {
 			usage.MemoryAccounting = usage.NewMemoryLocked()
 		}

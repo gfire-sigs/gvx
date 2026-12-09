@@ -126,6 +126,9 @@ func (fs *filesystem) StateFields() []string {
 		"maxFilenameLen",
 		"stackDepth",
 		"landlock",
+		"creatorLandlock",
+		"landlockWorkDir",
+		"landlockDetachDeleted",
 	}
 }
 
@@ -150,6 +153,9 @@ func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveUint64(13, &fs.maxFilenameLen)
 	stateSinkObject.SaveInt(14, &fs.stackDepth)
 	stateSinkObject.Save(15, &fs.landlock)
+	stateSinkObject.Save(16, &fs.creatorLandlock)
+	stateSinkObject.Save(17, &fs.landlockWorkDir)
+	stateSinkObject.SaveBool(18, &fs.landlockDetachDeleted)
 }
 
 func (fs *filesystem) afterLoad(context.Context) {}
@@ -172,6 +178,9 @@ func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.LoadUint64(13, &fs.maxFilenameLen)
 	stateSourceObject.LoadInt(14, &fs.stackDepth)
 	stateSourceObject.Load(15, &fs.landlock)
+	stateSourceObject.Load(16, &fs.creatorLandlock)
+	stateSourceObject.Load(17, &fs.landlockWorkDir)
+	stateSourceObject.LoadBool(18, &fs.landlockDetachDeleted)
 }
 
 func (l *layerDevNumber) StateTypeName() string {
@@ -277,7 +286,6 @@ func (d *dentry) StateFields() []string {
 		"parent",
 		"name",
 		"children",
-		"dirents",
 		"upperVD",
 		"lowerVDs",
 		"inlineLowerVDs",
@@ -316,21 +324,20 @@ func (d *dentry) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(9, &d.copiedUp)
 	stateSinkObject.SaveString(11, &d.name)
 	stateSinkObject.Save(12, &d.children)
-	stateSinkObject.Save(13, &d.dirents)
-	stateSinkObject.Save(14, &d.upperVD)
-	stateSinkObject.Save(15, &d.lowerVDs)
-	stateSinkObject.Save(16, &d.inlineLowerVDs)
-	stateSinkObject.Save(17, &d.devMajor)
-	stateSinkObject.Save(18, &d.devMinor)
-	stateSinkObject.Save(19, &d.ino)
-	stateSinkObject.Save(20, &d.lowerMappings)
-	stateSinkObject.Save(21, &d.wrappedMappable)
-	stateSinkObject.Save(22, &d.isMappable)
-	stateSinkObject.Save(23, &d.locks)
-	stateSinkObject.Save(24, &d.writeCount)
-	stateSinkObject.Save(25, &d.watches)
-	stateSinkObject.Save(26, &d.dirInoHash)
-	stateSinkObject.SaveBool(27, &d.landlockLinked)
+	stateSinkObject.Save(13, &d.upperVD)
+	stateSinkObject.Save(14, &d.lowerVDs)
+	stateSinkObject.Save(15, &d.inlineLowerVDs)
+	stateSinkObject.Save(16, &d.devMajor)
+	stateSinkObject.Save(17, &d.devMinor)
+	stateSinkObject.Save(18, &d.ino)
+	stateSinkObject.Save(19, &d.lowerMappings)
+	stateSinkObject.Save(20, &d.wrappedMappable)
+	stateSinkObject.Save(21, &d.isMappable)
+	stateSinkObject.Save(22, &d.locks)
+	stateSinkObject.Save(23, &d.writeCount)
+	stateSinkObject.Save(24, &d.watches)
+	stateSinkObject.Save(25, &d.dirInoHash)
+	stateSinkObject.SaveBool(26, &d.landlockLinked)
 	stateSinkObject.SaveValue(5, accessACLValue)
 	stateSinkObject.SaveValue(6, defaultACLValue)
 	stateSinkObject.SaveValue(10, parentValue)
@@ -348,21 +355,20 @@ func (d *dentry) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(9, &d.copiedUp)
 	stateSourceObject.LoadString(11, &d.name)
 	stateSourceObject.Load(12, &d.children)
-	stateSourceObject.Load(13, &d.dirents)
-	stateSourceObject.Load(14, &d.upperVD)
-	stateSourceObject.Load(15, &d.lowerVDs)
-	stateSourceObject.Load(16, &d.inlineLowerVDs)
-	stateSourceObject.Load(17, &d.devMajor)
-	stateSourceObject.Load(18, &d.devMinor)
-	stateSourceObject.Load(19, &d.ino)
-	stateSourceObject.Load(20, &d.lowerMappings)
-	stateSourceObject.Load(21, &d.wrappedMappable)
-	stateSourceObject.Load(22, &d.isMappable)
-	stateSourceObject.Load(23, &d.locks)
-	stateSourceObject.Load(24, &d.writeCount)
-	stateSourceObject.Load(25, &d.watches)
-	stateSourceObject.Load(26, &d.dirInoHash)
-	stateSourceObject.LoadBool(27, &d.landlockLinked)
+	stateSourceObject.Load(13, &d.upperVD)
+	stateSourceObject.Load(14, &d.lowerVDs)
+	stateSourceObject.Load(15, &d.inlineLowerVDs)
+	stateSourceObject.Load(16, &d.devMajor)
+	stateSourceObject.Load(17, &d.devMinor)
+	stateSourceObject.Load(18, &d.ino)
+	stateSourceObject.Load(19, &d.lowerMappings)
+	stateSourceObject.Load(20, &d.wrappedMappable)
+	stateSourceObject.Load(21, &d.isMappable)
+	stateSourceObject.Load(22, &d.locks)
+	stateSourceObject.Load(23, &d.writeCount)
+	stateSourceObject.Load(24, &d.watches)
+	stateSourceObject.Load(25, &d.dirInoHash)
+	stateSourceObject.LoadBool(26, &d.landlockLinked)
 	stateSourceObject.LoadValueTo(5, (**vfs.PosixACL)(nil), d)
 	stateSourceObject.LoadValueTo(6, (**vfs.PosixACL)(nil), d)
 	stateSourceObject.LoadValueTo(10, (**dentry)(nil), d)

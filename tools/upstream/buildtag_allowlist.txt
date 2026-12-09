@@ -58,6 +58,9 @@ seam pkg/sentry/fsimpl/overlay/overlay.go
 # write permission checks across overlay operations (scratch_xplat.go).
 seam pkg/sentry/fsimpl/overlay/filesystem.go
 seam pkg/sentry/fsimpl/overlay/regular_file.go
+# PrepareSave drains and latches fs.unused closed until BeforeResume
+# (pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go).
+seam pkg/sentry/fsimpl/overlay/save_restore.go
 seam pkg/sentry/fsimpl/overlay/overlay_state_autogen.go
 
 # Content seam: SetEntries gives the Stack to the matchers that need it

@@ -15,9 +15,9 @@
 package netstack
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"net/netip"
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/sentry/inet"
@@ -83,40 +83,24 @@ func (c *restoredStackCreator) CreateStack() (inet.Stack, error) {
 		return nil, fmt.Errorf("create loopback NIC: %s", err)
 	}
 	lo4 := tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4([4]byte{127, 0, 0, 1}),
-			PrefixLen: 8,
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
 	}
 	if err := st.AddProtocolAddress(1, lo4, stack.AddressProperties{}); err != nil {
 		st.Destroy()
 		return nil, fmt.Errorf("add IPv4 loopback address: %s", err)
 	}
 	lo6 := tcpip.ProtocolAddress{
-		Protocol: ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   header.IPv6Loopback,
-			PrefixLen: 128,
-		},
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(header.IPv6Loopback, 128),
 	}
 	if err := st.AddProtocolAddress(1, lo6, stack.AddressProperties{}); err != nil {
 		st.Destroy()
 		return nil, fmt.Errorf("add IPv6 loopback address: %s", err)
 	}
-	loSubnet4, err := tcpip.NewSubnet(tcpip.AddrFrom4([4]byte{127, 0, 0, 0}), tcpip.MaskFromBytes([]byte{255, 0, 0, 0}))
-	if err != nil {
-		st.Destroy()
-		return nil, err
-	}
-	loSubnet6, err := tcpip.NewSubnet(header.IPv6Loopback, tcpip.MaskFromBytes(bytes.Repeat([]byte{0xff}, 16)))
-	if err != nil {
-		st.Destroy()
-		return nil, err
-	}
 	st.SetRouteTable([]tcpip.Route{
-		{Destination: loSubnet4, NIC: 1},
-		{Destination: loSubnet6, NIC: 1},
+		{Destination: lo4.AddressWithPrefix.Masked(), NIC: 1},
+		{Destination: lo6.AddressWithPrefix.Masked(), NIC: 1},
 	})
 	nsStack := NewStack(st, baseID+c.nextID.Add(1))
 	if c.root != nil {

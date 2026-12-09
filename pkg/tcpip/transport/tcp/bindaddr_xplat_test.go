@@ -16,6 +16,7 @@ package tcp_test
 
 import (
 	"io"
+	"net/netip"
 	"runtime"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func newLoopbackNICStack(t *testing.T) *stack.Stack {
 	if err := s.CreateNIC(1, loopback.New()); err != nil {
 		t.Fatalf("CreateNIC: %s", err)
 	}
-	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: loopbackAddr.WithPrefix()}
+	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(loopbackAddr, 32)}
 	if err := s.AddProtocolAddress(1, addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %s", err)
 	}

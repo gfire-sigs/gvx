@@ -213,7 +213,7 @@ func hasEth0IPv6Route(s *stack.Stack) bool {
 		return false
 	}
 	for _, r := range s.GetRouteTable() {
-		if r.NIC == Eth0NICID && r.Destination.ID().Len() == header.IPv6AddressSize {
+		if r.NIC == Eth0NICID && r.Destination.Addr().Is6() {
 			return true
 		}
 	}

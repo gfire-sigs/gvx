@@ -17,6 +17,7 @@ package vxlan
 import (
 	"encoding/binary"
 	"errors"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -52,10 +53,10 @@ func newTestStack(t *testing.T) *stack.Stack {
 func addAddr(t *testing.T, s *stack.Stack, nic tcpip.NICID, addr tcpip.Address, prefix int) {
 	t.Helper()
 	proto := ipv4.ProtocolNumber
-	if addr.Len() == header.IPv6AddressSize {
+	if addr.Is6() {
 		proto = ipv6.ProtocolNumber
 	}
-	pa := tcpip.ProtocolAddress{Protocol: proto, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix}}
+	pa := tcpip.ProtocolAddress{Protocol: proto, AddressWithPrefix: netip.PrefixFrom(addr, prefix)}
 	if err := s.AddProtocolAddress(nic, pa, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %v): %v", nic, addr, err)
 	}
@@ -63,24 +64,11 @@ func addAddr(t *testing.T, s *stack.Stack, nic tcpip.NICID, addr tcpip.Address, 
 
 func mustSubnet(t *testing.T, addr tcpip.Address, ones int) tcpip.Subnet {
 	t.Helper()
-	sub, err := tcpip.NewSubnet(addr, tcpip.MaskFromBytes(prefixMask(addr.Len(), ones)))
-	if err != nil {
-		t.Fatal(err)
+	sub := netip.PrefixFrom(addr, ones).Masked()
+	if !sub.IsValid() {
+		t.Fatalf("invalid subnet %v/%d", addr, ones)
 	}
 	return sub
-}
-
-func prefixMask(size, ones int) []byte {
-	m := make([]byte, size)
-	for i := range m {
-		switch {
-		case ones >= 8:
-			m[i], ones = 0xff, ones-8
-		case ones > 0:
-			m[i], ones = byte(0xff<<(8-ones)), 0
-		}
-	}
-	return m
 }
 
 // TestLinksThatRouteThroughEachOtherDropTheLoop sets up two links whose outer

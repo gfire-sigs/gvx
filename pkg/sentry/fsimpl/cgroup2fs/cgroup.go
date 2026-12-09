@@ -54,8 +54,10 @@ import (
 // limitMax is the value for max.descendants and max.depth that indicates no limit.
 const limitMax = -1
 
-// cgroup is a cgroup2 directory inode.
+// cgroup is a cgroup2 directory inode. A parent and its children share the
+// same filesystem and tree mutex.
 //
+// +checklocksalias:parent.fs.treeMu=fs.treeMu
 // +stateify savable
 type cgroup struct {
 	kernfs.InodeAttrs
@@ -198,7 +200,7 @@ func (c *cgroup) init(ctx context.Context) {
 
 	arr := new(ctrlSet)
 	for i := firstController; i < numControllers; i++ {
-		if c.parent.subtreeCtrls[i] { // +checklocksforce: c.fs.treeMu is locked
+		if c.parent.subtreeCtrls[i] {
 			ctrl := c.newControllerWithXplat(i)
 			c.ctrls[i] = ctrl
 			c.populateInterfaceFiles(ctx, ctrl)
@@ -556,14 +558,14 @@ func (c *cgroup) rebuildCtrlsLocked(ctx context.Context, cTypes []kernel.Cgroup2
 	}
 
 	for _, cType := range cTypes {
-		if c.parent.subtreeCtrls[cType] && c.ctrls[cType] == nil { // +checklocksforce: c.fs.treeMu is locked
+		if c.parent.subtreeCtrls[cType] && c.ctrls[cType] == nil {
 			ctrl := c.newControllerWithXplat(cType)
 			c.ctrls[cType] = ctrl
 			c.populateInterfaceFiles(ctx, ctrl)
 			if newPids, ok := ctrl.(*pids); ok {
 				c.chargePidsForExistingTasksLocked(newPids)
 			}
-		} else if !c.parent.subtreeCtrls[cType] && c.ctrls[cType] != nil { // +checklocksforce: c.fs.treeMu is locked
+		} else if !c.parent.subtreeCtrls[cType] && c.ctrls[cType] != nil {
 			ctrl := c.ctrls[cType]
 			c.ctrls[cType] = nil
 			c.removeInterfaceFiles(ctx, ctrl)
@@ -995,7 +997,7 @@ func (c *cgroup) KillSeq() uint64 {
 // +checklocksread:c.fs.treeMu
 func (c *cgroup) isControllerAvailableLocked(i kernel.Cgroup2Ctrl) bool {
 	if c.parent != nil {
-		return c.parent.subtreeCtrls[i] // +checklocksforce: c.fs.treeMu is locked
+		return c.parent.subtreeCtrls[i]
 	}
 	return c.ctrls[i] != nil
 }

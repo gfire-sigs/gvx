@@ -17,8 +17,10 @@
 package gvx
 
 import (
+	"errors"
 	"testing"
 
+	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 )
 
@@ -27,10 +29,14 @@ import (
 // cgroup charges per-cgroup counters, and the Sentry panics when the map of
 // those counters does not exist.
 func TestMemoryAccountingInitializes(t *testing.T) {
-	if err := usage.Init(); err != nil {
-		t.Fatalf("usage.Init() = %v, want nil", err)
+	before := usage.MemoryAccounting
+	if before == nil || before.MemCgIDToMemStats == nil { // +checklocksforce: no goroutine uses the accounting yet
+		t.Fatalf("MemoryAccounting = %+v, want per-cgroup counters", before)
 	}
-	if usage.MemoryAccounting == nil || usage.MemoryAccounting.MemCgIDToMemStats == nil { // +checklocksforce: no goroutine uses the accounting yet
-		t.Fatalf("MemoryAccounting = %+v, want per-cgroup counters", usage.MemoryAccounting)
+	if err := usage.Init(); !errors.Is(err, unix.EINVAL) {
+		t.Fatalf("usage.Init() = %v, want error wrapping EINVAL", err)
+	}
+	if usage.MemoryAccounting != before {
+		t.Fatalf("MemoryAccounting changed after failed usage.Init(): got %p, want %p", usage.MemoryAccounting, before)
 	}
 }

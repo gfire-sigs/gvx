@@ -16,6 +16,7 @@ package ipv4_test
 
 import (
 	"bytes"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -44,7 +45,7 @@ func TestLocalUDPPortRejectionDistinguishesLinkRefusal(t *testing.T) {
 			HandleLocal:        true,
 		})
 		t.Cleanup(s.Destroy)
-		prefix := tcpip.AddressWithPrefix{Address: addr, PrefixLen: 24}
+		prefix := netip.PrefixFrom(addr, 24)
 		if err := s.CreateNIC(nicID, link); err != nil {
 			t.Fatalf("CreateNIC for %s: %v", addr, err)
 		}
@@ -53,7 +54,7 @@ func TestLocalUDPPortRejectionDistinguishesLinkRefusal(t *testing.T) {
 			t.Fatalf("AddProtocolAddress(%s): %v", addr, err)
 		}
 		s.SetRouteTable([]tcpip.Route{
-			{Destination: prefix.Subnet(), NIC: nicID},
+			{Destination: prefix.Masked(), NIC: nicID},
 			{Destination: header.IPv4EmptySubnet, NIC: nicID},
 		})
 		return s

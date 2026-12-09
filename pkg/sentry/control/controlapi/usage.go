@@ -68,6 +68,23 @@ type MemoryUsageRecord struct {
 // NewMemoryUsageRecord creates a new MemoryUsageRecord from usageFile and
 // platformFile.
 func NewMemoryUsageRecord(usageFile, platformFile os.File) (*MemoryUsageRecord, error) {
+	// A mapping faults on access to a page past the end of its file.
+	// The usage file must be sealed against shrinking, and large enough.
+	seals, err := unix.FcntlInt(usageFile.Fd(), unix.F_GET_SEALS, 0)
+	if err != nil {
+		return nil, fmt.Errorf("cannot get seals of usage file: %w", err)
+	}
+	if seals&unix.F_SEAL_SHRINK == 0 {
+		return nil, fmt.Errorf("usage file is not sealed against shrinking")
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(usageFile.Fd()), &stat); err != nil {
+		return nil, fmt.Errorf("cannot stat usage file: %w", err)
+	}
+	if stat.Size < int64(usage.RTMemoryStatsSize) {
+		return nil, fmt.Errorf("usage file is %d bytes, expected at least %d", stat.Size, usage.RTMemoryStatsSize)
+	}
+
 	mmap, _, e := unix.RawSyscall6(unix.SYS_MMAP, 0, usage.RTMemoryStatsSize, unix.PROT_READ, unix.MAP_SHARED, usageFile.Fd(), 0)
 	if e != 0 {
 		return nil, fmt.Errorf("mmap returned %d, want 0", e)

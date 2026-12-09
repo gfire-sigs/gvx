@@ -17,6 +17,7 @@ package stack_test
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -27,8 +28,12 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip/faketime"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/link/channel"
+	"z.gfire.dev/gvx/pkg/tcpip/link/loopback"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
+	"z.gfire.dev/gvx/pkg/tcpip/network/ipv6"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
+	"z.gfire.dev/gvx/pkg/tcpip/transport/tcp"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 func buildIPv4UDPPacket(src, dst tcpip.Address, srcPort, dstPort uint16, payload []byte) *stack.PacketBuffer {
@@ -86,7 +91,7 @@ func TestConnTrackNATSaveLoadPreservesSessionAndCount(t *testing.T) {
 	}
 	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: snatAddr, PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(snatAddr, 24),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %s", err)
 	}
@@ -360,5 +365,195 @@ func TestPolicyRoutingAndNeighborGCSaveLoad(t *testing.T) {
 	gotGC, err := restored.NeighborGCThresholds(ipv4.ProtocolNumber)
 	if err != nil || gotGC != wantGC {
 		t.Errorf("restored NeighborGCThresholds = (%+v, %v), want (%+v, nil)", gotGC, err, wantGC)
+	}
+}
+
+// TestNetipDualEngineStateRoundTrip verifies that both the reflection-free
+// graph state engine and the legacy reflection engine round-trip zero-value
+// netip.Addr{}, netip.Prefix{}, PolicyRule prefixes, and wildcard
+// TransportEndpointID bindings cleanly. This test mutates global engine state
+// and must not call t.Parallel().
+func TestNetipDualEngineStateRoundTrip(t *testing.T) {
+	prev := state.GraphEngineEnabled()
+	t.Cleanup(func() { state.EnableGraphEngine(prev) })
+
+	for _, tc := range []struct {
+		name  string
+		graph bool
+	}{
+		{name: "graph_engine", graph: true},
+		{name: "legacy_engine", graph: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state.EnableGraphEngine(tc.graph)
+
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+				Clock:              faketime.NewManualClock(),
+			})
+			defer s.Destroy()
+
+			if err := s.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{Name: "lo", Kind: "tun"}); err != nil {
+				t.Fatalf("CreateNIC(lo): %s", err)
+			}
+			if err := s.CreateNICWithOptions(2, channel.New(8, 1500, ""), stack.NICOptions{Name: "wg0", Kind: "tun"}); err != nil {
+				t.Fatalf("CreateNIC(wg0): %s", err)
+			}
+			if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: netip.MustParsePrefix("127.0.0.1/8"),
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress v4: %s", err)
+			}
+			if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+				Protocol:          ipv6.ProtocolNumber,
+				AddressWithPrefix: netip.MustParsePrefix("::1/128"),
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress v6: %s", err)
+			}
+			if err := s.AddProtocolAddress(2, tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: netip.MustParsePrefix("10.0.0.1/24"),
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress wg0: %s", err)
+			}
+
+			// Include a valid default route, a policy-table route, and an
+			// invalid zero netip.Prefix{} route.
+			s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
+			s.AddRoute(tcpip.Route{
+				Destination: netip.MustParsePrefix("192.168.1.0/24"),
+				NIC:         2,
+				RouteAttrs:  tcpip.RouteAttrs{Table: 100},
+			})
+			s.AddRoute(tcpip.Route{Destination: netip.Prefix{}, Gateway: netip.Addr{}, NIC: 1})
+
+			// Include both a prefix-bearing PolicyRule and an empty-address PolicyRule.
+			prefRule := stack.PolicyRule{
+				Priority:          100,
+				Action:            stack.RuleActionToTable,
+				Table:             100,
+				Src:               netip.MustParseAddr("10.0.0.0"),
+				SrcLen:            24,
+				Dst:               netip.MustParseAddr("192.168.1.0"),
+				DstLen:            24,
+				SuppressPrefixLen: -1,
+			}
+			emptyRule := stack.PolicyRule{
+				Priority:          200,
+				Action:            stack.RuleActionNop,
+				Src:               netip.Addr{},
+				Dst:               netip.Addr{},
+				SuppressPrefixLen: -1,
+			}
+			if err := s.AddRule(ipv4.ProtocolNumber, prefRule, stack.RuleInsert{Excl: true}); err != nil {
+				t.Fatalf("AddRule prefRule: %v", err)
+			}
+			if err := s.AddRule(ipv4.ProtocolNumber, emptyRule, stack.RuleInsert{Excl: true}); err != nil {
+				t.Fatalf("AddRule emptyRule: %v", err)
+			}
+
+			// Bind a dual-stack wildcard TCP listener so TransportEndpointID
+			// holds a zero Local.Addr() with non-zero Local.Port().
+			const listenPort = 42077
+			ep, tcpErr := s.NewEndpoint(tcp.ProtocolNumber, ipv6.ProtocolNumber, new(waiter.Queue))
+			if tcpErr != nil {
+				t.Fatalf("NewEndpoint: %s", tcpErr)
+			}
+			defer ep.Close()
+			if err := ep.Bind(tcpip.FullAddress{Port: listenPort}); err != nil {
+				t.Fatalf("Bind wildcard: %s", err)
+			}
+			if err := ep.Listen(8); err != nil {
+				t.Fatalf("Listen: %s", err)
+			}
+
+			s.Pause()
+			ctx := context.Background()
+			var buf bytes.Buffer
+			_, err := state.Save(ctx, &buf, &s)
+			s.Resume()
+			if err != nil {
+				t.Fatalf("state.Save: %v", err)
+			}
+
+			var restored *stack.Stack
+			if _, err := state.Load(ctx, bytes.NewReader(buf.Bytes()), &restored); err != nil {
+				t.Fatalf("state.Load: %v", err)
+			}
+			defer restored.Destroy()
+			restored.Restore()
+
+			if !restored.HasBoundEndpoint(header.IPv4ProtocolNumber, header.TCPProtocolNumber, netip.Addr{}, listenPort) {
+				t.Error("restored stack missing IPv4 wildcard listener")
+			}
+			if !restored.HasBoundEndpoint(header.IPv6ProtocolNumber, header.TCPProtocolNumber, netip.Addr{}, listenPort) {
+				t.Error("restored stack missing IPv6 wildcard listener")
+			}
+
+			var sawDefaultRoute, sawZeroPrefix bool
+			for _, r := range restored.GetRouteTable() {
+				if r.Destination == header.IPv4EmptySubnet && r.NIC == 1 {
+					sawDefaultRoute = true
+				}
+				if !r.Destination.IsValid() && !r.Gateway.IsValid() {
+					sawZeroPrefix = true
+				}
+			}
+			if !sawDefaultRoute {
+				t.Errorf("restored route table missing default IPv4 route: %+v", restored.GetRouteTable())
+			}
+			if !sawZeroPrefix {
+				t.Errorf("restored route table missing zero netip.Prefix{}/netip.Addr{} entry: %+v", restored.GetRouteTable())
+			}
+
+			var sawPrefRule, sawEmptyRule bool
+			for _, r := range restored.Rules(ipv4.ProtocolNumber) {
+				if r.Priority == 100 && r.Src == prefRule.Src && r.SrcLen == 24 && r.Dst == prefRule.Dst && r.DstLen == 24 {
+					sawPrefRule = true
+				}
+				if r.Priority == 200 && !r.Src.IsValid() && !r.Dst.IsValid() {
+					sawEmptyRule = true
+				}
+			}
+			if !sawPrefRule || !sawEmptyRule {
+				t.Errorf("restored rules missing expected entries: pref=%v empty=%v rules=%+v", sawPrefRule, sawEmptyRule, restored.Rules(ipv4.ProtocolNumber))
+			}
+
+			// Verify unexported PolicyRule.src and PolicyRule.dst prefixes
+			// round-tripped by driving real FIB lookups on the restored stack.
+			rMatch, rErr := restored.FindRouteFlow(
+				stack.RouteFlow{Source: netip.MustParseAddr("10.0.0.5")},
+				0,
+				netip.Addr{},
+				netip.MustParseAddr("192.168.1.10"),
+				ipv4.ProtocolNumber,
+				false,
+			)
+			if rErr != nil {
+				t.Fatalf("restored FindRouteFlow(matching prefRule): %v", rErr)
+			}
+			if got := rMatch.NICID(); got != 2 {
+				t.Errorf("restored FindRouteFlow(matching prefRule) NIC = %d, want 2", got)
+			}
+			rMatch.Release()
+
+			rMiss, rErr := restored.FindRouteFlow(
+				stack.RouteFlow{Source: netip.MustParseAddr("10.1.0.5")},
+				0,
+				netip.Addr{},
+				netip.MustParseAddr("192.168.1.10"),
+				ipv4.ProtocolNumber,
+				false,
+			)
+			if rErr != nil {
+				t.Fatalf("restored FindRouteFlow(non-matching prefRule): %v", rErr)
+			}
+			if got := rMiss.NICID(); got != 1 {
+				t.Errorf("restored FindRouteFlow(non-matching prefRule) NIC = %d, want 1", got)
+			}
+			rMiss.Release()
+		})
 	}
 }

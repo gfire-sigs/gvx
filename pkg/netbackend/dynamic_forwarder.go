@@ -400,10 +400,10 @@ func compareDynPortKey(a, b dynPortKey) int {
 var defaultGuestIPv4Addr = tcpip.AddrFrom4([4]byte{10, 0, 2, 15})
 
 func ipv4MatchesSubnet(addr, dst, mask tcpip.Address) bool {
-	if dst.Len() == 0 || mask.Len() == 0 {
+	if !dst.IsValid() || !mask.IsValid() {
 		return true
 	}
-	if addr.Len() != 4 || dst.Len() != 4 || mask.Len() != 4 {
+	if !addr.Is4() || !dst.Is4() || !mask.Is4() {
 		return false
 	}
 	a := addr.As4()
@@ -487,7 +487,7 @@ func guestIPForListener(netProto tcpip.NetworkProtocolNumber, addr tcpip.Address
 	if netProto != header.IPv4ProtocolNumber {
 		return "", false
 	}
-	if addr.Len() == 0 || addr == defaultGuestIPv4Addr {
+	if !addr.IsValid() || addr.IsUnspecified() || addr == defaultGuestIPv4Addr {
 		return DefaultGuestIPv4, true
 	}
 	if addr == guestLoopbackIPv4 {

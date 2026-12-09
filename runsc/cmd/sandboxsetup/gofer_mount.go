@@ -604,7 +604,12 @@ func ShouldExposeRDMADevice(path string) bool {
 
 // ShouldExposeDevice returns true if an enabled device proxy uses the device
 // at path. These devices are mounted in the gofer's /dev directory.
+// A path that is not clean is never exposed.
 func ShouldExposeDevice(path string, nvproxy, tpuproxy, rdmaproxy bool) bool {
+	if filepath.Clean(path) != path {
+		log.Warningf("Not exposing device %q: its path is not clean", path)
+		return false
+	}
 	return (nvproxy && ShouldExposeNvidiaDevice(path)) ||
 		(tpuproxy && ShouldExposeTpuDevice(path)) ||
 		(rdmaproxy && ShouldExposeRDMADevice(path))

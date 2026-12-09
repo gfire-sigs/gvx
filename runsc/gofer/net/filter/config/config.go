@@ -125,6 +125,13 @@ func Rules(opt Options) (seccomp.SyscallRules, seccomp.SyscallRules) {
 	return opt.Rules()
 }
 
+// proxyModeExtraFilters, if non-nil, returns extra syscall rules that the
+// filter allows only in proxy mode. Only files in this package may set it, and
+// only during package initialization. Its result must not depend on runtime
+// state: ConfigKey does not cover it, and the precompiled programs include its
+// rules.
+var proxyModeExtraFilters func() seccomp.SyscallRules
+
 // rules returns the seccomp rules and denyRules to use for the netgofer,
 // using `vars` as override for variables defined during precompilation.
 func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, seccomp.SyscallRules) {
@@ -132,6 +139,9 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	switch opt.Mode {
 	case ProxyMode:
 		s.Merge(proxyModeFilters())
+		if proxyModeExtraFilters != nil {
+			s.Merge(proxyModeExtraFilters())
+		}
 	case PasstMode:
 	default:
 		panic(fmt.Sprintf("invalid netgofer mode: %v", opt.Mode))

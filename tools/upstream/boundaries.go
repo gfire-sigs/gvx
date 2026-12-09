@@ -849,8 +849,14 @@ var boundaryRules = []importRule{
 		allowed:       []string{"pkg/sentry/platform", "pkg/sentry/platform/hvcommon", "pkg/memutil", "pkg/abi/linux", "golang.org/x/arch/*"},
 		forbidden:     append([]string{"pkg/sentry/kernel/*", "pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf"}, without(tier2UpperBans, "pkg/hostlockdown/*")...),
 		forbiddenProd: []string{"pkg/hostlockdown/*"},
-		// usertrap and rseqarea carry dedicated rules below.
-		skipTrees: []string{"pkg/sentry/platform/systrap/usertrap", "pkg/sentry/platform/systrap/rseqarea"},
+		// stubfilter, usertrap, and rseqarea carry dedicated rules below.
+		skipTrees: []string{"pkg/sentry/platform/systrap/stubfilter", "pkg/sentry/platform/systrap/usertrap", "pkg/sentry/platform/systrap/rseqarea"},
+	},
+	{
+		pkg:       "pkg/sentry/platform/systrap/stubfilter",
+		tier:      Tier2Sibling,
+		allowed:   []string{xSysUnix, "pkg/abi/linux", "pkg/seccomp", "pkg/seccomp/precompiledseccomp"},
+		forbidden: append([]string{"pkg/sentry/kernel/*", "pkg/sentry/vfs/*", "pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf"}, tier2UpperBans...),
 	},
 	{
 		pkg:       "pkg/sentry/platform/systrap/rseqarea",
@@ -995,9 +1001,9 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/time", "Windows fast-path spin windows read the cycle and performance counters"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/pgalloc", "16 KB host sub-block layer allocates composite pages from pgalloc"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/usage", "pgalloc.AllocOpts for a composite page requires usage.MemoryKind"},
-	{[]string{"pkg/sentry/platform/systrap"}, "pkg/seccomp/precompiledseccomp", "stubfilter_lookup_xplat.go builds Linux arm64 stub seccomp programs"},
+	{[]string{"pkg/sentry/platform/systrap"}, "pkg/seccomp/precompiledseccomp", "stubfilter_lookup_xplat.go compiles Linux stub seccomp programs at runtime"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/rseqarea", "Linux systrap siblings reference rseqarea layout definitions"},
-	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/stubfilter", "Linux arm64 stub seccomp builder imports stubfilter"},
+	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/stubfilter", "Linux stub seccomp builder imports stubfilter"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/hostarch", "addrhole_xplat.go returns platform address holes as hostarch.AddrRange"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/errors/linuxerr", "kmsg_xplat.go returns EINVAL for /dev/kmsg writes above 1024 bytes"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/waiter", "kmsg_xplat.go wakes /dev/kmsg and syslog readers via waiter.Queue"},
@@ -1075,7 +1081,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/pgalloc", "unit tests allocate pgalloc.MemoryFile for guest pages"},
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/hostlockdown"}, "pkg/seccomp", "Linux lockdown tests install a seccomp filter via Options.InstallSyscallFilter"},
-	{[]string{"pkg/gvx"}, "pkg/bpf", "Linux seccomp filter tests compile and execute built BPF programs"},
+	{[]string{"pkg/gvx", "pkg/sentry/platform/systrap/stubfilter"}, "pkg/bpf", "Linux seccomp filter tests compile and execute built BPF programs"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/hostlockdown", "Windows lockdown test verifies stub execution after hostlockdown.Apply"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/hostlockdown", "Darwin watcher test verifies hostfs operation after hostlockdown.Apply"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/waiter", "FIFO unit test blocks inside VFS via waiter.Queue"},

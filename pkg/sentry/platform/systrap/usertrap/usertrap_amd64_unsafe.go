@@ -29,7 +29,7 @@ import (
 
 // addTrapLocked constructs a trampoline for a specified syscall.
 //
-// mm.UserTrap.Lock has to be taken.
+// +checklocks:s.mu
 func (s *State) addTrapLocked(ctx context.Context, ac *arch.Context64, mm memoryManager, sysno uint32) (uint64, error) {
 	trapAddr, err := s.newTrapLocked(ctx, mm)
 	if err != nil {

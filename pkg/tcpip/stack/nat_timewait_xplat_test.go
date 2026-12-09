@@ -16,6 +16,7 @@ package stack
 
 import (
 	"math"
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/buffer"
@@ -73,8 +74,8 @@ func makeValidSYNPacket(id TransportEndpointID, payloadLen int) *PacketBuffer {
 	tcpHdr := make([]byte, header.TCPMinimumSize)
 	seg := header.TCP(tcpHdr)
 	seg.Encode(&header.TCPFields{
-		SrcPort:    id.RemotePort,
-		DstPort:    id.LocalPort,
+		SrcPort:    id.Remote.Port(),
+		DstPort:    id.Local.Port(),
 		SeqNum:     1000,
 		DataOffset: header.TCPMinimumSize,
 		Flags:      header.TCPFlagSyn,
@@ -85,7 +86,7 @@ func makeValidSYNPacket(id TransportEndpointID, payloadLen int) *PacketBuffer {
 		payload = make([]byte, payloadLen)
 	}
 	if payloadLen <= math.MaxUint16-header.TCPMinimumSize {
-		xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, id.RemoteAddress, id.LocalAddress, uint16(header.TCPMinimumSize+payloadLen))
+		xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, id.Remote.Addr(), id.Local.Addr(), uint16(header.TCPMinimumSize+payloadLen))
 		xsum = checksum.Checksum(payload, xsum)
 		seg.SetChecksum(^seg.CalculateChecksum(xsum))
 	}
@@ -119,10 +120,8 @@ func TestReopenTimeWaitForDefaultHandlerGuards(t *testing.T) {
 	s.mu.RUnlock()
 
 	id := TransportEndpointID{
-		LocalAddress:  tcpip.AddrFrom4([4]byte{192, 0, 2, 1}),
-		LocalPort:     8080,
-		RemoteAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 2}),
-		RemotePort:    40000,
+		Local:  netip.AddrPortFrom(tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), 8080),
+		Remote: netip.AddrPortFrom(tcpip.AddrFrom4([4]byte{192, 0, 2, 2}), 40000),
 	}
 	relay := &NATRelayOwner{}
 	ep := &fakeTimeWaitEndpoint{uid: 1, relay: relay}
@@ -155,7 +154,7 @@ func TestReopenTimeWaitForDefaultHandlerGuards(t *testing.T) {
 
 	// Unspecified remote address must be ignored even if registered in demux.
 	unspecID := id
-	unspecID.RemoteAddress = tcpip.AddrFrom4([4]byte{0, 0, 0, 0})
+	unspecID.Remote = netip.AddrPortFrom(tcpip.AddrFrom4([4]byte{0, 0, 0, 0}), unspecID.Remote.Port())
 	unspecEP := &fakeTimeWaitEndpoint{uid: 2, relay: relay}
 	if err := s.demux.registerEndpoint([]tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber}, header.TCPProtocolNumber, unspecID, unspecEP, ports.Flags{}, 1); err != nil {
 		t.Fatalf("registerEndpoint(unspecID): %v", err)

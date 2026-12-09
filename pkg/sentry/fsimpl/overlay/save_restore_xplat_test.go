@@ -173,9 +173,9 @@ func TestOverlaySaveLoadPreservesDirDevAndDrainsUnusedCache(t *testing.T) {
 	}
 	vd.DecRef(ctx)
 
-	ovlFS.renameMu.RLock()
+	ovlFS.unused.mu.Lock()
 	cachedBefore := ovlFS.unused.len
-	ovlFS.renameMu.RUnlock()
+	ovlFS.unused.mu.Unlock()
 	if cachedBefore == 0 {
 		t.Fatal("expected unused dentry cache to hold entries after lookup")
 	}
@@ -198,24 +198,38 @@ func TestOverlaySaveLoadPreservesDirDevAndDrainsUnusedCache(t *testing.T) {
 		assertDirDev(&vfsObj, ovlRoot, p)
 	}
 
-	// PrepareSave drains zero-reference cached dentries without closing the cache
-	// permanently when execution resumes.
+	// PrepareSave drains zero-reference cached dentries and latches the cache
+	// closed until BeforeResume so save does not re-populate fs.unused.
 	if err := vfsObj.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
 		t.Fatalf("PrepareSave (first): %v", err)
 	}
-	ovlFS.renameMu.RLock()
+	ovlFS.unused.mu.Lock()
 	cachedAfterDrain := ovlFS.unused.len
 	cacheClosed := ovlFS.unused.closed
-	ovlFS.renameMu.RUnlock()
-	if cachedAfterDrain != 0 || cacheClosed {
-		t.Fatalf("after PrepareSave: unused.len=%d closed=%t, want len=0 closed=false", cachedAfterDrain, cacheClosed)
+	ovlFS.unused.mu.Unlock()
+	if cachedAfterDrain != 0 || !cacheClosed {
+		t.Fatalf("after PrepareSave: unused.len=%d closed=%t, want len=0 closed=true", cachedAfterDrain, cacheClosed)
+	}
+	// A lookup and DecRef during save must destroy the dentry instead of caching it.
+	assertDirDev(&vfsObj, ovlRoot, "dir/sub")
+	ovlFS.unused.mu.Lock()
+	cachedDuringSave := ovlFS.unused.len
+	ovlFS.unused.mu.Unlock()
+	if cachedDuringSave != 0 {
+		t.Fatalf("unused.len after post-PrepareSave lookup = %d, want 0 while latched closed", cachedDuringSave)
 	}
 
 	vfsObj.BeforeResume(ctx)
+	ovlFS.unused.mu.Lock()
+	closedAfterResume := ovlFS.unused.closed
+	ovlFS.unused.mu.Unlock()
+	if closedAfterResume {
+		t.Fatal("expected BeforeResume to reopen unused dentry cache")
+	}
 	assertDirDev(&vfsObj, ovlRoot, "dir/sub")
-	ovlFS.renameMu.RLock()
+	ovlFS.unused.mu.Lock()
 	recached := ovlFS.unused.len
-	ovlFS.renameMu.RUnlock()
+	ovlFS.unused.mu.Unlock()
 	if recached == 0 {
 		t.Fatal("expected lookup after BeforeResume to populate unused cache again")
 	}
@@ -347,9 +361,9 @@ func TestOverlayPrepareSavePreservesZeroRefWatchedDentry(t *testing.T) {
 	wd := inotifyImpl.AddWatch(vd2.Dentry(), linux.IN_MODIFY|linux.IN_DELETE_SELF)
 	vd2.DecRef(ctx)
 
-	ovlFS.renameMu.RLock()
+	ovlFS.unused.mu.Lock()
 	unusedAfterWatch := ovlFS.unused.len
-	ovlFS.renameMu.RUnlock()
+	ovlFS.unused.mu.Unlock()
 	if unusedAfterWatch != 0 {
 		t.Fatalf("unused.len after watching leaf = %d, want 0", unusedAfterWatch)
 	}

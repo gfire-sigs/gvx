@@ -17,6 +17,7 @@ package tcp_test
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -42,7 +43,7 @@ func TestKeepaliveDefaultsSurviveSaveLoad(t *testing.T) {
 	}
 	pa := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}).WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), 32),
 	}
 	if err := s.AddProtocolAddress(1, pa, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %s", err)

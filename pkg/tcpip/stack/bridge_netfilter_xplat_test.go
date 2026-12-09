@@ -17,6 +17,7 @@ package stack_test
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -102,7 +103,7 @@ func newNFStack(t *testing.T, dnat tcpip.FullAddress) *nfStack {
 		addr tcpip.Address
 		pl   int
 	}{{bridgeNICID, nfBridgeIP, 24}, {nfRouterNIC, nfRouterIP, 24}} {
-		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: a.addr, PrefixLen: a.pl}}
+		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(a.addr, a.pl)}
 		if err := s.AddProtocolAddress(a.nic, pa, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress: %s", err)
 		}
@@ -163,9 +164,9 @@ func newNFStack(t *testing.T, dnat tcpip.FullAddress) *nfStack {
 
 func mustSubnet(t *testing.T, addr tcpip.Address, prefix int) tcpip.Subnet {
 	t.Helper()
-	sn, err := tcpip.NewSubnet(tcpip.AddrFrom4([4]byte{addr.As4()[0], addr.As4()[1], addr.As4()[2], 0}), tcpip.MaskFromBytes([]byte{255, 255, 255, 0}))
-	if err != nil {
-		t.Fatalf("NewSubnet: %s", err)
+	sn := netip.PrefixFrom(addr, prefix).Masked()
+	if !sn.IsValid() {
+		t.Fatalf("invalid subnet %v/%d", addr, prefix)
 	}
 	return sn
 }

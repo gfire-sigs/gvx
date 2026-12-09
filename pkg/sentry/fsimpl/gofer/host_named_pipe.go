@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/fdnotifier"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -90,8 +91,11 @@ func nonblockingPipeHasWriter(fd int32) (bool, error) {
 		return false, err
 	}
 	if n == 0 {
-		// The pipe represented by fd is empty and has no writer.
-		return false, nil
+		// The pipe represented by fd is empty and has no writer now. The host
+		// reports POLLHUP on fd if a writer had the pipe open after fd was
+		// opened, including one that opened and closed between two checks.
+		// NonBlockingPoll also reports POLLHUP if ppoll fails.
+		return fdnotifier.NonBlockingPoll(fd, waiter.EventHUp)&waiter.EventHUp != 0, nil
 	}
 	// The pipe represented by fd is non-empty, so it either has, or has
 	// previously had, a writer. Remove the byte copied to the temporary pipe
@@ -106,7 +110,7 @@ func sleepBetweenNamedPipeOpenChecks(ctx context.Context) error {
 	var q waiter.NeverReady
 	left, ok := ctx.BlockWithTimeoutOn(&q, waiter.EventIn, 100*time.Millisecond)
 	if !ok && left != 0 {
-		return linuxerr.ErrInterrupted
+		return linuxerr.ERESTARTSYS
 	}
 	return nil
 }
