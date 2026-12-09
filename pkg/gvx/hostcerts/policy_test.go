@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"math/big"
 	"net/url"
 	"os"
@@ -31,12 +32,16 @@ import (
 	"time"
 )
 
-// TestCollectParsesACertificateWithURIsOnEveryEncounter checks that Collect
-// treats a certificate with a URI the same as crypto/x509 treats each block:
-// parsing a URI consults GODEBUG=urlstrictcolons, so a compatibility counter
-// must advance once per encountered block, as it does for a direct parse.
+const (
+	urlStrictColonsMetric    = "/godebug/non-default-behavior/urlstrictcolons:events"
+	x509NegativeSerialMetric = "/godebug/non-default-behavior/x509negativeserial:events"
+)
+
+// TestCollectParsesACertificateWithURIsOnEveryEncounter verifies that Collect
+// parses a certificate with a URI on every encounter. Parsing a URI consults
+// GODEBUG=urlstrictcolons and must advance its counter once per block.
 func TestCollectParsesACertificateWithURIsOnEveryEncounter(t *testing.T) {
-	// The old rule accepts a colon in the host of an http or https URL and
+	// urlstrictcolons=0 accepts extra colons in an http or https host and
 	// counts each acceptance.
 	t.Setenv("GODEBUG", "urlstrictcolons=0")
 	for _, uri := range []string{
@@ -44,66 +49,97 @@ func TestCollectParsesACertificateWithURIsOnEveryEncounter(t *testing.T) {
 		"https://user@example.com:443:443/path",
 	} {
 		t.Run(uri, func(t *testing.T) {
-			der := makeRootWithURIs(t, uri)
-			dir := t.TempDir()
-			file := filepath.Join(dir, "bundle.pem")
-			t.Setenv("SSL_CERT_FILE", file)
-			t.Setenv("SSL_CERT_DIR", filepath.Join(dir, "empty"))
-
-			type parseCounts struct {
-				collect, direct uint64
-			}
-
-			// measure returns the counter delta of Collect and of a direct
-			// parse of each block of a bundle that holds the root n times.
-			measure := func(n int) parseCounts {
-				var counts parseCounts
-				var block []byte
-				for range n {
-					block = append(block, encodePEM(der)...)
-				}
-				if err := os.WriteFile(file, block, 0o600); err != nil {
-					t.Fatal(err)
-				}
-				before := urlstrictcolonsEvents(t)
-				roots, err := Collect(t.Context(), nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !slices.ContainsFunc(roots, func(root []byte) bool { return bytes.Equal(root, der) }) || len(dedupe(roots)) != len(roots) {
-					t.Fatalf("Collect() = %d roots (%d distinct); want the URI root once", len(roots), len(dedupe(roots)))
-				}
-				counts.collect = urlstrictcolonsEvents(t) - before
-				before = urlstrictcolonsEvents(t)
-				if got := len(ParsePEM(block)); got != n {
-					t.Fatalf("ParsePEM() returned %d blocks; want %d", got, n)
-				}
-				counts.direct = urlstrictcolonsEvents(t) - before
-				return counts
-			}
-			one, three := measure(1), measure(3)
-			// The system stores of macOS and Windows add the same count to
-			// both measurements, so compare the growth with the bundle.
-			if three.direct <= one.direct {
-				t.Fatalf("direct parser did not exercise urlstrictcolons: counts %d, %d", one.direct, three.direct)
-			}
-			if got, want := three.collect-one.collect, three.direct-one.direct; got != want {
-				t.Errorf("two more blocks of a URI root add %d urlstrictcolons events through Collect; a direct parse adds %d", got, want)
-			}
+			der := makeRootWithURI(t, uri)
+			assertCollectMatchesDirectMetric(t, der, urlStrictColonsMetric)
 		})
 	}
 }
 
-func urlstrictcolonsEvents(t *testing.T) uint64 {
+// TestCollectParsesNegativeSerialCertificateOnEveryEncounter verifies that
+// Collect parses negative-serial certificates on every encounter and obeys
+// GODEBUG=x509negativeserial toggles.
+func TestCollectParsesNegativeSerialCertificateOnEveryEncounter(t *testing.T) {
+	der := makeRootWithNegativeSerial(t, "Negative Serial CA")
+
+	t.Run("rejected under default policy", func(t *testing.T) {
+		t.Setenv("GODEBUG", "x509negativeserial=0")
+		var c rootCollector
+		c.addDER(der)
+		if len(c.roots) != 0 {
+			t.Fatalf("addDER accepted negative-serial certificate with x509negativeserial=0")
+		}
+	})
+
+	t.Run("counted on every encounter when enabled", func(t *testing.T) {
+		t.Setenv("GODEBUG", "x509negativeserial=1")
+		assertCollectMatchesDirectMetric(t, der, x509NegativeSerialMetric)
+	})
+}
+
+// assertCollectMatchesDirectMetric verifies that Collect advances metricName by
+// the same per-block delta as ParsePEM on repeated copies of der.
+func assertCollectMatchesDirectMetric(t *testing.T, der []byte, metricName string) {
 	t.Helper()
-	sample := []metrics.Sample{{Name: "/godebug/non-default-behavior/urlstrictcolons:events"}}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "bundle.pem")
+	t.Setenv("SSL_CERT_FILE", file)
+	t.Setenv("SSL_CERT_DIR", filepath.Join(dir, "empty"))
+
+	type parseCounts struct {
+		collect, direct uint64
+	}
+
+	// measure returns the metricName delta for Collect and ParsePEM on a bundle
+	// containing der n times.
+	measure := func(n int) parseCounts {
+		var counts parseCounts
+		var block []byte
+		for range n {
+			block = append(block, encodePEM(der)...)
+		}
+		if err := os.WriteFile(file, block, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := godebugEvents(t, metricName)
+		roots, err := Collect(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(roots, func(root []byte) bool { return bytes.Equal(root, der) }) || len(dedupe(roots)) != len(roots) {
+			t.Fatalf("Collect() = %d roots (%d distinct); want the policy-sensitive root once", len(roots), len(dedupe(roots)))
+		}
+		counts.collect = godebugEvents(t, metricName) - before
+		before = godebugEvents(t, metricName)
+		if got := len(ParsePEM(block)); got != n {
+			t.Fatalf("ParsePEM() returned %d blocks; want %d", got, n)
+		}
+		counts.direct = godebugEvents(t, metricName) - before
+		return counts
+	}
+	one, three := measure(1), measure(3)
+	// macOS and Windows system stores add the same baseline to one.collect and
+	// three.collect. Comparing the delta cancels that baseline.
+	if three.direct <= one.direct {
+		t.Fatalf("direct parser did not exercise %s: counts %d, %d", metricName, one.direct, three.direct)
+	}
+	if got, want := three.collect-one.collect, three.direct-one.direct; got != want {
+		t.Errorf("two more blocks add %d %s events through Collect; ParsePEM adds %d", got, metricName, want)
+	}
+}
+
+func godebugEvents(t *testing.T, metricName string) uint64 {
+	t.Helper()
+	sample := []metrics.Sample{{Name: metricName}}
 	metrics.Read(sample)
+	if sample[0].Value.Kind() != metrics.KindUint64 {
+		t.Fatalf("metric %s has kind %v, want uint64", metricName, sample[0].Value.Kind())
+	}
 	return sample[0].Value.Uint64()
 }
 
-// makeRootWithURIs returns the DER of a new self-signed CA certificate that
-// has uri as its only URI name.
-func makeRootWithURIs(t *testing.T, uri string) []byte {
+// makeRootWithURI returns the DER of a new self-signed CA certificate that has
+// uri as its only URI name.
+func makeRootWithURI(t *testing.T, uri string) []byte {
 	t.Helper()
 	u, err := url.Parse(uri)
 	if err != nil {
@@ -128,4 +164,103 @@ func makeRootWithURIs(t *testing.T, uri string) []byte {
 		t.Fatal(err)
 	}
 	return der
+}
+
+// makeIntermediateWithURI returns the DER of a non-self-signed CA certificate
+// with uri as its only URI name.
+func makeIntermediateWithURI(t *testing.T, name, uri string) []byte {
+	t.Helper()
+	u, err := url.Parse(uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: name + " root"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := *caTmpl
+	tmpl.SerialNumber = big.NewInt(2)
+	tmpl.Subject = pkix.Name{CommonName: name}
+	tmpl.URIs = []*url.URL{u}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, caTmpl, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}
+
+// makeRootWithNegativeSerial returns the DER of a self-signed CA certificate
+// whose ASN.1 serial number is negative.
+func makeRootWithNegativeSerial(t *testing.T, name string) []byte {
+	t.Helper()
+	base := makeRoot(t, name)
+
+	var cert struct {
+		TBSCertificate     asn1.RawValue
+		SignatureAlgorithm asn1.RawValue
+		SignatureValue     asn1.RawValue
+	}
+	if _, err := asn1.Unmarshal(base, &cert); err != nil {
+		t.Fatalf("unmarshal certificate: %v", err)
+	}
+	// Parse TBSCertificate children manually so all trailing fields survive verbatim.
+	var seq asn1.RawValue
+	if _, err := asn1.Unmarshal(cert.TBSCertificate.FullBytes, &seq); err != nil {
+		t.Fatalf("unmarshal tbs sequence: %v", err)
+	}
+	rest := seq.Bytes
+	var ver asn1.RawValue
+	rest, err := asn1.Unmarshal(rest, &ver)
+	if err != nil {
+		t.Fatalf("unmarshal tbs version: %v", err)
+	}
+	var oldSerial asn1.RawValue
+	rest, err = asn1.Unmarshal(rest, &oldSerial)
+	if err != nil {
+		t.Fatalf("unmarshal tbs serial: %v", err)
+	}
+	negSerialBytes, err := asn1.Marshal(big.NewInt(-127))
+	if err != nil {
+		t.Fatalf("marshal negative serial: %v", err)
+	}
+	var newTBSBody []byte
+	newTBSBody = append(newTBSBody, ver.FullBytes...)
+	newTBSBody = append(newTBSBody, negSerialBytes...)
+	newTBSBody = append(newTBSBody, rest...)
+	newTBS, err := asn1.Marshal(asn1.RawValue{
+		Class:      asn1.ClassUniversal,
+		Tag:        asn1.TagSequence,
+		IsCompound: true,
+		Bytes:      newTBSBody,
+	})
+	if err != nil {
+		t.Fatalf("marshal tbs: %v", err)
+	}
+	var outBody []byte
+	outBody = append(outBody, newTBS...)
+	outBody = append(outBody, cert.SignatureAlgorithm.FullBytes...)
+	outBody = append(outBody, cert.SignatureValue.FullBytes...)
+	out, err := asn1.Marshal(asn1.RawValue{
+		Class:      asn1.ClassUniversal,
+		Tag:        asn1.TagSequence,
+		IsCompound: true,
+		Bytes:      outBody,
+	})
+	if err != nil {
+		t.Fatalf("marshal certificate: %v", err)
+	}
+	return out
 }

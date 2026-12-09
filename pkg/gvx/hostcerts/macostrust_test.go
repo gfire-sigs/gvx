@@ -119,7 +119,7 @@ KoZIhvdjZAED
 			collection.addDER(tc.der)
 			collection.filterSystemRoots([]trustList{list})
 			if got := len(collection.roots) != 0; got != tc.want {
-				t.Errorf("filterSystemRoots = %v, want %v", got, tc.want)
+				t.Errorf("filterSystemRoots kept root = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -150,7 +150,7 @@ func TestTrustedForSSLUsesTheDomainOrder(t *testing.T) {
 			collection.addDER(root)
 			collection.filterSystemRoots(tc.lists)
 			if got := len(collection.roots) != 0; got != tc.want {
-				t.Errorf("filterSystemRoots = %v, want %v", got, tc.want)
+				t.Errorf("filterSystemRoots kept root = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -158,15 +158,78 @@ func TestTrustedForSSLUsesTheDomainOrder(t *testing.T) {
 
 func TestKeychainRejectionDoesNotExcludeEnvironmentRoots(t *testing.T) {
 	root := makeRoot(t, "root")
+	denied := makeRoot(t, "denied")
 	kept := makeRoot(t, "kept")
-	list := mustTrustList(t, map[string]string{sha1Key(kept): ""})
+	list := mustTrustList(t, map[string]string{
+		sha1Key(kept):   "",
+		sha1Key(denied): settingXML("sslServer", 3),
+	})
 	var collection rootCollector
 	collection.addDER(root)
+	collection.addDER(denied)
 	collection.addDER(kept)
 	collection.filterSystemRoots([]trustList{list})
+
+	// Environment sources can re-add accepted and rejected roots repeatedly.
+	collection.addDER(kept)
 	collection.addDER(root)
-	if !sameDER(collection.roots, [][]byte{kept, root}) {
-		t.Errorf("got %d roots, want [accepted keychain root, explicit root]", len(collection.roots))
+	collection.addDER(root)
+	collection.addDER(denied)
+	collection.addDER(denied)
+	if !sameDER(collection.roots, [][]byte{kept, root, denied}) {
+		t.Errorf("got %d roots, want [kept, root, denied]", len(collection.roots))
+	}
+}
+
+func TestFilterSystemRootsRecomputesUncachedSelfSigned(t *testing.T) {
+	t.Setenv("GODEBUG", "x509negativeserial=1")
+	uriRoot := makeRootWithURI(t, "https://example.com/")
+	uriInter := makeIntermediateWithURI(t, "uri-inter", "https://example.com/")
+	negRoot := makeRootWithNegativeSerial(t, "neg-root")
+
+	for _, tc := range []struct {
+		name     string
+		der      []byte
+		settings string
+		want     bool
+	}{
+		{"uncached URI self-signed root with empty settings", uriRoot, "", true},
+		{"uncached URI self-signed root with TrustRoot", uriRoot, settingXML("sslServer", 1), true},
+		{"uncached URI intermediate with empty settings", uriInter, "", false},
+		{"uncached URI intermediate with TrustRoot", uriInter, settingXML("sslServer", 1), false},
+		{"uncached URI intermediate with TrustAsRoot", uriInter, settingXML("sslServer", 2), true},
+		{"uncached negative-serial self-signed root with TrustRoot", negRoot, settingXML("sslServer", 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			list := mustTrustList(t, map[string]string{sha1Key(tc.der): tc.settings})
+			var collection rootCollector
+			collection.addDER(tc.der)
+			if entry := collection.seen[fingerprintOf(tc.der)]; entry.validatedDER != nil {
+				t.Fatal("addDER cached validatedDER for policy-dependent certificate")
+			}
+			collection.filterSystemRoots([]trustList{list})
+			if got := len(collection.roots) != 0; got != tc.want {
+				t.Errorf("filterSystemRoots kept root = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// Verify direct fallback paths in trustedForSSL for invalid and mismatched DER.
+	invalid := []byte("not a certificate")
+	invalidList := mustTrustList(t, map[string]string{sha1Key(invalid): ""})
+	if trustedForSSL([]trustList{invalidList}, invalid, collectedFingerprint{}) {
+		t.Error("trustedForSSL accepted invalid DER")
+	}
+
+	root := makeRoot(t, "mismatch-root")
+	inter := makeIntermediate(t, "mismatch-inter")
+	rootList := mustTrustList(t, map[string]string{sha1Key(root): settingXML("sslServer", 1)})
+	if !trustedForSSL([]trustList{rootList}, root, collectedFingerprint{validatedDER: inter, selfSigned: false}) {
+		t.Error("trustedForSSL reused mismatched cached selfSigned=false for self-signed root")
+	}
+	interList := mustTrustList(t, map[string]string{sha1Key(inter): settingXML("sslServer", 1)})
+	if trustedForSSL([]trustList{interList}, inter, collectedFingerprint{validatedDER: root, selfSigned: true}) {
+		t.Error("trustedForSSL reused mismatched cached selfSigned=true for intermediate")
 	}
 }
 

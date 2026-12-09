@@ -60,17 +60,26 @@ func Collect(ctx context.Context, warnings io.Writer) ([][]byte, error) {
 	return roots, nil
 }
 
+// rootCollector collects and deduplicates host roots for one Collect call.
+// Callers must populate roots only through addDER and must not mutate der
+// slices after passing them to addDER.
 type rootCollector struct {
 	roots [][]byte
 	seen  map[fingerprint]collectedFingerprint
 }
 
+// collectedFingerprint tracks cached parse results and root selection for one
+// SHA-256 fingerprint. Policy-dependent certificates keep validatedDER nil, and
+// filterSystemRoots clears selected while preserving validatedDER for reuse.
 type collectedFingerprint struct {
 	validatedDER []byte
 	selfSigned   bool
 	selected     bool
 }
 
+// addDER validates der via crypto/x509, skips invalid certificates, and appends
+// the first selected copy in encounter order. It reuses a cached parse only on
+// exact byte equality and skips caching negative-serial or URI certificates.
 func (c *rootCollector) addDER(der []byte) {
 	fp := fingerprintOf(der)
 	entry := c.seen[fp]

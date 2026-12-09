@@ -120,19 +120,21 @@ func acceptRoot(selfSigned bool) trustVerdict {
 	return trustUndecided
 }
 
-// filterSystemRoots keeps only the roots that the trust lists trust for SSL.
+// filterSystemRoots keeps only the roots that lists accept for TLS servers.
 func (c *rootCollector) filterSystemRoots(lists []trustList) {
 	trusted := c.roots[:0]
 	for _, der := range c.roots {
 		fp := fingerprintOf(der)
-		entry := c.seen[fp]
-		if trustedForSSL(lists, der, entry) {
+		cached := c.seen[fp]
+		if trustedForSSL(lists, der, cached) {
 			trusted = append(trusted, der)
 			continue
 		}
 		// An environment source can still supply a root rejected by keychain policy.
-		entry.selected = false
-		c.seen[fp] = entry
+		if c.seen != nil {
+			cached.selected = false
+			c.seen[fp] = cached
+		}
 	}
 	clear(c.roots[len(trusted):])
 	c.roots = trusted
@@ -140,10 +142,11 @@ func (c *rootCollector) filterSystemRoots(lists []trustList) {
 
 // trustedForSSL reports whether the lists trust der for TLS servers. The lists
 // go in order of precedence: user, admin, system. The first list that decides
-// wins. A certificate that no list names is not trusted.
-func trustedForSSL(lists []trustList, der []byte, entry collectedFingerprint) bool {
-	selfSigned := entry.selfSigned
-	if entry.validatedDER == nil || !bytes.Equal(der, entry.validatedDER) {
+// wins. A certificate that no list names is not trusted. It reuses
+// cached.selfSigned only when cached.validatedDER matches der byte for byte.
+func trustedForSSL(lists []trustList, der []byte, cached collectedFingerprint) bool {
+	selfSigned := cached.selfSigned
+	if cached.validatedDER == nil || !bytes.Equal(der, cached.validatedDER) {
 		cert, err := x509.ParseCertificate(der)
 		if err != nil {
 			return false
