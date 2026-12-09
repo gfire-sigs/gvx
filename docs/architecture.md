@@ -238,6 +238,7 @@ done
 | `-mode=audit` | Compares the working tree against `UPSTREAM_COMMIT` and fails above the diff ceiling. |
 | `-mode=index` | Regenerates [`tier2-index.md`](tier2-index.md), or verifies it without writing when passed `-check`. |
 | `-mode=doccheck` | Verifies documentation links, anchors, repository paths, table entries, TOCs, and [`environment.md`](environment.md) rows. |
+| `-mode=versioncheck` | Verifies SemVer release tags against existing Git tags, monotonic counter rules, and `tools/upstream/sync_manifest.json`. |
 
 ---
 

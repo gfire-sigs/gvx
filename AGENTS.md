@@ -187,11 +187,11 @@ Every release tag takes the form `vMAJOR.MINOR.PATCH` obeying SemVer 2.0 with no
 | PATCH Segment | Digits | Example Value | Rule |
 | :--- | ---: | :--- | :--- |
 | Fixed prefix | 1 | `1` | Always `1`, preventing a leading zero when the counter is `000`. |
-| Release counter | 3 | `000` | Reset to `000` when `MINOR` increments; increment by 1 for every other release, including upstream syncs. |
+| Release counter | 3 | `000` | Reset to `000` (`1000`) only when `MINOR` (or `MAJOR`) increments. Otherwise increment unconditionally by 1 (`1000`, `1001`, `1002`, ...) on every release, even when the upstream date or suffix changes. |
 | Upstream date | 8 | `20261116` | The `YYYYMMDD` portion of `release_tag` (`release-YYYYMMDD.N`) in `tools/upstream/sync_manifest.json`. |
 | Upstream suffix | 2 | `00` | The `N` suffix of `release_tag`, zero-padded to two digits. |
 
-Because the counter precedes the upstream date, successive releases within one `MINOR` series sort monotonically (up to 1,000 releases per `MINOR`). Appending a hyphenated suffix such as `-rc.1` publishes a pre-release.
+For example, an upstream sync after `v0.36.10002026113000` on the `0.36` series requires `v0.36.10012026120700` (not `v0.36.10002026120700`). Only incrementing `MINOR` (or `MAJOR`) resets the counter to `1000` (for example, `v0.37.10002026120700`). Because the counter precedes the upstream date, successive releases within one `MINOR` series sort monotonically (up to 1,000 releases per `MINOR`). Appending a hyphenated suffix such as `-rc.1` publishes a pre-release. `release.yml` enforces this rule via `go run ./tools/upstream -mode=versioncheck`.
 
 ### 5.3 Release Procedure
 
