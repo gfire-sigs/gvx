@@ -169,8 +169,10 @@ func TestCheckDeviceLockdownLandlockV4OptIn(t *testing.T) {
 	}
 	var buf strings.Builder
 	warnDeviceLandlockV4(&buf, true, 4)
-	if !strings.Contains(buf.String(), "IOCTL_DEV") {
-		t.Errorf("warning %q does not name IOCTL_DEV", buf.String())
+	for _, want := range []string{"IOCTL_DEV", "mounted host directories"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("warning %q does not name %q", buf.String(), want)
+		}
 	}
 	buf.Reset()
 	warnDeviceLandlockV4(&buf, false, 6)

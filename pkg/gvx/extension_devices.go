@@ -40,8 +40,11 @@ const minDeviceLandlockABI = 5
 const minDeviceLandlockABIOptIn = 4
 
 // deviceLandlockV4Warning is written to Config.Warnings when device grants
-// rely on Config.DeviceLandlockV4.
-const deviceLandlockV4Warning = "gvx: warning: extension host devices under Landlock ABI v%d: opens are limited to the granted paths and seccomp limits ioctl commands, but without IOCTL_DEV (ABI v5) an allowed ioctl command is not scoped to one device\n"
+// rely on Config.DeviceLandlockV4. IOCTL_DEV only covers devices opened after
+// the ruleset is enforced, and host mounts never receive it, so on ABI v5 the
+// one extra denial is ioctl(2) on device nodes that already exist inside a
+// mounted host directory. A rootless Sentry cannot create new device nodes.
+const deviceLandlockV4Warning = "gvx: warning: extension host devices under Landlock ABI v%d: without IOCTL_DEV (ABI v5), the allowed device ioctls can also reach device nodes that already exist inside mounted host directories\n"
 
 // deviceFilterNVProxy names the core-owned nvproxy seccomp rule set.
 const deviceFilterNVProxy = "nvproxy"

@@ -30,7 +30,7 @@ The extension spawns no helper and reports `CheckpointUnsupported`.
 
 ### 2.3 Host Lockdown
 
-Under host lockdown, the Sentry opens the host devices with `openat(2)` relative to the core-pinned `/dev` descriptor. Landlock grants read, write, and `IOCTL_DEV` on the listed device paths only, and seccomp allows the nvproxy ioctls of the selected capabilities. Core refuses the sandbox when Landlock ABI v5 or later would not be enforced, unless `GVX_GPU_ALLOW_LANDLOCK_V4` is set to `1` and the kernel has ABI v4. Then Landlock still limits opens to the device paths and seccomp still limits the ioctl commands, but an allowed command is not scoped to one device; gvx writes a warning on every such run. With `-lockdown=false`, no confinement applies and the extension still uses the pinned descriptor.
+Under host lockdown, the Sentry opens the host devices with `openat(2)` relative to the core-pinned `/dev` descriptor. Landlock grants read, write, and `IOCTL_DEV` on the listed device paths only, and seccomp allows the nvproxy ioctls of the selected capabilities. Core refuses the sandbox when Landlock ABI v5 or later would not be enforced, unless `GVX_GPU_ALLOW_LANDLOCK_V4` is set to `1` and the kernel has ABI v4. Then Landlock still limits opens to the device paths and host mounts, and seccomp still limits the ioctl commands. `IOCTL_DEV` only covers devices opened after the ruleset is enforced, and host mounts never receive it, so the one check v4 gives up is the denial of ioctls on device nodes that already exist inside a mounted host directory (a rootless Sentry cannot create new ones). gvx names that gap in a warning on every such run. With `-lockdown=false`, no confinement applies and the extension still uses the pinned descriptor.
 
 ---
 

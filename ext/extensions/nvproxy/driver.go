@@ -31,7 +31,8 @@ const EnvDriverVersion = "GVX_GPU_DRIVER_VERSION"
 // EnvAllowLandlockV4 names the environment variable that accepts a host
 // lockdown with Landlock ABI v4, which lacks IOCTL_DEV, for --gpus. "1" or
 // "true" sets gvx.Config.DeviceLandlockV4; gvx then warns on every run that
-// relies on it.
+// relies on it, naming the gap: nvproxy's ioctls can also reach device nodes
+// that already exist inside mounted host directories.
 const EnvAllowLandlockV4 = "GVX_GPU_ALLOW_LANDLOCK_V4"
 
 // ErrUnsupportedDriver reports a host driver that nvproxy does not support

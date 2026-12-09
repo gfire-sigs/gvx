@@ -702,10 +702,11 @@ type Config struct {
 
 	// DeviceLandlockV4 accepts extension host devices under a lockdown whose
 	// Landlock ABI is v4, which lacks IOCTL_DEV. Landlock still limits opens
-	// to the granted device paths and seccomp still limits ioctl commands, but
-	// an allowed ioctl command is not scoped to one device. New writes a
-	// warning to Warnings when it relies on this. ABI v5 or later needs no
-	// setting.
+	// to the granted device paths and host mounts, and seccomp still limits
+	// ioctl commands to the extension's set. What v4 gives up: those commands
+	// can also reach device nodes that already exist inside a mounted host
+	// directory. New writes a warning to Warnings when it relies on this. ABI
+	// v5 or later needs no setting.
 	DeviceLandlockV4 bool
 
 	// Extensions lists optional host-backed sandbox extensions bound to this
