@@ -21,6 +21,6 @@ import (
 	"os"
 )
 
-func collectSystem(_ context.Context) ([][]byte, error) {
-	return collectUnix(os.Getenv, unixCertFiles, unixCertDirs)
+func (c *rootCollector) collectSystem(_ context.Context) error {
+	return c.collectUnix(os.Getenv, unixCertFiles, unixCertDirs)
 }

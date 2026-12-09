@@ -20,6 +20,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io/fs"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,19 +33,29 @@ const certBlockType = "CERTIFICATE"
 // crypto/x509 cannot parse, as x509.CertPool.AppendCertsFromPEM does.
 func ParsePEM(data []byte) [][]byte {
 	var out [][]byte
-	for {
-		var block *pem.Block
-		block, data = pem.Decode(data)
-		if block == nil {
-			return out
+	for der := range certificateBlocks(data) {
+		if validDER(der) {
+			out = append(out, der)
 		}
-		if block.Type != certBlockType || len(block.Headers) != 0 {
-			continue
+	}
+	return out
+}
+
+func certificateBlocks(data []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		for {
+			var block *pem.Block
+			block, data = pem.Decode(data)
+			if block == nil {
+				return
+			}
+			if block.Type != certBlockType || len(block.Headers) != 0 {
+				continue
+			}
+			if !yield(block.Bytes) {
+				return
+			}
 		}
-		if !validDER(block.Bytes) {
-			continue
-		}
-		out = append(out, block.Bytes)
 	}
 }
 
@@ -103,66 +114,58 @@ func missingFrom(set derSet, ders [][]byte) [][]byte {
 // dedupe returns ders without a repeated certificate, in first-seen order.
 func dedupe(ders [][]byte) [][]byte { return missingFrom(nil, ders) }
 
-// readCertFile returns the certificates of one PEM file.
-func readCertFile(path string) ([][]byte, error) {
+func (c *rootCollector) readCertFile(path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return ParsePEM(data), nil
+	for der := range certificateBlocks(data) {
+		c.addDER(der)
+	}
+	return nil
 }
 
-// readCertDir returns the certificates of every file in a directory, in name
-// order. It skips a subdirectory and a broken link. A directory that does not
-// exist gives no certificates and no error.
-func readCertDir(dir string) ([][]byte, error) {
+// readCertDir reads files in name order. It skips subdirectories and broken
+// links. A missing directory is not an error.
+func (c *rootCollector) readCertDir(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
+			return nil
 		}
-		return nil, err
+		return err
 	}
-	var out [][]byte
 	var errs []error
 	for _, entry := range entries {
 		path := filepath.Join(dir, entry.Name())
 		if info, err := os.Stat(path); err != nil || info.IsDir() {
 			continue
 		}
-		ders, err := readCertFile(path)
-		if err != nil {
+		if err := c.readCertFile(path); err != nil {
 			errs = append(errs, err)
-			continue
 		}
-		out = append(out, ders...)
 	}
-	return out, errors.Join(errs...)
+	return errors.Join(errs...)
 }
 
-// envRoots returns the certificates that the variables SSL_CERT_FILE and
-// SSL_CERT_DIR name. dirSep separates the directories of SSL_CERT_DIR.
-func envRoots(getenv func(string) string, dirSep string) ([][]byte, error) {
-	var out [][]byte
+// readEnvRoots reads the sources named by the variables SSL_CERT_FILE and
+// SSL_CERT_DIR. dirSep separates the directories of SSL_CERT_DIR.
+func (c *rootCollector) readEnvRoots(getenv func(string) string, dirSep string) error {
 	var errs []error
 	if file := getenv("SSL_CERT_FILE"); file != "" {
-		ders, err := readCertFile(file)
-		if err != nil {
+		if err := c.readCertFile(file); err != nil {
 			errs = append(errs, err)
 		}
-		out = append(out, ders...)
 	}
 	if dirs := getenv("SSL_CERT_DIR"); dirs != "" {
 		for _, dir := range strings.Split(dirs, dirSep) {
 			if dir == "" {
 				continue
 			}
-			ders, err := readCertDir(dir)
-			if err != nil {
+			if err := c.readCertDir(dir); err != nil {
 				errs = append(errs, err)
 			}
-			out = append(out, ders...)
 		}
 	}
-	return out, errors.Join(errs...)
+	return errors.Join(errs...)
 }

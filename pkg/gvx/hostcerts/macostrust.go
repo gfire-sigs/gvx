@@ -120,15 +120,36 @@ func acceptRoot(selfSigned bool) trustVerdict {
 	return trustUndecided
 }
 
+// filterSystemRoots keeps only the roots that the trust lists trust for SSL.
+func (c *rootCollector) filterSystemRoots(lists []trustList) {
+	trusted := c.roots[:0]
+	for _, der := range c.roots {
+		fp := fingerprintOf(der)
+		entry := c.seen[fp]
+		if trustedForSSL(lists, der, entry) {
+			trusted = append(trusted, der)
+			continue
+		}
+		// An environment source can still supply a root rejected by keychain policy.
+		entry.selected = false
+		c.seen[fp] = entry
+	}
+	clear(c.roots[len(trusted):])
+	c.roots = trusted
+}
+
 // trustedForSSL reports whether the lists trust der for TLS servers. The lists
 // go in order of precedence: user, admin, system. The first list that decides
 // wins. A certificate that no list names is not trusted.
-func trustedForSSL(lists []trustList, der []byte) bool {
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		return false
+func trustedForSSL(lists []trustList, der []byte, entry collectedFingerprint) bool {
+	selfSigned := entry.selfSigned
+	if entry.validatedDER == nil || !bytes.Equal(der, entry.validatedDER) {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return false
+		}
+		selfSigned = bytes.Equal(cert.RawIssuer, cert.RawSubject)
 	}
-	selfSigned := bytes.Equal(cert.RawIssuer, cert.RawSubject)
 	sum := sha1.Sum(der)
 	key := strings.ToUpper(hex.EncodeToString(sum[:]))
 	for _, list := range lists {
