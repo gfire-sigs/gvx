@@ -357,6 +357,13 @@ type Config struct {
 	// NAT streams.
 	StreamInterceptor netbackend.StreamInterceptor
 
+	// UDPEgressFilter optionally admits or drops each outbound NAT UDP flow
+	// by its host destination. StreamInterceptor sees only TCP streams, so an
+	// embedder that owns egress through it decides UDP here. It requires
+	// NetModeNAT. A checkpoint does not record the filter, so set it again in
+	// the Config passed to Restore.
+	UDPEgressFilter netbackend.UDPEgressFilter
+
 	// OCIImage specifies an OCI image reference, OCI archive tar path, or
 	// built-in image name (e.g. "alpine:3.20", "nginx:alpine", "python:3.12-alpine").
 	OCIImage string
@@ -785,6 +792,9 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.NetworkMode != NetModeNAT && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
 		return fmt.Errorf("%w: network bandwidth limits require -net=nat", ErrInvalidConfig)
+	}
+	if c.UDPEgressFilter != nil && c.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: UDPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
 	}
 	if c.StreamInterceptor != nil && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
 		return fmt.Errorf("%w: NAT bandwidth limits and a custom stream interceptor cannot be combined", ErrInvalidConfig)

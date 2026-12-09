@@ -88,6 +88,8 @@ func TestConfigNormalizeNetModeLinkValidation(t *testing.T) {
 		{"DynamicPorts with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, DynamicPorts: true}},
 		{"DynamicPortAddrs with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, DynamicPortAddrs: []string{"127.0.0.1"}}},
 		{"WireGuardConfigPath with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, WireGuardConfigPath: "wg.conf"}},
+		{"UDPEgressFilter with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, UDPEgressFilter: func(netip.AddrPort) bool { return true }}},
+		{"UDPEgressFilter with None", Config{NetworkMode: NetModeNone, UDPEgressFilter: func(netip.AddrPort) bool { return true }}},
 	}
 
 	for _, tc := range cases {
