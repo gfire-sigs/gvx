@@ -263,8 +263,9 @@ seam pkg/sentry/socket/netlink/netfilter/protocol.go
 # sends no acknowledgement after an error message that a handler wrote itself, as the subsystem
 # IPSET does (pkg/sentry/socket/netlink/netfilter/ipset_xplat.go). A checkpoint records a dump in
 # progress in the dumpResume field, and the restored socket ends it with NLMSG_DONE and
-# NLM_F_DUMP_INTR. The socket.go seams add the field and the beforeSave and afterLoad hooks that
-# call dump_xplat.go. The generator emits the hooks and the field into netlink_state_autogen.go.
+# NLM_F_DUMP_INTR. The socket.go seams add the field, the beforeSave and afterLoad hooks that
+# call dump_xplat.go, and RTNLGRP_IPV4_RULE and RTNLGRP_IPV6_RULE in supportedGroups.
+# The generator emits the hooks and the field into netlink_state_autogen.go.
 seam pkg/sentry/socket/netlink/socket.go
 seam pkg/sentry/socket/netlink/netlink_state_autogen.go
 

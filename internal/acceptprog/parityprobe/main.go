@@ -190,6 +190,7 @@ func runChecks() {
 		{"netlink-cap-ack-and-echo", checkNetlinkCapAckAndEcho},
 		{"bridge-port-isolated", checkBridgePortIsolated},
 		{"cgroup2-k3s-control-files", checkCgroup2K3sControlFiles},
+		{"netlink-rule-groups", checkNetlinkRuleGroups},
 	}
 	for _, c := range checks {
 		if err := c.fn(); err != nil {
