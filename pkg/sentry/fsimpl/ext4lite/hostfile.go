@@ -106,16 +106,19 @@ type hostFile interface {
 // hostBarrier is an optional call of a hostFile. Barrier orders the writes
 // around it: every write that returned before the call reaches stable storage
 // before any write that starts after the call. Barrier does not wait until the
-// earlier writes are on stable storage, so only Sync makes a change durable.
+// earlier writes are on stable storage, so only a flush makes a change
+// durable. Barrier reports flushed when it flushed the file to get the order,
+// as a host without a barrier call does. The earlier writes are then durable.
 type hostBarrier interface {
-	Barrier() error
+	Barrier() (flushed bool, err error)
 }
 
 // barrierHost orders the writes of hf with Barrier. A hostFile without the
-// call gets a Sync, which gives the same order.
-func barrierHost(hf hostFile) error {
+// call gets a Sync, which gives the same order. flushed reports that the
+// writes before the call are durable.
+func barrierHost(hf hostFile) (flushed bool, err error) {
 	if b, ok := hf.(hostBarrier); ok {
 		return b.Barrier()
 	}
-	return hf.Sync()
+	return true, hf.Sync()
 }

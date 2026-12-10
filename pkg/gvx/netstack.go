@@ -33,6 +33,11 @@ func (s *Sandbox) stackOptions() netbackend.StackOptions {
 	if s.cfg.NetRaw {
 		opts.IPTables = netfilter.DefaultLinuxTables
 	}
+	if s.extSync != nil {
+		// Every packet that leaves eth0 waits for the volume changes that it
+		// can depend on.
+		opts.EgressGate = &s.extSync.gate
+	}
 	return opts
 }
 

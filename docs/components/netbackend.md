@@ -83,6 +83,21 @@ In `NetModeLink` mode, `packet_link.go` attaches guest `eth0` (`channel.Endpoint
 
 Before `hostlockdown.Apply()`, `NewPacketLinkStack` validates that the connection is not a datagram socket, probes descending socket buffers, and sets `TCP_NODELAY` when supported. `hostlockdown` runs with `AllowOutboundNet: false`, blocking arbitrary host sockets while allowing the pre-connected stream. `QuiesceForSave` stops inbound injection, stops the `channel.Endpoint` reader, and drains queued outbound packets without interrupting an active stream write. `AttachRestoredStackWithConfig` reapplies saved `eth0` settings onto a new `LinkConn` during `Restore`.
 
+### 2.6 Output Gate of `eth0`
+
+`StackOptions.EgressGate` puts the `eth0` link of all three tracks behind an output gate (`egress_gate.go`). A sandbox with an `ExternalSync` volume sets it ([`../moonshot-external-synchrony.md`](../moonshot-external-synchrony.md)). The gate wraps the link at the one point where the guest stack sends a packet to the outside, so it covers every protocol and every tunnel that the guest builds over `eth0`.
+
+| Situation | Behavior |
+| :--- | :--- |
+| No promise of a volume waits | The packet goes to the link at once. The cost is two atomic loads. |
+| A promise waits | The gate holds the packet with its own reference, and the sender continues. The gate sends the held packets in order when the promise is durable. |
+| The gate holds 4 MiB of packet data | The link drops the packet, as a full transmit queue does. TCP sends it again. |
+| A volume lost a change, or the sandbox closed the gate | The link drops every packet. |
+
+The gate covers the packets from the guest to the outside. A packet from the outside to the guest needs no gate. A published port connects a host socket to a guest socket without `eth0`, so it has no gate, and `pkg/gvx` rejects it together with `ExternalSync`. A connection that an embedder opens into the guest stack has no gate for the same reason, so `Sandbox.Stack` returns nil for such a sandbox.
+
+`FlushEgress` waits until the gate is empty. The sandbox calls it after every promise is durable and before it reports the exit status of the guest.
+
 ---
 
 ## 3. Component Limits
@@ -102,6 +117,7 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | Package and Files | Role |
 | :--- | :--- |
 | `pkg/netbackend/` (`nat_forwarder.go`, `udp_sessions.go`, `tcp_dial_answer*.go`, `udp_sendbuf*.go`, `stack_options.go`) | Track A NAT relay, UDP table, Linux dial-error synthesis, macOS send-buffer raise. |
+| `pkg/netbackend/egress_gate.go` | Output gate of `eth0` for a sandbox with an `ExternalSync` volume. |
 | `pkg/netbackend/` (`port_forwarder.go`, `dynamic_forwarder.go`, `dynamic_control.go`, `guest_tcp_dialer.go`, `dns_relay.go`, `dns_servers_*.go`) | Static `-p`, `--auto-publish`, runtime `port add/rm`, guest TCP dials that a checkpoint drains, DNS relay and resolver discovery. |
 | `pkg/netbackend/` (`bandwidth.go`, `nat_bandwidth_packets.go`, `nat_policy.go`, `nat_policy_packets.go`) | Per-sandbox token buckets and immutable host NAT firewall policy. |
 | `pkg/netbackend/` (`wireguard_endpoint.go`, `wireguard_bind.go`, `wireguard_tun.go`) & `pkg/tcpip/link/wgtun/` | Track B `-net=wg` tunnel and shared `wireguard-go` link endpoint. |

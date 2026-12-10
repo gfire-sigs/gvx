@@ -143,6 +143,9 @@ func auRunOn(t *testing.T, c auCrashCase, mk func(*testing.T) *auDrv) (w auWindo
 	d := mk(t)
 	c.setup(d)
 	d.syncAll()
+	if d.settle != nil {
+		d.settle()
+	}
 	durable = d.m.clone()
 	_, end := d.f.beginWindow()
 	c.body(d)

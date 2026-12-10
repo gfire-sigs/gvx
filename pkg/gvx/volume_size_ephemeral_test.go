@@ -41,6 +41,7 @@ const volumeCapGuestSource = `package main
 import (
 	"bufio"
 	"errors"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -88,6 +89,18 @@ func main() {
 			}
 			_ = f.Close()
 			out("CREATED")
+		case "put":
+			// put writes a file without a sync call, for a mount that has
+			// no sync call.
+			if len(fields) < 3 {
+				out("ERR:bad-put")
+				continue
+			}
+			if err := os.WriteFile(fields[1], []byte(fields[2]), 0o644); err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("PUT")
 		case "open":
 			if len(fields) != 2 {
 				out("ERR:bad-open")
@@ -200,6 +213,24 @@ func main() {
 				continue
 			}
 			out("UMOUNTED")
+		case "send":
+			// send ADDR TEXT sends one UDP datagram.
+			if len(fields) != 3 {
+				out("ERR:bad-send")
+				continue
+			}
+			c, err := net.Dial("udp", fields[1])
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			_, err = c.Write([]byte(fields[2]))
+			_ = c.Close()
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("SENT")
 		case "quit":
 			if held != nil {
 				_ = held.Close()
