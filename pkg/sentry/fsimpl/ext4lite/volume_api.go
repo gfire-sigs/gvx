@@ -97,6 +97,13 @@ type VolumeOptions struct {
 
 	// MaxBytes caps the image in bytes. Zero preserves the existing limit.
 	MaxBytes int64
+
+	// Durability makes the sync calls of a guest return before the host
+	// flush of their changes, and it receives the durability events. The
+	// caller must hold every output of the guest until the volume reports
+	// the promises of that moment as durable. A nil value keeps the host
+	// flush inside each sync call. A read-only volume ignores the field.
+	Durability DurabilityObserver
 }
 
 // Volume is an open image in one host file. The sandbox opens the volume
@@ -160,6 +167,15 @@ func OpenVolume(f *os.File, opts VolumeOptions) (*Volume, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	if !opts.ReadOnly {
+		// A crash recovery test records the calls to the host file.
+		traced, err := traceHostFile(hf, f.Name())
+		if err != nil {
+			_ = hf.Close()
+			return nil, err
+		}
+		hf = traced
+	}
 	v, err := mountHostFile(hf, opts)
 	if err != nil {
 		_ = hf.Close()
@@ -222,6 +238,7 @@ func mountHostFile(hf hostFile, opts VolumeOptions) (*volume, error) {
 		deferOrphanCleanup: opts.DeferOrphanCleanup,
 		freshFormatted:     freshFormatted,
 		maxBytes:           opts.MaxBytes,
+		durability:         opts.Durability,
 	})
 }
 
@@ -320,12 +337,19 @@ type trackedFile struct {
 	v *volume
 
 	// dataDirty is true while a write of file data waits for a host flush.
-	// The ordered mode of the journal reads it. The flag is true whenever a
-	// write returned and no successful host flush started after that return.
-	// Sync clears the flag before its host call, so the flag can be clear
-	// while that call runs. Every reader and every Sync holds flushMu, so no
-	// reader sees that state.
+	// The flag is true whenever a write returned and neither a successful
+	// host flush nor a promise of a deferred volume started after that
+	// return. Sync and promiseLocked clear the flag before the host call or
+	// the promise, so the flag can be clear while that step runs. They and
+	// every reader hold flushMu, so no reader sees that state.
 	dataDirty atomic.Bool
+
+	// dataUnordered is true while a write of file data has no barrier and no
+	// host flush behind it. The ordered mode of the journal reads it. The
+	// flag follows the rules of dataDirty: Sync and orderData clear it under
+	// flushMu before their host call. A promise does not clear it, because a
+	// promise puts no barrier behind the data.
+	dataUnordered atomic.Bool
 
 	// pmu protects pending.
 	pmu sync.Mutex
@@ -353,8 +377,10 @@ func (t *trackedFile) PunchDisabled() bool {
 // makes the next flush cover it.
 func (t *trackedFile) WriteAt(p []byte, off int64) (int, error) {
 	t.dataDirty.Store(true)
+	t.dataUnordered.Store(true)
 	n, err := t.writeMeta(p, off)
 	t.dataDirty.Store(true)
+	t.dataUnordered.Store(true)
 	return n, err
 }
 
@@ -372,22 +398,70 @@ func (t *trackedFile) writeMeta(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// Sync implements hostFile. The flag clears before the host call, so a write
-// that ends after the clear keeps the flag. A failed flush covers no write,
-// so it sets the flag again.
+// Sync implements hostFile. The caller holds flushMu or owns the volume. The
+// flags clear before the host call, so a write that ends after the clear
+// keeps them. A failed flush covers no write, so it sets the flags again. On
+// a deferred volume the flush covers every promise that exists before the
+// host call.
 func (t *trackedFile) Sync() error {
-	t.dataDirty.Store(false)
-	err := t.hostFile.Sync()
+	dirty, unordered := t.dataDirty.Swap(false), t.dataUnordered.Swap(false)
+	err := t.flushHost()
 	if err != nil {
-		t.dataDirty.Store(true)
+		if dirty {
+			t.dataDirty.Store(true)
+		}
+		if unordered {
+			t.dataUnordered.Store(true)
+		}
 	}
 	return err
 }
 
-// Barrier implements hostBarrier. The flag keeps its value, because the file
-// data is not durable before the next Sync.
-func (t *trackedFile) Barrier() error {
-	return barrierHost(t.hostFile)
+// flushHost flushes the host file and records the result for the promises of
+// a deferred volume. It leaves the data flags as they are. The flusher of a
+// deferred volume calls it without flushMu, and only a holder of flushMu can
+// clear a flag.
+func (t *trackedFile) flushHost() error {
+	d := t.v.dur
+	if d == nil {
+		return t.hostFile.Sync()
+	}
+	// A flush after a failed flush proves nothing, so it does not run. A
+	// flush that ends after another flush failed reports that failure. A
+	// caller therefore never takes the volume for durable after a failure.
+	if err := d.err(); err != nil {
+		return err
+	}
+	epoch := d.promised.Load()
+	err := t.hostFile.Sync()
+	d.afterFlush(epoch, err)
+	if err == nil {
+		err = d.err()
+	}
+	return err
+}
+
+// Barrier implements hostBarrier. The flags keep their values: a barrier does
+// not make the file data durable, and a barrier that flushed the file cannot
+// tell which writes ended before the flush. orderData clears dataUnordered
+// for the barrier behind the file data.
+func (t *trackedFile) Barrier() (flushed bool, err error) {
+	d := t.v.dur
+	if d == nil {
+		return barrierHost(t.hostFile)
+	}
+	if err := d.err(); err != nil {
+		return false, err
+	}
+	epoch := d.promised.Load()
+	flushed, err = barrierHost(t.hostFile)
+	if flushed {
+		d.afterFlush(epoch, err)
+	}
+	if err == nil {
+		err = d.err()
+	}
+	return flushed, err
 }
 
 // ReadAt implements io.ReaderAt. It returns the blocks of a failed home write

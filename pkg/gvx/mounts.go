@@ -29,9 +29,15 @@ import (
 	"strings"
 
 	"z.gfire.dev/gvx/pkg/hostlockdown"
+	"z.gfire.dev/gvx/pkg/outputgate"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 )
+
+// A volume delays its host flush until an output waits only when its
+// observer is a DemandObserver. Without this line, a change of one of the two
+// method sets brings back a flush for each sync call without an error.
+var _ ext4lite.DemandObserver = (*outputgate.Source)(nil)
 
 // MountKind selects the backing store of a Mount.
 type MountKind string
@@ -226,6 +232,16 @@ type Mount struct {
 	// manifest.
 	NoAtime bool
 
+	// ExternalSync lets fsync, fdatasync, sync, and a write on an O_SYNC
+	// descriptor of this ext4lite volume return before the host flush of
+	// their changes. The sandbox holds every output of the guest until that
+	// flush ends, so an observer outside the sandbox sees the durability of
+	// a volume without the option. After a power failure the volume is
+	// consistent, and it can lack the last changes that a sync call returned
+	// for. The option has an effect only on a macOS host. New rejects the
+	// option together with a way out of the sandbox that has no output gate.
+	ExternalSync bool
+
 	// CreateHostPathIfMissing creates the host directory of a bind mount when
 	// the path does not exist. New creates it before the host lockdown.
 	// Without it, a missing path is an error. It never creates a file, and it
@@ -419,6 +435,8 @@ func ParseMount(spec string) (Mount, error) {
 		hasVolSize    bool
 		ephemeral     bool
 		seenEphemeral bool
+		externalSync  bool
+		seenSync      bool
 		driver        string
 		symlinks      string
 		hasSymlinks   bool
@@ -477,6 +495,18 @@ func ParseMount(spec string) (Mount, error) {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: noatime takes no value", spec)
 			}
 			noAtime = true
+		case "sync":
+			if seenSync {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate sync option", spec)
+			}
+			seenSync = true
+			switch strings.ToLower(strings.TrimSpace(value)) {
+			case "external":
+				externalSync = true
+			case "host":
+			default:
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: bad value for sync (use host or external)", spec)
+			}
 		case "tmpfs-size":
 			tmpfsSize = value
 		case "driver":
@@ -592,16 +622,17 @@ func ParseMount(spec string) (Mount, error) {
 		}
 	}
 	m := Mount{
-		Kind:        kind,
-		GuestPath:   dst,
-		ReadOnly:    readOnly,
-		Driver:      MountDriver(driver),
-		Ephemeral:   ephemeral,
-		NoAtime:     noAtime,
-		MetaDir:     metaDir,
-		SymlinkMode: SymlinkMode(symlinks),
-		Scratch:     scratch,
-		PermMode:    HostPermMode(perms),
+		Kind:         kind,
+		GuestPath:    dst,
+		ReadOnly:     readOnly,
+		Driver:       MountDriver(driver),
+		Ephemeral:    ephemeral,
+		ExternalSync: externalSync,
+		NoAtime:      noAtime,
+		MetaDir:      metaDir,
+		SymlinkMode:  SymlinkMode(symlinks),
+		Scratch:      scratch,
+		PermMode:     HostPermMode(perms),
 	}
 	if hasVolSize {
 		sz, sizeErr := parseVolumeSize(volSize)
@@ -1134,6 +1165,17 @@ func (m Mount) validate() error {
 		}
 		if m.Driver != "" && m.Driver != DriverExt4lite {
 			return errors.New("NoAtime requires the ext4lite volume driver")
+		}
+	}
+	if m.ExternalSync {
+		if m.Kind != MountVolume {
+			return errors.New("ExternalSync applies to volume mounts only")
+		}
+		if m.Driver == DriverHostfs {
+			return errors.New("ExternalSync requires the ext4lite volume driver")
+		}
+		if m.ReadOnly || m.Ephemeral {
+			return errors.New("ExternalSync cannot be combined with ReadOnly or Ephemeral")
 		}
 	}
 	if m.CreateHostPathIfMissing && m.Kind != MountBind {
@@ -1903,6 +1945,9 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			if m.NoAtime && driver != DriverExt4lite {
 				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support noatime: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
+			if m.ExternalSync && driver != DriverExt4lite {
+				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support ExternalSync: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
 			if m.MetaDir != "" && driver != DriverHostfs {
 				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support MetaDir: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
@@ -2112,6 +2157,7 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 					SymlinkMode: openSymMode,
 					PermMode:    openPermMode,
 					RestoreMode: forRestore,
+					ChangeGate:  s.hostChangeGate(),
 				})
 				if err != nil {
 					return fmt.Errorf("gvx: open mount %s from %q: %w", m.GuestPath, hostPath, err)
@@ -2241,11 +2287,25 @@ func (s *Sandbox) openVolumeImageWithMode(m Mount, image string, forRestore bool
 	if err != nil {
 		return nil, fmt.Errorf("gvx: open volume %s: %w", m.volumeLabel(), err)
 	}
-	vol, err := ext4lite.OpenVolume(f, ext4lite.VolumeOptions{
+	opts := ext4lite.VolumeOptions{
 		ReadOnly:           m.ReadOnly,
 		DeferOrphanCleanup: forRestore && !m.ReadOnly,
 		MaxBytes:           m.SizeBytes,
-	})
+	}
+	if s.extSync != nil {
+		info, err := f.Stat()
+		if err == nil {
+			err = s.extSync.addImage(m.volumeLabel(), info, !m.ReadOnly, m.ExternalSync)
+		}
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("gvx: open volume %s: %w", m.volumeLabel(), err)
+		}
+		if m.ExternalSync {
+			opts.Durability = s.extSync.newSource(m.volumeLabel())
+		}
+	}
+	vol, err := ext4lite.OpenVolume(f, opts)
 	if errors.Is(err, ext4lite.ErrVolumeInUse) {
 		return nil, fmt.Errorf("gvx: volume %s is in use by another sandbox: %w", m.volumeLabel(), err)
 	}

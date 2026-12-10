@@ -90,6 +90,27 @@ Operations incompatible with active host containment fail with `LOCKDOWN_DENIED`
 | `mount serve` (`rpcfs`) | Permitted on all host OSes; unlocked client serves an `os.Root`-pinned directory or single file with paginated `readdir` and host-to-guest `inotify`. | None. |
 | `mount add --type bind` | Permitted over POSIX `AF_UNIX` via `SCM_RIGHTS` directory FD (with macOS Seatbelt extension tokens; skips Linux Landlock while retaining seccomp). Unsupported under Windows lockdown. | `--allow-bind-attach` (POSIX) or `-lockdown=false`. |
 
+### 2.4 Sandboxes with an `ExternalSync` Volume
+
+A sandbox with a `sync=external` volume holds its output until the volume changes that the output can depend on are on stable storage ([`moonshot-external-synchrony.md`](moonshot-external-synchrony.md)). The control server follows this rule through `ServerConfig.SendGate`.
+
+| Item | Behavior |
+| :--- | :--- |
+| Handshake | It does not wait. It carries only the configuration of the sandbox. |
+| Refusal of a bad legacy v1 request | It does not wait. It carries only an error about the request. |
+| Every later frame, and the response to a legacy v1 checkpoint call | It waits until the volume changes of that moment are on stable storage. Without such a change the cost is one atomic load. |
+| A lost change | The server sends no more frames. The next frame that reaches the gate ends the connection. The sandbox exits with status 74. |
+| `port.add` | Available. The port forwarder holds what the guest sends on the port until the volume changes of that moment are on stable storage. |
+| `net.unix_forward`, `net.unix_accept`, `net.dial` | Available. They send only frames of the connection. |
+| `mount.serve` | Available. Each request of the mount waits in the guest call until the volume changes of that moment are on stable storage. |
+| `mount.add`, `mount.remount`, `mount.remove` | Not available. They change the mounts that the sandbox examined at startup. |
+
+The capability list leaves out the capabilities of the methods that are not available, so the server answers `FORBIDDEN_BY_POLICY`.
+
+The wait is in the goroutine that writes the frame. A guest process continues until the pipe to that goroutine is full. Pongs and refusals wait in a queue of 1,024 frames, and the server drops such a frame when the queue is full.
+
+`debug.log_level` stays available. It changes the level of the debug log, which is outside the gate ([`moonshot-external-synchrony.md`](moonshot-external-synchrony.md), Section 7.3).
+
 ---
 
 ## 3. RPC Method Reference
@@ -180,7 +201,7 @@ This table maps each file in `pkg/gvx/control` to its role. Method handlers resi
 | :--- | :--- |
 | `protocol.go` | Frame layout, opcodes, flags, channels, `ProtoError` codes, and the zstd-aware `ReadFrame` and `WriteFrame`. |
 | `mux.go` | `Conn` loops, frame dispatch, `Stream` channels, credit flow control, events, and cancellation. |
-| `server.go` | `Handler`, `ServerConfig`, the `Server` accept loop, HELLO handshake, legacy v1 path, capability gate, and request dispatch. |
+| `server.go` | `Handler`, `ServerConfig` with its `SendGate`, the `Server` accept loop, HELLO handshake, legacy v1 path, capability gate, and request dispatch. |
 | `client.go` | `Client` dial, HELLO handshake, token discovery, `OpenStream`, and the unary `Call`. |
 | `types.go` | Method names, capabilities, policy parsing, and the JSON request, response, event, and rpcfs wire types. |
 | `endpoint.go` | `Endpoint`, endpoint parsing, socket directories, token creation and reading, and `Listen`. |

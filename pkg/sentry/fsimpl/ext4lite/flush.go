@@ -131,7 +131,7 @@ func (v *volume) throttle() error {
 	if n < v.dirtyNodeLimit() {
 		return nil
 	}
-	return v.sync()
+	return v.syncGuest()
 }
 
 // sync commits every dirty metadata block and makes the changes before the
@@ -142,9 +142,25 @@ func (v *volume) sync() error {
 	return v.flushLocked()
 }
 
+// flushLocked commits every dirty metadata block and makes the changes before
+// the call durable. The caller holds flushMu.
 func (v *volume) flushLocked() error {
+	return v.flushLockedMode(false)
+}
+
+// flushLockedMode commits every dirty metadata block. When deferred is false,
+// the changes before the call are durable when it returns. When deferred is
+// true, the volume has a durability state, and the call can return with a
+// promise in place of the host flush. The caller holds flushMu.
+func (v *volume) flushLockedMode(deferred bool) error {
 	if v.readOnly {
 		return nil
+	}
+	if v.dur != nil {
+		// A flush after a lost promise cannot make the volume right again.
+		if err := v.dur.err(); err != nil {
+			return err
+		}
 	}
 	if err := v.writePendingHome(); err != nil {
 		return err
@@ -156,22 +172,43 @@ func (v *volume) flushLocked() error {
 	if plan.empty() {
 		// The log holds the home writes of each committed transaction until
 		// resetLog or endSession flushes them. An empty plan therefore needs
-		// a host flush only for file data that no transaction covers.
-		if t, ok := v.hf.(*trackedFile); !ok || t.dataDirty.Load() {
+		// a host flush only for file data that no transaction covers, and for
+		// a promise that still waits. A deferred call puts a barrier behind
+		// the file data before its promise. A guest can write a change only
+		// after the sync call of its log record returned, so the record must
+		// reach stable storage before every write that follows the call.
+		//
+		// The two flags can differ. A write that ends between the barrier and
+		// the promise of another call has a promise and no barrier. The
+		// barrier therefore follows dataUnordered, and the promise follows
+		// dataDirty.
+		t, ok := v.hf.(*trackedFile)
+		dataDirty := !ok || t.dataDirty.Load()
+		switch {
+		case deferred:
+			if !ok || t.dataUnordered.Load() {
+				if err := v.orderData(); err != nil {
+					return err
+				}
+			}
+			if dataDirty {
+				v.promiseLocked()
+			}
+		case dataDirty || !v.settled():
 			if err := v.syncData(); err != nil {
 				return err
 			}
 		}
-		v.reclaimAfterFlushLocked()
+		v.reclaimSettledLocked()
 		return nil
 	}
 	if v.j != nil {
-		err = v.writePlanJournal(plan)
+		err = v.writePlanJournal(plan, deferred)
 	} else {
 		err = v.writePlanDirect(plan)
 	}
 	if err == nil {
-		v.reclaimAfterFlushLocked()
+		v.reclaimSettledLocked()
 	}
 	return err
 }
@@ -189,9 +226,10 @@ func (v *volume) flushDirectLocked() error {
 	return v.writePlanDirect(plan)
 }
 
-// syncData flushes file data that no metadata change covers.
+// syncData flushes file data that no metadata change covers, the home blocks,
+// and the changes of every promise.
 func (v *volume) syncData() error {
-	if t, ok := v.hf.(*trackedFile); ok && !t.dataDirty.Load() && (v.j == nil || !v.j.unsynced) {
+	if t, ok := v.hf.(*trackedFile); ok && !t.dataDirty.Load() && (v.j == nil || !v.j.unsynced) && v.settled() {
 		return nil
 	}
 	if err := v.hf.Sync(); err != nil {
@@ -505,8 +543,9 @@ func (v *volume) writePlanDirect(plan *flushPlan) error {
 }
 
 // writePlanJournal commits the plan as a transaction and then writes the
-// images to the home blocks.
-func (v *volume) writePlanJournal(plan *flushPlan) error {
+// images to the home blocks. When deferred is true and the commit did not
+// flush the host file, the call ends with a promise.
+func (v *volume) writePlanJournal(plan *flushPlan, deferred bool) error {
 	images, err := plan.blockImages(v.hf)
 	if err != nil {
 		v.restorePlan(plan)
@@ -514,11 +553,11 @@ func (v *volume) writePlanJournal(plan *flushPlan) error {
 	}
 	barrier := false
 	if t, ok := v.hf.(*trackedFile); ok {
-		barrier = plan.allocated && t.dataDirty.Load()
+		barrier = plan.allocated && t.dataUnordered.Load()
 	}
-	err = v.commitTxn(images, plan.revokes, barrier)
+	durable, err := v.commitTxn(images, plan.revokes, barrier, deferred)
 	if errors.Is(err, errJournalTooBig) {
-		err = v.commitChunked(plan, images)
+		durable, err = true, v.commitChunked(plan, images)
 	}
 	if err != nil {
 		v.restorePlan(plan)
@@ -530,6 +569,9 @@ func (v *volume) writePlanJournal(plan *flushPlan) error {
 	v.mu.Lock()
 	v.flushedOnce = true
 	v.mu.Unlock()
+	if !durable {
+		v.promiseLocked()
+	}
 	return nil
 }
 
@@ -561,17 +603,18 @@ func (v *volume) commitChunked(plan *flushPlan, images []blockWrite) error {
 	v.mu.Lock()
 	state := v.state
 	v.mu.Unlock()
-	if err := v.commitTxn([]blockWrite{super(state | stateError)}, plan.revokes, plan.allocated); err != nil {
+	if _, err := v.commitTxn([]blockWrite{super(state | stateError)}, plan.revokes, plan.allocated, false); err != nil {
 		return err
 	}
 	for len(body) > 0 {
 		n := min(len(body), limit)
-		if err := v.commitTxn(body[:n], nil, false); err != nil {
+		if _, err := v.commitTxn(body[:n], nil, false, false); err != nil {
 			return err
 		}
 		body = body[n:]
 	}
-	return v.commitTxn([]blockWrite{super(state)}, nil, false)
+	_, err := v.commitTxn([]blockWrite{super(state)}, nil, false, false)
+	return err
 }
 
 // writeHome writes the committed images to their home blocks. A failure keeps
@@ -617,7 +660,8 @@ func (v *volume) writePendingHome() error {
 }
 
 // commitPlan releases the holds that the flush covered. It runs after the
-// plan is durable.
+// plan is durable, or after a barrier orders the plan before every later
+// write.
 func (v *volume) commitPlan(p *flushPlan) {
 	v.mu.Lock()
 	defer v.mu.Unlock()

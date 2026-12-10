@@ -40,6 +40,8 @@ type volumeOptions struct {
 	maxBytes int64
 	// now returns the current time. The default is time.Now.
 	now func() time.Time
+	// durability makes the volume defer the host flush of a guest sync call.
+	durability DurabilityObserver
 }
 
 // volume is an open ext4lite image. Every method is safe for concurrent use.
@@ -58,6 +60,10 @@ type volume struct {
 
 	// flushMu serializes flushes and the close.
 	flushMu sync.Mutex
+
+	// dur is the state of a volume that defers the host flush of a guest
+	// sync call. It is nil when each sync call flushes the host file.
+	dur *durability
 
 	// gate makes the snapshot of a flush a cut between guest operations.
 	gate opGate
@@ -247,6 +253,17 @@ func openVolume(hf hostFile, opts volumeOptions) (*volume, error) {
 		now:         opts.now,
 		nodes:       make(map[uint32]*node),
 		dirtyNodes:  make(map[uint32]*node),
+	}
+	if opts.durability != nil && !opts.readOnly {
+		// A deferred commit needs a barrier that does not flush. On a host
+		// without one, each sync call keeps its host flush.
+		flushed, err := barrierHost(hf)
+		if err != nil {
+			return nil, hostError(err)
+		}
+		if !flushed {
+			v.dur = newDurability(opts.durability)
+		}
 	}
 	// Every write to the image goes through v.hf, so one wrapper sees them all.
 	v.hf = &trackedFile{hostFile: hf, v: v}
@@ -541,6 +558,13 @@ func (v *volume) loadGroups(n uint32, freshFormatted bool) error {
 // metadata, truncates the host file, marks the volume clean, and releases the
 // host file. A second call returns nil.
 func (v *volume) close() error {
+	// The goroutine of the reclaim takes flushMu, so the goroutines of a
+	// deferred volume stop first. No host flush then follows a promise until
+	// the flush below. The unmount therefore runs when no guest call runs:
+	// an output of the guest that waits for a promise would wait for this
+	// call, and this call can wait for flushMu. A sandbox closes its mounts
+	// after its platform.
+	v.stopDurabilityFlusher()
 	v.flushMu.Lock()
 	defer v.flushMu.Unlock()
 	v.mu.Lock()
@@ -560,6 +584,12 @@ func (v *volume) close() error {
 	if !v.readOnly && v.sessionStarted && !v.savedForCheckpoint {
 		if err := v.shutdownLocked(); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if v.dur != nil && v.dur.err() == nil && !v.settled() {
+		// No shutdown ran, so the last promises still wait for a host flush.
+		if err := v.hf.Sync(); err != nil {
+			errs = append(errs, hostError(err))
 		}
 	}
 	if err := v.hf.Close(); err != nil {

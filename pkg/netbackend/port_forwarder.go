@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
+	"z.gfire.dev/gvx/pkg/outputgate"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
@@ -561,6 +562,8 @@ type PortForwarder struct {
 	natPolicy *NATPolicy
 	// Set before starting the relay workers. The sandbox owns the dialer.
 	guestTCP *GuestTCPDialer
+	// Set before starting the relay workers. The sandbox owns the gate.
+	gate *outputgate.Gate
 
 	// UDP opens and writes share this gate. Save, rebind, and close exclude both.
 	// Acquire it before mu when an operation needs both.
@@ -898,6 +901,27 @@ func (pf *PortForwarder) SetGuestTCPDialer(d *GuestTCPDialer) {
 	}
 }
 
+// SetOutputGate puts every output of the forwarder that depends on the guest
+// behind g: the bytes and the end of a published stream, a reply datagram,
+// and a listener of the automatic publication. A sandbox with a volume that
+// defers its host flush sets it, so that no such output leaves before the
+// volume changes that it can depend on are on stable storage. The call has no
+// effect after the forwarder starts or closes.
+func (pf *PortForwarder) SetOutputGate(g *outputgate.Gate) {
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if !pf.started && !pf.closed {
+		pf.gate = g
+	}
+}
+
+// outputGate returns the gate of the forwarder. It is nil without a gate.
+func (pf *PortForwarder) outputGate() *outputgate.Gate {
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	return pf.gate
+}
+
 // Start launches background relay workers for all pre-bound TCP and UDP ports
 // targeting the given Netstack instance. It does nothing after Close and
 // after the first call.
@@ -1142,11 +1166,39 @@ func (pf *PortForwarder) serveTCP(b *boundTCPForward) {
 	}
 }
 
+// countDial counts one dial to the guest as a relay of gate. The guest can
+// accept the connection and write to it before the dial returns. Without the
+// count, the owner of a guest that ended then can see no relay and close the
+// gate, and the relay loses those bytes. The gated connection counts itself
+// when it exists, and the caller ends the count of the dial after that. The
+// count covers one attempt, not the pause before the next attempt, so a port
+// without a listener does not hold the owner.
+func countDial(gate *outputgate.Gate) (end func()) {
+	if gate == nil {
+		return func() {}
+	}
+	gate.BeginRelay()
+	return gate.EndRelay
+}
+
+// closeUnrelayed closes a host connection that got no connection to the
+// guest. The close can report that the guest does not listen, so it waits at
+// the gate.
+func (pf *PortForwarder) closeUnrelayed(gate *outputgate.Gate, hostConn net.Conn) {
+	_ = outputgate.NewConn(pf.ctx, gate, hostConn).Close()
+}
+
 // relayGuestUnixClient connects hostConn to a Unix stream socket inside the
 // guest VFS and relays both streams. It retries during guestDialWindow while
 // waiting for the guest daemon to create and listen on guestSocket.
 func (pf *PortForwarder) relayGuestUnixClient(guestSocket string, hostConn net.Conn) {
-	defer func() { _ = hostConn.Close() }()
+	gate := pf.outputGate()
+	relayed := false
+	defer func() {
+		if !relayed {
+			pf.closeUnrelayed(gate, hostConn)
+		}
+	}()
 
 	pf.mu.Lock()
 	dialFn := pf.guestUnixDial
@@ -1166,15 +1218,21 @@ func (pf *PortForwarder) relayGuestUnixClient(guestSocket string, hostConn net.C
 		}
 	}()
 	for ctx.Err() == nil {
+		endDial := countDial(gate)
 		guestConn, dialErr := dialFn(ctx, guestSocket)
 		if dialErr == nil {
 			cancel()
+			relayed = true
+			hostConn = outputgate.NewConn(pf.ctx, gate, hostConn)
+			endDial()
+			defer func() { _ = hostConn.Close() }()
 			defer func() { _ = guestConn.Close() }()
 			if pf.ctx.Err() == nil {
 				relayBidirectional(pf.ctx, quiescedStreamConn{Conn: guestConn, ctx: pf.ctx, wait: pf.waitResumed}, hostConn, nil)
 			}
 			return
 		}
+		endDial()
 		if errors.Is(dialErr, ErrGuestUnixUnavailable) || ctx.Err() != nil {
 			return
 		}
@@ -1196,7 +1254,13 @@ func (pf *PortForwarder) relayGuestUnixClient(guestSocket string, hostConn net.C
 // streams. The guest may start listening after the host client connects, so
 // the dial retries during the guest dial window.
 func (pf *PortForwarder) relayTCPClient(guestAddr tcpip.FullAddress, fallback bool, client netip.Addr, hostConn net.Conn) {
-	defer func() { _ = hostConn.Close() }()
+	gate := pf.outputGate()
+	relayed := false
+	defer func() {
+		if !relayed {
+			pf.closeUnrelayed(gate, hostConn)
+		}
+	}()
 
 	pf.mu.Lock()
 	dialWindow := pf.guestDialWindow
@@ -1217,9 +1281,16 @@ func (pf *PortForwarder) relayTCPClient(guestAddr tcpip.FullAddress, fallback bo
 		}
 		var err error
 		if s := pf.targetStack(); s != nil {
+			endDial := countDial(gate)
 			guestConn, flowCtx, untrack, dialErr := pf.dialGuestTCP(ctx, s, guestAddr, fallback, client)
 			if dialErr == nil {
 				cancel()
+				relayed = true
+				// A wait of the relay ends with the flow, so a flow that
+				// the policy revoked sends nothing more.
+				hostConn = outputgate.NewConn(flowCtx, gate, hostConn)
+				endDial()
+				defer func() { _ = hostConn.Close() }()
 				defer untrack()
 				defer func() { _ = guestConn.Close() }()
 				if flowCtx.Err() == nil {
@@ -1239,6 +1310,7 @@ func (pf *PortForwarder) relayTCPClient(guestAddr tcpip.FullAddress, fallback bo
 				}
 				return
 			}
+			endDial()
 			if dialErr == errPublishedTCPDenied {
 				return
 			}
@@ -1579,8 +1651,21 @@ func (pf *PortForwarder) runUDPSession(b *boundUDPForward, sess *udpForwardSessi
 	}()
 	pf.mu.Lock()
 	udpIdle := pf.udpIdle
+	gate := pf.gate
 	pf.mu.Unlock()
 	pumpDatagrams(sess.guest, func(p []byte) error {
+		// The pump read the reply from the guest before this wait. The pump
+		// reads no further reply while it waits, so the receive buffer of
+		// the session bounds the held replies.
+		if gate != nil && !gate.Idle() {
+			// The gate counts the reply, so the owner of a guest that ended
+			// waits for it.
+			gate.BeginRelay()
+			defer gate.EndRelay()
+			if gate.WaitNow(sess.ctx) != nil {
+				return net.ErrClosed
+			}
+		}
 		return pf.replyUDPToHost(b, sess, p)
 	}, sess.clock, udpIdle)
 }
