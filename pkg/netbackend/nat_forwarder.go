@@ -114,7 +114,21 @@ type UDPEgressFilter func(dst netip.AddrPort) bool
 type NATConfig struct {
 	// IsolateLAN blocks outbound connections to RFC1918 private networks,
 	// link-local ranges, and host loopback addresses (including 10.0.2.2).
+	// IsolateLANAllow exempts listed private prefixes.
 	IsolateLAN bool
+
+	// IsolateLANAllow lists the private prefixes that IsolateLAN leaves
+	// reachable, such as the network of a NAS. ValidateIsolateLANAllow states
+	// the rules for a prefix, and NewNATStack rejects a list that breaks them.
+	// NewNATStack copies the list. The list has no effect while IsolateLAN is
+	// off.
+	//
+	// The list lifts the IsolateLAN refusal of private addresses only. The
+	// host gateway and the loopback, link-local, and multicast addresses stay
+	// refused. A listed address still passes through Policy, ControlTCPAddr,
+	// the egress filters, and StreamInterceptor. A prefix grants every address
+	// in it, so list the narrowest range that the guest needs.
+	IsolateLANAllow []netip.Prefix
 
 	// DialContext dials outbound host connections. When nil, a default
 	// net.Dialer is used.
@@ -369,6 +383,12 @@ func NewNATStack(cfg NATConfig) (*stack.Stack, *NATForwarder, error) {
 	}
 	if cfg.Policy != nil && (cfg.StreamInterceptor != nil || cfg.LookupHost != nil) {
 		return nil, nil, errors.New("netbackend: NAT policy requires built-in stream and DNS relays")
+	}
+	// Validate the copy that the forwarder keeps, so a later write by the
+	// caller cannot add a prefix that skipped validation.
+	cfg.IsolateLANAllow = slices.Clone(cfg.IsolateLANAllow)
+	if err := ValidateIsolateLANAllow(cfg.IsolateLANAllow); err != nil {
+		return nil, nil, err
 	}
 	s, err := NewLoopbackStack(cfg.Stack)
 	if err != nil {
@@ -967,10 +987,12 @@ func (nf *NATForwarder) resolveOutboundTarget(proto tcpip.TransportProtocolNumbe
 		return netip.AddrPort{}, fmt.Errorf("netbackend: outbound access to broadcast address %s is not allowed", dstIP)
 	}
 	if nf.IsolateLAN() {
+		// IsolateLANAllow relaxes the private arm only. The gateway, link-local,
+		// and multicast arms never consult it.
 		switch {
 		case dstIP == dnsGatewayAddr:
 			return netip.AddrPort{}, fmt.Errorf("netbackend: outbound access to host gateway %s blocked by -isolate-lan", dstIP)
-		case dstIP.IsPrivate(), dstIP.IsLinkLocalUnicast(), dstIP.IsMulticast():
+		case dstIP.IsPrivate() && !isolateLANAllows(nf.cfg.IsolateLANAllow, dstIP), dstIP.IsLinkLocalUnicast(), dstIP.IsMulticast():
 			return netip.AddrPort{}, fmt.Errorf("netbackend: outbound access to private/local address %s blocked by -isolate-lan", dstIP)
 		}
 	}

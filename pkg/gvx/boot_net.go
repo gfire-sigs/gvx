@@ -106,6 +106,7 @@ func (s *Sandbox) initNATStack() error {
 	}
 	natCfg := netbackend.NATConfig{
 		IsolateLAN:        s.cfg.IsolateLAN,
+		IsolateLANAllow:   s.cfg.IsolateLANAllow,
 		DNSServers:        s.cfg.HostDNSServers,
 		LookupHost:        s.cfg.LookupHost,
 		StreamInterceptor: s.cfg.StreamInterceptor,

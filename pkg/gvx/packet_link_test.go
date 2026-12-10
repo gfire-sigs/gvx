@@ -92,6 +92,8 @@ func TestConfigNormalizeNetModeLinkValidation(t *testing.T) {
 		{"TCPEgressFilter with None", Config{NetworkMode: NetModeNone, TCPEgressFilter: func(netip.AddrPort) bool { return true }}},
 		{"UDPEgressFilter with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, UDPEgressFilter: func(netip.AddrPort) bool { return true }}},
 		{"UDPEgressFilter with None", Config{NetworkMode: NetModeNone, UDPEgressFilter: func(netip.AddrPort) bool { return true }}},
+		{"IsolateLANAllow with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, IsolateLANAllow: []netip.Prefix{netip.MustParsePrefix("192.168.77.0/24")}}},
+		{"IsolateLANAllow with None", Config{NetworkMode: NetModeNone, IsolateLAN: true, IsolateLANAllow: []netip.Prefix{netip.MustParsePrefix("192.168.77.0/24")}}},
 		{"LookupHost with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
 		{"LookupHost with None", Config{NetworkMode: NetModeNone, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
 		{"LookupHost with Bandwidth", Config{NetworkMode: NetModeNAT, NetworkBandwidth: netbackend.BandwidthRates{TXBPS: 1024}, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},

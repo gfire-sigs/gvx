@@ -313,8 +313,25 @@ type Config struct {
 	compiledNATPolicy *netbackend.CompiledNATPolicy
 
 	// IsolateLAN blocks outbound NAT connections to RFC1918, loopback, and
-	// link-local LAN addresses when NetworkMode is NetModeNAT.
+	// link-local LAN addresses when NetworkMode is NetModeNAT. IsolateLANAllow
+	// exempts listed private prefixes.
 	IsolateLAN bool
+
+	// IsolateLANAllow lists the private prefixes that IsolateLAN leaves
+	// reachable, such as the network of a NAS. It requires NetModeNAT and
+	// IsolateLAN. netbackend.ValidateIsolateLANAllow states the rules for a
+	// prefix, and a list that breaks them makes New and Restore fail with
+	// ErrInvalidConfig. A checkpoint does not record the list, so Restore takes
+	// it from its own Config.
+	//
+	// The list lifts only the IsolateLAN refusal of private addresses. The
+	// host gateway and the loopback, link-local, and multicast addresses stay
+	// refused. A listed address still passes through NetworkPolicy,
+	// TCPEgressFilter, UDPEgressFilter, and StreamInterceptor. A prefix grants
+	// every address in it, so list the narrowest range that the guest needs. A
+	// control update that turns IsolateLAN off suspends the list until an
+	// update turns IsolateLAN on again.
+	IsolateLANAllow []netip.Prefix
 
 	// HostDNSServers lists the DNS servers of the host, each a bare IP or
 	// "ip:port". A bare IP uses port 53. When set, they replace the discovery
@@ -821,6 +838,17 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.LookupHost != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: LookupHost requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if len(c.IsolateLANAllow) > 0 {
+		if c.NetworkMode != NetModeNAT {
+			return fmt.Errorf("%w: IsolateLANAllow requires network mode %q", ErrInvalidConfig, NetModeNAT)
+		}
+		if !c.IsolateLAN {
+			return fmt.Errorf("%w: IsolateLANAllow requires IsolateLAN", ErrInvalidConfig)
+		}
+		if err := netbackend.ValidateIsolateLANAllow(c.IsolateLANAllow); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
 	}
 	if c.StreamInterceptor != nil && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
 		return fmt.Errorf("%w: NAT bandwidth limits and a custom stream interceptor cannot be combined", ErrInvalidConfig)
