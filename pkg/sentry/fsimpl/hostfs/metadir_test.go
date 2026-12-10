@@ -49,6 +49,55 @@ func isCaseInsensitiveDir(t *testing.T, dir string) bool {
 	return err1 == nil && err2 == nil && os.SameFile(fi1, fi2)
 }
 
+func TestMetaLockPermissionHint(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged user and Unix permission bits")
+	}
+	for _, tc := range []struct {
+		name     string
+		external bool
+		readOnly bool
+		wantHint bool
+	}{
+		{name: "workspace", wantHint: true},
+		{name: "external metadata", external: true},
+		{name: "read-only workspace", readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := OpenOptions{ReadOnly: tc.readOnly}
+			lockDir := dir
+			if tc.external {
+				opts.MetaDir = t.TempDir()
+				lockDir = opts.MetaDir
+			}
+			if tc.readOnly {
+				if err := os.WriteFile(filepath.Join(lockDir, MetaLockFileName), nil, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(lockDir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(lockDir, 0o700) })
+
+			ws, err := OpenWorkspaceWithOptions(dir, opts)
+			if err == nil {
+				ws.Close()
+				t.Fatal("opened workspace with inaccessible metadata lock")
+			}
+			if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), MetaLockFileName) {
+				t.Fatalf("got %v, want permission error opening %s", err, MetaLockFileName)
+			}
+			for _, hint := range []string{":ro", "--mount", "meta-dir="} {
+				if strings.Contains(err.Error(), hint) != tc.wantHint {
+					t.Errorf("error %q contains %q: want %t", err, hint, tc.wantHint)
+				}
+			}
+		})
+	}
+}
+
 func TestExternalMetaDirKeepsWorkspaceCleanAndPersistsMetadata(t *testing.T) {
 	wsDir := t.TempDir()
 	metaDir := t.TempDir()

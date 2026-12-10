@@ -384,6 +384,9 @@ func (w *Workspace) openMetaLock() error {
 			break
 		}
 		if !errors.Is(err, fs.ErrNotExist) || attempt == 3 {
+			if errno, _ := hostErrno(err); !w.externalMeta && (errno == linuxerr.EACCES || errno == linuxerr.EROFS) {
+				return fmt.Errorf("hostfs: open %s: %w (mount read-only with :ro or use --mount with meta-dir=DIR to store metadata in a writable directory)", MetaLockFileName, err)
+			}
 			return fmt.Errorf("hostfs: open %s: %w", MetaLockFileName, err)
 		}
 		time.Sleep(time.Millisecond)
