@@ -416,6 +416,7 @@ type dnsRelay struct {
 	hasGateway      bool
 	ipv6Enabled     bool
 	isolateLAN      bool
+	lanAllow        []netip.Prefix
 	lookupHost      func(ctx context.Context, host string) ([]netip.Addr, error)
 	servers         []string
 	dials           []func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -446,6 +447,7 @@ func (nf *NATForwarder) dnsRelay() dnsRelay {
 		hasGateway:      true,
 		ipv6Enabled:     nf.hasGuestIPv6(),
 		isolateLAN:      nf.IsolateLAN(),
+		lanAllow:        nf.cfg.IsolateLANAllow,
 		lookupHost:      nf.cfg.LookupHost,
 		servers:         nf.upstreamDNS,
 		dials:           []func(context.Context, string, string) (net.Conn, error){dialFn},
@@ -705,7 +707,7 @@ func (r dnsRelay) lookupHookAddrs(ctx context.Context, qname string) (addrs []ne
 	if r.isolateLAN {
 		filtered := make([]netip.Addr, 0, len(addrs))
 		for _, addr := range addrs {
-			if !isBlockedHostAddr(addr) {
+			if !isBlockedHostAddr(addr, r.lanAllow) {
 				filtered = append(filtered, addr)
 			}
 		}
@@ -716,8 +718,9 @@ func (r dnsRelay) lookupHookAddrs(ctx context.Context, qname string) (addrs []ne
 
 // isBlockedHostAddr reports whether addr targets a host loopback, unspecified,
 // this-network, broadcast, private, link-local, multicast, zoned, guest, or
-// gateway address that IsolateLAN forbids reaching.
-func isBlockedHostAddr(addr netip.Addr) bool {
+// gateway address that IsolateLAN forbids reaching. A private address that
+// lanAllow lists is not blocked.
+func isBlockedHostAddr(addr netip.Addr, lanAllow []netip.Prefix) bool {
 	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
@@ -728,7 +731,7 @@ func isBlockedHostAddr(addr netip.Addr) bool {
 		ip.IsUnspecified() ||
 		isIPv4ThisNetwork(ip) ||
 		isIPv4LimitedBroadcast(ip) ||
-		ip.IsPrivate() ||
+		(ip.IsPrivate() && !isolateLANAllows(lanAllow, ip)) ||
 		ip.IsLinkLocalUnicast() ||
 		ip.IsMulticast()
 }
