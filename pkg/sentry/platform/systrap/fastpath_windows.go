@@ -656,6 +656,7 @@ var errFastSelfTest = errors.New("the fast path self test failed")
 func (c *Context) fastTrap(as *addressSpace, th *thread, ac *arch.Context64) outcome {
 	th.mu.Lock()
 	defer th.mu.Unlock()
+	th.clearStaleTrap()
 	if err := th.fastTrapLocked(as, th.fast.Load(), ac); err != nil {
 		return fatal(err, unix.EFAULT)
 	}

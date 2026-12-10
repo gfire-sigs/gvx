@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -382,5 +383,173 @@ func TestBoundSocketRollbackAfterDescriptorExhaustion(t *testing.T) {
 	}
 	if _, err := paths.UnixEndpointDir.Root.Lstat("task"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed conversion retained bound socket: %v", err)
+	}
+}
+
+func TestSetgidParentClearsInheritedSetgidOnCreation(t *testing.T) {
+	owner, err := currentOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := canonicalBundle(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bundle, os.ModeSetgid|0700); err != nil {
+		t.Fatal(err)
+	}
+	id := instanceIdentity{
+		Owner:             owner,
+		Namespace:         "setgid-tests",
+		ID:                "bundle-child",
+		Bundle:            bundle,
+		ContainerdAddress: "unix:///tmp/platform-containerd",
+	}
+	paths, err := openPaths(t.Context(), id, createPaths)
+	if err != nil {
+		t.Fatalf("openPaths in setgid bundle: %v", err)
+	}
+	defer paths.Close()
+
+	stateInfo, err := os.Stat(filepath.Join(bundle, ".gvx-shim"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stateInfo.Mode()&os.ModeSetgid != 0 {
+		t.Fatalf("created state directory retained setgid bit: %v", stateInfo.Mode())
+	}
+	if stateInfo.Mode().Perm()&0077 != 0 {
+		t.Fatalf("created state directory grants group/other access: %v", stateInfo.Mode().Perm())
+	}
+
+	parentPath := t.TempDir()
+	if err := os.Chmod(parentPath, os.ModeSetgid|0777); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := pinInitial(parentPath, false)
+	if err != nil {
+		t.Fatalf("pinInitial(setgid parent): %v", err)
+	}
+	defer closePinned(parent)
+
+	// Exercise the Fchmod path directly so macOS/APFS runs cover clearing
+	// S_ISGID even though APFS does not propagate S_ISGID on mkdir.
+	directPath := filepath.Join(parentPath, "direct-setgid")
+	if err := os.Mkdir(directPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(directPath, os.ModeSetgid|0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearCreatedDirSetgid(parent, "direct-setgid"); err != nil {
+		t.Fatalf("clearCreatedDirSetgid: %v", err)
+	}
+	directInfo, err := os.Stat(directPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if directInfo.Mode()&os.ModeSetgid != 0 {
+		t.Fatalf("clearCreatedDirSetgid retained setgid bit: %v", directInfo.Mode())
+	}
+
+	// Concurrent callers racing pinChild in a setgid parent must all observe
+	// a clean directory without transient errUnsafeEntry failures.
+	const workers = 8
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			child, err := pinChild(parent, "endpoint-root", true, true)
+			if err != nil {
+				errs <- err
+				return
+			}
+			errs <- closePinned(child)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent pinChild in setgid parent: %v", err)
+		}
+	}
+
+	childInfo, err := os.Stat(filepath.Join(parentPath, "endpoint-root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childInfo.Mode()&os.ModeSetgid != 0 {
+		t.Fatalf("created child directory retained setgid bit: %v", childInfo.Mode())
+	}
+	if childInfo.Mode().Perm()&0077 != 0 {
+		t.Fatalf("created child directory grants group/other access: %v", childInfo.Mode().Perm())
+	}
+}
+
+func TestExistingSetgidStateDirectoryIsNotRepaired(t *testing.T) {
+	owner, err := currentOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := canonicalBundle(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(bundle, ".gvx-shim")
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(state, os.ModeSetgid|0700); err != nil {
+		t.Fatal(err)
+	}
+	id := instanceIdentity{
+		Owner:             owner,
+		Namespace:         "unsafe-tests",
+		ID:                "setgid-existing",
+		Bundle:            bundle,
+		ContainerdAddress: "unix:///tmp/platform-containerd",
+	}
+	paths, err := openPaths(t.Context(), id, createPaths)
+	if err == nil {
+		paths.Close()
+		t.Fatal("existing setgid state directory accepted")
+	}
+	if !errors.Is(err, errUnsafeEntry) {
+		t.Fatalf("existing setgid state directory err = %v, want errUnsafeEntry", err)
+	}
+	info, err := os.Stat(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSetgid == 0 {
+		t.Fatalf("existing setgid state directory was repaired: %v", info.Mode())
+	}
+}
+
+func TestPlatformMkdirExistingInReadOnlyParentReturnsExist(t *testing.T) {
+	parentPath := t.TempDir()
+	if err := os.Mkdir(filepath.Join(parentPath, "existing"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parentPath, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(parentPath, 0700)
+	})
+	parent, err := pinInitial(parentPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closePinned(parent)
+
+	if err := platformMkdir(parent, "existing"); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("platformMkdir on existing dir in 0500 parent = %v, want os.ErrExist", err)
 	}
 }

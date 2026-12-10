@@ -17,8 +17,11 @@
 package systrap
 
 import (
+	"runtime"
 	"testing"
+	"time"
 
+	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 )
@@ -73,4 +76,130 @@ func TestMapAnotherFrameReplacesAPatchedBlock(t *testing.T) {
 	if got := r.as.PatchedBlocks(); got != 2 {
 		t.Errorf("patched blocks = %d, want 2: the new frame needs its own patch", got)
 	}
+}
+
+// dropExecBlock returns an executable block at base to blockData under as.mu.
+func dropExecBlock(t *testing.T, as *addressSpace, base uint64) {
+	t.Helper()
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	blk := as.blocks[base]
+	if blk == nil || blk.state != blockExec {
+		t.Fatalf("block at %#x is not executable before drop", base)
+	}
+	if err := as.returnToDataLocked(blk); err != nil {
+		t.Fatalf("returnToDataLocked(%#x): %v", base, err)
+	}
+}
+
+// TestStalePatchedTrapRetriesAfterBlockDrop verifies that a patched trap
+// retries instead of raising SIGTRAP or SIGILL when returnToDataLocked drops
+// its copy concurrently. Genuine guest breakpoints and illegal instructions
+// still raise their signals after a block drop.
+func TestStalePatchedTrapRetriesAfterBlockDrop(t *testing.T) {
+	prev := fastPathMode
+	fastPathMode = fastPathOff
+	t.Cleanup(func() { fastPathMode = prev })
+
+	p := newPlatform(t)
+
+	t.Run("queued_trap_after_drop", func(t *testing.T) {
+		r := newRig(t, p)
+		r.mapPage(codeVA, hostarch.AnyAccess, gSyscall(172), gSyscall(93))
+		r.mapPage(stackVA, hostarch.ReadWrite)
+		r.ac.SetIP(codeVA)
+		r.ac.SetStack(stackVA + blockSize - 0x100)
+
+		si, _, err := r.run()
+		mustSyscall(t, si, err, 172, r.ac)
+		if got := r.as.PatchedBlocks(); got != 1 {
+			t.Fatalf("patched blocks = %d after syscall 172, want 1", got)
+		}
+
+		// Resume the stub thread so it queues the patched trap for syscall 93
+		// before dropping the block.
+		th := r.ctx.th.Load()
+		if err := th.start(r.ac, false); err != nil {
+			t.Fatalf("th.start: %v", err)
+		}
+		if err := th.run(); err != nil {
+			t.Fatalf("th.run: %v", err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for th.evQueued.Load() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("patched syscall trap raised no debug event")
+			}
+			runtime.Gosched()
+		}
+
+		dropExecBlock(t, r.as, codeVA)
+
+		// Dispatching the queued stale trap must retry, fault to re-patch,
+		// and complete syscall 93 without raising SIGTRAP or SIGILL.
+		var completed bool
+		var events int
+		for events < 8 {
+			ev, trapped, err := th.waitNext()
+			if err != nil {
+				t.Fatalf("waitNext (event %d): %v", events, err)
+			}
+			if trapped {
+				t.Fatalf("event %d entered fast trap with fastPathOff", events)
+			}
+			events++
+			out := r.ctx.handleEvent(r.rctx, r.mm, r.as, th, r.ac, ev)
+			if out.done {
+				r.ctx.fpInStub = true
+				mustSyscall(t, out.si, out.err, 93, r.ac)
+				completed = true
+				break
+			}
+		}
+		if !completed {
+			t.Fatalf("stale trap did not finish syscall 93 within %d events", events)
+		}
+		if events < 3 {
+			t.Fatalf("completed in %d events, want >= 3 (stale retry, fault repatch, active trap)", events)
+		}
+		if got := r.as.PatchedBlocks(); got < 2 {
+			t.Fatalf("patched blocks = %d after stale retry, want >= 2", got)
+		}
+	})
+
+	t.Run("genuine_breakpoint_after_drop", func(t *testing.T) {
+		r := newRig(t, p)
+		r.mapPage(codeVA, hostarch.AnyAccess, gSyscall(172), gTraceBreak())
+		r.mapPage(stackVA, hostarch.ReadWrite)
+		r.ac.SetIP(codeVA)
+		r.ac.SetStack(stackVA + blockSize - 0x100)
+
+		si, _, err := r.run()
+		mustSyscall(t, si, err, 172, r.ac)
+
+		dropped, err := r.as.restoreData(codeVA)
+		if err != nil || !dropped {
+			t.Fatalf("restoreData = (%v, %v), want (true, nil)", dropped, err)
+		}
+		si, _, err = r.run()
+		wantSignal(t, si, err, linux.SIGTRAP)
+	})
+
+	t.Run("genuine_illegal_after_drop", func(t *testing.T) {
+		r := newRig(t, p)
+		r.mapPage(codeVA, hostarch.AnyAccess, gSyscall(172), gIllegal())
+		r.mapPage(stackVA, hostarch.ReadWrite)
+		r.ac.SetIP(codeVA)
+		r.ac.SetStack(stackVA + blockSize - 0x100)
+
+		si, _, err := r.run()
+		mustSyscall(t, si, err, 172, r.ac)
+
+		dropped, err := r.as.restoreData(codeVA)
+		if err != nil || !dropped {
+			t.Fatalf("restoreData = (%v, %v), want (true, nil)", dropped, err)
+		}
+		si, _, err = r.run()
+		wantSignal(t, si, err, linux.SIGILL)
+	})
 }

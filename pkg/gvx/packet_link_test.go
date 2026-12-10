@@ -425,18 +425,18 @@ func TestPacketLinkWorksUnderHostLockdown(t *testing.T) {
 		peerErrCh <- nil
 	}()
 
-	exe, err := os.Executable()
+	exe, env, err := resolveTestHelperBinary(
+		packetLinkChildEnv+"=1",
+		packetLinkChildAddrEnv+"="+ln.Addr().String(),
+	)
 	if err != nil {
 		close(childDone)
 		_ = ln.Close()
 		<-peerErrCh
-		t.Fatalf("os.Executable: %v", err)
+		t.Fatalf("resolveTestHelperBinary: %v", err)
 	}
 	cmd := exec.Command(exe, "-test.v", "-test.run=^TestPacketLinkWorksUnderHostLockdown$")
-	cmd.Env = append(os.Environ(),
-		packetLinkChildEnv+"=1",
-		packetLinkChildAddrEnv+"="+ln.Addr().String(),
-	)
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	close(childDone)
 	_ = ln.Close()
