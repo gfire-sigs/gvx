@@ -53,6 +53,7 @@ var tier1Prefixes = []string{
 	"pkg/rungvx/",
 	"pkg/oci/",
 	"pkg/netbackend/",
+	"pkg/outputgate/",
 	"pkg/hostlockdown/",
 	"pkg/sentry/blockdev/",
 	"pkg/sentry/platform/whpx/",
