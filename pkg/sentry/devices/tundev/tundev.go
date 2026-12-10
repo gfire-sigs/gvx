@@ -107,10 +107,11 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 			return 0, err
 		}
 		req.IFName[len(req.IFName)-1] = 0
-		if err := fd.device.SetIff(ctx, stack.Stack, req.Name(), flags); err != nil {
+		ifName, err := fd.device.SetIffWithName(ctx, stack.Stack, req.Name(), flags)
+		if err != nil {
 			return 0, err
 		}
-		req.SetName(fd.device.Name())
+		req.SetName(ifName)
 		_, err = req.CopyOut(t, data)
 		return 0, err
 
@@ -119,13 +120,14 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 		return 0, fd.device.SetPersistent(v != 0)
 
 	case linux.TUNGETIFF:
-		if !fd.device.Attached() {
-			return 0, linuxerr.EBADFD
+		name, flags, err := fd.device.GetIff()
+		if err != nil {
+			return 0, err
 		}
 		var req linux.IFReq
-		req.SetName(fd.device.Name())
-		hostarch.ByteOrder.PutUint16(req.Data[:], netstack.TUNFlagsToLinux(fd.device.Flags()))
-		_, err := req.CopyOut(t, data)
+		req.SetName(name)
+		hostarch.ByteOrder.PutUint16(req.Data[:], netstack.TUNFlagsToLinux(flags))
+		_, err = req.CopyOut(t, data)
 		return 0, err
 
 	default:

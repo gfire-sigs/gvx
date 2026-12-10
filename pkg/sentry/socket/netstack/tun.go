@@ -38,6 +38,9 @@ func TUNFlagsToLinux(flags tun.Flags) uint16 {
 	if flags.VnetHdr {
 		ret |= linux.IFF_VNET_HDR
 	}
+	if flags.MultiQueue {
+		ret |= linux.IFF_MULTI_QUEUE
+	}
 	return ret
 }
 
@@ -46,7 +49,7 @@ func LinuxToTUNFlags(flags uint16) (tun.Flags, error) {
 	// Linux adds IFF_NOFILTER (the same value as IFF_NO_PI unfortunately)
 	// when there is no sk_filter. See __tun_chr_ioctl() in
 	// net/drivers/tun.c.
-	if flags&^uint16(linux.IFF_TUN|linux.IFF_TAP|linux.IFF_NO_PI|linux.IFF_ONE_QUEUE|linux.IFF_TUN_EXCL|linux.IFF_VNET_HDR) != 0 {
+	if flags&^uint16(linux.IFF_TUN|linux.IFF_TAP|linux.IFF_NO_PI|linux.IFF_ONE_QUEUE|linux.IFF_TUN_EXCL|linux.IFF_VNET_HDR|linux.IFF_MULTI_QUEUE) != 0 {
 		return tun.Flags{}, linuxerr.EINVAL
 	}
 	return tun.Flags{
@@ -55,5 +58,6 @@ func LinuxToTUNFlags(flags uint16) (tun.Flags, error) {
 		NoPacketInfo: flags&linux.IFF_NO_PI != 0,
 		Exclusive:    flags&linux.IFF_TUN_EXCL != 0,
 		VnetHdr:      flags&linux.IFF_VNET_HDR != 0,
+		MultiQueue:   flags&linux.IFF_MULTI_QUEUE != 0,
 	}, nil
 }
