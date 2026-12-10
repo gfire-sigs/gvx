@@ -191,6 +191,7 @@ func runChecks() {
 		{"bridge-port-isolated", checkBridgePortIsolated},
 		{"cgroup2-k3s-control-files", checkCgroup2K3sControlFiles},
 		{"netlink-rule-groups", checkNetlinkRuleGroups},
+		{"inotify-small-read", checkInotifySmallRead},
 	}
 	for _, c := range checks {
 		if err := c.fn(); err != nil {
