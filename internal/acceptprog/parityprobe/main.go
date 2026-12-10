@@ -24,6 +24,8 @@
 //	parityprobe euid       copy the probe as a set-user-ID file, run the copy
 //	                       as user 1000, and print the user IDs of the copy
 //	parityprobe ids        print the real and effective user IDs
+//	parityprobe netlink-groups   join and leave Chromium's NETLINK_ROUTE groups
+//	                       without modifying any namespace
 //	parityprobe vdso [span]   inspect [vvar], check clock accuracy, and optionally span 1 s
 //	parityprobe vdso-cr    print READY:vdso-cr, wait for stdin, then run vdso span checks
 //	parityprobe overlay-upper DIR   mount an overlay with its upper layer in DIR,
@@ -67,7 +69,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: parityprobe checks|euid|ids|vdso|vdso-cr|poweroff|restart")
+		fmt.Fprintln(os.Stderr, "usage: parityprobe checks|euid|ids|netlink-groups|vdso|vdso-cr|poweroff|restart")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -121,6 +123,13 @@ func main() {
 		}
 	case "ids":
 		fmt.Printf("uid=%d euid=%d\n", os.Getuid(), os.Geteuid())
+	case "netlink-groups":
+		if err := checkRouteGroupJoins(); err != nil {
+			fmt.Println("FAIL netlink-groups:", err)
+			os.Exit(1)
+		}
+
+		fmt.Println("PASS netlink-groups")
 	case "vdso":
 		span := len(os.Args) > 2 && os.Args[2] == "span"
 		ok := runVDSOCheck(span)
@@ -194,6 +203,7 @@ func runChecks() {
 		{"inotify-small-read", checkInotifySmallRead},
 		{"tun-vnet-hdr", checkTunVnetHdr},
 		{"tun-multi-queue", checkTunMultiQueue},
+		{"netlink-route-groups", checkNetlinkRouteGroups},
 	}
 	for _, c := range checks {
 		if err := c.fn(); err != nil {
