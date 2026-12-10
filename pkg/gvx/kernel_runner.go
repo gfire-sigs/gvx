@@ -737,6 +737,11 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 			s.abortExtensions()
 			s.closeRPCMounts()
 			s.closeUnixForwards()
+			if s.extSync != nil {
+				// A guest write that waits for space in the output gate is in
+				// host code, where the signal below does not reach it.
+				s.extSync.stop()
+			}
 			_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
 			s.killActiveExecSessions(k)
 		case <-doneCh:
@@ -760,6 +765,16 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	<-cancelDone
 	stopGuard()
 	k.Pause()
+	if s.extSync != nil {
+		// The exit status and the last output of the guest leave only after
+		// the changes that they can depend on are on stable storage.
+		if err := s.extSync.settle(ctx); err != nil {
+			if errors.Is(err, ErrDurabilityLost) {
+				return ExitDurabilityLost, err
+			}
+			return 1, err
+		}
+	}
 	s.emitEvent("sandbox", "exited", nil)
 
 	return s.collectKernelExitStatus(ctx, k, tg, &memoryExceeded)

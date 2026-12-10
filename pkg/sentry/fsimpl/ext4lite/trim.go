@@ -113,8 +113,11 @@ func allMarkedPunched(p *bitmap, off, n uint32) bool {
 
 // punchAllFreeBestEffortLocked punches all unpunched free unheld runs of at
 // least minBlocks across every block group. The caller holds flushMu.
+//
+// It does nothing while a promise of a deferred volume waits, and no later
+// call repeats it. A caller that needs the punch flushes the volume first.
 func (v *volume) punchAllFreeBestEffortLocked(minBlocks uint32) {
-	if v.readOnly || isPunchDisabled(v.hf) || v.hasPendingHomeWrites() {
+	if v.readOnly || isPunchDisabled(v.hf) || v.hasPendingHomeWrites() || !v.settled() {
 		return
 	}
 	v.mu.Lock()

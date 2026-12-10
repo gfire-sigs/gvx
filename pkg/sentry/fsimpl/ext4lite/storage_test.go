@@ -619,8 +619,12 @@ func TestStorageBarrierUsesTheNativeCall(t *testing.T) {
 	})
 	h := newTestHostFile(t, true)
 	for range 3 {
-		if err := barrierHost(h); err != nil {
+		flushed, err := barrierHost(h)
+		if err != nil {
 			t.Fatalf("Barrier() failed: %v", err)
+		}
+		if flushed {
+			t.Errorf("Barrier() reports a flush after the native call")
 		}
 	}
 	if calls != 3 {
@@ -639,8 +643,12 @@ func TestStorageBarrierFlushesWhenTheHostRejectsTheCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 3 {
-		if err := barrierHost(h); err != nil {
+		flushed, err := barrierHost(h)
+		if err != nil {
 			t.Fatalf("Barrier() failed after the host rejected the native call: %v", err)
+		}
+		if !flushed {
+			t.Errorf("Barrier() reports no flush after the host rejected the native call")
 		}
 	}
 	if calls != 1 {
@@ -660,11 +668,11 @@ func TestStorageBarrierReturnsFatalNativeErrors(t *testing.T) {
 				return nil
 			})
 			h := newTestHostFile(t, true)
-			if err := barrierHost(h); !errors.Is(err, want) {
-				t.Fatalf("first Barrier() = %v, want %v", err, want)
+			if flushed, err := barrierHost(h); !errors.Is(err, want) || flushed {
+				t.Fatalf("first Barrier() = (%v, %v), want no flush and %v", flushed, err, want)
 			}
-			if err := barrierHost(h); err != nil {
-				t.Fatalf("second Barrier() = %v, want nil (barriers must remain enabled after fatal error)", err)
+			if flushed, err := barrierHost(h); err != nil || flushed {
+				t.Fatalf("second Barrier() = (%v, %v), want no flush and nil (barriers must remain enabled after fatal error)", flushed, err)
 			}
 			if calls != 2 {
 				t.Errorf("native barrier ran %d times, want 2", calls)
