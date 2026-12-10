@@ -91,7 +91,7 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 
 - **No IPv6 ICMP unreachable synthesis**: Unreachable IPv6 NAT dials time out rather than emitting ICMPv6 errors.
 - **Windows WireGuard MTU cap**: `eth0` in `-net=wg` mode caps at `1,984` bytes on Windows.
-- **Policy and custom NAT hooks**: Go SDK bandwidth limits and NAT policies cannot combine with `Config.StreamInterceptor` or `Config.LookupHost`. `Config.TCPEgressFilter` and `Config.UDPEgressFilter` admit or drop outbound NAT TCP and UDP flows by host destination before host dials; queries to `10.0.2.3:53` bypass both. `Config.LookupHost` resolves or refuses guest DNS queries (`netbackend.ErrDNSRefused` returns `REFUSED` without forwarding upstream).
+- **Policy and custom NAT hooks**: Go SDK bandwidth limits and NAT policies cannot combine with `Config.StreamInterceptor` or `Config.LookupHost`. `Config.TCPEgressFilter` and `Config.UDPEgressFilter` admit or drop outbound NAT TCP and UDP flows by host destination before host dials; queries to `10.0.2.3:53` bypass both. By default a denied TCP connection drops the SYN, so the guest waits for its own timeout. Set `Config.TCPEgressReset` to fail it at once with a reset, as `IsolateLAN` does. `Config.LookupHost` resolves or refuses guest DNS queries (`netbackend.ErrDNSRefused` returns `REFUSED` without forwarding upstream).
 - **Unbounded default VXLAN FDB**: Without `maxaddr`, 200,000 FDB entries consume roughly 38 MB (~190 bytes/entry); set `maxaddr` or `-m` for untrusted guests.
 - **Guest WireGuard source selection and link-local IPv6**: Replies use the route-selected source address, and IPv6 endpoints drop `sin6_scope_id`.
 

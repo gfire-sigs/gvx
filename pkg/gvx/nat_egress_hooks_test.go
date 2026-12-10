@@ -325,3 +325,30 @@ func TestNATTCPEgressFilterAndLookupHost(t *testing.T) {
 
 	verifyHooks(t, restored, 2)
 }
+
+// TestTCPEgressResetNeedsTheFilter pins the reason that
+// TCPEgressReset without TCPEgressFilter is refused, and the two valid
+// settings of the pair.
+func TestTCPEgressResetNeedsTheFilter(t *testing.T) {
+	filter := func(netip.AddrPort) bool { return true }
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"reset without the filter", Config{NetworkMode: NetModeNAT, TCPEgressReset: true}, "TCPEgressReset requires TCPEgressFilter"},
+		{"filter alone", Config{NetworkMode: NetModeNAT, TCPEgressFilter: filter}, ""},
+		{"filter and reset", Config{NetworkMode: NetModeNAT, TCPEgressFilter: filter, TCPEgressReset: true}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			err := cfg.normalize()
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("normalize() = %v, want nil", err)
+			case tc.want != "" && (!errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("normalize() = %v, want ErrInvalidConfig with %q", err, tc.want)
+			}
+		})
+	}
+}
