@@ -785,7 +785,12 @@ func (f *stdioFD) Write(ctx gvcontext.Context, src usermem.IOSequence, _ vfs.Wri
 			out = translateONLCR(out)
 		}
 		f.mu.Lock()
-		_, wErr := f.writer.Write(out)
+		var wErr error
+		if gw, ok := f.writer.(*gatedWriter); ok {
+			_, wErr = gw.WriteFor(ctx, out)
+		} else {
+			_, wErr = f.writer.Write(out)
+		}
 		f.mu.Unlock()
 		if wErr != nil {
 			return 0, linuxerr.EIO
@@ -793,6 +798,9 @@ func (f *stdioFD) Write(ctx gvcontext.Context, src usermem.IOSequence, _ vfs.Wri
 	}
 	return int64(n), inErr
 }
+
+// OutputSink implements procdeps.Sink.
+func (f *stdioFD) OutputSink() {}
 
 func (f *stdioFD) PWrite(ctx gvcontext.Context, src usermem.IOSequence, _ int64, opts vfs.WriteOptions) (int64, error) {
 	return f.Write(ctx, src, opts)
@@ -964,12 +972,15 @@ func (s *Sandbox) setupKernelStdio(ctx context.Context, sctx gvcontext.Context, 
 		}
 	}
 
+	// The guest writes through the output gate. The terminal calls below use
+	// the host streams of the configuration.
+	stdout, stderr := s.gatedStdio()
 	var tty *ttyState
 	if s.cfg.TTY || isHostTerminalReader(s.cfg.Stdin) {
 		restoreTerm, rawHost := enterHostRawMode(s.cfg.Stdin, s.cfg.Stdout)
 		cleanups = append(cleanups, restoreTerm)
 		rows, cols, _ := hostTerminalSize(s.cfg.Stdin, s.cfg.Stdout)
-		tty = newTTYState(s.cfg.Stdin, s.cfg.Stdout, rawHost, rows, cols)
+		tty = newTTYState(s.cfg.Stdin, stdout, rawHost, rows, cols)
 		stopWinch := watchHostWinch(ctx, s.cfg.Stdin, s.cfg.Stdout, func(r, c uint16) {
 			tty.deliverWinsize(linux.Winsize{Row: r, Col: c})
 		})
@@ -985,7 +996,7 @@ func (s *Sandbox) setupKernelStdio(ctx context.Context, sctx gvcontext.Context, 
 		cleanups = append(cleanups, removePump, pump.stop)
 	}
 
-	stdio, err := openStdioFDs(sctx, vfsObj, creds, s.cfg.Stdin, s.cfg.Stdout, s.cfg.Stderr, tty, pump)
+	stdio, err := openStdioFDs(sctx, vfsObj, creds, s.cfg.Stdin, stdout, stderr, tty, pump)
 	if err != nil {
 		runCleanup()
 		return nil, nil, err

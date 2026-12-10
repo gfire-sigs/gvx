@@ -47,7 +47,18 @@ type ServerConfig struct {
 	MaxFrameBytes    int
 	HandshakeTimeout time.Duration
 	Handler          Handler
+	// SendGate, when not nil, runs before the server sends a frame of an
+	// open connection or the response to a legacy checkpoint call. It can
+	// block. When it returns an error, the server does not send that output.
+	// The handshake and the refusal of a bad legacy request do not pass it,
+	// because they carry only the fields of this configuration and of the
+	// request.
+	SendGate func(ctx context.Context) error
 }
+
+// gatedCtrlQueue is the length of the queue for pongs and refusals of a
+// connection with a send gate. A connection without a gate uses 32.
+const gatedCtrlQueue = 1024
 
 // Server accepts v2 framed control connections and legacy v1 JSON checkpoint
 // requests on a single net.Listener.
@@ -238,7 +249,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		goAwayWG.Add(1)
 		go func(c *Conn) {
 			defer goAwayWG.Done()
-			_ = c.SendGoAway("sandbox exiting")
+			_ = c.sendGoAway(ctx, "sandbox exiting")
 			if c.activeStreams() == 0 {
 				_ = c.Close()
 			}
@@ -386,6 +397,14 @@ func (s *Server) serveConn(ctx context.Context, nc net.Conn) {
 		}()
 	})
 
+	if s.cfg.SendGate != nil {
+		c.sendGate = s.cfg.SendGate
+		// The loop that sends pongs and refusals waits at the gate too, and
+		// a frame for a full queue is dropped. A longer queue covers the
+		// time of one host flush.
+		c.ctrlOut = make(chan Frame, gatedCtrlQueue)
+	}
+
 	s.mu.Lock()
 	delete(s.rawConn, nc)
 	if s.closed {
@@ -506,7 +525,13 @@ func (s *Server) serveLegacyV1(ctx context.Context, nc net.Conn, br *bufio.Reade
 		s.mu.Unlock()
 	}()
 	_ = nc.SetDeadline(time.Time{})
-	if err := s.cfg.Handler.HandleLegacyCheckpoint(ctx, req); err != nil {
+	err := s.cfg.Handler.HandleLegacyCheckpoint(ctx, req)
+	if s.cfg.SendGate != nil {
+		if gateErr := s.cfg.SendGate(ctx); gateErr != nil {
+			return
+		}
+	}
+	if err != nil {
 		writeResp(false, err.Error())
 		return
 	}

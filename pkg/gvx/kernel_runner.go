@@ -284,6 +284,11 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 	}
 	defer tk.Destroy()
 	defer cleanupNetLog()
+	untrack, err := s.trackProcesses(k)
+	if err != nil {
+		return 1, err
+	}
+	defer untrack()
 
 	sctx := k.SupervisorContext()
 	mntns, err := s.buildKernelRootMountNamespace(sctx, k, creds)
@@ -737,6 +742,11 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 			s.abortExtensions()
 			s.closeRPCMounts()
 			s.closeUnixForwards()
+			if s.extSync != nil {
+				// A guest write that waits for space in the output gate is in
+				// host code, where the signal below does not reach it.
+				s.extSync.stop()
+			}
 			_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
 			s.killActiveExecSessions(k)
 		case <-doneCh:
@@ -749,6 +759,11 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 
 	tg.WaitExited()
 	s.killActiveExecSessions(k)
+	if s.extSync != nil {
+		// A relay of a published port or of a unix forward can hold the last
+		// bytes of the guest. They leave before the forwards close.
+		s.extSync.drainRelays(ctx)
+	}
 	s.closeRPCMounts()
 	s.closeUnixForwards()
 	s.ckptMu.Lock()
@@ -760,6 +775,16 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	<-cancelDone
 	stopGuard()
 	k.Pause()
+	if s.extSync != nil {
+		// The exit status and the last output of the guest leave only after
+		// the changes that they can depend on are on stable storage.
+		if err := s.extSync.settle(ctx); err != nil {
+			if errors.Is(err, ErrDurabilityLost) {
+				return ExitDurabilityLost, err
+			}
+			return 1, err
+		}
+	}
 	s.emitEvent("sandbox", "exited", nil)
 
 	return s.collectKernelExitStatus(ctx, k, tg, &memoryExceeded)

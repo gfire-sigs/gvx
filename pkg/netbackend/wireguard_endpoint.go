@@ -589,7 +589,7 @@ func (w *WireGuardEndpoint) configureEth0Locked(s *stack.Stack) (*channelTUN, er
 	} else {
 		w.dnsLink = nil
 	}
-	if err := createNamedNICWithMTURange(s, Eth0NICID, Eth0NICName, linkEP, header.IPv4MinimumMTU, device.MaxContentSize); err != nil {
+	if err := createNamedNICWithMTURange(s, Eth0NICID, Eth0NICName, gateEgress(linkEP, w.cfg.Stack.EgressGate), header.IPv4MinimumMTU, device.MaxContentSize); err != nil {
 		return fail(err)
 	}
 	v4 := tcpip.ProtocolAddress{

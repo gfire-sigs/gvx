@@ -44,9 +44,9 @@ var rebootSysno = map[arch.Arch]uintptr{
 }
 
 // The upstream table answers reboot(2) with ENOSYS. A guest init such as
-// systemd then never stops after "systemctl poweroff". This init replaces the
-// entry before any kernel starts.
-func init() {
+// systemd then never stops after "systemctl poweroff". This function replaces
+// the entry before any kernel starts. installSyscalls calls it.
+func installReboot() {
 	for _, table := range kernel.SyscallTables() {
 		sysno, ok := rebootSysno[table.Arch]
 		if !ok {

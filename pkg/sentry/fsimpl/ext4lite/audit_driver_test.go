@@ -179,6 +179,9 @@ type auDrv struct {
 	f  *auFile
 	m  *auModel
 	rd int // number of operations done
+	// settle makes the synced state durable. A deferred volume sets it,
+	// because its sync returns before the host flush.
+	settle func()
 }
 
 // newAuDrv formats a volume in memory and mounts it.

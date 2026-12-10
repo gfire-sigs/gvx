@@ -480,6 +480,9 @@ func (fs *filesystem) GetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 
 // SetXattrAt implements vfs.FilesystemImpl.SetXattrAt.
 func (fs *filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetXattrOptions) error {
+	if err := fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	d, err := fs.resolveXattrDentry(ctx, rp)
 	if err != nil {
 		return err
@@ -494,6 +497,9 @@ func (fs *filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 
 // RemoveXattrAt implements vfs.FilesystemImpl.RemoveXattrAt.
 func (fs *filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, name string) error {
+	if err := fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	d, err := fs.resolveXattrDentry(ctx, rp)
 	if err != nil {
 		return err
@@ -530,6 +536,9 @@ func (fd *regularFD) GetXattr(ctx context.Context, opts vfs.GetXattrOptions) (st
 
 // SetXattr implements vfs.FileDescriptionImpl.SetXattr.
 func (fd *fileDescription) SetXattr(ctx context.Context, opts vfs.SetXattrOptions) error {
+	if err := fd.dentry.fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	if err := fd.dentry.setXattr(auth.CredentialsFromContext(ctx), fd.vfsfd.Mount(), &opts, fd.h); err != nil {
 		return err
 	}
@@ -539,6 +548,9 @@ func (fd *fileDescription) SetXattr(ctx context.Context, opts vfs.SetXattrOption
 
 // RemoveXattr implements vfs.FileDescriptionImpl.RemoveXattr.
 func (fd *fileDescription) RemoveXattr(ctx context.Context, name string) error {
+	if err := fd.dentry.fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	if err := fd.dentry.removeXattr(auth.CredentialsFromContext(ctx), fd.vfsfd.Mount(), name, fd.h); err != nil {
 		return err
 	}
