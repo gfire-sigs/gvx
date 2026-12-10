@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -110,9 +111,115 @@ func landlockMountAccessFS(handled uint64, readOnly, isFile bool) uint64 {
 	return landlockDirWriteAccessFS & handled
 }
 
+var (
+	errProbeAfterLockdown = errors.New("hostlockdown: cannot probe Landlock after lockdown")
+
+	landlockProbeDone      atomic.Bool
+	syscallFilterAttempted atomic.Bool
+	landlockProbeABI       int
+	landlockProbeErr       error
+)
+
+// ProbeLandlockABI reports the Landlock ABI version (abi >= 1) of the running
+// Linux kernel without creating a ruleset or mutating process state. On
+// non-Linux hosts, Android, and kernels without Landlock, it returns 0 and an
+// error wrapping ErrUnsupported (plus ENOSYS, EOPNOTSUPP, or EPERM on Linux).
+// It caches non-EINTR results and is safe for concurrent use, so calls after
+// Apply never invoke Landlock syscalls under seccomp.
+func ProbeLandlockABI() (int, error) {
+	if landlockProbeDone.Load() {
+		return landlockProbeABI, landlockProbeErr
+	}
+	if syscallFilterAttempted.Load() {
+		if landlockProbeDone.Load() {
+			return landlockProbeABI, landlockProbeErr
+		}
+		return 0, errProbeAfterLockdown
+	}
+	lockdownMu.Lock()
+	defer lockdownMu.Unlock()
+	return probeLandlockABILocked()
+}
+
+// probeLandlockABILocked queries and caches the Landlock ABI version.
+//
+// Preconditions: lockdownMu must be held.
+func probeLandlockABILocked() (int, error) {
+	if landlockProbeDone.Load() {
+		return landlockProbeABI, landlockProbeErr
+	}
+	// The untrusted_app seccomp policy of Android Zygote sends SIGSYS on
+	// Landlock calls. Android confines the app with SELinux and mount
+	// namespaces instead.
+	if runtime.GOOS == "android" {
+		landlockProbeABI = 0
+		landlockProbeErr = fmt.Errorf("%w: Android Zygote seccomp traps Landlock calls", ErrUnsupported)
+		landlockProbeDone.Store(true)
+		return landlockProbeABI, landlockProbeErr
+	}
+	if syscallFilterAttempted.Load() {
+		return 0, errProbeAfterLockdown
+	}
+	abi, errno := queryLandlockABI()
+	probedABI, err := interpretLandlockProbe(abi, errno)
+	if errno == unix.EINTR {
+		return 0, err
+	}
+	landlockProbeABI = probedABI
+	landlockProbeErr = err
+	landlockProbeDone.Store(true)
+	return landlockProbeABI, landlockProbeErr
+}
+
+func queryLandlockABI() (int, syscall.Errno) {
+	for range 32 {
+		abiRaw, _, errno := unix.Syscall(
+			unix.SYS_LANDLOCK_CREATE_RULESET,
+			0,
+			0,
+			unix.LANDLOCK_CREATE_RULESET_VERSION,
+		)
+		if errno == unix.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return 0, errno
+		}
+		return int(abiRaw), 0
+	}
+	return 0, unix.EINTR
+}
+
+func isLandlockUnavailableErrno(errno syscall.Errno) bool {
+	return errno == unix.ENOSYS || errno == unix.EOPNOTSUPP || errno == unix.EPERM
+}
+
+func interpretLandlockProbe(abi int, errno syscall.Errno) (int, error) {
+	if isLandlockUnavailableErrno(errno) {
+		return 0, fmt.Errorf("%w: %w", ErrUnsupported, errno)
+	}
+	if errno != 0 {
+		return 0, fmt.Errorf("hostlockdown: query Landlock ABI version: %w", errno)
+	}
+	if abi < 1 {
+		return 0, fmt.Errorf("hostlockdown: unsupported Landlock ABI version %d", abi)
+	}
+	return abi, nil
+}
+
+func formatLandlockMountError(cause error) error {
+	return fmt.Errorf(
+		"%w: Linux host mounts require Landlock LSM (use a named ext4lite volume, pass --allow-bind-attach to keep seccomp without kernel path confinement, or pass -lockdown=false): %w",
+		ErrUnsupported,
+		cause,
+	)
+}
+
 // applyLandlock confines filesystem path lookups to mounts before seccomp
 // blocks the Landlock system calls. It returns the symlink-resolved mount
 // paths in order.
+//
+// Preconditions: lockdownMu must be held.
 func applyLandlock(mounts []HostMount) ([]string, error) {
 	mountsReal := make([]string, 0, len(mounts))
 	for _, m := range mounts {
@@ -123,32 +230,27 @@ func applyLandlock(mounts []HostMount) ([]string, error) {
 		mountsReal = append(mountsReal, real)
 	}
 
-	// The untrusted_app seccomp policy of Android Zygote sends SIGSYS on
-	// Landlock calls. Android confines the app with SELinux and mount
-	// namespaces instead.
+	// Android skips Landlock even with host mounts; prime the cache only.
 	if runtime.GOOS == "android" {
+		_, _ = probeLandlockABILocked()
 		return mountsReal, nil
 	}
 
-	abiRaw, _, errno := unix.Syscall(
-		unix.SYS_LANDLOCK_CREATE_RULESET,
-		0,
-		0,
-		unix.LANDLOCK_CREATE_RULESET_VERSION,
-	)
-	if errno == unix.ENOSYS || errno == unix.EOPNOTSUPP {
-		if len(mounts) == 0 {
-			return mountsReal, nil
+	abi, err := probeLandlockABILocked()
+	if err != nil {
+		var errno syscall.Errno
+		if errors.As(err, &errno) && isLandlockUnavailableErrno(errno) {
+			if len(mounts) == 0 {
+				return mountsReal, nil
+			}
+			return nil, formatLandlockMountError(errno)
 		}
-		return nil, fmt.Errorf("%w: Linux host mounts require Landlock LSM (use a named ext4lite volume or pass -lockdown=false): %w", ErrUnsupported, errno)
-	}
-	if errno != 0 {
-		return nil, fmt.Errorf("hostlockdown: query Landlock ABI version: %w", errno)
+		return nil, err
 	}
 
-	handled := landlockHandledAccessFS(int(abiRaw))
+	handled := landlockHandledAccessFS(abi)
 	if handled == 0 {
-		return nil, fmt.Errorf("hostlockdown: unsupported Landlock ABI version %d", int(abiRaw))
+		return nil, fmt.Errorf("hostlockdown: unsupported Landlock ABI version %d", abi)
 	}
 
 	attr := landlockRulesetAttrFS{handledAccessFS: handled}

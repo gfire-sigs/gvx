@@ -33,8 +33,9 @@ import (
 	"sync/atomic"
 )
 
-// ErrUnsupported reports that the host OS has no lockdown implementation.
-// Apply never returns a success Status when it enforces nothing.
+// ErrUnsupported reports that the host OS lacks a lockdown implementation or
+// a required lockdown primitive such as Landlock. Apply never returns a
+// success Status when it enforces nothing.
 var ErrUnsupported = errors.New("hostlockdown: unsupported host OS")
 
 // ErrNotLockedDown reports that BindThread ran before a successful Apply.
@@ -106,8 +107,10 @@ type Options struct {
 	// AllowBindAttach authorizes runtime hostfs bind-mount attachment via
 	// control-socket FD transfer after Apply. On macOS Seatbelt, this permits
 	// consuming explicit per-path sandbox file extension tokens issued by the
-	// unlocked client while keeping all other host paths denied. On Linux,
-	// Landlock is skipped while seccomp remains enforced on descriptor opens.
+	// unlocked client while keeping all other host paths denied. On Linux, it
+	// skips Landlock for boot-time and runtime bind mounts (leaving
+	// Status.UnboundFileOpenBlocked false) while keeping seccomp active.
+	// In-process hostfs then confines binds using openat2 or openat.
 	AllowBindAttach bool
 
 	// OutboundUDPPorts lists remote UDP ports that pre-bound UDP sockets may
@@ -158,8 +161,9 @@ type Status struct {
 	// and maintained by BindThread and the background thread sweeper; mounted
 	// files open only through the sealed pinned-root file broker. Linux:
 	// Landlock confines descriptor-relative opens to Options.Mounts and seccomp
-	// blocks other opens. Android skips Landlock under the Zygote seccomp
-	// policy, so the field stays false on Android when a mount exists.
+	// blocks other opens. On Linux this stays false when Options.AllowBindAttach
+	// skips Landlock, and on Android when a mount exists because Android skips
+	// Landlock under the Zygote seccomp policy.
 	UnboundFileOpenBlocked bool
 
 	// CPUQuotaEnforced reports that the OS caps the CPU time of the process at
