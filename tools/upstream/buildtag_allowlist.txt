@@ -54,8 +54,10 @@ seam pkg/hostarch/hostarch_arm64.go
 # each component in each layer again.
 seam pkg/sentry/fsimpl/overlay/overlay.go
 # The directories of an overlay can report the numbers of a disk
-# (pkg/sentry/fsimpl/overlay/dirdev_xplat.go), and Scratch mode relaxes
+# (pkg/sentry/fsimpl/overlay/dirdev_xplat.go). Scratch mode relaxes
 # write permission checks across overlay operations (scratch_xplat.go).
+# ensureOpenableLocked enforces MS_NODEV before delegating device opens
+# to an underlying layer mount.
 seam pkg/sentry/fsimpl/overlay/filesystem.go
 seam pkg/sentry/fsimpl/overlay/regular_file.go
 # PrepareSave drains and latches fs.unused closed until BeforeResume
