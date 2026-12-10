@@ -22,6 +22,8 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -202,5 +204,83 @@ func testNATTCPEgressFilter(t *testing.T, makeCfg func(t *testing.T, intercepted
 	}
 	if slices.Contains(dialed, "tcp "+deniedTarget.String()) {
 		t.Errorf("DialContext dialed denied TCP target %s: %v", deniedTarget, dialed)
+	}
+}
+
+// TestNATTCPEgressResetRefusesDeniedFlowBeforeHostDial denies one port and
+// admits another with TCPEgressReset set. The guest sees a refusal at once for
+// the denied port, and the host sees no dial for it. The admitted port still
+// connects, and the host sees its dial.
+func TestNATTCPEgressResetRefusesDeniedFlowBeforeHostDial(t *testing.T) {
+	// The kernel completes the handshake of a host dial in the backlog, so a
+	// listener needs no Accept.
+	listen := func() uint16 {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		return uint16(ln.Addr().(*net.TCPAddr).Port)
+	}
+	allowedPort, deniedPort := listen(), listen()
+
+	var allowedDials, deniedDials atomic.Int64
+	dialer := &net.Dialer{}
+	s, nf, err := NewNATStack(NATConfig{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			switch address {
+			case net.JoinHostPort("127.0.0.1", strconv.Itoa(int(allowedPort))):
+				allowedDials.Add(1)
+			case net.JoinHostPort("127.0.0.1", strconv.Itoa(int(deniedPort))):
+				deniedDials.Add(1)
+			}
+			return dialer.DialContext(ctx, network, address)
+		},
+		TCPEgressFilter: func(dst netip.AddrPort) bool { return dst.Port() == allowedPort },
+		TCPEgressReset:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewNATStack: %v", err)
+	}
+	defer s.Close()
+	defer nf.Close()
+
+	// A drop would end this dial at the deadline, so a refusal is the only way
+	// to see a different error.
+	denyCtx, denyCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer denyCancel()
+	deniedConn, err := gonet.DialContextTCP(denyCtx, s, tcpip.FullAddress{
+		NIC:  Eth0NICID,
+		Addr: hostGatewayAddr,
+		Port: deniedPort,
+	}, ipv4.ProtocolNumber)
+	if err == nil {
+		_ = deniedConn.Close()
+		t.Fatalf("denied TCP dial unexpectedly succeeded")
+	}
+	if errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "connection was refused") {
+		t.Fatalf("denied TCP dial error = %v, want connection was refused", err)
+	}
+
+	// The forwarder completes the guest handshake only after the host dial
+	// succeeds, so the dial counter is final when this dial returns.
+	allowCtx, allowCancel := context.WithTimeout(t.Context(), testTimeout)
+	defer allowCancel()
+	conn, err := gonet.DialContextTCP(allowCtx, s, tcpip.FullAddress{
+		NIC:  Eth0NICID,
+		Addr: hostGatewayAddr,
+		Port: allowedPort,
+	}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("allowed TCP dial: %v", err)
+	}
+	_ = conn.Close()
+
+	if n := deniedDials.Load(); n != 0 {
+		t.Errorf("host dials of the denied port = %d, want 0", n)
+	}
+	if n := allowedDials.Load(); n != 1 {
+		t.Errorf("host dials of the admitted port = %d, want 1", n)
 	}
 }

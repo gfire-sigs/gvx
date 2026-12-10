@@ -377,10 +377,18 @@ type Config struct {
 	// TCPEgressFilter optionally admits or drops each outbound NAT TCP
 	// connection by its host destination before the forwarder dials it or calls
 	// StreamInterceptor. A denied connection receives no host dial and no TCP
-	// reset. Queries to the virtual DNS relay at 10.0.2.3:53 bypass it. It
-	// requires NetModeNAT. A checkpoint does not record the filter, so set it
-	// again in the Config passed to Restore.
+	// reset unless TCPEgressReset is set. Queries to the virtual DNS relay at
+	// 10.0.2.3:53 bypass it. It requires NetModeNAT. A checkpoint does not
+	// record the filter, so set it again in the Config passed to Restore.
 	TCPEgressFilter netbackend.TCPEgressFilter
+
+	// TCPEgressReset makes a connection that TCPEgressFilter denies fail at
+	// once with ECONNREFUSED in the guest, as a refusal by IsolateLAN does. By
+	// default the forwarder drops the SYN, and the guest waits for its own
+	// timeout, 127 s for connect(2) on Linux. It requires TCPEgressFilter. A
+	// checkpoint does not record it, so set it again in the Config passed to
+	// Restore.
+	TCPEgressReset bool
 
 	// UDPEgressFilter optionally admits or drops each outbound NAT UDP flow
 	// by its host destination. StreamInterceptor sees only TCP streams, so an
@@ -832,6 +840,9 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.TCPEgressFilter != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: TCPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if c.TCPEgressReset && c.TCPEgressFilter == nil {
+		return fmt.Errorf("%w: TCPEgressReset requires TCPEgressFilter", ErrInvalidConfig)
 	}
 	if c.UDPEgressFilter != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: UDPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)

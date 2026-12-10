@@ -96,8 +96,9 @@ type StreamInterceptor func(ctx context.Context, dstAddr string, guestConn, host
 // TCPEgressFilter reports whether the forwarder may dial a guest TCP
 // connection to the host address dst, the address it would dial. The forwarder
 // calls it before dialing a new connection and before invoking
-// StreamInterceptor. A denied connection triggers no host dial and drops the
-// SYN silently, matching a policy denial. It runs on the packet path of the
+// StreamInterceptor. A denied connection triggers no host dial. The forwarder
+// drops its SYN silently, matching a policy denial, unless
+// NATConfig.TCPEgressReset is set. The filter runs on the packet path of the
 // guest stack, so it must return quickly and be safe for concurrent use.
 // Connections to the virtual resolver at 10.0.2.3:53 bypass it.
 type TCPEgressFilter func(dst netip.AddrPort) bool
@@ -165,6 +166,12 @@ type NATConfig struct {
 	// TCPEgressFilter optionally admits or drops each outbound TCP connection
 	// before the host dial. A nil filter admits every connection.
 	TCPEgressFilter TCPEgressFilter
+
+	// TCPEgressReset makes a connection that TCPEgressFilter denies fail at
+	// once with a reset, as a refusal by IsolateLAN does. The guest sees
+	// ECONNREFUSED. By default the SYN is dropped, and the guest waits for its
+	// own timeout. It has no effect without TCPEgressFilter.
+	TCPEgressReset bool
 
 	// UDPEgressFilter optionally admits or drops each outbound UDP flow. A nil
 	// filter admits every flow.
@@ -1087,8 +1094,13 @@ func (nf *NATForwarder) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 	if nf.cfg.TCPEgressFilter != nil && !nf.cfg.TCPEgressFilter(target) {
-		nf.log.Debug("netbackend: drop guest TCP connection by egress filter", "target", target)
-		r.Complete(false)
+		if nf.cfg.TCPEgressReset {
+			nf.log.Debug("netbackend: reset guest TCP connection by egress filter", "target", target)
+			r.CompleteNATRejection(nil)
+		} else {
+			nf.log.Debug("netbackend: drop guest TCP connection by egress filter", "target", target)
+			r.Complete(false)
+		}
 		return
 	}
 	if target.Addr() != dstIP {

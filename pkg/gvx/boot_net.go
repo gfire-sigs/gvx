@@ -111,6 +111,7 @@ func (s *Sandbox) initNATStack() error {
 		LookupHost:        s.cfg.LookupHost,
 		StreamInterceptor: s.cfg.StreamInterceptor,
 		TCPEgressFilter:   s.cfg.TCPEgressFilter,
+		TCPEgressReset:    s.cfg.TCPEgressReset,
 		UDPEgressFilter:   s.cfg.UDPEgressFilter,
 		Stack:             s.stackOptions(),
 		Tuning:            s.cfg.Tuning,
