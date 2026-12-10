@@ -51,7 +51,7 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 5. `buildKernelRootMountNamespace` mounts the guest root below a read-only tmpfs root (`pkg/gvx/boot_vfs.go`).
 6. `setupKernelSubmountsAndFiles` mounts `/proc`, `/sys`, `/dev`, and every configured mount (`pkg/gvx/boot_vfs.go`).
 7. `startBootUnixForwards` binds the boot-time guest Unix sockets (`pkg/gvx/unix_forward.go`).
-8. `createInitialGuestProcess` resolves the executable, the user, stdio, and limits, then calls `kernel.Kernel.CreateProcess` (`pkg/gvx/kernel_runner.go`, `pkg/gvx/boot_vfs.go`, `pkg/gvx/identity.go`, `pkg/gvx/user.go`, `pkg/gvx/boot_stdio.go`).
+8. `createInitialGuestProcess` resolves the executable, the user, stdio, `/dev/console`, and limits, then calls `kernel.Kernel.CreateProcess` (`pkg/gvx/kernel_runner.go`, `pkg/gvx/boot_vfs.go`, `pkg/gvx/identity.go`, `pkg/gvx/user.go`, `pkg/gvx/boot_stdio.go`, `pkg/gvx/console.go`).
 9. `executeActiveKernel` starts the kernel, the watchdog, and the memory guard (`pkg/gvx/kernel_runner.go`, `pkg/gvx/resources.go`). It waits for the guest and then collects the exit status.
 
 ### 2.3 Teardown Order: `Close`
@@ -125,6 +125,7 @@ This table maps each file in `pkg/gvx` to its role.
 | `boot_net.go` | Root network namespace, default `/etc` files, NAT and WireGuard stacks, port forwarder pre-binding, and `--auto-publish`. |
 | `state_bridge.go` | Declarations of `ttyState`, `stdinPump`, `stdioDevice`, `stdioFD`, `guestNetnsCreator`, and `memoryFileChunks` with restore hooks. Context keys carry restore stdio, its collector, and the network-namespace hook. |
 | `boot_stdio.go` | `ttyState` methods: input translation, terminal ioctls, window size, kernel stdio setup, and checkpoint save barriers. Also defines `stdioFD` methods for guest standard-stream reads, writes, and ioctls. |
+| `console.go` | Registers the `/dev/console` (`5:1`) character device and creates its `/dev` nodes without following symlinks. |
 | `stdio_device.go` | Guest stdio device `Open`, creating file descriptions for standard streams. |
 | `stdin_pump.go` | `stdinPump` methods: host reads backing guest stdin and checkpoint save barriers. |
 | `tty_export.go`, `tty_darwin.go`, `tty_linux.go`, `tty_windows.go` | Host terminal detection, size, raw mode, and resize events. |

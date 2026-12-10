@@ -69,21 +69,42 @@ type RestoreStdio struct {
 	RawHost *bool
 }
 
+type restoreStdioBinding struct {
+	stdio    RestoreStdio
+	stdoutMu *sync.Mutex
+	stderrMu *sync.Mutex
+}
+
 // WithRestoreStdio binds host stdio streams to ctx for state.Load rebinding.
 func WithRestoreStdio(ctx context.Context, stdio RestoreStdio) context.Context {
-	if gctx, ok := ctx.(gvcontext.Context); ok {
-		return gvcontext.WithValue(gctx, ctxRestoreStdio, stdio)
+	stdoutMu := new(sync.Mutex)
+	stderrMu := stdoutMu
+	if !mustShareWriterMu(stdio.Stderr, stdio.Stdout) {
+		stderrMu = new(sync.Mutex)
 	}
-	return context.WithValue(ctx, ctxRestoreStdio, stdio)
+	binding := restoreStdioBinding{
+		stdio:    stdio,
+		stdoutMu: stdoutMu,
+		stderrMu: stderrMu,
+	}
+	if gctx, ok := ctx.(gvcontext.Context); ok {
+		return gvcontext.WithValue(gctx, ctxRestoreStdio, binding)
+	}
+	return context.WithValue(ctx, ctxRestoreStdio, binding)
+}
+
+func restoreStdioBindingFromContext(ctx context.Context) (restoreStdioBinding, bool) {
+	if ctx == nil {
+		return restoreStdioBinding{}, false
+	}
+	binding, ok := ctx.Value(ctxRestoreStdio).(restoreStdioBinding)
+	return binding, ok
 }
 
 // RestoreStdioFromContext reads the host stdio streams bound to ctx.
 func RestoreStdioFromContext(ctx context.Context) (RestoreStdio, bool) {
-	if ctx == nil {
-		return RestoreStdio{}, false
-	}
-	stdio, ok := ctx.Value(ctxRestoreStdio).(RestoreStdio)
-	return stdio, ok
+	binding, ok := restoreStdioBindingFromContext(ctx)
+	return binding.stdio, ok
 }
 
 // NetnsStackHook builds a guest network stack for a newly unshared network namespace.
@@ -114,31 +135,58 @@ const (
 	stdioStreamStdout
 	stdioStreamStderr
 	stdioStreamCTTY
+	stdioStreamConsole
 )
 
-func resolveStdioStreams(stream stdioStreamKind, sharedOutErr, isTTY bool, stdio RestoreStdio) (io.Reader, io.Writer) {
-	if isTTY {
-		switch stream {
-		case stdioStreamStderr:
-			errw := stdio.Stderr
-			if errw == nil && sharedOutErr {
-				errw = stdio.Stdout
-			}
-			return stdio.Stdin, errw
-		default:
-			return stdio.Stdin, stdio.Stdout
+func resolveRestoreStderr(stdio RestoreStdio, sharedOutErr bool) io.Writer {
+	if stdio.Stderr == nil && sharedOutErr {
+		return stdio.Stdout
+	}
+	return stdio.Stderr
+}
+
+func rebindStdioStream(ctx context.Context, stream stdioStreamKind, sharedOutErr bool, tty *ttyState) (io.Reader, io.Writer, *sync.Mutex) {
+	binding, hasStdio := restoreStdioBindingFromContext(ctx)
+	var reader io.Reader
+	var writer io.Writer
+	if hasStdio {
+		switch {
+		case tty != nil && tty.outputOnly:
+			writer = binding.stdio.Stdout
+		case tty != nil && stream == stdioStreamStderr:
+			reader, writer = binding.stdio.Stdin, resolveRestoreStderr(binding.stdio, sharedOutErr)
+		case tty != nil:
+			reader, writer = binding.stdio.Stdin, binding.stdio.Stdout
+		case stream == stdioStreamStdin:
+			reader = binding.stdio.Stdin
+		case stream == stdioStreamStdout:
+			writer = binding.stdio.Stdout
+		case stream == stdioStreamStderr:
+			writer = resolveRestoreStderr(binding.stdio, sharedOutErr)
 		}
 	}
-	switch stream {
-	case stdioStreamStdin:
-		return stdio.Stdin, nil
-	case stdioStreamStdout:
-		return nil, stdio.Stdout
-	case stdioStreamStderr:
-		return nil, stdio.Stderr
-	default:
-		return nil, nil
+	if stream == stdioStreamStderr {
+		if hasStdio {
+			if (binding.stdio.Stderr == nil && sharedOutErr) || mustShareWriterMu(writer, binding.stdio.Stdout) {
+				if tty != nil {
+					return reader, writer, tty.outMu
+				}
+				return reader, writer, binding.stdoutMu
+			}
+			return reader, writer, binding.stderrMu
+		}
+		if tty != nil && sharedOutErr {
+			return reader, writer, tty.outMu
+		}
+		return reader, writer, new(sync.Mutex)
 	}
+	if tty != nil {
+		return reader, writer, tty.outMu
+	}
+	if hasStdio && stream == stdioStreamStdout {
+		return reader, writer, binding.stdoutMu
+	}
+	return reader, writer, new(sync.Mutex)
 }
 
 // ttyState implements kernel.TTYOperations for a guest console or host terminal.
@@ -154,6 +202,7 @@ type ttyState struct {
 	fgPgrp      int32
 	session     int32
 	rawHost     bool
+	outputOnly  bool
 	lineBuf     []byte
 	readBuf     []byte
 	pendingEOF  bool
@@ -173,20 +222,26 @@ var _ kernel.TTYOperations = (*ttyState)(nil)
 
 func (t *ttyState) afterLoad(ctx context.Context) {
 	t.outMu = new(sync.Mutex)
-	if stdio, ok := RestoreStdioFromContext(ctx); ok {
-		t.in = stdio.Stdin
-		t.out = stdio.Stdout
-		if stdio.RawHost != nil {
-			t.rawHost = *stdio.RawHost
-		}
+	binding, hasStdio := restoreStdioBindingFromContext(ctx)
+	if hasStdio {
+		t.outMu = binding.stdoutMu
+		t.out = binding.stdio.Stdout
 		t.hostErr = nil
 		t.stopped = false
 	}
-	if t.in == nil {
+	if t.outputOnly {
+		t.in = nil
+		t.rawHost = false
 		t.hostEOF = true
-	} else {
-		t.hostEOF = false
+		return
 	}
+	if hasStdio {
+		t.in = binding.stdio.Stdin
+		if binding.stdio.RawHost != nil {
+			t.rawHost = *binding.stdio.RawHost
+		}
+	}
+	t.hostEOF = t.in == nil
 	if c := restoreCollectorFromContext(ctx); c != nil {
 		c.mu.Lock()
 		c.ttys = append(c.ttys, t)
@@ -243,10 +298,10 @@ func (p *stdinPump) afterLoad(ctx context.Context) {
 	}
 }
 
-// stdioDevice implements vfs.Device for one guest standard stream.
+// stdioDevice implements vfs.Device for guest standard streams and /dev/console.
 //
-// Each standard stream lives behind a character device node on a private tmpfs
-// mount so guests can reopen /dev/std* and /proc/self/fd/N cleanly.
+// Standard streams live on a private tmpfs mount so guests can reopen
+// /dev/std* and /proc/self/fd/N. /dev/console registers as char device 5:1.
 //
 // +stateify savable
 type stdioDevice struct {
@@ -262,18 +317,11 @@ type stdioDevice struct {
 var _ vfs.Device = (*stdioDevice)(nil)
 
 func (d *stdioDevice) afterLoad(ctx context.Context) {
-	stdio, hasStdio := RestoreStdioFromContext(ctx)
-	if hasStdio {
-		d.reader, d.writer = resolveStdioStreams(d.stream, d.sharedOutErr, d.tty != nil, stdio)
-	}
-	if d.tty != nil && (d.stream != stdioStreamStderr || d.sharedOutErr || (hasStdio && d.writer == d.tty.out)) {
-		d.mu = d.tty.outMu
-		return
-	}
-	d.mu = new(sync.Mutex)
+	d.reader, d.writer, d.mu = rebindStdioStream(ctx, d.stream, d.sharedOutErr, d.tty)
 }
 
-// stdioFD implements vfs.FileDescriptionImpl for one open guest standard stream.
+// stdioFD implements vfs.FileDescriptionImpl for guest standard streams,
+// /dev/console, and /dev/tty.
 //
 // +stateify savable
 type stdioFD struct {
@@ -298,16 +346,17 @@ func (f *stdioFD) afterLoad(ctx context.Context) {
 		f.reader = f.dev.reader
 		f.writer = f.dev.writer
 		f.mu = f.dev.mu
-		return
+	} else {
+		f.reader, f.writer, f.mu = rebindStdioStream(ctx, f.stream, f.sharedOutErr, f.tty)
 	}
-	if stdio, ok := RestoreStdioFromContext(ctx); ok {
-		f.reader, f.writer = resolveStdioStreams(f.stream, f.sharedOutErr, f.tty != nil, stdio)
+	if (f.stream == stdioStreamConsole || f.stream == stdioStreamCTTY) && f.vfsfd.Dentry() != nil {
+		if !f.vfsfd.IsReadable() {
+			f.reader = nil
+		}
+		if !f.vfsfd.IsWritable() {
+			f.writer = nil
+		}
 	}
-	if f.tty != nil && (f.stream != stdioStreamStderr || f.sharedOutErr || f.writer == f.tty.out) {
-		f.mu = f.tty.outMu
-		return
-	}
-	f.mu = new(sync.Mutex)
 }
 
 // guestNetnsCreator creates the loopback network stack of a newly unshared guest network namespace.
