@@ -27,6 +27,9 @@ import (
 
 // SetStatAt implements vfs.FilesystemImpl.SetStatAt.
 func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
+	if err := fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	fs.ws.maybeRefreshMeta(false)
 	fs.lock()
 	d, err := fs.resolveLocked(ctx, rp)

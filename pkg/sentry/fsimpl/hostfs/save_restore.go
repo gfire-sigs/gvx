@@ -211,6 +211,12 @@ func (w *Workspace) stageUnlinkedBacking(src *hostHandle) (string, error) {
 	if w.single != "" {
 		return "", errNotPermitted
 	}
+	// The copy holds data of the guest, and a host process can read it. The
+	// kernel does not run during a checkpoint, and the flusher of a volume
+	// does, so the wait ends with the host flush.
+	if err := w.beforeLateChange(); err != nil {
+		return "", err
+	}
 	info, err := src.fstat(w.host)
 	if err != nil {
 		return "", err

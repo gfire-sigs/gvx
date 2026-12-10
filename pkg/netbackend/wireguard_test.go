@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"z.gfire.dev/gvx/pkg/outputgate"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
@@ -64,6 +65,8 @@ type wgPairOptions struct {
 	keepalive int
 	// noStart leaves the guest unstarted.
 	noStart bool
+	// gate puts the eth0 link of the guest behind an output gate.
+	gate *outputgate.Gate
 }
 
 func newWGPair(t *testing.T, o wgPairOptions) *wgPair {
@@ -103,6 +106,7 @@ func newWGPair(t *testing.T, o wgPairOptions) *wgPair {
 		GuestIPv6:           guestV6,
 		PersistentKeepalive: time.Duration(o.keepalive) * time.Second,
 		Logger:              guestLogs.logger(),
+		Stack:               StackOptions{EgressGate: o.gate},
 	})
 	if err != nil {
 		t.Fatalf("NewWireGuardEndpoint: %v", err)

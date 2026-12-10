@@ -642,7 +642,9 @@ func (i *inode) destroy() {
 	if i.fs.ws != nil {
 		i.fs.ws.watchForget(i)
 		if !i.fs.preserveSavedTmp && i.savedTmpRel != "" && (i.tmp == nil || !i.tmp.named()) {
-			i.fs.ws.removeEphemeral(i.savedTmpRel)
+			if i.fs.ws.beforeLateChange() == nil {
+				i.fs.ws.removeEphemeral(i.savedTmpRel)
+			}
 		}
 	}
 	i.data.release()

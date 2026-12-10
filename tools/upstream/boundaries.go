@@ -216,7 +216,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "pkg/outputgate", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
 	},
 	{
@@ -295,7 +295,7 @@ var boundaryRules = []importRule{
 		pkg:               "pkg/netbackend",
 		tier:              Tier1Additive,
 		subtree:           true,
-		allowed:           []string{"pkg/state", "pkg/tcpip/*"},
+		allowed:           []string{"pkg/outputgate", "pkg/state", "pkg/tcpip/*"},
 		forbidden:         append([]string{pkgSentryAll, "pkg/gvx/*", "pkg/oci/*", "pkg/hostlockdown/*"}, runtimeOuterBans...),
 		forbiddenExcept:   []string{"pkg/gvx/tuning"},
 		forbiddenLiterals: []string{winHvDLL},
@@ -314,6 +314,14 @@ var boundaryRules = []importRule{
 		tier:      Tier1Additive,
 		subtree:   true,
 		allowed:   []string{"pkg/atomicbitops", "pkg/state", "pkg/tcpip/*"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
+		// The output gate uses only the standard library, so every layer can
+		// import it.
+		pkg:       "pkg/outputgate",
+		tier:      Tier1Additive,
+		subtree:   true,
 		forbidden: lowLevelTier2Bans,
 	},
 	{
@@ -349,7 +357,7 @@ var boundaryRules = []importRule{
 		pkg:       "pkg/sentry/fsimpl/ext4lite",
 		tier:      Tier1Additive,
 		subtree:   true,
-		allowed:   []string{"pkg/sentry/vfs", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/fsutilx", "pkg/state", "pkg/abi/linux", "pkg/fd", "golang.org/x/sys/*"},
+		allowed:   []string{"pkg/sentry/vfs", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/fsutilx", "pkg/state", "pkg/abi/linux", "pkg/fd", "golang.org/x/sys/*", "internal/hosttrace"},
 		forbidden: append([]string{"pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -463,6 +471,14 @@ var boundaryRules = []importRule{
 		subtree:         true,
 		forbidden:       []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 		forbiddenExcept: []string{"internal/testelf/*"},
+	},
+	{
+		// The record of host file calls for the crash recovery tests. It
+		// uses only the standard library. ext4lite reports the calls of a
+		// volume file to it, and no production code starts a record.
+		pkg:       "internal/hosttrace",
+		tier:      Tier1Additive,
+		forbidden: []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 	},
 	{
 		pkg:       "internal/testimage",
@@ -1091,6 +1107,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/socket/netlink/genetlink/wireguard", "pkg/sentry/vfs"}, "pkg/memutil", "unit tests allocate backing memory for pgalloc.MemoryFile"},
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/rpcfs", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs"}, "pkg/sentry/uniqueid", "vfs.Init in unit tests requires uniqueid.Provider on context"},
+	{[]string{"pkg/sentry/fsimpl/ext4lite"}, "pkg/outputgate", "a unit test connects the output gate of a sandbox to the flusher of a volume"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs"}, "pkg/sentry/kernel/auth", "VFS unit tests pass auth.Credentials to OpenAt and MkdirAt"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs"}, "pkg/usermem", "cgroup2fs VFS unit tests read and write controller files via usermem"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs"}, "pkg/sentry/fsimpl/tmpfs", "VFS unit tests mount tmpfs for a minimal init ELF or propagation mount tree"},

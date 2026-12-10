@@ -40,6 +40,9 @@ func newOwner(parent *inode, creds *auth.Credentials) (auth.KUID, auth.KGID, boo
 // Preconditions: !rp.Done() and rp.ShouldFollowSymlink() is false for the last
 // component.
 func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir bool, create func(parent *dentry, name, rel string) error) error {
+	if err := fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	fs.lock()
 	defer fs.unlock(ctx)
 	parent, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
@@ -174,6 +177,9 @@ func isAncestorLocked(anc, d *dentry) bool {
 
 // RenameAt implements vfs.FilesystemImpl.RenameAt.
 func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldParentVD vfs.VirtualDentry, oldName string, opts vfs.RenameOptions) error {
+	if err := fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	fs.lock()
 	defer fs.unlock(ctx)
 	newParent, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
@@ -379,6 +385,9 @@ func (fs *filesystem) rewritePathLocked(d *dentry, rel string) {
 
 // RmdirAt implements vfs.FilesystemImpl.RmdirAt.
 func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error {
+	if err := fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	fs.lock()
 	defer fs.unlock(ctx)
 	parent, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
@@ -435,6 +444,9 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 // UnlinkAt implements vfs.FilesystemImpl.UnlinkAt. The host removes the name
 // at once, even while file descriptions keep the file open.
 func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error {
+	if err := fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	fs.lock()
 	defer fs.unlock(ctx)
 	parent, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
