@@ -964,12 +964,15 @@ func (s *Sandbox) setupKernelStdio(ctx context.Context, sctx gvcontext.Context, 
 		}
 	}
 
+	// The guest writes through the output gate. The terminal calls below use
+	// the host streams of the configuration.
+	stdout, stderr := s.gatedStdio()
 	var tty *ttyState
 	if s.cfg.TTY || isHostTerminalReader(s.cfg.Stdin) {
 		restoreTerm, rawHost := enterHostRawMode(s.cfg.Stdin, s.cfg.Stdout)
 		cleanups = append(cleanups, restoreTerm)
 		rows, cols, _ := hostTerminalSize(s.cfg.Stdin, s.cfg.Stdout)
-		tty = newTTYState(s.cfg.Stdin, s.cfg.Stdout, rawHost, rows, cols)
+		tty = newTTYState(s.cfg.Stdin, stdout, rawHost, rows, cols)
 		stopWinch := watchHostWinch(ctx, s.cfg.Stdin, s.cfg.Stdout, func(r, c uint16) {
 			tty.deliverWinsize(linux.Winsize{Row: r, Col: c})
 		})
@@ -985,7 +988,7 @@ func (s *Sandbox) setupKernelStdio(ctx context.Context, sctx gvcontext.Context, 
 		cleanups = append(cleanups, removePump, pump.stop)
 	}
 
-	stdio, err := openStdioFDs(sctx, vfsObj, creds, s.cfg.Stdin, s.cfg.Stdout, s.cfg.Stderr, tty, pump)
+	stdio, err := openStdioFDs(sctx, vfsObj, creds, s.cfg.Stdin, stdout, stderr, tty, pump)
 	if err != nil {
 		runCleanup()
 		return nil, nil, err

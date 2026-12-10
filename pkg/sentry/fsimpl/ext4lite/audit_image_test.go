@@ -240,14 +240,14 @@ func (f *auFile) Sync() error {
 }
 
 // Barrier implements hostBarrier.
-func (f *auFile) Barrier() error {
+func (f *auFile) Barrier() (flushed bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.check(auBarrier); err != nil {
-		return err
+		return false, err
 	}
 	f.log = append(f.log, auOp{kind: auBarrier})
-	return nil
+	return false, nil
 }
 
 func (f *auFile) Size() (int64, error) {
