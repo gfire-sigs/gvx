@@ -680,6 +680,12 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
+		pkg:       "pkg/tcpip/link/tun",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/buffer", "pkg/context", "pkg/errors/linuxerr", "pkg/state", "pkg/tcpip/*"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
 		pkg:       "pkg/tcpip/link/veth",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/state", "pkg/sync", "pkg/tcpip/*"},
@@ -732,6 +738,12 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/devices/nvproxy/nvconf",
 		tier:      Tier2Sibling,
+		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/devices/tundev",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux", "pkg/buffer", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/kernel", "pkg/sentry/vfs", "pkg/tcpip/*", "pkg/usermem"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{

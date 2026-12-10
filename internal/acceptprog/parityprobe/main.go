@@ -192,6 +192,7 @@ func runChecks() {
 		{"cgroup2-k3s-control-files", checkCgroup2K3sControlFiles},
 		{"netlink-rule-groups", checkNetlinkRuleGroups},
 		{"inotify-small-read", checkInotifySmallRead},
+		{"tun-vnet-hdr", checkTunVnetHdr},
 	}
 	for _, c := range checks {
 		if err := c.fn(); err != nil {

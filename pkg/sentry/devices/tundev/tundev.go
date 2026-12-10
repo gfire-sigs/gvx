@@ -19,7 +19,6 @@ import (
 	"io"
 	"time"
 
-	"z.gfire.dev/gvx/internal/xsys/unix"
 	"golang.org/x/time/rate"
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/buffer"
@@ -105,6 +104,7 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 			if warnRateLimiter.Allow() {
 				ctx.Warningf("Unsupported tun flags: %x", linuxFlags)
 			}
+			return 0, err
 		}
 		req.IFName[len(req.IFName)-1] = 0
 		if err := fd.device.SetIff(ctx, stack.Stack, req.Name(), flags); err != nil {
@@ -119,6 +119,9 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 		return 0, fd.device.SetPersistent(v != 0)
 
 	case linux.TUNGETIFF:
+		if !fd.device.Attached() {
+			return 0, linuxerr.EBADFD
+		}
 		var req linux.IFReq
 		req.SetName(fd.device.Name())
 		hostarch.ByteOrder.PutUint16(req.Data[:], netstack.TUNFlagsToLinux(fd.device.Flags()))
@@ -126,7 +129,7 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 		return 0, err
 
 	default:
-		return 0, linuxerr.ENOTTY
+		return fd.ioctlVnet(t, request, args)
 	}
 }
 
@@ -142,19 +145,20 @@ func (fd *tunFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *tunFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	data, err := fd.device.Read()
+	data, err := fd.device.ReadWithLimit(dst.NumBytes())
 	if err != nil {
 		return 0, err
 	}
+	if data == nil {
+		return 0, nil
+	}
 	defer data.Release()
 
-	size := data.Size()
-	n, err := io.CopyN(dst.Writer(ctx), data, dst.NumBytes())
-	if n > 0 && n < int64(size) {
-		// Not an error for partial copying. Packet truncated.
-		err = nil
+	n, err := dst.CopyOut(ctx, data.AsSlice())
+	if err != nil {
+		return 0, err
 	}
-	return int64(n), err
+	return int64(n), nil
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
@@ -164,15 +168,15 @@ func (fd *tunFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
-	if src.NumBytes() == 0 {
-		return 0, unix.EINVAL
-	}
 	mtu, err := fd.device.MTU()
 	if err != nil {
 		return 0, err
 	}
-	if int64(mtu) < src.NumBytes() {
-		return 0, unix.EMSGSIZE
+	if src.NumBytes() == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if fd.device.MaxWriteSize(mtu) < src.NumBytes() {
+		return 0, linuxerr.EMSGSIZE
 	}
 	data := buffer.NewView(int(src.NumBytes()))
 	defer data.Release()

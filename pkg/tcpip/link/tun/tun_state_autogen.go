@@ -18,6 +18,7 @@ func (d *Device) StateFields() []string {
 		"endpoint",
 		"notifyHandle",
 		"flags",
+		"vnetHdrSize",
 	}
 }
 
@@ -30,6 +31,7 @@ func (d *Device) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &d.endpoint)
 	stateSinkObject.Save(2, &d.notifyHandle)
 	stateSinkObject.Save(3, &d.flags)
+	stateSinkObject.SaveInt32(4, &d.vnetHdrSize)
 }
 
 func (d *Device) afterLoad(context.Context) {}
@@ -40,6 +42,7 @@ func (d *Device) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(1, &d.endpoint)
 	stateSourceObject.Load(2, &d.notifyHandle)
 	stateSourceObject.Load(3, &d.flags)
+	stateSourceObject.LoadInt32(4, &d.vnetHdrSize)
 }
 
 func (f *Flags) StateTypeName() string {
@@ -52,6 +55,7 @@ func (f *Flags) StateFields() []string {
 		"TAP",
 		"NoPacketInfo",
 		"Exclusive",
+		"VnetHdr",
 	}
 }
 
@@ -64,6 +68,7 @@ func (f *Flags) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(1, &f.TAP)
 	stateSinkObject.SaveBool(2, &f.NoPacketInfo)
 	stateSinkObject.SaveBool(3, &f.Exclusive)
+	stateSinkObject.SaveBool(4, &f.VnetHdr)
 }
 
 func (f *Flags) afterLoad(context.Context) {}
@@ -74,6 +79,7 @@ func (f *Flags) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadBool(1, &f.TAP)
 	stateSourceObject.LoadBool(2, &f.NoPacketInfo)
 	stateSourceObject.LoadBool(3, &f.Exclusive)
+	stateSourceObject.LoadBool(4, &f.VnetHdr)
 }
 
 func (e *tunEndpoint) StateTypeName() string {
