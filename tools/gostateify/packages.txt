@@ -40,6 +40,7 @@ pkg/sentry/syscalls/linux tier2
 pkg/sentry/uniqueid
 pkg/sentry/vfs tier2
 pkg/tcpip
+pkg/tcpip/link/tun
 pkg/tcpip/link/vxlan
 pkg/tcpip/network/ipv4
 pkg/tcpip/stack

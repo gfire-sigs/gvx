@@ -61,6 +61,12 @@ type Device struct {
 	//
 	// +checklocks:mu
 	flags Flags
+
+	// vnetHdrSize is the virtio_net_hdr size configured by TUNSETVNETHDRSZ
+	// (0 defaults to header.VirtioNetHeaderSize).
+	//
+	// +checklocks:mu
+	vnetHdrSize int32
 }
 
 // Flags set properties of a Device
@@ -71,6 +77,7 @@ type Flags struct {
 	TAP          bool
 	NoPacketInfo bool
 	Exclusive    bool
+	VnetHdr      bool
 }
 
 // SetPersistent sets whether the attached interface persists without open files.
@@ -156,6 +163,9 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 					// Not a NIC created by tun device.
 					return nil, linuxerr.EOPNOTSUPP
 				}
+				if endpoint.isTap != flags.TAP {
+					return nil, linuxerr.EINVAL
+				}
 				if !endpoint.TryIncRef() {
 					// Race detected: NIC got deleted in between.
 					continue
@@ -227,12 +237,16 @@ func (d *Device) Write(data *buffer.View) (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	flags := d.flags
+	vnetHdrSize := int(d.effectiveVnetHdrSizeLocked())
 	d.mu.RUnlock()
 	if endpoint == nil {
 		return 0, linuxerr.EBADFD
 	}
 	if !endpoint.IsAttached() {
 		return 0, linuxerr.EIO
+	}
+	if flags.VnetHdr {
+		return writeVnet(endpoint, flags, vnetHdrSize, data)
 	}
 
 	dataLen := int64(data.Size())
@@ -302,21 +316,7 @@ func (d *Device) Write(data *buffer.View) (int64, error) {
 //
 // +checklocksexclude:d.mu
 func (d *Device) Read() (*buffer.View, error) {
-	d.mu.RLock()
-	endpoint := d.endpoint
-	noPacketInfo := d.flags.NoPacketInfo
-	d.mu.RUnlock()
-	if endpoint == nil {
-		return nil, linuxerr.EBADFD
-	}
-
-	pkt := endpoint.Read()
-	if pkt == nil {
-		return nil, linuxerr.ErrWouldBlock
-	}
-	v := encodePkt(pkt, noPacketInfo)
-	pkt.DecRef()
-	return v, nil
+	return d.readUnlimited()
 }
 
 // encodePkt encodes packet for fd side.
