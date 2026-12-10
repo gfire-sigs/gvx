@@ -17,13 +17,14 @@ package tundev
 import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/marshal/primitive"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
 
-// This file implements TUNGETFEATURES, TUNGETVNETHDRSZ, TUNSETVNETHDRSZ, and
-// TUNSETOFFLOAD ioctls for /dev/net/tun.
+// This file implements TUNGETFEATURES, TUNGETVNETHDRSZ, TUNSETVNETHDRSZ,
+// TUNSETOFFLOAD, and TUNSETQUEUE ioctls for /dev/net/tun.
 
 // validateTunOffload validates TUNSETOFFLOAD bits matching Linux
 // drivers/net/tun.c:set_offload() for CSUM, TSO4, TSO6, TSO_ECN, and
@@ -42,13 +43,13 @@ func validateTunOffload(arg uint64) error {
 	return nil
 }
 
-// ioctlVnet services TUNGETFEATURES, TUNGETVNETHDRSZ, TUNSETVNETHDRSZ, and
-// TUNSETOFFLOAD ioctls for /dev/net/tun.
+// ioctlVnet services TUNGETFEATURES, TUNGETVNETHDRSZ, TUNSETVNETHDRSZ,
+// TUNSETOFFLOAD, and TUNSETQUEUE ioctls for /dev/net/tun.
 func (fd *tunFD) ioctlVnet(t *kernel.Task, request uint32, args arch.SyscallArguments) (uintptr, error) {
 	data := args[2].Pointer()
 	switch request {
 	case linux.TUNGETFEATURES:
-		features := primitive.Uint32(linux.IFF_TUN | linux.IFF_TAP | linux.IFF_NO_PI | linux.IFF_ONE_QUEUE | linux.IFF_VNET_HDR)
+		features := primitive.Uint32(linux.IFF_TUN | linux.IFF_TAP | linux.IFF_NO_PI | linux.IFF_ONE_QUEUE | linux.IFF_VNET_HDR | linux.IFF_MULTI_QUEUE)
 		_, err := features.CopyOut(t, data)
 		return 0, err
 
@@ -78,7 +79,31 @@ func (fd *tunFD) ioctlVnet(t *kernel.Task, request uint32, args arch.SyscallArgu
 		// TUNSETOFFLOAD passes its offload mask by value, not by pointer.
 		return 0, validateTunOffload(args[2].Uint64())
 
+	case linux.TUNSETQUEUE:
+		var req linux.IFReq
+		if _, err := req.CopyIn(t, data); err != nil {
+			return 0, err
+		}
+		op, err := parseTunSetQueueFlag(hostarch.ByteOrder.Uint16(req.Data[:]))
+		if err != nil {
+			return 0, err
+		}
+		if op == linux.IFF_ATTACH_QUEUE {
+			return 0, fd.device.AttachQueue()
+		}
+		return 0, fd.device.DetachQueue()
+
 	default:
 		return 0, linuxerr.ENOTTY
 	}
+}
+
+// parseTunSetQueueFlag extracts IFF_ATTACH_QUEUE or IFF_DETACH_QUEUE from
+// TUNSETQUEUE ifreq flags, rejecting neither or both with EINVAL.
+func parseTunSetQueueFlag(flags uint16) (uint16, error) {
+	op := flags & (linux.IFF_ATTACH_QUEUE | linux.IFF_DETACH_QUEUE)
+	if op != linux.IFF_ATTACH_QUEUE && op != linux.IFF_DETACH_QUEUE {
+		return 0, linuxerr.EINVAL
+	}
+	return op, nil
 }

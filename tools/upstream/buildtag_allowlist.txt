@@ -477,9 +477,10 @@ seam pkg/state/graph_typecache_unsafe.go
 # with EINVAL, matching Linux inotify_read() for blocking and non-blocking reads.
 seam pkg/sentry/vfs/inotify.go
 
-# Content seams: /dev/net/tun supports IFF_VNET_HDR, TUNGETFEATURES, TUNGETVNETHDRSZ,
-# TUNSETVNETHDRSZ, TUNSETOFFLOAD, partial checksum completion, and TCP GSO in software
-# (pkg/tcpip/link/tun/vnet_xplat.go, pkg/sentry/devices/tundev/vnet_xplat.go).
+# Content seams: /dev/net/tun supports IFF_VNET_HDR, IFF_MULTI_QUEUE, TUNGETFEATURES,
+# TUNGETVNETHDRSZ, TUNSETVNETHDRSZ, TUNSETOFFLOAD, TUNSETQUEUE, partial checksum
+# completion, and TCP GSO in software (pkg/tcpip/link/tun/{vnet,mq}_xplat.go,
+# pkg/sentry/devices/tundev/vnet_xplat.go).
 seam pkg/sentry/devices/tundev/tundev.go
 seam pkg/sentry/socket/netstack/tun.go
 seam pkg/tcpip/link/tun/device.go

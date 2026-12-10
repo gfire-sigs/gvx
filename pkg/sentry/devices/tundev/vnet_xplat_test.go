@@ -131,3 +131,21 @@ func TestTunFDReadWriteSemantics(t *testing.T) {
 		t.Fatalf("Write(oversized) = %v, want EMSGSIZE", err)
 	}
 }
+
+func TestParseTunSetQueueFlag(t *testing.T) {
+	if op, err := parseTunSetQueueFlag(linux.IFF_ATTACH_QUEUE); err != nil || op != linux.IFF_ATTACH_QUEUE {
+		t.Fatalf("parseTunSetQueueFlag(IFF_ATTACH_QUEUE) = (%#x, %v), want (%#x, nil)", op, err, linux.IFF_ATTACH_QUEUE)
+	}
+	if op, err := parseTunSetQueueFlag(linux.IFF_DETACH_QUEUE); err != nil || op != linux.IFF_DETACH_QUEUE {
+		t.Fatalf("parseTunSetQueueFlag(IFF_DETACH_QUEUE) = (%#x, %v), want (%#x, nil)", op, err, linux.IFF_DETACH_QUEUE)
+	}
+	// Callers that reuse an ifreq from TUNGETIFF can OR IFF_DETACH_QUEUE onto existing flags.
+	if op, err := parseTunSetQueueFlag(linux.IFF_TUN | linux.IFF_NO_PI | linux.IFF_MULTI_QUEUE | linux.IFF_DETACH_QUEUE); err != nil || op != linux.IFF_DETACH_QUEUE {
+		t.Fatalf("parseTunSetQueueFlag(combined detach) = (%#x, %v), want (%#x, nil)", op, err, linux.IFF_DETACH_QUEUE)
+	}
+	for _, bad := range []uint16{0, linux.IFF_TUN, linux.IFF_ATTACH_QUEUE | linux.IFF_DETACH_QUEUE} {
+		if _, err := parseTunSetQueueFlag(bad); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("parseTunSetQueueFlag(%#x) = %v, want EINVAL", bad, err)
+		}
+	}
+}

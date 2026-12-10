@@ -79,21 +79,21 @@ func parseVirtioNetHdr(b []byte) header.VirtioNetHeaderFields {
 	}
 }
 
-// Attached reports whether d is bound to a network interface via SetIff.
+// Attached reports whether d is attached to an active network interface queue.
 //
 // +checklocksexclude:d.mu
 func (d *Device) Attached() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return d.endpoint != nil
+	return d.endpoint != nil && !d.endpoint.isClosed()
 }
 
-// +checklocksread:d.mu
-func (d *Device) effectiveVnetHdrSizeLocked() int32 {
-	if d.vnetHdrSize < header.VirtioNetHeaderSize {
+func (e *tunEndpoint) effectiveVnetHdrSize() int32 {
+	sz := e.vnetHdrSize.Load()
+	if sz < header.VirtioNetHeaderSize {
 		return header.VirtioNetHeaderSize
 	}
-	return d.vnetHdrSize
+	return sz
 }
 
 // VnetHdrSize returns the configured virtio_net_hdr length in bytes.
@@ -101,11 +101,12 @@ func (d *Device) effectiveVnetHdrSizeLocked() int32 {
 // +checklocksexclude:d.mu
 func (d *Device) VnetHdrSize() (int32, error) {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if d.endpoint == nil {
+	endpoint := d.endpoint
+	d.mu.RUnlock()
+	if endpoint == nil || endpoint.isClosed() {
 		return 0, linuxerr.EBADFD
 	}
-	return d.effectiveVnetHdrSizeLocked(), nil
+	return endpoint.effectiveVnetHdrSize(), nil
 }
 
 // SetVnetHdrSize updates the virtio_net_hdr length for TUNSETVNETHDRSZ.
@@ -114,13 +115,13 @@ func (d *Device) VnetHdrSize() (int32, error) {
 func (d *Device) SetVnetHdrSize(sz int32) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.endpoint == nil {
+	if d.endpoint == nil || d.endpoint.isClosed() {
 		return linuxerr.EBADFD
 	}
 	if sz < header.VirtioNetHeaderSize || sz > maxVnetHdrSize {
 		return linuxerr.EINVAL
 	}
-	d.vnetHdrSize = sz
+	d.endpoint.vnetHdrSize.Store(sz)
 	return nil
 }
 
@@ -139,16 +140,19 @@ func (d *Device) ReadWithLimit(maxBytes int64) (*buffer.View, error) {
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	vnetHdr := d.flags.VnetHdr
-	vnetHdrSize := int(d.effectiveVnetHdrSizeLocked())
 	d.mu.RUnlock()
-	if endpoint == nil {
+	if endpoint == nil || endpoint.isClosed() {
 		return nil, linuxerr.EBADFD
 	}
+	vnetHdrSize := int(endpoint.effectiveVnetHdrSize())
 	if maxBytes == 0 {
 		return nil, nil
 	}
 	pkt := endpoint.Read()
 	if pkt == nil {
+		if endpoint.isClosed() {
+			return nil, linuxerr.EBADFD
+		}
 		return nil, linuxerr.ErrWouldBlock
 	}
 	var minRead int64
@@ -178,9 +182,14 @@ func (d *Device) ReadWithLimit(maxBytes int64) (*buffer.View, error) {
 // +checklocksexclude:d.mu
 func (d *Device) MaxWriteSize(mtu uint32) int64 {
 	d.mu.RLock()
+	endpoint := d.endpoint
 	flags := d.flags
-	vnetHdrSize := d.effectiveVnetHdrSizeLocked()
 	d.mu.RUnlock()
+
+	vnetHdrSize := int32(header.VirtioNetHeaderSize)
+	if endpoint != nil {
+		vnetHdrSize = endpoint.effectiveVnetHdrSize()
+	}
 
 	var extra int64
 	if !flags.NoPacketInfo {

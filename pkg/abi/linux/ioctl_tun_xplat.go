@@ -23,11 +23,15 @@ var (
 	TUNSETOFFLOAD   = IOW('T', 208, 4)
 	TUNGETVNETHDRSZ = IOR('T', 215, 4)
 	TUNSETVNETHDRSZ = IOW('T', 216, 4)
+	TUNSETQUEUE     = IOW('T', 217, 4)
 )
 
-// Feature flags and offload bits from uapi/linux/if_tun.h.
+// TUN flags and offload bits from uapi/linux/if_tun.h.
 const (
-	IFF_VNET_HDR = 0x4000
+	IFF_MULTI_QUEUE  = 0x0100
+	IFF_ATTACH_QUEUE = 0x0200
+	IFF_DETACH_QUEUE = 0x0400
+	IFF_VNET_HDR     = 0x4000
 
 	TUN_F_CSUM    = 0x01
 	TUN_F_TSO4    = 0x02

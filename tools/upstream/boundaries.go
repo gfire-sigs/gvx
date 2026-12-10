@@ -682,7 +682,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/tcpip/link/tun",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/buffer", "pkg/context", "pkg/errors/linuxerr", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/atomicbitops", "pkg/buffer", "pkg/context", "pkg/errors/linuxerr", "pkg/state", "pkg/tcpip/*", "pkg/waiter"},
 		forbidden: lowLevelTier2Bans,
 	},
 	{

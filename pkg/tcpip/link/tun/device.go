@@ -17,6 +17,7 @@ package tun
 import (
 	"fmt"
 
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/buffer"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -54,6 +55,10 @@ type Device struct {
 	mu deviceRWMutex `state:"nosave"`
 	// +checklocks:mu
 	endpoint *tunEndpoint
+	// detached holds the endpoint while detached by TUNSETQUEUE(IFF_DETACH_QUEUE).
+	//
+	// +checklocks:mu
+	detached *tunEndpoint
 	// +checklocks:mu
 	notifyHandle *channel.NotificationHandle
 
@@ -61,12 +66,6 @@ type Device struct {
 	//
 	// +checklocks:mu
 	flags Flags
-
-	// vnetHdrSize is the virtio_net_hdr size configured by TUNSETVNETHDRSZ
-	// (0 defaults to header.VirtioNetHeaderSize).
-	//
-	// +checklocks:mu
-	vnetHdrSize int32
 }
 
 // Flags set properties of a Device
@@ -78,6 +77,7 @@ type Flags struct {
 	NoPacketInfo bool
 	Exclusive    bool
 	VnetHdr      bool
+	MultiQueue   bool
 }
 
 // SetPersistent sets whether the attached interface persists without open files.
@@ -99,32 +99,30 @@ func (d *Device) SetPersistent(v bool) error {
 //
 // +checklocksexclude:d.mu
 func (d *Device) Release(ctx context.Context) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	// Decrease refcount if there is an endpoint associated with this file.
-	if d.endpoint != nil {
-		d.endpoint.Drain()
-		d.endpoint.RemoveNotify(d.notifyHandle)
-		d.endpoint.DecRef(ctx)
-		d.endpoint = nil
-	}
+	d.releaseEndpoint(ctx)
 }
 
 // SetIff services TUNSETIFF ioctl(2) request.
 //
 // +checklocksexclude:d.mu
 func (d *Device) SetIff(ctx context.Context, s *stack.Stack, name string, flags Flags) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	_, err := d.SetIffWithName(ctx, s, name, flags)
+	return err
+}
 
-	if d.endpoint != nil {
-		return linuxerr.EINVAL
+// +checklocksexclude:d.mu
+func (d *Device) setIff(ctx context.Context, s *stack.Stack, name string, flags Flags) (string, error) {
+	d.mu.Lock()
+
+	if d.endpoint != nil || d.detached != nil {
+		d.mu.Unlock()
+		return "", linuxerr.EINVAL
 	}
 
 	// Input validation.
 	if (flags.TAP && flags.TUN) || (!flags.TAP && !flags.TUN) {
-		return linuxerr.EINVAL
+		d.mu.Unlock()
+		return "", linuxerr.EINVAL
 	}
 
 	prefix := "tun"
@@ -137,18 +135,33 @@ func (d *Device) SetIff(ctx context.Context, s *stack.Stack, name string, flags 
 		linkCaps |= stack.CapabilityResolutionRequired
 	}
 
-	endpoint, err := attachOrCreateNIC(ctx, s, name, prefix, linkCaps, flags)
+	endpoint, err := attachOrCreateNIC(ctx, s, name, prefix, linkCaps, flags, d)
 	if err != nil {
-		return err
+		d.mu.Unlock()
+		return "", err
 	}
 
 	d.endpoint = endpoint
 	d.notifyHandle = d.endpoint.AddNotify(d)
 	d.flags = flags
-	return nil
+	assignedName := endpoint.name
+	hasQueued := endpoint.NumQueued() > 0
+	closed := endpoint.isClosed()
+	d.mu.Unlock()
+
+	if closed {
+		d.Notify(waiter.EventErr | waiter.EventHUp)
+	} else {
+		events := waiter.WritableEvents
+		if hasQueued {
+			events |= waiter.ReadableEvents
+		}
+		d.Notify(events)
+	}
+	return assignedName, nil
 }
 
-func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string, linkCaps stack.LinkEndpointCapabilities, flags Flags) (*tunEndpoint, error) {
+func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string, linkCaps stack.LinkEndpointCapabilities, flags Flags, dev *Device) (*tunEndpoint, error) {
 	for {
 		// 1. Try to attach to an existing NIC.
 		if name != "" && !flags.Exclusive {
@@ -163,11 +176,13 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 					// Not a NIC created by tun device.
 					return nil, linuxerr.EOPNOTSUPP
 				}
-				if endpoint.isTap != flags.TAP {
-					return nil, linuxerr.EINVAL
+				attached, err := attachExistingNIC(endpoint, flags, dev)
+				if err != nil {
+					return nil, err
 				}
-				if !endpoint.TryIncRef() {
+				if !attached {
 					// Race detected: NIC got deleted in between.
+					yieldForNICRemoval()
 					continue
 				}
 				return endpoint, nil
@@ -177,10 +192,13 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 		// 2. Creating a new NIC.
 		id := s.NextNICID()
 		endpoint := &tunEndpoint{
-			Endpoint: channel.New(defaultDevOutQueueLen, defaultDevMtu, ""),
-			name:     name,
-			isTap:    prefix == "tap",
+			Endpoint:   channel.New(defaultDevOutQueueLen, defaultDevMtu, ""),
+			name:       name,
+			isTap:      prefix == "tap",
+			multiQueue: flags.MultiQueue,
+			devices:    []*Device{dev},
 		}
+		endpoint.numQueues.Store(1)
 		endpoint.InitRefs()
 		endpoint.Endpoint.LinkEPCapabilities = linkCaps
 		if endpoint.name == "" {
@@ -201,14 +219,15 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 		case nil:
 			return endpoint, nil
 		case *tcpip.ErrDuplicateNICID:
-			endpoint.DecRef(ctx)
+			endpoint.clearDevicesAndDecRef(ctx)
 			if !flags.Exclusive {
 				// Race detected: A NIC has been created in between.
+				yieldForNICRemoval()
 				continue
 			}
 			return nil, linuxerr.EEXIST
 		default:
-			endpoint.DecRef(ctx)
+			endpoint.clearDevicesAndDecRef(ctx)
 			return nil, linuxerr.EINVAL
 		}
 	}
@@ -221,10 +240,13 @@ func (d *Device) MTU() (uint32, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	d.mu.RUnlock()
-	if endpoint == nil {
+	if endpoint == nil || endpoint.isClosed() {
 		return 0, linuxerr.EBADFD
 	}
 	if !endpoint.IsAttached() {
+		if endpoint.isClosed() {
+			return 0, linuxerr.EBADFD
+		}
 		return 0, linuxerr.EIO
 	}
 	return endpoint.MTU(), nil
@@ -237,12 +259,15 @@ func (d *Device) Write(data *buffer.View) (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	flags := d.flags
-	vnetHdrSize := int(d.effectiveVnetHdrSizeLocked())
 	d.mu.RUnlock()
-	if endpoint == nil {
+	if endpoint == nil || endpoint.isClosed() {
 		return 0, linuxerr.EBADFD
 	}
+	vnetHdrSize := int(endpoint.effectiveVnetHdrSize())
 	if !endpoint.IsAttached() {
+		if endpoint.isClosed() {
+			return 0, linuxerr.EBADFD
+		}
 		return 0, linuxerr.EIO
 	}
 	if flags.VnetHdr {
@@ -348,7 +373,7 @@ func encodePkt(pkt *stack.PacketBuffer, noPacketInfo bool) *buffer.View {
 func (d *Device) Name() string {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if d.endpoint != nil {
+	if d.endpoint != nil && !d.endpoint.isClosed() {
 		return d.endpoint.name
 	}
 	return ""
@@ -367,15 +392,7 @@ func (d *Device) Flags() Flags {
 //
 // +checklocksexclude:d.mu
 func (d *Device) Readiness(mask waiter.EventMask) waiter.EventMask {
-	if mask&waiter.ReadableEvents != 0 {
-		d.mu.RLock()
-		endpoint := d.endpoint
-		d.mu.RUnlock()
-		if endpoint != nil && endpoint.NumQueued() == 0 {
-			mask &= ^waiter.ReadableEvents
-		}
-	}
-	return mask & (waiter.ReadableEvents | waiter.WritableEvents)
+	return d.readiness(mask)
 }
 
 // WriteNotify implements channel.Notification.WriteNotify.
@@ -393,24 +410,41 @@ type tunEndpoint struct {
 	tunEndpointRefs
 	*channel.Endpoint
 
-	name  string
-	isTap bool
+	name       string
+	isTap      bool
+	multiQueue bool
+
+	// vnetHdrSize is the shared virtio_net_hdr size configured by
+	// TUNSETVNETHDRSZ (0 defaults to header.VirtioNetHeaderSize).
+	vnetHdrSize atomicbitops.Int32
+	// numQueues is the active attached queue count, mutated under mu and
+	// read lock-free in WritePackets.
+	numQueues atomicbitops.Int32
+	// closed records whether Close has run, written under mu and read lock-free.
+	closed atomicbitops.Bool
 
 	mu endpointMutex `state:"nosave"`
 	// +checklocks:mu
 	onCloseAction func() `state:"nosave"`
+	// +checklocks:mu
+	devices []*Device
+	// +checklocks:mu
+	numDisabled int
 	// The endpoint owns a reference while persistent is true.
 	//
 	// +checklocks:mu
 	persistent bool
+	// dying marks a non-persistent endpoint whose final file references have
+	// been dropped so concurrent SetIff calls cannot resurrect it before Close.
+	//
 	// +checklocks:mu
-	closed bool
+	dying bool `state:"nosave"`
 }
 
 // +checklocksexclude:e.mu
 func (e *tunEndpoint) setPersistent(v bool) error {
 	e.mu.Lock()
-	if e.closed {
+	if e.closed.Load() {
 		e.mu.Unlock()
 		return linuxerr.EBADFD
 	}
@@ -432,11 +466,13 @@ func (e *tunEndpoint) setPersistent(v bool) error {
 // +checklocksexclude:e.mu
 func (e *tunEndpoint) Close() {
 	e.mu.Lock()
-	if e.closed {
+	if e.closed.Load() {
 		e.mu.Unlock()
 		return
 	}
-	e.closed = true
+	e.closed.Store(true)
+	devs := e.devices
+	e.devices = nil
 	decref := e.persistent
 	e.persistent = false
 	action := e.onCloseAction
@@ -449,6 +485,9 @@ func (e *tunEndpoint) Close() {
 		action()
 	}
 	e.Endpoint.Close()
+	for _, dev := range devs {
+		dev.Notify(waiter.EventErr | waiter.EventHUp)
+	}
 }
 
 // SetOnCloseAction implements stack.LinkEndpoint.

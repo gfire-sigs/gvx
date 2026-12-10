@@ -193,6 +193,7 @@ func runChecks() {
 		{"netlink-rule-groups", checkNetlinkRuleGroups},
 		{"inotify-small-read", checkInotifySmallRead},
 		{"tun-vnet-hdr", checkTunVnetHdr},
+		{"tun-multi-queue", checkTunMultiQueue},
 	}
 	for _, c := range checks {
 		if err := c.fn(); err != nil {
