@@ -143,6 +143,9 @@ func (s *Sandbox) initPortForwarder() error {
 	pf.SetNATPolicy(s.natPolicy)
 	pf.SetGuestTCPDialer(&s.guestTCP)
 	pf.SetGuestUnixDialer(s.dialGuestUnix)
+	if s.extSync != nil {
+		pf.SetOutputGate(&s.extSync.gate)
+	}
 	if !s.cfg.DisableHostLockdown {
 		pf.SetAccept(hostlockdown.AcceptListener)
 	}

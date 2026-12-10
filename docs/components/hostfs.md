@@ -80,6 +80,22 @@ Sockets, FIFOs, and device nodes create empty host placeholders with `.gvx_meta`
 > [!WARNING]
 > Mount `symlinks=host` read-only unless host tools isolate untrusted symbolic links. Combining writable `perms=host` with `symlinks=host` lets a guest plant arbitrary host symbolic links on the shared filesystem.
 
+### 2.7 Change Gate of a Sandbox with an `ExternalSync` Volume
+
+`OpenOptions.ChangeGate` holds each change of the guest to the host directory until the gate lets it pass (`change_gate.go`). A sandbox with a `sync=external` volume sets it, because a host process can read the directory at once ([`../moonshot-external-synchrony.md`](../moonshot-external-synchrony.md), Section 7.4). Without a gate the cost is one nil test in each call.
+
+| Change | Wait |
+| :--- | :--- |
+| A call that changes a name or an attribute | `beforeChange`, before the call takes a lock. A signal ends it. |
+| The data of `write` and `pwrite` | `gatedWrite` copies at most 256 KiB, waits, and writes the copy. |
+| Dirty chunks of a mapping | `flushGatedLocked` copies at most 16 chunks, waits without a task, and writes the copy. |
+| The hidden host file of an `O_TMPFILE` file | `beforeLateChange`, when the inode ends. |
+| The copy of a file without a name at a checkpoint | `beforeLateChange`, before `stageUnlinkedBacking` writes the hidden host file. |
+
+A read has no gate of its own. A read of a range with dirty chunks writes them first, through the wait of the third row. The host can set the access time of a file that the guest reads, and the gate does not hold that. `.gvx_meta` has no gate, because it holds only the results of calls that passed.
+
+The waits of the last three rows hold locks of `hostfs`, and the wait of the dirty chunks also holds locks of a memory manager. They are safe because the flusher of an `ext4lite` volume takes no lock that a guest thread holds across a wait ([`ext4lite.md`](ext4lite.md)).
+
 ---
 
 ## 3. Component Limits
@@ -100,6 +116,7 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | `hostfs.go`, `workspace_*.go`, `vfs*.go`, `dirpin.go`, `handle_open.go`, `handle_registry.go` | VFS2 filesystem, pinned directory handle cache, lookup cache, Windows handle registry. |
 | `inode_*.go`, `openat_*.go`, `openfd_*.go`, `posix_rename_windows.go`, `rename_flags*.go`, `allocate*.go`, `punch_windows.go` | OS-specific handle-scoped open, rename (`RENAME_EXCHANGE`, `RENAME_WHITEOUT`), `fallocate`, hole punch. |
 | `codec.go`, `clutter.go`, `names.go`, `caps*.go`, `single_file*.go`, `symlink_rules.go`, `symlink_demote.go`, `perm_mode.go` | Volume probing, `~gvx~` name codec, clutter hiding, single-file bind mode, symlink containment, and `PermHost` mode. |
+| `change_gate.go` | Change gate for a sandbox with an `ExternalSync` volume. |
 | `meta_*.go`, `metastore*.go`, `durability.go`, `orphans.go`, `unlinked.go` | Format v4 identity-keyed `.gvx_meta` journal, v3/JSON upgrade, multi-sandbox locking, collector. |
 | `watcher*.go`, `watchlimit*.go`, `special_node.go`, `xattr*.go`, `regular_file.go`, `save_restore.go` | Lockdown-safe `inotify` bridge, watch budget, special nodes, xattrs, `chunkcache` `mmap`, C/R. |
 | Tests | `pkg/sentry/fsimpl/hostfs/*_test.go`, `e2e/gate_m4_test.go`, `e2e/filemount_e2e_test.go`, `e2e/mounts_e2e_test.go`, `scripts/pjdfstest`. |

@@ -294,7 +294,7 @@ func (fs *filesystem) retryHeld(op func(policy allocPolicy) error) error {
 		return toLinuxErr(err)
 	}
 	if fs.v.hasHeld() {
-		if serr := fs.v.sync(); serr != nil {
+		if serr := fs.v.syncGuest(); serr != nil {
 			return toLinuxErr(serr)
 		}
 	}
@@ -309,7 +309,7 @@ func (fs *filesystem) retryFlushHeld(flush func() error) error {
 		return err
 	}
 	if fs.v.hasHeld() {
-		if serr := fs.v.sync(); serr != nil {
+		if serr := fs.v.syncGuest(); serr != nil {
 			return serr
 		}
 	}
@@ -382,7 +382,7 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 // volume. It reports every failure as a Linux error.
 func (fs *filesystem) syncAll() error {
 	err := fs.syncMapped()
-	if serr := fs.v.sync(); serr != nil {
+	if serr := fs.v.syncGuest(); serr != nil {
 		err = errors.Join(err, serr)
 	}
 	return toLinuxErr(err)

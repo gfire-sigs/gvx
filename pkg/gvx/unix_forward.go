@@ -31,6 +31,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/outputgate"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/socket/unix/transport"
@@ -523,9 +524,22 @@ func relayUnixConnPair(ctx context.Context, guestConn *unixEndpointConn, hostCon
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, unixEndpointRelayBufSize)
-		_, _ = io.CopyBuffer(hostConn, guestConn, buf)
-		if cw, ok := hostConn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
+		_, err := io.CopyBuffer(hostConn, guestConn, buf)
+		if err == nil {
+			cw, ok := hostConn.(interface{ CloseWrite() error })
+			if !ok {
+				return
+			}
+			if err = cw.CloseWrite(); errors.Is(err, errors.ErrUnsupported) {
+				return
+			}
+		}
+		if err != nil {
+			// The host side takes no further byte, for example after the
+			// output gate failed. The other direction ends too, so the
+			// guest and the peer both see the end.
+			_ = guestConn.Close()
+			_ = hostConn.Close()
 		}
 	}()
 	// Host -> Guest
@@ -596,6 +610,27 @@ func (s *Sandbox) startBootUnixForwards(ctx context.Context, k *kernel.Kernel, c
 				go func() {
 					defer connWG.Done()
 					guestConn := newUnixEndpointConn(fwdCtx, sctx, connEP)
+					// The connection to the host socket shows that the
+					// guest connected, so it waits at the output gate.
+					gate := s.outputGate()
+					// The gate counts the connection from here, so the
+					// sandbox of a guest that ended waits for its bytes. The
+					// gated connection counts itself when it exists.
+					waits := gate != nil
+					if waits {
+						gate.BeginRelay()
+					}
+					counted := func() {
+						if waits {
+							waits = false
+							gate.EndRelay()
+						}
+					}
+					defer counted()
+					if gate != nil && gate.WaitNow(fwdCtx) != nil {
+						_ = guestConn.Close()
+						return
+					}
 					dialCtx, dialCancel := context.WithTimeout(fwdCtx, 10*time.Second)
 					hostConn, err := dial(dialCtx)
 					dialCancel()
@@ -603,6 +638,8 @@ func (s *Sandbox) startBootUnixForwards(ctx context.Context, k *kernel.Kernel, c
 						_ = guestConn.Close()
 						return
 					}
+					hostConn = outputgate.NewConn(fwdCtx, gate, hostConn)
+					counted()
 					relayUnixConnPair(fwdCtx, guestConn, hostConn)
 				}()
 			})

@@ -163,7 +163,7 @@ _rungvx_completions() {
                     ;;
             esac
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "-i -t -w --workdir -workspace -v --volume --mount --rootfs-volume -p -P --auto-publish --auto-publish-addr --dynamic-ports --dynamic-ports-addr --unix-forward -e --env-file -u --user --umask -m --memory --cpus --pids-limit --net --net-tx-bps --net-rx-bps --nat-policy-file --backend --cpu-profile --platform --pull --keep-blobs --entrypoint --rm -cache-dir -volume-dir -S --control-socket --control --control-policy --control-disable --control-token-file --allow-volume-attach --allow-bind-attach --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "-i -t -w --workdir -workspace -v --volume --mount --rootfs-volume -p -P --auto-publish --auto-publish-addr --external-sync-scope --dynamic-ports --dynamic-ports-addr --unix-forward -e --env-file -u --user --umask -m --memory --cpus --pids-limit --net --net-tx-bps --net-rx-bps --nat-policy-file --backend --cpu-profile --platform --pull --keep-blobs --entrypoint --rm -cache-dir -volume-dir -S --control-socket --control --control-policy --control-disable --control-token-file --allow-volume-attach --allow-bind-attach --help" -- "${cur}") )
                 return 0
             fi
             ;;
@@ -333,6 +333,7 @@ _rungv() {
                 '-P[Publish all exposed image ports]' \
                 '--auto-publish[Automatically publish guest listeners on host 127.0.0.1 or --auto-publish-addr]' \
                 '--auto-publish-addr[Host IP literal for --auto-publish]:ip:' \
+                '--external-sync-scope[What guest output waits for with a sync=external volume]:scope:(sandbox process)' \
                 '--dynamic-ports[Allow runtime loopback port publishing via rungvx port add]' \
                 '*--dynamic-ports-addr[Host IP literal allowed for runtime rungvx port add under lockdown]:ip:' \
                 '*--unix-forward[Forward a guest Unix socket to a host Unix socket]:spec:' \
