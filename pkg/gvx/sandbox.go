@@ -71,19 +71,22 @@ type Sandbox struct {
 	// before guest execution begins.
 	bootClocks sentrytime.Clocks
 	// runMemFile retains consumed backing memory until the platform closes.
-	runMemFile          *pgalloc.MemoryFile
-	resolvedImg         *oci.ResolvedImage
-	layerHandles        []*fd.HostHandle
-	layerDigests        []string
-	layerBytes          uint64
-	workspace           *hostfs.Workspace
-	workspaces          []*hostfs.Workspace
-	hostIdent           *hostIdentity // host process identity; nil unless needed
-	volumes             []*ext4lite.Volume
-	rootVolume          *ext4lite.Volume
-	rootUpperExisting   bool
-	hasEphemeralVolume  bool
-	cappedVolumes       []cappedVolumeBinding
+	runMemFile         *pgalloc.MemoryFile
+	resolvedImg        *oci.ResolvedImage
+	layerHandles       []*fd.HostHandle
+	layerDigests       []string
+	layerBytes         uint64
+	workspace          *hostfs.Workspace
+	workspaces         []*hostfs.Workspace
+	hostIdent          *hostIdentity // host process identity; nil unless needed
+	volumes            []*ext4lite.Volume
+	rootVolume         *ext4lite.Volume
+	rootUpperExisting  bool
+	hasEphemeralVolume bool
+	cappedVolumes      []cappedVolumeBinding
+	// extSync is the output gate of a sandbox that has a volume with
+	// ExternalSync. It is nil without such a volume.
+	extSync             *externalSync
 	restoreBackingRO    map[string]bool
 	mounts              []sandboxMount
 	sandboxExtHandles   []int64
@@ -279,6 +282,9 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 		detachDebugLog: attachDebugLogSink(cfg.DebugLog),
 	}
 	sb.initControlState()
+	if cfg.hasExternalSync() {
+		sb.extSync = newExternalSync(sb)
+	}
 	cleanup := func(cause error) (*Sandbox, error) {
 		return nil, errors.Join(cause, sb.Close())
 	}
@@ -317,6 +323,11 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 
 	if err := sb.openMounts(); err != nil {
 		return cleanup(err)
+	}
+	if sb.extSync != nil {
+		if err := sb.extSync.checkDevices(); err != nil {
+			return cleanup(err)
+		}
 	}
 
 	if err := sb.initNetstack(); err != nil {
@@ -1158,6 +1169,11 @@ func (s *Sandbox) Close() error {
 		s.mu.Lock()
 	}
 
+	if s.extSync != nil {
+		// No observer waits for the output of a closed sandbox. The unmount
+		// below still flushes each volume.
+		s.extSync.gate.Close()
+	}
 	if err := s.closeMounts(); err != nil {
 		errs = append(errs, err)
 	}
