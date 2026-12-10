@@ -351,7 +351,7 @@ _rungv() {
                 '--control-disable[Disable control capabilities]:caps:' \
                 '--control-token-file[Control token file path]:file:_files' \
                 '--allow-volume-attach[Allow POSIX SCM_RIGHTS volume attachment under lockdown]' \
-                '--allow-bind-attach[Allow POSIX SCM_RIGHTS hostfs bind attachment under lockdown]' \
+                '--allow-bind-attach[Allow hostfs bind attachment under lockdown (skips Linux Landlock for all binds)]' \
                 '--net[Network mode]:mode:(nat wg none)' \
                 '--net-tx-bps[Limit NAT traffic from guest to host]:bps:' \
                 '--net-rx-bps[Limit NAT traffic from host to guest]:bps:' \

@@ -241,7 +241,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `--dynamic-ports-addr IP` | Allow runtime `rungvx port add` binds on the given host IP literal (repeatable). |
 | `--unix-forward SPEC` | Forward a guest Unix socket (`GUEST_PATH=HOST_SOCKET[,uid=N,gid=N,mode=0600]`, repeatable) via pre-lockdown helper. |
 | `--allow-volume-attach` | Enable Linux seccomp rules permitting runtime `ext4lite` volume attach over `SCM_RIGHTS`. |
-| `--allow-bind-attach` | Enable runtime `hostfs` bind attach over `SCM_RIGHTS` (skips Landlock on Linux; Windows uses `mount serve`). |
+| `--allow-bind-attach` | Enable runtime attachment of `hostfs` bind mounts over `SCM_RIGHTS`. On Linux, it skips Landlock for boot-time `-v`/`--mount` and runtime binds while keeping `seccomp`; Windows uses `mount serve`. |
 | `-lockdown=false` | Disable host self-lockdown (debugging only). |
 | `--tune KEY=VALUE` | Set a host-side tunable (repeatable; Section 3.3). Accepted by `run`, `restore`, image, `system`, and `info`. |
 | `--tune-file FILE` | Load host-side tunables from a JSON object (`--tune` flags take precedence). |
@@ -285,7 +285,7 @@ Guest destinations must be clean absolute paths and cannot overwrite `/`, `/proc
 | :--- | :--- |
 | macOS | Seatbelt read rules (and write rules when writable) scoped to the mount path and its resolved target. |
 | Windows | Pre-lockdown `winMountBroker` pins directory and single-file parent handles without altering NTFS ACLs. |
-| Linux | Landlock ruleset confines path opens to mounted paths before `seccomp` restricts syscalls. |
+| Linux | Landlock confines path opens to mounted paths before `seccomp` restricts syscalls. `--allow-bind-attach` skips Landlock, removes kernel path confinement, keeps `seccomp` active, and relies on `hostfs` via `openat2` or `openat`. |
 
 ### 4.5 Resource Limits
 

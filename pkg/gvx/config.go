@@ -624,7 +624,10 @@ type Config struct {
 	// AllowBindAttach enables POSIX Unix SCM_RIGHTS hostfs bind-mount attachment
 	// (`mount add --type bind`) over the control socket under host lockdown. On
 	// macOS Seatbelt this permits consuming per-path sandbox file extensions
-	// issued by the unlocked client while keeping all other paths denied.
+	// issued by the unlocked client while keeping all other paths denied. On
+	// Linux, it skips Landlock for boot-time and runtime bind mounts (disabling
+	// kernel-enforced host path confinement) while keeping seccomp active.
+	// In-process hostfs then confines binds using openat2 or openat.
 	AllowBindAttach bool
 
 	// WorkDir is the initial guest working directory (defaults to "/workspace"
