@@ -57,6 +57,10 @@ const (
 	maxConcurrentDNS = 64
 )
 
+// ErrDNSRefused is returned by NATConfig.LookupHost to refuse a guest DNS
+// query with RCODE REFUSED without forwarding it to upstream host DNS servers.
+var ErrDNSRefused = errors.New("netbackend: DNS query refused")
+
 // errNoDNSServers reports that the host has no resolver to forward a query to.
 var errNoDNSServers = errors.New("netbackend: no host DNS servers are configured")
 
@@ -592,6 +596,9 @@ func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) (reply dns
 	}
 	name := q.Name.String()
 
+	if q.Class != dnsmessage.ClassINET && r.lookupHost != nil {
+		return local(buildDNSErrorResponse(reqHdr, &q, dnsmessage.RCodeRefused), false)
+	}
 	if q.Class == dnsmessage.ClassINET {
 		if addrs, found, owned := r.lookupOwnName(name); owned {
 			if !found {
@@ -604,20 +611,33 @@ func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) (reply dns
 		}
 
 		if q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeAAAA {
-			if !r.ipv6Enabled && q.Type == dnsmessage.TypeAAAA {
-				return local(buildDNSAddressResponse(reqHdr, q, nil, false), false)
-			}
 			if r.lookupHost != nil {
-				addrs, found, handled, lookupErr := r.lookupHookAddrs(ctx, name)
+				addrs, rcode, handled, lookupErr := r.lookupHookAddrs(ctx, name)
 				if lookupErr != nil && r.log != nil {
 					r.log.Debug("netbackend: DNS lookup hook failed", "name", name, "error", lookupErr)
 				}
 				if handled {
-					if !found {
-						return local(buildDNSErrorResponse(reqHdr, &q, dnsmessage.RCodeNameError), false)
+					if rcode != dnsmessage.RCodeSuccess {
+						return local(buildDNSErrorResponse(reqHdr, &q, rcode), false)
+					}
+					if !r.ipv6Enabled && q.Type == dnsmessage.TypeAAAA {
+						return local(buildDNSAddressResponse(reqHdr, q, nil, false), false)
 					}
 					return local(buildDNSAddressResponse(reqHdr, q, addrs, true), false)
 				}
+			}
+			if !r.ipv6Enabled && q.Type == dnsmessage.TypeAAAA {
+				return local(buildDNSAddressResponse(reqHdr, q, nil, false), false)
+			}
+		} else if r.lookupHost != nil {
+			// Check the hook before forwarding non-A/AAAA queries (such as TXT
+			// or SRV) so refused, absent, or timed-out names cannot leak upstream.
+			_, rcode, handled, lookupErr := r.lookupHookAddrs(ctx, name)
+			if lookupErr != nil && r.log != nil {
+				r.log.Debug("netbackend: DNS lookup hook failed", "name", name, "error", lookupErr)
+			}
+			if handled && rcode != dnsmessage.RCodeSuccess {
+				return local(buildDNSErrorResponse(reqHdr, &q, rcode), false)
 			}
 		}
 	}
@@ -661,18 +681,26 @@ func (r dnsRelay) lookupOwnName(qname string) (addrs []netip.Addr, found, owned 
 }
 
 // lookupHookAddrs resolves qname through the configured LookupHost hook.
-func (r dnsRelay) lookupHookAddrs(ctx context.Context, qname string) (addrs []netip.Addr, found, handled bool, err error) {
+// When handled is true, rcode is the authoritative RCODE to return without
+// forwarding upstream; timeout or cancellation returns RCodeServerFailure.
+func (r dnsRelay) lookupHookAddrs(ctx context.Context, qname string) (addrs []netip.Addr, rcode dnsmessage.RCode, handled bool, err error) {
 	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
 	rctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
 	addrs, err = r.lookupHost(rctx, clean)
 	if err != nil {
+		if errors.Is(err, ErrDNSRefused) {
+			return nil, dnsmessage.RCodeRefused, true, nil
+		}
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			return nil, false, true, nil
+			return nil, dnsmessage.RCodeNameError, true, nil
 		}
-		return nil, false, false, err
+		if rctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, dnsmessage.RCodeServerFailure, true, err
+		}
+		return nil, 0, false, err
 	}
 	if r.isolateLAN {
 		filtered := make([]netip.Addr, 0, len(addrs))
@@ -683,7 +711,7 @@ func (r dnsRelay) lookupHookAddrs(ctx context.Context, qname string) (addrs []ne
 		}
 		addrs = filtered
 	}
-	return addrs, true, true, nil
+	return addrs, dnsmessage.RCodeSuccess, true, nil
 }
 
 // isBlockedHostAddr reports whether addr targets a host loopback, unspecified,
@@ -1079,9 +1107,15 @@ func parseDNSQuery(msg []byte) (dnsmessage.Header, dnsmessage.Question, bool, er
 	if err != nil {
 		return dnsmessage.Header{}, dnsmessage.Question{}, false, err
 	}
+	if hdr.Response || hdr.OpCode != 0 {
+		return hdr, dnsmessage.Question{}, true, errors.New("netbackend: unsupported DNS query header")
+	}
 	q, err := p.Question()
 	if err != nil {
 		return hdr, dnsmessage.Question{}, true, err
+	}
+	if _, err := p.Question(); !errors.Is(err, dnsmessage.ErrSectionDone) {
+		return hdr, dnsmessage.Question{}, true, errors.New("netbackend: DNS query must contain exactly one question")
 	}
 	return hdr, q, true, nil
 }

@@ -120,6 +120,8 @@ seam pkg/sentry/fsimpl/proc/task_net.go
 # newVeth and newBridge set the Linux MTU range of the link, and newVeth counts the Ethernet header
 # in the MTU of the pair (pkg/sentry/socket/netstack/linkmtu_xplat.go).
 # combineLinkFlags checks flags against linuxFlags(nicInfo) so LinkKind.Flags (such as IFF_NOARP) round-trip.
+# stack.go and netstack_state.go also set SkipDanglingEndpoints so each guest stack owns
+# its closing TCP endpoints instead of sharing the process-wide tcpip.danglingEndpoints map.
 # netstack_state.go rebinds the proxy ARP and reverse-path policies after load.
 seam pkg/sentry/socket/netstack/stack.go
 seam pkg/sentry/socket/netstack/netstack_state.go
@@ -166,6 +168,8 @@ seam pkg/sentry/mm/io.go
 # Content seams: New TCP endpoints start with the keepalive defaults of the stack, which
 # net.ipv4.tcp_keepalive_time, tcp_keepalive_intvl, and tcp_keepalive_probes set
 # (pkg/tcpip/transport/tcp/keepalive_xplat.go and pkg/tcpip/keepalive_xplat.go).
+# endpoint.go also honors Stack.SkipDanglingEndpoints so private NAT host stacks and
+# multi-sandbox guest stacks do not leak closing endpoints into the process-wide map.
 seam pkg/tcpip/transport/tcp/protocol.go
 seam pkg/tcpip/transport/tcp/endpoint.go
 # Content seam: the sender starts the retransmit timer while it has unacked data, whatever the

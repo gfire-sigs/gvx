@@ -387,6 +387,7 @@ func (w *WireGuardEndpoint) startDNSRelayLocked(_ *stack.Stack) error {
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
+	dnsStack.SetSkipDanglingEndpoints(true)
 	if err := dnsStack.CreateNIC(Eth0NICID, w.dnsLink); err != nil {
 		dnsStack.Close()
 		return fmt.Errorf("netbackend: create WireGuard virtual DNS NIC: %s", err)

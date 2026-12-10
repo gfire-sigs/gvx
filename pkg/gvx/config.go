@@ -357,12 +357,32 @@ type Config struct {
 	// NAT streams.
 	StreamInterceptor netbackend.StreamInterceptor
 
+	// TCPEgressFilter optionally admits or drops each outbound NAT TCP
+	// connection by its host destination before the forwarder dials it or calls
+	// StreamInterceptor. A denied connection receives no host dial and no TCP
+	// reset. Queries to the virtual DNS relay at 10.0.2.3:53 bypass it. It
+	// requires NetModeNAT. A checkpoint does not record the filter, so set it
+	// again in the Config passed to Restore.
+	TCPEgressFilter netbackend.TCPEgressFilter
+
 	// UDPEgressFilter optionally admits or drops each outbound NAT UDP flow
 	// by its host destination. StreamInterceptor sees only TCP streams, so an
 	// embedder that owns egress through it decides UDP here. It requires
 	// NetModeNAT. A checkpoint does not record the filter, so set it again in
 	// the Config passed to Restore.
 	UDPEgressFilter netbackend.UDPEgressFilter
+
+	// LookupHost optionally resolves or filters hostnames for the virtual NAT
+	// DNS relay at 10.0.2.3:53. Returning netbackend.ErrDNSRefused answers
+	// REFUSED (including for non-A/AAAA queries) without forwarding upstream;
+	// returning a *net.DNSError with IsNotFound answers NXDOMAIN without
+	// forwarding upstream; a timeout or cancellation answers SERVFAIL without
+	// forwarding upstream. Any other error falls back to upstream host DNS
+	// servers, so policy hooks that must fail closed should return
+	// netbackend.ErrDNSRefused. It requires NetModeNAT and cannot combine with
+	// NetworkBandwidth or NetworkPolicy. A checkpoint does not record the hook,
+	// so set it again in the Config passed to Restore.
+	LookupHost func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	// OCIImage specifies an OCI image reference, OCI archive tar path, or
 	// built-in image name (e.g. "alpine:3.20", "nginx:alpine", "python:3.12-alpine").
@@ -793,15 +813,24 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	if c.NetworkMode != NetModeNAT && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
 		return fmt.Errorf("%w: network bandwidth limits require -net=nat", ErrInvalidConfig)
 	}
+	if c.TCPEgressFilter != nil && c.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: TCPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
 	if c.UDPEgressFilter != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: UDPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if c.LookupHost != nil && c.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: LookupHost requires network mode %q", ErrInvalidConfig, NetModeNAT)
 	}
 	if c.StreamInterceptor != nil && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
 		return fmt.Errorf("%w: NAT bandwidth limits and a custom stream interceptor cannot be combined", ErrInvalidConfig)
 	}
+	if c.LookupHost != nil && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
+		return fmt.Errorf("%w: NAT bandwidth limits and a custom host lookup cannot be combined", ErrInvalidConfig)
+	}
 	if c.NetworkPolicy != nil {
-		if c.NetworkMode != NetModeNAT || c.StreamInterceptor != nil {
-			return fmt.Errorf("%w: NAT policy requires NAT without a custom stream interceptor", ErrInvalidConfig)
+		if c.NetworkMode != NetModeNAT || c.StreamInterceptor != nil || c.LookupHost != nil {
+			return fmt.Errorf("%w: NAT policy requires NAT without a custom stream interceptor or host lookup", ErrInvalidConfig)
 		}
 		compiled, err := netbackend.CompileNATPolicy(c.NetworkPolicy)
 		if err != nil {

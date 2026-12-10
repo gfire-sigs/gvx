@@ -88,8 +88,14 @@ func TestConfigNormalizeNetModeLinkValidation(t *testing.T) {
 		{"DynamicPorts with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, DynamicPorts: true}},
 		{"DynamicPortAddrs with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, DynamicPortAddrs: []string{"127.0.0.1"}}},
 		{"WireGuardConfigPath with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, WireGuardConfigPath: "wg.conf"}},
+		{"TCPEgressFilter with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, TCPEgressFilter: func(netip.AddrPort) bool { return true }}},
+		{"TCPEgressFilter with None", Config{NetworkMode: NetModeNone, TCPEgressFilter: func(netip.AddrPort) bool { return true }}},
 		{"UDPEgressFilter with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, UDPEgressFilter: func(netip.AddrPort) bool { return true }}},
 		{"UDPEgressFilter with None", Config{NetworkMode: NetModeNone, UDPEgressFilter: func(netip.AddrPort) bool { return true }}},
+		{"LookupHost with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
+		{"LookupHost with None", Config{NetworkMode: NetModeNone, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
+		{"LookupHost with Bandwidth", Config{NetworkMode: NetModeNAT, NetworkBandwidth: netbackend.BandwidthRates{TXBPS: 1024}, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
+		{"LookupHost with NetworkPolicy", Config{NetworkMode: NetModeNAT, NetworkPolicy: &netbackend.NATPolicyConfig{}, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
 	}
 
 	for _, tc := range cases {

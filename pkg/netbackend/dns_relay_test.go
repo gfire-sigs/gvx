@@ -578,6 +578,134 @@ func TestDNSRelayLookupHook(t *testing.T) {
 	}
 }
 
+func TestDNSRelayLookupHookRefusesWithoutUpstreamLeak(t *testing.T) {
+	srv := startFakeDNSServer(t, answerWith("198.51.100.1"))
+	nf := newTestForwarder(t, NATConfig{
+		LookupHost: func(_ context.Context, host string) ([]netip.Addr, error) {
+			switch host {
+			case "allowed.test":
+				return []netip.Addr{netip.MustParseAddr("192.0.2.88")}, nil
+			case "absent.test":
+				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+			default:
+				return nil, ErrDNSRefused
+			}
+		},
+	}, srv.addr)
+
+	for _, tc := range []struct {
+		name      string
+		qname     string
+		qtype     uint16
+		wantRCode dnsmessage.RCode
+	}{
+		{"refused_A", "exfil.blocked.test", dnsTypeA, dnsRCodeRefus},
+		{"refused_AAAA", "exfil.blocked.test", dnsTypeAAAA, dnsRCodeRefus},
+		{"refused_TXT", "exfil.blocked.test", uint16(dnsmessage.TypeTXT), dnsRCodeRefus},
+		{"refused_SRV", "exfil.blocked.test", uint16(dnsmessage.TypeSRV), dnsRCodeRefus},
+		{"absent_AAAA", "absent.test", dnsTypeAAAA, dnsRCodeNX},
+		{"absent_TXT", "absent.test", uint16(dnsmessage.TypeTXT), dnsRCodeNX},
+	} {
+		resp := nf.handleDNSQuery(t.Context(), buildDNSQuery(10, tc.qname, tc.qtype))
+		if got := dnsRCode(resp); got != tc.wantRCode {
+			t.Errorf("%s: rcode = %d, want %d", tc.name, got, tc.wantRCode)
+		}
+		if got := srv.queries.Load(); got != 0 {
+			t.Fatalf("%s: upstream saw %d queries, want 0", tc.name, got)
+		}
+	}
+
+	// Multi-question smuggling (QDCOUNT=2: allowed TXT + blocked A) and
+	// non-standard opcodes (UPDATE) must be rejected locally with FORMERR.
+	multiQ, err := (&dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 11, RecursionDesired: true},
+		Questions: []dnsmessage.Question{
+			{Name: dnsmessage.MustNewName("allowed.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+			{Name: dnsmessage.MustNewName("exfil.blocked.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+		},
+	}).Pack()
+	if err != nil {
+		t.Fatalf("Pack multi-question query: %v", err)
+	}
+	if resp := nf.handleDNSQuery(t.Context(), multiQ); dnsRCode(resp) != dnsRCodeFmt {
+		t.Fatalf("multi-question query rcode = %d, want FORMERR", dnsRCode(resp))
+	}
+	updateQ, err := (&dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: 15, OpCode: 5},
+		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("allowed.test."), Type: dnsmessage.TypeSOA, Class: dnsmessage.ClassINET}},
+	}).Pack()
+	if err != nil {
+		t.Fatalf("Pack UPDATE query: %v", err)
+	}
+	if resp := nf.handleDNSQuery(t.Context(), updateQ); dnsRCode(resp) != dnsRCodeFmt {
+		t.Fatalf("UPDATE opcode rcode = %d, want FORMERR", dnsRCode(resp))
+	}
+	if got := srv.queries.Load(); got != 0 {
+		t.Fatalf("malformed/smuggled queries reached upstream (%d queries)", got)
+	}
+
+	// A LookupHost timeout must return SERVFAIL locally and never fail open to upstream.
+	slowNF := newTestForwarder(t, NATConfig{
+		LookupHost: func(ctx context.Context, _ string) ([]netip.Addr, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}, srv.addr)
+	slowNF.SetDNSTimeouts(50*time.Millisecond, 50*time.Millisecond)
+	if resp := slowNF.handleDNSQuery(t.Context(), buildDNSQuery(16, "slow.blocked.test", dnsTypeA)); dnsRCode(resp) != dnsRCodeSrv {
+		t.Fatalf("timed-out LookupHost A rcode = %d, want SERVFAIL", dnsRCode(resp))
+	}
+	if resp := slowNF.handleDNSQuery(t.Context(), buildDNSQuery(17, "slow.blocked.test", uint16(dnsmessage.TypeTXT))); dnsRCode(resp) != dnsRCodeSrv {
+		t.Fatalf("timed-out LookupHost TXT rcode = %d, want SERVFAIL", dnsRCode(resp))
+	}
+	if got := srv.queries.Load(); got != 0 {
+		t.Fatalf("timed-out LookupHost leaked %d queries to upstream", got)
+	}
+	// A hook-internal timeout (rctx still live) must also return SERVFAIL locally.
+	hookDeadlineNF := newTestForwarder(t, NATConfig{
+		LookupHost: func(context.Context, string) ([]netip.Addr, error) {
+			return nil, context.DeadlineExceeded
+		},
+	}, srv.addr)
+	if resp := hookDeadlineNF.handleDNSQuery(t.Context(), buildDNSQuery(18, "inner-timeout.blocked.test", dnsTypeA)); dnsRCode(resp) != dnsRCodeSrv {
+		t.Fatalf("hook-internal DeadlineExceeded rcode = %d, want SERVFAIL", dnsRCode(resp))
+	}
+	if got := srv.queries.Load(); got != 0 {
+		t.Fatalf("hook-internal DeadlineExceeded leaked %d queries to upstream", got)
+	}
+
+	// Non-IN class query (CHAOS TXT version.bind) must be refused locally
+	// when a LookupHost policy hook is configured.
+	chaosQ, err := (&dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 12, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{
+			Name:  dnsmessage.MustNewName("version.bind."),
+			Type:  dnsmessage.TypeTXT,
+			Class: dnsmessage.ClassCHAOS,
+		}},
+	}).Pack()
+	if err != nil {
+		t.Fatalf("Pack CHAOS query: %v", err)
+	}
+	if resp := nf.handleDNSQuery(t.Context(), chaosQ); dnsRCode(resp) != dnsRCodeRefus {
+		t.Fatalf("CHAOS query rcode = %d, want REFUSED", dnsRCode(resp))
+	}
+	if got := srv.queries.Load(); got != 0 {
+		t.Fatalf("CHAOS query reached upstream (%d queries)", got)
+	}
+
+	// Allowed A answers locally; allowed TXT still forwards upstream.
+	if resp := nf.handleDNSQuery(t.Context(), buildDNSQuery(13, "allowed.test", dnsTypeA)); !slices.Equal(answerIPs(t, resp), []netip.Addr{netip.MustParseAddr("192.0.2.88")}) {
+		t.Fatalf("allowed A answer = %v, want [192.0.2.88]", answerIPs(t, resp))
+	}
+	if srv.queries.Load() != 0 {
+		t.Fatalf("allowed A hit upstream (%d queries)", srv.queries.Load())
+	}
+	if resp := nf.handleDNSQuery(t.Context(), buildDNSQuery(14, "allowed.test", uint16(dnsmessage.TypeTXT))); dnsRCode(resp) != dnsRCodeNoErr || srv.queries.Load() != 1 {
+		t.Fatalf("allowed TXT rcode=%d upstream=%d, want NOERROR and 1", dnsRCode(resp), srv.queries.Load())
+	}
+}
+
 func TestDNSRelayRejectsMalformedQueries(t *testing.T) {
 	nf := newTestForwarder(t, NATConfig{})
 	if resp := nf.handleDNSQuery(t.Context(), []byte{1, 2, 3}); resp != nil {
