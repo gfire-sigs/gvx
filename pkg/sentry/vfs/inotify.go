@@ -207,10 +207,8 @@ func (*Inotify) Write(ctx context.Context, src usermem.IOSequence, opts WriteOpt
 
 // Read implements FileDescriptionImpl.Read.
 func (i *Inotify) Read(ctx context.Context, dst usermem.IOSequence, opts ReadOptions) (int64, error) {
-	if dst.NumBytes() < inotifyEventBaseSize {
-		return 0, linuxerr.EINVAL
-	}
-
+	// Match Linux inotify_read(): return EINVAL only once a queued event does
+	// not fit in dst. An empty queue blocks or returns EAGAIN for any length.
 	var writeLen int64
 	for {
 		// Dequeue one event at a time and release evMu before copying it out.

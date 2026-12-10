@@ -472,3 +472,7 @@ seam runsc/boot/filter/config/config.go
 # Content seam: hashTypeSig hashes interface types with NumMethod and String rather than
 # reflect.Type.Method, keeping cmd/link dead-method elimination active across the binary.
 seam pkg/state/graph_typecache_unsafe.go
+
+# Content seam: Inotify.Read tests whether the event queue is empty before rejecting short buffers
+# with EINVAL, matching Linux inotify_read() for blocking and non-blocking reads.
+seam pkg/sentry/vfs/inotify.go
