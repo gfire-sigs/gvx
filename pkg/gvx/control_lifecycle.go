@@ -267,7 +267,7 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 	err := s.checkpointStreamRun(ctx, CheckpointOptions{
 		LeaveRunning: req.LeaveRunning,
 		Force:        req.Force,
-	}, func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
+	}, func(manifestBytes []byte, state, pagesMeta, pages *chunkFile) error {
 		if s.streamAbort.Load() {
 			return ErrSandboxClosing
 		}
@@ -282,7 +282,7 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 			return err
 		}
 		w := stream.ChannelWriter(ctx, control.ChannelGeneric, req.Compress)
-		if err := writeCheckpointTar(w, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes); err != nil {
+		if err := writeCheckpointTar(w, &s.streamAbort, manifestBytes, state, pagesMeta, pages); err != nil {
 			return err
 		}
 		if err := w.Close(); err != nil {
