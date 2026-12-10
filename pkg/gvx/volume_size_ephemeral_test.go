@@ -41,10 +41,12 @@ const volumeCapGuestSource = `package main
 import (
 	"bufio"
 	"errors"
+	"net"
 	"os"
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
 func out(s string) {
@@ -55,6 +57,8 @@ func main() {
 	out("READY")
 	scanner := bufio.NewScanner(os.Stdin)
 	var held *os.File
+	var unixConn net.Conn
+	var mapped []byte
 	chunk := make([]byte, 4<<20)
 	for i := range chunk {
 		chunk[i] = byte(i)
@@ -88,6 +92,18 @@ func main() {
 			}
 			_ = f.Close()
 			out("CREATED")
+		case "put":
+			// put writes a file without a sync call, for a mount that has
+			// no sync call.
+			if len(fields) < 3 {
+				out("ERR:bad-put")
+				continue
+			}
+			if err := os.WriteFile(fields[1], []byte(fields[2]), 0o644); err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("PUT")
 		case "open":
 			if len(fields) != 2 {
 				out("ERR:bad-open")
@@ -200,6 +216,154 @@ func main() {
 				continue
 			}
 			out("UMOUNTED")
+		case "send":
+			// send ADDR TEXT sends one UDP datagram.
+			if len(fields) != 3 {
+				out("ERR:bad-send")
+				continue
+			}
+			c, err := net.Dial("udp", fields[1])
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			_, err = c.Write([]byte(fields[2]))
+			_ = c.Close()
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("SENT")
+		case "serve":
+			// serve PORT answers each line of a TCP client with "echo:LINE".
+			if len(fields) != 2 {
+				out("ERR:bad-serve")
+				continue
+			}
+			ln, err := net.Listen("tcp", "0.0.0.0:"+fields[1])
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer c.Close()
+						lines := bufio.NewScanner(c)
+						for lines.Scan() {
+							if lines.Text() == "bye" {
+								return
+							}
+							if _, err := c.Write([]byte("echo:" + lines.Text() + "\n")); err != nil {
+								return
+							}
+						}
+					}()
+				}
+			}()
+			out("SERVING")
+		case "userve":
+			// userve PORT answers each UDP datagram with "echo:PAYLOAD".
+			if len(fields) != 2 {
+				out("ERR:bad-userve")
+				continue
+			}
+			pc, err := net.ListenPacket("udp", "0.0.0.0:"+fields[1])
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			go func() {
+				buf := make([]byte, 2048)
+				for {
+					n, from, err := pc.ReadFrom(buf)
+					if err != nil {
+						return
+					}
+					_, _ = pc.WriteTo(append([]byte("echo:"), buf[:n]...), from)
+				}
+			}()
+			out("USERVING")
+		case "uopen":
+			// uopen PATH connects to a Unix socket and keeps the connection.
+			if len(fields) != 2 {
+				out("ERR:bad-uopen")
+				continue
+			}
+			c, err := net.Dial("unix", fields[1])
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			if unixConn != nil {
+				_ = unixConn.Close()
+			}
+			unixConn = c
+			out("UOPENED")
+		case "usend":
+			// usend TEXT sends one line on the connection of uopen and
+			// prints the line that comes back.
+			if len(fields) != 2 || unixConn == nil {
+				out("ERR:bad-usend")
+				continue
+			}
+			if _, err := unixConn.Write([]byte(fields[1] + "\n")); err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			reply, err := bufio.NewReader(unixConn).ReadString('\n')
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("REPLY:" + strings.TrimSpace(reply))
+		case "uwrite":
+			// uwrite TEXT sends one line on the connection of uopen and
+			// reads no answer.
+			if len(fields) != 2 || unixConn == nil {
+				out("ERR:bad-uwrite")
+				continue
+			}
+			if _, err := unixConn.Write([]byte(fields[1] + "\n")); err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("UWROTE")
+		case "mstore":
+			// mstore PATH TEXT maps the file and stores TEXT at its start,
+			// without a system call for the store. The mapping stays.
+			if len(fields) != 3 {
+				out("ERR:bad-mstore")
+				continue
+			}
+			f, err := os.OpenFile(fields[1], os.O_RDWR, 0)
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			m, err := syscall.Mmap(int(f.Fd()), 0, 4096, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+			_ = f.Close()
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			copy(m, fields[2])
+			mapped = m
+			out("MSTORED")
+		case "msync":
+			if mapped == nil {
+				out("ERR:not-mapped")
+				continue
+			}
+			if _, _, errno := syscall.Syscall(syscall.SYS_MSYNC, uintptr(unsafe.Pointer(&mapped[0])), uintptr(len(mapped)), syscall.MS_SYNC); errno != 0 {
+				out("ERR:" + errno.Error())
+				continue
+			}
+			out("MSYNCED")
 		case "quit":
 			if held != nil {
 				_ = held.Close()

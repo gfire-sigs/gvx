@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math/rand"
 
+	"z.gfire.dev/gvx/pkg/outputgate"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/network/arp"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
@@ -55,6 +56,13 @@ type StackOptions struct {
 
 	// PacketSocketWrite lets the guest send packets on AF_PACKET sockets.
 	PacketSocketWrite bool
+
+	// EgressGate holds every packet that the guest stack sends on eth0 until
+	// the gate lets it pass. A sandbox with a volume that defers its host
+	// flush sets it, so that no packet leaves before the volume changes that
+	// the packet can depend on are on stable storage. A nil gate sends each
+	// packet at once.
+	EgressGate *outputgate.Gate
 }
 
 // newStack creates an empty guest network stack with the protocols and the

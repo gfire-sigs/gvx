@@ -424,34 +424,45 @@ func (v *volume) resetLog() error {
 // flushes the host file. When barrier is true, it first puts a barrier behind
 // the file data that the guest wrote, so that a new block never becomes
 // reachable before its data is on stable storage. The flush after the
-// transaction makes the data and the transaction durable together. The caller
-// holds flushMu.
-func (v *volume) commitTxn(images []blockWrite, revokes []uint64, barrier bool) error {
+// transaction makes the data and the transaction durable together.
+//
+// When deferred is true, a barrier replaces the flush. The transaction then
+// reaches stable storage before every later write, and a later host flush
+// makes it durable. durable reports whether the transaction is durable when
+// the call returns. The caller holds flushMu.
+func (v *volume) commitTxn(images []blockWrite, revokes []uint64, barrier, deferred bool) (durable bool, err error) {
 	j := v.j
 	need := txnBlocks(len(images), len(revokes))
 	if need > j.super.maxlen-j.super.first {
-		return errJournalTooBig
+		return false, errJournalTooBig
 	}
 	if j.head+need > j.super.maxlen {
 		if err := v.resetLog(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if barrier {
 		// The barrier does not make the home blocks durable, so j.unsynced
 		// keeps its value until the flush below.
-		if err := barrierHost(v.hf); err != nil {
-			return hostError(err)
+		if err := v.orderData(); err != nil {
+			return false, err
 		}
 	}
 	txn := encodeTxn(j.seq, v.fsUUID(), images, revokes, v.now().Unix())
 	if err := v.writeLog(j, j.head, txn.buf); err != nil {
-		return err
+		return false, err
 	}
-	if err := v.hf.Sync(); err != nil {
-		return hostError(err)
+	if deferred {
+		durable, err = barrierHost(v.hf)
+	} else {
+		durable, err = true, v.hf.Sync()
 	}
-	j.unsynced = false
+	if err != nil {
+		return false, hostError(err)
+	}
+	if durable {
+		j.unsynced = false
+	}
 	j.head += txn.blocks
 	j.seq++
 	v.mu.Lock()
@@ -459,7 +470,7 @@ func (v *volume) commitTxn(images []blockWrite, revokes []uint64, barrier bool) 
 		j.logged[w.blk] = struct{}{}
 	}
 	v.mu.Unlock()
-	return nil
+	return durable, nil
 }
 
 // txnBlocks returns the number of log blocks of a transaction.

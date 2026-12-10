@@ -230,7 +230,7 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 			break
 		}
 		if d.fs.v.hasHeld() {
-			if serr := d.fs.v.sync(); serr != nil {
+			if serr := d.fs.v.syncGuest(); serr != nil {
 				if total > 0 {
 					d.fs.dev.AccountIO(ctx, blockdev.Write, uint64(total), 1)
 				}
@@ -351,7 +351,7 @@ func (fs *filesystem) syncInode(ino *inode) error {
 	if err := errors.Join(wbErr, flushErr); err != nil {
 		errs = append(errs, err)
 	}
-	if err := fs.v.sync(); err != nil {
+	if err := fs.v.syncGuest(); err != nil {
 		errs = append(errs, err)
 	}
 	return toLinuxErr(errors.Join(errs...))

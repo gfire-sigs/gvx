@@ -165,14 +165,43 @@ type removedDynUDP struct {
 	sessions []*udpForwardSession
 }
 
+// reconcileDynamicPorts makes the host listeners of the automatic
+// publication match the listeners of the guest.
+//
+// A listener on the host shows that the guest listens. With an output gate,
+// a change of the host listeners therefore waits for the promises of the
+// moment at which the forwarder read the listeners of the guest. The wait is
+// outside dynMu, so a control request for a port does not wait behind it,
+// and a poll that changes nothing does not wait. The next poll corrects a
+// state that changed during the wait.
 func (pf *PortForwarder) reconcileDynamicPorts() {
+	gate := pf.outputGate()
+	if gate == nil {
+		pf.dynMu.Lock()
+		pf.reconcileDynamicLocked(nil, false)
+		pf.dynMu.Unlock()
+		return
+	}
 	pf.dynMu.Lock()
-	defer pf.dynMu.Unlock()
+	discovered, change := pf.reconcileDynamicLocked(nil, true)
+	pf.dynMu.Unlock()
+	if !change || gate.WaitNow(pf.ctx) != nil {
+		return
+	}
+	pf.dynMu.Lock()
+	pf.reconcileDynamicLocked(discovered, false)
+	pf.dynMu.Unlock()
+}
 
+// reconcileDynamicLocked is one pass of reconcileDynamicPorts. It reads the
+// listeners of the guest when discovered is nil. A dry pass changes no host
+// listener, and it reports whether a pass with the same listeners changes
+// one. The caller holds dynMu.
+func (pf *PortForwarder) reconcileDynamicLocked(discovered map[dynPortKey]string, dry bool) (map[dynPortKey]string, bool) {
 	pf.mu.Lock()
 	if pf.closed || pf.resumed != nil || pf.stack == nil || !pf.dynEnabled {
 		pf.mu.Unlock()
-		return
+		return nil, false
 	}
 	s := pf.stack
 	opts := pf.dynOpts
@@ -211,7 +240,9 @@ func (pf *PortForwarder) reconcileDynamicPorts() {
 	}
 	pf.mu.Unlock()
 
-	discovered := discoverGuestPublishedPorts(s)
+	if discovered == nil {
+		discovered = discoverGuestPublishedPorts(s)
+	}
 
 	var remTCP []removedDynTCP
 	var remUDP []removedDynUDP
@@ -220,16 +251,24 @@ func (pf *PortForwarder) reconcileDynamicPorts() {
 	pf.mu.Lock()
 	if pf.closed || pf.resumed != nil || pf.stack != s {
 		pf.mu.Unlock()
-		return
+		return nil, false
 	}
 	for k, b := range pf.dynTCP {
 		if guestIP, ok := discovered[k]; !ok || guestIP != b.rule.GuestIP {
+			if dry {
+				pf.mu.Unlock()
+				return discovered, true
+			}
 			delete(pf.dynTCP, k)
 			remTCP = append(remTCP, removedDynTCP{fwd: b})
 		}
 	}
 	for k, b := range pf.dynUDP {
 		if guestIP, ok := discovered[k]; !ok || guestIP != b.rule.GuestIP {
+			if dry {
+				pf.mu.Unlock()
+				return discovered, true
+			}
 			b.closed = true
 			delete(pf.dynUDP, k)
 			remUDP = append(remUDP, removedDynUDP{fwd: b, sessions: b.detachSessions(nil)})
@@ -266,6 +305,10 @@ func (pf *PortForwarder) reconcileDynamicPorts() {
 				continue
 			}
 		}
+		if dry {
+			pf.mu.Unlock()
+			return discovered, true
+		}
 		toAdd = append(toAdd, dynCandidate{key: k, guestIP: discovered[k]})
 	}
 	pf.mu.Unlock()
@@ -289,6 +332,7 @@ func (pf *PortForwarder) reconcileDynamicPorts() {
 	for _, cand := range toAdd {
 		pf.bindDynamicCandidate(s, opts, cand)
 	}
+	return discovered, false
 }
 
 func (pf *PortForwarder) bindDynamicCandidate(s *stack.Stack, opts DynamicForwardOptions, cand dynCandidate) {

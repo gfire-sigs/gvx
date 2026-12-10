@@ -41,6 +41,9 @@ type fileDescription struct {
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
 	d := fd.dentry
+	if err := d.fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	if err := d.setStat(ctx, auth.CredentialsFromContext(ctx), fd.vfsfd.Mount(), &opts, fd.h); err != nil {
 		return err
 	}

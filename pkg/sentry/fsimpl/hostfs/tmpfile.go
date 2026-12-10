@@ -296,7 +296,12 @@ func (i *inode) releaseTmp() {
 	i.fs.ancestryMu.Unlock()
 	if t.named() {
 		if !i.fs.preserveSavedTmp && i.fs.ws != nil {
-			i.fs.ws.removeTmp(t)
+			// A host process can see the hidden file disappear. After a
+			// lost volume change the file stays, and the next open of the
+			// workspace removes it.
+			if i.fs.ws.beforeLateChange() == nil {
+				i.fs.ws.removeTmp(t)
+			}
 		}
 		t.parent.decRefLocked()
 	}

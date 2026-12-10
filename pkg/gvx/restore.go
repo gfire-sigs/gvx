@@ -670,6 +670,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		runDone:          make(chan struct{}),
 		detachDebugLog:   attachDebugLogSink(cfg.DebugLog),
 	}
+	if cfg.hasExternalSync() {
+		sb.extSync = newExternalSync(sb)
+	}
 	sb.initControlState()
 	if err := sb.captureHostIdentity(); err != nil {
 		return nil, errors.Join(err, sb.Close())
@@ -742,6 +745,11 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 
 	if err := sb.openMountsForRestore(); err != nil {
 		return cleanup(err)
+	}
+	if sb.extSync != nil {
+		if err := sb.extSync.checkDevices(); err != nil {
+			return cleanup(err)
+		}
 	}
 	if err := sb.openServeMountsForRestore(); err != nil {
 		return cleanup(err)
@@ -863,7 +871,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	for _, sm := range sb.serveMounts {
 		label := cmp.Or(sm.HostPath, sm.hostPath)
 		rpcRestoreClients[sm.GuestPath] = rpcfs.RestoreClient{
-			Client:     sm.Client,
+			// The requests of a restored mount wait at the output gate, as
+			// those of a new mount do.
+			Client:     sb.gateRPCFSClient(sm.Client),
 			Label:      label,
 			ReadOnly:   sm.ReadOnly,
 			SingleFile: sm.SingleFile,
@@ -905,10 +915,11 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	}
 	collector := &restoreStdioCollector{}
 	loadCtx = withRestoreCollector(loadCtx, collector).(gvcontext.Context)
+	restoredStdout, restoredStderr := sb.gatedStdio()
 	loadCtx = WithRestoreStdio(loadCtx, RestoreStdio{
 		Stdin:   sb.cfg.Stdin,
-		Stdout:  sb.cfg.Stdout,
-		Stderr:  sb.cfg.Stderr,
+		Stdout:  restoredStdout,
+		Stderr:  restoredStderr,
 		RawHost: &rawHost,
 	}).(gvcontext.Context)
 	loadCtx = WithRestoreNetnsHook(loadCtx, nil).(gvcontext.Context)

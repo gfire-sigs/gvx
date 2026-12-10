@@ -64,6 +64,9 @@ func (fd *regularFD) Allocate(ctx context.Context, mode, offset, length uint64) 
 	}
 	punch := op == fsutilx.FallocatePunchHole
 	d := fd.dentry
+	if err := d.fs.ws.beforeChange(ctx); err != nil {
+		return err
+	}
 	ino := d.inode
 	mnt := fd.vfsfd.Mount()
 	if err := mnt.CheckBeginWrite(); err != nil {

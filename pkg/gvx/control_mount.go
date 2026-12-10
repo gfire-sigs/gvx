@@ -919,10 +919,21 @@ func (c *streamRPCFSClient) roundTrip(ctx context.Context, req control.RPCFSRequ
 	c.pending[id] = ch
 	c.mu.Unlock()
 
-	if err := c.stream.SendEvent(c.ctx, "rpcfs.req", req); err != nil {
+	// The request can wait at the send gate of the control connection. The
+	// wait ends with the request or with the client, and a request that
+	// ended does not leave later.
+	sendCtx, stopSend := context.WithCancel(ctx)
+	unhook := context.AfterFunc(c.ctx, stopSend)
+	err := c.stream.SendEvent(sendCtx, "rpcfs.req", req)
+	unhook()
+	stopSend()
+	if err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
+		if ctx.Err() != nil {
+			return control.RPCFSResponse{}, linuxerr.EINTR
+		}
 		return control.RPCFSResponse{}, linuxerr.EIO
 	}
 
@@ -1171,7 +1182,7 @@ func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, 
 		if !req.ReadOnly && existing.backingReadOnly {
 			return control.NewErrorf(control.CodeLockdownDenied, "restored rpcfs mount %q is read-only and cannot be served read-write", target)
 		}
-		if err := existing.handle.AttachClient(rpcClient, req.ReadOnly, req.Label); err != nil {
+		if err := existing.handle.AttachClient(s.gateRPCFSClient(rpcClient), req.ReadOnly, req.Label); err != nil {
 			return control.NewErrorf(control.CodeInternal, "reattach rpcfs at %q: %v", target, err)
 		}
 		prevLabel := existing.label
@@ -1216,7 +1227,7 @@ func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, 
 				return control.NewErrorf(control.CodeInternal, "create rpcfs mount point %q: %v", target, err)
 			}
 		}
-		fs, rootD, err := rpcfs.NewFilesystemWithOptions(sctxWithRoot, vfsObj, rpcClient, rpcfs.Options{
+		fs, rootD, err := rpcfs.NewFilesystemWithOptions(sctxWithRoot, vfsObj, s.gateRPCFSClient(rpcClient), rpcfs.Options{
 			Target:     target,
 			Label:      req.Label,
 			ReadOnly:   req.ReadOnly,
