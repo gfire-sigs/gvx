@@ -280,6 +280,13 @@ func TestNATTCPEgressFilterAndLookupHost(t *testing.T) {
 	if err := rs.sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: false}); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	// Close the checkpointed sandbox before Restore so Windows WHPX releases
+	// its hypervisor partition before the restored sandbox opens one.
+	rs.cancel()
+	if err := rs.sb.Close(); err != nil {
+		t.Fatalf("close checkpointed sandbox: %v", err)
+	}
+	<-rs.runDone
 
 	// Restore with fresh hooks supplied in Config and confirm they still enforce.
 	restoreCfg := newCheckpointTestConfig(t, cacheDir)
