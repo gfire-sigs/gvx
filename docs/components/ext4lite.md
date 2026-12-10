@@ -56,6 +56,19 @@ Inode `8` reserves a 1,024-block (4 MiB) big-endian JBD2 journal in group `0` ru
 
 `fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately; a background worker commits every 5 seconds or 96 dirty nodes. A commit takes every dirty node of the volume, so calls that wait for the flush of another call share the next host flush. Legacy unjournaled images upgrade at writable mount when group `0` has 1,024 free blocks, or else use ordered writes and `fsckLite`.
 
+`VolumeOptions.Durability` defers the host flush of a guest sync call (`durability.go`). The call replaces the sync of step 3 with a second barrier and returns with a promise. A call that finds only file data puts one barrier behind the data. Everything that the call covers therefore reaches stable storage before every write that follows the call, as with a host flush. A flusher goroutine then flushes the host file once for every promise that waits, and it reports the result to the `DurabilityObserver`. Between a promise and its durable event, the flusher waits only for the host flush, and it takes no lock that a guest thread holds across a wait. An output that waits for the event can therefore hold locks of the guest. A second goroutine takes `flushMu` for the reclaim of freed blocks.
+
+| Rule of a deferred volume | Reason |
+| :--- | :--- |
+| The owner holds every output of the guest until the promises of that moment are durable. | A power failure can remove the changes of a promise. |
+| Hole punches wait until no promise waits. | A punch has no order against a barrier. |
+| A failed host flush is final. Every later sync call fails with `EIO`, every later flush and the unmount fail, and no promise becomes durable. | A host can report the next flush as a success although it dropped the pages of the failed one. |
+| The owner keeps the image files of the writable volumes of one sandbox on one host device. | A barrier orders the writes of one device. The volume does not know the other volumes. |
+| A volume without a journal defers only the sync of file data. | Its metadata flush has no log, so it keeps the host flush. |
+| A host without a barrier call keeps the flush inside each sync call. | Only macOS has such a call, on HFS and APFS. The mount probes it. |
+
+A sandbox sets the option for a volume mount with `sync=external` (`Mount.ExternalSync`, `pkg/gvx/external_sync.go`). [`moonshot-external-synchrony.md`](../moonshot-external-synchrony.md) describes the output gate that the option needs.
+
 ### 2.4 Shared Locks, Overlays, Block Statistics, and Validation
 
 - **File locking**: Writable mounts hold non-blocking `LOCK_EX`; read-only mounts hold `LOCK_SH`, permitting concurrent readers across sandboxes. Read-only mounts fail if a dirty journal needs replay.
