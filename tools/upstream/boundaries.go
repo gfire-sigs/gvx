@@ -216,7 +216,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "pkg/outputgate", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
 	},
 	{
@@ -295,7 +295,7 @@ var boundaryRules = []importRule{
 		pkg:               "pkg/netbackend",
 		tier:              Tier1Additive,
 		subtree:           true,
-		allowed:           []string{"pkg/state", "pkg/tcpip/*"},
+		allowed:           []string{"pkg/outputgate", "pkg/state", "pkg/tcpip/*"},
 		forbidden:         append([]string{pkgSentryAll, "pkg/gvx/*", "pkg/oci/*", "pkg/hostlockdown/*"}, runtimeOuterBans...),
 		forbiddenExcept:   []string{"pkg/gvx/tuning"},
 		forbiddenLiterals: []string{winHvDLL},
@@ -314,6 +314,14 @@ var boundaryRules = []importRule{
 		tier:      Tier1Additive,
 		subtree:   true,
 		allowed:   []string{"pkg/atomicbitops", "pkg/state", "pkg/tcpip/*"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
+		// The output gate uses only the standard library, so every layer can
+		// import it.
+		pkg:       "pkg/outputgate",
+		tier:      Tier1Additive,
+		subtree:   true,
 		forbidden: lowLevelTier2Bans,
 	},
 	{

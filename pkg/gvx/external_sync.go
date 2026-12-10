@@ -1,0 +1,436 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package gvx
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"reflect"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/gvx/control"
+	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/outputgate"
+)
+
+// ErrDurabilityLost reports that a host flush failed after a sync call of the
+// guest returned on a volume with ExternalSync. The sandbox released no output
+// that the guest produced after that call, and it stopped the guest.
+var ErrDurabilityLost = errors.New("gvx: a volume lost a change that a sync call reported")
+
+// ExitDurabilityLost is the exit status of a sandbox that ends with
+// ErrDurabilityLost. It is EX_IOERR of sysexits.h.
+const ExitDurabilityLost = 74
+
+// stdioGateLimit is the largest amount of guest output, in bytes, that one
+// host stream holds while a promise waits. A guest that writes more waits in
+// its write call.
+const stdioGateLimit = 1 << 20
+
+// hasExternalSync reports whether a mount of the configuration uses
+// ExternalSync.
+func (c *Config) hasExternalSync() bool {
+	for _, m := range c.Mounts {
+		if m.ExternalSync {
+			return true
+		}
+	}
+	return false
+}
+
+// validateExternalSync rejects a configuration that uses ExternalSync together
+// with a way out of the sandbox that has no output gate. An output that
+// leaves through such a way can depend on a change that a power failure still
+// removes.
+func (c *Config) validateExternalSync() error {
+	if !c.hasExternalSync() {
+		return nil
+	}
+	reject := func(what string) error {
+		return fmt.Errorf("%w: a volume mount with ExternalSync cannot be combined with %s, because that output has no gate yet", ErrInvalidConfig, what)
+	}
+	// The packets that the guest sends on eth0 pass the gate of the link in
+	// every network mode. A published port connects a host socket to a guest
+	// socket without eth0, so it has no gate.
+	//
+	// A control or checkpoint listener is not in this list. The server sends
+	// every frame after the handshake and the response to a legacy
+	// checkpoint call through the gate (controlSendGate). The handshake and
+	// the refusal of a bad request carry no state of the guest.
+	switch {
+	case len(c.PortForwards) > 0 || c.PublishAll || c.AutoPublishPorts || c.DynamicPorts || len(c.DynamicPortAddrs) > 0:
+		return reject("published ports")
+	case len(c.UnixForwards) > 0:
+		return reject("UnixForwards")
+	case len(c.ServeMounts) > 0:
+		return reject("ServeMounts")
+	case len(c.Extensions) > 0:
+		return reject("extensions")
+	case c.AllowVolumeAttach || c.AllowBindAttach:
+		return reject("the attachment of a mount to the running sandbox")
+	case c.WorkspacePath != "" && !c.WorkspaceReadOnly:
+		return reject("a writable WorkspacePath")
+	}
+	for _, m := range c.Mounts {
+		if m.Kind == MountBind && !m.ReadOnly {
+			return reject(fmt.Sprintf("the writable bind mount at %s", m.GuestPath))
+		}
+	}
+	return nil
+}
+
+// ungatedControlMethod reports that a control method opens a way out of the
+// sandbox that does not use the frames of the control connection. The frames
+// wait at the output gate (controlSendGate). These methods connect the guest
+// to a host socket or to a store outside the sandbox, or they change the set
+// of mounts that the startup rules examined.
+func ungatedControlMethod(method string) bool {
+	switch method {
+	case control.MethodPortAdd,
+		control.MethodUnixForward,
+		control.MethodUnixAccept,
+		control.MethodMountAdd,
+		control.MethodMountRemount,
+		control.MethodMountRemove,
+		control.MethodMountServe:
+		return true
+	}
+	return false
+}
+
+// ungatedControlCapability reports that a capability admits only methods that
+// ungatedControlMethod refuses. A sandbox with an ExternalSync volume does not
+// offer it.
+func ungatedControlCapability(capName string) bool {
+	switch capName {
+	case control.CapPortDynamicLoopback,
+		control.CapPortDynamicAny,
+		control.CapPortAnyBind,
+		control.CapUnixForward,
+		control.CapMountTmpfs,
+		control.CapMountBind,
+		control.CapMountBindAttach,
+		control.CapMountVolumeAttach,
+		control.CapMountRemount,
+		control.CapMountRemove,
+		control.CapMountServe:
+		return true
+	}
+	return false
+}
+
+// controlSendGate returns the send gate of the control server. It returns nil
+// for a sandbox without an ExternalSync volume.
+//
+// Every frame that the server sends after the handshake waits until the
+// promises of this moment are durable. The frame can carry the state of the
+// guest, and the guest produced that state before the call. A frame after a
+// lost change or a closed gate does not leave.
+func (s *Sandbox) controlSendGate() func(context.Context) error {
+	x := s.extSync
+	if x == nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if err := x.gate.WaitNow(ctx); err != nil {
+			if errors.Is(err, outputgate.ErrClosed) {
+				return control.NewError(control.CodeSandboxExiting, "the sandbox closed its output gate")
+			}
+			if ctx.Err() != nil {
+				return err
+			}
+			return control.NewErrorf(control.CodeInternal, "%v: %v", ErrDurabilityLost, err)
+		}
+		return nil
+	}
+}
+
+// externalSync is the output gate of one sandbox that has a volume with
+// ExternalSync. Each such volume is a source of the gate. The gate holds the
+// output of the guest until the changes that the output can depend on are on
+// stable storage.
+type externalSync struct {
+	gate outputgate.Gate
+
+	// flushLinks waits until the gate of the eth0 link holds no packet.
+	flushLinks func(context.Context) error
+
+	mu      sync.Mutex
+	writers []*gatedWriter
+	images  []syncImage
+	// sources holds the source of each volume with ExternalSync.
+	sources []*outputgate.Source
+
+	// lost holds the failure of the gate.
+	lost atomic.Pointer[error]
+}
+
+// syncImage describes the image file of a volume that outlives the sandbox.
+type syncImage struct {
+	label    string
+	dev      uint64
+	hasDev   bool
+	writable bool
+	external bool
+}
+
+// newExternalSync returns the gate of s. A failure of a volume stops the
+// guest.
+func newExternalSync(s *Sandbox) *externalSync {
+	x := &externalSync{}
+	x.flushLinks = func(ctx context.Context) error {
+		return netbackend.FlushEgress(ctx, s.netStack)
+	}
+	x.gate.OnFailure(func(err error) {
+		x.lost.Store(&err)
+		s.killGuestForLostDurability()
+	})
+	return x
+}
+
+// killGuestForLostDurability ends the guest with SIGKILL. A guest that
+// continues after a lost change only produces output that the gate drops.
+func (s *Sandbox) killGuestForLostDurability() {
+	k, tg, err := s.activeKernelNow()
+	if err != nil {
+		return
+	}
+	s.unpauseForShutdown(k)
+	_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+}
+
+// closeOutputGate closes the output gate of a sandbox with an ExternalSync
+// volume. No observer waits for the output of a closed sandbox. A closed gate
+// also ends the wait of each control frame, so the shutdown of the control
+// server does not wait for a host flush. The unmount still flushes each
+// volume. The caller does not hold s.mu.
+func (s *Sandbox) closeOutputGate() {
+	s.mu.Lock()
+	x := s.extSync
+	s.mu.Unlock()
+	if x != nil {
+		x.gate.Close()
+	}
+}
+
+// newSource adds a volume with ExternalSync to the gate.
+func (x *externalSync) newSource(label string) *outputgate.Source {
+	src := x.gate.NewSource(label)
+	x.mu.Lock()
+	x.sources = append(x.sources, src)
+	x.mu.Unlock()
+	return src
+}
+
+// addImage records the image file of a volume for the device rule. Only
+// Windows gives no device number. No volume defers its flush there, so the
+// rule has nothing to protect.
+func (x *externalSync) addImage(label string, info os.FileInfo, writable, external bool) error {
+	img := syncImage{label: label, writable: writable, external: external}
+	img.dev, img.hasDev = hostDeviceOf(info)
+	if !img.hasDev && runtime.GOOS != "windows" {
+		return fmt.Errorf("gvx: the host device of volume %s is unknown, so the device rule of ExternalSync cannot hold", label)
+	}
+	x.mu.Lock()
+	x.images = append(x.images, img)
+	x.mu.Unlock()
+	return nil
+}
+
+// checkDevices enforces the device rule. A volume with ExternalSync orders
+// its writes with a barrier of the host, and a barrier orders the writes of
+// one host device. A guest can order a write on one volume after a sync call
+// on another volume, as a database does with its log and its data. That order
+// holds only when both image files are on one device. A read-only volume takes
+// no write, and an ephemeral volume does not outlive the sandbox, so the rule
+// leaves them out.
+func (x *externalSync) checkDevices() error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	var first *syncImage
+	for i := range x.images {
+		if img := &x.images[i]; img.external && img.hasDev {
+			first = img
+			break
+		}
+	}
+	if first == nil {
+		return nil
+	}
+	for i := range x.images {
+		img := &x.images[i]
+		if !img.writable || !img.hasDev || img.dev == first.dev {
+			continue
+		}
+		return fmt.Errorf("%w: volume %s and volume %s are on two host devices. A sandbox with an ExternalSync volume keeps its writable volumes on one host device, because the write order between two volumes holds only there", ErrInvalidConfig, img.label, first.label)
+	}
+	return nil
+}
+
+// writer returns the gated form of a host stream. Two calls with the same
+// stream return the same writer, so stdout and stderr on one stream keep their
+// order.
+func (x *externalSync) writer(w io.Writer) io.Writer {
+	if w == nil {
+		return nil
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	// Two interface values with a type that has no equality cannot be
+	// compared. Such a stream gets its own writer.
+	if reflect.TypeOf(w).Comparable() {
+		for _, g := range x.writers {
+			if reflect.TypeOf(g.w).Comparable() && g.w == w {
+				return g
+			}
+		}
+	}
+	g := &gatedWriter{x: x, w: w}
+	g.q = outputgate.NewQueue(&x.gate, stdioGateLimit, func(p []byte) {
+		// The guest got the result of this write before the gate opened, so
+		// an error of the host stream has no receiver.
+		_, _ = w.Write(p)
+	}, nil)
+	x.writers = append(x.writers, g)
+	return g
+}
+
+// errClosedBeforeDurable reports that the sandbox closed while the guest ran.
+// The exit status of the guest does not leave, because Close flushes the
+// volumes only after it closed the gate.
+var errClosedBeforeDurable = errors.New("gvx: the sandbox closed before the last changes of the guest were on stable storage")
+
+// stop closes the gate for a run that its caller canceled. The gate drops the
+// output that it holds, and a guest write that waits for space returns. A
+// canceled run does not wait for a host flush, and no output leaves after Run
+// returned.
+func (x *externalSync) stop() {
+	x.gate.Close()
+}
+
+// settle waits until every output that the guest produced left the sandbox.
+// The caller reports the exit status of the guest after it, so that status
+// also waits for the changes that it can depend on. It returns
+// ErrDurabilityLost when a volume lost a change, and nil for a canceled run
+// after it dropped the held output.
+func (x *externalSync) settle(ctx context.Context) error {
+	// The guest is gone, so no new promise arrives. After this wait the gate
+	// holds an output only until its queue sent it.
+	if err := x.gate.WaitNow(ctx); err != nil {
+		return x.settleError(ctx, err)
+	}
+	x.mu.Lock()
+	writers := append([]*gatedWriter(nil), x.writers...)
+	x.mu.Unlock()
+	for _, g := range writers {
+		if err := g.q.Flush(ctx); err != nil {
+			return x.settleError(ctx, err)
+		}
+	}
+	if x.flushLinks != nil {
+		// The last packets of the guest leave before the exit status. A
+		// packet that the stack sends later finds no promise and an empty
+		// queue, so it leaves at once.
+		if err := x.flushLinks(ctx); err != nil {
+			return x.settleError(ctx, err)
+		}
+	}
+	return nil
+}
+
+// settleError maps the error of a wait. The end of ctx is not a lost change:
+// the caller reports the canceled run.
+func (x *externalSync) settleError(ctx context.Context, err error) error {
+	if lost := x.lost.Load(); lost != nil {
+		return fmt.Errorf("%w: %w", ErrDurabilityLost, *lost)
+	}
+	if ctx.Err() != nil {
+		x.stop()
+		return nil
+	}
+	if errors.Is(err, outputgate.ErrClosed) {
+		return errClosedBeforeDurable
+	}
+	// The gate failed, and its failure function did not run yet.
+	return fmt.Errorf("%w: %w", ErrDurabilityLost, err)
+}
+
+// writeError returns the result of a guest write that the gate refused.
+func (x *externalSync) writeError() error {
+	if errors.Is(x.gate.Err(), outputgate.ErrClosed) {
+		return io.ErrClosedPipe
+	}
+	return ErrDurabilityLost
+}
+
+// gatedWriter is a host stream behind the output gate. While no promise
+// waits, a write goes to the stream at once. While a promise waits, the write
+// returns after the gate took a copy, and the gate writes the copy when the
+// promise is durable.
+type gatedWriter struct {
+	x *externalSync
+	w io.Writer
+
+	// mu makes the test of the gate and the write to the stream one step, so
+	// two writes keep their order.
+	mu sync.Mutex
+	q  *outputgate.Queue[[]byte]
+}
+
+// Write implements io.Writer.Write.
+func (g *gatedWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.q.Idle() {
+		return g.w.Write(p)
+	}
+	held := bytes.Clone(p)
+	for {
+		switch g.q.Send(held, len(held)) {
+		case outputgate.Pass:
+			return g.w.Write(p)
+		case outputgate.Held:
+			return len(p), nil
+		case outputgate.Full:
+			// The queue wakes this wait when it releases or drops an output.
+			// A failed gate and a closed gate end it, so a canceled run and a
+			// closed sandbox do not leave the guest in this call.
+			if err := g.q.WaitSpace(context.Background(), len(held)); err != nil {
+				return 0, g.x.writeError()
+			}
+		default:
+			return 0, g.x.writeError()
+		}
+	}
+}
+
+// gatedStdio returns the host streams for the standard output and the
+// standard error of the guest. A sandbox without ExternalSync uses the streams
+// of the configuration.
+func (s *Sandbox) gatedStdio() (stdout, stderr io.Writer) {
+	if s.extSync == nil {
+		return s.cfg.Stdout, s.cfg.Stderr
+	}
+	return s.extSync.writer(s.cfg.Stdout), s.extSync.writer(s.cfg.Stderr)
+}

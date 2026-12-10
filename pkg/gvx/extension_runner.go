@@ -549,6 +549,7 @@ func (s *Sandbox) runCloseStop(readyCh, doneCh, stopDone chan struct{}) {
 // remains visible until s.controlDrain is published under s.mu so a concurrent
 // ShutdownControl cannot observe both fields nil before draining completes.
 func (s *Sandbox) beginCloseControlEndpoints() []error {
+	s.closeOutputGate()
 	s.mu.Lock()
 	srv := s.controlSrv
 	ctrlLn := s.cfg.ControlListener

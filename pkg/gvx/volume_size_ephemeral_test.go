@@ -41,6 +41,7 @@ const volumeCapGuestSource = `package main
 import (
 	"bufio"
 	"errors"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -200,6 +201,24 @@ func main() {
 				continue
 			}
 			out("UMOUNTED")
+		case "send":
+			// send ADDR TEXT sends one UDP datagram.
+			if len(fields) != 3 {
+				out("ERR:bad-send")
+				continue
+			}
+			c, err := net.Dial("udp", fields[1])
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			_, err = c.Write([]byte(fields[2]))
+			_ = c.Close()
+			if err != nil {
+				out("ERR:" + err.Error())
+				continue
+			}
+			out("SENT")
 		case "quit":
 			if held != nil {
 				_ = held.Close()
