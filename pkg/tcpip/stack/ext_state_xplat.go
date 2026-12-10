@@ -16,6 +16,7 @@ package stack
 
 import (
 	"context"
+	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/sync"
 )
@@ -49,17 +50,18 @@ type stackLifecycleHook struct {
 //
 // +stateify savable
 type stackExtState struct {
-	mu                 sync.RWMutex                  `state:"nosave"`
-	hooks              map[uint64]stackLifecycleHook `state:"nosave"`
-	nextHookID         uint64                        `state:"nosave"`
-	postLoadHooks      []func()                      `state:"nosave"`
-	restoredEndpoints  []RestoredEndpoint            `state:"nosave"`
-	loaded             bool                          `state:"nosave"`
-	stack              *Stack
-	hasBridgeNetfilter bool
-	bridgeIPv4         bool
-	bridgeIPv6         bool
-	values             map[string]any
+	mu                    sync.RWMutex                  `state:"nosave"`
+	hooks                 map[uint64]stackLifecycleHook `state:"nosave"`
+	nextHookID            uint64                        `state:"nosave"`
+	postLoadHooks         []func()                      `state:"nosave"`
+	restoredEndpoints     []RestoredEndpoint            `state:"nosave"`
+	loaded                bool                          `state:"nosave"`
+	skipDanglingEndpoints atomic.Bool                   `state:"nosave"`
+	stack                 *Stack
+	hasBridgeNetfilter    bool
+	bridgeIPv4            bool
+	bridgeIPv6            bool
+	values                map[string]any
 }
 
 func newStackExtState(s *Stack) *stackExtState {
@@ -82,6 +84,29 @@ func (s *Stack) ensureExtState() *stackExtState {
 		s.extState = newStackExtState(s)
 	}
 	return s.extState
+}
+
+// SetSkipDanglingEndpoints configures whether TCP endpoints belonging to s
+// stay out of the process-wide tcpip dangling endpoint map. Private host NAT
+// stacks and multi-sandbox guest stacks set this because each stack already
+// tracks and saves its own registered and cleanup endpoints.
+func (s *Stack) SetSkipDanglingEndpoints(skip bool) {
+	if s == nil {
+		return
+	}
+	s.ensureExtState().skipDanglingEndpoints.Store(skip)
+}
+
+// SkipDanglingEndpoints reports whether TCP endpoints belonging to s skip
+// registration in the process-wide tcpip dangling endpoint map.
+func (s *Stack) SkipDanglingEndpoints() bool {
+	if s == nil {
+		return false
+	}
+	s.extStateMu.Lock()
+	e := s.extState
+	s.extStateMu.Unlock()
+	return e != nil && e.skipDanglingEndpoints.Load()
 }
 
 // RegisterLifecycleHooks registers pre-save and post-save resume callbacks for

@@ -1171,7 +1171,9 @@ func (e *Endpoint) closeNoShutdownLocked() {
 
 	// Mark endpoint as closed.
 	e.closed = true
-	tcpip.AddDanglingEndpoint(e)
+	if e.stack == nil || !e.stack.SkipDanglingEndpoints() {
+		tcpip.AddDanglingEndpoint(e)
+	}
 
 	eventMask := waiter.ReadableEvents | waiter.WritableEvents
 

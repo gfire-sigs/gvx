@@ -93,6 +93,15 @@ const (
 // credentials).
 type StreamInterceptor func(ctx context.Context, dstAddr string, guestConn, hostConn net.Conn) error
 
+// TCPEgressFilter reports whether the forwarder may dial a guest TCP
+// connection to the host address dst, the address it would dial. The forwarder
+// calls it before dialing a new connection and before invoking
+// StreamInterceptor. A denied connection triggers no host dial and drops the
+// SYN silently, matching a policy denial. It runs on the packet path of the
+// guest stack, so it must return quickly and be safe for concurrent use.
+// Connections to the virtual resolver at 10.0.2.3:53 bypass it.
+type TCPEgressFilter func(dst netip.AddrPort) bool
+
 // UDPEgressFilter reports whether the forwarder may relay a guest UDP flow to
 // the host address dst, the address it would dial. The forwarder calls it
 // before it dials a new flow. It drops the datagrams of a denied flow and
@@ -112,8 +121,14 @@ type NATConfig struct {
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	// LookupHost resolves A and AAAA queries for the virtual DNS relay at
-	// 10.0.2.3:53. When nil, the relay forwards the raw query to the host DNS
-	// servers that were discovered before lockdown.
+	// 10.0.2.3:53. Returning ErrDNSRefused answers REFUSED without contacting
+	// upstream host DNS servers (for any query type); returning a *net.DNSError
+	// with IsNotFound answers NXDOMAIN without contacting upstream servers; a
+	// timeout or cancellation answers SERVFAIL without contacting upstream
+	// servers. Any other error falls back to upstream host DNS servers, so
+	// policy hooks that must fail closed should return ErrDNSRefused. When nil,
+	// the relay forwards the raw query to the host DNS servers that were
+	// discovered before lockdown.
 	LookupHost func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	// DNSServers specifies upstream host DNS servers ("ip:port") for the
@@ -132,6 +147,10 @@ type NATConfig struct {
 
 	// StreamInterceptor optionally relays traffic between guestConn and hostConn.
 	StreamInterceptor StreamInterceptor
+
+	// TCPEgressFilter optionally admits or drops each outbound TCP connection
+	// before the host dial. A nil filter admits every connection.
+	TCPEgressFilter TCPEgressFilter
 
 	// UDPEgressFilter optionally admits or drops each outbound UDP flow. A nil
 	// filter admits every flow.
@@ -406,6 +425,7 @@ func newNATHostStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
 			icmp.NewProtocol6,
 		},
 	})
+	s.SetSkipDanglingEndpoints(true)
 	fail := func(what string, err tcpip.Error) (*stack.Stack, error) {
 		s.Close()
 		return nil, fmt.Errorf("netbackend: %s on the host stack: %s", what, err)
@@ -1042,6 +1062,11 @@ func (nf *NATForwarder) handleTCP(r *tcp.ForwarderRequest) {
 		} else {
 			r.CompleteNATRejection(nil)
 		}
+		return
+	}
+	if nf.cfg.TCPEgressFilter != nil && !nf.cfg.TCPEgressFilter(target) {
+		nf.log.Debug("netbackend: drop guest TCP connection by egress filter", "target", target)
+		r.Complete(false)
 		return
 	}
 	if target.Addr() != dstIP {

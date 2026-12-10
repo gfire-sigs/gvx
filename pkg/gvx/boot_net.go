@@ -83,7 +83,8 @@ func populateDefaultEtcFiles(sctx gvcontext.Context, vfsObj *vfs.VirtualFilesyst
 // initNATStack initializes the L4 NAT network stack and pre-binds any
 // configured host port forwarders before lockdown.
 func (s *Sandbox) initNATStack() error {
-	if s.cfg.StreamInterceptor == nil && (s.controlListener() != nil || s.cfg.NetworkBandwidth != (netbackend.BandwidthRates{})) {
+	customNATRelays := s.cfg.StreamInterceptor != nil || s.cfg.LookupHost != nil
+	if !customNATRelays && (s.controlListener() != nil || s.cfg.NetworkBandwidth != (netbackend.BandwidthRates{})) {
 		s.bandwidth = netbackend.NewBandwidthShaper(s.cfg.NetworkBandwidth)
 	}
 	ln := s.controlListener()
@@ -99,14 +100,16 @@ func (s *Sandbox) initNATStack() error {
 			}
 		}
 	}
-	if s.cfg.StreamInterceptor == nil && (s.cfg.compiledNATPolicy != nil || ln != nil) {
+	if !customNATRelays && (s.cfg.compiledNATPolicy != nil || ln != nil) {
 		s.natPolicy = netbackend.NewNATPolicy(s.cfg.compiledNATPolicy, controlAddr)
 		controlAddr = netip.AddrPort{}
 	}
 	natCfg := netbackend.NATConfig{
 		IsolateLAN:        s.cfg.IsolateLAN,
 		DNSServers:        s.cfg.HostDNSServers,
+		LookupHost:        s.cfg.LookupHost,
 		StreamInterceptor: s.cfg.StreamInterceptor,
+		TCPEgressFilter:   s.cfg.TCPEgressFilter,
 		UDPEgressFilter:   s.cfg.UDPEgressFilter,
 		Stack:             s.stackOptions(),
 		Tuning:            s.cfg.Tuning,
