@@ -221,7 +221,7 @@ func TestCheckpointStreamLeaveRunningExitDoesNotClobberLaterDrain(t *testing.T) 
 	releaseStream := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- rs.sb.checkpointStreamRun(ctx, CheckpointOptions{LeaveRunning: true}, func(_, _, _, _ []byte) error {
+		done <- rs.sb.checkpointStreamRun(ctx, CheckpointOptions{LeaveRunning: true}, func(_ []byte, _, _, _ *chunkFile) error {
 			close(inStream)
 			<-releaseStream
 			return nil

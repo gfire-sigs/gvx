@@ -1033,12 +1033,6 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 }
 
-type bufWriteCloser struct {
-	bytes.Buffer
-}
-
-func (*bufWriteCloser) Close() error { return nil }
-
 const checkpointTarChunkSize = 256 << 10
 
 type abortableWriter struct {
@@ -1079,22 +1073,23 @@ func (w abortableWriter) Write(p []byte) (int, error) {
 // state.img, pages.meta, pages.img) without opening host files under lockdown,
 // then writes it as a tar archive to dst.
 func (s *Sandbox) CheckpointStream(ctx context.Context, opts CheckpointOptions, dst io.Writer) error {
-	return s.checkpointStreamRun(ctx, opts, func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
-		return writeCheckpointTar(dst, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes)
+	return s.checkpointStreamRun(ctx, opts, func(manifestBytes []byte, state, pagesMeta, pages *chunkFile) error {
+		return writeCheckpointTar(dst, &s.streamAbort, manifestBytes, state, pagesMeta, pages)
 	})
 }
 
-func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
+func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes []byte, state, pagesMeta, pages *chunkFile) error {
 	tw := tar.NewWriter(abortableWriter{dst: dst, abort: abort})
 	now := time.Now().UTC()
 	entries := []struct {
 		name string
-		data []byte
+		size int64
+		data io.WriterTo
 	}{
-		{checkpointManifestFileName, manifestBytes},
-		{checkpointStateFileName, stateBytes},
-		{checkpointPagesMetaFileName, pagesMetaBytes},
-		{checkpointPagesFileName, pagesBytes},
+		{checkpointManifestFileName, int64(len(manifestBytes)), bytes.NewReader(manifestBytes)},
+		{checkpointStateFileName, state.Len(), state},
+		{checkpointPagesMetaFileName, pagesMeta.Len(), pagesMeta},
+		{checkpointPagesFileName, pages.Len(), pages},
 	}
 	for _, entry := range entries {
 		if abort != nil && abort.Load() {
@@ -1103,12 +1098,12 @@ func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes, stateB
 		if err := tw.WriteHeader(&tar.Header{
 			Name:    entry.name,
 			Mode:    0o600,
-			Size:    int64(len(entry.data)),
+			Size:    entry.size,
 			ModTime: now,
 		}); err != nil {
 			return fmt.Errorf("gvx: write tar header %s: %w", entry.name, err)
 		}
-		if _, err := tw.Write(entry.data); err != nil {
+		if _, err := entry.data.WriteTo(tw); err != nil {
 			return fmt.Errorf("gvx: write tar body %s: %w", entry.name, err)
 		}
 	}
@@ -1126,7 +1121,7 @@ func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes, stateB
 func (s *Sandbox) checkpointStreamRun(
 	ctx context.Context,
 	opts CheckpointOptions,
-	streamFn func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error,
+	streamFn func(manifestBytes []byte, state, pagesMeta, pages *chunkFile) error,
 ) (retErr error) {
 	if err := s.checkEphemeralCheckpointGuard(); err != nil {
 		return err
@@ -1297,7 +1292,9 @@ func (s *Sandbox) checkpointStreamRun(
 	guestTCPDrained = true
 	eth0 := s.snapshotEth0()
 
-	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser
+	// Each file has one writer, and every writer has ended when
+	// saveKernelWithStdioQuiesce returns, so streamFn reads the files without a lock.
+	var stateBuf, pagesMetaBuf, pagesBuf chunkFile
 	stateWriter := stateio.NewBufioWriteCloser(&stateBuf)
 	pagesMetaWriter := stateio.NewBufioWriteCloser(&pagesMetaBuf)
 	pagesWriter := stateio.NewIOWriter(&pagesBuf, 256<<10, 64, 4)
@@ -1341,12 +1338,12 @@ func (s *Sandbox) checkpointStreamRun(
 		s.ckptMu.Unlock()
 		opLocked = false
 		s.opMu.Unlock()
-		return streamFn(manifestBytes, stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
+		return streamFn(manifestBytes, &stateBuf, &pagesMetaBuf, &pagesBuf)
 	}
 
 	// Keep the sandbox paused until the caller finishes streaming the bundle so
 	// Run() cannot exit and close the control server mid-transfer.
-	streamErr := streamFn(manifestBytes, stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
+	streamErr := streamFn(manifestBytes, &stateBuf, &pagesMetaBuf, &pagesBuf)
 
 	paused = false
 	guestTCPDrained = false
