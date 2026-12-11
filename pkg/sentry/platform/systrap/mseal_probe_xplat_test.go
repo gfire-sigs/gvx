@@ -18,6 +18,7 @@ package systrap
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"runtime"
@@ -39,8 +40,9 @@ func TestProbeMsealTrap(t *testing.T) {
 		t.Skip("running inside an mseal trap child")
 	}
 	// A filter that the test process inherited, such as the app filter of
-	// Android 15 before QPR1, may already trap mseal.
-	if mode, err := unix.PrctlRetInt(unix.PR_GET_SECCOMP, 0, 0, 0, 0); err != nil || mode == 0 {
+	// Android 15 before QPR1, may already trap mseal. EINVAL means the kernel
+	// has no seccomp. Any other error leaves the filter unknown.
+	if mode, err := unix.PrctlRetInt(unix.PR_GET_SECCOMP, 0, 0, 0, 0); errors.Is(err, unix.EINVAL) || err == nil && mode == 0 {
 		if trapped, err := probeMsealTrap(); trapped || err != nil {
 			t.Fatalf("probeMsealTrap() = %v, %v without a filter; want false, nil", trapped, err)
 		}
@@ -102,10 +104,12 @@ func runMsealTrapChild(t *testing.T, name string) {
 	}
 }
 
-// trapMseal makes the seccomp filter of the calling thread answer mseal with
-// SIGSYS. The caller holds runtime.LockOSThread, because both the filter and
-// PR_SET_NO_NEW_PRIVS apply to one thread. trapMseal skips the test if the
-// host refuses the filter.
+// trapMseal makes the seccomp filter of every thread answer mseal with SIGSYS.
+// SECCOMP_FILTER_FLAG_TSYNC applies the filter and PR_SET_NO_NEW_PRIVS to all
+// threads, so the test does not depend on which thread runs mseal. The caller
+// holds runtime.LockOSThread, because PR_SET_NO_NEW_PRIVS must be set on the
+// thread that installs the filter. trapMseal skips the test if the host
+// refuses the filter.
 func trapMseal(t *testing.T) {
 	t.Helper()
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
@@ -118,9 +122,13 @@ func trapMseal(t *testing.T) {
 		{Code: unix.BPF_RET | unix.BPF_K, K: uint32(linux.SECCOMP_RET_ALLOW)},
 	}
 	prog := unix.SockFprog{Len: uint16(len(insns)), Filter: &insns[0]}
-	_, _, errno := unix.RawSyscall(unix.SYS_SECCOMP, uintptr(linux.SECCOMP_SET_MODE_FILTER), 0, uintptr(unsafe.Pointer(&prog)))
+	tid, _, errno := unix.RawSyscall(unix.SYS_SECCOMP, uintptr(linux.SECCOMP_SET_MODE_FILTER), unix.SECCOMP_FILTER_FLAG_TSYNC, uintptr(unsafe.Pointer(&prog)))
 	runtime.KeepAlive(&insns)
 	if errno != 0 {
-		t.Skipf("seccomp(SECCOMP_SET_MODE_FILTER): %v", errno)
+		t.Skipf("seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC): %v", errno)
+	}
+	// TSYNC returns the ID of a thread it could not synchronize.
+	if tid != 0 {
+		t.Fatalf("seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC): thread %d has a diverging filter", tid)
 	}
 }

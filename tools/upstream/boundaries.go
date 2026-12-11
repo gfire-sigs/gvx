@@ -1037,6 +1037,7 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/seccomp/precompiledseccomp", "stubfilter_lookup_xplat.go compiles Linux stub seccomp programs at runtime"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/rseqarea", "Linux systrap siblings reference rseqarea layout definitions"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/stubfilter", "Linux stub seccomp builder imports stubfilter"},
+	{[]string{"pkg/sentry/platform/systrap"}, "pkg/hostsyscall", "the mseal probe child makes raw system calls after beforeFork, as forkStub does"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/hostarch", "addrhole_xplat.go returns platform address holes as hostarch.AddrRange"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/errors/linuxerr", "kmsg_xplat.go returns EINVAL for /dev/kmsg writes above 1024 bytes"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/waiter", "kmsg_xplat.go wakes /dev/kmsg and syslog readers via waiter.Queue"},
