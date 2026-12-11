@@ -2,6 +2,28 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.38.10022026120701] - 2026-12-11
+
+This patch release fixes `systrap` startup crashes on Android before 15 QPR1 and lets `NETLINK_ROUTE` sockets join `RTNLGRP_NOTIFY`. It also clarifies unwritable `hostfs` metadata errors, replaces contiguous checkpoint stream buffers with chunks, and keeps `v0.38.x` checkpoint compatibility.
+
+### Platform, Networking, and Filesystem Fixes
+
+- **Android `mseal` probe in `systrap` before Android 15 QPR1 (`pkg/sentry/platform/systrap`)** (#481):
+  - Probes `mseal(2)` inside a forked child process with `SIGSYS` unblocked instead of calling `mseal(2)` directly at Sentry startup.
+  - Prevents fatal `SIGSYS` crashes on Android 12 through early Android 15 where Android seccomp policies block `mseal`.
+- **`RTNLGRP_NOTIFY` membership on `NETLINK_ROUTE` sockets (`pkg/sentry/socket/netlink`, `pkg/abi/linux`, `internal/acceptprog/parityprobe`, `e2e/`)** (#490):
+  - Accepts `RTNLGRP_NOTIFY` through `bind(2)`, `NETLINK_ADD_MEMBERSHIP`, and `NETLINK_DROP_MEMBERSHIP`, matching Linux and unblocking Chromium's address tracker (`nl_groups = 0x113`).
+  - Keeps unsupported groups and non-route protocols rejected with `EOPNOTSUPP`, tests `CAP_NET_ADMIN` broadcast delivery, and checks host-kernel parity in `parityprobe`.
+- **Actionable errors for unwritable `hostfs` metadata (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`, `docs/troubleshooting.md`)** (#496):
+  - Exports `hostfs.ErrMetaDirNotWritable` on `EACCES`, `EPERM`, or `EROFS` for `.gvx_meta.lock`, while preserving Windows `STATUS_FILE_IS_A_DIRECTORY` mapping to `EISDIR`.
+  - Attaches mount-specific hints in `pkg/gvx` for binds (`:ro`, `readonly`, `meta-dir=DIR`), workspaces (`-ro`, `meta-dir=DIR`), volumes, control mounts (`--ro`), and `restore --serve` (`:ro`).
+
+### Checkpoint Performance
+
+- **Chunked checkpoint stream files (`pkg/gvx`, `docs/components/sandbox.md`)** (#497):
+  - Replaces single contiguous `bytes.Buffer` streams in `checkpoint.go` with chunked `chunkFile` buffers growing from 4 KiB to 1 MiB.
+  - Avoids repeated large reallocations and copies during checkpoint save while preserving the existing checkpoint archive format.
+
 ## [v0.38.10012026120701] - 2026-12-11
 
 This patch release adds Linux-compatible TUN `IFF_VNET_HDR` and `IFF_MULTI_QUEUE` support, `NETLINK_ROUTE` policy-rule groups, `/dev/console` (`5:1`), Landlock ABI probing, and NAT egress controls. It also fixes `inotify` short reads, control-checkpoint races, `gvxshim` setgid directory creation, and Windows `systrap` stale traps while keeping `v0.38.x` checkpoint compatibility.
