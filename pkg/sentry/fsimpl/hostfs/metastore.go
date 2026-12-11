@@ -355,6 +355,25 @@ func writeMetaLockSeqs(f *os.File, commitSeq, compactSeq uint64) {
 	_, _ = f.WriteAt(buf[:], 0)
 }
 
+// ErrMetaDirNotWritable reports that a read-write workspace could not open or
+// create .gvx_meta.lock inside its own directory because that directory is not
+// writable.
+var ErrMetaDirNotWritable = errors.New("hostfs: metadata directory is not writable")
+
+func isMetaLockUnwritableError(err error) bool {
+	if errno, ok := hostErrno(err); ok {
+		return errno == linuxerr.EACCES || errno == linuxerr.EPERM || errno == linuxerr.EROFS
+	}
+	return errors.Is(err, fs.ErrPermission)
+}
+
+func wrapMetaLockOpenError(err error, externalMeta bool) error {
+	if !externalMeta && isMetaLockUnwritableError(err) {
+		return fmt.Errorf("%w: %w", ErrMetaDirNotWritable, err)
+	}
+	return fmt.Errorf("hostfs: open %s: %w", MetaLockFileName, err)
+}
+
 // openMetaLock pre-opens .gvx_meta.lock inside the metadata directory before
 // hostlockdown.Apply() seals unbound opens. Read-only workspaces open an
 // existing lock file O_RDONLY without creating one when absent.
@@ -384,7 +403,7 @@ func (w *Workspace) openMetaLock() error {
 			break
 		}
 		if !errors.Is(err, fs.ErrNotExist) || attempt == 3 {
-			return fmt.Errorf("hostfs: open %s: %w", MetaLockFileName, err)
+			return wrapMetaLockOpenError(err, w.externalMeta)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -906,11 +925,10 @@ var (
 )
 
 func isPermissionError(err error) bool {
-	if errors.Is(err, fs.ErrPermission) {
-		return true
+	if errno, ok := hostErrno(err); ok {
+		return errno == linuxerr.EACCES || errno == linuxerr.EPERM
 	}
-	errno, ok := hostErrno(err)
-	return ok && (errno == linuxerr.EACCES || errno == linuxerr.EPERM)
+	return errors.Is(err, fs.ErrPermission)
 }
 
 // appendMeta writes ops as one frame at the end of the journal and flushes the

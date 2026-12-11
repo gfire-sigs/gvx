@@ -116,7 +116,7 @@ func openLocalRPCFSClient(hostPath string, readOnly bool) (client rpcfs.Client, 
 	}
 	ws, err := hostfs.OpenWorkspace(abs, readOnly)
 	if err != nil {
-		return nil, "", false, fmt.Errorf("gvx: open serve mount %q: %w", abs, err)
+		return nil, "", false, fmt.Errorf("gvx: open serve mount %q: %w%s", abs, err, unwritableMetaHint(err, serveUnwritableMetaHint))
 	}
 	return &localRPCFSClient{
 		ws:         ws,

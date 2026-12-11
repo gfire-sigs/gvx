@@ -463,7 +463,7 @@ func (s *Sandbox) applyMountAdd(req control.MountAddRequest, target, kind string
 			ws, wsErr := hostfs.OpenWorkspaceFromDirFD(dirFD, label, req.SingleFileName, req.ReadOnly)
 			if wsErr != nil {
 				releaseExt()
-				return control.MountInfo{}, control.NewErrorf(control.CodeInvalidArgument, "open attached hostfs bind %q: %v", label, wsErr)
+				return control.MountInfo{}, control.NewErrorf(control.CodeInvalidArgument, "open attached hostfs bind %q: %v%s", label, wsErr, unwritableMetaHint(wsErr, controlBindUnwritableMetaHint))
 			}
 			if sharedChunkMemory && mf != nil {
 				ws.SetChunkMemory(&memoryFileChunks{MemoryFile: mf})
@@ -547,7 +547,7 @@ func (s *Sandbox) applyMountAdd(req control.MountAddRequest, target, kind string
 		}
 		ws, err := hostfs.OpenWorkspace(hostPath, req.ReadOnly)
 		if err != nil {
-			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "open bind mount %q: %v", hostPath, err)
+			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "open bind mount %q: %v%s", hostPath, err, unwritableMetaHint(err, controlBindUnwritableMetaHint))
 		}
 		if sharedChunkMemory && mf != nil {
 			ws.SetChunkMemory(&memoryFileChunks{MemoryFile: mf})

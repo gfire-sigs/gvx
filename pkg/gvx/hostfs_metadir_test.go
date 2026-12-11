@@ -16,10 +16,12 @@ package gvx
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -525,4 +527,155 @@ func TestExternalMetaDirWorksUnderHostLockdown(t *testing.T) {
 	if attr, ok := recs["tool-link"]; !ok || attr.Symlink != "tool.sh" {
 		t.Errorf("ReadMetaAt[tool-link] = %+v (ok=%v), want symlink target %q", attr, ok, "tool.sh")
 	}
+}
+
+func TestUnwritableMetaHintGating(t *testing.T) {
+	wrapped := fmt.Errorf("wrap: %w", hostfs.ErrMetaDirNotWritable)
+	if got := unwritableMetaHint(wrapped, controlBindUnwritableMetaHint); got != " ("+controlBindUnwritableMetaHint+")" {
+		t.Errorf("unwritableMetaHint(ErrMetaDirNotWritable) = %q, want parenthetical hint", got)
+	}
+	if got := unwritableMetaHint(errors.New("other"), controlBindUnwritableMetaHint); got != "" {
+		t.Errorf("unwritableMetaHint(other) = %q, want empty", got)
+	}
+}
+
+func TestOpenMountsUnwritableDirHints(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged user and Unix permission bits")
+	}
+
+	makeRODir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		return dir
+	}
+
+	t.Run("bind mount", func(t *testing.T) {
+		dir := makeRODir(t)
+		sb := &Sandbox{cfg: Config{Mounts: []Mount{{Kind: MountBind, HostPath: dir, GuestPath: "/t"}}}}
+		defer sb.closeMounts()
+
+		err := sb.openMounts()
+		if !errors.Is(err, hostfs.ErrMetaDirNotWritable) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("openMounts() = %v, want ErrMetaDirNotWritable + ErrPermission", err)
+		}
+		for _, want := range []string{":ro", "--mount ...,readonly", "--mount ...,meta-dir=DIR"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("bind error %q missing %q", err, want)
+			}
+		}
+		if strings.Contains(err.Error(), "with -ro") {
+			t.Errorf("bind error %q should not suggest workspace flag -ro", err)
+		}
+	})
+
+	t.Run("workspace", func(t *testing.T) {
+		dir := makeRODir(t)
+		sb := &Sandbox{cfg: Config{WorkspacePath: dir}}
+		defer sb.closeMounts()
+
+		err := sb.openMounts()
+		if !errors.Is(err, hostfs.ErrMetaDirNotWritable) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("openMounts() = %v, want ErrMetaDirNotWritable + ErrPermission", err)
+		}
+		for _, want := range []string{"-ro", "--mount ...,meta-dir=DIR"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("workspace error %q missing %q", err, want)
+			}
+		}
+		if strings.Contains(err.Error(), ":ro") {
+			t.Errorf("workspace error %q should not suggest :ro", err)
+		}
+	})
+
+	t.Run("hostfs volume", func(t *testing.T) {
+		volRoot := t.TempDir()
+		volDir := filepath.Join(volRoot, "rovol")
+		if err := os.Mkdir(volDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(volDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(volDir, 0o700) })
+
+		sb := &Sandbox{cfg: Config{
+			VolumeDir: volRoot,
+			Mounts:    []Mount{{Kind: MountVolume, VolumeName: "rovol", Driver: DriverHostfs, GuestPath: "/v"}},
+		}}
+		defer sb.closeMounts()
+
+		err := sb.openMounts()
+		if !errors.Is(err, hostfs.ErrMetaDirNotWritable) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("openMounts(hostfs volume) = %v, want ErrMetaDirNotWritable + ErrPermission", err)
+		}
+		if !strings.Contains(err.Error(), volumeUnwritableMetaHint) {
+			t.Errorf("hostfs volume error %q missing %q", err, volumeUnwritableMetaHint)
+		}
+		for _, forbidden := range []string{":ro", "-ro", "meta-dir="} {
+			if strings.Contains(err.Error(), forbidden) {
+				t.Errorf("hostfs volume error %q should not contain %q", err, forbidden)
+			}
+		}
+	})
+
+	t.Run("unwritable external MetaDir omits hint", func(t *testing.T) {
+		dir := t.TempDir()
+		metaDir := makeRODir(t)
+		sb := &Sandbox{cfg: Config{Mounts: []Mount{{Kind: MountBind, HostPath: dir, GuestPath: "/t", MetaDir: metaDir}}}}
+		defer sb.closeMounts()
+
+		err := sb.openMounts()
+		if err == nil || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("openMounts(unwritable MetaDir) = %v, want ErrPermission", err)
+		}
+		if errors.Is(err, hostfs.ErrMetaDirNotWritable) {
+			t.Errorf("unwritable external MetaDir error %v unexpectedly matched ErrMetaDirNotWritable", err)
+		}
+		for _, forbidden := range []string{":ro", "--mount", "meta-dir="} {
+			if strings.Contains(err.Error(), forbidden) {
+				t.Errorf("unwritable external MetaDir error %q should not contain %q", err, forbidden)
+			}
+		}
+	})
+
+	t.Run("bind with external MetaDir succeeds", func(t *testing.T) {
+		dir := makeRODir(t)
+		metaDir := t.TempDir()
+		sb := &Sandbox{cfg: Config{Mounts: []Mount{{Kind: MountBind, HostPath: dir, GuestPath: "/t", MetaDir: metaDir}}}}
+		defer sb.closeMounts()
+
+		if err := sb.openMounts(); err != nil {
+			t.Fatalf("openMounts(MetaDir) failed: %v", err)
+		}
+	})
+
+	t.Run("bind with ReadOnly succeeds", func(t *testing.T) {
+		dir := makeRODir(t)
+		sb := &Sandbox{cfg: Config{Mounts: []Mount{{Kind: MountBind, HostPath: dir, GuestPath: "/t", ReadOnly: true}}}}
+		defer sb.closeMounts()
+
+		if err := sb.openMounts(); err != nil {
+			t.Fatalf("openMounts(ReadOnly) failed: %v", err)
+		}
+	})
+
+	t.Run("serve mount", func(t *testing.T) {
+		dir := makeRODir(t)
+		client, _, _, err := openLocalRPCFSClient(dir, false)
+		if err == nil {
+			_ = client.Close()
+			t.Fatal("openLocalRPCFSClient succeeded on unwritable dir")
+		}
+		if !errors.Is(err, hostfs.ErrMetaDirNotWritable) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("openLocalRPCFSClient() = %v, want ErrMetaDirNotWritable + ErrPermission", err)
+		}
+		if !strings.Contains(err.Error(), ":ro") || strings.Contains(err.Error(), "meta-dir=") {
+			t.Errorf("serve error %q should suggest :ro without meta-dir=", err)
+		}
+	})
 }
