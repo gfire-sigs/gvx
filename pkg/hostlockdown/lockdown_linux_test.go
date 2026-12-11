@@ -25,6 +25,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -802,19 +803,14 @@ func TestAddLandlockMountRuleRejectsSymlinkAndMismatchedType(t *testing.T) {
 	if runtime.GOOS == "android" {
 		t.Skip("Android Zygote seccomp traps Landlock calls")
 	}
-	abiRaw, _, errno := unix.Syscall(
-		unix.SYS_LANDLOCK_CREATE_RULESET,
-		0,
-		0,
-		unix.LANDLOCK_CREATE_RULESET_VERSION,
-	)
-	if errno == unix.ENOSYS || errno == unix.EOPNOTSUPP {
-		t.Skipf("Landlock unavailable on this kernel: %v", errno)
+	abi, err := ProbeLandlockABI()
+	if errors.Is(err, ErrUnsupported) {
+		t.Skipf("Landlock unavailable on this kernel: %v", err)
 	}
-	if errno != 0 {
-		t.Fatalf("query Landlock ABI: %v", errno)
+	if err != nil {
+		t.Fatalf("ProbeLandlockABI: %v", err)
 	}
-	handled := landlockHandledAccessFS(int(abiRaw))
+	handled := landlockHandledAccessFS(abi)
 	attr := landlockRulesetAttrFS{handledAccessFS: handled}
 	fdRaw, _, errno := unix.Syscall(
 		unix.SYS_LANDLOCK_CREATE_RULESET,
@@ -979,4 +975,198 @@ func TestLinuxApplyWithSymlinkToSingleFileMountBlocksSiblingFiles(t *testing.T) 
 	} else if !isAccessDenied(nErr) {
 		t.Errorf("create file in target parent directory = %v, want EACCES or EPERM", nErr)
 	}
+}
+
+func TestInterpretLandlockProbe(t *testing.T) {
+	abi, err := interpretLandlockProbe(6, 0)
+	if err != nil || abi != 6 {
+		t.Fatalf("interpretLandlockProbe(6, 0) = (%d, %v), want (6, nil)", abi, err)
+	}
+	if abi, err := interpretLandlockProbe(0, 0); err == nil || abi != 0 {
+		t.Fatalf("interpretLandlockProbe(0, 0) = (%d, %v), want error", abi, err)
+	}
+	for _, errno := range []syscall.Errno{unix.ENOSYS, unix.EOPNOTSUPP, unix.EPERM} {
+		abi, err := interpretLandlockProbe(0, errno)
+		if abi != 0 || !errors.Is(err, ErrUnsupported) || !errors.Is(err, errno) {
+			t.Fatalf("interpretLandlockProbe(0, %v) = (%d, %v), want ErrUnsupported+%v", errno, abi, err, errno)
+		}
+	}
+	abi, err = interpretLandlockProbe(0, unix.EINVAL)
+	if abi != 0 || errors.Is(err, ErrUnsupported) || !errors.Is(err, unix.EINVAL) {
+		t.Fatalf("interpretLandlockProbe(0, EINVAL) = (%d, %v), want non-ErrUnsupported EINVAL", abi, err)
+	}
+}
+
+func TestFormatLandlockMountError(t *testing.T) {
+	for _, errno := range []syscall.Errno{unix.ENOSYS, unix.EOPNOTSUPP, unix.EPERM} {
+		mountErr := formatLandlockMountError(errno)
+		if !errors.Is(mountErr, ErrUnsupported) || !errors.Is(mountErr, errno) {
+			t.Fatalf("formatLandlockMountError(%v) = %v, want ErrUnsupported+%v", errno, mountErr, errno)
+		}
+		msg := mountErr.Error()
+		idxExt4 := strings.Index(msg, "ext4lite")
+		idxBind := strings.Index(msg, "--allow-bind-attach")
+		idxDisable := strings.Index(msg, "-lockdown=false")
+		if idxExt4 < 0 || idxBind < 0 || idxDisable < 0 {
+			t.Fatalf("formatLandlockMountError message %q missing expected options", msg)
+		}
+		if !(idxExt4 < idxBind && idxBind < idxDisable) {
+			t.Fatalf("formatLandlockMountError option order wrong in %q: want ext4lite before --allow-bind-attach before -lockdown=false", msg)
+		}
+	}
+}
+
+// installTestFilterBlockingLandlock extends installTestFilter with a
+// KillProcess rule on SYS_LANDLOCK_CREATE_RULESET so any uncached Landlock
+// probe after lockdown terminates the child with SIGSYS.
+func installTestFilterBlockingLandlock(allowDirfdOpen bool) func() error {
+	return func() error {
+		killLandlock := &seccomp.Program{
+			RuleSets: []seccomp.RuleSet{
+				{
+					Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+						unix.SYS_LANDLOCK_CREATE_RULESET: seccomp.MatchAll{},
+					}),
+					Action: seccomp.KillProcess,
+				},
+			},
+			Options: seccomp.ProgramOptions{DefaultAction: seccomp.Allow},
+		}
+		if err := killLandlock.Install(nil); err != nil {
+			return err
+		}
+		return installTestFilter(allowDirfdOpen)()
+	}
+}
+
+func TestProbeLandlockABIAfterLockdown(t *testing.T) {
+	if os.Getenv(childEnv) == "" {
+		parentABI, parentErr := ProbeLandlockABI()
+		if parentErr != nil && !errors.Is(parentErr, ErrUnsupported) {
+			t.Fatalf("parent ProbeLandlockABI: %v", parentErr)
+		}
+		parentUnsupported := "0"
+		if errors.Is(parentErr, ErrUnsupported) {
+			parentUnsupported = "1"
+		}
+		mountDir := t.TempDir()
+		for _, tc := range []struct {
+			name            string
+			allowBindAttach string
+			failFilter      string
+			mountDir        string
+		}{
+			{name: "Default", allowBindAttach: "0", failFilter: "0"},
+			{name: "AllowBindAttach", allowBindAttach: "1", failFilter: "0", mountDir: mountDir},
+			{name: "FailedPostSeccompApply", allowBindAttach: "1", failFilter: "1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				out, err := runChild(
+					t,
+					"TestProbeLandlockABIAfterLockdown",
+					"GVX_TEST_ALLOW_BIND_ATTACH="+tc.allowBindAttach,
+					"GVX_TEST_FAIL_FILTER="+tc.failFilter,
+					"GVX_TEST_MOUNT_DIR="+tc.mountDir,
+					"GVX_TEST_PARENT_ABI="+strconv.Itoa(parentABI),
+					"GVX_TEST_PARENT_UNSUP="+parentUnsupported,
+				)
+				if err != nil {
+					t.Fatalf("child failed: %v\n%s", err, out)
+				}
+			})
+		}
+		return
+	}
+
+	allowBind := os.Getenv("GVX_TEST_ALLOW_BIND_ATTACH") == "1"
+	failFilter := os.Getenv("GVX_TEST_FAIL_FILTER") == "1"
+	mountDir := os.Getenv("GVX_TEST_MOUNT_DIR")
+	wantABI, err := strconv.Atoi(os.Getenv("GVX_TEST_PARENT_ABI"))
+	if err != nil {
+		t.Fatalf("parse parent ABI: %v", err)
+	}
+	wantUnsup := os.Getenv("GVX_TEST_PARENT_UNSUP") == "1"
+
+	verifyProbe := func(stage string, abi int, probeErr error) {
+		t.Helper()
+		if errors.Is(probeErr, errProbeAfterLockdown) {
+			t.Fatalf("%s: ProbeLandlockABI returned uncached fallback %v", stage, probeErr)
+		}
+		if wantUnsup {
+			if abi != 0 || !errors.Is(probeErr, ErrUnsupported) {
+				t.Fatalf("%s: ProbeLandlockABI = (%d, %v), want (0, ErrUnsupported)", stage, abi, probeErr)
+			}
+			return
+		}
+		if probeErr != nil || abi != wantABI {
+			t.Fatalf("%s: ProbeLandlockABI = (%d, %v), want (%d, nil)", stage, abi, probeErr, wantABI)
+		}
+	}
+
+	if failFilter {
+		// Simulate a partial Apply where seccomp installs (blocking Landlock
+		// with KillProcess) and the filter callback fails afterward, plus a
+		// forced uncached post-seccomp probe check.
+		_, applyErr := Apply(Options{
+			AllowBindAttach:  allowBind,
+			AllowOutboundNet: true,
+			InstallSyscallFilter: func() error {
+				if err := installTestFilterBlockingLandlock(false)(); err != nil {
+					return err
+				}
+				return errors.New("simulated post-install failure")
+			},
+		})
+		if applyErr == nil {
+			t.Fatal("Apply with failing filter succeeded, want error")
+		}
+		// Cached probe must succeed without triggering SIGSYS.
+		abi, probeErr := ProbeLandlockABI()
+		verifyProbe("after-failed-apply-cached", abi, probeErr)
+		// Even if the cache were empty after Apply sets syscallFilterAttempted,
+		// ProbeLandlockABI and probeLandlockABILocked must return
+		// errProbeAfterLockdown without triggering SIGSYS.
+		landlockProbeDone.Store(false)
+		if abi, probeErr := ProbeLandlockABI(); abi != 0 || !errors.Is(probeErr, errProbeAfterLockdown) {
+			t.Fatalf("uncached post-seccomp ProbeLandlockABI = (%d, %v), want (0, errProbeAfterLockdown)", abi, probeErr)
+		}
+		if runtime.GOOS != "android" {
+			lockdownMu.Lock()
+			abi, probeErr := probeLandlockABILocked()
+			lockdownMu.Unlock()
+			if abi != 0 || !errors.Is(probeErr, errProbeAfterLockdown) {
+				t.Fatalf("uncached post-seccomp probeLandlockABILocked = (%d, %v), want (0, errProbeAfterLockdown)", abi, probeErr)
+			}
+		}
+		return
+	}
+
+	var mounts []HostMount
+	if mountDir != "" {
+		mounts = []HostMount{{Path: mountDir}}
+	}
+	var onAppliedCalled bool
+	if _, err := Apply(Options{
+		Mounts:               mounts,
+		AllowBindAttach:      allowBind,
+		AllowOutboundNet:     true,
+		InstallSyscallFilter: installTestFilterBlockingLandlock(false),
+		OnApplied: func() {
+			onAppliedCalled = true
+			// Calling ProbeLandlockABI inside OnApplied (while lockdownMu is
+			// held) must return the cached result without deadlocking or SIGSYS.
+			abi, probeErr := ProbeLandlockABI()
+			verifyProbe("on-applied", abi, probeErr)
+		},
+	}); err != nil {
+		t.Fatalf("Apply(allowBind=%v): %v", allowBind, err)
+	}
+	if !onAppliedCalled {
+		t.Fatal("OnApplied was not called")
+	}
+
+	// ProbeLandlockABI must return the pre-lockdown cached result without
+	// invoking SYS_LANDLOCK_CREATE_RULESET under seccomp (which would trigger SIGSYS).
+	abi, probeErr := ProbeLandlockABI()
+	verifyProbe("post-apply", abi, probeErr)
 }

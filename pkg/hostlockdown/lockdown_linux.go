@@ -51,16 +51,15 @@ func applyOSLockdown(opts Options) (Status, error) {
 
 	var mountsReal []string
 	if opts.AllowBindAttach {
-		// Landlock rulesets cannot be extended after landlock_restrict_self, so
-		// live bind-mount FD attach skips Landlock while seccomp still enforces
-		// descriptor-relative opens and blocks AT_FDCWD, open, execve, and fork.
-		mountsReal = make([]string, 0, len(opts.Mounts))
+		// Prime the cached Landlock probe before seccomp blocks Landlock syscalls.
+		_, _ = probeLandlockABILocked()
+		// AllowBindAttach skips Landlock for both boot-time and runtime mounts.
+		// Seccomp still requires a non-negative dirfd on openat and openat2,
+		// and blocks AT_FDCWD, open, execve, and fork.
 		for _, m := range opts.Mounts {
-			_, realPath, err := resolveMountPath(m.Path)
-			if err != nil {
+			if _, _, err := resolveMountPath(m.Path); err != nil {
 				return Status{}, err
 			}
-			mountsReal = append(mountsReal, realPath)
 		}
 	} else {
 		var err error
@@ -70,6 +69,7 @@ func applyOSLockdown(opts Options) (Status, error) {
 		}
 	}
 
+	syscallFilterAttempted.Store(true)
 	if err := opts.InstallSyscallFilter(); err != nil {
 		return Status{}, fmt.Errorf("hostlockdown: install the syscall filter: %w", err)
 	}

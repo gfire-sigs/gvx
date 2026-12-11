@@ -66,8 +66,10 @@ const (
 	supportedGroups = 1<<(linux.RTNLGRP_LINK-1) |
 		1<<(linux.RTNLGRP_IPV4_IFADDR-1) |
 		1<<(linux.RTNLGRP_IPV4_ROUTE-1) |
+		1<<(linux.RTNLGRP_IPV4_RULE-1) |
 		1<<(linux.RTNLGRP_IPV6_IFADDR-1) |
-		1<<(linux.RTNLGRP_IPV6_ROUTE-1)
+		1<<(linux.RTNLGRP_IPV6_ROUTE-1) |
+		1<<(linux.RTNLGRP_IPV6_RULE-1)
 )
 
 var errNoFilter = syserr.New("no filter attached", errno.ENOENT)

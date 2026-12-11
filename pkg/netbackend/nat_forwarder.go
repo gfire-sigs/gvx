@@ -96,8 +96,9 @@ type StreamInterceptor func(ctx context.Context, dstAddr string, guestConn, host
 // TCPEgressFilter reports whether the forwarder may dial a guest TCP
 // connection to the host address dst, the address it would dial. The forwarder
 // calls it before dialing a new connection and before invoking
-// StreamInterceptor. A denied connection triggers no host dial and drops the
-// SYN silently, matching a policy denial. It runs on the packet path of the
+// StreamInterceptor. A denied connection triggers no host dial. The forwarder
+// drops its SYN silently, matching a policy denial, unless
+// NATConfig.TCPEgressReset is set. The filter runs on the packet path of the
 // guest stack, so it must return quickly and be safe for concurrent use.
 // Connections to the virtual resolver at 10.0.2.3:53 bypass it.
 type TCPEgressFilter func(dst netip.AddrPort) bool
@@ -114,7 +115,21 @@ type UDPEgressFilter func(dst netip.AddrPort) bool
 type NATConfig struct {
 	// IsolateLAN blocks outbound connections to RFC1918 private networks,
 	// link-local ranges, and host loopback addresses (including 10.0.2.2).
+	// IsolateLANAllow exempts listed private prefixes.
 	IsolateLAN bool
+
+	// IsolateLANAllow lists the private prefixes that IsolateLAN leaves
+	// reachable, such as the network of a NAS. ValidateIsolateLANAllow states
+	// the rules for a prefix, and NewNATStack rejects a list that breaks them.
+	// NewNATStack copies the list. The list has no effect while IsolateLAN is
+	// off.
+	//
+	// The list lifts the IsolateLAN refusal of private addresses only. The
+	// host gateway and the loopback, link-local, and multicast addresses stay
+	// refused. A listed address still passes through Policy, ControlTCPAddr,
+	// the egress filters, and StreamInterceptor. A prefix grants every address
+	// in it, so list the narrowest range that the guest needs.
+	IsolateLANAllow []netip.Prefix
 
 	// DialContext dials outbound host connections. When nil, a default
 	// net.Dialer is used.
@@ -151,6 +166,12 @@ type NATConfig struct {
 	// TCPEgressFilter optionally admits or drops each outbound TCP connection
 	// before the host dial. A nil filter admits every connection.
 	TCPEgressFilter TCPEgressFilter
+
+	// TCPEgressReset makes a connection that TCPEgressFilter denies fail at
+	// once with a reset, as a refusal by IsolateLAN does. The guest sees
+	// ECONNREFUSED. By default the SYN is dropped, and the guest waits for its
+	// own timeout. It has no effect without TCPEgressFilter.
+	TCPEgressReset bool
 
 	// UDPEgressFilter optionally admits or drops each outbound UDP flow. A nil
 	// filter admits every flow.
@@ -369,6 +390,12 @@ func NewNATStack(cfg NATConfig) (*stack.Stack, *NATForwarder, error) {
 	}
 	if cfg.Policy != nil && (cfg.StreamInterceptor != nil || cfg.LookupHost != nil) {
 		return nil, nil, errors.New("netbackend: NAT policy requires built-in stream and DNS relays")
+	}
+	// Validate the copy that the forwarder keeps, so a later write by the
+	// caller cannot add a prefix that skipped validation.
+	cfg.IsolateLANAllow = slices.Clone(cfg.IsolateLANAllow)
+	if err := ValidateIsolateLANAllow(cfg.IsolateLANAllow); err != nil {
+		return nil, nil, err
 	}
 	s, err := NewLoopbackStack(cfg.Stack)
 	if err != nil {
@@ -967,10 +994,12 @@ func (nf *NATForwarder) resolveOutboundTarget(proto tcpip.TransportProtocolNumbe
 		return netip.AddrPort{}, fmt.Errorf("netbackend: outbound access to broadcast address %s is not allowed", dstIP)
 	}
 	if nf.IsolateLAN() {
+		// IsolateLANAllow relaxes the private arm only. The gateway, link-local,
+		// and multicast arms never consult it.
 		switch {
 		case dstIP == dnsGatewayAddr:
 			return netip.AddrPort{}, fmt.Errorf("netbackend: outbound access to host gateway %s blocked by -isolate-lan", dstIP)
-		case dstIP.IsPrivate(), dstIP.IsLinkLocalUnicast(), dstIP.IsMulticast():
+		case dstIP.IsPrivate() && !isolateLANAllows(nf.cfg.IsolateLANAllow, dstIP), dstIP.IsLinkLocalUnicast(), dstIP.IsMulticast():
 			return netip.AddrPort{}, fmt.Errorf("netbackend: outbound access to private/local address %s blocked by -isolate-lan", dstIP)
 		}
 	}
@@ -1065,8 +1094,13 @@ func (nf *NATForwarder) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 	if nf.cfg.TCPEgressFilter != nil && !nf.cfg.TCPEgressFilter(target) {
-		nf.log.Debug("netbackend: drop guest TCP connection by egress filter", "target", target)
-		r.Complete(false)
+		if nf.cfg.TCPEgressReset {
+			nf.log.Debug("netbackend: reset guest TCP connection by egress filter", "target", target)
+			r.CompleteNATRejection(nil)
+		} else {
+			nf.log.Debug("netbackend: drop guest TCP connection by egress filter", "target", target)
+			r.Complete(false)
+		}
 		return
 	}
 	if target.Addr() != dstIP {

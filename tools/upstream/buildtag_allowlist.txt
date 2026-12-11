@@ -54,8 +54,10 @@ seam pkg/hostarch/hostarch_arm64.go
 # each component in each layer again.
 seam pkg/sentry/fsimpl/overlay/overlay.go
 # The directories of an overlay can report the numbers of a disk
-# (pkg/sentry/fsimpl/overlay/dirdev_xplat.go), and Scratch mode relaxes
+# (pkg/sentry/fsimpl/overlay/dirdev_xplat.go). Scratch mode relaxes
 # write permission checks across overlay operations (scratch_xplat.go).
+# ensureOpenableLocked enforces MS_NODEV before delegating device opens
+# to an underlying layer mount.
 seam pkg/sentry/fsimpl/overlay/filesystem.go
 seam pkg/sentry/fsimpl/overlay/regular_file.go
 # PrepareSave drains and latches fs.unused closed until BeforeResume
@@ -263,8 +265,9 @@ seam pkg/sentry/socket/netlink/netfilter/protocol.go
 # sends no acknowledgement after an error message that a handler wrote itself, as the subsystem
 # IPSET does (pkg/sentry/socket/netlink/netfilter/ipset_xplat.go). A checkpoint records a dump in
 # progress in the dumpResume field, and the restored socket ends it with NLMSG_DONE and
-# NLM_F_DUMP_INTR. The socket.go seams add the field and the beforeSave and afterLoad hooks that
-# call dump_xplat.go. The generator emits the hooks and the field into netlink_state_autogen.go.
+# NLM_F_DUMP_INTR. The socket.go seams add the field, the beforeSave and afterLoad hooks that
+# call dump_xplat.go, and RTNLGRP_IPV4_RULE and RTNLGRP_IPV6_RULE in supportedGroups.
+# The generator emits the hooks and the field into netlink_state_autogen.go.
 seam pkg/sentry/socket/netlink/socket.go
 seam pkg/sentry/socket/netlink/netlink_state_autogen.go
 
@@ -338,6 +341,7 @@ linux-only pkg/sentry/platform/systrap/sysmsg/
 linux-only pkg/sentry/platform/systrap/usertrap/
 # Content seam: renderStubFilter looks the program up through lookupStubFilter. The go branch checks in
 # programs that its generator built on amd64, so other architectures build them from the rules.
+# stubInit skips mseal when msealTrapped (mseal_probe_xplat.go) finds that a seccomp filter traps it.
 seam pkg/sentry/platform/systrap/stub_unsafe.go
 # Content seam: init installs the seccomp listener through installSeccompNotifyIfFree, which falls back to
 # the futex loop on EBUSY when a parent sandbox owns the only listener of the filter chain.
@@ -471,3 +475,16 @@ seam runsc/boot/filter/config/config.go
 # Content seam: hashTypeSig hashes interface types with NumMethod and String rather than
 # reflect.Type.Method, keeping cmd/link dead-method elimination active across the binary.
 seam pkg/state/graph_typecache_unsafe.go
+
+# Content seam: Inotify.Read tests whether the event queue is empty before rejecting short buffers
+# with EINVAL, matching Linux inotify_read() for blocking and non-blocking reads.
+seam pkg/sentry/vfs/inotify.go
+
+# Content seams: /dev/net/tun supports IFF_VNET_HDR, IFF_MULTI_QUEUE, TUNGETFEATURES,
+# TUNGETVNETHDRSZ, TUNSETVNETHDRSZ, TUNSETOFFLOAD, TUNSETQUEUE, partial checksum
+# completion, and TCP GSO in software (pkg/tcpip/link/tun/{vnet,mq}_xplat.go,
+# pkg/sentry/devices/tundev/vnet_xplat.go).
+seam pkg/sentry/devices/tundev/tundev.go
+seam pkg/sentry/socket/netstack/tun.go
+seam pkg/tcpip/link/tun/device.go
+seam pkg/tcpip/link/tun/tun_state_autogen.go

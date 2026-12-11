@@ -16,6 +16,7 @@ func (d *Device) StateFields() []string {
 	return []string{
 		"Queue",
 		"endpoint",
+		"detached",
 		"notifyHandle",
 		"flags",
 	}
@@ -28,8 +29,9 @@ func (d *Device) StateSave(stateSinkObject state.Sink) {
 	d.beforeSave()
 	stateSinkObject.Save(0, &d.Queue)
 	stateSinkObject.Save(1, &d.endpoint)
-	stateSinkObject.Save(2, &d.notifyHandle)
-	stateSinkObject.Save(3, &d.flags)
+	stateSinkObject.Save(2, &d.detached)
+	stateSinkObject.Save(3, &d.notifyHandle)
+	stateSinkObject.Save(4, &d.flags)
 }
 
 func (d *Device) afterLoad(context.Context) {}
@@ -38,8 +40,9 @@ func (d *Device) afterLoad(context.Context) {}
 func (d *Device) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &d.Queue)
 	stateSourceObject.Load(1, &d.endpoint)
-	stateSourceObject.Load(2, &d.notifyHandle)
-	stateSourceObject.Load(3, &d.flags)
+	stateSourceObject.Load(2, &d.detached)
+	stateSourceObject.Load(3, &d.notifyHandle)
+	stateSourceObject.Load(4, &d.flags)
 }
 
 func (f *Flags) StateTypeName() string {
@@ -52,6 +55,8 @@ func (f *Flags) StateFields() []string {
 		"TAP",
 		"NoPacketInfo",
 		"Exclusive",
+		"VnetHdr",
+		"MultiQueue",
 	}
 }
 
@@ -64,6 +69,8 @@ func (f *Flags) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(1, &f.TAP)
 	stateSinkObject.SaveBool(2, &f.NoPacketInfo)
 	stateSinkObject.SaveBool(3, &f.Exclusive)
+	stateSinkObject.SaveBool(4, &f.VnetHdr)
+	stateSinkObject.SaveBool(5, &f.MultiQueue)
 }
 
 func (f *Flags) afterLoad(context.Context) {}
@@ -74,6 +81,8 @@ func (f *Flags) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadBool(1, &f.TAP)
 	stateSourceObject.LoadBool(2, &f.NoPacketInfo)
 	stateSourceObject.LoadBool(3, &f.Exclusive)
+	stateSourceObject.LoadBool(4, &f.VnetHdr)
+	stateSourceObject.LoadBool(5, &f.MultiQueue)
 }
 
 func (e *tunEndpoint) StateTypeName() string {
@@ -86,8 +95,13 @@ func (e *tunEndpoint) StateFields() []string {
 		"Endpoint",
 		"name",
 		"isTap",
-		"persistent",
+		"multiQueue",
+		"vnetHdrSize",
+		"numQueues",
 		"closed",
+		"devices",
+		"numDisabled",
+		"persistent",
 	}
 }
 
@@ -100,8 +114,13 @@ func (e *tunEndpoint) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &e.Endpoint)
 	stateSinkObject.SaveString(2, &e.name)
 	stateSinkObject.SaveBool(3, &e.isTap)
-	stateSinkObject.SaveBool(4, &e.persistent)
-	stateSinkObject.SaveBool(5, &e.closed)
+	stateSinkObject.SaveBool(4, &e.multiQueue)
+	stateSinkObject.Save(5, &e.vnetHdrSize)
+	stateSinkObject.Save(6, &e.numQueues)
+	stateSinkObject.Save(7, &e.closed)
+	stateSinkObject.Save(8, &e.devices)
+	stateSinkObject.SaveInt(9, &e.numDisabled)
+	stateSinkObject.SaveBool(10, &e.persistent)
 }
 
 func (e *tunEndpoint) afterLoad(context.Context) {}
@@ -112,8 +131,13 @@ func (e *tunEndpoint) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.Load(1, &e.Endpoint)
 	stateSourceObject.LoadString(2, &e.name)
 	stateSourceObject.LoadBool(3, &e.isTap)
-	stateSourceObject.LoadBool(4, &e.persistent)
-	stateSourceObject.LoadBool(5, &e.closed)
+	stateSourceObject.LoadBool(4, &e.multiQueue)
+	stateSourceObject.Load(5, &e.vnetHdrSize)
+	stateSourceObject.Load(6, &e.numQueues)
+	stateSourceObject.Load(7, &e.closed)
+	stateSourceObject.Load(8, &e.devices)
+	stateSourceObject.LoadInt(9, &e.numDisabled)
+	stateSourceObject.LoadBool(10, &e.persistent)
 }
 
 func (r *tunEndpointRefs) StateTypeName() string {

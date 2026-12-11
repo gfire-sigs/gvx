@@ -2,6 +2,44 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.38.10012026120701] - 2026-12-11
+
+This patch release adds Linux-compatible TUN `IFF_VNET_HDR` and `IFF_MULTI_QUEUE` support, `NETLINK_ROUTE` policy-rule groups, `/dev/console` (`5:1`), Landlock ABI probing, and NAT egress controls. It also fixes `inotify` short reads, control-checkpoint races, `gvxshim` setgid directory creation, and Windows `systrap` stale traps while keeping `v0.38.x` checkpoint compatibility.
+
+### Networking, TUN, and Netlink Parity
+
+- **TUN `IFF_VNET_HDR`, offloads, checksum, TCP GSO, and `IFF_MULTI_QUEUE` (`pkg/sentry/devices/tundev`, `pkg/tcpip/link/tun`, `pkg/abi/linux`)** (#502, #503):
+  - Adds `IFF_VNET_HDR`, `TUNGETFEATURES`, `TUNGETVNETHDRSZ`, `TUNSETVNETHDRSZ`, and `TUNSETOFFLOAD` matching Linux `drivers/net/tun.c` so `wireguard-go`, `amneziawg-go`, NetBird, and Tailscale can open `/dev/net/tun` devices (#502).
+  - Completes `VIRTIO_NET_HDR_F_NEEDS_CSUM` checksums, segments `GSO_TCPV4` and `GSO_TCPV6` writes in software, and prepends zeroed `virtio_net_hdr` headers on reads (#502).
+  - Supports `IFF_MULTI_QUEUE` and `TUNSETQUEUE` transitions, enforces single-queue `EBUSY` and the 256-queue cap, shares `vnetHdrSize` per interface, and wakes descriptors on NIC removal (#503).
+- **`NETLINK_ROUTE` policy-rule multicast groups (`pkg/sentry/socket/netlink/route`, `pkg/abi/linux`)** (#501):
+  - Supports `RTNLGRP_IPV4_RULE` (group 8) and `RTNLGRP_IPV6_RULE` (group 19) subscriptions, requires `NLM_F_REQUEST` on policy-rule commands, and emits `RTM_NEWRULE` and `RTM_DELRULE` notifications.
+- **NAT egress hooks, `IsolateLANAllow`, and TCP reset option (`pkg/netbackend`, `pkg/gvx`, `docs/components/netbackend.md`)** (#488, #489, #499, #500):
+  - Isolates process-wide `tcpip.danglingEndpoints` on private NAT, WireGuard DNS, and multi-sandbox stacks so checkpoints exclude relay state (#488).
+  - Adds `TCPEgressFilter`, `TCPEgressReset` (returning `ECONNREFUSED` via `RST`), `LookupHost` with `ErrDNSRefused`, and `IsolateLANAllow` private-prefix exemptions (#488, #489, #499).
+  - Documents per-destination NAT UDP source-port mapping and pins it with a host-socket test (#500).
+
+### Guest Devices, Filesystem, and Host Lockdown
+
+- **`/dev/console` character device (`pkg/gvx`, `pkg/sentry/fsimpl/devtmpfs`)** (#504):
+  - Registers character device `5:1` (`/dev/console`) backed by the sandbox TTY or an output-only stream so `systemd` PID 1 guests write boot logs to sandbox stdout.
+  - Creates `/dev/console` and `/dev/char/5:1` without following symlinks, enforces `MS_NODEV` on stdio and overlay devices, and restricts `devtmpfs` to internal mounts.
+- **`inotify` short-buffer read semantics (`pkg/sentry/vfs`)** (#492):
+  - Tests queue emptiness before rejecting buffers shorter than `inotifyEventBaseSize`. Empty queues return `EAGAIN` or block so zero-byte pollers like `go-fsnotify` and Tailscale succeed.
+- **Linux Landlock ABI probing and bind-attach hints (`pkg/hostlockdown`, `pkg/gvx`, `pkg/rungvx`, `docs/`)** (#505):
+  - Probes and caches the host Landlock ABI before seccomp installation and reports the ABI or unavailable errno (`ENOSYS`, `EOPNOTSUPP`, `EPERM`) in `SystemInfo.HostLockdown`.
+  - Clarifies `--allow-bind-attach` hints, CLI flag help, Zsh completion, and documentation for boot-time binds without Landlock.
+
+### Concurrency, Shim, and Platform Reliability
+
+- **Control RPC and checkpoint serialization (`pkg/gvx`, `pkg/sentry/kernel`)** (#506):
+  - Bounds `Sandbox.opMu.RLock` around kernel and VFS work, releases VFS references before unlocking, and drops `opMu` across stream I/O. Isolates host `kernel.log` followers in an unsaved `KernelLog.hostQueue`.
+  - Pins destination and file inode identity across chunked `fs.import` and `fs.export`, loops short `PWrite` calls, and restores read-only modes on `hostfs` and `rpcfs`. Publishes `rpcMountEntry.stream` after `MountServeResponse`.
+- **Shim setgid `mkdir`, Windows `systrap`, and test stability (`internal/gvxshim`, `pkg/sentry/platform/systrap`, `internal/acceptprog/cpumaxprobe`, `pkg/gvx`, `docs/systrap-windows.md`)** (#506):
+  - Creates private shim directories atomically via sibling temp directories with `O_NOFOLLOW` `S_ISGID` clearing and `RENAME_NOREPLACE` or `RENAME_EXCL` without mutating existing unsafe entries.
+  - Classifies active, stale, and guest traps atomically in Windows `systrap` `lookupTrapSite` using `blk.frame()` on `amd64` with one retry per generation.
+  - Adds CPU readiness waits in `cpumaxprobe` and adds `os.Args[0]` fallback with HVF marker stripping and Windows case-insensitive environment deduplication in `pkg/gvx` helper tests.
+
 ## [v0.38.10002026120701] - 2026-12-09
 
 This release adds `noatime` for `ext4lite` volumes, outbound NAT UDP filtering for embedders, Go `1.27.5`, and upstream gVisor `release-20261207.1`. It also ships security, locking, performance, and release-gate improvements while keeping checkpoint compatibility with `v0.37.x` bundles.

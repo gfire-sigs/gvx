@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/hostlockdown"
@@ -43,18 +44,19 @@ import (
 )
 
 type rpcMountEntry struct {
-	target            string
-	label             string
-	readOnly          bool
-	backingReadOnly   bool
-	clientReadOnly    bool
-	singleFile        bool
-	detached          bool
-	checkpointClosing atomic.Bool
-	handle            *rpcfs.Handle
-	stream            *control.Stream
-	cancel            context.CancelFunc
-	client            rpcfs.Client
+	target             string
+	label              string
+	readOnly           bool
+	backingReadOnly    bool
+	clientReadOnly     bool
+	singleFile         bool
+	detached           bool
+	checkpointClosing  atomic.Bool
+	checkpointDetached atomic.Bool
+	handle             *rpcfs.Handle
+	stream             *control.Stream
+	cancel             context.CancelFunc
+	client             rpcfs.Client
 }
 
 func (s *Sandbox) rpcSaveQuiescers() []saveQuiescer {
@@ -72,56 +74,78 @@ func (s *Sandbox) rpcSaveQuiescers() []saveQuiescer {
 	return out
 }
 
+type rpcMountCleanupSnapshot struct {
+	target string
+	stream *control.Stream
+	handle *rpcfs.Handle
+	cancel context.CancelFunc
+	client rpcfs.Client
+}
+
+func notifyRPCFSDetached(stream *control.Stream, target string) {
+	if stream == nil {
+		return
+	}
+	notifyCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = stream.SendEvent(notifyCtx, "rpcfs.detached", map[string]string{
+		"target": target,
+		"reason": "checkpoint",
+	})
+	cancel()
+	stream.CloseEvents()
+}
+
 // detachRPCMountsForStop marks every active rpcfs mount as closing for a
-// stopping checkpoint, notifies serving clients with an rpcfs.detached event,
-// detaches the clients without unmounting the VFS mount, and cancels their
-// serve streams.
+// stopping checkpoint and sends rpcfs.detached to each client. It detaches
+// every client and cancels its serve stream without unmounting the VFS mount.
 func (s *Sandbox) detachRPCMountsForStop() {
 	s.rpcMountsMu.Lock()
-	entries := make([]*rpcMountEntry, 0, len(s.rpcMounts))
+	snaps := make([]rpcMountCleanupSnapshot, 0, len(s.rpcMounts))
 	for _, e := range s.rpcMounts {
 		e.checkpointClosing.Store(true)
-		entries = append(entries, e)
+		e.checkpointDetached.Store(true)
+		snaps = append(snaps, rpcMountCleanupSnapshot{
+			target: e.target,
+			stream: e.stream,
+			handle: e.handle,
+			cancel: e.cancel,
+		})
 	}
 	s.rpcMountsMu.Unlock()
 
-	for _, e := range entries {
-		if e.stream != nil {
-			notifyCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = e.stream.SendEvent(notifyCtx, "rpcfs.detached", map[string]string{
-				"target": e.target,
-				"reason": "checkpoint",
-			})
-			cancel()
-			e.stream.CloseEvents()
+	for _, snap := range snaps {
+		notifyRPCFSDetached(snap.stream, snap.target)
+		if snap.handle != nil {
+			snap.handle.DetachClient()
 		}
-		if e.handle != nil {
-			e.handle.DetachClient()
-		}
-		if e.cancel != nil {
-			e.cancel()
+		if snap.cancel != nil {
+			snap.cancel()
 		}
 	}
 }
 
 func (s *Sandbox) closeRPCMounts() {
 	s.rpcMountsMu.Lock()
-	entries := make([]*rpcMountEntry, 0, len(s.rpcMounts))
+	snaps := make([]rpcMountCleanupSnapshot, 0, len(s.rpcMounts))
 	for k, e := range s.rpcMounts {
 		e.checkpointClosing.Store(true)
-		entries = append(entries, e)
+		snaps = append(snaps, rpcMountCleanupSnapshot{
+			handle: e.handle,
+			cancel: e.cancel,
+			client: e.client,
+		})
 		delete(s.rpcMounts, k)
 	}
 	s.rpcMountsMu.Unlock()
-	for _, e := range entries {
-		if e.handle != nil {
-			e.handle.DetachClient()
+	for _, snap := range snaps {
+		if snap.handle != nil {
+			snap.handle.DetachClient()
 		}
-		if e.cancel != nil {
-			e.cancel()
+		if snap.cancel != nil {
+			snap.cancel()
 		}
-		if e.client != nil {
-			_ = e.client.Close()
+		if snap.client != nil {
+			_ = snap.client.Close()
 		}
 	}
 }
@@ -245,6 +269,15 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 	if _, _, err := s.activeKernelChecked(ctx); err != nil {
 		return err
 	}
+	info, err := s.applyMountAdd(req, target, kind, &fds)
+	if err != nil {
+		return err
+	}
+	s.emitEvent("mount", "add", map[string]string{"type": info.Type, "target": target})
+	return stream.Reply(info)
+}
+
+func (s *Sandbox) applyMountAdd(req control.MountAddRequest, target, kind string, fds *[]int) (control.MountInfo, error) {
 	s.opMu.RLock()
 	defer s.opMu.RUnlock()
 	s.mountOpMu.Lock()
@@ -252,7 +285,7 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 
 	k, _, err := s.activeKernelNow()
 	if err != nil {
-		return err
+		return control.MountInfo{}, err
 	}
 
 	s.mu.Lock()
@@ -260,7 +293,7 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 	mf := s.runMemFile
 	if s.mountTargetExistsLocked(target) {
 		s.mu.Unlock()
-		return control.NewErrorf(control.CodeAlreadyExists, "mount target %q already exists", target)
+		return control.MountInfo{}, control.NewErrorf(control.CodeAlreadyExists, "mount target %q already exists", target)
 	}
 	s.mu.Unlock()
 
@@ -268,13 +301,13 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 	_, rpcExists := s.rpcMounts[target]
 	s.rpcMountsMu.Unlock()
 	if rpcExists {
-		return control.NewErrorf(control.CodeAlreadyExists, "mount target %q already exists", target)
+		return control.MountInfo{}, control.NewErrorf(control.CodeAlreadyExists, "mount target %q already exists", target)
 	}
 
 	sctx := k.SupervisorContext()
 	root, mntns, err := s.guestRoot(sctx, k)
 	if err != nil {
-		return err
+		return control.MountInfo{}, err
 	}
 	defer root.DecRef(sctx)
 	defer mntns.DecRef(sctx)
@@ -286,13 +319,13 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 	switch kind {
 	case "tmpfs":
 		if !slices.Contains(caps, control.CapMountTmpfs) {
-			return control.NewError(control.CodeForbiddenByPolicy, "tmpfs mounts are disabled by policy")
+			return control.MountInfo{}, control.NewError(control.CodeForbiddenByPolicy, "tmpfs mounts are disabled by policy")
 		}
 		if req.TmpfsSizeBytes < 0 {
-			return control.NewError(control.CodeInvalidArgument, "tmpfs_size_bytes must be non-negative")
+			return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, "tmpfs_size_bytes must be non-negative")
 		}
 		if err := vfsEnsureDirAll(sctxWithRoot, vfsObj, creds, root, target, 0o1777); err != nil {
-			return control.NewErrorf(control.CodeInternal, "prepare mount point %q: %v", target, err)
+			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "prepare mount point %q: %v", target, err)
 		}
 		pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
 		if _, err := vfsObj.MountAt(sctxWithRoot, creds, "", &pop, "tmpfs", &vfs.MountOptions{
@@ -302,7 +335,7 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 				Data:          tmpfsMountData(req.TmpfsSizeBytes),
 			},
 		}); err != nil {
-			return control.NewErrorf(control.CodeInternal, "mount tmpfs at %q: %v", target, err)
+			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "mount tmpfs at %q: %v", target, err)
 		}
 		s.mu.Lock()
 		s.mounts = append(s.mounts, sandboxMount{
@@ -316,42 +349,41 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 		})
 		sortMountsByDepth(s.mounts)
 		s.mu.Unlock()
-		s.emitEvent("mount", "add", map[string]string{"type": "tmpfs", "target": target})
-		return stream.Reply(control.MountInfo{
+		return control.MountInfo{
 			Target: target, Type: "tmpfs", Source: "tmpfs", ReadOnly: req.ReadOnly, Mutable: true,
-		})
+		}, nil
 
 	case "volume":
 		if !slices.Contains(caps, control.CapMountVolumeAttach) {
 			if (runtime.GOOS == "linux" || runtime.GOOS == "android") && locked && !s.cfg.AllowVolumeAttach {
-				return control.NewError(control.CodeLockdownDenied, "live ext4lite volume attachment on Linux/Android requires --allow-volume-attach")
+				return control.MountInfo{}, control.NewError(control.CodeLockdownDenied, "live ext4lite volume attachment on Linux/Android requires --allow-volume-attach")
 			}
-			return control.NewError(control.CodeForbiddenByPolicy, "volume attachment is disabled by policy")
+			return control.MountInfo{}, control.NewError(control.CodeForbiddenByPolicy, "volume attachment is disabled by policy")
 		}
-		if len(fds) != 1 {
-			return control.NewError(control.CodeInvalidArgument, "volume attach requires exactly one SCM_RIGHTS file descriptor")
+		if len(*fds) != 1 {
+			return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, "volume attach requires exactly one SCM_RIGHTS file descriptor")
 		}
-		fd := fds[0]
-		fds = nil // ownership transferred to f below
+		fd := (*fds)[0]
+		*fds = nil // ownership transferred to f below
 		f := os.NewFile(uintptr(fd), cmp.Or(req.Source, "attached-volume.ext4"))
 		info, statErr := f.Stat()
 		if statErr != nil || !info.Mode().IsRegular() {
 			_ = f.Close()
-			return control.NewError(control.CodeInvalidArgument, "attached volume file descriptor must refer to a regular file")
+			return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, "attached volume file descriptor must refer to a regular file")
 		}
 		vol, volErr := ext4lite.OpenVolume(f, ext4lite.VolumeOptions{ReadOnly: req.ReadOnly})
 		if volErr != nil {
 			if errors.Is(volErr, ext4lite.ErrVolumeInUse) {
-				return control.NewError(control.CodeBusy, "volume image is already in use by another sandbox")
+				return control.MountInfo{}, control.NewError(control.CodeBusy, "volume image is already in use by another sandbox")
 			}
-			return control.NewErrorf(control.CodeInternal, "open attached ext4lite volume: %v", volErr)
+			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "open attached ext4lite volume: %v", volErr)
 		}
 		if sharedChunkMemory && mf != nil {
 			vol.SetChunkMemory(&memoryFileChunks{MemoryFile: mf})
 		}
 		if err := vfsEnsureDirAll(sctxWithRoot, vfsObj, creds, root, target, 0o755); err != nil {
 			_ = vol.Close()
-			return control.NewErrorf(control.CodeInternal, "prepare mount point %q: %v", target, err)
+			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "prepare mount point %q: %v", target, err)
 		}
 		pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
 		if _, err := vfsObj.MountAt(sctxWithRoot, creds, "", &pop, ext4lite.Name, &vfs.MountOptions{
@@ -366,7 +398,7 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 			},
 		}); err != nil {
 			_ = vol.Close()
-			return control.NewErrorf(control.CodeInternal, "mount ext4lite volume at %q: %v", target, err)
+			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "mount ext4lite volume at %q: %v", target, err)
 		}
 		s.mu.Lock()
 		s.volumes = append(s.volumes, vol)
@@ -385,24 +417,23 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 		})
 		sortMountsByDepth(s.mounts)
 		s.mu.Unlock()
-		s.emitEvent("mount", "add", map[string]string{"type": "ext4lite", "target": target})
-		return stream.Reply(control.MountInfo{
+		return control.MountInfo{
 			Target: target, Type: "ext4lite", Source: cmp.Or(req.Source, "volume"), ReadOnly: req.ReadOnly, NoAtime: req.NoAtime, Mutable: !req.ReadOnly,
-		})
+		}, nil
 
 	case "bind":
-		if len(fds) > 0 {
+		if len(*fds) > 0 {
 			if !slices.Contains(caps, control.CapMountBindAttach) {
 				if runtime.GOOS == "windows" {
-					return control.NewError(control.CodeUnsupported, "live hostfs bind attachment via SCM_RIGHTS is POSIX-only; use rungvx mount serve or -lockdown=false")
+					return control.MountInfo{}, control.NewError(control.CodeUnsupported, "live hostfs bind attachment via SCM_RIGHTS is POSIX-only; use rungvx mount serve or -lockdown=false")
 				}
 				if locked && !s.cfg.AllowBindAttach {
-					return control.NewError(control.CodeLockdownDenied, "live hostfs bind attachment under host lockdown requires --allow-bind-attach; or use rungvx mount serve")
+					return control.MountInfo{}, control.NewError(control.CodeLockdownDenied, "live hostfs bind attachment under host lockdown requires --allow-bind-attach; or use rungvx mount serve")
 				}
-				return control.NewError(control.CodeForbiddenByPolicy, "bind attachment is disabled by policy")
+				return control.MountInfo{}, control.NewError(control.CodeForbiddenByPolicy, "bind attachment is disabled by policy")
 			}
-			if len(fds) != 1 {
-				return control.NewError(control.CodeInvalidArgument, "bind attach requires exactly one SCM_RIGHTS directory file descriptor")
+			if len(*fds) != 1 {
+				return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, "bind attach requires exactly one SCM_RIGHTS directory file descriptor")
 			}
 
 			var (
@@ -411,11 +442,11 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 			)
 			if runtime.GOOS == "darwin" && locked {
 				if req.SandboxToken == "" {
-					return control.NewError(control.CodeInvalidArgument, "bind attach under macOS Seatbelt lockdown requires sandbox_token")
+					return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, "bind attach under macOS Seatbelt lockdown requires sandbox_token")
 				}
 				h, extErr := hostlockdown.ConsumeFileExtension(req.SandboxToken)
 				if extErr != nil {
-					return control.NewErrorf(control.CodeLockdownDenied, "consume sandbox file extension: %v", extErr)
+					return control.MountInfo{}, control.NewErrorf(control.CodeLockdownDenied, "consume sandbox file extension: %v", extErr)
 				}
 				extHandle, hasExt = h, true
 			}
@@ -426,13 +457,13 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 				}
 			}
 
-			dirFD := fds[0]
-			fds = nil // ownership transferred to OpenWorkspaceFromDirFD below
+			dirFD := (*fds)[0]
+			*fds = nil // ownership transferred to OpenWorkspaceFromDirFD below
 			label := cmp.Or(strings.TrimSpace(req.Source), target)
 			ws, wsErr := hostfs.OpenWorkspaceFromDirFD(dirFD, label, req.SingleFileName, req.ReadOnly)
 			if wsErr != nil {
 				releaseExt()
-				return control.NewErrorf(control.CodeInvalidArgument, "open attached hostfs bind %q: %v", label, wsErr)
+				return control.MountInfo{}, control.NewErrorf(control.CodeInvalidArgument, "open attached hostfs bind %q: %v", label, wsErr)
 			}
 			if sharedChunkMemory && mf != nil {
 				ws.SetChunkMemory(&memoryFileChunks{MemoryFile: mf})
@@ -442,12 +473,12 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 				if err := vfsEnsureEmptyFile(sctxWithRoot, vfsObj, creds, root, target, 0o644); err != nil {
 					_ = ws.Close()
 					releaseExt()
-					return control.NewErrorf(control.CodeInternal, "create guest file %q: %v", target, err)
+					return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "create guest file %q: %v", target, err)
 				}
 			} else if err := vfsEnsureDirAll(sctxWithRoot, vfsObj, creds, root, target, 0o755); err != nil {
 				_ = ws.Close()
 				releaseExt()
-				return control.NewErrorf(control.CodeInternal, "create guest dir %q: %v", target, err)
+				return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "create guest dir %q: %v", target, err)
 			}
 			pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
 			if _, err := vfsObj.MountAt(sctxWithRoot, creds, "", &pop, hostfs.Name, &vfs.MountOptions{
@@ -465,7 +496,7 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 			}); err != nil {
 				_ = ws.Close()
 				releaseExt()
-				return control.NewErrorf(control.CodeInternal, "mount hostfs at %q: %v", target, err)
+				return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "mount hostfs at %q: %v", target, err)
 			}
 			m := Mount{Kind: MountBind, HostPath: label, GuestPath: target, ReadOnly: req.ReadOnly}
 			s.mu.Lock()
@@ -485,39 +516,38 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 			})
 			sortMountsByDepth(s.mounts)
 			s.mu.Unlock()
-			s.emitEvent("mount", "add", map[string]string{"type": "hostfs", "target": target})
-			return stream.Reply(control.MountInfo{
+			return control.MountInfo{
 				Target: target, Type: "hostfs", Source: label, ReadOnly: req.ReadOnly, Mutable: !req.ReadOnly,
-			})
+			}, nil
 		}
 
 		if locked {
 			if !s.cfg.AllowBindAttach {
-				return control.NewError(control.CodeLockdownDenied, "dynamic host bind mounts are denied under host lockdown; start with --allow-bind-attach, use rungvx mount serve, or start with -lockdown=false")
+				return control.MountInfo{}, control.NewError(control.CodeLockdownDenied, "dynamic host bind mounts are denied under host lockdown; start with --allow-bind-attach, use rungvx mount serve, or start with -lockdown=false")
 			}
 			if runtime.GOOS == "windows" {
-				return control.NewError(control.CodeUnsupported, "live hostfs bind attach under lockdown is POSIX-only; use rungvx mount serve or start with -lockdown=false")
+				return control.MountInfo{}, control.NewError(control.CodeUnsupported, "live hostfs bind attach under lockdown is POSIX-only; use rungvx mount serve or start with -lockdown=false")
 			}
-			return control.NewError(control.CodeInvalidArgument, "bind attach under host lockdown requires one SCM_RIGHTS directory file descriptor over a Unix control socket")
+			return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, "bind attach under host lockdown requires one SCM_RIGHTS directory file descriptor over a Unix control socket")
 		}
 		if !slices.Contains(caps, control.CapMountBind) {
-			return control.NewError(control.CodeForbiddenByPolicy, "bind mounts are disabled by policy")
+			return control.MountInfo{}, control.NewError(control.CodeForbiddenByPolicy, "bind mounts are disabled by policy")
 		}
 		src := strings.TrimSpace(req.Source)
 		if src == "" {
-			return control.NewError(control.CodeInvalidArgument, "bind mount requires source host path")
+			return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, "bind mount requires source host path")
 		}
 		m := Mount{Kind: MountBind, HostPath: src, GuestPath: target, ReadOnly: req.ReadOnly}
 		if err := m.validate(); err != nil {
-			return control.NewError(control.CodeInvalidArgument, err.Error())
+			return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, err.Error())
 		}
 		hostPath, isFile, err := s.prepareHostPath(m)
 		if err != nil {
-			return control.NewError(control.CodeInvalidArgument, err.Error())
+			return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, err.Error())
 		}
 		ws, err := hostfs.OpenWorkspace(hostPath, req.ReadOnly)
 		if err != nil {
-			return control.NewErrorf(control.CodeInternal, "open bind mount %q: %v", hostPath, err)
+			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "open bind mount %q: %v", hostPath, err)
 		}
 		if sharedChunkMemory && mf != nil {
 			ws.SetChunkMemory(&memoryFileChunks{MemoryFile: mf})
@@ -525,11 +555,11 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 		if isFile {
 			if err := vfsEnsureEmptyFile(sctxWithRoot, vfsObj, creds, root, target, 0o644); err != nil {
 				_ = ws.Close()
-				return control.NewErrorf(control.CodeInternal, "create guest file %q: %v", target, err)
+				return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "create guest file %q: %v", target, err)
 			}
 		} else if err := vfsEnsureDirAll(sctxWithRoot, vfsObj, creds, root, target, 0o755); err != nil {
 			_ = ws.Close()
-			return control.NewErrorf(control.CodeInternal, "create guest dir %q: %v", target, err)
+			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "create guest dir %q: %v", target, err)
 		}
 		pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
 		if _, err := vfsObj.MountAt(sctxWithRoot, creds, "", &pop, hostfs.Name, &vfs.MountOptions{
@@ -546,7 +576,7 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 			},
 		}); err != nil {
 			_ = ws.Close()
-			return control.NewErrorf(control.CodeInternal, "mount hostfs at %q: %v", target, err)
+			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "mount hostfs at %q: %v", target, err)
 		}
 		s.mu.Lock()
 		s.workspaces = append(s.workspaces, ws)
@@ -560,13 +590,12 @@ func (s *Sandbox) handleMountAdd(ctx context.Context, stream *control.Stream, ra
 		})
 		sortMountsByDepth(s.mounts)
 		s.mu.Unlock()
-		s.emitEvent("mount", "add", map[string]string{"type": "hostfs", "target": target})
-		return stream.Reply(control.MountInfo{
+		return control.MountInfo{
 			Target: target, Type: "hostfs", Source: hostPath, ReadOnly: req.ReadOnly, Mutable: !req.ReadOnly,
-		})
+		}, nil
 
 	default:
-		return control.NewErrorf(control.CodeInvalidArgument, "unsupported dynamic mount type %q (want tmpfs, volume, or bind)", kind)
+		return control.MountInfo{}, control.NewErrorf(control.CodeInvalidArgument, "unsupported dynamic mount type %q (want tmpfs, volume, or bind)", kind)
 	}
 }
 
@@ -579,6 +608,17 @@ func (s *Sandbox) handleMountRemount(ctx context.Context, stream *control.Stream
 	if _, _, err := s.activeKernelChecked(ctx); err != nil {
 		return err
 	}
+	if err := s.applyMountRemount(target, req.ReadOnly); err != nil {
+		return err
+	}
+	s.emitEvent("mount", "remount", map[string]string{
+		"target":    target,
+		"read_only": strconv.FormatBool(req.ReadOnly),
+	})
+	return stream.Reply(map[string]any{"target": target, "read_only": req.ReadOnly})
+}
+
+func (s *Sandbox) applyMountRemount(target string, readOnly bool) error {
 	s.opMu.RLock()
 	defer s.opMu.RUnlock()
 	s.mountOpMu.Lock()
@@ -603,7 +643,7 @@ func (s *Sandbox) handleMountRemount(ctx context.Context, stream *control.Stream
 	if !found {
 		return control.NewErrorf(control.CodeNotFound, "mount target %q is not a managed mount point", target)
 	}
-	if !req.ReadOnly && !matched.Mutable {
+	if !readOnly && !matched.Mutable {
 		return control.NewErrorf(control.CodeLockdownDenied, "mount %q was opened read-only on the host and cannot be remounted read-write", target)
 	}
 
@@ -629,31 +669,27 @@ func (s *Sandbox) handleMountRemount(ctx context.Context, stream *control.Stream
 		return control.NewErrorf(control.CodeInvalidArgument, "path %q is not a mount root", target)
 	}
 
-	if err := vfsObj.SetMountReadOnly(vd.Mount(), req.ReadOnly); err != nil {
-		return control.NewErrorf(control.CodeBusy, "remount %q (ro=%t): %v", target, req.ReadOnly, err)
+	if err := vfsObj.SetMountReadOnly(vd.Mount(), readOnly); err != nil {
+		return control.NewErrorf(control.CodeBusy, "remount %q (ro=%t): %v", target, readOnly, err)
 	}
 
 	s.mu.Lock()
 	if target == "/" {
-		s.cfg.ReadOnlyRoot = req.ReadOnly
+		s.cfg.ReadOnlyRoot = readOnly
 	} else {
 		for i := range s.mounts {
 			if s.mounts[i].GuestPath == target {
-				s.mounts[i].ReadOnly = req.ReadOnly
+				s.mounts[i].ReadOnly = readOnly
 			}
 		}
 	}
 	s.mu.Unlock()
 	s.rpcMountsMu.Lock()
 	if rm, ok := s.rpcMounts[target]; ok {
-		rm.readOnly = req.ReadOnly
+		rm.readOnly = readOnly
 	}
 	s.rpcMountsMu.Unlock()
-	s.emitEvent("mount", "remount", map[string]string{
-		"target":    target,
-		"read_only": strconv.FormatBool(req.ReadOnly),
-	})
-	return stream.Reply(map[string]any{"target": target, "read_only": req.ReadOnly})
+	return nil
 }
 
 func (s *Sandbox) handleMountRemove(ctx context.Context, stream *control.Stream, raw json.RawMessage) error {
@@ -668,6 +704,14 @@ func (s *Sandbox) handleMountRemove(ctx context.Context, stream *control.Stream,
 	if _, _, err := s.activeKernelChecked(ctx); err != nil {
 		return err
 	}
+	if err := s.applyMountRemove(target, req.Detach); err != nil {
+		return err
+	}
+	s.emitEvent("mount", "remove", map[string]string{"target": target})
+	return stream.Reply(map[string]string{"removed": target})
+}
+
+func (s *Sandbox) applyMountRemove(target string, detach bool) error {
 	s.opMu.RLock()
 	defer s.opMu.RUnlock()
 	s.mountOpMu.Lock()
@@ -690,7 +734,7 @@ func (s *Sandbox) handleMountRemove(ctx context.Context, stream *control.Stream,
 	vfsObj := k.VFS()
 
 	var flags uint32
-	if req.Detach {
+	if detach {
 		flags = linux.MNT_DETACH
 	}
 	pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
@@ -709,7 +753,7 @@ func (s *Sandbox) handleMountRemove(ctx context.Context, stream *control.Stream,
 	kept := s.mounts[:0]
 	for _, m := range s.mounts {
 		if m.GuestPath == target {
-			if m.dynamic && !req.Detach {
+			if m.dynamic && !detach {
 				if m.volume != nil {
 					closeVol = m.volume
 					s.volumes = slices.DeleteFunc(s.volumes, func(v *ext4lite.Volume) bool { return v == closeVol })
@@ -742,25 +786,34 @@ func (s *Sandbox) handleMountRemove(ctx context.Context, stream *control.Stream,
 		_ = hostlockdown.ReleaseFileExtension(releaseExtHandle)
 	}
 
+	var (
+		hasRPC  bool
+		rpcSnap rpcMountCleanupSnapshot
+	)
 	s.rpcMountsMu.Lock()
-	rm := s.rpcMounts[target]
-	delete(s.rpcMounts, target)
+	if rm, ok := s.rpcMounts[target]; ok {
+		hasRPC = true
+		rpcSnap = rpcMountCleanupSnapshot{
+			handle: rm.handle,
+			cancel: rm.cancel,
+			client: rm.client,
+		}
+		delete(s.rpcMounts, target)
+	}
 	s.rpcMountsMu.Unlock()
-	if rm != nil {
-		if rm.handle != nil {
-			rm.handle.MarkUnmounted()
-			rm.handle.DetachClient()
+	if hasRPC {
+		if rpcSnap.handle != nil {
+			rpcSnap.handle.MarkUnmounted()
+			rpcSnap.handle.DetachClient()
 		}
-		if rm.cancel != nil {
-			rm.cancel()
+		if rpcSnap.cancel != nil {
+			rpcSnap.cancel()
 		}
-		if rm.client != nil {
-			_ = rm.client.Close()
+		if rpcSnap.client != nil {
+			_ = rpcSnap.client.Close()
 		}
 	}
-
-	s.emitEvent("mount", "remove", map[string]string{"target": target})
-	return stream.Reply(map[string]string{"removed": target})
+	return nil
 }
 
 type streamRPCFSClient struct {
@@ -1091,6 +1144,250 @@ func (c *streamRPCFSClient) Unwatch(ctx context.Context, rel string) error {
 	return err
 }
 
+type rpcMountRestoreState struct {
+	label          string
+	readOnly       bool
+	clientReadOnly bool
+}
+
+func (s *Sandbox) detachUnmountTarget(sctx gvcontext.Context, k *kernel.Kernel, target string) {
+	umRoot, umMntns, err := s.guestRoot(sctx, k)
+	if err != nil {
+		return
+	}
+	defer umRoot.DecRef(sctx)
+	defer umMntns.DecRef(sctx)
+	umCtx := withGuestVFS(sctx, umRoot, umMntns)
+	umCreds := auth.NewRootCredentials(k.RootUserNamespace())
+	umPop := vfs.PathOperation{Root: umRoot, Start: umRoot, Path: makeFPath(target)}
+	_ = k.VFS().UmountAt(umCtx, umCreds, &umPop, &vfs.UmountOptions{Flags: linux.MNT_DETACH})
+}
+
+// mountNewRPCFS creates and attaches a new rpcfs mount under opMu and
+// mountOpMu. It releases root and mount namespace references before returning.
+func (s *Sandbox) mountNewRPCFS(
+	sctx gvcontext.Context,
+	k *kernel.Kernel,
+	target string,
+	req control.MountServeRequest,
+	serveCancel context.CancelFunc,
+	rpcClient rpcfs.Client,
+) (*rpcMountEntry, error) {
+	root, mntns, err := s.guestRoot(sctx, k)
+	if err != nil {
+		return nil, err
+	}
+	defer root.DecRef(sctx)
+	defer mntns.DecRef(sctx)
+	sctxWithRoot := withGuestVFS(sctx, root, mntns)
+	creds := auth.NewRootCredentials(k.RootUserNamespace())
+	vfsObj := k.VFS()
+
+	if req.SingleFile {
+		if err := vfsEnsureEmptyFile(sctxWithRoot, vfsObj, creds, root, target, 0o644); err != nil {
+			return nil, control.NewErrorf(control.CodeInternal, "create rpcfs mount file %q: %v", target, err)
+		}
+	} else if err := vfsEnsureDirAll(sctxWithRoot, vfsObj, creds, root, target, 0o755); err != nil {
+		return nil, control.NewErrorf(control.CodeInternal, "create rpcfs mount point %q: %v", target, err)
+	}
+	fs, rootD, err := rpcfs.NewFilesystemWithOptions(sctxWithRoot, vfsObj, rpcClient, rpcfs.Options{
+		Target:     target,
+		Label:      req.Label,
+		ReadOnly:   req.ReadOnly,
+		SingleFile: req.SingleFile,
+	})
+	if err != nil {
+		return nil, control.NewErrorf(control.CodeInternal, "init rpcfs at %q: %v", target, err)
+	}
+	handle, _ := rpcfs.HandleOf(fs)
+	mnt := vfsObj.NewDisconnectedMount(fs, rootD, &vfs.MountOptions{ReadOnly: req.ReadOnly})
+	fs.DecRef(sctxWithRoot)
+	rootD.DecRef(sctxWithRoot)
+
+	pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
+	if err := vfsObj.ConnectMountAt(sctxWithRoot, creds, mnt, &pop); err != nil {
+		mnt.DecRef(sctxWithRoot)
+		return nil, control.NewErrorf(control.CodeInternal, "connect rpcfs mount at %q: %v", target, err)
+	}
+	mnt.DecRef(sctxWithRoot)
+
+	created := &rpcMountEntry{
+		target:          target,
+		label:           req.Label,
+		readOnly:        req.ReadOnly,
+		backingReadOnly: req.ReadOnly,
+		singleFile:      req.SingleFile,
+		handle:          handle,
+		cancel:          serveCancel,
+		client:          rpcClient,
+	}
+	s.rpcMountsMu.Lock()
+	s.rpcMounts[target] = created
+	s.rpcMountsMu.Unlock()
+	return created, nil
+}
+
+func (s *Sandbox) rollbackMountServe(
+	sctx gvcontext.Context,
+	k *kernel.Kernel,
+	target string,
+	entry *rpcMountEntry,
+	reconnected bool,
+	prev rpcMountRestoreState,
+) {
+	s.opMu.RLock()
+	defer s.opMu.RUnlock()
+	s.mountOpMu.Lock()
+	defer s.mountOpMu.Unlock()
+	if entry.checkpointClosing.Load() {
+		return
+	}
+	if reconnected {
+		s.rpcMountsMu.Lock()
+		if s.rpcMounts[target] == entry {
+			entry.detached = true
+			entry.label = prev.label
+			entry.readOnly = prev.readOnly
+			entry.clientReadOnly = prev.clientReadOnly
+			entry.stream = nil
+			entry.cancel = nil
+			entry.client = nil
+		}
+		s.rpcMountsMu.Unlock()
+		if entry.handle != nil {
+			entry.handle.DetachClient()
+		}
+		return
+	}
+	s.mu.Lock()
+	active := s.activeKernel == k
+	s.mu.Unlock()
+	s.rpcMountsMu.Lock()
+	stillMounted := s.rpcMounts[target] == entry
+	s.rpcMountsMu.Unlock()
+	if !stillMounted {
+		return
+	}
+	if entry.handle != nil {
+		entry.handle.MarkUnmounted()
+		entry.handle.DetachClient()
+	}
+	if active {
+		s.detachUnmountTarget(sctx, k, target)
+	}
+	s.rpcMountsMu.Lock()
+	if s.rpcMounts[target] == entry {
+		delete(s.rpcMounts, target)
+	}
+	s.rpcMountsMu.Unlock()
+}
+
+type mountServeSetup struct {
+	k           *kernel.Kernel
+	sctx        gvcontext.Context
+	doneCh      <-chan struct{}
+	rpcClient   *streamRPCFSClient
+	entry       *rpcMountEntry
+	reconnected bool
+	prev        rpcMountRestoreState
+}
+
+func (s *Sandbox) prepareMountServe(
+	target string,
+	req control.MountServeRequest,
+	serveCtx context.Context,
+	serveCancel context.CancelFunc,
+	stream *control.Stream,
+) (mountServeSetup, error) {
+	s.opMu.RLock()
+	defer s.opMu.RUnlock()
+	s.mountOpMu.Lock()
+	defer s.mountOpMu.Unlock()
+
+	k, _, err := s.activeKernelNow()
+	if err != nil {
+		return mountServeSetup{}, err
+	}
+
+	s.mu.Lock()
+	dupStatic := s.mountTargetExistsLocked(target)
+	doneCh := s.runDone
+	s.mu.Unlock()
+	if dupStatic {
+		return mountServeSetup{}, control.NewErrorf(control.CodeAlreadyExists, "mount target %q already exists", target)
+	}
+	s.rpcMountsMu.Lock()
+	existing := s.rpcMounts[target]
+	if existing != nil && !existing.detached {
+		s.rpcMountsMu.Unlock()
+		return mountServeSetup{}, control.NewErrorf(control.CodeAlreadyExists, "mount target %q already exists", target)
+	}
+	s.rpcMountsMu.Unlock()
+
+	rpcClient := newStreamRPCFSClient(serveCtx, stream)
+	ok := false
+	defer func() {
+		if !ok {
+			_ = rpcClient.Close()
+		}
+	}()
+	sctx := k.SupervisorContext()
+	setup := mountServeSetup{
+		k:         k,
+		sctx:      sctx,
+		doneCh:    doneCh,
+		rpcClient: rpcClient,
+	}
+	if existing != nil {
+		// Reconnect to a restored detached rpcfs mount in place so existing
+		// guest file descriptors become valid again.
+		if existing.singleFile != req.SingleFile {
+			return mountServeSetup{}, control.NewErrorf(control.CodeInvalidArgument, "restored rpcfs mount %q single_file=%t does not match client single_file=%t", target, existing.singleFile, req.SingleFile)
+		}
+		if !req.ReadOnly && existing.backingReadOnly {
+			return mountServeSetup{}, control.NewErrorf(control.CodeLockdownDenied, "restored rpcfs mount %q is read-only and cannot be served read-write", target)
+		}
+		if err := existing.handle.AttachClient(rpcClient, req.ReadOnly, req.Label); err != nil {
+			return mountServeSetup{}, control.NewErrorf(control.CodeInternal, "reattach rpcfs at %q: %v", target, err)
+		}
+		s.rpcMountsMu.Lock()
+		if s.rpcMounts[target] != existing || !existing.detached || existing.checkpointClosing.Load() {
+			s.rpcMountsMu.Unlock()
+			existing.handle.DetachClient()
+			return mountServeSetup{}, control.NewError(control.CodeSandboxExiting, "sandbox is shutting down")
+		}
+		setup.prev = rpcMountRestoreState{
+			label:          existing.label,
+			readOnly:       existing.readOnly,
+			clientReadOnly: existing.clientReadOnly,
+		}
+		existing.detached = false
+		existing.clientReadOnly = req.ReadOnly
+		existing.readOnly = existing.readOnly || existing.backingReadOnly || req.ReadOnly
+		if req.Label != "" {
+			existing.label = req.Label
+		}
+		existing.stream = nil
+		existing.cancel = serveCancel
+		existing.client = rpcClient
+		existing.checkpointClosing.Store(false)
+		existing.checkpointDetached.Store(false)
+		s.rpcMountsMu.Unlock()
+		setup.entry = existing
+		setup.reconnected = true
+		ok = true
+		return setup, nil
+	}
+
+	newEntry, mountErr := s.mountNewRPCFS(sctx, k, target, req, serveCancel, rpcClient)
+	if mountErr != nil {
+		return mountServeSetup{}, mountErr
+	}
+	setup.entry = newEntry
+	ok = true
+	return setup, nil
+}
+
 func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, raw json.RawMessage) error {
 	var req control.MountServeRequest
 	if err := decodeParams(raw, &req); err != nil {
@@ -1105,169 +1402,39 @@ func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, 
 		return err
 	}
 
-	s.opMu.RLock()
-	opLocked := true
-	unlockOp := func() {
-		if opLocked {
-			opLocked = false
-			s.opMu.RUnlock()
-		}
-	}
-	defer unlockOp()
-
-	s.mountOpMu.Lock()
-	mountLocked := true
-	unlockMount := func() {
-		if mountLocked {
-			mountLocked = false
-			s.mountOpMu.Unlock()
-		}
-	}
-	defer unlockMount()
-
-	k, _, err := s.activeKernelNow()
-	if err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	dupStatic := s.mountTargetExistsLocked(target)
-	doneCh := s.runDone
-	s.mu.Unlock()
-	if dupStatic {
-		return control.NewErrorf(control.CodeAlreadyExists, "mount target %q already exists", target)
-	}
-	s.rpcMountsMu.Lock()
-	existing := s.rpcMounts[target]
-	if existing != nil && !existing.detached {
-		s.rpcMountsMu.Unlock()
-		return control.NewErrorf(control.CodeAlreadyExists, "mount target %q already exists", target)
-	}
-	s.rpcMountsMu.Unlock()
-
 	serveCtx, serveCancel := context.WithCancel(ctx)
 	defer serveCancel()
-	rpcClient := newStreamRPCFSClient(serveCtx, stream)
-	defer rpcClient.Close()
-
-	sctx := k.SupervisorContext()
-	root, mntns, err := s.guestRoot(sctx, k)
+	setup, err := s.prepareMountServe(target, req, serveCtx, serveCancel, stream)
 	if err != nil {
 		return err
 	}
-	defer root.DecRef(sctx)
-	defer mntns.DecRef(sctx)
-	sctxWithRoot := withGuestVFS(sctx, root, mntns)
-	creds := auth.NewRootCredentials(k.RootUserNamespace())
-	vfsObj := k.VFS()
+	defer setup.rpcClient.Close()
 
-	var entry *rpcMountEntry
-	if existing != nil {
-		// Reconnect to a restored detached rpcfs mount in place so existing
-		// guest file descriptors become valid again.
-		if existing.singleFile != req.SingleFile {
-			return control.NewErrorf(control.CodeInvalidArgument, "restored rpcfs mount %q single_file=%t does not match client single_file=%t", target, existing.singleFile, req.SingleFile)
-		}
-		if !req.ReadOnly && existing.backingReadOnly {
-			return control.NewErrorf(control.CodeLockdownDenied, "restored rpcfs mount %q is read-only and cannot be served read-write", target)
-		}
-		if err := existing.handle.AttachClient(rpcClient, req.ReadOnly, req.Label); err != nil {
-			return control.NewErrorf(control.CodeInternal, "reattach rpcfs at %q: %v", target, err)
-		}
-		prevLabel := existing.label
-		prevReadOnly := existing.readOnly
-		prevClientReadOnly := existing.clientReadOnly
-		s.rpcMountsMu.Lock()
-		existing.detached = false
-		existing.clientReadOnly = req.ReadOnly
-		existing.readOnly = existing.readOnly || existing.backingReadOnly || req.ReadOnly
-		if req.Label != "" {
-			existing.label = req.Label
-		}
-		existing.stream = stream
-		existing.cancel = serveCancel
-		existing.client = rpcClient
-		existing.checkpointClosing.Store(false)
-		s.rpcMountsMu.Unlock()
-		entry = existing
+	k, sctx, doneCh, entry := setup.k, setup.sctx, setup.doneCh, setup.entry
 
-		if err := stream.SendResponse(control.MountServeResponse{Target: target}); err != nil {
-			existing.handle.DetachClient()
-			s.rpcMountsMu.Lock()
-			if s.rpcMounts[target] == existing {
-				existing.detached = true
-				existing.label = prevLabel
-				existing.readOnly = prevReadOnly
-				existing.clientReadOnly = prevClientReadOnly
-				existing.stream = nil
-				existing.cancel = nil
-				existing.client = nil
-			}
-			s.rpcMountsMu.Unlock()
-			return err
-		}
-	} else {
-		if req.SingleFile {
-			if err := vfsEnsureEmptyFile(sctxWithRoot, vfsObj, creds, root, target, 0o644); err != nil {
-				return control.NewErrorf(control.CodeInternal, "create rpcfs mount file %q: %v", target, err)
-			}
-		} else {
-			if err := vfsEnsureDirAll(sctxWithRoot, vfsObj, creds, root, target, 0o755); err != nil {
-				return control.NewErrorf(control.CodeInternal, "create rpcfs mount point %q: %v", target, err)
-			}
-		}
-		fs, rootD, err := rpcfs.NewFilesystemWithOptions(sctxWithRoot, vfsObj, rpcClient, rpcfs.Options{
-			Target:     target,
-			Label:      req.Label,
-			ReadOnly:   req.ReadOnly,
-			SingleFile: req.SingleFile,
-		})
-		if err != nil {
-			return control.NewErrorf(control.CodeInternal, "init rpcfs at %q: %v", target, err)
-		}
-		handle, _ := rpcfs.HandleOf(fs)
-		mnt := vfsObj.NewDisconnectedMount(fs, rootD, &vfs.MountOptions{ReadOnly: req.ReadOnly})
-		fs.DecRef(sctxWithRoot)
-		rootD.DecRef(sctxWithRoot)
-
-		pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
-		if err := vfsObj.ConnectMountAt(sctxWithRoot, creds, mnt, &pop); err != nil {
-			mnt.DecRef(sctxWithRoot)
-			return control.NewErrorf(control.CodeInternal, "connect rpcfs mount at %q: %v", target, err)
-		}
-		mnt.DecRef(sctxWithRoot)
-
-		entry = &rpcMountEntry{
-			target:          target,
-			label:           req.Label,
-			readOnly:        req.ReadOnly,
-			backingReadOnly: req.ReadOnly,
-			singleFile:      req.SingleFile,
-			handle:          handle,
-			stream:          stream,
-			cancel:          serveCancel,
-			client:          rpcClient,
-		}
-		s.rpcMountsMu.Lock()
-		s.rpcMounts[target] = entry
-		s.rpcMountsMu.Unlock()
-
-		if err := stream.SendResponse(control.MountServeResponse{Target: target}); err != nil {
-			s.rpcMountsMu.Lock()
-			if s.rpcMounts[target] == entry {
-				delete(s.rpcMounts, target)
-			}
-			s.rpcMountsMu.Unlock()
-			if handle != nil {
-				handle.MarkUnmounted()
-			}
-			umPop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
-			_ = vfsObj.UmountAt(sctxWithRoot, creds, &umPop, &vfs.UmountOptions{Flags: linux.MNT_DETACH})
-			return err
-		}
+	// Send the response outside mountOpMu and opMu so a slow client never
+	// stalls concurrent checkpoint or lifecycle operations.
+	if err := stream.SendResponse(control.MountServeResponse{Target: target}); err != nil {
+		s.rollbackMountServe(sctx, k, target, entry, setup.reconnected, setup.prev)
+		return err
 	}
-	unlockMount()
-	unlockOp()
+
+	// Publish stream after SendResponse so rpcfs.detached never arrives before
+	// MountServeResponse on the client stream.
+	s.rpcMountsMu.Lock()
+	stillRegistered := s.rpcMounts[target] == entry
+	closing := entry.checkpointClosing.Load()
+	detachedForCkpt := entry.checkpointDetached.Load()
+	if stillRegistered && !closing {
+		entry.stream = stream
+	}
+	s.rpcMountsMu.Unlock()
+	if closing || !stillRegistered {
+		if detachedForCkpt {
+			notifyRPCFSDetached(stream, target)
+		}
+		return nil
+	}
 
 	s.emitEvent("mount", "serve", map[string]string{
 		"target":    target,
@@ -1295,9 +1462,9 @@ func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, 
 		return nil
 	}
 
-	// Lock order: opMu -> mountOpMu -> mu -> rpcMountsMu. Keep entry in
-	// s.rpcMounts until UmountAt finishes so concurrent Checkpoint/mount.add
-	// cannot observe a half-unmounted rpcfs or clobber a replacement mount.
+	// Lock order: opMu, mountOpMu, mu, rpcMountsMu.
+	// Keep entry in s.rpcMounts until UmountAt finishes so Checkpoint and
+	// mount.add never see a half-unmounted rpcfs.
 	s.opMu.RLock()
 	s.mountOpMu.Lock()
 	if entry.checkpointClosing.Load() {
@@ -1313,8 +1480,7 @@ func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, 
 	s.rpcMountsMu.Unlock()
 
 	if stillMounted && active {
-		umPop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(target)}
-		_ = vfsObj.UmountAt(sctxWithRoot, creds, &umPop, &vfs.UmountOptions{Flags: linux.MNT_DETACH})
+		s.detachUnmountTarget(sctx, k, target)
 	}
 	if entry.handle != nil {
 		if stillMounted {

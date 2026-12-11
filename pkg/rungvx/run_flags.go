@@ -311,7 +311,7 @@ func (f *sandboxFlagValues) registerResourceAndCheckpointFlags(fs *flag.FlagSet)
 	fs.Var(&f.controlDisable, "control-disable", "Comma-separated control capabilities or groups to disable (e.g. exec,net.dial)")
 	fs.StringVar(&f.controlTokenFile, "control-token-file", "", "Path for the control authentication token file (forces token auth on POSIX Unix sockets)")
 	fs.BoolVar(&f.allowVolumeAttach, "allow-volume-attach", false, "Allow POSIX SCM_RIGHTS ext4lite volume attachment via `rungvx mount add --type volume` under lockdown")
-	fs.BoolVar(&f.allowBindAttach, "allow-bind-attach", false, "Allow POSIX SCM_RIGHTS hostfs bind attachment via `rungvx mount add --type bind` under lockdown")
+	fs.BoolVar(&f.allowBindAttach, "allow-bind-attach", false, "Allow hostfs bind attachment via POSIX SCM_RIGHTS under lockdown (on Linux, skips Landlock for boot-time and runtime binds while keeping seccomp)")
 }
 
 // buildPortForwards parses repeatable -p / --publish flags with tuning applied.

@@ -35,3 +35,9 @@ const (
 
 	BR_STATE_FORWARDING = 3
 )
+
+// RTNetlink multicast groups from uapi/linux/rtnetlink.h.
+const (
+	RTNLGRP_IPV4_RULE = 8
+	RTNLGRP_IPV6_RULE = 19
+)

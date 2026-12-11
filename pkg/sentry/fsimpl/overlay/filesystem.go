@@ -1072,6 +1072,9 @@ func (d *dentry) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath
 	if err := rp.CheckOpenExistingFile(ctx, &d.vfsd, linux.FileMode(d.mode.Load()), true /* copiesUpForWrite */, opts); err != nil {
 		return err
 	}
+	if ftype := linux.FileMode(d.mode.Load()).FileType(); (ftype == linux.ModeCharacterDevice || ftype == linux.ModeBlockDevice) && rp.Mount().Options().Flags.NoDev {
+		return linuxerr.EACCES
+	}
 	if d.isDir() {
 		if opts.Flags&linux.O_DIRECT != 0 {
 			return linuxerr.EINVAL

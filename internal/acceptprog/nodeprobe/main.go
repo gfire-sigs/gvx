@@ -69,6 +69,9 @@
 //	                                 a throughput server
 //	nodeprobe tput HOST:PORT MIB     measure the TCP download and upload rate of
 //	                                 MIB MiB against a server at HOST:PORT
+//	nodeprobe dial WANT HOST:PORT    connect to HOST:PORT and check the outcome; WANT is
+//	                                 refused, ECONNREFUSED at once, or dropped, a
+//	                                 connect that stays silent for 3 s
 //	nodeprobe stats HOST:PORT        check link statistics; the probe reads from a
 //	                                 TCP server at HOST:PORT
 //	nodeprobe disks DIR HOST:PORT    check /proc/diskstats, /proc/partitions, and
@@ -264,6 +267,12 @@ func main() {
 			os.Exit(2)
 		}
 		checks = disksChecks(os.Args[2], os.Args[3])
+	case "dial":
+		if len(os.Args) != 4 || (os.Args[2] != dialRefused && os.Args[2] != dialDropped) {
+			fmt.Fprintln(os.Stderr, "usage: nodeprobe dial refused|dropped HOST:PORT")
+			os.Exit(2)
+		}
+		checks = dialChecks(os.Args[2], os.Args[3])
 	case "stats":
 		if len(os.Args) != 3 {
 			fmt.Fprintln(os.Stderr, "usage: nodeprobe stats HOST:PORT")

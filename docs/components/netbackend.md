@@ -14,7 +14,7 @@ Guest containers expect full Linux networking, including raw sockets, bridges, l
 | :--- | :--- | :--- | :--- |
 | **Attachment layer** | L2 in-memory `pipe` link to a peer host Netstack (`tcp.NewForwarder`, `udp.NewForwarder`) | L3 `wgtun.Endpoint` directly attached to `wireguard-go` in memory | L3 `channel.Endpoint` bridged over a caller-supplied framed stream (`Config.LinkConn`) |
 | **Host transport** | Unprivileged host Go `net` sockets (IOCP, `kqueue`, `epoll`) | One pre-bound unprivileged host UDP socket (`:0`) | One pre-connected stream (`net.Conn`) carrying 4-byte length-prefixed IP packets |
-| **Host/LAN reachability** | Permitted by default (`10.0.2.2` maps to `127.0.0.1`; optional `-isolate-lan`) | Cryptographically isolated; all egress exits via WireGuard | Blocked by `hostlockdown` (`AllowOutboundNet: false`); peer controls all routing |
+| **Host/LAN reachability** | Permitted by default (`10.0.2.2` maps to `127.0.0.1`; optional `-isolate-lan`, with `Config.IsolateLANAllow` for private exemptions) | Cryptographically isolated; all egress exits via WireGuard | Blocked by `hostlockdown` (`AllowOutboundNet: false`); peer controls all routing |
 | **Inbound exposure** | Static `-p` (TCP, UDP, ranges up to 1,024, host and guest `unix:`), `--auto-publish`, `port add`, `port-forward` | Tunnel peers; static guest `unix:` forwards | External link peer; static guest `unix:` forwards |
 
 ---
@@ -65,7 +65,7 @@ In `-net=nat` mode, guest `eth0` attaches via an in-memory `pipe` link to a prom
 
 Each sandbox owns one transmit and one receive token bucket (`--net-tx-bps`, `--net-rx-bps`; 256 KiB burst per direction) shared across NAT, DNS, and tunnels. Stream relays throttle while full packet queues drop, and bucket state stays excluded from checkpoints.
 
-An immutable host NAT firewall policy (`--nat-policy-file`, `.json`/`.yaml`/`.yml`; 64 KiB max; 1,024 rules per direction) filters IPv4 and IPv6 traffic outside the guest. `net.policy_set` replaces the active policy and drops newly denied relays. Protected checkpoints require a policy file on restore, `-isolate-lan` overrides `allow`, and NAT dials to the sandbox's TCP control listener fail.
+An immutable host NAT firewall policy (`--nat-policy-file`, `.json`/`.yaml`/`.yml`; 64 KiB max; 1,024 rules per direction) filters IPv4 and IPv6 traffic outside the guest. `net.policy_set` replaces the active policy and drops newly denied relays. Protected checkpoints require a policy file on restore. `-isolate-lan` overrides `allow` except for prefixes in `Config.IsolateLANAllow`, and NAT dials to the sandbox's TCP control listener fail.
 
 ### 2.4 Track B: WireGuard (`-net=wg`) and In-Guest Overlay Primitives
 
@@ -90,8 +90,10 @@ Before `hostlockdown.Apply()`, `NewPacketLinkStack` validates that the connectio
 Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the invariants below apply specifically to `netbackend` and overlays:
 
 - **No IPv6 ICMP unreachable synthesis**: Unreachable IPv6 NAT dials time out rather than emitting ICMPv6 errors.
+- **Per-destination UDP mapping**: The NAT dials one connected host UDP socket for each guest UDP flow, except a flow to the virtual resolver at `10.0.2.3:53`. A guest socket that sends to two destinations leaves the host from two source ports. Each host socket accepts datagrams from its own destination only. The address that a STUN server reports belongs to the flow to that server, so a server-reflexive WebRTC candidate does not let another peer reach the guest first. A call through a media server or a TURN relay does not need that. `TestNATUDPMappingIsPerDestination` pins the mapping and the filtering.
 - **Windows WireGuard MTU cap**: `eth0` in `-net=wg` mode caps at `1,984` bytes on Windows.
-- **Policy and custom NAT hooks**: Go SDK bandwidth limits and NAT policies cannot combine with `Config.StreamInterceptor` or `Config.LookupHost`. `Config.TCPEgressFilter` and `Config.UDPEgressFilter` admit or drop outbound NAT TCP and UDP flows by host destination before host dials; queries to `10.0.2.3:53` bypass both. `Config.LookupHost` resolves or refuses guest DNS queries (`netbackend.ErrDNSRefused` returns `REFUSED` without forwarding upstream).
+- **Policy and custom NAT hooks**: Go SDK bandwidth limits and NAT policies cannot combine with `Config.StreamInterceptor` or `Config.LookupHost`. `Config.TCPEgressFilter` and `Config.UDPEgressFilter` admit or drop outbound NAT TCP and UDP flows by host destination before host dials; queries to `10.0.2.3:53` bypass both. By default a denied TCP connection drops the SYN, so the guest waits for its own timeout. Set `Config.TCPEgressReset` to fail it at once with a reset, as `IsolateLAN` does. `Config.LookupHost` resolves or refuses guest DNS queries (`netbackend.ErrDNSRefused` returns `REFUSED` without forwarding upstream).
+- **LAN isolation exemptions**: `Config.IsolateLANAllow` lists private prefixes that `-isolate-lan` leaves reachable, such as the network of a NAS. Each prefix is canonical, lies inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, or `fc00::/7`, and avoids the guest network `10.0.2.0/24`. `New` and `Restore` reject a list that breaks these rules. The list lifts the private-range refusal for TCP, UDP, ICMP, and `Config.LookupHost` answers; the host gateway, loopback, link-local, and multicast addresses stay refused. NAT policy, the egress filters, and `StreamInterceptor` still apply to a listed address. A checkpoint records no list, so `Restore` takes it from its own `Config`; `rungvx` has no flag for it.
 - **Unbounded default VXLAN FDB**: Without `maxaddr`, 200,000 FDB entries consume roughly 38 MB (~190 bytes/entry); set `maxaddr` or `-m` for untrusted guests.
 - **Guest WireGuard source selection and link-local IPv6**: Replies use the route-selected source address, and IPv6 endpoints drop `sin6_scope_id`.
 

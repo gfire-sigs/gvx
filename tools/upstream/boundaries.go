@@ -680,6 +680,12 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
+		pkg:       "pkg/tcpip/link/tun",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/atomicbitops", "pkg/buffer", "pkg/context", "pkg/errors/linuxerr", "pkg/state", "pkg/tcpip/*", "pkg/waiter"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
 		pkg:       "pkg/tcpip/link/veth",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/state", "pkg/sync", "pkg/tcpip/*"},
@@ -732,6 +738,12 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/devices/nvproxy/nvconf",
 		tier:      Tier2Sibling,
+		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/devices/tundev",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux", "pkg/buffer", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/kernel", "pkg/sentry/vfs", "pkg/tcpip/*", "pkg/usermem"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1092,7 +1104,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/rpcfs", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs"}, "pkg/sentry/uniqueid", "vfs.Init in unit tests requires uniqueid.Provider on context"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs"}, "pkg/sentry/kernel/auth", "VFS unit tests pass auth.Credentials to OpenAt and MkdirAt"},
-	{[]string{"pkg/sentry/fsimpl/cgroup2fs"}, "pkg/usermem", "cgroup2fs VFS unit tests read and write controller files via usermem"},
+	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/vfs"}, "pkg/usermem", "VFS unit tests read and write files via usermem"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs"}, "pkg/sentry/fsimpl/tmpfs", "VFS unit tests mount tmpfs for a minimal init ELF or propagation mount tree"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/sentry/fsimpl/overlay", "VFS propagation unmount tests mount overlay filesystems on shared peers"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/abi/linux", "VFS propagation unmount tests pass Linux mount propagation flags"},

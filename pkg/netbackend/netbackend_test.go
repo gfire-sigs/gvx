@@ -406,12 +406,12 @@ func TestNATResolveOutboundTargetRejectsSpecialAddresses(t *testing.T) {
 
 	// isBlockedHostAddr matches the special addresses that resolveOutboundTarget rejects.
 	for _, ipStr := range append(append([]string(nil), alwaysBlocked...), multicast...) {
-		if !isBlockedHostAddr(netip.MustParseAddr(ipStr)) {
+		if !isBlockedHostAddr(netip.MustParseAddr(ipStr), nil) {
 			t.Errorf("isBlockedHostAddr(%s) = false, want true", ipStr)
 		}
 	}
 	for _, ipStr := range []string{"1.1.1.1", "::ffff:1.1.1.1", "2606:4700:4700::1111"} {
-		if isBlockedHostAddr(netip.MustParseAddr(ipStr)) {
+		if isBlockedHostAddr(netip.MustParseAddr(ipStr), nil) {
 			t.Errorf("isBlockedHostAddr(%s) = true, want false", ipStr)
 		}
 	}

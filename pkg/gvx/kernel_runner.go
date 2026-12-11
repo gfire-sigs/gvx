@@ -304,7 +304,7 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 			root.DecRef(sctx)
 		}
 	}()
-	sctxWithRoot := vfs.WithRoot(sctx, root)
+	sctxWithRoot := withGuestVFS(sctx, root, mntns)
 
 	if err := s.setupKernelSubmountsAndFiles(ctx, sctxWithRoot, k.VFS(), creds, root); err != nil {
 		return 1, err
@@ -519,10 +519,14 @@ func (s *Sandbox) createInitialGuestProcess(ctx context.Context, sctx, sctxWithR
 	s.warnHostPermUser(user.UID)
 
 	fdTable := k.NewFDTable()
-	tty, cleanupStdio, err := s.setupKernelStdio(ctx, sctx, vfsObj, creds, fdTable)
+	tty, stdoutMu, cleanupStdio, err := s.setupKernelStdio(ctx, sctx, vfsObj, creds, fdTable)
 	if err != nil {
 		fdTable.DecRef(sctx)
 		return nil, nil, err
+	}
+	if err := s.addGuestConsole(sctxWithRoot, vfsObj, creds, root, tty, stdoutMu); err != nil {
+		fdTable.DecRef(sctx)
+		return nil, cleanupStdio, err
 	}
 
 	ls, err := createSandboxLimitSet()
@@ -751,9 +755,11 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	s.killActiveExecSessions(k)
 	s.closeRPCMounts()
 	s.closeUnixForwards()
+	s.opMu.Lock()
 	s.ckptMu.Lock()
 	s.clearActiveKernel()
 	s.ckptMu.Unlock()
+	s.opMu.Unlock()
 	k.WaitExited()
 	s.clearRunningKernel()
 	close(doneCh)

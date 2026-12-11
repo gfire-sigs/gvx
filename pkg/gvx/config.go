@@ -313,8 +313,25 @@ type Config struct {
 	compiledNATPolicy *netbackend.CompiledNATPolicy
 
 	// IsolateLAN blocks outbound NAT connections to RFC1918, loopback, and
-	// link-local LAN addresses when NetworkMode is NetModeNAT.
+	// link-local LAN addresses when NetworkMode is NetModeNAT. IsolateLANAllow
+	// exempts listed private prefixes.
 	IsolateLAN bool
+
+	// IsolateLANAllow lists the private prefixes that IsolateLAN leaves
+	// reachable, such as the network of a NAS. It requires NetModeNAT and
+	// IsolateLAN. netbackend.ValidateIsolateLANAllow states the rules for a
+	// prefix, and a list that breaks them makes New and Restore fail with
+	// ErrInvalidConfig. A checkpoint does not record the list, so Restore takes
+	// it from its own Config.
+	//
+	// The list lifts only the IsolateLAN refusal of private addresses. The
+	// host gateway and the loopback, link-local, and multicast addresses stay
+	// refused. A listed address still passes through NetworkPolicy,
+	// TCPEgressFilter, UDPEgressFilter, and StreamInterceptor. A prefix grants
+	// every address in it, so list the narrowest range that the guest needs. A
+	// control update that turns IsolateLAN off suspends the list until an
+	// update turns IsolateLAN on again.
+	IsolateLANAllow []netip.Prefix
 
 	// HostDNSServers lists the DNS servers of the host, each a bare IP or
 	// "ip:port". A bare IP uses port 53. When set, they replace the discovery
@@ -360,10 +377,18 @@ type Config struct {
 	// TCPEgressFilter optionally admits or drops each outbound NAT TCP
 	// connection by its host destination before the forwarder dials it or calls
 	// StreamInterceptor. A denied connection receives no host dial and no TCP
-	// reset. Queries to the virtual DNS relay at 10.0.2.3:53 bypass it. It
-	// requires NetModeNAT. A checkpoint does not record the filter, so set it
-	// again in the Config passed to Restore.
+	// reset unless TCPEgressReset is set. Queries to the virtual DNS relay at
+	// 10.0.2.3:53 bypass it. It requires NetModeNAT. A checkpoint does not
+	// record the filter, so set it again in the Config passed to Restore.
 	TCPEgressFilter netbackend.TCPEgressFilter
+
+	// TCPEgressReset makes a connection that TCPEgressFilter denies fail at
+	// once with ECONNREFUSED in the guest, as a refusal by IsolateLAN does. By
+	// default the forwarder drops the SYN, and the guest waits for its own
+	// timeout, 127 s for connect(2) on Linux. It requires TCPEgressFilter. A
+	// checkpoint does not record it, so set it again in the Config passed to
+	// Restore.
+	TCPEgressReset bool
 
 	// UDPEgressFilter optionally admits or drops each outbound NAT UDP flow
 	// by its host destination. StreamInterceptor sees only TCP streams, so an
@@ -599,7 +624,10 @@ type Config struct {
 	// AllowBindAttach enables POSIX Unix SCM_RIGHTS hostfs bind-mount attachment
 	// (`mount add --type bind`) over the control socket under host lockdown. On
 	// macOS Seatbelt this permits consuming per-path sandbox file extensions
-	// issued by the unlocked client while keeping all other paths denied.
+	// issued by the unlocked client while keeping all other paths denied. On
+	// Linux, it skips Landlock for boot-time and runtime bind mounts (disabling
+	// kernel-enforced host path confinement) while keeping seccomp active.
+	// In-process hostfs then confines binds using openat2 or openat.
 	AllowBindAttach bool
 
 	// WorkDir is the initial guest working directory (defaults to "/workspace"
@@ -816,11 +844,25 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	if c.TCPEgressFilter != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: TCPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
 	}
+	if c.TCPEgressReset && c.TCPEgressFilter == nil {
+		return fmt.Errorf("%w: TCPEgressReset requires TCPEgressFilter", ErrInvalidConfig)
+	}
 	if c.UDPEgressFilter != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: UDPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
 	}
 	if c.LookupHost != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: LookupHost requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if len(c.IsolateLANAllow) > 0 {
+		if c.NetworkMode != NetModeNAT {
+			return fmt.Errorf("%w: IsolateLANAllow requires network mode %q", ErrInvalidConfig, NetModeNAT)
+		}
+		if !c.IsolateLAN {
+			return fmt.Errorf("%w: IsolateLANAllow requires IsolateLAN", ErrInvalidConfig)
+		}
+		if err := netbackend.ValidateIsolateLANAllow(c.IsolateLANAllow); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
 	}
 	if c.StreamInterceptor != nil && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
 		return fmt.Errorf("%w: NAT bandwidth limits and a custom stream interceptor cannot be combined", ErrInvalidConfig)

@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/atomicbitops"
+	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 )
@@ -119,10 +120,12 @@ type fibRules struct {
 }
 
 // fibState holds the policies, the counters, and the snapshots of a stack that
-// a reader uses without routeMu. Every field is atomic.
+// a reader uses without routeMu.
 //
 // +stateify savable
 type fibState struct {
+	// ruleOpMu serializes policy-rule mutations and their netlink notifications.
+	ruleOpMu sync.Mutex `state:"nosave"`
 	// proxyARP is the policy for proxy ARP. See proxyarp_xplat.go.
 	proxyARP atomic.Pointer[ProxyARPPolicy] `state:"nosave"`
 	// rpFilter is the policy for the reverse path check of received IPv4
@@ -189,6 +192,15 @@ func (f *fibRules) setRules(v6 bool, rules []PolicyRule) {
 
 func isV6Protocol(proto tcpip.NetworkProtocolNumber) bool {
 	return proto == header.IPv6ProtocolNumber
+}
+
+// WithRuleOpLock serializes policy-rule mutations and their netlink
+// notifications on s. Callers must not hold Stack.mu, Stack.routeMu, or any
+// lock that fn acquires.
+func (s *Stack) WithRuleOpLock(fn func()) {
+	s.fib.ruleOpMu.Lock()
+	defer s.fib.ruleOpMu.Unlock()
+	fn()
 }
 
 // Rules returns the routing rules of the IP family, in lookup order.
@@ -275,6 +287,7 @@ type RuleMatch struct {
 	HasTable  bool
 	Priority  uint32
 	HasPrio   bool
+	Invert    bool
 	InputName *string
 	OutName   *string
 	Mark      *uint32
@@ -308,6 +321,7 @@ func (m *RuleMatch) matches(r *PolicyRule) bool {
 	case m.Action != 0 && m.Action != r.Action,
 		m.HasTable && m.Table != r.Table,
 		m.HasPrio && m.Priority != r.Priority,
+		m.Invert && !r.Invert,
 		m.InputName != nil && *m.InputName != r.InputName,
 		m.OutName != nil && *m.OutName != r.OutputName,
 		m.Mark != nil && *m.Mark != r.Mark,
