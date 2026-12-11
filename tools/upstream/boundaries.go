@@ -200,10 +200,21 @@ var boundaryRules = []importRule{
 		pkg:           "ext",
 		tier:          Tier1Additive,
 		subtree:       true,
-		skipTrees:     []string{"ext/extensions/gpu/virtgpu"},
+		skipTrees:     []string{"ext/extensions/gpu/virtgpu", "ext/extensions/nvproxy"},
 		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem", "pkg/fd", xSysUnix},
 		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 		forbiddenProd: []string{"pkg/gvx/exttest", "ext/extensions/gpu/client/gpurendertest"},
+	},
+	{
+		// The nvproxy extension registers the vendored nvproxy device driver
+		// and selects its ABI and capabilities, so it imports that driver,
+		// its configuration package and the NVIDIA ABI definitions.
+		pkg:           "ext/extensions/nvproxy",
+		tier:          Tier1Additive,
+		subtree:       true,
+		allowed:       []string{"pkg/gvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/devices/nvproxy", "pkg/sentry/devices/nvproxy/nvconf", "pkg/abi/nvgpu", xSysUnix},
+		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+		forbiddenProd: []string{"pkg/gvx/exttest"},
 	},
 	{
 		pkg:           "ext/extensions/gpu/virtgpu",
