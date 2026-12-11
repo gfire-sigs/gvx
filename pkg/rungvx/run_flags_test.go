@@ -15,6 +15,7 @@
 package rungvx
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -222,6 +223,37 @@ func TestNetworkForAcceptsOnlyCLIModes(t *testing.T) {
 		}
 		if tc.mustOmit != "" && strings.Contains(err.Error(), tc.mustOmit) {
 			t.Errorf("networkFor(%q) error %q mentions %q", tc.in, err, tc.mustOmit)
+		}
+	}
+}
+
+func TestRunFlagsLinkSocket(t *testing.T) {
+	sock := filepath.Join(shortSocketDir(t), "link.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("net.Listen(%q): %v", sock, err)
+	}
+	defer ln.Close()
+
+	rc, code, done, stderr := parse(t, "--link-socket", sock, "-image=x")
+	if done || code != 0 {
+		t.Fatalf("parse --link-socket: code=%d, done=%t, stderr=%q", code, done, stderr)
+	}
+	if rc.cfg.LinkConn == nil {
+		t.Fatal("LinkConn = nil, want a connection to the link socket")
+	}
+	defer rc.cfg.LinkConn.Close()
+	if rc.cfg.NetworkMode != gvx.NetModeLink {
+		t.Errorf("NetworkMode = %q, want %q", rc.cfg.NetworkMode, gvx.NetModeLink)
+	}
+
+	for _, args := range [][]string{
+		{"--link-socket", sock, "--network=none", "-image=x"},
+		{"--link-socket", sock, "--net-tx-bps=100", "-image=x"},
+		{"--link-socket", filepath.Join(filepath.Dir(sock), "missing.sock"), "-image=x"},
+	} {
+		if _, code, done, _ := parse(t, args...); !done || code != 2 {
+			t.Errorf("parse %q: code=%d, done=%t, want usage error", args, code, done)
 		}
 	}
 }

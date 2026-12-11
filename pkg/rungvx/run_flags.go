@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -100,8 +101,8 @@ func splitPlatform(v string) (backend gvx.PlatformType, arch string, err error) 
 }
 
 // networkFor maps a Docker network name to a gvx network mode. It accepts only
-// the modes a command line can configure; gvx.NetModeLink needs a Go caller's
-// LinkConn. An empty value selects the NAT default.
+// the modes a command line can configure; --link-socket selects gvx.NetModeLink.
+// An empty value selects the NAT default.
 func networkFor(v string) (gvx.NetworkMode, error) {
 	switch v = strings.ToLower(strings.TrimSpace(v)); v {
 	case "", "bridge", "default", string(gvx.NetModeNAT):
@@ -193,6 +194,7 @@ type sandboxFlagValues struct {
 	dynamicPortAddrs       multiStringFlag
 	allowVolumeAttach      bool
 	allowBindAttach        bool
+	linkSocket             string
 }
 
 func registerAlias(names []string, define func(name string)) {
@@ -312,6 +314,7 @@ func (f *sandboxFlagValues) registerResourceAndCheckpointFlags(fs *flag.FlagSet)
 	fs.StringVar(&f.controlTokenFile, "control-token-file", "", "Path for the control authentication token file (forces token auth on POSIX Unix sockets)")
 	fs.BoolVar(&f.allowVolumeAttach, "allow-volume-attach", false, "Allow POSIX SCM_RIGHTS ext4lite volume attachment via `rungvx mount add --type volume` under lockdown")
 	fs.BoolVar(&f.allowBindAttach, "allow-bind-attach", false, "Allow hostfs bind attachment via POSIX SCM_RIGHTS under lockdown (on Linux, skips Landlock for boot-time and runtime binds while keeping seccomp)")
+	fs.StringVar(&f.linkSocket, "link-socket", "", "Attach guest eth0 to a Unix stream socket carrying 4-byte big-endian length-prefixed IP packets (link network mode)")
 }
 
 // buildPortForwards parses repeatable -p / --publish flags with tuning applied.
@@ -496,6 +499,13 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 	if err != nil {
 		return gvx.Config{}, false, err
 	}
+	linkSocket := strings.TrimSpace(f.linkSocket)
+	if linkSocket != "" {
+		if flagVisited(fs, "net") || flagVisited(fs, "network") {
+			return gvx.Config{}, false, fmt.Errorf("--link-socket selects the link network; do not combine it with --network")
+		}
+		netMode = gvx.NetModeLink
+	}
 	var networkPolicy *gvx.NATPolicyConfig
 	if flagVisited(fs, "nat-policy-file") {
 		if allowEmptyNet && !flagVisited(fs, "net") && !flagVisited(fs, "network") {
@@ -625,6 +635,14 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 	}
 	if err := control.ValidateDisableList(cfg.ControlDisable); err != nil {
 		return gvx.Config{}, false, fmt.Errorf("--control-disable: %w", err)
+	}
+	// Dial last so that no validation error leaks the connection.
+	if linkSocket != "" {
+		conn, err := net.Dial("unix", linkSocket)
+		if err != nil {
+			return gvx.Config{}, false, fmt.Errorf("--link-socket: %w", err)
+		}
+		cfg.LinkConn = conn
 	}
 	return cfg, backend == gvx.PlatformAuto, nil
 }
