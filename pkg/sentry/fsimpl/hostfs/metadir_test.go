@@ -17,6 +17,7 @@ package hostfs
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -49,17 +50,17 @@ func isCaseInsensitiveDir(t *testing.T, dir string) bool {
 	return err1 == nil && err2 == nil && os.SameFile(fi1, fi2)
 }
 
-func TestMetaLockPermissionHint(t *testing.T) {
+func TestMetaLockPermissionError(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("requires an unprivileged user and Unix permission bits")
 	}
 	for _, tc := range []struct {
-		name     string
-		external bool
-		readOnly bool
-		wantHint bool
+		name           string
+		external       bool
+		readOnly       bool
+		wantUnwritable bool
 	}{
-		{name: "workspace", wantHint: true},
+		{name: "workspace", wantUnwritable: true},
 		{name: "external metadata", external: true},
 		{name: "read-only workspace", readOnly: true},
 	} {
@@ -89,10 +90,50 @@ func TestMetaLockPermissionHint(t *testing.T) {
 			if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), MetaLockFileName) {
 				t.Fatalf("got %v, want permission error opening %s", err, MetaLockFileName)
 			}
-			for _, hint := range []string{":ro", "--mount", "meta-dir="} {
-				if strings.Contains(err.Error(), hint) != tc.wantHint {
-					t.Errorf("error %q contains %q: want %t", err, hint, tc.wantHint)
-				}
+			if got := errors.Is(err, ErrMetaDirNotWritable); got != tc.wantUnwritable {
+				t.Errorf("errors.Is(%v, ErrMetaDirNotWritable) = %t, want %t", err, got, tc.wantUnwritable)
+			}
+		})
+	}
+}
+
+func TestMetaLockDirectoryIsNotUnwritableError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, MetaLockFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := OpenWorkspaceWithOptions(dir, OpenOptions{})
+	if err == nil {
+		ws.Close()
+		t.Fatal("opened workspace when .gvx_meta.lock is a directory")
+	}
+	if !strings.Contains(err.Error(), MetaLockFileName) {
+		t.Fatalf("got %v, want error naming %s", err, MetaLockFileName)
+	}
+	if errors.Is(err, ErrMetaDirNotWritable) {
+		t.Fatalf("directory collision %v unexpectedly matched ErrMetaDirNotWritable", err)
+	}
+}
+
+func TestWrapMetaLockOpenErrorGeneric(t *testing.T) {
+	other := errors.New("unexpected io failure")
+	for _, tc := range []struct {
+		name         string
+		err          error
+		externalMeta bool
+		wantSentinel bool
+	}{
+		{name: "fs.ErrPermission in workspace", err: fs.ErrPermission, wantSentinel: true},
+		{name: "fs.ErrPermission in external meta", err: fs.ErrPermission, externalMeta: true, wantSentinel: false},
+		{name: "other error in workspace", err: other, wantSentinel: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapped := wrapMetaLockOpenError(tc.err, tc.externalMeta)
+			if !errors.Is(wrapped, tc.err) {
+				t.Fatalf("wrapped error %v lost cause %v", wrapped, tc.err)
+			}
+			if got := errors.Is(wrapped, ErrMetaDirNotWritable); got != tc.wantSentinel {
+				t.Errorf("errors.Is(%v, ErrMetaDirNotWritable) = %t, want %t", wrapped, got, tc.wantSentinel)
 			}
 		})
 	}

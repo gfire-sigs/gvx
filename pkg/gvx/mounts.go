@@ -2114,7 +2114,13 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 					RestoreMode: forRestore,
 				})
 				if err != nil {
-					return fmt.Errorf("gvx: open mount %s from %q: %w", m.GuestPath, hostPath, err)
+					hint := bindUnwritableMetaHint
+					if idx == 0 && s.cfg.WorkspacePath != "" {
+						hint = workspaceUnwritableMetaHint
+					} else if m.Kind == MountVolume {
+						hint = volumeUnwritableMetaHint
+					}
+					return fmt.Errorf("gvx: open mount %s from %q: %w%s", m.GuestPath, hostPath, err, unwritableMetaHint(err, hint))
 				}
 				shared[key] = ws
 				s.workspaces = append(s.workspaces, ws)
@@ -2129,6 +2135,21 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 	}
 	sortMountsByDepth(s.mounts)
 	return nil
+}
+
+const (
+	bindUnwritableMetaHint        = "mount read-only with :ro or --mount ...,readonly, or pass --mount ...,meta-dir=DIR to store metadata in a writable directory"
+	workspaceUnwritableMetaHint   = "mount read-only with -ro, or pass --mount ...,meta-dir=DIR to store metadata in a writable directory"
+	volumeUnwritableMetaHint      = "mount read-only or make the volume directory writable"
+	controlBindUnwritableMetaHint = "mount read-only with --ro"
+	serveUnwritableMetaHint       = "mount read-only with :ro"
+)
+
+func unwritableMetaHint(err error, hint string) string {
+	if !errors.Is(err, hostfs.ErrMetaDirNotWritable) {
+		return ""
+	}
+	return " (" + hint + ")"
 }
 
 // volumeImagePath returns the absolute host path of the image file of a
