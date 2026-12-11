@@ -157,7 +157,7 @@ This table maps each file in `pkg/gvx` to its role.
 | `control_exec.go`, `control_fs.go`, `control_lifecycle.go`, `control_mount.go`, `control_net.go` | Control RPC handlers by group: `exec`, filesystem, lifecycle, mounts, and networking. |
 | `extension.go`, `extension_runner.go` | Extension SPI types, validation, `openExtensions`, `attachKernelExtensions`, and `closeWithExtensions`. |
 | `helper_proc_unix.go`, `helper_proc_windows.go` | `HelperProcess` for pre-lockdown extension host workers. |
-| `checkpoint.go`, `checkpoint_bundle_file.go` | `CheckpointOptions`, `CheckpointManifest` (versions 1 to 3), bundle file handles, `Checkpoint`, and `CheckpointStream`. |
+| `checkpoint.go`, `checkpoint_bundle_file.go`, `chunkfile.go` | `CheckpointOptions`, `CheckpointManifest` (versions 1 to 3), bundle file handles, chunked in-memory stream buffers, `Checkpoint`, and `CheckpointStream`. |
 | `restore.go` | `Restore`, manifest reading and validation, and restore platform selection. |
 | `system_info.go` | `ProbeSystemInfo`, the probe behind `rungvx system info`. |
 | `gvx_state_autogen.go` | Generated `pkg/state` methods for savable `gvx` types; regenerate with `./scripts/gostateify.sh`. |

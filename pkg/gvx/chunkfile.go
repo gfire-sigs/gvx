@@ -16,28 +16,35 @@ package gvx
 
 import "io"
 
-// A chunkFile chunk is at least chunkFileMinChunk and at most
-// chunkFileMaxChunk bytes long.
+// chunkFileMinChunk and chunkFileMaxChunk bound each chunk's capacity in bytes.
 const (
 	chunkFileMinChunk = 64 << 10
 	chunkFileMaxChunk = 4 << 20
 )
 
-// chunkFile is a bundle file that a checkpoint stream keeps in memory until it
-// sends the file. It grows by chunks and never copies a byte that it holds.
-// A bytes.Buffer doubles its array, zeroes the new array, and copies the old
-// one at each growth. The growth allocates about three times the final size.
+// chunkFile holds an in-memory checkpoint bundle file until the stream sends
+// it. It grows by appending chunks and never moves stored bytes. A
+// bytes.Buffer doubles its backing array, zeroes the new array, and copies
+// prior bytes at each growth, allocating 2x to 4x the final size.
 //
-// A chunkFile has one writer at a time. It needs no lock, because every writer
-// ends before the stream reads the file.
+// chunkFile is not safe for concurrent use; finish all Write calls before
+// calling WriteTo.
 type chunkFile struct {
 	chunks [][]byte
 	size   int64
 }
 
-// Write appends p and keeps no reference to it. A new chunk is as long as the
-// file so far, within the chunk bounds. A small file stays small, and the slack
-// of a large file is at most one chunk.
+// Len returns the number of stored bytes, or 0 for a nil receiver.
+func (f *chunkFile) Len() int64 {
+	if f == nil {
+		return 0
+	}
+	return f.size
+}
+
+// Write appends a copy of p without retaining p. Each new chunk has capacity
+// f.size clamped to [chunkFileMinChunk, chunkFileMaxChunk], keeping unused
+// capacity below chunkFileMaxChunk.
 func (f *chunkFile) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) > 0 {
@@ -47,9 +54,9 @@ func (f *chunkFile) Write(p []byte) (int, error) {
 			last++
 		}
 		chunk := f.chunks[last]
-		k := min(int64(len(p)), int64(cap(chunk)-len(chunk)))
+		k := min(len(p), cap(chunk)-len(chunk))
 		f.chunks[last] = append(chunk, p[:k]...)
-		f.size += k
+		f.size += int64(k)
 		p = p[k:]
 	}
 	return n, nil
@@ -60,9 +67,18 @@ func (*chunkFile) Close() error { return nil }
 
 // WriteTo writes the file to w, one chunk per Write call.
 func (f *chunkFile) WriteTo(w io.Writer) (int64, error) {
+	if f == nil {
+		return 0, nil
+	}
 	var total int64
 	for _, chunk := range f.chunks {
 		n, err := w.Write(chunk)
+		if n < 0 || n > len(chunk) {
+			if err != nil {
+				return total, err
+			}
+			return total, io.ErrShortWrite
+		}
 		total += int64(n)
 		if err == nil && n < len(chunk) {
 			err = io.ErrShortWrite

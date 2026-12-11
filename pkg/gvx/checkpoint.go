@@ -1087,9 +1087,9 @@ func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes []byte,
 		data io.WriterTo
 	}{
 		{checkpointManifestFileName, int64(len(manifestBytes)), bytes.NewReader(manifestBytes)},
-		{checkpointStateFileName, state.size, state},
-		{checkpointPagesMetaFileName, pagesMeta.size, pagesMeta},
-		{checkpointPagesFileName, pages.size, pages},
+		{checkpointStateFileName, state.Len(), state},
+		{checkpointPagesMetaFileName, pagesMeta.Len(), pagesMeta},
+		{checkpointPagesFileName, pages.Len(), pages},
 	}
 	for _, entry := range entries {
 		if abort != nil && abort.Load() {

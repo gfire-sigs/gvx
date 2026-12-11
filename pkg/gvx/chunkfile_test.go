@@ -17,32 +17,36 @@ package gvx
 import (
 	"archive/tar"
 	"bytes"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 )
 
-func randomBytes(t *testing.T, n int) []byte {
-	t.Helper()
+func deterministicBytes(rng *rand.ChaCha8, n int) []byte {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		t.Fatal(err)
-	}
+	_, _ = rng.Read(b)
 	return b
 }
 
-// TestChunkFileHoldsWhatWasWritten writes files of the sizes around each chunk
-// bound in pieces of several sizes. It overwrites each piece after the write,
-// reads the file back, and compares the chunk layout with the capacity rule.
+func mustWriteChunkFile(t *testing.T, f *chunkFile, p []byte) {
+	t.Helper()
+	got, err := f.Write(p)
+	if got != len(p) || err != nil {
+		t.Fatalf("Write(%d bytes) = %d, %v", len(p), got, err)
+	}
+}
+
 func TestChunkFileHoldsWhatWasWritten(t *testing.T) {
+	rng := rand.NewChaCha8([32]byte{1, 2, 3, 4})
 	sizes := []int{0, 1, chunkFileMinChunk - 1, chunkFileMinChunk, chunkFileMinChunk + 1, chunkFileMaxChunk - 1, chunkFileMaxChunk, chunkFileMaxChunk + 1, 3*chunkFileMaxChunk + 12345}
 	pieces := []int{1, 4 << 10, 256 << 10, 5 << 20}
 	for _, size := range sizes {
-		want := randomBytes(t, size)
+		want := deterministicBytes(rng, size)
 		for _, piece := range pieces {
 			if piece == 1 && size > chunkFileMinChunk+1 {
 				continue
@@ -52,16 +56,17 @@ func TestChunkFileHoldsWhatWasWritten(t *testing.T) {
 				for at := 0; at < len(want); {
 					n := min(piece, len(want)-at)
 					src := slices.Clone(want[at : at+n])
-					if got, err := f.Write(src); got != n || err != nil {
-						t.Fatalf("Write(%d bytes) = %d, %v", n, got, err)
-					}
+					mustWriteChunkFile(t, &f, src)
 					// The guest memory that the real producer passes changes
 					// after the write, so the file must hold a copy.
 					clear(src)
 					at += n
 				}
-				if f.size != int64(size) {
-					t.Fatalf("size = %d, want %d", f.size, size)
+				if err := f.Close(); err != nil {
+					t.Fatalf("Close() = %v, want nil", err)
+				}
+				if f.Len() != int64(size) {
+					t.Fatalf("Len() = %d, want %d", f.Len(), size)
 				}
 				var got bytes.Buffer
 				if n, err := f.WriteTo(&got); n != int64(size) || err != nil {
@@ -70,17 +75,44 @@ func TestChunkFileHoldsWhatWasWritten(t *testing.T) {
 				if !bytes.Equal(got.Bytes(), want) {
 					t.Fatal("WriteTo wrote other bytes than Write took")
 				}
-				var held int
 				for i, chunk := range f.chunks {
-					if want := min(max(held, chunkFileMinChunk), chunkFileMaxChunk); cap(chunk) != want {
-						t.Errorf("chunk %d has capacity %d after %d bytes, want %d", i, cap(chunk), held, want)
+					if cap(chunk) < chunkFileMinChunk || cap(chunk) > chunkFileMaxChunk {
+						t.Errorf("chunk %d capacity %d outside [%d, %d]", i, cap(chunk), chunkFileMinChunk, chunkFileMaxChunk)
 					}
 					if i < len(f.chunks)-1 && len(chunk) != cap(chunk) {
 						t.Errorf("chunk %d holds %d of %d bytes, but a later chunk exists", i, len(chunk), cap(chunk))
 					}
-					held += len(chunk)
 				}
 			})
+		}
+	}
+}
+
+func TestChunkFileCapacitySequence(t *testing.T) {
+	var f chunkFile
+	// 12 MiB + 1 byte spans every doubling step from 64 KiB to 4 MiB plus two
+	// full 4 MiB chunks and one trailing 4 MiB chunk.
+	payload := make([]byte, 12<<20+1)
+	mustWriteChunkFile(t, &f, payload)
+
+	wantCaps := []int{
+		64 << 10,
+		64 << 10,
+		128 << 10,
+		256 << 10,
+		512 << 10,
+		1 << 20,
+		2 << 20,
+		4 << 20,
+		4 << 20,
+		4 << 20,
+	}
+	if len(f.chunks) != len(wantCaps) {
+		t.Fatalf("len(chunks) = %d, want %d", len(f.chunks), len(wantCaps))
+	}
+	for i, wantCap := range wantCaps {
+		if got := cap(f.chunks[i]); got != wantCap {
+			t.Errorf("chunk %d cap = %d, want %d", i, got, wantCap)
 		}
 	}
 }
@@ -94,25 +126,27 @@ func TestChunkFileEmptyWriteAddsNoChunk(t *testing.T) {
 			t.Fatalf("Write(%v) = %d, %v, want 0, nil", p, n, err)
 		}
 	}
-	if len(f.chunks) != 0 || f.size != 0 {
-		t.Fatalf("an empty file holds %d chunks and %d bytes, want none", len(f.chunks), f.size)
+	if len(f.chunks) != 0 || f.Len() != 0 {
+		t.Fatalf("an empty file holds %d chunks and %d bytes, want none", len(f.chunks), f.Len())
 	}
-	f.Write([]byte("a"))
-	f.Write(nil)
-	if len(f.chunks) != 1 || f.size != 1 {
-		t.Fatalf("after one byte the file holds %d chunks and %d bytes, want 1 and 1", len(f.chunks), f.size)
+	mustWriteChunkFile(t, &f, []byte("a"))
+	mustWriteChunkFile(t, &f, nil)
+	if len(f.chunks) != 1 || f.Len() != 1 {
+		t.Fatalf("after one byte the file holds %d chunks and %d bytes, want 1 and 1", len(f.chunks), f.Len())
 	}
 }
 
-// TestChunkFileNeverMovesWhatItHolds is the invariant that a bytes.Buffer
+// TestChunkFileNeverMovesWhatItHolds verifies the invariant that a bytes.Buffer
 // breaks: a later Write leaves every byte where it was.
 func TestChunkFileNeverMovesWhatItHolds(t *testing.T) {
+	rng := rand.NewChaCha8([32]byte{5, 6, 7, 8})
 	var f chunkFile
-	first := randomBytes(t, chunkFileMinChunk/2)
-	f.Write(first)
+	first := deterministicBytes(rng, chunkFileMinChunk/2)
+	mustWriteChunkFile(t, &f, first)
 	at := unsafe.SliceData(f.chunks[0])
+	block := deterministicBytes(rng, 1<<20)
 	for range 32 {
-		f.Write(randomBytes(t, 1<<20))
+		mustWriteChunkFile(t, &f, block)
 	}
 	if unsafe.SliceData(f.chunks[0]) != at {
 		t.Error("the first chunk moved after later writes")
@@ -136,20 +170,45 @@ func (w *budgetWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-type shortWriter struct{}
+type badCountWriter struct {
+	n   int
+	err error
+}
 
-func (shortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+func (w badCountWriter) Write([]byte) (int, error) { return w.n, w.err }
 
 func TestChunkFileWriteToReportsAFailedWriter(t *testing.T) {
+	rng := rand.NewChaCha8([32]byte{9, 10, 11, 12})
 	var f chunkFile
-	f.Write(randomBytes(t, 3*chunkFileMinChunk))
+	mustWriteChunkFile(t, &f, deterministicBytes(rng, 3*chunkFileMinChunk))
+
 	boom := errors.New("boom")
 	n, err := f.WriteTo(&budgetWriter{budget: chunkFileMinChunk + 7, err: boom})
 	if !errors.Is(err, boom) || n != chunkFileMinChunk+7 {
 		t.Errorf("WriteTo = %d, %v, want %d, %v", n, err, chunkFileMinChunk+7, boom)
 	}
-	if _, err := f.WriteTo(shortWriter{}); !errors.Is(err, io.ErrShortWrite) {
+	if _, err := f.WriteTo(badCountWriter{n: chunkFileMinChunk - 1}); !errors.Is(err, io.ErrShortWrite) {
 		t.Errorf("WriteTo with a short writer = %v, want %v", err, io.ErrShortWrite)
+	}
+	if got, err := f.WriteTo(badCountWriter{n: -1}); got != 0 || !errors.Is(err, io.ErrShortWrite) {
+		t.Errorf("WriteTo with negative count = %d, %v, want 0, %v", got, err, io.ErrShortWrite)
+	}
+	if got, err := f.WriteTo(badCountWriter{n: chunkFileMinChunk + 1}); got != 0 || !errors.Is(err, io.ErrShortWrite) {
+		t.Errorf("WriteTo with oversized count = %d, %v, want 0, %v", got, err, io.ErrShortWrite)
+	}
+	if got, err := f.WriteTo(badCountWriter{n: -1, err: boom}); got != 0 || !errors.Is(err, boom) {
+		t.Errorf("WriteTo with negative count and error = %d, %v, want 0, %v", got, err, boom)
+	}
+}
+
+func TestChunkFileNilReceiver(t *testing.T) {
+	var f *chunkFile
+	if f.Len() != 0 {
+		t.Fatalf("nil Len() = %d, want 0", f.Len())
+	}
+	var dst bytes.Buffer
+	if n, err := f.WriteTo(&dst); n != 0 || err != nil || dst.Len() != 0 {
+		t.Fatalf("nil WriteTo = %d, %v (buf=%d), want 0, nil (buf=0)", n, err, dst.Len())
 	}
 }
 
@@ -157,20 +216,21 @@ func TestChunkFileWriteToReportsAFailedWriter(t *testing.T) {
 // reader that a client uses. The four files must come in this order with
 // these sizes and bytes.
 func TestWriteCheckpointTarKeepsTheBundleFormat(t *testing.T) {
-	manifest := randomBytes(t, 700)
+	rng := rand.NewChaCha8([32]byte{13, 14, 15, 16})
+	manifest := deterministicBytes(rng, 700)
 	var state, pagesMeta, pages chunkFile
 	files := []struct {
 		name string
 		data []byte
 	}{
 		{checkpointManifestFileName, manifest},
-		{checkpointStateFileName, randomBytes(t, 3*chunkFileMinChunk+5)},
+		{checkpointStateFileName, deterministicBytes(rng, 3*chunkFileMinChunk+5)},
 		{checkpointPagesMetaFileName, nil},
-		{checkpointPagesFileName, randomBytes(t, 2*chunkFileMaxChunk+11)},
+		{checkpointPagesFileName, deterministicBytes(rng, 2*chunkFileMaxChunk+11)},
 	}
-	state.Write(files[1].data)
-	pagesMeta.Write(files[2].data)
-	pages.Write(files[3].data)
+	mustWriteChunkFile(t, &state, files[1].data)
+	mustWriteChunkFile(t, &pagesMeta, files[2].data)
+	mustWriteChunkFile(t, &pages, files[3].data)
 
 	var bundle bytes.Buffer
 	if err := writeCheckpointTar(&bundle, nil, manifest, &state, &pagesMeta, &pages); err != nil {
@@ -192,5 +252,36 @@ func TestWriteCheckpointTarKeepsTheBundleFormat(t *testing.T) {
 	}
 	if _, err := tr.Next(); err != io.EOF {
 		t.Errorf("Next after the last file = %v, want %v", err, io.EOF)
+	}
+}
+
+type abortAfterWriter struct {
+	limit int
+	wrote int
+	abort *atomic.Bool
+}
+
+func (w *abortAfterWriter) Write(p []byte) (int, error) {
+	w.wrote += len(p)
+	if w.wrote >= w.limit {
+		w.abort.Store(true)
+	}
+	return len(p), nil
+}
+
+func TestWriteCheckpointTarAbortsMidChunk(t *testing.T) {
+	rng := rand.NewChaCha8([32]byte{17, 18, 19, 20})
+	manifest := deterministicBytes(rng, 256)
+	var pages chunkFile
+	mustWriteChunkFile(t, &pages, deterministicBytes(rng, 2*chunkFileMaxChunk))
+
+	var abort atomic.Bool
+	dst := &abortAfterWriter{limit: 3 * checkpointTarChunkSize, abort: &abort}
+	err := writeCheckpointTar(dst, &abort, manifest, nil, nil, &pages)
+	if !errors.Is(err, ErrSandboxClosing) {
+		t.Fatalf("writeCheckpointTar mid-chunk abort = %v, want %v", err, ErrSandboxClosing)
+	}
+	if dst.wrote >= int(pages.Len()) {
+		t.Fatalf("writeCheckpointTar wrote %d bytes after abort, want early stop below %d", dst.wrote, pages.Len())
 	}
 }
