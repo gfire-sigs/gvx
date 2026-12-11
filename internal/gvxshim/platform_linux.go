@@ -34,3 +34,7 @@ func bindPinnedSocket(dir *pinnedDir, name string) (net.Listener, error) {
 	}
 	return finishPinnedSocket(dir, name, fd, file, ref, 0)
 }
+
+func platformRenameNoReplace(dirfd int, oldName, newName string) error {
+	return unix.Renameat2(dirfd, oldName, dirfd, newName, unix.RENAME_NOREPLACE)
+}

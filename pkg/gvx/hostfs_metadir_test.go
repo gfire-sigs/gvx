@@ -496,16 +496,13 @@ func TestExternalMetaDirWorksUnderHostLockdown(t *testing.T) {
 
 	wsDir := t.TempDir()
 	metaDir := t.TempDir()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	cmd := exec.Command(exe, "-test.v", "-test.run=^TestExternalMetaDirWorksUnderHostLockdown$")
-	cmd.Env = append(os.Environ(),
+	exe, env := testHelperBinary(t,
 		metaDirLockdownChildEnv+"=1",
 		metaDirLockdownWSEnv+"="+wsDir,
 		metaDirLockdownMetaEnv+"="+metaDir,
 	)
+	cmd := exec.Command(exe, "-test.v", "-test.run=^TestExternalMetaDirWorksUnderHostLockdown$")
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("locked child failed: %v\n%s", err, out)

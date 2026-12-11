@@ -301,7 +301,7 @@ A platform-wide frame index (`alias_windows.go`) lowers all peer writable views 
 
 ### 6.4 Stops, Resumes, and Self-Modifying Store Steps
 
-Non-syscall exceptions route through the debug object: patched traps park the thread; execute faults patch; lowered-view writes drop copies and restore write access; `Interrupt` arms `TF`/`PSTATE.SS` while stepping past engine code; `PullFullState`/`FullStateChanged` lazily transfer `CONTEXT_XSTATE` (AVX/AVX-512) or NEON state.
+Non-syscall exceptions route through the debug object: patched traps park the thread; execute faults patch; lowered-view writes drop copies and restore write access; `Interrupt` arms `TF`/`PSTATE.SS` while stepping past engine code; `PullFullState`/`FullStateChanged` lazily transfer `CONTEXT_XSTATE` (AVX/AVX-512) or NEON state. When another thread drops or replaces a copy, `lookupTrapSite` classifies the trap as stale. Then `archEvent` retries it once per generation instead of raising `SIGTRAP` or `SIGILL`.
 
 When a guest stores into the very page it executes (`storestep_windows.go`), the engine remaps the copy RWX for one single step (up to 64 steps for `rep` strings), writes only changed bytes back to the original frame, drops all copies, and repatches on the next fetch (cost: 3 debug stops). `arm64` store-exclusives (`stxr`/`stlxr`/`stxp`/`stlxp`) and stores from trampoline slots raise `SIGSEGV`.
 
@@ -356,7 +356,7 @@ Slots progress in strict lifecycle order: `Free`, `Allocated`, `Live`, `Quaranti
 | `storestep_windows.go`, `hostwrite_windows.go`, `residency_windows.go` | Self-modifying store steps, Sentry write observer, `K32QueryWorkingSetEx` memory accounting. |
 | `patcher_amd64_xplat.go`, `code_image_xplat.go`, `winsysmsg*_xplat.go`, `stubcode_*_xplat.go`, `islandslot_xplat.go`, `sites_amd64_xplat.go` | `x86asm` multi-sweep scanner, `winSysmsg` ABI, machine-code generators, slot records. |
 | `fastpath_windows.go`, `fastisland_windows.go`, `fastselftest_windows.go` | Fast-path handoff, epoch-quarantined islands, 6-syscall startup self-test. |
-| Unit tests | `engine_windows*_test.go`, `fastpath_windows_test.go`, `fastisland_windows_test.go`, `lockdown_windows_test.go`, `viewmap_xplat_test.go`, `patcher_amd64_xplat_test.go`, `hostctx_xplat_test.go`, `winsysmsg_xplat_test.go`, `stubcode_*_xplat_test.go`. |
+| Unit tests | `engine_windows*_test.go`, `remap_windows_test.go`, `fastpath_windows_test.go`, `fastisland_windows_test.go`, `lockdown_windows_test.go`, `viewmap_xplat_test.go`, `patcher_amd64_xplat_test.go`, `hostctx_xplat_test.go`, `winsysmsg_xplat_test.go`, `stubcode_*_xplat_test.go`. |
 
 ---
 

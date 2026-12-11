@@ -333,15 +333,12 @@ func TestApplyHostLockdownConcurrentExtensionGrants(t *testing.T) {
 	})
 
 	t.Run("live-helper-registry-tracks-running-helpers", func(t *testing.T) {
-		exe, err := os.Executable()
-		if err != nil {
-			t.Fatalf("os.Executable: %v", err)
-		}
+		exe, env := testHelperBinary(t, "GVX_EXT_TEST_HELPER=1")
 		hp, err := spawnHelperProcess(context.Background(), HelperSpec{
 			Name: "live-helper-check",
 			Path: exe,
 			Args: []string{"-test.run=^TestExtensionHelperProcess$"},
-			Env:  append(os.Environ(), "GVX_EXT_TEST_HELPER=1"),
+			Env:  env,
 		})
 		if err != nil {
 			t.Fatalf("spawnHelperProcess: %v", err)
@@ -452,20 +449,17 @@ func TestApplyHostLockdownConcurrentExtensionGrants(t *testing.T) {
 }
 
 func TestExtensionConcurrentRealLockdown(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	for _, mode := range []string{"ordered", "concurrent", "midloop", "helper-cleanup"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestExtensionConcurrentRealLockdownHelper$", "-test.v")
-			cmd.Env = append(
-				os.Environ(),
+			exe, env := testHelperBinary(
+				t,
 				"GVX_EXT_CONCURRENT_LOCKDOWN_HELPER="+mode,
 				"GORACE=atexit_sleep_ms=0",
 			)
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestExtensionConcurrentRealLockdownHelper$", "-test.v")
+			cmd.Env = env
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("child lockdown test (%s) failed: %v\n%s", mode, err, out)

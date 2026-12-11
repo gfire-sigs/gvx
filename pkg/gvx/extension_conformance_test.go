@@ -221,7 +221,7 @@ func (e *conformanceExtension) OpenPreLockdown(ctx context.Context, env PreLockd
 		blockedCh: make(chan struct{}),
 	}
 	if e.spawnRealHelper {
-		exe, err := os.Executable()
+		exe, helperEnv, err := resolveTestHelperBinary("GVX_EXT_TEST_HELPER=1")
 		if err != nil {
 			return nil, err
 		}
@@ -229,7 +229,7 @@ func (e *conformanceExtension) OpenPreLockdown(ctx context.Context, env PreLockd
 			Name: e.name + "-helper",
 			Path: exe,
 			Args: []string{"-test.run=^TestExtensionHelperProcess$"},
-			Env:  append(os.Environ(), "GVX_EXT_TEST_HELPER=1"),
+			Env:  helperEnv,
 		})
 		if err != nil {
 			return nil, err
@@ -753,12 +753,9 @@ func TestExtensionLockdownGuardSecondSandbox(t *testing.T) {
 		// Windows lockdown tests require dedicated job/token setup tested in hostlockdown.
 		t.Skip("second-sandbox lockdown subprocess probe runs on Unix hosts")
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
+	exe, env := testHelperBinary(t, "GVX_EXT_LOCKDOWN_HELPER=1")
 	cmd := exec.Command(exe, "-test.v", "-test.run=^TestExtensionLockdownSecondSandboxHelper$")
-	cmd.Env = append(os.Environ(), "GVX_EXT_LOCKDOWN_HELPER=1")
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("second-sandbox lockdown helper failed: %v\n%s", err, out)
