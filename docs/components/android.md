@@ -35,12 +35,13 @@ Android packaging spans three layers: NDK compilation into a native library, Jav
 
 ### 2.3 Kernel and `systrap` Adaptations on Android
 
-Inside `librungvx.so`, four runtime adaptations accommodate Android kernel and SELinux policies:
+Inside `librungvx.so`, five runtime adaptations accommodate Android kernel and SELinux policies:
 
 - **Executable stub memory**: Allocates stub memory with `memfd_create(MFD_EXEC)` and probes `vm.mmap_min_addr` (`0x8000`) via `MAP_FIXED_NOREPLACE`.
 - **16 KiB page support**: Enables `platform/systrap/subblock_xplat.go` on 16 KiB ARM64 kernels, preserving 4 KiB guest pages over 16 KiB host mappings.
 - **Process budget clamping**: Caps `idleStubLimit` and `maxSysmsgThreads` at `2` per stub so sandboxes stay below Android's 32-child ceiling.
 - **Zygote seccomp compatibility**: `pkg/hostlockdown` detects `PR_GET_SECCOMP == 2`, skips Landlock calls trapped with `SIGSYS`, and relies on SELinux and mount namespaces.
+- **`mseal` trap**: The app seccomp filter traps `mseal` with `SIGSYS` until Android 15 QPR1. Neither the kernel version nor the API level identifies that filter, so `stubInit` forks a child that calls `mseal` and skips sealing the stub if `SIGSYS` kills the child (`platform/systrap/mseal_probe_xplat.go`).
 
 ---
 

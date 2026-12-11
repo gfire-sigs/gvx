@@ -341,6 +341,7 @@ linux-only pkg/sentry/platform/systrap/sysmsg/
 linux-only pkg/sentry/platform/systrap/usertrap/
 # Content seam: renderStubFilter looks the program up through lookupStubFilter. The go branch checks in
 # programs that its generator built on amd64, so other architectures build them from the rules.
+# stubInit skips mseal when msealTrapped (mseal_probe_xplat.go) finds that a seccomp filter traps it.
 seam pkg/sentry/platform/systrap/stub_unsafe.go
 # Content seam: init installs the seccomp listener through installSeccompNotifyIfFree, which falls back to
 # the futex loop on EBUSY when a parent sandbox owns the only listener of the filter chain.
