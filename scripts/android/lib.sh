@@ -31,7 +31,7 @@ android_go_env() {
 		fi
 		local host
 		host=$(uname -s | tr '[:upper:]' '[:lower:]')-x86_64
-		android_env=(GOOS=android GOARCH=amd64 CGO_ENABLED=1 "CC=$ndk/toolchains/llvm/prebuilt/$host/bin/x86_64-linux-android31-clang")
+		android_env=(GOOS=android GOARCH=amd64 CGO_ENABLED=1 "CC=$ndk/toolchains/llvm/prebuilt/$host/bin/x86_64-linux-android29-clang")
 		;;
 	*)
 		echo "unsupported ANDROID_ABI $android_abi" >&2
@@ -68,7 +68,7 @@ android_javac() {
 android_apk() {
 	local out=$1 manifest=$2 classes=$3 work=$4
 	mkdir -p "$work/dex"
-	"$android_bt/d8" --min-api 31 --lib "$android_jar" --output "$work/dex" \
+	"$android_bt/d8" --min-api 29 --lib "$android_jar" --output "$work/dex" \
 		$(find "$classes" -name '*.class')
 	"$android_bt/aapt2" link -o "$work/base.apk" -I "$android_jar" --manifest "$manifest"
 	(cd "$work/dex" && zip -q "$work/base.apk" classes.dex)
