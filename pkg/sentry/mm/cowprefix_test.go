@@ -176,7 +176,7 @@ func TestWriteFaultAfterPrefixTranslationBreaksCopyOnWrite(t *testing.T) {
 				t.Fatalf("MMap placed the mapping at %#x, want %#x", uint64(addr), uint64(want))
 			}
 			fault := addr + 2*hostarch.Addr(page)
-			if err := manager.HandleUserFault(ctx, fault, hostarch.Write, 0); err != nil {
+			if _, err := manager.HandleUserFault(ctx, fault, hostarch.Write, 0); err != nil {
 				t.Fatalf("HandleUserFault(write at %#x) = %v", uint64(fault), err)
 			}
 			if _, err := manager.CopyOut(ctx, fault, []byte{0xA5}, usermem.IOOpts{}); err != nil {

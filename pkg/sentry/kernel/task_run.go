@@ -313,7 +313,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 			region := trace.StartRegion(t.traceContext, faultRegion)
 			addr := hostarch.Addr(info.Addr())
-			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
+			present, err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
 			region.End()
 			if err == nil {
 				// The fault was handled appropriately.
@@ -365,7 +365,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// Continue to signal handling. The signal frame reports the
 			// access to a handler that reads it, such as the stub of a
 			// nested Sentry.
-			t.Arch().SetFaultAccess(at)
+			t.Arch().SetFaultAccess(at, present)
 			//
 			// Convert a BusError error to a SIGBUS from a SIGSEGV. All
 			// other info bits stay the same (address, etc.).

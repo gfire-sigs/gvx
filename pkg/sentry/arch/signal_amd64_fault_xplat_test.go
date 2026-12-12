@@ -71,19 +71,23 @@ func TestSignalFrameReportsTheFault(t *testing.T) {
 		name       string
 		sig        linux.Signal
 		at         hostarch.AccessType
+		present    bool
 		code       int32
 		wantErr    uint64
 		wantTrapno uint64
 	}{
-		{"SIGSEGV on a read", linux.SIGSEGV, hostarch.Read, 1, 0x4, 14},
-		{"SIGSEGV on a write to a read-only page", linux.SIGSEGV, hostarch.Write, segvAccerr, 0x7, 14},
-		{"SIGSEGV on a fetch", linux.SIGSEGV, hostarch.Execute, 1, 0x14, 14},
-		{"SIGBUS on a write", linux.SIGBUS, hostarch.Write, 2, 0x6, 14},
-		{"SIGSEGV without a recorded access", linux.SIGSEGV, hostarch.AccessType{}, 1, 0, 0},
+		{"SIGSEGV on a read of an unmapped page", linux.SIGSEGV, hostarch.Read, false, linux.SEGV_MAPERR, 0x4, 14},
+		{"SIGSEGV on a read of a mapped page", linux.SIGSEGV, hostarch.Read, true, linux.SEGV_ACCERR, 0x5, 14},
+		{"SIGSEGV on a write to an unmapped page", linux.SIGSEGV, hostarch.Write, false, linux.SEGV_ACCERR, 0x6, 14},
+		{"SIGSEGV on a write to a read-only page", linux.SIGSEGV, hostarch.Write, true, linux.SEGV_ACCERR, 0x7, 14},
+		{"SIGSEGV on a fetch from an unmapped page", linux.SIGSEGV, hostarch.Execute, false, linux.SEGV_MAPERR, 0x14, 14},
+		{"SIGSEGV on a fetch from a page without execute", linux.SIGSEGV, hostarch.Execute, true, linux.SEGV_ACCERR, 0x15, 14},
+		{"SIGBUS on a write to a mapped page", linux.SIGBUS, hostarch.Write, true, 2, 0x6, 14},
+		{"SIGSEGV without a recorded access", linux.SIGSEGV, hostarch.AccessType{}, false, 1, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := New(AMD64)
-			ctx.SetFaultAccess(tc.at)
+			ctx.SetFaultAccess(tc.at, tc.present)
 			sc := deliverSignal(t, ctx, tc.sig, tc.code)
 			if sc.Trapno != tc.wantTrapno || sc.Err != tc.wantErr {
 				t.Errorf("frame has trapno=%d err=%#x, want trapno=%d err=%#x", sc.Trapno, sc.Err, tc.wantTrapno, tc.wantErr)
@@ -94,11 +98,11 @@ func TestSignalFrameReportsTheFault(t *testing.T) {
 
 func TestSignalFrameForgetsTheFault(t *testing.T) {
 	ctx := New(AMD64)
-	ctx.SetFaultAccess(hostarch.Write)
+	ctx.SetFaultAccess(hostarch.Write, true)
 	if sc := deliverSignal(t, ctx, linux.SIGUSR1, linux.SI_USER); sc.Trapno != 0 || sc.Err != 0 {
 		t.Errorf("SIGUSR1 frame has trapno=%d err=%#x, want zero", sc.Trapno, sc.Err)
 	}
-	ctx.SetFaultAccess(hostarch.Write)
+	ctx.SetFaultAccess(hostarch.Write, true)
 	deliverSignal(t, ctx, linux.SIGSEGV, 1)
 	if sc := deliverSignal(t, ctx, linux.SIGSEGV, linux.SI_USER); sc.Trapno != 0 || sc.Err != 0 {
 		t.Errorf("a later SIGSEGV frame has trapno=%d err=%#x, want zero", sc.Trapno, sc.Err)
