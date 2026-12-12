@@ -333,6 +333,14 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
+		// The output gate uses only the standard library, so every layer can
+		// import it.
+		pkg:       "pkg/outputgate",
+		tier:      Tier1Additive,
+		subtree:   true,
+		forbidden: lowLevelTier2Bans,
+	},
+	{
 		pkg:       "pkg/tcpip/link/vxlan",
 		tier:      Tier1Additive,
 		subtree:   true,
