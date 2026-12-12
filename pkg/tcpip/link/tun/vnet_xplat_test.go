@@ -136,8 +136,8 @@ func TestVnetHdrSizeBoundsAndAttachMismatch(t *testing.T) {
 	if sz, err := d.VnetHdrSize(); err != nil || sz != header.VirtioNetHeaderSize {
 		t.Fatalf("default VnetHdrSize = (%d, %v), want (%d, nil)", sz, err, header.VirtioNetHeaderSize)
 	}
-	if v, err := d.ReadWithLimit(0); err != nil || v != nil {
-		t.Fatalf("ReadWithLimit(0) after SetIff = (%v, %v), want (nil, nil)", v, err)
+	if v, err := d.ReadWithLimit(0); err != nil || v.Size() != 0 {
+		t.Fatalf("ReadWithLimit(0) after SetIff = (size=%d, %v), want (0, nil)", v.Size(), err)
 	}
 	if mw := d.MaxWriteSize(1500); mw != maxGSOIPv6Len+header.VirtioNetHeaderSize {
 		t.Fatalf("MaxWriteSize(1500) = %d, want %d", mw, maxGSOIPv6Len+header.VirtioNetHeaderSize)
@@ -473,17 +473,15 @@ func TestWriteAndReadVnetFramingAndErrors(t *testing.T) {
 	if err := d.SetVnetHdrSize(12); err != nil {
 		t.Fatalf("SetVnetHdrSize(12): %v", err)
 	}
-	if v, err := d.ReadWithLimit(0); err != nil || v != nil {
-		t.Fatalf("ReadWithLimit(0) = (%v, %v), want (nil, nil)", v, err)
+	if v, err := d.ReadWithLimit(0); err != nil || v.Size() != 0 {
+		t.Fatalf("ReadWithLimit(0) = (size=%d, %v), want (0, nil)", v.Size(), err)
 	}
 	if _, err := d.ReadWithLimit(4); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		t.Fatalf("ReadWithLimit(4) on empty queue = %v, want ErrWouldBlock", err)
 	}
 
 	writeBytes := func(b []byte) (int64, error) {
-		v := buffer.NewViewWithData(b)
-		defer v.Release()
-		return d.Write(v)
+		return d.Write(buffer.MakeWithData(b))
 	}
 
 	// Reject short PI, short vnetHdr, empty frame, bad GSO/ECN, OOB hdrLen,
@@ -529,9 +527,7 @@ func TestWriteAndReadVnetFramingAndErrors(t *testing.T) {
 	}
 	unknownIPVer := make([]byte, header.VirtioNetHeaderSize+20)
 	unknownIPVer[header.VirtioNetHeaderSize] = 0x30
-	vUnknown := buffer.NewViewWithData(unknownIPVer)
-	defer vUnknown.Release()
-	if _, err := noPIDev.Write(vUnknown); !linuxerr.Equals(linuxerr.EINVAL, err) {
+	if _, err := noPIDev.Write(buffer.MakeWithData(unknownIPVer)); !linuxerr.Equals(linuxerr.EINVAL, err) {
 		t.Fatalf("TUN+NO_PI Write(unknown IP version) = %v, want EINVAL", err)
 	}
 
@@ -565,7 +561,7 @@ func TestWriteAndReadVnetFramingAndErrors(t *testing.T) {
 		t.Fatalf("ReadWithLimit: %v", err)
 	}
 	defer v.Release()
-	got := v.AsSlice()
+	got := v.Flatten()
 	if len(got) != 4+12+4 {
 		t.Fatalf("Read len = %d, want 20", len(got))
 	}
@@ -589,9 +585,7 @@ func TestWriteAndReadVnetFramingAndErrors(t *testing.T) {
 	}
 	badTapHdrLen := make([]byte, 4+10+header.EthernetMinimumSize+20)
 	copy(badTapHdrLen[4:14], encodeTestVnetHdr(10, 0, virtioNetHdrGSONone, 8, 0, 0, 0))
-	vBad := buffer.NewViewWithData(badTapHdrLen)
-	defer vBad.Release()
-	if _, err := tapDev.Write(vBad); !linuxerr.Equals(linuxerr.EINVAL, err) {
+	if _, err := tapDev.Write(buffer.MakeWithData(badTapHdrLen)); !linuxerr.Equals(linuxerr.EINVAL, err) {
 		t.Fatalf("TAP Write(hdrLen=8 < ETH_HLEN) = %v, want EINVAL", err)
 	}
 
@@ -623,18 +617,14 @@ func TestWriteAndReadVnetFramingAndErrors(t *testing.T) {
 	})
 	copy(validTap[ethOff+header.EthernetMinimumSize:], ip4)
 	// TAP + PI resolves protocol from the Ethernet header even when pi.proto is 0.
-	vGood := buffer.NewViewWithData(validTap)
-	defer vGood.Release()
-	n, err := tapDev.Write(vGood)
+	n, err := tapDev.Write(buffer.MakeWithData(validTap))
 	if err != nil || n != int64(len(validTap)) {
 		t.Fatalf("TAP Write(valid) = (%d, %v), want (%d, nil)", n, err, len(validTap))
 	}
 
 	zeroPITap := append([]byte(nil), validTap...)
 	clear(zeroPITap[:PacketInfoHeaderSize])
-	vZeroPI := buffer.NewViewWithData(zeroPITap)
-	defer vZeroPI.Release()
-	n, err = tapDev.Write(vZeroPI)
+	n, err = tapDev.Write(buffer.MakeWithData(zeroPITap))
 	if err != nil || n != int64(len(zeroPITap)) {
 		t.Fatalf("TAP Write(zero pi.proto) = (%d, %v), want (%d, nil)", n, err, len(zeroPITap))
 	}
@@ -658,9 +648,7 @@ func TestWriteAndReadVnetFramingAndErrors(t *testing.T) {
 		Type:    header.IPv6ProtocolNumber,
 	})
 	copy(mismatchTap[ethOff+header.EthernetMinimumSize:], validIPv4TCP)
-	vMismatch := buffer.NewViewWithData(mismatchTap)
-	defer vMismatch.Release()
-	if _, err := tapDev.Write(vMismatch); !linuxerr.Equals(linuxerr.EINVAL, err) {
+	if _, err := tapDev.Write(buffer.MakeWithData(mismatchTap)); !linuxerr.Equals(linuxerr.EINVAL, err) {
 		t.Fatalf("TAP Write(pi.proto=IPv4, EtherType=IPv6, GSO_TCPV4) = %v, want EINVAL", err)
 	}
 }
@@ -722,7 +710,7 @@ func TestVnetStateSaveRestoreRoundTrip(t *testing.T) {
 	}
 	defer v.Release()
 	want := append(make([]byte, 20), 0x45, 0x00, 0x00, 0x14)
-	if got := v.AsSlice(); !bytes.Equal(got, want) {
+	if got := v.Flatten(); !bytes.Equal(got, want) {
 		t.Fatalf("restored Read = %x (len %d), want %x", got, len(got), want)
 	}
 }

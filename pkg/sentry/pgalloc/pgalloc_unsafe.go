@@ -21,8 +21,13 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 )
 
+// sliceAt panics if c has no mapping.
+//
 // Preconditions: The FileRange represented by c is a superset of fr.
 func (c *chunkInfo) sliceAt(fr memmap.FileRange) []byte {
+	if c.mapping == 0 {
+		panic("MemoryFile chunk has no mapping")
+	}
 	return unsafe.Slice((*byte)(unsafe.Pointer(c.mapping+uintptr(fr.Start&chunkMask))), fr.Length())
 }
 

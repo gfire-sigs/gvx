@@ -299,6 +299,8 @@ linux-only pkg/safecopy/sighandler_arm64.s
 linux-only pkg/rawfile/blockingpoll_amd64.s
 linux-only pkg/rawfile/blockingpoll_arm64.s
 linux-only pkg/ring0/pagetables/pcids_aarch64.s
+# SealReadOnlyBinaryMappings calls unix.Auxv and SYS_MSEAL; only runsc's Linux boot invokes it.
+linux-only pkg/sentry/hostmm/mseal_unsafe.go
 
 # Content seam: init sizes limitPCID from linuxASIDBits (pcids_asid_xplat.go) instead of an MRS of
 # ID_AA64MMFR0_EL1. Linux before 4.11 raises SIGILL on that MRS, and later Linux hides the ASID width.

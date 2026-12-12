@@ -20,6 +20,7 @@ package sentrycmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -155,9 +156,6 @@ type Boot struct {
 	// container.
 	totalMem uint64
 
-	// totalHostMem is the total memory reported by host /proc/meminfo.
-	totalHostMem uint64
-
 	// userLogFD is the file descriptor to write user logs to.
 	userLogFD int
 
@@ -287,7 +285,6 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&b.procUmounterFD, "proc-umounter-fd", -1, "file descriptor of the /proc unmounter binary")
 	f.IntVar(&b.syncUsernsFD, "sync-userns-fd", -1, "file descriptor used to synchronize rootless user namespace initialization.")
 	f.Uint64Var(&b.totalMem, "total-memory", 0, "sets the initial amount of total memory to report back to the container")
-	f.Uint64Var(&b.totalHostMem, "total-host-memory", 0, "total memory reported by host /proc/meminfo")
 	f.BoolVar(&b.attached, "attached", false, "if attached is true, kills the sandbox process when the parent process terminates")
 	f.StringVar(&b.productName, "product-name", "", "value to show in /sys/devices/virtual/dmi/id/product_name")
 	f.StringVar(&b.hostTHP.ShmemEnabled, "host-thp-shmem-enabled", "", "value of /sys/kernel/mm/transparent_hugepage/shmem_enabled on the host")
@@ -742,7 +739,6 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		CPUQuota:            b.cpuQuota,
 		CPUPeriod:           b.cpuPeriod,
 		TotalMem:            b.totalMem,
-		TotalHostMem:        b.totalHostMem,
 		UserLogFD:           b.userLogFD,
 		RDMASysfs:           rdmaSnap,
 		ProductName:         b.productName,
@@ -783,6 +779,11 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	// 'l' must be destroyed explicitly after this point!
 
 	l.PreSeccompCallback = func() {
+		if err := hostmm.SealReadOnlyBinaryMappings(); errors.Is(err, unix.ENOSYS) {
+			log.Warningf("SECURITY: Cannot seal the code and the read-only data of the Sentry: mseal(2) returned ENOSYS.")
+		} else if err != nil {
+			util.Fatalf("sealing the Sentry binary: %v", err)
+		}
 		if b.procMountSyncFD != -1 {
 			// Call validateOpenFDs() before umounting /proc.
 			validateOpenFDs(bootArgs.PassFDs, procSelfFD)

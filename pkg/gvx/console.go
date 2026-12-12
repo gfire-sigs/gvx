@@ -58,7 +58,7 @@ func (s *Sandbox) addGuestConsole(ctx gvcontext.Context, vfsObj *vfs.VirtualFile
 	}
 	// /dev (devtmpfs) mounts before setupKernelStdio, so create the node now.
 	if err := createConsoleDeviceNode(ctx, vfsObj, creds, root); err != nil {
-		vfsObj.UnregisterDevice(vfs.CharDevice, linux.TTYAUX_MAJOR, consoleDevMinor)
+		vfsObj.UnregisterDevice(vfs.CharDevice, linux.TTYAUX_MAJOR, consoleDevMinor, consoleDev)
 		return fmt.Errorf("gvx: create /dev/console node: %w", err)
 	}
 	return nil

@@ -67,9 +67,6 @@ func (fst FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virtual
 		return nil, nil, err
 	}
 	if err := vfsObj.ForEachDevice(func(pathname string, kind vfs.DeviceKind, major, minor uint32, perms uint16) error {
-		if pathname == "" {
-			return nil
-		}
 		mode := linux.FileMode(perms)
 		switch kind {
 		case vfs.CharDevice:

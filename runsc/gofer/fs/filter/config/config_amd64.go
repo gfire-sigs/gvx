@@ -38,5 +38,4 @@ func init() {
 		seccomp.EqualTo(0), // child_tidptr
 		seccomp.AnyValue{}, // tls
 	})
-	allowedSyscalls.Set(unix.SYS_NEWFSTATAT, seccomp.MatchAll{})
 }

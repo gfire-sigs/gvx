@@ -17,10 +17,12 @@
 package gvx
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
 	"slices"
+	"sync"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 
@@ -184,6 +186,9 @@ func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 			// The race rules of runsc allow clone and openat with any arguments.
 			// raceRuntimeRules adds the one call that the race runtime needs.
 			OmitInstrumentation: true,
+			// gvx does not force GODEBUG=madvdontneed=0, and both the Go
+			// runtime and pgalloc call madvise(MADV_DONTNEED).
+			NoMadvFree: true,
 		}
 		deviceRules := s.extensionDeviceSeccompRules(&opt)
 		rules, denyRules := config.Rules(opt)
@@ -359,6 +364,23 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT | unix.AT_STATX_DONT_SYNC),
 			seccomp.EqualTo(unix.STATX_BASIC_STATS | unix.STATX_BTIME),
 		})
+		// hostfs checks symlink refusals with fstatat(AT_SYMLINK_NOFOLLOW),
+		// which upstream removed from hostFilesystemFilters.
+		rules.Add(unix.SYS_NEWFSTATAT, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW),
+		})
+		if runtime.GOOS == "android" || !openat2Supported() {
+			// hostfs falls back to single-component openat(O_NOFOLLOW|O_CLOEXEC)
+			// when openat2 is unavailable (e.g. Android or older Linux kernels).
+			rules.Add(unix.SYS_OPENAT, seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.MaskedEqual(unix.O_NOFOLLOW|unix.O_CLOEXEC, unix.O_NOFOLLOW|unix.O_CLOEXEC),
+			})
+		}
 	}
 	if volumes && !hostDirs {
 		// An ext4lite volume holds an exclusive lock on its image file. The
@@ -587,3 +609,13 @@ func extensionSeccompRules(recvMsgFDs []int) seccomp.SyscallRules {
 	}
 	return rules
 }
+
+// openat2Supported reports whether the host kernel implements openat2(2).
+var openat2Supported = sync.OnceValue(func() bool {
+	var how unix.OpenHow
+	fd, err := unix.Openat2(-1, "", &how)
+	if fd >= 0 {
+		_ = unix.Close(fd)
+	}
+	return !errors.Is(err, unix.ENOSYS)
+})

@@ -309,6 +309,11 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 			t.tg.pidns.owner.mu.RUnlock()
 		}
 		tg = t.k.NewThreadGroup(pidns, sh, termSig, tg.limits.GetCopy())
+		// Hold a temporary liveGoroutines count across NewTask publication so
+		// a concurrent ThreadGroup.WaitExited cannot return before the later
+		// deferred nt.Start acquires the child's own count.
+		tg.liveGoroutines.Add(1)
+		defer tg.liveGoroutines.Done()
 		tg.oomScoreAdj = atomicbitops.FromInt32(t.tg.oomScoreAdj.Load())
 		tg.coredumpFilter = atomicbitops.FromUint32(t.tg.coredumpFilter.Load())
 		rseqAddr = t.rseqAddr

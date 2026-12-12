@@ -13,10 +13,13 @@
 // limitations under the License.
 
 //go:build linux
+// +build linux
 
 package fdbased
 
 import (
+	"fmt"
+
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/buffer"
 	"z.gfire.dev/gvx/pkg/rawfile"
@@ -256,6 +259,12 @@ type recvMMsgDispatcher struct {
 
 	// mgr is the processor goroutine manager.
 	mgr *processorManager
+
+	// emptyIsEOF is true if a zero-length message means that the peer
+	// closed the connection. This is true only for connection-oriented
+	// sockets. On other sockets, such as SOCK_DGRAM, a zero-length message
+	// is a valid empty datagram.
+	emptyIsEOF bool
 }
 
 const (
@@ -265,16 +274,21 @@ const (
 )
 
 func newRecvMMsgDispatcher(fd int, e *endpoint, opts *Options) (linkDispatcher, error) {
+	sockType, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil {
+		return nil, fmt.Errorf("unix.GetsockoptInt(%d, SOL_SOCKET, SO_TYPE) = %v", fd, err)
+	}
 	stopFD, err := stopfd.New()
 	if err != nil {
 		return nil, err
 	}
 	d := &recvMMsgDispatcher{
-		StopFD:  stopFD,
-		fd:      fd,
-		e:       e,
-		bufs:    make([]*iovecBuffer, MaxMsgsPerRecv),
-		msgHdrs: make([]rawfile.MMsgHdr, MaxMsgsPerRecv),
+		StopFD:     stopFD,
+		fd:         fd,
+		e:          e,
+		bufs:       make([]*iovecBuffer, MaxMsgsPerRecv),
+		msgHdrs:    make([]rawfile.MMsgHdr, MaxMsgsPerRecv),
+		emptyIsEOF: sockType == unix.SOCK_SEQPACKET || sockType == unix.SOCK_STREAM,
 	}
 	skipsVnetHdr := d.e.gsoKind == stack.HostGSOSupported
 	for i := range d.bufs {
@@ -335,6 +349,13 @@ func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
 
 	for k := 0; k < nMsgs; k++ {
 		n := int(d.msgHdrs[k].Len)
+		if n == 0 && d.emptyIsEOF {
+			// A zero-length message indicates end of stream on a
+			// connection-oriented socket (such as SOCK_SEQPACKET). Deliver
+			// the packets received before it and stop.
+			d.mgr.wakeReady()
+			return false, &tcpip.ErrClosedForReceive{}
+		}
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: d.bufs[k].pullBuffer(n),
 		})

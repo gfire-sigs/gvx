@@ -50,6 +50,21 @@ type xlat struct {
 	outBuf []byte
 }
 
+// stagePtrOut keeps the declared length in the forwarded attribute and limits
+// guest copy-back to that length. minSize covers fixed-width driver writes.
+func stagePtrOut(a *ib.UverbsAttr, minSize int) (xlat, []byte) {
+	x := xlat{attr: a, orig: a.Data}
+	size := max(int(a.Len), minSize)
+	if size == 0 || (minSize != 0 && a.Data == 0) {
+		a.Data = 0
+		return x, nil
+	}
+	scratch := make([]byte, size)
+	a.Data = sentryDataPtr(scratch)
+	x.outBuf = scratch[:a.Len]
+	return x, scratch
+}
+
 // Ioctl implements vfs.FileDescriptionImpl.Ioctl.
 func (fd *uverbsFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
 	cmd := args[1].Uint()
@@ -112,6 +127,15 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 	// xlats records every rewritten data field for restore / copy-back.
 	var xlats []xlat
 
+	var writeCmd uint32
+	if schema.Dma == DmaInvokeWrite {
+		writeCmd = invokeWriteCmd(attrs)
+	}
+	var minUHWOut int
+	if sizer, ok := fd.driver.(UHWOutSizer); ok {
+		minUHWOut = sizer.MinUHWOutSize(schema.Dma, writeCmd)
+	}
+
 	// Translate each attribute strictly by its schema-declared type.
 	for i := range attrs {
 		a := &attrs[i]
@@ -139,21 +163,15 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 			}
 
 		case AttrPtrOut:
-			// Always a guest pointer; stage an output buffer of the declared
-			// length and copy it back after the call.
-			if a.Len == 0 {
-				// No output buffer: forward a null pointer rather than the
-				// guest's raw data value, restored on copy-out.
-				xlats = append(xlats, xlat{attr: a, orig: a.Data})
-				a.Data = 0
-				break
+			var minSize int
+			if a.AttrID == ib.UVERBS_ATTR_UHW_OUT {
+				minSize = minUHWOut
 			}
-			// Note that Len is uint16, so the slice allocation below is
-			// bounded to 64 KiB.
-			sb := make([]byte, a.Len)
-			xlats = append(xlats, xlat{attr: a, orig: a.Data, outBuf: sb})
-			a.Data = sentryDataPtr(sb)
-			staged[a.AttrID] = sb
+			x, scratch := stagePtrOut(a, minSize)
+			xlats = append(xlats, x)
+			if scratch != nil {
+				staged[a.AttrID] = scratch
+			}
 
 		case AttrInline:
 			// Left in place for a method-specific handler; must be inline so
@@ -243,7 +261,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 				return 0, err
 			}
 		}
-		mp, err := fd.prepareCreateDMA(t, staged)
+		mp, err := fd.driver.PrepareCreateDMA(t, hdr.ObjectID, attrs, staged[ib.UVERBS_ATTR_UHW_IN])
 		if err != nil {
 			log.Warningf("rdmaproxy: CQ/QP/SRQ CREATE page mirroring: %v", err)
 			return 0, err
@@ -258,8 +276,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 		// REG_MR mirrors its guest pages, DEREG_MR releases its mirror
 		// post-call, CREATE_COMP_CHANNEL wraps its response fd post-call,
 		// allowlisted commands forward as-is, and the rest are rejected.
-		cmd := invokeWriteCmd(attrs)
-		switch classifyInvokeWrite(cmd) {
+		switch classifyInvokeWrite(writeCmd) {
 		case invokeWriteRegMR:
 			mp, err := fd.prepareInvokeWriteRegMR(t, staged)
 			if err != nil {
@@ -283,7 +300,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 			}
 		case invokeWriteOpaque:
 		default: // invokeWriteRejected
-			log.Warningf("rdmaproxy: unsupported INVOKE_WRITE cmd=%#x", cmd)
+			log.Warningf("rdmaproxy: unsupported INVOKE_WRITE cmd=%#x", writeCmd)
 			return 0, linuxerr.EINVAL
 		}
 	}
@@ -363,7 +380,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 				asyncFDCleanup.Add(undo)
 			}
 		case DmaInvokeWrite:
-			switch invokeWriteCmd(attrs) {
+			switch writeCmd {
 			case ib.IB_USER_VERBS_CMD_CREATE_COMP_CHANNEL:
 				undo, err := fd.wrapCompChannelFD(t, staged[ib.UVERBS_ATTR_CORE_OUT])
 				if err != nil {
@@ -522,18 +539,14 @@ func invokeWriteCmd(attrs []ib.UverbsAttr) uint32 {
 // prepareInvokeWriteRegMR mirrors the guest MR pages for a legacy write-path
 // REG_MR (the guest start/length live in the CORE_IN ib_uverbs_reg_mr blob,
 // which the generic loop already copied into a sentry buffer). It rewrites the
-// start field in that buffer to the sentry-side address. Returns nil for a
-// zero-length registration.
+// start field in that buffer to the sentry-side address.
 func (fd *uverbsFD) prepareInvokeWriteRegMR(t *kernel.Task, staged map[uint16][]byte) (*MirroredPages, error) {
 	var cmd ib.UverbsRegMR
 	coreIn := staged[ib.UVERBS_ATTR_CORE_IN]
-	if coreIn == nil || len(coreIn) < cmd.SizeBytes() {
-		return nil, nil
+	if len(coreIn) < cmd.SizeBytes() {
+		return nil, linuxerr.EINVAL
 	}
 	cmd.UnmarshalBytes(coreIn)
-	if cmd.Length == 0 {
-		return nil, nil
-	}
 	mp, sentryVA, err := MirrorAppPages(t, cmd.Start, cmd.Length)
 	if err != nil {
 		return nil, err
@@ -545,13 +558,18 @@ func (fd *uverbsFD) prepareInvokeWriteRegMR(t *kernel.Task, staged map[uint16][]
 
 // prepareMRReg mirrors the guest pages referenced by the REG_MR ADDR/LENGTH
 // attributes (both inline u64 values) into the sentry and rewrites the inline
-// ADDR to the sentry-side address. Returns nil if the request carried no
-// address (e.g. an on-demand-paging or fd-backed registration).
+// ADDR to the sentry-side address. FD-backed registrations have no ADDR.
 func (fd *uverbsFD) prepareMRReg(t *kernel.Task, attrs []ib.UverbsAttr, xlats *[]xlat) (*MirroredPages, error) {
 	addr := findAttr(attrs, ib.UVERBS_ATTR_REG_MR_ADDR)
-	length := findAttr(attrs, ib.UVERBS_ATTR_REG_MR_LENGTH)
-	if addr == nil || addr.Len == 0 || length == nil || length.Len == 0 || length.Data == 0 {
+	if addr == nil {
+		if findAttr(attrs, ib.UVERBS_ATTR_REG_MR_FD) == nil {
+			return nil, linuxerr.EINVAL
+		}
 		return nil, nil
+	}
+	length := findAttr(attrs, ib.UVERBS_ATTR_REG_MR_LENGTH)
+	if addr.Len != 8 || length == nil || length.Len != 8 {
+		return nil, linuxerr.EINVAL
 	}
 	mp, sentryVA, err := MirrorAppPages(t, addr.Data, length.Data)
 	if err != nil {
@@ -576,18 +594,6 @@ func (fd *uverbsFD) prepareDMABufFD(t *kernel.Task, attrs []ib.UverbsAttr, xlats
 	*xlats = append(*xlats, xlat{attr: a, orig: a.Data})
 	a.Data = uint64(uint32(hostFD))
 	return func() { file.DecRef(t) }, nil
-}
-
-// prepareCreateDMA hands the copied-in UHW_IN driver payload to the vendor
-// driver so it can mirror the CQ/QP/SRQ work-queue and doorbell buffers and
-// rewrite the embedded addresses in place.
-func (fd *uverbsFD) prepareCreateDMA(t *kernel.Task, staged map[uint16][]byte) (*PinnedDMABufs, error) {
-	uhw := staged[ib.UVERBS_ATTR_UHW_IN]
-	if uhw == nil {
-		// No driver payload (absent, or inline with no buffer pointers).
-		return nil, nil
-	}
-	return fd.driver.PrepareCreateDMA(t, uhw)
 }
 
 // wrapAsyncEventFD wraps the host async-event fd the kernel wrote into the FD

@@ -790,6 +790,11 @@ const (
 	// Match if the socket exists for the packet. Forwarded
 	// packets do not have an associated socket.
 	XT_OWNER_SOCKET = 1 << 2
+	// Match the GID against supplementary groups too.
+	XT_OWNER_SUPPL_GROUPS = 1 << 3
+
+	// XT_OWNER_MASK holds every flag above.
+	XT_OWNER_MASK = XT_OWNER_UID | XT_OWNER_GID | XT_OWNER_SOCKET | XT_OWNER_SUPPL_GROUPS
 )
 
 // XT_MULTI_PORTS is the maximum number of ports that the

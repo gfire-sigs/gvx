@@ -1383,8 +1383,10 @@ retry:
 }
 
 // createAndOpenChildLocked creates a regular file named rp.Component() in d and
-// opens it. If the Landlock domain of rp's credentials denies creating the
-// file, it returns true and the denial, and creates nothing.
+// opens it. If d has a cached child with that name, or if the file exists on
+// the remote filesystem, it returns EEXIST and creates nothing. If the Landlock
+// domain of rp's credentials denies creating the file, it returns true and the
+// denial, and creates nothing.
 //
 // Preconditions:
 //   - d.inode.fs.renameMu must be locked.
@@ -1393,6 +1395,14 @@ retry:
 //
 // +checklocks:d.opMu
 func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.OpenOptions, ds **[]*dentry) (*vfs.FileDescription, bool, error) {
+	// The remote filesystem does not know about synthetic children, so the
+	// creation RPC does not fail if one has this name.
+	d.childrenMu.Lock()
+	cached := d.children[rp.Component()]
+	d.childrenMu.Unlock()
+	if cached != nil {
+		return nil, false, linuxerr.EEXIST
+	}
 	if err := d.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
 		return nil, false, err
 	}
@@ -1444,8 +1454,9 @@ func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.Resolving
 	}
 	// Insert the dentry into the tree.
 	d.childrenMu.Lock()
-	// We have d.opMu for writing, so there can not be a cached child with
-	// this name.  We could not have raced.
+	// d had no cached child with this name when this function started, and
+	// d.opMu, which is locked for writing, has prevented the addition of one
+	// since then.
 	d.cacheNewChildLocked(child, name)
 	appendNewChildDentry(ds, d, child)
 	if d.inode.cachedMetadataAuthoritative() {

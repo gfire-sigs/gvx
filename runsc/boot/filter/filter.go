@@ -56,6 +56,12 @@ func HostVendorSyscalls() precompiledseccomp.VarSyscallNumbers {
 	return config.HostVendorSyscalls()
 }
 
+// HostSupportsMadvFree returns true if the host supports madvise(MADV_FREE)
+// on private anonymous memory.
+func HostSupportsMadvFree() (bool, error) {
+	return config.HostSupportsMadvFree()
+}
+
 // Install seccomp filters based on the given platform.
 //
 // timer, if non-nil, is used to record the duration of the individual steps

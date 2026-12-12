@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -78,6 +79,13 @@ func (f *MemoryFile) commitLoadedRanges() error {
 //
 // Preconditions: caller holds f.mu.
 func (f *MemoryFile) unmapChunksLocked(chunks []chunkInfo) {
+	// Chunk slices are immutable, so publish a copy without mappings before
+	// unmapping the chunks.
+	unmapped := slices.Clone(chunks)
+	for i := range unmapped {
+		unmapped[i].mapping = 0
+	}
+	f.chunks.Store(&unmapped)
 	f.saveRestore.destroyUnmapErr = f.unmapBackingChunks(chunks)
 	f.saveRestore.destroyDone = true
 	f.releaseCond.Broadcast()

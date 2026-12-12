@@ -79,7 +79,6 @@ func (f *MemoryFile) unmapBackingChunks(chunks []chunkInfo) error {
 			log.Warningf("Failed to unmap mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, errno)
 			errs = append(errs, fmt.Errorf("chunk %d (%#x): %w", i, chunk.mapping, errno))
 		}
-		chunk.mapping = 0
 	}
 	return errors.Join(errs...)
 }

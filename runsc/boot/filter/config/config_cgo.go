@@ -37,12 +37,19 @@ func cgoFilters() seccomp.SyscallRules {
 			seccomp.AnyValue{}, // child_tid (amd64), tls (arm64)
 			seccomp.AnyValue{}, // tls (amd64), child_tid (arm64)
 		},
-		unix.SYS_MADVISE: seccomp.MatchAll{},
+		unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
+		unix.SYS_MADVISE:      seccomp.MatchAll{},
 		unix.SYS_MMAP: seccomp.Or{
 			seccomp.PerArg{
 				seccomp.AnyValue{},
 				seccomp.AnyValue{},
-				seccomp.EqualTo(unix.PROT_NONE),
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.MAP_PRIVATE),
+			},
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
 				seccomp.EqualTo(
 					unix.MAP_PRIVATE |
 						unix.MAP_ANONYMOUS |
@@ -58,6 +65,7 @@ func cgoFilters() seccomp.SyscallRules {
 						unix.MAP_STACK),
 			},
 		},
+		unix.SYS_MPROTECT: seccomp.MatchAll{},
 		// The following three syscalls are needed for now since
 		// clone3() will be invoked by _cgo_sys_thread_start if cgo is
 		// imported during compiling the binary.

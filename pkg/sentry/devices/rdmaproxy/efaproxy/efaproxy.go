@@ -44,7 +44,7 @@ func (efaDriver) Name() string { return driverName }
 // uverbs FD at those offsets, which the rdmaproxy core already forwards to the
 // host FD verbatim. There is thus no app memory to mirror or rewrite at CREATE
 // time, so PrepareCreateDMA is a no-op.
-func (efaDriver) PrepareCreateDMA(t *kernel.Task, uhwIn []byte) (*rdmaproxy.PinnedDMABufs, error) {
+func (efaDriver) PrepareCreateDMA(t *kernel.Task, object uint16, attrs []ib.UverbsAttr, uhwIn []byte) (*rdmaproxy.PinnedDMABufs, error) {
 	return nil, nil
 }
 

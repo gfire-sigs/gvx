@@ -2,6 +2,23 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.39.10012026120704] - 2026-12-12
+
+This patch release syncs upstream gVisor from `release-20261207.1` (`16a404ab5cda`) to `release-20261207.4` (`be2bd80cce`) and keeps `v0.39.x` checkpoint compatibility.
+
+### Upstream gVisor Sync (`release-20261207.4`)
+
+- **Core Sentry, `pgalloc`, and `stateio` updates (`pkg/sentry/pgalloc`, `pkg/sentry/state/stateio`, `pkg/aio`)**:
+  - Adopts upstream immutable `MemoryFile.chunks` slice publishing and the post-`Destroy` allocation guard (`#18382`) across all platforms.
+  - Drops obsolete `pkg/aio` non-Linux shims after upstream removed `aio_linux_unsafe` (`#18351`), and adds Darwin filesystem magic constants in `internal/xsys/unix` for `stateio.FDWriter`.
+- **Networking, TUN, and `netfilter` (`pkg/tcpip/link/tun`, `pkg/sentry/devices/tundev`, `pkg/sentry/socket/netfilter`)**:
+  - Migrates TUN `Read`/`Write` and vnet framing paths to upstream `buffer.Buffer` ownership (`#15449`) with a single-view zero-copy fast path in `writeVnet`.
+  - Updates `OwnerMatcherV1` state serialization to upstream bitmask fields (`match`/`invert`, `#18353`).
+- **VFS, `tmpfs`, and Linux `hostlockdown` (`pkg/gvx`, `runsc/boot/filter/config`, `pkg/sentry/vfs`, `pkg/sentry/hostmm`)**:
+  - Replaces the duplicate `vfs.UnregisterDevice` helper with upstream's 4-argument `VirtualFilesystem.UnregisterDevice` (`#18219`) and removes `tmpfs.SetTotalHostMem` (`#18047`).
+  - Sets `NoMadvFree: true` for Linux seccomp filters (`#18350`), adds `SYS_NEWFSTATAT(AT_SYMLINK_NOFOLLOW)` for `hostfs`, and gates the `SYS_OPENAT` fallback on runtime `openat2` unavailability.
+  - Adds `pkg/sentry/hostmm/mseal_unsafe.go` to the Linux-only build tag allowlist (`#18349`) and updates `golang.org/x/*` dependencies and third-party license notices.
+
 ## [v0.39.10002026120701] - 2026-12-12
 
 This minor release adds structured `-net` options with an external L3 Unix socket link mode, a shared `internal/kvspec` CLI parser, and the `nvproxy` NVIDIA GPU extension over SPI v2 device grants. It also deprecates legacy per-option network flags on `run` and `restore` and hardens the `systrap` `mseal` probe.

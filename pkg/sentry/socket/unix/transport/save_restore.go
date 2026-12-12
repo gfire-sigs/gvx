@@ -16,12 +16,11 @@ package transport
 
 import (
 	"context"
-	"fmt"
 )
 
 // afterLoad is invoked by stateify.
 func (c *HostSender) afterLoad(context.Context) {
-	if err := c.initFromOptions(); err != nil {
-		panic(fmt.Sprintf("initFromOptions failed: %v", err))
-	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fd = -1
 }
