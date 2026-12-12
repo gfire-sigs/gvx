@@ -57,7 +57,6 @@ import (
 	cgroup2fs "z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/gofer"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/host"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/user"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -79,7 +78,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack" // Top-level inet provider.
 	"z.gfire.dev/gvx/pkg/sentry/socket/plugin"
 	_ "z.gfire.dev/gvx/pkg/sentry/socket/unix"
-	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
 	"z.gfire.dev/gvx/pkg/sentry/time"
 	"z.gfire.dev/gvx/pkg/sentry/uniqueid"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
@@ -365,6 +363,15 @@ type Loader struct {
 	// +checklocks:mu
 	restoreErr error
 
+	// resumeOp tracks the active or most recent checkpoint resume attempt.
+	// While holding saveMu, each save waits for the previous resume to finish,
+	// so at most one resumeOp is active.
+	// +checklocks:mu
+	resumeOp *resumeOp
+	// resumeDisabled stops new checkpoint resume work during Destroy.
+	// +checklocks:mu
+	resumeDisabled bool
+
 	// savings contains the restore savings (eg CPU and wall time saved).
 	//
 	// +checklocks:mu
@@ -543,8 +550,6 @@ type Args struct {
 	// TotalMem is the initial amount of total memory to report back to the
 	// container.
 	TotalMem uint64
-	// TotalHostMem is the total memory reported by host /proc/meminfo.
-	TotalHostMem uint64
 	// UserLogFD is the file descriptor to write user logs to.
 	UserLogFD int
 	// ProductName is the value to show in
@@ -821,7 +826,6 @@ func New(args Args) (*Loader, error) {
 		gofer.SetProcSelfFD(args.ProcSelfFD)
 	}
 	l.procSelfFD = args.ProcSelfFD
-	stateio.SetDirectWrites(args.Conf.Checkpointable == config.CheckpointableDirectIO)
 
 	for _, customFD := range args.PassFDs {
 		l.root.passFDs = append(l.root.passFDs, fdMapping{
@@ -907,11 +911,6 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("creating network: %w", err)
 	}
 	args.StartupTimer.Reached("network stack created")
-
-	if args.TotalHostMem > 0 {
-		// tmpfs needs to know the amount of total physical RAM to calculate size limits.
-		tmpfs.SetTotalHostMem(args.TotalHostMem)
-	}
 
 	if args.TotalMem > 0 {
 		// Adjust the total memory returned by the Sentry so that applications that
@@ -1211,17 +1210,27 @@ func (l *Loader) Destroy() {
 		l.cgroup2Mount.DecRef(ctx)
 		l.cgroup2Mount = nil
 	}
+	// Stop new checkpoint resumes, so that lastResume stays the last one.
+	l.resumeDisabled = true
+	lastResume := l.resumeOp
 	l.mu.Unlock()
 
 	// Wake up all checkpoint waiters. This must be done before the controller
 	// is stopped, since its stop sequence requires all pending RPCs to complete.
-	l.k.SignalAllCheckpointWaiters(fmt.Errorf("Loader destroyed"))
-	l.k.SignalAllFSSaveWaiters(fmt.Errorf("Loader destroyed"))
+	l.k.SignalAllCheckpointWaiters(errLoaderDestroyed)
+	l.k.SignalAllFSSaveWaiters(errLoaderDestroyed)
 
 	// Stop the control server. This will indirectly stop any
 	// long-running control operations that are in flight, e.g.
 	// profiling operations.
 	l.ctrl.stop()
+
+	// Wait for the last checkpoint resume to stop using the kernel before
+	// releasing it. Resume hooks run as sandbox tasks, so they have already
+	// exited if all tasks have.
+	if lastResume != nil {
+		<-lastResume.done
+	}
 
 	// Release all kernel resources. This is only safe after we can no longer
 	// save/restore.
@@ -1554,12 +1563,19 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
 		}
+		madvFree, err := filter.HostSupportsMadvFree()
+		if err != nil {
+			return err
+		}
+		if !madvFree {
+			log.Infof("SECURITY: Host kernel does not support MADV_FREE, falling back to MADV_DONTNEED")
+		}
 		opts := filter.Options{
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
 			HostFS:                hostFS,
-			CheckpointDirectIO:    l.root.conf.Checkpointable == config.CheckpointableDirectIO,
+			NoMadvFree:            !madvFree,
 			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
@@ -2325,15 +2341,104 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 func (l *Loader) waitRestore() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.state == restored || l.state == restoreFailed {
-		return l.restoreErr
-	}
-	if l.state != restoringUnstarted && l.state != restoringStarted {
+	if l.state == created || l.state == started {
 		return fmt.Errorf("sandbox is not being restored, cannot wait for restore: state=%s", l.state)
 	}
-	log.Infof("Waiting for the sandbox to restore")
-	l.restoreDone.Wait()
+	return l.waitRestoreLocked()
+}
+
+// waitRestoreLocked waits until no restore is in progress and returns the
+// restore error, if any.
+//
+// +checklocks:l.mu
+func (l *Loader) waitRestoreLocked() error {
+	for l.state == restoringUnstarted || l.state == restoringStarted {
+		log.Infof("Waiting for the sandbox to restore")
+		l.restoreDone.Wait()
+	}
 	return l.restoreErr
+}
+
+var errLoaderDestroyed = errors.New("Loader destroyed")
+
+// resumeOp tracks one asynchronous checkpoint resume attempt.
+type resumeOp struct {
+	// done is closed when the resume no longer uses the kernel.
+	done chan struct{}
+	err  error
+}
+
+// finish records op's result and wakes its waiters. Must be called once.
+func (op *resumeOp) finish(err error) {
+	op.err = err
+	close(op.done)
+}
+
+// waitRestoreIfInProgress waits for an active restore or returns its failure.
+// +checklocksexclude:l.mu
+func (l *Loader) waitRestoreIfInProgress() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// Fail fast before restore starts under l.mu to avoid racing restoringStarted.
+	if l.state == created || l.state == restoringUnstarted {
+		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
+	}
+	return l.waitRestoreLocked()
+}
+
+// startAsyncResume starts a background checkpoint resume goroutine.
+//
+// Preconditions: The previous resume, if any, has finished.
+//
+// +checklocks:l.saveMu
+// +checklocksexclude:l.mu
+func (l *Loader) startAsyncResume() error {
+	l.mu.Lock()
+	if l.resumeDisabled {
+		l.mu.Unlock()
+		return errLoaderDestroyed
+	}
+	op := &resumeOp{done: make(chan struct{})}
+	l.resumeOp = op
+	l.mu.Unlock()
+	go l.resume(op)
+	return nil
+}
+
+// waitResumeForSave waits for an active checkpoint resume before saving.
+// +checklocksexclude:l.mu
+func (l *Loader) waitResumeForSave() error {
+	l.mu.Lock()
+	op := l.resumeOp
+	disabled := l.resumeDisabled
+	l.mu.Unlock()
+	if op != nil {
+		<-op.done
+		if op.err != nil {
+			return op.err
+		}
+		// Recheck resumeDisabled in case Destroy ran while waiting.
+		l.mu.Lock()
+		disabled = l.resumeDisabled
+		l.mu.Unlock()
+	}
+	if disabled {
+		return errLoaderDestroyed
+	}
+	return nil
+}
+
+// waitResume waits for the latest checkpoint resume at call time to finish.
+// +checklocksexclude:l.mu
+func (l *Loader) waitResume() error {
+	l.mu.Lock()
+	op := l.resumeOp
+	l.mu.Unlock()
+	if op == nil {
+		return nil
+	}
+	<-op.done
+	return op.err
 }
 
 // +checklocksexclude:l.mu
@@ -2719,15 +2824,12 @@ func (l *Loader) signalForegrondProcessGroup(cid string, tgid kernel.ThreadID, s
 // signalAllProcesses that belong to specified container. It's a noop if the
 // container hasn't started or has exited.
 func (l *Loader) signalAllProcesses(cid string, signo int32) error {
-	// Pause the kernel to prevent new processes from being created while
-	// the signal is delivered. This prevents process leaks when SIGKILL is
-	// sent to the entire container.
-	//
-	// TODO(gvisor.dev/issue/18121): Prevent racing forks without a sandbox-wide
-	// Kernel.Pause(), which can wedge if an exiting task is blocked in an
-	// uninterruptible FUSE flush against an in-sandbox FUSE server.
-	l.k.Pause()
-	defer l.k.Unpause()
+	// Avoid Kernel.Pause() here: pausing the whole sandbox can deadlock if a
+	// task is blocked in an uninterruptible syscall (e.g., a FUSE flush to an
+	// in-sandbox server). Fork safety for SIGKILL is enforced via TaskSet.mu
+	// (SendContainerSignal vs. TaskSet.newTask) and exec serialization via
+	// Kernel.extMu. Non-SIGKILL signals (e.g., SIGTERM, SIGSTOP) are
+	// best-effort against concurrent forks (gvisor.dev/issue/18360).
 	return l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: signo})
 }
 

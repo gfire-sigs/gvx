@@ -151,16 +151,16 @@ func (fd *tunFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 	if err != nil {
 		return 0, err
 	}
-	if data == nil {
+	defer data.Release()
+	if data.Size() == 0 {
 		return 0, nil
 	}
-	defer data.Release()
 
-	n, err := dst.CopyOut(ctx, data.AsSlice())
+	n, err := data.ReadToWriter(dst.Writer(ctx), dst.NumBytes())
 	if err != nil {
 		return 0, err
 	}
-	return int64(n), nil
+	return n, nil
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
@@ -180,12 +180,12 @@ func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 	if fd.device.MaxWriteSize(mtu) < src.NumBytes() {
 		return 0, linuxerr.EMSGSIZE
 	}
-	data := buffer.NewView(int(src.NumBytes()))
-	defer data.Release()
-	if _, err := io.CopyN(data, src.Reader(ctx), src.NumBytes()); err != nil {
+	view := buffer.NewView(int(src.NumBytes()))
+	if _, err := io.CopyN(view, src.Reader(ctx), src.NumBytes()); err != nil {
+		view.Release()
 		return 0, err
 	}
-	return fd.device.Write(data)
+	return fd.device.Write(buffer.MakeWithView(view))
 }
 
 // Readiness implements watier.Waitable.Readiness.

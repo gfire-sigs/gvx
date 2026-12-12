@@ -41,6 +41,7 @@ package transport
 import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/fdnotifier"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/syserr"
@@ -961,27 +962,48 @@ type baseEndpoint struct {
 
 // EventRegister implements waiter.Waitable.EventRegister.
 func (e *baseEndpoint) EventRegister(we *waiter.Entry) error {
-	e.WaitQueue.EventRegister(we)
 	e.Lock()
-	c := e.peer
-	e.Unlock()
-	if c != nil {
-		if err := c.EventUpdate(); err != nil {
-			e.WaitQueue.EventUnregister(we)
-			return err
-		}
+	defer e.Unlock()
+	return e.eventRegisterLocked(we, nil)
+}
+
+// +checklocks:e.endpointMutex
+func (e *baseEndpoint) eventRegisterLocked(we *waiter.Entry, bound BoundSocketFD) error {
+	e.WaitQueue.EventRegister(we)
+	if err := e.updateEventsLocked(bound); err != nil {
+		e.WaitQueue.EventUnregister(we)
+		return err
+	}
+	return nil
+}
+
+// updateEventsLocked updates the host notifier for the source that gives
+// readiness. A connected socket gets its readiness from its peer. Only a
+// listening socket gets readiness from the host pathname it bound.
+//
+// +checklocks:e.endpointMutex
+func (e *baseEndpoint) updateEventsLocked(bound BoundSocketFD) error {
+	if e.peer != nil {
+		return e.peer.EventUpdate()
+	}
+	if bound != nil {
+		return fdnotifier.UpdateFD(bound.NotificationFD())
 	}
 	return nil
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (e *baseEndpoint) EventUnregister(we *waiter.Entry) {
-	e.WaitQueue.EventUnregister(we)
 	e.Lock()
-	c := e.peer
-	e.Unlock()
-	if c != nil {
-		c.EventUpdate()
+	defer e.Unlock()
+	e.eventUnregisterLocked(we, nil)
+}
+
+// +checklocks:e.endpointMutex
+func (e *baseEndpoint) eventUnregisterLocked(we *waiter.Entry, bound BoundSocketFD) {
+	e.WaitQueue.EventUnregister(we)
+	if err := e.updateEventsLocked(bound); err != nil {
+		log.Warningf("Updating Unix socket notifications after waiter removal: %v", err)
 	}
 }
 

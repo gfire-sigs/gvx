@@ -78,8 +78,6 @@ PROTECT pkg/flipcall/*_windows*
 PROTECT pkg/flipcall/*_darwin*
 PROTECT pkg/sentry/hostfd/*_windows*
 PROTECT pkg/sentry/hostfd/*_darwin*
-PROTECT pkg/aio/*_windows*
-PROTECT pkg/aio/*_darwin*
 PROTECT pkg/fdchannel/*_windows*
 PROTECT pkg/fdchannel/*_darwin*
 PROTECT pkg/abi/*_windows*

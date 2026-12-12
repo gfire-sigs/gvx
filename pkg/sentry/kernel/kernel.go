@@ -73,6 +73,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/loader"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
@@ -1074,22 +1075,34 @@ func (k *Kernel) armSeccompRestartSyscallBypasses() {
 
 // Preconditions: The kernel must be paused.
 func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
-	invalidated := make(map[*mm.MemoryManager]struct{})
+	invalidatedMMs := make(map[*mm.MemoryManager]struct{})
+	invalidatedMappables := make(map[memmap.Mappable]struct{})
+	invalidateMM := func(memMgr *mm.MemoryManager) error {
+		if memMgr == nil {
+			return nil
+		}
+		if _, ok := invalidatedMMs[memMgr]; ok {
+			return nil
+		}
+		if err := memMgr.InvalidateUnsavable(ctx, invalidatedMappables); err != nil {
+			return err
+		}
+		invalidatedMMs[memMgr] = struct{}{}
+		return nil
+	}
 	k.tasks.mu.RLock()
 	defer k.tasks.mu.RUnlock()
+	if k.tasks.Root == nil {
+		return nil
+	}
 	for t := range k.tasks.Root.tids {
 		// We can skip locking Task.mu here since the kernel is paused.
-		if memMgr := t.image.MemoryManager; memMgr != nil {
-			if _, ok := invalidated[memMgr]; !ok {
-				if err := memMgr.InvalidateUnsavable(ctx); err != nil {
-					return err
-				}
-				invalidated[memMgr] = struct{}{}
-			}
+		if err := invalidateMM(t.image.MemoryManager); err != nil {
+			return err
 		}
 		// I really wish we just had a sync.Map of all MMs...
-		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok {
-			if err := r.image.MemoryManager.InvalidateUnsavable(ctx); err != nil {
+		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok && r.image != nil {
+			if err := invalidateMM(r.image.MemoryManager); err != nil {
 				return err
 			}
 		}

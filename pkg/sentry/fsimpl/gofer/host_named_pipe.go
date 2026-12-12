@@ -18,7 +18,6 @@ package gofer
 
 import (
 	"fmt"
-	"sync"
 	"time"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -27,24 +26,6 @@ import (
 	"z.gfire.dev/gvx/pkg/fdnotifier"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
-
-// Global pipe used by blockUntilNonblockingPipeHasWriter since we can't create
-// pipes after sentry initialization due to syscall filters.
-var (
-	tempPipeMu      sync.Mutex
-	tempPipeReadFD  int
-	tempPipeWriteFD int
-	tempPipeBuf     [1]byte
-)
-
-func init() {
-	var pipeFDs [2]int
-	if err := unix.Pipe(pipeFDs[:]); err != nil {
-		panic(fmt.Sprintf("failed to create pipe for gofer.blockUntilNonblockingPipeHasWriter: %v", err))
-	}
-	tempPipeReadFD = pipeFDs[0]
-	tempPipeWriteFD = pipeFDs[1]
-}
 
 func blockUntilNonblockingPipeHasWriter(ctx context.Context, fd int32) error {
 	for {
@@ -79,31 +60,30 @@ func blockUntilNonblockingPipeHasWriter(ctx context.Context, fd int32) error {
 }
 
 func nonblockingPipeHasWriter(fd int32) (bool, error) {
-	tempPipeMu.Lock()
-	defer tempPipeMu.Unlock()
-	// Copy 1 byte from fd into the temporary pipe.
-	n, err := unix.Tee(int(fd), tempPipeWriteFD, 1, unix.SPLICE_F_NONBLOCK)
-	if linuxerr.Equals(linuxerr.EAGAIN, err) {
+	// Read 1 byte from fd into an unmapped buffer.
+	// This works because this keeps the byte in
+	// the pipe when the copy to the buffer fails.
+	n, _, errno := unix.Syscall(unix.SYS_READ, uintptr(fd), 0, 1)
+	switch errno {
+	case unix.EAGAIN:
 		// The pipe represented by fd is empty, but has a writer.
 		return true, nil
+	case unix.EFAULT:
+		// The pipe represented by fd is non-empty, so it either has, or has
+		// previously had, a writer.
+		return true, nil
+	case 0:
+	default:
+		return false, errno
 	}
-	if err != nil {
-		return false, err
+	if n != 0 {
+		panic(fmt.Sprintf("read into an unmapped buffer for gofer.blockUntilNonblockingPipeHasWriter returned %d", n))
 	}
-	if n == 0 {
-		// The pipe represented by fd is empty and has no writer now. The host
-		// reports POLLHUP on fd if a writer had the pipe open after fd was
-		// opened, including one that opened and closed between two checks.
-		// NonBlockingPoll also reports POLLHUP if ppoll fails.
-		return fdnotifier.NonBlockingPoll(fd, waiter.EventHUp)&waiter.EventHUp != 0, nil
-	}
-	// The pipe represented by fd is non-empty, so it either has, or has
-	// previously had, a writer. Remove the byte copied to the temporary pipe
-	// before returning.
-	if n, err := unix.Read(tempPipeReadFD, tempPipeBuf[:]); err != nil || n != 1 {
-		panic(fmt.Sprintf("failed to drain pipe for gofer.blockUntilNonblockingPipeHasWriter: got (%d, %v), wanted (1, nil)", n, err))
-	}
-	return true, nil
+	// The pipe represented by fd is empty and has no writer now. The host
+	// reports POLLHUP on fd if a writer had the pipe open after fd was
+	// opened, including one that opened and closed between two checks.
+	// NonBlockingPoll also reports POLLHUP if ppoll fails.
+	return fdnotifier.NonBlockingPoll(fd, waiter.EventHUp)&waiter.EventHUp != 0, nil
 }
 
 func sleepBetweenNamedPipeOpenChecks(ctx context.Context) error {

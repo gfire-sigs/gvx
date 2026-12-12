@@ -158,7 +158,9 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level, name int, _ hostarch.Addr, ou
 func (s *Socket) blockingAccept(t *kernel.Task, peerAddr *transport.Address) (transport.Endpoint, *syserr.Error) {
 	// Register for notifications.
 	e, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	s.EventRegister(&e)
+	if err := s.EventRegister(&e); err != nil {
+		return nil, syserr.FromError(err)
+	}
 	defer s.EventUnregister(&e)
 
 	// Try to accept the connection; if it fails, then wait until we get a

@@ -72,13 +72,18 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	// Declare all variables up front in order to ensure that there's no
 	// need for allocations between beforeFork & afterFork.
 	var (
-		pid   uintptr
-		ppid  uintptr
-		errno unix.Errno
+		pid             uintptr
+		ppid            uintptr
+		errno           unix.Errno
+		disableDumpable bool
 	)
 
 	// Remember the current ppid for the pdeathsig race.
 	ppid, _ = hostsyscall.RawSyscall(unix.SYS_GETPID, 0, 0, 0)
+
+	// Only mark non-dumpable when we have CAP_SYS_PTRACE, otherwise
+	// Linux will reject PTRACE_ATTACH (e.g. in unit tests).
+	disableDumpable = hasCapSysPtrace()
 
 	// Among other things, beforeFork masks all signals.
 	beforeFork()
@@ -141,9 +146,16 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 		hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
 	}
 
-	// Enable CPUID faulting before installing the seccomp filter, so that
-	// the stub filter does not need to allow arch_prctl(ARCH_SET_CPUID).
+	// Enable CPUID faulting and drop caps before applying seccomp filters.
 	enableCpuidFault()
+	if errno := dropAllCapsInChild(); errno != 0 {
+		hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
+	}
+	if disableDumpable {
+		if errno := disableDumpableInChild(); errno != 0 {
+			hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
+		}
+	}
 
 	// Set an aggressive BPF filter for the stub and all its children. See
 	// stubfilter.StubProcess.

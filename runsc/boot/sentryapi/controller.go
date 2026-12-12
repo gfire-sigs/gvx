@@ -172,6 +172,9 @@ type WaitPIDArgs struct {
 // ContMgrWaitCheckpoint waits for the next Kernel checkpoint to complete.
 const ContMgrWaitCheckpoint = "containerManager.WaitCheckpoint"
 
+// ContMgrWaitResume waits for the latest checkpoint resume to complete.
+const ContMgrWaitResume = "containerManager.WaitResume"
+
 // ContMgrWaitRestore waits for the Kernel restore to complete.
 const ContMgrWaitRestore = "containerManager.WaitRestore"
 

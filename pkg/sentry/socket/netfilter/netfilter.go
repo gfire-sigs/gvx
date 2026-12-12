@@ -642,6 +642,15 @@ func targetSupportsHook(target stack.Target, hook stack.Hook) bool {
 	}
 }
 
+func matcherSupportsHook(matcher stack.Matcher, hook stack.Hook) bool {
+	switch matcher.(type) {
+	case *OwnerMatcher, *OwnerMatcherV1:
+		return ownerSupportsHook(hook)
+	default:
+		return true
+	}
+}
+
 func checkChainTargets(table stack.Table, ruleIdx int, hook stack.Hook, visited []bool, ipv6 bool) *syserr.Error {
 	for ruleIdx < len(table.Rules) && !visited[ruleIdx] {
 		visited[ruleIdx] = true
@@ -650,6 +659,12 @@ func checkChainTargets(table stack.Table, ruleIdx int, hook stack.Hook, visited 
 		if !targetSupportsHook(rule.Target, hook) {
 			nflog("target %T at rule %d does not support hook %v", rule.Target, ruleIdx, hook)
 			return syserr.ErrInvalidArgument
+		}
+		for _, matcher := range rule.Matchers {
+			if !matcherSupportsHook(matcher, hook) {
+				nflog("matcher %T at rule %d does not support hook %v", matcher, ruleIdx, hook)
+				return syserr.ErrInvalidArgument
+			}
 		}
 
 		if jump, ok := asJumpTarget(rule.Target); ok {

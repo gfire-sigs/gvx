@@ -64,9 +64,8 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 	unix.SYS_STATX: seccomp.PerArg{
 		seccomp.NonNegativeFD{},
 		seccomp.AnyValue{},
-		seccomp.MaskedEqual(unix.AT_EMPTY_PATH, unix.AT_EMPTY_PATH),
+		seccomp.EqualTo(unix.AT_EMPTY_PATH),
 	},
-	unix.SYS_FSYNC: seccomp.MatchAll{},
 	unix.SYS_FUTEX: seccomp.Or{
 		seccomp.PerArg{
 			seccomp.AnyValue{},
@@ -82,19 +81,6 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 			seccomp.AnyValue{},
 			seccomp.EqualTo(0),
 		},
-		// Non-private futex used for flipcall.
-		seccomp.PerArg{
-			seccomp.AnyValue{},
-			seccomp.EqualTo(linux.FUTEX_WAIT),
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-		},
-		seccomp.PerArg{
-			seccomp.AnyValue{},
-			seccomp.EqualTo(linux.FUTEX_WAKE),
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-		},
 	},
 	// getcpu is used by some versions of the Go runtime and by the hostcpu
 	// package on arm64.
@@ -106,26 +92,22 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 	unix.SYS_GETPID:       seccomp.MatchAll{},
 	unix.SYS_GETRANDOM:    seccomp.MatchAll{},
 	unix.SYS_GETTID:       seccomp.MatchAll{},
-	unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
 	unix.SYS_LGETXATTR:    seccomp.MatchAll{},
 	unix.SYS_LLISTXATTR:   seccomp.MatchAll{},
 	unix.SYS_LREMOVEXATTR: seccomp.MatchAll{},
 	unix.SYS_LSETXATTR:    seccomp.MatchAll{},
-	unix.SYS_LSEEK:        seccomp.MatchAll{},
 	unix.SYS_MADVISE: seccomp.Or{
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_DONTNEED)},
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_FREE)},
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_HUGEPAGE)},
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_NOHUGEPAGE)},
 	},
-	unix.SYS_MEMFD_CREATE: seccomp.MatchAll{}, // Used by flipcall.PacketWindowAllocator.Init().
+	// Used by flipcall.PacketWindowAllocator.Init().
+	unix.SYS_MEMFD_CREATE: seccomp.PerArg{
+		seccomp.AnyValue{},
+		seccomp.EqualTo(linux.MFD_CLOEXEC | linux.MFD_ALLOW_SEALING),
+	},
 	unix.SYS_MMAP: seccomp.Or{
-		seccomp.PerArg{
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.MAP_SHARED),
-		},
 		seccomp.PerArg{
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
@@ -145,11 +127,15 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 			seccomp.EqualTo(linux.MAP_DROPPABLE | unix.MAP_ANONYMOUS),
 		},
 	},
-	unix.SYS_MPROTECT:  seccomp.MatchAll{},
 	unix.SYS_MUNMAP:    seccomp.MatchAll{},
 	unix.SYS_NANOSLEEP: seccomp.MatchAll{},
-	unix.SYS_OPENAT:    seccomp.MatchAll{},
-	unix.SYS_PPOLL:     seccomp.MatchAll{},
+	unix.SYS_OPENAT: seccomp.PerArg{
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.MaskedEqual(^uintptr(unix.O_NONBLOCK|unix.O_PATH|unix.O_DIRECTORY), unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NOCTTY),
+		seccomp.AnyValue{},
+	},
+	unix.SYS_PPOLL: seccomp.MatchAll{},
 	unix.SYS_PRCTL: seccomp.PerArg{
 		seccomp.EqualTo(unix.PR_SET_VMA),
 		seccomp.EqualTo(unix.PR_SET_VMA_ANON_NAME),
@@ -157,9 +143,8 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		seccomp.AnyValue{},
 		seccomp.AnyValue{},
 	},
-	unix.SYS_PREAD64:  seccomp.MatchAll{},
-	unix.SYS_PWRITE64: seccomp.MatchAll{},
-	unix.SYS_READ:     seccomp.MatchAll{},
+	unix.SYS_PREAD64: seccomp.MatchAll{},
+	unix.SYS_READ:    seccomp.MatchAll{},
 	unix.SYS_RECVMSG: seccomp.Or{
 		seccomp.PerArg{
 			seccomp.AnyValue{},
@@ -182,32 +167,18 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		seccomp.EqualTo(0),
 	},
 	unix.SYS_SCHED_YIELD: seccomp.MatchAll{},
-	unix.SYS_SENDMSG: seccomp.Or{
-		// Used by fdchannel.Endpoint.SendFD().
-		seccomp.PerArg{
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.EqualTo(0),
-		},
-		// Used by unet.SocketWriter.WriteVec().
-		seccomp.PerArg{
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.MSG_DONTWAIT | unix.MSG_NOSIGNAL),
-		},
+	// Used by unet.SocketWriter.WriteVec().
+	unix.SYS_SENDMSG: seccomp.PerArg{
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.EqualTo(unix.MSG_DONTWAIT | unix.MSG_NOSIGNAL),
 	},
 	unix.SYS_SHUTDOWN: seccomp.PerArg{
 		seccomp.AnyValue{},
 		seccomp.EqualTo(unix.SHUT_RDWR),
 	},
 	unix.SYS_SIGALTSTACK: seccomp.MatchAll{},
-	// Used by fdchannel.NewConnectedSockets().
-	unix.SYS_SOCKETPAIR: seccomp.PerArg{
-		seccomp.EqualTo(unix.AF_UNIX),
-		seccomp.EqualTo(unix.SOCK_SEQPACKET | unix.SOCK_CLOEXEC),
-		seccomp.EqualTo(0),
-	},
-	unix.SYS_WRITE: seccomp.MatchAll{},
+	unix.SYS_WRITE:       seccomp.MatchAll{},
 })
 
 var udsCommonSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
@@ -261,8 +232,11 @@ var udsCreateSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule
 	},
 })
 
-// hostFSReadSyscalls are the syscalls with which the gofer reads directories,
-// symlinks and the metadata of host files, and sets the size of a file.
+// hostFSReadSyscalls are the syscalls with which the gofer serves lisafs file
+// RPCs: the channels of a connection, and reads of host files, directories,
+// symlinks and metadata.
+// The gofer also opens and creates host files in any way, syncs them and sets
+// the size of a file.
 var hostFSReadSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 	unix.SYS_FGETXATTR: seccomp.PerArg{
 		seccomp.NonNegativeFD{},
@@ -276,15 +250,58 @@ var hostFSReadSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRul
 		seccomp.AnyValue{},
 	},
 	unix.SYS_FSTATFS: seccomp.MatchAll{},
+	unix.SYS_FSYNC:   seccomp.MatchAll{},
 	// Used by flipcall.PacketWindowAllocator.Allocate() for the channels of
 	// a lisafs connection, and to change the size of a host file.
-	unix.SYS_FTRUNCATE:  seccomp.MatchAll{},
+	unix.SYS_FTRUNCATE: seccomp.MatchAll{},
+	// Non-private futex used for flipcall.
+	unix.SYS_FUTEX: seccomp.Or{
+		seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.EqualTo(linux.FUTEX_WAIT),
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+		},
+		seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.EqualTo(linux.FUTEX_WAKE),
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+		},
+	},
 	unix.SYS_GETDENTS64: seccomp.MatchAll{},
+	unix.SYS_LSEEK:      seccomp.MatchAll{},
+	// Used by flipcall.Endpoint.Init().
+	unix.SYS_MMAP: seccomp.PerArg{
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.EqualTo(unix.MAP_SHARED),
+	},
+	unix.SYS_OPENAT:     seccomp.MatchAll{},
 	unix.SYS_READLINKAT: seccomp.MatchAll{},
+	// Used by fdchannel.Endpoint.SendFD().
+	unix.SYS_SENDMSG: seccomp.PerArg{
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.EqualTo(0),
+	},
+	// Used by fdchannel.NewConnectedSockets().
+	unix.SYS_SOCKETPAIR: seccomp.PerArg{
+		seccomp.EqualTo(unix.AF_UNIX),
+		seccomp.EqualTo(unix.SOCK_SEQPACKET | unix.SOCK_CLOEXEC),
+		seccomp.EqualTo(0),
+	},
+	unix.SYS_STATX: seccomp.PerArg{
+		seccomp.NonNegativeFD{},
+		seccomp.AnyValue{},
+		seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT),
+	},
 })
 
 // hostFSReadWriteExistingFilesSyscalls are the syscalls with which the gofer
-// changes the metadata of host files and allocates space for them.
+// writes to host files at an offset, changes their metadata and allocates
+// space for them.
 func hostFSReadWriteExistingFilesSyscalls(procSelfFD uint32) seccomp.SyscallRules {
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		unix.SYS_FALLOCATE: seccomp.PerArg{
@@ -318,6 +335,7 @@ func hostFSReadWriteExistingFilesSyscalls(procSelfFD uint32) seccomp.SyscallRule
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
 		},
+		unix.SYS_PWRITE64: seccomp.MatchAll{},
 		unix.SYS_UTIMENSAT: seccomp.PerArg{
 			seccomp.NonNegativeFD{},
 			seccomp.EqualTo(0),

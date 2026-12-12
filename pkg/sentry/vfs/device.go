@@ -101,12 +101,42 @@ func (vfs *VirtualFilesystem) RegisterDevice(kind DeviceKind, major, minor uint3
 	return nil
 }
 
-// ForEachDevice calls the given callback for each registered device.
-func (vfs *VirtualFilesystem) ForEachDevice(cb func(pathname string, kind DeviceKind, major, minor uint32, perms uint16) error) error {
+// UnregisterDevice removes the Device registered for (kind, major, minor) if
+// it matches dev.
+//
+// UnregisterDevice does not release dynamic device numbers; callers that
+// allocated the major via GetDynamicCharDevMajor must unregister before
+// releasing it. An in-flight OpenDeviceSpecialFile may still call dev.Open
+// after UnregisterDevice returns, and the number may already be reused, so
+// Device.Open must not look itself up by (major, minor).
+func (vfs *VirtualFilesystem) UnregisterDevice(kind DeviceKind, major, minor uint32, dev Device) {
+	tup := devTuple{kind, major, minor}
 	vfs.devicesMu.Lock()
 	defer vfs.devicesMu.Unlock()
-	for tup, dev := range vfs.devices {
-		if err := cb(dev.opts.Pathname, tup.kind, tup.major, tup.minor, dev.opts.FilePerms); err != nil {
+	if existing, ok := vfs.devices[tup]; ok && existing.dev == dev {
+		delete(vfs.devices, tup)
+	}
+}
+
+// ForEachDevice calls the given callback for each registered device with a
+// nonempty pathname. cb is called without devicesMu held, on a snapshot of
+// those devices.
+func (vfs *VirtualFilesystem) ForEachDevice(cb func(pathname string, kind DeviceKind, major, minor uint32, perms uint16) error) error {
+	type deviceEntry struct {
+		tup  devTuple
+		opts RegisterDeviceOptions
+	}
+	var devs []deviceEntry
+	vfs.devicesMu.RLock()
+	for tup, rd := range vfs.devices {
+		if rd.opts.Pathname == "" {
+			continue
+		}
+		devs = append(devs, deviceEntry{tup, rd.opts})
+	}
+	vfs.devicesMu.RUnlock()
+	for _, d := range devs {
+		if err := cb(d.opts.Pathname, d.tup.kind, d.tup.major, d.tup.minor, d.opts.FilePerms); err != nil {
 			return err
 		}
 	}
@@ -140,8 +170,8 @@ func (vfs *VirtualFilesystem) GetRegisteredDevice(kind DeviceKind, major, minor 
 func (vfs *VirtualFilesystem) OpenDeviceSpecialFile(ctx context.Context, mnt *Mount, d *Dentry, kind DeviceKind, major, minor uint32, opts *OpenOptions) (*FileDescription, error) {
 	tup := devTuple{kind, major, minor}
 	vfs.devicesMu.RLock()
-	defer vfs.devicesMu.RUnlock()
 	rd, ok := vfs.devices[tup]
+	vfs.devicesMu.RUnlock()
 	if !ok {
 		return nil, linuxerr.ENXIO
 	}

@@ -126,34 +126,35 @@ func (d *Device) SetVnetHdrSize(sz int32) error {
 }
 
 // +checklocksexclude:d.mu
-func (d *Device) readUnlimited() (*buffer.View, error) {
+func (d *Device) readUnlimited() (buffer.Buffer, error) {
 	return d.ReadWithLimit(math.MaxInt64)
 }
 
 // ReadWithLimit reads one outgoing packet after verifying maxBytes holds the
-// configured framing headers. A zero maxBytes returns (nil, nil) when attached,
-// matching Linux tun_do_read().
+// configured framing headers. A zero maxBytes returns (buffer.Buffer{}, nil)
+// when attached, matching Linux tun_do_read(). The caller owns the returned
+// buffer.
 //
 // +checklocksexclude:d.mu
-func (d *Device) ReadWithLimit(maxBytes int64) (*buffer.View, error) {
+func (d *Device) ReadWithLimit(maxBytes int64) (buffer.Buffer, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	vnetHdr := d.flags.VnetHdr
 	d.mu.RUnlock()
 	if endpoint == nil || endpoint.isClosed() {
-		return nil, linuxerr.EBADFD
+		return buffer.Buffer{}, linuxerr.EBADFD
 	}
 	vnetHdrSize := int(endpoint.effectiveVnetHdrSize())
 	if maxBytes == 0 {
-		return nil, nil
+		return buffer.Buffer{}, nil
 	}
 	pkt := endpoint.Read()
 	if pkt == nil {
 		if endpoint.isClosed() {
-			return nil, linuxerr.EBADFD
+			return buffer.Buffer{}, linuxerr.EBADFD
 		}
-		return nil, linuxerr.ErrWouldBlock
+		return buffer.Buffer{}, linuxerr.ErrWouldBlock
 	}
 	var minRead int64
 	if !noPacketInfo {
@@ -164,16 +165,16 @@ func (d *Device) ReadWithLimit(maxBytes int64) (*buffer.View, error) {
 	}
 	if maxBytes < minRead {
 		pkt.DecRef()
-		return nil, linuxerr.EINVAL
+		return buffer.Buffer{}, linuxerr.EINVAL
 	}
-	var v *buffer.View
+	var data buffer.Buffer
 	if vnetHdr {
-		v = encodePktVnet(pkt, noPacketInfo, vnetHdrSize)
+		data = encodePktVnet(pkt, noPacketInfo, vnetHdrSize)
 	} else {
-		v = encodePkt(pkt, noPacketInfo)
+		data = encodePkt(pkt, noPacketInfo)
 	}
 	pkt.DecRef()
-	return v, nil
+	return data, nil
 }
 
 // MaxWriteSize returns the largest write(2) length accepted for mtu, including
@@ -445,8 +446,14 @@ func segmentTCPGSO(frame []byte, ethLen int, hdr header.VirtioNetHeaderFields, e
 
 // writeVnet validates and injects an inbound write(2) payload when
 // IFF_VNET_HDR is enabled.
-func writeVnet(endpoint *tunEndpoint, flags Flags, vnetHdrSize int, data *buffer.View) (int64, error) {
-	raw := data.AsSlice()
+func writeVnet(endpoint *tunEndpoint, flags Flags, data buffer.Buffer) (int64, error) {
+	vnetHdrSize := int(endpoint.effectiveVnetHdrSize())
+	var raw []byte
+	if vl := data.AsViewList(); vl.Front() != nil && vl.Front() == vl.Back() {
+		raw = vl.Front().AsSlice()
+	} else {
+		raw = data.Flatten()
+	}
 	origLen := int64(len(raw))
 
 	var pktInfoHdr PacketInfoHeader
@@ -574,23 +581,35 @@ func writeVnet(endpoint *tunEndpoint, flags Flags, vnetHdrSize int, data *buffer
 
 // encodePktVnet prepends optional PacketInfoHeader and a zeroed virtio_net_hdr
 // of vnetHdrSize bytes to an outbound packet.
-func encodePktVnet(pkt *stack.PacketBuffer, noPacketInfo bool, vnetHdrSize int) *buffer.View {
+func encodePktVnet(pkt *stack.PacketBuffer, noPacketInfo bool, vnetHdrSize int) buffer.Buffer {
 	piSize := 0
 	if !noPacketInfo {
 		piSize = PacketInfoHeaderSize
 	}
 	prefix := piSize + vnetHdrSize
-	view := buffer.NewView(prefix + pkt.Size())
-	view.Grow(prefix)
+	view := buffer.NewViewSize(prefix)
 	buf := view.AsSlice()
-	clear(buf[:prefix])
+	clear(buf)
 	if !noPacketInfo {
 		PacketInfoHeader(buf[:PacketInfoHeaderSize]).Encode(&PacketInfoFields{
 			Protocol: pkt.NetworkProtocolNumber,
 		})
 	}
-	pktView := pkt.ToView()
-	view.Write(pktView.AsSlice())
-	pktView.Release()
-	return view
+	data := pkt.ToBuffer()
+	data.Prepend(view)
+	return data
+}
+
+// encodePkt encodes packet for fd side.
+func encodePkt(pkt *stack.PacketBuffer, noPacketInfo bool) buffer.Buffer {
+	data := pkt.ToBuffer()
+	if !noPacketInfo {
+		view := buffer.NewViewSize(PacketInfoHeaderSize)
+		hdr := PacketInfoHeader(view.AsSlice())
+		hdr.Encode(&PacketInfoFields{
+			Protocol: pkt.NetworkProtocolNumber,
+		})
+		data.Prepend(view)
+	}
+	return data
 }

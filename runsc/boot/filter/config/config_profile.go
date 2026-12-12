@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux && (!false)
+//go:build linux && !false
 
 package config
 
@@ -23,9 +23,10 @@ import (
 
 // profileFilters returns extra syscalls made by runtime/pprof package.
 func profileFilters() seccomp.SyscallRules {
+	atFDCWD := unix.AT_FDCWD
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		unix.SYS_OPENAT: seccomp.PerArg{
-			seccomp.AnyValue{},
+			seccomp.EqualTo(uintptr(atFDCWD)),
 			seccomp.AnyValue{},
 			seccomp.EqualTo(unix.O_RDONLY | unix.O_LARGEFILE | unix.O_CLOEXEC),
 		},

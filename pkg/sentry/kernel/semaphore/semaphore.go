@@ -563,6 +563,10 @@ func (s *Set) countWaiters(num int32, creds *auth.Credentials, pred func(w *wait
 		return 0, linuxerr.EACCES
 	}
 
+	if s.dead {
+		return 0, linuxerr.EIDRM
+	}
+
 	sem := s.findSem(num)
 	if sem == nil {
 		return 0, linuxerr.ERANGE
@@ -723,11 +727,12 @@ func (s *Set) Destroy() {
 	// Notify all waiters. They will fail on the next attempt to execute
 	// operations and return error.
 	s.dead = true
-	for _, s := range s.sems {
-		for w := s.waiters.Front(); w != nil; w = w.Next() {
+	for i := range s.sems {
+		waiters := &s.sems[i].waiters
+		for w := waiters.Front(); w != nil; w = w.Next() {
 			w.ch <- struct{}{}
 		}
-		s.waiters.Reset()
+		waiters.Reset()
 	}
 }
 

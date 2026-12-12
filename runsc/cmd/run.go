@@ -29,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/runsc/config"
 	"z.gfire.dev/gvx/runsc/container"
 	"z.gfire.dev/gvx/runsc/flag"
+	"z.gfire.dev/gvx/runsc/sandbox"
 	"z.gfire.dev/gvx/runsc/specutils"
 )
 
@@ -103,8 +104,8 @@ func (r *Run) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomman
 	waitStatus := args[1].(*unix.WaitStatus)
 
 	if conf.Rootless {
-		if conf.Network == config.NetworkSandbox {
-			return util.Errorf("sandbox network isn't supported with --rootless, use --network=none or --network=host")
+		if _, err := sandbox.ResolvePasstBinary(conf); err != nil {
+			return util.Errorf("%v", err)
 		}
 
 		if err := specutils.MaybeRunAsRoot(); err != nil {

@@ -239,7 +239,6 @@ func (f *MemoryFile) unmapBackingChunks(chunks []chunkInfo) error {
 				log.Warningf("Failed to release VirtualAlloc mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, err)
 				errs = append(errs, fmt.Errorf("chunk %d (%#x): %w", i, chunk.mapping, err))
 			}
-			chunk.mapping = 0
 		}
 		return errors.Join(errs...)
 	}
@@ -253,7 +252,6 @@ func (f *MemoryFile) unmapBackingChunks(chunks []chunkInfo) error {
 			log.Warningf("Failed to unmap mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, err)
 			errs = append(errs, fmt.Errorf("chunk %d (%#x): %w", i, chunk.mapping, err))
 		}
-		chunk.mapping = 0
 	}
 	wb := &f.saveRestore.winBacking
 	wb.mu.Lock()

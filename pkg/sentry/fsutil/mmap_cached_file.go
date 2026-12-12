@@ -132,9 +132,8 @@ func (f *MmapCachedFile) SetFD(fd int) {
 }
 
 func (f *MmapCachedFile) close() {
-	if fd := f.fd.RacyLoad(); fd >= 0 {
+	if fd := f.fd.Swap(-1); fd >= 0 {
 		unix.Close(int(fd))
-		f.fd.RacyStore(-1)
 	}
 }
 

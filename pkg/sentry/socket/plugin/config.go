@@ -32,5 +32,6 @@ func SeccompFilters() seccomp.SyscallRules {
 					unix.MAP_ANONYMOUS |
 					unix.MAP_FIXED),
 		},
+		unix.SYS_NEWFSTATAT: seccomp.MatchAll{},
 	})
 }
