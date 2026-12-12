@@ -144,13 +144,13 @@ This table maps every registered subcommand to its implementing function and fil
 | `--platform linux/ARCH`, `--arch` | `Architecture` | `run_flags.go` |
 | `--cpu-profile` | `CPUProfile`. Only `run` registers it. | `run_flags.go` |
 | `--allow-unconfined-systrap` | `AllowUnconfinedSystrap` | `run_flags.go` |
-| `-net`, `--network` | `NetworkMode` (and `LinkConn` via `run.go` for `link,layer=l3,socket=PATH`) | `run_flags.go` |
-| `-isolate-lan` | `IsolateLAN` | `run_flags.go` |
-| `--net-tx-bps`, `--net-rx-bps` | `NetworkBandwidth.TXBPS`, `NetworkBandwidth.RXBPS` | `run_flags.go` |
-| `--nat-policy-file` | `NetworkPolicy` | `run_flags.go` |
+| `-net`, `--network` | `NetworkMode`, `IsolateLAN`, `NetworkPolicy`, `NetworkBandwidth`, `WireGuardConfigPath`, and `LinkConn` (via `run.go` for `link,layer=l3,socket=PATH`) | `run_flags.go` |
+| `-isolate-lan` | `IsolateLAN` (deprecated; use `-net=nat,isolate-lan`) | `run_flags.go` |
+| `--net-tx-bps`, `--net-rx-bps` | `NetworkBandwidth.TXBPS`, `NetworkBandwidth.RXBPS` (deprecated on `run` and `restore`; use `-net=nat,tx-bps=N,rx-bps=N`) | `run_flags.go` |
+| `--nat-policy-file` | `NetworkPolicy` (deprecated; use `-net=nat,policy=FILE`) | `run_flags.go` |
 | `--net-raw`, `--allow-packet-socket-write`, `--allow-suid` | `NetRaw`, `AllowPacketSocketWrite`, `AllowSUID` | `run_flags.go` |
 | `--privileged` | Defaults of `NetRaw`, `AllowPacketSocketWrite`, and `AllowSUID` | `run_flags.go` |
-| `-wg-conf`, `-wg-config` | `WireGuardConfigPath` | `run_flags.go` |
+| `-wg-conf`, `-wg-config` | `WireGuardConfigPath` (deprecated; use `-net=wg,conf=FILE`) | `run_flags.go` |
 | `--host-dns` | `HostDNSServers` | `imagecmd.go` |
 | `-p`, `--publish` | `PortForwards` | `run_flags.go` |
 | `-P`, `--auto-publish`, `--auto-publish-addr` | `PublishAll`, `AutoPublishPorts`, `AutoPublishAddr` | `run_flags.go` |

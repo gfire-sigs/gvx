@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -102,12 +103,20 @@ func splitPlatform(v string) (backend gvx.PlatformType, arch string, err error) 
 
 // networkSpec holds the parsed result of a -net / --network flag value.
 type networkSpec struct {
-	mode       gvx.NetworkMode
-	linkSocket string
+	mode          gvx.NetworkMode
+	linkSocket    string
+	wgConf        string
+	isolateLAN    bool
+	isolateLANSet bool
+	natPolicyFile string
+	txBPS         uint64
+	txBPSSet      bool
+	rxBPS         uint64
+	rxBPSSet      bool
 }
 
 // parseNetworkSpec maps a CLI -net / --network value to a gvx network mode and
-// optional link socket path. An empty value selects the NAT default.
+// backend-specific options. An empty value selects the NAT default.
 func parseNetworkSpec(v string) (networkSpec, error) {
 	trimmed := strings.TrimSpace(v)
 	if trimmed == "" {
@@ -121,21 +130,22 @@ func parseNetworkSpec(v string) (networkSpec, error) {
 		return networkSpec{}, fmt.Errorf("unknown network %q: use nat (or bridge), wg, none, or link,layer=l3,socket=PATH", trimmed)
 	}
 	mode := strings.ToLower(fields[0].Key)
-	if mode == string(gvx.NetModeLink) {
+	switch mode {
+	case "bridge", "default", string(gvx.NetModeNAT):
+		return parseNATNetworkOptions(fields[1:])
+	case string(gvx.NetModeWireGuard):
+		return parseWireGuardNetworkOptions(fields[1:])
+	case string(gvx.NetModeLink):
 		sock, err := parseLinkNetworkOptions(fields[1:])
 		if err != nil {
 			return networkSpec{}, err
 		}
 		return networkSpec{mode: gvx.NetModeLink, linkSocket: sock}, nil
-	}
-	if len(fields) > 1 {
-		return networkSpec{}, fmt.Errorf("unknown network %q: use nat (or bridge), wg, none, or link,layer=l3,socket=PATH", trimmed)
-	}
-	switch mode {
-	case "bridge", "default", string(gvx.NetModeNAT):
-		return networkSpec{mode: gvx.NetModeNAT}, nil
-	case string(gvx.NetModeWireGuard), string(gvx.NetModeNone):
-		return networkSpec{mode: gvx.NetworkMode(mode)}, nil
+	case string(gvx.NetModeNone):
+		if len(fields) > 1 {
+			return networkSpec{}, fmt.Errorf("network %q does not accept options", mode)
+		}
+		return networkSpec{mode: gvx.NetModeNone}, nil
 	case "host":
 		return networkSpec{}, fmt.Errorf("network %q is not available: the guest has its own network stack; publish guest ports with --auto-publish or -p, and reach host services at host.docker.internal", mode)
 	}
@@ -143,6 +153,100 @@ func parseNetworkSpec(v string) (networkSpec, error) {
 		return networkSpec{}, fmt.Errorf("network %q is not available: the guest has its own network stack", mode)
 	}
 	return networkSpec{}, fmt.Errorf("unknown network %q: use nat (or bridge), wg, none, or link,layer=l3,socket=PATH", mode)
+}
+
+// parseNATNetworkOptions validates options for
+// -net=nat[,isolate-lan[=BOOL]][,policy=FILE][,tx-bps=N][,rx-bps=N].
+func parseNATNetworkOptions(fields []kvspec.Field) (networkSpec, error) {
+	spec := networkSpec{mode: gvx.NetModeNAT}
+	var seenPolicy bool
+	for _, field := range fields {
+		key := strings.ToLower(field.Key)
+		switch key {
+		case "isolate-lan":
+			if spec.isolateLANSet {
+				return networkSpec{}, fmt.Errorf("duplicate nat network option %q", key)
+			}
+			spec.isolateLANSet = true
+			if !field.HasValue {
+				spec.isolateLAN = true
+				continue
+			}
+			raw := strings.TrimSpace(field.Value)
+			if raw == "" {
+				return networkSpec{}, fmt.Errorf("nat network option %q must not be empty", key)
+			}
+			val, err := strconv.ParseBool(raw)
+			if err != nil {
+				return networkSpec{}, fmt.Errorf("invalid nat network option %s=%q: want true or false", key, field.Value)
+			}
+			spec.isolateLAN = val
+		case "policy":
+			if !field.HasValue {
+				return networkSpec{}, fmt.Errorf("nat network option %q must use key=value syntax", key)
+			}
+			if seenPolicy {
+				return networkSpec{}, fmt.Errorf("duplicate nat network option %q", key)
+			}
+			seenPolicy = true
+			if strings.TrimSpace(field.Value) == "" {
+				return networkSpec{}, fmt.Errorf("nat network option %q must not be empty", key)
+			}
+			spec.natPolicyFile = field.Value
+		case "tx-bps", "rx-bps":
+			if !field.HasValue {
+				return networkSpec{}, fmt.Errorf("nat network option %q must use key=value syntax", key)
+			}
+			isTX := key == "tx-bps"
+			if (isTX && spec.txBPSSet) || (!isTX && spec.rxBPSSet) {
+				return networkSpec{}, fmt.Errorf("duplicate nat network option %q", key)
+			}
+			raw := strings.TrimSpace(field.Value)
+			if raw == "" {
+				return networkSpec{}, fmt.Errorf("nat network option %q must not be empty", key)
+			}
+			bps, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				return networkSpec{}, fmt.Errorf("invalid nat network option %s=%q: want non-negative integer", key, field.Value)
+			}
+			if isTX {
+				spec.txBPS = bps
+				spec.txBPSSet = true
+			} else {
+				spec.rxBPS = bps
+				spec.rxBPSSet = true
+			}
+		default:
+			return networkSpec{}, fmt.Errorf("unknown nat network option %q", key)
+		}
+	}
+	return spec, nil
+}
+
+// parseWireGuardNetworkOptions validates options for -net=wg[,conf=FILE].
+func parseWireGuardNetworkOptions(fields []kvspec.Field) (networkSpec, error) {
+	spec := networkSpec{mode: gvx.NetModeWireGuard}
+	var seenConf bool
+	for _, field := range fields {
+		if !field.HasValue {
+			return networkSpec{}, fmt.Errorf("wg network option %q must use key=value syntax", field.Key)
+		}
+		key := strings.ToLower(field.Key)
+		switch key {
+		case "conf":
+			if seenConf {
+				return networkSpec{}, fmt.Errorf("duplicate wg network option %q", key)
+			}
+			seenConf = true
+			if strings.TrimSpace(field.Value) == "" {
+				return networkSpec{}, fmt.Errorf("wg network option %q must not be empty", key)
+			}
+			spec.wgConf = field.Value
+		default:
+			return networkSpec{}, fmt.Errorf("unknown wg network option %q", key)
+		}
+	}
+	return spec, nil
 }
 
 // parseLinkNetworkOptions validates parsed key=value options for
@@ -299,17 +403,18 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 		fs.StringVar(&f.cpuProfile, "cpu-profile", string(gvx.CPUProfileHost), "CPU features that the guest sees: host, portable, x86-64-v2 or x86-64-v3 (amd64), armv8.0, armv8.1, or armv8.2 (arm64)")
 	}
 	registerAlias([]string{"net", "network"}, func(n string) {
-		fs.StringVar(&f.net, n, defs.netDefault, "Network backend: nat (or bridge), wg, none, or link,layer=l3,socket=PATH")
+		fs.StringVar(&f.net, n, defs.netDefault, "Network backend: nat[,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N] (or bridge), wg[,conf=FILE], none, or link,layer=l3,socket=PATH")
 	})
-	fs.BoolVar(&f.isolateLAN, "isolate-lan", false, "Block RFC1918 and loopback LAN destinations in NAT mode")
-	registerNetworkBandwidthFlags(fs, &f.netTXBPS, &f.netRXBPS)
-	fs.StringVar(&f.natPolicyFile, "nat-policy-file", "", "Read host NAT firewall policy (.json, .yaml, or .yml)")
+	fs.BoolVar(&f.isolateLAN, "isolate-lan", false, "Deprecated (may be removed in a future release; use -net=nat,isolate-lan): block RFC1918 and loopback LAN destinations in NAT mode")
+	fs.Uint64Var(&f.netTXBPS, "net-tx-bps", 0, "Deprecated (may be removed in a future release; use -net=nat,tx-bps=N): NAT bandwidth from guest to host in bits per second (0 for unlimited)")
+	fs.Uint64Var(&f.netRXBPS, "net-rx-bps", 0, "Deprecated (may be removed in a future release; use -net=nat,rx-bps=N): NAT bandwidth from host to guest in bits per second (0 for unlimited)")
+	fs.StringVar(&f.natPolicyFile, "nat-policy-file", "", "Deprecated (may be removed in a future release; use -net=nat,policy=FILE): read host NAT firewall policy (.json, .yaml, or .yml)")
 	fs.BoolVar(&f.privileged, "privileged", true, "Turn on --net-raw, --allow-packet-socket-write, and --allow-suid; --privileged=false turns them off")
 	fs.BoolVar(&f.netRaw, "net-raw", true, "Allow raw sockets and iptables in the guest (default from --privileged)")
 	fs.BoolVar(&f.packetWrite, "allow-packet-socket-write", true, "Allow writes on AF_PACKET sockets; needs --net-raw (default from --privileged)")
 	fs.BoolVar(&f.allowSUID, "allow-suid", true, "Obey the set-user-ID and set-group-ID bits of guest executables (default from --privileged)")
-	fs.StringVar(&f.wgConf, "wg-conf", "", "Path to WireGuard INI configuration file")
-	fs.StringVar(&f.wgConfigAlias, "wg-config", "", "Alias for -wg-conf")
+	fs.StringVar(&f.wgConf, "wg-conf", "", "Deprecated (may be removed in a future release; use -net=wg,conf=FILE): path to WireGuard INI configuration file")
+	fs.StringVar(&f.wgConfigAlias, "wg-config", "", "Deprecated alias for -wg-conf (may be removed in a future release; use -net=wg,conf=FILE)")
 	f.hostDNS = addHostDNSFlag(fs)
 	fs.BoolVar(&f.publishAll, "P", false, "Publish every port that the image exposes to a free port of 127.0.0.1")
 	fs.BoolVar(&f.autoPublish, "auto-publish", false, "Automatically publish guest TCP listeners and iptables NAT DNAT ports on host 127.0.0.1 (or --auto-publish-addr)")
@@ -576,8 +681,12 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		return gvx.Config{}, false, "", err
 	}
 	netMode := netSpec.mode
+	legacyNATPolicy := flagVisited(fs, "nat-policy-file")
+	if netSpec.natPolicyFile != "" && legacyNATPolicy {
+		return gvx.Config{}, false, "", fmt.Errorf("--nat-policy-file cannot be combined with -net=nat,policy=...")
+	}
 	var networkPolicy *gvx.NATPolicyConfig
-	if flagVisited(fs, "nat-policy-file") {
+	if legacyNATPolicy {
 		if allowEmptyNet && netMode == "" && !flagVisited(fs, "net") && !flagVisited(fs, "network") {
 			netMode = gvx.NetModeNAT
 		}
@@ -589,8 +698,23 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 			return gvx.Config{}, false, "", fmt.Errorf("--nat-policy-file: %w", err)
 		}
 		networkPolicy = &policy
+	} else if netSpec.natPolicyFile != "" {
+		policy, err := readNATPolicyFile(netSpec.natPolicyFile)
+		if err != nil {
+			return gvx.Config{}, false, "", fmt.Errorf("--network policy: %w", err)
+		}
+		networkPolicy = &policy
 	}
-	if flagVisited(fs, "net-tx-bps") || flagVisited(fs, "net-rx-bps") {
+
+	legacyTX := flagVisited(fs, "net-tx-bps")
+	legacyRX := flagVisited(fs, "net-rx-bps")
+	if netSpec.txBPSSet && legacyTX {
+		return gvx.Config{}, false, "", fmt.Errorf("--net-tx-bps cannot be combined with -net=nat,tx-bps=...")
+	}
+	if netSpec.rxBPSSet && legacyRX {
+		return gvx.Config{}, false, "", fmt.Errorf("--net-rx-bps cannot be combined with -net=nat,rx-bps=...")
+	}
+	if legacyTX || legacyRX {
 		if netMode == "" {
 			// If restore inherits the mode, the bundle must use NAT.
 			netMode = gvx.NetModeNAT
@@ -598,6 +722,30 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		if netMode != gvx.NetModeNAT {
 			return gvx.Config{}, false, "", fmt.Errorf("--net-tx-bps and --net-rx-bps require -net=nat")
 		}
+	}
+	txBPS := f.netTXBPS
+	if netSpec.txBPSSet {
+		txBPS = netSpec.txBPS
+	}
+	rxBPS := f.netRXBPS
+	if netSpec.rxBPSSet {
+		rxBPS = netSpec.rxBPS
+	}
+
+	if netSpec.isolateLANSet && flagVisited(fs, "isolate-lan") {
+		return gvx.Config{}, false, "", fmt.Errorf("-isolate-lan cannot be combined with -net=nat,isolate-lan")
+	}
+	isolateLAN := f.isolateLAN
+	if netSpec.isolateLANSet {
+		isolateLAN = netSpec.isolateLAN
+	}
+
+	if netSpec.wgConf != "" && (flagVisited(fs, "wg-conf") || flagVisited(fs, "wg-config")) {
+		return gvx.Config{}, false, "", fmt.Errorf("-wg-conf/-wg-config cannot be combined with -net=wg,conf=...")
+	}
+	wgConfPath := f.wireGuardPath()
+	if netSpec.wgConf != "" {
+		wgConfPath = netSpec.wgConf
 	}
 	cpuProfile, err := gvx.ParseCPUProfile(f.cpuProfile)
 	if err != nil {
@@ -652,7 +800,7 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		CPUProfile:             cpuProfile,
 		NetworkMode:            netMode,
 		NetworkPolicy:          networkPolicy,
-		IsolateLAN:             f.isolateLAN,
+		IsolateLAN:             isolateLAN,
 		HostDNSServers:         *f.hostDNS,
 		NetRaw:                 priv.netRaw,
 		AllowPacketSocketWrite: priv.packetWrite,
@@ -662,7 +810,7 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		PublishAll:             f.publishAll,
 		AutoPublishPorts:       f.autoPublish,
 		AutoPublishAddr:        strings.TrimSpace(f.autoPublishAddr),
-		WireGuardConfigPath:    f.wireGuardPath(),
+		WireGuardConfigPath:    wgConfPath,
 		OCIImage:               strings.TrimSpace(f.image),
 		OCICacheDir:            strings.TrimSpace(f.cacheDir),
 		VolumeDir:              strings.TrimSpace(f.volumeDir),
@@ -699,14 +847,40 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		AllowVolumeAttach:      f.allowVolumeAttach,
 		AllowBindAttach:        f.allowBindAttach,
 	}
-	cfg.NetworkBandwidth.TXBPS, cfg.NetworkBandwidth.RXBPS = f.netTXBPS, f.netRXBPS
+	cfg.NetworkBandwidth.TXBPS, cfg.NetworkBandwidth.RXBPS = txBPS, rxBPS
 	if err := cfg.NetworkBandwidth.Validate(); err != nil {
 		return gvx.Config{}, false, "", err
 	}
 	if err := control.ValidateDisableList(cfg.ControlDisable); err != nil {
 		return gvx.Config{}, false, "", fmt.Errorf("--control-disable: %w", err)
 	}
+	warnDeprecatedNetFlags(fs, stderr)
 	return cfg, backend == gvx.PlatformAuto, netSpec.linkSocket, nil
+}
+
+type deprecatedFlag struct {
+	name        string
+	replacement string
+}
+
+var deprecatedNetFlags = []deprecatedFlag{
+	{name: "wg-conf", replacement: "-net=wg,conf=FILE"},
+	{name: "wg-config", replacement: "-net=wg,conf=FILE"},
+	{name: "isolate-lan", replacement: "-net=nat,isolate-lan"},
+	{name: "nat-policy-file", replacement: "-net=nat,policy=FILE"},
+	{name: "net-tx-bps", replacement: "-net=nat,tx-bps=N"},
+	{name: "net-rx-bps", replacement: "-net=nat,rx-bps=N"},
+}
+
+func warnDeprecatedNetFlags(fs *flag.FlagSet, stderr io.Writer) {
+	if stderr == nil {
+		return
+	}
+	for _, df := range deprecatedNetFlags {
+		if flagVisited(fs, df.name) {
+			fmt.Fprintf(stderr, "warning: -%s is deprecated and may be removed in a future release; use %s instead\n", df.name, df.replacement)
+		}
+	}
 }
 
 type syncWriter struct {
