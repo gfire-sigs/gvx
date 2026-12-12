@@ -150,7 +150,7 @@ _rungvx_completions() {
                     return 0
                     ;;
                 --net|-net)
-                    COMPREPLY=( $(compgen -W "nat wg none" -- "${cur}") )
+                    COMPREPLY=( $(compgen -W "nat wg none link" -- "${cur}") )
                     return 0
                     ;;
                 --control-policy)

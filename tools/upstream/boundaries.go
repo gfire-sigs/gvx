@@ -192,7 +192,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:               "pkg/rungvx",
 		tier:              Tier1Additive,
-		allowed:           []string{"pkg/gvx", "pkg/gvx/control", "pkg/oci", "gopkg.in/yaml.v3"},
+		allowed:           []string{"pkg/gvx", "pkg/gvx/control", "pkg/oci", "internal/kvspec", "gopkg.in/yaml.v3"},
 		forbidden:         []string{pkgSentryAll, "pkg/gvx/exttest", "pkg/hostlockdown/*", "pkg/netbackend/*", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*", "cmd/*", "ext/*"},
 		forbiddenLiterals: []string{winHvDLL},
 	},
@@ -216,8 +216,13 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
+	},
+	{
+		pkg:       "internal/kvspec",
+		tier:      Tier1Additive,
+		forbidden: []string{"pkg/*", "internal/*", "cmd/*", "ext/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 	},
 	{
 		pkg:       "pkg/gvx/exttest",
