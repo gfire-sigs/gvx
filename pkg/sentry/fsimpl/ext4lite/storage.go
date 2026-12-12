@@ -190,19 +190,20 @@ func (h *osHostFile) Sync() error {
 // Barrier implements hostBarrier. A host without a barrier call, or a host
 // volume that rejects the call as unsupported, falls back to a host flush for
 // the lifetime of the handle. Fatal I/O errors return unchanged without hiding
-// writeback failures behind a fallback flush.
-func (h *osHostFile) Barrier() error {
+// writeback failures behind a fallback flush. The result flushed is true when
+// the call was a host flush.
+func (h *osHostFile) Barrier() (flushed bool, err error) {
 	if !h.barrierDisabled.Load() {
 		err := nativeBarrier(h.f)
 		if err == nil {
-			return nil
+			return false, nil
 		}
 		if !barrierUnsupported(err) {
-			return err
+			return false, err
 		}
 		h.barrierDisabled.Store(true)
 	}
-	return h.f.Sync()
+	return true, h.f.Sync()
 }
 
 // Size returns the size of the host file in bytes.
