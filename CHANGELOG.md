@@ -2,6 +2,46 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.39.10002026120701] - 2026-12-12
+
+This minor release adds structured `-net` options with an external L3 Unix socket link mode, a shared `internal/kvspec` CLI parser, and the `nvproxy` NVIDIA GPU extension over SPI v2 device grants. It also deprecates legacy per-option network flags on `run` and `restore` and hardens the `systrap` `mseal` probe.
+
+### Breaking Changes
+
+- **Stricter CLI spec parsing across `-mount`, `-tmpfs`, `-unix-forward`, and `-net` (`internal/kvspec`, `pkg/rungvx`)** (#509):
+  - Rejects unclosed quotes, empty comma-separated fields, and empty keys instead of silently skipping them.
+  - Treats quotes as delimiters only at field or value boundaries so unquoted paths containing apostrophes (such as `/Users/O'Brien/work`) stay literal.
+- **Stricter flag conflict checks on `rungvx run` and `rungvx restore` (`pkg/rungvx`)** (#509):
+  - Rejects `-wg-conf`, `-wg-config`, or `-isolate-lan` when combined with `-net=link`, and rejects passing both `-wg-conf` and `-wg-config` together.
+  - Existing `v0.38.x` checkpoint archives remain compatible.
+
+### Deprecation Notice
+
+- **Legacy standalone network flags on `rungvx run` and `rungvx restore` (`pkg/rungvx`, `docs/`)** (#509):
+  - `-wg-conf`, `-wg-config`, `-isolate-lan`, `--nat-policy-file`, `--net-tx-bps`, and `--net-rx-bps` are deprecated on `run` and `restore` and now print a stderr warning noting that they may be removed in a future release.
+  - Use `-net=wg,conf=FILE` instead of `-wg-conf` or `-wg-config`.
+  - Use `-net=nat,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N` instead of `-isolate-lan`, `--nat-policy-file`, `--net-tx-bps`, and `--net-rx-bps`.
+  - `rungvx update` flags (`--nat-policy-file`, `--net-tx-bps`, `--net-rx-bps`) are not deprecated and remain unchanged for live container updates.
+
+### Networking and CLI Spec Parsing
+
+- **External L3 Unix socket link mode and structured `-net` options (`pkg/rungvx`, `pkg/netbackend`, `docs/`)** (#509):
+  - Adds `-net=link,layer=l3,socket=PATH` to attach a guest L3 interface to an external Unix domain socket with deferred dialing and clean EOF handling.
+  - Consolidates WireGuard (`-net=wg,conf=FILE`) and NAT (`-net=nat,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N`) configuration into `-net` and adds `link` to shell completion.
+- **Shared `internal/kvspec` lexer and parser (`internal/kvspec`, `pkg/rungvx`, `tools/upstream`)** (#509):
+  - Unifies comma-separated key-value parsing across `ParseMount`, `ParseTmpfs`, `ParseUnixForward`, and `parseNetworkSpec` with backslash escaping and boundary-quote support for paths containing commas or colons.
+
+### Extensions and GPU Passthrough
+
+- **`nvproxy` NVIDIA GPU extension and SPI v2 device grants (`ext/nvproxy`, `pkg/gvx`, `pkg/hostlockdown`, `tools/upstream`)** (#452):
+  - Adds Extension SPI v2 host device grants and opt-in Landlock ABI v4 support for extension host devices, with explicit warnings when older host kernels lack device-ioctl scoping.
+  - Ships the `nvproxy` extension for forwarding host NVIDIA GPUs into sandboxes alongside upstream boundary rules and core CI test coverage.
+
+### Platform Hardening
+
+- **`systrap` `mseal` probe hardening (`pkg/sentry/platform/systrap`)** (#510):
+  - Hardens the forked `mseal(2)` probe child process and its regression tests for reliable startup on seccomp-restricted hosts.
+
 ## [v0.38.10022026120701] - 2026-12-11
 
 This patch release fixes `systrap` startup crashes on Android before 15 QPR1 and lets `NETLINK_ROUTE` sockets join `RTNLGRP_NOTIFY`. It also clarifies unwritable `hostfs` metadata errors, replaces contiguous checkpoint stream buffers with chunks, and keeps `v0.38.x` checkpoint compatibility.
