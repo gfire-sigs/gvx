@@ -37,14 +37,14 @@ type signalFrameFixture struct {
 
 func deliverSignalWithFPRegs(t *testing.T) *signalFrameFixture {
 	t.Helper()
-	return deliverFaultWithFPRegs(t, linux.SIGSEGV, hostarch.AccessType{})
+	return deliverFaultWithFPRegs(t, linux.SIGSEGV, hostarch.AccessType{}, false)
 }
 
 // deliverFaultWithFPRegs delivers sig after a user fault with the access at.
-func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, at hostarch.AccessType) *signalFrameFixture {
+func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, at hostarch.AccessType, present bool) *signalFrameFixture {
 	t.Helper()
 	ctx := New(ARM64)
-	ctx.SetFaultAccess(at)
+	ctx.SetFaultAccess(at, present)
 	var fp FpsimdContext
 	fp.Head = aarch64Ctx{Magic: fpsimdMagic, Size: fpsimdContextSize}
 	fp.Fpsr = 0x11
@@ -57,7 +57,11 @@ func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, at hostarch.AccessTy
 	buf := make([]byte, 1<<14)
 	st := &Stack{Arch: ctx, IO: &usermem.BytesIO{Bytes: buf}, Bottom: hostarch.Addr(len(buf))}
 	act := &linux.SigAction{Handler: 0x1000, Restorer: 0x2000}
-	info := &linux.SignalInfo{Signo: int32(sig), Code: 1}
+	code := int32(linux.SEGV_MAPERR)
+	if present {
+		code = segvAccerr
+	}
+	info := &linux.SignalInfo{Signo: int32(sig), Code: code}
 	info.SetAddr(0x7fff00001234)
 	if err := ctx.SignalSetup(st, act, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalSetup: %v", err)
@@ -136,7 +140,7 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 		fp.Vregs[i] = 0xfeedface00000000 | uint64(i)
 	}
 	putFPState(ctx.fpState, fp)
-	ctx.SetFaultAccess(hostarch.Write)
+	ctx.SetFaultAccess(hostarch.Write, true)
 
 	buf := make([]byte, 1<<14)
 	st := &Stack{Arch: ctx, IO: &usermem.BytesIO{Bytes: buf}, Bottom: hostarch.Addr(len(buf))}
@@ -330,17 +334,20 @@ func TestSignalFrameEndsTheRecordsWithoutAFault(t *testing.T) {
 // instruction fetch.
 func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		sig  linux.Signal
-		at   hostarch.AccessType
+		name     string
+		sig      linux.Signal
+		at       hostarch.AccessType
+		present  bool
+		wantDFSC uint64
 	}{
-		{"read", linux.SIGSEGV, hostarch.Read},
-		{"write", linux.SIGSEGV, hostarch.Write},
-		{"execute", linux.SIGSEGV, hostarch.Execute},
-		{"read through SIGBUS", linux.SIGBUS, hostarch.Read},
+		{"read mapped", linux.SIGSEGV, hostarch.Read, true, esrDFSCPerm},
+		{"write mapped", linux.SIGSEGV, hostarch.Write, true, esrDFSCPerm},
+		{"execute cold", linux.SIGSEGV, hostarch.Execute, false, esrDFSCTrans},
+		{"write cold", linux.SIGSEGV, hostarch.Write, false, esrDFSCTrans},
+		{"read through SIGBUS mapped", linux.SIGBUS, hostarch.Read, true, esrDFSCPerm},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := deliverFaultWithFPRegs(t, tc.sig, tc.at)
+			f := deliverFaultWithFPRegs(t, tc.sig, tc.at, tc.present)
 			records := f.walkReservedRecords(t)
 			wantRecords := []aarch64Ctx{
 				{Magic: fpsimdMagic, Size: fpsimdContextSize},
@@ -354,6 +361,9 @@ func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
 			if got := hostarch.ESRAccessType(esr); got != tc.at {
 				t.Errorf("ESR %#x reports the access %v, want %v", esr, got, tc.at)
 			}
+			if got := esr & 0x3f; got != tc.wantDFSC {
+				t.Errorf("ESR %#x DFSC = %#x, want %#x", esr, got, tc.wantDFSC)
+			}
 			if end := binary.LittleEndian.Uint32(trailer[esrContextSize:]); end != 0 {
 				t.Errorf("magic after the ESR record = %#x, want 0, the end marker", end)
 			}
@@ -363,7 +373,7 @@ func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
 
 // The ESR of one fault does not leak into the frame of a later signal.
 func TestSignalFrameForgetsTheFaultAccess(t *testing.T) {
-	f := deliverFaultWithFPRegs(t, linux.SIGSEGV, hostarch.Write)
+	f := deliverFaultWithFPRegs(t, linux.SIGSEGV, hostarch.Write, true)
 	st := &Stack{Arch: f.ctx, IO: &usermem.BytesIO{Bytes: f.buf}, Bottom: hostarch.Addr(len(f.buf))}
 	info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV)}
 	if err := f.ctx.SignalSetup(st, &linux.SigAction{Handler: 0x1000}, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}); err != nil {

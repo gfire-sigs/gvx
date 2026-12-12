@@ -56,39 +56,49 @@ const (
 	esrDFSCPerm  = 0x0f // Permission fault, level 3.
 )
 
-// pendingFaultAccess stores the unhandled user fault access for each Context64
-// until signal frame setup consumes it.
-var pendingFaultAccess weakmap.Map[Context64, hostarch.AccessType]
+type pendingFault struct {
+	access  hostarch.AccessType
+	present bool
+}
+
+// pendingFaultAccess stores the unhandled user fault for each Context64 until
+// signal frame setup consumes it.
+var pendingFaultAccess weakmap.Map[Context64, pendingFault]
 
 // SetFaultAccess records the access of a user fault that the Sentry could not
-// resolve and turns into a signal. The next signal frame of SIGSEGV or SIGBUS
-// reports it in the ESR record, as Linux does. A nested Sentry reads the
-// record to learn if the fault is a read, a write, or an instruction fetch.
-func (c *Context64) SetFaultAccess(at hostarch.AccessType) {
+// resolve and turns into a signal, with whether the faulting page was already
+// mapped. The next signal frame of SIGSEGV or SIGBUS reports it in the ESR
+// record, as Linux does. A nested Sentry reads the record to learn if the fault
+// is a read, a write, or an instruction fetch.
+func (c *Context64) SetFaultAccess(at hostarch.AccessType, present bool) {
 	if !at.Any() {
 		pendingFaultAccess.Delete(c)
 		return
 	}
-	pendingFaultAccess.Store(c, at)
+	pendingFaultAccess.Store(c, pendingFault{access: at, present: present})
 }
 
 // faultESR returns the ESR_EL1 value for the recorded fault, or false when no
 // fault is recorded. The recorded access is cleared.
 func (c *Context64) faultESR(info *linux.SignalInfo) (uint64, bool) {
-	at, ok := pendingFaultAccess.Delete(c)
-	if !ok || !at.Any() || (info.Signo != int32(linux.SIGSEGV) && info.Signo != int32(linux.SIGBUS)) {
+	fault, ok := pendingFaultAccess.Delete(c)
+	if !ok || !fault.access.Any() || (info.Signo != int32(linux.SIGSEGV) && info.Signo != int32(linux.SIGBUS)) {
 		return 0, false
 	}
 	esr := uint64(esrIL)
 	switch {
-	case at.Execute:
+	case fault.access.Execute:
 		esr |= esrECIABTLow << esrECShift
-	case at.Write:
+	case fault.access.Write:
 		esr |= esrECDABTLow<<esrECShift | esrWnR
 	default:
 		esr |= esrECDABTLow << esrECShift
 	}
-	if info.Code == segvAccerr {
+	perm := info.Code == segvAccerr
+	if info.Signo == int32(linux.SIGSEGV) {
+		perm = fault.present
+	}
+	if perm {
 		esr |= esrDFSCPerm
 	} else {
 		esr |= esrDFSCTrans

@@ -25,41 +25,46 @@ import (
 const (
 	// x86TrapPageFault is the trap number of a page fault.
 	x86TrapPageFault = 14
-
-	// segvAccerr is the si_code of a fault on a mapped page with the wrong
-	// permission.
-	segvAccerr = 2
 )
 
-// pendingFaultAccess stores the unhandled user fault access for each Context64
-// until signal frame setup consumes it.
-var pendingFaultAccess weakmap.Map[Context64, hostarch.AccessType]
+// pendingFault records an unhandled user fault until signal frame setup
+// consumes it. present reports whether the faulting page was already mapped,
+// as in the present bit of the page fault error code of Linux.
+type pendingFault struct {
+	access  hostarch.AccessType
+	present bool
+}
+
+// pendingFaultAccess stores the unhandled user fault of each Context64 until
+// signal frame setup consumes it.
+var pendingFaultAccess weakmap.Map[Context64, pendingFault]
 
 // SetFaultAccess records the access of a user fault that the Sentry could not
-// resolve and turns into a signal. The next signal frame of SIGSEGV or SIGBUS
-// reports it in the trap number and the error code of the signal context, as
-// Linux does. A nested Sentry reads both fields to learn if the fault is a
-// read, a write, or an instruction fetch.
-func (c *Context64) SetFaultAccess(at hostarch.AccessType) {
+// resolve and turns into a signal, with whether the faulting page was
+// already mapped. The next signal frame of SIGSEGV or SIGBUS reports them in
+// the trap number and the error code of the signal context, as Linux does. A
+// nested Sentry reads both fields to learn if the fault is a read, a write,
+// or an instruction fetch.
+func (c *Context64) SetFaultAccess(at hostarch.AccessType, present bool) {
 	if !at.Any() {
 		pendingFaultAccess.Delete(c)
 		return
 	}
-	pendingFaultAccess.Store(c, at)
+	pendingFaultAccess.Store(c, pendingFault{access: at, present: present})
 }
 
 // setFaultInSignalContext fills the trap number and the error code of sc from
 // the recorded fault. It does nothing when no fault is recorded or when the
-// signal does not come from a fault. It clears the recorded access.
+// signal does not come from a fault. It clears the recorded fault.
 func (c *Context64) setFaultInSignalContext(sc *SignalContext64, info *linux.SignalInfo) {
-	at, ok := pendingFaultAccess.Delete(c)
-	if !ok || !at.Any() || (info.Signo != int32(linux.SIGSEGV) && info.Signo != int32(linux.SIGBUS)) {
+	fault, ok := pendingFaultAccess.Delete(c)
+	if !ok || !fault.access.Any() || (info.Signo != int32(linux.SIGSEGV) && info.Signo != int32(linux.SIGBUS)) {
 		return
 	}
 	sc.Trapno = x86TrapPageFault
-	// Only SIGSEGV with SEGV_ACCERR has a mapped page. A SIGBUS fault, such as
-	// a read past the end of a file, finds no page.
-	sc.Err = pageFaultErrorCode(at, info.Signo == int32(linux.SIGSEGV) && info.Code == segvAccerr)
+	// Only a fault on a mapped page sets the present bit. A SIGBUS fault,
+	// such as a read past the end of a file, finds no page.
+	sc.Err = pageFaultErrorCode(fault.access, fault.present && info.Signo == int32(linux.SIGSEGV))
 }
 
 // pageFaultErrorCode returns the error code of a page fault from user mode.
