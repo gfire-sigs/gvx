@@ -20,6 +20,7 @@ import (
 	"runtime"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
+	"z.gfire.dev/gvx/pkg/hostsyscall"
 	"z.gfire.dev/gvx/pkg/log"
 )
 
@@ -64,7 +65,8 @@ func msealTrapped() bool {
 // thread blocks by restoring the default action, which kills the child. The
 // child therefore never runs the handler of the Go runtime.
 //
-// As in forkStub, the child must not take locks, allocate, or grow its stack.
+// As in forkStub, the child must not take locks, allocate, or grow its stack,
+// and it makes system calls through hostsyscall.
 //
 //go:norace
 func probeMsealTrap() (bool, error) {
@@ -74,18 +76,23 @@ func probeMsealTrap() (bool, error) {
 	)
 
 	beforeFork()
-	pid, _, errno = unix.RawSyscall(unix.SYS_CLONE, uintptr(unix.SIGCHLD), 0, 0)
+	pid, errno = hostsyscall.RawSyscall(unix.SYS_CLONE, uintptr(unix.SIGCHLD), 0, 0)
 	if errno != 0 {
 		afterFork()
 		return false, errno
 	}
 	if pid == 0 {
 		// A trapped child must not write a core dump.
-		unix.RawSyscall(unix.SYS_PRCTL, unix.PR_SET_DUMPABLE, 0, 0)
+		hostsyscall.RawSyscall(unix.SYS_PRCTL, unix.PR_SET_DUMPABLE, 0, 0)
 		// The filter matches only the system call number. A zero length
 		// seals nothing.
-		unix.RawSyscall(unix.SYS_MSEAL, 0, 0, 0)
-		unix.RawSyscall(unix.SYS_EXIT_GROUP, 0, 0, 0)
+		hostsyscall.RawSyscall(unix.SYS_MSEAL, 0, 0, 0)
+		// The child must never return into the copy of the parent. If a
+		// filter answers exit_group with an error, try exit.
+		for {
+			hostsyscall.RawSyscall(unix.SYS_EXIT_GROUP, 0, 0, 0)
+			hostsyscall.RawSyscall(unix.SYS_EXIT, 0, 0, 0)
+		}
 	}
 	afterFork()
 
