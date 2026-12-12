@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 
+	"z.gfire.dev/gvx/internal/kvspec"
 	"z.gfire.dev/gvx/pkg/gvx"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
@@ -109,20 +110,29 @@ type networkSpec struct {
 // optional link socket path. An empty value selects the NAT default.
 func parseNetworkSpec(v string) (networkSpec, error) {
 	trimmed := strings.TrimSpace(v)
-	head, opts, hasOpts := strings.Cut(trimmed, ",")
-	mode := strings.ToLower(strings.TrimSpace(head))
+	if trimmed == "" {
+		return networkSpec{mode: gvx.NetModeNAT}, nil
+	}
+	fields, err := kvspec.Parse(trimmed)
+	if err != nil {
+		return networkSpec{}, err
+	}
+	if fields[0].HasValue {
+		return networkSpec{}, fmt.Errorf("unknown network %q: use nat (or bridge), wg, none, or link,layer=l3,socket=PATH", trimmed)
+	}
+	mode := strings.ToLower(fields[0].Key)
 	if mode == string(gvx.NetModeLink) {
-		sock, err := parseLinkNetworkOptions(opts, hasOpts)
+		sock, err := parseLinkNetworkOptions(fields[1:])
 		if err != nil {
 			return networkSpec{}, err
 		}
 		return networkSpec{mode: gvx.NetModeLink, linkSocket: sock}, nil
 	}
-	if hasOpts {
+	if len(fields) > 1 {
 		return networkSpec{}, fmt.Errorf("unknown network %q: use nat (or bridge), wg, none, or link,layer=l3,socket=PATH", trimmed)
 	}
 	switch mode {
-	case "", "bridge", "default", string(gvx.NetModeNAT):
+	case "bridge", "default", string(gvx.NetModeNAT):
 		return networkSpec{mode: gvx.NetModeNAT}, nil
 	case string(gvx.NetModeWireGuard), string(gvx.NetModeNone):
 		return networkSpec{mode: gvx.NetworkMode(mode)}, nil
@@ -135,31 +145,26 @@ func parseNetworkSpec(v string) (networkSpec, error) {
 	return networkSpec{}, fmt.Errorf("unknown network %q: use nat (or bridge), wg, none, or link,layer=l3,socket=PATH", mode)
 }
 
-// parseLinkNetworkOptions parses comma-separated key=value options for
+// parseLinkNetworkOptions validates parsed key=value options for
 // -net=link,layer=l3,socket=PATH.
-func parseLinkNetworkOptions(opts string, hasOpts bool) (string, error) {
-	if !hasOpts || strings.TrimSpace(opts) == "" {
+func parseLinkNetworkOptions(fields []kvspec.Field) (string, error) {
+	if len(fields) == 0 {
 		return "", fmt.Errorf("network %q requires options: use link,layer=l3,socket=PATH", gvx.NetModeLink)
 	}
 	var seenLayer, seenSocket bool
 	var socketPath string
-	for part := range strings.SplitSeq(opts, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return "", fmt.Errorf("link network spec contains an empty option")
+	for _, field := range fields {
+		if !field.HasValue {
+			return "", fmt.Errorf("link network option %q must use key=value syntax", field.Key)
 		}
-		k, val, ok := strings.Cut(part, "=")
-		if !ok {
-			return "", fmt.Errorf("link network option %q must use key=value syntax", part)
-		}
-		key := strings.ToLower(strings.TrimSpace(k))
-		val = strings.TrimSpace(val)
+		key := strings.ToLower(field.Key)
 		switch key {
 		case "layer":
 			if seenLayer {
 				return "", fmt.Errorf("duplicate link network option %q", key)
 			}
 			seenLayer = true
+			val := strings.TrimSpace(field.Value)
 			switch strings.ToLower(val) {
 			case "l3":
 			case "l2":
@@ -174,10 +179,10 @@ func parseLinkNetworkOptions(opts string, hasOpts bool) (string, error) {
 				return "", fmt.Errorf("duplicate link network option %q", key)
 			}
 			seenSocket = true
-			if val == "" {
+			if strings.TrimSpace(field.Value) == "" {
 				return "", fmt.Errorf("link network option %q must not be empty", key)
 			}
-			socketPath = val
+			socketPath = field.Value
 		default:
 			return "", fmt.Errorf("unknown link network option %q", key)
 		}

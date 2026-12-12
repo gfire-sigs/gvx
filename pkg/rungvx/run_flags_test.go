@@ -238,6 +238,10 @@ func TestParseLinkNetworkSpec(t *testing.T) {
 	}{
 		{"link,layer=l3,socket=/tmp/link.sock", "/tmp/link.sock"},
 		{"LINK, socket=/tmp/a.sock , LAYER=L3", "/tmp/a.sock"},
+		{`link,layer=l3,socket="/tmp/a,b/link.sock"`, "/tmp/a,b/link.sock"},
+		{`link,layer=l3,socket='/tmp/a, b/link.sock'`, "/tmp/a, b/link.sock"},
+		{`link,layer=l3,"socket=/tmp/c,d/link.sock"`, "/tmp/c,d/link.sock"},
+		{`link,layer=l3,socket=C:\dir\link.sock`, `C:\dir\link.sock`},
 	} {
 		spec, err := parseNetworkSpec(tc.in)
 		if err != nil {
@@ -253,7 +257,7 @@ func TestParseLinkNetworkSpec(t *testing.T) {
 		want string
 	}{
 		{"link", "requires options"},
-		{"link,", "requires options"},
+		{"link,", "empty field"},
 		{"link,layer=l2,socket=/tmp/a.sock", `layer "l2" is not yet supported`},
 		{"link,layer=l4,socket=/tmp/a.sock", `unsupported link network layer "l4"`},
 		{"link,layer=,socket=/tmp/a.sock", `option "layer" must not be empty`},
@@ -265,7 +269,8 @@ func TestParseLinkNetworkSpec(t *testing.T) {
 		{"link,layer=l3,socket=/tmp/a.sock,socket=/tmp/b.sock", `duplicate link network option "socket"`},
 		{"link,layer=l3,socket=/tmp/a.sock,mtu=1420", `unknown link network option "mtu"`},
 		{"link,l3,socket=/tmp/a.sock", "must use key=value syntax"},
-		{"link,layer=l3,,socket=/tmp/a.sock", "empty option"},
+		{"link,layer=l3,,socket=/tmp/a.sock", "empty field"},
+		{`link,layer=l3,socket="/tmp/unterminated`, "unterminated"},
 	} {
 		spec, err := parseNetworkSpec(tc.in)
 		if err == nil {
