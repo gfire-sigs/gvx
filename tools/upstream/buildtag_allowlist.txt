@@ -473,6 +473,10 @@ expr pkg/sentry/devices/nvproxy/nvconf/hostdriver_unsafe.go linux && nvproxy
 # Content seam: gates nvproxyFilters via nvproxy_filters_xplat.go, and adds
 # Options.OmitInstrumentation so pkg/gvx omits runsc's wide -race/-msan/-asan rules.
 seam runsc/boot/filter/config/config.go
+# The ext nvproxy extension opens host devices relative to a pinned /dev
+# descriptor and asks devtmpfs for guest device files of the host GPUs only
+# (HostDevDirFD and DeviceFileMinors).
+seam pkg/sentry/devices/nvproxy/nvproxy.go
 
 # Content seam: hashTypeSig hashes interface types with NumMethod and String rather than
 # reflect.Type.Method, keeping cmd/link dead-method elimination active across the binary.

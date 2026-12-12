@@ -19,6 +19,7 @@ package gvx
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -48,6 +49,7 @@ func (s *Sandbox) applyHostLockdownWith(
 	overrideFilter func() error,
 ) (hostlockdown.Status, error) {
 	recvMsgFDs := s.snapshotExtRecvMsgFDs()
+	devices := s.snapshotExtDevices()
 	st, installedBySelf, err := func() (hostlockdown.Status, bool, error) {
 		procLockdownMu.Lock()
 		defer procLockdownMu.Unlock()
@@ -79,7 +81,7 @@ func (s *Sandbox) applyHostLockdownWith(
 		installed := false
 		opts.OnApplied = func() {
 			installed = true
-			recordProcessExtensionLockdown(recvMsgFDs)
+			recordProcessExtensionLockdown(recvMsgFDs, devices)
 		}
 		st, err := applyFn(opts)
 		if err != nil {
@@ -100,6 +102,13 @@ func (s *Sandbox) applyHostLockdownWith(
 			return hostlockdown.Status{}, err
 		}
 	}
+	// Apply returns the status of an earlier lockdown when one is active, so
+	// check the ABI that it actually enforced before granting host devices.
+	weak, err := checkDeviceLockdown(devices, runtime.GOOS, s.cfg.AllowBindAttach, st.LandlockABI, s.cfg.DeviceLandlockV4)
+	if err != nil {
+		return hostlockdown.Status{}, fmt.Errorf("gvx: extension host devices: %w", err)
+	}
+	warnDeviceLandlockV4(s.cfg.Warnings, weak, st.LandlockABI)
 	return st, nil
 }
 
@@ -176,8 +185,10 @@ func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 			// raceRuntimeRules adds the one call that the race runtime needs.
 			OmitInstrumentation: true,
 		}
+		deviceRules := s.extensionDeviceSeccompRules(&opt)
 		rules, denyRules := config.Rules(opt)
 		rules.Merge(raceRuntimeRules())
+		rules.Merge(deviceRules)
 		rules.Merge(embedderRules(s.cfg, hostDirs, len(s.volumes) > 0 || s.rootVolume != nil))
 		if extFDs := s.snapshotExtRecvMsgFDs(); len(extFDs) > 0 {
 			rules.Merge(extensionSeccompRules(extFDs))

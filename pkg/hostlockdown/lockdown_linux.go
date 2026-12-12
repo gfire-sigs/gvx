@@ -49,7 +49,10 @@ func applyOSLockdown(opts Options) (Status, error) {
 	}
 	defer unix.Close(root)
 
-	var mountsReal []string
+	var (
+		mountsReal  []string
+		landlockABI int
+	)
 	if opts.AllowBindAttach {
 		// Prime the cached Landlock probe before seccomp blocks Landlock syscalls.
 		_, _ = probeLandlockABILocked()
@@ -63,7 +66,7 @@ func applyOSLockdown(opts Options) (Status, error) {
 		}
 	} else {
 		var err error
-		mountsReal, err = applyLandlock(opts.Mounts)
+		mountsReal, landlockABI, err = applyLandlock(opts.Mounts)
 		if err != nil {
 			return Status{}, err
 		}
@@ -74,7 +77,7 @@ func applyOSLockdown(opts Options) (Status, error) {
 		return Status{}, fmt.Errorf("hostlockdown: install the syscall filter: %w", err)
 	}
 
-	st := Status{}
+	st := Status{LandlockABI: landlockABI}
 	if err := probeExecBlocked(); err != nil {
 		return st, err
 	}

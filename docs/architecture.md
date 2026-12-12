@@ -115,7 +115,7 @@ The repository builds standalone, embeddable, extension, shim, and Android deliv
 | :--- | :--- | :--- |
 | Standalone CLI (`rungvx`) | `cmd/rungvx`, `pkg/rungvx` | [`cli.md`](cli.md); [`components/rungvx.md`](components/rungvx.md) |
 | Embeddable Go SDK & Control | `pkg/gvx`, `pkg/gvx/{control,shm,tuning,exttest}` | [Section 3.15](#315-sandbox-lifecycle); [`components/sandbox.md`](components/sandbox.md); [`control-protocol.md`](control-protocol.md) |
-| Extension Submodule (`ext/`) | `ext/cmd/rungvx`, `ext/extensions/gpu` | [`components/gpu-extension.md`](components/gpu-extension.md); [`extensions-plan.md`](extensions-plan.md) |
+| Extension Submodule (`ext/`) | `ext/cmd/rungvx`, `ext/extensions/gpu`, `ext/extensions/nvproxy` | [`components/gpu-extension.md`](components/gpu-extension.md); [`components/nvproxy-extension.md`](components/nvproxy-extension.md); [`extensions-plan.md`](extensions-plan.md) |
 | Optional Containerd Control Shim | `cmd/containerd-shim-gvx-v2`, `internal/gvxshim` | [Section 3.10](#310-optional-containerd-control-adapter); [`components/containerd-shim.md`](components/containerd-shim.md) |
 | Android Library (`gvx-android.aar`) | `android/`, `tools/androidprobe` | [`components/android.md`](components/android.md) |
 | Hardware Hypervisor Backends | `pkg/sentry/platform/{whpx,hvf,hvcommon}` | [`components/hypervisors.md`](components/hypervisors.md) |
@@ -519,7 +519,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `kvm` `sharedKVMState`, `globalOnce`, `machinePool`, `deferredMmapEntries`, `sigsysHandlerOnce` | `platform/kvm`, `pkg/gvx` | Upstream Linux KVM keeps process-wide physical-map and machine-pool state; `gvx` tracks deferred `SYS_MMAP` trapping across sandboxes. |
 | `hvf` shared VM (`vmGlobal`) | `platform/hvf` | XNU permits one VM per process; platforms reference-count it with separate page tables. |
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
-| Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), or `CapDebug` logging. |
+| Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `extLockdownDevices`, `hostDevDirFD`, `nvproxy.hostDevDirFDPlusOne`, `nvproxy.cachedHostProbe`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), pinned `/dev` descriptor for extension device grants, or `CapDebug` logging. |
 | Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
 | Per-Sandbox Owned State | Owning Key |

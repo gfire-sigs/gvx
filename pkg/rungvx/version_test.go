@@ -110,7 +110,7 @@ func TestFormatVersionPrintsArchitectureLevelAndBuildOptions(t *testing.T) {
 				"compiler: gc",
 				"buildmode: exe",
 				"trimpath: true",
-				"spi: 1",
+				"spi: 2",
 				"extension gpu: modes=venus,virgl",
 				"",
 			}, "\n"),
@@ -144,7 +144,7 @@ func TestVersionCLIFlagVPrintsVerboseBuildOptions(t *testing.T) {
 			t.Fatalf("executeCLIWithPlugins(%v) = %d, stderr=%q", args, code, stderr.String())
 		}
 		out := stdout.String()
-		for _, want := range []string{"rungvx ", "build options: ", "extensions=gpu", "spi: 1", "extension gpu: modes=venus,virgl"} {
+		for _, want := range []string{"rungvx ", "build options: ", "extensions=gpu", "spi: 2", "extension gpu: modes=venus,virgl"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("output for %v = %q, missing %q", args, out, want)
 			}

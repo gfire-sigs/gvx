@@ -164,7 +164,7 @@ func TestApplyHostLockdownConcurrentExtensionGrants(t *testing.T) {
 		if got := applyCount.Load(); got != 1 {
 			t.Fatalf("hostlockdown install count = %d, want 1", got)
 		}
-		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{77}}) {
+		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{77}}, deviceGrants{}) {
 			t.Fatal("extLockdownRecvMsgFD was poisoned with ungranted FD 77")
 		}
 		extLockdownMu.Lock()
@@ -198,10 +198,10 @@ func TestApplyHostLockdownConcurrentExtensionGrants(t *testing.T) {
 		if _, err := sbExtraFD.applyHostLockdownWith(applyFn, isLockedFn, func() error { return nil }); !errors.Is(err, ErrLockdownActive) {
 			t.Fatalf("second sandbox with ungranted FD 99 err = %v, want ErrLockdownActive", err)
 		}
-		if !extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{42}}) {
+		if !extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{42}}, deviceGrants{}) {
 			t.Fatal("recorded grant for FD 42 was lost")
 		}
-		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{99}}) {
+		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{99}}, deviceGrants{}) {
 			t.Fatal("recorded grant was poisoned with FD 99")
 		}
 	})
@@ -235,7 +235,7 @@ func TestApplyHostLockdownConcurrentExtensionGrants(t *testing.T) {
 		if _, err := sbWithFD.applyHostLockdownWith(applyFn, isLockedFn, func() error { return nil }); !errors.Is(err, ErrLockdownActive) {
 			t.Fatalf("sandbox after external hostlockdown.Apply err = %v, want ErrLockdownActive", err)
 		}
-		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{55}}) {
+		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{55}}, deviceGrants{}) {
 			t.Fatal("external lockdown path poisoned extLockdownRecvMsgFD with FD 55")
 		}
 
@@ -247,7 +247,7 @@ func TestApplyHostLockdownConcurrentExtensionGrants(t *testing.T) {
 		if _, err := sbWithFD.applyHostLockdownWith(racedApply, func() bool { return false }, func() error { return nil }); !errors.Is(err, ErrLockdownActive) {
 			t.Fatalf("sandbox racing direct hostlockdown.Apply err = %v, want ErrLockdownActive", err)
 		}
-		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{55}}) {
+		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{55}}, deviceGrants{}) {
 			t.Fatal("raced external lockdown poisoned extLockdownRecvMsgFD with FD 55")
 		}
 	})
@@ -422,7 +422,7 @@ func TestApplyHostLockdownConcurrentExtensionGrants(t *testing.T) {
 			t.Fatal("extLockdownRecvMsgFD = nil after winning apply")
 		}
 		for i, sp := range specs {
-			satisfied := extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: sp.fds})
+			satisfied := extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: sp.fds}, deviceGrants{})
 			switch {
 			case i == winner:
 				if errs[i] != nil {
@@ -490,7 +490,7 @@ func TestExtensionConcurrentRealLockdownHelper(t *testing.T) {
 		if _, err := sbWithFD.applyHostLockdownWith(hostlockdown.Apply, hostlockdown.IsLockedDown, filter); !errors.Is(err, ErrLockdownActive) {
 			t.Fatalf("second sandbox real applyHostLockdown err = %v, want ErrLockdownActive", err)
 		}
-		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{99}}) {
+		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{99}}, deviceGrants{}) {
 			t.Fatal("extLockdownRecvMsgFD was poisoned after real lockdown")
 		}
 		sbOpen := &Sandbox{
@@ -525,7 +525,7 @@ func TestExtensionConcurrentRealLockdownHelper(t *testing.T) {
 		if errA != nil {
 			t.Fatalf("sandbox without extensions failed under concurrent real lockdown: %v", errA)
 		}
-		hasGrant := extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{99}})
+		hasGrant := extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{99}}, deviceGrants{})
 		if errB == nil && !hasGrant {
 			t.Fatal("sandbox with RecvMsgFD 99 succeeded without FD 99 in recorded process lockdown grants")
 		}
@@ -556,7 +556,7 @@ func TestExtensionConcurrentRealLockdownHelper(t *testing.T) {
 		if err := sb.openExtensions(context.Background()); !errors.Is(err, ErrLockdownActive) {
 			t.Fatalf("openExtensions mid-loop lockdown err = %v, want ErrLockdownActive", err)
 		}
-		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{99}}) {
+		if extensionLockdownGrantSatisfied(ExtensionLockdown{RecvMsgFDs: []int{99}}, deviceGrants{}) {
 			t.Fatal("mid-loop openExtensions poisoned extLockdownRecvMsgFD with FD 99")
 		}
 		_ = sb.Close()

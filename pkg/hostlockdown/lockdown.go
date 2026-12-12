@@ -17,7 +17,7 @@
 // restricted thread token, an Untrusted primary token, a job object, and no
 // win32k. macOS uses a Seatbelt profile and RLIMIT_NPROC=0. Linux uses Landlock
 // LSM path rules and a seccomp system-call allowlist. A host mount is a
-// directory or one regular file.
+// directory, one regular file, or one character device on Linux.
 package hostlockdown
 
 import (
@@ -59,6 +59,12 @@ type HostMount struct {
 	// is not a regular file. Apply accepts a symbolic link to a regular file.
 	// The lockdown does not allow access to the parent directory by path.
 	File bool
+
+	// Device marks Path as one host character device. Only Linux accepts it.
+	// Landlock grants read, write, and, from ABI v5 on, ioctl(2) on the device
+	// and nothing else. Apply refuses the mount when Path is not a character
+	// device or when ReadOnly or File is also set.
+	Device bool
 }
 
 // Options configures the host OS lockdown boundary.
@@ -182,6 +188,12 @@ type Status struct {
 	// outbound traffic.
 	NetworkOutboundBlocked bool
 
+	// LandlockABI is the Landlock ABI version of the ruleset that Apply
+	// enforced on Linux. It is zero when Apply enforced no Landlock ruleset:
+	// on other host OSes, on Android, with Options.AllowBindAttach, and on a
+	// kernel without Landlock when Options.Mounts is empty.
+	LandlockABI int
+
 	SeatbeltProfile string
 }
 
@@ -290,7 +302,8 @@ func pinGOMAXPROCS() {
 
 // validateMounts refuses an empty path and the root of a file system. A root
 // mount would allow every host file. It also refuses a file mount whose path
-// is missing or is not a regular file.
+// is missing or is not a regular file, and a device mount whose path is not a
+// character device or whose host OS is not Linux.
 func validateMounts(mounts []HostMount) error {
 	for i, m := range mounts {
 		if m.Path == "" {
@@ -303,6 +316,12 @@ func validateMounts(mounts []HostMount) error {
 		if filepath.Dir(abs) == abs {
 			return fmt.Errorf("hostlockdown: mount %q is the root of a file system and would allow every host file", m.Path)
 		}
+		if m.Device {
+			if err := validateDeviceMount(m, abs); err != nil {
+				return err
+			}
+			continue
+		}
 		if !m.File {
 			continue
 		}
@@ -313,6 +332,29 @@ func validateMounts(mounts []HostMount) error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("hostlockdown: file mount %q is not a regular file", m.Path)
 		}
+	}
+	return nil
+}
+
+// validateDeviceMount refuses a device mount on a host OS other than Linux,
+// one combined with File or ReadOnly, and one whose path is not a character
+// device.
+func validateDeviceMount(m HostMount, abs string) error {
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("hostlockdown: device mount %q needs Linux", m.Path)
+	}
+	if m.File || m.ReadOnly {
+		return fmt.Errorf("hostlockdown: device mount %q cannot also be a file or read-only mount", m.Path)
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return fmt.Errorf("hostlockdown: stat device mount %q: %w", m.Path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("hostlockdown: device mount %q must not be a symlink", m.Path)
+	}
+	if info.Mode()&os.ModeCharDevice == 0 {
+		return fmt.Errorf("hostlockdown: device mount %q is not a character device", m.Path)
 	}
 	return nil
 }

@@ -163,6 +163,7 @@ type Sandbox struct {
 	boundExts            []boundExtEntry
 	extHelpers           []*HelperProcess
 	extRecvMsgFDs        []int
+	extDevices           deviceGrants
 	extSysfsTopologies   []sys.TopologyAddition
 	extCheckpointBlocked bool
 	extStopTimeout       time.Duration
@@ -505,7 +506,7 @@ func (s *Sandbox) lockdownOptions() hostlockdown.Options {
 	}
 	opts := hostlockdown.Options{
 		CPUQuotaMillis:       s.cfg.Resources.CPUMillis,
-		Mounts:               s.hostMounts(),
+		Mounts:               append(s.hostMounts(), s.extensionDeviceMounts()...),
 		AllowOutboundNet:     s.cfg.NetworkMode == NetModeNAT,
 		PrewarmNetwork:       s.cfg.NetworkMode == NetModeLink,
 		AllowBindAttach:      s.cfg.AllowBindAttach,

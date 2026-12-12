@@ -473,6 +473,12 @@ func (s *Sandbox) mountStandardSubfilesystems(ctx context.Context, sctx gvcontex
 	dataOpts := func(data string) *vfs.MountOptions {
 		return &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: data}}
 	}
+	// Attach extensions once per kernel before mounting /proc, /sys, and
+	// devtmpfs so procfs (e.g. /proc/driver/nvidia/params) and devtmpfs see
+	// devices registered in AttachKernel.
+	if err := s.attachKernelExtensions(ctx, vfsObj); err != nil {
+		return err
+	}
 	if err := mountSubfs("/proc", "proc", dataOpts("")); err != nil {
 		return err
 	}
@@ -483,11 +489,6 @@ func (s *Sandbox) mountStandardSubfilesystems(ctx context.Context, sctx gvcontex
 		}
 	}
 	if err := mountSubfs("/sys", "sysfs", sysOpts); err != nil {
-		return err
-	}
-	// Attach extensions once per kernel immediately before mounting devtmpfs so
-	// character devices registered in AttachKernel appear in /dev on mount.
-	if err := s.attachKernelExtensions(ctx, vfsObj); err != nil {
 		return err
 	}
 	if err := mountSubfs("/dev", "devtmpfs", dataOpts("")); err != nil {

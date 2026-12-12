@@ -38,6 +38,7 @@ Consult [`architecture.md`](architecture.md) for system internals, [`compatibili
   - [4.14 Host NAT Policy](#414-host-nat-policy)
   - [4.15 GPU Extension (`-tags ext_gpu`)](#415-gpu-extension--tags-ext_gpu)
   - [4.16 CPU Profiles (`--cpu-profile`)](#416-cpu-profiles---cpu-profile)
+  - [4.17 NVIDIA GPU Extension (`-tags ext_nvproxy,nvproxy`)](#417-nvidia-gpu-extension--tags-ext_nvproxynvproxy)
 - [5. Images, Registries, and Host DNS](#5-images-registries-and-host-dns)
   - [5.1 Pull Policy](#51-pull-policy)
   - [5.2 Host DNS Servers](#52-host-dns-servers)
@@ -213,6 +214,9 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, Section 4.15). |
 | `-gpu-renderer PATH` | Select the `gvx-gpu-renderer` binary for `-gpu=venus` or `-gpu=virgl` (overrides `GVX_GPU_RENDERER`). |
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
+| `--gpus all` | Pass the host NVIDIA GPUs to the guest through nvproxy (requires a Linux build with `-tags ext_nvproxy,nvproxy` or `-tags ext_all,nvproxy`, Section 4.17). |
+| `--gpu-driver-version VERSION` | Use this supported nvproxy driver version when the host driver is unsupported (overrides `GVX_GPU_DRIVER_VERSION`; requires `--gpus`). |
+| `--gpu-caps LIST` | NVIDIA driver capabilities exposed to the guest, as in `NVIDIA_DRIVER_CAPABILITIES` (default `compute,utility`; requires `--gpus`). |
 | `-arch ARCH` | Legacy alias for selecting guest architecture (defaults to host CPU architecture). |
 | `--cpu-profile PROFILE` | Limit the CPU features that the guest sees: `host` (default), `portable`, `x86-64-v2`, `x86-64-v3`, `armv8.0`, `armv8.1`, or `armv8.2` (Section 4.16). |
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
@@ -456,6 +460,26 @@ The bundle also keeps the guest CPU count, and the count cannot change on restor
 ```sh
 rungvx run --cpu-profile portable --cpus 2 -checkpoint-dir=./ckpt -S ./ckpt.sock alpine:3.20 sh -c "sleep 300"
 ```
+
+### 4.17 NVIDIA GPU Extension (`-tags ext_nvproxy,nvproxy`)
+
+Build `ext/cmd/rungvx` on Linux with `-tags ext_nvproxy,nvproxy` (or `-tags ext_all,nvproxy`) to include `--gpus`, `--gpu-driver-version`, and `--gpu-caps`. The extension passes host NVIDIA GPUs to the guest through the gVisor nvproxy device proxy. The guest needs the user-space NVIDIA libraries that match the host driver version, from the image or a bind mount. Confirm support with `rungvx version -V`, which prints `extension nvproxy: devices=nvidia`. Builds without `-tags nvproxy` or for other host OSes leave the extension out.
+
+```sh
+go -C ext build -tags ext_nvproxy,nvproxy -o rungvx ./cmd/rungvx
+rungvx run --gpus all IMAGE nvidia-smi   # IMAGE carries the user-space libraries of the host driver
+```
+
+| Rule | Behavior |
+| :--- | :--- |
+| **Opt-in per run** | Without `--gpus`, the extension probes no driver, opens no device, adds no lockdown grant, and creates no guest device file. `--gpu-driver-version` and `--gpu-caps` without `--gpus` fail. |
+| **Devices** | `--gpus all` exposes `/dev/nvidiactl`, `/dev/nvidia-uvm`, and each host `/dev/nvidia<N>`; `profiling` adds `/dev/nvidia-uvm-tools`. |
+| **Driver version** | A supported host driver needs no setting. An unsupported one fails and names the closest supported release on the same branch. `--gpu-driver-version` or `GVX_GPU_DRIVER_VERSION` selects a supported version explicitly; nothing is substituted silently, because nvproxy matches the ioctl structures of the driver exactly. |
+| **Capabilities** | `--gpu-caps` takes `compute`, `utility`, `graphics`, `video`, `ngx`, `profiling`, `rdma`, or `all`. The default is `compute,utility`. |
+| **Host lockdown** | Needs Landlock ABI v5 or later (Linux 6.10) for `IOCTL_DEV`. Under lockdown, `rungvx` refuses `--gpus` on older kernels and with `--allow-bind-attach`. `GVX_GPU_ALLOW_LANDLOCK_V4=1` (or `true`) accepts ABI v4 (Linux 6.7 to 6.9) with a warning: opens stay limited to the device paths and host mounts, and ioctl commands to the nvproxy set, but those commands can also reach device nodes that already exist inside a mounted host directory. The Sentry opens the devices relative to one pinned `/dev` descriptor; seccomp allows the nvproxy ioctls for the selected capabilities only. |
+| **Checkpointing** | Refuses `-checkpoint-dir`, `rungvx restore`, and control-socket checkpoints. |
+
+[`components/nvproxy-extension.md`](components/nvproxy-extension.md) maps the extension to its files.
 
 ---
 

@@ -29,6 +29,7 @@ func (s *Sandbox) applyHostLockdownWith(
 	_ func() error,
 ) (hostlockdown.Status, error) {
 	recvMsgFDs := s.snapshotExtRecvMsgFDs()
+	devices := s.snapshotExtDevices()
 	st, installedBySelf, err := func() (hostlockdown.Status, bool, error) {
 		procLockdownMu.Lock()
 		defer procLockdownMu.Unlock()
@@ -37,7 +38,7 @@ func (s *Sandbox) applyHostLockdownWith(
 		installed := false
 		opts.OnApplied = func() {
 			installed = true
-			recordProcessExtensionLockdown(recvMsgFDs)
+			recordProcessExtensionLockdown(recvMsgFDs, devices)
 		}
 		st, err := applyFn(opts)
 		if err != nil {
