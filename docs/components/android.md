@@ -20,7 +20,7 @@ Android packaging spans three layers: NDK compilation into a native library, Jav
 
 `scripts/android/build-sdk.sh` cross-compiles `cmd/rungvx` with the Android NDK (`GOOS=android`, `CGO_ENABLED=1`, `GOARM64=v8.0`, PIE mode) and builds two artifacts:
 
-1. **`gvx-android.aar`** (`minSdkVersion 31`): Bundles `AndroidManifest.xml` (`INTERNET`, `ACCESS_NETWORK_STATE`), `classes.jar` (`dev.gfire.gvx.Gvx`), and `jni/arm64-v8a/librungvx.so`.
+1. **`gvx-android.aar`** (`minSdkVersion 30`): Bundles `AndroidManifest.xml` (`INTERNET`, `ACCESS_NETWORK_STATE`), `classes.jar` (`dev.gfire.gvx.Gvx`), and `jni/arm64-v8a/librungvx.so`. Android 11 (API 30) is the oldest supported release. The app seccomp filter of Android 10 traps `statx`, which `hostfs` and the host file driver call (`pkg/sentry/fsimpl/hostfs/inode_linux.go`, `pkg/sentry/fsimpl/host/host.go`), and earlier releases also trap `membarrier`, which the Sentry calls at startup (`pkg/sentry/hostmm/membarrier.go`).
 2. **`gvx-sample.apk`**: Debug-signed foreground-service demo (`RunService`) aligned with `zipalign -P 16`. Setting `android:extractNativeLibs="true"` extracts `librungvx.so` into the executable `ApplicationInfo.nativeLibraryDir`.
 
 ### 2.2 Java Launcher and DNS Injection (`dev.gfire.gvx.Gvx`)
@@ -58,6 +58,7 @@ Consult [`../compatibility.md`](../compatibility.md) and [`../cli.md`](../cli.md
 - **32 phantom-process ceiling**: Android 12+ terminates child processes when total app children exceed 32. Keep concurrent guest processes below 10 or disable child restrictions.
 - **Background CPU throttling**: Android kills background app child processes consuming sustained CPU; run long workloads from a foreground service.
 - **SELinux hard-link restriction**: `linkat` fails with `EACCES` on app-data files under `hostfs`; use `ext4lite` volumes (`-v data:/data`) for hard links.
+- **`hostfs` needs `statx`**: `hostfs` calls `statx` without a fallback, and Linux added it in 4.11, so host bind mounts fail with `ENOSYS` on older kernels. Some devices that upgraded to Android 11 or 12 still run a 4.4 or 4.9 kernel.
 - **Landlock unavailable under Zygote**: `Status.UnboundFileOpenBlocked` stays false when attaching host bind mounts on Android (`ext4lite`-only runs keep it true).
 
 ---
