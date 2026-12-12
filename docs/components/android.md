@@ -20,7 +20,7 @@ Android packaging spans three layers: NDK compilation into a native library, Jav
 
 `scripts/android/build-sdk.sh` cross-compiles `cmd/rungvx` with the Android NDK (`GOOS=android`, `CGO_ENABLED=1`, `GOARM64=v8.0`, PIE mode) and builds two artifacts:
 
-1. **`gvx-android.aar`** (`minSdkVersion 31`): Bundles `AndroidManifest.xml` (`INTERNET`, `ACCESS_NETWORK_STATE`), `classes.jar` (`dev.gfire.gvx.Gvx`), and `jni/arm64-v8a/librungvx.so`.
+1. **`gvx-android.aar`** (`minSdkVersion 29`): Bundles `AndroidManifest.xml` (`INTERNET`, `ACCESS_NETWORK_STATE`), `classes.jar` (`dev.gfire.gvx.Gvx`), and `jni/arm64-v8a/librungvx.so`. Android 10 (API 29) is the oldest supported release, because the app seccomp filter of earlier releases traps `membarrier`, which the Sentry calls at startup (`pkg/sentry/hostmm/membarrier.go`).
 2. **`gvx-sample.apk`**: Debug-signed foreground-service demo (`RunService`) aligned with `zipalign -P 16`. Setting `android:extractNativeLibs="true"` extracts `librungvx.so` into the executable `ApplicationInfo.nativeLibraryDir`.
 
 ### 2.2 Java Launcher and DNS Injection (`dev.gfire.gvx.Gvx`)

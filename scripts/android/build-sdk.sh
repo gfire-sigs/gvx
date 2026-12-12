@@ -25,7 +25,7 @@ cp "$work/lib/$android_abi/librungvx.so" "$work/aar/jni/$android_abi/"
 cat >"$work/aar/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.gfire.gvx">
-    <uses-sdk android:minSdkVersion="31" />
+    <uses-sdk android:minSdkVersion="29" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 </manifest>

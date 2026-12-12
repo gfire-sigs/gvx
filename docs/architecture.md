@@ -105,7 +105,7 @@ Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and
 | `darwin/amd64` | None | None | None | Unsupported. |
 | `linux/amd64` | Upstream `systrap` | Opt-in `kvm` (4 KiB, `--backend=kvm`) | 4 KiB page | Official target; full CI `e2e/`, KVM, and POSIX suites. |
 | `linux/arm64` | Upstream `systrap` (4 KiB or 16 KiB sub-blocks) | Opt-in `kvm` (4 KiB, `--backend=kvm`) | 4 KiB or 16 KiB page | Official target; 4 KiB native and 16 KiB QEMU CI. |
-| `android/arm64` | Upstream `systrap` (`MFD_EXEC`) | None (lacks `/dev/kvm`) | 4 KiB or 16 KiB page | Packaged as `librungvx.so` in `gvx-android.aar` (`minSdkVersion 31`). |
+| `android/arm64` | Upstream `systrap` (`MFD_EXEC`) | None (lacks `/dev/kvm`) | 4 KiB or 16 KiB page | Packaged as `librungvx.so` in `gvx-android.aar` (`minSdkVersion 29`). |
 
 ### 1.2 Deliverables and Feature Map
 
@@ -571,7 +571,7 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ### 3.14 Android Host Runtime and Packaging
 
-`scripts/android/build-sdk.sh` compiles `cmd/rungvx` (`GOOS=android`, `CGO_ENABLED=1`) into `jni/arm64-v8a/librungvx.so` inside `gvx-android.aar` (`minSdkVersion 31`) so PackageManager extracts it under `apk_data_file`. `dev.gfire.gvx.Gvx` passes app-private `HOME`/`TMPDIR` and active `--host-dns` servers, while `android/sample` runs inside a `specialUse` foreground service. Consult [`components/android.md`](components/android.md) for `MFD_EXEC`, 16 KiB sub-blocks, and the 32-process ceiling.
+`scripts/android/build-sdk.sh` compiles `cmd/rungvx` (`GOOS=android`, `CGO_ENABLED=1`) into `jni/arm64-v8a/librungvx.so` inside `gvx-android.aar` (`minSdkVersion 29`) so PackageManager extracts it under `apk_data_file`. `dev.gfire.gvx.Gvx` passes app-private `HOME`/`TMPDIR` and active `--host-dns` servers, while `android/sample` runs inside a `specialUse` foreground service. Consult [`components/android.md`](components/android.md) for `MFD_EXEC`, 16 KiB sub-blocks, and the 32-process ceiling.
 
 ### 3.15 Sandbox Lifecycle
 

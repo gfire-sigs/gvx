@@ -2,7 +2,7 @@
 <!-- Sample app of GVXIP-006: runs one rungvx command in a foreground service. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.gfire.gvx.sample">
-    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36" />
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
