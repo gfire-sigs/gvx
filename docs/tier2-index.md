@@ -11,9 +11,6 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 
 | File | Summary |
 | :--- | :--- |
-| `gvisor/pkg/sentry/platform/platforms/platforms_darwin.go` | This file makes the platforms package buildable on Darwin. |
-| `gvisor/pkg/sighandling/sighandling_darwin.go` | IgnoreChildStop sets the SA_NOCLDSTOP flag, causing child processes to not generate SIGCHLD when they stop. |
-| `gvisor/pkg/syserr/host_darwin.go` | No file comment. |
 | `pkg/abi/abi_darwin.go` | Host specifies the guest ABI target on macOS hosts. |
 | `pkg/abi/abi_windows.go` | Host specifies the guest ABI target on Windows hosts. |
 | `pkg/abi/linux/ioctl_tun_xplat.go` | Additional /dev/net/tun ioctl numbers, flags, and offload bits from uapi/linux/if_tun.h. |
