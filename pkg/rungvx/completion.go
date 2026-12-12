@@ -150,7 +150,7 @@ _rungvx_completions() {
                     return 0
                     ;;
                 --net|-net)
-                    COMPREPLY=( $(compgen -W "nat wg none" -- "${cur}") )
+                    COMPREPLY=( $(compgen -W "nat wg none link" -- "${cur}") )
                     return 0
                     ;;
                 --control-policy)
@@ -352,7 +352,7 @@ _rungv() {
                 '--control-token-file[Control token file path]:file:_files' \
                 '--allow-volume-attach[Allow POSIX SCM_RIGHTS volume attachment under lockdown]' \
                 '--allow-bind-attach[Allow hostfs bind attachment under lockdown (skips Linux Landlock for all binds)]' \
-                '--net[Network mode]:mode:(nat wg none)' \
+                '--net[Network mode]:mode:(nat wg none link)' \
                 '--net-tx-bps[Limit NAT traffic from guest to host]:bps:' \
                 '--net-rx-bps[Limit NAT traffic from host to guest]:bps:' \
                 '--nat-policy-file[Read host NAT firewall policy]:file:_files' \

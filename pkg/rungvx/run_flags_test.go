@@ -15,12 +15,18 @@
 package rungvx
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/gvx"
 )
@@ -163,7 +169,7 @@ func TestRunFlagsRejectUnsupportedAndInvalidInput(t *testing.T) {
 		{"windows image platform", []string{"--platform", "windows/amd64", "-image=x"}, "image platform"},
 		{"host network", []string{"--network", "host", "-image=x"}, "--auto-publish"},
 		{"container network", []string{"--network", "container:db", "-image=x"}, "own network stack"},
-		{"unknown network", []string{"--network", "mynet", "-image=x"}, "nat (or bridge), wg, or none"},
+		{"unknown network", []string{"--network", "mynet", "-image=x"}, "nat (or bridge), wg, none, or link,layer=l3,socket=PATH"},
 		{"small memory", []string{"-m", "1m", "-image=x"}, "-m"},
 		{"bad cpus", []string{"--cpus", "abc", "-image=x"}, "--cpus"},
 		{"unknown CPU profile", []string{"--cpu-profile", "pentium", "-image=x"}, "--cpu-profile"},
@@ -194,9 +200,9 @@ func TestNetworkForAcceptsOnlyCLIModes(t *testing.T) {
 		{"wg", gvx.NetModeWireGuard},
 		{"NONE", gvx.NetModeNone},
 	} {
-		got, err := networkFor(tc.in)
-		if err != nil || got != tc.want {
-			t.Errorf("networkFor(%q) = (%q, %v), want %q", tc.in, got, err, tc.want)
+		got, err := parseNetworkSpec(tc.in)
+		if err != nil || got.mode != tc.want {
+			t.Errorf("parseNetworkSpec(%q) = (%+v, %v), want mode %q", tc.in, got, err, tc.want)
 		}
 	}
 	for _, tc := range []struct {
@@ -207,12 +213,14 @@ func TestNetworkForAcceptsOnlyCLIModes(t *testing.T) {
 		{"host", []string{"own network stack", "--auto-publish", "or -p", "host.docker.internal"}, ""},
 		{"container", []string{"own network stack"}, "host.docker.internal"},
 		{"container:db", []string{"own network stack"}, "host.docker.internal"},
-		{"mynet", []string{"nat (or bridge), wg, or none"}, ""},
-		{"link", []string{"nat (or bridge), wg, or none"}, ""},
+		{"mynet", []string{"nat (or bridge), wg, none, or link,layer=l3,socket=PATH"}, ""},
+		{"link", []string{"requires options", "link,layer=l3,socket=PATH"}, ""},
+		{"nat,layer=l3", []string{`unknown nat network option "layer"`}, ""},
+		{"none,isolate-lan", []string{`network "none" does not accept options`}, ""},
 	} {
-		got, err := networkFor(tc.in)
+		got, err := parseNetworkSpec(tc.in)
 		if err == nil {
-			t.Errorf("networkFor(%q) = %q, want an error", tc.in, got)
+			t.Errorf("parseNetworkSpec(%q) = %+v, want an error", tc.in, got)
 			continue
 		}
 		for _, w := range tc.want {
@@ -223,6 +231,426 @@ func TestNetworkForAcceptsOnlyCLIModes(t *testing.T) {
 		if tc.mustOmit != "" && strings.Contains(err.Error(), tc.mustOmit) {
 			t.Errorf("networkFor(%q) error %q mentions %q", tc.in, err, tc.mustOmit)
 		}
+	}
+}
+
+func TestParseLinkNetworkSpec(t *testing.T) {
+	for _, tc := range []struct {
+		in       string
+		wantSock string
+	}{
+		{"link,layer=l3,socket=/tmp/link.sock", "/tmp/link.sock"},
+		{"LINK, socket=/tmp/a.sock , LAYER=L3", "/tmp/a.sock"},
+		{`link,layer=l3,socket="/tmp/a,b/link.sock"`, "/tmp/a,b/link.sock"},
+		{`link,layer=l3,socket='/tmp/a, b/link.sock'`, "/tmp/a, b/link.sock"},
+		{`link,layer=l3,"socket=/tmp/c,d/link.sock"`, "/tmp/c,d/link.sock"},
+		{`link,layer=l3,socket=C:\dir\link.sock`, `C:\dir\link.sock`},
+	} {
+		spec, err := parseNetworkSpec(tc.in)
+		if err != nil {
+			t.Fatalf("parseNetworkSpec(%q) error: %v", tc.in, err)
+		}
+		if spec.mode != gvx.NetModeLink || spec.linkSocket != tc.wantSock {
+			t.Errorf("parseNetworkSpec(%q) = %+v, want mode=%q socket=%q", tc.in, spec, gvx.NetModeLink, tc.wantSock)
+		}
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"link", "requires options"},
+		{"link,", "empty field"},
+		{"link,layer=l2,socket=/tmp/a.sock", `layer "l2" is not yet supported`},
+		{"link,layer=l4,socket=/tmp/a.sock", `unsupported link network layer "l4"`},
+		{"link,layer=,socket=/tmp/a.sock", `option "layer" must not be empty`},
+		{"link,socket=/tmp/a.sock", "requires layer=l3"},
+		{"link,layer=l3", "requires socket=PATH"},
+		{"link,layer=l3,socket=", `option "socket" must not be empty`},
+		{"link,layer=l3,socket=   ", `option "socket" must not be empty`},
+		{"link,layer=l3,socket=/tmp/a.sock,layer=l3", `duplicate link network option "layer"`},
+		{"link,layer=l3,socket=/tmp/a.sock,socket=/tmp/b.sock", `duplicate link network option "socket"`},
+		{"link,layer=l3,socket=/tmp/a.sock,mtu=1420", `unknown link network option "mtu"`},
+		{"link,l3,socket=/tmp/a.sock", "must use key=value syntax"},
+		{"link,layer=l3,,socket=/tmp/a.sock", "empty field"},
+		{`link,layer=l3,socket="/tmp/unterminated`, "unterminated"},
+	} {
+		spec, err := parseNetworkSpec(tc.in)
+		if err == nil {
+			t.Errorf("parseNetworkSpec(%q) = %+v, want error mentioning %q", tc.in, spec, tc.want)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("parseNetworkSpec(%q) error = %q, want %q", tc.in, err, tc.want)
+		}
+	}
+}
+
+func TestParseNATAndWireGuardNetworkSpecs(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want networkSpec
+	}{
+		{
+			in: "nat,isolate-lan",
+			want: networkSpec{
+				mode:          gvx.NetModeNAT,
+				isolateLAN:    true,
+				isolateLANSet: true,
+			},
+		},
+		{
+			in: "nat,isolate-lan=false",
+			want: networkSpec{
+				mode:          gvx.NetModeNAT,
+				isolateLAN:    false,
+				isolateLANSet: true,
+			},
+		},
+		{
+			in: `bridge,isolate-lan=true,policy="/tmp/a,b/policy.yaml",tx-bps=2000000,rx-bps=8000000`,
+			want: networkSpec{
+				mode:          gvx.NetModeNAT,
+				isolateLAN:    true,
+				isolateLANSet: true,
+				natPolicyFile: "/tmp/a,b/policy.yaml",
+				txBPS:         2000000,
+				txBPSSet:      true,
+				rxBPS:         8000000,
+				rxBPSSet:      true,
+			},
+		},
+		{
+			in: `default,policy=C:\dir\policy.json,tx-bps=0`,
+			want: networkSpec{
+				mode:          gvx.NetModeNAT,
+				natPolicyFile: `C:\dir\policy.json`,
+				txBPS:         0,
+				txBPSSet:      true,
+			},
+		},
+		{
+			in: "wg,conf=/etc/gvx/wg0.conf",
+			want: networkSpec{
+				mode:   gvx.NetModeWireGuard,
+				wgConf: "/etc/gvx/wg0.conf",
+			},
+		},
+		{
+			in: `wg,conf="/tmp/a, b/wg0.conf"`,
+			want: networkSpec{
+				mode:   gvx.NetModeWireGuard,
+				wgConf: "/tmp/a, b/wg0.conf",
+			},
+		},
+	} {
+		got, err := parseNetworkSpec(tc.in)
+		if err != nil {
+			t.Fatalf("parseNetworkSpec(%q) error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Errorf("parseNetworkSpec(%q) = %+v, want %+v", tc.in, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"nat,isolate-lan=", `option "isolate-lan" must not be empty`},
+		{"nat,isolate-lan=maybe", `invalid nat network option isolate-lan="maybe"`},
+		{"nat,isolate-lan,isolate-lan=false", `duplicate nat network option "isolate-lan"`},
+		{"nat,policy", `option "policy" must use key=value syntax`},
+		{"nat,policy=", `option "policy" must not be empty`},
+		{"nat,policy=/a.json,policy=/b.json", `duplicate nat network option "policy"`},
+		{"nat,tx-bps", `option "tx-bps" must use key=value syntax`},
+		{"nat,tx-bps=", `option "tx-bps" must not be empty`},
+		{"nat,tx-bps=-1", `invalid nat network option tx-bps="-1"`},
+		{"nat,rx-bps=abc", `invalid nat network option rx-bps="abc"`},
+		{"nat,tx-bps=1,tx-bps=2", `duplicate nat network option "tx-bps"`},
+		{"nat,rx-bps=1,rx-bps=2", `duplicate nat network option "rx-bps"`},
+		{"nat,unknown=1", `unknown nat network option "unknown"`},
+		{"wg,conf", `option "conf" must use key=value syntax`},
+		{"wg,conf=", `option "conf" must not be empty`},
+		{"wg,conf=/a.conf,conf=/b.conf", `duplicate wg network option "conf"`},
+		{"wg,mtu=1420", `unknown wg network option "mtu"`},
+	} {
+		got, err := parseNetworkSpec(tc.in)
+		if err == nil {
+			t.Errorf("parseNetworkSpec(%q) = %+v, want error mentioning %q", tc.in, got, tc.want)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("parseNetworkSpec(%q) error = %q, want %q", tc.in, err, tc.want)
+		}
+	}
+}
+
+func TestRunAndRestoreStructuredNetworkOptionsAndDeprecations(t *testing.T) {
+	policyFile := filepath.Join(t.TempDir(), "p,1.json")
+	if err := os.WriteFile(policyFile, []byte(testNATPolicy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Structured -net=nat,... sets all NAT options without emitting deprecation warnings.
+	natArg := `nat,isolate-lan,policy="` + policyFile + `",tx-bps=2000000,rx-bps=8000000`
+	rc, code, done, stderr := parse(t, "-net="+natArg, "-image=x")
+	if done || code != 0 {
+		t.Fatalf("parse -net=%s: code=%d, done=%t, stderr=%q", natArg, code, done, stderr)
+	}
+	if stderr != "" {
+		t.Errorf("structured -net=nat emitted unexpected stderr: %q", stderr)
+	}
+	if rc.cfg.NetworkMode != gvx.NetModeNAT || !rc.cfg.IsolateLAN || rc.cfg.NetworkPolicy == nil ||
+		rc.cfg.NetworkBandwidth.TXBPS != 2000000 || rc.cfg.NetworkBandwidth.RXBPS != 8000000 {
+		t.Errorf("unexpected NAT config: mode=%q isolateLAN=%v policy=%v bw=%+v",
+			rc.cfg.NetworkMode, rc.cfg.IsolateLAN, rc.cfg.NetworkPolicy != nil, rc.cfg.NetworkBandwidth)
+	}
+
+	// Structured -net=wg,conf=... works on restore without emitting deprecation warnings.
+	var restoreErr bytes.Buffer
+	rrc, code, done := parseRestoreArgs([]string{"-checkpoint-dir", t.TempDir(), `-net=wg,conf="/tmp/a,b/wg0.conf"`}, nil, io.Discard, &restoreErr)
+	if done || code != 0 {
+		t.Fatalf("parseRestoreArgs -net=wg,conf: code=%d, done=%t, stderr=%q", code, done, restoreErr.String())
+	}
+	if restoreErr.String() != "" {
+		t.Errorf("structured -net=wg,conf emitted unexpected stderr: %q", restoreErr.String())
+	}
+	if rrc.cfg.NetworkMode != gvx.NetModeWireGuard || rrc.cfg.WireGuardConfigPath != "/tmp/a,b/wg0.conf" {
+		t.Errorf("restore wg config = (mode=%q, path=%q)", rrc.cfg.NetworkMode, rrc.cfg.WireGuardConfigPath)
+	}
+
+	// Combining structured -net options with legacy flags is rejected.
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"policy conflict", []string{`-net=nat,policy="` + policyFile + `"`, "--nat-policy-file", policyFile, "-image=x"}, "cannot be combined"},
+		{"tx-bps conflict", []string{"-net=nat,tx-bps=100", "--net-tx-bps=200", "-image=x"}, "cannot be combined"},
+		{"rx-bps conflict", []string{"-net=nat,rx-bps=100", "--net-rx-bps=200", "-image=x"}, "cannot be combined"},
+		{"isolate-lan conflict", []string{"-net=nat,isolate-lan", "-isolate-lan", "-image=x"}, "cannot be combined"},
+		{"wg-conf conflict", []string{"-net=wg,conf=/a.conf", "-wg-conf=/b.conf", "-image=x"}, "cannot be combined"},
+		{"wg-config conflict", []string{"-net=wg,conf=/a.conf", "-wg-config=/b.conf", "-image=x"}, "cannot be combined"},
+		{"wg-conf and wg-config conflict", []string{"-net=wg", "-wg-conf=/a.conf", "-wg-config=/b.conf", "-image=x"}, "cannot be combined"},
+	} {
+		if _, code, done, errStr := parse(t, tc.args...); !done || code != 2 || !strings.Contains(errStr, tc.want) {
+			t.Errorf("%s: code=%d, done=%t, stderr=%q, want code 2 mentioning %q", tc.name, code, done, errStr, tc.want)
+		}
+	}
+
+	// Legacy flags emit deprecation warnings on stderr for both run and restore.
+	for _, tc := range []struct {
+		name            string
+		flagArgs        []string
+		wantFlag        string
+		wantReplacement string
+	}{
+		{"wg-conf", []string{"-net=wg", "-wg-conf=/tmp/wg.conf"}, "-wg-conf", "-net=wg,conf=FILE"},
+		{"wg-config", []string{"-net=wg", "-wg-config=/tmp/wg.conf"}, "-wg-config", "-net=wg,conf=FILE"},
+		{"isolate-lan", []string{"-isolate-lan"}, "-isolate-lan", "-net=nat,isolate-lan"},
+		{"nat-policy-file", []string{"--nat-policy-file", policyFile}, "--nat-policy-file", "-net=nat,policy=FILE"},
+		{"net-tx-bps", []string{"--net-tx-bps=1000"}, "--net-tx-bps", "-net=nat,tx-bps=N"},
+		{"net-rx-bps", []string{"--net-rx-bps=2000"}, "--net-rx-bps", "-net=nat,rx-bps=N"},
+	} {
+		t.Run("run/"+tc.name, func(t *testing.T) {
+			args := append(append([]string(nil), tc.flagArgs...), "-image=x")
+			_, code, done, errStr := parse(t, args...)
+			if done || code != 0 {
+				t.Fatalf("parse %v failed: code=%d, done=%t, stderr=%q", args, code, done, errStr)
+			}
+			if !strings.Contains(errStr, tc.wantFlag) || !strings.Contains(errStr, "deprecated and may be removed in a future release") || !strings.Contains(errStr, tc.wantReplacement) {
+				t.Errorf("stderr = %q, want deprecation warning for %s pointing to %s", errStr, tc.wantFlag, tc.wantReplacement)
+			}
+		})
+		t.Run("restore/"+tc.name, func(t *testing.T) {
+			args := append([]string{"-checkpoint-dir", t.TempDir()}, tc.flagArgs...)
+			var errBuf bytes.Buffer
+			_, code, done := parseRestoreArgs(args, nil, io.Discard, &errBuf)
+			if done || code != 0 {
+				t.Fatalf("parseRestoreArgs %v failed: code=%d, done=%t, stderr=%q", args, code, done, errBuf.String())
+			}
+			errStr := errBuf.String()
+			if !strings.Contains(errStr, tc.wantFlag) || !strings.Contains(errStr, "deprecated and may be removed in a future release") || !strings.Contains(errStr, tc.wantReplacement) {
+				t.Errorf("stderr = %q, want deprecation warning for %s pointing to %s", errStr, tc.wantFlag, tc.wantReplacement)
+			}
+		})
+	}
+	// Post-buildBaseConfig usage errors must not emit deprecation warnings.
+	if _, code, done, errStr := parse(t, "-isolate-lan", "--control", "-image=x"); !done || code != 2 || strings.Contains(errStr, "deprecated") {
+		t.Errorf("post-error parse = (code=%d, done=%t, stderr=%q), want code 2 without deprecation warning", code, done, errStr)
+	}
+
+	// rungvx update keeps --isolate-lan, --net-tx-bps, and --net-rx-bps non-deprecated.
+	res := runCLIArgs(t, nil, "update", "--help")
+	if res.code != 0 || strings.Contains(strings.ToLower(res.stderr), "deprecated") {
+		t.Errorf("rungvx update --help = (code=%d, stderr=%q), want non-deprecated help", res.code, res.stderr)
+	}
+}
+
+func TestRunAndRestoreFlagsLinkNetwork(t *testing.T) {
+	sock := filepath.Join(shortSocketDir(t), "link.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("net.Listen(%q): %v", sock, err)
+	}
+	accepted := make(chan net.Conn, 4)
+	var acceptWG sync.WaitGroup
+	acceptWG.Add(1)
+	go func() {
+		defer acceptWG.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		acceptWG.Wait()
+		for {
+			select {
+			case c := <-accepted:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	}()
+	netArg := "link,layer=l3,socket=" + sock
+	rc, code, done, stderr := parse(t, "--network", netArg, "-image=x")
+	if done || code != 0 {
+		t.Fatalf("parse --network=%s: code=%d, done=%t, stderr=%q", netArg, code, done, stderr)
+	}
+	if rc.cfg.NetworkMode != gvx.NetModeLink {
+		t.Errorf("NetworkMode = %q, want %q", rc.cfg.NetworkMode, gvx.NetModeLink)
+	}
+	if rc.linkSocket != sock {
+		t.Errorf("linkSocket = %q, want %q", rc.linkSocket, sock)
+	}
+	if rc.cfg.LinkConn != nil {
+		_ = rc.cfg.LinkConn.Close()
+		t.Fatal("parseRunArgs dialed LinkConn during flag parsing; want nil until sandbox startup")
+	}
+
+	// Restore shares the flag parser and rejects NAT-only options with link mode.
+	ckptDir := t.TempDir()
+	var restoreErr bytes.Buffer
+	rrc, code, done := parseRestoreArgs([]string{"-checkpoint-dir", ckptDir, "-net=" + netArg}, nil, io.Discard, &restoreErr)
+	if done || code != 0 {
+		t.Fatalf("parseRestoreArgs -net=%s: code=%d, done=%t, stderr=%q", netArg, code, done, restoreErr.String())
+	}
+	if rrc.cfg.NetworkMode != gvx.NetModeLink || rrc.linkSocket != sock || rrc.cfg.LinkConn != nil {
+		t.Errorf("restore parsed = (mode=%q, linkSocket=%q, LinkConn=%v), want (%q, %q, nil)",
+			rrc.cfg.NetworkMode, rrc.linkSocket, rrc.cfg.LinkConn, gvx.NetModeLink, sock)
+	}
+
+	policyFile := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(policyFile, []byte(`{"default_action":"allow"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"run with bandwidth", []string{"-net=" + netArg, "--net-tx-bps=100", "-image=x"}, "require -net=nat"},
+		{"run with nat policy", []string{"-net=" + netArg, "--nat-policy-file", policyFile, "-image=x"}, "requires -net=nat"},
+		{"run with isolate-lan", []string{"-net=" + netArg, "-isolate-lan", "-image=x"}, "cannot be used with -net=link"},
+		{"run with wg-conf", []string{"-net=" + netArg, "-wg-conf=/tmp/wg.conf", "-image=x"}, "cannot be used with -net=link"},
+		{"run with control without name", []string{"-net=" + netArg, "--control", "-image=x"}, "--control requires --name"},
+	} {
+		if _, code, done, errStr := parse(t, tc.args...); !done || code != 2 || !strings.Contains(errStr, tc.want) {
+			t.Errorf("%s: code=%d, done=%t, stderr=%q, want code 2 mentioning %q", tc.name, code, done, errStr, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"restore with nat policy", []string{"-checkpoint-dir", ckptDir, "-net=" + netArg, "--nat-policy-file", policyFile}, "requires -net=nat"},
+		{"restore with bandwidth", []string{"-checkpoint-dir", ckptDir, "-net=" + netArg, "--net-tx-bps=100"}, "require -net=nat"},
+		{"restore with isolate-lan", []string{"-checkpoint-dir", ckptDir, "-net=" + netArg, "-isolate-lan"}, "cannot be used with -net=link"},
+		{"restore with wg-conf", []string{"-checkpoint-dir", ckptDir, "-net=" + netArg, "-wg-conf=/tmp/wg.conf"}, "cannot be used with -net=link"},
+	} {
+		var errBuf bytes.Buffer
+		if _, code, done := parseRestoreArgs(tc.args, nil, io.Discard, &errBuf); !done || code != 2 || !strings.Contains(errBuf.String(), tc.want) {
+			t.Errorf("%s: code=%d, done=%t, stderr=%q, want code 2 mentioning %q", tc.name, code, done, errBuf.String(), tc.want)
+		}
+	}
+
+	// None of the parse-time operations above should have connected to the listener.
+	select {
+	case c := <-accepted:
+		_ = c.Close()
+		t.Fatal("flag parsing or validation unexpectedly dialed the link socket")
+	default:
+	}
+
+	// dialLinkSocket dials when invoked at startup.
+	var dialErr bytes.Buffer
+	if !dialLinkSocket(t.Context(), &rc.cfg, rc.linkSocket, "rungvx run", &dialErr) {
+		t.Fatalf("dialLinkSocket failed: %s", dialErr.String())
+	}
+	if rc.cfg.LinkConn == nil {
+		t.Fatal("LinkConn = nil after dialLinkSocket")
+	}
+	_ = rc.cfg.LinkConn.Close()
+	if peer := <-accepted; peer != nil {
+		_ = peer.Close()
+	}
+
+	// Missing socket fails at startup with exit code 1.
+	missingArg := "link,layer=l3,socket=" + filepath.Join(filepath.Dir(sock), "missing.sock")
+	ctrlSock := filepath.Join(shortSocketDir(t), "ctrl.sock")
+	var runErr bytes.Buffer
+	if code := runSubcommand(t.Context(), []string{"-S", ctrlSock, "-net=" + missingArg, "-image=x"}, nil, io.Discard, &runErr); code != 1 || !strings.Contains(runErr.String(), "dial link socket:") {
+		t.Errorf("runSubcommand missing socket = (code=%d, stderr=%q), want code 1 with dial link socket error", code, runErr.String())
+	}
+	if _, err := os.Stat(ctrlSock); !os.IsNotExist(err) {
+		t.Errorf("control socket %q still exists after link dial failure (stat err=%v)", ctrlSock, err)
+	}
+	var restoreRunErr bytes.Buffer
+	if code := restoreSubcommand(t.Context(), []string{"-S", ctrlSock, "-checkpoint-dir", ckptDir, "-net=" + missingArg}, nil, io.Discard, &restoreRunErr); code != 1 || !strings.Contains(restoreRunErr.String(), "dial link socket:") {
+		t.Errorf("restoreSubcommand missing socket = (code=%d, stderr=%q), want code 1 with dial link socket error", code, restoreRunErr.String())
+	}
+	if _, err := os.Stat(ctrlSock); !os.IsNotExist(err) {
+		t.Errorf("control socket %q still exists after restore link dial failure (stat err=%v)", ctrlSock, err)
+	}
+
+	// When restore fails after dialing LinkConn (empty checkpoint dir), LinkConn is closed cleanly.
+	var failRestoreErr bytes.Buffer
+	if code := restoreSubcommand(t.Context(), []string{"-checkpoint-dir", ckptDir, "-net=" + netArg}, nil, io.Discard, &failRestoreErr); code == 0 {
+		t.Fatalf("restoreSubcommand with empty checkpoint dir succeeded unexpectedly")
+	}
+	select {
+	case peer := <-accepted:
+		_ = peer.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [1]byte
+		if _, err := peer.Read(buf[:]); err != io.EOF {
+			t.Errorf("peer Read after failed restore = %v, want io.EOF", err)
+		}
+		_ = peer.Close()
+	case <-time.After(2 * time.Second):
+		t.Error("timed out waiting for peer connection on restoreSubcommand")
+	}
+
+	// Canceled context fails dialLinkSocket cleanly.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var cancelErr bytes.Buffer
+	var cancelCfg gvx.Config
+	if dialLinkSocket(canceledCtx, &cancelCfg, sock, "rungvx run", &cancelErr) {
+		if cancelCfg.LinkConn != nil {
+			_ = cancelCfg.LinkConn.Close()
+		}
+		t.Error("dialLinkSocket with canceled context succeeded, want failure")
+	} else if !strings.Contains(cancelErr.String(), "rungvx run: dial link socket:") {
+		t.Errorf("dialLinkSocket canceled stderr = %q, want rungvx run: dial link socket:", cancelErr.String())
 	}
 }
 

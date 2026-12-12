@@ -195,7 +195,7 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `-m`, `--memory SIZE` | Cap guest memory (`b`, `k`, `m`, `g`, `t`; minimum `6m`). |
 | `--cpus N` | Set rounded-up online guest CPUs and Sentry CFS quota (decimal, such as `1.5`). |
 | `--pids-limit N` | Cap total guest tasks via root `cgroup2` `pids.max` (`0` means unlimited). |
-| `--network NAME` | `bridge`, `default`, and `nat` select NAT; `none` and `wg` select isolated or WireGuard. Other names, such as `host` and `container:NAME`, are refused (Section 7). |
+| `--network SPEC` | Alias for `-net`: `nat` (`bridge`, `default`), `wg`, `none`, or `link,layer=l3,socket=PATH`, with optional backend key-value pairs. Other names, such as `host` and `container:NAME`, are refused (Section 7). |
 | `--platform linux/ARCH` | Recommended flag for OCI image architecture (`linux/amd64` or `linux/arm64`). |
 | `--pull POLICY` | Registry resolution policy: `missing` (default), `always`, or `never` (Section 5.1). |
 
@@ -222,9 +222,8 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
 | `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
-| `-net MODE`, `-wg-conf FILE`, `-isolate-lan` | Select network mode (`nat`, `wg`, `none`), WireGuard config file, or RFC1918/loopback blocking. |
-| `--net-tx-bps N`, `--net-rx-bps N` | Cap NAT egress and ingress bandwidth in bits per second (`0` removes the cap). |
-| `--nat-policy-file FILE` | Load a host NAT policy (`.json`, `.yaml`, or `.yml`) on `run` or `restore` (Section 4.14). |
+| `-net SPEC` | Select network backend and options: `nat[,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N]`, `wg[,conf=FILE]`, `none`, or `link,layer=l3,socket=PATH`. |
+| `-wg-conf FILE`, `-wg-config FILE`, `-isolate-lan`, `--nat-policy-file FILE`, `--net-tx-bps N`, `--net-rx-bps N` | Deprecated on `run` and `restore` (may be removed in a future release); use the corresponding `-net` options instead. |
 | `--privileged` | Enabled by default; turns on `--net-raw`, `--allow-packet-socket-write`, and `--allow-suid` (`=false` clears them). |
 | `--net-raw` | Permit guest raw sockets and legacy `iptables` (required by `dockerd` and `k3s`). |
 | `--allow-packet-socket-write` | Permit guest writes on `AF_PACKET` sockets (requires `--net-raw`). |
@@ -339,7 +338,7 @@ SSL_CERT_FILE=$PWD/corp-root.pem rungvx run --host-ca-certs alpine:3.20 wget -qO
 
 A checkpoint directory holds four files (`manifest.json`, `state.img`, `pages.meta`, `pages.img`). Pre-open `-checkpoint-dir` and `-control-socket` at startup (or stream with `rungvx checkpoint -o`), because lockdown blocks new host opens. `rungvx restore` validates host OS, architecture, backend, address holes, layer digests, mounts, `root_volume`, and network mode before re-applying lockdown. Restore requires each `ext4lite` volume mount to match the `noatime` flag saved in `manifest.json`.
 
-Bundles omit NAT bandwidth caps and NAT firewall rules: pass `--net-tx-bps`/`--net-rx-bps` or `--nat-policy-file` explicitly on restore. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore. A checkpoint fails while a published UDP port has an open session. The refused checkpoint restores the prior pause state of the sandbox. The session ends after `net.udp.idle_timeout` passes without a datagram.
+Bundles omit NAT bandwidth caps and NAT firewall rules: pass `-net=nat,tx-bps=N,rx-bps=N` or `-net=nat,policy=FILE` explicitly on restore. Restoring a link-mode bundle requires `-net=link,layer=l3,socket=PATH` to attach a new Unix stream socket. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore. A checkpoint fails while a published UDP port has an open session. The refused checkpoint restores the prior pause state of the sandbox. The session ends after `net.udp.idle_timeout` passes without a datagram.
 
 > [!IMPORTANT]
 > Supply matching workspace, bind mounts, named volumes, and `-rootfs-volume` on `restore`. Pass `--serve HOST:GUEST[:ro|rw]` to reattach `rpcfs` mounts. A checkpoint closes open `port-forward` tunnels and published TCP connections.
@@ -380,19 +379,19 @@ Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n
 
 ### 4.13 NAT Bandwidth Limits
 
-`--net-tx-bps` (egress) and `--net-rx-bps` (ingress) share one token bucket per direction (`256 KiB` burst; `0` unlimited; NAT only). The cap covers NAT relays, DNS, published ports, and `port-forward` tunnels. Stream relays throttle while full packet queues drop; Go callers cannot combine bandwidth caps with `Config.StreamInterceptor`.
+`-net=nat,tx-bps=N` (egress) and `-net=nat,rx-bps=N` (ingress) share one token bucket per direction (`256 KiB` burst; `0` unlimited; NAT only). The cap covers NAT relays, DNS, published ports, and `port-forward` tunnels. Stream relays throttle while full packet queues drop; Go callers cannot combine bandwidth caps with `Config.StreamInterceptor`.
 
 ```sh
-rungvx run --net=nat --net-tx-bps 2000000 --net-rx-bps 8000000 --name app --control alpine:3.20 sleep 600
+rungvx run --net=nat,tx-bps=2000000,rx-bps=8000000 --name app --control alpine:3.20 sleep 600
 rungvx update -n app --net-tx-bps 4000000
 rungvx update -n app --net-rx-bps 0
 ```
 
 ### 4.14 Host NAT Policy
 
-`--nat-policy-file` enforces an IPv4/IPv6 firewall at the host NAT boundary, outside guest `iptables`. Policy files (`.json`, `.yaml`, or `.yml`; `64 KiB` max; no YAML aliases or merge keys) define `egress` and `ingress` chains with `default` (`allow` or `deny`). Each chain supports up to 1,024 ordered rules matching `cidr`, `guest_cidr`, `protocol` (`tcp`, `udp`, `icmp`, `icmpv6`, or `1`..`255`), and `ports` (quote strings like `ports: "443"`).
+`-net=nat,policy=FILE` (legacy `--nat-policy-file`) enforces an IPv4/IPv6 firewall at the host NAT boundary, outside guest `iptables`. Policy files (`.json`, `.yaml`, or `.yml`; `64 KiB` max; no YAML aliases or merge keys) define `egress` and `ingress` chains with `default` (`allow` or `deny`). Each chain supports up to 1,024 ordered rules matching `cidr`, `guest_cidr`, `protocol` (`tcp`, `udp`, `icmp`, `icmpv6`, or `1`..`255`), and `ports` (quote strings like `ports: "443"`).
 
-Rules evaluate first-match, unreadable fields fail closed, and `-isolate-lan` overrides `allow`. NAT dials to the sandbox's TCP control listener fail, and active policies refuse Unix socket publications. `rungvx net-policy replace` cancels active relays denied by the updated policy without changing bandwidth caps.
+Rules evaluate first-match, unreadable fields fail closed, and `-net=nat,isolate-lan` overrides `allow`. NAT dials to the sandbox's TCP control listener fail, and active policies refuse Unix socket publications. `rungvx net-policy replace` cancels active relays denied by the updated policy without changing bandwidth caps.
 
 ```json
 {
@@ -582,7 +581,7 @@ Activate shell completions with one of the commands below.
 | `-d`, `ps`, `logs`, `rm`, `restart` | Unavailable (no daemon); live commands require `-S`/`--control-socket` or `--control`. |
 | `docker build`, `compose`, `network` | Unavailable directly; run `docker:dind` inside `gvx` (see [`recipes/docker-engine.md`](recipes/docker-engine.md)). |
 | Image `VOLUME`, `HEALTHCHECK`, `STOPSIGNAL`, labels | Ignored. |
-| `--network host` | Refused; the guest owns its network stack, so guest `localhost` is the guest loopback. Publish guest TCP listeners on the same host port with `--auto-publish`, or use `-p` for UDP and fixed ports. Reach host loopback services at `host.docker.internal` (`10.0.2.2`, NAT mode); `-isolate-lan` blocks it. |
+| `--network host` | Refused; the guest owns its network stack, so guest `localhost` is the guest loopback. Publish guest TCP listeners on the same host port with `--auto-publish`, or use `-p` for UDP and fixed ports. Reach host loopback services at `host.docker.internal` (`10.0.2.2`, NAT mode); `-net=nat,isolate-lan` blocks it. |
 | `--network container:NAME` | Refused; each guest owns its network stack, so two guests cannot share one. |
 | `-p HOST-RANGE:PORT` | Refused; port ranges must share equal length. |
 | `--privileged` | On by default; privileges remain strictly inside the sandbox. |

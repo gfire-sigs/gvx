@@ -45,6 +45,13 @@ func TestParseUnixForwardAndConfigValidation(t *testing.T) {
 	if uf.GuestPath != "/run/host-services/ssh-auth.sock" || uf.HostSocket != "/tmp/agent.sock" || uf.UID != 1000 || uf.GID != 2000 || uf.Mode != 0o600 {
 		t.Fatalf("parsed = %+v", uf)
 	}
+	ufQuoted, err := ParseUnixForward(`"/run/a=b.sock"="/tmp/c,d/agent.sock",uid=1000`)
+	if err != nil {
+		t.Fatalf("ParseUnixForward quoted: %v", err)
+	}
+	if ufQuoted.GuestPath != "/run/a=b.sock" || ufQuoted.HostSocket != "/tmp/c,d/agent.sock" || ufQuoted.UID != 1000 {
+		t.Fatalf("parsed quoted = %+v", ufQuoted)
+	}
 
 	for _, bad := range []string{
 		"",

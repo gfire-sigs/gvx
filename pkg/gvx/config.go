@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 
+	"z.gfire.dev/gvx/internal/kvspec"
 	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
@@ -129,18 +130,20 @@ func validateUnixForwardGuestPath(guestPath string) error {
 
 // ParseUnixForward parses "GUEST_PATH=HOST_SOCKET[,uid=N][,gid=N][,mode=0600]".
 func ParseUnixForward(spec string) (UnixForward, error) {
-	raw := strings.TrimSpace(spec)
-	guestPath, rhs, ok := strings.Cut(raw, "=")
-	if !ok {
+	fields, err := kvspec.Parse(spec)
+	if err != nil {
+		return UnixForward{}, fmt.Errorf("gvx: invalid unix forward %q: %w", spec, err)
+	}
+	first := fields[0]
+	if !first.HasValue {
 		return UnixForward{}, fmt.Errorf("gvx: invalid unix forward %q (want GUEST_PATH=HOST_SOCKET[,uid=N][,gid=N][,mode=0600])", spec)
 	}
-	guestPath = strings.TrimSpace(guestPath)
+	guestPath := first.Key
 	if err := validateUnixForwardGuestPath(guestPath); err != nil {
 		return UnixForward{}, fmt.Errorf("gvx: invalid unix forward guest path %q: %w", guestPath, err)
 	}
-	parts := strings.Split(rhs, ",")
-	hostSock := strings.TrimSpace(parts[0])
-	if hostSock == "" {
+	hostSock := first.Value
+	if strings.TrimSpace(hostSock) == "" {
 		return UnixForward{}, fmt.Errorf("gvx: invalid unix forward %q: empty host socket path", spec)
 	}
 	if rest, hasTilde := strings.CutPrefix(hostSock, "~/"); hasTilde {
@@ -154,17 +157,12 @@ func ParseUnixForward(spec string) (UnixForward, error) {
 		GuestPath:  guestPath,
 		HostSocket: hostSock,
 	}
-	for _, opt := range parts[1:] {
-		opt = strings.TrimSpace(opt)
-		if opt == "" {
-			continue
+	for _, field := range fields[1:] {
+		if !field.HasValue {
+			return UnixForward{}, fmt.Errorf("gvx: invalid unix forward option %q in %q (want key=value)", field.Key, spec)
 		}
-		k, v, hasEq := strings.Cut(opt, "=")
-		if !hasEq {
-			return UnixForward{}, fmt.Errorf("gvx: invalid unix forward option %q in %q (want key=value)", opt, spec)
-		}
-		k = strings.ToLower(strings.TrimSpace(k))
-		v = strings.TrimSpace(v)
+		k := strings.ToLower(field.Key)
+		v := strings.TrimSpace(field.Value)
 		switch k {
 		case "uid":
 			n, err := strconv.ParseUint(v, 10, 32)

@@ -15,7 +15,6 @@
 package gvx
 
 import (
-	"encoding/csv"
 	"errors"
 	"fmt"
 	"math"
@@ -28,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 
+	"z.gfire.dev/gvx/internal/kvspec"
 	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
@@ -404,7 +404,7 @@ func isHostPathSource(src string) bool {
 // HostPath; otherwise a path separator sets ImagePath and any other source is
 // a volume name.
 func ParseMount(spec string) (Mount, error) {
-	fields, err := csv.NewReader(strings.NewReader(spec)).Read()
+	fields, err := kvspec.Parse(spec)
 	if err != nil {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: %w", spec, err)
 	}
@@ -431,8 +431,7 @@ func ParseMount(spec string) (Mount, error) {
 		noAtime       bool
 	)
 	for _, field := range fields {
-		key, value, hasValue := strings.Cut(field, "=")
-		key = strings.ToLower(strings.TrimSpace(key))
+		key, value, hasValue := strings.ToLower(field.Key), field.Value, field.HasValue
 		switch key {
 		case "type":
 			kind = MountKind(strings.ToLower(strings.TrimSpace(value)))
@@ -749,8 +748,12 @@ func ParseTmpfs(spec string) (Mount, error) {
 	if !hasOpts {
 		return m, nil
 	}
-	for _, opt := range strings.Split(opts, ",") {
-		key, value, hasValue := strings.Cut(strings.TrimSpace(opt), "=")
+	fields, err := kvspec.Parse(opts)
+	if err != nil {
+		return Mount{}, fmt.Errorf("gvx: invalid tmpfs %q: %w", spec, err)
+	}
+	for _, field := range fields {
+		key, value, hasValue := strings.ToLower(field.Key), field.Value, field.HasValue
 		switch {
 		case key == "ro" && !hasValue:
 			m.ReadOnly = true
@@ -763,7 +766,7 @@ func ParseTmpfs(spec string) (Mount, error) {
 			}
 			m.TmpfsSizeBytes = size
 		default:
-			return Mount{}, fmt.Errorf("gvx: invalid tmpfs %q: unsupported option %q", spec, opt)
+			return Mount{}, fmt.Errorf("gvx: invalid tmpfs %q: unsupported option %q", spec, field.Key)
 		}
 	}
 	return m, nil
