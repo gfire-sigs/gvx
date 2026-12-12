@@ -15,6 +15,9 @@
 package rungvx
 
 import (
+	"bytes"
+	"context"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -164,7 +167,7 @@ func TestRunFlagsRejectUnsupportedAndInvalidInput(t *testing.T) {
 		{"windows image platform", []string{"--platform", "windows/amd64", "-image=x"}, "image platform"},
 		{"host network", []string{"--network", "host", "-image=x"}, "--auto-publish"},
 		{"container network", []string{"--network", "container:db", "-image=x"}, "own network stack"},
-		{"unknown network", []string{"--network", "mynet", "-image=x"}, "nat (or bridge), wg, or none"},
+		{"unknown network", []string{"--network", "mynet", "-image=x"}, "nat (or bridge), wg, none, or link,layer=l3,socket=PATH"},
 		{"small memory", []string{"-m", "1m", "-image=x"}, "-m"},
 		{"bad cpus", []string{"--cpus", "abc", "-image=x"}, "--cpus"},
 		{"unknown CPU profile", []string{"--cpu-profile", "pentium", "-image=x"}, "--cpu-profile"},
@@ -195,9 +198,9 @@ func TestNetworkForAcceptsOnlyCLIModes(t *testing.T) {
 		{"wg", gvx.NetModeWireGuard},
 		{"NONE", gvx.NetModeNone},
 	} {
-		got, err := networkFor(tc.in)
-		if err != nil || got != tc.want {
-			t.Errorf("networkFor(%q) = (%q, %v), want %q", tc.in, got, err, tc.want)
+		got, err := parseNetworkSpec(tc.in)
+		if err != nil || got.mode != tc.want {
+			t.Errorf("parseNetworkSpec(%q) = (%+v, %v), want mode %q", tc.in, got, err, tc.want)
 		}
 	}
 	for _, tc := range []struct {
@@ -208,12 +211,13 @@ func TestNetworkForAcceptsOnlyCLIModes(t *testing.T) {
 		{"host", []string{"own network stack", "--auto-publish", "or -p", "host.docker.internal"}, ""},
 		{"container", []string{"own network stack"}, "host.docker.internal"},
 		{"container:db", []string{"own network stack"}, "host.docker.internal"},
-		{"mynet", []string{"nat (or bridge), wg, or none"}, ""},
-		{"link", []string{"nat (or bridge), wg, or none"}, ""},
+		{"mynet", []string{"nat (or bridge), wg, none, or link,layer=l3,socket=PATH"}, ""},
+		{"link", []string{"requires options", "link,layer=l3,socket=PATH"}, ""},
+		{"nat,layer=l3", []string{"unknown network"}, ""},
 	} {
-		got, err := networkFor(tc.in)
+		got, err := parseNetworkSpec(tc.in)
 		if err == nil {
-			t.Errorf("networkFor(%q) = %q, want an error", tc.in, got)
+			t.Errorf("parseNetworkSpec(%q) = %+v, want an error", tc.in, got)
 			continue
 		}
 		for _, w := range tc.want {
@@ -227,34 +231,182 @@ func TestNetworkForAcceptsOnlyCLIModes(t *testing.T) {
 	}
 }
 
-func TestRunFlagsLinkSocket(t *testing.T) {
+func TestParseLinkNetworkSpec(t *testing.T) {
+	for _, tc := range []struct {
+		in       string
+		wantSock string
+	}{
+		{"link,layer=l3,socket=/tmp/link.sock", "/tmp/link.sock"},
+		{"LINK, socket=/tmp/a.sock , LAYER=L3", "/tmp/a.sock"},
+	} {
+		spec, err := parseNetworkSpec(tc.in)
+		if err != nil {
+			t.Fatalf("parseNetworkSpec(%q) error: %v", tc.in, err)
+		}
+		if spec.mode != gvx.NetModeLink || spec.linkSocket != tc.wantSock {
+			t.Errorf("parseNetworkSpec(%q) = %+v, want mode=%q socket=%q", tc.in, spec, gvx.NetModeLink, tc.wantSock)
+		}
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"link", "requires options"},
+		{"link,", "requires options"},
+		{"link,layer=l2,socket=/tmp/a.sock", `layer "l2" is not yet supported`},
+		{"link,layer=l4,socket=/tmp/a.sock", `unsupported link network layer "l4"`},
+		{"link,layer=,socket=/tmp/a.sock", `option "layer" must not be empty`},
+		{"link,socket=/tmp/a.sock", "requires layer=l3"},
+		{"link,layer=l3", "requires socket=PATH"},
+		{"link,layer=l3,socket=", `option "socket" must not be empty`},
+		{"link,layer=l3,socket=   ", `option "socket" must not be empty`},
+		{"link,layer=l3,socket=/tmp/a.sock,layer=l3", `duplicate link network option "layer"`},
+		{"link,layer=l3,socket=/tmp/a.sock,socket=/tmp/b.sock", `duplicate link network option "socket"`},
+		{"link,layer=l3,socket=/tmp/a.sock,mtu=1420", `unknown link network option "mtu"`},
+		{"link,l3,socket=/tmp/a.sock", "must use key=value syntax"},
+		{"link,layer=l3,,socket=/tmp/a.sock", "empty option"},
+	} {
+		spec, err := parseNetworkSpec(tc.in)
+		if err == nil {
+			t.Errorf("parseNetworkSpec(%q) = %+v, want error mentioning %q", tc.in, spec, tc.want)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("parseNetworkSpec(%q) error = %q, want %q", tc.in, err, tc.want)
+		}
+	}
+}
+
+func TestRunAndRestoreFlagsLinkNetwork(t *testing.T) {
 	sock := filepath.Join(shortSocketDir(t), "link.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatalf("net.Listen(%q): %v", sock, err)
 	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
 	defer ln.Close()
 
-	rc, code, done, stderr := parse(t, "--link-socket", sock, "-image=x")
+	netArg := "link,layer=l3,socket=" + sock
+	rc, code, done, stderr := parse(t, "--network", netArg, "-image=x")
 	if done || code != 0 {
-		t.Fatalf("parse --link-socket: code=%d, done=%t, stderr=%q", code, done, stderr)
+		t.Fatalf("parse --network=%s: code=%d, done=%t, stderr=%q", netArg, code, done, stderr)
 	}
-	if rc.cfg.LinkConn == nil {
-		t.Fatal("LinkConn = nil, want a connection to the link socket")
-	}
-	defer rc.cfg.LinkConn.Close()
 	if rc.cfg.NetworkMode != gvx.NetModeLink {
 		t.Errorf("NetworkMode = %q, want %q", rc.cfg.NetworkMode, gvx.NetModeLink)
 	}
+	if rc.linkSocket != sock {
+		t.Errorf("linkSocket = %q, want %q", rc.linkSocket, sock)
+	}
+	if rc.cfg.LinkConn != nil {
+		_ = rc.cfg.LinkConn.Close()
+		t.Fatal("parseRunArgs dialed LinkConn during flag parsing; want nil until sandbox startup")
+	}
 
-	for _, args := range [][]string{
-		{"--link-socket", sock, "--network=none", "-image=x"},
-		{"--link-socket", sock, "--net-tx-bps=100", "-image=x"},
-		{"--link-socket", filepath.Join(filepath.Dir(sock), "missing.sock"), "-image=x"},
+	// Restore shares the flag parser and rejects NAT-only options with link mode.
+	ckptDir := t.TempDir()
+	var restoreErr bytes.Buffer
+	rrc, code, done := parseRestoreArgs([]string{"-checkpoint-dir", ckptDir, "-net=" + netArg}, nil, io.Discard, &restoreErr)
+	if done || code != 0 {
+		t.Fatalf("parseRestoreArgs -net=%s: code=%d, done=%t, stderr=%q", netArg, code, done, restoreErr.String())
+	}
+	if rrc.cfg.NetworkMode != gvx.NetModeLink || rrc.linkSocket != sock || rrc.cfg.LinkConn != nil {
+		t.Errorf("restore parsed = (mode=%q, linkSocket=%q, LinkConn=%v), want (%q, %q, nil)",
+			rrc.cfg.NetworkMode, rrc.linkSocket, rrc.cfg.LinkConn, gvx.NetModeLink, sock)
+	}
+
+	policyFile := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(policyFile, []byte(`{"default_action":"allow"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"run with bandwidth", []string{"-net=" + netArg, "--net-tx-bps=100", "-image=x"}, "require -net=nat"},
+		{"run with nat policy", []string{"-net=" + netArg, "--nat-policy-file", policyFile, "-image=x"}, "requires -net=nat"},
+		{"run with control without name", []string{"-net=" + netArg, "--control", "-image=x"}, "--control requires --name"},
 	} {
-		if _, code, done, _ := parse(t, args...); !done || code != 2 {
-			t.Errorf("parse %q: code=%d, done=%t, want usage error", args, code, done)
+		if _, code, done, errStr := parse(t, tc.args...); !done || code != 2 || !strings.Contains(errStr, tc.want) {
+			t.Errorf("%s: code=%d, done=%t, stderr=%q, want code 2 mentioning %q", tc.name, code, done, errStr, tc.want)
 		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"restore with nat policy", []string{"-checkpoint-dir", ckptDir, "-net=" + netArg, "--nat-policy-file", policyFile}, "requires -net=nat"},
+		{"restore with bandwidth", []string{"-checkpoint-dir", ckptDir, "-net=" + netArg, "--net-tx-bps=100"}, "require -net=nat"},
+	} {
+		var errBuf bytes.Buffer
+		if _, code, done := parseRestoreArgs(tc.args, nil, io.Discard, &errBuf); !done || code != 2 || !strings.Contains(errBuf.String(), tc.want) {
+			t.Errorf("%s: code=%d, done=%t, stderr=%q, want code 2 mentioning %q", tc.name, code, done, errBuf.String(), tc.want)
+		}
+	}
+
+	// None of the parse-time operations above should have connected to the listener.
+	select {
+	case c := <-accepted:
+		_ = c.Close()
+		t.Fatal("flag parsing or validation unexpectedly dialed the link socket")
+	default:
+	}
+
+	// dialLinkSocket dials when invoked at startup.
+	var dialErr bytes.Buffer
+	if !dialLinkSocket(t.Context(), &rc.cfg, rc.linkSocket, "rungvx run", &dialErr) {
+		t.Fatalf("dialLinkSocket failed: %s", dialErr.String())
+	}
+	if rc.cfg.LinkConn == nil {
+		t.Fatal("LinkConn = nil after dialLinkSocket")
+	}
+	_ = rc.cfg.LinkConn.Close()
+	if peer := <-accepted; peer != nil {
+		_ = peer.Close()
+	}
+
+	// Missing socket fails at startup with exit code 1.
+	missingArg := "link,layer=l3,socket=" + filepath.Join(filepath.Dir(sock), "missing.sock")
+	ctrlSock := filepath.Join(shortSocketDir(t), "ctrl.sock")
+	var runErr bytes.Buffer
+	if code := runSubcommand(t.Context(), []string{"-S", ctrlSock, "-net=" + missingArg, "-image=x"}, nil, io.Discard, &runErr); code != 1 || !strings.Contains(runErr.String(), "dial link socket:") {
+		t.Errorf("runSubcommand missing socket = (code=%d, stderr=%q), want code 1 with dial link socket error", code, runErr.String())
+	}
+	if _, err := os.Stat(ctrlSock); !os.IsNotExist(err) {
+		t.Errorf("control socket %q still exists after link dial failure (stat err=%v)", ctrlSock, err)
+	}
+	var restoreRunErr bytes.Buffer
+	if code := restoreSubcommand(t.Context(), []string{"-S", ctrlSock, "-checkpoint-dir", ckptDir, "-net=" + missingArg}, nil, io.Discard, &restoreRunErr); code != 1 || !strings.Contains(restoreRunErr.String(), "dial link socket:") {
+		t.Errorf("restoreSubcommand missing socket = (code=%d, stderr=%q), want code 1 with dial link socket error", code, restoreRunErr.String())
+	}
+	if _, err := os.Stat(ctrlSock); !os.IsNotExist(err) {
+		t.Errorf("control socket %q still exists after restore link dial failure (stat err=%v)", ctrlSock, err)
+	}
+
+	// Canceled context fails dialLinkSocket cleanly.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var cancelErr bytes.Buffer
+	var cancelCfg gvx.Config
+	if dialLinkSocket(canceledCtx, &cancelCfg, sock, "rungvx run", &cancelErr) {
+		if cancelCfg.LinkConn != nil {
+			_ = cancelCfg.LinkConn.Close()
+		}
+		t.Error("dialLinkSocket with canceled context succeeded, want failure")
+	} else if !strings.Contains(cancelErr.String(), "rungvx run: dial link socket:") {
+		t.Errorf("dialLinkSocket canceled stderr = %q, want rungvx run: dial link socket:", cancelErr.String())
 	}
 }
 

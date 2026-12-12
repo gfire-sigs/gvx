@@ -56,6 +56,8 @@ type runConfig struct {
 	controlSocket string
 	// controlTokenFile overrides the default authentication token file path.
 	controlTokenFile string
+	// linkSocket is the Unix stream socket path for -net=link,layer=l3,socket=PATH.
+	linkSocket string
 }
 
 // parseRunArgs converts `rungvx run` arguments into a gvx.Config. It returns
@@ -98,7 +100,7 @@ func parseRunArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr io.W
 		return usageError("%v", err)
 	}
 
-	cfg, autoPlatform, err := flags.buildBaseConfig(fs, stdin, stdout, stderr, false)
+	cfg, autoPlatform, linkSocket, err := flags.buildBaseConfig(fs, stdin, stdout, stderr, false)
 	if err != nil {
 		return usageError("%v", err)
 	}
@@ -123,6 +125,7 @@ func parseRunArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr io.W
 		cfg:              cfg,
 		controlSocket:    ctrlSock,
 		controlTokenFile: strings.TrimSpace(flags.controlTokenFile),
+		linkSocket:       linkSocket,
 	}, 0, false
 }
 
@@ -212,6 +215,12 @@ func runSubcommandWithPlugins(ctx context.Context, args []string, stdin io.Reade
 		}
 		defer stopHelper()
 	}
+	if !dialLinkSocket(ctx, &rc.cfg, rc.linkSocket, "rungvx run", stderr) {
+		if rc.cfg.ControlListener != nil {
+			_ = rc.cfg.ControlListener.Close()
+		}
+		return 1
+	}
 
 	var err error
 	sb, err = gvx.New(ctx, rc.cfg)
@@ -260,6 +269,23 @@ func bindControlSocket(cfg *gvx.Config, socketSpec, tokenFile, cmdPrefix string,
 	cfg.CheckpointListener = ep.Listener
 	cfg.ControlToken = ep.Token
 	return ep, true
+}
+
+const linkSocketDialTimeout = 10 * time.Second
+
+// dialLinkSocket connects to the caller-supplied Unix stream socket before
+// host lockdown when -net=link,layer=l3,socket=PATH is configured.
+func dialLinkSocket(ctx context.Context, cfg *gvx.Config, socketPath, cmdPrefix string, stderr io.Writer) bool {
+	if socketPath == "" {
+		return true
+	}
+	conn, err := (&net.Dialer{Timeout: linkSocketDialTimeout}).DialContext(ctx, "unix", socketPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: dial link socket: %v\n", cmdPrefix, err)
+		return false
+	}
+	cfg.LinkConn = conn
+	return true
 }
 
 // executeSandboxWithControl emits startup warnings, starts the v2/v1 control

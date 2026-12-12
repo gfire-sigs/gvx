@@ -46,6 +46,7 @@ type restoreConfig struct {
 	autoPlatform     bool
 	controlSocket    string
 	controlTokenFile string
+	linkSocket       string
 }
 
 // parseRestoreArgs converts `rungvx restore` arguments into a restoreConfig.
@@ -89,7 +90,7 @@ func parseRestoreArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr 
 		return usageError("specify -checkpoint-dir=<path>")
 	}
 
-	cfg, autoPlatform, err := flags.buildBaseConfig(fs, stdin, stdout, stderr, true)
+	cfg, autoPlatform, linkSocket, err := flags.buildBaseConfig(fs, stdin, stdout, stderr, true)
 	if err != nil {
 		return usageError("%v", err)
 	}
@@ -132,6 +133,7 @@ func parseRestoreArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr 
 		autoPlatform:     autoPlatform,
 		controlSocket:    ctrlSock,
 		controlTokenFile: strings.TrimSpace(flags.controlTokenFile),
+		linkSocket:       linkSocket,
 	}, 0, false
 }
 
@@ -168,6 +170,12 @@ func restoreSubcommandWithPlugins(ctx context.Context, args []string, stdin io.R
 			return 1
 		}
 		defer stopHelper()
+	}
+	if !dialLinkSocket(ctx, &rc.cfg, rc.linkSocket, "rungvx restore", stderr) {
+		if rc.cfg.ControlListener != nil {
+			_ = rc.cfg.ControlListener.Close()
+		}
+		return 1
 	}
 
 	var err error

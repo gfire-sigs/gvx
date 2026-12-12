@@ -218,8 +218,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
 | `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
-| `-net MODE`, `-wg-conf FILE`, `-isolate-lan` | Select network mode (`nat`, `wg`, `none`), WireGuard config file, or RFC1918/loopback blocking. |
-| `--link-socket PATH` | Attach guest `eth0` to a Unix stream socket carrying IP packets, each after a 4-byte big-endian length (link mode; incompatible with `-net`). |
+| `-net MODE`, `-wg-conf FILE`, `-isolate-lan` | Select network mode (`nat`, `wg`, `none`, or `link,layer=l3,socket=PATH`), WireGuard config file, or RFC1918/loopback blocking. |
 | `--net-tx-bps N`, `--net-rx-bps N` | Cap NAT egress and ingress bandwidth in bits per second (`0` removes the cap). |
 | `--nat-policy-file FILE` | Load a host NAT policy (`.json`, `.yaml`, or `.yml`) on `run` or `restore` (Section 4.14). |
 | `--privileged` | Enabled by default; turns on `--net-raw`, `--allow-packet-socket-write`, and `--allow-suid` (`=false` clears them). |
@@ -336,7 +335,7 @@ SSL_CERT_FILE=$PWD/corp-root.pem rungvx run --host-ca-certs alpine:3.20 wget -qO
 
 A checkpoint directory holds four files (`manifest.json`, `state.img`, `pages.meta`, `pages.img`). Pre-open `-checkpoint-dir` and `-control-socket` at startup (or stream with `rungvx checkpoint -o`), because lockdown blocks new host opens. `rungvx restore` validates host OS, architecture, backend, address holes, layer digests, mounts, `root_volume`, and network mode before re-applying lockdown. Restore requires each `ext4lite` volume mount to match the `noatime` flag saved in `manifest.json`.
 
-Bundles omit NAT bandwidth caps and NAT firewall rules: pass `--net-tx-bps`/`--net-rx-bps` or `--nat-policy-file` explicitly on restore. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore. A checkpoint fails while a published UDP port has an open session. The refused checkpoint restores the prior pause state of the sandbox. The session ends after `net.udp.idle_timeout` passes without a datagram.
+Bundles omit NAT bandwidth caps and NAT firewall rules: pass `--net-tx-bps`/`--net-rx-bps` or `--nat-policy-file` explicitly on restore. Restoring a link-mode bundle requires `-net=link,layer=l3,socket=PATH` to attach a new Unix stream socket. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore. A checkpoint fails while a published UDP port has an open session. The refused checkpoint restores the prior pause state of the sandbox. The session ends after `net.udp.idle_timeout` passes without a datagram.
 
 > [!IMPORTANT]
 > Supply matching workspace, bind mounts, named volumes, and `-rootfs-volume` on `restore`. Pass `--serve HOST:GUEST[:ro|rw]` to reattach `rpcfs` mounts. A checkpoint closes open `port-forward` tunnels and published TCP connections.

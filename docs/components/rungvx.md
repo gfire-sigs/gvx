@@ -144,8 +144,7 @@ This table maps every registered subcommand to its implementing function and fil
 | `--platform linux/ARCH`, `--arch` | `Architecture` | `run_flags.go` |
 | `--cpu-profile` | `CPUProfile`. Only `run` registers it. | `run_flags.go` |
 | `--allow-unconfined-systrap` | `AllowUnconfinedSystrap` | `run_flags.go` |
-| `-net`, `--network` | `NetworkMode` | `run_flags.go` |
-| `--link-socket` | `NetworkMode` (`link`), `LinkConn` | `run_flags.go` |
+| `-net`, `--network` | `NetworkMode` (and `LinkConn` via `run.go` for `link,layer=l3,socket=PATH`) | `run_flags.go` |
 | `-isolate-lan` | `IsolateLAN` | `run_flags.go` |
 | `--net-tx-bps`, `--net-rx-bps` | `NetworkBandwidth.TXBPS`, `NetworkBandwidth.RXBPS` | `run_flags.go` |
 | `--nat-policy-file` | `NetworkPolicy` | `run_flags.go` |
