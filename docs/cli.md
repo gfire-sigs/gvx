@@ -194,7 +194,7 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `-m`, `--memory SIZE` | Cap guest memory (`b`, `k`, `m`, `g`, `t`; minimum `6m`). |
 | `--cpus N` | Set rounded-up online guest CPUs and Sentry CFS quota (decimal, such as `1.5`). |
 | `--pids-limit N` | Cap total guest tasks via root `cgroup2` `pids.max` (`0` means unlimited). |
-| `--network NAME` | `bridge`, `default`, and `nat` select NAT; `none` and `wg` select isolated or WireGuard. Other names, such as `host` and `container:NAME`, are refused (Section 7). |
+| `--network SPEC` | Alias for `-net`: `nat` (`bridge`, `default`), `wg`, `none`, or `link,layer=l3,socket=PATH`, with optional backend key-value pairs. Other names, such as `host` and `container:NAME`, are refused (Section 7). |
 | `--platform linux/ARCH` | Recommended flag for OCI image architecture (`linux/amd64` or `linux/arm64`). |
 | `--pull POLICY` | Registry resolution policy: `missing` (default), `always`, or `never` (Section 5.1). |
 
@@ -219,7 +219,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
 | `-net SPEC` | Select network backend and options: `nat[,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N]`, `wg[,conf=FILE]`, `none`, or `link,layer=l3,socket=PATH`. |
-| `-wg-conf FILE`, `-isolate-lan`, `--nat-policy-file FILE`, `--net-tx-bps N`, `--net-rx-bps N` | Deprecated on `run` and `restore` (may be removed in a future release); use the corresponding `-net` options instead. |
+| `-wg-conf FILE`, `-wg-config FILE`, `-isolate-lan`, `--nat-policy-file FILE`, `--net-tx-bps N`, `--net-rx-bps N` | Deprecated on `run` and `restore` (may be removed in a future release); use the corresponding `-net` options instead. |
 | `--privileged` | Enabled by default; turns on `--net-raw`, `--allow-packet-socket-write`, and `--allow-suid` (`=false` clears them). |
 | `--net-raw` | Permit guest raw sockets and legacy `iptables` (required by `dockerd` and `k3s`). |
 | `--allow-packet-socket-write` | Permit guest writes on `AF_PACKET` sockets (requires `--net-raw`). |
@@ -557,7 +557,7 @@ Activate shell completions with one of the commands below.
 | `-d`, `ps`, `logs`, `rm`, `restart` | Unavailable (no daemon); live commands require `-S`/`--control-socket` or `--control`. |
 | `docker build`, `compose`, `network` | Unavailable directly; run `docker:dind` inside `gvx` (see [`recipes/docker-engine.md`](recipes/docker-engine.md)). |
 | Image `VOLUME`, `HEALTHCHECK`, `STOPSIGNAL`, labels | Ignored. |
-| `--network host` | Refused; the guest owns its network stack, so guest `localhost` is the guest loopback. Publish guest TCP listeners on the same host port with `--auto-publish`, or use `-p` for UDP and fixed ports. Reach host loopback services at `host.docker.internal` (`10.0.2.2`, NAT mode); `-isolate-lan` blocks it. |
+| `--network host` | Refused; the guest owns its network stack, so guest `localhost` is the guest loopback. Publish guest TCP listeners on the same host port with `--auto-publish`, or use `-p` for UDP and fixed ports. Reach host loopback services at `host.docker.internal` (`10.0.2.2`, NAT mode); `-net=nat,isolate-lan` blocks it. |
 | `--network container:NAME` | Refused; each guest owns its network stack, so two guests cannot share one. |
 | `-p HOST-RANGE:PORT` | Refused; port ranges must share equal length. |
 | `--privileged` | On by default; privileges remain strictly inside the sandbox. |

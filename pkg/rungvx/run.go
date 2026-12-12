@@ -120,6 +120,7 @@ func parseRunArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr io.W
 		}
 	}
 
+	warnDeprecatedNetFlags(fs, stderr)
 	return runConfig{
 		autoPlatform:     autoPlatform,
 		cfg:              cfg,

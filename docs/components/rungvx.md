@@ -144,7 +144,7 @@ This table maps every registered subcommand to its implementing function and fil
 | `--platform linux/ARCH`, `--arch` | `Architecture` | `run_flags.go` |
 | `--cpu-profile` | `CPUProfile`. Only `run` registers it. | `run_flags.go` |
 | `--allow-unconfined-systrap` | `AllowUnconfinedSystrap` | `run_flags.go` |
-| `-net`, `--network` | `NetworkMode`, `IsolateLAN`, `NetworkPolicy`, `NetworkBandwidth`, `WireGuardConfigPath`, and `LinkConn` (via `run.go` for `link,layer=l3,socket=PATH`) | `run_flags.go` |
+| `-net`, `--network` | `NetworkMode`, `IsolateLAN`, `NetworkPolicy`, `NetworkBandwidth`, `WireGuardConfigPath`, and `LinkConn` (via `run.go` and `restore.go` for `link,layer=l3,socket=PATH`) | `run_flags.go` |
 | `-isolate-lan` | `IsolateLAN` (deprecated; use `-net=nat,isolate-lan`) | `run_flags.go` |
 | `--net-tx-bps`, `--net-rx-bps` | `NetworkBandwidth.TXBPS`, `NetworkBandwidth.RXBPS` (deprecated on `run` and `restore`; use `-net=nat,tx-bps=N,rx-bps=N`) | `run_flags.go` |
 | `--nat-policy-file` | `NetworkPolicy` (deprecated; use `-net=nat,policy=FILE`) | `run_flags.go` |

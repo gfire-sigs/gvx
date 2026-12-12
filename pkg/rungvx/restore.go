@@ -127,6 +127,7 @@ func parseRestoreArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr 
 		// through the overlay of a container image.
 		cfg.CheckpointDir = ""
 	}
+	warnDeprecatedNetFlags(fs, stderr)
 	return restoreConfig{
 		dir:              dir,
 		cfg:              cfg,

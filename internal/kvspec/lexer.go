@@ -51,19 +51,22 @@ func (e *SyntaxError) Error() string {
 
 // Lexer scans a comma-separated key=value specification into tokens.
 //
-// Double quotes ("...") and single quotes ('...') enclose literal text that may
-// contain commas, equals signs, and leading or trailing spaces. Doubling the
-// active quote character ("" or ”) emits a literal quote. Backslashes are
+// Double quotes ("...") and single quotes ('...') at the start of a field or
+// value enclose literal text that may contain commas, equals signs, and leading
+// or trailing spaces. Doubling the active quote character ("" or ”) emits a
+// literal quote. Quotes appearing mid-token inside unquoted text (such as
+// apostrophes in /Users/O'Brien/work) are kept as literal text. Backslashes are
 // never interpreted as escape characters, so Windows paths such as C:\dir\
 // parse verbatim.
 type Lexer struct {
-	input string
-	pos   int
+	input       string
+	pos         int
+	atPartStart bool
 }
 
 // NewLexer returns a Lexer positioned at the start of input.
 func NewLexer(input string) *Lexer {
-	return &Lexer{input: input}
+	return &Lexer{input: input, atPartStart: true}
 }
 
 // Next returns the next token from the input stream.
@@ -75,13 +78,28 @@ func (l *Lexer) Next() (Token, error) {
 	switch ch := l.input[l.pos]; ch {
 	case ',':
 		l.pos++
+		l.atPartStart = true
 		return Token{Kind: TokenComma, Text: ",", Pos: start}, nil
 	case '=':
 		l.pos++
+		l.atPartStart = true
 		return Token{Kind: TokenEquals, Text: "=", Pos: start}, nil
 	case '"', '\'':
-		return l.scanQuoted(ch)
+		if l.atPartStart {
+			l.atPartStart = false
+			return l.scanQuoted(ch)
+		}
+		return l.scanText(), nil
+	case ' ', '\t':
+		if l.atPartStart {
+			for l.pos < len(l.input) && (l.input[l.pos] == ' ' || l.input[l.pos] == '\t') {
+				l.pos++
+			}
+			return Token{Kind: TokenText, Text: l.input[start:l.pos], Pos: start}, nil
+		}
+		return l.scanText(), nil
 	default:
+		l.atPartStart = false
 		return l.scanText(), nil
 	}
 }
@@ -111,7 +129,7 @@ func (l *Lexer) scanText() Token {
 	start := l.pos
 	for l.pos < len(l.input) {
 		switch l.input[l.pos] {
-		case ',', '=', '"', '\'':
+		case ',', '=':
 			return Token{Kind: TokenText, Text: l.input[start:l.pos], Pos: start}
 		}
 		l.pos++

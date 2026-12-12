@@ -715,7 +715,7 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		return gvx.Config{}, false, "", fmt.Errorf("--net-rx-bps cannot be combined with -net=nat,rx-bps=...")
 	}
 	if legacyTX || legacyRX {
-		if netMode == "" {
+		if allowEmptyNet && netMode == "" && !flagVisited(fs, "net") && !flagVisited(fs, "network") {
 			// If restore inherits the mode, the bundle must use NAT.
 			netMode = gvx.NetModeNAT
 		}
@@ -732,16 +732,28 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		rxBPS = netSpec.rxBPS
 	}
 
-	if netSpec.isolateLANSet && flagVisited(fs, "isolate-lan") {
+	legacyIsolateLAN := flagVisited(fs, "isolate-lan")
+	if netSpec.isolateLANSet && legacyIsolateLAN {
 		return gvx.Config{}, false, "", fmt.Errorf("-isolate-lan cannot be combined with -net=nat,isolate-lan")
+	}
+	if legacyIsolateLAN && netMode == gvx.NetModeLink {
+		return gvx.Config{}, false, "", fmt.Errorf("-isolate-lan cannot be used with -net=link")
 	}
 	isolateLAN := f.isolateLAN
 	if netSpec.isolateLANSet {
 		isolateLAN = netSpec.isolateLAN
 	}
 
-	if netSpec.wgConf != "" && (flagVisited(fs, "wg-conf") || flagVisited(fs, "wg-config")) {
+	legacyWGConf := flagVisited(fs, "wg-conf")
+	legacyWGConfig := flagVisited(fs, "wg-config")
+	if legacyWGConf && legacyWGConfig {
+		return gvx.Config{}, false, "", fmt.Errorf("-wg-conf and -wg-config cannot be combined; use -net=wg,conf=FILE")
+	}
+	if netSpec.wgConf != "" && (legacyWGConf || legacyWGConfig) {
 		return gvx.Config{}, false, "", fmt.Errorf("-wg-conf/-wg-config cannot be combined with -net=wg,conf=...")
+	}
+	if (legacyWGConf || legacyWGConfig) && netMode == gvx.NetModeLink {
+		return gvx.Config{}, false, "", fmt.Errorf("-wg-conf/-wg-config cannot be used with -net=link")
 	}
 	wgConfPath := f.wireGuardPath()
 	if netSpec.wgConf != "" {
@@ -854,22 +866,22 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 	if err := control.ValidateDisableList(cfg.ControlDisable); err != nil {
 		return gvx.Config{}, false, "", fmt.Errorf("--control-disable: %w", err)
 	}
-	warnDeprecatedNetFlags(fs, stderr)
 	return cfg, backend == gvx.PlatformAuto, netSpec.linkSocket, nil
 }
 
 type deprecatedFlag struct {
 	name        string
+	display     string
 	replacement string
 }
 
 var deprecatedNetFlags = []deprecatedFlag{
-	{name: "wg-conf", replacement: "-net=wg,conf=FILE"},
-	{name: "wg-config", replacement: "-net=wg,conf=FILE"},
-	{name: "isolate-lan", replacement: "-net=nat,isolate-lan"},
-	{name: "nat-policy-file", replacement: "-net=nat,policy=FILE"},
-	{name: "net-tx-bps", replacement: "-net=nat,tx-bps=N"},
-	{name: "net-rx-bps", replacement: "-net=nat,rx-bps=N"},
+	{name: "wg-conf", display: "-wg-conf", replacement: "-net=wg,conf=FILE"},
+	{name: "wg-config", display: "-wg-config", replacement: "-net=wg,conf=FILE"},
+	{name: "isolate-lan", display: "-isolate-lan", replacement: "-net=nat,isolate-lan"},
+	{name: "nat-policy-file", display: "--nat-policy-file", replacement: "-net=nat,policy=FILE"},
+	{name: "net-tx-bps", display: "--net-tx-bps", replacement: "-net=nat,tx-bps=N"},
+	{name: "net-rx-bps", display: "--net-rx-bps", replacement: "-net=nat,rx-bps=N"},
 }
 
 func warnDeprecatedNetFlags(fs *flag.FlagSet, stderr io.Writer) {
@@ -878,7 +890,7 @@ func warnDeprecatedNetFlags(fs *flag.FlagSet, stderr io.Writer) {
 	}
 	for _, df := range deprecatedNetFlags {
 		if flagVisited(fs, df.name) {
-			fmt.Fprintf(stderr, "warning: -%s is deprecated and may be removed in a future release; use %s instead\n", df.name, df.replacement)
+			fmt.Fprintf(stderr, "warning: %s is deprecated and may be removed in a future release; use %s instead\n", df.display, df.replacement)
 		}
 	}
 }

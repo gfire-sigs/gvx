@@ -48,17 +48,33 @@ func Parse(spec string) ([]Field, error) {
 	}
 }
 
+type partSegment struct {
+	text   string
+	quoted bool
+}
+
+func joinPartSegments(segs []partSegment) string {
+	segs = trimOuterUnquoted(segs)
+	if len(segs) == 0 {
+		return ""
+	}
+	if len(segs) == 1 {
+		return segs[0].text
+	}
+	var b strings.Builder
+	for _, s := range segs {
+		b.WriteString(s.text)
+	}
+	return b.String()
+}
+
 func parseField(lex *Lexer) (Field, bool, error) {
 	var (
-		fieldStart          = -1
-		hasToken            bool
-		sawEquals           bool
-		keyQuoted           bool
-		keyNonSpaceUnquoted bool
-		valQuoted           bool
-		keyBuf              strings.Builder
-		keyQuotedBuf        strings.Builder
-		valBuf              strings.Builder
+		fieldStart = -1
+		hasToken   bool
+		sawEquals  bool
+		keySegs    []partSegment
+		valSegs    []partSegment
 	)
 	for {
 		tok, err := lex.Next()
@@ -69,7 +85,7 @@ func parseField(lex *Lexer) (Field, bool, error) {
 			if !hasToken {
 				return Field{}, false, &SyntaxError{Pos: tok.Pos, Msg: "empty field"}
 			}
-			f, err := finalizeField(fieldStart, sawEquals, keyQuoted, keyNonSpaceUnquoted, valQuoted, keyBuf.String(), keyQuotedBuf.String(), valBuf.String())
+			f, err := finalizeField(fieldStart, sawEquals, keySegs, valSegs)
 			if err != nil {
 				return Field{}, false, err
 			}
@@ -84,58 +100,75 @@ func parseField(lex *Lexer) (Field, bool, error) {
 			if !sawEquals {
 				sawEquals = true
 			} else {
-				valBuf.WriteByte('=')
+				valSegs = append(valSegs, partSegment{text: "="})
 			}
 		case TokenText:
 			if !sawEquals {
-				if strings.TrimSpace(tok.Text) != "" {
-					keyNonSpaceUnquoted = true
-				}
-				keyBuf.WriteString(tok.Text)
+				keySegs = append(keySegs, partSegment{text: tok.Text})
 			} else {
-				valBuf.WriteString(tok.Text)
+				valSegs = append(valSegs, partSegment{text: tok.Text})
 			}
 		case TokenQuoted:
 			if !sawEquals {
-				keyQuoted = true
-				keyBuf.WriteString(tok.Text)
-				keyQuotedBuf.WriteString(tok.Text)
+				keySegs = append(keySegs, partSegment{text: tok.Text, quoted: true})
 			} else {
-				valQuoted = true
-				valBuf.WriteString(tok.Text)
+				valSegs = append(valSegs, partSegment{text: tok.Text, quoted: true})
 			}
 		}
 	}
 }
 
-func finalizeField(pos int, sawEquals, keyQuoted, keyNonSpaceUnquoted, valQuoted bool, rawKey, quotedKey, rawVal string) (Field, error) {
+func trimOuterUnquoted(segs []partSegment) []partSegment {
+	for len(segs) > 0 && !segs[0].quoted {
+		segs[0].text = strings.TrimLeft(segs[0].text, " \t\r\n")
+		if segs[0].text != "" {
+			break
+		}
+		segs = segs[1:]
+	}
+	for len(segs) > 0 && !segs[len(segs)-1].quoted {
+		last := len(segs) - 1
+		segs[last].text = strings.TrimRight(segs[last].text, " \t\r\n")
+		if segs[last].text != "" {
+			break
+		}
+		segs = segs[:last]
+	}
+	return segs
+}
+
+func finalizeField(pos int, sawEquals bool, keySegs, valSegs []partSegment) (Field, error) {
+	keySegs = trimOuterUnquoted(keySegs)
+
 	// Preserve Docker CSV compatibility for full-field quoted entries such as
 	// "src=/tmp/a,b" where no unquoted '=' was seen.
-	if !sawEquals && keyQuoted && !keyNonSpaceUnquoted {
-		if k, v, ok := strings.Cut(quotedKey, "="); ok {
+	if !sawEquals && len(keySegs) == 1 && keySegs[0].quoted {
+		if k, v, ok := strings.Cut(keySegs[0].text, "="); ok {
+			k = strings.TrimSpace(k)
+			if k == "" {
+				return Field{}, &SyntaxError{Pos: pos, Msg: "empty key"}
+			}
 			return Field{
-				Key:      strings.TrimSpace(k),
+				Key:      k,
 				Value:    v,
 				HasValue: true,
 				Pos:      pos,
 			}, nil
 		}
-		return Field{Key: quotedKey, Pos: pos}, nil
+		if keySegs[0].text == "" {
+			return Field{}, &SyntaxError{Pos: pos, Msg: "empty field"}
+		}
+		return Field{Key: keySegs[0].text, Pos: pos}, nil
 	}
 
-	key := rawKey
-	if !keyQuoted {
-		key = strings.TrimSpace(key)
-	} else if !keyNonSpaceUnquoted {
-		key = quotedKey
-	}
-	if key == "" && !sawEquals {
+	key := joinPartSegments(keySegs)
+	if key == "" {
+		if sawEquals {
+			return Field{}, &SyntaxError{Pos: pos, Msg: "empty key"}
+		}
 		return Field{}, &SyntaxError{Pos: pos, Msg: "empty field"}
 	}
-	val := rawVal
-	if sawEquals && !valQuoted {
-		val = strings.TrimSpace(val)
-	}
+	val := joinPartSegments(valSegs)
 	return Field{
 		Key:      key,
 		Value:    val,

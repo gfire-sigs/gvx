@@ -113,6 +113,33 @@ func TestParse(t *testing.T) {
 				{Key: "LAYER", Value: "L3", HasValue: true, Pos: 26},
 			},
 		},
+		{
+			name: "unquoted whitespace around quoted value trimmed while inner spaces kept",
+			in:   `link, socket = " /tmp/a, b/link.sock " , layer=l3`,
+			want: []Field{
+				{Key: "link", HasValue: false, Pos: 0},
+				{Key: "socket", Value: " /tmp/a, b/link.sock ", HasValue: true, Pos: 5},
+				{Key: "layer", Value: "l3", HasValue: true, Pos: 40},
+			},
+		},
+		{
+			name: "apostrophes inside unquoted paths kept verbatim",
+			in:   `type=bind,src=/Users/O'Brien/work,dst=/tmp/alice's`,
+			want: []Field{
+				{Key: "type", Value: "bind", HasValue: true, Pos: 0},
+				{Key: "src", Value: "/Users/O'Brien/work", HasValue: true, Pos: 10},
+				{Key: "dst", Value: "/tmp/alice's", HasValue: true, Pos: 34},
+			},
+		},
+		{
+			name: "windows path with apostrophe kept verbatim",
+			in:   `type=bind,src=C:\Users\O'Brien\work,dst=/g`,
+			want: []Field{
+				{Key: "type", Value: "bind", HasValue: true, Pos: 0},
+				{Key: "src", Value: `C:\Users\O'Brien\work`, HasValue: true, Pos: 10},
+				{Key: "dst", Value: "/g", HasValue: true, Pos: 36},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := Parse(tc.in)
@@ -139,6 +166,11 @@ func TestParseErrors(t *testing.T) {
 		{"a=1,   ,b=2", "empty field"},
 		{`src="/tmp/unterminated`, `unterminated " quote`},
 		{`src='/tmp/unterminated`, `unterminated ' quote`},
+		{"=val", "empty key"},
+		{`""=val`, "empty key"},
+		{`"=val"`, "empty key"},
+		{`""`, "empty field"},
+		{`a=1,"",b=2`, "empty field"},
 	} {
 		got, err := Parse(tc.in)
 		if err == nil {
