@@ -15,6 +15,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/abi/abi_windows.go` | Host specifies the guest ABI target on Windows hosts. |
 | `pkg/abi/linux/ioctl_tun_xplat.go` | Additional /dev/net/tun ioctl numbers, flags, and offload bits from uapi/linux/if_tun.h. |
 | `pkg/abi/linux/ioctl_xplat.go` | ioctl(2) requests of uapi/linux/sockios.h that gvx adds to the list in ioctl.go. |
+| `pkg/abi/linux/iouring_xplat.go` | Additional io_uring_setup(2) flags beyond iouring.go. |
 | `pkg/abi/linux/mm_tasksize_xplat.go` | The upstream initializer of TaskSize takes the first size that makes mmap return EINVAL. |
 | `pkg/abi/linux/netlink_xplat.go` | Netlink ACK flags from uapi/linux/netlink.h that gvx adds alongside netlink.go without modifying the upstream file. |
 | `pkg/aio/aio_darwin.go` | LinuxQueue is an alias for GoQueue on macOS. |
