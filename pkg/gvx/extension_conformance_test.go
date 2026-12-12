@@ -82,7 +82,7 @@ func TestExtensionLockdownSecondSandboxHelper(t *testing.T) {
 			}
 			t.Fatalf("applyExtensionTestLockdown: %v", lerr)
 		}
-		recordProcessExtensionLockdown([]int{42}, deviceGrants{})
+		recordProcessExtensionLockdown([]int{42}, deviceGrants{paths: []string{"/dev/null"}})
 		platName = "systrap"
 	} else {
 		var err error
@@ -154,7 +154,7 @@ func TestExtensionLockdownSecondSandboxHelper(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		ungrantedDevExt := &conformanceExtension{
 			name:        "ungranted-device",
-			hostDevices: []string{"/dev/null"},
+			hostDevices: []string{"/dev/zero"},
 		}
 		sbDev := &Sandbox{
 			cfg:      Config{Extensions: []Extension{ungrantedDevExt}},
@@ -164,6 +164,21 @@ func TestExtensionLockdownSecondSandboxHelper(t *testing.T) {
 			t.Fatalf("openExtensions(ungranted HostDevices after lockdown) err = %v, want ErrLockdownActive", err)
 		}
 		_ = sbDev.Close()
+
+		// A host device already covered by the active lockdown must pass
+		// openExtensions cleanly without invoking os.Stat/open under seccomp.
+		grantedDevExt := &conformanceExtension{
+			name:        "granted-device",
+			hostDevices: []string{"/dev/null"},
+		}
+		sbGranted := &Sandbox{
+			cfg:      Config{Extensions: []Extension{grantedDevExt}},
+			platName: platName,
+		}
+		if err := sbGranted.openExtensions(ctx); err != nil {
+			t.Fatalf("openExtensions(granted HostDevices after lockdown) err = %v, want nil", err)
+		}
+		_ = sbGranted.Close()
 	}
 
 	// On macOS with HVF available, also verify the full New() path rejects both

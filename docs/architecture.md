@@ -519,7 +519,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `kvm` `sharedKVMState`, `globalOnce`, `machinePool`, `deferredMmapEntries`, `sigsysHandlerOnce` | `platform/kvm`, `pkg/gvx` | Upstream Linux KVM keeps process-wide physical-map and machine-pool state; `gvx` tracks deferred `SYS_MMAP` trapping across sandboxes. |
 | `hvf` shared VM (`vmGlobal`) | `platform/hvf` | XNU permits one VM per process; platforms reference-count it with separate page tables. |
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
-| Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), or `CapDebug` logging. |
+| Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `extLockdownDevices`, `hostDevDirFD`, `nvproxy.hostDevDirFDPlusOne`, `nvproxy.cachedHostProbe`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), pinned `/dev` descriptor for extension device grants, or `CapDebug` logging. |
 | Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
 | Per-Sandbox Owned State | Owning Key |

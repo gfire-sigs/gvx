@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux && nvproxy && (ext_nvproxy || ext_all)
+//go:build linux && !android && nvproxy && (ext_nvproxy || ext_all)
 
 // The plugin needs the nvproxy device proxy and its seccomp rules, which only
 // Linux builds with -tags nvproxy carry. Other builds leave it out, so

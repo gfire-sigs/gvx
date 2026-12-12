@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"z.gfire.dev/gvx/pkg/gvx"
+	"z.gfire.dev/gvx/pkg/sentry/devices/nvproxy/nvconf"
 )
 
 // defaultCaps are the driver capabilities exposed when Options.Caps is
@@ -49,6 +50,8 @@ type Extension struct {
 
 // NewExtension returns an nvproxy extension with opts.
 func NewExtension(opts Options) *Extension {
+	opts.DriverVersion = strings.TrimSpace(opts.DriverVersion)
+	opts.Caps = strings.TrimSpace(opts.Caps)
 	if opts.Caps == "" {
 		opts.Caps = defaultCaps
 	}
@@ -65,6 +68,14 @@ func (e *Extension) Options() Options { return e.opts }
 func (e *Extension) Validate(env gvx.ValidationEnv) error {
 	if env.HasCheckpoint || env.IsRestore {
 		return gvx.ErrCheckpointExtensionUnsupported
+	}
+	if _, err := parseCaps(e.opts.Caps); err != nil {
+		return err
+	}
+	if e.opts.DriverVersion != "" {
+		if _, err := nvconf.DriverVersionFrom(e.opts.DriverVersion); err != nil {
+			return fmt.Errorf("%w: driver version %q: %v", gvx.ErrInvalidConfig, e.opts.DriverVersion, err)
+		}
 	}
 	if env.GOOS != "linux" || !hostSupported {
 		return fmt.Errorf("%w: NVIDIA GPUs need a Linux build with -tags nvproxy", gvx.ErrPlatformUnavailable)
@@ -108,23 +119,26 @@ func (p *CLIPlugin) RegisterFlags(fs *flag.FlagSet) {
 
 // ApplyConfig implements rungvx.CLIPlugin.ApplyConfig.
 func (p *CLIPlugin) ApplyConfig(cfg *gvx.Config) error {
-	if p.gpus == "" {
-		if p.driverVersion != "" || p.caps != "" {
+	gpus := strings.TrimSpace(p.gpus)
+	driverVersion := strings.TrimSpace(p.driverVersion)
+	caps := strings.TrimSpace(p.caps)
+	if gpus == "" {
+		if driverVersion != "" || caps != "" {
 			return fmt.Errorf("%w: --gpu-driver-version and --gpu-caps need --gpus", gvx.ErrInvalidConfig)
 		}
 		return nil
 	}
-	if p.gpus != "all" {
-		return fmt.Errorf("%w: --gpus=%q: only \"all\" is supported", gvx.ErrInvalidConfig, p.gpus)
+	if gpus != "all" {
+		return fmt.Errorf("%w: --gpus=%q: only \"all\" is supported", gvx.ErrInvalidConfig, gpus)
 	}
-	if p.caps != "" {
-		if _, err := parseCaps(p.caps); err != nil {
+	if caps != "" {
+		if _, err := parseCaps(caps); err != nil {
 			return err
 		}
 	}
-	version := p.driverVersion
+	version := driverVersion
 	if version == "" && p.getenv != nil {
-		version = p.getenv(EnvDriverVersion)
+		version = strings.TrimSpace(p.getenv(EnvDriverVersion))
 	}
 	if p.getenv != nil {
 		switch strings.ToLower(strings.TrimSpace(p.getenv(EnvAllowLandlockV4))) {
@@ -135,7 +149,7 @@ func (p *CLIPlugin) ApplyConfig(cfg *gvx.Config) error {
 			return fmt.Errorf("%w: %s=%q: want 1 or true", gvx.ErrInvalidConfig, EnvAllowLandlockV4, p.getenv(EnvAllowLandlockV4))
 		}
 	}
-	cfg.Extensions = append(cfg.Extensions, NewExtension(Options{DriverVersion: version, Caps: p.caps}))
+	cfg.Extensions = append(cfg.Extensions, NewExtension(Options{DriverVersion: version, Caps: caps}))
 	return nil
 }
 

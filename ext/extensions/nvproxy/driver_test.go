@@ -58,6 +58,9 @@ func TestResolveDriverVersion(t *testing.T) {
 			wantErr: []string{"570.211.01 is not supported", "supported on branch 570: 570.124.06, 570.195.03"}},
 		{name: "override bad", host: "570.211.01", override: "x", wantErr: []string{"driver version \"x\""}},
 		{name: "host bad", host: "garbage", wantErr: []string{"host driver version \"garbage\""}},
+		{name: "two-part version", host: "570.124", unsupported: true,
+			wantErr: []string{"570.124", "branch 570 is 570.124.06"}},
+		{name: "empty host", host: "", wantErr: []string{"host driver version \"\""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ResolveDriverVersion(tc.host, tc.override, supported)

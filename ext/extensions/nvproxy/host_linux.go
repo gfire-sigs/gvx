@@ -1,4 +1,4 @@
-//go:build linux && nvproxy
+//go:build linux && !android && nvproxy
 
 // Copyright 2026 The gVisor Authors.
 //
@@ -19,9 +19,12 @@ package nvproxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -36,10 +39,70 @@ import (
 // hostSupported reports whether this build can pass NVIDIA GPUs to the guest.
 const hostSupported = true
 
-var nvidiaMinorName = regexp.MustCompile(`^nvidia([0-9]+)$`)
+var nvidiaMinorName = regexp.MustCompile(`^nvidia(0|[1-9][0-9]*)$`)
 
 // hostDev is the host /dev directory. Tests replace it.
 var hostDev = "/dev"
+
+// hostProbe caches the immutable host NVIDIA discovery facts gathered before
+// host lockdown so subsequent sandboxes in the same locked-down process can
+// reuse them without invoking blocked open/stat/readdir syscalls.
+type hostProbe struct {
+	raw         string
+	params      *nvconf.HostSettings
+	minors      []uint32
+	uvmTools    bool
+	uvmToolsErr error
+}
+
+var (
+	hostProbeMu     sync.Mutex
+	cachedHostProbe *hostProbe
+)
+
+func probeHost() (*hostProbe, error) {
+	hostProbeMu.Lock()
+	defer hostProbeMu.Unlock()
+	if cachedHostProbe != nil && hostDev == "/dev" {
+		return cachedHostProbe, nil
+	}
+	raw, err := nvconf.HostDriverVersion()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: nvproxy: %v", gvx.ErrPlatformUnavailable, err)
+		}
+		return nil, fmt.Errorf("nvproxy: %w", err)
+	}
+	params, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: nvproxy: %v", gvx.ErrPlatformUnavailable, err)
+		}
+		return nil, fmt.Errorf("nvproxy: %w", err)
+	}
+	if _, err := os.Stat(filepath.Join(hostDev, "nvidia-uvm")); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: GPU passthrough needs %s/nvidia-uvm (is the nvidia_uvm kernel module loaded?): %v", gvx.ErrPlatformUnavailable, hostDev, err)
+		}
+		return nil, fmt.Errorf("nvproxy: stat %s/nvidia-uvm: %w", hostDev, err)
+	}
+	minors, err := hostMinors()
+	if err != nil {
+		return nil, err
+	}
+	_, uvmToolsErr := os.Stat(filepath.Join(hostDev, "nvidia-uvm-tools"))
+	p := &hostProbe{
+		raw:         raw,
+		params:      params,
+		minors:      minors,
+		uvmTools:    uvmToolsErr == nil,
+		uvmToolsErr: uvmToolsErr,
+	}
+	if hostDev == "/dev" {
+		cachedHostProbe = p
+	}
+	return p, nil
+}
 
 // bound holds the host NVIDIA state probed before lockdown. It opens no host
 // descriptor itself: core pins /dev and passes it to AttachKernel.
@@ -59,35 +122,33 @@ type bound struct {
 // lists the host device files before lockdown.
 func openHost(_ context.Context, opts Options, env gvx.PreLockdownEnv) (gvx.BoundExtension, error) {
 	nvproxy.Init()
-	raw, err := nvconf.HostDriverVersion()
-	if err != nil {
-		return nil, fmt.Errorf("nvproxy: %w", err)
-	}
-	version, err := ResolveDriverVersion(raw, opts.DriverVersion, nvproxy.SupportedDrivers())
-	if err != nil {
-		return nil, err
-	}
 	caps, err := parseCaps(opts.Caps)
 	if err != nil {
 		return nil, err
 	}
-	params, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("nvproxy: %w", err)
-	}
-	minors, err := hostMinors()
+	probe, err := probeHost()
 	if err != nil {
 		return nil, err
 	}
-	b := &bound{host: raw, version: version, caps: caps, params: params, minors: minors}
+	version, err := ResolveDriverVersion(probe.raw, opts.DriverVersion, nvproxy.SupportedDrivers())
+	if err != nil {
+		return nil, err
+	}
+	b := &bound{
+		host:    probe.raw,
+		version: version,
+		caps:    caps,
+		params:  probe.params,
+		minors:  slices.Clone(probe.minors),
+	}
 	if caps&nvconf.CapProfiling != 0 {
-		if _, err := os.Stat(hostDev + "/nvidia-uvm-tools"); err != nil {
-			return nil, fmt.Errorf("%w: GPU capability profiling needs %s/nvidia-uvm-tools: %v", gvx.ErrPlatformUnavailable, hostDev, err)
+		if !probe.uvmTools {
+			return nil, fmt.Errorf("%w: GPU capability profiling needs %s/nvidia-uvm-tools: %v", gvx.ErrPlatformUnavailable, hostDev, probe.uvmToolsErr)
 		}
 		b.uvmTools = true
 	}
 	if env.Logf != nil {
-		env.Logf("host driver %s, nvproxy driver %s, capabilities %s, devices %v", raw, version, caps, minors)
+		env.Logf("host driver %s, nvproxy driver %s, capabilities %s, devices %v", probe.raw, version, caps, b.minors)
 	}
 	return b, nil
 }
@@ -143,12 +204,15 @@ func (b *bound) AttachKernel(_ context.Context, kenv *gvx.KernelEnv) error {
 	if b.closed {
 		return gvx.ErrSandboxClosing
 	}
+	if b.info != nil {
+		return fmt.Errorf("nvproxy: already attached")
+	}
 	if kenv.HostDevDirFD < 0 {
 		return fmt.Errorf("nvproxy: core pinned no %s descriptor", hostDev)
 	}
 	// Core pins one /dev descriptor per process and never closes it, so every
 	// sandbox in the process shares the value.
-	nvproxy.HostDevDirFD = kenv.HostDevDirFD
+	nvproxy.SetHostDevDirFD(kenv.HostDevDirFD)
 	info, err := nvproxy.Register(kenv.VFS, &nvproxy.Options{
 		DriverVersion:    b.version,
 		DriverCaps:       b.caps,

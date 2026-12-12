@@ -14,7 +14,10 @@
 
 package nvproxy
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 func TestDevicePathnames(t *testing.T) {
 	var none Options
@@ -33,4 +36,30 @@ func TestDevicePathnames(t *testing.T) {
 			t.Errorf("minor %d pathname %q, want %q", minor, got, want)
 		}
 	}
+}
+
+func TestSetHostDevDirFD(t *testing.T) {
+	saved := HostDevDirFD()
+	t.Cleanup(func() { SetHostDevDirFD(saved) })
+
+	SetHostDevDirFD(-1)
+	if got := HostDevDirFD(); got != -1 {
+		t.Fatalf("HostDevDirFD() = %d, want -1", got)
+	}
+	SetHostDevDirFD(7)
+	if got := HostDevDirFD(); got != 7 {
+		t.Fatalf("HostDevDirFD() = %d, want 7", got)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				SetHostDevDirFD(7)
+				_ = HostDevDirFD()
+			}
+		}()
+	}
+	wg.Wait()
 }

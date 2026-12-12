@@ -307,6 +307,9 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 
 		bound, err := ext.OpenPreLockdown(ctx, env)
 		if err != nil {
+			if (alreadyLocked || hostlockdown.IsLockedDown()) && errors.Is(err, os.ErrPermission) {
+				return fmt.Errorf("gvx: open extension %q under active lockdown: %w (%v)", extName, ErrLockdownActive, err)
+			}
 			return fmt.Errorf("gvx: open extension %q: %w", extName, err)
 		}
 		if bound == nil {
@@ -335,6 +338,11 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 		}
 		s.mu.Lock()
 		s.extRecvMsgFDs = slices.Clone(recvMsgFDs)
+		s.extDevices = deviceGrants{
+			paths:       slices.Clone(devices.paths),
+			nvproxy:     devices.nvproxy,
+			nvproxyCaps: devices.nvproxyCaps,
+		}
 		s.mu.Unlock()
 
 		if alreadyLocked || hostlockdown.IsLockedDown() {
@@ -377,19 +385,34 @@ func (s *Sandbox) openExtensionDevices(devices deviceGrants, alreadyLocked bool)
 	if devices.empty() {
 		return nil
 	}
+	procLockdownMu.RLock()
+	if alreadyLocked || hostlockdown.IsLockedDown() {
+		procLockdownMu.RUnlock()
+		s.mu.Lock()
+		s.extDevices = devices
+		s.mu.Unlock()
+		// Under an active lockdown, covered device paths were already verified
+		// and /dev was already pinned before lockdown was applied. Calling
+		// os.Stat or open("/dev") here would hit seccomp.
+		return s.verifyActiveExtensionLockdown()
+	}
 	if err := checkHostDevices(devices.paths); err != nil {
+		procLockdownMu.RUnlock()
 		return err
 	}
-	if !s.cfg.DisableHostLockdown && !alreadyLocked {
+	if !s.cfg.DisableHostLockdown {
 		if _, err := checkDeviceLockdown(devices, runtime.GOOS, s.cfg.AllowBindAttach, landlockABI(), s.cfg.DeviceLandlockV4); err != nil {
+			procLockdownMu.RUnlock()
 			return fmt.Errorf("gvx: extension host devices: %w", err)
 		}
 	}
 	if len(devices.paths) > 0 {
 		if _, err := pinHostDevDir(); err != nil {
+			procLockdownMu.RUnlock()
 			return err
 		}
 	}
+	procLockdownMu.RUnlock()
 	s.mu.Lock()
 	s.extDevices = devices
 	s.mu.Unlock()

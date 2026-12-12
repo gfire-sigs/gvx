@@ -1,4 +1,4 @@
-//go:build !(linux && nvproxy)
+//go:build !(linux && !android && nvproxy)
 
 // Copyright 2026 The gVisor Authors.
 //

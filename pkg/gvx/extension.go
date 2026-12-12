@@ -69,8 +69,9 @@ type ExtensionLockdown struct {
 	// the process and passes it as KernelEnv.HostDevDirFD. Under host lockdown,
 	// core grants Landlock read, write, and IOCTL_DEV on exactly these paths
 	// and allows openat(2) relative to that descriptor only. Core rejects the
-	// sandbox when Landlock would not be enforced at ABI v5 or later: on a
-	// kernel without Landlock or with an older ABI, on Android, and with
+	// sandbox when Landlock would not be enforced at ABI v5 or later (unless
+	// Config.DeviceLandlockV4 is set and ABI v4 is enforced, with a warning):
+	// on a kernel without Landlock or with an older ABI, on Android, and with
 	// Config.AllowBindAttach, which skips Landlock.
 	HostDevices []string
 
@@ -78,7 +79,7 @@ type ExtensionLockdown struct {
 	// HostDevices need. Core maps each name to rules defined in core code;
 	// unknown names fail. A name applies only under host lockdown on Linux.
 	//
-	//   - "nvproxy": the ioctl, mmap, and mremap rules of the nvproxy NVIDIA
+	//   - "nvproxy": the ioctl, mmap, mremap, and madvise rules of the nvproxy NVIDIA
 	//     device proxy for the default driver capabilities (compute,utility).
 	//     "nvproxy:<caps>" selects a comma-separated capability list, as in
 	//     NVIDIA_DRIVER_CAPABILITIES. It needs a Linux build with -tags

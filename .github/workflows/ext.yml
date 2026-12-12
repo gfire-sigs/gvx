@@ -15,6 +15,9 @@ on:
       - "pkg/sentry/vfs/**"
       - "pkg/sentry/memmap/**"
       - "pkg/sentry/devices/nvproxy/**"
+      - "pkg/abi/nvgpu/**"
+      - "pkg/hostlockdown/**"
+      - "runsc/boot/filter/config/**"
       - "scripts/repro-build.sh"
       - "scripts/slim-build.sh"
       - "UPSTREAM_COMMIT"
@@ -29,6 +32,9 @@ on:
       - "pkg/sentry/vfs/**"
       - "pkg/sentry/memmap/**"
       - "pkg/sentry/devices/nvproxy/**"
+      - "pkg/abi/nvgpu/**"
+      - "pkg/hostlockdown/**"
+      - "runsc/boot/filter/config/**"
       - "scripts/repro-build.sh"
       - "scripts/slim-build.sh"
       - "UPSTREAM_COMMIT"
@@ -69,6 +75,7 @@ jobs:
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build -tags ext_gpu ./...
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build -tags ext_all ./...
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build -tags ext_all,nvproxy ./...
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build -tags ext_nvproxy,nvproxy ./...
             echo "::endgroup::"
           done
       - name: Vet ext across all target platforms
@@ -77,6 +84,7 @@ jobs:
             echo "::group::vet ext $target"
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext vet -tags ext_all ./...
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext vet -tags ext_all,nvproxy ./...
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext vet -tags ext_nvproxy,nvproxy ./...
             echo "::endgroup::"
           done
       - name: Verify deterministic ext repro build and nginx-style version output
@@ -240,6 +248,12 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go -C ext test -count=1 -tags ext_all ./...
+      - name: Test ext with nvproxy and race detector
+        run: go -C ext test -race -count=1 -tags ext_all,nvproxy ./...
+      - name: Test ext with nvproxy pure-Go (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go -C ext test -count=1 -tags ext_all,nvproxy ./...
 
   test-darwin:
     name: test ext darwin/arm64

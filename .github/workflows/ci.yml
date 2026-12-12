@@ -259,6 +259,9 @@ jobs:
       - name: Test core and runtime packages
         if: matrix.shard == 'runtime'
         run: go test -race -count=1 $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/... ./pkg/sentry/platform/kvm/...
+      - name: Test nvproxy core packages with -tags nvproxy
+        if: matrix.shard == 'runtime'
+        run: go test -race -count=1 -tags nvproxy ./pkg/gvx/... ./pkg/sentry/devices/nvproxy/...
       # The release builds without cgo, so the steps below do too. The race
       # step above runs the systrap package in a cgo build.
       - name: Test systrap engine and end-to-end suite

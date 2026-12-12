@@ -1,4 +1,4 @@
-//go:build linux && nvproxy
+//go:build linux && !android && nvproxy
 
 // Copyright 2026 The gVisor Authors.
 //
@@ -18,6 +18,7 @@ package nvproxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -30,7 +31,7 @@ import (
 
 func TestHostMinors(t *testing.T) {
 	dir := t.TempDir()
-	for _, name := range []string{"nvidia0", "nvidia12", "nvidiactl", "nvidia-uvm", "nvidia-modeset", "nvidia256", "null"} {
+	for _, name := range []string{"nvidia0", "nvidia00", "nvidia12", "nvidia247", "nvidia248", "nvidiactl", "nvidia-uvm", "nvidia-modeset", "nvidia256", "null"} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -43,7 +44,7 @@ func TestHostMinors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []uint32{0, 12}; !slices.Equal(minors, want) {
+	if want := []uint32{0, 12, 247}; !slices.Equal(minors, want) {
 		t.Fatalf("minors = %v, want %v", minors, want)
 	}
 
@@ -65,6 +66,23 @@ func TestBoundLockdownRequirements(t *testing.T) {
 	}
 	if b.NeedsHelperSpawn() || b.CheckpointPolicy() != gvx.CheckpointUnsupported {
 		t.Fatal("bound must not spawn helpers and must refuse checkpoints")
+	}
+
+	bProf := &bound{host: "570.195.03", minors: []uint32{0}, uvmTools: true, caps: nvconf.DefaultDriverCaps | nvconf.CapProfiling}
+	reqProf := bProf.LockdownRequirements()
+	if !slices.Contains(reqProf.HostDevices, "/dev/nvidia-uvm-tools") {
+		t.Fatalf("profiling HostDevices = %q, want /dev/nvidia-uvm-tools", reqProf.HostDevices)
+	}
+	raw, err := bProf.Inspect()
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("Inspect JSON: %v", err)
+	}
+	if parsed["host_driver"] != "570.195.03" {
+		t.Errorf("Inspect host_driver = %v, want 570.195.03", parsed["host_driver"])
 	}
 }
 

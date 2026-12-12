@@ -20,7 +20,7 @@ CUDA and other NVIDIA user-space drivers talk to the kernel driver through ioctl
 2. `Extension.Validate` rejects checkpoint directories, restore, and builds other than Linux with `-tags nvproxy`.
 3. `Extension.OpenPreLockdown` reads the host driver version, resolves the nvproxy driver version, parses the capabilities, and lists `/dev/nvidia<N>` (`ext/extensions/nvproxy/host_linux.go`). It opens no host descriptor.
 4. `LockdownRequirements` returns the device paths in `HostDevices` and `nvproxy:<caps>` in `DeviceFilters` (`ext/extensions/nvproxy/lockdown.go`). Core validates both, pins `/dev`, and adds the Landlock device grants and seccomp rules (`pkg/gvx/extension_devices.go`).
-5. `AttachKernel` sets `nvproxy.HostDevDirFD` from `KernelEnv.HostDevDirFD` and calls `nvproxy.Register` with `DeviceFileMinors`, so `devtmpfs` creates guest device files for the host GPUs only.
+5. `AttachKernel` calls `nvproxy.SetHostDevDirFD(kenv.HostDevDirFD)` and `nvproxy.Register` with `DeviceFileMinors`, so `devtmpfs` creates guest device files for the host GPUs only.
 
 The extension spawns no helper and reports `CheckpointUnsupported`.
 
@@ -30,7 +30,7 @@ The extension spawns no helper and reports `CheckpointUnsupported`.
 
 ### 2.3 Host Lockdown
 
-Under host lockdown, the Sentry opens the host devices with `openat(2)` relative to the core-pinned `/dev` descriptor. Landlock grants read, write, and `IOCTL_DEV` on the listed device paths only, and seccomp allows the nvproxy ioctls of the selected capabilities. Core refuses the sandbox when Landlock ABI v5 or later would not be enforced, unless `GVX_GPU_ALLOW_LANDLOCK_V4` is set to `1` and the kernel has ABI v4. Then Landlock still limits opens to the device paths and host mounts, and seccomp still limits the ioctl commands. `IOCTL_DEV` only covers devices opened after the ruleset is enforced, and host mounts never receive it, so the one check v4 gives up is the denial of ioctls on device nodes that already exist inside a mounted host directory (a rootless Sentry cannot create new ones). gvx names that gap in a warning on every such run. With `-lockdown=false`, no confinement applies and the extension still uses the pinned descriptor.
+Under host lockdown, the Sentry opens the host devices with `openat(2)` relative to the core-pinned `/dev` descriptor. Landlock grants read, write, and `IOCTL_DEV` on the listed device paths only, and seccomp allows the nvproxy ioctls of the selected capabilities. Core refuses the sandbox when Landlock ABI v5 or later would not be enforced, unless `GVX_GPU_ALLOW_LANDLOCK_V4` is set to `1` or `true` and the kernel has ABI v4. Then Landlock still limits opens to the device paths and host mounts, and seccomp still limits the ioctl commands. `IOCTL_DEV` only covers devices opened after the ruleset is enforced, and host mounts never receive it, so the one check v4 gives up is the denial of ioctls on device nodes that already exist inside a mounted host directory (a rootless Sentry cannot create new ones). gvx names that gap in a warning on every such run. With `-lockdown=false`, no confinement applies and the extension still uses the pinned descriptor.
 
 ---
 
@@ -54,4 +54,4 @@ Under host lockdown, the Sentry opens the host devices with `openat(2)` relative
 | `ext/extensions/nvproxy/host_other.go` | Stub for every other build. |
 | `ext/cmd/rungvx/register_nvproxy.go` | Registers the plugin in Linux builds with `-tags nvproxy` and `ext_nvproxy` or `ext_all`. |
 | `pkg/gvx/extension_devices.go`, `pkg/gvx/extension_devices_linux.go` | Core validation of `HostDevices` and `DeviceFilters`, the pinned `/dev` descriptor, and the seccomp rules. |
-| `pkg/sentry/devices/nvproxy/nvproxy.go` | `HostDevDirFD` and `Options.DeviceFileMinors`. |
+| `pkg/sentry/devices/nvproxy/nvproxy.go` | `SetHostDevDirFD`, `HostDevDirFD`, and `Options.DeviceFileMinors`. |

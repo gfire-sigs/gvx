@@ -19,6 +19,7 @@ package gvx
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 
@@ -46,12 +47,22 @@ func openHostDevDir() (int, error) {
 // character device, before any descriptor is pinned.
 func checkHostDevices(paths []string) error {
 	for _, p := range paths {
-		info, err := os.Stat(p)
+		info, err := os.Lstat(p)
 		if err != nil {
 			return fmt.Errorf("gvx: extension host device: %w", err)
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: extension host device %q must not be a symlink", ErrInvalidConfig, p)
+		}
 		if info.Mode()&os.ModeCharDevice == 0 {
 			return fmt.Errorf("%w: extension host device %q is not a character device", ErrInvalidConfig, p)
+		}
+		resolved, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return fmt.Errorf("gvx: extension host device: %w", err)
+		}
+		if resolved != p {
+			return fmt.Errorf("%w: extension host device %q resolves through a symlink to %q", ErrInvalidConfig, p, resolved)
 		}
 	}
 	return nil
@@ -63,7 +74,7 @@ func checkHostDevices(paths []string) error {
 // owns is enabled through opt, so it must run before config.Rules(opt).
 func (s *Sandbox) extensionDeviceSeccompRules(opt *config.Options) seccomp.SyscallRules {
 	rules := seccomp.NewSyscallRules()
-	g := s.extDevices
+	g := s.snapshotExtDevices()
 	if g.nvproxy && nvproxyFiltersBuilt {
 		opt.NVProxy = true
 		opt.NVProxyCaps = g.nvproxyCaps
@@ -72,7 +83,7 @@ func (s *Sandbox) extensionDeviceSeccompRules(opt *config.Options) seccomp.Sysca
 		rules.Add(unix.SYS_OPENAT, seccomp.PerArg{
 			seccomp.EqualTo(uintptr(fd)),
 			seccomp.AnyValue{},
-			seccomp.AnyValue{},
+			seccomp.MaskedEqual(unix.O_NOFOLLOW|unix.O_CREAT|unix.O_TRUNC|(unix.O_TMPFILE&^unix.O_DIRECTORY), unix.O_NOFOLLOW),
 			seccomp.AnyValue{},
 		})
 	}

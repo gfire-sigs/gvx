@@ -90,16 +90,6 @@ func (g deviceGrants) covers(o deviceGrants) bool {
 	return true
 }
 
-// relPaths returns the device paths relative to hostDevRoot, for openat(2)
-// on the pinned descriptor.
-func (g deviceGrants) relPaths() []string {
-	out := make([]string, 0, len(g.paths))
-	for _, p := range g.paths {
-		out = append(out, strings.TrimPrefix(p, hostDevRoot+"/"))
-	}
-	return out
-}
-
 // extensionDeviceGrants validates the device fields of req for a host with
 // goos and returns them as deviceGrants. nvproxyFilters reports whether this
 // build carries the nvproxy seccomp rules.
@@ -203,7 +193,10 @@ func checkDeviceLockdown(g deviceGrants, goos string, allowBindAttach bool, abi 
 		if abi == 0 {
 			return false, fmt.Errorf("%w: extension host devices need Landlock ABI v%d or later; Landlock is not available", ErrPlatformUnavailable, minDeviceLandlockABI)
 		}
-		return false, fmt.Errorf("%w: extension host devices need Landlock ABI v%d or later; the kernel has v%d (set DeviceLandlockV4 to accept v%d)", ErrPlatformUnavailable, minDeviceLandlockABI, abi, minDeviceLandlockABIOptIn)
+		if abi >= minDeviceLandlockABIOptIn {
+			return false, fmt.Errorf("%w: extension host devices need Landlock ABI v%d or later; the kernel has v%d (set DeviceLandlockV4 to accept v%d)", ErrPlatformUnavailable, minDeviceLandlockABI, abi, minDeviceLandlockABIOptIn)
+		}
+		return false, fmt.Errorf("%w: extension host devices need Landlock ABI v%d or later; the kernel has v%d", ErrPlatformUnavailable, minDeviceLandlockABI, abi)
 	}
 	return false, nil
 }
@@ -235,7 +228,7 @@ func pinHostDevDir() (int, error) {
 // extensionHostDevDirFD returns the pinned /dev descriptor when the bound
 // extensions of s list host devices, else -1.
 func (s *Sandbox) extensionHostDevDirFD() int {
-	if len(s.extDevices.paths) == 0 {
+	if len(s.snapshotExtDevices().paths) == 0 {
 		return -1
 	}
 	hostDevDirMu.Lock()
@@ -246,8 +239,9 @@ func (s *Sandbox) extensionHostDevDirFD() int {
 // extensionDeviceMounts returns the lockdown device mounts of the host
 // devices that the bound extensions of s list.
 func (s *Sandbox) extensionDeviceMounts() []hostlockdown.HostMount {
-	out := make([]hostlockdown.HostMount, 0, len(s.extDevices.paths))
-	for _, p := range s.extDevices.paths {
+	paths := s.snapshotExtDevices().paths
+	out := make([]hostlockdown.HostMount, 0, len(paths))
+	for _, p := range paths {
 		out = append(out, hostlockdown.HostMount{Path: p, Device: true})
 	}
 	return out

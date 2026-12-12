@@ -97,6 +97,11 @@ func (s *Sandbox) applyHostLockdownWith(
 	if err != nil {
 		return st, err
 	}
+	if !installedBySelf {
+		if err := s.verifyActiveExtensionLockdown(); err != nil {
+			return hostlockdown.Status{}, err
+		}
+	}
 	// Apply returns the status of an earlier lockdown when one is active, so
 	// check the ABI that it actually enforced before granting host devices.
 	weak, err := checkDeviceLockdown(devices, runtime.GOOS, s.cfg.AllowBindAttach, st.LandlockABI, s.cfg.DeviceLandlockV4)
@@ -104,11 +109,6 @@ func (s *Sandbox) applyHostLockdownWith(
 		return hostlockdown.Status{}, fmt.Errorf("gvx: extension host devices: %w", err)
 	}
 	warnDeviceLandlockV4(s.cfg.Warnings, weak, st.LandlockABI)
-	if !installedBySelf {
-		if err := s.verifyActiveExtensionLockdown(); err != nil {
-			return hostlockdown.Status{}, err
-		}
-	}
 	return st, nil
 }
 

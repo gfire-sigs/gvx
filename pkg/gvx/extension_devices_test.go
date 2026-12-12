@@ -33,9 +33,6 @@ func TestExtensionDeviceGrantsValidatesHostDevices(t *testing.T) {
 	if !slices.Equal(g.paths, want) {
 		t.Fatalf("paths = %q, want sorted unique %q", g.paths, want)
 	}
-	if rel := g.relPaths(); !slices.Equal(rel, []string{"dri/renderD128", "nvidia0", "nvidiactl"}) {
-		t.Fatalf("relPaths = %q", rel)
-	}
 
 	for _, bad := range []string{
 		"",

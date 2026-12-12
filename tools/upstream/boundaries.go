@@ -212,7 +212,7 @@ var boundaryRules = []importRule{
 		pkg:           "ext/extensions/nvproxy",
 		tier:          Tier1Additive,
 		subtree:       true,
-		allowed:       []string{"pkg/gvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/devices/nvproxy", "pkg/sentry/devices/nvproxy/nvconf", "pkg/abi/nvgpu", xSysUnix},
+		allowed:       []string{"pkg/gvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/devices/nvproxy", "pkg/sentry/devices/nvproxy/nvconf", "pkg/abi/nvgpu"},
 		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 		forbiddenProd: []string{"pkg/gvx/exttest"},
 	},

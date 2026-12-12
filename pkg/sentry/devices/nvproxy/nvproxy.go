@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/nvgpu"
@@ -346,17 +347,33 @@ func openHostDevFile(ctx context.Context, relpath string, useDevGofer bool, open
 	return int32(hostFD), "", nil
 }
 
-// HostDevDirFD, when non-negative, is a descriptor of the host /dev directory.
-// Without a device gofer, host device files are then opened relative to it,
-// so an embedder that confines opens to pinned directory descriptors can
-// still serve them. Set it before Register; it is never closed here.
-var HostDevDirFD = -1
+// hostDevDirFDPlusOne stores the pinned host /dev directory descriptor plus 1
+// so its zero value represents -1 (unset) and concurrent sandboxes can read
+// and set it without data races.
+var hostDevDirFDPlusOne atomic.Int64
+
+// SetHostDevDirFD sets the pinned host /dev directory descriptor used when
+// opening host device files without a device gofer. Pass a negative value to
+// clear it. The descriptor is never closed by nvproxy.
+func SetHostDevDirFD(fd int) {
+	if fd < 0 {
+		hostDevDirFDPlusOne.Store(0)
+		return
+	}
+	hostDevDirFDPlusOne.Store(int64(fd) + 1)
+}
+
+// HostDevDirFD returns the pinned host /dev directory descriptor, or -1 when
+// unset.
+func HostDevDirFD() int {
+	return int(hostDevDirFDPlusOne.Load()) - 1
+}
 
 // openHostDev opens the host device file /dev/relpath.
 func openHostDev(relpath string, openFlags uint32) (int, error) {
 	flags := int(openFlags&unix.O_ACCMODE | unix.O_NOFOLLOW | unix.O_CLOEXEC)
-	if HostDevDirFD >= 0 {
-		return unix.Openat(HostDevDirFD, relpath, flags, 0)
+	if fd := HostDevDirFD(); fd >= 0 {
+		return unix.Openat(fd, relpath, flags, 0)
 	}
 	return unix.Openat(-1, filepath.Join("/dev", relpath), flags, 0)
 }

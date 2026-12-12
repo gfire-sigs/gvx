@@ -84,6 +84,15 @@ func TestValidate(t *testing.T) {
 	if err := e.Validate(gvx.ValidationEnv{GOOS: "linux", HasCheckpoint: true}); !errors.Is(err, gvx.ErrCheckpointExtensionUnsupported) {
 		t.Errorf("checkpoint: err %v", err)
 	}
+	if err := e.Validate(gvx.ValidationEnv{GOOS: "linux", IsRestore: true}); !errors.Is(err, gvx.ErrCheckpointExtensionUnsupported) {
+		t.Errorf("restore: err %v", err)
+	}
+	if err := NewExtension(Options{Caps: "bogus"}).Validate(gvx.ValidationEnv{GOOS: "linux"}); !errors.Is(err, gvx.ErrInvalidConfig) {
+		t.Errorf("bad caps: err %v, want ErrInvalidConfig", err)
+	}
+	if err := NewExtension(Options{DriverVersion: "garbage"}).Validate(gvx.ValidationEnv{GOOS: "linux"}); !errors.Is(err, gvx.ErrInvalidConfig) {
+		t.Errorf("bad driver version: err %v, want ErrInvalidConfig", err)
+	}
 	if err := e.Validate(gvx.ValidationEnv{GOOS: "darwin"}); !errors.Is(err, gvx.ErrPlatformUnavailable) {
 		t.Errorf("darwin: err %v", err)
 	}
@@ -101,7 +110,7 @@ func TestCLIPluginCaps(t *testing.T) {
 	if err != nil || len(cfg.Extensions) != 1 {
 		t.Fatalf("graphics: extensions %v, err %v", cfg.Extensions, err)
 	}
-	for _, bad := range []string{"bogus", "display", "fabric-imex-mgmt", ","} {
+	for _, bad := range []string{"bogus", "display", "compat32", "all,display", "fabric-imex-mgmt", ","} {
 		if _, err := applyArgs(t, nil, "--gpus=all", "--gpu-caps="+bad); !errors.Is(err, gvx.ErrInvalidConfig) {
 			t.Errorf("--gpu-caps=%s: err %v, want ErrInvalidConfig", bad, err)
 		}
@@ -142,6 +151,9 @@ func TestCLIPluginAllowLandlockV4(t *testing.T) {
 	cfg, err := applyArgs(t, map[string]string{EnvAllowLandlockV4: "1"})
 	if err != nil || cfg.DeviceLandlockV4 {
 		t.Fatalf("no --gpus: DeviceLandlockV4=%t err=%v, want unset", cfg.DeviceLandlockV4, err)
+	}
+	if cfg, err := applyArgs(t, map[string]string{EnvAllowLandlockV4: "yes"}); err != nil || cfg.DeviceLandlockV4 {
+		t.Fatalf("no --gpus with invalid %s: DeviceLandlockV4=%t err=%v, want ignored", EnvAllowLandlockV4, cfg.DeviceLandlockV4, err)
 	}
 	for _, tc := range []struct {
 		val  string

@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux
+//go:build linux && !android
 
 package gvx
 
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -130,7 +132,12 @@ func TestExtensionDeviceSeccompRules(t *testing.T) {
 		t.Fatal("no openat rule for the pinned /dev descriptor")
 	}
 	want := seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-		unix.SYS_OPENAT: seccomp.PerArg{seccomp.EqualTo(uintptr(fd)), seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.AnyValue{}},
+		unix.SYS_OPENAT: seccomp.PerArg{
+			seccomp.EqualTo(uintptr(fd)),
+			seccomp.AnyValue{},
+			seccomp.MaskedEqual(unix.O_NOFOLLOW|unix.O_CREAT|unix.O_TRUNC|(unix.O_TMPFILE&^unix.O_DIRECTORY), unix.O_NOFOLLOW),
+			seccomp.AnyValue{},
+		},
 	})
 	if rules.String() != want.String() {
 		t.Fatalf("rules = %v, want %v", rules, want)
@@ -148,5 +155,15 @@ func TestExtensionDeviceSeccompRules(t *testing.T) {
 	}
 	if nvproxyFiltersBuilt && opt.NVProxyCaps != 3 {
 		t.Fatalf("NVProxyCaps = %v, want 3", opt.NVProxyCaps)
+	}
+}
+
+func TestCheckHostDevicesRejectsSymlink(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "null-link")
+	if err := os.Symlink("/dev/null", link); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkHostDevices([]string{link}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("symlink to char device: err = %v, want ErrInvalidConfig", err)
 	}
 }

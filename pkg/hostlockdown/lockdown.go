@@ -340,15 +340,18 @@ func validateMounts(mounts []HostMount) error {
 // one combined with File or ReadOnly, and one whose path is not a character
 // device.
 func validateDeviceMount(m HostMount, abs string) error {
-	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+	if runtime.GOOS != "linux" {
 		return fmt.Errorf("hostlockdown: device mount %q needs Linux", m.Path)
 	}
 	if m.File || m.ReadOnly {
 		return fmt.Errorf("hostlockdown: device mount %q cannot also be a file or read-only mount", m.Path)
 	}
-	info, err := os.Stat(abs)
+	info, err := os.Lstat(abs)
 	if err != nil {
 		return fmt.Errorf("hostlockdown: stat device mount %q: %w", m.Path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("hostlockdown: device mount %q must not be a symlink", m.Path)
 	}
 	if info.Mode()&os.ModeCharDevice == 0 {
 		return fmt.Errorf("hostlockdown: device mount %q is not a character device", m.Path)
