@@ -276,8 +276,9 @@ func normalizeRelPath(cwd, p string) string {
 	if p == "" {
 		return ""
 	}
-	if filepath.IsAbs(p) && cwd != "" {
-		if rel, err := filepath.Rel(cwd, p); err == nil {
+	osPath := filepath.FromSlash(p)
+	if filepath.IsAbs(osPath) && cwd != "" {
+		if rel, err := filepath.Rel(cwd, osPath); err == nil {
 			p = rel
 		}
 	}

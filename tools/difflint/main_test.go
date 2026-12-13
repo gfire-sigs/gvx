@@ -113,15 +113,19 @@ func TestParseNulNameStatusAndAbsPathNormalization(t *testing.T) {
 		t.Fatalf("parseNulNameStatus = %+v", entries)
 	}
 
-	cwd := filepath.FromSlash("/repo/root")
-	abs := filepath.FromSlash("/repo/root/pkg/sentry/iouring/ring.go")
+	cwd := t.TempDir()
+	abs := filepath.Join(cwd, "pkg", "sentry", "iouring", "ring.go")
 	if got := normalizeRelPath(cwd, abs); got != "pkg/sentry/iouring/ring.go" {
 		t.Fatalf("normalizeRelPath(%q) = %q, want pkg/sentry/iouring/ring.go", abs, got)
+	}
+	slashAbs := filepath.ToSlash(abs)
+	if got := normalizeRelPath(cwd, slashAbs); got != "pkg/sentry/iouring/ring.go" {
+		t.Fatalf("normalizeRelPath(%q) = %q, want pkg/sentry/iouring/ring.go", slashAbs, got)
 	}
 }
 
 func TestKeepGGAndSlopFindingScoping(t *testing.T) {
-	cwd := filepath.FromSlash("/repo")
+	cwd := t.TempDir()
 	scopes := map[string]*fileScope{
 		"pkg/sentry/iouring/existing.go": {
 			relPath:        "pkg/sentry/iouring/existing.go",
