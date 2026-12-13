@@ -37,14 +37,15 @@ type signalFrameFixture struct {
 
 func deliverSignalWithFPRegs(t *testing.T) *signalFrameFixture {
 	t.Helper()
-	return deliverFaultWithFPRegs(t, linux.SIGSEGV, hostarch.AccessType{})
+	return deliverFaultWithFPRegs(t, linux.SIGSEGV, linux.SEGV_MAPERR, hostarch.AccessType{}, false)
 }
 
-// deliverFaultWithFPRegs delivers sig after a user fault with the access at.
-func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, at hostarch.AccessType) *signalFrameFixture {
+// deliverFaultWithFPRegs delivers sig with explicit si_code after a user fault.
+func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, code int32, at hostarch.AccessType, present bool) *signalFrameFixture {
 	t.Helper()
+	const faultAddr = 0x7fff00001234
 	ctx := New(ARM64)
-	ctx.SetFaultAccess(at)
+	ctx.SetFaultAccess(int32(sig), faultAddr, at, present)
 	var fp FpsimdContext
 	fp.Head = aarch64Ctx{Magic: fpsimdMagic, Size: fpsimdContextSize}
 	fp.Fpsr = 0x11
@@ -57,8 +58,8 @@ func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, at hostarch.AccessTy
 	buf := make([]byte, 1<<14)
 	st := &Stack{Arch: ctx, IO: &usermem.BytesIO{Bytes: buf}, Bottom: hostarch.Addr(len(buf))}
 	act := &linux.SigAction{Handler: 0x1000, Restorer: 0x2000}
-	info := &linux.SignalInfo{Signo: int32(sig), Code: 1}
-	info.SetAddr(0x7fff00001234)
+	info := &linux.SignalInfo{Signo: int32(sig), Code: code}
+	info.SetAddr(faultAddr)
 	if err := ctx.SignalSetup(st, act, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalSetup: %v", err)
 	}
@@ -136,13 +137,13 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 		fp.Vregs[i] = 0xfeedface00000000 | uint64(i)
 	}
 	putFPState(ctx.fpState, fp)
-	ctx.SetFaultAccess(hostarch.Write)
+	const faultAddr = 0x7fff12345678
+	ctx.SetFaultAccess(int32(linux.SIGSEGV), faultAddr, hostarch.Write, true)
 
 	buf := make([]byte, 1<<14)
 	st := &Stack{Arch: ctx, IO: &usermem.BytesIO{Bytes: buf}, Bottom: hostarch.Addr(len(buf))}
 	act := &linux.SigAction{Handler: 0x550000, Restorer: 0x660000}
-	info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV), Code: segvAccerr}
-	const faultAddr = 0x7fff12345678
+	info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV), Code: linux.SEGV_ACCERR}
 	info.SetAddr(faultAddr)
 	alt := &linux.SignalStack{Addr: 0x1000, Size: 0x3000, Flags: linux.SS_ONSTACK}
 	const wantSigset = linux.SignalSet(0x1234)
@@ -173,9 +174,9 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 
 	var gotInfo linux.SignalInfo
 	gotInfo.UnmarshalBytes(buf[ctx.Regs.Regs[1]:])
-	if gotInfo.Signo != int32(linux.SIGSEGV) || gotInfo.Code != segvAccerr || gotInfo.Addr() != faultAddr {
+	if gotInfo.Signo != int32(linux.SIGSEGV) || gotInfo.Code != linux.SEGV_ACCERR || gotInfo.Addr() != faultAddr {
 		t.Errorf("siginfo = {signo:%d code:%d addr:%#x}, want {signo:%d code:%d addr:%#x}",
-			gotInfo.Signo, gotInfo.Code, gotInfo.Addr(), linux.SIGSEGV, segvAccerr, uint64(faultAddr))
+			gotInfo.Signo, gotInfo.Code, gotInfo.Addr(), linux.SIGSEGV, linux.SEGV_ACCERR, uint64(faultAddr))
 	}
 
 	gotSet, gotStack, err := ctx.SignalRestore(st, true, cpuid.FeatureSet{})
@@ -329,18 +330,25 @@ func TestSignalFrameEndsTheRecordsWithoutAFault(t *testing.T) {
 // record. A nested Sentry stub reads it to tell a read from a write and from an
 // instruction fetch.
 func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
+	const busAdrerr = 2
 	for _, tc := range []struct {
-		name string
-		sig  linux.Signal
-		at   hostarch.AccessType
+		name     string
+		sig      linux.Signal
+		code     int32
+		at       hostarch.AccessType
+		present  bool
+		wantDFSC uint64
 	}{
-		{"read", linux.SIGSEGV, hostarch.Read},
-		{"write", linux.SIGSEGV, hostarch.Write},
-		{"execute", linux.SIGSEGV, hostarch.Execute},
-		{"read through SIGBUS", linux.SIGBUS, hostarch.Read},
+		{"read PROT_NONE", linux.SIGSEGV, linux.SEGV_ACCERR, hostarch.Read, false, esrDFSCTrans},
+		{"write cold PROT_READ", linux.SIGSEGV, linux.SEGV_ACCERR, hostarch.Write, false, esrDFSCTrans},
+		{"write prefaulted PROT_READ", linux.SIGSEGV, linux.SEGV_ACCERR, hostarch.Write, true, esrDFSCPerm},
+		{"execute cold", linux.SIGSEGV, linux.SEGV_MAPERR, hostarch.Execute, false, esrDFSCTrans},
+		{"execute non-exec mapped", linux.SIGSEGV, linux.SEGV_ACCERR, hostarch.Execute, true, esrDFSCPerm},
+		{"SIGBUS past EOF (not present)", linux.SIGBUS, busAdrerr, hostarch.Write, false, esrDFSCTrans},
+		{"SIGBUS on present page", linux.SIGBUS, busAdrerr, hostarch.Write, true, esrDFSCPerm},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := deliverFaultWithFPRegs(t, tc.sig, tc.at)
+			f := deliverFaultWithFPRegs(t, tc.sig, tc.code, tc.at, tc.present)
 			records := f.walkReservedRecords(t)
 			wantRecords := []aarch64Ctx{
 				{Magic: fpsimdMagic, Size: fpsimdContextSize},
@@ -354,6 +362,9 @@ func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
 			if got := hostarch.ESRAccessType(esr); got != tc.at {
 				t.Errorf("ESR %#x reports the access %v, want %v", esr, got, tc.at)
 			}
+			if got := esr & 0x3f; got != tc.wantDFSC {
+				t.Errorf("ESR %#x DFSC = %#x, want %#x", esr, got, tc.wantDFSC)
+			}
 			if end := binary.LittleEndian.Uint32(trailer[esrContextSize:]); end != 0 {
 				t.Errorf("magic after the ESR record = %#x, want 0, the end marker", end)
 			}
@@ -361,16 +372,44 @@ func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
 	}
 }
 
-// The ESR of one fault does not leak into the frame of a later signal.
+// The ESR of one fault is not wiped by an unrelated signal and does not leak
+// into the frame of a later signal after consumption.
 func TestSignalFrameForgetsTheFaultAccess(t *testing.T) {
-	f := deliverFaultWithFPRegs(t, linux.SIGSEGV, hostarch.Write)
-	st := &Stack{Arch: f.ctx, IO: &usermem.BytesIO{Bytes: f.buf}, Bottom: hostarch.Addr(len(f.buf))}
-	info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV)}
-	if err := f.ctx.SignalSetup(st, &linux.SigAction{Handler: 0x1000}, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}); err != nil {
-		t.Fatalf("SignalSetup: %v", err)
+	const faultAddr = 0x7fff00001234
+	ctx := New(ARM64)
+	ctx.SetFaultAccess(int32(linux.SIGSEGV), faultAddr, hostarch.Write, true)
+	buf := make([]byte, 1<<14)
+	deliver := func(sig linux.Signal, code int32, addr uint64) *signalFrameFixture {
+		t.Helper()
+		st := &Stack{Arch: ctx, IO: &usermem.BytesIO{Bytes: buf}, Bottom: hostarch.Addr(len(buf))}
+		info := &linux.SignalInfo{Signo: int32(sig), Code: code}
+		info.SetAddr(addr)
+		if err := ctx.SignalSetup(st, &linux.SigAction{Handler: 0x1000}, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}); err != nil {
+			t.Fatalf("SignalSetup: %v", err)
+		}
+		return &signalFrameFixture{
+			ctx:      ctx,
+			st:       st,
+			buf:      buf,
+			ucAddr:   st.Bottom,
+			infoAddr: hostarch.Addr(ctx.Regs.Regs[1]),
+		}
 	}
-	f.ucAddr = st.Bottom
-	f.infoAddr = hostarch.Addr(f.ctx.Regs.Regs[1])
+
+	// An unrelated signal leaves the pending fault intact and carries no ESR.
+	if f := deliver(linux.SIGUSR1, linux.SI_USER, 0); len(f.walkReservedRecords(t)) != 1 {
+		t.Fatalf("SIGUSR1 reserved records = %+v, want only fpsimd_context", f.walkReservedRecords(t))
+	}
+	// A user-sent SIGSEGV does not consume the pending fault.
+	if f := deliver(linux.SIGSEGV, linux.SI_USER, faultAddr); len(f.walkReservedRecords(t)) != 1 {
+		t.Fatalf("SI_USER SIGSEGV reserved records = %+v, want only fpsimd_context", f.walkReservedRecords(t))
+	}
+	// The matching fault SIGSEGV consumes the pending fault once.
+	if f := deliver(linux.SIGSEGV, linux.SEGV_ACCERR, faultAddr); len(f.walkReservedRecords(t)) != 2 {
+		t.Fatalf("matching SIGSEGV reserved records = %+v, want fpsimd_context and esr_context", f.walkReservedRecords(t))
+	}
+	// A subsequent SIGSEGV at the same address carries no stale ESR.
+	f := deliver(linux.SIGSEGV, linux.SEGV_ACCERR, faultAddr)
 	if records := f.walkReservedRecords(t); len(records) != 1 {
 		t.Fatalf("reserved records on second signal = %+v, want only fpsimd_context", records)
 	}

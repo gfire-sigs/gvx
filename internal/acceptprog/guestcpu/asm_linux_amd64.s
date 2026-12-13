@@ -340,7 +340,10 @@ nocapture:
 	EDIT_FRAME
 noedit:
 	CMPQ R11, $11 // SIGSEGV
+	JE   faultsig
+	CMPQ R11, $7 // SIGBUS
 	JNE  trash
+faultsig:
 	TESTL $const_ModeSkipFault, R12
 	JZ    fixpage
 	CMPL ·sigCount(SB), $1

@@ -162,6 +162,8 @@ seam pkg/sentry/kernel/task.go
 # (pkg/sentry/kernel/engine_fault_xplat.go), so a process with several sandboxes tells the faults apart.
 # It also advances the run state through executeRunState, which dispatches the
 # registered pre-exec, exec, and exit hooks (pkg/sentry/kernel/task_exit_hook_xplat.go).
+# Unhandled user faults pass signal number, address, access type, and page presence to
+# arch.Context64.SetFaultAccess (pkg/sentry/arch/signal_fault_xplat.go).
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
 # Content seam: route_localnet of one IPv4 endpoint (pkg/tcpip/network/ipv4/martian_xplat.go).
@@ -409,7 +411,9 @@ seam pkg/tcpip/network/arp/arp.go
 
 # Content seams for a Sentry that runs inside another Sentry (docs/cli.md, section 11). The host
 # address space size is a search in an init function (pkg/abi/linux/mm_tasksize_xplat.go). The upstream
-# initializer returns 0 where it panicked. An unaligned MAP_FIXED mapping above the task size fails with ENOMEM, as in Linux. The arm64 signal frame holds the
+# initializer returns 0 where it panicked. An unaligned MAP_FIXED mapping above the task size fails with
+# ENOMEM, as in Linux. HandleUserFault also returns whether a hardware-present PMA covered the faulting
+# page so signal frames report the Linux present bit and arm64 DFSC. The arm64 signal frame holds the
 # fpsimd record, the ESR record, and the end marker (pkg/sentry/arch/signal_arm64_fpsimd_xplat.go).
 # The sysmsg thread may wake the Sentry with any val3.
 seam pkg/abi/linux/mm.go
