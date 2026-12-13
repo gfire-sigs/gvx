@@ -60,17 +60,17 @@ Looking for a Docker Desktop replacement or GUI? Start with an independent open-
 
 ## Install
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/gfire-sigs/gvx/releases) (clear macOS quarantine with `xattr -d com.apple.quarantine ./rungvx`), or install with Go 1.27.5+:
+Download prebuilt binaries for macOS, Windows, and Linux from [GitHub Releases](https://github.com/gfire-sigs/gvx/releases).
 
-> [!IMPORTANT]
-> On macOS, sign binaries built with `go install` or `go build` using [`entitlements.plist`](entitlements.plist) so `Hypervisor.framework` can create a VM:
-> `curl -fsSLO https://raw.githubusercontent.com/gfire-sigs/gvx/main/entitlements.plist && codesign --sign - --entitlements entitlements.plist --force "$(go env GOPATH)/bin/rungvx"`
+### Platform Requirements
 
-```sh
-CGO_ENABLED=0 go install z.gfire.dev/gvx/cmd/rungvx@latest
-```
+| Host OS | Requirements |
+| :--- | :--- |
+| **macOS** (`darwin/arm64`) | Apple Silicon required (Intel Macs unsupported). Clear quarantine with `xattr -d com.apple.quarantine ./rungvx` on downloads. |
+| **Windows** (`windows/amd64`, `windows/arm64`) | Windows 10 2004+ (`amd64`) or Windows 11 24H2 Build `26100.3915+` (`arm64`). Enable WHP (`Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All`), restart, then run `Unblock-File`. |
+| **Linux** (`linux/amd64`, `linux/arm64`) | No root privileges, kernel modules, or hypervisor devices required. Supports 4 KiB and 16 KiB host pages. |
 
-See [`docs/install.md`](docs/install.md) for OS download scripts, platform requirements, and checksum or attestation verification.
+See [`docs/install.md`](docs/install.md) for OS download scripts, `go install` (with macOS code signing), and checksum or attestation verification.
 
 ## Embed in Go
 
