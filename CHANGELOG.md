@@ -2,6 +2,28 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.40.10002026120704] - 2026-12-13
+
+This minor release lowers the Android library and sample minimum to Android 11 (API 30), fixes Android host `/proc/cpuinfo` detection, reflects page presence in Sentry page-fault signal frames, and adds the Linux 6.18 `io_uring` UAPI and kernel task lifecycle hooks. Existing `v0.39.x` checkpoint archives remain compatible.
+
+### Android Support
+
+- **Android 11 (API 30) support (`android/`, `tools/androidprobe`, `docs/`)** (#514):
+  - Lowers `minSdkVersion` from 31 to 30 across the Android AAR library and sample app, and guards `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` on API 34+ with a `FOREGROUND_SERVICE_TYPE_NONE` fallback on older versions.
+  - Adds the `tools/androidprobe` device capability probe for checking seccomp, `memfd`, `eventfd`, and `systrap` prerequisites on Android targets, skipping optional Linux 5.0+ and 6.3+ checks cleanly when unsupported.
+- **Host `/proc/cpuinfo` parsing on Android (`pkg/cpuid`)** (#515):
+  - Reads host `/proc/cpuinfo` on `GOOS=android` as on Linux so Android arm64 guests report accurate CPU implementer, architecture, variant, part, and revision fields instead of zeroed values.
+
+### Sentry and Kernel
+
+- **Page-presence reporting in fault error codes (`pkg/sentry/mm`, `pkg/sentry/arch`, `pkg/sentry/kernel`, `e2e/`)** (#513):
+  - Reports whether a hardware-present PMA with non-empty effective permissions already covers the faulting address in `HandleUserFault`, distinguishing cold or `PROT_NONE` faults from prefaulted protection faults on both `amd64` (`PF_PROT`) and `arm64` (`ESR` fault-status class).
+  - Applies recorded fault presence uniformly to `SIGSEGV` and `SIGBUS` across both architectures via shared pending-fault tracking in `pkg/sentry/arch/signal_fault_xplat.go`, with guest signal-frame probe coverage in `e2e/gate_sigframe_test.go`.
+- **Task pre-exec, exec, and exit hooks (`pkg/sentry/kernel`, `pkg/gvx`, `docs/architecture.md`)** (#408):
+  - Adds lock-free atomic copy-on-write task hook registries (`RegisterTaskPreExecHook`, `RegisterTaskExecHook`, and `RegisterTaskExitHook`) returning idempotent unregister handles, dispatched along the `Task.run` state machine with concurrent sandbox isolation tests.
+- **Linux 6.18 `io_uring` UAPI definitions (`pkg/abi/linux`)** (#406):
+  - Adds the Linux 6.18 `io_uring` setup, feature, enter, register, opcode, SQE/CQE flag constants, and register argument structs in `pkg/abi/linux/iouring_xplat.go`, verified against `testdata/iouring_uapi.json`.
+
 ## [v0.39.10012026120704] - 2026-12-12
 
 This patch release syncs upstream gVisor from `release-20261207.1` (`16a404ab5cda`) to `release-20261207.4` (`be2bd80cce`) and keeps `v0.39.x` checkpoint compatibility.
