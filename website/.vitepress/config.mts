@@ -122,11 +122,16 @@ export default defineConfig({
           '@context': 'https://schema.org',
           '@type': 'SoftwareApplication',
           name: 'gvx',
+          alternateName: 'rungvx',
           applicationCategory: 'DeveloperApplication',
           operatingSystem: 'macOS, Windows, Linux, Android',
           description: siteDescription,
           url: siteUrl,
           codeRepository: 'https://github.com/gfire-sigs/gvx',
+          sameAs: [
+            'https://github.com/gfire-sigs/gvx',
+            'https://pkg.go.dev/z.gfire.dev/gvx/pkg/gvx',
+          ],
         }),
       ]);
     }
