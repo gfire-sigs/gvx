@@ -1,5 +1,7 @@
 ---
 layout: home
+title: 'gvx: Run Linux Containers in One Unprivileged Process (gVisor)'
+titleTemplate: false
 
 hero:
   name: gvx

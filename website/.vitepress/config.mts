@@ -63,6 +63,7 @@ export default defineConfig({
   base: siteBase,
   srcDir: '.content',
   title: 'gvx',
+  titleTemplate: ':title | gvx',
   description: siteDescription,
   cleanUrls: true,
   lastUpdated: false,
@@ -97,9 +98,12 @@ export default defineConfig({
 
     const canonicalUrl = `${siteUrl}${routePath}`;
     const ogImageUrl = `${siteUrl}og-image.png`;
-    const pageTitle = pageData.title
-      ? `${pageData.title} | gvx`
-      : 'gvx: Linux containers in one unprivileged process';
+    const pageTitle =
+      rel === 'index.md' || pageData.frontmatter.titleTemplate === false
+        ? pageData.title || 'gvx: Linux containers in one unprivileged process'
+        : pageData.title
+          ? `${pageData.title} | gvx`
+          : 'gvx: Linux containers in one unprivileged process';
     const pageDesc = (pageData.description || siteDescription).trim();
 
     pageData.frontmatter.head ??= [];
