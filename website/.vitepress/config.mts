@@ -231,6 +231,7 @@ export default defineConfig({
         items: [
           { text: 'Overview & Install', link: '/getting-started' },
           { text: 'Compatibility', link: '/docs/compatibility' },
+          { text: 'Comparison (VM & runsc)', link: '/docs/comparison' },
           { text: 'Troubleshooting', link: '/docs/troubleshooting' },
           { text: 'Glossary', link: '/docs/glossary' },
         ],
