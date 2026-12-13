@@ -96,15 +96,16 @@ func main() {
 	for _, suite := range []struct {
 		label   string
 		bin     string
+		dir     string
 		timeout time.Duration
 	}{
-		{"systrap.test", "/systrap.test", 5 * time.Minute},
-		{"iouring.test", "/iouring.test", 5 * time.Minute},
-		{"hostfs.test", "/hostfs.test", 5 * time.Minute},
-		{"ext4lite.test", "/ext4lite.test", 10 * time.Minute},
-		{"e2e.test", "/e2e.test", 32 * time.Minute},
+		{"systrap.test", "/systrap.test", "", 5 * time.Minute},
+		{"iouring.test", "/iouring/iouring.test", "/iouring", 5 * time.Minute},
+		{"hostfs.test", "/hostfs.test", "", 5 * time.Minute},
+		{"ext4lite.test", "/ext4lite.test", "", 10 * time.Minute},
+		{"e2e.test", "/e2e.test", "", 32 * time.Minute},
 	} {
-		if !runTestBinary(suite.label, suite.bin, suite.timeout) {
+		if !runTestBinary(suite.label, suite.bin, suite.dir, suite.timeout) {
 			ok = false
 		}
 		_ = os.Remove(suite.bin)
@@ -136,11 +137,14 @@ func bringUpLoopback() {
 	}
 }
 
-func runTestBinary(label, bin string, timeout time.Duration) bool {
+func runTestBinary(label, bin, dir string, timeout time.Duration) bool {
 	fmt.Println("== " + label)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "-test.v", "-test.count=1", "-test.timeout="+timeout.String())
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {

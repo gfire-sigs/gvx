@@ -34,6 +34,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: linux16k-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   qemu:
     name: qemu arm64 16 KB kernel

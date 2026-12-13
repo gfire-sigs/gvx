@@ -20,7 +20,7 @@ cd "$root"
 
 build() { GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath "$@"; }
 testbuild() { GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go test -c -trimpath -ldflags="-s -w" "$@"; }
-mkdir -p "$work/root/guests"
+mkdir -p "$work/root/guests" "$work/root/iouring"
 build -ldflags="-s -w" -o "$work/root/init" scripts/linux16k/init.go
 build -ldflags="-s -w" -o "$work/root/rungvx" ./cmd/rungvx
 build -ldflags="-s -w" -o "$work/root/androidprobe" ./tools/androidprobe
@@ -29,7 +29,8 @@ build -ldflags="-s -w" -o "$work/root/guests/snapshotimage" ./tools/snapshotimag
 ln -s /rungvx "$work/root/guests/rungvx"
 ln -s /rungvx "$work/root/guests/rungvx-static"
 testbuild -o "$work/root/systrap.test" ./pkg/sentry/platform/systrap
-testbuild -o "$work/root/iouring.test" ./pkg/sentry/iouring
+testbuild -o "$work/root/iouring/iouring.test" ./pkg/sentry/iouring
+cp -R pkg/sentry/iouring/testdata "$work/root/iouring/testdata"
 testbuild -o "$work/root/hostfs.test" ./pkg/sentry/fsimpl/hostfs
 testbuild -o "$work/root/ext4lite.test" ./pkg/sentry/fsimpl/ext4lite
 testbuild -o "$work/root/e2e.test" ./e2e
