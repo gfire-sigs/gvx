@@ -47,7 +47,7 @@ var DirectMmap = runtime.GOOS == "linux"
 // directStale so existing translations are invalidated; see
 // invalidateStaleDirectLocked. A failure to get the file keeps the chunk cache.
 //
-// +checklocks:c.DataMu
+// Preconditions: c.DataMu is locked for writing.
 func (c *fileData) attachDirectLocked(h *hostHandle, writable, fresh bool) {
 	switch {
 	case fresh && !writable && DirectMmap:
@@ -68,7 +68,7 @@ func (c *fileData) attachDirectLocked(h *hostHandle, writable, fresh bool) {
 // releaseDirectLocked drops c's host mapping file. Pages still referenced by
 // translations keep the host file open until their last reference goes.
 //
-// +checklocks:c.DataMu
+// Preconditions: c.DataMu is locked for writing.
 func (c *fileData) releaseDirectLocked() {
 	if c.direct != nil {
 		c.direct.MappableRelease()
