@@ -26,11 +26,12 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 )
 
-// TestHandleUserFaultPresence checks that HandleUserFault reports whether the
-// faulting page was already mapped. A write to a cold read-only mapping finds
-// no PMA and must report absent, while the same write after a populating read
-// fault finds the PMA and must report present. Linux reports the same
-// distinction in the present bit of the page fault error code.
+// TestHandleUserFaultPresence checks that HandleUserFault reports whether a
+// hardware-present PMA (non-empty effective permissions) already covered the
+// faulting page. A write to a cold read-only mapping or an access to a
+// PROT_NONE mapping (fresh or after MProtect on a populated page) must report
+// absent, while a write after a populating read fault or after MProtect from
+// PROT_READ|PROT_WRITE to PROT_READ must report present.
 func TestHandleUserFaultPresence(t *testing.T) {
 	mf, err := newCOWTestMemoryFile()
 	if err != nil {
@@ -69,12 +70,18 @@ func TestHandleUserFaultPresence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MMap(PROT_READ|PROT_WRITE): %v", err)
 	}
+	noneAddr, err := manager.MMap(ctx, memmap.MMapOpts{
+		Length:   length,
+		Perms:    hostarch.NoAccess,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap(PROT_NONE): %v", err)
+	}
 	cold := roAddr + hostarch.Addr(hostarch.PageSize)
 	touch := rwAddr + hostarch.Addr(hostarch.PageSize)
-	hi := roAddr
-	if rwAddr > hi {
-		hi = rwAddr
-	}
+	freshNone := noneAddr + hostarch.Addr(hostarch.PageSize)
+	hi := max(roAddr, max(rwAddr, noneAddr))
 	unmapped := (hi + hostarch.Addr(length) + hostarch.Addr(1<<30)).RoundDown()
 
 	if present, err := manager.HandleUserFault(ctx, cold, hostarch.Write, 0); err != linuxerr.EPERM || present {
@@ -86,11 +93,32 @@ func TestHandleUserFaultPresence(t *testing.T) {
 	if present, err := manager.HandleUserFault(ctx, cold, hostarch.Write, 0); err != linuxerr.EPERM || !present {
 		t.Errorf("HandleUserFault(prefaulted PROT_READ write) = (%v, %v), want (true, EPERM)", present, err)
 	}
+	if present, err := manager.HandleUserFault(ctx, freshNone, hostarch.Read, 0); err != linuxerr.EPERM || present {
+		t.Errorf("HandleUserFault(fresh PROT_NONE read) = (%v, %v), want (false, EPERM)", present, err)
+	}
 	if present, err := manager.HandleUserFault(ctx, touch, hostarch.Write, 0); err != nil || present {
 		t.Errorf("HandleUserFault(cold PROT_WRITE write) = (%v, %v), want (false, nil)", present, err)
 	}
 	if present, err := manager.HandleUserFault(ctx, touch, hostarch.Write, 0); err != nil || !present {
 		t.Errorf("HandleUserFault(retouched PROT_WRITE write) = (%v, %v), want (true, nil)", present, err)
+	}
+	// MProtect from RW to RO keeps a hardware-present PMA; writes must report present.
+	if err := manager.MProtect(touch, uint64(hostarch.PageSize), hostarch.Read, false); err != nil {
+		t.Fatalf("MProtect(PROT_READ): %v", err)
+	}
+	if present, err := manager.HandleUserFault(ctx, touch, hostarch.Write, 0); err != linuxerr.EPERM || !present {
+		t.Errorf("HandleUserFault(MProtect RW to RO write) = (%v, %v), want (true, EPERM)", present, err)
+	}
+	// MProtect to PROT_NONE keeps the backing PMA with NoAccess effectivePerms;
+	// Linux clears the hardware present/valid bit, so faults must report absent.
+	if err := manager.MProtect(touch, uint64(hostarch.PageSize), hostarch.NoAccess, false); err != nil {
+		t.Fatalf("MProtect(PROT_NONE): %v", err)
+	}
+	if present, err := manager.HandleUserFault(ctx, touch, hostarch.Read, 0); err != linuxerr.EPERM || present {
+		t.Errorf("HandleUserFault(populated then PROT_NONE read) = (%v, %v), want (false, EPERM)", present, err)
+	}
+	if present, err := manager.HandleUserFault(ctx, touch, hostarch.Write, 0); err != linuxerr.EPERM || present {
+		t.Errorf("HandleUserFault(populated then PROT_NONE write) = (%v, %v), want (false, EPERM)", present, err)
 	}
 	if present, err := manager.HandleUserFault(ctx, unmapped, hostarch.Read, 0); err != linuxerr.EFAULT || present {
 		t.Errorf("HandleUserFault(unmapped read) = (%v, %v), want (false, EFAULT)", present, err)

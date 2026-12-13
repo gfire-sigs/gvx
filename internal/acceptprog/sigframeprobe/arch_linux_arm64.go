@@ -24,7 +24,10 @@ import (
 )
 
 // syscallInsnLen is the length of the instruction SVC.
-const syscallInsnLen = 4
+const (
+	syscallInsnLen = 4
+	sysMemfdCreate = 279
+)
 
 func isSyscallInsn(b []byte) bool {
 	return len(b) == 4 && binary.LittleEndian.Uint32(b) == 0xd4000001 // SVC #0

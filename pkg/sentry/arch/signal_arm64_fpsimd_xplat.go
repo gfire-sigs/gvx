@@ -19,9 +19,7 @@ package arch
 import (
 	"encoding/binary"
 
-	"z.gfire.dev/gvx/internal/weakmap"
 	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch/fpu"
 )
 
@@ -43,9 +41,6 @@ const (
 	// slot for an esr_context, or the end marker with padding in its place.
 	sigFrameTrailerSize = esrContextSize + 16
 
-	// segvAccerr is the si_code of a fault on a mapped page with the wrong permission.
-	segvAccerr = 2
-
 	// Fields of the ESR_EL1 value that Linux reports to a handler.
 	esrECShift   = 26
 	esrECIABTLow = 0x20 // Instruction abort from a lower exception level.
@@ -56,33 +51,11 @@ const (
 	esrDFSCPerm  = 0x0f // Permission fault, level 3.
 )
 
-type pendingFault struct {
-	access  hostarch.AccessType
-	present bool
-}
-
-// pendingFaultAccess stores the unhandled user fault for each Context64 until
-// signal frame setup consumes it.
-var pendingFaultAccess weakmap.Map[Context64, pendingFault]
-
-// SetFaultAccess records the access of a user fault that the Sentry could not
-// resolve and turns into a signal, with whether the faulting page was already
-// mapped. The next signal frame of SIGSEGV or SIGBUS reports it in the ESR
-// record, as Linux does. A nested Sentry reads the record to learn if the fault
-// is a read, a write, or an instruction fetch.
-func (c *Context64) SetFaultAccess(at hostarch.AccessType, present bool) {
-	if !at.Any() {
-		pendingFaultAccess.Delete(c)
-		return
-	}
-	pendingFaultAccess.Store(c, pendingFault{access: at, present: present})
-}
-
-// faultESR returns the ESR_EL1 value for the recorded fault, or false when no
-// fault is recorded. The recorded access is cleared.
+// faultESR returns the ESR_EL1 value for the recorded fault when info matches
+// it, or false when no matching fault is recorded.
 func (c *Context64) faultESR(info *linux.SignalInfo) (uint64, bool) {
-	fault, ok := pendingFaultAccess.Delete(c)
-	if !ok || !fault.access.Any() || (info.Signo != int32(linux.SIGSEGV) && info.Signo != int32(linux.SIGBUS)) {
+	fault, ok := c.consumePendingFault(info)
+	if !ok {
 		return 0, false
 	}
 	esr := uint64(esrIL)
@@ -94,11 +67,7 @@ func (c *Context64) faultESR(info *linux.SignalInfo) (uint64, bool) {
 	default:
 		esr |= esrECDABTLow << esrECShift
 	}
-	perm := info.Code == segvAccerr
-	if info.Signo == int32(linux.SIGSEGV) {
-		perm = fault.present
-	}
-	if perm {
+	if fault.present {
 		esr |= esrDFSCPerm
 	} else {
 		esr |= esrDFSCTrans

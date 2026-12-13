@@ -79,6 +79,9 @@ func main() {
 		{"frame-signal-in-user-code", checkSignalInUserCode},
 		{"frame-fault-read-only", func() error { return checkFault(true) }},
 		{"frame-fault-unmapped", func() error { return checkFault(false) }},
+		{"frame-fault-cold-read-only", checkColdReadOnlyFault},
+		{"frame-fault-mprotect-prot-none", checkMProtectProtNoneFault},
+		{"frame-fault-sigbus-eof", checkSIGBUSEOFFault},
 		{"frame-restarted-syscall", checkRestartedSyscall},
 		{"frame-interrupted-syscall", checkInterruptedSyscall},
 		{"frame-edit-registers", checkEditRegisters},
@@ -282,6 +285,99 @@ func checkFault(permission bool) error {
 	}
 	// The handler moved the program counter over the store.
 	return guestcpu.Compare(&in, &out)
+}
+
+func runStoreFaultCheck(sig syscall.Signal, addr uintptr, wantCode int32, wantPresent bool) error {
+	restore, err := installCapture(sig, false, guestcpu.ModeCapture|guestcpu.ModeSkipFault)
+	if err != nil {
+		return err
+	}
+	defer restore()
+	in := guestcpu.NewState(22)
+	in.SetFaultAddr(addr)
+	var out guestcpu.State
+	guestcpu.Run(guestcpu.EventFault, &in, &out)
+	if n := guestcpu.HandlerCalls(); n != 1 {
+		return fmt.Errorf("the %v handler ran %d times, want 1", sig, n)
+	}
+	f, err := guestcpu.CapturedFrame()
+	if err != nil {
+		return err
+	}
+	if f.Signal() != sig || f.Info.Addr != uint64(addr) || (wantCode != 0 && f.Info.Code != wantCode) {
+		return fmt.Errorf("siginfo = {signo %d, code %d, addr %#x}, want {signo %d, code %d, addr %#x}",
+			f.Info.Signo, f.Info.Code, f.Info.Addr, sig, wantCode, addr)
+	}
+	if err := checkContext(f); err != nil {
+		return err
+	}
+	if err := inFunction(f.PC, "runFault"); err != nil {
+		return err
+	}
+	if err := guestcpu.Compare(&in, &f.Regs); err != nil {
+		return fmt.Errorf("the registers in the frame differ from the interrupted ones: %w", err)
+	}
+	if err := checkFaultFrame(f, uint64(addr), wantPresent); err != nil {
+		return err
+	}
+	return guestcpu.Compare(&in, &out)
+}
+
+// checkColdReadOnlyFault writes to an untouched page of a large PROT_READ
+// anonymous mapping (expecting not-present), then reads the page to populate it
+// and writes again (expecting present).
+func checkColdReadOnlyFault() error {
+	const largeLen = 4 * (2 << 20)
+	mapping, err := syscall.Mmap(-1, 0, largeLen, syscall.PROT_READ, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+	if err != nil {
+		return fmt.Errorf("mmap: %w", err)
+	}
+	defer syscall.Munmap(mapping)
+	pageOff := syscall.Getpagesize()
+	addr := uintptr(unsafe.Pointer(&mapping[pageOff]))
+	if err := runStoreFaultCheck(syscall.SIGSEGV, addr, segvAccerr, false); err != nil {
+		return fmt.Errorf("cold write: %w", err)
+	}
+	sink = mapping[pageOff]
+	if err := runStoreFaultCheck(syscall.SIGSEGV, addr, segvAccerr, true); err != nil {
+		return fmt.Errorf("prefaulted write: %w", err)
+	}
+	return nil
+}
+
+// checkMProtectProtNoneFault populates a writable page, changes it to PROT_NONE
+// via mprotect, and checks that a store reports not-present (Linux clears the
+// hardware present/valid bit on PROT_NONE).
+func checkMProtectProtNoneFault() error {
+	page, err := anonPage(syscall.PROT_READ | syscall.PROT_WRITE)
+	if err != nil {
+		return fmt.Errorf("mmap: %w", err)
+	}
+	defer syscall.Munmap(page)
+	page[0] = 0x5a
+	if err := syscall.Mprotect(page, syscall.PROT_NONE); err != nil {
+		return fmt.Errorf("mprotect(PROT_NONE): %w", err)
+	}
+	addr := uintptr(unsafe.Pointer(&page[0]))
+	return runStoreFaultCheck(syscall.SIGSEGV, addr, segvAccerr, false)
+}
+
+// checkSIGBUSEOFFault maps one page past the end of an empty memfd and checks
+// that a store delivers SIGBUS with a not-present fault status.
+func checkSIGBUSEOFFault() error {
+	name := append([]byte("sigframeprobe-eof"), 0)
+	fd, _, errno := syscall.Syscall(sysMemfdCreate, uintptr(unsafe.Pointer(&name[0])), 0, 0)
+	if errno != 0 {
+		return fmt.Errorf("memfd_create: %w", errno)
+	}
+	defer syscall.Close(int(fd))
+	page, err := syscall.Mmap(int(fd), 0, syscall.Getpagesize(), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		return fmt.Errorf("mmap: %w", err)
+	}
+	defer syscall.Munmap(page)
+	addr := uintptr(unsafe.Pointer(&page[0]))
+	return runStoreFaultCheck(syscall.SIGBUS, addr, 0, false)
 }
 
 func readCode(addr uint64, n int) ([]byte, error) {

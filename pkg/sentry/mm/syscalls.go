@@ -29,7 +29,9 @@ import (
 )
 
 // HandleUserFault handles an application page fault. sp is the faulting
-// application thread's stack pointer.
+// application thread's stack pointer. The returned bool reports whether a
+// hardware-present PMA (one with non-empty effective permissions) already
+// covered the faulting page before the fault was serviced.
 //
 // Preconditions: mm.as != nil.
 //
@@ -51,17 +53,22 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	mm.mappingMu.RLock()
 	vseg, _, err := mm.getVMAsLocked(ctx, ar, at, false)
 	if err != nil {
-		mm.activeMu.RLock()
-		present := mm.pmas.FindSegment(ar.Start).Ok()
-		mm.activeMu.RUnlock()
+		var present bool
+		if err == linuxerr.EPERM {
+			mm.activeMu.RLock()
+			pseg := mm.pmas.FindSegment(ar.Start)
+			present = pseg.Ok() && pseg.ValuePtr().effectivePerms.Any()
+			mm.activeMu.RUnlock()
+		}
 		mm.mappingMu.RUnlock()
 		return present, err
 	}
 
 	// Ensure that we have a usable pma.
 	mm.activeMu.Lock()
-	present := mm.pmas.FindSegment(ar.Start).Ok()
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
+	pseg := mm.pmas.FindSegment(ar.Start)
+	present := pseg.Ok() && pseg.ValuePtr().effectivePerms.Any()
+	pseg, _, err = mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
 	mm.mappingMu.RUnlock()
 	if err != nil {
 		mm.activeMu.Unlock()
