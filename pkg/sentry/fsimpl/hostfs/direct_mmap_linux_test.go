@@ -259,3 +259,30 @@ func TestDirectMmapOff(t *testing.T) {
 		t.Fatal("DirectMmap off, but the translation maps the host file")
 	}
 }
+
+// A host mapping file is not saved, so a checkpoint first invalidates its
+// translations. The chunk cache needs no invalidation there.
+func TestDirectMmapInvalidateUnsavable(t *testing.T) {
+	for _, direct := range []bool{true, false} {
+		t.Run(map[bool]string{true: "direct", false: "chunks"}[direct], func(t *testing.T) {
+			if !direct {
+				useChunkCache(t)
+			}
+			e := newEnv(t)
+			e.writeFile("f", patterned(8192))
+			fd := e.mustOpen("f", linux.O_RDONLY)
+			defer fd.DecRef(e.ctx)
+			m, ms, ar := e.mapFile(fd, 8192, false)
+			defer m.RemoveMapping(e.ctx, ms, ar, 0, false)
+			if err := m.InvalidateUnsavable(e.ctx); err != nil {
+				t.Fatalf("InvalidateUnsavable: %v", err)
+			}
+			ms.mu.Lock()
+			n := len(ms.invalidated)
+			ms.mu.Unlock()
+			if got := n > 0; got != direct {
+				t.Fatalf("invalidated = %v, want %v", got, direct)
+			}
+		})
+	}
+}
