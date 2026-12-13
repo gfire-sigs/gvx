@@ -85,6 +85,9 @@ export default defineConfig({
 
   transformPageData(pageData) {
     const rel = pageData.relativePath.replace(/\\/g, '/');
+    if (rel === 'getting-started.md' || rel === 'README.md') {
+      pageData.title = 'Getting Started';
+    }
     let routePath = '';
     if (rel === 'index.md') {
       routePath = '';
