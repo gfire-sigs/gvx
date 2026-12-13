@@ -39,6 +39,53 @@ Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 Linux
 - **Pre-execution host lockdown**: Confines each sandbox process before guest entry via macOS Seatbelt, Windows Restricted Tokens and Job Objects, or Linux Landlock and `seccomp`.
 - **Continuous upstream tracking**: Syncs with weekly gVisor releases (`< 5.0%` audited diff) so Linux compatibility and security fixes arrive without a hard fork.
 
+### How It Works
+
+Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, `kvm`, and `systrap`. `hvf` targets Apple Silicon, `whpx` targets Windows, `kvm` targets 4 KiB Linux (`--backend=kvm`), and `systrap` is the default on Linux and Android (opt-in on Windows). Pass `--backend` to select an engine and `--platform linux/ARCH` to select image architecture.
+
+```mermaid
+flowchart TD
+    caller["Caller (rungvx CLI or pkg/gvx Go SDK)"]
+    subgraph sandbox["Unprivileged Host Process (Restricted Token + Job Object / Seatbelt / Landlock + seccomp)"]
+        guest["Linux ELF64 Workload (Docker / k3s / App)"]
+        engine["Execution Engine (WHPX / HVF / systrap)"]
+        sentry["gVisor Sentry Kernel (Pure Go)"]
+        subgraph vfs["VFS2 Filesystem Layer"]
+            erofs["OCI Rootfs<br/>(Cached .erofs + tmpfs Overlay)"]
+            ext4["Named Volumes<br/>(ext4lite Single-File .ext4 + jbd2)"]
+            hostfs["Host Bind Mounts<br/>(-workspace & -v via Pinned os.Root)"]
+        end
+        subgraph net["User-Space Netstack (TCP/IP)"]
+            nat["L4 NAT & Port Forwarder<br/>(-net=nat, -p, host.docker.internal)"]
+            wg["L3 WireGuard Tunnel<br/>(-net=wg, User-Space UDP)"]
+        end
+        guest -->|"Syscalls & 4 KB Page Faults"| engine
+        engine -->|"Fast-Path CommPage / sysmsg"| sentry
+        sentry -->|"File & Mount Operations"| vfs
+        sentry -->|"Socket & Packet Operations"| net
+    end
+    caller -->|"Pre-open handles, lock down host process, enter guest"| guest
+```
+
+| Property | `gvx` (`hvf` / `whpx` / `kvm`) | `gvx` (`systrap`) | WSL2 / Lima / Docker Desktop |
+| :--- | :--- | :--- | :--- |
+| **Host OS** | macOS (`arm64`), Windows (`amd64`, `arm64`), Linux (`amd64`, `arm64`, 4 KiB) | Linux (`amd64`, `arm64`), Android (`arm64`), Windows (opt-in) | Windows, macOS |
+| **Background VM / Daemon** | None (one process per sandbox) | None (one process plus stub processes) | Persistent Linux VM and daemon |
+| **Runtime Privileges** | Standard user account | Standard user account | Initial VM or driver setup |
+| **Guest Architecture** | Matches host CPU only | Matches host CPU only | Cross-arch via QEMU or Rosetta |
+| **Untrusted Code Isolation** | Hardware page tables + lockdown | Linux/Android: `seccomp` + lockdown; Windows: trusted only | Hardware VM boundary |
+
+`gvx` derives from upstream gVisor and tracks it weekly. This table summarizes the practical differences between `gvx` and upstream `runsc`, drawing `runsc` behavior from the gVisor [platform guide](https://gvisor.dev/docs/architecture_guide/platforms/), [installation guide](https://gvisor.dev/docs/user_guide/install), and [compatibility page](https://gvisor.dev/docs/user_guide/compatibility).
+
+| Property | `gvx` | Upstream gVisor (`runsc`) |
+| :--- | :--- | :--- |
+| **Host OS** | macOS (`arm64`), Windows (`amd64`, `arm64`), Linux (`amd64`, `arm64`), Android (`arm64`) | Linux (`amd64`, `arm64`) |
+| **Invocation** | One `rungvx run` command or `gvx.New` from Go, with no container daemon | An OCI runtime that Docker or containerd starts |
+| **Nested containers** | Runs `docker:dind` and `k3s` with legacy `iptables`, bridges, and enforced `cgroup2` limits ([`architecture.md` Section 3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes)) | Supports `iptables` only in part and enforces no resource limits between processes within one sandbox |
+| **Upstream relationship** | Tracks `google/gvisor` with a diff below 5.0% | The origin of the Sentry kernel and Netstack |
+
+Consult [`docs/compatibility.md`](docs/compatibility.md) for the complete workload matrix and [`bench-results`](https://github.com/gfire-sigs/gvx/tree/bench-results) for continuously measured micro-benchmarks across all CI targets.
+
 ## Use Cases
 
 - **Docker Engine and Kubernetes without a VM**: Run `docker:dind` or `k3s` on macOS, Windows, or Linux with no Docker Desktop, WSL2, or root ([Docker](docs/recipes/docker-engine.md), [Kubernetes](docs/recipes/kubernetes.md)).
