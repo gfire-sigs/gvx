@@ -524,6 +524,11 @@ var boundaryRules = []importRule{
 		forbidden: []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "tools/*", "runsc/*", "shim/*"},
 	},
 	{
+		pkg:       "tools/difflint",
+		tier:      Tier1Additive,
+		forbidden: []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+	},
+	{
 		pkg:       "tools/upstream",
 		tier:      Tier1Additive,
 		subtree:   true,
