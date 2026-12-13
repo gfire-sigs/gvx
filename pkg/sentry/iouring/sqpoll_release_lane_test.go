@@ -98,6 +98,8 @@ func TestSQPollReleaseOnLanePinQueuesCreatorRefs(t *testing.T) {
 // <-done immediately observes only the base ring reference remaining.
 func TestSQPollDoneHappensAfterTeardownRefDrop(t *testing.T) {
 	ctx, k, _, _ := newTestEnv(t, "sqpoll-done-teardown-order")
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	for i := range 32 {
 		params := linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL, SqThreadIdle: 1}
 		fd, err := New(ctx, 4, &params)
@@ -110,9 +112,11 @@ func TestSQPollDoneHappensAfterTeardownRefDrop(t *testing.T) {
 		done := sp.done
 		sp.mu.Unlock()
 		ring.stopSQPollNoWait()
+		timer.Reset(5 * time.Second)
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+			timer.Stop()
+		case <-timer.C:
 			fd.DecRef(ctx)
 			t.Fatalf("iter %d: poller did not exit after stop", i)
 		}
