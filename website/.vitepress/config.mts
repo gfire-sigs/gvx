@@ -19,7 +19,7 @@ function normalizeBase(raw?: string): string {
 
 function normalizeSiteUrl(raw: string | undefined, base: string): string {
   const fallback = `https://gfire-sigs.github.io${base === '/' ? '/gvx/' : base}`;
-  const trimmed = (raw ?? fallback).trim();
+  const trimmed = (raw?.trim() || fallback).replace(/^http:\/\//i, 'https://');
   return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
 }
 
