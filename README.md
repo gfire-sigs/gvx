@@ -12,7 +12,7 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 [![Docs](https://img.shields.io/badge/docs-gvx.gfire.dev-blue?style=flat)](https://gvx.gfire.dev/)
 [![License](https://img.shields.io/github/license/gfire-sigs/gvx?style=flat)](LICENSE)
 
-[What is gvx](#what-is-gvx) · [Use Cases](#use-cases) · [Ecosystem](#community-ecosystem) · [Install](#install) · [Docs](https://gvx.gfire.dev/)
+[What is gvx](#what-is-gvx) · [Install](#install) · [Use Cases](#use-cases) · [Docs](https://gvx.gfire.dev/)
 
 </div>
 
@@ -101,25 +101,6 @@ See [`docs/architecture.md`](docs/architecture.md) for subsystem internals and [
 
 Consult [`docs/compatibility.md`](docs/compatibility.md) for the complete workload matrix and [`bench-results`](https://github.com/gfire-sigs/gvx/tree/bench-results) for continuously measured micro-benchmarks across all CI targets.
 
-## Use Cases
-
-- **Docker Engine and Kubernetes without a VM**: Run `docker:dind` or `k3s` on macOS, Windows, or Linux with no Docker Desktop, WSL2, or root ([Docker](docs/recipes/docker-engine.md), [Kubernetes](docs/recipes/kubernetes.md)).
-- **CI on runners without a hypervisor**: Pass `--backend=systrap` for trusted builds on hosts such as GitHub's `windows-11-arm` runner ([`systrap-windows.md`](docs/systrap-windows.md)).
-- **Untrusted Linux code in a Go service**: Embed `pkg/gvx` and confine each sandbox before guest entry ([`components/sandbox.md`](docs/components/sandbox.md)).
-- **Linux toolchains inside an Android app**: Ship `gvx-android.aar` and start `rungvx` from a foreground service ([`components/android.md`](docs/components/android.md)).
-- **Headless GPU-accelerated browsers**: Run Chromium with `-gpu=venus` or `-gpu=virgl` on Apple Silicon ([`cli.md` Section 4.15](docs/cli.md#415-gpu-extension--tags-ext_gpu)).
-
-## Community Ecosystem
-
-Looking for a Docker Desktop replacement or GUI? Start with an independent open-source app built on `gvx`, or see [`docs/ecosystem.md`](docs/ecosystem.md) to add your project:
-
-| Project | Category | Summary |
-| :--- | :--- | :--- |
-| [GVX Desktop](https://github.com/ironpark/gvx-desktop) | Desktop GUI | Graphical container and `k3s` manager for macOS and Windows without a VM |
-| [ashore](https://github.com/iwanhae/ashore) | Docker Engine | Drop-in Docker Engine replacement on macOS running `dockerd` in `gvx` |
-| [dalimbot](https://github.com/gosuda/dalimbot) | AI Agent Sandbox | Self-hosted Go platform running isolated Linux desktop workers per agent |
-| [go-exiftool-wasm](https://github.com/lbe/go-exiftool-wasm) | Build Tooling | Isolated sandbox runner for `zeroperl-update` asset builds |
-
 ## Install
 
 Download prebuilt binaries for macOS, Windows, and Linux from [GitHub Releases](https://github.com/gfire-sigs/gvx/releases).
@@ -134,21 +115,44 @@ Download prebuilt binaries for macOS, Windows, and Linux from [GitHub Releases](
 
 See [`docs/install.md`](docs/install.md) for OS download scripts, `go install` (with macOS code signing), and checksum or attestation verification.
 
+## Use Cases
+
+- **Docker Engine and Kubernetes without a VM**: Run `docker:dind` or `k3s` on macOS, Windows, or Linux with no Docker Desktop, WSL2, or root ([Docker](docs/recipes/docker-engine.md), [Kubernetes](docs/recipes/kubernetes.md)).
+- **CI on runners without a hypervisor**: Pass `--backend=systrap` for trusted builds on hosts such as GitHub's `windows-11-arm` runner ([`systrap-windows.md`](docs/systrap-windows.md)).
+- **Untrusted Linux code in a Go service**: Embed `pkg/gvx` and confine each sandbox before guest entry ([`components/sandbox.md`](docs/components/sandbox.md)).
+- **Linux toolchains inside an Android app**: Ship `gvx-android.aar` and start `rungvx` from a foreground service ([`components/android.md`](docs/components/android.md)).
+- **Headless GPU-accelerated browsers**: Run Chromium with `-gpu=venus` or `-gpu=virgl` on Apple Silicon ([`cli.md` Section 4.15](docs/cli.md#415-gpu-extension--tags-ext_gpu)).
+
+### Built with `gvx`
+
+Looking for a Docker Desktop replacement or GUI? Start with an independent open-source project built on `gvx`, or see [`docs/ecosystem.md`](docs/ecosystem.md) to add your own:
+
+| Project | Category | Summary |
+| :--- | :--- | :--- |
+| [GVX Desktop](https://github.com/ironpark/gvx-desktop) | Desktop GUI | Graphical container and `k3s` manager for macOS and Windows without a VM |
+| [ashore](https://github.com/iwanhae/ashore) | Docker Engine | Drop-in Docker Engine replacement on macOS running `dockerd` in `gvx` |
+| [dalimbot](https://github.com/gosuda/dalimbot) | AI Agent Sandbox | Self-hosted Go platform running isolated Linux desktop workers per agent |
+| [go-exiftool-wasm](https://github.com/lbe/go-exiftool-wasm) | Build Tooling | Isolated sandbox runner for `zeroperl-update` asset builds |
+
 ## Documentation
 
-Read the hosted guides at [gvx.gfire.dev](https://gvx.gfire.dev/) or browse the core documents below.
+Read the hosted guides at [gvx.gfire.dev](https://gvx.gfire.dev/) or browse the repository documents below.
 
-| Guide | Scope |
+| User Guides | Architecture and Internals |
 | :--- | :--- |
-| [`docs/install.md`](docs/install.md) | Scripted installs, platform requirements, and release verification |
-| [`docs/cli.md`](docs/cli.md) | `rungvx` flags, mounts, checkpointing, and Android usage |
-| [`docs/comparison.md`](docs/comparison.md) | Tradeoffs vs. Docker Desktop, Lima, OrbStack, and `runsc` |
-| [`docs/compatibility.md`](docs/compatibility.md) | Verified workloads, kernel limits, and benchmark links |
-| [`docs/architecture.md`](docs/architecture.md) | Subsystems, component specs, upstream tiers, and CI matrix |
-| [`docs/troubleshooting.md`](docs/troubleshooting.md) | Symptom-to-remedy runtime fixes |
+| [`docs/install.md`](docs/install.md): Scripted installs, platform requirements, release verification | [`docs/architecture.md`](docs/architecture.md): Subsystems, upstream tiers, CI matrix |
+| [`docs/cli.md`](docs/cli.md): CLI flags, mounts, checkpointing, Android | [`docs/components/sandbox.md`](docs/components/sandbox.md): Sandbox lifecycle and `pkg/gvx` Go SDK |
+| [`docs/compatibility.md`](docs/compatibility.md): Verified workloads and platform limits | [`docs/components/hypervisors.md`](docs/components/hypervisors.md): `hvf` and `whpx` execution backends |
+| [`docs/comparison.md`](docs/comparison.md): Tradeoffs vs. VM runtimes and `runsc` | [`docs/components/hostlockdown.md`](docs/components/hostlockdown.md): Host confinement (`Seatbelt`, `Job Object`, `Landlock`) |
+| [`docs/troubleshooting.md`](docs/troubleshooting.md): Symptom-to-remedy runtime fixes | [`docs/components/oci.md`](docs/components/oci.md), [`ext4lite.md`](docs/components/ext4lite.md): EROFS layer cache and `.ext4` volumes |
+| [`docs/recipes/docker-engine.md`](docs/recipes/docker-engine.md): Run `docker:dind` inside `gvx` | [`docs/components/netbackend.md`](docs/components/netbackend.md): Driverless NAT and WireGuard networking |
+| [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | [`docs/control-protocol.md`](docs/control-protocol.md): `gvx-ctrl/2` wire framing and RPCs |
+| [`docs/ecosystem.md`](docs/ecosystem.md): Community projects built on `gvx` | [`docs/systrap-windows.md`](docs/systrap-windows.md): Windows `systrap` patching design |
 
-## Contributing and License
+## Contributing
 
-Build deterministically with Go 1.27.5+ (`./scripts/repro-build.sh ./rungvx ./cmd/rungvx`) and run tests via `go test -race -exec "$PWD/scripts/codesign-exec.sh" ./pkg/gvx/...` (omit `-exec` on Linux and Windows). See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`AGENTS.md`](AGENTS.md), and [`SECURITY.md`](SECURITY.md) for contributor workflows and security boundaries.
+Contributions are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for build, cross-compilation, static analyzer, and pull request guidelines. Maintainer rules live in [`AGENTS.md`](AGENTS.md), community standards in [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and vulnerability reporting in [`SECURITY.md`](SECURITY.md).
 
-`gvx` is licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE)) and tracks `google/gvisor` pinned in [`UPSTREAM_COMMIT`](UPSTREAM_COMMIT). Inspect [`pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt`](pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt) for third-party notices.
+## License
+
+`gvx` is licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE)). It tracks the `go` branch of [google/gvisor](https://github.com/google/gvisor) pinned in [`UPSTREAM_COMMIT`](UPSTREAM_COMMIT). See [`pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt`](pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt) for third-party notices.
