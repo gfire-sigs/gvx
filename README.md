@@ -12,7 +12,7 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 [![Docs](https://img.shields.io/badge/docs-gvx.gfire.dev-blue?style=flat)](https://gvx.gfire.dev/)
 [![License](https://img.shields.io/github/license/gfire-sigs/gvx?style=flat)](LICENSE)
 
-[What is gvx](#what-is-gvx) · [Use Cases](#use-cases) · [Ecosystem](#community-ecosystem) · [Install](#install) · [Embed in Go](#embed-in-go) · [Docs](https://gvx.gfire.dev/)
+[What is gvx](#what-is-gvx) · [Use Cases](#use-cases) · [Ecosystem](#community-ecosystem) · [Install](#install) · [Docs](https://gvx.gfire.dev/)
 
 </div>
 
@@ -43,7 +43,7 @@ Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 Linux
 
 - **Docker Engine and Kubernetes without a VM**: Run `docker:dind` or `k3s` on macOS, Windows, or Linux with no Docker Desktop, WSL2, or root ([Docker](docs/recipes/docker-engine.md), [Kubernetes](docs/recipes/kubernetes.md)).
 - **CI on runners without a hypervisor**: Pass `--backend=systrap` for trusted builds on hosts such as GitHub's `windows-11-arm` runner ([`systrap-windows.md`](docs/systrap-windows.md)).
-- **Untrusted Linux code in a Go service**: Embed `pkg/gvx` and confine each sandbox before guest entry ([Embed in Go](#embed-in-go)).
+- **Untrusted Linux code in a Go service**: Embed `pkg/gvx` and confine each sandbox before guest entry ([`components/sandbox.md`](docs/components/sandbox.md)).
 - **Linux toolchains inside an Android app**: Ship `gvx-android.aar` and start `rungvx` from a foreground service ([`components/android.md`](docs/components/android.md)).
 - **Headless GPU-accelerated browsers**: Run Chromium with `-gpu=venus` or `-gpu=virgl` on Apple Silicon ([`cli.md` Section 4.15](docs/cli.md#415-gpu-extension--tags-ext_gpu)).
 
@@ -71,32 +71,6 @@ Download prebuilt binaries for macOS, Windows, and Linux from [GitHub Releases](
 | **Linux** (`linux/amd64`, `linux/arm64`) | No root privileges, kernel modules, or hypervisor devices required. Supports 4 KiB and 16 KiB host pages. |
 
 See [`docs/install.md`](docs/install.md) for OS download scripts, `go install` (with macOS code signing), and checksum or attestation verification.
-
-## Embed in Go
-
-Add `z.gfire.dev/gvx` (`CGO_ENABLED=0`, zero C dependencies in the root module) to run Linux containers directly from Go.
-
-> [!CAUTION]
-> Always call `defer sb.Close()` immediately after `gvx.New` or `gvx.Restore` succeeds. Omitting `Close` leaks hypervisor partitions, memory mappings, and host file descriptors.
-
-```go
-sb, err := gvx.New(ctx, gvx.Config{
-	Platform:      gvx.PlatformAuto,
-	NetworkMode:   gvx.NetModeNAT,
-	OCIImage:      "alpine/git:latest",
-	WorkspacePath: "./repo",
-	Argv:          []string{"sh", "-c", "git init /workspace && git -C /workspace status"},
-	Stdout:        os.Stdout,
-	Stderr:        os.Stderr,
-})
-if err != nil {
-	return err
-}
-defer sb.Close()
-exitCode, err := sb.Run(ctx)
-```
-
-See [`docs/components/sandbox.md`](docs/components/sandbox.md) for the full lifecycle API.
 
 ## Documentation
 
