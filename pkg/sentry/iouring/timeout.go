@@ -872,12 +872,15 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 					}
 					return
 				} else {
-					if wctx := master.workerCtx.Load(); wctx != nil {
-						wctx.Interrupt()
-					}
+					// Check whether master already finished BEFORE interrupting
+					// the worker: once wctx.Interrupt() wakes the worker, the
+					// worker can complete with -EINTR before this goroutine runs
+					// again, and LINK_TIMEOUT must still report -ETIME.
 					st2 := master.state.Load()
 					if st2 == reqCompleting || st2 == reqDone || master.parkedAsPartner() {
 						res = Result{Err: linuxerr.EALREADY}
+					} else if wctx := master.workerCtx.Load(); wctx != nil {
+						wctx.Interrupt()
 					}
 				}
 			}
