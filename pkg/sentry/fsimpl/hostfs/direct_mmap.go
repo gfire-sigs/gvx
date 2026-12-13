@@ -37,9 +37,10 @@ import (
 // A file that gets a writable shared mapping goes back to the chunk cache, so
 // write-back, write-back errors and inotify echo suppression stay as they are.
 //
-// Only Linux enables it. Other hosts keep the chunk cache, because their
-// platforms run guest code from copies of memory-file pages.
-var DirectMmap = runtime.GOOS == "linux"
+// Linux and Android (which runs the Linux code paths) enable it. Other hosts
+// keep the chunk cache, because their platforms run guest code from copies of
+// memory-file pages.
+var DirectMmap = runtime.GOOS == "linux" || runtime.GOOS == "android"
 
 // attachDirectLocked gives c a host mapping file when c becomes active through
 // a read-only handle (fresh). When a writable handle replaces it, c drops the
