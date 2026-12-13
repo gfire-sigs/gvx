@@ -106,6 +106,9 @@ const (
 	UTIME_NOW             = -1
 	UTIME_OMIT            = -2
 
+	EXT4_SUPER_MAGIC = 0xef53
+	XFS_SUPER_MAGIC  = 0x58465342
+
 	POLLRDHUP = 0x2000
 
 	EPOLLIN      = 0x1

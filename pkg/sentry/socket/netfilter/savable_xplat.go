@@ -263,10 +263,8 @@ func (om *OwnerMatcherV1) StateFields() []string {
 	return []string{
 		"uid",
 		"gid",
-		"matchUID",
-		"matchGID",
-		"invertUID",
-		"invertGID",
+		"match",
+		"invert",
 	}
 }
 
@@ -277,10 +275,8 @@ func (om *OwnerMatcherV1) StateSave(stateSinkObject state.Sink) {
 	om.beforeSave()
 	stateSinkObject.Save(0, &om.uid)
 	stateSinkObject.Save(1, &om.gid)
-	stateSinkObject.SaveBool(2, &om.matchUID)
-	stateSinkObject.SaveBool(3, &om.matchGID)
-	stateSinkObject.SaveBool(4, &om.invertUID)
-	stateSinkObject.SaveBool(5, &om.invertGID)
+	stateSinkObject.SaveUint8(2, &om.match)
+	stateSinkObject.SaveUint8(3, &om.invert)
 }
 
 func (om *OwnerMatcherV1) afterLoad(context.Context) {}
@@ -289,10 +285,8 @@ func (om *OwnerMatcherV1) afterLoad(context.Context) {}
 func (om *OwnerMatcherV1) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &om.uid)
 	stateSourceObject.Load(1, &om.gid)
-	stateSourceObject.LoadBool(2, &om.matchUID)
-	stateSourceObject.LoadBool(3, &om.matchGID)
-	stateSourceObject.LoadBool(4, &om.invertUID)
-	stateSourceObject.LoadBool(5, &om.invertGID)
+	stateSourceObject.LoadUint8(2, &om.match)
+	stateSourceObject.LoadUint8(3, &om.invert)
 }
 
 func (st *snatTarget) StateTypeName() string {

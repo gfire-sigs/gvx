@@ -190,6 +190,7 @@ type Config struct {
 	PCAP string `flag:"pcap-log"`
 
 	// Netgofer controls whether and how netgofer is used for networking via UDS.
+	// passt mode (see PasstBinary) also runs netgofer.
 	// Note: It is experimental and currently only proxies outbound TCP and UDP
 	// traffic. Active connections cannot be preserved across save/restore.
 	Netgofer NetgoferMode `flag:"netgofer"`
@@ -198,6 +199,13 @@ type Config struct {
 	// sentry attaches its primary network interface to instead of creating
 	// an AF_PACKET socket.
 	NetworkProxyPath string `flag:"network-proxy-path"`
+
+	// PasstBinary is the absolute path of the passt binary
+	// (https://passt.top). In rootless mode with sandbox networking, runsc
+	// starts passt and netgofer (in passt mode) for outbound IPv4 access. If
+	// empty, runsc uses DefaultPasstBinary when available. Active connections
+	// cannot be preserved across save/restore.
+	PasstBinary string `flag:"passt-binary"`
 
 	// Platform is the platform to run on.
 	Platform string `flag:"platform"`
@@ -406,9 +414,6 @@ type Config struct {
 	// exists, but is mostly idle. Not supported in rootless mode.
 	DirectFS bool `flag:"directfs"`
 
-	// Checkpointable tells which kinds of checkpoint the sandbox can take.
-	Checkpointable Checkpointable `flag:"checkpointable"`
-
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
@@ -549,11 +554,26 @@ type Config struct {
 	SharedRootDir string `flag:"shared-root"`
 }
 
-// UseNetworkProxy reports whether the primary sandbox network interface should
-// be attached to a unix domain socket instead of AF_PACKET socket.
+// UseNetworkProxy reports whether --netgofer or --network-proxy-path attaches
+// the primary sandbox network interface to a Unix domain socket instead of an
+// AF_PACKET socket. It does not include rootless passt mode (see PasstBinary).
 func (c *Config) UseNetworkProxy() bool {
 	return c.Netgofer.Enabled() || c.NetworkProxyPath != ""
 }
+
+const (
+	// DefaultPasstBinary is the passt binary that runsc uses when --passt-binary
+	// is empty. Distribution packages of passt install it here.
+	DefaultPasstBinary = "/usr/bin/passt"
+
+	// MinPasstRelease is the oldest passt release that runsc accepts.
+	//
+	// Starting in this release (passt commit b7ad19347fd7), passt connects each
+	// UDP flow socket to its peer. Older releases use an unconnected socket
+	// bound to the sandbox source port, letting any host send datagrams to the
+	// sandbox.
+	MinPasstRelease = "2024_07_26"
+)
 
 // platformDevicePaths is the parsed value of --platform_device_path.
 type platformDevicePaths struct {
@@ -651,6 +671,9 @@ func (c *Config) Validate() error {
 		if c.XDP.Mode != XDPModeOff {
 			return fmt.Errorf("netgofer flag is incompatible with XDP")
 		}
+	}
+	if c.PasstBinary != "" && !filepath.IsAbs(c.PasstBinary) {
+		return fmt.Errorf("passt-binary must be an absolute path, got %q", c.PasstBinary)
 	}
 	if c.TBFBurst > maxQDiscTBFBurst {
 		return fmt.Errorf("qdisc-tbf-burst must be <= %d, got: %d", maxQDiscTBFBurst, c.TBFBurst)
@@ -1626,54 +1649,6 @@ func (o Overlay2) Medium() OverlayMedium {
 	return o.medium
 }
 
-// Checkpointable tells which kinds of checkpoint a sandbox can take.
-type Checkpointable int
-
-// Checkpointable values.
-const (
-	// CheckpointableDefault allows checkpoints without `O_DIRECT`.
-	CheckpointableDefault Checkpointable = iota
-
-	// CheckpointableDirectIO also allows checkpoints that write with
-	// `O_DIRECT`.
-	CheckpointableDirectIO
-)
-
-// Set implements flag.Value. Set(String()) should be idempotent.
-func (c *Checkpointable) Set(v string) error {
-	switch v {
-	case "default":
-		*c = CheckpointableDefault
-	case "directio":
-		*c = CheckpointableDirectIO
-	default:
-		return fmt.Errorf("invalid checkpointable value %q", v)
-	}
-	return nil
-}
-
-// Ptr returns a pointer to a copy of c.
-func (c Checkpointable) Ptr() *Checkpointable {
-	return &c
-}
-
-// Get implements flag.Getter.
-func (c *Checkpointable) Get() any {
-	return *c
-}
-
-// String implements flag.Value.
-func (c Checkpointable) String() string {
-	switch c {
-	case CheckpointableDefault:
-		return "default"
-	case CheckpointableDirectIO:
-		return "directio"
-	default:
-		panic(fmt.Sprintf("invalid checkpointable value %d", c))
-	}
-}
-
 // HostSettingsPolicy dictates how host settings should be handled.
 type HostSettingsPolicy int
 
@@ -2224,7 +2199,8 @@ func (p StateEnginePolicy) String() string {
 type NetgoferMode int
 
 const (
-	// NetgoferModeOff disables the netgofer UDS proxy.
+	// NetgoferModeOff disables the netgofer UDS proxy. passt mode (see
+	// PasstBinary) still runs netgofer.
 	NetgoferModeOff NetgoferMode = iota
 
 	// NetgoferModeProxy runs netgofer in user-space Netstack TCP/UDP proxy mode.

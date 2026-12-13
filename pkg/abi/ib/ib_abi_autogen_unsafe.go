@@ -13,6 +13,7 @@ import (
 
 // Marshallable types used by this file.
 var _ marshal.Marshallable = (*Mlx5CreatePrefix)(nil)
+var _ marshal.Marshallable = (*Mlx5CreateQPQueueSizes)(nil)
 var _ marshal.Marshallable = (*UverbsAttr)(nil)
 var _ marshal.Marshallable = (*UverbsCreateCompChannelResp)(nil)
 var _ marshal.Marshallable = (*UverbsIoctlHdr)(nil)
@@ -97,6 +98,97 @@ func (m *Mlx5CreatePrefix) CopyIn(cc marshal.CopyContext, addr hostarch.Addr) (i
 
 // WriteTo implements io.WriterTo.WriteTo.
 func (m *Mlx5CreatePrefix) WriteTo(writer io.Writer) (int64, error) {
+	buf := unsafe.Slice((*byte)(gohacks.Noescape(unsafe.Pointer(m))), m.SizeBytes())
+
+	length, err := writer.Write(buf)
+	// Since we bypassed the compiler's escape analysis, indicate that m
+	// must live until the use above.
+	runtime.KeepAlive(m) // escapes: replaced by intrinsic.
+	return int64(length), err
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes.
+func (m *Mlx5CreateQPQueueSizes) SizeBytes() int {
+	return 12
+}
+
+// MarshalBytes implements marshal.Marshallable.MarshalBytes.
+func (m *Mlx5CreateQPQueueSizes) MarshalBytes(dst []byte) []byte {
+	hostarch.ByteOrder.PutUint32(dst[:4], uint32(m.SQWQECount))
+	dst = dst[4:]
+	hostarch.ByteOrder.PutUint32(dst[:4], uint32(m.RQWQECount))
+	dst = dst[4:]
+	hostarch.ByteOrder.PutUint32(dst[:4], uint32(m.RQWQEShift))
+	dst = dst[4:]
+	return dst
+}
+
+// UnmarshalBytes implements marshal.Marshallable.UnmarshalBytes.
+func (m *Mlx5CreateQPQueueSizes) UnmarshalBytes(src []byte) []byte {
+	m.SQWQECount = uint32(hostarch.ByteOrder.Uint32(src[:4]))
+	src = src[4:]
+	m.RQWQECount = uint32(hostarch.ByteOrder.Uint32(src[:4]))
+	src = src[4:]
+	m.RQWQEShift = uint32(hostarch.ByteOrder.Uint32(src[:4]))
+	src = src[4:]
+	return src
+}
+
+// Packed implements marshal.Marshallable.Packed.
+//
+//go:nosplit
+func (m *Mlx5CreateQPQueueSizes) Packed() bool {
+	return true
+}
+
+// MarshalUnsafe implements marshal.Marshallable.MarshalUnsafe.
+func (m *Mlx5CreateQPQueueSizes) MarshalUnsafe(dst []byte) []byte {
+	size := m.SizeBytes()
+	gohacks.Memmove(unsafe.Pointer(&dst[0]), unsafe.Pointer(m), uintptr(size))
+	return dst[size:]
+}
+
+// UnmarshalUnsafe implements marshal.Marshallable.UnmarshalUnsafe.
+func (m *Mlx5CreateQPQueueSizes) UnmarshalUnsafe(src []byte) []byte {
+	size := m.SizeBytes()
+	gohacks.Memmove(unsafe.Pointer(m), unsafe.Pointer(&src[0]), uintptr(size))
+	return src[size:]
+}
+
+// CopyOutN implements marshal.Marshallable.CopyOutN.
+func (m *Mlx5CreateQPQueueSizes) CopyOutN(cc marshal.CopyContext, addr hostarch.Addr, limit int) (int, error) {
+	buf := unsafe.Slice((*byte)(gohacks.Noescape(unsafe.Pointer(m))), m.SizeBytes())
+
+	length, err := cc.CopyOutBytes(addr, buf[:limit]) // escapes: okay.
+	// Since we bypassed the compiler's escape analysis, indicate that m
+	// must live until the use above.
+	runtime.KeepAlive(m) // escapes: replaced by intrinsic.
+	return length, err
+}
+
+// CopyOut implements marshal.Marshallable.CopyOut.
+func (m *Mlx5CreateQPQueueSizes) CopyOut(cc marshal.CopyContext, addr hostarch.Addr) (int, error) {
+	return m.CopyOutN(cc, addr, m.SizeBytes())
+}
+
+// CopyInN implements marshal.Marshallable.CopyInN.
+func (m *Mlx5CreateQPQueueSizes) CopyInN(cc marshal.CopyContext, addr hostarch.Addr, limit int) (int, error) {
+	buf := unsafe.Slice((*byte)(gohacks.Noescape(unsafe.Pointer(m))), m.SizeBytes())
+
+	length, err := cc.CopyInBytes(addr, buf[:limit]) // escapes: okay.
+	// Since we bypassed the compiler's escape analysis, indicate that m
+	// must live until the use above.
+	runtime.KeepAlive(m) // escapes: replaced by intrinsic.
+	return length, err
+}
+
+// CopyIn implements marshal.Marshallable.CopyIn.
+func (m *Mlx5CreateQPQueueSizes) CopyIn(cc marshal.CopyContext, addr hostarch.Addr) (int, error) {
+	return m.CopyInN(cc, addr, m.SizeBytes())
+}
+
+// WriteTo implements io.WriterTo.WriteTo.
+func (m *Mlx5CreateQPQueueSizes) WriteTo(writer io.Writer) (int64, error) {
 	buf := unsafe.Slice((*byte)(gohacks.Noescape(unsafe.Pointer(m))), m.SizeBytes())
 
 	length, err := writer.Write(buf)

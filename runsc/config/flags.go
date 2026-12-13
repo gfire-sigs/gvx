@@ -56,6 +56,7 @@ const (
 	flagInSandboxCgroup         = "in-sandbox-cgroup"
 	flagNetworkProxyPath        = "network-proxy-path"
 	flagNetgofer                = "netgofer"
+	flagPasstBinary             = "passt-binary"
 
 	maxQDiscTBFBurst     = uint64(1<<32 - 1)
 	defaultQDiscTBFRate  = uint64(0)
@@ -136,7 +137,6 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	lifecycleCPUPolicy := DefaultSandboxLifecycleCPUPolicy
 	flagSet.Var(&lifecycleCPUPolicy, "sandbox-lifecycle-cpu-policy", "CPU limit of non-creation sandbox lifecycle operations: checkpoint, restore, and teardown (while the application is not running). Values: 'uncapped', '<N>m' (thousandths of a CPU, e.g. 2500m), '<N>x' (multiple of the OCI spec limit, e.g. 3.5x), or 'max(<value>,...)' for the largest of several values. 1x naturally means the OCI-spec-provided limit, and the limit never goes below it. Only applies when the OCI spec sets a CPU quota (`linux.resources.cpu.quota`, or `cpu.max` in `linux.resources.unified`), and only when `runsc` creates the sandbox cgroup itself; never to pods or pre-existing cgroups.")
 	flagSet.Var(RestoreSpecValidationEnforce.Ptr(), "restore-spec-validation", "how to handle spec validation during restore.")
-	flagSet.Var(CheckpointableDefault.Ptr(), "checkpointable", "kinds of checkpoint that the sandbox can take: default (without O_DIRECT), or directio (as default, and also 'checkpoint --direct', 'fscheckpoint --direct' and the direct checkpoint annotations).")
 	flagSet.Bool("systrap-disable-syscall-patching", false, "disables syscall patching when using the Systrap platform. May be necessary to use in case the workload uses the GS register, or uses ptrace within gVisor. Has significant performance implications and is only recommended when the sandbox is known to run otherwise-incompatible workloads. Only relevant for x86.")
 	flagSet.Bool("systrap-disable-fast-path", false, "unconditionally disables the Systrap fast path.")
 	flagSet.Bool("allow-suid", false, "allows ID elevation when executing binaries with the SUID/SGID bits set. The OCI --no-new-privileges flag continues to prevent ID elevation even when this flag is true.")
@@ -179,6 +179,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Var(networkTypePtr(NetworkSandbox), "network", "specifies which network to use: sandbox (default), host, none. Using network inside the sandbox is more secure because it's isolated from the host network.")
 	flagSet.String(flagNetworkProxyPath, "", "EXPERIMENTAL. Path of an external SOCK_SEQPACKET Unix domain socket to attach the sandbox's primary network interface to, instead of an AF_PACKET socket.")
 	flagSet.Var(NetgoferModeOff.Ptr(), flagNetgofer, "EXPERIMENTAL. Mode for using netgofer (off|proxy|proxy-loopback, default: off).")
+	flagSet.String(flagPasstBinary, "", "EXPERIMENTAL. Absolute path of the passt binary. In rootless mode (--rootless, or a non-root user without CAP_SYS_ADMIN) with --network=sandbox, runsc starts passt and netgofer for outbound IPv4 sandbox networking. Requires passt "+MinPasstRelease+" or newer. Defaults to "+DefaultPasstBinary+" if that executable exists. Rootless sandbox networking cannot be combined with --netgofer, --network-proxy-path, or XDP. In all other modes, runsc ignores this flag.")
 	flagSet.Var(goferNetworkNamespacePtr(GoferNetworkNamespaceNull), "gofer-network-namespace", "network namespace for gofers: null (default; an empty namespace shared by all gofers using the same --shared-root, which defaults to --root), new (a new empty namespace per gofer), host (the current namespace), or an absolute path to an existing namespace.")
 	flagSet.Bool("net-raw", false, "enable raw sockets. When false, raw sockets are disabled by removing CAP_NET_RAW from containers (`runsc exec` will still be able to utilize raw sockets). Raw sockets allow malicious containers to craft packets and potentially attack the network.")
 	flagSet.Bool("allow-packet-socket-write", false, "allow writes on AF_PACKET sockets. When false, writes on AF_PACKET sockets will fail. When turned on, untrusted workloads may potentially attack the network because of the ability to craft arbitrary packets.")

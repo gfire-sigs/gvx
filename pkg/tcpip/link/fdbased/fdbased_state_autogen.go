@@ -324,6 +324,7 @@ func (r *recvMMsgDispatcher) StateFields() []string {
 		"bufs",
 		"pkts",
 		"mgr",
+		"emptyIsEOF",
 	}
 }
 
@@ -338,6 +339,7 @@ func (r *recvMMsgDispatcher) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(3, &r.bufs)
 	stateSinkObject.Save(4, &r.pkts)
 	stateSinkObject.Save(5, &r.mgr)
+	stateSinkObject.SaveBool(6, &r.emptyIsEOF)
 }
 
 // +checklocksignore
@@ -348,6 +350,7 @@ func (r *recvMMsgDispatcher) StateLoad(ctx context.Context, stateSourceObject st
 	stateSourceObject.Load(3, &r.bufs)
 	stateSourceObject.Load(4, &r.pkts)
 	stateSourceObject.Load(5, &r.mgr)
+	stateSourceObject.LoadBool(6, &r.emptyIsEOF)
 	stateSourceObject.AfterLoadTo(r)
 }
 

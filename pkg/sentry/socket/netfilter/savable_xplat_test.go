@@ -90,7 +90,7 @@ func standardRules(t *testing.T) []stack.Rule {
 	if err != nil {
 		t.Fatalf("parseMatchers(udp): %v", err)
 	}
-	udpMatchers = append(udpMatchers, &OwnerMatcherV1{uid: 0, matchUID: true, invertUID: true})
+	udpMatchers = append(udpMatchers, &OwnerMatcherV1{uid: 0, gid: 100, match: linux.XT_OWNER_UID | linux.XT_OWNER_GID, invert: linux.XT_OWNER_UID})
 	snat, sysErr := parseTarget(udpFilter, marshalTarget(&snatTarget{
 		SNATTarget: stack.SNATTarget{
 			NetworkProtocol: header.IPv4ProtocolNumber,

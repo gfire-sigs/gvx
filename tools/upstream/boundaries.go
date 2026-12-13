@@ -575,11 +575,6 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
-		pkg:       "pkg/aio",
-		tier:      Tier2Sibling,
-		forbidden: lowLevelTier2Bans,
-	},
-	{
 		pkg:             "pkg/cpuid",
 		tier:            Tier2Sibling,
 		allowed:         []string{xSysWindows, xSysUnix},

@@ -12,12 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package vfs
+//go:build android && arm64
 
-// UnregisterDevice removes a previously registered device entry for (kind, major, minor).
-func (vfs *VirtualFilesystem) UnregisterDevice(kind DeviceKind, major, minor uint32) {
-	tup := devTuple{kind, major, minor}
-	vfs.devicesMu.Lock()
-	delete(vfs.devices, tup)
-	vfs.devicesMu.Unlock()
+package cpuid
+
+import "testing"
+
+// TestHostCPUInfoOnAndroidReadsProcCPUInfo checks that an Android host fills
+// the /proc/cpuinfo fields of the host feature set. Linux prints 8 as the
+// "CPU architecture" of every arm64 core.
+func TestHostCPUInfoOnAndroidReadsProcCPUInfo(t *testing.T) {
+	Initialize()
+	fs := HostFeatureSet()
+	if fs.cpuArchDec != 8 {
+		t.Errorf("CPU architecture = %d, want 8", fs.cpuArchDec)
+	}
+	if fs.cpuImplHex == 0 {
+		t.Errorf("CPU implementer = 0, want the host's value")
+	}
 }

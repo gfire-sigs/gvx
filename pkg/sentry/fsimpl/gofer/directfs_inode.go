@@ -856,12 +856,12 @@ func (i *directfsInode) getDirentsLocked(recordDirent func(name string, key inoK
 		}
 		// We also want the device ID, which incurs an additional syscall per
 		// dirent.
-		stat, err := fsutil.StatAt(i.controlFD, name)
-		if err != nil {
+		var stat unix.Statx_t
+		if err := unix.Statx(i.controlFD, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_INO, &stat); err != nil {
 			log.Warningf("Getdent64: skipping file %q with failed stat, err: %v", path.Join(genericDebugPathname(i.fs, d), name), err)
 			return
 		}
-		recordDirent(name, inoKeyFromStat(&stat), ftype)
+		recordDirent(name, inoKeyFromUnixStatx(&stat), ftype)
 	})
 }
 

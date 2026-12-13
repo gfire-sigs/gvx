@@ -15,7 +15,6 @@
 package stateio
 
 import (
-	"errors"
 	"io"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -27,18 +26,11 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 )
 
-// directWrites is true if `NewFDWriter` accepts `O_DIRECT` file descriptors.
-var directWrites bool
-
-// SetDirectWrites sets whether `NewFDWriter` accepts `O_DIRECT` file
-// descriptors.
-// `FDWriter` writes to them through Linux AIO.
-//
-// Preconditions:
-// - No call to `NewFDWriter` is in progress.
-func SetDirectWrites(allowed bool) {
-	directWrites = allowed
-}
+// directWrites limits the number of concurrent writes by all FDWriters to
+// O_DIRECT files, since each occupies a host thread. With 256 KiB writes,
+// throughput to ext4 on AWS EBS barely increased beyond 16 concurrent writes,
+// and throughput to XFS on local NVMe barely changed beyond 4.
+var directWrites = make(chan struct{}, 16)
 
 // FDWriter implements AsyncWriter for a host file descriptor.
 type FDWriter struct {
@@ -56,11 +48,19 @@ type FDWriter struct {
 	// writing.
 	preextend bool
 
-	q        aio.Queue
+	// allocate is true if pre-extension should allocate blocks.
+	allocate bool
+
+	q        *aio.GoQueue
 	inflight []fdWrite
 	cs       []aio.Completion
 
-	// off is the offset into fd of the next write submission; equivalently,
+	// pending contains the IDs of enqueued writes that have not been
+	// submitted to q. enqueue adds writes to pending only while preextend is
+	// true.
+	pending []int
+
+	// off is the offset into fd of the next enqueued write; equivalently,
 	// off would be the file's size if inflight and enqueued writes complete
 	// successfully, in the absence of any file extension due to reservations.
 	off int64
@@ -82,20 +82,18 @@ type fdWrite struct {
 }
 
 // NewFDWriter returns an FDWriter that writes to the given host file
-// descriptor. It takes ownership of the file descriptor, even if it returns an
-// error.
-//
-// Fails if `fd` is `O_DIRECT` and `SetDirectWrites(true)` was not called.
+// descriptor. It takes ownership of the file descriptor.
 //
 // Note that FDWriter.MaxWriteBytes()/MaxRanges() may be less than
 // maxWriteBytes/maxRanges respectively, due to implementation constraints.
 //
 // Preconditions:
 // - fd has file offset 0.
+// - If fd is a regular file, it is empty.
 // - maxWriteBytes > 0.
 // - maxRanges > 0.
 // - maxParallel > 0.
-func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) (*FDWriter, error) {
+func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) *FDWriter {
 	if maxWriteBytes <= 0 {
 		panic("invalid maxWriteBytes")
 	}
@@ -113,49 +111,43 @@ func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) (*F
 	} else {
 		direct = (statusFlags & unix.O_DIRECT) != 0
 	}
-	if direct && !directWrites {
-		_ = unix.Close(int(fd))
-		return nil, errors.New("cannot write to an O_DIRECT file: the sandbox did not start with --checkpointable=directio")
-	}
 
-	var q aio.Queue
-	preextend := false
-	switch direct {
-	case true:
-		// Linux AIO writes on O_DIRECT files can often execute in parallel.
-		// (Don't try to use Linux AIO without O_DIRECT: AIO non-O_DIRECT
-		// writes ~always execute serially, and AIO is a resource that is
-		// globally limited by /proc/sys/fs/aio-max-nr).
-		var err error
-		q, err = aio.NewLinuxQueue(maxParallel)
-		if err == nil {
-			// On many Linux filesystems, AIO O_DIRECT writes become
-			// synchronous if they extend a file's size (see e.g. ext4:
-			// `extend` in fs/ext4/file.c:ext4_dio_write_iter(), FUSE:
-			// fs/fuse/file.c:fuse_direct_IO()), necessitating file extension
-			// in advance of writes to preserve write parallelism.
-			preextend = true
-			break
+	var q *aio.GoQueue
+	allocate := false
+	if direct {
+		// O_DIRECT writes to a file can often execute in parallel, but many
+		// filesystems serialize O_DIRECT writes that extend the file,
+		// necessitating file extension in advance of writes. ext4 also
+		// serializes O_DIRECT writes that allocate blocks, and XFS executes them
+		// more slowly, so allocate blocks in advance there. Elsewhere,
+		// allocated blocks can cost, e.g. Btrfs doesn't compress them.
+		q = aio.NewLimitedGoQueue(maxParallel, directWrites)
+		var fs unix.Statfs_t
+		if err := unix.Fstatfs(int(fd), &fs); err != nil {
+			log.Warningf("PERF: stateio.FDWriter: failed to get filesystem type of FD %d: %v; not allocating blocks in advance", fd, err)
+		} else {
+			allocate = fs.Type == unix.EXT4_SUPER_MAGIC || fs.Type == unix.XFS_SUPER_MAGIC
 		}
-		log.Warningf("PERF: stateio.FDWriter: failed to create aio.LinuxQueue with capacity %d: %v; falling back to serial aio.GoQueue", maxParallel, err)
-		fallthrough
-	case false:
+	} else {
 		// Don't use parallel aio.GoQueue for writing since most filesystems
-		// will serialize write syscalls on a given file, e.g. by holding
-		// inode_lock() during the call to file_operations::write_iter.
+		// serialize buffered writes to a given file.
 		q = aio.NewSerialGoQueue(maxParallel)
-		// leave preextend false
 	}
 
-	return &FDWriter{
+	w := &FDWriter{
 		fd:            atomicbitops.FromInt32(fd),
 		maxWriteBytes: uint32(min(maxWriteBytes, uint64(linux.MAX_RW_COUNT))),
 		maxRanges:     uint32(min(maxRanges, hostfd.MaxReadWriteIov)),
-		preextend:     preextend,
+		preextend:     direct,
+		allocate:      allocate,
 		q:             q,
 		inflight:      make([]fdWrite, maxParallel),
 		cs:            make([]aio.Completion, 0, maxParallel),
-	}, nil
+	}
+	if w.preextend {
+		w.pending = make([]int, 0, maxParallel)
+	}
+	return w
 }
 
 // Close implements AsyncWriter.Close.
@@ -185,24 +177,48 @@ func (w *FDWriter) MaxParallel() int {
 
 // AddWrite implements AsyncWriter.AddWrite.
 func (w *FDWriter) AddWrite(id int, _ SourceFile, _ memmap.FileRange, srcMap []byte) {
-	aio.Write(w.q, uint64(id), w.fd.Load(), w.off, srcMap)
 	w.inflight[id] = fdWrite{
 		off:   w.off,
 		total: uint64(len(srcMap)),
 		src:   LocalClientMapping(srcMap),
 	}
+	w.enqueue(id)
 	w.off += int64(len(srcMap))
 }
 
 // AddWritev implements AsyncWriter.AddWritev.
 func (w *FDWriter) AddWritev(id int, total uint64, _ SourceFile, _ []memmap.FileRange, srcMaps []unix.Iovec) {
-	aio.Writev(w.q, uint64(id), w.fd.Load(), w.off, srcMaps)
 	w.inflight[id] = fdWrite{
 		off:   w.off,
 		total: total,
 		src:   LocalClientMappings(srcMaps),
 	}
+	w.enqueue(id)
 	w.off += int64(total)
+}
+
+// enqueue enqueues the inflight write with the given ID.
+func (w *FDWriter) enqueue(id int) {
+	if w.preextend {
+		// Extending the file, with fallocate(2) or ftruncate(2), can block
+		// behind inflight O_DIRECT writes. Thus the file is extended in Wait,
+		// which may block, rather than in AddWrite, and the write is held
+		// until then so that it doesn't extend the file itself.
+		w.pending = append(w.pending, id)
+	} else {
+		w.submit(id)
+	}
+}
+
+// submit submits the remainder of the inflight write with the given ID to
+// w.q.
+func (w *FDWriter) submit(id int) {
+	inflight := &w.inflight[id]
+	if inflight.src.Mapping != nil {
+		aio.Write(w.q, uint64(id), w.fd.Load(), inflight.off, inflight.src.Mapping)
+	} else {
+		aio.Writev(w.q, uint64(id), w.fd.Load(), inflight.off, inflight.src.Iovecs)
+	}
 }
 
 // Wait implements AsyncWriter.Wait.
@@ -212,10 +228,24 @@ func (w *FDWriter) Wait(cs []Completion, minCompletions int) ([]Completion, erro
 	if w.preextend && w.fileSize < w.off {
 		newSize := max(w.off, w.reserved)
 		w.reserved = 0
-		if err := unix.Ftruncate(int(w.fd.Load()), newSize); err != nil {
+		fd := int(w.fd.Load())
+		var err error
+		if w.allocate {
+			err = unix.Fallocate(fd, 0 /* mode */, w.fileSize, newSize-w.fileSize)
+			if err == unix.EOPNOTSUPP {
+				// Extending the file without allocating blocks still
+				// prevents writes from extending it.
+				log.Warningf("PERF: stateio.FDWriter: FD %d does not support fallocate(2); extending it without allocating blocks", fd)
+				w.allocate = false
+			}
+		}
+		if !w.allocate {
+			err = unix.Ftruncate(fd, newSize)
+		}
+		if err != nil {
 			// This can occur if e.g. the file is FUSE-backed, and the FUSE
 			// server doesn't support file extension.
-			log.Infof("PERF: stateio.FDWriter: ftruncate(%d, %d) failed: %v; disabling file pre-extension", w.fd.Load(), newSize, err)
+			log.Warningf("PERF: stateio.FDWriter: failed to extend FD %d to %d bytes: %v; disabling file pre-extension", fd, newSize, err)
 			w.preextend = false
 			// Update w.fileSize assuming that all writes complete
 			// successfully, as below.
@@ -225,9 +255,13 @@ func (w *FDWriter) Wait(cs []Completion, minCompletions int) ([]Completion, erro
 		}
 	} else {
 		// Update w.fileSize assuming that all writes complete successfully.
-		// w.fileSize can be greater than w.off due to a previous ftruncate.
+		// w.fileSize can be greater than w.off due to a previous fallocate.
 		w.fileSize = max(w.fileSize, w.off)
 	}
+	for _, id := range w.pending {
+		w.submit(id)
+	}
+	w.pending = w.pending[:0]
 
 retry:
 	numCompletions := 0
@@ -265,13 +299,7 @@ retry:
 				inflight.off += int64(n)
 				inflight.done = done
 				inflight.src = inflight.src.DropFirst(n)
-				if inflight.src.Mapping != nil {
-					aio.Write(w.q, aioC.ID, w.fd.Load(), inflight.off, inflight.src.Mapping)
-				} else {
-					aio.Writev(w.q, aioC.ID, w.fd.Load(), inflight.off, inflight.src.Iovecs)
-				}
-				// w.q may be an aio.LinuxQueue, in which case we need to call
-				// w.q.Wait() again to submit this write.
+				w.submit(id)
 				enqueuedAny = true
 			}
 		}

@@ -24,6 +24,7 @@
 //		        Locks acquired by FilesystemImpls between Prepare{Delete,Rename}Dentry and Commit{Delete,Rename*}Dentry
 //		          Locks acquired by FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, FilesystemImpl.WalkAncestors, DentryImpl.InotifyWithParent (typically genericfstree.Filesystem.ancestryMu)
 //		      VirtualFilesystem.filesystemsMu
+//		    VirtualFilesystem.devicesMu
 //		    fdnotifier.notifier.mu
 //		      EpollInstance.readyMu
 //		    Inotify.mu

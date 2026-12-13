@@ -29,11 +29,6 @@ const matcherNameConntrack = "conntrack"
 // are rejected during unmarshal so callers do not silently assume they filter.
 const supportedMatchFlags = linux.XT_CONNTRACK_STATE | linux.XT_CONNTRACK_STATE_ALIAS
 
-// revisionOffset is the byte offset of the Revision field within a marshalled
-// struct xt_entry_match (u16 match_size + [XT_EXTENSION_MAXNAMELEN]byte name +
-// u8 revision). It is the last byte of the fixed-size header.
-const revisionOffset = linux.SizeOfXTEntryMatch - 1
-
 func init() {
 	// iptables (xt_conntrack.so) negotiates the highest revision the kernel
 	// reports; kube-proxy's iptables builds use revision 3. Register 1, 2 and
@@ -63,13 +58,7 @@ func (c conntrackMarshaler) revision() uint8 {
 // marshal implements matchMaker.marshal.
 func (c conntrackMarshaler) marshal(mr matcher) []byte {
 	m := mr.(*conntrackMatcher)
-	buf := marshalEntryMatch(matcherNameConntrack, m.raw)
-	// marshalEntryMatch leaves Revision at 0; stamp the real revision so that
-	// iptables-save reads the match back with the revision it negotiated.
-	if len(buf) > revisionOffset {
-		buf[revisionOffset] = m.rev
-	}
-	return buf
+	return marshalEntryMatch(matcherNameConntrack, m.raw)
 }
 
 // unmarshal implements matchMaker.unmarshal. The xt_conntrack_mtinfo struct

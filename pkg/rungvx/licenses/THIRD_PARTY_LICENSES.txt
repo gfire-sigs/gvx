@@ -10,20 +10,20 @@ Targets: darwin/arm64, windows/amd64, windows/arm64, linux/amd64, linux/arm64, a
 
 Components (name version SPDX-id):
 std go1.27.5 BSD-3-Clause
-github.com/google/gvisor 16a404ab5cda32d8150717afb2ebe345d6670afb Apache-2.0
+github.com/google/gvisor be2bd80cceb2fc2f24232e9e253cae5fee7491b9 Apache-2.0
 github.com/distribution/reference v0.6.0 Apache-2.0
 github.com/google/btree v1.1.2 Apache-2.0
 github.com/klauspost/compress v1.20.5 Apache-2.0 AND BSD-3-Clause AND MIT
 github.com/opencontainers/go-digest v1.0.0 NOASSERTION
 github.com/opencontainers/image-spec v1.1.1 Apache-2.0
 golang.org/x/arch v0.32.0 BSD-3-Clause
-golang.org/x/crypto v0.57.0 BSD-3-Clause
+golang.org/x/crypto v0.59.0 BSD-3-Clause
 golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc BSD-3-Clause
-golang.org/x/mod v0.41.0 BSD-3-Clause
-golang.org/x/net v0.60.0 BSD-3-Clause
-golang.org/x/sync v0.23.0 BSD-3-Clause
-golang.org/x/sys v0.48.0 BSD-3-Clause
-golang.org/x/text v0.42.0 BSD-3-Clause
+golang.org/x/mod v0.43.0 BSD-3-Clause
+golang.org/x/net v0.63.0 BSD-3-Clause
+golang.org/x/sync v0.25.0 BSD-3-Clause
+golang.org/x/sys v0.50.0 BSD-3-Clause
+golang.org/x/text v0.44.0 BSD-3-Clause
 golang.org/x/time v0.15.0 BSD-3-Clause
 golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 MIT
 golang.zx2c4.com/wireguard v0.0.0-20261006164505-2631ce99a06f MIT
@@ -125,22 +125,22 @@ Components that use this text:
       Copyright 2015 The Go Authors.
       Copyright 2026 The Go Authors. All rights reserved.
       Copyright 2014 The Go Authors. All rights reserved.
-  golang.org/x/crypto v0.57.0
+  golang.org/x/crypto v0.59.0
       Copyright 2009 The Go Authors.
       Copyright 2016 The Go Authors. All rights reserved.
+      Copyright 2026 The Go Authors. All rights reserved.
       Copyright 2017 The Go Authors. All rights reserved.
       Copyright 2018 The Go Authors. All rights reserved.
       Copyright 2019 The Go Authors. All rights reserved.
       Copyright 2025 The Go Authors. All rights reserved.
       Copyright 2012 The Go Authors. All rights reserved.
-      Copyright 2026 The Go Authors. All rights reserved.
   golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc
       Copyright 2009 The Go Authors.
       Copyright 2021 The Go Authors. All rights reserved.
-  golang.org/x/mod v0.41.0
+  golang.org/x/mod v0.43.0
       Copyright 2009 The Go Authors.
       Copyright 2018 The Go Authors. All rights reserved.
-  golang.org/x/net v0.60.0
+  golang.org/x/net v0.63.0
       Copyright 2009 The Go Authors.
       Copyright 2016 The Go Authors. All rights reserved.
       Copyright 2017 The Go Authors. All rights reserved.
@@ -153,10 +153,10 @@ Components that use this text:
       Copyright 2018 The Go Authors. All rights reserved.
       Copyright 2014 The Go Authors. All rights reserved.
       Copyright 2012 The Go Authors. All rights reserved.
-  golang.org/x/sync v0.23.0
+  golang.org/x/sync v0.25.0
       Copyright 2009 The Go Authors.
       Copyright 2016 The Go Authors. All rights reserved.
-  golang.org/x/sys v0.48.0
+  golang.org/x/sys v0.50.0
       Copyright 2009 The Go Authors.
       Copyright 2018 The Go Authors. All rights reserved.
       Copyright 2024 The Go Authors. All rights reserved.
@@ -177,7 +177,7 @@ Components that use this text:
       Copyright 2011 The Go Authors. All rights reserved.
       Copyright 2009,2010 The Go Authors. All rights reserved.
       Copyright 2013 The Go Authors. All rights reserved.
-  golang.org/x/text v0.42.0
+  golang.org/x/text v0.44.0
       Copyright 2009 The Go Authors.
       Copyright 2013 The Go Authors. All rights reserved.
       Copyright 2011 The Go Authors. All rights reserved.
@@ -392,7 +392,7 @@ License text 2 of 9: Apache-2.0
    limitations under the License.
 
 Components that use this text:
-  github.com/google/gvisor 16a404ab5cda32d8150717afb2ebe345d6670afb
+  github.com/google/gvisor be2bd80cceb2fc2f24232e9e253cae5fee7491b9
       note: covers this repository (z.gfire.dev/gvx) and the upstream gVisor code that it contains
       Copyright 2026 The gVisor Authors.
       Copyright 2018 The gVisor Authors.

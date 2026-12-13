@@ -15,10 +15,9 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/abi/abi_windows.go` | Host specifies the guest ABI target on Windows hosts. |
 | `pkg/abi/linux/ioctl_tun_xplat.go` | Additional /dev/net/tun ioctl numbers, flags, and offload bits from uapi/linux/if_tun.h. |
 | `pkg/abi/linux/ioctl_xplat.go` | ioctl(2) requests of uapi/linux/sockios.h that gvx adds to the list in ioctl.go. |
+| `pkg/abi/linux/iouring_xplat.go` | Additional io_uring_setup(2) flags beyond iouring.go. |
 | `pkg/abi/linux/mm_tasksize_xplat.go` | The upstream initializer of TaskSize takes the first size that makes mmap return EINVAL. |
 | `pkg/abi/linux/netlink_xplat.go` | Netlink ACK flags from uapi/linux/netlink.h that gvx adds alongside netlink.go without modifying the upstream file. |
-| `pkg/aio/aio_darwin.go` | LinuxQueue is an alias for GoQueue on macOS. |
-| `pkg/aio/aio_windows.go` | LinuxQueue is an alias for GoQueue on Windows. |
 | `pkg/cpuid/cntfrq_xplat_arm64.s` | No file comment. |
 | `pkg/cpuid/cpuinfo_darwin_arm64.go` | platformMIDR returns the MIDR_EL1 value of the guest on this host. |
 | `pkg/cpuid/cpuinfo_windows_arm64.go` | platformMIDR returns the MIDR_EL1 value of the guest on this host. |
@@ -132,6 +131,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/kernel/syslog_xplat.go` | This file implements the kernel log ring of the guest that printk populates in Linux. |
 | `pkg/sentry/kernel/task_activity_xplat.go` | IdleTaskActivityChan reports whether no task is running and returns the channel that closes when the next task becomes runnable. |
 | `pkg/sentry/kernel/task_cpu_bandwidth_xplat.go` | CPUBandwidthProvider is the optional interface of a Cgroup2 node that has a CPU budget. |
+| `pkg/sentry/kernel/task_exit_hook_xplat.go` | TaskHook runs on the goroutine of the task t that it is called for. |
 | `pkg/sentry/kernel/task_pull_state_xplat.go` | PullFullStateChecked captures full platform register and floating-point state for all tasks and returns any platform errors. |
 | `pkg/sentry/kernel/total_memory_xplat.go` | reportedTotals caches the total memory that each Kernel reports without retaining dropped Kernels strongly. |
 | `pkg/sentry/loader/elf_sharedpage_xplat.go` | mergeSharedPagePerms grants the union of permissions to any host page that holds parts of two or more PT_LOAD segments. |
@@ -318,7 +318,6 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/time/tsc_darwin_arm64.go` | libSystem exports uint64_t mach_absolute_time(void). |
 | `pkg/sentry/time/tsc_windows.go` | qpcFrequency returns the QueryPerformanceCounter frequency in Hz. |
 | `pkg/sentry/usage/memory_xplat.go` | NewMemoryLocked returns an accounting that no file backs. |
-| `pkg/sentry/vfs/device_xplat.go` | UnregisterDevice removes a previously registered device entry for (kind, major, minor). |
 | `pkg/sentry/vfs/mount_source_xplat.go` | MountSourceProvider is implemented by file systems that sit on a block device. |
 | `pkg/sighandling/sighandling_darwin.go` | IgnoreChildStop sets the SA_NOCLDSTOP flag, causing child processes to not generate SIGCHLD when they stop. |
 | `pkg/sync/futex_darwin.go` | XNU operation codes from bsd/sys/ulock.h. |

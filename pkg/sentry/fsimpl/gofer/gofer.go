@@ -934,14 +934,6 @@ func inoKeyFromUnixStatx(stat *unix.Statx_t) inoKey {
 	}
 }
 
-func inoKeyFromStat(stat *unix.Stat_t) inoKey {
-	return inoKey{
-		ino:      stat.Ino,
-		devMinor: unix.Minor(stat.Dev),
-		devMajor: unix.Major(stat.Dev),
-	}
-}
-
 // inode represents a filesystem object.
 //
 // +stateify savable

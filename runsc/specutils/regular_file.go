@@ -35,7 +35,8 @@ func OpenAndTruncateRegularFile(path string, perm os.FileMode) (*os.File, error)
 	// O_NOFOLLOW makes open(2) fail with ELOOP if the last component of path
 	// is a symbolic link. O_TRUNC truncates only regular files.
 	// O_NONBLOCK makes open(2) return immediately if path is a FIFO.
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW|unix.O_NONBLOCK, perm)
+	// O_NOCTTY prevents acquiring a controlling terminal if path is a TTY.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY, perm)
 	if err != nil {
 		return nil, err
 	}

@@ -40,14 +40,17 @@ const (
 )
 
 // item is one line of the report: a facility, its result, and a detail.
+// Optional items report "skip" instead of "FAIL" when an older host kernel
+// lacks an optional feature that gvx does not require.
 type item struct {
-	name   string
-	ok     bool
-	detail string
+	name     string
+	ok       bool
+	optional bool
+	detail   string
 }
 
-// report writes one line for each facility and returns 0 when every facility
-// works.
+// report writes one line for each facility and returns 0 when every required
+// facility works.
 func report(w io.Writer) int {
 	items := []item{
 		probeMMapMinAddr(),
@@ -63,16 +66,18 @@ func report(w io.Writer) int {
 			// SECCOMP_RET_TRAP without a handler kills the process by SIGSYS.
 			return st.Signaled() && st.Signal() == syscall.SIGSYS
 		}),
-		probeChild("seccomp_listener", childSeccompListener, func(st syscall.WaitStatus) bool {
-			return st.Exited() && st.ExitStatus() == 0
-		}),
+		probeSeccompListener(),
 	}
 	code := 0
 	for _, it := range items {
 		state := "ok"
 		if !it.ok {
-			state = "FAIL"
-			code = 1
+			if it.optional {
+				state = "skip"
+			} else {
+				state = "FAIL"
+				code = 1
+			}
 		}
 		fmt.Fprintf(w, "%-18s %-4s %s\n", it.name, state, it.detail)
 	}
@@ -152,17 +157,42 @@ func describeStatus(st syscall.WaitStatus) string {
 	}
 }
 
-// probeMemfdExecFlag reports whether the kernel accepts MFD_EXEC, which the
-// Android build passes so that vm.memfd_noexec=1 keeps the memory file
-// executable.
+// probeMemfdExecFlag reports whether the kernel accepts MFD_EXEC (Linux 6.3+).
+// Production gvx creates memfds with flags 0 and verifies PROT_EXEC mappings
+// directly, so EINVAL on older kernels such as Android 11 (4.14 to 5.4) is
+// reported as an optional skip rather than a failure.
 func probeMemfdExecFlag() item {
 	const name = "memfd_mfd_exec"
 	fd, err := unix.MemfdCreate("androidprobe", unix.MFD_CLOEXEC|unix.MFD_EXEC)
 	if err != nil {
-		return item{name: name, detail: "memfd_create(MFD_EXEC): " + err.Error()}
+		return item{
+			name:     name,
+			optional: errors.Is(err, unix.EINVAL),
+			detail:   "memfd_create(MFD_EXEC): " + err.Error(),
+		}
 	}
 	unix.Close(fd)
 	return item{name: name, ok: true, detail: "accepted"}
+}
+
+// childExitUnsupported is returned by a child probe when the host kernel lacks
+// an optional syscall flag (EINVAL or ENOSYS).
+const childExitUnsupported = 2
+
+// probeSeccompListener probes SECCOMP_FILTER_FLAG_NEW_LISTENER (Linux 5.0+).
+// systrap falls back when older kernels (such as Android 11 on 4.14 or 4.19)
+// reject the flag with EINVAL or ENOSYS, so that outcome is an optional skip.
+func probeSeccompListener() item {
+	var unsupported bool
+	it := probeChild("seccomp_listener", childSeccompListener, func(st syscall.WaitStatus) bool {
+		if st.Exited() && st.ExitStatus() == childExitUnsupported {
+			unsupported = true
+			return false
+		}
+		return st.Exited() && st.ExitStatus() == 0
+	})
+	it.optional = unsupported
+	return it
 }
 
 // probeAnonExec maps an anonymous page writable, then makes it read and
@@ -214,6 +244,10 @@ func runChild(mode string) int {
 		err = installTrapFilter()
 	case childSeccompListener:
 		err = installListener()
+		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
+			fmt.Fprintln(os.Stderr, err)
+			return childExitUnsupported
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

@@ -85,6 +85,11 @@ seam pkg/syserr/syserr.go
 # (pkg/cpuid/hwcap_darwin_arm64.go, hwcap_windows_arm64.go, and hwcap_xplat.go).
 seam pkg/cpuid/cpuid.go
 
+# Content seam: initCPUInfo reads the host /proc/cpuinfo on Android as on Linux. Upstream reads it
+# only when GOOS is linux, and the linux build tag keeps the MIDR_EL1 fallback in
+# pkg/cpuid/cpuinfo_xplat_arm64.go off Android, which left the fields zero.
+seam pkg/cpuid/native_arm64.go
+
 # Content seam: the memory manager keeps mappings out of the address hole of a platform
 # (pkg/sentry/platform/addrhole_xplat.go and pkg/sentry/mm/addrhole_xplat.go). The Windows engine
 # has a low guest window and a high guest window, and the host owns the range between them.
@@ -155,7 +160,9 @@ seam pkg/sentry/fsimpl/cgroup2fs/filesystem.go
 seam pkg/sentry/kernel/task.go
 # The run loop of a task keeps the cause of an engine fault in its kernel
 # (pkg/sentry/kernel/engine_fault_xplat.go), so a process with several sandboxes tells the faults apart.
-# Unhandled user faults also pass signal number, address, access type, and page presence to
+# It also advances the run state through executeRunState, which dispatches the
+# registered pre-exec, exec, and exit hooks (pkg/sentry/kernel/task_exit_hook_xplat.go).
+# Unhandled user faults pass signal number, address, access type, and page presence to
 # arch.Context64.SetFaultAccess (pkg/sentry/arch/signal_fault_xplat.go).
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
@@ -301,6 +308,8 @@ linux-only pkg/safecopy/sighandler_arm64.s
 linux-only pkg/rawfile/blockingpoll_amd64.s
 linux-only pkg/rawfile/blockingpoll_arm64.s
 linux-only pkg/ring0/pagetables/pcids_aarch64.s
+# SealReadOnlyBinaryMappings calls unix.Auxv and SYS_MSEAL; only runsc's Linux boot invokes it.
+linux-only pkg/sentry/hostmm/mseal_unsafe.go
 
 # Content seam: init sizes limitPCID from linuxASIDBits (pcids_asid_xplat.go) instead of an MRS of
 # ID_AA64MMFR0_EL1. Linux before 4.11 raises SIGILL on that MRS, and later Linux hides the ASID width.

@@ -59,16 +59,11 @@ func getTargetForSaveRestore(l *Loader, files []*fd.FD) func(k *kernel.Kernel) {
 				Resume:      false,
 				Destination: files[0],
 			}
-			defer saveOpts.Close()
 			if len(files) == 3 {
 				saveOpts.PagesMetadata = stateio.NewBufioWriteCloser(files[1])
-				pagesFile, err := stateio.NewPagesFileFDWriterDefault(int32(files[2].Release()))
-				if err != nil {
-					log.Warningf("Save failed: %v", err)
-					return
-				}
-				saveOpts.PagesFile = pagesFile
+				saveOpts.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(files[2].Release()))
 			}
+			defer saveOpts.Close()
 			l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
 		})
 	}

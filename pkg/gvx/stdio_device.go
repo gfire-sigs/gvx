@@ -132,10 +132,14 @@ func openStdioFDsAtMinor(ctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, c
 		}
 		flags = [3]uint32{linux.O_RDWR, linux.O_RDWR, linux.O_RDWR}
 	}
-	var registered []uint32
+	type registeredDev struct {
+		minor uint32
+		dev   vfs.Device
+	}
+	var registered []registeredDev
 	unregisterAll := func() {
-		for _, minor := range registered {
-			vfsObj.UnregisterDevice(vfs.CharDevice, stdioDeviceMajor, minor)
+		for _, r := range registered {
+			vfsObj.UnregisterDevice(vfs.CharDevice, stdioDeviceMajor, r.minor, r.dev)
 		}
 	}
 	for i, dev := range devs {
@@ -147,7 +151,7 @@ func openStdioFDsAtMinor(ctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, c
 			unregisterAll()
 			return fds, nil, fmt.Errorf("gvx: register the %s device: %w", names[i], err)
 		}
-		registered = append(registered, minor)
+		registered = append(registered, registeredDev{minor: minor, dev: dev})
 	}
 
 	fs, rootDentry, err := tmpfs.FilesystemType{}.GetFilesystem(ctx, vfsObj, creds, "", vfs.GetFilesystemOptions{})

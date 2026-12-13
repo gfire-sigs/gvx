@@ -489,28 +489,30 @@ func (c *cgroup) propagateHasCreditsLocked(ctx context.Context, hasCredits, noti
 	}
 }
 
-// applyFreezeCreditDeltaLocked applies delta to creditCg's freeze-credit
-// count, propagating any has-credits crossing. No-op if creditCg is nil;
-// type-asserting it back to *cgroup is always safe, since this package is
-// the only source of Cgroup2 values. notify is passed through to
-// propagateHasCreditsLocked.
-//
-// Preconditions: caller holds creditCg.(*cgroup).fs.tasksMu if non-nil --
-// checklocks can't see through the type assertion.
+// applyFreezeCreditDeltaLocked applies delta to creditCg if it is non-nil.
+// cgroup2fs is the only implementation of kernel.Cgroup2. The caller
+// holds the credit owner's filesystem tasksMu.
 func applyFreezeCreditDeltaLocked(ctx context.Context, delta kernel.FreezeCreditDelta, creditCg kernel.Cgroup2, notify bool) {
-	if creditCg == nil {
-		return
+	if creditCg != nil {
+		c := creditCg.(*cgroup)
+		c.applyFreezeCreditDeltaLocked(ctx, delta, notify) // +checklocksignore: caller holds the credit owner's tasksMu.
 	}
-	c := creditCg.(*cgroup)
+}
+
+// applyFreezeCreditDeltaLocked updates the direct credit count and propagates
+// a change in credit presence to the ancestors.
+//
+// +checklocks:c.fs.tasksMu
+func (c *cgroup) applyFreezeCreditDeltaLocked(ctx context.Context, delta kernel.FreezeCreditDelta, notify bool) {
 	switch delta {
 	case kernel.FreezeCreditNone:
 	case kernel.FreezeCreditIssue:
-		if c.nrFreezeCredits.Add(1) == 1 { // +checklocksforce: caller holds fs.tasksMu
-			c.propagateHasCreditsLocked(ctx, true, notify) // +checklocksforce: caller holds fs.tasksMu
+		if c.nrFreezeCredits.Add(1) == 1 {
+			c.propagateHasCreditsLocked(ctx, true, notify)
 		}
 	case kernel.FreezeCreditRetract:
-		if c.nrFreezeCredits.Add(-1) == 0 { // +checklocksforce: caller holds fs.tasksMu
-			c.propagateHasCreditsLocked(ctx, false, notify) // +checklocksforce: caller holds fs.tasksMu
+		if c.nrFreezeCredits.Add(-1) == 0 {
+			c.propagateHasCreditsLocked(ctx, false, notify)
 		}
 	default:
 		panic(fmt.Sprintf("cgroup2fs: unknown FreezeCreditDelta %d", delta))
@@ -521,7 +523,7 @@ func applyFreezeCreditDeltaLocked(ctx context.Context, delta kernel.FreezeCredit
 func (c *cgroup) ApplyFreezeCreditDelta(ctx context.Context, delta kernel.FreezeCreditDelta) {
 	c.fs.tasksMu.Lock()
 	defer c.fs.tasksMu.Unlock()
-	applyFreezeCreditDeltaLocked(ctx, delta, c, true)
+	c.applyFreezeCreditDeltaLocked(ctx, delta, true)
 }
 
 // setControllersLocked modifies the set of enabled controllers for the children of the

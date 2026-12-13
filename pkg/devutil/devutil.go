@@ -105,7 +105,7 @@ func (g *GoferClient) DirentNames(ctx context.Context) ([]string, error) {
 func (g *GoferClient) OpenAt(ctx context.Context, relpath string, flags uint32) (int, error) {
 	flags &= unix.O_ACCMODE
 	if g.hostFD >= 0 {
-		return unix.Openat(g.hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
+		return unix.Openat(g.hostFD, relpath, int(flags|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NOCTTY), 0)
 	}
 
 	pathComponents := make([]string, 0, 1)

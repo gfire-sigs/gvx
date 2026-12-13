@@ -105,7 +105,7 @@ Hardware virtualization (`whpx` and `hvf`) is the default backend on Windows and
 | `darwin/amd64` | None | None | None | Unsupported. |
 | `linux/amd64` | Upstream `systrap` | Opt-in `kvm` (4 KiB, `--backend=kvm`) | 4 KiB page | Official target; full CI `e2e/`, KVM, and POSIX suites. |
 | `linux/arm64` | Upstream `systrap` (4 KiB or 16 KiB sub-blocks) | Opt-in `kvm` (4 KiB, `--backend=kvm`) | 4 KiB or 16 KiB page | Official target; 4 KiB native and 16 KiB QEMU CI. |
-| `android/arm64` | Upstream `systrap` (`MFD_EXEC`) | None (lacks `/dev/kvm`) | 4 KiB or 16 KiB page | Packaged as `librungvx.so` in `gvx-android.aar` (`minSdkVersion 31`). |
+| `android/arm64` | Upstream `systrap` | None (lacks `/dev/kvm`) | 4 KiB or 16 KiB page | Packaged as `librungvx.so` in `gvx-android.aar` (`minSdkVersion 30`). |
 
 ### 1.2 Deliverables and Feature Map
 
@@ -518,6 +518,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `systrap` `sealedHoles`, dispatcher, thread budgets, `globalPool`, `seccompNotifyFDs`, `seccompNotifyBusy`, `sharedSystrap` | `platform/systrap`, `pkg/gvx` | Host address holes, FD ownership, listener fallback latch, and stub pool capped at compile time (`2` Android; `4..32` Linux). |
 | `kvm` `sharedKVMState`, `globalOnce`, `machinePool`, `deferredMmapEntries`, `sigsysHandlerOnce` | `platform/kvm`, `pkg/gvx` | Upstream Linux KVM keeps process-wide physical-map and machine-pool state; `gvx` tracks deferred `SYS_MMAP` trapping across sandboxes. |
 | `hvf` shared VM (`vmGlobal`) | `platform/hvf` | XNU permits one VM per process; platforms reference-count it with separate page tables. |
+| Atomic copy-on-write task hook registries (`RegisterTaskExitHook`, `RegisterTaskExecHook`, `RegisterTaskPreExecHook`) | `pkg/sentry/kernel` | Lock-free snapshot dispatch (`atomic.Pointer`) with mutex-serialized registration and idempotent unregister handles; callbacks carry no guest-visible global state and dispatch against the exiting or execing `*kernel.Task`. |
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
 | Capability probes, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `extLockdownDevices`, `hostDevDirFD`, `nvproxy.hostDevDirFDPlusOne`, `nvproxy.cachedHostProbe`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), pinned `/dev` descriptor for extension device grants, or `CapDebug` logging. |
 | Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
@@ -571,7 +572,7 @@ During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and Wi
 
 ### 3.14 Android Host Runtime and Packaging
 
-`scripts/android/build-sdk.sh` compiles `cmd/rungvx` (`GOOS=android`, `CGO_ENABLED=1`) into `jni/arm64-v8a/librungvx.so` inside `gvx-android.aar` (`minSdkVersion 31`) so PackageManager extracts it under `apk_data_file`. `dev.gfire.gvx.Gvx` passes app-private `HOME`/`TMPDIR` and active `--host-dns` servers, while `android/sample` runs inside a `specialUse` foreground service. Consult [`components/android.md`](components/android.md) for `MFD_EXEC`, 16 KiB sub-blocks, and the 32-process ceiling.
+`scripts/android/build-sdk.sh` compiles `cmd/rungvx` (`GOOS=android`; pure Go for `arm64-v8a`, NDK cgo for `x86_64`) into `jni/arm64-v8a/librungvx.so` inside `gvx-android.aar` (`minSdkVersion 30`). PackageManager extracts that library under `apk_data_file`. `dev.gfire.gvx.Gvx` passes app-private `HOME`/`TMPDIR` and active `--host-dns` servers, while `android/sample` runs inside a foreground service (`specialUse` on Android 14+). Consult [`components/android.md`](components/android.md) for executable `memfd` mappings, 16 KiB sub-blocks, and the 32-process ceiling.
 
 ### 3.15 Sandbox Lifecycle
 

@@ -394,10 +394,7 @@ func TestSaveRestoreMultiChunkSyncAndAsync(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Dup(writeFD): %v", err)
 		}
-		fdWriter, err := stateio.NewPagesFileFDWriterDefault(int32(writeFD))
-		if err != nil {
-			t.Fatalf("NewPagesFileFDWriterDefault: %v", err)
-		}
+		fdWriter := stateio.NewPagesFileFDWriterDefault(int32(writeFD))
 		saveDone := make(chan error, 1)
 		apfs, err := StartAsyncPagesFileSave(fdWriter, func(err error) {
 			saveDone <- err

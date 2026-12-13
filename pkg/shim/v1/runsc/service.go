@@ -650,15 +650,39 @@ func (s *runscService) Wait(ctx context.Context, r *task.WaitRequest) (*task.Wai
 	return res, nil
 }
 
+// processExits dispatches process exit notifications.
+//
+// A single loop serves every container in the shim, which with shim grouping
+// is every container in the pod. Handling an init exit kills the container's
+// remaining processes, which can block for a long time: it waits for the
+// container's runtime lock, which a checkpoint, restore, or wedged delete may
+// hold, and then for `runsc kill`. Init exits are therefore handled on their
+// own goroutine, so that they do not delay the exits of other containers, such
+// as exec'd probe processes. Exec exits are cheap and are handled inline.
+//
+// Each container has a single init process, which exits once, so this does
+// not reorder the TaskOOM and TaskExit events of an init exit. Exec exits of
+// the same container may now be published before its init TaskExit, which
+// matches containerd's runc shim, where the init exit comes last.
 func (s *runscService) processExits(ctx context.Context) {
 	for e := range s.ec {
-		s.checkProcesses(ctx, e)
+		containerID, p := s.findProcess(e.ID)
+		if p == nil {
+			continue
+		}
+		if _, isInit := p.(*proc.Init); isInit {
+			go s.handleExit(ctx, e, containerID, p)
+			continue
+		}
+		s.handleExit(ctx, e, containerID, p)
 	}
 }
 
+// findProcess returns the process with the given ID and the ID of the
+// container it belongs to, or a nil process if there is none.
+//
 // +checklocksexclude:s.mu
-func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
-	// Find the container whose process exited.
+func (s *runscService) findProcess(id string) (string, process.Process) {
 	s.mu.Lock()
 	var (
 		containerID string
@@ -666,7 +690,7 @@ func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
 	)
 	for cid, c := range s.containers {
 		for _, p := range c.All() {
-			if p.ID() == e.ID {
+			if p.ID() == id {
 				containerID = cid
 				exitingP = p
 				break
@@ -677,11 +701,12 @@ func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
 		}
 	}
 	s.mu.Unlock()
-	if exitingP == nil {
-		return
-	}
-	p := exitingP
+	return containerID, exitingP
+}
 
+// handleExit records the exit of process p of container containerID and
+// publishes the corresponding events.
+func (s *runscService) handleExit(ctx context.Context, e proc.Exit, containerID string, p process.Process) {
 	ip, isInit := p.(*proc.Init)
 	if isInit {
 		// Ensure all children are killed.
