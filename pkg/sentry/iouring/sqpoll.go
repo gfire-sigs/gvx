@@ -1363,8 +1363,11 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 			r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
 		}
 		r.registry.decSQPollActive()
-		close(done)
+		// Drop the poller's teardown reference before closing done so any
+		// waiter woken by <-done observes teardownRefs already decremented
+		// (for example, a subsequent Ring.Release taking the inline path).
 		r.decTeardownRef()
+		close(done)
 	}()
 
 	// If a previous pauseSQPollUntil timed out and rolled back before the prior
