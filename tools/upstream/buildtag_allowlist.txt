@@ -85,6 +85,11 @@ seam pkg/syserr/syserr.go
 # (pkg/cpuid/hwcap_darwin_arm64.go, hwcap_windows_arm64.go, and hwcap_xplat.go).
 seam pkg/cpuid/cpuid.go
 
+# Content seam: initCPUInfo reads the host /proc/cpuinfo on Android as on Linux. Upstream reads it
+# only when GOOS is linux, and the linux build tag keeps the MIDR_EL1 fallback in
+# pkg/cpuid/cpuinfo_xplat_arm64.go off Android, which left the fields zero.
+seam pkg/cpuid/native_arm64.go
+
 # Content seam: the memory manager keeps mappings out of the address hole of a platform
 # (pkg/sentry/platform/addrhole_xplat.go and pkg/sentry/mm/addrhole_xplat.go). The Windows engine
 # has a low guest window and a high guest window, and the host owns the range between them.
