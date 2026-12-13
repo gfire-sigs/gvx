@@ -41,7 +41,18 @@ Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 Linux
 
 ### How It Works
 
-Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, `kvm`, and `systrap`. `hvf` targets Apple Silicon, `whpx` targets Windows, `kvm` targets 4 KiB Linux (`--backend=kvm`), and `systrap` is the default on Linux and Android (opt-in on Windows). Pass `--backend` to select an engine and `--platform linux/ARCH` to select image architecture.
+Running Linux containers on macOS or Windows usually requires booting a full Linux virtual machine in the background. `gvx` skips the VM: it runs a Go-based Linux kernel ([gVisor Sentry](https://github.com/google/gvisor)) inside one standard user process, intercepts Linux system calls in Go, and executes guest code directly on your CPU.
+
+| | `gvx` | Docker Desktop / Lima / WSL2 |
+| :--- | :--- | :--- |
+| **Linux VM** | None (single process) | Persistent guest VM |
+| **Background Daemon** | None (exits with workload) | Required |
+| **Privileges** | Standard user account | Initial VM or driver setup |
+
+<details>
+<summary>Architecture details: execution backends, diagram, and runsc comparison</summary>
+
+Four execution backends run guest code directly on the host CPU: `hvf` (Apple Silicon), `whpx` (Windows), `kvm` (4 KiB Linux, `--backend=kvm`), and `systrap` (default on Linux and Android; opt-in on Windows). Pass `--backend` to select an engine and `--platform linux/ARCH` to select image architecture.
 
 ```mermaid
 flowchart TD
@@ -83,6 +94,10 @@ flowchart TD
 | **Invocation** | One `rungvx run` command or `gvx.New` from Go, with no container daemon | An OCI runtime that Docker or containerd starts |
 | **Nested containers** | Runs `docker:dind` and `k3s` with legacy `iptables`, bridges, and enforced `cgroup2` limits ([`architecture.md` Section 3.11](docs/architecture.md#311-guest-kernel-interfaces-for-docker-engine-and-kubernetes)) | Supports `iptables` only in part and enforces no resource limits between processes within one sandbox |
 | **Upstream relationship** | Tracks `google/gvisor` with a diff below 5.0% | The origin of the Sentry kernel and Netstack |
+
+See [`docs/architecture.md`](docs/architecture.md) for subsystem internals and [`docs/comparison.md`](docs/comparison.md) for full runtime tradeoffs.
+
+</details>
 
 Consult [`docs/compatibility.md`](docs/compatibility.md) for the complete workload matrix and [`bench-results`](https://github.com/gfire-sigs/gvx/tree/bench-results) for continuously measured micro-benchmarks across all CI targets.
 
