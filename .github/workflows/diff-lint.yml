@@ -11,9 +11,11 @@
 #   build/module caches shared with ci.yml or release.yml are never written.
 # - Cryptographic provenance: every downloaded archive is verified against the
 #   exact asset digest from its release .sha256 file AND GitHub SLSA v1 build
-#   provenance attestation (--deny-self-hosted-runners). Before extracting, the
-#   tar listing is checked to confirm the target binary is a regular file (never
-#   a symlink) and post-extraction verifies -f and ! -L before chmod.
+#   provenance attestation pinned to the upstream release workflow
+#   (--signer-workflow gosuda/{gglint,sloplint}/.github/workflows/release.yml).
+#   Before extracting, the tar listing is checked to confirm the target binary
+#   is a regular file (never a symlink) and post-extraction verifies -f and ! -L
+#   before chmod.
 # - Read-only execution: external linters run with an isolated empty config
 #   outside the checkout (blocking repo-local gglint.toml / sloplint.toml
 #   hijacks), never use --fix, use "-- ./file" to block CLI flag injection, and
@@ -111,7 +113,9 @@ jobs:
             exit 1
           fi
           printf '%s  %s\n' "$expected_sha" "$asset" | sha256sum -c -
-          gh attestation verify "${asset}" --repo gosuda/gglint --deny-self-hosted-runners
+          gh attestation verify "${asset}" \
+            --repo gosuda/gglint \
+            --signer-workflow gosuda/gglint/.github/workflows/release.yml
           tar_entry=$(tar -tzvf "${asset}" gglint)
           if [[ "$tar_entry" != -* ]]; then
             echo "refusing non-regular tar member for gglint: $tar_entry" >&2
@@ -143,7 +147,9 @@ jobs:
             exit 1
           fi
           printf '%s  %s\n' "$expected_sha" "$asset" | sha256sum -c -
-          gh attestation verify "${asset}" --repo gosuda/sloplint --deny-self-hosted-runners
+          gh attestation verify "${asset}" \
+            --repo gosuda/sloplint \
+            --signer-workflow gosuda/sloplint/.github/workflows/release.yml
           tar_entry=$(tar -tzvf "${asset}" sloplint)
           if [[ "$tar_entry" != -* ]]; then
             echo "refusing non-regular tar member for sloplint: $tar_entry" >&2
