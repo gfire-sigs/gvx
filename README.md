@@ -12,7 +12,7 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 [![Docs](https://img.shields.io/badge/docs-gvx.gfire.dev-blue?style=flat)](https://gvx.gfire.dev/)
 [![License](https://img.shields.io/github/license/gfire-sigs/gvx?style=flat)](LICENSE)
 
-[Quick Start](#quick-start) · [What is gvx](#what-is-gvx) · [Ecosystem](#community-ecosystem) · [Install](#install) · [Embed in Go](#embed-in-go) · [Docs](https://gvx.gfire.dev/)
+[What is gvx](#what-is-gvx) · [Use Cases](#use-cases) · [Ecosystem](#community-ecosystem) · [Install](#install) · [Embed in Go](#embed-in-go) · [Docs](https://gvx.gfire.dev/)
 
 </div>
 
@@ -39,6 +39,14 @@ Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 Linux
 - **Pre-execution host lockdown**: Confines each sandbox process before guest entry via macOS Seatbelt, Windows Restricted Tokens and Job Objects, or Linux Landlock and `seccomp`.
 - **Continuous upstream tracking**: Syncs with weekly gVisor releases (`< 5.0%` audited diff) so Linux compatibility and security fixes arrive without a hard fork.
 
+## Use Cases
+
+- **Docker Engine and Kubernetes without a VM**: Run `docker:dind` or `k3s` on macOS, Windows, or Linux with no Docker Desktop, WSL2, or root ([Docker](docs/recipes/docker-engine.md), [Kubernetes](docs/recipes/kubernetes.md)).
+- **CI on runners without a hypervisor**: Pass `--backend=systrap` for trusted builds on hosts such as GitHub's `windows-11-arm` runner ([`systrap-windows.md`](docs/systrap-windows.md)).
+- **Untrusted Linux code in a Go service**: Embed `pkg/gvx` and confine each sandbox before guest entry ([Embed in Go](#embed-in-go)).
+- **Linux toolchains inside an Android app**: Ship `gvx-android.aar` and start `rungvx` from a foreground service ([`components/android.md`](docs/components/android.md)).
+- **Headless GPU-accelerated browsers**: Run Chromium with `-gpu=venus` or `-gpu=virgl` on Apple Silicon ([`cli.md` Section 4.15](docs/cli.md#415-gpu-extension--tags-ext_gpu)).
+
 ## Community Ecosystem
 
 Looking for a Docker Desktop replacement or GUI? Start with an independent open-source app built on `gvx`, or see [`docs/ecosystem.md`](docs/ecosystem.md) to add your project:
@@ -49,24 +57,6 @@ Looking for a Docker Desktop replacement or GUI? Start with an independent open-
 | [ashore](https://github.com/iwanhae/ashore) | Docker Engine | Drop-in Docker Engine replacement on macOS running `dockerd` in `gvx` |
 | [dalimbot](https://github.com/gosuda/dalimbot) | AI Agent Sandbox | Self-hosted Go platform running isolated Linux desktop workers per agent |
 | [go-exiftool-wasm](https://github.com/lbe/go-exiftool-wasm) | Build Tooling | Isolated sandbox runner for `zeroperl-update` asset builds |
-
-## Quick Start
-
-Run any example below from an empty directory (`-v SRC:DST` creates missing host directories before lockdown; `-workspace DIR` requires `DIR` to exist beforehand).
-
-```sh
-# 1. Serve a local directory with nginx, a persistent volume, and port forwarding
-mkdir -p ./my-site && printf '<h1>Served from gvx</h1>\n' > ./my-site/index.html
-rungvx run -p 8080:80 -v appdata:/var/lib/nginx -v "$PWD/my-site:/usr/share/nginx/html:ro" nginx:alpine
-
-# 2. Checkpoint a running sandbox and restore it in a new process
-mkdir -p ./snap
-rungvx run -S ./ctrl.sock -checkpoint-dir ./snap alpine:3.20 sh -c "sleep 300"
-# rungvx checkpoint -S ./ctrl.sock -checkpoint-dir ./snap
-# rungvx restore -checkpoint-dir ./snap
-```
-
-For full cluster workflows, see the [Docker Engine (`docker:dind`)](docs/recipes/docker-engine.md) and [Kubernetes (`k3s`)](docs/recipes/kubernetes.md) recipes.
 
 ## Install
 
