@@ -33,7 +33,7 @@ func buildProbe(nrArgs uint32) (linux.IOUringProbeHeader, []linux.IOUringProbeOp
 	}
 	opsLen := min(nrArgs, uint32(linux.IORING_OP_LAST))
 	hdr := linux.IOUringProbeHeader{
-		LastOp: linux.IORING_OP_PIPE,
+		LastOp: linux.IORING_OP_LAST - 1,
 		OpsLen: uint8(opsLen),
 	}
 	ops := make([]linux.IOUringProbeOp, opsLen)
@@ -48,8 +48,11 @@ func buildProbe(nrArgs uint32) (linux.IOUringProbeHeader, []linux.IOUringProbeOp
 }
 
 func registerProbe(t *kernel.Task, _ *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if arg == 0 || nrArgs > maxProbeOps {
+	if nrArgs > maxProbeOps {
 		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
 	}
 	hdr, ops, err := buildProbe(nrArgs)
 	if err != nil {

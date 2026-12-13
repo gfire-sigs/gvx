@@ -317,9 +317,11 @@ func TestWorkerSendsOtherFilesOfRegularRequestToLaneDrop(t *testing.T) {
 			req.state.Store(reqQueued)
 			r.submitWorker(req)
 
+			startTimer := time.NewTimer(5 * time.Second)
 			select {
 			case <-file.started:
-			case <-time.After(5 * time.Second):
+				startTimer.Stop()
+			case <-startTimer.C:
 				t.Fatal("nothing dropped the file")
 			}
 			idle := make(chan struct{})
@@ -327,9 +329,11 @@ func TestWorkerSendsOtherFilesOfRegularRequestToLaneDrop(t *testing.T) {
 				waitWorkersIdle(r.registry)
 				close(idle)
 			}()
+			idleTimer := time.NewTimer(5 * time.Second)
 			select {
 			case <-idle:
-			case <-time.After(5 * time.Second):
+				idleTimer.Stop()
+			case <-idleTimer.C:
 				t.Fatal("the workerPool worker stayed busy in the release of a file that is not the request's regular file")
 			}
 			if n := r.registry.goroutines.count(goroutineDropWorker, false); n != 1 {
@@ -355,7 +359,7 @@ func TestWorkerSendsLastFDTableReferenceToLanePin(t *testing.T) {
 	defer rfd.DecRef(ctx)
 	r, _ := FromFile(rfd)
 	bound := [2]uint32{1, 0}
-	r.workerCap.update(&bound, 8)
+	r.workerCap.update(&bound, 8, r.registry.workers)
 
 	vd := k.VFS().NewAnonVirtualDentry("stalled-release")
 	defer vd.DecRef(ctx)

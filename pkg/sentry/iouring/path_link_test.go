@@ -122,7 +122,7 @@ func TestInstallDirectFileForRequestDefersReplacedFileDrop(t *testing.T) {
 	if useReq.File() != f2 {
 		t.Fatalf("resolved file = %p, want f2 (%p)", useReq.File(), f2)
 	}
-	useReq.releaseFile(ctx)
+	useReq.releaseOwnedRefs(ctx)
 }
 
 func TestAsyncCancelFDMatchesUnresolvedDeferredRequest(t *testing.T) {
@@ -200,7 +200,7 @@ func TestAsyncCancelFDMatchesUnresolvedDeferredRequest(t *testing.T) {
 	// Matching Linux v6.12 io_uring/cancel.c:io_cancel_req_match, CANCEL_FD
 	// only matches requests whose req.file has already been assigned and never
 	// inspects req.id.fdTable of unresolved deferred requests.
-	res := r.tryCancel(ctx, nil, &cancelCriteria{
+	res := r.tryCancel(ctx, &cancelCriteria{
 		flags: linux.IORING_ASYNC_CANCEL_FD,
 		file:  f1,
 	})
@@ -211,7 +211,7 @@ func TestAsyncCancelFDMatchesUnresolvedDeferredRequest(t *testing.T) {
 		t.Fatalf("regReq state = %d, want reqDeferred", got)
 	}
 
-	res = r.tryCancel(ctx, nil, &cancelCriteria{
+	res = r.tryCancel(ctx, &cancelCriteria{
 		flags: linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED,
 		file:  f2,
 	})
@@ -228,7 +228,7 @@ func TestAsyncCancelFDMatchesUnresolvedDeferredRequest(t *testing.T) {
 	regReq.file = f1
 	r.mu.Unlock()
 
-	res = r.tryCancel(ctx, nil, &cancelCriteria{
+	res = r.tryCancel(ctx, &cancelCriteria{
 		flags: linux.IORING_ASYNC_CANCEL_FD,
 		file:  f1,
 	})
@@ -240,7 +240,7 @@ func TestAsyncCancelFDMatchesUnresolvedDeferredRequest(t *testing.T) {
 	}
 
 	// Cancel remaining fixReq by userdata so inflight drains cleanly.
-	res = r.tryCancel(ctx, nil, &cancelCriteria{
+	res = r.tryCancel(ctx, &cancelCriteria{
 		flags:    linux.IORING_ASYNC_CANCEL_USERDATA,
 		userData: 702,
 	})

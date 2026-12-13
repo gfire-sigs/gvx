@@ -16,6 +16,7 @@ package iouring
 
 import (
 	goctx "context"
+	"slices"
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -158,37 +159,6 @@ func (req *Request) afterLoad(_ goctx.Context) {
 	req.desc, _ = lookupOp(req.SQE.Opcode)
 }
 
-var savedIssueErrnoTable = map[uint32]error{
-	uint32(linuxerr.EPERM.Errno()):      linuxerr.EPERM,
-	uint32(linuxerr.ENOENT.Errno()):     linuxerr.ENOENT,
-	uint32(linuxerr.ESRCH.Errno()):      linuxerr.ESRCH,
-	uint32(linuxerr.EINTR.Errno()):      linuxerr.EINTR,
-	uint32(linuxerr.EIO.Errno()):        linuxerr.EIO,
-	uint32(linuxerr.ENXIO.Errno()):      linuxerr.ENXIO,
-	uint32(linuxerr.EBADF.Errno()):      linuxerr.EBADF,
-	uint32(linuxerr.ECHILD.Errno()):     linuxerr.ECHILD,
-	uint32(linuxerr.EAGAIN.Errno()):     linuxerr.EAGAIN,
-	uint32(linuxerr.ENOMEM.Errno()):     linuxerr.ENOMEM,
-	uint32(linuxerr.EACCES.Errno()):     linuxerr.EACCES,
-	uint32(linuxerr.EFAULT.Errno()):     linuxerr.EFAULT,
-	uint32(linuxerr.EBUSY.Errno()):      linuxerr.EBUSY,
-	uint32(linuxerr.EEXIST.Errno()):     linuxerr.EEXIST,
-	uint32(linuxerr.EINVAL.Errno()):     linuxerr.EINVAL,
-	uint32(linuxerr.ENFILE.Errno()):     linuxerr.ENFILE,
-	uint32(linuxerr.EMFILE.Errno()):     linuxerr.EMFILE,
-	uint32(linuxerr.EFBIG.Errno()):      linuxerr.EFBIG,
-	uint32(linuxerr.ENOSPC.Errno()):     linuxerr.ENOSPC,
-	uint32(linuxerr.EPIPE.Errno()):      linuxerr.EPIPE,
-	uint32(linuxerr.ENOSYS.Errno()):     linuxerr.ENOSYS,
-	uint32(linuxerr.ETIME.Errno()):      linuxerr.ETIME,
-	uint32(linuxerr.EOVERFLOW.Errno()):  linuxerr.EOVERFLOW,
-	uint32(linuxerr.EBADFD.Errno()):     linuxerr.EBADFD,
-	uint32(linuxerr.EOPNOTSUPP.Errno()): linuxerr.EOPNOTSUPP,
-	uint32(linuxerr.EALREADY.Errno()):   linuxerr.EALREADY,
-	uint32(linuxerr.ECANCELED.Errno()):  linuxerr.ECANCELED,
-	uint32(linuxerr.EOWNERDEAD.Errno()): linuxerr.EOWNERDEAD,
-}
-
 func (req *Request) setIssueErr(err error) {
 	if err == nil {
 		req.issueErrno = 0
@@ -206,7 +176,7 @@ func (req *Request) getIssueErr() error {
 	if req.issueErrno == 0 {
 		return nil
 	}
-	if err, ok := savedIssueErrnoTable[req.issueErrno]; ok {
+	if err := linuxerr.FromErrno(req.issueErrno); err != nil {
 		return err
 	}
 	return linuxerr.EINVAL
@@ -339,60 +309,6 @@ func (req *Request) ResolveFixedFile(fd int32) (*vfs.FileDescription, error) {
 	return node.file, nil
 }
 
-// releaseFile drops req's file or fixed-file resource node references outside
-// engine locks and reports whether a tag CQE entered the CQ ring.
-func (req *Request) releaseFile(ctx context.Context) bool {
-	postedTag := false
-	if len(req.extraRsrcNodes) > 0 {
-		extras := req.extraRsrcNodes
-		req.extraRsrcNodes = nil
-		for _, node := range extras {
-			nodeFile, posted := req.ring.detachRsrcNode(node)
-			if posted {
-				postedTag = true
-			}
-			if nodeFile != nil {
-				nodeFile.DecRef(ctx)
-			}
-		}
-	}
-	if req.bufNode != nil {
-		node := req.bufNode
-		req.bufNode = nil
-		req.bufMM = nil
-		if _, posted := req.ring.detachRsrcNode(node); posted {
-			postedTag = true
-		}
-	}
-	if len(req.extraMMs) > 0 {
-		mms := req.extraMMs
-		req.extraMMs = nil
-		for _, m := range mms {
-			if m != nil {
-				m.DecUsers(ctx)
-			}
-		}
-	}
-	if req.rsrcNode != nil {
-		node := req.rsrcNode
-		req.rsrcNode = nil
-		req.file = nil
-		nodeFile, posted := req.ring.detachRsrcNode(node)
-		if posted {
-			postedTag = true
-		}
-		if nodeFile != nil {
-			nodeFile.DecRef(ctx)
-		}
-		return postedTag
-	}
-	if req.file != nil {
-		req.file.DecRef(ctx)
-		req.file = nil
-	}
-	return postedTag
-}
-
 // DataIO returns the usermem.IO for accessing guest data buffers of req.
 // Captured MM references stay valid across worker execution and owner exit.
 func (req *Request) DataIO() usermem.IO {
@@ -403,19 +319,44 @@ func (req *Request) DataIO() usermem.IO {
 }
 
 // ActiveMM returns the submitter's captured MemoryManager while it remains
-// attached to the submitting task. It returns linuxerr.ECANCELED after exit or
-// execve replaces that address space.
+// active for the submitting process. It returns linuxerr.ECANCELED after
+// execve replaces that address space, all tasks of the thread group exit, or
+// SQPOLL admission closes.
 func (req *Request) ActiveMM() (*mm.MemoryManager, error) {
 	m := req.id.mm
 	if m == nil {
 		return nil, linuxerr.ECANCELED
 	}
-	if req.ownerTaskCtx != nil && req.ownerTaskCtx.task != nil {
-		var cur *mm.MemoryManager
-		req.ownerTaskCtx.task.WithMuLocked(func(t *kernel.Task) {
-			cur = t.MemoryManager()
-		})
-		if cur != m {
+	if req.ring != nil && req.ring.sqPoll != nil && req.ring.sqPollAdmissionClosed.Load() != 0 &&
+		req.id.tg != nil && req.id.tg == req.ring.sqPoll.creatorTG {
+		return nil, linuxerr.ECANCELED
+	}
+	if req.ownerTaskCtx != nil {
+		if req.ownerTaskCtx.execGen.Load() != req.submitExecGen {
+			return nil, linuxerr.ECANCELED
+		}
+		if req.ownerTaskCtx.task != nil {
+			var cur *mm.MemoryManager
+			req.ownerTaskCtx.task.WithMuLocked(func(t *kernel.Task) {
+				cur = t.MemoryManager()
+			})
+			if cur == m {
+				return m, nil
+			}
+			// A surviving request whose submitting thread exited while a
+			// sibling thread in the same thread group remains alive keeps
+			// access to m as long as the thread group still holds m.
+			if req.id.tg != nil && req.id.tg.HasNonExitingTasks() {
+				if leader := req.id.tg.Leader(); leader != nil {
+					var leaderMM *mm.MemoryManager
+					leader.WithMuLocked(func(t *kernel.Task) {
+						leaderMM = t.MemoryManager()
+					})
+					if leaderMM == m {
+						return m, nil
+					}
+				}
+			}
 			return nil, linuxerr.ECANCELED
 		}
 	}
@@ -653,11 +594,11 @@ func (req *Request) finishFromIssuing(ctx context.Context, res Result, async boo
 
 // finishFromIssuingCollect completes req into out when running inside
 // runFollowUps so chains execute iteratively.
-func (req *Request) finishFromIssuingCollect(ctx context.Context, res Result, async bool, out *followUpQueue) bool {
+func (req *Request) finishFromIssuingCollect(ctx context.Context, res Result, out *followUpQueue) {
 	if !req.tryWinCompletionFromIssuing() {
-		return false
+		return
 	}
-	return req.finalizeCollect(ctx, res, async, false, out)
+	req.finalizeCollect(ctx, res, true, false, out)
 }
 
 // finishFromIssuingTimer completes req from a ktime.Listener.NotifyTimer
@@ -827,11 +768,9 @@ func (req *Request) releaseOrPinMM(ctx context.Context, m *mm.MemoryManager) {
 	if m == nil {
 		return
 	}
-	for _, pinned := range req.extraMMs {
-		if pinned == m {
-			m.DecUsers(ctx)
-			return
-		}
+	if slices.Contains(req.extraMMs, m) {
+		m.DecUsers(ctx)
+		return
 	}
 	req.extraMMs = append(req.extraMMs, m)
 	req.hasTransientPin.Store(1)
@@ -1089,10 +1028,12 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 		r.removeDrainLocked(req)
 	}
 	var timerToDestroy *ktime.SampledTimer
+	var timerState *timeoutState
 	armedTimeout := req.timeout != nil && !req.timeout.isLink
 	if req.timeout != nil {
 		if req.timeout.timer != nil {
 			timerToDestroy = req.timeout.timer
+			timerState = req.timeout
 			req.timeout.timer = nil
 		}
 		if req.timeout.isLink {
@@ -1116,7 +1057,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 		var ltWrote bool
 		var ltReleased int
 		var ltFired []*Request
-		ltDisarm, ltWrote, ltReleased, ltFired = r.postDisarmedLocked(lt)
+		ltDisarm, ltWrote, ltReleased, ltFired = r.postDisarmedLocked(lt, req.skipSuccess && linkBreak)
 		wroteToCQ = wroteToCQ || ltWrote
 		released += ltReleased
 		firedTimeouts = append(firedTimeouts, ltFired...)
@@ -1147,7 +1088,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	if timerToDestroy != nil {
 		reg := r.registry
 		if reg == nil || reg.restoredPending.Load() == 0 {
-			destroyTimer(reg, timerToDestroy, fromTimer)
+			destroyTimerSafe(reg, timerState, timerToDestroy, fromTimer)
 		}
 	}
 
@@ -1164,7 +1105,7 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	if nextLink != nil && cancelChain {
 		skipLinkCQEs := req.skipSuccess && linkBreak
 		// Append: chainDropped may already hold the disarmed LINK_TIMEOUT.
-		dropped, extraDrain, extraTimeouts, extraWrote := r.cancelDeferredChain(ctx, nextLink, skipLinkCQEs)
+		dropped, extraDrain, extraTimeouts, extraWrote := r.cancelDeferredChain(nextLink, skipLinkCQEs)
 		chainDropped = append(chainDropped, dropped...)
 		if extraWrote {
 			wroteToCQ = true
@@ -1192,7 +1133,11 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	if async && (wroteToCQ || armedTimeout) {
 		r.wakeCQWaiters()
 		if wroteToCQ {
-			r.flushEventFDSignal(ctx, true)
+			if fromTimer {
+				r.scheduleEventFDFlush(ctx)
+			} else {
+				r.flushEventFDSignal(ctx, true)
+			}
 		}
 	}
 	if r.syncCancelWaiters.Load() > 0 {
@@ -1357,9 +1302,9 @@ func (req *Request) runOnWorker() {
 	// Close the store-load window between workerPool.openGate launching this
 	// goroutine and workerPool.closeGate + interruptForQuiesce reading
 	// req.workerCtx before workerCtx.Store(wctx) ran above. Because closeGate
-	// releases wp.mu before interruptForQuiesce loads workerCtx, and
-	// isGateClosed acquires wp.mu after workerCtx.Store(wctx), at least one
-	// side observes the other. The body has not started, so requeue is safe
+	// sets gateClosedAtomic before interruptForQuiesce loads workerCtx, and
+	// isGateClosed loads gateClosedAtomic after workerCtx.Store(wctx), at least
+	// one side observes the other. The body has not started, so requeue is safe
 	// for every opcode class.
 	if r != nil && r.registry != nil &&
 		(r.registry.workers.isGateClosed() || wctx.quiesceRequeue.Load() != 0) &&

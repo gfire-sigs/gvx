@@ -17,10 +17,22 @@ package iouring
 import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/goid"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
+
+// isOnTaskContext reports whether ctx (possibly wrapped in credContext) runs
+// on tc.task's own task goroutine.
+func isOnTaskContext(ctx context.Context, tc *taskCtx) bool {
+	if ctx == nil || tc == nil || tc.task == nil {
+		return false
+	}
+	t := kernel.TaskFromContext(ctx)
+	return t == tc.task && goid.Get() == t.GoroutineID()
+}
 
 // eventUringWake is a private high EventMask bit analogous to Linux
 // EPOLL_URING_WAKE. Ring eventfd signals include this bit via
@@ -62,14 +74,16 @@ func (cb *pollCallback) NotifyEvent(mask waiter.EventMask) {
 		return
 	}
 	defer reg.exitForeignCallback()
-	// Match Linux v6.12 io_uring/poll.c:450-451 (EPOLL_URING_WAKE): disable
-	// multishot and suppress recursive eventfd signaling only when this exact
-	// wake came from the ring's own SignalWithMask call, never from a
-	// concurrent external write to the same eventfd.
-	fromRingEventFD := mask&eventUringWake != 0 &&
-		req.ring != nil && req.waitEventFD != nil &&
+	// Match Linux io_uring/poll.c (EPOLL_URING_WAKE): disable multishot
+	// unconditionally on any eventUringWake so arbitrary N-ring eventfd loops
+	// terminate after one completion. Suppress recursive eventfd signaling
+	// when the wake comes from this ring's own registered eventfd (including
+	// host-backed eventfds whose fdnotifier wake cannot carry extraMask).
+	isUringWake := mask&eventUringWake != 0
+	sameRingEventFD := req.ring != nil && req.waitEventFD != nil &&
 		req.waitEventFD == req.ring.eventFDAtomic.Load()
-	if fromRingEventFD {
+	fromRingEventFD := sameRingEventFD && (isUringWake || req.ring.eventFDHostBacked.Load())
+	if isUringWake || fromRingEventFD {
 		req.pollOneshot.Store(1)
 	}
 	req.woken.Store(1)
@@ -139,7 +153,7 @@ func (req *Request) armPollTargetFirst(ctx context.Context, file *vfs.FileDescri
 		return
 	}
 
-	fromSelf := ctx == tc.task
+	fromSelf := isOnTaskContext(ctx, tc)
 
 	// Re-test readiness once while still exclusively owning reqIssuing (before
 	// cancel can run or drop req.file). Keep req.waitEntry registered so the
@@ -195,7 +209,7 @@ func (req *Request) registerFailed(ctx context.Context, tc *taskCtx, err error, 
 		req.finishFromIssuing(ctx, req.canceledResult(ctx, false), true)
 	default:
 		if req.tryEnqueueFromIssuing() {
-			tc.enqueue(req, ctx == tc.task)
+			tc.enqueue(req, isOnTaskContext(ctx, tc))
 		}
 	}
 }
@@ -266,7 +280,7 @@ func (req *Request) rearmPollTarget(ctx context.Context, file *vfs.FileDescripti
 	}
 	if req.retryPending.Swap(0) != 0 || req.woken.Load() != 0 {
 		if req.tryEnqueueFromArmed() {
-			tc.enqueue(req, ctx == tc.task)
+			tc.enqueue(req, isOnTaskContext(ctx, tc))
 		}
 	}
 }

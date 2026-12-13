@@ -538,10 +538,12 @@ func TestWorkerPoolCapThroughRealRing(t *testing.T) {
 	}
 
 	// Exactly 2 workers may start while the release gate stays closed.
+	startTimer := time.NewTimer(5 * time.Second)
+	defer startTimer.Stop()
 	for range 2 {
 		select {
 		case <-started:
-		case <-time.After(5 * time.Second):
+		case <-startTimer.C:
 			t.Fatal("timed out waiting for worker request to start")
 		}
 	}

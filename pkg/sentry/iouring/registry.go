@@ -231,6 +231,14 @@ type Registry struct {
 	// futexWatchers counts live ParkFutexWait watcher goroutines, at most
 	// maxFutexWatchers.
 	futexWatchers atomicbitops.Int64 `state:"nosave"`
+
+	// hooksHeld tracks whether this Registry holds a task-hook registration
+	// refcount from acquireTaskHooks, released once in Shutdown.
+	hooksHeld atomicbitops.Uint32 `state:"nosave"`
+
+	// activeTasks mirrors len(tasks) for lock-free fast-path exits in
+	// onTaskExit, onTaskPreExec, and onTaskExec.
+	activeTasks atomicbitops.Int64 `state:"nosave"`
 }
 
 // maxFutexWatchers bounds the futex watcher goroutines of one sandbox. Each
@@ -273,11 +281,16 @@ func (reg *Registry) afterLoad(_ context.Context) {
 	if reg.tasks == nil {
 		reg.tasks = make(map[*kernel.Task]*taskCtx)
 	}
+	taskCnt := int64(len(reg.tasks))
 	reg.mu.Unlock()
+	reg.activeTasks.Store(taskCnt)
 	reg.workers = newWorkerPool(maxW, &reg.goroutines)
 	reg.workers.closeGate()
 	reg.pool.init(&reg.goroutines)
 	reg.pool.lanes[laneDrop].onJobDone = reg.wakeBacklogParked
+	reg.pool.lanes[lanePin].onJobDone = reg.wakeBacklogParked
+	acquireTaskHooks()
+	reg.hooksHeld.Store(1)
 	reg.cbState.Store(cbQuiescingBit)
 	reg.restoredPending.Store(1)
 }
@@ -484,7 +497,28 @@ func newRegistry() *Registry {
 	reg.workers = newWorkerPool(def.MaxWorkers, &reg.goroutines)
 	reg.pool.init(&reg.goroutines)
 	reg.pool.lanes[laneDrop].onJobDone = reg.wakeBacklogParked
+	reg.pool.lanes[lanePin].onJobDone = reg.wakeBacklogParked
+	acquireTaskHooks()
+	reg.hooksHeld.Store(1)
 	return reg
+}
+
+func existingRegistryFor(k *kernel.Kernel) *Registry {
+	if k == nil {
+		return nil
+	}
+	v, ok := k.ExtensionState(kernelRegistryKey)
+	if !ok || v == nil {
+		return nil
+	}
+	return v.(*Registry)
+}
+
+func (reg *Registry) taskCount() int64 {
+	if reg == nil {
+		return 0
+	}
+	return reg.activeTasks.Load()
 }
 
 func registryFor(k *kernel.Kernel) *Registry {
@@ -565,6 +599,7 @@ func (reg *Registry) acquireTaskCtx(t *kernel.Task) *taskCtx {
 		if !ok {
 			tc = newTaskCtx(t, reg)
 			reg.tasks[t] = tc
+			reg.activeTasks.Store(int64(len(reg.tasks)))
 		}
 		reg.mu.Unlock()
 
@@ -603,6 +638,7 @@ func (reg *Registry) pruneTaskCtxIfEmpty(tc *taskCtx) {
 	reg.mu.Lock()
 	if reg.tasks[tc.task] == tc {
 		delete(reg.tasks, tc.task)
+		reg.activeTasks.Store(int64(len(reg.tasks)))
 	}
 	reg.mu.Unlock()
 	tc.mu.Unlock()
@@ -756,12 +792,12 @@ func (reg *Registry) tryReserveInflight() error {
 	return nil
 }
 
-// hasInflightRoomLocked reports whether reserved slots and laneDrop jobs
-// leave room under MaxInflight.
+// hasInflightRoomLocked reports whether reserved slots and blocking lifecycle
+// drop/pin jobs leave room under MaxInflight.
 //
 // +checklocks:reg.mu
 func (reg *Registry) hasInflightRoomLocked() bool {
-	return int64(reg.inflight)+reg.pool.dropJobs() < int64(reg.limits.MaxInflight)
+	return int64(reg.inflight)+reg.pool.dropJobs()+reg.pool.pinJobs() < int64(reg.limits.MaxInflight)
 }
 
 // wakeBacklogParked wakes SQPOLL pollers parked on a full inflight backlog

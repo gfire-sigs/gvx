@@ -46,14 +46,17 @@ func (g *pollerGate) hook() {
 func (g *pollerGate) park(t *testing.T, sp *sqPoll, what string) {
 	t.Helper()
 	g.armed.Store(true)
-	deadline := time.After(5 * time.Second)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		sp.wake()
 		select {
 		case <-g.entered:
 			return
-		case <-time.After(10 * time.Millisecond):
-		case <-deadline:
+		case <-ticker.C:
+		case <-deadline.C:
 			t.Fatalf("timed out waiting for %s to enter a busy section", what)
 		}
 	}

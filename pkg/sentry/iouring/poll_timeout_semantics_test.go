@@ -88,9 +88,7 @@ func TestPollAddSingleOwnerUnderConcurrentUpdate(t *testing.T) {
 		// Race initial issuePollAdd (parking req) against POLL_UPDATE
 		// claiming req back into reqIssuing.
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			upd := &Request{ring: r}
 			upd.SetArgs(&pollRemoveArgs{
 				oldUserData:    ud,
@@ -106,7 +104,7 @@ func TestPollAddSingleOwnerUnderConcurrentUpdate(t *testing.T) {
 					break
 				}
 			}
-		}()
+		})
 
 		ic := &IssueContext{Ctx: ctx, Ring: r}
 		res := issuePollAdd(ic, req)
@@ -237,7 +235,7 @@ func TestCQESkipSuccessSuppressesCancelledLinkCQEs(t *testing.T) {
 		UserData: 102,
 	})
 	g.storeWord(params.SqOff.Tail, 3)
-	if n, err := r.submitWithContext(ctx, nil, 3); err != nil || n != 3 {
+	if n, err := r.submitWithContext(ctx, 3); err != nil || n != 3 {
 		t.Fatalf("submit = (%d, %v), want (3, nil)", n, err)
 	}
 	cqes := readAllCQEs(t, r, g)
@@ -258,7 +256,7 @@ func TestCQESkipSuccessSuppressesCancelledLinkCQEs(t *testing.T) {
 		UserData: 111,
 	})
 	g.storeWord(params.SqOff.Tail, 5)
-	if n, err := r.submitWithContext(ctx, nil, 2); err != nil || n != 2 {
+	if n, err := r.submitWithContext(ctx, 2); err != nil || n != 2 {
 		t.Fatalf("submit prep fail = (%d, %v), want (2, nil)", n, err)
 	}
 	cqes = readAllCQEs(t, r, g)
@@ -379,13 +377,13 @@ func TestLinkTimeoutNotCancellableAndPostsEALREADY(t *testing.T) {
 	r.armLinkTimeout(ctx, lt)
 
 	// 1. ASYNC_CANCEL targeting LINK_TIMEOUT by user_data must return -ENOENT.
-	res := r.tryCancel(ctx, nil, &cancelCriteria{userData: 401})
+	res := r.tryCancel(ctx, &cancelCriteria{userData: 401})
 	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
 		t.Fatalf("ASYNC_CANCEL(lt user_data) = %+v, want -ENOENT", res)
 	}
 
 	// 2. ASYNC_CANCEL(ANY) must count only master (Res=1), not LINK_TIMEOUT.
-	res = r.tryCancel(ctx, nil, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY})
+	res = r.tryCancel(ctx, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY})
 	if res.Err != nil || res.Res != 1 {
 		t.Fatalf("ASYNC_CANCEL(ANY) = %+v, want {Res:1}", res)
 	}
@@ -505,14 +503,12 @@ func TestPollRingFDInitConcurrentCancelFD(t *testing.T) {
 		}
 
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = r1.tryCancel(ctx, nil, &cancelCriteria{
+		wg.Go(func() {
+			_ = r1.tryCancel(ctx, &cancelCriteria{
 				flags: linux.IORING_ASYNC_CANCEL_FD,
 				file:  ring2FD,
 			})
-		}()
+		})
 		res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: r1}, req)
 		if !res.Parked {
 			req.finishFromIssuing(ctx, res, true)
@@ -614,7 +610,7 @@ func TestCQTimeoutsBumpedOnAllTimeoutCompletionPaths(t *testing.T) {
 		desc: OpDesc{Name: "TIMEOUT", Class: ClassWait},
 	}
 	defTimeout.state.Store(reqDeferred)
-	_, _, _, _ = r.cancelDeferredChain(ctx, defTimeout, false)
+	_, _, _, _ = r.cancelDeferredChain(defTimeout, false)
 	_ = waitForCQEs(t, r, g, 1, 2*time.Second)
 	if got := cqTimeouts(); got != before {
 		t.Fatalf("after un-armed cancelDeferredChain: cqTimeouts = %d, want %d", got, before)

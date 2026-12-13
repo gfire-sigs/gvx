@@ -283,7 +283,7 @@ func TestRingWorkerCapEnforcesConcurrencyAndFIFO(t *testing.T) {
 
 		// Query default caps without modifying them.
 		vals := [2]uint32{0, 0}
-		if ready := r.workerCap.update(&vals, 8); len(ready) != 0 {
+		if ready := r.workerCap.update(&vals, 8, r.registry.workers); len(ready) != 0 {
 			t.Fatalf("initial query returned %d ready items, want 0", len(ready))
 		}
 		if vals != [2]uint32{8, 8} {
@@ -293,12 +293,12 @@ func TestRingWorkerCapEnforcesConcurrencyAndFIFO(t *testing.T) {
 		// Clamp bound to 1, verify clamping above sandboxMax. Linux returns the
 		// previous effective limits on set; a subsequent query returns the new caps.
 		clampVals := [2]uint32{1, 100}
-		r.workerCap.update(&clampVals, 8)
+		r.workerCap.update(&clampVals, 8, r.registry.workers)
 		if clampVals != [2]uint32{8, 8} {
 			t.Fatalf("previous caps on set = %v, want [8 8]", clampVals)
 		}
 		queryVals := [2]uint32{0, 0}
-		r.workerCap.update(&queryVals, 8)
+		r.workerCap.update(&queryVals, 8, r.registry.workers)
 		if queryVals != [2]uint32{1, 8} {
 			t.Fatalf("clamped caps after set = %v, want [1 8]", queryVals)
 		}
@@ -376,7 +376,7 @@ func TestRingWorkerCapEnforcesConcurrencyAndFIFO(t *testing.T) {
 		// Raising cap to 2 immediately dispatches queued item 2 while item 1 runs,
 		// returning the previous limits [1 8].
 		raiseVals := [2]uint32{2, 0}
-		ready := r.workerCap.update(&raiseVals, 8)
+		ready := r.workerCap.update(&raiseVals, 8, r.registry.workers)
 		if raiseVals != [2]uint32{1, 8} {
 			t.Fatalf("previous caps on raise = %v, want [1 8]", raiseVals)
 		}
@@ -447,26 +447,22 @@ func TestConcurrentPersonalityAndWorkerCapRace(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 4 {
 		id := uint16(1 + i%2)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 50 {
 				_, _ = r.lookupPersonality(id)
 			}
-		}()
+		})
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := range 20 {
 			vals := [2]uint32{uint32(1 + i%3), 0}
-			ready := r.workerCap.update(&vals, 8)
+			ready := r.workerCap.update(&vals, 8, r.registry.workers)
 			for _, req := range ready {
 				r.registry.workers.submit(req)
 			}
 		}
-	}()
+	})
 
 	var workDone sync.WaitGroup
 	for range 16 {

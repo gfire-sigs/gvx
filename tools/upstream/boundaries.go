@@ -651,6 +651,12 @@ var boundaryRules = []importRule{
 		forbiddenTier2: []string{pkgSentryAll},
 	},
 	{
+		pkg:       "pkg/errors/linuxerr",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux/errno"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
 		pkg:       "pkg/ring0/pagetables",
 		tier:      Tier2Sibling,
 		forbidden: lowLevelTier2Bans,

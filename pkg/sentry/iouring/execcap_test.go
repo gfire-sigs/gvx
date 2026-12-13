@@ -179,7 +179,7 @@ func TestDropAbortInterruptsBlockingDropJobs(t *testing.T) {
 	}
 
 	started, done := blockOnce()
-	recvWithin(t, started, poolTestWait, "blocking laneDrop job")
+	recvWithin(t, started, "blocking laneDrop job")
 	select {
 	case err := <-done:
 		t.Fatalf("blocking drop returned %v before abortDrops", err)
@@ -208,7 +208,7 @@ func TestDropAbortInterruptsBlockingDropJobs(t *testing.T) {
 
 	reg.pool.resumeDrops()
 	started, done = blockOnce()
-	recvWithin(t, started, poolTestWait, "blocking laneDrop job after resumeDrops")
+	recvWithin(t, started, "blocking laneDrop job after resumeDrops")
 	select {
 	case err := <-done:
 		t.Fatalf("drop after resumeDrops returned %v, want it blocked", err)

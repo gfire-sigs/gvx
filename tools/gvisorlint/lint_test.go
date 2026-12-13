@@ -23,7 +23,7 @@ var (
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if toolPath != "" {
-		os.RemoveAll(filepath.Dir(toolPath))
+		_ = os.RemoveAll(filepath.Dir(toolPath))
 	}
 	os.Exit(code)
 }

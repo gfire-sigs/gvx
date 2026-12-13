@@ -18,6 +18,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/goid"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
@@ -574,10 +575,7 @@ func (r *Ring) assignChainSeqsLocked(n int, hasDrain bool) (baseSeq uint64, need
 	}
 	if r.seqLowWater < r.drainUntilSeq || len(r.drainQueue) > 0 {
 		needDrain = true
-		drainTarget = r.drainUntilSeq
-		if drainTarget > baseSeq {
-			drainTarget = baseSeq
-		}
+		drainTarget = min(r.drainUntilSeq, baseSeq)
 	}
 	return baseSeq, needDrain, drainTarget
 }
@@ -746,7 +744,10 @@ func shouldSkipCQE(req *Request, res Result, cqe linux.IOUringCqe) bool {
 	if req.SQE.Opcode == linux.IORING_OP_LINK_TIMEOUT {
 		return true
 	}
-	if !(res.EtimeSuccess && linuxerr.Equals(linuxerr.ETIME, res.Err)) {
+	if res.LinkFail {
+		return false
+	}
+	if !res.EtimeSuccess || !linuxerr.Equals(linuxerr.ETIME, res.Err) {
 		if res.Err != nil || cqe.Res < 0 {
 			return false
 		}
@@ -826,11 +827,19 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 	}
 
 	if needDrain {
+		// Resolve head's file at submission time (matching Linux io_init_req)
+		// so IORING_ASYNC_CANCEL_FD can match drained requests while they wait
+		// behind the drain barrier.
+		if head.getIssueErr() == nil && head.file == nil {
+			if err := r.resolveRequestFile(ctx, t, sub, head, false); err != nil {
+				head.setIssueErr(err)
+			}
+		}
 		head.drainTargetSeq = drainTarget
 		r.mu.Lock()
 		if r.revokedLocked(head) {
 			r.mu.Unlock()
-			dropped, readyDrain, firedTimeouts, wrote := r.cancelDeferredChain(ctx, head, false)
+			dropped, readyDrain, firedTimeouts, wrote := r.cancelDeferredChain(head, false)
 			var fq followUpQueue
 			fq.appendFrom(firedTimeouts, readyDrain, nil)
 			if sub != nil {
@@ -870,12 +879,15 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 	if sqe.Flags&^supportedSQEFlags != 0 {
 		return nil, linuxerr.EINVAL
 	}
-	desc, ok := lookupOp(sqe.Opcode)
-	if !ok {
+	if uint32(sqe.Opcode) >= linux.IORING_OP_LAST {
 		return nil, linuxerr.EINVAL
 	}
 	if err := r.enforceSQERestriction(sqe.Opcode, sqe.Flags); err != nil {
 		return nil, err
+	}
+	desc, ok := lookupOp(sqe.Opcode)
+	if !ok {
+		return nil, linuxerr.EINVAL
 	}
 	if sqe.IoPrio != 0 && desc.Caps&OpCapIOPrio == 0 {
 		return nil, linuxerr.EINVAL
@@ -1219,8 +1231,17 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 				cur = next
 				continue
 			}
-			if cur.linkTimeout != nil {
-				r.armLinkTimeout(ctx, cur.linkTimeout)
+			if lt := cur.linkTimeout; lt != nil {
+				if expired, ltRes := r.armLinkTimeout(ctx, lt); expired {
+					var q followUpQueue
+					cur.finishFromIssuingCollect(ctx, cur.canceledResult(ctx, false), &q)
+					lt.finishFromIssuingCollect(ctx, ltRes, &q)
+					if !q.empty() || q.hasDrops() {
+						r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), true, q)
+					}
+					wroteAny = true
+					break
+				}
 			}
 			sub.sp.enqueueTaskBound(cur)
 			break
@@ -1394,8 +1415,17 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 
 		// Arm any attached LINK_TIMEOUT before cur becomes visible to wakes or
 		// workers so cur.finalize always sees lt in reqWaiting or done.
-		if cur.linkTimeout != nil {
-			r.armLinkTimeout(ctx, cur.linkTimeout)
+		if lt := cur.linkTimeout; lt != nil {
+			if expired, ltRes := r.armLinkTimeout(ctx, lt); expired {
+				var q followUpQueue
+				cur.finishFromIssuingCollect(ctx, cur.canceledResult(ctx, false), &q)
+				lt.finishFromIssuingCollect(ctx, ltRes, &q)
+				if !q.empty() || q.hasDrops() {
+					r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), sub != nil, q)
+				}
+				wroteAny = true
+				break
+			}
 		}
 
 		switch site {
@@ -1522,7 +1552,7 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 		r.completeSeqLocked(req.submitSeq)
 	}
 	if lt != nil {
-		if lt.skipSuccess {
+		if lt.skipSuccess || (req.skipSuccess && linkBreak) {
 			released++
 		} else {
 			ltCQE := errorCQE(lt.SQE.UserData, linuxerr.ECANCELED)
@@ -1581,7 +1611,7 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 
 	if nextLink != nil && cancelChain {
 		skipLinkCQEs := req.skipSuccess && linkBreak
-		dropped, extraDrain, extraTimeouts, extraWrote := r.cancelDeferredChain(ctx, nextLink, skipLinkCQEs)
+		dropped, extraDrain, extraTimeouts, extraWrote := r.cancelDeferredChain(nextLink, skipLinkCQEs)
 		if extraWrote {
 			wroteToCQ = true
 		}
@@ -1615,7 +1645,7 @@ func (r *Ring) completeInlineSubmitterBatch(ctx context.Context, _ *kernel.Task,
 // releasing inflight reservations and completing sequence numbers.
 //
 // +checklocksexclude:r.mu
-func (r *Ring) cancelDeferredChain(ctx context.Context, head *Request, skipCQEs bool) (dropped []droppedRefs, readyDrain []*Request, firedTimeouts []*Request, wroteAny bool) {
+func (r *Ring) cancelDeferredChain(head *Request, skipCQEs bool) (dropped []droppedRefs, readyDrain []*Request, firedTimeouts []*Request, wroteAny bool) {
 	var totalReleased int
 	var tcs []*taskCtx
 	var nodes []*rsrcNode
@@ -1741,13 +1771,13 @@ func (r *Ring) runFollowUpsAndDrop(ctx context.Context, hasRef bool, q followUpQ
 			treq := q.firedTimeouts[0]
 			q.firedTimeouts[0] = nil
 			q.firedTimeouts = q.firedTimeouts[1:]
-			treq.finishFromIssuingCollect(ctx, Result{Res: 0}, true, &q)
+			treq.finishFromIssuingCollect(ctx, Result{Res: 0}, &q)
 		}
 		for len(q.postFinishes) > 0 {
 			pf := q.postFinishes[0]
 			q.postFinishes[0] = postFinishItem{}
 			q.postFinishes = q.postFinishes[1:]
-			pf.req.finishFromIssuingCollect(ctx, pf.res, true, &q)
+			pf.req.finishFromIssuingCollect(ctx, pf.res, &q)
 		}
 		if len(q.deferred) > 0 {
 			req := q.deferred[0]
@@ -1825,24 +1855,26 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		return
 	}
 	if req.cancelled.Load() != 0 || req.ownerTaskCtx.isExited() {
-		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), true, q)
+		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), q)
 		return
 	}
 	if issueErr := req.getIssueErr(); issueErr != nil {
 		failRes := req.failedResult(ctx, issueErr, true)
-		req.finishFromIssuingCollect(ctx, failRes, true, q)
+		req.finishFromIssuingCollect(ctx, failRes, q)
 		return
 	}
 
 	// Determine whether we are executing on the request's owner task goroutine.
+	// Unwrap via kernel.TaskFromContext so credContext (nonzero personality)
+	// still recognizes on-task execution.
 	var ownerTask *kernel.Task
-	if t, ok := ctx.(*kernel.Task); ok && t != nil && t == req.ownerTask {
+	if t := kernel.TaskFromContext(ctx); t != nil && t == req.ownerTask && goid.Get() == t.GoroutineID() {
 		ownerTask = t
 	}
 
 	if err := r.resolveRequestFile(ctx, ownerTask, nil, req, true); err != nil {
 		failRes := req.failedResult(ctx, err, true)
-		req.finishFromIssuingCollect(ctx, failRes, true, q)
+		req.finishFromIssuingCollect(ctx, failRes, q)
 		return
 	}
 
@@ -1872,8 +1904,12 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	needsFSizeTask := r.sqPoll == nil && !asyncFlag && isRegular && req.ownerTaskCtx != nil &&
 		isRegularWriteAtFSizeLimit(issueCtx, req.file, &req.SQE)
 	if (req.desc.NeedsTask || (site == sitePoll && isSocket) || needsFSizeTask) && ownerTask == nil {
-		if req.linkTimeout != nil {
-			r.armLinkTimeout(ctx, req.linkTimeout)
+		if lt := req.linkTimeout; lt != nil {
+			if expired, ltRes := r.armLinkTimeout(ctx, lt); expired {
+				req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, false), q)
+				lt.finishFromIssuingCollect(ctx, ltRes, q)
+				return
+			}
 		}
 		if req.ownerTaskCtx != nil {
 			if req.tryEnqueueFromIssuing() {
@@ -1885,7 +1921,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			r.sqPoll.enqueueTaskBound(req)
 			return
 		}
-		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), true, q)
+		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), q)
 		return
 	}
 
@@ -1902,7 +1938,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			r.flushEventFDSignal(ctx, true)
 		}
 		if res, owned := req.resolveIssue(ctx, ownerTask, res, true); owned {
-			req.finishFromIssuingCollect(ctx, res, true, q)
+			req.finishFromIssuingCollect(ctx, res, q)
 		}
 		return
 	}
@@ -1924,15 +1960,19 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			r.flushEventFDSignal(ctx, true)
 		}
 		if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
-			req.finishFromIssuingCollect(ctx, res, true, q)
+			req.finishFromIssuingCollect(ctx, res, q)
 			return
 		}
 		pollFile = res.PollFile
 		pollMask = res.PollMask
 	}
 
-	if req.linkTimeout != nil {
-		r.armLinkTimeout(ctx, req.linkTimeout)
+	if lt := req.linkTimeout; lt != nil {
+		if expired, ltRes := r.armLinkTimeout(ctx, lt); expired {
+			req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, false), q)
+			lt.finishFromIssuingCollect(ctx, ltRes, q)
+			return
+		}
 	}
 
 	switch site {
@@ -1948,7 +1988,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			}
 			res := req.desc.Issue(ic, req)
 			if !res.Parked {
-				req.finishFromIssuingCollect(ctx, res, true, q)
+				req.finishFromIssuingCollect(ctx, res, q)
 			} else if ic.WroteToCQ {
 				r.wakeCQWaiters()
 				r.flushEventFDSignal(ctx, true)
@@ -1958,13 +1998,13 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		start := req.multishotStart
 		switch {
 		case start == startBadFD:
-			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EBADFD}, true, q)
+			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EBADFD}, q)
 		case start == startArm:
 			req.armPollFirst(issueCtx)
 		case !asyncFlag:
 			req.armPollTarget(issueCtx, pollFile, pollMask)
 		case req.ownerTaskCtx == nil:
-			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EAGAIN}, true, q)
+			req.finishFromIssuingCollect(ctx, Result{Err: linuxerr.EAGAIN}, q)
 		default:
 			// Attempt once from task work before arming; see
 			// issueChainFromSubmitterBatch.

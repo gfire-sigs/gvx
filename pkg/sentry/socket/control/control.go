@@ -687,6 +687,11 @@ func NewSCMRights(t *kernel.Task, fds []primitive.Int32) (SCMRights, error) {
 			files.Release(t)
 			return nil, linuxerr.EBADF
 		}
+		if d, ok := file.Impl().(interface{ DenySCMRights() bool }); ok && d.DenySCMRights() {
+			file.DecRef(t)
+			files.Release(t)
+			return nil, linuxerr.EBADF
+		}
 		files = append(files, file)
 	}
 	return &files, nil

@@ -167,6 +167,10 @@ func (q *jobRing) pop() poolJob {
 	q.buf[q.head] = poolJob{}
 	q.head = (q.head + 1) % len(q.buf)
 	q.n--
+	if q.n == 0 && len(q.buf) > 64 {
+		q.buf = nil
+		q.head = 0
+	}
 	return j
 }
 
@@ -416,6 +420,11 @@ func (p *lifecyclePool) submitFDTableRelease(base context.Context, fdt *kernel.F
 // dropJobs returns the queued and running laneDrop jobs.
 func (p *lifecyclePool) dropJobs() int64 {
 	return p.lanes[laneDrop].jobs.Load()
+}
+
+// pinJobs returns the queued and running lanePin jobs.
+func (p *lifecyclePool) pinJobs() int64 {
+	return p.lanes[lanePin].jobs.Load()
 }
 
 // abortChan returns the current drop abort channel.

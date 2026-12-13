@@ -47,7 +47,7 @@ func TestHostWritesObservedOnMemoryFile(t *testing.T) {
 
 	view.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 1})
 	view.storeWord(params.SqOff.Tail, 1)
-	if n, err := ring.submitWithContext(ctx, nil, 1); err != nil || n != 1 {
+	if n, err := ring.submitWithContext(ctx, 1); err != nil || n != 1 {
 		t.Fatalf("submit = (%d, %v), want (1, nil)", n, err)
 	}
 

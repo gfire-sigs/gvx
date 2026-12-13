@@ -36,6 +36,7 @@ PROTECT pkg/oci/**
 PROTECT pkg/netbackend/**
 PROTECT pkg/hostlockdown/**
 PROTECT pkg/sentry/blockdev/**
+PROTECT pkg/sentry/iouring/**
 PROTECT pkg/sentry/platform/whpx/**
 PROTECT pkg/sentry/platform/hvf/**
 PROTECT pkg/sentry/platform/hvcommon/**

@@ -44,6 +44,7 @@ type fileTable struct {
 	slots      []*rsrcNode
 	allocStart uint32
 	allocEnd   uint32
+	allocHint  uint32 `state:"nosave"`
 }
 
 func init() {
@@ -266,7 +267,7 @@ func populateFileSlots(t *kernel.Task, dataAddr, tagsAddr hostarch.Addr, slots [
 				return linuxerr.EFAULT
 			}
 		}
-		for i := uint32(0); i < chunk; i++ {
+		for i := range chunk {
 			fd := int32(hostarch.ByteOrder.Uint32(fdBytes[i*4 : (i+1)*4]))
 			var tag uint64
 			if tagsAddr != 0 {
@@ -413,6 +414,9 @@ func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio us
 	if !registered {
 		return 0, linuxerr.ENXIO
 	}
+	if uint64(offset)+uint64(nr) > math.MaxUint32 {
+		return 0, linuxerr.EOVERFLOW
+	}
 	if uint64(offset)+uint64(nr) > uint64(tableLen) {
 		return 0, linuxerr.EINVAL
 	}
@@ -424,7 +428,11 @@ func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio us
 		fdBuf   [4]byte
 		tagBuf  [8]byte
 	)
-	for i := uint32(0); i < nr; i++ {
+	for i := range nr {
+		if ctx != nil && ctx.Interrupted() {
+			loopErr = linuxerr.EINTR
+			break
+		}
 		fd := int32(-1)
 		if dataAddr != 0 {
 			entryAddr, ok := elemAddr(dataAddr, i, 4)
@@ -473,7 +481,7 @@ func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio us
 				break
 			}
 			if _, isRing := FromFile(file); isRing {
-				file.DecRef(ctx)
+				releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: file})
 				loopErr = linuxerr.EBADF
 				break
 			}
@@ -485,7 +493,7 @@ func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio us
 		if !r.files.registered {
 			r.tableMu.Unlock()
 			if newNode != nil {
-				newNode.file.DecRef(ctx)
+				releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: newNode.file})
 			}
 			loopErr = linuxerr.ENXIO
 			break
@@ -493,13 +501,16 @@ func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio us
 		if uint64(slot) >= uint64(len(r.files.slots)) {
 			r.tableMu.Unlock()
 			if newNode != nil {
-				newNode.file.DecRef(ctx)
+				releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: newNode.file})
 			}
 			loopErr = linuxerr.EINVAL
 			break
 		}
 		oldNode := r.files.slots[slot]
 		r.files.slots[slot] = newNode
+		if newNode == nil && slot < r.files.allocHint {
+			r.files.allocHint = slot
+		}
 		r.tableMu.Unlock()
 
 		if oldNode != nil {
@@ -531,7 +542,11 @@ func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio us
 		loopErr error
 		fdBuf   [4]byte
 	)
-	for i := uint32(0); i < nr; i++ {
+	for i := range nr {
+		if ctx != nil && ctx.Interrupted() {
+			loopErr = linuxerr.EINTR
+			break
+		}
 		entryAddr, ok := elemAddr(dataAddr, i, 4)
 		if !ok {
 			loopErr = linuxerr.EFAULT
@@ -556,7 +571,7 @@ func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio us
 			break
 		}
 		if _, isRing := FromFile(file); isRing {
-			file.DecRef(ctx)
+			releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: file})
 			loopErr = linuxerr.EBADF
 			break
 		}
@@ -566,7 +581,7 @@ func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio us
 		slot, allocErr := r.allocFreeSlotLocked(newNode)
 		r.tableMu.Unlock()
 		if allocErr != nil {
-			file.DecRef(ctx)
+			releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: file})
 			loopErr = allocErr
 			break
 		}
@@ -594,6 +609,9 @@ func (r *Ring) rollbackAllocSlot(ctx context.Context, slot uint32, expected *rsr
 	r.tableMu.Lock()
 	if r.files.registered && uint64(slot) < uint64(len(r.files.slots)) && r.files.slots[slot] == expected {
 		r.files.slots[slot] = nil
+		if slot < r.files.allocHint {
+			r.files.allocHint = slot
+		}
 		removed = expected
 	}
 	r.tableMu.Unlock()
@@ -612,10 +630,26 @@ func (r *Ring) allocFreeSlotLocked(node *rsrcNode) (uint32, error) {
 	if !r.files.registered {
 		return 0, linuxerr.ENFILE
 	}
+	start := r.files.allocStart
 	end := min(r.files.allocEnd, uint32(len(r.files.slots)))
-	for idx := r.files.allocStart; idx < end; idx++ {
+	if start >= end {
+		return 0, linuxerr.ENFILE
+	}
+	hint := r.files.allocHint
+	if hint < start || hint >= end {
+		hint = start
+	}
+	for idx := hint; idx < end; idx++ {
 		if r.files.slots[idx] == nil {
 			r.files.slots[idx] = node
+			r.files.allocHint = idx + 1
+			return idx, nil
+		}
+	}
+	for idx := start; idx < hint; idx++ {
+		if r.files.slots[idx] == nil {
+			r.files.slots[idx] = node
+			r.files.allocHint = idx + 1
 			return idx, nil
 		}
 	}
@@ -624,8 +658,11 @@ func (r *Ring) allocFreeSlotLocked(node *rsrcNode) (uint32, error) {
 
 // +checklocksexclude:r.tableMu
 func (r *Ring) registerFileAllocRange(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || arg == 0 || nrArgs != 0 {
+	if t == nil || nrArgs != 0 {
 		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
 	}
 	var rng linux.IOUringFileIndexRange
 	var buf [16]byte
@@ -679,6 +716,9 @@ func (r *Ring) CloseDirectFile(ctx context.Context, slot uint32) error {
 		return linuxerr.EBADF
 	}
 	r.files.slots[slot] = nil
+	if slot >= r.files.allocStart && slot < r.files.allocEnd && slot < r.files.allocHint {
+		r.files.allocHint = slot
+	}
 	r.tableMu.Unlock()
 
 	r.releaseRsrcNodes(ctx, []*rsrcNode{oldNode})

@@ -35,11 +35,11 @@ func TestSQPollReleaseOnLanePinQueuesCreatorRefs(t *testing.T) {
 	releaseHook := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(releaseHook) }) }
-	testReleaseCreatorRefsHook = func() {
+	setTestReleaseCreatorRefsHook(func() {
 		entered <- struct{}{}
 		<-releaseHook
-	}
-	defer func() { testReleaseCreatorRefsHook = nil }()
+	})
+	defer func() { setTestReleaseCreatorRefsHook(nil) }()
 	defer unblock()
 
 	ctx, k, _, _ := newTestEnv(t, "sqpoll-release-lanepin")

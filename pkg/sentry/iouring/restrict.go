@@ -39,7 +39,7 @@ const (
 type ringRestrictions struct {
 	registered       bool
 	registerOpMask   uint64
-	sqeOpMask        uint64
+	sqeOpMask        [2]uint64
 	sqeFlagsAllowed  uint8
 	sqeFlagsRequired uint8
 }
@@ -67,10 +67,10 @@ func parseRestrictions(entries []linux.IOUringRestriction) (ringRestrictions, er
 			}
 			out.registerOpMask |= uint64(1) << entry.OpOrFlags
 		case linux.IORING_RESTRICTION_SQE_OP:
-			if uint32(entry.OpOrFlags) >= linux.IORING_OP_LAST {
+			if uint32(entry.OpOrFlags) >= linux.IORING_OP_LAST || int(entry.OpOrFlags) >= 128 {
 				return ringRestrictions{}, linuxerr.EINVAL
 			}
-			out.sqeOpMask |= uint64(1) << entry.OpOrFlags
+			out.sqeOpMask[entry.OpOrFlags/64] |= uint64(1) << (entry.OpOrFlags % 64)
 		case linux.IORING_RESTRICTION_SQE_FLAGS_ALLOWED:
 			out.sqeFlagsAllowed = entry.OpOrFlags
 		case linux.IORING_RESTRICTION_SQE_FLAGS_REQUIRED:
@@ -96,10 +96,10 @@ func (res *ringRestrictions) allowRegisterOp(op uint32) error {
 // allowSQE reports whether an SQE with opcode op and flags satisfies the
 // installed opcode, required-flag, and allowed-flag rules.
 func (res *ringRestrictions) allowSQE(op, flags uint8) bool {
-	if uint32(op) >= linux.IORING_OP_LAST {
+	if uint32(op) >= linux.IORING_OP_LAST || int(op) >= 128 {
 		return false
 	}
-	if res.sqeOpMask&(uint64(1)<<op) == 0 {
+	if res.sqeOpMask[op/64]&(uint64(1)<<(op%64)) == 0 {
 		return false
 	}
 	if flags&res.sqeFlagsRequired != res.sqeFlagsRequired {

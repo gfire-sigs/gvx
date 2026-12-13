@@ -15,13 +15,15 @@
 package iouring
 
 import (
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/sync"
 )
 
 // workerPool bounds concurrent worker goroutines for one sandbox and queues
 // excess requests in strict FIFO order.
 //
-// Lock order: leaf lock (never acquires any Ring or taskCtx lock while held).
+// Lock order: leaf lock (never acquires any Ring, taskCtx, or goroutineTracker
+// lock while held).
 type workerPool struct {
 	mu sync.Mutex
 
@@ -36,6 +38,9 @@ type workerPool struct {
 
 	// +checklocks:mu
 	gateClosed bool
+
+	// gateClosedAtomic mirrors gateClosed for lock-free reads from ringWorkerCap.
+	gateClosedAtomic atomicbitops.Uint32
 
 	// +checklocks:mu
 	idleCh chan struct{}
@@ -71,6 +76,7 @@ func (wp *workerPool) setMaxWorkers(n int) {
 	}
 	wp.mu.Lock()
 	wp.maxWorkers = n
+	var toStart []*Request
 	for !wp.gateClosed && wp.running < wp.maxWorkers && len(wp.queue) > 0 {
 		req := wp.queue[0]
 		wp.queue[0] = nil
@@ -83,9 +89,12 @@ func (wp *workerPool) setMaxWorkers(n int) {
 			wp.runningReqs = make(map[*Request]struct{})
 		}
 		wp.runningReqs[req] = struct{}{}
-		wp.startRunLoop(req)
+		toStart = append(toStart, req)
 	}
 	wp.mu.Unlock()
+	for _, req := range toStart {
+		wp.startRunLoop(req)
+	}
 }
 
 // submit starts req immediately when the gate is open and below maxWorkers, or
@@ -109,6 +118,30 @@ func (wp *workerPool) submit(req *Request) {
 	}
 	wp.queue = append(wp.queue, req)
 	wp.mu.Unlock()
+}
+
+// compactCancelledRequests drops cancelled or already-completed requests from
+// a per-ring workerCap wait queue (whose entries have not reserved a running
+// slot yet), preventing unbounded queue growth under submit+cancel floods.
+func compactCancelledRequests(q []*Request) []*Request {
+	if len(q) == 0 {
+		return q
+	}
+	w := 0
+	for _, r := range q {
+		if r == nil || r.cancelled.Load() != 0 || r.state.Load() == reqDone {
+			continue
+		}
+		q[w] = r
+		w++
+	}
+	for i := w; i < len(q); i++ {
+		q[i] = nil
+	}
+	if w == 0 {
+		return nil
+	}
+	return q[:w]
 }
 
 // requeueForSave pushes a restart-safe request back onto the sandbox worker
@@ -237,6 +270,7 @@ func (wp *workerPool) closeGate() (int, <-chan struct{}) {
 	}
 	wp.mu.Lock()
 	wp.gateClosed = true
+	wp.gateClosedAtomic.Store(1)
 	running := wp.running
 	var ch <-chan struct{}
 	if running > 0 {
@@ -259,6 +293,8 @@ func (wp *workerPool) openGate() {
 	}
 	wp.mu.Lock()
 	wp.gateClosed = false
+	wp.gateClosedAtomic.Store(0)
+	var toStart []*Request
 	for wp.running < wp.maxWorkers && len(wp.queue) > 0 {
 		req := wp.queue[0]
 		wp.queue[0] = nil
@@ -271,22 +307,20 @@ func (wp *workerPool) openGate() {
 			wp.runningReqs = make(map[*Request]struct{})
 		}
 		wp.runningReqs[req] = struct{}{}
-		wp.startRunLoop(req)
+		toStart = append(toStart, req)
 	}
 	wp.mu.Unlock()
+	for _, req := range toStart {
+		wp.startRunLoop(req)
+	}
 }
 
 // isGateClosed reports whether the worker dispatch gate is currently closed.
-//
-// +checklocksexclude:wp.mu
 func (wp *workerPool) isGateClosed() bool {
 	if wp == nil {
 		return false
 	}
-	wp.mu.Lock()
-	closed := wp.gateClosed
-	wp.mu.Unlock()
-	return closed
+	return wp.gateClosedAtomic.Load() != 0
 }
 
 // activeCount returns the total number of running and queued worker items.

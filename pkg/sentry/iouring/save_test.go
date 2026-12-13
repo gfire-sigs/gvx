@@ -20,6 +20,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -33,6 +34,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/futex"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/state"
 	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/waiter"
@@ -761,7 +763,7 @@ func TestQuiesceValidatesDeadSQPollPointers(t *testing.T) {
 		creatorFDTable: liveFDT,
 	}
 	sp.dead.Store(1)
-	validateSQPollForSave(k.SupervisorContext(), sp)
+	validateSQPollForSave(k.SupervisorContext(), r, sp)
 	sp.mu.Lock()
 	gotOwner := sp.ownerTask
 	gotMM := sp.creatorMM
@@ -771,8 +773,9 @@ func TestQuiesceValidatesDeadSQPollPointers(t *testing.T) {
 		t.Fatalf("dead sqPoll retained non-owning pointers: owner=%v mm=%v fdt=%v", gotOwner, gotMM, gotFDT)
 	}
 
-	// Case 2: live sqPoll pointing at a torn-down FDTable (refcount 0) is
-	// marked dead and its non-owning pointers are cleared before save.
+	// Case 2: live sqPoll pointing at a torn-down FDTable (e.g. after
+	// unshare(CLONE_FILES)) clears the stale FDTable pointer without killing
+	// the poller so fixed-file SQPOLL work keeps running.
 	tornDownFDT := k.NewFDTable()
 	tornDownFDT.DecRef(ctx)
 	sp2 := &sqPoll{
@@ -780,16 +783,39 @@ func TestQuiesceValidatesDeadSQPollPointers(t *testing.T) {
 		stopCh:         make(chan struct{}),
 		creatorFDTable: tornDownFDT,
 	}
-	validateSQPollForSave(k.SupervisorContext(), sp2)
-	if sp2.dead.Load() == 0 {
-		t.Fatal("sqPoll with torn-down FDTable was not marked dead")
+	validateSQPollForSave(k.SupervisorContext(), r, sp2)
+	if sp2.dead.Load() != 0 {
+		t.Fatal("sqPoll with torn-down FDTable should remain live for fixed-file ops")
 	}
 	sp2.mu.Lock()
-	if !sp2.stopped || sp2.ownerTask != nil || sp2.creatorMM != nil || sp2.creatorFDTable != nil {
+	if sp2.stopped || sp2.creatorFDTable != nil {
 		sp2.mu.Unlock()
-		t.Fatal("sqPoll with torn-down FDTable retained non-owning pointers or remained live")
+		t.Fatal("sqPoll with torn-down FDTable retained stale FDTable pointer or stopped unexpectedly")
 	}
 	sp2.mu.Unlock()
+
+	// Case 3: live sqPoll pointing at a torn-down MemoryManager (users == 0)
+	// is marked dead, closes SQPOLL admission, and clears non-owning pointers.
+	deadMM := &mm.MemoryManager{}
+	sp3 := &sqPoll{
+		ring:           r,
+		stopCh:         make(chan struct{}),
+		creatorMM:      deadMM,
+		creatorFDTable: liveFDT,
+	}
+	validateSQPollForSave(k.SupervisorContext(), r, sp3)
+	if sp3.dead.Load() == 0 {
+		t.Fatal("sqPoll with torn-down MM was not marked dead")
+	}
+	if r.sqPollAdmissionClosed.Load() == 0 {
+		t.Fatal("dead sqPoll did not close SQPOLL admission")
+	}
+	sp3.mu.Lock()
+	if !sp3.stopped || sp3.ownerTask != nil || sp3.creatorMM != nil || sp3.creatorFDTable != nil {
+		sp3.mu.Unlock()
+		t.Fatal("sqPoll with torn-down MM retained non-owning pointers or remained live")
+	}
+	sp3.mu.Unlock()
 }
 
 // TestPrepareAndStartAfterRestoreDerivedState verifies M-4, M-5, and C-7:
@@ -1351,9 +1377,8 @@ func TestQuiesceReturnsErrBusyWhenConvergenceExhausted(t *testing.T) {
 		r.mu.Unlock()
 	}()
 
-	orig := quiesceMaxPasses
-	quiesceMaxPasses = 2
-	defer func() { quiesceMaxPasses = orig }()
+	orig := setQuiesceMaxPasses(2)
+	defer func() { setQuiesceMaxPasses(orig) }()
 
 	err = QuiesceForSave(context.Background(), k, time.Second)
 	if !errors.Is(err, ErrBusy) {
@@ -1607,11 +1632,11 @@ func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 
 		hookEntered := make(chan struct{})
 		releaseHook := make(chan struct{})
-		testFutexWatcherHook = func() {
+		setTestFutexWatcherHook(func() {
 			close(hookEntered)
 			<-releaseHook
-		}
-		defer func() { testFutexWatcherHook = nil }()
+		})
+		defer func() { setTestFutexWatcherHook(nil) }()
 
 		w := futex.NewWaiter()
 		if err := fm.WaitPrepare(w, target, addr, true, 7, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
@@ -1724,13 +1749,13 @@ func TestQuiesceFutexPauseTimeoutNeverCreatesDuplicateWatcher(t *testing.T) {
 		hookEntered := make(chan struct{})
 		releaseHook := make(chan struct{})
 		var hookedOnce atomic.Bool
-		testFutexWatcherHook = func() {
+		setTestFutexWatcherHook(func() {
 			if hookedOnce.CompareAndSwap(false, true) {
 				close(hookEntered)
 				<-releaseHook
 			}
-		}
-		defer func() { testFutexWatcherHook = nil }()
+		})
+		defer func() { setTestFutexWatcherHook(nil) }()
 
 		w := futex.NewWaiter()
 		if err := fm.WaitPrepare(w, target, addr, true, 9, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
@@ -1876,6 +1901,7 @@ func TestResumeAfterSaveReopensDropsBeforeForeignCallbacks(t *testing.T) {
 			defer close(done)
 			close(started)
 			for !reg.enterForeignCallback() {
+				runtime.Gosched()
 			}
 			select {
 			case <-reg.pool.abortChan():

@@ -38,7 +38,7 @@ func (t *Task) ClearSpuriousInterrupt() {
 }
 
 func (t *Task) hasPendingRealInterrupt() bool {
-	if t.StopRequested() || t.ExitState() != TaskExitNone || t.killed() {
+	if t.StopRequested() || t.ExitState() != TaskExitNone || t.killed() || t.taskWorkCount.Load() > 0 {
 		return true
 	}
 	if t.k != nil && t.isSelfCPUBandwidthThrottled() {

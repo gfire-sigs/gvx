@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	goctx "context"
 	"testing"
 	"time"
 
@@ -39,13 +40,13 @@ func newPoolTestRegistry(t *testing.T, idleTimeout time.Duration) *Registry {
 	return reg
 }
 
-// recvWithin receives from ch or fails the test after d.
-func recvWithin(t *testing.T, ch <-chan struct{}, d time.Duration, what string) {
+// recvWithin receives from ch or fails the test after poolTestWait.
+func recvWithin(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(d):
-		t.Fatalf("timed out after %v waiting for %s", d, what)
+	case <-time.After(poolTestWait):
+		t.Fatalf("timed out after %v waiting for %s", poolTestWait, what)
 	}
 }
 
@@ -105,7 +106,7 @@ func TestLifecyclePoolIsolatesPinAndContLanesFromBlockedDrops(t *testing.T) {
 		})
 	}
 	for range dropMaxWorkers {
-		recvWithin(t, dropStarted, poolTestWait, "wedged laneDrop job")
+		recvWithin(t, dropStarted, "wedged laneDrop job")
 	}
 	expectNone(t, dropStarted, 50*time.Millisecond, "a laneDrop job beyond the worker cap")
 	if w, q := regA.pool.lanes[laneDrop].counts(); w != dropMaxWorkers || q != 8 {
@@ -115,7 +116,7 @@ func TestLifecyclePoolIsolatesPinAndContLanesFromBlockedDrops(t *testing.T) {
 	// laneCont runs while laneDrop is saturated.
 	contRan := make(chan struct{})
 	regA.pool.submitCont(func() { close(contRan) })
-	recvWithin(t, contRan, poolTestWait, "laneCont job behind a saturated laneDrop")
+	recvWithin(t, contRan, "laneCont job behind a saturated laneDrop")
 
 	// Wedge pinMaxFDTWorkers fdtQueue jobs and queue one more.
 	pin := &regA.pool.lanes[lanePin]
@@ -127,7 +128,7 @@ func TestLifecyclePoolIsolatesPinAndContLanesFromBlockedDrops(t *testing.T) {
 		}})
 	}
 	for range pinMaxFDTWorkers {
-		recvWithin(t, fdtStarted, poolTestWait, "wedged fdtQueue job")
+		recvWithin(t, fdtStarted, "wedged fdtQueue job")
 	}
 	expectNone(t, fdtStarted, 50*time.Millisecond, "an fdtQueue job beyond pinMaxFDTWorkers")
 
@@ -141,7 +142,7 @@ func TestLifecyclePoolIsolatesPinAndContLanesFromBlockedDrops(t *testing.T) {
 		}})
 	}
 	for range pinMaxWorkers - pinMaxFDTWorkers {
-		recvWithin(t, mmStarted, poolTestWait, "mmQueue job behind wedged fdtQueue jobs")
+		recvWithin(t, mmStarted, "mmQueue job behind wedged fdtQueue jobs")
 	}
 	close(mmRelease)
 
@@ -151,16 +152,16 @@ func TestLifecyclePoolIsolatesPinAndContLanesFromBlockedDrops(t *testing.T) {
 	// Sandbox B shares no lane with sandbox A.
 	bRan := make(chan struct{})
 	regB.pool.submitDrop(nil, func(context.Context) { close(bRan) })
-	recvWithin(t, bRan, poolTestWait, "laneDrop job of a second sandbox")
+	recvWithin(t, bRan, "laneDrop job of a second sandbox")
 
 	// Release everything; every queued job runs.
 	close(release)
 	released = true
 	for range 8 {
-		recvWithin(t, dropStarted, poolTestWait, "queued laneDrop job after release")
+		recvWithin(t, dropStarted, "queued laneDrop job after release")
 	}
-	recvWithin(t, fdtStarted, poolTestWait, "queued fdtQueue job after release")
-	if err := regA.pool.waitIdleUntil(nil, time.Now().Add(poolTestWait)); err != nil {
+	recvWithin(t, fdtStarted, "queued fdtQueue job after release")
+	if err := regA.pool.waitIdleUntil(goctx.Background(), time.Now().Add(poolTestWait)); err != nil {
 		t.Fatalf("waitIdleUntil: %v", err)
 	}
 	if n := regA.pool.activeJobs(); n != 0 {
@@ -178,14 +179,14 @@ func TestLifecyclePoolIsolatesPinAndContLanesFromBlockedDrops(t *testing.T) {
 	// Jobs still run while draining, and their workers exit afterward.
 	drained := make(chan struct{})
 	regA.pool.submitCont(func() { close(drained) })
-	recvWithin(t, drained, poolTestWait, "laneCont job while draining")
+	recvWithin(t, drained, "laneCont job while draining")
 	waitPoolGoroutines(t, regA, 0, time.Second)
 
 	// After endDrain, idle workers park again.
 	regA.pool.endDrain()
 	again := make(chan struct{})
 	regA.pool.submitCont(func() { close(again) })
-	recvWithin(t, again, poolTestWait, "laneCont job after endDrain")
+	recvWithin(t, again, "laneCont job after endDrain")
 	waitPoolGoroutines(t, regA, contMaxIdle, poolTestWait)
 }
 
@@ -195,7 +196,7 @@ func TestLifecyclePoolIdleWorkersExitAfterTimeout(t *testing.T) {
 	reg := newPoolTestRegistry(t, 5*time.Millisecond)
 	ran := make(chan struct{})
 	reg.pool.submitDrop(nil, func(context.Context) { close(ran) })
-	recvWithin(t, ran, poolTestWait, "laneDrop job")
+	recvWithin(t, ran, "laneDrop job")
 	waitPoolGoroutines(t, reg, 0, poolTestWait)
 }
 
@@ -288,7 +289,7 @@ func TestLaneDropJobsCountAgainstMaxInflight(t *testing.T) {
 
 	close(release)
 	for range maxInflight {
-		recvWithin(t, finished, poolTestWait, "released drop job")
+		recvWithin(t, finished, "released drop job")
 	}
 	deadline := time.Now().Add(poolTestWait)
 	for reg.pool.dropJobs() != 0 {

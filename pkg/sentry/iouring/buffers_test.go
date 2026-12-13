@@ -289,9 +289,7 @@ func TestConcurrentFixedBufferLookupCloneAndRelease(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range 32 {
 				node, err := r1.getFixedBuffer(uint16(i % numSlots))
 				if err != nil {
@@ -299,7 +297,7 @@ func TestConcurrentFixedBufferLookupCloneAndRelease(t *testing.T) {
 				}
 				r1.detachRsrcNode(node)
 			}
-		}()
+		})
 	}
 	wg.Add(2)
 	go func() {

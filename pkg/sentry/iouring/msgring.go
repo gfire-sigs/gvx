@@ -16,6 +16,7 @@ package iouring
 
 import (
 	"reflect"
+	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -211,9 +212,14 @@ func (r *Ring) postRemoteCQE(ctx context.Context, cqe linux.IOUringCqe) error {
 	}
 
 	if r.deferTaskrun {
+		// Increment pendingTaskWork before publishing into r.deferredMsgs so
+		// a concurrent drainDeferredMsgs can never decrement before increment
+		// and leave IORING_SQ_TASKRUN / POLLIN stuck set.
+		r.incPendingTaskWork()
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
+			r.decPendingTaskWork()
 			r.registry.releaseInflight(1)
 			return linuxerr.EBADFD
 		}
@@ -223,7 +229,6 @@ func (r *Ring) postRemoteCQE(ctx context.Context, cqe linux.IOUringCqe) error {
 		// Surface deferred work via IORING_SQ_TASKRUN, ring readiness, CQ
 		// waiters (waking an issuer sleeping in io_uring_enter), and eventfd
 		// without interrupting the issuer outside io_uring_enter.
-		r.incPendingTaskWork()
 		r.wakeCQWaiters()
 		r.signalEventFDForTaskWork(ctx)
 		return nil
@@ -305,8 +310,11 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 	if t == nil {
 		return 0, linuxerr.EINVAL
 	}
-	if arg == 0 || nrArgs != 1 {
+	if nrArgs != 1 {
 		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
 	}
 	var buf [sqeByteSize]byte
 	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {
@@ -330,7 +338,7 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 	if msgFlags&^msgRingAllowedFlags != 0 {
 		return 0, linuxerr.EINVAL
 	}
-	if msgFlags&linux.IORING_MSG_RING_CQE_SKIP != 0 || sqe.Addr3() != 0 {
+	if msgFlags&linux.IORING_MSG_RING_CQE_SKIP != 0 || sqe.Addr3() != 0 || hostarch.ByteOrder.Uint64(buf[56:64]) != 0 {
 		return 0, linuxerr.EINVAL
 	}
 	var cqeFlags uint32
@@ -394,7 +402,21 @@ func (s *futexWatchState) settle(cont func(ctx context.Context, woken bool, idx 
 // testFutexWatcherHook is an optional test-only synchronization hook invoked
 // inside the ParkFutexWait watcher goroutine after waitFutexChannels returns.
 // Production code leaves it nil.
-var testFutexWatcherHook func()
+var testFutexWatcherHook atomic.Pointer[func()]
+
+func setTestFutexWatcherHook(fn func()) {
+	if fn == nil {
+		testFutexWatcherHook.Store(nil)
+		return
+	}
+	testFutexWatcherHook.Store(&fn)
+}
+
+func runTestFutexWatcherHook() {
+	if hp := testFutexWatcherHook.Load(); hp != nil && *hp != nil {
+		(*hp)()
+	}
+}
 
 // ParkFutexWait parks req in reqWaiting while watching waiters registered in
 // fm. When any waiter wakes, all waiters are unqueued via fm.WaitComplete
@@ -459,9 +481,7 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	reg.spawn(goroutineFutexWatcher, func() {
 		defer reg.releaseFutexWatcher()
 		woken, wokenIdx := waitFutexChannels(waiters, ws.stopCh)
-		if hook := testFutexWatcherHook; hook != nil {
-			hook()
-		}
+		runTestFutexWatcherHook()
 		// Unqueue every waiter while req.id.mm is pinned: req stays on
 		// Ring.inflight until this watcher publishes it.
 		for _, w := range waiters {

@@ -325,7 +325,7 @@ func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 			// Submit NOP to trigger count=1 fire concurrently with armTimeout.
 			g.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 502})
 			g.storeWord(params.SqOff.Tail, 1)
-			_, _ = r.submitWithContext(ctx, nil, 1)
+			_, _ = r.submitWithContext(ctx, 1)
 		}()
 		go func() {
 			defer wg.Done()
@@ -338,7 +338,7 @@ func TestArmTimeoutConcurrentDestroyNoPanic(t *testing.T) {
 				TS:             linux.DurationToTimespec(time.Nanosecond),
 			})
 			_ = issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, rem)
-			_ = r.tryCancel(ctx, nil, &cancelCriteria{userData: 500})
+			_ = r.tryCancel(ctx, &cancelCriteria{userData: 500})
 		}()
 		go func() {
 			defer wg.Done()

@@ -92,6 +92,7 @@ type FixedBuffer struct {
 // Linux io_uring/rsrc.c:io_import_reg_buf. Even a zero-length transfer must
 // target an address inside [fb.Range.Start, fb.Range.End].
 func (fb FixedBuffer) SliceRange(addr hostarch.Addr, length uint64) (hostarch.AddrRange, error) {
+	addr = hostarch.UntaggedUserAddr(addr)
 	end, ok := addr.AddLength(length)
 	if !ok {
 		return hostarch.AddrRange{}, linuxerr.EFAULT
@@ -261,7 +262,7 @@ func prepareFixedBuf(t *kernel.Task, reg *Registry, base hostarch.Addr, length u
 	checkMemlock := creds != nil && !creds.HasRootCapability(linux.CAP_IPC_LOCK)
 	var (
 		uid          auth.KUID
-		memlockLimit uint64 = limits.Infinity
+		memlockLimit = limits.Infinity
 	)
 	if checkMemlock {
 		uid = creds.EffectiveKUID
@@ -402,7 +403,7 @@ func populateBufferSlots(t *kernel.Task, reg *Registry, dataAddr, tagsAddr hosta
 				return linuxerr.EFAULT
 			}
 		}
-		for i := uint32(0); i < chunk; i++ {
+		for i := range chunk {
 			base := hostarch.Addr(hostarch.ByteOrder.Uint64(iovBytes[i*iovecByteSize : i*iovecByteSize+8]))
 			length := hostarch.ByteOrder.Uint64(iovBytes[i*iovecByteSize+8 : (i+1)*iovecByteSize])
 			var tag uint64
@@ -515,12 +516,11 @@ func (r *Ring) updateBuffersRange(t *kernel.Task, offset uint32, dataAddr, tagsA
 	var (
 		done    int
 		loopErr error
-		dropped []*rsrcNode
 		iovBuf  [iovecByteSize]byte
 		tagBuf  [8]byte
 	)
 	uio := t.MemoryManager()
-	for i := uint32(0); i < nr; i++ {
+	for i := range nr {
 		var (
 			base   hostarch.Addr
 			length uint64
@@ -552,22 +552,43 @@ func (r *Ring) updateBuffersRange(t *kernel.Task, offset uint32, dataAddr, tagsA
 			tag = hostarch.ByteOrder.Uint64(tagBuf[:])
 		}
 
-		var newNode *rsrcNode
+		slot := offset + i
+		// Release any cleared slot immediately so freed RLIMIT_MEMLOCK and
+		// MaxRegisteredBufferBytes quota is available to later slots in the
+		// same BUFFERS_UPDATE batch.
 		if base == 0 && length == 0 {
 			if tag != 0 {
 				loopErr = linuxerr.EINVAL
 				break
 			}
-		} else {
-			fb, err := prepareFixedBuf(t, r.registry, base, length)
-			if err != nil {
-				loopErr = err
+			r.tableMu.Lock()
+			if !r.bufs.registered {
+				r.tableMu.Unlock()
+				loopErr = linuxerr.ENXIO
 				break
 			}
-			newNode = newBufRsrcNode(fb, tag)
+			if uint64(slot) >= uint64(len(r.bufs.slots)) {
+				r.tableMu.Unlock()
+				loopErr = linuxerr.EINVAL
+				break
+			}
+			oldNode := r.bufs.slots[slot]
+			r.bufs.slots[slot] = nil
+			r.tableMu.Unlock()
+			if oldNode != nil {
+				r.releaseRsrcNodes(t, []*rsrcNode{oldNode})
+			}
+			done++
+			continue
 		}
 
-		slot := offset + i
+		fb, err := prepareFixedBuf(t, r.registry, base, length)
+		if err != nil {
+			loopErr = err
+			break
+		}
+		newNode := newBufRsrcNode(fb, tag)
+
 		r.tableMu.Lock()
 		if !r.bufs.registered {
 			r.tableMu.Unlock()
@@ -590,12 +611,11 @@ func (r *Ring) updateBuffersRange(t *kernel.Task, offset uint32, dataAddr, tagsA
 		r.tableMu.Unlock()
 
 		if oldNode != nil {
-			dropped = append(dropped, oldNode)
+			r.releaseRsrcNodes(t, []*rsrcNode{oldNode})
 		}
 		done++
 	}
 
-	r.releaseRsrcNodes(t, dropped)
 	if done > 0 {
 		return done, nil
 	}
@@ -718,8 +738,11 @@ func (r *Ring) installClonedBuffers(t *kernel.Task, cloned []*fixedBuf, dstOff u
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) registerCloneBuffers(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || arg == 0 || nrArgs != 1 {
+	if t == nil || nrArgs != 1 {
 		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
 	}
 	var cb linux.IOUringCloneBuffers
 	var raw [32]byte

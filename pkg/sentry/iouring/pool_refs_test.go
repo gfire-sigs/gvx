@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	goctx "context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,7 +40,7 @@ func TestLifecyclePoolDropsCountedPinReferences(t *testing.T) {
 	}
 
 	reg.pool.submitFDTableRelease(ctx, fdt, 3)
-	if err := reg.pool.waitIdleUntil(nil, time.Now().Add(poolTestWait)); err != nil {
+	if err := reg.pool.waitIdleUntil(goctx.Background(), time.Now().Add(poolTestWait)); err != nil {
 		t.Fatalf("waitIdleUntil: %v", err)
 	}
 	if n := fdt.ReadRefs(); n != 1 {
@@ -48,7 +49,7 @@ func TestLifecyclePoolDropsCountedPinReferences(t *testing.T) {
 
 	// The last references drop on lanePin too.
 	reg.pool.submitFDTableRelease(ctx, fdt, 1)
-	if err := reg.pool.waitIdleUntil(nil, time.Now().Add(poolTestWait)); err != nil {
+	if err := reg.pool.waitIdleUntil(goctx.Background(), time.Now().Add(poolTestWait)); err != nil {
 		t.Fatalf("waitIdleUntil: %v", err)
 	}
 	if n := fdt.ReadRefs(); n != 0 {
@@ -88,9 +89,7 @@ func TestLifecyclePoolDrainAndIdleChurn(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range submitters {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range perLane {
 				reg.pool.submitCont(func() { ran[laneCont].Add(1) })
 				q := queueHigh
@@ -103,13 +102,13 @@ func TestLifecyclePoolDrainAndIdleChurn(t *testing.T) {
 					time.Sleep(time.Millisecond)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(stop)
 	<-toggled
 
-	if err := reg.pool.waitIdleUntil(nil, time.Now().Add(poolTestWait)); err != nil {
+	if err := reg.pool.waitIdleUntil(goctx.Background(), time.Now().Add(poolTestWait)); err != nil {
 		t.Fatalf("waitIdleUntil: %v", err)
 	}
 	for lane := range numPoolLanes {

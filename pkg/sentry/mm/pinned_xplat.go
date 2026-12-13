@@ -38,8 +38,11 @@ import (
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) WithPinnedMappings(ctx context.Context, addr hostarch.Addr, length int, f func(safemem.BlockSeq) error) error {
+	if length <= 0 {
+		return linuxerr.EFAULT
+	}
 	ar, ok := mm.CheckIORange(addr, int64(length))
-	if !ok || length == 0 {
+	if !ok {
 		return linuxerr.EFAULT
 	}
 	_, err := mm.withInternalMappings(ctx, ar, hostarch.Write, true /* ignorePermissions */, func(ims safemem.BlockSeq) (uint64, error) {

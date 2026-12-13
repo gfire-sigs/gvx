@@ -64,15 +64,48 @@ func registerEnableRings(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint
 
 // Register dispatches one io_uring_register(2) operation against r.
 //
+// +checklocksexclude:r.registerMu
 // +checklocksexclude:r.submitMu
 func (r *Ring) Register(t *kernel.Task, op uint32, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if op != linux.IORING_REGISTER_ENABLE_RINGS {
+	switch op {
+	case linux.IORING_REGISTER_ENABLE_RINGS, linux.IORING_REGISTER_RESTRICTIONS:
+		if !r.isDisabled() {
+			// Match Linux SYSCALL_DEFINE4(io_uring_register) ->
+			// __io_uring_register: check SINGLE_ISSUER (-EEXIST) first, then
+			// active restrictions (-EACCES), then already-enabled (-EBADFD).
+			if err := r.CheckSingleIssuer(t); err != nil {
+				return 0, err
+			}
+			if err := r.enforceRegisterRestriction(op); err != nil {
+				return 0, err
+			}
+			return 0, linuxerr.EBADFD
+		}
+		r.registerMu.Lock()
+		defer r.registerMu.Unlock()
+		if !r.isDisabled() {
+			if err := r.CheckSingleIssuer(t); err != nil {
+				return 0, err
+			}
+			if err := r.enforceRegisterRestriction(op); err != nil {
+				return 0, err
+			}
+			return 0, linuxerr.EBADFD
+		}
+		if op == linux.IORING_REGISTER_RESTRICTIONS {
+			if err := r.CheckSingleIssuer(t); err != nil {
+				return 0, err
+			}
+		}
+	default:
+		r.registerMu.RLock()
+		defer r.registerMu.RUnlock()
 		if err := r.CheckSingleIssuer(t); err != nil {
 			return 0, err
 		}
-	}
-	if err := r.enforceRegisterRestriction(op); err != nil {
-		return 0, err
+		if err := r.enforceRegisterRestriction(op); err != nil {
+			return 0, err
+		}
 	}
 	fn, ok := registerOpTable[op]
 	if !ok {

@@ -361,6 +361,7 @@ type pbufGroup struct {
 	entries  uint32
 	mask     uint16
 	head     uint16
+	headGen  uint64 `state:"nosave"`
 	ringAddr hostarch.Addr
 	ringMM   *mm.MemoryManager
 	mappable *pbufMappable
@@ -436,6 +437,18 @@ func init() {
 	})
 }
 
+// statusHeadLocked returns the PBUF_STATUS head clamped so it never advances
+// past an unconsumed recycled slot (which a later SelectBuffer will still pop).
+func (g *pbufGroup) statusHeadLocked() uint16 {
+	headVal := g.head
+	for _, rec := range g.recycled {
+		if uint16(headVal-rec.slot) > 0 && uint16(headVal-rec.slot) <= 0x8000 {
+			headVal = rec.slot
+		}
+	}
+	return headVal
+}
+
 func isPowerOfTwoU32(v uint32) bool {
 	return v != 0 && v&(v-1) == 0
 }
@@ -444,6 +457,15 @@ func isPowerOfTwoU32(v uint32) bool {
 //
 // +checklocksexclude:r.tableMu
 func (r *Ring) ProvideBuffers(bgid uint16, addr uint64, length uint32, nbufs uint32, startBid uint16) error {
+	if nbufs == 0 {
+		return linuxerr.EINVAL
+	}
+	if length > 0 {
+		totalBytes := uint64(nbufs) * uint64(length)
+		if totalBytes/uint64(nbufs) != uint64(length) || addr > math.MaxUint64-totalBytes {
+			return linuxerr.EFAULT
+		}
+	}
 	r.tableMu.Lock()
 	if r.pbufs.groups == nil {
 		r.pbufs.groups = make(map[uint16]*pbufGroup)
@@ -472,7 +494,7 @@ func (r *Ring) ProvideBuffers(bgid uint16, addr uint64, length uint32, nbufs uin
 		r.pbufs.groups[bgid] = g
 	}
 	curAddr := addr
-	for i := uint32(0); i < nbufs; i++ {
+	for i := range nbufs {
 		g.legacy = append(g.legacy, legacyPbuf{
 			addr:   curAddr,
 			length: length,
@@ -516,8 +538,11 @@ func (r *Ring) RemoveBuffers(bgid uint16, nbufs uint32) (int, error) {
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || arg == 0 || nrArgs != 1 {
+	if t == nil || nrArgs != 1 {
 		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
 	}
 	var reg linux.IOUringBufReg
 	var raw [40]byte
@@ -550,10 +575,11 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 		if reg.RingAddr != 0 {
 			return 0, linuxerr.EINVAL
 		}
-		allocSize, ok := hostarch.Addr(ringByteLen).RoundUp()
-		if !ok {
+		align := hostAllocAlign()
+		if ringByteLen > math.MaxUint64-(align-1) {
 			return 0, linuxerr.EOVERFLOW
 		}
+		allocSize := (ringByteLen + align - 1) &^ (align - 1)
 		if err := r.registry.tryReservePbufGroup(); err != nil {
 			return 0, err
 		}
@@ -561,18 +587,18 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 			r.registry.releasePbufGroup()
 			return 0, err
 		}
-		if err := r.registry.tryReserveRegisteredBufferBytes(uint64(allocSize)); err != nil {
+		if err := r.registry.tryReserveRegisteredBufferBytes(allocSize); err != nil {
 			r.registry.releasePbufRingEntries(int(reg.RingEntries))
 			r.registry.releasePbufGroup()
 			return 0, err
 		}
 		memCgID := pgalloc.MemoryCgroupIDFromContext(t)
-		fr, err := r.mem.mf.Allocate(uint64(allocSize), pgalloc.AllocOpts{
+		fr, err := allocateHostAligned(r.mem.mf, allocSize, pgalloc.AllocOpts{
 			Kind:    usage.Anonymous,
 			MemCgID: memCgID,
 		})
 		if err != nil {
-			r.registry.releaseRegisteredBufferBytes(uint64(allocSize))
+			r.registry.releaseRegisteredBufferBytes(allocSize)
 			r.registry.releasePbufRingEntries(int(reg.RingEntries))
 			r.registry.releasePbufGroup()
 			return 0, linuxerr.ENOMEM
@@ -591,23 +617,35 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 		if reg.RingAddr&uint64(hostarch.PageSize-1) != 0 {
 			return 0, linuxerr.EINVAL
 		}
-		ringAddr = hostarch.Addr(reg.RingAddr)
-		if _, ok := ringAddr.ToRange(ringByteLen); !ok {
+		m := t.MemoryManager()
+		if m == nil {
 			return 0, linuxerr.EFAULT
 		}
-		// Verify the first entry is mapped in the caller address space.
-		var probe [pbufEntrySize]byte
-		if _, err := t.CopyInBytes(ringAddr, probe[:]); err != nil {
+		ringAddr = hostarch.Addr(reg.RingAddr)
+		ar, ok := m.CheckIORange(ringAddr, int64(ringByteLen))
+		if !ok {
 			return 0, linuxerr.EFAULT
+		}
+		ringAddr = ar.Start
+		// Verify every page covering the ring (plus the last entry) is mapped
+		// in the caller's address space, matching Linux io_pin_pbuf_ring.
+		var probe [pbufEntrySize]byte
+		pageSize := uint64(hostarch.PageSize)
+		for off := uint64(0); off < ringByteLen; off += pageSize {
+			if _, err := t.CopyInBytes(ringAddr+hostarch.Addr(off), probe[:]); err != nil {
+				return 0, linuxerr.EFAULT
+			}
+		}
+		if ringByteLen > pbufEntrySize {
+			lastAddr := ar.End - pbufEntrySize
+			if _, err := t.CopyInBytes(lastAddr, probe[:]); err != nil {
+				return 0, linuxerr.EFAULT
+			}
 		}
 		// Store the MemoryManager pointer without holding a long-lived user
 		// reference so a guest-supplied buffer ring never forms a cycle
 		// through Ring, ringMM, and the ring VMA that blocks Ring.Release on
 		// task exit; selectBuffer borrows a transient IncUsers per access.
-		m := t.MemoryManager()
-		if m == nil {
-			return 0, linuxerr.EFAULT
-		}
 		if err := r.registry.tryReservePbufGroup(); err != nil {
 			return 0, err
 		}
@@ -657,8 +695,11 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) unregisterPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || arg == 0 || nrArgs != 1 {
+	if t == nil || nrArgs != 1 {
 		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
 	}
 	var reg linux.IOUringBufReg
 	var raw [40]byte
@@ -697,8 +738,11 @@ func (r *Ring) unregisterPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) registerPbufStatus(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || arg == 0 || nrArgs != 1 {
+	if t == nil || nrArgs != 1 {
 		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
 	}
 	var st linux.IOUringBufStatus
 	var raw [40]byte
@@ -726,7 +770,7 @@ func (r *Ring) registerPbufStatus(t *kernel.Task, arg hostarch.Addr, nrArgs uint
 		r.tableMu.RUnlock()
 		return 0, linuxerr.EINVAL
 	}
-	head := uint32(g.head)
+	head := uint32(g.statusHeadLocked())
 	r.tableMu.RUnlock()
 
 	st.Head = head
@@ -741,7 +785,10 @@ func (r *Ring) registerPbufStatus(t *kernel.Task, arg hostarch.Addr, nrArgs uint
 //
 // +checklocksexclude:r.tableMu
 func (r *Ring) configurePbufMMap(opts *memmap.MMapOpts) error {
-	off := opts.Offset &^ linux.IORING_OFF_MMAP_MASK
+	if opts.Offset < linux.IORING_OFF_PBUF_RING {
+		return linuxerr.EINVAL
+	}
+	off := opts.Offset - linux.IORING_OFF_PBUF_RING
 	if off&((1<<linux.IORING_OFF_PBUF_SHIFT)-1) != 0 {
 		return linuxerr.EINVAL
 	}
@@ -770,7 +817,7 @@ func (r *Ring) configurePbufMMap(opts *memmap.MMapOpts) error {
 // during Ring.Release.
 //
 // +checklocksexclude:r.tableMu
-func (r *Ring) clearPbufs(ctx gvisorctx.Context) {
+func (r *Ring) clearPbufs() {
 	r.tableMu.Lock()
 	groups := r.pbufs.groups
 	r.pbufs.groups = nil
@@ -778,9 +825,6 @@ func (r *Ring) clearPbufs(ctx gvisorctx.Context) {
 
 	if len(groups) == 0 {
 		return
-	}
-	if ctx == nil {
-		ctx = gvisorctx.Background()
 	}
 	var (
 		totalGroups  int
@@ -884,10 +928,10 @@ func (r *Ring) selectBuffer(ic *IssueContext, req *Request, maxLen int, ringOnly
 		}
 
 		if len(g.recycled) > 0 {
-			rec := g.recycled[0]
-			copy(g.recycled, g.recycled[1:])
-			g.recycled[len(g.recycled)-1] = pbufRingSlot{}
-			g.recycled = g.recycled[:len(g.recycled)-1]
+			last := len(g.recycled) - 1
+			rec := g.recycled[last]
+			g.recycled[last] = pbufRingSlot{}
+			g.recycled = g.recycled[:last]
 			if len(g.recycled) == 0 {
 				g.recycled = nil
 			}
@@ -924,6 +968,7 @@ func (r *Ring) selectBuffer(ic *IssueContext, req *Request, maxLen int, ringOnly
 				return hostarch.AddrRange{}, err
 			}
 			g.head++
+			g.headGen++
 			gen := g.gen
 			r.tableMu.Unlock()
 			sb = selectedPbuf{
@@ -950,6 +995,7 @@ func (r *Ring) selectBuffer(ic *IssueContext, req *Request, maxLen int, ringOnly
 		ringAddr := g.ringAddr
 		mask := g.mask
 		head := g.head
+		headGen := g.headGen
 		gen := g.gen
 		r.tableMu.Unlock()
 
@@ -973,8 +1019,9 @@ func (r *Ring) selectBuffer(ic *IssueContext, req *Request, maxLen int, ringOnly
 			r.tableMu.Unlock()
 			return hostarch.AddrRange{}, linuxerr.ENOBUFS
 		}
-		if cur.head == head {
+		if cur.head == head && cur.headGen == headGen {
 			cur.head++
+			cur.headGen++
 			r.tableMu.Unlock()
 			sb = selectedPbuf{
 				active: true,
@@ -1002,8 +1049,11 @@ func (r *Ring) selectBuffer(ic *IssueContext, req *Request, maxLen int, ringOnly
 	}
 	ar, ok := hostarch.Addr(sb.addr).ToRange(useLen)
 	if !ok {
-		req.pbuf = sb
-		r.RecycleBuffer(req)
+		// Consume rather than recycling a poison address-overflow entry so it
+		// cannot permanently wedge the buffer group on EFAULT.
+		if !sb.isRing {
+			r.registry.releasePbufLegacy(1)
+		}
 		return hostarch.AddrRange{}, linuxerr.EFAULT
 	}
 
@@ -1011,19 +1061,20 @@ func (r *Ring) selectBuffer(ic *IssueContext, req *Request, maxLen int, ringOnly
 	return ar, nil
 }
 
-// readGuestPbufEntry reads tail once and copies the masked io_uring_buf entry
-// once from guest memory without holding any engine lock.
+// readGuestPbufEntry atomically reads the aligned 32-bit word containing tail
+// and copies the masked io_uring_buf entry once from guest memory without
+// holding any engine lock.
 func readGuestPbufEntry(ctx gvisorctx.Context, m *mm.MemoryManager, ringAddr hostarch.Addr, head, mask uint16) (linux.IOUringBuf, error) {
 	var entry linux.IOUringBuf
-	tailAddr, ok := ringAddr.AddLength(pbufRingTailOffset)
+	wordAddr, ok := ringAddr.AddLength(pbufRingTailWordOffset)
 	if !ok {
 		return entry, linuxerr.EFAULT
 	}
-	var tailBytes [2]byte
-	if _, err := m.CopyIn(ctx, tailAddr, tailBytes[:], usermem.IOOpts{}); err != nil {
+	word, err := m.LoadUint32(ctx, wordAddr, usermem.IOOpts{})
+	if err != nil {
 		return entry, linuxerr.EFAULT
 	}
-	tail := hostarch.ByteOrder.Uint16(tailBytes[:])
+	tail := uint16(word >> 16)
 	if tail == head {
 		return entry, linuxerr.ENOBUFS
 	}
@@ -1086,15 +1137,36 @@ func (r *Ring) RecycleBuffer(req *Request) {
 	}
 	if g.head == sb.slot+1 {
 		g.head--
+		g.headGen++
+		// Collapse any contiguous recycled slots now adjacent to g.head.
+		for {
+			collapsed := false
+			for i := len(g.recycled) - 1; i >= 0; i-- {
+				if g.head == g.recycled[i].slot+1 {
+					g.head--
+					g.headGen++
+					last := len(g.recycled) - 1
+					g.recycled[i] = g.recycled[last]
+					g.recycled[last] = pbufRingSlot{}
+					g.recycled = g.recycled[:last]
+					collapsed = true
+					break
+				}
+			}
+			if !collapsed {
+				break
+			}
+		}
+		if len(g.recycled) == 0 {
+			g.recycled = nil
+		}
 	} else {
-		g.recycled = append(g.recycled, pbufRingSlot{})
-		copy(g.recycled[1:], g.recycled[:len(g.recycled)-1])
-		g.recycled[0] = pbufRingSlot{
+		g.recycled = append(g.recycled, pbufRingSlot{
 			addr:   sb.addr,
 			length: sb.length,
 			bid:    sb.bid,
 			slot:   sb.slot,
-		}
+		})
 	}
 	r.tableMu.Unlock()
 }

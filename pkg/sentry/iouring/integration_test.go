@@ -127,7 +127,7 @@ func TestIntegrationDrainBlocksBehindMultishotPoll(t *testing.T) {
 		UserData: 1002,
 	})
 	g.storeWord(params.SqOff.Tail, 1)
-	if n, err := r.submitWithContext(ctx, nil, 1); err != nil || n != 1 {
+	if n, err := r.submitWithContext(ctx, 1); err != nil || n != 1 {
 		t.Fatalf("submit drain NOP = (%d, %v), want (1, nil)", n, err)
 	}
 
@@ -181,7 +181,7 @@ func TestIntegrationDrainBlocksBehindMultishotPoll(t *testing.T) {
 
 	// Cancel the multishot poll out-of-band (bypassing the SQ drain barrier):
 	// multishot poll posts terminal -ECANCELED and DRAIN NOP must now run.
-	res = r.tryCancel(ctx, nil, &cancelCriteria{userData: 1001})
+	res = r.tryCancel(ctx, &cancelCriteria{userData: 1001})
 	if res.Err != nil || res.Res != 0 {
 		t.Fatalf("tryCancel(1001) = %+v, want {Res:0}", res)
 	}
@@ -304,7 +304,7 @@ func TestIntegrationConcurrentCrossFeatureRaces(t *testing.T) {
 				}
 			}
 		}()
-		_ = r.tryCancel(ctx, nil, &cancelCriteria{
+		_ = r.tryCancel(ctx, &cancelCriteria{
 			flags: linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED | linux.IORING_ASYNC_CANCEL_ALL,
 			file:  file,
 		})

@@ -559,9 +559,7 @@ func TestPbufConcurrentSelectRecycleAndMutation(t *testing.T) {
 
 	// Adversarial concurrent mutation of guest-writable tail and entries must not panic.
 	done := make(chan struct{})
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		var v uint16
 		for {
 			select {
@@ -577,7 +575,7 @@ func TestPbufConcurrentSelectRecycleAndMutation(t *testing.T) {
 				storeMmapRingTail(t, m, v)
 			}
 		}
-	}()
+	})
 	for range 200 {
 		req := &Request{SQE: linux.IOUringSqe{BufIndexOrGroup: 9}, ring: r}
 		if _, err := r.SelectBuffer(ic, req, 64); err == nil {

@@ -97,16 +97,16 @@ func holdFirstPause(t *testing.T) (entered <-chan struct{}, release func()) {
 	in := make(chan struct{})
 	out := make(chan struct{})
 	var once, releaseOnce sync.Once
-	testFutexPauseHook = func() {
+	setTestFutexPauseHook(func() {
 		once.Do(func() {
 			close(in)
 			<-out
 		})
-	}
+	})
 	release = func() { releaseOnce.Do(func() { close(out) }) }
 	t.Cleanup(func() {
 		release()
-		testFutexPauseHook = nil
+		setTestFutexPauseHook(nil)
 	})
 	return in, release
 }
@@ -300,14 +300,14 @@ func TestQuiescePausesLinkedFutexWaitParkedDuringGoroutineWait(t *testing.T) {
 
 	// Hold F1's watcher, once, until the quiesce waits for goroutines.
 	var hookOnce sync.Once
-	testFutexWatcherHook = func() {
+	setTestFutexWatcherHook(func() {
 		hookOnce.Do(func() {
 			for !goroutineWaiterPresent(&f.reg.goroutines) {
 				time.Sleep(time.Millisecond)
 			}
 		})
-	}
-	t.Cleanup(func() { testFutexWatcherHook = nil })
+	})
+	t.Cleanup(func() { setTestFutexWatcherHook(nil) })
 
 	w := futex.NewWaiter()
 	if err := f.fm.WaitPrepare(w, f.target, f.addr, true, 5, linux.FUTEX_BITSET_MATCH_ANY); err != nil {

@@ -31,6 +31,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/cpuid/profile_xplat_amd64.go` | archProfile holds one microarchitecture level of the x86-64 psABI and the features of its processor generation. |
 | `pkg/cpuid/profile_xplat_arm64.go` | archProfile holds the AT_HWCAP bits of one profile. |
 | `pkg/erofs/xattr_xplat.go` | Sizes and flags of the on-disk xattr structures. |
+| `pkg/errors/linuxerr/errno_xplat.go` | FromErrno returns the canonical linuxerr singleton for raw Linux errno e, or nil when e is 0 or not a defined Linux errno. |
 | `pkg/fd/broker_windows.go` | WindowsFileBroker performs capability-checked file operations beneath host mount handles pinned before hostlockdown.Apply(). |
 | `pkg/fd/fd_darwin.go` | HostHandle wraps a macOS file descriptor with explicit single-owner Close and Release semantics. |
 | `pkg/fd/fd_other_xplat.go` | HostHandle wraps a POSIX file descriptor with explicit single-owner Close and Release semantics. |
@@ -77,7 +78,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/erofs/blockstats_xplat.go` | The image file of an EROFS file system is a disk of the sandbox when the mount passes InternalFilesystemOptions.BlockStats. |
 | `pkg/sentry/fsimpl/erofs/immutable_xplat.go` | ImmutableReadOnly reports that an EROFS image mapping is read-only and immutable for the lifetime of the filesystem instance. |
 | `pkg/sentry/fsimpl/erofs/xattr_xplat.go` | listXattr returns the extended attribute names visible to creds. |
-| `pkg/sentry/fsimpl/eventfd/eventfd_xplat.go` | SignalWithMask adds val to the eventfd counter and notifies waiters with waiter.ReadableEvents \| extraMask. |
+| `pkg/sentry/fsimpl/eventfd/eventfd_xplat.go` | IsHostBacked reports whether efd is backed by a host eventfd descriptor. |
 | `pkg/sentry/fsimpl/iouringfs/iouring_enosys_darwin.go` | Setup returns ENOSYS on macOS hosts so Linux guests fall back to epoll/poll. |
 | `pkg/sentry/fsimpl/iouringfs/iouring_enosys_windows.go` | Setup returns ENOSYS on Windows hosts so Linux guests fall back to epoll/poll. |
 | `pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go` | defaultMaxUnusedDentries is the default number of unreferenced dentries that a filesystem keeps for later lookups. |

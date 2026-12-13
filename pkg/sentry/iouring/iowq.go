@@ -58,6 +58,39 @@ func init() {
 	})
 }
 
+// effectiveMaxLocked returns the active per-ring worker concurrency cap.
+// When both boundMax and unboundMax are set, the tighter non-zero cap governs
+// the shared per-ring worker pool so neither IOWQ class can exceed its limit.
+//
+// +checklocks:c.mu
+func (c *ringWorkerCap) effectiveMaxLocked() int {
+	switch {
+	case c.boundMax > 0 && c.unboundMax > 0:
+		return min(c.boundMax, c.unboundMax)
+	case c.boundMax > 0:
+		return c.boundMax
+	default:
+		return c.unboundMax
+	}
+}
+
+// +checklocks:c.mu
+func (c *ringWorkerCap) popLiveLocked() *Request {
+	for len(c.queue) > 0 {
+		next := c.queue[0]
+		c.queue[0] = nil
+		c.queue = c.queue[1:]
+		if len(c.queue) == 0 {
+			c.queue = nil
+		}
+		if next == nil || next.cancelled.Load() != 0 || next.state.Load() == reqDone {
+			continue
+		}
+		return next
+	}
+	return nil
+}
+
 // submitWorker dispatches req through r's per-ring worker cap and then onto the
 // sandbox workerPool.
 //
@@ -67,33 +100,32 @@ func (r *Ring) submitWorker(req *Request) {
 	capGate := &r.workerCap
 
 	capGate.mu.Lock()
-	if !pool.isGateClosed() && (capGate.boundMax == 0 || capGate.running < capGate.boundMax) {
+	limit := capGate.effectiveMaxLocked()
+	if !pool.isGateClosed() && (limit == 0 || capGate.running < limit) {
 		capGate.running++
 		capGate.mu.Unlock()
 		pool.submit(req)
 		return
 	}
+	capGate.queue = compactCancelledRequests(capGate.queue)
 	capGate.queue = append(capGate.queue, req)
 	capGate.mu.Unlock()
 }
 
 // onDone releases one per-ring worker slot and dispatches the next queued
-// request when the ring remains within its boundMax cap and the sandbox worker
-// gate is open.
+// request when the ring remains within its cap and the sandbox worker gate is
+// open.
 //
 // +checklocksexclude:c.mu
 func (c *ringWorkerCap) onDone(pool *workerPool) {
 	c.mu.Lock()
-	if !pool.isGateClosed() && len(c.queue) > 0 && (c.boundMax == 0 || c.running <= c.boundMax) {
-		next := c.queue[0]
-		c.queue[0] = nil
-		c.queue = c.queue[1:]
-		if len(c.queue) == 0 {
-			c.queue = nil
+	limit := c.effectiveMaxLocked()
+	if !pool.isGateClosed() && (limit == 0 || c.running <= limit) {
+		if next := c.popLiveLocked(); next != nil {
+			c.mu.Unlock()
+			pool.submit(next)
+			return
 		}
-		c.mu.Unlock()
-		pool.submit(next)
-		return
 	}
 	if c.running > 0 {
 		c.running--
@@ -114,22 +146,21 @@ func (c *ringWorkerCap) addRestoredQueued(n int) {
 	c.mu.Unlock()
 }
 
-// drainReady dispatches queued per-ring requests up to boundMax after the
-// sandbox worker dispatch gate reopens.
+// drainReady dispatches queued per-ring requests up to the active cap after
+// the sandbox worker dispatch gate reopens.
 //
 // +checklocksexclude:c.mu
 func (c *ringWorkerCap) drainReady(pool *workerPool) {
 	c.mu.Lock()
+	limit := c.effectiveMaxLocked()
 	var ready []*Request
-	for len(c.queue) > 0 && (c.boundMax == 0 || c.running < c.boundMax) {
-		req := c.queue[0]
-		c.queue[0] = nil
-		c.queue = c.queue[1:]
+	for limit == 0 || c.running < limit {
+		req := c.popLiveLocked()
+		if req == nil {
+			break
+		}
 		c.running++
 		ready = append(ready, req)
-	}
-	if len(c.queue) == 0 {
-		c.queue = nil
 	}
 	c.mu.Unlock()
 	for _, req := range ready {
@@ -142,7 +173,7 @@ func (c *ringWorkerCap) drainReady(pool *workerPool) {
 // and returns queued requests newly eligible to start on the sandbox workerPool.
 //
 // +checklocksexclude:c.mu
-func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int) []*Request {
+func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int, pool *workerPool) []*Request {
 	if sandboxMax <= 0 {
 		sandboxMax = DefaultLimits().MaxWorkers
 	}
@@ -168,15 +199,16 @@ func (c *ringWorkerCap) update(vals *[2]uint32, sandboxMax int) []*Request {
 	vals[linux.IO_WQ_UNBOUND] = uint32(prevUnbound)
 
 	var ready []*Request
-	for len(c.queue) > 0 && (c.boundMax == 0 || c.running < c.boundMax) {
-		req := c.queue[0]
-		c.queue[0] = nil
-		c.queue = c.queue[1:]
-		c.running++
-		ready = append(ready, req)
-	}
-	if len(c.queue) == 0 {
-		c.queue = nil
+	limit := c.effectiveMaxLocked()
+	if !pool.isGateClosed() {
+		for limit == 0 || c.running < limit {
+			req := c.popLiveLocked()
+			if req == nil {
+				break
+			}
+			c.running++
+			ready = append(ready, req)
+		}
 	}
 	c.mu.Unlock()
 	return ready
@@ -224,8 +256,11 @@ func validateCPUMask(raw []byte, onlineCPUs uint) ([]byte, error) {
 //
 // +checklocksexclude:r.submitMu
 func (r *Ring) registerIOWQAff(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || arg == 0 || nrArgs == 0 {
+	if t == nil || nrArgs == 0 {
 		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
 	}
 	online := r.onlineCPUs()
 	needBytes := (online + 7) / 8
@@ -263,8 +298,11 @@ func (r *Ring) unregisterIOWQAff(_ *kernel.Task, arg hostarch.Addr, nrArgs uint3
 //
 // +checklocksexclude:r.workerCap.mu
 func (r *Ring) registerIOWQMaxWorkers(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || arg == 0 || nrArgs != 2 {
+	if t == nil || nrArgs != 2 {
 		return 0, linuxerr.EINVAL
+	}
+	if arg == 0 {
+		return 0, linuxerr.EFAULT
 	}
 
 	var buf [8]byte
@@ -280,8 +318,8 @@ func (r *Ring) registerIOWQMaxWorkers(t *kernel.Task, arg hostarch.Addr, nrArgs 
 	}
 
 	sandboxMax := r.registry.maxWorkersLimit()
-	ready := r.workerCap.update(&vals, sandboxMax)
 	pool := r.registry.workers
+	ready := r.workerCap.update(&vals, sandboxMax, pool)
 	for _, req := range ready {
 		pool.submit(req)
 	}

@@ -2,6 +2,8 @@
 package iouring
 
 import (
+	"context"
+	"runtime"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
@@ -69,6 +71,26 @@ func mintsByLiteralResult() {
 
 func acceptsMinter(mint func() blocker) { // want `blocker named outside Shutdown`
 	waitIdle(mint())
+}
+
+func mintsViaGeneric[T any](f func(T)) {
+	var zero T
+	f(zero)
+}
+
+func genericBlockerBypass() {
+	mintsViaGeneric(waitIdle) // want `blocker-taking function waitIdle escaped as a value outside Shutdown`
+}
+
+func funcLitBlockerBypass() {
+	_ = func(b blocker) { // want `blocker named outside Shutdown`
+		waitIdle(b)
+	}
+}
+
+func stdlibCallbackBypasses(ctx context.Context, p *int) {
+	context.AfterFunc(ctx, bareGo)         // want `reference to context.AfterFunc`
+	runtime.SetFinalizer(p, func(*int) {}) // want `reference to runtime.SetFinalizer`
 }
 
 func nestedGo() {

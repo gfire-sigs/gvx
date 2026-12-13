@@ -70,6 +70,7 @@ func (r *Ring) registerEventFD(t *kernel.Task, arg hostarch.Addr, nrArgs uint32,
 	r.mu.Unlock()
 	r.eventFDFile = file
 	r.eventFD = efd
+	r.eventFDHostBacked.Store(efd.IsHostBacked())
 	r.eventFDAtomic.Store(efd)
 	r.eventFDAsync = async
 	r.tableMu.Unlock()
@@ -89,6 +90,7 @@ func (r *Ring) unregisterEventFD(t *kernel.Task, arg hostarch.Addr, nrArgs uint3
 	r.eventFDFile = nil
 	r.eventFD = nil
 	r.eventFDAtomic.Store(nil)
+	r.eventFDHostBacked.Store(false)
 	r.eventFDAsync = false
 	r.tableMu.Unlock()
 	r.submitMu.Unlock()
@@ -109,6 +111,7 @@ func (r *Ring) clearEventFD(ctx context.Context) {
 	r.eventFDFile = nil
 	r.eventFD = nil
 	r.eventFDAtomic.Store(nil)
+	r.eventFDHostBacked.Store(false)
 	r.eventFDAsync = false
 	r.tableMu.Unlock()
 
@@ -160,17 +163,49 @@ func (r *Ring) flushEventFDSignal(ctx context.Context, async bool) {
 		file.DecRef(ctx)
 	}()
 
+	if efd.IsHostBacked() {
+		r.eventFDHostBacked.Store(true)
+	}
 	_ = efd.SignalWithMask(1, eventUringWake)
+}
+
+// scheduleEventFDFlush offloads flushEventFDSignal onto laneCont so callers
+// holding ktime.SampledTimer.mu (NotifyTimer) never acquire r.tableMu, waiter
+// queue locks, or call file.DecRef synchronously.
+func (r *Ring) scheduleEventFDFlush(ctx context.Context) {
+	if r == nil || r.eventFDAtomic.Load() == nil || r.registry == nil {
+		return
+	}
+	if !r.vfsfd.TryIncRef() {
+		return
+	}
+	sctx := supervisorContext(r.k)
+	if sctx == nil {
+		sctx = ctx
+	}
+	if sctx == nil {
+		sctx = context.Background()
+	}
+	r.registry.submitCont(func() {
+		defer func() {
+			if !r.vfsfd.TryDecRefNotLast() {
+				r.registry.submitDrop(sctx, func(dctx context.Context) {
+					r.vfsfd.DecRef(dctx)
+				})
+			}
+		}()
+		r.flushEventFDSignal(sctx, true)
+	})
 }
 
 // signalEventFDForTaskWork signals the registered eventfd when DEFER_TASKRUN
 // or COOP_TASKRUN task work is pending, outside all engine locks. It obeys
-// IORING_CQ_EVENTFD_DISABLED and reports whether an eventfd was signaled.
+// IORING_CQ_EVENTFD_DISABLED.
 //
 // +checklocksexclude:r.tableMu
-func (r *Ring) signalEventFDForTaskWork(ctx context.Context) bool {
+func (r *Ring) signalEventFDForTaskWork(ctx context.Context) {
 	if r.mem.loadCQFlags()&linux.IORING_CQ_EVENTFD_DISABLED != 0 {
-		return false
+		return
 	}
 
 	r.tableMu.RLock()
@@ -178,7 +213,7 @@ func (r *Ring) signalEventFDForTaskWork(ctx context.Context) bool {
 	efd := r.eventFD
 	if file == nil || efd == nil {
 		r.tableMu.RUnlock()
-		return false
+		return
 	}
 	file.IncRef()
 	r.tableMu.RUnlock()
@@ -189,6 +224,8 @@ func (r *Ring) signalEventFDForTaskWork(ctx context.Context) bool {
 		file.DecRef(ctx)
 	}()
 
+	if efd.IsHostBacked() {
+		r.eventFDHostBacked.Store(true)
+	}
 	_ = efd.SignalWithMask(1, eventUringWake)
-	return true
 }

@@ -399,6 +399,9 @@ linux-only pkg/sentry/fsimpl/gofer/
 seam pkg/sentry/inet/inet.go
 seam pkg/sentry/inet/inet_state_autogen.go
 seam pkg/sentry/inet/namespace.go
+# Content seam: NewSCMRights rejects file descriptions that opt out of SCM_RIGHTS
+# (such as io_uring rings, which cannot participate in uncollected AF_UNIX reference cycles).
+seam pkg/sentry/socket/control/control.go
 seam pkg/sentry/socket/hostinet/netlink.go
 seam pkg/syserr/netstack.go
 # network.Endpoint also counts inline local UDP port rejections over IPv4 for PortForwarder reprobing
