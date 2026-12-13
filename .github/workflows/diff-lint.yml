@@ -116,15 +116,16 @@ jobs:
           gh attestation verify "${asset}" \
             --repo gosuda/gglint \
             --signer-workflow gosuda/gglint/.github/workflows/release.yml
-          tar_entry=$(tar -tzvf "${asset}" gglint)
+          member="gglint-${VER}-linux-amd64/gglint"
+          tar_entry=$(tar -tzvf "${asset}" "${member}")
           if [[ "$tar_entry" != -* ]]; then
             echo "refusing non-regular tar member for gglint: $tar_entry" >&2
             exit 1
           fi
           mkdir -p "${RUNNER_TEMP}/ext-linters/gglint"
-          tar -xzf "${asset}" --no-same-owner --no-same-permissions -C "${RUNNER_TEMP}/ext-linters/gglint" gglint
           bin="${RUNNER_TEMP}/ext-linters/gglint/gglint"
-          test -f "$bin" && test ! -L "$bin"
+          tar -xOzf "${asset}" "${member}" > "$bin"
+          test -f "$bin" && test ! -L "$bin" && test -s "$bin"
           chmod 0755 "$bin"
 
       - name: Download and verify sloplint (bound SHA-256 + SLSA attestation + regular-file check)
@@ -150,15 +151,16 @@ jobs:
           gh attestation verify "${asset}" \
             --repo gosuda/sloplint \
             --signer-workflow gosuda/sloplint/.github/workflows/release.yml
-          tar_entry=$(tar -tzvf "${asset}" sloplint)
+          member="sloplint"
+          tar_entry=$(tar -tzvf "${asset}" "${member}")
           if [[ "$tar_entry" != -* ]]; then
             echo "refusing non-regular tar member for sloplint: $tar_entry" >&2
             exit 1
           fi
           mkdir -p "${RUNNER_TEMP}/ext-linters/sloplint"
-          tar -xzf "${asset}" --no-same-owner --no-same-permissions -C "${RUNNER_TEMP}/ext-linters/sloplint" sloplint
           bin="${RUNNER_TEMP}/ext-linters/sloplint/sloplint"
-          test -f "$bin" && test ! -L "$bin"
+          tar -xOzf "${asset}" "${member}" > "$bin"
+          test -f "$bin" && test ! -L "$bin" && test -s "$bin"
           chmod 0755 "$bin"
 
       - name: Run diff-scoped gglint and sloplint (gvx-owned added lines/functions only)
