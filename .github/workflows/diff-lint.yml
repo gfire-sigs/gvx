@@ -38,7 +38,6 @@ permissions:
 
 env:
   GOFLAGS: -mod=readonly
-  EXT_LINTER_DIR: ${{ runner.temp }}/ext-linters
 
 jobs:
   diff-lint:
@@ -82,14 +81,14 @@ jobs:
         id: cache-gglint
         uses: actions/cache@v6
         with:
-          path: ${{ env.EXT_LINTER_DIR }}/gglint
+          path: ${{ runner.temp }}/ext-linters/gglint
           key: ext-linter-gglint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.gglint }}
 
       - name: Cache isolated sloplint binary
         id: cache-sloplint
         uses: actions/cache@v6
         with:
-          path: ${{ env.EXT_LINTER_DIR }}/sloplint
+          path: ${{ runner.temp }}/ext-linters/sloplint
           key: ext-linter-sloplint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.sloplint }}
 
       - name: Download and verify gglint (bound SHA-256 + SLSA attestation + regular-file check)
@@ -118,9 +117,9 @@ jobs:
             echo "refusing non-regular tar member for gglint: $tar_entry" >&2
             exit 1
           fi
-          mkdir -p "${EXT_LINTER_DIR}/gglint"
-          tar -xzf "${asset}" --no-same-owner --no-same-permissions -C "${EXT_LINTER_DIR}/gglint" gglint
-          bin="${EXT_LINTER_DIR}/gglint/gglint"
+          mkdir -p "${RUNNER_TEMP}/ext-linters/gglint"
+          tar -xzf "${asset}" --no-same-owner --no-same-permissions -C "${RUNNER_TEMP}/ext-linters/gglint" gglint
+          bin="${RUNNER_TEMP}/ext-linters/gglint/gglint"
           test -f "$bin" && test ! -L "$bin"
           chmod 0755 "$bin"
 
@@ -150,9 +149,9 @@ jobs:
             echo "refusing non-regular tar member for sloplint: $tar_entry" >&2
             exit 1
           fi
-          mkdir -p "${EXT_LINTER_DIR}/sloplint"
-          tar -xzf "${asset}" --no-same-owner --no-same-permissions -C "${EXT_LINTER_DIR}/sloplint" sloplint
-          bin="${EXT_LINTER_DIR}/sloplint/sloplint"
+          mkdir -p "${RUNNER_TEMP}/ext-linters/sloplint"
+          tar -xzf "${asset}" --no-same-owner --no-same-permissions -C "${RUNNER_TEMP}/ext-linters/sloplint" sloplint
+          bin="${RUNNER_TEMP}/ext-linters/sloplint/sloplint"
           test -f "$bin" && test ! -L "$bin"
           chmod 0755 "$bin"
 
@@ -177,8 +176,8 @@ jobs:
             -base "$base_rev" \
             -head HEAD \
             -mask tools/upstream/file_mask.txt \
-            -gglint "${EXT_LINTER_DIR}/gglint/gglint" \
-            -sloplint "${EXT_LINTER_DIR}/sloplint/sloplint" \
+            -gglint "${RUNNER_TEMP}/ext-linters/gglint/gglint" \
+            -sloplint "${RUNNER_TEMP}/ext-linters/sloplint/sloplint" \
             -sloplint-fail-on major
 
       - name: Verify checkout remained strictly read-only
