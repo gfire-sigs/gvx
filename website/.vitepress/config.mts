@@ -271,6 +271,7 @@ export default defineConfig({
       {
         text: 'Project',
         items: [
+          { text: 'Community Ecosystem', link: '/docs/ecosystem' },
           { text: 'Security Policy', link: '/security' },
           { text: 'Contributing', link: '/contributing' },
           { text: 'Changelog', link: '/changelog' },

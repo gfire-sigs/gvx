@@ -97,9 +97,16 @@ gh attestation verify "${ARCHIVE}" \
 
 </details>
 
-### Desktop GUI (Community)
+### Community Ecosystem
 
-For a graphical interface on macOS or Windows, see [GVX Desktop](https://github.com/ironpark/gvx-desktop), an independently maintained community desktop app built on `gvx`.
+Independent open-source projects build desktop apps, CLI wrappers, AI agent sandboxes, and build tools on `gvx` (see [`docs/ecosystem.md`](docs/ecosystem.md) for details and submission steps):
+
+| Project | Category | Summary |
+| :--- | :--- | :--- |
+| [GVX Desktop](https://github.com/ironpark/gvx-desktop) | Desktop GUI | Graphical container manager for macOS and Windows without a VM |
+| [ashore](https://github.com/iwanhae/ashore) | CLI Wrapper | Lightweight Docker-style container workflow on macOS |
+| [dalimbot](https://github.com/gosuda/dalimbot) | AI Agent Sandbox | Self-hosted Go platform running isolated Linux desktop workers per agent |
+| [go-exiftool-wasm](https://github.com/lbe/go-exiftool-wasm) | Build Tooling | Isolated sandbox runner for `zeroperl-update` asset builds |
 
 ## Quick Start
 
