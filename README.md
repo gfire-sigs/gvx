@@ -1,4 +1,8 @@
+<div align="center">
+
 # gvx
+
+**Linux containers without a Linux VM.**
 
 Run unmodified Linux containers and ELF64 binaries inside one unprivileged process on macOS, Windows, Linux, and Android.
 
@@ -8,26 +12,51 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 [![Docs](https://img.shields.io/badge/docs-gvx.gfire.dev-blue?style=flat)](https://gvx.gfire.dev/)
 [![License](https://img.shields.io/github/license/gfire-sigs/gvx?style=flat)](LICENSE)
 
-`gvx` runs guest code directly on the host CPU while a memory-safe Go kernel derived from [gVisor](https://github.com/google/gvisor) serves Linux system calls. Unlike Docker Desktop, Lima, or WSL2, it boots no Linux virtual machine, installs no kernel driver, and runs no background daemon.
+[Quick Start](#quick-start) · [Why gvx](#why-gvx) · [Ecosystem](#community-ecosystem) · [Install](#install) · [Embed in Go](#embed-in-go) · [Docs](https://gvx.gfire.dev/)
+
+</div>
+
+---
 
 ```sh
+# Run an unmodified Alpine container with no VM, root, or daemon
 rungvx run alpine:3.20 uname -a
 # Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 aarch64 Linux
 ```
 
-## Install
+## Why `gvx`?
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/gfire-sigs/gvx/releases) (clear macOS quarantine with `xattr -d com.apple.quarantine ./rungvx`), or install with Go 1.27.5+:
+`gvx` runs guest instructions directly on the host CPU while a memory-safe Go kernel derived from [gVisor](https://github.com/google/gvisor) serves Linux system calls.
 
-> [!IMPORTANT]
-> On macOS, sign binaries built with `go install` or `go build` using [`entitlements.plist`](entitlements.plist) so `Hypervisor.framework` can create a VM:
-> `curl -fsSLO https://raw.githubusercontent.com/gfire-sigs/gvx/main/entitlements.plist && codesign --sign - --entitlements entitlements.plist --force "$(go env GOPATH)/bin/rungvx"`
+| | `gvx` | Docker Desktop / Lima / WSL2 |
+| :--- | :--- | :--- |
+| **Linux VM** | None (one sandbox process) | Persistent guest VM |
+| **Background Daemon** | None (exits when workload finishes) | Required |
+| **Root / Kernel Driver** | None (standard user account) | Initial VM or helper setup |
+| **Host Targets** | macOS (`arm64`), Windows (`amd64`, `arm64`), Linux, Android | Desktop and server hosts |
 
-```sh
-CGO_ENABLED=0 go install z.gfire.dev/gvx/cmd/rungvx@latest
+```mermaid
+flowchart LR
+    caller["CLI (rungvx) / Go SDK (pkg/gvx)"] -->|"Pre-open handles & lock down process"| engine["Host Engine (HVF / WHPX / KVM / systrap)"]
+    engine <-->|"Syscalls & 4 KiB page faults"| sentry["Pure-Go gVisor Sentry"]
+    sentry -->|"EROFS, ext4lite, os.Root, Netstack"| workload["Linux ELF64 / OCI / dind / k3s"]
 ```
 
-See [`docs/install.md`](docs/install.md) for OS download scripts, platform requirements, and checksum or attestation verification.
+- **Driverless storage and networking**: Streams OCI layers into cached EROFS images, persists volumes in `.ext4` files, and routes traffic via L4 NAT or user-space WireGuard (`-net=wg`).
+- **Continuous upstream tracking**: Syncs weekly with `google/gvisor` under an audited `< 5.0%` diff budget.
+
+> **Known limits**: Guest binaries must match the host CPU architecture (`darwin/amd64` Intel Macs are unsupported). Loadable kernel modules, eBPF, `io_uring`, and `nftables` are unsupported. See [`docs/comparison.md`](docs/comparison.md) and [`docs/compatibility.md`](docs/compatibility.md).
+
+## Community Ecosystem
+
+Looking for a Docker Desktop replacement or GUI? Start with an independent open-source app built on `gvx`, or see [`docs/ecosystem.md`](docs/ecosystem.md) to add your project:
+
+| Project | Category | Summary |
+| :--- | :--- | :--- |
+| [GVX Desktop](https://github.com/ironpark/gvx-desktop) | Desktop GUI | Graphical container and `k3s` manager for macOS and Windows without a VM |
+| [ashore](https://github.com/iwanhae/ashore) | Docker Engine | Drop-in Docker Engine replacement on macOS running `dockerd` in `gvx` |
+| [dalimbot](https://github.com/gosuda/dalimbot) | AI Agent Sandbox | Self-hosted Go platform running isolated Linux desktop workers per agent |
+| [go-exiftool-wasm](https://github.com/lbe/go-exiftool-wasm) | Build Tooling | Isolated sandbox runner for `zeroperl-update` asset builds |
 
 ## Quick Start
 
@@ -45,16 +74,21 @@ rungvx run -S ./ctrl.sock -checkpoint-dir ./snap alpine:3.20 sh -c "sleep 300"
 # rungvx restore -checkpoint-dir ./snap
 ```
 
-For full orchestration workflows, see the [Docker Engine (`docker:dind`)](docs/recipes/docker-engine.md) and [Kubernetes (`k3s`)](docs/recipes/kubernetes.md) recipes.
+For full cluster workflows, see the [Docker Engine (`docker:dind`)](docs/recipes/docker-engine.md) and [Kubernetes (`k3s`)](docs/recipes/kubernetes.md) recipes.
 
-## Why `gvx`?
+## Install
 
-- **One unprivileged process**: Confines each sandbox before guest entry using macOS Seatbelt, Windows Restricted Tokens and Job Objects, or Linux Landlock and `seccomp`.
-- **Native hypervisors and `systrap`**: Executes guest code via `hvf` (Apple Silicon), `whpx` (Windows), `kvm` (4 KiB Linux), or `systrap` (Linux, Android, and opt-in Windows).
-- **Driverless storage and networking**: Streams OCI layers into cached EROFS images, persists volumes in single-file `.ext4` images, and routes traffic via L4 NAT or user-space WireGuard (`-net=wg`).
-- **Continuous upstream tracking**: Syncs with weekly `google/gvisor` releases under an audited `< 5.0%` diff budget.
+Download a prebuilt binary from [GitHub Releases](https://github.com/gfire-sigs/gvx/releases) (clear macOS quarantine with `xattr -d com.apple.quarantine ./rungvx`), or install with Go 1.27.5+:
 
-**Known limits**: Guest binaries must match the host CPU architecture (`darwin/amd64` Intel Macs are unsupported). Loadable kernel modules, eBPF, `io_uring`, and `nftables` are unsupported. See [`docs/comparison.md`](docs/comparison.md) for runtime tradeoffs and [`docs/compatibility.md`](docs/compatibility.md) for verified workloads.
+> [!IMPORTANT]
+> On macOS, sign binaries built with `go install` or `go build` using [`entitlements.plist`](entitlements.plist) so `Hypervisor.framework` can create a VM:
+> `curl -fsSLO https://raw.githubusercontent.com/gfire-sigs/gvx/main/entitlements.plist && codesign --sign - --entitlements entitlements.plist --force "$(go env GOPATH)/bin/rungvx"`
+
+```sh
+CGO_ENABLED=0 go install z.gfire.dev/gvx/cmd/rungvx@latest
+```
+
+See [`docs/install.md`](docs/install.md) for OS download scripts, platform requirements, and checksum or attestation verification.
 
 ## Embed in Go
 
@@ -80,18 +114,7 @@ defer sb.Close()
 exitCode, err := sb.Run(ctx)
 ```
 
-See [`docs/components/sandbox.md`](docs/components/sandbox.md) for the full lifecycle API and [`docs/install.md`](docs/install.md#install-with-go) for macOS code signing.
-
-## Community Ecosystem
-
-Independent open-source projects build desktop apps, Docker replacements, AI agent sandboxes, and build tools on `gvx` (see [`docs/ecosystem.md`](docs/ecosystem.md) to add your project):
-
-| Project | Category | Summary |
-| :--- | :--- | :--- |
-| [GVX Desktop](https://github.com/ironpark/gvx-desktop) | Desktop GUI | Graphical container manager for macOS and Windows without a VM |
-| [ashore](https://github.com/iwanhae/ashore) | Docker Engine | Drop-in Docker Engine replacement on macOS running `dockerd` in `gvx` |
-| [dalimbot](https://github.com/gosuda/dalimbot) | AI Agent Sandbox | Self-hosted Go platform running isolated Linux desktop workers per agent |
-| [go-exiftool-wasm](https://github.com/lbe/go-exiftool-wasm) | Build Tooling | Isolated sandbox runner for `zeroperl-update` asset builds |
+See [`docs/components/sandbox.md`](docs/components/sandbox.md) for the full lifecycle API.
 
 ## Documentation
 
