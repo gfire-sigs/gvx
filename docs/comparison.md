@@ -31,7 +31,7 @@ Choose `gvx` when you need per-process container isolation without a background 
 
 Choose Docker Desktop, Lima, or OrbStack when your workload requires a full Linux kernel or foreign CPU emulation.
 
-- **Cross-architecture containers**: `gvx` requires the guest CPU architecture to match the host CPU; VM runtimes run `linux/amd64` images on Apple Silicon via Rosetta or QEMU. (On ARM64 hosts, Box64 can run `linux/amd64` user-space programs inside `gvx`; see [`recipes/box64-amd64.md`](recipes/box64-amd64.md).)
+- **Cross-architecture containers**: `gvx` requires the guest CPU architecture to match the host CPU; VM runtimes run `linux/amd64` images on Apple Silicon via Rosetta or QEMU. (On ARM64 hosts, Box64 or Blink can run `linux/amd64` user-space programs inside `gvx`; see [`recipes/box64-amd64.md`](recipes/box64-amd64.md) and [`recipes/blink-amd64.md`](recipes/blink-amd64.md).)
 - **Omitted Linux kernel interfaces**: `gvx` omits loadable kernel modules (`insmod`), eBPF, `io_uring`, `nftables`, and IPVS; see [`compatibility.md`](compatibility.md).
 - **Native Docker CLI parity**: `rungvx` omits `-d`, `ps`, `compose`, and `docker build` directly; running those workflows in `gvx` requires `docker:dind` ([`recipes/docker-engine.md`](recipes/docker-engine.md)).
 

@@ -58,6 +58,7 @@ Run `docker:dind` or `k3s` locally with no Docker Desktop, WSL2, or root privile
 - [Run a Kubernetes (`k3s`) cluster](/docs/recipes/kubernetes)
 - [Create pre-warmed snapshot container images](/docs/recipes/snapshot-image)
 - [Run `linux/amd64` images on ARM64 with Box64](/docs/recipes/box64-amd64)
+- [Run `linux/amd64` programs on ARM64 with Blink](/docs/recipes/blink-amd64)
 
 ## Supported Hosts
 

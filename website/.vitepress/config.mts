@@ -243,6 +243,7 @@ export default defineConfig({
           { text: 'Kubernetes (k3s)', link: '/docs/recipes/kubernetes' },
           { text: 'Snapshot Images', link: '/docs/recipes/snapshot-image' },
           { text: 'Box64 (amd64 on ARM64)', link: '/docs/recipes/box64-amd64' },
+          { text: 'Blink (amd64 on ARM64)', link: '/docs/recipes/blink-amd64' },
         ],
       },
       {
