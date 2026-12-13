@@ -187,11 +187,13 @@ func createKernelMemoryFile(maxLoadBytes uint64, sharedSection bool) (*pgalloc.M
 	// A sandbox counts its own memory. The global usage.MemoryAccounting sums
 	// every kernel of the process, and the memory cgroup IDs of two kernels
 	// overlap.
-	mf, err := pgalloc.NewMemoryFile(memFile, pgalloc.MemoryFileOpts{
+	opts := pgalloc.MemoryFileOpts{
 		Accounting:    usage.NewMemoryLocked(),
 		MaxLoadBytes:  maxLoadBytes,
 		SharedSection: sharedSection,
-	})
+	}
+	log.Infof("gvx: memory file huge pages %s", hugepageOpts(os.Getenv(HugepagesEnv), readHostTHP(), &opts))
+	mf, err := pgalloc.NewMemoryFile(memFile, opts)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("gvx: init pgalloc.MemoryFile: %w", err), memFile.Close())
 	}
