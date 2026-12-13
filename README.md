@@ -104,7 +104,7 @@ Independent open-source projects build desktop apps, CLI wrappers, AI agent sand
 | Project | Category | Summary |
 | :--- | :--- | :--- |
 | [GVX Desktop](https://github.com/ironpark/gvx-desktop) | Desktop GUI | Graphical container manager for macOS and Windows without a VM |
-| [ashore](https://github.com/iwanhae/ashore) | CLI Wrapper | Lightweight Docker-style container workflow on macOS |
+| [ashore](https://github.com/iwanhae/ashore) | Docker Engine | Drop-in Docker Engine replacement on macOS running `dockerd` in `gvx` |
 | [dalimbot](https://github.com/gosuda/dalimbot) | AI Agent Sandbox | Self-hosted Go platform running isolated Linux desktop workers per agent |
 | [go-exiftool-wasm](https://github.com/lbe/go-exiftool-wasm) | Build Tooling | Isolated sandbox runner for `zeroperl-update` asset builds |
 

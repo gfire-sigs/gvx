@@ -9,7 +9,7 @@ These active projects embed `pkg/gvx` or wrap `rungvx` in their main execution p
 | Project | Category | Integration | Summary |
 | :--- | :--- | :--- | :--- |
 | [GVX Desktop](https://github.com/ironpark/gvx-desktop) | Desktop GUI | Embeds `z.gfire.dev/gvx` | Graphical container manager for macOS and Windows without a background VM. |
-| [ashore](https://github.com/iwanhae/ashore) | CLI Wrapper | Embeds `pkg/gvx` | Lightweight Docker-style container workflow on macOS powered by `gvx`. |
+| [ashore](https://github.com/iwanhae/ashore) | Docker Engine | Embeds `pkg/gvx` | Drop-in Docker Engine replacement on macOS running `dockerd` in `gvx` with a menu bar app. |
 | [dalimbot](https://github.com/gosuda/dalimbot) | AI Agent Sandbox | Embeds `pkg/gvx` | Self-hosted Go agent platform giving each AI agent an isolated Linux desktop worker. |
 | [go-exiftool-wasm](https://github.com/lbe/go-exiftool-wasm) | Build Tooling | Embeds `pkg/gvx` | Uses `gvx` as an isolated sandbox runner during `zeroperl-update` asset builds. |
 
