@@ -92,3 +92,37 @@ func TestSQPollReleaseOnLanePinQueuesCreatorRefs(t *testing.T) {
 	}
 	unblock()
 }
+
+// TestSQPollDoneHappensAfterTeardownRefDrop verifies that closing sp.done
+// happens-after the poller drops its teardown reference, so a waiter woken by
+// <-done immediately observes only the base ring reference remaining.
+func TestSQPollDoneHappensAfterTeardownRefDrop(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "sqpoll-done-teardown-order")
+	for i := range 32 {
+		params := linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL, SqThreadIdle: 1}
+		fd, err := New(ctx, 4, &params)
+		if err != nil {
+			t.Fatalf("iter %d: New(SQPOLL): %v", i, err)
+		}
+		ring, _ := FromFile(fd)
+		sp := ring.sqPoll
+		sp.mu.Lock()
+		done := sp.done
+		sp.mu.Unlock()
+		ring.stopSQPollNoWait()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			fd.DecRef(ctx)
+			t.Fatalf("iter %d: poller did not exit after stop", i)
+		}
+		if got := ring.teardownRefs.Load(); got != 1 {
+			fd.DecRef(ctx)
+			t.Fatalf("iter %d: teardownRefs immediately after <-done = %d, want 1", i, got)
+		}
+		fd.DecRef(ctx)
+		if stats := SandboxStats(k); stats.Rings != 0 || stats.SQPollRings != 0 {
+			t.Fatalf("iter %d: ring did not release inline after <-done: stats=%+v", i, stats)
+		}
+	}
+}

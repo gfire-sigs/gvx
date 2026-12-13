@@ -1024,6 +1024,10 @@ func (r *Ring) waitTaskWorkNotifyIdleUntil(ctx context.Context, deadline time.Ti
 // +checklocksexclude:r.taskrunMu
 func (r *Ring) runTaskWorkNotify() {
 	defer func() {
+		// Drop the notifier's teardown reference before clearing notifyActive
+		// and closing notifyIdleCh so any waiter observing idle state also
+		// observes teardownRefs already decremented.
+		r.decTeardownRef()
 		r.taskrunMu.Lock()
 		r.notifyActive--
 		if r.notifyActive == 0 && r.notifyIdleCh != nil {
@@ -1031,7 +1035,6 @@ func (r *Ring) runTaskWorkNotify() {
 			r.notifyIdleCh = nil
 		}
 		r.taskrunMu.Unlock()
-		r.decTeardownRef()
 	}()
 	ctx := gvisorctx.Background()
 	if r.k != nil {

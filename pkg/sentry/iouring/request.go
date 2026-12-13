@@ -1168,8 +1168,8 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 
 	req.state.Store(reqDone)
 	if wasInList {
-		r.inflightWG.Done()
 		r.decTeardownRef()
+		r.inflightWG.Done()
 	}
 
 	if out != nil {

@@ -773,8 +773,8 @@ func (r *Ring) finishDisarmed(d disarmedLT, fromTimer bool) (droppedRefs, bool) 
 	}
 	lt.state.Store(reqDone)
 	if d.wasInList {
-		r.inflightWG.Done()
 		r.decTeardownRef()
+		r.inflightWG.Done()
 	}
 	return dropped, postedTag
 }
