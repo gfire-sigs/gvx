@@ -136,7 +136,7 @@ func hugepagePlatforms(t *testing.T) []PlatformType {
 	if systraptest.Available(t) {
 		ps = append(ps, PlatformSystrap)
 	}
-	if f, err := os.OpenFile(kvmDevice, os.O_RDWR, 0); err == nil {
+	if f, err := os.OpenFile(kvmDevice, os.O_RDWR, 0); err == nil && !raceDetectorEnabled {
 		f.Close()
 		ps = append(ps, PlatformKVM)
 	}
