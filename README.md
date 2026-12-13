@@ -12,7 +12,7 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 [![Docs](https://img.shields.io/badge/docs-gvx.gfire.dev-blue?style=flat)](https://gvx.gfire.dev/)
 [![License](https://img.shields.io/github/license/gfire-sigs/gvx?style=flat)](LICENSE)
 
-[Quick Start](#quick-start) · [Why gvx](#why-gvx) · [Ecosystem](#community-ecosystem) · [Install](#install) · [Embed in Go](#embed-in-go) · [Docs](https://gvx.gfire.dev/)
+[Quick Start](#quick-start) · [What is gvx](#what-is-gvx) · [Ecosystem](#community-ecosystem) · [Install](#install) · [Embed in Go](#embed-in-go) · [Docs](https://gvx.gfire.dev/)
 
 </div>
 
@@ -30,28 +30,14 @@ PS C:\> .\rungvx.exe run alpine:3.20 uname -a
 Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 Linux
 ```
 
-## Why `gvx`?
+## What is `gvx`?
 
-`gvx` runs guest instructions directly on the host CPU while a memory-safe Go kernel derived from [gVisor](https://github.com/google/gvisor) serves Linux system calls.
+`gvx` executes guest code directly on the host CPU while a memory-safe Go kernel derived from [gVisor](https://github.com/google/gvisor) serves Linux system calls. Unlike Docker Desktop, Lima, or WSL2, it boots no persistent Linux virtual machine, installs no kernel driver, and runs no background daemon.
 
-| | `gvx` | Docker Desktop / Lima / WSL2 |
-| :--- | :--- | :--- |
-| **Linux VM** | None (one sandbox process) | Persistent guest VM |
-| **Background Daemon** | None (exits when workload finishes) | Required |
-| **Root / Kernel Driver** | None (standard user account) | Initial VM or helper setup |
-| **Host Targets** | macOS (`arm64`), Windows (`amd64`, `arm64`), Linux, Android | Desktop and server hosts |
-
-```mermaid
-flowchart LR
-    caller["CLI (rungvx) / Go SDK (pkg/gvx)"] -->|"Pre-open handles & lock down process"| engine["Host Engine (HVF / WHPX / KVM / systrap)"]
-    engine <-->|"Syscalls & 4 KiB page faults"| sentry["Pure-Go gVisor Sentry"]
-    sentry -->|"EROFS, ext4lite, os.Root, Netstack"| workload["Linux ELF64 / OCI / dind / k3s"]
-```
-
-- **Driverless storage and networking**: Streams OCI layers into cached EROFS images, persists volumes in `.ext4` files, and routes traffic via L4 NAT or user-space WireGuard (`-net=wg`).
-- **Continuous upstream tracking**: Syncs weekly with `google/gvisor` under an audited `< 5.0%` diff budget.
-
-> **Known limits**: Guest binaries must match the host CPU architecture (`darwin/amd64` Intel Macs are unsupported). Loadable kernel modules, eBPF, `io_uring`, and `nftables` are unsupported. See [`docs/comparison.md`](docs/comparison.md) and [`docs/compatibility.md`](docs/compatibility.md).
+- **Standalone CLI (`rungvx`)**: Run OCI containers, unmodified `docker:dind`, and local `k3s` clusters on Apple Silicon macOS, Windows, Linux, and Android.
+- **Embeddable Go SDK (`pkg/gvx`)**: Execute untrusted Linux code in process with pure Go (`CGO_ENABLED=0`) and zero C dependencies in the root module.
+- **Pre-execution host lockdown**: Confines each sandbox process before guest entry via macOS Seatbelt, Windows Restricted Tokens and Job Objects, or Linux Landlock and `seccomp`.
+- **Continuous upstream tracking**: Syncs with weekly gVisor releases (`< 5.0%` audited diff) so Linux compatibility and security fixes arrive without a hard fork.
 
 ## Community Ecosystem
 
