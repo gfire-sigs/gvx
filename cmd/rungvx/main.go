@@ -13,6 +13,8 @@
 // limitations under the License.
 
 // Binary rungvx is the standalone pure-Go CLI runner for gvx.
+//
+// Documentation: https://gvx.gfire.dev/
 package main
 
 import (

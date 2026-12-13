@@ -5,6 +5,7 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 [![CI](https://github.com/gfire-sigs/gvx/actions/workflows/ci.yml/badge.svg)](https://github.com/gfire-sigs/gvx/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/gfire-sigs/gvx?style=flat)](https://github.com/gfire-sigs/gvx/releases)
 [![Go Reference](https://pkg.go.dev/badge/z.gfire.dev/gvx/pkg/gvx.svg)](https://pkg.go.dev/z.gfire.dev/gvx/pkg/gvx)
+[![Docs](https://img.shields.io/badge/docs-gvx.gfire.dev-blue?style=flat)](https://gvx.gfire.dev/)
 [![License](https://img.shields.io/github/license/gfire-sigs/gvx?style=flat)](LICENSE)
 
 `gvx` executes guest code directly on the host CPU while a memory-safe Go kernel derived from [gVisor](https://github.com/google/gvisor) serves Linux system calls. Unlike Docker Desktop, Lima, or WSL2, it boots no persistent Linux virtual machine, installs no kernel driver, and runs no background daemon.
@@ -258,6 +259,8 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 ```
 
 ## Documentation
+
+Read the hosted guides at [gvx.gfire.dev](https://gvx.gfire.dev/) or browse the repository files below.
 
 | User Guides | Architecture and Internals |
 | :--- | :--- |
