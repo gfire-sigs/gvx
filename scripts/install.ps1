@@ -3,10 +3,12 @@ $ErrorActionPreference = 'Stop'
 $Repo = 'gfire-sigs/gvx'
 $InstallDir = if ($env:INSTALL_DIR) { $env:INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'gvx\bin' }
 
-$Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-switch ($Arch.ToString()) {
-  'X64' { $Target = 'windows-amd64' }
-  'Arm64' { $Target = 'windows-arm64' }
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+$Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+switch ($Arch.ToUpperInvariant()) {
+  'AMD64' { $Target = 'windows-amd64' }
+  'ARM64' { $Target = 'windows-arm64' }
   default { throw "Unsupported Windows architecture: $Arch" }
 }
 
