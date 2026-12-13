@@ -196,6 +196,7 @@ func (c *fileData) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar ho
 		} else {
 			pendingErr = c.restorePendingLocked(writable)
 		}
+		c.invalidateStaleDirectLocked()
 		if c.mh != nil && (!writable || c.mhWritable) {
 			c.AddMappingLocked(ms, ar, offset, writable)
 			c.DataMu.Unlock()

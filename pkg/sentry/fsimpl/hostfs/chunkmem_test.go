@@ -73,6 +73,7 @@ func forEachChunkMode(t *testing.T, fn func(t *testing.T, e *env)) {
 }
 
 func TestChunkMemoryTranslationsSpanChunks(t *testing.T) {
+	useChunkCache(t)
 	mem := newTestChunkMemory(t)
 	e := newEnv(t)
 	e.ws.SetChunkMemory(mem)

@@ -30,6 +30,7 @@ import (
 	"z.gfire.dev/gvx/pkg/safemem"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/chunkcache"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/fsutilx"
+	"z.gfire.dev/gvx/pkg/sentry/fsutil"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -565,12 +566,18 @@ type fileData struct {
 	chunkcache.Cache `state:"nosave"`
 	ino              *inode
 
-	size              int64
-	mh                *hostHandle `state:"nosave"`
-	mhID              hostID      `state:"nosave"`
-	mhWritable        bool        `state:"nosave"`
-	pending           *hostHandle `state:"nosave"`
-	pendingWritable   bool        `state:"nosave"`
+	size       int64
+	mh         *hostHandle `state:"nosave"`
+	mhID       hostID      `state:"nosave"`
+	mhWritable bool        `state:"nosave"`
+	// direct is the host mapping file of a read-only activation when
+	// DirectMmap applies, else nil. Translate then maps the host file instead
+	// of chunks. directStale is set when direct was dropped and existing
+	// translations must be invalidated.
+	direct            *fsutil.MmapCachedFile `state:"nosave"`
+	directStale       bool                   `state:"nosave"`
+	pending           *hostHandle            `state:"nosave"`
+	pendingWritable   bool                   `state:"nosave"`
 	savedMappings     memmap.MappingSet
 	savedWritableMaps int
 
@@ -616,14 +623,19 @@ func (c *fileData) DropBackendLocked() {
 	}
 	c.mhID = hostID{}
 	c.mhWritable = false
+	c.releaseDirectLocked()
 }
 
 // attachHandle makes h the handle behind mapped pages. A writable handle
 // replaces a read-only one, because only a writable handle can write back.
 func (c *fileData) attachHandle(h *hostHandle, writable bool) error {
+	c.MapsMu.Lock()
+	defer c.MapsMu.Unlock()
 	c.DataMu.Lock()
 	defer c.DataMu.Unlock()
-	return c.attachLocked(h, writable)
+	err := c.attachLocked(h, writable)
+	c.invalidateStaleDirectLocked()
+	return err
 }
 
 // attachLocked is attachHandle for a caller that holds DataMu.
@@ -650,6 +662,7 @@ func (c *fileData) attachLocked(h *hostHandle, writable bool) error {
 	c.mhID = id
 	c.mhWritable = writable
 	c.Active.Store(true)
+	c.attachDirectLocked(h, writable, old == nil)
 	if old != nil {
 		_ = old.decRef()
 	}
