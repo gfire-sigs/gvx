@@ -18,6 +18,7 @@ These variables configure or trace a running sandbox.
 | :--- | :--- | :--- | :--- |
 | `GVX_DEBUG_LOG` | Any value prints the Sentry kernel log on stderr. `2` adds debug lines, including unresolved guest faults. | Off | `pkg/gvx/kernel_runner.go` |
 | `GVX_STRACE` | Any value traces guest Linux system calls and return values on stderr. | Off | `pkg/gvx/kernel_runner.go` |
+| `GVX_HUGEPAGES` | Linux: how the Sentry memory file uses host transparent huge pages. `auto` follows the host `shmem_enabled` and `defrag` settings as runsc does; `on` also requests them when `shmem_enabled` is `advise` and `defrag` is `madvise` or `defer+madvise`; `off` never requests them. | `auto` | `pkg/gvx/kernel_runner.go`, `pkg/gvx/hugepages.go` |
 | `GVX_SYSTRAP_TRACE` | Windows `systrap` trace level: `1` prints guest exception stops; `2` adds patched-trap stops and a 3 s stub state dump; `3` prints exception stops and dumps without patched traps; `4` adds 5 ms hot-PC sampling to `3`. | Off | `pkg/sentry/platform/systrap/debug_windows.go` |
 | `GVX_SYSTRAP_FASTPATH` | Windows `systrap`: `1` requires the fast path and fails `New` when its self-test fails; `0` disables the fast path. | Try the fast path and fall back to the debug path | `pkg/sentry/platform/systrap/fastpath_windows.go` |
 | `GVX_SYSTRAP_SPIN_US` | Windows `systrap` spin windows as `stub,sentry` in microseconds. An invalid value fails `New`. | `64,8` | `pkg/sentry/platform/systrap/spin_windows.go` |

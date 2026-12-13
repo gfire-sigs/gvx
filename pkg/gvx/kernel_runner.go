@@ -192,7 +192,7 @@ func createKernelMemoryFile(maxLoadBytes uint64, sharedSection bool) (*pgalloc.M
 		MaxLoadBytes:  maxLoadBytes,
 		SharedSection: sharedSection,
 	}
-	log.Infof("gvx: memory file huge pages %s", hugepageOpts(os.Getenv(HugepagesEnv), hostTHPSource(), &opts))
+	log.Infof("gvx: memory file huge pages %s", hugepageOpts(os.Getenv("GVX_HUGEPAGES"), hostTHPSource(), &opts))
 	mf, err := pgalloc.NewMemoryFile(memFile, opts)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("gvx: init pgalloc.MemoryFile: %w", err), memFile.Close())
