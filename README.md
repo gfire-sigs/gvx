@@ -166,3 +166,16 @@ Contributions are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for build, c
 ## License
 
 `gvx` is licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE)). It tracks the `go` branch of [google/gvisor](https://github.com/google/gvisor) pinned in [`UPSTREAM_COMMIT`](UPSTREAM_COMMIT). See [`pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt`](pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt) for third-party notices.
+
+<details>
+<summary>Third-party licenses</summary>
+
+| SPDX identifier | Third-party modules |
+| :--- | :--- |
+| `Apache-2.0` | `github.com/distribution/reference` v0.6.0, `github.com/google/btree` v1.1.2, `github.com/opencontainers/image-spec` v1.1.1 |
+| `Apache-2.0 AND BSD-3-Clause AND MIT` | `github.com/klauspost/compress` v1.20.5 |
+| `BSD-3-Clause` | `golang.org/x/arch` v0.32.0, `golang.org/x/crypto` v0.59.0, `golang.org/x/exp` v0.0.0-20250711185948-6ae5c78190dc, `golang.org/x/mod` v0.43.0, `golang.org/x/net` v0.63.0, `golang.org/x/sync` v0.25.0, `golang.org/x/sys` v0.50.0, `golang.org/x/text` v0.44.0, `golang.org/x/time` v0.15.0, `google.golang.org/protobuf` v1.36.11 |
+| `MIT` | `golang.zx2c4.com/wintun` v0.0.0-20230126152724-0fa3db229ce2, `golang.zx2c4.com/wireguard` v0.0.0-20261006164505-2631ce99a06f, `gopkg.in/yaml.v3` v3.0.1 |
+| `NOASSERTION` | `github.com/opencontainers/go-digest` v1.0.0 |
+
+</details>
