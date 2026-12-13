@@ -56,6 +56,9 @@ Run `docker:dind` or `k3s` locally with no Docker Desktop, WSL2, or root privile
 - [Run a Kubernetes (`k3s`) cluster](/docs/recipes/kubernetes)
 - [Create pre-warmed snapshot container images](/docs/recipes/snapshot-image)
 - [Run `linux/amd64` images on ARM64 with Box64](/docs/recipes/box64-amd64)
+- [Install `rungvx` and verify release checksums](/docs/install)
+- [Compare `gvx` with Docker Desktop, Lima, OrbStack, and `runsc`](/docs/comparison)
+- [Explore community projects built with `gvx`](/docs/ecosystem)
 
 ## Supported Hosts
 
