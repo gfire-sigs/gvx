@@ -58,8 +58,8 @@
     }
   },
   {
-    "timestamp": "2026-12-13T05:20:12Z",
-    "commit": "589a763c891264a600d78c33fc1c107c98e6896a",
+    "timestamp": "2026-12-13T10:15:57Z",
+    "commit": "c625c58e40fa583bccd7eb85e37a20c8a1f50ecd",
     "branch": "main",
     "os": "linux",
     "arch": "amd64",
@@ -67,57 +67,57 @@
     "failures": 0,
     "metrics": {
       "fork_exec_true": {
-        "median_ns_per_op": 546748,
-        "median_cpu_pct": 124.7,
+        "median_ns_per_op": 420895,
+        "median_cpu_pct": 124.8,
         "runs": 3
       },
       "fork_wait": {
-        "median_ns_per_op": 2155646,
-        "median_cpu_pct": 187,
+        "median_ns_per_op": 2602481,
+        "median_cpu_pct": 174.71,
         "runs": 3
       },
       "futex_pingpong": {
-        "median_ns_per_op": 5998,
-        "median_cpu_pct": 109.58,
+        "median_ns_per_op": 4482,
+        "median_cpu_pct": 104.73,
         "runs": 3
       },
       "getpid": {
-        "median_ns_per_op": 3712,
-        "median_cpu_pct": 105.19,
+        "median_ns_per_op": 2990,
+        "median_cpu_pct": 103.18,
         "runs": 3
       },
       "host_close": {
-        "median_ns_per_op": 25840,
+        "median_ns_per_op": 21608,
         "runs": 5
       },
       "host_new": {
-        "median_ns_per_op": 1436030,
+        "median_ns_per_op": 1402431,
         "runs": 5
       },
       "host_run_exit": {
-        "median_ns_per_op": 1161434,
+        "median_ns_per_op": 882455,
         "runs": 5
       },
       "open_close": {
-        "median_ns_per_op": 13041,
-        "median_cpu_pct": 115.65,
+        "median_ns_per_op": 9146,
+        "median_cpu_pct": 116.09,
         "runs": 3
       },
       "pipe_pingpong": {
-        "median_ns_per_op": 20348,
-        "median_cpu_pct": 109.93,
+        "median_ns_per_op": 13947,
+        "median_cpu_pct": 117.13,
         "runs": 3
       },
       "shm_sparse_idle": {
-        "median_ns_per_op": 2000392173,
-        "median_cpu_pct": 0.3,
+        "median_ns_per_op": 2000285727,
+        "median_cpu_pct": 0.23,
         "runs": 3
       }
     }
   },
   {
-    "timestamp": "2026-12-13T05:20:12Z",
-    "commit": "589a763c891264a600d78c33fc1c107c98e6896a",
+    "timestamp": "2026-12-13T10:15:57Z",
+    "commit": "c625c58e40fa583bccd7eb85e37a20c8a1f50ecd",
     "branch": "main",
     "os": "linux",
     "arch": "arm64",
@@ -125,57 +125,57 @@
     "failures": 0,
     "metrics": {
       "fork_exec_true": {
-        "median_ns_per_op": 703856,
-        "median_cpu_pct": 117.38,
+        "median_ns_per_op": 672990,
+        "median_cpu_pct": 116.65,
         "runs": 3
       },
       "fork_wait": {
-        "median_ns_per_op": 1889767,
-        "median_cpu_pct": 181.58,
+        "median_ns_per_op": 2022349,
+        "median_cpu_pct": 180.7,
         "runs": 3
       },
       "futex_pingpong": {
-        "median_ns_per_op": 5330,
-        "median_cpu_pct": 104.78,
+        "median_ns_per_op": 5135,
+        "median_cpu_pct": 104.02,
         "runs": 3
       },
       "getpid": {
-        "median_ns_per_op": 3173,
-        "median_cpu_pct": 102.12,
+        "median_ns_per_op": 3154,
+        "median_cpu_pct": 101.86,
         "runs": 3
       },
       "host_close": {
-        "median_ns_per_op": 47741,
+        "median_ns_per_op": 25686,
         "runs": 5
       },
       "host_new": {
-        "median_ns_per_op": 2073847,
+        "median_ns_per_op": 2327986,
         "runs": 5
       },
       "host_run_exit": {
-        "median_ns_per_op": 1060226,
+        "median_ns_per_op": 931692,
         "runs": 5
       },
       "open_close": {
-        "median_ns_per_op": 11105,
-        "median_cpu_pct": 112.32,
+        "median_ns_per_op": 10941,
+        "median_cpu_pct": 109.11,
         "runs": 3
       },
       "pipe_pingpong": {
-        "median_ns_per_op": 16876,
-        "median_cpu_pct": 114.19,
+        "median_ns_per_op": 16001,
+        "median_cpu_pct": 111.6,
         "runs": 3
       },
       "shm_sparse_idle": {
-        "median_ns_per_op": 2000198275,
-        "median_cpu_pct": 0.27,
+        "median_ns_per_op": 2001079107,
+        "median_cpu_pct": 0.28,
         "runs": 3
       }
     }
   },
   {
-    "timestamp": "2026-12-13T05:20:12Z",
-    "commit": "589a763c891264a600d78c33fc1c107c98e6896a",
+    "timestamp": "2026-12-13T10:15:57Z",
+    "commit": "c625c58e40fa583bccd7eb85e37a20c8a1f50ecd",
     "branch": "main",
     "os": "windows",
     "arch": "amd64",
@@ -183,57 +183,57 @@
     "failures": 0,
     "metrics": {
       "fork_exec_true": {
-        "median_ns_per_op": 4181384,
-        "median_cpu_pct": 72.48,
+        "median_ns_per_op": 6730396,
+        "median_cpu_pct": 84.86,
         "runs": 3
       },
       "fork_wait": {
-        "median_ns_per_op": 6484962,
-        "median_cpu_pct": 129.59,
+        "median_ns_per_op": 10154994,
+        "median_cpu_pct": 122.85,
         "runs": 3
       },
       "futex_pingpong": {
-        "median_ns_per_op": 31626,
-        "median_cpu_pct": 109.77,
+        "median_ns_per_op": 51088,
+        "median_cpu_pct": 109.36,
         "runs": 3
       },
       "getpid": {
-        "median_ns_per_op": 413,
-        "median_cpu_pct": 93.44,
+        "median_ns_per_op": 850,
+        "median_cpu_pct": 92.89,
         "runs": 3
       },
       "host_close": {
-        "median_ns_per_op": 13811000,
+        "median_ns_per_op": 19233000,
         "runs": 5
       },
       "host_new": {
-        "median_ns_per_op": 52162900,
+        "median_ns_per_op": 60600600,
         "runs": 5
       },
       "host_run_exit": {
-        "median_ns_per_op": 9553600,
+        "median_ns_per_op": 12346800,
         "runs": 5
       },
       "open_close": {
-        "median_ns_per_op": 2925,
-        "median_cpu_pct": 108.7,
+        "median_ns_per_op": 5902,
+        "median_cpu_pct": 111.38,
         "runs": 3
       },
       "pipe_pingpong": {
-        "median_ns_per_op": 34845,
-        "median_cpu_pct": 115.55,
+        "median_ns_per_op": 61561,
+        "median_cpu_pct": 111.48,
         "runs": 3
       },
       "shm_sparse_idle": {
-        "median_ns_per_op": 2001630141,
-        "median_cpu_pct": 1.55,
+        "median_ns_per_op": 2002247563,
+        "median_cpu_pct": 2.31,
         "runs": 3
       }
     }
   },
   {
-    "timestamp": "2026-12-13T05:20:12Z",
-    "commit": "589a763c891264a600d78c33fc1c107c98e6896a",
+    "timestamp": "2026-12-13T10:15:57Z",
+    "commit": "c625c58e40fa583bccd7eb85e37a20c8a1f50ecd",
     "branch": "main",
     "os": "windows",
     "arch": "amd64",
@@ -241,56 +241,57 @@
     "failures": 0,
     "metrics": {
       "fork_exec_true": {
-        "median_ns_per_op": 1025026,
-        "median_cpu_pct": 123.44,
+        "median_ns_per_op": 2494212,
+        "median_cpu_pct": 115.62,
         "runs": 3
       },
       "fork_wait": {
-        "median_ns_per_op": 900996,
-        "median_cpu_pct": 232.07,
+        "median_ns_per_op": 2552607,
+        "median_cpu_pct": 226.78,
         "runs": 3
       },
       "futex_pingpong": {
-        "median_ns_per_op": 53369,
-        "median_cpu_pct": 153.93,
+        "median_ns_per_op": 95328,
+        "median_cpu_pct": 168.34,
         "runs": 3
       },
       "getpid": {
-        "median_ns_per_op": 11554,
-        "median_cpu_pct": 100.55,
+        "median_ns_per_op": 30400,
+        "median_cpu_pct": 103.58,
         "runs": 3
       },
       "host_close": {
-        "median_ns_per_op": 644400,
+        "median_ns_per_op": 1689900,
         "runs": 5
       },
       "host_new": {
-        "median_ns_per_op": 24150200,
+        "median_ns_per_op": 19234500,
         "runs": 5
       },
       "host_run_exit": {
-        "median_ns_per_op": 1662900,
+        "median_ns_per_op": 1890400,
         "runs": 5
       },
       "open_close": {
-        "median_ns_per_op": 25639,
-        "median_cpu_pct": 114.54,
+        "median_ns_per_op": 67364,
+        "median_cpu_pct": 131.39,
         "runs": 3
       },
       "pipe_pingpong": {
-        "median_ns_per_op": 64172,
-        "median_cpu_pct": 152.28,
+        "median_ns_per_op": 118655,
+        "median_cpu_pct": 172.79,
         "runs": 3
       },
       "shm_sparse_idle": {
-        "median_ns_per_op": 2001144935,
+        "median_ns_per_op": 2000908701,
+        "median_cpu_pct": 0.78,
         "runs": 3
       }
     }
   },
   {
-    "timestamp": "2026-12-13T05:20:12Z",
-    "commit": "589a763c891264a600d78c33fc1c107c98e6896a",
+    "timestamp": "2026-12-13T10:15:57Z",
+    "commit": "c625c58e40fa583bccd7eb85e37a20c8a1f50ecd",
     "branch": "main",
     "os": "windows",
     "arch": "arm64",
@@ -298,49 +299,49 @@
     "failures": 0,
     "metrics": {
       "fork_exec_true": {
-        "median_ns_per_op": 22985520,
-        "median_cpu_pct": 16.44,
+        "median_ns_per_op": 13245514,
+        "median_cpu_pct": 16.92,
         "runs": 3
       },
       "fork_wait": {
-        "median_ns_per_op": 16233672,
-        "median_cpu_pct": 42.14,
+        "median_ns_per_op": 13445103,
+        "median_cpu_pct": 34.67,
         "runs": 3
       },
       "futex_pingpong": {
-        "median_ns_per_op": 27508,
-        "median_cpu_pct": 107.54,
+        "median_ns_per_op": 20458,
+        "median_cpu_pct": 117.02,
         "runs": 3
       },
       "getpid": {
-        "median_ns_per_op": 998,
-        "median_cpu_pct": 73,
+        "median_ns_per_op": 984,
+        "median_cpu_pct": 89.7,
         "runs": 3
       },
       "host_close": {
-        "median_ns_per_op": 10019788800,
+        "median_ns_per_op": 29022200,
         "runs": 5
       },
       "host_new": {
-        "median_ns_per_op": 93869700,
+        "median_ns_per_op": 85454400,
         "runs": 5
       },
       "host_run_exit": {
-        "median_ns_per_op": 41747300,
+        "median_ns_per_op": 21524900,
         "runs": 5
       },
       "open_close": {
-        "median_ns_per_op": 5877,
-        "median_cpu_pct": 95.44,
+        "median_ns_per_op": 4849,
+        "median_cpu_pct": 112.17,
         "runs": 3
       },
       "pipe_pingpong": {
-        "median_ns_per_op": 34102,
-        "median_cpu_pct": 111.04,
+        "median_ns_per_op": 24410,
+        "median_cpu_pct": 96.05,
         "runs": 3
       },
       "shm_sparse_idle": {
-        "median_ns_per_op": 2001229284,
+        "median_ns_per_op": 2000943963,
         "median_cpu_pct": 0.78,
         "runs": 3
       }
