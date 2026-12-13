@@ -103,17 +103,27 @@ Consult [`docs/compatibility.md`](docs/compatibility.md) for the complete worklo
 
 ## Install
 
-Download prebuilt binaries for macOS, Windows, and Linux from [GitHub Releases](https://github.com/gfire-sigs/gvx/releases).
+Install `rungvx` using the installer scripts (which verify `SHA256SUMS` automatically) or download prebuilt binaries from [GitHub Releases](https://github.com/gfire-sigs/gvx/releases):
+
+```sh
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/gfire-sigs/gvx/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/gfire-sigs/gvx/main/scripts/install.ps1 | iex
+```
 
 ### Platform Requirements
 
 | Host OS | Requirements |
 | :--- | :--- |
-| **macOS** (`darwin/arm64`) | Apple Silicon required (Intel Macs unsupported). Clear quarantine with `xattr -d com.apple.quarantine ./rungvx` on downloads. |
-| **Windows** (`windows/amd64`, `windows/arm64`) | Windows 10 2004+ (`amd64`) or Windows 11 24H2 Build `26100.3915+` (`arm64`). Enable WHP (`Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All`), restart, then run `Unblock-File`. |
+| **macOS** (`darwin/arm64`) | Apple Silicon required (Intel Macs unsupported). Clear quarantine with `xattr -d com.apple.quarantine ./rungvx` on manual downloads. |
+| **Windows** (`windows/amd64`, `windows/arm64`) | Windows 10 2004+ (`amd64`) or Windows 11 24H2 Build `26100.3915+` (`arm64`). Enable WHP (`Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All`), restart, then run `Unblock-File` on manual downloads. |
 | **Linux** (`linux/amd64`, `linux/arm64`) | No root privileges, kernel modules, or hypervisor devices required. Supports 4 KiB and 16 KiB host pages. |
 
-See [`docs/install.md`](docs/install.md) for OS download scripts, `go install` (with macOS code signing), and checksum or attestation verification.
+See [`docs/install.md`](docs/install.md) for manual archive steps, `go install` (with macOS code signing), and Cosign or attestation verification.
 
 ## Use Cases
 
