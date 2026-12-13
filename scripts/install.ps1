@@ -6,7 +6,7 @@ $InstallDir = if ($env:INSTALL_DIR) { $env:INSTALL_DIR } else { Join-Path $env:L
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-switch ($Arch.ToUpperInvariant()) {
+switch ($Arch) {
   'AMD64' { $Target = 'windows-amd64' }
   'ARM64' { $Target = 'windows-arm64' }
   default { throw "Unsupported Windows architecture: $Arch" }
