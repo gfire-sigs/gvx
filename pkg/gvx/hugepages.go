@@ -36,6 +36,10 @@ type hostTHP struct {
 	Defrag       string
 }
 
+// hostTHPSource returns the host THP settings. Tests replace it to force the
+// huge page path on hosts that do not allow it.
+var hostTHPSource = readHostTHP
+
 // readHostTHP reads the host THP settings from sysfs.
 func readHostTHP() hostTHP {
 	return hostTHP{
