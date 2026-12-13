@@ -55,6 +55,7 @@ var tier1Prefixes = []string{
 	"pkg/netbackend/",
 	"pkg/hostlockdown/",
 	"pkg/sentry/blockdev/",
+	"pkg/sentry/iouring/",
 	"pkg/sentry/platform/whpx/",
 	"pkg/sentry/platform/hvf/",
 	"pkg/sentry/fsimpl/hostfs/",
