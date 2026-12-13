@@ -1,0 +1,192 @@
+# Runs external diff-scoped code-quality linters (gosuda/gglint and
+# gosuda/sloplint) on gvx-owned added lines and newly added functions only.
+#
+# Supply-chain and release-pipeline isolation invariants:
+# - Standalone workflow: never triggered by tags or releases, never invoked or
+#   referenced by release.yml or ci.yml build/release/reproducible jobs.
+# - Least privilege: read-only contents permission, zero secrets, and
+#   persist-credentials: false on checkout.
+# - Cache isolation: external binaries live in $RUNNER_TEMP/ext-linters under
+#   dedicated ext-linter-* cache keys; setup-go runs with cache: false so Go
+#   build/module caches shared with ci.yml or release.yml are never written.
+# - Cryptographic provenance: every downloaded archive is verified against the
+#   exact asset digest from its release .sha256 file AND GitHub SLSA v1 build
+#   provenance attestation (--deny-self-hosted-runners). Before extracting, the
+#   tar listing is checked to confirm the target binary is a regular file (never
+#   a symlink) and post-extraction verifies -f and ! -L before chmod.
+# - Read-only execution: external linters run with an isolated empty config
+#   outside the checkout (blocking repo-local gglint.toml / sloplint.toml
+#   hijacks), never use --fix, use "-- ./file" to block CLI flag injection, and
+#   assert git status --porcelain stays clean.
+name: diff-lint
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Base git ref for diff scoping (default: main)"
+        required: false
+        default: "main"
+
+concurrency:
+  group: diff-lint-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GOFLAGS: -mod=readonly
+  EXT_LINTER_DIR: ${{ runner.temp }}/ext-linters
+
+jobs:
+  diff-lint:
+    name: external diff-scoped lint (gglint + sloplint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository (read-only, no persisted credentials)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go (isolated from shared build caches)
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Resolve and validate latest gglint and sloplint release tags
+        id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gg_ver=$(gh api /repos/gosuda/gglint/releases/latest --jq '.tag_name' 2>/dev/null || echo "v0.1.5")
+          slop_ver=$(gh api /repos/gosuda/sloplint/releases/latest --jq '.tag_name' 2>/dev/null || echo "v0.1.5")
+          if [[ ! "$gg_ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "invalid gglint release tag: $gg_ver" >&2
+            exit 1
+          fi
+          if [[ ! "$slop_ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "invalid sloplint release tag: $slop_ver" >&2
+            exit 1
+          fi
+          echo "gglint=${gg_ver}" >> "$GITHUB_OUTPUT"
+          echo "sloplint=${slop_ver}" >> "$GITHUB_OUTPUT"
+          echo "Resolved gglint=${gg_ver} sloplint=${slop_ver}"
+
+      - name: Cache isolated gglint binary
+        id: cache-gglint
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.EXT_LINTER_DIR }}/gglint
+          key: ext-linter-gglint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.gglint }}
+
+      - name: Cache isolated sloplint binary
+        id: cache-sloplint
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.EXT_LINTER_DIR }}/sloplint
+          key: ext-linter-sloplint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.sloplint }}
+
+      - name: Download and verify gglint (bound SHA-256 + SLSA attestation + regular-file check)
+        if: steps.cache-gglint.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.versions.outputs.gglint }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "${RUNNER_TEMP}/dl-gglint.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          asset="gglint-${VER}-linux-amd64.tar.gz"
+          base="https://github.com/gosuda/gglint/releases/download/${VER}"
+          curl -fsSLO "${base}/${asset}"
+          curl -fsSLO "${base}/${asset}.sha256"
+          expected_sha=$(awk -v a="$asset" 'NF >= 2 && ($2 == a || $2 == "*"a || $2 == "./"a) { print $1; exit }' "${asset}.sha256")
+          if [[ ! "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "missing or malformed SHA-256 entry for ${asset}" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "$expected_sha" "$asset" | sha256sum -c -
+          gh attestation verify "${asset}" --repo gosuda/gglint --deny-self-hosted-runners
+          tar_entry=$(tar -tzvf "${asset}" gglint)
+          if [[ "$tar_entry" != -* ]]; then
+            echo "refusing non-regular tar member for gglint: $tar_entry" >&2
+            exit 1
+          fi
+          mkdir -p "${EXT_LINTER_DIR}/gglint"
+          tar -xzf "${asset}" --no-same-owner --no-same-permissions -C "${EXT_LINTER_DIR}/gglint" gglint
+          bin="${EXT_LINTER_DIR}/gglint/gglint"
+          test -f "$bin" && test ! -L "$bin"
+          chmod 0755 "$bin"
+
+      - name: Download and verify sloplint (bound SHA-256 + SLSA attestation + regular-file check)
+        if: steps.cache-sloplint.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.versions.outputs.sloplint }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "${RUNNER_TEMP}/dl-sloplint.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          asset="sloplint-${VER}-x86_64-unknown-linux-gnu.tar.gz"
+          base="https://github.com/gosuda/sloplint/releases/download/${VER}"
+          curl -fsSLO "${base}/${asset}"
+          curl -fsSLO "${base}/${asset}.sha256"
+          expected_sha=$(awk -v a="$asset" 'NF >= 2 && ($2 == a || $2 == "*"a || $2 == "./"a) { print $1; exit }' "${asset}.sha256")
+          if [[ ! "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "missing or malformed SHA-256 entry for ${asset}" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "$expected_sha" "$asset" | sha256sum -c -
+          gh attestation verify "${asset}" --repo gosuda/sloplint --deny-self-hosted-runners
+          tar_entry=$(tar -tzvf "${asset}" sloplint)
+          if [[ "$tar_entry" != -* ]]; then
+            echo "refusing non-regular tar member for sloplint: $tar_entry" >&2
+            exit 1
+          fi
+          mkdir -p "${EXT_LINTER_DIR}/sloplint"
+          tar -xzf "${asset}" --no-same-owner --no-same-permissions -C "${EXT_LINTER_DIR}/sloplint" sloplint
+          bin="${EXT_LINTER_DIR}/sloplint/sloplint"
+          test -f "$bin" && test ! -L "$bin"
+          chmod 0755 "$bin"
+
+      - name: Run diff-scoped gglint and sloplint (gvx-owned added lines/functions only)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          XDG_CACHE_HOME: ${{ runner.temp }}/ext-linters/xdg-cache
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            base_rev="$PR_BASE_SHA"
+          else
+            base_rev="origin/${INPUT_BASE_REF:-main}"
+            if ! git rev-parse --verify "$base_rev" >/dev/null 2>&1; then
+              base_rev="HEAD~1"
+            fi
+          fi
+          mkdir -p "$XDG_CACHE_HOME"
+          go run ./tools/difflint \
+            -base "$base_rev" \
+            -head HEAD \
+            -mask tools/upstream/file_mask.txt \
+            -gglint "${EXT_LINTER_DIR}/gglint/gglint" \
+            -sloplint "${EXT_LINTER_DIR}/sloplint/sloplint" \
+            -sloplint-fail-on major
+
+      - name: Verify checkout remained strictly read-only
+        run: |
+          set -euo pipefail
+          dirty=$(git status --porcelain)
+          if [ -n "$dirty" ]; then
+            echo "external linter mutated checkout:" >&2
+            echo "$dirty" >&2
+            exit 1
+          fi

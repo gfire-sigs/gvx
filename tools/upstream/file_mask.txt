@@ -25,6 +25,7 @@ PROTECT tools/slimlink/**
 PROTECT tools/androidprobe/**
 PROTECT tools/snapshotimage/**
 PROTECT tools/gostateify/**
+PROTECT tools/difflint/**
 PROTECT internal/xsys/**
 PROTECT scripts/**
 PROTECT cmd/rungvx/**

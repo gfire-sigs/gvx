@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boots a Linux arm64 kernel with 16 KB pages in QEMU and runs the host
-# facility report, the synthetic ELF guest probes, the systrap, hostfs, and
-# ext4lite package tests, and the offline e2e test suite in it (GVXIP-006 P5).
+# facility report, the synthetic ELF guest probes, the systrap, iouring, hostfs,
+# and ext4lite package tests, and the offline e2e test suite in it (GVXIP-006 P5).
 # It builds rungvx, the test binaries, the prebuilt guest probes, and the init
 # program of scripts/linux16k/init.go for linux/arm64, packs them into an
 # initramfs, and fails unless init prints VMSMOKE-OK.
@@ -29,6 +29,7 @@ build -ldflags="-s -w" -o "$work/root/guests/snapshotimage" ./tools/snapshotimag
 ln -s /rungvx "$work/root/guests/rungvx"
 ln -s /rungvx "$work/root/guests/rungvx-static"
 testbuild -o "$work/root/systrap.test" ./pkg/sentry/platform/systrap
+testbuild -o "$work/root/iouring.test" ./pkg/sentry/iouring
 testbuild -o "$work/root/hostfs.test" ./pkg/sentry/fsimpl/hostfs
 testbuild -o "$work/root/ext4lite.test" ./pkg/sentry/fsimpl/ext4lite
 testbuild -o "$work/root/e2e.test" ./e2e
@@ -54,7 +55,7 @@ fi
 # then places guest memory above 48 bits, which Linux does only on request and
 # which the guest Go runtime does not accept. Android devices with 16 KB pages
 # have 39 or 47 bits.
-timeout 3900 qemu-system-aarch64 -machine virt -accel tcg -cpu max,lpa2=off -smp 4 -m 4096 -nographic -no-reboot \
+timeout 4200 qemu-system-aarch64 -machine virt -accel tcg -cpu max,lpa2=off -smp 4 -m 4096 -nographic -no-reboot \
 	-kernel "$kernel" -initrd "$work/initramfs.gz" \
 	-append "console=ttyAMA0 rdinit=/init panic=-1 quiet" | stdbuf -oL tr -d '\r' | tee "$work/console.log"
 grep -q VMSMOKE-OK "$work/console.log"

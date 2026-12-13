@@ -17,8 +17,8 @@
 // Command init is process 1 of the initramfs that scripts/linux16k/run.sh
 // boots in QEMU on a Linux kernel with 16 KB pages. It runs androidprobe
 // report, generates the synthetic ELF guests in /tmp/elfguests, runs rungvx
-// with the synthetic ELF probes and hostfs voltree, runs the systrap, hostfs,
-// ext4lite, and offline e2e test suites, prints "PASS name" or "FAIL name" for
+// with the synthetic ELF probes and hostfs voltree, runs the systrap, iouring,
+// hostfs, ext4lite, and offline e2e test suites, prints "PASS name" or "FAIL name" for
 // each, prints "VMSMOKE-OK" when all pass, and powers off the machine.
 package main
 
@@ -99,6 +99,7 @@ func main() {
 		timeout time.Duration
 	}{
 		{"systrap.test", "/systrap.test", 5 * time.Minute},
+		{"iouring.test", "/iouring.test", 5 * time.Minute},
 		{"hostfs.test", "/hostfs.test", 5 * time.Minute},
 		{"ext4lite.test", "/ext4lite.test", 10 * time.Minute},
 		{"e2e.test", "/e2e.test", 32 * time.Minute},

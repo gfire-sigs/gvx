@@ -1,7 +1,7 @@
 # Runs the host facility report, the synthetic ELF guest probes, the systrap,
-# hostfs, and ext4lite package tests, and the offline e2e test suite on a Linux
-# arm64 kernel with 16 KB pages (GVXIP-006 P5). The hosted runners have 4 KB
-# pages, so the job boots the arm64-16k kernel of Debian trixie in QEMU. The
+# iouring, hostfs, and ext4lite package tests, and the offline e2e test suite on
+# a Linux arm64 kernel with 16 KB pages (GVXIP-006 P5). The hosted runners have
+# 4 KB pages, so the job boots the arm64-16k kernel of Debian trixie in QEMU. The
 # workflow runs by hand and on pull requests that change the engine, memory
 # management, host lockdown, the file system drivers, the e2e suite, or this
 # job.
@@ -25,6 +25,8 @@ on:
       - pkg/sentry/platform/systrap/**
       - pkg/sentry/mm/**
       - pkg/sentry/pgalloc/**
+      - pkg/sentry/iouring/**
+      - pkg/sentry/fsimpl/iouringfs/**
       - pkg/sentry/fsimpl/chunkcache/**
       - pkg/sentry/fsimpl/hostfs/**
       - pkg/sentry/fsimpl/ext4lite/**
@@ -40,6 +42,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
@@ -48,5 +52,5 @@ jobs:
         run: |
           sudo apt-get -qq update
           sudo apt-get -qq install -y qemu-system-arm cpio > /dev/null
-      - name: Run the smoke, systrap, and offline e2e suites on the 16 KB kernel
+      - name: Run the smoke, systrap, iouring, and offline e2e suites on the 16 KB kernel
         run: scripts/linux16k/run.sh
