@@ -38,6 +38,12 @@ func platformCaps(host hostBackend, readOnly bool) WorkspaceCaps {
 		NativeRenameSwap: true,
 		NativeFallocate:  true,
 	}
+	if dirfd := int(host.rootDir()); dirfd >= 0 {
+		var st unix.Statfs_t
+		if retryEINTR(func() error { return unix.Fstatfs(dirfd, &st) }) == nil {
+			caps.NoExec = st.Flags&unix.ST_NOEXEC != 0
+		}
+	}
 	if readOnly {
 		if dirfd := int(host.rootDir()); dirfd >= 0 {
 			err := retryEINTR(func() error {

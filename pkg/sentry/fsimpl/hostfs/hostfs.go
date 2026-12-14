@@ -249,6 +249,9 @@ type Workspace struct {
 	// chunkMem holds the shared memory for the chunks of mapped files, or nil
 	// when chunks live on the Go heap.
 	chunkMem chunkcache.ChunkMemoryHolder
+	// directMmap reports whether read-only mappings of host files map the host
+	// file directly instead of using the chunk cache.
+	directMmap atomic.Bool
 
 	// watch bridges changes that host processes make to the guest. See
 	// watcher.go.
@@ -408,6 +411,19 @@ func (w *Workspace) SetChunkMemory(mem ChunkMemory) {
 // chunkMemory returns the shared chunk memory, or nil.
 func (w *Workspace) chunkMemory() ChunkMemory {
 	return w.chunkMem.Get()
+}
+
+// SetDirectMmap controls whether read-only and private mappings of files in w
+// map the host file directly on supported platforms. Call it before the first
+// mapping.
+func (w *Workspace) SetDirectMmap(enabled bool) {
+	w.directMmap.Store(enabled && directMmapHostSupported() && !w.caps.NoExec)
+}
+
+// DirectMmap reports whether read-only and private mappings of files in w map
+// the host file directly.
+func (w *Workspace) DirectMmap() bool {
+	return w.directMmap.Load()
 }
 
 // WarmWatchLimit caches the host watch descriptor budget before host lockdown
@@ -758,6 +774,7 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 		permMode:         permMode,
 		orphans:          orphanCollector{dirsPerStep: opts.orphanDirsPerStep},
 	}
+	w.directMmap.Store(directMmapHostSupported() && !w.caps.NoExec)
 	if readOnly && single == "" {
 		w.roCache = newROContentCache(roCacheMaxTotalBytes)
 	}
