@@ -69,18 +69,17 @@ func TestFileSizePageEndBounds(t *testing.T) {
 	}
 }
 
-func TestConfigureMMapValidationAndPendingCleanup(t *testing.T) {
+func TestConfigureMMapValidation(t *testing.T) {
 	e := newEnv(t)
 	if err := os.WriteFile(filepath.Join(e.dir, "f"), []byte("hello world"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
 	fd, err := e.open("f", linux.O_RDWR, 0)
 	if err != nil {
 		t.Fatalf("open O_RDWR: %v", err)
 	}
-	rfd := fd.Impl().(*regularFD)
-	data := &rfd.dentry.inode.data
+	defer fd.DecRef(e.ctx)
+	data := &fd.Impl().(*regularFD).dentry.inode.data
 
 	// Zero-length ConfigureMMap (used by overlay copy-up) must succeed without
 	// reserving c.pending.
@@ -112,6 +111,18 @@ func TestConfigureMMapValidationAndPendingCleanup(t *testing.T) {
 			t.Fatalf("ConfigureMMap(%+v) leaked c.pending handle", opts)
 		}
 	}
+}
+
+func TestConfigureMMapPendingCleanup(t *testing.T) {
+	e := newEnv(t)
+	if err := os.WriteFile(filepath.Join(e.dir, "f"), []byte("hello world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := e.open("f", linux.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open O_RDWR: %v", err)
+	}
+	data := &fd.Impl().(*regularFD).dentry.inode.data
 
 	// Simulate an aborted writable shared mmap: ConfigureMMap reserves a
 	// writable handle, then AddMapping is never called and the FD closes.
@@ -125,7 +136,6 @@ func TestConfigureMMapValidationAndPendingCleanup(t *testing.T) {
 	if err := fd.ConfigureMMap(e.ctx, &opts); err != nil {
 		t.Fatalf("ConfigureMMap writable: %v", err)
 	}
-	// Release the extra MappingIdentity reference from GenericConfigureMMap.
 	opts.MappingIdentity.DecRef(e.ctx)
 	fd.DecRef(e.ctx)
 
