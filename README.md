@@ -16,8 +16,15 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 - **Continuous upstream tracking**: Syncs with weekly gVisor releases (`< 5.0%` audited diff) so Linux compatibility and security fixes arrive without a hard fork.
 
 ```sh
-rungvx run alpine:3.20 uname -a
-# Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 aarch64 Linux
+# macOS (no Docker Desktop, no VM)
+$ uname
+Darwin
+$ rungvx run alpine:3.20 uname -a
+Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 aarch64 Linux
+
+# Windows (no WSL2, no VM)
+PS C:\> .\rungvx.exe run alpine:3.20 uname -a
+Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 Linux
 ```
 
 ## Use Cases
