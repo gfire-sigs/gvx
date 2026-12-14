@@ -300,7 +300,7 @@ func TestMutatingRPCSoftInterruptAfterRefusalCheck(t *testing.T) {
 func TestAbandonedWriteChunkIsImmutable(t *testing.T) {
 	client, fd, _ := openStallWriteFile(t, 0)
 	close(client.release)
-	for i := 0; i < 200; i++ {
+	for range 200 {
 		ctx := newTrackerCtx()
 		ctx.MarkSideEffect()
 		ctx.cancel()
