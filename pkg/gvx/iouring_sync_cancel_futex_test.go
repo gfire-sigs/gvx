@@ -132,8 +132,9 @@ func TestIOUringSyncCancelWonFutexIgnoresTimeout(t *testing.T) {
 		{name: "ZeroTimeout", timeout: linux.Timespec{}, want: 1},
 		// A running target outlives a short timeout: -ETIME, as before.
 		{name: "RunningTimeout", running: true, timeout: linux.Timespec{Nsec: 100 * 1000 * 1000}, wantETIME: true},
-		// Without a timeout both targets count once they leave the ring.
-		{name: "RunningNoTimeout", running: true, timeout: linux.Timespec{Sec: -1, Nsec: -1}, want: 2},
+		// Only the won futex wait counts. Linux v6.18 io_try_cancel lets the
+		// futex result replace the -EALREADY of the running io-wq READ.
+		{name: "RunningNoTimeout", running: true, timeout: linux.Timespec{Sec: -1, Nsec: -1}, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := setupContendedFutexRing(t, "iouring-sync-cancel-futex", 0, false)

@@ -14,7 +14,6 @@
 #   inert "<family>" "<provider type>"
 #   netlink "<protocol>"
 # rpcfs has no registered type; the matrix mounts it with rpcfs.NewFilesystem.
-# The empty device name is a device that devtmpfs does not create.
 # An inert provider registers in the production kernel but never creates a
 # socket there. On Linux, the seccomp filter of pkg/gvx links hostinet, whose
 # providers return no socket unless the network stack is a hostinet.Stack.
@@ -35,7 +34,6 @@ filesystem "tmpfs"
 
 alias "ext4lite" "ext4"
 
-device ""
 device "full"
 device "fuse"
 device "kmsg"

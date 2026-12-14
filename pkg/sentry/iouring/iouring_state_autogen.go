@@ -306,6 +306,7 @@ func (m *regionMappable) StateFields() []string {
 		"MappableNoTrackMappings",
 		"MappableNoHugepages",
 		"fr",
+		"size",
 	}
 }
 
@@ -317,6 +318,7 @@ func (m *regionMappable) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &m.MappableNoTrackMappings)
 	stateSinkObject.Save(1, &m.MappableNoHugepages)
 	stateSinkObject.Save(2, &m.fr)
+	stateSinkObject.SaveUint64(3, &m.size)
 }
 
 func (m *regionMappable) afterLoad(context.Context) {}
@@ -326,6 +328,7 @@ func (m *regionMappable) StateLoad(ctx context.Context, stateSourceObject state.
 	stateSourceObject.Load(0, &m.MappableNoTrackMappings)
 	stateSourceObject.Load(1, &m.MappableNoHugepages)
 	stateSourceObject.Load(2, &m.fr)
+	stateSourceObject.LoadUint64(3, &m.size)
 }
 
 func (m *ringMem) StateTypeName() string {

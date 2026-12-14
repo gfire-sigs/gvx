@@ -386,10 +386,10 @@ func prepTimeoutRemove(pc PrepContext, sqe *linux.IOUringSqe, req *Request) erro
 		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
+	// Linux v6.18 io_uring/timeout.c:io_timeout_remove_prep accepts
+	// IORING_TIMEOUT_UPDATE and IORING_LINK_TIMEOUT_UPDATE together, and
+	// treats the request as a linked timeout update.
 	updateFlags := flags & linux.IORING_TIMEOUT_UPDATE_MASK
-	if updateFlags == linux.IORING_TIMEOUT_UPDATE_MASK {
-		return linuxerr.EINVAL
-	}
 	if updateFlags == 0 {
 		if flags != 0 || sqe.OffOrAddrOrCmdOp != 0 {
 			return linuxerr.EINVAL

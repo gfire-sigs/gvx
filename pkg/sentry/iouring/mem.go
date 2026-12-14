@@ -81,13 +81,26 @@ type regionMappable struct {
 
 	mf *pgalloc.MemoryFile `state:"nosave"`
 	fr memmap.FileRange
+
+	// size is the guest-visible region length, rounded up to hostarch.PageSize.
+	// fr may extend past size to host page alignment; guest mappings never do.
+	size uint64
+}
+
+// guestLen returns the length that bounds guest mappings of m. A zero size
+// falls back to the whole allocation.
+func (m *regionMappable) guestLen() uint64 {
+	if m.size == 0 || m.size > m.fr.Length() {
+		return m.fr.Length()
+	}
+	return m.size
 }
 
 // AddMapping implements memmap.Mappable.AddMapping. It rejects ranges beyond
-// the allocated ring region, blocking in-place mremap(2) expansion.
+// the guest-visible ring region, blocking in-place mremap(2) expansion.
 func (m *regionMappable) AddMapping(_ context.Context, _ memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, _ bool) error {
 	length := uint64(ar.Length())
-	if offset > m.fr.Length() || length > m.fr.Length()-offset {
+	if limit := m.guestLen(); offset > limit || length > limit-offset {
 		return linuxerr.EFAULT
 	}
 	return nil
@@ -100,15 +113,16 @@ func (m *regionMappable) CopyMapping(_ context.Context, _ memmap.MappingSpace, s
 		return linuxerr.EFAULT
 	}
 	length := uint64(dstAR.Length())
-	if offset > m.fr.Length() || length > m.fr.Length()-offset {
+	if limit := m.guestLen(); offset > limit || length > limit-offset {
 		return linuxerr.EFAULT
 	}
 	return nil
 }
 
-// Translate implements memmap.Mappable.Translate.
+// Translate implements memmap.Mappable.Translate. The returned source may
+// cover host-alignment padding past guestLen so 16 KiB hosts map it directly.
 func (m *regionMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, _ hostarch.AccessType) ([]memmap.Translation, error) {
-	if required.End > m.fr.Length() {
+	if required.End > m.guestLen() {
 		return nil, &memmap.BusError{Err: linuxerr.EFAULT}
 	}
 	mf := m.mf

@@ -22,6 +22,8 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -1198,4 +1200,116 @@ func TestLinuxParityPollUpdateEventsAndRegisterErrors(t *testing.T) {
 			t.Fatalf("Register(op=%d) on enabled restricted ring = %v, want EACCES", op, err)
 		}
 	}
+}
+
+// TestLinuxParityRegisterNullArgReturnsEINVAL verifies that Linux v6.18
+// io_uring/register.c:__io_uring_register rejects a NULL arg with -EINVAL, not
+// -EFAULT, for IORING_REGISTER_PROBE, IOWQ_AFF, and IOWQ_MAX_WORKERS.
+func TestLinuxParityRegisterNullArgReturnsEINVAL(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-register-null-arg")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	// A non-nil task reaches the NULL arg check; no handler copies here.
+	task := new(kernel.Task)
+	for _, tc := range []struct {
+		name   string
+		op     uint32
+		nrArgs uint32
+	}{
+		{"probe", linux.IORING_REGISTER_PROBE, 4},
+		{"iowq_aff", linux.IORING_REGISTER_IOWQ_AFF, 1},
+		{"iowq_max_workers", linux.IORING_REGISTER_IOWQ_MAX_WORKERS, 2},
+	} {
+		if _, err := r.Register(task, tc.op, 0, tc.nrArgs); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("Register(%s, arg=0) = %v, want EINVAL", tc.name, err)
+		}
+	}
+}
+
+// TestLinuxParityRingMappingCannotGrowIntoHostPadding verifies that the SQ/CQ
+// ring and SQE regions bound guest mappings by their guest page size. Linux
+// sets VM_DONTEXPAND on io_uring VMAs, so growth fails with -EFAULT even when
+// the region is padded to a 16 KiB host page.
+func TestLinuxParityRingMappingCannotGrowIntoHostPadding(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-ring-no-grow")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	// An 8-entry ring fits both regions in one guest page.
+	page := uint64(hostarch.PageSize)
+	for name, m := range map[string]*regionMappable{
+		"rings": &r.mem.ringsMappable,
+		"sqes":  &r.mem.sqesMappable,
+	} {
+		one := hostarch.AddrRange{Start: 0, End: hostarch.Addr(page)}
+		if err := m.AddMapping(ctx, nil, one, 0, true); err != nil {
+			t.Errorf("%s AddMapping(one page) = %v, want nil", name, err)
+		}
+		two := hostarch.AddrRange{Start: 0, End: hostarch.Addr(2 * page)}
+		if err := m.AddMapping(ctx, nil, two, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
+			t.Errorf("%s AddMapping(two pages) = %v, want EFAULT", name, err)
+		}
+		if _, err := m.Translate(ctx, memmap.MappableRange{Start: page, End: 2 * page}, memmap.MappableRange{Start: page, End: 2 * page}, hostarch.Read); err == nil {
+			t.Errorf("%s Translate(second page) = nil error, want bus error", name)
+		}
+	}
+}
+
+// TestLinuxParityDrainedRequestNotMatchedByCancelFD verifies that a request
+// waiting behind IOSQE_IO_DRAIN keeps req.file unresolved. Linux v6.18
+// io_init_req sets req->file to NULL and io_issue_sqe assigns it, so
+// IORING_ASYNC_CANCEL_FD returns -ENOENT for a drained request.
+func TestLinuxParityDrainedRequestNotMatchedByCancelFD(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "linux-parity-drain-cancel-fd")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+
+	efdA := newTestEventFD(t, ctx, k.VFS())
+	efdB := newTestEventFD(t, ctx, k.VFS())
+	efdA.IncRef()
+	efdB.IncRef()
+	r.tableMu.Lock()
+	r.files = fileTable{registered: true, slots: []*rsrcNode{newFileRsrcNode(efdA, 0), newFileRsrcNode(efdB, 0)}, allocEnd: 2}
+	r.tableMu.Unlock()
+
+	// UserData 1 stays armed on slot 0. UserData 2 waits behind the drain.
+	_ = armTestFixedPoll(t, r, 1, false)
+	view.writeSQE(0, sqeWithOpFlags(linux.IOUringSqe{
+		Opcode: linux.IORING_OP_POLL_ADD, Flags: linux.IOSQE_FIXED_FILE | linux.IOSQE_IO_DRAIN, Fd: 1, UserData: 2,
+	}, linux.POLLIN))
+	view.storeWord(params.SqOff.Tail, 1)
+	if n, err := r.submitWithContext(ctx, 1); err != nil || n != 1 {
+		t.Fatalf("submitWithContext = (%d, %v), want (1, nil)", n, err)
+	}
+
+	res := r.tryCancel(ctx, &cancelCriteria{
+		flags: linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED,
+		file:  efdB,
+	})
+	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
+		t.Fatalf("tryCancel(FD on drained request) = %+v, want -ENOENT", res)
+	}
+
+	// Cancelling the armed head releases the drained request.
+	if res := r.tryCancel(ctx, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_USERDATA, userData: 1}); res.Err != nil {
+		t.Fatalf("tryCancel(userdata 1) = %+v, want success", res)
+	}
+	_ = waitForCQEs(t, r, view, 2, 2*time.Second)
 }
