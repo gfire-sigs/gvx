@@ -22,6 +22,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -1196,6 +1197,36 @@ func TestLinuxParityPollUpdateEventsAndRegisterErrors(t *testing.T) {
 	for _, op := range []uint32{linux.IORING_REGISTER_ENABLE_RINGS, linux.IORING_REGISTER_RESTRICTIONS} {
 		if _, err := r.Register(nil, op, 0, 0); !linuxerr.Equals(linuxerr.EACCES, err) {
 			t.Fatalf("Register(op=%d) on enabled restricted ring = %v, want EACCES", op, err)
+		}
+	}
+}
+
+// TestLinuxParityRegisterNullArgReturnsEINVAL verifies that Linux v6.18
+// io_uring/register.c:__io_uring_register rejects a NULL arg with -EINVAL, not
+// -EFAULT, for IORING_REGISTER_PROBE, IOWQ_AFF, and IOWQ_MAX_WORKERS.
+func TestLinuxParityRegisterNullArgReturnsEINVAL(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-register-null-arg")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	// A non-nil task reaches the NULL arg check; no handler copies here.
+	task := new(kernel.Task)
+	for _, tc := range []struct {
+		name   string
+		op     uint32
+		nrArgs uint32
+	}{
+		{"probe", linux.IORING_REGISTER_PROBE, 4},
+		{"iowq_aff", linux.IORING_REGISTER_IOWQ_AFF, 1},
+		{"iowq_max_workers", linux.IORING_REGISTER_IOWQ_MAX_WORKERS, 2},
+	} {
+		if _, err := r.Register(task, tc.op, 0, tc.nrArgs); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("Register(%s, arg=0) = %v, want EINVAL", tc.name, err)
 		}
 	}
 }

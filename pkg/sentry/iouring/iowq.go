@@ -256,11 +256,10 @@ func validateCPUMask(raw []byte, onlineCPUs uint) ([]byte, error) {
 //
 // +checklocksexclude:r.submitMu
 func (r *Ring) registerIOWQAff(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || nrArgs == 0 {
+	// Linux v6.18 io_uring/register.c:__io_uring_register rejects a NULL arg
+	// with -EINVAL before any copy.
+	if t == nil || arg == 0 || nrArgs == 0 {
 		return 0, linuxerr.EINVAL
-	}
-	if arg == 0 {
-		return 0, linuxerr.EFAULT
 	}
 	online := r.onlineCPUs()
 	needBytes := (online + 7) / 8
@@ -298,11 +297,10 @@ func (r *Ring) unregisterIOWQAff(_ *kernel.Task, arg hostarch.Addr, nrArgs uint3
 //
 // +checklocksexclude:r.workerCap.mu
 func (r *Ring) registerIOWQMaxWorkers(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || nrArgs != 2 {
+	// Linux v6.18 io_uring/register.c:__io_uring_register rejects a NULL arg
+	// with -EINVAL before any copy.
+	if t == nil || arg == 0 || nrArgs != 2 {
 		return 0, linuxerr.EINVAL
-	}
-	if arg == 0 {
-		return 0, linuxerr.EFAULT
 	}
 
 	var buf [8]byte
