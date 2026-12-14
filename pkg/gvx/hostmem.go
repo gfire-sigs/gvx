@@ -15,6 +15,7 @@
 package gvx
 
 import (
+	"math"
 	"sync"
 	"time"
 
@@ -85,5 +86,9 @@ func restoreFileLimit(restoreLimit, savedLimit uint64) uint64 {
 		return 0
 	}
 	const chunk = 1 << 30
+	const maxSafe = (math.MaxUint64 - 2*chunk) / 2
+	if limit > maxSafe {
+		return math.MaxUint64
+	}
 	return 2*limit + 2*chunk
 }

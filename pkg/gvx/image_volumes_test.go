@@ -46,7 +46,7 @@ func (p *testVolUIDProvider) UniqueID() uint64 {
 
 func newTestImageVolumeVFS(t *testing.T) (gvcontext.Context, *vfs.VirtualFilesystem, *auth.Credentials, vfs.VirtualDentry, vfs.VirtualDentry, *vfs.MountNamespace) {
 	t.Helper()
-	mf, err := createKernelMemoryFile(0, false)
+	mf, err := createKernelMemoryFile(0, 0, false)
 	if err != nil {
 		t.Fatalf("createKernelMemoryFile: %v", err)
 	}

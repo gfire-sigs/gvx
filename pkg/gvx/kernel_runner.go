@@ -174,7 +174,7 @@ var errRunConsumed = errors.New("gvx: Sandbox.Run already ran and consumed the k
 // createKernelMemoryFile creates the Sentry MemoryFile on an anonymous host
 // backing file. New calls it before the host lockdown because the lockdown
 // denies new host file creation.
-func createKernelMemoryFile(maxLoadBytes uint64, sharedSection bool) (*pgalloc.MemoryFile, error) {
+func createKernelMemoryFile(maxLoadBytes, maxCommittedBytes uint64, sharedSection bool) (*pgalloc.MemoryFile, error) {
 	const memFileName = "gvx-kernel-memory"
 	memFD, err := memutil.CreateMemFD(memFileName, 0)
 	if err != nil {
@@ -188,9 +188,10 @@ func createKernelMemoryFile(maxLoadBytes uint64, sharedSection bool) (*pgalloc.M
 	// every kernel of the process, and the memory cgroup IDs of two kernels
 	// overlap.
 	opts := pgalloc.MemoryFileOpts{
-		Accounting:    usage.NewMemoryLocked(),
-		MaxLoadBytes:  maxLoadBytes,
-		SharedSection: sharedSection,
+		Accounting:        usage.NewMemoryLocked(),
+		MaxLoadBytes:      maxLoadBytes,
+		MaxCommittedBytes: maxCommittedBytes,
+		SharedSection:     sharedSection,
 	}
 	configureMemoryFileHugepages(&opts)
 	mf, err := pgalloc.NewMemoryFile(memFile, opts)

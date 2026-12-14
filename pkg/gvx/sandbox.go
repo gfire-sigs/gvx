@@ -324,7 +324,7 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 		return cleanup(err)
 	}
 
-	mf, err := createKernelMemoryFile(0, sb.platName == "systrap")
+	mf, err := createKernelMemoryFile(0, 0, sb.platName == "systrap")
 	if err != nil {
 		return cleanup(err)
 	}
@@ -340,6 +340,7 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 	}
 
 	if !cfg.DisableHostLockdown {
+		warmHostTHP()
 		if cfg.AllowBindAttach {
 			hostfs.WarmWatchLimit()
 		}

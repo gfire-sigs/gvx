@@ -19,11 +19,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"slices"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	pgallocpb "z.gfire.dev/gvx/pkg/sentry/pgalloc/pgalloc_metadata_go_proto"
+	"z.gfire.dev/gvx/pkg/sentry/usage"
 )
 
 // saveRestoreXplat stores per-file save, restore, and destruction state.
@@ -162,9 +164,123 @@ func validateRangeProtos[T rangeProto](name string, segs []T, limit uint64) erro
 	return nil
 }
 
+func validMemoryKind(kind usage.MemoryKind) bool {
+	switch kind {
+	case usage.System, usage.Anonymous, usage.PageCache, usage.Tmpfs, usage.Ramdiskfs, usage.Mapped:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateMemAcctProtos(segs []*pgallocpb.MemAcctRangeProto, maxCommitted uint64) error {
+	countUncommitted := runtime.GOOS == "windows"
+	var total uint64
+	for i, s := range segs {
+		if !validMemoryKind(usage.MemoryKind(s.Kind)) {
+			return fmt.Errorf("mem_acct[%d] has invalid memory kind %d", i, s.Kind)
+		}
+		if s.End > s.Start && (countUncommitted || s.KnownCommitted) {
+			length := s.End - s.Start
+			if length > math.MaxUint64-total {
+				total = math.MaxUint64
+			} else {
+				total += length
+			}
+		}
+	}
+	if maxCommitted != 0 && total > maxCommitted {
+		return fmt.Errorf("mem_acct spans %d bytes, above the committed limit of %d bytes", total, maxCommitted)
+	}
+	return nil
+}
+
+func validateUnfreeRefs(name string, segs []*pgallocpb.UnfreeRangeProto) error {
+	for i, s := range segs {
+		if s.Refs >= math.MaxInt64 {
+			return fmt.Errorf("%s[%d] has refcount %d above limit", name, i, s.Refs)
+		}
+	}
+	return nil
+}
+
+func validateVoidTailCoverage[T rangeProto](name string, segs []T, fileSize uint64) error {
+	cur := fileSize
+	for _, s := range segs {
+		if s.GetEnd() <= cur {
+			continue
+		}
+		if s.GetStart() > cur {
+			return fmt.Errorf("%s does not cover void tail [%#x, %#x)", name, fileSize, uint64(math.MaxUint64))
+		}
+		cur = s.GetEnd()
+		if cur == math.MaxUint64 {
+			return nil
+		}
+	}
+	if cur < math.MaxUint64 {
+		return fmt.Errorf("%s does not cover void tail [%#x, %#x)", name, fileSize, uint64(math.MaxUint64))
+	}
+	return nil
+}
+
+// validateUnfreeCoverage verifies that segs covers every opposite-type chunk
+// and the void tail [fileSize, math.MaxUint64) with zero refcount.
+func validateUnfreeCoverage(name string, segs []*pgallocpb.UnfreeRangeProto, chunks []*pgallocpb.ChunkInfoProto, wantHuge bool) error {
+	fileSize := uint64(len(chunks)) * chunkSize
+	idx := 0
+	coversZero := func(start, end uint64) bool {
+		cur := start
+		for idx < len(segs) && segs[idx].End <= cur {
+			idx++
+		}
+		for i := idx; i < len(segs) && cur < end; i++ {
+			if segs[i].Start > cur || segs[i].Refs != 0 {
+				return false
+			}
+			cur = segs[i].End
+			idx = i
+		}
+		return cur >= end
+	}
+	for i, c := range chunks {
+		if c.Huge == wantHuge {
+			continue
+		}
+		start := uint64(i) * chunkSize
+		if !coversZero(start, start+chunkSize) {
+			return fmt.Errorf("%s does not cover opposite-type chunk %d with zero refs", name, i)
+		}
+	}
+	if !coversZero(fileSize, math.MaxUint64) {
+		return fmt.Errorf("%s does not cover void tail [%#x, %#x) with zero refs", name, fileSize, uint64(math.MaxUint64))
+	}
+	return nil
+}
+
+func validateSubreleasedProto(subreleased map[uint64]uint64, chunks []*pgallocpb.ChunkInfoProto, fileSize uint64) error {
+	hugeMask := uint64(hostarch.HugePageSize) - 1
+	perHuge := pagesPerHugePage()
+	for offset, count := range subreleased {
+		if offset&hugeMask != 0 {
+			return fmt.Errorf("subreleased offset %#x is not hugepage-aligned", offset)
+		}
+		if offset >= fileSize {
+			return fmt.Errorf("subreleased offset %#x exceeds the backing file size %#x", offset, fileSize)
+		}
+		if !chunks[offset/chunkSize].Huge {
+			return fmt.Errorf("subreleased offset %#x is not in a huge chunk", offset)
+		}
+		if count == 0 || count >= perHuge {
+			return fmt.Errorf("subreleased[%#x] count %d is outside [1, %d)", offset, count, perHuge)
+		}
+	}
+	return nil
+}
+
 // validateMetadataProto verifies saved metadata before importMetadataProto
-// applies it: the chunk count must fit the host and the limit of the file, and
-// accounting range must lie inside the chunks.
+// applies it: chunks, ranges, kinds, refcounts, and subreleased counts must be
+// well-formed and within configured limits.
 func (f *MemoryFile) validateMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) error {
 	nrChunks := uint64(len(pb.Chunks))
 	if nrChunks > maxLoadChunks || nrChunks > maxChunks {
@@ -176,9 +292,17 @@ func (f *MemoryFile) validateMetadataProto(pb *pgallocpb.MemoryFileMetadataProto
 	}
 	return errors.Join(
 		validateRangeProtos("mem_acct", pb.MemAcct, fileSize),
+		validateMemAcctProtos(pb.MemAcct, f.opts.MaxCommittedBytes),
 		validateRangeProtos("unfree_small", pb.UnfreeSmall, math.MaxUint64),
+		validateUnfreeRefs("unfree_small", pb.UnfreeSmall),
+		validateUnfreeCoverage("unfree_small", pb.UnfreeSmall, pb.Chunks, false),
 		validateRangeProtos("unfree_huge", pb.UnfreeHuge, math.MaxUint64),
+		validateUnfreeRefs("unfree_huge", pb.UnfreeHuge),
+		validateUnfreeCoverage("unfree_huge", pb.UnfreeHuge, pb.Chunks, true),
 		validateRangeProtos("unwaste_small", pb.UnwasteSmall, math.MaxUint64),
+		validateVoidTailCoverage("unwaste_small", pb.UnwasteSmall, fileSize),
 		validateRangeProtos("unwaste_huge", pb.UnwasteHuge, math.MaxUint64),
+		validateVoidTailCoverage("unwaste_huge", pb.UnwasteHuge, fileSize),
+		validateSubreleasedProto(pb.Subreleased, pb.Chunks, fileSize),
 	)
 }

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,6 +71,8 @@ func TestRestoreFileLimit(t *testing.T) {
 		{"the larger saved limit wins over a smaller restore host", 4 * gib, 64 * gib, 130 * gib},
 		{"the larger restore limit wins", 64 * gib, 4 * gib, 130 * gib},
 		{"nothing known", 0, 0, 0},
+		{"wraparound boundary saturates instead of zero", 4 * gib, 0x7fffffffc0000000, math.MaxUint64},
+		{"max uint64 saturates", math.MaxUint64, 0, math.MaxUint64},
 	} {
 		if got := restoreFileLimit(tc.restoreLimit, tc.saved); got != tc.want {
 			t.Errorf("%s: restoreFileLimit(%d, %d) = %d, want %d", tc.name, tc.restoreLimit, tc.saved, got, tc.want)

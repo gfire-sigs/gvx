@@ -143,10 +143,9 @@ func hugepageLayer(t *testing.T) []byte {
 	return hpGuestLayerData
 }
 
-// forceHugepages makes new memory files take the huge page path for thp. On
-// hosts that do not allow shmem huge pages the kernel ignores the advice, but
-// the Sentry still allocates and saves memory in huge page units, which is
-// what these tests check.
+// forceHugepages enables the huge page path for thp in new memory files. Hosts
+// without shmem huge pages ignore the advice, while the Sentry still allocates
+// and saves in huge page units.
 func forceHugepages(t *testing.T, thp hostTHP) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
@@ -154,6 +153,9 @@ func forceHugepages(t *testing.T, thp hostTHP) {
 	}
 	if hostPageSize := os.Getpagesize(); hostPageSize != int(hostarch.PageSize) {
 		t.Skipf("huge pages are disabled when host page size %d differs from guest page size %d", hostPageSize, hostarch.PageSize)
+	}
+	if hostarch.HugePageSize > maxHugePageBytes {
+		t.Skipf("huge pages are disabled when huge page size %d exceeds %d", hostarch.HugePageSize, maxHugePageBytes)
 	}
 	t.Setenv(HugepagesEnv, "auto")
 	fn := func() hostTHP { return thp }
@@ -266,9 +268,8 @@ func TestHugepagesMemoryLimit(t *testing.T) {
 	}
 }
 
-// TestHugepagesCheckpointRestore saves a guest that filled memory from a huge
-// page memory file under a < 512 MiB memory limit, restores it into a new
-// huge page memory file, and checks that guest memory stays intact.
+// TestHugepagesCheckpointRestore saves and restores a guest using huge page
+// memory files under a 192 MiB limit, verifying guest memory stays intact.
 func TestHugepagesCheckpointRestore(t *testing.T) {
 	forceHugepages(t, hostTHP{ShmemEnabled: "advise", Defrag: "defer"})
 	layer := hugepageLayer(t)
@@ -404,6 +405,9 @@ func TestHugepagesUnderHostLockdown(t *testing.T) {
 	if hostPageSize := os.Getpagesize(); hostPageSize != int(hostarch.PageSize) {
 		t.Skipf("huge pages are disabled when host page size %d differs from guest page size %d", hostPageSize, hostarch.PageSize)
 	}
+	if hostarch.HugePageSize > maxHugePageBytes {
+		t.Skipf("huge pages are disabled when huge page size %d exceeds %d", hostarch.HugePageSize, maxHugePageBytes)
+	}
 	platforms := hugepagePlatforms(t)
 	layerPath := filepath.Join(t.TempDir(), "hpguest.tar")
 	if err := os.WriteFile(layerPath, hugepageLayer(t), 0o600); err != nil {
@@ -430,5 +434,34 @@ func TestHugepagesUnderHostLockdown(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestReadTHPOptionRejectsSymlinkAndDirectory(t *testing.T) {
+	dir := t.TempDir()
+	reg := filepath.Join(dir, "shmem_enabled")
+	if err := os.WriteFile(reg, []byte("always [advise] never\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTHPOption(reg); got != "advise" {
+		t.Fatalf("readTHPOption(regular) = %q, want advise", got)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(reg, link); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTHPOption(link); got != "" {
+		t.Fatalf("readTHPOption(symlink) = %q, want empty", got)
+	}
+	if got := readTHPOption(dir); got != "" {
+		t.Fatalf("readTHPOption(dir) = %q, want empty", got)
+	}
+	oversized := filepath.Join(dir, "oversized")
+	pad := "[advise] " + strings.Repeat("a ", maxTHPOptionBytes) + "\n"
+	if err := os.WriteFile(oversized, []byte(pad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTHPOption(oversized); got != "" {
+		t.Fatalf("readTHPOption(oversized) = %q, want empty", got)
 	}
 }

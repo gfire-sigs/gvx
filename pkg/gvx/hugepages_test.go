@@ -29,6 +29,12 @@ func TestParseTHPOption(t *testing.T) {
 		"always madvise never":                           "",
 		"":                                               "",
 		"[]":                                             "",
+		"[always] [never]":                               "",
+		"[[advise]]":                                     "",
+		"[a]b[c]":                                        "",
+		"[\x1b[31madvise\x1b[0m]":                        "",
+		"[UPPER]":                                        "",
+		"[" + strings.Repeat("a", maxTHPTokenLen+1) + "]": "",
 	} {
 		if got := parseTHPOption(in); got != want {
 			t.Errorf("parseTHPOption(%q) = %q, want %q", in, got, want)
@@ -58,11 +64,14 @@ func TestHugepageOpts(t *testing.T) {
 		{" ON ", "advise", "madvise", want{true, true, false, false}, "defrag=madvise"},
 		{"on", "advise", "", want{true, true, false, false}, "defrag=unknown"},
 		{"off", "advise", "never", want{}, "GVX_HUGEPAGES=off"},
-		{" OFF ", "always", "always", want{}, "GVX_HUGEPAGES=off"},
-		{"bogus", "always", "always", want{false, false, false, true}, `unknown GVX_HUGEPAGES value "bogus"`},
+		{" OFF ", "always", "always", want{false, false, true, false}, "GVX_HUGEPAGES=off"},
+		{"off", "within_size", "never", want{false, false, true, false}, "GVX_HUGEPAGES=off"},
+		{"bogus", "always", "always", want{false, false, true, true}, `unknown GVX_HUGEPAGES value "bogus"`},
 		{"", "always", "madvise", want{true, false, true, false}, "shmem_enabled=always"},
 		{"", "within_size", "never", want{true, false, true, false}, "shmem_enabled=within_size"},
 		{"", "force", "never", want{true, false, false, false}, "shmem_enabled=force"},
+		{"", "weird\x1bvalue", "never", want{}, `shmem_enabled="weird\x1bvalue"`},
+		{"on", "advise", "weird\x1bdefrag", want{true, true, false, false}, `defrag="weird\x1bdefrag"`},
 	} {
 		var o pgalloc.MemoryFileOpts
 		reason, warn := hugepageOpts(tc.mode, hostTHP{tc.shmem, tc.defrag}, &o)
