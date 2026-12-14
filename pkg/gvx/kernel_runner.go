@@ -35,7 +35,6 @@ import (
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
@@ -114,10 +113,6 @@ func (m *logMultiplexer) Emit(depth int, level log.Level, timestamp time.Time, f
 	}
 }
 
-// DirectMmapEnv set to "off" makes read-only mappings of host files use the
-// chunk cache instead of the host file. See hostfs.DirectMmap.
-const DirectMmapEnv = "GVX_DIRECT_MMAP"
-
 var (
 	runtimeGlobalsOnce sync.Once
 	runtimeLogMux      logMultiplexer
@@ -135,9 +130,6 @@ func initRuntimeGlobals() {
 		if os.Getenv("GVX_STRACE") != "" {
 			strace.Initialize()
 			strace.EnableAll(strace.SinkTypeLog)
-		}
-		if os.Getenv(DirectMmapEnv) == "off" {
-			hostfs.DirectMmap = false
 		}
 		cpuid.Initialize()
 		if runtime.GOOS == "linux" {

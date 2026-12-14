@@ -16,10 +16,17 @@ package hostfs
 
 import "testing"
 
-// useChunkCache runs t with DirectMmap off, for tests of the chunk cache
-// itself.
-func useChunkCache(t *testing.T) {
-	old := DirectMmap
-	DirectMmap = false
-	t.Cleanup(func() { DirectMmap = old })
+func TestWorkspaceSetDirectMmap(t *testing.T) {
+	e := newEnv(t)
+	if got, want := e.ws.DirectMmap(), directMmapHostSupported(); got != want {
+		t.Fatalf("initial DirectMmap() = %v, want %v", got, want)
+	}
+	e.ws.SetDirectMmap(false)
+	if e.ws.DirectMmap() {
+		t.Fatal("DirectMmap() = true after SetDirectMmap(false)")
+	}
+	e.ws.SetDirectMmap(true)
+	if got, want := e.ws.DirectMmap(), directMmapHostSupported(); got != want {
+		t.Fatalf("DirectMmap() after SetDirectMmap(true) = %v, want %v", got, want)
+	}
 }

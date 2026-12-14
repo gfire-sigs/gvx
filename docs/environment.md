@@ -18,11 +18,11 @@ These variables configure or trace a running sandbox.
 | :--- | :--- | :--- | :--- |
 | `GVX_DEBUG_LOG` | Any value prints the Sentry kernel log on stderr. `2` adds debug lines, including unresolved guest faults. | Off | `pkg/gvx/kernel_runner.go` |
 | `GVX_STRACE` | Any value traces guest Linux system calls and return values on stderr. | Off | `pkg/gvx/kernel_runner.go` |
-| `GVX_DIRECT_MMAP` | `off` serves read-only and private mappings of `hostfs` files from the chunk cache instead of mapping the host file directly (Linux). | On | `pkg/gvx/kernel_runner.go` |
+| `GVX_DIRECT_MMAP` | `off`, `0`, or `false` serves read-only and private `hostfs` mappings from the chunk cache instead of mapping the host file directly. Applies only on 4 KiB Linux and Android `systrap`. | On on 4 KiB Linux and Android `systrap`; off elsewhere | `pkg/gvx/chunkmemory.go` |
 | `GVX_SYSTRAP_TRACE` | Windows `systrap` trace level: `1` prints guest exception stops; `2` adds patched-trap stops and a 3 s stub state dump; `3` prints exception stops and dumps without patched traps; `4` adds 5 ms hot-PC sampling to `3`. | Off | `pkg/sentry/platform/systrap/debug_windows.go` |
 | `GVX_SYSTRAP_FASTPATH` | Windows `systrap`: `1` requires the fast path and fails `New` when its self-test fails; `0` disables the fast path. | Try the fast path and fall back to the debug path | `pkg/sentry/platform/systrap/fastpath_windows.go` |
 | `GVX_SYSTRAP_SPIN_US` | Windows `systrap` spin windows as `stub,sentry` in microseconds. An invalid value fails `New`. | `64,8` | `pkg/sentry/platform/systrap/spin_windows.go` |
-| `GVX_SYSTRAP_SUBBLOCKS` | Linux `systrap`: `1` runs the 16 KiB sub-block layer on a 4 KiB host to exercise the 16 KiB host code path in CI. | On only when the host page size exceeds 4 KiB | `pkg/sentry/platform/systrap/subblock_xplat.go` |
+| `GVX_SYSTRAP_SUBBLOCKS` | Linux `systrap`: `1` runs the 16 KiB sub-block layer on a 4 KiB host to exercise the 16 KiB host code path in CI. | On only when the host page size exceeds 4 KiB | `pkg/sentry/platform/systrap/subblock_xplat.go`, `pkg/gvx/chunkmemory.go` |
 | `GVX_ALLOW_NO_HYPERVISOR` | `1` lets `--backend=auto` and checkpoint restore accept Windows `systrap`. Hypervisor tests skip when the hypervisor is absent. | Off | `pkg/gvx/sandbox.go`, `pkg/gvx/restore.go`, `internal/hvtest/hvtest.go`, `pkg/gvx/extension_conformance_test.go`, `pkg/sentry/platform/hvf/hvf_darwin_test.go`, `pkg/sentry/platform/hvf/hypervisor_darwin_test.go`, `e2e/sandbox_e2e_test.go`, `pkg/gvx/sandbox_hw_test.go`, `pkg/rungvx/main_hw_test.go`, `pkg/gvx/guest_features_darwin_arm64_test.go`, `pkg/gvx/vdso_hvf_darwin_test.go` |
 
 `gvx` sets these three internal variables for child processes; only `GVX_HVF_SIGNED` documents a caller override.

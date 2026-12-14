@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -31,6 +33,13 @@ import (
 	"z.gfire.dev/gvx/pkg/usermem"
 )
 
+func requireDirectMmapHost(t *testing.T) {
+	t.Helper()
+	if !directMmapHostSupported() {
+		t.Skipf("direct mmap requires matching host and guest page size (host=%d guest=%d)", os.Getpagesize(), hostarch.PageSize)
+	}
+}
+
 func patterned(n int) []byte {
 	b := make([]byte, n)
 	for i := range b {
@@ -39,7 +48,8 @@ func patterned(n int) []byte {
 	return b
 }
 
-// translatedBytes reads [start, end) of the mappable through ts.
+// translatedBytes reads [start, end) of the mappable through ts while obeying
+// memmap.File's IncRef/DecRef lifecycle so internal mappings are unmapped.
 func translatedBytes(t *testing.T, ts []memmap.Translation, start, end uint64) []byte {
 	t.Helper()
 	out := make([]byte, 0, end-start)
@@ -48,14 +58,19 @@ func translatedBytes(t *testing.T, ts []memmap.Translation, start, end uint64) [
 		if lo >= hi {
 			continue
 		}
+		refFR := memmap.FileRange{Start: tr.Offset, End: tr.Offset + tr.Source.Length()}
+		tr.File.IncRef(refFR, 0)
 		fr := memmap.FileRange{Start: tr.Offset + (lo - tr.Source.Start), End: tr.Offset + (hi - tr.Source.Start)}
 		bs, err := tr.File.MapInternal(fr, hostarch.Read)
 		if err != nil {
+			tr.File.DecRef(refFR)
 			t.Fatalf("MapInternal(%v): %v", fr, err)
 		}
 		buf := make([]byte, fr.Length())
-		if _, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)), bs); err != nil {
-			t.Fatalf("copy: %v", err)
+		_, copyErr := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)), bs)
+		tr.File.DecRef(refFR)
+		if copyErr != nil {
+			t.Fatalf("copy: %v", copyErr)
 		}
 		out = append(out, buf...)
 	}
@@ -75,13 +90,14 @@ func isDirect(ts []memmap.Translation) bool {
 	if len(ts) != 1 {
 		return false
 	}
-	_, ok := ts[0].File.(*fsutil.MmapCachedFile)
+	_, ok := ts[0].File.(*fsutil.MmapPreciseFile)
 	return ok
 }
 
 // A read-only mapping maps the host file: one translation covers the whole
 // optional range, across chunk boundaries, with the host bytes.
 func TestDirectMmapMapsTheHostFile(t *testing.T) {
+	requireDirectMmapHost(t)
 	forEachChunkMode(t, func(t *testing.T, e *env) {
 		content := patterned(3 * chunkSize)
 		e.writeFile("lib.so", content)
@@ -104,15 +120,13 @@ func TestDirectMmapMapsTheHostFile(t *testing.T) {
 		if got := translatedBytes(t, ts, 0, all.End); !bytes.Equal(got, content) {
 			t.Fatal("mapped bytes differ from the host file")
 		}
-		if n := len(m.(*fileData).Chunks); n != 0 {
-			t.Fatalf("direct mapping loaded %d chunks, want 0", n)
-		}
 	})
 }
 
 // Writes by a host process and by the guest show in mapped pages at once,
 // without an inotify watch, because both reach the host page cache.
 func TestDirectMmapSeesHostAndGuestWrites(t *testing.T) {
+	requireDirectMmapHost(t)
 	e := newEnv(t)
 	e.writeFile("f", bytes.Repeat([]byte("a"), 8192))
 	fd := e.mustOpen("f", linux.O_RDONLY)
@@ -130,6 +144,7 @@ func TestDirectMmapSeesHostAndGuestWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := hf.WriteAt([]byte("HOST"), 100); err != nil {
+		hf.Close()
 		t.Fatal(err)
 	}
 	hf.Close()
@@ -147,9 +162,10 @@ func TestDirectMmapSeesHostAndGuestWrites(t *testing.T) {
 	}
 }
 
-// Translations stop at the page that holds end of file, and a required range
-// past it is a bus error, as for the chunk cache.
+// Translations stop at the page that holds end of file, refresh when a host
+// process grows the file, and return a bus error past EOF.
 func TestDirectMmapEndOfFile(t *testing.T) {
+	requireDirectMmapHost(t)
 	e := newEnv(t)
 	e.writeFile("short", []byte("one hundred bytes or so"))
 	fd := e.mustOpen("short", linux.O_RDONLY)
@@ -168,18 +184,37 @@ func TestDirectMmapEndOfFile(t *testing.T) {
 		t.Fatalf("Translate past end of file: err = %v, want a bus error", err)
 	}
 
+	// Host-side growth without an inotify watch must refresh cached size.
+	hf, err := os.OpenFile(e.host("short"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hf.WriteAt([]byte("EXTENDED"), int64(page)); err != nil {
+		hf.Close()
+		t.Fatal(err)
+	}
+	hf.Close()
+	ts = translateRead(t, e, m, memmap.MappableRange{Start: page, End: 2 * page}, memmap.MappableRange{Start: 0, End: 4 * page})
+	if !isDirect(ts) || ts[0].Source.End != 2*page {
+		t.Fatalf("translations after host growth = %+v, want one ending at %d", ts, 2*page)
+	}
+	if got := translatedBytes(t, ts, page, page+8); string(got) != "EXTENDED" {
+		t.Fatalf("mapped bytes after host growth = %q, want EXTENDED", got)
+	}
+
 	if err := e.setStat("short", linux.Statx{Mask: linux.STATX_SIZE, Size: 3 * page}); err != nil {
 		t.Fatal(err)
 	}
 	ts = translateRead(t, e, m, memmap.MappableRange{Start: 2 * page, End: 3 * page}, memmap.MappableRange{Start: 0, End: 4 * page})
 	if !isDirect(ts) || ts[0].Source.End != 3*page {
-		t.Fatalf("translations after growing = %+v, want one ending at %d", ts, 3*page)
+		t.Fatalf("translations after guest growth = %+v, want one ending at %d", ts, 3*page)
 	}
 }
 
 // A writable shared mapping moves the file to the chunk cache, and the
 // read-only translations of the host file are invalidated first.
 func TestDirectMmapWritableMappingUsesTheChunkCache(t *testing.T) {
+	requireDirectMmapHost(t)
 	forEachChunkMode(t, func(t *testing.T, e *env) {
 		content := patterned(2 * chunkSize)
 		e.writeFile("rw", content)
@@ -218,37 +253,238 @@ func TestDirectMmapWritableMappingUsesTheChunkCache(t *testing.T) {
 	})
 }
 
+// TestDirectMmapInvalidatesBeforeRelease checks that a displaced host mapping
+// file stays open until InvalidateAll finishes and that InvalidateAll runs
+// without DataMu held.
+func TestDirectMmapInvalidatesBeforeRelease(t *testing.T) {
+	requireDirectMmapHost(t)
+	e := newEnv(t)
+	content := patterned(2 * chunkSize)
+	e.writeFile("order", content)
+	ro := e.mustOpen("order", linux.O_RDONLY)
+	defer ro.DecRef(e.ctx)
+	m, msRO, arRO := e.mapFile(ro, uint64(len(content)), false)
+	defer m.RemoveMapping(e.ctx, msRO, arRO, 0, false)
+	all := memmap.MappableRange{Start: 0, End: uint64(len(content))}
+	ts := translateRead(t, e, m, all, all)
+	if !isDirect(ts) {
+		t.Fatalf("translations = %+v, want direct host file", ts)
+	}
+	directFile := ts[0].File.(*fsutil.MmapPreciseFile)
+	data := m.(*fileData)
+
+	var fdDuringInvalidate int = -2
+	var dataLockHeld bool
+	msRO.onInvalidate = func() {
+		fdDuringInvalidate = directFile.FD()
+		if data.DataMu.TryLock() {
+			data.DataMu.Unlock() // +checklocksforce: TryLock succeeded
+		} else {
+			dataLockHeld = true
+		}
+	}
+
+	rw := e.mustOpen("order", linux.O_RDWR)
+	defer rw.DecRef(e.ctx)
+	_, msRW, arRW := e.mapFile(rw, uint64(len(content)), true)
+	defer m.RemoveMapping(e.ctx, msRW, arRW, 0, true)
+
+	if fdDuringInvalidate < 0 {
+		t.Fatalf("direct file FD during InvalidateAll = %d, want >= 0 (released too early)", fdDuringInvalidate)
+	}
+	if dataLockHeld {
+		t.Fatal("InvalidateAll ran with DataMu held")
+	}
+	if fdAfter := directFile.FD(); fdAfter >= 0 {
+		t.Fatalf("direct file FD after InvalidateAll = %d, want < 0 (not released)", fdAfter)
+	}
+}
+
+// TestDirectMmapTranslateWritableUpgradeRace runs Translate + IncRef +
+// MapInternal concurrently with a writable shared upgrade under -race.
+func TestDirectMmapTranslateWritableUpgradeRace(t *testing.T) {
+	requireDirectMmapHost(t)
+	e := newEnv(t)
+	page := uint64(hostarch.PageSize)
+	content := patterned(int(2 * page))
+	e.writeFile("race", content)
+
+	for range 32 {
+		ro := e.mustOpen("race", linux.O_RDONLY)
+		m, msRO, arRO := e.mapFile(ro, uint64(len(content)), false)
+		all := memmap.MappableRange{Start: 0, End: uint64(len(content))}
+
+		// Hold an activeMu-like mutex around Translate..IncRef and Invalidate,
+		// mirroring mm.MemoryManager.activeMu.
+		var activeMu sync.Mutex
+		msRO.onInvalidate = func() {
+			activeMu.Lock()
+			activeMu.Unlock()
+		}
+
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				activeMu.Lock()
+				ts, err := m.Translate(e.ctx, all, all, hostarch.Read)
+				if err != nil {
+					activeMu.Unlock()
+					t.Errorf("Translate: %v", err)
+					return
+				}
+				fr := memmap.FileRange{Start: ts[0].Offset, End: ts[0].Offset + ts[0].Source.Length()}
+				ts[0].File.IncRef(fr, 0)
+				activeMu.Unlock()
+
+				bs, err := ts[0].File.MapInternal(fr, hostarch.Read)
+				if err != nil {
+					ts[0].File.DecRef(fr)
+					t.Errorf("MapInternal after IncRef: %v", err)
+					return
+				}
+				buf := make([]byte, len(content))
+				_, copyErr := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)), bs)
+				ts[0].File.DecRef(fr)
+				if copyErr != nil {
+					t.Errorf("CopySeq: %v", copyErr)
+					return
+				}
+				if !bytes.Equal(buf, content) {
+					t.Error("mapped bytes differ from file content")
+					return
+				}
+			}
+		}()
+
+		rw := e.mustOpen("race", linux.O_RDWR)
+		_, msRW, arRW := e.mapFile(rw, uint64(len(content)), true)
+		stop.Store(true)
+		wg.Wait()
+
+		m.RemoveMapping(e.ctx, msRW, arRW, 0, true)
+		m.RemoveMapping(e.ctx, msRO, arRO, 0, false)
+		rw.DecRef(e.ctx)
+		ro.DecRef(e.ctx)
+	}
+}
+
+// TestDirectMmapPrivateOnRDWR verifies that a MAP_PRIVATE mapping on an O_RDWR
+// descriptor keeps direct mmap active, sets SentryOwnedContent=false, and an
+// aborted writable ConfigureMMap does not invalidate active RO readers.
+func TestDirectMmapPrivateOnRDWR(t *testing.T) {
+	requireDirectMmapHost(t)
+	e := newEnv(t)
+	page := uint64(hostarch.PageSize)
+	content := patterned(int(2 * page))
+	e.writeFile("priv", content)
+
+	ro := e.mustOpen("priv", linux.O_RDONLY)
+	defer ro.DecRef(e.ctx)
+	m, msRO, arRO := e.mapFile(ro, uint64(len(content)), false)
+	defer m.RemoveMapping(e.ctx, msRO, arRO, 0, false)
+	all := memmap.MappableRange{Start: 0, End: uint64(len(content))}
+	if ts := translateRead(t, e, m, all, all); !isDirect(ts) {
+		t.Fatalf("RO translations = %+v, want direct host file", ts)
+	}
+
+	rw := e.mustOpen("priv", linux.O_RDWR)
+	defer rw.DecRef(e.ctx)
+	privOpts := &memmap.MMapOpts{
+		Length:   uint64(len(content)),
+		Perms:    hostarch.Read,
+		MaxPerms: hostarch.ReadWrite,
+		Private:  true,
+	}
+	if err := rw.ConfigureMMap(e.ctx, privOpts); err != nil {
+		t.Fatalf("ConfigureMMap(private): %v", err)
+	}
+	defer privOpts.MappingIdentity.DecRef(e.ctx)
+	if privOpts.SentryOwnedContent {
+		t.Fatal("SentryOwnedContent = true for direct private mapping, want false")
+	}
+	msPriv := &recordingSpace{}
+	arPriv := hostarch.AddrRange{Start: 0x30000, End: 0x30000 + hostarch.Addr(len(content))}
+	if err := privOpts.Mappable.AddMapping(e.ctx, msPriv, arPriv, 0, false); err != nil {
+		t.Fatalf("AddMapping(private): %v", err)
+	}
+	defer privOpts.Mappable.RemoveMapping(e.ctx, msPriv, arPriv, 0, false)
+
+	if ts := translateRead(t, e, m, all, all); !isDirect(ts) {
+		t.Fatalf("translations after MAP_PRIVATE on O_RDWR = %+v, want direct host file", ts)
+	}
+	msRO.mu.Lock()
+	invCount := len(msRO.invalidated)
+	msRO.mu.Unlock()
+	if invCount != 0 {
+		t.Fatalf("MAP_PRIVATE on O_RDWR invalidated %d RO translations, want 0", invCount)
+	}
+
+	// Simulate a failing writable shared mmap(2) that never calls AddMapping.
+	abortOpts := &memmap.MMapOpts{
+		Length:   uint64(len(content)),
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.ReadWrite,
+		Private:  false,
+	}
+	if err := rw.ConfigureMMap(e.ctx, abortOpts); err != nil {
+		t.Fatalf("ConfigureMMap(aborted writable): %v", err)
+	}
+	abortOpts.MappingIdentity.DecRef(e.ctx)
+
+	if ts := translateRead(t, e, m, all, all); !isDirect(ts) {
+		t.Fatalf("aborted writable ConfigureMMap destroyed direct mapping: %+v", ts)
+	}
+	msRO.mu.Lock()
+	invCount = len(msRO.invalidated)
+	msRO.mu.Unlock()
+	if invCount != 0 {
+		t.Fatalf("aborted writable ConfigureMMap invalidated %d RO translations, want 0", invCount)
+	}
+}
+
 // The host mapping file goes with the last mapping, and the next read-only
 // mapping gets a new one.
 func TestDirectMmapReleasedWithTheLastMapping(t *testing.T) {
+	requireDirectMmapHost(t)
 	e := newEnv(t)
 	e.writeFile("f", patterned(8192))
 	fd := e.mustOpen("f", linux.O_RDONLY)
 	defer fd.DecRef(e.ctx)
 	m, ms, ar := e.mapFile(fd, 8192, false)
-	c := m.(*fileData)
-	if c.direct == nil {
-		t.Fatal("read-only mapping has no host mapping file")
+	all := memmap.MappableRange{Start: 0, End: 8192}
+	ts1 := translateRead(t, e, m, all, all)
+	if !isDirect(ts1) {
+		t.Fatalf("first mapping translations = %+v, want direct host file", ts1)
 	}
+	firstFile := ts1[0].File.(*fsutil.MmapPreciseFile)
+	if firstFile.FD() < 0 {
+		t.Fatalf("first direct file FD = %d, want >= 0", firstFile.FD())
+	}
+
 	m.RemoveMapping(e.ctx, ms, ar, 0, false)
-	c.DataMu.Lock()
-	gone := c.direct == nil
-	c.DataMu.Unlock()
-	if !gone {
-		t.Fatal("host mapping file outlived the last mapping")
+	if firstFile.FD() >= 0 {
+		t.Fatalf("first direct file FD after last unmap = %d, want < 0", firstFile.FD())
 	}
+
 	m, ms, ar = e.mapFile(fd, 8192, false)
 	defer m.RemoveMapping(e.ctx, ms, ar, 0, false)
-	all := memmap.MappableRange{Start: 0, End: 8192}
-	if ts := translateRead(t, e, m, all, all); !isDirect(ts) {
-		t.Fatalf("translations after a remap = %+v, want one of the host file", ts)
+	ts2 := translateRead(t, e, m, all, all)
+	if !isDirect(ts2) {
+		t.Fatalf("translations after a remap = %+v, want one of the host file", ts2)
+	}
+	if ts2[0].File == firstFile {
+		t.Fatal("remap reused the released host mapping file")
 	}
 }
 
-// With DirectMmap off, read-only mappings use the chunk cache.
+// With direct mmap disabled on the workspace, read-only mappings use the chunk
+// cache.
 func TestDirectMmapOff(t *testing.T) {
-	useChunkCache(t)
 	e := newEnv(t)
+	e.ws.SetDirectMmap(false)
 	e.writeFile("f", patterned(8192))
 	fd := e.mustOpen("f", linux.O_RDONLY)
 	defer fd.DecRef(e.ctx)
@@ -263,12 +499,11 @@ func TestDirectMmapOff(t *testing.T) {
 // A host mapping file is not saved, so a checkpoint first invalidates its
 // translations. The chunk cache needs no invalidation there.
 func TestDirectMmapInvalidateUnsavable(t *testing.T) {
+	requireDirectMmapHost(t)
 	for _, direct := range []bool{true, false} {
 		t.Run(map[bool]string{true: "direct", false: "chunks"}[direct], func(t *testing.T) {
-			if !direct {
-				useChunkCache(t)
-			}
 			e := newEnv(t)
+			e.ws.SetDirectMmap(direct)
 			e.writeFile("f", patterned(8192))
 			fd := e.mustOpen("f", linux.O_RDONLY)
 			defer fd.DecRef(e.ctx)

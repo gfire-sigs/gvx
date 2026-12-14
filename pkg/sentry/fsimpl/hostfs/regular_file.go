@@ -492,15 +492,12 @@ func (fd *regularFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) e
 	if err != nil {
 		return translateHostError(err)
 	}
-	writable := fd.vfsfd.IsWritable() && fd.vfsfd.IsReadable()
-	if err := fd.dentry.inode.data.attachHandle(h, writable); err != nil {
-		return translateHostError(err)
-	}
 	if err := vfs.GenericConfigureMMap(&fd.vfsfd, &fd.dentry.inode.data, opts); err != nil {
 		return err
 	}
+	writable := !opts.Private && opts.MaxPerms.Write && fd.vfsfd.IsWritable() && fd.vfsfd.IsReadable()
 	fd.dentry.inode.data.reserveHandle(h, writable)
-	opts.SentryOwnedContent = true
+	opts.SentryOwnedContent = writable || !fd.dentry.inode.fs.ws.DirectMmap()
 	return nil
 }
 
@@ -570,14 +567,14 @@ type fileData struct {
 	mh         *hostHandle `state:"nosave"`
 	mhID       hostID      `state:"nosave"`
 	mhWritable bool        `state:"nosave"`
-	// direct is the host mapping file of a read-only activation when
-	// DirectMmap applies, else nil. Translate then maps the host file instead
-	// of chunks. directStale is set when direct was dropped and existing
-	// translations must be invalidated.
-	direct            *fsutil.MmapCachedFile `state:"nosave"`
-	directStale       bool                   `state:"nosave"`
-	pending           *hostHandle            `state:"nosave"`
-	pendingWritable   bool                   `state:"nosave"`
+	// direct is the host mapping file of a read-only activation when direct
+	// mmap applies, else nil. Translate then maps the host file instead of
+	// chunks. staleDirect holds displaced host mapping files whose translations
+	// must be invalidated before MappableRelease runs.
+	direct            *fsutil.MmapPreciseFile   `state:"nosave"`
+	staleDirect       []*fsutil.MmapPreciseFile `state:"nosave"`
+	pending           *hostHandle               `state:"nosave"`
+	pendingWritable   bool                      `state:"nosave"`
 	savedMappings     memmap.MappingSet
 	savedWritableMaps int
 
