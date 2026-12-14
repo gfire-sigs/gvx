@@ -138,7 +138,7 @@ func (c *cancelCriteria) matches(req *Request) bool {
 }
 
 func prepAsyncCancel(_ PrepContext, sqe *linux.IOUringSqe, req *Request) error {
-	if sqe.OffOrAddrOrCmdOp != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+	if sqe.OffOrAddrOrCmdOp != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 || req.SQEPad2() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
@@ -202,7 +202,11 @@ func issueAsyncCancel(ic *IssueContext, req *Request) Result {
 	if !ok || args == nil {
 		return Result{Err: linuxerr.EINVAL}
 	}
-	file, node, err := resolveCancelFile(r, ic.Task, &req.id, args.Flags, args.FD)
+	resolveFlags := args.Flags
+	if req.SQE.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		resolveFlags |= linux.IORING_ASYNC_CANCEL_FD_FIXED
+	}
+	file, node, err := resolveCancelFile(r, ic.Task, &req.id, resolveFlags, args.FD)
 	if err != nil {
 		return Result{Err: err}
 	}
@@ -258,8 +262,8 @@ func cancelReturnsCount(opcode uint8) bool {
 // EALREADY, or ENOENT).
 //
 // +checklocksexclude:r.mu
-func (r *Ring) tryCancel(ctx context.Context, self *Request, crit *cancelCriteria) Result {
-	return r.tryCancelMode(ctx, self, crit, false)
+func (r *Ring) tryCancel(ctx context.Context, crit *cancelCriteria) Result {
+	return r.tryCancelMode(ctx, nil, crit, false)
 }
 
 // +checklocksexclude:r.mu
@@ -370,13 +374,14 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 		return 0, linuxerr.EINVAL
 	}
 
-	hasDeadline := !(reg.Timeout.Sec == -1 && reg.Timeout.Nsec == -1)
+	hasDeadline := reg.Timeout.Sec != -1 || reg.Timeout.Nsec != -1
 	var deadline ktime.Time
 	if hasDeadline {
 		if !reg.Timeout.Valid() {
 			return 0, linuxerr.EINVAL
 		}
-		deadline = r.Clock().Now().Add(reg.Timeout.ToDuration())
+		// BlockWithDeadline always uses the kernel monotonic clock.
+		deadline = t.Kernel().MonotonicClock().Now().Add(safeTimespecDuration(reg.Timeout))
 	}
 
 	file, node, err := resolveCancelFile(r, t, nil, reg.Flags, reg.Fd)
@@ -454,10 +459,17 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 			}
 			r.mu.Unlock()
 			if !stillPresent {
-				if cancelAll || singleReturnCount {
-					return totalCancelled, nil
+				if totalCancelled > 0 {
+					if cancelAll || singleReturnCount {
+						return totalCancelled, nil
+					}
+					return 0, nil
 				}
-				return 0, nil
+				// Running targets finished without being won by cancel;
+				// re-scan inflight (Linux io_sync_cancel retry loop).
+				waitedTargets = nil
+				waitsRunning = false
+				continue
 			}
 		} else {
 			r.mu.Lock()
@@ -504,9 +516,7 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 				if cand.inRingList.Load() != 0 {
 					waitedTargets = append(waitedTargets, cand)
 					waitsRunning = true
-					totalCancelled++
 					if !cancelAll {
-						singleReturnCount = cancelReturnsCount(cand.SQE.Opcode)
 						break
 					}
 				}
@@ -534,10 +544,15 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 		}
 		r.mu.Unlock()
 		if !stillPresent {
-			if cancelAll || singleReturnCount {
-				return totalCancelled, nil
+			if totalCancelled > 0 {
+				if cancelAll || singleReturnCount {
+					return totalCancelled, nil
+				}
+				return 0, nil
 			}
-			return 0, nil
+			waitedTargets = nil
+			waitsRunning = false
+			continue
 		}
 
 		blockErr := t.BlockWithDeadline(ch, hasDeadline && waitsRunning, deadline)

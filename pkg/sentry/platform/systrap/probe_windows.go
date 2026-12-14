@@ -77,7 +77,8 @@ func (as *addressSpace) installCode(ctx context.Context, mm platform.MemoryManag
 		as.p.priv.release(pg)
 		return err
 	}
-	as.blocks[base] = &execBlock{base: base, state: blockExec, priv: pg, hasPriv: true, sites: sites, slots: slots}
+	as.patchSeq++
+	as.blocks[base] = &execBlock{base: base, state: blockExec, priv: pg, hasPriv: true, sites: sites, slots: slots, gen: as.patchSeq}
 	return flushInstructionCache(as.sp.proc, uintptr(base), blockSize)
 }
 

@@ -56,8 +56,18 @@ var ErrCheckpointExecActive = errors.New("gvx: active exec sessions prevent chec
 // Deprecated: Checkpoint now quiesces and records active rpcfs mounts.
 var ErrCheckpointRPCFSActive = errors.New("gvx: unmount active rpcfs proxy mounts before checkpointing")
 
-// ErrCheckpointNATTunnelActive reports that a NAT tunnel still needs to drain.
-var ErrCheckpointNATTunnelActive = errors.New("gvx: close active NAT control tunnels that used bandwidth limits before checkpointing")
+// ErrCheckpointNATTunnelActive reports that a relay of a net.dial tunnel or a
+// published TCP connection still called into the guest Netstack when the
+// checkpoint context ended. The checkpoint fails and restores the prior pause
+// state of the guest.
+var ErrCheckpointNATTunnelActive = errors.New("gvx: a guest TCP relay did not drain before the checkpoint context ended")
+
+// ErrCheckpointPublishedUDPActive reports that a published UDP port still has
+// an open session. The checkpoint drain ends guest TCP relays only, so the
+// session relay still waits in a read on the guest Netstack. The checkpoint
+// fails and restores the prior pause state of the guest. The session ends
+// after net.udp.idle_timeout passes without a datagram.
+var ErrCheckpointPublishedUDPActive = errors.New("gvx: a published UDP session is still open")
 
 // ErrCheckpointEphemeralVolume reports that checkpointing rejects sandboxes
 // started with an ephemeral ext4lite volume.
@@ -127,6 +137,7 @@ type ManifestMount struct {
 	Label           string               `json:"label,omitempty"`
 	SingleFile      bool                 `json:"single_file,omitempty"`
 	Ephemeral       bool                 `json:"ephemeral,omitempty"`
+	NoAtime         bool                 `json:"noatime,omitempty"`
 	Scratch         bool                 `json:"scratch,omitempty"`
 	PermMode        HostPermMode         `json:"perm_mode,omitempty"`
 	SymlinkMode     SymlinkMode          `json:"symlink_mode,omitempty"`
@@ -381,6 +392,7 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 			Dynamic:         sm.dynamic,
 			Label:           label,
 			Ephemeral:       sm.Ephemeral,
+			NoAtime:         sm.NoAtime && sm.Kind == MountVolume && sm.volume != nil,
 			Scratch:         sm.Scratch,
 			PermMode:        permMode,
 			SymlinkMode:     symlinkMode,
@@ -571,6 +583,75 @@ func (s *Sandbox) syncAndVerifyCappedVolumes(k *kernel.Kernel) error {
 	return nil
 }
 
+// inspectLiveVolumeNoAtime queries the live VFS NoATime flag for each mounted
+// ext4lite volume in mounts. It skips entries that the guest unmounted or
+// overmounted.
+func (s *Sandbox) inspectLiveVolumeNoAtime(k *kernel.Kernel, mounts []sandboxMount) map[string]bool {
+	if k == nil {
+		return nil
+	}
+	hasExt4 := false
+	for _, sm := range mounts {
+		if sm.Kind == MountVolume && sm.volume != nil {
+			hasExt4 = true
+			break
+		}
+	}
+	if !hasExt4 {
+		return nil
+	}
+	sctx := k.SupervisorContext()
+	root, mntns, err := s.guestRoot(sctx, k)
+	if err != nil {
+		return nil
+	}
+	defer root.DecRef(sctx)
+	defer mntns.DecRef(sctx)
+	sctxWithRoot := withGuestVFS(sctx, root, mntns)
+	creds := auth.NewRootCredentials(k.RootUserNamespace())
+	vfsObj := k.VFS()
+
+	out := make(map[string]bool)
+	for _, sm := range mounts {
+		if sm.Kind != MountVolume || sm.volume == nil {
+			continue
+		}
+		pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(sm.GuestPath), FollowFinalSymlink: false}
+		vd, err := vfsObj.GetDentryAt(sctxWithRoot, creds, &pop, &vfs.GetDentryOptions{})
+		if err != nil {
+			continue
+		}
+		isMountRoot := vd.Dentry() == vd.Mount().Root() && ext4lite.FilesystemUsesVolume(vd.Mount().Filesystem(), sm.volume)
+		noAtime := vd.Mount().Options().Flags.NoATime
+		vd.DecRef(sctxWithRoot)
+		if isMountRoot {
+			out[sm.GuestPath] = noAtime
+		}
+	}
+	return out
+}
+
+// syncLiveVolumeMountFlags refreshes recorded NoAtime flags on live ext4lite
+// volume mounts from the paused kernel VFS before writing manifest.json.
+func (s *Sandbox) syncLiveVolumeMountFlags(k *kernel.Kernel) {
+	s.mu.Lock()
+	mounts := append([]sandboxMount(nil), s.mounts...)
+	s.mu.Unlock()
+	liveNoAtime := s.inspectLiveVolumeNoAtime(k, mounts)
+	if len(liveNoAtime) == 0 {
+		return
+	}
+	s.mu.Lock()
+	for i := range s.mounts {
+		if s.mounts[i].Kind == MountVolume && s.mounts[i].volume != nil {
+			if noAtime, ok := liveNoAtime[s.mounts[i].GuestPath]; ok {
+				s.mounts[i].NoAtime = noAtime
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
 // AcceptCheckpointConn accepts one connection from Config.ControlListener or
 // Config.CheckpointListener.
 func (s *Sandbox) AcceptCheckpointConn() (net.Conn, error) {
@@ -713,6 +794,16 @@ func (s *Sandbox) snapshotEth0() *netbackend.Eth0Config {
 	return &cfg
 }
 
+// hasOpenPublishedUDPSessions reports whether any published UDP port still
+// has a live relay session. A checkpoint refuses while one is open. It copies
+// the forwarder under s.mu: Close clears the field under the same lock.
+func (s *Sandbox) hasOpenPublishedUDPSessions() bool {
+	s.mu.Lock()
+	pf := s.portForwarder
+	s.mu.Unlock()
+	return pf != nil && pf.HasOpenUDPSessions()
+}
+
 // Checkpoint saves the running sandbox state into the pre-opened bundle files
 // under Config.CheckpointDir. When opts.LeaveRunning is true, Checkpoint
 // resumes the sandbox after writing the bundle. When opts.LeaveRunning is
@@ -727,7 +818,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
-	closing := s.closing || s.closed
+	closing := s.closing || s.closed || s.stopping || s.streamAbort.Load()
 	files := s.ckptFiles
 	readyCh := s.kernelReady
 	doneCh := s.runDone
@@ -777,6 +868,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 
 	s.mu.Lock()
+	closing = s.closing || s.closed || s.stopping || s.streamAbort.Load()
 	files = s.ckptFiles
 	k := s.activeKernel
 	dog := s.activeWatchdog
@@ -785,17 +877,14 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	alreadyQuiesced := s.userPauseQuiesced
 	ioUringPaused := s.userPauseIOUring
 	s.mu.Unlock()
+	if closing {
+		return ErrSandboxClosing
+	}
 	if files == nil {
 		return fmt.Errorf("%w: Config.CheckpointDir must be set before New or Restore", ErrInvalidConfig)
 	}
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
-	}
-	if s.streamAbort.Load() {
-		return ErrSandboxClosing
-	}
-	if s.hasShapedNATControlTunnel() {
-		return ErrCheckpointNATTunnelActive
 	}
 	rpcQuiescers := s.rpcSaveQuiescers()
 	if s.activeExecCount() > 0 {
@@ -838,6 +927,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
+	guestTCPDrained := false
 	defer func() {
 		if !paused {
 			return
@@ -858,8 +948,12 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 				ioUringQuiescedHere = true
 			}
 		}
-		// Resume in the reverse of the quiesce order (C-8): rpcfs mounts,
-		// then the network backends, then io_uring.
+		// Resume in the reverse of the quiesce order (C-8): the guest TCP
+		// drain, rpcfs mounts, then the network backends, then io_uring.
+		if guestTCPDrained {
+			guestTCPDrained = false
+			s.guestTCP.Resume()
+		}
 		if rpcQuiescedHere {
 			for _, q := range rpcQuiescers {
 				if err := q.ResumeAfterSave(); err != nil {
@@ -903,15 +997,16 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}
-	if err := files.rewindAndTruncate(); err != nil {
-		return err
-	}
+	s.syncLiveVolumeMountFlags(k)
 
 	if !alreadyQuiesced {
 		for _, q := range quiescers {
 			q.QuiesceForSave()
 		}
 		quiescedHere = true
+	}
+	if s.hasOpenPublishedUDPSessions() {
+		return ErrCheckpointPublishedUDPActive
 	}
 	if len(rpcQuiescers) > 0 {
 		for _, q := range rpcQuiescers {
@@ -920,6 +1015,13 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		rpcQuiescedHere = true
 	}
 	s.drainDialedUnixConnsForSave()
+	if err := s.guestTCP.Drain(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
+	}
+	guestTCPDrained = true
+	if err := files.rewindAndTruncate(); err != nil {
+		return err
+	}
 	eth0 := s.snapshotEth0()
 
 	var stateSink io.Writer = files.state
@@ -974,6 +1076,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 
 	paused = false
+	guestTCPDrained = false
 	s.detachRPCMountsForStop()
 	s.checkpointStopped.Store(true)
 	s.mu.Lock()
@@ -1000,12 +1103,6 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		return ctx.Err()
 	}
 }
-
-type bufWriteCloser struct {
-	bytes.Buffer
-}
-
-func (*bufWriteCloser) Close() error { return nil }
 
 const checkpointTarChunkSize = 256 << 10
 
@@ -1047,22 +1144,23 @@ func (w abortableWriter) Write(p []byte) (int, error) {
 // state.img, pages.meta, pages.img) without opening host files under lockdown,
 // then writes it as a tar archive to dst.
 func (s *Sandbox) CheckpointStream(ctx context.Context, opts CheckpointOptions, dst io.Writer) error {
-	return s.checkpointStreamRun(ctx, opts, func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
-		return writeCheckpointTar(dst, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes)
+	return s.checkpointStreamRun(ctx, opts, func(manifestBytes []byte, state, pagesMeta, pages *chunkFile) error {
+		return writeCheckpointTar(dst, &s.streamAbort, manifestBytes, state, pagesMeta, pages)
 	})
 }
 
-func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
+func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes []byte, state, pagesMeta, pages *chunkFile) error {
 	tw := tar.NewWriter(abortableWriter{dst: dst, abort: abort})
 	now := time.Now().UTC()
 	entries := []struct {
 		name string
-		data []byte
+		size int64
+		data io.WriterTo
 	}{
-		{checkpointManifestFileName, manifestBytes},
-		{checkpointStateFileName, stateBytes},
-		{checkpointPagesMetaFileName, pagesMetaBytes},
-		{checkpointPagesFileName, pagesBytes},
+		{checkpointManifestFileName, int64(len(manifestBytes)), bytes.NewReader(manifestBytes)},
+		{checkpointStateFileName, state.Len(), state},
+		{checkpointPagesMetaFileName, pagesMeta.Len(), pagesMeta},
+		{checkpointPagesFileName, pages.Len(), pages},
 	}
 	for _, entry := range entries {
 		if abort != nil && abort.Load() {
@@ -1071,12 +1169,12 @@ func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes, stateB
 		if err := tw.WriteHeader(&tar.Header{
 			Name:    entry.name,
 			Mode:    0o600,
-			Size:    int64(len(entry.data)),
+			Size:    entry.size,
 			ModTime: now,
 		}); err != nil {
 			return fmt.Errorf("gvx: write tar header %s: %w", entry.name, err)
 		}
-		if _, err := tw.Write(entry.data); err != nil {
+		if _, err := entry.data.WriteTo(tw); err != nil {
 			return fmt.Errorf("gvx: write tar body %s: %w", entry.name, err)
 		}
 	}
@@ -1094,7 +1192,7 @@ func writeCheckpointTar(dst io.Writer, abort *atomic.Bool, manifestBytes, stateB
 func (s *Sandbox) checkpointStreamRun(
 	ctx context.Context,
 	opts CheckpointOptions,
-	streamFn func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error,
+	streamFn func(manifestBytes []byte, state, pagesMeta, pages *chunkFile) error,
 ) (retErr error) {
 	if err := s.checkEphemeralCheckpointGuard(); err != nil {
 		return err
@@ -1105,7 +1203,7 @@ func (s *Sandbox) checkpointStreamRun(
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
-	closing := s.closing || s.closed
+	closing := s.closing || s.closed || s.stopping || s.streamAbort.Load()
 	readyCh := s.kernelReady
 	doneCh := s.runDone
 	s.mu.Unlock()
@@ -1150,6 +1248,7 @@ func (s *Sandbox) checkpointStreamRun(
 	}
 
 	s.mu.Lock()
+	closing = s.closing || s.closed || s.stopping || s.streamAbort.Load()
 	k := s.activeKernel
 	dog := s.activeWatchdog
 	quiescers := s.saveQuiescersLocked()
@@ -1157,14 +1256,11 @@ func (s *Sandbox) checkpointStreamRun(
 	alreadyQuiesced := s.userPauseQuiesced
 	ioUringPaused := s.userPauseIOUring
 	s.mu.Unlock()
-	if k == nil {
-		return errors.New("gvx: sandbox is not running")
-	}
-	if s.streamAbort.Load() {
+	if closing {
 		return ErrSandboxClosing
 	}
-	if s.hasShapedNATControlTunnel() {
-		return ErrCheckpointNATTunnelActive
+	if k == nil {
+		return errors.New("gvx: sandbox is not running")
 	}
 	rpcQuiescers := s.rpcSaveQuiescers()
 	if s.activeExecCount() > 0 {
@@ -1203,6 +1299,7 @@ func (s *Sandbox) checkpointStreamRun(
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
 	rpcQuiescedHere := false
+	guestTCPDrained := false
 	resumeOrRestore := func(err error) error {
 		if !paused {
 			return err
@@ -1224,8 +1321,12 @@ func (s *Sandbox) checkpointStreamRun(
 				ioUringQuiescedHere = true
 			}
 		}
-		// Resume in the reverse of the quiesce order (C-8): rpcfs mounts,
-		// then the network backends, then io_uring.
+		// Resume in the reverse of the quiesce order (C-8): the guest TCP
+		// drain, rpcfs mounts, then the network backends, then io_uring.
+		if guestTCPDrained {
+			guestTCPDrained = false
+			s.guestTCP.Resume()
+		}
 		if rpcQuiescedHere {
 			for _, q := range rpcQuiescers {
 				if rErr := q.ResumeAfterSave(); rErr != nil {
@@ -1275,11 +1376,15 @@ func (s *Sandbox) checkpointStreamRun(
 	if err := s.syncAndVerifyCappedVolumes(k); err != nil {
 		return err
 	}
+	s.syncLiveVolumeMountFlags(k)
 	if !alreadyQuiesced {
 		for _, q := range quiescers {
 			q.QuiesceForSave()
 		}
 		quiescedHere = true
+	}
+	if s.hasOpenPublishedUDPSessions() {
+		return ErrCheckpointPublishedUDPActive
 	}
 	if len(rpcQuiescers) > 0 {
 		for _, q := range rpcQuiescers {
@@ -1288,9 +1393,15 @@ func (s *Sandbox) checkpointStreamRun(
 		rpcQuiescedHere = true
 	}
 	s.drainDialedUnixConnsForSave()
+	if err := s.guestTCP.Drain(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, err)
+	}
+	guestTCPDrained = true
 	eth0 := s.snapshotEth0()
 
-	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser
+	// Each file has one writer, and every writer has ended when
+	// saveKernelWithStdioQuiesce returns, so streamFn reads the files without a lock.
+	var stateBuf, pagesMetaBuf, pagesBuf chunkFile
 	stateWriter := stateio.NewBufioWriteCloser(&stateBuf)
 	pagesMetaWriter := stateio.NewBufioWriteCloser(&pagesMetaBuf)
 	pagesWriter := stateio.NewIOWriter(&pagesBuf, 256<<10, 64, 4)
@@ -1334,14 +1445,15 @@ func (s *Sandbox) checkpointStreamRun(
 		s.ckptMu.Unlock()
 		opLocked = false
 		s.opMu.Unlock()
-		return streamFn(manifestBytes, stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
+		return streamFn(manifestBytes, &stateBuf, &pagesMetaBuf, &pagesBuf)
 	}
 
 	// Keep the sandbox paused until the caller finishes streaming the bundle so
 	// Run() cannot exit and close the control server mid-transfer.
-	streamErr := streamFn(manifestBytes, stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
+	streamErr := streamFn(manifestBytes, &stateBuf, &pagesMetaBuf, &pagesBuf)
 
 	paused = false
+	guestTCPDrained = false
 	s.detachRPCMountsForStop()
 	s.mu.Lock()
 	s.userPaused = false

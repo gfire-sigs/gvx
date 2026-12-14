@@ -133,7 +133,9 @@ func initRuntimeGlobals() {
 			strace.EnableAll(strace.SinkTypeLog)
 		}
 		cpuid.Initialize()
-		_ = usage.Init()
+		if runtime.GOOS == "linux" {
+			_ = usage.Init()
+		}
 		if usage.MemoryAccounting == nil {
 			usage.MemoryAccounting = usage.NewMemoryLocked()
 		}
@@ -303,7 +305,7 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 			root.DecRef(sctx)
 		}
 	}()
-	sctxWithRoot := vfs.WithRoot(sctx, root)
+	sctxWithRoot := withGuestVFS(sctx, root, mntns)
 
 	if err := s.setupKernelSubmountsAndFiles(ctx, sctxWithRoot, k.VFS(), creds, root); err != nil {
 		return 1, err
@@ -529,10 +531,14 @@ func (s *Sandbox) createInitialGuestProcess(ctx context.Context, sctx, sctxWithR
 	s.warnHostPermUser(user.UID)
 
 	fdTable := k.NewFDTable()
-	tty, cleanupStdio, err := s.setupKernelStdio(ctx, sctx, vfsObj, creds, fdTable)
+	tty, stdoutMu, cleanupStdio, err := s.setupKernelStdio(ctx, sctx, vfsObj, creds, fdTable)
 	if err != nil {
 		fdTable.DecRef(sctx)
 		return nil, nil, err
+	}
+	if err := s.addGuestConsole(sctxWithRoot, vfsObj, creds, root, tty, stdoutMu); err != nil {
+		fdTable.DecRef(sctx)
+		return nil, cleanupStdio, err
 	}
 
 	ls, err := createSandboxLimitSet()
@@ -765,7 +771,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 			s.mu.Lock()
 			s.stopping = true
 			s.mu.Unlock()
-			s.unpauseForShutdown(k, dog)
+			s.unpauseForShutdown(k)
 			s.abortExtensions()
 			s.closeRPCMounts()
 			s.closeUnixForwards()
@@ -776,20 +782,23 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	}()
 
 	var memoryExceeded atomic.Bool
-	stopGuard := s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded)
+	stopGuard := sync.OnceFunc(s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded))
 	defer stopGuard()
 
 	tg.WaitExited()
 	s.killActiveExecSessions(k)
 	s.closeRPCMounts()
 	s.closeUnixForwards()
+	s.opMu.Lock()
 	s.ckptMu.Lock()
 	s.clearActiveKernel()
 	s.ckptMu.Unlock()
+	s.opMu.Unlock()
 	k.WaitExited()
 	s.clearRunningKernel()
 	close(doneCh)
 	<-cancelDone
+	stopGuard()
 	k.Pause()
 	iouring.Shutdown(k.SupervisorContext(), k)
 	s.emitEvent("sandbox", "exited", nil)
@@ -811,7 +820,7 @@ func (s *Sandbox) killActiveExecSessions(k *kernel.Kernel) {
 	}
 }
 
-func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
+func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel) {
 	s.ckptMu.Lock()
 	defer s.ckptMu.Unlock()
 	s.mu.Lock()
@@ -822,6 +831,10 @@ func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
 	s.userPauseQuiesced = false
 	s.userPauseIOUring = false
 	quiescers := s.saveQuiescersLocked()
+	var activeDog *watchdog.Watchdog
+	if s.activeKernel == k {
+		activeDog = s.activeWatchdog
+	}
 	s.mu.Unlock()
 	if !wasPaused {
 		return
@@ -834,8 +847,8 @@ func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel, dog *watchdog.Watchdog) {
 	if ioUringPaused {
 		iouring.ResumeAfterSave(k)
 	}
-	if dog != nil {
-		dog.Start()
+	if activeDog != nil {
+		activeDog.Start()
 	}
 	k.Unpause()
 }
@@ -880,7 +893,7 @@ func (s *Sandbox) startKernelMemoryGuard(ctx context.Context, k *kernel.Kernel, 
 			s.mu.Lock()
 			s.stopping = true
 			s.mu.Unlock()
-			s.unpauseForShutdown(k, dog)
+			s.unpauseForShutdown(k)
 			_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
 		},
 	}

@@ -76,6 +76,7 @@ func (i *inode) StateFields() []string {
 		"tty",
 		"termios",
 		"ttyNode",
+		"hostSender",
 	}
 }
 
@@ -110,6 +111,7 @@ func (i *inode) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(25, &i.tty)
 	stateSinkObject.Save(26, &i.termios)
 	stateSinkObject.Save(27, &i.ttyNode)
+	stateSinkObject.Save(28, &i.hostSender)
 }
 
 // +checklocksignore
@@ -142,6 +144,7 @@ func (i *inode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(25, &i.tty)
 	stateSourceObject.Load(26, &i.termios)
 	stateSourceObject.Load(27, &i.ttyNode)
+	stateSourceObject.LoadWait(28, &i.hostSender)
 	stateSourceObject.AfterLoadTo(i)
 }
 

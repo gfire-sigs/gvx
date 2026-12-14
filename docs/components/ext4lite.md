@@ -48,17 +48,18 @@ Space reclamation operates in two modes:
 
 Inode `8` reserves a 1,024-block (4 MiB) big-endian JBD2 journal in group `0` running in ordered mode:
 
-1. Flush newly allocated data blocks before committing metadata so stale blocks never appear after crashes.
+1. Put a write barrier behind newly allocated data blocks before committing metadata so stale blocks never appear after crashes. macOS hosts use `fcntl(F_BARRIERFSYNC)`; other hosts flush the host file.
 2. Pause guest mutations briefly at the operation gate to snapshot dirty metadata blocks.
-3. Write revoke, descriptor, metadata, and CRC-32 commit blocks to the journal, then sync the host file.
-4. Write home blocks asynchronously; the next sync or journal wrap makes them durable.
+3. Write revoke, descriptor, metadata, and CRC-32 commit blocks to the journal. Sync the host file to make data blocks and transaction durable together.
+4. Write home blocks asynchronously; the next commit, file data flush, or journal wrap makes them durable.
 5. Keep freed blocks in `heldBlocks` until the freeing commit is durable, and link unlinked open inodes into `s_last_orphan`.
 
-`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately; a background worker commits every 5 seconds or 96 dirty nodes. Legacy unjournaled images upgrade at writable mount when group `0` has 1,024 free blocks, or else use ordered writes and `fsckLite`.
+`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately; a background worker commits every 5 seconds or 96 dirty nodes. A commit takes every dirty node of the volume, so calls that wait for the flush of another call share the next host flush. Legacy unjournaled images upgrade at writable mount when group `0` has 1,024 free blocks, or else use ordered writes and `fsckLite`.
 
 ### 2.4 Shared Locks, Overlays, Block Statistics, and Validation
 
 - **File locking**: Writable mounts hold non-blocking `LOCK_EX`; read-only mounts hold `LOCK_SH`, permitting concurrent readers across sandboxes. Read-only mounts fail if a dirty journal needs replay.
+- **Access times**: Writable mounts update `atime` on non-empty file reads, directory listings, and symlink `readlink` calls, marking the inode dirty. `--mount type=volume,...,noatime` (`gvx.Mount.NoAtime`) sets `MS_NOATIME`, so reads mark no inode dirty. Explicit `utimensat` calls still set `atime`, and read-only mounts already skip read updates.
 - **Overlay branching**: `--mount type=overlay,src=base,upper=branch,dst=/path` stacks a read-only base volume beneath a persistent `branch` or ephemeral `tmpfs` upper layer.
 - **Untrusted image checks**: `isValidDataBlock` rejects blocks overlapping superblocks, descriptors, bitmaps, or inode tables. Directory `rec_len`, extent bounds, inode sizes, and journal checksums validate before use, returning `EUCLEAN` on corruption.
 - **Block statistics and migration**: `countedFile` records 17-field atomic counters for `/proc/diskstats`, `/proc/partitions`, `/sys/block/vd*`, `cgroup2` `io.stat`, and `rungvx stats`. `EnableMigrationTracking` and `DrainDirtyBlocks` track dirty blocks for pre-copy migration.

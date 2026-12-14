@@ -536,6 +536,118 @@ func (m *memAcctInfo) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.LoadUint64(4, &m.commitSeq)
 }
 
+func (s *tempRefSet) StateTypeName() string {
+	return "pkg/sentry/pgalloc.tempRefSet"
+}
+
+func (s *tempRefSet) StateFields() []string {
+	return []string{
+		"root",
+	}
+}
+
+func (s *tempRefSet) beforeSave() {}
+
+// +checklocksignore
+func (s *tempRefSet) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	rootValue := s.saveRoot()
+	_ = ([]tempRefFlatSegment)(rootValue)
+	stateSinkObject.SaveValue(0, rootValue)
+}
+
+func (s *tempRefSet) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *tempRefSet) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadValueTo(0, (*[]tempRefFlatSegment)(nil), s)
+}
+
+// +checklocksignore
+func (s *tempRefSet) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 0:
+		s.loadRoot(ctx, stateValue.([]tempRefFlatSegment))
+	}
+}
+
+func (n *tempRefnode) StateTypeName() string {
+	return "pkg/sentry/pgalloc.tempRefnode"
+}
+
+func (n *tempRefnode) StateFields() []string {
+	return []string{
+		"nrSegments",
+		"parent",
+		"parentIndex",
+		"hasChildren",
+		"maxGap",
+		"keys",
+		"values",
+		"children",
+	}
+}
+
+func (n *tempRefnode) beforeSave() {}
+
+// +checklocksignore
+func (n *tempRefnode) StateSave(stateSinkObject state.Sink) {
+	n.beforeSave()
+	stateSinkObject.SaveInt(0, &n.nrSegments)
+	stateSinkObject.Save(1, &n.parent)
+	stateSinkObject.SaveInt(2, &n.parentIndex)
+	stateSinkObject.SaveBool(3, &n.hasChildren)
+	stateSinkObject.Save(4, &n.maxGap)
+	stateSinkObject.Save(5, &n.keys)
+	stateSinkObject.Save(6, &n.values)
+	stateSinkObject.Save(7, &n.children)
+}
+
+func (n *tempRefnode) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (n *tempRefnode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt(0, &n.nrSegments)
+	stateSourceObject.Load(1, &n.parent)
+	stateSourceObject.LoadInt(2, &n.parentIndex)
+	stateSourceObject.LoadBool(3, &n.hasChildren)
+	stateSourceObject.Load(4, &n.maxGap)
+	stateSourceObject.Load(5, &n.keys)
+	stateSourceObject.Load(6, &n.values)
+	stateSourceObject.Load(7, &n.children)
+}
+
+func (t *tempRefFlatSegment) StateTypeName() string {
+	return "pkg/sentry/pgalloc.tempRefFlatSegment"
+}
+
+func (t *tempRefFlatSegment) StateFields() []string {
+	return []string{
+		"Start",
+		"End",
+		"Value",
+	}
+}
+
+func (t *tempRefFlatSegment) beforeSave() {}
+
+// +checklocksignore
+func (t *tempRefFlatSegment) StateSave(stateSinkObject state.Sink) {
+	t.beforeSave()
+	stateSinkObject.SaveUint64(0, &t.Start)
+	stateSinkObject.SaveUint64(1, &t.End)
+	stateSinkObject.Save(2, &t.Value)
+}
+
+func (t *tempRefFlatSegment) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (t *tempRefFlatSegment) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &t.Start)
+	stateSourceObject.LoadUint64(1, &t.End)
+	stateSourceObject.Load(2, &t.Value)
+}
+
 func (s *unfreeSet) StateTypeName() string {
 	return "pkg/sentry/pgalloc.unfreeSet"
 }
@@ -777,6 +889,9 @@ func init() {
 	state.RegisterNoHooks((*unwasteInfo)(nil))
 	state.RegisterNoHooks((*unfreeInfo)(nil))
 	state.RegisterNoHooks((*memAcctInfo)(nil))
+	state.RegisterNoHooks((*tempRefSet)(nil))
+	state.RegisterNoHooks((*tempRefnode)(nil))
+	state.RegisterNoHooks((*tempRefFlatSegment)(nil))
 	state.RegisterNoHooks((*unfreeSet)(nil))
 	state.RegisterNoHooks((*unfreenode)(nil))
 	state.RegisterNoHooks((*unfreeFlatSegment)(nil))

@@ -15,11 +15,16 @@
 package gvx
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"strings"
+	"syscall"
 
+	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
+	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/oci"
 	"z.gfire.dev/gvx/pkg/sentry/platform/hvf"
 	"z.gfire.dev/gvx/pkg/sentry/platform/whpx"
@@ -116,12 +121,67 @@ func hostLockdownProfileName(goos string) string {
 	case "darwin":
 		return "seatbelt"
 	case "linux":
-		return "landlock+seccomp"
+		return formatLinuxHostLockdown(hostlockdown.ProbeLandlockABI())
 	case "android":
 		return "selinux+seccomp"
 	default:
 		return "none"
 	}
+}
+
+func formatLinuxHostLockdown(abi int, err error) string {
+	if err == nil && abi > 0 {
+		return fmt.Sprintf("landlock (ABI %d) + seccomp", abi)
+	}
+	if err == nil {
+		return "seccomp (Landlock unavailable)"
+	}
+	var errno syscall.Errno
+	hasErrno := errors.As(err, &errno)
+	if errors.Is(err, hostlockdown.ErrUnsupported) {
+		if hasErrno {
+			if name := linuxErrnoName(errno); name != "" {
+				return fmt.Sprintf("seccomp (Landlock unavailable: %s)", name)
+			}
+		}
+		detail := strings.TrimPrefix(err.Error(), hostlockdown.ErrUnsupported.Error())
+		detail = strings.TrimSpace(strings.TrimPrefix(detail, ":"))
+		if detail != "" {
+			return fmt.Sprintf("seccomp (Landlock unavailable: %s)", detail)
+		}
+		return "seccomp (Landlock unavailable)"
+	}
+	if hasErrno {
+		if name := linuxErrnoName(errno); name != "" {
+			return fmt.Sprintf("seccomp (Landlock probe failed: %s)", name)
+		}
+	}
+	return fmt.Sprintf("seccomp (Landlock probe failed: %s)", err.Error())
+}
+
+// linuxErrnoName maps errnos from the Linux Landlock probe to their canonical
+// POSIX symbol names across all host OSes. On Linux, unix.ErrnoName(EOPNOTSUPP)
+// returns "ENOTSUP" because both share errno 95; on Windows, unix.ErrnoName
+// returns Win32 descriptive text.
+func linuxErrnoName(errno syscall.Errno) string {
+	switch errno {
+	case unix.ENOSYS:
+		return "ENOSYS"
+	case unix.EOPNOTSUPP:
+		return "EOPNOTSUPP"
+	case unix.EPERM:
+		return "EPERM"
+	case unix.EACCES:
+		return "EACCES"
+	case unix.EINVAL:
+		return "EINVAL"
+	case unix.EINTR:
+		return "EINTR"
+	}
+	if runtime.GOOS != "windows" {
+		return unix.ErrnoName(errno)
+	}
+	return ""
 }
 
 func probeExecutionBackends(info *SystemInfo) {

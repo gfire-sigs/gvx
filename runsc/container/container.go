@@ -947,6 +947,16 @@ func (c *Container) WaitCheckpoint() error {
 	return c.Sandbox.WaitCheckpoint()
 }
 
+// WaitResume waits for the latest checkpoint resume to complete.
+// For a checkpoint taken while paused, Resume runs and reports deferred work.
+func (c *Container) WaitResume() error {
+	log.Debugf("Waiting for resume to complete in container, cid: %s", c.ID)
+	if err := c.CheckSandboxRunning(); err != nil {
+		return err
+	}
+	return c.Sandbox.WaitResume()
+}
+
 // WaitRestore waits for the Kernel to have been successfully restored.
 func (c *Container) WaitRestore() error {
 	log.Debugf("Waiting for restore to complete in container, cid: %s", c.ID)
@@ -1168,6 +1178,31 @@ func (c *Container) Processes() ([]*controlapi.Process, error) {
 		return nil, err
 	}
 	return c.Sandbox.Processes(c.ID)
+}
+
+// HostPIDs returns the host PIDs of the container, which is basically just the
+// PID of the Sentry process. Gofer PIDs are not included.
+func (c *Container) HostPIDs() ([]int, error) {
+	if err := c.requireStatus("get host PIDs of", Running, Paused); err != nil {
+		return nil, err
+	}
+	pid := c.Sandbox.Getpid()
+	running, err := specutils.IsProcessRunning(pid, c.Sandbox.PidIdentity)
+	if err != nil {
+		return nil, fmt.Errorf("cannot check if sandbox is running: %w", err)
+	}
+	if !running {
+		return nil, fmt.Errorf("sandbox is not running")
+	}
+	state, err := c.Sandbox.ContainerRuntimeState(c.ID)
+	if err != nil {
+		// `err` may have text from the Sentry.
+		return nil, fmt.Errorf("cannot check if container is running: %q", err)
+	}
+	if state != sentryapi.RuntimeStateCreating && state != sentryapi.RuntimeStateRunning {
+		return nil, fmt.Errorf("container %q is not running", c.ID)
+	}
+	return []int{pid}, nil
 }
 
 // Destroy stops all processes and frees all resources associated with the
@@ -1826,7 +1861,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		if !c.GoferMountConfs[0].ShouldUseErofs() {
 			panic("goferless mode is only possible with EROFS rootfs")
 		}
-		ioFile, err := os.Open(rootfsHint.Mount.Source)
+		ioFile, err := specutils.OpenRegularFile(rootfsHint.Mount.Source)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("opening rootfs image %q: %v", rootfsHint.Mount.Source, err)
 		}
@@ -1843,7 +1878,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 				continue
 			}
 			if c.GoferMountConfs[cfgIdx].ShouldUseErofs() {
-				f, err := os.Open(m.Source)
+				f, err := specutils.OpenRegularFile(m.Source)
 				if err != nil {
 					return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
 				}
@@ -1989,7 +2024,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		}
 
 	case c.GoferMountConfs[0].ShouldUseErofs():
-		f, err := os.Open(rootfsHint.Mount.Source)
+		f, err := specutils.OpenRegularFile(rootfsHint.Mount.Source)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("opening rootfs image %q: %v", rootfsHint.Mount.Source, err)
 		}
@@ -2010,7 +2045,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			}
 
 		case c.GoferMountConfs[cfgIdx].ShouldUseErofs():
-			f, err := os.Open(m.Source)
+			f, err := specutils.OpenRegularFile(m.Source)
 			if err != nil {
 				return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
 			}

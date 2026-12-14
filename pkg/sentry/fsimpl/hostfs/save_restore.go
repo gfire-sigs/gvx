@@ -342,22 +342,31 @@ func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions)
 			}
 		}
 		if !ino.unlinked.Load() {
+			fs.ancestryMu.Lock()
 			ino.savedTmpRel = ""
+			fs.ancestryMu.Unlock()
 			continue
 		}
 		fs.mu.Lock()
 		t := ino.tmp
 		fs.mu.Unlock()
 		if t != nil && t.named() {
+			fs.ancestryMu.Lock()
 			ino.savedTmpRel = ""
+			fs.ancestryMu.Unlock()
 			continue
 		}
-		if ino.savedTmpRel == "" && h != nil && !fs.ws.ReadOnly() && !fs.ws.SingleFile() {
+		fs.ancestryMu.RLock()
+		hasSavedTmp := ino.savedTmpRel != ""
+		fs.ancestryMu.RUnlock()
+		if !hasSavedTmp && h != nil && !fs.ws.ReadOnly() && !fs.ws.SingleFile() {
 			rel, err := fs.ws.stageUnlinkedBacking(h)
 			if err != nil {
 				return translateHostError(err)
 			}
+			fs.ancestryMu.Lock()
 			ino.savedTmpRel = rel
+			fs.ancestryMu.Unlock()
 		}
 	}
 
@@ -404,12 +413,14 @@ func (fs *filesystem) BeforeResume(ctx context.Context) {
 	var staged []string
 	fs.mu.Lock()
 	fs.preserveSavedTmp = false
+	fs.ancestryMu.Lock()
 	for _, ino := range inodes {
 		if ino.savedTmpRel != "" && (ino.tmp == nil || !ino.tmp.named()) {
 			staged = append(staged, ino.savedTmpRel)
 			ino.savedTmpRel = ""
 		}
 	}
+	fs.ancestryMu.Unlock()
 	fs.mu.Unlock()
 
 	if fs.ws != nil {
@@ -502,13 +513,16 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 	}
 
 	claimed := make(map[string]struct{})
+	seenDentry := make(map[*dentry]struct{}, len(dentries)+len(openFDs))
+	fs.ancestryMu.Lock()
 	for _, ino := range inodes {
+		ino.dentries = nil
 		ino.data.init(ino)
 		ino.data.Mappings = ino.data.savedMappings
 		ino.data.WritableMaps = ino.data.savedWritableMaps
 		if ino.tmp != nil && ino.tmp.named() {
 			ino.tmpNamed.Store(true)
-			rel := joinRelPath(ino.tmp.parent.path(), ino.tmp.leaf)
+			rel := joinRelPath(ino.tmp.parent.relPath, ino.tmp.leaf)
 			ino.savedTmpRel = ""
 			claimed[rel] = struct{}{}
 		} else {
@@ -518,6 +532,19 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 			}
 		}
 	}
+	for _, d := range dentries {
+		if _, exists := seenDentry[d]; !exists {
+			seenDentry[d] = struct{}{}
+			d.inode.dentries = append(d.inode.dentries, d)
+		}
+	}
+	for _, fd := range openFDs {
+		if _, exists := seenDentry[fd.dentry]; !exists {
+			seenDentry[fd.dentry] = struct{}{}
+			fd.dentry.inode.dentries = append(fd.dentry.inode.dentries, fd.dentry)
+		}
+	}
+	fs.ancestryMu.Unlock()
 	fs.mu.Unlock()
 
 	refreshedInodes := make(map[hostID]*inode, len(inodes))
@@ -575,18 +602,24 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 	}
 
 	for _, ino := range inodes {
-		if !ino.isRegular() || ino.data.Mappings.IsEmpty() {
+		if !ino.isRegular() {
 			continue
 		}
+		ino.data.MapsMu.Lock()
+		ino.data.DataMu.Lock()
+		ino.data.RecountWritableLocked()
+		isEmpty := ino.data.Mappings.IsEmpty()
 		writable := ino.data.WritableMaps > 0
+		ino.data.DataMu.Unlock()
+		ino.data.MapsMu.Unlock()
+		if isEmpty {
+			continue
+		}
 		flags := os.O_RDONLY
 		if writable {
 			flags = os.O_RDWR
 		}
 		rel := ino.savedRel
-		if rel == "" && ino.data.src != nil {
-			rel = ino.data.src.path()
-		}
 		mh, err := fs.reopenInodeHandle(ino, rel, flags)
 		if err != nil {
 			return vfs.ErrCorruption{Err: fmt.Errorf("hostfs: reopen mapped file %q during restore: %w", rel, err)}

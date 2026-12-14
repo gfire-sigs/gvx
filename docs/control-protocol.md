@@ -45,6 +45,8 @@ Every `gvx-ctrl/2` frame starts with a 12-byte big-endian header followed by `Le
 
 Each stream maintains a credit-based flow-control window initialized to `1 MiB`; receivers transmit `WINDOW_UPDATE` once at least `256 KiB` has been consumed. Setting `COMPRESSED_ZSTD` is valid on `DATA` frames only, with both compressed and decompressed lengths bounded by `max_frame_bytes`. Setting `HAS_FDS` is valid on Unix-socket `REQUEST` frames only when `mount.volume_attach` (or bind attach) is permitted; ancillary descriptors immediately follow via `SCM_RIGHTS`.
 
+A client sends `CANCEL` to end a stream before the server finishes it; the server then cancels its handler context. The Go client sends `CANCEL` from `Stream.Cancel`, from `Client.Call` when `WaitResponse` fails after its context ended, and from `Stream.Close` on unfinished client streams. `Stream.Close` sends no `CANCEL` after a terminal `RESPONSE`, a `CANCEL`, or a finished event stream with no open data channels from the server. It also sends none once every active data channel closes in both directions without open events. A context that ends a call to `Stream.WaitResponse`, `ReadData`, `RecvEvent`, `WriteData`, or `SendEvent` leaves the stream open. The server sends `CANCEL` with the error when a handler fails after sending its response.
+
 ---
 
 ## 2. Authentication, Capability Policy, and Lockdown Matrix
@@ -84,7 +86,7 @@ Operations incompatible with active host containment fail with `LOCKDOWN_DENIED`
 | `port add` | Permitted on loopback or explicitly listed IP literals only; unlisted addresses and `unix:` binds return `LOCKDOWN_DENIED`. | `--dynamic-ports`, `--auto-publish`, or `--dynamic-ports-addr IP`. |
 | `mount add --type tmpfs`, `mount rm` | Permitted; opens no host paths. | None. |
 | `mount remount` | `rw` to `ro` always permitted; `ro` to `rw` requires host backing opened writable before lockdown. | Initial writable backing. |
-| `mount add --type volume` | Permitted over POSIX `AF_UNIX` via `SCM_RIGHTS`; server validates `S_IFREG` before opening `ext4lite`. | `--allow-volume-attach` (Linux seccomp). |
+| `mount add --type volume` | Permitted over POSIX `AF_UNIX` via `SCM_RIGHTS` (supports `--noatime`); server validates `S_IFREG` before opening `ext4lite`. | `--allow-volume-attach` (Linux seccomp). |
 | `mount serve` (`rpcfs`) | Permitted on all host OSes; unlocked client serves an `os.Root`-pinned directory or single file with paginated `readdir` and host-to-guest `inotify`. | None. |
 | `mount add --type bind` | Permitted over POSIX `AF_UNIX` via `SCM_RIGHTS` directory FD (with macOS Seatbelt extension tokens; skips Linux Landlock while retaining seccomp). Unsupported under Windows lockdown. | `--allow-bind-attach` (POSIX) or `-lockdown=false`. |
 
@@ -112,7 +114,7 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 | `resource.update` | Unary | Update memory, CPU bandwidth, PIDs, LAN isolation, NAT rates (`net_tx_bps`, `net_rx_bps`), or mutable tunables. |
 | `port.list` | Unary | List static, auto-published, and dynamic port and guest Unix socket rules (`guest_socket`). |
 | `port.add` / `port.remove` | Unary | Add or remove host-to-guest NAT port rules and guest Unix socket rules. |
-| `net.dial` | Bidirectional stream | Dial a guest TCP endpoint inside Netstack and relay bytes on channel `0`. |
+| `net.dial` | Bidirectional stream | Dial a guest TCP endpoint inside Netstack and relay bytes on channel `0`. Closing the client stream ends the guest connection. A checkpoint closes the guest connection, so channel `0` reads EOF. |
 | `net.policy_get` / `net.policy_set` | Unary | Read (`net.policy.read`) or atomically replace (`net.policy.write`) the active JSON host NAT policy (bounded by 64 KiB and negotiated frame size). |
 | `net.unix_forward` / `net.unix_accept` | Event / bidirectional stream | Bind a guest Unix listener, emit `unix.accept` events, and claim each `conn_id` stream. |
 | `mount.list` / `mount.add` / `mount.remount` / `mount.remove` | Unary (optional FD) | Inspect, attach (`tmpfs`, `SCM_RIGHTS` `ext4lite`, or bind), toggle `ro`/`rw`, or unmount targets. |
@@ -123,7 +125,7 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 
 In `HELLO`, the `net_qos` feature advertises support for optional unsigned integer fields `net_tx_bps` and `net_rx_bps` on `resource.update` (requiring `resource.network`; omitted fields remain unchanged, `0` removes the limit, and both apply atomically).
 
-An `rpcfs.req` `create` request carries the Linux `O_EXCL` (`0o200`) and `O_TRUNC` (`0o1000`) bits in `flags`. The serving host truncates an existing file in the same open when `O_TRUNC` is set, and the sandbox then sends no `truncate`. A `create` reaches an existing file only when a host process creates that name after the guest lookup. An older `rungvx mount serve` binary speaks the same `gvx-ctrl/2` protocol but ignores `O_TRUNC`. A guest `open(O_CREAT|O_TRUNC)` that races such a host create then keeps the host data. Upgrade the serving `rungvx` binary together with the sandbox.
+An `rpcfs.req` `create` request carries only the Linux `O_EXCL` (`0o200`) and `O_TRUNC` (`0o1000`) bits in `flags`. The sandbox always sends `O_EXCL` for `create` and retries lookup on `EEXIST` when the guest open omits `O_EXCL`. Racing host or guest creations therefore undergo symlink and guest VFS permission checks and stay compatible with older `rungvx mount serve` peers. When a wire `create` request omits `O_EXCL`, `rungvx mount serve` rejects symlinks and non-regular files before opening or truncating an existing regular file.
 
 ### 3.1 Structured Error Codes
 
@@ -138,7 +140,7 @@ Failed RPCs return a `ProtoError` carrying `code`, `message`, optional Linux `er
 | `UNSUPPORTED` | `1` | Unavailable on the active host OS, transport, or configuration (such as checkpointing an ephemeral `ext4lite` volume). |
 | `ALREADY_PAUSED` / `NOT_PAUSED` | `1` | Sandbox pause state disagrees with the request (paused sandboxes also reject `exec.start`). |
 | `NOT_FOUND` / `ALREADY_EXISTS` | `1` | Target PID, path, port, or mount is absent or conflicts with an existing entry. |
-| `BUSY` | `1` | Resource in use, or bandwidth-shaped NAT tunnels active during checkpoint. |
+| `BUSY` | `1` | Resource in use, an open published UDP session at checkpoint, a canceled or timed-out guest TCP drain, or `net.dial` during a checkpoint drain. |
 | `LIMIT_EXCEEDED` | `1` | Concurrency or resource ceiling exceeded (such as shrinking memory below usage without `--force-memory`). |
 | `EXEC_ACTIVE` | `1` | Active `exec` sessions block checkpointing without `--force`. |
 | `SANDBOX_EXITING` | `1` | Sandbox is terminating and accepts no new streams. |

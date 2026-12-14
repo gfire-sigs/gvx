@@ -46,6 +46,7 @@ type restoreConfig struct {
 	autoPlatform     bool
 	controlSocket    string
 	controlTokenFile string
+	linkSocket       string
 }
 
 // parseRestoreArgs converts `rungvx restore` arguments into a restoreConfig.
@@ -89,7 +90,7 @@ func parseRestoreArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr 
 		return usageError("specify -checkpoint-dir=<path>")
 	}
 
-	cfg, autoPlatform, err := flags.buildBaseConfig(fs, stdin, stdout, stderr, true)
+	cfg, autoPlatform, linkSocket, err := flags.buildBaseConfig(fs, stdin, stdout, stderr, true)
 	if err != nil {
 		return usageError("%v", err)
 	}
@@ -126,12 +127,14 @@ func parseRestoreArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr 
 		// through the overlay of a container image.
 		cfg.CheckpointDir = ""
 	}
+	warnDeprecatedNetFlags(fs, stderr)
 	return restoreConfig{
 		dir:              dir,
 		cfg:              cfg,
 		autoPlatform:     autoPlatform,
 		controlSocket:    ctrlSock,
 		controlTokenFile: strings.TrimSpace(flags.controlTokenFile),
+		linkSocket:       linkSocket,
 	}, 0, false
 }
 
@@ -169,6 +172,12 @@ func restoreSubcommandWithPlugins(ctx context.Context, args []string, stdin io.R
 		}
 		defer stopHelper()
 	}
+	if !dialLinkSocket(ctx, &rc.cfg, rc.linkSocket, "rungvx restore", stderr) {
+		if rc.cfg.ControlListener != nil {
+			_ = rc.cfg.ControlListener.Close()
+		}
+		return 1
+	}
 
 	var err error
 	sb, err = gvx.Restore(ctx, rc.cfg, gvx.RestoreOptions{Dir: rc.dir})
@@ -189,7 +198,8 @@ func restoreSubcommandWithPlugins(ctx context.Context, args []string, stdin io.R
 	if rc.cfg.Stderr != nil {
 		errOut = rc.cfg.Stderr
 	}
-	return executeSandboxWithControl(ctx, sb, &rc.cfg, rc.autoPlatform, "rungvx restore", errOut)
+	code := executeSandboxWithControl(ctx, sb, &rc.cfg, rc.autoPlatform, "rungvx restore", errOut)
+	return closeSandboxAndReport(sb.Close, "rungvx restore", errOut, code)
 }
 
 func parseAttachBindSpec(spec string) (gvx.Mount, error) {

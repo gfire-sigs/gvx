@@ -54,7 +54,7 @@ func (d *dentry) dirLinks(e entry, hostLinks uint32) uint32 {
 		return hostLinks
 	}
 	links := uint32(2)
-	for _, l := range entries {
+	for _, l := range entries.entries {
 		if l.kind == hostKindDir && !l.virtual {
 			links++
 		}

@@ -114,6 +114,7 @@ var (
 
 	// stubInitialized controls one-time stub initialization.
 	stubInitialized sync.Once
+	stubInitErr     error
 
 	// latencyMonitoring controls one-time initialization of the fastpath
 	// control goroutine.
@@ -330,7 +331,6 @@ func New(opts platform.Options) (*Systrap, error) {
 	}
 	opts.StartupTimer.Reached("systrap memory file created")
 
-	var stubErr error
 	stubInitialized.Do(func() {
 		// Configure address space parameters for the current host's
 		// VA width. Must be called before any Context64 is created.
@@ -353,7 +353,7 @@ func New(opts platform.Options) (*Systrap, error) {
 		usesSeccompNotify := false
 		source, err := newSubprocess(createStubWithoutRseq, mf, usesSeccompNotify, disableSyscallPatching)
 		if err != nil {
-			stubErr = fmt.Errorf("initialize systrap: %w", err)
+			stubInitErr = fmt.Errorf("initialize systrap: %w", err)
 			return
 		}
 		opts.StartupTimer.Reached("systrap source process created")
@@ -366,9 +366,9 @@ func New(opts platform.Options) (*Systrap, error) {
 
 		initSeccompNotify()
 	})
-	if stubErr != nil {
+	if stubInitErr != nil {
 		mf.Destroy()
-		return nil, stubErr
+		return nil, stubInitErr
 	}
 
 	if !neverEnableFastPath {

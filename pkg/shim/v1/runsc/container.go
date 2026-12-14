@@ -251,18 +251,6 @@ func (c *Container) All() []extension.Process {
 	return o
 }
 
-// ExecdProcesses added to the container.
-func (c *Container) ExecdProcesses() []extension.Process {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	o := make([]extension.Process, 0, len(c.processes))
-	for _, p := range c.processes {
-		o = append(o, p)
-	}
-	return o
-}
-
 // Process returns the process by id.
 // If id is empty, return the init process.
 func (c *Container) Process(id string) (extension.Process, error) {

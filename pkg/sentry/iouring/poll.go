@@ -115,7 +115,7 @@ func init() {
 func prepPollAdd(_ PrepContext, sqe *linux.IOUringSqe, req *Request) error {
 	// Linux io_uring/poll.c:io_poll_add_prep rejects nonzero buf_index, off,
 	// addr, or splice_fd with -EINVAL.
-	if sqe.BufIndexOrGroup != 0 || sqe.OffOrAddrOrCmdOp != 0 || sqe.AddrOrSpliceOff != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+	if sqe.BufIndexOrGroup != 0 || sqe.OffOrAddrOrCmdOp != 0 || sqe.AddrOrSpliceOff != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 || req.SQEPad2() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.Len
@@ -137,7 +137,10 @@ func prepPollAdd(_ PrepContext, sqe *linux.IOUringSqe, req *Request) error {
 }
 
 func prepPollRemove(_ PrepContext, sqe *linux.IOUringSqe, req *Request) error {
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EINVAL
+	}
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 || req.SQEPad2() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.Len
@@ -211,7 +214,7 @@ func parkPollRequest(ctx context.Context, req *Request) Result {
 	}
 	if req.woken.Load() != 0 {
 		if req.tryEnqueueFromArmed() {
-			fromSelf := tc.task != nil && ctx == tc.task
+			fromSelf := isOnTaskContext(ctx, tc)
 			tc.enqueue(req, fromSelf)
 		}
 	}
@@ -240,6 +243,14 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 		return Result{Err: linuxerr.EBADF}
 	}
 	targetRing, isRing := FromFile(req.file)
+
+	// Non-pollable files (e.g., regular files whose EventRegister is a no-op)
+	// never deliver waiter notifications; sample Readiness and complete
+	// immediately without parking or setting IORING_CQE_F_MORE.
+	if !isRing && !FileCanPoll(ic.Ctx, req.file) {
+		revents := req.file.Readiness(pa.pollMask) & pa.pollMask
+		return Result{Res: int32(revents.ToLinux())}
+	}
 
 	// One-shot poll without IOSQE_ASYNC completes inline when already ready.
 	if !pa.multishot && req.SQE.Flags&linux.IOSQE_ASYNC == 0 {
@@ -273,7 +284,7 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 		req.file = nil
 		req.ring.mu.Unlock()
 		if f != nil {
-			f.DecRef(ic.Ctx)
+			releaseDroppedOne(ic.Ctx, req.ring.registry, poolBase{k: req.ring.k}, droppedRefs{file: f})
 		}
 	} else {
 		if err := req.registerGatedWaiter(req.file, waitMask); err != nil {
@@ -524,6 +535,11 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 	if pa.targetRing != nil {
 		_ = target.registerGatedWaiter(pa.targetRing, waitMask)
 	} else if target.file != nil {
+		if !FileCanPoll(ic.Ctx, target.file) {
+			revents := target.file.Readiness(pa.pollMask) & pa.pollMask
+			finishTarget(Result{Res: int32(revents.ToLinux())})
+			return Result{Res: 0}
+		}
 		if err := target.registerGatedWaiter(target.file, waitMask); err != nil {
 			finishTarget(Result{Err: err})
 			return Result{Res: 0}

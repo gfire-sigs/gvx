@@ -69,10 +69,10 @@ func TestExtensionLockdownSecondSandboxHelper(t *testing.T) {
 		recvMsgFDs:       []int{42},
 	}
 
-	// On Linux, apply the race-safe Landlock + seccomp lockdown helper directly
-	// because extra_filters_race.go widens SYS_CLONE under -race. On macOS and
-	// Windows, open a real first sandbox with lockdown enabled (falling back to
-	// direct Seatbelt on hosted macOS runners without nested HVF).
+	// On Linux, apply the lightweight Landlock and seccomp helper directly so
+	// the child can test second-sandbox extension guards without booting a full
+	// sandbox. On macOS and Windows, open a real first sandbox with lockdown
+	// enabled, or fall back to direct Seatbelt on macOS runners without HVF.
 	var sb1 *Sandbox
 	platName := "hvf"
 	if handled, lerr := applyExtensionTestLockdown(); handled {
@@ -82,7 +82,7 @@ func TestExtensionLockdownSecondSandboxHelper(t *testing.T) {
 			}
 			t.Fatalf("applyExtensionTestLockdown: %v", lerr)
 		}
-		recordProcessExtensionLockdown([]int{42})
+		recordProcessExtensionLockdown([]int{42}, deviceGrants{paths: []string{"/dev/null"}})
 		platName = "systrap"
 	} else {
 		var err error
@@ -102,7 +102,7 @@ func TestExtensionLockdownSecondSandboxHelper(t *testing.T) {
 					}
 					t.Fatalf("hostlockdown.Apply: %v", lerr)
 				}
-				recordProcessExtensionLockdown([]int{42})
+				recordProcessExtensionLockdown([]int{42}, deviceGrants{})
 			} else if errors.Is(err, hostlockdown.ErrUnsupported) {
 				t.Skip("hostlockdown unsupported on this OS")
 			} else {
@@ -149,6 +149,38 @@ func TestExtensionLockdownSecondSandboxHelper(t *testing.T) {
 	}
 	_ = sbFD.Close()
 
+	// A host device that the recorded lockdown does not grant fails the same
+	// way. Other host OSes reject HostDevices during validation instead.
+	if runtime.GOOS == "linux" {
+		ungrantedDevExt := &conformanceExtension{
+			name:        "ungranted-device",
+			hostDevices: []string{"/dev/zero"},
+		}
+		sbDev := &Sandbox{
+			cfg:      Config{Extensions: []Extension{ungrantedDevExt}},
+			platName: platName,
+		}
+		if err := sbDev.openExtensions(ctx); !errors.Is(err, ErrLockdownActive) {
+			t.Fatalf("openExtensions(ungranted HostDevices after lockdown) err = %v, want ErrLockdownActive", err)
+		}
+		_ = sbDev.Close()
+
+		// A host device already covered by the active lockdown must pass
+		// openExtensions cleanly without invoking os.Stat/open under seccomp.
+		grantedDevExt := &conformanceExtension{
+			name:        "granted-device",
+			hostDevices: []string{"/dev/null"},
+		}
+		sbGranted := &Sandbox{
+			cfg:      Config{Extensions: []Extension{grantedDevExt}},
+			platName: platName,
+		}
+		if err := sbGranted.openExtensions(ctx); err != nil {
+			t.Fatalf("openExtensions(granted HostDevices after lockdown) err = %v, want nil", err)
+		}
+		_ = sbGranted.Close()
+	}
+
 	// On macOS with HVF available, also verify the full New() path rejects both
 	// second-sandbox extension cases with ErrLockdownActive.
 	if sb1 != nil && runtime.GOOS == "darwin" {
@@ -193,6 +225,8 @@ type conformanceExtension struct {
 	needsHelperSpawn bool
 	spawnRealHelper  bool
 	recvMsgFDs       []int
+	hostDevices      []string
+	deviceFilters    []string
 	ckptPolicy       CheckpointPolicy
 	topos            []sys.TopologyAddition
 	registerDevName  string
@@ -221,7 +255,7 @@ func (e *conformanceExtension) OpenPreLockdown(ctx context.Context, env PreLockd
 		blockedCh: make(chan struct{}),
 	}
 	if e.spawnRealHelper {
-		exe, err := os.Executable()
+		exe, helperEnv, err := resolveTestHelperBinary("GVX_EXT_TEST_HELPER=1")
 		if err != nil {
 			return nil, err
 		}
@@ -229,7 +263,7 @@ func (e *conformanceExtension) OpenPreLockdown(ctx context.Context, env PreLockd
 			Name: e.name + "-helper",
 			Path: exe,
 			Args: []string{"-test.run=^TestExtensionHelperProcess$"},
-			Env:  append(os.Environ(), "GVX_EXT_TEST_HELPER=1"),
+			Env:  helperEnv,
 		})
 		if err != nil {
 			return nil, err
@@ -261,7 +295,11 @@ type conformanceBound struct {
 func (b *conformanceBound) NeedsHelperSpawn() bool { return b.ext.needsHelperSpawn }
 
 func (b *conformanceBound) LockdownRequirements() ExtensionLockdown {
-	return ExtensionLockdown{RecvMsgFDs: slices.Clone(b.ext.recvMsgFDs)}
+	return ExtensionLockdown{
+		RecvMsgFDs:    slices.Clone(b.ext.recvMsgFDs),
+		HostDevices:   slices.Clone(b.ext.hostDevices),
+		DeviceFilters: slices.Clone(b.ext.deviceFilters),
+	}
 }
 
 func (b *conformanceBound) CheckpointPolicy() CheckpointPolicy { return b.ext.ckptPolicy }
@@ -753,12 +791,9 @@ func TestExtensionLockdownGuardSecondSandbox(t *testing.T) {
 		// Windows lockdown tests require dedicated job/token setup tested in hostlockdown.
 		t.Skip("second-sandbox lockdown subprocess probe runs on Unix hosts")
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
+	exe, env := testHelperBinary(t, "GVX_EXT_LOCKDOWN_HELPER=1")
 	cmd := exec.Command(exe, "-test.v", "-test.run=^TestExtensionLockdownSecondSandboxHelper$")
-	cmd.Env = append(os.Environ(), "GVX_EXT_LOCKDOWN_HELPER=1")
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("second-sandbox lockdown helper failed: %v\n%s", err, out)

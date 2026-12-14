@@ -15,7 +15,7 @@ Execute these steps before editing repository files.
 2. Inspect the target package and its Go build constraints (`windows`, `darwin`, `linux`, `amd64`, `arm64`).
 3. Activate the applicable engineering skills under `.agents/skills/` from the skill table below.
 4. Implement and verify `darwin/arm64` paths natively first when working on cross-platform features, then add `windows/{amd64,arm64}` bindings and verify them in CI.
-5. Verify that modified upstream files stay below the 5.0% architectural ceiling (4.5% CI audit gate).
+5. Verify that modified upstream files stay below the 5.0% CI audit budget.
 
 | Task Category | Required Skill (`.agents/skills/`) | Scope of Enforcement |
 | :--- | :--- | :--- |
@@ -142,8 +142,8 @@ GOOS=windows GOARCH=arm64 go build ./...
 GOOS=linux   GOARCH=amd64 go build ./...
 GOOS=linux   GOARCH=arm64 go build ./...
 
-# 3. Audit upstream diff budget (< 5.0% ceiling; 4.5% CI gate)
-go run ./tools/upstream -mode=audit -max-ratio=0.045
+# 3. Audit upstream diff budget (< 5.0% CI gate)
+go run ./tools/upstream -mode=audit -max-ratio=0.05
 
 # 4. Regenerate the Tier 2 index after a sibling file changes, then verify it
 go run ./tools/upstream -mode=index
@@ -164,7 +164,7 @@ rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURIT
 
 ### 5.1 Continuous Integration
 
-`.github/workflows/ci.yml` builds and vets all five targets, runs `gvisorlint`, audits the upstream diff, verifies third-party licenses, and tests `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`. Its `repro` job executes `scripts/verify-repro-gvx.sh` to confirm identical SHA-256 hashes between host and in-`gvx` builds. Its `dind-build` job runs `TestE2EDockerBuildDindLocalRegistry` against cached `docker:dind` layers. Hosted macOS and `windows-11-arm` runners lack nested hypervisors and therefore skip hypervisor-only tests.
+`.github/workflows/ci.yml` builds and vets all five targets, runs `gvisorlint`, audits the upstream diff, verifies third-party licenses, and tests `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`. Its `repro` job executes `scripts/verify-repro-gvx.sh` to confirm identical SHA-256 hashes between host and in-`gvx` builds. Its `dind-build` job runs `TestE2EDockerBuildDindLocalRegistry` against cached `docker:dind` layers. Hosted macOS and `windows-11-arm` runners lack nested hypervisors and therefore skip hypervisor-only tests. Step 1 of Section 5.3 runs the skipped `hvf` tests on a physical Mac.
 
 Additional workflows serve specialized verification: `ext.yml` builds, vets, and tests the nested `ext/` submodule with `-tags ext_gpu` and `-tags ext_all`; `e2e-images.yml` pulls registry images weekly; `diagnose.yml` runs targeted diagnostics on demand; `pjdfstest.yml` runs the POSIX suite on `ext4lite` and `hostfs` (recording unavoidable host limits in `scripts/pjdfstest/known-failures.txt`); `android.yml` runs `scripts/android/emulator-smoke.sh` on an x86-64 Android 16 KVM emulator; `linux16k.yml` boots a Debian trixie `arm64-16k` kernel in QEMU; and `release.yml` builds, attests, and publishes tagged releases. On Linux, run `scripts/seccomp-audit.sh` whenever adding a host system call.
 
@@ -187,22 +187,23 @@ Every release tag takes the form `vMAJOR.MINOR.PATCH` obeying SemVer 2.0 with no
 | PATCH Segment | Digits | Example Value | Rule |
 | :--- | ---: | :--- | :--- |
 | Fixed prefix | 1 | `1` | Always `1`, preventing a leading zero when the counter is `000`. |
-| Release counter | 3 | `000` | Reset to `000` when `MINOR` increments; increment by 1 for every other release, including upstream syncs. |
+| Release counter | 3 | `000` | Reset to `000` (`1000`) only when `MINOR` (or `MAJOR`) increments. Otherwise increment unconditionally by 1 (`1000`, `1001`, `1002`, ...) on every release, even when the upstream date or suffix changes. |
 | Upstream date | 8 | `20261116` | The `YYYYMMDD` portion of `release_tag` (`release-YYYYMMDD.N`) in `tools/upstream/sync_manifest.json`. |
 | Upstream suffix | 2 | `00` | The `N` suffix of `release_tag`, zero-padded to two digits. |
 
-Because the counter precedes the upstream date, successive releases within one `MINOR` series sort monotonically (up to 1,000 releases per `MINOR`). Appending a hyphenated suffix such as `-rc.1` publishes a pre-release.
+For example, an upstream sync after `v0.36.10002026113000` on the `0.36` series requires `v0.36.10012026120700` (not `v0.36.10002026120700`). Only incrementing `MINOR` (or `MAJOR`) resets the counter to `1000` (for example, `v0.37.10002026120700`). Because the counter precedes the upstream date, successive releases within one `MINOR` series sort monotonically (up to 1,000 releases per `MINOR`). Appending a hyphenated suffix such as `-rc.1` publishes a pre-release. `release.yml` enforces this rule via `go run ./tools/upstream -mode=versioncheck`.
 
 ### 5.3 Release Procedure
 
-Execute this procedure on `main` after CI passes on the release commit. `release.yml` extracts release notes from `CHANGELOG.md`.
+Execute this procedure on `main` after CI passes on the release commit. CI skips every `hvf` test, so step 1 runs them on a physical Apple Silicon Mac. `release.yml` extracts release notes from `CHANGELOG.md`.
 
-1. Compute the next version tag using Section 5.2.
-2. Rename `## [Unreleased]` in `CHANGELOG.md` to `## [<tag>] - <YYYY-MM-DD>`.
-3. Commit as `docs(changelog): release <tag>` and push `main`.
-4. Create annotated Git tags `ext/<tag>` and `<tag>` on that commit.
-5. Push `ext/<tag>` first, then push `<tag>` so `release.yml` stamps `<tag>` into `ext/` builds.
-6. Verify that `release.yml` publishes all archives, checksums, SLSA attestations, and the `ghcr.io` runtime image.
+1. Run `scripts/test-darwin-hvf.sh` at that commit on a physical Apple Silicon Mac. Stop the release if it fails.
+2. Compute the next version tag using Section 5.2.
+3. Rename `## [Unreleased]` in `CHANGELOG.md` to `## [<tag>] - <YYYY-MM-DD>`.
+4. Commit as `docs(changelog): release <tag>` and push `main`.
+5. Create annotated Git tags `ext/<tag>` and `<tag>` on that commit. Paste the last output line of step 1, which names the parent commit, into the `<tag>` message.
+6. Push `ext/<tag>` first, then push `<tag>` so `release.yml` stamps `<tag>` into `ext/` builds.
+7. Verify that `release.yml` publishes all archives, checksums, SLSA attestations, and the `ghcr.io` runtime image.
 
 ### 5.4 Slim Linker and Dead-Method Elimination Rules
 

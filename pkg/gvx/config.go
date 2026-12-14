@@ -14,6 +14,8 @@
 
 // Package gvx provides the embeddable Go SDK for running isolated Linux ELF64
 // binaries and multi-arch OCI container images on Linux, macOS, Windows, and Android.
+//
+// Documentation: https://gvx.gfire.dev/
 package gvx
 
 import (
@@ -31,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 
+	"z.gfire.dev/gvx/internal/kvspec"
 	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
@@ -129,18 +132,20 @@ func validateUnixForwardGuestPath(guestPath string) error {
 
 // ParseUnixForward parses "GUEST_PATH=HOST_SOCKET[,uid=N][,gid=N][,mode=0600]".
 func ParseUnixForward(spec string) (UnixForward, error) {
-	raw := strings.TrimSpace(spec)
-	guestPath, rhs, ok := strings.Cut(raw, "=")
-	if !ok {
+	fields, err := kvspec.Parse(spec)
+	if err != nil {
+		return UnixForward{}, fmt.Errorf("gvx: invalid unix forward %q: %w", spec, err)
+	}
+	first := fields[0]
+	if !first.HasValue {
 		return UnixForward{}, fmt.Errorf("gvx: invalid unix forward %q (want GUEST_PATH=HOST_SOCKET[,uid=N][,gid=N][,mode=0600])", spec)
 	}
-	guestPath = strings.TrimSpace(guestPath)
+	guestPath := first.Key
 	if err := validateUnixForwardGuestPath(guestPath); err != nil {
 		return UnixForward{}, fmt.Errorf("gvx: invalid unix forward guest path %q: %w", guestPath, err)
 	}
-	parts := strings.Split(rhs, ",")
-	hostSock := strings.TrimSpace(parts[0])
-	if hostSock == "" {
+	hostSock := first.Value
+	if strings.TrimSpace(hostSock) == "" {
 		return UnixForward{}, fmt.Errorf("gvx: invalid unix forward %q: empty host socket path", spec)
 	}
 	if rest, hasTilde := strings.CutPrefix(hostSock, "~/"); hasTilde {
@@ -154,17 +159,12 @@ func ParseUnixForward(spec string) (UnixForward, error) {
 		GuestPath:  guestPath,
 		HostSocket: hostSock,
 	}
-	for _, opt := range parts[1:] {
-		opt = strings.TrimSpace(opt)
-		if opt == "" {
-			continue
+	for _, field := range fields[1:] {
+		if !field.HasValue {
+			return UnixForward{}, fmt.Errorf("gvx: invalid unix forward option %q in %q (want key=value)", field.Key, spec)
 		}
-		k, v, hasEq := strings.Cut(opt, "=")
-		if !hasEq {
-			return UnixForward{}, fmt.Errorf("gvx: invalid unix forward option %q in %q (want key=value)", opt, spec)
-		}
-		k = strings.ToLower(strings.TrimSpace(k))
-		v = strings.TrimSpace(v)
+		k := strings.ToLower(field.Key)
+		v := strings.TrimSpace(field.Value)
 		switch k {
 		case "uid":
 			n, err := strconv.ParseUint(v, 10, 32)
@@ -333,8 +333,25 @@ type Config struct {
 	compiledNATPolicy *netbackend.CompiledNATPolicy
 
 	// IsolateLAN blocks outbound NAT connections to RFC1918, loopback, and
-	// link-local LAN addresses when NetworkMode is NetModeNAT.
+	// link-local LAN addresses when NetworkMode is NetModeNAT. IsolateLANAllow
+	// exempts listed private prefixes.
 	IsolateLAN bool
+
+	// IsolateLANAllow lists the private prefixes that IsolateLAN leaves
+	// reachable, such as the network of a NAS. It requires NetModeNAT and
+	// IsolateLAN. netbackend.ValidateIsolateLANAllow states the rules for a
+	// prefix, and a list that breaks them makes New and Restore fail with
+	// ErrInvalidConfig. A checkpoint does not record the list, so Restore takes
+	// it from its own Config.
+	//
+	// The list lifts only the IsolateLAN refusal of private addresses. The
+	// host gateway and the loopback, link-local, and multicast addresses stay
+	// refused. A listed address still passes through NetworkPolicy,
+	// TCPEgressFilter, UDPEgressFilter, and StreamInterceptor. A prefix grants
+	// every address in it, so list the narrowest range that the guest needs. A
+	// control update that turns IsolateLAN off suspends the list until an
+	// update turns IsolateLAN on again.
+	IsolateLANAllow []netip.Prefix
 
 	// HostDNSServers lists the DNS servers of the host, each a bare IP or
 	// "ip:port". A bare IP uses port 53. When set, they replace the discovery
@@ -376,6 +393,41 @@ type Config struct {
 	// StreamInterceptor is an optional host-side L4/L7 proxy hook for outbound
 	// NAT streams.
 	StreamInterceptor netbackend.StreamInterceptor
+
+	// TCPEgressFilter optionally admits or drops each outbound NAT TCP
+	// connection by its host destination before the forwarder dials it or calls
+	// StreamInterceptor. A denied connection receives no host dial and no TCP
+	// reset unless TCPEgressReset is set. Queries to the virtual DNS relay at
+	// 10.0.2.3:53 bypass it. It requires NetModeNAT. A checkpoint does not
+	// record the filter, so set it again in the Config passed to Restore.
+	TCPEgressFilter netbackend.TCPEgressFilter
+
+	// TCPEgressReset makes a connection that TCPEgressFilter denies fail at
+	// once with ECONNREFUSED in the guest, as a refusal by IsolateLAN does. By
+	// default the forwarder drops the SYN, and the guest waits for its own
+	// timeout, 127 s for connect(2) on Linux. It requires TCPEgressFilter. A
+	// checkpoint does not record it, so set it again in the Config passed to
+	// Restore.
+	TCPEgressReset bool
+
+	// UDPEgressFilter optionally admits or drops each outbound NAT UDP flow
+	// by its host destination. StreamInterceptor sees only TCP streams, so an
+	// embedder that owns egress through it decides UDP here. It requires
+	// NetModeNAT. A checkpoint does not record the filter, so set it again in
+	// the Config passed to Restore.
+	UDPEgressFilter netbackend.UDPEgressFilter
+
+	// LookupHost optionally resolves or filters hostnames for the virtual NAT
+	// DNS relay at 10.0.2.3:53. Returning netbackend.ErrDNSRefused answers
+	// REFUSED (including for non-A/AAAA queries) without forwarding upstream;
+	// returning a *net.DNSError with IsNotFound answers NXDOMAIN without
+	// forwarding upstream; a timeout or cancellation answers SERVFAIL without
+	// forwarding upstream. Any other error falls back to upstream host DNS
+	// servers, so policy hooks that must fail closed should return
+	// netbackend.ErrDNSRefused. It requires NetModeNAT and cannot combine with
+	// NetworkBandwidth or NetworkPolicy. A checkpoint does not record the hook,
+	// so set it again in the Config passed to Restore.
+	LookupHost func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	// OCIImage specifies an OCI image reference, OCI archive tar path, or
 	// built-in image name (e.g. "alpine:3.20", "nginx:alpine", "python:3.12-alpine").
@@ -592,7 +644,10 @@ type Config struct {
 	// AllowBindAttach enables POSIX Unix SCM_RIGHTS hostfs bind-mount attachment
 	// (`mount add --type bind`) over the control socket under host lockdown. On
 	// macOS Seatbelt this permits consuming per-path sandbox file extensions
-	// issued by the unlocked client while keeping all other paths denied.
+	// issued by the unlocked client while keeping all other paths denied. On
+	// Linux, it skips Landlock for boot-time and runtime bind mounts (disabling
+	// kernel-enforced host path confinement) while keeping seccomp active.
+	// In-process hostfs then confines binds using openat2 or openat.
 	AllowBindAttach bool
 
 	// WorkDir is the initial guest working directory (defaults to "/workspace"
@@ -664,6 +719,15 @@ type Config struct {
 	// the host process, so embedders that keep using the process for other
 	// work must set this field.
 	DisableHostLockdown bool
+
+	// DeviceLandlockV4 accepts extension host devices under a lockdown whose
+	// Landlock ABI is v4, which lacks IOCTL_DEV. Landlock still limits opens
+	// to the granted device paths and host mounts, and seccomp still limits
+	// ioctl commands to the extension's set. What v4 gives up: those commands
+	// can also reach device nodes that already exist inside a mounted host
+	// directory. New writes a warning to Warnings when it relies on this. ABI
+	// v5 or later needs no setting.
+	DeviceLandlockV4 bool
 
 	// Extensions lists optional host-backed sandbox extensions bound to this
 	// Sandbox instance before host lockdown. Core defines no global registry;
@@ -809,12 +873,38 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	if c.NetworkMode != NetModeNAT && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
 		return fmt.Errorf("%w: network bandwidth limits require -net=nat", ErrInvalidConfig)
 	}
+	if c.TCPEgressFilter != nil && c.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: TCPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if c.TCPEgressReset && c.TCPEgressFilter == nil {
+		return fmt.Errorf("%w: TCPEgressReset requires TCPEgressFilter", ErrInvalidConfig)
+	}
+	if c.UDPEgressFilter != nil && c.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: UDPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if c.LookupHost != nil && c.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: LookupHost requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if len(c.IsolateLANAllow) > 0 {
+		if c.NetworkMode != NetModeNAT {
+			return fmt.Errorf("%w: IsolateLANAllow requires network mode %q", ErrInvalidConfig, NetModeNAT)
+		}
+		if !c.IsolateLAN {
+			return fmt.Errorf("%w: IsolateLANAllow requires IsolateLAN", ErrInvalidConfig)
+		}
+		if err := netbackend.ValidateIsolateLANAllow(c.IsolateLANAllow); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
+	}
 	if c.StreamInterceptor != nil && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
 		return fmt.Errorf("%w: NAT bandwidth limits and a custom stream interceptor cannot be combined", ErrInvalidConfig)
 	}
+	if c.LookupHost != nil && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
+		return fmt.Errorf("%w: NAT bandwidth limits and a custom host lookup cannot be combined", ErrInvalidConfig)
+	}
 	if c.NetworkPolicy != nil {
-		if c.NetworkMode != NetModeNAT || c.StreamInterceptor != nil {
-			return fmt.Errorf("%w: NAT policy requires NAT without a custom stream interceptor", ErrInvalidConfig)
+		if c.NetworkMode != NetModeNAT || c.StreamInterceptor != nil || c.LookupHost != nil {
+			return fmt.Errorf("%w: NAT policy requires NAT without a custom stream interceptor or host lookup", ErrInvalidConfig)
 		}
 		compiled, err := netbackend.CompileNATPolicy(c.NetworkPolicy)
 		if err != nil {

@@ -80,7 +80,7 @@ func (p *dirfdProbe) run(rep *lockdownprobe.Report) {
 	}
 	rep.DirfdProbed = true
 	if p.rootFD >= 0 && p.relRoot != "" {
-		fd, err := unix.Openat(p.rootFD, p.relRoot, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		fd, err := unix.Openat(p.rootFD, p.relRoot, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
 		if err != nil {
 			rep.RootDirfdReadErr = err.Error()
 		} else {
@@ -89,7 +89,7 @@ func (p *dirfdProbe) run(rep *lockdownprobe.Report) {
 	}
 	if p.wsFD >= 0 {
 		if p.relWS != "" {
-			fd, err := unix.Openat(p.wsFD, p.relWS, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			fd, err := unix.Openat(p.wsFD, p.relWS, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
 			if err != nil {
 				rep.WorkspaceEscapeErr = err.Error()
 			} else {
@@ -105,7 +105,7 @@ func (p *dirfdProbe) run(rep *lockdownprobe.Report) {
 func probeWorkspaceReadWrite(wsFD int) error {
 	const name = ".gvx_lockdown_rw_probe"
 	const payload = "ws-rw-ok"
-	fd, err := unix.Openat(wsFD, name, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fd, err := unix.Openat(wsFD, name, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NOCTTY, 0o600)
 	if err != nil {
 		return fmt.Errorf("create inside workspace: %w", err)
 	}

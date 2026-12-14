@@ -23,7 +23,10 @@ import (
 )
 
 // syscallInsnLen is the length of the instruction SYSCALL (0f 05).
-const syscallInsnLen = 2
+const (
+	syscallInsnLen = 2
+	sysMemfdCreate = 319
+)
 
 func isSyscallInsn(b []byte) bool { return len(b) == 2 && b[0] == 0x0f && b[1] == 0x05 }
 

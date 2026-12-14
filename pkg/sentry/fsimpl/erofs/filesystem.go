@@ -515,9 +515,29 @@ func (fs *filesystem) IsDescendant(vfsroot, vd vfs.VirtualDentry) bool {
 	return genericIsDescendant(fs, vfsroot.Dentry(), vd.Dentry().Impl().(*dentry))
 }
 
+// LandlockCheckedOps implements vfs.LandlockCheckingFilesystemImpl.LandlockCheckedOps.
+func (*filesystem) LandlockCheckedOps() vfs.LandlockOps {
+	// erofs is read-only, so it performs none of the checked operations other
+	// than open.
+	return vfs.LandlockOpOpen | vfs.LandlockOpMkdir | vfs.LandlockOpMknod | vfs.LandlockOpSymlink |
+		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
+}
+
 // WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.
 func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool) {
 	genericWalkAncestors(fs, d.Impl().(*dentry), visit)
+}
+
+// CachedChild implements vfs.FilesystemImpl.CachedChild.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	parent := d.Impl().(*dentry)
+	parent.dirMu.RLock()
+	defer parent.dirMu.RUnlock()
+	child := parent.childMap[name]
+	if child == nil || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
 }
 
 // MountOptions implements vfs.FilesystemImpl.MountOptions.

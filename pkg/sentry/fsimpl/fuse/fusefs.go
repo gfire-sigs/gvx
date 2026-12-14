@@ -223,6 +223,7 @@ func (fsType FilesystemType) getFilesystemHostFD(ctx context.Context, vfsObj *vf
 		conn:     conn,
 		clock:    ktime.RealtimeClockFromContext(ctx),
 	}
+	fs.LookupBeforeCreate = true
 	fs.VFSFilesystem().Init(vfsObj, &fsType, fs)
 
 	rootUserNs := kernel.KernelFromContext(ctx).RootUserNamespace()
@@ -364,6 +365,7 @@ func newFUSEFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsTyp
 		conn:     fuseFD.conn,
 		clock:    ktime.RealtimeClockFromContext(ctx),
 	}
+	fs.LookupBeforeCreate = true
 	fs.VFSFilesystem().Init(vfsObj, fsType, fs)
 	return fs, nil
 }

@@ -5,6 +5,7 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 [![CI](https://github.com/gfire-sigs/gvx/actions/workflows/ci.yml/badge.svg)](https://github.com/gfire-sigs/gvx/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/gfire-sigs/gvx?style=flat)](https://github.com/gfire-sigs/gvx/releases)
 [![Go Reference](https://pkg.go.dev/badge/z.gfire.dev/gvx/pkg/gvx.svg)](https://pkg.go.dev/z.gfire.dev/gvx/pkg/gvx)
+[![Docs](https://img.shields.io/badge/docs-gvx.gfire.dev-blue?style=flat)](https://gvx.gfire.dev/)
 [![License](https://img.shields.io/github/license/gfire-sigs/gvx?style=flat)](LICENSE)
 
 `gvx` executes guest code directly on the host CPU while a memory-safe Go kernel derived from [gVisor](https://github.com/google/gvisor) serves Linux system calls. Unlike Docker Desktop, Lima, or WSL2, it boots no persistent Linux virtual machine, installs no kernel driver, and runs no background daemon.
@@ -15,8 +16,15 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 - **Continuous upstream tracking**: Syncs with weekly gVisor releases (`< 5.0%` audited diff) so Linux compatibility and security fixes arrive without a hard fork.
 
 ```sh
-rungvx run alpine:3.20 uname -a
-# Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 aarch64 Linux
+# macOS (no Docker Desktop, no VM)
+$ uname
+Darwin
+$ rungvx run alpine:3.20 uname -a
+Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 aarch64 Linux
+
+# Windows (no WSL2, no VM)
+PS C:\> .\rungvx.exe run alpine:3.20 uname -a
+Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 Linux
 ```
 
 ## Use Cases
@@ -60,7 +68,7 @@ Unblock-File ".\rungvx-$Version-$Target\rungvx.exe"
 
 ### Install with Go
 
-Requires Go 1.27.4 or newer.
+Requires Go 1.27.5 or newer.
 
 ```sh
 CGO_ENABLED=0 go install z.gfire.dev/gvx/cmd/rungvx@latest
@@ -97,9 +105,16 @@ gh attestation verify "${ARCHIVE}" \
 
 </details>
 
-### Desktop GUI (Community)
+### Community Ecosystem
 
-For a graphical interface on macOS or Windows, see [GVX Desktop](https://github.com/ironpark/gvx-desktop), an independently maintained community desktop app built on `gvx`.
+Independent open-source projects build desktop apps, CLI wrappers, AI agent sandboxes, and build tools on `gvx` (see [`docs/ecosystem.md`](docs/ecosystem.md) for details and submission steps):
+
+| Project | Category | Summary |
+| :--- | :--- | :--- |
+| [GVX Desktop](https://github.com/ironpark/gvx-desktop) | Desktop GUI | Graphical container manager for macOS and Windows without a VM |
+| [ashore](https://github.com/iwanhae/ashore) | Docker Engine | Drop-in Docker Engine replacement on macOS running `dockerd` in `gvx` |
+| [dalimbot](https://github.com/gosuda/dalimbot) | AI Agent Sandbox | Self-hosted Go platform running isolated Linux desktop workers per agent |
+| [go-exiftool-wasm](https://github.com/lbe/go-exiftool-wasm) | Build Tooling | Isolated sandbox runner for `zeroperl-update` asset builds |
 
 ## Quick Start
 
@@ -137,7 +152,29 @@ For full container orchestration workflows, see the [Docker Engine (`docker:dind
 
 Four execution backends run guest code directly on the host CPU: `hvf`, `whpx`, `kvm`, and `systrap`. `hvf` targets Apple Silicon, `whpx` targets Windows, `kvm` targets 4 KiB Linux (`--backend=kvm`), and `systrap` is the default on Linux and Android (opt-in on Windows). Pass `--backend` to select an engine and `--platform linux/ARCH` to select image architecture.
 
-![Overview of the gvx Sandbox Architecture](docs/assets/overview.svg)
+```mermaid
+flowchart TD
+    caller["Caller (rungvx CLI or pkg/gvx Go SDK)"]
+    subgraph sandbox["Unprivileged Host Process (Restricted Token + Job Object / Seatbelt / Landlock + seccomp)"]
+        guest["Linux ELF64 Workload (Docker / k3s / App)"]
+        engine["Execution Engine (WHPX / HVF / systrap)"]
+        sentry["gVisor Sentry Kernel (Pure Go)"]
+        subgraph vfs["VFS2 Filesystem Layer"]
+            erofs["OCI Rootfs<br/>(Cached .erofs + tmpfs Overlay)"]
+            ext4["Named Volumes<br/>(ext4lite Single-File .ext4 + jbd2)"]
+            hostfs["Host Bind Mounts<br/>(-workspace & -v via Pinned os.Root)"]
+        end
+        subgraph net["User-Space Netstack (TCP/IP)"]
+            nat["L4 NAT & Port Forwarder<br/>(-net=nat, -p, host.docker.internal)"]
+            wg["L3 WireGuard Tunnel<br/>(-net=wg, User-Space UDP)"]
+        end
+        guest -->|"Syscalls & 4 KB Page Faults"| engine
+        engine -->|"Fast-Path CommPage / sysmsg"| sentry
+        sentry -->|"File & Mount Operations"| vfs
+        sentry -->|"Socket & Packet Operations"| net
+    end
+    caller -->|"Pre-open handles, lock down host process, enter guest"| guest
+```
 
 | Property | `gvx` (`hvf` / `whpx` / `kvm`) | `gvx` (`systrap`) | WSL2 / Lima / Docker Desktop |
 | :--- | :--- | :--- | :--- |
@@ -231,6 +268,8 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 
 ## Documentation
 
+Read the hosted guides at [gvx.gfire.dev](https://gvx.gfire.dev/) or browse the repository files below.
+
 | User Guides | Architecture and Internals |
 | :--- | :--- |
 | [`docs/cli.md`](docs/cli.md): CLI flags, mounts, checkpointing, Android | [`docs/architecture.md`](docs/architecture.md): Subsystems, upstream tiers, CI matrix |
@@ -242,11 +281,12 @@ codesign --sign - --entitlements entitlements.plist --force ./gvx-demo
 | [`docs/recipes/docker-engine.md`](docs/recipes/docker-engine.md): Run `docker:dind` inside `gvx` | [`docs/moonshots.md`](docs/moonshots.md): Host GPU acceleration architecture |
 | [`docs/recipes/kubernetes.md`](docs/recipes/kubernetes.md): Single- and multi-node `k3s` clusters | Component specs: [`rungvx`](docs/components/rungvx.md), [`hypervisors`](docs/components/hypervisors.md), [`netbackend`](docs/components/netbackend.md), [`oci`](docs/components/oci.md), [`hostfs`](docs/components/hostfs.md), [`ext4lite`](docs/components/ext4lite.md), [`hostlockdown`](docs/components/hostlockdown.md), [`containerd-shim`](docs/components/containerd-shim.md), [`gpu-extension`](docs/components/gpu-extension.md), [`android`](docs/components/android.md) |
 | [`docs/recipes/snapshot-image.md`](docs/recipes/snapshot-image.md): Pre-warmed snapshot container images | [`CHANGELOG.md`](CHANGELOG.md): Release notes and breaking changes |
-| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | [`ext/workers/gpu-renderer/README.md`](ext/workers/gpu-renderer/README.md): Build modes, toolchain pins, verification, and patches for the macOS GPU renderer |
+| [`docs/recipes/box64-amd64.md`](docs/recipes/box64-amd64.md), [`blink-amd64.md`](docs/recipes/blink-amd64.md): Run `linux/amd64` programs on ARM64 | [`ext/workers/gpu-renderer/README.md`](ext/workers/gpu-renderer/README.md): Build modes, toolchain pins, verification, and patches for the macOS GPU renderer |
+| [`SECURITY.md`](SECURITY.md): Security boundaries and disclosure | |
 
 ## Development and Contributing
 
-Build deterministically from a checkout with Go 1.27.4+ and run tests with the macOS codesign wrapper (omit `-exec` on Linux and Windows):
+Build deterministically with Go 1.27.5 or newer. Run tests through the macOS codesign wrapper (omit `-exec` on Linux and Windows):
 
 ```sh
 ./scripts/repro-build.sh ./rungvx ./cmd/rungvx
@@ -266,7 +306,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for deliverables, cross-compilation, st
 | :--- | :--- |
 | `Apache-2.0` | `github.com/distribution/reference` v0.6.0, `github.com/google/btree` v1.1.2, `github.com/opencontainers/image-spec` v1.1.1 |
 | `Apache-2.0 AND BSD-3-Clause AND MIT` | `github.com/klauspost/compress` v1.20.5 |
-| `BSD-3-Clause` | `golang.org/x/arch` v0.32.0, `golang.org/x/crypto` v0.57.0, `golang.org/x/exp` v0.0.0-20250711185948-6ae5c78190dc, `golang.org/x/mod` v0.41.0, `golang.org/x/net` v0.60.0, `golang.org/x/sync` v0.23.0, `golang.org/x/sys` v0.48.0, `golang.org/x/text` v0.42.0, `golang.org/x/time` v0.15.0, `google.golang.org/protobuf` v1.36.11 |
+| `BSD-3-Clause` | `golang.org/x/arch` v0.32.0, `golang.org/x/crypto` v0.59.0, `golang.org/x/exp` v0.0.0-20250711185948-6ae5c78190dc, `golang.org/x/mod` v0.43.0, `golang.org/x/net` v0.63.0, `golang.org/x/sync` v0.25.0, `golang.org/x/sys` v0.50.0, `golang.org/x/text` v0.44.0, `golang.org/x/time` v0.15.0, `google.golang.org/protobuf` v1.36.11 |
 | `MIT` | `golang.zx2c4.com/wintun` v0.0.0-20230126152724-0fa3db229ce2, `golang.zx2c4.com/wireguard` v0.0.0-20261006164505-2631ce99a06f, `gopkg.in/yaml.v3` v3.0.1 |
 | `NOASSERTION` | `github.com/opencontainers/go-digest` v1.0.0 |
 

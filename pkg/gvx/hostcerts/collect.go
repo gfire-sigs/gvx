@@ -25,7 +25,9 @@
 package hostcerts
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -46,8 +48,9 @@ import (
 // roots. A source that fails gives a line on warnings, when warnings is not
 // nil. Collect returns an error when no source gives a certificate.
 func Collect(ctx context.Context, warnings io.Writer) ([][]byte, error) {
-	ders, err := collectSystem(ctx)
-	roots := dedupe(ders)
+	var collection rootCollector
+	err := collection.collectSystem(ctx)
+	roots := collection.roots
 	if len(roots) == 0 {
 		return nil, errors.Join(errors.New("hostcerts: the host has no root certificate to copy"), err)
 	}
@@ -55,4 +58,50 @@ func Collect(ctx context.Context, warnings io.Writer) ([][]byte, error) {
 		_, _ = fmt.Fprintf(warnings, "gvx: warning: a source of host root certificates failed: %v\n", err)
 	}
 	return roots, nil
+}
+
+// rootCollector collects and deduplicates host roots for one Collect call.
+// Callers must populate roots only through addDER and must not mutate der
+// slices after passing them to addDER.
+type rootCollector struct {
+	roots [][]byte
+	seen  map[fingerprint]collectedFingerprint
+}
+
+// collectedFingerprint tracks cached parse results and root selection for one
+// SHA-256 fingerprint. Policy-dependent certificates keep validatedDER nil, and
+// filterSystemRoots clears selected while preserving validatedDER for reuse.
+type collectedFingerprint struct {
+	validatedDER []byte
+	selfSigned   bool
+	selected     bool
+}
+
+// addDER validates der via crypto/x509, skips invalid certificates, and appends
+// the first selected copy in encounter order. It reuses a cached parse only on
+// exact byte equality and skips caching negative-serial or URI certificates.
+func (c *rootCollector) addDER(der []byte) {
+	fp := fingerprintOf(der)
+	entry := c.seen[fp]
+	if entry.validatedDER == nil || !bytes.Equal(entry.validatedDER, der) {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return
+		}
+		// Negative serials and certificates with URI names depend on
+		// GODEBUG and can increment a runtime counter.
+		if entry.validatedDER == nil && cert.SerialNumber.Sign() >= 0 && len(cert.URIs) == 0 {
+			entry.validatedDER = der
+			entry.selfSigned = bytes.Equal(cert.RawIssuer, cert.RawSubject)
+		}
+	}
+	if entry.selected {
+		return
+	}
+	if c.seen == nil {
+		c.seen = make(map[fingerprint]collectedFingerprint)
+	}
+	entry.selected = true
+	c.seen[fp] = entry
+	c.roots = append(c.roots, der)
 }

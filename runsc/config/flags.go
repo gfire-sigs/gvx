@@ -56,6 +56,7 @@ const (
 	flagInSandboxCgroup         = "in-sandbox-cgroup"
 	flagNetworkProxyPath        = "network-proxy-path"
 	flagNetgofer                = "netgofer"
+	flagPasstBinary             = "passt-binary"
 
 	maxQDiscTBFBurst     = uint64(1<<32 - 1)
 	defaultQDiscTBFRate  = uint64(0)
@@ -178,6 +179,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Var(networkTypePtr(NetworkSandbox), "network", "specifies which network to use: sandbox (default), host, none. Using network inside the sandbox is more secure because it's isolated from the host network.")
 	flagSet.String(flagNetworkProxyPath, "", "EXPERIMENTAL. Path of an external SOCK_SEQPACKET Unix domain socket to attach the sandbox's primary network interface to, instead of an AF_PACKET socket.")
 	flagSet.Var(NetgoferModeOff.Ptr(), flagNetgofer, "EXPERIMENTAL. Mode for using netgofer (off|proxy|proxy-loopback, default: off).")
+	flagSet.String(flagPasstBinary, "", "EXPERIMENTAL. Absolute path of the passt binary. In rootless mode (--rootless, or a non-root user without CAP_SYS_ADMIN) with --network=sandbox, runsc starts passt and netgofer for outbound IPv4 sandbox networking. Requires passt "+MinPasstRelease+" or newer. Defaults to "+DefaultPasstBinary+" if that executable exists. Rootless sandbox networking cannot be combined with --netgofer, --network-proxy-path, or XDP. In all other modes, runsc ignores this flag.")
 	flagSet.Var(goferNetworkNamespacePtr(GoferNetworkNamespaceNull), "gofer-network-namespace", "network namespace for gofers: null (default; an empty namespace shared by all gofers using the same --shared-root, which defaults to --root), new (a new empty namespace per gofer), host (the current namespace), or an absolute path to an existing namespace.")
 	flagSet.Bool("net-raw", false, "enable raw sockets. When false, raw sockets are disabled by removing CAP_NET_RAW from containers (`runsc exec` will still be able to utilize raw sockets). Raw sockets allow malicious containers to craft packets and potentially attack the network.")
 	flagSet.Bool("allow-packet-socket-write", false, "allow writes on AF_PACKET sockets. When false, writes on AF_PACKET sockets will fail. When turned on, untrusted workloads may potentially attack the network because of the ability to craft arbitrary packets.")

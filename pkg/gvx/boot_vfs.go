@@ -55,6 +55,8 @@ import (
 // descriptor that the option ifd names, and hostfs serves a host directory.
 // The guest must not select such a resource, so mount(2) cannot create these
 // types. The Sentry mounts them with GetFilesystemOptions.InternalMount.
+// devtmpfs is also internal-only. Linux restricts devtmpfs mounts to the initial
+// user namespace, and gVisor's devtmpfs assigns device nodes to the caller.
 func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace) error {
 	vfsObj.MustRegisterFilesystemType("erofs", erofs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
 	vfsObj.MustRegisterFilesystemType("overlay", overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -62,7 +64,7 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace)
 	vfsObj.MustRegisterFilesystemType("proc", proc.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType("sysfs", sys.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType(sys.BPFName, sys.BPFFilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
-	vfsObj.MustRegisterFilesystemType("devtmpfs", dev.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
+	vfsObj.MustRegisterFilesystemType("devtmpfs", dev.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType("devpts", &devpts.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType("cgroup2", cgroup2fs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType(mqfs.Name, &mqfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -471,6 +473,12 @@ func (s *Sandbox) mountStandardSubfilesystems(ctx context.Context, sctx gvcontex
 	dataOpts := func(data string) *vfs.MountOptions {
 		return &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: data}}
 	}
+	// Attach extensions once per kernel before mounting /proc, /sys, and
+	// devtmpfs so procfs (e.g. /proc/driver/nvidia/params) and devtmpfs see
+	// devices registered in AttachKernel.
+	if err := s.attachKernelExtensions(ctx, vfsObj); err != nil {
+		return err
+	}
 	if err := mountSubfs("/proc", "proc", dataOpts("")); err != nil {
 		return err
 	}
@@ -481,11 +489,6 @@ func (s *Sandbox) mountStandardSubfilesystems(ctx context.Context, sctx gvcontex
 		}
 	}
 	if err := mountSubfs("/sys", "sysfs", sysOpts); err != nil {
-		return err
-	}
-	// Attach extensions once per kernel immediately before mounting devtmpfs so
-	// character devices registered in AttachKernel appear in /dev on mount.
-	if err := s.attachKernelExtensions(ctx, vfsObj); err != nil {
 		return err
 	}
 	if err := mountSubfs("/dev", "devtmpfs", dataOpts("")); err != nil {
@@ -546,7 +549,10 @@ func (s *Sandbox) mountUserMount(sctx gvcontext.Context, vfsObj *vfs.VirtualFile
 			if err != nil {
 				return fmt.Errorf("gvx: mount read-only volume at %s: %w", m.GuestPath, err)
 			}
-			mnt := vfsObj.NewDisconnectedMount(entry.fs, entry.root, &vfs.MountOptions{ReadOnly: true})
+			mnt := vfsObj.NewDisconnectedMount(entry.fs, entry.root, &vfs.MountOptions{
+				Flags:    vfs.MountFlags{NoATime: m.NoAtime},
+				ReadOnly: true,
+			})
 			defer mnt.DecRef(sctx)
 			pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath(m.GuestPath)}
 			if err := vfsObj.ConnectMountAt(sctx, creds, mnt, &pop); err != nil {
@@ -555,6 +561,7 @@ func (s *Sandbox) mountUserMount(sctx gvcontext.Context, vfsObj *vfs.VirtualFile
 			return nil
 		}
 		return mountSubfs(m.GuestPath, ext4lite.Name, &vfs.MountOptions{
+			Flags:    vfs.MountFlags{NoATime: m.NoAtime},
 			ReadOnly: false,
 			GetFilesystemOptions: vfs.GetFilesystemOptions{
 				InternalData: ext4lite.InternalFilesystemOptions{

@@ -66,8 +66,10 @@ const (
 	supportedGroups = 1<<(linux.RTNLGRP_LINK-1) |
 		1<<(linux.RTNLGRP_IPV4_IFADDR-1) |
 		1<<(linux.RTNLGRP_IPV4_ROUTE-1) |
+		1<<(linux.RTNLGRP_IPV4_RULE-1) |
 		1<<(linux.RTNLGRP_IPV6_IFADDR-1) |
-		1<<(linux.RTNLGRP_IPV6_ROUTE-1)
+		1<<(linux.RTNLGRP_IPV6_ROUTE-1) |
+		1<<(linux.RTNLGRP_IPV6_RULE-1)
 )
 
 var errNoFilter = syserr.New("no filter attached", errno.ENOENT)
@@ -379,7 +381,7 @@ func (s *Socket) checkMcastSupport() *syserr.Error {
 
 // preconditions: the netlink multicast table is locked.
 func (s *Socket) joinGroups(groups uint64) *syserr.Error {
-	if groups&supportedGroups != groups {
+	if groups&joinableGroups != groups {
 		return syserr.ErrNotSupported
 	}
 	if err := s.checkMcastSupport(); err != nil {
@@ -402,7 +404,7 @@ func (s *Socket) joinGroup(group uint32) *syserr.Error {
 		return syserr.ErrInvalidArgument
 	}
 	groups := uint64(1) << (group - 1)
-	if groups&supportedGroups != groups {
+	if groups&joinableGroups != groups {
 		return syserr.ErrNotSupported
 	}
 	if err := s.checkMcastSupport(); err != nil {
@@ -423,7 +425,7 @@ func (s *Socket) leaveGroup(group uint32) *syserr.Error {
 		return syserr.ErrInvalidArgument
 	}
 	groups := uint64(1) << (group - 1)
-	if groups&supportedGroups != groups {
+	if groups&joinableGroups != groups {
 		return syserr.ErrNotSupported
 	}
 	if err := s.checkMcastSupport(); err != nil {

@@ -32,6 +32,8 @@ type countedFile struct {
 	stats *blockdev.Stats
 }
 
+var _ hostBarrier = (*countedFile)(nil)
+
 // ReadAt implements io.ReaderAt.
 func (c *countedFile) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
@@ -58,6 +60,15 @@ func (c *countedFile) WriteAt(p []byte, off int64) (int, error) {
 func (c *countedFile) Sync() error {
 	r := c.stats.Begin()
 	err := c.hostFile.Sync()
+	c.stats.End(blockdev.Flush, r, 0)
+	return err
+}
+
+// Barrier implements hostBarrier. It counts as a flush, because the host gets
+// a flush request on every operating system.
+func (c *countedFile) Barrier() error {
+	r := c.stats.Begin()
+	err := barrierHost(c.hostFile)
 	c.stats.End(blockdev.Flush, r, 0)
 	return err
 }

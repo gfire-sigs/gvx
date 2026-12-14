@@ -260,9 +260,7 @@ func TestConcurrentFixedFileLookupReplaceAndRelease(t *testing.T) {
 	var wg sync.WaitGroup
 	// Readers simulate concurrent IOSQE_FIXED_FILE lookups holding node refs.
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range 32 {
 				node, err := r.getFixedFile(int32(i % numSlots))
 				if err != nil {
@@ -273,7 +271,7 @@ func TestConcurrentFixedFileLookupReplaceAndRelease(t *testing.T) {
 					dropFile.DecRef(ctx)
 				}
 			}
-		}()
+		})
 	}
 
 	// Writers concurrently replace and close slots while readers hold refs.

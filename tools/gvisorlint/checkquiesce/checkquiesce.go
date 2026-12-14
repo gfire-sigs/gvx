@@ -51,6 +51,7 @@ import (
 	"go/ast"
 	"go/types"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -73,18 +74,25 @@ const (
 // wrapperDirective marks a function as a sanctioned spawn or registration site.
 const wrapperDirective = "+checkquiesce:wrapper"
 
+type wrapperCap struct {
+	file          string
+	allowGo       bool
+	allowCallback bool
+}
+
 // wrapperAllowlist maps each sanctioned wrapper of the engine package,
-// written as Recv.Name or Name, to the file that must declare it.
-var wrapperAllowlist = map[string]string{
-	"goroutineTracker.spawn":           "spawn.go",
-	"goroutineTracker.spawnWorker":     "spawn.go",
-	"Request.registerGatedWaiter":      "callbacks.go",
-	"Request.registerGatedChildWaiter": "callbacks.go",
-	"registerTransientWaiter":          "callbacks.go",
-	"registerTransientQueueWaiter":     "callbacks.go",
-	"newGatedTimer":                    "callbacks.go",
-	"registerTaskWork":                 "callbacks.go",
-	"Ring.EventRegister":               "wait.go",
+// written as Recv.Name or Name, to the file that must declare it and the
+// specific capability it is permitted to exercise.
+var wrapperAllowlist = map[string]wrapperCap{
+	"goroutineTracker.spawn":           {file: "spawn.go", allowGo: true},
+	"goroutineTracker.spawnWorker":     {file: "spawn.go", allowGo: true},
+	"Request.registerGatedWaiter":      {file: "callbacks.go", allowCallback: true},
+	"Request.registerGatedChildWaiter": {file: "callbacks.go", allowCallback: true},
+	"registerTransientWaiter":          {file: "callbacks.go", allowCallback: true},
+	"registerTransientQueueWaiter":     {file: "callbacks.go", allowCallback: true},
+	"newGatedTimer":                    {file: "callbacks.go", allowCallback: true},
+	"registerTaskWork":                 {file: "callbacks.go", allowCallback: true},
+	"Ring.EventRegister":               {file: "wait.go", allowCallback: true},
 }
 
 // spawnOwnerFiles lists the engine files that may reference a spawn method.
@@ -122,15 +130,23 @@ var registrationMethods = map[string]bool{
 var callbackFuncs = map[string]map[string]bool{
 	"pkg/sentry/ktime": {"NewSampledTimer": true, "NewSyntheticTimer": true},
 	"time":             {"AfterFunc": true},
+	"context":          {"AfterFunc": true},
+	"runtime":          {"SetFinalizer": true, "AddCleanup": true},
 }
 
-func hasPathSuffix(path, suffix string) bool {
-	return path == suffix || strings.HasSuffix(path, "/"+suffix)
+func fileImportsEngine(f *ast.File) bool {
+	for _, imp := range f.Imports {
+		p := strings.Trim(imp.Path.Value, `"`)
+		if hasPathSuffix(p, enginePath) {
+			return true
+		}
+	}
+	return false
 }
 
-// checkedFile reports whether the analyzer checks file name of package path,
+// checkedFile reports whether the analyzer checks file f of package path,
 // and whether the package is the engine package.
-func checkedFile(path, name string) (checked, engine bool) {
+func checkedFile(path, name string, f *ast.File) (checked, engine bool) {
 	if strings.HasSuffix(name, "_test.go") {
 		return false, false
 	}
@@ -139,7 +155,7 @@ func checkedFile(path, name string) (checked, engine bool) {
 		return true, true
 	case hasPathSuffix(path, opcodePath):
 		base := filepath.Base(name)
-		return strings.HasPrefix(base, "iouring_") || strings.HasPrefix(base, "sys_iouring"), false
+		return strings.HasPrefix(base, "iouring_") || strings.HasPrefix(base, "sys_iouring") || fileImportsEngine(f), false
 	}
 	return false, false
 }
@@ -147,30 +163,38 @@ func checkedFile(path, name string) (checked, engine bool) {
 func run(pass *analysis.Pass) (any, error) {
 	for _, f := range pass.Files {
 		name := pass.Fset.File(f.Pos()).Name()
-		checked, engine := checkedFile(pass.Pkg.Path(), name)
+		checked, engine := checkedFile(pass.Pkg.Path(), name, f)
 		if !checked {
 			continue
 		}
+		base := filepath.Base(name)
 		for _, decl := range f.Decls {
+			var cap wrapperCap
 			if fd, ok := decl.(*ast.FuncDecl); ok && hasDirective(fd) {
 				key := funcKey(fd)
-				if engine && wrapperAllowlist[key] == filepath.Base(name) {
-					continue
+				if entry, ok := wrapperAllowlist[key]; engine && ok && entry.file == base {
+					cap = entry
+				} else {
+					pass.Reportf(fd.Pos(), "%s on %s is not allowlisted: only the wrappers in checkquiesce.wrapperAllowlist, in their listed files, may carry it", wrapperDirective, key)
 				}
-				pass.Reportf(fd.Pos(), "%s on %s is not allowlisted: only the wrappers in checkquiesce.wrapperAllowlist, in their listed files, may carry it", wrapperDirective, key)
 			}
-			base := filepath.Base(name)
 			minter := false
+			hasBlockerParam := false
 			if fd, ok := decl.(*ast.FuncDecl); ok && engine {
 				minter = blockerMinters[funcKey(fd)] == base
+				hasBlockerParam = declHasBlockerParam(pass.TypesInfo, fd)
 			}
 			ast.PreorderStack(decl, nil, func(n ast.Node, stack []ast.Node) bool {
 				switch n := n.(type) {
 				case *ast.GoStmt:
-					pass.Reportf(n.Pos(), "go statement outside a +checkquiesce:wrapper function: start engine goroutines through Registry.spawn or goroutineTracker.spawn so quiesce tracks them")
+					if !cap.allowGo {
+						pass.Reportf(n.Pos(), "go statement outside a +checkquiesce:wrapper function: start engine goroutines through Registry.spawn or goroutineTracker.spawn so quiesce tracks them")
+					}
 				case *ast.Ident:
-					if name, ok := callbackRegistration(pass.TypesInfo, n); ok {
-						pass.Reportf(n.Pos(), "reference to %s outside a +checkquiesce:wrapper function: register foreign callbacks through a wrapper in callbacks.go so quiesce excludes them", name)
+					if !cap.allowCallback {
+						if name, ok := callbackRegistration(pass.TypesInfo, n); ok {
+							pass.Reportf(n.Pos(), "reference to %s outside a +checkquiesce:wrapper function: register foreign callbacks through a wrapper in callbacks.go so quiesce excludes them", name)
+						}
 					}
 					if !engine {
 						break
@@ -178,8 +202,11 @@ func run(pass *analysis.Pass) (any, error) {
 					if name, ok := spawnReference(pass.TypesInfo, n); ok && !spawnOwnerFiles[base] {
 						pass.Reportf(n.Pos(), "reference to %s outside its owner files: submit lifecycle work to Registry.pool instead of starting a goroutine", name)
 					}
-					if isBlockerUse(pass.TypesInfo, n) && !minter && !inParamList(stack) {
+					if isBlockerUse(pass.TypesInfo, n) && !minter && !inAllowedBlockerParamList(stack, hasBlockerParam) {
 						pass.Reportf(n.Pos(), "blocker named outside Shutdown: only Shutdown may wait without a deadline for engine goroutines or pool jobs")
+					}
+					if !minter && !hasBlockerParam && !isDirectCallFun(stack, n) && isBlockerFuncRef(pass.TypesInfo, n) {
+						pass.Reportf(n.Pos(), "blocker-taking function %s escaped as a value outside Shutdown", n.Name)
 					}
 				}
 				return true
@@ -258,22 +285,102 @@ func spawnReference(info *types.Info, ident *ast.Ident) (string, bool) {
 	return named.Obj().Name() + "." + fn.Name(), true
 }
 
+func hasPathSuffix(path, suffix string) bool {
+	return path == suffix || strings.HasSuffix(path, "/"+suffix)
+}
+
+func isBlockerType(t types.Type) bool {
+	t = types.Unalias(t)
+	if p, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(p.Elem())
+	}
+	named, ok := t.(*types.Named)
+	return ok && named.Obj().Name() == "blocker" && named.Obj().Pkg() != nil && hasPathSuffix(named.Obj().Pkg().Path(), enginePath)
+}
+
 // isBlockerUse reports whether ident names the engine blocker type.
 func isBlockerUse(info *types.Info, ident *ast.Ident) bool {
 	tn, ok := info.Uses[ident].(*types.TypeName)
 	return ok && tn.Name() == "blocker" && tn.Pkg() != nil && hasPathSuffix(tn.Pkg().Path(), enginePath)
 }
 
-// inParamList reports whether the innermost function type in stack encloses
-// the identifier through its parameter list. A blocker in a result list is
-// rejected: a function that returns one, even a bare named result, mints it.
-func inParamList(stack []ast.Node) bool {
-	for i := len(stack) - 1; i >= 0; i-- {
-		ft, ok := stack[i].(*ast.FuncType)
+// declHasBlockerParam reports whether fd's top-level parameter list accepts a
+// blocker capability.
+func declHasBlockerParam(info *types.Info, fd *ast.FuncDecl) bool {
+	obj, ok := info.Defs[fd.Name].(*types.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := obj.Type().(*types.Signature)
+	if !ok {
+		return false
+	}
+	for v := range sig.Params().Variables() {
+		if isBlockerType(v.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBlockerFuncRef reports whether ident refers to a function or method whose
+// parameter list takes a blocker capability. Rejecting such references outside
+// Shutdown and blocker-taking functions prevents generic zero-value minting.
+func isBlockerFuncRef(info *types.Info, ident *ast.Ident) bool {
+	fn, ok := info.Uses[ident].(*types.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok {
+		return false
+	}
+	for v := range sig.Params().Variables() {
+		if isBlockerType(v.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDirectCallFun reports whether ident is the callee expression (ident or
+// recv.ident) of an enclosing *ast.CallExpr. stack holds the strict ancestors
+// of ident (excluding ident itself).
+func isDirectCallFun(stack []ast.Node, ident *ast.Ident) bool {
+	if len(stack) == 0 {
+		return false
+	}
+	parent := stack[len(stack)-1]
+	if call, ok := parent.(*ast.CallExpr); ok && call.Fun == ast.Expr(ident) {
+		return true
+	}
+	if sel, ok := parent.(*ast.SelectorExpr); ok && sel.Sel == ident && len(stack) >= 2 {
+		if call, ok := stack[len(stack)-2].(*ast.CallExpr); ok && call.Fun == ast.Expr(sel) {
+			return true
+		}
+	}
+	return false
+}
+
+// inAllowedBlockerParamList reports whether the innermost function type in
+// stack encloses the identifier through its parameter list, and rejects
+// FuncLit/nested FuncType parameters unless the enclosing FuncDecl already
+// holds a blocker capability.
+func inAllowedBlockerParamList(stack []ast.Node, declHasBlocker bool) bool {
+	for i, node := range slices.Backward(stack) {
+		ft, ok := node.(*ast.FuncType)
 		if !ok {
 			continue
 		}
-		return i+1 < len(stack) && ft.Params != nil && stack[i+1] == ast.Node(ft.Params)
+		if i+1 >= len(stack) || ft.Params == nil || stack[i+1] != ast.Node(ft.Params) {
+			return false
+		}
+		if i > 0 {
+			if _, isDecl := stack[i-1].(*ast.FuncDecl); isDecl {
+				return true
+			}
+		}
+		return declHasBlocker
 	}
 	return false
 }
@@ -312,16 +419,21 @@ func callbackRegistration(info *types.Info, ident *ast.Ident) (string, bool) {
 	return "", false
 }
 
-// returnsKtimeTimer reports whether sig returns exactly one ktime.Timer. A
-// ktime.Timer delivers expirations to its Listener on a goroutine the engine
-// does not own.
+// returnsKtimeTimer reports whether any result of sig is a ktime.Timer or
+// *ktime.SampledTimer.
 func returnsKtimeTimer(sig *types.Signature) bool {
-	if sig.Results().Len() != 1 {
-		return false
+	for res := range sig.Results().Variables() {
+		t := types.Unalias(res.Type())
+		if p, ok := t.(*types.Pointer); ok {
+			t = types.Unalias(p.Elem())
+		}
+		named, ok := t.(*types.Named)
+		if !ok || named.Obj().Pkg() == nil || !hasPathSuffix(named.Obj().Pkg().Path(), "pkg/sentry/ktime") {
+			continue
+		}
+		if named.Obj().Name() == "Timer" || named.Obj().Name() == "SampledTimer" {
+			return true
+		}
 	}
-	named, ok := sig.Results().At(0).Type().(*types.Named)
-	if !ok || named.Obj().Name() != "Timer" || named.Obj().Pkg() == nil {
-		return false
-	}
-	return hasPathSuffix(named.Obj().Pkg().Path(), "pkg/sentry/ktime")
+	return false
 }

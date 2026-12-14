@@ -16,6 +16,7 @@ package netstack
 
 import (
 	"bytes"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -87,7 +88,7 @@ func newHostFilterStack(t *testing.T) (*stack.Stack, *hostFilterNIC) {
 	if err := s.CreateNIC(1, newVethNICEndpoint(near)); err != nil {
 		t.Fatalf("CreateNIC: %s", err)
 	}
-	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: hostFilterNICAddr.WithPrefix()}
+	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(hostFilterNICAddr, 32)}
 	if err := s.AddProtocolAddress(1, addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %s", err)
 	}

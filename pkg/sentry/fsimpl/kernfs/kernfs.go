@@ -135,6 +135,12 @@ type Filesystem struct {
 	// Synthetic mountpoint creation is exempt. This is immutable.
 	NoNegativeDentries bool
 
+	// LookupBeforeCreate looks up a name that has no cached dentry before
+	// deciding that it doesn't exist, when creating or renaming over it.
+	// Filesystems whose names may exist without a cached dentry, such as FUSE,
+	// set it. This is immutable.
+	LookupBeforeCreate bool
+
 	// root is the root dentry of this filesystem. Note that root may be nil for
 	// filesystems on a disconnected mount without a root (e.g. pipefs, sockfs,
 	// hostfs). Filesystem holds an extra reference on root to prevent it from
@@ -972,6 +978,24 @@ type inodeSymlink interface {
 	//	- If the inode is not a symlink, Getlink returns (zero-value
 	//		VirtualDentry, "", EINVAL).
 	Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDentry, string, error)
+}
+
+// InodeLandlockFileTyper is implemented by kernfs Inodes whose file type for
+// Landlock checks may differ from the type in their mode, such as FUSE inodes,
+// which can be whiteouts.
+type InodeLandlockFileTyper interface {
+	// LandlockFileType returns the inode's file type for Landlock checks; see
+	// vfs.LandlockFileType.
+	LandlockFileType() linux.FileMode
+}
+
+// landlockFileType returns inode's file type for Landlock checks; see
+// vfs.LandlockFileType.
+func landlockFileType(inode Inode) linux.FileMode {
+	if t, ok := inode.(InodeLandlockFileTyper); ok {
+		return t.LandlockFileType()
+	}
+	return inode.Mode().FileType()
 }
 
 // InodeWithXattrs should be implemented by kernfs Inodes that support xattrs.

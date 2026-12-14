@@ -21,7 +21,12 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 )
 
+// ioctlFionread fails with EBADF for a negative fd, because the Sentry's
+// seccomp filters do not allow ioctl(2) on a negative FD.
 func ioctlFionread(fd int) (uint32, error) {
+	if fd < 0 {
+		return 0, unix.EBADF
+	}
 	var v uint32
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), linux.FIONREAD, uintptr(unsafe.Pointer(&v))); errno != 0 {
 		return 0, errno

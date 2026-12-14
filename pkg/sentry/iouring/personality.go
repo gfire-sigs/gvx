@@ -57,10 +57,7 @@ func (r *Ring) registerPersonality(t *kernel.Task, arg hostarch.Addr, nrArgs uin
 		return 0, linuxerr.EINVAL
 	}
 
-	limit := r.registry.maxPersonalitiesLimit()
-	if limit > math.MaxUint16 {
-		limit = math.MaxUint16
-	}
+	limit := min(r.registry.maxPersonalitiesLimit(), math.MaxUint16)
 
 	r.tableMu.Lock()
 	defer r.tableMu.Unlock()

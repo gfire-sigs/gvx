@@ -19,6 +19,7 @@ func (t *ttyState) StateFields() []string {
 		"fgPgrp",
 		"session",
 		"rawHost",
+		"outputOnly",
 		"lineBuf",
 		"readBuf",
 		"pendingEOF",
@@ -39,13 +40,14 @@ func (t *ttyState) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt32(2, &t.fgPgrp)
 	stateSinkObject.SaveInt32(3, &t.session)
 	stateSinkObject.SaveBool(4, &t.rawHost)
-	stateSinkObject.Save(5, &t.lineBuf)
-	stateSinkObject.Save(6, &t.readBuf)
-	stateSinkObject.SaveBool(7, &t.pendingEOF)
-	stateSinkObject.SaveBool(8, &t.hostEOF)
-	stateSinkObject.SaveBool(9, &t.stopped)
-	stateSinkObject.Save(10, &t.ktty)
-	stateSinkObject.Save(11, &t.wq)
+	stateSinkObject.SaveBool(5, &t.outputOnly)
+	stateSinkObject.Save(6, &t.lineBuf)
+	stateSinkObject.Save(7, &t.readBuf)
+	stateSinkObject.SaveBool(8, &t.pendingEOF)
+	stateSinkObject.SaveBool(9, &t.hostEOF)
+	stateSinkObject.SaveBool(10, &t.stopped)
+	stateSinkObject.Save(11, &t.ktty)
+	stateSinkObject.Save(12, &t.wq)
 }
 
 // +checklocksignore
@@ -55,13 +57,14 @@ func (t *ttyState) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.LoadInt32(2, &t.fgPgrp)
 	stateSourceObject.LoadInt32(3, &t.session)
 	stateSourceObject.LoadBool(4, &t.rawHost)
-	stateSourceObject.Load(5, &t.lineBuf)
-	stateSourceObject.Load(6, &t.readBuf)
-	stateSourceObject.LoadBool(7, &t.pendingEOF)
-	stateSourceObject.LoadBool(8, &t.hostEOF)
-	stateSourceObject.LoadBool(9, &t.stopped)
-	stateSourceObject.Load(10, &t.ktty)
-	stateSourceObject.Load(11, &t.wq)
+	stateSourceObject.LoadBool(5, &t.outputOnly)
+	stateSourceObject.Load(6, &t.lineBuf)
+	stateSourceObject.Load(7, &t.readBuf)
+	stateSourceObject.LoadBool(8, &t.pendingEOF)
+	stateSourceObject.LoadBool(9, &t.hostEOF)
+	stateSourceObject.LoadBool(10, &t.stopped)
+	stateSourceObject.Load(11, &t.ktty)
+	stateSourceObject.Load(12, &t.wq)
 	stateSourceObject.AfterLoadTo(t)
 }
 

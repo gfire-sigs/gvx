@@ -21,21 +21,8 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/socket/control"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
-
-func init() {
-	// Linux v6.12 net/core/scm.c:scm_fp_copy refuses io_uring file
-	// descriptions in SCM_RIGHTS with -EINVAL at the single FD resolution
-	// point inside control.NewSCMRights.
-	control.RegisterSCMRightsFilter(func(file *vfs.FileDescription) error {
-		if _, isRing := iouring.FromFile(file); isRing {
-			return linuxerr.EINVAL
-		}
-		return nil
-	})
-}
 
 const supportedIOUringEnterFlags = linux.IORING_ENTER_GETEVENTS |
 	linux.IORING_ENTER_SQ_WAKEUP |

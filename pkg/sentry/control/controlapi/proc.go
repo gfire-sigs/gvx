@@ -189,17 +189,3 @@ func ProcessListToJSON(pl []*Process) (string, error) {
 	}
 	return string(b), nil
 }
-
-// PrintPIDsJSON prints a JSON object containing only the PIDs in pl. This
-// behavior is the same as runc's.
-func PrintPIDsJSON(pl []*Process) (string, error) {
-	pids := make([]int32, 0, len(pl))
-	for _, d := range pl {
-		pids = append(pids, d.PID)
-	}
-	b, err := json.Marshal(pids)
-	if err != nil {
-		return "", fmt.Errorf("couldn't marshal PIDs %v: %v", pids, err)
-	}
-	return string(b), nil
-}

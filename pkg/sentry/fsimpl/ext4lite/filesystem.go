@@ -700,6 +700,28 @@ func isAncestorLocked(anc, d *dentry) bool {
 	return false
 }
 
+// CachedChild implements vfs.FilesystemImpl.CachedChild. It acquires fs.mu
+// directly without pruning or image I/O.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	if d == nil || name == "" || name == "." || name == ".." {
+		return nil
+	}
+	parent, ok := d.Impl().(*dentry)
+	if !ok {
+		return nil
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if parent.dead || parent.children == nil {
+		return nil
+	}
+	child := parent.children[name]
+	if child == nil || child.dead || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
+}
+
 // MountOptions implements vfs.FilesystemImpl.MountOptions.
 func (fs *filesystem) MountOptions() string {
 	return ""

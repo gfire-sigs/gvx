@@ -16,6 +16,8 @@ package iouring
 
 import (
 	goctx "context"
+	"math"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
@@ -24,6 +26,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
+	"z.gfire.dev/gvx/pkg/sync"
 )
 
 const (
@@ -41,8 +44,7 @@ const (
 	validTimeoutUpdateFlags = linux.IORING_TIMEOUT_UPDATE_MASK |
 		linux.IORING_TIMEOUT_ABS |
 		linux.IORING_TIMEOUT_BOOTTIME |
-		linux.IORING_TIMEOUT_REALTIME |
-		linux.IORING_TIMEOUT_ETIME_SUCCESS
+		linux.IORING_TIMEOUT_REALTIME
 )
 
 // savedTimespec serializes linux.Timespec without modifying upstream pkg/abi/linux.
@@ -122,6 +124,84 @@ type timeoutState struct {
 	// quiesce (or loaded paused during restore) so assertQuiescedLocked can
 	// verify every armed timer is paused before SaveTo begins (Q-1).
 	paused atomicbitops.Uint32 `state:"nosave"`
+	// restoredUninit is 1 for a SampledTimer loaded from checkpoint state
+	// whose Resume() has not yet initialized its kicker/events channel.
+	restoredUninit atomicbitops.Uint32 `state:"nosave"`
+	// destroyed is 1 once destroyTimerSafe has claimed teardown of timer.
+	destroyed atomicbitops.Uint32 `state:"nosave"`
+	// resumeMu serializes Resume, Set/SetWithClock, and Destroy on a restored
+	// or paused timer outside Ring.mu and NotifyTimer.
+	resumeMu sync.Mutex `state:"nosave"`
+}
+
+func (ts *timeoutState) resumeForRestart(tm *ktime.SampledTimer) {
+	if ts == nil || tm == nil {
+		return
+	}
+	ts.resumeMu.Lock()
+	defer ts.resumeMu.Unlock()
+	if ts.destroyed.Load() != 0 {
+		return
+	}
+	if ts.paused.Swap(0) != 0 || ts.restoredUninit.Load() != 0 {
+		ts.restoredUninit.Store(0)
+		tm.Resume()
+	}
+}
+
+func (ts *timeoutState) pauseForQuiesce(tm *ktime.SampledTimer) {
+	if ts == nil || tm == nil {
+		return
+	}
+	ts.resumeMu.Lock()
+	defer ts.resumeMu.Unlock()
+	if ts.destroyed.Load() != 0 {
+		return
+	}
+	tm.Pause()
+	ts.paused.Store(1)
+}
+
+func (ts *timeoutState) ensureResumed(tm *ktime.SampledTimer) {
+	ts.resumeForRestart(tm)
+}
+
+// destroyTimerSafe destroys tm outside Ring.mu, skipping SampledTimer.Destroy
+// when tm was loaded from checkpoint state and never resumed (so kicker/events
+// are still nil). Lock order is strictly ts.resumeMu -> timer.mu: when called
+// from NotifyTimer (fromTimer == true, holding timer.mu), teardown is claimed
+// lock-free and serialized with ts.resumeMu on laneCont before timer.Destroy.
+func destroyTimerSafe(reg *Registry, ts *timeoutState, timer *ktime.SampledTimer, fromTimer bool) {
+	if timer == nil {
+		return
+	}
+	if fromTimer {
+		if ts != nil && ts.destroyed.Swap(1) != 0 {
+			return
+		}
+		reg.submitCont(func() {
+			if ts != nil {
+				ts.resumeMu.Lock()
+				ts.paused.Store(0)
+				ts.resumeMu.Unlock()
+			}
+			timer.Destroy()
+		})
+		return
+	}
+	if ts != nil {
+		ts.resumeMu.Lock()
+		if ts.destroyed.Swap(1) != 0 {
+			ts.resumeMu.Unlock()
+			return
+		}
+		uninit := ts.restoredUninit.Load() != 0
+		ts.resumeMu.Unlock()
+		if uninit {
+			return
+		}
+	}
+	timer.Destroy()
 }
 
 // timeoutListener implements ktime.Listener for an armed timeout request.
@@ -221,7 +301,10 @@ func registerClock(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (i
 }
 
 func prepTimeout(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error {
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Len != 1 {
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EINVAL
+	}
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Len != 1 || sqe.Addr3() != 0 || req.SQEPad2() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
@@ -263,10 +346,10 @@ func prepTimeout(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error {
 }
 
 func prepLinkTimeout(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error {
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Len != 1 || sqe.OffOrAddrOrCmdOp != 0 {
+	if sqe.Flags&(linux.IOSQE_IO_DRAIN|linux.IOSQE_FIXED_FILE) != 0 {
 		return linuxerr.EINVAL
 	}
-	if sqe.Flags&linux.IOSQE_IO_DRAIN != 0 {
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Len != 1 || sqe.OffOrAddrOrCmdOp != 0 || sqe.Addr3() != 0 || req.SQEPad2() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
@@ -296,11 +379,17 @@ func prepLinkTimeout(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error 
 }
 
 func prepTimeoutRemove(pc PrepContext, sqe *linux.IOUringSqe, req *Request) error {
-	if sqe.Len != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EINVAL
+	}
+	if sqe.Len != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 || sqe.Addr3() != 0 || req.SQEPad2() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
 	updateFlags := flags & linux.IORING_TIMEOUT_UPDATE_MASK
+	if updateFlags == linux.IORING_TIMEOUT_UPDATE_MASK {
+		return linuxerr.EINVAL
+	}
 	if updateFlags == 0 {
 		if flags != 0 || sqe.OffOrAddrOrCmdOp != 0 {
 			return linuxerr.EINVAL
@@ -341,6 +430,17 @@ func issueTimeoutFallback(_ *IssueContext, _ *Request) Result {
 	return Result{Err: linuxerr.EINVAL}
 }
 
+func safeTimespecDuration(ts linux.Timespec) time.Duration {
+	const maxSec = math.MaxInt64 / int64(time.Second)
+	if ts.Sec < 0 || (ts.Sec == 0 && ts.Nsec <= 0) {
+		return 0
+	}
+	if ts.Sec > maxSec || (ts.Sec == maxSec && ts.Nsec > math.MaxInt64%int64(time.Second)) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ts.Sec)*time.Second + time.Duration(ts.Nsec)
+}
+
 func buildTimerSetting(clock ktime.SampledClock, ts linux.Timespec, flags uint32, multishot bool) (setting ktime.Setting, immediate bool) {
 	now := clock.Now()
 	if flags&linux.IORING_TIMEOUT_ABS != 0 {
@@ -353,7 +453,7 @@ func buildTimerSetting(clock ktime.SampledClock, ts linux.Timespec, flags uint32
 			Next:    target,
 		}, false
 	}
-	dur := ts.ToDuration()
+	dur := safeTimespecDuration(ts)
 	if dur <= 0 {
 		return ktime.Setting{}, true
 	}
@@ -406,8 +506,10 @@ func (req *Request) armTimeout(ctx context.Context) {
 	setting, immediate := buildTimerSetting(clock, args.TS, args.Flags, isMultishot)
 
 	// Immediate expiry when duration is zero or absolute deadline is already
-	// reached (multishot rejects zero duration at prep).
+	// reached (multishot rejects zero duration at prep). Attach an unarmed
+	// timeoutState so finalizeCollect bumps r.cqTimeouts for Ring.Wait.
 	if immediate {
+		req.timeout = &timeoutState{etimeSuccess: etimeSuccess}
 		req.finishFromIssuing(ctx, timeoutExpiryResult(etimeSuccess, false), true)
 		return
 	}
@@ -441,8 +543,7 @@ func (req *Request) armTimeout(ctx context.Context) {
 	ts.fired.Store(0)
 	timer.Set(setting, nil)
 	if r.registry != nil && r.registry.isQuiescing() {
-		timer.Pause()
-		ts.paused.Store(1)
+		ts.pauseForQuiesce(timer)
 	}
 
 	r.mu.Lock()
@@ -452,7 +553,11 @@ func (req *Request) armTimeout(ctx context.Context) {
 		return
 	}
 	if ts.hasCount {
-		ts.targetSeq = r.cqEventSeq + args.Count
+		if args.Count > math.MaxUint64-r.cqEventSeq {
+			ts.targetSeq = math.MaxUint64
+		} else {
+			ts.targetSeq = r.cqEventSeq + args.Count
+		}
 	}
 	r.insertTimeoutLocked(req)
 	published := req.tryWaitFromIssuing()
@@ -462,8 +567,8 @@ func (req *Request) armTimeout(ctx context.Context) {
 	if !published {
 		return
 	}
-	if !stillQuiescing && ts.paused.Swap(0) != 0 {
-		timer.Resume()
+	if !stillQuiescing {
+		ts.resumeForRestart(timer)
 	}
 	if req.cancelled.Load() != 0 {
 		req.cancel(ctx)
@@ -475,24 +580,27 @@ func (req *Request) armTimeout(ctx context.Context) {
 }
 
 // armLinkTimeout registers and arms an IORING_OP_LINK_TIMEOUT attached to an
-// asynchronous master request.
+// asynchronous master request. When the timeout expires immediately while
+// master is still owned by the caller in reqIssuing, armLinkTimeout detaches
+// lt from master and returns (true, ltRes) so the caller posts [master, lt] in
+// order without dispatching master.
 //
 // +checklocksexclude:r.mu
-func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
+func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) (immediateExpired bool, immediateRes Result) {
 	if lt == nil {
-		return
+		return false, Result{}
 	}
 	if !lt.tryEnterIssuingFromDeferred() && !lt.tryEnterIssuingFromPrepared() {
-		return
+		return false, Result{}
 	}
 	args, ok := lt.args.(*timeoutArgs)
 	if !ok || args == nil {
 		lt.finishFromIssuing(ctx, Result{Err: linuxerr.EINVAL}, true)
-		return
+		return false, Result{}
 	}
 	if !r.registerInflight(lt) {
 		lt.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
-		return
+		return false, Result{}
 	}
 
 	etimeSuccess := args.Flags&linux.IORING_TIMEOUT_ETIME_SUCCESS != 0
@@ -501,6 +609,12 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 
 	if immediate {
 		res := timeoutExpiryResult(etimeSuccess, false)
+		if master := lt.linkMaster; master != nil && master.state.Load() == reqIssuing && !master.parkedAsPartner() {
+			r.takeLinkTimeout(master)
+			master.cancelErrno.Store(1)
+			master.cancelled.Store(1)
+			return true, linkTimeoutWonResult(master, res)
+		}
 		var q followUpQueue
 		defer func() {
 			if !q.empty() || q.hasDrops() {
@@ -510,18 +624,15 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 		if master := lt.linkMaster; master != nil {
 			p := &partner{req: lt, res: linkTimeoutWonResult(master, res)}
 			if won, deferred := master.cancelFromLinkTimeout(ctx, p, &q); deferred {
-				return
+				return false, Result{}
 			} else if won {
 				res = p.res
 			} else {
-				st := master.state.Load()
-				if st == reqCompleting || st == reqDone || master.parkedAsPartner() {
-					res = Result{Err: linuxerr.EALREADY}
-				}
+				res = Result{Err: linuxerr.EALREADY}
 			}
 		}
-		lt.finishFromIssuingCollect(ctx, res, true, &q)
-		return
+		lt.finishFromIssuingCollect(ctx, res, &q)
+		return false, Result{}
 	}
 
 	listener := &timeoutListener{req: lt}
@@ -540,15 +651,14 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 	ts.fired.Store(0)
 	timer.Set(setting, nil)
 	if r.registry != nil && r.registry.isQuiescing() {
-		timer.Pause()
-		ts.paused.Store(1)
+		ts.pauseForQuiesce(timer)
 	}
 
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		lt.finishFromIssuing(ctx, Result{Err: linuxerr.ECANCELED}, true)
-		return
+		return false, Result{}
 	}
 	r.insertLinkTimeoutLocked(lt)
 	published := lt.tryWaitFromIssuing()
@@ -556,18 +666,19 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) {
 	r.mu.Unlock()
 
 	if !published {
-		return
+		return false, Result{}
 	}
-	if !stillQuiescing && ts.paused.Swap(0) != 0 {
-		timer.Resume()
+	if !stillQuiescing {
+		ts.resumeForRestart(timer)
 	}
 	if lt.cancelled.Load() != 0 {
 		lt.cancel(ctx)
-		return
+		return false, Result{}
 	}
 	if ts.fired.Swap(0) != 0 && lt.tryEnterIssuingFromWaiting() {
 		lt.handleTimeoutExpiry(ctx, 1, false)
 	}
+	return false, Result{}
 }
 
 // claimDisarmed claims the LINK_TIMEOUT lt of a finishing master before
@@ -601,7 +712,7 @@ func (lt *Request) finalizeMasterThen(ctx context.Context, master *Request, res 
 	deferred := lt.ring.attachPartner(master, &partner{req: lt, res: res})
 	master.finalizeCollect(ctx, master.canceledResult(ctx, false), true, false, q)
 	if !deferred {
-		lt.finishFromIssuingCollect(ctx, res, true, q)
+		lt.finishFromIssuingCollect(ctx, res, q)
 	}
 }
 
@@ -610,6 +721,7 @@ func (lt *Request) finalizeMasterThen(ctx context.Context, master *Request, res 
 type disarmedLT struct {
 	lt        *Request
 	wasInList bool
+	ts        *timeoutState
 	timer     *ktime.SampledTimer
 }
 
@@ -618,16 +730,17 @@ type disarmedLT struct {
 // from the ring lists (Linux v6.12 io_uring/timeout.c:io_disarm_next).
 //
 // +checklocks:r.mu
-func (r *Ring) postDisarmedLocked(lt *Request) (d disarmedLT, wroteToCQ bool, released int, fired []*Request) {
+func (r *Ring) postDisarmedLocked(lt *Request, skipMasterLink bool) (d disarmedLT, wroteToCQ bool, released int, fired []*Request) {
 	d.lt = lt
 	d.wasInList = r.removeInflightLocked(lt)
 	if ts := lt.timeout; ts != nil {
+		d.ts = ts
 		d.timer, ts.timer = ts.timer, nil
 		r.removeLinkTimeoutLocked(lt)
 	}
 	res := Result{Err: linuxerr.ECANCELED}
 	cqe := resultToCQE(lt.SQE.UserData, res)
-	wroteToCQ, released, fired = r.postResultLocked(lt, res, cqe, shouldSkipCQE(lt, res, cqe))
+	wroteToCQ, released, fired = r.postResultLocked(lt, res, cqe, shouldSkipCQE(lt, res, cqe) || skipMasterLink)
 	if lt.seqAccounted.Swap(0) == 1 {
 		r.completeSeqLocked(lt.submitSeq)
 	}
@@ -641,7 +754,7 @@ func (r *Ring) postDisarmedLocked(lt *Request) (d disarmedLT, wroteToCQ bool, re
 func (r *Ring) finishDisarmed(d disarmedLT, fromTimer bool) (droppedRefs, bool) {
 	lt := d.lt
 	if d.timer != nil && (r.registry == nil || r.registry.restoredPending.Load() == 0) {
-		destroyTimer(r.registry, d.timer, fromTimer)
+		destroyTimerSafe(r.registry, d.ts, d.timer, fromTimer)
 	}
 	dropped, nodes := lt.detachExternalRefs()
 	postedTag := false
@@ -660,8 +773,8 @@ func (r *Ring) finishDisarmed(d disarmedLT, fromTimer bool) (droppedRefs, bool) 
 	}
 	lt.state.Store(reqDone)
 	if d.wasInList {
-		r.inflightWG.Done()
 		r.decTeardownRef()
+		r.inflightWG.Done()
 	}
 	return dropped, postedTag
 }
@@ -758,10 +871,17 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 						r.dispatchFollowUps(ctx, r.vfsfd.TryIncRef(), false, q)
 					}
 					return
-				} else if wctx := master.workerCtx.Load(); wctx != nil {
-					wctx.Interrupt()
-				} else if st := master.state.Load(); st == reqCompleting || st == reqDone {
-					res = Result{Err: linuxerr.EALREADY}
+				} else {
+					// Check whether master already finished BEFORE interrupting
+					// the worker: once wctx.Interrupt() wakes the worker, the
+					// worker can complete with -EINTR before this goroutine runs
+					// again, and LINK_TIMEOUT must still report -ETIME.
+					st2 := master.state.Load()
+					if st2 == reqCompleting || st2 == reqDone || master.parkedAsPartner() {
+						res = Result{Err: linuxerr.EALREADY}
+					} else if wctx := master.workerCtx.Load(); wctx != nil {
+						wctx.Interrupt()
+					}
 				}
 			}
 		}
@@ -795,14 +915,17 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 		finish(Result{Err: linuxerr.ECANCELED})
 		return
 	}
+	flushed := r.flushOverflowLocked()
 	cqFull := r.overflowLenLocked() > 0 || (r.cqTail-r.mem.loadCQHead()) >= r.cqEntries
 	if cqFull {
 		r.mu.Unlock()
+		r.registry.releaseInflight(flushed)
 		finish(timeoutExpiryResult(ts.etimeSuccess, false))
 		return
 	}
 	if err := r.mem.writeCQE(r.cqTail&r.cqMask, cqe); err != nil {
 		r.mu.Unlock()
+		r.registry.releaseInflight(flushed)
 		finish(timeoutExpiryResult(ts.etimeSuccess, false))
 		return
 	}
@@ -810,12 +933,17 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 	r.cqTimeouts++
 	r.mem.storeCQTail(r.cqTail)
 	r.mu.Unlock()
+	r.registry.releaseInflight(flushed)
 
 	if !ts.infinite {
 		ts.repeats--
 	}
 	r.wakeCQWaiters()
-	r.flushEventFDSignal(ctx, true)
+	if fromTimer {
+		r.scheduleEventFDFlush(ctx)
+	} else {
+		r.flushEventFDSignal(ctx, true)
+	}
 
 	if !req.tryWaitFromIssuing() {
 		return
@@ -906,7 +1034,7 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 
 	clock := r.clockForTimeoutFlags(args.Flags)
 	setting, immediate := buildTimerSetting(clock, args.TS, args.Flags, ts.isMultishot)
-	ts.etimeSuccess = args.Flags&linux.IORING_TIMEOUT_ETIME_SUCCESS != 0
+	ts.flags = args.Flags
 
 	if immediate {
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
@@ -947,23 +1075,47 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		if ic.FromSQPoll {
 			target.finishFromIssuingTimer(ic.Ctx, res)
 		} else {
-			target.finishFromIssuingCollect(ic.Ctx, res, true, &q)
+			target.finishFromIssuingCollect(ic.Ctx, res, &q)
 		}
 		return Result{Res: 0}
 	}
 
-	if ts.paused.Swap(0) != 0 {
-		ts.timer.Resume()
-	}
+	tm := ts.timer
+	ts.ensureResumed(tm)
 	ts.fired.Store(0)
-	ts.timer.SetWithClock(clock, setting, nil)
+	tm.SetWithClock(clock, setting, nil)
 	if r.registry != nil && r.registry.isQuiescing() {
-		ts.timer.Pause()
-		ts.paused.Store(1)
+		ts.pauseForQuiesce(tm)
 	}
-	if target.tryWaitFromIssuing() {
-		if (r.registry == nil || !r.registry.isQuiescing()) && ts.paused.Swap(0) != 0 {
-			ts.timer.Resume()
+	// Hold r.mu across checking r.closed, checking whether a concurrent CQE
+	// already satisfied target's count condition, and publishing reqWaiting so
+	// collectExpiredCountTimeoutsLocked cannot pop target in between.
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		if ic.FromSQPoll {
+			target.finishFromIssuingTimer(ic.Ctx, Result{Err: linuxerr.ECANCELED})
+		} else {
+			target.finishFromIssuing(ic.Ctx, Result{Err: linuxerr.ECANCELED}, true)
+		}
+		return Result{Res: 0}
+	}
+	if ts.hasCount && (r.cqEventSeq >= ts.targetSeq || target.countHeapSlot == 0) {
+		r.mu.Unlock()
+		if ic.FromSQPoll {
+			target.finishFromIssuingTimer(ic.Ctx, Result{Res: 0})
+		} else {
+			target.finishFromIssuing(ic.Ctx, Result{Res: 0}, true)
+		}
+		return Result{Res: 0}
+	}
+	published := target.tryWaitFromIssuing()
+	stillQuiescing := r.registry != nil && r.registry.isQuiescing()
+	r.mu.Unlock()
+
+	if published {
+		if !stillQuiescing {
+			ts.resumeForRestart(tm)
 		}
 		if target.cancelled.Load() != 0 {
 			if ic.FromSQPoll {
@@ -1151,18 +1303,4 @@ func (r *Ring) collectExpiredCountTimeoutsLocked() []*Request {
 		}
 	}
 	return fired
-}
-
-// destroyTimer safely destroys timer outside Ring.mu. When fromTimer is true
-// (called from NotifyTimer while ktime.SampledTimer holds its own lock),
-// destruction runs on laneCont to prevent self-deadlock.
-func destroyTimer(reg *Registry, timer *ktime.SampledTimer, fromTimer bool) {
-	if timer == nil {
-		return
-	}
-	if fromTimer {
-		reg.submitCont(timer.Destroy)
-		return
-	}
-	timer.Destroy()
 }

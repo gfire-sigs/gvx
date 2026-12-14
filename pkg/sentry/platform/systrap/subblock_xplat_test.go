@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -726,5 +727,382 @@ func TestAlignedVVARBlockMapsDirectlyWithoutComposite(t *testing.T) {
 	hb := layer.blocks[uintptr(blockAddr)]
 	if hb == nil || hb.cur.kind != stubMapDirect {
 		t.Fatalf("aligned [vvar] block stubMap kind = %v, want stubMapDirect", hb)
+	}
+}
+
+type decRefTrackingFile struct {
+	*pgalloc.MemoryFile
+	mu      sync.Mutex
+	decRefs []memmap.FileRange
+}
+
+func (f *decRefTrackingFile) DecRef(fr memmap.FileRange) {
+	f.mu.Lock()
+	f.decRefs = append(f.decRefs, fr)
+	f.mu.Unlock()
+	f.MemoryFile.DecRef(fr)
+}
+
+func (f *decRefTrackingFile) hasDecRef(want memmap.FileRange) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, fr := range f.decRefs {
+		if fr == want {
+			return true
+		}
+	}
+	return false
+}
+
+type flakyUnmapBlockHost struct {
+	fakeCompBlockHost
+	unmapErr error
+}
+
+func (h *flakyUnmapBlockHost) unmapRange(addr, length uintptr) error {
+	return h.unmapErr
+}
+
+// TestNoteHostWriteRecentNoDataRace verifies that lock-free noteHostWrite
+// refreshes recently added composite blocks without racing against concurrent
+// mapFile updates to hb.subs. It also verifies that observers catch writes on
+// newly added files and after reset, and that reset clears source pointers.
+func TestNoteHostWriteRecentNoDataRace(t *testing.T) {
+	mf1, err := createMemoryFile()
+	if err != nil {
+		t.Fatalf("createMemoryFile mf1: %v", err)
+	}
+	defer mf1.Destroy()
+	mf2, err := createMemoryFile()
+	if err != nil {
+		t.Fatalf("createMemoryFile mf2: %v", err)
+	}
+	defer mf2.Destroy()
+
+	page := uint64(hostarch.PageSize)
+	fr1, err := mf1.Allocate(5*page, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate mf1: %v", err)
+	}
+	defer mf1.DecRef(fr1)
+	fr2, err := mf2.Allocate(5*page, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate mf2: %v", err)
+	}
+	defer mf2.DecRef(fr2)
+
+	bs1, err := mf1.MapInternal(fr1, hostarch.ReadWrite)
+	if err != nil {
+		t.Fatalf("MapInternal mf1: %v", err)
+	}
+	raw1 := bs1.Head().ToSlice()
+	for i := range raw1 {
+		raw1[i] = 0x11
+	}
+	bs2, err := mf2.MapInternal(fr2, hostarch.ReadWrite)
+	if err != nil {
+		t.Fatalf("MapInternal mf2: %v", err)
+	}
+	raw2 := bs2.Head().ToSlice()
+	for i := range raw2 {
+		raw2[i] = 0x22
+	}
+
+	layer := newSubBlockLayer(fakeCompBlockHost{})
+	defer layer.reset()
+
+	baseOff1 := fr1.Start + page
+	baseOff2 := fr2.Start + page
+	blockFR1 := memmap.FileRange{Start: baseOff1, End: baseOff1 + subBlockSize}
+	blockFR2 := memmap.FileRange{Start: baseOff2, End: baseOff2 + subBlockSize}
+	sub0FR1 := memmap.FileRange{Start: baseOff1, End: baseOff1 + page}
+	sub0FR2 := memmap.FileRange{Start: baseOff2, End: baseOff2 + page}
+
+	compFirstByte := func(addr hostarch.Addr) byte {
+		layer.mu.Lock()
+		defer layer.mu.Unlock()
+		hb := layer.blocks[uintptr(addr)]
+		if hb == nil || !hb.hasComp || len(hb.comp.buf) == 0 {
+			return 0
+		}
+		return hb.comp.buf[0]
+	}
+
+	const (
+		blockAddr1 = hostarch.Addr(0x300000)
+		blockAddr2 = hostarch.Addr(0x310000)
+		blockAddr3 = hostarch.Addr(0x320000)
+	)
+
+	// Verify writes arriving before the first beforeSwitch still refresh block1.
+	if err := layer.mapFile(blockAddr1, mf1, blockFR1, hostarch.Read, false); err != nil {
+		t.Fatalf("mapFile block1: %v", err)
+	}
+	raw1[page] = 0x33
+	mf1.NoteHostWrite(sub0FR1)
+	layer.beforeSwitch(nil, noopSubBlockPopulator{})
+	if got := compFirstByte(blockAddr1); got != 0x33 {
+		t.Fatalf("block1 byte after pre-rebuild NoteHostWrite = %#02x, want 0x33", got)
+	}
+	if layer.sources.Load() == nil {
+		t.Fatal("initial beforeSwitch left nil sources pointer")
+	}
+
+	// Add block2 on observed mf1 after rebuild so only recent tracks its pages.
+	if err := layer.mapFile(blockAddr2, mf1, blockFR1, hostarch.Read, false); err != nil {
+		t.Fatalf("mapFile block2: %v", err)
+	}
+	raw1[page] = 0x77
+	mf1.NoteHostWrite(sub0FR1)
+	layer.beforeSwitch(nil, noopSubBlockPopulator{})
+	if got := compFirstByte(blockAddr2); got != 0x77 {
+		t.Fatalf("block2 byte after recent NoteHostWrite = %#02x, want 0x77", got)
+	}
+
+	// Add block3 backed by unobserved mf2 and write before the next beforeSwitch.
+	if err := layer.mapFile(blockAddr3, mf2, blockFR2, hostarch.Read, false); err != nil {
+		t.Fatalf("mapFile block3: %v", err)
+	}
+	raw2[page] = 0x88
+	mf2.NoteHostWrite(sub0FR2)
+	layer.beforeSwitch(nil, noopSubBlockPopulator{})
+	if got := compFirstByte(blockAddr3); got != 0x88 {
+		t.Fatalf("block3 byte after new-file NoteHostWrite = %#02x, want 0x88", got)
+	}
+
+	// Put block2 back in recent and overlap mapFile updates with NoteHostWrite.
+	if err := layer.mapFile(blockAddr2, mf1, sub0FR1, hostarch.Read, false); err != nil {
+		t.Fatalf("mapFile block2 sub0: %v", err)
+	}
+	const iters = 500
+	readerReady := make(chan struct{})
+	var done atomic.Bool
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		close(readerReady)
+		for i := 0; !done.Load(); i++ {
+			mf1.NoteHostWrite(sub0FR1)
+			if i&63 == 63 {
+				runtime.Gosched()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		defer done.Store(true)
+		<-readerReady
+		for i := 0; i < iters; i++ {
+			f, subFR := mf1, sub0FR1
+			if i%2 == 1 {
+				f, subFR = mf2, sub0FR2
+			}
+			if err := layer.mapFile(blockAddr2, f, subFR, hostarch.Read, false); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatalf("concurrent mapFile failed: %v", err)
+	default:
+	}
+
+	r := layer.recent.Load()
+	if r == nil {
+		t.Fatal("recent snapshot is nil after mapFile updates")
+	}
+	if len(*r) < 1 || len(*r) > subPagesPerBlock {
+		t.Fatalf("recent snapshot length = %d, want in [1, %d]", len(*r), subPagesPerBlock)
+	}
+
+	layer.reset()
+	if layer.sources.Load() != nil {
+		t.Fatal("reset left non-nil sources pointer")
+	}
+	if layer.recent.Load() != nil {
+		t.Fatal("reset left non-nil recent pointer")
+	}
+
+	// Verify writes after reset before the next beforeSwitch refresh the block.
+	if err := layer.mapFile(blockAddr1, mf1, blockFR1, hostarch.Read, false); err != nil {
+		t.Fatalf("mapFile block1 after reset: %v", err)
+	}
+	raw1[page] = 0x99
+	mf1.NoteHostWrite(sub0FR1)
+	layer.beforeSwitch(nil, noopSubBlockPopulator{})
+	if got := compFirstByte(blockAddr1); got != 0x99 {
+		t.Fatalf("block1 byte after post-reset NoteHostWrite = %#02x, want 0x99", got)
+	}
+}
+
+// TestMapBlocksDisownsRetainedOwnedBlock verifies that mapping an aligned full
+// block disowns any spare-page record retained after an earlier unmap failure.
+func TestMapBlocksDisownsRetainedOwnedBlock(t *testing.T) {
+	mf, err := createMemoryFile()
+	if err != nil {
+		t.Fatalf("createMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	fr1, err := mf.AllocateAligned(subBlockSize, subBlockSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("AllocateAligned fr1: %v", err)
+	}
+	defer mf.DecRef(fr1)
+	fr2, err := mf.AllocateAligned(subBlockSize, subBlockSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("AllocateAligned fr2: %v", err)
+	}
+	defer mf.DecRef(fr2)
+
+	page := uint64(hostarch.PageSize)
+	spareFR := memmap.FileRange{Start: fr1.Start + 3*page, End: fr1.End}
+	mf.IncRef(spareFR, 0)
+
+	wrapped := &decRefTrackingFile{MemoryFile: mf}
+	host := &flakyUnmapBlockHost{}
+	layer := newSubBlockLayer(host)
+	defer layer.reset()
+
+	const blockAddr = hostarch.Addr(0x400000)
+	layer.adopt(uintptr(blockAddr), wrapped, fr1, 1<<3)
+	if err := layer.mapFile(blockAddr, wrapped, memmap.FileRange{Start: fr1.Start, End: fr1.Start + 3*page}, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("mapFile pages 0..2: %v", err)
+	}
+
+	host.unmapErr = unix.ENOMEM
+	layer.release(hostarch.AddrRange{Start: blockAddr, End: blockAddr + subBlockSize})
+	layer.mu.Lock()
+	_, retained := layer.owned[uintptr(blockAddr)]
+	layer.mu.Unlock()
+	if !retained {
+		t.Fatal("release dropped owned block despite unmap failure")
+	}
+	if wrapped.hasDecRef(spareFR) {
+		t.Fatal("release dropped spare page ref despite unmap failure")
+	}
+
+	host.unmapErr = nil
+	if err := layer.mapFile(blockAddr, wrapped, fr2, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("mapFile aligned full block: %v", err)
+	}
+	layer.mu.Lock()
+	_, stillOwned := layer.owned[uintptr(blockAddr)]
+	layer.mu.Unlock()
+	if stillOwned {
+		t.Fatal("mapBlocksLocked left stale owned block after replacing mapping")
+	}
+	if !wrapped.hasDecRef(spareFR) {
+		t.Fatalf("mapBlocksLocked did not DecRef spare range %v", spareFR)
+	}
+}
+
+// TestRefreshAndForgetDisownOwnedBlock verifies that refreshLocked disowns
+// spare pages once a block maps all sub-pages directly. It also verifies that
+// unmap disowns orphaned owned entries through clearPagesLocked and
+// forgetBlocksLocked.
+func TestRefreshAndForgetDisownOwnedBlock(t *testing.T) {
+	mf, err := createMemoryFile()
+	if err != nil {
+		t.Fatalf("createMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	page := uint64(hostarch.PageSize)
+
+	t.Run("refresh disowns when all sub-pages map directly at same offset", func(t *testing.T) {
+		fr, err := mf.AllocateAligned(subBlockSize, subBlockSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+		if err != nil {
+			t.Fatalf("AllocateAligned: %v", err)
+		}
+		defer mf.DecRef(fr)
+
+		spareFR := memmap.FileRange{Start: fr.Start + 3*page, End: fr.End}
+		mf.IncRef(spareFR, 0)
+
+		wrapped := &decRefTrackingFile{MemoryFile: mf}
+		layer := newSubBlockLayer(fakeCompBlockHost{})
+		defer layer.reset()
+
+		const blockAddr = hostarch.Addr(0x500000)
+		layer.adopt(uintptr(blockAddr), wrapped, fr, 1<<3)
+		if err := layer.mapFile(blockAddr, wrapped, memmap.FileRange{Start: fr.Start, End: fr.Start + 3*page}, hostarch.ReadWrite, false); err != nil {
+			t.Fatalf("mapFile pages 0..2: %v", err)
+		}
+		layer.mu.Lock()
+		_, retained := layer.owned[uintptr(blockAddr)]
+		layer.mu.Unlock()
+		if !retained || wrapped.hasDecRef(spareFR) {
+			t.Fatal("refreshLocked disowned spare page while sub-page 3 was still unmapped")
+		}
+		if err := layer.mapFile(blockAddr+3*hostarch.Addr(page), wrapped, spareFR, hostarch.ReadWrite, false); err != nil {
+			t.Fatalf("mapFile page 3: %v", err)
+		}
+
+		layer.mu.Lock()
+		_, stillOwned := layer.owned[uintptr(blockAddr)]
+		layer.mu.Unlock()
+		if stillOwned {
+			t.Fatal("refreshLocked kept owned block after all sub-pages mapped directly")
+		}
+		if !wrapped.hasDecRef(spareFR) {
+			t.Fatalf("refreshLocked did not DecRef spare range %v", spareFR)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		length uint64
+	}{
+		{name: "clearPages disowns orphaned owned block on partial unmap", length: page},
+		{name: "forget disowns orphaned owned block on small unmap", length: subBlockSize},
+		{name: "forget disowns orphaned owned block on large unmap", length: 64 * subBlockSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr, err := mf.AllocateAligned(subBlockSize, subBlockSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+			if err != nil {
+				t.Fatalf("AllocateAligned: %v", err)
+			}
+			defer mf.DecRef(fr)
+			otherFR, err := mf.AllocateAligned(subBlockSize, subBlockSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+			if err != nil {
+				t.Fatalf("AllocateAligned other: %v", err)
+			}
+			defer mf.DecRef(otherFR)
+
+			spareFR := memmap.FileRange{Start: fr.Start + 3*page, End: fr.End}
+			mf.IncRef(spareFR, 0)
+
+			wrapped := &decRefTrackingFile{MemoryFile: mf}
+			layer := newSubBlockLayer(fakeCompBlockHost{})
+			defer layer.reset()
+
+			const (
+				blockAddr = hostarch.Addr(0x600000)
+				otherAddr = hostarch.Addr(0x700000)
+			)
+			// Keep one unrelated block in l.blocks so small unmap always enters
+			// the per-block loop regardless of l.owned length.
+			if err := layer.mapFile(otherAddr, mf, otherFR, hostarch.ReadWrite, false); err != nil {
+				t.Fatalf("mapFile unrelated block: %v", err)
+			}
+			layer.adopt(uintptr(blockAddr), wrapped, fr, 1<<3)
+			layer.unmap(blockAddr, tc.length)
+
+			layer.mu.Lock()
+			_, stillOwned := layer.owned[uintptr(blockAddr)]
+			layer.mu.Unlock()
+			if stillOwned {
+				t.Fatalf("unmap(%#x, %#x) left orphaned owned block", blockAddr, tc.length)
+			}
+			if !wrapped.hasDecRef(spareFR) {
+				t.Fatalf("unmap(%#x, %#x) did not DecRef spare range %v", blockAddr, tc.length, spareFR)
+			}
+		})
 	}
 }

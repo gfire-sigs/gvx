@@ -293,7 +293,7 @@ func TestPollMultishotTerminatesOnCQOverflow(t *testing.T) {
 		view.writeSQE(i, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(i + 1)})
 	}
 	view.storeWord(params.SqOff.Tail, 4)
-	if n, err := ring.submitWithContext(ctx, nil, 4); err != nil || n != 4 {
+	if n, err := ring.submitWithContext(ctx, 4); err != nil || n != 4 {
 		t.Fatalf("submit 4 NOPs = (%d, %v), want (4, nil)", n, err)
 	}
 

@@ -22,6 +22,7 @@ import (
 	"sort"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
+
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/fd"
@@ -253,6 +254,8 @@ type Context interface {
 	//		concurrent call to Switch().
 	//
 	//	- ErrContextCPUPreempted: See the definition of that error for details.
+	//
+	// Preconditions: The caller must be running on the task goroutine.
 	Switch(ctx context.Context, mm MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, hostarch.AccessType, error)
 
 	// PullFullState() pulls a full state of the application thread.

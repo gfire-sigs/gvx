@@ -251,18 +251,25 @@ func (c *Client) OpenStream(ctx context.Context, method string, params any, fds 
 		Payload:  payload,
 		FDs:      fds,
 	}); err != nil {
-		stream.Close()
+		stream.abort(err)
 		return nil, err
 	}
 	return stream, nil
 }
 
 // Call executes a unary RPC and decodes the JSON result into out when non-nil.
+// When WaitResponse fails after ctx ended, Call cancels the stream with
+// ctx.Err() so the server stops the request. Closing an unfinished stream also
+// cancels it on the server.
 func (c *Client) Call(ctx context.Context, method string, params, out any, fds ...int) error {
 	stream, err := c.OpenStream(ctx, method, params, fds...)
 	if err != nil {
 		return err
 	}
 	defer stream.Close()
-	return stream.WaitResponse(ctx, out)
+	err = stream.WaitResponse(ctx, out)
+	if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
+		stream.Cancel(ctxErr)
+	}
+	return err
 }

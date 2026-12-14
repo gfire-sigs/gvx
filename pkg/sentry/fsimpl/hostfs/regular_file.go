@@ -18,6 +18,7 @@ import (
 	goContext "context"
 	"errors"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"sync"
@@ -104,32 +105,11 @@ func linuxAccessToHostFlags(flags uint32) int {
 	}
 }
 
-// openHost opens the host file of d. It passes the entry that the lookup
-// cached and the pinned handle of the directory, so it makes one host call
-// and no second lookup. When the host no longer holds that regular file, it
-// forgets the cached entry and resolves the path again, which gives the exact
-// error.
+// openHost opens the host file of d without acquiring fs.mu. It resolves the
+// active path or temporary backing file under fs.ancestryMu and retries if a
+// concurrent link or rename updates the target.
 func (d *dentry) openHost(flags int) (*hostHandle, error) {
-	if d.fs.ws.single != "" {
-		// The root is the one bound file. Resolve its name again, so a file
-		// that a host editor replaced is the file that the guest opens.
-		return d.fs.ws.openSingle(flags)
-	}
-	if d.inode.unlinked.Load() {
-		if t := d.tmpOf(); t != nil {
-			return d.fs.ws.openTmp(t, flags)
-		}
-		if d.inode.savedTmpRel != "" {
-			return d.fs.ws.openEphemeralHandle(d.inode.savedTmpRel, flags)
-		}
-	}
-	rel := d.path()
-	h, err := d.fs.ws.openHandleWithAttr(rel, d.inode.snapshot(), flags)
-	if err == nil {
-		return h, nil
-	}
-	d.inode.invalidateMeta()
-	return d.fs.ws.openHandle(rel, flags)
+	return d.inode.openHostTarget(d, flags, fs.ErrNotExist)
 }
 
 // openRegular creates the file description of d. created is the handle of a
@@ -512,7 +492,6 @@ func (fd *regularFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) e
 		return translateHostError(err)
 	}
 	writable := fd.vfsfd.IsWritable() && fd.vfsfd.IsReadable()
-	fd.dentry.inode.data.setSource(fd.dentry)
 	if err := fd.dentry.inode.data.attachHandle(h, writable); err != nil {
 		return translateHostError(err)
 	}
@@ -588,17 +567,20 @@ type fileData struct {
 
 	size              int64
 	mh                *hostHandle `state:"nosave"`
+	mhID              hostID      `state:"nosave"`
 	mhWritable        bool        `state:"nosave"`
 	pending           *hostHandle `state:"nosave"`
 	pendingWritable   bool        `state:"nosave"`
 	savedMappings     memmap.MappingSet
 	savedWritableMaps int
 
-	// src is the dentry of the last ConfigureMMap call. AddMapping opens a
-	// handle through it when no handle exists. Protected by DataMu. See
-	// mapping_reopen.go.
-	src *dentry
+	// src stays in the saved wire layout for pre-existing checkpoint
+	// compatibility; live reopens use inode.dentries and open FDs instead.
+	src struct{} `state:".(*dentry)"`
 }
+
+func (c *fileData) saveSrc() *dentry                   { return nil }
+func (c *fileData) loadSrc(goContext.Context, *dentry) {}
 
 func (c *fileData) init(ino *inode) {
 	c.ino = ino
@@ -620,7 +602,7 @@ func (c *fileData) CanTranslateLocked(write bool) error {
 	return nil
 }
 
-func (c *fileData) PrepareAddMappingLocked() error { return c.restoreHandleLocked() }
+func (c *fileData) PrepareAddMappingLocked() error { return c.restorePendingLocked(false) }
 
 func (c *fileData) ReadChunkAtLocked(dst []byte, off int64) error {
 	_, err := c.mh.readAt(dst, off)
@@ -632,6 +614,7 @@ func (c *fileData) DropBackendLocked() {
 		_ = c.mh.decRef()
 		c.mh = nil
 	}
+	c.mhID = hostID{}
 	c.mhWritable = false
 }
 
@@ -648,18 +631,23 @@ func (c *fileData) attachLocked(h *hostHandle, writable bool) error {
 	if c.mh != nil && (c.mhWritable || !writable) {
 		return nil
 	}
+	var id hostID
 	if c.mh == nil {
 		info, err := h.fstat(c.ino.fs.ws.host)
 		if err != nil {
 			return err
 		}
 		c.size = info.size
+		id = info.id
 		c.Chunks = make(map[uint64]*cacheChunk)
+	} else {
+		id = c.mhID
 	}
 	h.owner.Store(c)
 	h.incRef()
 	old := c.mh
 	c.mh = h
+	c.mhID = id
 	c.mhWritable = writable
 	c.Active.Store(true)
 	if old != nil {
@@ -683,16 +671,19 @@ func (c *fileData) reserveHandle(h *hostHandle, writable bool) {
 	c.pendingWritable = writable
 }
 
-// restoreHandleLocked attaches the reserved handle when no handle is attached.
-func (c *fileData) restoreHandleLocked() error {
+// restorePendingLocked consumes a pending reservation that satisfies writable
+// and attaches it when no sufficient handle is attached. A read-only
+// reservation stays untouched for a writable AddMapping so a failed reopen
+// leaks no handle or chunk table.
+func (c *fileData) restorePendingLocked(writable bool) error {
 	p := c.pending
-	if p == nil {
+	if p == nil || (writable && !c.pendingWritable) {
 		return nil
 	}
-	writable := c.pendingWritable
+	pw := c.pendingWritable
 	c.pending = nil
 	c.pendingWritable = false
-	err := c.attachLocked(p, writable)
+	err := c.attachLocked(p, pw)
 	_ = p.decRef()
 	return err
 }

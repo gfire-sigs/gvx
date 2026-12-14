@@ -161,7 +161,7 @@ func (w *Workspace) purgeEmptyDirLocked(rel, hostDir string) error {
 	if err != nil {
 		return err
 	}
-	if len(visible) > 0 {
+	if len(visible.entries) > 0 {
 		return errNotEmpty
 	}
 	for _, leaf := range clutter {

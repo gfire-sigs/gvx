@@ -589,6 +589,7 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 	// gofer mount, not this connection, so character device opens are always
 	// allowed here.
 	devGoferConf := *fsgoferConf
+	devGoferConf.DeviceGofer = true
 	devGoferConf.CharDevicePolicy = config.CharDevPassthrough
 
 	// Create the server and start connections.

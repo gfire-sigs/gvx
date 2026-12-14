@@ -178,12 +178,15 @@ func parseRuleMessage(msg *nlmsg.Message, withAttrs bool) (fibRuleHdr, map[uint1
 }
 
 // processRule answers RTM_NEWRULE, RTM_DELRULE, and RTM_GETRULE.
-func (p *Protocol) processRule(_ context.Context, s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
+func (p *Protocol) processRule(ctx context.Context, s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	ns, ok := s.Stack().(*netstack.Stack)
 	if !ok {
 		return syserr.ErrNotSupported
 	}
 	hdr := msg.Header()
+	if hdr.Flags&linux.NLM_F_REQUEST == 0 {
+		return syserr.ErrNotSupported
+	}
 	h, attrs, ok := parseRuleMessage(msg, hdr.Type != linux.RTM_GETRULE)
 	if !ok {
 		return syserr.ErrInvalidArgument
@@ -197,10 +200,37 @@ func (p *Protocol) processRule(_ context.Context, s *netlink.Socket, msg *nlmsg.
 		p.dumpRules(ns, h.family, ms)
 		return nil
 	case linux.RTM_NEWRULE:
-		return newRule(ns, hdr.Flags, h, attrs)
+		var err *syserr.Error
+		ns.Stack.WithRuleOpLock(func() {
+			var r stack.PolicyRule
+			r, err = newRule(ns, hdr.Flags, h, attrs)
+			if err == nil {
+				notifyRule(ctx, s, ns, linux.RTM_NEWRULE, hdr, h.family, r)
+			}
+		})
+		return err
 	default:
-		return deleteRule(ns, h, attrs)
+		var err *syserr.Error
+		ns.Stack.WithRuleOpLock(func() {
+			var r stack.PolicyRule
+			r, err = deleteRule(ns, h, attrs)
+			if err == nil {
+				notifyRule(ctx, s, ns, linux.RTM_DELRULE, hdr, h.family, r)
+			}
+		})
+		return err
 	}
+}
+
+// ruleGroup returns the RTNLGRP_* multicast group of an address family.
+func ruleGroup(family uint8) (int, bool) {
+	switch family {
+	case linux.AF_INET:
+		return linux.RTNLGRP_IPV4_RULE, true
+	case linux.AF_INET6:
+		return linux.RTNLGRP_IPV6_RULE, true
+	}
+	return 0, false
 }
 
 // ruleProtocol returns the network protocol of an address family, or false
@@ -320,10 +350,10 @@ func ruleName(v []byte) (string, bool) {
 }
 
 // newRule handles RTM_NEWRULE like fib_nl_newrule().
-func newRule(ns *netstack.Stack, flags uint16, h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) *syserr.Error {
+func newRule(ns *netstack.Stack, flags uint16, h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) (stack.PolicyRule, *syserr.Error) {
 	ra, err := readRuleAttrs(h, attrs)
 	if err != nil {
-		return err
+		return stack.PolicyRule{}, err
 	}
 	r := stack.PolicyRule{
 		Action:            stack.RuleAction(h.action),
@@ -341,7 +371,7 @@ func newRule(ns *netstack.Stack, flags uint16, h fibRuleHdr, attrs map[uint16]nl
 	}
 	if ra.gotoPrio != nil {
 		if r.Action != stack.RuleActionGoto {
-			return syserr.ErrInvalidArgument
+			return stack.PolicyRule{}, syserr.ErrInvalidArgument
 		}
 		r.Goto = *ra.gotoPrio
 	}
@@ -373,19 +403,25 @@ func newRule(ns *netstack.Stack, flags uint16, h fibRuleHdr, attrs map[uint16]nl
 	if ra.dst != nil {
 		r.Dst = *ra.dst
 	}
-	return translateRuleError(ns.Stack.AddRule(ra.proto, r, stack.RuleInsert{Excl: flags&linux.NLM_F_EXCL != 0}))
+	if err := translateRuleError(ns.Stack.AddRule(ra.proto, r, stack.RuleInsert{Excl: flags&linux.NLM_F_EXCL != 0})); err != nil {
+		return stack.PolicyRule{}, err
+	}
+	return r, nil
 }
 
 // deleteRule handles RTM_DELRULE like fib_nl_delrule(). A request that leaves a
 // field out matches any value of it.
-func deleteRule(ns *netstack.Stack, h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) *syserr.Error {
+func deleteRule(ns *netstack.Stack, h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) (stack.PolicyRule, *syserr.Error) {
 	ra, err := readRuleAttrs(h, attrs)
 	if err != nil {
-		return err
+		return stack.PolicyRule{}, err
 	}
 	m := ruleMatchOf(h, ra)
-	_, delErr := ns.Stack.DeleteRule(ra.proto, m)
-	return translateRuleError(delErr)
+	removed, delErr := ns.Stack.DeleteRule(ra.proto, m)
+	if err := translateRuleError(delErr); err != nil {
+		return stack.PolicyRule{}, err
+	}
+	return removed, nil
 }
 
 // ruleMatchOf returns the selector of the rules that a delete request names.
@@ -394,6 +430,7 @@ func ruleMatchOf(h fibRuleHdr, ra ruleAttrs) stack.RuleMatch {
 		Action:    stack.RuleAction(h.action),
 		Table:     ra.table,
 		HasTable:  ra.table != 0,
+		Invert:    h.flags&fibRuleInvert != 0,
 		InputName: ra.iif,
 		OutName:   ra.oif,
 		Mark:      ra.mark,
@@ -425,27 +462,77 @@ func translateRuleError(err error) *syserr.Error {
 	return syserr.ErrInvalidArgument
 }
 
-// dumpRules writes the rules of the family, or of both families for
-// AF_UNSPEC, in lookup order.
-func (p *Protocol) dumpRules(ns *netstack.Stack, family uint8, ms *nlmsg.MessageSet) {
+func ruleNICNames(ns *netstack.Stack) map[string]struct{} {
 	names := make(map[string]struct{})
 	for _, info := range ns.Stack.NICInfo() {
 		names[info.Name] = struct{}{}
 	}
+	return names
+}
+
+// notifyRule broadcasts an RTM_NEWRULE or RTM_DELRULE event to subscribers of
+// RTNLGRP_IPV4_RULE or RTNLGRP_IPV6_RULE, matching Linux notify_rule_change().
+func notifyRule(ctx context.Context, s *netlink.Socket, ns *netstack.Stack, typ uint16, hdr linux.NetlinkMessageHeader, family uint8, r stack.PolicyRule) {
+	group, ok := ruleGroup(family)
+	if !ok {
+		return
+	}
+	netns := s.NetworkNamespace()
+	if netns == nil {
+		return
+	}
+	mcast := netns.NetlinkMcastTable()
+	if mcast == nil {
+		return
+	}
+	// Snapshot NIC names before locking McastTable to avoid lock-order
+	// inversion between McastTable.mu and stack.Stack.mu.
+	var nics map[string]struct{}
+	if r.InputName != "" || r.OutputName != "" {
+		nics = ruleNICNames(ns)
+	}
+	portID := s.GetPortID()
+	echo := hdr.Flags&linux.NLM_F_ECHO != 0
+	sendOne := func(dst *netlink.Socket) {
+		ms := nlmsg.NewMessageSet(portID, hdr.Seq)
+		putRule(ms, typ, family, r, nics)
+		dst.SendResponse(ctx, ms)
+	}
+	echoSent := false
+	mcast.ForEachMcastSock(linux.NETLINK_ROUTE, group, func(sock inet.NetlinkSocket) {
+		dst, ok := sock.(*netlink.Socket)
+		if !ok {
+			return
+		}
+		if dst == s && echo {
+			echoSent = true
+		}
+		sendOne(dst)
+	})
+	if echo && !echoSent {
+		sendOne(s)
+	}
+}
+
+// dumpRules writes the rules of the family, or of both families for
+// AF_UNSPEC, in lookup order.
+func (p *Protocol) dumpRules(ns *netstack.Stack, family uint8, ms *nlmsg.MessageSet) {
+	names := ruleNICNames(ns)
 	for _, fam := range []uint8{linux.AF_INET, linux.AF_INET6} {
 		if family != linux.AF_UNSPEC && family != fam {
 			continue
 		}
 		proto, _ := ruleProtocol(fam)
 		for _, r := range ns.Stack.Rules(proto) {
-			putRule(ms, fam, r, names)
+			putRule(ms, linux.RTM_NEWRULE, fam, r, names)
 		}
 	}
 }
 
-// putRule appends one RTM_NEWRULE message, in the layout of fib_nl_fill_rule().
-func putRule(ms *nlmsg.MessageSet, family uint8, r stack.PolicyRule, nics map[string]struct{}) {
-	m := ms.AddMessage(linux.NetlinkMessageHeader{Type: linux.RTM_NEWRULE, Flags: linux.NLM_F_MULTI})
+// putRule appends one RTM_NEWRULE or RTM_DELRULE message, in the layout of
+// fib_nl_fill_rule(). ms.Multi controls NLM_F_MULTI for dump replies.
+func putRule(ms *nlmsg.MessageSet, typ uint16, family uint8, r stack.PolicyRule, nics map[string]struct{}) {
+	m := ms.AddMessage(linux.NetlinkMessageHeader{Type: typ})
 	h := fibRuleHdr{
 		family: family, dstLen: r.DstLen, srcLen: r.SrcLen, tos: r.TOS,
 		table: ruleTableByte(r.Table), action: uint8(r.Action),

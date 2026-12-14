@@ -30,6 +30,7 @@ import (
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/ring0"
 	"z.gfire.dev/gvx/pkg/ring0/pagetables"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 	ktime "z.gfire.dev/gvx/pkg/sentry/time"
 	"z.gfire.dev/gvx/pkg/sync"
@@ -296,16 +297,15 @@ func (c *vCPU) setSystemTime() error {
 	}
 }
 
-// nonCanonical generates a canonical address return.
+// nonCanonical fills info for a fault on non-canonical address addr.
 //
-//go:nosplit
-func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
+// +checkescape:hard
+func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) {
 	*info = linux.SignalInfo{
 		Signo: signal,
 		Code:  linux.SI_KERNEL,
 	}
-	info.SetAddr(addr) // Include address.
-	return hostarch.NoAccess, platform.ErrContextSignal
+	info.SetAddr(addr)
 }
 
 // fault generates an appropriate fault return.
@@ -368,19 +368,36 @@ func readAndResetDR6() uint64 {
 	return dr6
 }
 
-// SwitchToUser unpacks architectural-details.
-func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
-	// Check for canonical addresses.
-	if regs := switchOpts.Registers; !ring0.IsCanonical(regs.Rip) {
-		return nonCanonical(regs.Rip, int32(unix.SIGSEGV), info)
-	} else if !ring0.IsCanonical(regs.Rsp) {
-		return nonCanonical(regs.Rsp, int32(unix.SIGBUS), info)
-	} else if !ring0.IsCanonical(regs.Fs_base) {
-		return nonCanonical(regs.Fs_base, int32(unix.SIGBUS), info)
-	} else if !ring0.IsCanonical(regs.Gs_base) {
-		return nonCanonical(regs.Gs_base, int32(unix.SIGBUS), info)
+// checkUserRegs reports whether user control and segment-base registers are
+// canonical, filling info for the first one that is not.
+//
+// +checkescape:hard
+func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
+	switch {
+	case !ring0.IsCanonical(regs.Rip):
+		nonCanonical(regs.Rip, int32(unix.SIGSEGV), info)
+	case !ring0.IsCanonical(regs.Rsp):
+		nonCanonical(regs.Rsp, int32(unix.SIGBUS), info)
+	case !ring0.IsCanonical(regs.Fs_base):
+		nonCanonical(regs.Fs_base, int32(unix.SIGBUS), info)
+	case !ring0.IsCanonical(regs.Gs_base):
+		nonCanonical(regs.Gs_base, int32(unix.SIGBUS), info)
+	default:
+		return true
 	}
+	return false
+}
 
+// SwitchToUser checks user registers, then switches to user mode.
+func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+	if !checkUserRegs(switchOpts.Registers, info) {
+		return hostarch.NoAccess, platform.ErrContextSignal
+	}
+	return c.switchToUser(switchOpts, info)
+}
+
+// switchToUser switches to user mode. User registers must pass checkUserRegs.
+func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?
@@ -566,13 +583,13 @@ func (m *machine) mapUpperHalf(pageTable *pagetables.PageTables) {
 	}
 }
 
-// getMaxVCPU get max vCPU number
-func (m *machine) getMaxVCPU() {
+// initVCPUCounts sets m.userVCPUs and m.maxVCPUs.
+func (m *machine) initVCPUCounts() {
 	maxVCPUs, errno := hostsyscall.RawSyscall(unix.SYS_IOCTL, uintptr(m.fd), KVM_CHECK_EXTENSION, _KVM_CAP_MAX_VCPUS)
 	if errno != 0 {
 		maxVCPUs = _KVM_NR_VCPUS
 	}
-	m.maxVCPUs = int(maxVCPUs)
+	userVCPUs := int(maxVCPUs)
 
 	// The goal here is to avoid vCPU contentions for reasonable workloads.
 	// But "reasonable" isn't defined well in this case. Let's say that CPU
@@ -580,20 +597,19 @@ func (m *machine) getMaxVCPU() {
 	// vCPU for each goruntime processor (P) and two sets of vCPUs to run
 	// user code.
 	rCPUs := gomaxprocs.Base()
-	if 3*rCPUs < m.maxVCPUs {
-		m.maxVCPUs = 3 * rCPUs
+	if 3*rCPUs < userVCPUs {
+		userVCPUs = 3 * rCPUs
 	}
 	// However if the sentry is explicitly configured to run more application
 	// cores then we should try our best to give each application thread
 	// its own vCPU, with some room to spare (like above, factor of 2).
 	desiredAppCores := m.applicationCores * 2
-	if m.maxVCPUs < desiredAppCores {
-		if int(maxVCPUs) < desiredAppCores {
-			log.Warningf("ApplicationCores is set too high: set to %d, max on this machine is %d. Your workload may experience unexpected timeouts.", desiredAppCores, maxVCPUs)
-			m.maxVCPUs = int(maxVCPUs)
-		} else {
-			m.maxVCPUs = desiredAppCores
-		}
+	if userVCPUs < desiredAppCores {
+		userVCPUs = min(desiredAppCores, int(maxVCPUs))
+	}
+	m.setVCPUCounts(userVCPUs, int(maxVCPUs))
+	if m.userVCPUs < desiredAppCores {
+		log.Warningf("ApplicationCores is set too high: set to %d, max on this machine is %d. Your workload may experience unexpected timeouts.", desiredAppCores, m.userVCPUs)
 	}
 }
 

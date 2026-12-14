@@ -134,6 +134,8 @@ type checkpointBundle struct {
 	inotifyFD  *vfs.FileDescription
 	mappable   memmap.Mappable
 	mapSpace   *savableMappingSpace
+	mapID      memmap.MappingIdentity
+	mappedVD   vfs.VirtualDentry
 }
 
 func (b *checkpointBundle) StateTypeName() string {
@@ -151,6 +153,8 @@ func (b *checkpointBundle) StateFields() []string {
 		"inotifyFD",
 		"mappable",
 		"mapSpace",
+		"mapID",
+		"mappedVD",
 	}
 }
 
@@ -164,6 +168,8 @@ func (b *checkpointBundle) StateSave(sink state.Sink) {
 	sink.Save(6, &b.inotifyFD)
 	sink.Save(7, &b.mappable)
 	sink.Save(8, &b.mapSpace)
+	sink.Save(9, &b.mapID)
+	sink.Save(10, &b.mappedVD)
 }
 
 func (b *checkpointBundle) StateLoad(_ goContext.Context, src state.Source) {
@@ -176,6 +182,8 @@ func (b *checkpointBundle) StateLoad(_ goContext.Context, src state.Source) {
 	src.Load(6, &b.inotifyFD)
 	src.Load(7, &b.mappable)
 	src.Load(8, &b.mapSpace)
+	src.Load(9, &b.mapID)
+	src.Load(10, &b.mappedVD)
 }
 
 func init() {
@@ -331,9 +339,6 @@ func TestSaveRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("AddMapping(mapped.txt): %v", err)
 	}
 	mappedFD.DecRef(ctx)
-	if mmapOpts.MappingIdentity != nil {
-		mmapOpts.MappingIdentity.DecRef(ctx)
-	}
 	reqRange := memmap.MappableRange{Start: 0, End: page}
 	ts, err := mmapOpts.Mappable.Translate(ctx, reqRange, reqRange, hostarch.ReadWrite)
 	if err != nil || len(ts) == 0 {
@@ -426,6 +431,7 @@ func TestSaveRestoreRoundTrip(t *testing.T) {
 		unlinkedFD: unlinkedFD,
 		mappable:   mmapOpts.Mappable,
 		mapSpace:   mapSpace,
+		mapID:      mmapOpts.MappingIdentity,
 	}
 	var stateBuf bytes.Buffer
 	if _, err := state.Save(goContext.Background(), &stateBuf, origBundle); err != nil {
@@ -434,6 +440,9 @@ func TestSaveRestoreRoundTrip(t *testing.T) {
 
 	// 9. Tear down the saving VFS and verify staged unlinked backing file survives teardown.
 	mmapOpts.Mappable.RemoveMapping(ctx, mapSpace, mapAR, 0, true)
+	if mmapOpts.MappingIdentity != nil {
+		mmapOpts.MappingIdentity.DecRef(ctx)
+	}
 	regFD.DecRef(ctx)
 	dirFD.DecRef(ctx)
 	unlinkedFD.DecRef(ctx)
@@ -478,6 +487,9 @@ func TestSaveRestoreRoundTrip(t *testing.T) {
 	defer func() {
 		if restored.mappable != nil {
 			restored.mappable.RemoveMapping(restoreCtx, restored.mapSpace, mapAR, 0, true)
+		}
+		if restored.mapID != nil {
+			restored.mapID.DecRef(restoreCtx)
 		}
 		if restored.regFD != nil {
 			restored.regFD.DecRef(restoreCtx)
@@ -856,12 +868,15 @@ func TestSaveRestoreUnlinkedMappedWithoutFDAndLinkableTmpfile(t *testing.T) {
 		return &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(p), FollowFinalSymlink: false}
 	}
 
-	// 1. Open unlinked_map.txt, establish a MAP_SHARED mapping, unlink it, and close its FD.
-	// Only the memmap.Mappable holds a reference to the inode.
+	// 1. Open unlinked_map.txt, map it MAP_SHARED, and unlink it. Release both
+	// mapFD and MappingIdentity while keeping mappedVD (zero regularFD in openFDs).
 	mapFD, err := vfsObj.OpenAt(ctx, creds, pop("unlinked_map.txt"), &vfs.OpenOptions{Flags: linux.O_RDWR})
 	if err != nil {
 		t.Fatalf("OpenAt(unlinked_map.txt): %v", err)
 	}
+	mappedVD := mapFD.VirtualDentry()
+	mappedVD.IncRef()
+	hostFS := mappedVD.Mount().Filesystem().Impl().(*filesystem)
 	page := uint64(hostarch.PageSize)
 	mmapOpts := &memmap.MMapOpts{
 		Length:   page,
@@ -878,13 +893,17 @@ func TestSaveRestoreUnlinkedMappedWithoutFDAndLinkableTmpfile(t *testing.T) {
 	if err := mmapOpts.Mappable.AddMapping(ctx, mapSpace, mapAR, 0, true); err != nil {
 		t.Fatalf("AddMapping: %v", err)
 	}
-	if mmapOpts.MappingIdentity != nil {
-		mmapOpts.MappingIdentity.DecRef(ctx)
-	}
 	if err := vfsObj.UnlinkAt(ctx, creds, noFollowPop("unlinked_map.txt")); err != nil {
 		t.Fatalf("UnlinkAt(unlinked_map.txt): %v", err)
 	}
+	if mmapOpts.MappingIdentity != nil {
+		mmapOpts.MappingIdentity.DecRef(ctx)
+		mmapOpts.MappingIdentity = nil
+	}
 	mapFD.DecRef(ctx)
+	if open := hostFS.snapshotRegularFDs(); len(open) != 0 {
+		t.Fatalf("fs.openFDs count after closing mapFD = %d, want 0", len(open))
+	}
 
 	ts1, err := mmapOpts.Mappable.Translate(ctx, reqRange, reqRange, hostarch.ReadWrite)
 	if err != nil || len(ts1) == 0 {
@@ -920,12 +939,14 @@ func TestSaveRestoreUnlinkedMappedWithoutFDAndLinkableTmpfile(t *testing.T) {
 		unlinkedFD: tmpFD,
 		mappable:   mmapOpts.Mappable,
 		mapSpace:   mapSpace,
+		mappedVD:   mappedVD,
 	}
 	if _, err := state.Save(goContext.Background(), &buf1, orig1); err != nil {
 		t.Fatalf("state.Save 1: %v", err)
 	}
 
 	mmapOpts.Mappable.RemoveMapping(ctx, mapSpace, mapAR, 0, true)
+	mappedVD.DecRef(ctx)
 	tmpFD.DecRef(ctx)
 	root.DecRef(ctx)
 	mntns.DecRef(baseCtx)
@@ -990,6 +1011,9 @@ func TestSaveRestoreUnlinkedMappedWithoutFDAndLinkableTmpfile(t *testing.T) {
 	}
 
 	restored1.mappable.RemoveMapping(restoreCtx1, restored1.mapSpace, mapAR, 0, true)
+	if restored1.mappedVD.Ok() {
+		restored1.mappedVD.DecRef(restoreCtx1)
+	}
 	restored1.unlinkedFD.DecRef(restoreCtx1)
 	restored1.root.DecRef(restoreCtx1)
 	restored1.mntns.DecRef(restoreBaseCtx1)
@@ -1014,6 +1038,9 @@ func TestSaveRestoreUnlinkedMappedWithoutFDAndLinkableTmpfile(t *testing.T) {
 	defer func() {
 		if restored2.mappable != nil {
 			restored2.mappable.RemoveMapping(restoreCtx2, restored2.mapSpace, mapAR, 0, true)
+		}
+		if restored2.mappedVD.Ok() {
+			restored2.mappedVD.DecRef(restoreCtx2)
 		}
 		if restored2.unlinkedFD != nil {
 			restored2.unlinkedFD.DecRef(restoreCtx2)

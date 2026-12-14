@@ -167,3 +167,18 @@ type ElfProg64 struct {
 	Memsz  uint64 // Size of contents in memory.
 	Align  uint64 // Alignment in memory and file.
 }
+
+// Values for `ElfProg64.Type`.
+const (
+	// PT_LOAD is a loadable segment.
+	PT_LOAD = 1
+
+	// PT_PHDR is the program header table.
+	PT_PHDR = 6
+)
+
+// Flags for `ElfProg64.Flags`.
+const (
+	// PF_W marks a writable segment.
+	PF_W = 0x2
+)

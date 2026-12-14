@@ -678,20 +678,16 @@ func (r *Runsc) Events(context context.Context, id string, interval time.Duratio
 	return c, nil
 }
 
-// Ps lists all the processes inside the container returning their pids.
-func (r *Runsc) Ps(context context.Context, id string) ([]int, error) {
-	data, stderr, err := cmdOutput(r.command(context, "ps", "--format", "json", id), false)
+// Ps runs `runsc ps` for the container, and returns an error if it fails.
+func (r *Runsc) Ps(context context.Context, id string) error {
+	_, stderr, err := cmdOutput(r.command(context, "ps", "--format", "json", id), false)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", err, stderr)
+		return fmt.Errorf("%w: %s", err, stderr)
 	}
-	var pids []int
-	if err := json.Unmarshal(data, &pids); err != nil {
-		return nil, err
-	}
-	return pids, nil
+	return nil
 }
 
-// Top lists all the processes inside the container returning the full ps data.
+// Top returns the table that `runsc ps` prints.
 func (r *Runsc) Top(context context.Context, id string) (*runc.TopResults, error) {
 	data, stderr, err := cmdOutput(r.command(context, "ps", "--format", "table", id), false)
 	if err != nil {

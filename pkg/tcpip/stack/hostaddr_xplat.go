@@ -60,7 +60,7 @@ func (s *Stack) hostAddress(addr tcpip.Address, proto tcpip.NetworkProtocolNumbe
 		snap = &hostAddrSnapshot{gen: gen, v4: make(map[tcpip.Address]struct{})}
 		for _, nic := range s.nics {
 			for _, pa := range nic.allPermanentAddresses() {
-				a := pa.AddressWithPrefix.Address
+				a := pa.AddressWithPrefix.Addr()
 				if pa.Protocol == header.IPv4ProtocolNumber && nic.hasAddress(pa.Protocol, a) {
 					snap.v4[a] = struct{}{}
 				}

@@ -451,8 +451,8 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 		if attachFile == nil {
 			return nil, linuxerr.ENXIO
 		}
+		defer attachFile.DecRef(ctx)
 		attachRing, ok := FromFile(attachFile)
-		attachFile.DecRef(ctx)
 		if !ok || attachRing.k != k {
 			return nil, linuxerr.EINVAL
 		}
@@ -693,7 +693,15 @@ func (r *Ring) signalSQPollStop() (started bool, done chan struct{}) {
 
 // testReleaseCreatorRefsHook, when set by package tests, runs at the start of
 // releaseCreatorRefs.
-var testReleaseCreatorRefsHook func()
+var testReleaseCreatorRefsHook atomic.Pointer[func()]
+
+func setTestReleaseCreatorRefsHook(fn func()) {
+	if fn == nil {
+		testReleaseCreatorRefsHook.Store(nil)
+		return
+	}
+	testReleaseCreatorRefsHook.Store(&fn)
+}
 
 // releaseCreatorRefs drops the long-lived creator FS and namespace references
 // held by sp, using ctx for the drops. releaseResources calls it after the
@@ -702,8 +710,8 @@ func (sp *sqPoll) releaseCreatorRefs(ctx context.Context) {
 	if sp == nil {
 		return
 	}
-	if h := testReleaseCreatorRefsHook; h != nil {
-		h()
+	if hp := testReleaseCreatorRefsHook.Load(); hp != nil && *hp != nil {
+		(*hp)()
 	}
 	sp.mu.Lock()
 	fsCtx := sp.creatorFSContext
@@ -773,7 +781,7 @@ func (r *Ring) releaseSQPollResources(ctx context.Context, onDropLane bool) {
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
-func (r *Ring) onSQPollTaskExit(ctx context.Context, t *kernel.Task) {
+func (r *Ring) onSQPollTaskExit(t *kernel.Task) {
 	sp := r.sqPoll
 	if sp == nil || t == nil {
 		return
@@ -833,7 +841,7 @@ func (r *Ring) closeSQPollAdmission(t *kernel.Task, exec bool) {
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
-func (r *Ring) onSQPollTaskExec(ctx context.Context, t *kernel.Task) {
+func (r *Ring) onSQPollTaskExec(t *kernel.Task) {
 	sp := r.sqPoll
 	if sp == nil || t == nil {
 		return
@@ -884,21 +892,6 @@ func (sp *sqPoll) creatorExecedWithMM(creatorMM *mm.MemoryManager) bool {
 		curMM = t.MemoryManager()
 	})
 	return curMM != nil && curMM != creatorMM
-}
-
-// creatorExeced reports whether the creator thread group replaced its address
-// space through execve.
-//
-// +checklocksexclude:sp.mu
-func (sp *sqPoll) creatorExeced() bool {
-	if sp == nil || sp.creatorTG == nil {
-		return false
-	}
-	snap := sp.snapshot()
-	if !snap.live || snap.mm == nil {
-		return false
-	}
-	return sp.creatorExecedWithMM(snap.mm)
 }
 
 func (sp *sqPoll) isStopping() bool {
@@ -1004,22 +997,6 @@ func (sp *sqPoll) resolveOwnerTask() *kernel.Task {
 	owner = sp.ownerTask
 	sp.mu.Unlock()
 	return owner
-}
-
-// adoptOwnerTask installs t as the task-bound owner only when t shares the
-// creator's MemoryManager and FDTable (MJ-1). A foreign task never becomes the
-// owner for task-bound SQPOLL requests.
-//
-// +checklocksexclude:sp.mu
-func (sp *sqPoll) adoptOwnerTask(t *kernel.Task) {
-	if sp == nil || t == nil {
-		return
-	}
-	sp.mu.Lock()
-	snap := sp.snapshotLocked()
-	owner := sp.ownerTask
-	sp.mu.Unlock()
-	sp.adoptOwnerTaskWithSnap(t, snap, owner)
 }
 
 // +checklocksexclude:sp.mu
@@ -1155,7 +1132,7 @@ func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
 		}
 		return nil, true
 	}
-	if mmFailed && sp.creatorTG != nil && !sp.creatorTG.HasNonExitingTasks() {
+	if mmFailed {
 		return nil, true
 	}
 
@@ -1386,16 +1363,33 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 			r.wakeWaiters(waiter.WritableEvents | waiter.EventHUp)
 		}
 		r.registry.decSQPollActive()
-		close(done)
+		// Drop the poller's teardown reference before closing done so any
+		// waiter woken by <-done observes teardownRefs already decremented
+		// (for example, a subsequent Ring.Release taking the inline path).
 		r.decTeardownRef()
+		close(done)
 	}()
 
 	// If a previous pauseSQPollUntil timed out and rolled back before the prior
 	// poller goroutine exited, wait for prevDone so at most one poller touches
-	// ring memory at any instant (D-1).
+	// ring memory at any instant (D-1), while remaining responsive to stop/pause.
 	if prevDone != nil {
-		<-prevDone
+		select {
+		case <-prevDone:
+		case <-stopCh:
+			return
+		case <-pauseCh:
+			return
+		}
 	}
+
+	// Clear any stale IORING_SQ_NEED_WAKEUP left set by an idle phase that
+	// exited on pauseCh during checkpoint quiesce.
+	if !sp.enterBusy() {
+		return
+	}
+	r.mem.andNotSQFlags(linux.IORING_SQ_NEED_WAKEUP)
+	sp.leaveBusy()
 
 	var timer *time.Timer
 	defer func() {
@@ -1429,7 +1423,7 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 			// pin a host CPU by continuously advancing sq.tail with bad indices,
 			// even after idleDur has elapsed (MN-6).
 			dropStreak++
-			if dropStreak < int(r.sqEntries) {
+			if dropStreak < min(int(r.sqEntries), 64) {
 				runtime.Gosched()
 				continue
 			}
@@ -1437,6 +1431,9 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 				return
 			}
 			dropStreak = 0
+			if time.Since(idleStart) >= sp.idleDur {
+				goto enterIdle
+			}
 			continue
 		}
 
@@ -1467,6 +1464,7 @@ func (sp *sqPoll) run(prevDone <-chan struct{}, stopCh, pauseCh <-chan struct{},
 			}
 		}
 
+	enterIdle:
 		// Phase 3 (Idle): store IORING_SQ_NEED_WAKEUP, re-test sq.tail once to
 		// eliminate the lost-submission window, and block until woken, paused,
 		// or stopped.
@@ -1697,6 +1695,9 @@ func (sp *sqPoll) pollUntilIdle(timerPtr **time.Timer, idleStart time.Time, stop
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) EnterSQPoll(t *kernel.Task, toSubmit uint32, flags uint32) (int, error) {
+	if r.isDisabled() {
+		return 0, linuxerr.EBADFD
+	}
 	sp := r.sqPoll
 	if sp == nil {
 		return 0, linuxerr.EINVAL

@@ -48,8 +48,8 @@ func newLoopbackStack(t *testing.T) *stack.Stack {
 		t.Fatalf("CreateNIC: %v", err)
 	}
 	for _, a := range []tcpip.ProtocolAddress{
-		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), PrefixLen: 8}},
-		{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: header.IPv6Loopback.WithPrefix()},
+		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), 8)},
+		{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(header.IPv6Loopback, 128)},
 	} {
 		if err := s.AddProtocolAddress(nic, a, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%v): %v", a, err)
@@ -322,7 +322,7 @@ func TestBindSendsEncryptedPacketsWithTheMark(t *testing.T) {
 	if err := st.CreateNIC(nic, out); err != nil {
 		t.Fatalf("CreateNIC: %v", err)
 	}
-	local := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}).WithPrefix()}
+	local := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), 32)}
 	if err := st.AddProtocolAddress(nic, local, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %v", err)
 	}

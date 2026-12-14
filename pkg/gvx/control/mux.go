@@ -173,11 +173,21 @@ func (c *Conn) closeWithError(err error) error {
 	return closeNetErr
 }
 
+func (c *Conn) markGoingAway() {
+	c.mu.Lock()
+	c.goingAway = true
+	c.mu.Unlock()
+}
+
 // SendGoAway informs the peer that no new streams will be accepted.
 func (c *Conn) SendGoAway(reason string) error {
 	c.mu.Lock()
 	c.goingAway = true
+	closed := c.closed
 	c.mu.Unlock()
+	if closed {
+		return ErrConnClosed
+	}
 	var payload []byte
 	if reason != "" {
 		payload, _ = json.Marshal(NewError(CodeSandboxExiting, reason))
@@ -529,6 +539,7 @@ func (c *Conn) writeResponseEnvelope(streamID uint32, env ResponseEnvelope, flag
 type dataQueue struct {
 	chunks   [][]byte
 	buffered int
+	used     bool
 	eof      bool
 	notify   chan struct{}
 }
@@ -544,20 +555,25 @@ type Stream struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	respCh   chan ResponseEnvelope
-	respOnce sync.Once
-	respSent atomic.Bool
+	respCh     chan ResponseEnvelope
+	respOnce   sync.Once
+	respSent   atomic.Bool
+	cancelSent atomic.Bool
+	sentEvents atomic.Bool
 
 	sendMu     sync.Mutex
 	sendWindow int64
 	sendNotify chan struct{}
+	sentData   [maxChannelsPerStream]bool
 	closedSend [maxChannelsPerStream]bool
 
 	rxMu        sync.Mutex
+	peerEnded   bool // +checklocks:rxMu
 	queues      [maxChannelsPerStream]dataQueue
 	rxTotal     int
 	rxConsumed  int
 	events      []EventEnvelope
+	eventsUsed  bool
 	eventsEOF   bool
 	eventNotify chan struct{}
 	err         error
@@ -611,13 +627,23 @@ func (s *Stream) PeerAddr() net.Addr {
 }
 
 // Close terminates the local stream state and detaches it from its connection.
+// An unfinished client stream also sends FrameCancel so the server stops the
+// request. Close sends nothing after a terminal response, a cancel, a finished
+// event stream, or full bidirectional closure of every active data channel.
 func (s *Stream) Close() {
+	abandoned := false
 	s.closeOnce.Do(func() {
 		s.rxMu.Lock()
+		abandoned = !s.conn.isServer && s.err == nil && !s.peerEnded
 		if s.err == nil {
 			s.err = ErrStreamClosed
 		}
+		eventsEOF := s.eventsEOF
+		eventsUsed := s.eventsUsed
+		var peerClosed, peerUsed [maxChannelsPerStream]bool
 		for i := range s.queues {
+			peerClosed[i] = s.queues[i].eof
+			peerUsed[i] = s.queues[i].used
 			close(s.queues[i].notify)
 			s.queues[i].notify = make(chan struct{})
 		}
@@ -626,6 +652,34 @@ func (s *Stream) Close() {
 		s.rxMu.Unlock()
 
 		s.sendMu.Lock()
+		if abandoned {
+			if eventsEOF {
+				allPeerDataClosed := true
+				for ch := range peerUsed {
+					if peerUsed[ch] && !peerClosed[ch] {
+						allPeerDataClosed = false
+						break
+					}
+				}
+				if allPeerDataClosed {
+					abandoned = false
+				}
+			} else if !(eventsUsed || s.sentEvents.Load()) {
+				closedAny := false
+				allBothClosed := true
+				for ch := range s.closedSend {
+					if s.closedSend[ch] && peerClosed[ch] {
+						closedAny = true
+					} else if s.sentData[ch] || peerUsed[ch] {
+						allBothClosed = false
+						break
+					}
+				}
+				if closedAny && allBothClosed {
+					abandoned = false
+				}
+			}
+		}
 		close(s.sendNotify)
 		s.sendNotify = make(chan struct{})
 		s.sendMu.Unlock()
@@ -634,6 +688,11 @@ func (s *Stream) Close() {
 		close(s.done)
 		s.conn.removeStream(s.id)
 	})
+	// Write outside closeOnce: Conn.closeWithError closes every stream before
+	// the socket, so a write blocked here must not hold up another Close.
+	if abandoned && s.cancelSent.CompareAndSwap(false, true) {
+		_ = s.conn.writeFrame(Frame{Type: FrameCancel, StreamID: s.id})
+	}
 }
 
 // Cancel sends FrameCancel to the peer with an optional error and closes the stream.
@@ -647,11 +706,13 @@ func (s *Stream) Cancel(err error) {
 			payload, _ = json.Marshal(NewError(CodeInternal, err.Error()))
 		}
 	}
-	_ = s.conn.writeFrame(Frame{
-		Type:     FrameCancel,
-		StreamID: s.id,
-		Payload:  payload,
-	})
+	if s.cancelSent.CompareAndSwap(false, true) {
+		_ = s.conn.writeFrame(Frame{
+			Type:     FrameCancel,
+			StreamID: s.id,
+			Payload:  payload,
+		})
+	}
 	s.abort(err)
 }
 
@@ -677,11 +738,9 @@ func (s *Stream) streamErr() error {
 }
 
 func (s *Stream) deliverResponse(env ResponseEnvelope, endStream bool) {
-	s.respOnce.Do(func() {
-		s.respCh <- env
-	})
 	if endStream {
 		s.rxMu.Lock()
+		s.peerEnded = true
 		for i := range s.queues {
 			s.queues[i].eof = true
 			close(s.queues[i].notify)
@@ -692,6 +751,9 @@ func (s *Stream) deliverResponse(env ResponseEnvelope, endStream bool) {
 		s.eventNotify = make(chan struct{})
 		s.rxMu.Unlock()
 	}
+	s.respOnce.Do(func() {
+		s.respCh <- env
+	})
 }
 
 func (s *Stream) markChannelEOF(ch Channel) {
@@ -700,6 +762,7 @@ func (s *Stream) markChannelEOF(ch Channel) {
 	}
 	s.rxMu.Lock()
 	q := &s.queues[ch]
+	q.used = true
 	q.eof = true
 	close(q.notify)
 	q.notify = make(chan struct{})
@@ -713,6 +776,7 @@ func (s *Stream) deliverData(ch Channel, payload []byte, endStream bool) error {
 		return nil
 	}
 	q := &s.queues[ch]
+	q.used = true
 	if len(payload) > 0 {
 		if s.rxTotal+len(payload) > maxStreamRXBuffer {
 			return errors.New("control: peer exceeded stream flow-control window")
@@ -738,6 +802,7 @@ func (s *Stream) deliverEvent(env EventEnvelope, endStream bool) error {
 	if len(s.events) >= maxBufferedEvents {
 		return errors.New("control: stream event queue overflow")
 	}
+	s.eventsUsed = true
 	s.events = append(s.events, env)
 	if endStream {
 		s.eventsEOF = true
@@ -749,6 +814,7 @@ func (s *Stream) deliverEvent(env EventEnvelope, endStream bool) error {
 
 func (s *Stream) markEventsEOF() {
 	s.rxMu.Lock()
+	s.eventsUsed = true
 	s.eventsEOF = true
 	close(s.eventNotify)
 	s.eventNotify = make(chan struct{})
@@ -816,7 +882,9 @@ func (s *Stream) SendError(err error) error {
 }
 
 // WaitResponse waits for the server's FrameResponse and unmarshals Result into out
-// when out is non-nil.
+// when out is non-nil. When ctx ends first, WaitResponse returns ctx.Err() and
+// leaves the stream open. The caller can still send on it, wait again, or end
+// it with Close or Cancel.
 func (s *Stream) WaitResponse(ctx context.Context, out any) error {
 	select {
 	case env := <-s.respCh:
@@ -833,7 +901,6 @@ func (s *Stream) WaitResponse(ctx context.Context, out any) error {
 		}
 		return nil
 	case <-ctx.Done():
-		s.Cancel(ctx.Err())
 		return ctx.Err()
 	case <-s.done:
 		// Check whether a response arrived concurrently before close.
@@ -875,7 +942,7 @@ func (s *Stream) writeData(ctx context.Context, ch Channel, p []byte, compress b
 	}
 	var written int
 	for len(p) > 0 {
-		n, err := s.consumeSendWindow(ctx, len(p), maxChunk)
+		n, err := s.consumeSendWindow(ctx, ch, len(p), maxChunk)
 		if err != nil {
 			return written, err
 		}
@@ -910,7 +977,7 @@ func (s *Stream) writeDataFrame(ctx context.Context, f Frame) error {
 	return s.conn.writeFrameLocked(f)
 }
 
-func (s *Stream) consumeSendWindow(ctx context.Context, want, maxChunk int) (int, error) {
+func (s *Stream) consumeSendWindow(ctx context.Context, ch Channel, want, maxChunk int) (int, error) {
 	for {
 		s.sendMu.Lock()
 		if s.sendWindow > 0 {
@@ -922,6 +989,7 @@ func (s *Stream) consumeSendWindow(ctx context.Context, want, maxChunk int) (int
 				n = int(s.sendWindow)
 			}
 			s.sendWindow -= int64(n)
+			s.sentData[ch] = true
 			s.sendMu.Unlock()
 			return n, nil
 		}
@@ -948,6 +1016,7 @@ func (s *Stream) CloseChannel(ch Channel) error {
 		s.sendMu.Unlock()
 		return nil
 	}
+	s.sentData[ch] = true
 	s.closedSend[ch] = true
 	s.sendMu.Unlock()
 	return s.conn.writeFrame(Frame{
@@ -1066,6 +1135,7 @@ func (s *Stream) sendEvent(ctx context.Context, eventType string, data any, flag
 	if err != nil {
 		return fmt.Errorf("control: marshal event envelope: %w", err)
 	}
+	s.sentEvents.Store(true)
 	return s.conn.writeFrame(Frame{
 		Type:     FrameEvent,
 		Flags:    flags,
@@ -1076,6 +1146,7 @@ func (s *Stream) sendEvent(ctx context.Context, eventType string, data any, flag
 
 // CloseEvents sends an empty FrameEvent with FlagEndStream so RecvEvent returns io.EOF.
 func (s *Stream) CloseEvents() error {
+	s.sentEvents.Store(true)
 	return s.conn.writeFrame(Frame{
 		Type:     FrameEvent,
 		Flags:    FlagEndStream,
@@ -1105,6 +1176,9 @@ func (s *Stream) RecvEvent(ctx context.Context) (EventEnvelope, error) {
 			}
 			return EventEnvelope{}, io.EOF
 		}
+		// Unlike ReadData (which maps abrupt transport EOF to ErrUnexpectedEOF
+		// so partial archives fail), long-lived event streams such as stats,
+		// events, and logs treat clean sandbox exit on transport EOF as io.EOF.
 		if s.err != nil {
 			err := s.err
 			s.rxMu.Unlock()

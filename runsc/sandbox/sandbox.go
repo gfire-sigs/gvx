@@ -38,6 +38,7 @@ import (
 	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"z.gfire.dev/gvx/internal/xsys/unix"
+
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/cleanup"
@@ -49,6 +50,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostos"
 	"z.gfire.dev/gvx/pkg/log"
 	metricpb "z.gfire.dev/gvx/pkg/metric/metric_go_proto"
+	"z.gfire.dev/gvx/pkg/oomscore"
 	"z.gfire.dev/gvx/pkg/pinring"
 	"z.gfire.dev/gvx/pkg/prometheus"
 	"z.gfire.dev/gvx/pkg/sentry/control/controlapi"
@@ -143,6 +145,10 @@ func (p *Pid) UnmarshalJSON(b []byte) error {
 func (p *Pid) MarshalJSON() ([]byte, error) {
 	return json.Marshal(p.Load())
 }
+
+// OnLargeMessage is the `urpc.Client.OnLargeMessage` of calls to a sandbox.
+// Must be set before the first call to a sandbox.
+var OnLargeMessage func()
 
 // Sandbox wraps a sandbox process.
 //
@@ -240,11 +246,21 @@ type Sandbox struct {
 	// Args.NoRootContainer.
 	NoRootContainer bool `json:"noRootContainer"`
 
+	// PasstBinary is the passt binary that runsc create selected for this
+	// sandbox (see ResolvePasstBinary), or empty when the sandbox does not use passt
+	// mode. runsc start and runsc restore use it, so that every command uses
+	// the network mode that the sandbox network namespace was created for.
+	PasstBinary string `json:"passtBinary,omitempty"`
+
 	// rootDir is the same as config.Config.RootDir. It represents the runtime
 	// root directory being used by the current runsc invocation. It's not saved
 	// to json, because the RootDir can change across runsc invocations.
 	// Depending on the caller's mount namespace, the path can vary.
 	rootDir string `nojson:"true"`
+
+	// attached is set when the sandbox runs in attached foreground mode in the
+	// current runsc process.
+	attached bool `nojson:"true"`
 
 	// child is set if a sandbox process is a child of the current process.
 	//
@@ -252,26 +268,37 @@ type Sandbox struct {
 	// will have it as a child process.
 	child bool `nojson:"true"`
 
-	// netgoferMu protects NetgoferPid, netgoferIsChild, and netgoferStopped.
+	// netgoferMu protects the child and reaper state associated with
+	// NetgoferPid. The PID alone can be read atomically.
 	netgoferMu sync.Mutex `nojson:"true"`
 
 	// netgoferIsChild is set if the netgofer process is a child of the current process.
+	//
+	// +checklocks:netgoferMu
 	netgoferIsChild bool `nojson:"true"`
 
 	// netgoferStopped is closed when a child netgofer process has been reaped by
 	// reapNetgoferBackground.
+	//
+	// +checklocks:netgoferMu
 	netgoferStopped chan struct{} `nojson:"true"`
 
-	// statusMu protects status.
+	// statusMu protects status and statusUnknown.
 	statusMu sync.Mutex `nojson:"true"`
 
-	// status is the exit status of a sandbox process. It's only set if the
-	// child==true and the sandbox was waited on. This field allows for multiple
-	// threads to wait on sandbox and get the exit code, since Linux will return
-	// WaitStatus to one of the waiters only.
+	// status is the exit status of a sandbox process. It's only valid if
+	// child==true, the sandbox was waited on, and statusUnknown is false. This
+	// field allows for multiple threads to wait on sandbox and get the exit
+	// code, since Linux will return WaitStatus to one of the waiters only.
 	//
 	// +checklocks:statusMu
 	status unix.WaitStatus `nojson:"true"`
+
+	// statusUnknown is set if the sandbox process was reaped by something
+	// other than waitForStopped, so status is not valid.
+	//
+	// +checklocks:statusMu
+	statusUnknown bool `nojson:"true"`
 
 	// Checkpointed will be true when the sandbox has been checkpointed.
 	Checkpointed bool `json:"checkpointed"`
@@ -406,6 +433,7 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		StartTime:           starttime.Get(),
 		NoRootContainer:     args.NoRootContainer,
 		Creating:            args.NoRootContainer && args.CPULimits != nil,
+		attached:            args.Attached,
 	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
@@ -696,6 +724,8 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	} else {
 		if conf.Netgofer.Enabled() {
 			log.Warningf("Netgofer proxy is enabled (--netgofer=%s) but custom network args are provided for restore; netgofer will not be started", conf.Netgofer)
+		} else if s.PasstBinary != "" {
+			log.Warningf("Passt mode is enabled (%q) but custom network args are provided for restore; passt and netgofer will not be started", s.PasstBinary)
 		}
 		// When network args is not nil, set it in the loader which will be used
 		// during restore to configure the loaded stack.
@@ -1075,6 +1105,7 @@ func (s *Sandbox) sandboxConnect() (*urpc.Client, error) {
 		return nil, s.connError(err)
 	}
 	conn.CheckFiles = checkNotDirectories
+	conn.OnLargeMessage = OnLargeMessage
 	return conn, nil
 }
 
@@ -1144,6 +1175,10 @@ func sentryGODEBUG(conf *config.Config) []string {
 	// of the process to keep GOMAXPROCS in sync with the limit. The sentry
 	// sets GOMAXPROCS itself, so do not hold a host FD that it does not need.
 	godebug := []string{"containermaxprocs=0"}
+	// Make the Go runtime release unused heap memory to the host with
+	// madvise(MADV_FREE) instead of madvise(MADV_DONTNEED). This allows
+	// us to tighten the seccomp filters by blocking MADV_DONTNEED entirely.
+	godebug = append(godebug, "madvdontneed=0")
 	// TODO(b/151157106): syscall tests fail by timeout if asyncpreemptoff
 	// isn't set.
 	if conf.Platform == "kvm" || conf.Platform == "slimvm" {
@@ -1181,6 +1216,19 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	if err := SetCloExeOnAllFDs(); err != nil {
 		return fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
 	}
+
+	passtBinary, err := ResolvePasstBinary(conf)
+	if err != nil {
+		return err
+	}
+	if passtBinary != "" {
+		if err := checkPasstVersion(passtBinary); err != nil {
+			return err
+		}
+	} else if conf.PasstBinary != "" {
+		log.Warningf("Ignoring --passt-binary: passt mode requires rootless mode with --network=sandbox")
+	}
+	s.PasstBinary = passtBinary
 
 	donations := donation.Agency{}
 	defer donations.Close()
@@ -1411,17 +1459,23 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		cmd.Args = append(cmd.Args, "--nvidia-driver-version="+args.NvidiaDriverVersion)
 	}
 
-	// Joins the network namespace if network is enabled. the sandbox talks
+	// Joins the network namespace if network is enabled. The sandbox talks
 	// directly to the host network, which may have been configured in the
+	// namespace. In passt mode, the sandbox always uses a new empty network
 	// namespace.
-	if ns, ok := specutils.GetNS(specs.NetworkNamespace, args.Spec); ok && conf.Network != config.NetworkNone {
-		log.Infof("Sandbox will be started in the container's network namespace: %+v", ns)
+	ns, ok, err := sandboxNetworkNamespace(conf, args.Spec, s.PasstBinary != "")
+	if err != nil {
+		return err
+	}
+	if ok {
+		if ns.Path != "" {
+			log.Infof("Sandbox will be started in the container's network namespace: %+v", ns)
+		} else {
+			log.Infof("Sandbox will be started in new network namespace")
+		}
 		nss = append(nss, ns)
-	} else if conf.Network == config.NetworkHost {
-		log.Infof("Sandbox will be started in the host network namespace")
 	} else {
-		log.Infof("Sandbox will be started in new network namespace")
-		nss = append(nss, specs.LinuxNamespace{Type: specs.NetworkNamespace})
+		log.Infof("Sandbox will be started in the host network namespace")
 	}
 
 	// These are set to the uid/gid that the sandbox process will use. May be
@@ -1621,31 +1675,46 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		cmd.Args = append(cmd.Args, "--profiling-metrics-fd-lossy=false")
 	}
 
-	totalSysMem, err := hostos.TotalSystemMemory()
+	mem, err := hostos.TotalSystemMemory()
 	if err != nil {
 		return err
 	}
-	cmd.Args = append(cmd.Args, "--total-host-memory", strconv.FormatUint(totalSysMem, 10))
 
-	mem := totalSysMem
-	if s.CgroupJSON.Cgroup != nil {
-		cgCPUNum := cgroupCPUNum(s.CgroupJSON.Cgroup)
-		cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(s.CgroupJSON.Cgroup, cgCPUNum, s.CPULimits, conf.CPUNumFromQuota)
+	cpuCgroup := s.CgroupJSON.Cgroup
+	if cpuCgroup == nil && conf.IgnoreCgroups {
+		cpuCgroup, err = cgroup.NewSelf()
 		if err != nil {
-			return err
+			log.Warningf("Cannot discover inherited CPU limits: %v", err)
+			cpuCgroup = nil
 		}
-		cmd.Args = append(cmd.Args, "--cpu-num", strconv.Itoa(cpuNum))
-		if s.CPULimits != nil {
-			cmd.Args = append(cmd.Args, "--lifecycle-cpu-num", strconv.Itoa(s.CPULimits.lifecycleCPUNum(cgCPUNum)))
+	}
+	if cpuCgroup != nil {
+		cgCPUNum := runtime.NumCPU()
+		if s.CgroupJSON.Cgroup != nil {
+			cgCPUNum = cgroupCPUNum(cpuCgroup)
 		}
-		cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(cpuNum))
-		if cpuQuota > 0 {
-			cmd.Args = append(cmd.Args, "--cpu-quota", strconv.FormatInt(cpuQuota, 10))
+		cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(cpuCgroup, cgCPUNum, s.CPULimits, conf.CPUNumFromQuota)
+		if err != nil {
+			if s.CgroupJSON.Cgroup != nil {
+				return err
+			}
+			log.Warningf("Cannot read inherited CPU limits: %v", err)
+		} else {
+			cmd.Args = append(cmd.Args, "--cpu-num", strconv.Itoa(cpuNum))
+			if s.CPULimits != nil {
+				cmd.Args = append(cmd.Args, "--lifecycle-cpu-num", strconv.Itoa(s.CPULimits.lifecycleCPUNum(cgCPUNum)))
+			}
+			cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(cpuNum))
+			if cpuQuota > 0 {
+				cmd.Args = append(cmd.Args, "--cpu-quota", strconv.FormatInt(cpuQuota, 10))
+			}
+			if cpuPeriod > 0 {
+				cmd.Args = append(cmd.Args, "--cpu-period", strconv.FormatInt(cpuPeriod, 10))
+			}
 		}
-		if cpuPeriod > 0 {
-			cmd.Args = append(cmd.Args, "--cpu-period", strconv.FormatInt(cpuPeriod, 10))
-		}
+	}
 
+	if s.CgroupJSON.Cgroup != nil {
 		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
 		if err != nil {
 			return fmt.Errorf("getting memory limit from cgroups: %v", err)
@@ -1705,7 +1774,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		}
 		return err
 	}
-	s.OriginalOOMScoreAdj, err = specutils.GetOOMScoreAdj(cmd.Process.Pid)
+	s.OriginalOOMScoreAdj, err = oomscore.Get(cmd.Process.Pid)
 	if err != nil {
 		return err
 	}
@@ -1937,16 +2006,16 @@ func (s *Sandbox) Wait(cid string) (unix.WaitStatus, error) {
 	if err := s.waitForStopped(); err != nil {
 		return unix.WaitStatus(0), err
 	}
-	if !s.child {
+	s.statusMu.Lock()
+	ws, known := s.status, s.child && !s.statusUnknown
+	s.statusMu.Unlock()
+	if !known {
 		if s.NoRootContainer && s.IsRootContainer(cid) {
 			return unix.WaitStatus(0), nil
 		}
 		return unix.WaitStatus(0), fmt.Errorf("sandbox no longer running and its exit status is unavailable")
 	}
-
-	s.statusMu.Lock()
-	defer s.statusMu.Unlock()
-	return s.status, nil
+	return ws, nil
 }
 
 // WaitPID waits for process 'pid' in the container's sandbox and returns its
@@ -1968,6 +2037,13 @@ func (s *Sandbox) WaitPID(cid string, pid int32) (unix.WaitStatus, error) {
 func (s *Sandbox) WaitCheckpoint() error {
 	log.Debugf("Waiting for checkpoint to complete in sandbox %q", s.ID)
 	return s.call(sentryapi.ContMgrWaitCheckpoint, nil, nil)
+}
+
+// WaitResume waits for the latest checkpoint resume to complete.
+// For a checkpoint taken while paused, Resume runs and reports deferred work.
+func (s *Sandbox) WaitResume() error {
+	log.Debugf("Waiting for resume to complete in sandbox %q", s.ID)
+	return s.call(sentryapi.ContMgrWaitResume, nil /* arg */, nil /* result */)
 }
 
 // WaitRestore waits for the Kernel to have been successfully restored.
@@ -3195,8 +3271,21 @@ func (s *Sandbox) waitForStopped() error {
 		}
 		// The sandbox process is a child of the current process,
 		// so we can wait on it to terminate and collect its zombie.
-		if _, err := unix.Wait4(int(pid), &s.status, 0, nil); err != nil {
-			return fmt.Errorf("error waiting the sandbox process: %v", err)
+		for {
+			_, err := unix.Wait4(int(pid), &s.status, 0, nil)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if !errors.Is(err, unix.ECHILD) {
+				return fmt.Errorf("error waiting the sandbox process: %v", err)
+			}
+			// The sandbox process was reaped by another waiter in the
+			// current process, or by the kernel if SIGCHLD is ignored.
+			s.statusUnknown = true
+			break
 		}
 		s.Pid.Store(0)
 		return nil
@@ -3497,7 +3586,7 @@ func (s *Sandbox) Mount(cid, fstype, src, dest string) error {
 	var files []*os.File
 	switch fstype {
 	case "erofs":
-		if imageFile, err := os.Open(src); err != nil {
+		if imageFile, err := specutils.OpenRegularFile(src); err != nil {
 			return fmt.Errorf("opening %s: %v", src, err)
 		} else {
 			files = append(files, imageFile)
@@ -3514,6 +3603,7 @@ func (s *Sandbox) Mount(cid, fstype, src, dest string) error {
 		FsType:      fstype,
 		FilePayload: urpc.FilePayload{Files: files},
 	}
+	defer args.FilePayload.Close()
 	return s.call(sentryapi.ContMgrMount, &args, nil)
 }
 
@@ -3606,14 +3696,25 @@ func setCloExeOnAllFDs() error {
 	return nil
 }
 
-var setCloseExecOnce sync.Once
+var setCloExeOnAllFDsState struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	done bool
+}
 
 // SetCloExeOnAllFDs sets CLOEXEC on all FDs in /proc/self/fd. This avoids
 // leaking inherited FDs from the parent (caller) to subprocesses created.
-func SetCloExeOnAllFDs() (retErr error) {
-	// Sufficient to do this only once per runsc invocation. Avoid double work.
-	setCloseExecOnce.Do(func() { retErr = setCloExeOnAllFDs() })
-	return
+func SetCloExeOnAllFDs() error {
+	setCloExeOnAllFDsState.mu.Lock()
+	defer setCloExeOnAllFDsState.mu.Unlock()
+	if setCloExeOnAllFDsState.done {
+		return nil
+	}
+	if err := setCloExeOnAllFDs(); err != nil {
+		return err
+	}
+	setCloExeOnAllFDsState.done = true
+	return nil
 }
 
 // GetNetworkConfig returns the network links and routes config applied during

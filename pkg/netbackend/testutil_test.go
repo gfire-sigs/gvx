@@ -157,13 +157,11 @@ func newTestStack(t *testing.T, mtu uint32, addrs ...netip.Prefix) (*stack.Stack
 		t.Fatalf("CreateNIC: %v", err)
 	}
 	for _, a := range addrs {
-		pa := tcpip.ProtocolAddress{AddressWithPrefix: tcpip.AddressWithPrefix{PrefixLen: a.Bits()}}
+		pa := tcpip.ProtocolAddress{AddressWithPrefix: a}
 		if a.Addr().Is4() {
 			pa.Protocol = ipv4.ProtocolNumber
-			pa.AddressWithPrefix.Address = tcpip.AddrFrom4(a.Addr().As4())
 		} else {
 			pa.Protocol = ipv6.ProtocolNumber
-			pa.AddressWithPrefix.Address = tcpip.AddrFrom16(a.Addr().As16())
 		}
 		if err := s.AddProtocolAddress(nic, pa, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%s): %v", a, err)

@@ -17,6 +17,7 @@
 package gvx
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -31,6 +32,11 @@ import (
 )
 
 const kvmDevice = "/dev/kvm"
+
+// errKVMRaceBuild reports a build with the race detector. KVM runs Go code of
+// ring0, kvm, and their callees in guest ring 0. The race detector instruments
+// that code, and the instrumented vCPU never returns to the host (#440).
+var errKVMRaceBuild = errors.New("a -race build instruments guest ring-0 code")
 
 type kvmInitState uint8
 
@@ -52,7 +58,12 @@ var sharedKVMState struct {
 	err   error
 }
 
+// kvmHostPrereqs reports why this process cannot run a KVM guest. It runs
+// before /dev/kvm opens, in both getOrInitSharedKVM and probeKVMInfo.
 func kvmHostPrereqs() error {
+	if raceDetectorEnabled {
+		return errKVMRaceBuild
+	}
 	if err := hostarch.CheckHostPageSize(); err != nil {
 		return err
 	}

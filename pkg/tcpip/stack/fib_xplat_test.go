@@ -16,6 +16,7 @@ package stack_test
 
 import (
 	"errors"
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -23,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip/link/channel"
 	"z.gfire.dev/gvx/pkg/tcpip/link/loopback"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
+	"z.gfire.dev/gvx/pkg/tcpip/network/ipv6"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
@@ -35,7 +37,7 @@ func fibAddr(a, b, c, d byte) tcpip.Address { return tcpip.AddrFrom4([4]byte{a, 
 
 func fibSubnet(t *testing.T, a, b, c, d byte, prefix int) tcpip.Subnet {
 	t.Helper()
-	return tcpip.AddressWithPrefix{Address: fibAddr(a, b, c, d), PrefixLen: prefix}.Subnet()
+	return netip.PrefixFrom(fibAddr(a, b, c, d), prefix).Masked()
 }
 
 // newFibStack returns a stack with eth0 (10.0.0.2/24) and wg0 (10.9.0.2/32).
@@ -50,8 +52,8 @@ func newFibStack(t *testing.T) *stack.Stack {
 		name string
 		addr tcpip.AddressWithPrefix
 	}{
-		{fibEth0, "eth0", tcpip.AddressWithPrefix{Address: fibAddr(10, 0, 0, 2), PrefixLen: 24}},
-		{fibWG0, "wg0", tcpip.AddressWithPrefix{Address: fibAddr(10, 9, 0, 2), PrefixLen: 32}},
+		{fibEth0, "eth0", netip.PrefixFrom(fibAddr(10, 0, 0, 2), 24)},
+		{fibWG0, "wg0", netip.PrefixFrom(fibAddr(10, 9, 0, 2), 32)},
 	} {
 		if err := s.CreateNICWithOptions(n.id, channel.New(8, 1500, ""), stack.NICOptions{Name: n.name}); err != nil {
 			t.Fatalf("CreateNIC %s: %v", n.name, err)
@@ -498,9 +500,9 @@ func TestSourceAddressOfARouteWithoutAddressIsStable(t *testing.T) {
 		loopback bool
 		addr     tcpip.AddressWithPrefix
 	}{
-		{1, "lo", true, tcpip.AddressWithPrefix{Address: fibAddr(127, 0, 0, 1), PrefixLen: 8}},
-		{2, "eth0", false, tcpip.AddressWithPrefix{Address: fibAddr(10, 0, 2, 15), PrefixLen: 24}},
-		{3, "q0", false, tcpip.AddressWithPrefix{Address: fibAddr(10, 6, 0, 1), PrefixLen: 24}},
+		{1, "lo", true, netip.PrefixFrom(fibAddr(127, 0, 0, 1), 8)},
+		{2, "eth0", false, netip.PrefixFrom(fibAddr(10, 0, 2, 15), 24)},
+		{3, "q0", false, netip.PrefixFrom(fibAddr(10, 6, 0, 1), 24)},
 		{4, "cali0", false, tcpip.AddressWithPrefix{}},
 	} {
 		var ep stack.LinkEndpoint = channel.New(8, 1500, "")
@@ -510,7 +512,7 @@ func TestSourceAddressOfARouteWithoutAddressIsStable(t *testing.T) {
 		if err := s.CreateNICWithOptions(n.id, ep, stack.NICOptions{Name: n.name}); err != nil {
 			t.Fatalf("CreateNIC %s: %v", n.name, err)
 		}
-		if n.addr.Address.BitLen() == 0 {
+		if !n.addr.IsValid() {
 			continue
 		}
 		if err := s.AddProtocolAddress(n.id, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: n.addr}, stack.AddressProperties{}); err != nil {
@@ -592,7 +594,7 @@ func TestReversePathSeesAddressChanges(t *testing.T) {
 	if !valid() {
 		t.Fatalf("a source on the subnet of eth0 is not valid before the address exists")
 	}
-	pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: src, PrefixLen: 32}}
+	pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(src, 32)}
 	if err := s.AddProtocolAddress(fibWG0, pa, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %v", err)
 	}
@@ -628,12 +630,12 @@ func newCalicoStack(tb testing.TB, count int) *stack.Stack {
 	if err := s.CreateNICWithOptions(1, channel.New(8, 1500, ""), stack.NICOptions{Name: "eth0"}); err != nil {
 		tb.Fatalf("CreateNIC eth0: %v", err)
 	}
-	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: fibAddr(10, 0, 2, 15), PrefixLen: 24}}, stack.AddressProperties{}); err != nil {
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(fibAddr(10, 0, 2, 15), 24)}, stack.AddressProperties{}); err != nil {
 		tb.Fatalf("AddProtocolAddress: %v", err)
 	}
-	s.AddRoute(tcpip.Route{Destination: tcpip.AddressWithPrefix{Address: fibAddr(10, 0, 2, 0), PrefixLen: 24}.Subnet(), NIC: 1})
-	s.AddRoute(tcpip.Route{Destination: tcpip.AddressWithPrefix{Address: fibAddr(0, 0, 0, 0), PrefixLen: 0}.Subnet(), Gateway: fibAddr(10, 0, 2, 2), NIC: 1})
-	s.AddRoute(tcpip.Route{Destination: tcpip.AddressWithPrefix{Address: fibAddr(10, 42, 0, 0), PrefixLen: 26}.Subnet(), RouteAttrs: tcpip.RouteAttrs{Type: tcpip.RouteTypeBlackhole}})
+	s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(fibAddr(10, 0, 2, 0), 24), NIC: 1})
+	s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(fibAddr(0, 0, 0, 0), 0), Gateway: fibAddr(10, 0, 2, 2), NIC: 1})
+	s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(fibAddr(10, 42, 0, 0), 26), RouteAttrs: tcpip.RouteAttrs{Type: tcpip.RouteTypeBlackhole}})
 	for i := 0; i < count; i++ {
 		id := tcpip.NICID(i + 2)
 		if err := s.CreateNICWithOptions(id, channel.New(8, 1500, ""), stack.NICOptions{Name: "cali" + string(rune('a'+i%26)) + string(rune('a'+i/26))}); err != nil {
@@ -642,7 +644,7 @@ func newCalicoStack(tb testing.TB, count int) *stack.Stack {
 		if _, err := s.SetNICForwarding(id, ipv4.ProtocolNumber, true); err != nil {
 			tb.Fatalf("SetNICForwarding: %v", err)
 		}
-		s.AddRoute(tcpip.Route{Destination: tcpip.AddressWithPrefix{Address: fibAddr(10, 42, 0, byte(i)), PrefixLen: 32}.Subnet(), NIC: id})
+		s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(fibAddr(10, 42, 0, byte(i)), 32), NIC: id})
 	}
 	return s
 }
@@ -710,5 +712,128 @@ func TestRuleForAnEmptyTableChangesNoLookup(t *testing.T) {
 	}
 	if got, err := outgoingNIC(t, s, stack.RouteFlow{}, fibAddr(8, 8, 8, 8)); err != nil || got != fibEth0 {
 		t.Errorf("lookup after the route left = (%d, %v), want NIC %d", got, err, fibEth0)
+	}
+}
+
+// TestFIBUnspecifiedAddrsAndInvalidPrefix checks netip semantics in FIB
+// routing. Explicit 0.0.0.0 and :: match only their own family's default
+// routes. Empty netip.Addr{} stays wildcard, and an invalid netip.Prefix{}
+// route never panics, overtakes default routes, or matches lookups.
+func TestFIBUnspecifiedAddrsAndInvalidPrefix(t *testing.T) {
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}})
+	t.Cleanup(s.Close)
+
+	for _, n := range []struct {
+		id   tcpip.NICID
+		name string
+		v4   netip.Prefix
+		v6   netip.Prefix
+	}{
+		{fibEth0, "eth0", netip.MustParsePrefix("10.0.0.2/24"), netip.MustParsePrefix("fd00:1::2/64")},
+		{fibWG0, "wg0", netip.MustParsePrefix("10.9.0.2/32"), netip.MustParsePrefix("fd00:2::2/64")},
+	} {
+		if err := s.CreateNICWithOptions(n.id, channel.New(8, 1500, ""), stack.NICOptions{Name: n.name}); err != nil {
+			t.Fatalf("CreateNIC %s: %v", n.name, err)
+		}
+		if err := s.AddProtocolAddress(n.id, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: n.v4}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress v4 %s: %v", n.name, err)
+		}
+		if err := s.AddProtocolAddress(n.id, tcpip.ProtocolAddress{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: n.v6}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress v6 %s: %v", n.name, err)
+		}
+	}
+
+	// Insert an invalid metric-0 prefix before a metric-100 default route so
+	// route sorting must keep Bits() == -1 strictly after valid /0 routes.
+	s.AddRoute(tcpip.Route{Destination: netip.Prefix{}, NIC: fibWG0})
+	s.AddRoute(tcpip.Route{
+		Destination: header.IPv4EmptySubnet,
+		Gateway:     fibAddr(10, 0, 0, 1),
+		NIC:         fibEth0,
+		RouteAttrs:  tcpip.RouteAttrs{Metric: 100},
+	})
+	s.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Metric: 1024}})
+	if _, err := s.InsertRoute(tcpip.Route{Destination: netip.Prefix{}, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: 100}}, stack.RouteInsert{Create: true}); err != nil {
+		t.Fatalf("InsertRoute invalid prefix: %v", err)
+	}
+	if _, err := s.InsertRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: 101}}, stack.RouteInsert{Create: true}); err != nil {
+		t.Fatalf("InsertRoute table 101 default: %v", err)
+	}
+
+	// Table 100 has no prefix suppression and holds only an invalid prefix.
+	// Table 101 suppresses /0 routes so wildcard and non-wildcard lookups fall
+	// through to the main table on fibEth0.
+	for _, rule := range []stack.PolicyRule{
+		{Priority: 50, Action: stack.RuleActionToTable, Table: 100, SuppressPrefixLen: -1},
+		{Priority: 60, Action: stack.RuleActionToTable, Table: 101, SuppressPrefixLen: 0},
+	} {
+		if err := s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{Excl: true}); err != nil {
+			t.Fatalf("AddRule v4 prio %d: %v", rule.Priority, err)
+		}
+		if err := s.AddRule(ipv6.ProtocolNumber, rule, stack.RuleInsert{Excl: true}); err != nil {
+			t.Fatalf("AddRule v6 prio %d: %v", rule.Priority, err)
+		}
+	}
+
+	// Verify invalid netip.Prefix{} sorts strictly after valid /0 routes even
+	// when the valid /0 route has a higher metric.
+	routes := s.GetRouteTable()
+	if len(routes) == 0 || routes[len(routes)-1].Destination.IsValid() {
+		t.Fatalf("expected invalid netip.Prefix{} route to sort last, got %+v", routes)
+	}
+
+	// Wildcard remoteAddr (empty netip.Addr{}) must skip both the table-100
+	// invalid prefix and the suppressed table-101 /0 route and land on fibEth0.
+	rWild, err := s.FindRouteFlow(stack.RouteFlow{}, 0, netip.Addr{}, netip.Addr{}, ipv4.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRouteFlow(wildcard): %v", err)
+	}
+	if got := rWild.NICID(); got != fibEth0 {
+		t.Errorf("FindRouteFlow(wildcard) NIC = %d, want %d", got, fibEth0)
+	}
+	rWild.Release()
+
+	// Explicit 0.0.0.0 resolves to the IPv4 default route on fibEth0.
+	r4, err := s.FindRouteFlow(stack.RouteFlow{}, 0, netip.Addr{}, netip.MustParseAddr("0.0.0.0"), ipv4.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRouteFlow(0.0.0.0): %v", err)
+	}
+	if got := r4.NICID(); got != fibEth0 {
+		t.Errorf("FindRouteFlow(0.0.0.0) NIC = %d, want %d", got, fibEth0)
+	}
+	r4.Release()
+
+	// Explicit :: resolves to the IPv6 default route on fibWG0.
+	r6, err := s.FindRouteFlow(stack.RouteFlow{}, 0, netip.Addr{}, netip.MustParseAddr("::"), ipv6.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRouteFlow(::): %v", err)
+	}
+	if got := r6.NICID(); got != fibWG0 {
+		t.Errorf("FindRouteFlow(::) NIC = %d, want %d", got, fibWG0)
+	}
+	r6.Release()
+
+	// Normal IPv4 destination still bypasses the invalid prefix and hits fibEth0.
+	if got, err := outgoingNIC(t, s, stack.RouteFlow{}, fibAddr(8, 8, 8, 8)); err != nil || got != fibEth0 {
+		t.Errorf("outgoingNIC(8.8.8.8) = (%d, %v), want (%d, nil)", got, err, fibEth0)
+	}
+
+	// Empty localAddr does not match a SrcLen>0 rule, while explicit 0.0.0.0
+	// matches a /1 rule for 0.0.0.0/1.
+	srcRule := stack.PolicyRule{
+		Priority:          10,
+		Action:            stack.RuleActionBlackhole,
+		Src:               netip.MustParseAddr("0.0.0.0"),
+		SrcLen:            1,
+		SuppressPrefixLen: -1,
+	}
+	if err := s.AddRule(ipv4.ProtocolNumber, srcRule, stack.RuleInsert{Excl: true}); err != nil {
+		t.Fatalf("AddRule src 0.0.0.0/1: %v", err)
+	}
+	if got, err := outgoingNIC(t, s, stack.RouteFlow{}, fibAddr(8, 8, 8, 8)); err != nil || got != fibEth0 {
+		t.Errorf("empty localAddr matched 0.0.0.0/1 rule: (%d, %v), want (%d, nil)", got, err, fibEth0)
+	}
+	if _, err := s.FindRouteFlow(stack.RouteFlow{Source: netip.MustParseAddr("0.0.0.0")}, 0, netip.Addr{}, fibAddr(8, 8, 8, 8), ipv4.ProtocolNumber, false); err == nil {
+		t.Error("explicit 0.0.0.0 source missed 0.0.0.0/1 blackhole rule")
 	}
 }

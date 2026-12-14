@@ -67,21 +67,15 @@ func newTestDevice(t *testing.T) (*Device, *stack.Stack, *channel.Endpoint) {
 		t.Fatalf("CreateNIC: %v", err)
 	}
 	v4 := tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4(testLocalV4.As4()),
-			PrefixLen: 24,
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(testLocalV4, 24),
 	}
 	if err := s.AddProtocolAddress(testNICID, v4, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress v4: %v", err)
 	}
 	v6 := tcpip.ProtocolAddress{
-		Protocol: ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom16(testLocalV6.As16()),
-			PrefixLen: 64,
-		},
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(testLocalV6, 64),
 	}
 	if err := s.AddProtocolAddress(testNICID, v6, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress v6: %v", err)

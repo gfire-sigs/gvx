@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -200,9 +201,11 @@ func (w *Workspace) openTmp(t *tmpFile, flags int) (*hostHandle, error) {
 }
 
 // linkTmp gives the named temporary file t the guest path rel. It renames the
-// host file and records attr in .gvx_meta. A native unnamed file cannot link,
-// because it has no host name. The caller holds no lock of Workspace.
-func (w *Workspace) linkTmp(t *tmpFile, rel string, attr POSIXAttr) error {
+// host file, records attr in .gvx_meta, and runs onRenamed before unlocking
+// w.mu so concurrent opens see the linked path atomically. A native unnamed
+// file cannot link, because it has no host name. The caller holds no lock of
+// Workspace.
+func (w *Workspace) linkTmp(t *tmpFile, rel string, attr POSIXAttr, onRenamed func()) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.checkWritableLocked(rel); err != nil {
@@ -256,6 +259,9 @@ func (w *Workspace) linkTmp(t *tmpFile, rel string, attr POSIXAttr) error {
 	parent, name := splitParent(rel)
 	w.setAlt(parent, name, leaf)
 	w.addDirNameLocked(parent, name, leaf)
+	if onRenamed != nil {
+		onRenamed()
+	}
 	return nil
 }
 
@@ -284,21 +290,16 @@ func (i *inode) releaseTmp() {
 	if t == nil {
 		return
 	}
+	i.fs.ancestryMu.Lock()
 	i.tmp = nil
 	i.tmpNamed.Store(false)
+	i.fs.ancestryMu.Unlock()
 	if t.named() {
 		if !i.fs.preserveSavedTmp && i.fs.ws != nil {
 			i.fs.ws.removeTmp(t)
 		}
 		t.parent.decRefLocked()
 	}
-}
-
-// tmpOf returns the temporary file state of d, or nil.
-func (d *dentry) tmpOf() *tmpFile {
-	d.fs.mu.Lock()
-	defer d.fs.mu.Unlock()
-	return d.inode.tmp
 }
 
 // newTmpDentryLocked returns a dentry without a parent for the unnamed file
@@ -308,14 +309,18 @@ func (d *dentry) tmpOf() *tmpFile {
 // name.
 func (fs *filesystem) newTmpDentryLocked(e entry, t *tmpFile) *dentry {
 	ino := fs.inodeForLocked(e, ".", true)
+	fs.ancestryMu.Lock()
 	ino.tmp = t
 	ino.tmpNamed.Store(t.named())
 	ino.unlinked.Store(true)
+	fs.ancestryMu.Unlock()
 	if t.named() {
 		t.parent.refs.Add(1)
 	}
 	d := fs.newDentryLocked(nil, "", joinRelPath(".", "O_TMPFILE"), ino)
+	fs.ancestryMu.Lock()
 	d.dead = true
+	fs.ancestryMu.Unlock()
 	return d
 }
 
@@ -387,25 +392,31 @@ func (fs *filesystem) linkTmpLocked(creds *auth.Credentials, src, parent *dentry
 	if err := vfs.MayLink(creds, linux.FileMode(e.attr.Mode), nil, auth.KUID(e.attr.UID), auth.KGID(e.attr.GID)); err != nil {
 		return err
 	}
-	if err := fs.ws.linkTmp(t, rel, e.attr); err != nil {
+	var curPerm uint32
+	onRenamed := func() {
+		ino.attrMu.Lock()
+		fs.ancestryMu.Lock()
+		ino.tmp = nil
+		ino.tmpNamed.Store(false)
+		ino.savedTmpRel = ""
+		ino.unlinked.Store(false)
+		src.parent, src.name, src.relPath = parent, name, rel
+		src.dead = false
+		if !slices.Contains(ino.dentries, src) {
+			ino.dentries = append(ino.dentries, src)
+		}
+		fs.ancestryMu.Unlock()
+		curPerm = ino.cur.attr.Mode & 0o7777
+		ino.attrMu.Unlock()
+	}
+	if err := fs.ws.linkTmp(t, rel, e.attr, onRenamed); err != nil {
 		return translateHostError(err)
 	}
-	ino.tmp = nil
-	ino.attrMu.Lock()
-	ino.tmpNamed.Store(false)
-	curPerm := ino.cur.attr.Mode & 0o7777
-	ino.attrMu.Unlock()
 	if fs.ws.permMode == PermHost && curPerm != e.attr.Mode&0o7777 {
 		_ = fs.ws.setAttr(rel, &curPerm, nil, nil)
 	}
-	ino.savedTmpRel = ""
 	t.parent.decRefLocked()
-	ino.unlinked.Store(false)
 	ino.invalidateMeta()
-	fs.ancestryMu.Lock()
-	src.parent, src.name, src.relPath = parent, name, rel
-	src.dead = false
-	fs.ancestryMu.Unlock()
 	if parent.children == nil {
 		parent.children = make(map[string]*dentry)
 	}

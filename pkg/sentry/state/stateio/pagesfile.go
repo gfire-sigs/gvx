@@ -58,7 +58,8 @@ func NewPagesFileFDReaderDefault(fd int32, cpus int) *FDReader {
 }
 
 // NewPagesFileFDWriter returns a FDWriter that writes a pages file to the
-// given host file descriptor. It takes ownership of the file descriptor.
+// given host file descriptor. It takes ownership of the file descriptor. See
+// NewFDWriter for preconditions on the file descriptor.
 //
 // Preconditions:
 // - hostarch.PageSize <= maxWriteBytes <= linux.MAX_RW_COUNT.
@@ -71,7 +72,8 @@ func NewPagesFileFDWriter(fd int32, maxWriteBytes uint64, maxParallel int) *FDWr
 
 // NewPagesFileFDWriterDefault returns a FDWriter that writes to the given host
 // file descriptor, using defaults for MaxWriteBytes and MaxParallel. It takes
-// ownership of the file descriptor.
+// ownership of the file descriptor. See NewFDWriter for preconditions on the
+// file descriptor.
 func NewPagesFileFDWriterDefault(fd int32) *FDWriter {
 	return NewPagesFileFDWriter(fd, pagesFileFDDefaultMaxWriteBytes, pagesFileFDDefaultMaxWrites)
 }

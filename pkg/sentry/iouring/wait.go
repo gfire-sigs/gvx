@@ -186,7 +186,7 @@ func (r *Ring) Wait(t *kernel.Task, w WaitSpec) error {
 		// is visible in the CQ ring.
 		r.mu.Lock()
 		flushed = r.flushOverflowLocked()
-		hasAny := r.cqAvailableLocked() > 0
+		hasAny := r.cqAvailableLocked() > 0 || r.cqTimeouts != startTimeouts
 		r.mu.Unlock()
 		if flushed > 0 {
 			r.registry.releaseInflight(flushed)

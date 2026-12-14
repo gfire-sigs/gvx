@@ -189,6 +189,33 @@ func (s *Sandbox) handleUnpause(ctx context.Context, stream *control.Stream) err
 	return stream.Reply(map[string]string{"state": "running"})
 }
 
+func (s *Sandbox) sendInitialStopSignal(sig linux.Signal, sigName string, timeout time.Duration) (*kernel.Kernel, <-chan struct{}, bool, error) {
+	s.opMu.RLock()
+	defer s.opMu.RUnlock()
+	k, tg, err := s.activeKernelNow()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	s.mu.Lock()
+	doneCh := s.runDone
+	s.mu.Unlock()
+
+	// Unpause first so PID 1 receives the stop signal.
+	s.unpauseForShutdown(k)
+
+	if err := k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(sig)}); err != nil {
+		return nil, nil, false, control.NewErrorf(control.CodeInternal, "deliver %s: %v", sigName, err)
+	}
+	if sig == linux.SIGKILL {
+		return k, doneCh, true, nil
+	}
+	if timeout == 0 {
+		_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+		return k, doneCh, true, nil
+	}
+	return k, doneCh, false, nil
+}
+
 func (s *Sandbox) handleStop(ctx context.Context, stream *control.Stream, raw json.RawMessage) error {
 	var req control.StopRequest
 	if err := decodeParams(raw, &req); err != nil {
@@ -210,28 +237,16 @@ func (s *Sandbox) handleStop(ctx context.Context, stream *control.Stream, raw js
 		timeout = time.Duration(*req.TimeoutMS) * time.Millisecond
 	}
 
-	k, tg, err := s.activeKernelChecked(ctx)
+	if _, _, err := s.activeKernelChecked(ctx); err != nil {
+		return err
+	}
+
+	k, doneCh, killedNow, err := s.sendInitialStopSignal(sig, sigName, timeout)
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	dog := s.activeWatchdog
-	doneCh := s.runDone
-	s.mu.Unlock()
-
-	// Unpause first so PID 1 can receive and handle the stop signal.
-	s.unpauseForShutdown(k, dog)
-
-	if err := k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(sig)}); err != nil {
-		return control.NewErrorf(control.CodeInternal, "deliver %s: %v", sigName, err)
-	}
 	s.emitEvent("lifecycle", "stop", map[string]string{"signal": sigName})
-
-	if sig == linux.SIGKILL {
-		return stream.Reply(control.StopResponse{Signaled: sigName, Killed: true})
-	}
-	if timeout == 0 {
-		_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+	if killedNow {
 		return stream.Reply(control.StopResponse{Signaled: sigName, Killed: true})
 	}
 
@@ -243,7 +258,12 @@ func (s *Sandbox) handleStop(ctx context.Context, stream *control.Stream, raw js
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		_ = k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+		s.opMu.RLock()
+		if liveK, liveTG, err := s.activeKernelNow(); err == nil && liveK == k {
+			s.unpauseForShutdown(liveK)
+			_ = liveK.SendExternalSignalThreadGroup(liveTG, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
+		}
+		s.opMu.RUnlock()
 		return stream.Reply(control.StopResponse{Signaled: sigName, Killed: true})
 	}
 }
@@ -279,7 +299,7 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 	err := s.checkpointStreamRun(ctx, CheckpointOptions{
 		LeaveRunning: req.LeaveRunning,
 		Force:        req.Force,
-	}, func(manifestBytes, stateBytes, pagesMetaBytes, pagesBytes []byte) error {
+	}, func(manifestBytes []byte, state, pagesMeta, pages *chunkFile) error {
 		if s.streamAbort.Load() {
 			return ErrSandboxClosing
 		}
@@ -294,10 +314,19 @@ func (s *Sandbox) handleCheckpointStream(ctx context.Context, stream *control.St
 			return err
 		}
 		w := stream.ChannelWriter(ctx, control.ChannelGeneric, req.Compress)
-		if err := writeCheckpointTar(w, &s.streamAbort, manifestBytes, stateBytes, pagesMetaBytes, pagesBytes); err != nil {
+		if err := writeCheckpointTar(w, &s.streamAbort, manifestBytes, state, pagesMeta, pages); err != nil {
 			return err
 		}
-		return w.Close()
+		if err := w.Close(); err != nil {
+			if s.streamAbort.Load() {
+				return ErrSandboxClosing
+			}
+			// Every tar entry and the EOF trailer already crossed the wire. A
+			// tar client can close its socket at tar EOF before FlagEndStream.
+			// Treat the delivered bundle as complete so the sandbox exits 0.
+			return nil
+		}
+		return nil
 	})
 	return mapControlErr(err)
 }
@@ -315,19 +344,16 @@ func (s *Sandbox) handleResourceUpdate(ctx context.Context, stream *control.Stre
 }
 
 func (s *Sandbox) updateResources(ctx context.Context, req control.ResourceUpdateRequest) (control.ResourceSnapshot, error) {
-	k, _, err := s.activeKernelChecked(ctx)
+	if _, _, err := s.activeKernelChecked(ctx); err != nil {
+		return control.ResourceSnapshot{}, err
+	}
+	s.opMu.RLock()
+	defer s.opMu.RUnlock()
+	k, _, err := s.activeKernelNow()
 	if err != nil {
 		return control.ResourceSnapshot{}, err
 	}
 	updateQoS := req.NetTXBPS != nil || req.NetRXBPS != nil
-	if updateQoS {
-		s.opMu.RLock()
-		defer s.opMu.RUnlock()
-		k, _, err = s.activeKernelNow()
-		if err != nil {
-			return control.ResourceSnapshot{}, err
-		}
-	}
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
 	if err := s.applyResourceUpdate(k, req, updateQoS); err != nil {
@@ -336,7 +362,7 @@ func (s *Sandbox) updateResources(ctx context.Context, req control.ResourceUpdat
 	return s.snapshotResources(k), nil
 }
 
-// applyResourceUpdate requires resourceMu and, for QoS, a read lock on opMu.
+// applyResourceUpdate requires opMu.RLock and resourceMu.Lock.
 func (s *Sandbox) applyResourceUpdate(k *kernel.Kernel, req control.ResourceUpdateRequest, updateQoS bool) error {
 	caps := s.ControlCapabilities()
 	hasCap := func(c string) bool { return slices.Contains(caps, c) }
@@ -557,7 +583,7 @@ func (s *Sandbox) applyResourceUpdate(k *kernel.Kernel, req control.ResourceUpda
 		attrs["tuning_keys"] = strconv.Itoa(len(req.Tuning))
 	}
 	if updateQoS {
-		s.setNATBandwidth(rates)
+		s.bandwidth.SetRates(rates)
 		if req.NetTXBPS != nil {
 			attrs["net_tx_bps"] = strconv.FormatUint(rates.TXBPS, 10)
 		}

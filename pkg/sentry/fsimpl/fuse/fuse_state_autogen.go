@@ -95,7 +95,7 @@ func (conn *connection) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(32, &conn.noAccess)
 	stateSinkObject.Save(33, &conn.noFlush)
 	stateSinkObject.SaveBool(34, &conn.noOpen)
-	stateSinkObject.SaveBool(35, &conn.noCreate)
+	stateSinkObject.Save(35, &conn.noCreate)
 	stateSinkObject.SaveValue(3, initializedChanValue)
 	stateSinkObject.SaveValue(5, fullQueueChValue)
 }
@@ -135,7 +135,7 @@ func (conn *connection) StateLoad(ctx context.Context, stateSourceObject state.S
 	stateSourceObject.Load(32, &conn.noAccess)
 	stateSourceObject.Load(33, &conn.noFlush)
 	stateSourceObject.LoadBool(34, &conn.noOpen)
-	stateSourceObject.LoadBool(35, &conn.noCreate)
+	stateSourceObject.Load(35, &conn.noCreate)
 	stateSourceObject.LoadValueTo(3, (*bool)(nil), conn)
 	stateSourceObject.LoadValueTo(5, (*int)(nil), conn)
 	stateSourceObject.AfterLoadTo(conn)
@@ -489,6 +489,7 @@ func (i *inode) StateFields() []string {
 		"blocks",
 		"nlink",
 		"blockSize",
+		"rdev",
 	}
 }
 
@@ -525,6 +526,7 @@ func (i *inode) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(25, &i.blocks)
 	stateSinkObject.Save(26, &i.nlink)
 	stateSinkObject.Save(27, &i.blockSize)
+	stateSinkObject.Save(28, &i.rdev)
 }
 
 func (i *inode) afterLoad(context.Context) {}
@@ -559,6 +561,7 @@ func (i *inode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(25, &i.blocks)
 	stateSourceObject.Load(26, &i.nlink)
 	stateSourceObject.Load(27, &i.blockSize)
+	stateSourceObject.Load(28, &i.rdev)
 }
 
 func (l *landlockKey) StateTypeName() string {
@@ -626,8 +629,6 @@ func (fd *regularFileFD) StateFields() []string {
 	return []string{
 		"fileDescription",
 		"off",
-		"mappings",
-		"data",
 	}
 }
 
@@ -638,8 +639,6 @@ func (fd *regularFileFD) StateSave(stateSinkObject state.Sink) {
 	fd.beforeSave()
 	stateSinkObject.Save(0, &fd.fileDescription)
 	stateSinkObject.SaveInt64(1, &fd.off)
-	stateSinkObject.Save(2, &fd.mappings)
-	stateSinkObject.Save(3, &fd.data)
 }
 
 func (fd *regularFileFD) afterLoad(context.Context) {}
@@ -648,8 +647,6 @@ func (fd *regularFileFD) afterLoad(context.Context) {}
 func (fd *regularFileFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &fd.fileDescription)
 	stateSourceObject.LoadInt64(1, &fd.off)
-	stateSourceObject.Load(2, &fd.mappings)
-	stateSourceObject.Load(3, &fd.data)
 }
 
 func (l *requestList) StateTypeName() string {

@@ -138,7 +138,7 @@ func listNames(t testing.TB, ws *Workspace, rel string) []string {
 		t.Fatalf("listDir(%s): %v", rel, err)
 	}
 	var names []string
-	for _, e := range entries {
+	for _, e := range entries.entries {
 		names = append(names, e.name)
 	}
 	return names

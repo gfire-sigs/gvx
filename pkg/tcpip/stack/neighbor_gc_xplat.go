@@ -328,7 +328,7 @@ func (t *neighborTable) forcedGCLocked(clock tcpip.Clock, maxClean int64) int {
 
 // isMulticastNeighbor reports whether addr is a multicast IP address.
 func isMulticastNeighbor(addr tcpip.Address) bool {
-	if addr.Len() == header.IPv4AddressSize {
+	if addr.Is4() {
 		return header.IsV4MulticastAddress(addr)
 	}
 	return header.IsV6MulticastAddress(addr)

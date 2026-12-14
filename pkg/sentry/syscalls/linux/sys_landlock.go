@@ -31,8 +31,9 @@ const (
 
 	// landlockErrata is the errata bitmask that landlock_create_ruleset(2)
 	// reports for LANDLOCK_CREATE_RULESET_ERRATA. Bit N-1 stands for erratum
-	// N. Only erratum 3, the handling of disconnected directories, applies.
-	landlockErrata = 1 << (3 - 1)
+	// N. Erratum 3, the handling of disconnected directories, and erratum 4,
+	// the creation of whiteouts, apply.
+	landlockErrata = 1<<(3-1) | 1<<(4-1)
 
 	// landlockRulesetAttrMinSize is the size of struct landlock_ruleset_attr
 	// in Landlock ABI version 1: a single u64, handled_access_fs.

@@ -325,15 +325,12 @@ func TestSymlinkContainedWorksUnderHostLockdown(t *testing.T) {
 	}
 
 	wsDir := t.TempDir()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	cmd := exec.Command(exe, "-test.v", "-test.run=^TestSymlinkContainedWorksUnderHostLockdown$")
-	cmd.Env = append(os.Environ(),
+	exe, env := testHelperBinary(t,
 		symlinkLockdownChildEnv+"=1",
 		symlinkLockdownWSEnv+"="+wsDir,
 	)
+	cmd := exec.Command(exe, "-test.v", "-test.run=^TestSymlinkContainedWorksUnderHostLockdown$")
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("locked child failed: %v\n%s", err, out)
@@ -634,16 +631,13 @@ func TestSymlinkHostWorksUnderHostLockdown(t *testing.T) {
 	if err := os.Symlink("../../outside", filepath.Join(wsDir, "up_link")); err != nil {
 		t.Fatal(err)
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	cmd := exec.Command(exe, "-test.v", "-test.run=^TestSymlinkHostWorksUnderHostLockdown$")
-	cmd.Env = append(os.Environ(),
+	exe, env := testHelperBinary(t,
 		symlinkHostLockdownChildEnv+"=1",
 		symlinkLockdownWSEnv+"="+wsDir,
 		symlinkHostPermWSEnv+"="+permDir,
 	)
+	cmd := exec.Command(exe, "-test.v", "-test.run=^TestSymlinkHostWorksUnderHostLockdown$")
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("locked child failed: %v\n%s", err, out)

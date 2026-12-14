@@ -106,6 +106,16 @@ type lisafsInode struct {
 //
 // newLisafsDentry takes ownership of ino.
 func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*dentry, error) {
+	return fs.newLisafsDentryImpl(ctx, ino, nil /* endpoint */)
+}
+
+// newLisafsDentryForBoundSocket creates a lisafs dentry for a newly bound socket.
+func (fs *filesystem) newLisafsDentryForBoundSocket(ctx context.Context, ino *lisafs.Inode, endpoint transport.BoundEndpoint) (*dentry, error) {
+	return fs.newLisafsDentryImpl(ctx, ino, endpoint)
+}
+
+// newLisafsDentryImpl creates a lisafs dentry and takes ownership of ino.
+func (fs *filesystem) newLisafsDentryImpl(ctx context.Context, ino *lisafs.Inode, endpoint transport.BoundEndpoint) (*dentry, error) {
 	if ino.Stat.Mask&linux.STATX_TYPE == 0 {
 		ctx.Warningf("can't create gofer.inode without file type")
 		fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
@@ -114,6 +124,10 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 	fileType := uint32(ino.Stat.Mode) & linux.FileTypeMask
 	if fileType == linux.ModeRegular && ino.Stat.Mask&linux.STATX_SIZE == 0 {
 		ctx.Warningf("can't create regular file gofer.dentry without file size")
+		fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
+		return nil, linuxerr.EIO
+	}
+	if endpoint != nil && fileType != linux.ModeSocket {
 		fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
 		return nil, linuxerr.EIO
 	}
@@ -137,8 +151,11 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 	// This also avoids a correctness issue when a directory is bind-mounted on the host:
 	// different paths (e.g., /mnt/ and /mnt/a/b/c if /mnt/a/b/c is a bind mount of /mnt/)
 	// can return the same device ID and inode number from a stat call.
-	var cacheHit bool
-	temp.d.inode = fs.getOrCreateInode(inoKey, fileType, isDir, /* dontCache */
+	var (
+		cacheHit    bool
+		hasEndpoint bool
+	)
+	temp.d.inode, hasEndpoint = fs.getOrCreateInode(inoKey, fileType, isDir /* dontCache */, endpoint,
 		func() {
 			cacheHit = true
 			fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
@@ -159,6 +176,7 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 					readFD:    atomicbitops.FromInt32(-1),
 					writeFD:   atomicbitops.FromInt32(-1),
 					mmapFD:    atomicbitops.FromInt32(-1),
+					endpoint:  endpoint,
 				},
 				controlFD: fs.client.NewFD(ino.ControlFD),
 			}
@@ -215,11 +233,9 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 	}
 
 	temp.d.init()
-	// If this dentry adopted a cached inode that already carries a bound-socket
-	// endpoint (a hard link to, or re-walk of, an existing bound socket), hold
-	// the extra reference that dentry.refs keeps for endpoint-bearing dentries.
-	// The bind path takes this reference itself, over a fresh inode.
-	if temp.d.inode.endpoint != nil {
+	// Pin bound socket dentries so cache eviction does not drop inode.endpoint.
+	if hasEndpoint {
+		temp.d.hasEndpointRef = true
 		temp.d.IncRef()
 	}
 	fs.syncMu.Lock()
@@ -505,23 +521,29 @@ func (i *lisafsInode) mknod(ctx context.Context, name string, creds *auth.Creden
 	if err != nil {
 		return nil, err
 	}
-	hbep := opts.Endpoint.(transport.HostBoundEndpoint)
-	if err := hbep.SetBoundSocketFD(ctx, boundSocketFD); err != nil {
+	// Do not unlink name if BindAt returned a non socket entry.
+	if childInode.Stat.Mask&linux.STATX_TYPE == 0 || uint32(childInode.Stat.Mode)&linux.FileTypeMask != linux.ModeSocket {
+		i.fs.client.CloseFD(ctx, childInode.ControlFD, false /* flush */)
+		boundSocketFD.Close(ctx)
+		return nil, linuxerr.EIO
+	}
+	cleanupSocket := func() {
 		if err := i.controlFD.UnlinkAt(ctx, name, 0 /* flags */); err != nil {
 			log.Warningf("failed to clean up socket which was created by BindAt RPC: %v", err)
 		}
+	}
+	hbep := opts.Endpoint.(transport.HostBoundEndpoint)
+	if err := hbep.SetBoundSocketFD(ctx, boundSocketFD); err != nil {
+		cleanupSocket()
 		i.fs.client.CloseFD(ctx, childInode.ControlFD, false /* flush */)
 		return nil, err
 	}
-	child, err := i.newChildDentry(ctx, &childInode, name)
+	child, err := i.fs.newLisafsDentryForBoundSocket(ctx, &childInode, opts.Endpoint)
 	if err != nil {
+		cleanupSocket()
 		hbep.ResetBoundSocketFD(ctx)
 		return nil, err
 	}
-	// Set the endpoint on the newly created child dentry, and take the
-	// corresponding extra dentry reference.
-	child.inode.endpoint = opts.Endpoint
-	child.IncRef()
 	return child, nil
 }
 
@@ -744,6 +766,7 @@ func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, st
 
 		// Note that synthetic dentries will always fail this comparison check.
 		if !found ||
+			d.inode.superseded.Load() ||
 			d.inode.inoKey != inoKeyFromStatx(&stats[i]) ||
 			(stats[i].Mask&linux.STATX_TYPE != 0 && uint32(stats[i].Mode&linux.FileTypeMask) != d.inode.fileType()) {
 			d.inode.metadataMu.Unlock()

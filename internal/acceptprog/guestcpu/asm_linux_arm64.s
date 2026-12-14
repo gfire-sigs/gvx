@@ -313,7 +313,10 @@ nocapture:
 	EDIT_FRAME
 noedit:
 	CMP   $11, R11 // SIGSEGV
+	BEQ   faultsig
+	CMP   $7, R11 // SIGBUS
 	BNE   trash
+faultsig:
 	TST   $const_ModeSkipFault, R12
 	BEQ   fixpage
 	MOVD  $·sigCount(SB), R3

@@ -468,6 +468,7 @@ func (c *Cache) FlushAndDropLocked() error {
 // +checklocks:c.DataMu
 func (c *Cache) RearmMappedLocked(b CacheBackend) error {
 	c.Init(b)
+	c.RecountWritableLocked()
 	if c.Mappings.IsEmpty() {
 		return nil
 	}
@@ -664,6 +665,49 @@ func (c *Cache) ChunkLocked(idx uint64) (*Chunk, error) {
 	return ch, nil
 }
 
+// writablePages returns the page count represented by ar so WritableMaps stays
+// conserved when mm splits or merges VMAs without calling AddMapping.
+func writablePages(ar hostarch.AddrRange) int {
+	n := ar.Length()
+	if n == 0 {
+		return 0
+	}
+	pages := int(n >> hostarch.PageShift)
+	if pages == 0 {
+		return 1
+	}
+	return pages
+}
+
+// RecountWritableLocked recomputes WritableMaps from c.Mappings so restored
+// checkpoints always use the page-counted invariant.
+//
+// +checklocks:c.MapsMu
+// +checklocks:c.DataMu
+func (c *Cache) RecountWritableLocked() {
+	total := 0
+	for seg := c.Mappings.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		for m := range seg.Value() {
+			if m.Writable {
+				total += writablePages(m.AddrRange)
+			}
+		}
+	}
+	c.WritableMaps = total
+}
+
+// AddMappingLocked inserts a mapping and updates WritableMaps while the caller
+// already holds MapsMu and DataMu.
+//
+// +checklocks:c.MapsMu
+// +checklocks:c.DataMu
+func (c *Cache) AddMappingLocked(ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
+	c.Mappings.AddMapping(ms, ar, offset, writable)
+	if writable {
+		c.WritableMaps += writablePages(ar)
+	}
+}
+
 // AddMapping implements memmap.Mappable.AddMapping.
 func (c *Cache) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
 	c.MapsMu.Lock()
@@ -673,10 +717,7 @@ func (c *Cache) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hosta
 	if err := c.backend.PrepareAddMappingLocked(); err != nil {
 		return c.backend.TranslateError(err)
 	}
-	c.Mappings.AddMapping(ms, ar, offset, writable)
-	if writable {
-		c.WritableMaps++
-	}
+	c.AddMappingLocked(ms, ar, offset, writable)
 	return nil
 }
 
@@ -687,8 +728,8 @@ func (c *Cache) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar ho
 	c.Mappings.RemoveMapping(ms, ar, offset, writable)
 	c.DataMu.Lock()
 	defer c.DataMu.Unlock()
-	if writable && c.WritableMaps > 0 {
-		c.WritableMaps--
+	if writable {
+		c.WritableMaps = max(c.WritableMaps-writablePages(ar), 0)
 	}
 	if err := c.backend.FlushLocked(0, math.MaxUint64); err != nil {
 		c.WBErr = errors.Join(c.WBErr, err)

@@ -421,3 +421,11 @@ func TestIOUringRPCFSMultiChunkWriteStopsAtChunkBoundary(t *testing.T) {
 		t.Fatalf("host file holds %d bytes, want exactly the first %d-byte chunk", len(raw), chunk)
 	}
 }
+
+// bufWriteCloser collects an in-memory checkpoint stream for the io_uring
+// checkpoint tests.
+type bufWriteCloser struct {
+	bytes.Buffer
+}
+
+func (*bufWriteCloser) Close() error { return nil }

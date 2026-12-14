@@ -288,9 +288,10 @@ func TestAuditJournalRevokeProtectsReusedBlocks(t *testing.T) {
 	}
 }
 
-// TestAuditJournalOrderedDataBarrier counts host flush calls. A commit that
-// allocates a block flushes the file data first, so it needs two flushes. A
-// commit that only overwrites needs one.
+// TestAuditJournalOrderedDataBarrier counts host flush and barrier calls. A
+// commit that allocates a block puts a barrier behind the file data first, so
+// it needs one barrier and one flush. A commit that only overwrites needs one
+// flush and no barrier.
 func TestAuditJournalOrderedDataBarrier(t *testing.T) {
 	d := newAuDrv(t)
 	d.create("/db", 1<<20)
@@ -306,14 +307,20 @@ func TestAuditJournalOrderedDataBarrier(t *testing.T) {
 	if got := d.f.syncsSince(mark); got != 1 {
 		t.Errorf("an overwrite and its fsync made %d host flush calls, want 1", got)
 	}
+	if got := d.f.barriersSince(mark); got != 0 {
+		t.Errorf("an overwrite and its fsync made %d host barrier calls, want 0", got)
+	}
 
 	mark = d.f.mark()
 	d.e.pwrite(fd, auFill(1, 1<<20, 4096), 1<<20)
 	if err := fd.Sync(d.e.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := d.f.syncsSince(mark); got != 2 {
-		t.Errorf("an append and its fsync made %d host flush calls, want 2", got)
+	if got := d.f.syncsSince(mark); got != 1 {
+		t.Errorf("an append and its fsync made %d host flush calls, want 1", got)
+	}
+	if got := d.f.barriersSince(mark); got != 1 {
+		t.Errorf("an append and its fsync made %d host barrier calls, want 1", got)
 	}
 }
 

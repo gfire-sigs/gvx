@@ -13,8 +13,6 @@
 // limitations under the License.
 
 // Package aio provides asynchronous I/O on host file descriptors.
-//
-// +checkalignedignore
 package aio
 
 import (
@@ -104,12 +102,24 @@ type GoQueue struct {
 	shutdown    chan struct{}
 	workers     sync.WaitGroup
 	extraProcs  int
+	limit       chan struct{}
 }
 
 // NewGoQueue returns a new GoQueue with the given capacity.
 // Workers share the existing GOMAXPROCS budget.
 func NewGoQueue(cap int) *GoQueue {
-	return newGoQueue(cap, cap, 0 /* extraProcs */)
+	return newGoQueue(cap, cap, 0 /* extraProcs */, nil /* limit */)
+}
+
+// NewLimitedGoQueue returns a new GoQueue with the given capacity. All GoQueues
+// created with the same limit execute at most cap(limit) operations at a time,
+// in total. Workers share the existing GOMAXPROCS budget.
+//
+// Preconditions:
+// - cap(limit) > 0.
+// - Callers never close, send to, or receive from limit.
+func NewLimitedGoQueue(capacity int, limit chan struct{}) *GoQueue {
+	return newGoQueue(capacity, capacity, 0 /* extraProcs */, limit)
 }
 
 // NewSerialGoQueue returns a new GoQueue with the given capacity that executes
@@ -119,16 +129,21 @@ func NewGoQueue(cap int) *GoQueue {
 // consume the caller's GOMAXPROCS
 // budget.
 func NewSerialGoQueue(cap int) *GoQueue {
-	return newGoQueue(cap, 1 /* workers */, 1 /* extraProcs */)
+	return newGoQueue(cap, 1 /* workers */, 1 /* extraProcs */, nil /* limit */)
 }
 
 // newGoQueue starts workers to service a queue with the given capacity.
-func newGoQueue(cap, workers, extraProcs int) *GoQueue {
+func newGoQueue(capacity, workers, extraProcs int, limit chan struct{}) *GoQueue {
+	if limit != nil {
+		// Additional workers could only wait for limit.
+		workers = min(workers, cap(limit))
+	}
 	q := &GoQueue{
-		requests:    make(chan Request, cap),
-		completions: make(chan Completion, cap),
+		requests:    make(chan Request, capacity),
+		completions: make(chan Completion, capacity),
 		shutdown:    make(chan struct{}),
 		extraProcs:  extraProcs,
+		limit:       limit,
 	}
 	q.workers.Add(workers)
 	for range workers {
@@ -147,6 +162,13 @@ func (q *GoQueue) workerMain() {
 		case <-q.shutdown:
 			return
 		case r := <-q.requests:
+			if q.limit != nil {
+				select {
+				case <-q.shutdown:
+					return
+				case q.limit <- struct{}{}:
+				}
+			}
 			var sysno uintptr
 			switch r.Op {
 			case OpRead:
@@ -167,6 +189,9 @@ func (q *GoQueue) workerMain() {
 			}
 			if e != 0 {
 				c.Result = -int64(e)
+			}
+			if q.limit != nil {
+				<-q.limit
 			}
 			q.completions <- c
 		}

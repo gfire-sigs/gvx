@@ -227,10 +227,7 @@ func (d *DirtyMemoryStats) Copy() (dirty, writeback uint64) {
 //
 // N.B. Please keep the struct in sync with the API. Notably, changes to this
 // struct requires a version bump and addition of compatibility logic in the
-// control server. As a special-case, adding fields without re-ordering existing
-// ones do not require a version bump because the mapped page we use is
-// initially zeroed. Any added field will be ignored by an older API and will be
-// zero if read by a newer API.
+// control server.
 type RTMemoryStats struct {
 	RTMapped atomicbitops.Uint64
 }
@@ -267,13 +264,16 @@ func Init() error {
 	initOnce.Do(func() {
 		initErr = func() error {
 			const name = "memory-usage"
-			fd, err := memutil.CreateMemFD(name, 0)
+			fd, err := memutil.CreateMemFD(name, unix.MFD_ALLOW_SEALING)
 			if err != nil {
 				return fmt.Errorf("error creating usage file: %v", err)
 			}
 			file := os.NewFile(uintptr(fd), name)
 			if err := file.Truncate(int64(RTMemoryStatsSize)); err != nil {
 				return fmt.Errorf("error truncating usage file: %v", err)
+			}
+			if _, err := unix.FcntlInt(file.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_SHRINK|unix.F_SEAL_SEAL); err != nil {
+				return fmt.Errorf("cannot seal usage file: %w", err)
 			}
 			// Note: We rely on the returned page being initially zeroed. This will
 			// always be the case for a newly mapped page from /dev/shm. If we obtain

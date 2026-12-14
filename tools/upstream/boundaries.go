@@ -43,9 +43,10 @@ type BoundaryConfig struct {
 
 // BoundaryReport summarizes discovered Tier 1 and Tier 2 packages and verified files.
 type BoundaryReport struct {
-	Tier1Packages []string
-	Tier2Packages []string
-	VerifiedFiles int
+	Tier1Packages  []string
+	Tier2Packages  []string
+	VerifiedFiles  int
+	SubmoduleFiles map[string]int
 }
 
 // allTargets lists the five supported target OS and architecture pairs.
@@ -191,7 +192,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:               "pkg/rungvx",
 		tier:              Tier1Additive,
-		allowed:           []string{"pkg/gvx", "pkg/gvx/control", "pkg/oci", "gopkg.in/yaml.v3"},
+		allowed:           []string{"pkg/gvx", "pkg/gvx/control", "pkg/oci", "internal/kvspec", "gopkg.in/yaml.v3"},
 		forbidden:         []string{pkgSentryAll, "pkg/gvx/exttest", "pkg/hostlockdown/*", "pkg/netbackend/*", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*", "cmd/*", "ext/*"},
 		forbiddenLiterals: []string{winHvDLL},
 	},
@@ -199,15 +200,40 @@ var boundaryRules = []importRule{
 		pkg:           "ext",
 		tier:          Tier1Additive,
 		subtree:       true,
-		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/gvx/exttest", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem"},
+		skipTrees:     []string{"ext/extensions/gpu/virtgpu", "ext/extensions/nvproxy"},
+		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem", "pkg/fd", xSysUnix},
+		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+		forbiddenProd: []string{"pkg/gvx/exttest", "ext/extensions/gpu/client/gpurendertest"},
+	},
+	{
+		// The nvproxy extension registers the vendored nvproxy device driver
+		// and selects its ABI and capabilities, so it imports that driver,
+		// its configuration package and the NVIDIA ABI definitions.
+		pkg:           "ext/extensions/nvproxy",
+		tier:          Tier1Additive,
+		subtree:       true,
+		allowed:       []string{"pkg/gvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/devices/nvproxy", "pkg/sentry/devices/nvproxy/nvconf", "pkg/abi/nvgpu"},
 		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 		forbiddenProd: []string{"pkg/gvx/exttest"},
 	},
 	{
+		pkg:           "ext/extensions/gpu/virtgpu",
+		tier:          Tier1Additive,
+		subtree:       true,
+		allowed:       []string{"ext/extensions/gpu/gpuproto", "pkg/gvx/shm", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/fsutil", "pkg/sentry/arch", "pkg/sentry/kernel/auth", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/fd", "pkg/hostarch", "pkg/log", "pkg/safemem", "pkg/sync", "pkg/usermem", "pkg/waiter"},
+		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/gvx", "pkg/rungvx/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+		forbiddenProd: []string{"pkg/gvx/exttest", "pkg/sentry/platform/*", "ext/extensions/gpu/client/gpurendertest"},
+	},
+	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
+	},
+	{
+		pkg:       "internal/kvspec",
+		tier:      Tier1Additive,
+		forbidden: []string{"pkg/*", "internal/*", "cmd/*", "ext/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 	},
 	{
 		pkg:       "pkg/gvx/exttest",
@@ -498,6 +524,11 @@ var boundaryRules = []importRule{
 		forbidden: []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "tools/*", "runsc/*", "shim/*"},
 	},
 	{
+		pkg:       "tools/difflint",
+		tier:      Tier1Additive,
+		forbidden: []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+	},
+	{
 		pkg:       "tools/upstream",
 		tier:      Tier1Additive,
 		subtree:   true,
@@ -566,11 +597,6 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
-		pkg:       "pkg/aio",
-		tier:      Tier2Sibling,
-		forbidden: lowLevelTier2Bans,
-	},
-	{
 		pkg:             "pkg/cpuid",
 		tier:            Tier2Sibling,
 		allowed:         []string{xSysWindows, xSysUnix},
@@ -630,6 +656,12 @@ var boundaryRules = []importRule{
 		forbiddenTier2: []string{pkgSentryAll},
 	},
 	{
+		pkg:       "pkg/errors/linuxerr",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux/errno"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
 		pkg:       "pkg/ring0/pagetables",
 		tier:      Tier2Sibling,
 		forbidden: lowLevelTier2Bans,
@@ -687,6 +719,12 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
+		pkg:       "pkg/tcpip/link/tun",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/atomicbitops", "pkg/buffer", "pkg/context", "pkg/errors/linuxerr", "pkg/state", "pkg/tcpip/*", "pkg/waiter"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
 		pkg:       "pkg/tcpip/link/veth",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/state", "pkg/sync", "pkg/tcpip/*"},
@@ -739,6 +777,12 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/devices/nvproxy/nvconf",
 		tier:      Tier2Sibling,
+		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/devices/tundev",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux", "pkg/buffer", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/kernel", "pkg/sentry/vfs", "pkg/tcpip/*", "pkg/usermem"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -819,6 +863,12 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{
+		pkg:       "pkg/sentry/kernel/futex",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/errors/linuxerr", "pkg/hostarch"},
+		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
+	},
+	{
 		pkg:       "pkg/sentry/kernel/shm",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/atomicbitops"},
@@ -868,8 +918,14 @@ var boundaryRules = []importRule{
 		allowed:       []string{"pkg/sentry/platform", "pkg/sentry/platform/hvcommon", "pkg/memutil", "pkg/abi/linux", "golang.org/x/arch/*"},
 		forbidden:     append([]string{"pkg/sentry/kernel/*", "pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf"}, without(tier2UpperBans, "pkg/hostlockdown/*")...),
 		forbiddenProd: []string{"pkg/hostlockdown/*"},
-		// usertrap and rseqarea carry dedicated rules below.
-		skipTrees: []string{"pkg/sentry/platform/systrap/usertrap", "pkg/sentry/platform/systrap/rseqarea"},
+		// stubfilter, usertrap, and rseqarea carry dedicated rules below.
+		skipTrees: []string{"pkg/sentry/platform/systrap/stubfilter", "pkg/sentry/platform/systrap/usertrap", "pkg/sentry/platform/systrap/rseqarea"},
+	},
+	{
+		pkg:       "pkg/sentry/platform/systrap/stubfilter",
+		tier:      Tier2Sibling,
+		allowed:   []string{xSysUnix, "pkg/abi/linux", "pkg/seccomp", "pkg/seccomp/precompiledseccomp"},
+		forbidden: append([]string{"pkg/sentry/kernel/*", "pkg/sentry/vfs/*", "pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf"}, tier2UpperBans...),
 	},
 	{
 		pkg:       "pkg/sentry/platform/systrap/rseqarea",
@@ -882,12 +938,6 @@ var boundaryRules = []importRule{
 		subtree:        true,
 		forbidden:      append([]string{"pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf"}, tier2UpperBans...),
 		forbiddenTier2: []string{"pkg/sentry/kernel/*"},
-	},
-	{
-		pkg:       "pkg/sentry/socket/control",
-		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/sentry/vfs"},
-		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
 		pkg:       "pkg/sentry/socket",
@@ -926,16 +976,26 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
+		pkg:       "pkg/sentry/socket/unix",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/safemem", "pkg/sentry/kernel", "pkg/sentry/ktime", "pkg/sentry/socket", "pkg/sentry/socket/unix/transport", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
+		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/socket/unix/transport",
+		tier:      Tier2Sibling,
+		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
 		pkg:  "pkg/sentry/syscalls/linux",
 		tier: Tier2Sibling,
 		allowed: []string{
-			"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath",
-			"pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch",
-			"pkg/sentry/fsimpl/eventfd", "pkg/sentry/fsimpl/pipefs", "pkg/sentry/iouring", "pkg/sentry/kernel",
-			"pkg/sentry/kernel/auth", "pkg/sentry/kernel/futex", "pkg/sentry/kernel/pipe",
-			"pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/mm",
-			"pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls",
-			"pkg/sentry/usage", "pkg/sentry/vfs", "pkg/syserr", "pkg/usermem", "pkg/waiter",
+			"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch",
+			"pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/fsimpl/eventfd",
+			"pkg/sentry/fsimpl/pipefs", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/kernel/auth",
+			"pkg/sentry/kernel/futex", "pkg/sentry/kernel/pipe", "pkg/sentry/ktime", "pkg/sentry/limits",
+			"pkg/sentry/mm", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls",
+			"pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter",
 		},
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
@@ -1035,9 +1095,10 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/time", "Windows fast-path spin windows read the cycle and performance counters"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/pgalloc", "16 KB host sub-block layer allocates composite pages from pgalloc"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/usage", "pgalloc.AllocOpts for a composite page requires usage.MemoryKind"},
-	{[]string{"pkg/sentry/platform/systrap"}, "pkg/seccomp/precompiledseccomp", "stubfilter_lookup_xplat.go builds Linux arm64 stub seccomp programs"},
+	{[]string{"pkg/sentry/platform/systrap"}, "pkg/seccomp/precompiledseccomp", "stubfilter_lookup_xplat.go compiles Linux stub seccomp programs at runtime"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/rseqarea", "Linux systrap siblings reference rseqarea layout definitions"},
-	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/stubfilter", "Linux arm64 stub seccomp builder imports stubfilter"},
+	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/stubfilter", "Linux stub seccomp builder imports stubfilter"},
+	{[]string{"pkg/sentry/platform/systrap"}, "pkg/hostsyscall", "the mseal probe child makes raw system calls after beforeFork, as forkStub does"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/hostarch", "addrhole_xplat.go returns platform address holes as hostarch.AddrRange"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/errors/linuxerr", "kmsg_xplat.go returns EINVAL for /dev/kmsg writes above 1024 bytes"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/waiter", "kmsg_xplat.go wakes /dev/kmsg and syslog readers via waiter.Queue"},
@@ -1076,6 +1137,9 @@ var boundaryExceptions = []importException{
 	// pkg/tcpip/link/vxlan: the bound on transmit nesting.
 	{[]string{"pkg/tcpip/link/vxlan"}, "pkg/goid", "VXLAN transmit counts its nesting for each goroutine to stop a route loop"},
 
+	// ext/extensions/gpu/virtgpu: EXECBUFFER installs DRM sync_file descriptors into kernel.FDTable.
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/kernel", "EXECBUFFER FENCE_FD_OUT installs sync_file descriptors into kernel.FDTable"},
+
 	// pkg/sentry/iouring: the execution capability of a goroutine.
 	{[]string{"pkg/sentry/iouring"}, "pkg/goid", "reference drops verify that the caller runs on the task or lane worker goroutine it claims"},
 }
@@ -1105,7 +1169,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/rpcfs", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs"}, "pkg/sentry/uniqueid", "vfs.Init in unit tests requires uniqueid.Provider on context"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs"}, "pkg/sentry/kernel/auth", "VFS unit tests pass auth.Credentials to OpenAt and MkdirAt"},
-	{[]string{"pkg/sentry/fsimpl/cgroup2fs"}, "pkg/usermem", "cgroup2fs VFS unit tests read and write controller files via usermem"},
+	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/vfs"}, "pkg/usermem", "VFS unit tests read and write files via usermem"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs", "pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/tmpfs", "VFS unit tests mount tmpfs for a minimal init ELF or propagation mount tree"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/sentry/fsimpl/overlay", "VFS propagation unmount tests mount overlay filesystems on shared peers"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/abi/linux", "VFS propagation unmount tests pass Linux mount propagation flags"},
@@ -1118,7 +1182,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/pgalloc", "unit tests allocate pgalloc.MemoryFile for guest pages"},
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/hostlockdown"}, "pkg/seccomp", "Linux lockdown tests install a seccomp filter via Options.InstallSyscallFilter"},
-	{[]string{"pkg/gvx"}, "pkg/bpf", "Linux seccomp filter tests compile and execute built BPF programs"},
+	{[]string{"pkg/gvx", "pkg/sentry/platform/systrap/stubfilter"}, "pkg/bpf", "Linux seccomp filter tests compile and execute built BPF programs"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/hostlockdown", "Windows lockdown test verifies stub execution after hostlockdown.Apply"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/hostlockdown", "Darwin watcher test verifies hostfs operation after hostlockdown.Apply"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/waiter", "FIFO unit test blocks inside VFS via waiter.Queue"},
@@ -1165,11 +1229,29 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/waiter", "socket and stack tests register readiness waiters"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/abi/linux/errno", "netlink unit tests assert Linux errno constants"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/errors/linuxerr", "netlink unit tests compare linuxerr return values"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/inet", "netlink unit tests exercise NetlinkMcastTable group memberships on a test namespace"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/socket/unix", "netlink unit tests pair endpoints with unix sockets"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/tcpip/transport/tcp", "tools/gostateify"}, "pkg/state", "stateify round-trip unit tests serialize and restore structs with pkg/state"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/sentry/state/stateio", "save and restore unit tests construct stateio async page streams"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/compressio", "save and restore unit tests round-trip streams through compressio"},
 	{[]string{"pkg/gvx"}, "pkg/state", "EROFS restore tests round-trip VFS mounts and open file descriptions"},
+	{[]string{"ext"}, "pkg/gvx/exttest", "tests in ext use shared exttest harness helpers"},
+	{[]string{"ext"}, "pkg/abi/linux/errno", "gpuproto unit tests assert Linux errno values"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "ext/extensions/gpu/client", "integration tests for virtgpu drive the host renderer client"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "ext/extensions/gpu/client/gpurendertest", "integration tests for virtgpu launch the test renderer binary"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, xSysUnix, "Darwin tests for virtgpu allocate host shared-memory descriptors with unix"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/gvx/exttest", "Darwin HVF tests for virtgpu use exttest hypervisor helpers"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/fspath", "VFS unit tests for virtgpu parse virtual paths with fspath.Parse"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/memutil", "blob tests for virtgpu map host shared memory with memutil"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/fsimpl/dev", "VFS fixtures for virtgpu mount devtmpfs for render nodes"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/fsimpl/tmpfs", "VFS fixtures for virtgpu mount tmpfs as the test root"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/ktime", "VFS fixtures for virtgpu supply a synthetic kernel clock"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/limits", "VFS and mm tests for virtgpu attach a limits.LimitSet"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/mm", "blob mm tests for virtgpu map blobs into mm.MemoryManager"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/pgalloc", "blob and VFS tests for virtgpu allocate pgalloc.MemoryFile"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform", "blob tests for virtgpu exercise platform.AddressSpace mappings"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform/hvf", "Darwin HVF tests for virtgpu map shared blobs into HVF"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/uniqueid", "VFS fixtures for virtgpu provide uniqueid.Provider on test contexts"},
 }
 
 func exceptionApplies(ex importException, pkg, imp string) bool {
@@ -1192,12 +1274,20 @@ func (v BoundaryViolation) Unwrap() error { return errForbiddenImport }
 
 // normalizeImport strips module prefixes and maps embedded unix paths to their canonical form.
 func normalizeImport(impPath string) string {
-	trimmed := strings.TrimPrefix(impPath, modulePrefix)
-	trimmed = strings.TrimPrefix(trimmed, legacyModulePrefix)
+	trimmed := normalizeImportRaw(impPath)
 	if trimmed == "internal/xsys/unix" {
 		return "golang.org/x/sys/unix"
 	}
 	return trimmed
+}
+
+func normalizeImportRaw(impPath string) string {
+	trimmed := strings.TrimPrefix(impPath, modulePrefix)
+	return strings.TrimPrefix(trimmed, legacyModulePrefix)
+}
+
+func isIsolatedSubmoduleDir(pkgDir string) bool {
+	return inTree(pkgDir, "ext") || inTree(pkgDir, "tools/shiminterop")
 }
 
 func isStdlibImport(impPath string) bool {
@@ -1237,7 +1327,11 @@ func ruleAppliesToDir(rule importRule, pkgDir string) bool {
 }
 
 func hasCoveringRule(pkgDir string, tier IsolationTier) bool {
-	for _, rule := range boundaryRules {
+	return hasCoveringRuleIn(pkgDir, tier, boundaryRules)
+}
+
+func hasCoveringRuleIn(pkgDir string, tier IsolationTier, rules []importRule) bool {
+	for _, rule := range rules {
 		switch tier {
 		case Tier1Additive:
 			if rule.tier == Tier1Additive && ruleAppliesToDir(rule, pkgDir) {
@@ -1250,6 +1344,21 @@ func hasCoveringRule(pkgDir string, tier IsolationTier) bool {
 		}
 	}
 	return false
+}
+
+func verifySubmoduleCoverage(subPkgs map[string]struct{}, rules []importRule) []error {
+	subDirs := make([]string, 0, len(subPkgs))
+	for dir := range subPkgs {
+		subDirs = append(subDirs, dir)
+	}
+	slices.Sort(subDirs)
+	var errs []error
+	for _, dir := range subDirs {
+		if !hasCoveringRuleIn(dir, Tier1Additive, rules) {
+			errs = append(errs, UncoveredPackageError{Package: dir, Tier: Tier1Additive})
+		}
+	}
+	return errs
 }
 
 func dirNeedsASTBody(pkgDir string) bool {
@@ -1267,6 +1376,9 @@ func verifyGlobalBoundaries(relSlash, pkgDir string, tier IsolationTier, impPath
 		return BoundaryViolation{}, false
 	}
 	imp := normalizeImport(impPath)
+	if isIsolatedSubmoduleDir(pkgDir) {
+		imp = normalizeImportRaw(impPath)
+	}
 	if !inTree(pkgDir, "e2e") && matchImportPattern("e2e/*", imp) {
 		return BoundaryViolation{File: relSlash, Import: impPath, Package: pkgDir, Reason: "package must never import e2e suite"}, true
 	}
@@ -1332,6 +1444,9 @@ func validateOneImport(relSlash, pkgDir string, tier IsolationTier, rule importR
 		return BoundaryViolation{}, false
 	}
 	imp := normalizeImport(impPath)
+	if isIsolatedSubmoduleDir(pkgDir) {
+		imp = normalizeImportRaw(impPath)
+	}
 	if pattern, bad := matchAny(rule.forbidden, imp); bad {
 		if _, exempt := matchAny(rule.forbiddenExcept, imp); !exempt {
 			return BoundaryViolation{File: relSlash, Import: impPath, Package: rule.pkg, Reason: "forbidden by SPEC 2.1 (" + pattern + ")"}, true
@@ -1507,9 +1622,9 @@ func matchesAnyTarget(name string, header []byte) (bool, error) {
 }
 
 type boundaryFileJob struct {
-	abs       string
-	relSlash  string
-	submodule bool
+	abs           string
+	relSlash      string
+	submoduleRoot string
 }
 
 type boundaryFileResult struct {
@@ -1557,7 +1672,7 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 			}
 			if relSlash != "." {
 				if _, statErr := os.Stat(filepath.Join(abs, "go.mod")); statErr == nil {
-					if relSlash == "tools/shiminterop" {
+					if relSlash == "tools/shiminterop" || relSlash == "ext" {
 						return collectSubmoduleJobs(abs, relSlash, &jobs)
 					}
 					return filepath.SkipDir
@@ -1594,6 +1709,7 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 	wg.Wait()
 
 	pkgs := make(map[string]*discoveredPkg)
+	subPkgs := make(map[string]struct{})
 	var errs []error
 	for i, job := range jobs {
 		res := results[i]
@@ -1603,7 +1719,15 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 		for _, v := range res.violations {
 			errs = append(errs, v)
 		}
-		if job.submodule || !res.matchedTarget {
+		if job.submoduleRoot != "" {
+			if report.SubmoduleFiles == nil {
+				report.SubmoduleFiles = make(map[string]int)
+			}
+			report.SubmoduleFiles[job.submoduleRoot]++
+			subPkgs[path.Dir(job.relSlash)] = struct{}{}
+			continue
+		}
+		if !res.matchedTarget {
 			continue
 		}
 		pkgDir := path.Dir(job.relSlash)
@@ -1656,6 +1780,8 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 		}
 	}
 
+	errs = append(errs, verifySubmoduleCoverage(subPkgs, boundaryRules)...)
+
 	return report, errors.Join(errs...)
 }
 
@@ -1665,14 +1791,14 @@ func verifyOneBoundaryJob(fset *token.FileSet, job boundaryFileJob) boundaryFile
 		return boundaryFileResult{err: fmt.Errorf("read %s: %w", job.relSlash, err)}
 	}
 	tier := Tier1Additive
-	if !job.submodule {
+	if job.submoduleRoot == "" {
 		tier = ClassifyFile(job.relSlash)
 	}
 	vs, pkgEnd, err := parseAndAuditSource(fset, job.abs, job.relSlash, tier, src)
 	if err != nil {
 		return boundaryFileResult{err: err}
 	}
-	if job.submodule {
+	if job.submoduleRoot != "" {
 		return boundaryFileResult{violations: vs, tier: tier}
 	}
 	matched, err := matchesAnyTarget(path.Base(job.relSlash), src[:pkgEnd])
@@ -1682,8 +1808,8 @@ func verifyOneBoundaryJob(fset *token.FileSet, job boundaryFileJob) boundaryFile
 	return boundaryFileResult{violations: vs, matchedTarget: matched, tier: tier}
 }
 
-// collectSubmoduleJobs queues Go files inside tools/shiminterop for SPEC 2.1 verification
-// while excluding the isolated module from root-module discovery.
+// collectSubmoduleJobs queues Go files inside audited nested Go modules for
+// SPEC 2.1 verification while excluding them from root-module discovery.
 func collectSubmoduleJobs(subRoot, subRel string, jobs *[]boundaryFileJob) error {
 	err := filepath.WalkDir(subRoot, func(abs string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -1691,7 +1817,7 @@ func collectSubmoduleJobs(subRoot, subRel string, jobs *[]boundaryFileJob) error
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "vendor", "testdata":
+			case ".git", ".agents", "vendor", "third_party", "testdata":
 				return filepath.SkipDir
 			}
 			return nil
@@ -1704,9 +1830,9 @@ func collectSubmoduleJobs(subRoot, subRel string, jobs *[]boundaryFileJob) error
 			return relErr
 		}
 		*jobs = append(*jobs, boundaryFileJob{
-			abs:       abs,
-			relSlash:  subRel + "/" + filepath.ToSlash(rel),
-			submodule: true,
+			abs:           abs,
+			relSlash:      subRel + "/" + filepath.ToSlash(rel),
+			submoduleRoot: subRel,
 		})
 		return nil
 	})

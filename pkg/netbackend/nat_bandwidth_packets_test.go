@@ -74,7 +74,7 @@ func newNATPacketTestStack(t *testing.T, f natPacketFamily, cfg NATConfig) (*sta
 	if err := configureLoopbackNIC(s, LoopbackNICID); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureNATNIC(s, Eth0NICID, checksumOffloadEndpoint{guest}, checksumOffloadEndpoint{host}, nf); err != nil {
+	if err := configureNATNIC(s, Eth0NICID, checksumOffloadEndpoint{guest}, checksumOffloadEndpoint{host}, nf, nil); err != nil {
 		t.Fatal(err)
 	}
 	forwarder := udp.NewForwarder(nf.stack, nf.handleUDP)
@@ -82,7 +82,7 @@ func newNATPacketTestStack(t *testing.T, f natPacketFamily, cfg NATConfig) (*sta
 	if f.protocol == header.IPv6ProtocolNumber {
 		addr := tcpip.ProtocolAddress{
 			Protocol:          f.protocol,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: f.guest, PrefixLen: 64},
+			AddressWithPrefix: netip.PrefixFrom(f.guest, 64),
 		}
 		if err := s.AddProtocolAddress(Eth0NICID, addr, stack.AddressProperties{}); err != nil {
 			t.Fatalf("add IPv6 address: %s", err)

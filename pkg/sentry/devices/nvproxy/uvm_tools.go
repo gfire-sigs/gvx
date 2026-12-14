@@ -26,6 +26,7 @@ import (
 	"z.gfire.dev/gvx/pkg/fdnotifier"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/devices/nvproxy/nvconf"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/sync"
@@ -62,6 +63,7 @@ func (dev *uvmToolsDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.D
 		unix.Close(int(fd.hostFD))
 		return nil, err
 	}
+	dev.nvp.capSetsUsed.record(nvconf.CapProfiling)
 	return &fd.vfsfd, nil
 }
 

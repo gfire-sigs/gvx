@@ -592,6 +592,7 @@ func (d *dentry) StateFields() []string {
 		"inode",
 		"deleted",
 		"cached",
+		"hasEndpointRef",
 		"cacheEntry",
 		"syncableListEntry",
 		"children",
@@ -612,11 +613,12 @@ func (d *dentry) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(5, &d.inode)
 	stateSinkObject.Save(6, &d.deleted)
 	stateSinkObject.SaveBool(7, &d.cached)
-	stateSinkObject.Save(8, &d.cacheEntry)
-	stateSinkObject.Save(9, &d.syncableListEntry)
-	stateSinkObject.Save(10, &d.children)
-	stateSinkObject.SaveInt(11, &d.syntheticChildren)
-	stateSinkObject.SaveBool(12, &d.forMountpoint)
+	stateSinkObject.SaveBool(8, &d.hasEndpointRef)
+	stateSinkObject.Save(9, &d.cacheEntry)
+	stateSinkObject.Save(10, &d.syncableListEntry)
+	stateSinkObject.Save(11, &d.children)
+	stateSinkObject.SaveInt(12, &d.syntheticChildren)
+	stateSinkObject.SaveBool(13, &d.forMountpoint)
 	stateSinkObject.SaveValue(3, parentValue)
 }
 
@@ -629,11 +631,12 @@ func (d *dentry) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(5, &d.inode)
 	stateSourceObject.Load(6, &d.deleted)
 	stateSourceObject.LoadBool(7, &d.cached)
-	stateSourceObject.Load(8, &d.cacheEntry)
-	stateSourceObject.Load(9, &d.syncableListEntry)
-	stateSourceObject.Load(10, &d.children)
-	stateSourceObject.LoadInt(11, &d.syntheticChildren)
-	stateSourceObject.LoadBool(12, &d.forMountpoint)
+	stateSourceObject.LoadBool(8, &d.hasEndpointRef)
+	stateSourceObject.Load(9, &d.cacheEntry)
+	stateSourceObject.Load(10, &d.syncableListEntry)
+	stateSourceObject.Load(11, &d.children)
+	stateSourceObject.LoadInt(12, &d.syntheticChildren)
+	stateSourceObject.LoadBool(13, &d.forMountpoint)
 	stateSourceObject.LoadValueTo(3, (**dentry)(nil), d)
 	stateSourceObject.AfterLoadTo(d)
 }

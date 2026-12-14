@@ -32,10 +32,11 @@ import (
 const procSelfFDVarName = "proc_self_fd"
 
 // HostFSAccess is the set of host filesystem syscalls that the gofer can make
-// in addition to the ones that every gofer can make. Every gofer can open,
-// create, read and write host files, and can change their extended
-// attributes by path, so no level makes the host filesystem read-only for
-// the gofer.
+// in addition to the ones that every gofer can make. Every gofer can look up
+// host files (open them with O_NOFOLLOW, and with O_RDONLY or O_PATH), read
+// them, and change their extended attributes by path. From HostFSReadOnly, a
+// gofer can open and create host files in any way, so no level makes the
+// host filesystem read-only for the gofer.
 //
 // The levels are ordered. Each level allows all that the level before it
 // allows.
@@ -46,17 +47,18 @@ const (
 	// sufficient when the Sentry uses directfs for every mount.
 	HostFSNone HostFSAccess = iota
 
-	// HostFSReadOnly means that the gofer can also list directories, read
-	// symlinks and the metadata of host files, and set the size of a file.
-	// The gofer sets the size of the memory that it shares with the Sentry
-	// for the channels of a connection. This level is sufficient when every
+	// HostFSReadOnly means that the gofer can also open and create host
+	// files in any way, list directories, read symlinks and the metadata of
+	// host files, set the size of a file, and serve the channels of a
+	// connection. The gofer sets the size of the memory that it shares with
+	// the Sentry for the channels. This level is sufficient when every
 	// connection is read-only.
 	HostFSReadOnly
 
-	// HostFSReadWriteExistingFiles means that the gofer can also change
-	// the metadata of host files and allocate space for them. This level
-	// is sufficient when the root of every writable connection is not a
-	// directory and not a symlink.
+	// HostFSReadWriteExistingFiles means that the gofer can also write to
+	// host files at an offset, change their metadata and allocate space for
+	// them. This level is sufficient when the root of every writable
+	// connection is not a directory and not a symlink.
 	HostFSReadWriteExistingFiles
 
 	// HostFSReadWrite means that the gofer can also make directories,

@@ -22,3 +22,10 @@ func (e *Endpoint) PacketOwner() tcpip.PacketOwner {
 	defer e.mu.RUnlock()
 	return e.owner
 }
+
+// LocalPortRejections counts UDP writes that found no receiver during inline
+// local IPv4 delivery (PacketLoop or OUTPUT DNAT; excludes loopback-NIC link
+// delivery).
+func (e *Endpoint) LocalPortRejections() uint64 {
+	return e.localPortRejections.Value()
+}

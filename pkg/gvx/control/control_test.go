@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -783,6 +784,98 @@ func TestControlMaxConnectionsHandshakeTimeoutAndCancel(t *testing.T) {
 	}
 }
 
+// TestWaitResponseContextEndKeepsStream verifies that ending a WaitResponse
+// wait leaves the stream open, so the caller can still signal the server and
+// read its response on the same stream.
+func TestWaitResponseContextEndKeepsStream(t *testing.T) {
+	handler := &testHandler{
+		streamHandler: func(ctx context.Context, stream *Stream, req RequestEnvelope, fds []int) error {
+			closeFDs(fds)
+			ev, err := stream.RecvEvent(ctx)
+			if err != nil {
+				return err
+			}
+			var sig ExecSignalEvent
+			if err := json.Unmarshal(ev.Data, &sig); err != nil {
+				return err
+			}
+			return stream.Reply(map[string]string{"signal": sig.Signal})
+		},
+	}
+	ep, _, _ := startTestServer(t, "127.0.0.1:0", ListenOptions{}, ServerConfig{
+		SandboxID: "sbx-wait",
+		Handler:   handler,
+	})
+	client, err := Dial(context.Background(), DialOptions{Endpoint: ep.Address})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := client.OpenStream(ctx, MethodExecStart, ExecStartRequest{Argv: []string{"/bin/sleep", "60"}})
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+
+	waitCtx, stopWait := context.WithCancel(ctx)
+	stopWait()
+	if err := st.WaitResponse(waitCtx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitResponse(ended context) = %v, want context.Canceled", err)
+	}
+	if err := st.SendEvent(ctx, "exec.signal", ExecSignalEvent{Signal: "SIGKILL"}); err != nil {
+		t.Fatalf("SendEvent after ended wait: %v", err)
+	}
+	var resp map[string]string
+	if err := st.WaitResponse(ctx, &resp); err != nil {
+		t.Fatalf("WaitResponse after signal: %v", err)
+	}
+	if resp["signal"] != "SIGKILL" {
+		t.Fatalf("server received signal %q, want SIGKILL", resp["signal"])
+	}
+}
+
+// TestCallContextEndCancelsServerHandler verifies that Call, which owns its
+// stream, cancels the server handler when the caller's context ends.
+func TestCallContextEndCancelsServerHandler(t *testing.T) {
+	started := make(chan struct{})
+	handlerCanceled := make(chan struct{})
+	handler := &testHandler{
+		streamHandler: func(ctx context.Context, stream *Stream, req RequestEnvelope, fds []int) error {
+			closeFDs(fds)
+			close(started)
+			<-ctx.Done()
+			close(handlerCanceled)
+			return ctx.Err()
+		},
+	}
+	ep, _, _ := startTestServer(t, "127.0.0.1:0", ListenOptions{}, ServerConfig{
+		SandboxID: "sbx-call",
+		Handler:   handler,
+	})
+	client, err := Dial(context.Background(), DialOptions{Endpoint: ep.Address})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+	if err := client.Call(ctx, MethodInspect, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Call(canceled) = %v, want context.Canceled", err)
+	}
+	select {
+	case <-handlerCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server handler context was not canceled after Call's context ended")
+	}
+}
+
 func TestControlEndpointsTokensAndValidation(t *testing.T) {
 	// Single-character sandbox name must be accepted by NamedSocketPath.
 	if p, err := NamedSocketPath("a"); err != nil || p == "" {
@@ -1094,6 +1187,78 @@ func (l *pipeListener) dial() net.Conn {
 	}
 }
 
+type notifyWriteConn struct {
+	net.Conn
+	onWrite func()
+}
+
+func (c *notifyWriteConn) Write(p []byte) (int, error) {
+	if c.onWrite != nil {
+		c.onWrite()
+	}
+	return c.Conn.Write(p)
+}
+
+type legacyClosingReadConn struct {
+	net.Conn
+	onRead  func()
+	once    sync.Once
+	mu      sync.Mutex
+	written bytes.Buffer
+}
+
+func (c *legacyClosingReadConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.onRead != nil {
+		c.once.Do(c.onRead)
+	}
+	return n, err
+}
+
+func (c *legacyClosingReadConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.written.Write(p)
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func (c *legacyClosingReadConn) writtenString() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.written.String()
+}
+
+func (l *pipeListener) dialNotifyWrite() (net.Conn, <-chan struct{}) {
+	c, s := net.Pipe()
+	writing := make(chan struct{})
+	var once sync.Once
+	wrapped := &notifyWriteConn{
+		Conn:    s,
+		onWrite: func() { once.Do(func() { close(writing) }) },
+	}
+	select {
+	case l.ch <- wrapped:
+		return c, writing
+	case <-l.closed:
+		_ = c.Close()
+		_ = s.Close()
+		return nil, writing
+	}
+}
+
+func (l *pipeListener) dialWrapped(wrap func(net.Conn) net.Conn) net.Conn {
+	c, s := net.Pipe()
+	wrapped := wrap(s)
+	select {
+	case l.ch <- wrapped:
+		return c
+	case <-l.closed:
+		_ = c.Close()
+		_ = s.Close()
+		return nil
+	}
+}
+
 func (l *pipeListener) Accept() (net.Conn, error) {
 	select {
 	case nc := <-l.ch:
@@ -1145,7 +1310,7 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		serveDone := make(chan error, 1)
 		go func() { serveDone <- srv.Serve(context.Background()) }()
 
-		clientConn := ln.dial()
+		clientConn, writing := ln.dialNotifyWrite()
 		defer clientConn.Close()
 		sendLegacyReq(t, clientConn, "v1-tok")
 
@@ -1154,8 +1319,11 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		case <-time.After(3 * time.Second):
 			t.Fatal("HandleLegacyCheckpoint did not run")
 		}
-		// Give serveLegacyV1 a moment to enter nc.Write on the unbuffered pipe.
-		time.Sleep(15 * time.Millisecond)
+		select {
+		case <-writing:
+		case <-time.After(3 * time.Second):
+			t.Fatal("serveLegacyV1 did not enter response Write")
+		}
 
 		drain := srv.BeginClose()
 		select {
@@ -1184,7 +1352,7 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		serveDone := make(chan error, 1)
 		go func() { serveDone <- srv.Serve(context.Background()) }()
 
-		clientConn := ln.dial()
+		clientConn, writing := ln.dialNotifyWrite()
 		defer clientConn.Close()
 		sendLegacyReq(t, clientConn, "v1-tok")
 
@@ -1193,7 +1361,11 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		case <-time.After(3 * time.Second):
 			t.Fatal("HandleLegacyCheckpoint did not run")
 		}
-		time.Sleep(15 * time.Millisecond)
+		select {
+		case <-writing:
+		case <-time.After(3 * time.Second):
+			t.Fatal("serveLegacyV1 did not enter response Write")
+		}
 
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer shutCancel()
@@ -1249,6 +1421,11 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		shutCh := make(chan error, 1)
 		go func() { shutCh <- srv.Shutdown(shutCtx) }()
 
+		select {
+		case <-ln.closed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Shutdown did not close listener before handler release")
+		}
 		close(release)
 		var resp LegacyCheckpointResponse
 		if err := json.NewDecoder(clientConn).Decode(&resp); err != nil {
@@ -1267,4 +1444,571 @@ func TestServerBeginCloseAndExpiredShutdownAbortBlockedLegacyV1Response(t *testi
 		}
 		<-serveDone
 	})
+
+	t.Run("LegacyV1_during_Close_rejected_without_handler", func(t *testing.T) {
+		ln := newPipeListener()
+		var handlerCalls atomic.Int32
+		srv := NewServer(ln, ServerConfig{
+			SandboxID:    "sbx-v1-closing",
+			Token:        "v1-tok",
+			Capabilities: []string{CapCheckpointLocal},
+			Handler: &testHandler{
+				legacyHandler: func(ctx context.Context, req LegacyCheckpointRequest) error {
+					handlerCalls.Add(1)
+					return nil
+				},
+			},
+		})
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(context.Background()) }()
+
+		drainCh := make(chan (<-chan struct{}), 1)
+		var serverSide *legacyClosingReadConn
+		clientConn := ln.dialWrapped(func(s net.Conn) net.Conn {
+			serverSide = &legacyClosingReadConn{
+				Conn: s,
+				onRead: func() {
+					// Trigger BeginClose after the full valid JSON line is read
+					// into bufio.Reader so serveLegacyV1 passes Decode/auth and
+					// hits the s.closed promotion guard.
+					drainCh <- srv.BeginClose()
+				},
+			}
+			return serverSide
+		})
+		defer clientConn.Close()
+
+		sendLegacyReq(t, clientConn, "v1-tok")
+		var drain <-chan struct{}
+		select {
+		case drain = <-drainCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("server did not read legacy request")
+		}
+		select {
+		case <-drain:
+		case <-time.After(3 * time.Second):
+			t.Fatal("BeginClose did not drain pre-promotion legacy connection")
+		}
+		<-serveDone
+		if got := handlerCalls.Load(); got != 0 {
+			t.Fatalf("legacy handler invoked %d times during Close, want 0", got)
+		}
+		if got := serverSide.writtenString(); !bytes.Contains([]byte(got), []byte(`"server closing"`)) {
+			t.Fatalf("legacy response = %q, want %q from s.closed promotion guard", got, "server closing")
+		}
+	})
+}
+
+// blockOnDataFrameConn stalls Write inside c.raw.Write (while Conn.writeMu is
+// held) on the first FrameData frame until Close is called.
+type blockOnDataFrameConn struct {
+	net.Conn
+	stalled     chan struct{}
+	closed      chan struct{}
+	stallOnce   sync.Once
+	closeOnce   sync.Once
+	sawDataHead atomic.Bool
+}
+
+func (c *blockOnDataFrameConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() { close(c.closed) })
+	return err
+}
+
+func (c *blockOnDataFrameConn) Write(p []byte) (int, error) {
+	if len(p) == FrameHeaderSize && FrameType(p[0]) == FrameData {
+		c.sawDataHead.Store(true)
+	} else if c.sawDataHead.Load() {
+		c.stallOnce.Do(func() { close(c.stalled) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+type blockOnDataListener struct {
+	net.Listener
+	stalled chan struct{}
+}
+
+func (l *blockOnDataListener) Accept() (net.Conn, error) {
+	nc, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &blockOnDataFrameConn{
+		Conn:    nc,
+		stalled: l.stalled,
+		closed:  make(chan struct{}),
+	}, nil
+}
+
+// TestServerShutdownDoesNotDeadlockOnStalledV2Stream verifies that
+// Server.Shutdown respects its context deadline even when a v2 stream handler
+// blocks inside c.raw.Write while holding c.writeMu.
+func TestServerShutdownDoesNotDeadlockOnStalledV2Stream(t *testing.T) {
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	stalled := make(chan struct{})
+	ln := &blockOnDataListener{Listener: rawLn, stalled: stalled}
+
+	srv := NewServer(ln, ServerConfig{
+		SandboxID:    "sbx-v2-stalled-shut",
+		Token:        "v2-tok",
+		Capabilities: []string{CapCheckpointStream},
+		Handler: &testHandler{
+			streamHandler: func(ctx context.Context, stream *Stream, _ RequestEnvelope, _ []int) error {
+				if err := stream.SendResponse(CheckpointStreamResponse{}); err != nil {
+					return err
+				}
+				return stream.WriteData(ctx, ChannelGeneric, bytes.Repeat([]byte("x"), 1024), false)
+			},
+		},
+	})
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(context.Background()) }()
+
+	client, err := Dial(context.Background(), DialOptions{
+		Endpoint: "tcp://" + rawLn.Addr().String(),
+		Token:    "v2-tok",
+	})
+	if err != nil {
+		_ = srv.Close()
+		<-serveDone
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	st, err := client.OpenStream(context.Background(), MethodCheckpointStream, CheckpointStreamRequest{LeaveRunning: true})
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+	if err := st.WaitResponse(context.Background(), nil); err != nil {
+		t.Fatalf("WaitResponse: %v", err)
+	}
+
+	select {
+	case <-stalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream handler did not stall in FrameData Write")
+	}
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer shutCancel()
+	shutCh := make(chan error, 1)
+	go func() { shutCh <- srv.Shutdown(shutCtx) }()
+	select {
+	case err := <-shutCh:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Shutdown(150ms) = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Shutdown deadlocked on stalled v2 stream holding writeMu")
+	}
+	<-serveDone
+}
+
+// TestClientCloseCancelsOpenServerStream closes client streams in each
+// lifecycle state and verifies whether the server stream receives a cancel.
+func TestClientCloseCancelsOpenServerStream(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		noResponse bool
+		serve      func(*Stream) error
+		finish     func(context.Context, *Stream) error
+		wantCancel bool
+		wantTail   bool
+	}{
+		{
+			name:       "before_response",
+			noResponse: true,
+			wantCancel: true,
+		},
+		{
+			name:       "open_stream",
+			serve:      func(s *Stream) error { return s.SendResponse(nil) },
+			wantCancel: true,
+		},
+		{
+			name:  "terminal_response",
+			serve: func(s *Stream) error { return s.Reply(nil) },
+		},
+		{
+			name: "peer_closed_channel",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				return s.CloseChannel(ChannelGeneric)
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if _, err := s.ReadData(ctx, ChannelGeneric, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("client read = %v; want EOF", err)
+				}
+				return nil
+			},
+			wantCancel: true,
+		},
+		{
+			name: "channel_closed_both_ways",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				return s.CloseChannel(ChannelGeneric)
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if err := s.WriteData(ctx, ChannelGeneric, []byte("tail"), false); err != nil {
+					return err
+				}
+				if err := s.CloseChannel(ChannelGeneric); err != nil {
+					return err
+				}
+				if _, err := s.ReadData(ctx, ChannelGeneric, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("client read = %v; want EOF", err)
+				}
+				return nil
+			},
+			wantTail: true,
+		},
+		{
+			name: "server_closed_events_after_peer_data_eof",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				if err := s.CloseChannel(ChannelStdout); err != nil {
+					return err
+				}
+				return s.SendFinalEvent(s.Context(), "exec.exit", map[string]int{"exit_code": 0})
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if err := s.WriteData(ctx, ChannelStdin, []byte("in"), false); err != nil {
+					return err
+				}
+				if _, err := s.ReadData(ctx, ChannelStdout, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("stdout read = %v; want EOF", err)
+				}
+				if _, err := s.RecvEvent(ctx); err != nil {
+					return fmt.Errorf("recv final event: %w", err)
+				}
+				return nil
+			},
+		},
+		{
+			name: "multi_channel_partial_close_still_cancels",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				return s.CloseChannel(ChannelGeneric)
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if err := s.CloseChannel(ChannelGeneric); err != nil {
+					return err
+				}
+				if _, err := s.ReadData(ctx, ChannelGeneric, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("generic read = %v; want EOF", err)
+				}
+				return s.WriteData(ctx, ChannelStdin, []byte("open"), false)
+			},
+			wantCancel: true,
+		},
+		{
+			name: "closed_channel_with_open_event_stream_still_cancels",
+			serve: func(s *Stream) error {
+				if err := s.SendResponse(nil); err != nil {
+					return err
+				}
+				if err := s.SendEvent(s.Context(), "tick", nil); err != nil {
+					return err
+				}
+				return s.CloseChannel(ChannelGeneric)
+			},
+			finish: func(ctx context.Context, s *Stream) error {
+				if _, err := s.RecvEvent(ctx); err != nil {
+					return fmt.Errorf("recv tick event: %w", err)
+				}
+				if err := s.CloseChannel(ChannelGeneric); err != nil {
+					return err
+				}
+				if _, err := s.ReadData(ctx, ChannelGeneric, make([]byte, 1)); !errors.Is(err, io.EOF) {
+					return fmt.Errorf("generic read = %v; want EOF", err)
+				}
+				return nil
+			},
+			wantCancel: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			clientRaw, serverRaw := net.Pipe()
+			requests := make(chan *Stream, 1)
+			server := newConn(serverRaw, nil, DefaultMaxFrameBytes, true, false, func(req incomingRequest) {
+				requests <- req.stream
+			})
+			client := &Client{conn: newConn(clientRaw, nil, DefaultMaxFrameBytes, false, false, nil)}
+			server.startReadLoop()
+			client.conn.startReadLoop()
+			defer func() {
+				_ = client.Close()
+				_ = server.Close()
+			}()
+
+			cs, err := client.OpenStream(ctx, MethodNetDial, NetDialRequest{GuestPort: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ss := <-requests
+			if tc.serve != nil {
+				if err := tc.serve(ss); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.noResponse {
+				if err := cs.WaitResponse(ctx, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.finish != nil {
+				if err := tc.finish(ctx, cs); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cs.Close()
+			// The server reads frames in order, so the pong follows any cancel.
+			if err := client.Ping(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if canceled := ss.Context().Err() != nil; canceled != tc.wantCancel {
+				t.Fatalf("server stream canceled = %v after client Close; want %v", canceled, tc.wantCancel)
+			}
+			if tc.wantTail {
+				data, err := io.ReadAll(ss.ChannelReader(ctx, ChannelGeneric))
+				if err != nil || string(data) != "tail" {
+					t.Fatalf("server read = %q, %v; want tail", data, err)
+				}
+			}
+		})
+	}
+}
+
+type failWriteConn struct {
+	net.Conn
+	writes atomic.Int32
+	err    error
+}
+
+func (c *failWriteConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return 0, c.err
+}
+
+// TestClientCallSendsNoCancelAfterTerminalResponse runs many unary calls and
+// verifies that no server stream sees a cancel after its terminal response.
+// The race it guards is short, so it needs many calls to fail reliably.
+func TestClientCallSendsNoCancelAfterTerminalResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	clientRaw, serverRaw := net.Pipe()
+	requests := make(chan *Stream, 1)
+	server := newConn(serverRaw, nil, DefaultMaxFrameBytes, true, false, func(req incomingRequest) {
+		requests <- req.stream
+	})
+	client := &Client{conn: newConn(clientRaw, nil, DefaultMaxFrameBytes, false, false, nil)}
+	server.startReadLoop()
+	client.conn.startReadLoop()
+	defer func() {
+		_ = client.Close()
+		_ = server.Close()
+	}()
+
+	for i := range 2000 {
+		callErr := make(chan error, 1)
+		go func() { callErr <- client.Call(ctx, MethodPing, nil, nil) }()
+		var ss *Stream
+		select {
+		case ss = <-requests:
+		case err := <-callErr:
+			t.Fatalf("call %d returned before the server saw it: %v", i, err)
+		}
+		if err := ss.Reply(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-callErr; err != nil {
+			t.Fatal(err)
+		}
+		// The server reads frames in order, so the pong follows any cancel.
+		if err := client.Ping(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := ss.Context().Err(); err != nil {
+			t.Fatalf("call %d: server stream canceled after its terminal response", i)
+		}
+		ss.Close()
+	}
+}
+
+// TestStreamCloseFrameGuarantees verifies wire-level cancel frame invariants.
+// Failed OpenStream writes, server closes, and post-cancel closes emit no
+// cancel, while concurrent Cancel and Close emit one frame.
+func TestStreamCloseFrameGuarantees(t *testing.T) {
+	readFrames := func(t *testing.T, peer net.Conn) chan Frame {
+		t.Helper()
+		frames := make(chan Frame, 8)
+		go func() {
+			defer close(frames)
+			for {
+				f, err := ReadFrame(peer, DefaultMaxFrameBytes)
+				if err != nil {
+					return
+				}
+				frames <- f
+			}
+		}()
+		return frames
+	}
+
+	t.Run("open_stream_write_failure_sends_no_cancel", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer raw.Close()
+		defer peer.Close()
+		fc := &failWriteConn{Conn: raw, err: errors.New("write failed")}
+		client := &Client{conn: newConn(fc, nil, DefaultMaxFrameBytes, false, false, nil)}
+		if _, err := client.OpenStream(t.Context(), MethodPing, nil); err == nil {
+			t.Fatal("OpenStream succeeded on failing transport")
+		}
+		if got := fc.writes.Load(); got != 1 {
+			t.Fatalf("transport Write count = %d, want 1 (no FrameCancel after failed FrameRequest)", got)
+		}
+	})
+
+	t.Run("server_close_sends_no_cancel", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer peer.Close()
+		frames := readFrames(t, peer)
+		conn := newConn(raw, nil, DefaultMaxFrameBytes, true, false, nil)
+		s := newStream(t.Context(), conn, 1)
+		conn.mu.Lock()
+		conn.streams[1] = s
+		conn.mu.Unlock()
+		s.Close()
+		_ = conn.Close()
+		for f := range frames {
+			if f.Type == FrameCancel {
+				t.Fatalf("server Stream.Close emitted unexpected FrameCancel: %+v", f)
+			}
+		}
+	})
+
+	t.Run("close_after_received_cancel_sends_no_echo", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer peer.Close()
+		frames := readFrames(t, peer)
+		conn := newConn(raw, nil, DefaultMaxFrameBytes, false, false, nil)
+		s, err := conn.allocStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.abort(ErrStreamClosed)
+		s.Close()
+		_ = conn.Close()
+		for f := range frames {
+			if f.Type == FrameCancel {
+				t.Fatalf("Close after abort emitted unexpected FrameCancel: %+v", f)
+			}
+		}
+	})
+
+	t.Run("cancel_and_close_emit_at_most_one_cancel", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer peer.Close()
+		frames := readFrames(t, peer)
+		conn := newConn(raw, nil, DefaultMaxFrameBytes, false, false, nil)
+		s, err := conn.allocStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			s.Cancel(errors.New("stop"))
+		}()
+		go func() {
+			defer wg.Done()
+			s.Close()
+		}()
+		wg.Wait()
+		_ = conn.Close()
+		cancels := 0
+		for f := range frames {
+			if f.Type == FrameCancel {
+				cancels++
+			}
+		}
+		if cancels != 1 {
+			t.Fatalf("concurrent Cancel and Close emitted %d FrameCancel frames, want 1", cancels)
+		}
+	})
+}
+
+// TestConnCloseDoesNotWaitForBlockedStreamClose closes a connection while a
+// stream Close is blocked writing its cancel to a peer that stopped reading.
+func TestConnCloseDoesNotWaitForBlockedStreamClose(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	conn := newConn(raw, nil, DefaultMaxFrameBytes, false, false, nil)
+	s, err := conn.allocStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		s.Close()
+	}()
+	// net.Pipe holds the cancel write until the peer reads all of it.
+	if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var first [1]byte
+	if _, err := io.ReadFull(peer, first[:]); err != nil {
+		t.Fatal(err)
+	}
+	if FrameType(first[0]) != FrameCancel {
+		t.Fatalf("first wire byte = %#x, want FrameCancel (%#x)", first[0], FrameCancel)
+	}
+	// Verify a concurrent abort does not block on closeOnce while Close writes.
+	aborted := make(chan struct{})
+	go func() {
+		defer close(aborted)
+		s.abort(ErrConnClosed)
+	}()
+	select {
+	case <-aborted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream.abort blocked on closeOnce while Close wrote FrameCancel")
+	}
+	connClosed := make(chan struct{})
+	go func() {
+		defer close(connClosed)
+		_ = conn.Close()
+	}()
+	select {
+	case <-connClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Conn.Close waited for a stream Close blocked on its cancel write")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream.Close did not return after Conn.Close unblocked the pipe")
+	}
 }

@@ -34,7 +34,6 @@ import (
 	cgroupsv2 "github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/containerd/containerd/api/events"
 	task "github.com/containerd/containerd/api/runtime/task/v3"
-	runctypes "github.com/containerd/containerd/api/types/runc/options"
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
 	"github.com/containerd/containerd/v2/core/runtime"
@@ -48,9 +47,9 @@ import (
 	"github.com/containerd/errdefs"
 	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
-	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"z.gfire.dev/gvx/internal/xsys/unix"
+
 	"z.gfire.dev/gvx/pkg/shim/v1/extension"
 	"z.gfire.dev/gvx/pkg/shim/v1/proc"
 	"z.gfire.dev/gvx/pkg/shim/v1/runsccmd"
@@ -517,7 +516,9 @@ func (s *runscService) Kill(ctx context.Context, r *task.KillRequest) (*types.Em
 	return empty, nil
 }
 
-// Pids returns all pids inside the container.
+// Pids returns the host PID of the sandbox process that runs the container.
+// The PIDs that processes of the container have inside the sandbox are not
+// host PIDs.
 //
 // +checklocksexclude:s.mu
 func (s *runscService) Pids(ctx context.Context, r *task.PidsRequest) (*task.PidsResponse, error) {
@@ -525,32 +526,12 @@ func (s *runscService) Pids(ctx context.Context, r *task.PidsRequest) (*task.Pid
 	if err != nil {
 		return nil, err
 	}
-	pids, err := s.getContainerPids(ctx, c)
+	pid, err := s.getSandboxPid(ctx, c)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
-	var processes []*tasktypes.ProcessInfo
-	for _, pid := range pids {
-		pInfo := tasktypes.ProcessInfo{
-			Pid: pid,
-		}
-		for _, p := range c.ExecdProcesses() {
-			if p.Pid() == int(pid) {
-				d := &runctypes.ProcessDetails{
-					ExecID: p.ID(),
-				}
-				a, err := typeurl.MarshalAnyToProto(d)
-				if err != nil {
-					return nil, fmt.Errorf("failed to marshal process %d info: %w", pid, err)
-				}
-				pInfo.Info = a
-				break
-			}
-		}
-		processes = append(processes, &pInfo)
-	}
 	return &task.PidsResponse{
-		Processes: processes,
+		Processes: []*tasktypes.ProcessInfo{{Pid: pid}},
 	}, nil
 }
 
@@ -669,15 +650,39 @@ func (s *runscService) Wait(ctx context.Context, r *task.WaitRequest) (*task.Wai
 	return res, nil
 }
 
+// processExits dispatches process exit notifications.
+//
+// A single loop serves every container in the shim, which with shim grouping
+// is every container in the pod. Handling an init exit kills the container's
+// remaining processes, which can block for a long time: it waits for the
+// container's runtime lock, which a checkpoint, restore, or wedged delete may
+// hold, and then for `runsc kill`. Init exits are therefore handled on their
+// own goroutine, so that they do not delay the exits of other containers, such
+// as exec'd probe processes. Exec exits are cheap and are handled inline.
+//
+// Each container has a single init process, which exits once, so this does
+// not reorder the TaskOOM and TaskExit events of an init exit. Exec exits of
+// the same container may now be published before its init TaskExit, which
+// matches containerd's runc shim, where the init exit comes last.
 func (s *runscService) processExits(ctx context.Context) {
 	for e := range s.ec {
-		s.checkProcesses(ctx, e)
+		containerID, p := s.findProcess(e.ID)
+		if p == nil {
+			continue
+		}
+		if _, isInit := p.(*proc.Init); isInit {
+			go s.handleExit(ctx, e, containerID, p)
+			continue
+		}
+		s.handleExit(ctx, e, containerID, p)
 	}
 }
 
+// findProcess returns the process with the given ID and the ID of the
+// container it belongs to, or a nil process if there is none.
+//
 // +checklocksexclude:s.mu
-func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
-	// Find the container whose process exited.
+func (s *runscService) findProcess(id string) (string, process.Process) {
 	s.mu.Lock()
 	var (
 		containerID string
@@ -685,7 +690,7 @@ func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
 	)
 	for cid, c := range s.containers {
 		for _, p := range c.All() {
-			if p.ID() == e.ID {
+			if p.ID() == id {
 				containerID = cid
 				exitingP = p
 				break
@@ -696,11 +701,12 @@ func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
 		}
 	}
 	s.mu.Unlock()
-	if exitingP == nil {
-		return
-	}
-	p := exitingP
+	return containerID, exitingP
+}
 
+// handleExit records the exit of process p of container containerID and
+// publishes the corresponding events.
+func (s *runscService) handleExit(ctx context.Context, e proc.Exit, containerID string, p process.Process) {
 	ip, isInit := p.(*proc.Init)
 	if isInit {
 		// Ensure all children are killed.
@@ -756,25 +762,28 @@ func (s *runscService) allProcessesForAllContainers() (o []process.Process) {
 	return o
 }
 
-func (s *runscService) getContainerPids(ctx context.Context, c *Container) ([]uint32, error) {
+// getSandboxPid returns the host PID of the sandbox process that runs the
+// container.
+func (s *runscService) getSandboxPid(ctx context.Context, c *Container) (uint32, error) {
 	p, err := c.Process("")
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	var ps []int
-	err = p.(*proc.Init).RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
-		var err error
-		ps, err = runtime.Ps(ctx, c.ID)
-		return err
+	initProc := p.(*proc.Init)
+	// `runsc ps` fails when `runsc`'s state does not have the container as
+	// running or paused, or when the sandbox process is gone, which is the
+	// property we want here.
+	err = initProc.RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
+		return runtime.Ps(ctx, c.ID)
 	})
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	pids := make([]uint32, 0, len(ps))
-	for _, pid := range ps {
-		pids = append(pids, uint32(pid))
+	pid := initProc.Pid()
+	if pid <= 0 {
+		return 0, fmt.Errorf("container %q has no sandbox process", c.ID)
 	}
-	return pids, nil
+	return uint32(pid), nil
 }
 
 // forward publishes events until s.events is closed on shutdown, then closes

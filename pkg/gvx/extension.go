@@ -27,7 +27,7 @@ import (
 )
 
 // SPIVersion increments when an exported Extension SPI contract changes.
-const SPIVersion = 1
+const SPIVersion = 2
 
 var (
 	// ErrLockdownActive reports that host lockdown is already active in this
@@ -62,6 +62,29 @@ type ExtensionLockdown struct {
 	// extension receives ancillary descriptors via recvmsg(2) on Linux. Core
 	// pins SYS_RECVMSG to each listed FD and never allows SYS_SENDMSG.
 	RecvMsgFDs []int
+
+	// HostDevices lists the host character devices that the extension opens
+	// after lockdown, as absolute clean paths below /dev, such as
+	// /dev/nvidiactl. Linux only. Core pins one /dev directory descriptor for
+	// the process and passes it as KernelEnv.HostDevDirFD. Under host lockdown,
+	// core grants Landlock read, write, and IOCTL_DEV on exactly these paths
+	// and allows openat(2) relative to that descriptor only. Core rejects the
+	// sandbox when Landlock would not be enforced at ABI v5 or later (unless
+	// Config.DeviceLandlockV4 is set and ABI v4 is enforced, with a warning):
+	// on a kernel without Landlock or with an older ABI, on Android, and with
+	// Config.AllowBindAttach, which skips Landlock.
+	HostDevices []string
+
+	// DeviceFilters names core-owned seccomp rule sets that the devices in
+	// HostDevices need. Core maps each name to rules defined in core code;
+	// unknown names fail. A name applies only under host lockdown on Linux.
+	//
+	//   - "nvproxy": the ioctl, mmap, mremap, and madvise rules of the nvproxy NVIDIA
+	//     device proxy for the default driver capabilities (compute,utility).
+	//     "nvproxy:<caps>" selects a comma-separated capability list, as in
+	//     NVIDIA_DRIVER_CAPABILITIES. It needs a Linux build with -tags
+	//     nvproxy; other builds reject it.
+	DeviceFilters []string
 }
 
 // HelperSpec configures one pre-lockdown host worker process launched via
@@ -122,6 +145,11 @@ type KernelEnv struct {
 	VFS          *vfs.VirtualFilesystem
 	SharedMemory *shm.Importer
 	Logf         func(format string, args ...any)
+	// HostDevDirFD is the core-pinned O_PATH descriptor of the host /dev
+	// directory when any bound extension lists HostDevices, else -1. Open the
+	// listed devices relative to it. Core owns the descriptor and keeps it open
+	// for the life of the process; extensions must not close it.
+	HostDevDirFD int
 }
 
 // BoundExtension owns the live pre-lockdown resources of one Extension bound

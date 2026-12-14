@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -54,16 +55,20 @@ const (
 	x64EferNXE = 1 << 11
 )
 
-var archInitOnce sync.Once
+var (
+	archInitOnce   sync.Once
+	archInitCalled atomic.Bool
+)
 
-func init() {
-	archInit()
-}
-
-// archInit sets global state of the page table package. The
-// guest uses 4-level paging, so it must not use 5 levels on hosts with LA57.
+// archInit disables 5-level page tables before WHPX creates any page tables.
+// WHPX guests use 4-level paging, so hosts with LA57 must use 4 levels.
+// Callers invoke this lazily during platform creation, not from init, so
+// importing whpx on Linux does not break KVM on LA57 hosts.
 func archInit() {
-	archInitOnce.Do(pagetables.DisableLA57)
+	archInitOnce.Do(func() {
+		pagetables.DisableLA57()
+		archInitCalled.Store(true)
+	})
 }
 
 func hostCPUPABits() uint32 {

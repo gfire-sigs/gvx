@@ -68,7 +68,27 @@ type execBlock struct {
 	// window was open. The close drops the copy even if the store changed no
 	// byte.
 	stale bool
+	// gen is the monotonic patch generation of the active copy, or zero in
+	// data state. Guarded by addressSpace.mu.
+	gen uint64
 }
+
+// trapSiteStatus classifies a trap at a guest address under addressSpace.mu.
+type trapSiteStatus uint8
+
+const (
+	// trapSiteNone means the address is not a patched site and not stale.
+	trapSiteNone trapSiteStatus = iota
+	// trapSiteFound means the address matches an active patched trap site.
+	trapSiteFound
+	// trapSiteStale means a thread trapped in a copy another thread dropped or
+	// replaced before the debug pump dispatched the stop.
+	trapSiteStale
+)
+
+// staleDropGenBit marks synthetic generations derived from addressSpace.dropSeq
+// when an address has no active executable copy.
+const staleDropGenBit = uint64(1) << 63
 
 // copyHold counts the pages of an address space that still map a copied section.
 type copyHold struct {
@@ -91,6 +111,11 @@ type addressSpace struct {
 	released bool
 	win      *guestWindows
 	blocks   map[uint64]*execBlock
+	// patchSeq increments each time a block installs an executable copy.
+	// dropSeq increments each time an executable copy leaves blockExec.
+	// Guarded by mu.
+	patchSeq uint64
+	dropSeq  uint64
 
 	// internal holds the engine pages at the top of the window.
 	internal *anonSection
@@ -439,6 +464,9 @@ func (as *addressSpace) mapErr(err error) error {
 // dropBlockLocked forgets the exec state of one block and frees its copy.
 func (as *addressSpace) dropBlockLocked(base uint64) {
 	if blk, ok := as.blocks[base]; ok {
+		if blk.state == blockExec {
+			as.dropSeq++
+		}
 		as.retireSlotsLocked(blk.slots)
 		blk.slots = nil
 		if blk.hasPriv {
@@ -719,6 +747,8 @@ func (as *addressSpace) patchBlockOnce(ctx context.Context, mm platform.MemoryMa
 	delete(as.aliasProt, base)
 	blk.priv, blk.hasPriv = pg, true
 	blk.state = blockExec
+	as.patchSeq++
+	blk.gen = as.patchSeq
 	blk.sites = sites
 	blk.slots = slots
 	blk.entry, entry = entry, nil
@@ -788,7 +818,9 @@ func (as *addressSpace) returnToDataLocked(blk *execBlock) error {
 	as.p.priv.release(blk.priv)
 	blk.priv, blk.hasPriv = privPage{}, false
 	blk.state = blockData
+	blk.gen = 0
 	blk.sites = nil
+	as.dropSeq++
 	if blk.entry != nil {
 		as.p.alias.remove(blk.entry)
 		blk.entry = nil
@@ -814,6 +846,11 @@ func (as *addressSpace) siteAt(a uint64) (siteInfo, bool) {
 
 // inInternal reports whether a lies in the engine pages.
 func inInternal(a uint64) bool { return a >= internalBase && a < internalBase+internalSize }
+
+// inGuestRange reports whether the n bytes at addr lie in the guest range.
+func (as *addressSpace) inGuestRange(addr uint64, n int) bool {
+	return n > 0 && addr >= as.p.userMin && addr <= as.p.userMax && uint64(n) <= as.p.userMax-addr
+}
 
 // codeBytes returns up to n bytes of the original frames at guest address a,
 // or nil when the block of a is not an exec block.

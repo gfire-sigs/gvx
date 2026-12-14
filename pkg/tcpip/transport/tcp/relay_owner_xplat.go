@@ -29,6 +29,34 @@ func (e *Endpoint) NATRelayOwner() *stack.NATRelayOwner {
 	return owner
 }
 
+// ReopenTimeWaitForForwarder closes a TIME_WAIT endpoint so a transport
+// forwarder without a listening socket can accept a new SYN on the same
+// 4-tuple. It returns true when the endpoint transitioned out of StateTimeWait.
+//
+// +checklocksexclude:e.segmentQueue.mu
+func (e *Endpoint) ReopenTimeWaitForForwarder() bool {
+	if e.EndpointState() != StateTimeWait {
+		return false
+	}
+	e.mu.Lock()
+	if e.EndpointState() != StateTimeWait {
+		e.mu.Unlock()
+		return false
+	}
+	e.segmentQueue.freeze()
+	for {
+		s := e.segmentQueue.dequeue()
+		if s == nil {
+			break
+		}
+		s.DecRef()
+	}
+	e.transitionToStateCloseLocked()
+	e.mu.Unlock()
+	e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+	return true
+}
+
 // CreateNATRelayEndpoint starts a handshake for an admitted private NAT flow.
 // Cancellation aborts the handshake. The caller must still complete the request.
 func (r *ForwarderRequest) CreateNATRelayEndpoint(ctx context.Context, queue *waiter.Queue) (tcpip.Endpoint, tcpip.Error) {

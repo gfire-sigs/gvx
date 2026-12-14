@@ -461,9 +461,14 @@ type dirListing struct {
 	special uint32
 }
 
+type directoryListing struct {
+	entries []dirListing
+	byName  map[string]dirListing
+}
+
 // listDir returns the visible children of the directory at rel, host entries
 // and virtual symlinks, sorted by name.
-func (w *Workspace) listDir(rel string) ([]dirListing, error) {
+func (w *Workspace) listDir(rel string) (directoryListing, error) {
 	w.maybeRefreshMeta(false)
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -475,23 +480,23 @@ func (w *Workspace) listDir(rel string) ([]dirListing, error) {
 // stored names of the host clutter files that the listing hides. The listing
 // teaches the alternate-name table the stored name of every entry whose guest
 // name differs from it.
-func (w *Workspace) listDirLocked(rel string) ([]dirListing, []string, error) {
+func (w *Workspace) listDirLocked(rel string) (directoryListing, []string, error) {
 	if w.closed {
-		return nil, nil, os.ErrClosed
+		return directoryListing{}, nil, os.ErrClosed
 	}
 	hostDir, err := w.hostPath(rel)
 	if err != nil {
-		return nil, nil, err
+		return directoryListing{}, nil, err
 	}
 	pin, err := w.acquirePin(rel)
 	if err != nil {
-		return nil, nil, err
+		return directoryListing{}, nil, err
 	}
 	defer w.releasePin(pin)
 	dirKey := w.dirKeyOf(pin, rel)
 	entries, err := w.host.readDirAt(pin.h)
 	if err != nil {
-		return nil, nil, err
+		return directoryListing{}, nil, err
 	}
 	var clutter []string
 	byName := make(map[string]dirListing, len(entries))
@@ -516,11 +521,11 @@ func (w *Workspace) listDirLocked(rel string) ([]dirListing, []string, error) {
 	for _, name := range w.meta.kidsOf(dirKey) {
 		byName[name] = dirListing{name: name, kind: hostKindSymlink, virtual: true}
 	}
-	out := make([]dirListing, 0, len(byName))
+	out := directoryListing{entries: make([]dirListing, 0, len(byName)), byName: byName}
 	for _, l := range byName {
-		out = append(out, l)
+		out.entries = append(out.entries, l)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	sort.Slice(out.entries, func(i, j int) bool { return out.entries[i].name < out.entries[j].name })
 	return out, clutter, nil
 }
 
@@ -580,7 +585,7 @@ func (w *Workspace) ListEntries() ([]string, error) {
 		if err != nil {
 			return err
 		}
-		for _, c := range children {
+		for _, c := range children.entries {
 			full := joinRelPath(rel, c.name)
 			out = append(out, full)
 			if c.kind == hostKindDir {
@@ -616,8 +621,8 @@ func (w *Workspace) ReadDirChildren(relPath string) ([]DirChild, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]DirChild, 0, len(children))
-	for _, c := range children {
+	out := make([]DirChild, 0, len(children.entries))
+	for _, c := range children.entries {
 		e, err := w.lookup(joinRelPath(cleanRel, c.name))
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {

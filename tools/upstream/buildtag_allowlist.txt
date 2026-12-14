@@ -54,10 +54,15 @@ seam pkg/hostarch/hostarch_arm64.go
 # each component in each layer again.
 seam pkg/sentry/fsimpl/overlay/overlay.go
 # The directories of an overlay can report the numbers of a disk
-# (pkg/sentry/fsimpl/overlay/dirdev_xplat.go), and Scratch mode relaxes
+# (pkg/sentry/fsimpl/overlay/dirdev_xplat.go). Scratch mode relaxes
 # write permission checks across overlay operations (scratch_xplat.go).
+# ensureOpenableLocked enforces MS_NODEV before delegating device opens
+# to an underlying layer mount.
 seam pkg/sentry/fsimpl/overlay/filesystem.go
 seam pkg/sentry/fsimpl/overlay/regular_file.go
+# PrepareSave drains and latches fs.unused closed until BeforeResume
+# (pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go).
+seam pkg/sentry/fsimpl/overlay/save_restore.go
 seam pkg/sentry/fsimpl/overlay/overlay_state_autogen.go
 
 # Content seam: SetEntries gives the Stack to the matchers that need it
@@ -79,6 +84,11 @@ seam pkg/syserr/syserr.go
 # Content seam: hosts without /proc/self/auxv read HWCAP from the platform
 # (pkg/cpuid/hwcap_darwin_arm64.go, hwcap_windows_arm64.go, and hwcap_xplat.go).
 seam pkg/cpuid/cpuid.go
+
+# Content seam: initCPUInfo reads the host /proc/cpuinfo on Android as on Linux. Upstream reads it
+# only when GOOS is linux, and the linux build tag keeps the MIDR_EL1 fallback in
+# pkg/cpuid/cpuinfo_xplat_arm64.go off Android, which left the fields zero.
+seam pkg/cpuid/native_arm64.go
 
 # Content seam: the memory manager keeps mappings out of the address hole of a platform
 # (pkg/sentry/platform/addrhole_xplat.go and pkg/sentry/mm/addrhole_xplat.go). The Windows engine
@@ -117,6 +127,8 @@ seam pkg/sentry/fsimpl/proc/task_net.go
 # newVeth and newBridge set the Linux MTU range of the link, and newVeth counts the Ethernet header
 # in the MTU of the pair (pkg/sentry/socket/netstack/linkmtu_xplat.go).
 # combineLinkFlags checks flags against linuxFlags(nicInfo) so LinkKind.Flags (such as IFF_NOARP) round-trip.
+# stack.go and netstack_state.go also set SkipDanglingEndpoints so each guest stack owns
+# its closing TCP endpoints instead of sharing the process-wide tcpip.danglingEndpoints map.
 # netstack_state.go rebinds the proxy ARP and reverse-path policies after load.
 seam pkg/sentry/socket/netstack/stack.go
 seam pkg/sentry/socket/netstack/netstack_state.go
@@ -148,10 +160,15 @@ seam pkg/sentry/fsimpl/cgroup2fs/filesystem.go
 seam pkg/sentry/kernel/task.go
 # The run loop of a task keeps the cause of an engine fault in its kernel
 # (pkg/sentry/kernel/engine_fault_xplat.go), so a process with several sandboxes tells the faults apart.
+# It also advances the run state through executeRunState, which dispatches the
+# registered pre-exec, exec, and exit hooks (pkg/sentry/kernel/task_exit_hook_xplat.go).
+# Unhandled user faults pass signal number, address, access type, and page presence to
+# arch.Context64.SetFaultAccess (pkg/sentry/arch/signal_fault_xplat.go).
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
 # Content seam: route_localnet of one IPv4 endpoint (pkg/tcpip/network/ipv4/martian_xplat.go).
 # conf/<link>/route_localnet must not change the martian filter of other links.
+# Inline local IPv4 delivery also records LocalUDPPortUnreachable for published UDP reprobing.
 seam pkg/tcpip/network/ipv4/ipv4.go
 
 # Content seam: the memory manager reports each Sentry write into guest memory to the memory
@@ -162,6 +179,8 @@ seam pkg/sentry/mm/io.go
 # Content seams: New TCP endpoints start with the keepalive defaults of the stack, which
 # net.ipv4.tcp_keepalive_time, tcp_keepalive_intvl, and tcp_keepalive_probes set
 # (pkg/tcpip/transport/tcp/keepalive_xplat.go and pkg/tcpip/keepalive_xplat.go).
+# endpoint.go also honors Stack.SkipDanglingEndpoints so private NAT host stacks and
+# multi-sandbox guest stacks do not leak closing endpoints into the process-wide map.
 seam pkg/tcpip/transport/tcp/protocol.go
 seam pkg/tcpip/transport/tcp/endpoint.go
 # Content seam: the sender starts the retransmit timer while it has unacked data, whatever the
@@ -206,7 +225,8 @@ seam pkg/tcpip/stack/bridge.go
 # A bridged frame carries the port names that the physdev match reads, in three fields of
 # PacketBuffer (pkg/sentry/socket/netfilter/physdev_matcher_xplat.go). The bridge sets them in
 # pkg/tcpip/stack/bridge_netfilter_xplat.go. DeepCopyForForwarding releases the BufferSince view and
-# reads header lengths without pulling up the source packet buffer.
+# reads header lengths without pulling up the source packet buffer. LocalUDPPortUnreachable records
+# inline local IPv4 UDP rejections without saving state.
 seam pkg/tcpip/stack/packet_buffer.go
 # A SYN on a TCP connection in TIME_WAIT or CLOSE starts a new connection
 # (pkg/tcpip/stack/conntrack_xplat.go). The seam is one call in getConnAndUpdate.
@@ -226,6 +246,11 @@ seam pkg/tcpip/stack/stack_state_autogen.go
 # address without forwarding, as in Linux. The seam is the field Route.weakHost and one condition
 # in isValidForOutgoingRLocked; route_xplat.go sets the field.
 seam pkg/tcpip/stack/route.go
+# Content seam: a TCP bind or listen fails, as in Linux, while a listener on the same port has an
+# overlapping local address and overlapping bindToDevice (equal or either 0) without shared
+# SO_REUSEPORT (pkg/tcpip/stack/listening_ports_xplat.go). The seams are one call in
+# singleCheckEndpoint and one in singleRegisterEndpoint.
+seam pkg/tcpip/stack/transport_demuxer.go
 # Content seams: the private NAT peer meters packet-only traffic through
 # nat_bandwidth_xplat.go. Reassembly keeps original IP byte counts. The UDP
 # forwarder sets the relay owner before registration.
@@ -249,8 +274,11 @@ seam pkg/sentry/socket/netlink/netfilter/protocol.go
 # sends no acknowledgement after an error message that a handler wrote itself, as the subsystem
 # IPSET does (pkg/sentry/socket/netlink/netfilter/ipset_xplat.go). A checkpoint records a dump in
 # progress in the dumpResume field, and the restored socket ends it with NLMSG_DONE and
-# NLM_F_DUMP_INTR. The socket.go seams add the field and the beforeSave and afterLoad hooks that
-# call dump_xplat.go. The generator emits the hooks and the field into netlink_state_autogen.go.
+# NLM_F_DUMP_INTR. Socket defines beforeSave and afterLoad hooks that call dump_xplat.go, and
+# stateify emits those calls and dumpResume into netlink_state_autogen.go.
+#
+# Multicast group seams: supportedGroups includes RTNLGRP_IPV4_RULE and RTNLGRP_IPV6_RULE, and
+# joinGroups, joinGroup, and leaveGroup validate groups against joinableGroups (groups_xplat.go).
 seam pkg/sentry/socket/netlink/socket.go
 seam pkg/sentry/socket/netlink/netlink_state_autogen.go
 
@@ -279,8 +307,14 @@ linux-only pkg/safecopy/sighandler_amd64.s
 linux-only pkg/safecopy/sighandler_arm64.s
 linux-only pkg/rawfile/blockingpoll_amd64.s
 linux-only pkg/rawfile/blockingpoll_arm64.s
-linux-only pkg/ring0/pagetables/pcids_aarch64.go
 linux-only pkg/ring0/pagetables/pcids_aarch64.s
+# SealReadOnlyBinaryMappings calls unix.Auxv and SYS_MSEAL; only runsc's Linux boot invokes it.
+linux-only pkg/sentry/hostmm/mseal_unsafe.go
+
+# Content seam: init sizes limitPCID from linuxASIDBits (pcids_asid_xplat.go) instead of an MRS of
+# ID_AA64MMFR0_EL1. Linux before 4.11 raises SIGILL on that MRS, and later Linux hides the ASID width.
+# The seam also carries the Linux fence of the file.
+seam pkg/ring0/pagetables/pcids_aarch64.go
 
 # pkg/coretag: undefined: unix.Gettid on darwin.
 linux-only pkg/coretag/
@@ -320,6 +354,7 @@ linux-only pkg/sentry/platform/systrap/sysmsg/
 linux-only pkg/sentry/platform/systrap/usertrap/
 # Content seam: renderStubFilter looks the program up through lookupStubFilter. The go branch checks in
 # programs that its generator built on amd64, so other architectures build them from the rules.
+# stubInit skips mseal when msealTrapped (mseal_probe_xplat.go) finds that a seccomp filter traps it.
 seam pkg/sentry/platform/systrap/stub_unsafe.go
 # Content seam: init installs the seccomp listener through installSeccompNotifyIfFree, which falls back to
 # the futex loop on EBUSY when a parent sandbox owns the only listener of the filter chain.
@@ -364,8 +399,13 @@ linux-only pkg/sentry/fsimpl/gofer/
 seam pkg/sentry/inet/inet.go
 seam pkg/sentry/inet/inet_state_autogen.go
 seam pkg/sentry/inet/namespace.go
+# Content seam: NewSCMRights rejects file descriptions that opt out of SCM_RIGHTS
+# (such as io_uring rings, which cannot participate in uncollected AF_UNIX reference cycles).
+seam pkg/sentry/socket/control/control.go
 seam pkg/sentry/socket/hostinet/netlink.go
 seam pkg/syserr/netstack.go
+# network.Endpoint also counts inline local UDP port rejections over IPv4 for PortForwarder reprobing
+# (pkg/tcpip/transport/internal/network/packet_owner_xplat.go and pkg/tcpip/transport/udp/relay_owner_xplat.go).
 seam pkg/tcpip/transport/internal/network/endpoint.go
 
 # Content seam: the ARP endpoint answers for an address that the host routes through another link
@@ -374,7 +414,9 @@ seam pkg/tcpip/network/arp/arp.go
 
 # Content seams for a Sentry that runs inside another Sentry (docs/cli.md, section 11). The host
 # address space size is a search in an init function (pkg/abi/linux/mm_tasksize_xplat.go). The upstream
-# initializer returns 0 where it panicked. An unaligned MAP_FIXED mapping above the task size fails with ENOMEM, as in Linux. The arm64 signal frame holds the
+# initializer returns 0 where it panicked. An unaligned MAP_FIXED mapping above the task size fails with
+# ENOMEM, as in Linux. HandleUserFault also returns whether a hardware-present PMA covered the faulting
+# page so signal frames report the Linux present bit and arm64 DFSC. The arm64 signal frame holds the
 # fpsimd record, the ESR record, and the end marker (pkg/sentry/arch/signal_arm64_fpsimd_xplat.go).
 # The sysmsg thread may wake the Sentry with any val3.
 seam pkg/abi/linux/mm.go
@@ -438,19 +480,33 @@ seam pkg/sentry/kernel/shm/shm_state_autogen.go
 seam pkg/sentry/fsimpl/devpts/master.go
 seam pkg/sentry/fsimpl/devpts/replica.go
 
-# Content seam: NewSCMRights consults registered SCM_RIGHTS file filters at the single
-# descriptor resolution point (pkg/sentry/socket/control/scm_rights_filter_xplat.go),
-# refusing io_uring descriptors with EINVAL without a second user-memory fetch.
-seam pkg/sentry/socket/control/control.go
-
 # Host NVIDIA GPU proxy code is unused by gvx sandboxes on all platforms.
 # Gate it behind linux && nvproxy with Tier 2 xplat helpers in proc, nvconf,
 # and runsc/boot/filter/config (nvproxy_stub_xplat.go, hostdriver_stub_xplat.go,
 # and nvproxy_filters_xplat.go) so default builds exclude nvproxy and abi/nvgpu.
 expr pkg/sentry/fsimpl/proc/nvproxy.go linux && nvproxy
 expr pkg/sentry/devices/nvproxy/nvconf/hostdriver_unsafe.go linux && nvproxy
+# Content seam: gates nvproxyFilters via nvproxy_filters_xplat.go, and adds
+# Options.OmitInstrumentation so pkg/gvx omits runsc's wide -race/-msan/-asan rules.
 seam runsc/boot/filter/config/config.go
+# The ext nvproxy extension opens host devices relative to a pinned /dev
+# descriptor and asks devtmpfs for guest device files of the host GPUs only
+# (HostDevDirFD and DeviceFileMinors).
+seam pkg/sentry/devices/nvproxy/nvproxy.go
 
 # Content seam: hashTypeSig hashes interface types with NumMethod and String rather than
 # reflect.Type.Method, keeping cmd/link dead-method elimination active across the binary.
 seam pkg/state/graph_typecache_unsafe.go
+
+# Content seam: Inotify.Read tests whether the event queue is empty before rejecting short buffers
+# with EINVAL, matching Linux inotify_read() for blocking and non-blocking reads.
+seam pkg/sentry/vfs/inotify.go
+
+# Content seams: /dev/net/tun supports IFF_VNET_HDR, IFF_MULTI_QUEUE, TUNGETFEATURES,
+# TUNGETVNETHDRSZ, TUNSETVNETHDRSZ, TUNSETOFFLOAD, TUNSETQUEUE, partial checksum
+# completion, and TCP GSO in software (pkg/tcpip/link/tun/{vnet,mq}_xplat.go,
+# pkg/sentry/devices/tundev/vnet_xplat.go).
+seam pkg/sentry/devices/tundev/tundev.go
+seam pkg/sentry/socket/netstack/tun.go
+seam pkg/tcpip/link/tun/device.go
+seam pkg/tcpip/link/tun/tun_state_autogen.go

@@ -19,7 +19,6 @@ import (
 	"io"
 	"time"
 
-	"z.gfire.dev/gvx/internal/xsys/unix"
 	"golang.org/x/time/rate"
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/buffer"
@@ -105,22 +104,34 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 			if warnRateLimiter.Allow() {
 				ctx.Warningf("Unsupported tun flags: %x", linuxFlags)
 			}
+			return 0, err
 		}
-		return 0, fd.device.SetIff(ctx, stack.Stack, req.Name(), flags)
+		req.IFName[len(req.IFName)-1] = 0
+		ifName, err := fd.device.SetIffWithName(ctx, stack.Stack, req.Name(), flags)
+		if err != nil {
+			return 0, err
+		}
+		req.SetName(ifName)
+		_, err = req.CopyOut(t, data)
+		return 0, err
 
 	case linux.TUNSETPERSIST:
 		v := args[2].Uint()
 		return 0, fd.device.SetPersistent(v != 0)
 
 	case linux.TUNGETIFF:
+		name, flags, err := fd.device.GetIff()
+		if err != nil {
+			return 0, err
+		}
 		var req linux.IFReq
-		copy(req.IFName[:], fd.device.Name())
-		hostarch.ByteOrder.PutUint16(req.Data[:], netstack.TUNFlagsToLinux(fd.device.Flags()))
-		_, err := req.CopyOut(t, data)
+		req.SetName(name)
+		hostarch.ByteOrder.PutUint16(req.Data[:], netstack.TUNFlagsToLinux(flags))
+		_, err = req.CopyOut(t, data)
 		return 0, err
 
 	default:
-		return 0, linuxerr.ENOTTY
+		return fd.ioctlVnet(t, request, args)
 	}
 }
 
@@ -136,19 +147,20 @@ func (fd *tunFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *tunFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	data, err := fd.device.Read()
+	data, err := fd.device.ReadWithLimit(dst.NumBytes())
 	if err != nil {
 		return 0, err
 	}
 	defer data.Release()
-
-	size := data.Size()
-	n, err := io.CopyN(dst.Writer(ctx), data, dst.NumBytes())
-	if n > 0 && n < int64(size) {
-		// Not an error for partial copying. Packet truncated.
-		err = nil
+	if data.Size() == 0 {
+		return 0, nil
 	}
-	return int64(n), err
+
+	n, err := data.ReadToWriter(dst.Writer(ctx), dst.NumBytes())
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
@@ -158,22 +170,22 @@ func (fd *tunFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
-	if src.NumBytes() == 0 {
-		return 0, unix.EINVAL
-	}
 	mtu, err := fd.device.MTU()
 	if err != nil {
 		return 0, err
 	}
-	if int64(mtu) < src.NumBytes() {
-		return 0, unix.EMSGSIZE
+	if src.NumBytes() == 0 {
+		return 0, linuxerr.EINVAL
 	}
-	data := buffer.NewView(int(src.NumBytes()))
-	defer data.Release()
-	if _, err := io.CopyN(data, src.Reader(ctx), src.NumBytes()); err != nil {
+	if fd.device.MaxWriteSize(mtu) < src.NumBytes() {
+		return 0, linuxerr.EMSGSIZE
+	}
+	view := buffer.NewView(int(src.NumBytes()))
+	if _, err := io.CopyN(view, src.Reader(ctx), src.NumBytes()); err != nil {
+		view.Release()
 		return 0, err
 	}
-	return fd.device.Write(data)
+	return fd.device.Write(buffer.MakeWithView(view))
 }
 
 // Readiness implements watier.Waitable.Readiness.

@@ -103,7 +103,7 @@ func (m *RPFilterMatcher) Match(_ stack.Hook, pkt *stack.PacketBuffer, inNicName
 		return !invert, false
 	}
 	// A DHCP client sends from 0.0.0.0 to the broadcast address.
-	if src.BitLen() != 0 && src.Unspecified() && (dst == header.IPv4Broadcast || header.IsV4MulticastAddress(dst)) {
+	if src.IsValid() && src.IsUnspecified() && (dst == header.IPv4Broadcast || header.IsV4MulticastAddress(dst)) {
 		return !invert, false
 	}
 	var mark uint32

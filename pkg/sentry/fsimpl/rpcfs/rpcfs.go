@@ -98,10 +98,10 @@ type Client interface {
 	Readdir(ctx goContext.Context, relPath string) ([]Entry, error)
 	Read(ctx goContext.Context, relPath string, offset, length int64) ([]byte, error)
 	Write(ctx goContext.Context, relPath string, offset int64, data []byte) (int64, error)
-	// Create opens relPath with O_CREAT. It adds O_EXCL when flags has
-	// O_EXCL, and it truncates an existing file in the same open when flags
-	// has O_TRUNC. The Entry describes the file after that open. OpenAt
-	// therefore never sends Truncate after its own Create.
+	// Create creates a regular file at relPath with permission bits mode and
+	// Linux open flags (O_EXCL and O_TRUNC). OpenAt always sets O_EXCL so a
+	// newly created file starts empty and never triggers a second Truncate;
+	// peers that receive Create without O_EXCL obey O_TRUNC only on regular files.
 	Create(ctx goContext.Context, relPath string, mode, flags uint32) (Entry, error)
 	Mkdir(ctx goContext.Context, relPath string, mode uint32) error
 	Unlink(ctx goContext.Context, relPath string) error
@@ -735,6 +735,30 @@ func (fs *filesystem) Sync(context.Context) error             { return nil }
 func (fs *filesystem) DrainDentryCache(context.Context) error { return nil }
 func (fs *filesystem) MountOptions() string                   { return "" }
 
+// CachedChild implements vfs.FilesystemImpl.CachedChild. It inspects cached
+// children without issuing RPC calls.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	if d == nil || name == "" || name == "." || name == ".." {
+		return nil
+	}
+	parent, ok := d.Impl().(*dentry)
+	if !ok {
+		return nil
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.ancestryMu.RLock()
+	defer fs.ancestryMu.RUnlock()
+	if parent.dead || parent.children == nil {
+		return nil
+	}
+	child := parent.children[name]
+	if child == nil || child.dead || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
+}
+
 // +stateify savable
 type dentry struct {
 	vfsd vfs.Dentry
@@ -1255,6 +1279,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	mustCreate := opts.Flags&(linux.O_CREAT|linux.O_EXCL) == (linux.O_CREAT | linux.O_EXCL)
 	mayCreate := opts.Flags&linux.O_CREAT != 0
 	writable := vfs.MayWriteFileWithOpenFlags(opts.Flags)
+	truncate := opts.Flags&linux.O_TRUNC != 0
 
 	var (
 		d           *dentry
@@ -1265,6 +1290,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	if mayCreate && !rp.Done() {
 		cur := rp.Start().Impl().(*dentry)
 		cur.IncRef()
+		createRetries := 0
 		for {
 			for !rp.Final() {
 				next, _, _, sErr := fs.step(ctx, rp, cur)
@@ -1357,10 +1383,17 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 					return nil, err
 				}
 				rel := joinRel(cur.path(), name)
+				// Always create with O_EXCL so a racing host or guest creation
+				// cannot bypass symlink checks or guest VFS permission checks.
+				createFlags := (opts.Flags &^ linux.O_TRUNC) | linux.O_EXCL
 				created, cErr := doMutatingRPC(ctx, fs, func(c goContext.Context, cli Client) (Entry, error) {
-					return cli.Create(c, rel, uint32(opts.Mode.Permissions()), opts.Flags)
+					return cli.Create(c, rel, uint32(opts.Mode.Permissions()), createFlags)
 				})
 				if cErr != nil {
+					if cErr == linuxerr.EEXIST && !mustCreate && createRetries < 16 {
+						createRetries++
+						continue
+					}
 					cur.DecRef(ctx)
 					return nil, cErr
 				}
@@ -1406,7 +1439,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	defer d.DecRef(ctx)
 
 	if e.Mode&linux.S_IFMT == linux.S_IFDIR {
-		if writable {
+		if writable || truncate {
 			return nil, linuxerr.EISDIR
 		}
 		if !createdHere {
@@ -1433,7 +1466,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	if e.Mode&linux.S_IFMT != linux.S_IFREG {
 		return nil, linuxerr.ENXIO
 	}
-	if writable && fs.isReadOnly(rp.Mount()) {
+	if (writable || truncate) && fs.isReadOnly(rp.Mount()) {
 		return nil, linuxerr.EROFS
 	}
 	if !createdHere {
@@ -1442,10 +1475,9 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 			return nil, err
 		}
 	}
-	// Create applied O_TRUNC in its own open (see Client.Create). A second
-	// Truncate would repeat the mutation, split the operation, and could
-	// discard data that a host writer added after that open.
-	if opts.Flags&linux.O_TRUNC != 0 && writable && !createdHere {
+	// A freshly created file (createdHere via O_EXCL) starts empty; sending a
+	// trailing Truncate would race with host writers that append after Create.
+	if truncate && !createdHere {
 		rel := d.path()
 		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
 			return cli.Truncate(c, rel, 0)
@@ -1457,6 +1489,9 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	fd.LockFD.Init(&d.locks)
 	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), &d.vfsd, &vfs.FileDescriptionOptions{}); err != nil {
 		return nil, err
+	}
+	if createdHere {
+		fd.vfsfd.SetCreated()
 	}
 	return &fd.vfsfd, nil
 }
@@ -2054,6 +2089,12 @@ func (fd *regularFD) PWrite(ctx context.Context, src usermem.IOSequence, offset 
 func (fd *regularFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
+	if src.NumBytes() == 0 {
+		if fd.dentry.fs.isReadOnly(fd.vfsfd.Mount()) {
+			return 0, linuxerr.EROFS
+		}
+		return 0, nil
+	}
 	off := fd.off
 	if fd.vfsfd.StatusFlags()&linux.O_APPEND != 0 {
 		rel := fd.dentry.path()

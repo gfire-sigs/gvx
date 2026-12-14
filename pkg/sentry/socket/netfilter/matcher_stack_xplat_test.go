@@ -61,8 +61,8 @@ func newMatchStack(t *testing.T) *matchStack {
 		t.Fatalf("CreateNIC: %v", err)
 	}
 	for _, pa := range []tcpip.ProtocolAddress{
-		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: matchLocal4, PrefixLen: 24}},
-		{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: matchLocal6, PrefixLen: 64}},
+		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(matchLocal4, 24)},
+		{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(matchLocal6, 64)},
 	} {
 		if err := s.AddProtocolAddress(1, pa, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%v): %v", pa.AddressWithPrefix, err)

@@ -72,7 +72,9 @@ func TestProcessAttachedOutlivesHandoffDeadline(t *testing.T) {
 
 func TestProcessLauncherDeathBeforeBoundReport(t *testing.T) {
 	f := newProcessFixture(t)
-	f.timeout = 3 * time.Second
+	// The test kills the launcher at the gate instead of waiting for timeout.
+	// Allow 10s for both -race processes to arrive under load.
+	f.timeout = 10 * time.Second
 	// This scenario needs the test-only gate, even when other process tests use an explicit command.
 	binary, err := os.Executable()
 	if err != nil {
@@ -103,9 +105,7 @@ func TestProcessLauncherDeathBeforeBoundReport(t *testing.T) {
 		if waited {
 			return
 		}
-		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			t.Errorf("kill original launcher during recovery cleanup: %v", err)
-		}
+		cancel()
 		<-done
 	})
 	gate, err := listener.AcceptTCP()

@@ -93,6 +93,15 @@ restart:
 		return nil, hostarch.NoAccess, platform.ErrContextCPUPreempted
 	}
 
+	// Check registers before localAS.Touch below, which consumes any pending
+	// TLB flush.
+	regs := &ac.StateData().Regs
+	if !checkUserRegs(regs, &c.info) {
+		c.machine.Put(cpu)
+		c.interrupt.Disable()
+		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
+	}
+
 	// Set the active address space.
 	//
 	// This must be done prior to the call to Touch below. If the address
@@ -104,7 +113,7 @@ restart:
 
 	// Prepare switch options.
 	switchOpts := ring0.SwitchOpts{
-		Registers:          &ac.StateData().Regs,
+		Registers:          regs,
 		FloatingPointState: ac.FloatingPointData(),
 		PageTables:         localAS.pageTables,
 		Flush:              localAS.Touch(cpu),
@@ -112,7 +121,7 @@ restart:
 	}
 
 	// Take the blue pill.
-	at, err := cpu.SwitchToUser(switchOpts, &c.info)
+	at, err := cpu.switchToUser(switchOpts, &c.info)
 
 	// Clear the address space.
 	cpu.active.set(nil)

@@ -45,7 +45,8 @@ import (
 //	brk #brkSetTLS
 
 const (
-	arm64BRK = 0xd4200000 // brk #imm16 with imm16 in bits 20:5.
+	arm64BRK     = 0xd4200000 // brk #imm16 with imm16 in bits 20:5.
+	arm64BRKMask = 0xffe0001f
 
 	brkSyscall = 0x5c0
 	brkCTR     = 0x5c1
@@ -181,6 +182,49 @@ func (*addressSpace) PrepareForPtrace(context.Context, platform.MemoryManager) e
 // GS register.
 func (*addressSpace) UserModifiedGS(context.Context, platform.MemoryManager) error { return nil }
 
+// lookupTrapSite resolves a trap stop at addr atomically under as.mu.
+// It distinguishes an active patched site from a stale trap whose copy another
+// thread dropped or replaced, and from a genuine guest BRK.
+func (as *addressSpace) lookupTrapSite(addr uint64, inEngine bool) (siteInfo, trapSiteStatus, uint64) {
+	if addr&3 != 0 {
+		return siteInfo{}, trapSiteNone, 0
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	blk := as.blocks[blockRound(addr)]
+	if blk == nil {
+		if !inEngine && as.dropSeq > 0 && as.inGuestRange(addr, 4) {
+			return siteInfo{}, trapSiteStale, as.dropSeq | staleDropGenBit
+		}
+		return siteInfo{}, trapSiteNone, 0
+	}
+	off := int(addr - blk.base)
+	switch blk.state {
+	case blockExec:
+		if s, ok := blk.sites[uint16(off)]; ok {
+			return s, trapSiteFound, blk.gen
+		}
+		if inEngine || as.dropSeq == 0 || !blk.hasPriv {
+			return siteInfo{}, trapSiteNone, 0
+		}
+		if w := binary.LittleEndian.Uint32(blk.priv.bytes()[off : off+4]); w&arm64BRKMask != arm64BRK {
+			return siteInfo{}, trapSiteStale, blk.gen
+		}
+	case blockData:
+		if inEngine || as.dropSeq == 0 {
+			return siteInfo{}, trapSiteNone, 0
+		}
+		orig := blk.frame()
+		if orig == nil {
+			return siteInfo{}, trapSiteNone, 0
+		}
+		if w := binary.LittleEndian.Uint32(orig[off : off+4]); w&arm64BRKMask != arm64BRK {
+			return siteInfo{}, trapSiteStale, as.dropSeq | staleDropGenBit
+		}
+	}
+	return siteInfo{}, trapSiteNone, 0
+}
+
 // archEvent serves the traps of patched instructions.
 func (th *thread) archEvent(as *addressSpace, ac *arch.Context64, ev debugEvent) (outcome, bool) {
 	switch ev.Code {
@@ -191,18 +235,35 @@ func (th *thread) archEvent(as *addressSpace, ac *arch.Context64, ev debugEvent)
 		return outcome{}, false
 	}
 	if th.isFastExit(ev) {
+		th.clearStaleTrap()
 		return th.fastExit(ac, ev), true
 	}
-	site, ok := as.siteAt(ev.Addr)
-	if !ok {
+	site, status, gen := as.lookupTrapSite(ev.Addr, th.inEngineCode(ev.Addr))
+	if status != trapSiteFound {
 		if ev.Code == statusIllegalInsn && th.emulateARM64MRS(as, ev.Addr) {
+			th.clearStaleTrap()
 			if err := th.continueEvent(ev); err != nil {
 				return fatal(err, unix.EFAULT), true
 			}
 			return running, true
 		}
+		if status == trapSiteStale {
+			// A genuine trap without a patched site repeats at the same
+			// (addr, gen). Allow at most one retry per non-zero generation
+			// before reporting the guest signal.
+			if !th.allowStaleTrapRetry(ev.Addr, gen) {
+				return outcome{}, false
+			}
+			th.ctx.setPC(ev.Addr)
+			if err := th.continueEvent(ev); err != nil {
+				return fatal(err, unix.EFAULT), true
+			}
+			return running, true
+		}
+		th.clearStaleTrap()
 		return outcome{}, false
 	}
+	th.clearStaleTrap()
 	pc := ev.Addr
 	switch site.kind {
 	case siteSVC:
@@ -281,7 +342,7 @@ func (th *thread) svcSlotFault(as *addressSpace, ac *arch.Context64, ev debugEve
 // every BRK with an unknown immediate as an illegal instruction, but Linux
 // raises SIGTRAP for it.
 func (th *thread) illegalSignal(as *addressSpace, pc uint64) (linuxSig, int32) {
-	if b := as.codeBytes(pc, 4); len(b) == 4 && binary.LittleEndian.Uint32(b)&0xffe0001f == arm64BRK {
+	if b := as.codeBytes(pc, 4); len(b) == 4 && binary.LittleEndian.Uint32(b)&arm64BRKMask == arm64BRK {
 		return sigTRAP, trapBrkpt
 	}
 	return sigILL, illIllOpc

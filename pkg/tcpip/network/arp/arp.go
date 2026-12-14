@@ -19,6 +19,7 @@ package arp
 
 import (
 	"fmt"
+	"net/netip"
 	"reflect"
 
 	"z.gfire.dev/gvx/pkg/atomicbitops"
@@ -71,7 +72,7 @@ func (e *endpoint) Restore() {
 }
 
 // CheckDuplicateAddress implements stack.DuplicateAddressDetector.
-func (e *endpoint) CheckDuplicateAddress(addr tcpip.Address, h stack.DADCompletionHandler) stack.DADCheckAddressDisposition {
+func (e *endpoint) CheckDuplicateAddress(addr netip.Addr, h stack.DADCompletionHandler) stack.DADCheckAddressDisposition {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.dad.CheckDuplicateAddressLocked(addr, h)
@@ -90,7 +91,7 @@ func (*endpoint) DuplicateAddressProtocol() tcpip.NetworkProtocolNumber {
 }
 
 // SendDADMessage implements ip.DADProtocol.
-func (e *endpoint) SendDADMessage(addr tcpip.Address, _ []byte) tcpip.Error {
+func (e *endpoint) SendDADMessage(addr netip.Addr, _ []byte) tcpip.Error {
 	return e.sendARPRequest(header.IPv4Any, addr, header.EthernetBroadcastAddress)
 }
 
@@ -188,7 +189,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	switch h.Op() {
 	case header.ARPRequest:
 		stats.requestsReceived.Increment()
-		localAddr := tcpip.AddrFrom4Slice(h.ProtocolAddressTarget())
+		localAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
 
 		if !e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, localAddr) &&
 			!e.protocol.stack.ProxyARPReply(e.nic.ID(), tcpip.AddrFrom4Slice(h.ProtocolAddressSender()), localAddr) {
@@ -196,7 +197,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 			return // we have no useful answer, ignore the request
 		}
 
-		remoteAddr := tcpip.AddrFrom4Slice(h.ProtocolAddressSender())
+		remoteAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
 		remoteLinkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
 
 		switch err := e.nic.HandleNeighborProbe(header.IPv4ProtocolNumber, remoteAddr, remoteLinkAddr); err.(type) {
@@ -243,7 +244,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 
 	case header.ARPReply:
 		stats.repliesReceived.Increment()
-		addr := tcpip.AddrFrom4Slice(h.ProtocolAddressSender())
+		addr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
 		linkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
 
 		e.mu.Lock()
@@ -285,8 +286,8 @@ type protocol struct {
 
 func (p *protocol) Number() tcpip.NetworkProtocolNumber { return ProtocolNumber }
 
-func (*protocol) ParseAddresses([]byte) (src, dst tcpip.Address) {
-	return tcpip.Address{}, tcpip.Address{}
+func (*protocol) ParseAddresses([]byte) (src, dst netip.Addr) {
+	return netip.Addr{}, netip.Addr{}
 }
 
 func (p *protocol) NewEndpoint(nic stack.NetworkInterface, _ stack.TransportDispatcher) stack.NetworkEndpoint {
@@ -320,29 +321,29 @@ func (*endpoint) LinkAddressProtocol() tcpip.NetworkProtocolNumber {
 }
 
 // LinkAddressRequest implements stack.LinkAddressResolver.LinkAddressRequest.
-func (e *endpoint) LinkAddressRequest(targetAddr, localAddr tcpip.Address, remoteLinkAddr tcpip.LinkAddress) tcpip.Error {
+func (e *endpoint) LinkAddressRequest(targetAddr, localAddr netip.Addr, remoteLinkAddr tcpip.LinkAddress) tcpip.Error {
 	stats := e.stats.arp
 
 	if len(remoteLinkAddr) == 0 {
 		remoteLinkAddr = header.EthernetBroadcastAddress
 	}
 
-	if localAddr.BitLen() == 0 {
+	if !localAddr.IsValid() {
 		addr, err := e.nic.PrimaryAddress(header.IPv4ProtocolNumber)
 		if err != nil {
 			return err
 		}
 
-		if addr.Address.BitLen() == 0 {
+		if !addr.Addr().IsValid() {
 			from, ok := e.protocol.stack.FallbackARPSource(e.nic.ID())
 			if !ok {
 				stats.outgoingRequestInterfaceHasNoLocalAddressErrors.Increment()
 				return &tcpip.ErrNetworkUnreachable{}
 			}
-			addr.Address = from
+			localAddr = from
+		} else {
+			localAddr = addr.Addr()
 		}
-
-		localAddr = addr.Address
 	} else if !e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, localAddr) {
 		stats.outgoingRequestBadLocalAddressErrors.Increment()
 		return &tcpip.ErrBadLocalAddress{}
@@ -351,7 +352,7 @@ func (e *endpoint) LinkAddressRequest(targetAddr, localAddr tcpip.Address, remot
 	return e.sendARPRequest(localAddr, targetAddr, remoteLinkAddr)
 }
 
-func (e *endpoint) sendARPRequest(localAddr, targetAddr tcpip.Address, remoteLinkAddr tcpip.LinkAddress) tcpip.Error {
+func (e *endpoint) sendARPRequest(localAddr, targetAddr netip.Addr, remoteLinkAddr tcpip.LinkAddress) tcpip.Error {
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		ReserveHeaderBytes: int(e.MaxHeaderLength()),
 	})
@@ -380,7 +381,7 @@ func (e *endpoint) sendARPRequest(localAddr, targetAddr tcpip.Address, remoteLin
 }
 
 // ResolveStaticAddress implements stack.LinkAddressResolver.ResolveStaticAddress.
-func (*endpoint) ResolveStaticAddress(addr tcpip.Address) (tcpip.LinkAddress, bool) {
+func (*endpoint) ResolveStaticAddress(addr netip.Addr) (tcpip.LinkAddress, bool) {
 	if addr == header.IPv4Broadcast {
 		return header.EthernetBroadcastAddress, true
 	}

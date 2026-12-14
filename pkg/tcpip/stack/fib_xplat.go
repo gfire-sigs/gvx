@@ -17,10 +17,12 @@ package stack
 import (
 	"errors"
 	"iter"
+	"net/netip"
 	"slices"
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/atomicbitops"
+	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 )
@@ -118,10 +120,12 @@ type fibRules struct {
 }
 
 // fibState holds the policies, the counters, and the snapshots of a stack that
-// a reader uses without routeMu. Every field is atomic.
+// a reader uses without routeMu.
 //
 // +stateify savable
 type fibState struct {
+	// ruleOpMu serializes policy-rule mutations and their netlink notifications.
+	ruleOpMu sync.Mutex `state:"nosave"`
 	// proxyARP is the policy for proxy ARP. See proxyarp_xplat.go.
 	proxyARP atomic.Pointer[ProxyARPPolicy] `state:"nosave"`
 	// rpFilter is the policy for the reverse path check of received IPv4
@@ -188,6 +192,15 @@ func (f *fibRules) setRules(v6 bool, rules []PolicyRule) {
 
 func isV6Protocol(proto tcpip.NetworkProtocolNumber) bool {
 	return proto == header.IPv6ProtocolNumber
+}
+
+// WithRuleOpLock serializes policy-rule mutations and their netlink
+// notifications on s. Callers must not hold Stack.mu, Stack.routeMu, or any
+// lock that fn acquires.
+func (s *Stack) WithRuleOpLock(fn func()) {
+	s.fib.ruleOpMu.Lock()
+	defer s.fib.ruleOpMu.Unlock()
+	fn()
 }
 
 // Rules returns the routing rules of the IP family, in lookup order.
@@ -258,8 +271,8 @@ func (r *PolicyRule) sameAs(n *PolicyRule) bool {
 		r.Protocol != n.Protocol,
 		r.Invert != n.Invert,
 		n.Action == RuleActionGoto && r.Goto != n.Goto,
-		n.SrcLen != 0 && (r.SrcLen != n.SrcLen || !r.Src.Equal(n.Src)),
-		n.DstLen != 0 && (r.DstLen != n.DstLen || !r.Dst.Equal(n.Dst)),
+		n.SrcLen != 0 && (r.SrcLen != n.SrcLen || r.Src != n.Src),
+		n.DstLen != 0 && (r.DstLen != n.DstLen || r.Dst != n.Dst),
 		n.TOS != 0 && r.TOS != n.TOS:
 		return false
 	}
@@ -274,6 +287,7 @@ type RuleMatch struct {
 	HasTable  bool
 	Priority  uint32
 	HasPrio   bool
+	Invert    bool
 	InputName *string
 	OutName   *string
 	Mark      *uint32
@@ -307,6 +321,7 @@ func (m *RuleMatch) matches(r *PolicyRule) bool {
 	case m.Action != 0 && m.Action != r.Action,
 		m.HasTable && m.Table != r.Table,
 		m.HasPrio && m.Priority != r.Priority,
+		m.Invert && !r.Invert,
 		m.InputName != nil && *m.InputName != r.InputName,
 		m.OutName != nil && *m.OutName != r.OutputName,
 		m.Mark != nil && *m.Mark != r.Mark,
@@ -316,8 +331,8 @@ func (m *RuleMatch) matches(r *PolicyRule) bool {
 		m.Suppress != nil && *m.Suppress != r.SuppressPrefixLen,
 		m.SrcLen != 0 && m.SrcLen != r.SrcLen,
 		m.DstLen != 0 && m.DstLen != r.DstLen,
-		m.SrcLen != 0 && m.Src != nil && !m.Src.Equal(r.Src),
-		m.DstLen != 0 && m.Dst != nil && !m.Dst.Equal(r.Dst),
+		m.SrcLen != 0 && m.Src != nil && *m.Src != r.Src,
+		m.DstLen != 0 && m.Dst != nil && *m.Dst != r.Dst,
 		m.TOS != 0 && m.TOS != r.TOS:
 		return false
 	}
@@ -327,9 +342,8 @@ func (m *RuleMatch) matches(r *PolicyRule) bool {
 // prepare validates the rule and fills the fields that the lookup uses.
 func (r *PolicyRule) prepare(v6 bool) error {
 	bits := uint8(header.IPv4AddressSizeBits)
-	size := header.IPv4AddressSize
 	if v6 {
-		bits, size = header.IPv6AddressSizeBits, header.IPv6AddressSize
+		bits = header.IPv6AddressSizeBits
 	}
 	if r.SrcLen > bits || r.DstLen > bits {
 		return ErrRuleInvalid
@@ -347,25 +361,24 @@ func (r *PolicyRule) prepare(v6 bool) error {
 	default:
 		return ErrRuleInvalid
 	}
-	zero := make([]byte, size)
 	var err error
-	if r.src, err = ruleSubnet(r.Src, r.SrcLen, zero); err != nil {
+	if r.src, err = ruleSubnet(r.Src, r.SrcLen, int(bits)); err != nil {
 		return err
 	}
-	if r.dst, err = ruleSubnet(r.Dst, r.DstLen, zero); err != nil {
+	if r.dst, err = ruleSubnet(r.Dst, r.DstLen, int(bits)); err != nil {
 		return err
 	}
 	return nil
 }
 
-func ruleSubnet(addr tcpip.Address, length uint8, zero []byte) (tcpip.Subnet, error) {
+func ruleSubnet(addr tcpip.Address, length uint8, wantBits int) (tcpip.Subnet, error) {
 	if length == 0 {
 		return tcpip.Subnet{}, nil
 	}
-	if addr.Len() != len(zero) {
+	if addr.BitLen() != wantBits {
 		return tcpip.Subnet{}, ErrRuleInvalid
 	}
-	return tcpip.AddressWithPrefix{Address: addr, PrefixLen: int(length)}.Subnet(), nil
+	return netip.PrefixFrom(addr, int(length)).Masked(), nil
 }
 
 // RouteFlow carries the inputs of a lookup that the routing rules can match.
@@ -411,12 +424,12 @@ func (s *Stack) ruleConditionsHold(r *PolicyRule, l *routeLookup) bool {
 		if id == 0 && s.loopbackNIC != nil {
 			id = s.loopbackNIC.id
 		}
-		if n, ok := s.nics[id]; !ok || n.name != r.InputName {
+		if n, ok := s.nics[id]; !ok || n.Name() != r.InputName {
 			return false
 		}
 	}
 	if r.OutputName != "" {
-		if n, ok := s.nics[l.outputID]; !ok || n.name != r.OutputName {
+		if n, ok := s.nics[l.outputID]; !ok || n.Name() != r.OutputName {
 			return false
 		}
 	}
@@ -506,6 +519,9 @@ func (s *Stack) walkTable(table uint32, suppress int32, l *routeLookup, yield fu
 		if route.TableID() != table || route.TOS != 0 {
 			continue
 		}
+		if !route.Destination.IsValid() {
+			continue
+		}
 		if l.dst.BitLen() != 0 && !route.Destination.Contains(l.dst) {
 			continue
 		}
@@ -522,7 +538,7 @@ func (s *Stack) walkTable(table uint32, suppress int32, l *routeLookup, yield fu
 			l.err = rejectError(t)
 			return false
 		}
-		if suppress >= 0 && int32(route.Destination.Prefix()) <= suppress {
+		if suppress >= 0 && int32(route.Destination.Bits()) <= suppress {
 			continue
 		}
 		if !yield(route) {
@@ -564,20 +580,21 @@ type RouteInsertResult struct {
 // type of service, and metric. Linux keeps one route for each key unless the
 // client appends.
 func sameRouteKey(a, b *tcpip.Route) bool {
-	return a.TableID() == b.TableID() && a.Destination.Equal(b.Destination) && a.TOS == b.TOS && a.Metric == b.Metric
+	return a.TableID() == b.TableID() && a.Destination == b.Destination && a.TOS == b.TOS && a.Metric == b.Metric
 }
 
 // InsertRoute adds the route like fib_table_insert() of Linux. It returns
 // ErrRouteExists for a route that mode.Excl rejects, and ErrRouteNotFound when
 // the route is new and mode.Create is not set.
 func (s *Stack) InsertRoute(route tcpip.Route, mode RouteInsert) (RouteInsertResult, error) {
+	route.Destination = route.Destination.Masked()
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()
 
 	var res RouteInsertResult
 	var first *tcpip.Route
 	for r := s.routeTable.Front(); r != nil; r = r.Next() {
-		if r.TableID() != route.TableID() || !r.Destination.Equal(route.Destination) {
+		if r.TableID() != route.TableID() || r.Destination != route.Destination {
 			continue
 		}
 		res.SameDestination = true
@@ -621,9 +638,10 @@ func sameRouteNextHop(a, b *tcpip.Route) bool {
 // +checklocks:s.routeMu
 func (s *Stack) insertRouteLocked(route *tcpip.Route, first bool) {
 	s.fib.routesChanged()
-	prefix := route.Destination.Prefix()
+	route.Destination = route.Destination.Masked()
+	prefix := route.Destination.Bits()
 	for n := s.routeTable.Front(); n != nil; n = n.Next() {
-		np := n.Destination.Prefix()
+		np := n.Destination.Bits()
 		if np < prefix || (np == prefix && (n.Metric > route.Metric || (first && n.Metric == route.Metric))) {
 			s.routeTable.InsertBefore(n, route)
 			return
@@ -670,15 +688,15 @@ func (s *Stack) DeleteRoute(m RouteMatch) (tcpip.Route, bool) {
 func (m *RouteMatch) matches(r *tcpip.Route) bool {
 	switch {
 	case r.TableID() != m.Table,
-		!r.Destination.Equal(m.Destination),
+		r.Destination != m.Destination.Masked(),
 		r.TOS != m.TOS,
 		m.Metric != 0 && r.Metric != m.Metric,
 		m.Type != 0 && r.RouteType() != m.Type,
 		m.HasScope && r.EffectiveScope(r.Gateway.BitLen() != 0) != m.Scope,
 		m.Protocol != 0 && r.Protocol != m.Protocol,
-		m.Gateway.BitLen() != 0 && !m.Gateway.Equal(r.Gateway),
+		m.Gateway.BitLen() != 0 && m.Gateway != r.Gateway,
 		m.NIC != 0 && m.NIC != r.NIC,
-		m.PrefSrc.BitLen() != 0 && !m.PrefSrc.Equal(r.SourceHint):
+		m.PrefSrc.BitLen() != 0 && m.PrefSrc != r.SourceHint:
 		return false
 	}
 	return true

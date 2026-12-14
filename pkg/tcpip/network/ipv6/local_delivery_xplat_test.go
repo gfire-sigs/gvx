@@ -16,6 +16,7 @@ package ipv6_test
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -37,11 +38,11 @@ const (
 
 var (
 	nodeEthAddr  = tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 2, 14: 0, 15: 15})
-	nodeEthNet   = tcpip.AddressWithPrefix{Address: nodeEthAddr, PrefixLen: 64}
+	nodeEthNet   = netip.PrefixFrom(nodeEthAddr, 64)
 	nodeGateway  = tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 2, 15: 2})
-	nodeBridge   = tcpip.AddressWithPrefix{Address: tcpip.AddrFrom16([16]byte{0xfd, 0x42, 15: 1}), PrefixLen: 64}
+	nodeBridge   = netip.PrefixFrom(tcpip.AddrFrom16([16]byte{0xfd, 0x42, 15: 1}), 64)
 	nodePodAddr  = tcpip.AddrFrom16([16]byte{0xfd, 0x42, 15: 5})
-	nodeEth1Net  = tcpip.AddressWithPrefix{Address: tcpip.AddrFrom16([16]byte{0xfd, 0, 1, 0x68, 15: 5}), PrefixLen: 64}
+	nodeEth1Net  = netip.PrefixFrom(tcpip.AddrFrom16([16]byte{0xfd, 0, 1, 0x68, 15: 5}), 64)
 	internetPeer = tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x48, 0x60, 15: 0x88})
 )
 
@@ -67,18 +68,18 @@ func newNode(t *testing.T, withEth1 bool) *node {
 		addr tcpip.AddressWithPrefix
 	}
 	nics := []nicSpec{
-		{nodeLoID, loopback.New(), tcpip.AddressWithPrefix{Address: header.IPv6Loopback, PrefixLen: 128}},
+		{nodeLoID, loopback.New(), netip.PrefixFrom(header.IPv6Loopback, 128)},
 		{nodeEthID, n.eth, nodeEthNet},
 		{nodeBridgeID, n.bridge, nodeBridge},
 	}
 	routes := []tcpip.Route{
-		{Destination: tcpip.AddressWithPrefix{Address: header.IPv6Loopback, PrefixLen: 128}.Subnet(), NIC: nodeLoID},
-		{Destination: nodeBridge.Subnet(), NIC: nodeBridgeID},
-		{Destination: nodeEthNet.Subnet(), NIC: nodeEthID},
+		{Destination: netip.PrefixFrom(header.IPv6Loopback, 128), NIC: nodeLoID},
+		{Destination: nodeBridge.Masked(), NIC: nodeBridgeID},
+		{Destination: nodeEthNet.Masked(), NIC: nodeEthID},
 	}
 	if withEth1 {
 		nics = append(nics, nicSpec{nodeEth1ID, n.eth1, nodeEth1Net})
-		routes = append(routes, tcpip.Route{Destination: nodeEth1Net.Subnet(), NIC: nodeEth1ID})
+		routes = append(routes, tcpip.Route{Destination: nodeEth1Net.Masked(), NIC: nodeEth1ID})
 	}
 	routes = append(routes, tcpip.Route{Destination: header.IPv6EmptySubnet, Gateway: nodeGateway, NIC: nodeEthID})
 	for _, nic := range nics {

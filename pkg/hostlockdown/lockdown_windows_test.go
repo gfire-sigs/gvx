@@ -219,6 +219,10 @@ func TestBrokerParameterAllowlists(t *testing.T) {
 		wantErr   bool
 	}{
 		{"valid posix rename", windows.DELETE | windows.FILE_READ_ATTRIBUTES, windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS, fileRenameInformationExClass, false},
+		{"valid posix rename ignore readonly", windows.DELETE | windows.FILE_READ_ATTRIBUTES, windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS | windows.FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, fileRenameInformationExClass, false},
+		{"valid classic rename replace", windows.DELETE | windows.FILE_READ_ATTRIBUTES, 1, windows.FileRenameInformation, false},
+		{"valid classic rename no replace", windows.DELETE | windows.FILE_READ_ATTRIBUTES, 0, windows.FileRenameInformation, false},
+		{"reject classic rename invalid flag", windows.DELETE | windows.FILE_READ_ATTRIBUTES, 2, windows.FileRenameInformation, true},
 		{"valid hard link", windows.FILE_WRITE_ATTRIBUTES, 0, fileLinkInformationClass, false},
 		{"reject zero access", 0, 0, fileLinkInformationClass, true},
 		{"reject data write access", windows.FILE_WRITE_DATA, 0, fileLinkInformationClass, true},
@@ -1247,4 +1251,70 @@ func runAllowedBindChild() error {
 	}
 	_, err = conn.Write([]byte("pong\n"))
 	return err
+}
+
+func TestBrokerExistsByIDInconclusiveClassification(t *testing.T) {
+	dirs := []sealedDirMount{
+		{ntPath: `\Device\HarddiskVolume3\work`},
+		{ntPath: ""},
+	}
+
+	// OpenFileById errors: access/sharing denials are inconclusive and keep the record.
+	for _, tc := range []struct {
+		name        string
+		err         error
+		wantPresent bool
+		wantErr     bool
+	}{
+		{"access denied keeps record", windows.ERROR_ACCESS_DENIED, true, false},
+		{"sharing violation keeps record", windows.ERROR_SHARING_VIOLATION, true, false},
+		{"not found reports absent", windows.ERROR_FILE_NOT_FOUND, false, false},
+		{"path not found reports absent", windows.ERROR_PATH_NOT_FOUND, false, false},
+		{"invalid parameter reports absent", windows.ERROR_INVALID_PARAMETER, false, false},
+		{"unexpected error propagates", windows.ERROR_GEN_FAILURE, false, true},
+	} {
+		t.Run("open_"+tc.name, func(t *testing.T) {
+			present, err := brokerExistsByIDOpenError(tc.err)
+			if present != tc.wantPresent || (err != nil) != tc.wantErr {
+				t.Fatalf("brokerExistsByIDOpenError(%v) = (%t, %v), want (%t, err=%t)", tc.err, present, err, tc.wantPresent, tc.wantErr)
+			}
+		})
+	}
+
+	// queryFinalPath results: access denied and empty dm.ntPath are inconclusive and keep the record.
+	for _, tc := range []struct {
+		name        string
+		ntPath      string
+		pathErr     error
+		idxs        []int
+		wantPresent bool
+		wantErr     bool
+	}{
+		{"inside mount", `\Device\HarddiskVolume3\work\sub\a.txt`, nil, []int{0}, true, false},
+		{"outside mount", `\Device\HarddiskVolume3\other\a.txt`, nil, []int{0}, false, false},
+		{"empty mount ntPath keeps record", `\Device\HarddiskVolume3\other\a.txt`, nil, []int{1}, true, false},
+		{"path query access denied keeps record", "", windows.ERROR_ACCESS_DENIED, []int{0}, true, false},
+		{"path query not found reports absent", "", windows.ERROR_FILE_NOT_FOUND, []int{0}, false, false},
+		{"path query unexpected error propagates", "", windows.ERROR_GEN_FAILURE, []int{0}, false, true},
+	} {
+		t.Run("path_"+tc.name, func(t *testing.T) {
+			present, err := brokerExistsByIDPathResult(tc.ntPath, tc.pathErr, dirs, tc.idxs)
+			if present != tc.wantPresent || (err != nil) != tc.wantErr {
+				t.Fatalf("brokerExistsByIDPathResult(%q, %v) = (%t, %v), want (%t, err=%t)", tc.ntPath, tc.pathErr, present, err, tc.wantPresent, tc.wantErr)
+			}
+		})
+	}
+
+	for _, err := range []error{
+		windows.ERROR_INVALID_PARAMETER,
+		windows.ERROR_NOT_SUPPORTED,
+		windows.ERROR_INVALID_FUNCTION,
+	} {
+		if !isBrokerDispositionExUnsupported(err) {
+			t.Errorf("isBrokerDispositionExUnsupported(%v) = false, want true", err)
+		}
+	}
+	if isBrokerDispositionExUnsupported(windows.ERROR_ACCESS_DENIED) {
+		t.Error("isBrokerDispositionExUnsupported(ERROR_ACCESS_DENIED) = true, want false")
+	}
 }

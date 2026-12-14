@@ -1391,6 +1391,43 @@ func (g *getxattrArgs) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.LoadUint32(3, &g.Size)
 }
 
+func (f *futexWaitRestartBlockXplat) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexWaitRestartBlockXplat"
+}
+
+func (f *futexWaitRestartBlockXplat) StateFields() []string {
+	return []string{
+		"duration",
+		"addr",
+		"private",
+		"val",
+		"mask",
+	}
+}
+
+func (f *futexWaitRestartBlockXplat) beforeSave() {}
+
+// +checklocksignore
+func (f *futexWaitRestartBlockXplat) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.duration)
+	stateSinkObject.SaveUint64(1, &f.addr)
+	stateSinkObject.SaveBool(2, &f.private)
+	stateSinkObject.SaveUint32(3, &f.val)
+	stateSinkObject.SaveUint32(4, &f.mask)
+}
+
+func (f *futexWaitRestartBlockXplat) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *futexWaitRestartBlockXplat) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.duration)
+	stateSourceObject.LoadUint64(1, &f.addr)
+	stateSourceObject.LoadBool(2, &f.private)
+	stateSourceObject.LoadUint32(3, &f.val)
+	stateSourceObject.LoadUint32(4, &f.mask)
+}
+
 func init() {
 	state.RegisterNoHooks((*epollCtlArgs)(nil))
 	state.RegisterNoHooks((*epollWaitArgs)(nil))
@@ -1431,4 +1468,5 @@ func init() {
 	state.RegisterNoHooks((*waitidArgs)(nil))
 	state.RegisterNoHooks((*setxattrArgs)(nil))
 	state.RegisterNoHooks((*getxattrArgs)(nil))
+	state.RegisterNoHooks((*futexWaitRestartBlockXplat)(nil))
 }

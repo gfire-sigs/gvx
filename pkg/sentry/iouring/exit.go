@@ -18,12 +18,58 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/sync"
 )
 
-func init() {
-	kernel.RegisterTaskExitHook(onTaskExit)
-	kernel.RegisterTaskExecHook(onTaskExec)
-	kernel.RegisterTaskPreExecHook(onTaskPreExec)
+var (
+	taskHooksMu sync.Mutex
+	// +checklocks:taskHooksMu
+	taskHooksRefs int
+	// +checklocks:taskHooksMu
+	unregisterExitHook func()
+	// +checklocks:taskHooksMu
+	unregisterExecHook func()
+	// +checklocks:taskHooksMu
+	unregisterPreExecHook func()
+)
+
+func acquireTaskHooks() {
+	taskHooksMu.Lock()
+	if taskHooksRefs == 0 {
+		unregisterExitHook = kernel.RegisterTaskExitHook(onTaskExit)
+		unregisterExecHook = kernel.RegisterTaskExecHook(onTaskExec)
+		unregisterPreExecHook = kernel.RegisterTaskPreExecHook(onTaskPreExec)
+	}
+	taskHooksRefs++
+	taskHooksMu.Unlock()
+}
+
+func releaseTaskHooks() {
+	taskHooksMu.Lock()
+	if taskHooksRefs <= 0 {
+		taskHooksMu.Unlock()
+		return
+	}
+	taskHooksRefs--
+	var unExit, unExec, unPreExec func()
+	if taskHooksRefs == 0 {
+		unExit = unregisterExitHook
+		unExec = unregisterExecHook
+		unPreExec = unregisterPreExecHook
+		unregisterExitHook = nil
+		unregisterExecHook = nil
+		unregisterPreExecHook = nil
+	}
+	taskHooksMu.Unlock()
+	if unExit != nil {
+		unExit()
+	}
+	if unExec != nil {
+		unExec()
+	}
+	if unPreExec != nil {
+		unPreExec()
+	}
 }
 
 // onTaskExit cancels task-bound and inflight-tracked io_uring requests owned
@@ -71,8 +117,11 @@ func onTaskExit(t *kernel.Task) {
 	if k == nil || !k.IOUringEnabled {
 		return
 	}
-	reg := registryFor(k)
+	reg := existingRegistryFor(k)
 	if reg == nil {
+		return
+	}
+	if reg.ringCount() == 0 && reg.taskCount() == 0 {
 		return
 	}
 
@@ -102,7 +151,7 @@ func onTaskExit(t *kernel.Task) {
 	for _, r := range rings {
 		r.closeSQPollAdmission(t, false)
 		r.cancelTaskRequests(sctx, t, false)
-		r.onSQPollTaskExit(sctx, t)
+		r.onSQPollTaskExit(t)
 		r.vfsfd.DecRef(sctx)
 	}
 	dropRingFDRefs(sctx, regRings)
@@ -123,7 +172,11 @@ func onTaskPreExec(t *kernel.Task) {
 	if k == nil || !k.IOUringEnabled {
 		return
 	}
-	if tc := registryFor(k).lookupTaskCtx(t); tc != nil {
+	reg := existingRegistryFor(k)
+	if reg == nil || (reg.ringCount() == 0 && reg.taskCount() == 0) {
+		return
+	}
+	if tc := reg.lookupTaskCtx(t); tc != nil {
 		tc.execGen.Add(1)
 	}
 }
@@ -141,8 +194,11 @@ func onTaskExec(t *kernel.Task) {
 	if k == nil || !k.IOUringEnabled {
 		return
 	}
-	reg := registryFor(k)
+	reg := existingRegistryFor(k)
 	if reg == nil {
+		return
+	}
+	if reg.ringCount() == 0 && reg.taskCount() == 0 {
 		return
 	}
 	sctx := k.SupervisorContext()
@@ -167,7 +223,7 @@ func onTaskExec(t *kernel.Task) {
 	for _, r := range rings {
 		r.closeSQPollAdmission(t, true)
 		r.cancelTaskRequests(sctx, t, true)
-		r.onSQPollTaskExec(sctx, t)
+		r.onSQPollTaskExec(t)
 		r.vfsfd.DecRef(sctx)
 	}
 	dropRingFDRefs(sctx, regRings)

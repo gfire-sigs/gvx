@@ -67,11 +67,11 @@ func TestIOUringCheckpointRollbackScanRacesFutexFinalize(t *testing.T) {
 
 	hookEntered := make(chan struct{})
 	releaseHook := make(chan struct{})
-	testFutexWatcherHook = func() {
+	setTestFutexWatcherHook(func() {
 		close(hookEntered)
 		<-releaseHook
-	}
-	defer func() { testFutexWatcherHook = nil }()
+	})
+	defer func() { setTestFutexWatcherHook(nil) }()
 
 	w := futex.NewWaiter()
 	if err := fm.WaitPrepare(w, target, addr, true, 7, linux.FUTEX_BITSET_MATCH_ANY); err != nil {

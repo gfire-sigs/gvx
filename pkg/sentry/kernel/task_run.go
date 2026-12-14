@@ -313,7 +313,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 			region := trace.StartRegion(t.traceContext, faultRegion)
 			addr := hostarch.Addr(info.Addr())
-			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
+			present, err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
 			region.End()
 			if err == nil {
 				// The fault was handled appropriately.
@@ -334,11 +334,17 @@ func (app *runApp) execute(t *Task) taskRunState {
 				}
 			}
 
-			// Fixup SIGSEGV err code if necessary; MProtect is capable of unmapping
-			// address ranges from the user process, in which case the initial
-			// signal may very well have appeared as SEGV_MAPERR, but we know better.
-			if sig == linux.SIGSEGV && err == linuxerr.EPERM {
-				info.Code = 2 // SEGV_ACCERR
+			// The platform's code describes the host or hardware fault, not our
+			// vmas (KVM reports every write or instruction fetch as SEGV_ACCERR).
+			// Derive it from the vma lookup like Linux's do_user_addr_fault():
+			// bad_area_nosemaphore() or bad_area_access_error().
+			if sig == linux.SIGSEGV {
+				switch err {
+				case linuxerr.EPERM:
+					info.Code = linux.SEGV_ACCERR
+				case linuxerr.EFAULT:
+					info.Code = linux.SEGV_MAPERR
+				}
 			}
 
 			if sig == linux.SIGSEGV && t.tg.sigsegvLockCount.Load() != 0 {
@@ -356,17 +362,17 @@ func (app *runApp) execute(t *Task) taskRunState {
 			t.Debugf("Unhandled user fault: addr=%x ip=%x access=%v sig=%v err=%v", addr, t.Arch().IP(), at, sig, err)
 			t.DebugDumpState()
 
-			// Continue to signal handling. The signal frame reports the
-			// access to a handler that reads it, such as the stub of a
-			// nested Sentry.
-			t.Arch().SetFaultAccess(at)
-			//
 			// Convert a BusError error to a SIGBUS from a SIGSEGV. All
 			// other info bits stay the same (address, etc.).
 			if _, ok := err.(*memmap.BusError); ok {
 				sig = linux.SIGBUS
 				info.Signo = int32(linux.SIGBUS)
 			}
+
+			// Continue to signal handling. The signal frame reports the
+			// access and page presence to a handler that reads them, such
+			// as the stub of a nested Sentry.
+			t.Arch().SetFaultAccess(info.Signo, info.Addr(), at, present)
 		}
 
 		switch sig {

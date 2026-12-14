@@ -17,8 +17,11 @@
 package gvx
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"slices"
 	"sync"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -35,46 +38,79 @@ type deferredMmapSealer interface {
 	SealWithMmapTrap(mapsFD int, installFilter func(seccomp.RuleSet) error) error
 }
 
-// procLockdownMu serializes pre-lockdown /proc/self/maps opening and
-// hostlockdown.Apply across concurrent Sandboxes in one process.
-var procLockdownMu sync.Mutex
-
 // applyHostLockdown applies Landlock and seccomp containment. For deferred KVM
 // mmap trapping, it opens /proc/self/maps before Landlock runs. SealWithMmapTrap
 // then maps pre-lockdown VMAs right after hostlockdown.Apply installs seccomp.
 func (s *Sandbox) applyHostLockdown() (hostlockdown.Status, error) {
-	procLockdownMu.Lock()
-	defer procLockdownMu.Unlock()
+	return s.applyHostLockdownWith(hostlockdown.Apply, hostlockdown.IsLockedDown, nil)
+}
 
-	opts := s.lockdownOptions()
-	mapsFD := -1
-	sealer, hasSealer := s.plat.(deferredMmapSealer)
-	if hasSealer {
-		if err := sealer.SealError(); err != nil {
-			return hostlockdown.Status{}, err
+func (s *Sandbox) applyHostLockdownWith(
+	applyFn func(hostlockdown.Options) (hostlockdown.Status, error),
+	isLockedFn func() bool,
+	overrideFilter func() error,
+) (hostlockdown.Status, error) {
+	recvMsgFDs := s.snapshotExtRecvMsgFDs()
+	devices := s.snapshotExtDevices()
+	st, installedBySelf, err := func() (hostlockdown.Status, bool, error) {
+		procLockdownMu.Lock()
+		defer procLockdownMu.Unlock()
+
+		opts := s.lockdownOptions()
+		mapsFD := -1
+		sealer, hasSealer := s.plat.(deferredMmapSealer)
+		if hasSealer {
+			if err := sealer.SealError(); err != nil {
+				return hostlockdown.Status{}, false, err
+			}
 		}
-	}
-	if hasSealer && sealer.NeedsDeferredMmapTrap() {
-		if hostlockdown.IsLockedDown() {
-			return hostlockdown.Status{}, fmt.Errorf("kvm deferred mmap trap unavailable: %w", ErrLockdownActive)
+		if hasSealer && sealer.NeedsDeferredMmapTrap() {
+			if isLockedFn() {
+				return hostlockdown.Status{}, false, fmt.Errorf("kvm deferred mmap trap unavailable: %w", ErrLockdownActive)
+			}
+			fd, err := unix.Open("/proc/self/maps", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return hostlockdown.Status{}, false, fmt.Errorf("open /proc/self/maps for kvm lockdown: %w", err)
+			}
+			defer unix.Close(fd)
+			mapsFD = fd
 		}
-		fd, err := unix.Open("/proc/self/maps", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		baseFilter := overrideFilter
+		if baseFilter == nil {
+			baseFilter = s.syscallFilterWithMapsFD(mapsFD)
+		}
+		opts.InstallSyscallFilter = baseFilter
+		installed := false
+		opts.OnApplied = func() {
+			installed = true
+			recordProcessExtensionLockdown(recvMsgFDs, devices)
+		}
+		st, err := applyFn(opts)
 		if err != nil {
-			return hostlockdown.Status{}, fmt.Errorf("open /proc/self/maps for kvm lockdown: %w", err)
+			return st, false, err
 		}
-		defer unix.Close(fd)
-		mapsFD = fd
-	}
-	opts.InstallSyscallFilter = s.syscallFilterWithMapsFD(mapsFD)
-	st, err := hostlockdown.Apply(opts)
+		// Guard against a direct hostlockdown.Apply racing between IsLockedDown and
+		// Apply above, which skips InstallSyscallFilter and leaves KVM unsealed.
+		if hasSealer && sealer.NeedsDeferredMmapTrap() {
+			return hostlockdown.Status{}, false, fmt.Errorf("kvm deferred mmap trap unavailable: %w", ErrLockdownActive)
+		}
+		return st, installed, nil
+	}()
 	if err != nil {
 		return st, err
 	}
-	// Guard against a direct hostlockdown.Apply racing between IsLockedDown and
-	// Apply above, which skips InstallSyscallFilter and leaves KVM unsealed.
-	if hasSealer && sealer.NeedsDeferredMmapTrap() {
-		return hostlockdown.Status{}, fmt.Errorf("kvm deferred mmap trap unavailable: %w", ErrLockdownActive)
+	if !installedBySelf {
+		if err := s.verifyActiveExtensionLockdown(); err != nil {
+			return hostlockdown.Status{}, err
+		}
 	}
+	// Apply returns the status of an earlier lockdown when one is active, so
+	// check the ABI that it actually enforced before granting host devices.
+	weak, err := checkDeviceLockdown(devices, runtime.GOOS, s.cfg.AllowBindAttach, st.LandlockABI, s.cfg.DeviceLandlockV4)
+	if err != nil {
+		return hostlockdown.Status{}, fmt.Errorf("gvx: extension host devices: %w", err)
+	}
+	warnDeviceLandlockV4(s.cfg.Warnings, weak, st.LandlockABI)
 	return st, nil
 }
 
@@ -147,13 +183,22 @@ func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 			// The C library of a cgo build creates threads with clone3 or with
 			// its own clone flags.
 			CgoEnabled: cgoBuild,
+			// The race rules of runsc allow clone and openat with any arguments.
+			// raceRuntimeRules adds the one call that the race runtime needs.
+			OmitInstrumentation: true,
+			// gvx does not force GODEBUG=madvdontneed=0, and both the Go
+			// runtime and pgalloc call madvise(MADV_DONTNEED).
+			NoMadvFree: true,
 		}
+		deviceRules := s.extensionDeviceSeccompRules(&opt)
 		rules, denyRules := config.Rules(opt)
+		rules.Merge(raceRuntimeRules())
+		rules.Merge(deviceRules)
 		rules.Merge(embedderRules(s.cfg, hostDirs, len(s.volumes) > 0 || s.rootVolume != nil))
-		if len(s.extRecvMsgFDs) > 0 {
-			rules.Merge(extensionSeccompRules(s.extRecvMsgFDs))
+		if extFDs := s.snapshotExtRecvMsgFDs(); len(extFDs) > 0 {
+			rules.Merge(extensionSeccompRules(extFDs))
 		}
-		if helperPIDs := s.extensionHelperPIDs(); len(helperPIDs) > 0 {
+		if helperPIDs := s.allLiveHelperPIDs(); len(helperPIDs) > 0 {
 			rules.Merge(helperChildSeccompRules(helperPIDs))
 		}
 		if cgoBuild {
@@ -319,6 +364,23 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT | unix.AT_STATX_DONT_SYNC),
 			seccomp.EqualTo(unix.STATX_BASIC_STATS | unix.STATX_BTIME),
 		})
+		// hostfs checks symlink refusals with fstatat(AT_SYMLINK_NOFOLLOW),
+		// which upstream removed from hostFilesystemFilters.
+		rules.Add(unix.SYS_NEWFSTATAT, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW),
+		})
+		if runtime.GOOS == "android" || !openat2Supported() {
+			// hostfs falls back to single-component openat(O_NOFOLLOW|O_CLOEXEC)
+			// when openat2 is unavailable (e.g. Android or older Linux kernels).
+			rules.Add(unix.SYS_OPENAT, seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.MaskedEqual(unix.O_NOFOLLOW|unix.O_CLOEXEC, unix.O_NOFOLLOW|unix.O_CLOEXEC),
+			})
+		}
 	}
 	if volumes && !hostDirs {
 		// An ext4lite volume holds an exclusive lock on its image file. The
@@ -429,6 +491,16 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 	return rules
 }
 
+func (s *Sandbox) allLiveHelperPIDs() []int {
+	pids := s.extensionHelperPIDs()
+	for _, pid := range liveExtensionHelperPIDs() {
+		if !slices.Contains(pids, pid) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
 func (s *Sandbox) extensionHelperPIDs() []int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -537,3 +609,13 @@ func extensionSeccompRules(recvMsgFDs []int) seccomp.SyscallRules {
 	}
 	return rules
 }
+
+// openat2Supported reports whether the host kernel implements openat2(2).
+var openat2Supported = sync.OnceValue(func() bool {
+	var how unix.OpenHow
+	fd, err := unix.Openat2(-1, "", &how)
+	if fd >= 0 {
+		_ = unix.Close(fd)
+	}
+	return !errors.Is(err, unix.ENOSYS)
+})

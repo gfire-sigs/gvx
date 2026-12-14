@@ -16,7 +16,7 @@ package iouring
 
 import (
 	"context"
-	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -68,8 +68,11 @@ type Ring struct {
 	deferTaskrun bool
 
 	// eventFDAtomic mirrors eventFD for lock-free self-wakeup detection inside
-	// NotifyEvent without violating Lock Invariant I7.
-	eventFDAtomic atomic.Pointer[eventfd.EventFileDescription] `state:"nosave"`
+	// NotifyEvent without violating Lock Invariant I7. eventFDHostBacked
+	// mirrors whether that registered eventfd has been backed by a host fd so
+	// NotifyEvent never acquires efd.mu under efd.queue.mu.
+	eventFDAtomic     atomic.Pointer[eventfd.EventFileDescription] `state:"nosave"`
+	eventFDHostBacked atomic.Bool                                  `state:"nosave"`
 
 	// taskrunMu is a leaf lock serializing pendingTaskWork, notifyClosed,
 	// deferNotifyPending, deferNotifyEventFD, and atomic IORING_SQ_TASKRUN
@@ -88,6 +91,11 @@ type Ring struct {
 	notifyActive int `state:"nosave"`
 	// +checklocks:taskrunMu
 	notifyIdleCh chan struct{} `state:"nosave"`
+
+	// registerMu serializes Ring.Register restriction enforcement and handler
+	// execution against IORING_REGISTER_ENABLE_RINGS / IORING_REGISTER_RESTRICTIONS
+	// (rank above submitMu).
+	registerMu sync.RWMutex `state:"nosave"`
 
 	submitMu sync.Mutex `state:"nosave"`
 	// +checklocks:submitMu
@@ -223,6 +231,11 @@ func (r *Ring) afterLoad(ctx context.Context) {
 	r.submitMu.Unlock()
 	r.tableMu.Lock()
 	r.eventFDAtomic.Store(r.eventFD)
+	if r.eventFD != nil {
+		r.eventFDHostBacked.Store(r.eventFD.IsHostBacked())
+	} else {
+		r.eventFDHostBacked.Store(false)
+	}
 	r.tableMu.Unlock()
 }
 
@@ -300,7 +313,7 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 		mf = k.MemoryFile()
 	}
 	if mf == nil {
-		panic(fmt.Sprintf("context.Context %T lacks non-nil MemoryFile", ctx))
+		return nil, linuxerr.EINVAL
 	}
 
 	reg := registryFor(k)
@@ -354,13 +367,13 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 	}
 
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
-	ringsFR, err := mf.Allocate(uint64(ringsSize), pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID})
+	ringsFR, err := allocateHostAligned(mf, uint64(ringsSize), pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID})
 	if err != nil {
 		reg.releaseRing()
 		releaseSQPollCap()
 		return nil, linuxerr.ENOMEM
 	}
-	sqesFR, err := mf.Allocate(uint64(sqesSize), pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID})
+	sqesFR, err := allocateHostAligned(mf, uint64(sqesSize), pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID})
 	if err != nil {
 		mf.DecRef(ringsFR)
 		reg.releaseRing()
@@ -465,6 +478,11 @@ func FromFile(f *vfs.FileDescription) (*Ring, bool) {
 	return r, ok
 }
 
+// DenySCMRights opts io_uring ring descriptors out of AF_UNIX SCM_RIGHTS
+// transfer so a ring cannot form an uncollectable Ring <-> AF_UNIX cycle
+// through its own fixed file table.
+func (*Ring) DenySCMRights() bool { return true }
+
 // Disabled reports whether the ring is in the R_DISABLED state.
 //
 // +checklocksexclude:r.submitMu
@@ -482,6 +500,9 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 	}
 	opts.MaxPerms.Execute = false
 
+	if opts.Offset >= linux.IORING_OFF_PBUF_RING && opts.Offset < linux.IORING_OFF_PBUF_RING+(uint64(math.MaxUint16+1)<<linux.IORING_OFF_PBUF_SHIFT) {
+		return r.configurePbufMMap(opts)
+	}
 	var m *regionMappable
 	switch opts.Offset & linux.IORING_OFF_MMAP_MASK {
 	case linux.IORING_OFF_SQ_RING, linux.IORING_OFF_CQ_RING:
@@ -494,8 +515,6 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 			return linuxerr.EINVAL
 		}
 		m = &r.mem.sqesMappable
-	case linux.IORING_OFF_PBUF_RING:
-		return r.configurePbufMMap(opts)
 	default:
 		return linuxerr.EINVAL
 	}
@@ -644,7 +663,7 @@ func (r *Ring) releaseResources(ctx gvisorctx.Context, onDropLane bool) {
 	r.clearEventFD(ctx)
 	r.clearFiles(ctx)
 	r.clearPersonalities()
-	r.clearPbufs(ctx)
+	r.clearPbufs()
 	r.clearBuffers(ctx)
 	r.submitMu.Lock()
 	r.mem.release()
@@ -829,9 +848,10 @@ func (r *Ring) cancelTaskRequests(ctx gvisorctx.Context, t *kernel.Task, cancelA
 	var owned []*Request
 	for _, req := range r.inflight {
 		switch {
-		case !tgAlive && r.chainPinsThreadGroupLocked(req, exitingTG):
+		case (!tgAlive || cancelAll) && r.chainPinsThreadGroupLocked(req, exitingTG):
 		case r.revokedLocked(req):
 		case req.ownerTask == t && (cancelAll || !r.survivesTaskExitLocked(req, tgAlive)):
+		case cancelAll && exitingTG != nil && req.ownerTask != nil && req.ownerTask.ThreadGroup() == exitingTG:
 		default:
 			continue
 		}
@@ -998,20 +1018,16 @@ func (r *Ring) waitTaskWorkNotifyIdleUntil(ctx context.Context, deadline time.Ti
 	}
 }
 
-// +checklocksexclude:r.taskrunMu
-func (r *Ring) notifyActiveCount() int {
-	r.taskrunMu.Lock()
-	n := r.notifyActive
-	r.taskrunMu.Unlock()
-	return n
-}
-
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 // +checklocksexclude:r.taskrunMu
 func (r *Ring) runTaskWorkNotify() {
 	defer func() {
+		// Drop the notifier's teardown reference before clearing notifyActive
+		// and closing notifyIdleCh so any waiter observing idle state also
+		// observes teardownRefs already decremented.
+		r.decTeardownRef()
 		r.taskrunMu.Lock()
 		r.notifyActive--
 		if r.notifyActive == 0 && r.notifyIdleCh != nil {
@@ -1019,7 +1035,6 @@ func (r *Ring) runTaskWorkNotify() {
 			r.notifyIdleCh = nil
 		}
 		r.taskrunMu.Unlock()
-		r.decTeardownRef()
 	}()
 	ctx := gvisorctx.Background()
 	if r.k != nil {

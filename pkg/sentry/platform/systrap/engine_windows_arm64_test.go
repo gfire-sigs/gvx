@@ -19,6 +19,7 @@ package systrap
 import (
 	"bytes"
 	"debug/elf"
+	"encoding/binary"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -350,4 +351,73 @@ func TestPrivilegedOp02MRSRaisesSIGILL(t *testing.T) {
 	r.program(words(0xd5300000), gSyscall(93))
 	si, _, err := r.run()
 	wantSignal(t, si, err, linux.SIGILL)
+}
+
+func TestLookupTrapSiteClassifiesActiveStaleAndGenuine(t *testing.T) {
+	prev := fastPathMode
+	fastPathMode = fastPathOff
+	t.Cleanup(func() { fastPathMode = prev })
+
+	r := newRig(t, newPlatform(t))
+	sc := gSyscall(172)
+	svcAddr := codeVA + uint64(len(sc)) - syscallWidth
+	brkAddr := codeVA + uint64(len(sc))
+	r.program(sc, gTraceBreak())
+
+	si, _, err := r.run()
+	mustSyscall(t, si, err, 172, r.ac)
+
+	if site, status, gen := r.as.lookupTrapSite(svcAddr, false); status != trapSiteFound || site.kind != siteSVC || gen == 0 {
+		t.Fatalf("active site lookup = (%+v, %v, %d), want (siteSVC, trapSiteFound, >0)", site, status, gen)
+	}
+
+	dropExecBlock(t, r.as, codeVA)
+
+	if _, status, gen := r.as.lookupTrapSite(svcAddr, false); status != trapSiteStale || gen == 0 {
+		t.Fatalf("dropped svc lookup = (%v, %d), want (trapSiteStale, >0)", status, gen)
+	}
+	if _, status, _ := r.as.lookupTrapSite(svcAddr, true); status != trapSiteNone {
+		t.Fatalf("in-engine lookup = %v, want trapSiteNone", status)
+	}
+	if _, status, _ := r.as.lookupTrapSite(brkAddr, false); status != trapSiteNone {
+		t.Fatalf("genuine BRK lookup = %v, want trapSiteNone", status)
+	}
+
+	// After unmapping the block, lookupTrapSite must still classify a stale
+	// trap in guest range as trapSiteStale with a non-zero generation.
+	r.as.Unmap(hostarch.Addr(codeVA), blockSize)
+	if _, status, gen := r.as.lookupTrapSite(svcAddr, false); status != trapSiteStale || gen == 0 {
+		t.Fatalf("unmapped svc lookup = (%v, %d), want (trapSiteStale, >0)", status, gen)
+	}
+
+	// Re-patch with the fast path so svc #0 becomes a branch to a trampoline slot.
+	// A stale debug trap at svcAddr must still classify as stale.
+	rf := newRig(t, newFastPlatform(t))
+	fastSVCAddr := codeVA + uint64(len(sc)) - syscallWidth
+	rf.program(sc, gSyscall(93))
+	si, _, err = rf.run()
+	mustSyscall(t, si, err, 172, rf.ac)
+	if got := fastStats(t, rf).traps.Load(); got < 1 {
+		t.Fatalf("fast traps = %d, want >= 1", got)
+	}
+
+	dropExecBlock(t, rf.as, codeVA)
+
+	if err := rf.as.patchBlock(rf.rctx, rf.mm, codeVA); err != nil {
+		t.Fatalf("patchBlock(fast): %v", err)
+	}
+	if _, ok := rf.as.siteAt(fastSVCAddr); ok {
+		t.Fatalf("fast siteAt(%#x) returned true, want branch without debug site", fastSVCAddr)
+	}
+	rf.as.mu.Lock()
+	blk := rf.as.blocks[codeVA]
+	off := int(fastSVCAddr - codeVA)
+	patchedWord := binary.LittleEndian.Uint32(blk.priv.bytes()[off : off+4])
+	rf.as.mu.Unlock()
+	if patchedWord&0xfc000000 != 0x14000000 {
+		t.Fatalf("patched fast svc word = %#x, want unconditional B branch", patchedWord)
+	}
+	if _, status, gen := rf.as.lookupTrapSite(fastSVCAddr, false); status != trapSiteStale || gen == 0 {
+		t.Fatalf("re-patched fast-branch svc lookup = (%v, %d), want (trapSiteStale, >0)", status, gen)
+	}
 }

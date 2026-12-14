@@ -16,6 +16,7 @@ package netstack
 
 import (
 	"io"
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -48,7 +49,7 @@ func vethTCPPair(tb testing.TB, wrap func(*veth.Endpoint) stack.LinkEndpoint) (*
 		}
 		addr := tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddrFrom4([4]byte{10, 1, 0, byte(i + 1)}).WithPrefix(),
+			AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 1, 0, byte(i + 1)}), 32),
 		}
 		if err := s.AddProtocolAddress(1, addr, stack.AddressProperties{}); err != nil {
 			tb.Fatalf("AddProtocolAddress: %v", err)

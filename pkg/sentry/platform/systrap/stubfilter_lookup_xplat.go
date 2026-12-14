@@ -19,6 +19,7 @@ package systrap
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 
 	"z.gfire.dev/gvx/pkg/seccomp/precompiledseccomp"
@@ -26,10 +27,11 @@ import (
 )
 
 // The go branch of gVisor checks in stubfilter_precompiled.go, which its
-// generator built on amd64. The programs of another architecture differ in
-// their rules and variables, so a program rendered from that file fails on
-// arm64 with "called with inconsistent vars". Other architectures build the
-// programs from the rules of the stubfilter package, once, as the generator does.
+// generator built on amd64. Non-amd64 hosts compile all stub programs at
+// runtime because their rules and variables differ from the amd64 file. On
+// amd64, lookupStubFilter also compiles StubProcess at runtime so
+// setStubGSBase can invoke arch_prctl(ARCH_SET_GS) from initStubProcess
+// without editing upstream stubfilter files.
 var (
 	runtimeStubFiltersOnce sync.Once
 	runtimeStubFilters     map[string]precompiledseccomp.Program
@@ -38,11 +40,11 @@ var (
 
 // lookupStubFilter returns the program for name and whether it exists.
 func lookupStubFilter(name string) (precompiledseccomp.Program, bool) {
-	if runtime.GOARCH == "amd64" {
+	if runtime.GOARCH == "amd64" && name != stubfilter.StubProcessName {
 		return GetPrecompiled(name)
 	}
 	runtimeStubFiltersOnce.Do(func() {
-		programs, err := stubfilter.PrecompiledPrograms()
+		programs, err := stubfilter.RuntimePrecompiledPrograms()
 		if err != nil {
 			runtimeStubFiltersErr = err
 			return
@@ -56,5 +58,10 @@ func lookupStubFilter(name string) (precompiledseccomp.Program, bool) {
 		panic(fmt.Sprintf("cannot build the seccomp programs of the stubs: %v", runtimeStubFiltersErr))
 	}
 	p, ok := runtimeStubFilters[name]
+	if ok {
+		// RenderInstructions writes variable values into Bytecode32 in place,
+		// so return an isolated copy matching GetPrecompiled.
+		p.Bytecode32 = slices.Clone(p.Bytecode32)
+	}
 	return p, ok
 }

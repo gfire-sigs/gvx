@@ -223,11 +223,6 @@ func (gt *goroutineTracker) waitIdleUntil(ctx context.Context, deadline time.Tim
 	return gt.waitUntil(ctx, 0, true, deadline)
 }
 
-// waitKindIdleUntil is waitIdleUntil for one kind.
-func (gt *goroutineTracker) waitKindIdleUntil(ctx context.Context, kind goroutineKind, deadline time.Time) error {
-	return gt.waitUntil(ctx, kind, false, deadline)
-}
-
 func (gt *goroutineTracker) waitUntil(ctx context.Context, kind goroutineKind, all bool, deadline time.Time) error {
 	if gt == nil {
 		return nil

@@ -40,7 +40,7 @@ var (
 // collectUnix applies the rule of crypto/x509 on Linux. SSL_CERT_FILE replaces
 // files, and SSL_CERT_DIR replaces dirs. It reads the first file that exists,
 // and every directory.
-func collectUnix(getenv func(string) string, files, dirs []string) ([][]byte, error) {
+func (c *rootCollector) collectUnix(getenv func(string) string, files, dirs []string) error {
 	explicitFile := getenv("SSL_CERT_FILE")
 	if explicitFile != "" {
 		files = []string{explicitFile}
@@ -48,12 +48,10 @@ func collectUnix(getenv func(string) string, files, dirs []string) ([][]byte, er
 	if explicit := getenv("SSL_CERT_DIR"); explicit != "" {
 		dirs = strings.Split(explicit, ":")
 	}
-	var out [][]byte
 	var errs []error
 	for _, file := range files {
-		ders, err := readCertFile(file)
+		err := c.readCertFile(file)
 		if err == nil {
-			out = append(out, ders...)
 			break
 		}
 		if explicitFile != "" || !errors.Is(err, fs.ErrNotExist) {
@@ -64,11 +62,9 @@ func collectUnix(getenv func(string) string, files, dirs []string) ([][]byte, er
 		if dir == "" {
 			continue
 		}
-		ders, err := readCertDir(dir)
-		if err != nil {
+		if err := c.readCertDir(dir); err != nil {
 			errs = append(errs, err)
 		}
-		out = append(out, ders...)
 	}
-	return out, errors.Join(errs...)
+	return errors.Join(errs...)
 }

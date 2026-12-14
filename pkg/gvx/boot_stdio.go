@@ -63,14 +63,36 @@ func newTTYState(in io.Reader, out io.Writer, rawHost bool, rows, cols uint16) *
 	return t
 }
 
+// newOutputOnlyTTYState creates a TTY backed only by out that reports EOF on
+// reads without starting a host stdin pump.
+func newOutputOnlyTTYState(out io.Writer, outMu *sync.Mutex) *ttyState {
+	t := newTTYState(nil, out, false, 0, 0)
+	t.outputOnly = true
+	t.hostEOF = true
+	t.ktty.SetDeviceID(linux.TTYAUX_MAJOR, consoleDevMinor)
+	if outMu != nil {
+		t.outMu = outMu
+	}
+	return t
+}
+
 func (t *ttyState) IncRef()                  {}
 func (t *ttyState) DecRef(gvcontext.Context) {}
 
 func (t *ttyState) OpenTTY(ctx gvcontext.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	if mnt != nil && mnt.Options().Flags.NoDev {
+		return nil, linuxerr.EACCES
+	}
 	t.mu.Lock()
 	in := t.in
 	out := t.out
 	t.mu.Unlock()
+	if !vfs.MayReadFileWithOpenFlags(opts.Flags) {
+		in = nil
+	}
+	if !vfs.MayWriteFileWithOpenFlags(opts.Flags) {
+		out = nil
+	}
 	fd := &stdioFD{
 		stream: stdioStreamCTTY,
 		reader: in,
@@ -79,7 +101,10 @@ func (t *ttyState) OpenTTY(ctx gvcontext.Context, mnt *vfs.Mount, vfsd *vfs.Dent
 		mu:     t.outMu,
 	}
 	if err := fd.vfsfd.Init(fd, opts.Flags, auth.CredentialsFromContext(ctx), mnt, vfsd, &vfs.FileDescriptionOptions{
-		SpecialFile: true,
+		DenyPRead:         true,
+		DenyPWrite:        true,
+		UseDentryMetadata: true,
+		SpecialFile:       true,
 	}); err != nil {
 		return nil, err
 	}
@@ -562,7 +587,7 @@ func (t *ttyState) readReadiness() waiter.EventMask {
 	if len(t.readBuf) > 0 || t.pendingEOF || t.hostEOF {
 		mask |= waiter.ReadableEvents
 	}
-	if t.hostEOF && len(t.readBuf) == 0 {
+	if !t.outputOnly && t.hostEOF && len(t.readBuf) == 0 {
 		mask |= waiter.EventHUp
 	}
 	return mask
@@ -629,7 +654,9 @@ func (f *stdioFD) Release(gvcontext.Context) {}
 func (f *stdioFD) EventRegister(e *waiter.Entry) error {
 	if f.tty != nil {
 		f.tty.wq.EventRegister(e)
-		f.tty.ensurePumpStarted()
+		if f.vfsfd.Dentry() == nil || f.vfsfd.IsReadable() {
+			f.tty.ensurePumpStarted()
+		}
 	}
 	if f.pump != nil {
 		f.pump.register(e)
@@ -654,10 +681,11 @@ func (f *stdioFD) Readiness(mask waiter.EventMask) waiter.EventMask {
 		return waiter.ReadableEvents | waiter.WritableEvents
 	}
 	var ready waiter.EventMask
-	if f.writer != nil {
+	initialized := f.vfsfd.Dentry() != nil
+	if (!initialized && f.writer != nil) || f.vfsfd.IsWritable() {
 		ready |= waiter.WritableEvents
 	}
-	if f.reader != nil || f.vfsfd.IsReadable() {
+	if (!initialized && f.reader != nil) || f.vfsfd.IsReadable() {
 		ready |= f.tty.readReadiness()
 	}
 	return ready & mask
@@ -808,6 +836,9 @@ func (f *stdioFD) Ioctl(ctx gvcontext.Context, _ usermem.IO, _ uintptr, args arc
 	}
 
 	cmd := args[1].Uint()
+	if (f.stream == stdioStreamConsole || f.tty.outputOnly) && (cmd == linux.TIOCGPTN || cmd == linux.TIOCSPTLCK) {
+		return 0, linuxerr.ENOTTY
+	}
 	switch cmd {
 	case linux.TCGETS, linux.TCSETS, linux.TCSETSW, linux.TCSETSF,
 		linux.TCGETS2, linux.TCSETS2, linux.TCSETSW2, linux.TCSETSF2:
@@ -817,7 +848,8 @@ func (f *stdioFD) Ioctl(ctx gvcontext.Context, _ usermem.IO, _ uintptr, args arc
 	case linux.TIOCGPGRP, linux.TIOCSPGRP, linux.TIOCGSID:
 		return 0, f.tty.ioctlProcessGroup(ctx, t, cmd, args[2].Pointer())
 	case linux.TIOCSCTTY, linux.TIOCNOTTY, linux.TIOCGPTN, linux.FIONREAD, linux.TCFLSH:
-		return 0, f.tty.ioctlControl(ctx, t, cmd, args[2])
+		isReadable := f.vfsfd.Dentry() == nil || f.vfsfd.IsReadable()
+		return 0, f.tty.ioctlControl(ctx, t, cmd, args[2], isReadable)
 	case linux.TCSBRK, linux.TIOCSPTLCK:
 		return 0, nil
 	default:
@@ -880,11 +912,13 @@ func (t *ttyState) ioctlProcessGroup(ctx gvcontext.Context, tsk *kernel.Task, cm
 	switch cmd {
 	case linux.TIOCGPGRP:
 		if t.ktty != nil {
-			if pgid, err := tsk.ThreadGroup().ForegroundProcessGroupID(t.ktty); err == nil {
-				ret := primitive.Int32(pgid)
-				_, cErr := ret.CopyOut(tsk, argPtr)
-				return cErr
+			pgid, err := tsk.ThreadGroup().ForegroundProcessGroupID(t.ktty)
+			if err != nil {
+				return err
 			}
+			ret := primitive.Int32(pgid)
+			_, cErr := ret.CopyOut(tsk, argPtr)
+			return cErr
 		}
 		t.mu.Lock()
 		fg := t.fgPgrp
@@ -897,20 +931,24 @@ func (t *ttyState) ioctlProcessGroup(ctx gvcontext.Context, tsk *kernel.Task, cm
 		if _, err := pgid.CopyIn(tsk, argPtr); err != nil {
 			return err
 		}
+		if t.ktty != nil {
+			if err := tsk.ThreadGroup().SetForegroundProcessGroupID(ctx, t.ktty, kernel.ProcessGroupID(pgid)); err != nil {
+				return err
+			}
+		}
 		t.mu.Lock()
 		t.fgPgrp = int32(pgid)
 		t.mu.Unlock()
-		if t.ktty != nil && tsk.ThreadGroup().TTY() == t.ktty {
-			return tsk.ThreadGroup().SetForegroundProcessGroupID(ctx, t.ktty, kernel.ProcessGroupID(pgid))
-		}
 		return nil
 	default:
 		if t.ktty != nil {
-			if sid, err := tsk.ThreadGroup().SessionID(t.ktty, false); err == nil {
-				ret := primitive.Int32(sid)
-				_, cErr := ret.CopyOut(tsk, argPtr)
-				return cErr
+			sid, err := tsk.ThreadGroup().SessionID(t.ktty, true /* requireCtty */)
+			if err != nil {
+				return err
 			}
+			ret := primitive.Int32(sid)
+			_, cErr := ret.CopyOut(tsk, argPtr)
+			return cErr
 		}
 		t.mu.Lock()
 		sid := t.session
@@ -921,17 +959,17 @@ func (t *ttyState) ioctlProcessGroup(ctx gvcontext.Context, tsk *kernel.Task, cm
 	}
 }
 
-func (t *ttyState) ioctlControl(ctx gvcontext.Context, tsk *kernel.Task, cmd uint32, arg arch.SyscallArgument) error {
+func (t *ttyState) ioctlControl(ctx gvcontext.Context, tsk *kernel.Task, cmd uint32, arg arch.SyscallArgument, isReadable bool) error {
 	switch cmd {
 	case linux.TIOCSCTTY:
 		if t.ktty != nil {
 			steal := arg.Int() == 1
-			_ = tsk.ThreadGroup().SetControllingTTY(ctx, t.ktty, steal, true)
+			return tsk.ThreadGroup().SetControllingTTY(ctx, t.ktty, steal, isReadable)
 		}
 		return nil
 	case linux.TIOCNOTTY:
 		if t.ktty != nil {
-			_ = tsk.ThreadGroup().ReleaseControllingTTY(ctx, t.ktty)
+			return tsk.ThreadGroup().ReleaseControllingTTY(ctx, t.ktty)
 		}
 		return nil
 	case linux.TIOCGPTN:
@@ -955,8 +993,9 @@ func (t *ttyState) ioctlControl(ctx gvcontext.Context, tsk *kernel.Task, cmd uin
 }
 
 // setupKernelStdio initializes guest terminal state or stdin pump, binds
-// descriptors 0..2 into fdTable, and returns the created ttyState and cleanup.
-func (s *Sandbox) setupKernelStdio(ctx context.Context, sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, fdTable *kernel.FDTable) (*ttyState, func(), error) {
+// descriptors 0..2 into fdTable, and returns the created ttyState, shared
+// stdout mutex, and cleanup.
+func (s *Sandbox) setupKernelStdio(ctx context.Context, sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, fdTable *kernel.FDTable) (*ttyState, *sync.Mutex, func(), error) {
 	var cleanups []func()
 	runCleanup := func() {
 		for i := len(cleanups) - 1; i >= 0; i-- {
@@ -965,11 +1004,13 @@ func (s *Sandbox) setupKernelStdio(ctx context.Context, sctx gvcontext.Context, 
 	}
 
 	var tty *ttyState
+	stdoutMu := new(sync.Mutex)
 	if s.cfg.TTY || isHostTerminalReader(s.cfg.Stdin) {
 		restoreTerm, rawHost := enterHostRawMode(s.cfg.Stdin, s.cfg.Stdout)
 		cleanups = append(cleanups, restoreTerm)
 		rows, cols, _ := hostTerminalSize(s.cfg.Stdin, s.cfg.Stdout)
 		tty = newTTYState(s.cfg.Stdin, s.cfg.Stdout, rawHost, rows, cols)
+		stdoutMu = tty.outMu
 		stopWinch := watchHostWinch(ctx, s.cfg.Stdin, s.cfg.Stdout, func(r, c uint16) {
 			tty.deliverWinsize(linux.Winsize{Row: r, Col: c})
 		})
@@ -985,10 +1026,10 @@ func (s *Sandbox) setupKernelStdio(ctx context.Context, sctx gvcontext.Context, 
 		cleanups = append(cleanups, removePump, pump.stop)
 	}
 
-	stdio, err := openStdioFDs(sctx, vfsObj, creds, s.cfg.Stdin, s.cfg.Stdout, s.cfg.Stderr, tty, pump)
+	stdio, _, err := openStdioFDsAtMinor(sctx, vfsObj, creds, 0, s.cfg.Stdin, s.cfg.Stdout, s.cfg.Stderr, tty, pump, stdoutMu)
 	if err != nil {
 		runCleanup()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	_, fdErr := fdTable.NewFDs(sctx, 0, stdio[:], kernel.FDFlags{})
 	for _, fd := range stdio {
@@ -996,9 +1037,9 @@ func (s *Sandbox) setupKernelStdio(ctx context.Context, sctx gvcontext.Context, 
 	}
 	if fdErr != nil {
 		runCleanup()
-		return nil, nil, fmt.Errorf("gvx: bind stdio FDs: %w", fdErr)
+		return nil, nil, nil, fmt.Errorf("gvx: bind stdio FDs: %w", fdErr)
 	}
-	return tty, runCleanup, nil
+	return tty, stdoutMu, runCleanup, nil
 }
 
 // activateRestoredStdio rebinds host terminal mode, window resize watchers,
@@ -1013,7 +1054,7 @@ func (s *Sandbox) activateRestoredStdio(ctx context.Context, tg *kernel.ThreadGr
 		collector.mu.Unlock()
 	}
 	if ktty := tg.TTY(); ktty != nil {
-		if ts, ok := ktty.TTYOperations.(*ttyState); ok && ts != nil {
+		if ts, ok := ktty.TTYOperations.(*ttyState); ok && ts != nil && !ts.outputOnly {
 			found := false
 			for _, existing := range restoredTTYs {
 				if existing == ts {
@@ -1028,17 +1069,15 @@ func (s *Sandbox) activateRestoredStdio(ctx context.Context, tg *kernel.ThreadGr
 	}
 
 	var cleanups []func()
-	if s.cfg.TTY || isHostTerminalReader(s.cfg.Stdin) {
+	if len(restoredTTYs) > 0 && (s.cfg.TTY || isHostTerminalReader(s.cfg.Stdin)) {
 		restoreTerm, _ := enterHostRawMode(s.cfg.Stdin, s.cfg.Stdout)
 		cleanups = append(cleanups, restoreTerm)
-		if len(restoredTTYs) > 0 {
-			stopWinch := watchHostWinch(ctx, s.cfg.Stdin, s.cfg.Stdout, func(r, c uint16) {
-				for _, ts := range restoredTTYs {
-					ts.deliverWinsize(linux.Winsize{Row: r, Col: c})
-				}
-			})
-			cleanups = append(cleanups, stopWinch)
-		}
+		stopWinch := watchHostWinch(ctx, s.cfg.Stdin, s.cfg.Stdout, func(r, c uint16) {
+			for _, ts := range restoredTTYs {
+				ts.deliverWinsize(linux.Winsize{Row: r, Col: c})
+			}
+		})
+		cleanups = append(cleanups, stopWinch)
 	}
 	for _, ts := range restoredTTYs {
 		ts.ActivateRestoredTTY()

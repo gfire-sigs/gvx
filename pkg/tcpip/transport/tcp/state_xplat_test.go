@@ -17,6 +17,7 @@ package tcp
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ func newConfiguredLoopbackStack(t *testing.T) *stack.Stack {
 	}
 	lo4 := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}).WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), 32),
 	}
 	if err := s.AddProtocolAddress(1, lo4, stack.AddressProperties{}); err != nil {
 		s.Destroy()
@@ -249,7 +250,7 @@ func newNonSavableStack(t *testing.T, addr tcpip.Address) *stack.Stack {
 	}
 	pa := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(addr, 24),
 	}
 	if err := s.AddProtocolAddress(1, pa, stack.AddressProperties{}); err != nil {
 		s.Destroy()

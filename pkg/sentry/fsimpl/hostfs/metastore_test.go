@@ -807,3 +807,119 @@ func TestFailedDirectoryFlushKeepsTheCompactionPending(t *testing.T) {
 		t.Fatalf("%d compactions after the directory flush recovered, want 2", n)
 	}
 }
+
+func TestRenameMetaWithRetry(t *testing.T) {
+	transient := errors.New("transient sharing violation")
+	permanent := errors.New("permanent permission denied")
+	isTransient := func(err error) bool { return errors.Is(err, transient) }
+
+	t.Run("succeeds after transient errors", func(t *testing.T) {
+		var attempts int
+		var sleeps []time.Duration
+		err := renameMetaWithRetry(func() error {
+			attempts++
+			if attempts < 3 {
+				return transient
+			}
+			return nil
+		}, isTransient, func(d time.Duration) { sleeps = append(sleeps, d) })
+		if err != nil {
+			t.Fatalf("renameMetaWithRetry = %v, want nil", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts)
+		}
+		if len(sleeps) != 2 || sleeps[0] != 10*time.Millisecond || sleeps[1] != 20*time.Millisecond {
+			t.Fatalf("sleeps = %v, want [10ms 20ms]", sleeps)
+		}
+	})
+
+	t.Run("stops immediately on non-transient error", func(t *testing.T) {
+		var attempts int
+		var slept bool
+		err := renameMetaWithRetry(func() error {
+			attempts++
+			return permanent
+		}, isTransient, func(time.Duration) { slept = true })
+		if !errors.Is(err, permanent) {
+			t.Fatalf("renameMetaWithRetry = %v, want %v", err, permanent)
+		}
+		if attempts != 1 || slept {
+			t.Fatalf("attempts = %d, slept = %v; want 1, false", attempts, slept)
+		}
+	})
+
+	t.Run("gives up after max attempts", func(t *testing.T) {
+		var attempts int
+		err := renameMetaWithRetry(func() error {
+			attempts++
+			return transient
+		}, isTransient, func(time.Duration) {})
+		if !errors.Is(err, transient) {
+			t.Fatalf("renameMetaWithRetry = %v, want %v", err, transient)
+		}
+		if attempts != metaRenameMaxAttempts {
+			t.Fatalf("attempts = %d, want %d", attempts, metaRenameMaxAttempts)
+		}
+	})
+}
+
+func TestFlushReplacesReadOnlyMetaFileViaCompaction(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can open 0444 files for writing on Unix")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "owned.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatalf("write owned.txt: %v", err)
+	}
+
+	ws, err := OpenWorkspace(dir, false)
+	if err != nil {
+		t.Fatalf("OpenWorkspace #1: %v", err)
+	}
+	if err := ws.Chown("owned.txt", 1000, 1000); err != nil {
+		_ = ws.Close()
+		t.Fatalf("Chown #1: %v", err)
+	}
+	if err := ws.Close(); err != nil {
+		t.Fatalf("Close #1: %v", err)
+	}
+
+	metaPath := filepath.Join(dir, MetaFileName)
+	if err := os.Chmod(metaPath, 0o444); err != nil {
+		t.Fatalf("Chmod(0444): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(metaPath, 0o600) })
+
+	// Reopening a valid v4 read-only .gvx_meta starts in append mode; Close
+	// must fall back to full compaction and replace it atomically.
+	ws2, err := OpenWorkspace(dir, false)
+	if err != nil {
+		t.Fatalf("OpenWorkspace #2: %v", err)
+	}
+	if err := ws2.Chown("owned.txt", 2000, 2000); err != nil {
+		_ = ws2.Close()
+		t.Fatalf("Chown #2: %v", err)
+	}
+	if err := ws2.Sync(); err != nil {
+		_ = ws2.Close()
+		t.Fatalf("Sync #2 with read-only .gvx_meta: %v", err)
+	}
+	if err := ws2.Close(); err != nil {
+		t.Fatalf("Close #2 with read-only .gvx_meta: %v", err)
+	}
+
+	ws3, err := OpenWorkspace(dir, false)
+	if err != nil {
+		t.Fatalf("OpenWorkspace #3: %v", err)
+	}
+	defer func() { _ = ws3.Close() }()
+
+	meta, _, err := ws3.Stat("owned.txt")
+	if err != nil {
+		t.Fatalf("Stat(owned.txt): %v", err)
+	}
+	if meta.UID != 2000 || meta.GID != 2000 {
+		t.Fatalf("owner after reopen = %d:%d, want 2000:2000", meta.UID, meta.GID)
+	}
+}

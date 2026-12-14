@@ -489,6 +489,99 @@ func (*addressSpace) UserModifiedGS(context.Context, platform.MemoryManager) err
 	return nil
 }
 
+// isDebugTrapSite reports whether archEvent handles kind via breakpoint
+// dispatch. Fast-path jump metadata entries (winSiteJump, winSiteJumpBefore,
+// winSiteRelocated) are not debug trap sites.
+func isDebugTrapSite(kind amd64SiteKind) bool {
+	switch kind {
+	case amd64SiteSyscall,
+		amd64SiteRDFSBASE, amd64SiteRDGSBASE,
+		amd64SiteWRFSBASE, amd64SiteWRGSBASE,
+		amd64SiteGSMem,
+		amd64SiteInt2E,
+		amd64SiteSysenter,
+		amd64SiteGuardedInsn:
+		return true
+	}
+	return false
+}
+
+// isAMD64BreakpointAtLocked reports whether unmodified guest code in blk has
+// an x86 breakpoint (INT3 or 2-byte CD 03) at offset off. Windows x64 delivers
+// STATUS_BREAKPOINT at A+1 for CD 03 at A, so this helper matches CD 03 ending
+// or starting at off. It inspects blk.frame so engine-written 0xCC padding in
+// fast-path jump slots never looks like a guest breakpoint. It returns true
+// for unreadable bytes to fail closed. Callers hold as.mu.
+func isAMD64BreakpointAtLocked(as *addressSpace, blk *execBlock, off int) bool {
+	page := blk.frame()
+	if page == nil || off < 0 || off >= len(page) {
+		return true
+	}
+	if page[off] == amd64INT3 {
+		return true
+	}
+	// Windows x64 subtracts 1 from RIP after CD 03, so ev.Addr points at 0x03.
+	if page[off] == 0x03 {
+		if off > 0 {
+			return page[off-1] == 0xCD
+		}
+		prev := as.blocks[blk.base-blockSize]
+		if prev == nil {
+			return false
+		}
+		prevPage := prev.frame()
+		if len(prevPage) < blockSize {
+			return true
+		}
+		return prevPage[blockSize-1] == 0xCD
+	}
+	if page[off] == 0xCD {
+		if off+1 < len(page) {
+			return page[off+1] == 0x03
+		}
+		next := as.blocks[blk.base+blockSize]
+		if next == nil {
+			return false
+		}
+		nextPage := next.frame()
+		if len(nextPage) == 0 {
+			return true
+		}
+		return nextPage[0] == 0x03
+	}
+	return false
+}
+
+// lookupTrapSite resolves a STATUS_BREAKPOINT at addr atomically under as.mu.
+// It distinguishes an active patched site from a stale INT3 trap whose copy
+// another thread dropped or replaced, and from a genuine guest breakpoint.
+func (as *addressSpace) lookupTrapSite(addr uint64, inEngine bool) (siteInfo, trapSiteStatus, uint64) {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	blk := as.blocks[blockRound(addr)]
+	if blk == nil {
+		if !inEngine && as.dropSeq > 0 && as.inGuestRange(addr, 1) {
+			return siteInfo{}, trapSiteStale, as.dropSeq | staleDropGenBit
+		}
+		return siteInfo{}, trapSiteNone, 0
+	}
+	off := int(addr - blk.base)
+	switch blk.state {
+	case blockExec:
+		if s, ok := blk.sites[uint16(off)]; ok && isDebugTrapSite(s.kind) {
+			return s, trapSiteFound, blk.gen
+		}
+		if !inEngine && as.dropSeq > 0 && !isAMD64BreakpointAtLocked(as, blk, off) {
+			return siteInfo{}, trapSiteStale, blk.gen
+		}
+	case blockData:
+		if !inEngine && as.dropSeq > 0 && !isAMD64BreakpointAtLocked(as, blk, off) {
+			return siteInfo{}, trapSiteStale, as.dropSeq | staleDropGenBit
+		}
+	}
+	return siteInfo{}, trapSiteNone, 0
+}
+
 // archEvent serves the stops that only amd64 has: the traps of patched sites.
 func (th *thread) archEvent(as *addressSpace, ac *arch.Context64, ev debugEvent) (outcome, bool) {
 	// The thread stopped, so it no longer runs at the address of its last
@@ -498,12 +591,27 @@ func (th *thread) archEvent(as *addressSpace, ac *arch.Context64, ev debugEvent)
 		return outcome{}, false
 	}
 	if th.isFastExit(ev) {
+		th.clearStaleTrap()
 		return th.fastExit(ac, ev), true
 	}
-	site, ok := as.siteAt(ev.Addr)
-	if !ok {
+	site, status, gen := as.lookupTrapSite(ev.Addr, th.inEngineCode(ev.Addr))
+	switch status {
+	case trapSiteStale:
+		// Retry at most once per (addr, non-zero gen) so an unexpected
+		// repeating breakpoint cannot spin forever.
+		if !th.allowStaleTrapRetry(ev.Addr, gen) {
+			return outcome{}, false
+		}
+		th.ctx.setPC(th.resumePC(ev.Addr))
+		if err := th.continueEvent(ev); err != nil {
+			return fatal(err, unix.EFAULT), true
+		}
+		return running, true
+	case trapSiteNone:
+		th.clearStaleTrap()
 		return outcome{}, false
 	}
+	th.clearStaleTrap()
 	th.fsFix.n = 0
 	switch site.kind {
 	case amd64SiteSyscall:
@@ -838,11 +946,6 @@ func (th *thread) emulateGSMemSite(as *addressSpace, ac *arch.Context64, ev debu
 		return fatal(err, unix.EFAULT), true
 	}
 	return running, true
-}
-
-// inGuestRange reports whether the n bytes at addr lie in the guest range.
-func (as *addressSpace) inGuestRange(addr uint64, n int) bool {
-	return n > 0 && addr >= as.p.userMin && addr <= as.p.userMax && uint64(n) <= as.p.userMax-addr
 }
 
 // readGuest reads the guest memory at addr into buf through the stub process.

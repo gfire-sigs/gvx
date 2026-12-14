@@ -17,6 +17,7 @@ package vxlan
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 	"weak"
@@ -125,7 +126,7 @@ func TestStateRoundTripEndpointFDBAndOverlayTraffic(t *testing.T) {
 	}
 	if err := cfgStk.AddProtocolAddress(underlayNIC, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: ip4(10, 0, 0, 2), PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(ip4(10, 0, 0, 2), 24),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("cfgStk.AddProtocolAddress(underlay): %v", err)
 	}
@@ -150,7 +151,7 @@ func TestStateRoundTripEndpointFDBAndOverlayTraffic(t *testing.T) {
 	}
 	if err := peerStk.AddProtocolAddress(underlayNIC, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: ip4(10, 0, 0, 1), PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(ip4(10, 0, 0, 1), 24),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("peerStk.AddProtocolAddress(underlay): %v", err)
 	}
@@ -171,7 +172,7 @@ func TestStateRoundTripEndpointFDBAndOverlayTraffic(t *testing.T) {
 	}
 	if err := peerStk.AddProtocolAddress(overlayNIC, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: ip4(192, 168, 1, 1), PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(ip4(192, 168, 1, 1), 24),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("peerStk.AddProtocolAddress(overlay): %v", err)
 	}
@@ -223,5 +224,118 @@ func TestStateRoundTripEndpointFDBAndOverlayTraffic(t *testing.T) {
 	restoredVxlan.Close()
 	if nics, socks := countGlobalVxlanEntriesForStacks(wsRestoredB); nics != 0 || socks != 0 {
 		t.Fatalf("restored stack leaked global entries after close = (%d nics, %d sockets), want (0, 0)", nics, socks)
+	}
+}
+
+// TestVXLANStateRoundTripDualEngine verifies that both the graph and legacy
+// state engines round-trip valid and zero-value netip.Addr fields inside
+// VXLAN Config and FDB Remote entries. This test mutates global engine state
+// and must not call t.Parallel().
+func TestVXLANStateRoundTripDualEngine(t *testing.T) {
+	prev := state.GraphEngineEnabled()
+	t.Cleanup(func() { state.EnableGraphEngine(prev) })
+
+	for _, tc := range []struct {
+		name  string
+		graph bool
+	}{
+		{name: "graph_engine", graph: true},
+		{name: "legacy_engine", graph: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state.EnableGraphEngine(tc.graph)
+
+			s := newTestStack(t)
+			ep, err := New(s, Config{
+				ID:       overlayNIC,
+				VNI:      99,
+				Port:     4789,
+				Local:    netip.Addr{},
+				Address:  tcpip.LinkAddress("\x02\x00\x00\x00\x99\x01"),
+				Learning: true,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			t.Cleanup(ep.Close)
+			if err := s.CreateNICWithOptions(overlayNIC, ep, stack.NICOptions{Name: "vxlan0", Kind: "vxlan"}); err != nil {
+				t.Fatalf("CreateNIC: %v", err)
+			}
+
+			validMAC := tcpip.LinkAddress("\x02\x00\x00\x00\x99\x02")
+			validRemote := Remote{IP: ip4(10, 0, 99, 2), Port: 4790, VNI: 99}
+			if err := ep.FDBUpdate(validMAC, NUDPermanent, NTFSelf, validRemote, UpdateMode{Create: true}); err != nil {
+				t.Fatalf("FDBUpdate valid: %v", err)
+			}
+			zeroMAC := tcpip.LinkAddress("\x02\x00\x00\x00\x99\x03")
+			if err := ep.FDBUpdate(zeroMAC, NUDPermanent, NTFSelf, Remote{IP: netip.Addr{}}, UpdateMode{Create: true}); err != nil {
+				t.Fatalf("FDBUpdate zero IP: %v", err)
+			}
+
+			s.Pause()
+			var buf bytes.Buffer
+			ctx := context.Background()
+			saved := []any{s, ep}
+			_, err = state.Save(ctx, &buf, &saved)
+			s.Resume()
+			if err != nil {
+				t.Fatalf("state.Save: %v", err)
+			}
+			wsOrig := weak.Make(s)
+			s.Close()
+			s.Wait()
+			CloseStack(s)
+			ep.Close()
+			if nics, socks := countGlobalVxlanEntriesForStacks(wsOrig); nics != 0 || socks != 0 {
+				t.Fatalf("pre-save stack global entries after close = (%d nics, %d sockets), want (0, 0)", nics, socks)
+			}
+
+			var loaded []any
+			if _, err := state.Load(ctx, bytes.NewReader(buf.Bytes()), &loaded); err != nil {
+				t.Fatalf("state.Load: %v", err)
+			}
+			restored := loaded[0].(*stack.Stack)
+			gotEP := loaded[1].(*Endpoint)
+			wsRestored := weak.Make(restored)
+			restored.Restore()
+			if got := gotEP.Config().Local; got != ip4(0, 0, 0, 0) {
+				t.Errorf("restored Local = %v, want normalized 0.0.0.0", got)
+			}
+			var sawValid, sawZero bool
+			for _, e := range gotEP.FDB() {
+				if e.MAC == validMAC && len(e.Remotes) == 1 && e.Remotes[0] == validRemote {
+					sawValid = true
+				}
+				if e.MAC == zeroMAC && len(e.Remotes) == 1 && e.Remotes[0].IP == ip4(0, 0, 0, 0) {
+					sawZero = true
+				}
+			}
+			if !sawValid || !sawZero {
+				t.Errorf("restored FDB valid=%v zero=%v entries=%+v", sawValid, sawZero, gotEP.FDB())
+			}
+
+			// Also verify raw zero netip.Addr{} inside vxlan.Remote round-trips
+			// without turning into 0.0.0.0 under both state engines.
+			rawOrig := Remote{IP: netip.Addr{}, Port: 4789, VNI: 99}
+			var rawBuf bytes.Buffer
+			if _, err := state.Save(ctx, &rawBuf, &rawOrig); err != nil {
+				t.Fatalf("state.Save raw Remote: %v", err)
+			}
+			var rawRestored Remote
+			if _, err := state.Load(ctx, bytes.NewReader(rawBuf.Bytes()), &rawRestored); err != nil {
+				t.Fatalf("state.Load raw Remote: %v", err)
+			}
+			if rawRestored != rawOrig || rawRestored.IP.IsValid() {
+				t.Errorf("restored raw Remote = %+v, want %+v with invalid IP", rawRestored, rawOrig)
+			}
+
+			restored.Close()
+			restored.Wait()
+			CloseStack(restored)
+			gotEP.Close()
+			if nics, socks := countGlobalVxlanEntriesForStacks(wsRestored); nics != 0 || socks != 0 {
+				t.Fatalf("restored stack leaked global entries after close = (%d nics, %d sockets), want (0, 0)", nics, socks)
+			}
+		})
 	}
 }

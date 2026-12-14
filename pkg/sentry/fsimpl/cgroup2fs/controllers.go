@@ -106,7 +106,7 @@ type controller interface {
 func (c *cgroup) newController(cType kernel.Cgroup2Ctrl) controller {
 	var parent controller
 	if c.parent != nil {
-		parent = c.parent.ctrls[cType] // +checklocksforce: c.fs.treeMu is locked
+		parent = c.parent.ctrls[cType]
 		if parent == nil {
 			panic("unified cgroups inconsistency: parent controller is nil")
 		}

@@ -17,9 +17,11 @@ package iouring
 import (
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -504,7 +506,7 @@ func TestSQPendingCapsGuestTail(t *testing.T) {
 	// Publish a malicious guest sq.tail far ahead of sq.head.
 	view.storeWord(params.SqOff.Tail, params.SqEntries+1000)
 
-	n, err := ring.submitWithContext(ctx, nil, params.SqEntries+500)
+	n, err := ring.submitWithContext(ctx, params.SqEntries+500)
 	if err != nil {
 		t.Fatalf("submitWithContext: %v", err)
 	}
@@ -547,11 +549,14 @@ func TestSQHeadPublishedAfterSQECopy(t *testing.T) {
 	// advances poisoned so the main loop never races on slot refill.
 	var poisoned atomic.Uint32
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := uint32(0); i < total; i++ {
+	wg.Go(func() {
+		for i := range uint32(total) {
+			deadline := time.Now().Add(5 * time.Second)
 			for view.loadWord(params.SqOff.Head) <= i {
+				if time.Now().After(deadline) {
+					return
+				}
+				runtime.Gosched()
 			}
 			// Immediately clobber the slot the engine just published as free.
 			view.writeSQE(i&(params.SqEntries-1), linux.IOUringSqe{
@@ -560,9 +565,9 @@ func TestSQHeadPublishedAfterSQECopy(t *testing.T) {
 			})
 			poisoned.Store(i + 1)
 		}
-	}()
+	})
 
-	for i := uint32(0); i < total; i++ {
+	for i := range uint32(total) {
 		// Wait until the poisoner finished overwriting every prior slot so
 		// our own writeSQE never collides with a delayed poison write.
 		for poisoned.Load() < i {
@@ -574,14 +579,14 @@ func TestSQHeadPublishedAfterSQECopy(t *testing.T) {
 			UserData: uint64(i + 1),
 		})
 		view.storeWord(params.SqOff.Tail, i+1)
-		n, err := ring.submitWithContext(ctx, nil, 1)
+		n, err := ring.submitWithContext(ctx, 1)
 		if err != nil || n != 1 {
 			t.Fatalf("iter %d: submit = (%d, %v), want (1, nil)", i, n, err)
 		}
 	}
 	wg.Wait()
 
-	for i := uint32(0); i < total; i++ {
+	for i := range uint32(total) {
 		cqe := view.readCQE(i)
 		if cqe.UserData != uint64(i+1) || cqe.Res != 0 {
 			t.Fatalf("cqe[%d] = {UserData:%#x Res:%d}, want {%#x 0}", i, cqe.UserData, cqe.Res, i+1)
@@ -611,7 +616,7 @@ func TestSQIndexOutOfRangeCountsDropped(t *testing.T) {
 	view.writeSQArray(1, 1)
 	view.storeWord(params.SqOff.Tail, 2)
 
-	n, err := ring.submitWithContext(ctx, nil, 1)
+	n, err := ring.submitWithContext(ctx, 1)
 	if err != nil {
 		t.Fatalf("first submit: %v", err)
 	}
@@ -629,7 +634,7 @@ func TestSQIndexOutOfRangeCountsDropped(t *testing.T) {
 	}
 
 	// Next submission consumes slot 1 normally.
-	n, err = ring.submitWithContext(ctx, nil, 1)
+	n, err = ring.submitWithContext(ctx, 1)
 	if err != nil {
 		t.Fatalf("second submit: %v", err)
 	}
@@ -671,7 +676,7 @@ func TestOverflowQueueKeepsOrder(t *testing.T) {
 		}
 		nextTail := tailStart + count
 		view.storeWord(params.SqOff.Tail, nextTail)
-		n, err := ring.submitWithContext(ctx, nil, count)
+		n, err := ring.submitWithContext(ctx, count)
 		if err != nil {
 			t.Fatalf("submitBatch(base=%d): %v", base, err)
 		}
@@ -760,7 +765,7 @@ func TestOverflowBacklogBoundedByMaxInflight(t *testing.T) {
 		view.writeSQE(i, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(i)})
 	}
 	view.storeWord(params.SqOff.Tail, 4)
-	if n, err := ring.submitWithContext(ctx, nil, 4); err != nil || n != 4 {
+	if n, err := ring.submitWithContext(ctx, 4); err != nil || n != 4 {
 		fd.DecRef(ctx)
 		t.Fatalf("initial submit = (%d, %v), want (4, nil)", n, err)
 	}
@@ -774,7 +779,7 @@ func TestOverflowBacklogBoundedByMaxInflight(t *testing.T) {
 		view.writeSQE(i, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(10 + i)})
 	}
 	view.storeWord(params.SqOff.Tail, 8)
-	n, err := ring.submitWithContext(ctx, nil, 4)
+	n, err := ring.submitWithContext(ctx, 4)
 	if err != nil || n != 3 {
 		fd.DecRef(ctx)
 		t.Fatalf("overflow submit = (%d, %v), want short count (3, nil)", n, err)
@@ -788,7 +793,7 @@ func TestOverflowBacklogBoundedByMaxInflight(t *testing.T) {
 
 	// Attempting to submit the remaining SQE while at capacity returns EBUSY
 	// and leaves sq.head unchanged.
-	n, err = ring.submitWithContext(ctx, nil, 1)
+	n, err = ring.submitWithContext(ctx, 1)
 	if n != 0 || !linuxerr.Equals(linuxerr.EBUSY, err) {
 		fd.DecRef(ctx)
 		t.Fatalf("submit at capacity = (%d, %v), want (0, EBUSY)", n, err)
@@ -830,14 +835,14 @@ func TestEnterWithZeroSubmitFlushesOverflow(t *testing.T) {
 		view.writeSQE(i, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(i)})
 	}
 	view.storeWord(params.SqOff.Tail, 4)
-	if n, err := ring.submitWithContext(ctx, nil, 4); err != nil || n != 4 {
+	if n, err := ring.submitWithContext(ctx, 4); err != nil || n != 4 {
 		t.Fatalf("first submit = (%d, %v), want (4, nil)", n, err)
 	}
 	for i := range uint32(2) {
 		view.writeSQE(i, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(100 + i)})
 	}
 	view.storeWord(params.SqOff.Tail, 6)
-	if n, err := ring.submitWithContext(ctx, nil, 2); err != nil || n != 2 {
+	if n, err := ring.submitWithContext(ctx, 2); err != nil || n != 2 {
 		t.Fatalf("second submit = (%d, %v), want (2, nil)", n, err)
 	}
 	if flags := view.loadWord(params.SqOff.Flags); flags&linux.IORING_SQ_CQ_OVERFLOW == 0 {
@@ -846,7 +851,7 @@ func TestEnterWithZeroSubmitFlushesOverflow(t *testing.T) {
 
 	// Consume 4 CQEs and call Submit with n=0 (to_submit=0 without GETEVENTS).
 	view.storeWord(params.CqOff.Head, 4)
-	if n, err := ring.submitWithContext(ctx, nil, 0); err != nil || n != 0 {
+	if n, err := ring.submitWithContext(ctx, 0); err != nil || n != 0 {
 		t.Fatalf("submit(0) = (%d, %v), want (0, nil)", n, err)
 	}
 	if got := view.loadWord(params.CqOff.Tail); got != 6 {
@@ -858,7 +863,7 @@ func TestEnterWithZeroSubmitFlushesOverflow(t *testing.T) {
 	if got := reg.inflightCount(); got != 0 {
 		t.Errorf("inflightCount after flush = %d, want 0", got)
 	}
-	for i := uint32(0); i < 2; i++ {
+	for i := range uint32(2) {
 		cqe := view.readCQE((4 + i) & (params.CqEntries - 1))
 		if cqe.UserData != uint64(100+i) {
 			t.Errorf("flushed cqe[%d].UserData = %d, want %d", i, cqe.UserData, 100+i)
@@ -894,13 +899,13 @@ func TestHostWritesReportedForRingMemory(t *testing.T) {
 		view.writeSQArray(i, i)
 	}
 	view.storeWord(params.SqOff.Tail, 4)
-	if _, err := ring.submitWithContext(ctx, nil, 4); err != nil {
+	if _, err := ring.submitWithContext(ctx, 4); err != nil {
 		t.Fatalf("submit 4: %v", err)
 	}
 	view.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 5})
 	view.writeSQArray(0, 0)
 	view.storeWord(params.SqOff.Tail, 5)
-	if _, err := ring.submitWithContext(ctx, nil, 1); err != nil {
+	if _, err := ring.submitWithContext(ctx, 1); err != nil {
 		t.Fatalf("submit overflow: %v", err)
 	}
 	view.storeWord(params.CqOff.Head, 4)
@@ -908,7 +913,7 @@ func TestHostWritesReportedForRingMemory(t *testing.T) {
 
 	view.writeSQArray(1, params.SqEntries)
 	view.storeWord(params.SqOff.Tail, 6)
-	if _, err := ring.submitWithContext(ctx, nil, 1); err != nil {
+	if _, err := ring.submitWithContext(ctx, 1); err != nil {
 		t.Fatalf("submit dropped: %v", err)
 	}
 
@@ -924,14 +929,7 @@ func TestHostWritesReportedForRingMemory(t *testing.T) {
 		{"cqe[0]", memmap.FileRange{Start: base + uint64(params.CqOff.Cqes), End: base + uint64(params.CqOff.Cqes) + cqeByteSize}},
 	}
 	for _, want := range wantExact {
-		found := false
-		for _, got := range writes {
-			if got == want.fr {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(writes, want.fr) {
 			t.Errorf("host write for %s (%v) was not reported", want.name, want.fr)
 		}
 	}
@@ -969,7 +967,7 @@ func TestReadinessReportsWritableAndNotifiesOnConsume(t *testing.T) {
 	}
 	defer ring.EventUnregister(&entry)
 
-	if n, err := ring.submitWithContext(ctx, nil, 1); err != nil || n != 1 {
+	if n, err := ring.submitWithContext(ctx, 1); err != nil || n != 1 {
 		t.Fatalf("submit(1) = (%d, %v), want (1, nil)", n, err)
 	}
 
@@ -1088,7 +1086,7 @@ func TestDisabledRingRejectsSubmitUntilEnabled(t *testing.T) {
 		t.Fatal("FromFile returned false")
 	}
 
-	if _, err := ring.submitWithContext(ctx, nil, 0); !linuxerr.Equals(linuxerr.EBADFD, err) {
+	if _, err := ring.submitWithContext(ctx, 0); !linuxerr.Equals(linuxerr.EBADFD, err) {
 		t.Fatalf("Submit while disabled err = %v, want EBADFD", err)
 	}
 	if err := ring.Wait(nil, WaitSpec{MinComplete: 0}); !linuxerr.Equals(linuxerr.EBADFD, err) {
@@ -1106,7 +1104,7 @@ func TestDisabledRingRejectsSubmitUntilEnabled(t *testing.T) {
 	view := mapGuestRingView(t, ctx, fd, params)
 	view.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 77})
 	view.storeWord(params.SqOff.Tail, 1)
-	n, err := ring.submitWithContext(ctx, nil, 1)
+	n, err := ring.submitWithContext(ctx, 1)
 	if err != nil || n != 1 {
 		t.Fatalf("Submit after enable = (%d, %v), want (1, nil)", n, err)
 	}
@@ -1140,7 +1138,7 @@ func TestSubmitAllControlsErrorContinuation(t *testing.T) {
 			view.writeSQE(1, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 2})
 			view.storeWord(params.SqOff.Tail, 2)
 
-			n, err := ring.submitWithContext(ctx, nil, 2)
+			n, err := ring.submitWithContext(ctx, 2)
 			if err != nil {
 				t.Fatalf("submit: %v", err)
 			}
@@ -1202,7 +1200,7 @@ func TestSQERejectsUnsupportedIOPrioAndPersonality(t *testing.T) {
 	})
 	view.storeWord(params.SqOff.Tail, 3)
 
-	n, err := ring.submitWithContext(ctx, nil, 3)
+	n, err := ring.submitWithContext(ctx, 3)
 	if err != nil || n != 3 {
 		t.Fatalf("submit = (%d, %v), want (3, nil)", n, err)
 	}

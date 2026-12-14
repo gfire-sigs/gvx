@@ -94,8 +94,7 @@ type Sandbox struct {
 	portForwarder       *netbackend.PortForwarder
 	bandwidth           *netbackend.BandwidthShaper
 	natPolicy           *netbackend.NATPolicy
-	natTunnelGroup      *natTunnelGroup // protected by mu
-	shapedNATTunnels    int             // protected by mu
+	guestTCP            netbackend.GuestTCPDialer
 	wgEndpoint          *netbackend.WireGuardEndpoint
 	wgPeerPort          uint16
 	packetLink          *netbackend.PacketLink
@@ -166,6 +165,7 @@ type Sandbox struct {
 	boundExts            []boundExtEntry
 	extHelpers           []*HelperProcess
 	extRecvMsgFDs        []int
+	extDevices           deviceGrants
 	extSysfsTopologies   []sys.TopologyAddition
 	extCheckpointBlocked bool
 	extStopTimeout       time.Duration
@@ -349,11 +349,14 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 		if err != nil {
 			return cleanup(fmt.Errorf("gvx: apply host lockdown: %w", err))
 		}
-		recordProcessExtensionLockdown(sb.extRecvMsgFDs)
 		sb.lockdown = st
 		installHostLockdownBridges()
 		if tb, ok := sb.plat.(interface{ SetThreadInit(func() error) }); ok {
 			tb.SetThreadInit(hostlockdown.BindThread)
+		}
+	} else if sb.hasExtensionLockdownState() && isProcessLockedDownSynced() {
+		if extErr := sb.verifyActiveExtensionLockdown(); extErr != nil {
+			return cleanup(extErr)
 		}
 	}
 
@@ -505,7 +508,7 @@ func (s *Sandbox) lockdownOptions() hostlockdown.Options {
 	}
 	opts := hostlockdown.Options{
 		CPUQuotaMillis:       s.cfg.Resources.CPUMillis,
-		Mounts:               s.hostMounts(),
+		Mounts:               append(s.hostMounts(), s.extensionDeviceMounts()...),
 		AllowOutboundNet:     s.cfg.NetworkMode == NetModeNAT,
 		PrewarmNetwork:       s.cfg.NetworkMode == NetModeLink,
 		AllowBindAttach:      s.cfg.AllowBindAttach,
@@ -1033,6 +1036,7 @@ func (s *Sandbox) Close() error {
 		s.mu.Lock()
 	}
 	s.closed = true
+	s.closeErr = nil
 	defer func() {
 		err := s.closeErr
 		s.closing = false
@@ -1040,6 +1044,12 @@ func (s *Sandbox) Close() error {
 		attempt.err = err
 		close(attempt.done)
 	}()
+
+	s.mu.Unlock()
+	errs := s.closeControlEndpoints()
+	s.closeRPCMounts()
+	s.closeUnixForwards()
+	s.mu.Lock()
 
 	if s.restoredKernel != nil {
 		iouring.Shutdown(s.restoredKernel.SupervisorContext(), s.restoredKernel)
@@ -1056,7 +1066,6 @@ func (s *Sandbox) Close() error {
 		netstack.RemoveRegisteredLinks(s.netStack)
 	}
 
-	var errs []error
 	if s.ckptFiles != nil {
 		if err := s.ckptFiles.Close(); err != nil {
 			errs = append(errs, err)
@@ -1064,43 +1073,7 @@ func (s *Sandbox) Close() error {
 		s.ckptFiles = nil
 	}
 
-	if s.controlSrv != nil || s.controlDrain != nil {
-		srv := s.controlSrv
-		s.controlSrv = nil
-		drain := s.controlDrain
-		s.controlDrain = nil
-		s.mu.Unlock()
-		if srv != nil {
-			_ = srv.Close()
-		}
-		if drain != nil {
-			<-drain
-		}
-		s.mu.Lock()
-	}
-
-	s.mu.Unlock()
-	s.closeRPCMounts()
-	s.closeUnixForwards()
-	s.mu.Lock()
 	s.closeServeMounts()
-
-	if s.cfg.ControlListener != nil {
-		if err := s.cfg.ControlListener.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
-		}
-		if s.cfg.CheckpointListener == s.cfg.ControlListener {
-			s.cfg.CheckpointListener = nil
-		}
-		s.cfg.ControlListener = nil
-	}
-
-	if s.cfg.CheckpointListener != nil {
-		if err := s.cfg.CheckpointListener.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
-		}
-		s.cfg.CheckpointListener = nil
-	}
 
 	if s.natPolicy != nil {
 		s.natPolicy.Close()
@@ -1160,6 +1133,15 @@ func (s *Sandbox) Close() error {
 	if s.plat != nil {
 		if closer, ok := s.plat.(io.Closer); ok {
 			if err := closer.Close(); err != nil {
+				// Flush dirty hostfs metadata before returning early so guest
+				// chmod/chown updates survive a platform teardown failure.
+				for _, ws := range s.workspaces {
+					if ws != nil {
+						if syncErr := ws.Sync(); syncErr != nil {
+							errs = append(errs, syncErr)
+						}
+					}
+				}
 				// Retain backing memory and mounts when platform teardown fails.
 				s.closeErr = errors.Join(append(errs, err)...)
 				return s.closeErr

@@ -844,8 +844,8 @@ func TestListingCostDoesNotGrowWithTheTable(t *testing.T) {
 		}
 		ch.reset()
 		entries, err := ws.listDir("listed")
-		if err != nil || len(entries) != 2 {
-			t.Fatalf("listDir = (%v, %v), want the file and the virtual link", entries, err)
+		if err != nil || len(entries.entries) != 2 {
+			t.Fatalf("listDir = (%v, %v), want the file and the virtual link", entries.entries, err)
 		}
 		return ch.total()
 	}

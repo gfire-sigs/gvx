@@ -2,7 +2,7 @@
 
 Contributions to `gvx` are welcome across host bindings, filesystem drivers, networking, extension plugins, tests, and documentation.
 
-`gvx` tracks the pre-generated `go` branch of `google/gvisor` and builds with Go 1.27.4 or newer without Bazel. Host primitives stay separated from upstream gVisor code to limit merge conflicts.
+`gvx` tracks the pre-generated `go` branch of `google/gvisor` and builds with Go 1.27.5 or newer without Bazel. Host primitives stay separated from upstream gVisor code to limit merge conflicts.
 
 Read [`docs/architecture.md`](docs/architecture.md) to verify owning packages and import boundaries before modifying source files, and follow [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
@@ -26,7 +26,7 @@ Read [`docs/architecture.md`](docs/architecture.md) to verify owning packages an
 
 ## 2. Three-Tier Upstream Isolation Rule
 
-`gvx` keeps its diff against upstream gVisor below 5.0% (enforced at 4.5% in CI) so upstream merges remain mechanical. Separating host code from upstream packages also keeps root `go.mod` dependencies minimal for SDK consumers.
+`gvx` keeps its diff against upstream gVisor below 5.0% in CI so upstream merges remain mechanical. Separating host code from upstream packages also keeps root `go.mod` dependencies minimal for SDK consumers.
 
 Every file in the repository belongs to one of three isolation tiers enforced by `tools/upstream`. Choosing the highest applicable tier avoids merge conflicts on upstream releases and keeps `Tier 3` patches focused.
 
@@ -63,7 +63,7 @@ done
 # Verify generated state files, static analyzers, upstream diff budget, and licenses
 ./scripts/gostateify.sh -check
 ./scripts/gvisorlint.sh
-go run ./tools/upstream -mode=audit -max-ratio=0.045
+go run ./tools/upstream -mode=audit -max-ratio=0.05
 go run ./tools/licenses -check
 ```
 

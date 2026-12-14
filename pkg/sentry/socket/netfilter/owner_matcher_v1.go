@@ -47,20 +47,8 @@ func (ownerMarshalerV1) marshal(mr matcher) []byte {
 		UIDMax: uint32(matcher.uid),
 		GIDMin: uint32(matcher.gid),
 		GIDMax: uint32(matcher.gid),
-	}
-
-	// Support for UID and GID match.
-	if matcher.matchUID {
-		ownerInfo.Match |= linux.XT_OWNER_UID
-	}
-	if matcher.matchGID {
-		ownerInfo.Match |= linux.XT_OWNER_GID
-	}
-	if matcher.invertUID {
-		ownerInfo.Invert |= linux.XT_OWNER_UID
-	}
-	if matcher.invertGID {
-		ownerInfo.Invert |= linux.XT_OWNER_GID
+		Match:  matcher.match,
+		Invert: matcher.invert,
 	}
 	buf := marshal.Marshal(&ownerInfo)
 	return marshalEntryMatch(matcherNameOwner, buf)
@@ -78,6 +66,13 @@ func (ownerMarshalerV1) unmarshal(mapper IDMapper, _ *stack.Stack, buf []byte, f
 	matchData.UnmarshalUnsafe(buf)
 	nflog("parsed XTOwnerMatchInfo: %+v", matchData)
 
+	if matchData.Match&^linux.XT_OWNER_MASK != 0 {
+		return nil, fmt.Errorf("unknown owner match flags: %#x", matchData.Match)
+	}
+	if matchData.Match&linux.XT_OWNER_SUPPL_GROUPS != 0 {
+		return nil, fmt.Errorf("owner match doesn't support --suppl-groups")
+	}
+
 	if matchData.UIDMin != matchData.UIDMax {
 		nflog("owner v1 doesn't support differing UID min/max")
 	}
@@ -85,24 +80,21 @@ func (ownerMarshalerV1) unmarshal(mapper IDMapper, _ *stack.Stack, buf []byte, f
 		nflog("owner v1 doesn't support differing GID min/max")
 	}
 	owner := OwnerMatcherV1{
-		uid:       mapper.MapToKUID(auth.UID(matchData.UIDMin)),
-		gid:       mapper.MapToKGID(auth.GID(matchData.GIDMin)),
-		matchUID:  matchData.Match&linux.XT_OWNER_UID != 0,
-		matchGID:  matchData.Match&linux.XT_OWNER_GID != 0,
-		invertUID: matchData.Invert&linux.XT_OWNER_UID != 0,
-		invertGID: matchData.Invert&linux.XT_OWNER_GID != 0,
+		uid:    mapper.MapToKUID(auth.UID(matchData.UIDMin)),
+		gid:    mapper.MapToKGID(auth.GID(matchData.GIDMin)),
+		match:  matchData.Match,
+		invert: matchData.Invert,
 	}
 	return &owner, nil
 }
 
-// OwnerMatcherV1 matches against a UID and/or GID.
+// OwnerMatcherV1 matches against a UID, a GID and whether the packet has a
+// socket.
 type OwnerMatcherV1 struct {
-	uid       auth.KUID
-	gid       auth.KGID
-	matchUID  bool
-	matchGID  bool
-	invertUID bool
-	invertGID bool
+	uid    auth.KUID
+	gid    auth.KGID
+	match  uint8
+	invert uint8
 }
 
 // name implements matcher.name.
@@ -116,38 +108,32 @@ func (*OwnerMatcherV1) revision() uint8 {
 
 // Match implements Matcher.Match.
 func (om *OwnerMatcherV1) Match(hook stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
-	// Support only for OUTPUT chain.
-	if hook != stack.Output {
+	if !ownerSupportsHook(hook) {
 		return false, true
 	}
-
-	// If the packet has no owner, it cannot match any UID/GID directly, but
-	// we must still evaluate the inversion flags (i.e. a nil owner matches
-	// if the rule is inverted). This follows Linux's behavior in
-	// net/netfilter/xt_owner.c:owner_mt().
-	// See https://github.com/torvalds/linux/blob/master/net/netfilter/xt_owner.c
-
-	// Check for UID match.
-	if om.matchUID {
-		var matches bool
-		if pkt.Owner != nil {
-			matches = auth.KUID(pkt.Owner.KUID()) == om.uid
-		}
-		if matches == om.invertUID {
+	if pkt.NetworkPacketInfo.IsForwardedPacket {
+		return om.match^om.invert == 0, false
+	}
+	if om.match&om.invert&linux.XT_OWNER_SOCKET != 0 {
+		return false, false
+	}
+	// Treat a local packet with no owner, like a RST that the stack sends
+	// for a closed port, as having a socket with no UID or GID. Linux does
+	// the same for an IPv4 RST.
+	if pkt.Owner == nil {
+		return (om.match^om.invert)&(linux.XT_OWNER_UID|linux.XT_OWNER_GID) == 0, false
+	}
+	if om.match&linux.XT_OWNER_UID != 0 {
+		matches := auth.KUID(pkt.Owner.KUID()) == om.uid
+		if matches == (om.invert&linux.XT_OWNER_UID != 0) {
 			return false, false
 		}
 	}
-
-	// Check for GID match.
-	if om.matchGID {
-		var matches bool
-		if pkt.Owner != nil {
-			matches = auth.KGID(pkt.Owner.KGID()) == om.gid
-		}
-		if matches == om.invertGID {
+	if om.match&linux.XT_OWNER_GID != 0 {
+		matches := auth.KGID(pkt.Owner.KGID()) == om.gid
+		if matches == (om.invert&linux.XT_OWNER_GID != 0) {
 			return false, false
 		}
 	}
-
 	return true, false
 }

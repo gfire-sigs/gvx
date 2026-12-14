@@ -578,6 +578,134 @@ func TestDNSRelayLookupHook(t *testing.T) {
 	}
 }
 
+func TestDNSRelayLookupHookRefusesWithoutUpstreamLeak(t *testing.T) {
+	srv := startFakeDNSServer(t, answerWith("198.51.100.1"))
+	nf := newTestForwarder(t, NATConfig{
+		LookupHost: func(_ context.Context, host string) ([]netip.Addr, error) {
+			switch host {
+			case "allowed.test":
+				return []netip.Addr{netip.MustParseAddr("192.0.2.88")}, nil
+			case "absent.test":
+				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+			default:
+				return nil, ErrDNSRefused
+			}
+		},
+	}, srv.addr)
+
+	for _, tc := range []struct {
+		name      string
+		qname     string
+		qtype     uint16
+		wantRCode dnsmessage.RCode
+	}{
+		{"refused_A", "exfil.blocked.test", dnsTypeA, dnsRCodeRefus},
+		{"refused_AAAA", "exfil.blocked.test", dnsTypeAAAA, dnsRCodeRefus},
+		{"refused_TXT", "exfil.blocked.test", uint16(dnsmessage.TypeTXT), dnsRCodeRefus},
+		{"refused_SRV", "exfil.blocked.test", uint16(dnsmessage.TypeSRV), dnsRCodeRefus},
+		{"absent_AAAA", "absent.test", dnsTypeAAAA, dnsRCodeNX},
+		{"absent_TXT", "absent.test", uint16(dnsmessage.TypeTXT), dnsRCodeNX},
+	} {
+		resp := nf.handleDNSQuery(t.Context(), buildDNSQuery(10, tc.qname, tc.qtype))
+		if got := dnsRCode(resp); got != tc.wantRCode {
+			t.Errorf("%s: rcode = %d, want %d", tc.name, got, tc.wantRCode)
+		}
+		if got := srv.queries.Load(); got != 0 {
+			t.Fatalf("%s: upstream saw %d queries, want 0", tc.name, got)
+		}
+	}
+
+	// Multi-question smuggling (QDCOUNT=2: allowed TXT + blocked A) and
+	// non-standard opcodes (UPDATE) must be rejected locally with FORMERR.
+	multiQ, err := (&dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 11, RecursionDesired: true},
+		Questions: []dnsmessage.Question{
+			{Name: dnsmessage.MustNewName("allowed.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+			{Name: dnsmessage.MustNewName("exfil.blocked.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+		},
+	}).Pack()
+	if err != nil {
+		t.Fatalf("Pack multi-question query: %v", err)
+	}
+	if resp := nf.handleDNSQuery(t.Context(), multiQ); dnsRCode(resp) != dnsRCodeFmt {
+		t.Fatalf("multi-question query rcode = %d, want FORMERR", dnsRCode(resp))
+	}
+	updateQ, err := (&dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: 15, OpCode: 5},
+		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("allowed.test."), Type: dnsmessage.TypeSOA, Class: dnsmessage.ClassINET}},
+	}).Pack()
+	if err != nil {
+		t.Fatalf("Pack UPDATE query: %v", err)
+	}
+	if resp := nf.handleDNSQuery(t.Context(), updateQ); dnsRCode(resp) != dnsRCodeFmt {
+		t.Fatalf("UPDATE opcode rcode = %d, want FORMERR", dnsRCode(resp))
+	}
+	if got := srv.queries.Load(); got != 0 {
+		t.Fatalf("malformed/smuggled queries reached upstream (%d queries)", got)
+	}
+
+	// A LookupHost timeout must return SERVFAIL locally and never fail open to upstream.
+	slowNF := newTestForwarder(t, NATConfig{
+		LookupHost: func(ctx context.Context, _ string) ([]netip.Addr, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}, srv.addr)
+	slowNF.SetDNSTimeouts(50*time.Millisecond, 50*time.Millisecond)
+	if resp := slowNF.handleDNSQuery(t.Context(), buildDNSQuery(16, "slow.blocked.test", dnsTypeA)); dnsRCode(resp) != dnsRCodeSrv {
+		t.Fatalf("timed-out LookupHost A rcode = %d, want SERVFAIL", dnsRCode(resp))
+	}
+	if resp := slowNF.handleDNSQuery(t.Context(), buildDNSQuery(17, "slow.blocked.test", uint16(dnsmessage.TypeTXT))); dnsRCode(resp) != dnsRCodeSrv {
+		t.Fatalf("timed-out LookupHost TXT rcode = %d, want SERVFAIL", dnsRCode(resp))
+	}
+	if got := srv.queries.Load(); got != 0 {
+		t.Fatalf("timed-out LookupHost leaked %d queries to upstream", got)
+	}
+	// A hook-internal timeout (rctx still live) must also return SERVFAIL locally.
+	hookDeadlineNF := newTestForwarder(t, NATConfig{
+		LookupHost: func(context.Context, string) ([]netip.Addr, error) {
+			return nil, context.DeadlineExceeded
+		},
+	}, srv.addr)
+	if resp := hookDeadlineNF.handleDNSQuery(t.Context(), buildDNSQuery(18, "inner-timeout.blocked.test", dnsTypeA)); dnsRCode(resp) != dnsRCodeSrv {
+		t.Fatalf("hook-internal DeadlineExceeded rcode = %d, want SERVFAIL", dnsRCode(resp))
+	}
+	if got := srv.queries.Load(); got != 0 {
+		t.Fatalf("hook-internal DeadlineExceeded leaked %d queries to upstream", got)
+	}
+
+	// Non-IN class query (CHAOS TXT version.bind) must be refused locally
+	// when a LookupHost policy hook is configured.
+	chaosQ, err := (&dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 12, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{
+			Name:  dnsmessage.MustNewName("version.bind."),
+			Type:  dnsmessage.TypeTXT,
+			Class: dnsmessage.ClassCHAOS,
+		}},
+	}).Pack()
+	if err != nil {
+		t.Fatalf("Pack CHAOS query: %v", err)
+	}
+	if resp := nf.handleDNSQuery(t.Context(), chaosQ); dnsRCode(resp) != dnsRCodeRefus {
+		t.Fatalf("CHAOS query rcode = %d, want REFUSED", dnsRCode(resp))
+	}
+	if got := srv.queries.Load(); got != 0 {
+		t.Fatalf("CHAOS query reached upstream (%d queries)", got)
+	}
+
+	// Allowed A answers locally; allowed TXT still forwards upstream.
+	if resp := nf.handleDNSQuery(t.Context(), buildDNSQuery(13, "allowed.test", dnsTypeA)); !slices.Equal(answerIPs(t, resp), []netip.Addr{netip.MustParseAddr("192.0.2.88")}) {
+		t.Fatalf("allowed A answer = %v, want [192.0.2.88]", answerIPs(t, resp))
+	}
+	if srv.queries.Load() != 0 {
+		t.Fatalf("allowed A hit upstream (%d queries)", srv.queries.Load())
+	}
+	if resp := nf.handleDNSQuery(t.Context(), buildDNSQuery(14, "allowed.test", uint16(dnsmessage.TypeTXT))); dnsRCode(resp) != dnsRCodeNoErr || srv.queries.Load() != 1 {
+		t.Fatalf("allowed TXT rcode=%d upstream=%d, want NOERROR and 1", dnsRCode(resp), srv.queries.Load())
+	}
+}
+
 func TestDNSRelayRejectsMalformedQueries(t *testing.T) {
 	nf := newTestForwarder(t, NATConfig{})
 	if resp := nf.handleDNSQuery(t.Context(), []byte{1, 2, 3}); resp != nil {
@@ -702,6 +830,207 @@ func TestNATDNSRelayEndToEndThroughGuestSockets(t *testing.T) {
 	}
 }
 
+func TestDNSRelayRespectsGuestUDPSizeAfterTCPFallback(t *testing.T) {
+	const (
+		id            = 0x7676
+		ednsSize      = 1232
+		roomyEDNSSize = 1400
+		maxEDNSSize   = 65535
+		ipv4UDPLimit  = 65507
+	)
+	questions := []dnsmessage.Question{{
+		Name:  dnsmessage.MustNewName("large.example.test."),
+		Type:  dnsmessage.TypeTXT,
+		Class: dnsmessage.ClassINET,
+	}}
+	txt := make([]string, 5)
+	for i := range txt {
+		txt[i] = strings.Repeat(string(rune('a'+i)), 250)
+	}
+	var tcpQueries atomic.Int32
+	srv := startFakeDNSServer(t, func(req []byte, viaTCP bool) []byte {
+		var msg dnsmessage.Message
+		if err := msg.Unpack(req); err != nil {
+			t.Errorf("decode upstream DNS query: %v", err)
+			return nil
+		}
+		msg.Response = true
+		msg.RecursionAvailable = true
+		msg.Truncated = !viaTCP
+		nearMax := len(msg.Additionals) != 0 && msg.Additionals[0].Header.Class == maxEDNSSize
+		if nearMax {
+			msg.Additionals = nil // Also exercise truncation when upstream omitted OPT.
+		}
+		if viaTCP {
+			answerTXT := txt
+			if nearMax {
+				// This TXT record and the DNS headers make a 65,508-byte reply.
+				answerTXT = append(slices.Repeat([]string{strings.Repeat("x", 255)}, 255), strings.Repeat("x", 179))
+			}
+			msg.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.TXTResource{TXT: answerTXT},
+			}}
+			tcpQueries.Add(1)
+		}
+		wire, err := msg.Pack()
+		if err != nil {
+			t.Errorf("pack upstream DNS reply: %v", err)
+			return nil
+		}
+		if viaTCP && nearMax && len(wire) != ipv4UDPLimit+1 {
+			t.Errorf("pack upstream TCP reply: got %d bytes, want %d", len(wire), ipv4UDPLimit+1)
+			return nil
+		}
+		return wire
+	})
+	s, nf, err := NewNATStack(NATConfig{DNSServers: []string{srv.addr}})
+	if err != nil {
+		t.Fatalf("NewNATStack: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = nf.Close()
+		s.Close()
+	})
+	resolver := netip.MustParseAddr(HostDNSIPv4)
+	dns := fullAddr(resolver, DefaultDNSPort)
+	ctx := testContext(t)
+	deadline, _ := ctx.Deadline()
+
+	query := func(t *testing.T, ednsSize uint16) []byte {
+		t.Helper()
+		msg := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
+			Questions: questions,
+		}
+		if ednsSize != 0 {
+			msg.Additionals = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Class: dnsmessage.Class(ednsSize)},
+				Body:   &dnsmessage.OPTResource{},
+			}}
+		}
+		wire, err := msg.Pack()
+		if err != nil {
+			t.Fatalf("pack guest DNS query: %v", err)
+		}
+		return wire
+	}
+	decodeReply := func(t *testing.T, wire []byte) dnsmessage.Message {
+		t.Helper()
+		var msg dnsmessage.Message
+		if err := msg.Unpack(wire); err != nil {
+			t.Fatalf("decode %d-byte guest DNS reply: %v", len(wire), err)
+		}
+		if !msg.Response || msg.RCode != dnsmessage.RCodeSuccess || msg.ID != id || !slices.Equal(msg.Questions, questions) {
+			t.Errorf("%d-byte guest DNS reply: QR=%t, RCODE=%v, ID=%#x, questions=%v; want a NOERROR reply with ID %#x and questions %v",
+				len(wire), msg.Response, msg.RCode, msg.ID, msg.Questions, id, questions)
+		}
+		return msg
+	}
+	t.Run("TCP", func(t *testing.T) {
+		conn, err := dialTCP(ctx, t, s, resolver, DefaultDNSPort)
+		if err != nil {
+			t.Fatalf("dial guest TCP DNS: %v", err)
+		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		req := query(t, 0)
+		prefix := binary.BigEndian.AppendUint16(nil, uint16(len(req)))
+		if _, err := conn.Write(append(prefix, req...)); err != nil {
+			t.Fatalf("write guest TCP query: %v", err)
+		}
+		if _, err := io.ReadFull(conn, prefix); err != nil {
+			t.Fatalf("read guest TCP reply length: %v", err)
+		}
+		wire := make([]byte, binary.BigEndian.Uint16(prefix))
+		if _, err := io.ReadFull(conn, wire); err != nil {
+			t.Fatalf("read %d-byte guest TCP reply: %v", len(wire), err)
+		}
+		msg := decodeReply(t, wire)
+		if msg.Truncated || len(wire) <= ednsSize || len(msg.Answers) != 1 {
+			t.Fatalf("guest TCP reply: %d bytes, TC=%t, %d answers; want more than %d bytes, TC=false, one answer",
+				len(wire), msg.Truncated, len(msg.Answers), ednsSize)
+		}
+		rr := msg.Answers[0]
+		body, ok := rr.Body.(*dnsmessage.TXTResource)
+		if !ok || rr.Header.Name != questions[0].Name || rr.Header.Class != dnsmessage.ClassINET || !slices.Equal(body.TXT, txt) {
+			t.Fatalf("%d-byte guest TCP reply did not preserve the complete TXT record", len(wire))
+		}
+		t.Logf("complete guest TCP reply: %d bytes", len(wire))
+	})
+	for _, tc := range []struct {
+		name  string
+		edns  uint16
+		limit int
+		full  bool
+	}{
+		{name: "UDP_without_EDNS", limit: 512},
+		{name: "UDP_with_EDNS", edns: ednsSize, limit: ednsSize},
+		{name: "UDP_with_roomy_EDNS", edns: roomyEDNSSize, limit: roomyEDNSSize, full: true},
+		{name: "UDP_with_EDNS_above_IPv4_UDP_limit", edns: maxEDNSSize, limit: ipv4UDPLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := gonet.DialUDP(s, nil, &dns, ipv4.ProtocolNumber)
+			if err != nil {
+				t.Fatalf("dial guest UDP DNS: %v", err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			before := tcpQueries.Load()
+			if _, err := conn.Write(query(t, tc.edns)); err != nil {
+				t.Fatalf("write guest UDP query: %v", err)
+			}
+			var buf [64 << 10]byte
+			n, err := conn.Read(buf[:])
+			if err != nil {
+				t.Fatalf("read guest UDP reply: %v", err)
+			}
+			msg := decodeReply(t, buf[:n])
+			if tc.full {
+				if n <= 512 || n > tc.limit || msg.Truncated || len(msg.Answers) != 1 {
+					t.Fatalf("guest UDP reply: %d bytes, TC=%t, %d answers; want 513..%d bytes, TC=false, one answer",
+						n, msg.Truncated, len(msg.Answers), tc.limit)
+				}
+				rr := msg.Answers[0]
+				body, ok := rr.Body.(*dnsmessage.TXTResource)
+				if !ok || rr.Header.Name != questions[0].Name || rr.Header.Class != dnsmessage.ClassINET || !slices.Equal(body.TXT, txt) {
+					t.Errorf("%d-byte guest UDP reply did not preserve the complete TXT record", n)
+				}
+			} else {
+				if n > tc.limit || !msg.Truncated || len(msg.Answers) != 0 || len(msg.Authorities) != 0 {
+					t.Errorf("guest UDP reply: %d bytes, TC=%t, %d/%d answers/authorities; want at most %d bytes, TC=true, 0/0",
+						n, msg.Truncated, len(msg.Answers), len(msg.Authorities), tc.limit)
+				}
+				if tc.edns == 0 {
+					if len(msg.Additionals) != 0 {
+						t.Errorf("truncated classic DNS reply: got %d additional records, want none", len(msg.Additionals))
+					}
+				} else if len(msg.Additionals) != 1 {
+					t.Errorf("truncated EDNS reply: got %d additional records, want one OPT", len(msg.Additionals))
+				} else {
+					rr := msg.Additionals[0]
+					opt, ok := rr.Body.(*dnsmessage.OPTResource)
+					if !ok || rr.Header.Name != dnsmessage.MustNewName(".") || len(opt.Options) != 0 {
+						t.Errorf("truncated EDNS reply: got %v, want a minimal root OPT", rr)
+					}
+					if tc.edns == ednsSize && rr.Header.Class != ednsSize {
+						t.Errorf("rebuilt OPT advertises %d bytes, want upstream %d", rr.Header.Class, ednsSize)
+					}
+					if tc.edns == maxEDNSSize && rr.Header.Class != 4096 {
+						t.Errorf("synthesized OPT advertises %d bytes, want 4096", rr.Header.Class)
+					}
+				}
+			}
+			if tcpQueries.Load() == before {
+				t.Error("upstream did not receive a TCP retry after truncating its UDP reply")
+			}
+		})
+	}
+}
+
 func TestWireGuardDNSRelayForwardsToHostDNSServers(t *testing.T) {
 	srv := startFakeDNSServer(t, answerWith("198.51.100.43"))
 	guestKey, peerKey := newWGKeyPair(t), newWGKeyPair(t)
@@ -738,6 +1067,145 @@ func TestWireGuardDNSRelayForwardsToHostDNSServers(t *testing.T) {
 	}
 	if got := answerIPs(t, buf[:n]); len(got) != 1 || got[0] != netip.MustParseAddr("198.51.100.43") {
 		t.Fatalf("answer = %v, want [198.51.100.43] from the host DNS server %s", got, srv.addr)
+	}
+}
+
+func TestWireGuardDNSRelayRespectsGuestUDPSizeLimit(t *testing.T) {
+	const (
+		ednsSmall = 1232
+		ednsRoomy = 1400
+	)
+	questions := []dnsmessage.Question{{
+		Name:  dnsmessage.MustNewName("wg-large.example.test."),
+		Type:  dnsmessage.TypeTXT,
+		Class: dnsmessage.ClassINET,
+	}}
+	txt := []string{
+		strings.Repeat("a", 250),
+		strings.Repeat("b", 250),
+		strings.Repeat("c", 250),
+		strings.Repeat("d", 250),
+		strings.Repeat("e", 250),
+	}
+	srv := startFakeDNSServer(t, func(req []byte, viaTCP bool) []byte {
+		var p dnsmessage.Parser
+		hdr, err := p.Start(req)
+		if err != nil {
+			t.Errorf("parse upstream WG DNS query: %v", err)
+			return nil
+		}
+		reply := dnsmessage.Message{
+			Header: dnsmessage.Header{
+				ID:                 hdr.ID,
+				Response:           true,
+				RecursionDesired:   hdr.RecursionDesired,
+				RecursionAvailable: true,
+				Truncated:          !viaTCP,
+			},
+			Questions: questions,
+		}
+		if viaTCP {
+			reply.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.TXTResource{TXT: txt},
+			}}
+		}
+		wire, err := reply.Pack()
+		if err != nil {
+			t.Errorf("pack upstream WG DNS reply: %v", err)
+			return nil
+		}
+		return wire
+	})
+	guestKey, peerKey := newWGKeyPair(t), newWGKeyPair(t)
+	w, err := NewWireGuardEndpoint(WireGuardConfig{
+		PrivateKey:     guestKey.private,
+		PeerPublicKey:  peerKey.public,
+		HostDNSServers: []string{srv.addr},
+	})
+	if err != nil {
+		t.Fatalf("NewWireGuardEndpoint: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+	s, err := w.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	dns := tcpip.FullAddress{NIC: Eth0NICID, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 3}), Port: 53}
+	makeQuery := func(t *testing.T, edns uint16) []byte {
+		t.Helper()
+		msg := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: 0x5151, RecursionDesired: true},
+			Questions: questions,
+		}
+		if edns != 0 {
+			msg.Additionals = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Class: dnsmessage.Class(edns)},
+				Body:   &dnsmessage.OPTResource{},
+			}}
+		}
+		return packEDNSTestMessage(t, msg)
+	}
+	for _, tc := range []struct {
+		name  string
+		edns  uint16
+		limit int
+		full  bool
+	}{
+		{name: "without_EDNS", limit: 512},
+		{name: "with_small_EDNS", edns: ednsSmall, limit: ednsSmall},
+		{name: "with_roomy_EDNS", edns: ednsRoomy, limit: ednsRoomy, full: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := gonet.DialUDP(s, nil, &dns, ipv4.ProtocolNumber)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer u.Close()
+			if err := u.SetDeadline(time.Now().Add(testTimeout)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := u.Write(makeQuery(t, tc.edns)); err != nil {
+				t.Fatal(err)
+			}
+			var buf [4096]byte
+			n, err := u.Read(buf[:])
+			if err != nil {
+				t.Fatalf("read UDP DNS reply over WireGuard: %v", err)
+			}
+			var msg dnsmessage.Message
+			if err := msg.Unpack(buf[:n]); err != nil {
+				t.Fatalf("unpack WG DNS reply: %v", err)
+			}
+			if msg.ID != 0x5151 || !msg.Response || msg.RCode != dnsmessage.RCodeSuccess || len(msg.Authorities) != 0 {
+				t.Fatalf("unexpected header/authorities: ID=%#x Response=%t RCode=%s Authorities=%d",
+					msg.ID, msg.Response, msg.RCode, len(msg.Authorities))
+			}
+			if tc.full {
+				if n <= 512 || n > tc.limit || msg.Truncated || len(msg.Answers) != 1 {
+					t.Fatalf("WG roomy EDNS reply = %d bytes TC=%t answers=%d; want 513..%d TC=false 1", n, msg.Truncated, len(msg.Answers), tc.limit)
+				}
+				ans, ok := msg.Answers[0].Body.(*dnsmessage.TXTResource)
+				if !ok || !slices.Equal(ans.TXT, txt) {
+					t.Fatalf("WG roomy EDNS TXT answer = %#v, want %q", msg.Answers[0].Body, txt)
+				}
+				return
+			}
+			if n > tc.limit || !msg.Truncated || len(msg.Answers) != 0 {
+				t.Fatalf("WG truncated reply = %d bytes TC=%t answers=%d; want <=%d TC=true 0", n, msg.Truncated, len(msg.Answers), tc.limit)
+			}
+			if tc.edns == 0 {
+				if len(msg.Additionals) != 0 {
+					t.Fatalf("classic truncated reply had %d additionals, want 0", len(msg.Additionals))
+				}
+				return
+			}
+			if len(msg.Additionals) != 1 || msg.Additionals[0].Header.Name.String() != "." ||
+				msg.Additionals[0].Header.Type != dnsmessage.TypeOPT || uint16(msg.Additionals[0].Header.Class) != 4096 {
+				t.Fatalf("small-EDNS truncated additionals = %+v, want single root OPT with class 4096", msg.Additionals)
+			}
+		})
 	}
 }
 
@@ -876,6 +1344,15 @@ func TestDNSRelayLookupHookIsolateLANBlocksRebinding(t *testing.T) {
 					netip.MustParseAddr("10.0.2.15"),
 					netip.MustParseAddr("169.254.169.254"),
 					netip.MustParseAddr("::ffff:127.0.0.1"),
+					netip.MustParseAddr("0.0.0.1"),
+					netip.MustParseAddr("::ffff:0.0.0.2"),
+					netip.MustParseAddr("255.255.255.255"),
+					netip.MustParseAddr("::ffff:255.255.255.255"),
+					netip.MustParseAddr("239.255.255.250"),
+					netip.MustParseAddr("ff05::2"),
+					netip.MustParseAddr("fe80::1%eth0"),
+					netip.MustParseAddr("2001:db8::1%eth0"),
+					netip.MustParseAddr("::ffff:1.1.1.1%eth0"),
 					netip.MustParseAddr("198.51.100.88"),
 				}, nil
 			case "rebind.test":
@@ -905,6 +1382,87 @@ func TestDNSRelayLookupHookIsolateLANBlocksRebinding(t *testing.T) {
 	}
 	if srv.queries.Load() != 0 {
 		t.Fatalf("upstream queries = %d, want 0", srv.queries.Load())
+	}
+}
+
+func TestDNSRelayRejectsDisallowedUpstreamTargetsBeforeDial(t *testing.T) {
+	badServers := []string{
+		"0.0.0.0:53",
+		"0.0.0.1:53",
+		"[::ffff:0.0.0.1]:53",
+		"255.255.255.255:53",
+		"[::ffff:255.255.255.255]:53",
+		"[::%lo0]:53",
+		"[::ffff:1.1.1.1%eth0]:53",
+		"1.1.1.1:0",
+	}
+	allowAll := compileNATPolicyForTest(t, NATPolicyConfig{
+		Egress:  NATPolicyDirectionConfig{Default: "allow"},
+		Ingress: NATPolicyDirectionConfig{Default: "allow"},
+	})
+	ctrlAddr := netip.MustParseAddrPort("127.0.0.1:7401")
+
+	for _, mode := range []string{"no-policy", "policy", "control-addr"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, server := range badServers {
+				var dialCalls atomic.Int32
+				cfg := NATConfig{
+					DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+						dialCalls.Add(1)
+						return nil, errors.New("unexpected dial")
+					},
+				}
+				switch mode {
+				case "policy":
+					p := NewNATPolicy(allowAll, ctrlAddr)
+					t.Cleanup(p.Close)
+					cfg.Policy = p
+				case "control-addr":
+					cfg.ControlTCPAddr = ctrlAddr
+				}
+				nf := newTestForwarder(t, cfg, server)
+				resp := nf.handleDNSQuery(t.Context(), buildDNSQuery(42, "example.test", dnsTypeA))
+				if dnsRCode(resp) != dnsRCodeSrv {
+					t.Errorf("mode=%s server=%q rcode = %d, want SERVFAIL", mode, server, dnsRCode(resp))
+				}
+				if got := dialCalls.Load(); got != 0 {
+					t.Errorf("mode=%s server=%q invoked DialContext %d times, want 0", mode, server, got)
+				}
+				// Verify TCP DNS path rejects the same server before dialing.
+				relay := nf.dnsRelay()
+				var sent bool
+				req := buildDNSQuery(43, "example.test", dnsTypeA)
+				_, _, err := relay.queryUpstream(
+					t.Context(),
+					cfg.DialContext,
+					"tcp",
+					server,
+					req,
+					43,
+					dnsmessage.Question{Name: dnsmessage.MustNewName("example.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+					&sent,
+				)
+				if err == nil {
+					t.Errorf("mode=%s tcp queryUpstream(%q) succeeded, want error", mode, server)
+				}
+				if got := dialCalls.Load(); got != 0 {
+					t.Errorf("mode=%s tcp server=%q invoked DialContext %d times, want 0", mode, server, got)
+				}
+			}
+		})
+	}
+
+	// Zoned link-local IPv6 DNS servers on the host remain dialable.
+	var gotAddr string
+	nf := newTestForwarder(t, NATConfig{
+		DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+			gotAddr = addr
+			return nil, errors.New("dial stopped by spy")
+		},
+	}, "[fe80::1%en0]:53")
+	_ = nf.handleDNSQuery(t.Context(), buildDNSQuery(44, "example.test", dnsTypeA))
+	if gotAddr != "[fe80::1%en0]:53" {
+		t.Fatalf("zoned link-local IPv6 DNS dial target = %q, want [fe80::1%%en0]:53", gotAddr)
 	}
 }
 
@@ -1351,7 +1909,7 @@ func TestDNSRelaySuppressesExternalAAAAWithoutGuestIPv6Route(t *testing.T) {
 	guestV6 := tcpip.AddrFrom16(netip.MustParseAddr("2001:db8::2").As16())
 	pa := tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: guestV6, PrefixLen: 64},
+		AddressWithPrefix: netip.PrefixFrom(guestV6, 64),
 	}
 	if err := s.AddProtocolAddress(Eth0NICID, pa, stack.AddressProperties{}); err != nil {
 		t.Fatalf("add IPv6 address: %s", err)

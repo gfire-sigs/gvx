@@ -121,3 +121,13 @@ func (ct *ConnTrack) afterLoad(context.Context) {
 		ct.rng = rand.New(&lockedRandomSource{src: rand.NewSource(v)})
 	}
 }
+
+// saveName is invoked by stateify.
+func (n *nic) saveName() string {
+	return n.Name()
+}
+
+// loadName is invoked by stateify.
+func (n *nic) loadName(_ context.Context, name string) {
+	n.setName(name)
+}

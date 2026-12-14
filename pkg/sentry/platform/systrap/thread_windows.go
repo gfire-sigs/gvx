@@ -74,6 +74,11 @@ type thread struct {
 	staleGen uint64
 	stale    int
 
+	// staleTrapPC and staleTrapGen cap stale patched-trap retries to one
+	// attempt per (address, non-zero generation). Callers hold mu.
+	staleTrapPC  uint64
+	staleTrapGen uint64
+
 	// closeOnce makes sure that the handle closes once. The stub process and
 	// the context can both release the thread, and a second CloseHandle could
 	// close a new object that reuses the handle value.
@@ -309,6 +314,7 @@ func (th *thread) releaseOrRecycle() {
 	th.lastExecPC, th.execRepeats = 0, 0
 	th.storeFaults = 0
 	th.staleAt, th.staleGen, th.stale = 0, 0, 0
+	th.clearStaleTrap()
 	th.barrierStops.Store(0)
 	th.clearRestart()
 	th.resetArch()
@@ -375,6 +381,7 @@ func (th *thread) start(ac *arch.Context64, loadFP bool) error {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 	th.storeFaults, th.stale = 0, 0
+	th.clearStaleTrap()
 	if f := th.fast.Load(); f != nil && f.inSpill {
 		return th.fastStart(f, ac, loadFP)
 	}
@@ -384,6 +391,20 @@ func (th *thread) start(ac *arch.Context64, loadFP bool) error {
 	// A step that an earlier stop left open would keep a page writable.
 	_ = th.closeStoreStepLocked()
 	return th.archStart(ac)
+}
+
+func (th *thread) clearStaleTrap() {
+	th.staleTrapPC, th.staleTrapGen = 0, 0
+}
+
+// allowStaleTrapRetry allows at most one retry per non-zero generation at addr.
+func (th *thread) allowStaleTrapRetry(addr, gen uint64) bool {
+	if gen != 0 && th.staleTrapPC == addr && th.staleTrapGen == gen {
+		th.clearStaleTrap()
+		return false
+	}
+	th.staleTrapPC, th.staleTrapGen = addr, gen
+	return true
 }
 
 // run starts the thread with the registers that start loaded. A parked thread

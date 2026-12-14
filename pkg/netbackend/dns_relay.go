@@ -43,14 +43,23 @@ const (
 	// DefaultDNSPort is the standard UDP and TCP port for the virtual DNS relay.
 	DefaultDNSPort = 53
 
-	defaultDNSTTL = 60
+	defaultDNSTTL     = 60
+	classicDNSUDPSize = 512
 
-	// maxDNSMessage is the largest DNS message that a UDP or TCP exchange carries.
-	maxDNSMessage = 65535
+	// The virtual DNS sockets use IPv4. The total length includes both headers.
+	maxGuestDNSUDPPayload  = 0xffff - header.IPv4MinimumSize - header.UDPMinimumSize
+	guestDNSUDPReceiveSize = 4096
+
+	dnsCookieOptionCode = 10
+	dnsCookieMaxSize    = 40
 
 	// maxConcurrentDNS bounds concurrent in-flight DNS queries per endpoint.
 	maxConcurrentDNS = 64
 )
+
+// ErrDNSRefused is returned by NATConfig.LookupHost to refuse a guest DNS
+// query with RCODE REFUSED without forwarding it to upstream host DNS servers.
+var ErrDNSRefused = errors.New("netbackend: DNS query refused")
 
 // errNoDNSServers reports that the host has no resolver to forward a query to.
 var errNoDNSServers = errors.New("netbackend: no host DNS servers are configured")
@@ -205,7 +214,7 @@ func hasEth0IPv6Route(s *stack.Stack) bool {
 		return false
 	}
 	for _, r := range s.GetRouteTable() {
-		if r.NIC == Eth0NICID && r.Destination.ID().Len() == header.IPv6AddressSize {
+		if r.NIC == Eth0NICID && r.Destination.Addr().Is6() {
 			return true
 		}
 	}
@@ -244,7 +253,7 @@ func (nf *NATForwarder) serveUDPDNS(ctx context.Context, conn net.Conn, flow NAT
 
 	sem := nf.dnsSemaphore()
 	var writeMu sync.Mutex
-	buf := make([]byte, 4096)
+	buf := make([]byte, guestDNSUDPReceiveSize)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))
 		n, err := conn.Read(buf)
@@ -407,6 +416,7 @@ type dnsRelay struct {
 	hasGateway      bool
 	ipv6Enabled     bool
 	isolateLAN      bool
+	lanAllow        []netip.Prefix
 	lookupHost      func(ctx context.Context, host string) ([]netip.Addr, error)
 	servers         []string
 	dials           []func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -437,6 +447,7 @@ func (nf *NATForwarder) dnsRelay() dnsRelay {
 		hasGateway:      true,
 		ipv6Enabled:     nf.hasGuestIPv6(),
 		isolateLAN:      nf.IsolateLAN(),
+		lanAllow:        nf.cfg.IsolateLANAllow,
 		lookupHost:      nf.cfg.LookupHost,
 		servers:         nf.upstreamDNS,
 		dials:           []func(context.Context, string, string) (net.Conn, error){dialFn},
@@ -554,7 +565,7 @@ func (r dnsRelay) answerQuery(ctx context.Context, req []byte, viaTCP bool) []by
 	return reply.wire
 }
 
-func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) dnsReply {
+func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) (reply dnsReply) {
 	if ctx.Err() != nil || !r.policy.Allows(r.virtual) {
 		return dnsReply{}
 	}
@@ -580,8 +591,16 @@ func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) dnsReply {
 	if err != nil {
 		return local(buildDNSErrorResponse(reqHdr, nil, dnsmessage.RCodeFormatError), false)
 	}
+	if !viaTCP {
+		defer func() {
+			reply.wire = limitDNSUDPReply(req, reply.wire, q)
+		}()
+	}
 	name := q.Name.String()
 
+	if q.Class != dnsmessage.ClassINET && r.lookupHost != nil {
+		return local(buildDNSErrorResponse(reqHdr, &q, dnsmessage.RCodeRefused), false)
+	}
 	if q.Class == dnsmessage.ClassINET {
 		if addrs, found, owned := r.lookupOwnName(name); owned {
 			if !found {
@@ -594,20 +613,33 @@ func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) dnsReply {
 		}
 
 		if q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeAAAA {
-			if !r.ipv6Enabled && q.Type == dnsmessage.TypeAAAA {
-				return local(buildDNSAddressResponse(reqHdr, q, nil, false), false)
-			}
 			if r.lookupHost != nil {
-				addrs, found, handled, lookupErr := r.lookupHookAddrs(ctx, name)
+				addrs, rcode, handled, lookupErr := r.lookupHookAddrs(ctx, name)
 				if lookupErr != nil && r.log != nil {
 					r.log.Debug("netbackend: DNS lookup hook failed", "name", name, "error", lookupErr)
 				}
 				if handled {
-					if !found {
-						return local(buildDNSErrorResponse(reqHdr, &q, dnsmessage.RCodeNameError), false)
+					if rcode != dnsmessage.RCodeSuccess {
+						return local(buildDNSErrorResponse(reqHdr, &q, rcode), false)
+					}
+					if !r.ipv6Enabled && q.Type == dnsmessage.TypeAAAA {
+						return local(buildDNSAddressResponse(reqHdr, q, nil, false), false)
 					}
 					return local(buildDNSAddressResponse(reqHdr, q, addrs, true), false)
 				}
+			}
+			if !r.ipv6Enabled && q.Type == dnsmessage.TypeAAAA {
+				return local(buildDNSAddressResponse(reqHdr, q, nil, false), false)
+			}
+		} else if r.lookupHost != nil {
+			// Check the hook before forwarding non-A/AAAA queries (such as TXT
+			// or SRV) so refused, absent, or timed-out names cannot leak upstream.
+			_, rcode, handled, lookupErr := r.lookupHookAddrs(ctx, name)
+			if lookupErr != nil && r.log != nil {
+				r.log.Debug("netbackend: DNS lookup hook failed", "name", name, "error", lookupErr)
+			}
+			if handled && rcode != dnsmessage.RCodeSuccess {
+				return local(buildDNSErrorResponse(reqHdr, &q, rcode), false)
 			}
 		}
 	}
@@ -651,36 +683,45 @@ func (r dnsRelay) lookupOwnName(qname string) (addrs []netip.Addr, found, owned 
 }
 
 // lookupHookAddrs resolves qname through the configured LookupHost hook.
-func (r dnsRelay) lookupHookAddrs(ctx context.Context, qname string) (addrs []netip.Addr, found, handled bool, err error) {
+// When handled is true, rcode is the authoritative RCODE to return without
+// forwarding upstream; timeout or cancellation returns RCodeServerFailure.
+func (r dnsRelay) lookupHookAddrs(ctx context.Context, qname string) (addrs []netip.Addr, rcode dnsmessage.RCode, handled bool, err error) {
 	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
 	rctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
 	addrs, err = r.lookupHost(rctx, clean)
 	if err != nil {
+		if errors.Is(err, ErrDNSRefused) {
+			return nil, dnsmessage.RCodeRefused, true, nil
+		}
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			return nil, false, true, nil
+			return nil, dnsmessage.RCodeNameError, true, nil
 		}
-		return nil, false, false, err
+		if rctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, dnsmessage.RCodeServerFailure, true, err
+		}
+		return nil, 0, false, err
 	}
 	if r.isolateLAN {
 		filtered := make([]netip.Addr, 0, len(addrs))
 		for _, addr := range addrs {
-			if !isBlockedHostAddr(addr) {
+			if !isBlockedHostAddr(addr, r.lanAllow) {
 				filtered = append(filtered, addr)
 			}
 		}
 		addrs = filtered
 	}
-	return addrs, true, true, nil
+	return addrs, dnsmessage.RCodeSuccess, true, nil
 }
 
 // isBlockedHostAddr reports whether addr targets a host loopback, unspecified,
-// private, link-local, multicast, guest, or gateway address that IsolateLAN
-// forbids reaching.
-func isBlockedHostAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+// this-network, broadcast, private, link-local, multicast, zoned, guest, or
+// gateway address that IsolateLAN forbids reaching. A private address that
+// lanAllow lists is not blocked.
+func isBlockedHostAddr(addr netip.Addr, lanAllow []netip.Prefix) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	ip := addr.Unmap()
@@ -688,9 +729,10 @@ func isBlockedHostAddr(addr netip.Addr) bool {
 		ip == dnsGuestAddr ||
 		ip.IsLoopback() ||
 		ip.IsUnspecified() ||
-		ip.IsPrivate() ||
+		isIPv4ThisNetwork(ip) ||
+		isIPv4LimitedBroadcast(ip) ||
+		(ip.IsPrivate() && !isolateLANAllows(lanAllow, ip)) ||
 		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
 		ip.IsMulticast()
 }
 
@@ -754,15 +796,21 @@ func (r dnsRelay) queryUpstream(ctx context.Context, dial func(context.Context, 
 	if network == "tcp" {
 		proto = header.TCPProtocolNumber
 	}
+	target, err := netip.ParseAddrPort(server)
+	if err != nil || target.Port() == 0 {
+		return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: invalid numeric DNS target %q", server)
+	}
+	if target.Addr().Is4In6() && target.Addr().Zone() != "" {
+		return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: disallowed DNS target %q", server)
+	}
+	addr := target.Addr().Unmap()
+	bare := addr.WithZone("")
+	if bare.IsUnspecified() || isIPv4ThisNetwork(bare) || isIPv4LimitedBroadcast(bare) {
+		return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: disallowed DNS target %q", server)
+	}
+	target = netip.AddrPortFrom(addr, target.Port())
+	server = target.String()
 	if r.policy != nil || (proto == header.TCPProtocolNumber && r.controlTCPAddr.IsValid()) {
-		target, err := netip.ParseAddrPort(server)
-		if err != nil || target.Port() == 0 {
-			return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: invalid numeric DNS target %q", server)
-		}
-		target = netip.AddrPortFrom(target.Addr().Unmap(), target.Port())
-		if target.Addr().IsUnspecified() {
-			return dnsReply{}, dnsmessage.Header{}, fmt.Errorf("netbackend: unspecified DNS target %q", server)
-		}
 		if !allowsNATHostDial(proto, target, r.policy, r.controlTCPAddr) {
 			return dnsReply{}, dnsmessage.Header{}, errNATOutboundDenied
 		}
@@ -776,7 +824,6 @@ func (r dnsRelay) queryUpstream(ctx context.Context, dial func(context.Context, 
 			}
 			reply.upstreamCtx = ctx
 		}
-		server = target.String()
 	}
 	wire, hdr, err := r.exchangeUpstream(ctx, dial, network, server, req, guestTxID, wantQ, sent)
 	if err == nil {
@@ -862,7 +909,9 @@ func (r dnsRelay) exchangeUpstream(ctx context.Context, dial func(ctx context.Co
 	if err := write(upstreamReq); err != nil {
 		return nil, dnsmessage.Header{}, err
 	}
-	buf := make([]byte, maxDNSMessage)
+	bp := datagramBuffers.Get().(*[]byte)
+	defer datagramBuffers.Put(bp)
+	buf := *bp
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
@@ -996,7 +1045,7 @@ func (w *WireGuardEndpoint) serveUDPDNS(ctx context.Context, conn *gonet.UDPConn
 
 	sem := w.dnsSemaphore()
 	var writeMu sync.Mutex
-	buf := make([]byte, 4096)
+	buf := make([]byte, guestDNSUDPReceiveSize)
 	for {
 		n, addr, err := conn.ReadFrom(buf)
 		if err != nil {
@@ -1061,9 +1110,15 @@ func parseDNSQuery(msg []byte) (dnsmessage.Header, dnsmessage.Question, bool, er
 	if err != nil {
 		return dnsmessage.Header{}, dnsmessage.Question{}, false, err
 	}
+	if hdr.Response || hdr.OpCode != 0 {
+		return hdr, dnsmessage.Question{}, true, errors.New("netbackend: unsupported DNS query header")
+	}
 	q, err := p.Question()
 	if err != nil {
 		return hdr, dnsmessage.Question{}, true, err
+	}
+	if _, err := p.Question(); !errors.Is(err, dnsmessage.ErrSectionDone) {
+		return hdr, dnsmessage.Question{}, true, errors.New("netbackend: DNS query must contain exactly one question")
 	}
 	return hdr, q, true, nil
 }
@@ -1087,6 +1142,194 @@ func parseDNSResponse(msg []byte, wantID uint16, wantQ dnsmessage.Question) (dns
 		return dnsmessage.Header{}, false
 	}
 	return hdr, true
+}
+
+func limitDNSUDPReply(req, wire []byte, q dnsmessage.Question) []byte {
+	if len(wire) <= classicDNSUDPSize {
+		return wire
+	}
+	reqOPT, edns := findDNSOPT(req)
+	limit := min(maxGuestDNSUDPPayload, max(classicDNSUDPSize, int(reqOPT.udpSize)))
+	if len(wire) <= limit {
+		return wire
+	}
+
+	var p dnsmessage.Parser
+	hdr, _ := p.Start(wire)
+	hdr.Truncated = true
+	var opt dnsmessage.ResourceHeader
+	var cookie [dnsCookieMaxSize]byte
+	var options [1]dnsmessage.Option
+	var optBody dnsmessage.OPTResource
+	if edns {
+		if upstream, found := findDNSOPT(wire); found {
+			opt = dnsmessage.ResourceHeader{
+				Name:  dnsmessage.MustNewName("."),
+				Class: dnsmessage.Class(max(classicDNSUDPSize, min(int(upstream.udpSize), guestDNSUDPReceiveSize))),
+				TTL:   upstream.ttl,
+			}
+			// Save the COOKIE before the builder overwrites the upstream buffer.
+			if n := copy(cookie[:], dnsResponseCookie(upstream.options)); n != 0 {
+				options[0] = dnsmessage.Option{Code: dnsCookieOptionCode, Data: cookie[:n]}
+				optBody.Options = options[:]
+			}
+		} else {
+			const dnssecOK = 1 << 15
+			ednsVersion := (reqOPT.ttl >> 16) & 0xff
+			_ = opt.SetEDNS0(guestDNSUDPReceiveSize, 0, ednsVersion == 0 && reqOPT.ttl&dnssecOK != 0)
+		}
+	}
+
+	// Repack names that could refer to omitted records. One question and one
+	// OPT with a COOKIE fit even in the classic 512-byte allowance.
+	b := dnsmessage.NewBuilder(wire[:0], hdr)
+	if err := b.StartQuestions(); err != nil {
+		return nil
+	}
+	if err := b.Question(q); err != nil {
+		return nil
+	}
+	if edns {
+		// RFC 6891 requires an OPT record even when TC is set.
+		if err := b.StartAdditionals(); err != nil {
+			return nil
+		}
+		if err := b.OPTResource(opt, optBody); err != nil {
+			return nil
+		}
+	}
+	out, err := b.Finish()
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+type dnsOPT struct {
+	udpSize uint16
+	ttl     uint32
+	options []byte
+}
+
+// findDNSOPT returns the single root OPT in the additional section. RDLENGTH
+// bounds the option bytes, which alias msg. Walk names on the wire because
+// dnsmessage's dotted Name cannot represent a literal dot inside a label.
+func findDNSOPT(msg []byte) (dnsOPT, bool) {
+	const headerSize = 12
+	if len(msg) < headerSize {
+		return dnsOPT{}, false
+	}
+	additionals := int(binary.BigEndian.Uint16(msg[10:12]))
+	if additionals == 0 {
+		return dnsOPT{}, false
+	}
+	off := headerSize
+	for range binary.BigEndian.Uint16(msg[4:6]) {
+		off = skipDNSWireName(msg, off)
+		const questionTailSize = 4 // QTYPE and QCLASS.
+		if off < 0 || len(msg)-off < questionTailSize {
+			return dnsOPT{}, false
+		}
+		off += questionTailSize
+	}
+	preceding := int(binary.BigEndian.Uint16(msg[6:8])) + int(binary.BigEndian.Uint16(msg[8:10]))
+	var opt dnsOPT
+	var found bool
+	for i := range preceding + additionals {
+		owner := off
+		off = skipDNSWireName(msg, off)
+		const rrTailSize = 10 // TYPE, CLASS, TTL, and RDLENGTH.
+		if off < 0 || len(msg)-off < rrTailSize {
+			return dnsOPT{}, false
+		}
+		fields := msg[off:][:rrTailSize]
+		off += rrTailSize
+		rdlen := int(binary.BigEndian.Uint16(fields[8:10]))
+		if rdlen > len(msg)-off {
+			return dnsOPT{}, false
+		}
+		end := off + rdlen
+		if binary.BigEndian.Uint16(fields[:2]) == uint16(dnsmessage.TypeOPT) {
+			if i < preceding || found || !dnsWireNameIsRoot(msg, owner) {
+				return dnsOPT{}, false
+			}
+			opt = dnsOPT{
+				udpSize: binary.BigEndian.Uint16(fields[2:4]),
+				ttl:     binary.BigEndian.Uint32(fields[4:8]),
+				options: msg[off:end],
+			}
+			found = true
+		}
+		off = end
+	}
+	return opt, found
+}
+
+// skipDNSWireName skips the encoded name without expanding compression pointers.
+func skipDNSWireName(msg []byte, off int) int {
+	const maxNameSize = 255
+	for start := off; off < len(msg) && off-start < maxNameSize; {
+		n := msg[off]
+		switch {
+		case n == 0:
+			return off + 1
+		case n < 0x40:
+			off += 1 + int(n)
+		case n >= 0xc0 && off+1 < len(msg) && off-start+2 <= maxNameSize:
+			return off + 2
+		default:
+			return -1
+		}
+	}
+	return -1
+}
+
+func dnsWireNameIsRoot(msg []byte, off int) bool {
+	const headerSize = 12
+	// Match dnsmessage's limit of ten pointers when resolving a name.
+	for range 11 {
+		if off >= len(msg) {
+			return false
+		}
+		if msg[off] == 0 {
+			return true
+		}
+		if msg[off] < 0xc0 || off+1 >= len(msg) {
+			return false
+		}
+		next := int(binary.BigEndian.Uint16(msg[off:off+2]) & 0x3fff)
+		if next < headerSize || next >= off {
+			return false
+		}
+		off = next
+	}
+	return false
+}
+
+func dnsResponseCookie(options []byte) []byte {
+	const optionHeaderSize = 4
+	var cookie []byte
+	for len(options) != 0 {
+		if len(options) < optionHeaderSize {
+			return nil
+		}
+		code := binary.BigEndian.Uint16(options[:2])
+		size := int(binary.BigEndian.Uint16(options[2:4]))
+		options = options[optionHeaderSize:]
+		if size > len(options) {
+			return nil
+		}
+		if code == dnsCookieOptionCode && cookie == nil {
+			// RFC 7873 uses only the first COOKIE. A response needs the
+			// eight-byte client cookie plus 8 to 32 bytes of server cookie.
+			if size < 16 || size > dnsCookieMaxSize {
+				return nil
+			}
+			cookie = options[:size]
+		}
+		options = options[size:]
+	}
+	return cookie
 }
 
 func buildDNSErrorResponse(reqHdr dnsmessage.Header, q *dnsmessage.Question, rcode dnsmessage.RCode) []byte {

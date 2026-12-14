@@ -19,12 +19,15 @@ package maincli
 
 import (
 	"github.com/google/subcommands"
+
+	"z.gfire.dev/gvx/pkg/oomscore"
 	"z.gfire.dev/gvx/runsc/cli"
 	"z.gfire.dev/gvx/runsc/cmd"
 	"z.gfire.dev/gvx/runsc/cmd/alias"
 	"z.gfire.dev/gvx/runsc/cmd/profile"
 	"z.gfire.dev/gvx/runsc/cmd/trace"
 	"z.gfire.dev/gvx/runsc/cmd/util"
+	"z.gfire.dev/gvx/runsc/sandbox"
 )
 
 const (
@@ -38,6 +41,7 @@ const (
 // Main is the main entrypoint.
 func Main() {
 	alias.HandleAlias()
+	sandbox.OnLargeMessage = oomscore.RaiseSelfToZero // Prefer OOM-killing `runsc` over other host processes.
 	cmds, helpCmds := commands()
 	cli.Run(nil, cmds, helpCmds)
 }

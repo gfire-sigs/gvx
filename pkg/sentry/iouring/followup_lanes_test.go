@@ -17,6 +17,7 @@ package iouring
 import (
 	"testing"
 	"time"
+
 	"z.gfire.dev/gvx/pkg/context"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -36,7 +37,7 @@ func wedgeDrops(t *testing.T, reg *Registry) func() {
 		})
 	}
 	for range dropMaxWorkers {
-		recvWithin(t, started, poolTestWait, "wedged laneDrop job")
+		recvWithin(t, started, "wedged laneDrop job")
 	}
 	return func() {
 		close(release)

@@ -66,13 +66,13 @@ func (n *nic) ipv6MTUChanged(oldMTU uint32) {
 
 	if addressable, ok := ep.(AddressableEndpoint); ok {
 		for _, a := range addressable.PermanentAddresses() {
-			if header.IsV6UnicastAddress(a.Address) {
-				_ = addressable.RemovePermanentAddress(a.Address)
+			if header.IsV6UnicastAddress(a.Addr()) {
+				_ = addressable.RemovePermanentAddress(a.Addr())
 			}
 		}
 	}
 	ep.Disable()
 	n.stack.RemoveRoutes(func(r tcpip.Route) bool {
-		return r.NIC == n.id && r.Destination.ID().Len() == header.IPv6AddressSize
+		return r.NIC == n.id && r.Destination.Addr().Is6()
 	})
 }

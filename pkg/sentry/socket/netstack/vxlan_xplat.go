@@ -166,11 +166,11 @@ func parseVxlanConfig(req *NewLinkRequest) (vxlan.Config, *syserr.Error) {
 		if err != nil {
 			return cfg, err
 		}
-		if v.Len() != 0 {
+		if v.IsValid() {
 			*p.dst = v
 		}
 	}
-	if cfg.Local.Len() != 0 && cfg.Group.Len() != 0 && cfg.Local.Len() != cfg.Group.Len() {
+	if cfg.Local.IsValid() && cfg.Group.IsValid() && cfg.Local.BitLen() != cfg.Group.BitLen() {
 		return cfg, syserr.ErrInvalidArgument
 	}
 
@@ -352,9 +352,9 @@ func (s *Stack) VxlanInfoData(id tcpip.NICID, info *nlmsg.NestedAttr) {
 	be16 := func(v uint16) []byte { return binary.BigEndian.AppendUint16(nil, v) }
 
 	d.PutAttr(iflaVxlanID, primitive.AllocateUint32(c.VNI))
-	if !c.Group.Unspecified() {
+	if c.Group.IsValid() && !c.Group.IsUnspecified() {
 		typ := uint16(iflaVxlanGroup)
-		if c.Group.Len() == header.IPv6AddressSize {
+		if c.Group.Is6() {
 			typ = iflaVxlanGroup6
 		}
 		d.PutAttr(typ, primitive.AsByteSlice(c.Group.AsSlice()))
@@ -362,9 +362,9 @@ func (s *Stack) VxlanInfoData(id tcpip.NICID, info *nlmsg.NestedAttr) {
 	if c.Link != 0 {
 		d.PutAttr(iflaVxlanLink, primitive.AllocateUint32(uint32(c.Link)))
 	}
-	if !c.Local.Unspecified() {
+	if c.Local.IsValid() && !c.Local.IsUnspecified() {
 		typ := uint16(iflaVxlanLocal)
-		if c.Local.Len() == header.IPv6AddressSize {
+		if c.Local.Is6() {
 			typ = iflaVxlanLocal6
 		}
 		d.PutAttr(typ, primitive.AsByteSlice(c.Local.AsSlice()))

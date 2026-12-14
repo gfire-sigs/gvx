@@ -99,7 +99,6 @@ func (c *HostSender) StateTypeName() string {
 func (c *HostSender) StateFields() []string {
 	return []string{
 		"HostSenderRefs",
-		"fd",
 		"addr",
 		"stype",
 		"recvShutdown",
@@ -114,23 +113,21 @@ func (c *HostSender) beforeSave() {}
 func (c *HostSender) StateSave(stateSinkObject state.Sink) {
 	c.beforeSave()
 	stateSinkObject.Save(0, &c.HostSenderRefs)
-	stateSinkObject.SaveInt(1, &c.fd)
-	stateSinkObject.SaveString(2, &c.addr)
-	stateSinkObject.Save(3, &c.stype)
-	stateSinkObject.Save(4, &c.recvShutdown)
-	stateSinkObject.Save(5, &c.sendShutdown)
-	stateSinkObject.SaveBool(6, &c.passcred)
+	stateSinkObject.SaveString(1, &c.addr)
+	stateSinkObject.Save(2, &c.stype)
+	stateSinkObject.Save(3, &c.recvShutdown)
+	stateSinkObject.Save(4, &c.sendShutdown)
+	stateSinkObject.SaveBool(5, &c.passcred)
 }
 
 // +checklocksignore
 func (c *HostSender) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &c.HostSenderRefs)
-	stateSourceObject.LoadInt(1, &c.fd)
-	stateSourceObject.LoadString(2, &c.addr)
-	stateSourceObject.Load(3, &c.stype)
-	stateSourceObject.Load(4, &c.recvShutdown)
-	stateSourceObject.Load(5, &c.sendShutdown)
-	stateSourceObject.LoadBool(6, &c.passcred)
+	stateSourceObject.LoadString(1, &c.addr)
+	stateSourceObject.Load(2, &c.stype)
+	stateSourceObject.Load(3, &c.recvShutdown)
+	stateSourceObject.Load(4, &c.sendShutdown)
+	stateSourceObject.LoadBool(5, &c.passcred)
 	stateSourceObject.AfterLoadTo(c)
 }
 

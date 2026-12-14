@@ -4,7 +4,9 @@ package gvxshim
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -104,10 +106,70 @@ func platformOpenRelative(dir *pinnedDir, name string, flags int, perm os.FileMo
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-func platformMkdir(dir *pinnedDir, name string) error {
-	err := unix.Mkdirat(int(dir.Handle.Fd()), name, 0700)
+func clearCreatedDirSetgid(dir *pinnedDir, name string) error {
+	// A setgid parent causes the kernel to propagate S_ISGID to new
+	// subdirectories. Clear only S_ISGID through an O_NOFOLLOW handle without
+	// modifying existing unsafe directories.
+	f, err := platformOpenRelative(dir, name, os.O_RDONLY, 0, true)
 	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return errors.Join(err, f.Close())
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || st.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0077 != 0 || info.Mode()&(os.ModeSetuid|os.ModeSticky) != 0 {
+		return errors.Join(errUnsafeEntry, f.Close())
+	}
+	if info.Mode()&os.ModeSetgid != 0 {
+		if err := unix.Fchmod(int(f.Fd()), uint32(info.Mode().Perm())); err != nil {
+			return errors.Join(&os.PathError{Op: "fchmod", Path: name, Err: err}, f.Close())
+		}
+	}
+	return f.Close()
+}
+
+func platformMkdir(dir *pinnedDir, name string) error {
+	if !validComponent(name) {
+		return errUnsafeEntry
+	}
+	dirfd := int(dir.Handle.Fd())
+	var existing unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &existing, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		return &os.PathError{Op: "mkdirat", Path: name, Err: unix.EEXIST}
+	}
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tmpName := ".gvx-mkdir-" + hex.EncodeToString(nonce[:])
+	if err := unix.Mkdirat(dirfd, tmpName, 0700); err != nil {
 		return &os.PathError{Op: "mkdirat", Path: name, Err: err}
+	}
+	if err := clearCreatedDirSetgid(dir, tmpName); err != nil {
+		_ = unix.Unlinkat(dirfd, tmpName, unix.AT_REMOVEDIR)
+		return err
+	}
+	// Publish the prepared directory atomically so concurrent callers never
+	// observe a transient S_ISGID bit at name.
+	err := platformRenameNoReplace(dirfd, tmpName, name)
+	if err == nil {
+		return nil
+	}
+	_ = unix.Unlinkat(dirfd, tmpName, unix.AT_REMOVEDIR)
+	if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOTEMPTY) {
+		return &os.PathError{Op: "mkdirat", Path: name, Err: unix.EEXIST}
+	}
+	if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.ENOTSUP) {
+		return &os.PathError{Op: "renameat", Path: name, Err: err}
+	}
+	if err := unix.Mkdirat(dirfd, name, 0700); err != nil {
+		return &os.PathError{Op: "mkdirat", Path: name, Err: err}
+	}
+	if err := clearCreatedDirSetgid(dir, name); err != nil {
+		_ = unix.Unlinkat(dirfd, name, unix.AT_REMOVEDIR)
+		return err
 	}
 	return nil
 }

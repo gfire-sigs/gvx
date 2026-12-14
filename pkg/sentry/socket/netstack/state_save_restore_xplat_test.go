@@ -17,6 +17,7 @@ package netstack
 import (
 	"bytes"
 	goContext "context"
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/state"
@@ -51,18 +52,18 @@ func configureNetstackNICs(t *testing.T, inner *stack.Stack) {
 	uplinkAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
 	if err := inner.AddProtocolAddress(2, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: ethAddr, PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(ethAddr, 24),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(eth0): %s", err)
 	}
 	if err := inner.AddProtocolAddress(3, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: uplinkAddr, PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(uplinkAddr, 24),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(uplink): %s", err)
 	}
 	inner.AddRoute(tcpip.Route{
-		Destination: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, 0, 0, 0}), PrefixLen: 24}.Subnet(),
+		Destination: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 0, 0, 0}), 24),
 		NIC:         2,
 	})
 	inner.AddRoute(tcpip.Route{

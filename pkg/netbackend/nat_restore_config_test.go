@@ -19,6 +19,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
+	"z.gfire.dev/gvx/pkg/tcpip/network/ipv6"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
@@ -61,7 +64,7 @@ func TestNATAttachRestoredStackReappliesEth0Config(t *testing.T) {
 
 	extra := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, 0, 2, 77}), PrefixLen: 24},
+		AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 0, 2, 77}), 24),
 	}
 	if err := origStack.AddProtocolAddress(Eth0NICID, extra, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %s", err)
@@ -94,10 +97,10 @@ func TestNATAttachRestoredStackReappliesEth0Config(t *testing.T) {
 	info := restored.NICInfo()[Eth0NICID]
 	var haveDefault, haveExtra bool
 	for _, pa := range info.ProtocolAddresses {
-		switch pa.AddressWithPrefix.Address {
+		switch pa.AddressWithPrefix.Addr() {
 		case tcpip.AddrFrom4([4]byte{10, 0, 2, 15}):
 			haveDefault = true
-		case extra.AddressWithPrefix.Address:
+		case extra.AddressWithPrefix.Addr():
 			haveExtra = true
 		}
 	}
@@ -112,7 +115,7 @@ func TestNATAttachRestoredStackReappliesEth0Config(t *testing.T) {
 		if r.Destination == extraRoute.Destination && r.NIC == Eth0NICID {
 			haveRoute = true
 		}
-		if r.Destination.Equal(mustSubnet(t, [4]byte{}, 0)) && r.NIC == Eth0NICID {
+		if r.Destination == mustSubnet(t, [4]byte{}, 0) && r.NIC == Eth0NICID {
 			haveDefaultRoute = true
 		}
 	}
@@ -149,20 +152,170 @@ func TestNATAttachRestoredStackReappliesEth0Config(t *testing.T) {
 	}
 }
 
-func mustSubnet(t *testing.T, addr [4]byte, prefix int) tcpip.Subnet {
-	t.Helper()
-	a := tcpip.AddrFrom4(addr)
-	sub, err := tcpip.NewSubnet(a, tcpip.MaskFromBytes(prefixMask(prefix)))
-	if err != nil {
-		t.Fatal(err)
+func TestEth0RestorePreservesChangedIPv4Prefix(t *testing.T) {
+	defaultChanged := netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, 0, 2, 15}), 32)
+	check := func(t *testing.T, orig *stack.Stack, quiesce func(), attach func(*stack.Stack, *Eth0Config) error, want tcpip.AddressWithPrefix) {
+		t.Helper()
+		if err := orig.RemoveAddress(Eth0NICID, want.Addr()); err != nil {
+			t.Fatalf("remove original eth0 address: %s", err)
+		}
+		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: want}
+		if err := orig.AddProtocolAddress(Eth0NICID, pa, stack.AddressProperties{}); err != nil {
+			t.Fatalf("assign %s to eth0: %s", want, err)
+		}
+		main, err := orig.GetMainNICAddress(Eth0NICID, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("read original eth0 primary address: %s", err)
+		}
+		origAddrs := slices.Clone(orig.NICInfo()[Eth0NICID].ProtocolAddresses)
+
+		quiesce()
+		snap, ok := SnapshotEth0Config(orig)
+		if !ok || !slices.Contains(snap.Addresses, want.String()) {
+			t.Fatalf("checkpoint eth0 addresses = %v, want %s", snap.Addresses, want)
+		}
+		restored := saveAndRestoreStack(t, orig)
+		if err := attach(restored, &snap); err != nil {
+			t.Fatalf("attach restored eth0: %v", err)
+		}
+		got, err := restored.GetMainNICAddress(Eth0NICID, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("read restored eth0 address: %s", err)
+		}
+		if got != main {
+			t.Errorf("restored eth0 primary address = %s, want %s", got, main)
+		}
+		if addrs := restored.NICInfo()[Eth0NICID].ProtocolAddresses; !slices.Equal(addrs, origAddrs) {
+			t.Errorf("restored eth0 addresses = %v, want %v", addrs, origAddrs)
+		}
 	}
-	return sub
+
+	t.Run("NAT", func(t *testing.T) {
+		s, nf, err := NewNATStack(NATConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Destroy()
+		defer nf.Close()
+		dstStack, dst, err := NewNATStack(NATConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dstStack.Destroy()
+		defer dst.Close()
+		check(t, s, nf.QuiesceForSave, dst.AttachRestoredStackWithConfig, defaultChanged)
+	})
+	checkLink := func(t *testing.T, initial netip.Prefix, want tcpip.AddressWithPrefix, extra ...tcpip.ProtocolAddress) {
+		t.Helper()
+		config := func() PacketLinkConfig {
+			conn, peer := net.Pipe()
+			t.Cleanup(func() { _ = peer.Close() })
+			return PacketLinkConfig{Conn: conn, GuestIPv4: initial}
+		}
+		s, src, err := NewPacketLinkStack(config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer src.Close()
+		dst, err := NewPacketLinkForRestore(config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dst.Close()
+		for _, pa := range extra {
+			if err := s.AddProtocolAddress(Eth0NICID, pa, stack.AddressProperties{}); err != nil {
+				t.Fatalf("add %s to eth0: %s", pa.AddressWithPrefix, err)
+			}
+		}
+		check(t, s, src.QuiesceForSave, dst.AttachRestoredStackWithConfig, want)
+	}
+	t.Run("NetModeLink", func(t *testing.T) {
+		checkLink(t, netip.Prefix{}, defaultChanged)
+	})
+	t.Run("NetModeLinkCustom", func(t *testing.T) {
+		changed := netip.PrefixFrom(tcpip.AddrFrom4([4]byte{192, 0, 2, 15}), 24)
+		extra := tcpip.ProtocolAddress{
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{198, 51, 100, 17}), 28),
+		}
+		checkLink(t, netip.MustParsePrefix("192.0.2.15/27"), changed, extra)
+	})
+	t.Run("FallbackKeepsDefaultIPv4", func(t *testing.T) {
+		var nilCfg *Eth0Config
+		if nilCfg.exceedsLimits() {
+			t.Fatal("nil Eth0Config reported exceedsLimits() = true")
+		}
+		if err := nilCfg.apply(nil, defaultNATGuestIPv4); err != nil {
+			t.Fatalf("nil Eth0Config apply returned %v", err)
+		}
+		wantDefault := defaultNATGuestIPv4
+		const defaultMTU = 1500
+		overRouteLimit := &Eth0Config{
+			Addresses: []string{"10.0.2.15/32"},
+			MTU:       1400,
+			Routes:    make([]Eth0Route, maxEth0Routes+1),
+		}
+		overAddrLimit := &Eth0Config{
+			Addresses: slices.Repeat([]string{"10.0.2.15/32"}, maxEth0Addresses+1),
+			MTU:       1400,
+		}
+		for _, tc := range []struct {
+			name     string
+			cfg      *Eth0Config
+			wantMTU  uint32
+			wantIPv6 tcpip.Address
+		}{
+			{name: "empty_addresses", cfg: &Eth0Config{MTU: 1400}, wantMTU: 1400},
+			{name: "invalid_address_only", cfg: &Eth0Config{Addresses: []string{"not-a-cidr"}, MTU: 1400}, wantMTU: 1400},
+			{name: "ipv6_only", cfg: &Eth0Config{Addresses: []string{"2001:db8::1/64"}, MTU: 1400}, wantMTU: 1400, wantIPv6: tcpip.AddrFrom16(netip.MustParseAddr("2001:db8::1").As16())},
+			{name: "exceeds_route_limit", cfg: overRouteLimit, wantMTU: defaultMTU},
+			{name: "exceeds_address_limit", cfg: overAddrLimit, wantMTU: defaultMTU},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, nf, err := NewNATStack(NATConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Destroy()
+				defer nf.Close()
+				nf.QuiesceForSave()
+				restored := saveAndRestoreStack(t, s)
+				dstStack, dst, err := NewNATStack(NATConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dstStack.Destroy()
+				defer dst.Close()
+				if err := dst.AttachRestoredStackWithConfig(restored, tc.cfg); err != nil {
+					t.Fatalf("AttachRestoredStackWithConfig: %v", err)
+				}
+				got, tErr := restored.GetMainNICAddress(Eth0NICID, ipv4.ProtocolNumber)
+				if tErr != nil {
+					t.Fatalf("read restored eth0 primary address: %s", tErr)
+				}
+				if got != wantDefault {
+					t.Errorf("restored eth0 primary address = %s, want default %s", got, wantDefault)
+				}
+				info := restored.NICInfo()[Eth0NICID]
+				if info.MTU != tc.wantMTU {
+					t.Errorf("restored eth0 MTU = %d, want %d", info.MTU, tc.wantMTU)
+				}
+				if tc.wantIPv6 != (tcpip.Address{}) {
+					gotV6, tErr := restored.GetMainNICAddress(Eth0NICID, ipv6.ProtocolNumber)
+					if tErr != nil || gotV6.Addr() != tc.wantIPv6 || gotV6.Bits() != 64 {
+						t.Errorf("restored eth0 IPv6 address = (%s, %v), want %s/64", gotV6, tErr, tc.wantIPv6)
+					}
+				}
+			})
+		}
+	})
 }
 
-func prefixMask(prefix int) []byte {
-	m := make([]byte, 4)
-	for i := range prefix {
-		m[i/8] |= 0x80 >> (i % 8)
+func mustSubnet(t *testing.T, addr [4]byte, prefix int) tcpip.Subnet {
+	t.Helper()
+	sub := netip.PrefixFrom(tcpip.AddrFrom4(addr), prefix).Masked()
+	if !sub.IsValid() {
+		t.Fatalf("invalid subnet %v/%d", addr, prefix)
 	}
-	return m
+	return sub
 }

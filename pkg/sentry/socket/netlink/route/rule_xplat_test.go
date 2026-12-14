@@ -20,6 +20,7 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
+	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
 // ruleDumpRequest returns an RTM_GETRULE dump request whose body has bodyLen
@@ -64,5 +65,65 @@ func TestRuleDumpReadsOnlyTheFamily(t *testing.T) {
 				t.Errorf("family = %d, want %d", h.family, linux.AF_INET6)
 			}
 		})
+	}
+}
+
+func TestPutRuleFlagsForDumpAndNotifications(t *testing.T) {
+	r := stack.PolicyRule{
+		Priority:          5270,
+		Action:            stack.RuleActionToTable,
+		Table:             52,
+		Mark:              0x80000,
+		MarkMask:          0xff0000,
+		Invert:            true,
+		SuppressPrefixLen: -1,
+	}
+
+	// Dump replies set NLM_F_MULTI through ms.Multi.
+	dumpMS := nlmsg.NewMessageSet(42, 7)
+	dumpMS.Multi = true
+	putRule(dumpMS, linux.RTM_NEWRULE, linux.AF_INET, r, nil)
+	if len(dumpMS.Messages) != 1 {
+		t.Fatalf("dump message count = %d, want 1", len(dumpMS.Messages))
+	}
+	dumpMsg, _, ok := nlmsg.ParseMessage(dumpMS.Messages[0].Finalize())
+	if !ok {
+		t.Fatalf("ParseMessage(dump) failed")
+	}
+	dh := dumpMsg.Header()
+	if dh.Type != linux.RTM_NEWRULE || dh.Flags != linux.NLM_F_MULTI || dh.PortID != 42 || dh.Seq != 7 {
+		t.Fatalf("dump hdr = %+v, want Type=RTM_NEWRULE Flags=NLM_F_MULTI PortID=42 Seq=7", dh)
+	}
+
+	// Multicast notifications clear NLM_F_MULTI and carry origin PortID and Seq.
+	for _, typ := range []uint16{linux.RTM_NEWRULE, linux.RTM_DELRULE} {
+		notifyMS := nlmsg.NewMessageSet(99, 13)
+		putRule(notifyMS, typ, linux.AF_INET6, r, nil)
+		if len(notifyMS.Messages) != 1 {
+			t.Fatalf("notify(%d) message count = %d, want 1", typ, len(notifyMS.Messages))
+		}
+		nMsg, _, ok := nlmsg.ParseMessage(notifyMS.Messages[0].Finalize())
+		if !ok {
+			t.Fatalf("ParseMessage(notify %d) failed", typ)
+		}
+		nh := nMsg.Header()
+		if nh.Type != typ || nh.Flags != 0 || nh.PortID != 99 || nh.Seq != 13 {
+			t.Fatalf("notify(%d) hdr = %+v, want Type=%d Flags=0 PortID=99 Seq=13", typ, nh, typ)
+		}
+		h, attrs, ok := parseRuleMessage(nMsg, true)
+		if !ok {
+			t.Fatalf("parseRuleMessage(notify %d) failed", typ)
+		}
+		if h.family != linux.AF_INET6 || h.table != 52 || h.action != uint8(stack.RuleActionToTable) || h.flags != fibRuleInvert {
+			t.Fatalf("notify(%d) fibRuleHdr = %+v, want AF_INET6 table=52 action=1 flags=%#x", typ, h, fibRuleInvert)
+		}
+		prioView := attrs[fraPriority]
+		if prio, ok := prioView.Uint32(); !ok || prio != 5270 {
+			t.Fatalf("notify(%d) FRA_PRIORITY = (%d, %v), want (5270, true)", typ, prio, ok)
+		}
+		markView := attrs[fraFwmark]
+		if mark, ok := markView.Uint32(); !ok || mark != 0x80000 {
+			t.Fatalf("notify(%d) FRA_FWMARK = (%#x, %v), want (0x80000, true)", typ, mark, ok)
+		}
 	}
 }

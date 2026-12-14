@@ -117,7 +117,8 @@ func (r *Ring) Submit(t *kernel.Task, n uint32) (int, error) {
 }
 
 // popSQELocked pops one SQE from the SQ ring under r.submitMu, reserving one
-// inflight slot first and publishing sq.head only after copying the SQE.
+// inflight slot first without publishing sq.head to shared memory yet so
+// popChainLocked can roll back atomically if backlogFull hits mid-chain.
 //
 // +checklocks:r.submitMu
 func (r *Ring) popSQELocked() (csqe copiedSQE, ok bool, dropped bool, backlogFull bool) {
@@ -133,7 +134,6 @@ func (r *Ring) popSQELocked() (csqe copiedSQE, ok bool, dropped bool, backlogFul
 			r.sqDropped++
 			r.mem.storeSQDropped(r.sqDropped)
 			r.sqHead++
-			r.mem.storeSQHead(r.sqHead)
 			r.registry.releaseInflight(1)
 			return copiedSQE{}, false, true, false
 		}
@@ -147,13 +147,11 @@ func (r *Ring) popSQELocked() (csqe copiedSQE, ok bool, dropped bool, backlogFul
 		r.sqDropped++
 		r.mem.storeSQDropped(r.sqDropped)
 		r.sqHead++
-		r.mem.storeSQHead(r.sqHead)
 		r.registry.releaseInflight(1)
 		return copiedSQE{}, false, true, false
 	}
 
 	r.sqHead++
-	r.mem.storeSQHead(r.sqHead)
 	return csqe, true, false, false
 }
 
@@ -165,6 +163,7 @@ func (r *Ring) popSQELocked() (csqe copiedSQE, ok bool, dropped bool, backlogFul
 // +checklocks:r.submitMu
 // +checklocksexclude:r.mu
 func (r *Ring) popChainLocked(maxCount uint32) (sqes []copiedSQE, baseSeq uint64, needDrain bool, drainTarget uint64, dropped bool, backlogFull bool) {
+	origHead := r.sqHead
 	hasDrain := false
 	for uint32(len(sqes)) < maxCount {
 		if sqPending(r.mem.loadSQTail(), r.sqHead, r.sqEntries) == 0 {
@@ -190,6 +189,17 @@ func (r *Ring) popChainLocked(maxCount uint32) (sqes []copiedSQE, baseSeq uint64
 			break
 		}
 	}
+	// If backlogFull hit mid-chain after popping linked predecessors, roll
+	// back the entire chain atomically so LINK_TIMEOUT and linked followers
+	// are never detached from their head.
+	if backlogFull && len(sqes) > 0 {
+		r.sqHead = origHead
+		r.registry.releaseInflight(len(sqes))
+		return nil, 0, false, 0, false, true
+	}
+	if r.sqHead != origHead {
+		r.mem.storeSQHead(r.sqHead)
+	}
 	if len(sqes) == 0 {
 		return nil, 0, false, 0, dropped, backlogFull
 	}
@@ -202,8 +212,8 @@ func (r *Ring) popChainLocked(maxCount uint32) (sqes []copiedSQE, baseSeq uint64
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
-func (r *Ring) submitWithContext(ctx context.Context, t *kernel.Task, n uint32) (int, error) {
-	return r.submitInternal(ctx, t, nil, n)
+func (r *Ring) submitWithContext(ctx context.Context, n uint32) (int, error) {
+	return r.submitInternal(ctx, nil, nil, n)
 }
 
 // +checklocksexclude:r.submitMu

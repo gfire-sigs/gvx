@@ -237,6 +237,14 @@ type srcRef struct {
 	hb  *hostBlock
 }
 
+// recentRef records one source page of a block added to recent before the next
+// sources rebuild, so noteHostWrite never reads mutable hb.subs.
+type recentRef struct {
+	f   memmap.File
+	off uint64
+	hb  *hostBlock
+}
+
 // needsPopulate reports whether a block that the stub does not map directly
 // asks the memory manager for a populate call. A block that misses a guest
 // page does. So does a block whose pages are all writable and not executable.
@@ -291,37 +299,38 @@ func (hb *hostBlock) recompute() {
 	}
 }
 
-// directLocked returns the file offset and the descriptor that the stub can
-// map for the whole block. It returns false when the block needs a composite
-// page. A block that misses guest pages maps directly when the layer holds
-// those pages as spare pages, and the other pages allow the same access.
-func (l *subBlockLayer) directLocked(base uintptr, hb *hostBlock) (uint64, int, bool) {
+// directLocked reports whether the stub can map the whole block directly.
+// It returns the file offset, descriptor, direct flag, and whether spare pages
+// in owned back the mapping. A block that misses guest pages maps directly when
+// the layer holds those pages as spare pages and the other pages allow the same
+// access.
+func (l *subBlockLayer) directLocked(base uintptr, hb *hostBlock) (uint64, int, bool, bool) {
 	if off, ok := hb.direct(); ok {
-		return off, int(hb.subs[0].fd), true
+		return off, int(hb.subs[0].fd), true, false
 	}
 	ob, ok := l.owned[base]
 	if !ok || hb.mapped == 0 || hb.exec != 0 || (hb.write != 0 && hb.write != hb.mapped) {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	fd := -1
 	for i := range hb.subs {
 		sp := &hb.subs[i]
 		if sp.f == nil {
 			if ob.spare&(1<<i) == 0 {
-				return 0, 0, false
+				return 0, 0, false, false
 			}
 			continue
 		}
 		if sp.f != ob.f || sp.off != ob.fr.Start+uint64(i)*uint64(hostarch.PageSize) {
-			return 0, 0, false
+			return 0, 0, false, false
 		}
 		if fd < 0 {
 			fd = int(sp.fd)
 		} else if int(sp.fd) != fd {
-			return 0, 0, false
+			return 0, 0, false, false
 		}
 	}
-	return ob.fr.Start, fd, true
+	return ob.fr.Start, fd, true, true
 }
 
 // disownLocked releases the spare pages of a block. The stub must not map
@@ -460,9 +469,9 @@ type subBlockLayer struct {
 	// sources holds, for each observed file, the pages of the composite pages
 	// at the last rebuild, sorted by offset. It is nil before the first one.
 	sources atomic.Pointer[map[memmap.File][]srcRef]
-	// recent holds the blocks that refreshLocked filled since the last rebuild
-	// of sources, so that a write into them marks them before the rebuild.
-	recent atomic.Pointer[[]*hostBlock]
+	// recent records the source pages of blocks that refreshLocked filled since
+	// the last rebuild of sources, so noteHostWrite never reads hb.subs.
+	recent atomic.Pointer[[]recentRef]
 	// sourcesStale reports a change of the blocks since the last rebuild of
 	// sources.
 	sourcesStale bool
@@ -497,7 +506,17 @@ type hostWriteObservable interface {
 // noteHostWrite marks the read-only composite pages that hold a page of fr in
 // f. The memory file calls it on the writing goroutine, so it takes no lock.
 func (l *subBlockLayer) noteHostWrite(f memmap.File, fr memmap.FileRange) {
+	// Load recent before sources to invert rebuildSourcesLocked's store order
+	// (sources, then recent) so a write cannot miss a migrating block.
+	r := l.recent.Load()
 	p := l.sources.Load()
+	if r != nil {
+		for _, ref := range *r {
+			if ref.f == f && ref.off < fr.End && fr.Start < ref.off+uint64(hostarch.PageSize) {
+				ref.hb.dirty.Store(dirtyRefreshes)
+			}
+		}
+	}
 	if p == nil {
 		l.allDirty.Store(true)
 		return
@@ -508,17 +527,6 @@ func (l *subBlockLayer) noteHostWrite(f memmap.File, fr memmap.FileRange) {
 	})
 	for ; i < len(refs) && refs[i].off < fr.End; i++ {
 		refs[i].hb.dirty.Store(dirtyRefreshes)
-	}
-	if r := l.recent.Load(); r != nil {
-		for _, hb := range *r {
-			for j := range hb.subs {
-				sp := &hb.subs[j]
-				if sp.f == f && sp.off < fr.End && fr.Start < sp.off+uint64(hostarch.PageSize) {
-					hb.dirty.Store(dirtyRefreshes)
-					break
-				}
-			}
-		}
 	}
 }
 
@@ -559,14 +567,41 @@ func (l *subBlockLayer) markChangedLocked() {
 	l.sourcesStale = true
 }
 
-// addRecentLocked adds a block that refreshLocked filled to recent.
+// addRecentLocked publishes immutable source-page records for hb and starts
+// write observers on observable files before syncComp reads them.
 func (l *subBlockLayer) addRecentLocked(hb *hostBlock) {
-	var next []*hostBlock
-	if cur := l.recent.Load(); cur != nil {
-		next = append(next, *cur...)
+	cur := l.recent.Load()
+	capHint := subPagesPerBlock
+	if cur != nil {
+		capHint += len(*cur)
 	}
-	next = append(next, hb)
+	next := make([]recentRef, 0, capHint)
+	if cur != nil {
+		for _, ref := range *cur {
+			if ref.hb != hb {
+				next = append(next, ref)
+			}
+		}
+	}
+	for i := range hb.subs {
+		sp := &hb.subs[i]
+		if sp.f != nil {
+			next = append(next, recentRef{f: sp.f, off: sp.off, hb: hb})
+		}
+	}
 	l.recent.Store(&next)
+	for i := range hb.subs {
+		f := hb.subs[i].f
+		if f == nil {
+			continue
+		}
+		if _, ok := l.observed[f]; ok {
+			continue
+		}
+		if o, ok := f.(hostWriteObservable); ok {
+			l.observed[f] = o.ObserveHostWrites(func(fr memmap.FileRange) { l.noteHostWrite(f, fr) })
+		}
+	}
 }
 
 // filePage names one page of a file.
@@ -721,6 +756,7 @@ func (l *subBlockLayer) mapBlocksLocked(start, end uintptr, off uint64, src subP
 		}
 		hb.recompute()
 		hb.cur = stubMap{kind: stubMapDirect, off: blockOff, fd: int(src.fd), prot: prot}
+		l.disownLocked(base)
 		l.freeCompLocked(base, hb)
 		delete(l.partial, base)
 		delete(l.deferred, base)
@@ -743,7 +779,7 @@ func (l *subBlockLayer) refreshLocked(base uintptr, hb *hostBlock, mapPartial bo
 	if hb.mapped == 0 {
 		return l.dropBlockLocked(base, hb)
 	}
-	off, fd, isDirect := l.directLocked(base, hb)
+	off, fd, isDirect, usedOwned := l.directLocked(base, hb)
 	if !isDirect && hb.mapped != allSubPages && !mapPartial {
 		if hb.cur.kind != stubMapNone {
 			if err := l.host.unmapRange(base, subBlockSize); err != nil {
@@ -772,7 +808,7 @@ func (l *subBlockLayer) refreshLocked(base uintptr, hb *hostBlock, mapPartial bo
 			}
 			hb.cur = want
 		}
-		if ob, ok := l.owned[base]; ok && ob.fr.Start != off {
+		if !usedOwned {
 			l.disownLocked(base)
 		}
 		l.freeCompLocked(base, hb)
@@ -790,10 +826,10 @@ func (l *subBlockLayer) refreshLocked(base uintptr, hb *hostBlock, mapPartial bo
 	if err != nil {
 		return fmt.Errorf("fill the composite page for [%#x, %#x): %w", base, base+subBlockSize, err)
 	}
-	l.comps[base] = hb
 	if err := l.mapCompLocked(base, hb, changed); err != nil {
 		return err
 	}
+	l.comps[base] = hb
 	l.disownLocked(base)
 	return nil
 }
@@ -900,6 +936,7 @@ func (l *subBlockLayer) clearPagesLocked(va, end uintptr) {
 	base := subBlockBase(va)
 	hb := l.blocks[base]
 	if hb == nil {
+		l.disownLocked(base)
 		return
 	}
 	// An unmapped page is not a spare page, so a block with spare pages
@@ -1006,10 +1043,15 @@ func (l *subBlockLayer) forgetBlocksLocked(start, end uintptr) {
 		delete(l.deferred, base)
 		delete(l.blocks, base)
 	}
-	if n := (end - start) / subBlockSize; n > uintptr(len(l.blocks)) {
+	if n := (end - start) / subBlockSize; n > uintptr(len(l.blocks)+len(l.owned)) {
 		for base, hb := range l.blocks {
 			if base >= start && base < end {
 				forget(base, hb)
+			}
+		}
+		for base := range l.owned {
+			if base >= start && base < end {
+				l.disownLocked(base)
 			}
 		}
 		return
@@ -1017,6 +1059,8 @@ func (l *subBlockLayer) forgetBlocksLocked(start, end uintptr) {
 	for base := start; base < end; base += subBlockSize {
 		if hb := l.blocks[base]; hb != nil {
 			forget(base, hb)
+		} else {
+			l.disownLocked(base)
 		}
 	}
 }
@@ -1027,6 +1071,8 @@ func (l *subBlockLayer) reset() {
 	defer l.mu.Unlock()
 	l.markChangedLocked()
 	l.stopObserversLocked()
+	l.sources.Store(nil)
+	l.recent.Store(nil)
 	for base, hb := range l.blocks {
 		hb.cur = stubMap{}
 		l.freeCompLocked(base, hb)

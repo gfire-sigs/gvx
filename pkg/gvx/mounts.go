@@ -15,7 +15,6 @@
 package gvx
 
 import (
-	"encoding/csv"
 	"errors"
 	"fmt"
 	"math"
@@ -28,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 
+	"z.gfire.dev/gvx/internal/kvspec"
 	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
@@ -218,6 +218,14 @@ type Mount struct {
 	// Ephemeral selects a new private image for this sandbox run.
 	Ephemeral bool
 
+	// NoAtime mounts an ext4lite volume with MS_NOATIME. Writable mounts
+	// otherwise update access times on non-empty file reads, directory
+	// listings, and symlink readlink calls, dirtying those inodes. Explicit
+	// utimensat calls still update access times, and read-only mounts already
+	// skip read updates. Restore requires NoAtime to match the checkpoint
+	// manifest.
+	NoAtime bool
+
 	// CreateHostPathIfMissing creates the host directory of a bind mount when
 	// the path does not exist. New creates it before the host lockdown.
 	// Without it, a missing path is an error. It never creates a file, and it
@@ -389,14 +397,14 @@ func isHostPathSource(src string) bool {
 // ParseMount parses the value of a --mount flag. Supported keys are type
 // (bind, volume, tmpfs, or overlay; volume when absent), src/source, and
 // dst/destination/target. Optional keys are upper, readonly/ro, size,
-// ephemeral, tmpfs-size, driver, symlinks, perms, meta-dir, and scratch. A
-// bind source must already exist. A volume source with a path separator sets
+// ephemeral, noatime, tmpfs-size, driver, symlinks, perms, meta-dir, and
+// scratch. A bind source must already exist. A volume source with a path separator sets
 // ImagePath; any other volume source is a volume name. An overlay source with
 // driver=hostfs, a trailing path separator, or an existing host directory sets
 // HostPath; otherwise a path separator sets ImagePath and any other source is
 // a volume name.
 func ParseMount(spec string) (Mount, error) {
-	fields, err := csv.NewReader(strings.NewReader(spec)).Read()
+	fields, err := kvspec.Parse(spec)
 	if err != nil {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: %w", spec, err)
 	}
@@ -420,10 +428,10 @@ func ParseMount(spec string) (Mount, error) {
 		hasMetaDir    bool
 		readOnly      bool
 		scratch       bool
+		noAtime       bool
 	)
 	for _, field := range fields {
-		key, value, hasValue := strings.Cut(field, "=")
-		key = strings.ToLower(strings.TrimSpace(key))
+		key, value, hasValue := strings.ToLower(field.Key), field.Value, field.HasValue
 		switch key {
 		case "type":
 			kind = MountKind(strings.ToLower(strings.TrimSpace(value)))
@@ -460,6 +468,14 @@ func ParseMount(spec string) (Mount, error) {
 			}
 			seenEphemeral = true
 			ephemeral = true
+		case "noatime":
+			if noAtime {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: duplicate noatime option", spec)
+			}
+			if hasValue {
+				return Mount{}, fmt.Errorf("gvx: invalid mount %q: noatime takes no value", spec)
+			}
+			noAtime = true
 		case "tmpfs-size":
 			tmpfsSize = value
 		case "driver":
@@ -537,6 +553,12 @@ func ParseMount(spec string) (Mount, error) {
 	if (hasVolSize || ephemeral) && MountDriver(driver) == DriverHostfs {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: size and ephemeral require driver=ext4lite", spec)
 	}
+	if noAtime && kind != MountVolume {
+		return Mount{}, fmt.Errorf("gvx: invalid mount %q: noatime needs type=volume", spec)
+	}
+	if noAtime && MountDriver(driver) == DriverHostfs {
+		return Mount{}, fmt.Errorf("gvx: invalid mount %q: noatime requires driver=ext4lite", spec)
+	}
 	if scratch && kind != MountOverlay {
 		return Mount{}, fmt.Errorf("gvx: invalid mount %q: scratch needs type=overlay", spec)
 	}
@@ -547,7 +569,7 @@ func ParseMount(spec string) (Mount, error) {
 		switch kind {
 		case MountBind:
 		case MountVolume:
-			if ephemeral || hasVolSize || (driver != "" && MountDriver(driver) != DriverHostfs) {
+			if ephemeral || hasVolSize || noAtime || (driver != "" && MountDriver(driver) != DriverHostfs) {
 				return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
 			}
 		case MountOverlay:
@@ -574,6 +596,7 @@ func ParseMount(spec string) (Mount, error) {
 		ReadOnly:    readOnly,
 		Driver:      MountDriver(driver),
 		Ephemeral:   ephemeral,
+		NoAtime:     noAtime,
 		MetaDir:     metaDir,
 		SymlinkMode: SymlinkMode(symlinks),
 		Scratch:     scratch,
@@ -725,8 +748,12 @@ func ParseTmpfs(spec string) (Mount, error) {
 	if !hasOpts {
 		return m, nil
 	}
-	for _, opt := range strings.Split(opts, ",") {
-		key, value, hasValue := strings.Cut(strings.TrimSpace(opt), "=")
+	fields, err := kvspec.Parse(opts)
+	if err != nil {
+		return Mount{}, fmt.Errorf("gvx: invalid tmpfs %q: %w", spec, err)
+	}
+	for _, field := range fields {
+		key, value, hasValue := strings.ToLower(field.Key), field.Value, field.HasValue
 		switch {
 		case key == "ro" && !hasValue:
 			m.ReadOnly = true
@@ -739,7 +766,7 @@ func ParseTmpfs(spec string) (Mount, error) {
 			}
 			m.TmpfsSizeBytes = size
 		default:
-			return Mount{}, fmt.Errorf("gvx: invalid tmpfs %q: unsupported option %q", spec, opt)
+			return Mount{}, fmt.Errorf("gvx: invalid tmpfs %q: unsupported option %q", spec, field.Key)
 		}
 	}
 	return m, nil
@@ -994,6 +1021,9 @@ func (c *Config) validateVolumeConflicts(rootImg string) error {
 				if m.SizeBytes > 0 {
 					return fmt.Errorf("%w: volume %s uses driver %q, which does not support size", ErrInvalidConfig, m.volumeLabel(), driver)
 				}
+				if m.NoAtime {
+					return fmt.Errorf("%w: volume %s uses driver %q, which does not support noatime", ErrInvalidConfig, m.volumeLabel(), driver)
+				}
 				continue
 			}
 			if m.MetaDir != "" {
@@ -1101,6 +1131,14 @@ func (m Mount) validate() error {
 			return errors.New("an ephemeral volume mount cannot be read-only")
 		}
 	}
+	if m.NoAtime {
+		if m.Kind != MountVolume {
+			return errors.New("NoAtime applies to volume mounts only")
+		}
+		if m.Driver != "" && m.Driver != DriverExt4lite {
+			return errors.New("NoAtime requires the ext4lite volume driver")
+		}
+	}
 	if m.CreateHostPathIfMissing && m.Kind != MountBind {
 		return errors.New("CreateHostPathIfMissing applies to bind mounts only")
 	}
@@ -1108,7 +1146,7 @@ func (m Mount) validate() error {
 		switch m.Kind {
 		case MountBind:
 		case MountVolume:
-			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+			if m.Ephemeral || m.NoAtime || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("MetaDir applies to directory bind mounts and hostfs volumes only")
 			}
 		default:
@@ -1128,7 +1166,7 @@ func (m Mount) validate() error {
 		switch m.Kind {
 		case MountBind:
 		case MountVolume:
-			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+			if m.Ephemeral || m.NoAtime || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("SymlinkMode applies to directory bind mounts and hostfs volumes only")
 			}
 		case MountOverlay:
@@ -1146,7 +1184,7 @@ func (m Mount) validate() error {
 		switch m.Kind {
 		case MountBind:
 		case MountVolume:
-			if m.Ephemeral || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
+			if m.Ephemeral || m.NoAtime || m.ImagePath != "" || (m.Driver != "" && m.Driver != DriverHostfs) {
 				return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
 			}
 		case MountOverlay:
@@ -1633,6 +1671,9 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 			if (m.SizeBytes > 0 || m.Ephemeral) && driver != DriverExt4lite {
 				return nil, fmt.Errorf("gvx: volume %s uses driver %q, which does not support size or ephemeral: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
+			if m.NoAtime && driver != DriverExt4lite {
+				return nil, fmt.Errorf("gvx: volume %s uses driver %q, which does not support noatime: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
 			if m.MetaDir != "" && driver != DriverHostfs {
 				return nil, fmt.Errorf("gvx: volume %s uses driver %q, which does not support MetaDir: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
@@ -1862,6 +1903,9 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			if (m.SizeBytes > 0 || m.Ephemeral) && driver != DriverExt4lite {
 				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support size or ephemeral: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
+			if m.NoAtime && driver != DriverExt4lite {
+				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support noatime: %w", m.volumeLabel(), driver, ErrInvalidConfig)
+			}
 			if m.MetaDir != "" && driver != DriverHostfs {
 				return fmt.Errorf("gvx: volume %s uses driver %q, which does not support MetaDir: %w", m.volumeLabel(), driver, ErrInvalidConfig)
 			}
@@ -2073,7 +2117,13 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 					RestoreMode: forRestore,
 				})
 				if err != nil {
-					return fmt.Errorf("gvx: open mount %s from %q: %w", m.GuestPath, hostPath, err)
+					hint := bindUnwritableMetaHint
+					if idx == 0 && s.cfg.WorkspacePath != "" {
+						hint = workspaceUnwritableMetaHint
+					} else if m.Kind == MountVolume {
+						hint = volumeUnwritableMetaHint
+					}
+					return fmt.Errorf("gvx: open mount %s from %q: %w%s", m.GuestPath, hostPath, err, unwritableMetaHint(err, hint))
 				}
 				shared[key] = ws
 				s.workspaces = append(s.workspaces, ws)
@@ -2088,6 +2138,21 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 	}
 	sortMountsByDepth(s.mounts)
 	return nil
+}
+
+const (
+	bindUnwritableMetaHint        = "mount read-only with :ro or --mount ...,readonly, or pass --mount ...,meta-dir=DIR to store metadata in a writable directory"
+	workspaceUnwritableMetaHint   = "mount read-only with -ro, or pass --mount ...,meta-dir=DIR to store metadata in a writable directory"
+	volumeUnwritableMetaHint      = "mount read-only or make the volume directory writable"
+	controlBindUnwritableMetaHint = "mount read-only with --ro"
+	serveUnwritableMetaHint       = "mount read-only with :ro"
+)
+
+func unwritableMetaHint(err error, hint string) string {
+	if !errors.Is(err, hostfs.ErrMetaDirNotWritable) {
+		return ""
+	}
+	return " (" + hint + ")"
 }
 
 // volumeImagePath returns the absolute host path of the image file of a

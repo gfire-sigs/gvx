@@ -15,6 +15,7 @@
 package stack_test
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
@@ -61,8 +62,8 @@ func (n *neighStack) addLink(t *testing.T, id tcpip.NICID) {
 	if err := n.CreateNIC(id, ep); err != nil {
 		t.Fatalf("CreateNIC(%d): %v", id, err)
 	}
-	v4 := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, byte(id), 0, 1}), PrefixLen: 16}}
-	v6 := tcpip.ProtocolAddress{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom16([16]byte{0xfd, 0, 0, byte(id), 15: 1}), PrefixLen: 64}}
+	v4 := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom4([4]byte{10, byte(id), 0, 1}), 16)}
+	v6 := tcpip.ProtocolAddress{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFrom16([16]byte{0xfd, 0, 0, byte(id), 15: 1}), 64)}
 	for _, a := range []tcpip.ProtocolAddress{v4, v6} {
 		if err := n.AddProtocolAddress(id, a, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d): %v", id, err)

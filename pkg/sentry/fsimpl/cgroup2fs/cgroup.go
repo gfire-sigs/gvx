@@ -54,8 +54,10 @@ import (
 // limitMax is the value for max.descendants and max.depth that indicates no limit.
 const limitMax = -1
 
-// cgroup is a cgroup2 directory inode.
+// cgroup is a cgroup2 directory inode. A parent and its children share the
+// same filesystem and tree mutex.
 //
+// +checklocksalias:parent.fs.treeMu=fs.treeMu
 // +stateify savable
 type cgroup struct {
 	kernfs.InodeAttrs
@@ -198,7 +200,7 @@ func (c *cgroup) init(ctx context.Context) {
 
 	arr := new(ctrlSet)
 	for i := firstController; i < numControllers; i++ {
-		if c.parent.subtreeCtrls[i] { // +checklocksforce: c.fs.treeMu is locked
+		if c.parent.subtreeCtrls[i] {
 			ctrl := c.newControllerWithXplat(i)
 			c.ctrls[i] = ctrl
 			c.populateInterfaceFiles(ctx, ctrl)
@@ -487,28 +489,30 @@ func (c *cgroup) propagateHasCreditsLocked(ctx context.Context, hasCredits, noti
 	}
 }
 
-// applyFreezeCreditDeltaLocked applies delta to creditCg's freeze-credit
-// count, propagating any has-credits crossing. No-op if creditCg is nil;
-// type-asserting it back to *cgroup is always safe, since this package is
-// the only source of Cgroup2 values. notify is passed through to
-// propagateHasCreditsLocked.
-//
-// Preconditions: caller holds creditCg.(*cgroup).fs.tasksMu if non-nil --
-// checklocks can't see through the type assertion.
+// applyFreezeCreditDeltaLocked applies delta to creditCg if it is non-nil.
+// cgroup2fs is the only implementation of kernel.Cgroup2. The caller
+// holds the credit owner's filesystem tasksMu.
 func applyFreezeCreditDeltaLocked(ctx context.Context, delta kernel.FreezeCreditDelta, creditCg kernel.Cgroup2, notify bool) {
-	if creditCg == nil {
-		return
+	if creditCg != nil {
+		c := creditCg.(*cgroup)
+		c.applyFreezeCreditDeltaLocked(ctx, delta, notify) // +checklocksignore: caller holds the credit owner's tasksMu.
 	}
-	c := creditCg.(*cgroup)
+}
+
+// applyFreezeCreditDeltaLocked updates the direct credit count and propagates
+// a change in credit presence to the ancestors.
+//
+// +checklocks:c.fs.tasksMu
+func (c *cgroup) applyFreezeCreditDeltaLocked(ctx context.Context, delta kernel.FreezeCreditDelta, notify bool) {
 	switch delta {
 	case kernel.FreezeCreditNone:
 	case kernel.FreezeCreditIssue:
-		if c.nrFreezeCredits.Add(1) == 1 { // +checklocksforce: caller holds fs.tasksMu
-			c.propagateHasCreditsLocked(ctx, true, notify) // +checklocksforce: caller holds fs.tasksMu
+		if c.nrFreezeCredits.Add(1) == 1 {
+			c.propagateHasCreditsLocked(ctx, true, notify)
 		}
 	case kernel.FreezeCreditRetract:
-		if c.nrFreezeCredits.Add(-1) == 0 { // +checklocksforce: caller holds fs.tasksMu
-			c.propagateHasCreditsLocked(ctx, false, notify) // +checklocksforce: caller holds fs.tasksMu
+		if c.nrFreezeCredits.Add(-1) == 0 {
+			c.propagateHasCreditsLocked(ctx, false, notify)
 		}
 	default:
 		panic(fmt.Sprintf("cgroup2fs: unknown FreezeCreditDelta %d", delta))
@@ -519,7 +523,7 @@ func applyFreezeCreditDeltaLocked(ctx context.Context, delta kernel.FreezeCredit
 func (c *cgroup) ApplyFreezeCreditDelta(ctx context.Context, delta kernel.FreezeCreditDelta) {
 	c.fs.tasksMu.Lock()
 	defer c.fs.tasksMu.Unlock()
-	applyFreezeCreditDeltaLocked(ctx, delta, c, true)
+	c.applyFreezeCreditDeltaLocked(ctx, delta, true)
 }
 
 // setControllersLocked modifies the set of enabled controllers for the children of the
@@ -556,14 +560,14 @@ func (c *cgroup) rebuildCtrlsLocked(ctx context.Context, cTypes []kernel.Cgroup2
 	}
 
 	for _, cType := range cTypes {
-		if c.parent.subtreeCtrls[cType] && c.ctrls[cType] == nil { // +checklocksforce: c.fs.treeMu is locked
+		if c.parent.subtreeCtrls[cType] && c.ctrls[cType] == nil {
 			ctrl := c.newControllerWithXplat(cType)
 			c.ctrls[cType] = ctrl
 			c.populateInterfaceFiles(ctx, ctrl)
 			if newPids, ok := ctrl.(*pids); ok {
 				c.chargePidsForExistingTasksLocked(newPids)
 			}
-		} else if !c.parent.subtreeCtrls[cType] && c.ctrls[cType] != nil { // +checklocksforce: c.fs.treeMu is locked
+		} else if !c.parent.subtreeCtrls[cType] && c.ctrls[cType] != nil {
 			ctrl := c.ctrls[cType]
 			c.ctrls[cType] = nil
 			c.removeInterfaceFiles(ctx, ctrl)
@@ -707,13 +711,20 @@ func (c *cgroup) CanEnter(ctx context.Context, t *kernel.Task) (func(), func(), 
 	return rollback, commit, nil
 }
 
-// Exit is called when a task dies.
-func (c *cgroup) Exit(ctx context.Context, t *kernel.Task) {
-	c.fs.tasksMu.Lock()
+// removeTaskLocked removes a task and updates the populated state.
+//
+// +checklocks:c.fs.tasksMu
+func (c *cgroup) removeTaskLocked(ctx context.Context, t *kernel.Task) {
 	delete(c.tasks, t)
 	if c.tasksCount.Add(-1) == 0 {
 		c.updatePopulated(ctx, false)
 	}
+}
+
+// Exit is called when a task dies.
+func (c *cgroup) Exit(ctx context.Context, t *kernel.Task) {
+	c.fs.tasksMu.Lock()
+	c.removeTaskLocked(ctx, t)
 	// Retract any credit t still holds -- it may die unparked (e.g.
 	// SIGKILLed while frozen) and nothing else would resolve it.
 	// Applied inline: Exit() already holds fs.tasksMu.
@@ -818,10 +829,8 @@ func (c *cgroup) attach(ctx context.Context, actx *attachCtx) {
 			panic("cgroup tree inconsistency: task has no cgroup2 node")
 		}
 
-		delete(oldNode.tasks, t)             // +checklocksforce: c.fs.tasksMu is locked
-		if oldNode.tasksCount.Add(-1) == 0 { // +checklocksforce: c.fs.tasksMu is locked
-			oldNode.updatePopulated(ctx, false) // +checklocksforce: c.fs.tasksMu is locked
-		}
+		// Both cgroups belong to the kernel's singleton cgroup2 filesystem.
+		oldNode.removeTaskLocked(ctx, t) // +checklocksignore: oldNode.fs.tasksMu aliases c.fs.tasksMu.
 
 		c.tasks[t] = struct{}{}
 		if c.tasksCount.Add(1) == 1 {
@@ -995,7 +1004,7 @@ func (c *cgroup) KillSeq() uint64 {
 // +checklocksread:c.fs.treeMu
 func (c *cgroup) isControllerAvailableLocked(i kernel.Cgroup2Ctrl) bool {
 	if c.parent != nil {
-		return c.parent.subtreeCtrls[i] // +checklocksforce: c.fs.treeMu is locked
+		return c.parent.subtreeCtrls[i]
 	}
 	return c.ctrls[i] != nil
 }

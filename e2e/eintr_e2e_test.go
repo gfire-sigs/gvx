@@ -77,3 +77,22 @@ func TestE2EBlockedSocketCallSurvivesSignal(t *testing.T) {
 		})
 	}
 }
+
+// TestE2EFutexWakeSurvivesSignalRace verifies that counted futex wakeups and
+// PI transfers survive concurrent SA_RESTART SIGURG delivery.
+func TestE2EFutexWakeSurvivesSignalRace(t *testing.T) {
+	bin := acceptprog.BuildEINTRProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			code, out := runParityProbe(t, b, bin, false, "futex-wake-race")
+			if code != 0 ||
+				!strings.Contains(out, "START futex-wake-race\n") ||
+				!strings.Contains(out, "PASS futex-wake-race\n") ||
+				strings.Contains(out, "FAIL ") ||
+				!strings.Contains(out, "DONE") {
+				t.Fatalf("eintrprobe futex-wake-race exited with %d\n%s", code, out)
+			}
+		})
+	}
+}

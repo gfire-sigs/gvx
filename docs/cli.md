@@ -38,6 +38,7 @@ Consult [`architecture.md`](architecture.md) for system internals, [`compatibili
   - [4.14 Host NAT Policy](#414-host-nat-policy)
   - [4.15 GPU Extension (`-tags ext_gpu`)](#415-gpu-extension--tags-ext_gpu)
   - [4.16 CPU Profiles (`--cpu-profile`)](#416-cpu-profiles---cpu-profile)
+  - [4.17 NVIDIA GPU Extension (`-tags ext_nvproxy,nvproxy`)](#417-nvidia-gpu-extension--tags-ext_nvproxynvproxy)
 - [5. Images, Registries, and Host DNS](#5-images-registries-and-host-dns)
   - [5.1 Pull Policy](#51-pull-policy)
   - [5.2 Host DNS Servers](#52-host-dns-servers)
@@ -188,13 +189,13 @@ These flags match standard Docker CLI options where `rungvx`'s single-process mo
 | `--auto-publish` | Publish guest TCP listeners and NAT `DNAT` ports on `127.0.0.1` (or `--auto-publish-addr`). Static `-p` keeps precedence. |
 | `--auto-publish-addr IP` | Override the host bind IP literal for `--auto-publish` (requires NAT mode). |
 | `-v`, `--volume SRC:DST[:ro\|rw]` | Mount a host directory, single regular file, or named volume. Creates missing host directories before lockdown. |
-| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `symlinks`, `perms`, `meta-dir`, `driver`, `size`, `ephemeral`, `upper`, `tmpfs-size`, `scratch`). For `type=volume`, a path separator selects a `.ext4` image file. For `type=overlay`, `driver=hostfs`, a trailing separator, or an existing directory selects a read-only host lower. `perms=host` and `symlinks=` apply to Unix binds, `hostfs` volumes, and host-directory overlay lowers. Setting `meta-dir=DIR` stores `.gvx_meta` outside the mount. |
+| `--mount type=bind\|volume\|tmpfs\|overlay,...` | Docker mount syntax (`src`, `dst`, `readonly`, `symlinks`, `perms`, `meta-dir`, `driver`, `size`, `ephemeral`, `noatime`, `upper`, `tmpfs-size`, `scratch`). For `type=volume`, a path separator selects a `.ext4` image file, and `noatime` applies to `ext4lite` volumes only. For `type=overlay`, `driver=hostfs`, a trailing separator, or an existing directory selects a read-only host lower. `perms=host` and `symlinks=` apply to Unix binds, `hostfs` volumes, and host-directory overlay lowers. Setting `meta-dir=DIR` stores `.gvx_meta` outside the mount. |
 | `--tmpfs PATH[:size=64m,ro]` | Mount an in-memory `tmpfs` directory. |
 | `--read-only` | Mount the guest root filesystem read-only (incompatible with `-rootfs-volume`). |
 | `-m`, `--memory SIZE` | Cap guest memory (`b`, `k`, `m`, `g`, `t`; minimum `6m`). |
 | `--cpus N` | Set rounded-up online guest CPUs and Sentry CFS quota (decimal, such as `1.5`). |
 | `--pids-limit N` | Cap total guest tasks via root `cgroup2` `pids.max` (`0` means unlimited). |
-| `--network NAME` | `bridge` and `nat` select NAT; `none` and `wg` select isolated or WireGuard; `host` is refused. |
+| `--network SPEC` | Alias for `-net`: `nat` (`bridge`, `default`), `wg`, `none`, or `link,layer=l3,socket=PATH`, with optional backend key-value pairs. Other names, such as `host` and `container:NAME`, are refused (Section 7). |
 | `--platform linux/ARCH` | Recommended flag for OCI image architecture (`linux/amd64` or `linux/arm64`). |
 | `--pull POLICY` | Registry resolution policy: `missing` (default), `always`, or `never` (Section 5.1). |
 
@@ -214,14 +215,16 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, Section 4.15). |
 | `-gpu-renderer PATH` | Select the `gvx-gpu-renderer` binary for `-gpu=venus` or `-gpu=virgl` (overrides `GVX_GPU_RENDERER`). |
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
+| `--gpus all` | Pass the host NVIDIA GPUs to the guest through nvproxy (requires a Linux build with `-tags ext_nvproxy,nvproxy` or `-tags ext_all,nvproxy`, Section 4.17). |
+| `--gpu-driver-version VERSION` | Use this supported nvproxy driver version when the host driver is unsupported (overrides `GVX_GPU_DRIVER_VERSION`; requires `--gpus`). |
+| `--gpu-caps LIST` | NVIDIA driver capabilities exposed to the guest, as in `NVIDIA_DRIVER_CAPABILITIES` (default `compute,utility`; requires `--gpus`). |
 | `-arch ARCH` | Legacy alias for selecting guest architecture (defaults to host CPU architecture). |
 | `--cpu-profile PROFILE` | Limit the CPU features that the guest sees: `host` (default), `portable`, `x86-64-v2`, `x86-64-v3`, `armv8.0`, `armv8.1`, or `armv8.2` (Section 4.16). |
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
 | `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
-| `-net MODE`, `-wg-conf FILE`, `-isolate-lan` | Select network mode (`nat`, `wg`, `none`), WireGuard config file, or RFC1918/loopback blocking. |
-| `--net-tx-bps N`, `--net-rx-bps N` | Cap NAT egress and ingress bandwidth in bits per second (`0` removes the cap). |
-| `--nat-policy-file FILE` | Load a host NAT policy (`.json`, `.yaml`, or `.yml`) on `run` or `restore` (Section 4.14). |
+| `-net SPEC` | Select network backend and options: `nat[,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N]`, `wg[,conf=FILE]`, `none`, or `link,layer=l3,socket=PATH`. |
+| `-wg-conf FILE`, `-wg-config FILE`, `-isolate-lan`, `--nat-policy-file FILE`, `--net-tx-bps N`, `--net-rx-bps N` | Deprecated on `run` and `restore` (may be removed in a future release); use the corresponding `-net` options instead. |
 | `--privileged` | Enabled by default; turns on `--net-raw`, `--allow-packet-socket-write`, and `--allow-suid` (`=false` clears them). |
 | `--net-raw` | Permit guest raw sockets and legacy `iptables` (required by `dockerd` and `k3s`). |
 | `--allow-packet-socket-write` | Permit guest writes on `AF_PACKET` sockets (requires `--net-raw`). |
@@ -242,7 +245,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `--dynamic-ports-addr IP` | Allow runtime `rungvx port add` binds on the given host IP literal (repeatable). |
 | `--unix-forward SPEC` | Forward a guest Unix socket (`GUEST_PATH=HOST_SOCKET[,uid=N,gid=N,mode=0600]`, repeatable) via pre-lockdown helper. |
 | `--allow-volume-attach` | Enable Linux seccomp rules permitting runtime `ext4lite` volume attach over `SCM_RIGHTS`. |
-| `--allow-bind-attach` | Enable runtime `hostfs` bind attach over `SCM_RIGHTS` (skips Landlock on Linux; Windows uses `mount serve`). |
+| `--allow-bind-attach` | Enable runtime attachment of `hostfs` bind mounts over `SCM_RIGHTS`. On Linux, it skips Landlock for boot-time `-v`/`--mount` and runtime binds while keeping `seccomp`; Windows uses `mount serve`. |
 | `-lockdown=false` | Disable host self-lockdown (debugging only). |
 | `--tune KEY=VALUE` | Set a host-side tunable (repeatable; Section 3.3). Accepted by `run`, `restore`, image, `system`, and `info`. |
 | `--tune-file FILE` | Load host-side tunables from a JSON object (`--tune` flags take precedence). |
@@ -269,13 +272,13 @@ On Unix (Linux, macOS, and Android), `--user=host` (`Config.HostIdentity`) runs 
 
 ### 4.3 Hostname
 
-The runtime writes the guest hostname to `/etc/hostname` and maps both the hostname and `host.docker.internal` to `10.0.2.2` in `/etc/hosts`.
+The runtime writes the guest hostname to `/etc/hostname`. In `/etc/hosts`, it maps the hostname to the guest address `10.0.2.15` and `host.docker.internal` to `10.0.2.2`.
 
 ### 4.4 Mounts and Volumes
 
 `rungvx` supports four mount classes:
 
-- **Named `ext4lite` volumes (`-v NAME:DST[:ro]`, default driver)**: Stored as `<NAME>.ext4` in the volume directory of [Section 6.2](#62-named-volumes-rungvx-volume) (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`). Images grow in 16 MiB steps up to 64 TiB and keep an ordered JBD2 journal. Mounts hold `LOCK_EX` (read-write) or `LOCK_SH` (read-only), compact trailing blocks on clean exit, and need no post-lockdown path rules. In `--mount type=volume`, a `src` with a path separator targets a host `.ext4` file directly. `size=SIZE` caps growth, while `ephemeral` creates a scratch image under the cache directory (`ephemeral-volumes/`) and disables checkpointing.
+- **Named `ext4lite` volumes (`-v NAME:DST[:ro]`, default driver)**: Stored as `<NAME>.ext4` in the volume directory of [Section 6.2](#62-named-volumes-rungvx-volume) (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`). Images grow in 16 MiB steps up to 64 TiB and keep an ordered JBD2 journal. Mounts hold `LOCK_EX` (read-write) or `LOCK_SH` (read-only), compact trailing blocks on clean exit, and need no post-lockdown path rules. In `--mount type=volume`, a `src` with a path separator targets a host `.ext4` file directly. `size=SIZE` caps growth, while `ephemeral` creates a scratch image under the cache directory (`ephemeral-volumes/`) and disables checkpointing. `noatime` sets `MS_NOATIME` on the mount, leaving access times unchanged on file, directory, and `readlink` reads and marking no inode dirty.
 - **Copy-on-write overlays (`--mount type=overlay,src=BASE,dst=PATH[,driver=hostfs][,upper=BRANCH][,tmpfs-size=SIZE][,symlinks=MODE][,perms=MODE][,scratch]`)**: Branches a read-only `ext4lite` base volume or host directory into a persistent `ext4lite` upper volume or ephemeral `tmpfs` upper layer. Host directory lowers open read-only and ignore `.gvx_meta`, leaving the host tree unmodified. Host directory lowers also accept `symlinks=` and `perms=host`, exposing host modes, owners, and (on Linux) escaping links like bind mounts. `scratch` grants write, truncate, `UTIME_NOW`, `user.*` xattr, safe hard-link, and sticky-removal rights in writable overlays because writes stay upper-only. Reads, executes, owner checks (`chmod`, `chown`, explicit times), privileged xattrs, and special files keep normal permissions; new files belong to the caller.
 - **Host bind mounts (`-v HOST:DST[:ro]`, `--mount type=bind`, `-workspace DIR`)**: Backed by `hostfs` (see [`components/hostfs.md`](components/hostfs.md)). `-v` creates missing directories (never missing single files), whereas `--mount type=bind` and `-workspace` require existing paths. Single-file mounts expose only that regular file without writing `.gvx_meta`; Windows defaults unrecorded host files to `0755` (`0555` read-only). `-rootfs-volume NAME|PATH` mounts an `ext4lite` image as the persistent root overlay.
 - **Memory mounts (`--tmpfs PATH[:size=64m,ro]`)**: Pure in-memory directories.
@@ -286,7 +289,7 @@ Guest destinations must be clean absolute paths and cannot overwrite `/`, `/proc
 | :--- | :--- |
 | macOS | Seatbelt read rules (and write rules when writable) scoped to the mount path and its resolved target. |
 | Windows | Pre-lockdown `winMountBroker` pins directory and single-file parent handles without altering NTFS ACLs. |
-| Linux | Landlock ruleset confines path opens to mounted paths before `seccomp` restricts syscalls. |
+| Linux | Landlock confines path opens to mounted paths before `seccomp` restricts syscalls. `--allow-bind-attach` skips Landlock, removes kernel path confinement, keeps `seccomp` active, and relies on `hostfs` via `openat2` or `openat`. |
 
 ### 4.5 Resource Limits
 
@@ -334,12 +337,12 @@ SSL_CERT_FILE=$PWD/corp-root.pem rungvx run --host-ca-certs alpine:3.20 wget -qO
 
 ### 4.11 Checkpoint and Restore
 
-A checkpoint directory holds four files (`manifest.json`, `state.img`, `pages.meta`, `pages.img`). Pre-open `-checkpoint-dir` and `-control-socket` at startup (or stream with `rungvx checkpoint -o`), because lockdown blocks new host opens. `rungvx restore` validates host OS, architecture, backend, address holes, layer digests, mounts, `root_volume`, and network mode before re-applying lockdown.
+A checkpoint directory holds four files (`manifest.json`, `state.img`, `pages.meta`, `pages.img`). Pre-open `-checkpoint-dir` and `-control-socket` at startup (or stream with `rungvx checkpoint -o`), because lockdown blocks new host opens. `rungvx restore` validates host OS, architecture, backend, address holes, layer digests, mounts, `root_volume`, and network mode before re-applying lockdown. Restore requires each `ext4lite` volume mount to match the `noatime` flag saved in `manifest.json`.
 
-Bundles omit NAT bandwidth caps and NAT firewall rules: pass `--net-tx-bps`/`--net-rx-bps` or `--nat-policy-file` explicitly on restore. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore.
+Bundles omit NAT bandwidth caps and NAT firewall rules: pass `-net=nat,tx-bps=N,rx-bps=N` or `-net=nat,policy=FILE` explicitly on restore. Restoring a link-mode bundle requires `-net=link,layer=l3,socket=PATH` to attach a new Unix stream socket. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore. A checkpoint fails while a published UDP port has an open session. The refused checkpoint restores the prior pause state of the sandbox. The session ends after `net.udp.idle_timeout` passes without a datagram.
 
 > [!IMPORTANT]
-> Supply matching workspace, bind mounts, named volumes, and `-rootfs-volume` on `restore`. Pass `--serve HOST:GUEST[:ro|rw]` to reattach `rpcfs` mounts, and close throttled control tunnels before checkpointing.
+> Supply matching workspace, bind mounts, named volumes, and `-rootfs-volume` on `restore`. Pass `--serve HOST:GUEST[:ro|rw]` to reattach `rpcfs` mounts. A checkpoint closes open `port-forward` tunnels and published TCP connections.
 
 To restore a bundle on an older CPU of the same architecture, start the sandbox with `--cpu-profile` (Section 4.16).
 
@@ -377,19 +380,19 @@ Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n
 
 ### 4.13 NAT Bandwidth Limits
 
-`--net-tx-bps` (egress) and `--net-rx-bps` (ingress) share one token bucket per direction (`256 KiB` burst; `0` unlimited; NAT only). The cap covers NAT relays, DNS, published ports, and `port-forward` tunnels. Stream relays throttle while full packet queues drop; Go callers cannot combine bandwidth caps with `Config.StreamInterceptor`.
+`-net=nat,tx-bps=N` (egress) and `-net=nat,rx-bps=N` (ingress) share one token bucket per direction (`256 KiB` burst; `0` unlimited; NAT only). The cap covers NAT relays, DNS, published ports, and `port-forward` tunnels. Stream relays throttle while full packet queues drop; Go callers cannot combine bandwidth caps with `Config.StreamInterceptor`.
 
 ```sh
-rungvx run --net=nat --net-tx-bps 2000000 --net-rx-bps 8000000 --name app --control alpine:3.20 sleep 600
+rungvx run --net=nat,tx-bps=2000000,rx-bps=8000000 --name app --control alpine:3.20 sleep 600
 rungvx update -n app --net-tx-bps 4000000
 rungvx update -n app --net-rx-bps 0
 ```
 
 ### 4.14 Host NAT Policy
 
-`--nat-policy-file` enforces an IPv4/IPv6 firewall at the host NAT boundary, outside guest `iptables`. Policy files (`.json`, `.yaml`, or `.yml`; `64 KiB` max; no YAML aliases or merge keys) define `egress` and `ingress` chains with `default` (`allow` or `deny`). Each chain supports up to 1,024 ordered rules matching `cidr`, `guest_cidr`, `protocol` (`tcp`, `udp`, `icmp`, `icmpv6`, or `1`..`255`), and `ports` (quote strings like `ports: "443"`).
+`-net=nat,policy=FILE` (legacy `--nat-policy-file`) enforces an IPv4/IPv6 firewall at the host NAT boundary, outside guest `iptables`. Policy files (`.json`, `.yaml`, or `.yml`; `64 KiB` max; no YAML aliases or merge keys) define `egress` and `ingress` chains with `default` (`allow` or `deny`). Each chain supports up to 1,024 ordered rules matching `cidr`, `guest_cidr`, `protocol` (`tcp`, `udp`, `icmp`, `icmpv6`, or `1`..`255`), and `ports` (quote strings like `ports: "443"`).
 
-Rules evaluate first-match, unreadable fields fail closed, and `-isolate-lan` overrides `allow`. NAT dials to the sandbox's TCP control listener fail, and active policies refuse Unix socket publications. `rungvx net-policy replace` cancels active relays denied by the updated policy without changing bandwidth caps.
+Rules evaluate first-match, unreadable fields fail closed, and `-net=nat,isolate-lan` overrides `allow`. NAT dials to the sandbox's TCP control listener fail, and active policies refuse Unix socket publications. `rungvx net-policy replace` cancels active relays denied by the updated policy without changing bandwidth caps.
 
 ```json
 {
@@ -457,6 +460,26 @@ The bundle also keeps the guest CPU count, and the count cannot change on restor
 ```sh
 rungvx run --cpu-profile portable --cpus 2 -checkpoint-dir=./ckpt -S ./ckpt.sock alpine:3.20 sh -c "sleep 300"
 ```
+
+### 4.17 NVIDIA GPU Extension (`-tags ext_nvproxy,nvproxy`)
+
+Build `ext/cmd/rungvx` on Linux with `-tags ext_nvproxy,nvproxy` (or `-tags ext_all,nvproxy`) to include `--gpus`, `--gpu-driver-version`, and `--gpu-caps`. The extension passes host NVIDIA GPUs to the guest through the gVisor nvproxy device proxy. The guest needs the user-space NVIDIA libraries that match the host driver version, from the image or a bind mount. Confirm support with `rungvx version -V`, which prints `extension nvproxy: devices=nvidia`. Builds without `-tags nvproxy` or for other host OSes leave the extension out.
+
+```sh
+go -C ext build -tags ext_nvproxy,nvproxy -o rungvx ./cmd/rungvx
+rungvx run --gpus all IMAGE nvidia-smi   # IMAGE carries the user-space libraries of the host driver
+```
+
+| Rule | Behavior |
+| :--- | :--- |
+| **Opt-in per run** | Without `--gpus`, the extension probes no driver, opens no device, adds no lockdown grant, and creates no guest device file. `--gpu-driver-version` and `--gpu-caps` without `--gpus` fail. |
+| **Devices** | `--gpus all` exposes `/dev/nvidiactl`, `/dev/nvidia-uvm`, and each host `/dev/nvidia<N>`; `profiling` adds `/dev/nvidia-uvm-tools`. |
+| **Driver version** | A supported host driver needs no setting. An unsupported one fails and names the closest supported release on the same branch. `--gpu-driver-version` or `GVX_GPU_DRIVER_VERSION` selects a supported version explicitly; nothing is substituted silently, because nvproxy matches the ioctl structures of the driver exactly. |
+| **Capabilities** | `--gpu-caps` takes `compute`, `utility`, `graphics`, `video`, `ngx`, `profiling`, `rdma`, or `all`. The default is `compute,utility`. |
+| **Host lockdown** | Needs Landlock ABI v5 or later (Linux 6.10) for `IOCTL_DEV`. Under lockdown, `rungvx` refuses `--gpus` on older kernels and with `--allow-bind-attach`. `GVX_GPU_ALLOW_LANDLOCK_V4=1` (or `true`) accepts ABI v4 (Linux 6.7 to 6.9) with a warning: opens stay limited to the device paths and host mounts, and ioctl commands to the nvproxy set, but those commands can also reach device nodes that already exist inside a mounted host directory. The Sentry opens the devices relative to one pinned `/dev` descriptor; seccomp allows the nvproxy ioctls for the selected capabilities only. |
+| **Checkpointing** | Refuses `-checkpoint-dir`, `rungvx restore`, and control-socket checkpoints. |
+
+[`components/nvproxy-extension.md`](components/nvproxy-extension.md) maps the extension to its files.
 
 ---
 
@@ -559,7 +582,8 @@ Activate shell completions with one of the commands below.
 | `-d`, `ps`, `logs`, `rm`, `restart` | Unavailable (no daemon); live commands require `-S`/`--control-socket` or `--control`. |
 | `docker build`, `compose`, `network` | Unavailable directly; run `docker:dind` inside `gvx` (see [`recipes/docker-engine.md`](recipes/docker-engine.md)). |
 | Image `VOLUME`, `HEALTHCHECK`, `STOPSIGNAL`, labels | Ignored. |
-| `--network host` | Refused; guest owns an isolated network stack. |
+| `--network host` | Refused; the guest owns its network stack, so guest `localhost` is the guest loopback. Publish guest TCP listeners on the same host port with `--auto-publish`, or use `-p` for UDP and fixed ports. Reach host loopback services at `host.docker.internal` (`10.0.2.2`, NAT mode); `-net=nat,isolate-lan` blocks it. |
+| `--network container:NAME` | Refused; each guest owns its network stack, so two guests cannot share one. |
 | `-p HOST-RANGE:PORT` | Refused; port ranges must share equal length. |
 | `--privileged` | On by default; privileges remain strictly inside the sandbox. |
 | Docker manifest schema 1 | Rejected with an error. |

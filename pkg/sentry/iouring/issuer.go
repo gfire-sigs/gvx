@@ -100,12 +100,6 @@ func contextWithCreds(ctx context.Context, creds *auth.Credentials) context.Cont
 	return &credContext{Context: ctx, creds: creds}
 }
 
-// captureIdentity snapshots t's identity and acquires references on its memory
-// manager, file table, and filesystem context as requested.
-func captureIdentity(ctx context.Context, t *kernel.Task, holdMM, holdFD, holdFS bool) (capturedIdentity, error) {
-	return captureIdentityWithCreds(ctx, t, nil, holdMM, holdFD, holdFS)
-}
-
 // captureIdentityWithCreds snapshots t's identity and substitutes credsOverride
 // when non-nil so requests run with their selected personality or submit-time
 // credentials across all execution sites.

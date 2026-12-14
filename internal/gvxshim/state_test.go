@@ -323,3 +323,57 @@ func TestExpiredLifecycleStillReportsFailure(t *testing.T) {
 		t.Fatalf("expired lifecycle diagnostic=%q, want the failure reason", data)
 	}
 }
+
+// TestPublishRecordWhileRootReaderHoldsStateOpen verifies that holding
+// state.json open through os.Root does not block publishRecord.
+// On Windows, os.Root opens files with FILE_SHARE_DELETE.
+func TestPublishRecordWhileRootReaderHoldsStateOpen(t *testing.T) {
+	paths, record, _ := lifecyclePrepared(t)
+	root, err := os.OpenRoot(paths.Identity.Bundle)
+	if err != nil {
+		t.Fatalf("open bundle root: %v", err)
+	}
+	defer root.Close()
+	relPath := filepath.Join(".gvx-shim", "state.json")
+	openFile, err := root.Open(relPath)
+	if err != nil {
+		t.Fatalf("open prepared state through root: %v", err)
+	}
+	defer openFile.Close()
+
+	ready := record
+	ready.Phase = recordReady
+	ready.ShimPID = uint32(os.Getpid())
+	if ready.Paths.UnixEndpointRoot != nil {
+		taskID := fileIdentity{Volume: 1, Object: [16]byte{1}}
+		if taskID == record.Log.Identity {
+			taskID.Object[0] = 3
+		}
+		stopID := fileIdentity{Volume: 1, Object: [16]byte{2}}
+		if stopID == record.Log.Identity {
+			stopID.Object[0] = 4
+		}
+		ready.Task.Socket = &ownedEntry{Name: "task", Kind: socketEntry, Identity: taskID}
+		ready.Stop.Socket = &ownedEntry{Name: "stop", Kind: socketEntry, Identity: stopID}
+	}
+	if _, err := publishRecord(paths, ready); err != nil {
+		t.Fatalf("publishRecord while root reader held state.json open: %v", err)
+	}
+
+	oldBytes, err := io.ReadAll(openFile)
+	if err != nil {
+		t.Fatalf("read old open state handle: %v", err)
+	}
+	var oldRec stateRecord
+	if err := json.Unmarshal(oldBytes, &oldRec); err != nil || oldRec.Phase != recordPrepared {
+		t.Fatalf("old handle decoded phase=%q err=%v, want %q", oldRec.Phase, err, recordPrepared)
+	}
+	newBytes, err := root.ReadFile(relPath)
+	if err != nil {
+		t.Fatalf("read replaced state through root: %v", err)
+	}
+	var newRec stateRecord
+	if err := json.Unmarshal(newBytes, &newRec); err != nil || newRec.Phase != recordReady || newRec.ShimPID != ready.ShimPID {
+		t.Fatalf("replaced state decoded phase=%q pid=%d err=%v, want %q pid=%d", newRec.Phase, newRec.ShimPID, err, recordReady, ready.ShimPID)
+	}
+}

@@ -111,11 +111,8 @@ func newFramedPeerStack(t *testing.T, peerConn net.Conn, mtu uint32, peerIPs ...
 	for _, ip := range peerIPs {
 		addr := netip.MustParseAddr(ip)
 		pa := tcpip.ProtocolAddress{
-			Protocol: ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom4(addr.As4()),
-				PrefixLen: 24,
-			},
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: netip.PrefixFrom(addr, 24),
 		}
 		if err := s.AddProtocolAddress(1, pa, stack.AddressProperties{}); err != nil {
 			s.Close()
@@ -434,7 +431,7 @@ func TestPacketLinkValidationAndConnCleanup(t *testing.T) {
 			for _, r := range st.GetRouteTable() {
 				if r.NIC == Eth0NICID && r.Destination == header.IPv4EmptySubnet {
 					foundDefault = true
-					if r.Gateway.Len() != 0 {
+					if r.Gateway.IsValid() {
 						t.Errorf("prefix %s: default route gateway = %s, want on-link", pfx, r.Gateway)
 					}
 				}

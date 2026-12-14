@@ -88,6 +88,16 @@ func TestConfigNormalizeNetModeLinkValidation(t *testing.T) {
 		{"DynamicPorts with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, DynamicPorts: true}},
 		{"DynamicPortAddrs with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, DynamicPortAddrs: []string{"127.0.0.1"}}},
 		{"WireGuardConfigPath with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, WireGuardConfigPath: "wg.conf"}},
+		{"TCPEgressFilter with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, TCPEgressFilter: func(netip.AddrPort) bool { return true }}},
+		{"TCPEgressFilter with None", Config{NetworkMode: NetModeNone, TCPEgressFilter: func(netip.AddrPort) bool { return true }}},
+		{"UDPEgressFilter with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, UDPEgressFilter: func(netip.AddrPort) bool { return true }}},
+		{"UDPEgressFilter with None", Config{NetworkMode: NetModeNone, UDPEgressFilter: func(netip.AddrPort) bool { return true }}},
+		{"IsolateLANAllow with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, IsolateLANAllow: []netip.Prefix{netip.MustParsePrefix("192.168.77.0/24")}}},
+		{"IsolateLANAllow with None", Config{NetworkMode: NetModeNone, IsolateLAN: true, IsolateLANAllow: []netip.Prefix{netip.MustParsePrefix("192.168.77.0/24")}}},
+		{"LookupHost with Link", Config{NetworkMode: NetModeLink, LinkConn: c1, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
+		{"LookupHost with None", Config{NetworkMode: NetModeNone, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
+		{"LookupHost with Bandwidth", Config{NetworkMode: NetModeNAT, NetworkBandwidth: netbackend.BandwidthRates{TXBPS: 1024}, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
+		{"LookupHost with NetworkPolicy", Config{NetworkMode: NetModeNAT, NetworkPolicy: &netbackend.NATPolicyConfig{}, LookupHost: func(context.Context, string) ([]netip.Addr, error) { return nil, nil }}},
 	}
 
 	for _, tc := range cases {
@@ -415,18 +425,18 @@ func TestPacketLinkWorksUnderHostLockdown(t *testing.T) {
 		peerErrCh <- nil
 	}()
 
-	exe, err := os.Executable()
+	exe, env, err := resolveTestHelperBinary(
+		packetLinkChildEnv+"=1",
+		packetLinkChildAddrEnv+"="+ln.Addr().String(),
+	)
 	if err != nil {
 		close(childDone)
 		_ = ln.Close()
 		<-peerErrCh
-		t.Fatalf("os.Executable: %v", err)
+		t.Fatalf("resolveTestHelperBinary: %v", err)
 	}
 	cmd := exec.Command(exe, "-test.v", "-test.run=^TestPacketLinkWorksUnderHostLockdown$")
-	cmd.Env = append(os.Environ(),
-		packetLinkChildEnv+"=1",
-		packetLinkChildAddrEnv+"="+ln.Addr().String(),
-	)
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	close(childDone)
 	_ = ln.Close()

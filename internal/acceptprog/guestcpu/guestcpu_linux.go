@@ -126,8 +126,9 @@ const (
 	// the handler leaves X0 alone, because EventSpin uses it as scratch.
 	ModeEdit
 	// ModeSkipFault moves the program counter in the frame over the faulting
-	// instruction of EventFault, at the first SIGSEGV. A kernel that ignores
-	// the edit delivers a second SIGSEGV, and the handler ends the program.
+	// instruction of EventFault, at the first SIGSEGV or SIGBUS. A kernel that
+	// ignores the edit delivers a second fault signal, and the handler ends the
+	// program.
 	ModeSkipFault
 )
 

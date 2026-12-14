@@ -99,3 +99,28 @@ func TestParseRestoreHostUser(t *testing.T) {
 		t.Fatalf("restore HostIdentity=%v User=%q, want true \"\"", rc.cfg.HostIdentity, rc.cfg.User)
 	}
 }
+
+func TestParseRestoreMountNoAtime(t *testing.T) {
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	rc, code, done := parseRestoreArgs([]string{
+		"-checkpoint-dir", dir,
+		"--mount", "type=volume,src=data,dst=/v,noatime",
+	}, bytes.NewReader(nil), &stdout, &stderr)
+	if done || code != 0 {
+		t.Fatalf("parseRestoreArgs failed: code=%d done=%v stderr=%s", code, done, stderr.String())
+	}
+	if len(rc.cfg.Mounts) != 1 || rc.cfg.Mounts[0].Kind != gvx.MountVolume || rc.cfg.Mounts[0].VolumeName != "data" || rc.cfg.Mounts[0].GuestPath != "/v" || !rc.cfg.Mounts[0].NoAtime {
+		t.Fatalf("restore Mounts = %+v, want 1 ext4lite volume with NoAtime=true", rc.cfg.Mounts)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	_, code, done = parseRestoreArgs([]string{
+		"-checkpoint-dir", dir,
+		"--mount", "type=bind,src=/tmp,dst=/g,noatime",
+	}, bytes.NewReader(nil), &stdout, &stderr)
+	if !done || code != 2 || !strings.Contains(stderr.String(), "noatime") {
+		t.Fatalf("parseRestoreArgs(invalid noatime) = (code=%d, done=%v, stderr=%q), want code 2 naming noatime", code, done, stderr.String())
+	}
+}

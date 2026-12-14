@@ -76,17 +76,16 @@ func (d *dentry) checkSetStat(ctx context.Context, creds *auth.Credentials, opts
 	return nil
 }
 
-// checkLinkPermissions validates hard-link creation on d when Scratch mode is
-// enabled. It preserves vfs.MayLink rules (owner, S_IFREG, no S_ISUID, and
-// MayRead) while relaxing only MayWrite before copying up and linking on the
-// upper layer.
-func (d *dentry) checkLinkPermissions(creds *auth.Credentials) error {
-	if !d.fs.opts.Scratch {
-		return nil
-	}
-	mode := linux.FileMode(d.mode.Load())
+// checkLinkPermissions validates hard-link creation on d. Without Scratch mode,
+// it delegates directly to vfs.MayLink. Under Scratch mode, it enforces owner,
+// S_IFREG, no S_ISUID, no S_ISGID+S_IXGRP, and MayRead. It relaxes only
+// MayWrite before copying up and linking on the upper layer.
+func (d *dentry) checkLinkPermissions(creds *auth.Credentials, mode linux.FileMode) error {
 	kuid := auth.KUID(d.uid.Load())
 	kgid := auth.KGID(d.gid.Load())
+	if !d.fs.opts.Scratch {
+		return vfs.MayLink(creds, mode, d.accessACL.Load(), kuid, kgid)
+	}
 	if vfs.CanActAsOwner(creds, kuid) {
 		return nil
 	}

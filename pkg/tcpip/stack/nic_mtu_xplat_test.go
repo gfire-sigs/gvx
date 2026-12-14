@@ -15,6 +15,7 @@
 package stack_test
 
 import (
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -30,11 +31,11 @@ const mtuTestNIC = tcpip.NICID(1)
 var (
 	mtuTestIPv6 = tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFromSlice([]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}).WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFromSlice([]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), 128),
 	}
 	mtuTestIPv4 = tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFromSlice([]byte{10, 0, 0, 1}).WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFromSlice([]byte{10, 0, 0, 1}), 32),
 	}
 )
 
@@ -58,8 +59,8 @@ func newMTUTestStack(t *testing.T, mtu uint32, minMTU uint32) *stack.Stack {
 func ipv6Addresses(s *stack.Stack) []tcpip.Address {
 	var got []tcpip.Address
 	for _, a := range s.AllAddresses()[mtuTestNIC] {
-		if a.Protocol == ipv6.ProtocolNumber && header.IsV6UnicastAddress(a.AddressWithPrefix.Address) {
-			got = append(got, a.AddressWithPrefix.Address)
+		if a.Protocol == ipv6.ProtocolNumber && header.IsV6UnicastAddress(a.AddressWithPrefix.Addr()) {
+			got = append(got, a.AddressWithPrefix.Addr())
 		}
 	}
 	return got
@@ -97,7 +98,7 @@ func TestSetNICMTUBelow1280StopsIPv6UntilTheMTUReturns(t *testing.T) {
 		t.Errorf("IPv6 addresses at MTU 1279 = %v, want none", got)
 	}
 	for _, r := range s.GetRouteTable() {
-		if r.NIC == mtuTestNIC && r.Destination.ID().Len() == header.IPv6AddressSize {
+		if r.NIC == mtuTestNIC && r.Destination.Addr().Is6() {
 			t.Errorf("IPv6 route %v stays at MTU 1279", r)
 		}
 	}

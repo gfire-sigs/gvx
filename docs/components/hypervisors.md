@@ -24,7 +24,26 @@ Linux ELF64 binaries map segments at 4 KiB (`0x1000`) boundaries, while Windows 
 
 Both backends avoid per-syscall host register calls by installing minimal Ring-0 (`amd64`) or EL1 (`arm64`) stubs. Each stub spills syscall registers into a shared 304-byte `CommHeader` page before exiting to the Sentry.
 
-![Hypervisor Fast-Path Syscall and Fault Sequence](../assets/hypervisor-trap.svg)
+```mermaid
+sequenceDiagram
+    participant guest as Guest Ring-3 / EL0 ELF<br/>(amd64 or arm64)
+    participant stub as In-Partition Ring-0 / EL1 Stub<br/>(bluepill & stubgen)
+    participant comm as Shared 4 KB CommPage<br/>(Host & Guest Mapped)
+    participant hv as WHPX (WinHvPlatform.dll)<br/>or HVF (Hypervisor.framework)
+    participant sentry as Go Sentry Kernel<br/>(Task Goroutine)
+
+    guest->>stub: 1. SYSCALL / SVC #0 or Page Fault
+    stub->>comm: 2. Spill GPRs, PC, and SP
+    stub->>hv: 3. HLT / GPA-0 load / HVC #0
+    hv->>sentry: 4. Return from vCPU run
+    sentry->>comm: 5. Read spilled registers
+    sentry->>sentry: 6. Dispatch syscall or VMA fault
+    sentry->>comm: 7. Write return regs and PC/SP
+    sentry->>hv: 8. Resume vCPU
+    hv->>stub: 9. Resume reload routine
+    stub->>comm: 10. Reload registers
+    stub->>guest: 11. Return via SYSRETQ / ERET
+```
 
 ### 2.1 Two-Stage 4 KiB Paging and Zero-Hypercall Faults
 

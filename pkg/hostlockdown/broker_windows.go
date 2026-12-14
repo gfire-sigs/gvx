@@ -109,7 +109,8 @@ const (
 	// allowedBrokerRenameFlags lists the FileRenameInformationEx flags that SetTargetNameAt accepts.
 	allowedBrokerRenameFlags = uint32(
 		windows.FILE_RENAME_REPLACE_IF_EXISTS |
-			windows.FILE_RENAME_POSIX_SEMANTICS,
+			windows.FILE_RENAME_POSIX_SEMANTICS |
+			windows.FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
 	)
 )
 
@@ -219,6 +220,11 @@ func validateBrokerTargetParams(access, flags, infoClass uint32) error {
 	switch infoClass {
 	case fileLinkInformationClass:
 		if flags != 0 {
+			return windows.ERROR_ACCESS_DENIED
+		}
+		return nil
+	case windows.FileRenameInformation:
+		if flags != 0 && flags != 1 {
 			return windows.ERROR_ACCESS_DENIED
 		}
 		return nil
@@ -477,13 +483,36 @@ func (b *winMountBroker) RemoveAt(dir windows.Handle, name string, wantDir bool)
 				windows.FILE_DISPOSITION_POSIX_SEMANTICS |
 				windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
 		)
-		return windows.SetFileInformationByHandle(
+		err = windows.SetFileInformationByHandle(
 			h,
 			windows.FileDispositionInfoEx,
 			(*byte)(unsafe.Pointer(&disp)),
 			brokerDispositionInfoExSize,
 		)
+		if err != nil && isBrokerDispositionExUnsupported(err) {
+			deleteFile := byte(1)
+			return windows.SetFileInformationByHandle(
+				h,
+				windows.FileDispositionInfo,
+				&deleteFile,
+				1,
+			)
+		}
+		return err
 	})
+}
+
+func isBrokerDispositionExUnsupported(err error) bool {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case windows.ERROR_INVALID_PARAMETER,
+			windows.ERROR_NOT_SUPPORTED,
+			windows.ERROR_INVALID_FUNCTION:
+			return true
+		}
+	}
+	return false
 }
 
 type brokerNameInfoHeader struct {
@@ -574,37 +603,48 @@ func (b *winMountBroker) ExistsByID(root windows.Handle, id [16]byte) (bool, err
 		if opened := windows.Handle(r1); opened != windows.InvalidHandle {
 			defer windows.CloseHandle(opened)
 			ntPath, pathErr := queryFinalPath(opened, finalPathVolumeNT)
-			switch {
-			case pathErr == nil:
-				for _, idx := range auth.coveringIdxs {
-					dm := &b.mounts.dirs[idx]
-					if dm.ntPath != "" && ntPathAtOrBelow(ntPath, dm.ntPath) {
-						present = true
-						break
-					}
-				}
-				return nil
-			case errors.Is(pathErr, windows.ERROR_ACCESS_DENIED),
-				errors.Is(pathErr, windows.ERROR_FILE_NOT_FOUND),
-				errors.Is(pathErr, windows.ERROR_PATH_NOT_FOUND):
-				present = false
-				return nil
-			default:
-				return fmt.Errorf("hostfs: final path of file opened by id: %w", pathErr)
-			}
+			present, err = brokerExistsByIDPathResult(ntPath, pathErr, b.mounts.dirs, auth.coveringIdxs)
+			return err
 		}
-		errno, _ := callErr.(syscall.Errno)
-		switch errno {
-		case windows.ERROR_FILE_NOT_FOUND, windows.ERROR_PATH_NOT_FOUND,
-			windows.ERROR_INVALID_PARAMETER, windows.ERROR_NOT_FOUND,
-			windows.ERROR_ACCESS_DENIED, windows.ERROR_SHARING_VIOLATION:
-			present = false
-			return nil
-		default:
-			return fmt.Errorf("hostfs: open file by id: %w", callErr)
-		}
+		present, err = brokerExistsByIDOpenError(callErr)
+		return err
 	})
 	return present, err
+}
+
+func brokerExistsByIDPathResult(ntPath string, pathErr error, dirs []sealedDirMount, coveringIdxs []int) (bool, error) {
+	switch {
+	case pathErr == nil:
+		for _, idx := range coveringIdxs {
+			dm := &dirs[idx]
+			if dm.ntPath == "" || ntPathAtOrBelow(ntPath, dm.ntPath) {
+				return true, nil
+			}
+		}
+		return false, nil
+	case errors.Is(pathErr, windows.ERROR_ACCESS_DENIED):
+		// A denied path query is inconclusive; keep the metadata record.
+		return true, nil
+	case errors.Is(pathErr, windows.ERROR_FILE_NOT_FOUND),
+		errors.Is(pathErr, windows.ERROR_PATH_NOT_FOUND):
+		return false, nil
+	default:
+		return false, fmt.Errorf("hostfs: final path of file opened by id: %w", pathErr)
+	}
+}
+
+func brokerExistsByIDOpenError(callErr error) (bool, error) {
+	errno, _ := callErr.(syscall.Errno)
+	switch errno {
+	case windows.ERROR_FILE_NOT_FOUND, windows.ERROR_PATH_NOT_FOUND,
+		windows.ERROR_INVALID_PARAMETER, windows.ERROR_NOT_FOUND:
+		return false, nil
+	case windows.ERROR_ACCESS_DENIED, windows.ERROR_SHARING_VIOLATION:
+		// An access or sharing denial means the entry may still exist.
+		return true, nil
+	default:
+		return false, fmt.Errorf("hostfs: open file by id: %w", callErr)
+	}
 }
 
 // FinalPathLeaf implements WindowsFileBroker.

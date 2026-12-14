@@ -1070,7 +1070,7 @@ func (res *ringRestrictions) StateSave(stateSinkObject state.Sink) {
 	res.beforeSave()
 	stateSinkObject.SaveBool(0, &res.registered)
 	stateSinkObject.SaveUint64(1, &res.registerOpMask)
-	stateSinkObject.SaveUint64(2, &res.sqeOpMask)
+	stateSinkObject.Save(2, &res.sqeOpMask)
 	stateSinkObject.SaveUint8(3, &res.sqeFlagsAllowed)
 	stateSinkObject.SaveUint8(4, &res.sqeFlagsRequired)
 }
@@ -1081,7 +1081,7 @@ func (res *ringRestrictions) afterLoad(context.Context) {}
 func (res *ringRestrictions) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadBool(0, &res.registered)
 	stateSourceObject.LoadUint64(1, &res.registerOpMask)
-	stateSourceObject.LoadUint64(2, &res.sqeOpMask)
+	stateSourceObject.Load(2, &res.sqeOpMask)
 	stateSourceObject.LoadUint8(3, &res.sqeFlagsAllowed)
 	stateSourceObject.LoadUint8(4, &res.sqeFlagsRequired)
 }
@@ -1575,11 +1575,11 @@ func (t *timeoutRemoveArgs) StateLoadValue(ctx context.Context, stateSlot int, s
 	}
 }
 
-func (t *timeoutState) StateTypeName() string {
+func (ts *timeoutState) StateTypeName() string {
 	return "pkg/sentry/iouring.timeoutState"
 }
 
-func (t *timeoutState) StateFields() []string {
+func (ts *timeoutState) StateFields() []string {
 	return []string{
 		"timer",
 		"listener",
@@ -1594,37 +1594,37 @@ func (t *timeoutState) StateFields() []string {
 	}
 }
 
-func (t *timeoutState) beforeSave() {}
+func (ts *timeoutState) beforeSave() {}
 
 // +checklocksignore
-func (t *timeoutState) StateSave(stateSinkObject state.Sink) {
-	t.beforeSave()
-	stateSinkObject.Save(0, &t.timer)
-	stateSinkObject.Save(1, &t.listener)
-	stateSinkObject.SaveUint32(2, &t.flags)
-	stateSinkObject.SaveBool(3, &t.isLink)
-	stateSinkObject.SaveBool(4, &t.isMultishot)
-	stateSinkObject.SaveBool(5, &t.hasCount)
-	stateSinkObject.SaveUint64(6, &t.targetSeq)
-	stateSinkObject.SaveUint64(7, &t.repeats)
-	stateSinkObject.SaveBool(8, &t.infinite)
-	stateSinkObject.SaveBool(9, &t.etimeSuccess)
+func (ts *timeoutState) StateSave(stateSinkObject state.Sink) {
+	ts.beforeSave()
+	stateSinkObject.Save(0, &ts.timer)
+	stateSinkObject.Save(1, &ts.listener)
+	stateSinkObject.SaveUint32(2, &ts.flags)
+	stateSinkObject.SaveBool(3, &ts.isLink)
+	stateSinkObject.SaveBool(4, &ts.isMultishot)
+	stateSinkObject.SaveBool(5, &ts.hasCount)
+	stateSinkObject.SaveUint64(6, &ts.targetSeq)
+	stateSinkObject.SaveUint64(7, &ts.repeats)
+	stateSinkObject.SaveBool(8, &ts.infinite)
+	stateSinkObject.SaveBool(9, &ts.etimeSuccess)
 }
 
-func (t *timeoutState) afterLoad(context.Context) {}
+func (ts *timeoutState) afterLoad(context.Context) {}
 
 // +checklocksignore
-func (t *timeoutState) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &t.timer)
-	stateSourceObject.Load(1, &t.listener)
-	stateSourceObject.LoadUint32(2, &t.flags)
-	stateSourceObject.LoadBool(3, &t.isLink)
-	stateSourceObject.LoadBool(4, &t.isMultishot)
-	stateSourceObject.LoadBool(5, &t.hasCount)
-	stateSourceObject.LoadUint64(6, &t.targetSeq)
-	stateSourceObject.LoadUint64(7, &t.repeats)
-	stateSourceObject.LoadBool(8, &t.infinite)
-	stateSourceObject.LoadBool(9, &t.etimeSuccess)
+func (ts *timeoutState) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ts.timer)
+	stateSourceObject.Load(1, &ts.listener)
+	stateSourceObject.LoadUint32(2, &ts.flags)
+	stateSourceObject.LoadBool(3, &ts.isLink)
+	stateSourceObject.LoadBool(4, &ts.isMultishot)
+	stateSourceObject.LoadBool(5, &ts.hasCount)
+	stateSourceObject.LoadUint64(6, &ts.targetSeq)
+	stateSourceObject.LoadUint64(7, &ts.repeats)
+	stateSourceObject.LoadBool(8, &ts.infinite)
+	stateSourceObject.LoadBool(9, &ts.etimeSuccess)
 }
 
 func (l *timeoutListener) StateTypeName() string {

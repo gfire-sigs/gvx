@@ -264,7 +264,7 @@ func (t *fdb) remove(mac tcpip.LinkAddress, r Remote) error {
 	if f == nil {
 		return ErrNotFound
 	}
-	if !r.IP.Unspecified() {
+	if r.IP.IsValid() && !r.IP.IsUnspecified() {
 		i := slices.Index(f.remotes, r)
 		if i < 0 {
 			return ErrNotFound

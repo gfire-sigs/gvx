@@ -420,3 +420,17 @@ type Mlx5CreatePrefix struct {
 	BufAddr uint64
 	DBAddr  uint64
 }
+
+// Mlx5CreateCQMinSize is offsetofend(struct mlx5_ib_create_cq,
+// cqe_comp_res_format), the shortest UHW_IN accepted by mlx5.
+const Mlx5CreateCQMinSize = 22
+
+// Mlx5CreateQPQueueSizes follows Mlx5CreatePrefix in struct mlx5_ib_create_qp.
+//
+// +marshal
+type Mlx5CreateQPQueueSizes struct {
+	_          structs.HostLayout
+	SQWQECount uint32
+	RQWQECount uint32
+	RQWQEShift uint32
+}

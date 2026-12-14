@@ -41,10 +41,10 @@ func (c *wallSampledClock) NewTimer(l ktime.Listener) ktime.Timer {
 	return ktime.NewSampledTimer(c, l)
 }
 
-func attachTestClocks(r *Ring) (mono, boot, real *wallSampledClock) {
+func attachTestClocks(r *Ring) (mono, boot *wallSampledClock) {
 	mono = &wallSampledClock{id: linux.CLOCK_MONOTONIC}
 	boot = &wallSampledClock{id: linux.CLOCK_BOOTTIME}
-	real = &wallSampledClock{id: linux.CLOCK_REALTIME}
+	real := &wallSampledClock{id: linux.CLOCK_REALTIME}
 	r.clockOverride = func(clockID uint32) ktime.SampledClock {
 		switch clockID {
 		case linux.CLOCK_BOOTTIME:
@@ -55,7 +55,7 @@ func attachTestClocks(r *Ring) (mono, boot, real *wallSampledClock) {
 			return mono
 		}
 	}
-	return mono, boot, real
+	return mono, boot
 }
 
 func sqeWithOpFlags(sqe linux.IOUringSqe, opFlags uint32) linux.IOUringSqe {
@@ -167,7 +167,7 @@ func TestLinkFailureCancelsSuccessors(t *testing.T) {
 	})
 	g.storeWord(params.SqOff.Tail, 3)
 
-	n, err := r.submitWithContext(ctx, nil, 3)
+	n, err := r.submitWithContext(ctx, 3)
 	if err != nil || n != 3 {
 		t.Fatalf("submit failed-head chain = (%d, %v), want (3, nil)", n, err)
 	}
@@ -263,7 +263,7 @@ func TestLinkFailureCancelsSuccessors(t *testing.T) {
 	})
 	g.storeWord(params.SqOff.Tail, 6)
 
-	n, err = r.submitWithContext(ctx, nil, 3)
+	n, err = r.submitWithContext(ctx, 3)
 	if err != nil || n != 3 {
 		t.Fatalf("submit prep-fail chain = (%d, %v), want (3, nil)", n, err)
 	}
@@ -306,7 +306,7 @@ func TestTimeoutCountFiresInOrder(t *testing.T) {
 	// capNoBlock, so fired count timeouts complete on laneCont.
 	g.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 1})
 	g.storeWord(params.SqOff.Tail, 1)
-	if n, err := r.submitWithContext(ctx, nil, 1); err != nil || n != 1 {
+	if n, err := r.submitWithContext(ctx, 1); err != nil || n != 1 {
 		t.Fatalf("submit NOP 1 = (%d, %v)", n, err)
 	}
 	cqes := waitForCQEs(t, r, g, 2, 5*time.Second)
@@ -317,7 +317,7 @@ func TestTimeoutCountFiresInOrder(t *testing.T) {
 	// 2nd NOP triggers both count=2 timeouts in submission order (502 then 522).
 	g.writeSQE(1, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 2})
 	g.storeWord(params.SqOff.Tail, 2)
-	if n, err := r.submitWithContext(ctx, nil, 1); err != nil || n != 1 {
+	if n, err := r.submitWithContext(ctx, 1); err != nil || n != 1 {
 		t.Fatalf("submit NOP 2 = (%d, %v)", n, err)
 	}
 	cqes = waitForCQEs(t, r, g, 3, 5*time.Second)
@@ -328,7 +328,7 @@ func TestTimeoutCountFiresInOrder(t *testing.T) {
 	// 3rd NOP triggers count=3 (503).
 	g.writeSQE(2, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 3})
 	g.storeWord(params.SqOff.Tail, 3)
-	if n, err := r.submitWithContext(ctx, nil, 1); err != nil || n != 1 {
+	if n, err := r.submitWithContext(ctx, 1); err != nil || n != 1 {
 		t.Fatalf("submit NOP 3 = (%d, %v)", n, err)
 	}
 	cqes = waitForCQEs(t, r, g, 2, 5*time.Second)
@@ -448,7 +448,7 @@ func TestCancelMatchRules(t *testing.T) {
 	req4 := armTestTimeout(t, r, 30, 30*time.Second, 0, 0)
 
 	// 1. FD | USERDATA matches only req1 (fileA + ud=10), leaving req2 and req3 alive.
-	res := r.tryCancel(ctx, nil, &cancelCriteria{
+	res := r.tryCancel(ctx, &cancelCriteria{
 		flags:    linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_USERDATA,
 		file:     fileA,
 		userData: 10,
@@ -462,7 +462,7 @@ func TestCancelMatchRules(t *testing.T) {
 
 	// 2. OP | ALL matches only TIMEOUT (req4), returning count=1 while leaving
 	// req2 (READ) and req3 (WRITE) armed.
-	res = r.tryCancel(ctx, nil, &cancelCriteria{
+	res = r.tryCancel(ctx, &cancelCriteria{
 		flags:  linux.IORING_ASYNC_CANCEL_OP | linux.IORING_ASYNC_CANCEL_ALL,
 		opcode: linux.IORING_OP_TIMEOUT,
 	})
@@ -474,7 +474,7 @@ func TestCancelMatchRules(t *testing.T) {
 	}
 
 	// 3. Default USERDATA matches req3 (ud=10).
-	res = r.tryCancel(ctx, nil, &cancelCriteria{userData: 10})
+	res = r.tryCancel(ctx, &cancelCriteria{userData: 10})
 	if res.Err != nil || res.Res != 0 {
 		t.Fatalf("cancel USERDATA=10 = %+v, want {Res:0}", res)
 	}
@@ -483,7 +483,7 @@ func TestCancelMatchRules(t *testing.T) {
 	}
 
 	// 4. ANY cancels remaining req2 and returns count=1.
-	res = r.tryCancel(ctx, nil, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY})
+	res = r.tryCancel(ctx, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY})
 	if res.Err != nil || res.Res != 1 {
 		t.Fatalf("cancel ANY = %+v, want {Res:1}", res)
 	}
@@ -492,7 +492,7 @@ func TestCancelMatchRules(t *testing.T) {
 	}
 
 	// 5. Subsequent ANY returns ENOENT.
-	res = r.tryCancel(ctx, nil, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY})
+	res = r.tryCancel(ctx, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY})
 	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
 		t.Fatalf("empty cancel ANY = %+v, want ENOENT", res)
 	}
@@ -600,7 +600,7 @@ func TestDrainWaitsForEarlierAndBlocksLaterOutOfOrderCancel(t *testing.T) {
 		UserData: 702,
 	})
 	g.storeWord(params.SqOff.Tail, 2)
-	if n, err := r.submitWithContext(ctx, nil, 2); err != nil || n != 2 {
+	if n, err := r.submitWithContext(ctx, 2); err != nil || n != 2 {
 		t.Fatalf("submit drain batch = (%d, %v)", n, err)
 	}
 	if got := readAllCQEs(t, r, g); len(got) != 0 {
@@ -609,7 +609,7 @@ func TestDrainWaitsForEarlierAndBlocksLaterOutOfOrderCancel(t *testing.T) {
 
 	// Cancel Request 2 out of order while Request 0 is still active: Request 1
 	// (DRAIN) MUST NOT fire before Request 0 completes.
-	res := r.tryCancel(ctx, nil, &cancelCriteria{userData: 702})
+	res := r.tryCancel(ctx, &cancelCriteria{userData: 702})
 	if res.Err != nil || res.Res != 0 {
 		t.Fatalf("cancel 702 = %+v, want {Res:0}", res)
 	}
@@ -637,7 +637,7 @@ func TestTimeoutSingleWinnerRace(t *testing.T) {
 	}
 	defer fd.DecRef(ctx)
 	r, _ := FromFile(fd)
-	mono, boot, _ := attachTestClocks(r)
+	mono, boot := attachTestClocks(r)
 	g := mapGuestRingView(t, ctx, fd, params)
 
 	// Race timer expiry (1ms), ASYNC_CANCEL, TIMEOUT_REMOVE, and count-timeout
@@ -649,7 +649,7 @@ func TestTimeoutSingleWinnerRace(t *testing.T) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		_ = r.tryCancel(ctx, nil, &cancelCriteria{userData: ud})
+		_ = r.tryCancel(ctx, &cancelCriteria{userData: ud})
 	}()
 	go func() {
 		defer wg.Done()
@@ -666,7 +666,7 @@ func TestTimeoutSingleWinnerRace(t *testing.T) {
 		defer wg.Done()
 		g.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 1})
 		g.storeWord(params.SqOff.Tail, 1)
-		_, _ = r.submitWithContext(ctx, nil, 1)
+		_, _ = r.submitWithContext(ctx, 1)
 	}()
 	wg.Wait()
 

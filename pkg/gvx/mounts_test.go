@@ -79,6 +79,9 @@ func TestParseMount(t *testing.T) {
 		{"type=bind,source=/h,destination=/g,readonly=false", gvx.Mount{Kind: gvx.MountBind, HostPath: "/h", GuestPath: "/g"}},
 		{`type=bind,src=C:\data,dst=/g,ro`, gvx.Mount{Kind: gvx.MountBind, HostPath: `C:\data`, GuestPath: "/g", ReadOnly: true}},
 		{`type=bind,"src=/h,x",dst=/g`, gvx.Mount{Kind: gvx.MountBind, HostPath: "/h,x", GuestPath: "/g"}},
+		{`type=bind,src="/h,x",dst=/g`, gvx.Mount{Kind: gvx.MountBind, HostPath: "/h,x", GuestPath: "/g"}},
+		{`type=bind,src='/h, x',dst=/g`, gvx.Mount{Kind: gvx.MountBind, HostPath: "/h, x", GuestPath: "/g"}},
+		{`type=bind,src=C:\dir\,dst=/g`, gvx.Mount{Kind: gvx.MountBind, HostPath: `C:\dir\`, GuestPath: "/g"}},
 		{"type=bind,src=/h/file.txt,dst=/g/file.txt", gvx.Mount{Kind: gvx.MountBind, HostPath: "/h/file.txt", GuestPath: "/g/file.txt"}},
 		{"type=bind,src=/h/file.txt,dst=/g/file.txt,ro", gvx.Mount{Kind: gvx.MountBind, HostPath: "/h/file.txt", GuestPath: "/g/file.txt", ReadOnly: true}},
 		{"type=volume,src=data,dst=/v", gvx.Mount{Kind: gvx.MountVolume, VolumeName: "data", GuestPath: "/v"}},
@@ -1125,5 +1128,74 @@ func TestConfigNormalizeAndOpenMountsOverlaySharingRules(t *testing.T) {
 	// Open ext4lite volumes must be exactly 3: deduplicated "base" + "u1" + "u2".
 	if got := gvx.OpenVolumeCountForTest(sb); got != 3 {
 		t.Fatalf("OpenVolumeCountForTest = %d, want 3 (deduplicated base + u1 + u2)", got)
+	}
+}
+
+func TestParseMountNoAtime(t *testing.T) {
+	imgPath := filepath.Join(t.TempDir(), "data.ext4")
+	for _, tc := range []struct {
+		spec string
+		want gvx.Mount
+	}{
+		{
+			"type=volume,src=data,dst=/v,noatime",
+			gvx.Mount{Kind: gvx.MountVolume, VolumeName: "data", GuestPath: "/v", NoAtime: true},
+		},
+		{
+			"type=volume,src=" + imgPath + ",dst=/v,noatime",
+			gvx.Mount{Kind: gvx.MountVolume, ImagePath: imgPath, GuestPath: "/v", NoAtime: true},
+		},
+		{
+			"type=volume,src=data,dst=/v, NOATIME ",
+			gvx.Mount{Kind: gvx.MountVolume, VolumeName: "data", GuestPath: "/v", NoAtime: true},
+		},
+		{
+			"src=data,dst=/v,noatime,readonly,driver=ext4lite",
+			gvx.Mount{Kind: gvx.MountVolume, VolumeName: "data", GuestPath: "/v", Driver: gvx.DriverExt4lite, ReadOnly: true, NoAtime: true},
+		},
+		{
+			"type=volume,dst=/scratch,ephemeral,noatime",
+			gvx.Mount{Kind: gvx.MountVolume, GuestPath: "/scratch", Ephemeral: true, NoAtime: true},
+		},
+		{
+			"type=volume,src=data,dst=/v",
+			gvx.Mount{Kind: gvx.MountVolume, VolumeName: "data", GuestPath: "/v"},
+		},
+	} {
+		t.Run(tc.spec, func(t *testing.T) {
+			got, err := gvx.ParseMount(tc.spec)
+			if err != nil {
+				t.Fatalf("ParseMount(%q) failed: %v", tc.spec, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ParseMount(%q) = %+v, want %+v", tc.spec, got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		spec    string
+		wantErr string
+	}{
+		{"type=volume,src=data,dst=/v,noatime,noatime", "duplicate noatime"},
+		{"type=volume,src=data,dst=/v,noatime=true", "noatime takes no value"},
+		{"type=volume,src=data,dst=/v,noatime=", "noatime takes no value"},
+		{"type=volume,src=data,dst=/v,driver=hostfs,noatime", "noatime requires driver=ext4lite"},
+		{"type=bind,src=/h,dst=/g,noatime", "noatime needs type=volume"},
+		{"type=tmpfs,dst=/t,noatime", "noatime needs type=volume"},
+		{"type=overlay,src=base,dst=/o,noatime", "noatime needs type=volume"},
+		{"type=volume,src=data,dst=/v,noatime,perms=host", "hostfs volumes only"},
+		{"type=volume,src=data,dst=/v,noatime,symlinks=contained", "hostfs volumes only"},
+		{"type=volume,src=data,dst=/v,noatime,meta-dir=/tmp/m", "hostfs volumes only"},
+	} {
+		t.Run("reject/"+tc.spec, func(t *testing.T) {
+			m, err := gvx.ParseMount(tc.spec)
+			if err == nil {
+				t.Fatalf("ParseMount(%q) = %+v, want error containing %q", tc.spec, m, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ParseMount(%q) error = %q, want substring %q", tc.spec, err.Error(), tc.wantErr)
+			}
+		})
 	}
 }

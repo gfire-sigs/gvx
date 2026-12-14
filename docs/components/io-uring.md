@@ -1382,7 +1382,7 @@ flowchart TD
 | 7 | M13 | M4 to M12 |
 | 8 | M14 | M13 |
 
-M4 and M9 are the only Tier 3 pull requests (M4 adds the task exit/exec hook seam in `pkg/sentry/kernel/task_run.go`; M9 adds the `SCM_RIGHTS` filter seam in `pkg/sentry/socket/control/control.go`). Every engine milestone changes locking paths, so each needs a review from a person or reviewer agent who did not author it (AGENTS.md Section 6).
+M4 and M9 are the only Tier 3 pull requests (M4 adds the task exit/exec hook seam in `pkg/sentry/kernel/task_run.go`; M9 relies on the `DenySCMRights` check in `pkg/sentry/socket/control/control.go`). Every engine milestone changes locking paths, so each needs a review from a person or reviewer agent who did not author it (AGENTS.md Section 6).
 
 ### 13.2 Milestones
 
@@ -1665,7 +1665,7 @@ M8 adds buffer groups, buffer rings, and multishot reads.
 M9 adds all socket opcodes, multishot receive and accept, and zero-copy emulation.
 
 - **Behavior**: opcodes 9, 10, 13, 16, 26, 27, 34, 45, 47, 48, 56, 57 with the flags of Section 11.5.
-- **Files**: create `iouring_ops_net_xplat.go`, `pkg/sentry/socket/control/scm_rights_filter_xplat.go`, `iouringprobe/net.go`, and `e2e/iouring_net_e2e_test.go`; edit `pkg/sentry/socket/control/control.go` (5-line `SCM_RIGHTS` filter seam; upstream cost: 1).
+- **Files**: create `iouring_ops_net_xplat.go`, `iouringprobe/net.go`, and `e2e/iouring_net_e2e_test.go`. `Ring.DenySCMRights` makes `NewSCMRights` refuse a ring with `EINVAL`.
 - **Estimate**: 1,300 lines.
 
 | Test | Proves |

@@ -1365,17 +1365,209 @@ func TestTimestampsOfWritesAndReads(t *testing.T) {
 }
 
 func TestNoAtimeMount(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "vol.ext4")
-	e := openEnv(t, path, VolumeOptions{}, vfs.MountOptions{Flags: vfs.MountFlags{NoATime: true}})
-	e.writeFile("f", []byte("data"))
 	old := linux.StatxTimestamp{Sec: 1_000_000}
-	if err := e.setStat("f", linux.Statx{Mask: linux.STATX_ATIME, Atime: old}); err != nil {
-		t.Fatal(err)
+
+	setPastAtime := func(t *testing.T, e *env, paths ...string) {
+		t.Helper()
+		for _, p := range paths {
+			if err := e.vfsObj.SetStatAt(e.ctx, e.creds, e.pop(p), &vfs.SetStatOptions{
+				Stat: linux.Statx{Mask: linux.STATX_ATIME | linux.STATX_MTIME, Atime: old, Mtime: old},
+			}); err != nil {
+				t.Fatalf("SetStatAt(%q): %v", p, err)
+			}
+		}
 	}
-	e.readFile("f")
-	if got := e.mustStat("f").Atime; got != old {
-		t.Fatalf("atime after a read on a noatime mount = %+v, want %+v", got, old)
+	mustLstat := func(t *testing.T, e *env, p string) linux.Statx {
+		t.Helper()
+		st, err := e.lstat(p)
+		if err != nil {
+			t.Fatalf("lstat(%q): %v", p, err)
+		}
+		return st
 	}
+	dirtyCount := func(e *env) int {
+		e.fs.v.nodeMu.Lock()
+		defer e.fs.v.nodeMu.Unlock()
+		return len(e.fs.v.dirtyNodes)
+	}
+	journalSeq := func(e *env) uint32 {
+		e.fs.v.flushMu.Lock()
+		defer e.fs.v.flushMu.Unlock()
+		return e.fs.v.j.seq
+	}
+	readAllThree := func(t *testing.T, e *env) {
+		t.Helper()
+		if got := e.readFile("f"); string(got) != "data" {
+			t.Fatalf("readFile(f) = %q, want data", got)
+		}
+		if got := e.readdir("d"); len(got) != 1 || got[0] != "child" {
+			t.Fatalf("readdir(d) = %v, want [child]", got)
+		}
+		gotLink, err := e.vfsObj.ReadlinkAt(e.ctx, e.creds, e.pop("s"))
+		if err != nil || gotLink != "f" {
+			t.Fatalf("ReadlinkAt(s) = (%q, %v), want (f, nil)", gotLink, err)
+		}
+	}
+
+	// Compare read-only workloads on default vs noatime mounts, including
+	// file reads, directory listings, symlink readlink, dirty nodes, journal
+	// sequence numbers, and host write/flush counters.
+	for _, noAtime := range []bool{false, true} {
+		name := "default"
+		if noAtime {
+			name = "noatime"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "vol.ext4")
+			e := openEnv(t, path, VolumeOptions{}, vfs.MountOptions{Flags: vfs.MountFlags{NoATime: noAtime}})
+			e.writeFile("f", []byte("data"))
+			e.mustMkdir("d")
+			e.writeFile("d/child", []byte("x"))
+			if err := e.symlink("f", "s"); err != nil {
+				t.Fatalf("symlink: %v", err)
+			}
+			setPastAtime(t, e, "f", "d", "s")
+			if err := e.vol.Sync(); err != nil {
+				t.Fatalf("initial Sync: %v", err)
+			}
+			if got := dirtyCount(e); got != 0 {
+				t.Fatalf("dirtyNodes after Sync = %d, want 0", got)
+			}
+
+			seqBefore := journalSeq(e)
+			stats := e.disks()[0].Stats
+			ioBefore := stats.Snapshot()
+
+			readAllThree(t, e)
+
+			for _, p := range []string{"f", "d", "s"} {
+				got := mustLstat(t, e, p).Atime
+				if noAtime && got != old {
+					t.Fatalf("noatime: %s atime after read = %+v, want %+v", p, got, old)
+				}
+				if !noAtime && got.Sec <= old.Sec {
+					t.Fatalf("default: %s atime after read = %+v, want > %+v", p, got, old)
+				}
+			}
+
+			dirtyAfterReads := dirtyCount(e)
+			if err := e.vol.Sync(); err != nil {
+				t.Fatalf("post-read Sync: %v", err)
+			}
+			seqAfter := journalSeq(e)
+			ioAfter := stats.Snapshot()
+
+			if noAtime {
+				if dirtyAfterReads != 0 {
+					t.Fatalf("noatime: dirtyNodes after reads = %d, want 0", dirtyAfterReads)
+				}
+				if seqAfter != seqBefore {
+					t.Fatalf("noatime: journal seq advanced from %d to %d after read-only workload", seqBefore, seqAfter)
+				}
+				if ioAfter.WritesCompleted != ioBefore.WritesCompleted {
+					t.Fatalf("noatime: host writes advanced from %d to %d after read-only workload", ioBefore.WritesCompleted, ioAfter.WritesCompleted)
+				}
+				if ioAfter.FlushesCompleted != ioBefore.FlushesCompleted {
+					t.Fatalf("noatime: host flushes advanced from %d to %d after read-only workload", ioBefore.FlushesCompleted, ioAfter.FlushesCompleted)
+				}
+			} else {
+				if dirtyAfterReads < 3 {
+					t.Fatalf("default: dirtyNodes after reads = %d, want >= 3", dirtyAfterReads)
+				}
+				if seqAfter <= seqBefore {
+					t.Fatalf("default: journal seq = %d, want > %d", seqAfter, seqBefore)
+				}
+				if ioAfter.WritesCompleted <= ioBefore.WritesCompleted {
+					t.Fatalf("default: host writes = %d, want > %d", ioAfter.WritesCompleted, ioBefore.WritesCompleted)
+				}
+			}
+		})
+	}
+
+	t.Run("writes explicit utimensat remount and readonly", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "vol.ext4")
+		e := openEnv(t, path, VolumeOptions{}, vfs.MountOptions{Flags: vfs.MountFlags{NoATime: true}})
+		e.writeFile("f", []byte("data"))
+		e.mustMkdir("d")
+		e.writeFile("d/child", []byte("x"))
+		if err := e.symlink("f", "s"); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		setPastAtime(t, e, "f", "d", "s")
+
+		// Writes update mtime and ctime while leaving atime untouched under noatime.
+		fd := e.mustOpen("f", linux.O_WRONLY)
+		e.pwrite(fd, []byte("D"), 0)
+		fd.DecRef(e.ctx)
+		st := mustLstat(t, e, "f")
+		if st.Atime != old || st.Mtime.Sec <= old.Sec || st.Ctime.Sec <= old.Sec {
+			t.Fatalf("after write under noatime: atime=%+v mtime=%+v ctime=%+v", st.Atime, st.Mtime, st.Ctime)
+		}
+
+		// Explicit utimensat still updates atime under noatime.
+		explicit := linux.StatxTimestamp{Sec: 2_000_000}
+		if err := e.setStat("f", linux.Statx{Mask: linux.STATX_ATIME, Atime: explicit}); err != nil {
+			t.Fatalf("explicit SetStatAt(ATIME): %v", err)
+		}
+		if got := mustLstat(t, e, "f").Atime; got != explicit {
+			t.Fatalf("explicit utimensat atime = %+v, want %+v", got, explicit)
+		}
+
+		// Remount without NoATime re-enables read atime updates.
+		setPastAtime(t, e, "f", "d", "s")
+		if err := e.vfsObj.RemountAt(e.ctx, e.creds, e.pop("/"), &vfs.MountOptions{}); err != nil {
+			t.Fatalf("RemountAt(atime): %v", err)
+		}
+		if got := e.readFile("f"); string(got) != "Data" {
+			t.Fatalf("readFile(f) after remount = %q, want Data", got)
+		}
+		_ = e.readdir("d")
+		if _, err := e.vfsObj.ReadlinkAt(e.ctx, e.creds, e.pop("s")); err != nil {
+			t.Fatalf("ReadlinkAt(s): %v", err)
+		}
+		for _, p := range []string{"f", "d", "s"} {
+			if got := mustLstat(t, e, p).Atime; got.Sec <= old.Sec {
+				t.Fatalf("after remount without noatime: %s atime = %+v, want > %+v", p, got, old)
+			}
+		}
+
+		// Remount back with NoATime suppresses read atime updates again.
+		setPastAtime(t, e, "f", "d", "s")
+		if err := e.vfsObj.RemountAt(e.ctx, e.creds, e.pop("/"), &vfs.MountOptions{Flags: vfs.MountFlags{NoATime: true}}); err != nil {
+			t.Fatalf("RemountAt(noatime): %v", err)
+		}
+		_ = e.readFile("f")
+		_ = e.readdir("d")
+		if _, err := e.vfsObj.ReadlinkAt(e.ctx, e.creds, e.pop("s")); err != nil {
+			t.Fatalf("ReadlinkAt(s): %v", err)
+		}
+		for _, p := range []string{"f", "d", "s"} {
+			if got := mustLstat(t, e, p).Atime; got != old {
+				t.Fatalf("after remount with noatime: %s atime = %+v, want %+v", p, got, old)
+			}
+		}
+
+		// Read-only volumes suppress atime updates even without NoATime.
+		if err := e.vol.Sync(); err != nil {
+			t.Fatalf("Sync before RO reopen: %v", err)
+		}
+		e.unmount()
+
+		ro := openEnv(t, path, VolumeOptions{ReadOnly: true}, vfs.MountOptions{ReadOnly: true})
+		_ = ro.readFile("f")
+		_ = ro.readdir("d")
+		if _, err := ro.vfsObj.ReadlinkAt(ro.ctx, ro.creds, ro.pop("s")); err != nil {
+			t.Fatalf("RO ReadlinkAt(s): %v", err)
+		}
+		for _, p := range []string{"f", "d", "s"} {
+			if got := mustLstat(t, ro, p).Atime; got != old {
+				t.Fatalf("read-only volume: %s atime = %+v, want %+v", p, got, old)
+			}
+		}
+		if got := dirtyCount(ro); got != 0 {
+			t.Fatalf("read-only volume: dirtyNodes = %d, want 0", got)
+		}
+	})
 }
 
 func TestReadOnlyVolume(t *testing.T) {

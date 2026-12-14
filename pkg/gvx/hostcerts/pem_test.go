@@ -29,10 +29,35 @@ func TestParsePEMKeepsOnlyParsableCertificates(t *testing.T) {
 	data = append(data, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not a certificate")})...)
 	data = append(data, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Headers: map[string]string{"Proc-Type": "4,ENCRYPTED"}, Bytes: b})...)
 	data = append(data, pemOf(b)...)
+	data = append(data, pemOf(a)...)
 
 	got := ParsePEM(data)
-	if len(got) != 2 || !bytes.Equal(got[0], a) || !bytes.Equal(got[1], b) {
-		t.Fatalf("ParsePEM returned %d certificates, want [a b]: a block of another type, a block with headers, and a broken certificate are skipped", len(got))
+	if len(got) != 3 || !bytes.Equal(got[0], a) || !bytes.Equal(got[1], b) || !bytes.Equal(got[2], a) {
+		t.Fatalf("ParsePEM returned %d certificates, want [a b a]; ParsePEM skips non-certificate, headered, and invalid blocks while keeping duplicates", len(got))
+	}
+}
+
+func TestCertificateBlocksIsReplayableAndHonorsEarlyBreak(t *testing.T) {
+	a, b := makeRoot(t, "a"), makeRoot(t, "b")
+	seq := certificateBlocks(pemOf(a, b))
+
+	var first [][]byte
+	for der := range seq {
+		first = append(first, der)
+		break
+	}
+	if !sameDER(first, [][]byte{a}) {
+		t.Fatalf("early break yielded %d blocks; want [a]", len(first))
+	}
+
+	for pass := 1; pass <= 2; pass++ {
+		var got [][]byte
+		for der := range seq {
+			got = append(got, der)
+		}
+		if !sameDER(got, [][]byte{a, b}) {
+			t.Fatalf("pass %d yielded %d blocks; want [a b]", pass, len(got))
+		}
 	}
 }
 
@@ -72,30 +97,33 @@ func TestCollectUnixFollowsTheGoRule(t *testing.T) {
 	none := func(string) string { return "" }
 
 	t.Run("the first file that exists, and every directory", func(t *testing.T) {
-		got, err := collectUnix(none, files, dirs)
+		var collection rootCollector
+		err := collection.collectUnix(none, files, dirs)
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := [][]byte{a, c, d}
-		if got := dedupe(got); !sameDER(got, want) {
-			t.Fatalf("got %d certificates, want [a c d]", len(got))
+		if !sameDER(collection.roots, want) {
+			t.Fatalf("got %d certificates, want [a c d]", len(collection.roots))
 		}
 	})
 	t.Run("SSL_CERT_FILE replaces the files and SSL_CERT_DIR replaces the directories", func(t *testing.T) {
 		// Relative names avoid a colon in a Windows drive letter.
 		t.Chdir(dir)
 		env := map[string]string{"SSL_CERT_FILE": second, "SSL_CERT_DIR": "no-such-dir:certs/../certs"}
-		got, err := collectUnix(func(k string) string { return env[k] }, files, nil)
+		var collection rootCollector
+		err := collection.collectUnix(func(k string) string { return env[k] }, files, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := dedupe(got); !sameDER(got, [][]byte{b, c, d}) {
-			t.Fatalf("got %d certificates, want [b c d]", len(got))
+		if !sameDER(collection.roots, [][]byte{b, c, d}) {
+			t.Fatalf("got %d certificates, want [b c d]", len(collection.roots))
 		}
 	})
 	t.Run("an SSL_CERT_FILE that does not exist is an error", func(t *testing.T) {
 		env := map[string]string{"SSL_CERT_FILE": filepath.Join(dir, "typo.pem")}
-		_, err := collectUnix(func(k string) string { return env[k] }, files, nil)
+		var collection rootCollector
+		err := collection.collectUnix(func(k string) string { return env[k] }, files, nil)
 		if err == nil {
 			t.Fatal("collectUnix returned no error for a missing SSL_CERT_FILE")
 		}
@@ -117,12 +145,13 @@ func TestEnvRootsReadsTheFileAndTheDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := map[string]string{"SSL_CERT_FILE": file, "SSL_CERT_DIR": ";" + certs + ";"}
-	got, err := envRoots(func(k string) string { return env[k] }, ";")
+	var collection rootCollector
+	err := collection.readEnvRoots(func(k string) string { return env[k] }, ";")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameDER(got, [][]byte{a, b}) {
-		t.Fatalf("got %d certificates, want [a b]", len(got))
+	if !sameDER(collection.roots, [][]byte{a, b}) {
+		t.Fatalf("got %d certificates, want [a b]", len(collection.roots))
 	}
 }
 

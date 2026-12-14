@@ -182,6 +182,10 @@ type KernelLog struct {
 	// queue wakes /dev/kmsg and syslog(2) readers when Emit appends records.
 	queue waiter.Queue
 
+	// hostQueue notifies host control-plane followers without entering saved
+	// checkpoint state.
+	hostQueue waiter.Queue `state:"nosave"`
+
 	mu sync.Mutex `state:"nosave"`
 
 	// +checklocks:mu
@@ -268,6 +272,7 @@ func (l *KernelLog) Emit(facility, level int, text string) {
 	}
 	l.mu.Unlock()
 	l.queue.Notify(waiter.ReadableEvents | waiter.EventErr | waiter.EventPri)
+	l.hostQueue.Notify(waiter.ReadableEvents | waiter.EventErr | waiter.EventPri)
 }
 
 // Printk appends text under LogFacilityKern.
@@ -366,6 +371,16 @@ func (l *KernelLog) EventRegister(e *waiter.Entry) error {
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (l *KernelLog) EventUnregister(e *waiter.Entry) {
 	l.queue.EventUnregister(e)
+}
+
+// HostEventRegister attaches a host observer entry to the unsaved host queue.
+func (l *KernelLog) HostEventRegister(e *waiter.Entry) {
+	l.hostQueue.EventRegister(e)
+}
+
+// HostEventUnregister removes a host observer entry from the unsaved host queue.
+func (l *KernelLog) HostEventUnregister(e *waiter.Entry) {
+	l.hostQueue.EventUnregister(e)
 }
 
 // DevkmsgMode returns the current kernel.printk_devkmsg setting.

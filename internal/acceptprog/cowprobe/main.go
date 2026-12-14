@@ -42,9 +42,6 @@ import (
 )
 
 const (
-	pageSize  = 4096
-	chunkSize = 64 << 10
-	hugeSize  = 2 << 20
 	// chunks is the count of chunk boundaries that the probe maps. The
 	// memory file may place two chunks side by side, which makes one
 	// translation. Many boundaries make a case that it does not.
@@ -101,11 +98,30 @@ func probeDir(dir string) error {
 		return fmt.Errorf("reserve the region: %w", err)
 	}
 	defer syscall.Munmap(region)
-	start := unsafe.Pointer(&region[0])
-	boundary := unsafe.Add(start, (hugeSize-uintptr(start)%hugeSize)%hugeSize)
 
-	for _, prot := range []int{syscall.PROT_READ | syscall.PROT_WRITE, syscall.PROT_READ | syscall.PROT_WRITE | syscall.PROT_EXEC} {
-		for i := 1; i <= chunks; i++ {
+	prots := []int{
+		syscall.PROT_READ | syscall.PROT_WRITE,
+		syscall.PROT_READ | syscall.PROT_WRITE | syscall.PROT_EXEC,
+	}
+	return probeFileInRegion(f, content, region, prots, chunks)
+}
+
+// probeFileInRegion picks an interior 2 MiB boundary inside region and runs
+// probeBoundary across every protection mode and chunk boundary.
+func probeFileInRegion(f *os.File, content, region []byte, prots []int, numChunks int) error {
+	if len(region) == 0 {
+		return fmt.Errorf("choose boundary inside region: empty region")
+	}
+	regionStart := unsafe.Pointer(&region[0])
+	start := uintptr(regionStart)
+	boundaryAddr, err := interiorHugeBoundary(start, uintptr(len(region)), hugeSize)
+	if err != nil {
+		return fmt.Errorf("choose boundary inside region: %w", err)
+	}
+	boundary := unsafe.Add(regionStart, boundaryAddr-start)
+
+	for _, prot := range prots {
+		for i := 1; i <= numChunks; i++ {
 			if err := probeBoundary(f, content, boundary, prot, i); err != nil {
 				return fmt.Errorf("prot %#x, chunk boundary %d: %w", prot, i, err)
 			}
@@ -114,10 +130,25 @@ func probeDir(dir string) error {
 	return nil
 }
 
+// restoreProtNone atomically replaces [addr, addr+length) with a PROT_NONE
+// anonymous reservation so no unmapped hole opens inside the reserved arena.
+func restoreProtNone(addr unsafe.Pointer, length uintptr) syscall.Errno {
+	_, _, errno := syscall.Syscall6(
+		syscall.SYS_MMAP,
+		uintptr(addr),
+		length,
+		syscall.PROT_NONE,
+		syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_FIXED,
+		^uintptr(0),
+		0,
+	)
+	return errno
+}
+
 // probeBoundary maps four pages that surround the chunk boundary i of the file
 // at four pages that surround the address boundary, and writes to the page at
 // the boundary as the first access.
-func probeBoundary(f *os.File, content []byte, boundary unsafe.Pointer, prot, i int) error {
+func probeBoundary(f *os.File, content []byte, boundary unsafe.Pointer, prot, i int) (retErr error) {
 	const length = 4 * pageSize
 	fileOff := int64(i*chunkSize - 2*pageSize)
 	mappedAt := unsafe.Add(boundary, -2*pageSize)
@@ -126,7 +157,11 @@ func probeBoundary(f *os.File, content []byte, boundary unsafe.Pointer, prot, i 
 	if errno != 0 {
 		return fmt.Errorf("mmap: %w", errno)
 	}
-	defer syscall.Syscall(syscall.SYS_MUNMAP, uintptr(mappedAt), length, 0)
+	defer func() {
+		if restoreErrno := restoreProtNone(mappedAt, length); restoreErrno != 0 && retErr == nil {
+			retErr = fmt.Errorf("restore reservation: %w", restoreErrno)
+		}
+	}()
 	mapped := unsafe.Slice((*byte)(mappedAt), length)
 
 	// The first access is a plain store, so no read fault installs the pages.
@@ -134,8 +169,9 @@ func probeBoundary(f *os.File, content []byte, boundary unsafe.Pointer, prot, i 
 
 	want := bytes.Clone(content[fileOff : fileOff+length])
 	want[2*pageSize] = 0xA5
-	if !bytes.Equal(mapped, want) {
-		return fmt.Errorf("the mapping differs from the file with one stored byte")
+	if off, got, wantByte, diff := firstDiff(mapped, want); diff {
+		return fmt.Errorf("mapping differs from expected bytes at offset %#x (got %#02x, want %#02x, mappedAt=%#x)",
+			off, got, wantByte, uintptr(mappedAt))
 	}
 	onDisk := make([]byte, length)
 	if _, err := f.ReadAt(onDisk, fileOff); err != nil {
@@ -159,29 +195,25 @@ func readVolatileByte(p *byte) byte {
 	return *p
 }
 
-// probeRelrSplit maps a file with PROT_READ|PROT_EXEC and MAP_PRIVATE, then
-// maps +0x3ef000 with PROT_READ|PROT_WRITE and MAP_FIXED from offset 0x3df000.
-// It zeroes the BSS tail and applies in-place RELR relocations at +0x3ef3e0.
-func probeRelrSplit(dir string) error {
-	const (
-		fileSize     = 0x452b98
-		totalMapLen  = 0x466000
-		rwVirtOff    = 0x3ef000
-		rwMapLen     = 0x77000
-		rwFileOff    = 0x3df000
-		anonVirtOff  = 0x463000
-		anonMapLen   = 0x3000
-		bssZeroStart = 0x462408
-		bssZeroLen   = 0xbf8
-		relrFileOff  = 0x3df3e0
-		relrVirtOff  = 0x3ef3e0
-		word0        = uint64(0x50c0c)
-		word1        = uint64(0x50880)
-		word2        = uint64(0x50bac)
-	)
+const (
+	relrFileSize     = 0x452b98
+	relrTotalMapLen  = 0x466000
+	relrRWVirtOff    = 0x3ef000
+	relrRWMapLen     = 0x77000
+	relrRWFileOff    = 0x3df000
+	relrAnonVirtOff  = 0x463000
+	relrAnonMapLen   = 0x3000
+	relrBSSZeroStart = 0x462408
+	relrBSSZeroLen   = 0xbf8
+	relrFileOff      = 0x3df3e0
+	relrVirtOff      = 0x3ef3e0
+	relrWord0        = uint64(0x50c0c)
+	relrWord1        = uint64(0x50880)
+	relrWord2        = uint64(0x50bac)
+)
 
-	path := filepath.Join(dir, "relrsplit.so")
-	content := make([]byte, fileSize)
+func writeRelrSplitFile(path string) error {
+	content := make([]byte, relrFileSize)
 	for i := range content {
 		content[i] = byte((i/pageSize)*13 + (i % 251) + 1)
 	}
@@ -190,101 +222,117 @@ func probeRelrSplit(dir string) error {
 			content[off+b] = byte(v >> (8 * b))
 		}
 	}
-	putU64(relrFileOff+0, word0)
-	putU64(relrFileOff+8, word1)
-	putU64(relrFileOff+16, word2)
+	putU64(relrFileOff+0, relrWord0)
+	putU64(relrFileOff+8, relrWord1)
+	putU64(relrFileOff+16, relrWord2)
 
 	if err := os.WriteFile(path, content, 0o755); err != nil {
 		return fmt.Errorf("write relrsplit file: %w", err)
 	}
-	defer os.Remove(path)
+	return nil
+}
 
-	runOne := func(label string, fixedPtr unsafe.Pointer, touchLoad0 bool) error {
-		f, err := os.Open(path)
+func runRelrSplitOne(path, label string, fixedPtr unsafe.Pointer, touchLoad0 bool) (retErr error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("%s: open: %w", label, err)
+	}
+	defer f.Close()
+
+	var basePtr unsafe.Pointer
+	if fixedPtr == nil {
+		mapped, err := syscall.Mmap(int(f.Fd()), 0, relrTotalMapLen, syscall.PROT_READ|syscall.PROT_EXEC, syscall.MAP_PRIVATE)
 		if err != nil {
-			return fmt.Errorf("%s: open: %w", label, err)
+			return fmt.Errorf("%s: mmap LOAD0: %w", label, err)
 		}
-		defer f.Close()
-
-		var basePtr unsafe.Pointer
-		if fixedPtr == nil {
-			mapped, err := syscall.Mmap(int(f.Fd()), 0, totalMapLen, syscall.PROT_READ|syscall.PROT_EXEC, syscall.MAP_PRIVATE)
-			if err != nil {
-				return fmt.Errorf("%s: mmap LOAD0: %w", label, err)
-			}
-			defer syscall.Munmap(mapped)
-			basePtr = unsafe.Pointer(&mapped[0])
-		} else {
-			if _, _, errno := syscall.Syscall6(
-				syscall.SYS_MMAP,
-				uintptr(fixedPtr),
-				totalMapLen,
-				syscall.PROT_READ|syscall.PROT_EXEC,
-				syscall.MAP_PRIVATE|syscall.MAP_FIXED,
-				f.Fd(),
-				0,
-			); errno != 0 {
-				return fmt.Errorf("%s: mmap LOAD0: %w", label, errno)
-			}
-			basePtr = fixedPtr
-		}
-		base := uintptr(basePtr)
-
-		if touchLoad0 {
-			_ = readVolatileByte((*byte)(basePtr))
-			_ = readVolatileByte((*byte)(unsafe.Add(basePtr, 0x3ec000)))
-		}
-
+		defer syscall.Munmap(mapped)
+		basePtr = unsafe.Pointer(&mapped[0])
+	} else {
 		if _, _, errno := syscall.Syscall6(
 			syscall.SYS_MMAP,
-			uintptr(unsafe.Add(basePtr, rwVirtOff)),
-			rwMapLen,
-			syscall.PROT_READ|syscall.PROT_WRITE,
+			uintptr(fixedPtr),
+			relrTotalMapLen,
+			syscall.PROT_READ|syscall.PROT_EXEC,
 			syscall.MAP_PRIVATE|syscall.MAP_FIXED,
 			f.Fd(),
-			rwFileOff,
-		); errno != 0 {
-			return fmt.Errorf("%s: mmap LOAD1: %w", label, errno)
-		}
-
-		if _, _, errno := syscall.Syscall6(
-			syscall.SYS_MMAP,
-			uintptr(unsafe.Add(basePtr, anonVirtOff)),
-			anonMapLen,
-			syscall.PROT_READ|syscall.PROT_WRITE,
-			syscall.MAP_PRIVATE|syscall.MAP_FIXED|syscall.MAP_ANON,
-			^uintptr(0),
 			0,
 		); errno != 0 {
-			return fmt.Errorf("%s: mmap BSS: %w", label, errno)
+			return fmt.Errorf("%s: mmap LOAD0: %w", label, errno)
 		}
-
-		bssTail := unsafe.Slice((*byte)(unsafe.Add(basePtr, bssZeroStart)), bssZeroLen)
-		clear(bssTail)
-
-		relrPtr := (*[3]uint64)(unsafe.Add(basePtr, relrVirtOff))
-		applyRelr3(relrPtr, uint64(base))
-
-		got := *relrPtr
-		want := [3]uint64{uint64(base) + word0, uint64(base) + word1, uint64(base) + word2}
-		if got != want {
-			return fmt.Errorf(
-				"%s (base=%#x, base%%0x4000=%#x, base%%0x200000=%#x): relr words = [%#x, %#x, %#x] (deltas [%#x, %#x, %#x]), want [%#x, %#x, %#x]",
-				label, base, base%0x4000, base%0x200000,
-				got[0], got[1], got[2],
-				got[0]-uint64(base), got[1]-uint64(base), got[2]-uint64(base),
-				want[0], want[1], want[2],
-			)
-		}
-		return nil
+		defer func() {
+			if restoreErrno := restoreProtNone(fixedPtr, relrTotalMapLen); restoreErrno != 0 && retErr == nil {
+				retErr = fmt.Errorf("%s: restore reservation: %w", label, restoreErrno)
+			}
+		}()
+		basePtr = fixedPtr
 	}
+	base := uintptr(basePtr)
+
+	if touchLoad0 {
+		_ = readVolatileByte((*byte)(basePtr))
+		_ = readVolatileByte((*byte)(unsafe.Add(basePtr, 0x3ec000)))
+	}
+
+	if _, _, errno := syscall.Syscall6(
+		syscall.SYS_MMAP,
+		uintptr(unsafe.Add(basePtr, relrRWVirtOff)),
+		relrRWMapLen,
+		syscall.PROT_READ|syscall.PROT_WRITE,
+		syscall.MAP_PRIVATE|syscall.MAP_FIXED,
+		f.Fd(),
+		relrRWFileOff,
+	); errno != 0 {
+		return fmt.Errorf("%s: mmap LOAD1: %w", label, errno)
+	}
+
+	if _, _, errno := syscall.Syscall6(
+		syscall.SYS_MMAP,
+		uintptr(unsafe.Add(basePtr, relrAnonVirtOff)),
+		relrAnonMapLen,
+		syscall.PROT_READ|syscall.PROT_WRITE,
+		syscall.MAP_PRIVATE|syscall.MAP_FIXED|syscall.MAP_ANON,
+		^uintptr(0),
+		0,
+	); errno != 0 {
+		return fmt.Errorf("%s: mmap BSS: %w", label, errno)
+	}
+
+	bssTail := unsafe.Slice((*byte)(unsafe.Add(basePtr, relrBSSZeroStart)), relrBSSZeroLen)
+	clear(bssTail)
+
+	relrPtr := (*[3]uint64)(unsafe.Add(basePtr, relrVirtOff))
+	applyRelr3(relrPtr, uint64(base))
+
+	got := *relrPtr
+	want := [3]uint64{uint64(base) + relrWord0, uint64(base) + relrWord1, uint64(base) + relrWord2}
+	if got != want {
+		return fmt.Errorf(
+			"%s (base=%#x, base%%0x4000=%#x, base%%0x200000=%#x): relr words = [%#x, %#x, %#x] (deltas [%#x, %#x, %#x]), want [%#x, %#x, %#x]",
+			label, base, base%0x4000, base%0x200000,
+			got[0], got[1], got[2],
+			got[0]-uint64(base), got[1]-uint64(base), got[2]-uint64(base),
+			want[0], want[1], want[2],
+		)
+	}
+	return nil
+}
+
+// probeRelrSplit maps a file with PROT_READ|PROT_EXEC and MAP_PRIVATE, then
+// maps +0x3ef000 with PROT_READ|PROT_WRITE and MAP_FIXED from offset 0x3df000.
+// It zeroes the BSS tail and applies in-place RELR relocations at +0x3ef3e0.
+func probeRelrSplit(dir string) error {
+	path := filepath.Join(dir, "relrsplit.so")
+	if err := writeRelrSplitFile(path); err != nil {
+		return err
+	}
+	defer os.Remove(path)
 
 	// Test OS-assigned bases across 16 cold and 16 pre-touched rounds.
 	for round := 0; round < 16; round++ {
-		if err := runOne(fmt.Sprintf("aslr-%d-cold", round), nil, false); err != nil {
+		if err := runRelrSplitOne(path, fmt.Sprintf("aslr-%d-cold", round), nil, false); err != nil {
 			return err
 		}
-		if err := runOne(fmt.Sprintf("aslr-%d-touch0", round), nil, true); err != nil {
+		if err := runRelrSplitOne(path, fmt.Sprintf("aslr-%d-touch0", round), nil, true); err != nil {
 			return err
 		}
 	}
@@ -296,15 +344,20 @@ func probeRelrSplit(dir string) error {
 	}
 	defer syscall.Munmap(reserve)
 	arenaStart := unsafe.Pointer(&reserve[0])
-	alignedHuge := unsafe.Add(arenaStart, (hugeSize-uintptr(arenaStart)%hugeSize)%hugeSize)
+	start := uintptr(arenaStart)
+	alignedAddr, err := interiorHugeBoundary(start, uintptr(len(reserve)), hugeSize)
+	if err != nil {
+		return fmt.Errorf("choose arena boundary: %w", err)
+	}
+	alignedHuge := unsafe.Add(arenaStart, alignedAddr-start)
 
 	for _, hugeOff := range []uintptr{0, 0x1a0000, 0x1a4000} {
 		for sub := uintptr(0); sub < 0x4000; sub += pageSize {
 			fixed := unsafe.Add(alignedHuge, hugeOff+sub)
-			if err := runOne(fmt.Sprintf("fixed-h%#x-s%#x-cold", hugeOff, sub), fixed, false); err != nil {
+			if err := runRelrSplitOne(path, fmt.Sprintf("fixed-h%#x-s%#x-cold", hugeOff, sub), fixed, false); err != nil {
 				return err
 			}
-			if err := runOne(fmt.Sprintf("fixed-h%#x-s%#x-touch0", hugeOff, sub), fixed, true); err != nil {
+			if err := runRelrSplitOne(path, fmt.Sprintf("fixed-h%#x-s%#x-touch0", hugeOff, sub), fixed, true); err != nil {
 				return err
 			}
 		}

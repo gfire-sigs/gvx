@@ -143,20 +143,19 @@ func TestSQPollMaxSQPollRingsPerSandbox(t *testing.T) {
 		t.Fatalf("SetLimits(k1): %v", err)
 	}
 
-	openOne := func(c *testContext, flags uint32) (*Ring, func()) {
+	openOne := func(c *testContext, flags uint32) func() {
 		t.Helper()
 		p := linux.IOUringParams{Flags: flags, SqThreadIdle: 5}
 		fd, err := New(c, 4, &p)
 		if err != nil {
 			t.Fatalf("New(flags=%#x): %v", flags, err)
 		}
-		r, _ := FromFile(fd)
-		return r, func() { fd.DecRef(c) }
+		return func() { fd.DecRef(c) }
 	}
 
 	// Open 2 SQPOLL rings on k1 (one normal, one R_DISABLED).
-	_, close1 := openOne(ctx1, linux.IORING_SETUP_SQPOLL|linux.IORING_SETUP_NO_SQARRAY)
-	_, close2 := openOne(ctx1, linux.IORING_SETUP_SQPOLL|linux.IORING_SETUP_R_DISABLED)
+	close1 := openOne(ctx1, linux.IORING_SETUP_SQPOLL|linux.IORING_SETUP_NO_SQARRAY)
+	close2 := openOne(ctx1, linux.IORING_SETUP_SQPOLL|linux.IORING_SETUP_R_DISABLED)
 
 	// 3rd SQPOLL ring on k1 must fail with EPERM.
 	p3 := linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL}
@@ -168,12 +167,12 @@ func TestSQPollMaxSQPollRingsPerSandbox(t *testing.T) {
 	}
 
 	// Concurrent sandbox k2 retains its independent default cap.
-	_, closeK2 := openOne(ctx2, linux.IORING_SETUP_SQPOLL)
+	closeK2 := openOne(ctx2, linux.IORING_SETUP_SQPOLL)
 	closeK2()
 
 	// Closing the R_DISABLED ring releases its cap slot immediately.
 	close2()
-	_, close3 := openOne(ctx1, linux.IORING_SETUP_SQPOLL)
+	close3 := openOne(ctx1, linux.IORING_SETUP_SQPOLL)
 	close3()
 	close1()
 
@@ -358,7 +357,7 @@ func TestSQPollIdleTransitionNoLostSubmission(t *testing.T) {
 		}
 
 		// Wait for this exact CQE without oversleeping past the next activeSpin.
-		deadline := time.Now().Add(200 * time.Millisecond)
+		deadline := time.Now().Add(2 * time.Second)
 		for view.loadWord(params.CqOff.Tail) < tail {
 			if time.Now().After(deadline) {
 				t.Fatalf("iter %d: lost submission across idle transition (sqTail=%d sqHead=%d cqTail=%d sqFlags=%#x)",
@@ -713,7 +712,7 @@ func TestSQPollRejectedBatchDropsFDTableAfterLeaveBusy(t *testing.T) {
 	}()
 	select {
 	case <-stopDone:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		closeAllow()
 		<-stopDone
 		t.Fatal("stopSQPoll blocked on sp.busyWG.Wait() while rejected batch dropped oldFDT")

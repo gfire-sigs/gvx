@@ -51,7 +51,7 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 5. `buildKernelRootMountNamespace` mounts the guest root below a read-only tmpfs root (`pkg/gvx/boot_vfs.go`).
 6. `setupKernelSubmountsAndFiles` mounts `/proc`, `/sys`, `/dev`, and every configured mount (`pkg/gvx/boot_vfs.go`).
 7. `startBootUnixForwards` binds the boot-time guest Unix sockets (`pkg/gvx/unix_forward.go`).
-8. `createInitialGuestProcess` resolves the executable, the user, stdio, and limits, then calls `kernel.Kernel.CreateProcess` (`pkg/gvx/kernel_runner.go`, `pkg/gvx/boot_vfs.go`, `pkg/gvx/identity.go`, `pkg/gvx/user.go`, `pkg/gvx/boot_stdio.go`).
+8. `createInitialGuestProcess` resolves the executable, the user, stdio, `/dev/console`, and limits, then calls `kernel.Kernel.CreateProcess` (`pkg/gvx/kernel_runner.go`, `pkg/gvx/boot_vfs.go`, `pkg/gvx/identity.go`, `pkg/gvx/user.go`, `pkg/gvx/boot_stdio.go`, `pkg/gvx/console.go`).
 9. `executeActiveKernel` starts the kernel, the watchdog, and the memory guard (`pkg/gvx/kernel_runner.go`, `pkg/gvx/resources.go`). It waits for the guest and then collects the exit status.
 
 ### 2.3 Teardown Order: `Close`
@@ -61,7 +61,7 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 1. The checkpoint files, the control server, the `rpcfs` mounts, the Unix forwards, and the control listeners.
 2. The NAT policy, the bandwidth shaper, the port forwarder, and the NAT forwarder.
 3. The WireGuard endpoint, the packet link, and the Netstack.
-4. The execution platform. If closing the platform fails, `Close` retains memory and mounts and returns the error.
+4. The execution platform. If closing the platform fails, `Close` flushes dirty `hostfs` metadata, retains memory and mounts, and returns the error.
 5. The shared-memory importer, the extension helpers, the workspaces, the volumes, and the EROFS layer handles.
 6. The image, the kernel memory files, and the debug log sink.
 
@@ -104,6 +104,8 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 - **Irreversible lockdown**: `hostlockdown.Apply` runs once per process. A later `New` or `Restore` in the same process fails when it needs a resource that the active lockdown denies.
 - **One-shot execution**: A `Sandbox` runs one guest. Start a new `Sandbox` to run the image again.
 - **Save barriers**: Host terminal input and stdin reads park during a checkpoint save. `QuiesceForSave` and `ResumeAfterSave` in `pkg/gvx/boot_stdio.go` and `pkg/gvx/stdin_pump.go` pause host input reads until the save completes.
+- **Guest TCP drain**: A checkpoint closes the guest end of every open `net.dial` tunnel and published TCP connection before the save. `GuestTCPDialer.Drain` in `pkg/netbackend/guest_tcp_dialer.go` then waits until no relay of these connections has a call in flight on the guest Netstack. The state encoder cannot save the channel waiter of such a call. When a Go caller's context ends first, such as at a deadline, `Checkpoint` fails with `ErrCheckpointNATTunnelActive` and restores the guest's prior pause state. A control checkpoint request carries no timeout, so only a client cancel or a control server stop ends its drain early.
+- **Published UDP sessions**: The drain skips published UDP ports. A checkpoint fails with `ErrCheckpointPublishedUDPActive` while a session is open, and restores the prior pause state of the guest. The session ends after `net.udp.idle_timeout` passes without a datagram. `TestCheckpointFailsWithIdlePublishedUDPSession` in `pkg/gvx/portforward_test.go` records this limit.
 
 ---
 
@@ -123,6 +125,7 @@ This table maps each file in `pkg/gvx` to its role.
 | `boot_net.go` | Root network namespace, default `/etc` files, NAT and WireGuard stacks, port forwarder pre-binding, and `--auto-publish`. |
 | `state_bridge.go` | Declarations of `ttyState`, `stdinPump`, `stdioDevice`, `stdioFD`, `guestNetnsCreator`, and `memoryFileChunks` with restore hooks. Context keys carry restore stdio, its collector, and the network-namespace hook. |
 | `boot_stdio.go` | `ttyState` methods: input translation, terminal ioctls, window size, kernel stdio setup, and checkpoint save barriers. Also defines `stdioFD` methods for guest standard-stream reads, writes, and ioctls. |
+| `console.go` | Registers the `/dev/console` (`5:1`) character device and creates its `/dev` nodes without following symlinks. |
 | `stdio_device.go` | Guest stdio device `Open`, creating file descriptions for standard streams. |
 | `stdin_pump.go` | `stdinPump` methods: host reads backing guest stdin and checkpoint save barriers. |
 | `tty_export.go`, `tty_darwin.go`, `tty_linux.go`, `tty_windows.go` | Host terminal detection, size, raw mode, and resize events. |
@@ -154,7 +157,7 @@ This table maps each file in `pkg/gvx` to its role.
 | `control_exec.go`, `control_fs.go`, `control_lifecycle.go`, `control_mount.go`, `control_net.go` | Control RPC handlers by group: `exec`, filesystem, lifecycle, mounts, and networking. |
 | `extension.go`, `extension_runner.go` | Extension SPI types, validation, `openExtensions`, `attachKernelExtensions`, and `closeWithExtensions`. |
 | `helper_proc_unix.go`, `helper_proc_windows.go` | `HelperProcess` for pre-lockdown extension host workers. |
-| `checkpoint.go`, `checkpoint_bundle_file.go` | `CheckpointOptions`, `CheckpointManifest` (versions 1 to 3), bundle file handles, `Checkpoint`, and `CheckpointStream`. |
+| `checkpoint.go`, `checkpoint_bundle_file.go`, `chunkfile.go` | `CheckpointOptions`, `CheckpointManifest` (versions 1 to 3), bundle file handles, chunked in-memory stream buffers, `Checkpoint`, and `CheckpointStream`. |
 | `restore.go` | `Restore`, manifest reading and validation, and restore platform selection. |
 | `system_info.go` | `ProbeSystemInfo`, the probe behind `rungvx system info`. |
 | `gvx_state_autogen.go` | Generated `pkg/state` methods for savable `gvx` types; regenerate with `./scripts/gostateify.sh`. |

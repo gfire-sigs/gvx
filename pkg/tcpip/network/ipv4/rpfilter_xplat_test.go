@@ -15,6 +15,7 @@
 package ipv4_test
 
 import (
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/buffer"
@@ -63,13 +64,13 @@ func newRPHost(t *testing.T) *rpHost {
 		if err := h.s.CreateNIC(id, h.eps[id]); err != nil {
 			t.Fatalf("CreateNIC(%d): %v", id, err)
 		}
-		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: 24}}
+		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(addr, 24)}
 		if err := h.s.AddProtocolAddress(id, pa, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d): %v", id, err)
 		}
 	}
 	subnet := func(a, b, c byte, prefix int) tcpip.Subnet {
-		return tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{a, b, c, 0}), PrefixLen: prefix}.Subnet()
+		return netip.PrefixFrom(tcpip.AddrFrom4([4]byte{a, b, c, 0}), prefix).Masked()
 	}
 	h.s.SetRouteTable([]tcpip.Route{
 		{Destination: subnet(10, 0, 1, 24), NIC: 1},

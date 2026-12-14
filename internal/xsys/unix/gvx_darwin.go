@@ -106,6 +106,9 @@ const (
 	UTIME_NOW             = -1
 	UTIME_OMIT            = -2
 
+	EXT4_SUPER_MAGIC = 0xef53
+	XFS_SUPER_MAGIC  = 0x58465342
+
 	POLLRDHUP = 0x2000
 
 	EPOLLIN      = 0x1
@@ -121,6 +124,12 @@ const (
 	EPOLL_CTL_DEL = 2
 	EPOLL_CTL_MOD = 3
 	EPOLL_CLOEXEC = 0x80000
+
+	MFD_ALLOW_SEALING = 0x2
+	F_ADD_SEALS       = 0x409
+	F_GET_SEALS       = 0x40a
+	F_SEAL_SEAL       = 0x1
+	F_SEAL_SHRINK     = 0x2
 
 	SO_DOMAIN       = 39
 	SO_PASSCRED     = 16

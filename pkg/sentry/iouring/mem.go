@@ -16,6 +16,8 @@ package iouring
 
 import (
 	"fmt"
+	"math"
+	"os"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
@@ -33,6 +35,35 @@ const (
 	cqeByteSize   = 16
 	sqIdxByteSize = 4
 )
+
+// hostAllocAlign returns the host page size when it is a power-of-two multiple
+// of hostarch.PageSize, so shared io_uring MemoryFile regions map directly on
+// 16 KiB hosts instead of falling back to read-only composite copies.
+func hostAllocAlign() uint64 {
+	hp := uint64(os.Getpagesize())
+	pageSize := uint64(hostarch.PageSize)
+	if hp < pageSize || hp&(hp-1) != 0 {
+		return pageSize
+	}
+	return hp
+}
+
+// allocateHostAligned allocates a contiguous MemoryFile range of at least
+// minBytes, rounded up and aligned to hostAllocAlign().
+func allocateHostAligned(mf *pgalloc.MemoryFile, minBytes uint64, opts pgalloc.AllocOpts) (memmap.FileRange, error) {
+	align := hostAllocAlign()
+	if minBytes == 0 {
+		minBytes = align
+	}
+	if minBytes > math.MaxUint64-(align-1) {
+		return memmap.FileRange{}, linuxerr.EOVERFLOW
+	}
+	size := (minBytes + align - 1) &^ (align - 1)
+	if align <= uint64(hostarch.PageSize) {
+		return mf.Allocate(size, opts)
+	}
+	return mf.AllocateAligned(size, align, opts)
+}
 
 type hostWriteNoter interface {
 	NoteHostWrite(fr memmap.FileRange)

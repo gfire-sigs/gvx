@@ -71,14 +71,14 @@ const (
 	minRanShare = 0.75
 	maxRanShare = 1.2
 
-	// startLimit is the time that a busy-loop child has to report its first
-	// loop count after it started.
+	// startLimit is the startup deadline for a busy-loop child or static loop
+	// ELF to show CPU progress.
 	startLimit = 30 * time.Second
 
 	// resumeLimit bounds how long a released task may take to accumulate resumeCPU.
 	// A task still throttled at 1 ms/s uses at most ~5 ms across 5 seconds.
 	resumeLimit = 5 * time.Second
-	// resumeCPU is the CPU time that proves the task was unthrottled.
+	// resumeCPU is the CPU usage threshold that proves a task runs actively.
 	resumeCPU = 30 * time.Millisecond
 )
 
@@ -783,6 +783,11 @@ func checkHierarchicalUsage() error {
 				}
 				spinners = append(spinners, s)
 			}
+			for _, s := range spinners {
+				if err := s.waitProgress(startLimit); err != nil {
+					return err
+				}
+			}
 			time.Sleep(2 * time.Second)
 			var sum uint64
 			for _, d := range dirs {
@@ -820,6 +825,10 @@ func checkRemovedChildUsage() error {
 		err := withCgroup(childDir, func() error {
 			s, err := startSpinner(childDir)
 			if err != nil {
+				return err
+			}
+			if err := s.waitProgress(startLimit); err != nil {
+				s.stop()
 				return err
 			}
 			time.Sleep(time.Second)
@@ -953,6 +962,7 @@ func startLoop(dir string) (*exec.Cmd, error) {
 	}
 	if err := moveTo(dir, cmd.Process.Pid); err != nil {
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return nil, err
 	}
 	return cmd, nil
@@ -969,6 +979,9 @@ func runLoop(dir string, d time.Duration) (window, error) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	}()
+	if err := waitCPU(dir, resumeCPU, startLimit); err != nil {
+		return window{}, err
+	}
 	time.Sleep(settle)
 	return measure(dir, nil, d)
 }

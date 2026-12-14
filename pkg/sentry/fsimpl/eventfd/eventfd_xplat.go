@@ -21,6 +21,15 @@ import (
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
+// IsHostBacked reports whether efd is backed by a host eventfd descriptor.
+//
+// +checklocksexclude:efd.mu
+func (efd *EventFileDescription) IsHostBacked() bool {
+	efd.mu.Lock()
+	defer efd.mu.Unlock()
+	return efd.hostfd >= 0
+}
+
 // SignalWithMask adds val to the eventfd counter and notifies waiters with
 // waiter.ReadableEvents | extraMask. Callers such as io_uring pass a wake-key
 // bit (analogous to Linux EPOLL_URING_WAKE) so listeners distinguish wakes
@@ -36,7 +45,13 @@ func (efd *EventFileDescription) SignalWithMask(val uint64, extraMask waiter.Eve
 	efd.mu.Lock()
 	if fd := efd.hostfd; fd >= 0 {
 		efd.mu.Unlock()
-		return hostWrite(fd, val)
+		if err := hostWrite(fd, val); err != nil {
+			return err
+		}
+		if extraMask != 0 {
+			efd.queue.Notify(waiter.ReadableEvents | extraMask)
+		}
+		return nil
 	}
 
 	if val > math.MaxUint64-1-efd.val {

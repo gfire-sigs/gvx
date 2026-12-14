@@ -15,6 +15,8 @@
 package hostfs
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 
 	"z.gfire.dev/gvx/pkg/context"
@@ -23,48 +25,198 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 )
 
-// setSource records the dentry that AddMapping can open a handle through.
-func (c *fileData) setSource(d *dentry) {
-	c.MapsMu.Lock()
-	c.DataMu.Lock()
-	if c.src == nil || c.Mappings.IsEmpty() {
-		c.src = d
-	}
-	c.DataMu.Unlock()
-	c.MapsMu.Unlock()
+type openTargetKind uint8
+
+const (
+	openTargetNone openTargetKind = iota
+	openTargetPath
+	openTargetTmp
+	openTargetSavedTmp
+)
+
+type hostOpenTarget struct {
+	kind openTargetKind
+	rel  string
 }
 
-func (c *fileData) source() *dentry {
-	c.DataMu.Lock()
-	defer c.DataMu.Unlock()
-	return c.src
+// openTarget resolves a live workspace path for i under fs.ancestryMu. It
+// returns only a path string so callers never hold an unpinned dentry or
+// acquire fs.mu.
+func (i *inode) openTarget(preferred *dentry) hostOpenTarget {
+	i.fs.ancestryMu.RLock()
+	defer i.fs.ancestryMu.RUnlock()
+	if i.unlinked.Load() {
+		if t := i.tmp; t != nil && t.named() {
+			return hostOpenTarget{
+				kind: openTargetTmp,
+				rel:  joinRelPath(t.parent.relPath, t.leaf),
+			}
+		}
+		if i.savedTmpRel != "" {
+			return hostOpenTarget{
+				kind: openTargetSavedTmp,
+				rel:  i.savedTmpRel,
+			}
+		}
+		return hostOpenTarget{kind: openTargetNone}
+	}
+	if preferred != nil && !preferred.dead {
+		return hostOpenTarget{kind: openTargetPath, rel: preferred.relPath}
+	}
+	for _, d := range i.dentries {
+		if !d.dead {
+			return hostOpenTarget{kind: openTargetPath, rel: d.relPath}
+		}
+	}
+	return hostOpenTarget{kind: openTargetNone}
+}
+
+// openHostTarget opens the host backing file of i using flags without taking
+// fs.mu. When no path exists, it returns missingErr directly.
+func (i *inode) openHostTarget(preferred *dentry, flags int, missingErr error) (*hostHandle, error) {
+	ws := i.fs.ws
+	if ws.single != "" {
+		// Resolve the bound file by name so host editor replacements take effect.
+		return ws.openSingle(flags)
+	}
+	target := i.openTarget(preferred)
+	for range 4 {
+		switch target.kind {
+		case openTargetTmp, openTargetSavedTmp:
+			h, err := ws.openEphemeralHandle(target.rel, flags)
+			if err == nil {
+				return h, nil
+			}
+			if target.kind == openTargetTmp && errors.Is(err, fs.ErrNotExist) {
+				if next := i.openTarget(preferred); next != target {
+					target = next
+					continue
+				}
+			}
+			return nil, err
+		case openTargetPath:
+			h, err := ws.openHandleWithAttr(target.rel, i.snapshot(), flags)
+			if err == nil {
+				return h, nil
+			}
+			i.invalidateMeta()
+			h, err = ws.openHandle(target.rel, flags)
+			if err == nil {
+				return h, nil
+			}
+			if errors.Is(err, fs.ErrNotExist) {
+				if next := i.openTarget(preferred); next != target {
+					target = next
+					continue
+				}
+			}
+			return nil, err
+		default:
+			return nil, missingErr
+		}
+	}
+	return nil, missingErr
+}
+
+// borrowOpenFDHandle returns an extra reference to a live host handle from a
+// tracked open regularFD of i that satisfies writable. Callers must not hold
+// MapsMu or DataMu; fs.openFDsMu is a leaf lock.
+func (i *inode) borrowOpenFDHandle(writable bool, wantID hostID, matchID bool) (*hostHandle, hostID) {
+	fsys := i.fs
+	var candidates []*hostHandle
+	fsys.openFDsMu.Lock()
+	for fd := range fsys.openFDs {
+		if fd.dentry.inode != i {
+			continue
+		}
+		if writable {
+			if fd.hostFlags != os.O_RDWR {
+				continue
+			}
+		} else if fd.hostFlags != os.O_RDONLY && fd.hostFlags != os.O_RDWR {
+			continue
+		}
+		if h := fd.hostHandle(); h != nil {
+			h.incRef()
+			candidates = append(candidates, h)
+		}
+	}
+	fsys.openFDsMu.Unlock()
+
+	var picked *hostHandle
+	var pickedID hostID
+	for _, h := range candidates {
+		if picked == nil {
+			if info, err := h.fstat(fsys.ws.host); err == nil && info.kind == hostKindRegular && (!matchID || info.id == wantID) {
+				picked = h
+				pickedID = info.id
+				continue
+			}
+		}
+		_ = h.decRef()
+	}
+	return picked, pickedID
 }
 
 // AddMapping implements memmap.Mappable.AddMapping. It shadows the method of
 // the embedded cache.
 //
-// WHY: The overlay filesystem keeps the Mappable of a layer file after the
-// first mmap. For every later mmap it calls AddMapping and skips
-// ConfigureMMap, so nothing reserves a handle. The last unmap of the file
-// drops the handle, so a later mapping would have no backend and each page
-// fault of the program would fail. A program that starts twice from a hostfs
-// layer, such as a container binary, then ends with SIGBUS or EFAULT. This
-// method opens a handle when none exists.
+// WHY: Overlay and mm.Fork call AddMapping without ConfigureMMap, and a racing
+// RemoveMapping can drop the last handle first. This method checks and inserts
+// the mapping atomically under MapsMu and DataMu so live mappings always have
+// a handle. Dentry lifetime belongs to MappingIdentity and overlay references,
+// not per-VMA refcounts, because mm splits and merges VMAs independently.
 func (c *fileData) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
-	if err := c.ensureHandle(writable); err != nil {
-		return err
-	}
-	src := c.source()
-	if src != nil {
-		src.IncRef()
-	}
-	if err := c.Cache.AddMapping(ctx, ms, ar, offset, writable); err != nil {
-		if src != nil {
-			src.DecRef(ctx)
+	var opened *hostHandle
+	var openedID hostID
+	defer func() {
+		if opened != nil {
+			_ = opened.decRef()
 		}
-		return err
+	}()
+
+	for {
+		c.MapsMu.Lock()
+		c.DataMu.Lock()
+		var pendingErr error
+		if opened != nil {
+			if c.ino.fs.ws.SingleFile() && c.mh != nil && openedID != c.mhID {
+				c.DataMu.Unlock()
+				c.MapsMu.Unlock()
+				return linuxerr.ENODEV
+			}
+			if err := c.attachLocked(opened, writable); err != nil {
+				c.DataMu.Unlock()
+				c.MapsMu.Unlock()
+				return translateHostError(err)
+			}
+			_ = opened.decRef()
+			opened = nil
+			openedID = hostID{}
+		} else {
+			pendingErr = c.restorePendingLocked(writable)
+		}
+		if c.mh != nil && (!writable || c.mhWritable) {
+			c.AddMappingLocked(ms, ar, offset, writable)
+			c.DataMu.Unlock()
+			c.MapsMu.Unlock()
+			return nil
+		}
+		hasMH := c.mh != nil
+		mhID := c.mhID
+		c.DataMu.Unlock()
+		c.MapsMu.Unlock()
+
+		h, id, err := c.openMappingHandle(writable, hasMH, mhID)
+		if err != nil {
+			if pendingErr != nil {
+				return translateHostError(pendingErr)
+			}
+			return err
+		}
+		opened = h
+		openedID = id
 	}
-	return nil
 }
 
 // CopyMapping implements memmap.Mappable.CopyMapping.
@@ -72,50 +224,53 @@ func (c *fileData) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcA
 	return c.AddMapping(ctx, ms, dstAR, offset, writable)
 }
 
-// RemoveMapping implements memmap.Mappable.RemoveMapping.
-func (c *fileData) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
-	c.Cache.RemoveMapping(ctx, ms, ar, offset, writable)
-	if src := c.source(); src != nil {
-		src.DecRef(ctx)
-	}
-}
+var errNoMappingTarget = errors.New("hostfs: no live path for mapping reopen")
 
-// ensureHandle reserves a handle for the AddMapping call when the file data
-// has no handle with the access that the mapping needs. A ConfigureMMap call
-// that ran before AddMapping has already reserved one, and this method then
-// does nothing.
-//
-// The method opens the handle before it takes DataMu, because the lock order
-// puts Workspace.mu first. A race with another mapping is safe: reserveHandle
-// keeps the better handle.
-func (c *fileData) ensureHandle(writable bool) error {
-	c.DataMu.Lock()
-	haveWritable := c.mhWritable || (c.pending != nil && c.pendingWritable)
-	needed := (c.mh == nil && c.pending == nil) || (writable && !haveWritable)
-	src := c.src
-	c.DataMu.Unlock()
-	if !needed || src == nil {
-		return nil
-	}
+// openMappingHandle opens a fresh host handle outside MapsMu and DataMu.
+// Callers may hold mm.mappingMu or overlay mapsMu, so Workspace.mu must never
+// acquire mm.mappingMu, mm.activeMu, fileData.MapsMu, or vfs.mountMu.
+func (c *fileData) openMappingHandle(writable, hasMH bool, mhID hostID) (*hostHandle, hostID, error) {
 	flags := os.O_RDONLY
 	if writable {
 		flags = os.O_RDWR
 	}
-	h, err := src.openHost(flags)
-	if err != nil {
-		return translateHostError(err)
+	ws := c.ino.fs.ws
+	single := ws.SingleFile()
+	_, wantID := c.ino.identity()
+
+	h, err := c.ino.openHostTarget(nil, flags, errNoMappingTarget)
+	if err == nil {
+		info, statErr := h.fstat(ws.host)
+		if statErr == nil && info.kind == hostKindRegular {
+			if single {
+				if !hasMH || info.id == mhID {
+					return h, info.id, nil
+				}
+			} else if info.id == wantID {
+				return h, info.id, nil
+			}
+		}
+		_ = h.decRef()
+		if statErr != nil {
+			err = statErr
+		} else {
+			err = errNoMappingTarget
+		}
 	}
-	defer func() { _ = h.decRef() }()
-	// The path of the dentry can name another file now, for example after a
-	// host process replaced the file. A mapping of another file would show
-	// wrong bytes.
-	info, err := h.fstat(c.ino.fs.ws.host)
-	if err != nil {
-		return translateHostError(err)
+
+	// Fall back to a live tracked regularFD when the path was unlinked,
+	// chmodded, or replaced while ConfigureMMap raced with RemoveMapping.
+	matchID := !single || hasMH
+	targetID := wantID
+	if single {
+		targetID = mhID
 	}
-	if info.id != c.ino.id {
-		return linuxerr.ENODEV
+	if borrowed, borrowedID := c.ino.borrowOpenFDHandle(writable, targetID, matchID); borrowed != nil {
+		return borrowed, borrowedID, nil
 	}
-	c.reserveHandle(h, writable)
-	return nil
+
+	if errors.Is(err, errNoMappingTarget) {
+		return nil, hostID{}, linuxerr.ENODEV
+	}
+	return nil, hostID{}, translateHostError(err)
 }

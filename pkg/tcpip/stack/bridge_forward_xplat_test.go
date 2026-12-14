@@ -17,6 +17,7 @@ package stack_test
 import (
 	"bytes"
 	stdcontext "context"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -140,7 +141,7 @@ func newTestBridge(t *testing.T) *testBridge {
 	}
 	addr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: bridgeIP.WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(bridgeIP, 32),
 	}
 	if err := s.AddProtocolAddress(bridgeNICID, addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %s", err)
@@ -790,5 +791,214 @@ func TestBridgeCoordinatorLifecycle(t *testing.T) {
 	}
 	if b.stack.NICInfo()[11].Stats.Rx.Packets.Value() <= beforeRx {
 		t.Fatal("port 11 did not receive packet on its own NIC after bridge removal")
+	}
+}
+
+// TestBridgeConcurrentDetachStress drives frame delivery alongside bridge
+// removal, port re-enslavement, port removal, cross-stack moves, and flag
+// toggles under -race. It verifies that lockless Attach(nil) never clobbers a
+// port's dispatcher or races on Primary.
+func TestBridgeConcurrentDetachStress(t *testing.T) {
+	const (
+		br1ID      = tcpip.NICID(1)
+		br2ID      = tcpip.NICID(2)
+		br2ProbeID = tcpip.NICID(3)
+		portBase   = tcpip.NICID(10)
+		numPorts   = 4
+	)
+
+	for iter := range 20 {
+		s := stack.New(stack.Options{
+			NetworkProtocols: []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+			Clock:            faketime.NewManualClock(),
+		})
+		peer := stack.New(stack.Options{
+			NetworkProtocols: []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+			Clock:            faketime.NewManualClock(),
+		})
+		if err := s.CreateNIC(br1ID, stack.NewBridgeEndpoint(1500)); err != nil {
+			t.Fatalf("iter %d CreateNIC(br1): %s", iter, err)
+		}
+		if err := s.CreateNIC(br2ID, stack.NewBridgeEndpoint(1500)); err != nil {
+			t.Fatalf("iter %d CreateNIC(br2): %s", iter, err)
+		}
+		// Attach a static probe port to br2 so post-detach frame delivery on
+		// port 0 proves br1.Attach(nil) did not clobber port 0's br2 dispatcher.
+		probeNear, probeFar := veth.NewPair(1500, 64)
+		if err := s.CreateNIC(br2ProbeID, ethernet.New(probeNear)); err != nil {
+			t.Fatalf("iter %d CreateNIC(br2Probe): %s", iter, err)
+		}
+		if err := s.SetNICCoordinator(br2ProbeID, br2ID); err != nil {
+			t.Fatalf("iter %d SetNICCoordinator(br2Probe): %s", iter, err)
+		}
+		probeHost := &bridgeHost{
+			end:    probeFar,
+			mac:    tcpip.LinkAddress([]byte{0x02, 0x00, 0x00, 0xff, byte(iter), 0x01}),
+			frames: make(chan []byte, 256),
+		}
+		probeFar.Attach(probeHost)
+
+		hosts := make([]*bridgeHost, numPorts)
+		for i := range numPorts {
+			near, far := veth.NewPair(1500, 64)
+			id := portBase + tcpip.NICID(i)
+			if err := s.CreateNIC(id, ethernet.New(near)); err != nil {
+				t.Fatalf("iter %d CreateNIC(port %d): %s", iter, id, err)
+			}
+			if err := s.SetNICCoordinator(id, br1ID); err != nil {
+				t.Fatalf("iter %d SetNICCoordinator(port %d): %s", iter, id, err)
+			}
+			h := &bridgeHost{
+				end:    far,
+				mac:    tcpip.LinkAddress([]byte{0x02, 0x00, 0x00, 0x00, byte(iter), byte(i + 1)}),
+				frames: make(chan []byte, 256),
+			}
+			far.Attach(h)
+			hosts[i] = h
+		}
+
+		start := make(chan struct{})
+		var (
+			wg        sync.WaitGroup
+			movedID   tcpip.NICID
+			movedToP2 bool
+		)
+
+		// Traffic senders drive DeliverNetworkPacket concurrently with detachment.
+		for i := range numPorts {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				for j := range 16 {
+					dst := header.EthernetBroadcastAddress
+					if j%2 == 1 {
+						dst = hosts[(idx+1)%numPorts].mac
+					}
+					hosts[idx].send(hosts[idx].mac, dst, "stress")
+				}
+			}(i)
+		}
+
+		// Concurrent bridge removal.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = s.RemoveNIC(br1ID)
+		}()
+
+		// Concurrent re-enslavement of port 0 to br2.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 8 {
+				_, _ = s.EnsureNICCoordinator(portBase, br2ID)
+				_, _ = s.SetBridgePortFlags(portBase, true, true, true, true)
+			}
+		}()
+
+		// Concurrent removal of port 1.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = s.RemoveNIC(portBase + 1)
+		}()
+
+		// Concurrent cross-stack move of port 2.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if id, err := s.SetNICStackWithName(portBase+2, peer, "moved0"); err == nil {
+				movedID = id
+				movedToP2 = true
+			}
+		}()
+
+		// Concurrent flag toggles and clear on port 3.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 8 {
+				_, _ = s.SetBridgePortFlags(portBase+3, true, true, false, false)
+				_, _ = s.ClearNICCoordinator(portBase + 3)
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+
+		// Post-conditions: br1 and port 1 must be gone, and no surviving NIC
+		// may still reference br1.
+		if _, ok := s.SingleNICInfo(br1ID); ok {
+			t.Fatalf("iter %d: br1 still exists after RemoveNIC", iter)
+		}
+		if _, ok := s.SingleNICInfo(portBase + 1); ok {
+			t.Fatalf("iter %d: port 1 still exists after RemoveNIC", iter)
+		}
+		for nicID := range s.NICInfo() {
+			if coord, ok := s.GetNICCoordinatorID(nicID); ok && coord == br1ID {
+				t.Fatalf("iter %d: NIC %d still references removed br1", iter, nicID)
+			}
+		}
+
+		// If port 0 re-enslaved to br2, clear isolation and verify frames still
+		// forward through br2 to probeHost (proves br1.Attach(nil) did not
+		// clobber port 0's br2 dispatcher).
+		if coord, ok := s.GetNICCoordinatorID(portBase); ok && coord == br2ID {
+			if _, err := s.SetBridgePortFlags(portBase, true, false, false, false); err != nil {
+				t.Fatalf("iter %d: clear isolation on port 0: %s", iter, err)
+			}
+			_ = probeHost.received()
+			hosts[0].send(hosts[0].mac, header.EthernetBroadcastAddress, "br2-alive")
+			deadline := time.Now().Add(2 * time.Second)
+			found := false
+			for !found && time.Now().Before(deadline) {
+				for _, payload := range probeHost.received() {
+					if payload == "br2-alive" {
+						found = true
+						break
+					}
+				}
+				if !found {
+					time.Sleep(2 * time.Millisecond)
+				}
+			}
+			if !found {
+				t.Fatalf("iter %d: port 0 enslaved to br2 failed to forward frame after br1 removal", iter)
+			}
+		}
+
+		// If port 2 moved to peer, verify frames sent into hosts[2] reach peer's
+		// NIC dispatcher rather than being clobbered by br1.Attach(nil).
+		if movedToP2 {
+			info, ok := peer.SingleNICInfo(movedID)
+			if !ok {
+				t.Fatalf("iter %d: moved NIC %d missing from peer", iter, movedID)
+			}
+			beforeRx := info.Stats.Rx.Packets.Value()
+			hosts[2].send(hosts[2].mac, info.LinkAddress, "peer-alive")
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if cur, ok := peer.SingleNICInfo(movedID); ok && cur.Stats.Rx.Packets.Value() > beforeRx {
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			if cur, ok := peer.SingleNICInfo(movedID); !ok || cur.Stats.Rx.Packets.Value() <= beforeRx {
+				t.Fatalf("iter %d: moved port 2 did not deliver packet into peer after br1 removal", iter)
+			}
+		}
+
+		probeHost.end.Close()
+		for _, h := range hosts {
+			h.end.Close()
+		}
+		s.Destroy()
+		peer.Destroy()
 	}
 }

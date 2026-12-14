@@ -22,9 +22,12 @@
 //
 // Usage:
 //
-//	eintrprobe checks [signals]   block in each call, send the given number of
-//	                              signals (default 100) to the blocked thread,
-//	                              release the call, then print DONE
+//	eintrprobe checks [signals]         block in each call, send the given number
+//	                                    of signals (default 100) to the blocked
+//	                                    thread, release the call, then print DONE
+//	eintrprobe futex-wake-race [rounds] stress FUTEX_WAIT_BITSET, FUTEX_WAIT, and
+//	                                    FUTEX_LOCK_PI against concurrent SIGURG
+//	                                    and wakeups, then print DONE
 package main
 
 import (
@@ -35,6 +38,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -81,15 +85,23 @@ type signalSource struct {
 }
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] != "checks" {
-		fmt.Fprintln(os.Stderr, "usage: eintrprobe checks [signals]")
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: eintrprobe <checks|futex-wake-race> [count]")
+		os.Exit(2)
+	}
+	mode := os.Args[1]
+	if mode != "checks" && mode != "futex-wake-race" {
+		fmt.Fprintln(os.Stderr, "usage: eintrprobe <checks|futex-wake-race> [count]")
 		os.Exit(2)
 	}
 	count := defaultSignals
+	if mode == "futex-wake-race" {
+		count = 40
+	}
 	if len(os.Args) > 2 {
 		n, err := strconv.Atoi(os.Args[2])
 		if err != nil || n < 1 {
-			fmt.Fprintln(os.Stderr, "invalid signal count", os.Args[2])
+			fmt.Fprintln(os.Stderr, "invalid count", os.Args[2])
 			os.Exit(2)
 		}
 		count = n
@@ -99,11 +111,442 @@ func main() {
 		fmt.Println("FAIL watchdog: the checks did not finish in time")
 		os.Exit(1)
 	}()
-	ok := runChecks(count)
+	var ok bool
+	if mode == "futex-wake-race" {
+		ok = report("futex-wake-race", runFutexWakeRace(count))
+	} else {
+		ok = runChecks(count)
+	}
 	fmt.Println("DONE")
 	if !ok {
 		os.Exit(1)
 	}
+}
+
+// runFutexWakeRace stresses FUTEX_WAIT_BITSET, FUTEX_WAIT, and FUTEX_LOCK_PI
+// against concurrent wakeups and SA_RESTART SIGURG delivery. Every counted wake
+// or PI transfer must complete cleanly across syscall interruption.
+func runFutexWakeRace(rounds int) error {
+	fmt.Println("START futex-wake-race")
+	if err := runFutexWaitWakeRace(rounds, futexModeBitset); err != nil {
+		return fmt.Errorf("bitset: %w", err)
+	}
+	if err := runFutexWaitWakeRace(rounds, futexModeWaitForever); err != nil {
+		return fmt.Errorf("wait-forever: %w", err)
+	}
+	if err := runFutexWaitWakeRace(rounds, futexModeWaitRelative); err != nil {
+		return fmt.Errorf("wait-relative: %w", err)
+	}
+	if err := runFutexLockPIRace(rounds); err != nil {
+		return fmt.Errorf("lock-pi: %w", err)
+	}
+	return nil
+}
+
+type futexWaitMode int
+
+const (
+	futexModeBitset futexWaitMode = iota
+	futexModeWaitForever
+	futexModeWaitRelative
+)
+
+func runFutexWaitWakeRace(rounds int, mode futexWaitMode) error {
+	const (
+		futexWaitPrivate       = 0 | 128
+		futexWakePrivate       = 1 | 128
+		futexWaitBitsetPrivate = 9 | 128
+		futexWakeBitsetPrivate = 10 | 128
+		bitsetMask             = 0xdeadbeef
+	)
+	pid := os.Getpid()
+	var word uint32
+	var stop atomic.Bool
+	var burstActive atomic.Bool
+	var signalsSent atomic.Int64
+	var sigErr atomic.Value
+
+	tidCh := make(chan int, 1)
+	nextRound := make(chan struct{}, 1)
+	wokeCh := make(chan error, 1)
+	waiterDone := make(chan struct{})
+
+	go func() {
+		defer close(waiterDone)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		tidCh <- unix.Gettid()
+		relTimeout := unix.Timespec{Sec: 10}
+		for range rounds {
+			if _, ok := <-nextRound; !ok {
+				return
+			}
+			for {
+				var errno syscall.Errno
+				switch mode {
+				case futexModeWaitRelative:
+					_, _, errno = syscall.Syscall6(
+						syscall.SYS_FUTEX,
+						uintptr(unsafe.Pointer(&word)),
+						futexWaitPrivate,
+						0,
+						uintptr(unsafe.Pointer(&relTimeout)),
+						0,
+						0,
+					)
+					if errno == syscall.EINTR {
+						continue
+					}
+				case futexModeWaitForever:
+					_, _, errno = syscall.Syscall6(
+						syscall.SYS_FUTEX,
+						uintptr(unsafe.Pointer(&word)),
+						futexWaitPrivate,
+						0,
+						0,
+						0,
+						0,
+					)
+				default:
+					_, _, errno = syscall.Syscall6(
+						syscall.SYS_FUTEX,
+						uintptr(unsafe.Pointer(&word)),
+						futexWaitBitsetPrivate,
+						0,
+						0,
+						0,
+						bitsetMask,
+					)
+				}
+				if errno != 0 {
+					wokeCh <- fmt.Errorf("wait errno=%v", errno)
+					return
+				}
+				wokeCh <- nil
+				break
+			}
+		}
+	}()
+
+	waiterTID := <-tidCh
+	sigReady := make(chan struct{})
+	var sigWG sync.WaitGroup
+	sigWG.Add(1)
+	go func() {
+		defer sigWG.Done()
+		close(sigReady)
+		for !stop.Load() {
+			if !burstActive.Load() {
+				time.Sleep(100 * time.Microsecond)
+				continue
+			}
+			if err := unix.Tgkill(pid, waiterTID, unix.SIGURG); err != nil {
+				sigErr.CompareAndSwap(nil, err)
+				return
+			}
+			signalsSent.Add(1)
+			time.Sleep(200 * time.Microsecond)
+		}
+	}()
+	<-sigReady
+
+	wakeOnce := func() (uintptr, syscall.Errno) {
+		if mode != futexModeBitset {
+			n, _, errno := syscall.Syscall6(
+				syscall.SYS_FUTEX,
+				uintptr(unsafe.Pointer(&word)),
+				futexWakePrivate,
+				1,
+				0,
+				0,
+				0,
+			)
+			return n, errno
+		}
+		n, _, errno := syscall.Syscall6(
+			syscall.SYS_FUTEX,
+			uintptr(unsafe.Pointer(&word)),
+			futexWakeBitsetPrivate,
+			1,
+			0,
+			0,
+			bitsetMask,
+		)
+		return n, errno
+	}
+
+	defer func() {
+		burstActive.Store(false)
+		stop.Store(true)
+		sigWG.Wait()
+		atomic.StoreUint32(&word, 1)
+		close(nextRound)
+		stopAt := time.Now().Add(2 * time.Second)
+		for time.Now().Before(stopAt) {
+			_, _ = wakeOnce()
+			select {
+			case <-waiterDone:
+				return
+			default:
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	for i := range rounds {
+		nextRound <- struct{}{}
+		burstActive.Store(true)
+		wakeDeadline := time.Now().Add(enterWait)
+		for spins := 0; ; spins++ {
+			select {
+			case err := <-wokeCh:
+				burstActive.Store(false)
+				if err != nil {
+					return fmt.Errorf("round %d: waiter exited early: %w", i, err)
+				}
+				return fmt.Errorf("round %d: waiter returned before wake", i)
+			default:
+			}
+			if errVal := sigErr.Load(); errVal != nil {
+				burstActive.Store(false)
+				return fmt.Errorf("round %d: tgkill: %v", i, errVal)
+			}
+			// Alternate direct pre-wake SIGURG to target the Block/WaitComplete
+			// race window without starving wakeOnce on slower trap backends.
+			if spins%2 == 0 {
+				if err := unix.Tgkill(pid, waiterTID, unix.SIGURG); err != nil {
+					burstActive.Store(false)
+					return fmt.Errorf("round %d: tgkill: %w", i, err)
+				}
+				signalsSent.Add(1)
+			}
+			n, errno := wakeOnce()
+			if errno != 0 {
+				burstActive.Store(false)
+				return fmt.Errorf("round %d: wake errno=%v", i, errno)
+			}
+			if n >= 1 {
+				break
+			}
+			if time.Now().After(wakeDeadline) {
+				burstActive.Store(false)
+				return fmt.Errorf("round %d: waiter never entered futex wait", i)
+			}
+			if spins < 8 {
+				runtime.Gosched()
+			} else {
+				time.Sleep(100 * time.Microsecond)
+			}
+		}
+		select {
+		case err := <-wokeCh:
+			burstActive.Store(false)
+			if err != nil {
+				return fmt.Errorf("round %d: %w", i, err)
+			}
+		case <-time.After(releaseWait):
+			burstActive.Store(false)
+			return fmt.Errorf("round %d: lost futex wakeup under SIGURG", i)
+		}
+	}
+	if errVal := sigErr.Load(); errVal != nil {
+		return fmt.Errorf("tgkill: %v", errVal)
+	}
+	if signalsSent.Load() == 0 {
+		return errors.New("no SIGURG signals were delivered")
+	}
+	return nil
+}
+
+func runFutexLockPIRace(rounds int) error {
+	const (
+		futexLockPIPrivate   = 6 | 128
+		futexUnlockPIPrivate = 7 | 128
+		futexWaitersBit      = 0x80000000
+		futexTIDMask         = 0x3fffffff
+	)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	pid := os.Getpid()
+	ownerTID := uint32(unix.Gettid())
+	var piWord uint32
+	var stop atomic.Bool
+	var burstActive atomic.Bool
+	var signalsSent atomic.Int64
+	var sigErr atomic.Value
+
+	tidCh := make(chan int, 1)
+	nextRound := make(chan struct{}, 1)
+	acquiredCh := make(chan error, 1)
+	waiterDone := make(chan struct{})
+
+	go func() {
+		defer close(waiterDone)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		wtid := unix.Gettid()
+		tidCh <- wtid
+		for range rounds {
+			if _, ok := <-nextRound; !ok {
+				return
+			}
+			_, _, errno := syscall.Syscall6(
+				syscall.SYS_FUTEX,
+				uintptr(unsafe.Pointer(&piWord)),
+				futexLockPIPrivate,
+				0,
+				0,
+				0,
+				0,
+			)
+			if errno != 0 {
+				acquiredCh <- fmt.Errorf("FUTEX_LOCK_PI errno=%v", errno)
+				return
+			}
+			if got := atomic.LoadUint32(&piWord) & futexTIDMask; got != uint32(wtid) {
+				acquiredCh <- fmt.Errorf("FUTEX_LOCK_PI owner=%d want %d", got, wtid)
+				return
+			}
+			_, _, errno = syscall.Syscall6(
+				syscall.SYS_FUTEX,
+				uintptr(unsafe.Pointer(&piWord)),
+				futexUnlockPIPrivate,
+				0,
+				0,
+				0,
+				0,
+			)
+			if errno != 0 {
+				acquiredCh <- fmt.Errorf("waiter FUTEX_UNLOCK_PI errno=%v", errno)
+				return
+			}
+			acquiredCh <- nil
+		}
+	}()
+
+	waiterTID := <-tidCh
+	sigReady := make(chan struct{})
+	var sigWG sync.WaitGroup
+	sigWG.Add(1)
+	go func() {
+		defer sigWG.Done()
+		close(sigReady)
+		for !stop.Load() {
+			if !burstActive.Load() {
+				time.Sleep(100 * time.Microsecond)
+				continue
+			}
+			if err := unix.Tgkill(pid, waiterTID, unix.SIGURG); err != nil {
+				sigErr.CompareAndSwap(nil, err)
+				return
+			}
+			signalsSent.Add(1)
+			time.Sleep(200 * time.Microsecond)
+		}
+	}()
+	<-sigReady
+
+	defer func() {
+		burstActive.Store(false)
+		stop.Store(true)
+		sigWG.Wait()
+		close(nextRound)
+		stopAt := time.Now().Add(2 * time.Second)
+		for time.Now().Before(stopAt) {
+			if atomic.LoadUint32(&piWord)&futexTIDMask == ownerTID {
+				_, _, _ = syscall.Syscall6(
+					syscall.SYS_FUTEX,
+					uintptr(unsafe.Pointer(&piWord)),
+					futexUnlockPIPrivate,
+					0,
+					0,
+					0,
+					0,
+				)
+			}
+			select {
+			case <-waiterDone:
+				return
+			default:
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	for i := range rounds {
+		_, _, errno := syscall.Syscall6(
+			syscall.SYS_FUTEX,
+			uintptr(unsafe.Pointer(&piWord)),
+			futexLockPIPrivate,
+			0,
+			0,
+			0,
+			0,
+		)
+		if errno != 0 {
+			return fmt.Errorf("round %d: owner FUTEX_LOCK_PI errno=%v", i, errno)
+		}
+		nextRound <- struct{}{}
+		waitDeadline := time.Now().Add(enterWait)
+		for spins := 0; atomic.LoadUint32(&piWord)&futexWaitersBit == 0; spins++ {
+			select {
+			case err := <-acquiredCh:
+				if err != nil {
+					return fmt.Errorf("round %d: waiter exited early: %w", i, err)
+				}
+				return fmt.Errorf("round %d: waiter acquired lock before unlock", i)
+			default:
+			}
+			if time.Now().After(waitDeadline) {
+				return fmt.Errorf("round %d: waiter never set FUTEX_WAITERS", i)
+			}
+			if spins < 8 {
+				runtime.Gosched()
+			} else {
+				time.Sleep(100 * time.Microsecond)
+			}
+		}
+		burstActive.Store(true)
+		if err := unix.Tgkill(pid, waiterTID, unix.SIGURG); err != nil {
+			burstActive.Store(false)
+			return fmt.Errorf("round %d: tgkill: %w", i, err)
+		}
+		signalsSent.Add(1)
+		_, _, errno = syscall.Syscall6(
+			syscall.SYS_FUTEX,
+			uintptr(unsafe.Pointer(&piWord)),
+			futexUnlockPIPrivate,
+			0,
+			0,
+			0,
+			0,
+		)
+		if errno != 0 {
+			burstActive.Store(false)
+			return fmt.Errorf("round %d: owner FUTEX_UNLOCK_PI errno=%v", i, errno)
+		}
+		select {
+		case err := <-acquiredCh:
+			burstActive.Store(false)
+			if err != nil {
+				return fmt.Errorf("round %d: %w", i, err)
+			}
+		case <-time.After(releaseWait):
+			burstActive.Store(false)
+			return fmt.Errorf("round %d: lost FUTEX_LOCK_PI transfer under SIGURG", i)
+		}
+		if errVal := sigErr.Load(); errVal != nil {
+			return fmt.Errorf("round %d: tgkill: %v", i, errVal)
+		}
+	}
+	if errVal := sigErr.Load(); errVal != nil {
+		return fmt.Errorf("tgkill: %v", errVal)
+	}
+	if signalsSent.Load() == 0 {
+		return errors.New("no SIGURG signals were delivered")
+	}
+	return nil
 }
 
 // report prints the result of one check and returns whether it passed.

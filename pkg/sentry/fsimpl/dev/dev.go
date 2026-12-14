@@ -60,14 +60,13 @@ func (fst FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virtual
 
 	iopts, _ := opts.InternalData.(InternalData) // If not provided, zero value is OK.
 
-	// Initialize contents.
+	// Initialize contents. This is the sentry's own work, not the caller's, so
+	// the caller's Landlock domain does not restrict it.
+	creds = creds.WithoutLandlockDomain()
 	if err := userspaceInit(ctx, vfsObj, creds, root, iopts.ShmMode); err != nil {
 		return nil, nil, err
 	}
 	if err := vfsObj.ForEachDevice(func(pathname string, kind vfs.DeviceKind, major, minor uint32, perms uint16) error {
-		if pathname == "" {
-			return nil
-		}
 		mode := linux.FileMode(perms)
 		switch kind {
 		case vfs.CharDevice:

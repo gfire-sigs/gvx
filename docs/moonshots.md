@@ -82,7 +82,7 @@ Phase 1 must verify `virglrenderer` over ANGLE on Direct3D 11 experimentally bef
 | `hostfs` sockets live in Sentry memory | [`components/hostfs.md`](components/hostfs.md) | Guests cannot connect to host Unix sockets through bind mounts; display protocols need a dedicated socket bridge or TCP. |
 | Distinct guest memory models per backend | `hvf`, `whpx`, `systrap` | Zero-copy renderer blob buffers require per-backend `memmap.File` imports. |
 | No physical GPU on hosted CI runners | GitHub Actions | Windows CI can test functionally on WARP; macOS hardware testing and performance checks require physical hosts. |
-| Upstream diff ceiling (< 5.0%; 4.5% CI) | `tools/upstream` | New packages must register in `tier1Prefixes`; `sysfs` `/sys/class/drm` requires one Tier 3 seam. |
+| Upstream diff ceiling (< 5.0% CI) | `tools/upstream` | New packages must register in `tier1Prefixes`; `sysfs` `/sys/class/drm` requires one Tier 3 seam. |
 
 ---
 
@@ -92,7 +92,35 @@ The Sentry implements a Linux `virtio_gpu` DRM render node (`/dev/dri/renderD128
 
 The table states the architecture as implemented; [`components/gpu-extension.md`](components/gpu-extension.md) maps it to files. Sections 5.2 and 5.3 retain the original proposal analysis.
 
-![Moonshot GPU Acceleration Architecture](assets/moonshot-gpu.svg)
+```mermaid
+flowchart LR
+    subgraph guest["Guest (Linux ELF)"]
+        app["Chromium / Electron<br/>(Unmodified Guest Binary)"]
+        mesa["Mesa virtio_gpu Driver<br/>(virgl or venus stream)"]
+        app -->|"GLES / Vulkan"| mesa
+    end
+
+    subgraph sentry["Sentry (Pure Go)"]
+        node["/dev/dri/renderD128<br/>(ext/extensions/gpu/virtgpu)"]
+        mem["Blob Memory<br/>(pkg/gvx/shm)"]
+    end
+
+    subgraph renderer["Confined Host Renderer Process (C)"]
+        virgl["virglrenderer<br/>(Stream Decoder)"]
+        angle["ANGLE"]
+        vk["KosmicKrisp (macOS) or<br/>Host Vulkan"]
+        virgl -->|"GLES"| angle
+        virgl -->|"Vulkan"| vk
+    end
+
+    api["Host GPU API<br/>Metal (macOS) /<br/>Direct3D 11 & Vulkan (Windows)"]
+
+    mesa -->|"DRM ioctl"| node
+    node -->|"Unix socketpair"| virgl
+    mem <-->|"Shared blob memory"| virgl
+    angle -->|"Native GPU"| api
+    vk -->|"Native GPU"| api
+```
 
 ### 5.1 Subsystem Boundaries
 

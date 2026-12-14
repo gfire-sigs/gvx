@@ -52,3 +52,7 @@ func bindPinnedSocket(dir *pinnedDir, name string) (net.Listener, error) {
 	}
 	return finishPinnedSocket(dir, name, fd, file, ref, unix.AT_SYMLINK_NOFOLLOW)
 }
+
+func platformRenameNoReplace(dirfd int, oldName, newName string) error {
+	return unix.RenameatxNp(dirfd, oldName, dirfd, newName, unix.RENAME_EXCL)
+}

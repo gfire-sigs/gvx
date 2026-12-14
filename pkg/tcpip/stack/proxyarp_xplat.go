@@ -44,7 +44,7 @@ func (s *Stack) ProxyARPReply(nicID tcpip.NICID, sender, target tcpip.Address) b
 	// duplicate address detection) only for a local address, and it drops a
 	// request for a multicast or a loopback address before it asks the route
 	// table. So none of them gets a proxy reply.
-	if sender.Unspecified() || header.IsV4MulticastAddress(target) || header.IsV4LoopbackAddress(target) {
+	if !sender.IsValid() || sender.IsUnspecified() || header.IsV4MulticastAddress(target) || header.IsV4LoopbackAddress(target) {
 		return false
 	}
 	policy := s.fib.proxyARP.Load()
@@ -80,8 +80,8 @@ func (s *Stack) FallbackARPSource(exclude tcpip.NICID) (tcpip.Address, bool) {
 		if id == exclude || nic.IsLoopback() {
 			continue
 		}
-		if addr, err := nic.PrimaryAddress(header.IPv4ProtocolNumber); err == nil && addr.Address.BitLen() != 0 {
-			return addr.Address, true
+		if addr, err := nic.PrimaryAddress(header.IPv4ProtocolNumber); err == nil && addr.Addr().IsValid() {
+			return addr.Addr(), true
 		}
 	}
 	return tcpip.Address{}, false

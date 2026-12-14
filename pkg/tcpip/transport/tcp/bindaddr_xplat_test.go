@@ -16,6 +16,7 @@ package tcp_test
 
 import (
 	"io"
+	"net/netip"
 	"runtime"
 	"testing"
 	"time"
@@ -37,22 +38,31 @@ const (
 	serverPort = 8081
 )
 
-// newLoopbackStack returns a stack with one loopback NIC and a listener on
-// serverPort.
-func newLoopbackStack(t *testing.T) (*stack.Stack, tcpip.Endpoint, *waiter.Queue) {
+// newLoopbackNICStack returns a stack with one loopback NIC that owns
+// loopbackAddr.
+func newLoopbackNICStack(t *testing.T) *stack.Stack {
 	t.Helper()
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 	})
+	t.Cleanup(s.Close)
 	if err := s.CreateNIC(1, loopback.New()); err != nil {
 		t.Fatalf("CreateNIC: %s", err)
 	}
-	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: loopbackAddr.WithPrefix()}
+	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(loopbackAddr, 32)}
 	if err := s.AddProtocolAddress(1, addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress: %s", err)
 	}
 	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	return s
+}
+
+// newLoopbackStack returns a stack with one loopback NIC and a listener on
+// serverPort.
+func newLoopbackStack(t *testing.T) (*stack.Stack, tcpip.Endpoint, *waiter.Queue) {
+	t.Helper()
+	s := newLoopbackNICStack(t)
 	wq := new(waiter.Queue)
 	l, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, wq)
 	if err != nil {

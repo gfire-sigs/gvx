@@ -202,7 +202,7 @@ func supportsVolumeAttach(goos string, locked, allowVolumeAttach bool) bool {
 // or Sandbox.Close runs.
 func (s *Sandbox) ServeControl(ctx context.Context) error {
 	s.mu.Lock()
-	if s.closing || s.closed {
+	if s.closing || s.closed || s.stopping {
 		s.mu.Unlock()
 		return ErrSandboxClosing
 	}
@@ -231,7 +231,7 @@ func (s *Sandbox) ServeControl(ctx context.Context) error {
 		Features:         features,
 	})
 	s.mu.Lock()
-	if s.closing || s.closed {
+	if s.closing || s.closed || s.stopping {
 		s.mu.Unlock()
 		return ErrSandboxClosing
 	}
@@ -245,11 +245,20 @@ func (s *Sandbox) ServeControl(ctx context.Context) error {
 func (s *Sandbox) ShutdownControl(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.controlSrv
+	drain := s.controlDrain
 	s.mu.Unlock()
-	if srv == nil {
-		return nil
+	if srv != nil {
+		return srv.Shutdown(ctx)
 	}
-	return srv.Shutdown(ctx)
+	if drain != nil {
+		select {
+		case <-drain:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // HandleLegacyCheckpoint implements control.Handler for backward-compatible v1
@@ -459,7 +468,8 @@ func mapControlErr(err error) error {
 	case errors.Is(err, ErrSandboxClosing):
 		return control.NewError(control.CodeSandboxExiting, err.Error())
 	case errors.Is(err, ErrCheckpointRPCFSActive), errors.Is(err, ErrCheckpointNATTunnelActive),
-		errors.Is(err, ErrCheckpointIOUringBusy), errors.Is(err, ErrPauseIOUringBusy):
+		errors.Is(err, ErrCheckpointIOUringBusy), errors.Is(err, ErrPauseIOUringBusy),
+		errors.Is(err, ErrCheckpointPublishedUDPActive):
 		return control.NewError(control.CodeBusy, err.Error())
 	case errors.Is(err, ErrInvalidConfig):
 		return control.NewError(control.CodeInvalidArgument, err.Error())

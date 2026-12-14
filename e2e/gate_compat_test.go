@@ -71,7 +71,13 @@ func TestE2ESystrapCompatSuite(t *testing.T) {
 			}()
 
 			code, err := sb.Run(ctx)
-			skipWhenFixedAddressRefused(t, "Run(compatprobe)", err)
+			if err != nil {
+				if strings.Contains(err.Error(), "not position-independent") {
+					t.Skipf("this engine cannot hold an executable that links at a fixed address: %v", err)
+				}
+				t.Fatalf("Run(compatprobe) on %s: %v\nstdout:\n%s\nstderr:\n%s",
+					b.name, err, outBuf.String(), errBuf.String())
+			}
 			if code != 0 {
 				t.Fatalf("compatprobe on %s exited with %d\nstdout:\n%s\nstderr:\n%s",
 					b.name, code, outBuf.String(), errBuf.String())

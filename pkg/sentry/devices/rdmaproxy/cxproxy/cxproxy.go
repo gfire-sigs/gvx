@@ -22,6 +22,7 @@ package cxproxy
 import (
 	"z.gfire.dev/gvx/pkg/abi/ib"
 	"z.gfire.dev/gvx/pkg/cleanup"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/devices/rdmaproxy"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -39,19 +40,59 @@ type cxDriver struct{}
 // Name implements rdmaproxy.Driver.Name.
 func (cxDriver) Name() string { return driverName }
 
+// inlineU32 reads a mandatory UVERBS_ATTR_TYPE(u32) from a CREATE command.
+func inlineU32(attrs []ib.UverbsAttr, id uint16) (uint32, bool) {
+	for _, a := range attrs {
+		if a.AttrID == id && a.Len == 4 {
+			return uint32(a.Data), true
+		}
+	}
+	return 0, false
+}
+
+// queueBufferSize returns the number of bytes mlx5 may pin starting at
+// buf_addr. fields is the driver payload following buf_addr and db_addr.
+func queueBufferSize(object uint16, attrs []ib.UverbsAttr, fields []byte) (uint64, bool) {
+	switch object {
+	case ib.UVERBS_OBJECT_CQ:
+		var prefix ib.Mlx5CreatePrefix
+		entries, ok := inlineU32(attrs, ib.UVERBS_ATTR_CREATE_CQ_CQE)
+		if !ok || len(fields) < ib.Mlx5CreateCQMinSize-prefix.SizeBytes() {
+			return 0, false
+		}
+		return cqBufferSize(entries, hostarch.ByteOrder.Uint32(fields))
+	case ib.UVERBS_OBJECT_QP:
+		var sizes ib.Mlx5CreateQPQueueSizes
+		if len(fields) < sizes.SizeBytes() {
+			return 0, false
+		}
+		sizes.UnmarshalBytes(fields)
+		return qpBufferSize(sizes.SQWQECount, sizes.RQWQECount, sizes.RQWQEShift)
+	case ib.UVERBS_OBJECT_SRQ:
+		maxWR, haveWR := inlineU32(attrs, ib.UVERBS_ATTR_CREATE_SRQ_MAX_WR)
+		maxSGE, haveSGE := inlineU32(attrs, ib.UVERBS_ATTR_CREATE_SRQ_MAX_SGE)
+		// The host requires the u32 flags field after db_addr.
+		if !haveWR || !haveSGE || len(fields) < 4 {
+			return 0, false
+		}
+		return srqBufferSize(maxWR, maxSGE)
+	default:
+		return 0, false
+	}
+}
+
 // PrepareCreateDMA implements rdmaproxy.Driver.PrepareCreateDMA. It mirrors the
 // work-queue buffer (buf_addr) and doorbell page (db_addr) referenced by the
 // mlx5 driver-private payload, rewriting both fields to their sentry-side
 // mappings before the ioctl is forwarded to the host kernel.
-//
-// mlx5 supplies no explicit buffer length in the payload, so the work-queue
-// buffer is mirrored from buf_addr to the end of its VMA (the buffer is a
-// single mlx5-allocated mapping); rdmaproxy caps the pinned length. The
-// doorbell is a small record within one page, so a single page is mirrored.
-func (cxDriver) PrepareCreateDMA(t *kernel.Task, uhwIn []byte) (*rdmaproxy.PinnedDMABufs, error) {
+func (cxDriver) PrepareCreateDMA(t *kernel.Task, object uint16, attrs []ib.UverbsAttr, uhwIn []byte) (*rdmaproxy.PinnedDMABufs, error) {
+	return prepareCreateDMA(t, object, attrs, uhwIn, rdmaproxy.MirrorAppPages)
+}
+
+func prepareCreateDMA(t *kernel.Task, object uint16, attrs []ib.UverbsAttr, uhwIn []byte, mirror func(*kernel.Task, uint64, uint64) (*rdmaproxy.MirroredPages, uintptr, error)) (*rdmaproxy.PinnedDMABufs, error) {
 	var prefix ib.Mlx5CreatePrefix
 	if len(uhwIn) < prefix.SizeBytes() {
-		return nil, nil
+		return nil, linuxerr.EINVAL
 	}
 	prefix.UnmarshalBytes(uhwIn)
 
@@ -59,23 +100,28 @@ func (cxDriver) PrepareCreateDMA(t *kernel.Task, uhwIn []byte) (*rdmaproxy.Pinne
 	var cu cleanup.Cleanup
 	defer cu.Clean()
 
-	if prefix.BufAddr != 0 {
-		vmaRange, err := t.MemoryManager().FindVMARange(hostarch.Addr(prefix.BufAddr))
-		if err != nil {
-			return nil, err
+	length, ok := queueBufferSize(object, attrs, uhwIn[prefix.SizeBytes():])
+	if !ok {
+		return nil, linuxerr.EINVAL
+	}
+	if length != 0 {
+		if prefix.BufAddr == 0 || prefix.DBAddr == 0 {
+			return nil, linuxerr.EINVAL
 		}
-		length := uint64(vmaRange.End) - prefix.BufAddr
-		mp, sentryVA, err := rdmaproxy.MirrorAppPages(t, prefix.BufAddr, length)
+		mp, sentryVA, err := mirror(t, prefix.BufAddr, length)
 		if err != nil {
 			return nil, err
 		}
 		bufs.Buf = mp
 		cu.Add(func() { mp.Release(t) })
 		prefix.BufAddr = uint64(sentryVA)
+	} else {
+		// A QP with no queues has no buffer to translate.
+		prefix.BufAddr = 0
 	}
 
 	if prefix.DBAddr != 0 {
-		mp, sentryVA, err := rdmaproxy.MirrorAppPages(t, prefix.DBAddr, uint64(hostarch.PageSize))
+		mp, sentryVA, err := mirror(t, prefix.DBAddr, uint64(hostarch.PageSize))
 		if err != nil {
 			return nil, err
 		}
@@ -87,6 +133,16 @@ func (cxDriver) PrepareCreateDMA(t *kernel.Task, uhwIn []byte) (*rdmaproxy.Pinne
 	cu.Release()
 	prefix.MarshalBytes(uhwIn)
 	return &bufs, nil
+}
+
+// MinUHWOutSize implements rdmaproxy.UHWOutSizer.
+func (cxDriver) MinUHWOutSize(dma rdmaproxy.DmaKind, writeCmd uint32) int {
+	// Some mlx5 drivers write the four-byte CQ or PD number even when
+	// the declared output length is shorter.
+	if dma == rdmaproxy.DmaCQCreate || (dma == rdmaproxy.DmaInvokeWrite && writeCmd == ib.IB_USER_VERBS_CMD_ALLOC_PD) {
+		return 4
+	}
+	return 0
 }
 
 // Schemas implements rdmaproxy.Driver.Schemas. It models the data-direct sysfs

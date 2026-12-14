@@ -33,29 +33,26 @@ const errCryptNotFound = syscall.Errno(0x80092004)
 // holds the trust anchors of Windows, the roots that a group policy adds, and
 // the roots that the user added. It leaves out the CA store, because that store
 // holds intermediate certificates, which are not trust anchors.
-func collectSystem(_ context.Context) ([][]byte, error) {
+func (c *rootCollector) collectSystem(_ context.Context) error {
 	var errs []error
-	ders, err := readSystemStore("ROOT")
-	if err != nil {
+	if err := c.readSystemStore("ROOT"); err != nil {
 		errs = append(errs, err)
 	}
-	extra, err := envRoots(os.Getenv, ";")
-	if err != nil {
+	if err := c.readEnvRoots(os.Getenv, ";"); err != nil {
 		errs = append(errs, err)
 	}
-	return append(ders, extra...), errors.Join(errs...)
+	return errors.Join(errs...)
 }
 
-func readSystemStore(name string) ([][]byte, error) {
+func (c *rootCollector) readSystemStore(name string) error {
 	namePtr, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	store, err := syscall.CertOpenSystemStore(0, namePtr)
 	if err != nil {
-		return nil, fmt.Errorf("hostcerts: open the %s system store: %w", name, err)
+		return fmt.Errorf("hostcerts: open the %s system store: %w", name, err)
 	}
-	var ders [][]byte
 	var cert *syscall.CertContext
 	for {
 		cert, err = syscall.CertEnumCertificatesInStore(store, cert)
@@ -63,7 +60,7 @@ func readSystemStore(name string) ([][]byte, error) {
 			if errors.Is(err, errCryptNotFound) {
 				break
 			}
-			return ders, errors.Join(fmt.Errorf("hostcerts: read the %s system store: %w", name, err), syscall.CertCloseStore(store, 0))
+			return errors.Join(fmt.Errorf("hostcerts: read the %s system store: %w", name, err), syscall.CertCloseStore(store, 0))
 		}
 		if cert == nil {
 			break
@@ -71,12 +68,10 @@ func readSystemStore(name string) ([][]byte, error) {
 		// Copy the bytes, because the store frees the context at the next call.
 		der := make([]byte, cert.Length)
 		copy(der, unsafe.Slice(cert.EncodedCert, cert.Length))
-		if validDER(der) {
-			ders = append(ders, der)
-		}
+		c.addDER(der)
 	}
 	if err := syscall.CertCloseStore(store, 0); err != nil {
-		return ders, fmt.Errorf("hostcerts: close the %s system store: %w", name, err)
+		return fmt.Errorf("hostcerts: close the %s system store: %w", name, err)
 	}
-	return ders, nil
+	return nil
 }

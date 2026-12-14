@@ -967,3 +967,141 @@ func TestHardenedAMD64RealGuestPaths(t *testing.T) {
 		wantSignal(t, si, err, linux.SIGILL)
 	})
 }
+
+func TestLookupTrapSiteClassifiesActiveStaleAndGenuine(t *testing.T) {
+	prev := fastPathMode
+	fastPathMode = fastPathOff
+	t.Cleanup(func() { fastPathMode = prev })
+
+	r := newRig(t, newPlatform(t))
+	sc := gSyscall(172)
+	syscallAddr := codeVA + uint64(len(sc)) - syscallWidth
+	int3Addr := codeVA + uint64(len(sc))
+	cd03Addr := int3Addr + 1
+	r.program(sc, gTraceBreak(), []byte{0xCD, 0x03})
+
+	si, _, err := r.run()
+	mustSyscall(t, si, err, 172, r.ac)
+
+	if site, status, gen := r.as.lookupTrapSite(syscallAddr, false); status != trapSiteFound || site.kind != amd64SiteSyscall || gen == 0 {
+		t.Fatalf("active site lookup = (%+v, %v, %d), want (amd64SiteSyscall, trapSiteFound, >0)", site, status, gen)
+	}
+
+	dropExecBlock(t, r.as, codeVA)
+
+	if _, status, gen := r.as.lookupTrapSite(syscallAddr, false); status != trapSiteStale || gen == 0 {
+		t.Fatalf("dropped syscall lookup = (%v, %d), want (trapSiteStale, >0)", status, gen)
+	}
+	if _, status, _ := r.as.lookupTrapSite(syscallAddr, true); status != trapSiteNone {
+		t.Fatalf("in-engine lookup = %v, want trapSiteNone", status)
+	}
+	if _, status, _ := r.as.lookupTrapSite(int3Addr, false); status != trapSiteNone {
+		t.Fatalf("genuine INT3 lookup = %v, want trapSiteNone", status)
+	}
+	if _, status, _ := r.as.lookupTrapSite(cd03Addr+1, false); status != trapSiteNone {
+		t.Fatalf("genuine CD 03 (ev.Addr=A+1) lookup = %v, want trapSiteNone", status)
+	}
+	if _, status, _ := r.as.lookupTrapSite(cd03Addr, false); status != trapSiteNone {
+		t.Fatalf("genuine CD 03 (ev.Addr=A) lookup = %v, want trapSiteNone", status)
+	}
+
+	// After unmapping the block, lookupTrapSite must still classify a stale
+	// trap in guest range as trapSiteStale with a non-zero generation.
+	r.as.Unmap(hostarch.Addr(codeVA), blockSize)
+	if _, status, gen := r.as.lookupTrapSite(syscallAddr, false); status != trapSiteStale || gen == 0 {
+		t.Fatalf("unmapped syscall lookup = (%v, %d), want (trapSiteStale, >0)", status, gen)
+	}
+
+	// Re-patch with the fast path so the 7-byte window has 0xCC padding.
+	// Stale traps at both the JMP start and its trailing 0xCC padding must
+	// classify as stale.
+	rf := newRig(t, newFastPlatform(t))
+	prog := append(gSyscall(172), 0x48, 0x89, 0x44, 0x24, 0x08) // mov [rsp+8], rax
+	prog = append(prog, gSyscall(93)...)
+	fastSyscallAddr := codeVA + uint64(len(gSyscall(172))) - syscallWidth
+	padAddr := fastSyscallAddr + winJmpLen
+	rf.program(prog)
+	si, _, err = rf.run()
+	mustSyscall(t, si, err, 172, rf.ac)
+	if got := fastStats(t, rf).traps.Load(); got < 1 {
+		t.Fatalf("fast traps = %d, want >= 1", got)
+	}
+
+	dropExecBlock(t, rf.as, codeVA)
+
+	if err := rf.as.patchBlock(rf.rctx, rf.mm, codeVA); err != nil {
+		t.Fatalf("patchBlock(fast): %v", err)
+	}
+	if site, ok := rf.as.siteAt(fastSyscallAddr); !ok || site.kind != winSiteJump {
+		t.Fatalf("fast siteAt(%#x) = (%+v, %v), want (winSiteJump, true)", fastSyscallAddr, site, ok)
+	}
+	rf.as.mu.Lock()
+	blk := rf.as.blocks[codeVA]
+	padOff := int(padAddr - codeVA)
+	privPad := blk.priv.bytes()[padOff]
+	origPad := blk.frame()[padOff]
+	rf.as.mu.Unlock()
+	if privPad != amd64INT3 || origPad == amd64INT3 {
+		t.Fatalf("fast jump pad bytes = (priv=%#x, orig=%#x), want (priv=0xcc, orig!=0xcc)", privPad, origPad)
+	}
+	if _, status, gen := rf.as.lookupTrapSite(fastSyscallAddr, false); status != trapSiteStale || gen == 0 {
+		t.Fatalf("re-patched fast-jump syscall lookup = (%v, %d), want (trapSiteStale, >0)", status, gen)
+	}
+	if _, status, gen := rf.as.lookupTrapSite(padAddr, false); status != trapSiteStale || gen == 0 {
+		t.Fatalf("re-patched fast-jump 0xCC pad lookup = (%v, %d), want (trapSiteStale, >0)", status, gen)
+	}
+}
+
+// TestCD03BreakpointAfterBlockDropRaisesSIGTRAP executes 2-byte INT 3 (CD 03)
+// in a real stub after a block drop, both inside one page and spanning a page
+// boundary. Windows x64 reports ev.Addr = A+1; lookupTrapSite must recognize
+// CD 03 so archEvent delivers SIGTRAP instead of resuming mid-instruction.
+func TestCD03BreakpointAfterBlockDropRaisesSIGTRAP(t *testing.T) {
+	prev := fastPathMode
+	fastPathMode = fastPathOff
+	t.Cleanup(func() { fastPathMode = prev })
+	p := newPlatform(t)
+
+	t.Run("intra_page", func(t *testing.T) {
+		r := newRig(t, p)
+		r.mapPage(codeVA, hostarch.AnyAccess, gSyscall(172), []byte{0xCD, 0x03}, gSyscall(93))
+		r.mapPage(stackVA, hostarch.ReadWrite)
+		r.ac.SetIP(codeVA)
+		r.ac.SetStack(stackVA + blockSize - 0x100)
+
+		si, _, err := r.run()
+		mustSyscall(t, si, err, 172, r.ac)
+		dropped, err := r.as.restoreData(codeVA)
+		if err != nil || !dropped {
+			t.Fatalf("restoreData = (%v, %v), want (true, nil)", dropped, err)
+		}
+		si, _, err = r.run()
+		wantSignal(t, si, err, linux.SIGTRAP)
+	})
+
+	t.Run("cross_page", func(t *testing.T) {
+		r := newRig(t, p)
+		first := make([]byte, blockSize)
+		for i := range first {
+			first[i] = 0x90 // nop
+		}
+		sc := gSyscall(172)
+		copy(first, sc)
+		first[blockSize-1] = 0xCD
+		second := append([]byte{0x03}, gSyscall(93)...)
+		r.mapPage(codeVA, hostarch.AnyAccess, first)
+		r.mapPage(codeVA+blockSize, hostarch.AnyAccess, second)
+		r.mapPage(stackVA, hostarch.ReadWrite)
+		r.ac.SetIP(codeVA)
+		r.ac.SetStack(stackVA + blockSize - 0x100)
+
+		si, _, err := r.run()
+		mustSyscall(t, si, err, 172, r.ac)
+		dropped, err := r.as.restoreData(codeVA)
+		if err != nil || !dropped {
+			t.Fatalf("restoreData = (%v, %v), want (true, nil)", dropped, err)
+		}
+		si, _, err = r.run()
+		wantSignal(t, si, err, linux.SIGTRAP)
+	})
+}

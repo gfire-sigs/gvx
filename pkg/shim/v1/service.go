@@ -310,7 +310,7 @@ func (s *shimRedirector) Kill(ctx context.Context, r *task.KillRequest) (*types.
 	return resp, errgrpc.ToGRPC(err)
 }
 
-// Pids returns all pids inside the container.
+// Pids returns the host PID of the sandbox process that runs the container.
 //
 // +checklocksexclude:s.mu
 func (s *shimRedirector) Pids(ctx context.Context, r *task.PidsRequest) (*task.PidsResponse, error) {

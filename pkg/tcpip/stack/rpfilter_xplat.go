@@ -58,7 +58,10 @@ func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst tcpip.Address, ma
 	if mode != 1 && mode != 2 {
 		return true
 	}
-	if src.Unspecified() {
+	if !src.IsValid() {
+		return false
+	}
+	if src.IsUnspecified() {
 		switch {
 		case dst == header.IPv4Broadcast:
 			return true

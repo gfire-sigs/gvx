@@ -1357,7 +1357,7 @@ func Init() {
 		})
 		// BUS_GET_PCI_INFO_V2 is in 580.196.07, 595.104.02, and 615.71.09 and
 		// later, but not in 590.48.01, 595.71.05 or the 610 branch.
-		_ = addDriverABI(580, 196, 07, "0aab0518db53cf73c412dc7f32bbc850ca95e839d8923d0de4bff42c1c9169ce", "5b7d2319a1e5228cb47a67e07733a5abfb614cd8d4350a750211022343d27eed", func() *driverABI {
+		v580_196_07 := addDriverABI(580, 196, 07, "0aab0518db53cf73c412dc7f32bbc850ca95e839d8923d0de4bff42c1c9169ce", "5b7d2319a1e5228cb47a67e07733a5abfb614cd8d4350a750211022343d27eed", func() *driverABI {
 			abi := v580_178_04()
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2] = ctrlHandler(rmControlSimple, compUtil)
 			prevGetInfo := abi.getInfo
@@ -1368,6 +1368,7 @@ func Init() {
 			}
 			return abi
 		})
+		_ = addDriverABI(580, 196, 11, "ffc99e852d31cc0d01d246a35374c8ff18035b4adb328ead4cd06ef878dac57e", "3849a8b4cb73a2f27f8e318beb3f839bd0a5a5b56ac92f3dcb29329a0bc6cc04", v580_196_07)
 
 		v590_44_01 := addUnsupportedDriverABI(590, 44, 01, func() *driverABI {
 			abi := v580_105_08()
@@ -1615,6 +1616,7 @@ func Init() {
 			delete(abi.controlCmd, nvgpu.NV2080_CTRL_CMD_NVLINK_GET_UPDATE_NVLE_LIDS_V3)
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2_V620] = ctrlHandler(rmControlSimple, nvconf.CapFabricIMEXManagement)
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_UPDATE_NVLE_LIDS_V2_V620] = ctrlHandler(rmControlSimple, nvconf.CapFabricIMEXManagement)
+			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_OS_UNIX_GET_PCIE_PEER_MMIO_REMAP_INFO] = ctrlHandler(rmControlSimple, compUtil)
 
 			prevGetInfo := abi.getInfo
 			abi.getInfo = func() *DriverABIInfo {
@@ -1626,6 +1628,7 @@ func Init() {
 				delete(info.ControlInfos, nvgpu.NV2080_CTRL_CMD_NVLINK_GET_UPDATE_NVLE_LIDS_V3)
 				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2_V620] = ioctlInfo("NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2", nvgpu.NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PARAMS{})
 				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_UPDATE_NVLE_LIDS_V2_V620] = simpleIoctlInfo("NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2", "NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2_PARAMS")
+				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_OS_UNIX_GET_PCIE_PEER_MMIO_REMAP_INFO] = simpleIoctlInfo("NV2080_CTRL_CMD_OS_UNIX_GET_PCIE_PEER_MMIO_REMAP_INFO", "NV2080_CTRL_OS_UNIX_GET_PCIE_PEER_MMIO_REMAP_INFO_PARAMS")
 				return info
 			}
 			return abi

@@ -14,7 +14,17 @@ Extracting Linux container `.tar` layers onto Windows NTFS or case-insensitive A
 
 ## 2. Design and Invariants
 
-![OCI Tar-to-EROFS Layer Compilation Pipeline](../assets/oci-erofs.svg)
+```mermaid
+flowchart LR
+    source["1. OCI Registry or Archive<br/>(linux/amd64 or linux/arm64<br/>.tar.gz / .tar.zst layers)"]
+    compiler["2. pkg/oci/tar2erofs.go<br/>In-Memory Stream Compiler<br/>(Case, uid/gid, xattrs, whiteouts)"]
+    cache["3. Host Layer Cache<br/>&lt;sha256&gt;<br/>.gvx-erofs-v3-b4096.erofs<br/>(Immutable binary file per layer)"]
+    overlay["4. Sentry VFS2 fsimpl/overlay<br/>tmpfs Writable Upper +<br/>Ordered EROFS Lower Layers"]
+
+    source -->|"Host GOARCH"| compiler
+    compiler -->|"Write .erofs"| cache
+    cache -->|"Pre-open FD"| overlay
+```
 
 ### 2.1 Reference Grammar, Registry Transport, and Credentials
 

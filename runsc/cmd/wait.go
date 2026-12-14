@@ -42,6 +42,7 @@ type Wait struct {
 	rootPID      int
 	pid          int
 	checkpoint   bool
+	resume       bool
 	restore      bool
 	fsCheckpoint bool
 	fsRestore    bool
@@ -67,6 +68,7 @@ func (wt *Wait) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&wt.rootPID, "rootpid", unsetPID, "select a PID in the sandbox root PID namespace to wait on instead of the container's root process")
 	f.IntVar(&wt.pid, "pid", unsetPID, "select a PID in the container's PID namespace to wait on instead of the container's root process")
 	f.BoolVar(&wt.checkpoint, "checkpoint", false, "wait for the next checkpoint to complete")
+	f.BoolVar(&wt.resume, "resume", false /* value */, "wait for the latest checkpoint resume to complete (for paused checkpoints, runsc resume runs and reports deferred work)")
 	f.BoolVar(&wt.restore, "restore", false, "wait for the restore to complete")
 	f.BoolVar(&wt.fsCheckpoint, "fscheckpoint", false, "wait for the next filesystem checkpoint to complete")
 	f.BoolVar(&wt.fsRestore, "fsrestore", false, "wait for the filesystem restore to complete")
@@ -92,8 +94,8 @@ func (wt *Wait) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	if wt.rootPID != unsetPID && wt.pid != unsetPID {
 		util.Fatalf("only one of -pid and -rootPid can be set")
 	}
-	if b2i(wt.checkpoint)+b2i(wt.restore)+b2i(wt.fsCheckpoint)+b2i(wt.fsRestore) > 1 {
-		util.Fatalf("at most one of -checkpoint, -restore, -fscheckpoint, -fsrestore may be set")
+	if b2i(wt.checkpoint)+b2i(wt.resume)+b2i(wt.restore)+b2i(wt.fsCheckpoint)+b2i(wt.fsRestore) > 1 {
+		util.Fatalf("at most one of -checkpoint, -resume, -restore, -fscheckpoint, -fsrestore may be set")
 	}
 
 	conf := args[0].(*config.Config)
@@ -109,6 +111,16 @@ func (wt *Wait) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		}
 		if err := c.WaitCheckpoint(); err != nil {
 			util.Fatalf("waiting for checkpoint to complete: %v", err)
+		}
+		return subcommands.ExitSuccess
+	}
+
+	if wt.resume {
+		if wt.rootPID != unsetPID || wt.pid != unsetPID {
+			log.Warningf("waiting for resume to complete, ignoring -pid and -rootpid")
+		}
+		if err := c.WaitResume(); err != nil {
+			util.Fatalf("waiting for resume to complete: %v", err)
 		}
 		return subcommands.ExitSuccess
 	}

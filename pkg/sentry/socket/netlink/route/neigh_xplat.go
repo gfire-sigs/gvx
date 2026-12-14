@@ -487,13 +487,13 @@ func appendFDBItems(items []func(*nlmsg.MessageSet), id tcpip.NICID, ep *vxlan.E
 				m := ms.AddMessage(linux.NetlinkMessageHeader{Type: linux.RTM_NEWNEIGH})
 				m.Put(primitive.AsByteSlice(ndmsg{family: afBridge, ifindex: int32(id), state: e.State, flags: e.Flags | ntfSelf, typ: rtnUnicast}.bytes()))
 				m.PutAttr(ndaLLAddr, primitive.AsByteSlice([]byte(e.MAC)))
-				if r.IP.Len() != 0 && !r.IP.Unspecified() {
+				if r.IP.IsValid() && !r.IP.IsUnspecified() {
 					m.PutAttr(ndaDst, primitive.AsByteSlice(r.IP.AsSlice()))
 				}
-				if r.IP.Len() != 0 && r.Port != cfg.Port {
+				if r.IP.IsValid() && r.Port != cfg.Port {
 					m.PutAttr(ndaPort, primitive.AsByteSlice(binary.BigEndian.AppendUint16(nil, r.Port)))
 				}
-				if r.IP.Len() != 0 && r.VNI != cfg.VNI {
+				if r.IP.IsValid() && r.VNI != cfg.VNI {
 					m.PutAttr(ndaVNI, primitive.AllocateUint32(r.VNI))
 				}
 				if r.Link != 0 {

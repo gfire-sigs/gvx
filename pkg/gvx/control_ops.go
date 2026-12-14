@@ -53,13 +53,14 @@ func (s *Sandbox) handlePing(_ context.Context, stream *control.Stream) error {
 }
 
 func (s *Sandbox) handleInspect(_ context.Context, stream *control.Stream) error {
+	posture := s.SecurityPosture()
+	s.opMu.RLock()
 	s.mu.Lock()
 	k := s.activeKernel
 	mf := s.runMemFile
 	st := s.netStack
 	cfg := s.cfg
 	started := s.startedAt
-	posture := s.SecurityPosture()
 	s.mu.Unlock()
 
 	var memUsed uint64
@@ -75,8 +76,8 @@ func (s *Sandbox) handleInspect(_ context.Context, stream *control.Stream) error
 		if info, ok := st.NICInfo()[netbackend.Eth0NICID]; ok {
 			eth0MTU = info.MTU
 			for _, pa := range info.ProtocolAddresses {
-				if pa.AddressWithPrefix.Address.Len() == 4 {
-					eth0IP = pa.AddressWithPrefix.Address.String()
+				if pa.AddressWithPrefix.Addr().Is4() {
+					eth0IP = pa.AddressWithPrefix.Addr().String()
 					break
 				}
 			}
@@ -87,6 +88,9 @@ func (s *Sandbox) handleInspect(_ context.Context, stream *control.Stream) error
 	if k != nil {
 		pidCount = len(k.TaskSet().Root.ThreadGroups())
 	}
+	resources := s.snapshotResources(k)
+	mounts := s.listMountInfosWithKernel(k)
+	s.opMu.RUnlock()
 
 	arch := cfg.Architecture
 	if arch == "" {
@@ -109,12 +113,12 @@ func (s *Sandbox) handleInspect(_ context.Context, stream *control.Stream) error
 		NetworkMode:        string(cfg.NetworkMode),
 		Eth0IP:             eth0IP,
 		Eth0MTU:            eth0MTU,
-		Resources:          s.snapshotResources(k),
+		Resources:          resources,
 		MemoryUsedBytes:    memUsed,
 		Ports:              s.listPortRuleInfos(),
 		DynamicBindAddrs:   slices.Clone(cfg.DynamicPortAddrs),
 		AutoPublishAddr:    autoPublishAddr,
-		Mounts:             s.listMountInfos(),
+		Mounts:             mounts,
 		ActiveExecSessions: s.activeExecCount(),
 		PIDCount:           pidCount,
 		Capabilities:       s.ControlCapabilities(),
@@ -203,6 +207,18 @@ func (s *Sandbox) sampleStats(k *kernel.Kernel) control.StatsSample {
 			}
 		}
 	}
+	return sample
+}
+
+func (s *Sandbox) sampleStatsSafe() control.StatsSample {
+	sample := func() control.StatsSample {
+		s.opMu.RLock()
+		defer s.opMu.RUnlock()
+		s.mu.Lock()
+		k := s.activeKernel
+		s.mu.Unlock()
+		return s.sampleStats(k)
+	}()
 	sample.Extensions = s.statsExtensions()
 	return sample
 }
@@ -212,18 +228,17 @@ func (s *Sandbox) handleStats(ctx context.Context, stream *control.Stream, raw j
 	if err := decodeParams(raw, &req); err != nil {
 		return err
 	}
-	k, _, err := s.activeKernelChecked(ctx)
-	if err != nil {
+	if _, _, err := s.activeKernelChecked(ctx); err != nil {
 		return err
 	}
 	if !req.Stream {
-		return stream.Reply(s.sampleStats(k))
+		return stream.Reply(s.sampleStatsSafe())
 	}
 	interval := time.Second
 	if req.IntervalMS > 0 {
 		interval = max(time.Duration(req.IntervalMS)*time.Millisecond, 100*time.Millisecond)
 	}
-	if err := stream.SendResponse(s.sampleStats(k)); err != nil {
+	if err := stream.SendResponse(s.sampleStatsSafe()); err != nil {
 		return err
 	}
 	ticker := time.NewTicker(interval)
@@ -237,7 +252,7 @@ func (s *Sandbox) handleStats(ctx context.Context, stream *control.Stream, raw j
 			_ = stream.CloseEvents()
 			return nil
 		case <-ticker.C:
-			if err := stream.SendEvent(ctx, "stats", s.sampleStats(k)); err != nil {
+			if err := stream.SendEvent(ctx, "stats", s.sampleStatsSafe()); err != nil {
 				return nil
 			}
 		}
@@ -245,14 +260,27 @@ func (s *Sandbox) handleStats(ctx context.Context, stream *control.Stream, raw j
 }
 
 func (s *Sandbox) handleProcList(ctx context.Context, stream *control.Stream) error {
-	k, _, err := s.activeKernelChecked(ctx)
+	if _, _, err := s.activeKernelChecked(ctx); err != nil {
+		return err
+	}
+	procs, err := s.snapshotProcessList()
 	if err != nil {
 		return err
+	}
+	return stream.Reply(control.ProcListResponse{Processes: procs})
+}
+
+func (s *Sandbox) snapshotProcessList() ([]control.ProcessInfo, error) {
+	s.opMu.RLock()
+	defer s.opMu.RUnlock()
+	k, _, err := s.activeKernelNow()
+	if err != nil {
+		return nil, err
 	}
 	sctx := k.SupervisorContext()
 	root, mntns, err := s.guestRoot(sctx, k)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer root.DecRef(sctx)
 	defer mntns.DecRef(sctx)
@@ -320,7 +348,54 @@ func (s *Sandbox) handleProcList(ctx context.Context, stream *control.Stream) er
 		})
 	}
 	slices.SortFunc(procs, func(a, b control.ProcessInfo) int { return cmp.Compare(a.PID, b.PID) })
-	return stream.Reply(control.ProcListResponse{Processes: procs})
+	return procs, nil
+}
+
+func (s *Sandbox) sendProcessSignal(req control.ProcSignalRequest, sig linux.Signal, sigName string) (map[string]any, map[string]string, error) {
+	s.opMu.RLock()
+	defer s.opMu.RUnlock()
+	k, initTG, err := s.activeKernelNow()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if req.All {
+		if sig == linux.SIGKILL {
+			s.unpauseForShutdown(k)
+		}
+		pidns := k.TaskSet().Root
+		count := 0
+		for _, tg := range pidns.ThreadGroups() {
+			if err := k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(sig)}); err == nil {
+				count++
+			}
+		}
+		return map[string]any{"signal": sigName, "signaled": count},
+			map[string]string{"signal": sigName, "all": "true", "count": strconv.Itoa(count)},
+			nil
+	}
+
+	targetTG := initTG
+	targetPID := req.PID
+	if targetPID == 0 {
+		targetPID = 1
+	}
+	if targetPID != 1 {
+		t := k.TaskSet().Root.TaskWithID(kernel.ThreadID(targetPID))
+		if t == nil {
+			return nil, nil, control.NewErrorf(control.CodeNotFound, "guest PID %d not found", targetPID)
+		}
+		targetTG = t.ThreadGroup()
+	} else if sig == linux.SIGKILL {
+		s.unpauseForShutdown(k)
+	}
+
+	if err := k.SendExternalSignalThreadGroup(targetTG, &linux.SignalInfo{Signo: int32(sig)}); err != nil {
+		return nil, nil, control.NewErrorf(control.CodeInternal, "send %s to pid %d: %v", sigName, targetPID, err)
+	}
+	return map[string]any{"signal": sigName, "pid": targetPID},
+		map[string]string{"signal": sigName, "pid": strconv.Itoa(int(targetPID))},
+		nil
 }
 
 func (s *Sandbox) handleProcSignal(ctx context.Context, stream *control.Stream, raw json.RawMessage) error {
@@ -336,52 +411,16 @@ func (s *Sandbox) handleProcSignal(ctx context.Context, stream *control.Stream, 
 	if err != nil {
 		return control.NewError(control.CodeInvalidArgument, err.Error())
 	}
-	k, initTG, err := s.activeKernelChecked(ctx)
-	if err != nil {
+	if _, _, err := s.activeKernelChecked(ctx); err != nil {
 		return err
 	}
 
-	if req.All {
-		if sig == linux.SIGKILL {
-			s.mu.Lock()
-			dog := s.activeWatchdog
-			s.mu.Unlock()
-			s.unpauseForShutdown(k, dog)
-		}
-		pidns := k.TaskSet().Root
-		count := 0
-		for _, tg := range pidns.ThreadGroups() {
-			if err := k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(sig)}); err == nil {
-				count++
-			}
-		}
-		s.emitEvent("proc", "signal", map[string]string{"signal": sigName, "all": "true", "count": strconv.Itoa(count)})
-		return stream.Reply(map[string]any{"signal": sigName, "signaled": count})
+	reply, evAttrs, err := s.sendProcessSignal(req, sig, sigName)
+	if err != nil {
+		return err
 	}
-
-	targetTG := initTG
-	targetPID := req.PID
-	if targetPID == 0 {
-		targetPID = 1
-	}
-	if targetPID != 1 {
-		t := k.TaskSet().Root.TaskWithID(kernel.ThreadID(targetPID))
-		if t == nil {
-			return control.NewErrorf(control.CodeNotFound, "guest PID %d not found", targetPID)
-		}
-		targetTG = t.ThreadGroup()
-	} else if sig == linux.SIGKILL {
-		s.mu.Lock()
-		dog := s.activeWatchdog
-		s.mu.Unlock()
-		s.unpauseForShutdown(k, dog)
-	}
-
-	if err := k.SendExternalSignalThreadGroup(targetTG, &linux.SignalInfo{Signo: int32(sig)}); err != nil {
-		return control.NewErrorf(control.CodeInternal, "send %s to pid %d: %v", sigName, targetPID, err)
-	}
-	s.emitEvent("proc", "signal", map[string]string{"signal": sigName, "pid": strconv.Itoa(int(targetPID))})
-	return stream.Reply(map[string]any{"signal": sigName, "pid": targetPID})
+	s.emitEvent("proc", "signal", evAttrs)
+	return stream.Reply(reply)
 }
 
 func toControlLogRecord(r kernel.KernelLogRecord) control.KernelLogRecord {
@@ -393,17 +432,21 @@ func toControlLogRecord(r kernel.KernelLogRecord) control.KernelLogRecord {
 	}
 }
 
-func (s *Sandbox) handleKernelLog(ctx context.Context, stream *control.Stream, raw json.RawMessage) error {
-	var req control.KernelLogRequest
-	if err := decodeParams(raw, &req); err != nil {
-		return err
-	}
-	if req.Clear && !slices.Contains(s.ControlCapabilities(), control.CapKernelLogClear) {
-		return control.NewError(control.CodeForbiddenByPolicy, "clearing the kernel log is disabled by sandbox policy")
-	}
-	k, _, err := s.activeKernelChecked(ctx)
+type kernelLogSnapshot struct {
+	k         *kernel.Kernel
+	kl        *kernel.KernelLog
+	records   []control.KernelLogRecord
+	next      uint64
+	waitEntry *waiter.Entry
+	notifyCh  chan struct{}
+}
+
+func (s *Sandbox) snapshotKernelLogInitial(req control.KernelLogRequest) (kernelLogSnapshot, error) {
+	s.opMu.RLock()
+	defer s.opMu.RUnlock()
+	k, _, err := s.activeKernelNow()
 	if err != nil {
-		return err
+		return kernelLogSnapshot{}, err
 	}
 	kl := k.KernelLog()
 	first := max(kl.FirstSeq(), kl.ClearSeq())
@@ -428,41 +471,88 @@ func (s *Sandbox) handleKernelLog(ctx context.Context, stream *control.Stream, r
 	if req.Clear {
 		kl.Clear()
 	}
-	if !req.Follow {
-		return stream.Reply(control.KernelLogResponse{Records: records})
+	snap := kernelLogSnapshot{
+		k:       k,
+		kl:      kl,
+		records: records,
+		next:    next,
+	}
+	if req.Follow {
+		entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+		snap.waitEntry = &entry
+		snap.notifyCh = ch
+		kl.HostEventRegister(snap.waitEntry)
+	}
+	return snap, nil
+}
+
+func (s *Sandbox) readKernelLogBatch(k *kernel.Kernel, kl *kernel.KernelLog, cursor uint64, maxLevel int) ([]control.KernelLogRecord, uint64, bool) {
+	s.opMu.RLock()
+	defer s.opMu.RUnlock()
+	liveK, _, err := s.activeKernelNow()
+	if err != nil || liveK != k {
+		return nil, cursor, false
+	}
+	curNext := kl.NextSeq()
+	if curFirst := max(kl.FirstSeq(), kl.ClearSeq()); cursor < curFirst {
+		cursor = curFirst
+	}
+	var batch []control.KernelLogRecord
+	for cursor < curNext {
+		rec, ok := kl.Lookup(cursor)
+		if !ok || rec.Seq >= curNext {
+			cursor = curNext
+			break
+		}
+		cursor = rec.Seq + 1
+		if maxLevel > 0 && int(rec.Level) > maxLevel-1 {
+			continue
+		}
+		batch = append(batch, toControlLogRecord(rec))
+	}
+	return batch, cursor, true
+}
+
+func (s *Sandbox) handleKernelLog(ctx context.Context, stream *control.Stream, raw json.RawMessage) error {
+	var req control.KernelLogRequest
+	if err := decodeParams(raw, &req); err != nil {
+		return err
+	}
+	if req.Clear && !slices.Contains(s.ControlCapabilities(), control.CapKernelLogClear) {
+		return control.NewError(control.CodeForbiddenByPolicy, "clearing the kernel log is disabled by sandbox policy")
+	}
+	if _, _, err := s.activeKernelChecked(ctx); err != nil {
+		return err
 	}
 
-	if err := stream.SendResponse(control.KernelLogResponse{Records: records}); err != nil {
+	snap, err := s.snapshotKernelLogInitial(req)
+	if err != nil {
 		return err
 	}
-	cursor := next
-	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.ReadableEvents)
-	if err := kl.EventRegister(&waitEntry); err != nil {
+	if !req.Follow {
+		return stream.Reply(control.KernelLogResponse{Records: snap.records})
+	}
+	defer snap.kl.HostEventUnregister(snap.waitEntry)
+
+	if err := stream.SendResponse(control.KernelLogResponse{Records: snap.records}); err != nil {
 		return err
 	}
-	defer kl.EventUnregister(&waitEntry)
+	cursor := snap.next
 
 	for {
-		curNext := kl.NextSeq()
-		if curFirst := max(kl.FirstSeq(), kl.ClearSeq()); cursor < curFirst {
-			cursor = curFirst
-		}
-		for cursor < curNext {
-			rec, ok := kl.Lookup(cursor)
-			if !ok || rec.Seq >= curNext {
-				cursor = curNext
-				break
-			}
-			cursor = rec.Seq + 1
-			if req.MaxLevel > 0 && int(rec.Level) > req.MaxLevel-1 {
-				continue
-			}
-			if err := stream.SendEvent(ctx, "log", toControlLogRecord(rec)); err != nil {
+		batch, nextCursor, active := s.readKernelLogBatch(snap.k, snap.kl, cursor, req.MaxLevel)
+		cursor = nextCursor
+		for _, rec := range batch {
+			if err := stream.SendEvent(ctx, "log", rec); err != nil {
 				return nil
 			}
 		}
+		if !active {
+			_ = stream.CloseEvents()
+			return nil
+		}
 		select {
-		case <-notifyCh:
+		case <-snap.notifyCh:
 		case <-ctx.Done():
 			_ = stream.CloseEvents()
 			return nil

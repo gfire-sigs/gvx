@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux && (arm64)
+//go:build linux && arm64
 
 package config
 
@@ -38,10 +38,6 @@ func init() {
 		seccomp.AnyValue{}, // tls
 		seccomp.AnyValue{}, // child_tidptr
 	})
-}
-
-func archFstatAtSysNo() uintptr {
-	return unix.SYS_FSTATAT
 }
 
 func archSpecificHotSyscalls() []uintptr {

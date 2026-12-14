@@ -347,7 +347,7 @@ func (s *Sandbox) handleExecStart(ctx context.Context, stream *control.Stream, r
 	}
 
 	baseMinor := s.nextStdioMinor.Add(3) - 3
-	stdioFDs, unregisterDevs, err := openStdioFDsAtMinor(sctx, vfsObj, rootCreds, baseMinor, inReader, outWriter, errWriter, tty, pump)
+	stdioFDs, unregisterDevs, err := openStdioFDsAtMinor(sctx, vfsObj, rootCreds, baseMinor, inReader, outWriter, errWriter, tty, pump, nil)
 	if err != nil {
 		execCancel()
 		runCleanup()

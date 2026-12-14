@@ -2,6 +2,229 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.40.10002026120704] - 2026-12-13
+
+This minor release lowers the Android library and sample minimum to Android 11 (API 30), fixes Android host `/proc/cpuinfo` detection, reflects page presence in Sentry page-fault signal frames, and adds the Linux 6.18 `io_uring` UAPI and kernel task lifecycle hooks. Existing `v0.39.x` checkpoint archives remain compatible.
+
+### Android Support
+
+- **Android 11 (API 30) support (`android/`, `tools/androidprobe`, `docs/`)** (#514):
+  - Lowers `minSdkVersion` from 31 to 30 across the Android AAR library and sample app, and guards `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` on API 34+ with a `FOREGROUND_SERVICE_TYPE_NONE` fallback on older versions.
+  - Adds the `tools/androidprobe` device capability probe for checking seccomp, `memfd`, `eventfd`, and `systrap` prerequisites on Android targets, skipping optional Linux 5.0+ and 6.3+ checks cleanly when unsupported.
+- **Host `/proc/cpuinfo` parsing on Android (`pkg/cpuid`)** (#515):
+  - Reads host `/proc/cpuinfo` on `GOOS=android` as on Linux so Android arm64 guests report accurate CPU implementer, architecture, variant, part, and revision fields instead of zeroed values.
+
+### Sentry and Kernel
+
+- **Page-presence reporting in fault error codes (`pkg/sentry/mm`, `pkg/sentry/arch`, `pkg/sentry/kernel`, `e2e/`)** (#513):
+  - Reports whether a hardware-present PMA with non-empty effective permissions already covers the faulting address in `HandleUserFault`, distinguishing cold or `PROT_NONE` faults from prefaulted protection faults on both `amd64` (`PF_PROT`) and `arm64` (`ESR` fault-status class).
+  - Applies recorded fault presence uniformly to `SIGSEGV` and `SIGBUS` across both architectures via shared pending-fault tracking in `pkg/sentry/arch/signal_fault_xplat.go`, with guest signal-frame probe coverage in `e2e/gate_sigframe_test.go`.
+- **Task pre-exec, exec, and exit hooks (`pkg/sentry/kernel`, `pkg/gvx`, `docs/architecture.md`)** (#408):
+  - Adds lock-free atomic copy-on-write task hook registries (`RegisterTaskPreExecHook`, `RegisterTaskExecHook`, and `RegisterTaskExitHook`) returning idempotent unregister handles, dispatched along the `Task.run` state machine with concurrent sandbox isolation tests.
+- **Linux 6.18 `io_uring` UAPI definitions (`pkg/abi/linux`)** (#406):
+  - Adds the Linux 6.18 `io_uring` setup, feature, enter, register, opcode, SQE/CQE flag constants, and register argument structs in `pkg/abi/linux/iouring_xplat.go`, verified against `testdata/iouring_uapi.json`.
+
+## [v0.39.10012026120704] - 2026-12-12
+
+This patch release syncs upstream gVisor from `release-20261207.1` (`16a404ab5cda`) to `release-20261207.4` (`be2bd80cce`) and keeps `v0.39.x` checkpoint compatibility.
+
+### Upstream gVisor Sync (`release-20261207.4`)
+
+- **Core Sentry, `pgalloc`, and `stateio` updates (`pkg/sentry/pgalloc`, `pkg/sentry/state/stateio`, `pkg/aio`)**:
+  - Adopts upstream immutable `MemoryFile.chunks` slice publishing and the post-`Destroy` allocation guard (`#18382`) across all platforms.
+  - Drops obsolete `pkg/aio` non-Linux shims after upstream removed `aio_linux_unsafe` (`#18351`), and adds Darwin filesystem magic constants in `internal/xsys/unix` for `stateio.FDWriter`.
+- **Networking, TUN, and `netfilter` (`pkg/tcpip/link/tun`, `pkg/sentry/devices/tundev`, `pkg/sentry/socket/netfilter`)**:
+  - Migrates TUN `Read`/`Write` and vnet framing paths to upstream `buffer.Buffer` ownership (`#15449`) with a single-view zero-copy fast path in `writeVnet`.
+  - Updates `OwnerMatcherV1` state serialization to upstream bitmask fields (`match`/`invert`, `#18353`).
+- **VFS, `tmpfs`, and Linux `hostlockdown` (`pkg/gvx`, `runsc/boot/filter/config`, `pkg/sentry/vfs`, `pkg/sentry/hostmm`)**:
+  - Replaces the duplicate `vfs.UnregisterDevice` helper with upstream's 4-argument `VirtualFilesystem.UnregisterDevice` (`#18219`) and removes `tmpfs.SetTotalHostMem` (`#18047`).
+  - Sets `NoMadvFree: true` for Linux seccomp filters (`#18350`), adds `SYS_NEWFSTATAT(AT_SYMLINK_NOFOLLOW)` for `hostfs`, and gates the `SYS_OPENAT` fallback on runtime `openat2` unavailability.
+  - Adds `pkg/sentry/hostmm/mseal_unsafe.go` to the Linux-only build tag allowlist (`#18349`) and updates `golang.org/x/*` dependencies and third-party license notices.
+
+## [v0.39.10002026120701] - 2026-12-12
+
+This minor release adds structured `-net` options with an external L3 Unix socket link mode, a shared `internal/kvspec` CLI parser, and the `nvproxy` NVIDIA GPU extension over SPI v2 device grants. It also deprecates legacy per-option network flags on `run` and `restore` and hardens the `systrap` `mseal` probe.
+
+### Breaking Changes
+
+- **Stricter CLI spec parsing across `-mount`, `-tmpfs`, `-unix-forward`, and `-net` (`internal/kvspec`, `pkg/rungvx`)** (#509):
+  - Rejects unclosed quotes, empty comma-separated fields, and empty keys instead of silently skipping them.
+  - Treats quotes as delimiters only at field or value boundaries so unquoted paths containing apostrophes (such as `/Users/O'Brien/work`) stay literal.
+- **Stricter flag conflict checks on `rungvx run` and `rungvx restore` (`pkg/rungvx`)** (#509):
+  - Rejects `-wg-conf`, `-wg-config`, or `-isolate-lan` when combined with `-net=link`, and rejects passing both `-wg-conf` and `-wg-config` together.
+  - Existing `v0.38.x` checkpoint archives remain compatible.
+
+### Deprecation Notice
+
+- **Legacy standalone network flags on `rungvx run` and `rungvx restore` (`pkg/rungvx`, `docs/`)** (#509):
+  - `-wg-conf`, `-wg-config`, `-isolate-lan`, `--nat-policy-file`, `--net-tx-bps`, and `--net-rx-bps` are deprecated on `run` and `restore` and now print a stderr warning noting that they may be removed in a future release.
+  - Use `-net=wg,conf=FILE` instead of `-wg-conf` or `-wg-config`.
+  - Use `-net=nat,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N` instead of `-isolate-lan`, `--nat-policy-file`, `--net-tx-bps`, and `--net-rx-bps`.
+  - `rungvx update` flags (`--nat-policy-file`, `--net-tx-bps`, `--net-rx-bps`) are not deprecated and remain unchanged for live container updates.
+
+### Networking and CLI Spec Parsing
+
+- **External L3 Unix socket link mode and structured `-net` options (`pkg/rungvx`, `pkg/netbackend`, `docs/`)** (#509):
+  - Adds `-net=link,layer=l3,socket=PATH` to attach a guest L3 interface to an external Unix domain socket with deferred dialing and clean EOF handling.
+  - Consolidates WireGuard (`-net=wg,conf=FILE`) and NAT (`-net=nat,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N`) configuration into `-net` and adds `link` to shell completion.
+- **Shared `internal/kvspec` lexer and parser (`internal/kvspec`, `pkg/rungvx`, `tools/upstream`)** (#509):
+  - Unifies comma-separated key-value parsing across `ParseMount`, `ParseTmpfs`, `ParseUnixForward`, and `parseNetworkSpec` with backslash escaping and boundary-quote support for paths containing commas or colons.
+
+### Extensions and GPU Passthrough
+
+- **`nvproxy` NVIDIA GPU extension and SPI v2 device grants (`ext/nvproxy`, `pkg/gvx`, `pkg/hostlockdown`, `tools/upstream`)** (#452):
+  - Adds Extension SPI v2 host device grants and opt-in Landlock ABI v4 support for extension host devices, with explicit warnings when older host kernels lack device-ioctl scoping.
+  - Ships the `nvproxy` extension for forwarding host NVIDIA GPUs into sandboxes alongside upstream boundary rules and core CI test coverage.
+
+### Platform Hardening
+
+- **`systrap` `mseal` probe hardening (`pkg/sentry/platform/systrap`)** (#510):
+  - Hardens the forked `mseal(2)` probe child process and its regression tests for reliable startup on seccomp-restricted hosts.
+
+## [v0.38.10022026120701] - 2026-12-11
+
+This patch release fixes `systrap` startup crashes on Android before 15 QPR1 and lets `NETLINK_ROUTE` sockets join `RTNLGRP_NOTIFY`. It also clarifies unwritable `hostfs` metadata errors, replaces contiguous checkpoint stream buffers with chunks, and keeps `v0.38.x` checkpoint compatibility.
+
+### Platform, Networking, and Filesystem Fixes
+
+- **Android `mseal` probe in `systrap` before Android 15 QPR1 (`pkg/sentry/platform/systrap`)** (#481):
+  - Probes `mseal(2)` inside a forked child process with `SIGSYS` unblocked instead of calling `mseal(2)` directly at Sentry startup.
+  - Prevents fatal `SIGSYS` crashes on Android 12 through early Android 15 where Android seccomp policies block `mseal`.
+- **`RTNLGRP_NOTIFY` membership on `NETLINK_ROUTE` sockets (`pkg/sentry/socket/netlink`, `pkg/abi/linux`, `internal/acceptprog/parityprobe`, `e2e/`)** (#490):
+  - Accepts `RTNLGRP_NOTIFY` through `bind(2)`, `NETLINK_ADD_MEMBERSHIP`, and `NETLINK_DROP_MEMBERSHIP`, matching Linux and unblocking Chromium's address tracker (`nl_groups = 0x113`).
+  - Keeps unsupported groups and non-route protocols rejected with `EOPNOTSUPP`, tests `CAP_NET_ADMIN` broadcast delivery, and checks host-kernel parity in `parityprobe`.
+- **Actionable errors for unwritable `hostfs` metadata (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`, `docs/troubleshooting.md`)** (#496):
+  - Exports `hostfs.ErrMetaDirNotWritable` on `EACCES`, `EPERM`, or `EROFS` for `.gvx_meta.lock`, while preserving Windows `STATUS_FILE_IS_A_DIRECTORY` mapping to `EISDIR`.
+  - Attaches mount-specific hints in `pkg/gvx` for binds (`:ro`, `readonly`, `meta-dir=DIR`), workspaces (`-ro`, `meta-dir=DIR`), volumes, control mounts (`--ro`), and `restore --serve` (`:ro`).
+
+### Checkpoint Performance
+
+- **Chunked checkpoint stream files (`pkg/gvx`, `docs/components/sandbox.md`)** (#497):
+  - Replaces single contiguous `bytes.Buffer` streams in `checkpoint.go` with chunked `chunkFile` buffers growing from 4 KiB to 1 MiB.
+  - Avoids repeated large reallocations and copies during checkpoint save while preserving the existing checkpoint archive format.
+
+## [v0.38.10012026120701] - 2026-12-11
+
+This patch release adds Linux-compatible TUN `IFF_VNET_HDR` and `IFF_MULTI_QUEUE` support, `NETLINK_ROUTE` policy-rule groups, `/dev/console` (`5:1`), Landlock ABI probing, and NAT egress controls. It also fixes `inotify` short reads, control-checkpoint races, `gvxshim` setgid directory creation, and Windows `systrap` stale traps while keeping `v0.38.x` checkpoint compatibility.
+
+### Networking, TUN, and Netlink Parity
+
+- **TUN `IFF_VNET_HDR`, offloads, checksum, TCP GSO, and `IFF_MULTI_QUEUE` (`pkg/sentry/devices/tundev`, `pkg/tcpip/link/tun`, `pkg/abi/linux`)** (#502, #503):
+  - Adds `IFF_VNET_HDR`, `TUNGETFEATURES`, `TUNGETVNETHDRSZ`, `TUNSETVNETHDRSZ`, and `TUNSETOFFLOAD` matching Linux `drivers/net/tun.c` so `wireguard-go`, `amneziawg-go`, NetBird, and Tailscale can open `/dev/net/tun` devices (#502).
+  - Completes `VIRTIO_NET_HDR_F_NEEDS_CSUM` checksums, segments `GSO_TCPV4` and `GSO_TCPV6` writes in software, and prepends zeroed `virtio_net_hdr` headers on reads (#502).
+  - Supports `IFF_MULTI_QUEUE` and `TUNSETQUEUE` transitions, enforces single-queue `EBUSY` and the 256-queue cap, shares `vnetHdrSize` per interface, and wakes descriptors on NIC removal (#503).
+- **`NETLINK_ROUTE` policy-rule multicast groups (`pkg/sentry/socket/netlink/route`, `pkg/abi/linux`)** (#501):
+  - Supports `RTNLGRP_IPV4_RULE` (group 8) and `RTNLGRP_IPV6_RULE` (group 19) subscriptions, requires `NLM_F_REQUEST` on policy-rule commands, and emits `RTM_NEWRULE` and `RTM_DELRULE` notifications.
+- **NAT egress hooks, `IsolateLANAllow`, and TCP reset option (`pkg/netbackend`, `pkg/gvx`, `docs/components/netbackend.md`)** (#488, #489, #499, #500):
+  - Isolates process-wide `tcpip.danglingEndpoints` on private NAT, WireGuard DNS, and multi-sandbox stacks so checkpoints exclude relay state (#488).
+  - Adds `TCPEgressFilter`, `TCPEgressReset` (returning `ECONNREFUSED` via `RST`), `LookupHost` with `ErrDNSRefused`, and `IsolateLANAllow` private-prefix exemptions (#488, #489, #499).
+  - Documents per-destination NAT UDP source-port mapping and pins it with a host-socket test (#500).
+
+### Guest Devices, Filesystem, and Host Lockdown
+
+- **`/dev/console` character device (`pkg/gvx`, `pkg/sentry/fsimpl/devtmpfs`)** (#504):
+  - Registers character device `5:1` (`/dev/console`) backed by the sandbox TTY or an output-only stream so `systemd` PID 1 guests write boot logs to sandbox stdout.
+  - Creates `/dev/console` and `/dev/char/5:1` without following symlinks, enforces `MS_NODEV` on stdio and overlay devices, and restricts `devtmpfs` to internal mounts.
+- **`inotify` short-buffer read semantics (`pkg/sentry/vfs`)** (#492):
+  - Tests queue emptiness before rejecting buffers shorter than `inotifyEventBaseSize`. Empty queues return `EAGAIN` or block so zero-byte pollers like `go-fsnotify` and Tailscale succeed.
+- **Linux Landlock ABI probing and bind-attach hints (`pkg/hostlockdown`, `pkg/gvx`, `pkg/rungvx`, `docs/`)** (#505):
+  - Probes and caches the host Landlock ABI before seccomp installation and reports the ABI or unavailable errno (`ENOSYS`, `EOPNOTSUPP`, `EPERM`) in `SystemInfo.HostLockdown`.
+  - Clarifies `--allow-bind-attach` hints, CLI flag help, Zsh completion, and documentation for boot-time binds without Landlock.
+
+### Concurrency, Shim, and Platform Reliability
+
+- **Control RPC and checkpoint serialization (`pkg/gvx`, `pkg/sentry/kernel`)** (#506):
+  - Bounds `Sandbox.opMu.RLock` around kernel and VFS work, releases VFS references before unlocking, and drops `opMu` across stream I/O. Isolates host `kernel.log` followers in an unsaved `KernelLog.hostQueue`.
+  - Pins destination and file inode identity across chunked `fs.import` and `fs.export`, loops short `PWrite` calls, and restores read-only modes on `hostfs` and `rpcfs`. Publishes `rpcMountEntry.stream` after `MountServeResponse`.
+- **Shim setgid `mkdir`, Windows `systrap`, and test stability (`internal/gvxshim`, `pkg/sentry/platform/systrap`, `internal/acceptprog/cpumaxprobe`, `pkg/gvx`, `docs/systrap-windows.md`)** (#506):
+  - Creates private shim directories atomically via sibling temp directories with `O_NOFOLLOW` `S_ISGID` clearing and `RENAME_NOREPLACE` or `RENAME_EXCL` without mutating existing unsafe entries.
+  - Classifies active, stale, and guest traps atomically in Windows `systrap` `lookupTrapSite` using `blk.frame()` on `amd64` with one retry per generation.
+  - Adds CPU readiness waits in `cpumaxprobe` and adds `os.Args[0]` fallback with HVF marker stripping and Windows case-insensitive environment deduplication in `pkg/gvx` helper tests.
+
+## [v0.38.10002026120701] - 2026-12-09
+
+This release adds `noatime` for `ext4lite` volumes, outbound NAT UDP filtering for embedders, Go `1.27.5`, and upstream gVisor `release-20261207.1`. It also ships security, locking, performance, and release-gate improvements while keeping checkpoint compatibility with `v0.37.x` bundles.
+
+### Storage, Networking, and Embedder Features
+
+- **`noatime` option for `ext4lite` volumes (`pkg/gvx`, `pkg/gvx/control`, `pkg/rungvx`, `docs/`)** (#390):
+  - Adds `--mount type=volume,...,noatime` (`gvx.Mount.NoAtime`) and `rungvx mount add --type=volume --noatime` to set `MS_NOATIME` on `ext4lite` volumes.
+  - Suppresses read-triggered access-time updates on files, directories, and symlink `readlink` calls so reads mark no inode dirty while keeping `mtime`, `ctime`, and explicit `utimensat` updates.
+  - Records live `noatime` state in `mount.list`, `sandbox.inspect`, and checkpoint `manifest.json`, and requires matching `noatime` options on restore.
+- **Outbound NAT UDP filtering for embedders (`pkg/gvx`, `pkg/netbackend`, `docs/components/netbackend.md`)** (#433):
+  - Adds `gvx.Config.UDPEgressFilter` so embedders can filter guest-initiated NAT UDP datagrams at the host forwarder boundary.
+
+### Upstream Sync, Toolchain, and Performance
+
+- **Upstream `release-20261207.1` sync (`UPSTREAM_COMMIT`, `runsc/boot/filter`, `pkg/sentry/pgalloc`, `pkg/rungvx/licenses`)** (#470):
+  - Advances upstream gVisor to `16a404ab5cda` (`release-20261207.1` seccomp hardening) with tightened `madvise(2)`, AIO, and `fcntl(F_SETFL)` allowlists.
+  - Regenerates `pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt` and adapts `save_restore_xplat_test.go` to the new `stateio.NewPagesFileFDWriterDefault` error signature.
+- **Upgrade to Go `1.27.5` (`go.mod`, `ext/go.mod`, `.github/workflows/`, `scripts/`)** (#469):
+  - Upgrades the Go baseline from `1.27.4` to `1.27.5` with six standard-library security fixes and verifies `slimlink` compatibility.
+- **Startup, OCI, `hostfs`, DNS, and certificate collection speedups (`pkg/oci`, `pkg/sentry/fsimpl/hostfs`, `pkg/netbackend`, `pkg/gvx/hostcerts`)** (#450, #468, #471):
+  - Reduces allocations and hashing overhead in OCI layer metadata, `hostfs` directory revalidation, and receive buffers for UDP DNS (#450).
+  - Reuses certificate validation within a single `hostcerts.Collect` call while keeping `GODEBUG` policy-dependent certificates uncached and making `certificateBlocks` replayable (#468, #471).
+
+### Security, Reliability, and Correctness Fixes
+
+- **Host lockdown, networking, and storage safety (`pkg/hostlockdown`, `pkg/gvx`, `pkg/netbackend`, `pkg/sentry`)** (#458, #459, #460, #461, #462):
+  - Enforces `O_NOFOLLOW` and file-type validation for Landlock mounts (#460) and serializes extension lockdown recording while re-verifying grants (#461).
+  - Blocks `0.0.0.0/8`, broadcast, zoned IPv6, and port-0 outbound NAT targets (#462) and omits `SCM_CREDENTIALS` at packet `AF_UNIX` EOF (#459).
+  - Preserves `hostfs` and `chunkcache` mapping handles across split VMA unmaps (#458).
+- **Platform, `systrap`, and 16 KiB fixes (`pkg/sentry/platform/systrap`, `internal/acceptprog/cowprobe`)** (#466, #467):
+  - Eliminates a `noteHostWrite` recency race and spare-page leaks in cross-platform `systrap` sub-blocks (#467).
+  - Keeps `cowprobe` `MAP_FIXED` probes inside the reserved range and restores `PROT_NONE` on 16 KiB ARM64 kernels (#466).
+
+### Release Gate, Tooling, and Documentation
+
+- **HVF release gate on Apple Silicon and audit tooling (`scripts/test-darwin-hvf.sh`, `tools/upstream`, `AGENTS.md`)** (#446, #453, #463):
+  - Adds `scripts/test-darwin-hvf.sh` to run root and `ext/` `hvf` tests on a physical Apple Silicon Mac before each release (#446).
+  - Audits the `ext/` submodule in `VerifyBoundaries` (#463) and raises the Tier 3 diff budget to `5.0%` (#453).
+- **Documentation site and Mermaid diagrams (`website/`, `.github/workflows/pages.yml`, `docs/`)** (#479):
+  - Adds the VitePress documentation site and replaces static D2 SVG diagrams with Mermaid diagrams across `docs/` and `website/`.
+
+## [v0.37.10002026120700] - 2026-12-09
+
+This release syncs upstream gVisor to `release-20261207.0` and ships lifecycle, networking, filesystem, and `-race` lockdown fixes. Upstream `net/netip` state changes break binary checkpoint compatibility with `v0.36.x` bundles, while workspaces and `ext4lite` volumes stay compatible.
+
+### Upstream gVisor Sync and Checkpoint Compatibility
+
+- **Upstream `release-20261207.0` sync (`UPSTREAM_COMMIT`, `pkg/tcpip`, `pkg/netbackend`, `pkg/sentry`)** (#447):
+  - Advances the upstream gVisor baseline from `release-20261130.0` to `release-20261207.0` (`477588b4b4be`) and migrates `tcpip` address and subnet types to `net/netip`.
+  - Integrates `vfs.MayLink` into `overlay` `Scratch` mode and adds `CachedChild` lookup hooks across `hostfs`, `ext4lite`, and `rpcfs`.
+  - Allows `initStubProcess` `arch_prctl(ARCH_SET_GS)` calls in `amd64` `systrap` seccomp filters and retains `stubInitErr` across repeated `systrap.New` calls.
+  - **Breaking checkpoint schema change**: Recreate checkpoint bundles saved on `v0.36.x` before restoring on `v0.37.x` because `net/netip` changed serialized network state types.
+
+### Execution Backends, Lockdown, and Sandbox Lifecycle
+
+- **Race-build lockdown and KVM rejection (`pkg/gvx`, `docs/`)** (#434, #449):
+  - Keeps Linux host lockdown active in `-race` builds with a race-aware seccomp allowlist (#434).
+  - Rejects `PlatformKVM` in `-race` builds with `ErrPlatformUnavailable` instead of hanging (#449).
+- **Platform startup and futex correctness (`pkg/sentry/platform/whpx`, `pkg/ring0/pagetables`, `pkg/sentry/kernel/futex`)** (#416, #418, #420):
+  - Defers `whpx` `DisableLA57` setup until platform creation (#418).
+  - Sizes ARM64 ASIDs without executing an `MRS` instruction during package initialization (#416).
+  - Preserves concurrent `futex` wakeups across signal interrupts and timeouts (#420).
+- **Control stream and shutdown hardening (`pkg/gvx`, `pkg/gvx/control`, `pkg/rungvx`)** (#407, #413, #430, #436, #442, #448):
+  - Makes `Sandbox.Close` safe during active `Run` calls, stream stalls, and close timeouts, and closes guest TCP relays before checkpoint saves (#407, #413).
+  - Keeps control streams open when `WaitResponse` ends, cancels server requests on client stream close, and covers boot-helper dial cancellation (#430, #436, #442).
+  - Restricts `rungvx` `--network` to CLI modes and names `--auto-publish`, `-p`, and `host.docker.internal` when rejecting `host` (#448).
+
+### Networking and Filesystems
+
+- **Netstack and `netbackend` reliability (`pkg/tcpip`, `pkg/netbackend`)** (#412, #419, #425, #426, #427, #435):
+  - Rejects TCP binds that overlap an existing listener address and reopens `TIME_WAIT` endpoints for TCP forwarders on incoming `SYN` packets (#412, #419).
+  - Bounds DNS UDP replies to the negotiated EDNS payload size, replays saved `eth0` prefixes in primary order, and reprobes refused UDP loopback forwards (#425, #426, #427, #435).
+- **Storage durability and Windows metadata (`pkg/sentry/fsimpl/ext4lite`, `pkg/sentry/fsimpl/rpcfs`, `pkg/sentry/fsimpl/hostfs`)** (#392, #405, #417):
+  - Preserves the `ext4lite` data flag when a flush misses a write (#392).
+  - Applies `O_TRUNC` inside `rpcfs` `Create` and preserves empty `O_APPEND` write offsets (#405).
+  - Hardens Windows `.gvx_meta` persistence, lockdown cleanup, and close error reporting (#417).
+
+### Release Tooling and Verification
+
+- **Release versioning and test bounds (`tools/upstream`, `.github/workflows/release.yml`, `internal/gvxshim`, `ext/e2e`)** (#421, #438, #443, #445):
+  - Enforces unconditional release counter increments whenever `MINOR` does not advance (#443).
+  - Reads `gvxshim` `state.json` through `os.Root` in Windows-safe tests and nests browser and WebGL benchmark timeouts (#421, #438, #445).
+
 ## [v0.36.10002026113000] - 2026-12-07
 
 This release switches Linux `--backend=auto` back to `systrap`, defers `linux/amd64` KVM `SYS_MMAP` trapping to host lockdown, and cuts `hostfs` NFS round trips. It also rejects nonzero sub-byte memory sizes, enforces real `/dev/kvm` CI coverage, and adds automated documentation reference checks.
