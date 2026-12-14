@@ -1300,3 +1300,51 @@ func TestLinuxParityPbufRingMappingCannotGrowIntoHostPadding(t *testing.T) {
 		t.Errorf("Translate(second page) = nil error, want bus error")
 	}
 }
+
+// TestLinuxParityDrainedRequestNotMatchedByCancelFD verifies that a request
+// waiting behind IOSQE_IO_DRAIN keeps req.file unresolved. Linux v6.18
+// io_init_req sets req->file to NULL and io_issue_sqe assigns it, so
+// IORING_ASYNC_CANCEL_FD returns -ENOENT for a drained request.
+func TestLinuxParityDrainedRequestNotMatchedByCancelFD(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "linux-parity-drain-cancel-fd")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+
+	efdA := newTestEventFD(t, ctx, k.VFS())
+	efdB := newTestEventFD(t, ctx, k.VFS())
+	efdA.IncRef()
+	efdB.IncRef()
+	r.tableMu.Lock()
+	r.files = fileTable{registered: true, slots: []*rsrcNode{newFileRsrcNode(efdA, 0), newFileRsrcNode(efdB, 0)}, allocEnd: 2}
+	r.tableMu.Unlock()
+
+	// UserData 1 stays armed on slot 0. UserData 2 waits behind the drain.
+	_ = armTestFixedPoll(t, r, 1, false)
+	view.writeSQE(0, sqeWithOpFlags(linux.IOUringSqe{
+		Opcode: linux.IORING_OP_POLL_ADD, Flags: linux.IOSQE_FIXED_FILE | linux.IOSQE_IO_DRAIN, Fd: 1, UserData: 2,
+	}, linux.POLLIN))
+	view.storeWord(params.SqOff.Tail, 1)
+	if n, err := r.submitWithContext(ctx, 1); err != nil || n != 1 {
+		t.Fatalf("submitWithContext = (%d, %v), want (1, nil)", n, err)
+	}
+
+	res := r.tryCancel(ctx, &cancelCriteria{
+		flags: linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED,
+		file:  efdB,
+	})
+	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
+		t.Fatalf("tryCancel(FD on drained request) = %+v, want -ENOENT", res)
+	}
+
+	// Cancelling the armed head releases the drained request.
+	if res := r.tryCancel(ctx, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_USERDATA, userData: 1}); res.Err != nil {
+		t.Fatalf("tryCancel(userdata 1) = %+v, want success", res)
+	}
+	_ = waitForCQEs(t, r, view, 2, 2*time.Second)
+}
