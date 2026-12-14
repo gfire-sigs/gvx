@@ -23,6 +23,9 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
+	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -1228,5 +1231,72 @@ func TestLinuxParityRegisterNullArgReturnsEINVAL(t *testing.T) {
 		if _, err := r.Register(task, tc.op, 0, tc.nrArgs); !linuxerr.Equals(linuxerr.EINVAL, err) {
 			t.Errorf("Register(%s, arg=0) = %v, want EINVAL", tc.name, err)
 		}
+	}
+}
+
+// TestLinuxParityRingMappingCannotGrowIntoHostPadding verifies that the SQ/CQ
+// ring and SQE regions bound guest mappings by their guest page size. Linux
+// sets VM_DONTEXPAND on io_uring VMAs, so growth fails with -EFAULT even when
+// the region is padded to a 16 KiB host page.
+func TestLinuxParityRingMappingCannotGrowIntoHostPadding(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-ring-no-grow")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	// An 8-entry ring fits both regions in one guest page.
+	page := uint64(hostarch.PageSize)
+	for name, m := range map[string]*regionMappable{
+		"rings": &r.mem.ringsMappable,
+		"sqes":  &r.mem.sqesMappable,
+	} {
+		one := hostarch.AddrRange{Start: 0, End: hostarch.Addr(page)}
+		if err := m.AddMapping(ctx, nil, one, 0, true); err != nil {
+			t.Errorf("%s AddMapping(one page) = %v, want nil", name, err)
+		}
+		two := hostarch.AddrRange{Start: 0, End: hostarch.Addr(2 * page)}
+		if err := m.AddMapping(ctx, nil, two, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
+			t.Errorf("%s AddMapping(two pages) = %v, want EFAULT", name, err)
+		}
+		if _, err := m.Translate(ctx, memmap.MappableRange{Start: page, End: 2 * page}, memmap.MappableRange{Start: page, End: 2 * page}, hostarch.Read); err == nil {
+			t.Errorf("%s Translate(second page) = nil error, want bus error", name)
+		}
+	}
+}
+
+// TestLinuxParityPbufRingMappingCannotGrowIntoHostPadding verifies that a
+// provided buffer ring bounds guest mappings by its guest length, as the SQ/CQ
+// ring regions do. On a 16 KiB host the allocation is padded past the guest
+// page, and Linux VM_DONTEXPAND still makes growth fail with -EFAULT.
+func TestLinuxParityPbufRingMappingCannotGrowIntoHostPadding(t *testing.T) {
+	ctx, _, mf, _ := newTestEnv(t, "linux-parity-pbuf-no-grow")
+	page := uint64(hostarch.PageSize)
+	fr, err := allocateHostAligned(mf, page, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("allocateHostAligned: %v", err)
+	}
+	// One 16-byte entry fits in one guest page.
+	guest, _ := hostarch.PageRoundUp(uint64(pbufEntrySize))
+	m := newPbufMappable(mf, fr, nil, guest)
+	defer m.releaseOwner()
+
+	one := hostarch.AddrRange{Start: 0, End: hostarch.Addr(page)}
+	if err := m.AddMapping(ctx, nil, one, 0, true); err != nil {
+		t.Fatalf("AddMapping(one page) = %v, want nil", err)
+	}
+	defer m.RemoveMapping(ctx, nil, one, 0, true)
+	two := hostarch.AddrRange{Start: 0, End: hostarch.Addr(2 * page)}
+	if err := m.AddMapping(ctx, nil, two, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("AddMapping(two pages) = %v, want EFAULT", err)
+	}
+	if err := m.CopyMapping(ctx, nil, two, two, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("CopyMapping(two pages) = %v, want EFAULT", err)
+	}
+	if _, err := m.Translate(ctx, memmap.MappableRange{Start: page, End: 2 * page}, memmap.MappableRange{Start: page, End: 2 * page}, hostarch.Read); err == nil {
+		t.Errorf("Translate(second page) = nil error, want bus error")
 	}
 }

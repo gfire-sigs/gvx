@@ -306,6 +306,7 @@ func (m *regionMappable) StateFields() []string {
 		"MappableNoTrackMappings",
 		"MappableNoHugepages",
 		"fr",
+		"size",
 	}
 }
 
@@ -317,6 +318,7 @@ func (m *regionMappable) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &m.MappableNoTrackMappings)
 	stateSinkObject.Save(1, &m.MappableNoHugepages)
 	stateSinkObject.Save(2, &m.fr)
+	stateSinkObject.SaveUint64(3, &m.size)
 }
 
 func (m *regionMappable) afterLoad(context.Context) {}
@@ -326,6 +328,7 @@ func (m *regionMappable) StateLoad(ctx context.Context, stateSourceObject state.
 	stateSourceObject.Load(0, &m.MappableNoTrackMappings)
 	stateSourceObject.Load(1, &m.MappableNoHugepages)
 	stateSourceObject.Load(2, &m.fr)
+	stateSourceObject.LoadUint64(3, &m.size)
 }
 
 func (m *ringMem) StateTypeName() string {
@@ -485,6 +488,7 @@ func (m *pbufMappable) StateFields() []string {
 		"MappableNoHugepages",
 		"fr",
 		"reg",
+		"size",
 		"ownerHeld",
 		"mappedBytes",
 		"released",
@@ -499,9 +503,10 @@ func (m *pbufMappable) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &m.MappableNoHugepages)
 	stateSinkObject.Save(1, &m.fr)
 	stateSinkObject.Save(2, &m.reg)
-	stateSinkObject.SaveBool(3, &m.ownerHeld)
-	stateSinkObject.SaveUint64(4, &m.mappedBytes)
-	stateSinkObject.SaveBool(5, &m.released)
+	stateSinkObject.SaveUint64(3, &m.size)
+	stateSinkObject.SaveBool(4, &m.ownerHeld)
+	stateSinkObject.SaveUint64(5, &m.mappedBytes)
+	stateSinkObject.SaveBool(6, &m.released)
 }
 
 // +checklocksignore
@@ -509,9 +514,10 @@ func (m *pbufMappable) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.Load(0, &m.MappableNoHugepages)
 	stateSourceObject.Load(1, &m.fr)
 	stateSourceObject.Load(2, &m.reg)
-	stateSourceObject.LoadBool(3, &m.ownerHeld)
-	stateSourceObject.LoadUint64(4, &m.mappedBytes)
-	stateSourceObject.LoadBool(5, &m.released)
+	stateSourceObject.LoadUint64(3, &m.size)
+	stateSourceObject.LoadBool(4, &m.ownerHeld)
+	stateSourceObject.LoadUint64(5, &m.mappedBytes)
+	stateSourceObject.LoadBool(6, &m.released)
 	stateSourceObject.AfterLoadTo(m)
 }
 
