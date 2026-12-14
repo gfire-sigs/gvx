@@ -83,7 +83,7 @@ func readTHPOption(path string) string {
 // parseTHPOption returns the bracketed option of a THP sysfs file, such as
 // "advise" from "always within_size [advise] never deny force".
 func parseTHPOption(s string) string {
-	for _, f := range strings.Fields(s) {
+	for f := range strings.FieldsSeq(s) {
 		if len(f) > 2 && f[0] == '[' && f[len(f)-1] == ']' {
 			return f[1 : len(f)-1]
 		}
@@ -140,27 +140,30 @@ func hugepageOpts(mode string, thp hostTHP, opts *pgalloc.MemoryFileOpts) (strin
 		opts.ExpectHugepages = true
 		return "on: shmem_enabled=force", false
 	case "advise":
-		switch thp.Defrag {
-		case "always", "defer", "never":
-		case "madvise", "defer+madvise":
-			if mode != "on" {
-				return "off: shmem_enabled=advise, defrag=" + thp.Defrag + " (set " + HugepagesEnv + "=on to override)", false
-			}
-		default:
-			if mode != "on" {
-				return "off: shmem_enabled=advise, defrag unknown", false
-			}
-		}
-		opts.ExpectHugepages = true
-		opts.AdviseHugepage = true
-		defrag := thp.Defrag
-		if defrag == "" {
-			defrag = "unknown"
-		}
-		return "on: shmem_enabled=advise, defrag=" + defrag, false
+		return adviseHugepageOpts(mode, thp.Defrag, opts), false
 	case "":
 		return "off: shmem_enabled unknown", false
 	default:
 		return "off: shmem_enabled=" + thp.ShmemEnabled, false
 	}
+}
+
+func adviseHugepageOpts(mode, defrag string, opts *pgalloc.MemoryFileOpts) string {
+	switch defrag {
+	case "always", "defer", "never":
+	case "madvise", "defer+madvise":
+		if mode != "on" {
+			return "off: shmem_enabled=advise, defrag=" + defrag + " (set " + HugepagesEnv + "=on to override)"
+		}
+	default:
+		if mode != "on" {
+			return "off: shmem_enabled=advise, defrag unknown"
+		}
+	}
+	opts.ExpectHugepages = true
+	opts.AdviseHugepage = true
+	if defrag == "" {
+		defrag = "unknown"
+	}
+	return "on: shmem_enabled=advise, defrag=" + defrag
 }
