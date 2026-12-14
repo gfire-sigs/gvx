@@ -24,10 +24,10 @@ import "testing"
 func TestHostCPUInfoOnAndroidReadsProcCPUInfo(t *testing.T) {
 	Initialize()
 	fs := HostFeatureSet()
-	if fs.cpuArchDec != 8 {
-		t.Errorf("CPU architecture = %d, want 8", fs.cpuArchDec)
+	if got := fs.CPUArchitecture(); got != 8 {
+		t.Errorf("CPU architecture = %d, want 8", got)
 	}
-	if fs.cpuImplHex == 0 {
+	if fs.CPUImplementer() == 0 {
 		t.Errorf("CPU implementer = 0, want the host's value")
 	}
 }
