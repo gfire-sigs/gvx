@@ -53,6 +53,9 @@ type WorkspaceCaps struct {
 	// hostfs can tell whether the file of a record still exists without
 	// walking the tree. Only Windows has it.
 	ExistsByID bool
+	// NoExec reports that the mounted host volume has MS_NOEXEC / ST_NOEXEC
+	// set, so host file descriptors cannot back PROT_EXEC mappings directly.
+	NoExec bool
 }
 
 // Caps returns the capabilities of the host volume that the probe recorded.

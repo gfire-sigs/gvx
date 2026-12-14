@@ -1076,6 +1076,7 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "golang.org/x/text/unicode/norm", "APFS stores names in NFD, requiring NFC conversion for guests"},
 	{[]string{"pkg/sentry/fsimpl/ext4lite"}, "pkg/errors", "toLinuxErr extracts *errors.Error values returned by the engine"},
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache"}, "pkg/sentry/kernel/pipe", "mknod FIFO files open via the VFS pipe implementation"},
+	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/sentry/fsutil", "read-only host file mappings translate to the host fd through fsutil.MmapPreciseFile without global memory accounting"},
 	{[]string{"pkg/sentry/platform/systrap"}, "golang.org/x/sys/*", "Windows and macOS host memory and child stub APIs"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/time", "Windows fast-path spin windows read the cycle and performance counters"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/pgalloc", "16 KB host sub-block layer allocates composite pages from pgalloc"},

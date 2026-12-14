@@ -465,6 +465,7 @@ func (s *Sandbox) applyMountAdd(req control.MountAddRequest, target, kind string
 				releaseExt()
 				return control.MountInfo{}, control.NewErrorf(control.CodeInvalidArgument, "open attached hostfs bind %q: %v%s", label, wsErr, unwritableMetaHint(wsErr, controlBindUnwritableMetaHint))
 			}
+			ws.SetDirectMmap(s.directMmapEnabled())
 			if sharedChunkMemory && mf != nil {
 				ws.SetChunkMemory(&memoryFileChunks{MemoryFile: mf})
 			}
@@ -549,6 +550,7 @@ func (s *Sandbox) applyMountAdd(req control.MountAddRequest, target, kind string
 		if err != nil {
 			return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "open bind mount %q: %v%s", hostPath, err, unwritableMetaHint(err, controlBindUnwritableMetaHint))
 		}
+		ws.SetDirectMmap(s.directMmapEnabled())
 		if sharedChunkMemory && mf != nil {
 			ws.SetChunkMemory(&memoryFileChunks{MemoryFile: mf})
 		}
