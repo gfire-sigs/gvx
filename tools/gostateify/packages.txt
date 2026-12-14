@@ -21,6 +21,7 @@ pkg/sentry/fsimpl/rpcfs tier1
 pkg/sentry/fsimpl/sys tier2
 pkg/sentry/fsimpl/tmpfs
 pkg/sentry/inet
+pkg/sentry/iouring tier1
 pkg/sentry/kernel tier2
 pkg/sentry/kernel/auth
 pkg/sentry/kernel/futex

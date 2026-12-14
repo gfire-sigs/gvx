@@ -38,8 +38,11 @@ import (
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) WithPinnedMappings(ctx context.Context, addr hostarch.Addr, length int, f func(safemem.BlockSeq) error) error {
+	if length <= 0 {
+		return linuxerr.EFAULT
+	}
 	ar, ok := mm.CheckIORange(addr, int64(length))
-	if !ok || length == 0 {
+	if !ok {
 		return linuxerr.EFAULT
 	}
 	_, err := mm.withInternalMappings(ctx, ar, hostarch.Write, true /* ignorePermissions */, func(ims safemem.BlockSeq) (uint64, error) {
@@ -52,4 +55,25 @@ func (mm *MemoryManager) WithPinnedMappings(ctx context.Context, addr hostarch.A
 		return uint64(length), nil
 	})
 	return err
+}
+
+// UsersCount returns the current MemoryManager user reference count.
+func (mm *MemoryManager) UsersCount() int32 {
+	return mm.users.Load()
+}
+
+// TryDecUsersNotLast drops one user reference of mm unless it is the last.
+// It returns false, and changes nothing, when the count is 1 or less. A
+// caller that must not run the teardown of DecUsers inline uses it and hands
+// the last reference to a goroutine that may block.
+func (mm *MemoryManager) TryDecUsersNotLast() bool {
+	for {
+		users := mm.users.Load()
+		if users <= 1 {
+			return false
+		}
+		if mm.users.CompareAndSwap(users, users-1) {
+			return true
+		}
+	}
 }

@@ -19,7 +19,7 @@ function normalizeBase(raw?: string): string {
 
 function normalizeSiteUrl(raw: string | undefined, base: string): string {
   const fallback = `https://gfire-sigs.github.io${base === '/' ? '/gvx/' : base}`;
-  const trimmed = (raw ?? fallback).trim();
+  const trimmed = (raw?.trim() || fallback).replace(/^http:\/\//i, 'https://');
   return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
 }
 
@@ -63,6 +63,7 @@ export default defineConfig({
   base: siteBase,
   srcDir: '.content',
   title: 'gvx',
+  titleTemplate: ':title | gvx',
   description: siteDescription,
   cleanUrls: true,
   lastUpdated: false,
@@ -84,6 +85,9 @@ export default defineConfig({
 
   transformPageData(pageData) {
     const rel = pageData.relativePath.replace(/\\/g, '/');
+    if (rel === 'getting-started.md' || rel === 'README.md') {
+      pageData.title = 'Getting Started';
+    }
     let routePath = '';
     if (rel === 'index.md') {
       routePath = '';
@@ -97,9 +101,12 @@ export default defineConfig({
 
     const canonicalUrl = `${siteUrl}${routePath}`;
     const ogImageUrl = `${siteUrl}og-image.png`;
-    const pageTitle = pageData.title
-      ? `${pageData.title} | gvx`
-      : 'gvx: Linux containers in one unprivileged process';
+    const pageTitle =
+      rel === 'index.md' || pageData.frontmatter.titleTemplate === false
+        ? pageData.title || 'gvx: Linux containers in one unprivileged process'
+        : pageData.title
+          ? `${pageData.title} | gvx`
+          : 'gvx: Linux containers in one unprivileged process';
     const pageDesc = (pageData.description || siteDescription).trim();
 
     pageData.frontmatter.head ??= [];
@@ -122,11 +129,16 @@ export default defineConfig({
           '@context': 'https://schema.org',
           '@type': 'SoftwareApplication',
           name: 'gvx',
+          alternateName: 'rungvx',
           applicationCategory: 'DeveloperApplication',
           operatingSystem: 'macOS, Windows, Linux, Android',
           description: siteDescription,
           url: siteUrl,
           codeRepository: 'https://github.com/gfire-sigs/gvx',
+          sameAs: [
+            'https://github.com/gfire-sigs/gvx',
+            'https://pkg.go.dev/z.gfire.dev/gvx/pkg/gvx',
+          ],
         }),
       ]);
     }
@@ -219,6 +231,7 @@ export default defineConfig({
         items: [
           { text: 'Overview & Install', link: '/getting-started' },
           { text: 'Compatibility', link: '/docs/compatibility' },
+          { text: 'Comparison (VM & runsc)', link: '/docs/comparison' },
           { text: 'Troubleshooting', link: '/docs/troubleshooting' },
           { text: 'Glossary', link: '/docs/glossary' },
         ],
@@ -230,6 +243,7 @@ export default defineConfig({
           { text: 'Kubernetes (k3s)', link: '/docs/recipes/kubernetes' },
           { text: 'Snapshot Images', link: '/docs/recipes/snapshot-image' },
           { text: 'Box64 (amd64 on ARM64)', link: '/docs/recipes/box64-amd64' },
+          { text: 'Blink (amd64 on ARM64)', link: '/docs/recipes/blink-amd64' },
         ],
       },
       {
@@ -271,6 +285,7 @@ export default defineConfig({
       {
         text: 'Project',
         items: [
+          { text: 'Community Ecosystem', link: '/docs/ecosystem' },
           { text: 'Security Policy', link: '/security' },
           { text: 'Contributing', link: '/contributing' },
           { text: 'Changelog', link: '/changelog' },
