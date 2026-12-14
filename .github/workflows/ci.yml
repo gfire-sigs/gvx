@@ -211,10 +211,17 @@ jobs:
           echo "::group::build android/arm64"
           GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./...
           echo "::endgroup::"
-          # go build skips test files. Compile, without running, the packages
-          # that have Android-only test files.
+          # go build skips test files. Compile, without running, the tests of
+          # every package whose source or test files differ on android/arm64.
           echo "::group::compile android/arm64 tests"
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go test -exec /usr/bin/true -run '^$' ./pkg/cpuid ./pkg/sentry/platform/systrap
+          android_pkgs="$(comm -13 \
+            <(GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go list -f '{{.ImportPath}} {{.GoFiles}} {{.TestGoFiles}} {{.XTestGoFiles}}' ./... | sort) \
+            <(GOOS=android GOARCH=arm64 CGO_ENABLED=0 go list -f '{{.ImportPath}} {{.GoFiles}} {{.TestGoFiles}} {{.XTestGoFiles}}' ./... | sort) \
+            | awk '$0 !~ / \[\] \[\]$/ {print $1}')"
+          test -n "$android_pkgs"
+          out="$(GOOS=android GOARCH=arm64 CGO_ENABLED=0 go test -exec true -run '^$' $android_pkgs)"
+          printf '%s\n' "$out"
+          ! printf '%s\n' "$out" | grep -Fq '[no test files]'
           echo "::endgroup::"
 
   linux:
