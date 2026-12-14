@@ -4,7 +4,7 @@ This guide shows how to run the programs of a `linux/amd64` OCI image on an ARM6
 
 Box64 runs as an ordinary `linux/arm64` program inside the sandbox. The `amd64` root filesystem lives in a named volume, and `chroot` makes it the root directory of the translated programs.
 
-Follow the steps below to build Box64 and run an image, or consult [`../compatibility.md`](../compatibility.md) and [`../cli.md`](../cli.md) for reference.
+Follow the steps below to build Box64 and run an image, or consult [`../compatibility.md`](../compatibility.md) and [`../cli.md`](../cli.md) for reference. If you need Alpine (`musl`) images, static `amd64` binaries, scripts with `amd64` interpreter lines, or `system(3)` and `popen(3)` support, see the companion [Blink recipe](blink-amd64.md).
 
 ## 1. Architecture of the Setup
 

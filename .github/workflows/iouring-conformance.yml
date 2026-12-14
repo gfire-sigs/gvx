@@ -1,0 +1,152 @@
+# Runs Linux 6.18 io_uring equivalence and conformance suites with path-gated
+# PR efficiency and change-gated nightly execution.
+#
+# Execution tiers:
+# - pull_request (paths filtered to io_uring): fast core tier (Linux amd64 +
+#   Darwin arm64) running strict Linux parity and regression tests plus the
+#   auto-detected Wave 2+ guest differential oracle.
+# - push (main, paths filtered), workflow_dispatch, and schedule (nightly):
+#   full tier across Linux amd64/arm64, Darwin arm64, and Windows amd64.
+# - Nightly schedule is strictly change-gated: the select job checks whether
+#   any io_uring path changed since the last successful run on main and skips
+#   all matrix jobs in seconds when nothing changed.
+#
+# Isolation: read-only contents permission, persist-credentials: false, zero
+# secrets, and zero coupling to release.yml.
+name: iouring-conformance
+
+on:
+  pull_request:
+    paths:
+      - "pkg/sentry/iouring/**"
+      - "pkg/sentry/fsimpl/iouringfs/**"
+      - "pkg/sentry/syscalls/linux/*iouring*"
+      - "pkg/abi/linux/*iouring*"
+      - "scripts/iouring-conformance/**"
+      - ".github/workflows/iouring-conformance.yml"
+  push:
+    branches: [main]
+    paths:
+      - "pkg/sentry/iouring/**"
+      - "pkg/sentry/fsimpl/iouringfs/**"
+      - "pkg/sentry/syscalls/linux/*iouring*"
+      - "pkg/abi/linux/*iouring*"
+      - "scripts/iouring-conformance/**"
+      - ".github/workflows/iouring-conformance.yml"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Execution tier: fast or full"
+        type: choice
+        default: full
+        options: [fast, full]
+
+concurrency:
+  group: iouring-conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  select:
+    name: select conformance tier and change gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+      tier: ${{ steps.gate.outputs.tier }}
+      matrix: ${{ steps.gate.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide tier and enforce change-gated nightly
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TIER: ${{ inputs.tier }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          watch_paths=(
+            "pkg/sentry/iouring"
+            "pkg/sentry/fsimpl/iouringfs"
+            "pkg/sentry/syscalls/linux"
+            "pkg/abi/linux"
+            "scripts/iouring-conformance"
+            ".github/workflows/iouring-conformance.yml"
+          )
+
+          should_run=true
+          tier=full
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            tier=fast
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tier="${INPUT_TIER:-full}"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            # Match only full-tier base-repo runs (push or schedule) so manual
+            # fast-tier dispatches or fork PRs from a branch named "main" never
+            # mask regressions or disrupt the change gate.
+            last_sha=$(gh api "/repos/${REPO}/actions/workflows/iouring-conformance.yml/runs?branch=main&status=success&per_page=20" \
+              --jq '[.workflow_runs[] | select(.event == "push" or .event == "schedule")][0].head_sha // ""' 2>/dev/null || true)
+            if [ -n "$last_sha" ] && git cat-file -e "${last_sha}^{commit}" 2>/dev/null; then
+              changed=$(git diff --name-only "${last_sha}..HEAD" -- "${watch_paths[@]}" | grep -E '(^pkg/sentry/iouring/|^pkg/sentry/fsimpl/iouringfs/|iouring|^scripts/iouring-conformance/|^\.github/workflows/iouring-conformance\.yml$)' || true)
+              if [ -z "$changed" ]; then
+                echo "No io_uring changes since last successful run (${last_sha}); skipping nightly conformance."
+                should_run=false
+              else
+                echo "Detected io_uring changes since ${last_sha}:"
+                echo "$changed"
+              fi
+            else
+              echo "No prior successful run SHA found on main; running full conformance once."
+            fi
+          fi
+
+          if [ "$tier" = "fast" ]; then
+            matrix='[{"os":"ubuntu-24.04","label":"linux/amd64","race":"1"},{"os":"macos-26","label":"darwin/arm64","race":"1"}]'
+          else
+            matrix='[{"os":"ubuntu-24.04","label":"linux/amd64","race":"1"},{"os":"ubuntu-24.04-arm","label":"linux/arm64","race":"1"},{"os":"macos-26","label":"darwin/arm64","race":"1"},{"os":"windows-latest","label":"windows/amd64","race":"1"}]'
+          fi
+
+          echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
+          echo "tier=${tier}" >> "$GITHUB_OUTPUT"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
+  conformance:
+    name: io_uring Linux parity (${{ needs.select.outputs.tier }} - ${{ matrix.label }})
+    needs: select
+    if: needs.select.outputs.should_run == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.select.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run io_uring Linux 6.18 parity and conformance harness
+        shell: bash
+        env:
+          IOURING_CONFORMANCE_TIER: ${{ needs.select.outputs.tier }}
+          IOURING_CONFORMANCE_RACE: ${{ matrix.race }}
+        run: ./scripts/iouring-conformance/run.sh --tier "$IOURING_CONFORMANCE_TIER"
