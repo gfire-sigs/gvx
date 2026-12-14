@@ -16,6 +16,7 @@ package iouring
 
 import (
 	goctx "context"
+	"errors"
 	"math"
 	"sync"
 	"testing"
@@ -826,6 +827,7 @@ func TestTimeoutRemoveRejectsInvalidFlagsAndDurationOverflow(t *testing.T) {
 	cases := []struct {
 		name string
 		sqe  linux.IOUringSqe
+		want error
 	}{
 		{
 			name: "fixed_file_flag",
@@ -833,18 +835,23 @@ func TestTimeoutRemoveRejectsInvalidFlagsAndDurationOverflow(t *testing.T) {
 				Opcode: linux.IORING_OP_TIMEOUT_REMOVE,
 				Flags:  linux.IOSQE_FIXED_FILE,
 			},
+			want: linuxerr.EINVAL,
 		},
 		{
+			// Linux io_timeout_remove_prep accepts both update flags and then
+			// fails get_timespec64 on the NULL addr2 with -EFAULT.
 			name: "both_update_flags",
 			sqe: sqeWithOpFlags(linux.IOUringSqe{
 				Opcode: linux.IORING_OP_TIMEOUT_REMOVE,
 			}, linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE),
+			want: linuxerr.EFAULT,
 		},
 		{
 			name: "etime_success_on_remove",
 			sqe: sqeWithOpFlags(linux.IOUringSqe{
 				Opcode: linux.IORING_OP_TIMEOUT_REMOVE,
 			}, linux.IORING_TIMEOUT_ETIME_SUCCESS),
+			want: linuxerr.EINVAL,
 		},
 	}
 	for _, tc := range cases {
@@ -852,8 +859,8 @@ func TestTimeoutRemoveRejectsInvalidFlagsAndDurationOverflow(t *testing.T) {
 			sqe := tc.sqe
 			req := &Request{SQE: sqe, ring: r}
 			err := prepTimeoutRemove(nil, &sqe, req)
-			if !linuxerr.Equals(linuxerr.EINVAL, err) {
-				t.Fatalf("prepTimeoutRemove(%s) = %v, want EINVAL", tc.name, err)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("prepTimeoutRemove(%s) = %v, want %v", tc.name, err, tc.want)
 			}
 		})
 	}
