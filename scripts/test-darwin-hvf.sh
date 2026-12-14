@@ -25,12 +25,13 @@ fi
 for name in $(compgen -e); do
 	case $name in GVX_*) unset "$name" ;; esac
 done
+unset GOOS GOARCH GOARM64 GOAMD64 CGO_ENABLED GOWORK GOENV
 export GVX_E2E_REQUIRE_NETWORK=1 GOFLAGS=-mod=readonly
 exec_signed="$PWD/scripts/codesign-exec.sh"
 owned=$(scripts/ci-owned.sh)
 
 # shellcheck disable=SC2086
-go test -race -count=1 -exec "$exec_signed" $owned ./pkg/sentry/platform/systrap/...
+go test -race -count=1 -timeout 60m -exec "$exec_signed" $owned ./pkg/sentry/platform/systrap/...
 go test -count=1 -timeout 60m -exec "$exec_signed" ./pkg/hostlockdown/ ./pkg/gvx/ ./e2e/
 go -C ext test -race -count=1 -timeout 60m -tags ext_all -exec "$exec_signed" ./...
 

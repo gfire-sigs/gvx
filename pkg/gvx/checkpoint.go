@@ -981,7 +981,10 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	manifest := s.buildCheckpointManifest()
 	manifest.Eth0 = eth0
 	hostRAM, _ := hostMemory()
-	manifest.MemoryLimitBytes, _ = effectiveMemoryLimit(s.liveMemoryBytes.Load(), hostRAM, s.cfg.Tuning)
+	s.mu.Lock()
+	curTune := s.cfg.Tuning
+	s.mu.Unlock()
+	manifest.MemoryLimitBytes, _ = effectiveMemoryLimit(s.liveMemoryBytes.Load(), hostRAM, curTune)
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return fmt.Errorf("gvx: marshal checkpoint manifest: %w", err)

@@ -46,6 +46,38 @@ func directMmapHostSupported() bool {
 		os.Getpagesize() == int(hostarch.PageSize)
 }
 
+// maxDirectTranslate caps optional readahead in Translate so a fault on a
+// large sparse file does not map gigabytes at once.
+const maxDirectTranslate = 4 << 20
+
+func (c *fileData) hasDirect() bool {
+	c.DataMu.Lock()
+	defer c.DataMu.Unlock()
+	return c.direct != nil
+}
+
+func fileSizePageEnd(size int64) (uint64, bool) {
+	if size <= 0 {
+		return 0, true
+	}
+	return hostarch.PageRoundUp(uint64(size))
+}
+
+func boundDirectRange(required, optional memmap.MappableRange, maxBytes uint64) memmap.MappableRange {
+	if required.Length() >= maxBytes {
+		return required
+	}
+	if optional.Length() <= maxBytes {
+		return optional
+	}
+	optional.Start = required.Start
+	if optional.Length() <= maxBytes {
+		return optional
+	}
+	optional.End = optional.Start + maxBytes
+	return optional
+}
+
 // attachDirectLocked attaches a host mapping file when c becomes active
 // through a read-only handle (fresh). When a writable handle replaces it, c
 // moves the host mapping file to staleDirect and uses the chunk cache.
@@ -55,7 +87,7 @@ func directMmapHostSupported() bool {
 // Preconditions: c.DataMu is locked for writing.
 func (c *fileData) attachDirectLocked(h *hostHandle, writable, fresh bool) {
 	switch {
-	case fresh && !writable && c.ino.fs.ws.DirectMmap():
+	case fresh && !writable && h.flags == os.O_RDONLY && c.ino.fs.ws.DirectMmap():
 		fd, err := h.dupFD()
 		if err != nil {
 			log.Debugf("hostfs: direct mmap unavailable, using the chunk cache: %v", err)
@@ -116,6 +148,9 @@ func (c *fileData) releaseStaleDirect(stale []*fsutil.MmapPreciseFile) {
 // Translate implements memmap.Mappable.Translate. It shadows the method of the
 // embedded cache and maps the host file when c has a host mapping file.
 func (c *fileData) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	if !required.WellFormed() || required.Length() == 0 {
+		return nil, &memmap.BusError{Err: linuxerr.EINVAL}
+	}
 	c.DataMu.Lock()
 	if c.direct == nil {
 		c.DataMu.Unlock()
@@ -128,13 +163,21 @@ func (c *fileData) Translate(ctx context.Context, required, optional memmap.Mapp
 	if at.Write {
 		return nil, &memmap.BusError{Err: linuxerr.EACCES}
 	}
-	pgend, _ := hostarch.PageRoundUp(uint64(c.size))
+	pgend, ok := fileSizePageEnd(c.size)
+	if !ok {
+		return nil, &memmap.BusError{Err: linuxerr.EFBIG}
+	}
 	if required.End > pgend || optional.End > pgend {
 		// Refresh cached size on demand so host-side appends do not produce a
 		// spurious SIGBUS when no inotify watch is active.
 		if info, err := c.mh.fstat(c.ino.fs.ws.host); err == nil {
-			c.size = info.size
-			pgend, _ = hostarch.PageRoundUp(uint64(c.size))
+			c.size = max(info.size, 0)
+			pgend, ok = fileSizePageEnd(c.size)
+			if !ok {
+				return nil, &memmap.BusError{Err: linuxerr.EFBIG}
+			}
+		} else if required.End > pgend {
+			return nil, &memmap.BusError{Err: translateHostError(err)}
 		}
 	}
 	var beyondEOF bool
@@ -148,10 +191,11 @@ func (c *fileData) Translate(ctx context.Context, required, optional memmap.Mapp
 	if optional.End > pgend {
 		optional.End = pgend
 	}
+	mr := boundDirectRange(required, optional, maxDirectTranslate)
 	ts := []memmap.Translation{{
-		Source: optional,
+		Source: mr,
 		File:   c.direct,
-		Offset: optional.Start,
+		Offset: mr.Start,
 		Perms:  hostarch.ReadExecute,
 	}}
 	if beyondEOF {

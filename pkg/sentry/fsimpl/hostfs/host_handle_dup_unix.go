@@ -35,6 +35,9 @@ func (h *hostHandle) dupFD() (int, error) {
 	if err := rc.Control(func(fd uintptr) {
 		nfd, dupErr = unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 0)
 	}); err != nil {
+		if nfd >= 0 {
+			_ = unix.Close(nfd)
+		}
 		return -1, err
 	}
 	return nfd, dupErr
