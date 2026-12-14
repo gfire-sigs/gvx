@@ -424,6 +424,11 @@ type MemoryFileOpts struct {
 	// space than the sandbox may use.
 	MaxLoadBytes uint64
 
+	// MaxCommittedBytes, if not zero, bounds the total length of mem_acct
+	// ranges that LoadFrom accepts from saved metadata. On Unix only
+	// known_committed ranges count; on Windows all mem_acct ranges count.
+	MaxCommittedBytes uint64
+
 	// SharedSection, on Windows, backs each chunk with an anonymous
 	// pagefile-backed section so cross-process platforms such as Windows
 	// systrap can map views into stub processes with MapViewOfFile3. When
@@ -1568,6 +1573,7 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 			decommitFR.Start = firstHugeStart
 			freeFR.Start = firstHugeStart
 		} else {
+			f.subreleased[firstHugeStart] = newSubrel
 			decommitFR.Start = fr.Start
 			freeFR.Start = firstHugeEnd
 		}
@@ -1586,6 +1592,7 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 			decommitFR.End = lastHugeEnd
 			freeFR.End = lastHugeEnd
 		} else {
+			f.subreleased[lastHugeStart] = newSubrel
 			decommitFR.End = fr.End
 			freeFR.End = lastHugeStart
 		}

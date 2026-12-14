@@ -15,6 +15,7 @@
 package gvx
 
 import (
+	"math"
 	"sync"
 	"time"
 
@@ -73,16 +74,21 @@ func effectiveMemoryLimit(configured int64, hostRAM uint64, t tuning.Values) (ui
 // restoreFileLimit returns the largest backing file size in bytes that a
 // restore accepts for the kernel memory file, or zero for no limit. The
 // guard of a running sandbox keeps committed memory below its memory limit,
-// and the file can hold uncommitted address space beyond it, so the bound is
-// twice the limit plus one 1 GiB chunk. The limit is the larger of the limit
-// of the restoring sandbox and the limit that the bundle recorded at save
-// time, so a restore on a smaller host or with a smaller configured limit
-// still accepts a bundle of a larger sandbox. Zero for both means no limit.
+// and the file can hold uncommitted address space in both the small-page and
+// huge-page chunk pools, so the bound is twice the limit plus two 1 GiB
+// chunks. The limit is the larger of the limit of the restoring sandbox and
+// the limit that the bundle recorded at save time, so a restore on a smaller
+// host or with a smaller configured limit still accepts a bundle of a larger
+// sandbox. Zero for both means no limit.
 func restoreFileLimit(restoreLimit, savedLimit uint64) uint64 {
 	limit := max(restoreLimit, savedLimit)
 	if limit == 0 {
 		return 0
 	}
 	const chunk = 1 << 30
-	return 2*limit + chunk
+	const maxSafe = (math.MaxUint64 - 2*chunk) / 2
+	if limit > maxSafe {
+		return math.MaxUint64
+	}
+	return 2*limit + 2*chunk
 }

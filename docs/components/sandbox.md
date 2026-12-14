@@ -85,7 +85,7 @@ The SDK leaves four tasks to its caller. `rungvx run` performs all of them in `p
 3. **Checkpoint bundle**: `Restore` opens `state.img`, `pages.meta`, and `pages.img` read-only before lockdown. It loads the pages and kernel state after lockdown.
 4. **Image**: When `Config` specifies no layer tar, image, ELF bytes, or binary path (`hasLayerSource` is false), `openManifestLayers` opens the manifest's layers. Otherwise, `Restore` calls `initOCILayers` as in `New`.
 5. **Mounts and network**: `openMountsForRestore` and `openServeMountsForRestore` reopen the saved mounts. `validateCheckpointManifest` compares them with the manifest. `initNetstackForRestore` rebuilds the Netstack in place of `initNetstack`.
-6. **Memory**: `createKernelMemoryFile` receives `restoreFileLimit`, equal to twice the larger of the effective and saved memory limits plus 1 GiB.
+6. **Memory**: `createKernelMemoryFile` receives `restoreFileLimit`, equal to twice the larger of the effective and saved memory limits plus 2 GiB.
 
 `Run` then calls `runRestoredKernel` in `pkg/gvx/kernel_runner.go` instead of `runWithKernel`. [`architecture.md` Section 3.13](../architecture.md#313-pre-lockdown-checkpoint-and-restore) lists the bundle files and their bounds.
 
@@ -120,7 +120,7 @@ This table maps each file in `pkg/gvx` to its role.
 | `config.go` | `Config` and its normalization, `PlatformType`, `NetworkMode`, the parsers for port and Unix forwards. |
 | `command.go` | Guest `argv` from image `Entrypoint` and `Cmd`, environment merge, default `PATH`, `HOME`, and `HOSTNAME`. |
 | `resources.go` | `ParseMemory`, `ParseCPUs`, `guestCPUs`, and `memoryGuard`, which polls guest memory use and kills the guest above the limit. |
-| `hostmem.go`, `hostmem_darwin.go`, `hostmem_linux.go`, `hostmem_windows.go` | Host RAM size, reported memory total, effective memory limit, and restore file limit. |
+| `hostmem.go`, `hostmem_darwin.go`, `hostmem_linux.go`, `hostmem_windows.go`, `hugepages.go` | Host RAM size, reported memory total, effective memory limit, restore file limit, and Linux transparent huge page policy. |
 | `boot_vfs.go` | Filesystem registration, the root mount namespace of the kernel, guest root overlay, `/proc`, `/sys`, `/dev`, and configured mounts. |
 | `boot_net.go` | Root network namespace, default `/etc` files, NAT and WireGuard stacks, port forwarder pre-binding, and `--auto-publish`. |
 | `state_bridge.go` | Declarations of `ttyState`, `stdinPump`, `stdioDevice`, `stdioFD`, `guestNetnsCreator`, and `memoryFileChunks` with restore hooks. Context keys carry restore stdio, its collector, and the network-namespace hook. |
