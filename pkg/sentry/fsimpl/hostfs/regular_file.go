@@ -27,6 +27,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/safemem"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/chunkcache"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/fsutilx"
@@ -217,12 +218,16 @@ func (d *dentry) initRegularFD(ctx context.Context, rp *vfs.ResolvingPath, opts 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *regularFD) Release(ctx context.Context) {
 	fd.dentry.fs.untrackRegularFD(fd)
+	lh := fd.lazyH.Swap(nil)
+	if fd.h != nil || lh != nil {
+		fd.dentry.inode.data.clearPending(fd.h, lh)
+	}
 	// A close error at the last reference has no caller to report to. fsync
 	// and close(2) through OnClose report write-back failures.
 	if fd.h != nil {
 		_ = fd.h.decRef()
 	}
-	if lh := fd.lazyH.Swap(nil); lh != nil {
+	if lh != nil {
 		_ = lh.decRef()
 	}
 }
@@ -485,6 +490,9 @@ func (fd *regularFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
 func (fd *regularFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
+	if opts.Length == 0 || !hostarch.IsPageAligned(opts.Offset) || opts.GrowsDown {
+		return linuxerr.EINVAL
+	}
 	if err := fd.dentry.inode.checkMapping(opts); err != nil {
 		return err
 	}
@@ -497,7 +505,7 @@ func (fd *regularFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) e
 	}
 	writable := !opts.Private && opts.MaxPerms.Write && fd.vfsfd.IsWritable() && fd.vfsfd.IsReadable()
 	fd.dentry.inode.data.reserveHandle(h, writable)
-	opts.SentryOwnedContent = writable || !fd.dentry.inode.fs.ws.DirectMmap()
+	opts.SentryOwnedContent = writable || (!fd.dentry.inode.fs.ws.DirectMmap() && !fd.dentry.inode.data.hasDirect())
 	return nil
 }
 
@@ -592,9 +600,14 @@ func (c *fileData) init(ino *inode) {
 }
 
 func (c *fileData) ChunkMemory() chunkcache.ChunkMemory { return c.ino.fs.ws.chunkMemory() }
-func (c *fileData) FileSizeLocked() uint64              { return uint64(c.size) }
-func (c *fileData) TranslateError(err error) error      { return translateHostError(err) }
-func (c *fileData) MayUseHugepages() bool               { return false }
+func (c *fileData) FileSizeLocked() uint64 {
+	if c.size <= 0 {
+		return 0
+	}
+	return uint64(c.size)
+}
+func (c *fileData) TranslateError(err error) error { return translateHostError(err) }
+func (c *fileData) MayUseHugepages() bool          { return false }
 
 func (c *fileData) CanTranslateLocked(write bool) error {
 	if c.mh == nil {
@@ -682,19 +695,33 @@ func (c *fileData) reserveHandle(h *hostHandle, writable bool) {
 	c.pendingWritable = writable
 }
 
+// clearPending drops a pending reservation owned by h1 or h2 so closing a file
+// after an aborted mmap does not pin a host descriptor.
+func (c *fileData) clearPending(h1, h2 *hostHandle) {
+	c.DataMu.Lock()
+	var drop *hostHandle
+	if c.pending != nil && (c.pending == h1 || c.pending == h2) {
+		drop = c.pending
+		c.pending = nil
+		c.pendingWritable = false
+	}
+	c.DataMu.Unlock()
+	if drop != nil {
+		_ = drop.decRef()
+	}
+}
+
 // restorePendingLocked consumes a pending reservation that satisfies writable
 // and attaches it when no sufficient handle is attached. A read-only
-// reservation stays untouched for a writable AddMapping so a failed reopen
-// leaks no handle or chunk table.
+// AddMapping never upgrades mhWritable using a stale writable reservation.
 func (c *fileData) restorePendingLocked(writable bool) error {
 	p := c.pending
 	if p == nil || (writable && !c.pendingWritable) {
 		return nil
 	}
-	pw := c.pendingWritable
 	c.pending = nil
 	c.pendingWritable = false
-	err := c.attachLocked(p, pw)
+	err := c.attachLocked(p, writable)
 	_ = p.decRef()
 	return err
 }
@@ -718,7 +745,7 @@ func (c *fileData) release() {
 // file. A chunk stays dirty while a writable mapping exists, because the guest
 // can modify it at any time.
 func (c *fileData) FlushLocked(start, end uint64) error {
-	if len(c.Chunks) == 0 || c.mh == nil {
+	if len(c.Chunks) == 0 || c.mh == nil || c.size <= 0 {
 		return nil
 	}
 	var f *os.File
@@ -770,6 +797,9 @@ func (c *fileData) writeThrough(off int64, p []byte) {
 
 // truncated adjusts the cache after the host file changed size.
 func (c *fileData) truncated(size int64) {
+	if size < 0 {
+		size = 0
+	}
 	if !c.Active.Load() {
 		return
 	}

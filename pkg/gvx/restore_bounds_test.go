@@ -82,3 +82,12 @@ func TestManifestWithoutMemoryLimitMeansUnknown(t *testing.T) {
 		t.Fatalf("a manifest without memory_limit_bytes = (%+v, %v), want a zero limit", old, err)
 	}
 }
+
+func TestOpenManifestLayersRejectsExcessLayers(t *testing.T) {
+	sb := &Sandbox{}
+	digests := make([]string, maxManifestLayers+1)
+	err := sb.openManifestLayers(digests)
+	if !errors.Is(err, ErrCheckpointManifest) || !strings.Contains(err.Error(), "above limit") {
+		t.Fatalf("openManifestLayers(%d) = %v, want ErrCheckpointManifest limit error", len(digests), err)
+	}
+}

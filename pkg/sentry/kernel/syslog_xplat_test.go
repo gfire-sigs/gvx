@@ -91,3 +91,68 @@ func TestKernelLogRegistryReleasesDroppedKernels(t *testing.T) {
 		t.Fatal("kernelLogs retained an unreferenced Kernel instance")
 	}
 }
+
+func TestKernelLogResizeAndAfterLoadClamp(t *testing.T) {
+	k := &Kernel{}
+	k.SetKernelLogBufLen(KernelLogMinBufLen * 8)
+	kl := k.KernelLog()
+	for i := range 200 {
+		kl.Printkf(LogInfo, "line-%03d-%s", i, strings.Repeat("x", 64))
+	}
+
+	// Shrinking via ResizeKernelLogBufLen must evict oldest records and enforce
+	// the new bound on an already-initialized ring.
+	k.ResizeKernelLogBufLen(KernelLogMinBufLen)
+	if got := k.KernelLogBufLen(); got != KernelLogMinBufLen {
+		t.Fatalf("KernelLogBufLen after shrink = %d, want %d", got, KernelLogMinBufLen)
+	}
+	kl.mu.Lock()
+	used := kl.used
+	live := len(kl.records) - kl.first
+	maxRecs := kl.maxRecords
+	kl.mu.Unlock()
+	if used > KernelLogMinBufLen {
+		t.Fatalf("used = %d after shrink, exceeds %d", used, KernelLogMinBufLen)
+	}
+	if live > maxRecs {
+		t.Fatalf("live records = %d after shrink, exceeds maxRecords %d", live, maxRecs)
+	}
+
+	// Simulate hostile deserialized metadata with oversized bufLen/maxRecords
+	// and tampered used=0; afterLoad must clamp and recompute.
+	hostile := &KernelLog{
+		bufLen:     KernelLogMaxBufLen + 1,
+		maxRecords: 1 << 30,
+		records:    make([]KernelLogRecord, 200),
+		used:       0,
+	}
+	hostile.afterLoad(nil)
+	if got := hostile.BufLen(); got != KernelLogMaxBufLen {
+		t.Fatalf("hostile BufLen after afterLoad = %d, want %d", got, KernelLogMaxBufLen)
+	}
+	hostile.Resize(KernelLogMinBufLen)
+	hostile.mu.Lock()
+	hostileLive := len(hostile.records) - hostile.first
+	hostileMax := hostile.maxRecords
+	hostile.mu.Unlock()
+	if hostileLive > hostileMax {
+		t.Fatalf("hostile live records = %d, exceeds maxRecords %d", hostileLive, hostileMax)
+	}
+
+	// Valid bufLen/maxRecords with tampered first/used must still be repaired
+	// unconditionally by afterLoad.
+	tampered := &KernelLog{
+		bufLen:     KernelLogMinBufLen,
+		maxRecords: KernelLogMinBufLen >> logAvgRecordBits,
+		records:    make([]KernelLogRecord, 8),
+		first:      -1,
+		used:       -(1 << 60),
+	}
+	tampered.afterLoad(nil)
+	tampered.mu.Lock()
+	badFirst := tampered.first != 0 || tampered.used != 0 || len(tampered.records) != 0
+	tampered.mu.Unlock()
+	if badFirst {
+		t.Fatal("afterLoad did not repair tampered first/used on valid bufLen")
+	}
+}
