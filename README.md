@@ -7,11 +7,11 @@ This branch records automated cross-platform `TestE2EMicroBench` latency and hos
 | Target | Backend | Commit | `host_new` | `getpid` | `open_close` | `pipe_pingpong` | `futex_pingpong` | `fork_wait` | `fork_exec_true` | `shm_sparse_idle` |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `darwin/arm64` | `hvf` | `ce792c97` | 11.39 ms | 1.3 us (206%) | 5.2 us (257%) | 15.1 us (401%) | 25.9 us (566%) | 940.2 us (293%) | 232.0 us (323%) | 0.3% CPU |
-| `linux/amd64` | `systrap` | `64525483` | 119.26 ms | 2.8 us (103%) | 9.7 us (110%) | 13.6 us (117%) | 4.1 us (108%) | 2.50 ms (175%) | 403.5 us (126%) | 0.2% CPU |
-| `linux/arm64` | `systrap` | `64525483` | 1.59 ms | 2.6 us (101%) | 9.1 us (109%) | 12.0 us (108%) | 4.1 us (102%) | 1.32 ms (185%) | 375.9 us (115%) | 0.2% CPU |
+| `linux/amd64` | `systrap` | `798048b8` | 1.39 ms | 2.9 us (103%) | 8.7 us (113%) | 13.9 us (111%) | 4.2 us (107%) | 2.33 ms (178%) | 409.4 us (125%) | 0.2% CPU |
+| `linux/arm64` | `systrap` | `798048b8` | 1.65 ms | 3.0 us (102%) | 10.6 us (111%) | 15.6 us (113%) | 4.8 us (104%) | 2.28 ms (179%) | 668.1 us (116%) | 0.3% CPU |
 | `windows/amd64` | `systrap` | `64525483` | 65.91 ms | 532 ns (104%) | 4.2 us (118%) | 47.1 us (108%) | 43.0 us (118%) | 8.82 ms (135%) | 5.92 ms (77%) | 1.6% CPU |
 | `windows/amd64` | `whpx` | `64525483` | 36.48 ms | 11.8 us (105%) | 27.7 us (119%) | 81.6 us (149%) | 69.8 us (148%) | 1.25 ms (213%) | 1.16 ms (149%) | 0.0% CPU |
-| `windows/arm64` | `systrap` | `64525483` | 98.93 ms | 969 ns (95%) | 5.4 us (111%) | 32.0 us (121%) | 26.6 us (115%) | 20.26 ms (31%) | 20.11 ms (13%) | 0.8% CPU |
+| `windows/arm64` | `systrap` | `798048b8` | 101.80 ms | 1.0 us (72%) | 6.6 us (72%) | 32.4 us (124%) | 27.9 us (114%) | 23.98 ms (28%) | 22.79 ms (14%) | 0.8% CPU |
 
 ## Historical Trend (Last 10 Runs per Target)
 
@@ -25,6 +25,7 @@ This branch records automated cross-platform `TestE2EMicroBench` latency and hos
 
 | Timestamp (UTC) | Commit | `getpid` | `pipe_pingpong` | `futex_pingpong` | `fork_wait` | `fork_exec_true` | `shm_sparse_idle` | Failures |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2026-12-14T21:58:06Z` | `798048b8` | 2.9 us (103%) | 13.9 us (111%) | 4.2 us (107%) | 2.33 ms (178%) | 409.4 us (125%) | 0.2% CPU | 0 |
 | `2026-12-14T14:20:10Z` | `64525483` | 2.8 us (103%) | 13.6 us (117%) | 4.1 us (108%) | 2.50 ms (175%) | 403.5 us (126%) | 0.2% CPU | 0 |
 | `2026-12-14T14:06:24Z` | `a7bbbcef` | 2.9 us (102%) | 13.5 us (119%) | 4.1 us (107%) | 2.54 ms (175%) | 401.2 us (124%) | 0.2% CPU | 0 |
 | `2026-12-14T10:26:20Z` | `536259cb` | 2.9 us (103%) | 13.8 us (116%) | 4.2 us (107%) | 2.26 ms (177%) | 420.1 us (126%) | 0.2% CPU | 0 |
@@ -34,12 +35,12 @@ This branch records automated cross-platform `TestE2EMicroBench` latency and hos
 | `2026-12-13T04:45:38Z` | `076513fa` | 3.0 us (103%) | 13.7 us (113%) | 4.2 us (104%) | 1.99 ms (174%) | 314.7 us (123%) | 0.3% CPU | 0 |
 | `2026-12-12T08:52:22Z` | `dc4073df` | 2.8 us (103%) | 13.9 us (118%) | 4.2 us (106%) | 2.09 ms (182%) | 421.8 us (125%) | 0.2% CPU | 0 |
 | `2026-12-12T06:50:02Z` | `8a134421` | 3.6 us (103%) | 17.4 us (114%) | 5.3 us (106%) | 1.68 ms (183%) | 430.5 us (127%) | 0.2% CPU | 0 |
-| `2026-12-12T03:19:02Z` | `bb1627ed` | 4.3 us (104%) | 20.7 us (116%) | 7.1 us (106%) | 2.28 ms (186%) | 434.2 us (124%) | 0.3% CPU | 0 |
 
 ### `linux/arm64` (`systrap`)
 
 | Timestamp (UTC) | Commit | `getpid` | `pipe_pingpong` | `futex_pingpong` | `fork_wait` | `fork_exec_true` | `shm_sparse_idle` | Failures |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2026-12-14T21:58:06Z` | `798048b8` | 3.0 us (102%) | 15.6 us (113%) | 4.8 us (104%) | 2.28 ms (179%) | 668.1 us (116%) | 0.3% CPU | 0 |
 | `2026-12-14T14:20:10Z` | `64525483` | 2.6 us (101%) | 12.0 us (108%) | 4.1 us (102%) | 1.32 ms (185%) | 375.9 us (115%) | 0.2% CPU | 0 |
 | `2026-12-14T14:06:24Z` | `a7bbbcef` | 3.1 us (102%) | 15.8 us (113%) | 5.0 us (103%) | 2.48 ms (178%) | 680.9 us (116%) | 0.3% CPU | 0 |
 | `2026-12-14T10:26:20Z` | `536259cb` | 3.2 us (102%) | 16.5 us (114%) | 5.0 us (105%) | 2.09 ms (176%) | 711.7 us (116%) | 0.3% CPU | 0 |
@@ -49,7 +50,6 @@ This branch records automated cross-platform `TestE2EMicroBench` latency and hos
 | `2026-12-13T04:45:38Z` | `076513fa` | 2.5 us (101%) | 11.7 us (107%) | 4.0 us (103%) | 1.67 ms (175%) | 362.6 us (113%) | 0.2% CPU | 0 |
 | `2026-12-12T08:52:22Z` | `dc4073df` | 3.1 us (102%) | 15.8 us (113%) | 5.0 us (104%) | 1.94 ms (178%) | 707.2 us (117%) | 0.3% CPU | 0 |
 | `2026-12-12T06:50:02Z` | `8a134421` | 2.5 us (101%) | 11.8 us (109%) | 4.1 us (102%) | 1.71 ms (182%) | 370.5 us (113%) | 0.2% CPU | 0 |
-| `2026-12-12T03:19:02Z` | `bb1627ed` | 3.1 us (102%) | 15.6 us (107%) | 5.0 us (105%) | 2.11 ms (178%) | 698.8 us (117%) | 0.3% CPU | 0 |
 
 ### `windows/amd64` (`systrap`)
 
@@ -85,6 +85,7 @@ This branch records automated cross-platform `TestE2EMicroBench` latency and hos
 
 | Timestamp (UTC) | Commit | `getpid` | `pipe_pingpong` | `futex_pingpong` | `fork_wait` | `fork_exec_true` | `shm_sparse_idle` | Failures |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2026-12-14T21:58:06Z` | `798048b8` | 1.0 us (72%) | 32.4 us (124%) | 27.9 us (114%) | 23.98 ms (28%) | 22.79 ms (14%) | 0.8% CPU | 0 |
 | `2026-12-14T14:20:10Z` | `64525483` | 969 ns (95%) | 32.0 us (121%) | 26.6 us (115%) | 20.26 ms (31%) | 20.11 ms (13%) | 0.8% CPU | 0 |
 | `2026-12-14T14:06:24Z` | `a7bbbcef` | 1.0 us (76%) | 31.4 us (102%) | 28.3 us (105%) | 19.96 ms (27%) | 21.52 ms (11%) | 0.8% CPU | 0 |
 | `2026-12-14T10:26:20Z` | `536259cb` | 957 ns (88%) | 30.1 us (97%) | 26.2 us (98%) | 17.29 ms (28%) | 19.93 ms (20%) | 0.0% CPU | 0 |
@@ -94,5 +95,4 @@ This branch records automated cross-platform `TestE2EMicroBench` latency and hos
 | `2026-12-13T04:45:38Z` | `076513fa` | 1.0 us (84%) | 24.2 us (106%) | 22.0 us (130%) | 14.16 ms (34%) | 8.92 ms (21%) | 1.6% CPU | 0 |
 | `2026-12-12T08:52:22Z` | `dc4073df` | 962 ns (88%) | 35.2 us (117%) | 31.2 us (81%) | 27.21 ms (24%) | 14.43 ms (17%) | 0.8% CPU | 0 |
 | `2026-12-12T06:50:02Z` | `8a134421` | 1.0 us (82%) | 34.3 us (108%) | 28.1 us (118%) | 15.20 ms (42%) | 23.31 ms (12%) | 1.6% CPU | 0 |
-| `2026-12-12T03:19:02Z` | `bb1627ed` | 964 ns (84%) | 33.7 us (113%) | 27.6 us (120%) | 23.45 ms (27%) | 19.55 ms (17%) | 0.8% CPU | 0 |
 
