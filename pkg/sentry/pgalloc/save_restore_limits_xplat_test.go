@@ -106,13 +106,13 @@ func metadataStream(nChunks int, memAcct [][2]uint64) []byte {
 	}
 	rangeMsg := func(start, end uint64) []byte {
 		var rng []byte
-		rng = binary.AppendUvarint(rng, 1<<3|0)
+		rng = binary.AppendUvarint(rng, 1<<3)
 		rng = binary.AppendUvarint(rng, start)
-		rng = binary.AppendUvarint(rng, 2<<3|0)
+		rng = binary.AppendUvarint(rng, 2<<3)
 		rng = binary.AppendUvarint(rng, end)
 		return rng
 	}
-	meta := []byte{1<<3 | 0, 1} // version = 1
+	meta := []byte{1 << 3, 1} // version = 1
 	for range nChunks {
 		meta = field(meta, 2, nil)
 	}

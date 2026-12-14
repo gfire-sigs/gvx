@@ -143,10 +143,7 @@ func hugepageLayer(t *testing.T) []byte {
 	return hpGuestLayerData
 }
 
-// forceHugepages enables the huge page path for thp in new memory files. Hosts
-// without shmem huge pages ignore the advice, while the Sentry still allocates
-// and saves in huge page units.
-func forceHugepages(t *testing.T, thp hostTHP) {
+func skipUnlessHugepageHost(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("huge page memory file policy applies to Linux hosts only")
@@ -157,6 +154,14 @@ func forceHugepages(t *testing.T, thp hostTHP) {
 	if hostarch.HugePageSize > maxHugePageBytes {
 		t.Skipf("huge pages are disabled when huge page size %d exceeds %d", hostarch.HugePageSize, maxHugePageBytes)
 	}
+}
+
+// forceHugepages enables the huge page path for thp in new memory files. Hosts
+// without shmem huge pages ignore the advice, while the Sentry still allocates
+// and saves in huge page units.
+func forceHugepages(t *testing.T, thp hostTHP) {
+	t.Helper()
+	skipUnlessHugepageHost(t)
 	t.Setenv(HugepagesEnv, "auto")
 	fn := func() hostTHP { return thp }
 	old := hostTHPOverride.Swap(&fn)
@@ -399,15 +404,7 @@ func TestHugepagesUnderHostLockdown(t *testing.T) {
 		return
 	}
 
-	if runtime.GOOS != "linux" {
-		t.Skip("huge page memory file policy applies to Linux hosts only")
-	}
-	if hostPageSize := os.Getpagesize(); hostPageSize != int(hostarch.PageSize) {
-		t.Skipf("huge pages are disabled when host page size %d differs from guest page size %d", hostPageSize, hostarch.PageSize)
-	}
-	if hostarch.HugePageSize > maxHugePageBytes {
-		t.Skipf("huge pages are disabled when huge page size %d exceeds %d", hostarch.HugePageSize, maxHugePageBytes)
-	}
+	skipUnlessHugepageHost(t)
 	platforms := hugepagePlatforms(t)
 	layerPath := filepath.Join(t.TempDir(), "hpguest.tar")
 	if err := os.WriteFile(layerPath, hugepageLayer(t), 0o600); err != nil {
