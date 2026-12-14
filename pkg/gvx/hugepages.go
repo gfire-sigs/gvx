@@ -29,9 +29,8 @@ import (
 )
 
 // HugepagesEnv selects how the Sentry memory file uses host transparent huge
-// pages: "auto" (default) follows the host THP settings with the same policy
-// as runsc, "on" requests huge pages whenever the host allows them for shmem,
-// and "off" never requests them.
+// pages. "auto" (default) follows the host THP policy of runsc. "on" requests
+// huge pages whenever shmem allows them, and "off" never requests them.
 const HugepagesEnv = "GVX_HUGEPAGES"
 
 const thpSysfsDir = "/sys/kernel/mm/transparent_hugepage/"
@@ -113,20 +112,15 @@ func configureMemoryFileHugepages(opts *pgalloc.MemoryFileOpts) {
 		log.Warningf("gvx: memory file huge pages off: unknown %s value %q", HugepagesEnv, mode)
 		return
 	}
-	reason, warn := hugepageOpts(mode, currentHostTHP(), opts)
-	if warn {
-		log.Warningf("gvx: memory file huge pages %s", reason)
-		return
-	}
+	reason, _ := hugepageOpts(mode, currentHostTHP(), opts)
 	log.Infof("gvx: memory file huge pages %s", reason)
 }
 
 // hugepageOpts sets the huge page fields of opts for the given mode and host
-// settings and returns a short log reason plus whether to log it as a warning.
-// The "auto" policy matches runsc createMemoryFile: with shmem_enabled=advise
-// it declines when defrag is madvise or defer+madvise, since MADV_HUGEPAGE
-// allocations may stall in direct compaction where host anonymous memory would
-// not. "on" accepts that risk.
+// settings and returns a short log reason plus a warning flag. The "auto"
+// policy matches runsc createMemoryFile. With shmem_enabled=advise it declines
+// when defrag is madvise or defer+madvise, because MADV_HUGEPAGE allocations
+// can stall in direct compaction. "on" accepts that risk.
 func hugepageOpts(mode string, thp hostTHP, opts *pgalloc.MemoryFileOpts) (string, bool) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {

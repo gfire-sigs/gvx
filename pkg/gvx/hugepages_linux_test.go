@@ -33,6 +33,7 @@ import (
 	"z.gfire.dev/gvx/internal/systraptest"
 	"z.gfire.dev/gvx/internal/testimage"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/hostlockdown"
 )
 
 // hpGuestSource fills memory with a per-page pattern and checks it.
@@ -355,6 +356,7 @@ const (
 	hpLockdownChildShmemEnv = "GVX_TEST_HP_LOCKDOWN_SHMEM"
 	hpLockdownChildPlatEnv  = "GVX_TEST_HP_LOCKDOWN_PLATFORM"
 	hpLockdownChildLayerEnv = "GVX_TEST_HP_LOCKDOWN_LAYER"
+	hpLockdownChildCacheEnv = "GVX_TEST_HP_LOCKDOWN_CACHE"
 )
 
 // TestHugepagesUnderHostLockdown runs a locked-down sandbox in a child process
@@ -373,7 +375,7 @@ func TestHugepagesUnderHostLockdown(t *testing.T) {
 		sb, err := New(ctx, Config{
 			Platform:     PlatformType(os.Getenv(hpLockdownChildPlatEnv)),
 			NetworkMode:  NetModeNone,
-			OCICacheDir:  t.TempDir(),
+			OCICacheDir:  os.Getenv(hpLockdownChildCacheEnv),
 			OCILayerTars: [][]byte{layer},
 			Argv:         []string{"/bin/hpguest", "touch", "32", "0"},
 			Stdout:       &stdout,
@@ -383,6 +385,9 @@ func TestHugepagesUnderHostLockdown(t *testing.T) {
 			t.Fatalf("New(lockdown, shmem=%s): %v", shmem, err)
 		}
 		defer sb.Close()
+		if !hostlockdown.IsLockedDown() {
+			t.Fatal("hostlockdown.IsLockedDown() = false, want true")
+		}
 		if !sb.memFile.HugepagesEnabled() {
 			t.Fatal("memFile.HugepagesEnabled() = false, want true")
 		}
@@ -418,6 +423,7 @@ func TestHugepagesUnderHostLockdown(t *testing.T) {
 					hpLockdownChildShmemEnv+"="+shmem,
 					hpLockdownChildPlatEnv+"="+string(p),
 					hpLockdownChildLayerEnv+"="+layerPath,
+					hpLockdownChildCacheEnv+"="+t.TempDir(),
 				)
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("locked-down hugepage child (%s, shmem=%s) failed: %v\n%s", p, shmem, err, out)
