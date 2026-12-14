@@ -37,6 +37,7 @@ func platformCaps(host hostBackend, readOnly bool) WorkspaceCaps {
 		NativeXattr:      true,
 		NativeRenameSwap: true,
 		NativeFallocate:  true,
+		NoExec:           true,
 	}
 	if dirfd := int(host.rootDir()); dirfd >= 0 {
 		var st unix.Statfs_t

@@ -170,9 +170,11 @@ type KernelLog struct {
 	// now returns elapsed time since boot. Rebound on restore via AttachKernelLog.
 	now func() time.Duration `state:"nosave"`
 
-	// bufLen is the data ring capacity in bytes (power of two). Immutable.
+	// bufLen is the data ring capacity in bytes (power of two).
+	// +checklocks:mu
 	bufLen int
-	// maxRecords bounds live descriptors in the ring. Immutable.
+	// maxRecords bounds live descriptors in the ring.
+	// +checklocks:mu
 	maxRecords int
 
 	// devkmsg and dmesgRestrict store the corresponding sysctl settings.
@@ -210,6 +212,7 @@ type KernelLog struct {
 
 // afterLoad is invoked by stateify.
 func (l *KernelLog) afterLoad(ctx context.Context) {
+	l.Resize(l.BufLen())
 	if ctx == nil {
 		return
 	}
@@ -221,14 +224,19 @@ func (l *KernelLog) afterLoad(ctx context.Context) {
 // noSavedConsole marks an empty savedConsole slot, matching Linux LOGLEVEL_DEFAULT.
 const noSavedConsole = -1
 
-// NewKernelLog allocates an empty kernel log ring. It rounds bufLen up to a
-// power of two and clamps it within [KernelLogMinBufLen, KernelLogMaxBufLen].
-// now returns elapsed monotonic time since boot.
-func NewKernelLog(bufLen int, now func() time.Duration) *KernelLog {
+func normalizeKernelLogBufLen(bufLen int) int {
 	size := KernelLogMinBufLen
 	for size < bufLen && size < KernelLogMaxBufLen {
 		size <<= 1
 	}
+	return size
+}
+
+// NewKernelLog allocates an empty kernel log ring. It rounds bufLen up to a
+// power of two and clamps it within [KernelLogMinBufLen, KernelLogMaxBufLen].
+// now returns elapsed monotonic time since boot.
+func NewKernelLog(bufLen int, now func() time.Duration) *KernelLog {
+	size := normalizeKernelLogBufLen(bufLen)
 	return &KernelLog{
 		now:          now,
 		bufLen:       size,
@@ -240,7 +248,55 @@ func NewKernelLog(bufLen int, now func() time.Duration) *KernelLog {
 
 // BufLen returns the ring capacity in bytes.
 func (l *KernelLog) BufLen() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.bufLen
+}
+
+// Resize updates the ring byte capacity and evicts oldest records above the
+// new bound so restored logs cannot bypass the configured limit.
+func (l *KernelLog) Resize(bufLen int) {
+	size := normalizeKernelLogBufLen(bufLen)
+	maxRecs := size >> logAvgRecordBits
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.bufLen = size
+	l.maxRecords = maxRecs
+	if l.first < 0 || l.first > len(l.records) {
+		l.records = nil
+		l.first = 0
+		l.used = 0
+		l.syslogSeq = l.nextSeq
+		l.syslogPartial = 0
+		return
+	}
+	used := 0
+	for i := l.first; i < len(l.records); i++ {
+		used += l.records[i].blockSize()
+	}
+	l.used = used
+	for l.first < len(l.records) && (l.used > l.bufLen || len(l.records)-l.first > l.maxRecords) {
+		l.used -= l.records[l.first].blockSize()
+		l.records[l.first] = KernelLogRecord{}
+		l.first++
+	}
+	live := len(l.records) - l.first
+	if cap(l.records) > max(l.maxRecords, 64) {
+		shrunk := make([]KernelLogRecord, live)
+		copy(shrunk, l.records[l.first:])
+		l.records = shrunk
+		l.first = 0
+	} else if l.first > 0 {
+		oldLen := len(l.records)
+		copy(l.records, l.records[l.first:])
+		clear(l.records[live:oldLen])
+		l.records = l.records[:live]
+		l.first = 0
+	}
+	if firstSeq := l.firstSeqLocked(); l.syslogSeq < firstSeq {
+		l.syslogSeq = firstSeq
+		l.syslogPartial = 0
+	}
 }
 
 // Emit splits text on newlines (ignoring one trailing newline), truncates lines
@@ -609,6 +665,22 @@ func (k *Kernel) SetKernelLogBufLen(bufLen int) bool {
 	return true
 }
 
+// ResizeKernelLogBufLen sets the ring byte capacity for k and resizes an
+// existing ring if one is already attached.
+//
+// +checklocksexclude:k.checkpointMu
+// +checklocksexclude:k.CheckpointWait.mu
+func (k *Kernel) ResizeKernelLogBufLen(bufLen int) {
+	entry := kernelLogEntryFor(k)
+	entry.mu.Lock()
+	entry.bufLen = normalizeKernelLogBufLen(bufLen)
+	l := entry.log
+	entry.mu.Unlock()
+	if l != nil {
+		l.Resize(bufLen)
+	}
+}
+
 // KernelLogBufLen returns the configured ring byte capacity for k, or 0 before
 // SetKernelLogBufLen or KernelLog runs on k.
 func (k *Kernel) KernelLogBufLen() int {
@@ -617,11 +689,13 @@ func (k *Kernel) KernelLogBufLen() int {
 	}
 	if entry, ok := kernelLogs.Load(k); ok {
 		entry.mu.Lock()
-		defer entry.mu.Unlock()
-		if entry.log != nil {
-			return entry.log.bufLen
+		l := entry.log
+		bufLen := entry.bufLen
+		entry.mu.Unlock()
+		if l != nil {
+			return l.BufLen()
 		}
-		return entry.bufLen
+		return bufLen
 	}
 	return 0
 }
@@ -649,8 +723,9 @@ func (k *Kernel) AttachKernelLog(l *KernelLog) {
 		return
 	}
 	entry := kernelLogEntryFor(k)
+	bufLen := l.BufLen()
 	entry.mu.Lock()
-	entry.bufLen = l.bufLen
+	entry.bufLen = bufLen
 	entry.log = l
 	entry.mu.Unlock()
 	l.mu.Lock()

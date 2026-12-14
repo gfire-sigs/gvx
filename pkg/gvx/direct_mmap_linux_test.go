@@ -203,15 +203,15 @@ func waitGuestMarker(t *testing.T, stdout *notifyBuffer, stderr *syncBuffer, mar
 	t.Fatalf("timed out waiting for %q: stdout=%q stderr=%q", marker, stdout.String(), stderr.String())
 }
 
-func waitSandboxExit(t *testing.T, ctx context.Context, runCh <-chan error, stdout string, stderr string) {
+func waitSandboxExit(t *testing.T, ctx context.Context, runCh <-chan error, stdout *notifyBuffer, stderr *syncBuffer) {
 	t.Helper()
 	select {
 	case err := <-runCh:
 		if err != nil {
-			t.Fatalf("Run: %v; stdout=%q stderr=%q", err, stdout, stderr)
+			t.Fatalf("Run: %v; stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 		}
 	case <-ctx.Done():
-		t.Fatalf("timed out waiting for guest exit: %v; stderr=%q", ctx.Err(), stderr)
+		t.Fatalf("timed out waiting for guest exit: %v; stdout=%q stderr=%q", ctx.Err(), stdout.String(), stderr.String())
 	}
 }
 
@@ -269,7 +269,7 @@ func runHostfsDirectMmapLockdownChild(t *testing.T, layerPath string) {
 	if _, err := stdinW.Write([]byte("go\n")); err != nil {
 		t.Fatalf("write stdin: %v", err)
 	}
-	waitSandboxExit(t, ctx, runCh, stdout.String(), stderr.String())
+	waitSandboxExit(t, ctx, runCh, stdout, &stderr)
 	if !strings.Contains(stdout.String(), "OK\n") {
 		t.Fatalf("stdout = %q, want OK", stdout.String())
 	}
@@ -353,7 +353,7 @@ func saveHostfsDirectMmapCheckpoint(t *testing.T, ctx context.Context, cacheDir,
 	if err := sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: false}); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
-	waitSandboxExit(t, ctx, runCh, stdout.String(), stderr.String())
+	waitSandboxExit(t, ctx, runCh, stdout, &stderr)
 	if err := sb.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

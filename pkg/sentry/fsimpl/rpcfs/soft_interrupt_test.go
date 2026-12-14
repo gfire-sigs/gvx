@@ -740,19 +740,23 @@ func TestMetadataMutatingRPCsRespectSoftInterrupt(t *testing.T) {
 			go func() { errCh <- tc.run(ctx, m) }()
 			awaitEnter(t, m.client.entered)
 			ctx.softInterrupt()
+			dwell := time.NewTimer(30 * time.Millisecond)
+			defer dwell.Stop()
 			select {
 			case err := <-errCh:
 				m.client.unblock()
 				t.Fatalf("%s returned %v before peer replied", tc.name, err)
-			case <-time.After(30 * time.Millisecond):
+			case <-dwell.C:
 			}
 			m.client.unblock()
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
 			select {
 			case err := <-errCh:
 				if err != nil {
 					t.Fatalf("%s = %v, want nil", tc.name, err)
 				}
-			case <-time.After(5 * time.Second):
+			case <-deadline.C:
 				t.Fatalf("timed out waiting for %s", tc.name)
 			}
 			if got := ctx.marks.Load(); got != 1 {
