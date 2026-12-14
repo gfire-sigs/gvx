@@ -520,7 +520,7 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 	default:
 		return linuxerr.EINVAL
 	}
-	if opts.Length > m.fr.Length() {
+	if opts.Length > m.guestLen() {
 		return linuxerr.EINVAL
 	}
 	opts.Offset = 0

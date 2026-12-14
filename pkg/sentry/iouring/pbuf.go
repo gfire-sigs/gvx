@@ -103,6 +103,9 @@ type pbufMappable struct {
 	mf  *pgalloc.MemoryFile `state:"nosave"`
 	fr  memmap.FileRange
 	reg *Registry
+	// size is the guest-visible ring length, rounded up to hostarch.PageSize.
+	// fr may extend past size to host page alignment; guest mappings never do.
+	size uint64
 
 	mu sync.Mutex `state:"nosave"`
 	// +checklocks:mu
@@ -120,15 +123,27 @@ type pbufMappable struct {
 
 var _ memmap.Mappable = (*pbufMappable)(nil)
 
-func newPbufMappable(mf *pgalloc.MemoryFile, fr memmap.FileRange, reg *Registry) *pbufMappable {
+// newPbufMappable returns a mappable for the buffer ring in fr. size is the
+// guest-visible ring length; it bounds every guest mapping.
+func newPbufMappable(mf *pgalloc.MemoryFile, fr memmap.FileRange, reg *Registry, size uint64) *pbufMappable {
 	m := &pbufMappable{
 		mf:        mf,
 		fr:        fr,
 		reg:       reg,
+		size:      size,
 		ownerHeld: true,
 	}
 	m.bindHostWriteNoter()
 	return m
+}
+
+// guestLen returns the length that bounds guest mappings of m. A zero size
+// falls back to the whole allocation.
+func (m *pbufMappable) guestLen() uint64 {
+	if m.size == 0 || m.size > m.fr.Length() {
+		return m.fr.Length()
+	}
+	return m.size
 }
 
 func (m *pbufMappable) afterLoad(ctx context.Context) {
@@ -257,7 +272,7 @@ func (m *pbufMappable) releaseOwner() {
 // +checklocksexclude:m.mu
 func (m *pbufMappable) AddMapping(_ gvisorctx.Context, _ memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, _ bool) error {
 	length := uint64(ar.Length())
-	if offset > m.fr.Length() || length > m.fr.Length()-offset {
+	if limit := m.guestLen(); offset > limit || length > limit-offset {
 		return linuxerr.EFAULT
 	}
 	m.mu.Lock()
@@ -279,7 +294,7 @@ func (m *pbufMappable) CopyMapping(_ gvisorctx.Context, _ memmap.MappingSpace, s
 		return linuxerr.EFAULT
 	}
 	length := uint64(dstAR.Length())
-	if offset > m.fr.Length() || length > m.fr.Length()-offset {
+	if limit := m.guestLen(); offset > limit || length > limit-offset {
 		return linuxerr.EFAULT
 	}
 	m.mu.Lock()
@@ -316,7 +331,7 @@ func (m *pbufMappable) RemoveMapping(_ gvisorctx.Context, _ memmap.MappingSpace,
 // Translate implements memmap.Mappable.Translate. It reads only immutable
 // region fields because callers hold mm.mappingMu.
 func (m *pbufMappable) Translate(ctx gvisorctx.Context, required, optional memmap.MappableRange, _ hostarch.AccessType) ([]memmap.Translation, error) {
-	if required.End > m.fr.Length() {
+	if required.End > m.guestLen() {
 		return nil, &memmap.BusError{Err: linuxerr.EFAULT}
 	}
 	mf := m.mf
@@ -603,7 +618,8 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 			r.registry.releasePbufGroup()
 			return 0, linuxerr.ENOMEM
 		}
-		mappable = newPbufMappable(r.mem.mf, fr, r.registry)
+		guestSize, _ := hostarch.PageRoundUp(ringByteLen)
+		mappable = newPbufMappable(r.mem.mf, fr, r.registry, guestSize)
 		if err := mappable.initHeader(); err != nil {
 			mappable.releaseOwner()
 			r.registry.releasePbufRingEntries(int(reg.RingEntries))
@@ -806,7 +822,7 @@ func (r *Ring) configurePbufMMap(opts *memmap.MMapOpts) error {
 	}
 	r.tableMu.RUnlock()
 
-	if m == nil || opts.Length > m.fr.Length() {
+	if m == nil || opts.Length > m.guestLen() {
 		return linuxerr.EINVAL
 	}
 	opts.Offset = 0

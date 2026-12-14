@@ -119,8 +119,9 @@ func (m *regionMappable) CopyMapping(_ context.Context, _ memmap.MappingSpace, s
 	return nil
 }
 
-// Translate implements memmap.Mappable.Translate. The returned source may
-// cover host-alignment padding past guestLen so 16 KiB hosts map it directly.
+// Translate implements memmap.Mappable.Translate. It rejects a required range
+// past guestLen. The mapping already bounds optional, so the source never
+// reaches the host-alignment padding.
 func (m *regionMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, _ hostarch.AccessType) ([]memmap.Translation, error) {
 	if required.End > m.guestLen() {
 		return nil, &memmap.BusError{Err: linuxerr.EFAULT}
