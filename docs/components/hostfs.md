@@ -28,7 +28,7 @@ Each `Workspace` caches up to 512 pinned directory handles (retiring after 5 sec
 
 ### 2.2 Mapped Files (`chunkcache`), Name Translation, and Clutter Filtering
 
-Guest `mmap` reads files in 64 KiB chunks via `pkg/sentry/fsimpl/chunkcache`. On 4 KiB Linux and Android `systrap` sandboxes, read-only and private mappings translate directly to the host file via `fsutil.MmapPreciseFile`. A writable shared mapping switches the file back to `chunkcache`. On macOS `hvf`, chunks live on the Go heap; on `systrap`, `Workspace.SetChunkMemory` backs chunks in the kernel memory file while skipping 1 GiB boundary crossings. `ConfigureMMap` reserves the backing handle against concurrent `munmap` races, and `pread` flushes only dirty overlapping chunks.
+Guest `mmap` reads files in 64 KiB chunks via `pkg/sentry/fsimpl/chunkcache`. On 4 KiB Linux `systrap` mounts without `noexec`, read-only and private mappings translate directly to the host file via `fsutil.MmapPreciseFile`. A writable shared mapping switches the file back to `chunkcache`. On macOS `hvf`, chunks live on the Go heap; on `systrap`, `Workspace.SetChunkMemory` backs chunks in the kernel memory file while skipping 1 GiB boundary crossings. `ConfigureMMap` reserves the backing handle against concurrent `munmap` races, and `pread` flushes only dirty overlapping chunks.
 
 `OpenWorkspace` probes host volume capabilities (`WorkspaceCaps`) before lockdown:
 

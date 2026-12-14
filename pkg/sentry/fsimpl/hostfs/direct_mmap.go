@@ -30,28 +30,27 @@ import (
 // directMmapHostSupported reports whether the active host OS and page size
 // support mapping host files directly for read-only mappings.
 //
-// On 4 KiB Linux and Android hosts, read-only and private mappings map the
-// host file directly through fsutil.MmapPreciseFile instead of the 64 KiB
-// chunk cache. A page fault then maps the whole requested range at once,
-// copies nothing, and keeps mapped file pages outside sandbox memory limits.
-// In-place host overwrites appear immediately without an inotify watch, while
-// host size growth refreshes on a fault past the cached end of file.
+// On 4 KiB Linux hosts (excluding Android, where SELinux W^X rejects PROT_EXEC
+// on app data files), read-only and private mappings map the host file through
+// fsutil.MmapPreciseFile instead of the 64 KiB chunk cache. A page fault then
+// maps the whole requested range at once, copies nothing, and keeps mapped file
+// pages outside sandbox memory limits. In-place host overwrites appear without
+// an inotify watch, while host size growth refreshes on a fault past EOF.
 //
 // A writable shared mapping switches the file back to the chunk cache so
 // write-back, write-back errors, and inotify echo suppression keep their
-// behavior. Non-Linux hosts and 16 KiB hosts keep the chunk cache because
-// their platforms run guest code from copies of memory-file pages.
+// behavior. Mounts with MS_NOEXEC, non-Linux hosts, and 16 KiB hosts keep the
+// chunk cache.
 func directMmapHostSupported() bool {
-	return (runtime.GOOS == "linux" || runtime.GOOS == "android") &&
+	return runtime.GOOS == "linux" &&
 		os.Getpagesize() == int(hostarch.PageSize)
 }
 
 // attachDirectLocked attaches a host mapping file when c becomes active
 // through a read-only handle (fresh). When a writable handle replaces it, c
 // moves the host mapping file to staleDirect and uses the chunk cache.
-// Existing translations are invalidated before MappableRelease runs; see
-// invalidateStaleDirectLocked. A failure to dup the descriptor keeps the chunk
-// cache.
+// Callers invalidate translations before calling MappableRelease via
+// takeStaleDirectLocked and releaseStaleDirect. A dup failure keeps chunks.
 //
 // Preconditions: c.DataMu is locked for writing.
 func (c *fileData) attachDirectLocked(h *hostHandle, writable, fresh bool) {
@@ -86,25 +85,32 @@ func (c *fileData) releaseDirectLocked() {
 	c.staleDirect = nil
 }
 
-// invalidateStaleDirectLocked invalidates every translation after a displaced
-// host mapping file is replaced by the chunk cache, then releases the displaced
-// file. It drops DataMu around InvalidateAll because mm.Invalidate takes
-// mm.activeMu, which Translate callers hold before DataMu.
+// takeStaleDirectLocked detaches and returns any displaced host mapping files.
 //
-// +checklocks:c.MapsMu
-// +checklocks:c.DataMu
-func (c *fileData) invalidateStaleDirectLocked() {
+// Preconditions: c.DataMu is locked for writing.
+func (c *fileData) takeStaleDirectLocked() []*fsutil.MmapPreciseFile {
 	if len(c.staleDirect) == 0 {
-		return
+		return nil
 	}
 	stale := c.staleDirect
 	c.staleDirect = nil
-	c.DataMu.Unlock()
+	return stale
+}
+
+// releaseStaleDirect invalidates existing translations and then releases every
+// displaced host mapping file. Callers must hold c.MapsMu without c.DataMu
+// because mm.Invalidate acquires mm.activeMu, which Translate holds before
+// DataMu.
+//
+// +checklocks:c.MapsMu
+func (c *fileData) releaseStaleDirect(stale []*fsutil.MmapPreciseFile) {
+	if len(stale) == 0 {
+		return
+	}
 	c.Mappings.InvalidateAll(memmap.InvalidateOpts{})
 	for _, f := range stale {
 		f.MappableRelease()
 	}
-	c.DataMu.Lock()
 }
 
 // Translate implements memmap.Mappable.Translate. It shadows the method of the

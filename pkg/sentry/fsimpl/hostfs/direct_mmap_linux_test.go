@@ -60,14 +60,16 @@ func translatedBytes(t *testing.T, ts []memmap.Translation, start, end uint64) [
 		}
 		refFR := memmap.FileRange{Start: tr.Offset, End: tr.Offset + tr.Source.Length()}
 		tr.File.IncRef(refFR, 0)
-		fr := memmap.FileRange{Start: tr.Offset + (lo - tr.Source.Start), End: tr.Offset + (hi - tr.Source.Start)}
-		bs, err := tr.File.MapInternal(fr, hostarch.Read)
+		bs, err := tr.File.MapInternal(refFR, hostarch.Read)
 		if err != nil {
 			tr.File.DecRef(refFR)
-			t.Fatalf("MapInternal(%v): %v", fr, err)
+			t.Fatalf("MapInternal(%v): %v", refFR, err)
 		}
-		buf := make([]byte, fr.Length())
-		_, copyErr := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)), bs)
+		subOff := lo - tr.Source.Start
+		subLen := hi - lo
+		sub := bs.DropFirst64(subOff).TakeFirst64(subLen)
+		buf := make([]byte, subLen)
+		_, copyErr := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)), sub)
 		tr.File.DecRef(refFR)
 		if copyErr != nil {
 			t.Fatalf("copy: %v", copyErr)
@@ -179,8 +181,7 @@ func TestDirectMmapEndOfFile(t *testing.T) {
 		t.Fatalf("translations = %+v, want one of the host file ending at %d", ts, page)
 	}
 	_, err := m.Translate(e.ctx, memmap.MappableRange{Start: page, End: 2 * page}, memmap.MappableRange{Start: page, End: 2 * page}, hostarch.Read)
-	var be *memmap.BusError
-	if !errors.As(err, &be) {
+	if _, ok := errors.AsType[*memmap.BusError](err); !ok {
 		t.Fatalf("Translate past end of file: err = %v, want a bus error", err)
 	}
 
@@ -317,16 +318,16 @@ func TestDirectMmapTranslateWritableUpgradeRace(t *testing.T) {
 		// Hold an activeMu-like mutex around Translate..IncRef and Invalidate,
 		// mirroring mm.MemoryManager.activeMu.
 		var activeMu sync.Mutex
+		var invalidations int
 		msRO.onInvalidate = func() {
 			activeMu.Lock()
+			invalidations++
 			activeMu.Unlock()
 		}
 
 		var stop atomic.Bool
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for !stop.Load() {
 				activeMu.Lock()
 				ts, err := m.Translate(e.ctx, all, all, hostarch.Read)
@@ -357,12 +358,18 @@ func TestDirectMmapTranslateWritableUpgradeRace(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 
 		rw := e.mustOpen("race", linux.O_RDWR)
 		_, msRW, arRW := e.mapFile(rw, uint64(len(content)), true)
 		stop.Store(true)
 		wg.Wait()
+		activeMu.Lock()
+		gotInv := invalidations
+		activeMu.Unlock()
+		if gotInv == 0 {
+			t.Fatal("writable upgrade did not invalidate active read-only mapping")
+		}
 
 		m.RemoveMapping(e.ctx, msRW, arRW, 0, true)
 		m.RemoveMapping(e.ctx, msRO, arRO, 0, false)

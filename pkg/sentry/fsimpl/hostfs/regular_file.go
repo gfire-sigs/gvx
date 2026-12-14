@@ -629,9 +629,10 @@ func (c *fileData) attachHandle(h *hostHandle, writable bool) error {
 	c.MapsMu.Lock()
 	defer c.MapsMu.Unlock()
 	c.DataMu.Lock()
-	defer c.DataMu.Unlock()
 	err := c.attachLocked(h, writable)
-	c.invalidateStaleDirectLocked()
+	stale := c.takeStaleDirectLocked()
+	c.DataMu.Unlock()
+	c.releaseStaleDirect(stale)
 	return err
 }
 

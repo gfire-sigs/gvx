@@ -177,102 +177,120 @@ const (
 	dmLockdownChildCacheEnv = "GVX_TEST_DM_LOCKDOWN_CACHE"
 )
 
+func startSandboxAsync(ctx context.Context, sb *Sandbox) (<-chan struct{}, <-chan error) {
+	done := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(done)
+		code, err := sb.Run(ctx)
+		if err == nil && code != 0 {
+			err = errors.New("nonzero exit")
+		}
+		errCh <- err
+	}()
+	return done, errCh
+}
+
+func waitGuestMarker(t *testing.T, stdout *notifyBuffer, stderr *syncBuffer, marker string, runDone <-chan struct{}, runCh <-chan error) {
+	t.Helper()
+	matched, exited := stdout.waitForSubstringResult(marker, 30*time.Second, runDone)
+	if matched {
+		return
+	}
+	if exited {
+		t.Fatalf("guest exited before %q: err=%v stdout=%q stderr=%q", marker, <-runCh, stdout.String(), stderr.String())
+	}
+	t.Fatalf("timed out waiting for %q: stdout=%q stderr=%q", marker, stdout.String(), stderr.String())
+}
+
+func waitSandboxExit(t *testing.T, ctx context.Context, runCh <-chan error, stdout string, stderr string) {
+	t.Helper()
+	select {
+	case err := <-runCh:
+		if err != nil {
+			t.Fatalf("Run: %v; stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for guest exit: %v; stderr=%q", ctx.Err(), stderr)
+	}
+}
+
+func runHostfsDirectMmapLockdownChild(t *testing.T, layerPath string) {
+	t.Helper()
+	layer, err := os.ReadFile(layerPath)
+	if err != nil {
+		t.Fatalf("read layer: %v", err)
+	}
+	wsDir := os.Getenv(dmLockdownChildWSEnv)
+	hostMut, err := os.OpenFile(filepath.Join(wsDir, "data.bin"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open host target before lockdown: %v", err)
+	}
+	defer hostMut.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+	var stderr syncBuffer
+
+	sb, err := New(ctx, Config{
+		Platform:      PlatformSystrap,
+		NetworkMode:   NetModeNone,
+		OCICacheDir:   os.Getenv(dmLockdownChildCacheEnv),
+		OCILayerTars:  [][]byte{layer},
+		WorkspacePath: wsDir,
+		Argv:          []string{"/bin/dmguest", "lockdown", "/workspace/data.bin"},
+		Stdin:         stdinR,
+		Stdout:        stdout,
+		Stderr:        &stderr,
+	})
+	if err != nil {
+		t.Fatalf("New(lockdown): %v", err)
+	}
+	defer sb.Close()
+	if !hostlockdown.IsLockedDown() {
+		t.Fatal("hostlockdown.IsLockedDown() = false, want true")
+	}
+	if len(sb.workspaces) == 0 || !sb.workspaces[0].DirectMmap() {
+		t.Fatal("workspace DirectMmap() = false on 4 KiB Linux systrap, want true")
+	}
+
+	runDone, runCh := startSandboxAsync(ctx, sb)
+	waitGuestMarker(t, stdout, &stderr, "READY\n", runDone, runCh)
+	if _, err := hostMut.WriteAt([]byte("HOST"), 0); err != nil {
+		t.Fatalf("host overwrite: %v", err)
+	}
+	if _, err := hostMut.WriteAt([]byte("GROW"), 4096); err != nil {
+		t.Fatalf("host grow: %v", err)
+	}
+	if _, err := stdinW.Write([]byte("go\n")); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	waitSandboxExit(t, ctx, runCh, stdout.String(), stderr.String())
+	if !strings.Contains(stdout.String(), "OK\n") {
+		t.Fatalf("stdout = %q, want OK", stdout.String())
+	}
+	var verify [5]byte
+	if _, err := hostMut.ReadAt(verify[:], 16); err != nil {
+		t.Fatalf("read back guest write: %v", err)
+	}
+	if string(verify[:]) != "GUEST" {
+		t.Fatalf("host bytes at 16 = %q, want GUEST", string(verify[:]))
+	}
+}
+
 // TestHostfsDirectMmapUnderHostLockdown exercises hostfs direct mmap inside a
 // locked-down Linux systrap sandbox, verifying F_DUPFD_CLOEXEC and mmap under
 // seccomp, MAP_PRIVATE COW, host overwrite and growth visibility, and writable
 // shared upgrade.
 func TestHostfsDirectMmapUnderHostLockdown(t *testing.T) {
 	if layerPath := os.Getenv(dmLockdownChildLayerEnv); layerPath != "" {
-		layer, err := os.ReadFile(layerPath)
-		if err != nil {
-			t.Fatalf("read layer: %v", err)
-		}
-		wsDir := os.Getenv(dmLockdownChildWSEnv)
-		targetHost := filepath.Join(wsDir, "data.bin")
-		// Open a writable host handle before hostlockdown seals openat.
-		hostMut, err := os.OpenFile(targetHost, os.O_RDWR, 0)
-		if err != nil {
-			t.Fatalf("open host target before lockdown: %v", err)
-		}
-		defer hostMut.Close()
-
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		stdinR, stdinW := net.Pipe()
-		defer stdinR.Close()
-		defer stdinW.Close()
-		stdout := newNotifyBuffer()
-		var stderr syncBuffer
-
-		sb, err := New(ctx, Config{
-			Platform:      PlatformSystrap,
-			NetworkMode:   NetModeNone,
-			OCICacheDir:   os.Getenv(dmLockdownChildCacheEnv),
-			OCILayerTars:  [][]byte{layer},
-			WorkspacePath: wsDir,
-			Argv:          []string{"/bin/dmguest", "lockdown", "/workspace/data.bin"},
-			Stdin:         stdinR,
-			Stdout:        stdout,
-			Stderr:        &stderr,
-		})
-		if err != nil {
-			t.Fatalf("New(lockdown): %v", err)
-		}
-		defer sb.Close()
-		if !hostlockdown.IsLockedDown() {
-			t.Fatal("hostlockdown.IsLockedDown() = false, want true")
-		}
-		if len(sb.workspaces) == 0 || !sb.workspaces[0].DirectMmap() {
-			t.Fatal("workspace DirectMmap() = false on 4 KiB Linux systrap, want true")
-		}
-
-		runDone := make(chan struct{})
-		runCh := make(chan error, 1)
-		go func() {
-			defer close(runDone)
-			code, rErr := sb.Run(ctx)
-			if rErr == nil && code != 0 {
-				rErr = errors.New("nonzero exit")
-			}
-			runCh <- rErr
-		}()
-		matched, exited := stdout.waitForSubstringResult("READY\n", 30*time.Second, runDone)
-		if !matched {
-			if exited {
-				t.Fatalf("guest exited before READY: err=%v stdout=%q stderr=%q", <-runCh, stdout.String(), stderr.String())
-			}
-			t.Fatalf("timed out waiting for READY: stdout=%q stderr=%q", stdout.String(), stderr.String())
-		}
-		if _, err := hostMut.WriteAt([]byte("HOST"), 0); err != nil {
-			t.Fatalf("host overwrite: %v", err)
-		}
-		if _, err := hostMut.WriteAt([]byte("GROW"), 4096); err != nil {
-			t.Fatalf("host grow: %v", err)
-		}
-		if _, err := stdinW.Write([]byte("go\n")); err != nil {
-			t.Fatalf("write stdin: %v", err)
-		}
-		select {
-		case err := <-runCh:
-			if err != nil {
-				t.Fatalf("Run: %v; stdout=%q stderr=%q", err, stdout.String(), stderr.String())
-			}
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for guest exit: %v; stderr=%q", ctx.Err(), stderr.String())
-		}
-		if !strings.Contains(stdout.String(), "OK\n") {
-			t.Fatalf("stdout = %q, want OK", stdout.String())
-		}
-		var verify [5]byte
-		if _, err := hostMut.ReadAt(verify[:], 16); err != nil {
-			t.Fatalf("read back guest write: %v", err)
-		}
-		if string(verify[:]) != "GUEST" {
-			t.Fatalf("host bytes at 16 = %q, want GUEST", string(verify[:]))
-		}
+		runHostfsDirectMmapLockdownChild(t, layerPath)
 		return
 	}
-
 	if !systraptest.Available(t) {
 		t.Skip("systrap unavailable")
 	}
@@ -306,6 +324,41 @@ func TestHostfsDirectMmapUnderHostLockdown(t *testing.T) {
 	}
 }
 
+func saveHostfsDirectMmapCheckpoint(t *testing.T, ctx context.Context, cacheDir, wsDir, ckptDir string, layer []byte) {
+	t.Helper()
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+	var stderr syncBuffer
+
+	cfg := newCheckpointTestConfig(t, cacheDir)
+	cfg.Platform = PlatformSystrap
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.WorkspacePath = wsDir
+	cfg.CheckpointDir = ckptDir
+	cfg.Argv = []string{"/bin/dmguest", "ckpt", "/workspace/ro.bin"}
+	cfg.Stdin, cfg.Stdout, cfg.Stderr = stdinR, stdout, &stderr
+
+	sb, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sb.Close()
+	if len(sb.workspaces) == 0 || !sb.workspaces[0].DirectMmap() {
+		t.Fatal("workspace DirectMmap() = false, want true")
+	}
+	runDone, runCh := startSandboxAsync(ctx, sb)
+	waitGuestMarker(t, stdout, &stderr, "MAPPED\n", runDone, runCh)
+	if err := sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: false}); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	waitSandboxExit(t, ctx, runCh, stdout.String(), stderr.String())
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 // TestHostfsDirectMmapCheckpointRestore verifies that a read-only direct-mapped
 // hostfs file survives checkpoint and restore on Linux systrap.
 func TestHostfsDirectMmapCheckpointRestore(t *testing.T) {
@@ -326,75 +379,25 @@ func TestHostfsDirectMmapCheckpointRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	layer := directMmapLayer(t)
+	saveHostfsDirectMmapCheckpoint(t, ctx, cacheDir, wsDir, ckptDir, layer)
 
-	stdinR, stdinW := net.Pipe()
-	defer stdinR.Close()
-	defer stdinW.Close()
-	stdout1 := newNotifyBuffer()
-	var stderr1 syncBuffer
-
-	cfg := newCheckpointTestConfig(t, cacheDir)
-	cfg.Platform = PlatformSystrap
-	cfg.OCILayerTars = [][]byte{layer}
-	cfg.WorkspacePath = wsDir
-	cfg.CheckpointDir = ckptDir
-	cfg.Argv = []string{"/bin/dmguest", "ckpt", "/workspace/ro.bin"}
-	cfg.Stdin, cfg.Stdout, cfg.Stderr = stdinR, stdout1, &stderr1
-
-	sb, err := New(ctx, cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer sb.Close()
-	if len(sb.workspaces) == 0 || !sb.workspaces[0].DirectMmap() {
-		t.Fatal("workspace DirectMmap() = false, want true")
-	}
-	runDone := make(chan struct{})
-	runCh := make(chan error, 1)
-	go func() {
-		defer close(runDone)
-		code, rErr := sb.Run(ctx)
-		if rErr == nil && code != 0 {
-			rErr = errors.New("nonzero exit")
-		}
-		runCh <- rErr
-	}()
-	matched, exited := stdout1.waitForSubstringResult("MAPPED\n", 30*time.Second, runDone)
-	if !matched {
-		if exited {
-			t.Fatalf("guest exited before MAPPED: err=%v stdout=%q stderr=%q", <-runCh, stdout1.String(), stderr1.String())
-		}
-		t.Fatalf("timed out waiting for MAPPED: stdout=%q stderr=%q", stdout1.String(), stderr1.String())
-	}
-	if err := sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: false}); err != nil {
-		t.Fatalf("Checkpoint: %v", err)
-	}
-	select {
-	case err := <-runCh:
-		if err != nil {
-			t.Fatalf("stopped sandbox Run: %v; stderr=%q", err, stderr1.String())
-		}
-	case <-ctx.Done():
-		t.Fatalf("timed out waiting for stopped sandbox Run: %v", ctx.Err())
-	}
-	if err := sb.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	var stdout2, stderr2 bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	rcfg := newCheckpointTestConfig(t, cacheDir)
 	rcfg.Platform = PlatformSystrap
 	rcfg.OCILayerTars = [][]byte{layer}
 	rcfg.WorkspacePath = wsDir
 	rcfg.Stdin = strings.NewReader("go\n")
-	rcfg.Stdout, rcfg.Stderr = &stdout2, &stderr2
+	rcfg.Stdout, rcfg.Stderr = &stdout, &stderr
 	rsb, err := Restore(ctx, rcfg, RestoreOptions{Dir: ckptDir})
 	if err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
 	defer rsb.Close()
+	if len(rsb.workspaces) == 0 || !rsb.workspaces[0].DirectMmap() {
+		t.Fatal("restored workspace DirectMmap() = false, want true")
+	}
 	code, err := rsb.Run(ctx)
-	if err != nil || code != 0 || stdout2.String() != "OK\n" {
-		t.Fatalf("restored Run = (%d, %v), stdout %q, want (0, nil) and OK; stderr=%q", code, err, stdout2.String(), stderr2.String())
+	if err != nil || code != 0 || stdout.String() != "OK\n" {
+		t.Fatalf("restored Run = (%d, %v), stdout %q, want (0, nil) and OK; stderr=%q", code, err, stdout.String(), stderr.String())
 	}
 }

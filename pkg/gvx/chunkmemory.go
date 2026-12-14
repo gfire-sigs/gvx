@@ -56,7 +56,7 @@ func parseDirectMmapEnv(raw string) (enabled bool, warn bool) {
 // pages copy from host files without safecopy), and KVM (precommit touches
 // host mappings without safecopy).
 func (s *Sandbox) directMmapEnabled() bool {
-	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+	if runtime.GOOS != "linux" {
 		return false
 	}
 	if os.Getpagesize() != int(hostarch.PageSize) {

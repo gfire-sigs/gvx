@@ -417,7 +417,7 @@ func (w *Workspace) chunkMemory() ChunkMemory {
 // map the host file directly on supported platforms. Call it before the first
 // mapping.
 func (w *Workspace) SetDirectMmap(enabled bool) {
-	w.directMmap.Store(enabled && directMmapHostSupported())
+	w.directMmap.Store(enabled && directMmapHostSupported() && !w.caps.NoExec)
 }
 
 // DirectMmap reports whether read-only and private mappings of files in w map
@@ -774,7 +774,7 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 		permMode:         permMode,
 		orphans:          orphanCollector{dirsPerStep: opts.orphanDirsPerStep},
 	}
-	w.directMmap.Store(directMmapHostSupported())
+	w.directMmap.Store(directMmapHostSupported() && !w.caps.NoExec)
 	if readOnly && single == "" {
 		w.roCache = newROContentCache(roCacheMaxTotalBytes)
 	}
