@@ -64,10 +64,11 @@ func TestRestoreFileLimit(t *testing.T) {
 		restoreLimit, saved uint64
 		want                uint64
 	}{
-		{"restore limit only", 4 * gib, 0, 9 * gib},
-		{"saved limit only, an old bundle has none", 0, 16 * gib, 33 * gib},
-		{"the larger saved limit wins over a smaller restore host", 4 * gib, 64 * gib, 129 * gib},
-		{"the larger restore limit wins", 64 * gib, 4 * gib, 129 * gib},
+		{"small limit fits small and huge chunks", 256 << 20, 0, 2*gib + 512<<20},
+		{"restore limit only", 4 * gib, 0, 10 * gib},
+		{"saved limit only, an old bundle has none", 0, 16 * gib, 34 * gib},
+		{"the larger saved limit wins over a smaller restore host", 4 * gib, 64 * gib, 130 * gib},
+		{"the larger restore limit wins", 64 * gib, 4 * gib, 130 * gib},
 		{"nothing known", 0, 0, 0},
 	} {
 		if got := restoreFileLimit(tc.restoreLimit, tc.saved); got != tc.want {

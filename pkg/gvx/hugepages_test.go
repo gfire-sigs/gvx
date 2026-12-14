@@ -15,6 +15,7 @@
 package gvx
 
 import (
+	"strings"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
@@ -36,34 +37,41 @@ func TestParseTHPOption(t *testing.T) {
 }
 
 func TestHugepageOpts(t *testing.T) {
-	type want struct{ expect, advise, adviseNo bool }
+	type want struct {
+		expect, advise, adviseNo, warn bool
+	}
 	for _, tc := range []struct {
 		mode, shmem, defrag string
 		want                want
+		wantReasonSubstr    string
 	}{
-		{"", "never", "madvise", want{}},
-		{"on", "never", "madvise", want{}},
-		{"on", "deny", "always", want{}},
-		{"", "", "", want{}},
-		{"auto", "advise", "madvise", want{}},
-		{"auto", "advise", "defer+madvise", want{}},
-		{"auto", "advise", "", want{}},
-		{"auto", "advise", "defer", want{true, true, false}},
-		{"", "advise", "never", want{true, true, false}},
-		{"on", "advise", "madvise", want{true, true, false}},
-		{"on", "advise", "", want{true, true, false}},
-		{"off", "advise", "never", want{}},
-		{"off", "always", "always", want{}},
-		{"bogus", "always", "always", want{}},
-		{"", "always", "madvise", want{true, false, true}},
-		{"", "within_size", "never", want{true, false, true}},
-		{"", "force", "never", want{true, false, false}},
+		{"", "never", "madvise", want{}, "shmem_enabled=never"},
+		{"on", "never", "madvise", want{}, "shmem_enabled=never"},
+		{"on", "deny", "always", want{}, "shmem_enabled=deny"},
+		{"", "", "", want{}, "shmem_enabled unknown"},
+		{"auto", "advise", "madvise", want{}, "defrag=madvise"},
+		{"auto", "advise", "defer+madvise", want{}, "defrag=defer+madvise"},
+		{"auto", "advise", "", want{}, "defrag unknown"},
+		{"auto", "advise", "defer", want{true, true, false, false}, "defrag=defer"},
+		{"", "advise", "never", want{true, true, false, false}, "defrag=never"},
+		{"on", "advise", "madvise", want{true, true, false, false}, "defrag=madvise"},
+		{" ON ", "advise", "madvise", want{true, true, false, false}, "defrag=madvise"},
+		{"on", "advise", "", want{true, true, false, false}, "defrag=unknown"},
+		{"off", "advise", "never", want{}, "GVX_HUGEPAGES=off"},
+		{" OFF ", "always", "always", want{}, "GVX_HUGEPAGES=off"},
+		{"bogus", "always", "always", want{false, false, false, true}, `unknown GVX_HUGEPAGES value "bogus"`},
+		{"", "always", "madvise", want{true, false, true, false}, "shmem_enabled=always"},
+		{"", "within_size", "never", want{true, false, true, false}, "shmem_enabled=within_size"},
+		{"", "force", "never", want{true, false, false, false}, "shmem_enabled=force"},
 	} {
 		var o pgalloc.MemoryFileOpts
-		reason := hugepageOpts(tc.mode, hostTHP{tc.shmem, tc.defrag}, &o)
-		got := want{o.ExpectHugepages, o.AdviseHugepage, o.AdviseNoHugepage}
+		reason, warn := hugepageOpts(tc.mode, hostTHP{tc.shmem, tc.defrag}, &o)
+		got := want{o.ExpectHugepages, o.AdviseHugepage, o.AdviseNoHugepage, warn}
 		if got != tc.want {
 			t.Errorf("mode=%q shmem=%q defrag=%q: got %+v (%s), want %+v", tc.mode, tc.shmem, tc.defrag, got, reason, tc.want)
+		}
+		if tc.wantReasonSubstr != "" && !strings.Contains(reason, tc.wantReasonSubstr) {
+			t.Errorf("mode=%q shmem=%q defrag=%q: reason %q does not contain %q", tc.mode, tc.shmem, tc.defrag, reason, tc.wantReasonSubstr)
 		}
 	}
 }

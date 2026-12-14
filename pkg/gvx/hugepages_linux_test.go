@@ -26,11 +26,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/internal/systraptest"
 	"z.gfire.dev/gvx/internal/testimage"
+	"z.gfire.dev/gvx/pkg/hostarch"
 )
 
 // hpGuestSource fills memory with a per-page pattern and checks it.
@@ -92,41 +94,72 @@ func main() {
 }
 `
 
-func buildHugepageGuestELF(t *testing.T) []byte {
-	t.Helper()
-	dir := t.TempDir()
+var (
+	hpGuestLayerOnce sync.Once
+	hpGuestLayerData []byte
+	hpGuestLayerErr  error
+)
+
+func buildHugepageGuestELF() ([]byte, error) {
+	dir, err := os.MkdirTemp("", "gvx-hpguest-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module hpguest\n\ngo 1.24\n"), 0o600); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(hpGuestSource), 0o600); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	outPath := filepath.Join(dir, "hpguest")
 	cmd := exec.Command("go", "build", "-ldflags=-linkmode=internal", "-o", outPath, ".")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build hpguest ELF: %v\n%s", err, out)
+		return nil, errors.New("build hpguest ELF: " + err.Error() + "\n" + string(out))
 	}
-	data, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
+	return os.ReadFile(outPath)
 }
 
-// forceHugepages makes new memory files take the huge page path as on a host
-// with shmem_enabled=advise and defrag=defer. On hosts that do not allow shmem
-// huge pages the kernel ignores the advice, but the Sentry still allocates
-// and saves memory in huge page units, which is what these tests check.
-func forceHugepages(t *testing.T) {
+func hugepageLayer(t *testing.T) []byte {
 	t.Helper()
+	hpGuestLayerOnce.Do(func() {
+		elf, err := buildHugepageGuestELF()
+		if err != nil {
+			hpGuestLayerErr = err
+			return
+		}
+		hpGuestLayerData, hpGuestLayerErr = testimage.Tar(testimage.File{
+			Name: "bin/hpguest",
+			Data: elf,
+			Mode: 0o755,
+		})
+	})
+	if hpGuestLayerErr != nil {
+		t.Fatalf("build hugepage layer: %v", hpGuestLayerErr)
+	}
+	return hpGuestLayerData
+}
+
+// forceHugepages makes new memory files take the huge page path for thp. On
+// hosts that do not allow shmem huge pages the kernel ignores the advice, but
+// the Sentry still allocates and saves memory in huge page units, which is
+// what these tests check.
+func forceHugepages(t *testing.T, thp hostTHP) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("huge page memory file policy applies to Linux hosts only")
+	}
+	if hostPageSize := os.Getpagesize(); hostPageSize != int(hostarch.PageSize) {
+		t.Skipf("huge pages are disabled when host page size %d differs from guest page size %d", hostPageSize, hostarch.PageSize)
+	}
 	t.Setenv(HugepagesEnv, "auto")
-	old := hostTHPSource
-	hostTHPSource = func() hostTHP { return hostTHP{ShmemEnabled: "advise", Defrag: "defer"} }
-	t.Cleanup(func() { hostTHPSource = old })
-	thp := readHostTHP()
-	t.Logf("host shmem_enabled=%q defrag=%q (real huge pages only with advise or better)", thp.ShmemEnabled, thp.Defrag)
+	fn := func() hostTHP { return thp }
+	old := hostTHPOverride.Swap(&fn)
+	t.Cleanup(func() { hostTHPOverride.Store(old) })
+	realTHP := readHostTHP()
+	t.Logf("host shmem_enabled=%q defrag=%q (real huge pages only with advise or better)", realTHP.ShmemEnabled, realTHP.Defrag)
 }
 
 // hugepagePlatforms returns the Linux backends usable on this host.
@@ -136,9 +169,10 @@ func hugepagePlatforms(t *testing.T) []PlatformType {
 	if systraptest.Available(t) {
 		ps = append(ps, PlatformSystrap)
 	}
-	if f, err := os.OpenFile(kvmDevice, os.O_RDWR, 0); err == nil && !raceDetectorEnabled {
-		f.Close()
-		ps = append(ps, PlatformKVM)
+	if !raceDetectorEnabled {
+		if avail, _ := probeKVMInfo(); avail {
+			ps = append(ps, PlatformKVM)
+		}
 	}
 	if len(ps) == 0 {
 		t.Skip("no systrap or kvm backend on this host")
@@ -154,32 +188,28 @@ func newHugepageConfig(t *testing.T, cacheDir string, p PlatformType, layer []by
 	return cfg
 }
 
-func hugepageLayer(t *testing.T) []byte {
-	t.Helper()
-	layer, err := testimage.Tar(testimage.File{Name: "bin/hpguest", Data: buildHugepageGuestELF(t), Mode: 0o755})
-	if err != nil {
-		t.Fatalf("testimage.Tar: %v", err)
-	}
-	return layer
-}
-
 // TestHugepagesGuestMemoryIntact fills and checks guest memory on each backend
-// with the huge page options set, covering the systrap shared section.
+// with the huge page options set.
 func TestHugepagesGuestMemoryIntact(t *testing.T) {
-	forceHugepages(t)
+	forceHugepages(t, hostTHP{ShmemEnabled: "advise", Defrag: "defer"})
 	layer := hugepageLayer(t)
 	for _, p := range hugepagePlatforms(t) {
 		t.Run(string(p), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
 			var stdout, stderr bytes.Buffer
 			cfg := newHugepageConfig(t, t.TempDir(), p, layer)
-			cfg.Argv = []string{"/bin/hpguest", "touch", "256", "0"}
+			cfg.Argv = []string{"/bin/hpguest", "touch", "32", "0"}
 			cfg.Stdout, cfg.Stderr = &stdout, &stderr
-			sb, err := New(context.Background(), cfg)
+			sb, err := New(ctx, cfg)
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
 			defer sb.Close()
-			code, err := sb.Run(context.Background())
+			if !sb.memFile.HugepagesEnabled() {
+				t.Fatal("memFile.HugepagesEnabled() = false, want true")
+			}
+			code, err := sb.Run(ctx)
 			if err != nil || code != 0 || stdout.String() != "OK\n" {
 				t.Fatalf("Run = (%d, %v), stdout %q, want (0, nil) and OK; stderr=%q", code, err, stdout.String(), stderr.String())
 			}
@@ -190,32 +220,36 @@ func TestHugepagesGuestMemoryIntact(t *testing.T) {
 // TestHugepagesMemoryLimit checks that --memory still allows a guest below the
 // limit and kills one above it when the memory file uses huge pages.
 func TestHugepagesMemoryLimit(t *testing.T) {
-	forceHugepages(t)
+	forceHugepages(t, hostTHP{ShmemEnabled: "advise", Defrag: "defer"})
 	layer := hugepageLayer(t)
-	const limit = 192 << 20
+	const limit = 128 << 20
 	for _, p := range hugepagePlatforms(t) {
 		t.Run(string(p), func(t *testing.T) {
 			for _, tc := range []struct {
 				mb       string
+				hold     string
 				wantKill bool
 			}{
-				{"64", false},
-				{"384", true},
+				{"32", "1", false},
+				{"256", "60", true},
 			} {
 				t.Run(tc.mb+"MiB", func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+					defer cancel()
 					var stdout, stderr bytes.Buffer
 					cfg := newHugepageConfig(t, t.TempDir(), p, layer)
 					cfg.Resources.MemoryBytes = limit
-					// The guest holds its memory so the guard has time to see it.
-					cfg.Argv = []string{"/bin/hpguest", "touch", tc.mb, "3"}
+					// The over-limit guest holds until the guard kills it.
+					cfg.Argv = []string{"/bin/hpguest", "touch", tc.mb, tc.hold}
 					cfg.Stdout, cfg.Stderr = &stdout, &stderr
-					sb, err := New(context.Background(), cfg)
+					sb, err := New(ctx, cfg)
 					if err != nil {
 						t.Fatalf("New: %v", err)
 					}
 					defer sb.Close()
-					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-					defer cancel()
+					if !sb.memFile.HugepagesEnabled() {
+						t.Fatal("memFile.HugepagesEnabled() = false, want true")
+					}
 					code, err := sb.Run(ctx)
 					killed := errors.Is(err, ErrMemoryLimit)
 					if killed != tc.wantKill {
@@ -231,13 +265,16 @@ func TestHugepagesMemoryLimit(t *testing.T) {
 	}
 }
 
-// TestHugepagesCheckpointRestore saves a guest that filled 256 MiB from a
-// huge page memory file, restores it into a new one, and checks the memory.
+// TestHugepagesCheckpointRestore saves a guest that filled memory from a huge
+// page memory file under a < 512 MiB memory limit, restores it into a new
+// huge page memory file, and checks that guest memory stays intact.
 func TestHugepagesCheckpointRestore(t *testing.T) {
-	forceHugepages(t)
+	forceHugepages(t, hostTHP{ShmemEnabled: "advise", Defrag: "defer"})
 	layer := hugepageLayer(t)
 	for _, p := range hugepagePlatforms(t) {
 		t.Run(string(p), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
 			cacheDir := t.TempDir()
 			ckptDir := filepath.Join(t.TempDir(), "bundle")
 			stdinR, stdinW := net.Pipe()
@@ -248,27 +285,46 @@ func TestHugepagesCheckpointRestore(t *testing.T) {
 
 			cfg := newHugepageConfig(t, cacheDir, p, layer)
 			cfg.CheckpointDir = ckptDir
-			cfg.Argv = []string{"/bin/hpguest", "fill", "256"}
+			// Stay below 512 MiB so restore exercises a 2-chunk (small + huge)
+			// backing file against restoreFileLimit.
+			cfg.Resources.MemoryBytes = 192 << 20
+			cfg.Argv = []string{"/bin/hpguest", "fill", "32"}
 			cfg.Stdin, cfg.Stdout, cfg.Stderr = stdinR, stdout1, &stderr1
-			sb, err := New(context.Background(), cfg)
+			sb, err := New(ctx, cfg)
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
 			defer sb.Close()
+			if !sb.memFile.HugepagesEnabled() {
+				t.Fatal("memFile.HugepagesEnabled() = false, want true")
+			}
+			runDone := make(chan struct{})
 			runCh := make(chan error, 1)
 			go func() {
-				code, rErr := sb.Run(context.Background())
+				defer close(runDone)
+				code, rErr := sb.Run(ctx)
 				if rErr == nil && code != 0 {
 					rErr = errors.New("nonzero exit")
 				}
 				runCh <- rErr
 			}()
-			stdout1.waitForSubstring(t, "FILLED\n", 60*time.Second)
-			if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: false}); err != nil {
+			matched, exited := stdout1.waitForSubstringResult("FILLED\n", 60*time.Second, runDone)
+			if !matched {
+				if exited {
+					t.Fatalf("guest exited before FILLED: err=%v stdout=%q stderr=%q", <-runCh, stdout1.String(), stderr1.String())
+				}
+				t.Fatalf("timed out waiting for FILLED: stdout=%q stderr=%q", stdout1.String(), stderr1.String())
+			}
+			if err := sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: false}); err != nil {
 				t.Fatalf("Checkpoint: %v", err)
 			}
-			if err := <-runCh; err != nil {
-				t.Fatalf("stopped sandbox Run: %v; stderr=%q", err, stderr1.String())
+			select {
+			case err := <-runCh:
+				if err != nil {
+					t.Fatalf("stopped sandbox Run: %v; stderr=%q", err, stderr1.String())
+				}
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for stopped sandbox Run: %v; stderr=%q", ctx.Err(), stderr1.String())
 			}
 			if err := sb.Close(); err != nil {
 				t.Fatalf("stopped sandbox Close: %v", err)
@@ -276,17 +332,97 @@ func TestHugepagesCheckpointRestore(t *testing.T) {
 
 			var stdout2, stderr2 bytes.Buffer
 			rcfg := newHugepageConfig(t, cacheDir, p, layer)
+			rcfg.Resources.MemoryBytes = 192 << 20
 			rcfg.Stdin = strings.NewReader("check\n")
 			rcfg.Stdout, rcfg.Stderr = &stdout2, &stderr2
-			rsb, err := Restore(context.Background(), rcfg, RestoreOptions{Dir: ckptDir})
+			rsb, err := Restore(ctx, rcfg, RestoreOptions{Dir: ckptDir})
 			if err != nil {
 				t.Fatalf("Restore: %v", err)
 			}
 			defer rsb.Close()
-			code, err := rsb.Run(context.Background())
+			if !rsb.memFile.HugepagesEnabled() {
+				t.Fatal("restored memFile.HugepagesEnabled() = false, want true")
+			}
+			code, err := rsb.Run(ctx)
 			if err != nil || code != 0 || stdout2.String() != "OK\n" {
 				t.Fatalf("restored Run = (%d, %v), stdout %q, want (0, nil) and OK; stderr=%q", code, err, stdout2.String(), stderr2.String())
 			}
 		})
+	}
+}
+
+const (
+	hpLockdownChildShmemEnv = "GVX_TEST_HP_LOCKDOWN_SHMEM"
+	hpLockdownChildPlatEnv  = "GVX_TEST_HP_LOCKDOWN_PLATFORM"
+	hpLockdownChildLayerEnv = "GVX_TEST_HP_LOCKDOWN_LAYER"
+)
+
+// TestHugepagesUnderHostLockdown runs a locked-down sandbox in a child process
+// for both AdviseHugepage (shmem_enabled=advise) and AdviseNoHugepage
+// (shmem_enabled=always) to verify seccomp permits the madvise paths.
+func TestHugepagesUnderHostLockdown(t *testing.T) {
+	if shmem := os.Getenv(hpLockdownChildShmemEnv); shmem != "" {
+		forceHugepages(t, hostTHP{ShmemEnabled: shmem, Defrag: "defer"})
+		layer, err := os.ReadFile(os.Getenv(hpLockdownChildLayerEnv))
+		if err != nil {
+			t.Fatalf("read layer: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		sb, err := New(ctx, Config{
+			Platform:     PlatformType(os.Getenv(hpLockdownChildPlatEnv)),
+			NetworkMode:  NetModeNone,
+			OCICacheDir:  t.TempDir(),
+			OCILayerTars: [][]byte{layer},
+			Argv:         []string{"/bin/hpguest", "touch", "32", "0"},
+			Stdout:       &stdout,
+			Stderr:       &stderr,
+		})
+		if err != nil {
+			t.Fatalf("New(lockdown, shmem=%s): %v", shmem, err)
+		}
+		defer sb.Close()
+		if !sb.memFile.HugepagesEnabled() {
+			t.Fatal("memFile.HugepagesEnabled() = false, want true")
+		}
+		code, err := sb.Run(ctx)
+		if err != nil || code != 0 || stdout.String() != "OK\n" {
+			t.Fatalf("Run = (%d, %v), stdout %q, want (0, nil) and OK; stderr=%q", code, err, stdout.String(), stderr.String())
+		}
+		return
+	}
+
+	if runtime.GOOS != "linux" {
+		t.Skip("huge page memory file policy applies to Linux hosts only")
+	}
+	if hostPageSize := os.Getpagesize(); hostPageSize != int(hostarch.PageSize) {
+		t.Skipf("huge pages are disabled when host page size %d differs from guest page size %d", hostPageSize, hostarch.PageSize)
+	}
+	platforms := hugepagePlatforms(t)
+	layerPath := filepath.Join(t.TempDir(), "hpguest.tar")
+	if err := os.WriteFile(layerPath, hugepageLayer(t), 0o600); err != nil {
+		t.Fatalf("write layer: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	for _, p := range platforms {
+		for _, shmem := range []string{"advise", "always"} {
+			t.Run(string(p)+"/"+shmem, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, exe, "-test.v", "-test.run=^TestHugepagesUnderHostLockdown$")
+				cmd.Env = append(os.Environ(),
+					hpLockdownChildShmemEnv+"="+shmem,
+					hpLockdownChildPlatEnv+"="+string(p),
+					hpLockdownChildLayerEnv+"="+layerPath,
+				)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("locked-down hugepage child (%s, shmem=%s) failed: %v\n%s", p, shmem, err, out)
+				}
+			})
+		}
 	}
 }
