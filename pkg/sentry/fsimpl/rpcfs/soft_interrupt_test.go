@@ -18,6 +18,7 @@ import (
 	goContext "context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -83,11 +84,13 @@ func (c *trackerCtx) HasSideEffect() bool        { return c.marks.Load() != 0 }
 func (c *trackerCtx) Abandoned() <-chan struct{} { return c.abandonCh }
 
 // stallWriteClient delays each Write until release closes, then applies it.
+// A nonzero maxChunk sets the write chunk size of the mount.
 type stallWriteClient struct {
 	*localRootClient
-	calls   atomic.Int32
-	entered chan struct{}
-	release chan struct{}
+	maxChunk int64
+	calls    atomic.Int32
+	entered  chan struct{}
+	release  chan struct{}
 }
 
 func (c *stallWriteClient) Write(ctx goContext.Context, rel string, offset int64, data []byte) (int64, error) {
@@ -101,9 +104,12 @@ func (c *stallWriteClient) Write(ctx goContext.Context, rel string, offset int64
 	return c.localRootClient.Write(ctx, rel, offset, data)
 }
 
+func (c *stallWriteClient) MaxChunkBytes() int64 { return c.maxChunk }
+
 // openStallWriteFile mounts rpcfs over a stallWriteClient and opens "f" for
-// writing. It returns the host path of "f".
-func openStallWriteFile(t *testing.T) (*stallWriteClient, *vfs.FileDescription, string) {
+// writing. A nonzero maxChunk sets the write chunk size. It returns the host
+// path of "f".
+func openStallWriteFile(t *testing.T, maxChunk int64) (*stallWriteClient, *vfs.FileDescription, string) {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "f"), nil, 0o644); err != nil {
@@ -115,6 +121,7 @@ func openStallWriteFile(t *testing.T) (*stallWriteClient, *vfs.FileDescription, 
 	}
 	client := &stallWriteClient{
 		localRootClient: &localRootClient{root: root},
+		maxChunk:        maxChunk,
 		entered:         make(chan struct{}, 4),
 		release:         make(chan struct{}),
 	}
@@ -163,7 +170,7 @@ func startPWrite(ctx gvcontext.Context, fd *vfs.FileDescription, data string) <-
 // rpcfs waits for the reply and reports the applied count, so the caller never
 // sees an interruption error for a write that the peer applied.
 func TestMutatingRPCWaitsForReplyAfterSoftInterrupt(t *testing.T) {
-	client, fd, hostPath := openStallWriteFile(t)
+	client, fd, hostPath := openStallWriteFile(t, 0)
 	ctx := newTrackerCtx()
 	resCh := startPWrite(ctx, fd, "hello")
 	<-client.entered
@@ -197,7 +204,7 @@ func TestMutatingRPCWaitsForReplyAfterSoftInterrupt(t *testing.T) {
 // mutating RPC after a soft interruption and returns ERESTARTSYS without a
 // side-effect mark, so the caller may restart the operation.
 func TestMutatingRPCNotSentAfterSoftInterrupt(t *testing.T) {
-	client, fd, hostPath := openStallWriteFile(t)
+	client, fd, hostPath := openStallWriteFile(t, 0)
 	close(client.release)
 	ctx := newTrackerCtx()
 	ctx.softInterrupt()
@@ -223,7 +230,7 @@ func TestMutatingRPCNotSentAfterSoftInterrupt(t *testing.T) {
 // mutating RPC waiting for its reply after a soft interruption (invariant S-1:
 // cancellation wins).
 func TestMutatingRPCAbandonedOnCancel(t *testing.T) {
-	client, fd, _ := openStallWriteFile(t)
+	client, fd, _ := openStallWriteFile(t, 0)
 	defer close(client.release)
 	ctx := newTrackerCtx()
 	resCh := startPWrite(ctx, fd, "hello")
@@ -262,7 +269,7 @@ func (c *lateInterruptCtx) Interrupted() bool {
 // lands after the refusal check and before MarkSideEffect must not refuse the
 // operation after the mark: rpcfs sends the RPC once and waits for its reply.
 func TestMutatingRPCSoftInterruptAfterRefusalCheck(t *testing.T) {
-	client, fd, hostPath := openStallWriteFile(t)
+	client, fd, hostPath := openStallWriteFile(t, 0)
 	close(client.release)
 	ctx := &lateInterruptCtx{trackerCtx: newTrackerCtx()}
 
@@ -288,10 +295,10 @@ func TestMutatingRPCSoftInterruptAfterRefusalCheck(t *testing.T) {
 // abandoned write chunk reads only its own offset and slice. The caller
 // already marked a side effect and abandoned the operation, so PWrite returns
 // at once while the RPC goroutine may still start. Before the fix, the RPC
-// closure read the loop counter that PWrite updates after the wait, and the
-// race detector reported it.
+// closure read the loop counter that PWrite updates after the wait. Only the
+// race detector reports that, so this test proves nothing without -race.
 func TestAbandonedWriteChunkIsImmutable(t *testing.T) {
-	client, fd, _ := openStallWriteFile(t)
+	client, fd, _ := openStallWriteFile(t, 0)
 	close(client.release)
 	for i := 0; i < 200; i++ {
 		ctx := newTrackerCtx()
@@ -301,5 +308,32 @@ func TestAbandonedWriteChunkIsImmutable(t *testing.T) {
 		if res.n != 0 && res.n != 5 {
 			t.Fatalf("PWrite = (%d, %v), want 0 or 5 bytes", res.n, res.err)
 		}
+	}
+}
+
+// TestTrackedWriteStopsAfterConfirmedChunkOnSoftInterrupt verifies that a soft
+// interruption during the first chunk of a multi-chunk write ends the write
+// with the count that the peer confirmed. rpcfs must not send the next chunk.
+func TestTrackedWriteStopsAfterConfirmedChunkOnSoftInterrupt(t *testing.T) {
+	const chunk = 512
+	client, fd, hostPath := openStallWriteFile(t, chunk)
+	ctx := newTrackerCtx()
+	done := startPWrite(ctx, fd, strings.Repeat("a", chunk)+strings.Repeat("b", chunk))
+	<-client.entered
+	ctx.softInterrupt()
+	close(client.release)
+	res := <-done
+	if res.n != chunk || res.err != nil {
+		t.Fatalf("PWrite = (%d, %v), want (%d, nil)", res.n, res.err, chunk)
+	}
+	if got := client.calls.Load(); got != 1 {
+		t.Fatalf("peer Write calls = %d, want 1", got)
+	}
+	got, err := os.ReadFile(hostPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != strings.Repeat("a", chunk) {
+		t.Fatalf("host file = %d bytes, want %d bytes of the first chunk", len(got), chunk)
 	}
 }

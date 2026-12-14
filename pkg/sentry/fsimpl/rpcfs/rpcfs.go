@@ -393,6 +393,10 @@ func (fs *filesystem) acquireClient(ctx context.Context) (Client, func(), error)
 		}
 		ch := fs.quiesceCh
 		fs.clientMu.Unlock()
+		// A marked io_uring worker keeps waiting here through a soft
+		// interruption. That cannot deadlock a checkpoint, because the
+		// io_uring quiesce runs before the rpcfs quiesce and has a
+		// deadline (C-8 in pkg/sentry/iouring/save.go).
 		if err := waitRPC(ctx, ch); err != nil {
 			return nil, nil, err
 		}
@@ -2058,7 +2062,8 @@ func (fd *regularFD) PWrite(ctx context.Context, src usermem.IOSequence, offset 
 			return total, copyErr
 		}
 		// The RPC runs on another goroutine that can outlive an abandoned
-		// wait, so it gets its own immutable offset and slice.
+		// wait, so it gets its own offset. The slice still shares buf; that
+		// is safe because the loop returns after any failed wait.
 		chunkOff, chunk := offset+total, buf[:copied]
 		written, wErr := doMutatingRPC(ctx, fd.dentry.fs, func(c goContext.Context, cli Client) (int64, error) {
 			return cli.Write(c, rel, chunkOff, chunk)
