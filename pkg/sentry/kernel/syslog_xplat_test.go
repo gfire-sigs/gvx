@@ -16,6 +16,7 @@ package kernel
 
 import (
 	"bytes"
+	"context"
 	"runtime"
 	"strings"
 	"testing"
@@ -126,7 +127,7 @@ func TestKernelLogResizeAndAfterLoadClamp(t *testing.T) {
 		records:    make([]KernelLogRecord, 200),
 		used:       0,
 	}
-	hostile.afterLoad(nil)
+	hostile.afterLoad(context.TODO())
 	if got := hostile.BufLen(); got != KernelLogMaxBufLen {
 		t.Fatalf("hostile BufLen after afterLoad = %d, want %d", got, KernelLogMaxBufLen)
 	}
@@ -148,7 +149,7 @@ func TestKernelLogResizeAndAfterLoadClamp(t *testing.T) {
 		first:      -1,
 		used:       -(1 << 60),
 	}
-	tampered.afterLoad(nil)
+	tampered.afterLoad(context.TODO())
 	tampered.mu.Lock()
 	badFirst := tampered.first != 0 || tampered.used != 0 || len(tampered.records) != 0
 	tampered.mu.Unlock()

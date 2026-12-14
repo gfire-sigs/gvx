@@ -490,7 +490,7 @@ func (fd *regularFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
 func (fd *regularFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
-	if opts.Length == 0 || !hostarch.IsPageAligned(opts.Offset) || opts.GrowsDown {
+	if !hostarch.IsPageAligned(opts.Offset) || opts.GrowsDown {
 		return linuxerr.EINVAL
 	}
 	if err := fd.dentry.inode.checkMapping(opts); err != nil {
@@ -504,7 +504,9 @@ func (fd *regularFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) e
 		return err
 	}
 	writable := !opts.Private && opts.MaxPerms.Write && fd.vfsfd.IsWritable() && fd.vfsfd.IsReadable()
-	fd.dentry.inode.data.reserveHandle(h, writable)
+	if opts.Length > 0 {
+		fd.dentry.inode.data.reserveHandle(h, writable)
+	}
 	opts.SentryOwnedContent = writable || (!fd.dentry.inode.fs.ws.DirectMmap() && !fd.dentry.inode.data.hasDirect())
 	return nil
 }

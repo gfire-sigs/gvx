@@ -82,9 +82,22 @@ func TestConfigureMMapValidationAndPendingCleanup(t *testing.T) {
 	rfd := fd.Impl().(*regularFD)
 	data := &rfd.dentry.inode.data
 
+	// Zero-length ConfigureMMap (used by overlay copy-up) must succeed without
+	// reserving c.pending.
+	zeroOpts := memmap.MMapOpts{Length: 0, Offset: 0, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite}
+	if err := fd.ConfigureMMap(e.ctx, &zeroOpts); err != nil {
+		t.Fatalf("ConfigureMMap(Length: 0) = %v, want nil", err)
+	}
+	zeroOpts.MappingIdentity.DecRef(e.ctx)
+	data.DataMu.Lock()
+	zeroHasPending := data.pending != nil
+	data.DataMu.Unlock()
+	if zeroHasPending {
+		t.Fatal("ConfigureMMap(Length: 0) pinned c.pending handle")
+	}
+
 	// Invalid mmap arguments must fail before reserving c.pending.
 	for _, opts := range []memmap.MMapOpts{
-		{Length: 0, Offset: 0, Perms: hostarch.Read, MaxPerms: hostarch.AnyAccess},
 		{Length: uint64(hostarch.PageSize), Offset: 1, Perms: hostarch.Read, MaxPerms: hostarch.AnyAccess},
 		{Length: uint64(hostarch.PageSize), Offset: 0, GrowsDown: true, Perms: hostarch.Read, MaxPerms: hostarch.AnyAccess},
 	} {
