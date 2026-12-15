@@ -137,10 +137,10 @@ func newPbufMappable(mf *pgalloc.MemoryFile, fr memmap.FileRange, reg *Registry,
 	return m
 }
 
-// guestLen returns the length that bounds guest mappings of m. A zero size
-// falls back to the whole allocation.
+// guestLen returns the length that bounds guest mappings of m. A zero,
+// oversized, or unaligned size falls back to the whole allocation.
 func (m *pbufMappable) guestLen() uint64 {
-	if m.size == 0 || m.size > m.fr.Length() {
+	if m.size == 0 || m.size > m.fr.Length() || m.size&(uint64(hostarch.PageSize)-1) != 0 {
 		return m.fr.Length()
 	}
 	return m.size
@@ -329,9 +329,11 @@ func (m *pbufMappable) RemoveMapping(_ gvisorctx.Context, _ memmap.MappingSpace,
 }
 
 // Translate implements memmap.Mappable.Translate. It reads only immutable
-// region fields because callers hold mm.mappingMu.
+// region fields because callers hold mm.mappingMu, and clamps optional to
+// guestLen so host-alignment padding is never exposed.
 func (m *pbufMappable) Translate(ctx gvisorctx.Context, required, optional memmap.MappableRange, _ hostarch.AccessType) ([]memmap.Translation, error) {
-	if required.End > m.guestLen() {
+	limit := m.guestLen()
+	if required.End > limit {
 		return nil, &memmap.BusError{Err: linuxerr.EFAULT}
 	}
 	mf := m.mf
@@ -341,7 +343,7 @@ func (m *pbufMappable) Translate(ctx gvisorctx.Context, required, optional memma
 	if mf == nil {
 		return nil, linuxerr.EFAULT
 	}
-	source := optional.Intersect(memmap.MappableRange{Start: 0, End: m.fr.Length()})
+	source := optional.Intersect(memmap.MappableRange{Start: 0, End: limit})
 	if source.Length() == 0 {
 		return nil, linuxerr.EFAULT
 	}
@@ -594,6 +596,10 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 		if ringByteLen > math.MaxUint64-(align-1) {
 			return 0, linuxerr.EOVERFLOW
 		}
+		guestSize, ok := hostarch.PageRoundUp(ringByteLen)
+		if !ok {
+			return 0, linuxerr.EOVERFLOW
+		}
 		allocSize := (ringByteLen + align - 1) &^ (align - 1)
 		if err := r.registry.tryReservePbufGroup(); err != nil {
 			return 0, err
@@ -618,7 +624,6 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 			r.registry.releasePbufGroup()
 			return 0, linuxerr.ENOMEM
 		}
-		guestSize, _ := hostarch.PageRoundUp(ringByteLen)
 		mappable = newPbufMappable(r.mem.mf, fr, r.registry, guestSize)
 		if err := mappable.initHeader(); err != nil {
 			mappable.releaseOwner()

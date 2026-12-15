@@ -865,3 +865,49 @@ func TestTimeoutRemoveRejectsInvalidFlagsAndDurationOverflow(t *testing.T) {
 		})
 	}
 }
+
+func TestTimeoutRemoveBothUpdateFlagsTargetsLinkTimeout(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-timeout-remove-both-flags")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	attachTestClocks(r)
+
+	linkReq := &Request{
+		ring: r,
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_LINK_TIMEOUT, UserData: 0xbeef},
+	}
+	linkReq.state.Store(uint32(reqWaiting))
+	listener := &timeoutListener{req: linkReq}
+	timer := ktime.NewSampledTimer(r.clockForTimeoutFlags(0), listener)
+	defer timer.Destroy()
+	linkReq.timeout = &timeoutState{timer: timer, listener: listener, isLink: true}
+
+	r.mu.Lock()
+	r.linkTimeouts = append(r.linkTimeouts, linkReq)
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.linkTimeouts = nil
+		r.mu.Unlock()
+	}()
+
+	updReq := &Request{
+		ring: r,
+		args: &timeoutRemoveArgs{
+			TargetUserData: 0xbeef,
+			Flags:          linux.IORING_TIMEOUT_UPDATE | linux.IORING_LINK_TIMEOUT_UPDATE,
+			TS:             linux.Timespec{Sec: 10},
+		},
+	}
+	if res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, updReq); res.Err != nil || res.Res != 0 {
+		t.Fatalf("issueTimeoutRemove(both update flags) = %+v, want (0, nil)", res)
+	}
+	if linkReq.timeout.flags != (linux.IORING_TIMEOUT_UPDATE | linux.IORING_LINK_TIMEOUT_UPDATE) {
+		t.Fatalf("updated link timeout flags = %#x, want both update flags", linkReq.timeout.flags)
+	}
+}

@@ -87,10 +87,10 @@ type regionMappable struct {
 	size uint64
 }
 
-// guestLen returns the length that bounds guest mappings of m. A zero size
-// falls back to the whole allocation.
+// guestLen returns the length that bounds guest mappings of m. A zero,
+// oversized, or unaligned size falls back to the whole allocation.
 func (m *regionMappable) guestLen() uint64 {
-	if m.size == 0 || m.size > m.fr.Length() {
+	if m.size == 0 || m.size > m.fr.Length() || m.size&(uint64(hostarch.PageSize)-1) != 0 {
 		return m.fr.Length()
 	}
 	return m.size
@@ -120,10 +120,11 @@ func (m *regionMappable) CopyMapping(_ context.Context, _ memmap.MappingSpace, s
 }
 
 // Translate implements memmap.Mappable.Translate. It rejects a required range
-// past guestLen. The mapping already bounds optional, so the source never
-// reaches the host-alignment padding.
+// past guestLen and clamps optional to guestLen so host-alignment padding is
+// never exposed.
 func (m *regionMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, _ hostarch.AccessType) ([]memmap.Translation, error) {
-	if required.End > m.guestLen() {
+	limit := m.guestLen()
+	if required.End > limit {
 		return nil, &memmap.BusError{Err: linuxerr.EFAULT}
 	}
 	mf := m.mf
@@ -133,7 +134,7 @@ func (m *regionMappable) Translate(ctx context.Context, required, optional memma
 	if mf == nil {
 		return nil, linuxerr.EFAULT
 	}
-	source := optional.Intersect(memmap.MappableRange{Start: 0, End: m.fr.Length()})
+	source := optional.Intersect(memmap.MappableRange{Start: 0, End: limit})
 	if source.Length() == 0 {
 		return nil, linuxerr.EFAULT
 	}

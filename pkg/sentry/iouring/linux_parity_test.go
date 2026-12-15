@@ -15,10 +15,12 @@
 package iouring
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
@@ -1234,12 +1236,44 @@ func TestLinuxParityRegisterNullArgReturnsEINVAL(t *testing.T) {
 	}
 }
 
+func assertBoundedMappable(t *testing.T, ctx context.Context, name string, m memmap.Mappable, guestLen, allocLen uint64) {
+	t.Helper()
+	page := uint64(hostarch.PageSize)
+	one := hostarch.AddrRange{Start: 0, End: hostarch.Addr(guestLen)}
+	if err := m.AddMapping(ctx, nil, one, 0, true); err != nil {
+		t.Fatalf("%s AddMapping(guestLen) = %v, want nil", name, err)
+	}
+	defer m.RemoveMapping(ctx, nil, one, 0, true)
+
+	over := hostarch.AddrRange{Start: 0, End: hostarch.Addr(guestLen + page)}
+	if err := m.AddMapping(ctx, nil, over, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("%s AddMapping(0, guestLen+page) = %v, want EFAULT", name, err)
+	}
+	inPlace := hostarch.AddrRange{Start: hostarch.Addr(guestLen), End: hostarch.Addr(guestLen + page)}
+	if err := m.AddMapping(ctx, nil, inPlace, guestLen, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("%s AddMapping(offset=guestLen, page) = %v, want EFAULT", name, err)
+	}
+	if err := m.CopyMapping(ctx, nil, over, over, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("%s CopyMapping(guestLen+page) = %v, want EFAULT", name, err)
+	}
+	ts, err := m.Translate(ctx, memmap.MappableRange{Start: 0, End: guestLen}, memmap.MappableRange{Start: 0, End: allocLen}, hostarch.Read)
+	if err != nil {
+		t.Fatalf("%s Translate(valid, wide optional) = %v, want nil", name, err)
+	}
+	if len(ts) != 1 || ts[0].Source != (memmap.MappableRange{Start: 0, End: guestLen}) {
+		t.Errorf("%s Translate optional clamped to %+v, want [0, %#x)", name, ts, guestLen)
+	}
+	_, err = m.Translate(ctx, memmap.MappableRange{Start: guestLen, End: guestLen + page}, memmap.MappableRange{Start: guestLen, End: guestLen + page}, hostarch.Read)
+	if _, ok := errors.AsType[*memmap.BusError](err); !ok {
+		t.Errorf("%s Translate(past guestLen) = %v, want *memmap.BusError", name, err)
+	}
+}
+
 // TestLinuxParityRingMappingCannotGrowIntoHostPadding verifies that the SQ/CQ
-// ring and SQE regions bound guest mappings by their guest page size. Linux
-// sets VM_DONTEXPAND on io_uring VMAs, so growth fails with -EFAULT even when
-// the region is padded to a 16 KiB host page.
+// ring and SQE regions bound guest mappings and Translate optional clamping by
+// their guest length, even when backed by a larger host-aligned allocation.
 func TestLinuxParityRingMappingCannotGrowIntoHostPadding(t *testing.T) {
-	ctx, _, _, _ := newTestEnv(t, "linux-parity-ring-no-grow")
+	ctx, _, mf, _ := newTestEnv(t, "linux-parity-ring-no-grow")
 	var params linux.IOUringParams
 	fd, err := New(ctx, 8, &params)
 	if err != nil {
@@ -1248,56 +1282,88 @@ func TestLinuxParityRingMappingCannotGrowIntoHostPadding(t *testing.T) {
 	defer fd.DecRef(ctx)
 	r, _ := FromFile(fd)
 
-	// An 8-entry ring fits both regions in one guest page.
 	page := uint64(hostarch.PageSize)
-	for name, m := range map[string]*regionMappable{
-		"rings": &r.mem.ringsMappable,
-		"sqes":  &r.mem.sqesMappable,
+	// Exercise an explicit 4-page backing allocation with a 1-page guest length
+	// so the padding boundary is tested unconditionally on both 4 KiB and 16 KiB hosts.
+	paddedFR, err := mf.Allocate(4*page, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("mf.Allocate: %v", err)
+	}
+	defer mf.DecRef(paddedFR)
+	padded := &regionMappable{mf: mf, fr: paddedFR, size: page}
+	assertBoundedMappable(t, ctx, "padded-region", padded, page, 4*page)
+	if unaligned := (&regionMappable{fr: paddedFR, size: page + 1}).guestLen(); unaligned != paddedFR.Length() {
+		t.Errorf("unaligned regionMappable.guestLen() = %d, want %d", unaligned, paddedFR.Length())
+	}
+
+	for name, off := range map[string]uint64{
+		"rings": linux.IORING_OFF_SQ_RING,
+		"sqes":  linux.IORING_OFF_SQES,
 	} {
-		one := hostarch.AddrRange{Start: 0, End: hostarch.Addr(page)}
-		if err := m.AddMapping(ctx, nil, one, 0, true); err != nil {
-			t.Errorf("%s AddMapping(one page) = %v, want nil", name, err)
+		overOpts := memmap.MMapOpts{Length: 2 * page, Offset: off}
+		if err := fd.ConfigureMMap(ctx, &overOpts); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("%s ConfigureMMap(2*page) = %v, want EINVAL", name, err)
 		}
-		two := hostarch.AddrRange{Start: 0, End: hostarch.Addr(2 * page)}
-		if err := m.AddMapping(ctx, nil, two, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
-			t.Errorf("%s AddMapping(two pages) = %v, want EFAULT", name, err)
+		okOpts := memmap.MMapOpts{Length: page, Offset: off}
+		if err := fd.ConfigureMMap(ctx, &okOpts); err != nil {
+			t.Fatalf("%s ConfigureMMap(page) = %v, want nil", name, err)
 		}
-		if _, err := m.Translate(ctx, memmap.MappableRange{Start: page, End: 2 * page}, memmap.MappableRange{Start: page, End: 2 * page}, hostarch.Read); err == nil {
-			t.Errorf("%s Translate(second page) = nil error, want bus error", name)
+		if okOpts.MappingIdentity != nil {
+			okOpts.MappingIdentity.DecRef(ctx)
 		}
 	}
+	assertBoundedMappable(t, ctx, "rings", &r.mem.ringsMappable, page, max(2*page, r.mem.ringsMappable.fr.Length()))
+	assertBoundedMappable(t, ctx, "sqes", &r.mem.sqesMappable, page, max(2*page, r.mem.sqesMappable.fr.Length()))
 }
 
 // TestLinuxParityPbufRingMappingCannotGrowIntoHostPadding verifies that a
-// provided buffer ring bounds guest mappings by its guest length, as the SQ/CQ
-// ring regions do. On a 16 KiB host the allocation is padded past the guest
-// page, and Linux VM_DONTEXPAND still makes growth fail with -EFAULT.
+// provided buffer ring bounds guest mappings, ConfigureMMap, and Translate
+// optional clamping by its guest length, even when padded to 16 KiB.
 func TestLinuxParityPbufRingMappingCannotGrowIntoHostPadding(t *testing.T) {
 	ctx, _, mf, _ := newTestEnv(t, "linux-parity-pbuf-no-grow")
 	page := uint64(hostarch.PageSize)
-	fr, err := allocateHostAligned(mf, page, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	// Always allocate 4 guest pages so m.fr.Length() > guest on 4 KiB hosts too.
+	fr, err := allocateHostAligned(mf, 4*page, pgalloc.AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		t.Fatalf("allocateHostAligned: %v", err)
 	}
-	// One 16-byte entry fits in one guest page.
 	guest, _ := hostarch.PageRoundUp(uint64(pbufEntrySize))
 	m := newPbufMappable(mf, fr, nil, guest)
 	defer m.releaseOwner()
 
-	one := hostarch.AddrRange{Start: 0, End: hostarch.Addr(page)}
-	if err := m.AddMapping(ctx, nil, one, 0, true); err != nil {
-		t.Fatalf("AddMapping(one page) = %v, want nil", err)
+	assertBoundedMappable(t, ctx, "pbuf", m, guest, fr.Length())
+	if unaligned := (&pbufMappable{fr: fr, size: page + 1}).guestLen(); unaligned != fr.Length() {
+		t.Errorf("unaligned pbufMappable.guestLen() = %d, want %d", unaligned, fr.Length())
 	}
-	defer m.RemoveMapping(ctx, nil, one, 0, true)
-	two := hostarch.AddrRange{Start: 0, End: hostarch.Addr(2 * page)}
-	if err := m.AddMapping(ctx, nil, two, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
-		t.Errorf("AddMapping(two pages) = %v, want EFAULT", err)
+
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
 	}
-	if err := m.CopyMapping(ctx, nil, two, two, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
-		t.Errorf("CopyMapping(two pages) = %v, want EFAULT", err)
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	r.tableMu.Lock()
+	if r.pbufs.groups == nil {
+		r.pbufs.groups = make(map[uint16]*pbufGroup)
 	}
-	if _, err := m.Translate(ctx, memmap.MappableRange{Start: page, End: 2 * page}, memmap.MappableRange{Start: page, End: 2 * page}, hostarch.Read); err == nil {
-		t.Errorf("Translate(second page) = nil error, want bus error")
+	r.pbufs.groups[7] = &pbufGroup{isRing: true, isMmap: true, mappable: m}
+	r.tableMu.Unlock()
+	defer func() {
+		r.tableMu.Lock()
+		delete(r.pbufs.groups, 7)
+		r.tableMu.Unlock()
+	}()
+	off := linux.IORING_OFF_PBUF_RING | (uint64(7) << linux.IORING_OFF_PBUF_SHIFT)
+	if err := fd.ConfigureMMap(ctx, &memmap.MMapOpts{Length: 2 * page, Offset: off}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("pbuf ConfigureMMap(2*page) = %v, want EINVAL", err)
+	}
+	okOpts := memmap.MMapOpts{Length: page, Offset: off}
+	if err := fd.ConfigureMMap(ctx, &okOpts); err != nil {
+		t.Errorf("pbuf ConfigureMMap(page) = %v, want nil", err)
+	}
+	if okOpts.MappingIdentity != nil {
+		okOpts.MappingIdentity.DecRef(ctx)
 	}
 }
 
@@ -1324,11 +1390,12 @@ func TestLinuxParityDrainedRequestNotMatchedByCancelFD(t *testing.T) {
 	r.files = fileTable{registered: true, slots: []*rsrcNode{newFileRsrcNode(efdA, 0), newFileRsrcNode(efdB, 0)}, allocEnd: 2}
 	r.tableMu.Unlock()
 
-	// UserData 1 stays armed on slot 0. UserData 2 waits behind the drain.
+	// UserData 1 stays armed on slot 0. UserData 2 waits behind the drain and
+	// polls POLLOUT (ready immediately on a zero-counter eventfd once issued).
 	_ = armTestFixedPoll(t, r, 1, false)
 	view.writeSQE(0, sqeWithOpFlags(linux.IOUringSqe{
 		Opcode: linux.IORING_OP_POLL_ADD, Flags: linux.IOSQE_FIXED_FILE | linux.IOSQE_IO_DRAIN, Fd: 1, UserData: 2,
-	}, linux.POLLIN))
+	}, linux.POLLOUT))
 	view.storeWord(params.SqOff.Tail, 1)
 	if n, err := r.submitWithContext(ctx, 1); err != nil || n != 1 {
 		t.Fatalf("submitWithContext = (%d, %v), want (1, nil)", n, err)
@@ -1342,9 +1409,20 @@ func TestLinuxParityDrainedRequestNotMatchedByCancelFD(t *testing.T) {
 		t.Fatalf("tryCancel(FD on drained request) = %+v, want -ENOENT", res)
 	}
 
-	// Cancelling the armed head releases the drained request.
+	// Cancelling the armed head releases the drained request, which then resolves
+	// slot 1 and completes with POLLOUT.
 	if res := r.tryCancel(ctx, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_USERDATA, userData: 1}); res.Err != nil {
 		t.Fatalf("tryCancel(userdata 1) = %+v, want success", res)
 	}
-	_ = waitForCQEs(t, r, view, 2, 2*time.Second)
+	cqes := waitForCQEs(t, r, view, 2, 2*time.Second)
+	got := map[uint64]int32{}
+	for _, cqe := range cqes {
+		got[cqe.UserData] = cqe.Res
+	}
+	if got[1] != -int32(linuxerr.ECANCELED.Errno()) {
+		t.Errorf("CQE[1] res = %d, want -ECANCELED", got[1])
+	}
+	if got[2]&int32(linux.POLLOUT) == 0 || got[2] < 0 {
+		t.Errorf("CQE[2] res = %d, want positive mask containing POLLOUT", got[2])
+	}
 }

@@ -50,7 +50,7 @@ func buildProbe(nrArgs uint32) (linux.IOUringProbeHeader, []linux.IOUringProbeOp
 func registerProbe(t *kernel.Task, _ *Ring, arg hostarch.Addr, nrArgs uint32) (int, error) {
 	// Linux v6.18 io_uring/register.c:__io_uring_register rejects a NULL arg
 	// with -EINVAL before io_probe copies anything.
-	if arg == 0 || nrArgs > maxProbeOps {
+	if t == nil || arg == 0 || nrArgs > maxProbeOps {
 		return 0, linuxerr.EINVAL
 	}
 	hdr, ops, err := buildProbe(nrArgs)
