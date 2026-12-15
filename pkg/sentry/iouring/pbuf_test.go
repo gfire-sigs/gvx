@@ -96,7 +96,7 @@ func TestPbufLimitsAreScopedToKernel(t *testing.T) {
 		mfA.DecRef(frA)
 		t.Fatalf("kA tryReserveRegisteredBufferBytes: %v", err)
 	}
-	mA := newPbufMappable(mfA, frA, rA.registry)
+	mA := newPbufMappable(mfA, frA, rA.registry, frA.Length())
 	rA.tableMu.Lock()
 	rA.pbufs.nextGen++
 	rA.pbufs.groups[2] = &pbufGroup{
@@ -140,7 +140,7 @@ func TestPbufLimitsAreScopedToKernel(t *testing.T) {
 		mfB.DecRef(frB)
 		t.Fatalf("kB tryReserveRegisteredBufferBytes: %v", err)
 	}
-	mB := newPbufMappable(mfB, frB, rB.registry)
+	mB := newPbufMappable(mfB, frB, rB.registry, frB.Length())
 	rB.tableMu.Lock()
 	rB.pbufs.nextGen++
 	rB.pbufs.groups[2] = &pbufGroup{
@@ -284,7 +284,7 @@ func attachTestMmapPbufRing(t *testing.T, r *Ring, mf *pgalloc.MemoryFile, bgid 
 	if err != nil {
 		t.Fatalf("mf.Allocate: %v", err)
 	}
-	m := newPbufMappable(mf, fr, r.registry)
+	m := newPbufMappable(mf, fr, r.registry, fr.Length())
 	if err := m.initHeader(); err != nil {
 		m.releaseOwner()
 		t.Fatalf("initHeader: %v", err)

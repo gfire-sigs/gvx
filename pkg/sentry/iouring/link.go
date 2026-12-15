@@ -827,14 +827,9 @@ func (r *Ring) dispatchChain(ctx context.Context, t *kernel.Task, sub *sqPollBat
 	}
 
 	if needDrain {
-		// Resolve head's file at submission time (matching Linux io_init_req)
-		// so IORING_ASYNC_CANCEL_FD can match drained requests while they wait
-		// behind the drain barrier.
-		if head.getIssueErr() == nil && head.file == nil {
-			if err := r.resolveRequestFile(ctx, t, sub, head, false); err != nil {
-				head.setIssueErr(err)
-			}
-		}
+		// Leave head.file unresolved. Linux v6.18 io_init_req sets req->file to
+		// NULL and io_issue_sqe assigns it after the drain barrier, so
+		// IORING_ASYNC_CANCEL_FD never matches a drained request.
 		head.drainTargetSeq = drainTarget
 		r.mu.Lock()
 		if r.revokedLocked(head) {
@@ -1875,6 +1870,12 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 	if err := r.resolveRequestFile(ctx, ownerTask, nil, req, true); err != nil {
 		failRes := req.failedResult(ctx, err, true)
 		req.finishFromIssuingCollect(ctx, failRes, q)
+		return
+	}
+	// Close the race with onTaskExit: if the owner exited after line 1852 and
+	// before resolveRequestFile set req.trackInflight under r.mu, cancel now.
+	if req.cancelled.Load() != 0 || (req.trackInflight && req.ownerTaskCtx.isExited()) {
+		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), q)
 		return
 	}
 

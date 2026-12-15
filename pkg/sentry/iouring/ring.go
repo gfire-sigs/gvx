@@ -398,12 +398,14 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 		mem: ringMem{
 			mf: mf,
 			ringsMappable: regionMappable{
-				mf: mf,
-				fr: ringsFR,
+				mf:   mf,
+				fr:   ringsFR,
+				size: uint64(ringsSize),
 			},
 			sqesMappable: regionMappable{
-				mf: mf,
-				fr: sqesFR,
+				mf:   mf,
+				fr:   sqesFR,
+				size: uint64(sqesSize),
 			},
 			cqesOffset:    cqesOffset,
 			sqArrayOffset: arrayOffset,
@@ -518,7 +520,7 @@ func (r *Ring) ConfigureMMap(_ gvisorctx.Context, opts *memmap.MMapOpts) error {
 	default:
 		return linuxerr.EINVAL
 	}
-	if opts.Length > m.fr.Length() {
+	if opts.Length > m.guestLen() {
 		return linuxerr.EINVAL
 	}
 	opts.Offset = 0
