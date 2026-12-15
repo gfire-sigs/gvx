@@ -1795,3 +1795,36 @@ func TestLinuxParityCancelAllCountsRunningAndEmpty(t *testing.T) {
 	running.cancelled.Store(0)
 	requireCancel(t, ctx, r, &cancelCriteria{userData: 9501}, nil, 0)
 }
+
+// TestLinuxParityTimeoutIgnoresRegisteredClock verifies that Linux v6.18
+// io_uring/timeout.c:io_timeout_get_clock arms a TIMEOUT without a clock flag
+// on CLOCK_MONOTONIC even after IORING_REGISTER_CLOCK chose CLOCK_BOOTTIME.
+// ctx->clockid applies only to io_cqring_wait.
+func TestLinuxParityTimeoutIgnoresRegisteredClock(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-timeout-registered-clock")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	g := mapGuestRingView(t, ctx, fd, params)
+	mono, boot := attachTestClocks(r)
+
+	r.mu.Lock()
+	r.clockID = linux.CLOCK_BOOTTIME
+	r.mu.Unlock()
+	if got := r.Clock(); got != ktime.SampledClock(boot) {
+		t.Fatalf("enter-wait clock = %v, want the registered BOOTTIME clock", got)
+	}
+
+	target := armTestTimeout(t, r, 9601, 30*time.Second, 0, 0)
+	if got := target.timeout.timer.Clock(); got != ktime.Clock(mono) {
+		t.Errorf("TIMEOUT clock = %v, want CLOCK_MONOTONIC", got)
+	}
+	if !target.cancel(ctx) {
+		t.Fatal("target.cancel returned false")
+	}
+	waitForCQEs(t, r, g, 1, 2*time.Second)
+}

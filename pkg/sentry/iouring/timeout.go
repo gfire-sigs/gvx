@@ -236,8 +236,8 @@ func init() {
 	RegisterRegisterOp(linux.IORING_REGISTER_CLOCK, registerClock)
 }
 
-// Clock returns the ring's default clock for relative timeouts and enter waits
-// (CLOCK_MONOTONIC unless changed by IORING_REGISTER_CLOCK to CLOCK_BOOTTIME).
+// Clock returns the clock of io_uring_enter waits: CLOCK_MONOTONIC unless
+// IORING_REGISTER_CLOCK chose CLOCK_BOOTTIME. TIMEOUT requests do not use it.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) Clock() ktime.SampledClock {
@@ -256,7 +256,10 @@ func (r *Ring) Clock() ktime.SampledClock {
 	return r.k.MonotonicClock()
 }
 
-// +checklocksexclude:r.mu
+// clockForTimeoutFlags returns the clock of a TIMEOUT or LINK_TIMEOUT with
+// flags. Linux v6.18 io_uring/timeout.c:io_timeout_get_clock uses
+// CLOCK_MONOTONIC without a clock flag; the IORING_REGISTER_CLOCK choice in
+// ctx->clockid applies only to io_cqring_wait.
 func (r *Ring) clockForTimeoutFlags(flags uint32) ktime.SampledClock {
 	if flags&linux.IORING_TIMEOUT_REALTIME != 0 {
 		if r.clockOverride != nil {
@@ -270,7 +273,10 @@ func (r *Ring) clockForTimeoutFlags(flags uint32) ktime.SampledClock {
 		}
 		return r.k.BoottimeClock()
 	}
-	return r.Clock()
+	if r.clockOverride != nil {
+		return r.clockOverride(linux.CLOCK_MONOTONIC)
+	}
+	return r.k.MonotonicClock()
 }
 
 // +checklocksexclude:r.mu
