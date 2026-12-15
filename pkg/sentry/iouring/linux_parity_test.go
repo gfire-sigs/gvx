@@ -25,6 +25,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
@@ -1436,4 +1437,53 @@ func TestLinuxParityDrainedRequestNotMatchedByCancelFD(t *testing.T) {
 	if got[2]&int32(linux.POLLOUT) == 0 || got[2] < 0 {
 		t.Errorf("CQE[2] res = %d, want positive mask containing POLLOUT", got[2])
 	}
+}
+
+// TestLinuxParityTimeoutUpdateKeepsTargetClock verifies two rules of Linux
+// v6.18 io_uring/timeout.c. io_timeout_remove_prep rejects a clock flag on
+// an update with -EINVAL, and io_timeout_update re-arms the timer on the clock
+// of the target timeout.
+func TestLinuxParityTimeoutUpdateKeepsTargetClock(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-timeout-update-clock")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+	_, boot := attachTestClocks(r)
+
+	for _, clockFlag := range []uint32{linux.IORING_TIMEOUT_BOOTTIME, linux.IORING_TIMEOUT_REALTIME} {
+		// addr2 is NULL: the flag check runs first and returns -EINVAL, so
+		// the copy that would return -EFAULT never happens.
+		sqe := sqeWithOpFlags(linux.IOUringSqe{
+			Opcode: linux.IORING_OP_TIMEOUT_REMOVE,
+		}, linux.IORING_TIMEOUT_UPDATE|clockFlag)
+		if err := prepTimeoutRemove(nil, &sqe, &Request{SQE: sqe, ring: r}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("prepTimeoutRemove(UPDATE|%#x) = %v, want EINVAL", clockFlag, err)
+		}
+	}
+
+	target := armTestTimeout(t, r, 9101, 30*time.Second, 0, linux.IORING_TIMEOUT_BOOTTIME)
+	upd := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT_REMOVE, UserData: 9102},
+		ring: r,
+	}
+	upd.SetArgs(&timeoutRemoveArgs{
+		TargetUserData: 9101,
+		Flags:          linux.IORING_TIMEOUT_UPDATE,
+		TS:             linux.DurationToTimespec(20 * time.Second),
+	})
+	if res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, upd); res.Err != nil {
+		t.Fatalf("issueTimeoutRemove(update) err = %v, want nil", res.Err)
+	}
+	if got := target.timeout.timer.Clock(); got != ktime.Clock(boot) {
+		t.Errorf("updated timer clock = %v, want the BOOTTIME clock of the target", got)
+	}
+	if !target.cancel(ctx) {
+		t.Fatal("target.cancel returned false")
+	}
+	waitForCQEs(t, r, view, 1, 2*time.Second)
 }

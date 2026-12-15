@@ -907,7 +907,12 @@ func TestTimeoutRemoveBothUpdateFlagsTargetsLinkTimeout(t *testing.T) {
 	if res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, updReq); res.Err != nil || res.Res != 0 {
 		t.Fatalf("issueTimeoutRemove(both update flags) = %+v, want (0, nil)", res)
 	}
-	if linkReq.timeout.flags != (linux.IORING_TIMEOUT_UPDATE | linux.IORING_LINK_TIMEOUT_UPDATE) {
-		t.Fatalf("updated link timeout flags = %#x, want both update flags", linkReq.timeout.flags)
+	// Linux io_linked_timeout_update re-arms the timer and leaves the flags of
+	// the target unchanged, so check the timer.
+	if _, setting := timer.Get(); !setting.Enabled {
+		t.Fatal("link timeout timer is not armed after the update")
+	}
+	if linkReq.timeout.flags != 0 {
+		t.Fatalf("updated link timeout flags = %#x, want the target flags (0)", linkReq.timeout.flags)
 	}
 }

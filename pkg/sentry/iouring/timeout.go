@@ -41,10 +41,11 @@ const (
 		linux.IORING_TIMEOUT_REALTIME |
 		linux.IORING_TIMEOUT_ETIME_SUCCESS
 
+	// validTimeoutUpdateFlags omits the clock flags. Linux v6.18
+	// io_uring/timeout.c:io_timeout_remove_prep rejects them on an update,
+	// and the update keeps the clock of the target timeout.
 	validTimeoutUpdateFlags = linux.IORING_TIMEOUT_UPDATE_MASK |
-		linux.IORING_TIMEOUT_ABS |
-		linux.IORING_TIMEOUT_BOOTTIME |
-		linux.IORING_TIMEOUT_REALTIME
+		linux.IORING_TIMEOUT_ABS
 )
 
 // savedTimespec serializes linux.Timespec without modifying upstream pkg/abi/linux.
@@ -401,9 +402,6 @@ func prepTimeoutRemove(pc PrepContext, sqe *linux.IOUringSqe, req *Request) erro
 		return nil
 	}
 	if flags&^validTimeoutUpdateFlags != 0 {
-		return linuxerr.EINVAL
-	}
-	if flags&linux.IORING_TIMEOUT_CLOCK_MASK == linux.IORING_TIMEOUT_CLOCK_MASK {
 		return linuxerr.EINVAL
 	}
 	if sqe.OffOrAddrOrCmdOp == 0 {
@@ -1032,9 +1030,11 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		}
 	}
 
-	clock := r.clockForTimeoutFlags(args.Flags)
+	// Linux v6.18 io_timeout_update and io_linked_timeout_update re-arm the
+	// timer on the clock of the target (io_timeout_get_clock). Only the
+	// absolute or relative mode comes from the update.
+	clock := r.clockForTimeoutFlags(ts.flags)
 	setting, immediate := buildTimerSetting(clock, args.TS, args.Flags, ts.isMultishot)
-	ts.flags = args.Flags
 
 	if immediate {
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
