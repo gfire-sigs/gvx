@@ -813,12 +813,6 @@ var boundaryRules = []importRule{
 		forbiddenProd: []string{"pkg/sentry/platform/*", "pkg/oci/*"},
 	},
 	{
-		pkg:       "pkg/sentry/fsimpl/iouringfs",
-		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/errors/linuxerr"},
-		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
-	},
-	{
 		pkg:       "pkg/sentry/fsimpl/eventfd",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/errors/linuxerr", "pkg/waiter"},
@@ -999,7 +993,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/syscalls/linux",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/kernel", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
+		allowed:   []string{"pkg/abi/linux", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{

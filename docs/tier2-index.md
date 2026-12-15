@@ -79,8 +79,6 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/erofs/immutable_xplat.go` | ImmutableReadOnly reports that an EROFS image mapping is read-only and immutable for the lifetime of the filesystem instance. |
 | `pkg/sentry/fsimpl/erofs/xattr_xplat.go` | listXattr returns the extended attribute names visible to creds. |
 | `pkg/sentry/fsimpl/eventfd/eventfd_xplat.go` | IsHostBacked reports whether efd is backed by a host eventfd descriptor. |
-| `pkg/sentry/fsimpl/iouringfs/iouring_enosys_darwin.go` | Setup returns ENOSYS on macOS hosts so Linux guests fall back to epoll/poll. |
-| `pkg/sentry/fsimpl/iouringfs/iouring_enosys_windows.go` | Setup returns ENOSYS on Windows hosts so Linux guests fall back to epoll/poll. |
 | `pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go` | defaultMaxUnusedDentries is the default number of unreferenced dentries that a filesystem keeps for later lookups. |
 | `pkg/sentry/fsimpl/overlay/dir_rwmutex_xplat.go` | dirRWMutex is a read-write lock replacing dirMutex so concurrent cached path-component lookups share d.dirMu while mutations take an exclusive write lock. |
 | `pkg/sentry/fsimpl/overlay/dirdev_xplat.go` | dirDevice returns the device numbers of the directories of an overlay. |
@@ -310,10 +308,11 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/syscalls/linux/sys_file_xplat.go` | fallocateModeServer marks a file description that serves fallocate modes beyond mode 0, such as FALLOC_FL_PUNCH_HOLE. |
 | `pkg/sentry/syscalls/linux/sys_futex_xplat.go` | futexWaitRestartBlockXplat restarts relative FUTEX_WAIT through futexWaitDurationXplat after a handled signal or stop. |
 | `pkg/sentry/syscalls/linux/sys_inotify_xplat.go` | inotifyWatchAdmitter lets a dentry refuse a new guest watch when the host event bridge of its filesystem is full. |
+| `pkg/sentry/syscalls/linux/sys_iouring_xplat.go` | ioUringSetupXplat implements Linux syscall io_uring_setup(2) using pkg/sentry/iouring. |
 | `pkg/sentry/syscalls/linux/sys_socket_xplat.go` | recvMsgXplat wraps upstream RecvMsg for packet AF_UNIX sockets. |
 | `pkg/sentry/syscalls/linux/sys_sysinfo_xplat.go` | sysinfoXplat implements Linux syscall sysinfo(2) using the per-sandbox MemoryFile accounting and configured memory limit of t.Kernel(). |
 | `pkg/sentry/syscalls/linux/sys_syslog_xplat.go` | Commands of syslog(2) beyond \_SYSLOG_ACTION_READ_ALL and \_SYSLOG_ACTION_SIZE_BUFFER from include/linux/syslog.h. |
-| `pkg/sentry/syscalls/linux/table_xplat.go` | init binds the gvx syscall handlers into AMD64 and ARM64 after linux64.go registers the upstream tables, keeping the upstream syscall files pristine. |
+| `pkg/sentry/syscalls/linux/table_xplat.go` | init binds the gvx syscall entry points into AMD64 and ARM64 after linux64.go registers the upstream tables, keeping the upstream syscall files pristine. |
 | `pkg/sentry/time/calibrated_clock_darwin.go` | HostMonotonicNanoseconds returns calibrated monotonic nanoseconds on macOS. |
 | `pkg/sentry/time/calibrated_clock_windows.go` | HostMonotonicNanoseconds returns calibrated QueryPerformanceCounter nanoseconds on Windows. |
 | `pkg/sentry/time/clock_darwin.go` | clockUptimeRaw is CLOCK_UPTIME_RAW from &lt;time.h&gt;. |
