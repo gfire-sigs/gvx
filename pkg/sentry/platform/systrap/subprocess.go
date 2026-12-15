@@ -163,6 +163,10 @@ type subprocess struct {
 	// trampolines.
 	usertrap *usertrap.State
 
+	// nestedUsertrapHandled records that this subprocess has disabled usertrap
+	// (and unpatched any restored syscalls) for host-sealed usertrap pages.
+	nestedUsertrapHandled atomic.Bool
+
 	subBlocks *subBlockLayer
 
 	syscallThreadMu sync.Mutex
@@ -384,6 +388,7 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 	if sp := globalPool.fetchAvailable(); sp != nil {
 		sp.subprocessRefs.InitRefs()
 		sp.usertrap = usertrap.New(disablePatching)
+		sp.nestedUsertrapHandled.Store(false)
 		sp.initSubBlocks()
 		return sp, nil
 	}
@@ -1154,6 +1159,10 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 // Unmap implements platform.AddressSpace.Unmap.
 func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
 	if s.unmapSubBlocks(addr, length) {
+		return
+	}
+	if hasSealedHoles.Load() {
+		s.unmapRange(uintptr(addr), uintptr(length))
 		return
 	}
 	_, err := s.syscall(

@@ -835,6 +835,204 @@ func BuildGuestForkELF64(targetArch string) ([]byte, error) {
 	return img, nil
 }
 
+// BuildPatchableSyscallProbeELF64 synthesizes a PIE Linux ELF64 executable for
+// targetArch ("arm64" or "amd64") that:
+//  1. Executes SYS_getpid in a loop 8 times using the exact 5-byte amd64
+//     encoding ("mov $39, %eax; syscall", 0xb8 opcode) that systrap's usertrap
+//     patches on iteration 1 and jumps through on iterations 2..8.
+//  2. Maps and touches a low anonymous page at 0x100000 and unmaps it so the
+//     Sentry's lowest-PMA invalidation sweeps [0x10000, 0x101000) across the
+//     [0x60000, 0x70000) usertrap range.
+//  3. Writes stdoutText to fd 1 and exits 0 (or 42 on any check failure).
+func BuildPatchableSyscallProbeELF64(targetArch string, stdoutText string) ([]byte, error) {
+	const (
+		codeOffset = 0x100
+		msgOffset  = 0x200
+	)
+	var code []byte
+	var machine uint16
+
+	switch targetArch {
+	case "amd64", "x86_64":
+		machine = uint16(elf.EM_X86_64)
+		var failSites []int
+		appendJccFail := func(op2 byte) {
+			failSites = append(failSites, len(code))
+			code = append(code, 0x0f, op2, 0, 0, 0, 0)
+		}
+
+		// Loop 8 times calling SYS_getpid (39) with 5-byte mov $39, %eax; syscall.
+		code = append(code, 0xbb, 0x08, 0x00, 0x00, 0x00) // mov $8, %ebx
+		loopStart := len(code)
+		code = append(code,
+			0xb8, 0x27, 0x00, 0x00, 0x00, // mov $39, %eax (SYS_getpid)
+			0x0f, 0x05, // syscall
+			0x48, 0x85, 0xc0, // test %rax, %rax
+		)
+		appendJccFail(0x8e) // jle fail
+		code = append(code, 0xff, 0xcb) // dec %ebx
+		jnzPos := len(code)
+		code = append(code, 0x0f, 0x85, 0, 0, 0, 0) // jnz loopStart
+		binary.LittleEndian.PutUint32(code[jnzPos+2:jnzPos+6], uint32(int32(loopStart-(jnzPos+6))))
+
+		// Low anonymous mmap at 0x100000 (below PIE load bias), touch it, then munmap.
+		code = append(code,
+			0xbf, 0x00, 0x00, 0x10, 0x00, // mov $0x100000, %edi
+			0xbe, 0x00, 0x10, 0x00, 0x00, // mov $0x1000, %esi
+			0xba, 0x03, 0x00, 0x00, 0x00, // mov $3, %edx (PROT_READ|PROT_WRITE)
+			0x41, 0xba, 0x32, 0x00, 0x00, 0x00, // mov $0x32, %r10d (MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS)
+			0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // mov $-1, %r8
+			0x45, 0x31, 0xc9, // xor %r9d, %r9d
+			0xb8, 0x09, 0x00, 0x00, 0x00, // mov $9, %eax (SYS_mmap)
+			0x0f, 0x05, // syscall
+			0x48, 0x3d, 0x00, 0x00, 0x10, 0x00, // cmp $0x100000, %rax
+		)
+		appendJccFail(0x85) // jne fail
+		code = append(code,
+			0xc6, 0x00, 0x42, // movb $0x42, (%rax)
+			0x80, 0x38, 0x42, // cmpb $0x42, (%rax)
+		)
+		appendJccFail(0x85) // jne fail
+		code = append(code,
+			0xbf, 0x00, 0x00, 0x10, 0x00, // mov $0x100000, %edi
+			0xbe, 0x00, 0x10, 0x00, 0x00, // mov $0x1000, %esi
+			0xb8, 0x0b, 0x00, 0x00, 0x00, // mov $11, %eax (SYS_munmap)
+			0x0f, 0x05, // syscall
+			0x48, 0x85, 0xc0, // test %rax, %rax
+		)
+		appendJccFail(0x85) // jne fail
+
+		if len(stdoutText) > 0 {
+			code = append(code, 0xbf, 0x01, 0x00, 0x00, 0x00) // mov $1, %edi
+			nextRIP := codeOffset + len(code) + 7
+			disp32 := uint32(int32(msgOffset - nextRIP))
+			var lea [7]byte
+			lea[0], lea[1], lea[2] = 0x48, 0x8d, 0x35
+			binary.LittleEndian.PutUint32(lea[3:7], disp32)
+			code = append(code, lea[:]...)
+			var edx [5]byte
+			edx[0] = 0xba
+			binary.LittleEndian.PutUint32(edx[1:5], uint32(len(stdoutText)))
+			code = append(code, edx[:]...)
+			code = append(code,
+				0xb8, 0x01, 0x00, 0x00, 0x00, // mov $1, %eax (SYS_write)
+				0x0f, 0x05, // syscall
+			)
+		}
+		code = append(code,
+			0x31, 0xff, // xor %edi, %edi
+			0xb8, 0xe7, 0x00, 0x00, 0x00, // mov $231, %eax (SYS_exit_group)
+			0x0f, 0x05, // syscall
+		)
+
+		failOff := len(code)
+		code = append(code,
+			0xbf, 0x2a, 0x00, 0x00, 0x00, // mov $42, %edi
+			0xb8, 0xe7, 0x00, 0x00, 0x00, // mov $231, %eax (SYS_exit_group)
+			0x0f, 0x05, // syscall
+		)
+		for _, pos := range failSites {
+			binary.LittleEndian.PutUint32(code[pos+2:pos+6], uint32(int32(failOff-(pos+6))))
+		}
+
+	case "arm64", "aarch64":
+		machine = uint16(elf.EM_AARCH64)
+		var words []uint32
+		type branchPatch struct {
+			idx  int
+			cond uint32
+		}
+		var failSites []branchPatch
+		appendBCondFail := func(cond uint32) {
+			failSites = append(failSites, branchPatch{idx: len(words), cond: cond})
+			words = append(words, 0)
+		}
+
+		// Loop 8 times calling SYS_getpid (172).
+		words = append(words, 0xd2800113) // MOVZ X19, #8
+		loopWord := len(words)
+		words = append(words,
+			0xd2801588, // MOVZ X8, #172 (SYS_getpid)
+			0xd4000001, // SVC #0
+			0xf100001f, // CMP X0, #0
+		)
+		appendBCondFail(0xd) // B.LE fail
+		words = append(words, 0xf1000673) // SUBS X19, X19, #1
+		loopDelta := int32(loopWord - len(words))
+		words = append(words, 0x54000001|((uint32(loopDelta)&0x7ffff)<<5)) // B.NE loopWord
+
+		// Low anonymous mmap at 0x100000, touch it, then munmap.
+		words = append(words,
+			0xd2a00200, // MOVZ X0, #0x10, LSL #16 (0x100000)
+			0xd2820001, // MOVZ X1, #0x1000
+			0xd2800062, // MOVZ X2, #3 (PROT_READ|PROT_WRITE)
+			0xd2800643, // MOVZ X3, #0x32 (MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS)
+			0x92800004, // MOVN X4, #0 (-1)
+			0xd2800005, // MOVZ X5, #0
+			0xd2801bc8, // MOVZ X8, #222 (SYS_mmap)
+			0xd4000001, // SVC #0
+			0xd2a00209, // MOVZ X9, #0x10, LSL #16 (0x100000)
+			0xeb09001f, // CMP X0, X9
+		)
+		appendBCondFail(0x1) // B.NE fail
+		words = append(words,
+			0xd280084a, // MOVZ X10, #0x42
+			0x3900000a, // STRB W10, [X0]
+			0x3940000b, // LDRB W11, [X0]
+			0x7101097f, // CMP W11, #0x42
+		)
+		appendBCondFail(0x1) // B.NE fail
+		words = append(words,
+			0xd2a00200, // MOVZ X0, #0x10, LSL #16 (0x100000)
+			0xd2820001, // MOVZ X1, #0x1000
+			0xd2801ae8, // MOVZ X8, #215 (SYS_munmap)
+			0xd4000001, // SVC #0
+			0xf100001f, // CMP X0, #0
+		)
+		appendBCondFail(0x1) // B.NE fail
+
+		if len(stdoutText) > 0 {
+			words = append(words, 0xd2800020) // MOVZ X0, #1
+			curOff := codeOffset + len(words)*4
+			delta := uint32(msgOffset - curOff)
+			words = append(words,
+				0x10000001|((delta>>2)<<5), // ADR X1, #delta
+				0xd2800002|(uint32(len(stdoutText)&0xffff)<<5), // MOVZ X2, #len
+				0xd2800808, // MOVZ X8, #64 (SYS_write)
+				0xd4000001, // SVC #0
+			)
+		}
+		words = append(words,
+			0xd2800000, // MOVZ X0, #0
+			0xd2800bc8, // MOVZ X8, #94 (SYS_exit_group)
+			0xd4000001, // SVC #0
+		)
+
+		failWord := len(words)
+		words = append(words,
+			0xd2800540, // MOVZ X0, #42
+			0xd2800bc8, // MOVZ X8, #94 (SYS_exit_group)
+			0xd4000001, // SVC #0
+		)
+		for _, p := range failSites {
+			delta := int32(failWord - p.idx)
+			words[p.idx] = 0x54000000 | ((uint32(delta) & 0x7ffff) << 5) | p.cond
+		}
+		code = encodeARM64Words(words)
+
+	default:
+		return nil, fmt.Errorf("gvx: unsupported ELF64 target architecture %q", targetArch)
+	}
+
+	if codeOffset+len(code) > msgOffset {
+		return nil, fmt.Errorf("gvx: probe code size %d overlaps msgOffset %d", len(code), msgOffset)
+	}
+	img := makeSingleSegmentELF64(uint16(elf.ET_DYN), machine, 0, uint32(elf.PF_R|elf.PF_X))
+	copy(img[codeOffset:], code)
+	copy(img[msgOffset:], stdoutText)
+	return img, nil
+}
+
 func encodeARM64Words(words []uint32) []byte {
 	out := make([]byte, len(words)*4)
 	for i, w := range words {

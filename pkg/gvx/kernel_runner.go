@@ -890,7 +890,14 @@ func (s *Sandbox) collectKernelExitStatus(ctx context.Context, k *kernel.Kernel,
 		}
 	}
 	if ws.Signaled() {
-		return 128 + int(ws.TerminationSignal()), nil
+		sig := ws.TerminationSignal()
+		switch sig {
+		case linux.SIGSEGV, linux.SIGILL, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGSYS, linux.SIGTRAP:
+			log.Warningf("gvx: init process terminated by signal %d", sig)
+		default:
+			log.Infof("gvx: init process terminated by signal %d", sig)
+		}
+		return 128 + int(sig), nil
 	}
 	return int(ws.ExitStatus()), nil
 }

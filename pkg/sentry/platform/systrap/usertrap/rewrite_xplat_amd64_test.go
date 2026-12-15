@@ -169,3 +169,125 @@ func TestUnpatchSyscallSiteRestoresOriginalCodeAndPropagatesPinError(t *testing.
 		t.Fatalf("unpatchSyscallSite error = %v, want %v", err, errPin)
 	}
 }
+
+type failClosedMMapMM struct {
+	usermem.IO
+	lastOpts memmap.MMapOpts
+	mmapErr  error
+	mmaps    int
+}
+
+func (m *failClosedMMapMM) MMap(_ context.Context, opts memmap.MMapOpts) (hostarch.Addr, error) {
+	m.mmaps++
+	m.lastOpts = opts
+	return 0, m.mmapErr
+}
+
+func (*failClosedMMapMM) FindVMAByName(hostarch.AddrRange, string) (hostarch.Addr, uint64, error) {
+	return 0, 0, errors.New("not found")
+}
+
+func (*failClosedMMapMM) WithPinnedMappings(context.Context, hostarch.Addr, int, func(safemem.BlockSeq) error) error {
+	return errors.New("unexpected pin")
+}
+
+func TestLoadUsertrapRequiresPlatformEffectPopulate(t *testing.T) {
+	errPerm := errors.New("operation not permitted")
+	mm := &failClosedMMapMM{mmapErr: errPerm}
+	err := loadUsertrap(context.Background(), mm, 0x62000)
+	if !errors.Is(err, errPerm) {
+		t.Fatalf("loadUsertrap error = %v, want %v", err, errPerm)
+	}
+	if mm.mmaps != 1 {
+		t.Fatalf("MMap calls = %d, want 1", mm.mmaps)
+	}
+	if mm.lastOpts.PlatformEffect != memmap.PlatformEffectPopulate {
+		t.Fatalf("PlatformEffect = %v, want PlatformEffectPopulate", mm.lastOpts.PlatformEffect)
+	}
+	if !mm.lastOpts.RequirePlatformEffect {
+		t.Fatal("RequirePlatformEffect = false, want true")
+	}
+}
+
+type restoredUsertrapMM struct {
+	usermem.IO
+	tableAddr hostarch.Addr
+	table     []byte
+	siteAddr  hostarch.Addr
+	site      []byte
+	mmaps     int
+}
+
+func (m *restoredUsertrapMM) CopyIn(_ context.Context, addr hostarch.Addr, dst []byte, _ usermem.IOOpts) (int, error) {
+	switch {
+	case addr >= m.tableAddr && addr+hostarch.Addr(len(dst)) <= m.tableAddr+hostarch.Addr(len(m.table)):
+		off := int(addr - m.tableAddr)
+		return copy(dst, m.table[off:off+len(dst)]), nil
+	case addr == m.siteAddr && len(dst) == len(m.site):
+		return copy(dst, m.site), nil
+	default:
+		return 0, errors.New("unmapped address")
+	}
+}
+
+func (m *restoredUsertrapMM) MMap(context.Context, memmap.MMapOpts) (hostarch.Addr, error) {
+	m.mmaps++
+	return 0, errors.New("operation not permitted")
+}
+
+func (m *restoredUsertrapMM) FindVMAByName(ar hostarch.AddrRange, name string) (hostarch.Addr, uint64, error) {
+	if name == tableVMAName && ar.Contains(m.tableAddr) {
+		return m.tableAddr, 0, nil
+	}
+	return 0, 0, errors.New("not found")
+}
+
+func (m *restoredUsertrapMM) WithPinnedMappings(_ context.Context, addr hostarch.Addr, length int, f func(safemem.BlockSeq) error) error {
+	if addr != m.siteAddr || length != len(m.site) {
+		return errors.New("unexpected pin range")
+	}
+	return f(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(m.site)))
+}
+
+func TestUnpatchSyscallsRevertsRestoredTableWithoutMMap(t *testing.T) {
+	const (
+		tableAddr = hostarch.Addr(0x63000)
+		siteAddr  = hostarch.Addr(0x401000)
+		sysno     = uint32(39) // SYS_getpid
+	)
+	trapEntry := tableAddr + trapSize
+	table := make([]byte, trapTableSize)
+	// Header: nextTrap = 2 (slot 0 is header, slot 1 is the restored trap).
+	binary.LittleEndian.PutUint32(table[0:4], 2)
+	slot := table[trapSize : 2*trapSize]
+	binary.LittleEndian.PutUint64(slot[0:8], uint64(trapEntry)+8)
+	binary.LittleEndian.PutUint64(slot[trapRetAddrOffset:trapRetAddrOffset+8], uint64(siteAddr)+uint64(jmpInstLen))
+	binary.LittleEndian.PutUint32(slot[trapSysnoOffset:trapSysnoOffset+4], sysno)
+
+	patched := jumpTargetCode(uint32(trapEntry))
+	mm := &restoredUsertrapMM{
+		tableAddr: tableAddr,
+		table:     table,
+		siteAddr:  siteAddr,
+		site:      bytes.Clone(patched[:]),
+	}
+
+	s := New(false)
+	if err := s.UnpatchSyscalls(context.Background(), mm); err != nil {
+		t.Fatalf("UnpatchSyscalls: %v", err)
+	}
+	if !s.Disabled() {
+		t.Fatal("State.Disabled() = false after UnpatchSyscalls, want true")
+	}
+	if mm.mmaps != 0 {
+		t.Fatalf("MMap called %d times during UnpatchSyscalls, want 0", mm.mmaps)
+	}
+	want := origSyscallCode(sysno)
+	if !bytes.Equal(mm.site, want[:]) {
+		t.Fatalf("restored site bytes = % x, want % x", mm.site, want)
+	}
+	// Second call is an idempotent no-op.
+	if err := s.UnpatchSyscalls(context.Background(), mm); err != nil {
+		t.Fatalf("second UnpatchSyscalls: %v", err)
+	}
+}

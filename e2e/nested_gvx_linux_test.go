@@ -78,3 +78,69 @@ func TestE2ENestedRungvxInRungvx(t *testing.T) {
 		t.Fatalf("nested run = (%d, %q), want (0, output with nested-ok)\nstderr=%s", code, stdout, stderr)
 	}
 }
+
+// TestE2ENestedRungvxPatchableSyscall runs a guest binary that repeatedly
+// invokes a patchable 5-byte amd64 syscall (0xb8 <sysno>; syscall) and unmaps
+// a low anonymous page across 16 fresh execve address spaces inside nested
+// systrap. Without disabling usertrap and skipping host-sealed pages in
+// subprocess.Unmap, the inner Sentry collides with the outer sealed [usertrap]
+// table in [0x60000, 0x70000) or panics on lowest-PMA munmap.
+func TestE2ENestedRungvxPatchableSyscall(t *testing.T) {
+	systraptest.Require(t)
+	inner := staticRungvx(t)
+
+	probeData, err := testelf.BuildPatchableSyscallProbeELF64(runtime.GOARCH, "patch-ok\n")
+	if err != nil {
+		t.Fatalf("BuildPatchableSyscallProbeELF64 failed: %v", err)
+	}
+	tmp := t.TempDir()
+	probe := filepath.Join(tmp, "probe")
+	if err := os.WriteFile(probe, probeData, 0o755); err != nil {
+		t.Fatalf("write probe binary: %v", err)
+	}
+
+	driverSrc := filepath.Join(tmp, "driver.go")
+	const driverCode = `package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+)
+
+func main() {
+	for i := range 16 {
+		out, err := exec.Command("/probe").CombinedOutput()
+		if err != nil || string(out) != "patch-ok\n" {
+			fmt.Fprintf(os.Stderr, "iter %d failed: err=%v out=%q\n", i, err, string(out))
+			os.Exit(1)
+		}
+	}
+	fmt.Println("all-16-ok")
+}
+`
+	if err := os.WriteFile(driverSrc, []byte(driverCode), 0o644); err != nil {
+		t.Fatalf("write driver source: %v", err)
+	}
+	driver := filepath.Join(tmp, "driver")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", driver, driverSrc)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH)
+	if combined, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build driver failed: %v\n%s", err, combined)
+	}
+
+	outer := toolPath(t, rungvxPkg)
+	stdout, stderr, code := runTool(t, outer,
+		"run", "-platform=systrap",
+		"-v", probe+":/probe:ro",
+		"-v", driver+":/driver:ro",
+		"-bin", inner,
+		"--", "run", "-platform=systrap",
+		"-v", "/probe:/probe:ro",
+		"-bin", "/driver")
+	if code != 0 || !strings.Contains(stdout, "all-16-ok") {
+		t.Fatalf("nested patchable syscall run = (%d, %q), want (0, output with all-16-ok)\nstderr=%s", code, stdout, stderr)
+	}
+}

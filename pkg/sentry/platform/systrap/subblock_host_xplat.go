@@ -53,6 +53,9 @@ func (h subprocessBlockHost) mapRange(addr, length uintptr, prot int, populate b
 
 // unmapRange implements blockHost.unmapRange.
 func (h subprocessBlockHost) unmapRange(addr, length uintptr) error {
+	if hasSealedHoles.Load() {
+		return h.s.unmapRangeErr(addr, length)
+	}
 	_, err := h.s.syscall(
 		unix.SYS_MUNMAP,
 		arch.SyscallArgument{Value: addr},
