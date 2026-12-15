@@ -1108,18 +1108,20 @@ func TestRefreshAndForgetDisownOwnedBlock(t *testing.T) {
 	}
 }
 
-type failingMapBlockHost struct {
+type countingMapBlockHost struct {
 	fakeCompBlockHost
-	err   error
 	calls int
 }
 
-func (h *failingMapBlockHost) mapRange(uintptr, uintptr, int, bool, int, uint64) error {
+func (h *countingMapBlockHost) mapRange(uintptr, uintptr, int, bool, int, uint64) error {
 	h.calls++
-	return h.err
+	return nil
 }
 
-func TestSubBlockMapFilePrecommitPropagatesErrorOnPartialBlock(t *testing.T) {
+func TestSubBlockMapFileRejectsSealedBlockOverlap(t *testing.T) {
+	saveAndResetSealedHoles(t)
+	recordSealedHole(mapsRegion{start: 0x65000, end: 0x6a000})
+
 	mf, err := createMemoryFile()
 	if err != nil {
 		t.Fatalf("createMemoryFile: %v", err)
@@ -1133,17 +1135,24 @@ func TestSubBlockMapFilePrecommitPropagatesErrorOnPartialBlock(t *testing.T) {
 	}
 	defer mf.DecRef(fr)
 
-	host := &failingMapBlockHost{err: unix.EPERM}
+	host := &countingMapBlockHost{}
 	layer := newSubBlockLayer(host)
 	defer layer.reset()
 
-	// precommit=true must attempt mapRange synchronously even on a partial block
-	// (such as usertrap's 5-page [0x60000..0x70000) table) and return EPERM.
-	err = layer.mapFile(hostarch.Addr(0x61000), mf, fr, hostarch.ReadExecute, true)
+	// 0x64000 shares 16 KiB host block [0x64000, 0x68000) with sealed [0x65000, 0x6a000).
+	err = layer.mapFile(hostarch.Addr(0x64000), mf, fr, hostarch.ReadExecute, false)
 	if !errors.Is(err, unix.EPERM) {
-		t.Fatalf("mapFile(precommit=true) error = %v, want EPERM", err)
+		t.Fatalf("mapFile(overlapping sealed block) error = %v, want EPERM", err)
 	}
-	if host.calls == 0 {
-		t.Fatal("mapFile(precommit=true) did not invoke host.mapRange on partial block")
+	if host.calls != 0 {
+		t.Fatalf("host.mapRange called %d times on sealed block, want 0", host.calls)
+	}
+	if len(layer.blocks) != 0 {
+		t.Fatalf("layer.blocks has %d entries after rejected mapFile, want 0", len(layer.blocks))
+	}
+
+	// A block outside sealed holes still maps normally without error.
+	if err := layer.mapFile(hostarch.Addr(0x80000), mf, fr, hostarch.ReadExecute, false); err != nil {
+		t.Fatalf("mapFile(unsealed block) error = %v, want nil", err)
 	}
 }

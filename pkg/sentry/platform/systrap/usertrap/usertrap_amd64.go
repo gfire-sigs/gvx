@@ -225,7 +225,7 @@ func loadUsertrap(ctx context.Context, mm memoryManager, addr hostarch.Addr) err
 		Private:               true,
 		Name:                  tableVMAName,
 		MLockMode:             memmap.MLockEager,
-		PlatformEffect:        memmap.PlatformEffectCommit,
+		PlatformEffect:        memmap.PlatformEffectPopulate,
 		RequirePlatformEffect: true,
 		// App threads may be in the middle of executing trampoline code
 		// when another thread patches a syscall, writing to the table.

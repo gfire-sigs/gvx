@@ -252,13 +252,11 @@ func TestEnsureNestedUsertrapDisabled(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, 8)
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), mm); err != nil {
 				errCh <- err
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(errCh)

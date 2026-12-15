@@ -668,6 +668,11 @@ func (l *subBlockLayer) mapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	if va%uintptr(hostarch.PageSize) != 0 || end%uintptr(hostarch.PageSize) != 0 || off%uint64(hostarch.PageSize) != 0 || va >= end {
 		return fmt.Errorf("map [%#x, %#x) from offset %#x: the range is not aligned to guest pages", va, end, off)
 	}
+	blockStart := subBlockBase(va)
+	blockEnd := (end + subBlockSize - 1) &^ (subBlockSize - 1)
+	if blockEnd >= blockStart && sealedHolesOverlap(blockStart, blockEnd) {
+		return unix.EPERM
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	defer l.updatePendingLocked()
@@ -676,7 +681,7 @@ func (l *subBlockLayer) mapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	// the middle belong to this range only.
 	headEnd := min(end, (va+subBlockSize-1)&^(subBlockSize-1))
 	midEnd := max(headEnd, end&^(subBlockSize-1))
-	if err := l.setPagesLocked(va, headEnd, off, src, precommit); err != nil {
+	if err := l.setPagesLocked(va, headEnd, off, src); err != nil {
 		return err
 	}
 	if headEnd < midEnd {
@@ -685,14 +690,13 @@ func (l *subBlockLayer) mapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 			return err
 		}
 	}
-	return l.setPagesLocked(midEnd, end, off+uint64(midEnd-va), src, precommit)
+	return l.setPagesLocked(midEnd, end, off+uint64(midEnd-va), src)
 }
 
 // setPagesLocked records the guest pages in [va, end) of one block, which
 // come from src at file offset off, and maps the block again. The range may be
-// empty. When mapPartial is true, partial blocks are mapped synchronously so
-// platform errors propagate immediately to callers requiring platform effect.
-func (l *subBlockLayer) setPagesLocked(va, end uintptr, off uint64, src subPage, mapPartial bool) error {
+// empty.
+func (l *subBlockLayer) setPagesLocked(va, end uintptr, off uint64, src subPage) error {
 	if va >= end {
 		return nil
 	}
@@ -707,7 +711,7 @@ func (l *subBlockLayer) setPagesLocked(va, end uintptr, off uint64, src subPage,
 		sp.off = off + uint64(p-va)
 		hb.subs[(p-base)/uintptr(hostarch.PageSize)] = sp
 	}
-	return l.refreshLocked(base, hb, mapPartial)
+	return l.refreshLocked(base, hb, false)
 }
 
 // mapBlocksLocked maps the whole blocks in [start, end) from file offset off.

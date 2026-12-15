@@ -67,16 +67,35 @@ func hasAnySealedHoles() bool {
 	return sealedHolesSnapshot.Load() != nil
 }
 
+// sealedHolesOverlap reports whether [start, end) overlaps any recorded
+// host-sealed range. It is lock-free and allocation-free on the hot path.
+func sealedHolesOverlap(start, end uintptr) bool {
+	snap := sealedHolesSnapshot.Load()
+	if snap == nil || start >= end {
+		return false
+	}
+	holes := *snap
+	if len(holes) == 0 || end <= holes[0].start || start >= holes[len(holes)-1].end {
+		return false
+	}
+	for _, h := range holes {
+		if h.end > start && h.start < end {
+			return true
+		}
+	}
+	return false
+}
+
 func recordSealedHole(hole mapsRegion) {
 	log.Debugf("The host kernel keeps the sealed page %x in the stub process.", hole.start)
+	if runtime.GOARCH == "amd64" && hole.start < usertrapRangeEnd && hole.end > usertrapRangeStart {
+		usertrapRangeSealed.Store(true)
+	}
 	sealedHoles.Lock()
 	sealedHoles.ranges = addRange(sealedHoles.ranges, hole)
 	snap := slices.Clone(sealedHoles.ranges)
 	sealedHolesSnapshot.Store(&snap)
 	sealedHoles.Unlock()
-	if runtime.GOARCH == "amd64" && hole.start < usertrapRangeEnd && hole.end > usertrapRangeStart {
-		usertrapRangeSealed.Store(true)
-	}
 }
 
 // ensureNestedUsertrapDisabled disables usertrap syscall patching in s when
