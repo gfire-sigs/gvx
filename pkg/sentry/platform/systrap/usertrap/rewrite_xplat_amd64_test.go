@@ -191,7 +191,7 @@ func (*failClosedMMapMM) WithPinnedMappings(context.Context, hostarch.Addr, int,
 	return errors.New("unexpected pin")
 }
 
-func TestLoadUsertrapRequiresPlatformEffectPopulate(t *testing.T) {
+func TestLoadUsertrapRequiresPlatformEffectCommit(t *testing.T) {
 	errPerm := errors.New("operation not permitted")
 	mm := &failClosedMMapMM{mmapErr: errPerm}
 	err := loadUsertrap(context.Background(), mm, 0x62000)
@@ -201,8 +201,8 @@ func TestLoadUsertrapRequiresPlatformEffectPopulate(t *testing.T) {
 	if mm.mmaps != 1 {
 		t.Fatalf("MMap calls = %d, want 1", mm.mmaps)
 	}
-	if mm.lastOpts.PlatformEffect != memmap.PlatformEffectPopulate {
-		t.Fatalf("PlatformEffect = %v, want PlatformEffectPopulate", mm.lastOpts.PlatformEffect)
+	if mm.lastOpts.PlatformEffect != memmap.PlatformEffectCommit {
+		t.Fatalf("PlatformEffect = %v, want PlatformEffectCommit", mm.lastOpts.PlatformEffect)
 	}
 	if !mm.lastOpts.RequirePlatformEffect {
 		t.Fatal("RequirePlatformEffect = false, want true")

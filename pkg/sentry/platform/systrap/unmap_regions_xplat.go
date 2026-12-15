@@ -19,6 +19,7 @@ package systrap
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -48,12 +49,13 @@ var sealedHoles struct {
 }
 
 var (
-	// hasSealedHoles is set once any host-sealed page is recorded.
-	// subprocess.Unmap and subprocessBlockHost.unmapRange check it lock-free
-	// on the hot path so non-nested hosts incur no mutex or slice work.
-	hasSealedHoles atomic.Bool
+	// sealedHolesSnapshot holds an immutable copy-on-write snapshot of
+	// sealedHoles.ranges, or nil when no sealed pages have been discovered.
+	// Readers check it lock-free on the hot path so non-nested hosts (and
+	// nested unmaps outside the sealed span) incur zero mutex or heap cost.
+	sealedHolesSnapshot atomic.Pointer[[]mapsRegion]
 
-	// usertrapRangeSealed is set once any host-sealed page overlaps
+	// usertrapRangeSealed is set on amd64 once any host-sealed page overlaps
 	// [usertrapRangeStart, usertrapRangeEnd). When set, subprocesses unpatch
 	// any restored syscalls and disable usertrap before switching to the guest.
 	usertrapRangeSealed atomic.Bool
@@ -61,13 +63,18 @@ var (
 	nestedUsertrapLogOnce sync.Once
 )
 
+func hasAnySealedHoles() bool {
+	return sealedHolesSnapshot.Load() != nil
+}
+
 func recordSealedHole(hole mapsRegion) {
 	log.Debugf("The host kernel keeps the sealed page %x in the stub process.", hole.start)
 	sealedHoles.Lock()
 	sealedHoles.ranges = addRange(sealedHoles.ranges, hole)
+	snap := slices.Clone(sealedHoles.ranges)
+	sealedHolesSnapshot.Store(&snap)
 	sealedHoles.Unlock()
-	hasSealedHoles.Store(true)
-	if hole.start < usertrapRangeEnd && hole.end > usertrapRangeStart {
+	if runtime.GOARCH == "amd64" && hole.start < usertrapRangeEnd && hole.end > usertrapRangeStart {
 		usertrapRangeSealed.Store(true)
 	}
 }
@@ -119,9 +126,15 @@ func (s *subprocess) unmapRangeErr(addr, length uintptr) error {
 	if end < addr {
 		return fmt.Errorf("munmap(%x, %x) range overflow", addr, length)
 	}
-	sealedHoles.Lock()
-	holes := slices.Clone(sealedHoles.ranges)
-	sealedHoles.Unlock()
+	var holes []mapsRegion
+	if snap := sealedHolesSnapshot.Load(); snap != nil {
+		holes = *snap
+	}
+	// Fast path: when [addr, end) lies completely outside the sealed span,
+	// avoid slice allocation in subtractRanges.
+	if len(holes) == 0 || end <= holes[0].start || addr >= holes[len(holes)-1].end {
+		return s.unmapSegment(mapsRegion{start: addr, end: end})
+	}
 	for _, r := range subtractRanges(mapsRegion{start: addr, end: end}, holes) {
 		if err := s.unmapSegment(r); err != nil {
 			return err

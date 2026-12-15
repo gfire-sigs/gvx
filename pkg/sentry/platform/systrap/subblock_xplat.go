@@ -676,7 +676,7 @@ func (l *subBlockLayer) mapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	// the middle belong to this range only.
 	headEnd := min(end, (va+subBlockSize-1)&^(subBlockSize-1))
 	midEnd := max(headEnd, end&^(subBlockSize-1))
-	if err := l.setPagesLocked(va, headEnd, off, src); err != nil {
+	if err := l.setPagesLocked(va, headEnd, off, src, precommit); err != nil {
 		return err
 	}
 	if headEnd < midEnd {
@@ -685,13 +685,14 @@ func (l *subBlockLayer) mapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 			return err
 		}
 	}
-	return l.setPagesLocked(midEnd, end, off+uint64(midEnd-va), src)
+	return l.setPagesLocked(midEnd, end, off+uint64(midEnd-va), src, precommit)
 }
 
 // setPagesLocked records the guest pages in [va, end) of one block, which
 // come from src at file offset off, and maps the block again. The range may be
-// empty.
-func (l *subBlockLayer) setPagesLocked(va, end uintptr, off uint64, src subPage) error {
+// empty. When mapPartial is true, partial blocks are mapped synchronously so
+// platform errors propagate immediately to callers requiring platform effect.
+func (l *subBlockLayer) setPagesLocked(va, end uintptr, off uint64, src subPage, mapPartial bool) error {
 	if va >= end {
 		return nil
 	}
@@ -706,7 +707,7 @@ func (l *subBlockLayer) setPagesLocked(va, end uintptr, off uint64, src subPage)
 		sp.off = off + uint64(p-va)
 		hb.subs[(p-base)/uintptr(hostarch.PageSize)] = sp
 	}
-	return l.refreshLocked(base, hb, false)
+	return l.refreshLocked(base, hb, mapPartial)
 }
 
 // mapBlocksLocked maps the whole blocks in [start, end) from file offset off.

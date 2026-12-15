@@ -18,7 +18,9 @@ package systrap
 
 import (
 	"errors"
+	"runtime"
 	"slices"
+	"sync"
 	"testing"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -137,14 +139,14 @@ func saveAndResetSealedHoles(t *testing.T) {
 	sealedHoles.Lock()
 	origRanges := slices.Clone(sealedHoles.ranges)
 	sealedHoles.ranges = nil
+	origSnap := sealedHolesSnapshot.Swap(nil)
 	sealedHoles.Unlock()
-	origHas := hasSealedHoles.Swap(false)
 	origUsertrap := usertrapRangeSealed.Swap(false)
 	t.Cleanup(func() {
 		sealedHoles.Lock()
 		sealedHoles.ranges = origRanges
+		sealedHolesSnapshot.Store(origSnap)
 		sealedHoles.Unlock()
-		hasSealedHoles.Store(origHas)
 		usertrapRangeSealed.Store(origUsertrap)
 	})
 }
@@ -152,13 +154,13 @@ func saveAndResetSealedHoles(t *testing.T) {
 func TestRecordSealedHoleUpdatesAtomicFlags(t *testing.T) {
 	saveAndResetSealedHoles(t)
 
-	if hasSealedHoles.Load() || usertrapRangeSealed.Load() {
+	if hasAnySealedHoles() || usertrapRangeSealed.Load() {
 		t.Fatal("expected sealed hole flags false after reset")
 	}
 
 	recordSealedHole(mapsRegion{start: 0x90000, end: 0x91000})
-	if !hasSealedHoles.Load() {
-		t.Fatal("hasSealedHoles = false after recording hole, want true")
+	if !hasAnySealedHoles() {
+		t.Fatal("hasAnySealedHoles = false after recording hole, want true")
 	}
 	if usertrapRangeSealed.Load() {
 		t.Fatal("usertrapRangeSealed = true for non-overlapping hole 0x90000, want false")
@@ -171,10 +173,11 @@ func TestRecordSealedHoleUpdatesAtomicFlags(t *testing.T) {
 		t.Fatal("usertrapRangeSealed = true for adjacent non-overlapping holes, want false")
 	}
 
-	// Any overlap inside [0x60000, 0x70000) must set usertrapRangeSealed.
+	// Any overlap inside [0x60000, 0x70000) sets usertrapRangeSealed on amd64 only.
 	recordSealedHole(mapsRegion{start: 0x65000, end: 0x66000})
-	if !usertrapRangeSealed.Load() {
-		t.Fatal("usertrapRangeSealed = false after recording hole in [0x60000, 0x70000), want true")
+	wantUsertrap := runtime.GOARCH == "amd64"
+	if got := usertrapRangeSealed.Load(); got != wantUsertrap {
+		t.Fatalf("usertrapRangeSealed = %v after recording hole in [0x60000, 0x70000), want %v", got, wantUsertrap)
 	}
 }
 
@@ -238,8 +241,29 @@ func TestEnsureNestedUsertrapDisabled(t *testing.T) {
 	}
 
 	recordSealedHole(mapsRegion{start: 0x64000, end: 0x65000})
-	if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), mm); err != nil {
-		t.Fatalf("ensureNestedUsertrapDisabled (sealed): %v", err)
+	if runtime.GOARCH != "amd64" {
+		// On non-amd64, usertrap is always disabled and usertrapRangeSealed stays false.
+		if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), mm); err != nil {
+			t.Fatalf("ensureNestedUsertrapDisabled (non-amd64): %v", err)
+		}
+		return
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), mm); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ensureNestedUsertrapDisabled: %v", err)
 	}
 	if !sp.nestedUsertrapHandled.Load() {
 		t.Fatal("nestedUsertrapHandled = false after sealed range, want true")

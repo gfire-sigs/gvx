@@ -217,15 +217,15 @@ func loadUsertrap(ctx context.Context, mm memoryManager, addr hostarch.Addr) err
 	size, _ := hostarch.Addr(trapTableSize).RoundUp()
 	// Force is true because Addr is below MinUserAddress.
 	_, err := mm.MMap(ctx, memmap.MMapOpts{
-		Force:     true,
-		Unmap:     true,
-		Fixed:     true,
-		Addr:      addr,
-		Length:    uint64(size),
-		Private:   true,
+		Force:                 true,
+		Unmap:                 true,
+		Fixed:                 true,
+		Addr:                  addr,
+		Length:                uint64(size),
+		Private:               true,
 		Name:                  tableVMAName,
 		MLockMode:             memmap.MLockEager,
-		PlatformEffect:        memmap.PlatformEffectPopulate,
+		PlatformEffect:        memmap.PlatformEffectCommit,
 		RequirePlatformEffect: true,
 		// App threads may be in the middle of executing trampoline code
 		// when another thread patches a syscall, writing to the table.

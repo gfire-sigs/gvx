@@ -17,6 +17,7 @@
 package systrap
 
 import (
+	"errors"
 	"fmt"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -53,13 +54,16 @@ func (h subprocessBlockHost) mapRange(addr, length uintptr, prot int, populate b
 
 // unmapRange implements blockHost.unmapRange.
 func (h subprocessBlockHost) unmapRange(addr, length uintptr) error {
-	if hasSealedHoles.Load() {
+	if hasAnySealedHoles() {
 		return h.s.unmapRangeErr(addr, length)
 	}
 	_, err := h.s.syscall(
 		unix.SYS_MUNMAP,
 		arch.SyscallArgument{Value: addr},
 		arch.SyscallArgument{Value: length})
+	if errors.Is(err, unix.EPERM) {
+		return h.s.unmapRangeErr(addr, length)
+	}
 	return err
 }
 

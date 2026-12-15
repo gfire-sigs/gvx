@@ -138,6 +138,7 @@ func main() {
 		"-v", driver+":/driver:ro",
 		"-bin", inner,
 		"--", "run", "-platform=systrap",
+		"--allow-bind-attach",
 		"-v", "/probe:/probe:ro",
 		"-bin", "/driver")
 	if code != 0 || !strings.Contains(stdout, "all-16-ok") {

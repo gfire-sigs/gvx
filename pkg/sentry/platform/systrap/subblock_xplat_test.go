@@ -18,6 +18,7 @@ package systrap
 
 import (
 	"bytes"
+	"errors"
 	"runtime"
 	"strings"
 	"sync"
@@ -1104,5 +1105,45 @@ func TestRefreshAndForgetDisownOwnedBlock(t *testing.T) {
 				t.Fatalf("unmap(%#x, %#x) did not DecRef spare range %v", blockAddr, tc.length, spareFR)
 			}
 		})
+	}
+}
+
+type failingMapBlockHost struct {
+	fakeCompBlockHost
+	err   error
+	calls int
+}
+
+func (h *failingMapBlockHost) mapRange(uintptr, uintptr, int, bool, int, uint64) error {
+	h.calls++
+	return h.err
+}
+
+func TestSubBlockMapFilePrecommitPropagatesErrorOnPartialBlock(t *testing.T) {
+	mf, err := createMemoryFile()
+	if err != nil {
+		t.Fatalf("createMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	page := uint64(hostarch.PageSize)
+	fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	defer mf.DecRef(fr)
+
+	host := &failingMapBlockHost{err: unix.EPERM}
+	layer := newSubBlockLayer(host)
+	defer layer.reset()
+
+	// precommit=true must attempt mapRange synchronously even on a partial block
+	// (such as usertrap's 5-page [0x60000..0x70000) table) and return EPERM.
+	err = layer.mapFile(hostarch.Addr(0x61000), mf, fr, hostarch.ReadExecute, true)
+	if !errors.Is(err, unix.EPERM) {
+		t.Fatalf("mapFile(precommit=true) error = %v, want EPERM", err)
+	}
+	if host.calls == 0 {
+		t.Fatal("mapFile(precommit=true) did not invoke host.mapRange on partial block")
 	}
 }

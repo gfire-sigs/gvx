@@ -1161,7 +1161,7 @@ func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
 	if s.unmapSubBlocks(addr, length) {
 		return
 	}
-	if hasSealedHoles.Load() {
+	if hasAnySealedHoles() {
 		s.unmapRange(uintptr(addr), uintptr(length))
 		return
 	}
@@ -1169,9 +1169,13 @@ func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
 		unix.SYS_MUNMAP,
 		arch.SyscallArgument{Value: uintptr(addr)},
 		arch.SyscallArgument{Value: uintptr(length)})
-	if err != nil && err != errDeadSubprocess {
+	if errors.Is(err, unix.EPERM) {
+		s.unmapRange(uintptr(addr), uintptr(length))
+		return
+	}
+	if err != nil && !errors.Is(err, errDeadSubprocess) {
 		// We never expect this to happen.
-		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", addr, length, err))
+		panic(fmt.Sprintf("munmap(%x, %x) failed: %v", addr, length, err))
 	}
 }
 
