@@ -104,6 +104,13 @@ func (c *cancelCriteria) matches(req *Request) bool {
 	if state == reqCompleting || state == reqDone {
 		return false
 	}
+	// A request waiting for its link predecessor or behind IOSQE_IO_DRAIN is
+	// in no list that Linux v6.18 io_uring/cancel.c:io_try_cancel searches:
+	// not io-wq, the poll hash, waitid, futex, or timeout_list. Drained
+	// requests sit on ctx->defer_list, which only exit cancellation walks.
+	if state == reqDeferred {
+		return false
+	}
 	if c.flags&linux.IORING_ASYNC_CANCEL_ANY != 0 {
 		return true
 	}

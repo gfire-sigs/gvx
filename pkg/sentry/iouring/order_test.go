@@ -574,7 +574,7 @@ func TestLinkTimeoutInterruptsRunningWorkerWithEINTR(t *testing.T) {
 	}
 }
 
-func TestDrainWaitsForEarlierAndBlocksLaterOutOfOrderCancel(t *testing.T) {
+func TestDrainWaitsForEarlierAndKeepsLaterUncancellable(t *testing.T) {
 	ctx, _, _, _ := newTestEnv(t, "drain-ooo-cancel")
 	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
 	fd, err := New(ctx, 16, &params)
@@ -607,24 +607,24 @@ func TestDrainWaitsForEarlierAndBlocksLaterOutOfOrderCancel(t *testing.T) {
 		t.Fatalf("drain fired prematurely: %+v", got)
 	}
 
-	// Cancel Request 2 out of order while Request 0 is still active: Request 1
-	// (DRAIN) MUST NOT fire before Request 0 completes.
+	// Request 2 waits behind the drain, so Linux v6.18 io_try_cancel cannot
+	// find it: the cancel returns -ENOENT, and Request 1 (DRAIN) still waits
+	// for Request 0.
 	res := r.tryCancel(ctx, &cancelCriteria{userData: 702})
-	if res.Err != nil || res.Res != 0 {
-		t.Fatalf("cancel 702 = %+v, want {Res:0}", res)
+	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
+		t.Fatalf("cancel 702 = %+v, want -ENOENT", res)
 	}
-	got := readAllCQEs(t, r, g)
-	if len(got) != 1 || got[0].UserData != 702 || got[0].Res != -int32(linuxerr.ECANCELED.Errno()) {
-		t.Fatalf("after out-of-order cancel of 702: got %+v, want only 702(-ECANCELED)", got)
+	if got := readAllCQEs(t, r, g); len(got) != 0 {
+		t.Fatalf("after cancelling deferred 702: got %+v, want no CQEs", got)
 	}
 
-	// Now cancel Request 0: Request 1 (DRAIN) must immediately execute.
+	// Now cancel Request 0: Request 1 (DRAIN) and then Request 2 execute.
 	if !req0.cancel(ctx) {
 		t.Fatalf("req0.cancel returned false")
 	}
-	got = waitForCQEs(t, r, g, 2, 2*time.Second)
-	if len(got) != 2 || got[0].UserData != 700 || got[1].UserData != 701 || got[1].Res != 0 {
-		t.Fatalf("after req0 cancel: got %+v, want [700(-ECANCELED), 701(0)]", got)
+	got := waitForCQEs(t, r, g, 3, 2*time.Second)
+	if len(got) != 3 || got[0].UserData != 700 || got[1].UserData != 701 || got[1].Res != 0 || got[2].UserData != 702 || got[2].Res != 0 {
+		t.Fatalf("after req0 cancel: got %+v, want [700(-ECANCELED), 701(0), 702(0)]", got)
 	}
 }
 

@@ -1674,3 +1674,78 @@ func TestLinuxParityFilesUpdateIgnoresPendingSignal(t *testing.T) {
 		t.Error("slots still hold files after the update")
 	}
 }
+
+// requireCancel runs tryCancel with crit and fails t unless the result is
+// wantErr, or Res wantRes when wantErr is nil.
+func requireCancel(t *testing.T, ctx context.Context, r *Ring, crit *cancelCriteria, wantErr error, wantRes int32) {
+	t.Helper()
+	res := r.tryCancel(ctx, crit)
+	if wantErr != nil {
+		if !errors.Is(res.Err, wantErr) {
+			t.Fatalf("tryCancel(%+v) = %+v, want %v", *crit, res, wantErr)
+		}
+		return
+	}
+	if res.Err != nil || res.Res != wantRes {
+		t.Fatalf("tryCancel(%+v) = %+v, want Res %d", *crit, res, wantRes)
+	}
+}
+
+// requireCQEs fails t unless got holds the user_data and res pairs of want,
+// in order.
+func requireCQEs(t *testing.T, got []linux.IOUringCqe, want ...linux.IOUringCqe) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("CQEs = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].UserData != want[i].UserData || got[i].Res != want[i].Res {
+			t.Fatalf("CQEs = %+v, want %+v", got, want)
+		}
+	}
+}
+
+// TestLinuxParityDeferredRequestsNotCancellable verifies that requests waiting
+// behind IOSQE_IO_DRAIN, and their link successors, cannot be cancelled.
+// Linux v6.18 io_uring/cancel.c:io_try_cancel searches io-wq, the poll hash,
+// waitid, futex, and timeout_list. Deferred requests sit on ctx->defer_list
+// and link successors hang off their head, so ASYNC_CANCEL returns -ENOENT
+// for both and they run once the drain releases them.
+func TestLinuxParityDeferredRequestsNotCancellable(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-deferred-cancel")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	attachTestClocks(r)
+	g := mapGuestRingView(t, ctx, fd, params)
+
+	// An armed timeout holds the drain; the drained head links to a NOP.
+	req0 := armTestTimeout(t, r, 9400, 30*time.Second, 0, 0)
+	g.writeSQE(0, linux.IOUringSqe{
+		Opcode:   linux.IORING_OP_NOP,
+		Flags:    linux.IOSQE_IO_DRAIN | linux.IOSQE_IO_LINK,
+		UserData: 9401,
+	})
+	g.writeSQE(1, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 9402})
+	g.storeWord(params.SqOff.Tail, 2)
+	if n, err := r.submitWithContext(ctx, 2); err != nil || n != 2 {
+		t.Fatalf("submit drained chain = (%d, %v), want (2, nil)", n, err)
+	}
+
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9401}, linuxerr.ENOENT, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9402}, linuxerr.ENOENT, 0)
+	requireCQEs(t, readAllCQEs(t, r, g))
+
+	// Ending the timeout releases the drain, and both NOPs run.
+	if !req0.cancel(ctx) {
+		t.Fatal("req0.cancel returned false")
+	}
+	requireCQEs(t, waitForCQEs(t, r, g, 3, 2*time.Second),
+		linux.IOUringCqe{UserData: 9400, Res: -int32(linuxerr.ECANCELED.Errno())},
+		linux.IOUringCqe{UserData: 9401},
+		linux.IOUringCqe{UserData: 9402})
+}

@@ -125,7 +125,7 @@ func TestInstallDirectFileForRequestDefersReplacedFileDrop(t *testing.T) {
 	useReq.releaseOwnedRefs(ctx)
 }
 
-func TestAsyncCancelFDMatchesUnresolvedDeferredRequest(t *testing.T) {
+func TestAsyncCancelSkipsDeferredRequests(t *testing.T) {
 	ctx, k, _, _ := newTestEnv(t, "iouring-cancel-unresolved-fd")
 	var params linux.IOUringParams
 	fd, err := New(ctx, 8, &params)
@@ -176,78 +176,55 @@ func TestAsyncCancelFDMatchesUnresolvedDeferredRequest(t *testing.T) {
 		id:   capturedIdentity{fdTable: fdt, hasFD: true},
 	}
 	regReq.idCaptured = true
-	regReq.state.Store(reqDeferred)
-	if err := r.registry.tryReserveInflight(); err != nil {
-		t.Fatalf("tryReserveInflight(reg): %v", err)
-	}
-	if !r.registerInflight(regReq) {
-		t.Fatal("registerInflight(regReq) failed")
-	}
-
+	registerTestRequest(t, r, regReq, reqDeferred)
 	fixReq := &Request{
 		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_READ, Flags: linux.IOSQE_FIXED_FILE, Fd: 0, UserData: 702},
 		ring: r,
 		desc: OpDesc{Caps: OpCapNeedFile},
 	}
-	fixReq.state.Store(reqDeferred)
-	if err := r.registry.tryReserveInflight(); err != nil {
-		t.Fatalf("tryReserveInflight(fix): %v", err)
-	}
-	if !r.registerInflight(fixReq) {
-		t.Fatal("registerInflight(fixReq) failed")
-	}
+	registerTestRequest(t, r, fixReq, reqDeferred)
 
-	// Matching Linux v6.12 io_uring/cancel.c:io_cancel_req_match, CANCEL_FD
-	// only matches requests whose req.file has already been assigned and never
-	// inspects req.id.fdTable of unresolved deferred requests.
-	res := r.tryCancel(ctx, &cancelCriteria{
-		flags: linux.IORING_ASYNC_CANCEL_FD,
-		file:  f1,
-	})
-	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
-		t.Fatalf("tryCancel(FD regular unresolved) = %+v, want -ENOENT", res)
-	}
-	if got := regReq.state.Load(); got != reqDeferred {
-		t.Fatalf("regReq state = %d, want reqDeferred", got)
-	}
+	// Linux v6.18 io_uring/cancel.c:io_try_cancel never searches requests that
+	// wait for a link predecessor or a drain, so FD, FD_FIXED, and user_data
+	// all return -ENOENT and leave them deferred.
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_FD, file: f1}, linuxerr.ENOENT, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED, file: f2}, linuxerr.ENOENT, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_USERDATA, userData: 702}, linuxerr.ENOENT, 0)
+	requireRequestState(t, regReq, reqDeferred)
+	requireRequestState(t, fixReq, reqDeferred)
 
-	res = r.tryCancel(ctx, &cancelCriteria{
-		flags: linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED,
-		file:  f2,
-	})
-	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
-		t.Fatalf("tryCancel(FD_FIXED unresolved) = %+v, want -ENOENT", res)
-	}
-	if got := fixReq.state.Load(); got != reqDeferred {
-		t.Fatalf("fixReq state = %d, want reqDeferred", got)
-	}
-
-	// Once req.file is assigned (under r.mu), CANCEL_FD matches and cancels it.
+	// Once issued and parked with its file assigned, CANCEL_FD matches it.
 	r.mu.Lock()
 	f1.IncRef()
 	regReq.file = f1
 	r.mu.Unlock()
+	regReq.state.Store(reqWaiting)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_FD, file: f1}, nil, 0)
+	requireRequestState(t, regReq, reqDone)
 
-	res = r.tryCancel(ctx, &cancelCriteria{
-		flags: linux.IORING_ASYNC_CANCEL_FD,
-		file:  f1,
-	})
-	if res.Err != nil || res.Res != 0 {
-		t.Fatalf("tryCancel(FD regular resolved) = %+v, want {Res:0 Err:nil}", res)
-	}
-	if got := regReq.state.Load(); got != reqDone {
-		t.Fatalf("regReq state = %d, want reqDone", got)
-	}
+	// Release fixReq as an issued request so inflight drains cleanly.
+	fixReq.state.Store(reqWaiting)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_USERDATA, userData: 702}, nil, 0)
+	requireRequestState(t, fixReq, reqDone)
+}
 
-	// Cancel remaining fixReq by userdata so inflight drains cleanly.
-	res = r.tryCancel(ctx, &cancelCriteria{
-		flags:    linux.IORING_ASYNC_CANCEL_USERDATA,
-		userData: 702,
-	})
-	if res.Err != nil || res.Res != 0 {
-		t.Fatalf("tryCancel(USERDATA unresolved) = %+v, want {Res:0 Err:nil}", res)
+// registerTestRequest reserves an inflight slot for req, stores state, and
+// registers req in r.inflight.
+func registerTestRequest(t *testing.T, r *Ring, req *Request, state uint32) {
+	t.Helper()
+	req.state.Store(state)
+	if err := r.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight(%d): %v", req.SQE.UserData, err)
 	}
-	if got := fixReq.state.Load(); got != reqDone {
-		t.Fatalf("fixReq state = %d, want reqDone", got)
+	if !r.registerInflight(req) {
+		t.Fatalf("registerInflight(%d) failed", req.SQE.UserData)
+	}
+}
+
+// requireRequestState fails t unless req is in state want.
+func requireRequestState(t *testing.T, req *Request, want uint32) {
+	t.Helper()
+	if got := req.state.Load(); got != want {
+		t.Fatalf("request %d state = %d, want %d", req.SQE.UserData, got, want)
 	}
 }
