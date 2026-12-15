@@ -191,6 +191,9 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 	if err := s.activateContext(c); err != nil {
 		return nil, hostarch.NoAccess, err
 	}
+	if err := s.ensureNestedUsertrapDisabled(ctx, mm); err != nil {
+		return nil, hostarch.NoAccess, err
+	}
 
 restart:
 	s.beforeSubBlockSwitch(ctx, c, mm)
@@ -206,7 +209,7 @@ restart:
 		return nil, hostarch.NoAccess, rewindErr
 	}
 	ac.SetIP(uintptr(ip))
-	if needPatch {
+	if needPatch && !s.nestedUsertrapHandled.Load() {
 		s.usertrap.PatchSyscall(ctx, ac, mm)
 	}
 	if !isSyscall && linux.Signal(c.signalInfo.Signo) == linux.SIGILL {

@@ -169,6 +169,7 @@ func (s *State) newTrapLocked(ctx context.Context, mm memoryManager) (hostarch.A
 			addr := hostarch.Addr(rand.Int63n(int64(trapTableAddrRange.Length()-trapTableSize))).RoundDown() + trapTableAddrRange.Start
 			ctx.Debugf("Map a usertrap vma at %x", addr)
 			if err := loadUsertrap(ctx, mm, addr); err != nil {
+				s.disabled = true
 				return 0, err
 			}
 			// The first cell in the table is used to save an index of a
@@ -216,14 +217,16 @@ func loadUsertrap(ctx context.Context, mm memoryManager, addr hostarch.Addr) err
 	size, _ := hostarch.Addr(trapTableSize).RoundUp()
 	// Force is true because Addr is below MinUserAddress.
 	_, err := mm.MMap(ctx, memmap.MMapOpts{
-		Force:     true,
-		Unmap:     true,
-		Fixed:     true,
-		Addr:      addr,
-		Length:    uint64(size),
-		Private:   true,
-		Name:      tableVMAName,
-		MLockMode: memmap.MLockEager,
+		Force:                 true,
+		Unmap:                 true,
+		Fixed:                 true,
+		Addr:                  addr,
+		Length:                uint64(size),
+		Private:               true,
+		Name:                  tableVMAName,
+		MLockMode:             memmap.MLockEager,
+		PlatformEffect:        memmap.PlatformEffectPopulate,
+		RequirePlatformEffect: true,
 		// App threads may be in the middle of executing trampoline code
 		// when another thread patches a syscall, writing to the table.
 		// If the table is marked COW (i.e. due to fork()), the pages

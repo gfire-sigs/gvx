@@ -163,6 +163,10 @@ type subprocess struct {
 	// trampolines.
 	usertrap *usertrap.State
 
+	// nestedUsertrapHandled records that this subprocess has disabled usertrap
+	// (and unpatched any restored syscalls) for host-sealed usertrap pages.
+	nestedUsertrapHandled atomic.Bool
+
 	subBlocks *subBlockLayer
 
 	syscallThreadMu sync.Mutex
@@ -384,6 +388,7 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 	if sp := globalPool.fetchAvailable(); sp != nil {
 		sp.subprocessRefs.InitRefs()
 		sp.usertrap = usertrap.New(disablePatching)
+		sp.nestedUsertrapHandled.Store(false)
 		sp.initSubBlocks()
 		return sp, nil
 	}
@@ -1156,13 +1161,21 @@ func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
 	if s.unmapSubBlocks(addr, length) {
 		return
 	}
+	if hasAnySealedHoles() {
+		s.unmapRange(uintptr(addr), uintptr(length))
+		return
+	}
 	_, err := s.syscall(
 		unix.SYS_MUNMAP,
 		arch.SyscallArgument{Value: uintptr(addr)},
 		arch.SyscallArgument{Value: uintptr(length)})
-	if err != nil && err != errDeadSubprocess {
+	if errors.Is(err, unix.EPERM) {
+		s.unmapRange(uintptr(addr), uintptr(length))
+		return
+	}
+	if err != nil && !errors.Is(err, errDeadSubprocess) {
 		// We never expect this to happen.
-		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", addr, length, err))
+		panic(fmt.Sprintf("munmap(%x, %x) failed: %v", addr, length, err))
 	}
 }
 

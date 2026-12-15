@@ -18,6 +18,7 @@ package systrap
 
 import (
 	"bytes"
+	"errors"
 	"runtime"
 	"strings"
 	"sync"
@@ -1104,5 +1105,54 @@ func TestRefreshAndForgetDisownOwnedBlock(t *testing.T) {
 				t.Fatalf("unmap(%#x, %#x) did not DecRef spare range %v", blockAddr, tc.length, spareFR)
 			}
 		})
+	}
+}
+
+type countingMapBlockHost struct {
+	fakeCompBlockHost
+	calls int
+}
+
+func (h *countingMapBlockHost) mapRange(uintptr, uintptr, int, bool, int, uint64) error {
+	h.calls++
+	return nil
+}
+
+func TestSubBlockMapFileRejectsSealedBlockOverlap(t *testing.T) {
+	saveAndResetSealedHoles(t)
+	recordSealedHole(mapsRegion{start: 0x65000, end: 0x6a000})
+
+	mf, err := createMemoryFile()
+	if err != nil {
+		t.Fatalf("createMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	page := uint64(hostarch.PageSize)
+	fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	defer mf.DecRef(fr)
+
+	host := &countingMapBlockHost{}
+	layer := newSubBlockLayer(host)
+	defer layer.reset()
+
+	// 0x64000 shares 16 KiB host block [0x64000, 0x68000) with sealed [0x65000, 0x6a000).
+	err = layer.mapFile(hostarch.Addr(0x64000), mf, fr, hostarch.ReadExecute, false)
+	if !errors.Is(err, unix.EPERM) {
+		t.Fatalf("mapFile(overlapping sealed block) error = %v, want EPERM", err)
+	}
+	if host.calls != 0 {
+		t.Fatalf("host.mapRange called %d times on sealed block, want 0", host.calls)
+	}
+	if len(layer.blocks) != 0 {
+		t.Fatalf("layer.blocks has %d entries after rejected mapFile, want 0", len(layer.blocks))
+	}
+
+	// A block outside sealed holes still maps normally without error.
+	if err := layer.mapFile(hostarch.Addr(0x80000), mf, fr, hostarch.ReadExecute, false); err != nil {
+		t.Fatalf("mapFile(unsealed block) error = %v, want nil", err)
 	}
 }

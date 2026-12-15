@@ -17,11 +17,22 @@
 package systrap
 
 import (
+	"errors"
+	"runtime"
 	"slices"
+	"sync"
 	"testing"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
+	pkgcontext "z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/safemem"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
+	"z.gfire.dev/gvx/pkg/sentry/platform"
+	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/usertrap"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 func TestSubtractRanges(t *testing.T) {
@@ -68,7 +79,7 @@ func TestUnmapSegmentWith16KBHostPages(t *testing.T) {
 		{start: 0x20000, end: 0x2c000}, // 3 * 16 KB pages
 	} {
 		var holes []mapsRegion
-		unmapSegmentWith(
+		if err := unmapSegmentWith(
 			r,
 			unit,
 			func(start, length uintptr) error {
@@ -84,7 +95,9 @@ func TestUnmapSegmentWith16KBHostPages(t *testing.T) {
 			func(hole mapsRegion) {
 				holes = addRange(holes, hole)
 			},
-		)
+		); err != nil {
+			t.Errorf("range %#x: unmapSegmentWith returned %v, want nil", r, err)
+		}
 		if want := []mapsRegion{sealed}; !slices.Equal(holes, want) {
 			t.Errorf("range %#x: holes = %#x, want %#x", r, holes, want)
 		}
@@ -118,5 +131,142 @@ func TestIsForkStubSealedSweep(t *testing.T) {
 	}
 	if isForkStubSealedSweep(otherRange, unix.EPERM) {
 		t.Fatal("isForkStubSealedSweep(otherRange, EPERM) = true, want false")
+	}
+}
+
+func saveAndResetSealedHoles(t *testing.T) {
+	t.Helper()
+	sealedHoles.Lock()
+	origRanges := slices.Clone(sealedHoles.ranges)
+	sealedHoles.ranges = nil
+	origSnap := sealedHolesSnapshot.Swap(nil)
+	sealedHoles.Unlock()
+	origUsertrap := usertrapRangeSealed.Swap(false)
+	t.Cleanup(func() {
+		sealedHoles.Lock()
+		sealedHoles.ranges = origRanges
+		sealedHolesSnapshot.Store(origSnap)
+		sealedHoles.Unlock()
+		usertrapRangeSealed.Store(origUsertrap)
+	})
+}
+
+func TestRecordSealedHoleUpdatesAtomicFlags(t *testing.T) {
+	saveAndResetSealedHoles(t)
+
+	if hasAnySealedHoles() || usertrapRangeSealed.Load() {
+		t.Fatal("expected sealed hole flags false after reset")
+	}
+
+	recordSealedHole(mapsRegion{start: 0x90000, end: 0x91000})
+	if !hasAnySealedHoles() {
+		t.Fatal("hasAnySealedHoles = false after recording hole, want true")
+	}
+	if usertrapRangeSealed.Load() {
+		t.Fatal("usertrapRangeSealed = true for non-overlapping hole 0x90000, want false")
+	}
+
+	// Ranges touching [0x60000, 0x70000) without overlapping must not trigger.
+	recordSealedHole(mapsRegion{start: 0x5f000, end: 0x60000})
+	recordSealedHole(mapsRegion{start: 0x70000, end: 0x71000})
+	if usertrapRangeSealed.Load() {
+		t.Fatal("usertrapRangeSealed = true for adjacent non-overlapping holes, want false")
+	}
+
+	// Any overlap inside [0x60000, 0x70000) sets usertrapRangeSealed on amd64 only.
+	recordSealedHole(mapsRegion{start: 0x65000, end: 0x66000})
+	wantUsertrap := runtime.GOARCH == "amd64"
+	if got := usertrapRangeSealed.Load(); got != wantUsertrap {
+		t.Fatalf("usertrapRangeSealed = %v after recording hole in [0x60000, 0x70000), want %v", got, wantUsertrap)
+	}
+}
+
+func TestUnmapSegmentWithDeadSubprocessAndErrors(t *testing.T) {
+	recorded := 0
+	err := unmapSegmentWith(
+		mapsRegion{start: 0x10000, end: 0x20000},
+		0x1000,
+		func(uintptr, uintptr) error { return errDeadSubprocess },
+		func(mapsRegion) { recorded++ },
+	)
+	if !errors.Is(err, errDeadSubprocess) {
+		t.Fatalf("unmapSegmentWith(errDeadSubprocess) = %v, want errDeadSubprocess", err)
+	}
+	if recorded != 0 {
+		t.Fatalf("recordHole called %d times on dead subprocess, want 0", recorded)
+	}
+
+	err = unmapSegmentWith(
+		mapsRegion{start: 0x10000, end: 0x20000},
+		0x1000,
+		func(uintptr, uintptr) error { return unix.EINVAL },
+		func(mapsRegion) { recorded++ },
+	)
+	if !errors.Is(err, unix.EINVAL) {
+		t.Fatalf("unmapSegmentWith(EINVAL) = %v, want wrapped EINVAL", err)
+	}
+	if recorded != 0 {
+		t.Fatalf("recordHole called %d times on EINVAL, want 0", recorded)
+	}
+}
+
+type emptyUsertrapMM struct {
+	usermem.IO
+}
+
+func (*emptyUsertrapMM) MMap(pkgcontext.Context, memmap.MMapOpts) (hostarch.Addr, error) {
+	return 0, unix.EPERM
+}
+
+func (*emptyUsertrapMM) AddressSpace() platform.AddressSpace { return nil }
+
+func (*emptyUsertrapMM) FindVMAByName(hostarch.AddrRange, string) (hostarch.Addr, uint64, error) {
+	return 0, 0, linuxerr.ENOENT
+}
+
+func (*emptyUsertrapMM) WithPinnedMappings(pkgcontext.Context, hostarch.Addr, int, func(safemem.BlockSeq) error) error {
+	return linuxerr.EFAULT
+}
+
+func TestEnsureNestedUsertrapDisabled(t *testing.T) {
+	saveAndResetSealedHoles(t)
+
+	sp := &subprocess{usertrap: usertrap.New(false)}
+	mm := &emptyUsertrapMM{}
+	if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), mm); err != nil {
+		t.Fatalf("ensureNestedUsertrapDisabled (unsealed): %v", err)
+	}
+	if sp.nestedUsertrapHandled.Load() {
+		t.Fatal("nestedUsertrapHandled = true when usertrap range is not sealed, want false")
+	}
+
+	recordSealedHole(mapsRegion{start: 0x64000, end: 0x65000})
+	if runtime.GOARCH != "amd64" {
+		// On non-amd64, usertrap is always disabled and usertrapRangeSealed stays false.
+		if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), mm); err != nil {
+			t.Fatalf("ensureNestedUsertrapDisabled (non-amd64): %v", err)
+		}
+		return
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() {
+			if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), mm); err != nil {
+				errCh <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ensureNestedUsertrapDisabled: %v", err)
+	}
+	if !sp.nestedUsertrapHandled.Load() {
+		t.Fatal("nestedUsertrapHandled = false after sealed range, want true")
+	}
+	if !sp.usertrap.Disabled() {
+		t.Fatal("usertrap.Disabled() = false after ensureNestedUsertrapDisabled, want true")
 	}
 }

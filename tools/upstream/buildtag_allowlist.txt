@@ -424,8 +424,9 @@ seam pkg/sentry/mm/syscalls.go
 seam pkg/sentry/arch/arch_arm64.go
 seam pkg/sentry/arch/signal_arm64.go
 seam pkg/sentry/platform/systrap/stubfilter/stubfilter.go
-# A host kernel can seal a mapping that its Sentry owns. The stub of a nested Sentry then unmaps its
-# address space mapping by mapping (pkg/sentry/platform/systrap/unmap_regions_xplat.go).
+# A host kernel can seal a mapping that its Sentry owns. The stub of a nested Sentry unmaps its
+# address space around sealed pages (including runtime Unmap sweeps) and disables usertrap when the
+# sealed pages overlap [0x60000, 0x70000) (pkg/sentry/platform/systrap/unmap_regions_xplat.go).
 seam pkg/sentry/platform/systrap/subprocess.go
 # The pool of idle stubs keeps at most idleStubLimit() stubs, and a release that finds it full destroys
 # the stub (pkg/sentry/platform/systrap/subprocess_destroy_xplat.go, GVXIP-006 section 2.3).
@@ -445,12 +446,14 @@ seam pkg/sentry/kernel/ptrace_amd64.go
 seam pkg/sentry/arch/signal_amd64.go
 
 # A host kernel that is a Sentry may give a page fault no error code or ESR value. The platform context
-# infers the access of such a fault (pkg/sentry/platform/systrap/fault_access_xplat.go).
+# infers the access of such a fault (pkg/sentry/platform/systrap/fault_access_xplat.go), and unpatches/
+# disables usertrap before switching when host-sealed pages overlap [0x60000, 0x70000).
 seam pkg/sentry/platform/systrap/systrap.go
 # Content seam: the three writes of one syscall patch or unpatch all reach the frames that back the
 # site, even when another thread replaces the mapping between two writes (usertrap rewriteSite). The
 # call goes through platform.MemoryManager.WithPinnedMappings, which pkg/sentry/mm/pinned_xplat.go
-# implements.
+# implements. loadUsertrap also requires platform population (RequirePlatformEffect) and disables
+# patching on failure so a refused stub mmap fails closed instead of corrupting guest code.
 seam pkg/sentry/platform/platform.go
 seam pkg/sentry/platform/systrap/usertrap/usertrap_amd64.go
 # Content seam: uc_stack.ss_flags of a signal frame has SS_ONSTACK only when the interrupted code
