@@ -1738,6 +1738,7 @@ func TestLinuxParityDeferredRequestsNotCancellable(t *testing.T) {
 
 	requireCancel(t, ctx, r, &cancelCriteria{userData: 9401}, linuxerr.ENOENT, 0)
 	requireCancel(t, ctx, r, &cancelCriteria{userData: 9402}, linuxerr.ENOENT, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_OP | linux.IORING_ASYNC_CANCEL_ALL, opcode: linux.IORING_OP_NOP}, nil, 0)
 	requireCQEs(t, readAllCQEs(t, r, g))
 
 	// Ending the timeout releases the drain, and both NOPs run.
@@ -1748,4 +1749,49 @@ func TestLinuxParityDeferredRequestsNotCancellable(t *testing.T) {
 		linux.IOUringCqe{UserData: 9400, Res: -int32(linuxerr.ECANCELED.Errno())},
 		linux.IOUringCqe{UserData: 9401},
 		linux.IOUringCqe{UserData: 9402})
+}
+
+// TestLinuxParityCancelAllCountsRunningAndEmpty verifies the result of
+// ASYNC_CANCEL with IORING_ASYNC_CANCEL_ALL or ANY. Linux v6.18
+// io_uring/cancel.c:__io_async_cancel returns the number of matches that
+// io_try_cancel does not report as -ENOENT. No match returns 0, not -ENOENT.
+// A request running on io-wq does not count: io_try_cancel replaces its
+// -EALREADY with the -ENOENT of the later lookups. A single-target cancel
+// still reports it as -EALREADY through the slow path.
+func TestLinuxParityCancelAllCountsRunningAndEmpty(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-cancel-all-count")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ALL}, nil, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY}, nil, 0)
+
+	// A request that a worker runs cannot be won, as io-wq reports
+	// IO_WQ_CANCEL_RUNNING for it.
+	running := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 9501},
+		ring: r,
+	}
+	registerTestRequest(t, r, running, reqRunning)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9501}, linuxerr.EALREADY, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ALL, userData: 9501}, nil, 0)
+
+	// A parked request is won and counts.
+	parked := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 9502},
+		ring: r,
+	}
+	registerTestRequest(t, r, parked, reqWaiting)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY}, nil, 1)
+	requireRequestState(t, parked, reqDone)
+
+	// Finish the running request as its worker would.
+	running.state.Store(reqWaiting)
+	running.cancelled.Store(0)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9501}, nil, 0)
 }

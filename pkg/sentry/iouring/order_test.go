@@ -491,10 +491,11 @@ func TestCancelMatchRules(t *testing.T) {
 		t.Fatalf("req2 not cancelled by ANY")
 	}
 
-	// 5. Subsequent ANY returns ENOENT.
+	// 5. Subsequent ANY matches nothing. Linux v6.18 __io_async_cancel
+	// returns its match count for ALL and ANY, so the result is 0.
 	res = r.tryCancel(ctx, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY})
-	if !linuxerr.Equals(linuxerr.ENOENT, res.Err) {
-		t.Fatalf("empty cancel ANY = %+v, want ENOENT", res)
+	if res.Err != nil || res.Res != 0 {
+		t.Fatalf("empty cancel ANY = %+v, want {Res:0}", res)
 	}
 }
 

@@ -265,8 +265,8 @@ func cancelReturnsCount(opcode uint8) bool {
 }
 
 // tryCancel matches in-flight requests on r against crit, cancels them outside
-// r.mu, and returns the Linux ASYNC_CANCEL result (0, count for ALL/ANY,
-// EALREADY, or ENOENT).
+// r.mu, and returns the Linux ASYNC_CANCEL result: 0, EALREADY, or ENOENT for
+// one target, or the count of cancelled and running matches for ALL/ANY.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) tryCancel(ctx context.Context, crit *cancelCriteria) Result {
@@ -290,6 +290,11 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 	r.mu.Unlock()
 
 	if len(cands) == 0 {
+		if cancelAll {
+			// Linux v6.18 __io_async_cancel returns its match count for ALL
+			// and ANY, which is 0 when nothing matched.
+			return Result{Res: 0}
+		}
 		return Result{Err: linuxerr.ENOENT}
 	}
 
@@ -311,26 +316,35 @@ func (r *Ring) tryCancelMode(ctx context.Context, self *Request, crit *cancelCri
 			continue
 		}
 		if cancelFoundRunning(cand, interrupted) {
-			already++
 			if !cancelAll {
 				return Result{Err: linuxerr.EALREADY}
+			}
+			if runningCountsForAll(cand, crit) {
+				already++
 			}
 		}
 	}
 
 	if cancelAll {
-		if cancelled > 0 {
-			return parkedPartnerResult(p, Result{Res: int32(cancelled)})
-		}
-		if already > 0 {
-			return Result{Err: linuxerr.EALREADY}
-		}
-		return Result{Err: linuxerr.ENOENT}
+		// Linux v6.18 __io_async_cancel returns the number of matches that
+		// io_try_cancel does not report as -ENOENT.
+		return parkedPartnerResult(p, Result{Res: int32(cancelled + already)})
 	}
 	if already > 0 {
 		return Result{Err: linuxerr.EALREADY}
 	}
 	return Result{Err: linuxerr.ENOENT}
+}
+
+// runningCountsForAll reports whether a running match counts toward the
+// result of an ALL or ANY cancel. Linux v6.18 io_uring/cancel.c:io_try_cancel
+// moves on from an io-wq -EALREADY to the poll, waitid, futex, and timeout
+// lookups, and their -ENOENT replaces it; the cancel sequence then keeps the
+// slow path from matching the request again. Only io_timeout_cancel reports
+// -EALREADY to the count, for a timeout whose timer is already firing, and
+// it is skipped for IORING_ASYNC_CANCEL_FD.
+func runningCountsForAll(cand *Request, crit *cancelCriteria) bool {
+	return cand.SQE.Opcode == linux.IORING_OP_TIMEOUT && crit.flags&linux.IORING_ASYNC_CANCEL_FD == 0
 }
 
 // cancelFoundRunning reports whether a cancel that did not win cand found it
