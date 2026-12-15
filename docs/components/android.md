@@ -60,7 +60,7 @@ Consult [`../compatibility.md`](../compatibility.md) and [`../cli.md`](../cli.md
 - **32 phantom-process ceiling**: Android 12+ terminates child processes when total app children exceed 32. Keep concurrent guest processes below 10 or disable child restrictions.
 - **Background CPU throttling**: Android kills background app child processes consuming sustained CPU; run long workloads from a foreground service.
 - **SELinux hard-link restriction**: `linkat` fails with `EACCES` on app-data files under `hostfs`; use `ext4lite` volumes (`-v data:/data`) for hard links.
-- **`hostfs` needs `statx`**: `hostfs` calls `statx` without a fallback, and Linux added it in 4.11, so host bind mounts fail with `ENOSYS` on older kernels. Some devices that upgraded to Android 11 or 12 still run a 4.4 or 4.9 kernel.
+- **`hostfs` before Linux 4.11**: Some devices that upgraded to Android 11 or 12 still run a 4.4 or 4.9 kernel, which has no `statx`. `hostfs` then reads metadata with `fstatat` and `fstat`, which report no birth time, so the volume keeps its `.gvx_meta` records by path ([`hostfs.md`](hostfs.md)).
 - **Landlock unavailable under Zygote**: `Status.UnboundFileOpenBlocked` stays false when attaching host bind mounts on Android (`ext4lite`-only runs keep it true).
 
 ---
