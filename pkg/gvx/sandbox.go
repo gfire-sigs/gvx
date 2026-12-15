@@ -143,6 +143,7 @@ type Sandbox struct {
 	nextStdioMinor       atomic.Uint32
 	userPaused           bool
 	userPauseQuiesced    bool
+	userPauseIOUring     bool // Pause holds io_uring quiesced.
 	liveMemoryBytes      atomic.Int64
 	liveMemoryLimit      atomic.Uint64
 	liveMemoryIntNS      atomic.Int64
