@@ -1208,7 +1208,8 @@ func TestLinuxParityPollUpdateEventsAndRegisterErrors(t *testing.T) {
 
 // TestLinuxParityRegisterNullArgReturnsEINVAL verifies that Linux v6.18
 // io_uring/register.c:__io_uring_register rejects a NULL arg with -EINVAL, not
-// -EFAULT, for IORING_REGISTER_PROBE, IOWQ_AFF, and IOWQ_MAX_WORKERS.
+// -EFAULT, for every opcode that checks !arg before it copies the argument.
+// io_uring_register_send_msg_ring does the same for SEND_MSG_RING.
 func TestLinuxParityRegisterNullArgReturnsEINVAL(t *testing.T) {
 	ctx, _, _, _ := newTestEnv(t, "linux-parity-register-null-arg")
 	var params linux.IOUringParams
@@ -1229,10 +1230,20 @@ func TestLinuxParityRegisterNullArgReturnsEINVAL(t *testing.T) {
 		{"probe", linux.IORING_REGISTER_PROBE, 4},
 		{"iowq_aff", linux.IORING_REGISTER_IOWQ_AFF, 1},
 		{"iowq_max_workers", linux.IORING_REGISTER_IOWQ_MAX_WORKERS, 2},
+		{"pbuf_ring", linux.IORING_REGISTER_PBUF_RING, 1},
+		{"unregister_pbuf_ring", linux.IORING_UNREGISTER_PBUF_RING, 1},
+		{"sync_cancel", linux.IORING_REGISTER_SYNC_CANCEL, 1},
+		{"file_alloc_range", linux.IORING_REGISTER_FILE_ALLOC_RANGE, 0},
+		{"pbuf_status", linux.IORING_REGISTER_PBUF_STATUS, 1},
+		{"clock", linux.IORING_REGISTER_CLOCK, 0},
+		{"clone_buffers", linux.IORING_REGISTER_CLONE_BUFFERS, 1},
 	} {
 		if _, err := r.Register(task, tc.op, 0, tc.nrArgs); !linuxerr.Equals(linuxerr.EINVAL, err) {
 			t.Errorf("Register(%s, arg=0) = %v, want EINVAL", tc.name, err)
 		}
+	}
+	if _, err := RegisterSendMsgRing(task, 0, 1); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("RegisterSendMsgRing(arg=0) = %v, want EINVAL", err)
 	}
 }
 

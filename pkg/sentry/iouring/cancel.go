@@ -345,7 +345,7 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 		return 0, linuxerr.EINVAL
 	}
 	if arg == 0 {
-		return 0, linuxerr.EFAULT
+		return 0, linuxerr.EINVAL
 	}
 	var buf [64]byte
 	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {

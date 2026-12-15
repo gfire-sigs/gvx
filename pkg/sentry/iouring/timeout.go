@@ -278,7 +278,7 @@ func registerClock(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (i
 		return 0, linuxerr.EINVAL
 	}
 	if arg == 0 {
-		return 0, linuxerr.EFAULT
+		return 0, linuxerr.EINVAL
 	}
 	var buf [16]byte
 	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {

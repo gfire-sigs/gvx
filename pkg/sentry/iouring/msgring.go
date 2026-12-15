@@ -314,7 +314,7 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 		return 0, linuxerr.EINVAL
 	}
 	if arg == 0 {
-		return 0, linuxerr.EFAULT
+		return 0, linuxerr.EINVAL
 	}
 	var buf [sqeByteSize]byte
 	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {

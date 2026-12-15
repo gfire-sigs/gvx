@@ -662,7 +662,7 @@ func (r *Ring) registerFileAllocRange(t *kernel.Task, arg hostarch.Addr, nrArgs 
 		return 0, linuxerr.EINVAL
 	}
 	if arg == 0 {
-		return 0, linuxerr.EFAULT
+		return 0, linuxerr.EINVAL
 	}
 	var rng linux.IOUringFileIndexRange
 	var buf [16]byte
