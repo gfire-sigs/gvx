@@ -23,7 +23,7 @@ GVX_DEBUG_LOG=1 rungvx run alpine:3.20 uname -a
 
 | Environment Variable | Effect |
 | :--- | :--- |
-| `GVX_DEBUG_LOG=1` | Prints Sentry kernel log lines to `rungvx` standard error. |
+| `GVX_DEBUG_LOG=1` | Prints Sentry kernel log lines to `rungvx` standard error, including fatal PID 1 signal exits and nested `usertrap` disable notices. |
 | `GVX_DEBUG_LOG=2` | Adds verbose Sentry debug lines, including unresolved guest page faults. |
 | `GVX_STRACE=1` | Logs guest Linux system calls and return values to standard error. |
 | `GVX_SYSTRAP_TRACE=1` | Prints Windows `systrap` exceptions (`2` every stop; `3` counts and patches; `4` hot PCs). |
@@ -43,6 +43,7 @@ Consult this table when `rungvx` fails Gatekeeper, SmartScreen, entitlement chec
 | `--backend=auto` fails on Windows with WHP unavailable | Windows Hypervisor Platform is disabled, and `auto` fails closed. | Enable `HypervisorPlatform` in elevated PowerShell and restart. For trusted guests without WHP, pass `-allow-unconfined-systrap`. | `pkg/gvx/sandbox.go` (`openAutoForOSWithHint`) |
 | `whpx` fails on Windows ARM64 | ARM64 `whpx` requires Windows 11 24H2 (Build 26100.3915 or later). | Update Windows or pass `--backend=systrap` for trusted workloads only. | `pkg/sentry/platform/whpx/whpx.go` (`checkHost`) |
 | Guest architecture mismatch error | Requested `--platform linux/ARCH` differs from the host CPU architecture. | Pull and run the matching architecture (`linux/arm64` or `linux/amd64`). | `pkg/gvx/config.go` (`Config.normalize`), `pkg/gvx/image.go` (`validateELF64Arch`) |
+| Nested `rungvx` with `-v` fails with `Linux host mounts require Landlock LSM ... function not implemented` | The outer Sentry does not expose Landlock (`ENOSYS`), so inner pre-lockdown bind mounts fail closed. | Pass `--allow-bind-attach` to the inner `rungvx` (keeps seccomp active without Landlock), or use a named `ext4lite` volume; see [`cli.md` Section 11](cli.md#11-nested-execution). | `pkg/hostlockdown/landlock_linux.go` (`applyLandlock`) |
 
 ### 2.1 Running `rungvx` in a Linux Container
 
