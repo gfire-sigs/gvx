@@ -989,6 +989,9 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		}
 		already = true
 	}
+	if target != nil && isUpdate && !isLinkUpdate && !timeoutUpdateRejected(target.timeout, args) {
+		r.clearUpdatedTimeoutSeqLocked(target)
+	}
 	r.mu.Unlock()
 
 	if target == nil {
@@ -1134,6 +1137,37 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		}
 	}
 	return Result{Res: 0}
+}
+
+// timeoutUpdateRejected reports whether issueTimeoutRemove fails an update of
+// a timeout with state ts before it re-arms the timer.
+func timeoutUpdateRejected(ts *timeoutState, args *timeoutRemoveArgs) bool {
+	if ts == nil || ts.timer == nil {
+		return true
+	}
+	return ts.isMultishot && (args.Flags&linux.IORING_TIMEOUT_ABS != 0 || (args.TS.Sec == 0 && args.TS.Nsec == 0))
+}
+
+// clearUpdatedTimeoutSeqLocked applies the timeout->off = 0 of Linux v6.18
+// io_uring/timeout.c:io_timeout_update to target, which the caller has just
+// claimed for an update. The timeout no longer completes on the CQE count
+// (io_is_timeout_noseq), and a multishot timeout repeats without limit
+// (io_timeout_finish). Doing this where the update claims the target keeps a
+// concurrent CQE from completing it by count afterward.
+//
+// +checklocks:r.mu
+func (r *Ring) clearUpdatedTimeoutSeqLocked(target *Request) {
+	ts := target.timeout
+	if ts.isMultishot {
+		ts.infinite = true
+	}
+	if !ts.hasCount || target.countHeapSlot == 0 || r.cqEventSeq >= ts.targetSeq {
+		// A count already reached completes the target below, as Linux
+		// io_flush_timeouts would have before the update found it.
+		return
+	}
+	r.countHeapRemoveAtLocked(target.countHeapSlot - 1)
+	ts.hasCount = false
 }
 
 func countTimeoutLess(a, b *Request) bool {

@@ -1529,3 +1529,93 @@ func TestLinuxParityLinkTimeoutUpdateAloneRemovesTimeout(t *testing.T) {
 		t.Fatalf("cqe = %+v, want UserData=9201 Res=-ECANCELED", cqes[0])
 	}
 }
+
+// TestLinuxParityUpdatedTimeoutIgnoresCount verifies that Linux v6.18
+// io_uring/timeout.c:io_timeout_update clears the completion count of the
+// target (timeout->off = 0). A count timeout that was updated waits for its
+// new expiry and does not complete when the count is reached.
+func TestLinuxParityUpdatedTimeoutIgnoresCount(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-updated-timeout-count")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	g := mapGuestRingView(t, ctx, fd, params)
+	attachTestClocks(r)
+
+	target := armTestTimeout(t, r, 9301, 30*time.Second, 1, 0)
+	upd := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT_REMOVE, UserData: 9302},
+		ring: r,
+	}
+	upd.SetArgs(&timeoutRemoveArgs{
+		TargetUserData: 9301,
+		Flags:          linux.IORING_TIMEOUT_UPDATE,
+		TS:             linux.DurationToTimespec(20 * time.Second),
+	})
+	if res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, upd); res.Err != nil {
+		t.Fatalf("issueTimeoutRemove(update) err = %v, want nil", res.Err)
+	}
+
+	// One NOP CQE reaches the original count of 1.
+	g.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 9303})
+	g.storeWord(params.SqOff.Tail, 1)
+	if n, err := r.submitWithContext(ctx, 1); err != nil || n != 1 {
+		t.Fatalf("submit NOP = (%d, %v)", n, err)
+	}
+	// Count timeouts complete while the NOP CQE posts, so both CQEs would
+	// be visible here without the fix.
+	got := waitForCQEs(t, r, g, 1, 2*time.Second)
+	if len(got) != 1 || got[0].UserData != 9303 {
+		t.Fatalf("CQEs after the count was reached = %+v, want only the NOP", got)
+	}
+
+	if !target.cancel(ctx) {
+		t.Fatal("target.cancel returned false; the updated timeout completed early")
+	}
+	waitForCQEs(t, r, g, 1, 2*time.Second)
+}
+
+// TestLinuxParityUpdatedMultishotTimeoutRepeatsWithoutLimit verifies that the
+// timeout->off = 0 of Linux v6.18 io_uring/timeout.c:io_timeout_update also
+// removes the repeat limit of a multishot timeout: io_timeout_finish never
+// finishes a multishot timeout whose off is 0.
+func TestLinuxParityUpdatedMultishotTimeoutRepeatsWithoutLimit(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-updated-multishot")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	g := mapGuestRingView(t, ctx, fd, params)
+	attachTestClocks(r)
+
+	target := armTestTimeout(t, r, 9311, 30*time.Second, 3, linux.IORING_TIMEOUT_MULTISHOT)
+	if target.timeout.infinite {
+		t.Fatal("multishot timeout with 3 repeats is armed as unlimited")
+	}
+	upd := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT_REMOVE, UserData: 9312},
+		ring: r,
+	}
+	upd.SetArgs(&timeoutRemoveArgs{
+		TargetUserData: 9311,
+		Flags:          linux.IORING_TIMEOUT_UPDATE,
+		TS:             linux.DurationToTimespec(20 * time.Second),
+	})
+	if res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, upd); res.Err != nil {
+		t.Fatalf("issueTimeoutRemove(update) err = %v, want nil", res.Err)
+	}
+	if !target.timeout.infinite {
+		t.Error("updated multishot timeout keeps its repeat limit, want unlimited")
+	}
+	if !target.cancel(ctx) {
+		t.Fatal("target.cancel returned false")
+	}
+	waitForCQEs(t, r, g, 1, 2*time.Second)
+}
