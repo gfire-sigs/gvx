@@ -1487,3 +1487,45 @@ func TestLinuxParityTimeoutUpdateKeepsTargetClock(t *testing.T) {
 	}
 	waitForCQEs(t, r, view, 1, 2*time.Second)
 }
+
+// TestLinuxParityLinkTimeoutUpdateAloneRemovesTimeout verifies that Linux
+// v6.18 io_uring/timeout.c:io_timeout_remove treats IORING_LINK_TIMEOUT_UPDATE
+// without IORING_TIMEOUT_UPDATE as a removal. io_timeout_cancel searches
+// only regular timeouts, so a linked timeout with that user_data is not
+// touched and a regular one is cancelled.
+func TestLinuxParityLinkTimeoutUpdateAloneRemovesTimeout(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-link-update-alone")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+	attachTestClocks(r)
+
+	target := armTestTimeout(t, r, 9201, 30*time.Second, 0, 0)
+	rem := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT_REMOVE, UserData: 9202},
+		ring: r,
+	}
+	rem.SetArgs(&timeoutRemoveArgs{
+		TargetUserData: 9201,
+		Flags:          linux.IORING_LINK_TIMEOUT_UPDATE,
+		TS:             linux.DurationToTimespec(20 * time.Second),
+	})
+	res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, rem)
+	if res.Err != nil || res.Res != 0 {
+		t.Fatalf("issueTimeoutRemove(LINK_TIMEOUT_UPDATE alone) = %+v, want Res 0", res)
+	}
+	if res.postFinish != target || !linuxerr.Equals(linuxerr.ECANCELED, res.postFinishErr) {
+		t.Fatalf("removal result = %+v, want the target cancelled with ECANCELED", res)
+	}
+	// Finish the target as the dispatcher does for postFinish.
+	res.postFinish.finishFromIssuing(ctx, Result{Err: res.postFinishErr}, true)
+	cqes := waitForCQEs(t, r, view, 1, 2*time.Second)
+	if cqes[0].UserData != 9201 || cqes[0].Res != -int32(linuxerr.ECANCELED.Errno()) {
+		t.Fatalf("cqe = %+v, want UserData=9201 Res=-ECANCELED", cqes[0])
+	}
+}

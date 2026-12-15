@@ -963,8 +963,12 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 	if !ok || args == nil {
 		return Result{Err: linuxerr.EINVAL}
 	}
-	isLinkUpdate := args.Flags&linux.IORING_LINK_TIMEOUT_UPDATE != 0
-	isUpdate := args.Flags&linux.IORING_TIMEOUT_UPDATE_MASK != 0
+	// Linux v6.18 io_uring/timeout.c:io_timeout_remove updates only when
+	// IORING_TIMEOUT_UPDATE is set. IORING_LINK_TIMEOUT_UPDATE alone passes
+	// prep as an update but removes a regular timeout through
+	// io_timeout_cancel.
+	isUpdate := args.Flags&linux.IORING_TIMEOUT_UPDATE != 0
+	isLinkUpdate := isUpdate && args.Flags&linux.IORING_LINK_TIMEOUT_UPDATE != 0
 
 	r.mu.Lock()
 	var list []*Request
