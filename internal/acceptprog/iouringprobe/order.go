@@ -519,7 +519,7 @@ func testTimeoutUpdate() error {
 	}
 
 	// 3. Arm pipe READ + 30s LINK_TIMEOUT, then shorten link timeout to 15ms
-	// via IORING_LINK_TIMEOUT_UPDATE.
+	// with both update flags, as liburing io_uring_prep_timeout_update sends.
 	var fds [2]int
 	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
 		return err
@@ -548,7 +548,7 @@ func testTimeoutUpdate() error {
 		Opcode:   ioRingOpTimeoutRemove,
 		Addr:     85,
 		Off:      uint64(uintptr(unsafe.Pointer(&shortTS))),
-		OpFlags:  ioRingLinkTimeoutUpdate,
+		OpFlags:  ioRingTimeoutUpdate | ioRingLinkTimeoutUpdate,
 		UserData: 86,
 	})
 	if n, errno := r.enter(1, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {

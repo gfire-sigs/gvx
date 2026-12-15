@@ -559,7 +559,7 @@ func (r *Ring) registerPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32
 		return 0, linuxerr.EINVAL
 	}
 	if arg == 0 {
-		return 0, linuxerr.EFAULT
+		return 0, linuxerr.EINVAL
 	}
 	var reg linux.IOUringBufReg
 	var raw [40]byte
@@ -720,7 +720,7 @@ func (r *Ring) unregisterPbufRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint
 		return 0, linuxerr.EINVAL
 	}
 	if arg == 0 {
-		return 0, linuxerr.EFAULT
+		return 0, linuxerr.EINVAL
 	}
 	var reg linux.IOUringBufReg
 	var raw [40]byte
@@ -763,7 +763,7 @@ func (r *Ring) registerPbufStatus(t *kernel.Task, arg hostarch.Addr, nrArgs uint
 		return 0, linuxerr.EINVAL
 	}
 	if arg == 0 {
-		return 0, linuxerr.EFAULT
+		return 0, linuxerr.EINVAL
 	}
 	var st linux.IOUringBufStatus
 	var raw [40]byte

@@ -367,10 +367,9 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 				return fmt.Errorf("submit(3): %w", err)
 			}
 
-			// 2. Linux v6.12 io_uring/cancel.c:io_cancel_req_match matches
-			// IORING_ASYNC_CANCEL_FD only against requests with an assigned
-			// req.file; unresolved drain-queued requests return ENOENT for FD
-			// matching and remain cancellable by userdata.
+			// 2. Linux v6.18 io_uring/cancel.c:io_try_cancel never searches
+			// ctx->defer_list, so drain-queued requests return ENOENT for FD
+			// matching and for userdata matching alike.
 			scReg := linux.IOUringSyncCancelReg{
 				Fd:      rFD2,
 				Flags:   linux.IORING_ASYNC_CANCEL_FD,
@@ -388,7 +387,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 				return fmt.Errorf("SYNC_CANCEL(FD unresolved drain) err = %v, want ENOENT", err)
 			}
 
-			// Cancel drained regular-fd request (UserData=2) by userdata.
+			// Drained regular-fd request (UserData=2) by userdata: ENOENT.
 			scUD2 := linux.IOUringSyncCancelReg{
 				Addr:    2,
 				Flags:   linux.IORING_ASYNC_CANCEL_USERDATA,
@@ -400,19 +399,12 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			}
 			if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 				{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
-			}); err != nil {
-				return fmt.Errorf("SYNC_CANCEL(USERDATA=2 unresolved drain): %w", err)
-			}
-			cqe2, err := popUserCQE(task, params, ringsAddr, &cqHead)
-			if err != nil {
-				return err
-			}
-			if cqe2.UserData != 2 || cqe2.Res != -int32(linuxerr.ECANCELED.Errno()) {
-				return fmt.Errorf("drained regular READ cqe = %+v, want UserData=2 -ECANCELED", cqe2)
+			}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+				return fmt.Errorf("SYNC_CANCEL(USERDATA=2 drained) err = %v, want ENOENT", err)
 			}
 
-			// 3. Same for drained fixed-fd request: FD_FIXED returns ENOENT while
-			// unresolved, and userdata cancels it cleanly.
+			// 3. Same for the drained fixed-fd request: FD_FIXED and userdata
+			// both return ENOENT.
 			sc := linux.IOUringSyncCancelReg{
 				Fd:      0,
 				Flags:   linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_FD_FIXED,
@@ -439,18 +431,13 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			}
 			if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 				{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
-			}); err != nil {
-				return fmt.Errorf("SYNC_CANCEL(USERDATA=3 unresolved drain): %w", err)
-			}
-			cqe3, err := popUserCQE(task, params, ringsAddr, &cqHead)
-			if err != nil {
-				return err
-			}
-			if cqe3.UserData != 3 || cqe3.Res != -int32(linuxerr.ECANCELED.Errno()) {
-				return fmt.Errorf("drained fixed READ cqe = %+v, want UserData=3 -ECANCELED", cqe3)
+			}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+				return fmt.Errorf("SYNC_CANCEL(USERDATA=3 drained) err = %v, want ENOENT", err)
 			}
 
-			// 4. Head pipe 1 read must still be armed and complete normally.
+			// 4. Head pipe 1 read must still be armed and complete normally. The
+			// drained READs then issue and wait on their empty pipes until the
+			// ring closes.
 			if _, err := wF1.Write(task, usermem.BytesIOSequence([]byte("alive")), vfs.WriteOptions{}); err != nil {
 				return err
 			}

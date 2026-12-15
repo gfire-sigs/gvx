@@ -573,8 +573,9 @@ func linkTimeoutExpiryFollowUpOrder(task *kernel.Task, scratch hostarch.Addr, co
 }
 
 // TestIOUringImmediateLinkTimeoutUpdatePostsTimeoutBeforeMasterFollowUps
-// expires a LINK_TIMEOUT at once with IORING_LINK_TIMEOUT_UPDATE and a zero
-// timespec while its READ master waits on an empty pipe. The master's
+// expires a LINK_TIMEOUT at once with a linked timeout update (both update
+// flags, as liburing io_uring_prep_timeout_update sends) and a zero timespec
+// while its READ master waits on an empty pipe. The master's
 // hard-linked successor must post after the LINK_TIMEOUT CQE, as on a
 // timer expiry.
 func TestIOUringImmediateLinkTimeoutUpdatePostsTimeoutBeforeMasterFollowUps(t *testing.T) {
@@ -614,7 +615,7 @@ func linkTimeoutUpdateFollowUpOrder(task *kernel.Task, scratch hostarch.Addr) er
 			return err
 		}
 		if err := ring.submitBatch([]rawIOUringSQE{
-			{opcode: linux.IORING_OP_TIMEOUT_REMOVE, addr: 2, off: uint64(zeroTSAddr), opFlags: linux.IORING_LINK_TIMEOUT_UPDATE, userData: 4},
+			{opcode: linux.IORING_OP_TIMEOUT_REMOVE, addr: 2, off: uint64(zeroTSAddr), opFlags: linux.IORING_TIMEOUT_UPDATE | linux.IORING_LINK_TIMEOUT_UPDATE, userData: 4},
 		}); err != nil {
 			return err
 		}
