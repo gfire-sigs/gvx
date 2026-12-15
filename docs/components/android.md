@@ -47,7 +47,7 @@ Inside `librungvx.so`, five runtime adaptations accommodate Android kernel and S
 
 ## 3. Verification and Capability Probing
 
-`.github/workflows/android.yml` executes `scripts/android/emulator-smoke.sh` on an x86-64 Android 16 KVM emulator. It runs `tools/androidprobe`, unit tests for `systrap`, `hostfs`, and `ext4lite`, offline `e2e/`, and `gvx-sample.apk` via `adb shell am start-foreground-service`. Physical ARM64 hosts verify `arm64` emulator behavior manually because hosted runners lack nested ARM64 virtualization.
+`.github/workflows/android.yml` executes `scripts/android/emulator-smoke.sh` on an x86-64 Android 16 KVM emulator. It runs `tools/androidprobe`, unit tests for `systrap`, `hostfs`, and `ext4lite`, offline `e2e/`, and `gvx-sample.apk` via `adb shell am start-foreground-service`. Hosted runners lack nested ARM64 virtualization, so the `test android/arm64 on linux/arm64` job of `.github/workflows/ci.yml` runs the `android/arm64` binaries on a Linux arm64 runner instead. `/system/bin/linker64` points to the glibc loader there, and `GLIBC_TUNABLES=glibc.pthread.rseq=0` keeps that loader from registering an rseq area, which a systrap stub forked from a thread that has one would not survive. The job runs `tools/androidprobe`, the tests of the packages with Android code, and offline `e2e/` as a user other than root. It has no Android kernel, SELinux policy, or app seccomp filter, so physical ARM64 devices still verify those.
 
 ---
 

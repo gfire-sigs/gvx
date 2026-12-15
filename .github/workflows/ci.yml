@@ -12,10 +12,10 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Run one job family: all, build, repro, dind, snapshot, linux, darwin, or windows"
+        description: "Run one job family: all, build, repro, dind, snapshot, linux, android, darwin, or windows"
         type: choice
         default: all
-        options: [all, build, repro, dind, snapshot, linux, darwin, windows]
+        options: [all, build, repro, dind, snapshot, linux, android, darwin, windows]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -368,6 +368,69 @@ jobs:
           ./rungvx-cgo run -platform=kvm -net=none -workspace=workspace-kvm-cgo -bin=smoke.elf > smoke.out 2> smoke.err || { cat smoke.out smoke.err; exit 1; }
           cat smoke.out
           grep -q gvx-smoke-ok smoke.out
+
+  # The emulator of android.yml is x86_64. Google ships no Linux arm64 emulator,
+  # and the arm64 emulator of macOS needs Hypervisor.framework, which the hosted
+  # macOS runner lacks. So this job is the only one that runs arm64 Android
+  # code. Go links an android/arm64 binary as a PIE whose interpreter is
+  # /system/bin/linker64, and on the Linux runner the glibc loader stands in for
+  # it. That loader registers an rseq area for the main thread, and a systrap
+  # stub forked from a thread with one dies, which hangs the Sentry.
+  # GLIBC_TUNABLES turns the registration off, and every process that the job
+  # starts inherits it. go test runs the android/arm64 test binaries directly,
+  # and the e2e suite builds rungvx with the GOOS it inherits, so the guests run
+  # under an android/arm64 Sentry.
+  android-arm64:
+    name: test android/arm64 on linux/arm64
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'android'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      GOOS: android
+      GOARCH: arm64
+      CGO_ENABLED: "0"
+      GLIBC_TUNABLES: glibc.pthread.rseq=0
+      GVX_E2E_OFFLINE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Point /system/bin/linker64 at the glibc loader
+        run: |
+          sudo mkdir -p /system/bin
+          sudo ln -sf /lib/ld-linux-aarch64.so.1 /system/bin/linker64
+          # On Android, os.TempDir defaults to /data/local/tmp.
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Run the Android probe
+        run: |
+          go build -o "$RUNNER_TEMP/androidprobe" ./tools/androidprobe
+          out=$("$RUNNER_TEMP/androidprobe" report 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -q ' FAIL ' <<< "$out" || ! grep -q '^mmap_min_addr ' <<< "$out"; then
+            exit 1
+          fi
+      # The packages are those with Android branches or files, plus ext4lite,
+      # which the emulator smoke test also runs. The job runs as a user other
+      # than root, as an app does. Skipped tests, until fixed:
+      # - TestPermHostModesSanitizationAndOwnership: on Android, hostfs changes
+      #   a mode with open and fchmod, and an owner cannot open a file of mode
+      #   0000 to restore its mode.
+      # - TestValidateMountsDevice: hostlockdown refuses device mounts on
+      #   Android, and the test expects it to accept them.
+      # - TestMultiProcessConcurrentHostlockdownGitWorktree: the test requires
+      #   UnboundFileOpenBlocked, which Android lockdown does not set.
+      # - TestConfigNormalizeRejectsInvalid: the test expects Android to accept
+      #   a foreign architecture on systrap, and gvx refuses it as on Linux.
+      - name: Test packages with Android code paths and the end-to-end suite
+        run: |
+          go test -count=1 -timeout 20m \
+            -skip '^(TestPermHostModesSanitizationAndOwnership|TestValidateMountsDevice|TestMultiProcessConcurrentHostlockdownGitWorktree|TestConfigNormalizeRejectsInvalid)$' \
+            ./pkg/abi/linux/ ./pkg/cpuid/ ./pkg/gvx/ ./pkg/gvx/control/ ./pkg/hostarch/ ./pkg/hostlockdown/ ./pkg/rungvx/ ./pkg/syserr/ \
+            ./pkg/sentry/fsimpl/ext4lite/ ./pkg/sentry/fsimpl/hostfs/ ./pkg/sentry/pgalloc/ \
+            ./pkg/sentry/platform/ ./pkg/sentry/platform/systrap/ ./e2e/
 
   darwin-arm64:
     name: test darwin/arm64 (${{ matrix.shard }})
