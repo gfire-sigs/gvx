@@ -71,7 +71,7 @@ function transformMarkdown(relRepoPath, raw) {
       resolved = 'docs/recipes/kubernetes.md';
     }
 
-    if (NON_STAGED_REPO_LINKS.has(resolved)) {
+    if (NON_STAGED_REPO_LINKS.has(resolved) || resolved.startsWith('changelogs/')) {
       return `](${GITHUB_BLOB_BASE}/${resolved}${fragment})`;
     }
 

@@ -211,6 +211,36 @@ jobs:
           echo "::group::build android/arm64"
           GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./...
           echo "::endgroup::"
+          # go build skips test files. Compile, without running, the tests of
+          # every package whose source or test files differ on android/arm64.
+          echo "::group::compile android/arm64 tests"
+          list_fmt='{{.ImportPath}} {{.GoFiles}} {{.SFiles}} {{.EmbedFiles}} {{.TestGoFiles}} {{.XTestGoFiles}} {{.TestEmbedFiles}} {{.XTestEmbedFiles}}'
+          linux_pkgs="$(GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go list -f "$list_fmt" ./... | LC_ALL=C sort)"
+          android_all="$(GOOS=android GOARCH=arm64 CGO_ENABLED=0 go list -f "$list_fmt" ./... | LC_ALL=C sort)"
+          selected="$(LC_ALL=C comm -13 <(printf '%s\n' "$linux_pkgs") <(printf '%s\n' "$android_all") | awk '$0 !~ / \[\] \[\] \[\] \[\]$/ {print $1}')"
+          android_pkgs=()
+          while IFS= read -r pkg; do
+            if [ -n "$pkg" ]; then
+              android_pkgs+=("$pkg")
+            fi
+          done <<< "$selected"
+          if [ "${#android_pkgs[@]}" -eq 0 ]; then
+            echo "error: no android/arm64 test packages discovered" >&2
+            exit 1
+          fi
+          set +e
+          out="$(GOOS=android GOARCH=arm64 CGO_ENABLED=0 go test -exec true -run '^$' "${android_pkgs[@]}" 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          if grep -Fq '[no test files]' <<< "$out"; then
+            echo "error: expected tests in all selected android/arm64 packages" >&2
+            exit 1
+          fi
+          echo "::endgroup::"
 
   linux:
     name: test linux/${{ matrix.arch }} (${{ matrix.shard }})

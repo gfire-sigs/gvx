@@ -416,7 +416,7 @@ func TestProcessConcurrentStarts(t *testing.T) {
 
 func TestProcessUnattachedExpires(t *testing.T) {
 	f := newProcessFixture(t)
-	f.timeout = 2 * time.Second
+	f.timeout = 5 * time.Second
 	record := f.start()
 	lease := holdProcessLease(t, record)
 	awaitProcessExit(t, lease, record)

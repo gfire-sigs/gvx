@@ -647,11 +647,11 @@ An inner `rungvx --backend=systrap` runs inside an outer `rungvx` on Linux `syst
 
 ### 11.2 `rungvx` Inside Docker with Upstream `runsc`
 
-Under upstream `runsc` (`release-20261102.0`, `--platform=kvm` and `--platform=systrap`), `linux/amd64` nested runs succeed with `--backend=systrap -net=none -lockdown=false`. Inner `rungvx` adapts to `runsc`'s fixed-map ordering, zero fault codes, `ARCH_SET_GS` clearing outer patches, and unmapping around sealed outer patch tables. On `linux/arm64`, upstream `runsc` omits `fpsimd_context` from signal frames, causing stub exit code `137`.
+Under upstream `runsc` (`release-20261102.0` through `release-20261207.4`, `--platform=kvm` and `--platform=systrap`), `linux/amd64` nested runs succeed with `--backend=systrap` (passing `--allow-bind-attach` when inner `-v` bind mounts run inside an outer Sentry without Landlock, or `-lockdown=false` when relaxing host lockdown). Inner `rungvx` adapts to `runsc`'s fixed-map ordering, zero fault codes, `ARCH_SET_GS` clearing outer patches, and host-sealed outer `[usertrap]` pages: when stub unmapping detects host-sealed pages overlapping `[0x60000, 0x70000)`, inner `amd64` `systrap` disables `usertrap` syscall patching before the first guest switch (unpatching any restored bare-metal checkpoint sites through Sentry internal mappings), skips host-sealed pages during runtime `Unmap` sweeps, and rejects overlapping sub-block mappings with `EPERM`. On `linux/arm64`, upstream `runsc` omits `fpsimd_context` from signal frames, causing stub exit code `137`.
 
 ### 11.3 Nested Limits
 
-On `amd64`, inner stub processes inherit the outer Sentry's sealed syscall-patching table (`0x60000` to `0x65000`), preventing guest mappings there. Hardware hypervisor backends are unavailable inside an outer guest.
+On `amd64`, inner stub processes inherit the outer `systrap` Sentry's 5-page sealed `[usertrap]` syscall-patching table at a randomized page-aligned offset within `[0x60000, 0x70000)`, preventing guest mappings in those sealed pages. To avoid colliding with the outer table (or panicking on lowest-PMA `munmap` sweeps), inner `rungvx` runs without `usertrap` syscall patching and dispatches syscalls through `SIGSYS` while keeping `vsyscall` emulation and bare-metal-to-nested checkpoint restore working; `GVX_DEBUG_LOG=1` logs a one-time notice (`systrap: host kernel seals pages in [0x60000, 0x70000); disabling usertrap syscall patching`). Hardware hypervisor backends are unavailable inside an outer guest, and inner bind mounts (`-v`) inside an outer Sentry without Landlock require `--allow-bind-attach` (or `-lockdown=false`).
 
 ---
 

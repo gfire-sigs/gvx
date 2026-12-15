@@ -586,8 +586,9 @@ func (c *Cache) ShrinkLocked(size uint64) []*Chunk {
 
 // InvalidateShrink invalidates mappings beyond size and releases dropped chunks.
 func (c *Cache) InvalidateShrink(size uint64, dropped []*Chunk) {
-	pgend, _ := hostarch.PageRoundUp(size)
-	c.Mappings.Invalidate(memmap.MappableRange{Start: pgend, End: math.MaxUint64}, memmap.InvalidateOpts{})
+	if pgend, ok := hostarch.PageRoundUp(size); ok {
+		c.Mappings.Invalidate(memmap.MappableRange{Start: pgend, End: math.MaxUint64}, memmap.InvalidateOpts{})
+	}
 	for _, ch := range dropped {
 		ch.Release()
 	}
@@ -765,7 +766,10 @@ func (c *Cache) Translate(ctx context.Context, required, optional memmap.Mappabl
 	if err := c.backend.CanTranslateLocked(at.Write); err != nil {
 		return nil, &memmap.BusError{Err: err}
 	}
-	pgend, _ := hostarch.PageRoundUp(c.backend.FileSizeLocked())
+	pgend, ok := hostarch.PageRoundUp(c.backend.FileSizeLocked())
+	if !ok {
+		return nil, &memmap.BusError{Err: linuxerr.EFBIG}
+	}
 	var beyondEOF bool
 	if required.End > pgend {
 		if required.Start >= pgend {

@@ -28,7 +28,7 @@ Each `Workspace` caches up to 512 pinned directory handles (retiring after 5 sec
 
 ### 2.2 Mapped Files (`chunkcache`), Name Translation, and Clutter Filtering
 
-Guest `mmap` reads files in 64 KiB chunks via `pkg/sentry/fsimpl/chunkcache`. On macOS `hvf`, chunks live on the Go heap; on `systrap`, `Workspace.SetChunkMemory` backs chunks in the kernel memory file while skipping 1 GiB boundary crossings. `ConfigureMMap` pins the backing handle against concurrent `munmap` races, and `pread` flushes only dirty overlapping chunks.
+Guest `mmap` reads files in 64 KiB chunks via `pkg/sentry/fsimpl/chunkcache`. On 4 KiB Linux `systrap` mounts without `noexec`, read-only and private mappings translate directly to the host file via `fsutil.MmapPreciseFile`. A writable shared mapping switches the file back to `chunkcache`. On macOS `hvf`, chunks live on the Go heap; on `systrap`, `Workspace.SetChunkMemory` backs chunks in the kernel memory file while skipping 1 GiB boundary crossings. `ConfigureMMap` reserves the backing handle against concurrent `munmap` races, and `pread` flushes only dirty overlapping chunks.
 
 `OpenWorkspace` probes host volume capabilities (`WorkspaceCaps`) before lockdown:
 
@@ -101,5 +101,5 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | `inode_*.go`, `openat_*.go`, `openfd_*.go`, `posix_rename_windows.go`, `rename_flags*.go`, `allocate*.go`, `punch_windows.go` | OS-specific handle-scoped open, rename (`RENAME_EXCHANGE`, `RENAME_WHITEOUT`), `fallocate`, hole punch. |
 | `codec.go`, `clutter.go`, `names.go`, `caps*.go`, `single_file*.go`, `symlink_rules.go`, `symlink_demote.go`, `perm_mode.go` | Volume probing, `~gvx~` name codec, clutter hiding, single-file bind mode, symlink containment, and `PermHost` mode. |
 | `meta_*.go`, `metastore*.go`, `durability.go`, `orphans.go`, `unlinked.go` | Format v4 identity-keyed `.gvx_meta` journal, v3/JSON upgrade, multi-sandbox locking, collector. |
-| `watcher*.go`, `watchlimit*.go`, `special_node.go`, `xattr*.go`, `regular_file.go`, `save_restore.go` | Lockdown-safe `inotify` bridge, watch budget, special nodes, xattrs, `chunkcache` `mmap`, C/R. |
+| `watcher*.go`, `watchlimit*.go`, `special_node.go`, `xattr*.go`, `regular_file.go`, `direct_mmap.go`, `host_handle_dup_*.go`, `save_restore.go` | Lockdown-safe `inotify` bridge, watch budget, special nodes, xattrs, `chunkcache` and direct read-only `mmap`, C/R. |
 | Tests | `pkg/sentry/fsimpl/hostfs/*_test.go`, `e2e/gate_m4_test.go`, `e2e/filemount_e2e_test.go`, `e2e/mounts_e2e_test.go`, `scripts/pjdfstest`. |

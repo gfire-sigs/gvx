@@ -701,7 +701,7 @@ func TestOverlayMountHostLowerVFSAndLockdown(t *testing.T) {
 			}
 		}
 
-		mf, err := createKernelMemoryFile(0, false)
+		mf, err := createKernelMemoryFile(0, 0, false)
 		if err != nil {
 			t.Fatalf("createKernelMemoryFile: %v", err)
 		}

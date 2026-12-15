@@ -175,7 +175,7 @@ var errRunConsumed = errors.New("gvx: Sandbox.Run already ran and consumed the k
 // createKernelMemoryFile creates the Sentry MemoryFile on an anonymous host
 // backing file. New calls it before the host lockdown because the lockdown
 // denies new host file creation.
-func createKernelMemoryFile(maxLoadBytes uint64, sharedSection bool) (*pgalloc.MemoryFile, error) {
+func createKernelMemoryFile(maxLoadBytes, maxCommittedBytes uint64, sharedSection bool) (*pgalloc.MemoryFile, error) {
 	const memFileName = "gvx-kernel-memory"
 	memFD, err := memutil.CreateMemFD(memFileName, 0)
 	if err != nil {
@@ -188,11 +188,14 @@ func createKernelMemoryFile(maxLoadBytes uint64, sharedSection bool) (*pgalloc.M
 	// A sandbox counts its own memory. The global usage.MemoryAccounting sums
 	// every kernel of the process, and the memory cgroup IDs of two kernels
 	// overlap.
-	mf, err := pgalloc.NewMemoryFile(memFile, pgalloc.MemoryFileOpts{
-		Accounting:    usage.NewMemoryLocked(),
-		MaxLoadBytes:  maxLoadBytes,
-		SharedSection: sharedSection,
-	})
+	opts := pgalloc.MemoryFileOpts{
+		Accounting:        usage.NewMemoryLocked(),
+		MaxLoadBytes:      maxLoadBytes,
+		MaxCommittedBytes: maxCommittedBytes,
+		SharedSection:     sharedSection,
+	}
+	configureMemoryFileHugepages(&opts)
+	mf, err := pgalloc.NewMemoryFile(memFile, opts)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("gvx: init pgalloc.MemoryFile: %w", err), memFile.Close())
 	}
@@ -927,7 +930,14 @@ func (s *Sandbox) collectKernelExitStatus(ctx context.Context, k *kernel.Kernel,
 		}
 	}
 	if ws.Signaled() {
-		return 128 + int(ws.TerminationSignal()), nil
+		sig := ws.TerminationSignal()
+		switch sig {
+		case linux.SIGSEGV, linux.SIGILL, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGSYS, linux.SIGTRAP:
+			log.Warningf("gvx: init process terminated by signal %d", sig)
+		default:
+			log.Infof("gvx: init process terminated by signal %d", sig)
+		}
+		return 128 + int(sig), nil
 	}
 	return int(ws.ExitStatus()), nil
 }

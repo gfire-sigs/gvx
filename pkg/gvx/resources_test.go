@@ -17,6 +17,7 @@ package gvx
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,6 +109,7 @@ func TestParseCPUs(t *testing.T) {
 		{"0.001", 4, 1},
 		{"4", 4, 4000},
 		{"0", 4, 0},
+		{"1", math.MaxInt, 1000},
 	} {
 		got, err := ParseCPUs(tc.in, tc.host)
 		if err != nil || got != tc.want {
@@ -117,7 +119,13 @@ func TestParseCPUs(t *testing.T) {
 	for _, tc := range []struct {
 		in   string
 		host int
-	}{{"", 4}, {"x", 4}, {"-1", 4}, {"4.001", 4}, {"0.0004", 4}, {"nan", 4}} {
+	}{
+		{"", 4}, {"x", 4}, {"-1", 4}, {"-0", 4}, {"-0.0", 4},
+		{"4.001", 4}, {"0.0004", 4}, {"0.0005", 4}, {"nan", 4},
+		{"1e17", 4}, {"1e308", 4}, {"1", 0}, {"1", -1},
+		{"1e16", math.MaxInt},
+		{"9223372036854776", math.MaxInt64 / 1000},
+	} {
 		if got, err := ParseCPUs(tc.in, tc.host); !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("ParseCPUs(%q, %d) = (%d, %v), want an ErrInvalidConfig error", tc.in, tc.host, got, err)
 		}

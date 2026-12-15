@@ -78,3 +78,42 @@ func TestE2ENestedRungvxInRungvx(t *testing.T) {
 		t.Fatalf("nested run = (%d, %q), want (0, output with nested-ok)\nstderr=%s", code, stdout, stderr)
 	}
 }
+
+// TestE2ENestedRungvxPatchableSyscall runs a guest binary that repeatedly
+// invokes a patchable 5-byte amd64 syscall (0xb8 <sysno>; syscall) and unmaps
+// a low anonymous page inside nested systrap. Without disabling usertrap and
+// skipping host-sealed pages in subprocess.Unmap, the inner Sentry collides
+// with the outer sealed [usertrap] table in [0x60000, 0x70000) or panics on
+// lowest-PMA munmap.
+func TestE2ENestedRungvxPatchableSyscall(t *testing.T) {
+	systraptest.Require(t)
+	inner := staticRungvx(t)
+
+	probeData, err := testelf.BuildPatchableSyscallProbeELF64(runtime.GOARCH, "patch-ok\n")
+	if err != nil {
+		t.Fatalf("BuildPatchableSyscallProbeELF64 failed: %v", err)
+	}
+	probe := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(probe, probeData, 0o755); err != nil {
+		t.Fatalf("write probe binary: %v", err)
+	}
+
+	outer := toolPath(t, rungvxPkg)
+	// On amd64, each nested run randomizes both the outer sealed [usertrap]
+	// placement and inner address space; 8 runs reduce an accidental
+	// non-overlap to (42/121)^8 ~= 0.02% without needing a Go toolchain in
+	// prebuilt environments such as Android.
+	runs := 1
+	if runtime.GOARCH == "amd64" {
+		runs = 8
+	}
+	for i := range runs {
+		stdout, stderr, code := runTool(t, outer,
+			"run", "-platform=systrap", "-v", probe+":/probe:ro", "-bin", inner,
+			"--", "run", "-platform=systrap", "-bin", "/probe")
+		if code != 0 || !strings.Contains(stdout, "patch-ok") {
+			t.Fatalf("nested patchable syscall run %d/%d = (%d, %q), want (0, output with patch-ok)\nstderr=%s",
+				i+1, runs, code, stdout, stderr)
+		}
+	}
+}

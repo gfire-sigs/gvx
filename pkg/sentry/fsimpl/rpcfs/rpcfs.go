@@ -115,16 +115,22 @@ type Client interface {
 	Close() error
 }
 
-// doRPC acquires the active rpcfs client (blocking while quiesced for save)
-// and bridges Sentry task interruption (signals, SIGKILL, Pause) to a
-// cancelable Go context for remote filesystem RPCs. For a SideEffectTracker
-// caller that already recorded a side effect, a soft interruption does not end
-// the wait (see waitRPC).
+// doRPC acquires the active rpcfs client and bridges task interruption to a
+// cancelable Go context. For a marked SideEffectTracker, soft interruption
+// does not end the wait.
 func doRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) (T, error)) (T, error) {
+	var zero T
+	tracker, tracked := ctx.(SideEffectTracker)
+	if tracked && isAbandoned(tracker) {
+		return zero, linuxerr.ERESTARTSYS
+	}
 	c, release, err := fs.acquireClient(ctx)
 	if err != nil {
-		var zero T
 		return zero, err
+	}
+	if tracked && (isAbandoned(tracker) || (!tracker.HasSideEffect() && ctx.Interrupted())) {
+		release()
+		return zero, linuxerr.ERESTARTSYS
 	}
 	return runRPC(ctx, c, release, fn)
 }
@@ -151,48 +157,48 @@ func runRPC[T any](ctx context.Context, c Client, release func(), fn func(goCont
 	return val, callErr
 }
 
-func doRPCErr(ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) error) error {
-	_, err := doRPC(ctx, fs, func(c goContext.Context, cli Client) (struct{}, error) {
-		return struct{}{}, fn(c, cli)
-	})
-	return err
-}
-
-// SideEffectTracker is implemented by caller contexts that separate a soft
-// interruption from cancellation. The io_uring worker context implements it: a
-// checkpoint quiesce interrupts it softly, and request cancellation closes
-// Abandoned.
+// SideEffectTracker separates a soft interruption from cancellation. An
+// io_uring worker context implements it. Checkpoint quiesce interrupts it
+// softly, and cancellation closes Abandoned.
 //
-// For a caller that implements it, rpcfs obeys this contract: an operation
-// calls MarkSideEffect before it sends its first mutating RPC, sends no
-// mutating RPC after a soft interruption unless the operation already made a
-// mark, and returns an interruption error after a mark only when Abandoned
-// closes. A soft interruption therefore never splits an operation that
-// started to change remote state. An unmarked interruption error proves that
-// the operation changed nothing.
+// For a tracked caller, rpcfs calls MarkSideEffect before its first mutating
+// RPC. It sends no first mutating RPC after a soft interruption. After a mark,
+// it returns an interruption error only when Abandoned closes. An unmarked
+// interruption error proves the operation changed no remote state.
 type SideEffectTracker interface {
-	// MarkSideEffect records that the caller started an RPC whose effect the
-	// remote peer can apply, so a later interruption error does not prove
-	// that the operation had no side effect.
+	// MarkSideEffect records that rpcfs started a mutating RPC. A later
+	// interruption error no longer proves zero side effects.
 	MarkSideEffect()
 	// HasSideEffect reports whether the current operation called
 	// MarkSideEffect.
 	HasSideEffect() bool
 	// Abandoned returns a channel that closes when the caller discards the
-	// result of the current operation.
+	// operation result.
 	Abandoned() <-chan struct{}
 }
 
-// ReportsSideEffects implements iouring.SideEffectReporter: rpcfs keeps the
-// SideEffectTracker contract for every operation, and it changes no
-// guest-visible state before the first mark.
+// ReportsSideEffects implements iouring.SideEffectReporter. rpcfs obeys
+// SideEffectTracker and changes no guest-visible state before the first mark.
 func (*filesystem) ReportsSideEffects() bool { return true }
 
-// waitRPC blocks until ch closes or ctx is interrupted. It maps an
-// interruption to ERESTARTSYS (or EINTR for a non-restartable interruption).
-// For a SideEffectTracker caller that already recorded a side effect, it keeps
-// waiting through a soft interruption until ch or Abandoned closes.
+func isAbandoned(tracker SideEffectTracker) bool {
+	select {
+	case <-tracker.Abandoned():
+		return true
+	default:
+		return false
+	}
+}
+
+// waitRPC blocks until ch closes or ctx is interrupted. It maps interruption
+// to ERESTARTSYS or EINTR. A marked SideEffectTracker keeps waiting through
+// soft interruption until ch or Abandoned closes.
 func waitRPC(ctx context.Context, ch <-chan struct{}) error {
+	select {
+	case <-ch:
+		return nil
+	default:
+	}
 	err := ctx.Block(ch)
 	if err == nil {
 		return nil
@@ -210,23 +216,27 @@ func waitRPC(ctx context.Context, ch <-chan struct{}) error {
 	return linuxerr.EINTR
 }
 
-// doMutatingRPC runs an RPC that changes remote state. For a caller context
-// that implements SideEffectTracker, it obeys the Linux restart contract: it
-// returns an interruption error only when the peer received nothing from this
-// operation, or when the caller abandons it. It sends no first mutating RPC
-// after a soft interruption, marks the side effect before the send, and waits
-// for the reply of a sent request until the reply arrives or the caller
-// abandons the operation. Other contexts (guest tasks) keep the doRPC
-// behavior.
+// doMutatingRPC runs an RPC that changes remote state. For a
+// SideEffectTracker, it refuses before the first mark on soft interruption and
+// refuses any new RPC after Abandoned closes. Before sending, it calls
+// MarkSideEffect and waits for the reply until completion or abandonment.
+// Other contexts use doRPC.
 func doMutatingRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) (T, error)) (T, error) {
 	tracker, ok := ctx.(SideEffectTracker)
 	if !ok {
 		return doRPC(ctx, fs, fn)
 	}
 	var zero T
+	if isAbandoned(tracker) {
+		return zero, linuxerr.ERESTARTSYS
+	}
 	c, release, err := fs.acquireClient(ctx)
 	if err != nil {
 		return zero, err
+	}
+	if isAbandoned(tracker) {
+		release()
+		return zero, linuxerr.ERESTARTSYS
 	}
 	if !tracker.HasSideEffect() && ctx.Interrupted() {
 		release()
@@ -393,12 +403,13 @@ func (fs *filesystem) acquireClient(ctx context.Context) (Client, func(), error)
 		}
 		ch := fs.quiesceCh
 		fs.clientMu.Unlock()
-		// A marked io_uring worker keeps waiting here through a soft
-		// interruption. That cannot deadlock a checkpoint, because the
-		// io_uring quiesce runs before the rpcfs quiesce and has a
-		// deadline (C-8 in pkg/sentry/iouring/save.go).
-		if err := waitRPC(ctx, ch); err != nil {
-			return nil, nil, err
+		// Wait for quiesce to end or ctx to interrupt. No RPC has been sent
+		// yet, so honoring ctx.Block avoids deadlocking rpcfs.QuiesceForSave.
+		if err := ctx.Block(ch); err != nil {
+			if errors.Is(err, linuxerr.ErrInterrupted) {
+				return nil, nil, linuxerr.ERESTARTSYS
+			}
+			return nil, nil, linuxerr.EINTR
 		}
 	}
 }
@@ -2049,15 +2060,18 @@ func (fd *regularFD) PWrite(ctx context.Context, src usermem.IOSequence, offset 
 	maxChunk := fd.dentry.fs.maxChunkSize()
 	var total int64
 	buf := make([]byte, min(want, maxChunk))
-	_, tracked := ctx.(SideEffectTracker)
+	tracker, tracked := ctx.(SideEffectTracker)
 	for total < want {
 		// A tracked caller completes an interrupted write with the count
 		// the peer confirmed instead of sending the next chunk.
-		if tracked && total > 0 && ctx.Interrupted() {
+		if tracked && total > 0 && (ctx.Interrupted() || isAbandoned(tracker)) {
 			return total, nil
 		}
 		step := int(min(want-total, int64(len(buf))))
 		copied, copyErr := src.DropFirst64(total).CopyIn(ctx, buf[:step])
+		if tracked && total > 0 && (ctx.Interrupted() || isAbandoned(tracker)) {
+			return total, nil
+		}
 		if copied == 0 {
 			return total, copyErr
 		}

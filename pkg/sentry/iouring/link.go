@@ -1872,6 +1872,12 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		req.finishFromIssuingCollect(ctx, failRes, q)
 		return
 	}
+	// Close the race with onTaskExit: if the owner exited after line 1852 and
+	// before resolveRequestFile set req.trackInflight under r.mu, cancel now.
+	if req.cancelled.Load() != 0 || (req.trackInflight && req.ownerTaskCtx.isExited()) {
+		req.finishFromIssuingCollect(ctx, req.canceledResult(ctx, true), q)
+		return
+	}
 
 	var issueCtx context.Context
 	if ownerTask != nil {

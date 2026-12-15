@@ -372,6 +372,9 @@ func (s *Sandbox) validateCheckpointManifest(m CheckpointManifest) error {
 	if err := validateManifestMountsPreflight(m); err != nil {
 		return err
 	}
+	if len(m.LayerDigests) > maxManifestLayers {
+		return fmt.Errorf("%w: manifest lists %d layers, above limit %d", ErrCheckpointManifest, len(m.LayerDigests), maxManifestLayers)
+	}
 	if m.GOOS != runtime.GOOS {
 		return fmt.Errorf("%w: host OS mismatch: bundle has %q, current host is %q", ErrCheckpointManifest, m.GOOS, runtime.GOOS)
 	}
@@ -533,9 +536,16 @@ func (s *Sandbox) hasLayerSource() bool {
 	return len(s.cfg.OCILayerTars) > 0 || s.cfg.OCIImage != "" || len(s.cfg.ELFBytes) > 0 || s.cfg.BinaryPath != ""
 }
 
+// maxManifestLayers bounds the number of OCI layer digests Restore opens
+// before applying host lockdown.
+const maxManifestLayers = 256
+
 func (s *Sandbox) openManifestLayers(digests []string) (err error) {
 	if len(digests) == 0 {
 		return nil
+	}
+	if len(digests) > maxManifestLayers {
+		return fmt.Errorf("%w: manifest lists %d layers, above limit %d", ErrCheckpointManifest, len(digests), maxManifestLayers)
 	}
 	cache, err := s.layerCache()
 	if err != nil {
@@ -653,6 +663,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	}
 	if err := validateManifestIOUring(manifest, cfg.IOUring.Enabled); err != nil {
 		return nil, err
+	}
+	if len(manifest.LayerDigests) > maxManifestLayers {
+		return nil, fmt.Errorf("%w: manifest lists %d layers, above limit %d", ErrCheckpointManifest, len(manifest.LayerDigests), maxManifestLayers)
 	}
 	allowUnconfined := cfg.AllowUnconfinedSystrap || os.Getenv("GVX_ALLOW_NO_HYPERVISOR") == "1"
 	if cfg.Platform, err = restorePlatform(runtime.GOOS, cfg.Platform, manifest.Platform, allowUnconfined); err != nil {
@@ -773,7 +786,7 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 
 	hostRAM, _ := hostMemory()
 	restoreLimit, _ := effectiveMemoryLimit(sb.cfg.Resources.MemoryBytes, hostRAM, sb.cfg.Tuning)
-	mf, err := createKernelMemoryFile(restoreFileLimit(restoreLimit, manifest.MemoryLimitBytes), sb.platName == "systrap")
+	mf, err := createKernelMemoryFile(restoreFileLimit(restoreLimit, manifest.MemoryLimitBytes), restoreLimit, sb.platName == "systrap")
 	if err != nil {
 		return cleanup(err)
 	}
@@ -789,6 +802,7 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	}
 
 	if !cfg.DisableHostLockdown {
+		warmHostTHP()
 		if cfg.AllowBindAttach {
 			hostfs.WarmWatchLimit()
 		}
@@ -808,10 +822,6 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		AllowSUID: sb.cfg.AllowSUID,
 	}
 	k.SetMemoryFile(mf)
-	if sb.cfg.Resources.MemoryBytes > 0 {
-		k.SetReportedMemory(reportedMemory(sb.cfg.Resources.MemoryBytes, hostRAM))
-	}
-	_ = k.SetKernelLogBufLen(int(sb.cfg.Tuning.Size(tuning.KernelLogBufLen)))
 
 	loadCtx := k.SupervisorContext()
 	erofsCtx, err := sb.WithRestoreEROFSFDMap(loadCtx)
@@ -969,6 +979,14 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		}
 		return cleanup(fmt.Errorf("%w: restore IOUring.Enabled (%v) disagrees with checkpointed kernel (%v)", ErrInvalidConfig, sb.cfg.IOUring.Enabled, k.IOUringEnabled))
 	}
+
+	k.AllowSUID = sb.cfg.AllowSUID
+	if sb.cfg.Resources.MemoryBytes > 0 {
+		k.SetReportedMemory(reportedMemory(sb.cfg.Resources.MemoryBytes, hostRAM))
+	} else {
+		k.SetReportedMemory(0)
+	}
+	k.ResizeKernelLogBufLen(int(sb.cfg.Tuning.Size(tuning.KernelLogBufLen)))
 
 	k.IncCheckpointGenOnRestore()
 	sb.restoredKernel = k

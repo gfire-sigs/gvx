@@ -97,3 +97,39 @@ func TestBuildGuestHTTPServerELF64AtDrainSequence(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPatchableSyscallProbeELF64(t *testing.T) {
+	for _, tc := range []struct {
+		arch    string
+		machine elf.Machine
+	}{
+		{"amd64", elf.EM_X86_64},
+		{"arm64", elf.EM_AARCH64},
+	} {
+		t.Run(tc.arch, func(t *testing.T) {
+			const msg = "patch-ok\n"
+			img, err := BuildPatchableSyscallProbeELF64(tc.arch, msg)
+			if err != nil {
+				t.Fatalf("BuildPatchableSyscallProbeELF64(%s): %v", tc.arch, err)
+			}
+			f, err := elf.NewFile(bytes.NewReader(img))
+			if err != nil {
+				t.Fatalf("parse ELF(%s): %v", tc.arch, err)
+			}
+			if f.Type != elf.ET_DYN || f.Machine != tc.machine || f.Entry != 0x100 {
+				t.Fatalf("ELF(%s) type=%v machine=%v entry=%#x", tc.arch, f.Type, f.Machine, f.Entry)
+			}
+			if !bytes.HasPrefix(img[0x200:], []byte(msg)) {
+				t.Fatalf("ELF(%s) missing payload %q at 0x200", tc.arch, msg)
+			}
+			if tc.arch == "amd64" {
+				// Must contain the exact 5-byte mov $39, %eax; syscall sequence
+				// that systrap usertrap patches on amd64.
+				patchableGetpid := []byte{0xb8, 39, 0, 0, 0, 0x0f, 0x05}
+				if !bytes.Contains(img[0x100:0x200], patchableGetpid) {
+					t.Fatalf("amd64 probe missing 5-byte patchable SYS_getpid sequence")
+				}
+			}
+		})
+	}
+}

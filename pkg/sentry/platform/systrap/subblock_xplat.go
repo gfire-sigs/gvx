@@ -668,6 +668,11 @@ func (l *subBlockLayer) mapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	if va%uintptr(hostarch.PageSize) != 0 || end%uintptr(hostarch.PageSize) != 0 || off%uint64(hostarch.PageSize) != 0 || va >= end {
 		return fmt.Errorf("map [%#x, %#x) from offset %#x: the range is not aligned to guest pages", va, end, off)
 	}
+	blockStart := subBlockBase(va)
+	blockEnd := (end + subBlockSize - 1) &^ (subBlockSize - 1)
+	if blockEnd >= blockStart && sealedHolesOverlap(blockStart, blockEnd) {
+		return unix.EPERM
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	defer l.updatePendingLocked()

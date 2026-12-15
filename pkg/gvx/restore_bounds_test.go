@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,11 +65,14 @@ func TestRestoreFileLimit(t *testing.T) {
 		restoreLimit, saved uint64
 		want                uint64
 	}{
-		{"restore limit only", 4 * gib, 0, 9 * gib},
-		{"saved limit only, an old bundle has none", 0, 16 * gib, 33 * gib},
-		{"the larger saved limit wins over a smaller restore host", 4 * gib, 64 * gib, 129 * gib},
-		{"the larger restore limit wins", 64 * gib, 4 * gib, 129 * gib},
+		{"small limit fits small and huge chunks", 256 << 20, 0, 2*gib + 512<<20},
+		{"restore limit only", 4 * gib, 0, 10 * gib},
+		{"saved limit only, an old bundle has none", 0, 16 * gib, 34 * gib},
+		{"the larger saved limit wins over a smaller restore host", 4 * gib, 64 * gib, 130 * gib},
+		{"the larger restore limit wins", 64 * gib, 4 * gib, 130 * gib},
 		{"nothing known", 0, 0, 0},
+		{"wraparound boundary saturates instead of zero", 4 * gib, 0x7fffffffc0000000, math.MaxUint64},
+		{"max uint64 saturates", math.MaxUint64, 0, math.MaxUint64},
 	} {
 		if got := restoreFileLimit(tc.restoreLimit, tc.saved); got != tc.want {
 			t.Errorf("%s: restoreFileLimit(%d, %d) = %d, want %d", tc.name, tc.restoreLimit, tc.saved, got, tc.want)
@@ -80,5 +84,14 @@ func TestManifestWithoutMemoryLimitMeansUnknown(t *testing.T) {
 	var old CheckpointManifest
 	if err := json.Unmarshal([]byte(`{"version":1}`), &old); err != nil || old.MemoryLimitBytes != 0 {
 		t.Fatalf("a manifest without memory_limit_bytes = (%+v, %v), want a zero limit", old, err)
+	}
+}
+
+func TestOpenManifestLayersRejectsExcessLayers(t *testing.T) {
+	sb := &Sandbox{}
+	digests := make([]string, maxManifestLayers+1)
+	err := sb.openManifestLayers(digests)
+	if !errors.Is(err, ErrCheckpointManifest) || !strings.Contains(err.Error(), "above limit") {
+		t.Fatalf("openManifestLayers(%d) = %v, want ErrCheckpointManifest limit error", len(digests), err)
 	}
 }

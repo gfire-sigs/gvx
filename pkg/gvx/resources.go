@@ -82,17 +82,25 @@ func ParseMemory(s string) (int64, error) {
 func ParseCPUs(s string, hostCPUs int) (int64, error) {
 	raw := strings.TrimSpace(s)
 	f, err := strconv.ParseFloat(raw, 64)
-	if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+	if err != nil || f < 0 || math.Signbit(f) || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, fmt.Errorf("%w: invalid CPU quota %q", ErrInvalidConfig, s)
 	}
-	millis := int64(math.Round(f * 1000))
-	if millis == 0 {
-		if f > 0 {
-			return 0, fmt.Errorf("%w: CPU quota %q is below 0.001", ErrInvalidConfig, s)
-		}
+	if f == 0 {
 		return 0, nil
 	}
-	if millis > int64(hostCPUs)*1000 {
+	if f < 0.001 {
+		return 0, fmt.Errorf("%w: CPU quota %q is below 0.001", ErrInvalidConfig, s)
+	}
+	if hostCPUs <= 0 {
+		return 0, fmt.Errorf("%w: CPU quota %q exceeds the %d CPUs of the host", ErrInvalidConfig, s, hostCPUs)
+	}
+	maxMillis := min(int64(hostCPUs), math.MaxInt64/1000) * 1000
+	rounded := math.Round(f * 1000)
+	if rounded >= float64(math.MaxInt64) || rounded > float64(maxMillis) {
+		return 0, fmt.Errorf("%w: CPU quota %q exceeds the %d CPUs of the host", ErrInvalidConfig, s, hostCPUs)
+	}
+	millis := int64(rounded)
+	if millis <= 0 || millis > maxMillis {
 		return 0, fmt.Errorf("%w: CPU quota %q exceeds the %d CPUs of the host", ErrInvalidConfig, s, hostCPUs)
 	}
 	return millis, nil
