@@ -2,6 +2,22 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.41.10012026120704] - 2026-12-15
+
+This patch release fixes nested `systrap` crashes and hangs on `linux/amd64` when an outer gVisor or `rungvx` Sentry seals pages in the `[usertrap]` address window, hardens `usertrap` mapping failure handling, and improves fatal-signal exit diagnostics. Existing `v0.41.x` checkpoint archives remain compatible.
+
+### Systrap and Nested Execution
+
+- **Host-sealed `[usertrap]` handling in nested `systrap` (`pkg/sentry/platform/systrap`, `pkg/sentry/platform/systrap/usertrap`)** (#537):
+  - Tracks discovered host-sealed pages via a lock-free copy-on-write snapshot (`sealedHolesSnapshot`) so non-nested hosts and nested unmaps outside sealed spans incur zero mutex or heap overhead.
+  - Routes `subprocess.Unmap` and `subprocessBlockHost.unmapRange` through `unmapRange`/`unmapRangeErr` (with a lazy `EPERM` fallback) so lowest-PMA `munmap` sweeps and `MMap` rollbacks skip host-sealed pages instead of panicking.
+  - Disables `usertrap` syscall patching before the first guest switch on `amd64` when the host seals pages overlapping `[0x60000, 0x70000)`, running `UnpatchSyscalls` via Sentry internal mappings so bare-metal checkpoints restored into nested `systrap` cleanly revert patched `.text` sites without touching stub `MapFile`.
+  - Rejects `subBlockLayer.mapFile` ranges overlapping host-sealed blocks with `EPERM` before mutating block state or allocating composite pages.
+  - Makes `loadUsertrap` fail closed with `PlatformEffectPopulate` and `RequirePlatformEffect: true`, disabling patching on failure to prevent retry spam and guest code corruption.
+- **Diagnostics and regression tests (`pkg/gvx`, `internal/testelf`, `e2e/`)** (#537):
+  - Logs fatal PID 1 signal exits in `collectKernelExitStatus` (`Warningf` for crash signals, `Infof` for normal termination signals).
+  - Adds unit tests for sealed-hole snapshots, concurrent nested disable, sub-block overlap rejection, fail-closed `loadUsertrap`, and restored table unpatching, plus a deterministic nested patchable-syscall and low-`munmap` E2E test (`TestE2ENestedRungvxPatchableSyscall`).
+
 ## [v0.41.10002026120704] - 2026-12-14
 
 This minor release adds Linux read-only direct file mapping in `hostfs`, host transparent huge pages for the Sentry memory file, and the pure-Go `io_uring` engine. It also hardens `hostfs`, `pgalloc`, checkpoint restore, and resource bounds. Existing `v0.40.x` checkpoint archives remain compatible.
