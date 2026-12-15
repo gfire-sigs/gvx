@@ -429,10 +429,6 @@ func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio us
 		tagBuf  [8]byte
 	)
 	for i := range nr {
-		if ctx != nil && ctx.Interrupted() {
-			loopErr = linuxerr.EINTR
-			break
-		}
 		fd := int32(-1)
 		if dataAddr != 0 {
 			entryAddr, ok := elemAddr(dataAddr, i, 4)
@@ -543,10 +539,6 @@ func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio us
 		fdBuf   [4]byte
 	)
 	for i := range nr {
-		if ctx != nil && ctx.Interrupted() {
-			loopErr = linuxerr.EINTR
-			break
-		}
 		entryAddr, ok := elemAddr(dataAddr, i, 4)
 		if !ok {
 			loopErr = linuxerr.EFAULT

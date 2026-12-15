@@ -29,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
+	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -1618,4 +1619,58 @@ func TestLinuxParityUpdatedMultishotTimeoutRepeatsWithoutLimit(t *testing.T) {
 		t.Fatal("target.cancel returned false")
 	}
 	waitForCQEs(t, r, g, 1, 2*time.Second)
+}
+
+// interruptedContext reports a pending interrupt, as a task with a pending
+// signal does.
+type interruptedContext struct {
+	context.Context
+}
+
+func (interruptedContext) Interrupted() bool { return true }
+
+// TestLinuxParityFilesUpdateIgnoresPendingSignal verifies that Linux v6.18
+// io_uring/rsrc.c:__io_sqe_files_update has no signal check. A pending signal
+// does not stop IORING_REGISTER_FILES_UPDATE or IORING_OP_FILES_UPDATE, and
+// every entry is applied.
+func TestLinuxParityFilesUpdateIgnoresPendingSignal(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "linux-parity-files-update-signal")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	// newTestEventFD drops its own reference at cleanup; each slot holds one.
+	f1 := newTestEventFD(t, ctx, k.VFS())
+	f1.IncRef()
+	f1.IncRef()
+	if err := r.registry.tryReserveFixedFiles(2); err != nil {
+		t.Fatalf("tryReserveFixedFiles: %v", err)
+	}
+	r.tableMu.Lock()
+	r.files = fileTable{
+		registered: true,
+		slots:      []*rsrcNode{newFileRsrcNode(f1, 0), newFileRsrcNode(f1, 0)},
+		allocStart: 0,
+		allocEnd:   2,
+	}
+	r.tableMu.Unlock()
+	defer r.clearFiles(ctx)
+
+	// Two entries of -1 clear both slots without any file lookup.
+	fds := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	uio := &usermem.BytesIO{Bytes: fds}
+	got, err := r.UpdateFilesFromOp(interruptedContext{ctx}, nil, uio, 0, false, 0, 2)
+	if err != nil || got != 2 {
+		t.Fatalf("UpdateFilesFromOp with a pending signal = (%d, %v), want (2, nil)", got, err)
+	}
+	r.tableMu.Lock()
+	cleared := r.files.slots[0] == nil && r.files.slots[1] == nil
+	r.tableMu.Unlock()
+	if !cleared {
+		t.Error("slots still hold files after the update")
+	}
 }
