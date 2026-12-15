@@ -5288,3 +5288,34 @@ func TestIOUringCancelAllReturnsTrueCountAcrossFutexWaitidAndWorker(t *testing.T
 	})
 	_ = childPctx
 }
+
+// TestIOUringRegisterChecksOpcodeBeforeFD verifies the order of the checks in
+// Linux v6.18 io_uring/register.c:io_uring_register. An opcode at or above
+// IORING_REGISTER_LAST returns EINVAL before the fd is looked up, and every
+// fd == -1 call goes to io_uring_register_blind, which returns EINVAL for an
+// opcode other than SEND_MSG_RING or QUERY.
+func TestIOUringRegisterChecksOpcodeBeforeFD(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-register-order")
+	h.run(t, func(task *kernel.Task) error {
+		cases := []struct {
+			name string
+			fd   int32
+			op   uint32
+		}{
+			{"unknown opcode on a bad fd", 9999, linux.IORING_REGISTER_LAST},
+			{"unknown opcode on fd -1", -1, linux.IORING_REGISTER_LAST + 1},
+			{"ring opcode on fd -1", -1, linux.IORING_REGISTER_PROBE},
+			{"ring opcode on fd -1 with USE_REGISTERED_RING", -1, linux.IORING_REGISTER_PROBE | linux.IORING_REGISTER_USE_REGISTERED_RING},
+			{"unimplemented QUERY on fd -1", -1, linux.IORING_REGISTER_QUERY},
+		}
+		for _, c := range cases {
+			_, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+				{Value: uintptr(c.fd)}, {Value: uintptr(c.op)}, {Value: 0}, {Value: 0},
+			})
+			if !linuxerr.Equals(linuxerr.EINVAL, err) {
+				return fmt.Errorf("%s: io_uring_register(%d, %#x) err = %w, want EINVAL", c.name, c.fd, c.op, err)
+			}
+		}
+		return nil
+	})
+}

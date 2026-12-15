@@ -904,7 +904,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	// non-interruptible host call (C-2).
 	// A Pause already quiesced io_uring and keeps it quiesced until Unpause.
 	ioUringQuiescedHere := false
-	if !ioUringPaused {
+	if k.IOUringEnabled && !ioUringPaused {
 		if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
 			if errors.Is(err, iouring.ErrBusy) {
 				return ErrCheckpointIOUringBusy
@@ -1281,7 +1281,7 @@ func (s *Sandbox) checkpointStreamRun(
 	// Phase 1 of two-phase io_uring quiesce runs before Kernel.Pause (C-2).
 	// A Pause already quiesced io_uring and keeps it quiesced until Unpause.
 	ioUringQuiescedHere := false
-	if !ioUringPaused {
+	if k.IOUringEnabled && !ioUringPaused {
 		if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
 			if errors.Is(err, iouring.ErrBusy) {
 				return ErrCheckpointIOUringBusy

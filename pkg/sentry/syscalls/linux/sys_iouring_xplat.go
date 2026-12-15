@@ -221,14 +221,14 @@ func ioUringRegisterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments)
 	useRegistered := op&linux.IORING_REGISTER_USE_REGISTERED_RING != 0
 	op &^= linux.IORING_REGISTER_USE_REGISTERED_RING
 
-	// Linux io_uring/register.c:io_uring_register_blind dispatches
-	// IORING_REGISTER_SEND_MSG_RING without a source ring descriptor (fd == -1).
-	if fd == -1 && !useRegistered && op == linux.IORING_REGISTER_SEND_MSG_RING {
-		ret, err := iouring.RegisterSendMsgRing(t, arg, nrArgs)
-		if err != nil {
-			return 0, nil, err
-		}
-		return uintptr(ret), nil, nil
+	// Linux v6.18 io_uring/register.c:io_uring_register rejects an unknown
+	// opcode before it looks at fd, and sends every fd == -1 call to
+	// io_uring_register_blind whether or not USE_REGISTERED_RING is set.
+	if op >= linux.IORING_REGISTER_LAST {
+		return 0, nil, linuxerr.EINVAL
+	}
+	if fd == -1 {
+		return ioUringRegisterBlind(t, op, arg, nrArgs)
 	}
 
 	var (
@@ -254,6 +254,20 @@ func ioUringRegisterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments)
 	}
 
 	ret, err := ring.Register(t, op, arg, nrArgs)
+	if err != nil {
+		return 0, nil, err
+	}
+	return uintptr(ret), nil, nil
+}
+
+// ioUringRegisterBlind runs a register opcode that takes no ring, as Linux
+// v6.18 io_uring/register.c:io_uring_register_blind does. gvx does not
+// implement IORING_REGISTER_QUERY, so only SEND_MSG_RING succeeds here.
+func ioUringRegisterBlind(t *kernel.Task, op uint32, arg hostarch.Addr, nrArgs uint32) (uintptr, *kernel.SyscallControl, error) {
+	if op != linux.IORING_REGISTER_SEND_MSG_RING {
+		return 0, nil, linuxerr.EINVAL
+	}
+	ret, err := iouring.RegisterSendMsgRing(t, arg, nrArgs)
 	if err != nil {
 		return 0, nil, err
 	}

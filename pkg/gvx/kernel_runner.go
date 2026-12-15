@@ -288,6 +288,13 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 	}
 	defer tk.Destroy()
 	defer cleanupNetLog()
+	// executeActiveKernel shuts io_uring down once it owns k.
+	ioUringOwned := true
+	defer func() {
+		if ioUringOwned {
+			iouring.Shutdown(k.SupervisorContext(), k)
+		}
+	}()
 
 	sctx := k.SupervisorContext()
 	mntns, err := s.buildKernelRootMountNamespace(sctx, k, creds)
@@ -332,6 +339,7 @@ func (s *Sandbox) runWithKernel(ctx context.Context, argv []string) (int, error)
 	mntns.DecRef(sctx)
 	mntnsOwned = false
 
+	ioUringOwned = false
 	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start Sentry kernel", false)
 }
 
@@ -504,6 +512,11 @@ func (s *Sandbox) applyInitialKernelLimits(k *kernel.Kernel) error {
 			return fmt.Errorf("gvx: apply initial pids limit %d: %w", s.cfg.Resources.PidsLimit, err)
 		}
 	}
+	if !k.IOUringEnabled {
+		// A Registry holds the process-wide task hooks until Shutdown, so
+		// create one only for a sandbox that can use io_uring.
+		return nil
+	}
 	ioLimits := iouring.Limits{
 		MaxRings:                 s.cfg.IOUring.Limits.MaxRings,
 		MaxInflight:              s.cfg.IOUring.Limits.MaxInflight,
@@ -659,6 +672,13 @@ func (s *Sandbox) runRestoredKernel(ctx context.Context) (int, error) {
 	if tk := k.Timekeeper(); tk != nil {
 		defer tk.Destroy()
 	}
+	// executeActiveKernel shuts io_uring down once it owns k.
+	ioUringOwned := true
+	defer func() {
+		if ioUringOwned {
+			iouring.Shutdown(k.SupervisorContext(), k)
+		}
+	}()
 	if s.netStack != nil {
 		netfilter.SetStackLog(s.netStack, kernelLogFunc(k))
 		defer netfilter.SetStackLog(s.netStack, nil)
@@ -696,6 +716,7 @@ func (s *Sandbox) runRestoredKernel(ctx context.Context) (int, error) {
 		defer s.closeUnixForwards()
 	}
 	hostRAM, _ := hostMemory()
+	ioUringOwned = false
 	return s.executeActiveKernel(ctx, k, tg, mf, hostRAM, "gvx: start restored Sentry kernel", k.IOUringEnabled)
 }
 
@@ -741,7 +762,12 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 		}
 		if restoredIOUring {
 			if err := iouring.StartAfterRestore(ctx, k); err != nil {
+				// The restored tasks have started. Kill them before they
+				// leave Task.doStop and wait for them, so no guest code runs
+				// after Run returns.
+				k.Kill(linux.WaitStatusExit(1))
 				k.Unpause()
+				k.WaitExited()
 				return fmt.Errorf("gvx: start restored io_uring: %w", err)
 			}
 			k.Unpause()
@@ -751,6 +777,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 		return nil
 	}()
 	if startErr != nil {
+		iouring.Shutdown(k.SupervisorContext(), k)
 		return 1, startErr
 	}
 	defer dog.Stop()

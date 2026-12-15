@@ -38,6 +38,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
@@ -968,12 +969,15 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	waitErr := asyncMFLoader.Wait()
 	closeErr := closeBundleReadFiles()
 	if loadErr != nil || waitErr != nil || closeErr != nil {
+		// Registry.afterLoad holds the task hooks once it has run.
+		iouring.Shutdown(k.SupervisorContext(), k)
 		if tk := k.Timekeeper(); tk != nil {
 			tk.Destroy()
 		}
 		return cleanup(errors.Join(loadErr, waitErr, closeErr))
 	}
 	if k.IOUringEnabled != sb.cfg.IOUring.Enabled {
+		iouring.Shutdown(k.SupervisorContext(), k)
 		if tk := k.Timekeeper(); tk != nil {
 			tk.Destroy()
 		}
