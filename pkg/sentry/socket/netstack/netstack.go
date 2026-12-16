@@ -3103,6 +3103,10 @@ func (s *sock) GetSockName(*kernel.Task) (linux.SockAddr, uint32, *syserr.Error)
 	if err != nil {
 		return nil, 0, syserr.TranslateNetstackError(err)
 	}
+	if s.family == linux.AF_PACKET {
+		a, l := s.packetSockName(addr)
+		return a, l, nil
+	}
 
 	a, l := socket.ConvertAddress(s.family, addr)
 	return a, l, nil
@@ -3214,11 +3218,10 @@ func (s *sock) nonBlockingRead(ctx context.Context, dst usermem.IOSequence, peek
 		var addr linux.SockAddr
 		var addrLen uint32
 		if senderRequested {
-			addr, addrLen = socket.ConvertAddress(s.family, res.RemoteAddr)
-			switch v := addr.(type) {
-			case *linux.SockAddrLink:
-				v.Protocol = socket.Htons(uint16(res.LinkPacketInfo.Protocol))
-				v.PacketType = toLinuxPacketType(res.LinkPacketInfo.PktType)
+			if s.family == linux.AF_PACKET {
+				addr, addrLen = s.packetRecvAddr(res.RemoteAddr, res.LinkPacketInfo)
+			} else {
+				addr, addrLen = socket.ConvertAddress(s.family, res.RemoteAddr)
 			}
 		}
 
@@ -3454,6 +3457,11 @@ func (s *sock) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags 
 		}
 		if !s.checkFamily(family, false /* exact */) {
 			return 0, syserr.ErrInvalidArgument
+		}
+		if s.family == linux.AF_PACKET {
+			if err := s.validatePacketSendAddr(to, addrBuf); err != nil {
+				return 0, err
+			}
 		}
 		addrBuf = s.mapFamily(addrBuf, family)
 
