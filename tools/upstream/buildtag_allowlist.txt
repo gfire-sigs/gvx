@@ -128,8 +128,8 @@ seam pkg/sentry/fsimpl/proc/task_net.go
 # in the MTU of the pair (pkg/sentry/socket/netstack/linkmtu_xplat.go).
 # combineLinkFlags checks flags against linuxFlags(nicInfo) so LinkKind.Flags (such as IFF_NOARP) round-trip.
 # stack.go and netstack_state.go also set SkipDanglingEndpoints so each guest stack owns
-# its closing TCP endpoints instead of sharing the process-wide tcpip.danglingEndpoints map.
-# netstack_state.go rebinds the proxy ARP and reverse-path policies after load.
+# its closing TCP endpoints instead of sharing the process-wide tcpip.danglingEndpoints map,
+# and bind the proxy ARP, drop_gratuitous_arp, and reverse-path policies (including after load).
 seam pkg/sentry/socket/netstack/stack.go
 seam pkg/sentry/socket/netstack/netstack_state.go
 seam pkg/sentry/socket/netstack/netstack_state_autogen.go
@@ -294,7 +294,10 @@ seam pkg/sentry/socket/netlink/netlink_state_autogen.go
 # Content seam: neighbor tables obey gc_thresh1 to gc_thresh3 as Linux does
 # (pkg/tcpip/stack/neighbor_gc_xplat.go). getOrCreateEntry delegates dynamic
 # allocation to getOrCreateDynamicEntry, entry and handleProbe guard nil
-# allocations, and nic.remove unregisters removed links under the nic.go seam.
+# allocations, handleConfirmation delegates to handleOverrideConfirmationLocked
+# (pkg/tcpip/stack/neighbor_xplat.go) so override confirmations recover
+# Unreachable entries and refresh Stale UpdatedAt, and nic.remove unregisters
+# removed links under the nic.go seam.
 seam pkg/tcpip/stack/neighbor_cache.go
 
 # pkg/memutil: upstream files build on Linux only; darwin has its own siblings.
@@ -418,7 +421,8 @@ seam pkg/syserr/netstack.go
 seam pkg/tcpip/transport/internal/network/endpoint.go
 
 # Content seam: the ARP endpoint answers for an address that the host routes through another link
-# (pkg/tcpip/stack/proxyarp_xplat.go). Goto rules use GotoTarget in pkg/sentry/socket/netfilter/goto_xplat.go.
+# (pkg/tcpip/stack/proxyarp_xplat.go), validates ARP request targets and reply senders, and
+# delegates gratuitous ARP request and reply handling to pkg/tcpip/network/arp/garp_xplat.go.
 seam pkg/tcpip/network/arp/arp.go
 
 # Content seams for a Sentry that runs inside another Sentry (docs/cli.md, section 11). The host

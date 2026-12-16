@@ -1002,3 +1002,104 @@ func TestBridgeConcurrentDetachStress(t *testing.T) {
 		peer.Destroy()
 	}
 }
+
+type bridgeARPFrame struct {
+	dstMAC   tcpip.LinkAddress
+	op       header.ARPOp
+	spa, tpa netip.Addr
+	sha, tha tcpip.LinkAddress
+}
+
+func sendBridgeARPFrame(h *bridgeHost, f bridgeARPFrame) {
+	frame := make([]byte, header.EthernetMinimumSize+header.ARPSize)
+	header.Ethernet(frame).Encode(&header.EthernetFields{
+		SrcAddr: f.sha,
+		DstAddr: f.dstMAC,
+		Type:    header.ARPProtocolNumber,
+	})
+	a := header.ARP(frame[header.EthernetMinimumSize:])
+	a.SetIPv4OverEthernet()
+	a.SetOp(f.op)
+	copy(a.HardwareAddressSender(), f.sha)
+	copy(a.ProtocolAddressSender(), f.spa.AsSlice())
+	copy(a.HardwareAddressTarget(), f.tha)
+	copy(a.ProtocolAddressTarget(), f.tpa.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+	defer pkt.DecRef()
+	var list stack.PacketBufferList
+	list.PushBack(pkt)
+	h.end.WritePackets(list)
+}
+
+func assertBridgeNeighbor(t *testing.T, s *stack.Stack, ip netip.Addr, wantMAC tcpip.LinkAddress, wantState stack.NeighborState) {
+	t.Helper()
+	got, ok, err := s.NeighborLookup(bridgeNICID, ipv4.ProtocolNumber, ip)
+	if err != nil || !ok || got.LinkAddr != wantMAC || got.State != wantState {
+		t.Fatalf("bridge neighbor %s = (%+v, ok=%v, err=%v), want (%s, %s)", ip, got, ok, err, wantMAC, wantState)
+	}
+}
+
+// TestBridgeGratuitousARPUpdatesNeighborAndFDB exercises the full bridge + veth
+// + ethernet + ARP datapath offline: Container A establishes a Reachable
+// neighbor on br0, then Containers B and C reuse the same IP with new MACs on
+// different bridge ports and announce via broadcast GARP request and reply.
+func TestBridgeGratuitousARPUpdatesNeighborAndFDB(t *testing.T) {
+	b := newTestBridge(t)
+	defer func() {
+		for _, h := range b.hosts {
+			h.end.Close()
+		}
+		b.stack.Close()
+	}()
+	clock := b.stack.Clock().(*faketime.ManualClock)
+
+	peerIP := netip.MustParseAddr("10.0.0.2")
+	macA := macs[0]
+	macB := macs[1]
+	// Use a distinct MAC for Container C (different from b.hosts[2].mac) so
+	// b.settle(2)'s sentinel does not independently teach macC to the FDB.
+	macC := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x0c")
+
+	resCh := make(chan stack.LinkResolutionResult, 1)
+	err := b.stack.GetLinkAddress(bridgeNICID, peerIP, bridgeIP, ipv4.ProtocolNumber, func(r stack.LinkResolutionResult) {
+		resCh <- r
+	})
+	if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+		t.Fatalf("GetLinkAddress = %v, want ErrWouldBlock", err)
+	}
+	clock.RunImmediatelyScheduledJobs()
+	sendBridgeARPFrame(b.hosts[0], bridgeARPFrame{
+		dstMAC: b.mac, op: header.ARPReply, spa: peerIP, tpa: bridgeIP, sha: macA, tha: b.mac,
+	})
+	if res := <-resCh; res.Err != nil {
+		t.Fatalf("GetLinkAddress callback err = %v", res.Err)
+	}
+	b.settle(0)
+	assertBridgeNeighbor(t, b.stack, peerIP, macA, stack.Reachable)
+
+	// Container B on port 1 broadcasts a GARP request for peerIP with macB.
+	sendBridgeARPFrame(b.hosts[1], bridgeARPFrame{
+		dstMAC: header.EthernetBroadcastAddress, op: header.ARPRequest,
+		spa: peerIP, tpa: peerIP, sha: macB, tha: "\x00\x00\x00\x00\x00\x00",
+	})
+	b.settle(1)
+	assertBridgeNeighbor(t, b.stack, peerIP, macB, stack.Stale)
+
+	// Container C on port 2 broadcasts a GARP reply for peerIP with macC.
+	sendBridgeARPFrame(b.hosts[2], bridgeARPFrame{
+		dstMAC: header.EthernetBroadcastAddress, op: header.ARPReply,
+		spa: peerIP, tpa: peerIP, sha: macC, tha: header.EthernetBroadcastAddress,
+	})
+	b.settle(2)
+	assertBridgeNeighbor(t, b.stack, peerIP, macC, stack.Stale)
+
+	// Bridge FDB must have learned macC -> port 2 from the GARP reply itself
+	// (not flooded to port 0).
+	b.hosts[1].send(macB, macC, "to-c")
+	b.hosts[2].expect(t, "to-c")
+	for _, p := range b.settle(1)[0] {
+		if p == "to-c" {
+			t.Fatalf("bridge flooded frame for %s to port 0 instead of using FDB entry for port 2", macC)
+		}
+	}
+}

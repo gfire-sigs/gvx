@@ -33,8 +33,9 @@ import (
 // The files of the IPv4 conf and neigh directories that this file lists hold
 // one integer each. The guest tools write them: Calico and wg-quick write
 // proxy_arp, src_valid_mark, proxy_delay, and others of this list. The stack
-// stores the values with the defaults of Linux. The proxy_arp value changes the
-// answers to ARP requests, and the other values change nothing yet.
+// stores the values with the defaults of Linux. The proxy_arp and
+// drop_gratuitous_arp values change ARP handling, and the other values change
+// nothing yet.
 
 // confInt is an integer file with its default.
 //
