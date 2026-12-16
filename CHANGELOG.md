@@ -2,9 +2,42 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.41.10032026120704] - 2026-12-16
+
+This patch release disables `amd64` `usertrap` syscall patching automatically under detected gVisor host kernels (including outer KVM hosts), adds `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING`, restores 13 Linux 6.18 `io_uring` engine parity behaviors, fixes a control-API startup race on `liveMemoryLimit`, adds `android/arm64` runtime CI coverage, hardens `k3s` service readiness checks, and updates the macOS GPU renderer `mesa-source` Homebrew `libclc` pin to `23.1.8`. It supersedes tag `v0.41.10022026120704`, whose `gpu-renderer` release build failed before publication due to the upstream Homebrew `libclc` bump. Existing `v0.41.x` checkpoint archives remain compatible.
+
+### Systrap and Nested Execution
+
+- **Automatic `usertrap` disablement under gVisor host kernels (`pkg/sentry/platform/systrap`, `e2e/`, `docs/`)** (#542, #538):
+  - Caches host `uname(2)` release and version strings pre-lockdown on `amd64` to detect `-gvisor` and legacy `4.4.0` gVisor host kernels without false positives on custom Linux host localversions.
+  - Routes host-kernel detection and the tri-state `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING` override (`auto`, `1`/`true`/`on`, `0`/`false`/`off`) through `ensureNestedUsertrapDisabled`, preserving `vsyscall` emulation and unpatching restored bare-metal checkpoints before the first guest switch.
+  - Adds unit tests for policy evaluation, concurrent disablement, and `vsyscall` preservation, plus a nested outer-KVM E2E test (`TestE2ENestedRungvxInKVMPatchableSyscall`), and updates nested execution and environment documentation.
+
+### Sentry, `io_uring`, and Control API
+
+- **Linux 6.18 `io_uring` engine parity fixes (`pkg/sentry/kernel`, `pkg/sentry/iouring`)** (#534, #539):
+  - Stops treating pending `io_uring` task work as a real interrupt in `ClearSpuriousInterrupt` so `io_uring_enter` waits do not return spurious `EINTR`.
+  - Returns `EINVAL` for NULL arguments across `io_uring_register` opcodes (`PROBE`, `IOWQ_AFF`, `IOWQ_MAX_WORKERS`, `PBUF_RING`, `UNREGISTER_PBUF_RING`, `SYNC_CANCEL`, `FILE_ALLOC_RANGE`, `PBUF_STATUS`, `CLOCK`, `CLONE_BUFFERS`, and `SEND_MSG_RING`).
+  - Bounds ring and provided-buffer ring mappings (`AddMapping`, `CopyMapping`, `Translate`, `ConfigureMMap`) to `guestLen` so 16 KiB host padding is never exposed.
+  - Aligns timeout and cancellation semantics with Linux 6.18: preserves the target clock and clears count/multishot limits on timeout updates, cancels regular timeouts on `IORING_LINK_TIMEOUT_UPDATE` without `IORING_TIMEOUT_UPDATE`, arms default timeouts on `CLOCK_MONOTONIC` regardless of `IORING_REGISTER_CLOCK`, applies all `FILES_UPDATE` entries despite pending signals, keeps deferred drain/link requests uncancellable, and returns `0` for unmatched `ASYNC_CANCEL_ALL`/`ANY`.
+- **Control-API startup memory-guard ordering (`pkg/gvx`)** (#550):
+  - Moves `startKernelMemoryGuard` inside the startup `opMu.Lock()` section before closing `kernelStartDone` and releasing `opMu`, so early `sandbox.stats` RPCs never observe `LimitBytes == 0` and early `resource.update` calls are never overwritten by startup initialization.
+
+### macOS GPU Renderer Packaging
+
+- **Homebrew `mesa-source` `libclc` toolchain pin (`ext/workers/gpu-renderer/third_party.lock`)** (#547):
+  - Updates `TOOLCHAIN.libclc.version` (`23.1.7` to `23.1.8`) to match current `macos-26` Homebrew formulas, verified with `--driver-source mesa-source`, `--selftest` (`venus` and `virgl`), GPU extension race tests, and Gate G1 (`TestE2EGateGPUVulkan`).
+
+### Testing and CI
+
+- **Linux ARM64 `android/arm64` CI test job (`.github/workflows/ci.yml`, `AGENTS.md`, `docs/`)** (#543):
+  - Adds `test android/arm64 on linux/arm64` on `ubuntu-24.04-arm`, running `tools/androidprobe`, Android-path package and `ext4lite` unit tests, and offline `e2e/` through a `/system/bin/linker64` symlink to the glibc loader with `GLIBC_TUNABLES=glibc.pthread.rseq=0`.
+- **Single-node `k3s` service endpoint convergence (`e2e/k3s_e2e_test.go`)** (#549):
+  - Adds HTTP `/hostname` `readinessProbe` checks to `deploy/web` and `deploy/solo` and waits for both Kubernetes `Endpoints` and `kube-proxy` legacy NAT `KUBE-SEP-*` rules before running `B3`, `B4`, and `B5`.
+
 ## [v0.41.10022026120704] - 2026-12-16
 
-This patch release disables `amd64` `usertrap` syscall patching automatically under detected gVisor host kernels (including outer KVM hosts), adds `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING`, restores five Linux 6.18 `io_uring` engine parity behaviors, and adds `android/arm64` runtime CI coverage on Linux ARM64 runners. Existing `v0.41.x` checkpoint archives remain compatible.
+Superseded before release publication by `v0.41.10032026120704`. This tag disables `amd64` `usertrap` syscall patching automatically under detected gVisor host kernels (including outer KVM hosts), adds `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING`, restores five Linux 6.18 `io_uring` engine parity behaviors, and adds `android/arm64` runtime CI coverage on Linux ARM64 runners. Existing `v0.41.x` checkpoint archives remain compatible.
 
 ### Systrap and Nested Execution
 
