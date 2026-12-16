@@ -3103,6 +3103,10 @@ func (s *sock) GetSockName(*kernel.Task) (linux.SockAddr, uint32, *syserr.Error)
 	if err != nil {
 		return nil, 0, syserr.TranslateNetstackError(err)
 	}
+	if s.family == linux.AF_PACKET {
+		a, l := s.packetSockName(addr)
+		return a, l, nil
+	}
 
 	a, l := socket.ConvertAddress(s.family, addr)
 	return a, l, nil
@@ -3219,6 +3223,7 @@ func (s *sock) nonBlockingRead(ctx context.Context, dst usermem.IOSequence, peek
 			case *linux.SockAddrLink:
 				v.Protocol = socket.Htons(uint16(res.LinkPacketInfo.Protocol))
 				v.PacketType = toLinuxPacketType(res.LinkPacketInfo.PktType)
+				addrLen = s.populatePacketRecvAddr(v, res.RemoteAddr)
 			}
 		}
 
