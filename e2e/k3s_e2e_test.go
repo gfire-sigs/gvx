@@ -75,6 +75,38 @@ wait_ready() { # namespace selector seconds
   k -n "$1" wait --for=condition=Ready pod -l "$2" --timeout="$(( $3 - ($(date +%s) - t0) ))s" >/dev/null 2>&1
 }
 
+# wait_svc_endpoints waits until a Service has at least N ready addresses in
+# Kubernetes Endpoints and at least N KUBE-SEP rules in its kube-proxy NAT
+# KUBE-SVC chain.
+wait_svc_endpoints() { # service count seconds
+  svc=$1; want=$2; limit=$3
+  t0=$(date +%s)
+  while :; do
+    set -- $(k get endpoints "$svc" -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null)
+    eps=$#
+    ip=$(k get svc "$svc" -o jsonpath='{.spec.clusterIP}' 2>/dev/null)
+    seps=0
+    if [ -n "$ip" ]; then
+      nat=$(iptables-legacy-save -t nat 2>/dev/null)
+      chain=$(printf '%s\n' "$nat" | awk -v d="$ip/32" '$1=="-A" && $2=="KUBE-SERVICES" && index($0, " -d " d " ") { for (i=1; i<NF; i++) if ($i=="-j" && $(i+1) ~ /^KUBE-SVC-/) { print $(i+1); exit } }')
+      if [ -n "$chain" ]; then
+        seps=$(printf '%s\n' "$nat" | awk -v c="$chain" '$1=="-A" && $2==c && / -j KUBE-SEP-/ { n++ } END { print n+0 }')
+      fi
+    fi
+    if [ "$eps" -ge "$want" ] && [ "${seps:-0}" -ge "$want" ]; then
+      return 0
+    fi
+    [ $(( $(date +%s) - t0 )) -ge "$limit" ] && return 1
+    sleep 1
+  done
+}
+
+dump_svc_state() { # service
+  k get pods -o wide
+  k get endpoints "$1" -o wide
+  iptables-legacy-save -t nat 2>/dev/null | grep -E 'KUBE-SERVICES|KUBE-SVC-|KUBE-SEP-' | head -n 40
+}
+
 if [ "$PHASE" = 2 ]; then
   if [ "$node" = "$EXPECT_NODE" ]; then log "B11-SAME-NODE"; else fail "B11 node $node want $EXPECT_NODE"; fi
   if k rollout status deploy/web --timeout=300s >/dev/null 2>&1; then log "B11-PODS-OK"; else fail "B11 web not ready"; fi
@@ -105,6 +137,9 @@ spec:
       - name: web
         image: registry.k8s.io/e2e-test-images/agnhost:2.47
         args: ["netexec", "--http-port=8080"]
+        readinessProbe:
+          httpGet: {path: /hostname, port: 8080}
+          periodSeconds: 1
 ---
 apiVersion: v1
 kind: Service
@@ -126,6 +161,9 @@ spec:
       - name: solo
         image: registry.k8s.io/e2e-test-images/agnhost:2.47
         args: ["netexec", "--http-port=8080"]
+        readinessProbe:
+          httpGet: {path: /hostname, port: 8080}
+          periodSeconds: 1
 ---
 apiVersion: v1
 kind: Service
@@ -173,11 +211,22 @@ fi
 k rollout status deploy/solo --timeout=300s >/dev/null 2>&1
 wait_ready default 'app!=web,app!=solo' 300
 
-# B3: both endpoints answer within 50 requests.
+# B3: wait for both endpoints in Kubernetes and kube-proxy NAT rules, then
+# verify both answer within 50 requests.
+if ! wait_svc_endpoints web 2 60; then
+  fail "B3 web endpoints not synced"
+  dump_svc_state web
+fi
 names=$(k exec client -- sh -c 'for i in $(seq 1 50); do curl -s -m 3 http://web/hostname; echo; done' | sort -u | grep -c .)
-if [ "$names" -eq 2 ]; then log "B3-OK"; else fail "B3 distinct endpoints $names"; fi
+if [ "$names" -eq 2 ]; then
+  log "B3-OK"
+else
+  fail "B3 distinct endpoints $names"
+  dump_svc_state web
+fi
 
 # B4: the only endpoint of a service reaches that service.
+wait_svc_endpoints solo 1 60 || fail "B4 solo endpoint not synced"
 solo=$(k get pod -l app=solo -o jsonpath='{.items[0].metadata.name}')
 if k exec "$solo" -- /agnhost connect solo.default.svc.cluster.local:80 --timeout=5s; then
   log "B4-OK"
@@ -187,6 +236,7 @@ fi
 
 # B5: a pod reaches the NodePort through the node address; the host part
 # runs in the test after the marker.
+wait_svc_endpoints web-np 2 60 || fail "B5 web-np endpoints not synced"
 nodeip=$(k get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
 if k exec client -- curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$nodeip:NODEPORT/hostname" | grep -q 200; then
   log "B5-POD-OK"
