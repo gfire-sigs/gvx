@@ -136,18 +136,38 @@ func TestIsForkStubSealedSweep(t *testing.T) {
 
 func saveAndResetSealedHoles(t *testing.T) {
 	t.Helper()
+	t.Setenv(disableSyscallPatchingEnv, "")
 	sealedHoles.Lock()
 	origRanges := slices.Clone(sealedHoles.ranges)
 	sealedHoles.ranges = nil
 	origSnap := sealedHolesSnapshot.Swap(nil)
 	sealedHoles.Unlock()
 	origUsertrap := usertrapRangeSealed.Swap(false)
+
+	nestedUsertrapPolicyMu.Lock()
+	origRelease := hostKernelRelease
+	origVersion := hostKernelVersion
+	origReady := nestedUsertrapPolicyReady.Swap(false)
+	origHostDisabled := nestedUsertrapHostDisabled.Swap(false)
+	origHostReason := nestedUsertrapHostReason.Swap(nil)
+	hostKernelRelease = "6.12.0-generic"
+	hostKernelVersion = "#1 SMP Linux"
+	nestedUsertrapPolicyMu.Unlock()
+
 	t.Cleanup(func() {
 		sealedHoles.Lock()
 		sealedHoles.ranges = origRanges
 		sealedHolesSnapshot.Store(origSnap)
 		sealedHoles.Unlock()
 		usertrapRangeSealed.Store(origUsertrap)
+
+		nestedUsertrapPolicyMu.Lock()
+		hostKernelRelease = origRelease
+		hostKernelVersion = origVersion
+		nestedUsertrapHostReason.Store(origHostReason)
+		nestedUsertrapHostDisabled.Store(origHostDisabled)
+		nestedUsertrapPolicyReady.Store(origReady)
+		nestedUsertrapPolicyMu.Unlock()
 	})
 }
 
@@ -269,4 +289,119 @@ func TestEnsureNestedUsertrapDisabled(t *testing.T) {
 	if !sp.usertrap.Disabled() {
 		t.Fatal("usertrap.Disabled() = false after ensureNestedUsertrapDisabled, want true")
 	}
+}
+
+func TestEvalNestedUsertrapPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		goarch      string
+		envVal      string
+		release     string
+		version     string
+		wantDisable bool
+		wantWarn    bool
+	}{
+		{name: "bare metal linux", goarch: "amd64", release: "7.0.0-43-generic", version: "#43-Ubuntu SMP", wantDisable: false},
+		{name: "custom linux localversion not false positive", goarch: "amd64", release: "6.12.0-gvisor-host", version: "#1 SMP PREEMPT_DYNAMIC", wantDisable: false},
+		{name: "gvisor 4.19 release", goarch: "amd64", release: "4.19.0-gvisor\n", version: gvisorKernelVersion, wantDisable: true},
+		{name: "gvisor 5.15 rdma release", goarch: "amd64", release: "5.15.0-gvisor", version: gvisorKernelVersion, wantDisable: true},
+		{name: "gvisor mixed case release", goarch: "amd64", release: "4.19.0-gVisor", version: "", wantDisable: true},
+		{name: "legacy gvisor 4.4.0 via version", goarch: "amd64", release: "4.4.0", version: gvisorKernelVersion, wantDisable: true},
+		{name: "env force disable on bare metal", goarch: "amd64", envVal: "1", release: "7.0.0-43-generic", wantDisable: true},
+		{name: "env true trimmed", goarch: "amd64", envVal: " TRUE ", release: "7.0.0-43-generic", wantDisable: true},
+		{name: "env on", goarch: "amd64", envVal: "on", release: "7.0.0-43-generic", wantDisable: true},
+		{name: "env 0 overrides gvisor detect", goarch: "amd64", envVal: "0", release: "4.19.0-gvisor", version: gvisorKernelVersion, wantDisable: false},
+		{name: "env false overrides gvisor detect", goarch: "amd64", envVal: "false", release: "4.19.0-gvisor", version: gvisorKernelVersion, wantDisable: false},
+		{name: "env off overrides gvisor detect", goarch: "amd64", envVal: "OFF", release: "4.19.0-gvisor", version: gvisorKernelVersion, wantDisable: false},
+		{name: "env auto follows gvisor detect", goarch: "amd64", envVal: "auto", release: "4.19.0-gvisor", wantDisable: true},
+		{name: "invalid env warns and falls back to auto bare metal", goarch: "amd64", envVal: "maybe", release: "7.0.0-43-generic", wantDisable: false, wantWarn: true},
+		{name: "invalid env warns and falls back to auto gvisor", goarch: "amd64", envVal: "maybe", release: "4.19.0-gvisor", wantDisable: true, wantWarn: true},
+		{name: "arm64 always false even on gvisor with env", goarch: "arm64", envVal: "1", release: "4.19.0-gvisor", version: gvisorKernelVersion, wantDisable: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotDisable, _, gotWarn := evalNestedUsertrapPolicy(tc.goarch, tc.envVal, tc.release, tc.version)
+			if gotDisable != tc.wantDisable || gotWarn != tc.wantWarn {
+				t.Fatalf("evalNestedUsertrapPolicy(%q, %q, %q, %q) = (disable=%v, warn=%v), want (disable=%v, warn=%v)",
+					tc.goarch, tc.envVal, tc.release, tc.version, gotDisable, gotWarn, tc.wantDisable, tc.wantWarn)
+			}
+		})
+	}
+}
+
+func TestEnsureNestedUsertrapDisabledForGVisorHostAndEnv(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("usertrap syscall patching exists only on amd64")
+	}
+
+	t.Run("gvisor host without sealed holes disables usertrap", func(t *testing.T) {
+		saveAndResetSealedHoles(t)
+		nestedUsertrapPolicyMu.Lock()
+		hostKernelRelease = "4.19.0-gvisor"
+		hostKernelVersion = gvisorKernelVersion
+		nestedUsertrapPolicyMu.Unlock()
+
+		sp := &subprocess{usertrap: usertrap.New(false)}
+		mm := &emptyUsertrapMM{}
+		var wg sync.WaitGroup
+		errCh := make(chan error, 8)
+		for range 8 {
+			wg.Go(func() {
+				if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), mm); err != nil {
+					errCh <- err
+				}
+			})
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent ensureNestedUsertrapDisabled: %v", err)
+		}
+		if !sp.nestedUsertrapHandled.Load() || !sp.usertrap.Disabled() {
+			t.Fatalf("handled=%v disabled=%v, want both true", sp.nestedUsertrapHandled.Load(), sp.usertrap.Disabled())
+		}
+	})
+
+	t.Run("env 0 re-enables usertrap on unsealed gvisor host", func(t *testing.T) {
+		saveAndResetSealedHoles(t)
+		t.Setenv(disableSyscallPatchingEnv, "0")
+		nestedUsertrapPolicyMu.Lock()
+		hostKernelRelease = "4.19.0-gvisor"
+		hostKernelVersion = gvisorKernelVersion
+		nestedUsertrapPolicyMu.Unlock()
+
+		sp := &subprocess{usertrap: usertrap.New(false)}
+		if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), &emptyUsertrapMM{}); err != nil {
+			t.Fatalf("ensureNestedUsertrapDisabled: %v", err)
+		}
+		if sp.nestedUsertrapHandled.Load() || sp.usertrap.Disabled() {
+			t.Fatalf("handled=%v disabled=%v, want both false with %s=0", sp.nestedUsertrapHandled.Load(), sp.usertrap.Disabled(), disableSyscallPatchingEnv)
+		}
+	})
+
+	t.Run("env 0 does not override host-sealed usertrap range", func(t *testing.T) {
+		saveAndResetSealedHoles(t)
+		t.Setenv(disableSyscallPatchingEnv, "0")
+		recordSealedHole(mapsRegion{start: 0x64000, end: 0x65000})
+
+		sp := &subprocess{usertrap: usertrap.New(false)}
+		if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), &emptyUsertrapMM{}); err != nil {
+			t.Fatalf("ensureNestedUsertrapDisabled: %v", err)
+		}
+		if !sp.nestedUsertrapHandled.Load() || !sp.usertrap.Disabled() {
+			t.Fatalf("handled=%v disabled=%v, want both true for sealed range", sp.nestedUsertrapHandled.Load(), sp.usertrap.Disabled())
+		}
+	})
+
+	t.Run("env 1 disables usertrap on bare metal host", func(t *testing.T) {
+		saveAndResetSealedHoles(t)
+		t.Setenv(disableSyscallPatchingEnv, "1")
+
+		sp := &subprocess{usertrap: usertrap.New(false)}
+		if err := sp.ensureNestedUsertrapDisabled(pkgcontext.Background(), &emptyUsertrapMM{}); err != nil {
+			t.Fatalf("ensureNestedUsertrapDisabled: %v", err)
+		}
+		if !sp.nestedUsertrapHandled.Load() || !sp.usertrap.Disabled() {
+			t.Fatalf("handled=%v disabled=%v, want both true with %s=1", sp.nestedUsertrapHandled.Load(), sp.usertrap.Disabled(), disableSyscallPatchingEnv)
+		}
+	})
 }

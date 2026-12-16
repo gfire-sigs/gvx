@@ -22,12 +22,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/internal/systraptest"
 	"z.gfire.dev/gvx/internal/testelf"
+	"z.gfire.dev/gvx/pkg/gvx"
 )
 
 // staticRungvx builds a rungvx binary without cgo. A guest has no dynamic
@@ -116,4 +118,50 @@ func TestE2ENestedRungvxPatchableSyscall(t *testing.T) {
 				i+1, runs, code, stdout, stderr)
 		}
 	}
+}
+
+// TestE2ENestedRungvxInKVMPatchableSyscall runs inner systrap with a patchable
+// syscall probe inside an outer KVM sandbox (which advertises a gVisor kernel
+// without host-sealed [usertrap] pages in [0x60000, 0x70000)) and verifies the
+// explicit GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING=1 override on bare metal.
+func TestE2ENestedRungvxInKVMPatchableSyscall(t *testing.T) {
+	systraptest.Require(t)
+	probeData, err := testelf.BuildPatchableSyscallProbeELF64(runtime.GOARCH, "patch-ok\n")
+	if err != nil {
+		t.Fatalf("BuildPatchableSyscallProbeELF64 failed: %v", err)
+	}
+	probe := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(probe, probeData, 0o755); err != nil {
+		t.Fatalf("write probe binary: %v", err)
+	}
+
+	outer := toolPath(t, rungvxPkg)
+	t.Run("env_disable_override", func(t *testing.T) {
+		stdout, stderr, code := runToolWithEnv(t,
+			[]string{"GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING=1"},
+			outer, "run", "-platform=systrap", "-net=none", "-bin", probe)
+		if code != 0 || !strings.Contains(stdout, "patch-ok") {
+			t.Fatalf("env override run = (%d, %q), want (0, output with patch-ok)\nstderr=%s", code, stdout, stderr)
+		}
+	})
+
+	t.Run("outer_kvm", func(t *testing.T) {
+		info, err := gvx.ProbeSystemInfoWithOptions(gvx.SystemInfoOptions{CacheDir: t.TempDir(), VolumeDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("ProbeSystemInfoWithOptions: %v", err)
+		}
+		if !slices.Contains(info.AvailableBackends, string(gvx.PlatformKVM)) {
+			if os.Getenv(e2eRequireKVMEnv) == "1" {
+				t.Fatalf("kvm backend unavailable although %s=1 (%s)", e2eRequireKVMEnv, info.BackendDetails[string(gvx.PlatformKVM)])
+			}
+			t.Skipf("kvm backend unavailable on this host (%s)", info.BackendDetails[string(gvx.PlatformKVM)])
+		}
+		inner := staticRungvx(t)
+		stdout, stderr, code := runTool(t, outer,
+			"run", "-platform=kvm", "-net=none", "-v", probe+":/probe:ro", "-bin", inner,
+			"--", "run", "-platform=systrap", "-net=none", "-bin", "/probe")
+		if code != 0 || !strings.Contains(stdout, "patch-ok") {
+			t.Fatalf("nested KVM patchable syscall run = (%d, %q), want (0, output with patch-ok)\nstderr=%s", code, stdout, stderr)
+		}
+	})
 }

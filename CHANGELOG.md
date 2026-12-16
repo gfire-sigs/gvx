@@ -2,6 +2,30 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.41.10022026120704] - 2026-12-16
+
+This patch release disables `amd64` `usertrap` syscall patching automatically under detected gVisor host kernels (including outer KVM hosts), adds `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING`, restores five Linux 6.18 `io_uring` engine parity behaviors, and adds `android/arm64` runtime CI coverage on Linux ARM64 runners. Existing `v0.41.x` checkpoint archives remain compatible.
+
+### Systrap and Nested Execution
+
+- **Automatic `usertrap` disablement under gVisor host kernels (`pkg/sentry/platform/systrap`, `e2e/`, `docs/`)** (#542, #538):
+  - Caches host `uname(2)` release and version strings pre-lockdown on `amd64` to detect `-gvisor` and legacy `4.4.0` gVisor host kernels without false positives on custom Linux host localversions.
+  - Routes host-kernel detection and the tri-state `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING` override (`auto`, `1`/`true`/`on`, `0`/`false`/`off`) through `ensureNestedUsertrapDisabled`, preserving `vsyscall` emulation and unpatching restored bare-metal checkpoints before the first guest switch.
+  - Adds unit tests for policy evaluation, concurrent disablement, and `vsyscall` preservation, plus a nested outer-KVM E2E test (`TestE2ENestedRungvxInKVMPatchableSyscall`), and updates nested execution and environment documentation.
+
+### Sentry and `io_uring`
+
+- **Linux 6.18 `io_uring` engine parity fixes (`pkg/sentry/kernel`, `pkg/sentry/iouring`)** (#534):
+  - Stops treating pending `io_uring` task work as a real interrupt in `ClearSpuriousInterrupt` so `io_uring_enter` waits do not return spurious `EINTR`.
+  - Returns `EINVAL` for NULL register arguments on `IORING_REGISTER_PROBE`, `IORING_REGISTER_IOWQ_AFF`, and `IORING_REGISTER_IOWQ_MAX_WORKERS`.
+  - Bounds ring and provided-buffer ring mappings (`AddMapping`, `CopyMapping`, `Translate`, `ConfigureMMap`) to `guestLen` so 16 KiB host padding is never exposed.
+  - Accepts `IORING_TIMEOUT_UPDATE | IORING_LINK_TIMEOUT_UPDATE` in `TIMEOUT_REMOVE`, and leaves drained request files unresolved until execution so `IORING_ASYNC_CANCEL_FD` matches Linux 6.18.
+
+### Testing and CI
+
+- **Linux ARM64 `android/arm64` CI test job (`.github/workflows/ci.yml`, `AGENTS.md`, `docs/`)** (#543):
+  - Adds `test android/arm64 on linux/arm64` on `ubuntu-24.04-arm`, running `tools/androidprobe`, Android-path package and `ext4lite` unit tests, and offline `e2e/` through a `/system/bin/linker64` symlink to the glibc loader with `GLIBC_TUNABLES=glibc.pthread.rseq=0`.
+
 ## [v0.41.10012026120704] - 2026-12-15
 
 This patch release fixes nested `systrap` crashes and hangs on `linux/amd64` when an outer gVisor or `rungvx` Sentry seals pages in the `[usertrap]` address window, hardens `usertrap` mapping failure handling, and improves fatal-signal exit diagnostics. Existing `v0.41.x` checkpoint archives remain compatible.
