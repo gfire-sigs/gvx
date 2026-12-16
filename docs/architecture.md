@@ -123,6 +123,7 @@ The repository builds standalone, embeddable, extension, shim, and Android deliv
 | Single-File Ext4 Volumes | `pkg/sentry/fsimpl/ext4lite`, `pkg/sentry/blockdev` | [`components/ext4lite.md`](components/ext4lite.md) |
 | Pinned Host Filesystem & Proxy VFS | `pkg/sentry/fsimpl/{hostfs,rpcfs,chunkcache,fsutilx}` | [`components/hostfs.md`](components/hostfs.md) |
 | Driverless Networking & Overlays | `pkg/netbackend`, `pkg/ipset`, `pkg/tcpip/link/{vxlan,wgtun}`, `genetlink` | [`components/netbackend.md`](components/netbackend.md) |
+| Pure-Go `io_uring` Engine | `pkg/sentry/iouring` | [`components/io-uring.md`](components/io-uring.md) |
 | OCI Image Compiler & Host CAs | `pkg/oci`, `pkg/gvx/hostcerts` | [`components/oci.md`](components/oci.md) |
 | Pre-Execution Host Self-Lockdown | `pkg/hostlockdown` | [`components/hostlockdown.md`](components/hostlockdown.md) |
 
@@ -164,7 +165,7 @@ gvx/ (Tracks google/gvisor@go)
  │   ├── sync/, memutil/, fd/, fdnotifier/  # Cross-platform host OS primitives (Tier 2 siblings)
  │   └── sentry/
  │       ├── blockdev/                      # Lock-free 17-field disk statistics
- │       ├── iouring/                       # Pure-Go Linux io_uring engine
+ │       ├── iouring/                       # Pure-Go Linux io_uring engine (opt-in -io-uring)
  │       ├── socket/netlink/genetlink/      # Generic Netlink router and in-guest WireGuard family
  │       ├── platform/{whpx,hvf,hvcommon,kvm,systrap}/
  │       └── fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/
@@ -303,7 +304,7 @@ Each major subsystem has a dedicated specification under [`components/`](compone
 | `pkg/fd` | Raw FD, `dup3`, `SCM_RIGHTS` | `HostHandle` wrapping `syscall.Handle` | `HostHandle` wrapping FD (`F_DUPFD_CLOEXEC`) |
 | `pkg/fdnotifier` | Edge-triggered `epoll` | Passive table (`fdnotifier_portable_xplat.go`) | Passive table with non-blocking `SYS_POLL` |
 | `internal/xsys/unix` | Linux syscalls and structs | Translates `SYS_MMAP`/`PREAD64` to Win32 | Bridges 48-byte `darwinMsghdr`, `Stat_t`, `Dirent`, `Fallocate` |
-| `pkg/sentry/syscalls` | Host `io_uring` passthrough | Returns `-ENOSYS` on `io_uring_*` | Returns `-ENOSYS` on `io_uring_*` |
+| `pkg/sentry/iouring` | Pure-Go Sentry engine (opt-in `-io-uring`; default `-ENOSYS`) | Pure-Go Sentry engine (opt-in `-io-uring`; default `-ENOSYS`) | Pure-Go Sentry engine (opt-in `-io-uring`; default `-ENOSYS`) |
 
 On 16 KiB hosts (macOS, Android 16, Debian `arm64-16k`), `pgalloc` aligns allocations `>= 16 KiB` to 16 KiB boundaries. It punches whole 16 KiB host holes, zeroes reclaimed 4 KiB sub-pages, and expands `mincore(2)` four-to-one (`mincoreExpandHostPages`). Each `MemoryFile` owns a per-sandbox `usage.Memory` ledger (`MemoryFileOpts.Accounting`) and notifies registered write observers (`ObserveHostWrites`).
 
@@ -566,12 +567,12 @@ flowchart TD
 
 | Bundle File | Producer / Consumer | Wire Format and Bounds |
 | :--- | :--- | :--- |
-| `manifest.json` | `pkg/gvx` (`CheckpointManifest` v1..v3) | JSON recording version (`1`..`3`), targets, `layer_digests`, `mounts`, `net_mode`, `eth0`, `memory_limit_bytes` (`1 MiB` max). |
+| `manifest.json` | `pkg/gvx` (`CheckpointManifest` v1..v4) | JSON recording version (`1`..`4`), targets, `layer_digests`, `mounts`, `net_mode`, `io_uring`, `eth0`, `memory_limit_bytes` (`1 MiB` max). |
 | `state.img` | `pkg/state/statefile`, `pkg/sentry/state` | 8-byte `"gVisorSF"` magic, `uint64` metadata length, and `compressio` stream holding `cpuid.FeatureSet` and `kernel.Kernel`. |
 | `pages.meta` | `pkg/sentry/pgalloc` | `uint64` length + `MemoryFileMetadataProto` + private metadata keyed by `ResourceID` (`256 MiB` or `131,072` chunks max). |
 | `pages.img` | `pkg/sentry/pgalloc`, `stateio` | Non-zero 4 KiB ranges scanned with `SEEK_DATA`/`SEEK_HOLE` via `AsyncMFLoader`, bounded by `restoreFileLimit` (see [`components/sandbox.md` Section 2.5](components/sandbox.md#25-restore-path)). |
 
-During save, `Sandbox.Checkpoint` pauses guest tasks, quiesces NAT relays and WireGuard workers, captures `stackExtState`, stages unlinked `hostfs` files (`.gvx_tmp_*`), and commits `ext4lite` JBD2 journals. Post-pause failures resume the guest (except post-NIC-teardown `LeaveRunning: false`, exiting `137`). During restore, `gvx.Restore` checks manifest equality, opens backing handles before `hostlockdown.Apply()`, and rebinds mounts, stdio, and Netstack inside lockdown.
+During save, `Sandbox.Checkpoint` runs phase-1 `io_uring` worker pre-quiesce (`iouring.PreQuiesceForSave`), pauses guest tasks, runs phase-2 `iouring.QuiesceForSave` strictly before network and `rpcfs` quiescers, then quiesces NAT relays, WireGuard workers, and `rpcfs` mounts. It captures `stackExtState`, stages unlinked `hostfs` files (`.gvx_tmp_*`), and commits `ext4lite` JBD2 journals. Post-pause failures resume the guest (except post-NIC-teardown `LeaveRunning: false`, exiting `137`). During restore, `gvx.Restore` validates manifest version 4 and `IOUring.Enabled` equality, opens backing handles before `hostlockdown.Apply()`, rebinds mounts, stdio, and Netstack inside lockdown, and runs split `io_uring` restore (`PrepareAfterRestore` before `Kernel.Start`, `StartAfterRestore` while paused after `Kernel.Start`, then `Kernel.Unpause`). On exit and `Sandbox.Close`, `iouring.Shutdown` drains all rings before `MemoryFile.Destroy()`.
 
 ### 3.14 Android Host Runtime and Packaging
 
@@ -611,8 +612,8 @@ Verification spans three test layers from single-package invariants to full OS-a
 | Layer | Scope | Purpose |
 | :--- | :--- | :--- |
 | Host primitive & contract unit tests | `pkg/sync`, `memutil`, `fd`, `hostlockdown`, `platform/*`, `fsimpl/*`, `oci`, `ipset` | Verifies OS syscalls, binary patchers, crash recovery, and layout invariants. |
-| Zero-dependency guest probes | `internal/acceptprog` (`acceptprog`, `lockdownprobe`, `checkpointprobe`, `cpumaxprobe`, `nodeprobe`, `microbench`, `warmhttp`) | Static `GOOS=linux` probes exercising syscalls, signals, cgroups, and C/R offline. |
-| Black-box E2E & POSIX suites | `e2e/` (`TestE2E*`), `scripts/pjdfstest` | Identical assertions across Windows, macOS, Linux (4/16 KiB), and Android, plus POSIX conformance. |
+| Zero-dependency guest probes | `internal/acceptprog` (`acceptprog`, `lockdownprobe`, `checkpointprobe`, `cpumaxprobe`, `nodeprobe`, `microbench`, `warmhttp`, `iouringprobe`) | Static `GOOS=linux` probes exercising syscalls, signals, `io_uring`, cgroups, and C/R offline. |
+| Black-box E2E & POSIX suites | `e2e/` (`TestE2E*`, opt-in `TestE2ELiburingConformance`), `scripts/pjdfstest` | Identical assertions across Windows, macOS, Linux (4/16 KiB), and Android, plus POSIX and liburing conformance. |
 
 ### 4.2 Continuous Integration Matrix
 

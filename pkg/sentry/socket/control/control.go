@@ -687,10 +687,12 @@ func NewSCMRights(t *kernel.Task, fds []primitive.Int32) (SCMRights, error) {
 			files.Release(t)
 			return nil, linuxerr.EBADF
 		}
+		// Linux v6.18 net/core/scm.c:scm_fp_copy refuses io_uring file
+		// descriptions with -EINVAL.
 		if d, ok := file.Impl().(interface{ DenySCMRights() bool }); ok && d.DenySCMRights() {
 			file.DecRef(t)
 			files.Release(t)
-			return nil, linuxerr.EBADF
+			return nil, linuxerr.EINVAL
 		}
 		files = append(files, file)
 	}

@@ -12,26 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build windows
+//go:build arm64
 
-package iouringfs
+package gvx
 
-import (
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+import "z.gfire.dev/gvx/pkg/sentry/arch"
+
+const (
+	ckptSysClose           = 57
+	ckptSysExecve          = 221
+	ckptSysIOUringRegister = 427
+	ckptSysGetpid          = 172
+	ckptSysFutex           = 98
+	ckptSysUnshare         = 97
 )
 
-// Setup returns ENOSYS on Windows hosts so Linux guests fall back to epoll/poll.
-func Setup(_ uint32, _ *linux.IOUringParams) (int, error) {
-	return -1, linuxerr.ENOSYS
-}
-
-// Enter returns ENOSYS on Windows hosts.
-func Enter(_ int, _ uint32, _ uint32, _ uint32) (int, error) {
-	return -1, linuxerr.ENOSYS
-}
-
-// Register returns ENOSYS on Windows hosts.
-func Register(_ int, _ uint32, _ uintptr, _ uint32) error {
-	return linuxerr.ENOSYS
+// ckptLoadSyscall loads sysno and args into ac as the arm64 svc #0 ABI does.
+func ckptLoadSyscall(ac *arch.Context64, sysno uintptr, args ...uintptr) {
+	ac.Regs.Regs[8] = uint64(sysno)
+	for i, a := range args {
+		ac.Regs.Regs[i] = uint64(a)
+	}
 }

@@ -21,7 +21,10 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
+	"z.gfire.dev/gvx/pkg/tcpip/network/ipv6"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
+	"z.gfire.dev/gvx/pkg/tcpip/transport/tcp"
+	"z.gfire.dev/gvx/pkg/tcpip/transport/udp"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -83,5 +86,65 @@ func TestRawSocketsNeedTheOption(t *testing.T) {
 				t.Errorf("NewRawEndpoint error = %v, want success %t", tcpipErr, tc.wantRaw)
 			}
 		})
+	}
+}
+
+// TestLoopbackStackNonIOUringSocketDivergences documents with plain tcpip
+// endpoint calls (no io_uring) why liburing connect-rep and send-zerocopy fail
+// outside io_uring under NewLoopbackStack.
+func TestLoopbackStackNonIOUringSocketDivergences(t *testing.T) {
+	s, err := NewLoopbackStack(StackOptions{})
+	if err != nil {
+		t.Fatalf("NewLoopbackStack: %v", err)
+	}
+	defer s.Close()
+
+	// 1. connect-rep: repeated TCP connect to a closed port returns
+	//    ErrConnectionRefused first and ErrConnectionAborted on reconnect.
+	var wq waiter.Queue
+	we, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventErr)
+	wq.EventRegister(&we)
+	defer wq.EventUnregister(&we)
+
+	ep, tcpipErr := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if tcpipErr != nil {
+		t.Fatalf("NewEndpoint(TCP): %v", tcpipErr)
+	}
+	defer ep.Close()
+
+	closedAddr := tcpip.FullAddress{
+		Addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}),
+		Port: 1,
+	}
+	if err := ep.Connect(closedAddr); err != nil {
+		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+			t.Fatalf("first Connect unexpected error: %v", err)
+		}
+		<-ch
+		if got := ep.LastError(); got == nil {
+			t.Fatalf("first Connect LastError = nil, want ErrConnectionRefused")
+		} else if _, ok := got.(*tcpip.ErrConnectionRefused); !ok {
+			t.Fatalf("first Connect LastError = %T (%v), want ErrConnectionRefused", got, got)
+		}
+	}
+	if got := ep.Connect(closedAddr); got == nil {
+		t.Fatalf("second Connect succeeded, want ErrConnectionAborted")
+	} else if _, ok := got.(*tcpip.ErrConnectionAborted); !ok {
+		t.Fatalf("second Connect = %T (%v), want ErrConnectionAborted", got, got)
+	}
+
+	// 2. send-zerocopy: NewLoopbackStack omits the IPv6 ::1 route, so plain
+	//    AF_INET6 connect to ::1 fails before any io_uring submission.
+	var wq6 waiter.Queue
+	ep6, tcpipErr := s.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &wq6)
+	if tcpipErr != nil {
+		t.Fatalf("NewEndpoint(UDP6): %v", tcpipErr)
+	}
+	defer ep6.Close()
+	if got := ep6.Connect(tcpip.FullAddress{
+		Addr: header.IPv6Loopback,
+		Port: 12345,
+	}); got == nil {
+		t.Fatalf("IPv6 ::1 Connect succeeded on NewLoopbackStack, want route error")
 	}
 }

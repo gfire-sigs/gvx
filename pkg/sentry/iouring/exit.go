@@ -33,6 +33,15 @@ var (
 	unregisterPreExecHook func()
 )
 
+// TaskHookRefs returns the number of Registries that hold the process-wide
+// task exit and exec hooks. A count that stays above zero after every
+// sandbox ends shows a Registry that Shutdown never released.
+func TaskHookRefs() int {
+	taskHooksMu.Lock()
+	defer taskHooksMu.Unlock()
+	return taskHooksRefs
+}
+
 func acquireTaskHooks() {
 	taskHooksMu.Lock()
 	if taskHooksRefs == 0 {
