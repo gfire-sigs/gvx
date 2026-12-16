@@ -41,10 +41,11 @@ const (
 		linux.IORING_TIMEOUT_REALTIME |
 		linux.IORING_TIMEOUT_ETIME_SUCCESS
 
+	// validTimeoutUpdateFlags omits the clock flags. Linux v6.18
+	// io_uring/timeout.c:io_timeout_remove_prep rejects them on an update,
+	// and the update keeps the clock of the target timeout.
 	validTimeoutUpdateFlags = linux.IORING_TIMEOUT_UPDATE_MASK |
-		linux.IORING_TIMEOUT_ABS |
-		linux.IORING_TIMEOUT_BOOTTIME |
-		linux.IORING_TIMEOUT_REALTIME
+		linux.IORING_TIMEOUT_ABS
 )
 
 // savedTimespec serializes linux.Timespec without modifying upstream pkg/abi/linux.
@@ -235,8 +236,8 @@ func init() {
 	RegisterRegisterOp(linux.IORING_REGISTER_CLOCK, registerClock)
 }
 
-// Clock returns the ring's default clock for relative timeouts and enter waits
-// (CLOCK_MONOTONIC unless changed by IORING_REGISTER_CLOCK to CLOCK_BOOTTIME).
+// Clock returns the clock of io_uring_enter waits: CLOCK_MONOTONIC unless
+// IORING_REGISTER_CLOCK chose CLOCK_BOOTTIME. TIMEOUT requests do not use it.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) Clock() ktime.SampledClock {
@@ -255,7 +256,10 @@ func (r *Ring) Clock() ktime.SampledClock {
 	return r.k.MonotonicClock()
 }
 
-// +checklocksexclude:r.mu
+// clockForTimeoutFlags returns the clock of a TIMEOUT or LINK_TIMEOUT with
+// flags. Linux v6.18 io_uring/timeout.c:io_timeout_get_clock uses
+// CLOCK_MONOTONIC without a clock flag; the IORING_REGISTER_CLOCK choice in
+// ctx->clockid applies only to io_cqring_wait.
 func (r *Ring) clockForTimeoutFlags(flags uint32) ktime.SampledClock {
 	if flags&linux.IORING_TIMEOUT_REALTIME != 0 {
 		if r.clockOverride != nil {
@@ -269,7 +273,10 @@ func (r *Ring) clockForTimeoutFlags(flags uint32) ktime.SampledClock {
 		}
 		return r.k.BoottimeClock()
 	}
-	return r.Clock()
+	if r.clockOverride != nil {
+		return r.clockOverride(linux.CLOCK_MONOTONIC)
+	}
+	return r.k.MonotonicClock()
 }
 
 // +checklocksexclude:r.mu
@@ -278,7 +285,7 @@ func registerClock(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint32) (i
 		return 0, linuxerr.EINVAL
 	}
 	if arg == 0 {
-		return 0, linuxerr.EFAULT
+		return 0, linuxerr.EINVAL
 	}
 	var buf [16]byte
 	if _, err := t.CopyInBytes(arg, buf[:]); err != nil {
@@ -401,9 +408,6 @@ func prepTimeoutRemove(pc PrepContext, sqe *linux.IOUringSqe, req *Request) erro
 		return nil
 	}
 	if flags&^validTimeoutUpdateFlags != 0 {
-		return linuxerr.EINVAL
-	}
-	if flags&linux.IORING_TIMEOUT_CLOCK_MASK == linux.IORING_TIMEOUT_CLOCK_MASK {
 		return linuxerr.EINVAL
 	}
 	if sqe.OffOrAddrOrCmdOp == 0 {
@@ -965,8 +969,12 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 	if !ok || args == nil {
 		return Result{Err: linuxerr.EINVAL}
 	}
-	isLinkUpdate := args.Flags&linux.IORING_LINK_TIMEOUT_UPDATE != 0
-	isUpdate := args.Flags&linux.IORING_TIMEOUT_UPDATE_MASK != 0
+	// Linux v6.18 io_uring/timeout.c:io_timeout_remove updates only when
+	// IORING_TIMEOUT_UPDATE is set. IORING_LINK_TIMEOUT_UPDATE alone passes
+	// prep as an update but removes a regular timeout through
+	// io_timeout_cancel.
+	isUpdate := args.Flags&linux.IORING_TIMEOUT_UPDATE != 0
+	isLinkUpdate := isUpdate && args.Flags&linux.IORING_LINK_TIMEOUT_UPDATE != 0
 
 	r.mu.Lock()
 	var list []*Request
@@ -986,6 +994,9 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 			break
 		}
 		already = true
+	}
+	if target != nil && isUpdate && !isLinkUpdate && !timeoutUpdateRejected(target.timeout, args) {
+		r.clearUpdatedTimeoutSeqLocked(target)
 	}
 	r.mu.Unlock()
 
@@ -1032,9 +1043,11 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		}
 	}
 
-	clock := r.clockForTimeoutFlags(args.Flags)
+	// Linux v6.18 io_timeout_update and io_linked_timeout_update re-arm the
+	// timer on the clock of the target (io_timeout_get_clock). Only the
+	// absolute or relative mode comes from the update.
+	clock := r.clockForTimeoutFlags(ts.flags)
 	setting, immediate := buildTimerSetting(clock, args.TS, args.Flags, ts.isMultishot)
-	ts.flags = args.Flags
 
 	if immediate {
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
@@ -1130,6 +1143,37 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 		}
 	}
 	return Result{Res: 0}
+}
+
+// timeoutUpdateRejected reports whether issueTimeoutRemove fails an update of
+// a timeout with state ts before it re-arms the timer.
+func timeoutUpdateRejected(ts *timeoutState, args *timeoutRemoveArgs) bool {
+	if ts == nil || ts.timer == nil {
+		return true
+	}
+	return ts.isMultishot && (args.Flags&linux.IORING_TIMEOUT_ABS != 0 || (args.TS.Sec == 0 && args.TS.Nsec == 0))
+}
+
+// clearUpdatedTimeoutSeqLocked applies the timeout->off = 0 of Linux v6.18
+// io_uring/timeout.c:io_timeout_update to target, which the caller has just
+// claimed for an update. The timeout no longer completes on the CQE count
+// (io_is_timeout_noseq), and a multishot timeout repeats without limit
+// (io_timeout_finish). Doing this where the update claims the target keeps a
+// concurrent CQE from completing it by count afterward.
+//
+// +checklocks:r.mu
+func (r *Ring) clearUpdatedTimeoutSeqLocked(target *Request) {
+	ts := target.timeout
+	if ts.isMultishot {
+		ts.infinite = true
+	}
+	if !ts.hasCount || target.countHeapSlot == 0 || r.cqEventSeq >= ts.targetSeq {
+		// A count already reached completes the target below, as Linux
+		// io_flush_timeouts would have before the update found it.
+		return
+	}
+	r.countHeapRemoveAtLocked(target.countHeapSlot - 1)
+	ts.hasCount = false
 }
 
 func countTimeoutLess(a, b *Request) bool {

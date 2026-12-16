@@ -742,7 +742,7 @@ func (r *Ring) registerCloneBuffers(t *kernel.Task, arg hostarch.Addr, nrArgs ui
 		return 0, linuxerr.EINVAL
 	}
 	if arg == 0 {
-		return 0, linuxerr.EFAULT
+		return 0, linuxerr.EINVAL
 	}
 	var cb linux.IOUringCloneBuffers
 	var raw [32]byte

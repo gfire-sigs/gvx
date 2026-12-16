@@ -25,9 +25,11 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
+	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -1208,7 +1210,8 @@ func TestLinuxParityPollUpdateEventsAndRegisterErrors(t *testing.T) {
 
 // TestLinuxParityRegisterNullArgReturnsEINVAL verifies that Linux v6.18
 // io_uring/register.c:__io_uring_register rejects a NULL arg with -EINVAL, not
-// -EFAULT, for IORING_REGISTER_PROBE, IOWQ_AFF, and IOWQ_MAX_WORKERS.
+// -EFAULT, for every opcode that checks !arg before it copies the argument.
+// io_uring_register_send_msg_ring does the same for SEND_MSG_RING.
 func TestLinuxParityRegisterNullArgReturnsEINVAL(t *testing.T) {
 	ctx, _, _, _ := newTestEnv(t, "linux-parity-register-null-arg")
 	var params linux.IOUringParams
@@ -1229,10 +1232,20 @@ func TestLinuxParityRegisterNullArgReturnsEINVAL(t *testing.T) {
 		{"probe", linux.IORING_REGISTER_PROBE, 4},
 		{"iowq_aff", linux.IORING_REGISTER_IOWQ_AFF, 1},
 		{"iowq_max_workers", linux.IORING_REGISTER_IOWQ_MAX_WORKERS, 2},
+		{"pbuf_ring", linux.IORING_REGISTER_PBUF_RING, 1},
+		{"unregister_pbuf_ring", linux.IORING_UNREGISTER_PBUF_RING, 1},
+		{"sync_cancel", linux.IORING_REGISTER_SYNC_CANCEL, 1},
+		{"file_alloc_range", linux.IORING_REGISTER_FILE_ALLOC_RANGE, 0},
+		{"pbuf_status", linux.IORING_REGISTER_PBUF_STATUS, 1},
+		{"clock", linux.IORING_REGISTER_CLOCK, 0},
+		{"clone_buffers", linux.IORING_REGISTER_CLONE_BUFFERS, 1},
 	} {
 		if _, err := r.Register(task, tc.op, 0, tc.nrArgs); !linuxerr.Equals(linuxerr.EINVAL, err) {
 			t.Errorf("Register(%s, arg=0) = %v, want EINVAL", tc.name, err)
 		}
+	}
+	if _, err := RegisterSendMsgRing(task, 0, 1); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("RegisterSendMsgRing(arg=0) = %v, want EINVAL", err)
 	}
 }
 
@@ -1425,4 +1438,393 @@ func TestLinuxParityDrainedRequestNotMatchedByCancelFD(t *testing.T) {
 	if got[2]&int32(linux.POLLOUT) == 0 || got[2] < 0 {
 		t.Errorf("CQE[2] res = %d, want positive mask containing POLLOUT", got[2])
 	}
+}
+
+// TestLinuxParityTimeoutUpdateKeepsTargetClock verifies two rules of Linux
+// v6.18 io_uring/timeout.c. io_timeout_remove_prep rejects a clock flag on
+// an update with -EINVAL, and io_timeout_update re-arms the timer on the clock
+// of the target timeout.
+func TestLinuxParityTimeoutUpdateKeepsTargetClock(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-timeout-update-clock")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+	_, boot := attachTestClocks(r)
+
+	for _, clockFlag := range []uint32{linux.IORING_TIMEOUT_BOOTTIME, linux.IORING_TIMEOUT_REALTIME} {
+		// addr2 is NULL: the flag check runs first and returns -EINVAL, so
+		// the copy that would return -EFAULT never happens.
+		sqe := sqeWithOpFlags(linux.IOUringSqe{
+			Opcode: linux.IORING_OP_TIMEOUT_REMOVE,
+		}, linux.IORING_TIMEOUT_UPDATE|clockFlag)
+		if err := prepTimeoutRemove(nil, &sqe, &Request{SQE: sqe, ring: r}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("prepTimeoutRemove(UPDATE|%#x) = %v, want EINVAL", clockFlag, err)
+		}
+	}
+
+	target := armTestTimeout(t, r, 9101, 30*time.Second, 0, linux.IORING_TIMEOUT_BOOTTIME)
+	upd := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT_REMOVE, UserData: 9102},
+		ring: r,
+	}
+	upd.SetArgs(&timeoutRemoveArgs{
+		TargetUserData: 9101,
+		Flags:          linux.IORING_TIMEOUT_UPDATE,
+		TS:             linux.DurationToTimespec(20 * time.Second),
+	})
+	if res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, upd); res.Err != nil {
+		t.Fatalf("issueTimeoutRemove(update) err = %v, want nil", res.Err)
+	}
+	if got := target.timeout.timer.Clock(); got != ktime.Clock(boot) {
+		t.Errorf("updated timer clock = %v, want the BOOTTIME clock of the target", got)
+	}
+	if !target.cancel(ctx) {
+		t.Fatal("target.cancel returned false")
+	}
+	waitForCQEs(t, r, view, 1, 2*time.Second)
+}
+
+// TestLinuxParityLinkTimeoutUpdateAloneRemovesTimeout verifies that Linux
+// v6.18 io_uring/timeout.c:io_timeout_remove treats IORING_LINK_TIMEOUT_UPDATE
+// without IORING_TIMEOUT_UPDATE as a removal. io_timeout_cancel searches
+// only regular timeouts, so a linked timeout with that user_data is not
+// touched and a regular one is cancelled.
+func TestLinuxParityLinkTimeoutUpdateAloneRemovesTimeout(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-link-update-alone")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+	attachTestClocks(r)
+
+	target := armTestTimeout(t, r, 9201, 30*time.Second, 0, 0)
+	rem := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT_REMOVE, UserData: 9202},
+		ring: r,
+	}
+	rem.SetArgs(&timeoutRemoveArgs{
+		TargetUserData: 9201,
+		Flags:          linux.IORING_LINK_TIMEOUT_UPDATE,
+		TS:             linux.DurationToTimespec(20 * time.Second),
+	})
+	res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, rem)
+	if res.Err != nil || res.Res != 0 {
+		t.Fatalf("issueTimeoutRemove(LINK_TIMEOUT_UPDATE alone) = %+v, want Res 0", res)
+	}
+	if res.postFinish != target || !linuxerr.Equals(linuxerr.ECANCELED, res.postFinishErr) {
+		t.Fatalf("removal result = %+v, want the target cancelled with ECANCELED", res)
+	}
+	// Finish the target as the dispatcher does for postFinish.
+	res.postFinish.finishFromIssuing(ctx, Result{Err: res.postFinishErr}, true)
+	cqes := waitForCQEs(t, r, view, 1, 2*time.Second)
+	if cqes[0].UserData != 9201 || cqes[0].Res != -int32(linuxerr.ECANCELED.Errno()) {
+		t.Fatalf("cqe = %+v, want UserData=9201 Res=-ECANCELED", cqes[0])
+	}
+}
+
+// TestLinuxParityUpdatedTimeoutIgnoresCount verifies that Linux v6.18
+// io_uring/timeout.c:io_timeout_update clears the completion count of the
+// target (timeout->off = 0). A count timeout that was updated waits for its
+// new expiry and does not complete when the count is reached.
+func TestLinuxParityUpdatedTimeoutIgnoresCount(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-updated-timeout-count")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	g := mapGuestRingView(t, ctx, fd, params)
+	attachTestClocks(r)
+
+	target := armTestTimeout(t, r, 9301, 30*time.Second, 1, 0)
+	upd := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT_REMOVE, UserData: 9302},
+		ring: r,
+	}
+	upd.SetArgs(&timeoutRemoveArgs{
+		TargetUserData: 9301,
+		Flags:          linux.IORING_TIMEOUT_UPDATE,
+		TS:             linux.DurationToTimespec(20 * time.Second),
+	})
+	if res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, upd); res.Err != nil {
+		t.Fatalf("issueTimeoutRemove(update) err = %v, want nil", res.Err)
+	}
+
+	// One NOP CQE reaches the original count of 1.
+	g.writeSQE(0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 9303})
+	g.storeWord(params.SqOff.Tail, 1)
+	if n, err := r.submitWithContext(ctx, 1); err != nil || n != 1 {
+		t.Fatalf("submit NOP = (%d, %v)", n, err)
+	}
+	// Count timeouts complete while the NOP CQE posts, so both CQEs would
+	// be visible here without the fix.
+	got := waitForCQEs(t, r, g, 1, 2*time.Second)
+	if len(got) != 1 || got[0].UserData != 9303 {
+		t.Fatalf("CQEs after the count was reached = %+v, want only the NOP", got)
+	}
+
+	if !target.cancel(ctx) {
+		t.Fatal("target.cancel returned false; the updated timeout completed early")
+	}
+	waitForCQEs(t, r, g, 1, 2*time.Second)
+}
+
+// TestLinuxParityUpdatedMultishotTimeoutRepeatsWithoutLimit verifies that the
+// timeout->off = 0 of Linux v6.18 io_uring/timeout.c:io_timeout_update also
+// removes the repeat limit of a multishot timeout: io_timeout_finish never
+// finishes a multishot timeout whose off is 0.
+func TestLinuxParityUpdatedMultishotTimeoutRepeatsWithoutLimit(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-updated-multishot")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	g := mapGuestRingView(t, ctx, fd, params)
+	attachTestClocks(r)
+
+	target := armTestTimeout(t, r, 9311, 30*time.Second, 3, linux.IORING_TIMEOUT_MULTISHOT)
+	if target.timeout.infinite {
+		t.Fatal("multishot timeout with 3 repeats is armed as unlimited")
+	}
+	upd := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_TIMEOUT_REMOVE, UserData: 9312},
+		ring: r,
+	}
+	upd.SetArgs(&timeoutRemoveArgs{
+		TargetUserData: 9311,
+		Flags:          linux.IORING_TIMEOUT_UPDATE,
+		TS:             linux.DurationToTimespec(20 * time.Second),
+	})
+	if res := issueTimeoutRemove(&IssueContext{Ctx: ctx, Ring: r}, upd); res.Err != nil {
+		t.Fatalf("issueTimeoutRemove(update) err = %v, want nil", res.Err)
+	}
+	if !target.timeout.infinite {
+		t.Error("updated multishot timeout keeps its repeat limit, want unlimited")
+	}
+	if !target.cancel(ctx) {
+		t.Fatal("target.cancel returned false")
+	}
+	waitForCQEs(t, r, g, 1, 2*time.Second)
+}
+
+// interruptedContext reports a pending interrupt, as a task with a pending
+// signal does.
+type interruptedContext struct {
+	context.Context
+}
+
+func (interruptedContext) Interrupted() bool { return true }
+
+// TestLinuxParityFilesUpdateIgnoresPendingSignal verifies that Linux v6.18
+// io_uring/rsrc.c:__io_sqe_files_update has no signal check. A pending signal
+// does not stop IORING_REGISTER_FILES_UPDATE or IORING_OP_FILES_UPDATE, and
+// every entry is applied.
+func TestLinuxParityFilesUpdateIgnoresPendingSignal(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "linux-parity-files-update-signal")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	// newTestEventFD drops its own reference at cleanup; each slot holds one.
+	f1 := newTestEventFD(t, ctx, k.VFS())
+	f1.IncRef()
+	f1.IncRef()
+	if err := r.registry.tryReserveFixedFiles(2); err != nil {
+		t.Fatalf("tryReserveFixedFiles: %v", err)
+	}
+	r.tableMu.Lock()
+	r.files = fileTable{
+		registered: true,
+		slots:      []*rsrcNode{newFileRsrcNode(f1, 0), newFileRsrcNode(f1, 0)},
+		allocStart: 0,
+		allocEnd:   2,
+	}
+	r.tableMu.Unlock()
+	defer r.clearFiles(ctx)
+
+	// Two entries of -1 clear both slots without any file lookup.
+	fds := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	uio := &usermem.BytesIO{Bytes: fds}
+	got, err := r.UpdateFilesFromOp(interruptedContext{ctx}, nil, uio, 0, false, 0, 2)
+	if err != nil || got != 2 {
+		t.Fatalf("UpdateFilesFromOp with a pending signal = (%d, %v), want (2, nil)", got, err)
+	}
+	r.tableMu.Lock()
+	cleared := r.files.slots[0] == nil && r.files.slots[1] == nil
+	r.tableMu.Unlock()
+	if !cleared {
+		t.Error("slots still hold files after the update")
+	}
+}
+
+// requireCancel runs tryCancel with crit and fails t unless the result is
+// wantErr, or Res wantRes when wantErr is nil.
+func requireCancel(t *testing.T, ctx context.Context, r *Ring, crit *cancelCriteria, wantErr error, wantRes int32) {
+	t.Helper()
+	res := r.tryCancel(ctx, crit)
+	if wantErr != nil {
+		if !errors.Is(res.Err, wantErr) {
+			t.Fatalf("tryCancel(%+v) = %+v, want %v", *crit, res, wantErr)
+		}
+		return
+	}
+	if res.Err != nil || res.Res != wantRes {
+		t.Fatalf("tryCancel(%+v) = %+v, want Res %d", *crit, res, wantRes)
+	}
+}
+
+// requireCQEs fails t unless got holds the user_data and res pairs of want,
+// in order.
+func requireCQEs(t *testing.T, got []linux.IOUringCqe, want ...linux.IOUringCqe) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("CQEs = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].UserData != want[i].UserData || got[i].Res != want[i].Res {
+			t.Fatalf("CQEs = %+v, want %+v", got, want)
+		}
+	}
+}
+
+// TestLinuxParityDeferredRequestsNotCancellable verifies that requests waiting
+// behind IOSQE_IO_DRAIN, and their link successors, cannot be cancelled.
+// Linux v6.18 io_uring/cancel.c:io_try_cancel searches io-wq, the poll hash,
+// waitid, futex, and timeout_list. Deferred requests sit on ctx->defer_list
+// and link successors hang off their head, so ASYNC_CANCEL returns -ENOENT
+// for both and they run once the drain releases them.
+func TestLinuxParityDeferredRequestsNotCancellable(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-deferred-cancel")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	attachTestClocks(r)
+	g := mapGuestRingView(t, ctx, fd, params)
+
+	// An armed timeout holds the drain; the drained head links to a NOP.
+	req0 := armTestTimeout(t, r, 9400, 30*time.Second, 0, 0)
+	g.writeSQE(0, linux.IOUringSqe{
+		Opcode:   linux.IORING_OP_NOP,
+		Flags:    linux.IOSQE_IO_DRAIN | linux.IOSQE_IO_LINK,
+		UserData: 9401,
+	})
+	g.writeSQE(1, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 9402})
+	g.storeWord(params.SqOff.Tail, 2)
+	if n, err := r.submitWithContext(ctx, 2); err != nil || n != 2 {
+		t.Fatalf("submit drained chain = (%d, %v), want (2, nil)", n, err)
+	}
+
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9401}, linuxerr.ENOENT, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9402}, linuxerr.ENOENT, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_OP | linux.IORING_ASYNC_CANCEL_ALL, opcode: linux.IORING_OP_NOP}, nil, 0)
+	requireCQEs(t, readAllCQEs(t, r, g))
+
+	// Ending the timeout releases the drain, and both NOPs run.
+	if !req0.cancel(ctx) {
+		t.Fatal("req0.cancel returned false")
+	}
+	requireCQEs(t, waitForCQEs(t, r, g, 3, 2*time.Second),
+		linux.IOUringCqe{UserData: 9400, Res: -int32(linuxerr.ECANCELED.Errno())},
+		linux.IOUringCqe{UserData: 9401},
+		linux.IOUringCqe{UserData: 9402})
+}
+
+// TestLinuxParityCancelAllCountsRunningAndEmpty verifies the result of
+// ASYNC_CANCEL with IORING_ASYNC_CANCEL_ALL or ANY. Linux v6.18
+// io_uring/cancel.c:__io_async_cancel returns the number of matches that
+// io_try_cancel does not report as -ENOENT. No match returns 0, not -ENOENT.
+// A request running on io-wq does not count: io_try_cancel replaces its
+// -EALREADY with the -ENOENT of the later lookups. A single-target cancel
+// still reports it as -EALREADY through the slow path.
+func TestLinuxParityCancelAllCountsRunningAndEmpty(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-cancel-all-count")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ALL}, nil, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY}, nil, 0)
+
+	// A request that a worker runs cannot be won, as io-wq reports
+	// IO_WQ_CANCEL_RUNNING for it.
+	running := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 9501},
+		ring: r,
+	}
+	registerTestRequest(t, r, running, reqRunning)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9501}, linuxerr.EALREADY, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ALL, userData: 9501}, nil, 0)
+
+	// A parked request is won and counts.
+	parked := &Request{
+		SQE:  linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 9502},
+		ring: r,
+	}
+	registerTestRequest(t, r, parked, reqWaiting)
+	requireCancel(t, ctx, r, &cancelCriteria{flags: linux.IORING_ASYNC_CANCEL_ANY}, nil, 1)
+	requireRequestState(t, parked, reqDone)
+
+	// Finish the running request as its worker would.
+	running.state.Store(reqWaiting)
+	running.cancelled.Store(0)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9501}, nil, 0)
+}
+
+// TestLinuxParityTimeoutIgnoresRegisteredClock verifies that Linux v6.18
+// io_uring/timeout.c:io_timeout_get_clock arms a TIMEOUT without a clock flag
+// on CLOCK_MONOTONIC even after IORING_REGISTER_CLOCK chose CLOCK_BOOTTIME.
+// ctx->clockid applies only to io_cqring_wait.
+func TestLinuxParityTimeoutIgnoresRegisteredClock(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-timeout-registered-clock")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 16, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	g := mapGuestRingView(t, ctx, fd, params)
+	mono, boot := attachTestClocks(r)
+
+	r.mu.Lock()
+	r.clockID = linux.CLOCK_BOOTTIME
+	r.mu.Unlock()
+	if got := r.Clock(); got != ktime.SampledClock(boot) {
+		t.Fatalf("enter-wait clock = %v, want the registered BOOTTIME clock", got)
+	}
+
+	target := armTestTimeout(t, r, 9601, 30*time.Second, 0, 0)
+	if got := target.timeout.timer.Clock(); got != ktime.Clock(mono) {
+		t.Errorf("TIMEOUT clock = %v, want CLOCK_MONOTONIC", got)
+	}
+	if !target.cancel(ctx) {
+		t.Fatal("target.cancel returned false")
+	}
+	waitForCQEs(t, r, g, 1, 2*time.Second)
 }
