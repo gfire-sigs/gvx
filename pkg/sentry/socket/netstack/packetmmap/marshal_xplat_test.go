@@ -107,14 +107,14 @@ func TestMarshalSockAddrHardwareTypeAndLen(t *testing.T) {
 	ethHdr := makeEthHeader(srcMAC)
 
 	cases := []struct {
-		name       string
-		st         *stack.Stack
-		version    int
-		nicID      tcpip.NICID
-		linkHdr    []byte
-		wantType   uint16
-		wantHalen  byte
-		wantAddr   [8]byte
+		name      string
+		st        *stack.Stack
+		version   int
+		nicID     tcpip.NICID
+		linkHdr   []byte
+		wantType  uint16
+		wantHalen byte
+		wantAddr  [8]byte
 	}{
 		{"v2_eth", st, linux.TPACKET_V2, ethID, ethHdr, linux.ARPHRD_ETHER, 6, wantSrc},
 		{"v1_eth", st, linux.TPACKET_V1, ethID, ethHdr, linux.ARPHRD_ETHER, 6, wantSrc},
@@ -203,6 +203,13 @@ func TestPopulatePacketMMapSockAddrNoDeadlockWithStackLock(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+
+	ep.mu.Lock()
+	gotFrames := ep.frames
+	ep.mu.Unlock()
+	if gotFrames == 0 {
+		t.Fatal("DeliverLinkPacket callback was never invoked")
+	}
 
 	// 2. RemoveNIC holds Stack.mu.Lock() while disabling IPv6 (which may emit
 	// MLD packets synchronously through packetsocket -> DeliverLinkPacket).

@@ -131,6 +131,8 @@ type nicOrderSnapshot struct {
 
 // nicsChanged marks the snapshots that depend on the set of NICs stale. The
 // caller holds s.mu for writing.
+//
+// +checklocks:s.mu
 func (s *Stack) nicsChanged() {
 	s.fib.nicGen.Add(1)
 	s.invalidateHostAddrs()

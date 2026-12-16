@@ -27,6 +27,8 @@ import (
 // populatePacketMMapSockAddr fills sll_hatype, sll_halen, and sll_addr on sll
 // without acquiring Stack.mu or any link endpoint mutex.
 func populatePacketMMapSockAddr(st *stack.Stack, pkt *stack.PacketBuffer, nicID tcpip.NICID, sll *linux.SockAddrLink) {
+	sll.HardwareAddr = [8]byte{}
+	sll.HardwareAddrLen = 0
 	var srcAddr tcpip.LinkAddress
 	if linkHdr := pkt.LinkHeader().Slice(); len(linkHdr) >= header.EthernetMinimumSize {
 		srcAddr = header.Ethernet(linkHdr).SourceAddress()
