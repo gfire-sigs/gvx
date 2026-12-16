@@ -689,9 +689,13 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	// long time. GVX_DEBUG_LOG shows the log.
 	dog := watchdog.New(k, watchdog.DefaultOpts)
 
+	var memoryExceeded atomic.Bool
+	var stopGuard func()
 	// Publish activeKernel before k.Start() while holding opMu so guest stdout
-	// never races ahead of control state. Closing kernelStartDone after k.Start()
-	// and dog.Start() keeps sandboxStateString from reporting "running" early.
+	// never races ahead of control state. Starting the memory guard and storing
+	// liveMemoryLimit before closing kernelStartDone and releasing opMu keeps
+	// control RPCs (stats, resource.update, and state inspection) from observing
+	// LimitBytes=0 or racing with memory-guard initialization.
 	startErr := func() error {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
@@ -713,6 +717,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 			return fmt.Errorf("%s: %w", startErrPrefix, err)
 		}
 		dog.Start()
+		stopGuard = sync.OnceFunc(s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded))
 		started = true
 		return nil
 	}()
@@ -722,6 +727,7 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	defer dog.Stop()
 	defer s.clearRunningKernel()
 	defer s.clearActiveKernel()
+	defer stopGuard()
 	s.emitEvent("sandbox", "started", nil)
 
 	doneCh := make(chan struct{})
@@ -749,10 +755,6 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 		case <-doneCh:
 		}
 	}()
-
-	var memoryExceeded atomic.Bool
-	stopGuard := sync.OnceFunc(s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded))
-	defer stopGuard()
 
 	tg.WaitExited()
 	s.killActiveExecSessions(k)
