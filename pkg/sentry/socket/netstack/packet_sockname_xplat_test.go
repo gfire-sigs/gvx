@@ -233,54 +233,59 @@ func TestPacketGetSockNameDevices(t *testing.T) {
 	}
 }
 
-func TestPacketGetSockNameProtocolTransitions(t *testing.T) {
-	env := newPacketSockTestEnv(t)
+func verifyProtocolTransitions(t *testing.T, env *pktTestEnv, cooked bool) {
+	t.Helper()
 	arpProto := uint16(header.ARPProtocolNumber)
 	ipv4Proto := uint16(header.IPv4ProtocolNumber)
+
+	s := env.newSock(t, cooked, 0)
+	got, gotLen := mustGetSockName(t, s)
+	assertSockAddrLink(t, got, gotLen, linux.SockAddrLink{Family: linux.AF_PACKET}, sockAddrLinkHeaderSize)
+
+	mustBindPkt(t, s, pktEthID, 0)
+	got, gotLen = mustGetSockName(t, s)
+	assertSockAddrLink(t, got, gotLen, linux.SockAddrLink{
+		Family: linux.AF_PACKET, InterfaceIndex: int32(pktEthID),
+		ARPHardwareType: linux.ARPHRD_ETHER, HardwareAddrLen: 6,
+		HardwareAddr: [8]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0b},
+	}, 18)
+
+	mustBindPkt(t, s, pktEthID, arpProto)
+	if got, _ := mustGetSockName(t, s); got.Protocol != packetHtons(arpProto) {
+		t.Fatalf("rebind ARP protocol = %#x", got.Protocol)
+	}
+	// Port == 0 preserves existing protocol.
+	mustBindPkt(t, s, pktEthID, 0)
+	if got, _ := mustGetSockName(t, s); got.Protocol != packetHtons(arpProto) {
+		t.Fatalf("preserve ARP protocol = %#x", got.Protocol)
+	}
+	mustBindPkt(t, s, pktEthID, ipv4Proto)
+	if got, _ := mustGetSockName(t, s); got.Protocol != packetHtons(ipv4Proto) {
+		t.Fatalf("rebind IPv4 protocol = %#x", got.Protocol)
+	}
+	mustBindPkt(t, s, 0, ipv4Proto)
+	got, gotLen = mustGetSockName(t, s)
+	assertSockAddrLink(t, got, gotLen, linux.SockAddrLink{
+		Family: linux.AF_PACKET, Protocol: packetHtons(ipv4Proto),
+	}, sockAddrLinkHeaderSize)
+}
+
+func TestPacketGetSockNameProtocolTransitions(t *testing.T) {
+	env := newPacketSockTestEnv(t)
 	const ethPAll uint16 = 0x0003
 
 	for _, cooked := range []bool{false, true} {
-		s := env.newSock(t, cooked, 0)
-		got, gotLen := mustGetSockName(t, s)
-		if gotLen != sockAddrLinkHeaderSize || got.Protocol != 0 || got.InterfaceIndex != 0 {
-			t.Fatalf("initial proto=0: (%+v, len=%d)", got, gotLen)
-		}
-
-		mustBindPkt(t, s, pktEthID, 0)
-		got, gotLen = mustGetSockName(t, s)
-		if gotLen != 18 || got.Protocol != 0 || got.ARPHardwareType != linux.ARPHRD_ETHER {
-			t.Fatalf("bind(eth, 0): (%+v, len=%d)", got, gotLen)
-		}
-
-		mustBindPkt(t, s, pktEthID, arpProto)
-		if got, _ := mustGetSockName(t, s); got.Protocol != packetHtons(arpProto) {
-			t.Fatalf("rebind ARP protocol = %#x", got.Protocol)
-		}
-
-		// Port == 0 preserves existing protocol.
-		mustBindPkt(t, s, pktEthID, 0)
-		if got, _ := mustGetSockName(t, s); got.Protocol != packetHtons(arpProto) {
-			t.Fatalf("preserve ARP protocol = %#x", got.Protocol)
-		}
-
-		mustBindPkt(t, s, pktEthID, ipv4Proto)
-		if got, _ := mustGetSockName(t, s); got.Protocol != packetHtons(ipv4Proto) {
-			t.Fatalf("rebind IPv4 protocol = %#x", got.Protocol)
-		}
-
-		mustBindPkt(t, s, 0, ipv4Proto)
-		got, gotLen = mustGetSockName(t, s)
-		if gotLen != sockAddrLinkHeaderSize || got.InterfaceIndex != 0 || got.ARPHardwareType != 0 {
-			t.Fatalf("rebind ifindex=0: (%+v, len=%d)", got, gotLen)
-		}
+		verifyProtocolTransitions(t, env, cooked)
 	}
 
 	sAll := env.newSock(t, false, tcpip.NetworkProtocolNumber(ethPAll))
 	mustBindPkt(t, sAll, pktEthID, 0)
 	got, gotLen := mustGetSockName(t, sAll)
-	if gotLen != 18 || got.Protocol != packetHtons(ethPAll) || got.HardwareAddrLen != 6 {
-		t.Fatalf("ETH_P_ALL: (%+v, len=%d)", got, gotLen)
-	}
+	assertSockAddrLink(t, got, gotLen, linux.SockAddrLink{
+		Family: linux.AF_PACKET, Protocol: packetHtons(ethPAll),
+		InterfaceIndex: int32(pktEthID), ARPHardwareType: linux.ARPHRD_ETHER,
+		HardwareAddrLen: 6, HardwareAddr: [8]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0b},
+	}, 18)
 }
 
 func TestPacketGetSockNameDeletedNICAndNilGuards(t *testing.T) {
