@@ -293,6 +293,7 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 		m.packetEP.HandlePacketMMapCopy(nicID, netProto, clone)
 	}
 	t := m.stack.Clock().Now()
+	st := m.stack
 	version := m.version
 	m.mu.Unlock()
 
@@ -301,7 +302,7 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 	hdrView := buffer.NewViewSize(int(macOffset))
 	m.marshalFrameHeader(version, t, pktBuf, macOffset, netOffset, dataLength, hdrView)
 	pktBuf.Truncate(int64(dataLength))
-	m.marshalSockAddr(version, pkt, netProto, nicID, hdrView)
+	m.marshalSockAddr(st, version, pkt, netProto, nicID, hdrView)
 
 	if err := m.rxRingBuffer.writeFrame(slot, hdrView, pktBuf); err != nil {
 		stats.DroppedPackets.Increment()
@@ -436,17 +437,47 @@ func toLinuxPacketType(pktType tcpip.PacketType) uint8 {
 	}
 }
 
-func (m *Endpoint) marshalSockAddr(version int, pkt *stack.PacketBuffer, netProto tcpip.NetworkProtocolNumber, nicID tcpip.NICID, view *buffer.View) {
+func (m *Endpoint) marshalSockAddr(st *stack.Stack, version int, pkt *stack.PacketBuffer, netProto tcpip.NetworkProtocolNumber, nicID tcpip.NICID, view *buffer.View) {
 	var sll linux.SockAddrLink
 	sll.Family = linux.AF_PACKET
 	sll.Protocol = socket.Htons(uint16(netProto))
 	sll.PacketType = toLinuxPacketType(pkt.PktType)
 	sll.InterfaceIndex = int32(nicID)
-	sll.HardwareAddrLen = header.EthernetAddressSize
 
+	var srcAddr tcpip.LinkAddress
 	if len(pkt.LinkHeader().Slice()) != 0 {
 		hdr := header.Ethernet(pkt.LinkHeader().Slice())
-		copy(sll.HardwareAddr[:], hdr.SourceAddress())
+		srcAddr = hdr.SourceAddress()
+	}
+	if st != nil {
+		if arpType, _, ok := st.NICLinkInfo(nicID); ok {
+			switch arpType {
+			case header.ARPHardwareNone:
+				sll.ARPHardwareType = linux.ARPHRD_NONE
+			case header.ARPHardwareLoopback:
+				sll.ARPHardwareType = linux.ARPHRD_LOOPBACK
+				sll.HardwareAddrLen = header.EthernetAddressSize
+				copy(sll.HardwareAddr[:header.EthernetAddressSize], srcAddr)
+			case header.ARPHardwareEther:
+				sll.ARPHardwareType = linux.ARPHRD_ETHER
+				sll.HardwareAddrLen = header.EthernetAddressSize
+				copy(sll.HardwareAddr[:header.EthernetAddressSize], srcAddr)
+			default:
+				sll.HardwareAddrLen = byte(copy(sll.HardwareAddr[:], srcAddr))
+			}
+		} else if len(srcAddr) > 0 {
+			n := copy(sll.HardwareAddr[:], srcAddr)
+			sll.HardwareAddrLen = byte(n)
+			if n == header.EthernetAddressSize {
+				sll.ARPHardwareType = linux.ARPHRD_ETHER
+			}
+		}
+	} else if len(srcAddr) > 0 {
+		n := copy(sll.HardwareAddr[:], srcAddr)
+		sll.HardwareAddrLen = byte(n)
+		if n == header.EthernetAddressSize {
+			sll.ARPHardwareType = linux.ARPHRD_ETHER
+		}
 	}
 	var hdrSize uint32
 	if version == linux.TPACKET_V2 {

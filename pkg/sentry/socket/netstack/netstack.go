@@ -3218,12 +3218,10 @@ func (s *sock) nonBlockingRead(ctx context.Context, dst usermem.IOSequence, peek
 		var addr linux.SockAddr
 		var addrLen uint32
 		if senderRequested {
-			addr, addrLen = socket.ConvertAddress(s.family, res.RemoteAddr)
-			switch v := addr.(type) {
-			case *linux.SockAddrLink:
-				v.Protocol = socket.Htons(uint16(res.LinkPacketInfo.Protocol))
-				v.PacketType = toLinuxPacketType(res.LinkPacketInfo.PktType)
-				addrLen = s.populatePacketRecvAddr(v, res.RemoteAddr)
+			if s.family == linux.AF_PACKET {
+				addr, addrLen = s.packetRecvAddr(res.RemoteAddr, res.LinkPacketInfo)
+			} else {
+				addr, addrLen = socket.ConvertAddress(s.family, res.RemoteAddr)
 			}
 		}
 

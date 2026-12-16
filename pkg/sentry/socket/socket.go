@@ -564,14 +564,23 @@ func AddressAndFamily(addr []byte) (tcpip.FullAddress, uint16, *syserr.Error) {
 		return out, family, nil
 
 	case linux.AF_PACKET:
-		var a linux.SockAddrLink
-		if len(addr) < sockAddrLinkSize {
+		const sockAddrLinkHeaderSize = 12 // offsetof(struct sockaddr_ll, sll_addr)
+		if len(addr) < sockAddrLinkHeaderSize {
 			return tcpip.FullAddress{}, family, syserr.ErrInvalidArgument
 		}
-		a.UnmarshalUnsafe(addr)
-		// TODO(https://gvisor.dev/issue/6530): Do not assume all interfaces have
-		// an ethernet address.
-		if a.Family != linux.AF_PACKET || a.HardwareAddrLen != header.EthernetAddressSize {
+		var a linux.SockAddrLink
+		if len(addr) < sockAddrLinkSize {
+			var padded [20]byte
+			buf := padded[:]
+			if len(buf) < sockAddrLinkSize {
+				buf = make([]byte, sockAddrLinkSize)
+			}
+			copy(buf, addr)
+			a.UnmarshalUnsafe(buf)
+		} else {
+			a.UnmarshalUnsafe(addr)
+		}
+		if a.Family != linux.AF_PACKET || int(a.HardwareAddrLen) > len(a.HardwareAddr) || len(addr) < sockAddrLinkHeaderSize+int(a.HardwareAddrLen) {
 			return tcpip.FullAddress{}, family, syserr.ErrInvalidArgument
 		}
 

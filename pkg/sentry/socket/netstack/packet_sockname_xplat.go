@@ -20,28 +20,55 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
-	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
+// Linux AF_PACKET getsockname(2) and recvfrom(2)/recvmsg(2) sockaddr_ll
+// encoding matching net/packet/af_packet.c:packet_getname() and packet_rcv().
+
 // sockAddrLinkHeaderSize is offsetof(struct sockaddr_ll, sll_addr) on Linux.
-// net/packet/af_packet.c:packet_getname() returns this offset plus sll_halen.
+// net/packet/af_packet.c:packet_getname() and packet_rcv() return this offset
+// plus sll_halen.
 const sockAddrLinkHeaderSize = 12
 
+// packetHtons converts a host-order 16-bit protocol number into network byte
+// order using stdlib encoding/binary so Tier 2 netstack files stay within their
+// import boundary and endian-safe.
 func packetHtons(v uint16) uint16 {
 	var buf [2]byte
 	binary.BigEndian.PutUint16(buf[:], v)
 	return binary.NativeEndian.Uint16(buf[:])
 }
 
-func (s *sock) lookupNICInfo(id tcpip.NICID) (*stack.NICInfo, bool) {
+func (s *sock) lookupNICLinkInfo(id tcpip.NICID) (header.ARPHardwareType, tcpip.LinkAddress, bool) {
 	if id == 0 || s.namespace == nil {
-		return nil, false
+		return header.ARPHardwareNone, "", false
 	}
 	epStack, ok := s.namespace.Stack().(*Stack)
-	if !ok || epStack == nil {
-		return nil, false
+	if !ok || epStack == nil || epStack.Stack == nil {
+		return header.ARPHardwareNone, "", false
 	}
-	return epStack.Stack.SingleNICInfo(id)
+	return epStack.Stack.NICLinkInfo(id)
+}
+
+// fillPacketHardwareAddr sets sll_hatype, sll_halen, and sll_addr on out.
+// Linux struct sockaddr_ll.sll_addr has an 8-byte ceiling; longer addresses are
+// clamped to len(out.HardwareAddr). ARPHRD_NONE devices never expose a
+// link-layer address (sll_halen == 0). ARPHRD_ETHER and ARPHRD_LOOPBACK devices
+// always report ETH_ALEN (6), zero-padded when linkAddr is empty (such as
+// loopback or a fresh IFF_TAP device before RTM_SETLINK).
+func fillPacketHardwareAddr(out *linux.SockAddrLink, arpType header.ARPHardwareType, linkAddr tcpip.LinkAddress) {
+	out.ARPHardwareType = toLinuxARPHardwareType(arpType)
+	out.HardwareAddr = [8]byte{}
+	switch arpType {
+	case header.ARPHardwareNone:
+		out.HardwareAddrLen = 0
+	case header.ARPHardwareEther, header.ARPHardwareLoopback:
+		copy(out.HardwareAddr[:header.EthernetAddressSize], linkAddr)
+		out.HardwareAddrLen = header.EthernetAddressSize
+	default:
+		n := copy(out.HardwareAddr[:], linkAddr)
+		out.HardwareAddrLen = byte(n)
+	}
 }
 
 // packetSockName constructs the Linux sockaddr_ll and address length for
@@ -52,36 +79,35 @@ func (s *sock) packetSockName(addr tcpip.FullAddress) (*linux.SockAddrLink, uint
 		Protocol:       packetHtons(addr.Port),
 		InterfaceIndex: int32(addr.NIC),
 	}
-	info, ok := s.lookupNICInfo(addr.NIC)
+	arpType, linkAddr, ok := s.lookupNICLinkInfo(addr.NIC)
 	if !ok {
 		return out, sockAddrLinkHeaderSize
 	}
-	out.ARPHardwareType = toLinuxARPHardwareType(info.ARPHardwareType)
-	if len(info.LinkAddress) > 0 {
-		n := copy(out.HardwareAddr[:], info.LinkAddress)
-		out.HardwareAddrLen = byte(n)
-	} else if info.ARPHardwareType == header.ARPHardwareLoopback {
-		// Linux loopback devices report ARPHRD_LOOPBACK with a 6-byte
-		// all-zero hardware address (ETH_ALEN).
-		out.HardwareAddrLen = header.EthernetAddressSize
-	}
+	fillPacketHardwareAddr(out, arpType, linkAddr)
 	return out, uint32(sockAddrLinkHeaderSize + int(out.HardwareAddrLen))
 }
 
-// populatePacketRecvAddr fills sll_hatype and adjusts sll_halen on a
-// sockaddr_ll returned by recvfrom(2)/recvmsg(2) on an AF_PACKET socket.
-func (s *sock) populatePacketRecvAddr(out *linux.SockAddrLink, remote tcpip.FullAddress) uint32 {
-	out.HardwareAddr = [8]byte{}
-	out.HardwareAddrLen = 0
-	if len(remote.LinkAddr) > 0 {
+// packetRecvAddr constructs the Linux sockaddr_ll and address length for
+// recvfrom(2)/recvmsg(2) on an AF_PACKET socket, avoiding a redundant
+// socket.ConvertAddress pass and handling deleted-NIC queued drains.
+func (s *sock) packetRecvAddr(remote tcpip.FullAddress, info tcpip.LinkPacketInfo) (*linux.SockAddrLink, uint32) {
+	out := &linux.SockAddrLink{
+		Family:         linux.AF_PACKET,
+		Protocol:       packetHtons(uint16(info.Protocol)),
+		InterfaceIndex: int32(remote.NIC),
+		PacketType:     toLinuxPacketType(info.PktType),
+	}
+	if arpType, _, ok := s.lookupNICLinkInfo(remote.NIC); ok {
+		fillPacketHardwareAddr(out, arpType, remote.LinkAddr)
+	} else if len(remote.LinkAddr) > 0 {
+		// If the ingress NIC was removed while the packet waited in the receive
+		// queue, preserve the queued source hardware address and report
+		// ARPHRD_ETHER when a 6-byte Ethernet source address was captured.
 		n := copy(out.HardwareAddr[:], remote.LinkAddr)
 		out.HardwareAddrLen = byte(n)
-	}
-	if info, ok := s.lookupNICInfo(remote.NIC); ok {
-		out.ARPHardwareType = toLinuxARPHardwareType(info.ARPHardwareType)
-		if out.HardwareAddrLen == 0 && info.ARPHardwareType == header.ARPHardwareLoopback {
-			out.HardwareAddrLen = header.EthernetAddressSize
+		if n == header.EthernetAddressSize {
+			out.ARPHardwareType = linux.ARPHRD_ETHER
 		}
 	}
-	return uint32(sockAddrLinkHeaderSize + int(out.HardwareAddrLen))
+	return out, uint32(sockAddrLinkHeaderSize + int(out.HardwareAddrLen))
 }

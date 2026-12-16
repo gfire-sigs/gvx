@@ -192,7 +192,16 @@ seam pkg/tcpip/transport/tcp/snd.go
 # bind(2) checks ip_unprivileged_port_start (pkg/sentry/socket/netstack/bindport_xplat.go).
 # getsockopt(SOL_IP, SO_IP_SET) resolves set names for iptables
 # (pkg/sentry/socket/netfilter/ipset_sockopt_xplat.go).
+# AF_PACKET GetSockName and nonBlockingRead delegate sockaddr_ll encoding to
+# pkg/sentry/socket/netstack/packet_sockname_xplat.go.
 seam pkg/sentry/socket/netstack/netstack.go
+# Content seam: AddressAndFamily accepts Linux variable-length AF_PACKET sockaddr_ll
+# buffers (12 + sll_halen bytes) so getsockname/recvfrom addresses round-trip through
+# sendto/sendmsg and Sentry strace.
+seam pkg/sentry/socket/socket.go
+# Content seam: PACKET_RX_RING marshalSockAddr populates sll_hatype and sll_halen from
+# Stack.NICLinkInfo (pkg/tcpip/stack/nic_linkinfo_xplat.go).
+seam pkg/sentry/socket/netstack/packetmmap/endpoint.go
 # /sys/class/net and /sys/module/nf_conntrack (pkg/sentry/fsimpl/sys/netclass_xplat.go).
 # /sys/block, /sys/class/block, and /sys/dev/block list the disks of the sandbox
 # (pkg/sentry/fsimpl/sys/blockclass_xplat.go).
