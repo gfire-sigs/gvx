@@ -62,7 +62,7 @@ wait_neigh() {
         sleep 0.05
         i=$((i + 1))
     done
-    ip neigh show 10.9.0.2 dev br0
+    ip neigh show 10.9.0.2 dev br0 >&2
     return 1
 }
 

@@ -516,9 +516,9 @@ func TestLocalIPConflictGARPDefendsAddressWithoutPoisoningNeighbor(t *testing.T)
 
 func TestGratuitousARPPointToPointAndHostSubnets(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		local    netip.Prefix
-		peer     netip.Addr
+		name  string
+		local netip.Prefix
+		peer  netip.Addr
 	}{
 		{"rfc3021_slash31", netip.MustParsePrefix("10.9.1.0/31"), netip.MustParseAddr("10.9.1.1")},
 		{"host_route_slash32", netip.MustParsePrefix("10.9.2.1/32"), netip.MustParseAddr("10.9.2.2")},

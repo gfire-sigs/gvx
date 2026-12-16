@@ -15,6 +15,7 @@
 package stack
 
 import (
+	"net/netip"
 	"slices"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -93,7 +94,7 @@ func (s *Stack) DropGratuitousARP(nicID tcpip.NICID) bool {
 // IsSubnetBroadcastReadOnly reports whether addr is a subnet-local IPv4
 // broadcast address on nicID without taking a reference or acquiring the
 // exclusive AddressableEndpointState write lock.
-func (s *Stack) IsSubnetBroadcastReadOnly(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) bool {
+func (s *Stack) IsSubnetBroadcastReadOnly(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
 	if !addr.Is4() || nicID == 0 {
 		return false
 	}
