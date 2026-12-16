@@ -19,8 +19,10 @@ package systrap
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -36,6 +38,16 @@ const (
 	// trapTableAddrRange ([0x60000, 0x70000)).
 	usertrapRangeStart = uintptr(0x60000)
 	usertrapRangeEnd   = uintptr(0x70000)
+
+	// disableSyscallPatchingEnv selects whether amd64 systrap disables usertrap
+	// syscall patching before the first guest switch. Accepted values: "auto"
+	// (default), "1"/"true"/"on" (disable), and "0"/"false"/"off" (keep enabled
+	// unless host-sealed pages overlap [0x60000, 0x70000)).
+	disableSyscallPatchingEnv = "GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING"
+
+	// gvisorKernelVersion matches pkg/sentry/kernel/version.LinuxVersion across
+	// both pre-2026 (4.4.0) and current (-gvisor) gVisor releases.
+	gvisorKernelVersion = "#1 SMP Sun Jan 10 15:06:54 PST 2016"
 )
 
 // sealedHoles lists the address ranges that the host kernel refuses to unmap.
@@ -60,8 +72,106 @@ var (
 	// any restored syscalls and disable usertrap before switching to the guest.
 	usertrapRangeSealed atomic.Bool
 
+	// hostKernelRelease and hostKernelVersion cache uname(2) on amd64 during
+	// package init before hostlockdown.Apply installs seccomp filters.
+	hostKernelRelease string
+	hostKernelVersion string
+
+	// nestedUsertrapPolicyMu serializes lazy evaluation of the process-wide
+	// amd64 host-kernel and environment usertrap policy.
+	nestedUsertrapPolicyMu     sync.Mutex
+	nestedUsertrapPolicyReady  atomic.Bool
+	nestedUsertrapHostDisabled atomic.Bool
+	nestedUsertrapHostReason   atomic.Pointer[string]
+
 	nestedUsertrapLogOnce sync.Once
 )
+
+func init() {
+	if runtime.GOARCH != "amd64" {
+		return
+	}
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err == nil {
+		hostKernelRelease = unix.ByteSliceToString(uts.Release[:])
+		hostKernelVersion = unix.ByteSliceToString(uts.Version[:])
+	}
+}
+
+func isGVisorHostKernel(release, version string) bool {
+	rel := strings.ToLower(strings.TrimSpace(release))
+	if strings.HasSuffix(rel, "-gvisor") {
+		return true
+	}
+	return strings.TrimSpace(version) == gvisorKernelVersion
+}
+
+func gvisorHostReason(release string) string {
+	if rel := strings.TrimSpace(release); rel != "" {
+		return fmt.Sprintf("gVisor host kernel %q", rel)
+	}
+	return "gVisor host kernel"
+}
+
+// evalNestedUsertrapPolicy decides whether amd64 systrap should disable
+// usertrap syscall patching from the environment override and cached host
+// uname strings.
+func evalNestedUsertrapPolicy(goarch, envVal, release, version string) (disable bool, reason string, warn bool) {
+	if goarch != "amd64" {
+		return false, "", false
+	}
+	mode := strings.ToLower(strings.TrimSpace(envVal))
+	switch mode {
+	case "1", "true", "on":
+		return true, fmt.Sprintf("%s=%s", disableSyscallPatchingEnv, mode), false
+	case "0", "false", "off":
+		return false, "", false
+	case "", "auto":
+		if isGVisorHostKernel(release, version) {
+			return true, gvisorHostReason(release), false
+		}
+		return false, "", false
+	default:
+		if isGVisorHostKernel(release, version) {
+			return true, gvisorHostReason(release), true
+		}
+		return false, "", true
+	}
+}
+
+func initNestedUsertrapPolicy() {
+	nestedUsertrapPolicyMu.Lock()
+	defer nestedUsertrapPolicyMu.Unlock()
+	if nestedUsertrapPolicyReady.Load() {
+		return
+	}
+	rawEnv := os.Getenv(disableSyscallPatchingEnv)
+	disable, reason, warn := evalNestedUsertrapPolicy(runtime.GOARCH, rawEnv, hostKernelRelease, hostKernelVersion)
+	if warn {
+		log.Warningf("systrap: unknown %s value %q; falling back to auto", disableSyscallPatchingEnv, rawEnv)
+	}
+	if reason != "" {
+		r := reason
+		nestedUsertrapHostReason.Store(&r)
+	} else {
+		nestedUsertrapHostReason.Store(nil)
+	}
+	nestedUsertrapHostDisabled.Store(disable)
+	nestedUsertrapPolicyReady.Store(true)
+}
+
+func shouldDisableNestedUsertrap() bool {
+	if runtime.GOARCH != "amd64" {
+		return false
+	}
+	if usertrapRangeSealed.Load() {
+		return true
+	}
+	if !nestedUsertrapPolicyReady.Load() {
+		initNestedUsertrapPolicy()
+	}
+	return nestedUsertrapHostDisabled.Load()
+}
 
 func hasAnySealedHoles() bool {
 	return sealedHolesSnapshot.Load() != nil
@@ -99,11 +209,13 @@ func recordSealedHole(hole mapsRegion) {
 }
 
 // ensureNestedUsertrapDisabled disables usertrap syscall patching in s when
-// the host kernel seals pages in [usertrapRangeStart, usertrapRangeEnd).
+// host-sealed pages overlap [usertrapRangeStart, usertrapRangeEnd), the host
+// kernel is gVisor, or GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING requests it.
 // Running UnpatchSyscalls before the first guest switch also reverts any
-// syscall patches carried over from a bare-metal checkpoint snapshot.
+// syscall patches carried over from a bare-metal checkpoint snapshot while
+// leaving global disableSyscallPatching false so vsyscall emulation works.
 func (s *subprocess) ensureNestedUsertrapDisabled(ctx pkgcontext.Context, mm platform.MemoryManager) error {
-	if !usertrapRangeSealed.Load() || s.nestedUsertrapHandled.Load() {
+	if !shouldDisableNestedUsertrap() || s.nestedUsertrapHandled.Load() {
 		return nil
 	}
 	return s.disableNestedUsertrapSlow(ctx, mm)
@@ -112,14 +224,22 @@ func (s *subprocess) ensureNestedUsertrapDisabled(ctx pkgcontext.Context, mm pla
 func (s *subprocess) disableNestedUsertrapSlow(ctx pkgcontext.Context, mm platform.MemoryManager) error {
 	if s.usertrap != nil {
 		if err := s.usertrap.UnpatchSyscalls(ctx, mm); err != nil {
-			ctx.Warningf("Killing subprocess after failing to disable usertrap for host-sealed range: %v", err)
+			ctx.Warningf("Killing subprocess after failing to disable usertrap syscall patching: %v", err)
 			s.kill()
 			return err
 		}
 	}
 	s.nestedUsertrapHandled.Store(true)
 	nestedUsertrapLogOnce.Do(func() {
-		log.Infof("systrap: host kernel seals pages in [%#x, %#x); disabling usertrap syscall patching", usertrapRangeStart, usertrapRangeEnd)
+		if usertrapRangeSealed.Load() {
+			log.Infof("systrap: host kernel seals pages in [%#x, %#x); disabling usertrap syscall patching", usertrapRangeStart, usertrapRangeEnd)
+			return
+		}
+		if reason := nestedUsertrapHostReason.Load(); reason != nil && *reason != "" {
+			log.Infof("systrap: disabling usertrap syscall patching (%s)", *reason)
+			return
+		}
+		log.Infof("systrap: disabling usertrap syscall patching")
 	})
 	return nil
 }

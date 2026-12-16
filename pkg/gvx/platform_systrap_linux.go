@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 
 	"z.gfire.dev/gvx/pkg/sentry/platform"
@@ -34,25 +33,8 @@ const linuxSystrapName = "systrap"
 // globalPool keeps the memory file of the first platform. Every sandbox in the
 // process shares that instance.
 var sharedSystrap = sync.OnceValues(func() (*systrap.Systrap, error) {
-	return systrap.New(platform.Options{
-		DisableSyscallPatching: disableSystrapSyscallPatching(),
-	})
+	return systrap.New(platform.Options{})
 })
-
-// disableSystrapSyscallPatching reports whether the usertrap trampoline must
-// be bypassed. Nested gVisor hosts can lose the trampoline GS base at syscall
-// entry.
-func disableSystrapSyscallPatching() bool {
-	if os.Getenv("GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING") != "" {
-		return true
-	}
-	release, err := os.ReadFile("/proc/sys/kernel/osrelease")
-	return err == nil && isGVisorKernelRelease(string(release))
-}
-
-func isGVisorKernelRelease(release string) bool {
-	return strings.Contains(release, "gvisor")
-}
 
 // openSystrap starts the upstream gVisor systrap platform. Linux needs no
 // hypervisor backend: the upstream platform runs the guest in stub processes
