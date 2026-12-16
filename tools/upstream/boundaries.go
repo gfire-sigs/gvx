@@ -713,6 +713,12 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
+		pkg:       "pkg/tcpip/network/arp",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/tcpip/*"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
 		pkg:       "pkg/tcpip/network/ipv4",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/state", "pkg/tcpip/*"},
@@ -1200,7 +1206,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/platform", "unit tests provide a minimal platform.Platform stub"},
 	{[]string{"pkg/sentry/fsimpl/devpts"}, "pkg/sentry/fsimpl/cgroup2fs", "devpts VFS unit tests pass cgroup2fs.NewFilesystem to Kernel.Init"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},
-	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/socket/netstack/packetmmap", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
+	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/socket/netstack/packetmmap", "pkg/tcpip/network/arp", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
 	{[]string{"pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/waiter", "socket and stack tests register readiness waiters"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/abi/linux/errno", "netlink unit tests assert Linux errno constants"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/errors/linuxerr", "netlink unit tests compare linuxerr return values"},
