@@ -27,8 +27,12 @@ import (
 type ProxyARPPolicy func(nic tcpip.NICID) bool
 
 // SetProxyARPPolicy installs the policy of the stack. A stack without a policy
-// answers only for its own addresses.
+// answers only for its own addresses. Passing nil clears the policy.
 func (s *Stack) SetProxyARPPolicy(p ProxyARPPolicy) {
+	if p == nil {
+		s.fib.proxyARP.Store(nil)
+		return
+	}
 	s.fib.proxyARP.Store(&p)
 }
 
@@ -50,7 +54,7 @@ func (s *Stack) ProxyARPReply(nicID tcpip.NICID, sender, target tcpip.Address) b
 		return false
 	}
 	policy := s.fib.proxyARP.Load()
-	if policy == nil || !(*policy)(nicID) {
+	if policy == nil || *policy == nil || !(*policy)(nicID) {
 		return false
 	}
 	s.mu.RLock()
@@ -71,15 +75,43 @@ type DropGratuitousARPPolicy func(nic tcpip.NICID) bool
 
 // SetDropGratuitousARPPolicy installs the gratuitous ARP drop policy of the
 // stack. A stack without a policy accepts gratuitous ARP updates for existing
-// neighbor entries.
+// neighbor entries. Passing nil clears the policy.
 func (s *Stack) SetDropGratuitousARPPolicy(p DropGratuitousARPPolicy) {
+	if p == nil {
+		s.fib.dropGARP.Store(nil)
+		return
+	}
 	s.fib.dropGARP.Store(&p)
 }
 
 // DropGratuitousARP reports whether the NIC drops gratuitous ARP updates.
 func (s *Stack) DropGratuitousARP(nicID tcpip.NICID) bool {
 	policy := s.fib.dropGARP.Load()
-	return policy != nil && (*policy)(nicID)
+	return policy != nil && *policy != nil && (*policy)(nicID)
+}
+
+// IsSubnetBroadcastReadOnly reports whether addr is a subnet-local IPv4
+// broadcast address on nicID without taking a reference or acquiring the
+// exclusive AddressableEndpointState write lock.
+func (s *Stack) IsSubnetBroadcastReadOnly(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) bool {
+	if !addr.Is4() || nicID == 0 {
+		return false
+	}
+	s.mu.RLock()
+	nic, ok := s.nics[nicID]
+	s.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	ep, ok := nic.getNetworkEndpoint(protocol).(AddressableEndpoint)
+	if !ok {
+		return false
+	}
+	addressEndpoint := ep.AcquireAssignedAddress(addr, false /* allowTemp */, NeverPrimaryEndpoint, true /* readOnly */)
+	if addressEndpoint == nil {
+		return false
+	}
+	return header.IsIPv4SubnetBroadcast(addressEndpoint.Subnet(), addr)
 }
 
 // FallbackARPSource returns the primary IPv4 address of the first NIC, other

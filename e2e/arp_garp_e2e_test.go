@@ -88,14 +88,16 @@ mk k 02:00:00:00:00:09 10.9.0.9
 # Container A at 10.9.0.2 with MAC ...:0a populates br0 neighbor cache.
 mk a 02:00:00:00:00:0a 10.9.0.2
 ping -c 1 -W 2 10.9.0.2 >/dev/null
-echo "NEIGH-INIT $(wait_neigh 02:00:00:00:00:0a)"
+neigh=$(wait_neigh 02:00:00:00:00:0a)
+echo "NEIGH-INIT $neigh"
 
 # Swap to container B at 10.9.0.2 with MAC ...:0b and announce via GARP request.
 ip link del va
 ip netns del nsa
 mk b 02:00:00:00:00:0b 10.9.0.2
 ip netns exec nsb python3 /tmp/garp.py eb 10.9.0.2 request 02:00:00:00:00:0b
-echo "NEIGH-AFTER-REQ $(wait_neigh 02:00:00:00:00:0b)"
+neigh=$(wait_neigh 02:00:00:00:00:0b)
+echo "NEIGH-AFTER-REQ $neigh"
 ping -c 1 -W 2 10.9.0.2 >/dev/null
 echo "GARP-REQUEST-OK"
 
@@ -104,7 +106,8 @@ ip link del vb
 ip netns del nsb
 mk c 02:00:00:00:00:0d 10.9.0.2
 ip netns exec nsc python3 /tmp/garp.py ec 10.9.0.2 reply 02:00:00:00:00:0d
-echo "NEIGH-AFTER-REPLY $(wait_neigh 02:00:00:00:00:0d)"
+neigh=$(wait_neigh 02:00:00:00:00:0d)
+echo "NEIGH-AFTER-REPLY $neigh"
 ping -c 1 -W 2 10.9.0.2 >/dev/null
 echo "GARP-REPLY-OK"
 

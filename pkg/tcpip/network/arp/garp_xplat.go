@@ -29,32 +29,48 @@ import (
 // isValidUnicastIPv4 reports whether addr is a unicast IPv4 address usable as
 // an ARP sender or reply target on this NIC. It rejects 0.0.0.0/8, 127.0.0.0/8,
 // 224.0.0.0/4, 240.0.0.0/4 (including 255.255.255.255), and local subnet
-// broadcast addresses.
+// broadcast addresses using a read-only address lookup.
 func (e *endpoint) isValidUnicastIPv4(addr netip.Addr) bool {
 	if !addr.Is4() || header.IPv4CurrentNetworkSubnet.Contains(addr) ||
 		addr.IsLoopback() || addr.IsMulticast() || addr.As4()[0] >= 240 {
 		return false
 	}
-	return !e.protocol.stack.IsSubnetBroadcast(e.nic.ID(), header.IPv4ProtocolNumber, addr)
+	return !e.protocol.stack.IsSubnetBroadcastReadOnly(e.nic.ID(), header.IPv4ProtocolNumber, addr)
 }
 
-// isValidGARPSender validates that an ARP announcement or reply carries a
-// usable unicast IPv4 sender address and a valid unicast Ethernet sender MAC.
-func (e *endpoint) isValidGARPSender(addr netip.Addr, linkAddr tcpip.LinkAddress) bool {
-	return e.isValidUnicastIPv4(addr) && header.IsValidUnicastEthernetAddress(linkAddr)
-}
-
-// isValidLocalOrProxyARPTarget reports whether an incoming ARP request targets
-// a unicast IPv4 address owned by this NIC or answered via proxy ARP.
-// Rejecting broadcast, multicast, loopback, and unspecified targets before
-// CheckLocalAddress prevents answering requests for 255.255.255.255 or local
-// subnet broadcast addresses, which ipv4.endpoint treats as assigned.
-func (e *endpoint) isValidLocalOrProxyARPTarget(h header.ARP, targetAddr netip.Addr) bool {
+// shouldReplyARPRequest validates an incoming ARP request, handles gratuitous
+// ARP requests (senderAddr == targetAddr) without re-validating targetAddr, and
+// reports whether the NIC should transmit an ARP reply.
+func (e *endpoint) shouldReplyARPRequest(pkt *stack.PacketBuffer, targetAddr, senderAddr netip.Addr, senderLinkAddr tcpip.LinkAddress) bool {
+	stats := e.stats.arp
 	if !e.isValidUnicastIPv4(targetAddr) {
+		stats.requestsReceivedUnknownTargetAddress.Increment()
 		return false
 	}
-	return e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, targetAddr) ||
-		e.protocol.stack.ProxyARPReply(e.nic.ID(), tcpip.AddrFrom4Slice(h.ProtocolAddressSender()), targetAddr)
+	if senderAddr == targetAddr {
+		// Validate the sender MAC lock-free before querying policy or locks.
+		if !header.IsValidUnicastEthernetAddress(senderLinkAddr) {
+			stats.requestsReceivedUnknownTargetAddress.Increment()
+			return false
+		}
+		// Match Linux arp_process(): drop_gratuitous_arp=1 drops GARP requests
+		// before both local-address defense and neighbor-table updates.
+		if e.protocol.stack.DropGratuitousARP(e.nic.ID()) {
+			return false
+		}
+		if e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, targetAddr) {
+			return true
+		}
+		stats.requestsReceivedUnknownTargetAddress.Increment()
+		e.handleGratuitousARPRequest(pkt, senderAddr, senderLinkAddr)
+		return false
+	}
+	if e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, targetAddr) ||
+		e.protocol.stack.ProxyARPReply(e.nic.ID(), senderAddr, targetAddr) {
+		return true
+	}
+	stats.requestsReceivedUnknownTargetAddress.Increment()
+	return false
 }
 
 // handleGratuitousARPRequest updates an existing neighbor entry when a
@@ -63,19 +79,8 @@ func (e *endpoint) isValidLocalOrProxyARPTarget(h header.ARP, targetAddr netip.A
 // net/ipv4/arp.c:arp_process() with arp_accept=0. Checking NeighborLookup first
 // avoids inflating DroppedConfirmationForNoninitiatedNeighbor on sibling bridge
 // ports, and HandleNeighborConfirmation itself never creates new entries.
-func (e *endpoint) handleGratuitousARPRequest(pkt *stack.PacketBuffer, h header.ARP, targetAddr netip.Addr) {
+func (e *endpoint) handleGratuitousARPRequest(pkt *stack.PacketBuffer, senderAddr netip.Addr, senderLinkAddr tcpip.LinkAddress) {
 	if pkt.PktType != tcpip.PacketBroadcast && pkt.PktType != tcpip.PacketHost {
-		return
-	}
-	senderAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
-	if senderAddr != targetAddr {
-		return
-	}
-	if e.protocol.stack.DropGratuitousARP(e.nic.ID()) {
-		return
-	}
-	senderLinkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
-	if !e.isValidGARPSender(senderAddr, senderLinkAddr) {
 		return
 	}
 	if _, ok, err := e.protocol.stack.NeighborLookup(e.nic.ID(), header.IPv4ProtocolNumber, senderAddr); err != nil || !ok {
@@ -101,12 +106,22 @@ func (e *endpoint) handleGratuitousARPRequest(pkt *stack.PacketBuffer, h header.
 // Stale (Solicited: false, Override: true), matching Linux arp_process().
 // Non-gratuitous replies keep upstream RFC 4861 Override: false semantics.
 func (e *endpoint) handleARPReply(pkt *stack.PacketBuffer, h header.ARP) {
-	addr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
+	if pkt.PktType != tcpip.PacketHost && pkt.PktType != tcpip.PacketBroadcast {
+		return
+	}
 	linkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
-	if !e.isValidGARPSender(addr, linkAddr) {
+	// Check sender MAC lock-free before querying subnet broadcast state.
+	if !header.IsValidUnicastEthernetAddress(linkAddr) {
+		return
+	}
+	addr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
+	if !e.isValidUnicastIPv4(addr) {
 		return
 	}
 
+	// Notify in-kernel IPv4 DAD before applying drop_gratuitous_arp so duplicate
+	// address conflict detection remains active even when GARP neighbor cache
+	// updates are suppressed.
 	e.mu.Lock()
 	e.dad.StopLocked(addr, &stack.DADDupAddrDetected{HolderLinkAddress: linkAddr})
 	e.mu.Unlock()
@@ -114,8 +129,7 @@ func (e *endpoint) handleARPReply(pkt *stack.PacketBuffer, h header.ARP) {
 	targetAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
 	isGARP := addr == targetAddr
 	if isGARP {
-		if (pkt.PktType != tcpip.PacketBroadcast && pkt.PktType != tcpip.PacketHost) ||
-			e.protocol.stack.DropGratuitousARP(e.nic.ID()) ||
+		if e.protocol.stack.DropGratuitousARP(e.nic.ID()) ||
 			e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, addr) {
 			return
 		}

@@ -377,17 +377,29 @@ func TestGratuitousARPPreservesStaticNeighbor(t *testing.T) {
 }
 
 func TestGratuitousARPSameMACDoesNotPromoteOrDemote(t *testing.T) {
-	env := newGARPTestEnv(t)
-	env.seedReachableNeighbor(t, peerIP, oldMAC)
+	t.Run("reachable_not_demoted", func(t *testing.T) {
+		env := newGARPTestEnv(t)
+		env.seedReachableNeighbor(t, peerIP, oldMAC)
+		for _, kind := range garpKinds {
+			env.injectARP(kind.op, peerIP, peerIP, oldMAC, kind.tha, kind.pktType)
+		}
+		got := env.mustFindNeighbor(t, peerIP)
+		if got.LinkAddr != oldMAC || got.State != stack.Reachable {
+			t.Fatalf("neighbor %s = (%s, %s), want (%s, Reachable)", peerIP, got.LinkAddr, got.State, oldMAC)
+		}
+	})
 
-	for _, kind := range garpKinds {
-		env.injectARP(kind.op, peerIP, peerIP, oldMAC, kind.tha, kind.pktType)
-	}
-
-	got := env.mustFindNeighbor(t, peerIP)
-	if got.LinkAddr != oldMAC || got.State != stack.Reachable {
-		t.Fatalf("neighbor %s = (%s, %s), want (%s, Reachable)", peerIP, got.LinkAddr, got.State, oldMAC)
-	}
+	t.Run("stale_not_promoted", func(t *testing.T) {
+		env := newGARPTestEnv(t)
+		env.seedStaleNeighbor(t, peerIP, oldMAC)
+		for _, kind := range garpKinds {
+			env.injectARP(kind.op, peerIP, peerIP, oldMAC, kind.tha, kind.pktType)
+		}
+		got := env.mustFindNeighbor(t, peerIP)
+		if got.LinkAddr != oldMAC || got.State != stack.Stale {
+			t.Fatalf("neighbor %s = (%s, %s), want (%s, Stale)", peerIP, got.LinkAddr, got.State, oldMAC)
+		}
+	})
 }
 
 func TestGratuitousARPWithProxyARPDoesNotReplyOrCreateEntry(t *testing.T) {
@@ -460,22 +472,92 @@ func TestDropGratuitousARPPolicyDropsGARPOnly(t *testing.T) {
 	if gotOther.LinkAddr != newMAC || gotOther.State != stack.Reachable {
 		t.Fatalf("regular reply neighbor = (%s, %s), want (%s, Reachable)", gotOther.LinkAddr, gotOther.State, newMAC)
 	}
+
+	// Clearing policies with nil must not panic and must resume GARP updates.
+	env.s.SetDropGratuitousARPPolicy(nil)
+	env.s.SetProxyARPPolicy(nil)
+	env.injectARP(header.ARPRequest, peerIP, peerIP, newMAC, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), tcpip.PacketBroadcast)
+	got = env.mustFindNeighbor(t, peerIP)
+	if got.LinkAddr != newMAC || got.State != stack.Stale {
+		t.Fatalf("neighbor after clearing drop policy = (%s, %s), want (%s, Stale)", got.LinkAddr, got.State, newMAC)
+	}
 }
 
-func TestLocalIPConflictGARPDefendsAddress(t *testing.T) {
-	env := newGARPTestEnv(t)
-	env.injectARP(header.ARPRequest, hostIP, hostIP, newMAC, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), tcpip.PacketBroadcast)
-	pkt := env.ep.Read()
-	if pkt == nil {
-		t.Fatalf("expected ARP reply defending local IP %s", hostIP)
-	}
-	defer pkt.DecRef()
-	h := header.ARP(pkt.NetworkHeader().Slice())
-	if h.Op() != header.ARPReply {
-		t.Fatalf("reply op = %d, want ARPReply", h.Op())
-	}
-	if got := tcpip.LinkAddress(h.HardwareAddressSender()); got != hostMAC {
-		t.Fatalf("reply SHA = %s, want %s", got, hostMAC)
+func TestLocalIPConflictGARPDefendsAddressWithoutPoisoningNeighbor(t *testing.T) {
+	t.Run("drop_garp_0_defends_without_neighbor_entry", func(t *testing.T) {
+		env := newGARPTestEnv(t)
+		env.injectARP(header.ARPRequest, hostIP, hostIP, newMAC, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), tcpip.PacketBroadcast)
+		pkt := env.ep.Read()
+		if pkt == nil {
+			t.Fatalf("expected ARP reply defending local IP %s", hostIP)
+		}
+		defer pkt.DecRef()
+		h := header.ARP(pkt.NetworkHeader().Slice())
+		if h.Op() != header.ARPReply || tcpip.LinkAddress(h.HardwareAddressSender()) != hostMAC {
+			t.Fatalf("reply = (op=%d, sha=%s), want (ARPReply, %s)", h.Op(), tcpip.LinkAddress(h.HardwareAddressSender()), hostMAC)
+		}
+		if got, ok := env.findNeighbor(t, hostIP); ok {
+			t.Fatalf("local-IP GARP poisoned neighbor cache with %+v", got)
+		}
+	})
+
+	t.Run("drop_garp_1_drops_local_ip_garp", func(t *testing.T) {
+		env := newGARPTestEnv(t)
+		env.s.SetDropGratuitousARPPolicy(func(id tcpip.NICID) bool { return id == testNICID })
+		env.injectARP(header.ARPRequest, hostIP, hostIP, newMAC, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), tcpip.PacketBroadcast)
+		if n := env.drainOutbound(); n != 0 {
+			t.Fatalf("drop_gratuitous_arp=1 sent %d ARP replies for local-IP GARP", n)
+		}
+		if got, ok := env.findNeighbor(t, hostIP); ok {
+			t.Fatalf("drop_gratuitous_arp=1 created neighbor entry %+v", got)
+		}
+	})
+}
+
+func TestGratuitousARPPointToPointAndHostSubnets(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		local    netip.Prefix
+		peer     netip.Addr
+	}{
+		{"rfc3021_slash31", netip.MustParsePrefix("10.9.1.0/31"), netip.MustParseAddr("10.9.1.1")},
+		{"host_route_slash32", netip.MustParsePrefix("10.9.2.1/32"), netip.MustParseAddr("10.9.2.2")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			s := stack.New(stack.Options{
+				NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
+				Clock:            clock,
+			})
+			t.Cleanup(s.Close)
+			ep := channel.New(16, 1500, hostMAC)
+			ep.LinkEPCapabilities = stack.CapabilityResolutionRequired
+			if err := s.CreateNIC(testNICID, ep); err != nil {
+				t.Fatalf("CreateNIC: %s", err)
+			}
+			pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tc.local}
+			if err := s.AddProtocolAddress(testNICID, pa, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %s", err)
+			}
+			env := &garpTestEnv{s: s, ep: ep, clock: clock}
+			resCh := make(chan stack.LinkResolutionResult, 1)
+			err := s.GetLinkAddress(testNICID, tc.peer, tc.local.Addr(), ipv4.ProtocolNumber, func(r stack.LinkResolutionResult) {
+				resCh <- r
+			})
+			if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+				t.Fatalf("GetLinkAddress = %v, want ErrWouldBlock", err)
+			}
+			clock.RunImmediatelyScheduledJobs()
+			env.drainOutbound()
+			env.injectARP(header.ARPReply, tc.peer, tc.local.Addr(), oldMAC, hostMAC, tcpip.PacketHost)
+			<-resCh
+
+			env.injectARP(header.ARPRequest, tc.peer, tc.peer, newMAC, "\x00\x00\x00\x00\x00\x00", tcpip.PacketBroadcast)
+			got := env.mustFindNeighbor(t, tc.peer)
+			if got.LinkAddr != newMAC || got.State != stack.Stale {
+				t.Fatalf("%s neighbor = (%s, %s), want (%s, Stale)", tc.name, got.LinkAddr, got.State, newMAC)
+			}
+		})
 	}
 }
 

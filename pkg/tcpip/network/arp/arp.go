@@ -190,22 +190,21 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	case header.ARPRequest:
 		stats.requestsReceived.Increment()
 		localAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
-
-		if !e.isValidLocalOrProxyARPTarget(h, localAddr) {
-			stats.requestsReceivedUnknownTargetAddress.Increment()
-			e.handleGratuitousARPRequest(pkt, h, localAddr)
-			return // we have no useful answer, ignore the request
-		}
-
 		remoteAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
 		remoteLinkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
 
-		switch err := e.nic.HandleNeighborProbe(header.IPv4ProtocolNumber, remoteAddr, remoteLinkAddr); err.(type) {
-		case nil:
-		case *tcpip.ErrNotSupported:
-			// The stack may support ARP but the NIC may not need link resolution.
-		default:
-			panic(fmt.Sprintf("unexpected error when informing NIC of neighbor probe message: %s", err))
+		if !e.shouldReplyARPRequest(pkt, localAddr, remoteAddr, remoteLinkAddr) {
+			return // we have no useful answer, ignore the request
+		}
+
+		if remoteAddr != localAddr && header.IsValidUnicastEthernetAddress(remoteLinkAddr) {
+			switch err := e.nic.HandleNeighborProbe(header.IPv4ProtocolNumber, remoteAddr, remoteLinkAddr); err.(type) {
+			case nil:
+			case *tcpip.ErrNotSupported:
+				// The stack may support ARP but the NIC may not need link resolution.
+			default:
+				panic(fmt.Sprintf("unexpected error when informing NIC of neighbor probe message: %s", err))
+			}
 		}
 
 		respPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{

@@ -179,6 +179,20 @@ func TestNetstackXplatStateAndPoliciesSurviveSaveLoad(t *testing.T) {
 	if restored.Stack.DropGratuitousARP(3) {
 		t.Error("DropGratuitousARP(3) after restore = true, want false")
 	}
+	// conf/default/drop_gratuitous_arp=1 applies to links without an explicit override.
+	restored.SetSysctlValue(ConfDirIPv4+"/default/drop_gratuitous_arp", "1")
+	if !restored.Stack.DropGratuitousARP(3) {
+		t.Error("DropGratuitousARP(3) with conf/default=1 = false, want true")
+	}
+	restored.SetSysctlValue(ConfDirIPv4+"/default/drop_gratuitous_arp", "0")
+	// conf/all/drop_gratuitous_arp=1 overrides per-link 0 (Linux IN_DEV_ORCONF).
+	if err := restored.SetLinkConfValue(3, ConfDirIPv4, "drop_gratuitous_arp", 0); err != nil {
+		t.Fatalf("SetLinkConfValue(3, drop_gratuitous_arp): %v", err)
+	}
+	restored.SetSysctlValue(ConfDirIPv4+"/all/drop_gratuitous_arp", "1")
+	if !restored.Stack.DropGratuitousARP(3) {
+		t.Error("DropGratuitousARP(3) with conf/all=1, link=0 = false, want true")
+	}
 	spoofed := tcpip.AddrFrom4([4]byte{203, 0, 113, 9})
 	if restored.Stack.SourceAddressValid(2, spoofed, ethAddr, 0, header.UDPProtocolNumber) {
 		t.Error("SourceAddressValid accepted a spoofed source on strict rp_filter link after restore")
