@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -708,9 +709,18 @@ func TestPullHandlesRegistryFailures(t *testing.T) {
 
 func TestRegistryClientFailsWhenTheBodyStalls(t *testing.T) {
 	reg := newFakeRegistry(t)
+	sendMore := make(chan struct{})
 	release := make(chan struct{})
+	var closeSendMore sync.Once
 	reg.onBlob = func(w http.ResponseWriter, r *http.Request, digest string) bool {
 		_, _ = w.Write([]byte("first bytes"))
+		w.(http.Flusher).Flush()
+		select {
+		case <-sendMore:
+		case <-r.Context().Done():
+			return true
+		}
+		_, _ = w.Write([]byte("!"))
 		w.(http.Flusher).Flush()
 		select {
 		case <-release:
@@ -718,25 +728,42 @@ func TestRegistryClientFailsWhenTheBodyStalls(t *testing.T) {
 		}
 		return true
 	}
-	t.Cleanup(func() { close(release) })
+	t.Cleanup(func() {
+		closeSendMore.Do(func() { close(sendMore) })
+		close(release)
+	})
 	rc, err := newRegistryClient(nil, reg.srv.URL, testRepo, DefaultLimits(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rc.close()
-	rc.idle = 100 * time.Millisecond
+	// Open the response and read the initial chunk under the generous default
+	// idle timeout so slow CI scheduling during dial or header exchange cannot
+	// trigger a false timeout before the body stall is tested.
 	body, err := rc.openBlob(context.Background(), sha256Digest([]byte("x")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer body.Close()
-	buf := make([]byte, 64)
-	n, err := body.Read(buf)
-	if err != nil || string(buf[:n]) != "first bytes" {
-		t.Fatalf("first read = %q, %v", buf[:n], err)
+	first := make([]byte, len("first bytes"))
+	if _, err := io.ReadFull(body, first); err != nil {
+		t.Fatalf("first read: %v", err)
 	}
+	if string(first) != "first bytes" {
+		t.Fatalf("first read = %q, want %q", first, "first bytes")
+	}
+	// Shorten the idle timeout before reading one more byte; idleBody.Read
+	// resets the live timer to 100ms on that successful Read, and the next Read
+	// blocks on the stalled server until the idle timer fires.
+	body.(*idleBody).idle = 100 * time.Millisecond
+	closeSendMore.Do(func() { close(sendMore) })
+	var one [1]byte
+	if _, err := io.ReadFull(body, one[:]); err != nil {
+		t.Fatalf("trigger read: %v", err)
+	}
+	buf := make([]byte, 64)
 	if _, err := body.Read(buf); err == nil || !strings.Contains(err.Error(), "stalled") {
-		t.Errorf("second read err = %v, want a stall error", err)
+		t.Errorf("stalled read err = %v, want a stall error", err)
 	}
 }
 
