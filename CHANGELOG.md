@@ -2,6 +2,28 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.41.10042026120704] - 2026-12-16
+
+This patch release fixes `AF_PACKET` `getsockname(2)`, `recvfrom(2)`, and `PACKET_RX_RING` `sockaddr_ll` metadata, enables gratuitous ARP neighbor cache updates for container IP reuse on Linux bridges, wires `net.ipv4.conf.*.drop_gratuitous_arp`, and removes a startup timeout flake in `pkg/oci`. Existing `v0.41.x` checkpoint archives remain compatible.
+
+### Netstack and Networking
+
+- **Linux `AF_PACKET` `sockaddr_ll` encoding and validation (`pkg/sentry/socket`, `pkg/sentry/socket/netstack`, `pkg/tcpip/stack`, `e2e/`)** (#551, fixes #545):
+  - Populates `sll_protocol`, `sll_ifindex`, `sll_hatype`, `sll_halen`, `sll_addr`, and exact Linux `socklen_t` (`12 + sll_halen`) on `AF_PACKET` `getsockname(2)` and `recvfrom(2)`/`recvmsg(2)` across Ethernet, loopback, fresh `IFF_TAP`, `ARPHRD_NONE`, unbound, and deleted interfaces so tools such as `iputils arping -U` announce the interface hardware address.
+  - Adds a lock-free `Stack.NICARPHardwareType` atomic snapshot and populates `sll_hatype` and `sll_halen` in `PACKET_RX_RING` (`packetmmap`) without acquiring `Stack.mu` inside `DeliverLinkPacket`.
+  - Updates `socket.AddressAndFamily` to decode `12 + sll_halen` buffers cleanly for Sentry `strace` while enforcing Linux `packet_snd()` length and `SOCK_DGRAM` Ethernet/loopback destination MAC checks in `SendMsg`.
+  - Adds unit tests, deadlock regression tests, and `TestE2EAFPktGetSockNameAndArping`.
+- **Gratuitous ARP neighbor updates and `drop_gratuitous_arp` enforcement (`pkg/tcpip/network/arp`, `pkg/tcpip/stack`, `pkg/sentry/socket/netstack`, `e2e/`)** (#552, fixes #546):
+  - Updates existing neighbor entries to `Stale` with the announced MAC on gratuitous ARP requests and replies (`SPA == TPA`) across `Incomplete`, `Reachable`, `Stale` (refreshing `UpdatedAt`), `Delay`, `Probe`, and `Unreachable` (`NUD_FAILED`) while preserving `arp_accept=0` and `Static` entries.
+  - Prevents `ProxyARPReply` from answering gratuitous ARP or `255.255.255.255` targets, validates ARP request targets and reply senders before DAD or neighbor updates via read-only subnet broadcast lookup (`IsSubnetBroadcastReadOnly`), and prevents local-IP conflict GARP requests from inserting local neighbor entries.
+  - Wires `net.ipv4.conf.<link|default|all>.drop_gratuitous_arp` across runtime and checkpoint/restore via `DropGratuitousARPPolicy`.
+  - Adds deterministic `ManualClock` NUD state-machine unit tests, an offline bridge plus `veth` plus ARP test (`TestBridgeGratuitousARPUpdatesNeighborAndFDB`), and `TestE2EGratuitousARPUpdatesBridgeNeighbor`.
+
+### Testing and CI
+
+- **Deterministic stall trigger in `TestRegistryClientFailsWhenTheBodyStalls` (`pkg/oci/registry_test.go`)** (#553):
+  - Opens the fake registry blob and reads the initial chunk under the default idle timeout before lowering `idleBody.idle` to `100ms` and triggering `idleBody.Read` timer reset, eliminating false dial and header timeouts on loaded CI runners.
+
 ## [v0.41.10032026120704] - 2026-12-16
 
 This patch release disables `amd64` `usertrap` syscall patching automatically under detected gVisor host kernels (including outer KVM hosts), adds `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING`, restores 13 Linux 6.18 `io_uring` engine parity behaviors, fixes a control-API startup race on `liveMemoryLimit`, adds `android/arm64` runtime CI coverage, hardens `k3s` service readiness checks, and updates the macOS GPU renderer `mesa-source` Homebrew `libclc` pin to `23.1.8`. It supersedes tag `v0.41.10022026120704`, whose `gpu-renderer` release build failed before publication due to the upstream Homebrew `libclc` bump. Existing `v0.41.x` checkpoint archives remain compatible.
