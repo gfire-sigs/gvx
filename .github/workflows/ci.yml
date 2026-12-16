@@ -369,68 +369,134 @@ jobs:
           cat smoke.out
           grep -q gvx-smoke-ok smoke.out
 
-  # The emulator of android.yml is x86_64. Google ships no Linux arm64 emulator,
-  # and the arm64 emulator of macOS needs Hypervisor.framework, which the hosted
-  # macOS runner lacks. So this job is the only one that runs arm64 Android
-  # code. Go links an android/arm64 binary as a PIE whose interpreter is
-  # /system/bin/linker64, and on the Linux runner the glibc loader stands in for
-  # it. That loader registers an rseq area for the main thread, and a systrap
-  # stub forked from a thread with one dies, which hangs the Sentry.
-  # GLIBC_TUNABLES turns the registration off, and every process that the job
-  # starts inherits it. go test runs the android/arm64 test binaries directly,
-  # and the e2e suite builds rungvx with the GOOS it inherits, so the guests run
-  # under an android/arm64 Sentry.
+  # android.yml runs an x86_64 emulator. Google ships no Linux arm64 emulator,
+  # and the macOS arm64 emulator requires Hypervisor.framework, which hosted
+  # macOS runners lack. This job is the only CI job that executes android/arm64
+  # binaries.
   android-arm64:
     name: test android/arm64 on linux/arm64
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'android'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
-    env:
-      GOOS: android
-      GOARCH: arm64
-      CGO_ENABLED: "0"
-      GLIBC_TUNABLES: glibc.pthread.rseq=0
-      GVX_E2E_OFFLINE: "1"
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Point /system/bin/linker64 at the glibc loader
+      # Go links android/arm64 binaries as PIEs with interpreter
+      # /system/bin/linker64. The glibc loader replaces it on the Linux runner.
+      # A short /tmp directory replaces Android's /data/local/tmp default while
+      # preserving sockaddr_un path budget and non-/tmp behavior.
+      - name: Create /system/bin/linker64 symlink to the glibc loader
         run: |
+          loader="$(LC_ALL=C readelf -lW /bin/sh | sed -n 's/.*program interpreter: \([^]]*\).*/\1/p')"
+          test -x "$loader"
           sudo mkdir -p /system/bin
-          sudo ln -sf /lib/ld-linux-aarch64.so.1 /system/bin/linker64
-          # On Android, os.TempDir defaults to /data/local/tmp.
-          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sudo ln -sfn "$loader" /system/bin/linker64
+          test -x /system/bin/linker64
+          tmpdir="$(mktemp -d /tmp/gvx-and.XXXXXX)"
+          echo "TMPDIR=$tmpdir" >> "$GITHUB_ENV"
+      # The glibc loader registers an rseq area on the main thread; a systrap
+      # stub forked from that thread terminates and hangs the Sentry. Every
+      # child process inherits GLIBC_TUNABLES to disable rseq registration.
       - name: Run the Android probe
+        env:
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+          GLIBC_TUNABLES: glibc.pthread.rseq=0
         run: |
-          go build -o "$RUNNER_TEMP/androidprobe" ./tools/androidprobe
-          out=$("$RUNNER_TEMP/androidprobe" report 2>&1) || { echo "$out"; exit 1; }
-          echo "$out"
+          probe="$TMPDIR/androidprobe"
+          trap 'rm -f "$probe"' EXIT
+          go build -o "$probe" ./tools/androidprobe
+          LC_ALL=C readelf -lW "$probe" | grep -Fq 'Requesting program interpreter: /system/bin/linker64'
+          out="$("$probe" report 2>&1)" || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
           if grep -q ' FAIL ' <<< "$out" || ! grep -q '^mmap_min_addr ' <<< "$out"; then
             exit 1
           fi
-      # The packages are those with Android branches or files, plus ext4lite,
-      # which the emulator smoke test also runs. The job runs as a user other
-      # than root, as an app does. Skipped tests, until fixed:
-      # - TestPermHostModesSanitizationAndOwnership: on Android, hostfs changes
-      #   a mode with open and fchmod, and an owner cannot open a file of mode
-      #   0000 to restore its mode.
-      # - TestValidateMountsDevice: hostlockdown refuses device mounts on
-      #   Android, and the test expects it to accept them.
-      # - TestMultiProcessConcurrentHostlockdownGitWorktree: the test requires
-      #   UnboundFileOpenBlocked, which Android lockdown does not set.
-      # - TestConfigNormalizeRejectsInvalid: the test expects Android to accept
-      #   a foreign architecture on systrap, and gvx refuses it as on Linux.
-      - name: Test packages with Android code paths and the end-to-end suite
+      # Runs packages with Android files or runtime branches plus ext4lite as a
+      # non-root user, matching an Android app. go test executes android/arm64
+      # test binaries directly through /system/bin/linker64.
+      # Skipped tests, until fixed:
+      # - TestPermHostModesSanitizationAndOwnership: hostfs updates Android
+      #   permissions via open and fchmod; a non-root owner cannot reopen a
+      #   mode 0000 file to restore them.
+      # - TestValidateMountsDevice: hostlockdown rejects device mounts on
+      #   Android; the test expects them to succeed.
+      # - TestMultiProcessConcurrentHostlockdownGitWorktree: requires
+      #   UnboundFileOpenBlocked, which Android lockdown leaves false.
+      # - TestConfigNormalizeRejectsInvalid: expects Android to accept a
+      #   foreign architecture on systrap; gvx rejects it as on Linux.
+      - name: Test packages with Android code paths
+        env:
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+          GLIBC_TUNABLES: glibc.pthread.rseq=0
         run: |
-          go test -count=1 -timeout 20m \
+          set -eo pipefail
+          list_fmt='{{.ImportPath}} {{.GoFiles}} {{.SFiles}} {{.EmbedFiles}} {{.TestGoFiles}} {{.XTestGoFiles}} {{.TestEmbedFiles}} {{.XTestEmbedFiles}}'
+          linux_pkgs="$(GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go list -f "$list_fmt" ./... | LC_ALL=C sort)"
+          android_all="$(GOOS=android GOARCH=arm64 CGO_ENABLED=0 go list -f "$list_fmt" ./... | LC_ALL=C sort)"
+          discovered="$(LC_ALL=C comm -13 <(printf '%s\n' "$linux_pkgs") <(printf '%s\n' "$android_all") | awk '$0 !~ / \[\] \[\] \[\] \[\]$/ {print $1}')"
+          if [ -z "$discovered" ]; then
+            echo "error: no android/arm64 test packages discovered" >&2
+            exit 1
+          fi
+          explicit=(
+            z.gfire.dev/gvx/pkg/abi/linux
+            z.gfire.dev/gvx/pkg/cpuid
+            z.gfire.dev/gvx/pkg/gvx
+            z.gfire.dev/gvx/pkg/gvx/control
+            z.gfire.dev/gvx/pkg/hostarch
+            z.gfire.dev/gvx/pkg/hostlockdown
+            z.gfire.dev/gvx/pkg/rungvx
+            z.gfire.dev/gvx/pkg/syserr
+            z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite
+            z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs
+            z.gfire.dev/gvx/pkg/sentry/pgalloc
+            z.gfire.dev/gvx/pkg/sentry/platform
+            z.gfire.dev/gvx/pkg/sentry/platform/systrap
+          )
+          pkgs=()
+          while IFS= read -r pkg; do
+            if [ -n "$pkg" ] && [ "$pkg" != "z.gfire.dev/gvx/e2e" ]; then
+              pkgs+=("$pkg")
+            fi
+          done < <(printf '%s\n' "${explicit[@]}" "$discovered" | LC_ALL=C sort -u)
+          log="$TMPDIR/android-unit.log"
+          trap 'rm -f "$log"' EXIT
+          go test -count=1 -timeout 10m \
             -skip '^(TestPermHostModesSanitizationAndOwnership|TestValidateMountsDevice|TestMultiProcessConcurrentHostlockdownGitWorktree|TestConfigNormalizeRejectsInvalid)$' \
-            ./pkg/abi/linux/ ./pkg/cpuid/ ./pkg/gvx/ ./pkg/gvx/control/ ./pkg/hostarch/ ./pkg/hostlockdown/ ./pkg/rungvx/ ./pkg/syserr/ \
-            ./pkg/sentry/fsimpl/ext4lite/ ./pkg/sentry/fsimpl/hostfs/ ./pkg/sentry/pgalloc/ \
-            ./pkg/sentry/platform/ ./pkg/sentry/platform/systrap/ ./e2e/
+            "${pkgs[@]}" 2>&1 | tee "$log"
+          if grep -Eq '^(ok|\?)[[:space:]].*\[(no test files|no tests to run)\]$' "$log"; then
+            echo "error: expected tests to execute in every selected android/arm64 package" >&2
+            exit 1
+          fi
+      # The e2e suite builds rungvx with the inherited GOOS=android, so guests
+      # run under an android/arm64 Sentry. Splitting unit tests (10m) and e2e
+      # (12m) stays below the 30m job timeout so Go dumps stacks on a hang.
+      - name: Test offline end-to-end suite
+        env:
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+          GLIBC_TUNABLES: glibc.pthread.rseq=0
+          GVX_E2E_OFFLINE: "1"
+        run: |
+          set -eo pipefail
+          log="$TMPDIR/android-e2e.log"
+          trap 'rm -f "$log"' EXIT
+          go test -count=1 -timeout 12m ./e2e/ 2>&1 | tee "$log"
+          if grep -Eq '^(ok|\?)[[:space:]].*\[(no test files|no tests to run)\]$' "$log"; then
+            echo "error: expected tests to execute in ./e2e/" >&2
+            exit 1
+          fi
 
   darwin-arm64:
     name: test darwin/arm64 (${{ matrix.shard }})
