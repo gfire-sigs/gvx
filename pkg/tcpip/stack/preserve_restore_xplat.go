@@ -110,6 +110,7 @@ func (s *Stack) resetPreservedConfigLocked() {
 		}
 	}
 	s.filterPreservedRoutesLocked()
+	s.refreshNICLinkEPsLocked()
 }
 
 // +checklocks:s.mu
@@ -138,6 +139,7 @@ func (s *Stack) prepareRestoreLocked() {
 	ext.mu.Lock()
 	ext.restoredEndpoints = append(ext.restoredEndpoints[:0], s.restoredEndpoints...)
 	ext.mu.Unlock()
+	s.refreshNICLinkEPsLocked()
 }
 
 func restoreLinkEndpoint(ep NetworkLinkEndpoint) {

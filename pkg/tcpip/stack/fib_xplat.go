@@ -146,6 +146,10 @@ type fibState struct {
 	// the order of the source address choice. See route_xplat.go.
 	nicGen   atomicbitops.Uint64
 	nicOrder atomic.Pointer[nicOrderSnapshot] `state:"nosave"`
+	// nicLinkEPs holds an immutable snapshot of each NIC's NetworkLinkEndpoint so
+	// AF_PACKET RX/TX hot paths read ARPHardwareType without acquiring Stack.mu.
+	// See nic_linkinfo_xplat.go.
+	nicLinkEPs atomic.Pointer[map[tcpip.NICID]NetworkLinkEndpoint] `state:"nosave"`
 
 	// protocolsStarted tracks whether protocol background workers are active.
 	protocolsStarted atomic.Bool `state:"nosave"`

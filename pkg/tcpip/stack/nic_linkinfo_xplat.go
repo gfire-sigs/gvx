@@ -19,12 +19,53 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 )
 
-// Lightweight, allocation-free NIC link-layer metadata lookup for AF_PACKET
-// getsockname(2), recvfrom(2), and PACKET_RX_RING framing.
+// Lightweight, allocation-free NIC link-layer metadata lookups for AF_PACKET
+// getsockname(2), recvfrom(2), sendto(2), and PACKET_RX_RING framing.
 
-// NICLinkInfo returns the ARP hardware type and link-layer address of the NIC
-// with the given ID without allocating a NICInfo snapshot.
+// refreshNICLinkEPsLocked publishes an immutable snapshot mapping each NICID
+// in s.nics to its NetworkLinkEndpoint without invoking link-endpoint methods
+// eagerly. The caller must hold s.mu for writing.
+//
+// +checklocks:s.mu
+func (s *Stack) refreshNICLinkEPsLocked() {
+	if len(s.nics) == 0 {
+		s.fib.nicLinkEPs.Store(nil)
+		return
+	}
+	snap := make(map[tcpip.NICID]NetworkLinkEndpoint, len(s.nics))
+	for id, nic := range s.nics {
+		snap[id] = nic.NetworkLinkEndpoint
+	}
+	s.fib.nicLinkEPs.Store(&snap)
+}
+
+// NICARPHardwareType returns the ARP hardware type of the NIC with the given ID
+// using a lock-free atomic snapshot. It never acquires Stack.mu or any link
+// endpoint mutex, making it safe to call from DeliverLinkPacket and
+// PACKET_RX_RING callbacks.
+func (s *Stack) NICARPHardwareType(id tcpip.NICID) (header.ARPHardwareType, bool) {
+	if s == nil {
+		return header.ARPHardwareNone, false
+	}
+	snap := s.fib.nicLinkEPs.Load()
+	if snap == nil {
+		return header.ARPHardwareNone, false
+	}
+	ep, ok := (*snap)[id]
+	if !ok || ep == nil {
+		return header.ARPHardwareNone, false
+	}
+	return ep.ARPHardwareType(), true
+}
+
+// NICLinkInfo returns the ARP hardware type and current link-layer address of
+// the NIC with the given ID without allocating a NICInfo snapshot. Callers must
+// not hold Stack.mu or NIC packet-endpoint locks (use NICARPHardwareType on
+// packet delivery hot paths).
 func (s *Stack) NICLinkInfo(id tcpip.NICID) (header.ARPHardwareType, tcpip.LinkAddress, bool) {
+	if s == nil {
+		return header.ARPHardwareNone, "", false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	nic, ok := s.nics[id]

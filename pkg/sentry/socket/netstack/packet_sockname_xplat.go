@@ -18,12 +18,13 @@ import (
 	"encoding/binary"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/syserr"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 )
 
-// Linux AF_PACKET getsockname(2) and recvfrom(2)/recvmsg(2) sockaddr_ll
-// encoding matching net/packet/af_packet.c:packet_getname() and packet_rcv().
+// Linux AF_PACKET getsockname(2), recvfrom(2)/recvmsg(2), and sendto(2)
+// sockaddr_ll encoding and validation matching net/packet/af_packet.c.
 
 // sockAddrLinkHeaderSize is offsetof(struct sockaddr_ll, sll_addr) on Linux.
 // net/packet/af_packet.c:packet_getname() and packet_rcv() return this offset
@@ -39,15 +40,37 @@ func packetHtons(v uint16) uint16 {
 	return binary.NativeEndian.Uint16(buf[:])
 }
 
-func (s *sock) lookupNICLinkInfo(id tcpip.NICID) (header.ARPHardwareType, tcpip.LinkAddress, bool) {
-	if id == 0 || s.namespace == nil {
-		return header.ARPHardwareNone, "", false
+func (s *sock) netstackInner() *Stack {
+	if s.namespace == nil {
+		return nil
 	}
 	epStack, ok := s.namespace.Stack().(*Stack)
 	if !ok || epStack == nil || epStack.Stack == nil {
+		return nil
+	}
+	return epStack
+}
+
+func (s *sock) lookupNICLinkInfo(id tcpip.NICID) (header.ARPHardwareType, tcpip.LinkAddress, bool) {
+	if id == 0 {
+		return header.ARPHardwareNone, "", false
+	}
+	epStack := s.netstackInner()
+	if epStack == nil {
 		return header.ARPHardwareNone, "", false
 	}
 	return epStack.Stack.NICLinkInfo(id)
+}
+
+func (s *sock) lookupNICARPHardwareType(id tcpip.NICID) (header.ARPHardwareType, bool) {
+	if id == 0 {
+		return header.ARPHardwareNone, false
+	}
+	epStack := s.netstackInner()
+	if epStack == nil {
+		return header.ARPHardwareNone, false
+	}
+	return epStack.Stack.NICARPHardwareType(id)
 }
 
 // fillPacketHardwareAddr sets sll_hatype, sll_halen, and sll_addr on out.
@@ -88,8 +111,9 @@ func (s *sock) packetSockName(addr tcpip.FullAddress) (*linux.SockAddrLink, uint
 }
 
 // packetRecvAddr constructs the Linux sockaddr_ll and address length for
-// recvfrom(2)/recvmsg(2) on an AF_PACKET socket, avoiding a redundant
-// socket.ConvertAddress pass and handling deleted-NIC queued drains.
+// recvfrom(2)/recvmsg(2) on an AF_PACKET socket using the lock-free
+// NICARPHardwareType snapshot, avoiding Stack.mu contention and redundant
+// ConvertAddress copies.
 func (s *sock) packetRecvAddr(remote tcpip.FullAddress, info tcpip.LinkPacketInfo) (*linux.SockAddrLink, uint32) {
 	out := &linux.SockAddrLink{
 		Family:         linux.AF_PACKET,
@@ -97,7 +121,7 @@ func (s *sock) packetRecvAddr(remote tcpip.FullAddress, info tcpip.LinkPacketInf
 		InterfaceIndex: int32(remote.NIC),
 		PacketType:     toLinuxPacketType(info.PktType),
 	}
-	if arpType, _, ok := s.lookupNICLinkInfo(remote.NIC); ok {
+	if arpType, ok := s.lookupNICARPHardwareType(remote.NIC); ok {
 		fillPacketHardwareAddr(out, arpType, remote.LinkAddr)
 	} else if len(remote.LinkAddr) > 0 {
 		// If the ingress NIC was removed while the packet waited in the receive
@@ -110,4 +134,34 @@ func (s *sock) packetRecvAddr(remote tcpip.FullAddress, info tcpip.LinkPacketInf
 		}
 	}
 	return out, uint32(sockAddrLinkHeaderSize + int(out.HardwareAddrLen))
+}
+
+// validatePacketSendAddr enforces Linux net/packet/af_packet.c:packet_snd()
+// destination address rules for sendto(2)/sendmsg(2): addrlen must be at least
+// sizeof(struct sockaddr_ll) (20 bytes), and SOCK_DGRAM sockets targeting an
+// Ethernet or loopback interface must supply an ETH_ALEN (6-byte) destination
+// hardware address. ARPHRD_NONE interfaces and SOCK_RAW sockets accept
+// sll_halen == 0.
+func (s *sock) validatePacketSendAddr(rawTo []byte, addr tcpip.FullAddress) *syserr.Error {
+	if len(rawTo) < linux.SockAddrLinkSize {
+		return syserr.ErrInvalidArgument
+	}
+	if s.skType != linux.SOCK_DGRAM {
+		return nil
+	}
+	nicID := addr.NIC
+	if nicID == 0 {
+		if local, err := s.Endpoint.GetLocalAddress(); err == nil {
+			nicID = local.NIC
+		}
+	}
+	if arpType, ok := s.lookupNICARPHardwareType(nicID); ok {
+		switch arpType {
+		case header.ARPHardwareEther, header.ARPHardwareLoopback:
+			if len(addr.LinkAddr) != header.EthernetAddressSize {
+				return syserr.ErrInvalidArgument
+			}
+		}
+	}
+	return nil
 }

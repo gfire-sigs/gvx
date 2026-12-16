@@ -22,11 +22,12 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx"
 )
 
-// packetSockNameScript verifies Linux AF_PACKET getsockname(2) and recvfrom(2)
-// fields and socklen_t values across unbound, loopback, veth, ARPHRD_NONE eth0,
-// and deleted interfaces for both SOCK_RAW and SOCK_DGRAM, tests sendto(2)
-// round-tripping with the exact addrlen returned by getsockname(2), and runs
-// iputils arping -U verifying the socket's real MAC in both Ethernet and ARP.
+// packetSockNameScript verifies Linux AF_PACKET getsockname(2) fields and
+// socklen_t values across unbound, loopback, veth, ARPHRD_NONE eth0, and
+// deleted interfaces for both SOCK_RAW and SOCK_DGRAM, checks Linux sendto(2)
+// sockaddr_ll length validation (rejecting 18-byte addrlen with EINVAL while
+// accepting 20-byte zero-padded sockaddr_ll as arping does), and verifies
+// iputils arping -U announces the socket's real MAC in Ethernet and ARP.
 const packetSockNameScript = `set -e
 apk add --no-cache iproute2 iputils-arping python3 >/dev/null
 ip link add d0 address 02:00:00:00:00:0b type veth peer name d1
@@ -36,7 +37,7 @@ ip addr add 10.8.0.1/24 dev d0
 ip link add tmp0 address 02:00:00:00:00:0c type veth peer name tmp1
 ip link set tmp0 up
 python3 - <<'PY'
-import ctypes, socket, struct, subprocess, time
+import ctypes, errno, socket, subprocess, time
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.getsockname.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
@@ -74,7 +75,7 @@ for sk_type_name, sk_type in [("SOCK_RAW", socket.SOCK_RAW), ("SOCK_DGRAM", sock
 
     s = socket.socket(socket.AF_PACKET, sk_type, socket.htons(0x0806))
     s.bind(("d0", 0x0806))
-    raw_sa, d0len = raw_getsockname(s)
+    _, d0len = raw_getsockname(s)
     assert d0len == 18, f"{sk_type_name} d0 socklen={d0len}, want 18"
     assert s.getsockname() == ("d0", 0x0806, 0, 1, b"\x02\x00\x00\x00\x00\x0b"), f"{sk_type_name} d0: {s.getsockname()}"
     s.close()
@@ -88,7 +89,8 @@ assert dellen == 12, f"deleted veth socklen={dellen}, want 12"
 assert del_sock.getsockname() == ("", 0x0806, 0, 0, b""), f"deleted veth: {del_sock.getsockname()}"
 del_sock.close()
 
-# Round-trip exact 18-byte sockaddr_ll from getsockname() into sendto(2).
+# Linux packet_snd() requires sizeof(struct sockaddr_ll) (20 bytes): reject
+# 18-byte addrlen with EINVAL and accept 20-byte zero-padded sockaddr_ll.
 rx_rt = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x88b5))
 rx_rt.bind(("d1", 0x88b5))
 rx_rt.settimeout(5)
@@ -96,9 +98,13 @@ tx_rt = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x88b5))
 tx_rt.bind(("d0", 0x88b5))
 raw_d0, d0len = raw_getsockname(tx_rt)
 assert d0len == 18
-payload = b"roundtrip-18"
-sent = libc.sendto(tx_rt.fileno(), payload, len(payload), 0, raw_d0, d0len)
-assert sent == len(payload), f"sendto(18-byte sockaddr_ll) = {sent}, errno={ctypes.get_errno()}"
+payload = b"roundtrip-20"
+ctypes.set_errno(0)
+rc_short = libc.sendto(tx_rt.fileno(), payload, len(payload), 0, raw_d0, d0len)
+assert rc_short == -1 and ctypes.get_errno() == errno.EINVAL, f"sendto(18) = ({rc_short}, errno={ctypes.get_errno()}), want (-1, EINVAL)"
+padded_d0 = raw_d0 + b"\x00" * (20 - len(raw_d0))
+sent = libc.sendto(tx_rt.fileno(), payload, len(payload), 0, padded_d0, 20)
+assert sent == len(payload), f"sendto(20) = {sent}, errno={ctypes.get_errno()}"
 data, dgram_src = rx_rt.recvfrom(256)
 assert data == payload, f"bad dgram payload: {data!r}"
 assert dgram_src[0] == "d1" and dgram_src[1] == 0x88b5 and dgram_src[3] == 1 and dgram_src[4] == b"\x02\x00\x00\x00\x00\x0b", f"bad dgram recvfrom: {dgram_src}"
@@ -108,22 +114,31 @@ rx_rt.close()
 # Verify arping -U uses the interface MAC as Ethernet source and ARP SHA.
 r = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
 r.bind(("d1", 0x0806))
-r.settimeout(5)
 target_ip = socket.inet_aton("10.8.0.1")
 p = subprocess.Popen(["arping", "-U", "-c", "1", "-I", "d0", "10.8.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+stderr = b""
 try:
     deadline = time.monotonic() + 5.0
     frame = src = None
-    while time.monotonic() < deadline:
-        pkt, addr = r.recvfrom(256)
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        r.settimeout(min(0.5, rem))
+        try:
+            pkt, addr = r.recvfrom(256)
+        except socket.timeout:
+            if p.poll() is not None and p.returncode != 0:
+                break
+            continue
         if len(pkt) >= 42 and pkt[12:14] == b"\x08\x06" and pkt[28:32] == target_ip and pkt[38:42] == target_ip:
             frame, src = pkt, addr
             break
-    assert frame is not None, "did not receive matching ARP frame from arping -U"
 finally:
     _, stderr = p.communicate(timeout=10)
     r.close()
 assert p.returncode == 0, f"arping -U exited {p.returncode}: {stderr.decode(errors='replace')}"
+assert frame is not None, "did not receive matching ARP frame from arping -U"
 
 eth_src = frame[6:12].hex(":")
 arp_sha = frame[22:28].hex(":")
@@ -138,8 +153,8 @@ PY
 
 // TestE2EAFPktGetSockNameAndArping verifies that getsockname(2) and recvfrom(2)
 // on AF_PACKET sockets return the interface MAC, protocol, ARPHRD type, and
-// socklen_t, round-trip through sendto(2), and let arping -U announce the
-// interface's real hardware address.
+// getsockname socklen_t, enforce Linux sendto(2) sockaddr_ll validation, and
+// let arping -U announce the interface's real hardware address.
 func TestE2EAFPktGetSockNameAndArping(t *testing.T) {
 	for _, b := range gateBackends() {
 		t.Run(b.name, func(t *testing.T) {

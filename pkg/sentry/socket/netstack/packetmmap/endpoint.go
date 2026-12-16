@@ -32,7 +32,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/socket"
 	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/tcpip"
-	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -443,42 +442,8 @@ func (m *Endpoint) marshalSockAddr(st *stack.Stack, version int, pkt *stack.Pack
 	sll.Protocol = socket.Htons(uint16(netProto))
 	sll.PacketType = toLinuxPacketType(pkt.PktType)
 	sll.InterfaceIndex = int32(nicID)
+	populatePacketMMapSockAddr(st, pkt, nicID, &sll)
 
-	var srcAddr tcpip.LinkAddress
-	if len(pkt.LinkHeader().Slice()) != 0 {
-		hdr := header.Ethernet(pkt.LinkHeader().Slice())
-		srcAddr = hdr.SourceAddress()
-	}
-	if st != nil {
-		if arpType, _, ok := st.NICLinkInfo(nicID); ok {
-			switch arpType {
-			case header.ARPHardwareNone:
-				sll.ARPHardwareType = linux.ARPHRD_NONE
-			case header.ARPHardwareLoopback:
-				sll.ARPHardwareType = linux.ARPHRD_LOOPBACK
-				sll.HardwareAddrLen = header.EthernetAddressSize
-				copy(sll.HardwareAddr[:header.EthernetAddressSize], srcAddr)
-			case header.ARPHardwareEther:
-				sll.ARPHardwareType = linux.ARPHRD_ETHER
-				sll.HardwareAddrLen = header.EthernetAddressSize
-				copy(sll.HardwareAddr[:header.EthernetAddressSize], srcAddr)
-			default:
-				sll.HardwareAddrLen = byte(copy(sll.HardwareAddr[:], srcAddr))
-			}
-		} else if len(srcAddr) > 0 {
-			n := copy(sll.HardwareAddr[:], srcAddr)
-			sll.HardwareAddrLen = byte(n)
-			if n == header.EthernetAddressSize {
-				sll.ARPHardwareType = linux.ARPHRD_ETHER
-			}
-		}
-	} else if len(srcAddr) > 0 {
-		n := copy(sll.HardwareAddr[:], srcAddr)
-		sll.HardwareAddrLen = byte(n)
-		if n == header.EthernetAddressSize {
-			sll.ARPHardwareType = linux.ARPHRD_ETHER
-		}
-	}
 	var hdrSize uint32
 	if version == linux.TPACKET_V2 {
 		hdrSize = uint32((*linux.Tpacket2Hdr)(nil).SizeBytes())

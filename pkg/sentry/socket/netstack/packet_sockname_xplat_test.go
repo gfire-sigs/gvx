@@ -44,7 +44,26 @@ func (e *stubLinkEndpoint) ARPHardwareType() header.ARPHardwareType {
 	return e.arpType
 }
 
-func newPacketSockTestEnv(t *testing.T) (*Stack, *inet.Namespace) {
+type pktTestEnv struct {
+	nsStack   *Stack
+	ns        *inet.Namespace
+	ethChan   *channel.Endpoint
+	rxDelChan *channel.Endpoint
+}
+
+const (
+	pktLoID          tcpip.NICID = 1
+	pktEthID         tcpip.NICID = 2
+	pktNoneID        tcpip.NICID = 3
+	pktDelID         tcpip.NICID = 4
+	pktEmptyTapID    tcpip.NICID = 5
+	pktNoneWithMACID tcpip.NICID = 6
+	pktRxDelID       tcpip.NICID = 7
+)
+
+var pktEthMAC = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x0b")
+
+func newPacketSockTestEnv(t *testing.T) *pktTestEnv {
 	t.Helper()
 	st := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
@@ -56,468 +75,375 @@ func newPacketSockTestEnv(t *testing.T) (*Stack, *inet.Namespace) {
 	})
 	nsStack := &Stack{Stack: st}
 	ns := inet.NewRootNamespace(nsStack, nil, nil)
-	t.Cleanup(func() {
-		st.Close()
-	})
-	return nsStack, ns
+	t.Cleanup(st.Close)
+
+	ethChan := channel.New(8, 1500, pktEthMAC)
+	rxDelChan := channel.New(4, 1500, tcpip.LinkAddress("\x02\x66\x77\x88\x99\xaa"))
+	nics := []struct {
+		id tcpip.NICID
+		ep stack.LinkEndpoint
+	}{
+		{pktLoID, loopback.New()},
+		{pktEthID, packetsocket.New(ethernet.New(ethChan))},
+		{pktNoneID, &stubLinkEndpoint{Endpoint: channel.New(4, 1500, ""), arpType: header.ARPHardwareNone}},
+		{pktDelID, &stubLinkEndpoint{Endpoint: channel.New(4, 1500, "\x02\x11\x22\x33\x44\x55"), arpType: header.ARPHardwareEther}},
+		{pktEmptyTapID, &stubLinkEndpoint{Endpoint: channel.New(4, 1500, ""), arpType: header.ARPHardwareEther}},
+		{pktNoneWithMACID, &stubLinkEndpoint{Endpoint: channel.New(4, 1500, pktEthMAC), arpType: header.ARPHardwareNone}},
+		{pktRxDelID, packetsocket.New(ethernet.New(rxDelChan))},
+	}
+	for _, n := range nics {
+		if err := st.CreateNIC(n.id, n.ep); err != nil {
+			t.Fatalf("CreateNIC(%d): %v", n.id, err)
+		}
+	}
+	return &pktTestEnv{nsStack: nsStack, ns: ns, ethChan: ethChan, rxDelChan: rxDelChan}
 }
 
-func TestPacketGetSockNameAndRecvAddr(t *testing.T) {
-	nsStack, ns := newPacketSockTestEnv(t)
+func (e *pktTestEnv) newSock(t *testing.T, cooked bool, netProto tcpip.NetworkProtocolNumber) *sock {
+	t.Helper()
+	wq := &waiter.Queue{}
+	ep, err := e.nsStack.Stack.NewPacketEndpoint(cooked, netProto, wq)
+	if err != nil {
+		t.Fatalf("NewPacketEndpoint(cooked=%v): %v", cooked, err)
+	}
+	t.Cleanup(ep.Close)
+	skType := linux.SOCK_RAW
+	if cooked {
+		skType = linux.SOCK_DGRAM
+	}
+	return &sock{
+		family:    linux.AF_PACKET,
+		Endpoint:  ep,
+		skType:    skType,
+		protocol:  int(packetHtons(uint16(netProto))),
+		namespace: e.ns,
+	}
+}
 
-	ethMAC := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x0b")
-	const (
-		loID          tcpip.NICID = 1
-		ethID         tcpip.NICID = 2
-		noneID        tcpip.NICID = 3
-		delID         tcpip.NICID = 4
-		emptyTapID    tcpip.NICID = 5
-		noneWithMACID tcpip.NICID = 6
-		rxDelID       tcpip.NICID = 7
-	)
+func mustGetSockName(t *testing.T, s *sock) (*linux.SockAddrLink, uint32) {
+	t.Helper()
+	got, gotLen, err := s.GetSockName(nil)
+	if err != nil {
+		t.Fatalf("GetSockName: %v", err)
+	}
+	return got.(*linux.SockAddrLink), gotLen
+}
 
-	if err := nsStack.Stack.CreateNIC(loID, loopback.New()); err != nil {
-		t.Fatalf("CreateNIC(lo): %v", err)
+func mustBindPkt(t *testing.T, s *sock, nic tcpip.NICID, proto uint16) {
+	t.Helper()
+	if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: nic, Port: proto}); err != nil {
+		t.Fatalf("Bind(%d, %#x): %v", nic, proto, err)
 	}
-	ethChan := channel.New(8, 1500, ethMAC)
-	if err := nsStack.Stack.CreateNIC(ethID, packetsocket.New(ethernet.New(ethChan))); err != nil {
-		t.Fatalf("CreateNIC(eth): %v", err)
-	}
-	noneEP := &stubLinkEndpoint{
-		Endpoint: channel.New(4, 1500, ""),
-		arpType:  header.ARPHardwareNone,
-	}
-	if err := nsStack.Stack.CreateNIC(noneID, noneEP); err != nil {
-		t.Fatalf("CreateNIC(none): %v", err)
-	}
-	delEP := &stubLinkEndpoint{
-		Endpoint: channel.New(4, 1500, tcpip.LinkAddress("\x02\x11\x22\x33\x44\x55")),
-		arpType:  header.ARPHardwareEther,
-	}
-	if err := nsStack.Stack.CreateNIC(delID, delEP); err != nil {
-		t.Fatalf("CreateNIC(del): %v", err)
-	}
-	// Fresh IFF_TAP device: ARPHardwareEther with empty LinkAddress.
-	emptyTapEP := &stubLinkEndpoint{
-		Endpoint: channel.New(4, 1500, ""),
-		arpType:  header.ARPHardwareEther,
-	}
-	if err := nsStack.Stack.CreateNIC(emptyTapID, emptyTapEP); err != nil {
-		t.Fatalf("CreateNIC(emptyTap): %v", err)
-	}
-	// ARPHRD_NONE device with a user-configured link address must still report halen=0.
-	noneWithMACEP := &stubLinkEndpoint{
-		Endpoint: channel.New(4, 1500, ethMAC),
-		arpType:  header.ARPHardwareNone,
-	}
-	if err := nsStack.Stack.CreateNIC(noneWithMACID, noneWithMACEP); err != nil {
-		t.Fatalf("CreateNIC(noneWithMAC): %v", err)
-	}
-	rxDelChan := channel.New(4, 1500, tcpip.LinkAddress("\x02\x66\x77\x88\x99\xaa"))
-	if err := nsStack.Stack.CreateNIC(rxDelID, packetsocket.New(ethernet.New(rxDelChan))); err != nil {
-		t.Fatalf("CreateNIC(rxDel): %v", err)
-	}
+}
 
-	newPktSock := func(t *testing.T, cooked bool, netProto tcpip.NetworkProtocolNumber) *sock {
-		t.Helper()
-		wq := &waiter.Queue{}
-		ep, err := nsStack.Stack.NewPacketEndpoint(cooked, netProto, wq)
-		if err != nil {
-			t.Fatalf("NewPacketEndpoint(cooked=%v): %v", cooked, err)
-		}
-		t.Cleanup(ep.Close)
-		skType := linux.SOCK_RAW
-		if cooked {
-			skType = linux.SOCK_DGRAM
-		}
-		return &sock{
-			family:    linux.AF_PACKET,
-			Endpoint:  ep,
-			skType:    skType,
-			protocol:  int(packetHtons(uint16(netProto))),
-			namespace: ns,
-		}
+func assertSockAddrLink(t *testing.T, got *linux.SockAddrLink, gotLen uint32, want linux.SockAddrLink, wantLen uint32) {
+	t.Helper()
+	if gotLen != wantLen || *got != want {
+		t.Fatalf("sockaddr_ll = (%+v, len=%d), want (%+v, len=%d)", *got, gotLen, want, wantLen)
 	}
+}
 
-	for _, mode := range []struct {
-		name   string
-		cooked bool
+func TestPacketGetSockNameDevices(t *testing.T) {
+	env := newPacketSockTestEnv(t)
+	arpProto := uint16(header.ARPProtocolNumber)
+	ipv4Proto := uint16(header.IPv4ProtocolNumber)
+	wantEthAddr := [8]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0b}
+
+	cases := []struct {
+		name    string
+		cooked  bool
+		proto   uint16
+		bindNIC tcpip.NICID
+		want    linux.SockAddrLink
+		wantLen uint32
 	}{
-		{"SOCK_RAW", false},
-		{"SOCK_DGRAM", true},
-	} {
-		t.Run(mode.name+"/unbound", func(t *testing.T) {
-			s := newPktSock(t, mode.cooked, header.ARPProtocolNumber)
-			got, gotLen, err := s.GetSockName(nil)
-			if err != nil {
-				t.Fatalf("GetSockName: %v", err)
+		{
+			name: "raw_unbound", proto: arpProto,
+			want:    linux.SockAddrLink{Family: linux.AF_PACKET, Protocol: packetHtons(arpProto)},
+			wantLen: sockAddrLinkHeaderSize,
+		},
+		{
+			name: "dgram_unbound", cooked: true, proto: arpProto,
+			want:    linux.SockAddrLink{Family: linux.AF_PACKET, Protocol: packetHtons(arpProto)},
+			wantLen: sockAddrLinkHeaderSize,
+		},
+		{
+			name: "raw_ethernet", proto: arpProto, bindNIC: pktEthID,
+			want: linux.SockAddrLink{
+				Family: linux.AF_PACKET, Protocol: packetHtons(arpProto),
+				InterfaceIndex: int32(pktEthID), ARPHardwareType: linux.ARPHRD_ETHER,
+				HardwareAddrLen: 6, HardwareAddr: wantEthAddr,
+			},
+			wantLen: 18,
+		},
+		{
+			name: "dgram_ethernet", cooked: true, proto: arpProto, bindNIC: pktEthID,
+			want: linux.SockAddrLink{
+				Family: linux.AF_PACKET, Protocol: packetHtons(arpProto),
+				InterfaceIndex: int32(pktEthID), ARPHardwareType: linux.ARPHRD_ETHER,
+				HardwareAddrLen: 6, HardwareAddr: wantEthAddr,
+			},
+			wantLen: 18,
+		},
+		{
+			name: "loopback", proto: ipv4Proto, bindNIC: pktLoID,
+			want: linux.SockAddrLink{
+				Family: linux.AF_PACKET, Protocol: packetHtons(ipv4Proto),
+				InterfaceIndex: int32(pktLoID), ARPHardwareType: linux.ARPHRD_LOOPBACK,
+				HardwareAddrLen: 6,
+			},
+			wantLen: 18,
+		},
+		{
+			name: "fresh_tap_empty_ether", proto: arpProto, bindNIC: pktEmptyTapID,
+			want: linux.SockAddrLink{
+				Family: linux.AF_PACKET, Protocol: packetHtons(arpProto),
+				InterfaceIndex: int32(pktEmptyTapID), ARPHardwareType: linux.ARPHRD_ETHER,
+				HardwareAddrLen: 6,
+			},
+			wantLen: 18,
+		},
+		{
+			name: "arphrd_none", proto: ipv4Proto, bindNIC: pktNoneID,
+			want: linux.SockAddrLink{
+				Family: linux.AF_PACKET, Protocol: packetHtons(ipv4Proto),
+				InterfaceIndex: int32(pktNoneID), ARPHardwareType: linux.ARPHRD_NONE,
+			},
+			wantLen: sockAddrLinkHeaderSize,
+		},
+		{
+			name: "arphrd_none_ignores_mac", proto: ipv4Proto, bindNIC: pktNoneWithMACID,
+			want: linux.SockAddrLink{
+				Family: linux.AF_PACKET, Protocol: packetHtons(ipv4Proto),
+				InterfaceIndex: int32(pktNoneWithMACID), ARPHardwareType: linux.ARPHRD_NONE,
+			},
+			wantLen: sockAddrLinkHeaderSize,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := env.newSock(t, tc.cooked, tcpip.NetworkProtocolNumber(tc.proto))
+			if tc.bindNIC != 0 {
+				mustBindPkt(t, s, tc.bindNIC, tc.proto)
 			}
-			sll := got.(*linux.SockAddrLink)
-			if gotLen != sockAddrLinkHeaderSize {
-				t.Fatalf("addrLen = %d, want %d", gotLen, sockAddrLinkHeaderSize)
-			}
-			if sll.Family != linux.AF_PACKET ||
-				sll.Protocol != packetHtons(uint16(header.ARPProtocolNumber)) ||
-				sll.InterfaceIndex != 0 ||
-				sll.ARPHardwareType != 0 ||
-				sll.PacketType != 0 ||
-				sll.HardwareAddrLen != 0 ||
-				sll.HardwareAddr != ([8]byte{}) {
-				t.Fatalf("unbound sockaddr_ll = %+v", sll)
-			}
+			got, gotLen := mustGetSockName(t, s)
+			assertSockAddrLink(t, got, gotLen, tc.want, tc.wantLen)
 		})
+	}
+}
 
-		t.Run(mode.name+"/ethernet_arp", func(t *testing.T) {
-			s := newPktSock(t, mode.cooked, header.ARPProtocolNumber)
-			if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: ethID, Port: uint16(header.ARPProtocolNumber)}); err != nil {
-				t.Fatalf("Bind: %v", err)
-			}
-			got, gotLen, err := s.GetSockName(nil)
-			if err != nil {
-				t.Fatalf("GetSockName: %v", err)
-			}
-			sll := got.(*linux.SockAddrLink)
-			if gotLen != sockAddrLinkHeaderSize+header.EthernetAddressSize {
-				t.Fatalf("addrLen = %d, want %d", gotLen, sockAddrLinkHeaderSize+header.EthernetAddressSize)
-			}
-			wantAddr := [8]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0b}
-			if sll.Family != linux.AF_PACKET ||
-				sll.Protocol != packetHtons(uint16(header.ARPProtocolNumber)) ||
-				sll.InterfaceIndex != int32(ethID) ||
-				sll.ARPHardwareType != linux.ARPHRD_ETHER ||
-				sll.PacketType != 0 ||
-				sll.HardwareAddrLen != header.EthernetAddressSize ||
-				sll.HardwareAddr != wantAddr {
-				t.Fatalf("ethernet sockaddr_ll = %+v", sll)
-			}
-		})
+func TestPacketGetSockNameProtocolTransitions(t *testing.T) {
+	env := newPacketSockTestEnv(t)
+	arpProto := uint16(header.ARPProtocolNumber)
+	ipv4Proto := uint16(header.IPv4ProtocolNumber)
+	const ethPAll uint16 = 0x0003
 
-		t.Run(mode.name+"/protocol_zero_and_rebind_transitions", func(t *testing.T) {
-			s := newPktSock(t, mode.cooked, 0)
-			// Initial unbound protocol == 0.
-			got, gotLen, err := s.GetSockName(nil)
-			if err != nil {
-				t.Fatalf("GetSockName(proto=0): %v", err)
-			}
-			sll := got.(*linux.SockAddrLink)
-			if gotLen != sockAddrLinkHeaderSize || sll.Protocol != 0 || sll.InterfaceIndex != 0 {
-				t.Fatalf("proto=0 sockaddr_ll = (%+v, len=%d)", sll, gotLen)
-			}
+	for _, cooked := range []bool{false, true} {
+		s := env.newSock(t, cooked, 0)
+		got, gotLen := mustGetSockName(t, s)
+		if gotLen != sockAddrLinkHeaderSize || got.Protocol != 0 || got.InterfaceIndex != 0 {
+			t.Fatalf("initial proto=0: (%+v, len=%d)", got, gotLen)
+		}
 
-			// Bind with protocol == 0 on ethID keeps protocol == 0.
-			if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: ethID, Port: 0}); err != nil {
-				t.Fatalf("Bind(eth, 0): %v", err)
-			}
-			got, gotLen, err = s.GetSockName(nil)
-			if err != nil {
-				t.Fatalf("GetSockName(eth, 0): %v", err)
-			}
-			sll = got.(*linux.SockAddrLink)
-			if gotLen != 18 || sll.Protocol != 0 || sll.InterfaceIndex != int32(ethID) || sll.ARPHardwareType != linux.ARPHRD_ETHER {
-				t.Fatalf("bind(eth, 0) sockaddr_ll = (%+v, len=%d)", sll, gotLen)
-			}
+		mustBindPkt(t, s, pktEthID, 0)
+		got, gotLen = mustGetSockName(t, s)
+		if gotLen != 18 || got.Protocol != 0 || got.ARPHardwareType != linux.ARPHRD_ETHER {
+			t.Fatalf("bind(eth, 0): (%+v, len=%d)", got, gotLen)
+		}
 
-			// Re-bind to ETH_P_ARP updates protocol.
-			if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: ethID, Port: uint16(header.ARPProtocolNumber)}); err != nil {
-				t.Fatalf("Bind(eth, ARP): %v", err)
-			}
-			got, _, err = s.GetSockName(nil)
-			if err != nil {
-				t.Fatalf("GetSockName(eth, ARP): %v", err)
-			}
-			if sll := got.(*linux.SockAddrLink); sll.Protocol != packetHtons(uint16(header.ARPProtocolNumber)) {
-				t.Fatalf("rebind ARP protocol = %#x, want %#x", sll.Protocol, packetHtons(uint16(header.ARPProtocolNumber)))
-			}
+		mustBindPkt(t, s, pktEthID, arpProto)
+		if got, _ := mustGetSockName(t, s); got.Protocol != packetHtons(arpProto) {
+			t.Fatalf("rebind ARP protocol = %#x", got.Protocol)
+		}
 
-			// Re-bind with Port == 0 preserves ETH_P_ARP.
-			if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: ethID, Port: 0}); err != nil {
-				t.Fatalf("Bind(eth, preserve): %v", err)
-			}
-			got, _, err = s.GetSockName(nil)
-			if err != nil {
-				t.Fatalf("GetSockName(eth, preserve): %v", err)
-			}
-			if sll := got.(*linux.SockAddrLink); sll.Protocol != packetHtons(uint16(header.ARPProtocolNumber)) {
-				t.Fatalf("preserve ARP protocol = %#x, want %#x", sll.Protocol, packetHtons(uint16(header.ARPProtocolNumber)))
-			}
+		// Port == 0 preserves existing protocol.
+		mustBindPkt(t, s, pktEthID, 0)
+		if got, _ := mustGetSockName(t, s); got.Protocol != packetHtons(arpProto) {
+			t.Fatalf("preserve ARP protocol = %#x", got.Protocol)
+		}
 
-			// Re-bind changing protocol to ETH_P_IP.
-			if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: ethID, Port: uint16(header.IPv4ProtocolNumber)}); err != nil {
-				t.Fatalf("Bind(eth, IPv4): %v", err)
-			}
-			got, _, err = s.GetSockName(nil)
-			if err != nil {
-				t.Fatalf("GetSockName(eth, IPv4): %v", err)
-			}
-			if sll := got.(*linux.SockAddrLink); sll.Protocol != packetHtons(uint16(header.IPv4ProtocolNumber)) {
-				t.Fatalf("rebind IPv4 protocol = %#x, want %#x", sll.Protocol, packetHtons(uint16(header.IPv4ProtocolNumber)))
-			}
+		mustBindPkt(t, s, pktEthID, ipv4Proto)
+		if got, _ := mustGetSockName(t, s); got.Protocol != packetHtons(ipv4Proto) {
+			t.Fatalf("rebind IPv4 protocol = %#x", got.Protocol)
+		}
 
-			// Re-bind back to ifindex == 0 resets hatype/halen to 0.
-			if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: 0, Port: uint16(header.IPv4ProtocolNumber)}); err != nil {
-				t.Fatalf("Bind(0, IPv4): %v", err)
-			}
-			got, gotLen, err = s.GetSockName(nil)
-			if err != nil {
-				t.Fatalf("GetSockName(0, IPv4): %v", err)
-			}
-			sll = got.(*linux.SockAddrLink)
-			if gotLen != sockAddrLinkHeaderSize || sll.InterfaceIndex != 0 || sll.ARPHardwareType != 0 || sll.HardwareAddrLen != 0 {
-				t.Fatalf("rebind ifindex=0 sockaddr_ll = (%+v, len=%d)", sll, gotLen)
+		mustBindPkt(t, s, 0, ipv4Proto)
+		got, gotLen = mustGetSockName(t, s)
+		if gotLen != sockAddrLinkHeaderSize || got.InterfaceIndex != 0 || got.ARPHardwareType != 0 {
+			t.Fatalf("rebind ifindex=0: (%+v, len=%d)", got, gotLen)
+		}
+	}
+
+	sAll := env.newSock(t, false, tcpip.NetworkProtocolNumber(ethPAll))
+	mustBindPkt(t, sAll, pktEthID, 0)
+	got, gotLen := mustGetSockName(t, sAll)
+	if gotLen != 18 || got.Protocol != packetHtons(ethPAll) || got.HardwareAddrLen != 6 {
+		t.Fatalf("ETH_P_ALL: (%+v, len=%d)", got, gotLen)
+	}
+}
+
+func TestPacketGetSockNameDeletedNICAndNilGuards(t *testing.T) {
+	env := newPacketSockTestEnv(t)
+	arpProto := uint16(header.ARPProtocolNumber)
+
+	s := env.newSock(t, false, header.ARPProtocolNumber)
+	mustBindPkt(t, s, pktDelID, arpProto)
+	if err := env.nsStack.Stack.RemoveNIC(pktDelID); err != nil {
+		t.Fatalf("RemoveNIC: %v", err)
+	}
+	got, gotLen := mustGetSockName(t, s)
+	assertSockAddrLink(t, got, gotLen, linux.SockAddrLink{
+		Family: linux.AF_PACKET, Protocol: packetHtons(arpProto), InterfaceIndex: int32(pktDelID),
+	}, sockAddrLinkHeaderSize)
+
+	sNilNS := env.newSock(t, false, header.ARPProtocolNumber)
+	mustBindPkt(t, sNilNS, pktEthID, arpProto)
+	sNilNS.namespace = nil
+	if got, gotLen := mustGetSockName(t, sNilNS); gotLen != sockAddrLinkHeaderSize || got.ARPHardwareType != 0 {
+		t.Fatalf("nil namespace: (%+v, len=%d)", got, gotLen)
+	}
+
+	sNilInner := env.newSock(t, false, header.ARPProtocolNumber)
+	mustBindPkt(t, sNilInner, pktEthID, arpProto)
+	sNilInner.namespace = inet.NewRootNamespace(&Stack{}, nil, nil)
+	if got, gotLen := mustGetSockName(t, sNilInner); gotLen != sockAddrLinkHeaderSize || got.ARPHardwareType != 0 {
+		t.Fatalf("nil inner stack: (%+v, len=%d)", got, gotLen)
+	}
+}
+
+func injectEthernetARP(ch *channel.Endpoint, senderMAC tcpip.LinkAddress) {
+	frame := make([]byte, header.EthernetMinimumSize+header.ARPSize)
+	header.Ethernet(frame).Encode(&header.EthernetFields{
+		SrcAddr: senderMAC,
+		DstAddr: header.EthernetBroadcastAddress,
+		Type:    header.ARPProtocolNumber,
+	})
+	a := header.ARP(frame[header.EthernetMinimumSize:])
+	a.SetIPv4OverEthernet()
+	a.SetOp(header.ARPRequest)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(frame),
+	})
+	ch.InjectInbound(0, pkt)
+	pkt.DecRef()
+}
+
+func TestPacketRecvAddrHandlePacketAndDeletedDrain(t *testing.T) {
+	env := newPacketSockTestEnv(t)
+	senderMAC := tcpip.LinkAddress("\x02\xaa\xbb\xcc\xdd\xee")
+	wantAddr := [8]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+	arpProto := uint16(header.ARPProtocolNumber)
+
+	for _, cooked := range []bool{false, true} {
+		s := env.newSock(t, cooked, header.ARPProtocolNumber)
+		mustBindPkt(t, s, pktEthID, arpProto)
+		injectEthernetARP(env.ethChan, senderMAC)
+
+		res, err := s.Endpoint.Read(io.Discard, tcpip.ReadOptions{NeedRemoteAddr: true, NeedLinkPacketInfo: true})
+		if err != nil {
+			t.Fatalf("Read(cooked=%v): %v", cooked, err)
+		}
+		got, gotLen := s.packetRecvAddr(res.RemoteAddr, res.LinkPacketInfo)
+		assertSockAddrLink(t, got, gotLen, linux.SockAddrLink{
+			Family: linux.AF_PACKET, Protocol: packetHtons(arpProto),
+			InterfaceIndex: int32(pktEthID), ARPHardwareType: linux.ARPHRD_ETHER,
+			PacketType: linux.PACKET_BROADCAST, HardwareAddrLen: 6, HardwareAddr: wantAddr,
+		}, 18)
+	}
+
+	// Queue packet on pktRxDelID, remove NIC, drain and confirm MAC + ARPHRD_ETHER preserved.
+	sDel := env.newSock(t, false, header.ARPProtocolNumber)
+	mustBindPkt(t, sDel, pktRxDelID, arpProto)
+	injectEthernetARP(env.rxDelChan, senderMAC)
+	if err := env.nsStack.Stack.RemoveNIC(pktRxDelID); err != nil {
+		t.Fatalf("RemoveNIC(rxDel): %v", err)
+	}
+	res, err := sDel.Endpoint.Read(io.Discard, tcpip.ReadOptions{NeedRemoteAddr: true, NeedLinkPacketInfo: true})
+	if err != nil {
+		t.Fatalf("Read after RemoveNIC: %v", err)
+	}
+	got, gotLen := sDel.packetRecvAddr(res.RemoteAddr, res.LinkPacketInfo)
+	assertSockAddrLink(t, got, gotLen, linux.SockAddrLink{
+		Family: linux.AF_PACKET, Protocol: packetHtons(arpProto),
+		InterfaceIndex: int32(pktRxDelID), ARPHardwareType: linux.ARPHRD_ETHER,
+		PacketType: linux.PACKET_BROADCAST, HardwareAddrLen: 6, HardwareAddr: wantAddr,
+	}, 18)
+}
+
+func TestPacketRecvAddrSyntheticDeviceTypes(t *testing.T) {
+	env := newPacketSockTestEnv(t)
+	s := env.newSock(t, false, header.ARPProtocolNumber)
+	info := tcpip.LinkPacketInfo{Protocol: header.ARPProtocolNumber, PktType: tcpip.PacketHost}
+	arpProto := packetHtons(uint16(header.ARPProtocolNumber))
+
+	tapSLL, gotLen := s.packetRecvAddr(tcpip.FullAddress{NIC: pktEmptyTapID}, info)
+	assertSockAddrLink(t, tapSLL, gotLen, linux.SockAddrLink{
+		Family: linux.AF_PACKET, Protocol: arpProto, InterfaceIndex: int32(pktEmptyTapID),
+		ARPHardwareType: linux.ARPHRD_ETHER, PacketType: linux.PACKET_HOST, HardwareAddrLen: 6,
+	}, 18)
+
+	noneSLL, gotLen := s.packetRecvAddr(tcpip.FullAddress{NIC: pktNoneWithMACID, LinkAddr: pktEthMAC}, info)
+	assertSockAddrLink(t, noneSLL, gotLen, linux.SockAddrLink{
+		Family: linux.AF_PACKET, Protocol: arpProto, InterfaceIndex: int32(pktNoneWithMACID),
+		ARPHardwareType: linux.ARPHRD_NONE, PacketType: linux.PACKET_HOST,
+	}, sockAddrLinkHeaderSize)
+
+	loSLL, gotLen := s.packetRecvAddr(tcpip.FullAddress{NIC: pktLoID}, info)
+	assertSockAddrLink(t, loSLL, gotLen, linux.SockAddrLink{
+		Family: linux.AF_PACKET, Protocol: arpProto, InterfaceIndex: int32(pktLoID),
+		ARPHardwareType: linux.ARPHRD_LOOPBACK, PacketType: linux.PACKET_HOST, HardwareAddrLen: 6,
+	}, 18)
+}
+
+func TestPacketValidateSendAddrAndAddressParser(t *testing.T) {
+	env := newPacketSockTestEnv(t)
+	arpProto := uint16(header.ARPProtocolNumber)
+	raw20 := make([]byte, linux.SockAddrLinkSize)
+	raw18 := make([]byte, 18)
+
+	cases := []struct {
+		name    string
+		cooked  bool
+		bindNIC tcpip.NICID
+		rawTo   []byte
+		addr    tcpip.FullAddress
+		wantErr *syserr.Error
+	}{
+		{"reject_18_byte_raw", false, pktEthID, raw18, tcpip.FullAddress{NIC: pktEthID, LinkAddr: pktEthMAC}, syserr.ErrInvalidArgument},
+		{"reject_18_byte_dgram", true, pktEthID, raw18, tcpip.FullAddress{NIC: pktEthID, LinkAddr: pktEthMAC}, syserr.ErrInvalidArgument},
+		{"dgram_eth_halen_6_ok", true, pktEthID, raw20, tcpip.FullAddress{NIC: pktEthID, LinkAddr: pktEthMAC}, nil},
+		{"dgram_eth_halen_0_einval", true, pktEthID, raw20, tcpip.FullAddress{NIC: pktEthID, LinkAddr: ""}, syserr.ErrInvalidArgument},
+		{"dgram_eth_halen_3_einval", true, pktEthID, raw20, tcpip.FullAddress{NIC: pktEthID, LinkAddr: "\x02\x00\x01"}, syserr.ErrInvalidArgument},
+		{"dgram_eth_halen_8_einval", true, pktEthID, raw20, tcpip.FullAddress{NIC: pktEthID, LinkAddr: "\x02\x00\x00\x00\x00\x01\x02\x03"}, syserr.ErrInvalidArgument},
+		{"dgram_eth_nic0_inherits_bound_einval", true, pktEthID, raw20, tcpip.FullAddress{NIC: 0, LinkAddr: ""}, syserr.ErrInvalidArgument},
+		{"dgram_eth_nic0_inherits_bound_ok", true, pktEthID, raw20, tcpip.FullAddress{NIC: 0, LinkAddr: pktEthMAC}, nil},
+		{"dgram_loopback_halen_0_einval", true, pktLoID, raw20, tcpip.FullAddress{NIC: pktLoID, LinkAddr: ""}, syserr.ErrInvalidArgument},
+		{"dgram_none_halen_0_ok", true, pktNoneID, raw20, tcpip.FullAddress{NIC: pktNoneID, LinkAddr: ""}, nil},
+		{"raw_eth_halen_0_ok", false, pktEthID, raw20, tcpip.FullAddress{NIC: pktEthID, LinkAddr: ""}, nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := env.newSock(t, tc.cooked, header.ARPProtocolNumber)
+			mustBindPkt(t, s, tc.bindNIC, arpProto)
+			if err := s.validatePacketSendAddr(tc.rawTo, tc.addr); err != tc.wantErr {
+				t.Fatalf("validatePacketSendAddr = %v, want %v", err, tc.wantErr)
 			}
 		})
 	}
 
-	t.Run("ethernet_eth_p_all", func(t *testing.T) {
-		const ethPAll uint16 = 0x0003
-		s := newPktSock(t, false, tcpip.NetworkProtocolNumber(ethPAll))
-		if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: ethID, Port: 0}); err != nil {
-			t.Fatalf("Bind: %v", err)
+	// Verify 18-byte and 12-byte GetSockName outputs parse cleanly in
+	// socket.AddressAndFamily (used by Sentry strace), reaching ErrNotSupported
+	// in Connect rather than EINVAL.
+	for _, nicID := range []tcpip.NICID{pktEthID, pktNoneID} {
+		s := env.newSock(t, false, header.ARPProtocolNumber)
+		mustBindPkt(t, s, nicID, arpProto)
+		got, gotLen := mustGetSockName(t, s)
+		buf := make([]byte, linux.SockAddrLinkSize)
+		got.MarshalBytes(buf)
+		if cerr := s.Connect(nil, buf[:gotLen], false); cerr != syserr.ErrNotSupported {
+			t.Fatalf("Connect(GetSockName(nic=%d)[:%d]) = %v, want ErrNotSupported", nicID, gotLen, cerr)
 		}
-		got, gotLen, err := s.GetSockName(nil)
-		if err != nil {
-			t.Fatalf("GetSockName: %v", err)
-		}
-		sll := got.(*linux.SockAddrLink)
-		if gotLen != 18 || sll.Protocol != packetHtons(ethPAll) ||
-			sll.ARPHardwareType != linux.ARPHRD_ETHER || sll.HardwareAddrLen != 6 {
-			t.Fatalf("ETH_P_ALL sockaddr_ll = (%+v, len=%d)", sll, gotLen)
-		}
-	})
-
-	t.Run("loopback", func(t *testing.T) {
-		s := newPktSock(t, false, header.IPv4ProtocolNumber)
-		if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: loID, Port: uint16(header.IPv4ProtocolNumber)}); err != nil {
-			t.Fatalf("Bind: %v", err)
-		}
-		got, gotLen, err := s.GetSockName(nil)
-		if err != nil {
-			t.Fatalf("GetSockName: %v", err)
-		}
-		sll := got.(*linux.SockAddrLink)
-		if gotLen != 18 || sll.InterfaceIndex != int32(loID) ||
-			sll.Protocol != packetHtons(uint16(header.IPv4ProtocolNumber)) ||
-			sll.ARPHardwareType != linux.ARPHRD_LOOPBACK ||
-			sll.HardwareAddrLen != 6 ||
-			sll.HardwareAddr != ([8]byte{}) {
-			t.Fatalf("loopback sockaddr_ll = (%+v, len=%d)", sll, gotLen)
-		}
-	})
-
-	t.Run("fresh_tap_empty_ether_reports_halen_6", func(t *testing.T) {
-		s := newPktSock(t, false, header.ARPProtocolNumber)
-		if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: emptyTapID, Port: uint16(header.ARPProtocolNumber)}); err != nil {
-			t.Fatalf("Bind: %v", err)
-		}
-		got, gotLen, err := s.GetSockName(nil)
-		if err != nil {
-			t.Fatalf("GetSockName: %v", err)
-		}
-		sll := got.(*linux.SockAddrLink)
-		if gotLen != 18 || sll.ARPHardwareType != linux.ARPHRD_ETHER ||
-			sll.HardwareAddrLen != 6 || sll.HardwareAddr != ([8]byte{}) {
-			t.Fatalf("fresh TAP sockaddr_ll = (%+v, len=%d)", sll, gotLen)
-		}
-	})
-
-	t.Run("no_link_layer_arphrd_none_ignores_mac", func(t *testing.T) {
-		for _, id := range []tcpip.NICID{noneID, noneWithMACID} {
-			s := newPktSock(t, false, header.IPv4ProtocolNumber)
-			if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: id, Port: uint16(header.IPv4ProtocolNumber)}); err != nil {
-				t.Fatalf("Bind(%d): %v", id, err)
-			}
-			got, gotLen, err := s.GetSockName(nil)
-			if err != nil {
-				t.Fatalf("GetSockName(%d): %v", id, err)
-			}
-			sll := got.(*linux.SockAddrLink)
-			if gotLen != sockAddrLinkHeaderSize ||
-				sll.InterfaceIndex != int32(id) ||
-				sll.ARPHardwareType != linux.ARPHRD_NONE ||
-				sll.HardwareAddrLen != 0 ||
-				sll.HardwareAddr != ([8]byte{}) {
-				t.Fatalf("ARPHRD_NONE(%d) sockaddr_ll = (%+v, len=%d)", id, sll, gotLen)
-			}
-		}
-	})
-
-	t.Run("deleted_nic_returns_zero_hatype_and_halen", func(t *testing.T) {
-		s := newPktSock(t, false, header.ARPProtocolNumber)
-		if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: delID, Port: uint16(header.ARPProtocolNumber)}); err != nil {
-			t.Fatalf("Bind: %v", err)
-		}
-		if err := nsStack.Stack.RemoveNIC(delID); err != nil {
-			t.Fatalf("RemoveNIC: %v", err)
-		}
-		got, gotLen, err := s.GetSockName(nil)
-		if err != nil {
-			t.Fatalf("GetSockName after RemoveNIC: %v", err)
-		}
-		sll := got.(*linux.SockAddrLink)
-		if gotLen != sockAddrLinkHeaderSize ||
-			sll.InterfaceIndex != int32(delID) ||
-			sll.Protocol != packetHtons(uint16(header.ARPProtocolNumber)) ||
-			sll.ARPHardwareType != 0 ||
-			sll.HardwareAddrLen != 0 ||
-			sll.HardwareAddr != ([8]byte{}) {
-			t.Fatalf("deleted NIC sockaddr_ll = (%+v, len=%d)", sll, gotLen)
-		}
-	})
-
-	t.Run("nil_namespace_and_nil_inner_stack_safe", func(t *testing.T) {
-		sNilNS := newPktSock(t, false, header.ARPProtocolNumber)
-		if err := sNilNS.Endpoint.Bind(tcpip.FullAddress{NIC: ethID, Port: uint16(header.ARPProtocolNumber)}); err != nil {
-			t.Fatalf("Bind: %v", err)
-		}
-		sNilNS.namespace = nil
-		got, gotLen, err := sNilNS.GetSockName(nil)
-		if err != nil || gotLen != sockAddrLinkHeaderSize || got.(*linux.SockAddrLink).ARPHardwareType != 0 {
-			t.Fatalf("nil namespace GetSockName = (%+v, len=%d, err=%v)", got, gotLen, err)
-		}
-
-		sNilInner := newPktSock(t, false, header.ARPProtocolNumber)
-		if err := sNilInner.Endpoint.Bind(tcpip.FullAddress{NIC: ethID, Port: uint16(header.ARPProtocolNumber)}); err != nil {
-			t.Fatalf("Bind: %v", err)
-		}
-		sNilInner.namespace = inet.NewRootNamespace(&Stack{}, nil, nil)
-		got, gotLen, err = sNilInner.GetSockName(nil)
-		if err != nil || gotLen != sockAddrLinkHeaderSize || got.(*linux.SockAddrLink).ARPHardwareType != 0 {
-			t.Fatalf("nil inner stack GetSockName = (%+v, len=%d, err=%v)", got, gotLen, err)
-		}
-	})
-
-	t.Run("handle_packet_recv_raw_dgram_and_deleted_nic_drain", func(t *testing.T) {
-		senderMAC := tcpip.LinkAddress("\x02\xaa\xbb\xcc\xdd\xee")
-		injectEthARP := func(ch *channel.Endpoint) {
-			frame := make([]byte, header.EthernetMinimumSize+header.ARPSize)
-			header.Ethernet(frame).Encode(&header.EthernetFields{
-				SrcAddr: senderMAC,
-				DstAddr: header.EthernetBroadcastAddress,
-				Type:    header.ARPProtocolNumber,
-			})
-			a := header.ARP(frame[header.EthernetMinimumSize:])
-			a.SetIPv4OverEthernet()
-			a.SetOp(header.ARPRequest)
-			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-				Payload: buffer.MakeWithData(frame),
-			})
-			ch.InjectInbound(0, pkt)
-			pkt.DecRef()
-		}
-
-		for _, mode := range []struct {
-			name   string
-			cooked bool
-		}{
-			{"SOCK_RAW", false},
-			{"SOCK_DGRAM", true},
-		} {
-			t.Run(mode.name, func(t *testing.T) {
-				s := newPktSock(t, mode.cooked, header.ARPProtocolNumber)
-				if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: ethID, Port: uint16(header.ARPProtocolNumber)}); err != nil {
-					t.Fatalf("Bind: %v", err)
-				}
-				injectEthARP(ethChan)
-
-				res, rerr := s.Endpoint.Read(io.Discard, tcpip.ReadOptions{
-					NeedRemoteAddr:     true,
-					NeedLinkPacketInfo: true,
-				})
-				if rerr != nil {
-					t.Fatalf("Read: %v", rerr)
-				}
-				sll, gotLen := s.packetRecvAddr(res.RemoteAddr, res.LinkPacketInfo)
-				wantAddr := [8]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
-				if gotLen != 18 ||
-					sll.Protocol != packetHtons(uint16(header.ARPProtocolNumber)) ||
-					sll.InterfaceIndex != int32(ethID) ||
-					sll.ARPHardwareType != linux.ARPHRD_ETHER ||
-					sll.PacketType != linux.PACKET_BROADCAST ||
-					sll.HardwareAddrLen != 6 ||
-					sll.HardwareAddr != wantAddr {
-					t.Fatalf("%s recv sockaddr_ll = (%+v, len=%d)", mode.name, sll, gotLen)
-				}
-			})
-		}
-
-		// Queue packet on rxDelID, remove the NIC, then drain and verify hatype/MAC preserved.
-		s := newPktSock(t, false, header.ARPProtocolNumber)
-		if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: rxDelID, Port: uint16(header.ARPProtocolNumber)}); err != nil {
-			t.Fatalf("Bind(rxDelID): %v", err)
-		}
-		injectEthARP(rxDelChan)
-		if err := nsStack.Stack.RemoveNIC(rxDelID); err != nil {
-			t.Fatalf("RemoveNIC(rxDelID): %v", err)
-		}
-		res, rerr := s.Endpoint.Read(io.Discard, tcpip.ReadOptions{
-			NeedRemoteAddr:     true,
-			NeedLinkPacketInfo: true,
-		})
-		if rerr != nil {
-			t.Fatalf("Read after RemoveNIC: %v", rerr)
-		}
-		sll, gotLen := s.packetRecvAddr(res.RemoteAddr, res.LinkPacketInfo)
-		wantAddr := [8]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
-		if gotLen != 18 || sll.ARPHardwareType != linux.ARPHRD_ETHER ||
-			sll.HardwareAddrLen != 6 || sll.HardwareAddr != wantAddr {
-			t.Fatalf("deleted NIC queued recv sockaddr_ll = (%+v, len=%d)", sll, gotLen)
-		}
-	})
-
-	t.Run("recv_addr_tap_none_loopback", func(t *testing.T) {
-		s := newPktSock(t, false, header.ARPProtocolNumber)
-		info := tcpip.LinkPacketInfo{Protocol: header.ARPProtocolNumber, PktType: tcpip.PacketHost}
-
-		tapSLL, gotLen := s.packetRecvAddr(tcpip.FullAddress{NIC: emptyTapID}, info)
-		if gotLen != 18 || tapSLL.ARPHardwareType != linux.ARPHRD_ETHER ||
-			tapSLL.HardwareAddrLen != 6 || tapSLL.HardwareAddr != ([8]byte{}) {
-			t.Fatalf("fresh TAP recv sockaddr_ll = (%+v, len=%d)", tapSLL, gotLen)
-		}
-
-		noneSLL, gotLen := s.packetRecvAddr(tcpip.FullAddress{NIC: noneWithMACID, LinkAddr: ethMAC}, info)
-		if gotLen != sockAddrLinkHeaderSize || noneSLL.ARPHardwareType != linux.ARPHRD_NONE ||
-			noneSLL.HardwareAddrLen != 0 || noneSLL.HardwareAddr != ([8]byte{}) {
-			t.Fatalf("ARPHRD_NONE recv sockaddr_ll = (%+v, len=%d)", noneSLL, gotLen)
-		}
-
-		loSLL, gotLen := s.packetRecvAddr(tcpip.FullAddress{NIC: loID}, info)
-		if gotLen != 18 || loSLL.ARPHardwareType != linux.ARPHRD_LOOPBACK ||
-			loSLL.HardwareAddrLen != 6 || loSLL.HardwareAddr != ([8]byte{}) {
-			t.Fatalf("loopback recv sockaddr_ll = (%+v, len=%d)", loSLL, gotLen)
-		}
-	})
-
-	t.Run("getsockname_bytes_accepted_by_address_parser", func(t *testing.T) {
-		// Connect() passes sockaddr through socket.AddressAndFamily() before
-		// hitting packet.Endpoint.Connect() (which returns ErrNotSupported).
-		// Valid 18-byte and 12-byte GetSockName outputs must therefore reach
-		// ErrNotSupported rather than failing parsing with ErrInvalidArgument.
-		for _, tc := range []struct {
-			name    string
-			nicID   tcpip.NICID
-			wantLen uint32
-		}{
-			{"ethernet_18", ethID, 18},
-			{"arphrd_none_12", noneID, 12},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				s := newPktSock(t, false, header.ARPProtocolNumber)
-				if err := s.Endpoint.Bind(tcpip.FullAddress{NIC: tc.nicID, Port: uint16(header.ARPProtocolNumber)}); err != nil {
-					t.Fatalf("Bind: %v", err)
-				}
-				got, gotLen, err := s.GetSockName(nil)
-				if err != nil {
-					t.Fatalf("GetSockName: %v", err)
-				}
-				if gotLen != tc.wantLen {
-					t.Fatalf("gotLen = %d, want %d", gotLen, tc.wantLen)
-				}
-				buf := make([]byte, linux.SockAddrLinkSize)
-				got.MarshalBytes(buf)
-				if cerr := s.Connect(nil, buf[:gotLen], false); cerr != syserr.ErrNotSupported {
-					t.Fatalf("Connect(GetSockName[:%d]) = %v, want ErrNotSupported (not EINVAL)", gotLen, cerr)
-				}
-			})
-		}
-	})
+	}
 }

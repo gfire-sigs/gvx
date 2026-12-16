@@ -3458,6 +3458,11 @@ func (s *sock) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags 
 		if !s.checkFamily(family, false /* exact */) {
 			return 0, syserr.ErrInvalidArgument
 		}
+		if s.family == linux.AF_PACKET {
+			if err := s.validatePacketSendAddr(to, addrBuf); err != nil {
+				return 0, err
+			}
+		}
 		addrBuf = s.mapFamily(addrBuf, family)
 
 		addr = &addrBuf

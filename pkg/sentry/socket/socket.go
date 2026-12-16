@@ -564,31 +564,7 @@ func AddressAndFamily(addr []byte) (tcpip.FullAddress, uint16, *syserr.Error) {
 		return out, family, nil
 
 	case linux.AF_PACKET:
-		const sockAddrLinkHeaderSize = 12 // offsetof(struct sockaddr_ll, sll_addr)
-		if len(addr) < sockAddrLinkHeaderSize {
-			return tcpip.FullAddress{}, family, syserr.ErrInvalidArgument
-		}
-		var a linux.SockAddrLink
-		if len(addr) < sockAddrLinkSize {
-			var padded [20]byte
-			buf := padded[:]
-			if len(buf) < sockAddrLinkSize {
-				buf = make([]byte, sockAddrLinkSize)
-			}
-			copy(buf, addr)
-			a.UnmarshalUnsafe(buf)
-		} else {
-			a.UnmarshalUnsafe(addr)
-		}
-		if a.Family != linux.AF_PACKET || int(a.HardwareAddrLen) > len(a.HardwareAddr) || len(addr) < sockAddrLinkHeaderSize+int(a.HardwareAddrLen) {
-			return tcpip.FullAddress{}, family, syserr.ErrInvalidArgument
-		}
-
-		return tcpip.FullAddress{
-			NIC:      tcpip.NICID(a.InterfaceIndex),
-			LinkAddr: tcpip.LinkAddress(a.HardwareAddr[:a.HardwareAddrLen]),
-			Port:     Ntohs(a.Protocol),
-		}, family, nil
+		return parsePacketAddress(addr)
 
 	case linux.AF_UNSPEC:
 		return tcpip.FullAddress{}, family, nil

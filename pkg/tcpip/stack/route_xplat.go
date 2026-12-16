@@ -134,4 +134,5 @@ type nicOrderSnapshot struct {
 func (s *Stack) nicsChanged() {
 	s.fib.nicGen.Add(1)
 	s.invalidateHostAddrs()
+	s.refreshNICLinkEPsLocked()
 }

@@ -25,7 +25,15 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
-func TestNICLinkInfo(t *testing.T) {
+func TestNICLinkInfoAndARPHardwareType(t *testing.T) {
+	var nilStack *stack.Stack
+	if _, _, ok := nilStack.NICLinkInfo(1); ok {
+		t.Fatalf("nil.NICLinkInfo = true, want false")
+	}
+	if _, ok := nilStack.NICARPHardwareType(1); ok {
+		t.Fatalf("nil.NICARPHardwareType = true, want false")
+	}
+
 	s := stack.New(stack.Options{})
 	t.Cleanup(s.Close)
 
@@ -45,23 +53,54 @@ func TestNICLinkInfo(t *testing.T) {
 		t.Fatalf("CreateNIC(none): %s", err)
 	}
 
-	if typ, addr, ok := s.NICLinkInfo(loID); !ok || typ != header.ARPHardwareLoopback || addr != "" {
-		t.Fatalf("NICLinkInfo(lo) = (%v, %q, %v), want (ARPHardwareLoopback, \"\", true)", typ, addr, ok)
+	cases := []struct {
+		id       tcpip.NICID
+		wantType header.ARPHardwareType
+		wantAddr tcpip.LinkAddress
+		wantOK   bool
+	}{
+		{loID, header.ARPHardwareLoopback, "", true},
+		{ethID, header.ARPHardwareEther, mac, true},
+		{noneID, header.ARPHardwareNone, "", true},
+		{99, header.ARPHardwareNone, "", false},
 	}
-	if typ, addr, ok := s.NICLinkInfo(ethID); !ok || typ != header.ARPHardwareEther || addr != mac {
-		t.Fatalf("NICLinkInfo(eth) = (%v, %q, %v), want (ARPHardwareEther, %q, true)", typ, addr, ok, mac)
-	}
-	if typ, addr, ok := s.NICLinkInfo(noneID); !ok || typ != header.ARPHardwareNone || addr != "" {
-		t.Fatalf("NICLinkInfo(none) = (%v, %q, %v), want (ARPHardwareNone, \"\", true)", typ, addr, ok)
-	}
-	if _, _, ok := s.NICLinkInfo(99); ok {
-		t.Fatalf("NICLinkInfo(99) = true, want false")
+	for _, tc := range cases {
+		typ, addr, ok := s.NICLinkInfo(tc.id)
+		if ok != tc.wantOK || typ != tc.wantType || addr != tc.wantAddr {
+			t.Fatalf("NICLinkInfo(%d) = (%v, %q, %v), want (%v, %q, %v)", tc.id, typ, addr, ok, tc.wantType, tc.wantAddr, tc.wantOK)
+		}
+		aTyp, aOK := s.NICARPHardwareType(tc.id)
+		if aOK != tc.wantOK || aTyp != tc.wantType {
+			t.Fatalf("NICARPHardwareType(%d) = (%v, %v), want (%v, %v)", tc.id, aTyp, aOK, tc.wantType, tc.wantOK)
+		}
 	}
 
-	allocs := testing.AllocsPerRun(100, func() {
-		_, _, _ = s.NICLinkInfo(ethID)
-	})
-	if allocs != 0 {
+	if allocs := testing.AllocsPerRun(100, func() { _, _, _ = s.NICLinkInfo(ethID) }); allocs != 0 {
 		t.Fatalf("NICLinkInfo allocated %v times per call, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _, _ = s.NICARPHardwareType(ethID) }); allocs != 0 {
+		t.Fatalf("NICARPHardwareType allocated %v times per call, want 0", allocs)
+	}
+
+	if err := s.RemoveNIC(ethID); err != nil {
+		t.Fatalf("RemoveNIC(eth): %s", err)
+	}
+	if _, ok := s.NICARPHardwareType(ethID); ok {
+		t.Fatalf("NICARPHardwareType(eth) after RemoveNIC = true, want false")
+	}
+
+	s.ResetConfig()
+	if _, ok := s.NICARPHardwareType(loID); ok {
+		t.Fatalf("NICARPHardwareType(lo) after ResetConfig = true, want false")
+	}
+
+	repl := stack.New(stack.Options{})
+	t.Cleanup(repl.Close)
+	if err := repl.CreateNIC(ethID, ethernet.New(channel.New(4, 1500, mac))); err != nil {
+		t.Fatalf("repl.CreateNIC: %s", err)
+	}
+	s.ReplaceConfig(repl)
+	if typ, ok := s.NICARPHardwareType(ethID); !ok || typ != header.ARPHardwareEther {
+		t.Fatalf("NICARPHardwareType(eth) after ReplaceConfig = (%v, %v), want (ARPHardwareEther, true)", typ, ok)
 	}
 }
