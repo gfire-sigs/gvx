@@ -1441,6 +1441,190 @@ func TestControlEarlyRPCBeforeRunDoesNotDeadlock(t *testing.T) {
 	}
 }
 
+// TestControlEarlyStatsAndResourceUpdateSeeInitializedMemoryLimit verifies that
+// executeActiveKernel initializes liveMemoryLimit and starts the memory guard
+// before releasing opMu and kernelStartDone, so early sandbox.stats RPCs never
+// observe LimitBytes=0 and early resource.update calls are never clobbered.
+func TestControlEarlyStatsAndResourceUpdateSeeInitializedMemoryLimit(t *testing.T) {
+	requireCheckpointGuestBackend(t)
+	cacheDir, regURL, imgRef := buildControlTestImage(t)
+
+	const initMem = int64(256 << 20)
+	const updatedMem = int64(384 << 20)
+
+	startPreRunControl := func(t *testing.T, name string) (context.Context, *Sandbox, *control.Client, *notifyBuffer, chan struct{}) {
+		t.Helper()
+		sockPath := shortControlSocketPath(t, name+".sock")
+		ep, err := control.Listen(sockPath, control.ListenOptions{})
+		if err != nil {
+			t.Fatalf("control.Listen: %v", err)
+		}
+		t.Cleanup(ep.Cleanup)
+
+		stdinR, stdinW := net.Pipe()
+		stdout := newNotifyBuffer()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		t.Cleanup(cancel)
+
+		cfg := Config{
+			Name:                   name,
+			Platform:               PlatformAuto,
+			AllowUnconfinedSystrap: runtime.GOOS == "windows",
+			NetworkMode:            NetModeNone,
+			OCIImage:               imgRef,
+			OCICacheDir:            cacheDir,
+			RegistryBaseURL:        regURL,
+			DisableHostLockdown:    true,
+			Resources:              Resources{MemoryBytes: initMem},
+			ControlListener:        ep.Listener,
+			ControlToken:           ep.Token,
+			Stdin:                  stdinR,
+			Stdout:                 stdout,
+			Stderr:                 io.Discard,
+		}
+		sb, err := New(ctx, cfg)
+		if err != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = ep.Listener.Close()
+			t.Fatalf("gvx.New: %v", err)
+		}
+
+		ctrlCtx, ctrlCancel := context.WithCancel(ctx)
+		ctrlDone := make(chan struct{})
+		go func() {
+			defer close(ctrlDone)
+			_ = sb.ServeControl(ctrlCtx)
+		}()
+
+		client, err := control.Dial(ctx, control.DialOptions{Endpoint: sockPath, Token: ep.Token})
+		if err != nil {
+			ctrlCancel()
+			_ = sb.Close()
+			<-ctrlDone
+			t.Fatalf("control.Dial: %v", err)
+		}
+
+		runDone := make(chan struct{})
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = stdinW.Close()
+			cancel()
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = sb.ShutdownControl(drainCtx)
+			drainCancel()
+			ctrlCancel()
+			<-ctrlDone
+			select {
+			case <-runDone:
+			case <-time.After(10 * time.Second):
+				t.Errorf("Sandbox.Run did not exit during cleanup")
+			}
+			_ = stdinR.Close()
+			_ = sb.Close()
+		})
+		return ctx, sb, client, stdout, runDone
+	}
+
+	t.Run("early_stats", func(t *testing.T) {
+		ctx, sb, client, _, runDone := startPreRunControl(t, "early-stats")
+
+		// Park sandbox.stats on kernelReady/opMu before sb.Run starts so it
+		// executes at the earliest possible instant after opMu unlocks.
+		statsSt, err := client.OpenStream(ctx, control.MethodStats, control.StatsRequest{})
+		if err != nil {
+			t.Fatalf("OpenStream Stats: %v", err)
+		}
+		type statsResult struct {
+			sample control.StatsSample
+			err    error
+		}
+		resCh := make(chan statsResult, 1)
+		go func() {
+			defer statsSt.Close()
+			var sample control.StatsSample
+			err := statsSt.WaitResponse(ctx, &sample)
+			resCh <- statsResult{sample: sample, err: err}
+		}()
+
+		if err := client.Call(ctx, control.MethodPing, nil, nil); err != nil {
+			t.Fatalf("Ping barrier before sb.Run: %v", err)
+		}
+
+		go func() {
+			defer close(runDone)
+			_, _ = sb.Run(ctx)
+		}()
+
+		select {
+		case res := <-resCh:
+			if res.err != nil {
+				t.Fatalf("early stats RPC failed: %v", res.err)
+			}
+			if res.sample.PIDs < 1 || res.sample.Memory.LimitBytes != uint64(initMem) {
+				t.Fatalf("early stats = %+v, want PIDs >= 1 and Memory.LimitBytes = %d", res.sample, initMem)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("early stats RPC timed out")
+		}
+	})
+
+	t.Run("early_resource_update_not_overwritten", func(t *testing.T) {
+		ctx, sb, client, stdout, runDone := startPreRunControl(t, "early-resupd")
+
+		newMem := updatedMem
+		updSt, err := client.OpenStream(ctx, control.MethodResourceUpdate, control.ResourceUpdateRequest{
+			MemoryBytes: &newMem,
+		})
+		if err != nil {
+			t.Fatalf("OpenStream ResourceUpdate: %v", err)
+		}
+		type updResult struct {
+			snap control.ResourceSnapshot
+			err  error
+		}
+		resCh := make(chan updResult, 1)
+		go func() {
+			defer updSt.Close()
+			var snap control.ResourceSnapshot
+			err := updSt.WaitResponse(ctx, &snap)
+			resCh <- updResult{snap: snap, err: err}
+		}()
+
+		if err := client.Call(ctx, control.MethodPing, nil, nil); err != nil {
+			t.Fatalf("Ping barrier before sb.Run: %v", err)
+		}
+
+		go func() {
+			defer close(runDone)
+			_, _ = sb.Run(ctx)
+		}()
+
+		select {
+		case res := <-resCh:
+			if res.err != nil {
+				t.Fatalf("early resource.update failed: %v", res.err)
+			}
+			if res.snap.MemoryBytes != updatedMem {
+				t.Fatalf("early resource.update MemoryBytes = %d, want %d", res.snap.MemoryBytes, updatedMem)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("early resource.update timed out")
+		}
+
+		stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
+
+		var stats control.StatsSample
+		if err := client.Call(ctx, control.MethodStats, control.StatsRequest{}, &stats); err != nil {
+			t.Fatalf("stats after early resource.update: %v", err)
+		}
+		if stats.Memory.LimitBytes != uint64(updatedMem) {
+			t.Fatalf("stats.Memory.LimitBytes = %d, want %d (initial %d must not clobber update)", stats.Memory.LimitBytes, updatedMem, initMem)
+		}
+	})
+}
+
 func TestMatchesEventFilters(t *testing.T) {
 	evLifecycle := control.SandboxEvent{Type: "lifecycle", Action: "pause", Attributes: map[string]string{"quiesce_net": "true"}}
 	evMount := control.SandboxEvent{Type: "mount", Action: "add", Attributes: map[string]string{"type": "tmpfs", "target": "/mnt/a"}}
