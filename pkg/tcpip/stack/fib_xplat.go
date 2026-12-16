@@ -128,6 +128,9 @@ type fibState struct {
 	ruleOpMu sync.Mutex `state:"nosave"`
 	// proxyARP is the policy for proxy ARP. See proxyarp_xplat.go.
 	proxyARP atomic.Pointer[ProxyARPPolicy] `state:"nosave"`
+	// dropGARP is the policy for dropping gratuitous ARP updates. See
+	// proxyarp_xplat.go.
+	dropGARP atomic.Pointer[DropGratuitousARPPolicy] `state:"nosave"`
 	// rpFilter is the policy for the reverse path check of received IPv4
 	// packets. See rpfilter_xplat.go.
 	rpFilter atomic.Pointer[RPFilterPolicy] `state:"nosave"`

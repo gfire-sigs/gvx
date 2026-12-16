@@ -17,9 +17,11 @@ package arp_test
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/buffer"
 	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/faketime"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/link/channel"
 	"z.gfire.dev/gvx/pkg/tcpip/network/arp"
@@ -30,234 +32,493 @@ import (
 const testNICID tcpip.NICID = 1
 
 var (
-	hostIP    = netip.MustParseAddr("10.9.0.1")
-	peerIP    = netip.MustParseAddr("10.9.0.2")
-	otherIP   = netip.MustParseAddr("10.9.0.99")
-	hostMAC   = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
-	oldMAC    = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x0a")
-	newMAC    = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x0b")
-	staticMAC = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x55")
+	hostIP          = netip.MustParseAddr("10.9.0.1")
+	peerIP          = netip.MustParseAddr("10.9.0.2")
+	otherIP         = netip.MustParseAddr("10.9.0.99")
+	subnetBroadcast = netip.MustParseAddr("10.9.0.255")
+	hostMAC         = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	oldMAC          = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x0a")
+	newMAC          = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x0b")
+	staticMAC       = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x55")
 )
 
 type garpTestEnv struct {
-	s  *stack.Stack
-	ep *channel.Endpoint
+	s     *stack.Stack
+	ep    *channel.Endpoint
+	clock *faketime.ManualClock
 }
 
 func newGARPTestEnv(t *testing.T) *garpTestEnv {
 	t.Helper()
+	clock := faketime.NewManualClock()
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
 			ipv4.NewProtocol,
-			arp.NewProtocol,
+			arp.NewProtocolWithOptions(arp.Options{
+				DADConfigs: stack.DADConfigurations{
+					DupAddrDetectTransmits: 1,
+					RetransmitTimer:        time.Second,
+				},
+			}),
 		},
+		Clock: clock,
 	})
 	t.Cleanup(s.Close)
 
 	ep := channel.New(16, 1500, hostMAC)
 	ep.LinkEPCapabilities = stack.CapabilityResolutionRequired
 	if err := s.CreateNIC(testNICID, ep); err != nil {
-		t.Fatalf("CreateNIC: %v", err)
+		t.Fatalf("CreateNIC: %s", err)
 	}
-	if err := s.AddProtocolAddress(testNICID, tcpip.ProtocolAddress{
+	pa := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
 		AddressWithPrefix: netip.PrefixFrom(hostIP, 24),
-	}, stack.AddressProperties{}); err != nil {
-		t.Fatalf("AddProtocolAddress: %v", err)
 	}
-	return &garpTestEnv{s: s, ep: ep}
+	if err := s.AddProtocolAddress(testNICID, pa, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %s", err)
+	}
+	return &garpTestEnv{s: s, ep: ep, clock: clock}
 }
 
-func (e *garpTestEnv) injectARP(op header.ARPOp, senderIP, targetIP netip.Addr, senderMAC, targetMAC tcpip.LinkAddress, pktType tcpip.PacketType) {
-	raw := make([]byte, header.ARPSize)
-	h := header.ARP(raw)
+func (e *garpTestEnv) drainOutbound() int {
+	n := 0
+	for {
+		pkt := e.ep.Read()
+		if pkt == nil {
+			return n
+		}
+		pkt.DecRef()
+		n++
+	}
+}
+
+func (e *garpTestEnv) injectARP(op header.ARPOp, spa, tpa netip.Addr, sha, tha tcpip.LinkAddress, pktType tcpip.PacketType) {
+	buf := make([]byte, header.ARPSize)
+	h := header.ARP(buf)
 	h.SetIPv4OverEthernet()
 	h.SetOp(op)
-	copy(h.HardwareAddressSender(), senderMAC)
-	copy(h.ProtocolAddressSender(), senderIP.AsSlice())
-	copy(h.HardwareAddressTarget(), targetMAC)
-	copy(h.ProtocolAddressTarget(), targetIP.AsSlice())
+	copy(h.HardwareAddressSender(), sha)
+	copy(h.ProtocolAddressSender(), spa.AsSlice())
+	copy(h.HardwareAddressTarget(), tha)
+	copy(h.ProtocolAddressTarget(), tpa.AsSlice())
 
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload: buffer.MakeWithData(raw),
+		Payload: buffer.MakeWithData(buf),
 	})
 	pkt.PktType = pktType
 	e.ep.InjectInbound(arp.ProtocolNumber, pkt)
 	pkt.DecRef()
 }
 
+func arpOpName(op header.ARPOp) string {
+	switch op {
+	case header.ARPRequest:
+		return "request"
+	case header.ARPReply:
+		return "reply"
+	default:
+		return "unknown"
+	}
+}
+
 func (e *garpTestEnv) seedReachableNeighbor(t *testing.T, addr netip.Addr, mac tcpip.LinkAddress) {
 	t.Helper()
-	// Trigger neighbor resolution to create an Incomplete entry, then deliver a
-	// solicited unicast ARP reply so the entry enters Reachable.
-	err := e.s.GetLinkAddress(testNICID, addr, hostIP, ipv4.ProtocolNumber, nil)
+	// Start resolution (Incomplete), flush its immediate multicast probe, then
+	// complete via solicited unicast ARP reply to reach Reachable.
+	resCh := make(chan stack.LinkResolutionResult, 1)
+	err := e.s.GetLinkAddress(testNICID, addr, hostIP, ipv4.ProtocolNumber, func(r stack.LinkResolutionResult) {
+		resCh <- r
+	})
 	if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
 		t.Fatalf("GetLinkAddress(%s) = %v, want ErrWouldBlock", addr, err)
 	}
-	// Drain the outgoing ARP request so channel stays clear.
-	_ = e.ep.Read()
-	e.injectARP(header.ARPReply, addr, hostIP, mac, hostMAC, tcpip.PacketHost)
+	e.clock.RunImmediatelyScheduledJobs()
+	e.drainOutbound()
 
-	got, ok := e.findNeighbor(t, addr)
-	if !ok {
-		t.Fatalf("neighbor %s not found after seeding", addr)
+	e.injectARP(header.ARPReply, addr, hostIP, mac, hostMAC, tcpip.PacketHost)
+	res := <-resCh
+	if res.Err != nil {
+		t.Fatalf("GetLinkAddress(%s) callback err = %v", addr, res.Err)
 	}
+
+	got := e.mustFindNeighbor(t, addr)
 	if got.LinkAddr != mac || got.State != stack.Reachable {
 		t.Fatalf("seeded neighbor %s = (%s, %s), want (%s, Reachable)", addr, got.LinkAddr, got.State, mac)
 	}
 }
 
+func (e *garpTestEnv) seedStaleNeighbor(t *testing.T, addr netip.Addr, mac tcpip.LinkAddress) {
+	t.Helper()
+	e.seedReachableNeighbor(t, addr, mac)
+	// Advance past max ReachableTime (default 30s * 1.5 = 45s) -> Stale.
+	e.clock.Advance(60 * time.Second)
+	got := e.mustFindNeighbor(t, addr)
+	if got.State != stack.Stale {
+		t.Fatalf("neighbor %s state = %s, want Stale", addr, got.State)
+	}
+}
+
+func (e *garpTestEnv) seedDelayNeighbor(t *testing.T, addr netip.Addr, mac tcpip.LinkAddress) {
+	t.Helper()
+	e.seedStaleNeighbor(t, addr, mac)
+	if err := e.s.GetLinkAddress(testNICID, addr, hostIP, ipv4.ProtocolNumber, nil); err != nil {
+		t.Fatalf("GetLinkAddress(%s) on Stale = %v, want nil", addr, err)
+	}
+	got := e.mustFindNeighbor(t, addr)
+	if got.State != stack.Delay {
+		t.Fatalf("neighbor %s state = %s, want Delay", addr, got.State)
+	}
+}
+
+func (e *garpTestEnv) seedProbeNeighbor(t *testing.T, addr netip.Addr, mac tcpip.LinkAddress) {
+	t.Helper()
+	e.seedDelayNeighbor(t, addr, mac)
+	// Advance past DelayFirstProbeTime (default 5s) -> Probe.
+	e.clock.Advance(6 * time.Second)
+	e.drainOutbound()
+	got := e.mustFindNeighbor(t, addr)
+	if got.State != stack.Probe {
+		t.Fatalf("neighbor %s state = %s, want Probe", addr, got.State)
+	}
+}
+
+func (e *garpTestEnv) seedUnreachableNeighbor(t *testing.T, addr netip.Addr, mac tcpip.LinkAddress) {
+	t.Helper()
+	e.seedProbeNeighbor(t, addr, mac)
+	// Exhaust MaxUnicastProbes (default 3 * 1s) -> Unreachable (NUD_FAILED).
+	e.clock.Advance(10 * time.Second)
+	e.drainOutbound()
+	got := e.mustFindNeighbor(t, addr)
+	if got.State != stack.Unreachable || got.LinkAddr != mac {
+		t.Fatalf("neighbor %s = (%s, %s), want (%s, Unreachable)", addr, got.LinkAddr, got.State, mac)
+	}
+}
+
 func (e *garpTestEnv) findNeighbor(t *testing.T, addr netip.Addr) (stack.NeighborEntry, bool) {
 	t.Helper()
-	entries, err := e.s.Neighbors(testNICID, ipv4.ProtocolNumber)
+	entry, ok, err := e.s.NeighborLookup(testNICID, ipv4.ProtocolNumber, addr)
 	if err != nil {
-		t.Fatalf("Neighbors: %v", err)
+		t.Fatalf("NeighborLookup(%s): %s", addr, err)
 	}
-	for _, entry := range entries {
-		if entry.Addr == addr {
-			return entry, true
-		}
-	}
-	return stack.NeighborEntry{}, false
+	return entry, ok
 }
 
-func TestGratuitousARPRequestUpdatesExistingReachableNeighbor(t *testing.T) {
-	env := newGARPTestEnv(t)
-	env.seedReachableNeighbor(t, peerIP, oldMAC)
-
-	// Gratuitous ARP request: sender IP == target IP, target MAC zero/broadcast.
-	env.injectARP(header.ARPRequest, peerIP, peerIP, newMAC, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), tcpip.PacketBroadcast)
-
-	got, ok := env.findNeighbor(t, peerIP)
+func (e *garpTestEnv) mustFindNeighbor(t *testing.T, addr netip.Addr) stack.NeighborEntry {
+	t.Helper()
+	entry, ok := e.findNeighbor(t, addr)
 	if !ok {
-		t.Fatalf("neighbor %s disappeared after GARP request", peerIP)
+		t.Fatalf("neighbor %s missing", addr)
 	}
-	if got.LinkAddr != newMAC || got.State != stack.Stale {
-		t.Fatalf("neighbor %s after GARP request = (%s, %s), want (%s, Stale)", peerIP, got.LinkAddr, got.State, newMAC)
-	}
-	// Must not send an ARP reply to an unknown target address.
-	if pkt := env.ep.Read(); pkt != nil {
-		pkt.DecRef()
-		t.Fatal("unexpected ARP reply sent for gratuitous ARP request")
-	}
+	return entry
 }
 
-func TestGratuitousARPReplyUpdatesExistingReachableNeighbor(t *testing.T) {
-	cases := []struct {
-		name      string
-		targetIP  netip.Addr
-		targetMAC tcpip.LinkAddress
-		pktType   tcpip.PacketType
-	}{
-		{
-			name:      "broadcast_spa_eq_tpa",
-			targetIP:  peerIP,
-			targetMAC: header.EthernetBroadcastAddress,
-			pktType:   tcpip.PacketBroadcast,
-		},
-		{
-			name:      "unicast_spa_eq_tpa",
-			targetIP:  peerIP,
-			targetMAC: hostMAC,
-			pktType:   tcpip.PacketHost,
-		},
-		{
-			name:      "broadcast_spa_ne_tpa",
-			targetIP:  hostIP,
-			targetMAC: header.EthernetBroadcastAddress,
-			pktType:   tcpip.PacketBroadcast,
-		},
-	}
+type garpKind struct {
+	name    string
+	op      header.ARPOp
+	tha     tcpip.LinkAddress
+	pktType tcpip.PacketType
+}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+var garpKinds = []garpKind{
+	{name: "garp_request_broadcast", op: header.ARPRequest, tha: tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), pktType: tcpip.PacketBroadcast},
+	{name: "garp_request_unicast", op: header.ARPRequest, tha: hostMAC, pktType: tcpip.PacketHost},
+	{name: "garp_reply_broadcast", op: header.ARPReply, tha: header.EthernetBroadcastAddress, pktType: tcpip.PacketBroadcast},
+	{name: "garp_reply_unicast", op: header.ARPReply, tha: hostMAC, pktType: tcpip.PacketHost},
+}
+
+func TestGratuitousARPUpdatesAllDynamicNUDStates(t *testing.T) {
+	for _, kind := range garpKinds {
+		t.Run(kind.name+"/Reachable", func(t *testing.T) {
 			env := newGARPTestEnv(t)
 			env.seedReachableNeighbor(t, peerIP, oldMAC)
 
-			env.injectARP(header.ARPReply, peerIP, tc.targetIP, newMAC, tc.targetMAC, tc.pktType)
+			env.injectARP(kind.op, peerIP, peerIP, newMAC, kind.tha, kind.pktType)
 
-			got, ok := env.findNeighbor(t, peerIP)
-			if !ok {
-				t.Fatalf("neighbor %s disappeared after GARP reply", peerIP)
-			}
+			got := env.mustFindNeighbor(t, peerIP)
 			if got.LinkAddr != newMAC || got.State != stack.Stale {
-				t.Fatalf("neighbor %s after GARP reply = (%s, %s), want (%s, Stale)", peerIP, got.LinkAddr, got.State, newMAC)
+				t.Fatalf("neighbor = (%s, %s), want (%s, Stale)", got.LinkAddr, got.State, newMAC)
+			}
+			if n := env.drainOutbound(); n != 0 {
+				t.Fatalf("unexpected %d outbound ARP packets", n)
+			}
+		})
+
+		t.Run(kind.name+"/Incomplete", func(t *testing.T) {
+			env := newGARPTestEnv(t)
+			resCh := make(chan stack.LinkResolutionResult, 1)
+			err := env.s.GetLinkAddress(testNICID, peerIP, hostIP, ipv4.ProtocolNumber, func(r stack.LinkResolutionResult) {
+				resCh <- r
+			})
+			if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+				t.Fatalf("GetLinkAddress = %v, want ErrWouldBlock", err)
+			}
+			env.clock.RunImmediatelyScheduledJobs()
+			env.drainOutbound()
+
+			env.injectARP(kind.op, peerIP, peerIP, newMAC, kind.tha, kind.pktType)
+			res := <-resCh
+			if res.Err != nil {
+				t.Fatalf("callback err = %v, want nil", res.Err)
+			}
+			if res.LinkAddress != newMAC {
+				t.Fatalf("callback LinkAddress = %s, want %s", res.LinkAddress, newMAC)
+			}
+			got := env.mustFindNeighbor(t, peerIP)
+			if got.LinkAddr != newMAC || got.State != stack.Stale {
+				t.Fatalf("neighbor = (%s, %s), want (%s, Stale)", got.LinkAddr, got.State, newMAC)
+			}
+			// Multicast probes must be cancelled.
+			env.clock.Advance(10 * time.Second)
+			if n := env.drainOutbound(); n != 0 {
+				t.Fatalf("unexpected %d probe packets after GARP resolved Incomplete", n)
+			}
+		})
+
+		t.Run(kind.name+"/Stale_refreshes_UpdatedAt", func(t *testing.T) {
+			env := newGARPTestEnv(t)
+			env.seedStaleNeighbor(t, peerIP, oldMAC)
+			before := env.mustFindNeighbor(t, peerIP).UpdatedAt
+
+			env.clock.Advance(10 * time.Second)
+			env.injectARP(kind.op, peerIP, peerIP, newMAC, kind.tha, kind.pktType)
+
+			got := env.mustFindNeighbor(t, peerIP)
+			if got.LinkAddr != newMAC || got.State != stack.Stale {
+				t.Fatalf("neighbor = (%s, %s), want (%s, Stale)", got.LinkAddr, got.State, newMAC)
+			}
+			if !got.UpdatedAt.After(before) {
+				t.Fatalf("UpdatedAt = %v did not advance past %v on Stale GARP update", got.UpdatedAt, before)
+			}
+		})
+
+		t.Run(kind.name+"/Delay_cancels_timer", func(t *testing.T) {
+			env := newGARPTestEnv(t)
+			env.seedDelayNeighbor(t, peerIP, oldMAC)
+
+			env.injectARP(kind.op, peerIP, peerIP, newMAC, kind.tha, kind.pktType)
+
+			got := env.mustFindNeighbor(t, peerIP)
+			if got.LinkAddr != newMAC || got.State != stack.Stale {
+				t.Fatalf("neighbor = (%s, %s), want (%s, Stale)", got.LinkAddr, got.State, newMAC)
+			}
+			// Advancing past DelayFirstProbeTime must not transition to Probe.
+			env.clock.Advance(15 * time.Second)
+			if n := env.drainOutbound(); n != 0 {
+				t.Fatalf("unexpected %d probe packets after GARP cancelled Delay timer", n)
+			}
+			if got := env.mustFindNeighbor(t, peerIP); got.State != stack.Stale {
+				t.Fatalf("state = %s after Delay timer window, want Stale", got.State)
+			}
+		})
+
+		t.Run(kind.name+"/Probe_stops_retransmits", func(t *testing.T) {
+			env := newGARPTestEnv(t)
+			env.seedProbeNeighbor(t, peerIP, oldMAC)
+
+			env.injectARP(kind.op, peerIP, peerIP, newMAC, kind.tha, kind.pktType)
+
+			got := env.mustFindNeighbor(t, peerIP)
+			if got.LinkAddr != newMAC || got.State != stack.Stale {
+				t.Fatalf("neighbor = (%s, %s), want (%s, Stale)", got.LinkAddr, got.State, newMAC)
+			}
+			env.clock.Advance(15 * time.Second)
+			if n := env.drainOutbound(); n != 0 {
+				t.Fatalf("unexpected %d unicast probe packets after GARP moved Probe to Stale", n)
+			}
+		})
+
+		t.Run(kind.name+"/Unreachable_recovers_to_Stale", func(t *testing.T) {
+			env := newGARPTestEnv(t)
+			env.seedUnreachableNeighbor(t, peerIP, oldMAC)
+
+			env.injectARP(kind.op, peerIP, peerIP, newMAC, kind.tha, kind.pktType)
+
+			got := env.mustFindNeighbor(t, peerIP)
+			if got.LinkAddr != newMAC || got.State != stack.Stale {
+				t.Fatalf("neighbor = (%s, %s), want (%s, Stale)", got.LinkAddr, got.State, newMAC)
 			}
 		})
 	}
 }
 
-func TestGratuitousARPSameMACKeepsReachableState(t *testing.T) {
-	for _, op := range []header.ARPOp{header.ARPRequest, header.ARPReply} {
-		env := newGARPTestEnv(t)
-		env.seedReachableNeighbor(t, peerIP, oldMAC)
-
-		env.injectARP(op, peerIP, peerIP, oldMAC, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
-
-		got, ok := env.findNeighbor(t, peerIP)
-		if !ok {
-			t.Fatalf("op=%d: neighbor %s disappeared", op, peerIP)
-		}
-		if got.LinkAddr != oldMAC || got.State != stack.Reachable {
-			t.Fatalf("op=%d: neighbor %s = (%s, %s), want (%s, Reachable)", op, peerIP, got.LinkAddr, got.State, oldMAC)
-		}
-	}
-}
-
-func TestGratuitousARPDoesNotCreateUnknownNeighbor(t *testing.T) {
+func TestGratuitousARPDoesNotCreateUnknownNeighborOrPolluteStats(t *testing.T) {
 	env := newGARPTestEnv(t)
 
-	env.injectARP(header.ARPRequest, otherIP, otherIP, newMAC, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
-	env.injectARP(header.ARPReply, otherIP, otherIP, newMAC, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
+	beforeDropped := env.s.Stats().NICs.Neighbor.DroppedConfirmationForNoninitiatedNeighbor.Value()
+	env.injectARP(header.ARPRequest, peerIP, peerIP, newMAC, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), tcpip.PacketBroadcast)
+	if _, ok := env.findNeighbor(t, peerIP); ok {
+		t.Fatalf("gratuitous ARP request created entry for unknown neighbor %s", peerIP)
+	}
+	afterReqDropped := env.s.Stats().NICs.Neighbor.DroppedConfirmationForNoninitiatedNeighbor.Value()
+	if afterReqDropped != beforeDropped {
+		t.Fatalf("DroppedConfirmationForNoninitiatedNeighbor = %d after unknown GARP request, want %d", afterReqDropped, beforeDropped)
+	}
 
-	if got, ok := env.findNeighbor(t, otherIP); ok {
-		t.Fatalf("GARP unexpectedly created neighbor entry %+v for unknown IP %s", got, otherIP)
+	env.injectARP(header.ARPReply, peerIP, peerIP, newMAC, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
+	if _, ok := env.findNeighbor(t, peerIP); ok {
+		t.Fatalf("gratuitous ARP reply created entry for unknown neighbor %s", peerIP)
 	}
 }
 
-func TestGratuitousARPDoesNotOverwriteStaticNeighbor(t *testing.T) {
+func TestGratuitousARPPreservesStaticNeighbor(t *testing.T) {
 	env := newGARPTestEnv(t)
 	if err := env.s.AddStaticNeighbor(testNICID, ipv4.ProtocolNumber, peerIP, staticMAC); err != nil {
-		t.Fatalf("AddStaticNeighbor: %v", err)
+		t.Fatalf("AddStaticNeighbor: %s", err)
 	}
 
-	env.injectARP(header.ARPRequest, peerIP, peerIP, newMAC, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
-	env.injectARP(header.ARPReply, peerIP, peerIP, newMAC, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
-
-	got, ok := env.findNeighbor(t, peerIP)
-	if !ok {
-		t.Fatalf("static neighbor %s disappeared", peerIP)
+	for _, kind := range garpKinds {
+		env.injectARP(kind.op, peerIP, peerIP, newMAC, kind.tha, kind.pktType)
 	}
+
+	got := env.mustFindNeighbor(t, peerIP)
 	if got.LinkAddr != staticMAC || got.State != stack.Static {
 		t.Fatalf("static neighbor %s = (%s, %s), want (%s, Static)", peerIP, got.LinkAddr, got.State, staticMAC)
 	}
 }
 
-func TestGratuitousARPRejectsInvalidSenderAddressOrMAC(t *testing.T) {
-	zeroMAC := tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00")
-	mcastMAC := tcpip.LinkAddress("\x01\x00\x5e\x00\x00\x01")
-	bcastMAC := header.EthernetBroadcastAddress
+func TestGratuitousARPSameMACDoesNotPromoteOrDemote(t *testing.T) {
+	env := newGARPTestEnv(t)
+	env.seedReachableNeighbor(t, peerIP, oldMAC)
 
+	for _, kind := range garpKinds {
+		env.injectARP(kind.op, peerIP, peerIP, oldMAC, kind.tha, kind.pktType)
+	}
+
+	got := env.mustFindNeighbor(t, peerIP)
+	if got.LinkAddr != oldMAC || got.State != stack.Reachable {
+		t.Fatalf("neighbor %s = (%s, %s), want (%s, Reachable)", peerIP, got.LinkAddr, got.State, oldMAC)
+	}
+}
+
+func TestGratuitousARPWithProxyARPDoesNotReplyOrCreateEntry(t *testing.T) {
+	env := newGARPTestEnv(t)
+	const otherNIC tcpip.NICID = 2
+	otherEP := channel.New(8, 1500, tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02"))
+	if err := env.s.CreateNIC(otherNIC, otherEP); err != nil {
+		t.Fatalf("CreateNIC(other): %s", err)
+	}
+	// Route peerIP out otherNIC and enable forwarding + proxy_arp on testNICID.
+	env.s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: otherNIC},
+	})
+	if _, err := env.s.SetNICForwarding(testNICID, ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetNICForwarding: %s", err)
+	}
+	env.s.SetProxyARPPolicy(func(id tcpip.NICID) bool { return id == testNICID })
+
+	// 1. Unknown peer GARP must neither create an entry nor emit a proxy reply.
+	env.injectARP(header.ARPRequest, peerIP, peerIP, newMAC, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), tcpip.PacketBroadcast)
+	if _, ok := env.findNeighbor(t, peerIP); ok {
+		t.Fatalf("proxy-ARP NIC created neighbor entry for unknown GARP sender %s", peerIP)
+	}
+	if n := env.drainOutbound(); n != 0 {
+		t.Fatalf("proxy-ARP NIC transmitted %d bogus ARP replies for GARP request", n)
+	}
+
+	// 2. Existing neighbor GARP must update cached MAC without emitting a proxy reply.
+	env.seedReachableNeighbor(t, peerIP, oldMAC)
+	env.injectARP(header.ARPRequest, peerIP, peerIP, newMAC, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), tcpip.PacketBroadcast)
+	got := env.mustFindNeighbor(t, peerIP)
+	if got.LinkAddr != newMAC || got.State != stack.Stale {
+		t.Fatalf("neighbor = (%s, %s), want (%s, Stale)", got.LinkAddr, got.State, newMAC)
+	}
+	if n := env.drainOutbound(); n != 0 {
+		t.Fatalf("proxy-ARP NIC transmitted %d bogus ARP replies for existing-neighbor GARP", n)
+	}
+}
+
+func TestDropGratuitousARPPolicyDropsGARPOnly(t *testing.T) {
+	env := newGARPTestEnv(t)
+	env.seedReachableNeighbor(t, peerIP, oldMAC)
+	env.s.SetDropGratuitousARPPolicy(func(id tcpip.NICID) bool { return id == testNICID })
+
+	for _, kind := range garpKinds {
+		env.injectARP(kind.op, peerIP, peerIP, newMAC, kind.tha, kind.pktType)
+	}
+
+	got := env.mustFindNeighbor(t, peerIP)
+	if got.LinkAddr != oldMAC || got.State != stack.Reachable {
+		t.Fatalf("neighbor = (%s, %s) with drop_gratuitous_arp=1, want (%s, Reachable)", got.LinkAddr, got.State, oldMAC)
+	}
+
+	// Regular non-gratuitous unicast reply still resolves an Incomplete entry.
+	resCh := make(chan stack.LinkResolutionResult, 1)
+	err := env.s.GetLinkAddress(testNICID, otherIP, hostIP, ipv4.ProtocolNumber, func(r stack.LinkResolutionResult) {
+		resCh <- r
+	})
+	if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+		t.Fatalf("GetLinkAddress(%s) = %v, want ErrWouldBlock", otherIP, err)
+	}
+	env.clock.RunImmediatelyScheduledJobs()
+	env.drainOutbound()
+
+	env.injectARP(header.ARPReply, otherIP, hostIP, newMAC, hostMAC, tcpip.PacketHost)
+	if res := <-resCh; res.Err != nil {
+		t.Fatalf("GetLinkAddress(%s) callback err = %v", otherIP, res.Err)
+	}
+	gotOther := env.mustFindNeighbor(t, otherIP)
+	if gotOther.LinkAddr != newMAC || gotOther.State != stack.Reachable {
+		t.Fatalf("regular reply neighbor = (%s, %s), want (%s, Reachable)", gotOther.LinkAddr, gotOther.State, newMAC)
+	}
+}
+
+func TestLocalIPConflictGARPDefendsAddress(t *testing.T) {
+	env := newGARPTestEnv(t)
+	env.injectARP(header.ARPRequest, hostIP, hostIP, newMAC, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), tcpip.PacketBroadcast)
+	pkt := env.ep.Read()
+	if pkt == nil {
+		t.Fatalf("expected ARP reply defending local IP %s", hostIP)
+	}
+	defer pkt.DecRef()
+	h := header.ARP(pkt.NetworkHeader().Slice())
+	if h.Op() != header.ARPReply {
+		t.Fatalf("reply op = %d, want ARPReply", h.Op())
+	}
+	if got := tcpip.LinkAddress(h.HardwareAddressSender()); got != hostMAC {
+		t.Fatalf("reply SHA = %s, want %s", got, hostMAC)
+	}
+}
+
+func TestNonGratuitousBroadcastAndMulticastRepliesKeepOverrideFalse(t *testing.T) {
 	cases := []struct {
-		name string
-		op   header.ARPOp
-		ip   netip.Addr
-		mac  tcpip.LinkAddress
+		name      string
+		op        header.ARPOp
+		spa, tpa  netip.Addr
+		pktType   tcpip.PacketType
+		wantState stack.NeighborState
 	}{
-		{"req_zero_mac", header.ARPRequest, peerIP, zeroMAC},
-		{"req_multicast_mac", header.ARPRequest, peerIP, mcastMAC},
-		{"req_broadcast_mac", header.ARPRequest, peerIP, bcastMAC},
-		{"reply_zero_mac", header.ARPReply, peerIP, zeroMAC},
-		{"reply_multicast_mac", header.ARPReply, peerIP, mcastMAC},
-		{"reply_broadcast_mac", header.ARPReply, peerIP, bcastMAC},
-		{"req_unspecified_ip", header.ARPRequest, netip.MustParseAddr("0.0.0.0"), newMAC},
-		{"req_loopback_ip", header.ARPRequest, netip.MustParseAddr("127.0.0.1"), newMAC},
-		{"req_multicast_ip", header.ARPRequest, netip.MustParseAddr("224.0.0.1"), newMAC},
-		{"req_broadcast_ip", header.ARPRequest, netip.MustParseAddr("255.255.255.255"), newMAC},
-		{"reply_unspecified_ip", header.ARPReply, netip.MustParseAddr("0.0.0.0"), newMAC},
-		{"reply_loopback_ip", header.ARPReply, netip.MustParseAddr("127.0.0.1"), newMAC},
-		{"reply_multicast_ip", header.ARPReply, netip.MustParseAddr("224.0.0.1"), newMAC},
-		{"reply_broadcast_ip", header.ARPReply, netip.MustParseAddr("255.255.255.255"), newMAC},
+		{
+			name:      "unicast_spa_ne_tpa",
+			op:        header.ARPReply,
+			spa:       peerIP,
+			tpa:       hostIP,
+			pktType:   tcpip.PacketHost,
+			wantState: stack.Stale,
+		},
+		{
+			name:      "broadcast_spa_ne_tpa",
+			op:        header.ARPReply,
+			spa:       peerIP,
+			tpa:       hostIP,
+			pktType:   tcpip.PacketBroadcast,
+			wantState: stack.Stale,
+		},
+		{
+			name:      "multicast_garp_reply_ignored",
+			op:        header.ARPReply,
+			spa:       peerIP,
+			tpa:       peerIP,
+			pktType:   tcpip.PacketMulticast,
+			wantState: stack.Reachable,
+		},
+		{
+			name:      "multicast_garp_request_ignored",
+			op:        header.ARPRequest,
+			spa:       peerIP,
+			tpa:       peerIP,
+			pktType:   tcpip.PacketMulticast,
+			wantState: stack.Reachable,
+		},
 	}
 
 	for _, tc := range cases {
@@ -265,34 +526,136 @@ func TestGratuitousARPRejectsInvalidSenderAddressOrMAC(t *testing.T) {
 			env := newGARPTestEnv(t)
 			env.seedReachableNeighbor(t, peerIP, oldMAC)
 
-			env.injectARP(tc.op, tc.ip, tc.ip, tc.mac, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
+			env.injectARP(tc.op, tc.spa, tc.tpa, newMAC, header.EthernetBroadcastAddress, tc.pktType)
 
-			got, ok := env.findNeighbor(t, peerIP)
-			if !ok {
-				t.Fatalf("neighbor %s disappeared", peerIP)
-			}
-			if got.LinkAddr != oldMAC || got.State != stack.Reachable {
-				t.Fatalf("neighbor %s corrupted to (%s, %s), want (%s, Reachable)", peerIP, got.LinkAddr, got.State, oldMAC)
+			got := env.mustFindNeighbor(t, peerIP)
+			if got.LinkAddr != oldMAC || got.State != tc.wantState {
+				t.Fatalf("neighbor = (%s, %s), want (%s, %s)", got.LinkAddr, got.State, oldMAC, tc.wantState)
 			}
 		})
 	}
 }
 
-func TestNonGratuitousUnicastReplyKeepsOverrideFalse(t *testing.T) {
-	env := newGARPTestEnv(t)
-	env.seedReachableNeighbor(t, peerIP, oldMAC)
-
-	// Unicast ARP reply with SPA != TPA and a different MAC follows upstream
-	// RFC 4861 Override: false: transitions Reachable to Stale without
-	// immediately replacing the cached link address.
-	env.injectARP(header.ARPReply, peerIP, hostIP, newMAC, hostMAC, tcpip.PacketHost)
-
-	got, ok := env.findNeighbor(t, peerIP)
-	if !ok {
-		t.Fatalf("neighbor %s disappeared", peerIP)
+func TestGratuitousARPRejectsInvalidSenderAddressOrMAC(t *testing.T) {
+	badMACs := []struct {
+		name string
+		mac  tcpip.LinkAddress
+	}{
+		{"zero_mac", tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00")},
+		{"broadcast_mac", header.EthernetBroadcastAddress},
+		{"multicast_mac", tcpip.LinkAddress("\x01\x00\x5e\x00\x00\x01")},
 	}
-	if got.LinkAddr != oldMAC || got.State != stack.Stale {
-		t.Fatalf("neighbor %s = (%s, %s), want (%s, Stale)", peerIP, got.LinkAddr, got.State, oldMAC)
+	for _, bm := range badMACs {
+		for _, op := range []header.ARPOp{header.ARPRequest, header.ARPReply} {
+			t.Run(bm.name+"_op_"+arpOpName(op), func(t *testing.T) {
+				env := newGARPTestEnv(t)
+				env.seedReachableNeighbor(t, peerIP, oldMAC)
+
+				env.injectARP(op, peerIP, peerIP, bm.mac, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
+
+				got := env.mustFindNeighbor(t, peerIP)
+				if got.LinkAddr != oldMAC || got.State != stack.Reachable {
+					t.Fatalf("neighbor corrupted to (%s, %s), want (%s, Reachable)", got.LinkAddr, got.State, oldMAC)
+				}
+			})
+		}
+	}
+
+	// Non-gratuitous unicast reply with zero or multicast MAC must not poison
+	// an Incomplete neighbor entry.
+	for _, bm := range badMACs {
+		t.Run("incomplete_reply_"+bm.name, func(t *testing.T) {
+			env := newGARPTestEnv(t)
+			err := env.s.GetLinkAddress(testNICID, peerIP, hostIP, ipv4.ProtocolNumber, nil)
+			if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+				t.Fatalf("GetLinkAddress = %v, want ErrWouldBlock", err)
+			}
+			env.clock.RunImmediatelyScheduledJobs()
+			env.drainOutbound()
+
+			env.injectARP(header.ARPReply, peerIP, hostIP, bm.mac, hostMAC, tcpip.PacketHost)
+
+			got := env.mustFindNeighbor(t, peerIP)
+			if got.State != stack.Incomplete || got.LinkAddr != "" {
+				t.Fatalf("neighbor poisoned to (%s, %s), want (empty, Incomplete)", got.LinkAddr, got.State)
+			}
+		})
+	}
+
+	// Invalid IPv4 sender/target addresses (including 255.255.255.255 and local
+	// subnet broadcast 10.9.0.255) must never create neighbor entries, corrupt
+	// existing entries, or elicit ARP replies.
+	badIPs := []struct {
+		name string
+		ip   netip.Addr
+	}{
+		{"unspecified_0.0.0.0", netip.MustParseAddr("0.0.0.0")},
+		{"current_net_0.1.2.3", netip.MustParseAddr("0.1.2.3")},
+		{"loopback_127.0.0.1", netip.MustParseAddr("127.0.0.1")},
+		{"multicast_224.0.0.1", netip.MustParseAddr("224.0.0.1")},
+		{"reserved_240.0.0.1", netip.MustParseAddr("240.0.0.1")},
+		{"limited_broadcast", header.IPv4Broadcast},
+		{"subnet_broadcast", subnetBroadcast},
+	}
+	for _, bi := range badIPs {
+		for _, op := range []header.ARPOp{header.ARPRequest, header.ARPReply} {
+			t.Run(bi.name+"_op_"+arpOpName(op), func(t *testing.T) {
+				env := newGARPTestEnv(t)
+				env.seedReachableNeighbor(t, peerIP, oldMAC)
+
+				env.injectARP(op, bi.ip, bi.ip, newMAC, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
+
+				if got, ok := env.findNeighbor(t, bi.ip); ok {
+					t.Fatalf("invalid IP %s created neighbor entry %+v", bi.ip, got)
+				}
+				if n := env.drainOutbound(); n != 0 {
+					t.Fatalf("invalid IP %s elicited %d outbound ARP packets", bi.ip, n)
+				}
+				got := env.mustFindNeighbor(t, peerIP)
+				if got.LinkAddr != oldMAC || got.State != stack.Reachable {
+					t.Fatalf("peer neighbor corrupted to (%s, %s), want (%s, Reachable)", got.LinkAddr, got.State, oldMAC)
+				}
+			})
+		}
+	}
+}
+
+func TestARPReplyValidatesSenderMACBeforeStoppingDAD(t *testing.T) {
+	env := newGARPTestEnv(t)
+	probeIP := netip.MustParseAddr("10.9.0.50")
+
+	results := make(chan stack.DADResult, 1)
+	disp, err := env.s.CheckDuplicateAddress(testNICID, ipv4.ProtocolNumber, probeIP, func(r stack.DADResult) {
+		results <- r
+	})
+	if err != nil {
+		t.Fatalf("CheckDuplicateAddress: %s", err)
+	}
+	if disp != stack.DADStarting {
+		t.Fatalf("CheckDuplicateAddress disp = %v, want DADStarting", disp)
+	}
+	env.clock.RunImmediatelyScheduledJobs()
+	env.drainOutbound()
+
+	// Invalid sender MAC (all-zero and broadcast) must NOT abort DAD.
+	env.injectARP(header.ARPReply, probeIP, probeIP, tcpip.LinkAddress("\x00\x00\x00\x00\x00\x00"), header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
+	env.injectARP(header.ARPReply, probeIP, probeIP, header.EthernetBroadcastAddress, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
+	select {
+	case r := <-results:
+		t.Fatalf("invalid sender MAC unexpectedly completed DAD: %#v", r)
+	default:
+	}
+
+	// Valid peer MAC must stop DAD with DADDupAddrDetected.
+	env.injectARP(header.ARPReply, probeIP, probeIP, newMAC, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
+	select {
+	case r := <-results:
+		dup, ok := r.(*stack.DADDupAddrDetected)
+		if !ok || dup.HolderLinkAddress != newMAC {
+			t.Fatalf("DAD result = %#v, want DADDupAddrDetected(%s)", r, newMAC)
+		}
+	default:
+		t.Fatalf("valid ARP reply did not complete DAD")
 	}
 }
 
@@ -303,10 +666,7 @@ func TestUnknownTargetNonGratuitousRequestIgnored(t *testing.T) {
 	// ARP request for an unknown target otherIP != peerIP is not a GARP.
 	env.injectARP(header.ARPRequest, peerIP, otherIP, newMAC, header.EthernetBroadcastAddress, tcpip.PacketBroadcast)
 
-	got, ok := env.findNeighbor(t, peerIP)
-	if !ok {
-		t.Fatalf("neighbor %s disappeared", peerIP)
-	}
+	got := env.mustFindNeighbor(t, peerIP)
 	if got.LinkAddr != oldMAC || got.State != stack.Reachable {
 		t.Fatalf("neighbor %s = (%s, %s), want (%s, Reachable)", peerIP, got.LinkAddr, got.State, oldMAC)
 	}

@@ -107,6 +107,9 @@ func TestNetstackXplatStateAndPoliciesSurviveSaveLoad(t *testing.T) {
 	if err := s.SetLinkConfValue(2, ConfDirIPv4, "arp_ignore", 2); err != nil {
 		t.Fatalf("SetLinkConfValue(2): %v", err)
 	}
+	if err := s.SetLinkConfValue(2, ConfDirIPv4, "drop_gratuitous_arp", 1); err != nil {
+		t.Fatalf("SetLinkConfValue(2, drop_gratuitous_arp): %v", err)
+	}
 
 	_, _, activeBefore, _ := getFeatures(t, s, "eth0")
 	toggleBit := uint64(1) << bitHWCsum
@@ -163,12 +166,18 @@ func TestNetstackXplatStateAndPoliciesSurviveSaveLoad(t *testing.T) {
 			gotRequested, gotActive, wantRequested, wantActive)
 	}
 
-	// Verify that afterLoad rebound proxyARPEnabled and rpFilterPolicy on inner stack.Stack.
+	// Verify that afterLoad rebound proxyARPEnabled, dropGratuitousARP, and rpFilterPolicy on inner stack.Stack.
 	ethAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
 	sender := tcpip.AddrFrom4([4]byte{10, 0, 0, 50})
 	target := tcpip.AddrFrom4([4]byte{198, 51, 100, 9})
 	if !restored.Stack.ProxyARPReply(2, sender, target) {
 		t.Error("ProxyARPReply after restore = false, want true with rebound proxy_arp policy")
+	}
+	if !restored.Stack.DropGratuitousARP(2) {
+		t.Error("DropGratuitousARP(2) after restore = false, want true with rebound drop_gratuitous_arp policy")
+	}
+	if restored.Stack.DropGratuitousARP(3) {
+		t.Error("DropGratuitousARP(3) after restore = true, want false")
 	}
 	spoofed := tcpip.AddrFrom4([4]byte{203, 0, 113, 9})
 	if restored.Stack.SourceAddressValid(2, spoofed, ethAddr, 0, header.UDPProtocolNumber) {

@@ -23,41 +23,62 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
-var ipv4LimitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+// Gratuitous ARP handling and sender/target validation matching Linux
+// net/ipv4/arp.c:arp_process() with arp_accept=0 and drop_gratuitous_arp.
 
-// isValidGARPSender validates that a gratuitous ARP announcement carries a
-// usable unicast IPv4 sender address and unicast non-zero Ethernet sender MAC.
-func isValidGARPSender(addr netip.Addr, linkAddr tcpip.LinkAddress) bool {
-	if !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr == ipv4LimitedBroadcast {
+// isValidUnicastIPv4 reports whether addr is a unicast IPv4 address usable as
+// an ARP sender or reply target on this NIC. It rejects 0.0.0.0/8, 127.0.0.0/8,
+// 224.0.0.0/4, 240.0.0.0/4 (including 255.255.255.255), and local subnet
+// broadcast addresses.
+func (e *endpoint) isValidUnicastIPv4(addr netip.Addr) bool {
+	if !addr.Is4() || header.IPv4CurrentNetworkSubnet.Contains(addr) ||
+		addr.IsLoopback() || addr.IsMulticast() || addr.As4()[0] >= 240 {
 		return false
 	}
-	if len(linkAddr) != header.EthernetAddressSize {
+	return !e.protocol.stack.IsSubnetBroadcast(e.nic.ID(), header.IPv4ProtocolNumber, addr)
+}
+
+// isValidGARPSender validates that an ARP announcement or reply carries a
+// usable unicast IPv4 sender address and a valid unicast Ethernet sender MAC.
+func (e *endpoint) isValidGARPSender(addr netip.Addr, linkAddr tcpip.LinkAddress) bool {
+	return e.isValidUnicastIPv4(addr) && header.IsValidUnicastEthernetAddress(linkAddr)
+}
+
+// isValidLocalOrProxyARPTarget reports whether an incoming ARP request targets
+// a unicast IPv4 address owned by this NIC or answered via proxy ARP.
+// Rejecting broadcast, multicast, loopback, and unspecified targets before
+// CheckLocalAddress prevents answering requests for 255.255.255.255 or local
+// subnet broadcast addresses, which ipv4.endpoint treats as assigned.
+func (e *endpoint) isValidLocalOrProxyARPTarget(h header.ARP, targetAddr netip.Addr) bool {
+	if !e.isValidUnicastIPv4(targetAddr) {
 		return false
 	}
-	// Reject multicast/broadcast MACs (IEEE 802.3 I/G bit) and all-zero MACs.
-	if linkAddr[0]&0x01 != 0 {
-		return false
-	}
-	for i := 0; i < len(linkAddr); i++ {
-		if linkAddr[i] != 0 {
-			return true
-		}
-	}
-	return false
+	return e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, targetAddr) ||
+		e.protocol.stack.ProxyARPReply(e.nic.ID(), tcpip.AddrFrom4Slice(h.ProtocolAddressSender()), targetAddr)
 }
 
 // handleGratuitousARPRequest updates an existing neighbor entry when a
-// gratuitous ARP request (sender IP == target IP) announces a link address
-// change, matching Linux net/ipv4/arp.c:arp_process() with arp_accept=0.
-// HandleNeighborConfirmation never creates entries for unknown neighbors and
-// never overwrites Static entries.
-func (e *endpoint) handleGratuitousARPRequest(h header.ARP, targetAddr netip.Addr) {
+// gratuitous ARP request (sender IP == target IP delivered as broadcast or
+// unicast) announces a link address change, matching Linux
+// net/ipv4/arp.c:arp_process() with arp_accept=0. Checking NeighborLookup first
+// avoids inflating DroppedConfirmationForNoninitiatedNeighbor on sibling bridge
+// ports, and HandleNeighborConfirmation itself never creates new entries.
+func (e *endpoint) handleGratuitousARPRequest(pkt *stack.PacketBuffer, h header.ARP, targetAddr netip.Addr) {
+	if pkt.PktType != tcpip.PacketBroadcast && pkt.PktType != tcpip.PacketHost {
+		return
+	}
 	senderAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
 	if senderAddr != targetAddr {
 		return
 	}
+	if e.protocol.stack.DropGratuitousARP(e.nic.ID()) {
+		return
+	}
 	senderLinkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
-	if !isValidGARPSender(senderAddr, senderLinkAddr) {
+	if !e.isValidGARPSender(senderAddr, senderLinkAddr) {
+		return
+	}
+	if _, ok, err := e.protocol.stack.NeighborLookup(e.nic.ID(), header.IPv4ProtocolNumber, senderAddr); err != nil || !ok {
 		return
 	}
 	switch err := e.nic.HandleNeighborConfirmation(header.IPv4ProtocolNumber, senderAddr, senderLinkAddr, stack.ReachabilityConfirmationFlags{
@@ -73,26 +94,42 @@ func (e *endpoint) handleGratuitousARPRequest(h header.ARP, targetAddr netip.Add
 	}
 }
 
-// handleARPReplyConfirmation forwards an incoming ARP reply to the neighbor
-// table. Gratuitous ARP replies (sender IP == target IP or broadcast replies)
-// override an existing entry's cached link address and move it to Stale
-// (Solicited: false, Override: true), matching Linux arp_process(). Regular
-// unicast replies keep upstream RFC 4861 Override: false semantics.
-func (e *endpoint) handleARPReplyConfirmation(pkt *stack.PacketBuffer, h header.ARP, addr netip.Addr, linkAddr tcpip.LinkAddress) {
-	targetAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
-	isGratuitous := addr == targetAddr || pkt.PktType == tcpip.PacketBroadcast
-	if isGratuitous && !isValidGARPSender(addr, linkAddr) {
+// handleARPReply validates an incoming ARP reply, stops any conflicting IPv4
+// DAD probe, and forwards reachability confirmation to the neighbor table.
+// Gratuitous ARP replies (sender IP == target IP delivered as broadcast or
+// unicast) override an existing entry's cached link address and move it to
+// Stale (Solicited: false, Override: true), matching Linux arp_process().
+// Non-gratuitous replies keep upstream RFC 4861 Override: false semantics.
+func (e *endpoint) handleARPReply(pkt *stack.PacketBuffer, h header.ARP) {
+	addr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
+	linkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
+	if !e.isValidGARPSender(addr, linkAddr) {
 		return
 	}
+
+	e.mu.Lock()
+	e.dad.StopLocked(addr, &stack.DADDupAddrDetected{HolderLinkAddress: linkAddr})
+	e.mu.Unlock()
+
+	targetAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
+	isGARP := addr == targetAddr
+	if isGARP {
+		if (pkt.PktType != tcpip.PacketBroadcast && pkt.PktType != tcpip.PacketHost) ||
+			e.protocol.stack.DropGratuitousARP(e.nic.ID()) ||
+			e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, addr) {
+			return
+		}
+	}
+
 	flags := stack.ReachabilityConfirmationFlags{
 		// Only unicast, non-gratuitous ARP replies are considered solicited.
 		// Gratuitous ARP replies must not promote neighbor entries directly to
 		// Reachable.
-		Solicited: !isGratuitous && pkt.PktType == tcpip.PacketHost,
+		Solicited: !isGARP && pkt.PktType == tcpip.PacketHost,
 		// Gratuitous ARP replies replace a stale cached MAC with the announced
 		// link address (transitioning to Stale). Non-gratuitous replies keep
 		// upstream Override: false behavior.
-		Override: isGratuitous,
+		Override: isGARP,
 		// ARP does not distinguish between router and non-router hosts.
 		IsRouter: false,
 	}

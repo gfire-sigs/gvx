@@ -17,7 +17,6 @@
 package e2e
 
 import (
-	"strings"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/gvx"
@@ -49,38 +48,54 @@ for _ in range(2):
 s.close()
 PY
 
+wait_neigh() {
+    want_mac="$1"
+    i=0
+    while [ "$i" -lt 40 ]; do
+        line=$(ip neigh show 10.9.0.2 dev br0)
+        case "$line" in
+            *"$want_mac"*)
+                printf '%s\n' "$line"
+                return 0
+                ;;
+        esac
+        sleep 0.05
+        i=$((i + 1))
+    done
+    ip neigh show 10.9.0.2 dev br0
+    return 1
+}
+
 ip link add br0 type bridge
 ip link set br0 address 02:00:00:00:00:01
 ip addr add 10.9.0.1/24 dev br0
 ip link set br0 up
 
 mk() {
-  name=$1; mac=$2; ipaddr=$3
-  ip netns add "ns$name"
-  ip link add "v$name" type veth peer name "e$name"
-  ip link set "e$name" netns "ns$name"
-  ip -n "ns$name" link set "e$name" address "$mac"
-  ip -n "ns$name" addr add "$ipaddr/24" dev "e$name"
-  ip -n "ns$name" link set "e$name" up
-  ip link set "v$name" master br0
-  ip link set "v$name" up
+    n="$1"; mac="$2"; ip="$3"
+    ip netns add "ns$n"
+    ip link add "v$n" type veth peer name "e$n"
+    ip link set "v$n" master br0 up
+    ip link set "e$n" netns "ns$n"
+    ip -n "ns$n" link set "e$n" address "$mac" up
+    ip -n "ns$n" addr add "$ip/24" dev "e$n"
+    ip -n "ns$n" link set lo up
 }
 
-# Companion namespace keeps br0 carrier up when a container swaps out.
-mk k 02:00:00:00:00:0c 10.9.0.3
+# Companion port keeps br0 carrier up across swaps.
+mk k 02:00:00:00:00:09 10.9.0.9
 
-# Initial container at 10.9.0.2 with MAC ...:0a.
+# Container A at 10.9.0.2 with MAC ...:0a populates br0 neighbor cache.
 mk a 02:00:00:00:00:0a 10.9.0.2
 ping -c 1 -W 2 10.9.0.2 >/dev/null
-echo "NEIGH-INIT $(ip neigh show 10.9.0.2 dev br0)"
+echo "NEIGH-INIT $(wait_neigh 02:00:00:00:00:0a)"
 
 # Swap to container B at 10.9.0.2 with MAC ...:0b and announce via GARP request.
 ip link del va
 ip netns del nsa
 mk b 02:00:00:00:00:0b 10.9.0.2
 ip netns exec nsb python3 /tmp/garp.py eb 10.9.0.2 request 02:00:00:00:00:0b
-sleep 0.2
-echo "NEIGH-AFTER-REQ $(ip neigh show 10.9.0.2 dev br0)"
+echo "NEIGH-AFTER-REQ $(wait_neigh 02:00:00:00:00:0b)"
 ping -c 1 -W 2 10.9.0.2 >/dev/null
 echo "GARP-REQUEST-OK"
 
@@ -89,8 +104,7 @@ ip link del vb
 ip netns del nsb
 mk c 02:00:00:00:00:0d 10.9.0.2
 ip netns exec nsc python3 /tmp/garp.py ec 10.9.0.2 reply 02:00:00:00:00:0d
-sleep 0.2
-echo "NEIGH-AFTER-REPLY $(ip neigh show 10.9.0.2 dev br0)"
+echo "NEIGH-AFTER-REPLY $(wait_neigh 02:00:00:00:00:0d)"
 ping -c 1 -W 2 10.9.0.2 >/dev/null
 echo "GARP-REPLY-OK"
 
@@ -115,16 +129,13 @@ func TestE2EGratuitousARPUpdatesBridgeNeighbor(t *testing.T) {
 			})
 			t.Log(out)
 			requireContains(t, "garp output", out,
-				"02:00:00:00:00:0a",
-				"NEIGH-AFTER-REQ 10.9.0.2 lladdr 02:00:00:00:00:0b",
+				"NEIGH-INIT 10.9.0.2 lladdr 02:00:00:00:00:0a REACHABLE",
+				"NEIGH-AFTER-REQ 10.9.0.2 lladdr 02:00:00:00:00:0b STALE",
 				"GARP-REQUEST-OK\n",
-				"NEIGH-AFTER-REPLY 10.9.0.2 lladdr 02:00:00:00:00:0d",
+				"NEIGH-AFTER-REPLY 10.9.0.2 lladdr 02:00:00:00:00:0d STALE",
 				"GARP-REPLY-OK\n",
 				"GARP-E2E-DONE\n",
 			)
-			if strings.Contains(out, "FAIL ") {
-				t.Errorf("guest reported failures:\n%s", out)
-			}
 		})
 	}
 }

@@ -83,6 +83,7 @@ func NewStack(s *stack.Stack, id uint64) *Stack {
 	}
 	s.SetSkipDanglingEndpoints(true)
 	s.SetProxyARPPolicy(st.proxyARPEnabled)
+	s.SetDropGratuitousARPPolicy(st.dropGratuitousARP)
 	s.SetRPFilterPolicy(st.rpFilterPolicy)
 	return st
 }

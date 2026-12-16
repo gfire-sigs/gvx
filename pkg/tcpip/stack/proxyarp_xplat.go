@@ -41,10 +41,12 @@ func (s *Stack) SetProxyARPPolicy(p ProxyARPPolicy) {
 // leads out of another NIC.
 func (s *Stack) ProxyARPReply(nicID tcpip.NICID, sender, target tcpip.Address) bool {
 	// arp_process() answers a probe from the address 0.0.0.0 (RFC 5227
-	// duplicate address detection) only for a local address, and it drops a
-	// request for a multicast or a loopback address before it asks the route
-	// table. So none of them gets a proxy reply.
-	if !sender.IsValid() || sender.IsUnspecified() || header.IsV4MulticastAddress(target) || header.IsV4LoopbackAddress(target) {
+	// duplicate address detection) only for a local address, never replies
+	// to a gratuitous ARP announcement (sender == target), and drops a
+	// request for a broadcast, multicast, or loopback address before it
+	// asks the route table. So none of them gets a proxy reply.
+	if !sender.IsValid() || sender.IsUnspecified() || sender == target ||
+		target == header.IPv4Broadcast || header.IsV4MulticastAddress(target) || header.IsV4LoopbackAddress(target) {
 		return false
 	}
 	policy := s.fib.proxyARP.Load()
@@ -60,6 +62,24 @@ func (s *Stack) ProxyARPReply(nicID tcpip.NICID, sender, target tcpip.Address) b
 	}
 	rt, err := s.LookupRoute(RouteFlow{InputNIC: nicID, Source: sender}, 0, tcpip.Address{}, target, header.IPv4ProtocolNumber)
 	return err == nil && rt.NIC != nicID && rt.RouteType() == tcpip.RouteTypeUnicast
+}
+
+// DropGratuitousARPPolicy reports whether a NIC drops gratuitous ARP neighbor
+// updates. It models net.ipv4.conf.<link>.drop_gratuitous_arp and
+// net.ipv4.conf.all.drop_gratuitous_arp.
+type DropGratuitousARPPolicy func(nic tcpip.NICID) bool
+
+// SetDropGratuitousARPPolicy installs the gratuitous ARP drop policy of the
+// stack. A stack without a policy accepts gratuitous ARP updates for existing
+// neighbor entries.
+func (s *Stack) SetDropGratuitousARPPolicy(p DropGratuitousARPPolicy) {
+	s.fib.dropGARP.Store(&p)
+}
+
+// DropGratuitousARP reports whether the NIC drops gratuitous ARP updates.
+func (s *Stack) DropGratuitousARP(nicID tcpip.NICID) bool {
+	policy := s.fib.dropGARP.Load()
+	return policy != nil && (*policy)(nicID)
 }
 
 // FallbackARPSource returns the primary IPv4 address of the first NIC, other

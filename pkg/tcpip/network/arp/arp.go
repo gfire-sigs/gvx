@@ -191,10 +191,9 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		stats.requestsReceived.Increment()
 		localAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
 
-		if !e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, localAddr) &&
-			!e.protocol.stack.ProxyARPReply(e.nic.ID(), tcpip.AddrFrom4Slice(h.ProtocolAddressSender()), localAddr) {
+		if !e.isValidLocalOrProxyARPTarget(h, localAddr) {
 			stats.requestsReceivedUnknownTargetAddress.Increment()
-			e.handleGratuitousARPRequest(h, localAddr)
+			e.handleGratuitousARPRequest(pkt, h, localAddr)
 			return // we have no useful answer, ignore the request
 		}
 
@@ -245,14 +244,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 
 	case header.ARPReply:
 		stats.repliesReceived.Increment()
-		addr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
-		linkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
-
-		e.mu.Lock()
-		e.dad.StopLocked(addr, &stack.DADDupAddrDetected{HolderLinkAddress: linkAddr})
-		e.mu.Unlock()
-
-		e.handleARPReplyConfirmation(pkt, h, addr, linkAddr)
+		e.handleARPReply(pkt, h)
 	}
 }
 

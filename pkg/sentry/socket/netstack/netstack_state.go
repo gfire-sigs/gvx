@@ -37,6 +37,7 @@ func (s *Stack) bindStackPolicies() {
 	if s.Stack != nil {
 		s.Stack.SetSkipDanglingEndpoints(true)
 		s.Stack.SetProxyARPPolicy(s.proxyARPEnabled)
+		s.Stack.SetDropGratuitousARPPolicy(s.dropGratuitousARP)
 		s.Stack.SetRPFilterPolicy(s.rpFilterPolicy)
 		s.restoreBridgeNetfilter()
 	}
