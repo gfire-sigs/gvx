@@ -27,7 +27,6 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/fd"
 	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/pinring"
 	"z.gfire.dev/gvx/pkg/safemem"
 	"z.gfire.dev/gvx/pkg/seccomp"
 	"z.gfire.dev/gvx/pkg/seccomp/precompiledseccomp"
@@ -646,10 +645,12 @@ type Options struct {
 	// Platform constructors should record any relevant midpoints on it.
 	StartupTimer *timing.Timer
 
-	// PinRing is as an accumulator for host FDs that are expensive to release.
-	// It allows releasing them asynchronously.
-	// See `//pkg/pinring`.
-	PinRing *pinring.PinRing
+	// ParkFD should be called for host FDs that are slow to release,
+	// such that their release doesn't delay sandbox teardown.
+	// Does *not* take ownership of `hostFD`. May be nil.
+	// Platforms may call it only during construction. If they do,
+	// they must also set `platformdesc.Requirements.ParkedFDPredicate`.
+	ParkFD func(hostFD int)
 
 	// TSCOffset is an offset to apply to the guest TSC counter (currently KVM only).
 	TSCOffset uint64

@@ -20,9 +20,10 @@ func (e *connectionedEndpoint) StateFields() []string {
 		"stype",
 		"peerCreds",
 		"acceptedChan",
-		"boundSocketFD",
 	}
 }
+
+func (e *connectionedEndpoint) beforeSave() {}
 
 // +checklocksignore
 func (e *connectionedEndpoint) StateSave(stateSinkObject state.Sink) {
@@ -34,7 +35,6 @@ func (e *connectionedEndpoint) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &e.idGenerator)
 	stateSinkObject.Save(3, &e.stype)
 	stateSinkObject.Save(4, &e.peerCreds)
-	stateSinkObject.Save(6, &e.boundSocketFD)
 	stateSinkObject.SaveValue(5, acceptedChanValue)
 }
 
@@ -45,7 +45,6 @@ func (e *connectionedEndpoint) StateLoad(ctx context.Context, stateSourceObject 
 	stateSourceObject.Load(2, &e.idGenerator)
 	stateSourceObject.Load(3, &e.stype)
 	stateSourceObject.Load(4, &e.peerCreds)
-	stateSourceObject.Load(6, &e.boundSocketFD)
 	stateSourceObject.LoadValueTo(5, (*[]*connectionedEndpoint)(nil), e)
 	stateSourceObject.AfterLoadTo(e)
 }

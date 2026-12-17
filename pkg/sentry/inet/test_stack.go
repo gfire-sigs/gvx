@@ -23,6 +23,7 @@ import (
 
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
+	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/syserr"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
@@ -40,9 +41,11 @@ type TestStack struct {
 	TCPSendBufSize               TCPBufferSize
 	TCPSACKFlag                  bool
 	Recovery                     TCPLossRecovery
-	IPForwarding                 bool
 	AllowExternalLoopbackTraffic bool
 	IPv6KeepAddrOnDownFlag       bool
+
+	// forwarding contains the protocols for which forwarding is enabled.
+	forwarding sync.Map
 }
 
 // NewTestStack returns a TestStack with no network interfaces. The value of
@@ -220,9 +223,19 @@ func (s *TestStack) CleanupEndpoints() []stack.TransportEndpoint {
 // RestoreCleanupEndpoints implements Stack.
 func (s *TestStack) RestoreCleanupEndpoints([]stack.TransportEndpoint) {}
 
+// Forwarding implements Stack.
+func (s *TestStack) Forwarding(protocol tcpip.NetworkProtocolNumber) bool {
+	_, enabled := s.forwarding.Load(protocol)
+	return enabled
+}
+
 // SetForwarding implements Stack.
 func (s *TestStack) SetForwarding(protocol tcpip.NetworkProtocolNumber, enable bool) error {
-	s.IPForwarding = enable
+	if enable {
+		s.forwarding.Store(protocol, struct{}{})
+	} else {
+		s.forwarding.Delete(protocol)
+	}
 	return nil
 }
 

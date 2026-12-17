@@ -16,6 +16,7 @@ package linux
 
 import (
 	"fmt"
+	"math"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -280,6 +281,11 @@ func parseCommonWaitOptions(wopts *kernel.WaitOptions, options int) error {
 func wait4(t *kernel.Task, pid int, statusAddr hostarch.Addr, options int, rusageAddr hostarch.Addr) (uintptr, error) {
 	if options&^(linux.WNOHANG|linux.WUNTRACED|linux.WCONTINUED|linux.WNOTHREAD|linux.WALL|linux.WCLONE) != 0 {
 		return 0, linuxerr.EINVAL
+	}
+	// pid INT_MIN names no process group: -pid does not fit in the int32
+	// ProcessGroupID.
+	if pid == math.MinInt32 {
+		return 0, linuxerr.ESRCH
 	}
 	wopts := kernel.WaitOptions{
 		Events:       kernel.EventExit | kernel.EventTraceeStop,

@@ -49,8 +49,13 @@ const (
 	// for an endpoint.
 	DefaultReceiveBufferSize = 1 << 20 // 1MB
 
-	// MaxBufferSize is the largest size a receive/send buffer can grow to.
+	// MaxBufferSize is the largest size a send buffer can grow to.
 	MaxBufferSize = 4 << 20 // 4MB
+
+	// MaxReceiveBufferSize is the largest size a receive buffer can grow to.
+	// Linux 6.16 and later use the same default net.ipv4.tcp_rmem[2] on hosts
+	// with enough memory.
+	MaxReceiveBufferSize = 32 << 20 // 32MB
 
 	// DefaultTCPLingerTimeout is the amount of time that sockets linger in
 	// FIN_WAIT_2 state before being marked closed.
@@ -629,7 +634,7 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
 		recvBufferSize: tcpip.TCPReceiveBufferSizeRangeOption{
 			Min:     MinBufferSize,
 			Default: DefaultReceiveBufferSize,
-			Max:     MaxBufferSize,
+			Max:     MaxReceiveBufferSize,
 		},
 		sackEnabled:                true,
 		congestionControl:          cc,

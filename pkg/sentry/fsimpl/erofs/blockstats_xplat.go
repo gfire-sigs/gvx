@@ -32,7 +32,7 @@ import (
 // newBlockStats prepares the set of touched pages of the image.
 func (fs *filesystem) newBlockStats() {
 	if fs.iopts.BlockStats != nil {
-		fs.touched = blockdev.NewFirstTouch(uint64(fs.image.Blocks()) * uint64(fs.image.BlockSize()))
+		fs.touched = blockdev.NewFirstTouch(fs.image.TotalBlocks() * uint64(fs.image.BlockSize()))
 	}
 }
 

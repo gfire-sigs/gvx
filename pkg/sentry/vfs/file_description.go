@@ -852,6 +852,9 @@ func (fd *FileDescription) GetXattr(ctx context.Context, opts *GetXattrOptions) 
 // SetXattr changes the value associated with the given extended attribute for
 // the file represented by fd.
 func (fd *FileDescription) SetXattr(ctx context.Context, opts *SetXattrOptions) error {
+	if err := validateSetXattrOptions(opts); err != nil {
+		return err
+	}
 	if fd.opts.UseDentryMetadata {
 		vfsObj := fd.vd.mount.vfs
 		rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{

@@ -218,8 +218,8 @@ var (
 	GvisorSentryPluginStack = Binary{Name: gvisorSentryPluginStackName}
 	// GvisorSentryPrewarmer is the C binary that runs ahead of `GvisorSentry`.
 	GvisorSentryPrewarmer = Binary{Name: prewarmerName}
-	// FDParking is the C binary that holds ("parks") the pin ring (see
-	// `//pkg/pinring`) until the sandbox process has exited.
+	// FDParking is the C binary that holds ("parks") host FDs for a sandbox
+	// until the sandbox process has exited. See `//runsc/fdparking`.
 	FDParking = Binary{Name: fdParkingName}
 	// ProcUmounter is the C binary that the gofer and the Sentry spawn to
 	// unmount /proc once they no longer need it.

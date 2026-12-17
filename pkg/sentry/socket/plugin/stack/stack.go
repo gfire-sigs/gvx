@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/socket/plugin"
 	"z.gfire.dev/gvx/pkg/sentry/socket/plugin/cgo"
+	"z.gfire.dev/gvx/pkg/tcpip"
 )
 
 // Stack is a struct that interacts with third-party network stack.
@@ -88,6 +89,11 @@ func (s *Stack) SupportsIPv6() bool {
 
 // Destroy implements inet.Stack.Destroy.
 func (*Stack) Destroy() {
+}
+
+// Forwarding implements inet.Stack.Forwarding.
+func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool {
+	return false
 }
 
 // EnableSaveRestore implements inet.Stack.EnableSaveRestore.
