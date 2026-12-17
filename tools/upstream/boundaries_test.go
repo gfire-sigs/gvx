@@ -64,9 +64,9 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 			bad:     []string{m + "pkg/gvx", m + "pkg/oci", m + "pkg/netbackend", m + "pkg/hostlockdown", m + "pkg/sentry/kernel"},
 		},
 		{
-			name: "pkg/rungvx may import gvx and oci only", file: "pkg/rungvx/main.go",
-			imports: []string{m + "pkg/gvx", m + "pkg/oci", "flag"},
-			bad:     []string{m + "pkg/netbackend", m + "pkg/hostlockdown", m + "pkg/sentry/kernel", m + "pkg/log", m + "pkg/gvx/exttest"},
+			name: "pkg/rungvx may opt into nftables without importing the network stack", file: "pkg/rungvx/main.go",
+			imports: []string{m + "pkg/gvx", m + "pkg/oci", m + "pkg/tcpip/nftables", "flag"},
+			bad:     []string{m + "pkg/netbackend", m + "pkg/hostlockdown", m + "pkg/sentry/kernel", m + "pkg/log", m + "pkg/gvx/exttest", m + "pkg/tcpip/stack"},
 		},
 		{
 			name: "ext module composes extensions without kernel or internal imports", file: "ext/extensions/gpu/plugin.go",

@@ -14,6 +14,10 @@
 package rungvx
 
 import (
+	"bytes"
+	"io"
+	"slices"
+	"strings"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/gvx/control"
@@ -43,6 +47,52 @@ func TestParseRunArgsPrivilegedDefaultAndOverrides(t *testing.T) {
 					cfg.NetRaw, cfg.AllowPacketSocketWrite, cfg.AllowSUID, tc.netRaw, tc.packetWrite, tc.allowSUID)
 			}
 		})
+	}
+}
+
+func TestParseRunArgsNFTablesConflicts(t *testing.T) {
+	for _, arg := range []string{"--privileged=false", "--net-raw=false", "--checkpoint-dir=checkpoint"} {
+		_, code, done, stderr := parse(t, "--nftables", arg, "alpine")
+		if !done || code != 2 || !strings.Contains(stderr, "--nftables") {
+			t.Errorf("run --nftables %s: exit %d, done=%v, stderr=%q; want usage error", arg, code, done, stderr)
+		}
+	}
+}
+
+func TestParseRunArgsNFTablesCheckpointCapabilities(t *testing.T) {
+	normal := []string{control.CapCheckpointLocal, control.CapCheckpointStream, control.CapPing}
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		nftables bool
+		wantCaps []string
+	}{
+		{"omitted", []string{"--checkpoint-dir=checkpoint"}, false, normal},
+		{"disabled", []string{"--nftables=false", "--checkpoint-dir=checkpoint", "--net-raw=false"}, false, normal},
+		{"enabled", []string{"--nftables"}, true, []string{control.CapPing}},
+		{"raw override", []string{"--privileged=false", "--net-raw", "--nftables"}, true, []string{control.CapPing}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, _, done, stderr := parse(t, append(tc.args, "--control-disable=exec", "alpine")...)
+			if done {
+				t.Fatalf("parseRunArgs ended the command: %s", stderr)
+			}
+			if rc.nftables != tc.nftables {
+				t.Errorf("nftables activation = %v, want %v", rc.nftables, tc.nftables)
+			}
+			available := []string{control.CapCheckpointLocal, control.CapCheckpointStream, control.CapExec, control.CapPing}
+			if got := control.FilterCapabilities(available, rc.cfg.ControlPolicy, rc.cfg.ControlDisable); !slices.Equal(got, tc.wantCaps) {
+				t.Errorf("eligible control capabilities = %v, want %v", got, tc.wantCaps)
+			}
+		})
+	}
+}
+
+func TestParseRestoreArgsRejectsNFTables(t *testing.T) {
+	var stderr bytes.Buffer
+	_, code, done := parseRestoreArgs([]string{"--checkpoint-dir=checkpoint", "--nftables"}, nil, io.Discard, &stderr)
+	if !done || code != 2 || !strings.Contains(stderr.String(), "nftables") {
+		t.Fatalf("restore --nftables: (code=%d, done=%v, stderr=%q), want exit 2 for unknown flag", code, done, stderr.String())
 	}
 }
 

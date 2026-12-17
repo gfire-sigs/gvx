@@ -47,7 +47,7 @@ Before normal dispatch, a leading `__unix-forward-helper` argument runs the inte
 5. Calls `startSandboxControl` to serve `gvx-ctrl/2` in a goroutine.
 6. Calls `Sandbox.Run`, then `ShutdownControl` with a 5-second drain.
 
-`restore` in `restore.go` performs the same steps around `gvx.Restore`. It omits `--entrypoint` and `--cpu-profile`, and adds `--serve` and `--attach-bind`.
+`restore` in `restore.go` performs the same steps around `gvx.Restore`. It omits `--entrypoint`, `--cpu-profile`, and `--nftables`, and adds `--serve` and `--attach-bind`.
 
 ### 2.3 Control Subcommands Are Clients
 
@@ -136,7 +136,7 @@ This table maps every registered subcommand to its implementing function and fil
 
 ### 4.3 `rungvx run` Flags
 
-`registerSandboxFlags` in `run_flags.go` registers every row unless the file column names another file. Each destination names a `gvx.Config` field in `pkg/gvx/config.go`. `rungvx restore` uses the same flag set without `--entrypoint` and `--cpu-profile`, and adds `-serve` and `-attach-bind` in `pkg/rungvx/restore.go`.
+`registerSandboxFlags` in `run_flags.go` registers every row unless the file column names another file. Each destination names a `gvx.Config` field in `pkg/gvx/config.go` or a CLI action. Section 2.2 lists the differences between `run` and `restore`.
 
 | Flag | Destination | Registered in `pkg/rungvx/` |
 | :--- | :--- | :--- |
@@ -149,6 +149,7 @@ This table maps every registered subcommand to its implementing function and fil
 | `--net-tx-bps`, `--net-rx-bps` | `NetworkBandwidth.TXBPS`, `NetworkBandwidth.RXBPS` (deprecated on `run` and `restore`; use `-net=nat,tx-bps=N,rx-bps=N`) | `run_flags.go` |
 | `--nat-policy-file` | `NetworkPolicy` (deprecated; use `-net=nat,policy=FILE`) | `run_flags.go` |
 | `--net-raw`, `--allow-packet-socket-write`, `--allow-suid` | `NetRaw`, `AllowPacketSocketWrite`, `AllowSUID` | `run_flags.go` |
+| `--nftables` | `run` enables guest nftables before `gvx.New` and adds the `checkpoint` group to `ControlDisable`. | `run_flags.go` |
 | `--privileged` | Defaults of `NetRaw`, `AllowPacketSocketWrite`, and `AllowSUID` | `run_flags.go` |
 | `-wg-conf`, `-wg-config` | `WireGuardConfigPath` (deprecated; use `-net=wg,conf=FILE`) | `run_flags.go` |
 | `--host-dns` | `HostDNSServers` | `imagecmd.go` |

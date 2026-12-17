@@ -61,7 +61,7 @@ func (l *listFlag) Set(val string) error {
 // "--" or the first positional target.
 func expandShortClusters(args []string) []string {
 	fs := flag.NewFlagSet("rungvx", flag.ContinueOnError)
-	registerSandboxFlags(fs, flagDefaults{includeEntrypoint: true, includeCPUProfile: true})
+	registerSandboxFlags(fs, flagDefaults{forRun: true})
 	return normalizeRunArgs(fs, args)
 }
 
@@ -303,12 +303,9 @@ func parseLinkNetworkOptions(fields []kvspec.Field) (string, error) {
 // flagDefaults configures the subcommand-specific flag defaults and aliases
 // shared between `rungvx run` and `rungvx restore`.
 type flagDefaults struct {
-	archDefault       string
-	netDefault        string
-	includeEntrypoint bool
-	// includeCPUProfile registers --cpu-profile. A restore keeps the CPU
-	// features of its bundle, so only `rungvx run` sets it.
-	includeCPUProfile bool
+	archDefault string
+	netDefault  string
+	forRun      bool
 }
 
 // sandboxFlagValues holds raw flag values bound to a FlagSet before validation.
@@ -325,6 +322,7 @@ type sandboxFlagValues struct {
 	natPolicyFile          string
 	privileged             bool
 	netRaw                 bool
+	nftables               bool
 	packetWrite            bool
 	allowSUID              bool
 	wgConf                 string
@@ -399,7 +397,7 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 	fs.StringVar(&f.backend, "backend", "", "Execution backend: auto, whpx, hvf, kvm, or systrap")
 	fs.BoolVar(&f.allowUnconfinedSystrap, "allow-unconfined-systrap", false, "Allow -platform=auto on Windows to fall back to systrap when whpx is unavailable")
 	fs.StringVar(&f.arch, "arch", defs.archDefault, "Guest Linux architecture: amd64 or arm64")
-	if defs.includeCPUProfile {
+	if defs.forRun {
 		fs.StringVar(&f.cpuProfile, "cpu-profile", string(gvx.CPUProfileHost), "CPU features that the guest sees: host, portable, x86-64-v2 or x86-64-v3 (amd64), armv8.0, armv8.1, or armv8.2 (arm64)")
 	}
 	registerAlias([]string{"net", "network"}, func(n string) {
@@ -411,6 +409,9 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 	fs.StringVar(&f.natPolicyFile, "nat-policy-file", "", "Deprecated (may be removed in a future release; use -net=nat,policy=FILE): read host NAT firewall policy (.json, .yaml, or .yml)")
 	fs.BoolVar(&f.privileged, "privileged", true, "Turn on --net-raw, --allow-packet-socket-write, and --allow-suid; --privileged=false turns them off")
 	fs.BoolVar(&f.netRaw, "net-raw", true, "Allow raw sockets and iptables in the guest (default from --privileged)")
+	if defs.forRun {
+		fs.BoolVar(&f.nftables, "nftables", false, "Enable experimental guest nftables (requires --net-raw; disables checkpoints)")
+	}
 	fs.BoolVar(&f.packetWrite, "allow-packet-socket-write", true, "Allow writes on AF_PACKET sockets; needs --net-raw (default from --privileged)")
 	fs.BoolVar(&f.allowSUID, "allow-suid", true, "Obey the set-user-ID and set-group-ID bits of guest executables (default from --privileged)")
 	fs.StringVar(&f.wgConf, "wg-conf", "", "Deprecated (may be removed in a future release; use -net=wg,conf=FILE): path to WireGuard INI configuration file")
@@ -466,7 +467,7 @@ func (f *sandboxFlagValues) registerIdentityAndEnvFlags(fs *flag.FlagSet, defs f
 		fs.Var(&f.envFlags, n, "Set an environment variable: KEY=VALUE, or KEY to copy it from the host")
 	})
 	fs.Var(&f.envFileFlags, "env-file", "Read environment variables from a file")
-	if defs.includeEntrypoint {
+	if defs.forRun {
 		fs.StringVar(&f.entrypoint, "entrypoint", "", "Replace the image entrypoint; an empty value clears it")
 	}
 	registerAlias([]string{"u", "user"}, func(n string) {
