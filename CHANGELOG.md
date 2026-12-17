@@ -2,6 +2,27 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.41.10052026121400] - 2026-12-17
+
+This patch release syncs upstream gVisor from `release-20261207.4` (`be2bd80cce`) to `release-20261214.0` (`6ef94a75066d`, 27 upstream commits) and ports memory-proportional TCP receive buffer clamping to `gvx` netstack initialization. Because upstream `gofer`/`nvproxy` state schemas and `guestNetnsCreator` gained saved fields, checkpoints from earlier `v0.41.x` releases are not load-compatible with this release.
+
+### Upstream gVisor Sync (`release-20261214.0`) (#555)
+
+- **Networking and `tcpip` (`pkg/tcpip/transport/tcp`, `pkg/sentry/socket/netstack`, `pkg/sentry/fsimpl/proc`)**:
+  - Adopts upstream TCP receive buffer tuning updates (`tcp.MaxReceiveBufferSize` raised to 32 MiB) and upstream `inet.Stack.Forwarding(protocol)`.
+  - Renames Tier 2 `netstack.Stack.Forwarding(protocol, isDefault)` to `ForwardingSwitch` in `pkg/sentry/socket/netstack/sysctl_store_xplat.go` and its callers to avoid colliding with upstream `inet.Stack.Forwarding`.
+- **Filesystems and Devices (`pkg/erofs`, `pkg/sentry/fsimpl/erofs`, `pkg/sentry/fsimpl/gofer`, `pkg/sentry/fsimpl/tmpfs`, `pkg/sentry/fsimpl/iouringfs`, `pkg/lisafs`, `pkg/sentry/devices/nvproxy`)**:
+  - Adopts upstream EROFS device table support (`#18118`) and updates `pkg/sentry/fsimpl/erofs/blockstats_xplat.go` to use `erofs.Image.TotalBlocks()`.
+  - Pulls in upstream `gofer` save/restore updates, `tmpfs` and `iouringfs` fixes, `lisafs` handler fixes, and `nvproxy` DMA-buf `mmap` support.
+- **Platform and Packaging (`pkg/sentry/platform`, `pkg/pinring`, `pkg/rungvx/licenses`)**:
+  - Drops deleted upstream `pkg/pinring` (replaced upstream by `fdparking` in `runsc`), resolves the import conflict in `pkg/sentry/platform/platform.go`, and refreshes `UPSTREAM_COMMIT`, `tools/upstream/sync_manifest.json`, `gostateify` outputs, and `THIRD_PARTY_LICENSES.txt` while keeping the Tier 3 diff budget at `124/2556` (`4.85%`).
+
+### Netstack and Runtime (#555)
+
+- **Memory-proportional TCP receive buffer clamping (`pkg/netbackend`, `pkg/gvx`)**:
+  - Ports upstream `runsc` TCP receive buffer clamping (`96aef9170c`) into `netbackend.StackOptions.MemoryBytes`, capping `TCPReceiveBufferSizeRangeOption.Max` to `min(max(mem/128, 4 MiB), 32 MiB)` so small-memory sandboxes do not allocate 32 MiB receive buffers per connection.
+  - Wires `Sandbox.stackOptions()` to `reportedMemory` and persists `memoryBytes` in `guestNetnsCreator` so guest-created network namespaces inherit the same limit across checkpoint/restore.
+
 ## [v0.41.10042026120704] - 2026-12-16
 
 This patch release fixes `AF_PACKET` `getsockname(2)`, `recvfrom(2)`, and `PACKET_RX_RING` `sockaddr_ll` metadata, enables gratuitous ARP neighbor cache updates for container IP reuse on Linux bridges, wires `net.ipv4.conf.*.drop_gratuitous_arp`, and removes a startup timeout flake in `pkg/oci`. Existing `v0.41.x` checkpoint archives remain compatible.
