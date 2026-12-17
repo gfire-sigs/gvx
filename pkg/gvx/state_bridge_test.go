@@ -286,6 +286,7 @@ func TestStateBridgeTTYAndNetnsCreatorRoundTrip(t *testing.T) {
 	netns := newGuestNetnsCreator(nil, netbackend.StackOptions{
 		RawSockets:        true,
 		PacketSocketWrite: true,
+		MemoryBytes:       512 << 20,
 	})
 
 	orig := &savedBridgeGraph{
@@ -314,6 +315,7 @@ func TestStateBridgeTTYAndNetnsCreatorRoundTrip(t *testing.T) {
 			k:                 k,
 			rawSockets:        opts.RawSockets,
 			packetSocketWrite: opts.PacketSocketWrite,
+			memoryBytes:       opts.MemoryBytes,
 		}).CreateStack()
 	}
 
@@ -374,8 +376,8 @@ func TestStateBridgeTTYAndNetnsCreatorRoundTrip(t *testing.T) {
 	if !hookCalled {
 		t.Fatal("expected restored guestNetnsCreator to invoke NetnsStackHook from context")
 	}
-	if !hookOpts.RawSockets || !hookOpts.PacketSocketWrite || hookOpts.IPTables == nil {
-		t.Fatalf("restored NetnsStackHook StackOptions = %+v, want RawSockets=true PacketSocketWrite=true IPTables!=nil", hookOpts)
+	if !hookOpts.RawSockets || !hookOpts.PacketSocketWrite || hookOpts.IPTables == nil || hookOpts.MemoryBytes != 512<<20 {
+		t.Fatalf("restored NetnsStackHook StackOptions = %+v, want RawSockets=true PacketSocketWrite=true IPTables!=nil MemoryBytes=%d", hookOpts, 512<<20)
 	}
 }
 

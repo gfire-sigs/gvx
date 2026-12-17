@@ -26,9 +26,11 @@ import (
 // stackOptions returns the guest network stack features that the Config
 // selects.
 func (s *Sandbox) stackOptions() netbackend.StackOptions {
+	hostRAM, _ := hostMemory()
 	opts := netbackend.StackOptions{
 		RawSockets:        s.cfg.NetRaw,
 		PacketSocketWrite: s.cfg.AllowPacketSocketWrite,
+		MemoryBytes:       reportedMemory(s.cfg.Resources.MemoryBytes, hostRAM),
 	}
 	if s.cfg.NetRaw {
 		opts.IPTables = netfilter.DefaultLinuxTables

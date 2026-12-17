@@ -366,6 +366,7 @@ type guestNetnsCreator struct {
 	k                 *kernel.Kernel
 	rawSockets        bool
 	packetSocketWrite bool
+	memoryBytes       uint64
 	createStackHook   NetnsStackHook `state:"nosave"`
 }
 
@@ -376,6 +377,7 @@ func newGuestNetnsCreator(k *kernel.Kernel, opts netbackend.StackOptions) *guest
 		k:                 k,
 		rawSockets:        opts.RawSockets,
 		packetSocketWrite: opts.PacketSocketWrite,
+		memoryBytes:       opts.MemoryBytes,
 	}
 }
 
@@ -383,6 +385,7 @@ func (c *guestNetnsCreator) stackOptions() netbackend.StackOptions {
 	opts := netbackend.StackOptions{
 		RawSockets:        c.rawSockets,
 		PacketSocketWrite: c.packetSocketWrite,
+		MemoryBytes:       c.memoryBytes,
 	}
 	if c.rawSockets {
 		opts.IPTables = netfilter.DefaultLinuxTables
