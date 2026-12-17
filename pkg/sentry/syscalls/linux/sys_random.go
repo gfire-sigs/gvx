@@ -48,6 +48,10 @@ func GetRandom(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	if flags & ^(_GRND_NONBLOCK|_GRND_RANDOM|_GRND_INSECURE) != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
+	// GRND_RANDOM and GRND_INSECURE cannot be used together.
+	if flags&(_GRND_RANDOM|_GRND_INSECURE) == _GRND_RANDOM|_GRND_INSECURE {
+		return 0, nil, linuxerr.EINVAL
+	}
 
 	if length > math.MaxInt32 {
 		length = math.MaxInt32

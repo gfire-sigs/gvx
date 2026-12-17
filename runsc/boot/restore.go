@@ -404,7 +404,7 @@ func (r *restorer) restore(l *Loader) error {
 	r.timer.Reached("specs validated")
 
 	tscOffset, willJumpBackwards := r.computeTSCOffset()
-	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, &l.pinRing, tscOffset)
+	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, l.parkedFDs.add, tscOffset)
 	if err != nil {
 		return fmt.Errorf("creating platform: %v", err)
 	}
@@ -468,10 +468,6 @@ func (r *restorer) restore(l *Loader) error {
 				l.hostinetNetSNMPFile = nil
 			}
 		}()
-	}
-
-	if err := l.pinRing.Finalize(); err != nil {
-		log.Warningf("PERF: Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
 	}
 
 	// Seccomp filters have to be applied before vfs restore and before parsing

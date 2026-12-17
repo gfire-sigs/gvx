@@ -136,15 +136,15 @@ func TestNetstackXplatStateAndPoliciesSurviveSaveLoad(t *testing.T) {
 	configureNetstackNICs(t, replacement)
 	restored.Stack.ReplaceConfig(replacement)
 	restored.Stack.Restore()
-	if err := restored.SetForwarding(ipv4.ProtocolNumber, restored.Forwarding(ipv4.ProtocolNumber, false)); err != nil {
+	if err := restored.SetForwarding(ipv4.ProtocolNumber, restored.ForwardingSwitch(ipv4.ProtocolNumber, false)); err != nil {
 		t.Fatalf("restored SetForwarding: %v", err)
 	}
 
 	if got := restored.UnprivilegedPortStart(); got != 80 {
 		t.Errorf("UnprivilegedPortStart = %d, want 80", got)
 	}
-	if !restored.Forwarding(ipv4.ProtocolNumber, false) {
-		t.Error("Forwarding(ipv4, all) = false, want true")
+	if !restored.ForwardingSwitch(ipv4.ProtocolNumber, false) {
+		t.Error("ForwardingSwitch(ipv4, all) = false, want true")
 	}
 	if restored.BridgeNetfilter(header.IPv4ProtocolNumber) {
 		t.Error("BridgeNetfilter(ipv4) = true, want false")

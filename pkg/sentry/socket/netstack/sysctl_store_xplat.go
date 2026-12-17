@@ -92,9 +92,9 @@ func forwardingKey(protocol tcpip.NetworkProtocolNumber, isDefault bool) string 
 	return family + "/forwarding_all"
 }
 
-// Forwarding returns the value of conf/all/forwarding, or of
+// ForwardingSwitch returns the value of conf/all/forwarding, or of
 // conf/default/forwarding when isDefault is set, for the IP family.
-func (s *Stack) Forwarding(protocol tcpip.NetworkProtocolNumber, isDefault bool) bool {
+func (s *Stack) ForwardingSwitch(protocol tcpip.NetworkProtocolNumber, isDefault bool) bool {
 	v, _ := s.SysctlValue(forwardingKey(protocol, isDefault))
 	return v == "1"
 }
@@ -126,8 +126,8 @@ func (s *Stack) SetForwardingSwitch(protocol tcpip.NetworkProtocolNumber, isDefa
 // network namespace with net.core.devconf_inherit_init_net at 0. The IPv6
 // switches keep their defaults.
 func (s *Stack) InheritForwarding(root *Stack) error {
-	if err := s.SetForwardingSwitch(ipv4.ProtocolNumber, false, root.Forwarding(ipv4.ProtocolNumber, false)); err != nil {
+	if err := s.SetForwardingSwitch(ipv4.ProtocolNumber, false, root.ForwardingSwitch(ipv4.ProtocolNumber, false)); err != nil {
 		return err
 	}
-	return s.SetForwardingSwitch(ipv4.ProtocolNumber, true, root.Forwarding(ipv4.ProtocolNumber, true))
+	return s.SetForwardingSwitch(ipv4.ProtocolNumber, true, root.ForwardingSwitch(ipv4.ProtocolNumber, true))
 }

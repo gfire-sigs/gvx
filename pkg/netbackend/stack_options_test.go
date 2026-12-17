@@ -22,6 +22,7 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
+	"z.gfire.dev/gvx/pkg/tcpip/transport/tcp"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -81,6 +82,34 @@ func TestRawSocketsNeedTheOption(t *testing.T) {
 			}
 			if got := tcpipErr == nil; got != tc.wantRaw {
 				t.Errorf("NewRawEndpoint error = %v, want success %t", tcpipErr, tc.wantRaw)
+			}
+		})
+	}
+}
+
+func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mem     uint64
+		wantMax int
+	}{
+		{name: "unlimited", mem: 0, wantMax: tcp.MaxReceiveBufferSize},
+		{name: "256MiB", mem: 256 << 20, wantMax: tcp.MaxBufferSize},
+		{name: "1GiB", mem: 1 << 30, wantMax: 8 << 20},
+		{name: "64GiB", mem: 64 << 30, wantMax: tcp.MaxReceiveBufferSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := NewLoopbackStack(StackOptions{MemoryBytes: tc.mem})
+			if err != nil {
+				t.Fatalf("NewLoopbackStack: %v", err)
+			}
+			defer s.Close()
+			var opt tcpip.TCPReceiveBufferSizeRangeOption
+			if err := s.TransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+				t.Fatalf("TransportProtocolOption: %s", err)
+			}
+			if opt.Max != tc.wantMax {
+				t.Errorf("TCPReceiveBufferSizeRangeOption.Max = %d, want %d", opt.Max, tc.wantMax)
 			}
 		})
 	}

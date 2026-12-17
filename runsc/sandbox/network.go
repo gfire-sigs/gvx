@@ -62,7 +62,9 @@ import (
 // Run the following container to test it:
 //
 //	docker run -di --runtime=runsc -p 8080:80 -v $PWD:/usr/local/apache2/htdocs/ httpd:2.4
-func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, conf *config.Config, disableIPv6 bool, isRestore bool) error {
+//
+// Returns the link files that are slow to release. See `slowLinkFiles`.
+func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, conf *config.Config, disableIPv6 bool, isRestore bool) (parkedFDs, error) {
 	log.Infof("Setting up network")
 
 	// runsc create chose the passt mode (see ResolvePasstBinary).
@@ -76,7 +78,7 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 	if useNetgofer {
 		fds, sockErr := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 		if sockErr != nil {
-			return fmt.Errorf("creating socket pair: %w", sockErr)
+			return nil, fmt.Errorf("creating socket pair: %w", sockErr)
 		}
 		for _, fd := range fds {
 			setUDSBufSizes(fd)
@@ -88,45 +90,47 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 	}
 
 	var primaryMTU int
+	var linkFiles parkedFDs
 	switch conf.Network {
 	case config.NetworkNone:
 		log.Infof("Network is disabled, create loopback interface only")
 		if err := createDefaultLoopbackInterface(conf, conn, isRestore); err != nil {
-			return fmt.Errorf("creating default loopback interface: %v", err)
+			return nil, fmt.Errorf("creating default loopback interface: %v", err)
 		}
 	case config.NetworkSandbox:
 		if usePasst {
 			if conflictsWithPasst(conf) {
 				// Reject conflicting flags passed on start or restore in passt mode.
-				return fmt.Errorf("sandbox %q uses passt networking, which cannot be combined with --netgofer, --network-proxy-path, or XDP: remove those flags", s.ID)
+				return nil, fmt.Errorf("sandbox %q uses passt networking, which cannot be combined with --netgofer, --network-proxy-path, or XDP: remove those flags", s.ID)
 			}
-			return s.setupPasstNetwork(conn, pid, spec, conf, disableIPv6, isRestore, udsHost, udsSandbox)
+			return nil, s.setupPasstNetwork(conn, pid, spec, conf, disableIPv6, isRestore, udsHost, udsSandbox)
 		}
 		// Build the path to the net namespace of the sandbox process.
 		// This is what we will copy.
 		nsPath := filepath.Join("/proc", strconv.Itoa(pid), "ns/net")
 		var err error
-		primaryMTU, err = createInterfacesAndRoutesFromNS(conn, nsPath, conf, disableIPv6, specutils.RDMAEnabled(spec, conf), isRestore, udsSandbox)
+		primaryMTU, linkFiles, err = createInterfacesAndRoutesFromNS(conn, nsPath, conf, disableIPv6, specutils.RDMAEnabled(spec, conf), isRestore, udsSandbox)
 		if err != nil {
-			return fmt.Errorf("creating interfaces from net namespace %q: %v", nsPath, err)
+			return nil, fmt.Errorf("creating interfaces from net namespace %q: %v", nsPath, err)
 		}
 	case config.NetworkHost:
 		// Nothing to do here.
 	case config.NetworkPlugin:
 		if err := initPluginStack(conn, pid, conf); err != nil {
-			return fmt.Errorf("failed to initialize external stack, error: %v", err)
+			return nil, fmt.Errorf("failed to initialize external stack, error: %v", err)
 		}
 	default:
-		return fmt.Errorf("invalid network type: %v", conf.Network)
+		return nil, fmt.Errorf("invalid network type: %v", conf.Network)
 	}
 
 	if useNetgofer {
 		if err := s.startProxy(conf, spec, udsHost, pid, primaryMTU); err != nil {
-			return fmt.Errorf("starting proxy: %w", err)
+			linkFiles.close()
+			return nil, fmt.Errorf("starting proxy: %w", err)
 		}
 	}
 
-	return nil
+	return linkFiles, nil
 }
 
 const (
@@ -542,50 +546,52 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 // createInterfacesAndRoutesFromNS scrapes the interface and routes from the
 // net namespace with the given path, creates them in the sandbox, and removes
 // them from the host.
-func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *config.Config, disableIPv6, excludeRDMADevices, isRestore bool, udsFile *os.File) (int, error) {
+// Returns the MTU of the primary interface, and the link files that are slow
+// to release.
+func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *config.Config, disableIPv6, excludeRDMADevices, isRestore bool, udsFile *os.File) (int, parkedFDs, error) {
 	switch conf.XDP.Mode {
 	case config.XDPModeOff:
 	case config.XDPModeNS:
 	case config.XDPModeRedirect:
 		if err := createRedirectInterfacesAndRoutes(conn, conf, disableIPv6); err != nil {
-			return 0, fmt.Errorf("failed to create XDP redirect interface: %w", err)
+			return 0, nil, fmt.Errorf("failed to create XDP redirect interface: %w", err)
 		}
-		return 0, nil
+		return 0, nil, nil
 	case config.XDPModeTunnel:
 		if err := createXDPTunnel(conn, nsPath, conf, disableIPv6); err != nil {
-			return 0, fmt.Errorf("failed to create XDP tunnel: %w", err)
+			return 0, nil, fmt.Errorf("failed to create XDP tunnel: %w", err)
 		}
-		return 0, nil
+		return 0, nil, nil
 	default:
-		return 0, fmt.Errorf("unknown XDP mode: %v", conf.XDP.Mode)
+		return 0, nil, fmt.Errorf("unknown XDP mode: %v", conf.XDP.Mode)
 	}
 
 	// Join the network namespace that we will be copying.
 	restore, err := joinNetNS(nsPath)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer restore()
 
 	isRoot, err := isRootNetNS()
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if isRoot {
-		return 0, fmt.Errorf("cannot run with network enabled in root network namespace")
+		return 0, nil, fmt.Errorf("cannot run with network enabled in root network namespace")
 	}
 
 	// Collect addresses and routes from the interfaces.
 	args, err := collectLinksAndRoutes(conf, disableIPv6, excludeRDMADevices)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 
 	var primaryIface string
 	if conf.UseNetworkProxy() {
 		primaryIface, err = primaryInterface(&args)
 		if err != nil {
-			return 0, fmt.Errorf("finding primary interface for network proxy: %w", err)
+			return 0, nil, fmt.Errorf("finding primary interface for network proxy: %w", err)
 		}
 		if udsFile == nil {
 			// An external peer owns the other end of the link, so there is no
@@ -593,7 +599,7 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 			// external proxy is responsible for enforcing any egress policy.
 			udsFile, err = dialExternalUDS(conf.NetworkProxyPath)
 			if err != nil {
-				return 0, fmt.Errorf("dialing external UDS: %w", err)
+				return 0, nil, fmt.Errorf("dialing external UDS: %w", err)
 			}
 			defer udsFile.Close()
 		}
@@ -601,7 +607,7 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 
 	for i := range args.XDPLinks {
 		if err := removeLinkAddresses(args.XDPLinks[i].Name, args.XDPLinks[i].Addresses); err != nil {
-			return 0, fmt.Errorf("removing link addresses for interface %q: %w", args.XDPLinks[i].Name, err)
+			return 0, nil, fmt.Errorf("removing link addresses for interface %q: %w", args.XDPLinks[i].Name, err)
 		}
 	}
 	for i := range args.FDBasedLinks {
@@ -611,7 +617,7 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 			continue
 		}
 		if err := removeLinkAddresses(args.FDBasedLinks[i].Name, args.FDBasedLinks[i].Addresses); err != nil {
-			return 0, fmt.Errorf("removing link addresses for interface %q: %w", args.FDBasedLinks[i].Name, err)
+			return 0, nil, fmt.Errorf("removing link addresses for interface %q: %w", args.FDBasedLinks[i].Name, err)
 		}
 	}
 
@@ -619,11 +625,11 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 		link := &args.XDPLinks[i]
 		iface, err := net.InterfaceByName(link.Name)
 		if err != nil {
-			return 0, fmt.Errorf("getting interface by name %q: %w", link.Name, err)
+			return 0, nil, fmt.Errorf("getting interface by name %q: %w", link.Name, err)
 		}
 		xdpSockFDs, err := createSocketXDP(*iface)
 		if err != nil {
-			return 0, fmt.Errorf("failed to create XDP socket: %v", err)
+			return 0, nil, fmt.Errorf("failed to create XDP socket: %v", err)
 		}
 		args.FilePayload.Files = append(args.FilePayload.Files, xdpSockFDs...)
 	}
@@ -638,11 +644,11 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 		} else {
 			iface, err := net.InterfaceByName(link.Name)
 			if err != nil {
-				return 0, fmt.Errorf("getting interface by name %q: %w", link.Name, err)
+				return 0, nil, fmt.Errorf("getting interface by name %q: %w", link.Name, err)
 			}
 			ifaceLink, err := netlink.LinkByName(link.Name)
 			if err != nil {
-				return 0, fmt.Errorf("getting link for interface %q: %w", link.Name, err)
+				return 0, nil, fmt.Errorf("getting link for interface %q: %w", link.Name, err)
 			}
 
 			log.Debugf("Setting up network channels")
@@ -651,13 +657,13 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 				log.Debugf("Creating Channel %d", j)
 				socketEntry, err := createSocket(*iface, ifaceLink, conf.HostGSO)
 				if err != nil {
-					return 0, fmt.Errorf("failed to createSocket for %s : %w", link.Name, err)
+					return 0, nil, fmt.Errorf("failed to createSocket for %s : %w", link.Name, err)
 				}
 				if j == 0 {
 					link.GSOMaxSize = socketEntry.gsoMaxSize
 				} else {
 					if link.GSOMaxSize != socketEntry.gsoMaxSize {
-						return 0, fmt.Errorf("inconsistent gsoMaxSize %d and %d when creating multiple channels for same interface: %s",
+						return 0, nil, fmt.Errorf("inconsistent gsoMaxSize %d and %d when creating multiple channels for same interface: %s",
 							link.GSOMaxSize, socketEntry.gsoMaxSize, link.Name)
 					}
 				}
@@ -672,16 +678,16 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 		}
 	}
 	if err := pcapAndNAT(&args, conf); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 
 	args.IsRestore = isRestore
 	log.Debugf("Setting up network, config: %+v", args)
 	if err := conn.Call(sentryapi.ContMgrSetNetworkArgs, &args, nil); err != nil {
-		return 0, fmt.Errorf("creating links and routes: %w", err)
+		return 0, nil, fmt.Errorf("creating links and routes: %w", err)
 	}
 
-	return primaryMTU, nil
+	return primaryMTU, slowLinkFiles(&args), nil
 }
 
 // startProxy spawns the netgofer subprocess. In passt mode (s.PasstBinary is

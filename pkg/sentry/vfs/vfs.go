@@ -1035,9 +1035,22 @@ func (vfs *VirtualFilesystem) GetXattrAt(ctx context.Context, creds *auth.Creden
 	}
 }
 
+func validateSetXattrOptions(opts *SetXattrOptions) error {
+	if len(opts.Value) > linux.XATTR_SIZE_MAX {
+		return linuxerr.E2BIG
+	}
+	if opts.Flags&^(linux.XATTR_CREATE|linux.XATTR_REPLACE) != 0 {
+		return linuxerr.EINVAL
+	}
+	return nil
+}
+
 // SetXattrAt changes the value associated with the given extended attribute
 // for the file at the given path.
 func (vfs *VirtualFilesystem) SetXattrAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *SetXattrOptions) error {
+	if err := validateSetXattrOptions(opts); err != nil {
+		return err
+	}
 	if pop.scoped() {
 		// This method does not support scoped path resolution.
 		return linuxerr.EINVAL

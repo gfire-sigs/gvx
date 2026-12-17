@@ -27,7 +27,9 @@ import (
 )
 
 const (
-	cpuDMALatencyPath = "/dev/cpu_dma_latency"
+	// CPUDMALatencyPath is the host device that bounds the exit latency of
+	// CPU idle states while it is held open.
+	CPUDMALatencyPath = "/dev/cpu_dma_latency"
 
 	// cpuDMALatencyUsec bounds the exit latency of host CPU idle states
 	// while /dev/cpu_dma_latency is held open. 10us permits shallow states
@@ -60,9 +62,9 @@ func CPUIdleStateCapEnabled(spec *specs.Spec, conf *config.Config) bool {
 // it when the last reference is released (including on process death). Returns
 // -1 on failure; this is best effort.
 func CapCPUIdleStates() int {
-	fd, err := unix.Open(cpuDMALatencyPath, unix.O_WRONLY, 0)
+	fd, err := unix.Open(CPUDMALatencyPath, unix.O_WRONLY, 0)
 	if err != nil {
-		log.Infof("PERF: Not capping host CPU idle states: open(%s): %v", cpuDMALatencyPath, err)
+		log.Infof("PERF: Not capping host CPU idle states: open(%s): %v", CPUDMALatencyPath, err)
 		return -1
 	}
 	// The kernel expects a raw native-endian integer, not ASCII.
@@ -70,7 +72,7 @@ func CapCPUIdleStates() int {
 	var buf [4]byte
 	usec.MarshalUnsafe(buf[:])
 	if _, err := unix.Write(fd, buf[:]); err != nil {
-		log.Infof("PERF: Not capping host CPU idle states: write(%s): %v", cpuDMALatencyPath, err)
+		log.Infof("PERF: Not capping host CPU idle states: write(%s): %v", CPUDMALatencyPath, err)
 		unix.Close(fd)
 		return -1
 	}

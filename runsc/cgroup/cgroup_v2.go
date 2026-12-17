@@ -228,7 +228,7 @@ func (c *cgroupV2) Uninstall() error {
 	// might get EBUSY, so we retry for a few seconds until it succeeds.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	b := backoff.WithContext(backoff.NewConstantBackOff(100*time.Millisecond), ctx)
+	b := backoff.WithContext(rmdirBackOff(), ctx)
 
 	// Deletion must occur reverse order, because they may contain ancestors.
 	for i := len(c.Own) - 1; i >= 0; i-- {

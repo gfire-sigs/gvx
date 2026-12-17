@@ -765,7 +765,7 @@ func (c *cgroupV1) Uninstall() error {
 		// might get EBUSY, so we retry for a few seconds until it succeeds.
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		b := backoff.WithContext(backoff.NewConstantBackOff(100*time.Millisecond), ctx)
+		b := backoff.WithContext(rmdirBackOff(), ctx)
 		fn := func() error {
 			err := unix.Rmdir(path)
 			if os.IsNotExist(err) {
@@ -1241,4 +1241,16 @@ func RunInCgroup(cg Cgroup, fn func(cloneIntoCgroupFD *os.File) error) error {
 	}
 	defer restore()
 	return fn(nil)
+}
+
+// rmdirBackOff returns the wait times between attempts to remove cgroup
+// directories.
+func rmdirBackOff() backoff.BackOff {
+	b := backoff.NewExponentialBackOff()
+	b.InitialInterval = 500 * time.Microsecond
+	b.Multiplier = 1.25
+	b.RandomizationFactor = 0
+	b.MaxInterval = 20 * time.Millisecond
+	b.MaxElapsedTime = 0
+	return b
 }

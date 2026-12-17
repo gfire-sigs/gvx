@@ -550,6 +550,14 @@ func Lseek(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	}
 	defer file.DecRef(t)
 
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, nil, linuxerr.EBADF
+	}
+
+	if whence < linux.SEEK_SET || whence > linux.SEEK_HOLE {
+		return 0, nil, linuxerr.EINVAL
+	}
+
 	newoff, err := file.Seek(t, offset, whence)
 	return uintptr(newoff), nil, err
 }

@@ -603,7 +603,7 @@ func (fs *filesystem) addNodeSysctlFiles(ctx context.Context, root *auth.Credent
 // forwardingStack is a network stack that keeps the forwarding switches of its
 // network namespace. See netstack.Stack.SetForwardingSwitch.
 type forwardingStack interface {
-	Forwarding(protocol tcpip.NetworkProtocolNumber, isDefault bool) bool
+	ForwardingSwitch(protocol tcpip.NetworkProtocolNumber, isDefault bool) bool
 	SetForwardingSwitch(protocol tcpip.NetworkProtocolNumber, isDefault, enable bool) error
 }
 
@@ -645,7 +645,7 @@ func (f *nsForwarding) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	}
 	// Linux preserves the written integer; this file reports a boolean, so a
 	// nonzero value such as "2" is read back as "1".
-	fmt.Fprintf(buf, "%d\n", boolToInt32(s.Forwarding(f.protocol, f.isDefault)))
+	fmt.Fprintf(buf, "%d\n", boolToInt32(s.ForwardingSwitch(f.protocol, f.isDefault)))
 	return nil
 }
 

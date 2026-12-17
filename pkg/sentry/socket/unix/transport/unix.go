@@ -342,9 +342,19 @@ type HostBoundEndpoint interface {
 	// of bsFD is transferred to the endpoint.
 	SetBoundSocketFD(ctx context.Context, bsFD BoundSocketFD) error
 
-	// ResetBoundSocketFD cleans up the BoundSocketFD set by the last successful
-	// SetBoundSocketFD call.
+	// ResetBoundSocketFD cleans up the `BoundSocketFD` that the endpoint holds,
+	// if any.
 	ResetBoundSocketFD(ctx context.Context)
+
+	// HasBoundSocketFD returns whether the endpoint holds a `BoundSocketFD`.
+	HasBoundSocketFD() bool
+
+	// RestoreBoundSocketFD sets the `BoundSocketFD` of a restored endpoint that
+	// held one at checkpoint time.
+	// Listens on `bsFD` if the endpoint is listening.
+	// Fails if the endpoint holds a `BoundSocketFD`.
+	// The ownership of `bsFD` is transferred to the endpoint.
+	RestoreBoundSocketFD(ctx context.Context, bsFD BoundSocketFD) error
 }
 
 // BoundSocketFD is an interface that wraps a socket FD that was bind(2)-ed.

@@ -54,13 +54,6 @@ func (e *connectionedEndpoint) loadAcceptedChan(_ context.Context, acceptedSlice
 	}
 }
 
-// beforeSave is invoked by stateify.
-func (e *connectionedEndpoint) beforeSave() {
-	if e.boundSocketFD != nil {
-		panic("Cannot save endpoint with bound host socket")
-	}
-}
-
 // afterLoad is invoked by stateify.
 func (e *connectionedEndpoint) afterLoad(context.Context) {
 	e.ops.InitHandler(e, &stackHandler{}, getSendBufferLimits, getReceiveBufferLimits)

@@ -202,6 +202,7 @@ func (c *guestNetnsCreator) StateFields() []string {
 		"k",
 		"rawSockets",
 		"packetSocketWrite",
+		"memoryBytes",
 	}
 }
 
@@ -213,6 +214,7 @@ func (c *guestNetnsCreator) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &c.k)
 	stateSinkObject.SaveBool(1, &c.rawSockets)
 	stateSinkObject.SaveBool(2, &c.packetSocketWrite)
+	stateSinkObject.SaveUint64(3, &c.memoryBytes)
 }
 
 // +checklocksignore
@@ -220,6 +222,7 @@ func (c *guestNetnsCreator) StateLoad(ctx context.Context, stateSourceObject sta
 	stateSourceObject.Load(0, &c.k)
 	stateSourceObject.LoadBool(1, &c.rawSockets)
 	stateSourceObject.LoadBool(2, &c.packetSocketWrite)
+	stateSourceObject.LoadUint64(3, &c.memoryBytes)
 	stateSourceObject.AfterLoadTo(c)
 }
 

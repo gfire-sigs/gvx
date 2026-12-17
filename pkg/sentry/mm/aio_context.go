@@ -346,7 +346,7 @@ func (m *aioMappable) RemoveMapping(context.Context, memmap.MappingSpace, hostar
 func (m *aioMappable) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR, dstAR hostarch.AddrRange, offset uint64, _ bool) error {
 	// Don't allow mappings to be expanded (in Linux, fs/aio.c:aio_ring_mmap()
 	// sets VM_DONTEXPAND).
-	if offset != 0 || uint64(dstAR.Length()) != aioRingBufferSize {
+	if offset != 0 || uint64(srcAR.Length()) != aioRingBufferSize || uint64(dstAR.Length()) != aioRingBufferSize {
 		return linuxerr.EFAULT
 	}
 	// Require that the mapping correspond to a live AIOContext. Compare

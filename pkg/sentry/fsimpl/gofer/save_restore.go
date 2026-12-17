@@ -28,12 +28,14 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/lisafs"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/rand"
 	"z.gfire.dev/gvx/pkg/refs"
 	"z.gfire.dev/gvx/pkg/safemem"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/socket/unix/transport"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
@@ -192,6 +194,25 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 			write: d.inode.isWriteHandleOk(),
 		}
 	}
+	if hbep, ok := d.inode.endpoint.(transport.HostBoundEndpoint); ok && hbep.HasBoundSocketFD() {
+		if !d.inode.cachedMetadataAuthoritative() {
+			// The host file may have another mode or owner. Need to update.
+			if err := d.inode.updateMetadata(ctx); err != nil {
+				return fmt.Errorf("gofer.dentry(%q).prepareSaveRecursive: cannot stat sandbox-bound host socket file: %w", genericDebugPathname(d.inode.fs, d), err)
+			}
+			if nlink := d.inode.nlink.Load(); nlink > 1 {
+				return fmt.Errorf("gofer.dentry(%q).prepareSaveRecursive: host-bound sockets with %d hard links can't be saved", genericDebugPathname(d.inode.fs, d), nlink)
+			}
+		}
+		// Restore binds one path only.
+		if _, ok := d.inode.fs.savedHostBoundSockets[d.inode]; ok {
+			return fmt.Errorf("gofer.dentry(%q).prepareSaveRecursive: host-bound sockets reachable at several paths can't be saved", genericDebugPathname(d.inode.fs, d))
+		}
+		if d.inode.fs.savedHostBoundSockets == nil {
+			d.inode.fs.savedHostBoundSockets = make(map[*inode]struct{})
+		}
+		d.inode.fs.savedHostBoundSockets[d.inode] = struct{}{}
+	}
 	d.childrenMu.Lock()
 	defer d.childrenMu.Unlock()
 	for childName, child := range d.children {
@@ -225,6 +246,7 @@ func (fs *filesystem) BeforeResume(ctx context.Context) {
 	}
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
+	fs.savedHostBoundSockets = nil
 }
 
 // afterLoad is invoked by stateify.
@@ -363,6 +385,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	// Discard state only required during restore.
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
+	fs.savedHostBoundSockets = nil
 
 	return nil
 }
@@ -383,6 +406,97 @@ func (i *inode) validateRestoredFileType(mode, rdevMajor, rdevMinor uint32, d *d
 		return vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).restoreFile: device number validation failed: device number changed from %d:%d to %d:%d", genericDebugPathname(i.fs, d), i.fs.iopts.UniqueID, i.rdevMajor, i.rdevMinor, rdevMajor, rdevMinor)}
 	}
 	return nil
+}
+
+// rebindHostSocket binds a new host socket at the path of `d` and gives it to
+// the endpoint of `d`.
+// Clobbers this path if there is already a socket here with the UID of `d`,
+// no other hard link and no ACL.
+// `dirFD` is the control FD of the parent of `d`.
+// Returns the inode of the new socket file.
+//
+// Precondition: `d.inode` is in `fs.savedHostBoundSockets`.
+//
+// +checklocksread:d.inode.fs.renameMu
+func (d *dentry) rebindHostSocket(ctx context.Context, dirFD lisafs.ClientFD) (lisafs.Inode, error) {
+	fs := d.inode.fs
+	bep := d.inode.boundEndpoint()
+	ep, isEndpoint := bep.(transport.Endpoint)
+	hbep, isHostBound := bep.(transport.HostBoundEndpoint)
+	if !isEndpoint || !isHostBound || !d.inode.isSocket() {
+		return lisafs.Inode{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: not a host-bound socket", genericDebugPathname(fs, d), fs.iopts.UniqueID)}
+	}
+	mode := linux.FileMode(d.inode.mode.Load())
+	uid := lisafs.UID(d.inode.uid.Load())
+	gid := lisafs.GID(d.inode.gid.Load())
+	name := d.name
+	// Bind first.
+	// If we get an error other than `EADDRINUSE`, abort restore with the host file unchanged.
+	childInode, boundSocketFD, err := dirFD.BindAt(ctx, ep.Type(), name, mode, uid, gid)
+	if linuxerr.Equals(linuxerr.EADDRINUSE, err) {
+		stat, statErr := d.statReplaceableHostSocket(ctx, dirFD)
+		if statErr != nil {
+			return lisafs.Inode{}, statErr
+		}
+		if !d.inode.cachedMetadataAuthoritative() {
+			mode = linux.FileMode(stat.Mode)
+			gid = lisafs.GID(stat.GID)
+		}
+		log.Infof("Replacing host socket file %q in mount %q", genericDebugPathname(fs, d), fs.iopts.UniqueID)
+		if err := dirFD.UnlinkAt(ctx, name, 0 /* flags */); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
+			return lisafs.Inode{}, fmt.Errorf("cannot unlink host socket file %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, err)
+		}
+		childInode, boundSocketFD, err = dirFD.BindAt(ctx, ep.Type(), name, mode, uid, gid)
+	}
+	if err != nil {
+		return lisafs.Inode{}, fmt.Errorf("cannot bind host socket %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, err)
+	}
+	if err := hbep.RestoreBoundSocketFD(ctx, boundSocketFD); err != nil {
+		fs.client.CloseFD(ctx, childInode.ControlFD, false /* flush */)
+		if err := dirFD.UnlinkAt(ctx, name, 0 /* flags */); err != nil {
+			log.Warningf("cannot unlink new host socket file %q in mount %q: %v", genericDebugPathname(fs, d), fs.iopts.UniqueID, err)
+		}
+		return lisafs.Inode{}, fmt.Errorf("cannot restore host socket %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, err)
+	}
+	return childInode, nil
+}
+
+// statReplaceableHostSocket returns the stat of the file `d.name` in `dirFD`.
+// Fails unless restore can replace this file with the socket of `d`.
+//
+// +checklocksread:d.inode.fs.renameMu
+func (d *dentry) statReplaceableHostSocket(ctx context.Context, dirFD lisafs.ClientFD) (lisafs.Statx, error) {
+	fs := d.inode.fs
+	uid := lisafs.UID(d.inode.uid.Load())
+	oldInode, walkErr := dirFD.Walk(ctx, d.name)
+	if walkErr != nil {
+		return lisafs.Statx{}, fmt.Errorf("cannot walk to host socket file %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, walkErr)
+	}
+	oldFD := fs.client.NewFD(oldInode.ControlFD)
+	defer oldFD.Close(ctx, false /* flush */)
+	stat := oldInode.Stat
+	const statMask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID
+	if stat.Mask&statMask != statMask {
+		return lisafs.Statx{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: file metadata not available", genericDebugPathname(fs, d), fs.iopts.UniqueID)}
+	}
+	if err := d.inode.validateRestoredFileType(uint32(stat.Mode), stat.RdevMajor, stat.RdevMinor, d); err != nil {
+		return lisafs.Statx{}, err
+	}
+	if stat.Nlink > 1 {
+		return lisafs.Statx{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: host socket file has %d hard links", genericDebugPathname(fs, d), fs.iopts.UniqueID, stat.Nlink)}
+	}
+	// Best-effort UID matching.
+	if hostUID := lisafs.UID(stat.UID); hostUID != uid {
+		return lisafs.Statx{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: owner validation failed: UID changed from %d to %d", genericDebugPathname(fs, d), fs.iopts.UniqueID, uid, hostUID)}
+	}
+	// We do not copy ACLs to the new socket file.
+	// `EOPNOTSUPP` means no ACL support only when it comes from the host filesystem.
+	if _, aclErr := oldFD.GetXattr(ctx, linux.XATTR_NAME_POSIX_ACL_ACCESS, 0 /* size */); aclErr == nil {
+		return lisafs.Statx{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: host socket file has an ACL (remove the ACL)", genericDebugPathname(fs, d), fs.iopts.UniqueID)}
+	} else if !fs.client.IsSupported(lisafs.FGetXattr) || (!linuxerr.Equals(linuxerr.ENODATA, aclErr) && !linuxerr.Equals(linuxerr.EOPNOTSUPP, aclErr)) {
+		return lisafs.Statx{}, fmt.Errorf("cannot read ACL of host socket file %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, aclErr)
+	}
+	return stat, nil
 }
 
 // Preconditions: d is not synthetic.

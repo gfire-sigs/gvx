@@ -21,6 +21,7 @@ import (
 	gtime "time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+
 	"z.gfire.dev/gvx/pkg/sentry/fscheckpoint"
 	"z.gfire.dev/gvx/pkg/sentry/seccheck"
 	"z.gfire.dev/gvx/pkg/urpc"
@@ -30,6 +31,18 @@ import (
 
 // ContMgrRootContainerStart starts a new sandbox with a root container.
 const ContMgrRootContainerStart = "containerManager.StartRoot"
+
+// StartRootArgs contains arguments to the StartRoot method.
+type StartRootArgs struct {
+	// CID is the ID of the root container.
+	CID string
+
+	// FilePayload contains, in order:
+	// 1. optional FD parking socket (Sentry's end). See `//runsc/fdparking`.
+	// (That's it for now, there's just one FD, but this comment is written as
+	// a list because order matters and more FDs might be added here later.)
+	urpc.FilePayload
+}
 
 // ContMgrProcesses lists processes running in a container.
 const ContMgrProcesses = "containerManager.Processes"
@@ -115,17 +128,19 @@ const ContMgrRestore = "containerManager.Restore"
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
 	// FilePayload contains, in order:
-	// 1. checkpoint state file.
-	// 2. optional checkpoint pages metadata file.
-	// 3. optional checkpoint pages file.
-	// 4. optional platform device file.
+	// 1. optional FD parking socket (Sentry's end). See `//runsc/fdparking`.
+	// 2. checkpoint state file.
+	// 3. optional checkpoint pages metadata file.
+	// 4. optional checkpoint pages file.
+	// 5. optional platform device file.
 	urpc.FilePayload
-	HavePagesFile  bool
-	HaveDeviceFile bool
-	Background     bool
+	HavePagesFile       bool
+	HaveDeviceFile      bool
+	HaveFDParkingSocket bool
+	Background          bool
 
-	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
-	// domain socket connected to a URPC server implementing
+	// If UseCheckpointGofer is true, the checkpoint files in FilePayload are
+	// instead one Unix domain socket connected to a URPC server implementing
 	// stateipc.AsyncFileServer and providing checkpoint files. In this case,
 	// RestoreOpts.HavePagesFile is unknown and must be determined by
 	// containerManager.Restore.
