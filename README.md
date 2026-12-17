@@ -196,7 +196,8 @@ flowchart TD
 ### Known Limits and Benchmarks
 
 - **Same-architecture only**: Guest binaries must match the host CPU (`linux/arm64` or `linux/amd64`); Intel Macs (`darwin/amd64`) are unsupported.
-- **Omitted kernel interfaces**: Loadable kernel modules (`insmod`), eBPF, `io_uring`, and `nftables` are unsupported (use `IPTABLES_MODE=legacy`).
+- **Omitted kernel interfaces**: Loadable kernel modules (`insmod`), eBPF, and `io_uring` are unsupported.
+- **Guest firewall**: `rungvx run --nftables` enables experimental guest filtering and disables checkpoints. Use legacy `iptables` for Docker and Kubernetes.
 - **Windows `systrap` scope**: `--backend=systrap` serves trusted workloads only; AddressSanitizer and 64-bit Wine require `whpx`.
 - **Databases and default GPU scope**: Relational databases (PostgreSQL, SQLite) lack CI coverage; default pure-Go builds omit host GPU acceleration (macOS `-gpu=venus`/`-gpu=virgl` requires `-tags ext_gpu` and `gvx-gpu-renderer`).
 

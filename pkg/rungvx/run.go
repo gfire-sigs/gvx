@@ -31,6 +31,7 @@ import (
 
 	"z.gfire.dev/gvx/pkg/gvx"
 	"z.gfire.dev/gvx/pkg/gvx/control"
+	"z.gfire.dev/gvx/pkg/tcpip/nftables"
 )
 
 func init() {
@@ -58,6 +59,7 @@ type runConfig struct {
 	controlTokenFile string
 	// linkSocket is the Unix stream socket path for -net=link,layer=l3,socket=PATH.
 	linkSocket string
+	nftables   bool
 }
 
 // parseRunArgs converts `rungvx run` arguments into a gvx.Config. It returns
@@ -75,10 +77,9 @@ func parseRunArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr io.W
 	}
 
 	flags := registerSandboxFlags(fs, flagDefaults{
-		archDefault:       runtime.GOARCH,
-		netDefault:        string(gvx.NetModeNAT),
-		includeEntrypoint: true,
-		includeCPUProfile: true,
+		archDefault: runtime.GOARCH,
+		netDefault:  string(gvx.NetModeNAT),
+		forRun:      true,
 	})
 	for _, p := range plugins {
 		if p != nil {
@@ -119,6 +120,15 @@ func parseRunArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr io.W
 			return usageError("%v", err)
 		}
 	}
+	if flags.nftables {
+		if !cfg.NetRaw {
+			return usageError("--nftables requires --net-raw")
+		}
+		if cfg.CheckpointDir != "" {
+			return usageError("--nftables cannot be used with --checkpoint-dir")
+		}
+		cfg.ControlDisable = append(cfg.ControlDisable, "checkpoint")
+	}
 
 	warnDeprecatedNetFlags(fs, stderr)
 	return runConfig{
@@ -127,6 +137,7 @@ func parseRunArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr io.W
 		controlSocket:    ctrlSock,
 		controlTokenFile: strings.TrimSpace(flags.controlTokenFile),
 		linkSocket:       linkSocket,
+		nftables:         flags.nftables,
 	}, 0, false
 }
 
@@ -223,8 +234,10 @@ func runSubcommandWithPlugins(ctx context.Context, args []string, stdin io.Reade
 		return 1
 	}
 
-	var err error
-	sb, err = gvx.New(ctx, rc.cfg)
+	if rc.nftables {
+		nftables.EnableNFTables()
+	}
+	sb, err := gvx.New(ctx, rc.cfg)
 	if err != nil {
 		if rc.cfg.ControlListener != nil {
 			_ = rc.cfg.ControlListener.Close()

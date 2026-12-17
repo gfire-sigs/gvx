@@ -71,6 +71,8 @@ Control access enforces transport authentication and server-side capability enfo
 | `readonly` | `system.ping`, `sandbox.inspect`, `sandbox.stats`, `sandbox.events`, `fs.export`, `port.list`, `mount.list`, `proc.list`, `kernel.log` (excluding `kernel.log_clear`), and `net.policy.read`. |
 | `checkpoint-only` | `system.ping`, `sandbox.inspect`, `checkpoint.local`, and `checkpoint.stream`. |
 
+`rungvx run --nftables` removes `checkpoint.local` and `checkpoint.stream` from every profile. The server rejects both legacy and v2 checkpoint requests before pausing the guest.
+
 ### 2.3 Lockdown Compatibility Matrix
 
 Operations incompatible with active host containment fail with `LOCKDOWN_DENIED`.

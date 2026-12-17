@@ -12,7 +12,7 @@ The commands below pin `rancher/k3s:v1.31.4-k3s1` and Calico `v3.28.2` matching 
 
 | Argument | Purpose |
 | :--- | :--- |
-| `-e IPTABLES_MODE=legacy` | Selects legacy `iptables`, because the Sentry guest kernel omits `nftables`. |
+| `-e IPTABLES_MODE=legacy` | Selects legacy `iptables`. The experimental `--nftables` option does not guarantee `iptables-nft` compatibility. |
 | `-v k3s:/var/lib/rancher` | Stores cluster state, images, and container layers in `k3s.ext4` for `containerd`'s `overlayfs` snapshotter. |
 | `-p 127.0.0.1:6443:6443` | Exposes the Kubernetes API server on host loopback. |
 | `--write-kubeconfig` | Writes the cluster kubeconfig into a bind-mounted host directory for host `kubectl`. |
@@ -226,7 +226,7 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 
 | Limit | Practical Effect |
 | :--- | :--- |
-| `nftables` | Set `IPTABLES_MODE=legacy`; components requiring `iptables-nft` fail. |
+| `nftables` | Set `IPTABLES_MODE=legacy`. This recipe requires legacy `iptables`. |
 | Calico modes | Only VXLAN with legacy `iptables` is verified. eBPF and BIRD BGP are untested; Felix logs non-fatal XDP warnings. |
 | `NFLOG` | `-j NFLOG` rules are accepted and saved, while no listener receives logged packets. |
 | IPVS, eBPF, and kernel modules | Run `kube-proxy` in `iptables` mode; eBPF CNIs such as Cilium fail. |

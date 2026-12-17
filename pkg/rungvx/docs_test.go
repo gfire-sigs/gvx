@@ -453,7 +453,7 @@ func TestDocsNameEveryRunFlag(t *testing.T) {
 	}
 	// The defaults are those of parseRunArgsWithPlugins, so the set holds every flag of run.
 	fs := flag.NewFlagSet("rungvx", flag.ContinueOnError)
-	registerSandboxFlags(fs, flagDefaults{includeEntrypoint: true, includeCPUProfile: true})
+	registerSandboxFlags(fs, flagDefaults{forRun: true})
 	fs.VisitAll(func(f *flag.Flag) {
 		registered = append(registered, f.Name)
 	})
@@ -511,7 +511,7 @@ func comparableKind(typ reflect.Type) bool {
 func markersForFlag(name string) []string {
 	accepts := func(candidate string) bool {
 		fresh := flag.NewFlagSet("rungvx", flag.ContinueOnError)
-		registerSandboxFlags(fresh, flagDefaults{includeEntrypoint: true, includeCPUProfile: true})
+		registerSandboxFlags(fresh, flagDefaults{forRun: true})
 		f := fresh.Lookup(name)
 		return f != nil && f.Value.Set(candidate) == nil
 	}

@@ -226,6 +226,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-wg-conf FILE`, `-wg-config FILE`, `-isolate-lan`, `--nat-policy-file FILE`, `--net-tx-bps N`, `--net-rx-bps N` | Deprecated on `run` and `restore` (may be removed in a future release); use the corresponding `-net` options instead. |
 | `--privileged` | Enabled by default; turns on `--net-raw`, `--allow-packet-socket-write`, and `--allow-suid` (`=false` clears them). |
 | `--net-raw` | Permit guest raw sockets and legacy `iptables` (required by `dockerd` and `k3s`). |
+| `--nftables` | Enable experimental guest `nftables` on `run` only. Requires `--net-raw` and disables checkpoints (Section 4.8). |
 | `--allow-packet-socket-write` | Permit guest writes on `AF_PACKET` sockets (requires `--net-raw`). |
 | `--allow-suid` | Honor `setuid`/`setgid` bits on guest executables (`sudo`, `su`, `passwd`). |
 | `--host-ca-certs` | Inject host root CA certificates into the guest upper layer (Section 4.10). |
@@ -310,9 +311,13 @@ With `--auto-publish`, `rungvx` polls guest TCP listeners and `iptables` NAT `DN
 
 ### 4.8 Raw Sockets, Netfilter, and `conntrack`
 
-`--privileged` is enabled by default because its capabilities remain strictly inside the sandbox. The guest stack implements legacy `iptables` (`filter`, `nat`, `mangle`, `raw`; `nftables` is unavailable) plus `conntrack` netlink and `ipset` (`hash:*`, `bitmap:port`, `list:set`).
+`--privileged` enables raw sockets by default. The guest stack supports legacy `iptables` (`filter`, `nat`, `mangle`, `raw`), `conntrack` netlink, and `ipset` (`hash:*`, `bitmap:port`, `list:set`).
 
 Supported matches include `addrtype`, `comment`, `conntrack`, `icmp`, `icmp6`, `limit`, `mark`, `multiport`, `owner`, `physdev`, `recent`, `set`, `statistic`, `tcp`, and `udp`. Targets include `DNAT`, `LOG` (to `/dev/kmsg`), `NFLOG` (no-op), and `SET`; `conntrack` obeys `/proc/sys/net/netfilter/*` timeouts and `nf_conntrack_max` (default `262,144`).
+
+`rungvx run --nftables` lets a guest with `CAP_NET_ADMIN` configure packet filters with `nft`. The guest image must supply `nft`. This experimental option uses upstream Netstack and supports only a subset of Linux `nftables`. Guest rules cannot override the host NAT policy.
+
+`--privileged` alone does not enable `nftables`. With `--privileged=false`, pass `--net-raw` explicitly. `--nftables` conflicts with `-checkpoint-dir` and disables both local and streamed checkpoints because the bundle cannot preserve the rules.
 
 ### 4.9 Failures and Diagnostics
 
