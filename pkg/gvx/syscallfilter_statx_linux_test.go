@@ -155,3 +155,59 @@ func TestHostFilesystemRulesAllowTheStatxCalls(t *testing.T) {
 		})
 	}
 }
+
+func execSyscall(t *testing.T, compiled bpf.Program, nr int32, args [6]uint64) bool {
+	t.Helper()
+	data := linux.SeccompData{Nr: nr, Arch: testAuditArch(t), Args: args}
+	buf := make([]byte, data.SizeBytes())
+	data.MarshalUnsafe(buf)
+	ret, err := bpf.Exec[bpf.NativeEndian](compiled, buf)
+	if err != nil {
+		t.Fatalf("bpf.Exec: %v", err)
+	}
+	return linux.BPFAction(ret) == linux.SECCOMP_RET_ALLOW
+}
+
+// TestHostFilesystemRulesAllowTheFstatatFallback verifies the calls that
+// hostfs makes instead of statx on a kernel without it (Linux before 4.11):
+// fstatat on a pinned directory with AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT,
+// allowed only with mounted host directories and only when the kernel has no
+// statx, and fstat on a descriptor, which the base rules allow.
+func TestHostFilesystemRulesAllowTheFstatatFallback(t *testing.T) {
+	const (
+		pathFlags = uint64(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT)
+		atFDCWD   = ^uint64(0) - 99 // uint64(int64(AT_FDCWD)) == -100
+	)
+	saved := statxSupported
+	t.Cleanup(func() { statxSupported = saved })
+
+	for _, haveStatx := range []bool{false, true} {
+		statxSupported = func() bool { return haveStatx }
+		with := compileStatxFilter(t, true)
+		without := compileStatxFilter(t, false)
+		fstatat := func(prog bpf.Program, dirfd, flags uint64) bool {
+			return execSyscall(t, prog, unix.SYS_NEWFSTATAT, [6]uint64{dirfd, 0x1000, 0x2000, flags})
+		}
+
+		if got := fstatat(with, 3, pathFlags); got != !haveStatx {
+			t.Errorf("statx=%v hostDirs=true: fstatat(%#x) allow=%v, want %v", haveStatx, pathFlags, got, !haveStatx)
+		}
+		if fstatat(without, 3, pathFlags) {
+			t.Errorf("statx=%v hostDirs=false: fstatat(%#x) allowed", haveStatx, pathFlags)
+		}
+		for _, c := range []struct{ dirfd, flags uint64 }{
+			{atFDCWD, pathFlags},
+			{3, pathFlags | unix.AT_STATX_DONT_SYNC},
+			{3, unix.AT_EMPTY_PATH},
+		} {
+			if fstatat(with, c.dirfd, c.flags) {
+				t.Errorf("statx=%v hostDirs=true: fstatat(dirfd %#x, flags %#x) allowed", haveStatx, c.dirfd, c.flags)
+			}
+		}
+		for _, prog := range []bpf.Program{with, without} {
+			if !execSyscall(t, prog, unix.SYS_FSTAT, [6]uint64{3, 0x2000}) {
+				t.Errorf("statx=%v: fstat rejected", haveStatx)
+			}
+		}
+	}
+}

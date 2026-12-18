@@ -372,6 +372,16 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 			seccomp.AnyValue{},
 			seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW),
 		})
+		if !statxSupported() {
+			// hostfs stats entries with fstatat when the kernel has no
+			// statx (Linux before 4.11), with the flags it gives statx.
+			rules.Add(unix.SYS_NEWFSTATAT, seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT),
+			})
+		}
 		if runtime.GOOS == "android" || !openat2Supported() {
 			// hostfs falls back to single-component openat(O_NOFOLLOW|O_CLOEXEC)
 			// when openat2 is unavailable (e.g. Android or older Linux kernels).
@@ -609,6 +619,13 @@ func extensionSeccompRules(recvMsgFDs []int) seccomp.SyscallRules {
 	}
 	return rules
 }
+
+// statxSupported reports whether the host kernel implements statx(2).
+var statxSupported = sync.OnceValue(func() bool {
+	var st unix.Statx_t
+	err := unix.Statx(-1, "", 0, 0, &st)
+	return !errors.Is(err, unix.ENOSYS)
+})
 
 // openat2Supported reports whether the host kernel implements openat2(2).
 var openat2Supported = sync.OnceValue(func() bool {

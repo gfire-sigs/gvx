@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -75,12 +76,54 @@ func fstatCreatedInfo(fd int) (hostInfo, error) {
 	return statxInfo(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC)
 }
 
+// statxMissing records that the kernel has no statx, which Linux added in
+// 4.11, so that later calls go straight to fstatatInfo.
+var statxMissing atomic.Bool
+
+// statxInfo reads the metadata with statx, or with fstatat on a kernel without
+// statx.
 func statxInfo(dirfd int, name string, flags int) (hostInfo, error) {
-	var st unix.Statx_t
-	if err := retryEINTR(func() error { return unix.Statx(dirfd, name, flags, statxMask, &st) }); err != nil {
+	if !statxMissing.Load() {
+		var st unix.Statx_t
+		err := retryEINTR(func() error { return unix.Statx(dirfd, name, flags, statxMask, &st) })
+		if !errors.Is(err, unix.ENOSYS) {
+			if err != nil {
+				return hostInfo{}, err
+			}
+			return statxToHostInfo(&st), nil
+		}
+		statxMissing.Store(true)
+	}
+	return fstatatInfo(dirfd, name, flags)
+}
+
+// fstatatInfo is statxInfo for a kernel without statx. fstatat reports no
+// birth time, so the entry has no identity, and the volume keeps its records
+// by path.
+func fstatatInfo(dirfd int, name string, flags int) (hostInfo, error) {
+	var st unix.Stat_t
+	var err error
+	if useFstat, atFlags := fstatatCall(name, flags); useFstat {
+		err = retryEINTR(func() error { return unix.Fstat(dirfd, &st) })
+	} else {
+		err = retryEINTR(func() error { return unix.Fstatat(dirfd, name, &st, atFlags) })
+	}
+	if err != nil {
 		return hostInfo{}, err
 	}
-	return statxToHostInfo(&st), nil
+	return statToHostInfo(&st), nil
+}
+
+// fstatatCall picks the call that replaces statx(name, flags). A descriptor
+// takes fstat, which the base seccomp rules allow. A name takes fstatat with
+// the statx flags but without AT_STATX_DONT_SYNC and AT_STATX_FORCE_SYNC,
+// which fstatat rejects before Linux 4.11. embedderRules in pkg/gvx/syscallfilter_linux.go
+// allows those flags.
+func fstatatCall(name string, flags int) (useFstat bool, atFlags int) {
+	if flags&unix.AT_EMPTY_PATH != 0 && name == "" {
+		return true, 0
+	}
+	return false, flags &^ (unix.AT_STATX_DONT_SYNC | unix.AT_STATX_FORCE_SYNC)
 }
 
 // statxToHostInfo converts a statx result. The device number has the glibc
@@ -110,6 +153,28 @@ func statxToHostInfo(st *unix.Statx_t) hostInfo {
 		info.btime = time.Unix(st.Btime.Sec, int64(st.Btime.Nsec))
 	}
 	return info
+}
+
+// statToHostInfo converts a stat result. It has no birth time, so fidOK is
+// false and btime holds the change time, as in statxToHostInfo.
+func statToHostInfo(st *unix.Stat_t) hostInfo {
+	dev := uint64(st.Dev)
+	ctime := time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+	return hostInfo{
+		kind:   hostKindOfMode(st.Mode),
+		id:     hostID{dev: dev, ino: st.Ino},
+		fid:    fileKey{dev: dev, ino: st.Ino},
+		size:   st.Size,
+		blocks: st.Blocks,
+		nlink:  uint32(st.Nlink),
+		perm:   st.Mode & 0o7777,
+		uid:    st.Uid,
+		gid:    st.Gid,
+		atime:  time.Unix(int64(st.Atim.Sec), int64(st.Atim.Nsec)),
+		mtime:  time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec)),
+		ctime:  ctime,
+		btime:  ctime,
+	}
 }
 
 func (h *hostRoot) chmodAt(dir hostDirHandle, name string, mode uint32, openFD *os.File) error {
