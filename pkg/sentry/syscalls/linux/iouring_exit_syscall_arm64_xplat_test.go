@@ -12,26 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build windows
+//go:build arm64 && (linux || windows || darwin)
 
-package iouringfs
+package linux
 
-import (
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-)
+import "z.gfire.dev/gvx/pkg/sentry/arch"
 
-// Setup returns ENOSYS on Windows hosts so Linux guests fall back to epoll/poll.
-func Setup(_ uint32, _ *linux.IOUringParams) (int, error) {
-	return -1, linuxerr.ENOSYS
-}
-
-// Enter returns ENOSYS on Windows hosts.
-func Enter(_ int, _ uint32, _ uint32, _ uint32) (int, error) {
-	return -1, linuxerr.ENOSYS
-}
-
-// Register returns ENOSYS on Windows hosts.
-func Register(_ int, _ uint32, _ uintptr, _ uint32) error {
-	return linuxerr.ENOSYS
+func setTestExitSyscall(ac *arch.Context64) {
+	ac.Regs.Regs[8] = 93 // SYS_exit on arm64
+	ac.Regs.Regs[0] = 0
 }

@@ -34,6 +34,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sys"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
@@ -748,6 +749,7 @@ func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Du
 
 	s.mu.Lock()
 	if s.restoredKernel != nil {
+		iouring.Shutdown(s.restoredKernel.SupervisorContext(), s.restoredKernel)
 		if tk := s.restoredKernel.Timekeeper(); tk != nil {
 			tk.Destroy()
 		}

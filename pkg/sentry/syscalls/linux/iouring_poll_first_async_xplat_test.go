@@ -12,26 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
-
-package iouringfs
+package linux
 
 import (
-	"testing"
-
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"fmt"
 )
 
-func TestIOUringEnosysOnDarwin(t *testing.T) {
-	var params linux.IOUringParams
-	if _, err := Setup(16, &params); !linuxerr.Equals(linuxerr.ENOSYS, err) {
-		t.Fatalf("Setup err = %v, want ENOSYS", err)
-	}
-	if _, err := Enter(0, 1, 1, 0); !linuxerr.Equals(linuxerr.ENOSYS, err) {
-		t.Fatalf("Enter err = %v, want ENOSYS", err)
-	}
-	if err := Register(0, 0, 0, 0); !linuxerr.Equals(linuxerr.ENOSYS, err) {
-		t.Fatalf("Register err = %v, want ENOSYS", err)
+func wantRes(n int32) func(int32) error {
+	return func(res int32) error {
+		if res != n {
+			return fmt.Errorf("res = %d, want %d", res, n)
+		}
+		return nil
 	}
 }

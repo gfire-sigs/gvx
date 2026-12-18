@@ -12,26 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build windows
+//go:build arm64
 
-package iouringfs
+package gvx
 
-import (
-	"testing"
+import "z.gfire.dev/gvx/pkg/sentry/arch"
 
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+const (
+	ckptSysClose           = 57
+	ckptSysExecve          = 221
+	ckptSysIOUringRegister = 427
+	ckptSysGetpid          = 172
 )
 
-func TestIOUringEnosysOnWindows(t *testing.T) {
-	var params linux.IOUringParams
-	if _, err := Setup(16, &params); !linuxerr.Equals(linuxerr.ENOSYS, err) {
-		t.Fatalf("Setup err = %v, want ENOSYS", err)
-	}
-	if _, err := Enter(0, 1, 1, 0); !linuxerr.Equals(linuxerr.ENOSYS, err) {
-		t.Fatalf("Enter err = %v, want ENOSYS", err)
-	}
-	if err := Register(0, 0, 0, 0); !linuxerr.Equals(linuxerr.ENOSYS, err) {
-		t.Fatalf("Register err = %v, want ENOSYS", err)
+// ckptLoadSyscall loads sysno and args into ac as the arm64 svc #0 ABI does.
+func ckptLoadSyscall(ac *arch.Context64, sysno uintptr, args ...uintptr) {
+	ac.Regs.Regs[8] = uint64(sysno)
+	for i, a := range args {
+		ac.Regs.Regs[i] = uint64(a)
 	}
 }

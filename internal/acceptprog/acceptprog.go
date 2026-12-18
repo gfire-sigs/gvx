@@ -52,25 +52,26 @@ const (
 	// request that lists workspaces.
 	HerdrWorkspaceListWant = `{"id":"cli:workspace:list","result":{"type":"workspace_list","workspaces":[]}}` + "\n"
 
-	goStaticPackage    = "z.gfire.dev/gvx/internal/acceptprog/gostatic"
-	volTreePackage     = "z.gfire.dev/gvx/internal/acceptprog/voltree"
-	fsFeaturesPackage  = "z.gfire.dev/gvx/internal/acceptprog/fsfeatures"
-	compatProbePackage = "z.gfire.dev/gvx/internal/acceptprog/compatprobe"
-	microBenchPackage  = "z.gfire.dev/gvx/internal/acceptprog/microbench"
-	parityProbePackage = "z.gfire.dev/gvx/internal/acceptprog/parityprobe"
-	nodeProbePackage   = "z.gfire.dev/gvx/internal/acceptprog/nodeprobe"
-	membarrierPackage  = "z.gfire.dev/gvx/internal/acceptprog/membarrierprobe"
-	cpuMaxPackage      = "z.gfire.dev/gvx/internal/acceptprog/cpumaxprobe"
-	eintrPackage       = "z.gfire.dev/gvx/internal/acceptprog/eintrprobe"
-	codeWritePackage   = "z.gfire.dev/gvx/internal/acceptprog/codewrite"
-	cowProbePackage    = "z.gfire.dev/gvx/internal/acceptprog/cowprobe"
-	brkGrowPackage     = "z.gfire.dev/gvx/internal/acceptprog/brkgrow"
-	ptraceGSPackage    = "z.gfire.dev/gvx/internal/acceptprog/ptracegs"
-	regProbePackage    = "z.gfire.dev/gvx/internal/acceptprog/regprobe"
-	sigFramePackage    = "z.gfire.dev/gvx/internal/acceptprog/sigframeprobe"
-	forkProbePackage   = "z.gfire.dev/gvx/internal/acceptprog/forkprobe"
-	spareProbePackage  = "z.gfire.dev/gvx/internal/acceptprog/spareprobe"
-	herdrReleaseURL    = "https://github.com/herdrdev/herdr/releases/download/v0.9.5/"
+	goStaticPackage     = "z.gfire.dev/gvx/internal/acceptprog/gostatic"
+	volTreePackage      = "z.gfire.dev/gvx/internal/acceptprog/voltree"
+	fsFeaturesPackage   = "z.gfire.dev/gvx/internal/acceptprog/fsfeatures"
+	compatProbePackage  = "z.gfire.dev/gvx/internal/acceptprog/compatprobe"
+	microBenchPackage   = "z.gfire.dev/gvx/internal/acceptprog/microbench"
+	parityProbePackage  = "z.gfire.dev/gvx/internal/acceptprog/parityprobe"
+	nodeProbePackage    = "z.gfire.dev/gvx/internal/acceptprog/nodeprobe"
+	membarrierPackage   = "z.gfire.dev/gvx/internal/acceptprog/membarrierprobe"
+	cpuMaxPackage       = "z.gfire.dev/gvx/internal/acceptprog/cpumaxprobe"
+	eintrPackage        = "z.gfire.dev/gvx/internal/acceptprog/eintrprobe"
+	codeWritePackage    = "z.gfire.dev/gvx/internal/acceptprog/codewrite"
+	cowProbePackage     = "z.gfire.dev/gvx/internal/acceptprog/cowprobe"
+	brkGrowPackage      = "z.gfire.dev/gvx/internal/acceptprog/brkgrow"
+	ptraceGSPackage     = "z.gfire.dev/gvx/internal/acceptprog/ptracegs"
+	regProbePackage     = "z.gfire.dev/gvx/internal/acceptprog/regprobe"
+	sigFramePackage     = "z.gfire.dev/gvx/internal/acceptprog/sigframeprobe"
+	forkProbePackage    = "z.gfire.dev/gvx/internal/acceptprog/forkprobe"
+	spareProbePackage   = "z.gfire.dev/gvx/internal/acceptprog/spareprobe"
+	ioUringProbePackage = "z.gfire.dev/gvx/internal/acceptprog/iouringprobe"
+	herdrReleaseURL     = "https://github.com/herdrdev/herdr/releases/download/v0.9.5/"
 )
 
 // herdrAssets maps a Linux architecture to the herdr v0.9.5 release file and
@@ -246,6 +247,14 @@ func BuildMembarrierProbe(tb testing.TB, goarch string) string {
 func BuildEINTRProbe(tb testing.TB, goarch string) string {
 	tb.Helper()
 	return buildStaticGuest(tb, eintrPackage, "eintrprobe", goarch, 0)
+}
+
+// BuildIOUringProbe compiles the guest iouringprobe, which exercises the Linux
+// io_uring ABI via raw syscalls, for the Linux architecture goarch and returns
+// the path of the static ET_EXEC executable.
+func BuildIOUringProbe(tb testing.TB, goarch string) string {
+	tb.Helper()
+	return buildStaticGuest(tb, ioUringProbePackage, "iouringprobe", goarch, 0)
 }
 
 // BuildPtraceGS compiles the guest ptracegs, which changes the GS base of a
