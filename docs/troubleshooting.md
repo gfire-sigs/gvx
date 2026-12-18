@@ -118,7 +118,7 @@ See [`recipes/kubernetes.md`](recipes/kubernetes.md) for the single-node, two-no
 
 | Symptom | Cause | Remedy | Source |
 | :--- | :--- | :--- | :--- |
-| `k3s` fails at startup with `nftables` or `iptables-nft` errors | The guest uses legacy `iptables` by default. Experimental `nftables` support is incomplete. | Pass `-e IPTABLES_MODE=legacy` to `rungvx run`. | `pkg/sentry/socket/netfilter` |
+| `k3s` fails at startup with `nftables` or `iptables-nft` errors | The guest user-space kernel implements legacy `iptables` only. | Pass `-e IPTABLES_MODE=legacy` to `rungvx run`. | `pkg/sentry/socket/netfilter` |
 | Node stays `NotReady` or `kubectl get nodes` times out | The server is still initializing (30 to 120 s), or `KUBECONFIG` is stale. | Wait for `k3s is up and running`, confirm `-p 127.0.0.1:6443:6443`, and export `KUBECONFIG`. | None |
 | `calico-node` stays `CrashLoopBackOff` | `/` was not marked shared (`mount --make-rshared /`), or Felix used `nftables` or wrong CIDR. | Run `mount --make-rshared /` at startup, and set `CALICO_IPV4POOL_CIDR=10.42.0.0/16` plus `FELIX_IPTABLESBACKEND=Legacy`. | `pkg/sentry/vfs/propagation.go` |
 | `kubectl` logs `Skipping network policy controller start` | Legacy iptables or `ipset` support was turned off (`--net-raw=false`). | Keep default `--privileged` (enables `--net-raw`) and `-e IPTABLES_MODE=legacy`. | `pkg/gvx/netstack.go` (`stackOptions`), `pkg/rungvx/run.go` (`resolvePrivileges`) |

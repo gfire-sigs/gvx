@@ -1136,7 +1136,6 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/oci"}, "github.com/cespare/xxhash/*", "layer cache computes xxhash digests for content addressing"},
 	{[]string{"pkg/oci"}, "golang.org/x/sys/*", "Windows and Darwin layer caches open files with POSIX rename semantics"},
 	{[]string{"pkg/rungvx"}, "pkg/gvx/tuning", "CLI tune flags read and print the leaf tunable registry"},
-	{[]string{"pkg/rungvx"}, "pkg/tcpip/nftables", "CLI opts into nftables process-wide before calling gvx.New"},
 	{[]string{"pkg/netbackend"}, "pkg/gvx/tuning", "leaf tunable registry supplies NAT, DNS, and forwarder defaults"},
 
 	// pkg/tcpip/link/vxlan: the bound on transmit nesting.

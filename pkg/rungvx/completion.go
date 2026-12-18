@@ -163,7 +163,7 @@ _rungvx_completions() {
                     ;;
             esac
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "-i -t -w --workdir -workspace -v --volume --mount --rootfs-volume -p -P --auto-publish --auto-publish-addr --dynamic-ports --dynamic-ports-addr --unix-forward -e --env-file -u --user --umask -m --memory --cpus --pids-limit --net --nftables --net-tx-bps --net-rx-bps --nat-policy-file --backend --cpu-profile --platform --pull --keep-blobs --entrypoint --rm -cache-dir -volume-dir -S --control-socket --control --control-policy --control-disable --control-token-file --allow-volume-attach --allow-bind-attach --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "-i -t -w --workdir -workspace -v --volume --mount --rootfs-volume -p -P --auto-publish --auto-publish-addr --dynamic-ports --dynamic-ports-addr --unix-forward -e --env-file -u --user --umask -m --memory --cpus --pids-limit --net --net-tx-bps --net-rx-bps --nat-policy-file --backend --cpu-profile --platform --pull --keep-blobs --entrypoint --rm -cache-dir -volume-dir -S --control-socket --control --control-policy --control-disable --control-token-file --allow-volume-attach --allow-bind-attach --help" -- "${cur}") )
                 return 0
             fi
             ;;
@@ -353,7 +353,6 @@ _rungv() {
                 '--allow-volume-attach[Allow POSIX SCM_RIGHTS volume attachment under lockdown]' \
                 '--allow-bind-attach[Allow hostfs bind attachment under lockdown (skips Linux Landlock for all binds)]' \
                 '--net[Network mode]:mode:(nat wg none link)' \
-                '--nftables[Enable experimental guest nftables]' \
                 '--net-tx-bps[Limit NAT traffic from guest to host]:bps:' \
                 '--net-rx-bps[Limit NAT traffic from host to guest]:bps:' \
                 '--nat-policy-file[Read host NAT firewall policy]:file:_files' \
@@ -486,7 +485,6 @@ complete -c rungvx -n "__fish_seen_subcommand_from net-policy; and __fish_seen_s
 complete -c rungvx -n "__fish_seen_subcommand_from mount; and not __fish_seen_subcommand_from ls list add remount rm remove serve" -a "ls add remount rm serve"
 complete -c rungvx -n "__fish_seen_subcommand_from sandbox; and not __fish_seen_subcommand_from inspect" -a "inspect"
 complete -c rungvx -n "__fish_seen_subcommand_from completion" -a "bash zsh fish powershell"
-complete -c rungvx -n "__fish_seen_subcommand_from run" -l nftables -d "Enable experimental guest nftables"
 complete -c rungvx -n "__fish_seen_subcommand_from run restore resume update" -l net-tx-bps -r -d "Limit NAT traffic from guest to host"
 complete -c rungvx -n "__fish_seen_subcommand_from run restore resume update" -l net-rx-bps -r -d "Limit NAT traffic from host to guest"
 complete -c rungvx -n "__fish_seen_subcommand_from run restore resume" -l nat-policy-file -rF -d "Read host NAT firewall policy"
@@ -511,7 +509,6 @@ Register-ArgumentCompleter -Native -CommandName rungvx -ScriptBlock {
     if ($sub -in @('run','restore','resume','update') -and $wordToComplete -like '-*') {
         $flags = @('--net-tx-bps','--net-rx-bps')
         if ($sub -ne 'update') { $flags += '--nat-policy-file'; $flags += '-cache-dir'; $flags += '-volume-dir' }
-        if ($sub -eq 'run') { $flags += '--nftables' }
         $flags | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
             [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_)
         }

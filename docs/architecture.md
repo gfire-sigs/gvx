@@ -185,7 +185,7 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `tools/shiminterop` | Isolated containerd `2.1.5` SDK interoperability tests. | None | Root runtime, `cmd/*`, `internal/*` |
 | `tools/gostateify` | Reflection-free `pkg/state` generator and drift checker. | `golang.org/x/tools/*` | Production `pkg/*`, `cmd/*`, `internal/*` |
 | `cmd/rungvx` | Thin pure-Go CLI entrypoint. | `pkg/rungvx` | `pkg/gvx/*`, `pkg/sentry/*`, `ext/*`, `WinHvPlatform.dll` |
-| `pkg/rungvx` | CLI subcommands and `CLIPlugin` runner. | `pkg/gvx`, `pkg/gvx/control`, `pkg/gvx/tuning`, `pkg/oci`, `pkg/tcpip/nftables` (CLI opt-in only), `gopkg.in/yaml.v3` | `pkg/sentry/*`, `pkg/gvx/exttest`, `pkg/hostlockdown/*`, `cmd/*`, `ext/*` |
+| `pkg/rungvx` | CLI subcommands and `CLIPlugin` runner. | `pkg/gvx`, `pkg/gvx/control`, `pkg/gvx/tuning`, `pkg/oci`, `gopkg.in/yaml.v3` | `pkg/sentry/*`, `pkg/gvx/exttest`, `pkg/hostlockdown/*`, `cmd/*`, `ext/*` |
 | `ext/` | Optional compile-time extension submodule. | `ext/*`, `pkg/gvx`, `pkg/gvx/shm`, `pkg/rungvx`, `pkg/fd`, `golang.org/x/sys/unix`, VFS/sysfs SPI | `internal/*`, `pkg/hostlockdown/*`, `pkg/netbackend/*`, `pkg/sentry/kernel`, `pkg/sentry/platform/*`, `cmd/*` |
 | `ext/extensions/gpu/virtgpu` | DRM render-node driver for virtio-gpu in the Sentry. | `gpuproto`, `pkg/gvx/shm`, `pkg/sentry/{vfs,memmap,fsutil,arch,fsimpl/sys}`, `kernel.FDTable` | `internal/*`, `pkg/gvx`, `pkg/rungvx/*`, `pkg/hostlockdown/*`, `pkg/netbackend/*`, prod `pkg/sentry/platform/*` |
 | `pkg/gvx` | Orchestrates OCI, mounts, networking, lockdown, Sentry, and C/R. | `pkg/gvx/{control,shm,tuning,hostcerts}`, `pkg/oci`, `pkg/netbackend`, `pkg/hostlockdown`, `pkg/sentry/*`, `pkg/fd`, `pkg/state`, `pkg/tcpip/*` | `cmd/*`, `ext/*`, `pkg/rungvx/*`, `pkg/gvx/exttest`, `internal/gvxshim/*` |
@@ -524,8 +524,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
 | Capability probes, `cachedHostTHP`, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `extLockdownDevices`, `hostDevDirFD`, `nvproxy.hostDevDirFDPlusOne`, `nvproxy.cachedHostProbe`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), pinned `/dev` descriptor for extension device grants, or `CapDebug` logging. |
 | `io_uring` test hooks (`test*Hook` `atomic.Pointer` variables) and `quiesceMaxPasses` (`atomic.Int32`) | `pkg/sentry/iouring` | Only package tests set them; production code leaves each hook nil and the pass bound at 16. They hold no guest-visible state. |
-| `nftables.EnableNFTables` | `pkg/tcpip/nftables` | Only `rungvx run --nftables` enables this one-way switch. The CLI runs one sandbox per process. Each guest network namespace owns its rules. |
-| Unused `runsc`-only globals (`seccheck.Global`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
+| Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
 | Per-Sandbox Owned State | Owning Key |
 | :--- | :--- |
