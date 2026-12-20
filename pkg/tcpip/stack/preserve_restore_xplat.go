@@ -91,7 +91,7 @@ func isVirtualPreservedNIC(n *nic) bool {
 }
 
 func isPreservableNIC(n *nic) bool {
-	return isVirtualPreservedNIC(n) || (n != nil && n.IsLoopback())
+	return isVirtualPreservedNIC(n) || (n != nil && n.NetworkLinkEndpoint != nil && n.IsLoopback() && n.NetworkLinkEndpoint.Capabilities()&CapabilitySaveRestore != 0)
 }
 
 // +checklocks:s.mu

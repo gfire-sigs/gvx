@@ -432,7 +432,7 @@ func (c *CompiledNATPolicy) allows(flow *NATPolicyFlow) bool {
 	}
 }
 
-func (d *natPolicyDirection) allows(flow *NATPolicyFlow, guest, remote netip.Addr) bool {
+func (d *natPolicyDirection) match(flow *NATPolicyFlow, guest, remote netip.Addr) (allow, matched bool) {
 	remoteKnown, guestKnown := remote.IsValid(), guest.IsValid()
 	protocolKnown := flow.Protocol != 0
 	noServicePort := protocolKnown && !natPolicyPortProtocol(flow.Protocol)
@@ -450,11 +450,32 @@ func (d *natPolicyDirection) allows(flow *NATPolicyFlow, guest, remote netip.Add
 		// An unknown selector can change the decision only after all known selectors match.
 		if (remoteRequired && !remoteKnown) || (guestRequired && !guestKnown) ||
 			(protocolRequired && !protocolKnown) || (portRequired && (!protocolKnown || !flow.PortKnown)) {
-			return false
+			return false, true
 		}
-		return r.allow
+		return r.allow, true
 	}
-	return d.defaultAllow
+	return d.defaultAllow, false
+}
+
+func (d *natPolicyDirection) allows(flow *NATPolicyFlow, guest, remote netip.Addr) bool {
+	allow, _ := d.match(flow, guest, remote)
+	return allow
+}
+
+func (c *CompiledNATPolicy) allowsDNSStub(actual, virtual *NATPolicyFlow) bool {
+	if c == nil {
+		return true
+	}
+	if c.config == nil {
+		return false
+	}
+	if actual.Direction != NATPolicyEgress || virtual.Direction != NATPolicyEgress {
+		return false
+	}
+	if allow, matched := c.egress.match(actual, natPolicyAddr(actual.Guest), natPolicyAddr(actual.Remote)); matched {
+		return allow
+	}
+	return c.egress.allows(virtual, natPolicyAddr(virtual.Guest), natPolicyAddr(virtual.Remote))
 }
 
 // NATPolicy owns one live firewall. A nil controller admits all flows.
@@ -467,9 +488,10 @@ type NATPolicy struct {
 }
 
 type natPolicyRelation struct {
-	first      NATPolicyFlow
-	additional []NATPolicyFlow
-	cancel     context.CancelCauseFunc
+	first        NATPolicyFlow
+	additional   []NATPolicyFlow
+	stubFallback *NATPolicyFlow
+	cancel       context.CancelCauseFunc
 }
 
 var closedNATPolicy CompiledNATPolicy
@@ -540,6 +562,40 @@ func allowsNATControlTCPDial(listener, target netip.AddrPort) bool {
 	return addr != control
 }
 
+// AllowsDNSStub evaluates a DNS stub flow against one snapshot. An explicit
+// rule matching actual wins; otherwise it evaluates virtual (10.0.2.3:53).
+func (p *NATPolicy) AllowsDNSStub(actual, virtual NATPolicyFlow) bool {
+	return p == nil || p.current.Load().allowsDNSStub(&actual, &virtual)
+}
+
+// TrackDNSStub authorizes a DNS stub flow (and any additional relations such
+// as an upstream dial) under one snapshot and tracks them for live replacement
+// revocation using the same explicit-then-virtual rule.
+func (p *NATPolicy) TrackDNSStub(ctx context.Context, actual, virtual NATPolicyFlow, additional ...NATPolicyFlow) (_ context.Context, release func(), ok bool) {
+	if p == nil {
+		return ctx, func() {}, true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := p.current.Load()
+	if ctx.Err() != nil || !c.allowsDNSStub(&actual, &virtual) || (len(additional) > 0 && !c.allowsAll(additional)) {
+		return ctx, nil, false
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	fb := virtual
+	relation := &natPolicyRelation{first: actual, additional: slices.Clone(additional), stubFallback: &fb, cancel: cancel}
+	if p.tracked == nil {
+		p.tracked = make(map[*natPolicyRelation]struct{})
+	}
+	p.tracked[relation] = struct{}{}
+	return ctx, func() {
+		p.mu.Lock()
+		delete(p.tracked, relation)
+		p.mu.Unlock()
+		cancel(nil)
+	}, true
+}
+
 // Track authorizes every relation under one snapshot and returns a revocable context.
 // Call release when the flow ends. Track registers flows even before policy activation.
 func (p *NATPolicy) Track(ctx context.Context, flows ...NATPolicyFlow) (_ context.Context, release func(), ok bool) {
@@ -592,7 +648,13 @@ func (p *NATPolicy) Replace(compiled *CompiledNATPolicy) error {
 		return errNATPolicyClosed
 	}
 	for relation := range p.tracked {
-		if !compiled.allows(&relation.first) || !compiled.allowsAll(relation.additional) {
+		var ok bool
+		if relation.stubFallback != nil {
+			ok = compiled.allowsDNSStub(&relation.first, relation.stubFallback) && compiled.allowsAll(relation.additional)
+		} else {
+			ok = compiled.allows(&relation.first) && compiled.allowsAll(relation.additional)
+		}
+		if !ok {
 			delete(p.tracked, relation)
 			relation.cancel(ErrNATPolicyRevoked)
 		}

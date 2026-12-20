@@ -372,6 +372,7 @@ type sandboxFlagValues struct {
 	controlPolicy          string
 	controlDisable         multiStringFlag
 	controlTokenFile       string
+	dnsStubs               multiStringFlag
 	dynamicPorts           bool
 	dynamicPortAddrs       multiStringFlag
 	allowVolumeAttach      bool
@@ -418,6 +419,7 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 	fs.StringVar(&f.wgConf, "wg-conf", "", "Deprecated (may be removed in a future release; use -net=wg,conf=FILE): path to WireGuard INI configuration file")
 	fs.StringVar(&f.wgConfigAlias, "wg-config", "", "Deprecated alias for -wg-conf (may be removed in a future release; use -net=wg,conf=FILE)")
 	f.hostDNS = addHostDNSFlag(fs)
+	fs.Var(&f.dnsStubs, "dns-stub", "Extra in-guest IPv4 DNS stub listener (IP[:PORT], default port 53, repeatable or comma-separated; NAT mode on run and restore)")
 	fs.BoolVar(&f.publishAll, "P", false, "Publish every port that the image exposes to a free port of 127.0.0.1")
 	fs.BoolVar(&f.autoPublish, "auto-publish", false, "Automatically publish guest TCP listeners and iptables NAT DNAT ports on host 127.0.0.1 (or --auto-publish-addr)")
 	fs.StringVar(&f.autoPublishAddr, "auto-publish-addr", "", "Host IP literal for --auto-publish (defaults to 127.0.0.1; e.g. 0.0.0.0 or a LAN IP)")
@@ -654,6 +656,10 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 	if _, err := gvx.ParseHostDNSServers(*f.hostDNS); err != nil {
 		return gvx.Config{}, false, "", fmt.Errorf("--host-dns: %w", err)
 	}
+	dnsStubs, err := gvx.ParseDNSStubAddrs(f.dnsStubs)
+	if err != nil {
+		return gvx.Config{}, false, "", fmt.Errorf("--dns-stub: %w", err)
+	}
 	portForwards, err := f.buildPortForwards(tuned)
 	if err != nil {
 		return gvx.Config{}, false, "", err
@@ -683,6 +689,9 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		return gvx.Config{}, false, "", err
 	}
 	netMode := netSpec.mode
+	if len(f.dnsStubs) > 0 && netMode != "" && netMode != gvx.NetModeNAT {
+		return gvx.Config{}, false, "", fmt.Errorf("--dns-stub requires -net=nat")
+	}
 	legacyNATPolicy := flagVisited(fs, "nat-policy-file")
 	if netSpec.natPolicyFile != "" && legacyNATPolicy {
 		return gvx.Config{}, false, "", fmt.Errorf("--nat-policy-file cannot be combined with -net=nat,policy=...")
@@ -817,6 +826,7 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		NetworkPolicy:          networkPolicy,
 		IsolateLAN:             isolateLAN,
 		HostDNSServers:         *f.hostDNS,
+		DNSStubAddrs:           dnsStubs,
 		NetRaw:                 priv.netRaw,
 		AllowPacketSocketWrite: priv.packetWrite,
 		AllowSUID:              priv.allowSUID,

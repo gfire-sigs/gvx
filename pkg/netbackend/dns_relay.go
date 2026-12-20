@@ -239,7 +239,7 @@ func (w *WireGuardEndpoint) dnsSemaphore() chan struct{} {
 	return w.dnsSem
 }
 
-func (nf *NATForwarder) serveUDPDNS(ctx context.Context, conn net.Conn, flow NATPolicyFlow) {
+func (nf *NATForwarder) serveUDPDNS(ctx context.Context, conn net.Conn, actual, virtual NATPolicyFlow) {
 	timeout := nf.dnsTimeout()
 	stop := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
@@ -273,7 +273,8 @@ func (nf *NATForwarder) serveUDPDNS(ctx context.Context, conn net.Conn, flow NAT
 				connWG.Done()
 			}()
 			relay := nf.dnsRelay()
-			relay.virtual = flow
+			relay.actual = actual
+			relay.virtual = virtual
 			reply := relay.reply(ctx, pkt, false)
 			defer reply.release()
 			replyCtx := reply.writeContext(ctx)
@@ -292,10 +293,10 @@ func (nf *NATForwarder) serveUDPDNS(ctx context.Context, conn net.Conn, flow NAT
 	}
 }
 
-func (nf *NATForwarder) serveTCPDNS(ctx context.Context, conn net.Conn, flow NATPolicyFlow) {
+func (nf *NATForwarder) serveTCPDNS(ctx context.Context, conn net.Conn, actual, virtual NATPolicyFlow) {
 	timeout := nf.dnsTimeout()
 	serveTCPDNSConn(ctx, conn, timeout, nf.cfg.Bandwidth, func(ctx context.Context, req []byte) dnsReply {
-		return nf.queryDNS(ctx, req, true, flow)
+		return nf.queryDNS(ctx, req, true, actual, virtual)
 	})
 }
 
@@ -426,6 +427,7 @@ type dnsRelay struct {
 	bandwidth       *BandwidthShaper
 	policy          *NATPolicy
 	controlTCPAddr  netip.AddrPort
+	actual          NATPolicyFlow
 	virtual         NATPolicyFlow
 }
 
@@ -503,7 +505,8 @@ func (nf *NATForwarder) handleTCPDNSQuery(ctx context.Context, req []byte) []byt
 }
 
 func (nf *NATForwarder) answerDNSQuery(ctx context.Context, req []byte, viaTCP bool) []byte {
-	reply := nf.queryDNS(ctx, req, viaTCP, virtualDNSFlow(viaTCP))
+	flow := virtualDNSFlow(viaTCP)
+	reply := nf.queryDNS(ctx, req, viaTCP, flow, flow)
 	defer reply.release()
 	if reply.upstreamCtx != nil && reply.upstreamCtx.Err() != nil {
 		return nil
@@ -522,7 +525,7 @@ func virtualDNSFlow(viaTCP bool) NATPolicyFlow {
 	}
 }
 
-func (nf *NATForwarder) queryDNS(ctx context.Context, req []byte, viaTCP bool, flow NATPolicyFlow) dnsReply {
+func (nf *NATForwarder) queryDNS(ctx context.Context, req []byte, viaTCP bool, actual, virtual NATPolicyFlow) dnsReply {
 	sem := nf.dnsSemaphore()
 	select {
 	case sem <- struct{}{}:
@@ -531,7 +534,8 @@ func (nf *NATForwarder) queryDNS(ctx context.Context, req []byte, viaTCP bool, f
 		return dnsReply{}
 	}
 	relay := nf.dnsRelay()
-	relay.virtual = flow
+	relay.actual = actual
+	relay.virtual = virtual
 	return relay.reply(ctx, req, viaTCP)
 }
 
@@ -565,8 +569,15 @@ func (r dnsRelay) answerQuery(ctx context.Context, req []byte, viaTCP bool) []by
 	return reply.wire
 }
 
+func (r dnsRelay) allowsFlow() bool {
+	if r.actual.Remote.IsValid() {
+		return r.policy.AllowsDNSStub(r.actual, r.virtual)
+	}
+	return r.policy.Allows(r.virtual)
+}
+
 func (r dnsRelay) reply(ctx context.Context, req []byte, viaTCP bool) (reply dnsReply) {
-	if ctx.Err() != nil || !r.policy.Allows(r.virtual) {
+	if ctx.Err() != nil || !r.allowsFlow() {
 		return dnsReply{}
 	}
 	// Charge the guest leg only when no upstream send accounted for the request.
@@ -818,7 +829,11 @@ func (r dnsRelay) queryUpstream(ctx context.Context, dial func(context.Context, 
 			upstream := r.virtual
 			upstream.Remote, upstream.Port, upstream.Protocol = target.Addr(), target.Port(), uint8(proto)
 			var allowed bool
-			ctx, reply.finish, allowed = r.policy.Track(ctx, r.virtual, upstream)
+			if r.actual.Remote.IsValid() {
+				ctx, reply.finish, allowed = r.policy.TrackDNSStub(ctx, r.actual, r.virtual, upstream)
+			} else {
+				ctx, reply.finish, allowed = r.policy.Track(ctx, r.virtual, upstream)
+			}
 			if !allowed {
 				return dnsReply{}, dnsmessage.Header{}, errNATOutboundDenied
 			}

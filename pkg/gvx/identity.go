@@ -235,7 +235,9 @@ func (s *Sandbox) hostname() string {
 
 // hostsWithEntries returns hosts with a line for the guest hostname and a line
 // for host.docker.internal, unless a line already names them. It keeps every
-// existing line. Names compare case-insensitively, as the resolver does.
+// existing line. Names compare case-insensitively, as the resolver does; when
+// adding a mixed-case hostname, it appends the lowercase alias on the same line
+// for case-sensitive readers such as musl.
 func hostsWithEntries(hosts []byte, hostname string) []byte {
 	named := map[string]bool{}
 	for _, line := range strings.Split(string(hosts), "\n") {
@@ -251,8 +253,13 @@ func hostsWithEntries(hosts []byte, hostname string) []byte {
 	if out != "" && !strings.HasSuffix(out, "\n") {
 		out += "\n"
 	}
-	if !named[strings.ToLower(hostname)] {
-		out += netbackend.DefaultGuestIPv4 + "\t" + hostname + "\n"
+	lower := strings.ToLower(hostname)
+	if !named[lower] {
+		if lower != hostname {
+			out += netbackend.DefaultGuestIPv4 + "\t" + hostname + " " + lower + "\n"
+		} else {
+			out += netbackend.DefaultGuestIPv4 + "\t" + hostname + "\n"
+		}
 	}
 	if !named["host.docker.internal"] {
 		out += netbackend.HostGatewayIPv4 + "\thost.docker.internal\n"

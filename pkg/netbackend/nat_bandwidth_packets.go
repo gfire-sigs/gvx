@@ -115,12 +115,18 @@ func (g *natPacketEpoch) enqueue(dir BandwidthDirection, pkt *stack.PacketBuffer
 	ctx := g.ctx
 	var untrack func()
 	var flow NATPolicyFlow
+	var stubActual, stubVirtual NATPolicyFlow
+	var isDNSStub bool
 	if policy != nil {
 		var ok bool
 		flow, ok = g.link.packetFlow(pkt, dir)
 		if ok {
 			// Track even before activation so the first policy can revoke queued work.
-			ctx, untrack, ok = policy.Track(ctx, flow)
+			if stubActual, stubVirtual, isDNSStub = g.link.dnsStubFlows(flow, dir); isDNSStub {
+				ctx, untrack, ok = policy.TrackDNSStub(ctx, stubActual, stubVirtual)
+			} else {
+				ctx, untrack, ok = policy.Track(ctx, flow)
+			}
 		}
 		if !ok {
 			if release != nil {
@@ -134,7 +140,15 @@ func (g *natPacketEpoch) enqueue(dir BandwidthDirection, pkt *stack.PacketBuffer
 		var handedOff bool
 		g.Run(func() {
 			// Test cancellation last so a later allow cannot revive this packet.
-			if policy == nil || (policy.Allows(flow) && ctx.Err() == nil) {
+			allowed := policy == nil
+			if !allowed && ctx.Err() == nil {
+				if isDNSStub {
+					allowed = policy.AllowsDNSStub(stubActual, stubVirtual)
+				} else {
+					allowed = policy.Allows(flow)
+				}
+			}
+			if allowed {
 				deliver(pkt)
 				handedOff = true
 			}
@@ -172,13 +186,35 @@ func (l *natBandwidthLink) packetFlow(pkt *stack.PacketBuffer, dir BandwidthDire
 	return flow, true
 }
 
+func (l *natBandwidthLink) dnsStubFlows(flow NATPolicyFlow, dir BandwidthDirection) (actual, virtual NATPolicyFlow, ok bool) {
+	if dir != BandwidthTX || !flow.PortKnown {
+		return NATPolicyFlow{}, NATPolicyFlow{}, false
+	}
+	switch tcpip.TransportProtocolNumber(flow.Protocol) {
+	case header.TCPProtocolNumber, header.UDPProtocolNumber:
+		if !l.nf.isDNSAddr(flow.Remote, flow.Port) {
+			return NATPolicyFlow{}, NATPolicyFlow{}, false
+		}
+		actual, virtual = dnsPolicyFlows(flow.Guest, flow.Remote, flow.Port, flow.Protocol)
+		return actual, virtual, true
+	default:
+		return NATPolicyFlow{}, NATPolicyFlow{}, false
+	}
+}
+
 func (l *natBandwidthLink) allowsPacket(pkt *stack.PacketBuffer, dir BandwidthDirection) bool {
 	policy := l.nf.cfg.Policy
 	if policy == nil {
 		return true
 	}
 	flow, ok := l.packetFlow(pkt, dir)
-	return ok && policy.Allows(flow)
+	if !ok {
+		return false
+	}
+	if actual, virtual, isStub := l.dnsStubFlows(flow, dir); isStub {
+		return policy.AllowsDNSStub(actual, virtual)
+	}
+	return policy.Allows(flow)
 }
 
 func (l *natBandwidthLink) packetOnly(pkt *stack.PacketBuffer) bool {
@@ -266,15 +302,27 @@ func (l *natBandwidthLink) writeOne(pkt *stack.PacketBuffer) {
 	_, _ = l.LinkEndpoint.WritePackets(one)
 }
 
+func (nf *NATForwarder) newNATBandwidthLink(base stack.LinkEndpoint) *natBandwidthLink {
+	link := &natBandwidthLink{
+		LinkEndpoint: base,
+		ctx:          nf.ctx,
+		paused:       nf.paused,
+		shaper:       nf.cfg.Bandwidth,
+		relay:        &nf.relayOwner,
+		nf:           nf,
+	}
+	if !nf.paused.Load() {
+		link.start()
+	}
+	return link
+}
+
 func (nf *NATForwarder) hostLink(ep stack.LinkEndpoint) stack.LinkEndpoint {
 	base := pausableLink{ep, nf.paused}
 	if nf.cfg.Bandwidth == nil && nf.cfg.Policy == nil {
 		return base
 	}
-	link := &natBandwidthLink{LinkEndpoint: base, ctx: nf.ctx, paused: nf.paused, shaper: nf.cfg.Bandwidth, relay: &nf.relayOwner, nf: nf}
-	if !nf.paused.Load() {
-		link.start()
-	}
+	link := nf.newNATBandwidthLink(base)
 	if old := nf.packetLink.Swap(link); old != nil {
 		old.stop(true)
 	}
