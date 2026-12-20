@@ -55,6 +55,11 @@ type StackOptions struct {
 
 	// PacketSocketWrite lets the guest send packets on AF_PACKET sockets.
 	PacketSocketWrite bool
+
+	// MemoryBytes is the memory limit of the sandbox in bytes. When non-zero,
+	// the maximum TCP receive buffer size scales to MemoryBytes/128, clamped
+	// between tcp.MaxBufferSize (4 MiB) and the stack default (32 MiB).
+	MemoryBytes uint64
 }
 
 // newStack creates an empty guest network stack with the protocols and the
@@ -92,6 +97,18 @@ func newStack(opts StackOptions) (*stack.Stack, error) {
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
 		s.Close()
 		return nil, fmt.Errorf("netbackend: enable TCP receive buffer tuning: %s", err)
+	}
+	if opts.MemoryBytes > 0 {
+		var recvBuf tcpip.TCPReceiveBufferSizeRangeOption
+		if err := s.TransportProtocolOption(tcp.ProtocolNumber, &recvBuf); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("netbackend: read TCP receive buffer size range: %s", err)
+		}
+		recvBuf.Max = int(min(max(opts.MemoryBytes/128, tcp.MaxBufferSize), uint64(recvBuf.Max)))
+		if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &recvBuf); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("netbackend: set TCP receive buffer size range: %s", err)
+		}
 	}
 	ttl := tcpip.DefaultTTLOption(defaultTTL)
 	for _, proto := range []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber, ipv6.ProtocolNumber} {

@@ -271,7 +271,7 @@ func (n *neighborCache) handleConfirmation(addr netip.Addr, linkAddr tcpip.LinkA
 	n.mu.RUnlock()
 	if ok {
 		entry.mu.Lock()
-		entry.handleConfirmationLocked(linkAddr, flags)
+		entry.handleOverrideConfirmationLocked(linkAddr, flags)
 		entry.mu.Unlock()
 	} else {
 		// The confirmation SHOULD be silently discarded if the recipient did not

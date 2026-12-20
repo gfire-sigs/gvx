@@ -2,9 +2,85 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.41.10052026121400] - 2026-12-17
+
+This patch release syncs upstream gVisor from `release-20261207.4` (`be2bd80cce`) to `release-20261214.0` (`6ef94a75066d`, 27 upstream commits) and ports memory-proportional TCP receive buffer clamping to `gvx` netstack initialization. Because upstream `gofer`/`nvproxy` state schemas and `guestNetnsCreator` gained saved fields, checkpoints from earlier `v0.41.x` releases are not load-compatible with this release.
+
+### Upstream gVisor Sync (`release-20261214.0`) (#555)
+
+- **Networking and `tcpip` (`pkg/tcpip/transport/tcp`, `pkg/sentry/socket/netstack`, `pkg/sentry/fsimpl/proc`)**:
+  - Adopts upstream TCP receive buffer tuning updates (`tcp.MaxReceiveBufferSize` raised to 32 MiB) and upstream `inet.Stack.Forwarding(protocol)`.
+  - Renames Tier 2 `netstack.Stack.Forwarding(protocol, isDefault)` to `ForwardingSwitch` in `pkg/sentry/socket/netstack/sysctl_store_xplat.go` and its callers to avoid colliding with upstream `inet.Stack.Forwarding`.
+- **Filesystems and Devices (`pkg/erofs`, `pkg/sentry/fsimpl/erofs`, `pkg/sentry/fsimpl/gofer`, `pkg/sentry/fsimpl/tmpfs`, `pkg/sentry/fsimpl/iouringfs`, `pkg/lisafs`, `pkg/sentry/devices/nvproxy`)**:
+  - Adopts upstream EROFS device table support (`#18118`) and updates `pkg/sentry/fsimpl/erofs/blockstats_xplat.go` to use `erofs.Image.TotalBlocks()`.
+  - Pulls in upstream `gofer` save/restore updates, `tmpfs` and `iouringfs` fixes, `lisafs` handler fixes, and `nvproxy` DMA-buf `mmap` support.
+- **Platform and Packaging (`pkg/sentry/platform`, `pkg/pinring`, `pkg/rungvx/licenses`)**:
+  - Drops deleted upstream `pkg/pinring` (replaced upstream by `fdparking` in `runsc`), resolves the import conflict in `pkg/sentry/platform/platform.go`, and refreshes `UPSTREAM_COMMIT`, `tools/upstream/sync_manifest.json`, `gostateify` outputs, and `THIRD_PARTY_LICENSES.txt` while keeping the Tier 3 diff budget at `124/2556` (`4.85%`).
+
+### Netstack and Runtime (#555)
+
+- **Memory-proportional TCP receive buffer clamping (`pkg/netbackend`, `pkg/gvx`)**:
+  - Ports upstream `runsc` TCP receive buffer clamping (`96aef9170c`) into `netbackend.StackOptions.MemoryBytes`, capping `TCPReceiveBufferSizeRangeOption.Max` to `min(max(mem/128, 4 MiB), 32 MiB)` so small-memory sandboxes do not allocate 32 MiB receive buffers per connection.
+  - Wires `Sandbox.stackOptions()` to `reportedMemory` and persists `memoryBytes` in `guestNetnsCreator` so guest-created network namespaces inherit the same limit across checkpoint/restore.
+
+## [v0.41.10042026120704] - 2026-12-16
+
+This patch release fixes `AF_PACKET` `getsockname(2)`, `recvfrom(2)`, and `PACKET_RX_RING` `sockaddr_ll` metadata, enables gratuitous ARP neighbor cache updates for container IP reuse on Linux bridges, wires `net.ipv4.conf.*.drop_gratuitous_arp`, and removes a startup timeout flake in `pkg/oci`. Existing `v0.41.x` checkpoint archives remain compatible.
+
+### Netstack and Networking
+
+- **Linux `AF_PACKET` `sockaddr_ll` encoding and validation (`pkg/sentry/socket`, `pkg/sentry/socket/netstack`, `pkg/tcpip/stack`, `e2e/`)** (#551, fixes #545):
+  - Populates `sll_protocol`, `sll_ifindex`, `sll_hatype`, `sll_halen`, `sll_addr`, and exact Linux `socklen_t` (`12 + sll_halen`) on `AF_PACKET` `getsockname(2)` and `recvfrom(2)`/`recvmsg(2)` across Ethernet, loopback, fresh `IFF_TAP`, `ARPHRD_NONE`, unbound, and deleted interfaces so tools such as `iputils arping -U` announce the interface hardware address.
+  - Adds a lock-free `Stack.NICARPHardwareType` atomic snapshot and populates `sll_hatype` and `sll_halen` in `PACKET_RX_RING` (`packetmmap`) without acquiring `Stack.mu` inside `DeliverLinkPacket`.
+  - Updates `socket.AddressAndFamily` to decode `12 + sll_halen` buffers cleanly for Sentry `strace` while enforcing Linux `packet_snd()` length and `SOCK_DGRAM` Ethernet/loopback destination MAC checks in `SendMsg`.
+  - Adds unit tests, deadlock regression tests, and `TestE2EAFPktGetSockNameAndArping`.
+- **Gratuitous ARP neighbor updates and `drop_gratuitous_arp` enforcement (`pkg/tcpip/network/arp`, `pkg/tcpip/stack`, `pkg/sentry/socket/netstack`, `e2e/`)** (#552, fixes #546):
+  - Updates existing neighbor entries to `Stale` with the announced MAC on gratuitous ARP requests and replies (`SPA == TPA`) across `Incomplete`, `Reachable`, `Stale` (refreshing `UpdatedAt`), `Delay`, `Probe`, and `Unreachable` (`NUD_FAILED`) while preserving `arp_accept=0` and `Static` entries.
+  - Prevents `ProxyARPReply` from answering gratuitous ARP or `255.255.255.255` targets, validates ARP request targets and reply senders before DAD or neighbor updates via read-only subnet broadcast lookup (`IsSubnetBroadcastReadOnly`), and prevents local-IP conflict GARP requests from inserting local neighbor entries.
+  - Wires `net.ipv4.conf.<link|default|all>.drop_gratuitous_arp` across runtime and checkpoint/restore via `DropGratuitousARPPolicy`.
+  - Adds deterministic `ManualClock` NUD state-machine unit tests, an offline bridge plus `veth` plus ARP test (`TestBridgeGratuitousARPUpdatesNeighborAndFDB`), and `TestE2EGratuitousARPUpdatesBridgeNeighbor`.
+
+### Testing and CI
+
+- **Deterministic stall trigger in `TestRegistryClientFailsWhenTheBodyStalls` (`pkg/oci/registry_test.go`)** (#553):
+  - Opens the fake registry blob and reads the initial chunk under the default idle timeout before lowering `idleBody.idle` to `100ms` and triggering `idleBody.Read` timer reset, eliminating false dial and header timeouts on loaded CI runners.
+
+## [v0.41.10032026120704] - 2026-12-16
+
+This patch release disables `amd64` `usertrap` syscall patching automatically under detected gVisor host kernels (including outer KVM hosts), adds `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING`, restores 13 Linux 6.18 `io_uring` engine parity behaviors, fixes a control-API startup race on `liveMemoryLimit`, adds `android/arm64` runtime CI coverage, hardens `k3s` service readiness checks, and updates the macOS GPU renderer `mesa-source` Homebrew `libclc` pin to `23.1.8`. It supersedes tag `v0.41.10022026120704`, whose `gpu-renderer` release build failed before publication due to the upstream Homebrew `libclc` bump. Existing `v0.41.x` checkpoint archives remain compatible.
+
+### Systrap and Nested Execution
+
+- **Automatic `usertrap` disablement under gVisor host kernels (`pkg/sentry/platform/systrap`, `e2e/`, `docs/`)** (#542, #538):
+  - Caches host `uname(2)` release and version strings pre-lockdown on `amd64` to detect `-gvisor` and legacy `4.4.0` gVisor host kernels without false positives on custom Linux host localversions.
+  - Routes host-kernel detection and the tri-state `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING` override (`auto`, `1`/`true`/`on`, `0`/`false`/`off`) through `ensureNestedUsertrapDisabled`, preserving `vsyscall` emulation and unpatching restored bare-metal checkpoints before the first guest switch.
+  - Adds unit tests for policy evaluation, concurrent disablement, and `vsyscall` preservation, plus a nested outer-KVM E2E test (`TestE2ENestedRungvxInKVMPatchableSyscall`), and updates nested execution and environment documentation.
+
+### Sentry, `io_uring`, and Control API
+
+- **Linux 6.18 `io_uring` engine parity fixes (`pkg/sentry/kernel`, `pkg/sentry/iouring`)** (#534, #539):
+  - Stops treating pending `io_uring` task work as a real interrupt in `ClearSpuriousInterrupt` so `io_uring_enter` waits do not return spurious `EINTR`.
+  - Returns `EINVAL` for NULL arguments across `io_uring_register` opcodes (`PROBE`, `IOWQ_AFF`, `IOWQ_MAX_WORKERS`, `PBUF_RING`, `UNREGISTER_PBUF_RING`, `SYNC_CANCEL`, `FILE_ALLOC_RANGE`, `PBUF_STATUS`, `CLOCK`, `CLONE_BUFFERS`, and `SEND_MSG_RING`).
+  - Bounds ring and provided-buffer ring mappings (`AddMapping`, `CopyMapping`, `Translate`, `ConfigureMMap`) to `guestLen` so 16 KiB host padding is never exposed.
+  - Aligns timeout and cancellation semantics with Linux 6.18: preserves the target clock and clears count/multishot limits on timeout updates, cancels regular timeouts on `IORING_LINK_TIMEOUT_UPDATE` without `IORING_TIMEOUT_UPDATE`, arms default timeouts on `CLOCK_MONOTONIC` regardless of `IORING_REGISTER_CLOCK`, applies all `FILES_UPDATE` entries despite pending signals, keeps deferred drain/link requests uncancellable, and returns `0` for unmatched `ASYNC_CANCEL_ALL`/`ANY`.
+- **Control-API startup memory-guard ordering (`pkg/gvx`)** (#550):
+  - Moves `startKernelMemoryGuard` inside the startup `opMu.Lock()` section before closing `kernelStartDone` and releasing `opMu`, so early `sandbox.stats` RPCs never observe `LimitBytes == 0` and early `resource.update` calls are never overwritten by startup initialization.
+
+### macOS GPU Renderer Packaging
+
+- **Homebrew `mesa-source` `libclc` toolchain pin (`ext/workers/gpu-renderer/third_party.lock`)** (#547):
+  - Updates `TOOLCHAIN.libclc.version` (`23.1.7` to `23.1.8`) to match current `macos-26` Homebrew formulas, verified with `--driver-source mesa-source`, `--selftest` (`venus` and `virgl`), GPU extension race tests, and Gate G1 (`TestE2EGateGPUVulkan`).
+
+### Testing and CI
+
+- **Linux ARM64 `android/arm64` CI test job (`.github/workflows/ci.yml`, `AGENTS.md`, `docs/`)** (#543):
+  - Adds `test android/arm64 on linux/arm64` on `ubuntu-24.04-arm`, running `tools/androidprobe`, Android-path package and `ext4lite` unit tests, and offline `e2e/` through a `/system/bin/linker64` symlink to the glibc loader with `GLIBC_TUNABLES=glibc.pthread.rseq=0`.
+- **Single-node `k3s` service endpoint convergence (`e2e/k3s_e2e_test.go`)** (#549):
+  - Adds HTTP `/hostname` `readinessProbe` checks to `deploy/web` and `deploy/solo` and waits for both Kubernetes `Endpoints` and `kube-proxy` legacy NAT `KUBE-SEP-*` rules before running `B3`, `B4`, and `B5`.
+
 ## [v0.41.10022026120704] - 2026-12-16
 
-This patch release disables `amd64` `usertrap` syscall patching automatically under detected gVisor host kernels (including outer KVM hosts), adds `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING`, restores five Linux 6.18 `io_uring` engine parity behaviors, and adds `android/arm64` runtime CI coverage on Linux ARM64 runners. Existing `v0.41.x` checkpoint archives remain compatible.
+Superseded before release publication by `v0.41.10032026120704`. This tag disables `amd64` `usertrap` syscall patching automatically under detected gVisor host kernels (including outer KVM hosts), adds `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING`, restores five Linux 6.18 `io_uring` engine parity behaviors, and adds `android/arm64` runtime CI coverage on Linux ARM64 runners. Existing `v0.41.x` checkpoint archives remain compatible.
 
 ### Systrap and Nested Execution
 

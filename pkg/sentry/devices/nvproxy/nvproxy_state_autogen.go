@@ -115,7 +115,11 @@ func (fd *dmaBufFDWrapper) StateFields() []string {
 		"FileDescriptionDefaultImpl",
 		"DentryMetadataFileDescriptionImpl",
 		"NoLockFD",
+		"MappableNoTrackMappings",
+		"MappableNoHugepages",
 		"hostFD",
+		"dontFork",
+		"memmapFile",
 	}
 }
 
@@ -128,7 +132,11 @@ func (fd *dmaBufFDWrapper) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &fd.FileDescriptionDefaultImpl)
 	stateSinkObject.Save(2, &fd.DentryMetadataFileDescriptionImpl)
 	stateSinkObject.Save(3, &fd.NoLockFD)
-	stateSinkObject.SaveInt32(4, &fd.hostFD)
+	stateSinkObject.Save(4, &fd.MappableNoTrackMappings)
+	stateSinkObject.Save(5, &fd.MappableNoHugepages)
+	stateSinkObject.SaveInt32(6, &fd.hostFD)
+	stateSinkObject.SaveBool(7, &fd.dontFork)
+	stateSinkObject.Save(8, &fd.memmapFile)
 }
 
 func (fd *dmaBufFDWrapper) afterLoad(context.Context) {}
@@ -139,7 +147,11 @@ func (fd *dmaBufFDWrapper) StateLoad(ctx context.Context, stateSourceObject stat
 	stateSourceObject.Load(1, &fd.FileDescriptionDefaultImpl)
 	stateSourceObject.Load(2, &fd.DentryMetadataFileDescriptionImpl)
 	stateSourceObject.Load(3, &fd.NoLockFD)
-	stateSourceObject.LoadInt32(4, &fd.hostFD)
+	stateSourceObject.Load(4, &fd.MappableNoTrackMappings)
+	stateSourceObject.Load(5, &fd.MappableNoHugepages)
+	stateSourceObject.LoadInt32(6, &fd.hostFD)
+	stateSourceObject.LoadBool(7, &fd.dontFork)
+	stateSourceObject.Load(8, &fd.memmapFile)
 }
 
 func (mf *frontendFDMemmapFile) StateTypeName() string {

@@ -1078,7 +1078,7 @@ func ReadLinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uin
 		n       uint16
 	)
 	respMetaSize := uint32(linkLen.SizeBytes())
-	if fd.safelyRead(func() error {
+	if err := fd.safelyRead(func() error {
 		if fd.node.isDeleted() {
 			return unix.EINVAL
 		}
@@ -1679,7 +1679,7 @@ func FListXattrHandler(c *Connection, comm Communicator, payloadLen uint32) (uin
 	defer fd.DecRef(nil)
 
 	var resp FListXattrResp
-	if fd.safelyRead(func() error {
+	if err := fd.safelyRead(func() error {
 		if fd.node.isDeleted() {
 			return unix.EINVAL
 		}

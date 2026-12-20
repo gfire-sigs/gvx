@@ -32,7 +32,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/socket"
 	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/tcpip"
-	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -293,6 +292,7 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 		m.packetEP.HandlePacketMMapCopy(nicID, netProto, clone)
 	}
 	t := m.stack.Clock().Now()
+	st := m.stack
 	version := m.version
 	m.mu.Unlock()
 
@@ -301,7 +301,7 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 	hdrView := buffer.NewViewSize(int(macOffset))
 	m.marshalFrameHeader(version, t, pktBuf, macOffset, netOffset, dataLength, hdrView)
 	pktBuf.Truncate(int64(dataLength))
-	m.marshalSockAddr(version, pkt, netProto, nicID, hdrView)
+	m.marshalSockAddr(st, version, pkt, netProto, nicID, hdrView)
 
 	if err := m.rxRingBuffer.writeFrame(slot, hdrView, pktBuf); err != nil {
 		stats.DroppedPackets.Increment()
@@ -436,18 +436,14 @@ func toLinuxPacketType(pktType tcpip.PacketType) uint8 {
 	}
 }
 
-func (m *Endpoint) marshalSockAddr(version int, pkt *stack.PacketBuffer, netProto tcpip.NetworkProtocolNumber, nicID tcpip.NICID, view *buffer.View) {
+func (m *Endpoint) marshalSockAddr(st *stack.Stack, version int, pkt *stack.PacketBuffer, netProto tcpip.NetworkProtocolNumber, nicID tcpip.NICID, view *buffer.View) {
 	var sll linux.SockAddrLink
 	sll.Family = linux.AF_PACKET
 	sll.Protocol = socket.Htons(uint16(netProto))
 	sll.PacketType = toLinuxPacketType(pkt.PktType)
 	sll.InterfaceIndex = int32(nicID)
-	sll.HardwareAddrLen = header.EthernetAddressSize
+	populatePacketMMapSockAddr(st, pkt, nicID, &sll)
 
-	if len(pkt.LinkHeader().Slice()) != 0 {
-		hdr := header.Ethernet(pkt.LinkHeader().Slice())
-		copy(sll.HardwareAddr[:], hdr.SourceAddress())
-	}
 	var hdrSize uint32
 	if version == linux.TPACKET_V2 {
 		hdrSize = uint32((*linux.Tpacket2Hdr)(nil).SizeBytes())

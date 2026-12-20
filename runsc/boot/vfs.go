@@ -1109,8 +1109,10 @@ func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, erro
 		return nil, err
 	}
 
-	// Sort the mounts so that we don't place children before parents.
-	sort.Slice(mounts, func(i, j int) bool {
+	// Sort the mounts so that we don't place children before parents. Mounts
+	// with destinations of the same length keep their spec order, so that a
+	// later mount hides an earlier mount at the same destination.
+	sort.SliceStable(mounts, func(i, j int) bool {
 		return len(mounts[i].mount.Destination) < len(mounts[j].mount.Destination)
 	})
 

@@ -190,22 +190,21 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	case header.ARPRequest:
 		stats.requestsReceived.Increment()
 		localAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
-
-		if !e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, localAddr) &&
-			!e.protocol.stack.ProxyARPReply(e.nic.ID(), tcpip.AddrFrom4Slice(h.ProtocolAddressSender()), localAddr) {
-			stats.requestsReceivedUnknownTargetAddress.Increment()
-			return // we have no useful answer, ignore the request
-		}
-
 		remoteAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
 		remoteLinkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
 
-		switch err := e.nic.HandleNeighborProbe(header.IPv4ProtocolNumber, remoteAddr, remoteLinkAddr); err.(type) {
-		case nil:
-		case *tcpip.ErrNotSupported:
-			// The stack may support ARP but the NIC may not need link resolution.
-		default:
-			panic(fmt.Sprintf("unexpected error when informing NIC of neighbor probe message: %s", err))
+		if !e.shouldReplyARPRequest(pkt, localAddr, remoteAddr, remoteLinkAddr) {
+			return // we have no useful answer, ignore the request
+		}
+
+		if remoteAddr != localAddr && header.IsValidUnicastEthernetAddress(remoteLinkAddr) {
+			switch err := e.nic.HandleNeighborProbe(header.IPv4ProtocolNumber, remoteAddr, remoteLinkAddr); err.(type) {
+			case nil:
+			case *tcpip.ErrNotSupported:
+				// The stack may support ARP but the NIC may not need link resolution.
+			default:
+				panic(fmt.Sprintf("unexpected error when informing NIC of neighbor probe message: %s", err))
+			}
 		}
 
 		respPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
@@ -244,30 +243,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 
 	case header.ARPReply:
 		stats.repliesReceived.Increment()
-		addr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
-		linkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
-
-		e.mu.Lock()
-		e.dad.StopLocked(addr, &stack.DADDupAddrDetected{HolderLinkAddress: linkAddr})
-		e.mu.Unlock()
-
-		switch err := e.nic.HandleNeighborConfirmation(header.IPv4ProtocolNumber, addr, linkAddr, stack.ReachabilityConfirmationFlags{
-			// Only unicast ARP replies are considered solicited. Broadcast replies
-			// are gratuitous ARP replies and should not move neighbor entries to the
-			// reachable state.
-			Solicited: pkt.PktType == tcpip.PacketHost,
-			// If a different link address is received than the one cached, the entry
-			// should always go to Stale.
-			Override: false,
-			// ARP does not distinguish between router and non-router hosts.
-			IsRouter: false,
-		}); err.(type) {
-		case nil:
-		case *tcpip.ErrNotSupported:
-		// The stack may support ARP but the NIC may not need link resolution.
-		default:
-			panic(fmt.Sprintf("unexpected error when informing NIC of neighbor confirmation message: %s", err))
-		}
+		e.handleARPReply(pkt, h)
 	}
 }
 

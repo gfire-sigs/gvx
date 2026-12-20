@@ -713,6 +713,12 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
+		pkg:       "pkg/tcpip/network/arp",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/tcpip/*"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
 		pkg:       "pkg/tcpip/network/ipv4",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/state", "pkg/tcpip/*"},
@@ -942,7 +948,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/socket",
 		tier:      Tier2Sibling,
-		allowed:   []string{},
+		allowed:   []string{"pkg/abi/linux", "pkg/syserr", "pkg/tcpip/*"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -973,6 +979,12 @@ var boundaryRules = []importRule{
 		pkg:       "pkg/sentry/socket/netstack",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/abi/linux", "pkg/abi/linux/errno", "pkg/atomicbitops", "pkg/context", "pkg/errors", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/log", "pkg/marshal/primitive", "pkg/refs", "pkg/sentry/fsimpl/nsfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/unix/transport", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
+		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/socket/netstack/packetmmap",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux", "pkg/tcpip/*"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1226,7 +1238,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/sys", "the io_uring off-task matrix mounts sysfs"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/fd", "the io_uring off-task matrix opens the EROFS image handle that erofs.GetFilesystem takes"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},
-	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
+	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/socket/netstack/packetmmap", "pkg/tcpip/network/arp", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
 	{[]string{"pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/waiter", "socket and stack tests register readiness waiters"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/abi/linux/errno", "netlink unit tests assert Linux errno constants"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/errors/linuxerr", "netlink unit tests compare linuxerr return values"},

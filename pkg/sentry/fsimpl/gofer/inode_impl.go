@@ -566,6 +566,13 @@ func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptio
 			return nil
 		}
 		controlFD := d.parent.Load().inode.impl.(*lisafsInode).controlFD
+		if _, ok := it.fs.savedHostBoundSockets[d.inode]; ok {
+			inode, err := d.rebindHostSocket(ctx, controlFD)
+			if err != nil {
+				return err
+			}
+			return it.restoreInode(ctx, &inode, opts, d)
+		}
 		inode, err := controlFD.Walk(ctx, d.name)
 		if err != nil {
 			if !d.isDir() || !d.forMountpoint {
@@ -588,7 +595,20 @@ func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptio
 		if it.controlFD >= 0 {
 			return nil
 		}
-		controlFD := d.parent.Load().inode.impl.(*directfsInode).controlFD
+		parent := d.parent.Load()
+		parentInode := parent.inode.impl.(*directfsInode)
+		if _, ok := it.fs.savedHostBoundSockets[d.inode]; ok {
+			// The Sentry cannot bind a host path. Use lisafs.
+			if err := parentInode.ensureLisafsControlFD(ctx, parent); err != nil { // +checklocksforce: parent shares fs.
+				return fmt.Errorf("cannot get lisafs control FD for the parent of %q in mount %q: %w", genericDebugPathname(it.fs, d), it.fs.iopts.UniqueID, err)
+			}
+			inode, err := d.rebindHostSocket(ctx, parentInode.controlFDLisa)
+			if err != nil {
+				return err
+			}
+			it.fs.client.CloseFD(ctx, inode.ControlFD, true /* flush */)
+		}
+		controlFD := parentInode.controlFD
 		name := d.name
 		childFD, err := tryOpen(func(flags int) (int, error) {
 			n, err := unix.Openat(controlFD, name, flags, 0)

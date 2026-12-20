@@ -126,6 +126,17 @@ func (s *Stack) proxyARPEnabled(id tcpip.NICID) bool {
 	return s.linkConfValue(id, ConfDirIPv4, "proxy_arp", 0) != 0
 }
 
+// dropGratuitousARP reports whether the link ignores gratuitous ARP neighbor
+// updates. conf/all/drop_gratuitous_arp or the value of the link turns it on.
+func (s *Stack) dropGratuitousARP(id tcpip.NICID) bool {
+	if text, ok := s.SysctlValue(ConfDirIPv4 + "/all/drop_gratuitous_arp"); ok {
+		if v, err := strconv.ParseInt(text, 10, 32); err == nil && v != 0 {
+			return true
+		}
+	}
+	return s.linkConfValue(id, ConfDirIPv4, "drop_gratuitous_arp", 0) != 0
+}
+
 // rpFilterPolicy gives the reverse path check the rp_filter mode of the link
 // and src_valid_mark. conf/all/src_valid_mark or the value of the link turns
 // the mark on, as IN_DEV_SRC_VMARK of Linux does.

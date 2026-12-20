@@ -433,17 +433,6 @@ func hostFilesystemFilters(access HostFSAccess, vars precompiledseccomp.Values) 
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
 		},
-		unix.SYS_FREMOVEXATTR: seccomp.PerArg{
-			seccomp.NonNegativeFD{},
-			seccomp.AnyValue{},
-		},
-		unix.SYS_FSETXATTR: seccomp.PerArg{
-			seccomp.NonNegativeFD{},
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-		},
 	})
 	if access < HostFSReadWriteExistingFiles {
 		return rules
@@ -464,6 +453,17 @@ func hostFilesystemFilters(access HostFSAccess, vars precompiledseccomp.Values) 
 			seccomp.EqualTo(procSelfFD),
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
+		},
+		unix.SYS_FREMOVEXATTR: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+		},
+		unix.SYS_FSETXATTR: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.LessThanOrEqual(linux.XATTR_SIZE_MAX),
+			seccomp.BitsAllowlist(unix.XATTR_CREATE | unix.XATTR_REPLACE),
 		},
 	}))
 	if access < HostFSReadWrite {

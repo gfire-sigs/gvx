@@ -2226,16 +2226,18 @@ func goferNetworkNamespace(conf *config.Config) (ns *specs.LinuxNamespace, nsFil
 	case config.GoferNetworkNamespaceNull:
 		nsFile, err := openNullNetNS(nullNetNSPath(conf))
 		if err != nil {
-			if !os.IsNotExist(err) {
+			switch {
+			case !os.IsNotExist(err):
 				// Unexpected error.
 				log.Warningf("PERF: No usable null network namespace at %q (%v); creating a new one. This issue is slowing down your sandboxes' startup.", nullNetNSPath(conf), err)
-			} else if conf.SharedRootDir == "" && conf.RootDir != config.DefaultRootDir() {
+			case conf.SharedRootDir == "" && conf.RootDir != config.DefaultRootDir():
 				// User has customized `--root` but not `--shared-root`, so they are likely missing out on
 				// the performance benefits of a shared root directory.
 				log.Warningf("PERF: gVisor startup is slower if `--root` (or `--shared-root`) is not reused across multiple sandboxes. You can speed up sandbox startup by setting `--shared-root` to a shared system-wide directory so that the null gofer network namespace is reused across sandboxes.")
-			} else {
-				// Informational-only as this is expected on first sandbox creation.
-				log.Infof("PERF: No usable null network namespace at %q (%v); creating a new one. This is expected if this sandbox is the first sandbox to start with this `--shared-root` directory (%v). If this is not the first sandbox, this issue is slowing down your sandboxes' startup.", nullNetNSPath(conf), err, conf.SharedRoot())
+			case conf.SharedRootDir == "":
+				log.Warningf("PERF: No usable null network namespace at %q (%v); creating a new one at `--root=%q`. This is expected if this sandbox is the first sandbox to start on this host. If this is not the first sandbox, please set `--shared-root` to a persistent directory; until then, this is slowing down your sandboxes' startup.", nullNetNSPath(conf), err, conf.RootDir)
+			default:
+				log.Infof("Creating a new null network namespace at %q. This is expected if this sandbox is the first sandbox to start with this `--shared-root` directory (%v). If this is not the first sandbox on this host, ensure `--shared-root` is set to a persistent directory on this host, otherwise this is slowing down your sandboxes' startup.", nullNetNSPath(conf), conf.SharedRootDir)
 			}
 			return &specs.LinuxNamespace{Type: specs.NetworkNamespace}, nil, true
 		}

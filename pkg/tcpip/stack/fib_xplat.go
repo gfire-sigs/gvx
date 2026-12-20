@@ -128,6 +128,9 @@ type fibState struct {
 	ruleOpMu sync.Mutex `state:"nosave"`
 	// proxyARP is the policy for proxy ARP. See proxyarp_xplat.go.
 	proxyARP atomic.Pointer[ProxyARPPolicy] `state:"nosave"`
+	// dropGARP is the policy for dropping gratuitous ARP updates. See
+	// proxyarp_xplat.go.
+	dropGARP atomic.Pointer[DropGratuitousARPPolicy] `state:"nosave"`
 	// rpFilter is the policy for the reverse path check of received IPv4
 	// packets. See rpfilter_xplat.go.
 	rpFilter atomic.Pointer[RPFilterPolicy] `state:"nosave"`
@@ -146,6 +149,10 @@ type fibState struct {
 	// the order of the source address choice. See route_xplat.go.
 	nicGen   atomicbitops.Uint64
 	nicOrder atomic.Pointer[nicOrderSnapshot] `state:"nosave"`
+	// nicLinkEPs holds an immutable snapshot of each NIC's NetworkLinkEndpoint so
+	// AF_PACKET RX/TX hot paths read ARPHardwareType without acquiring Stack.mu.
+	// See nic_linkinfo_xplat.go.
+	nicLinkEPs atomic.Pointer[map[tcpip.NICID]NetworkLinkEndpoint] `state:"nosave"`
 
 	// protocolsStarted tracks whether protocol background workers are active.
 	protocolsStarted atomic.Bool `state:"nosave"`

@@ -125,7 +125,7 @@ type connectionedEndpoint struct {
 	// that may listen and accept incoming connections.
 	//
 	// boundSocketFD is protected by baseEndpoint.mu.
-	boundSocketFD BoundSocketFD
+	boundSocketFD BoundSocketFD `state:"nosave"`
 }
 
 var (
@@ -708,6 +708,37 @@ func (e *connectionedEndpoint) hostListenerLocked() BoundSocketFD {
 		return nil
 	}
 	return e.boundSocketFD
+}
+
+// HasBoundSocketFD implements HostBoundEndpoint.HasBoundSocketFD.
+func (e *connectionedEndpoint) HasBoundSocketFD() bool {
+	e.Lock()
+	defer e.Unlock()
+	return e.boundSocketFD != nil
+}
+
+// RestoreBoundSocketFD implements HostBoundEndpoint.RestoreBoundSocketFD.
+func (e *connectionedEndpoint) RestoreBoundSocketFD(ctx context.Context, bsFD BoundSocketFD) error {
+	e.Lock()
+	defer e.Unlock()
+	if e.boundSocketFD != nil {
+		bsFD.Close(ctx)
+		return syserr.ErrAlreadyBound.ToError()
+	}
+	if e.ListeningLocked() {
+		fd := bsFD.NotificationFD()
+		if err := fdnotifier.AddFD(fd, e.WaitQueue); err != nil {
+			bsFD.Close(ctx)
+			return err
+		}
+		if err := bsFD.Listen(ctx, int32(cap(e.acceptedChan))); err != nil {
+			fdnotifier.RemoveFD(fd)
+			bsFD.Close(ctx)
+			return err
+		}
+	}
+	e.boundSocketFD = bsFD
+	return nil
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.

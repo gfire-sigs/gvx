@@ -107,6 +107,9 @@ func TestNetstackXplatStateAndPoliciesSurviveSaveLoad(t *testing.T) {
 	if err := s.SetLinkConfValue(2, ConfDirIPv4, "arp_ignore", 2); err != nil {
 		t.Fatalf("SetLinkConfValue(2): %v", err)
 	}
+	if err := s.SetLinkConfValue(2, ConfDirIPv4, "drop_gratuitous_arp", 1); err != nil {
+		t.Fatalf("SetLinkConfValue(2, drop_gratuitous_arp): %v", err)
+	}
 
 	_, _, activeBefore, _ := getFeatures(t, s, "eth0")
 	toggleBit := uint64(1) << bitHWCsum
@@ -133,15 +136,15 @@ func TestNetstackXplatStateAndPoliciesSurviveSaveLoad(t *testing.T) {
 	configureNetstackNICs(t, replacement)
 	restored.Stack.ReplaceConfig(replacement)
 	restored.Stack.Restore()
-	if err := restored.SetForwarding(ipv4.ProtocolNumber, restored.Forwarding(ipv4.ProtocolNumber, false)); err != nil {
+	if err := restored.SetForwarding(ipv4.ProtocolNumber, restored.ForwardingSwitch(ipv4.ProtocolNumber, false)); err != nil {
 		t.Fatalf("restored SetForwarding: %v", err)
 	}
 
 	if got := restored.UnprivilegedPortStart(); got != 80 {
 		t.Errorf("UnprivilegedPortStart = %d, want 80", got)
 	}
-	if !restored.Forwarding(ipv4.ProtocolNumber, false) {
-		t.Error("Forwarding(ipv4, all) = false, want true")
+	if !restored.ForwardingSwitch(ipv4.ProtocolNumber, false) {
+		t.Error("ForwardingSwitch(ipv4, all) = false, want true")
 	}
 	if restored.BridgeNetfilter(header.IPv4ProtocolNumber) {
 		t.Error("BridgeNetfilter(ipv4) = true, want false")
@@ -163,12 +166,32 @@ func TestNetstackXplatStateAndPoliciesSurviveSaveLoad(t *testing.T) {
 			gotRequested, gotActive, wantRequested, wantActive)
 	}
 
-	// Verify that afterLoad rebound proxyARPEnabled and rpFilterPolicy on inner stack.Stack.
+	// Verify that afterLoad rebound proxyARPEnabled, dropGratuitousARP, and rpFilterPolicy on inner stack.Stack.
 	ethAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
 	sender := tcpip.AddrFrom4([4]byte{10, 0, 0, 50})
 	target := tcpip.AddrFrom4([4]byte{198, 51, 100, 9})
 	if !restored.Stack.ProxyARPReply(2, sender, target) {
 		t.Error("ProxyARPReply after restore = false, want true with rebound proxy_arp policy")
+	}
+	if !restored.Stack.DropGratuitousARP(2) {
+		t.Error("DropGratuitousARP(2) after restore = false, want true with rebound drop_gratuitous_arp policy")
+	}
+	if restored.Stack.DropGratuitousARP(3) {
+		t.Error("DropGratuitousARP(3) after restore = true, want false")
+	}
+	// conf/default/drop_gratuitous_arp=1 applies to links without an explicit override.
+	restored.SetSysctlValue(ConfDirIPv4+"/default/drop_gratuitous_arp", "1")
+	if !restored.Stack.DropGratuitousARP(3) {
+		t.Error("DropGratuitousARP(3) with conf/default=1 = false, want true")
+	}
+	restored.SetSysctlValue(ConfDirIPv4+"/default/drop_gratuitous_arp", "0")
+	// conf/all/drop_gratuitous_arp=1 overrides per-link 0 (Linux IN_DEV_ORCONF).
+	if err := restored.SetLinkConfValue(3, ConfDirIPv4, "drop_gratuitous_arp", 0); err != nil {
+		t.Fatalf("SetLinkConfValue(3, drop_gratuitous_arp): %v", err)
+	}
+	restored.SetSysctlValue(ConfDirIPv4+"/all/drop_gratuitous_arp", "1")
+	if !restored.Stack.DropGratuitousARP(3) {
+		t.Error("DropGratuitousARP(3) with conf/all=1, link=0 = false, want true")
 	}
 	spoofed := tcpip.AddrFrom4([4]byte{203, 0, 113, 9})
 	if restored.Stack.SourceAddressValid(2, spoofed, ethAddr, 0, header.UDPProtocolNumber) {

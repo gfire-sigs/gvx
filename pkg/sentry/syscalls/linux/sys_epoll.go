@@ -213,7 +213,7 @@ func EpollPwait(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uint
 	return EpollWait(t, sysno, args)
 }
 
-// EpollPwait2 implements Linux syscall epoll_pwait(2).
+// EpollPwait2 implements Linux syscall epoll_pwait2(2).
 func EpollPwait2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	epfd := args[0].Int()
 	eventsAddr := args[1].Pointer()
@@ -221,20 +221,15 @@ func EpollPwait2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 	timeoutPtr := args[3].Pointer()
 	maskAddr := args[4].Pointer()
 	maskSize := uint(args[5].Uint())
-	haveTimeout := timeoutPtr != 0
 
-	var timeoutInNanos int64 = -1
-	if haveTimeout {
-		var timeout linux.Timespec
-		if _, err := timeout.CopyIn(t, timeoutPtr); err != nil {
-			return 0, nil, err
-		}
-		timeoutInNanos = timeout.ToNsec()
+	timeout, err := copyTimespecInToDuration(t, timeoutPtr)
+	if err != nil {
+		return 0, nil, err
 	}
 
 	if err := setTempSignalSet(t, maskAddr, maskSize); err != nil {
 		return 0, nil, err
 	}
 
-	return waitEpoll(t, epfd, eventsAddr, maxEvents, timeoutInNanos)
+	return waitEpoll(t, epfd, eventsAddr, maxEvents, timeout.Nanoseconds())
 }

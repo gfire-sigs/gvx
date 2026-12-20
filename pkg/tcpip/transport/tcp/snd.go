@@ -145,13 +145,13 @@ type sender struct {
 	// for zero receive window.
 	//
 	// +checklocks:ep.mu
-	zeroWindowProbing bool `state:"nosave"`
+	zeroWindowProbing bool
 
 	// unackZeroWindowProbes is the number of unacknowledged zero
 	// window probes.
 	//
 	// +checklocks:ep.mu
-	unackZeroWindowProbes uint32 `state:"nosave"`
+	unackZeroWindowProbes uint32
 
 	// writeNext is the next segment to write that hasn't already been
 	// written, i.e. the first payload starting at SND.NXT.
@@ -180,9 +180,6 @@ type sender struct {
 
 	// maxRetries is the maximum permitted retransmissions.
 	maxRetries uint32
-
-	// gso is set if generic segmentation offload is enabled.
-	gso bool
 
 	// state is the current state of congestion control for this endpoint.
 	state tcpip.CongestionControlState
@@ -311,14 +308,13 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 			RTO: 1 * time.Second,
 		},
 		smallSegmentEnd: iss + 1,
-		gso:             ep.gso.Type != stack.GSONone,
 		writeList: protectedWriteList{
 			set: make(map[*segment]struct{}),
 		},
 	}
 
-	if ep.snd.gso {
-		ep.snd.ep.gso.MSS = uint16(maxPayloadSize)
+	if ep.gso.Type != stack.GSONone {
+		ep.gso.MSS = uint16(maxPayloadSize)
 	}
 
 	ep.snd.cc = ep.snd.initCongestionControl(ep.cc)
@@ -415,7 +411,7 @@ func (s *sender) updateMaxPayloadSize(mtu, count int) {
 
 	oldMSS := s.MaxPayloadSize
 	s.MaxPayloadSize = m
-	if s.gso {
+	if s.ep.gso.Type != stack.GSONone {
 		s.ep.gso.MSS = uint16(m)
 	}
 
@@ -1145,7 +1141,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) sendData() {
 	limit := s.MaxPayloadSize
-	if s.gso {
+	if s.ep.gso.Type != stack.GSONone {
 		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
 	}
 	end := s.SndUna.Add(s.SndWnd)

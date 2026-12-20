@@ -83,6 +83,7 @@ func NewStack(s *stack.Stack, id uint64) *Stack {
 	}
 	s.SetSkipDanglingEndpoints(true)
 	s.SetProxyARPPolicy(st.proxyARPEnabled)
+	s.SetDropGratuitousARPPolicy(st.dropGratuitousARP)
 	s.SetRPFilterPolicy(st.rpFilterPolicy)
 	return st
 }
@@ -1857,6 +1858,11 @@ func (s *Stack) CleanupEndpoints() []stack.TransportEndpoint {
 // RestoreCleanupEndpoints implements inet.Stack.RestoreCleanupEndpoints.
 func (s *Stack) RestoreCleanupEndpoints(es []stack.TransportEndpoint) {
 	s.Stack.RestoreCleanupEndpoints(es)
+}
+
+// Forwarding implements inet.Stack.Forwarding.
+func (s *Stack) Forwarding(protocol tcpip.NetworkProtocolNumber) bool {
+	return s.Stack.ForwardingDefault(protocol)
 }
 
 // SetForwarding implements inet.Stack.SetForwarding.

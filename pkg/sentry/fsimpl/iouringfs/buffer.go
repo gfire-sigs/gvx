@@ -98,7 +98,7 @@ func (b *sharedBuffer) view(n int) ([]byte, error) {
 
 	// Fast path: use mapping directly, no copies required.
 	h := b.bs.Head()
-	if h.Len() <= n && !h.NeedSafecopy() {
+	if h.Len() >= n && !h.NeedSafecopy() {
 		b.needsWriteback = false
 		return h.ToSlice()[:n], nil
 	}

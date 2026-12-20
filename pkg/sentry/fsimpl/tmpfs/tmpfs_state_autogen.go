@@ -244,6 +244,7 @@ func (rf *regularFile) StateFields() []string {
 		"memfd",
 		"huge",
 		"size",
+		"pages",
 	}
 }
 
@@ -262,6 +263,7 @@ func (rf *regularFile) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(7, &rf.memfd)
 	stateSinkObject.SaveBool(8, &rf.huge)
 	stateSinkObject.Save(9, &rf.size)
+	stateSinkObject.Save(10, &rf.pages)
 }
 
 func (rf *regularFile) afterLoad(context.Context) {}
@@ -278,6 +280,7 @@ func (rf *regularFile) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.LoadBool(7, &rf.memfd)
 	stateSourceObject.LoadBool(8, &rf.huge)
 	stateSourceObject.Load(9, &rf.size)
+	stateSourceObject.Load(10, &rf.pages)
 }
 
 func (fd *regularFileFD) StateTypeName() string {

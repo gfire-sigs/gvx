@@ -14,7 +14,10 @@
 
 package stack
 
-import "z.gfire.dev/gvx/pkg/tcpip"
+import (
+	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/header"
+)
 
 func (s *Stack) neighborCacheOf(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber) (*neighborCache, tcpip.Error) {
 	s.mu.RLock()
@@ -56,4 +59,38 @@ func (n *nic) unregisterNeighborCaches() {
 			t.unregister(&l.neigh)
 		}
 	}
+}
+
+// handleOverrideConfirmationLocked extends neighborEntry.handleConfirmationLocked
+// to recover Unreachable (NUD_FAILED) entries on override confirmations (such as
+// gratuitous ARP after container IP reuse) and to refresh UpdatedAt when an
+// unsolicited override replaces a Stale entry's link address in place.
+//
+// +checklocks:e.mu.neighborEntryRWMutex
+func (e *neighborEntry) handleOverrideConfirmationLocked(linkAddr tcpip.LinkAddress, flags ReachabilityConfirmationFlags) {
+	if e.mu.neigh.State == Unreachable && flags.Override && len(linkAddr) != 0 {
+		e.mu.neigh.LinkAddr = linkAddr
+		if flags.Solicited {
+			e.setStateLocked(Reachable)
+		} else {
+			e.setStateLocked(Stale)
+		}
+		e.dispatchChangeEventLocked()
+		if e.mu.isRouter && !flags.IsRouter && header.IsV6UnicastAddress(e.mu.neigh.Addr) {
+			if ep := e.cache.nic.getNetworkEndpoint(header.IPv6ProtocolNumber); ep != nil {
+				if ndpEP, ok := ep.(NDPEndpoint); ok {
+					ndpEP.InvalidateDefaultRouter(e.mu.neigh.Addr)
+				}
+			}
+		}
+		e.mu.isRouter = flags.IsRouter
+		return
+	}
+	if e.mu.neigh.State == Stale && flags.Override && !flags.Solicited && len(linkAddr) != 0 && e.mu.neigh.LinkAddr != linkAddr {
+		e.mu.neigh.LinkAddr = linkAddr
+		e.mu.neigh.UpdatedAt = e.cache.nic.stack.clock.NowMonotonic()
+		e.dispatchChangeEventLocked()
+		return
+	}
+	e.handleConfirmationLocked(linkAddr, flags)
 }
