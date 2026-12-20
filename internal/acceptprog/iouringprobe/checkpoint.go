@@ -467,8 +467,8 @@ func (st *sqPollFreshState) verifyArmedAfterRestore() error {
 	if _, err := unix.Write(st.pArm[1], []byte("OK")); err != nil {
 		return fmt.Errorf("write pArm: %w", err)
 	}
-	if _, errno := rArm.enter(0, 2, ioRingEnterGetEvents, nil, 0); errno != 0 {
-		return fmt.Errorf("rArm GETEVENTS errno = %w", errno)
+	if errno := waitCQETimeout(rArm, 2, 5*time.Second); errno != 0 {
+		return fmt.Errorf("rArm wait for 2 CQEs: %w", errno)
 	}
 	gotArm := make(map[uint64]ioUringCQE)
 	for seq := range uint32(2) {

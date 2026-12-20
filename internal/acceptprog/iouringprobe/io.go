@@ -124,6 +124,11 @@ func testReadRegular() (err error) {
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("enter = (%d, %w), want (1, 0)", n, errno)
 	}
+	// enter returns once the SQE is submitted if a signal, such as Go's
+	// preemption SIGURG, ends its wait early. Wait for the CQE itself.
+	if errno := waitCQETimeout(r, 1, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait for CQE: %w", errno)
+	}
 	cqe := r.readCQE(0)
 	if cqe.UserData != 1 || cqe.Res != 4096 {
 		return fmt.Errorf("cqe = %+v, want UserData=1 Res=4096", cqe)
@@ -159,6 +164,11 @@ func testWriteRegular() error {
 	})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("enter = (%d, %w), want (1, 0)", n, errno)
+	}
+	// enter returns once the SQE is submitted if a signal, such as Go's
+	// preemption SIGURG, ends its wait early. Wait for the CQE itself.
+	if errno := waitCQETimeout(r, 1, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait for CQE: %w", errno)
 	}
 	cqe := r.readCQE(0)
 	if cqe.UserData != 2 || cqe.Res != int32(len(msg)) {
@@ -251,6 +261,11 @@ func readvCurPosStep(r *probeRing, fd int, step uint32, n1, n2 int, want string)
 	})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("enter %d = (%d, %w), want (1, 0)", step, n, errno)
+	}
+	// enter returns once the SQE is submitted if a signal, such as Go's
+	// preemption SIGURG, ends its wait early. Wait for the CQE itself.
+	if errno := waitCQETimeout(r, 1, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait for CQE: %w", errno)
 	}
 	if cqe := r.readCQE(step - 1); cqe.Res != 5 {
 		return fmt.Errorf("cqe[%d] = %+v, want Res=5", step-1, cqe)
@@ -368,6 +383,11 @@ func testWriteSocket() error {
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("enter writev socket = (%d, %w), want (1, 0)", n, errno)
 	}
+	// enter returns once the SQE is submitted if a signal, such as Go's
+	// preemption SIGURG, ends its wait early. Wait for the CQE itself.
+	if errno := waitCQETimeout(r, 1, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait for CQE: %w", errno)
+	}
 	cqe := r.readCQE(0)
 	if cqe.UserData != 20 || cqe.Res != 12 {
 		return fmt.Errorf("cqe = %+v, want UserData=20 Res=12", cqe)
@@ -406,6 +426,9 @@ func testFsync() (err error) {
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpFsync, FD: int32(f.Fd()), OpFlags: 1 << 7, UserData: 32})
 	if n, errno := r.enter(3, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 3 {
 		return fmt.Errorf("enter fsync = (%d, %w), want (3, 0)", n, errno)
+	}
+	if errno := waitCQETimeout(r, 3, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait for 3 CQEs: %w", errno)
 	}
 	// Unlinked async submissions can complete in any order; match by UserData.
 	got := make(map[uint64]int32, 3)

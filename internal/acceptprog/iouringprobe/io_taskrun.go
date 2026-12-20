@@ -594,6 +594,11 @@ func testNonblockAndRWFNowait() error {
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("submit RWF_NOWAIT read = (%d, %w), want (1, 0)", n, errno)
 	}
+	// enter returns once the SQE is submitted if a signal, such as Go's
+	// preemption SIGURG, ends its wait early. Wait for the CQE itself.
+	if errno := waitCQETimeout(r, 1, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait for CQE: %w", errno)
+	}
 	if cqe := r.readCQE(1); cqe.UserData != 131 || cqe.Res != -int32(unix.EAGAIN) {
 		return fmt.Errorf("RWF_NOWAIT cqe = %+v, want UserData=131 Res=-EAGAIN", cqe)
 	}
@@ -683,6 +688,9 @@ func batchDirAndWriteOnlyReads(r *probeRing, buf []byte) error {
 	if n, errno := r.enter(2, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 2 {
 		return fmt.Errorf("[EISDIR, EBADF] enter = (%d, %w), want (2, 0)", n, errno)
 	}
+	if errno := waitCQETimeout(r, 2, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait for 2 CQEs: %w", errno)
+	}
 	gotByUD := make(map[uint64]int32, 2)
 	for seq := uint32(2); seq < 4; seq++ {
 		c := r.readCQE(seq)
@@ -732,6 +740,11 @@ func checkFSizeWriteEFBIG(r *probeRing) error {
 	})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("RLIMIT_FSIZE enter = (%d, %w), want (1, 0)", n, errno)
+	}
+	// enter returns once the SQE is submitted if a signal, such as Go's
+	// preemption SIGURG, ends its wait early. Wait for the CQE itself.
+	if errno := waitCQETimeout(r, 1, 5*time.Second); errno != 0 {
+		return fmt.Errorf("wait for CQE: %w", errno)
 	}
 	if cqe := r.readCQE(4); cqe.UserData != 144 || cqe.Res != -int32(unix.EFBIG) {
 		return fmt.Errorf("RLIMIT_FSIZE cqe = %+v, want UserData=144 Res=-EFBIG", cqe)
