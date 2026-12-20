@@ -21,6 +21,7 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
@@ -536,6 +537,74 @@ func TestIOUringSQPollWaitSQReturnsToSubmitOnSignal(t *testing.T) {
 		})
 		if err != nil || n != 2 {
 			return fmt.Errorf("enter(to_submit=2, SQ_WAIT) with pending SIGURG = (%d, %w), want (2, nil)", n, err)
+		}
+		return nil
+	})
+}
+
+func TestIOUringSQPollDataAccessAfterMMExitGivesErrorCQE(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-mm-exit")
+	var (
+		ringFD    int32
+		params    linux.IOUringParams
+		ringsAddr hostarch.Addr
+		sqesAddr  hostarch.Addr
+		dataFD    int32
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, sqesAddr, err = setupSQPollRingForTask(task, h.scratch, 4, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 50,
+		})
+		if err != nil {
+			return err
+		}
+		root := task.FSContext().RootDirectory()
+		defer root.DecRef(task)
+		file, err := h.k.VFS().OpenAt(task, task.Credentials(), &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("/sqpoll-efault"),
+		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o644})
+		if err != nil {
+			return err
+		}
+		defer file.DecRef(task)
+		if _, err := file.Write(task, usermem.BytesIOSequence([]byte("abcdef")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		dataFD, err = task.NewFDFrom(0, file, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		// Submit READ into an unmapped user address; SQPOLL must post -EFAULT CQE.
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_READ,
+			Fd:               dataFD,
+			OffOrAddrOrCmdOp: 0,
+			AddrOrSpliceOff:  0x1000, // unmapped page
+			Len:              6,
+			UserData:         601,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if err := waitUserCQTail(task, ringsAddr, params, 1, 2*time.Second); err != nil {
+			return err
+		}
+		cqe, err := sqPollGetUserCQE(task, ringsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != 601 || cqe.Res != -int32(linuxerr.EFAULT.Errno()) {
+			return fmt.Errorf("unmapped READ cqe = %+v, want UserData=601 Res=-EFAULT", cqe)
+		}
+		if f := task.FDTable().Remove(task, ringFD); f != nil {
+			f.DecRef(task)
 		}
 		return nil
 	})

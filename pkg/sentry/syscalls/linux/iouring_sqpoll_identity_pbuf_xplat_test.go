@@ -18,11 +18,16 @@ import (
 	"fmt"
 	"testing"
 
+	"time"
+
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 func sqPollPushTail(task *kernel.Task, ringsAddr hostarch.Addr, params linux.IOUringParams, tail uint32) error {
@@ -158,4 +163,188 @@ func installSQPollRestrictions(task *kernel.Task, ringFD int32, restAddr, updAdd
 		return fmt.Errorf("REGISTER_RING_FDS: %w", err)
 	}
 	return nil
+}
+
+// submitTwoPipeReads submits 4-byte READs of rFDs[0] and rFDs[1] into
+// bufAddr and bufAddr+64 with user data firstUD and firstUD+1.
+func submitTwoPipeReads(task *kernel.Task, r *taskRingCursor, rFDs [2]int32, bufAddr hostarch.Addr, firstUD uint64) error {
+	for i, fd := range rFDs {
+		if err := r.queue(task, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              fd,
+			AddrOrSpliceOff: uint64(bufAddr + hostarch.Addr(i)*64),
+			Len:             4,
+			UserData:        firstUD + uint64(i),
+		}, 0); err != nil {
+			return err
+		}
+	}
+	if err := r.publish(task); err != nil {
+		return err
+	}
+	if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(r.ringFD)},
+		{Value: 2},
+	}); err != nil || n != 2 {
+		return fmt.Errorf("submit two pipe reads = (%d, %w), want (2, nil)", n, err)
+	}
+	return nil
+}
+
+// writeFromOtherGoroutine writes data to f from a new goroutine and returns
+// after the write ends. The task-work enqueue then runs off the task
+// goroutine.
+func writeFromOtherGoroutine(ctx context.Context, f *vfs.FileDescription, data []byte) {
+	wrote := make(chan struct{})
+	f.IncRef()
+	go func() {
+		defer f.DecRef(ctx)
+		_, _ = f.Write(ctx, usermem.BytesIOSequence(data), vfs.WriteOptions{})
+		close(wrote)
+	}()
+	<-wrote
+}
+
+// TestIOUringWaitDoesNotReturnEarlyOnTaskWorkInterrupt verifies that a
+// synthetic Task.Interrupt sent by taskCtx.enqueue before Ring.Wait installs
+// enterWakeCh does not cause io_uring_enter(GETEVENTS) to return before
+// min_complete CQEs are visible.
+func TestIOUringWaitDoesNotReturnEarlyOnTaskWorkInterrupt(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-wait-tw-intr")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if f := task.FDTable().Remove(task, ringFD); f != nil {
+				f.DecRef(task)
+			}
+		}()
+
+		rFD1, _, rF1, wF1, err := makePipeFDs(task, h.scratch+256)
+		if err != nil {
+			return err
+		}
+		defer rF1.DecRef(task)
+		defer wF1.DecRef(task)
+
+		rFD2, _, rF2, wF2, err := makePipeFDs(task, h.scratch+288)
+		if err != nil {
+			return err
+		}
+		defer rF2.DecRef(task)
+		defer wF2.DecRef(task)
+
+		if err := submitTwoPipeReads(task, &taskRingCursor{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}, [2]int32{rFD1, rFD2}, h.scratch+512, 501); err != nil {
+			return err
+		}
+
+		// Trigger taskCtx.enqueue from another goroutine while enterWakeCh is
+		// nil so taskCtx.enqueue calls task.Interrupt before Ring.Wait starts.
+		sctx := h.k.SupervisorContext()
+		writeFromOtherGoroutine(sctx, wF1, []byte("aa"))
+
+		// Complete the second pipe read shortly after Ring.Wait blocks.
+		wF2.IncRef()
+		go func() {
+			defer wF2.DecRef(sctx)
+			time.Sleep(20 * time.Millisecond)
+			_, _ = wF2.Write(sctx, usermem.BytesIOSequence([]byte("bbb")), vfs.WriteOptions{})
+		}()
+
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0); err != nil {
+			return fmt.Errorf("io_uring_enter(GETEVENTS, min=2): %w", err)
+		}
+		cqTail, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
+		if err != nil {
+			return err
+		}
+		if cqTail != 2 {
+			return fmt.Errorf("cq.tail after GETEVENTS(min=2) = %d, want 2", cqTail)
+		}
+		seen, err := cqeResultsByUserData(task, ringsAddr, params, 2)
+		if err != nil {
+			return err
+		}
+		if len(seen) != 2 || seen[501] != 2 || seen[502] != 3 {
+			return fmt.Errorf("cqes = %+v, want 501:2 and 502:3", seen)
+		}
+		return nil
+	})
+}
+
+// TestIOUringWaitPreservesRealSignalWithTaskWorkInterrupt verifies that
+// clearing a synthetic task-work interrupt in Ring.Wait never swallows a
+// concurrent real signal delivered to the waiting task.
+func TestIOUringWaitPreservesRealSignalWithTaskWorkInterrupt(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-wait-tw-real-sig")
+	h.run(t, func(task *kernel.Task) error {
+		act := linux.SigAction{Handler: 0x1000}
+		actAddr := h.scratch + 128
+		if _, err := act.CopyOut(task, actAddr); err != nil {
+			return err
+		}
+		if _, _, err := RtSigaction(task, 0, arch.SyscallArguments{
+			{Value: uintptr(linux.SIGUSR1)},
+			{Value: uintptr(actAddr)},
+			{Value: 0},
+			{Value: 8},
+		}); err != nil {
+			return fmt.Errorf("rt_sigaction(SIGUSR1): %w", err)
+		}
+
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if f := task.FDTable().Remove(task, ringFD); f != nil {
+				f.DecRef(task)
+			}
+		}()
+
+		rFD1, _, rF1, wF1, err := makePipeFDs(task, h.scratch+256)
+		if err != nil {
+			return err
+		}
+		defer rF1.DecRef(task)
+		defer wF1.DecRef(task)
+
+		rFD2, _, rF2, wF2, err := makePipeFDs(task, h.scratch+288)
+		if err != nil {
+			return err
+		}
+		defer rF2.DecRef(task)
+		defer wF2.DecRef(task)
+
+		if err := submitTwoPipeReads(task, &taskRingCursor{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}, [2]int32{rFD1, rFD2}, h.scratch+512, 601); err != nil {
+			return err
+		}
+
+		sctx := h.k.SupervisorContext()
+		writeFromOtherGoroutine(sctx, wF1, []byte("aa"))
+
+		// Deliver a real unmasked SIGUSR1 alongside the synthetic task-work
+		// interrupt while the second pipe read stays blocked.
+		if err := h.k.SendExternalSignalThreadGroup(task.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGUSR1)}); err != nil {
+			return fmt.Errorf("SendExternalSignalThreadGroup(SIGUSR1): %w", err)
+		}
+
+		start := time.Now()
+		if _, err := ioUringEnterWithin(task, ringFD, 0, 2, 0, 2*time.Second); err != nil {
+			return fmt.Errorf("io_uring_enter(GETEVENTS, min=2) with SIGUSR1: %w", err)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			return fmt.Errorf("io_uring_enter waited %v despite pending SIGUSR1", elapsed)
+		}
+		cqTail, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
+		if err != nil {
+			return err
+		}
+		if cqTail != 1 {
+			return fmt.Errorf("cq.tail after SIGUSR1-interrupted GETEVENTS = %d, want 1", cqTail)
+		}
+		return nil
+	})
 }

@@ -26,8 +26,10 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -445,4 +447,232 @@ func TestIOUringLinkedAsyncCancelOnPeerSyncCancelDoesNotBlockPause(t *testing.T)
 
 	lc.end()
 	waitDrained(t, h, 1, "after the linger ended")
+}
+
+// unmapNotifyMappable reports when its mapping is removed, which happens when
+// the address space that maps it is torn down after its last user drops.
+type unmapNotifyMappable struct {
+	once    sync.Once
+	removed chan struct{}
+}
+
+func (*unmapNotifyMappable) AddMapping(gvcontext.Context, memmap.MappingSpace, hostarch.AddrRange, uint64, bool) error {
+	return nil
+}
+
+func (m *unmapNotifyMappable) RemoveMapping(gvcontext.Context, memmap.MappingSpace, hostarch.AddrRange, uint64, bool) {
+	m.once.Do(func() { close(m.removed) })
+}
+
+func (*unmapNotifyMappable) CopyMapping(gvcontext.Context, memmap.MappingSpace, hostarch.AddrRange, hostarch.AddrRange, uint64, bool) error {
+	return nil
+}
+
+func (*unmapNotifyMappable) Translate(gvcontext.Context, memmap.MappableRange, memmap.MappableRange, hostarch.AccessType) ([]memmap.Translation, error) {
+	return nil, linuxerr.EFAULT
+}
+
+func (*unmapNotifyMappable) MayUseHugepages() bool { return false }
+
+func (*unmapNotifyMappable) InvalidateUnsavable(gvcontext.Context) error { return nil }
+
+// lingeringChain is a ring of an owner process with two parked requests: a
+// POLL_ADD that holds the last reference of a lingering socket, then a
+// POLL_ADD hard-linked to a READ. The deferred READ captures the owner's
+// memory manager and descriptor table.
+type lingeringChain struct {
+	ringFD    int32
+	ringsAddr hostarch.Addr
+	sqesAddr  hostarch.Addr
+}
+
+func setupLingeringChain(t *testing.T, owner *ckptTaskHarness, lc *lingerControl) *lingeringChain {
+	t.Helper()
+	ch := &lingeringChain{}
+	page := uint64(hostarch.PageSize)
+	owner.run(t, func(task *kernel.Task) error {
+		var (
+			params linux.IOUringParams
+			err    error
+		)
+		ch.ringFD, params, ch.ringsAddr, ch.sqesAddr, err = ckptSetupRing(task, owner.scratch, 8, linux.IORING_SETUP_NO_SQARRAY)
+		if err != nil {
+			return err
+		}
+		sockFD, err := installLingeringFD(task, lc.file(), "[test-lingering-socket]")
+		if err != nil {
+			return err
+		}
+		quietFD, err := installLingeringFD(task, quietLingeringFD(), "[test-quiet-file]")
+		if err != nil {
+			return err
+		}
+		var sqTail uint32
+		if err := newQ2RawRing(ch.ringFD, params, ch.ringsAddr, ch.sqesAddr, &sqTail).submit(task, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_POLL_ADD,
+			Fd:       sockFD,
+			UserData: 0x7801,
+		}, linux.POLLIN); err != nil {
+			return err
+		}
+		// The first cancelled request now holds the last socket reference.
+		if _, err := ckptInvokeSyscall(task, ckptSysClose, arch.SyscallArguments{{Value: uintptr(sockFD)}}); err != nil {
+			return fmt.Errorf("close(socket): %w", err)
+		}
+		// POLL_ADD (IOSQE_IO_HARDLINK) -> READ: the READ captures the
+		// owner's memory manager and descriptor table.
+		if err := ckptPutSQE(task, ch.sqesAddr, sqTail&(params.SqEntries-1), linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_POLL_ADD,
+			Flags:    linux.IOSQE_IO_HARDLINK,
+			Fd:       quietFD,
+			UserData: 0x7802,
+		}, linux.POLLIN); err != nil {
+			return err
+		}
+		if err := ckptPutSQE(task, ch.sqesAddr, (sqTail+1)&(params.SqEntries-1), linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              quietFD,
+			AddrOrSpliceOff: uint64(owner.scratch + 2*hostarch.Addr(page)),
+			Len:             8,
+			UserData:        0x7803,
+		}, 0); err != nil {
+			return err
+		}
+		sqTail += 2
+		if err := ckptPutU32(task, ch.ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
+			return err
+		}
+		n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{{Value: uintptr(ch.ringFD)}, {Value: 2}})
+		if err != nil || n != 2 {
+			return fmt.Errorf("io_uring_enter(POLL_ADD -> READ) = (%d, %w), want 2", n, err)
+		}
+		return nil
+	})
+	return ch
+}
+
+// TestIOUringTeardownReleasesMMBeforeLingeringSocket closes a ring whose
+// release cancels two requests: first a POLL_ADD holding the last reference
+// of a lingering socket, then a POLL_ADD whose hard-linked READ pins the
+// owner's memory manager. While the socket release lingers, the owner's last
+// task exits. The READ's memory manager reference must not wait for the
+// unrelated socket release: the owner's address space is torn down at once.
+func TestIOUringTeardownReleasesMMBeforeLingeringSocket(t *testing.T) {
+	h := bootCkptIOUringKernel(t, "iouring-teardown-mm-order")
+	lc := newLingerControl(t)
+	notify := &unmapNotifyMappable{removed: make(chan struct{})}
+
+	owner := spawnCkptPeerTask(t, h)
+	page := uint64(hostarch.PageSize)
+	owner.run(t, func(task *kernel.Task) error {
+		_, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
+			Length:   page,
+			Perms:    hostarch.Read,
+			MaxPerms: hostarch.AnyAccess,
+			Mappable: notify,
+		})
+		return err
+	})
+	ch := setupLingeringChain(t, owner, lc)
+	owner.run(t, func(task *kernel.Task) error {
+		// Drop the ring mappings so close(ring) drops the last reference.
+		if err := task.MemoryManager().MUnmap(task, ch.ringsAddr, page); err != nil {
+			return err
+		}
+		return task.MemoryManager().MUnmap(task, ch.sqesAddr, page)
+	})
+
+	closeDone := owner.runAsync(func(task *kernel.Task) error {
+		_, err := ckptInvokeSyscall(task, ckptSysClose, arch.SyscallArguments{{Value: uintptr(ch.ringFD)}})
+		return err
+	})
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("close(ring): %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		lc.end()
+		t.Fatal("close(ring) blocked in the lingering socket release")
+	}
+	lc.waitStarted(t, "ring release")
+
+	killThreadGroupAndWait(t, owner)
+	select {
+	case <-notify.removed:
+	case <-time.After(3 * time.Second):
+		lc.end()
+		<-notify.removed
+		t.Fatal("the owner's memory manager outlived its last task until an unrelated socket release finished")
+	}
+
+	lc.end()
+	waitDrained(t, h, 0, "after the linger ended")
+}
+
+// newTestPipe returns the read end of a new pipe and installs its write end
+// in task's descriptor table, which then holds the only writer reference.
+func newTestPipe(task *kernel.Task) (*vfs.FileDescription, error) {
+	r, w, err := pipefs.NewConnectedPipeFDs(task, task.Kernel().PipeMount(), 0)
+	if err != nil {
+		return nil, err
+	}
+	defer w.DecRef(task)
+	if _, err := task.NewFDFrom(0, w, kernel.FDFlags{}); err != nil {
+		r.DecRef(task)
+		return nil, err
+	}
+	return r, nil
+}
+
+// waitPipeHangup waits until the last writer of the pipe read end r closes.
+func waitPipeHangup(r *vfs.FileDescription, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for r.Readiness(waiter.EventHUp)&waiter.EventHUp == 0 {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return true
+}
+
+// TestIOUringTaskExitClosesPipeBeforeLingeringSocketDrop kills the owner of
+// a parked chain whose first request holds the last reference of a lingering
+// socket and whose linked READ holds the owner's descriptor table. The table
+// holds the only writer of a pipe. Exit cancellation must not make the
+// table's release, and with it the pipe's end of file, wait for the
+// unrelated socket release.
+func TestIOUringTaskExitClosesPipeBeforeLingeringSocketDrop(t *testing.T) {
+	h := bootCkptIOUringKernel(t, "iouring-exit-pipe-before-linger")
+	lc := newLingerControl(t)
+	owner := spawnCkptPeerTask(t, h)
+
+	var pipeR *vfs.FileDescription
+	owner.run(t, func(task *kernel.Task) error {
+		var err error
+		pipeR, err = newTestPipe(task)
+		return err
+	})
+	t.Cleanup(func() { pipeR.DecRef(h.k.SupervisorContext()) })
+	setupLingeringChain(t, owner, lc)
+
+	exited := killThreadGroup(t, owner)
+	lc.waitStarted(t, "exit cancellation")
+	if !waitPipeHangup(pipeR, 3*time.Second) {
+		lc.end()
+		<-exited
+		t.Fatal("the exiting owner's pipe writer stayed open behind an unrelated lingering socket release")
+	}
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		lc.end()
+		<-exited
+		t.Fatal("the owner's exit waited for a lingering socket release")
+	}
+	pauseMustReturnPromptly(t, h, lc, "a lingering socket release of an exited owner")
+
+	lc.end()
+	waitDrained(t, h, 0, "after the linger ended")
 }
