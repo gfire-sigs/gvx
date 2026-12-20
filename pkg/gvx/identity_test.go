@@ -68,6 +68,14 @@ func TestHostsWithEntriesOnAnEmptyFile(t *testing.T) {
 	}
 }
 
+func TestHostsWithEntriesAddsLowercaseAlias(t *testing.T) {
+	got := string(hostsWithEntries(nil, "Platypus"))
+	want := netbackend.DefaultGuestIPv4 + "\tPlatypus platypus\n" + netbackend.HostGatewayIPv4 + "\thost.docker.internal\n"
+	if got != want {
+		t.Errorf("hostsWithEntries(nil, Platypus) = %q, want %q", got, want)
+	}
+}
+
 func TestHostIdentityUser(t *testing.T) {
 	passwd := []byte("root:x:0:0:root:/root:/bin/sh\nme:x:1000:1000::/home/me:/bin/sh\n")
 	tests := []struct {

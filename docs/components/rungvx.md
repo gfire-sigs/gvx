@@ -153,6 +153,7 @@ This table maps every registered subcommand to its implementing function and fil
 | `--privileged` | Defaults of `NetRaw`, `AllowPacketSocketWrite`, and `AllowSUID` | `run_flags.go` |
 | `-wg-conf`, `-wg-config` | `WireGuardConfigPath` (deprecated; use `-net=wg,conf=FILE`) | `run_flags.go` |
 | `--host-dns` | `HostDNSServers` | `imagecmd.go` |
+| `--dns-stub` | `DNSStubAddrs` | `run_flags.go` |
 | `-p`, `--publish` | `PortForwards` | `run_flags.go` |
 | `-P`, `--auto-publish`, `--auto-publish-addr` | `PublishAll`, `AutoPublishPorts`, `AutoPublishAddr` | `run_flags.go` |
 | `--dynamic-ports`, `--dynamic-ports-addr` | `DynamicPorts`, `DynamicPortAddrs` | `run_flags.go` |

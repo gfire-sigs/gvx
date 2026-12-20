@@ -232,6 +232,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `--host-ca-certs` | Inject host root CA certificates into the guest upper layer (Section 4.10). |
 | `-registry-url URL` | Override the registry base URL for an image reference. |
 | `--host-dns IP[:PORT]` | Explicit host DNS server (repeatable; accepted by `run`, `pull`, `push`, and `save`). |
+| `--dns-stub IP[:PORT]` | Extra in-guest IPv4 DNS stub listener (default port 53, UDP and TCP, repeatable or comma-separated; NAT mode on `run` and `restore`; pass again on `restore`). |
 | `-cache-dir DIR` | Override the layer cache directory. Named volumes then live in `DIR/volumes` unless `-volume-dir` is set. |
 | `-volume-dir DIR` | Override the named volume directory (takes precedence over `-cache-dir` and `GVX_VOLUME_DIR`). |
 | `-keep-blobs` | Retain compressed layer blobs in cache (`GVX_KEEP_BLOBS`) for offline `save` and `push`. |

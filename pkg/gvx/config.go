@@ -363,6 +363,13 @@ type Config struct {
 	// that names its own DNS servers keeps them for the guest relay.
 	HostDNSServers []string
 
+	// DNSStubAddrs lists extra in-guest IPv4 UDP and TCP endpoints (such as
+	// 127.0.0.11:53) that the virtual DNS relay answers in NAT mode.
+	// Configured endpoints bypass IsolateLAN and egress filters and take
+	// precedence over matching guest loopback binds. Checkpoints do not record
+	// this list; pass it again on Restore.
+	DNSStubAddrs []netip.AddrPort
+
 	// NetRaw lets the guest open raw IP sockets and use iptables, as the runsc
 	// flag --net-raw does. dockerd and its bridge network need it. A raw
 	// socket can send packets with any source address on the guest network,
@@ -759,6 +766,17 @@ func ParseHostDNSServers(raw []string) ([]netip.AddrPort, error) {
 	return servers, nil
 }
 
+// ParseDNSStubAddrs validates raw stub DNS addresses for Config.DNSStubAddrs.
+// Each entry is a bare IPv4 address (defaulting to port 53) or "ipv4:port". It
+// skips empty entries and wraps invalid entries with ErrInvalidConfig.
+func ParseDNSStubAddrs(raw []string) ([]netip.AddrPort, error) {
+	addrs, err := netbackend.ParseDNSStubAddrs(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: DNS stub addresses: %w", ErrInvalidConfig, err)
+	}
+	return addrs, nil
+}
+
 // normalize applies defaults and rejects contradictory settings before New
 // opens any host handle. Every rejection wraps ErrInvalidConfig.
 func (c *Config) normalize() error {
@@ -782,6 +800,12 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	for _, ap := range hostDNS {
 		c.HostDNSServers = append(c.HostDNSServers, ap.String())
 	}
+	hasDNSStubs := len(c.DNSStubAddrs) > 0
+	dnsStubs, err := netbackend.ValidateDNSStubAddrs(c.DNSStubAddrs)
+	if err != nil {
+		return fmt.Errorf("%w: DNS stub addresses: %w", ErrInvalidConfig, err)
+	}
+	c.DNSStubAddrs = dnsStubs
 	if c.LayerCache != nil {
 		if strings.TrimSpace(c.LayerCache.Dir()) == "" {
 			return fmt.Errorf("%w: LayerCache must be constructed via NewLayerCache, NewLayerCacheWithOptions, or oci.NewLayerCacheWithOptions", ErrInvalidConfig)
@@ -884,6 +908,9 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.LookupHost != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: LookupHost requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if hasDNSStubs && c.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: DNSStubAddrs requires network mode %q", ErrInvalidConfig, NetModeNAT)
 	}
 	if len(c.IsolateLANAllow) > 0 {
 		if c.NetworkMode != NetModeNAT {

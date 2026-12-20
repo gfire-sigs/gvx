@@ -100,7 +100,8 @@ type StreamInterceptor func(ctx context.Context, dstAddr string, guestConn, host
 // drops its SYN silently, matching a policy denial, unless
 // NATConfig.TCPEgressReset is set. The filter runs on the packet path of the
 // guest stack, so it must return quickly and be safe for concurrent use.
-// Connections to the virtual resolver at 10.0.2.3:53 bypass it.
+// Connections to the virtual resolver at 10.0.2.3:53 and configured
+// DNSStubAddrs bypass it.
 type TCPEgressFilter func(dst netip.AddrPort) bool
 
 // UDPEgressFilter reports whether the forwarder may relay a guest UDP flow to
@@ -108,7 +109,8 @@ type TCPEgressFilter func(dst netip.AddrPort) bool
 // before it dials a new flow. It drops the datagrams of a denied flow and
 // calls the filter again for each later datagram of that flow. It runs on the
 // packet path of the guest stack, so it must return quickly and be safe for
-// concurrent use. Queries to the virtual resolver at 10.0.2.3:53 bypass it.
+// concurrent use. Queries to the virtual resolver at 10.0.2.3:53 and
+// configured DNSStubAddrs bypass it.
 type UDPEgressFilter func(dst netip.AddrPort) bool
 
 // NATConfig configures the Track A L4 NAT forwarder.
@@ -146,11 +148,18 @@ type NATConfig struct {
 	// discovered before lockdown.
 	LookupHost func(ctx context.Context, host string) ([]netip.Addr, error)
 
-	// DNSServers specifies upstream host DNS servers ("ip:port") for the
+	// DNSServers lists upstream host DNS servers ("ip:port") for the
 	// virtual DNS relay. When empty, the host resolver configuration is
 	// discovered: /etc/resolv.conf on macOS and the adapter DNS servers on
 	// Windows. When the host has none, the relay answers SERVFAIL.
 	DNSServers []string
+
+	// DNSStubAddrs lists extra in-guest IPv4 UDP and TCP endpoints (such as
+	// 127.0.0.11:53) served by the same virtual DNS relay as 10.0.2.3:53.
+	// Configured endpoints bypass IsolateLAN and egress filters and take
+	// precedence over matching guest loopback binds. Checkpoints do not record
+	// this list; pass it again on restore.
+	DNSStubAddrs []netip.AddrPort
 
 	// Tuning sets the MTU of eth0, the UDP session limit and idle time, the
 	// dial time, the SYN backlog, and the DNS time limits. The zero value
@@ -199,18 +208,23 @@ type NATConfig struct {
 type NATForwarder struct {
 	// stack stands for the host network. Its forwarders relay the guest
 	// connections. Close closes it.
-	stack       *stack.Stack
-	cfg         NATConfig
-	log         *slog.Logger
-	upstreamDNS []string
-	dnsSearch   []string
-	dnsOptions  []string
-	dnsSem      chan struct{}
+	stack            *stack.Stack
+	stubStack        *stack.Stack
+	dnsStubs         map[netip.AddrPort]struct{}
+	loopbackDNSStubs map[netip.AddrPort]struct{}
+	cfg              NATConfig
+	log              *slog.Logger
+	upstreamDNS      []string
+	dnsSearch        []string
+	dnsOptions       []string
+	dnsSem           chan struct{}
 	// paused is true between QuiesceForSave and ResumeAfterSave. While it is
 	// true, both ends of the eth0 link drop every packet.
-	paused     *atomic.Bool
-	relayOwner stack.NATRelayOwner
-	packetLink atomic.Pointer[natBandwidthLink]
+	paused         *atomic.Bool
+	relayOwner     stack.NATRelayOwner
+	packetLink     atomic.Pointer[natBandwidthLink]
+	stubPacketLink atomic.Pointer[natBandwidthLink]
+	stubGate       atomic.Pointer[gatedPausableLink]
 	// tcpRelaySem and dnsFlowSem count the running TCP relays and DNS flows.
 	// A nil channel means no limit.
 	tcpRelaySem          chan struct{}
@@ -318,11 +332,20 @@ func (nf *NATForwarder) QuiesceForSave() {
 	if link := nf.packetLink.Load(); link != nil {
 		link.stop(false)
 	}
+	if link := nf.stubPacketLink.Load(); link != nil {
+		link.stop(false)
+	}
+	if gate := nf.stubGate.Load(); gate != nil {
+		gate.drain()
+	}
 }
 
 // ResumeAfterSave restores the packet flow that QuiesceForSave stopped.
 func (nf *NATForwarder) ResumeAfterSave() error {
 	if link := nf.packetLink.Load(); link != nil {
+		link.start()
+	}
+	if link := nf.stubPacketLink.Load(); link != nil {
 		link.start()
 	}
 	if nf.paused != nil {
@@ -331,15 +354,12 @@ func (nf *NATForwarder) ResumeAfterSave() error {
 	return nil
 }
 
-// NewLoopbackStack creates a pure-Go Netstack configured with lo (127.0.0.1/8)
-// and a loopback route table. A new network namespace of the guest also gets
-// this stack, as a new namespace on Linux has only lo.
-func NewLoopbackStack(opts StackOptions) (*stack.Stack, error) {
+func newConfiguredLoopbackStack(opts StackOptions, configure func(*stack.Stack, tcpip.NICID) error) (*stack.Stack, error) {
 	s, err := newStack(opts)
 	if err != nil {
 		return nil, err
 	}
-	if err := configureLoopbackNIC(s, LoopbackNICID); err != nil {
+	if err := configure(s, LoopbackNICID); err != nil {
 		s.Close()
 		return nil, err
 	}
@@ -350,6 +370,13 @@ func NewLoopbackStack(opts StackOptions) (*stack.Stack, error) {
 		},
 	})
 	return s, nil
+}
+
+// NewLoopbackStack creates a pure-Go Netstack configured with lo (127.0.0.1/8)
+// and a loopback route table. A new network namespace of the guest also gets
+// this stack, as a new namespace on Linux has only lo.
+func NewLoopbackStack(opts StackOptions) (*stack.Stack, error) {
+	return newConfiguredLoopbackStack(opts, configureLoopbackNIC)
 }
 
 // AttachRestoredLoopbackStack reconfigures lo (127.0.0.1/8) and the loopback
@@ -397,8 +424,17 @@ func NewNATStack(cfg NATConfig) (*stack.Stack, *NATForwarder, error) {
 	if err := ValidateIsolateLANAllow(cfg.IsolateLANAllow); err != nil {
 		return nil, nil, err
 	}
-	s, err := NewLoopbackStack(cfg.Stack)
+	stubAddrs, err := ValidateDNSStubAddrs(cfg.DNSStubAddrs)
 	if err != nil {
+		return nil, nil, err
+	}
+	cfg.DNSStubAddrs = stubAddrs
+	fwd := newNATForwarder(cfg)
+	s, err := newConfiguredLoopbackStack(cfg.Stack, func(st *stack.Stack, nicID tcpip.NICID) error {
+		return configureNATLoopbackNIC(st, nicID, fwd)
+	})
+	if err != nil {
+		_ = fwd.Close()
 		return nil, nil, err
 	}
 	// eth0 has the MTU of an Ethernet link by default, as on a Linux node and
@@ -406,7 +442,6 @@ func NewNATStack(cfg NATConfig) (*stack.Stack, *NATForwarder, error) {
 	// tunnels from it: flannel uses the MTU of eth0 minus 50 for vxlan and
 	// minus 80 for WireGuard. The loopback device keeps the MTU of 65536.
 	guestEP, hostEP := pipe.New("", "", uint32(cfg.Tuning.Int(tuning.NATMTU)))
-	fwd := newNATForwarder(cfg)
 	hostStack, err := newNATHostStack(fwd.hostLink(checksumOffloadEndpoint{hostEP}))
 	if err != nil {
 		_ = fwd.Close()
@@ -547,19 +582,22 @@ func newNATForwarder(cfg NATConfig) *NATForwarder {
 		log = discardLogger
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	allStubs, loopStubs := buildDNSStubMaps(cfg.DNSStubAddrs)
 	nf := &NATForwarder{
-		cfg:         cfg,
-		log:         log,
-		upstreamDNS: upstream,
-		dnsSearch:   dnsSearch,
-		dnsOptions:  dnsOptions,
-		dnsSem:      make(chan struct{}, maxConcurrentDNS),
-		paused:      new(atomic.Bool),
-		tcpRelaySem: make(chan struct{}, maxNATTCPRelays),
-		dnsFlowSem:  make(chan struct{}, maxNATDNSFlows),
-		udpSessions: newUDPSessionTable(cfg.Tuning.Int(tuning.NATUDPSessions)),
-		ctx:         ctx,
-		cancel:      cancel,
+		dnsStubs:         allStubs,
+		loopbackDNSStubs: loopStubs,
+		cfg:              cfg,
+		log:              log,
+		upstreamDNS:      upstream,
+		dnsSearch:        dnsSearch,
+		dnsOptions:       dnsOptions,
+		dnsSem:           make(chan struct{}, maxConcurrentDNS),
+		paused:           new(atomic.Bool),
+		tcpRelaySem:      make(chan struct{}, maxNATTCPRelays),
+		dnsFlowSem:       make(chan struct{}, maxNATDNSFlows),
+		udpSessions:      newUDPSessionTable(cfg.Tuning.Int(tuning.NATUDPSessions)),
+		ctx:              ctx,
+		cancel:           cancel,
 	}
 	nf.SetIsolateLAN(cfg.IsolateLAN)
 	nf.dialTimeoutNS.Store(int64(cfg.Tuning.Duration(tuning.NATDialTimeout)))
@@ -865,7 +903,7 @@ func (nf *NATForwarder) AttachRestoredStackWithConfig(restored *stack.Stack, eth
 		return err
 	}
 	restored.ResetConfig()
-	if err := configureLoopbackNIC(restored, LoopbackNICID); err != nil {
+	if err := configureNATLoopbackNIC(restored, LoopbackNICID, nf); err != nil {
 		guestEP.Close()
 		hostEP.Close()
 		return err
@@ -903,14 +941,27 @@ func (nf *NATForwarder) Close() error {
 	nf.mu.Lock()
 	wasClosed := nf.closed
 	nf.closed = true
+	stubStack := nf.stubStack
+	nf.stubStack = nil
+	stubLink := nf.stubPacketLink.Swap(nil)
+	stubGate := nf.stubGate.Swap(nil)
 	nf.mu.Unlock()
 	nf.cancel()
 	if link := nf.packetLink.Swap(nil); link != nil {
 		link.stop(true)
 	}
+	if stubLink != nil {
+		stubLink.stop(true)
+	}
+	if stubGate != nil {
+		stubGate.drain()
+	}
 	nf.wg.Wait()
 	if !wasClosed && nf.stack != nil {
 		nf.stack.Close()
+	}
+	if stubStack != nil {
+		stubStack.Destroy()
 	}
 	return nil
 }
@@ -1042,46 +1093,14 @@ func (nf *NATForwarder) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	flow := natEgressFlow(id, uint8(header.TCPProtocolNumber), dstIP)
-	// Intercept TCP DNS queries to the virtual DNS relay (10.0.2.3:53).
-	if dstIP.Unmap() == natVirtualDNSIP && id.Local.Port() == DefaultDNSPort {
-		ctx, release, allowed := nf.cfg.Policy.Track(nf.ctx, flow)
-		if !allowed {
-			r.Complete(false)
-			return
-		}
-		if !tryAcquire(nf.dnsFlowSem) {
-			release()
-			nf.log.Debug("netbackend: reject guest DNS connection: too many DNS flows")
-			r.CompleteNATRejection(nil)
-			return
-		}
-		if !nf.spawn(func() {
-			defer releaseSlot(nf.dnsFlowSem)
-			defer release()
-			var wq waiter.Queue
-			ep, tcpErr := r.CreateNATRelayEndpoint(ctx, &wq)
-			if tcpErr != nil {
-				if ctx.Err() != nil {
-					r.Complete(false)
-				} else {
-					r.CompleteNATRejection(nil)
-				}
-				return
-			}
-			r.Complete(false)
-			if ctx.Err() != nil {
-				ep.Abort()
-				return
-			}
-			nf.serveTCPDNS(ctx, gonet.NewTCPConn(&wq, ep), flow)
-		}) {
-			releaseSlot(nf.dnsFlowSem)
-			release()
-			r.CompleteNATRejection(nil)
-		}
+	// Intercept TCP DNS queries to 10.0.2.3:53 and configured DNS stub addresses.
+	if nf.isDNSAddr(dstIP, id.Local.Port()) {
+		actual, virtual := dnsPolicyFlows(id.Remote.Addr(), dstIP, id.Local.Port(), uint8(header.TCPProtocolNumber))
+		nf.handleDNSTCP(r, actual, virtual)
 		return
 	}
+
+	flow := natEgressFlow(id, uint8(header.TCPProtocolNumber), dstIP)
 
 	target, err := nf.resolveOutboundTarget(header.TCPProtocolNumber, dstIP, id.Local.Port())
 	if err != nil {
@@ -1181,6 +1200,76 @@ func (nf *NATForwarder) relayTCP(r *tcp.ForwarderRequest, targetAddr string, flo
 	relayBidirectional(ctx, guestConn, hostConn, nf.cfg.Bandwidth)
 }
 
+func (nf *NATForwarder) handleDNSTCP(r *tcp.ForwarderRequest, actual, virtual NATPolicyFlow) {
+	ctx, release, allowed := nf.cfg.Policy.TrackDNSStub(nf.ctx, actual, virtual)
+	if !allowed {
+		r.Complete(false)
+		return
+	}
+	if !tryAcquire(nf.dnsFlowSem) {
+		release()
+		nf.log.Debug("netbackend: reject guest DNS connection: too many DNS flows")
+		r.CompleteNATRejection(nil)
+		return
+	}
+	if !nf.spawn(func() {
+		defer releaseSlot(nf.dnsFlowSem)
+		defer release()
+		var wq waiter.Queue
+		ep, tcpErr := r.CreateNATRelayEndpoint(ctx, &wq)
+		if tcpErr != nil {
+			if ctx.Err() != nil {
+				r.Complete(false)
+			} else {
+				r.CompleteNATRejection(nil)
+			}
+			return
+		}
+		r.Complete(false)
+		if ctx.Err() != nil {
+			ep.Abort()
+			return
+		}
+		nf.serveTCPDNS(ctx, gonet.NewTCPConn(&wq, ep), actual, virtual)
+	}) {
+		releaseSlot(nf.dnsFlowSem)
+		release()
+		r.CompleteNATRejection(nil)
+	}
+}
+
+func (nf *NATForwarder) handleDNSUDP(r *udp.ForwarderRequest, actual, virtual NATPolicyFlow) bool {
+	ctx, release, allowed := nf.cfg.Policy.TrackDNSStub(nf.ctx, actual, virtual)
+	if !allowed {
+		// A policy denial is a drop, not an unknown-port ICMP error.
+		return true
+	}
+	if !tryAcquire(nf.dnsFlowSem) {
+		release()
+		nf.log.Debug("netbackend: drop guest DNS flow: too many DNS flows")
+		return false
+	}
+	var wq waiter.Queue
+	ep, tcpErr := r.CreateEndpoint(&wq)
+	if tcpErr != nil {
+		releaseSlot(nf.dnsFlowSem)
+		release()
+		return false
+	}
+	guestConn := gonet.NewUDPConn(&wq, ep)
+	if !nf.spawn(func() {
+		defer releaseSlot(nf.dnsFlowSem)
+		defer release()
+		nf.serveUDPDNS(ctx, guestConn, actual, virtual)
+	}) {
+		releaseSlot(nf.dnsFlowSem)
+		release()
+		_ = guestConn.Close()
+		return false
+	}
+	return true
+}
+
 func (nf *NATForwarder) handleUDP(r *udp.ForwarderRequest) bool {
 	defer r.Release()
 	id := r.ID()
@@ -1189,39 +1278,13 @@ func (nf *NATForwarder) handleUDP(r *udp.ForwarderRequest) bool {
 		return false
 	}
 
-	flow := natEgressFlow(id, uint8(header.UDPProtocolNumber), dstIP)
-	// Intercept UDP DNS queries to the virtual DNS relay (10.0.2.3:53).
-	if dstIP.Unmap() == natVirtualDNSIP && id.Local.Port() == DefaultDNSPort {
-		ctx, release, allowed := nf.cfg.Policy.Track(nf.ctx, flow)
-		if !allowed {
-			// A policy denial is a drop, not an unknown-port ICMP error.
-			return true
-		}
-		if !tryAcquire(nf.dnsFlowSem) {
-			release()
-			nf.log.Debug("netbackend: drop guest DNS flow: too many DNS flows")
-			return false
-		}
-		var wq waiter.Queue
-		ep, tcpErr := r.CreateEndpoint(&wq)
-		if tcpErr != nil {
-			releaseSlot(nf.dnsFlowSem)
-			release()
-			return false
-		}
-		guestConn := gonet.NewUDPConn(&wq, ep)
-		if !nf.spawn(func() {
-			defer releaseSlot(nf.dnsFlowSem)
-			defer release()
-			nf.serveUDPDNS(ctx, guestConn, flow)
-		}) {
-			releaseSlot(nf.dnsFlowSem)
-			release()
-			_ = guestConn.Close()
-			return false
-		}
-		return true
+	// Intercept UDP DNS queries to 10.0.2.3:53 and configured DNS stub addresses.
+	if nf.isDNSAddr(dstIP, id.Local.Port()) {
+		actual, virtual := dnsPolicyFlows(id.Remote.Addr(), dstIP, id.Local.Port(), uint8(header.UDPProtocolNumber))
+		return nf.handleDNSUDP(r, actual, virtual)
 	}
+
+	flow := natEgressFlow(id, uint8(header.UDPProtocolNumber), dstIP)
 
 	target, err := nf.resolveOutboundTarget(header.UDPProtocolNumber, dstIP, id.Local.Port())
 	if err != nil {
