@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"os/exec"
+
 	"z.gfire.dev/gvx/internal/acceptprog"
 	"z.gfire.dev/gvx/pkg/gvx"
 )
@@ -230,3 +232,137 @@ func TestE2EIOUringCheckpointTighterRestoreLimits(t *testing.T) {
 		})
 	}
 }
+
+// TestE2EIOUringCheckpointFreshProcessSQPoll covers Required Test 4 and M-6:
+// saves a sandbox holding armed requests and a live SQPOLL ring, then restores
+// it inside a fresh child host process with immediate guest activity and a
+// task-bound SQPOLL operation.
+func TestE2EIOUringCheckpointFreshProcessSQPoll(t *testing.T) {
+	if os.Getenv(ioUringFreshRestoreHelperEnv) == "1" {
+		runIOUringFreshRestoreHelper(t)
+		return
+	}
+
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+
+			cacheDir := t.TempDir()
+			ckptDir := filepath.Join(t.TempDir(), "bundle")
+			stdinR, stdinW := io.Pipe()
+			defer stdinW.Close()
+			stdout := newCheckpointNotifyBuffer()
+			stderr := newCheckpointNotifyBuffer()
+
+			sb, err := gvx.New(ctx, gvx.Config{
+				Platform:            b.plat,
+				NetworkMode:         gvx.NetModeNone,
+				OCICacheDir:         cacheDir,
+				BinaryPath:          bin,
+				Argv:                []string{"/bin/app", "checkpoint-sqpoll-fresh"},
+				IOUring:             gvx.IOUringConfig{Enabled: true},
+				Stdin:               stdinR,
+				Stdout:              stdout,
+				Stderr:              stderr,
+				CheckpointDir:       ckptDir,
+				DisableHostLockdown: true,
+			})
+			skipWhenFixedAddressRefused(t, "create sqpoll-fresh sandbox", err)
+
+			runErr := make(chan error, 1)
+			runDone := false
+			go func() {
+				_, rErr := sb.Run(ctx)
+				runErr <- rErr
+			}()
+			defer func() {
+				cancel()
+				_ = stdinW.Close()
+				if !runDone {
+					<-runErr
+				}
+				_ = sb.Close()
+			}()
+			stdout.waitForSubstring(t, "READY:sqpoll-fresh\n", 30*time.Second)
+
+			if err := sb.Checkpoint(ctx, gvx.CheckpointOptions{LeaveRunning: false}); err != nil {
+				t.Fatalf("Checkpoint(sqpoll-fresh): %v", err)
+			}
+			rErr := <-runErr
+			runDone = true
+			if rErr != nil {
+				t.Fatalf("pre-checkpoint Run: %v (stderr=%q)", rErr, stderr.String())
+			}
+			if err := sb.Close(); err != nil {
+				t.Fatalf("Close pre-checkpoint sandbox: %v", err)
+			}
+
+			selfExe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			cmd := exec.CommandContext(ctx, selfExe, "-test.run=^TestE2EIOUringCheckpointFreshProcessSQPoll$")
+			cmd.Env = append(os.Environ(),
+				ioUringFreshRestoreHelperEnv+"=1",
+				ioUringFreshRestoreDirEnv+"="+ckptDir,
+				ioUringFreshRestoreCacheEnv+"="+cacheDir,
+				ioUringFreshRestorePlatEnv+"="+string(b.plat),
+			)
+			outBytes, cmdErr := cmd.CombinedOutput()
+			outStr := string(outBytes)
+			if cmdErr != nil || !strings.Contains(outStr, "FRESH_RESTORE_OK") {
+				t.Fatalf("fresh-process restore helper failed (err=%v):\n%s", cmdErr, outStr)
+			}
+		})
+	}
+}
+
+func runIOUringFreshRestoreHelper(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	ckptDir := os.Getenv(ioUringFreshRestoreDirEnv)
+	cacheDir := os.Getenv(ioUringFreshRestoreCacheEnv)
+	plat := gvx.PlatformType(os.Getenv(ioUringFreshRestorePlatEnv))
+
+	// Pre-buffer CONTINUE so guest resumes immediately upon Run with zero delay.
+	stdin := strings.NewReader("CONTINUE\n")
+	stdout := newCheckpointNotifyBuffer()
+	stderr := newCheckpointNotifyBuffer()
+
+	rsb, err := gvx.Restore(ctx, gvx.Config{
+		Platform:            plat,
+		NetworkMode:         gvx.NetModeNone,
+		OCICacheDir:         cacheDir,
+		IOUring:             gvx.IOUringConfig{Enabled: true},
+		Stdin:               stdin,
+		Stdout:              stdout,
+		Stderr:              stderr,
+		DisableHostLockdown: true,
+	}, gvx.RestoreOptions{Dir: ckptDir})
+	if err != nil {
+		t.Fatalf("fresh-process Restore: %v", err)
+	}
+	defer func() { _ = rsb.Close() }()
+
+	code, err := rsb.Run(ctx)
+	if err != nil || code != 0 {
+		t.Fatalf("fresh-process Run = (code=%d, err=%v)\nstdout:\n%s\nstderr:\n%s",
+			code, err, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "VERIFIED:sqpoll-fresh\n") || !strings.Contains(stdout.String(), "DONE\n") {
+		t.Fatalf("fresh-process output missing VERIFIED:sqpoll-fresh/DONE:\n%s", stdout.String())
+	}
+	t.Log("FRESH_RESTORE_OK")
+	_, _ = os.Stdout.WriteString("FRESH_RESTORE_OK\n")
+}
+
+const (
+	ioUringFreshRestoreHelperEnv = "GVX_E2E_IOURING_FRESH_RESTORE_HELPER"
+	ioUringFreshRestoreDirEnv    = "GVX_E2E_IOURING_FRESH_RESTORE_DIR"
+	ioUringFreshRestoreCacheEnv  = "GVX_E2E_IOURING_FRESH_RESTORE_CACHE"
+	ioUringFreshRestorePlatEnv   = "GVX_E2E_IOURING_FRESH_RESTORE_PLAT"
+)

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -35,7 +36,10 @@ type subtest struct {
 
 // subtestAreas maps an area argument to the subtests it runs, in order.
 var subtestAreas = map[string][]subtest{
-	"core": coreSubtests,
+	"core":     coreSubtests,
+	"identity": identitySubtests,
+	"io":       slices.Concat(ioExitSubtests, ioSubtests),
+	"order":    orderSubtests,
 }
 
 // errReported marks a probe mode failure that the mode already printed.
@@ -45,7 +49,7 @@ var errReported = errors.New("failure already reported")
 type probeMode struct {
 	// argUsage names the required argument, or is empty for no argument.
 	argUsage string
-	run      func(arg string) error
+	run      func(args []string) error
 	// quiet modes print no DONE line and report a failure on stderr.
 	quiet bool
 }
@@ -59,19 +63,33 @@ var probeModes = map[string]probeMode{
 	"checkpoint-dead-sqpoll-creator": {run: plainMode(runCheckpointDeadSQPollCreator), quiet: true},
 	"checkpoint-dead-sqpoll-holder":  {run: plainMode(runCheckpointDeadSQPollHolder)},
 	"checkpoint-two-rings":           {run: plainMode(runCheckpointTwoRings)},
+	"checkpoint-sqpoll-fresh":        {run: plainMode(runCheckpointSQPollFresh)},
+	"pause-linked-write":             {run: plainMode(runPauseLinkedWrite)},
+	"worker-inflight":                {argUsage: "<capped|ok>", run: reportedArgMode(runWorkerInflight)},
+	"exit-child":                     {run: runExitChild, quiet: true},
+	"exec-stage1":                    {run: plainMode(runExecStage1), quiet: true},
+	"exec-stage2":                    {run: runExecStage2, quiet: true},
+	"identity-cur-personality-child": {run: plainMode(runIdentityCurPersonalityChild), quiet: true},
+	"identity-exec-stage1":           {run: plainMode(runIdentityExecStage1), quiet: true},
+	"identity-exec-stage2":           {run: runIdentityExecStage2, quiet: true},
 	"max-sqpoll":                     {argUsage: "<eperm|ok>", run: reportedArgMode(runMaxSQPoll)},
-	"sqpoll-hold":                    {argUsage: "<idle|busy>", run: runSQPollHold, quiet: true},
+	"sqpoll-hold":                    {argUsage: "<idle|busy>", run: argMode(runSQPollHold), quiet: true},
 	"max-buf-bytes":                  {argUsage: "<enomem|ok>", run: reportedArgMode(runMaxBufBytes)},
 }
 
 // plainMode adapts a mode that takes no argument.
-func plainMode(f func() error) func(string) error {
-	return func(string) error { return f() }
+func plainMode(f func() error) func([]string) error {
+	return func([]string) error { return f() }
+}
+
+// argMode adapts a mode that takes its first argument.
+func argMode(f func(string) error) func([]string) error {
+	return func(args []string) error { return f(args[0]) }
 }
 
 // reportedMode adapts a mode that prints its own failures.
-func reportedMode(f func() bool) func(string) error {
-	return func(string) error {
+func reportedMode(f func() bool) func([]string) error {
+	return func([]string) error {
 		if !f() {
 			return errReported
 		}
@@ -80,9 +98,9 @@ func reportedMode(f func() bool) func(string) error {
 }
 
 // reportedArgMode adapts a mode with an argument that prints its own failures.
-func reportedArgMode(f func(string) bool) func(string) error {
-	return func(arg string) error {
-		if !f(arg) {
+func reportedArgMode(f func(string) bool) func([]string) error {
+	return func(args []string) error {
+		if !f(args[0]) {
 			return errReported
 		}
 		return nil
@@ -109,17 +127,13 @@ func main() {
 func runMode(name string, args []string) int {
 	mode, ok := probeModes[name]
 	if !ok {
-		mode = probeMode{run: func(string) error { return reportedMode(func() bool { return runArea(name) })("") }}
+		mode = probeMode{run: reportedMode(func() bool { return runArea(name) })}
 	}
-	arg := ""
-	if mode.argUsage != "" {
-		if len(args) < 1 {
-			fmt.Fprintf(os.Stderr, "usage: iouringprobe %s %s\n", name, mode.argUsage)
-			return 2
-		}
-		arg = args[0]
+	if mode.argUsage != "" && len(args) < 1 {
+		fmt.Fprintf(os.Stderr, "usage: iouringprobe %s %s\n", name, mode.argUsage)
+		return 2
 	}
-	err := mode.run(arg)
+	err := mode.run(args)
 	switch {
 	case err == nil:
 		if !mode.quiet {

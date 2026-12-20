@@ -220,3 +220,73 @@ func rawRegister(fd int, op uint32, arg unsafe.Pointer, nrArgs uint32) (int, sys
 	)
 	return int(r1), e
 }
+
+// SQE flags.
+const (
+	ioSQEIODrain        = 1 << 1
+	ioSQEIOLink         = 1 << 2
+	ioSQEIOHardlink     = 1 << 3
+	ioSQEAsync          = 1 << 4
+	ioSQECQESkipSuccess = 1 << 6
+)
+
+// CQE flags.
+const (
+	ioRingCQEFMore = 1 << 1
+)
+
+// Opcode-specific flags.
+const (
+	ioRingFsyncDatasync = 1 << 0
+	rwfNowait           = 0x00000008
+	spliceFFdInFixed    = 1 << 31
+
+	ioRingTimeoutAbs          = 1 << 0
+	ioRingTimeoutUpdate       = 1 << 1
+	ioRingTimeoutBoottime     = 1 << 2
+	ioRingTimeoutRealtime     = 1 << 3
+	ioRingLinkTimeoutUpdate   = 1 << 4
+	ioRingTimeoutEtimeSuccess = 1 << 5
+	ioRingTimeoutMultishot    = 1 << 6
+
+	ioRingAsyncCancelAll      = 1 << 0
+	ioRingAsyncCancelFD       = 1 << 1
+	ioRingAsyncCancelAny      = 1 << 2
+	ioRingAsyncCancelFDFixed  = 1 << 3
+	ioRingAsyncCancelUserdata = 1 << 4
+	ioRingAsyncCancelOp       = 1 << 5
+)
+
+type ioUringSyncCancelReg struct {
+	Addr    uint64
+	FD      int32
+	Flags   uint32
+	Timeout kernelTimespec
+	Opcode  uint8
+	Pad     [7]uint8
+	Pad2    [3]uint64
+}
+
+type ioUringClockRegister struct {
+	ClockID uint32
+	Resv    [3]uint32
+}
+
+// Constants for the rw opcode group from include/uapi/linux/io_uring.h.
+const (
+	ioRingFeatCQESkip        = 1 << 11
+	ioRingFeatCurPersonality = 1 << 4
+	ioRingFeatFastPoll       = 1 << 5
+	ioRingFeatNativeWorkers  = 1 << 9
+	ioRingFeatRWCurPos       = 1 << 3
+	ioRingFeatSubmitStable   = 1 << 2
+	ioRingOpFsync            = 3
+	ioRingOpRead             = 22
+	ioRingOpReadv            = 1
+	ioRingOpWrite            = 23
+	ioRingOpWritev           = 2
+	ioRingRegisterClock      = 29
+	ioRingRegisterSyncCancel = 24
+	ioRingSetupCoopTaskrun   = 1 << 8
+	ioRingSetupSubmitAll     = 1 << 7
+)
