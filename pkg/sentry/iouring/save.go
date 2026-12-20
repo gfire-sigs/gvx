@@ -796,7 +796,7 @@ func ResumeAfterSave(k *kernel.Kernel) {
 	if k == nil {
 		return
 	}
-	reg := registryFor(k)
+	reg := existingRegistryFor(k)
 	if reg == nil {
 		return
 	}

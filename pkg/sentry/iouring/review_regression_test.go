@@ -27,6 +27,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
@@ -810,9 +811,9 @@ func TestGetIssueErrPreservesUnmappedErrno(t *testing.T) {
 // TIMEOUT_REMOVE flag validation and non-overflowing timespec clamping.
 func TestTimeoutRemoveRejectsInvalidFlagsAndDurationOverflow(t *testing.T) {
 	// Huge timespec must clamp to math.MaxInt64 instead of overflowing negative.
-	dur := safeTimespecDuration(linux.Timespec{Sec: math.MaxInt64, Nsec: 999_999_999})
+	dur := SafeTimespecDuration(linux.Timespec{Sec: math.MaxInt64, Nsec: 999_999_999})
 	if dur != time.Duration(math.MaxInt64) {
-		t.Fatalf("safeTimespecDuration(MaxInt64) = %v, want MaxInt64", dur)
+		t.Fatalf("SafeTimespecDuration(MaxInt64) = %v, want MaxInt64", dur)
 	}
 
 	ctx, _, _, _ := newTestEnv(t, "iouring-timeout-remove-flags")
@@ -914,5 +915,47 @@ func TestTimeoutRemoveBothUpdateFlagsTargetsLinkTimeout(t *testing.T) {
 	}
 	if linkReq.timeout.flags != 0 {
 		t.Fatalf("updated link timeout flags = %#x, want the target flags (0)", linkReq.timeout.flags)
+	}
+}
+
+// TestSafeTimespecDurationBoundaryAndReadOnlyLookups verifies non-overflowing
+// capping at math.MaxInt64 nanoseconds and confirms read-only helpers and
+// ResumeAfterSave do not allocate a Registry or acquire task hooks.
+func TestSafeTimespecDurationBoundaryAndReadOnlyLookups(t *testing.T) {
+	const maxSec = math.MaxInt64 / int64(time.Second)
+	const maxNsec = math.MaxInt64 % int64(time.Second)
+	if got := SafeTimespecDuration(linux.Timespec{Sec: maxSec, Nsec: 999_999_999}); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("SafeTimespecDuration(maxSec, 999_999_999) = %v, want math.MaxInt64", got)
+	}
+	if got := SafeTimespecDuration(linux.Timespec{Sec: maxSec, Nsec: maxNsec}); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("SafeTimespecDuration(exact max) = %v, want math.MaxInt64", got)
+	}
+	if got := SafeTimespecDuration(linux.Timespec{Sec: maxSec, Nsec: maxNsec - 1}); got != time.Duration(math.MaxInt64-1) {
+		t.Fatalf("SafeTimespecDuration(max-1) = %v, want math.MaxInt64-1", got)
+	}
+	if got := SafeTimespecDuration(linux.Timespec{Sec: maxSec + 1, Nsec: 0}); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("SafeTimespecDuration(maxSec+1) = %v, want math.MaxInt64", got)
+	}
+	if got := SafeTimespecDuration(linux.Timespec{Sec: -1, Nsec: 0}); got != 0 {
+		t.Fatalf("SafeTimespecDuration(-1s) = %v, want 0", got)
+	}
+	if got := ktime.FromNanoseconds(100).Add(SafeTimespecDuration(linux.Timespec{Sec: maxSec, Nsec: 999_999_999})); got != ktime.MaxTime {
+		t.Fatalf("ktime.Add(SafeTimespecDuration(huge)) = %v, want ktime.MaxTime", got)
+	}
+
+	k := &kernel.Kernel{}
+	beforeRefs := TaskHookRefs()
+	if got := LimitsOf(k); got != DefaultLimits() {
+		t.Fatalf("LimitsOf(fresh kernel) = %+v, want DefaultLimits %+v", got, DefaultLimits())
+	}
+	if got := SandboxStats(k); got != (Stats{}) {
+		t.Fatalf("SandboxStats(fresh kernel) = %+v, want zero Stats", got)
+	}
+	ResumeAfterSave(k)
+	if after := TaskHookRefs(); after != beforeRefs {
+		t.Fatalf("TaskHookRefs changed from %d to %d after read-only helpers and ResumeAfterSave", beforeRefs, after)
+	}
+	if existingRegistryFor(k) != nil {
+		t.Fatal("existingRegistryFor(fresh kernel) != nil, want nil")
 	}
 }

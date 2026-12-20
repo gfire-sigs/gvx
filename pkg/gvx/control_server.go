@@ -468,6 +468,7 @@ func mapControlErr(err error) error {
 	case errors.Is(err, ErrSandboxClosing):
 		return control.NewError(control.CodeSandboxExiting, err.Error())
 	case errors.Is(err, ErrCheckpointRPCFSActive), errors.Is(err, ErrCheckpointNATTunnelActive),
+		errors.Is(err, ErrCheckpointIOUringBusy), errors.Is(err, ErrPauseIOUringBusy),
 		errors.Is(err, ErrCheckpointPublishedUDPActive):
 		return control.NewError(control.CodeBusy, err.Error())
 	case errors.Is(err, ErrInvalidConfig):

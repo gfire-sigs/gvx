@@ -38,6 +38,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
@@ -187,7 +188,7 @@ func validateManifestNATPolicy(m CheckpointManifest, supplied bool) error {
 			return fmt.Errorf("%w: this bundle requires a NAT policy; pass --nat-policy-file", ErrCheckpointManifest)
 		}
 		return nil
-	case checkpointManifestVolumeLimitVersion:
+	case checkpointManifestVolumeLimitVersion, checkpointManifestIOUringVersion:
 		if m.NATPolicyRequired {
 			if m.NetMode != NetModeNAT {
 				return fmt.Errorf("%w: version %d with nat_policy_required requires NAT", ErrCheckpointManifest, m.Version)
@@ -200,6 +201,19 @@ func validateManifestNATPolicy(m CheckpointManifest, supplied bool) error {
 	default:
 		return fmt.Errorf("%w: unsupported version %d", ErrCheckpointManifest, m.Version)
 	}
+}
+
+func validateManifestIOUring(m CheckpointManifest, enabled bool) error {
+	if m.Version < checkpointManifestIOUringVersion && m.IOUring {
+		return fmt.Errorf("%w: version %d cannot set io_uring", ErrCheckpointManifest, m.Version)
+	}
+	if m.Version == checkpointManifestIOUringVersion && !m.IOUring {
+		return fmt.Errorf("%w: version %d requires io_uring=true", ErrCheckpointManifest, m.Version)
+	}
+	if m.IOUring != enabled {
+		return fmt.Errorf("%w: restore IOUring.Enabled (%v) disagrees with checkpoint manifest (%v)", ErrInvalidConfig, enabled, m.IOUring)
+	}
+	return nil
 }
 
 func validateManifestMountsPreflight(m CheckpointManifest) error {
@@ -648,6 +662,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	if err := validateManifestMountsPreflight(manifest); err != nil {
 		return nil, err
 	}
+	if err := validateManifestIOUring(manifest, cfg.IOUring.Enabled); err != nil {
+		return nil, err
+	}
 	if len(manifest.LayerDigests) > maxManifestLayers {
 		return nil, fmt.Errorf("%w: manifest lists %d layers, above limit %d", ErrCheckpointManifest, len(manifest.LayerDigests), maxManifestLayers)
 	}
@@ -952,10 +969,19 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	waitErr := asyncMFLoader.Wait()
 	closeErr := closeBundleReadFiles()
 	if loadErr != nil || waitErr != nil || closeErr != nil {
+		// Registry.afterLoad holds the task hooks once it has run.
+		iouring.Shutdown(k.SupervisorContext(), k)
 		if tk := k.Timekeeper(); tk != nil {
 			tk.Destroy()
 		}
 		return cleanup(errors.Join(loadErr, waitErr, closeErr))
+	}
+	if k.IOUringEnabled != sb.cfg.IOUring.Enabled {
+		iouring.Shutdown(k.SupervisorContext(), k)
+		if tk := k.Timekeeper(); tk != nil {
+			tk.Destroy()
+		}
+		return cleanup(fmt.Errorf("%w: restore IOUring.Enabled (%v) disagrees with checkpointed kernel (%v)", ErrInvalidConfig, sb.cfg.IOUring.Enabled, k.IOUringEnabled))
 	}
 
 	k.AllowSUID = sb.cfg.AllowSUID

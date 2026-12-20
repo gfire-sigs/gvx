@@ -12,26 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
+//go:build arm64 && (linux || windows || darwin)
 
-package iouringfs
+package linux
 
-import (
-	"testing"
+import "z.gfire.dev/gvx/pkg/sentry/arch"
 
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-)
-
-func TestIOUringEnosysOnDarwin(t *testing.T) {
-	var params linux.IOUringParams
-	if _, err := Setup(16, &params); !linuxerr.Equals(linuxerr.ENOSYS, err) {
-		t.Fatalf("Setup err = %v, want ENOSYS", err)
-	}
-	if _, err := Enter(0, 1, 1, 0); !linuxerr.Equals(linuxerr.ENOSYS, err) {
-		t.Fatalf("Enter err = %v, want ENOSYS", err)
-	}
-	if err := Register(0, 0, 0, 0); !linuxerr.Equals(linuxerr.ENOSYS, err) {
-		t.Fatalf("Register err = %v, want ENOSYS", err)
-	}
+func setTestExitSyscall(ac *arch.Context64) {
+	ac.Regs.Regs[8] = 93 // SYS_exit on arm64
+	ac.Regs.Regs[0] = 0
 }

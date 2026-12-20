@@ -42,6 +42,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sys"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
@@ -142,6 +143,7 @@ type Sandbox struct {
 	nextStdioMinor       atomic.Uint32
 	userPaused           bool
 	userPauseQuiesced    bool
+	userPauseIOUring     bool // Pause holds io_uring quiesced.
 	liveMemoryBytes      atomic.Int64
 	liveMemoryLimit      atomic.Uint64
 	liveMemoryIntNS      atomic.Int64
@@ -1013,7 +1015,7 @@ func (s *Sandbox) Close() error {
 		s.mu.Unlock()
 		return s.closeWithExtensions(attempt, stopTimeout)
 	}
-	// A Run in progress owns the kernel and the MemoryFile until it
+	// A Run in progress owns the kernel, the MemoryFile, and io_uring until it
 	// returns. Stop it first; on timeout keep every resource so a second
 	// Close can retry and join the same stop.
 	if s.runStarted {
@@ -1051,6 +1053,7 @@ func (s *Sandbox) Close() error {
 	s.mu.Lock()
 
 	if s.restoredKernel != nil {
+		iouring.Shutdown(s.restoredKernel.SupervisorContext(), s.restoredKernel)
 		if tk := s.restoredKernel.Timekeeper(); tk != nil {
 			tk.Destroy()
 		}

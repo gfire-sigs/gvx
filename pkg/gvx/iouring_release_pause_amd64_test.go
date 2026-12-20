@@ -12,26 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
+//go:build amd64
 
-package iouringfs
+package gvx
 
-import (
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+import "z.gfire.dev/gvx/pkg/sentry/arch"
+
+const (
+	ckptSysClose           = 3
+	ckptSysExecve          = 59
+	ckptSysIOUringRegister = 427
+	ckptSysGetpid          = 39
 )
 
-// Setup returns ENOSYS on macOS hosts so Linux guests fall back to epoll/poll.
-func Setup(_ uint32, _ *linux.IOUringParams) (int, error) {
-	return -1, linuxerr.ENOSYS
-}
-
-// Enter returns ENOSYS on macOS hosts.
-func Enter(_ int, _ uint32, _ uint32, _ uint32) (int, error) {
-	return -1, linuxerr.ENOSYS
-}
-
-// Register returns ENOSYS on macOS hosts.
-func Register(_ int, _ uint32, _ uintptr, _ uint32) error {
-	return linuxerr.ENOSYS
+// ckptLoadSyscall loads sysno and args into ac as the amd64 syscall ABI does.
+func ckptLoadSyscall(ac *arch.Context64, sysno uintptr, args ...uintptr) {
+	ac.Regs.Orig_rax = uint64(sysno)
+	ac.Regs.Rax = uint64(sysno)
+	regs := []*uint64{&ac.Regs.Rdi, &ac.Regs.Rsi, &ac.Regs.Rdx, &ac.Regs.R10, &ac.Regs.R8, &ac.Regs.R9}
+	for i, a := range args {
+		*regs[i] = uint64(a)
+	}
 }
