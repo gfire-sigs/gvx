@@ -72,33 +72,35 @@ type Sandbox struct {
 	// before guest execution begins.
 	bootClocks sentrytime.Clocks
 	// runMemFile retains consumed backing memory until the platform closes.
-	runMemFile          *pgalloc.MemoryFile
-	resolvedImg         *oci.ResolvedImage
-	layerHandles        []*fd.HostHandle
-	layerDigests        []string
-	layerBytes          uint64
-	workspace           *hostfs.Workspace
-	workspaces          []*hostfs.Workspace
-	hostIdent           *hostIdentity // host process identity; nil unless needed
-	volumes             []*ext4lite.Volume
-	rootVolume          *ext4lite.Volume
-	rootUpperExisting   bool
-	hasEphemeralVolume  bool
-	cappedVolumes       []cappedVolumeBinding
-	restoreBackingRO    map[string]bool
-	mounts              []sandboxMount
-	sandboxExtHandles   []int64
-	serveMounts         []sandboxServeMount
-	netStack            *stack.Stack
-	natForwarder        *netbackend.NATForwarder
-	portForwarder       *netbackend.PortForwarder
-	bandwidth           *netbackend.BandwidthShaper
-	natPolicy           *netbackend.NATPolicy
-	guestTCP            netbackend.GuestTCPDialer
-	wgEndpoint          *netbackend.WireGuardEndpoint
-	wgPeerPort          uint16
-	packetLink          *netbackend.PacketLink
-	linkConnTransferred bool
+	runMemFile                *pgalloc.MemoryFile
+	resolvedImg               *oci.ResolvedImage
+	layerHandles              []*fd.HostHandle
+	layerDigests              []string
+	layerBytes                uint64
+	workspace                 *hostfs.Workspace
+	workspaces                []*hostfs.Workspace
+	hostIdent                 *hostIdentity // host process identity; nil unless needed
+	volumes                   []*ext4lite.Volume
+	rootVolume                *ext4lite.Volume
+	rootUpperExisting         bool
+	hasEphemeralVolume        bool
+	cappedVolumes             []cappedVolumeBinding
+	restoreBackingRO          map[string]bool
+	mounts                    []sandboxMount
+	sandboxExtHandles         []int64
+	serveMounts               []sandboxServeMount
+	netStack                  *stack.Stack
+	natForwarder              *netbackend.NATForwarder
+	portForwarder             *netbackend.PortForwarder
+	bandwidth                 *netbackend.BandwidthShaper
+	natPolicy                 *netbackend.NATPolicy
+	guestTCP                  netbackend.GuestTCPDialer
+	wgEndpoint                *netbackend.WireGuardEndpoint
+	wgPeerPort                uint16
+	packetLink                *netbackend.PacketLink
+	linkConnTransferred       bool
+	extraLinks                []*netbackend.PacketLink
+	extraLinkConnsTransferred int
 	// guestResolvConf holds the guest /etc/resolv.conf text captured from the
 	// host resolver before hostlockdown.Apply runs.
 	guestResolvConf string
@@ -238,11 +240,27 @@ func (s *Sandbox) validateCheckpointDir(reqDir string) error {
 // Config.DisableHostLockdown is set. Every host handle exists before the
 // lockdown call because the lockdown denies new host file opens.
 //
-// New takes ownership of Config.CheckpointListener, Config.ControlListener, and
-// Config.LinkConn on every call. When New fails, it closes them.
+// New takes ownership of Config.CheckpointListener, Config.ControlListener,
+// Config.LinkConn, and every Config.ExtraLinks[i].Conn on every call. When New
+// fails, it closes them.
 func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 	initRuntimeGlobals()
 	var sb *Sandbox
+	if len(cfg.ExtraLinks) > 0 {
+		extraConns := make([]net.Conn, len(cfg.ExtraLinks))
+		for i, ln := range cfg.ExtraLinks {
+			extraConns[i] = ln.Conn
+		}
+		defer func() {
+			if retErr != nil {
+				transferred := 0
+				if sb != nil {
+					transferred = sb.extraLinkConnsTransferred
+				}
+				closeExtraLinkConns(extraConns, transferred, cfg.LinkConn)
+			}
+		}()
+	}
 	if linkConn := cfg.LinkConn; linkConn != nil {
 		defer func() {
 			if retErr != nil && (sb == nil || !sb.linkConnTransferred) {
@@ -1092,6 +1110,18 @@ func (s *Sandbox) Close() error {
 		}
 		if pf != nil {
 			if err := pf.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		s.mu.Lock()
+	}
+
+	if len(s.extraLinks) > 0 {
+		extra := s.extraLinks
+		s.extraLinks = nil
+		s.mu.Unlock()
+		for _, pl := range extra {
+			if err := pl.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}

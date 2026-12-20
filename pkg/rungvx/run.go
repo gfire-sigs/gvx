@@ -58,6 +58,8 @@ type runConfig struct {
 	controlTokenFile string
 	// linkSocket is the Unix stream socket path for -net=link,layer=l3,socket=PATH.
 	linkSocket string
+	// extraLinks holds parsed --link-nic specs dialed before host lockdown.
+	extraLinks []extraLinkSpec
 }
 
 // parseRunArgs converts `rungvx run` arguments into a gvx.Config. It returns
@@ -104,6 +106,10 @@ func parseRunArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr io.W
 	if err != nil {
 		return usageError("%v", err)
 	}
+	extraLinks, err := flags.parseExtraLinks(cfg.NetworkMode)
+	if err != nil {
+		return usageError("%v", err)
+	}
 	ctrlSock, err := flags.resolveControlSocket()
 	if err != nil {
 		return usageError("%v", err)
@@ -127,6 +133,7 @@ func parseRunArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr io.W
 		controlSocket:    ctrlSock,
 		controlTokenFile: strings.TrimSpace(flags.controlTokenFile),
 		linkSocket:       linkSocket,
+		extraLinks:       extraLinks,
 	}, 0, false
 }
 
@@ -222,6 +229,12 @@ func runSubcommandWithPlugins(ctx context.Context, args []string, stdin io.Reade
 		}
 		return 1
 	}
+	if !dialExtraLinkSockets(ctx, &rc.cfg, rc.extraLinks, "rungvx run", stderr) {
+		if rc.cfg.ControlListener != nil {
+			_ = rc.cfg.ControlListener.Close()
+		}
+		return 1
+	}
 
 	var err error
 	sb, err = gvx.New(ctx, rc.cfg)
@@ -286,6 +299,35 @@ func dialLinkSocket(ctx context.Context, cfg *gvx.Config, socketPath, cmdPrefix 
 		return false
 	}
 	cfg.LinkConn = conn
+	return true
+}
+
+// dialExtraLinkSockets connects every --link-nic Unix stream socket before host
+// lockdown. On any dial error, it closes all already-dialed connections and
+// clears cfg.ExtraLinks.
+func dialExtraLinkSockets(ctx context.Context, cfg *gvx.Config, specs []extraLinkSpec, cmdPrefix string, stderr io.Writer) bool {
+	if len(specs) == 0 {
+		return true
+	}
+	dialer := &net.Dialer{Timeout: linkSocketDialTimeout}
+	links := make([]gvx.LinkNIC, 0, len(specs))
+	for _, spec := range specs {
+		conn, err := dialer.DialContext(ctx, "unix", spec.socket)
+		if err != nil {
+			for _, ln := range links {
+				_ = ln.Conn.Close()
+			}
+			cfg.ExtraLinks = nil
+			_, _ = fmt.Fprintf(stderr, "%s: dial link nic %q socket: %v\n", cmdPrefix, spec.name, err)
+			return false
+		}
+		links = append(links, gvx.LinkNIC{
+			Name: spec.name,
+			Conn: conn,
+			MTU:  spec.mtu,
+		})
+	}
+	cfg.ExtraLinks = links
 	return true
 }
 

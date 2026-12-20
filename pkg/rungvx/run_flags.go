@@ -366,12 +366,14 @@ type sandboxFlagValues struct {
 	tune                   *tuneFlags
 	portSpecs              multiStringFlag
 	unixForwardSpecs       listFlag
+	linkNICSpecs           listFlag
 	checkpointDir          string
 	controlSocket          string
 	controlAuto            bool
 	controlPolicy          string
 	controlDisable         multiStringFlag
 	controlTokenFile       string
+	dnsStubs               multiStringFlag
 	dynamicPorts           bool
 	dynamicPortAddrs       multiStringFlag
 	allowVolumeAttach      bool
@@ -418,6 +420,7 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 	fs.StringVar(&f.wgConf, "wg-conf", "", "Deprecated (may be removed in a future release; use -net=wg,conf=FILE): path to WireGuard INI configuration file")
 	fs.StringVar(&f.wgConfigAlias, "wg-config", "", "Deprecated alias for -wg-conf (may be removed in a future release; use -net=wg,conf=FILE)")
 	f.hostDNS = addHostDNSFlag(fs)
+	fs.Var(&f.dnsStubs, "dns-stub", "Extra in-guest IPv4 DNS stub listener (IP[:PORT], default port 53, repeatable or comma-separated; NAT mode on run and restore)")
 	fs.BoolVar(&f.publishAll, "P", false, "Publish every port that the image exposes to a free port of 127.0.0.1")
 	fs.BoolVar(&f.autoPublish, "auto-publish", false, "Automatically publish guest TCP listeners and iptables NAT DNAT ports on host 127.0.0.1 (or --auto-publish-addr)")
 	fs.StringVar(&f.autoPublishAddr, "auto-publish-addr", "", "Host IP literal for --auto-publish (defaults to 127.0.0.1; e.g. 0.0.0.0 or a LAN IP)")
@@ -427,6 +430,7 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 		fs.Var(&f.portSpecs, n, "Publish a guest port or Unix socket: [ip:][hostPort:]guestPort[/proto], unix:HOST_SOCK:guestPort, or unix:HOST_SOCK:unix:GUEST_SOCK")
 	})
 	fs.Var(&f.unixForwardSpecs, "unix-forward", "Forward a guest Unix socket to a host Unix socket: GUEST_PATH=HOST_SOCKET[,uid=N,gid=N,mode=0600]")
+	fs.Var(&f.linkNICSpecs, "link-nic", "Attach an extra L3 packet-link NIC alongside NAT eth0 (name=NAME,socket=PATH[,mtu=N], repeatable; NAT mode on run and restore)")
 }
 
 func registerNetworkBandwidthFlags(fs *flag.FlagSet, tx, rx *uint64) {
@@ -637,6 +641,90 @@ func (f *sandboxFlagValues) resolveBackendAndNetwork(fs *flag.FlagSet, allowEmpt
 	return backend, arch, netSpec, pullPolicy, nil
 }
 
+type extraLinkSpec struct {
+	name   string
+	socket string
+	mtu    uint32
+}
+
+func (f *sandboxFlagValues) parseExtraLinks(netMode gvx.NetworkMode) ([]extraLinkSpec, error) {
+	if len(f.linkNICSpecs) == 0 {
+		return nil, nil
+	}
+	if netMode != "" && netMode != gvx.NetModeNAT {
+		return nil, fmt.Errorf("--link-nic requires -net=nat")
+	}
+	if len(f.linkNICSpecs) > gvx.MaxExtraLinks {
+		return nil, fmt.Errorf("--link-nic: %d entries exceed limit %d", len(f.linkNICSpecs), gvx.MaxExtraLinks)
+	}
+	seenNames := make(map[string]struct{}, len(f.linkNICSpecs))
+	out := make([]extraLinkSpec, 0, len(f.linkNICSpecs))
+	for _, raw := range f.linkNICSpecs {
+		spec, err := parseExtraLinkSpec(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seenNames[spec.name]; dup {
+			return nil, fmt.Errorf("--link-nic: duplicate interface name %q", spec.name)
+		}
+		seenNames[spec.name] = struct{}{}
+		out = append(out, spec)
+	}
+	return out, nil
+}
+
+func parseExtraLinkSpec(raw string) (extraLinkSpec, error) {
+	fields, err := kvspec.Parse(raw)
+	if err != nil {
+		return extraLinkSpec{}, fmt.Errorf("--link-nic %q: %w", raw, err)
+	}
+	var spec extraLinkSpec
+	seen := make(map[string]bool, len(fields))
+	for _, field := range fields {
+		if err := applyExtraLinkField(raw, field, seen, &spec); err != nil {
+			return extraLinkSpec{}, err
+		}
+	}
+	if spec.name == "" {
+		return extraLinkSpec{}, fmt.Errorf("--link-nic %q: missing required name=NAME", raw)
+	}
+	if err := gvx.ValidateExtraLinkName(spec.name); err != nil {
+		return extraLinkSpec{}, fmt.Errorf("--link-nic %q: %w", raw, err)
+	}
+	if spec.socket == "" {
+		return extraLinkSpec{}, fmt.Errorf("--link-nic %q: missing required socket=PATH", raw)
+	}
+	return spec, nil
+}
+
+func applyExtraLinkField(raw string, field kvspec.Field, seen map[string]bool, spec *extraLinkSpec) error {
+	if !field.HasValue {
+		return fmt.Errorf("--link-nic %q: option %q must use key=value syntax", raw, field.Key)
+	}
+	key := strings.ToLower(field.Key)
+	if seen[key] {
+		return fmt.Errorf("--link-nic %q: duplicate option %q", raw, key)
+	}
+	seen[key] = true
+	switch key {
+	case "name":
+		spec.name = strings.TrimSpace(field.Value)
+	case "socket":
+		if strings.TrimSpace(field.Value) != "" {
+			spec.socket = field.Value
+		}
+	case "mtu":
+		v, err := strconv.ParseUint(strings.TrimSpace(field.Value), 10, 32)
+		if err != nil || uint32(v) < gvx.PacketLinkMinMTU || uint32(v) > gvx.PacketLinkMaxMTU {
+			return fmt.Errorf("--link-nic %q: invalid mtu %q (want %d..%d)", raw, field.Value, gvx.PacketLinkMinMTU, gvx.PacketLinkMaxMTU)
+		}
+		spec.mtu = uint32(v)
+	default:
+		return fmt.Errorf("--link-nic %q: unknown option %q", raw, field.Key)
+	}
+	return nil
+}
+
 // wireGuardPath returns the configured WireGuard config path from -wg-conf or -wg-config.
 func (f *sandboxFlagValues) wireGuardPath() string {
 	if p := strings.TrimSpace(f.wgConf); p != "" {
@@ -653,6 +741,10 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 	}
 	if _, err := gvx.ParseHostDNSServers(*f.hostDNS); err != nil {
 		return gvx.Config{}, false, "", fmt.Errorf("--host-dns: %w", err)
+	}
+	dnsStubs, err := gvx.ParseDNSStubAddrs(f.dnsStubs)
+	if err != nil {
+		return gvx.Config{}, false, "", fmt.Errorf("--dns-stub: %w", err)
 	}
 	portForwards, err := f.buildPortForwards(tuned)
 	if err != nil {
@@ -683,6 +775,9 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		return gvx.Config{}, false, "", err
 	}
 	netMode := netSpec.mode
+	if len(f.dnsStubs) > 0 && netMode != "" && netMode != gvx.NetModeNAT {
+		return gvx.Config{}, false, "", fmt.Errorf("--dns-stub requires -net=nat")
+	}
 	legacyNATPolicy := flagVisited(fs, "nat-policy-file")
 	if netSpec.natPolicyFile != "" && legacyNATPolicy {
 		return gvx.Config{}, false, "", fmt.Errorf("--nat-policy-file cannot be combined with -net=nat,policy=...")
@@ -817,6 +912,7 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		NetworkPolicy:          networkPolicy,
 		IsolateLAN:             isolateLAN,
 		HostDNSServers:         *f.hostDNS,
+		DNSStubAddrs:           dnsStubs,
 		NetRaw:                 priv.netRaw,
 		AllowPacketSocketWrite: priv.packetWrite,
 		AllowSUID:              priv.allowSUID,

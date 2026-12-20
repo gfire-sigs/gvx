@@ -246,6 +246,9 @@ type PacketLink struct {
 
 	mu               sync.Mutex
 	stack            *stack.Stack
+	ownsStack        bool
+	nicID            tcpip.NICID
+	nicName          string
 	channelEP        *channel.Endpoint
 	started          bool
 	transportClosed  bool
@@ -281,6 +284,9 @@ func newPacketLink(cfg PacketLinkConfig) (*PacketLink, error) {
 	loopCtx, loopCancel := context.WithCancel(context.Background())
 	return &PacketLink{
 		cfg:        norm,
+		ownsStack:  true,
+		nicID:      Eth0NICID,
+		nicName:    Eth0NICName,
 		loopCtx:    loopCtx,
 		loopCancel: loopCancel,
 		txCh:       make(chan []byte, norm.queueLen),
@@ -600,7 +606,7 @@ func (l *PacketLink) Close() error {
 	connErr := l.closeTransport()
 	l.drainWG.Wait()
 	l.wg.Wait()
-	if st != nil {
+	if l.ownsStack && st != nil {
 		st.Close()
 	}
 	return connErr

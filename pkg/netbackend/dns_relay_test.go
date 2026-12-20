@@ -448,7 +448,8 @@ func TestNATDNSBandwidthCountsUpstreamFallbackOnlyOnce(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					nf.serveUDPDNS(ctx, relay, virtualDNSFlow(false))
+					v := virtualDNSFlow(false)
+					nf.serveUDPDNS(ctx, relay, v, v)
 				}()
 				defer func() {
 					cancel()
@@ -1491,7 +1492,8 @@ func TestNATForwarderServeUDPDNSClosesConnOnIdleTimeout(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		nf.serveUDPDNS(nf.ctx, tracked, virtualDNSFlow(false))
+		v := virtualDNSFlow(false)
+		nf.serveUDPDNS(nf.ctx, tracked, v, v)
 	}()
 
 	req := buildDNSQuery(0x3131, "idle.example.test", dnsTypeA)

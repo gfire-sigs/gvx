@@ -224,6 +224,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
 | `-net SPEC` | Select network backend and options: `nat[,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N]`, `wg[,conf=FILE]`, `none`, or `link,layer=l3,socket=PATH`. |
+| `--link-nic SPEC` | Attach an extra L3 packet-link NIC alongside NAT `eth0`: `name=NAME,socket=PATH[,mtu=N]` (repeatable; NAT mode on `run` and `restore`). |
 | `-wg-conf FILE`, `-wg-config FILE`, `-isolate-lan`, `--nat-policy-file FILE`, `--net-tx-bps N`, `--net-rx-bps N` | Deprecated on `run` and `restore` (may be removed in a future release); use the corresponding `-net` options instead. |
 | `--privileged` | Enabled by default; turns on `--net-raw`, `--allow-packet-socket-write`, and `--allow-suid` (`=false` clears them). |
 | `--net-raw` | Permit guest raw sockets and legacy `iptables` (required by `dockerd` and `k3s`). |
@@ -232,6 +233,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `--host-ca-certs` | Inject host root CA certificates into the guest upper layer (Section 4.10). |
 | `-registry-url URL` | Override the registry base URL for an image reference. |
 | `--host-dns IP[:PORT]` | Explicit host DNS server (repeatable; accepted by `run`, `pull`, `push`, and `save`). |
+| `--dns-stub IP[:PORT]` | Extra in-guest IPv4 DNS stub listener (default port 53, UDP and TCP, repeatable or comma-separated; NAT mode on `run` and `restore`; pass again on `restore`). |
 | `-cache-dir DIR` | Override the layer cache directory. Named volumes then live in `DIR/volumes` unless `-volume-dir` is set. |
 | `-volume-dir DIR` | Override the named volume directory (takes precedence over `-cache-dir` and `GVX_VOLUME_DIR`). |
 | `-keep-blobs` | Retain compressed layer blobs in cache (`GVX_KEEP_BLOBS`) for offline `save` and `push`. |
