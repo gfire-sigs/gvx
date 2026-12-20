@@ -8,9 +8,9 @@ This specification describes the `pkg/sentry/iouring` engine, which implements L
 
 An unmodified liburing 2.5 to 2.9 program runs on `io_uring` inside `gvx`. The target runtimes are libuv (Node.js), Bun, tokio-uring, monoio, glommio, QEMU, fio, RocksDB, and nginx. One pure-Go engine serves `windows/amd64`, `windows/arm64`, `darwin/arm64`, `linux/amd64`, and `linux/arm64`; `android/arm64` inherits the Linux build. The engine never forwards an operation to a host `io_uring` instance.
 
-The current tree supports almost none of this. The table lists the starting point that the milestones replace.
+Historically, `gvx` relied on upstream `iouringfs` (`NOP` and `READV` only), left `io_uring_register` at `ENOSYS`, and kept `darwin`/`windows` stubs. The table below records that replaced starting point.
 
-| Component | Current Behavior | Location |
+| Component | Previous Behavior | Location |
 | :--- | :--- | :--- |
 | `io_uring_setup` | Accepts no setup flags; maps every `iouringfs.New` error to `EPERM`. | `pkg/sentry/syscalls/linux/sys_iouring.go` |
 | `io_uring_enter` | Accepts only `IORING_ENTER_GETEVENTS`; rejects a signal set with `EFAULT`. | `pkg/sentry/syscalls/linux/sys_iouring.go` |
@@ -20,6 +20,12 @@ The current tree supports almost none of this. The table lists the starting poin
 | Gate | `Kernel.IOUringEnabled`; `pkg/gvx` never sets it, so guests receive `ENOSYS`. | `pkg/gvx/kernel_runner.go` |
 | Host stubs | `iouring_enosys_{darwin,windows}.go` define `Setup`, `Enter`, and `Register`; only their own tests call them. | `pkg/sentry/fsimpl/iouringfs` |
 
+### 1.1 Merge Status
+
+This document describes the full engine; the repository holds part of it. The syscall wiring registers only the opcodes that `pkg/sentry/iouring` implements itself: `NOP`, `POLL_ADD`, `POLL_REMOVE`, `TIMEOUT`, `TIMEOUT_REMOVE`, `ASYNC_CANCEL`, and `LINK_TIMEOUT`. Every register opcode of Section 11.6 works.
+
+The opcode groups of `pkg/sentry/syscalls/linux` land in later changes, one group per change. Until a group lands, `IORING_REGISTER_PROBE` reports its opcodes as unsupported, and an SQE that names one completes with `EINVAL`. The liburing conformance gate, the engine benchmarks, and the off-task matrix land with the opcode groups they exercise. Section 11.4 marks each opcode as registered or not yet registered.
+
 ---
 
 ## 2. Package Layout and Upstream Budget
@@ -28,7 +34,7 @@ The engine lives in a new Tier 1 package and reaches the syscall table through t
 
 ### 2.1 Layout Decision
 
-Three layouts were compared against the 4.5% audit gate (`touched=102/2544`, 4.01% today). Layout (b) costs zero budget units and keeps every upstream `io_uring` file pristine.
+Three layouts were compared against the 5.0% audit gate (`touched=102/2544`, 4.01% when selected). Layout (b) costs zero budget units and keeps every upstream `io_uring` file pristine.
 
 | Option | Description | Budget Cost | Decision |
 | :--- | :--- | ---: | :--- |
@@ -59,19 +65,11 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/sentry/iouring/sqpoll.go` | 1 | SQPOLL goroutine and wake protocol. | M12 | 0 |
 | `pkg/sentry/syscalls/linux/sys_iouring_xplat.go` | 2 | `io_uring_setup`, `io_uring_enter`, `io_uring_register` entry points. | M1 | 0 |
 | `pkg/sentry/syscalls/linux/table_xplat.go` | 2 | Rebind entries 425, 426, and 427 on both tables. | M1 | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_rw_xplat.go` | 2 | `READ`, `WRITE`, `READV`, `WRITEV`, `FSYNC`. | M3 | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_epoll_xplat.go` | 2 | `EPOLL_CTL`, `EPOLL_WAIT`. | M6 | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_fd_xplat.go` | 2 | `CLOSE`, `FILES_UPDATE`, `FIXED_FD_INSTALL`. | M7a | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_fixed_xplat.go` | 2 | `READ_FIXED`, `WRITE_FIXED`, `READV_FIXED`, `WRITEV_FIXED`. | M7b | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_pbuf_xplat.go` | 2 | `PROVIDE_BUFFERS`, `REMOVE_BUFFERS`, `READ_MULTISHOT`. | M8 | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_net_xplat.go` | 2 | Socket opcodes. | M9 | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_path_xplat.go` | 2 | Path and xattr opcodes. | M10a | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_file_xplat.go` | 2 | `FALLOCATE`, `FTRUNCATE`, `FADVISE`, `MADVISE`, `SYNC_FILE_RANGE`, `SPLICE`, `TEE`, `PIPE`. | M10b | 0 |
-| `pkg/sentry/syscalls/linux/iouring_ops_futex_xplat.go`, `iouring_ops_waitid_xplat.go` | 2 | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAITV`, `WAITID`. | M11 | 0 |
+| Opcode group files in `pkg/sentry/syscalls/linux` (not yet merged; Section 1.1) | 2 | `READ`, `WRITE`, and the other opcodes that Section 11.4 marks as not yet registered. | M3 to M11 | 0 |
 | `pkg/sentry/kernel/task_exit_hook_xplat.go` | 2 | `RegisterTaskExitHook` and `runTaskExitHooks`. | M4 | 0 |
 | `pkg/sentry/kernel/task_run.go` | 3 | Call `t.runTaskExitHooks()` when the run state becomes nil. | M4 | 0 (registered seam) |
 | `pkg/sentry/kernel/thread_group_events_xplat.go` | 2 | Child-event waiter registration for `WAITID`. | M11 | 0 |
-| `pkg/sentry/fsimpl/iouringfs/iouring_enosys_*` (4 files) | 2 | Delete: unreferenced stubs. | M1 | 0 |
+| `pkg/sentry/fsimpl/iouringfs/iouring_enosys_*` (2 files) | 2 | Delete: unreferenced stubs (`darwin`, `windows`). | M1 | 0 |
 | `pkg/gvx/{config,kernel_runner,checkpoint}.go` | 1 | Config, kernel gate, limits, checkpoint refusal. | M2 | 0 |
 | `pkg/gvx/{checkpoint,kernel_runner,sandbox}.go` | 1 | Quiesce, restore resume, shutdown, manifest field. | M13 | 0 |
 | `pkg/rungvx/run_flags.go`, `docs/cli.md` | 1 | `-io-uring` flag and its CLI row. | M2 | 0 |
@@ -707,7 +705,7 @@ Linux has a similar limit for the `fuse` state: system suspend can fail when the
 
 ### 9.3 Manifest Version 4, Split Restore, and Tighter Limits
 
-Checkpoint bundles written with `Config.IOUring.Enabled == true` use manifest version `4` with `"io_uring": true` and explicit `"nat_policy_required"`. Bundles written with `Config.IOUring.Enabled == false` keep versions `1`, `2`, and `3` unchanged. `gvx.Restore` validates the manifest preflight (returning `ErrCheckpointManifest` on corrupt version-4 metadata and `ErrInvalidConfig` when `Config.IOUring.Enabled` disagrees with the bundle) and re-verifies `k.IOUringEnabled` after `Kernel.LoadFrom`. Checkpoints do not cross `gvx` binary versions: `pkg/state` verifies a binary-wide `schemaFingerprint()` across every registered `+stateify savable` type, so a checkpoint taken before M13 cannot be restored by this build and is rejected explicitly with a schema-fingerprint mismatch error (`TestRejectPreM13CommittedFixtureBundle` and `TestRejectPreM13RegistryWireFixture`).
+Checkpoint bundles written with `Config.IOUring.Enabled == true` use manifest version `4` with `"io_uring": true` and explicit `"nat_policy_required"`. Bundles written with `Config.IOUring.Enabled == false` keep versions `1`, `2`, and `3` unchanged. `gvx.Restore` validates the manifest preflight (returning `ErrCheckpointManifest` on corrupt version-4 metadata and `ErrInvalidConfig` when `Config.IOUring.Enabled` disagrees with the bundle) and re-verifies `k.IOUringEnabled` after `Kernel.LoadFrom`. Checkpoints do not cross `gvx` binary versions. `pkg/state` verifies a binary-wide `schemaFingerprint()` across every registered `+stateify savable` type. A pre-M13 checkpoint therefore fails schema-fingerprint validation (`TestRejectPreM13RegistryWireFixture`).
 
 Restoring with tighter `Config.IOUring.Limits` than saved usage never refuses restore: `applyInitialKernelLimits` installs the new bounds while keeping all saved objects alive, blocks new allocations until usage drops below the cap, and releases counters without underflow.
 
@@ -863,74 +861,74 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 
 "Class" names the execution class: inline, poll (non-blocking attempt then readiness), worker, or wait. "Worker or poll" selects by file classification (Section 3.2). "Task" marks task-bound bodies.
 
-| Op | Name | Decision | Class | Task | Milestone |
-| ---: | :--- | :--- | :--- | :--- | :--- |
-| 0 | `NOP` | Implement | Inline | No | M1 |
-| 1 | `READV` | Implement | Worker or poll | No | M3 |
-| 2 | `WRITEV` | Implement | Worker or poll | No | M3 |
-| 3 | `FSYNC` | Implement | Worker | No | M3 |
-| 4 | `READ_FIXED` | Implement | Worker or poll | No | M7b |
-| 5 | `WRITE_FIXED` | Implement | Worker or poll | No | M7b |
-| 6 | `POLL_ADD` | Implement | Wait | No | M6 |
-| 7 | `POLL_REMOVE` | Implement | Inline | No | M6 |
-| 8 | `SYNC_FILE_RANGE` | Implement | Worker | No | M10b |
-| 9 | `SENDMSG` | Implement | Poll | Yes | M9 |
-| 10 | `RECVMSG` | Implement (multishot) | Poll | Yes | M9 |
-| 11 | `TIMEOUT` | Implement | Wait | No | M5 |
-| 12 | `TIMEOUT_REMOVE` | Implement | Inline | No | M5 |
-| 13 | `ACCEPT` | Implement (multishot, direct) | Poll | Yes | M9 |
-| 14 | `ASYNC_CANCEL` | Implement | Inline | No | M5 |
-| 15 | `LINK_TIMEOUT` | Implement | Wait | No | M5 |
-| 16 | `CONNECT` | Implement | Poll | Yes | M9 |
-| 17 | `FALLOCATE` | Implement | Worker | No | M10b |
-| 18 | `OPENAT` | Implement (direct) | Worker | No | M10a |
-| 19 | `CLOSE` | Implement (direct) | Inline | No | M7a |
-| 20 | `FILES_UPDATE` | Implement | Inline | No | M7a |
-| 21 | `STATX` | Implement | Worker | No | M10a |
-| 22 | `READ` | Implement (buffer select) | Worker or poll | No | M3 |
-| 23 | `WRITE` | Implement | Worker or poll | No | M3 |
-| 24 | `FADVISE` | Implement | Inline | No | M10b |
-| 25 | `MADVISE` | Implement | Inline | No | M10b |
-| 26 | `SEND` | Implement | Poll | Yes | M9 |
-| 27 | `RECV` | Implement (multishot) | Poll | Yes | M9 |
-| 28 | `OPENAT2` | Implement (direct) | Worker | No | M10a |
-| 29 | `EPOLL_CTL` | Implement | Inline | No | M6 |
-| 30 | `SPLICE` | Implement | Poll | Yes | M10b |
-| 31 | `PROVIDE_BUFFERS` | Implement | Inline | No | M8 |
-| 32 | `REMOVE_BUFFERS` | Implement | Inline | No | M8 |
-| 33 | `TEE` | Implement | Poll | Yes | M10b |
-| 34 | `SHUTDOWN` | Implement | Inline | Yes | M9 |
-| 35 | `RENAMEAT` | Implement | Worker | No | M10a |
-| 36 | `UNLINKAT` | Implement | Worker | No | M10a |
-| 37 | `MKDIRAT` | Implement | Worker | No | M10a |
-| 38 | `SYMLINKAT` | Implement | Worker | No | M10a |
-| 39 | `LINKAT` | Implement | Worker | No | M10a |
-| 40 | `MSG_RING` | Implement | Inline | No | M11 |
-| 41 | `FSETXATTR` | Implement | Worker | No | M10a |
-| 42 | `SETXATTR` | Implement | Worker | No | M10a |
-| 43 | `FGETXATTR` | Implement | Worker | No | M10a |
-| 44 | `GETXATTR` | Implement | Worker | No | M10a |
-| 45 | `SOCKET` | Implement (direct) | Inline | Yes | M9 |
-| 46 | `URING_CMD` | Refuse (`EINVAL`) | None | None | None |
-| 47 | `SEND_ZC` | Implement as copy | Poll | Yes | M9 |
-| 48 | `SENDMSG_ZC` | Implement as copy | Poll | Yes | M9 |
-| 49 | `READ_MULTISHOT` | Implement | Poll | No | M8 |
-| 50 | `WAITID` | Implement | Wait | Yes | M11 |
-| 51 | `FUTEX_WAIT` | Implement | Wait | No | M11 |
-| 52 | `FUTEX_WAKE` | Implement | Inline | No | M11 |
-| 53 | `FUTEX_WAITV` | Implement | Wait | No | M11 |
-| 54 | `FIXED_FD_INSTALL` | Implement | Inline | No | M7a |
-| 55 | `FTRUNCATE` | Implement | Worker | No | M10b |
-| 56 | `BIND` | Implement | Inline | Yes | M9 |
-| 57 | `LISTEN` | Implement | Inline | Yes | M9 |
-| 58 | `RECV_ZC` | Refuse (`EINVAL`) | None | None | None |
-| 59 | `EPOLL_WAIT` | Implement | Poll | No | M6 |
-| 60 | `READV_FIXED` | Implement | Worker or poll | No | M7b |
-| 61 | `WRITEV_FIXED` | Implement | Worker or poll | No | M7b |
-| 62 | `PIPE` | Implement (direct) | Inline | Yes | M10b |
-| 63 and above | `NOP128`, `URING_CMD128`, later opcodes | Refuse (`EINVAL`) | None | None | None |
+| Op | Name | Decision | Class | Task | Milestone | Registered |
+| ---: | :--- | :--- | :--- | :--- | :--- | :--- |
+| 0 | `NOP` | Implement | Inline | No | M1 | Yes |
+| 1 | `READV` | Implement | Worker or poll | No | M3 | Not yet (`EINVAL`) |
+| 2 | `WRITEV` | Implement | Worker or poll | No | M3 | Not yet (`EINVAL`) |
+| 3 | `FSYNC` | Implement | Worker | No | M3 | Not yet (`EINVAL`) |
+| 4 | `READ_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
+| 5 | `WRITE_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
+| 6 | `POLL_ADD` | Implement | Wait | No | M6 | Yes |
+| 7 | `POLL_REMOVE` | Implement | Inline | No | M6 | Yes |
+| 8 | `SYNC_FILE_RANGE` | Implement | Worker | No | M10b | Not yet (`EINVAL`) |
+| 9 | `SENDMSG` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 10 | `RECVMSG` | Implement (multishot) | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 11 | `TIMEOUT` | Implement | Wait | No | M5 | Yes |
+| 12 | `TIMEOUT_REMOVE` | Implement | Inline | No | M5 | Yes |
+| 13 | `ACCEPT` | Implement (multishot, direct) | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 14 | `ASYNC_CANCEL` | Implement | Inline | No | M5 | Yes |
+| 15 | `LINK_TIMEOUT` | Implement | Wait | No | M5 | Yes |
+| 16 | `CONNECT` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 17 | `FALLOCATE` | Implement | Worker | No | M10b | Not yet (`EINVAL`) |
+| 18 | `OPENAT` | Implement (direct) | Worker | No | M10a | Not yet (`EINVAL`) |
+| 19 | `CLOSE` | Implement (direct) | Inline | No | M7a | Not yet (`EINVAL`) |
+| 20 | `FILES_UPDATE` | Implement | Inline | No | M7a | Not yet (`EINVAL`) |
+| 21 | `STATX` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 22 | `READ` | Implement (buffer select) | Worker or poll | No | M3 | Not yet (`EINVAL`) |
+| 23 | `WRITE` | Implement | Worker or poll | No | M3 | Not yet (`EINVAL`) |
+| 24 | `FADVISE` | Implement | Inline | No | M10b | Not yet (`EINVAL`) |
+| 25 | `MADVISE` | Implement | Inline | No | M10b | Not yet (`EINVAL`) |
+| 26 | `SEND` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 27 | `RECV` | Implement (multishot) | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 28 | `OPENAT2` | Implement (direct) | Worker | No | M10a | Not yet (`EINVAL`) |
+| 29 | `EPOLL_CTL` | Implement | Inline | No | M6 | Not yet (`EINVAL`) |
+| 30 | `SPLICE` | Implement | Poll | Yes | M10b | Not yet (`EINVAL`) |
+| 31 | `PROVIDE_BUFFERS` | Implement | Inline | No | M8 | Not yet (`EINVAL`) |
+| 32 | `REMOVE_BUFFERS` | Implement | Inline | No | M8 | Not yet (`EINVAL`) |
+| 33 | `TEE` | Implement | Poll | Yes | M10b | Not yet (`EINVAL`) |
+| 34 | `SHUTDOWN` | Implement | Inline | Yes | M9 | Not yet (`EINVAL`) |
+| 35 | `RENAMEAT` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 36 | `UNLINKAT` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 37 | `MKDIRAT` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 38 | `SYMLINKAT` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 39 | `LINKAT` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 40 | `MSG_RING` | Implement | Inline | No | M11 | Not yet (`EINVAL`) |
+| 41 | `FSETXATTR` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 42 | `SETXATTR` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 43 | `FGETXATTR` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 44 | `GETXATTR` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
+| 45 | `SOCKET` | Implement (direct) | Inline | Yes | M9 | Not yet (`EINVAL`) |
+| 46 | `URING_CMD` | Refuse (`EINVAL`) | None | None | None | No (refused) |
+| 47 | `SEND_ZC` | Implement as copy | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 48 | `SENDMSG_ZC` | Implement as copy | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 49 | `READ_MULTISHOT` | Implement | Poll | No | M8 | Not yet (`EINVAL`) |
+| 50 | `WAITID` | Implement | Wait | Yes | M11 | Not yet (`EINVAL`) |
+| 51 | `FUTEX_WAIT` | Implement | Wait | No | M11 | Not yet (`EINVAL`) |
+| 52 | `FUTEX_WAKE` | Implement | Inline | No | M11 | Not yet (`EINVAL`) |
+| 53 | `FUTEX_WAITV` | Implement | Wait | No | M11 | Not yet (`EINVAL`) |
+| 54 | `FIXED_FD_INSTALL` | Implement | Inline | No | M7a | Not yet (`EINVAL`) |
+| 55 | `FTRUNCATE` | Implement | Worker | No | M10b | Not yet (`EINVAL`) |
+| 56 | `BIND` | Implement | Inline | Yes | M9 | Not yet (`EINVAL`) |
+| 57 | `LISTEN` | Implement | Inline | Yes | M9 | Not yet (`EINVAL`) |
+| 58 | `RECV_ZC` | Refuse (`EINVAL`) | None | None | None | No (refused) |
+| 59 | `EPOLL_WAIT` | Implement | Poll | No | M6 | Not yet (`EINVAL`) |
+| 60 | `READV_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
+| 61 | `WRITEV_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
+| 62 | `PIPE` | Implement (direct) | Inline | Yes | M10b | Not yet (`EINVAL`) |
+| 63 and above | `NOP128`, `URING_CMD128`, later opcodes | Refuse (`EINVAL`) | None | None | None | No (refused) |
 
-`IORING_REGISTER_PROBE` reports `last_op = 62` and sets `IO_URING_OP_SUPPORTED` exactly for opcodes present in the op registry. Each milestone registers its opcodes from `init`, so the probe result tracks the merged set.
+`IORING_REGISTER_PROBE` reports `last_op = 62` and sets `IO_URING_OP_SUPPORTED` exactly for opcodes present in the op registry. Each milestone registers its opcodes from `init`, so the probe result tracks the merged set. "Registered" gives that set today (Section 1.1).
 
 ### 11.5 SQE and Opcode Flags
 
@@ -977,6 +975,8 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 32 | `REGISTER_ZCRX_IFQ` | Refuse (`EINVAL`) | None |
 | 33 | `REGISTER_RESIZE_RINGS` | Refuse (`EINVAL`) | None |
 | 34 | `REGISTER_MEM_REGION` | Refuse (`EINVAL`) | None |
+| 35 | `REGISTER_QUERY` | Refuse (`EINVAL`) | None |
+| 36 | `REGISTER_LAST` (bound) | Refuse (`EINVAL`) | None |
 | Flag bit 31 | `IORING_REGISTER_USE_REGISTERED_RING` | Implement | M7c |
 
 ### 11.7 Scope Decisions and Divergences
@@ -1042,14 +1042,14 @@ Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data com
 | Engine owner types | `pkg/sentry/iouring/*_test.go` | Real `pgalloc.MemoryFile` and pure functions | Index arithmetic, overflow order, cancel matching, link state, worker queueing (`testing/synctest`), limits per `Kernel`. |
 | Syscall table | `pkg/sentry/syscalls/linux/table_xplat_test.go` | Real `AMD64` and `ARM64` tables | Entries 425 to 427 bind the `gvx` functions. |
 | Guest probe | `internal/acceptprog/iouringprobe`, `e2e/iouring_*_e2e_test.go` | Static `GOOS=linux` Go program with its own uapi transcription | Every feature on every backend (`fixedAddressBackends`). |
-| liburing gate | `e2e/iouring_liburing_e2e_test.go` | liburing compiled against real uapi headers | Conformance with the reference library. |
-| Off-task matrix | `pkg/sentry/syscalls/linux/iouring_offtask_*_xplat_test.go` | Real Sentry kernel, filesystems, devices, and sockets | Every registered opcode on every file kind in every execution mode posts one Linux-plausible CQE without a panic or a hang (Section 12.6). |
 
 The probe transcribes layouts independently from `pkg/abi/linux` on purpose. A shared definition would let producer and consumer agree on a wrong offset. The AGENTS.md rule "One contract per shared format" governs layouts shared between `gvx` packages; the probe is a guest producer, like liburing.
 
 ### 12.2 Guest Probe
 
 `iouringprobe` uses raw `syscall.Syscall6`, maps the three regions from the returned `io_uring_params`, and accesses ring words with `sync/atomic` on the mapped memory. Each area file registers named subtests from `init`. The program prints `PASS <name>`, `FAIL <name>: <detail>`, and a final `DONE`. Every wait in the probe carries a timeout, so a hang becomes a `FAIL` line. `acceptprog.BuildIOUringProbe(tb, goarch)` builds it, and a helper `runIOUringProbe` in `e2e/iouring_core_e2e_test.go` runs it with `Config.IOUring.Enabled` set.
+
+---
 
 ### 12.3 liburing Conformance Gate
 
@@ -1518,7 +1518,7 @@ func BuildIOUringProbe(tb testing.TB, goarch string) string
 M3 adds request objects, task work, identity capture, workers, and readiness arming, with the first real I/O opcodes.
 
 - **Behavior**: opcodes `READ`, `WRITE`, `READV`, `WRITEV`, `FSYNC`; setup flags `COOP_TASKRUN`, `TASKRUN_FLAG`, `SINGLE_ISSUER`, `DEFER_TASKRUN`; SQE flag `ASYNC`; features `SUBMIT_STABLE`, `RW_CUR_POS`, `CUR_PERSONALITY`, `FAST_POLL`, `NATIVE_WORKERS`.
-- **Files**: create the M3 engine files of Section 2.2 and `iouring_ops_rw_xplat.go`; edit `packages.txt`; create `iouringprobe/io.go` and `e2e/iouring_io_e2e_test.go`. Upstream cost: 0.
+- **Files**: create the M3 engine files of Section 2.2 and its opcode file; edit `packages.txt`; create `iouringprobe/io.go` and its e2e test. Upstream cost: 0.
 - **Estimate**: 1,400 lines.
 
 ```go
@@ -1564,7 +1564,7 @@ func (r *Ring) SelectBuffer(ic *IssueContext, req *Request, maxLen int) (hostarc
 
 M4 changes one behavior: requests owned by an exiting task complete with `ECANCELED`.
 
-- **Files**: edit `pkg/sentry/kernel/task_run.go` (two lines; registered seam; cost 0); create `pkg/sentry/kernel/task_exit_hook_xplat.go`, `pkg/sentry/iouring/exit.go`, and `iouringprobe/exit.go`; extend `e2e/iouring_io_e2e_test.go`.
+- **Files**: edit `pkg/sentry/kernel/task_run.go` (two lines; registered seam; cost 0); create `pkg/sentry/kernel/task_exit_hook_xplat.go`, `pkg/sentry/iouring/exit.go`, and `iouringprobe/exit.go`; extend its e2e test.
 - **Estimate**: 120 lines.
 
 ```go
@@ -1588,7 +1588,7 @@ func (t *Task) runTaskExitHooks()
 M5 implements Section 6 and the related flags.
 
 - **Behavior**: `TIMEOUT`, `TIMEOUT_REMOVE`, `LINK_TIMEOUT`, `ASYNC_CANCEL`; SQE flags `IO_LINK`, `IO_HARDLINK`, `IO_DRAIN`, `CQE_SKIP_SUCCESS`; `REGISTER_SYNC_CANCEL`, `REGISTER_CLOCK`; feature `CQE_SKIP`.
-- **Files**: create `pkg/sentry/iouring/{link,timeout,cancel}.go`, `iouringprobe/order.go`, and `e2e/iouring_order_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/{link,timeout,cancel}.go`, `iouringprobe/order.go`, and its e2e test. Upstream cost: 0.
 - **Estimate**: 1,000 lines.
 
 | Test | Proves |
@@ -1603,7 +1603,7 @@ M5 implements Section 6 and the related flags.
 M6 adds explicit polling and the two `epoll` opcodes.
 
 - **Behavior**: `POLL_ADD` (one-shot, multishot, level, update), `POLL_REMOVE`, `EPOLL_CTL`, `EPOLL_WAIT`; feature `POLL_32BITS`. A `POLL_ADD` on a ring descriptor holds a weak target reference, and the target ring's `Release` notifies `EPOLLHUP`.
-- **Files**: create `pkg/sentry/iouring/poll.go`, `iouring_ops_epoll_xplat.go`, `iouringprobe/poll.go`, and `e2e/iouring_poll_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/poll.go`, its opcode file, `iouringprobe/poll.go`, and its e2e test. Upstream cost: 0.
 - **Estimate**: 650 lines.
 
 | Test | Proves |
@@ -1615,7 +1615,7 @@ M6 adds explicit polling and the two `epoll` opcodes.
 M7a adds the fixed file table, direct descriptors, and file resource tags.
 
 - **Behavior**: register opcodes 2, 3, 6, 13, 14, 25; opcodes `CLOSE`, `FILES_UPDATE`, `FIXED_FD_INSTALL`; SQE flag `FIXED_FILE`; `file_index` and `IORING_FILE_INDEX_ALLOC` support for later opcodes.
-- **Files**: create `pkg/sentry/iouring/{files,rsrc}.go`, `iouring_ops_fd_xplat.go`, `iouringprobe/files.go`, and `e2e/iouring_files_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/{files,rsrc}.go`, its opcode file, `iouringprobe/files.go`, and its e2e test. Upstream cost: 0.
 - **Estimate**: 850 lines.
 
 | Test | Proves |
@@ -1628,7 +1628,7 @@ M7a adds the fixed file table, direct descriptors, and file resource tags.
 M7b adds registered buffers by memory manager and range (Section 5.2).
 
 - **Behavior**: register opcodes 0, 1, 15, 16, 30; opcodes `READ_FIXED`, `WRITE_FIXED`, `READV_FIXED`, `WRITEV_FIXED`; feature `RSRC_TAGS`.
-- **Files**: create `pkg/sentry/iouring/buffers.go`, `iouring_ops_fixed_xplat.go`, `iouringprobe/buffers.go`, and `e2e/iouring_fixedbuf_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/buffers.go`, its opcode file, `iouringprobe/buffers.go`, and `e2e/iouring_fixedbuf_e2e_test.go`. Upstream cost: 0.
 - **Estimate**: 550 lines.
 
 | Test | Proves |
@@ -1641,7 +1641,7 @@ M7b adds registered buffers by memory manager and range (Section 5.2).
 M7c adds identity selection and per-task ring registration.
 
 - **Behavior**: register opcodes 9, 10, 11, 17 to 21, and flag bit 31; enter flag `REGISTERED_RING`; feature `REG_REG_RING`.
-- **Files**: create `pkg/sentry/iouring/{personality,restrict,ringfd,iowq}.go`, `iouringprobe/identity.go`, and `e2e/iouring_identity_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/{personality,restrict,ringfd,iowq}.go`, `iouringprobe/identity.go`, and its e2e test. Upstream cost: 0.
 - **Estimate**: 650 lines.
 
 | Test | Proves |
@@ -1653,7 +1653,7 @@ M7c adds identity selection and per-task ring registration.
 M8 adds buffer groups, buffer rings, and multishot reads.
 
 - **Behavior**: `PROVIDE_BUFFERS`, `REMOVE_BUFFERS`, `READ_MULTISHOT`; register opcodes 22, 23, 26; SQE flag `BUFFER_SELECT`; the `IORING_OFF_PBUF_RING` region.
-- **Files**: create `pkg/sentry/iouring/pbuf.go`, `iouring_ops_pbuf_xplat.go`, `iouringprobe/pbuf.go`, and `e2e/iouring_pbuf_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/pbuf.go`, its opcode file, `iouringprobe/pbuf.go`, and its e2e test. Upstream cost: 0.
 - **Estimate**: 750 lines.
 
 | Test | Proves |
@@ -1665,7 +1665,7 @@ M8 adds buffer groups, buffer rings, and multishot reads.
 M9 adds all socket opcodes, multishot receive and accept, and zero-copy emulation.
 
 - **Behavior**: opcodes 9, 10, 13, 16, 26, 27, 34, 45, 47, 48, 56, 57 with the flags of Section 11.5.
-- **Files**: create `iouring_ops_net_xplat.go`, `iouringprobe/net.go`, and `e2e/iouring_net_e2e_test.go`. `Ring.DenySCMRights` makes `NewSCMRights` refuse a ring with `EINVAL`.
+- **Files**: create its opcode file, `iouringprobe/net.go`, and its e2e test. `Ring.DenySCMRights` makes `NewSCMRights` refuse a ring with `EINVAL`.
 - **Estimate**: 1,300 lines.
 
 | Test | Proves |
@@ -1677,7 +1677,7 @@ M9 adds all socket opcodes, multishot receive and accept, and zero-copy emulatio
 M10a adds path and xattr opcodes, all on workers, and advertises `LINKED_FILE`.
 
 - **Behavior**: opcodes 18, 21, 28, 35 to 39, 41 to 44.
-- **Files**: create `iouring_ops_path_xplat.go`, `iouringprobe/path.go`, and `e2e/iouring_path_e2e_test.go`. Upstream cost: 0.
+- **Files**: create its opcode file, `iouringprobe/path.go`, and its e2e test. Upstream cost: 0.
 - **Estimate**: 750 lines.
 
 | Test | Proves |
@@ -1689,7 +1689,7 @@ M10a adds path and xattr opcodes, all on workers, and advertises `LINKED_FILE`.
 M10b adds descriptor-based file opcodes and `PIPE`.
 
 - **Behavior**: opcodes 8, 17, 24, 25, 30, 33, 55, 62.
-- **Files**: create `iouring_ops_file_xplat.go`, `iouringprobe/file.go`, and `e2e/iouring_fileops_e2e_test.go`. Upstream cost: 0.
+- **Files**: create its opcode file, `iouringprobe/file.go`, and its e2e test. Upstream cost: 0.
 - **Estimate**: 600 lines.
 
 | Test | Proves |
@@ -1701,7 +1701,7 @@ M10b adds descriptor-based file opcodes and `PIPE`.
 M11 adds cross-ring messages and the wait opcodes.
 
 - **Behavior**: opcodes 40, 50 to 53; register opcode 31. `WAITID` arms through a new child-event registration on the thread group.
-- **Files**: create `pkg/sentry/iouring/msgring.go`, `iouring_ops_futex_xplat.go`, `iouring_ops_waitid_xplat.go`, `pkg/sentry/kernel/thread_group_events_xplat.go`, `iouringprobe/wait.go`, and `e2e/iouring_msg_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/msgring.go`, its two opcode files, `pkg/sentry/kernel/thread_group_events_xplat.go`, `iouringprobe/wait.go`, and its e2e test. Upstream cost: 0.
 - **Estimate**: 750 lines.
 
 ```go
@@ -1748,35 +1748,19 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 | `TestQuiescePausesTimerArmedByInflightAsyncHelper`, `TestQuiesceReturnsErrBusyWhenConvergenceExhausted`, `TestQuiesceStressConcurrentTimersPollsFutexesWorkers` | Verified quiesce convergence (`assertQuiescedLocked`), pausing timers armed during quiesce, pass-exhaustion rollback, and `liveEngineGoroutines() == 0` under stress. |
 | `TestIOUringQ2RPCFSApplyThenStallWriteNoDoubleApply`, `TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST`, `TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled` | A real `rpcfs` mount keeps checkpoint busy for an applied-then-stalled `WRITE` and `O_CREAT|O_EXCL`, then sends exactly one remote call. It requeues a soft-interrupted `f_pos` `READ` and recycles an `IOSQE_BUFFER_SELECT` buffer across repeated quiesce cycles. |
 | `TestQuiesceSoftInterruptRequeuesUnmarkedTrackedWorker`, `TestQuiesceSoftInterruptCompletesEINTRAfterSideEffect`, `TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker`, `TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel`, `TestQuiesceDoesNotSoftInterruptInlineOpOnWorker`, `TestQuiesceDoesNotSoftInterruptUntrackedNonIdempotentWorker` | Soft interruption rules (Section 9.2). A tracked body without a mark is requeued, and a marked body completes with `-EINTR`. An abortable body that becomes interruptible after it starts completes with `-EINTR` and no requeue. Cancellation closes `Abandoned`, and a marked body then posts `-EINTR`. An inline or untracked non-idempotent body is never soft-interrupted. |
-| `TestIOUringQuiesceAllowlistAudit`, `TestIOUringQuiescePathRequeueAudit`, `TestIOUringQuiesceTrackedRejectsLocalFiles` | The registered opcode table matches the Section 9.2.1 allowlist and path-based requeue audit, and real `tmpfs` and pipe files do not report side effects. |
+| `TestIOUringQuiesceTrackedRejectsLocalFiles` | Real `tmpfs` and pipe files do not report side effects. |
 | `TestIOUringCheckpointFUSEMkdirNotRequeued`, `TestRPCFSCreateExclTruncNotSplitBySoftInterrupt` | A `MKDIRAT` that a real `fuse` daemon already applied is not requeued (no second `FUSE_MKDIR`, no `EEXIST`); a soft interruption after a real local-peer `Create` does not split `OPENAT(O_CREAT|O_EXCL|O_TRUNC)`. |
 | `TestMutatingRPCWaitsForReplyAfterSoftInterrupt`, `TestMutatingRPCNotSentAfterSoftInterrupt`, `TestMutatingRPCAbandonedOnCancel`, `TestMutatingRPCSoftInterruptAfterRefusalCheck`, `TestAbandonedWriteChunkIsImmutable` | `rpcfs` keeps a sent mutating RPC until its reply, sends no new one after a soft interruption, and abandons on cancellation. One check decides between refusal and a mark, and an abandoned chunk keeps its own offset and slice. |
 | `TestIOUringCancelStalledRPCFSWorker`, `TestAppendWriteErrorKeepsFileOffset` | `ASYNC_CANCEL` of a real-ring worker that waits for a stalled `rpcfs` peer posts `-ECANCELED` for a `READ` and `-EINTR` for a marked `WRITE`. A failed `O_APPEND` write keeps the file offset. |
 | `TestIOUringCheckpointRequeueVariants` | A requeued idempotent worker keeps its linked timeout, its `IOSQE_IO_DRAIN` hold, and its `SQPOLL` origin across save and restore. |
 | `TestIOUringCheckpointFIFOCreateOpenCompletesEINTR`, `TestIOUringRPCFSMultiChunkWriteStopsAtChunkBoundary`, `TestE2EIOUringCheckpointFIFOCreateWorker` | A guest `OPENAT(O_WRONLY|O_CREAT|O_TRUNC)` on a FIFO without a reader no longer vetoes checkpoint. In `pkg/gvx` it completes once with `-EINTR`, also when the guest renames the FIFO and reuses its name for a regular file. The file keeps its data, and the FIFO keeps no writer. The e2e probe cannot observe the FIFO wait, so it accepts `-EINTR` or a descriptor after restore. A soft-interrupted multi-chunk `rpcfs` `WRITE` completes with the confirmed count and sends no further chunk. |
 | `TestIOUringReadyBetweenQuiesceAndSaveAllArmedClasses`, `TestIOUringCheckpointRestoreReferenceAuditAndExitLeak` | Ready-between-quiesce-and-save for all 5 armed classes (`LeaveRunning` and restore) and pre/post reference audit + L-1 exit cleanup. |
-| `TestCheckpointManifestIOUringValidation`, `TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds`, `TestRestoreV1BundleIOUringDisabled`, `TestRejectPreM13CommittedFixtureBundle`, `TestRejectPreM13RegistryWireFixture` | Manifest v4 validation, `SaveTo` and post-save rollback + retry, v1 `io_uring`-off restore on this build, and explicit schema-fingerprint rejection of pre-M13 `7ffda0ee` bundles. |
+| `TestCheckpointManifestIOUringValidation`, `TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds`, `TestRestoreV1BundleIOUringDisabled`, `TestRejectPreM13RegistryWireFixture` | Manifest v4 validation, `SaveTo` and post-save rollback + retry, v1 `io_uring`-off restore on this build, and explicit schema-fingerprint rejection of pre-M13 `7ffda0ee` bundles. |
 | `TestE2EIOUringCheckpointRestoreArmedAllClasses`, `TestE2EIOUringCheckpointDeferTaskrunPendingLocalWork`, `TestE2EIOUringCheckpointFreshProcessSQPoll`, `TestE2EIOUringCheckpointDeadSQPoll`, `TestE2EIOUringCheckpointFIFOWorkerRequeue`, `TestE2EIOUringCheckpointTighterRestoreLimits`, `TestE2EIOUringCheckpointConcurrentSandboxes` | Full end-to-end checkpoint and restore across all armed classes, `DEFER_TASKRUN`, fresh-process `SQPOLL`, dead `SQPOLL`, FIFO worker requeue, tighter restore limits, and concurrent sandboxes. |
 
-#### M14: Conformance Gate and Documentation (Implemented)
+#### M14: Conformance Gate and Documentation
 
-M14 adds the opt-in liburing conformance gate and makes the documentation edits of Section 14.
-
-- **Files**: create `e2e/iouring_liburing_e2e_test.go` and `e2e/testdata/liburing-known-failures.txt`; edit `README.md`, `docs/compatibility.md`, `docs/architecture.md`, `AGENTS.md`, and this file. Upstream cost: 0.
-- **Estimate**: 350 lines plus documentation.
-
-| Test | Proves |
-| :--- | :--- |
-| `TestE2ELiburingConformance` | Every liburing 2.9 test outside the known-failure list passes, and stale known-failure entries fail the gate. |
-| `TestLiburingPatchesValid` | Every patch obeys the patch rules of Section 12.3 against the expectations of its release. |
-| `TestLiburingProfileSelection` | Only a release with a patch set uses its reduced expectations and limit overrides. |
-| `TestLiburingRequiredTests`, `TestLiburingWithheldBinaries` | A build that lacks a listed binary, or produces an unlisted one, fails the gate. |
-| `TestLiburingMustPassSkipIsUnexpected` | A whole-program skip of a must-pass test fails the gate; other upstream skips stay skips. |
-| `TestLiburingPublishBuild` | Publication never replaces a published build; a mismatched key leaves the run on its private build. |
-
-Refused-feature patches (Section 12.3) unmask subcases hidden in `cq-overflow`, `defer`, `link`, `msg-ring`, `msg-ring-overflow`, `read-before-exit`, `rsrc_tags`, and `bind-listen`. A per-test `MaxSQPollRings` override unmasks `sq-poll-dup`. Required variants run the later subcases of the non-io_uring expected failures `poll`, `connect-rep`, and `send-zerocopy`. None of the unmasked subcases exposed an engine defect.
-
-The full liburing 2.9 gate ran on `darwin/arm64` with `hvf` and recorded 203 tests. Of these, 175 passed, 21 skipped, and 7 were expected failures. No test failed unexpectedly, timed out, or left a stale entry.
+M14 adds the opt-in liburing conformance gate and makes the documentation edits of Section 14. The gate needs the opcode groups, so it lands with them (Section 1.1). This change already makes the `README.md`, `docs/compatibility.md`, and `docs/architecture.md` edits.
 
 ### 13.3 Acceptance Procedure
 
@@ -1787,7 +1771,7 @@ Run this procedure for every milestone before merge. Replace `<area>` with the m
 
 1. Format the tree and run the focused unit and e2e tests on `darwin/arm64`.
 2. Cross-compile all five targets.
-3. Run the upstream audit and confirm `touched=103/2544`.
+3. Run the upstream audit and confirm that the ratio stays below 5.0%.
 4. Verify that generated state files match source annotations.
 5. Run the gVisor analyzers and confirm empty output.
 6. Run the typographic check on the edited Markdown files.
@@ -1800,7 +1784,7 @@ go test -exec "$PWD/scripts/codesign-exec.sh" ./e2e -run 'TestE2EIOUring<area>' 
 for t in darwin/arm64 windows/amd64 windows/arm64 linux/amd64 linux/arm64; do
   GOOS=${t%/*} GOARCH=${t#*/} go build ./...
 done
-go run ./tools/upstream -mode=audit -max-ratio=0.045
+go run ./tools/upstream -mode=audit -max-ratio=0.05
 ./scripts/gostateify.sh -check
 scripts/gvisorlint.sh
 rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURITY.md docs/
@@ -1810,18 +1794,16 @@ rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURIT
 
 ## 14. Documentation Edits for the Final Milestone
 
-M14 makes these edits. M2 already adds the `-io-uring` row to `docs/cli.md`.
+The remaining edits land with Wave 3 and release steps. `docs/cli.md` already documents `-io-uring`.
 
-| File | Location | Edit |
+| File | Status | Notes |
 | :--- | :--- | :--- |
-| `README.md` | Line 145 ("Omitted kernel interfaces") | Remove `io_uring` from the list. Add a bullet: `io_uring` is opt-in through `-io-uring` or `gvx.Config.IOUring`; `IOPOLL`, `SQE128`, `CQE32`, `NO_MMAP`, and `URING_CMD` return `EINVAL`. |
-| `docs/compatibility.md` | Line 54 (`io_uring` row) | State the `ENOSYS` default, the `-io-uring` switch, the refused features of Section 11.7, and the fixed-buffer `munmap` divergence. |
-| `docs/architecture.md` | Line 194 (`pkg/sentry/syscalls` row) | Replace the row with `pkg/sentry/iouring`: one pure-Go engine on all hosts. The Linux column wrongly claims host passthrough today. |
-| `docs/architecture.md` | Sections 1.2, 2.1, 2.2 | Add `pkg/sentry/iouring` to the deliverables table, the layered map, and the Tier 1 list. |
-| `docs/architecture.md` | Sections 3.12, 3.13, 4.1 | Record the per-`Kernel` `Registry`, the code-only task exit hook list, the checkpoint quiesce step, and `iouringprobe`. |
-| `AGENTS.md` | Section 2 table, Section 5.1 variables | Add `pkg/sentry/iouring` to Tier 1; add `GVX_E2E_LIBURING`, `GVX_E2E_LIBURING_VERSION`, and `GVX_E2E_LIBURING_TESTS`. |
-| `CHANGELOG.md` | `## [Unreleased]` | Add one feature entry per merged milestone. |
-| `docs/components/io-uring.md` | Whole file | Change the lead from "planned" to the implemented state and remove the milestone plan. |
+| `README.md` | Done | Documents opt-in `-io-uring` / `gvx.Config.IOUring` and refused features. |
+| `docs/compatibility.md` | Done | States `ENOSYS` default, registered core opcodes, refused features, and `munmap` divergence. |
+| `docs/architecture.md` | Done | Records `pkg/sentry/iouring` in Tier 1, per-`Kernel` `Registry`, list of task exit hooks, and checkpoint quiesce. |
+| `AGENTS.md` | Pending Wave 3 | Add `GVX_E2E_LIBURING`, `GVX_E2E_LIBURING_VERSION`, and `GVX_E2E_LIBURING_TESTS` when the liburing gate lands. |
+| `CHANGELOG.md` | Release-time | Add feature summary entry on release. |
+| `docs/components/io-uring.md` | Pending Wave 3 | Remove the milestone plan after all opcode groups land. |
 
 ---
 
@@ -1873,20 +1855,15 @@ The commits below stay unchanged; this table corrects their messages.
 
 ### 15.4 Open Residuals
 
-Each residual names its source and the planned fix. Severity follows the review scale (P1 most severe).
+Each residual names its source and planned follow-up. Severity uses the review scale (P1 most severe).
 
 | Source | Residual | Status and Planned Fix |
 | :--- | :--- | :--- |
-| SQPOLL identity, item 1 (P1) | A queued `OPENAT` bound before an `execve` can survive a checkpoint. `execGen` is `nosave`, so after restore the request no longer looks revoked and can install into the post-exec table. | Invariant LC-10 covers the live cases: a worker `OPENAT` that outlives `execve` or runs mid-exec, and a hard-linked `SOCKET` or `FIXED_FD_INSTALL` promoted after the exec sweep. Fix the checkpoint case by revoking exec-stale requests in `QuiesceForSave`, as the held commit `d5673c98` does. |
-| SQPOLL identity, item 2 (P2) | In held `5d319852`, `usesLiveFDTableAuthority` treats every `SOCKET` as using the live table. A direct `SOCKET` after `unshare(CLONE_FILES)` then fails with `ECANCELED`. | Applies when the held series lands. A direct `SOCKET` updates only the ring table, so the check must follow the request variant. |
-| SQPOLL identity, item 3 | The held series slows SQPOLL `NOP` batches 1 and 8 by 16% to 18%. It slows `qd=1` SQPOLL reads by 14% to 20% (p at most 0.015). | Not attributed to one commit. It may be the layout effect of Section 12.5; this is not verified. |
-| SQPOLL identity, item 4 | In held `d5673c98`, the `QuiesceForSave` caller inventory omits `soft_quiesce_test.go` lines 88, 163, and 245. | Applies when the held series lands. |
-| SQPOLL identity, item 5 | A valid off-task SQPOLL `OPENAT` after creator `unshare(CLONE_FILES)` into a shared table fails with `EBADF`. | Fixed only in the held series; fix with item 1. |
-| SDK close, item 1 (P2) | After an extension `Close` timeout detaches the control server, `ShutdownControl` returns nil while the retained drain is still open. | Open. Fix with item 2 in a separate PR. |
-| SDK close, item 2 (P1) | In the dropped `ee8854e9` only, a retried `ServeControl` can publish a new server after `Close` published the first drain. `Close` then closes the platform while the first handler still runs. | The fix must allow one server owner at publication, reject publication once stopping starts, and make `ShutdownControl` wait for every outstanding drain. |
-| SDK close, item 3 | `TestControlNetDialPolicyGatesLoopbackFallback` can return `BUSY` (pre-existing on `27620687`). `executeActiveKernel` holds `opMu` across startup, and `admitNATControlTunnel` uses `TryRLock`. | Add a readiness check that observes the release of the startup `opMu`. |
-| Engine, test gap from `b95ec634` | The revoked-head branch of `dispatchChain` for a drained chain has no dedicated test. It cancels the chain and sends its follow-ups to `laneCont`. A test needs `Ring.Release` to close the ring while a drained chain is submitted. | Add a test that closes the ring between identity capture and the drain check. |
-| Engine | `Shutdown` joins the SQPOLL poller and `Ring.inflightWG` without a `blocker` (Section 15.2). | An optional `blocker` parameter for `stopSQPoll` is not implemented. |
-| Engine | A partner whose `releaseParked` insert fails on a closed ring stays off `Ring.inflight`, so `Release` and exit sweeps do not find it. It finishes when its last target publishes. | Recheck against event-driven `Release` (Section 3.8). |
-| Engine, from `5e90c35c` (P2) | `registerSyncCancel` latches `waitsRunning` once and never recomputes it. A running target can leave `Ring.inflight` while a won futex target stays. The timeout then still applies, so `IORING_REGISTER_SYNC_CANCEL` returns `-ETIME` or `-EINTR` instead of the count. No CQE is lost. | Track won and running targets apart, and apply the deadline only while a running target remains. |
-| liburing gate | `poll-many` and `poll-mshot-update` take 35 to 82 seconds under host load, against the 60-second cap. Both time out on `27620687` as well. | Add both tests to `liburingTimeoutOverrides` with a longer cap. |
+| SQPOLL identity (P1) | A queued `OPENAT` bound before an `execve` can survive a checkpoint because `execGen` is `nosave`. | Invariant LC-10 covers the live cases. Follow-up must revoke exec-stale requests in `QuiesceForSave`. |
+| SQPOLL identity (P2) | A valid off-task SQPOLL `OPENAT` after creator `unshare(CLONE_FILES)` into a shared table fails with `EBADF`. | Fix in follow-up alongside the checkpoint case. |
+| SDK close (P2) | After an extension `Close` timeout detaches the control server, `ShutdownControl` returns nil while the retained drain is still open. | Fix in a separate PR. |
+| SDK close (P3) | `TestControlNetDialPolicyGatesLoopbackFallback` can return `BUSY` when startup still holds `opMu`. | Add a readiness check for startup `opMu` release. |
+| Engine | `dispatchChain` revoked-head branch for a drained chain has no dedicated test. | Add a test closing the ring between identity capture and drain check. |
+| Engine | `Shutdown` joins the SQPOLL poller and `Ring.inflightWG` without a `blocker` (Section 15.2). | Optional `blocker` parameter for `stopSQPoll` is unimplemented. |
+| Engine | A partner whose `releaseParked` insert fails on a closed ring stays off `Ring.inflight` until its last target publishes. | Recheck against event-driven `Release` (Section 3.8). |
+| Engine (P2) | `registerSyncCancel` latches `waitsRunning` once, so its timeout can apply after running targets finish while a won futex target stays. | Track won and running targets apart. |

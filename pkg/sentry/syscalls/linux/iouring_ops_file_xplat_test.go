@@ -15,24 +15,25 @@
 package linux
 
 import (
-	"bytes"
 	"fmt"
-	"testing"
-	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/context"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/marshal/primitive"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
-	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+
+	"bytes"
+	"testing"
+	"time"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/marshal/primitive"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
-	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
 
@@ -117,7 +118,7 @@ func (r *taskRingHelper) submitOnly(sqe rawIOUringSQE) error {
 		{Value: uintptr(r.ringFD)}, {Value: 1},
 	})
 	if err != nil || n != 1 {
-		return fmt.Errorf("io_uring_enter(1,0,0) = (%d, %v), want (1, nil)", n, err)
+		return fmt.Errorf("io_uring_enter(1,0,0) = (%d, %w), want (1, nil)", n, err)
 	}
 	return nil
 }

@@ -80,15 +80,15 @@ type ioUringFileIndexRange struct {
 	Resv uint64
 }
 
-func init() {
-	registerSubtest("files", "files-register", testFilesRegister)
-	registerSubtest("files", "files-update", testFilesUpdate)
-	registerSubtest("files", "files-sparse-alloc", testFilesSparseAlloc)
-	registerSubtest("files", "file-alloc-range", testFileAllocRange)
-	registerSubtest("files", "fixed-file-read", testFixedFileRead)
-	registerSubtest("files", "fixed-fd-install", testFixedFDInstall)
-	registerSubtest("files", "close-direct", testCloseDirect)
-	registerSubtest("files", "rsrc-tags-files", testRsrcTagsFiles)
+var filesSubtests = []subtest{
+	{"files-register", testFilesRegister},
+	{"files-update", testFilesUpdate},
+	{"files-sparse-alloc", testFilesSparseAlloc},
+	{"file-alloc-range", testFileAllocRange},
+	{"fixed-file-read", testFixedFileRead},
+	{"fixed-fd-install", testFixedFDInstall},
+	{"close-direct", testCloseDirect},
+	{"rsrc-tags-files", testRsrcTagsFiles},
 }
 
 func probeWaitCQE(r *probeRing, want uint32) ([]ioUringCQE, error) {
@@ -128,7 +128,7 @@ func probeTempFile(prefix string, content []byte) (int, string, error) {
 }
 
 func testFilesRegister() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -211,7 +211,7 @@ func testFilesRegister() error {
 }
 
 func testFilesUpdate() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -305,7 +305,7 @@ func testFilesUpdate() error {
 }
 
 func testFilesSparseAlloc() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -381,7 +381,7 @@ func testFilesSparseAlloc() error {
 }
 
 func testFileAllocRange() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -465,7 +465,7 @@ func testFileAllocRange() error {
 }
 
 func testFixedFileRead() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -595,7 +595,7 @@ func testFixedFileRead() error {
 }
 
 func testFixedFDInstall() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -667,7 +667,7 @@ func testFixedFDInstall() error {
 }
 
 func testCloseDirect() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -734,7 +734,7 @@ func testCloseDirect() error {
 }
 
 func testRsrcTagsFiles() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}

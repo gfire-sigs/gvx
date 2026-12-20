@@ -34,24 +34,24 @@ type iovec struct {
 	Len  uint64
 }
 
-func init() {
-	registerSubtest("io", "read-regular", testReadRegular)
-	registerSubtest("io", "write-regular", testWriteRegular)
-	registerSubtest("io", "read-pipe-armed", testReadPipeArmed)
-	registerSubtest("io", "readv-cur-pos", testReadvCurPos)
-	registerSubtest("io", "write-socket", testWriteSocket)
-	registerSubtest("io", "fsync", testFsync)
-	registerSubtest("io", "submit-stable-iovec", testSubmitStableIovec)
-	registerSubtest("io", "cross-thread-completion", testCrossThreadCompletion)
-	registerSubtest("io", "coop-taskrun", testCoopTaskrun)
-	registerSubtest("io", "taskrun-flag", testTaskrunFlag)
-	registerSubtest("io", "defer-taskrun", testDeferTaskrun)
-	registerSubtest("io", "single-issuer-eexist", testSingleIssuerEEXIST)
-	registerSubtest("io", "async-flag", testAsyncFlag)
-	registerSubtest("io", "waiter-thread-lockosthread", testWaiterThreadLockOSThread)
-	registerSubtest("io", "defer-coop-epoll-eventfd", testDeferCoopEpollEventFD)
-	registerSubtest("io", "nonblock-and-rwf-nowait", testNonblockAndRWFNowait)
-	registerSubtest("io", "batch-issue-error-and-errnos", testBatchIssueErrorAndErrnos)
+var ioSubtests = []subtest{
+	{"read-regular", testReadRegular},
+	{"write-regular", testWriteRegular},
+	{"read-pipe-armed", testReadPipeArmed},
+	{"readv-cur-pos", testReadvCurPos},
+	{"write-socket", testWriteSocket},
+	{"fsync", testFsync},
+	{"submit-stable-iovec", testSubmitStableIovec},
+	{"cross-thread-completion", testCrossThreadCompletion},
+	{"coop-taskrun", testCoopTaskrun},
+	{"taskrun-flag", testTaskrunFlag},
+	{"defer-taskrun", testDeferTaskrun},
+	{"single-issuer-eexist", testSingleIssuerEEXIST},
+	{"async-flag", testAsyncFlag},
+	{"waiter-thread-lockosthread", testWaiterThreadLockOSThread},
+	{"defer-coop-epoll-eventfd", testDeferCoopEpollEventFD},
+	{"nonblock-and-rwf-nowait", testNonblockAndRWFNowait},
+	{"batch-issue-error-and-errnos", testBatchIssueErrorAndErrnos},
 }
 
 func waitCQETimeout(r *probeRing, minComplete uint32, d time.Duration) syscall.Errno {
@@ -105,7 +105,7 @@ func testReadRegular() error {
 		return err
 	}
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -146,7 +146,7 @@ func testWriteRegular() error {
 	defer os.Remove(f.Name())
 	defer f.Close()
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -187,7 +187,7 @@ func testReadPipeArmed() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -250,7 +250,7 @@ func testReadvCurPos() error {
 		return err
 	}
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -356,7 +356,7 @@ func testWriteSocket() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -407,7 +407,7 @@ func testFsync() error {
 		return err
 	}
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray|ioRingSetupSubmitAll, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray|ioRingSetupSubmitAll, 0)
 	if err != nil {
 		return err
 	}
@@ -445,7 +445,7 @@ func testSubmitStableIovec() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -499,7 +499,7 @@ func testCrossThreadCompletion() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -553,7 +553,7 @@ func testCoopTaskrun() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupCoopTaskrun|ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupCoopTaskrun|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -606,7 +606,7 @@ func testTaskrunFlag() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupDeferTaskrun|ioRingSetupTaskrunFlag|ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupDeferTaskrun|ioRingSetupTaskrunFlag|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -660,7 +660,7 @@ func testDeferTaskrun() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupDeferTaskrun|ioRingSetupTaskrunFlag|ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupDeferTaskrun|ioRingSetupTaskrunFlag|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -715,7 +715,7 @@ func testSingleIssuerEEXIST() error {
 	defer runtime.UnlockOSThread()
 
 	// 1. SINGLE_ISSUER binds the creator OS thread at setup time.
-	r, _, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -756,7 +756,7 @@ func testSingleIssuerEEXIST() error {
 	r.setCQHead(1)
 
 	// 2. SINGLE_ISSUER | R_DISABLED binds the thread that calls ENABLE_RINGS.
-	rd, _, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupRDisabled|ioRingSetupNoSQArray, 0)
+	rd, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupRDisabled|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -784,7 +784,7 @@ func testSingleIssuerEEXIST() error {
 	}
 
 	// 3. SINGLE_ISSUER | DEFER_TASKRUN refuses GETEVENTS from another thread with EEXIST.
-	rdef, _, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupDeferTaskrun|ioRingSetupNoSQArray, 0)
+	rdef, err := openRing(4, ioRingSetupSingleIssuer|ioRingSetupDeferTaskrun|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -810,7 +810,7 @@ func testAsyncFlag() error {
 	defer os.Remove(f.Name())
 	defer f.Close()
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -874,7 +874,7 @@ func testWaiterThreadLockOSThread() error {
 	defer os.Remove(f.Name())
 	defer f.Close()
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -932,7 +932,7 @@ func testDeferCoopEpollEventFD() error {
 		if err := unix.Pipe(fds[:]); err != nil {
 			return fmt.Errorf("%s pipe: %w", m.name, err)
 		}
-		r, _, err := openRing(4, m.flags, 0)
+		r, err := openRing(4, m.flags, 0)
 		if err != nil {
 			unix.Close(fds[0])
 			unix.Close(fds[1])
@@ -1047,7 +1047,7 @@ func testNonblockAndRWFNowait() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -1096,7 +1096,7 @@ func testNonblockAndRWFNowait() error {
 }
 
 func testBatchIssueErrorAndErrnos() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -1229,7 +1229,7 @@ func runWorkerInflight(mode string) bool {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		fmt.Printf("FAIL worker-inflight-%s: openRing: %v\n", mode, err)
 		return false

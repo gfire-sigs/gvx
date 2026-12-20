@@ -79,17 +79,17 @@ type probeSigInfo struct {
 	Rest   [100]byte
 }
 
-func init() {
-	registerSubtest("msg", "futex-wait-wake", testFutexWaitWake)
-	registerSubtest("msg", "futex-bitset", testFutexBitset)
-	registerSubtest("msg", "futex-waitv", testFutexWaitv)
-	registerSubtest("msg", "futex-cancel-and-exit", testFutexCancelAndExit)
-	registerSubtest("msg", "futex-sqpoll", testFutexSQPoll)
-	registerSubtest("msg", "waitid-exit", testWaitidExit)
-	registerSubtest("msg", "waitid-stopped-continued", testWaitidStoppedContinued)
-	registerSubtest("msg", "waitid-pidfd", testWaitidPIDFD)
-	registerSubtest("msg", "waitid-cancel", testWaitidCancel)
-	registerSubtest("msg", "waitid-sqpoll", testWaitidSQPoll)
+var msgFutexSubtests = []subtest{
+	{"futex-wait-wake", testFutexWaitWake},
+	{"futex-bitset", testFutexBitset},
+	{"futex-waitv", testFutexWaitv},
+	{"futex-cancel-and-exit", testFutexCancelAndExit},
+	{"futex-sqpoll", testFutexSQPoll},
+	{"waitid-exit", testWaitidExit},
+	{"waitid-stopped-continued", testWaitidStoppedContinued},
+	{"waitid-pidfd", testWaitidPIDFD},
+	{"waitid-cancel", testWaitidCancel},
+	{"waitid-sqpoll", testWaitidSQPoll},
 }
 
 func rawFutexWake(word *uint32, op uintptr, n uint32) (int, unix.Errno) {
@@ -139,7 +139,7 @@ func runWaitidChild(args []string) error {
 }
 
 func testFutexWaitWake() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -246,7 +246,7 @@ func testFutexWaitWake() error {
 }
 
 func testFutexBitset() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -326,7 +326,7 @@ func testFutexWaitv() error {
 	if unsafe.Sizeof(probeFutexWaitv{}) != 24 {
 		return fmt.Errorf("probeFutexWaitv size = %d, want 24", unsafe.Sizeof(probeFutexWaitv{}))
 	}
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -385,7 +385,7 @@ func testFutexCancelAndExit() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -505,7 +505,7 @@ func testFutexCancelAndExit() error {
 }
 
 func testFutexSQPoll() error {
-	r, _, err := openRingWithParams(8, ioUringParams{
+	r, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 200,
 	})
@@ -602,7 +602,7 @@ func testWaitidExit() error {
 	if unsafe.Sizeof(probeSigInfo{}) != 128 {
 		return fmt.Errorf("probeSigInfo size = %d, want 128", unsafe.Sizeof(probeSigInfo{}))
 	}
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -645,7 +645,7 @@ func testWaitidExit() error {
 }
 
 func testWaitidStoppedContinued() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -748,7 +748,7 @@ func testWaitidStoppedContinued() error {
 }
 
 func testWaitidPIDFD() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -799,7 +799,7 @@ func testWaitidPIDFD() error {
 }
 
 func testWaitidCancel() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -856,7 +856,7 @@ func testWaitidCancel() error {
 }
 
 func testWaitidSQPoll() error {
-	r, _, err := openRingWithParams(8, ioUringParams{
+	r, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 200,
 	})

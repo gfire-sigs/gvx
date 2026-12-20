@@ -27,19 +27,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func init() {
-	registerSubtest("integration", "cancel-fd-fixed", testIntCancelFDFixed)
-	registerSubtest("integration", "splice-tee-fixed", testIntSpliceTeeFixed)
-	registerSubtest("integration", "pipe-direct-alloc", testIntPipeDirectAlloc)
-	registerSubtest("integration", "fixed-file-poll-epoll-fileops", testIntFixedFilePollEpollFileOps)
-	registerSubtest("integration", "link-poll-and-link-timeout-splice", testIntLinkPollAndLinkTimeoutSplice)
-	registerSubtest("integration", "drain-multishot-poll", testIntDrainMultishotPoll)
-	registerSubtest("integration", "cancel-all-kinds", testIntCancelAllKinds)
-	registerSubtest("integration", "exit-poll-splice-fixed", testIntExitPollSpliceFixed)
+var integrationSubtests = []subtest{
+	{"cancel-fd-fixed", testIntCancelFDFixed},
+	{"splice-tee-fixed", testIntSpliceTeeFixed},
+	{"pipe-direct-alloc", testIntPipeDirectAlloc},
+	{"fixed-file-poll-epoll-fileops", testIntFixedFilePollEpollFileOps},
+	{"link-poll-and-link-timeout-splice", testIntLinkPollAndLinkTimeoutSplice},
+	{"drain-multishot-poll", testIntDrainMultishotPoll},
+	{"cancel-all-kinds", testIntCancelAllKinds},
+	{"exit-poll-splice-fixed", testIntExitPollSpliceFixed},
 }
 
 func testIntCancelFDFixed() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -135,7 +135,7 @@ func testIntCancelFDFixed() error {
 }
 
 func testIntSpliceTeeFixed() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -267,7 +267,7 @@ func testIntSpliceTeeFixed() error {
 }
 
 func testIntPipeDirectAlloc() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -340,7 +340,7 @@ func testIntPipeDirectAlloc() error {
 }
 
 func testIntFixedFilePollEpollFileOps() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -448,7 +448,7 @@ func testIntFixedFilePollEpollFileOps() error {
 }
 
 func testIntLinkPollAndLinkTimeoutSplice() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -563,7 +563,7 @@ func testIntLinkPollAndLinkTimeoutSplice() error {
 }
 
 func testIntDrainMultishotPoll() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -632,7 +632,7 @@ func testIntDrainMultishotPoll() error {
 }
 
 func testIntCancelAllKinds() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -656,7 +656,7 @@ func testIntCancelAllKinds() error {
 	}
 	defer unix.Close(epFD)
 
-	rTarget, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	rTarget, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -705,7 +705,7 @@ func testIntExitPollSpliceFixed() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}

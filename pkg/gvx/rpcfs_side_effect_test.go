@@ -125,7 +125,7 @@ func TestRPCFSCreateExclTruncNotSplitBySoftInterrupt(t *testing.T) {
 			Mode:  0o644,
 		})
 		if err != nil {
-			return fmt.Errorf("OpenAt(O_CREAT|O_EXCL|O_TRUNC) after a soft interruption between Create and Truncate = %v, want success (the peer already created the file)", err)
+			return fmt.Errorf("OpenAt(O_CREAT|O_EXCL|O_TRUNC) after a soft interruption between Create and Truncate = %w, want success (the peer already created the file)", err)
 		}
 		fd.DecRef(task)
 		if got := tr.marks.Load(); got != 1 {
@@ -189,7 +189,7 @@ func TestRPCFSOpenCreateTruncSendsNoSecondTruncate(t *testing.T) {
 			Mode:  0o644,
 		})
 		if err != nil {
-			return fmt.Errorf("OpenAt(O_CREAT|O_TRUNC) = %v, want success", err)
+			return fmt.Errorf("OpenAt(O_CREAT|O_TRUNC) = %w, want success", err)
 		}
 		fd.DecRef(task)
 		return nil

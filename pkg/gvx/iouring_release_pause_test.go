@@ -16,195 +16,25 @@ package gvx
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
-	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+
+	"errors"
+	gvcontext "z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
-
-// uninterruptibleSyncFD models a host file whose fsync blocks in a
-// non-interruptible host call: Sync ignores ctx cancellation and returns only
-// after release closes.
-type uninterruptibleSyncFD struct {
-	vfsfd vfs.FileDescription
-	vfs.FileDescriptionDefaultImpl
-	vfs.DentryMetadataFileDescriptionImpl
-	vfs.NoLockFD
-
-	started chan struct{}
-	release chan struct{}
-}
-
-func (*uninterruptibleSyncFD) Release(gvcontext.Context) {}
-
-func (f *uninterruptibleSyncFD) Sync(gvcontext.Context, vfs.SyncOptions) error {
-	close(f.started)
-	<-f.release
-	return nil
-}
-
-// TestIOUringRingCloseWithBlockedWorkerDoesNotBlockPause verifies that a task
-// closing a ring whose worker is blocked in a non-interruptible host call
-// does not block Kernel.Pause. The deferred ring teardown stays visible to
-// checkpoint quiesce (ErrBusy) and keeps the ring slot charged until the
-// worker returns, then releases every resource.
-func TestIOUringRingCloseWithBlockedWorkerDoesNotBlockPause(t *testing.T) {
-	syncStarted := make(chan struct{})
-	releaseSync := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseSync) }) }
-
-	h := bootCkptIOUringKernel(t, "iouring-release-pause")
-	// Cleanups run in reverse order: unblock the worker before the kernel
-	// cleanup of bootCkptIOUringKernel kills the sandbox.
-	t.Cleanup(release)
-
-	var (
-		ringFD    int32
-		params    linux.IOUringParams
-		ringsAddr hostarch.Addr
-		sqesAddr  hostarch.Addr
-		sqTail    uint32
-	)
-	h.run(t, func(task *kernel.Task) error {
-		var err error
-		ringFD, params, ringsAddr, sqesAddr, err = ckptSetupRing(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY)
-		if err != nil {
-			return err
-		}
-		vd := task.Kernel().VFS().NewAnonVirtualDentry("[test-uninterruptible-sync]")
-		defer vd.DecRef(task)
-		bfd := &uninterruptibleSyncFD{started: syncStarted, release: releaseSync}
-		if err := bfd.vfsfd.Init(bfd, linux.O_RDWR, task.Credentials(), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
-			UseDentryMetadata: true,
-		}); err != nil {
-			return err
-		}
-		defer bfd.vfsfd.DecRef(task)
-		fileFD, err := task.NewFDFrom(0, &bfd.vfsfd, kernel.FDFlags{})
-		if err != nil {
-			return err
-		}
-		sqe := linux.IOUringSqe{
-			Opcode:   linux.IORING_OP_FSYNC,
-			Fd:       fileFD,
-			UserData: 0x7101,
-		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, 0)
-	})
-	select {
-	case <-syncStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the FSYNC worker to block")
-	}
-
-	// The owner unmaps the ring regions and closes the last descriptor, so
-	// close(2) runs Ring.Release on the task goroutine.
-	page := uint64(hostarch.PageSize)
-	closeDone := h.runAsync(func(task *kernel.Task) error {
-		mm := task.MemoryManager()
-		if err := mm.MUnmap(task, ringsAddr, page); err != nil {
-			return fmt.Errorf("munmap rings: %w", err)
-		}
-		if err := mm.MUnmap(task, sqesAddr, page); err != nil {
-			return fmt.Errorf("munmap sqes: %w", err)
-		}
-		_, err := ckptInvokeSyscall(task, ckptSysClose, arch.SyscallArguments{{Value: uintptr(ringFD)}})
-		return err
-	})
-	closeReturned := false
-	select {
-	case err := <-closeDone:
-		if err != nil {
-			t.Fatalf("close(ring): %v", err)
-		}
-		closeReturned = true
-	case <-time.After(2 * time.Second):
-		// Keep going: Kernel.Pause below reports the hang.
-	}
-
-	pauseDone := make(chan struct{})
-	go func() {
-		h.k.Pause()
-		close(pauseDone)
-	}()
-	select {
-	case <-pauseDone:
-	case <-time.After(5 * time.Second):
-		release()
-		<-pauseDone
-		h.k.Unpause()
-		t.Fatal("Kernel.Pause blocked behind a task closing a ring with a non-interruptibly blocked worker")
-	}
-
-	// The deferred teardown is visible to checkpoint quiesce: both phases
-	// fail with ErrBusy instead of ignoring the closing ring.
-	if st := iouring.SandboxStats(h.k); st.Rings != 1 || st.Workers != 1 {
-		h.k.Unpause()
-		t.Fatalf("stats during deferred teardown = %+v, want Rings=1 Workers=1 (slot held until release)", st)
-	}
-	if err := iouring.PreQuiesceForSave(context.Background(), h.k, 100*time.Millisecond); !errors.Is(err, iouring.ErrBusy) {
-		h.k.Unpause()
-		t.Fatalf("PreQuiesceForSave during deferred teardown = %v, want ErrBusy", err)
-	}
-	if err := iouring.QuiesceForSave(context.Background(), h.k, 100*time.Millisecond); !errors.Is(err, iouring.ErrBusy) {
-		h.k.Unpause()
-		t.Fatalf("QuiesceForSave during deferred teardown = %v, want ErrBusy", err)
-	}
-	h.k.Unpause()
-
-	if !closeReturned {
-		t.Error("close(ring) blocked while a worker of the ring was blocked")
-	}
-	release()
-	if !closeReturned {
-		select {
-		case err := <-closeDone:
-			if err != nil {
-				t.Fatalf("close(ring): %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("close(ring) did not return after the worker was released")
-		}
-	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		st := iouring.SandboxStats(h.k)
-		if st.Rings == 0 && st.Inflight == 0 && st.Workers == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("ring teardown did not release accounting: stats=%+v", st)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	// With the teardown finished, a checkpoint quiesce succeeds.
-	h.k.Pause()
-	defer h.k.Unpause()
-	if err := iouring.PreQuiesceForSave(context.Background(), h.k, time.Second); err != nil {
-		t.Fatalf("PreQuiesceForSave after teardown = %v, want nil", err)
-	}
-	if err := iouring.QuiesceForSave(context.Background(), h.k, time.Second); err != nil {
-		iouring.ResumeAfterSave(h.k)
-		t.Fatalf("QuiesceForSave after teardown = %v, want nil", err)
-	}
-	iouring.ResumeAfterSave(h.k)
-}
 
 // injectSyscall makes h.task execute sysno as a guest system call through
 // the real doSyscall path and the task run-state machine. It reports false
@@ -708,8 +538,8 @@ func TestIOUringRingCloseWithParkedPollOnLingeringSocketDoesNotBlockPause(t *tes
 		if err != nil {
 			return err
 		}
-		var sqTail uint32
-		if err := q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, linux.IOUringSqe{
+		ring := ckptRing{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
+		if err := q2SubmitRing(task, &ring, linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_POLL_ADD,
 			Fd:       sockFD,
 			UserData: 0x7501,
@@ -1080,7 +910,7 @@ func TestIOUringExecCancelOfPollOnLingeringSocketDoesNotBlockPause(t *testing.T)
 	peer.run(t, func(task *kernel.Task) error {
 		n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{{Value: uintptr(peerRingFD)}, {Value: 1}})
 		if err != nil || n != 1 {
-			return fmt.Errorf("peer io_uring_enter(POLL_ADD) = (%d, %v), want 1", n, err)
+			return fmt.Errorf("peer io_uring_enter(POLL_ADD) = (%d, %w), want 1", n, err)
 		}
 		if st := iouring.SandboxStats(h.k); st.Inflight != 1 {
 			return fmt.Errorf("stats after POLL_ADD = %+v, want one parked request", st)
@@ -1151,6 +981,177 @@ func TestIOUringExecCancelOfPollOnLingeringSocketDoesNotBlockPause(t *testing.T)
 	}
 	if err := iouring.QuiesceForSave(context.Background(), h.k, 5*time.Second); err != nil {
 		t.Fatalf("QuiesceForSave during a lingering release = %v, want nil", err)
+	}
+	iouring.ResumeAfterSave(h.k)
+}
+
+// uninterruptibleSyncFD models a host file whose fsync blocks in a
+// non-interruptible host call: Sync ignores ctx cancellation and returns only
+// after release closes.
+type uninterruptibleSyncFD struct {
+	vfsfd vfs.FileDescription
+	vfs.FileDescriptionDefaultImpl
+	vfs.DentryMetadataFileDescriptionImpl
+	vfs.NoLockFD
+
+	started chan struct{}
+	release chan struct{}
+}
+
+func (*uninterruptibleSyncFD) Release(gvcontext.Context) {}
+
+func (f *uninterruptibleSyncFD) Sync(gvcontext.Context, vfs.SyncOptions) error {
+	close(f.started)
+	<-f.release
+	return nil
+}
+
+// TestIOUringRingCloseWithBlockedWorkerDoesNotBlockPause verifies that a task
+// closing a ring whose worker is blocked in a non-interruptible host call
+// does not block Kernel.Pause. The deferred ring teardown stays visible to
+// checkpoint quiesce (ErrBusy) and keeps the ring slot charged until the
+// worker returns, then releases every resource.
+func TestIOUringRingCloseWithBlockedWorkerDoesNotBlockPause(t *testing.T) {
+	syncStarted := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSync) }) }
+
+	h := bootCkptIOUringKernel(t, "iouring-release-pause")
+	// Cleanups run in reverse order: unblock the worker before the kernel
+	// cleanup of bootCkptIOUringKernel kills the sandbox.
+	t.Cleanup(release)
+
+	var (
+		ringFD    int32
+		params    linux.IOUringParams
+		ringsAddr hostarch.Addr
+		sqesAddr  hostarch.Addr
+		sqTail    uint32
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, sqesAddr, err = ckptSetupRing(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY)
+		if err != nil {
+			return err
+		}
+		vd := task.Kernel().VFS().NewAnonVirtualDentry("[test-uninterruptible-sync]")
+		defer vd.DecRef(task)
+		bfd := &uninterruptibleSyncFD{started: syncStarted, release: releaseSync}
+		if err := bfd.vfsfd.Init(bfd, linux.O_RDWR, task.Credentials(), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
+			UseDentryMetadata: true,
+		}); err != nil {
+			return err
+		}
+		defer bfd.vfsfd.DecRef(task)
+		fileFD, err := task.NewFDFrom(0, &bfd.vfsfd, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		sqe := linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_FSYNC,
+			Fd:       fileFD,
+			UserData: 0x7101,
+		}
+		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, 0)
+	})
+	select {
+	case <-syncStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the FSYNC worker to block")
+	}
+
+	// The owner unmaps the ring regions and closes the last descriptor, so
+	// close(2) runs Ring.Release on the task goroutine.
+	page := uint64(hostarch.PageSize)
+	closeDone := h.runAsync(func(task *kernel.Task) error {
+		mm := task.MemoryManager()
+		if err := mm.MUnmap(task, ringsAddr, page); err != nil {
+			return fmt.Errorf("munmap rings: %w", err)
+		}
+		if err := mm.MUnmap(task, sqesAddr, page); err != nil {
+			return fmt.Errorf("munmap sqes: %w", err)
+		}
+		_, err := ckptInvokeSyscall(task, ckptSysClose, arch.SyscallArguments{{Value: uintptr(ringFD)}})
+		return err
+	})
+	closeReturned := false
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("close(ring): %v", err)
+		}
+		closeReturned = true
+	case <-time.After(2 * time.Second):
+		// Keep going: Kernel.Pause below reports the hang.
+	}
+
+	pauseDone := make(chan struct{})
+	go func() {
+		h.k.Pause()
+		close(pauseDone)
+	}()
+	select {
+	case <-pauseDone:
+	case <-time.After(5 * time.Second):
+		release()
+		<-pauseDone
+		h.k.Unpause()
+		t.Fatal("Kernel.Pause blocked behind a task closing a ring with a non-interruptibly blocked worker")
+	}
+
+	// The deferred teardown is visible to checkpoint quiesce: both phases
+	// fail with ErrBusy instead of ignoring the closing ring.
+	if st := iouring.SandboxStats(h.k); st.Rings != 1 || st.Workers != 1 {
+		h.k.Unpause()
+		t.Fatalf("stats during deferred teardown = %+v, want Rings=1 Workers=1 (slot held until release)", st)
+	}
+	if err := iouring.PreQuiesceForSave(context.Background(), h.k, 100*time.Millisecond); !errors.Is(err, iouring.ErrBusy) {
+		h.k.Unpause()
+		t.Fatalf("PreQuiesceForSave during deferred teardown = %v, want ErrBusy", err)
+	}
+	if err := iouring.QuiesceForSave(context.Background(), h.k, 100*time.Millisecond); !errors.Is(err, iouring.ErrBusy) {
+		h.k.Unpause()
+		t.Fatalf("QuiesceForSave during deferred teardown = %v, want ErrBusy", err)
+	}
+	h.k.Unpause()
+
+	if !closeReturned {
+		t.Error("close(ring) blocked while a worker of the ring was blocked")
+	}
+	release()
+	if !closeReturned {
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("close(ring): %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("close(ring) did not return after the worker was released")
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := iouring.SandboxStats(h.k)
+		if st.Rings == 0 && st.Inflight == 0 && st.Workers == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ring teardown did not release accounting: stats=%+v", st)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// With the teardown finished, a checkpoint quiesce succeeds.
+	h.k.Pause()
+	defer h.k.Unpause()
+	if err := iouring.PreQuiesceForSave(context.Background(), h.k, time.Second); err != nil {
+		t.Fatalf("PreQuiesceForSave after teardown = %v, want nil", err)
+	}
+	if err := iouring.QuiesceForSave(context.Background(), h.k, time.Second); err != nil {
+		iouring.ResumeAfterSave(h.k)
+		t.Fatalf("QuiesceForSave after teardown = %v, want nil", err)
 	}
 	iouring.ResumeAfterSave(h.k)
 }

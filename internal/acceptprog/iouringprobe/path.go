@@ -62,20 +62,20 @@ type uapiOpenHow struct {
 	Resolve uint64
 }
 
-func init() {
-	registerSubtest("path", "openat", testPathOpenat)
-	registerSubtest("path", "openat2-resolve-beneath", testPathOpenat2ResolveBeneath)
-	registerSubtest("path", "openat-direct-linked-read", testPathOpenatDirectLinkedRead)
-	registerSubtest("path", "statx", testPathStatx)
-	registerSubtest("path", "renameat", testPathRenameat)
-	registerSubtest("path", "unlinkat", testPathUnlinkat)
-	registerSubtest("path", "mkdirat", testPathMkdirat)
-	registerSubtest("path", "symlinkat", testPathSymlinkat)
-	registerSubtest("path", "linkat", testPathLinkat)
-	registerSubtest("path", "xattr", testPathXattr)
-	registerSubtest("path", "path-personality", testPathPersonality)
-	registerSubtest("path", "path-sharer-cwd-root", testPathSharerCwdRoot)
-	registerSubtest("path", "path-cancel-close-sqpoll", testPathCancelCloseSQPoll)
+var pathSubtests = []subtest{
+	{"openat", testPathOpenat},
+	{"openat2-resolve-beneath", testPathOpenat2ResolveBeneath},
+	{"openat-direct-linked-read", testPathOpenatDirectLinkedRead},
+	{"statx", testPathStatx},
+	{"renameat", testPathRenameat},
+	{"unlinkat", testPathUnlinkat},
+	{"mkdirat", testPathMkdirat},
+	{"symlinkat", testPathSymlinkat},
+	{"linkat", testPathLinkat},
+	{"xattr", testPathXattr},
+	{"path-personality", testPathPersonality},
+	{"path-sharer-cwd-root", testPathSharerCwdRoot},
+	{"path-cancel-close-sqpoll", testPathCancelCloseSQPoll},
 }
 
 func pathBaseDir(prefix string) (string, func(), error) {
@@ -123,7 +123,7 @@ func testPathOpenat() error {
 	}
 	defer cleanup()
 
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -222,7 +222,7 @@ func testPathOpenat2ResolveBeneath() error {
 		return err
 	}
 
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -309,7 +309,7 @@ func testPathOpenatDirectLinkedRead() error {
 		return err
 	}
 
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -423,7 +423,7 @@ func testPathStatx() error {
 		return err
 	}
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -492,7 +492,7 @@ func testPathRenameat() error {
 		return err
 	}
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -573,7 +573,7 @@ func testPathUnlinkat() error {
 		return err
 	}
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -624,7 +624,7 @@ func testPathMkdirat() error {
 	}
 	defer cleanup()
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -673,7 +673,7 @@ func testPathSymlinkat() error {
 	}
 	defer cleanup()
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -716,7 +716,7 @@ func testPathLinkat() error {
 		return err
 	}
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -767,7 +767,7 @@ func testPathXattr() error {
 		return err
 	}
 
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -934,7 +934,7 @@ func runPathPersonalityChild(args []string) error {
 		return err
 	}
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -1008,7 +1008,7 @@ func testPathSharerCwdRoot() error {
 		return err
 	}
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -1144,7 +1144,7 @@ func testPathCancelCloseSQPoll() error {
 		return fmt.Errorf("mkfifo: %w", err)
 	}
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -1209,7 +1209,7 @@ func testPathCancelCloseSQPoll() error {
 	if err := os.WriteFile(filePath, want, 0o644); err != nil {
 		return err
 	}
-	sqp, _, err := openRing(16, ioRingSetupSQPoll|ioRingSetupNoSQArray, 0)
+	sqp, err := openRing(16, ioRingSetupSQPoll|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}

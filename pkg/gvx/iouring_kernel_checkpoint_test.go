@@ -45,7 +45,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/loader"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
-	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
@@ -54,6 +53,8 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
+
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 )
 
 type ckptTestTaskWork func(*kernel.Task)
@@ -115,6 +116,7 @@ func (c *ckptTestPlatformContext) PrepareExecve() {
 		(*fn)()
 	}
 }
+
 func (*ckptTestPlatformContext) PullFullState(platform.AddressSpace, *arch.Context64) error {
 	return nil
 }
@@ -148,6 +150,7 @@ func (ckptTestAddressSpace) PostFork()                   {}
 func (ckptTestAddressSpace) PrepareForPtrace(gvcontext.Context, platform.MemoryManager) error {
 	return nil
 }
+
 func (ckptTestAddressSpace) UserModifiedGS(gvcontext.Context, platform.MemoryManager) error {
 	return nil
 }

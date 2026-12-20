@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,7 +39,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
-	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
@@ -52,6 +52,8 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
+
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -156,9 +158,11 @@ func (ioUringTestAddressSpace) Unmap(hostarch.Addr, uint64) {}
 func (ioUringTestAddressSpace) PrepareForPtrace(context.Context, platform.MemoryManager) error {
 	return nil
 }
+
 func (ioUringTestAddressSpace) UserModifiedGS(context.Context, platform.MemoryManager) error {
 	return nil
 }
+
 func (ioUringTestAddressSpace) MapFile(hostarch.Addr, memmap.File, memmap.FileRange, hostarch.AccessType, bool) error {
 	return nil
 }
@@ -221,8 +225,8 @@ func (h *ioUringTaskHarness) onRelease(fn func() error) {
 // runAfterRelease runs the functions that onRelease registered and reports
 // their errors.
 func (h *ioUringTaskHarness) runAfterRelease(t *testing.T) {
-	for i := len(h.afterRelease) - 1; i >= 0; i-- {
-		if err := h.afterRelease[i](); err != nil {
+	for _, release := range slices.Backward(h.afterRelease) {
+		if err := release(); err != nil {
 			t.Errorf("harness teardown: %v", err)
 		}
 	}
@@ -611,7 +615,7 @@ func TestIOUringEnterOrderAndShortSubmit(t *testing.T) {
 			{Value: 999},                        // Wrong argsz.
 		})
 		if err != nil || rval != 1 {
-			return fmt.Errorf("enter without GETEVENTS = (%d, %v), want (1, nil)", rval, err)
+			return fmt.Errorf("enter without GETEVENTS = (%d, %w), want (1, nil)", rval, err)
 		}
 
 		// 2. to_submit=2 with only 1 SQE pending and GETEVENTS + min_complete=2
@@ -627,7 +631,7 @@ func TestIOUringEnterOrderAndShortSubmit(t *testing.T) {
 		}
 		rval, err = ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout)
 		if err != nil || rval != 1 {
-			return fmt.Errorf("short submit with GETEVENTS = (%d, %v), want (1, nil)", rval, err)
+			return fmt.Errorf("short submit with GETEVENTS = (%d, %w), want (1, nil)", rval, err)
 		}
 
 		// 3. A positive submit count is preserved even when GETEVENTS arg parsing fails.
@@ -646,7 +650,7 @@ func TestIOUringEnterOrderAndShortSubmit(t *testing.T) {
 			{Value: 24},
 		})
 		if err != nil || rval != 1 {
-			return fmt.Errorf("positive submit with bad ext_arg = (%d, %v), want (1, nil)", rval, err)
+			return fmt.Errorf("positive submit with bad ext_arg = (%d, %w), want (1, nil)", rval, err)
 		}
 		return nil
 	})
@@ -684,7 +688,7 @@ func TestIOUringWaitTimeoutReturnsZeroWhenCQENonEmpty(t *testing.T) {
 			{Value: 24},
 		})
 		if !linuxerr.Equals(linuxerr.ETIME, err) {
-			return fmt.Errorf("wait with 0 CQEs err = %v, want ETIME", err)
+			return fmt.Errorf("wait with 0 CQEs err = %w, want ETIME", err)
 		}
 
 		// With 1 CQE available and min_complete=2, an expired timeout returns 0.
@@ -697,7 +701,7 @@ func TestIOUringWaitTimeoutReturnsZeroWhenCQENonEmpty(t *testing.T) {
 		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
 		}); err != nil || n != 1 {
-			return fmt.Errorf("submit 1 NOP = (%d, %v), want (1, nil)", n, err)
+			return fmt.Errorf("submit 1 NOP = (%d, %w), want (1, nil)", n, err)
 		}
 
 		rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
@@ -709,7 +713,7 @@ func TestIOUringWaitTimeoutReturnsZeroWhenCQENonEmpty(t *testing.T) {
 			{Value: 24},
 		})
 		if err != nil || rval != 0 {
-			return fmt.Errorf("wait with 1 CQE on timeout = (%d, %v), want (0, nil)", rval, err)
+			return fmt.Errorf("wait with 1 CQE on timeout = (%d, %w), want (0, nil)", rval, err)
 		}
 		return nil
 	})
@@ -744,7 +748,7 @@ func TestIOUringWaitRestartBlockHoldsRefAndRestoresSigMask(t *testing.T) {
 			{Value: linux.SignalSetSize},
 		})
 		if err != linuxerr.ERESTART_RESTARTBLOCK {
-			return fmt.Errorf("interrupted enter err = %v, want ERESTART_RESTARTBLOCK", err)
+			return fmt.Errorf("interrupted enter err = %w, want ERESTART_RESTARTBLOCK", err)
 		}
 
 		rb := task.SyscallRestartBlock()
@@ -759,7 +763,7 @@ func TestIOUringWaitRestartBlockHoldsRefAndRestoresSigMask(t *testing.T) {
 		task.Interrupt()
 		_, err = rb.Restart(task)
 		if err != linuxerr.ERESTART_RESTARTBLOCK {
-			return fmt.Errorf("rb.Restart err = %v, want ERESTART_RESTARTBLOCK", err)
+			return fmt.Errorf("rb.Restart err = %w, want ERESTART_RESTARTBLOCK", err)
 		}
 		if got := task.SignalMask(); got != waitMask {
 			return fmt.Errorf("task.SignalMask during Restart = %#x, want waitMask %#x", got, waitMask)
@@ -778,7 +782,7 @@ func TestIOUringWaitRestartBlockHoldsRefAndRestoresSigMask(t *testing.T) {
 		}
 		_, err = rb.Restart(task)
 		if !linuxerr.Equals(linuxerr.EBADF, err) {
-			return fmt.Errorf("rb.Restart after close err = %v, want EBADF", err)
+			return fmt.Errorf("rb.Restart after close err = %w, want EBADF", err)
 		}
 		return nil
 	})
@@ -802,99 +806,127 @@ func TestIOUringEventFDDeliveryRules(t *testing.T) {
 			return fmt.Errorf("NewFDFrom(eventfd): %w", err)
 		}
 
-		readEventFD := func() (uint64, error) {
-			var buf [8]byte
-			_, err := efdFile.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
-			if err != nil {
-				return 0, err
-			}
-			return hostarch.ByteOrder.Uint64(buf[:]), nil
+		rig := eventFDRig{
+			ring:      taskRingCursor{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr},
+			efdFile:   efdFile,
+			fdArgAddr: h.scratch + 256,
 		}
-
-		// Unregistering before any registration returns ENXIO.
-		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: linux.IORING_UNREGISTER_EVENTFD}, {Value: 0}, {Value: 0},
-		}); !linuxerr.Equals(linuxerr.ENXIO, err) {
-			return fmt.Errorf("UNREGISTER_EVENTFD without registration err = %v, want ENXIO", err)
-		}
-
-		// Register synchronous eventfd.
-		fdArgAddr := h.scratch + 256
-		if err := putUserU32(task, fdArgAddr, uint32(efdFD)); err != nil {
+		if err := putUserU32(task, rig.fdArgAddr, uint32(efdFD)); err != nil {
 			return err
 		}
-		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_EVENTFD}, {Value: uintptr(fdArgAddr)}, {Value: 1},
-		}); err != nil {
-			return fmt.Errorf("REGISTER_EVENTFD: %w", err)
-		}
-
-		// Fill all 4 CQ slots; CQ tail advances and signals eventfd once.
-		for i := range uint32(4) {
-			if err := putUserSQE(task, sqesAddr, i, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(i)}); err != nil {
-				return err
-			}
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
+		if err := rig.checkSyncDelivery(task); err != nil {
 			return err
 		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 4},
-		}); err != nil || n != 4 {
-			return fmt.Errorf("submit 4 = (%d, %v), want (4, nil)", n, err)
-		}
-		if v, err := readEventFD(); err != nil || v != 1 {
-			return fmt.Errorf("eventfd after CQ fill = (%d, %v), want (1, nil)", v, err)
-		}
-
-		// Overflow-only batch leaves CQ tail unchanged and does not signal eventfd.
-		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 99}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 5); err != nil {
-			return err
-		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1},
-		}); err != nil || n != 1 {
-			return fmt.Errorf("submit overflow = (%d, %v), want (1, nil)", n, err)
-		}
-		if v, err := readEventFD(); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			return fmt.Errorf("eventfd after overflow-only batch = (%d, %v), want ErrWouldBlock", v, err)
-		}
-
-		// Switch to IORING_REGISTER_EVENTFD_ASYNC; inline flush and inline NOP
-		// must not signal the async eventfd.
-		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: linux.IORING_UNREGISTER_EVENTFD}, {Value: 0}, {Value: 0},
-		}); err != nil {
-			return fmt.Errorf("UNREGISTER_EVENTFD: %w", err)
-		}
-		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_EVENTFD_ASYNC}, {Value: uintptr(fdArgAddr)}, {Value: 1},
-		}); err != nil {
-			return fmt.Errorf("REGISTER_EVENTFD_ASYNC: %w", err)
-		}
-
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 4); err != nil {
-			return err
-		}
-		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 100}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 6); err != nil {
-			return err
-		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1},
-		}); err != nil || n != 1 {
-			return fmt.Errorf("inline submit with EVENTFD_ASYNC = (%d, %v), want (1, nil)", n, err)
-		}
-		if v, err := readEventFD(); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			return fmt.Errorf("EVENTFD_ASYNC signaled on inline completion/flush: (%d, %v), want ErrWouldBlock", v, err)
-		}
-		return nil
+		return rig.checkAsyncDelivery(task)
 	})
+}
+
+// eventFDRig is a ring with 4 CQ slots and an eventfd whose descriptor is
+// stored at fdArgAddr.
+type eventFDRig struct {
+	ring      taskRingCursor
+	efdFile   *vfs.FileDescription
+	fdArgAddr hostarch.Addr
+}
+
+// read reads the eventfd counter.
+func (e *eventFDRig) read(task *kernel.Task) (uint64, error) {
+	var buf [8]byte
+	if _, err := e.efdFile.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{}); err != nil {
+		return 0, err
+	}
+	return hostarch.ByteOrder.Uint64(buf[:]), nil
+}
+
+// register calls io_uring_register with op and the eventfd argument.
+func (e *eventFDRig) register(task *kernel.Task, op uintptr) error {
+	_, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+		{Value: uintptr(e.ring.ringFD)}, {Value: op}, {Value: uintptr(e.fdArgAddr)}, {Value: 1},
+	})
+	return err
+}
+
+// unregister calls IORING_UNREGISTER_EVENTFD.
+func (e *eventFDRig) unregister(task *kernel.Task) error {
+	_, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+		{Value: uintptr(e.ring.ringFD)}, {Value: linux.IORING_UNREGISTER_EVENTFD}, {Value: 0}, {Value: 0},
+	})
+	return err
+}
+
+// submitNOP writes a NOP with user_data ud in SQ slot, publishes SQ tail
+// sqTail, and submits one SQE.
+func (e *eventFDRig) submitNOP(task *kernel.Task, slot uint32, ud uint64, sqTail uint32) (uintptr, error) {
+	if err := putUserSQE(task, e.ring.sqesAddr, slot, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: ud}); err != nil {
+		return 0, err
+	}
+	if err := putUserU32(task, e.ring.ringsAddr+hostarch.Addr(e.ring.params.SqOff.Tail), sqTail); err != nil {
+		return 0, err
+	}
+	n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(e.ring.ringFD)}, {Value: 1},
+	})
+	return n, err
+}
+
+// checkSyncDelivery verifies that IORING_REGISTER_EVENTFD signals once when
+// the CQ tail advances and not for an overflow-only batch.
+func (e *eventFDRig) checkSyncDelivery(task *kernel.Task) error {
+	// Unregistering before any registration returns ENXIO.
+	if err := e.unregister(task); !linuxerr.Equals(linuxerr.ENXIO, err) {
+		return fmt.Errorf("UNREGISTER_EVENTFD without registration err = %w, want ENXIO", err)
+	}
+	if err := e.register(task, linux.IORING_REGISTER_EVENTFD); err != nil {
+		return fmt.Errorf("REGISTER_EVENTFD: %w", err)
+	}
+
+	// Fill all 4 CQ slots; CQ tail advances and signals eventfd once.
+	for i := range uint32(4) {
+		if err := putUserSQE(task, e.ring.sqesAddr, i, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(i)}); err != nil {
+			return err
+		}
+	}
+	if err := putUserU32(task, e.ring.ringsAddr+hostarch.Addr(e.ring.params.SqOff.Tail), 4); err != nil {
+		return err
+	}
+	if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(e.ring.ringFD)}, {Value: 4},
+	}); err != nil || n != 4 {
+		return fmt.Errorf("submit 4 = (%d, %w), want (4, nil)", n, err)
+	}
+	if v, err := e.read(task); err != nil || v != 1 {
+		return fmt.Errorf("eventfd after CQ fill = (%d, %w), want (1, nil)", v, err)
+	}
+
+	// Overflow-only batch leaves CQ tail unchanged and does not signal eventfd.
+	if n, err := e.submitNOP(task, 0, 99, 5); err != nil || n != 1 {
+		return fmt.Errorf("submit overflow = (%d, %w), want (1, nil)", n, err)
+	}
+	if v, err := e.read(task); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		return fmt.Errorf("eventfd after overflow-only batch = (%d, %w), want ErrWouldBlock", v, err)
+	}
+	return nil
+}
+
+// checkAsyncDelivery switches to IORING_REGISTER_EVENTFD_ASYNC and verifies
+// that an inline overflow flush and an inline NOP do not signal it.
+func (e *eventFDRig) checkAsyncDelivery(task *kernel.Task) error {
+	if err := e.unregister(task); err != nil {
+		return fmt.Errorf("UNREGISTER_EVENTFD: %w", err)
+	}
+	if err := e.register(task, linux.IORING_REGISTER_EVENTFD_ASYNC); err != nil {
+		return fmt.Errorf("REGISTER_EVENTFD_ASYNC: %w", err)
+	}
+	if err := putUserU32(task, e.ring.ringsAddr+hostarch.Addr(e.ring.params.CqOff.Head), 4); err != nil {
+		return err
+	}
+	if n, err := e.submitNOP(task, 1, 100, 6); err != nil || n != 1 {
+		return fmt.Errorf("inline submit with EVENTFD_ASYNC = (%d, %w), want (1, nil)", n, err)
+	}
+	if v, err := e.read(task); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		return fmt.Errorf("EVENTFD_ASYNC signaled on inline completion/flush: (%d, %w), want ErrWouldBlock", v, err)
+	}
+	return nil
 }
 
 func TestIOUringRegisterProbeValidation(t *testing.T) {
@@ -909,7 +941,7 @@ func TestIOUringRegisterProbeValidation(t *testing.T) {
 		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_PROBE}, {Value: 0}, {Value: 16},
 		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("PROBE(arg=0) err = %v, want EINVAL", err)
+			return fmt.Errorf("PROBE(arg=0) err = %w, want EINVAL", err)
 		}
 
 		// nr_args > 256 returns EINVAL.
@@ -917,7 +949,7 @@ func TestIOUringRegisterProbeValidation(t *testing.T) {
 		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_PROBE}, {Value: uintptr(probeAddr)}, {Value: 257},
 		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("PROBE(nr_args=257) err = %v, want EINVAL", err)
+			return fmt.Errorf("PROBE(nr_args=257) err = %w, want EINVAL", err)
 		}
 
 		// Non-zero user memory returns EINVAL.
@@ -927,7 +959,7 @@ func TestIOUringRegisterProbeValidation(t *testing.T) {
 		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_PROBE}, {Value: uintptr(probeAddr)}, {Value: 8},
 		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("PROBE(nonzero buf) err = %v, want EINVAL", err)
+			return fmt.Errorf("PROBE(nonzero buf) err = %w, want EINVAL", err)
 		}
 
 		// Zeroed user memory succeeds and fills LastOp, OpsLen, and NOP flag.
@@ -970,24 +1002,24 @@ func TestIOUringExactErrnos(t *testing.T) {
 		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
 			{Value: uintptr(nonRingFD)},
 		}); !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
-			return fmt.Errorf("enter(non-ring fd) err = %v, want EOPNOTSUPP", err)
+			return fmt.Errorf("enter(non-ring fd) err = %w, want EOPNOTSUPP", err)
 		}
 		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 			{Value: uintptr(nonRingFD)}, {Value: linux.IORING_REGISTER_ENABLE_RINGS},
 		}); !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
-			return fmt.Errorf("register(non-ring fd) err = %v, want EOPNOTSUPP", err)
+			return fmt.Errorf("register(non-ring fd) err = %w, want EOPNOTSUPP", err)
 		}
 
 		// Closed or invalid fd stays EBADF.
 		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
 			{Value: 999},
 		}); !linuxerr.Equals(linuxerr.EBADF, err) {
-			return fmt.Errorf("enter(bad fd) err = %v, want EBADF", err)
+			return fmt.Errorf("enter(bad fd) err = %w, want EBADF", err)
 		}
 		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 			{Value: 999}, {Value: linux.IORING_REGISTER_ENABLE_RINGS},
 		}); !linuxerr.Equals(linuxerr.EBADF, err) {
-			return fmt.Errorf("register(bad fd) err = %v, want EBADF", err)
+			return fmt.Errorf("register(bad fd) err = %w, want EBADF", err)
 		}
 
 		// Repeated ENABLE_RINGS returns EBADFD.
@@ -1003,7 +1035,7 @@ func TestIOUringExactErrnos(t *testing.T) {
 		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_ENABLE_RINGS},
 		}); !linuxerr.Equals(linuxerr.EBADFD, err) {
-			return fmt.Errorf("second ENABLE_RINGS err = %v, want EBADFD", err)
+			return fmt.Errorf("second ENABLE_RINGS err = %w, want EBADFD", err)
 		}
 		return nil
 	})
@@ -1060,11 +1092,11 @@ func TestIOUringMMapAndMRemapForbidsGrowth(t *testing.T) {
 
 		// In-place growth into the unmapped adjacent page must fail with EFAULT.
 		if _, err := task.MemoryManager().MRemap(task, ringsAddr, page, 2*page, mm.MRemapOpts{Move: mm.MRemapNoMove}); !linuxerr.Equals(linuxerr.EFAULT, err) {
-			return fmt.Errorf("MRemap in-place growth err = %v, want EFAULT", err)
+			return fmt.Errorf("MRemap in-place growth err = %w, want EFAULT", err)
 		}
 		// Moving growth must fail with EFAULT.
 		if _, err := task.MemoryManager().MRemap(task, ringsAddr, page, 2*page, mm.MRemapOpts{Move: mm.MRemapMayMove}); !linuxerr.Equals(linuxerr.EFAULT, err) {
-			return fmt.Errorf("MRemap moving growth err = %v, want EFAULT", err)
+			return fmt.Errorf("MRemap moving growth err = %w, want EFAULT", err)
 		}
 		// Same-size move remains allowed.
 		dstAddr := gapAddr + hostarch.Addr(2*page)
@@ -1110,18 +1142,9 @@ func TestIOUringEnterZeroSubmitFlushesOverflow(t *testing.T) {
 		}
 
 		// Submit 6 NOPs into a 4-slot CQ so 2 spill into the overflow backlog.
-		for i := range uint32(6) {
-			if err := putUserSQE(task, sqesAddr, i&3, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(100 + i)}); err != nil {
-				return err
-			}
-			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), i+1); err != nil {
-				return err
-			}
-			if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)}, {Value: 1},
-			}); err != nil || n != 1 {
-				return fmt.Errorf("submit %d = (%d, %v), want (1, nil)", i, n, err)
-			}
+		ring := taskRingCursor{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
+		if err := submitNOPsSingly(task, &ring, 6, 100); err != nil {
+			return err
 		}
 
 		sqFlags, err := getUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Flags))
@@ -1140,34 +1163,60 @@ func TestIOUringEnterZeroSubmitFlushesOverflow(t *testing.T) {
 			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 0}, {Value: 0},
 		})
 		if err != nil || rval != 0 {
-			return fmt.Errorf("enter(to_submit=0, flags=0) = (%d, %v), want (0, nil)", rval, err)
+			return fmt.Errorf("enter(to_submit=0, flags=0) = (%d, %w), want (0, nil)", rval, err)
 		}
 
-		cqTail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
-		if err != nil {
-			return err
-		}
-		if cqTail != 6 {
-			return fmt.Errorf("cq.tail after enter(0, 0) = %d, want 6", cqTail)
-		}
-		for i := uint32(4); i < 6; i++ {
-			cqe, err := getUserCQE(task, ringsAddr, params, i)
-			if err != nil {
-				return err
-			}
-			if cqe.UserData != uint64(100+i) || cqe.Res != 0 {
-				return fmt.Errorf("cqe[%d] = %+v, want UserData=%d Res=0", i, cqe, 100+i)
-			}
-		}
-		sqFlags, err = getUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Flags))
-		if err != nil {
-			return err
-		}
-		if sqFlags&linux.IORING_SQ_CQ_OVERFLOW != 0 {
-			return fmt.Errorf("sq.flags after flush = %#x, want IORING_SQ_CQ_OVERFLOW cleared", sqFlags)
-		}
-		return nil
+		return checkOverflowFlushed(task, ringsAddr, params)
 	})
+}
+
+// submitNOPsSingly submits n NOPs with user_data udBase+i through n
+// io_uring_enter calls of one SQE each.
+func submitNOPsSingly(task *kernel.Task, r *taskRingCursor, n uint32, udBase uint64) error {
+	for i := range n {
+		if err := r.queue(task, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: udBase + uint64(i)}, 0); err != nil {
+			return err
+		}
+		if err := r.publish(task); err != nil {
+			return err
+		}
+		if got, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(r.ringFD)}, {Value: 1},
+		}); err != nil || got != 1 {
+			return fmt.Errorf("submit %d = (%d, %w), want (1, nil)", i, got, err)
+		}
+	}
+	return nil
+}
+
+// checkOverflowFlushed verifies that the two overflowed NOP CQEs of
+// TestIOUringEnterZeroSubmitFlushesOverflow reached the CQ and that
+// IORING_SQ_CQ_OVERFLOW is clear.
+func checkOverflowFlushed(task *kernel.Task, ringsAddr hostarch.Addr, params linux.IOUringParams) error {
+	cqTail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
+	if err != nil {
+		return err
+	}
+	if cqTail != 6 {
+		return fmt.Errorf("cq.tail after enter(0, 0) = %d, want 6", cqTail)
+	}
+	for i := uint32(4); i < 6; i++ {
+		cqe, err := getUserCQE(task, ringsAddr, params, i)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != uint64(100+i) || cqe.Res != 0 {
+			return fmt.Errorf("cqe[%d] = %+v, want UserData=%d Res=0", i, cqe, 100+i)
+		}
+	}
+	sqFlags, err := getUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Flags))
+	if err != nil {
+		return err
+	}
+	if sqFlags&linux.IORING_SQ_CQ_OVERFLOW != 0 {
+		return fmt.Errorf("sq.flags after flush = %#x, want IORING_SQ_CQ_OVERFLOW cleared", sqFlags)
+	}
+	return nil
 }
 
 func TestIOUringEnterSubmitWithPendingInterrupt(t *testing.T) {
@@ -1188,7 +1237,7 @@ func TestIOUringEnterSubmitWithPendingInterrupt(t *testing.T) {
 		task.Interrupt()
 		rval, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout)
 		if err != nil || rval != 1 {
-			return fmt.Errorf("enter(to_submit=1) with pending interrupt = (%d, %v), want (1, nil)", rval, err)
+			return fmt.Errorf("enter(to_submit=1) with pending interrupt = (%d, %w), want (1, nil)", rval, err)
 		}
 		cqe0, err := getUserCQE(task, ringsAddr, params, 0)
 		if err != nil {
@@ -1217,7 +1266,7 @@ func TestIOUringEnterSubmitWithPendingInterrupt(t *testing.T) {
 			{Value: 0},
 		})
 		if err != nil || rval != 3 {
-			return fmt.Errorf("enter(to_submit=3) with pending interrupt = (%d, %v), want (3, nil)", rval, err)
+			return fmt.Errorf("enter(to_submit=3) with pending interrupt = (%d, %w), want (3, nil)", rval, err)
 		}
 		return nil
 	})
@@ -1247,7 +1296,7 @@ func TestIOUringMMapRejectsPrivateAndExecute(t *testing.T) {
 			MaxPerms: hostarch.AnyAccess,
 		}
 		if err := file.ConfigureMMap(task, &privOpts); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("ConfigureMMap(MAP_PRIVATE) err = %v, want EINVAL", err)
+			return fmt.Errorf("ConfigureMMap(MAP_PRIVATE) err = %w, want EINVAL", err)
 		}
 
 		// PROT_EXEC must return EPERM.
@@ -1258,7 +1307,7 @@ func TestIOUringMMapRejectsPrivateAndExecute(t *testing.T) {
 			MaxPerms: hostarch.AnyAccess,
 		}
 		if err := file.ConfigureMMap(task, &execOpts); !linuxerr.Equals(linuxerr.EPERM, err) {
-			return fmt.Errorf("ConfigureMMap(PROT_EXEC) err = %v, want EPERM", err)
+			return fmt.Errorf("ConfigureMMap(PROT_EXEC) err = %w, want EPERM", err)
 		}
 
 		// Valid MAP_SHARED RW mapping must clear MaxPerms.Execute so mprotect
@@ -1280,7 +1329,7 @@ func TestIOUringMMapRejectsPrivateAndExecute(t *testing.T) {
 			return fmt.Errorf("MMap(RW): %w", err)
 		}
 		if err := task.MemoryManager().MProtect(addr, page, hostarch.AccessType{Read: true, Execute: true}, false); !linuxerr.Equals(linuxerr.EACCES, err) {
-			return fmt.Errorf("MProtect(PROT_READ|PROT_EXEC) err = %v, want EACCES", err)
+			return fmt.Errorf("MProtect(PROT_READ|PROT_EXEC) err = %w, want EACCES", err)
 		}
 		return nil
 	})
@@ -2681,11 +2730,11 @@ func TestIOUringSingleIssuerBindingAndWaitOnly(t *testing.T) {
 
 		// Another task submitting BEFORE creator ever enters must fail with EEXIST.
 		if _, err := ring.Submit(otherTask, 1); !linuxerr.Equals(linuxerr.EEXIST, err) {
-			return fmt.Errorf("otherTask Submit before creator enter = %v, want EEXIST", err)
+			return fmt.Errorf("otherTask Submit before creator enter = %w, want EEXIST", err)
 		}
 		// Another task calling Wait (non-DEFER_TASKRUN) is allowed.
 		if err := ring.Wait(otherTask, iouring.WaitSpec{MinComplete: 0}); err != nil {
-			return fmt.Errorf("otherTask Wait on non-DEFER ring = %v, want nil", err)
+			return fmt.Errorf("otherTask Wait on non-DEFER ring = %w, want nil", err)
 		}
 		// Creator task submits normally.
 		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 1}); err != nil {
@@ -2695,7 +2744,7 @@ func TestIOUringSingleIssuerBindingAndWaitOnly(t *testing.T) {
 			return err
 		}
 		if n, err := ring.Submit(task, 1); err != nil || n != 1 {
-			return fmt.Errorf("creator Submit = (%d, %v), want (1, nil)", n, err)
+			return fmt.Errorf("creator Submit = (%d, %w), want (1, nil)", n, err)
 		}
 
 		// 2. SINGLE_ISSUER | R_DISABLED binds the enabler task on ENABLE_RINGS.
@@ -2710,10 +2759,10 @@ func TestIOUringSingleIssuerBindingAndWaitOnly(t *testing.T) {
 			return fmt.Errorf("otherTask ENABLE_RINGS: %w", err)
 		}
 		if _, err := disRing.Submit(task, 1); !linuxerr.Equals(linuxerr.EEXIST, err) {
-			return fmt.Errorf("creator Submit after otherTask enabled = %v, want EEXIST", err)
+			return fmt.Errorf("creator Submit after otherTask enabled = %w, want EEXIST", err)
 		}
 		if _, err := disRing.Submit(otherTask, 0); err != nil {
-			return fmt.Errorf("enabler Submit(0) = %v, want nil", err)
+			return fmt.Errorf("enabler Submit(0) = %w, want nil", err)
 		}
 
 		// 3. SINGLE_ISSUER | DEFER_TASKRUN rejects Wait from another task with EEXIST.
@@ -2725,7 +2774,7 @@ func TestIOUringSingleIssuerBindingAndWaitOnly(t *testing.T) {
 		defer defFile.DecRef(task)
 		defRing, _ := iouring.FromFile(defFile)
 		if err := defRing.Wait(otherTask, iouring.WaitSpec{MinComplete: 0}); !linuxerr.Equals(linuxerr.EEXIST, err) {
-			return fmt.Errorf("otherTask Wait on DEFER_TASKRUN ring = %v, want EEXIST", err)
+			return fmt.Errorf("otherTask Wait on DEFER_TASKRUN ring = %w, want EEXIST", err)
 		}
 		return nil
 	})
@@ -3659,104 +3708,149 @@ func TestIOUringTimeoutWaitWakesBelowMinCompleteAndRemoveOrdering(t *testing.T) 
 			return err
 		}
 
-		// 1. IORING_OP_TIMEOUT firing must wake io_uring_enter even when
-		// min_complete exceeds the available CQE count (Linux cq_timeouts).
+		r := taskRingCursor{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
 		tsAddr := h.scratch + 0x400
-		var tsBuf [16]byte
-		ts := linux.Timespec{Sec: 0, Nsec: int64(5 * time.Millisecond)}
-		ts.MarshalBytes(tsBuf[:])
-		if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
+		if err := checkTimeoutWakesBelowMinComplete(task, r, tsAddr); err != nil {
 			return err
 		}
-		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_TIMEOUT,
-			AddrOrSpliceOff: uint64(tsAddr),
-			Len:             1,
-			UserData:        7101,
-		}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
-			return err
-		}
-		// Wait with min_complete=4 while only 1 timeout CQE will post.
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 4},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
-			return fmt.Errorf("enter wait min_complete=4 with timeout: %w", err)
-		}
-		cqe0, err := getUserCQE(task, ringsAddr, params, 0)
-		if err != nil {
-			return err
-		}
-		if cqe0.UserData != 7101 || cqe0.Res != -int32(linuxerr.ETIME.Errno()) {
-			return fmt.Errorf("cqe[0] = %+v, want UserData=7101 Res=-ETIME", cqe0)
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 1); err != nil {
-			return err
-		}
-
-		// 2. IORING_OP_TIMEOUT_REMOVE posts its own 0 CQE before the removed
-		// multishot timeout posts its terminal -ECANCELED CQE.
-		longTS := linux.Timespec{Sec: 10, Nsec: 0}
-		longTS.MarshalBytes(tsBuf[:])
-		if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
-			return err
-		}
-		sqe := linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_TIMEOUT,
-			AddrOrSpliceOff: uint64(tsAddr),
-			Len:             1,
-			UserData:        7102,
-		}
-		var rawSQE [64]byte
-		sqe.MarshalBytes(rawSQE[:])
-		hostarch.ByteOrder.PutUint32(rawSQE[28:32], linux.IORING_TIMEOUT_MULTISHOT)
-		if _, err := task.CopyOutBytes(sqesAddr+64, rawSQE[:]); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
-			return err
-		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
-		}); err != nil || n != 1 {
-			return fmt.Errorf("submit multishot timeout = (%d, %v)", n, err)
-		}
-
-		if err := putUserSQE(task, sqesAddr, 2, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_TIMEOUT_REMOVE,
-			AddrOrSpliceOff: 7102,
-			UserData:        7103,
-		}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
-			return err
-		}
-		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 2},
-			{Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
-			return fmt.Errorf("enter TIMEOUT_REMOVE: %w", err)
-		}
-		cqe1, err := getUserCQE(task, ringsAddr, params, 1)
-		if err != nil {
-			return err
-		}
-		cqe2, err := getUserCQE(task, ringsAddr, params, 2)
-		if err != nil {
-			return err
-		}
-		if cqe1.UserData != 7103 || cqe1.Res != 0 {
-			return fmt.Errorf("cqe[1] = %+v, want UserData=7103 Res=0 first", cqe1)
-		}
-		if cqe2.UserData != 7102 || cqe2.Res != -int32(linuxerr.ECANCELED.Errno()) {
-			return fmt.Errorf("cqe[2] = %+v, want UserData=7102 Res=-ECANCELED second", cqe2)
-		}
-		return nil
+		return checkTimeoutRemoveOrdering(task, r, tsAddr)
 	})
+}
+
+// checkTimeoutWakesBelowMinComplete verifies that a firing IORING_OP_TIMEOUT
+// wakes io_uring_enter even when min_complete exceeds the available CQE
+// count (Linux cq_timeouts).
+func checkTimeoutWakesBelowMinComplete(task *kernel.Task, r taskRingCursor, tsAddr hostarch.Addr) error {
+	// 1. IORING_OP_TIMEOUT firing must wake io_uring_enter even when
+	// min_complete exceeds the available CQE count (Linux cq_timeouts).
+	var tsBuf [16]byte
+	ts := linux.Timespec{Sec: 0, Nsec: int64(5 * time.Millisecond)}
+	ts.MarshalBytes(tsBuf[:])
+	if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
+		return err
+	}
+	if err := putUserSQE(task, r.sqesAddr, 0, linux.IOUringSqe{
+		Opcode:          linux.IORING_OP_TIMEOUT,
+		AddrOrSpliceOff: uint64(tsAddr),
+		Len:             1,
+		UserData:        7101,
+	}); err != nil {
+		return err
+	}
+	if err := putUserU32(task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), 1); err != nil {
+		return err
+	}
+	// Wait with min_complete=4 while only 1 timeout CQE will post.
+	if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(r.ringFD)},
+		{Value: 1},
+		{Value: 4},
+		{Value: linux.IORING_ENTER_GETEVENTS},
+	}); err != nil {
+		return fmt.Errorf("enter wait min_complete=4 with timeout: %w", err)
+	}
+	cqe0, err := getUserCQE(task, r.ringsAddr, r.params, 0)
+	if err != nil {
+		return err
+	}
+	if cqe0.UserData != 7101 || cqe0.Res != -int32(linuxerr.ETIME.Errno()) {
+		return fmt.Errorf("cqe[0] = %+v, want UserData=7101 Res=-ETIME", cqe0)
+	}
+	return putUserU32(task, r.ringsAddr+hostarch.Addr(r.params.CqOff.Head), 1)
+}
+
+// checkTimeoutRemoveOrdering verifies that IORING_OP_TIMEOUT_REMOVE posts its
+// own 0 CQE before the removed multishot timeout posts its terminal
+// -ECANCELED CQE.
+func checkTimeoutRemoveOrdering(task *kernel.Task, r taskRingCursor, tsAddr hostarch.Addr) error {
+	// 2. IORING_OP_TIMEOUT_REMOVE posts its own 0 CQE before the removed
+	// multishot timeout posts its terminal -ECANCELED CQE.
+	longTS := linux.Timespec{Sec: 10, Nsec: 0}
+	var tsBuf [16]byte
+	longTS.MarshalBytes(tsBuf[:])
+	if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
+		return err
+	}
+	sqe := linux.IOUringSqe{
+		Opcode:          linux.IORING_OP_TIMEOUT,
+		AddrOrSpliceOff: uint64(tsAddr),
+		Len:             1,
+		UserData:        7102,
+	}
+	var rawSQE [64]byte
+	sqe.MarshalBytes(rawSQE[:])
+	hostarch.ByteOrder.PutUint32(rawSQE[28:32], linux.IORING_TIMEOUT_MULTISHOT)
+	if _, err := task.CopyOutBytes(r.sqesAddr+64, rawSQE[:]); err != nil {
+		return err
+	}
+	if err := putUserU32(task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), 2); err != nil {
+		return err
+	}
+	if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(r.ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
+	}); err != nil || n != 1 {
+		return fmt.Errorf("submit multishot timeout = (%d, %w)", n, err)
+	}
+
+	if err := putUserSQE(task, r.sqesAddr, 2, linux.IOUringSqe{
+		Opcode:          linux.IORING_OP_TIMEOUT_REMOVE,
+		AddrOrSpliceOff: 7102,
+		UserData:        7103,
+	}); err != nil {
+		return err
+	}
+	if err := putUserU32(task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), 3); err != nil {
+		return err
+	}
+	if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(r.ringFD)},
+		{Value: 1},
+		{Value: 2},
+		{Value: linux.IORING_ENTER_GETEVENTS},
+	}); err != nil {
+		return fmt.Errorf("enter TIMEOUT_REMOVE: %w", err)
+	}
+	cqe1, err := getUserCQE(task, r.ringsAddr, r.params, 1)
+	if err != nil {
+		return err
+	}
+	cqe2, err := getUserCQE(task, r.ringsAddr, r.params, 2)
+	if err != nil {
+		return err
+	}
+	if cqe1.UserData != 7103 || cqe1.Res != 0 {
+		return fmt.Errorf("cqe[1] = %+v, want UserData=7103 Res=0 first", cqe1)
+	}
+	if cqe2.UserData != 7102 || cqe2.Res != -int32(linuxerr.ECANCELED.Errno()) {
+		return fmt.Errorf("cqe[2] = %+v, want UserData=7102 Res=-ECANCELED second", cqe2)
+	}
+	return nil
+}
+
+// mapRingPages maps one page of the SQ ring and one page of the SQE array of
+// the ring file rFile into task.
+func mapRingPages(task *kernel.Task, rFile *vfs.FileDescription) (rings, sqes hostarch.Addr, err error) {
+	mapOne := func(offset uint64) (hostarch.Addr, error) {
+		opts := memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Offset:   offset,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		}
+		if err := rFile.ConfigureMMap(task, &opts); err != nil {
+			return 0, err
+		}
+		addr, err := task.MemoryManager().MMap(task, opts)
+		if opts.MappingIdentity != nil {
+			opts.MappingIdentity.DecRef(task)
+		}
+		return addr, err
+	}
+	if rings, err = mapOne(linux.IORING_OFF_SQ_RING); err != nil {
+		return 0, 0, err
+	}
+	sqes, err = mapOne(linux.IORING_OFF_SQES)
+	return rings, sqes, err
 }
 
 func TestIOUringTaskExitPreservesStandaloneTimeoutAndNonRingPollCancelsRingPoll(t *testing.T) {
@@ -3841,38 +3935,7 @@ func TestIOUringTaskExitPreservesStandaloneTimeoutAndNonRingPollCancelsRingPoll(
 		}
 		defer rFile.DecRef(ct)
 
-		ringsOpts := memmap.MMapOpts{
-			Length:   uint64(hostarch.PageSize),
-			Offset:   linux.IORING_OFF_SQ_RING,
-			Perms:    hostarch.ReadWrite,
-			MaxPerms: hostarch.ReadWrite,
-		}
-		if err := rFile.ConfigureMMap(ct, &ringsOpts); err != nil {
-			childDone <- err
-			return
-		}
-		cRings, err := ct.MemoryManager().MMap(ct, ringsOpts)
-		if ringsOpts.MappingIdentity != nil {
-			ringsOpts.MappingIdentity.DecRef(ct)
-		}
-		if err != nil {
-			childDone <- err
-			return
-		}
-		sqesOpts := memmap.MMapOpts{
-			Length:   uint64(hostarch.PageSize),
-			Offset:   linux.IORING_OFF_SQES,
-			Perms:    hostarch.ReadWrite,
-			MaxPerms: hostarch.ReadWrite,
-		}
-		if err := rFile.ConfigureMMap(ct, &sqesOpts); err != nil {
-			childDone <- err
-			return
-		}
-		cSQEs, err := ct.MemoryManager().MMap(ct, sqesOpts)
-		if sqesOpts.MappingIdentity != nil {
-			sqesOpts.MappingIdentity.DecRef(ct)
-		}
+		cRings, cSQEs, err := mapRingPages(ct, rFile)
 		if err != nil {
 			childDone <- err
 			return
@@ -3932,7 +3995,7 @@ func TestIOUringTaskExitPreservesStandaloneTimeoutAndNonRingPollCancelsRingPoll(
 		if n, _, err := ioUringEnterXplat(ct, ioUringEnterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: 4},
 		}); err != nil || n != 4 {
-			childDone <- fmt.Errorf("child submit = (%d, %v), want (4, nil)", n, err)
+			childDone <- fmt.Errorf("child submit = (%d, %w), want (4, nil)", n, err)
 			return
 		}
 		childDone <- nil
@@ -4235,35 +4298,44 @@ func TestIOUringLinkTimeoutAfterTimeout(t *testing.T) {
 			return err
 		}
 
-		// Update a missing LINK_TIMEOUT with IORING_TIMEOUT_UPDATE | IORING_LINK_TIMEOUT_UPDATE
-		// (liburing io_uring_prep_timeout_update); must reach lookup (-ENOENT), not -EINVAL.
-		updSQE := linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_TIMEOUT_REMOVE,
-			AddrOrSpliceOff:  9999,
-			OffOrAddrOrCmdOp: uint64(ts1Addr),
-			UserData:         7403,
-		}
-		var rawUpd [64]byte
-		updSQE.MarshalBytes(rawUpd[:])
-		hostarch.ByteOrder.PutUint32(rawUpd[28:32], linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE)
-		if _, err := task.CopyOutBytes(sqesAddr+2*64, rawUpd[:]); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
-			return err
-		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
-			return fmt.Errorf("submit LINK_TIMEOUT_UPDATE: %w", err)
-		}
-		cqe2, err := getUserCQE(task, ringsAddr, params, 2)
-		if err != nil {
-			return err
-		}
-		if cqe2.UserData != 7403 || cqe2.Res != -int32(linuxerr.ENOENT.Errno()) {
-			return fmt.Errorf("update cqe = %+v, want UserData=7403 Res=-ENOENT", cqe2)
-		}
-		return nil
+		r := taskRingCursor{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
+		return checkMissingLinkTimeoutUpdate(task, r, ts1Addr)
 	})
+}
+
+// checkMissingLinkTimeoutUpdate updates a missing LINK_TIMEOUT with
+// IORING_TIMEOUT_UPDATE | IORING_LINK_TIMEOUT_UPDATE (liburing
+// io_uring_prep_timeout_update). The update must reach the lookup and fail
+// with ENOENT, not EINVAL.
+func checkMissingLinkTimeoutUpdate(task *kernel.Task, r taskRingCursor, tsAddr hostarch.Addr) error {
+	// Update a missing LINK_TIMEOUT with IORING_TIMEOUT_UPDATE | IORING_LINK_TIMEOUT_UPDATE
+	// (liburing io_uring_prep_timeout_update); must reach lookup (-ENOENT), not -EINVAL.
+	updSQE := linux.IOUringSqe{
+		Opcode:           linux.IORING_OP_TIMEOUT_REMOVE,
+		AddrOrSpliceOff:  9999,
+		OffOrAddrOrCmdOp: uint64(tsAddr),
+		UserData:         7403,
+	}
+	var rawUpd [64]byte
+	updSQE.MarshalBytes(rawUpd[:])
+	hostarch.ByteOrder.PutUint32(rawUpd[28:32], linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE)
+	if _, err := task.CopyOutBytes(r.sqesAddr+2*64, rawUpd[:]); err != nil {
+		return err
+	}
+	if err := putUserU32(task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), 3); err != nil {
+		return err
+	}
+	if _, err := ioUringEnterBounded(task, r.ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		return fmt.Errorf("submit LINK_TIMEOUT_UPDATE: %w", err)
+	}
+	cqe2, err := getUserCQE(task, r.ringsAddr, r.params, 2)
+	if err != nil {
+		return err
+	}
+	if cqe2.UserData != 7403 || cqe2.Res != -int32(linuxerr.ENOENT.Errno()) {
+		return fmt.Errorf("update cqe = %+v, want UserData=7403 Res=-ENOENT", cqe2)
+	}
+	return nil
 }
 
 func TestIOUringLinkTimeoutSkipCQESuccess(t *testing.T) {
@@ -4313,7 +4385,7 @@ func TestIOUringLinkTimeoutSkipCQESuccess(t *testing.T) {
 		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: 3}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
 		}); err != nil || n != 3 {
-			return fmt.Errorf("enter disarmed ltimeout skip = (%d, %v), want (3, nil)", n, err)
+			return fmt.Errorf("enter disarmed ltimeout skip = (%d, %w), want (3, nil)", n, err)
 		}
 		cqTail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
 		if err != nil {
@@ -5034,7 +5106,7 @@ func TestIOUringKnownNonEngineDivergencesPlainSyscalls(t *testing.T) {
 			{Value: 0},
 			{Value: 0},
 		}); err != nil || n != 2 {
-			return fmt.Errorf("send(2 bytes) = (%d, %v), want (2, nil)", n, err)
+			return fmt.Errorf("send(2 bytes) = (%d, %w), want (2, nil)", n, err)
 		}
 		pfdAddr := h.scratch + 0x430
 		var pfd [8]byte
@@ -5048,7 +5120,7 @@ func TestIOUringKnownNonEngineDivergencesPlainSyscalls(t *testing.T) {
 			{Value: 1},
 			{Value: 0},
 		}); err != nil || n != 1 {
-			return fmt.Errorf("plain poll(sp0) = (%d, %v), want (1, nil)", n, err)
+			return fmt.Errorf("plain poll(sp0) = (%d, %w), want (1, nil)", n, err)
 		}
 		if _, err := task.CopyInBytes(pfdAddr, pfd[:]); err != nil {
 			return err

@@ -17,51 +17,20 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"bytes"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"syscall"
-	"time"
 	"unsafe"
-
-	"golang.org/x/sys/unix"
 )
-
-// Independent Linux uapi constants for SQPOLL from include/uapi/linux/io_uring.h.
-const (
-	ioRingSetupSQPoll   = 1 << 1
-	ioRingSetupSQAff    = 1 << 2
-	ioRingSetupAttachWQ = 1 << 5
-
-	ioRingFeatSQPollNonFixed = 1 << 7
-
-	ioRingEnterSQWakeup = 1 << 1
-	ioRingEnterSQWait   = 1 << 2
-
-	ioRingSQNeedWakeup = 1 << 0
-)
-
-func init() {
-	registerSubtest("sqpoll", "submit-without-enter", testSQPollSubmitWithoutEnter)
-	registerSubtest("sqpoll", "need-wakeup", testSQPollNeedWakeup)
-	registerSubtest("sqpoll", "sq-wait", testSQPollSQWait)
-	registerSubtest("sqpoll", "nonfixed-file", testSQPollNonFixedFile)
-	registerSubtest("sqpoll", "socket-op", testSQPollSocketOp)
-	registerSubtest("sqpoll", "task-bound-op", testSQPollTaskBoundOp)
-	registerSubtest("sqpoll", "attach-wq", testSQPollAttachWQ)
-	registerSubtest("sqpoll", "sq-aff", testSQPollSQAFF)
-	registerSubtest("sqpoll", "limit-eperm", testSQPollLimitEPERM)
-	registerSubtest("sqpoll", "close-stops-poller", testSQPollCloseStopsPoller)
-	registerSubtest("sqpoll", "exit-stops-poller", testSQPollExitStopsPoller)
-	registerSubtest("sqpoll", "creator-thread-exit-transfer", testSQPollCreatorThreadExitTransfer)
-	registerSubtest("sqpoll", "exec-eownerdead", testSQPollExecEOwnerDead)
-	registerSubtest("sqpoll", "idle-transition-stress", testSQPollIdleTransitionStress)
-	registerSubtest("sqpoll", "setup-flag-combinations", testSQPollSetupFlagCombinations)
-}
 
 // sqPollSlotWait bounds how long an SQPOLL setup retries EPERM. A closed
 // SQPOLL ring returns its MaxSQPollRings slot only after its poller exits, as
@@ -72,7 +41,7 @@ const sqPollSlotWait = 5 * time.Second
 // openRingWithParams sets up and maps a ring. An SQPOLL setup retries EPERM
 // for up to sqPollSlotWait while earlier rings finish teardown. A test that
 // expects EPERM calls rawSetup instead.
-func openRingWithParams(entries uint32, params ioUringParams) (*probeRing, syscall.Errno, error) {
+func openRingWithParams(entries uint32, params ioUringParams) (*probeRing, error) {
 	fd, errno := rawSetup(entries, &params)
 	if errno == unix.EPERM && params.Flags&ioRingSetupSQPoll != 0 {
 		deadline := time.Now().Add(sqPollSlotWait)
@@ -82,50 +51,10 @@ func openRingWithParams(entries uint32, params ioUringParams) (*probeRing, sysca
 		}
 	}
 	if errno != 0 {
-		return nil, errno, fmt.Errorf("io_uring_setup(%d, flags=%#x): %v", entries, params.Flags, errno)
+		return nil, fmt.Errorf("io_uring_setup(%d, flags=%#x): %w", entries, params.Flags, errno)
 	}
 
-	r := &probeRing{
-		fd:     fd,
-		params: params,
-	}
-
-	sqSize := ringRegionSizeSQ(&params)
-	cqSize := ringRegionSizeCQ(&params)
-	if params.Features&ioRingFeatSingleMMap != 0 {
-		r.singleMMap = true
-		mapSize := max(sqSize, cqSize)
-		mem, err := unix.Mmap(fd, ioRingOffSQRing, mapSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-		if err != nil {
-			_ = unix.Close(fd)
-			return nil, 0, fmt.Errorf("mmap single ring (%d bytes): %w", mapSize, err)
-		}
-		r.sqMem = mem
-		r.cqMem = mem
-	} else {
-		sqMem, err := unix.Mmap(fd, ioRingOffSQRing, sqSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-		if err != nil {
-			_ = unix.Close(fd)
-			return nil, 0, fmt.Errorf("mmap sq ring (%d bytes): %w", sqSize, err)
-		}
-		cqMem, err := unix.Mmap(fd, ioRingOffCQRing, cqSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-		if err != nil {
-			_ = unix.Munmap(sqMem)
-			_ = unix.Close(fd)
-			return nil, 0, fmt.Errorf("mmap cq ring (%d bytes): %w", cqSize, err)
-		}
-		r.sqMem = sqMem
-		r.cqMem = cqMem
-	}
-
-	sqesSize := int(params.SQEntries) * int(unsafe.Sizeof(ioUringSQE{}))
-	sqesMem, err := unix.Mmap(fd, ioRingOffSQEs, sqesSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	if err != nil {
-		r.Close()
-		return nil, 0, fmt.Errorf("mmap sqes (%d bytes): %w", sqesSize, err)
-	}
-	r.sqesMem = sqesMem
-	return r, 0, nil
+	return mapRing(fd, params)
 }
 
 func waitCQTailSpin(r *probeRing, want uint32, timeout time.Duration) error {
@@ -156,7 +85,7 @@ func waitNeedWakeup(r *probeRing, timeout time.Duration) error {
 }
 
 func testSQPollSubmitWithoutEnter() error {
-	r, _, err := openRingWithParams(8, ioUringParams{
+	r, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll,
 		SQThreadIdle: 200,
 	})
@@ -194,7 +123,7 @@ func testSQPollSubmitWithoutEnter() error {
 }
 
 func testSQPollNeedWakeup() error {
-	r, _, err := openRingWithParams(4, ioUringParams{
+	r, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 15,
 	})
@@ -225,7 +154,7 @@ func testSQPollNeedWakeup() error {
 }
 
 func testSQPollSQWait() error {
-	r, _, err := openRingWithParams(2, ioUringParams{
+	r, err := openRingWithParams(2, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 10,
 	})
@@ -271,7 +200,7 @@ func testSQPollNonFixedFile() error {
 	defer os.Remove(f.Name())
 	defer f.Close()
 
-	r, _, err := openRingWithParams(8, ioUringParams{
+	r, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 200,
 	})
@@ -347,7 +276,7 @@ func testSQPollSocketOp() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRingWithParams(8, ioUringParams{
+	r, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 200,
 	})
@@ -410,7 +339,7 @@ func testSQPollSocketOp() error {
 }
 
 func testSQPollTaskBoundOp() error {
-	r, _, err := openRingWithParams(8, ioUringParams{
+	r, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 200,
 	})
@@ -506,7 +435,7 @@ func testSQPollAttachWQ() error {
 	}
 
 	// Non-SQPOLL ring: SQPOLL|ATTACH_WQ rejects with EINVAL; plain ATTACH_WQ succeeds.
-	plain, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	plain, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -522,7 +451,7 @@ func testSQPollAttachWQ() error {
 		return fmt.Errorf("SQPOLL|ATTACH_WQ non-SQPOLL ring errno = %v, want EINVAL", errno)
 	}
 
-	plainAttach, _, err := openRingWithParams(4, ioUringParams{
+	plainAttach, err := openRingWithParams(4, ioUringParams{
 		Flags: ioRingSetupAttachWQ | ioRingSetupNoSQArray,
 		WQFd:  uint32(plain.fd),
 	})
@@ -532,7 +461,7 @@ func testSQPollAttachWQ() error {
 	plainAttach.Close()
 
 	// SQPOLL ring attached to an SQPOLL ring succeeds and both execute NOPs.
-	r1, _, err := openRingWithParams(4, ioUringParams{
+	r1, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 100,
 	})
@@ -541,7 +470,7 @@ func testSQPollAttachWQ() error {
 	}
 	defer r1.Close()
 
-	r2, _, err := openRingWithParams(4, ioUringParams{
+	r2, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupAttachWQ | ioRingSetupNoSQArray,
 		WQFd:         uint32(r1.fd),
 		SQThreadIdle: 100,
@@ -567,7 +496,7 @@ func testSQPollAttachWQ() error {
 
 func testSQPollSQAFF() error {
 	// CPU 0 is always online.
-	r, _, err := openRingWithParams(4, ioUringParams{
+	r, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupSQAff | ioRingSetupNoSQArray,
 		SQThreadCPU:  0,
 		SQThreadIdle: 50,
@@ -605,7 +534,7 @@ func testSQPollLimitEPERM() error {
 	}()
 
 	for i := range 4 {
-		r, _, err := openRingWithParams(4, ioUringParams{
+		r, err := openRingWithParams(4, ioUringParams{
 			Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 			SQThreadIdle: 10,
 		})
@@ -628,7 +557,7 @@ func testSQPollLimitEPERM() error {
 	// poller exits. openRingWithParams waits for that teardown.
 	rings[0].Close()
 	rings = rings[1:]
-	rNew, _, err := openRingWithParams(4, ioUringParams{
+	rNew, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 10,
 	})
@@ -641,7 +570,7 @@ func testSQPollLimitEPERM() error {
 
 func testSQPollCloseStopsPoller() error {
 	// Verify R_DISABLED + ENABLE_RINGS starts SQPOLL and close cleans up cleanly.
-	r, _, err := openRingWithParams(4, ioUringParams{
+	r, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupRDisabled | ioRingSetupNoSQArray,
 		SQThreadIdle: 20,
 	})
@@ -705,7 +634,7 @@ func testSQPollExitStopsPoller() error {
 func runSQPollExitChild() error {
 	// ExtraFiles[0] is fd 3 (result pipe write end).
 	resWrite := os.NewFile(3, "res-write")
-	r, _, err := openRingWithParams(4, ioUringParams{
+	r, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 50,
 	})
@@ -796,7 +725,7 @@ func testSQPollCreatorThreadExitTransfer() error {
 		// Lock without unlock so this OS thread exits via SYS_exit on return
 		// while the main thread stays alive in the same thread group.
 		runtime.LockOSThread()
-		r, _, err := openRingWithParams(8, ioUringParams{
+		r, err := openRingWithParams(8, ioUringParams{
 			Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 			SQThreadIdle: 100,
 		})
@@ -850,7 +779,7 @@ func testSQPollExecEOwnerDead() error {
 }
 
 func runSQPollExecStage1() error {
-	r, _, err := openRingWithParams(4, ioUringParams{
+	r, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 50,
 	})
@@ -887,7 +816,7 @@ func runSQPollExecStage2(args []string) error {
 }
 
 func testSQPollIdleTransitionStress() error {
-	r, _, err := openRingWithParams(8, ioUringParams{
+	r, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 2, // 2 ms idle window
 	})
@@ -944,7 +873,7 @@ func testSQPollSetupFlagCombinations() error {
 	}
 
 	// SQPOLL + SINGLE_ISSUER is permitted in Linux v6.12.
-	r, _, err := openRingWithParams(4, ioUringParams{
+	r, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupSingleIssuer | ioRingSetupNoSQArray,
 		SQThreadIdle: 20,
 	})
@@ -997,7 +926,7 @@ func runMaxSQPoll(expect string) bool {
 }
 
 func runSQPollHold(mode string) error {
-	r, _, err := openRingWithParams(8, ioUringParams{
+	r, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 10,
 	})
@@ -1015,20 +944,59 @@ func runSQPollHold(mode string) error {
 		select {}
 	case "busy":
 		fmt.Println("READY:sqpoll-busy")
-		var seq uint32
-		for {
-			if r.sqTail()-r.sqHead() < r.params.SQEntries {
-				r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: uint64(seq + 1)})
-				seq++
-				if r.sqFlags()&ioRingSQNeedWakeup != 0 {
-					_, _ = r.enter(1, 0, ioRingEnterSQWakeup, nil, 0)
-				}
-			}
-			if cqTail := r.cqTail(); cqTail != r.cqHead() {
-				r.setCQHead(cqTail)
-			}
-		}
+		keepSQPollBusy(r)
+		return nil
 	default:
 		return fmt.Errorf("unknown sqpoll-hold mode %q", mode)
 	}
+}
+
+// keepSQPollBusy feeds NOPs to the SQPOLL ring r and consumes their CQEs
+// forever, so the poller never goes idle.
+func keepSQPollBusy(r *probeRing) {
+	var seq uint32
+	for {
+		if r.sqTail()-r.sqHead() < r.params.SQEntries {
+			r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: uint64(seq + 1)})
+			seq++
+			if r.sqFlags()&ioRingSQNeedWakeup != 0 {
+				_, _ = r.enter(1, 0, ioRingEnterSQWakeup, nil, 0)
+			}
+		}
+		if cqTail := r.cqTail(); cqTail != r.cqHead() {
+			r.setCQHead(cqTail)
+		}
+	}
+}
+
+// Independent Linux uapi constants for SQPOLL from include/uapi/linux/io_uring.h.
+const (
+	ioRingSetupSQPoll   = 1 << 1
+	ioRingSetupSQAff    = 1 << 2
+	ioRingSetupAttachWQ = 1 << 5
+
+	ioRingFeatSQPollNonFixed = 1 << 7
+
+	ioRingEnterSQWakeup = 1 << 1
+	ioRingEnterSQWait   = 1 << 2
+
+	ioRingSQNeedWakeup = 1 << 0
+)
+
+var sqpollSubtests = []subtest{
+	{"submit-without-enter", testSQPollSubmitWithoutEnter},
+	{"need-wakeup", testSQPollNeedWakeup},
+	{"sq-wait", testSQPollSQWait},
+	{"nonfixed-file", testSQPollNonFixedFile},
+	{"socket-op", testSQPollSocketOp},
+	{"task-bound-op", testSQPollTaskBoundOp},
+	{"attach-wq", testSQPollAttachWQ},
+	{"sq-aff", testSQPollSQAFF},
+	{"limit-eperm", testSQPollLimitEPERM},
+	{"close-stops-poller", testSQPollCloseStopsPoller},
+	{"exit-stops-poller", testSQPollExitStopsPoller},
+	{"creator-thread-exit-transfer", testSQPollCreatorThreadExitTransfer},
+	{"exec-eownerdead", testSQPollExecEOwnerDead},
+	{"idle-transition-stress", testSQPollIdleTransitionStress},
+	{"setup-flag-combinations", testSQPollSetupFlagCombinations},
 }

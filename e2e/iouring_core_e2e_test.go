@@ -93,6 +93,7 @@ func TestE2EIOUringCore(t *testing.T) {
 		"cq-overflow-nodrop",
 		"enter-timeout-etime",
 		"enter-sigmask-eintr",
+		"submit-under-signal-storm",
 		"eventfd",
 		"eventfd-disabled",
 		"no-sqarray",

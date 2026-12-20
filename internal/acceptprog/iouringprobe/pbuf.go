@@ -72,14 +72,14 @@ type ioUringBufStatus struct {
 	Resv     [8]uint32
 }
 
-func init() {
-	registerSubtest("pbuf", "provide-remove", testPbufProvideRemove)
-	registerSubtest("pbuf", "buf-ring-user", testPbufRingUser)
-	registerSubtest("pbuf", "buf-ring-mmap", testPbufRingMmap)
-	registerSubtest("pbuf", "pbuf-status", testPbufStatus)
-	registerSubtest("pbuf", "select-read", testPbufSelectRead)
-	registerSubtest("pbuf", "enobufs", testPbufENOBUFS)
-	registerSubtest("pbuf", "read-multishot", testPbufReadMultishot)
+var pbufSubtests = []subtest{
+	{"provide-remove", testPbufProvideRemove},
+	{"buf-ring-user", testPbufRingUser},
+	{"buf-ring-mmap", testPbufRingMmap},
+	{"pbuf-status", testPbufStatus},
+	{"select-read", testPbufSelectRead},
+	{"enobufs", testPbufENOBUFS},
+	{"read-multishot", testPbufReadMultishot},
 }
 
 func writeBufRingEntry(mem []byte, slot uint16, addr uint64, length uint32, bid uint16) {
@@ -115,7 +115,7 @@ func testPbufProvideRemove() error {
 	if unsafe.Sizeof(ioUringBuf{}) != 16 || unsafe.Sizeof(ioUringBufReg{}) != 40 || unsafe.Sizeof(ioUringBufStatus{}) != 40 {
 		return fmt.Errorf("unexpected pbuf uapi struct sizes")
 	}
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -205,7 +205,7 @@ func testPbufProvideRemove() error {
 }
 
 func testPbufRingUser() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -308,7 +308,7 @@ func testPbufRingUser() error {
 }
 
 func testPbufRingMmap() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -383,7 +383,7 @@ func testPbufRingMmap() error {
 }
 
 func testPbufStatus() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -479,7 +479,7 @@ func testPbufStatus() error {
 }
 
 func testPbufSelectRead() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -586,7 +586,7 @@ func testPbufSelectRead() error {
 }
 
 func testPbufENOBUFS() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -636,7 +636,7 @@ func testPbufENOBUFS() error {
 }
 
 func testPbufReadMultishot() error {
-	r, _, err := openRing(8, ioRingSetupCQSize|ioRingSetupNoSQArray, 8)
+	r, err := openRing(8, ioRingSetupCQSize|ioRingSetupNoSQArray, 8)
 	if err != nil {
 		return err
 	}
@@ -838,7 +838,7 @@ func testPbufReadMultishot() error {
 	}
 
 	// Verify CQ-full termination on a 4-slot CQ without dropping data.
-	small, _, err := openRing(4, ioRingSetupCQSize|ioRingSetupNoSQArray, 4)
+	small, err := openRing(4, ioRingSetupCQSize|ioRingSetupNoSQArray, 4)
 	if err != nil {
 		return err
 	}

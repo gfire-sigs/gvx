@@ -15,68 +15,22 @@
 package linux
 
 import (
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
+
 	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
 	"sync"
 	"testing"
-
-	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
-	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
-
-func writeBytesIOSeq(s string) usermem.IOSequence {
-	return usermem.BytesIOSequence([]byte(s))
-}
-
-func vfsWriteOpts() vfs.WriteOptions {
-	return vfs.WriteOptions{}
-}
-
-func putUserBufReg(task *kernel.Task, addr hostarch.Addr, reg linux.IOUringBufReg) error {
-	var raw [40]byte
-	reg.MarshalBytes(raw[:])
-	_, err := task.CopyOutBytes(addr, raw[:])
-	return err
-}
-
-func putUserBufStatus(task *kernel.Task, addr hostarch.Addr, st linux.IOUringBufStatus) error {
-	var raw [40]byte
-	st.MarshalBytes(raw[:])
-	_, err := task.CopyOutBytes(addr, raw[:])
-	return err
-}
-
-func getUserBufStatus(task *kernel.Task, addr hostarch.Addr) (linux.IOUringBufStatus, error) {
-	var raw [40]byte
-	if _, err := task.CopyInBytes(addr, raw[:]); err != nil {
-		return linux.IOUringBufStatus{}, err
-	}
-	var st linux.IOUringBufStatus
-	st.UnmarshalBytes(raw[:])
-	return st, nil
-}
-
-func putUserBufRingEntry(task *kernel.Task, ringAddr hostarch.Addr, slot uint16, b linux.IOUringBuf) error {
-	var raw [16]byte
-	b.MarshalBytes(raw[:])
-	_, err := task.CopyOutBytes(ringAddr+hostarch.Addr(uint64(slot)*16), raw[:])
-	return err
-}
-
-func putUserBufRingTail(task *kernel.Task, ringAddr hostarch.Addr, tail uint16) error {
-	var raw [2]byte
-	binary.LittleEndian.PutUint16(raw[:], tail)
-	_, err := task.CopyOutBytes(ringAddr+14, raw[:])
-	return err
-}
 
 func mmapTaskAnonPages(task *kernel.Task, pages uint64) (hostarch.Addr, error) {
 	length := pages * uint64(hostarch.PageSize)
@@ -1177,4 +1131,50 @@ func TestIOUringPbufLinuxFidelityAndForkedSharerSelect(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func writeBytesIOSeq(s string) usermem.IOSequence {
+	return usermem.BytesIOSequence([]byte(s))
+}
+
+func vfsWriteOpts() vfs.WriteOptions {
+	return vfs.WriteOptions{}
+}
+
+func putUserBufReg(task *kernel.Task, addr hostarch.Addr, reg linux.IOUringBufReg) error {
+	var raw [40]byte
+	reg.MarshalBytes(raw[:])
+	_, err := task.CopyOutBytes(addr, raw[:])
+	return err
+}
+
+func putUserBufStatus(task *kernel.Task, addr hostarch.Addr, st linux.IOUringBufStatus) error {
+	var raw [40]byte
+	st.MarshalBytes(raw[:])
+	_, err := task.CopyOutBytes(addr, raw[:])
+	return err
+}
+
+func getUserBufStatus(task *kernel.Task, addr hostarch.Addr) (linux.IOUringBufStatus, error) {
+	var raw [40]byte
+	if _, err := task.CopyInBytes(addr, raw[:]); err != nil {
+		return linux.IOUringBufStatus{}, err
+	}
+	var st linux.IOUringBufStatus
+	st.UnmarshalBytes(raw[:])
+	return st, nil
+}
+
+func putUserBufRingEntry(task *kernel.Task, ringAddr hostarch.Addr, slot uint16, b linux.IOUringBuf) error {
+	var raw [16]byte
+	b.MarshalBytes(raw[:])
+	_, err := task.CopyOutBytes(ringAddr+hostarch.Addr(uint64(slot)*16), raw[:])
+	return err
+}
+
+func putUserBufRingTail(task *kernel.Task, ringAddr hostarch.Addr, tail uint16) error {
+	var raw [2]byte
+	binary.LittleEndian.PutUint16(raw[:], tail)
+	_, err := task.CopyOutBytes(ringAddr+14, raw[:])
+	return err
 }

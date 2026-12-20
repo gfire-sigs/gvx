@@ -69,16 +69,16 @@ type ioUringRsrcUpdate struct {
 	Data   uint64
 }
 
-func init() {
-	registerSubtest("identity", "personality", testIdentityPersonality)
-	registerSubtest("identity", "cur-personality-after-setuid", testIdentityCurPersonalityAfterSetuid)
-	registerSubtest("identity", "restrictions", testIdentityRestrictions)
-	registerSubtest("identity", "restrictions-once", testIdentityRestrictionsOnce)
-	registerSubtest("identity", "enable-rings", testIdentityEnableRings)
-	registerSubtest("identity", "registered-ring-enter", testIdentityRegisteredRingEnter)
-	registerSubtest("identity", "registered-ring-register", testIdentityRegisteredRingRegister)
-	registerSubtest("identity", "iowq-max-workers", testIdentityIOWQMaxWorkers)
-	registerSubtest("identity", "iowq-aff", testIdentityIOWQAff)
+var identitySubtests = []subtest{
+	{"personality", testIdentityPersonality},
+	{"cur-personality-after-setuid", testIdentityCurPersonalityAfterSetuid},
+	{"restrictions", testIdentityRestrictions},
+	{"restrictions-once", testIdentityRestrictionsOnce},
+	{"enable-rings", testIdentityEnableRings},
+	{"registered-ring-enter", testIdentityRegisteredRingEnter},
+	{"registered-ring-register", testIdentityRegisteredRingRegister},
+	{"iowq-max-workers", testIdentityIOWQMaxWorkers},
+	{"iowq-aff", testIdentityIOWQAff},
 }
 
 func testIdentityPersonality() error {
@@ -99,13 +99,13 @@ func runIdentityPersonalityChild() error {
 	}
 	defer unix.Close(dmesgFD)
 
-	r1, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r1, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer r1.Close()
 
-	r2, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r2, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -292,7 +292,7 @@ func runIdentityCurPersonalityChild() error {
 	defer unix.Close(pfds[0])
 	defer unix.Close(pfds[1])
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -366,7 +366,7 @@ func runIdentityCurPersonalityChild() error {
 }
 
 func testIdentityRestrictions() error {
-	r, _, err := openRing(8, ioRingSetupRDisabled|ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupRDisabled|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -473,7 +473,7 @@ func testIdentityRestrictions() error {
 
 func testIdentityRestrictionsOnce() error {
 	// Enabled ring rejects REGISTER_RESTRICTIONS with EBADFD.
-	en, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	en, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -485,7 +485,7 @@ func testIdentityRestrictionsOnce() error {
 	}
 
 	// Disabled ring accepts restrictions exactly once.
-	dis, _, err := openRing(4, ioRingSetupRDisabled|ioRingSetupNoSQArray, 0)
+	dis, err := openRing(4, ioRingSetupRDisabled|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -514,7 +514,7 @@ func testIdentityEnableRings() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	r, _, err := openRing(4, ioRingSetupRDisabled|ioRingSetupSingleIssuer|ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupRDisabled|ioRingSetupSingleIssuer|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -566,7 +566,7 @@ func testIdentityRegisteredRingEnter() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -655,7 +655,7 @@ func testIdentityRegisteredRingEnter() error {
 }
 
 func runIdentityExecStage1() error {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -689,7 +689,7 @@ func testIdentityRegisteredRingRegister() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -729,7 +729,7 @@ func testIdentityRegisteredRingRegister() error {
 }
 
 func testIdentityIOWQMaxWorkers() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -807,7 +807,7 @@ func testIdentityIOWQMaxWorkers() error {
 }
 
 func testIdentityIOWQAff() error {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}

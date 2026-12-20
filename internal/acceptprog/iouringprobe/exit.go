@@ -30,11 +30,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func init() {
-	registerSubtest("io", "exit-cancels-armed-read", testExitCancelsArmedRead)
-	registerSubtest("io", "exit-keeps-other-owner", testExitKeepsOtherOwner)
-	registerSubtest("io", "exit-process-inherited-ring", testExitProcessInheritedRing)
-	registerSubtest("io", "exec-cancels-armed-read", testExecCancelsArmedRead)
+var ioExitSubtests = []subtest{
+	{"exit-cancels-armed-read", testExitCancelsArmedRead},
+	{"exit-keeps-other-owner", testExitKeepsOtherOwner},
+	{"exit-process-inherited-ring", testExitProcessInheritedRing},
+	{"exec-cancels-armed-read", testExecCancelsArmedRead},
 }
 
 func clearCloexec(fd int) error {
@@ -82,7 +82,7 @@ func testExitCancelsArmedRead() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -131,7 +131,7 @@ func testExitKeepsOtherOwner() error {
 	defer unix.Close(pExit[0])
 	defer unix.Close(pExit[1])
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -201,7 +201,7 @@ func testExitProcessInheritedRing() error {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -313,7 +313,7 @@ func runExecStage1() error {
 		return err
 	}
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}

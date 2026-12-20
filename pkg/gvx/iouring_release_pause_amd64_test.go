@@ -18,15 +18,6 @@ package gvx
 
 import "z.gfire.dev/gvx/pkg/sentry/arch"
 
-const (
-	ckptSysClose           = 3
-	ckptSysExecve          = 59
-	ckptSysIOUringRegister = 427
-	ckptSysGetpid          = 39
-	ckptSysFutex           = 202
-	ckptSysUnshare         = 272
-)
-
 // ckptLoadSyscall loads sysno and args into ac as the amd64 syscall ABI does.
 func ckptLoadSyscall(ac *arch.Context64, sysno uintptr, args ...uintptr) {
 	ac.Regs.Orig_rax = uint64(sysno)
@@ -36,3 +27,12 @@ func ckptLoadSyscall(ac *arch.Context64, sysno uintptr, args ...uintptr) {
 		*regs[i] = uint64(a)
 	}
 }
+
+const (
+	ckptSysClose           = 3
+	ckptSysExecve          = 59
+	ckptSysIOUringRegister = 427
+	ckptSysGetpid          = 39
+	ckptSysFutex           = 202
+	ckptSysUnshare         = 272
+)

@@ -26,24 +26,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func init() {
-	registerSubtest("order", "link-order", testLinkOrder)
-	registerSubtest("order", "link-break", testLinkBreak)
-	registerSubtest("order", "hardlink", testHardlink)
-	registerSubtest("order", "drain", testDrain)
-	registerSubtest("order", "timeout-count", testTimeoutCount)
-	registerSubtest("order", "timeout-abs", testTimeoutAbs)
-	registerSubtest("order", "timeout-update", testTimeoutUpdate)
-	registerSubtest("order", "timeout-multishot", testTimeoutMultishot)
-	registerSubtest("order", "link-timeout-fires", testLinkTimeoutFires)
-	registerSubtest("order", "link-timeout-cancelled", testLinkTimeoutCancelled)
-	registerSubtest("order", "cancel-userdata", testCancelUserdata)
-	registerSubtest("order", "cancel-fd", testCancelFD)
-	registerSubtest("order", "cancel-op", testCancelOp)
-	registerSubtest("order", "cancel-any", testCancelAny)
-	registerSubtest("order", "cqe-skip", testCQESkip)
-	registerSubtest("order", "sync-cancel", testSyncCancel)
-	registerSubtest("order", "register-clock", testRegisterClock)
+var orderSubtests = []subtest{
+	{"link-order", testLinkOrder},
+	{"link-break", testLinkBreak},
+	{"hardlink", testHardlink},
+	{"drain", testDrain},
+	{"timeout-count", testTimeoutCount},
+	{"timeout-abs", testTimeoutAbs},
+	{"timeout-update", testTimeoutUpdate},
+	{"timeout-multishot", testTimeoutMultishot},
+	{"link-timeout-fires", testLinkTimeoutFires},
+	{"link-timeout-cancelled", testLinkTimeoutCancelled},
+	{"cancel-userdata", testCancelUserdata},
+	{"cancel-fd", testCancelFD},
+	{"cancel-op", testCancelOp},
+	{"cancel-any", testCancelAny},
+	{"cqe-skip", testCQESkip},
+	{"sync-cancel", testSyncCancel},
+	{"register-clock", testRegisterClock},
 }
 
 func readCQEsWithTimeout(r *probeRing, want int, d time.Duration) ([]ioUringCQE, error) {
@@ -73,7 +73,7 @@ func readCQEsWithTimeout(r *probeRing, want int, d time.Duration) ([]ioUringCQE,
 }
 
 func testLinkOrder() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,7 @@ func testLinkOrder() error {
 }
 
 func testLinkBreak() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -222,7 +222,7 @@ func testLinkBreak() error {
 }
 
 func testHardlink() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -258,7 +258,7 @@ func testHardlink() error {
 }
 
 func testDrain() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -315,7 +315,7 @@ func testDrain() error {
 }
 
 func testTimeoutCount() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -373,7 +373,7 @@ func testTimeoutCount() error {
 }
 
 func testTimeoutAbs() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -446,7 +446,7 @@ func testTimeoutAbs() error {
 }
 
 func testTimeoutUpdate() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -569,7 +569,7 @@ func testTimeoutUpdate() error {
 }
 
 func testTimeoutMultishot() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -654,7 +654,7 @@ func testTimeoutMultishot() error {
 }
 
 func testLinkTimeoutFires() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -706,7 +706,7 @@ func testLinkTimeoutFires() error {
 }
 
 func testLinkTimeoutCancelled() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -761,7 +761,7 @@ func testLinkTimeoutCancelled() error {
 }
 
 func testCancelUserdata() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -813,7 +813,7 @@ func testCancelUserdata() error {
 }
 
 func testCancelFD() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -874,7 +874,7 @@ func testCancelFD() error {
 }
 
 func testCancelOp() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -930,7 +930,7 @@ func testCancelOp() error {
 }
 
 func testCancelAny() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -974,7 +974,7 @@ func testCancelAny() error {
 }
 
 func testCQESkip() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -1024,7 +1024,7 @@ func testCQESkip() error {
 }
 
 func testSyncCancel() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -1075,7 +1075,7 @@ func testSyncCancel() error {
 }
 
 func testRegisterClock() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}

@@ -16,14 +16,15 @@ package linux
 
 import (
 	"fmt"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
+
 	"sync"
 	"testing"
 	"time"
-
-	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -45,7 +46,7 @@ func (r *taskRingHelper) submitBatch(sqes []rawIOUringSQE) error {
 		{Value: uintptr(r.ringFD)}, {Value: uintptr(len(sqes))},
 	})
 	if err != nil || int(n) != len(sqes) {
-		return fmt.Errorf("io_uring_enter(%d,0,0) = (%d, %v)", len(sqes), n, err)
+		return fmt.Errorf("io_uring_enter(%d,0,0) = (%d, %w)", len(sqes), n, err)
 	}
 	return nil
 }

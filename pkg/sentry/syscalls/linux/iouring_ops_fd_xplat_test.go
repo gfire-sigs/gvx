@@ -17,7 +17,6 @@ package linux
 import (
 	"encoding/binary"
 	"fmt"
-	"sync"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -30,6 +29,8 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
+
+	"sync"
 )
 
 func createTaskRegularFD(task *kernel.Task, name string, content []byte) (int32, error) {
@@ -230,6 +231,18 @@ func TestIOUringRegisterFilesAndFixedIO(t *testing.T) {
 	})
 }
 
+// registerFiles2 writes reg at regAddr and calls IORING_REGISTER_FILES2 with
+// nrArgs as the argument size.
+func registerFiles2(task *kernel.Task, ringFD int32, regAddr hostarch.Addr, reg linux.IOUringRsrcRegister, nrArgs uint32) error {
+	var b [32]byte
+	reg.MarshalBytes(b[:])
+	if _, err := task.CopyOutBytes(regAddr, b[:]); err != nil {
+		return err
+	}
+	_, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, nrArgs)
+	return err
+}
+
 func TestIOUringRegisterFiles2LimitsAndSparse(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-reg-files2")
 	if err := iouring.SetLimits(h.k, iouring.Limits{MaxFixedFiles: 8}); err != nil {
@@ -242,35 +255,20 @@ func TestIOUringRegisterFiles2LimitsAndSparse(t *testing.T) {
 		}
 
 		regAddr := h.scratch + 512
-		writeReg := func(r linux.IOUringRsrcRegister) error {
-			var b [32]byte
-			r.MarshalBytes(b[:])
-			_, err := task.CopyOutBytes(regAddr, b[:])
-			return err
-		}
 
 		// Wrong nrArgs size returns EINVAL.
-		if err := writeReg(linux.IOUringRsrcRegister{Nr: 2, Flags: linux.IORING_RSRC_REGISTER_SPARSE}); err != nil {
-			return err
-		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, 16); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("FILES2(nrArgs=16) err = %v, want EINVAL", err)
+		if err := registerFiles2(task, ringFD, regAddr, linux.IOUringRsrcRegister{Nr: 2, Flags: linux.IORING_RSRC_REGISTER_SPARSE}, 16); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("FILES2(nrArgs=16) err = %w, want EINVAL", err)
 		}
 
 		// SPARSE with nonzero Data or Tags returns EINVAL.
-		if err := writeReg(linux.IOUringRsrcRegister{Nr: 2, Flags: linux.IORING_RSRC_REGISTER_SPARSE, Data: 0x1000}); err != nil {
-			return err
-		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, 32); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("FILES2(SPARSE+Data) err = %v, want EINVAL", err)
+		if err := registerFiles2(task, ringFD, regAddr, linux.IOUringRsrcRegister{Nr: 2, Flags: linux.IORING_RSRC_REGISTER_SPARSE, Data: 0x1000}, 32); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("FILES2(SPARSE+Data) err = %w, want EINVAL", err)
 		}
 
 		// Exceeding per-sandbox MaxFixedFiles (8) returns ENFILE.
-		if err := writeReg(linux.IOUringRsrcRegister{Nr: 9, Flags: linux.IORING_RSRC_REGISTER_SPARSE}); err != nil {
-			return err
-		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, 32); !linuxerr.Equals(linuxerr.ENFILE, err) {
-			return fmt.Errorf("FILES2(nr=9 > MaxFixedFiles=8) err = %v, want ENFILE", err)
+		if err := registerFiles2(task, ringFD, regAddr, linux.IOUringRsrcRegister{Nr: 9, Flags: linux.IORING_RSRC_REGISTER_SPARSE}, 32); !linuxerr.Equals(linuxerr.ENFILE, err) {
+			return fmt.Errorf("FILES2(nr=9 > MaxFixedFiles=8) err = %w, want ENFILE", err)
 		}
 
 		// Exceeding RLIMIT_NOFILE returns EMFILE.
@@ -280,11 +278,8 @@ func TestIOUringRegisterFiles2LimitsAndSparse(t *testing.T) {
 		}
 		defer func() { _, _ = task.Limits().Set(limits.NumberOfFiles, oldLim, true) }()
 
-		if err := writeReg(linux.IOUringRsrcRegister{Nr: 5, Flags: linux.IORING_RSRC_REGISTER_SPARSE}); err != nil {
-			return err
-		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, 32); !linuxerr.Equals(linuxerr.EMFILE, err) {
-			return fmt.Errorf("FILES2(nr=5 > RLIMIT_NOFILE=4) err = %v, want EMFILE", err)
+		if err := registerFiles2(task, ringFD, regAddr, linux.IOUringRsrcRegister{Nr: 5, Flags: linux.IORING_RSRC_REGISTER_SPARSE}, 32); !linuxerr.Equals(linuxerr.EMFILE, err) {
+			return fmt.Errorf("FILES2(nr=5 > RLIMIT_NOFILE=4) err = %w, want EMFILE", err)
 		}
 
 		// Empty slot (-1) with nonzero tag returns EINVAL.
@@ -296,18 +291,12 @@ func TestIOUringRegisterFiles2LimitsAndSparse(t *testing.T) {
 		if err := putUint64Slice(task, tagsAddr, []uint64{42}); err != nil {
 			return err
 		}
-		if err := writeReg(linux.IOUringRsrcRegister{Nr: 1, Data: uint64(fdsAddr), Tags: uint64(tagsAddr)}); err != nil {
-			return err
-		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, 32); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("FILES2(fd=-1, tag=42) err = %v, want EINVAL", err)
+		if err := registerFiles2(task, ringFD, regAddr, linux.IOUringRsrcRegister{Nr: 1, Data: uint64(fdsAddr), Tags: uint64(tagsAddr)}, 32); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("FILES2(fd=-1, tag=42) err = %w, want EINVAL", err)
 		}
 
 		// Valid sparse table of 4 slots succeeds.
-		if err := writeReg(linux.IOUringRsrcRegister{Nr: 4, Flags: linux.IORING_RSRC_REGISTER_SPARSE}); err != nil {
-			return err
-		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, 32); err != nil {
+		if err := registerFiles2(task, ringFD, regAddr, linux.IOUringRsrcRegister{Nr: 4, Flags: linux.IORING_RSRC_REGISTER_SPARSE}, 32); err != nil {
 			return fmt.Errorf("FILES2(SPARSE nr=4): %w", err)
 		}
 		return nil

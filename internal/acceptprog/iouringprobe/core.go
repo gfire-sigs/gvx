@@ -30,20 +30,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func init() {
-	registerSubtest("core", "setup-params", testSetupParams)
-	registerSubtest("core", "single-mmap", testSingleMMap)
-	registerSubtest("core", "nop", testNOP)
-	registerSubtest("core", "probe-exact", testProbeExact)
-	registerSubtest("core", "cq-overflow-nodrop", testCQOverflowNoDrop)
-	registerSubtest("core", "enter-timeout-etime", testEnterTimeoutETIME)
-	registerSubtest("core", "enter-sigmask-eintr", testEnterSigmaskEINTR)
-	registerSubtest("core", "eventfd", testEventFD)
-	registerSubtest("core", "eventfd-disabled", testEventFDDisabled)
-	registerSubtest("core", "no-sqarray", testNoSQArray)
-	registerSubtest("core", "sq-dropped", testSQDropped)
-	registerSubtest("core", "r-disabled-ebadfd", testRDisabledEBADFD)
-	registerSubtest("core", "submit-under-signal-storm", testSubmitUnderSignalStorm)
+var coreSubtests = []subtest{
+	{"setup-params", testSetupParams},
+	{"single-mmap", testSingleMMap},
+	{"nop", testNOP},
+	{"probe-exact", testProbeExact},
+	{"cq-overflow-nodrop", testCQOverflowNoDrop},
+	{"enter-timeout-etime", testEnterTimeoutETIME},
+	{"enter-sigmask-eintr", testEnterSigmaskEINTR},
+	{"eventfd", testEventFD},
+	{"eventfd-disabled", testEventFDDisabled},
+	{"no-sqarray", testNoSQArray},
+	{"sq-dropped", testSQDropped},
+	{"r-disabled-ebadfd", testRDisabledEBADFD},
+	{"submit-under-signal-storm", testSubmitUnderSignalStorm},
 }
 
 func testSetupParams() error {
@@ -53,7 +53,7 @@ func testSetupParams() error {
 		if errno == 0 {
 			_ = unix.Close(fd)
 		}
-		return fmt.Errorf("IOPOLL errno = %v, want EINVAL", errno)
+		return fmt.Errorf("IOPOLL errno = %w, want EINVAL", errno)
 	}
 
 	// Oversized entries without CLAMP must return EINVAL.
@@ -62,21 +62,21 @@ func testSetupParams() error {
 		if errno == 0 {
 			_ = unix.Close(fd)
 		}
-		return fmt.Errorf("oversized without CLAMP errno = %v, want EINVAL", errno)
+		return fmt.Errorf("oversized without CLAMP errno = %w, want EINVAL", errno)
 	}
 
 	// Oversized entries with CLAMP must succeed and clamp to ioRingMaxEntries.
 	clamped := ioUringParams{Flags: ioRingSetupClamp}
 	fdClamped, errno := rawSetup(ioRingMaxEntries*2, &clamped)
 	if errno != 0 {
-		return fmt.Errorf("oversized with CLAMP failed: %v", errno)
+		return fmt.Errorf("oversized with CLAMP failed: %w", errno)
 	}
 	_ = unix.Close(fdClamped)
 	if clamped.SQEntries != ioRingMaxEntries {
 		return fmt.Errorf("clamped SQEntries = %d, want %d", clamped.SQEntries, ioRingMaxEntries)
 	}
 
-	r, _, err := openRing(8, 0, 0)
+	r, err := openRing(8, 0, 0)
 	if err != nil {
 		return err
 	}
@@ -102,7 +102,7 @@ func testSingleMMap() error {
 	params := ioUringParams{}
 	fd, errno := rawSetup(4, &params)
 	if errno != 0 {
-		return fmt.Errorf("setup: %v", errno)
+		return fmt.Errorf("setup: %w", errno)
 	}
 	defer unix.Close(fd)
 
@@ -117,13 +117,13 @@ func testSingleMMap() error {
 		_ = unix.Munmap(mem)
 		return fmt.Errorf("MAP_PRIVATE succeeded, want EINVAL")
 	} else if err != unix.EINVAL {
-		return fmt.Errorf("MAP_PRIVATE err = %v, want EINVAL", err)
+		return fmt.Errorf("MAP_PRIVATE err = %w, want EINVAL", err)
 	}
 	if mem, err := unix.Mmap(fd, ioRingOffSQRing, ringSize, unix.PROT_READ|unix.PROT_EXEC, unix.MAP_SHARED); err == nil {
 		_ = unix.Munmap(mem)
 		return fmt.Errorf("PROT_EXEC succeeded, want EPERM")
 	} else if err != unix.EPERM {
-		return fmt.Errorf("PROT_EXEC err = %v, want EPERM", err)
+		return fmt.Errorf("PROT_EXEC err = %w, want EPERM", err)
 	}
 
 	ringMem, err := unix.Mmap(fd, ioRingOffSQRing, ringSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
@@ -142,7 +142,7 @@ func testSingleMMap() error {
 	r := &probeRing{fd: fd, params: params, sqMem: ringMem, cqMem: ringMem, sqesMem: sqesMem, singleMMap: true}
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 0x51a91e})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter = (%d, %v), want (1, 0)", n, errno)
+		return fmt.Errorf("enter = (%d, %w), want (1, 0)", n, errno)
 	}
 	if tail := r.cqTail(); tail != 1 {
 		return fmt.Errorf("cq.tail = %d, want 1", tail)
@@ -155,7 +155,7 @@ func testSingleMMap() error {
 }
 
 func testNOP() error {
-	r, _, err := openRing(8, 0, 0)
+	r, err := openRing(8, 0, 0)
 	if err != nil {
 		return err
 	}
@@ -166,7 +166,7 @@ func testNOP() error {
 		r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: uint64(0x1000 + i)})
 	}
 	if n, errno := r.enter(batch, batch, ioRingEnterGetEvents, nil, 0); errno != 0 || n != batch {
-		return fmt.Errorf("enter = (%d, %v), want (%d, 0)", n, errno, batch)
+		return fmt.Errorf("enter = (%d, %w), want (%d, 0)", n, errno, batch)
 	}
 	if r.sqHead() != batch || r.cqTail() != batch {
 		return fmt.Errorf("sq.head=%d cq.tail=%d, want %d", r.sqHead(), r.cqTail(), batch)
@@ -183,7 +183,7 @@ func testNOP() error {
 }
 
 func testProbeExact() error {
-	r, _, err := openRing(4, 0, 0)
+	r, err := openRing(4, 0, 0)
 	if err != nil {
 		return err
 	}
@@ -196,12 +196,12 @@ func testProbeExact() error {
 	// Nonzero user buffer must return EINVAL.
 	buf[4] = 1
 	if _, errno := r.register(ioRingRegisterProbe, unsafe.Pointer(&buf[0]), nrOps); errno != unix.EINVAL {
-		return fmt.Errorf("nonzero probe buffer errno = %v, want EINVAL", errno)
+		return fmt.Errorf("nonzero probe buffer errno = %w, want EINVAL", errno)
 	}
 	buf[4] = 0
 
 	if _, errno := r.register(ioRingRegisterProbe, unsafe.Pointer(&buf[0]), nrOps); errno != 0 {
-		return fmt.Errorf("REGISTER_PROBE failed: %v", errno)
+		return fmt.Errorf("REGISTER_PROBE failed: %w", errno)
 	}
 	hdr := (*ioUringProbeHeader)(unsafe.Pointer(&buf[0]))
 	if hdr.LastOp != ioRingOpPipe || hdr.OpsLen != ioRingOpLast {
@@ -284,7 +284,7 @@ func testProbeExact() error {
 }
 
 func testCQOverflowNoDrop() error {
-	r, _, err := openRing(4, ioRingSetupCQSize|ioRingSetupNoSQArray, 4)
+	r, err := openRing(4, ioRingSetupCQSize|ioRingSetupNoSQArray, 4)
 	if err != nil {
 		return err
 	}
@@ -294,7 +294,7 @@ func testCQOverflowNoDrop() error {
 	for i := range uint32(total) {
 		r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: uint64(500 + i)})
 		if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-			return fmt.Errorf("submit %d = (%d, %v), want (1, 0)", i, n, errno)
+			return fmt.Errorf("submit %d = (%d, %w), want (1, 0)", i, n, errno)
 		}
 	}
 
@@ -308,33 +308,14 @@ func testCQOverflowNoDrop() error {
 		return fmt.Errorf("cq.overflow = %d, want 0 under NODROP", r.cqOverflow())
 	}
 
-	var got []uint64
-	head := uint32(0)
-	for uint32(len(got)) < total {
-		tail := r.cqTail()
-		if head == tail {
-			if _, errno := r.enter(0, 0, 0, nil, 0); errno != 0 {
-				return fmt.Errorf("enter(0,0,0) flush failed: %v", errno)
-			}
-			tail = r.cqTail()
-			if head == tail {
-				return fmt.Errorf("flush made no progress at %d/%d CQEs", len(got), total)
-			}
-		}
-		for head != tail {
-			cqe := r.readCQE(head)
-			if cqe.Res != 0 {
-				return fmt.Errorf("cqe[%d].Res = %d, want 0", head, cqe.Res)
-			}
-			got = append(got, cqe.UserData)
-			head++
-		}
-		r.setCQHead(head)
+	got, err := drainOverflowedCQEs(r, total)
+	if err != nil {
+		return err
 	}
 
 	// One final enter(0, 0, 0) guarantees the flag clears once overflow empties.
 	if _, errno := r.enter(0, 0, 0, nil, 0); errno != 0 {
-		return fmt.Errorf("final flush failed: %v", errno)
+		return fmt.Errorf("final flush failed: %w", errno)
 	}
 	if r.sqFlags()&ioRingSQCQOverflow != 0 {
 		return fmt.Errorf("sq.flags after full drain = %#x, want overflow flag cleared", r.sqFlags())
@@ -347,8 +328,37 @@ func testCQOverflowNoDrop() error {
 	return nil
 }
 
+// drainOverflowedCQEs reads total CQEs from r, flushing the overflow list
+// with enter(0, 0, 0) whenever the CQ ring runs empty, and returns their
+// user data in order.
+func drainOverflowedCQEs(r *probeRing, total int) ([]uint64, error) {
+	var got []uint64
+	head := uint32(0)
+	for len(got) < total {
+		tail := r.cqTail()
+		if head == tail {
+			if _, errno := r.enter(0, 0, 0, nil, 0); errno != 0 {
+				return nil, fmt.Errorf("enter(0,0,0) flush failed: %w", errno)
+			}
+			tail = r.cqTail()
+			if head == tail {
+				return nil, fmt.Errorf("flush made no progress at %d/%d CQEs", len(got), total)
+			}
+		}
+		for ; head != tail; head++ {
+			cqe := r.readCQE(head)
+			if cqe.Res != 0 {
+				return nil, fmt.Errorf("cqe[%d].Res = %d, want 0", head, cqe.Res)
+			}
+			got = append(got, cqe.UserData)
+		}
+		r.setCQHead(head)
+	}
+	return got, nil
+}
+
 func testEnterTimeoutETIME() error {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -362,7 +372,7 @@ func testEnterTimeoutETIME() error {
 	_, errno := r.enter(0, 1, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
 	elapsed := time.Since(start)
 	if errno != unix.ETIME {
-		return fmt.Errorf("enter timeout errno = %v, want ETIME", errno)
+		return fmt.Errorf("enter timeout errno = %w, want ETIME", errno)
 	}
 	if elapsed < 10*time.Millisecond {
 		return fmt.Errorf("enter timeout returned too early (%v)", elapsed)
@@ -370,8 +380,16 @@ func testEnterTimeoutETIME() error {
 	return nil
 }
 
+// sigmaskWaitResult is what enterWithEmptySigmask observed.
+type sigmaskWaitResult struct {
+	n         int
+	errno     syscall.Errno
+	afterMask uint64
+	err       error
+}
+
 func testEnterSigmaskEINTR() error {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -381,56 +399,12 @@ func testEnterSigmaskEINTR() error {
 	signal.Notify(sigCh, syscall.SIGUSR1)
 	defer signal.Stop(sigCh)
 
-	type waitRes struct {
-		n         int
-		errno     syscall.Errno
-		afterMask uint64
-		err       error
-	}
-	resCh := make(chan waitRes, 1)
+	resCh := make(chan sigmaskWaitResult, 1)
 	tidCh := make(chan int, 1)
 	stopSend := make(chan struct{})
 	usr1Bit := uint64(1) << (uint64(syscall.SIGUSR1) - 1)
 
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		var origMask uint64
-		if _, _, e := syscall.RawSyscall6(
-			syscall.SYS_RT_SIGPROCMASK,
-			unix.SIG_BLOCK,
-			uintptr(unsafe.Pointer(&usr1Bit)),
-			uintptr(unsafe.Pointer(&origMask)),
-			8, 0, 0,
-		); e != 0 {
-			resCh <- waitRes{err: fmt.Errorf("block SIGUSR1: %v", e)}
-			return
-		}
-		defer syscall.RawSyscall6(
-			syscall.SYS_RT_SIGPROCMASK,
-			unix.SIG_SETMASK,
-			uintptr(unsafe.Pointer(&origMask)),
-			0, 8, 0, 0,
-		)
-
-		tidCh <- unix.Gettid()
-		var emptyMask uint64
-		n, errno := r.enter(0, 1, ioRingEnterGetEvents, unsafe.Pointer(&emptyMask), 8)
-
-		var afterMask uint64
-		if _, _, e := syscall.RawSyscall6(
-			syscall.SYS_RT_SIGPROCMASK,
-			unix.SIG_SETMASK,
-			0,
-			uintptr(unsafe.Pointer(&afterMask)),
-			8, 0, 0,
-		); e != 0 {
-			resCh <- waitRes{err: fmt.Errorf("read restored sigmask: %v", e)}
-			return
-		}
-		resCh <- waitRes{n: n, errno: errno, afterMask: afterMask}
-	}()
+	go func() { resCh <- enterWithEmptySigmask(r, usr1Bit, tidCh) }()
 
 	var tid int
 	select {
@@ -440,22 +414,9 @@ func testEnterSigmaskEINTR() error {
 	case <-time.After(5 * time.Second):
 		return fmt.Errorf("timed out waiting for waiter tid")
 	}
+	go sendSignalUntil(os.Getpid(), tid, syscall.SIGUSR1, stopSend)
 
-	pid := os.Getpid()
-	go func() {
-		ticker := time.NewTicker(2 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopSend:
-				return
-			case <-ticker.C:
-				_ = unix.Tgkill(pid, tid, syscall.SIGUSR1)
-			}
-		}
-	}()
-
-	var res waitRes
+	var res sigmaskWaitResult
 	select {
 	case res = <-resCh:
 		close(stopSend)
@@ -471,7 +432,7 @@ func testEnterSigmaskEINTR() error {
 		return res.err
 	}
 	if res.errno != unix.EINTR {
-		return fmt.Errorf("enter sigmask returned (n=%d, errno=%v), want EINTR", res.n, res.errno)
+		return fmt.Errorf("enter sigmask returned (n=%d, errno=%w), want EINTR", res.n, res.errno)
 	}
 	if res.afterMask&usr1Bit == 0 {
 		return fmt.Errorf("SIGUSR1 was not restored to blocked mask after enter (mask=%#x)", res.afterMask)
@@ -482,6 +443,62 @@ func testEnterSigmaskEINTR() error {
 		return fmt.Errorf("SIGUSR1 was not delivered during temporary sigmask")
 	}
 	return nil
+}
+
+// enterWithEmptySigmask blocks the signals in blockMask on its own OS thread,
+// sends the thread ID to tidCh, and waits in io_uring_enter with an empty
+// temporary signal mask. It reports the result and the mask after the call.
+func enterWithEmptySigmask(r *probeRing, blockMask uint64, tidCh chan<- int) sigmaskWaitResult {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var origMask uint64
+	if _, _, e := syscall.RawSyscall6(
+		syscall.SYS_RT_SIGPROCMASK,
+		unix.SIG_BLOCK,
+		uintptr(unsafe.Pointer(&blockMask)),
+		uintptr(unsafe.Pointer(&origMask)),
+		8, 0, 0,
+	); e != 0 {
+		return sigmaskWaitResult{err: fmt.Errorf("block SIGUSR1: %w", e)}
+	}
+	defer syscall.RawSyscall6(
+		syscall.SYS_RT_SIGPROCMASK,
+		unix.SIG_SETMASK,
+		uintptr(unsafe.Pointer(&origMask)),
+		0, 8, 0, 0,
+	)
+
+	tidCh <- unix.Gettid()
+	var emptyMask uint64
+	n, errno := r.enter(0, 1, ioRingEnterGetEvents, unsafe.Pointer(&emptyMask), 8)
+
+	var afterMask uint64
+	if _, _, e := syscall.RawSyscall6(
+		syscall.SYS_RT_SIGPROCMASK,
+		unix.SIG_SETMASK,
+		0,
+		uintptr(unsafe.Pointer(&afterMask)),
+		8, 0, 0,
+	); e != 0 {
+		return sigmaskWaitResult{err: fmt.Errorf("read restored sigmask: %w", e)}
+	}
+	return sigmaskWaitResult{n: n, errno: errno, afterMask: afterMask}
+}
+
+// sendSignalUntil sends sig to thread tid of process pid every 2 ms until
+// stop closes.
+func sendSignalUntil(pid, tid int, sig syscall.Signal, stop <-chan struct{}) {
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			_ = unix.Tgkill(pid, tid, sig)
+		}
+	}
 }
 
 func readEventFDCounter(fd int) (uint64, syscall.Errno) {
@@ -500,7 +517,7 @@ func readEventFDCounter(fd int) (uint64, syscall.Errno) {
 }
 
 func testEventFD() error {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -514,31 +531,31 @@ func testEventFD() error {
 
 	fdArg := int32(efd)
 	if _, errno := r.register(ioRingRegisterEventFD, unsafe.Pointer(&fdArg), 1); errno != 0 {
-		return fmt.Errorf("REGISTER_EVENTFD: %v", errno)
+		return fmt.Errorf("REGISTER_EVENTFD: %w", errno)
 	}
 
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 1})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter = (%d, %v), want (1, 0)", n, errno)
+		return fmt.Errorf("enter = (%d, %w), want (1, 0)", n, errno)
 	}
 	r.setCQHead(1)
 
 	v, errno := readEventFDCounter(efd)
 	if errno != 0 || v != 1 {
-		return fmt.Errorf("eventfd read = (%d, %v), want (1, 0)", v, errno)
+		return fmt.Errorf("eventfd read = (%d, %w), want (1, 0)", v, errno)
 	}
 
 	if _, errno := r.register(ioRingUnregisterEventFD, nil, 0); errno != 0 {
-		return fmt.Errorf("UNREGISTER_EVENTFD: %v", errno)
+		return fmt.Errorf("UNREGISTER_EVENTFD: %w", errno)
 	}
 	if _, errno := r.register(ioRingUnregisterEventFD, nil, 0); errno != unix.ENXIO {
-		return fmt.Errorf("second UNREGISTER_EVENTFD errno = %v, want ENXIO", errno)
+		return fmt.Errorf("second UNREGISTER_EVENTFD errno = %w, want ENXIO", errno)
 	}
 	return nil
 }
 
 func testEventFDDisabled() error {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -552,35 +569,35 @@ func testEventFDDisabled() error {
 
 	fdArg := int32(efd)
 	if _, errno := r.register(ioRingRegisterEventFD, unsafe.Pointer(&fdArg), 1); errno != 0 {
-		return fmt.Errorf("REGISTER_EVENTFD: %v", errno)
+		return fmt.Errorf("REGISTER_EVENTFD: %w", errno)
 	}
 
 	// Suppress eventfd signals via cq.flags.
 	r.setCQFlags(ioRingCQEventFDDisabled)
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 1})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter (disabled) = (%d, %v), want (1, 0)", n, errno)
+		return fmt.Errorf("enter (disabled) = (%d, %w), want (1, 0)", n, errno)
 	}
 	r.setCQHead(1)
 	if v, errno := readEventFDCounter(efd); errno != unix.EAGAIN {
-		return fmt.Errorf("eventfd while disabled = (%d, %v), want EAGAIN", v, errno)
+		return fmt.Errorf("eventfd while disabled = (%d, %w), want EAGAIN", v, errno)
 	}
 
 	// Clear the disable bit and confirm signaling resumes.
 	r.setCQFlags(0)
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 2})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter (re-enabled) = (%d, %v), want (1, 0)", n, errno)
+		return fmt.Errorf("enter (re-enabled) = (%d, %w), want (1, 0)", n, errno)
 	}
 	r.setCQHead(2)
 	if v, errno := readEventFDCounter(efd); errno != 0 || v != 1 {
-		return fmt.Errorf("eventfd after re-enable = (%d, %v), want (1, 0)", v, errno)
+		return fmt.Errorf("eventfd after re-enable = (%d, %w), want (1, 0)", v, errno)
 	}
 	return nil
 }
 
 func testNoSQArray() error {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -591,7 +608,7 @@ func testNoSQArray() error {
 	}
 	r.setSQTail(4)
 	if n, errno := r.enter(4, 4, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 4 {
-		return fmt.Errorf("enter = (%d, %v), want (4, 0)", n, errno)
+		return fmt.Errorf("enter = (%d, %w), want (4, 0)", n, errno)
 	}
 	for i := range uint32(4) {
 		cqe := r.readCQE(i)
@@ -603,7 +620,7 @@ func testNoSQArray() error {
 }
 
 func testSQDropped() error {
-	r, _, err := openRing(4, 0, 0)
+	r, err := openRing(4, 0, 0)
 	if err != nil {
 		return err
 	}
@@ -613,7 +630,7 @@ func testSQDropped() error {
 	r.setSQArray(0, r.params.SQEntries)
 	r.setSQTail(1)
 	if _, errno := r.enter(1, 0, 0, nil, 0); errno != 0 {
-		return fmt.Errorf("enter with bad sq.array index failed: %v", errno)
+		return fmt.Errorf("enter with bad sq.array index failed: %w", errno)
 	}
 	if dropped := r.sqDropped(); dropped != 1 {
 		return fmt.Errorf("sq.dropped = %d, want 1", dropped)
@@ -628,25 +645,25 @@ func testSQDropped() error {
 }
 
 func testRDisabledEBADFD() error {
-	r, _, err := openRing(4, ioRingSetupRDisabled|ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupRDisabled|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
 
 	if _, errno := r.enter(0, 0, 0, nil, 0); errno != unix.EBADFD {
-		return fmt.Errorf("enter on disabled ring errno = %v, want EBADFD", errno)
+		return fmt.Errorf("enter on disabled ring errno = %w, want EBADFD", errno)
 	}
 	if _, errno := r.register(ioRingRegisterEnableRings, nil, 0); errno != 0 {
-		return fmt.Errorf("first ENABLE_RINGS failed: %v", errno)
+		return fmt.Errorf("first ENABLE_RINGS failed: %w", errno)
 	}
 	if _, errno := r.register(ioRingRegisterEnableRings, nil, 0); errno != unix.EBADFD {
-		return fmt.Errorf("second ENABLE_RINGS errno = %v, want EBADFD", errno)
+		return fmt.Errorf("second ENABLE_RINGS errno = %w, want EBADFD", errno)
 	}
 
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 77})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter after ENABLE_RINGS = (%d, %v), want (1, 0)", n, errno)
+		return fmt.Errorf("enter after ENABLE_RINGS = (%d, %w), want (1, 0)", n, errno)
 	}
 	cqe := r.readCQE(0)
 	if cqe.UserData != 77 || cqe.Res != 0 {
@@ -659,7 +676,7 @@ func testSubmitUnderSignalStorm() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	r, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -700,7 +717,7 @@ func testSubmitUnderSignalStorm() error {
 		}
 		n, errno := r.enter(batchSize, batchSize, ioRingEnterGetEvents, nil, 0)
 		if errno != 0 || n != batchSize {
-			return fmt.Errorf("iter %d under SIGURG storm: enter = (%d, %v), want (%d, 0)", iter, n, errno, batchSize)
+			return fmt.Errorf("iter %d under SIGURG storm: enter = (%d, %w), want (%d, 0)", iter, n, errno, batchSize)
 		}
 		for j := range uint32(batchSize) {
 			cqe := r.readCQE(cqHead + j)

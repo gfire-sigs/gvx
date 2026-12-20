@@ -6,6 +6,5 @@
 # on any regression not listed here (as well as any listed case that starts
 # passing so this list shrinks monotonically).
 
-wave2/syscall-wiring Wave 2: io_uring_setup/enter/register syscall wiring not yet merged
 wave3/rw-ops Wave 3: READ/WRITE/READV/WRITEV/FSYNC/OPENAT/STATX/SOCKET data-path ops not yet registered
-wave3/zero-copy-buffers Wave 3: SEND_ZC/RECV_ZC and IOU_PBUF_RING_INC deferred past Wave 1
+wave3/zero-copy-buffers Wave 3: SEND_ZC deferred past Wave 1; RECV_ZC and IOU_PBUF_RING_INC are refused with EINVAL

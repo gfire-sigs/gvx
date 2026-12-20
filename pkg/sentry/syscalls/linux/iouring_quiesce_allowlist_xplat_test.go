@@ -24,6 +24,38 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
 
+// TestIOUringQuiesceTrackedRejectsLocalFiles verifies with real tmpfs and pipe
+// files that neither filesystem reports side effects, so a WRITE or FALLOCATE
+// on them is never soft-interrupted: tmpfs commits a fallocate range before it
+// checks for interruption, and a pipe write can be partial.
+func TestIOUringQuiesceTrackedRejectsLocalFiles(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-quiesce-tracked-local")
+	h.run(t, func(task *kernel.Task) error {
+		fd, err := openTmpfsFileFD(task, "/tracked.dat", linux.O_CREAT|linux.O_RDWR)
+		if err != nil {
+			return err
+		}
+		file := task.GetFile(fd)
+		if file == nil {
+			return fmt.Errorf("fd %d missing", fd)
+		}
+		defer file.DecRef(task)
+		if iouring.FileReportsSideEffects(file) {
+			return fmt.Errorf("tmpfs file reports side effects")
+		}
+		r, w, err := pipefs.NewConnectedPipeFDs(task, task.Kernel().PipeMount(), 0)
+		if err != nil {
+			return err
+		}
+		defer r.DecRef(task)
+		defer w.DecRef(task)
+		if iouring.FileReportsSideEffects(w) {
+			return fmt.Errorf("pipe reports side effects")
+		}
+		return nil
+	})
+}
+
 // ioUringQuiesceTrackedOps lists the opcodes allowed to declare
 // OpDesc.QuiesceTracked (Section 9.2): read and write bodies whose only
 // guest-visible change is through their file and its position. Every other
@@ -123,36 +155,4 @@ func TestIOUringQuiescePathRequeueAudit(t *testing.T) {
 			t.Errorf("opcode %d (%s) has no CheckpointRestartable predicate; O_CREAT and O_TRUNC opens must not be requeued", op, desc.Name)
 		}
 	}
-}
-
-// TestIOUringQuiesceTrackedRejectsLocalFiles verifies with real tmpfs and pipe
-// files that neither filesystem reports side effects, so a WRITE or FALLOCATE
-// on them is never soft-interrupted: tmpfs commits a fallocate range before it
-// checks for interruption, and a pipe write can be partial.
-func TestIOUringQuiesceTrackedRejectsLocalFiles(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-quiesce-tracked-local")
-	h.run(t, func(task *kernel.Task) error {
-		fd, err := openTmpfsFileFD(task, "/tracked.dat", linux.O_CREAT|linux.O_RDWR)
-		if err != nil {
-			return err
-		}
-		file := task.GetFile(fd)
-		if file == nil {
-			return fmt.Errorf("fd %d missing", fd)
-		}
-		defer file.DecRef(task)
-		if iouring.FileReportsSideEffects(file) {
-			return fmt.Errorf("tmpfs file reports side effects")
-		}
-		r, w, err := pipefs.NewConnectedPipeFDs(task, task.Kernel().PipeMount(), 0)
-		if err != nil {
-			return err
-		}
-		defer r.DecRef(task)
-		defer w.DecRef(task)
-		if iouring.FileReportsSideEffects(w) {
-			return fmt.Errorf("pipe reports side effects")
-		}
-		return nil
-	})
 }

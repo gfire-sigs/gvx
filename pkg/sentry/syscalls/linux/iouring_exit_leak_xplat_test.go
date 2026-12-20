@@ -22,12 +22,13 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
+
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
@@ -311,7 +312,7 @@ func TestIOUringUnreachableStandaloneTimeoutReleasesRingAndSlot(t *testing.T) {
 		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
 		}); err != nil || n != 1 {
-			return fmt.Errorf("enter = (%d, %v)", n, err)
+			return fmt.Errorf("enter = (%d, %w)", n, err)
 		}
 		return nil
 	})

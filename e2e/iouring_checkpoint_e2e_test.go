@@ -21,23 +21,17 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/internal/acceptprog"
 	"z.gfire.dev/gvx/pkg/gvx"
-)
 
-const (
-	ioUringFreshRestoreHelperEnv = "GVX_E2E_IOURING_FRESH_RESTORE_HELPER"
-	ioUringFreshRestoreDirEnv    = "GVX_E2E_IOURING_FRESH_RESTORE_DIR"
-	ioUringFreshRestoreCacheEnv  = "GVX_E2E_IOURING_FRESH_RESTORE_CACHE"
-	ioUringFreshRestorePlatEnv   = "GVX_E2E_IOURING_FRESH_RESTORE_PLAT"
+	"os/exec"
+	"sync"
 )
 
 func readBundleManifestVersion(t *testing.T, dir string) (int, bool) {
@@ -56,21 +50,25 @@ func readBundleManifestVersion(t *testing.T, dir string) (int, bool) {
 	return m.Version, m.IOUring
 }
 
-// runIOUringCheckpointRestoreScenario boots iouringprobe with mode, waits for
-// readyMarker, performs Checkpoint (with optional LeaveRunning check first),
-// restores into a new Sandbox (optionally with restoreLimits), sends CONTINUE,
-// and asserts verifyMarker + DONE.
-func runIOUringCheckpointRestoreScenario(
-	t *testing.T,
-	b gateBackend,
-	bin string,
-	mode string,
-	readyMarker string,
-	verifyMarker string,
-	alsoCheckLeaveRunning bool,
-	restoreLimits gvx.IOUringLimits,
-) {
+// ioUringCheckpointScenario names one iouringprobe checkpoint mode and the
+// markers that it prints before the checkpoint and after the restore.
+type ioUringCheckpointScenario struct {
+	mode         string
+	readyMarker  string
+	verifyMarker string
+	// alsoCheckLeaveRunning takes a LeaveRunning checkpoint first.
+	alsoCheckLeaveRunning bool
+	// restoreLimits configures the restored sandbox.
+	restoreLimits gvx.IOUringLimits
+}
+
+// runIOUringCheckpointRestoreScenario boots iouringprobe with sc.mode, waits
+// for sc.readyMarker, performs Checkpoint (with optional LeaveRunning check
+// first), restores into a new Sandbox with sc.restoreLimits, sends CONTINUE,
+// and asserts sc.verifyMarker + DONE.
+func runIOUringCheckpointRestoreScenario(t *testing.T, b gateBackend, bin string, sc ioUringCheckpointScenario) {
 	t.Helper()
+	mode, readyMarker, verifyMarker := sc.mode, sc.readyMarker, sc.verifyMarker
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -113,7 +111,7 @@ func runIOUringCheckpointRestoreScenario(
 
 	stdout1.waitForSubstring(t, readyMarker+"\n", 30*time.Second)
 
-	if alsoCheckLeaveRunning {
+	if sc.alsoCheckLeaveRunning {
 		if err := sb.Checkpoint(ctx, gvx.CheckpointOptions{LeaveRunning: true}); err != nil {
 			t.Fatalf("%s Checkpoint(LeaveRunning=true): %v", mode, err)
 		}
@@ -147,7 +145,7 @@ func runIOUringCheckpointRestoreScenario(
 		Platform:            b.plat,
 		NetworkMode:         gvx.NetModeNone,
 		OCICacheDir:         cacheDir,
-		IOUring:             gvx.IOUringConfig{Enabled: true, Limits: restoreLimits},
+		IOUring:             gvx.IOUringConfig{Enabled: true, Limits: sc.restoreLimits},
 		Stdin:               stdinR2,
 		Stdout:              stdout2,
 		Stderr:              stderr2,
@@ -198,11 +196,12 @@ func TestE2EIOUringCheckpointRestoreArmedAllClasses(t *testing.T) {
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireFixedAddressBackend(t, b)
-			runIOUringCheckpointRestoreScenario(
-				t, b, bin,
-				"checkpoint-armed", "READY:armed", "VERIFIED:armed",
-				true, gvx.IOUringLimits{},
-			)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-armed",
+				readyMarker:           "READY:armed",
+				verifyMarker:          "VERIFIED:armed",
+				alsoCheckLeaveRunning: true,
+			})
 		})
 	}
 }
@@ -212,11 +211,11 @@ func TestE2EIOUringCheckpointDeferTaskrunPendingLocalWork(t *testing.T) {
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireFixedAddressBackend(t, b)
-			runIOUringCheckpointRestoreScenario(
-				t, b, bin,
-				"checkpoint-defer-taskrun", "READY:defer-taskrun", "VERIFIED:defer-taskrun",
-				false, gvx.IOUringLimits{},
-			)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:         "checkpoint-defer-taskrun",
+				readyMarker:  "READY:defer-taskrun",
+				verifyMarker: "VERIFIED:defer-taskrun",
+			})
 		})
 	}
 }
@@ -226,11 +225,11 @@ func TestE2EIOUringCheckpointDeadSQPoll(t *testing.T) {
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireFixedAddressBackend(t, b)
-			runIOUringCheckpointRestoreScenario(
-				t, b, bin,
-				"checkpoint-dead-sqpoll", "READY:dead-sqpoll", "VERIFIED:dead-sqpoll",
-				false, gvx.IOUringLimits{},
-			)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:         "checkpoint-dead-sqpoll",
+				readyMarker:  "READY:dead-sqpoll",
+				verifyMarker: "VERIFIED:dead-sqpoll",
+			})
 		})
 	}
 }
@@ -240,11 +239,12 @@ func TestE2EIOUringCheckpointFIFOWorkerRequeue(t *testing.T) {
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireFixedAddressBackend(t, b)
-			runIOUringCheckpointRestoreScenario(
-				t, b, bin,
-				"checkpoint-fifo-worker", "READY:fifo-worker", "VERIFIED:fifo-worker",
-				true, gvx.IOUringLimits{},
-			)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-fifo-worker",
+				readyMarker:           "READY:fifo-worker",
+				verifyMarker:          "VERIFIED:fifo-worker",
+				alsoCheckLeaveRunning: true,
+			})
 		})
 	}
 }
@@ -262,11 +262,12 @@ func TestE2EIOUringCheckpointFIFOCreateWorker(t *testing.T) {
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireFixedAddressBackend(t, b)
-			runIOUringCheckpointRestoreScenario(
-				t, b, bin,
-				"checkpoint-fifo-create-worker", "READY:fifo-create-worker", "VERIFIED:fifo-create-worker",
-				true, gvx.IOUringLimits{},
-			)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-fifo-create-worker",
+				readyMarker:           "READY:fifo-create-worker",
+				verifyMarker:          "VERIFIED:fifo-create-worker",
+				alsoCheckLeaveRunning: true,
+			})
 		})
 	}
 }
@@ -276,11 +277,12 @@ func TestE2EIOUringCheckpointTighterRestoreLimits(t *testing.T) {
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireFixedAddressBackend(t, b)
-			runIOUringCheckpointRestoreScenario(
-				t, b, bin,
-				"checkpoint-two-rings", "READY:two-rings", "VERIFIED:two-rings",
-				false, gvx.IOUringLimits{MaxRings: 1},
-			)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:          "checkpoint-two-rings",
+				readyMarker:   "READY:two-rings",
+				verifyMarker:  "VERIFIED:two-rings",
+				restoreLimits: gvx.IOUringLimits{MaxRings: 1},
+			})
 		})
 	}
 }
@@ -430,11 +432,12 @@ func TestE2EIOUringCheckpointConcurrentSandboxes(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				runIOUringCheckpointRestoreScenario(
-					t, b, bin,
-					"checkpoint-armed", "READY:armed", "VERIFIED:armed",
-					true, gvx.IOUringLimits{},
-				)
+				runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+					mode:                  "checkpoint-armed",
+					readyMarker:           "READY:armed",
+					verifyMarker:          "VERIFIED:armed",
+					alsoCheckLeaveRunning: true,
+				})
 			}()
 
 			// Sandbox B: continuous io_uring core + sqpoll load in the same process.
@@ -468,3 +471,10 @@ type concurrentLoadError struct {
 func (e *concurrentLoadError) Error() string {
 	return "concurrent sandbox " + e.area + " failed:\n" + e.out
 }
+
+const (
+	ioUringFreshRestoreHelperEnv = "GVX_E2E_IOURING_FRESH_RESTORE_HELPER"
+	ioUringFreshRestoreDirEnv    = "GVX_E2E_IOURING_FRESH_RESTORE_DIR"
+	ioUringFreshRestoreCacheEnv  = "GVX_E2E_IOURING_FRESH_RESTORE_CACHE"
+	ioUringFreshRestorePlatEnv   = "GVX_E2E_IOURING_FRESH_RESTORE_PLAT"
+)

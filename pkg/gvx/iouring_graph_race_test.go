@@ -119,29 +119,34 @@ func TestIOUringExitSweepRacesPeerCancelLinkTimeout(t *testing.T) {
 		return err
 	})
 
+	// armChains submits chains POLL_ADD and LINK_TIMEOUT pairs.
+	armChains := func(task *kernel.Task) error {
+		for range chains {
+			if err := g.put(task, linux.IOUringSqe{
+				Opcode:   linux.IORING_OP_POLL_ADD,
+				Flags:    linux.IOSQE_IO_LINK,
+				Fd:       quietFD,
+				UserData: masterData,
+			}, linux.POLLIN); err != nil {
+				return err
+			}
+			if err := g.put(task, linux.IOUringSqe{
+				Opcode:          linux.IORING_OP_LINK_TIMEOUT,
+				Fd:              -1,
+				AddrOrSpliceOff: uint64(tsAddr),
+				Len:             1,
+				UserData:        ltData,
+			}, 0); err != nil {
+				return err
+			}
+		}
+		return g.enter(task, 2*chains, 0)
+	}
+
 	var stop atomic.Bool
 	cancelDone := h.runAsync(func(task *kernel.Task) error {
 		for round := 0; round < rounds && !stop.Load(); round++ {
-			for range chains {
-				if err := g.put(task, linux.IOUringSqe{
-					Opcode:   linux.IORING_OP_POLL_ADD,
-					Flags:    linux.IOSQE_IO_LINK,
-					Fd:       quietFD,
-					UserData: masterData,
-				}, linux.POLLIN); err != nil {
-					return err
-				}
-				if err := g.put(task, linux.IOUringSqe{
-					Opcode:          linux.IORING_OP_LINK_TIMEOUT,
-					Fd:              -1,
-					AddrOrSpliceOff: uint64(tsAddr),
-					Len:             1,
-					UserData:        ltData,
-				}, 0); err != nil {
-					return err
-				}
-			}
-			if err := g.enter(task, 2*chains, 0); err != nil {
+			if err := armChains(task); err != nil {
 				return err
 			}
 			if err := g.put(task, linux.IOUringSqe{

@@ -16,23 +16,24 @@ package gvx
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
-	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"time"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 )
 
 type hookRPCFSClient struct {
@@ -109,6 +110,21 @@ func mountHookRPCFS(t *testing.T, h *ckptTaskHarness, hostDir string, cli rpcfs.
 		mnt.DecRef(task)
 		return nil
 	})
+}
+
+// ckptRing locates a ring mapped into a task and tracks the SQ tail that the
+// task publishes.
+type ckptRing struct {
+	ringFD    int32
+	params    linux.IOUringParams
+	ringsAddr hostarch.Addr
+	sqesAddr  hostarch.Addr
+	sqTail    uint32
+}
+
+// q2SubmitRing submits sqe on r and advances r.sqTail.
+func q2SubmitRing(task *kernel.Task, r *ckptRing, sqe linux.IOUringSqe, opFlags uint32) error {
+	return q2SubmitOne(task, r.ringFD, r.params, r.ringsAddr, r.sqesAddr, &r.sqTail, sqe, opFlags)
 }
 
 func q2SubmitOne(task *kernel.Task, ringFD int32, params linux.IOUringParams, ringsAddr, sqesAddr hostarch.Addr, sqTail *uint32, sqe linux.IOUringSqe, opFlags uint32) error {

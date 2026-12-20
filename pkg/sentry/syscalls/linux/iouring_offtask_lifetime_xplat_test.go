@@ -43,7 +43,7 @@ func waitQuiesceOrDump(t *testing.T, k *kernel.Kernel, timeout time.Duration, fi
 	buf := make([]byte, 4<<20)
 	n := runtime.Stack(buf, true)
 	var out []string
-	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+	for g := range strings.SplitSeq(string(buf[:n]), "\n\n") {
 		if len(filter) == 0 {
 			out = append(out, g)
 			continue
@@ -86,51 +86,24 @@ func runSQPollHardlinkLastRef(
 		if err := putUserSQE(task, sqesAddr, 0, headSQE); err != nil {
 			return err
 		}
-		for i := uint32(1); i < chainLen; i++ {
-			sqe := linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(1000 + i)}
-			if i != chainLen-1 {
-				sqe.Flags = linux.IOSQE_IO_HARDLINK
-			}
-			if err := putUserSQE(task, sqesAddr, i, sqe); err != nil {
-				return err
-			}
+		if err := putHardlinkNOPs(task, sqesAddr, 1, chainLen); err != nil {
+			return err
 		}
 		sqesLen, _ := hostarch.Addr(uint64(params.SqEntries) * 64).RoundUp()
 		if err := task.MemoryManager().MUnmap(task, sqesAddr, uint64(sqesLen)); err != nil {
 			return fmt.Errorf("munmap sqes: %w", err)
 		}
-		ringsEnd := uint64(params.CqOff.Cqes) + uint64(params.CqEntries)*16
-		ringsLen, _ := hostarch.Addr(ringsEnd).RoundUp()
-
-		cqTailAddr := ringsAddr + hostarch.Addr(params.CqOff.Tail)
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), chainLen); err != nil {
 			return err
 		}
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			tail, err := sqPollGetUserU32(task, cqTailAddr)
-			if err != nil {
-				return err
-			}
-			if tail >= 1 {
-				break
-			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("no CQE from poller")
-			}
-			runtime.Gosched()
+		if err := waitFirstCQE(task, ringsAddr, params, "poller"); err != nil {
+			return err
 		}
 		if dropByExit {
 			// Task exits right after h.run returns, tearing down MM and FDTable.
 			return nil
 		}
-		if err := task.MemoryManager().MUnmap(task, ringsAddr, uint64(ringsLen)); err != nil {
-			return fmt.Errorf("munmap rings: %w", err)
-		}
-		if f := task.FDTable().Remove(task, ringFD); f != nil {
-			f.DecRef(task)
-		}
-		return nil
+		return dropRingRefs(task, ringFD, ringsAddr, params)
 	})
 	if dropByExit {
 		h.k.Kill(linux.WaitStatusExit(0))
@@ -147,6 +120,74 @@ func runSQPollHardlinkLastRef(
 		}
 	}
 	return waitQuiesceOrDump(t, h.k, 5*time.Second, "stopSQPoll", "sqPoll).run", "iouring.(*Ring).Release")
+}
+
+// putHardlinkNOPs writes NOP SQEs in slots [first, end) of sqesAddr. Every
+// NOP except the last carries IOSQE_IO_HARDLINK.
+func putHardlinkNOPs(task *kernel.Task, sqesAddr hostarch.Addr, first, end uint32) error {
+	for i := first; i < end; i++ {
+		sqe := linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(1000 + i)}
+		if i != end-1 {
+			sqe.Flags = linux.IOSQE_IO_HARDLINK
+		}
+		if err := putUserSQE(task, sqesAddr, i, sqe); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// submitHardlinkChain submits n SQEs: headSQE with headOpFlags, followed by
+// NOPs linked with IOSQE_IO_HARDLINK.
+func submitHardlinkChain(task *kernel.Task, r *taskRingCursor, n uint32, headSQE linux.IOUringSqe, headOpFlags uint32) error {
+	if err := putUserSQEWithOpFlags(task, r.sqesAddr, 0, headSQE, headOpFlags); err != nil {
+		return err
+	}
+	if err := putHardlinkNOPs(task, r.sqesAddr, 1, n); err != nil {
+		return err
+	}
+	if err := putUserU32(task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), n); err != nil {
+		return err
+	}
+	if rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(r.ringFD)}, {Value: uintptr(n)}, {Value: 0}, {Value: 0},
+	}); err != nil || rval != uintptr(n) {
+		return fmt.Errorf("enter(chain) = (%d, %w)", rval, err)
+	}
+	return nil
+}
+
+// waitFirstCQE polls the CQ tail of the ring at ringsAddr until one CQE is
+// visible. It fails after 5 seconds; source names the CQE producer.
+func waitFirstCQE(task *kernel.Task, ringsAddr hostarch.Addr, params linux.IOUringParams, source string) error {
+	cqTailAddr := ringsAddr + hostarch.Addr(params.CqOff.Tail)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tail, err := sqPollGetUserU32(task, cqTailAddr)
+		if err != nil {
+			return err
+		}
+		if tail >= 1 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("no CQE from %s", source)
+		}
+		runtime.Gosched()
+	}
+}
+
+// dropRingRefs unmaps the rings region at ringsAddr and closes ringFD.
+func dropRingRefs(task *kernel.Task, ringFD int32, ringsAddr hostarch.Addr, params linux.IOUringParams) error {
+	ringsEnd := uint64(params.CqOff.Cqes) + uint64(params.CqEntries)*16
+	ringsLen, _ := hostarch.Addr(ringsEnd).RoundUp()
+	if err := task.MemoryManager().MUnmap(task, ringsAddr, uint64(ringsLen)); err != nil {
+		return fmt.Errorf("munmap rings: %w", err)
+	}
+	if f := task.FDTable().Remove(task, ringFD); f != nil {
+		f.DecRef(task)
+	}
+	return nil
 }
 
 // TestIOUringSQPollInlineCompletionLastRefDoesNotDeadlock verifies that
@@ -229,26 +270,10 @@ func runWorkerTargetCancelLastRef(
 			defer cleanup()
 		}
 
+		ring := taskRingCursor{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
 		headSQE.Flags |= linux.IOSQE_IO_HARDLINK
-		if err := putUserSQEWithOpFlags(task, sqesAddr, 0, headSQE, headOpFlags); err != nil {
+		if err := submitHardlinkChain(task, &ring, chainLen-1, headSQE, headOpFlags); err != nil {
 			return err
-		}
-		for j := uint32(1); j < chainLen-1; j++ {
-			sqe := linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: uint64(1000 + j)}
-			if j != chainLen-2 {
-				sqe.Flags = linux.IOSQE_IO_HARDLINK
-			}
-			if err := putUserSQE(task, sqesAddr, j, sqe); err != nil {
-				return err
-			}
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), chainLen-1); err != nil {
-			return err
-		}
-		if rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: uintptr(chainLen - 1)}, {Value: 0}, {Value: 0},
-		}); err != nil || rval != uintptr(chainLen-1) {
-			return fmt.Errorf("enter(chain) = (%d, %v)", rval, err)
 		}
 
 		cancelSQE.Flags |= linux.IOSQE_ASYNC
@@ -258,42 +283,22 @@ func runWorkerTargetCancelLastRef(
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), chainLen); err != nil {
 			return err
 		}
-		sqesLen, _ := hostarch.Addr(uint64(params.SqEntries) * 64).RoundUp()
-		ringsEnd := uint64(params.CqOff.Cqes) + uint64(params.CqEntries)*16
-		ringsLen, _ := hostarch.Addr(ringsEnd).RoundUp()
 		if rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
 		}); err != nil || rval != 1 {
-			return fmt.Errorf("enter(cancel) = (%d, %v)", rval, err)
+			return fmt.Errorf("enter(cancel) = (%d, %w)", rval, err)
 		}
+		sqesLen, _ := hostarch.Addr(uint64(params.SqEntries) * 64).RoundUp()
 		if err := task.MemoryManager().MUnmap(task, sqesAddr, uint64(sqesLen)); err != nil {
 			return err
 		}
-		cqTailAddr := ringsAddr + hostarch.Addr(params.CqOff.Tail)
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			tail, err := sqPollGetUserU32(task, cqTailAddr)
-			if err != nil {
-				return err
-			}
-			if tail >= 1 {
-				break
-			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("no CQE from worker cancel")
-			}
-			runtime.Gosched()
+		if err := waitFirstCQE(task, ringsAddr, params, "worker cancel"); err != nil {
+			return err
 		}
 		if dropByExit {
 			return nil
 		}
-		if err := task.MemoryManager().MUnmap(task, ringsAddr, uint64(ringsLen)); err != nil {
-			return err
-		}
-		if f := task.FDTable().Remove(task, ringFD); f != nil {
-			f.DecRef(task)
-		}
-		return nil
+		return dropRingRefs(task, ringFD, ringsAddr, params)
 	})
 	if dropByExit {
 		h.k.Kill(linux.WaitStatusExit(0))

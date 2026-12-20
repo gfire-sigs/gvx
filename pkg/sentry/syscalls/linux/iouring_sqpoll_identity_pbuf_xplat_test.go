@@ -15,17 +15,18 @@
 package linux
 
 import (
-	"bytes"
 	"fmt"
 	"testing"
-	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
-	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+
+	"bytes"
+	"time"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -253,61 +254,8 @@ func TestIOUringSQPollRestrictionsAndRegisteredRingFD(t *testing.T) {
 			}
 		}()
 
-		// Allow only NOP (with optional IOSQE_IO_LINK), and allow only
-		// REGISTER_RING_FDS + REGISTER_ENABLE_RINGS as register ops.
-		entries := []linux.IOUringRestriction{
-			{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP},
-			{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_ALLOWED, OpOrFlags: linux.IOSQE_IO_LINK},
-			{Opcode: linux.IORING_RESTRICTION_REGISTER_OP, OpOrFlags: linux.IORING_REGISTER_RING_FDS},
-			{Opcode: linux.IORING_RESTRICTION_REGISTER_OP, OpOrFlags: linux.IORING_REGISTER_ENABLE_RINGS},
-		}
-		restAddr := h.scratch + 512
-		raw := make([]byte, len(entries)*16)
-		rem := raw
-		for i := range entries {
-			rem = entries[i].MarshalBytes(rem)
-		}
-		if _, err := task.CopyOutBytes(restAddr, raw); err != nil {
+		if err := installSQPollRestrictions(task, ringFD, h.scratch+512, h.scratch+768); err != nil {
 			return err
-		}
-		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: uintptr(linux.IORING_REGISTER_RESTRICTIONS)},
-			{Value: uintptr(restAddr)},
-			{Value: uintptr(len(entries))},
-		}); err != nil {
-			return fmt.Errorf("REGISTER_RESTRICTIONS: %w", err)
-		}
-		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: uintptr(linux.IORING_REGISTER_ENABLE_RINGS)},
-		}); err != nil {
-			return fmt.Errorf("REGISTER_ENABLE_RINGS: %w", err)
-		}
-
-		// Disallowed register op returns EACCES.
-		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: uintptr(linux.IORING_REGISTER_PERSONALITY)},
-		}); !linuxerr.Equals(linuxerr.EACCES, err) {
-			return fmt.Errorf("disallowed REGISTER_PERSONALITY err = %v, want EACCES", err)
-		}
-
-		// Register ringFD in slot 0 and wake/wait using IORING_ENTER_REGISTERED_RING.
-		updAddr := h.scratch + 768
-		var upd [16]byte
-		hostarch.ByteOrder.PutUint32(upd[0:4], 0)
-		hostarch.ByteOrder.PutUint64(upd[8:16], uint64(ringFD))
-		if _, err := task.CopyOutBytes(updAddr, upd[:]); err != nil {
-			return err
-		}
-		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)},
-			{Value: uintptr(linux.IORING_REGISTER_RING_FDS)},
-			{Value: uintptr(updAddr)},
-			{Value: 1},
-		}); err != nil {
-			return fmt.Errorf("REGISTER_RING_FDS: %w", err)
 		}
 
 		// SQE 0: allowed NOP returns 0.
@@ -340,7 +288,7 @@ func TestIOUringSQPollRestrictionsAndRegisteredRingFD(t *testing.T) {
 		}
 
 		seen := map[uint64]int32{}
-		for i := uint32(0); i < 3; i++ {
+		for i := range uint32(3) {
 			cqe, err := sqPollGetUserCQE(task, ringsAddr, params, i)
 			if err != nil {
 				return err
@@ -1051,4 +999,64 @@ func TestIOUringWaitPreservesRealSignalWithTaskWorkInterrupt(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// installSQPollRestrictions registers NOP-only restrictions on the R_DISABLED
+// ring ringFD, enables it, and registers it in registered ring slot 0.
+func installSQPollRestrictions(task *kernel.Task, ringFD int32, restAddr, updAddr hostarch.Addr) error {
+	// Allow only NOP (with optional IOSQE_IO_LINK), and allow only
+	// REGISTER_RING_FDS + REGISTER_ENABLE_RINGS as register ops.
+	entries := []linux.IOUringRestriction{
+		{Opcode: linux.IORING_RESTRICTION_SQE_OP, OpOrFlags: linux.IORING_OP_NOP},
+		{Opcode: linux.IORING_RESTRICTION_SQE_FLAGS_ALLOWED, OpOrFlags: linux.IOSQE_IO_LINK},
+		{Opcode: linux.IORING_RESTRICTION_REGISTER_OP, OpOrFlags: linux.IORING_REGISTER_RING_FDS},
+		{Opcode: linux.IORING_RESTRICTION_REGISTER_OP, OpOrFlags: linux.IORING_REGISTER_ENABLE_RINGS},
+	}
+	raw := make([]byte, len(entries)*16)
+	rem := raw
+	for i := range entries {
+		rem = entries[i].MarshalBytes(rem)
+	}
+	if _, err := task.CopyOutBytes(restAddr, raw); err != nil {
+		return err
+	}
+	if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+		{Value: uintptr(ringFD)},
+		{Value: uintptr(linux.IORING_REGISTER_RESTRICTIONS)},
+		{Value: uintptr(restAddr)},
+		{Value: uintptr(len(entries))},
+	}); err != nil {
+		return fmt.Errorf("REGISTER_RESTRICTIONS: %w", err)
+	}
+	if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+		{Value: uintptr(ringFD)},
+		{Value: uintptr(linux.IORING_REGISTER_ENABLE_RINGS)},
+	}); err != nil {
+		return fmt.Errorf("REGISTER_ENABLE_RINGS: %w", err)
+	}
+
+	// Disallowed register op returns EACCES.
+	if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+		{Value: uintptr(ringFD)},
+		{Value: uintptr(linux.IORING_REGISTER_PERSONALITY)},
+	}); !linuxerr.Equals(linuxerr.EACCES, err) {
+		return fmt.Errorf("disallowed REGISTER_PERSONALITY err = %w, want EACCES", err)
+	}
+
+	// Register ringFD in slot 0 and wake/wait using IORING_ENTER_REGISTERED_RING.
+	var upd [16]byte
+	hostarch.ByteOrder.PutUint32(upd[0:4], 0)
+	hostarch.ByteOrder.PutUint64(upd[8:16], uint64(ringFD))
+	if _, err := task.CopyOutBytes(updAddr, upd[:]); err != nil {
+		return err
+	}
+	if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+		{Value: uintptr(ringFD)},
+		{Value: uintptr(linux.IORING_REGISTER_RING_FDS)},
+		{Value: uintptr(updAddr)},
+		{Value: 1},
+	}); err != nil {
+		return fmt.Errorf("REGISTER_RING_FDS: %w", err)
+	}
+	return nil
 }

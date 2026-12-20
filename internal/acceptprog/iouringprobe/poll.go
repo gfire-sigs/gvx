@@ -52,16 +52,16 @@ const (
 	epollET        = 1 << 31
 )
 
-func init() {
-	registerSubtest("poll", "poll-oneshot", testPollOneshot)
-	registerSubtest("poll", "poll-multishot", testPollMultishot)
-	registerSubtest("poll", "poll-level", testPollLevel)
-	registerSubtest("poll", "poll-update", testPollUpdate)
-	registerSubtest("poll", "poll-remove", testPollRemove)
-	registerSubtest("poll", "poll-32bits", testPoll32Bits)
-	registerSubtest("poll", "poll-ring-fd-close", testPollRingFDClose)
-	registerSubtest("poll", "epoll-ctl", testEpollCtl)
-	registerSubtest("poll", "epoll-wait", testEpollWait)
+var pollSubtests = []subtest{
+	{"poll-oneshot", testPollOneshot},
+	{"poll-multishot", testPollMultishot},
+	{"poll-level", testPollLevel},
+	{"poll-update", testPollUpdate},
+	{"poll-remove", testPollRemove},
+	{"poll-32bits", testPoll32Bits},
+	{"poll-ring-fd-close", testPollRingFDClose},
+	{"epoll-ctl", testEpollCtl},
+	{"epoll-wait", testEpollWait},
 }
 
 func makeProbePipe() (int, int, error) {
@@ -73,7 +73,7 @@ func makeProbePipe() (int, int, error) {
 }
 
 func testPollOneshot() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -168,7 +168,7 @@ func testPollOneshot() error {
 }
 
 func testPollMultishot() error {
-	r, _, err := openRing(4, ioRingSetupCQSize|ioRingSetupNoSQArray, 4)
+	r, err := openRing(4, ioRingSetupCQSize|ioRingSetupNoSQArray, 4)
 	if err != nil {
 		return err
 	}
@@ -249,7 +249,7 @@ func testPollMultishot() error {
 }
 
 func testPollLevel() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -319,7 +319,7 @@ func testPollLevel() error {
 }
 
 func testPollUpdate() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -411,7 +411,7 @@ func testPollUpdate() error {
 }
 
 func testPollRemove() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -479,7 +479,7 @@ func testPollRemove() error {
 }
 
 func testPoll32Bits() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -547,13 +547,13 @@ func testPoll32Bits() error {
 }
 
 func testPollRingFDClose() error {
-	rA, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	rA, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
 	defer rA.Close()
 
-	rB, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	rB, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -604,11 +604,11 @@ func testPollRingFDClose() error {
 	rA.setCQHead(2)
 
 	// Mutual ring-on-ring polling closes cleanly without leaking or hanging.
-	rC, _, err := openRing(4, ioRingSetupNoSQArray, 8)
+	rC, err := openRing(4, ioRingSetupNoSQArray, 8)
 	if err != nil {
 		return err
 	}
-	rD, _, err := openRing(4, ioRingSetupNoSQArray, 8)
+	rD, err := openRing(4, ioRingSetupNoSQArray, 8)
 	if err != nil {
 		rC.Close()
 		return err
@@ -631,7 +631,7 @@ func testPollRingFDClose() error {
 }
 
 func testEpollCtl() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -710,7 +710,7 @@ func testEpollCtl() error {
 }
 
 func testEpollWait() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}

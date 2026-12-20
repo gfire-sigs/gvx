@@ -26,21 +26,14 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
-)
 
-// Tests in this file pin where the engine drops request references. A drop
-// on a task goroutine runs under that task, so a signal or Kernel.Pause ends
-// a blocking release. Every other drop runs on the sandbox lifecycle pool:
-// memory managers and descriptor tables on lanePin, files on laneDrop. A
-// lingering socket release therefore never delays another request's memory
-// manager or descriptor table, and never blocks a task goroutine that does
-// not own it.
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
+)
 
 // runAsync runs fn as task work on h.task and returns a channel that receives
 // fn's error when it returns. Unlike run, it does not wait.
@@ -223,13 +216,9 @@ func pauseMustReturnPromptly(t *testing.T, h *ckptTaskHarness, lc *lingerControl
 // lingeringPoll is a ring of h.task with a POLL_ADD parked on a lingering
 // file whose descriptor is closed, so the poll holds the last reference.
 type lingeringPoll struct {
-	ringFD    int32
-	params    linux.IOUringParams
-	ringsAddr hostarch.Addr
-	sqesAddr  hostarch.Addr
-	sqTail    uint32
-	file      *lingeringFD
-	lc        *lingerControl
+	ckptRing
+	file *lingeringFD
+	lc   *lingerControl
 }
 
 func setupLingeringPoll(t *testing.T, h *ckptTaskHarness, userData uint64) *lingeringPoll {
@@ -246,7 +235,7 @@ func setupLingeringPoll(t *testing.T, h *ckptTaskHarness, userData uint64) *ling
 		if err != nil {
 			return err
 		}
-		if err := q2SubmitOne(task, lp.ringFD, lp.params, lp.ringsAddr, lp.sqesAddr, &lp.sqTail, linux.IOUringSqe{
+		if err := q2SubmitRing(task, &lp.ckptRing, linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_POLL_ADD,
 			Fd:       sockFD,
 			UserData: userData,
@@ -270,7 +259,7 @@ func TestIOUringAsyncCancelLingeringReleaseIsInterruptible(t *testing.T) {
 	h := bootCkptIOUringKernel(t, "iouring-cancel-linger")
 	lp := setupLingeringPoll(t, h, 0x7801)
 	cancelDone := h.runAsync(func(task *kernel.Task) error {
-		return q2SubmitOne(task, lp.ringFD, lp.params, lp.ringsAddr, lp.sqesAddr, &lp.sqTail, linux.IOUringSqe{
+		return q2SubmitRing(task, &lp.ckptRing, linux.IOUringSqe{
 			Opcode:          linux.IORING_OP_ASYNC_CANCEL,
 			AddrOrSpliceOff: 0x7801,
 			UserData:        0x7802,
@@ -370,14 +359,15 @@ func TestIOUringLinkedAsyncCancelOnPeerSyncCancelDoesNotBlockPause(t *testing.T)
 		if err != nil {
 			return err
 		}
-		var sqTail uint32
-		if err := q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, linux.IOUringSqe{
+		ring := ckptRing{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
+		if err := q2SubmitRing(task, &ring, linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_POLL_ADD,
 			Fd:       sockFD,
 			UserData: p2Data,
 		}, linux.POLLIN); err != nil {
 			return err
 		}
+		sqTail := ring.sqTail
 		// P2 now holds the last socket reference.
 		if _, err := ckptInvokeSyscall(task, ckptSysClose, arch.SyscallArguments{{Value: uintptr(sockFD)}}); err != nil {
 			return fmt.Errorf("close(socket): %w", err)
@@ -406,7 +396,7 @@ func TestIOUringLinkedAsyncCancelOnPeerSyncCancelDoesNotBlockPause(t *testing.T)
 		}
 		n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{{Value: uintptr(ringFD)}, {Value: 2}})
 		if err != nil || n != 2 {
-			return fmt.Errorf("io_uring_enter(POLL_ADD -> ASYNC_CANCEL) = (%d, %v), want 2", n, err)
+			return fmt.Errorf("io_uring_enter(POLL_ADD -> ASYNC_CANCEL) = (%d, %w), want 2", n, err)
 		}
 		if st := iouring.SandboxStats(h.k); st.Inflight != 3 {
 			return fmt.Errorf("stats after submission = %+v, want P2, P1, and its linked cancel inflight", st)
@@ -439,7 +429,7 @@ func TestIOUringLinkedAsyncCancelOnPeerSyncCancelDoesNotBlockPause(t *testing.T)
 			{Value: uintptr(peerRingFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(argAddr)}, {Value: 1},
 		})
 		if err != nil || n != 0 {
-			return fmt.Errorf("IORING_REGISTER_SYNC_CANCEL(P1) = (%d, %v), want (0, nil)", n, err)
+			return fmt.Errorf("IORING_REGISTER_SYNC_CANCEL(P1) = (%d, %w), want (0, nil)", n, err)
 		}
 		return nil
 	})

@@ -123,7 +123,7 @@ func TestIOUringSQPollPeerEnterRacesPollerStop(t *testing.T) {
 			{Value: uintptr(peerFD)}, {Value: 0}, {Value: 0}, {Value: linux.IORING_ENTER_SQ_WAKEUP},
 		})
 		if !linuxerr.Equals(linuxerr.EOWNERDEAD, err) {
-			return fmt.Errorf("io_uring_enter after creator exit = %v, want EOWNERDEAD", err)
+			return fmt.Errorf("io_uring_enter after creator exit = %w, want EOWNERDEAD", err)
 		}
 		return nil
 	})

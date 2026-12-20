@@ -64,6 +64,16 @@ func ioUringSetupXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments) (u
 	return uintptr(fd), nil, nil
 }
 
+// ioUringEnterArgs holds the decoded arguments of io_uring_enter(2).
+type ioUringEnterArgs struct {
+	fd          int32
+	toSubmit    uint32
+	minComplete uint32
+	flags       uint32
+	argp        hostarch.Addr
+	argsz       uint64
+}
+
 // ioUringEnterXplat implements Linux syscall io_uring_enter(2) using
 // pkg/sentry/iouring.
 func ioUringEnterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
@@ -71,31 +81,21 @@ func ioUringEnterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments) (u
 		return 0, nil, linuxerr.ENOSYS
 	}
 
-	fd := args[0].Int()
-	toSubmit := args[1].Uint()
-	minComplete := args[2].Uint()
-	flags := args[3].Uint()
-	argp := args[4].Pointer()
-	argsz := args[5].Uint64()
-
-	if flags&^supportedIOUringEnterFlags != 0 {
+	a := ioUringEnterArgs{
+		fd:          args[0].Int(),
+		toSubmit:    args[1].Uint(),
+		minComplete: args[2].Uint(),
+		flags:       args[3].Uint(),
+		argp:        args[4].Pointer(),
+		argsz:       args[5].Uint64(),
+	}
+	if a.flags&^supportedIOUringEnterFlags != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	var (
-		file *vfs.FileDescription
-		err  error
-	)
-	if flags&linux.IORING_ENTER_REGISTERED_RING != 0 {
-		file, err = iouring.LookupRegisteredRing(t, fd)
-		if err != nil {
-			return 0, nil, err
-		}
-	} else {
-		file = t.GetFile(fd)
-		if file == nil {
-			return 0, nil, linuxerr.EBADF
-		}
+	file, err := ioUringEnterFile(t, a.fd, a.flags)
+	if err != nil {
+		return 0, nil, err
 	}
 	defer file.DecRef(t)
 
@@ -107,59 +107,80 @@ func ioUringEnterXplat(t *kernel.Task, _ uintptr, args arch.SyscallArguments) (u
 		return 0, nil, linuxerr.EBADFD
 	}
 
-	var submitted int
+	submitted, short, err := ioUringEnterSubmit(t, ring, a.toSubmit, a.flags)
+	if err != nil {
+		return 0, nil, err
+	}
+	if short || a.flags&linux.IORING_ENTER_GETEVENTS == 0 {
+		return uintptr(submitted), nil, nil
+	}
+	return ioUringEnterWait(t, ring, submitted, a)
+}
+
+// ioUringEnterFile returns a reference to the ring file that fd names. With
+// IORING_ENTER_REGISTERED_RING, fd indexes the task's registered ring table.
+func ioUringEnterFile(t *kernel.Task, fd int32, flags uint32) (*vfs.FileDescription, error) {
+	if flags&linux.IORING_ENTER_REGISTERED_RING != 0 {
+		return iouring.LookupRegisteredRing(t, fd)
+	}
+	file := t.GetFile(fd)
+	if file == nil {
+		return nil, linuxerr.EBADF
+	}
+	return file, nil
+}
+
+// ioUringEnterSubmit submits up to toSubmit SQEs, or flushes overflowed CQEs
+// when toSubmit is zero. short reports a short submission; as in Linux
+// io_uring_enter, the caller then returns without the completion wait.
+func ioUringEnterSubmit(t *kernel.Task, ring *iouring.Ring, toSubmit, flags uint32) (submitted int, short bool, err error) {
 	if ring.IsSQPoll() {
 		n, err := ring.EnterSQPoll(t, toSubmit, flags)
-		if err != nil {
-			return 0, nil, err
-		}
-		submitted = n
-	} else if toSubmit > 0 {
-		n, err := ring.Submit(t, toSubmit)
-		if err != nil && n == 0 {
-			return 0, nil, err
-		}
-		submitted = n
-		// Match Linux io_uring_enter: a short submission returns at once
-		// without entering the completion wait.
-		if uint32(submitted) != toSubmit {
-			return uintptr(submitted), nil, nil
-		}
-	} else {
-		ring.FlushOverflow(t)
+		return n, false, err
 	}
+	if toSubmit == 0 {
+		ring.FlushOverflow(t)
+		return 0, false, nil
+	}
+	n, err := ring.Submit(t, toSubmit)
+	if err != nil && n == 0 {
+		return 0, false, err
+	}
+	return n, uint32(n) != toSubmit, nil
+}
 
-	if flags&linux.IORING_ENTER_GETEVENTS != 0 {
-		waitSpec := iouring.WaitSpec{
-			MinComplete: minComplete,
-		}
-		var parseErr error
-		if flags&linux.IORING_ENTER_EXT_ARG != 0 {
-			parseErr = parseIOUringExtArg(t, ring, argp, argsz, &waitSpec)
-		} else if argp != 0 {
-			parseErr = setIOUringTempSignalSet(t, argp, uint(argsz), &waitSpec)
-		}
-		if parseErr != nil {
-			if submitted > 0 {
-				return uintptr(submitted), nil, nil
-			}
-			return 0, nil, parseErr
-		}
-
-		waitErr := ring.Wait(t, waitSpec)
+// ioUringEnterWait parses the wait argument and waits for a.minComplete
+// CQEs. A call that submitted SQEs returns the submitted count and drops wait
+// errors, as Linux io_uring_enter does.
+func ioUringEnterWait(t *kernel.Task, ring *iouring.Ring, submitted int, a ioUringEnterArgs) (uintptr, *kernel.SyscallControl, error) {
+	waitSpec := iouring.WaitSpec{
+		MinComplete: a.minComplete,
+	}
+	var parseErr error
+	if a.flags&linux.IORING_ENTER_EXT_ARG != 0 {
+		parseErr = parseIOUringExtArg(t, ring, a.argp, a.argsz, &waitSpec)
+	} else if a.argp != 0 {
+		parseErr = setIOUringTempSignalSet(t, a.argp, uint(a.argsz), &waitSpec)
+	}
+	if parseErr != nil {
 		if submitted > 0 {
 			return uintptr(submitted), nil, nil
 		}
-		if waitErr == linuxerr.ErrInterrupted {
-			ring.SetWaitRestartBlock(t, waitSpec)
-			return 0, nil, linuxerr.ERESTART_RESTARTBLOCK
-		}
-		if waitErr != nil {
-			return 0, nil, waitErr
-		}
+		return 0, nil, parseErr
 	}
 
-	return uintptr(submitted), nil, nil
+	waitErr := ring.Wait(t, waitSpec)
+	if submitted > 0 {
+		return uintptr(submitted), nil, nil
+	}
+	if waitErr == linuxerr.ErrInterrupted {
+		ring.SetWaitRestartBlock(t, waitSpec)
+		return 0, nil, linuxerr.ERESTART_RESTARTBLOCK
+	}
+	if waitErr != nil {
+		return 0, nil, waitErr
+	}
+	return 0, nil, nil
 }
 
 func setIOUringTempSignalSet(t *kernel.Task, maskAddr hostarch.Addr, maskSize uint, waitSpec *iouring.WaitSpec) error {
@@ -196,7 +217,7 @@ func parseIOUringExtArg(t *kernel.Task, ring *iouring.Ring, argp hostarch.Addr, 
 			return linuxerr.EINVAL
 		}
 		waitSpec.HasDeadline = true
-		waitSpec.Deadline = ring.Clock().Now().Add(ts.ToDuration())
+		waitSpec.Deadline = ring.Clock().Now().Add(iouring.SafeTimespecDuration(ts))
 	}
 	if extArg.Sigmask != 0 {
 		if err := setIOUringTempSignalSet(t, hostarch.Addr(extArg.Sigmask), uint(extArg.SigmaskSz), waitSpec); err != nil {

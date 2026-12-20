@@ -160,29 +160,7 @@ func TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds(t *testing.T) {
 	}()
 	stdout.waitForSubstring(t, "before-fail\n", 15*time.Second)
 
-	// 1. Inject a Kernel.SaveTo serialization failure and verify pause counts
-	// return to zero (guest stays live) and io_uring rolls back cleanly.
-	saveToInjected := errors.New("injected io_uring SaveTo failure")
-	sb.ckptFiles.stateWriterOverride = failingStateWriter{err: saveToInjected}
-	if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: true}); !errors.Is(err, saveToInjected) || !strings.Contains(err.Error(), "save kernel state") {
-		t.Fatalf("SaveTo-failure Checkpoint error = %v, want SaveTo error wrapping %v", err, saveToInjected)
-	}
-	sb.ckptFiles.stateWriterOverride = nil
-	if sb.userPaused {
-		t.Fatalf("sandbox remained userPaused after SaveTo rollback")
-	}
-	go func() {
-		_, _ = io.WriteString(stdinW, "after-saveto-fail\n")
-	}()
-	stdout.waitForSubstring(t, "after-saveto-fail\n", 15*time.Second)
-
-	// 2. Inject a post-save failure and verify clean rollback.
-	injected := errors.New("injected io_uring post-save failure")
-	sb.ckptFiles.afterSave = func() error { return injected }
-	if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: true}); !errors.Is(err, injected) {
-		t.Fatalf("post-save Checkpoint error = %v, want %v", err, injected)
-	}
-	sb.ckptFiles.afterSave = nil
+	injectIOUringCheckpointFailures(t, sb, stdinW, stdout)
 
 	// 3. Subsequent checkpoint must succeed and write manifest version 4.
 	if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: true}); err != nil {
@@ -215,57 +193,7 @@ func TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds(t *testing.T) {
 		t.Fatalf("Close original sandbox: %v", err)
 	}
 
-	// Restoring with IOUring disabled must fail preflight with ErrInvalidConfig.
-	badCfg := newCheckpointTestConfig(t, cacheDir)
-	badCfg.NetworkMode = NetModeNone
-	badCfg.IOUring = IOUringConfig{Enabled: false}
-	if badSB, err := Restore(context.Background(), badCfg, RestoreOptions{Dir: ckptDir}); !errors.Is(err, ErrInvalidConfig) {
-		if badSB != nil {
-			_ = badSB.Close()
-		}
-		t.Fatalf("Restore(IOUring=false on v4 bundle) = %v, want ErrInvalidConfig", err)
-	}
-
-	// Restoring with IOUring enabled must succeed and finish cleanly.
-	rStdinR, rStdinW := net.Pipe()
-	defer rStdinR.Close()
-	defer rStdinW.Close()
-	rStdout := newNotifyBuffer()
-	var rStderr syncBuffer
-
-	rCfg := newCheckpointTestConfig(t, cacheDir)
-	rCfg.NetworkMode = NetModeNone
-	rCfg.IOUring = IOUringConfig{Enabled: true}
-	rCfg.Stdin = rStdinR
-	rCfg.Stdout = rStdout
-	rCfg.Stderr = &rStderr
-
-	rsb, err := Restore(context.Background(), rCfg, RestoreOptions{Dir: ckptDir})
-	if err != nil {
-		t.Fatalf("Restore(IOUring=true): %v", err)
-	}
-	defer rsb.Close()
-
-	rCh := make(chan runResult, 1)
-	go func() {
-		code, rErr := rsb.Run(context.Background())
-		rCh <- runResult{code, rErr}
-	}()
-	go func() {
-		_, _ = io.WriteString(rStdinW, "restored-ok\n")
-		_ = rStdinW.Close()
-	}()
-	select {
-	case res := <-rCh:
-		if res.err != nil || res.code != 0 {
-			t.Fatalf("restored Run = (%d, %v); stderr=%q", res.code, res.err, rStderr.String())
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatalf("restored guest hung")
-	}
-	if got := rStdout.String(); got != "restored-ok\n" {
-		t.Fatalf("restored stdout = %q, want %q", got, "restored-ok\n")
-	}
+	verifyIOUringBundleRestores(t, cacheDir, ckptDir)
 }
 
 // TestRestoreV1BundleIOUringDisabled covers Required Test 9 and C-7: a v1
@@ -444,5 +372,96 @@ func TestRejectPreM13CommittedFixtureBundle(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "saved by a binary with different types (fingerprint ") {
 		t.Fatalf("Restore(pre-M13 7ffda0ee fixture, IOUring=false) = %v, want explicit schemaFingerprint mismatch error", err)
+	}
+}
+
+// injectIOUringCheckpointFailures fails one checkpoint in Kernel.SaveTo and
+// one after the save. It verifies that each failure rolls back and leaves the
+// guest running.
+func injectIOUringCheckpointFailures(t *testing.T, sb *Sandbox, stdinW io.Writer, stdout *notifyBuffer) {
+	t.Helper()
+	// 1. Inject a Kernel.SaveTo serialization failure and verify pause counts
+	// return to zero (guest stays live) and io_uring rolls back cleanly.
+	saveToInjected := errors.New("injected io_uring SaveTo failure")
+	sb.ckptFiles.stateWriterOverride = failingStateWriter{err: saveToInjected}
+	if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: true}); !errors.Is(err, saveToInjected) || !strings.Contains(err.Error(), "save kernel state") {
+		t.Fatalf("SaveTo-failure Checkpoint error = %v, want SaveTo error wrapping %v", err, saveToInjected)
+	}
+	sb.ckptFiles.stateWriterOverride = nil
+	if sb.userPaused {
+		t.Fatalf("sandbox remained userPaused after SaveTo rollback")
+	}
+	go func() {
+		_, _ = io.WriteString(stdinW, "after-saveto-fail\n")
+	}()
+	stdout.waitForSubstring(t, "after-saveto-fail\n", 15*time.Second)
+
+	// 2. Inject a post-save failure and verify clean rollback.
+	injected := errors.New("injected io_uring post-save failure")
+	sb.ckptFiles.afterSave = func() error { return injected }
+	if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: true}); !errors.Is(err, injected) {
+		t.Fatalf("post-save Checkpoint error = %v, want %v", err, injected)
+	}
+	sb.ckptFiles.afterSave = nil
+}
+
+// verifyIOUringBundleRestores verifies that the io_uring bundle in ckptDir
+// refuses a restore with io_uring disabled and restores with it enabled.
+func verifyIOUringBundleRestores(t *testing.T, cacheDir, ckptDir string) {
+	t.Helper()
+	type runResult struct {
+		code int
+		err  error
+	}
+	// Restoring with IOUring disabled must fail preflight with ErrInvalidConfig.
+	badCfg := newCheckpointTestConfig(t, cacheDir)
+	badCfg.NetworkMode = NetModeNone
+	badCfg.IOUring = IOUringConfig{Enabled: false}
+	if badSB, err := Restore(context.Background(), badCfg, RestoreOptions{Dir: ckptDir}); !errors.Is(err, ErrInvalidConfig) {
+		if badSB != nil {
+			_ = badSB.Close()
+		}
+		t.Fatalf("Restore(IOUring=false on v4 bundle) = %v, want ErrInvalidConfig", err)
+	}
+
+	// Restoring with IOUring enabled must succeed and finish cleanly.
+	rStdinR, rStdinW := net.Pipe()
+	defer rStdinR.Close()
+	defer rStdinW.Close()
+	rStdout := newNotifyBuffer()
+	var rStderr syncBuffer
+
+	rCfg := newCheckpointTestConfig(t, cacheDir)
+	rCfg.NetworkMode = NetModeNone
+	rCfg.IOUring = IOUringConfig{Enabled: true}
+	rCfg.Stdin = rStdinR
+	rCfg.Stdout = rStdout
+	rCfg.Stderr = &rStderr
+
+	rsb, err := Restore(context.Background(), rCfg, RestoreOptions{Dir: ckptDir})
+	if err != nil {
+		t.Fatalf("Restore(IOUring=true): %v", err)
+	}
+	defer rsb.Close()
+
+	rCh := make(chan runResult, 1)
+	go func() {
+		code, rErr := rsb.Run(context.Background())
+		rCh <- runResult{code, rErr}
+	}()
+	go func() {
+		_, _ = io.WriteString(rStdinW, "restored-ok\n")
+		_ = rStdinW.Close()
+	}()
+	select {
+	case res := <-rCh:
+		if res.err != nil || res.code != 0 {
+			t.Fatalf("restored Run = (%d, %v); stderr=%q", res.code, res.err, rStderr.String())
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("restored guest hung")
+	}
+	if got := rStdout.String(); got != "restored-ok\n" {
+		t.Fatalf("restored stdout = %q, want %q", got, "restored-ok\n")
 	}
 }

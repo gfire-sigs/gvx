@@ -18,17 +18,20 @@ package main
 
 import (
 	"bufio"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
-	"sync/atomic"
-	"syscall"
+	"strings"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"encoding/binary"
+	"sync/atomic"
+	"syscall"
+	"unsafe"
 )
 
 func waitContinueLine() error {
@@ -36,7 +39,7 @@ func waitContinueLine() error {
 	go func() {
 		sc := bufio.NewScanner(os.Stdin)
 		if sc.Scan() {
-			lineCh <- sc.Text()
+			lineCh <- strings.TrimSpace(sc.Text())
 		} else {
 			lineCh <- ""
 		}
@@ -67,14 +70,14 @@ func runCheckpointArmed() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	r, _, err := openRing(64, ioRingSetupNoSQArray, 128)
+	r, err := openRing(64, ioRingSetupNoSQArray, 128)
 	if err != nil {
 		return fmt.Errorf("open main ring: %w", err)
 	}
 	defer r.Close()
 
 	// Secondary ring for io_uring_enter(GETEVENTS) waitRestartBlock test.
-	rWait, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	rWait, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return fmt.Errorf("open wait ring: %w", err)
 	}
@@ -456,7 +459,7 @@ func runCheckpointDeferTaskrun() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	r, _, err := openRing(8, ioRingSetupSingleIssuer|ioRingSetupDeferTaskrun|ioRingSetupTaskrunFlag|ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupSingleIssuer|ioRingSetupDeferTaskrun|ioRingSetupTaskrunFlag|ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return fmt.Errorf("open DEFER_TASKRUN ring: %w", err)
 	}
@@ -469,60 +472,26 @@ func runCheckpointDeferTaskrun() error {
 	defer unix.Close(p[0])
 	defer unix.Close(p[1])
 
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpPollAdd,
-		FD:       int32(p[0]),
-		OpFlags:  pollIn,
-		UserData: 301,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("submit POLL_ADD = (%d, %v)", n, errno)
-	}
-	// Make pipe readable without calling GETEVENTS so deferred work queues
-	// locally and sets IORING_SQ_TASKRUN.
-	if _, err := unix.Write(p[1], []byte("W")); err != nil {
-		return fmt.Errorf("write pipe: %w", err)
-	}
-	if r.sqFlags()&ioRingSQTaskrun == 0 {
-		return fmt.Errorf("IORING_SQ_TASKRUN not set before checkpoint (flags=%#x)", r.sqFlags())
-	}
-	if r.cqTail() != 0 {
-		return fmt.Errorf("cqTail before GETEVENTS = %d, want 0", r.cqTail())
+	if err := queueDeferredPoll(r, p[0], p[1]); err != nil {
+		return err
 	}
 
 	fmt.Println("READY:defer-taskrun")
 	if err := waitContinueLine(); err != nil {
 		return err
 	}
-
-	// After restore, IORING_SQ_TASKRUN must still be set until GETEVENTS runs.
-	if r.sqFlags()&ioRingSQTaskrun == 0 {
-		return fmt.Errorf("IORING_SQ_TASKRUN cleared across restore (flags=%#x)", r.sqFlags())
+	if err := drainDeferredPoll(r); err != nil {
+		return err
 	}
-	if _, errno := r.enter(0, 1, ioRingEnterGetEvents, nil, 0); errno != 0 {
-		return fmt.Errorf("post-restore GETEVENTS errno = %v", errno)
-	}
-	if r.cqTail() != 1 {
-		return fmt.Errorf("cqTail after GETEVENTS = %d, want 1", r.cqTail())
-	}
-	cqe := r.readCQE(0)
-	if cqe.UserData != 301 || cqe.Res < 0 || uint32(cqe.Res)&pollIn == 0 {
-		return fmt.Errorf("deferred POLL_ADD cqe = %+v", cqe)
-	}
-	r.setCQHead(1)
-	if r.sqFlags()&ioRingSQTaskrun != 0 {
-		return fmt.Errorf("IORING_SQ_TASKRUN still set after draining all deferred work (flags=%#x)", r.sqFlags())
-	}
-
-	fmt.Println("VERIFIED:defer-taskrun")
-	return nil
+	_, err = fmt.Println("VERIFIED:defer-taskrun")
+	return err
 }
 
 // runCheckpointSQPollFresh covers Required Test 4: armed requests + live SQPOLL
 // ring restored into a fresh host process with immediate guest activity and a
 // task-bound SQPOLL operation.
 func runCheckpointSQPollFresh() error {
-	rSQ, _, err := openRingWithParams(8, ioUringParams{
+	rSQ, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 50,
 	})
@@ -542,7 +511,7 @@ func runCheckpointSQPollFresh() error {
 	rSQ.setCQHead(1)
 
 	// Arm a pipe READ and a TIMEOUT on a second ring.
-	rArm, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	rArm, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return fmt.Errorf("open armed ring: %w", err)
 	}
@@ -638,6 +607,55 @@ func runCheckpointSQPollFresh() error {
 	return nil
 }
 
+// queueDeferredPoll arms a POLL_ADD on readFD and makes it ready by writing
+// to writeFD without GETEVENTS, so its completion waits as deferred task work
+// and IORING_SQ_TASKRUN is set.
+func queueDeferredPoll(r *probeRing, readFD, writeFD int) error {
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpPollAdd,
+		FD:       int32(readFD),
+		OpFlags:  pollIn,
+		UserData: 301,
+	})
+	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
+		return fmt.Errorf("submit POLL_ADD = (%d, %w)", n, errno)
+	}
+	if _, err := unix.Write(writeFD, []byte("W")); err != nil {
+		return fmt.Errorf("write pipe: %w", err)
+	}
+	if r.sqFlags()&ioRingSQTaskrun == 0 {
+		return fmt.Errorf("IORING_SQ_TASKRUN not set before checkpoint (flags=%#x)", r.sqFlags())
+	}
+	if r.cqTail() != 0 {
+		return fmt.Errorf("cqTail before GETEVENTS = %d, want 0", r.cqTail())
+	}
+	return nil
+}
+
+// drainDeferredPoll verifies after restore that the deferred POLL_ADD of
+// queueDeferredPoll still waits behind IORING_SQ_TASKRUN, then completes it
+// with GETEVENTS.
+func drainDeferredPoll(r *probeRing) error {
+	if r.sqFlags()&ioRingSQTaskrun == 0 {
+		return fmt.Errorf("IORING_SQ_TASKRUN cleared across restore (flags=%#x)", r.sqFlags())
+	}
+	if _, errno := r.enter(0, 1, ioRingEnterGetEvents, nil, 0); errno != 0 {
+		return fmt.Errorf("post-restore GETEVENTS errno = %w", errno)
+	}
+	if r.cqTail() != 1 {
+		return fmt.Errorf("cqTail after GETEVENTS = %d, want 1", r.cqTail())
+	}
+	cqe := r.readCQE(0)
+	if cqe.UserData != 301 || cqe.Res < 0 || uint32(cqe.Res)&pollIn == 0 {
+		return fmt.Errorf("deferred POLL_ADD cqe = %+v", cqe)
+	}
+	r.setCQHead(1)
+	if r.sqFlags()&ioRingSQTaskrun != 0 {
+		return fmt.Errorf("IORING_SQ_TASKRUN still set after draining all deferred work (flags=%#x)", r.sqFlags())
+	}
+	return nil
+}
+
 // runCheckpointDeadSQPoll covers Required Test 5: an SQPOLL ring whose creator
 // process exited before checkpoint saves, restores, stays dead (EOWNERDEAD),
 // and releases cleanly on close.
@@ -675,7 +693,7 @@ func runCheckpointDeadSQPoll() error {
 func runCheckpointDeadSQPollCreator() error {
 	// ExtraFiles[0] is fd 3 (doneW sync pipe from parent).
 	doneW := os.NewFile(3, "done-write")
-	r, _, err := openRingWithParams(4, ioUringParams{
+	r, err := openRingWithParams(4, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 50,
 	})
@@ -716,10 +734,10 @@ func runCheckpointDeadSQPollCreator() error {
 	return nil
 }
 
-func runCheckpointDeadSQPollHolder() error {
+func runCheckpointDeadSQPollHolder() (retErr error) {
 	const ringFD = 3
 	doneW := os.NewFile(4, "done-write")
-	defer doneW.Close()
+	defer func() { retErr = errors.Join(retErr, doneW.Close()) }()
 	// Wait until creator exit has transitioned the SQPOLL ring to EOWNERDEAD.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -728,7 +746,7 @@ func runCheckpointDeadSQPollHolder() error {
 			break
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("pre-checkpoint SQPOLL never entered EOWNERDEAD (last errno=%v)", errno)
+			return fmt.Errorf("pre-checkpoint SQPOLL never entered EOWNERDEAD (last errno=%w)", errno)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -740,7 +758,7 @@ func runCheckpointDeadSQPollHolder() error {
 
 	// After restore, ring must stay dead and return EOWNERDEAD.
 	if _, errno := rawEnter(ringFD, 0, 0, ioRingEnterSQWakeup, nil, 0); errno != unix.EOWNERDEAD {
-		return fmt.Errorf("post-restore dead SQPOLL errno = %v, want EOWNERDEAD", errno)
+		return fmt.Errorf("post-restore dead SQPOLL errno = %w, want EOWNERDEAD", errno)
 	}
 	if err := unix.Close(ringFD); err != nil {
 		return fmt.Errorf("close dead SQPOLL fd: %w", err)
@@ -762,7 +780,7 @@ func runCheckpointFIFOWorker() error {
 	}
 	defer os.Remove(fifoPath)
 
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return fmt.Errorf("open ring: %w", err)
 	}
@@ -897,7 +915,7 @@ func runCheckpointFIFOCreateWorker() error {
 	}
 	defer os.Remove(keepPath)
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return fmt.Errorf("open ring: %w", err)
 	}
@@ -991,11 +1009,11 @@ func runCheckpointFIFOCreateWorker() error {
 // restore under MaxRings=1, new ring creation returns ENOMEM until both close,
 // and counters drop cleanly to 0 without underflow.
 func runCheckpointTwoRings() error {
-	r1, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r1, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return fmt.Errorf("open r1: %w", err)
 	}
-	r2, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r2, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		r1.Close()
 		return fmt.Errorf("open r2: %w", err)
@@ -1018,7 +1036,7 @@ func runCheckpointTwoRings() error {
 	for i, r := range []*probeRing{r1, r2} {
 		r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: uint64(700 + i)})
 		if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-			return fmt.Errorf("saved ring %d enter = (%d, %v)", i, n, errno)
+			return fmt.Errorf("saved ring %d enter = (%d, %w)", i, n, errno)
 		}
 		r.setCQHead(1)
 	}
@@ -1029,7 +1047,7 @@ func runCheckpointTwoRings() error {
 		if fd >= 0 {
 			_ = unix.Close(fd)
 		}
-		return fmt.Errorf("3rd ring under MaxRings=1 errno = %v, want ENOMEM", errno)
+		return fmt.Errorf("3rd ring under MaxRings=1 errno = %w, want ENOMEM", errno)
 	}
 
 	// Closing r1 leaves 1 ring (still at cap 1): still ENOMEM.
@@ -1039,19 +1057,19 @@ func runCheckpointTwoRings() error {
 		if fd >= 0 {
 			_ = unix.Close(fd)
 		}
-		return fmt.Errorf("ring at cap 1 errno = %v, want ENOMEM", errno)
+		return fmt.Errorf("ring at cap 1 errno = %w, want ENOMEM", errno)
 	}
 
 	// Closing r2 drops usage to 0 without underflow; new ring succeeds.
 	r2.Close()
 	r2 = nil
-	r3, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r3, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return fmt.Errorf("open ring after dropping below cap: %w", err)
 	}
 	r3.Close()
-	fmt.Println("VERIFIED:two-rings")
-	return nil
+	_, err = fmt.Println("VERIFIED:two-rings")
+	return err
 }
 
 // runPauseLinkedWrite submits a 1 s TIMEOUT hard-linked to a WRITE of
@@ -1059,7 +1077,7 @@ func runCheckpointTwoRings() error {
 // sandbox before the timeout expires. While the sandbox stays paused,
 // io_uring must not run the timer or the write.
 func runPauseLinkedWrite() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}

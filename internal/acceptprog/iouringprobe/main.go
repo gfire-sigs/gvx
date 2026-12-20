@@ -19,10 +19,10 @@
 package main
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
 	"os"
-	"strings"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -30,19 +30,105 @@ import (
 )
 
 type subtest struct {
-	area string
 	name string
 	fn   func() error
 }
 
-var registeredSubtests []subtest
+// subtestAreas maps an area argument to the subtests it runs, in order.
+var subtestAreas = map[string][]subtest{
+	"buffers":     buffersSubtests,
+	"core":        coreSubtests,
+	"file":        fileSubtests,
+	"files":       filesSubtests,
+	"identity":    identitySubtests,
+	"integration": integrationSubtests,
+	"io":          slices.Concat(ioExitSubtests, ioSubtests),
+	"msg":         slices.Concat(msgFutexSubtests, msgRingSubtests),
+	"net":         netSubtests,
+	"order":       orderSubtests,
+	"path":        pathSubtests,
+	"pbuf":        pbufSubtests,
+	"poll":        pollSubtests,
+	"sqpoll":      sqpollSubtests,
+}
 
-func registerSubtest(area, name string, fn func() error) {
-	registeredSubtests = append(registeredSubtests, subtest{
-		area: area,
-		name: name,
-		fn:   fn,
-	})
+// errReported marks a probe mode failure that the mode already printed.
+var errReported = errors.New("failure already reported")
+
+// probeMode runs one command-line mode of the probe.
+type probeMode struct {
+	// argUsage names the required argument, or is empty for no argument.
+	argUsage string
+	run      func(args []string) error
+	// quiet modes print no DONE line and report a failure on stderr.
+	quiet bool
+}
+
+var probeModes = map[string]probeMode{
+	"disabled":                       {run: reportedMode(runDisabled)},
+	"max-rings":                      {argUsage: "<enomem|ok>", run: reportedArgMode(runMaxRings)},
+	"hold-ring":                      {run: plainMode(runHoldRing)},
+	"checkpoint-sleep-child":         {run: plainMode(runCheckpointSleepChild), quiet: true},
+	"checkpoint-armed":               {run: plainMode(runCheckpointArmed)},
+	"checkpoint-defer-taskrun":       {run: plainMode(runCheckpointDeferTaskrun)},
+	"checkpoint-sqpoll-fresh":        {run: plainMode(runCheckpointSQPollFresh)},
+	"checkpoint-dead-sqpoll":         {run: plainMode(runCheckpointDeadSQPoll)},
+	"checkpoint-dead-sqpoll-creator": {run: plainMode(runCheckpointDeadSQPollCreator), quiet: true},
+	"checkpoint-dead-sqpoll-holder":  {run: plainMode(runCheckpointDeadSQPollHolder)},
+	"checkpoint-fifo-worker":         {run: plainMode(runCheckpointFIFOWorker)},
+	"checkpoint-fifo-create-worker":  {run: plainMode(runCheckpointFIFOCreateWorker)},
+	"pause-linked-write":             {run: plainMode(runPauseLinkedWrite)},
+	"checkpoint-two-rings":           {run: plainMode(runCheckpointTwoRings)},
+	"worker-inflight":                {argUsage: "<capped|ok>", run: reportedArgMode(runWorkerInflight)},
+	"exit-child":                     {run: runExitChild, quiet: true},
+	"exec-stage1":                    {run: plainMode(runExecStage1), quiet: true},
+	"exec-stage2":                    {run: runExecStage2, quiet: true},
+	"identity-personality-child":     {run: plainMode(runIdentityPersonalityChild), quiet: true},
+	"identity-cur-personality-child": {run: plainMode(runIdentityCurPersonalityChild), quiet: true},
+	"identity-exec-stage1":           {run: plainMode(runIdentityExecStage1), quiet: true},
+	"identity-exec-stage2":           {run: runIdentityExecStage2, quiet: true},
+	"max-sqpoll":                     {argUsage: "<eperm|ok>", run: reportedArgMode(runMaxSQPoll)},
+	"sqpoll-exit-child":              {run: plainMode(runSQPollExitChild), quiet: true},
+	"sqpoll-exit-holder":             {run: plainMode(runSQPollExitHolder), quiet: true},
+	"sqpoll-exec-stage1":             {run: plainMode(runSQPollExecStage1), quiet: true},
+	"sqpoll-exec-stage2":             {run: runSQPollExecStage2, quiet: true},
+	"sqpoll-hold":                    {argUsage: "<idle|busy>", run: argMode(runSQPollHold), quiet: true},
+	"max-buf-bytes":                  {argUsage: "<enomem|ok>", run: reportedArgMode(runMaxBufBytes)},
+	"buffers-memlock-child":          {run: plainMode(runBuffersMemlockChild), quiet: true},
+	"buffers-fork-child":             {run: runBuffersForkChild, quiet: true},
+	"path-personality-child":         {run: runPathPersonalityChild, quiet: true},
+	"path-sharer-child":              {run: runPathSharerChild, quiet: true},
+	"waitid-child":                   {run: runWaitidChild, quiet: true},
+}
+
+// plainMode adapts a mode that takes no argument.
+func plainMode(f func() error) func([]string) error {
+	return func([]string) error { return f() }
+}
+
+// argMode adapts a mode that takes its first argument.
+func argMode(f func(string) error) func([]string) error {
+	return func(args []string) error { return f(args[0]) }
+}
+
+// reportedMode adapts a mode that prints its own failures.
+func reportedMode(f func() bool) func([]string) error {
+	return func([]string) error {
+		if !f() {
+			return errReported
+		}
+		return nil
+	}
+}
+
+// reportedArgMode adapts a mode with an argument that prints its own failures.
+func reportedArgMode(f func(string) bool) func([]string) error {
+	return func(args []string) error {
+		if !f(args[0]) {
+			return errReported
+		}
+		return nil
+	}
 }
 
 func main() {
@@ -56,224 +142,43 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: iouringprobe <area|disabled|max-rings|hold-ring> [args...]")
 		os.Exit(2)
 	}
+	if code := runMode(os.Args[1], os.Args[2:]); code != 0 {
+		os.Exit(code)
+	}
+}
 
-	switch os.Args[1] {
-	case "disabled":
-		if !runDisabled() {
-			os.Exit(1)
+// runMode runs the mode or area name and returns the process exit code.
+func runMode(name string, args []string) int {
+	mode, ok := probeModes[name]
+	if !ok {
+		mode = probeMode{run: reportedMode(func() bool { return runArea(name) })}
+	}
+	if mode.argUsage != "" && len(args) < 1 {
+		fmt.Fprintf(os.Stderr, "usage: iouringprobe %s %s\n", name, mode.argUsage)
+		return 2
+	}
+	err := mode.run(args)
+	switch {
+	case err == nil:
+		if !mode.quiet {
+			fmt.Println("DONE")
 		}
-		fmt.Println("DONE")
-	case "max-rings":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: iouringprobe max-rings <enomem|ok>")
-			os.Exit(2)
-		}
-		if !runMaxRings(os.Args[2]) {
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "hold-ring":
-		if err := runHoldRing(); err != nil {
-			fmt.Printf("FAIL hold-ring: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "checkpoint-sleep-child":
-		if err := runCheckpointSleepChild(); err != nil {
-			fmt.Fprintf(os.Stderr, "checkpoint-sleep-child: %v\n", err)
-			os.Exit(1)
-		}
-	case "checkpoint-armed":
-		if err := runCheckpointArmed(); err != nil {
-			fmt.Printf("FAIL checkpoint-armed: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "checkpoint-defer-taskrun":
-		if err := runCheckpointDeferTaskrun(); err != nil {
-			fmt.Printf("FAIL checkpoint-defer-taskrun: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "checkpoint-sqpoll-fresh":
-		if err := runCheckpointSQPollFresh(); err != nil {
-			fmt.Printf("FAIL checkpoint-sqpoll-fresh: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "checkpoint-dead-sqpoll":
-		if err := runCheckpointDeadSQPoll(); err != nil {
-			fmt.Printf("FAIL checkpoint-dead-sqpoll: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "checkpoint-dead-sqpoll-creator":
-		if err := runCheckpointDeadSQPollCreator(); err != nil {
-			fmt.Fprintf(os.Stderr, "checkpoint-dead-sqpoll-creator: %v\n", err)
-			os.Exit(1)
-		}
-	case "checkpoint-dead-sqpoll-holder":
-		if err := runCheckpointDeadSQPollHolder(); err != nil {
-			fmt.Printf("FAIL checkpoint-dead-sqpoll-holder: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "checkpoint-fifo-worker":
-		if err := runCheckpointFIFOWorker(); err != nil {
-			fmt.Printf("FAIL checkpoint-fifo-worker: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "checkpoint-fifo-create-worker":
-		if err := runCheckpointFIFOCreateWorker(); err != nil {
-			fmt.Printf("FAIL checkpoint-fifo-create-worker: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "pause-linked-write":
-		if err := runPauseLinkedWrite(); err != nil {
-			fmt.Printf("FAIL pause-linked-write: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "checkpoint-two-rings":
-		if err := runCheckpointTwoRings(); err != nil {
-			fmt.Printf("FAIL checkpoint-two-rings: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "worker-inflight":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: iouringprobe worker-inflight <capped|ok>")
-			os.Exit(2)
-		}
-		if !runWorkerInflight(os.Args[2]) {
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "exit-child":
-		if err := runExitChild(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "exit-child: %v\n", err)
-			os.Exit(1)
-		}
-	case "exec-stage1":
-		if err := runExecStage1(); err != nil {
-			fmt.Fprintf(os.Stderr, "exec-stage1: %v\n", err)
-			os.Exit(1)
-		}
-	case "exec-stage2":
-		if err := runExecStage2(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "exec-stage2: %v\n", err)
-			os.Exit(1)
-		}
-	case "identity-personality-child":
-		if err := runIdentityPersonalityChild(); err != nil {
-			fmt.Fprintf(os.Stderr, "identity-personality-child: %v\n", err)
-			os.Exit(1)
-		}
-	case "identity-cur-personality-child":
-		if err := runIdentityCurPersonalityChild(); err != nil {
-			fmt.Fprintf(os.Stderr, "identity-cur-personality-child: %v\n", err)
-			os.Exit(1)
-		}
-	case "identity-exec-stage1":
-		if err := runIdentityExecStage1(); err != nil {
-			fmt.Fprintf(os.Stderr, "identity-exec-stage1: %v\n", err)
-			os.Exit(1)
-		}
-	case "identity-exec-stage2":
-		if err := runIdentityExecStage2(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "identity-exec-stage2: %v\n", err)
-			os.Exit(1)
-		}
-	case "max-sqpoll":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: iouringprobe max-sqpoll <eperm|ok>")
-			os.Exit(2)
-		}
-		if !runMaxSQPoll(os.Args[2]) {
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "sqpoll-exit-child":
-		if err := runSQPollExitChild(); err != nil {
-			fmt.Fprintf(os.Stderr, "sqpoll-exit-child: %v\n", err)
-			os.Exit(1)
-		}
-	case "sqpoll-exit-holder":
-		if err := runSQPollExitHolder(); err != nil {
-			fmt.Fprintf(os.Stderr, "sqpoll-exit-holder: %v\n", err)
-			os.Exit(1)
-		}
-	case "sqpoll-exec-stage1":
-		if err := runSQPollExecStage1(); err != nil {
-			fmt.Fprintf(os.Stderr, "sqpoll-exec-stage1: %v\n", err)
-			os.Exit(1)
-		}
-	case "sqpoll-exec-stage2":
-		if err := runSQPollExecStage2(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "sqpoll-exec-stage2: %v\n", err)
-			os.Exit(1)
-		}
-	case "sqpoll-hold":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: iouringprobe sqpoll-hold <idle|busy>")
-			os.Exit(2)
-		}
-		if err := runSQPollHold(os.Args[2]); err != nil {
-			fmt.Fprintf(os.Stderr, "sqpoll-hold: %v\n", err)
-			os.Exit(1)
-		}
-	case "max-buf-bytes":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: iouringprobe max-buf-bytes <enomem|ok>")
-			os.Exit(2)
-		}
-		if !runMaxBufBytes(os.Args[2]) {
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
-	case "buffers-memlock-child":
-		if err := runBuffersMemlockChild(); err != nil {
-			fmt.Fprintf(os.Stderr, "buffers-memlock-child: %v\n", err)
-			os.Exit(1)
-		}
-	case "buffers-fork-child":
-		if err := runBuffersForkChild(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "buffers-fork-child: %v\n", err)
-			os.Exit(1)
-		}
-	case "path-personality-child":
-		if err := runPathPersonalityChild(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "path-personality-child: %v\n", err)
-			os.Exit(1)
-		}
-	case "path-sharer-child":
-		if err := runPathSharerChild(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "path-sharer-child: %v\n", err)
-			os.Exit(1)
-		}
-	case "waitid-child":
-		if err := runWaitidChild(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "waitid-child: %v\n", err)
-			os.Exit(1)
-		}
+		return 0
+	case errors.Is(err, errReported):
+		return 1
+	case mode.quiet:
+		fmt.Fprintf(os.Stderr, "%s: %v\n", name, err)
+		return 1
 	default:
-		area := os.Args[1]
-		if !runArea(area) {
-			os.Exit(1)
-		}
-		fmt.Println("DONE")
+		fmt.Printf("FAIL %s: %v\n", name, err)
+		return 1
 	}
 }
 
 func runArea(area string) bool {
 	matched := 0
 	allOK := true
-	for _, st := range registeredSubtests {
-		if st.area != area {
-			continue
-		}
+	for _, st := range subtestAreas[area] {
 		matched++
 		if err := st.fn(); err != nil {
 			fmt.Printf("FAIL %s: %v\n", st.name, err)
@@ -350,59 +255,47 @@ func runMaxRings(expect string) bool {
 }
 
 func runHoldRing() error {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
 
 	// Submit one NOP before signaling readiness so the ring is exercised.
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 1})
-	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("pre-checkpoint enter = (%d, %v), want (1, 0)", n, errno)
+	if err := submitHoldNOP(r, 1, "pre-checkpoint"); err != nil {
+		return err
 	}
-	cqe := r.readCQE(0)
-	if cqe.UserData != 1 || cqe.Res != 0 {
-		return fmt.Errorf("pre-checkpoint cqe = %+v, want {1 0 0}", cqe)
-	}
-	r.setCQHead(1)
-
 	fmt.Println("READY:ring")
 
 	// Wait for the host to finish the refused checkpoint attempt and send CONTINUE.
-	lineCh := make(chan string, 1)
-	go func() {
-		sc := bufio.NewScanner(os.Stdin)
-		if sc.Scan() {
-			lineCh <- strings.TrimSpace(sc.Text())
-		} else {
-			lineCh <- ""
-		}
-	}()
-	select {
-	case line := <-lineCh:
-		if line != "CONTINUE" {
-			return fmt.Errorf("stdin line = %q, want CONTINUE", line)
-		}
-	case <-time.After(30 * time.Second):
-		return fmt.Errorf("timed out waiting for CONTINUE")
+	if err := waitContinueLine(); err != nil {
+		return err
 	}
 
 	// Verify the ring still submits and completes NOPs after checkpoint refusal.
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 2})
-	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("post-checkpoint enter = (%d, %v), want (1, 0)", n, errno)
+	if err := submitHoldNOP(r, 2, "post-checkpoint"); err != nil {
+		return err
 	}
-	cqe = r.readCQE(1)
-	if cqe.UserData != 2 || cqe.Res != 0 {
-		return fmt.Errorf("post-checkpoint cqe = %+v, want {2 0 0}", cqe)
-	}
-	r.setCQHead(2)
 
 	// Confirm the probe sizes stay consistent with the Linux header.
 	if unsafe.Sizeof(ioUringParams{}) != 120 || unsafe.Sizeof(ioUringSQE{}) != 64 || unsafe.Sizeof(ioUringCQE{}) != 16 {
 		return fmt.Errorf("unexpected uapi struct sizes")
 	}
-	fmt.Println("VERIFIED:ring")
+	_, err = fmt.Println("VERIFIED:ring")
+	return err
+}
+
+// submitHoldNOP submits the NOP with user data n, which is the nth SQE of r,
+// waits for its CQE, and consumes it.
+func submitHoldNOP(r *probeRing, n uint64, step string) error {
+	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: n})
+	if got, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || got != 1 {
+		return fmt.Errorf("%s enter = (%d, %w), want (1, 0)", step, got, errno)
+	}
+	cqe := r.readCQE(uint32(n - 1))
+	if cqe.UserData != n || cqe.Res != 0 {
+		return fmt.Errorf("%s cqe = %+v, want {%d 0 0}", step, cqe, n)
+	}
+	r.setCQHead(uint32(n))
 	return nil
 }

@@ -17,37 +17,18 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"os"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+
+	"bytes"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"sync/atomic"
 	"time"
-	"unsafe"
-
-	"golang.org/x/sys/unix"
-)
-
-// Independent Linux uapi constants and structs for fixed buffers from
-// include/uapi/linux/io_uring.h.
-const (
-	ioRingFeatRsrcTags = 1 << 10
-
-	ioRingOpReadFixed   = 4
-	ioRingOpWriteFixed  = 5
-	ioRingOpReadvFixed  = 60
-	ioRingOpWritevFixed = 61
-
-	ioRingRegisterBuffers       = 0
-	ioRingUnregisterBuffers     = 1
-	ioRingRegisterBuffers2      = 15
-	ioRingRegisterBuffersUpdate = 16
-	ioRingRegisterCloneBuffers  = 30
-
-	ioRingRegisterSrcRegistered = 1 << 0
-	ioRingRegisterDstReplace    = 1 << 1
 )
 
 type probeIovec struct {
@@ -64,18 +45,18 @@ type ioUringCloneBuffers struct {
 	Pad    [3]uint32
 }
 
-func init() {
-	registerSubtest("buffers", "read-fixed", testBuffersReadFixed)
-	registerSubtest("buffers", "write-fixed", testBuffersWriteFixed)
-	registerSubtest("buffers", "readv-fixed", testBuffersReadvFixed)
-	registerSubtest("buffers", "buffers-update", testBuffersUpdate)
-	registerSubtest("buffers", "clone-buffers", testBuffersClone)
-	registerSubtest("buffers", "fixed-after-munmap-efault", testBuffersAfterMunmapEFAULT)
-	registerSubtest("buffers", "memlock-enomem", testBuffersMemlockENOMEM)
-	registerSubtest("buffers", "rsrc-tags-buffers", testBuffersRsrcTags)
-	registerSubtest("buffers", "fixed-fork-sharer", testBuffersForkSharer)
-	registerSubtest("buffers", "fixed-sqpoll", testBuffersSQPoll)
-	registerSubtest("buffers", "fixed-exit-inflight", testBuffersExitInflight)
+var buffersSubtests = []subtest{
+	{"read-fixed", testBuffersReadFixed},
+	{"write-fixed", testBuffersWriteFixed},
+	{"readv-fixed", testBuffersReadvFixed},
+	{"buffers-update", testBuffersUpdate},
+	{"clone-buffers", testBuffersClone},
+	{"fixed-after-munmap-efault", testBuffersAfterMunmapEFAULT},
+	{"memlock-enomem", testBuffersMemlockENOMEM},
+	{"rsrc-tags-buffers", testBuffersRsrcTags},
+	{"fixed-fork-sharer", testBuffersForkSharer},
+	{"fixed-sqpoll", testBuffersSQPoll},
+	{"fixed-exit-inflight", testBuffersExitInflight},
 }
 
 func mmapAnonBuf(pages int) ([]byte, error) {
@@ -96,7 +77,7 @@ func submitFixedOne(r *probeRing, sqe ioUringSQE) (ioUringCQE, error) {
 }
 
 func testBuffersReadFixed() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -200,7 +181,7 @@ func testBuffersReadFixed() error {
 }
 
 func testBuffersWriteFixed() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -270,7 +251,7 @@ func testBuffersWriteFixed() error {
 }
 
 func testBuffersReadvFixed() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -363,7 +344,7 @@ func testBuffersReadvFixed() error {
 }
 
 func testBuffersUpdate() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -482,13 +463,13 @@ func testBuffersUpdate() error {
 }
 
 func testBuffersClone() error {
-	src, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	src, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
 
-	dst, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	dst, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -584,7 +565,7 @@ func testBuffersClone() error {
 }
 
 func testBuffersAfterMunmapEFAULT() error {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -681,7 +662,7 @@ func runBuffersMemlockChild() error {
 		return fmt.Errorf("setresuid: %w", err)
 	}
 
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -715,7 +696,7 @@ func runBuffersMemlockChild() error {
 }
 
 func testBuffersRsrcTags() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -829,7 +810,7 @@ func testBuffersRsrcTags() error {
 }
 
 func testBuffersForkSharer() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -1009,7 +990,7 @@ func testBuffersSQPoll() error {
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 200,
 	}
-	r, _, err := openRingWithParams(8, params)
+	r, err := openRingWithParams(8, params)
 	if err != nil {
 		return err
 	}
@@ -1070,7 +1051,7 @@ func testBuffersSQPoll() error {
 }
 
 func testBuffersExitInflight() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -1157,7 +1138,7 @@ func testBuffersExitInflight() error {
 }
 
 func runMaxBufBytes(expect string) bool {
-	r, _, err := openRing(4, ioRingSetupNoSQArray, 0)
+	r, err := openRing(4, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		fmt.Printf("FAIL max-buf-bytes-%s: openRing: %v\n", expect, err)
 		return false
@@ -1194,3 +1175,23 @@ func runMaxBufBytes(expect string) bool {
 		return false
 	}
 }
+
+// Independent Linux uapi constants and structs for fixed buffers from
+// include/uapi/linux/io_uring.h.
+const (
+	ioRingFeatRsrcTags = 1 << 10
+
+	ioRingOpReadFixed   = 4
+	ioRingOpWriteFixed  = 5
+	ioRingOpReadvFixed  = 60
+	ioRingOpWritevFixed = 61
+
+	ioRingRegisterBuffers       = 0
+	ioRingUnregisterBuffers     = 1
+	ioRingRegisterBuffers2      = 15
+	ioRingRegisterBuffersUpdate = 16
+	ioRingRegisterCloneBuffers  = 30
+
+	ioRingRegisterSrcRegistered = 1 << 0
+	ioRingRegisterDstReplace    = 1 << 1
+)

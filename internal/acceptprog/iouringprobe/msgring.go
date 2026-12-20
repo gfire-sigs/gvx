@@ -38,28 +38,28 @@ const (
 	ioRingMsgRingFlagsPass = 1 << 1
 )
 
-func init() {
-	registerSubtest("msg", "msg-ring-data", testMsgRingData)
-	registerSubtest("msg", "msg-ring-flags-pass", testMsgRingFlagsPass)
-	registerSubtest("msg", "msg-ring-self", testMsgRingSelf)
-	registerSubtest("msg", "msg-ring-errors", testMsgRingErrors)
-	registerSubtest("msg", "msg-ring-overflow", testMsgRingOverflow)
-	registerSubtest("msg", "msg-ring-defer-taskrun", testMsgRingDeferTaskrun)
-	registerSubtest("msg", "msg-ring-send-fd", testMsgRingSendFD)
-	registerSubtest("msg", "msg-ring-send-fd-alloc", testMsgRingSendFDAlloc)
-	registerSubtest("msg", "msg-ring-cqe-skip", testMsgRingCQESkip)
-	registerSubtest("msg", "msg-ring-bidirectional", testMsgRingBidirectional)
-	registerSubtest("msg", "send-msg-ring", testRegisterSendMsgRing)
-	registerSubtest("msg", "msg-ring-sqpoll", testMsgRingSQPoll)
+var msgRingSubtests = []subtest{
+	{"msg-ring-data", testMsgRingData},
+	{"msg-ring-flags-pass", testMsgRingFlagsPass},
+	{"msg-ring-self", testMsgRingSelf},
+	{"msg-ring-errors", testMsgRingErrors},
+	{"msg-ring-overflow", testMsgRingOverflow},
+	{"msg-ring-defer-taskrun", testMsgRingDeferTaskrun},
+	{"msg-ring-send-fd", testMsgRingSendFD},
+	{"msg-ring-send-fd-alloc", testMsgRingSendFDAlloc},
+	{"msg-ring-cqe-skip", testMsgRingCQESkip},
+	{"msg-ring-bidirectional", testMsgRingBidirectional},
+	{"send-msg-ring", testRegisterSendMsgRing},
+	{"msg-ring-sqpoll", testMsgRingSQPoll},
 }
 
 func testMsgRingData() error {
-	a, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	a, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
-	b, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	b, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -94,12 +94,12 @@ func testMsgRingData() error {
 }
 
 func testMsgRingFlagsPass() error {
-	a, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	a, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
-	b, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	b, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -136,7 +136,7 @@ func testMsgRingFlagsPass() error {
 }
 
 func testMsgRingSelf() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -195,13 +195,13 @@ func testMsgRingSelf() error {
 }
 
 func testMsgRingErrors() error {
-	a, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	a, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
 
-	dis, _, err := openRing(4, ioRingSetupNoSQArray|ioRingSetupRDisabled, 0)
+	dis, err := openRing(4, ioRingSetupNoSQArray|ioRingSetupRDisabled, 0)
 	if err != nil {
 		return err
 	}
@@ -258,12 +258,12 @@ func testMsgRingErrors() error {
 }
 
 func testMsgRingOverflow() error {
-	a, _, err := openRing(16, ioRingSetupNoSQArray, 0)
+	a, err := openRing(16, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
-	b, _, err := openRing(4, ioRingSetupNoSQArray|ioRingSetupCQSize, 4)
+	b, err := openRing(4, ioRingSetupNoSQArray|ioRingSetupCQSize, 4)
 	if err != nil {
 		return err
 	}
@@ -319,7 +319,7 @@ func testMsgRingDeferTaskrun() error {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		flags := uint32(ioRingSetupNoSQArray | ioRingSetupSingleIssuer | ioRingSetupDeferTaskrun | ioRingSetupTaskrunFlag)
-		b, _, err := openRing(8, flags, 0)
+		b, err := openRing(8, flags, 0)
 		if err != nil {
 			ready <- -1
 			done <- err
@@ -355,7 +355,7 @@ func testMsgRingDeferTaskrun() error {
 		return <-done
 	}
 
-	a, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	a, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		close(sent)
 		<-done
@@ -387,12 +387,12 @@ func testMsgRingDeferTaskrun() error {
 }
 
 func testMsgRingSendFD() error {
-	a, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	a, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
-	b, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	b, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -468,12 +468,12 @@ func testMsgRingSendFD() error {
 }
 
 func testMsgRingSendFDAlloc() error {
-	a, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	a, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
-	b, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	b, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -547,12 +547,12 @@ func testMsgRingSendFDAlloc() error {
 }
 
 func testMsgRingCQESkip() error {
-	a, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	a, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
-	b, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	b, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -598,12 +598,12 @@ func testMsgRingCQESkip() error {
 }
 
 func testMsgRingBidirectional() error {
-	a, _, err := openRing(32, ioRingSetupNoSQArray|ioRingSetupCQSize, 64)
+	a, err := openRing(32, ioRingSetupNoSQArray|ioRingSetupCQSize, 64)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
-	b, _, err := openRing(32, ioRingSetupNoSQArray|ioRingSetupCQSize, 64)
+	b, err := openRing(32, ioRingSetupNoSQArray|ioRingSetupCQSize, 64)
 	if err != nil {
 		return err
 	}
@@ -689,7 +689,7 @@ func testMsgRingBidirectional() error {
 }
 
 func testRegisterSendMsgRing() error {
-	b, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	b, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -719,7 +719,7 @@ func testRegisterSendMsgRing() error {
 }
 
 func testMsgRingSQPoll() error {
-	a, _, err := openRingWithParams(8, ioUringParams{
+	a, err := openRingWithParams(8, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 200,
 	})
@@ -727,7 +727,7 @@ func testMsgRingSQPoll() error {
 		return err
 	}
 	defer a.Close()
-	b, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	b, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}

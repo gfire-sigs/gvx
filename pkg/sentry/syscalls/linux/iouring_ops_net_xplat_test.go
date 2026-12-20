@@ -15,16 +15,16 @@
 package linux
 
 import (
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+
 	"bytes"
 	"encoding/binary"
 	"fmt"
 	"testing"
-
-	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
-	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
@@ -33,6 +33,49 @@ func putUserSQERaw(task *kernel.Task, sqesAddr hostarch.Addr, idx uint32, sqe ra
 	raw := sqe.marshal()
 	_, err := task.CopyOutBytes(sqesAddr+hostarch.Addr(idx)*64, raw[:])
 	return err
+}
+
+// taskRingCursor locates a ring mapped into a task and tracks the SQ tail and
+// CQ head that the task publishes.
+type taskRingCursor struct {
+	ringFD    int32
+	params    linux.IOUringParams
+	ringsAddr hostarch.Addr
+	sqesAddr  hostarch.Addr
+	sqTail    uint32
+	cqHead    uint32
+}
+
+// queue writes sqe with opFlags at the SQ tail of r and advances the tail
+// without publishing it.
+func (r *taskRingCursor) queue(task *kernel.Task, sqe linux.IOUringSqe, opFlags uint32) error {
+	if err := putUserSQEWithOpFlags(task, r.sqesAddr, r.sqTail&(r.params.SqEntries-1), sqe, opFlags); err != nil {
+		return err
+	}
+	r.sqTail++
+	return nil
+}
+
+// publish stores the SQ tail of r in the ring.
+func (r *taskRingCursor) publish(task *kernel.Task) error {
+	return putUserU32(task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), r.sqTail)
+}
+
+// popCQE reads the CQE at the CQ head of r, then advances and publishes the
+// head.
+func (r *taskRingCursor) popCQE(task *kernel.Task) (linux.IOUringCqe, error) {
+	cqe, err := getUserCQE(task, r.ringsAddr, r.params, r.cqHead)
+	if err != nil {
+		return linux.IOUringCqe{}, err
+	}
+	r.cqHead++
+	return cqe, putUserU32(task, r.ringsAddr+hostarch.Addr(r.params.CqOff.Head), r.cqHead)
+}
+
+// submitRawCursor submits sqe on c and waits for its CQE, advancing the
+// cursor.
+func submitRawCursor(task *kernel.Task, c *taskRingCursor, sqe rawIOUringSQE) (linux.IOUringCqe, error) {
+	return submitRawOne(task, c.ringFD, c.params, c.ringsAddr, c.sqesAddr, &c.sqTail, &c.cqHead, sqe)
 }
 
 func submitRawOne(task *kernel.Task, ringFD int32, params linux.IOUringParams, ringsAddr, sqesAddr hostarch.Addr, sqTail, cqHead *uint32, sqe rawIOUringSQE) (linux.IOUringCqe, error) {

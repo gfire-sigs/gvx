@@ -28,16 +28,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func init() {
-	registerSubtest("file", "fallocate", testFileFallocate)
-	registerSubtest("file", "ftruncate", testFileFtruncate)
-	registerSubtest("file", "fadvise", testFileFadvise)
-	registerSubtest("file", "madvise", testFileMadvise)
-	registerSubtest("file", "sync-file-range", testFileSyncFileRange)
-	registerSubtest("file", "splice-pipe", testFileSplicePipe)
-	registerSubtest("file", "tee", testFileTee)
-	registerSubtest("file", "pipe-op", testFilePipeOp)
-	registerSubtest("file", "pipe-op-direct", testFilePipeOpDirect)
+var fileSubtests = []subtest{
+	{"fallocate", testFileFallocate},
+	{"ftruncate", testFileFtruncate},
+	{"fadvise", testFileFadvise},
+	{"madvise", testFileMadvise},
+	{"sync-file-range", testFileSyncFileRange},
+	{"splice-pipe", testFileSplicePipe},
+	{"tee", testFileTee},
+	{"pipe-op", testFilePipeOp},
+	{"pipe-op-direct", testFilePipeOpDirect},
 }
 
 func submitSingleFileSQE(r *probeRing, sqe ioUringSQE, timeout time.Duration) (ioUringCQE, error) {
@@ -87,7 +87,7 @@ func testFileFallocate() error {
 	defer os.Remove(f2.Name())
 	defer f2.Close()
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -227,7 +227,7 @@ func testFileFtruncate() error {
 	defer os.Remove(f2.Name())
 	defer f2.Close()
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -340,7 +340,7 @@ func testFileFadvise() error {
 	defer os.Remove(f.Name())
 	defer f.Close()
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -418,7 +418,7 @@ func testFileMadvise() error {
 	}
 	defer unix.Munmap(mem)
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -503,7 +503,7 @@ func testFileSyncFileRange() error {
 		return err
 	}
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -581,7 +581,7 @@ func testFileSplicePipe() error {
 	defer unix.Close(p2[0])
 	defer unix.Close(p2[1])
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -800,7 +800,7 @@ func testFileTee() error {
 	defer unix.Close(p2[0])
 	defer unix.Close(p2[1])
 
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -881,7 +881,7 @@ func testFileTee() error {
 }
 
 func testFilePipeOp() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}
@@ -947,7 +947,7 @@ func testFilePipeOp() error {
 }
 
 func testFilePipeOpDirect() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 0)
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
 	}

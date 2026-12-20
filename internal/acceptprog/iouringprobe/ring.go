@@ -34,16 +34,21 @@ type probeRing struct {
 	singleMMap bool
 }
 
-func openRing(entries, flags, cqEntries uint32) (*probeRing, syscall.Errno, error) {
+func openRing(entries, flags, cqEntries uint32) (*probeRing, error) {
 	params := ioUringParams{
 		Flags:     flags,
 		CQEntries: cqEntries,
 	}
 	fd, errno := rawSetup(entries, &params)
 	if errno != 0 {
-		return nil, errno, fmt.Errorf("io_uring_setup(%d, flags=%#x): %v", entries, flags, errno)
+		return nil, fmt.Errorf("io_uring_setup(%d, flags=%#x): %w", entries, flags, errno)
 	}
+	return mapRing(fd, params)
+}
 
+// mapRing maps the rings and SQE array of the io_uring descriptor fd, which
+// io_uring_setup returned with params. It closes fd on failure.
+func mapRing(fd int, params ioUringParams) (*probeRing, error) {
 	r := &probeRing{
 		fd:     fd,
 		params: params,
@@ -57,7 +62,7 @@ func openRing(entries, flags, cqEntries uint32) (*probeRing, syscall.Errno, erro
 		mem, err := unix.Mmap(fd, ioRingOffSQRing, mapSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 		if err != nil {
 			_ = unix.Close(fd)
-			return nil, 0, fmt.Errorf("mmap single ring (%d bytes): %w", mapSize, err)
+			return nil, fmt.Errorf("mmap single ring (%d bytes): %w", mapSize, err)
 		}
 		r.sqMem = mem
 		r.cqMem = mem
@@ -65,13 +70,13 @@ func openRing(entries, flags, cqEntries uint32) (*probeRing, syscall.Errno, erro
 		sqMem, err := unix.Mmap(fd, ioRingOffSQRing, sqSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 		if err != nil {
 			_ = unix.Close(fd)
-			return nil, 0, fmt.Errorf("mmap sq ring (%d bytes): %w", sqSize, err)
+			return nil, fmt.Errorf("mmap sq ring (%d bytes): %w", sqSize, err)
 		}
 		cqMem, err := unix.Mmap(fd, ioRingOffCQRing, cqSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 		if err != nil {
 			_ = unix.Munmap(sqMem)
 			_ = unix.Close(fd)
-			return nil, 0, fmt.Errorf("mmap cq ring (%d bytes): %w", cqSize, err)
+			return nil, fmt.Errorf("mmap cq ring (%d bytes): %w", cqSize, err)
 		}
 		r.sqMem = sqMem
 		r.cqMem = cqMem
@@ -81,10 +86,10 @@ func openRing(entries, flags, cqEntries uint32) (*probeRing, syscall.Errno, erro
 	sqesMem, err := unix.Mmap(fd, ioRingOffSQEs, sqesSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
 		r.Close()
-		return nil, 0, fmt.Errorf("mmap sqes (%d bytes): %w", sqesSize, err)
+		return nil, fmt.Errorf("mmap sqes (%d bytes): %w", sqesSize, err)
 	}
 	r.sqesMem = sqesMem
-	return r, 0, nil
+	return r, nil
 }
 
 func ringRegionSizeSQ(p *ioUringParams) int {
@@ -121,32 +126,46 @@ func u32Ptr(mem []byte, off uint32) *uint32 {
 	return (*uint32)(unsafe.Pointer(&mem[off]))
 }
 
-func (r *probeRing) sqHead() uint32     { return atomic.LoadUint32(u32Ptr(r.sqMem, r.params.SQOff.Head)) }
-func (r *probeRing) sqTail() uint32     { return atomic.LoadUint32(u32Ptr(r.sqMem, r.params.SQOff.Tail)) }
+func (r *probeRing) sqHead() uint32 { return atomic.LoadUint32(u32Ptr(r.sqMem, r.params.SQOff.Head)) }
+
+func (r *probeRing) sqTail() uint32 { return atomic.LoadUint32(u32Ptr(r.sqMem, r.params.SQOff.Tail)) }
+
 func (r *probeRing) setSQTail(v uint32) { atomic.StoreUint32(u32Ptr(r.sqMem, r.params.SQOff.Tail), v) }
+
 func (r *probeRing) sqMask() uint32 {
 	return atomic.LoadUint32(u32Ptr(r.sqMem, r.params.SQOff.RingMask))
 }
+
 func (r *probeRing) sqEntries() uint32 {
 	return atomic.LoadUint32(u32Ptr(r.sqMem, r.params.SQOff.RingEntries))
 }
+
 func (r *probeRing) sqFlags() uint32 { return atomic.LoadUint32(u32Ptr(r.sqMem, r.params.SQOff.Flags)) }
+
 func (r *probeRing) sqDropped() uint32 {
 	return atomic.LoadUint32(u32Ptr(r.sqMem, r.params.SQOff.Dropped))
 }
-func (r *probeRing) cqHead() uint32     { return atomic.LoadUint32(u32Ptr(r.cqMem, r.params.CQOff.Head)) }
+
+func (r *probeRing) cqHead() uint32 { return atomic.LoadUint32(u32Ptr(r.cqMem, r.params.CQOff.Head)) }
+
 func (r *probeRing) setCQHead(v uint32) { atomic.StoreUint32(u32Ptr(r.cqMem, r.params.CQOff.Head), v) }
-func (r *probeRing) cqTail() uint32     { return atomic.LoadUint32(u32Ptr(r.cqMem, r.params.CQOff.Tail)) }
+
+func (r *probeRing) cqTail() uint32 { return atomic.LoadUint32(u32Ptr(r.cqMem, r.params.CQOff.Tail)) }
+
 func (r *probeRing) cqMask() uint32 {
 	return atomic.LoadUint32(u32Ptr(r.cqMem, r.params.CQOff.RingMask))
 }
+
 func (r *probeRing) cqEntries() uint32 {
 	return atomic.LoadUint32(u32Ptr(r.cqMem, r.params.CQOff.RingEntries))
 }
+
 func (r *probeRing) cqOverflow() uint32 {
 	return atomic.LoadUint32(u32Ptr(r.cqMem, r.params.CQOff.Overflow))
 }
+
 func (r *probeRing) cqFlags() uint32 { return atomic.LoadUint32(u32Ptr(r.cqMem, r.params.CQOff.Flags)) }
+
 func (r *probeRing) setCQFlags(v uint32) {
 	atomic.StoreUint32(u32Ptr(r.cqMem, r.params.CQOff.Flags), v)
 }

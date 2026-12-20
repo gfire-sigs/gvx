@@ -16,6 +16,7 @@ package gvx
 
 import (
 	"bytes"
+
 	"context"
 	"errors"
 	"fmt"
@@ -25,7 +26,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
@@ -37,6 +37,14 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
+
+// bufWriteCloser collects an in-memory checkpoint stream for the io_uring
+// checkpoint tests.
+type bufWriteCloser struct {
+	bytes.Buffer
+}
+
+func (*bufWriteCloser) Close() error { return nil }
 
 // vetoWaitInterruptibleWorkers waits until k has want running io_uring
 // workers that checkpoint quiesce may soft-interrupt. An OPENAT with O_CREAT
@@ -421,11 +429,3 @@ func TestIOUringRPCFSMultiChunkWriteStopsAtChunkBoundary(t *testing.T) {
 		t.Fatalf("host file holds %d bytes, want exactly the first %d-byte chunk", len(raw), chunk)
 	}
 }
-
-// bufWriteCloser collects an in-memory checkpoint stream for the io_uring
-// checkpoint tests.
-type bufWriteCloser struct {
-	bytes.Buffer
-}
-
-func (*bufWriteCloser) Close() error { return nil }

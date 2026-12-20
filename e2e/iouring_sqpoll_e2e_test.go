@@ -29,45 +29,6 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx"
 )
 
-func TestE2EIOUringSQPoll(t *testing.T) {
-	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
-	want := []string{
-		"submit-without-enter",
-		"need-wakeup",
-		"sq-wait",
-		"nonfixed-file",
-		"socket-op",
-		"task-bound-op",
-		"attach-wq",
-		"sq-aff",
-		"limit-eperm",
-		"close-stops-poller",
-		"exit-stops-poller",
-		"creator-thread-exit-transfer",
-		"exec-eownerdead",
-		"idle-transition-stress",
-		"setup-flag-combinations",
-	}
-	for _, b := range fixedAddressBackends() {
-		t.Run(b.name, func(t *testing.T) {
-			requireFixedAddressBackend(t, b)
-			code, out := runIOUringProbe(t, b, bin, gvx.IOUringConfig{Enabled: true}, "sqpoll")
-			t.Logf("iouringprobe sqpoll output:\n%s", out)
-			if code != 0 || !strings.Contains(out, "DONE") {
-				t.Fatalf("iouringprobe sqpoll exited with %d\n%s", code, out)
-			}
-			for _, name := range want {
-				if !strings.Contains(out, "PASS "+name+"\n") {
-					t.Errorf("subtest %s did not pass\n%s", name, out)
-				}
-			}
-			if strings.Contains(out, "FAIL ") {
-				t.Errorf("failed subtests:\n%s", out)
-			}
-		})
-	}
-}
-
 func TestE2EIOUringSQPollLimitsArePerSandbox(t *testing.T) {
 	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
 	for _, b := range fixedAddressBackends() {
@@ -172,9 +133,11 @@ func TestE2EIOUringSQPollKillTerminatesBounded(t *testing.T) {
 
 					killStart := time.Now()
 					cancel()
+					killDeadline := time.NewTimer(10 * time.Second)
+					defer killDeadline.Stop()
 					select {
 					case <-runDone:
-					case <-time.After(10 * time.Second):
+					case <-killDeadline.C:
 						t.Fatalf("sb.Run(%s) did not terminate within 10s after kill", mode)
 					}
 					if err := sb.Close(); err != nil {
@@ -184,6 +147,45 @@ func TestE2EIOUringSQPollKillTerminatesBounded(t *testing.T) {
 						t.Fatalf("kill + close(%s) took %v, want <= 10s", mode, elapsed)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestE2EIOUringSQPoll(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	want := []string{
+		"submit-without-enter",
+		"need-wakeup",
+		"sq-wait",
+		"nonfixed-file",
+		"socket-op",
+		"task-bound-op",
+		"attach-wq",
+		"sq-aff",
+		"limit-eperm",
+		"close-stops-poller",
+		"exit-stops-poller",
+		"creator-thread-exit-transfer",
+		"exec-eownerdead",
+		"idle-transition-stress",
+		"setup-flag-combinations",
+	}
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			code, out := runIOUringProbe(t, b, bin, gvx.IOUringConfig{Enabled: true}, "sqpoll")
+			t.Logf("iouringprobe sqpoll output:\n%s", out)
+			if code != 0 || !strings.Contains(out, "DONE") {
+				t.Fatalf("iouringprobe sqpoll exited with %d\n%s", code, out)
+			}
+			for _, name := range want {
+				if !strings.Contains(out, "PASS "+name+"\n") {
+					t.Errorf("subtest %s did not pass\n%s", name, out)
+				}
+			}
+			if strings.Contains(out, "FAIL ") {
+				t.Errorf("failed subtests:\n%s", out)
 			}
 		})
 	}

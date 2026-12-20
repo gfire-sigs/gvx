@@ -431,6 +431,12 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.
 		AllowSUID:      s.cfg.AllowSUID,
 		IOUringEnabled: s.cfg.IOUring.Enabled,
 	}
+	ioUringOwned := true
+	defer func() {
+		if ioUringOwned {
+			iouring.Shutdown(k.SupervisorContext(), k)
+		}
+	}()
 	k.SetMemoryFile(mf)
 	if s.cfg.Resources.MemoryBytes > 0 {
 		k.SetReportedMemory(reportedMemory(s.cfg.Resources.MemoryBytes, hostRAM))
@@ -466,6 +472,7 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.
 		tk.Destroy()
 		return nil, nil, nil, nil, err
 	}
+	ioUringOwned = false
 	return k, tk, creds, cleanupNetLog, nil
 }
 
@@ -516,6 +523,9 @@ func (s *Sandbox) applyInitialKernelLimits(k *kernel.Kernel) error {
 		// A Registry holds the process-wide task hooks until Shutdown, so
 		// create one only for a sandbox that can use io_uring.
 		return nil
+	}
+	if s.cfg.IOUring.Limits.MaxRegisteredBufferBytes < 0 {
+		return fmt.Errorf("%w: io_uring MaxRegisteredBufferBytes %d must not be negative", ErrInvalidConfig, s.cfg.IOUring.Limits.MaxRegisteredBufferBytes)
 	}
 	ioLimits := iouring.Limits{
 		MaxRings:                 s.cfg.IOUring.Limits.MaxRings,

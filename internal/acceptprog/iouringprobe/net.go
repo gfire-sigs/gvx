@@ -89,25 +89,25 @@ type rawRecvMsgOut struct {
 	Flags      uint32
 }
 
-func init() {
-	registerSubtest("net", "send-recv", testNetSendRecv)
-	registerSubtest("net", "sendmsg-recvmsg-scm-rights", testNetSendMsgRecvMsgSCMRights)
-	registerSubtest("net", "recv-multishot-pbuf", testNetRecvMultishotPbuf)
-	registerSubtest("net", "recvmsg-multishot-header", testNetRecvMsgMultishotHeader)
-	registerSubtest("net", "accept-multishot", testNetAcceptMultishot)
-	registerSubtest("net", "accept-direct-alloc", testNetAcceptDirectAlloc)
-	registerSubtest("net", "connect-inprogress", testNetConnectInProgress)
-	registerSubtest("net", "shutdown", testNetShutdown)
-	registerSubtest("net", "socket-direct", testNetSocketDirect)
-	registerSubtest("net", "bind-listen", testNetBindListen)
-	registerSubtest("net", "send-zc-notif", testNetSendZCNotif)
-	registerSubtest("net", "sendmsg-zc", testNetSendMsgZC)
-	registerSubtest("net", "poll-first", testNetPollFirst)
-	registerSubtest("net", "sock-nonempty", testNetSockNonEmpty)
-	registerSubtest("net", "link-accept-recv", testNetLinkAcceptRecv)
-	registerSubtest("net", "short-waitall", testNetShortWaitall)
-	registerSubtest("net", "sqpoll-net", testNetSQPoll)
-	registerSubtest("net", "exit-armed-recv", testNetExitArmedRecv)
+var netSubtests = []subtest{
+	{"send-recv", testNetSendRecv},
+	{"sendmsg-recvmsg-scm-rights", testNetSendMsgRecvMsgSCMRights},
+	{"recv-multishot-pbuf", testNetRecvMultishotPbuf},
+	{"recvmsg-multishot-header", testNetRecvMsgMultishotHeader},
+	{"accept-multishot", testNetAcceptMultishot},
+	{"accept-direct-alloc", testNetAcceptDirectAlloc},
+	{"connect-inprogress", testNetConnectInProgress},
+	{"shutdown", testNetShutdown},
+	{"socket-direct", testNetSocketDirect},
+	{"bind-listen", testNetBindListen},
+	{"send-zc-notif", testNetSendZCNotif},
+	{"sendmsg-zc", testNetSendMsgZC},
+	{"poll-first", testNetPollFirst},
+	{"sock-nonempty", testNetSockNonEmpty},
+	{"link-accept-recv", testNetLinkAcceptRecv},
+	{"short-waitall", testNetShortWaitall},
+	{"sqpoll-net", testNetSQPoll},
+	{"exit-armed-recv", testNetExitArmedRecv},
 }
 
 func makeLoopbackAddr(port uint16) rawSockAddrIn {
@@ -227,7 +227,7 @@ func newLoopbackUDPSocket() (int, rawSockAddrIn, error) {
 }
 
 func testNetSendRecv() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -320,7 +320,7 @@ func testNetSendRecv() error {
 }
 
 func testNetSendMsgRecvMsgSCMRights() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -455,7 +455,7 @@ func registerMmapPbufRing(r *probeRing, bgid uint16, entries uint32) ([]byte, er
 }
 
 func testNetRecvMultishotPbuf() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -548,7 +548,7 @@ func testNetRecvMultishotPbuf() error {
 	}
 
 	// Also verify ring close with an armed multishot recv exits cleanly without hang.
-	r2, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r2, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -574,7 +574,7 @@ func testNetRecvMultishotPbuf() error {
 }
 
 func testNetRecvMsgMultishotHeader() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -666,7 +666,7 @@ func testNetRecvMsgMultishotHeader() error {
 }
 
 func testNetAcceptMultishot() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -738,7 +738,7 @@ func testNetAcceptMultishot() error {
 	}
 
 	// Also verify ring close with armed multishot accept.
-	r2, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r2, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -754,7 +754,7 @@ func testNetAcceptMultishot() error {
 }
 
 func testNetAcceptDirectAlloc() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -820,7 +820,7 @@ func testNetAcceptDirectAlloc() error {
 }
 
 func testNetConnectInProgress() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -877,7 +877,7 @@ func testNetConnectInProgress() error {
 }
 
 func testNetShutdown() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -915,7 +915,7 @@ func testNetShutdown() error {
 }
 
 func testNetSocketDirect() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -953,7 +953,7 @@ func testNetSocketDirect() error {
 }
 
 func testNetBindListen() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -996,7 +996,7 @@ func testNetBindListen() error {
 }
 
 func testNetSendZCNotif() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -1041,7 +1041,7 @@ func testNetSendZCNotif() error {
 }
 
 func testNetSendMsgZC() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -1096,7 +1096,7 @@ func testNetSendMsgZC() error {
 }
 
 func testNetPollFirst() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -1134,7 +1134,7 @@ func testNetPollFirst() error {
 }
 
 func testNetSockNonEmpty() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}
@@ -1186,7 +1186,7 @@ func testNetSockNonEmpty() error {
 }
 
 func testNetLinkAcceptRecv() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -1256,7 +1256,7 @@ func testNetLinkAcceptRecv() error {
 }
 
 func testNetShortWaitall() error {
-	r, _, err := openRing(16, ioRingSetupNoSQArray, 32)
+	r, err := openRing(16, ioRingSetupNoSQArray, 32)
 	if err != nil {
 		return err
 	}
@@ -1376,7 +1376,7 @@ func testNetShortWaitall() error {
 }
 
 func testNetSQPoll() error {
-	r, _, err := openRingWithParams(16, ioUringParams{
+	r, err := openRingWithParams(16, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 200,
 	})
@@ -1429,7 +1429,7 @@ func testNetSQPoll() error {
 }
 
 func testNetExitArmedRecv() error {
-	r, _, err := openRing(8, ioRingSetupNoSQArray, 16)
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
 	if err != nil {
 		return err
 	}

@@ -434,7 +434,10 @@ func issueTimeoutFallback(_ *IssueContext, _ *Request) Result {
 	return Result{Err: linuxerr.EINVAL}
 }
 
-func safeTimespecDuration(ts linux.Timespec) time.Duration {
+// SafeTimespecDuration converts a valid ts (ts.Sec >= 0 and
+// 0 <= ts.Nsec < 1e9) to a non-negative time.Duration without signed int64
+// overflow, clamping huge values to time.Duration(math.MaxInt64).
+func SafeTimespecDuration(ts linux.Timespec) time.Duration {
 	const maxSec = math.MaxInt64 / int64(time.Second)
 	if ts.Sec < 0 || (ts.Sec == 0 && ts.Nsec <= 0) {
 		return 0
@@ -448,7 +451,7 @@ func safeTimespecDuration(ts linux.Timespec) time.Duration {
 func buildTimerSetting(clock ktime.SampledClock, ts linux.Timespec, flags uint32, multishot bool) (setting ktime.Setting, immediate bool) {
 	now := clock.Now()
 	if flags&linux.IORING_TIMEOUT_ABS != 0 {
-		target := ktime.FromTimespec(ts)
+		target := ktime.FromNanoseconds(int64(SafeTimespecDuration(ts)))
 		if !target.After(now) {
 			return ktime.Setting{}, true
 		}
@@ -457,7 +460,7 @@ func buildTimerSetting(clock ktime.SampledClock, ts linux.Timespec, flags uint32
 			Next:    target,
 		}, false
 	}
-	dur := safeTimespecDuration(ts)
+	dur := SafeTimespecDuration(ts)
 	if dur <= 0 {
 		return ktime.Setting{}, true
 	}
