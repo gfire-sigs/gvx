@@ -421,7 +421,7 @@ While the registering memory manager stays live, `fork` sharers resolve fixed bu
 
 ### 5.3 Provided Buffers
 
-Legacy groups (`PROVIDE_BUFFERS`, `REMOVE_BUFFERS`) store `(addr, len, bid)` lists. Buffer rings (`REGISTER_PBUF_RING`) use guest memory at `ring_addr`, or engine-allocated memory mapped at the `IORING_OFF_PBUF_RING` offset when `IOU_PBUF_RING_MMAP` is set. The head index is private; the guest owns the tail. Selection happens when data is ready, not at arming, so a waiting request never holds a buffer. A selected buffer that the body does not consume returns to its group.
+Legacy groups (`PROVIDE_BUFFERS`, `REMOVE_BUFFERS`) store `(addr, len, bid)` lists. Buffer rings (`REGISTER_PBUF_RING`) use guest memory at `ring_addr`, or engine-allocated memory mapped at the `IORING_OFF_PBUF_RING` offset when `IOU_PBUF_RING_MMAP` is set. The head index is private; the guest owns the tail. Selection happens when data is ready, not at arming, so a waiting request never holds a buffer. A selected buffer that the body does not consume returns to its group. A read that ends with 0 bytes at EOF still consumes its buffer and reports its ID, as Linux does.
 
 `REGISTER_PBUF_STATUS` reports the private head. `IOU_PBUF_RING_INC` returns `EINVAL`.
 

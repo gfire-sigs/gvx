@@ -2976,7 +2976,7 @@ func TestIOUringCoopWakesBlockedOwnerWithReaperAndEventFD(t *testing.T) {
 		}
 		read.UserData = 1102
 		if n, err := queueAndEnter(task, r, read, 0); err != nil || n != 1 {
-			return err
+			return fmt.Errorf("submit read 1102 = (%d, %w), want (1, nil)", n, err)
 		}
 		if err := writeOffTaskWithin(sctx, wFile, []byte("sys-wake"), 5*time.Second); err != nil {
 			return err

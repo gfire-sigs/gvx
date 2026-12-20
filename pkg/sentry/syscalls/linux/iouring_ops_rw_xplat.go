@@ -16,6 +16,7 @@ package linux
 
 import (
 	"io"
+	"math"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -208,18 +209,14 @@ func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 		if _, err := pc.CopyInBytes(hostarch.Addr(sqe.AddrOrSpliceOff), rawIov[:]); err != nil {
 			return linuxerr.EFAULT
 		}
-		iovLen := hostarch.ByteOrder.Uint64(rawIov[8:16])
-		if int64(iovLen) < 0 {
-			return linuxerr.EINVAL
-		}
-		if iovLen > maxIOUringRWCount {
-			iovLen = maxIOUringRWCount
-		}
+		// Linux v6.18 stores iov_len in the u32 rw->len, so only its low 32
+		// bits limit the selected buffer.
+		iovLen := min(uint32(hostarch.ByteOrder.Uint64(rawIov[8:16])), maxIOUringRWCount)
 		req.SetArgs(&rwArgs{
 			Offset:       int64(sqe.OffOrAddrOrCmdOp),
 			RWFlags:      sqe.OpFlags(),
 			BufferSelect: true,
-			MaxLen:       uint32(iovLen),
+			MaxLen:       iovLen,
 		})
 		return nil
 	}
@@ -271,13 +268,25 @@ func rwDataSequence(req *iouring.Request, args *rwArgs) (usermem.IOSequence, err
 
 // rwUseCurPos reports whether the request uses the file position. An
 // offset of -1 or a file that denies positional I/O selects the file
-// position; any other negative offset fails with EINVAL.
+// position. As in Linux v6.18 rw_verify_area, any other negative offset
+// fails with EINVAL, even on a file that denies positional I/O.
 func rwUseCurPos(offset int64, denyPositional bool) (bool, error) {
-	useCurPos := offset == -1 || denyPositional
-	if !useCurPos && offset < 0 {
+	if offset == -1 {
+		return true, nil
+	}
+	if offset < 0 {
 		return false, linuxerr.EINVAL
 	}
-	return useCurPos, nil
+	return denyPositional, nil
+}
+
+// rwCheckEnd returns EINVAL when count bytes from a non-negative offset
+// pass math.MaxInt64, as Linux v6.18 rw_verify_area does.
+func rwCheckEnd(offset, count int64) error {
+	if offset >= 0 && count > 0 && offset > math.MaxInt64-count {
+		return linuxerr.EINVAL
+	}
+	return nil
 }
 
 // rwWouldBlock returns EAGAIN under RWF_NOWAIT and ErrWouldBlock otherwise,
@@ -301,7 +310,9 @@ func readIOUringResult(n, requested int64, err error, nowait, mapWouldBlock bool
 	if n > 0 {
 		return rwTransferred(n, requested)
 	}
-	if err == io.EOF {
+	// A read of 0 bytes with no error is EOF too; for example, netstack
+	// returns it for a socket whose peer has shut down.
+	if err == nil || err == io.EOF {
 		return iouring.Result{Res: 0, ShortIO: requested > 0}
 	}
 	if mapWouldBlock && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
@@ -341,6 +352,9 @@ func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	}
 	useCurPos, err := rwUseCurPos(args.Offset, file.Options().DenyPRead)
 	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	if err := rwCheckEnd(args.Offset, dst.NumBytes()); err != nil {
 		return iouring.Result{Err: err}
 	}
 	opts := vfs.ReadOptions{Flags: args.RWFlags &^ rwfNowait}
@@ -383,17 +397,20 @@ func issueIOUringReadBufSelect(ic *iouring.IssueContext, req *iouring.Request, f
 		Addrs: hostarch.AddrRangeSeqOf(ar),
 	}
 	requested := dst.NumBytes()
+	if err := rwCheckEnd(args.Offset, requested); err != nil {
+		ic.Ring.RecycleBuffer(req)
+		return iouring.Result{Err: err}
+	}
 	n, err := readIOUringFile(ic, file, dst, args.Offset, useCurPos, opts)
-	if n > 0 {
-		res := rwTransferred(n, requested)
-		res.Flags = ic.Ring.CommitBuffer(req)
+	res := readIOUringResult(n, requested, err, nowait, !ic.IsRegular)
+	if res.Err != nil {
+		ic.Ring.RecycleBuffer(req)
 		return res
 	}
-	ic.Ring.RecycleBuffer(req)
-	if err == nil {
-		err = io.EOF
-	}
-	return readIOUringResult(0, requested, err, nowait, !ic.IsRegular)
+	// Linux v6.18 kiocb_done consumes the buffer for any result >= 0,
+	// including 0 bytes at EOF, and reports its ID in the CQE.
+	res.Flags = ic.Ring.CommitBuffer(req)
+	return res
 }
 
 func readRegularLoop(ctx context.Context, file *vfs.FileDescription, dst usermem.IOSequence, offset int64, useCurPos bool, opts vfs.ReadOptions) (int64, error) {
@@ -413,6 +430,9 @@ func readRegularLoop(ctx context.Context, file *vfs.FileDescription, dst usermem
 func writeIOUringResult(ic *iouring.IssueContext, n, requested int64, err error, nowait, mapWouldBlock bool) iouring.Result {
 	if n > 0 {
 		return rwTransferred(n, requested)
+	}
+	if err == nil {
+		return iouring.Result{Res: 0, ShortIO: requested > 0}
 	}
 	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
 		sendIOUringSignal(ic, linux.SIGXFSZ)
@@ -443,6 +463,9 @@ func issueIOUringWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 	}
 	useCurPos, err := rwUseCurPos(args.Offset, file.Options().DenyPWrite)
 	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	if err := rwCheckEnd(args.Offset, src.NumBytes()); err != nil {
 		return iouring.Result{Err: err}
 	}
 	opts := vfs.WriteOptions{Flags: args.RWFlags &^ rwfNowait}
