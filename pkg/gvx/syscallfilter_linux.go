@@ -374,7 +374,8 @@ func embedderRules(cfg Config, hostDirs, volumes bool) seccomp.SyscallRules {
 		})
 		if !statxSupported() {
 			// hostfs stats entries with fstatat when the kernel has no
-			// statx (Linux before 4.11), with the flags it gives statx.
+			// statx (Linux before 4.11). fstatat accepts AT_NO_AUTOMOUNT
+			// since Linux 2.6.38 (ignored on 3.1 to 4.10, implied on 4.11+).
 			rules.Add(unix.SYS_NEWFSTATAT, seccomp.PerArg{
 				seccomp.NonNegativeFD{},
 				seccomp.AnyValue{},
@@ -621,6 +622,8 @@ func extensionSeccompRules(recvMsgFDs []int) seccomp.SyscallRules {
 }
 
 // statxSupported reports whether the host kernel implements statx(2).
+// Only ENOSYS triggers fallback, matching host.go and openat2Supported.
+// Callers must invoke this probe before installing the seccomp filter.
 var statxSupported = sync.OnceValue(func() bool {
 	var st unix.Statx_t
 	err := unix.Statx(-1, "", 0, 0, &st)

@@ -34,7 +34,7 @@ func probeCaseInsensitive(*os.File) (bool, error) {
 }
 
 // volumeTrust has no state on Linux. The birth time check in statxToHostInfo
-// decides for each entry whether it has an identity.
+// decides entry identity; the statToHostInfo fallback leaves fidOK false.
 type volumeTrust struct{}
 
 func newVolumeTrust(*os.File) (*volumeTrust, error) { return &volumeTrust{}, nil }

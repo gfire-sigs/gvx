@@ -55,7 +55,7 @@ Exceeding the process budget returns `ENOSPC` to `inotify_add_watch(2)`.
 
 ### 2.5 Identity-Keyed `.gvx_meta` Journal and Multi-Sandbox Locking
 
-`.gvx_meta` (format v4, magic `GVXMETA`) is a CRC-32C-framed journal storing modes, `uid`/`gid`, virtual symlinks, special nodes, and xattrs. Records key on host file identity (`FILE_ID_INFO` + serial on Windows, device + inode + `statx` birth on Linux 4.11 and later, or device + inode on macOS); older Linux kernels have no `statx` and use path keys. Hard links share one record, and atomic temp-file renames adopt orphaned records (clearing SUID/SGID) via directory-identity hints; volumes failing `StableIDs` use path keys.
+`.gvx_meta` (format v4, magic `GVXMETA`) is a CRC-32C-framed journal storing modes, `uid`/`gid`, virtual symlinks, special nodes, and xattrs. Records key on host file identity (`FILE_ID_INFO` + serial on Windows, device + inode + `statx` birth on Linux 4.11+, or device + inode on macOS). Older Linux kernels lack `statx` and use path keys. Hard links share one record, and atomic temp-file renames adopt orphaned records (clearing SUID/SGID) via directory-identity hints; volumes failing `StableIDs` use path keys.
 
 Flushes batch every 250 ms (or immediately on `fsync`/`O_SYNC`), compacting above 64 MiB or `2 * live + 1,024` operations. Table memory caps at 512 MiB (~1,100,000 records, returning `ENOSPC` above), and a sweeper reaps deleted entries after two passes. Concurrent sandboxes sharing a host directory synchronize reads and flushes via `.gvx_meta.lock` opened before lockdown.
 

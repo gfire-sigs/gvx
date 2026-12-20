@@ -88,18 +88,7 @@ func compileStatxFilter(t *testing.T, hostDirs bool) bpf.Program {
 
 func execStatx(t *testing.T, compiled bpf.Program, dirfd, flags, mask uint64) linux.BPFAction {
 	t.Helper()
-	data := linux.SeccompData{
-		Nr:   unix.SYS_STATX,
-		Arch: testAuditArch(t),
-		Args: [6]uint64{dirfd, 0x1000, flags, mask, 0x2000, 0},
-	}
-	buf := make([]byte, data.SizeBytes())
-	data.MarshalUnsafe(buf)
-	ret, err := bpf.Exec[bpf.NativeEndian](compiled, buf)
-	if err != nil {
-		t.Fatalf("bpf.Exec: %v", err)
-	}
-	return linux.BPFAction(ret)
+	return execSyscallAction(t, compiled, unix.SYS_STATX, [6]uint64{dirfd, 0x1000, flags, mask, 0x2000, 0})
 }
 
 // TestHostFilesystemRulesAllowTheStatxCalls compiles and executes the real
@@ -156,7 +145,7 @@ func TestHostFilesystemRulesAllowTheStatxCalls(t *testing.T) {
 	}
 }
 
-func execSyscall(t *testing.T, compiled bpf.Program, nr int32, args [6]uint64) bool {
+func execSyscallAction(t *testing.T, compiled bpf.Program, nr int32, args [6]uint64) linux.BPFAction {
 	t.Helper()
 	data := linux.SeccompData{Nr: nr, Arch: testAuditArch(t), Args: args}
 	buf := make([]byte, data.SizeBytes())
@@ -165,14 +154,19 @@ func execSyscall(t *testing.T, compiled bpf.Program, nr int32, args [6]uint64) b
 	if err != nil {
 		t.Fatalf("bpf.Exec: %v", err)
 	}
-	return linux.BPFAction(ret) == linux.SECCOMP_RET_ALLOW
+	return linux.BPFAction(ret)
 }
 
-// TestHostFilesystemRulesAllowTheFstatatFallback verifies the calls that
-// hostfs makes instead of statx on a kernel without it (Linux before 4.11):
-// fstatat on a pinned directory with AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT,
-// allowed only with mounted host directories and only when the kernel has no
-// statx, and fstat on a descriptor, which the base rules allow.
+func execSyscall(t *testing.T, compiled bpf.Program, nr int32, args [6]uint64) bool {
+	t.Helper()
+	return execSyscallAction(t, compiled, nr, args) == linux.SECCOMP_RET_ALLOW
+}
+
+// TestHostFilesystemRulesAllowTheFstatatFallback verifies the pre-4.11 fallback
+// seccomp rules. fstatat with AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT is allowed
+// only with host directories and no statx. The AT_SYMLINK_NOFOLLOW rule stays
+// active in both modes, and base rules always allow fstat.
+// Not parallel because it swaps statxSupported.
 func TestHostFilesystemRulesAllowTheFstatatFallback(t *testing.T) {
 	const (
 		pathFlags = uint64(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT)
@@ -192,12 +186,17 @@ func TestHostFilesystemRulesAllowTheFstatatFallback(t *testing.T) {
 		if got := fstatat(with, 3, pathFlags); got != !haveStatx {
 			t.Errorf("statx=%v hostDirs=true: fstatat(%#x) allow=%v, want %v", haveStatx, pathFlags, got, !haveStatx)
 		}
+		if !fstatat(with, 3, unix.AT_SYMLINK_NOFOLLOW) {
+			t.Errorf("statx=%v hostDirs=true: fstatat(AT_SYMLINK_NOFOLLOW) rejected", haveStatx)
+		}
 		if fstatat(without, 3, pathFlags) {
 			t.Errorf("statx=%v hostDirs=false: fstatat(%#x) allowed", haveStatx, pathFlags)
 		}
 		for _, c := range []struct{ dirfd, flags uint64 }{
 			{atFDCWD, pathFlags},
+			{3, 0},
 			{3, pathFlags | unix.AT_STATX_DONT_SYNC},
+			{3, pathFlags | unix.AT_STATX_FORCE_SYNC},
 			{3, unix.AT_EMPTY_PATH},
 		} {
 			if fstatat(with, c.dirfd, c.flags) {

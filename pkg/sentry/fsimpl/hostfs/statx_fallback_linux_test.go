@@ -34,6 +34,9 @@ func TestStatInfoWithoutStatx(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("hello"), 0o640); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(filepath.Join(dir, "file"), 0o640); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("file", filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
@@ -54,14 +57,20 @@ func TestStatInfoWithoutStatx(t *testing.T) {
 	statxWant := func(fd int, name string, flags int) (hostInfo, bool) {
 		var st unix.Statx_t
 		if err := unix.Statx(fd, name, flags, statxMask, &st); err != nil {
-			return hostInfo{}, false
+			if errors.Is(err, unix.ENOSYS) {
+				return hostInfo{}, false
+			}
+			t.Fatalf("statx(%q): %v", name, err)
 		}
 		info := statxToHostInfo(&st)
 		info.fid.btime, info.fidOK, info.btime = 0, false, info.ctime
 		return info, true
 	}
 	fileWant, haveStatx := statxWant(dirFD, "file", unix.AT_SYMLINK_NOFOLLOW)
-	linkWant, _ := statxWant(dirFD, "link", unix.AT_SYMLINK_NOFOLLOW)
+	linkWant, linkHaveStatx := statxWant(dirFD, "link", unix.AT_SYMLINK_NOFOLLOW)
+	if linkHaveStatx != haveStatx {
+		t.Fatalf("statx availability mismatch: file=%v link=%v", haveStatx, linkHaveStatx)
+	}
 	if !haveStatx {
 		t.Log("the kernel has no statx, so the test checks only the fields it created")
 	}
@@ -104,11 +113,10 @@ func TestStatInfoWithoutStatx(t *testing.T) {
 	}
 }
 
-// TestFstatatCallMatchesTheSeccompRule verifies the calls that replace statx
-// on a kernel without it: fstat for a descriptor, and fstatat with
-// AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT for a name, the only flags that the
-// seccomp rule in embedderRules allows. fstatat rejects the statx sync flags
-// before Linux 4.11, which a newer test host cannot show.
+// TestFstatatCallMatchesTheSeccompRule verifies the fallback syscalls that
+// replace statx on older kernels. Descriptors use fstat. Names use fstatat
+// with AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT, matching embedderRules.
+// fstatat rejects statx sync flags before Linux 4.11.
 func TestFstatatCallMatchesTheSeccompRule(t *testing.T) {
 	const pathFlags = unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT
 	for _, tc := range []struct {
