@@ -3499,9 +3499,12 @@ func checkMultishotTimeoutEndsOnFullCQ(task *kernel.Task, r *taskRingCursor, tsA
 		return fmt.Errorf("enter multishot = (%d, %w), want (1, nil)", n, err)
 	}
 
-	// Wait slightly past another period so the 5th tick hits full CQ,
-	// posts final CQE without F_MORE into overflow, and terminates.
-	time.Sleep(15 * time.Millisecond)
+	// Wait until the 5th tick hits the full CQ and posts its final CQE
+	// without F_MORE into overflow. A fixed sleep is too short on hosts
+	// whose timer resolution is about 15 ms, such as Windows.
+	if err := waitCQOverflow(task, r, 5*time.Second); err != nil {
+		return err
+	}
 
 	got, err := reapCQEsAcrossEnters(task, r, 8)
 	if err != nil {
@@ -3518,6 +3521,25 @@ func checkMultishotTimeoutEndsOnFullCQ(task *kernel.Task, r *taskRingCursor, tsA
 		return fmt.Errorf("first multishot CQE missing F_MORE: %+v", got[0])
 	}
 	return nil
+}
+
+// waitCQOverflow polls the SQ ring flags of r until IORING_SQ_CQ_OVERFLOW
+// is set, or fails after d.
+func waitCQOverflow(task *kernel.Task, r *taskRingCursor, d time.Duration) error {
+	deadline := time.Now().Add(d)
+	for {
+		flags, err := getUserU32(task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Flags))
+		if err != nil {
+			return err
+		}
+		if flags&linux.IORING_SQ_CQ_OVERFLOW != 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("IORING_SQ_CQ_OVERFLOW not set after %v (sq flags %#x)", d, flags)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // reapCQEsAcrossEnters runs rounds passes. Each pass consumes every visible
