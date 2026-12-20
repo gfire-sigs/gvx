@@ -63,6 +63,11 @@ func waitCQTailSpin(r *probeRing, want uint32, timeout time.Duration) error {
 		if r.cqTail() >= want {
 			return nil
 		}
+		// The poller may go idle before it sees the SQEs, for example on a
+		// slow emulated host. Wake it as liburing does.
+		if r.sqHead() != r.sqTail() && r.sqFlags()&ioRingSQNeedWakeup != 0 {
+			_, _ = r.enter(0, 0, ioRingEnterSQWakeup, nil, 0)
+		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out waiting for cq.tail >= %d (got %d, sqHead=%d, sqTail=%d, sqFlags=%#x)",
 				want, r.cqTail(), r.sqHead(), r.sqTail(), r.sqFlags())

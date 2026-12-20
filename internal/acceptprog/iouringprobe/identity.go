@@ -189,6 +189,10 @@ func checkPostSetuidWriteEPERM(r *probeRing, fd int, data []byte) error {
 }
 
 func testIdentityRestrictions() error {
+	// A registered ring index belongs to the registering thread, so the
+	// registration and every registered-ring enter must run on one thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	r, err := openRing(8, ioRingSetupRDisabled|ioRingSetupNoSQArray, 0)
 	if err != nil {
 		return err
