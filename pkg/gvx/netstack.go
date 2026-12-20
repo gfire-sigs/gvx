@@ -59,7 +59,7 @@ func (s *Sandbox) initNetstackWithMode(forRestore bool) error {
 		return s.initPortForwarder()
 
 	case NetModeNAT:
-		return s.initNATStack()
+		return s.initNATStack(forRestore)
 
 	case NetModeWireGuard:
 		if err := s.initWireGuardStack(); err != nil {

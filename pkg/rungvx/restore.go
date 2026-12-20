@@ -47,6 +47,7 @@ type restoreConfig struct {
 	controlSocket    string
 	controlTokenFile string
 	linkSocket       string
+	extraLinks       []extraLinkSpec
 }
 
 // parseRestoreArgs converts `rungvx restore` arguments into a restoreConfig.
@@ -94,6 +95,10 @@ func parseRestoreArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr 
 	if err != nil {
 		return usageError("%v", err)
 	}
+	extraLinks, err := flags.parseExtraLinks(cfg.NetworkMode)
+	if err != nil {
+		return usageError("%v", err)
+	}
 	for _, spec := range attachBindFlags {
 		m, err := parseAttachBindSpec(spec)
 		if err != nil {
@@ -135,6 +140,7 @@ func parseRestoreArgsWithPlugins(args []string, stdin io.Reader, stdout, stderr 
 		controlSocket:    ctrlSock,
 		controlTokenFile: strings.TrimSpace(flags.controlTokenFile),
 		linkSocket:       linkSocket,
+		extraLinks:       extraLinks,
 	}, 0, false
 }
 
@@ -173,6 +179,12 @@ func restoreSubcommandWithPlugins(ctx context.Context, args []string, stdin io.R
 		defer stopHelper()
 	}
 	if !dialLinkSocket(ctx, &rc.cfg, rc.linkSocket, "rungvx restore", stderr) {
+		if rc.cfg.ControlListener != nil {
+			_ = rc.cfg.ControlListener.Close()
+		}
+		return 1
+	}
+	if !dialExtraLinkSockets(ctx, &rc.cfg, rc.extraLinks, "rungvx restore", stderr) {
 		if rc.cfg.ControlListener != nil {
 			_ = rc.cfg.ControlListener.Close()
 		}

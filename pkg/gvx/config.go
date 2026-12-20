@@ -27,6 +27,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -300,6 +301,18 @@ type IOUringLimits struct {
 // handle. Callers separate usage errors from runtime failures with errors.Is.
 var ErrInvalidConfig = errors.New("gvx: invalid configuration")
 
+// LinkNIC describes an extra L3 packet-link NIC attached alongside NAT eth0.
+type LinkNIC struct {
+	// Name is the guest interface name (1..15 bytes, excluding lo and eth0).
+	Name string
+	// Conn is the pre-connected stream carrying 4-byte big-endian
+	// length-prefixed L3 IP packets. New and Restore take ownership of Conn.
+	Conn net.Conn
+	// MTU sets the initial L3 MTU (68..65535). Zero selects
+	// netbackend.DefaultPacketLinkMTU (1500).
+	MTU uint32
+}
+
 // Config configures a gvx Sandbox instance.
 type Config struct {
 	// Platform selects the execution backend ("auto", "whpx", "hvf", "kvm", or "systrap").
@@ -321,6 +334,14 @@ type Config struct {
 	// LinkMTU sets the initial L3 MTU of eth0 in NetModeLink (68..65535). Zero
 	// selects netbackend.DefaultPacketLinkMTU (1500).
 	LinkMTU uint32
+
+	// ExtraLinks attaches one or more extra framed L3 packet-link NICs
+	// alongside NAT eth0 when NetworkMode is NetModeNAT. Each NIC comes up with
+	// no addresses or routes; the default route and NAT egress policy stay on
+	// eth0. New and Restore take ownership of every Conn and close it on error
+	// or Sandbox.Close. Checkpoints do not record sockets; pass fresh
+	// connections on Restore.
+	ExtraLinks []LinkNIC
 
 	// NetworkBandwidth limits guest transmit and receive in NAT mode. A zero
 	// rate leaves that direction unlimited.
@@ -779,6 +800,88 @@ func ParseDNSStubAddrs(raw []string) ([]netip.AddrPort, error) {
 
 // normalize applies defaults and rejects contradictory settings before New
 // opens any host handle. Every rejection wraps ErrInvalidConfig.
+func (c *Config) validateExtraLinks() error {
+	if len(c.ExtraLinks) == 0 {
+		return nil
+	}
+	if c.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: ExtraLinks requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if len(c.ExtraLinks) > netbackend.MaxExtraLinks {
+		return fmt.Errorf("%w: ExtraLinks count %d exceeds limit %d", ErrInvalidConfig, len(c.ExtraLinks), netbackend.MaxExtraLinks)
+	}
+	seenNames := make(map[string]struct{}, len(c.ExtraLinks))
+	seenConns := make(map[any]struct{}, len(c.ExtraLinks))
+	for _, ln := range c.ExtraLinks {
+		if err := validateOneExtraLink(ln, seenNames, seenConns); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isConnComparable(c net.Conn) bool {
+	if c == nil {
+		return true
+	}
+	return isValueComparable(reflect.ValueOf(c))
+}
+
+func isValueComparable(v reflect.Value) bool {
+	if !v.IsValid() {
+		return true
+	}
+	switch v.Kind() {
+	case reflect.Slice, reflect.Map, reflect.Func:
+		return false
+	case reflect.Interface:
+		if v.IsNil() {
+			return true
+		}
+		return isValueComparable(v.Elem())
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if !isValueComparable(v.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := range v.Len() {
+			if !isValueComparable(v.Index(i)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return v.Type().Comparable()
+	}
+}
+
+func validateOneExtraLink(ln LinkNIC, seenNames map[string]struct{}, seenConns map[any]struct{}) error {
+	if err := netbackend.ValidateExtraLinkName(ln.Name); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if _, dup := seenNames[ln.Name]; dup {
+		return fmt.Errorf("%w: duplicate extra link name %q", ErrInvalidConfig, ln.Name)
+	}
+	seenNames[ln.Name] = struct{}{}
+	if err := netbackend.ValidatePacketLinkConn(ln.Conn); err != nil {
+		return fmt.Errorf("%w: extra link %q: %w", ErrInvalidConfig, ln.Name, err)
+	}
+	if !isConnComparable(ln.Conn) {
+		return fmt.Errorf("%w: extra link %q uses a non-comparable net.Conn", ErrInvalidConfig, ln.Name)
+	}
+	if _, dup := seenConns[ln.Conn]; dup {
+		return fmt.Errorf("%w: extra link %q reuses a net.Conn", ErrInvalidConfig, ln.Name)
+	}
+	seenConns[ln.Conn] = struct{}{}
+	if ln.MTU != 0 && (ln.MTU < netbackend.PacketLinkMinMTU || ln.MTU > netbackend.PacketLinkMaxMTU) {
+		return fmt.Errorf("%w: extra link %q MTU %d out of range [%d, %d]", ErrInvalidConfig, ln.Name, ln.MTU, netbackend.PacketLinkMinMTU, netbackend.PacketLinkMaxMTU)
+	}
+	return nil
+}
+
 func (c *Config) normalize() error {
 	return c.normalizeWithMode(false)
 }
@@ -890,6 +993,9 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 		if c.LinkMTU != 0 {
 			return fmt.Errorf("%w: LinkMTU requires network mode %q", ErrInvalidConfig, NetModeLink)
 		}
+	}
+	if err := c.validateExtraLinks(); err != nil {
+		return err
 	}
 	if err := c.NetworkBandwidth.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)

@@ -81,8 +81,8 @@ func populateDefaultEtcFiles(sctx gvcontext.Context, vfsObj *vfs.VirtualFilesyst
 }
 
 // initNATStack initializes the L4 NAT network stack and pre-binds any
-// configured host port forwarders before lockdown.
-func (s *Sandbox) initNATStack() error {
+// configured host port forwarders and extra packet-link NICs before lockdown.
+func (s *Sandbox) initNATStack(forRestore bool) error {
 	customNATRelays := s.cfg.StreamInterceptor != nil || s.cfg.LookupHost != nil
 	if !customNATRelays && (s.controlListener() != nil || s.cfg.NetworkBandwidth != (netbackend.BandwidthRates{})) {
 		s.bandwidth = netbackend.NewBandwidthShaper(s.cfg.NetworkBandwidth)
@@ -130,7 +130,39 @@ func (s *Sandbox) initNATStack() error {
 	s.netStack = st
 	s.natForwarder = fwd
 	s.guestResolvConf = fwd.GuestResolvConf()
-	return s.initPortForwarder()
+	if err := s.initPortForwarder(); err != nil {
+		return err
+	}
+	return s.initExtraLinks(forRestore)
+}
+
+// initExtraLinks transfers ownership of every Config.ExtraLinks[i].Conn to
+// netbackend, attaches each NIC on fresh boots, and leaves tuned links ready
+// for attachment before restored.Restore on checkpoint restores.
+func (s *Sandbox) initExtraLinks(forRestore bool) error {
+	for _, ln := range s.cfg.ExtraLinks {
+		s.extraLinkConnsTransferred++
+		pl, err := netbackend.NewExtraPacketLink(netbackend.ExtraPacketLinkConfig{
+			Name:   ln.Name,
+			Conn:   ln.Conn,
+			MTU:    ln.MTU,
+			Tuning: s.cfg.Tuning,
+		})
+		if err != nil {
+			return err
+		}
+		s.extraLinks = append(s.extraLinks, pl)
+		if forRestore {
+			continue
+		}
+		if _, err := pl.AttachExtraNIC(s.netStack, nil, nil); err != nil {
+			return err
+		}
+		if err := pl.StartLoops(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // initPortForwarder pre-binds host listeners for all configured port forwards
