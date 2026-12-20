@@ -99,6 +99,7 @@ func TestE2EIOUringCore(t *testing.T) {
 		"no-sqarray",
 		"sq-dropped",
 		"r-disabled-ebadfd",
+		"scm-rights-einval",
 	}
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {

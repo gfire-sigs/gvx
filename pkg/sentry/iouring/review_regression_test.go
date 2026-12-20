@@ -244,7 +244,7 @@ func TestQuiesceScrubsDeadBufferAndPbufRingMMs(t *testing.T) {
 }
 
 // TestRingDeniesSCMRights verifies that Ring implements the SCM_RIGHTS denial
-// seam so Unix socket control messages reject ring FDs with EBADF and cannot
+// seam so Unix socket control messages reject ring FDs with EINVAL and cannot
 // form uncollectable Ring <-> AF_UNIX cycles.
 func TestRingDeniesSCMRights(t *testing.T) {
 	ctx, _, _, _ := newTestEnv(t, "iouring-deny-scm-rights")

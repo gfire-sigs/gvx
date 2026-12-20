@@ -18,6 +18,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -44,6 +45,44 @@ var coreSubtests = []subtest{
 	{"sq-dropped", testSQDropped},
 	{"r-disabled-ebadfd", testRDisabledEBADFD},
 	{"submit-under-signal-storm", testSubmitUnderSignalStorm},
+	{"scm-rights-einval", testSCMRightsRingEINVAL},
+}
+
+// testSCMRightsRingEINVAL verifies that a ring descriptor cannot travel over
+// SCM_RIGHTS. Linux v6.18 net/core/scm.c:scm_fp_copy returns EINVAL for an
+// io_uring file. A pipe descriptor in the same message shape must still pass,
+// so the EINVAL comes from the ring and not from the message.
+func testSCMRightsRingEINVAL() error {
+	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("socketpair: %w", err)
+	}
+	defer unix.Close(sp[0])
+	defer unix.Close(sp[1])
+
+	var pfd [2]int
+	if err := unix.Pipe2(pfd[:], unix.O_CLOEXEC); err != nil {
+		return fmt.Errorf("pipe2: %w", err)
+	}
+	defer unix.Close(pfd[0])
+	defer unix.Close(pfd[1])
+	if err := unix.Sendmsg(sp[0], []byte{'p'}, unix.UnixRights(pfd[0]), nil, 0); err != nil {
+		return fmt.Errorf("sendmsg(pipe fd) = %w, want success", err)
+	}
+
+	r, err := openRing(4, 0, 0)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	err = unix.Sendmsg(sp[0], []byte{'r'}, unix.UnixRights(r.fd), nil, 0)
+	if err == nil {
+		return errors.New("sendmsg(ring fd) succeeded, want EINVAL")
+	}
+	if err != unix.EINVAL {
+		return fmt.Errorf("sendmsg(ring fd) = %w, want EINVAL", err)
+	}
+	return nil
 }
 
 func testSetupParams() error {
