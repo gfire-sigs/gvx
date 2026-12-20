@@ -2,6 +2,37 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.42.10002026121400] - 2026-12-20
+
+This minor release wires the pure-Go `io_uring` guest syscalls behind an opt-in switch (`-io-uring` / `Config.IOUring`), refuses `io_uring` descriptors in `SCM_RIGHTS` with `EINVAL`, adds extra in-guest NAT DNS stub listeners and lowercase `/etc/hosts` aliases, adds extra L3 packet-link NICs alongside NAT `eth0`, and adds a `hostfs` `fstatat` fallback for pre-4.11 Linux kernels. Existing `v0.41.10052026121400` checkpoint archives remain load-compatible when `io_uring` is disabled; sandboxes with `io_uring` enabled write manifest version 4 (`io_uring: true`) and require matching `Config.IOUring.Enabled` on restore.
+
+### Sentry and `io_uring`
+
+- **Opt-in `io_uring` syscall wiring (`pkg/sentry/syscalls/linux`, `pkg/sentry/iouring`, `pkg/gvx`, `pkg/rungvx`, `docs/components/io-uring.md`, `e2e/`)** (#548):
+  - Routes `io_uring_setup` (425), `io_uring_enter` (426), and `io_uring_register` (427) on `amd64` and `arm64` to `pkg/sentry/iouring` behind `Config.IOUring.Enabled` and `rungvx run -io-uring` (disabled by default, returning `ENOSYS`).
+  - Exposes `Config.IOUring.Limits` (defaulting zero fields and rejecting negative values with `ErrInvalidConfig`) and registers the core engine opcodes (`NOP`, `POLL_ADD`, `POLL_REMOVE`, `TIMEOUT`, `TIMEOUT_REMOVE`, `ASYNC_CANCEL`, and `LINK_TIMEOUT`) along with register opcodes.
+  - Adds two-phase `io_uring` quiesce for `Pause` and `Checkpoint` (`ErrPauseIOUringBusy`, `ErrCheckpointIOUringBusy`, manifest version 4 with `io_uring`), resumes checkpoint teardown in strict reverse quiesce order, and parks restored tasks across `Kernel.Start` before `StartAfterRestore`.
+  - Adds 41 syscall tests, 15 sandbox pause/checkpoint/restore tests, and 10 guest `iouringprobe` E2E tests across backends and 16 KiB / Android suites.
+- **`SCM_RIGHTS` refusal errno parity (`pkg/sentry/socket/control`, `internal/acceptprog/iouringprobe`, `e2e/`)** (#561):
+  - Returns `EINVAL` instead of `EBADF` in `NewSCMRights` when a file reports `DenySCMRights()`, matching Linux v6.18 `net/core/scm.c:scm_fp_copy` while preserving fd-by-fd `EBADF` ordering for invalid descriptors.
+  - Adds the `scm-rights-einval` guest subtest to `iouringprobe` and `TestE2EIOUringCore`.
+
+### Netstack and Networking
+
+- **Extra in-guest DNS stub addresses and lowercase `/etc/hosts` aliases (`pkg/netbackend`, `pkg/gvx`, `pkg/rungvx`, `pkg/tcpip/stack`, `e2e/`)** (#559, fixes #554):
+  - Adds `Config.DNSStubAddrs` and repeatable `--dns-stub` (`run` and `restore`) in NAT mode so guests can query extra stub listeners (such as `127.0.0.11:53` and `10.0.2.53:53`) over UDP and TCP through the virtual DNS relay alongside `10.0.2.3:53`.
+  - Aligns `NATPolicy` explicit stub matching before the `10.0.2.3:53` fallback across admission, replies, upstream tracking, TX bandwidth shaping, and live replacement revocation.
+  - Keeps `dnsStubLoopbackEndpoint` unsavable across checkpoint/restore (`preserve_restore_xplat.go` checks `NetworkLinkEndpoint` before `IsLoopback`) and emits a lowercase `/etc/hosts` alias for mixed-case hostnames.
+- **Extra L3 packet-link NICs alongside NAT `eth0` (`pkg/netbackend`, `pkg/gvx`, `pkg/rungvx`, `e2e/`)** (#560, fixes #558):
+  - Adds `Config.ExtraLinks` and repeatable `--link-nic name=NAME,socket=PATH[,mtu=N]` (`run` and `restore`) in NAT mode, reusing `packet_link` framing and socket handling without owning or closing the shared NAT stack.
+  - Snapshots and reapplies per-NIC `nic_id`, addresses, MTU, and routes by configured name under `CheckpointManifest.ExtraLinks` across checkpoint and restore, preserving stable NIC IDs regardless of slice order.
+
+### Filesystems and Host Compatibility
+
+- **Pre-4.11 Linux `hostfs` `fstatat` fallback (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`)** (#541):
+  - Falls back from `statx` to `fstatat` (and `fstat` for open descriptors) after the first `ENOSYS` on Linux kernels before 4.11 (such as 4.9 kernels on upgraded Android 11/12 devices).
+  - Keeps `.gvx_meta` records keyed by path when birth time is unavailable and allows `fstatat` in the Sentry seccomp filter only when the host kernel lacks `statx`.
+
 ## [v0.41.10052026121400] - 2026-12-17
 
 This patch release syncs upstream gVisor from `release-20261207.4` (`be2bd80cce`) to `release-20261214.0` (`6ef94a75066d`, 27 upstream commits) and ports memory-proportional TCP receive buffer clamping to `gvx` netstack initialization. Because upstream `gofer`/`nvproxy` state schemas and `guestNetnsCreator` gained saved fields, checkpoints from earlier `v0.41.x` releases are not load-compatible with this release.
