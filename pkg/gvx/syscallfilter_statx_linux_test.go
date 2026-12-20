@@ -88,18 +88,7 @@ func compileStatxFilter(t *testing.T, hostDirs bool) bpf.Program {
 
 func execStatx(t *testing.T, compiled bpf.Program, dirfd, flags, mask uint64) linux.BPFAction {
 	t.Helper()
-	data := linux.SeccompData{
-		Nr:   unix.SYS_STATX,
-		Arch: testAuditArch(t),
-		Args: [6]uint64{dirfd, 0x1000, flags, mask, 0x2000, 0},
-	}
-	buf := make([]byte, data.SizeBytes())
-	data.MarshalUnsafe(buf)
-	ret, err := bpf.Exec[bpf.NativeEndian](compiled, buf)
-	if err != nil {
-		t.Fatalf("bpf.Exec: %v", err)
-	}
-	return linux.BPFAction(ret)
+	return execSyscallAction(t, compiled, unix.SYS_STATX, [6]uint64{dirfd, 0x1000, flags, mask, 0x2000, 0})
 }
 
 // TestHostFilesystemRulesAllowTheStatxCalls compiles and executes the real
@@ -153,5 +142,71 @@ func TestHostFilesystemRulesAllowTheStatxCalls(t *testing.T) {
 				t.Errorf("hostDirs=false allow=%v, want %v", gotWithout, tc.wantWithout)
 			}
 		})
+	}
+}
+
+func execSyscallAction(t *testing.T, compiled bpf.Program, nr int32, args [6]uint64) linux.BPFAction {
+	t.Helper()
+	data := linux.SeccompData{Nr: nr, Arch: testAuditArch(t), Args: args}
+	buf := make([]byte, data.SizeBytes())
+	data.MarshalUnsafe(buf)
+	ret, err := bpf.Exec[bpf.NativeEndian](compiled, buf)
+	if err != nil {
+		t.Fatalf("bpf.Exec: %v", err)
+	}
+	return linux.BPFAction(ret)
+}
+
+func execSyscall(t *testing.T, compiled bpf.Program, nr int32, args [6]uint64) bool {
+	t.Helper()
+	return execSyscallAction(t, compiled, nr, args) == linux.SECCOMP_RET_ALLOW
+}
+
+// TestHostFilesystemRulesAllowTheFstatatFallback verifies the pre-4.11 fallback
+// seccomp rules. fstatat with AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT is allowed
+// only with host directories and no statx. The AT_SYMLINK_NOFOLLOW rule stays
+// active in both modes, and base rules always allow fstat.
+// Not parallel because it swaps statxSupported.
+func TestHostFilesystemRulesAllowTheFstatatFallback(t *testing.T) {
+	const (
+		pathFlags = uint64(unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT)
+		atFDCWD   = ^uint64(0) - 99 // uint64(int64(AT_FDCWD)) == -100
+	)
+	saved := statxSupported
+	t.Cleanup(func() { statxSupported = saved })
+
+	for _, haveStatx := range []bool{false, true} {
+		statxSupported = func() bool { return haveStatx }
+		with := compileStatxFilter(t, true)
+		without := compileStatxFilter(t, false)
+		fstatat := func(prog bpf.Program, dirfd, flags uint64) bool {
+			return execSyscall(t, prog, unix.SYS_NEWFSTATAT, [6]uint64{dirfd, 0x1000, 0x2000, flags})
+		}
+
+		if got := fstatat(with, 3, pathFlags); got != !haveStatx {
+			t.Errorf("statx=%v hostDirs=true: fstatat(%#x) allow=%v, want %v", haveStatx, pathFlags, got, !haveStatx)
+		}
+		if !fstatat(with, 3, unix.AT_SYMLINK_NOFOLLOW) {
+			t.Errorf("statx=%v hostDirs=true: fstatat(AT_SYMLINK_NOFOLLOW) rejected", haveStatx)
+		}
+		if fstatat(without, 3, pathFlags) {
+			t.Errorf("statx=%v hostDirs=false: fstatat(%#x) allowed", haveStatx, pathFlags)
+		}
+		for _, c := range []struct{ dirfd, flags uint64 }{
+			{atFDCWD, pathFlags},
+			{3, 0},
+			{3, pathFlags | unix.AT_STATX_DONT_SYNC},
+			{3, pathFlags | unix.AT_STATX_FORCE_SYNC},
+			{3, unix.AT_EMPTY_PATH},
+		} {
+			if fstatat(with, c.dirfd, c.flags) {
+				t.Errorf("statx=%v hostDirs=true: fstatat(dirfd %#x, flags %#x) allowed", haveStatx, c.dirfd, c.flags)
+			}
+		}
+		for _, prog := range []bpf.Program{with, without} {
+			if !execSyscall(t, prog, unix.SYS_FSTAT, [6]uint64{3, 0x2000}) {
+				t.Errorf("statx=%v: fstat rejected", haveStatx)
+			}
+		}
 	}
 }
