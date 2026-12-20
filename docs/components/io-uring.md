@@ -8,9 +8,9 @@ This specification describes the `pkg/sentry/iouring` engine, which implements L
 
 An unmodified liburing 2.5 to 2.9 program runs on `io_uring` inside `gvx`. The target runtimes are libuv (Node.js), Bun, tokio-uring, monoio, glommio, QEMU, fio, RocksDB, and nginx. One pure-Go engine serves `windows/amd64`, `windows/arm64`, `darwin/arm64`, `linux/amd64`, and `linux/arm64`; `android/arm64` inherits the Linux build. The engine never forwards an operation to a host `io_uring` instance.
 
-The current tree supports almost none of this. The table lists the starting point that the milestones replace.
+Historically, `gvx` relied on upstream `iouringfs` (`NOP` and `READV` only), left `io_uring_register` at `ENOSYS`, and kept `darwin`/`windows` stubs. The table below records that replaced starting point.
 
-| Component | Current Behavior | Location |
+| Component | Previous Behavior | Location |
 | :--- | :--- | :--- |
 | `io_uring_setup` | Accepts no setup flags; maps every `iouringfs.New` error to `EPERM`. | `pkg/sentry/syscalls/linux/sys_iouring.go` |
 | `io_uring_enter` | Accepts only `IORING_ENTER_GETEVENTS`; rejects a signal set with `EFAULT`. | `pkg/sentry/syscalls/linux/sys_iouring.go` |
@@ -34,7 +34,7 @@ The engine lives in a new Tier 1 package and reaches the syscall table through t
 
 ### 2.1 Layout Decision
 
-Three layouts were compared against the 4.5% audit gate (`touched=102/2544`, 4.01% today). Layout (b) costs zero budget units and keeps every upstream `io_uring` file pristine.
+Three layouts were compared against the 5.0% audit gate (`touched=102/2544`, 4.01% when selected). Layout (b) costs zero budget units and keeps every upstream `io_uring` file pristine.
 
 | Option | Description | Budget Cost | Decision |
 | :--- | :--- | ---: | :--- |
@@ -69,7 +69,7 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/sentry/kernel/task_exit_hook_xplat.go` | 2 | `RegisterTaskExitHook` and `runTaskExitHooks`. | M4 | 0 |
 | `pkg/sentry/kernel/task_run.go` | 3 | Call `t.runTaskExitHooks()` when the run state becomes nil. | M4 | 0 (registered seam) |
 | `pkg/sentry/kernel/thread_group_events_xplat.go` | 2 | Child-event waiter registration for `WAITID`. | M11 | 0 |
-| `pkg/sentry/fsimpl/iouringfs/iouring_enosys_*` (4 files) | 2 | Delete: unreferenced stubs. | M1 | 0 |
+| `pkg/sentry/fsimpl/iouringfs/iouring_enosys_*` (2 files) | 2 | Delete: unreferenced stubs (`darwin`, `windows`). | M1 | 0 |
 | `pkg/gvx/{config,kernel_runner,checkpoint}.go` | 1 | Config, kernel gate, limits, checkpoint refusal. | M2 | 0 |
 | `pkg/gvx/{checkpoint,kernel_runner,sandbox}.go` | 1 | Quiesce, restore resume, shutdown, manifest field. | M13 | 0 |
 | `pkg/rungvx/run_flags.go`, `docs/cli.md` | 1 | `-io-uring` flag and its CLI row. | M2 | 0 |
@@ -705,7 +705,7 @@ Linux has a similar limit for the `fuse` state: system suspend can fail when the
 
 ### 9.3 Manifest Version 4, Split Restore, and Tighter Limits
 
-Checkpoint bundles written with `Config.IOUring.Enabled == true` use manifest version `4` with `"io_uring": true` and explicit `"nat_policy_required"`. Bundles written with `Config.IOUring.Enabled == false` keep versions `1`, `2`, and `3` unchanged. `gvx.Restore` validates the manifest preflight (returning `ErrCheckpointManifest` on corrupt version-4 metadata and `ErrInvalidConfig` when `Config.IOUring.Enabled` disagrees with the bundle) and re-verifies `k.IOUringEnabled` after `Kernel.LoadFrom`. Checkpoints do not cross `gvx` binary versions: `pkg/state` verifies a binary-wide `schemaFingerprint()` across every registered `+stateify savable` type, so a checkpoint taken before M13 cannot be restored by this build and is rejected explicitly with a schema-fingerprint mismatch error (`TestRejectPreM13CommittedFixtureBundle` and `TestRejectPreM13RegistryWireFixture`).
+Checkpoint bundles written with `Config.IOUring.Enabled == true` use manifest version `4` with `"io_uring": true` and explicit `"nat_policy_required"`. Bundles written with `Config.IOUring.Enabled == false` keep versions `1`, `2`, and `3` unchanged. `gvx.Restore` validates the manifest preflight (returning `ErrCheckpointManifest` on corrupt version-4 metadata and `ErrInvalidConfig` when `Config.IOUring.Enabled` disagrees with the bundle) and re-verifies `k.IOUringEnabled` after `Kernel.LoadFrom`. Checkpoints do not cross `gvx` binary versions. `pkg/state` verifies a binary-wide `schemaFingerprint()` across every registered `+stateify savable` type. A pre-M13 checkpoint therefore fails schema-fingerprint validation (`TestRejectPreM13RegistryWireFixture`).
 
 Restoring with tighter `Config.IOUring.Limits` than saved usage never refuses restore: `applyInitialKernelLimits` installs the new bounds while keeping all saved objects alive, blocks new allocations until usage drops below the cap, and releases counters without underflow.
 
@@ -975,6 +975,8 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 32 | `REGISTER_ZCRX_IFQ` | Refuse (`EINVAL`) | None |
 | 33 | `REGISTER_RESIZE_RINGS` | Refuse (`EINVAL`) | None |
 | 34 | `REGISTER_MEM_REGION` | Refuse (`EINVAL`) | None |
+| 35 | `REGISTER_QUERY` | Refuse (`EINVAL`) | None |
+| 36 | `REGISTER_LAST` (bound) | Refuse (`EINVAL`) | None |
 | Flag bit 31 | `IORING_REGISTER_USE_REGISTERED_RING` | Implement | M7c |
 
 ### 11.7 Scope Decisions and Divergences
@@ -1466,14 +1468,14 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 | `TestQuiescePausesTimerArmedByInflightAsyncHelper`, `TestQuiesceReturnsErrBusyWhenConvergenceExhausted`, `TestQuiesceStressConcurrentTimersPollsFutexesWorkers` | Verified quiesce convergence (`assertQuiescedLocked`), pausing timers armed during quiesce, pass-exhaustion rollback, and `liveEngineGoroutines() == 0` under stress. |
 | `TestIOUringQ2RPCFSApplyThenStallWriteNoDoubleApply`, `TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST`, `TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled` | A real `rpcfs` mount keeps checkpoint busy for an applied-then-stalled `WRITE` and `O_CREAT|O_EXCL`, then sends exactly one remote call. It requeues a soft-interrupted `f_pos` `READ` and recycles an `IOSQE_BUFFER_SELECT` buffer across repeated quiesce cycles. |
 | `TestQuiesceSoftInterruptRequeuesUnmarkedTrackedWorker`, `TestQuiesceSoftInterruptCompletesEINTRAfterSideEffect`, `TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker`, `TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel`, `TestQuiesceDoesNotSoftInterruptInlineOpOnWorker`, `TestQuiesceDoesNotSoftInterruptUntrackedNonIdempotentWorker` | Soft interruption rules (Section 9.2). A tracked body without a mark is requeued, and a marked body completes with `-EINTR`. An abortable body that becomes interruptible after it starts completes with `-EINTR` and no requeue. Cancellation closes `Abandoned`, and a marked body then posts `-EINTR`. An inline or untracked non-idempotent body is never soft-interrupted. |
-| `TestIOUringQuiesceAllowlistAudit`, `TestIOUringQuiescePathRequeueAudit`, `TestIOUringQuiesceTrackedRejectsLocalFiles` | The registered opcode table matches the Section 9.2.1 allowlist and path-based requeue audit, and real `tmpfs` and pipe files do not report side effects. |
+| `TestIOUringQuiesceTrackedRejectsLocalFiles` | Real `tmpfs` and pipe files do not report side effects. |
 | `TestIOUringCheckpointFUSEMkdirNotRequeued`, `TestRPCFSCreateExclTruncNotSplitBySoftInterrupt` | A `MKDIRAT` that a real `fuse` daemon already applied is not requeued (no second `FUSE_MKDIR`, no `EEXIST`); a soft interruption after a real local-peer `Create` does not split `OPENAT(O_CREAT|O_EXCL|O_TRUNC)`. |
 | `TestMutatingRPCWaitsForReplyAfterSoftInterrupt`, `TestMutatingRPCNotSentAfterSoftInterrupt`, `TestMutatingRPCAbandonedOnCancel`, `TestMutatingRPCSoftInterruptAfterRefusalCheck`, `TestAbandonedWriteChunkIsImmutable` | `rpcfs` keeps a sent mutating RPC until its reply, sends no new one after a soft interruption, and abandons on cancellation. One check decides between refusal and a mark, and an abandoned chunk keeps its own offset and slice. |
 | `TestIOUringCancelStalledRPCFSWorker`, `TestAppendWriteErrorKeepsFileOffset` | `ASYNC_CANCEL` of a real-ring worker that waits for a stalled `rpcfs` peer posts `-ECANCELED` for a `READ` and `-EINTR` for a marked `WRITE`. A failed `O_APPEND` write keeps the file offset. |
 | `TestIOUringCheckpointRequeueVariants` | A requeued idempotent worker keeps its linked timeout, its `IOSQE_IO_DRAIN` hold, and its `SQPOLL` origin across save and restore. |
 | `TestIOUringCheckpointFIFOCreateOpenCompletesEINTR`, `TestIOUringRPCFSMultiChunkWriteStopsAtChunkBoundary`, `TestE2EIOUringCheckpointFIFOCreateWorker` | A guest `OPENAT(O_WRONLY|O_CREAT|O_TRUNC)` on a FIFO without a reader no longer vetoes checkpoint. In `pkg/gvx` it completes once with `-EINTR`, also when the guest renames the FIFO and reuses its name for a regular file. The file keeps its data, and the FIFO keeps no writer. The e2e probe cannot observe the FIFO wait, so it accepts `-EINTR` or a descriptor after restore. A soft-interrupted multi-chunk `rpcfs` `WRITE` completes with the confirmed count and sends no further chunk. |
 | `TestIOUringReadyBetweenQuiesceAndSaveAllArmedClasses`, `TestIOUringCheckpointRestoreReferenceAuditAndExitLeak` | Ready-between-quiesce-and-save for all 5 armed classes (`LeaveRunning` and restore) and pre/post reference audit + L-1 exit cleanup. |
-| `TestCheckpointManifestIOUringValidation`, `TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds`, `TestRestoreV1BundleIOUringDisabled`, `TestRejectPreM13CommittedFixtureBundle`, `TestRejectPreM13RegistryWireFixture` | Manifest v4 validation, `SaveTo` and post-save rollback + retry, v1 `io_uring`-off restore on this build, and explicit schema-fingerprint rejection of pre-M13 `7ffda0ee` bundles. |
+| `TestCheckpointManifestIOUringValidation`, `TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds`, `TestRestoreV1BundleIOUringDisabled`, `TestRejectPreM13RegistryWireFixture` | Manifest v4 validation, `SaveTo` and post-save rollback + retry, v1 `io_uring`-off restore on this build, and explicit schema-fingerprint rejection of pre-M13 `7ffda0ee` bundles. |
 | `TestE2EIOUringCheckpointRestoreArmedAllClasses`, `TestE2EIOUringCheckpointDeferTaskrunPendingLocalWork`, `TestE2EIOUringCheckpointFreshProcessSQPoll`, `TestE2EIOUringCheckpointDeadSQPoll`, `TestE2EIOUringCheckpointFIFOWorkerRequeue`, `TestE2EIOUringCheckpointTighterRestoreLimits`, `TestE2EIOUringCheckpointConcurrentSandboxes` | Full end-to-end checkpoint and restore across all armed classes, `DEFER_TASKRUN`, fresh-process `SQPOLL`, dead `SQPOLL`, FIFO worker requeue, tighter restore limits, and concurrent sandboxes. |
 
 #### M14: Conformance Gate and Documentation
@@ -1512,18 +1514,16 @@ rg -n "\x{2014}| \x{2013} |\x{2192}" README.md AGENTS.md CONTRIBUTING.md SECURIT
 
 ## 14. Documentation Edits for the Final Milestone
 
-M14 makes these edits. M2 already adds the `-io-uring` row to `docs/cli.md`.
+The remaining edits land with Wave 3 and release steps. `docs/cli.md` already documents `-io-uring`.
 
-| File | Location | Edit |
+| File | Status | Notes |
 | :--- | :--- | :--- |
-| `README.md` | Line 145 ("Omitted kernel interfaces") | Remove `io_uring` from the list. Add a bullet: `io_uring` is opt-in through `-io-uring` or `gvx.Config.IOUring`; `IOPOLL`, `SQE128`, `CQE32`, `NO_MMAP`, and `URING_CMD` return `EINVAL`. |
-| `docs/compatibility.md` | Line 54 (`io_uring` row) | State the `ENOSYS` default, the `-io-uring` switch, the refused features of Section 11.7, and the fixed-buffer `munmap` divergence. |
-| `docs/architecture.md` | Line 194 (`pkg/sentry/syscalls` row) | Replace the row with `pkg/sentry/iouring`: one pure-Go engine on all hosts. The Linux column wrongly claims host passthrough today. |
-| `docs/architecture.md` | Sections 1.2, 2.1, 2.2 | Add `pkg/sentry/iouring` to the deliverables table, the layered map, and the Tier 1 list. |
-| `docs/architecture.md` | Sections 3.12, 3.13, 4.1 | Record the per-`Kernel` `Registry`, the code-only task exit hook list, the checkpoint quiesce step, and `iouringprobe`. |
-| `AGENTS.md` | Section 2 table, Section 5.1 variables | Add `pkg/sentry/iouring` to Tier 1; add `GVX_E2E_LIBURING`, `GVX_E2E_LIBURING_VERSION`, and `GVX_E2E_LIBURING_TESTS`. |
-| `CHANGELOG.md` | `## [Unreleased]` | Add one feature entry per merged milestone. |
-| `docs/components/io-uring.md` | Whole file | Change the lead from "planned" to the implemented state and remove the milestone plan. |
+| `README.md` | Done | Documents opt-in `-io-uring` / `gvx.Config.IOUring` and refused features. |
+| `docs/compatibility.md` | Done | States `ENOSYS` default, registered core opcodes, refused features, and `munmap` divergence. |
+| `docs/architecture.md` | Done | Records `pkg/sentry/iouring` in Tier 1, per-`Kernel` `Registry`, list of task exit hooks, and checkpoint quiesce. |
+| `AGENTS.md` | Pending Wave 3 | Add `GVX_E2E_LIBURING`, `GVX_E2E_LIBURING_VERSION`, and `GVX_E2E_LIBURING_TESTS` when the liburing gate lands. |
+| `CHANGELOG.md` | Release-time | Add feature summary entry on release. |
+| `docs/components/io-uring.md` | Pending Wave 3 | Remove the milestone plan after all opcode groups land. |
 
 ---
 
@@ -1575,20 +1575,15 @@ The commits below stay unchanged; this table corrects their messages.
 
 ### 15.4 Open Residuals
 
-Each residual names its source and the planned fix. Severity follows the review scale (P1 most severe).
+Each residual names its source and planned follow-up. Severity uses the review scale (P1 most severe).
 
 | Source | Residual | Status and Planned Fix |
 | :--- | :--- | :--- |
-| SQPOLL identity, item 1 (P1) | A queued `OPENAT` bound before an `execve` can survive a checkpoint. `execGen` is `nosave`, so after restore the request no longer looks revoked and can install into the post-exec table. | Invariant LC-10 covers the live cases: a worker `OPENAT` that outlives `execve` or runs mid-exec, and a hard-linked `SOCKET` or `FIXED_FD_INSTALL` promoted after the exec sweep. Fix the checkpoint case by revoking exec-stale requests in `QuiesceForSave`, as the held commit `d5673c98` does. |
-| SQPOLL identity, item 2 (P2) | In held `5d319852`, `usesLiveFDTableAuthority` treats every `SOCKET` as using the live table. A direct `SOCKET` after `unshare(CLONE_FILES)` then fails with `ECANCELED`. | Applies when the held series lands. A direct `SOCKET` updates only the ring table, so the check must follow the request variant. |
-| SQPOLL identity, item 3 | The held series slows SQPOLL `NOP` batches 1 and 8 by 16% to 18%. It slows `qd=1` SQPOLL reads by 14% to 20% (p at most 0.015). | Not attributed to one commit. It may be a code layout effect of the test package on the benchmarks; this is not verified. |
-| SQPOLL identity, item 4 | In held `d5673c98`, the `QuiesceForSave` caller inventory omits `soft_quiesce_test.go` lines 88, 163, and 245. | Applies when the held series lands. |
-| SQPOLL identity, item 5 | A valid off-task SQPOLL `OPENAT` after creator `unshare(CLONE_FILES)` into a shared table fails with `EBADF`. | Fixed only in the held series; fix with item 1. |
-| SDK close, item 1 (P2) | After an extension `Close` timeout detaches the control server, `ShutdownControl` returns nil while the retained drain is still open. | Open. Fix with item 2 in a separate PR. |
-| SDK close, item 2 (P1) | In the dropped `ee8854e9` only, a retried `ServeControl` can publish a new server after `Close` published the first drain. `Close` then closes the platform while the first handler still runs. | The fix must allow one server owner at publication, reject publication once stopping starts, and make `ShutdownControl` wait for every outstanding drain. |
-| SDK close, item 3 | `TestControlNetDialPolicyGatesLoopbackFallback` can return `BUSY` (pre-existing on `27620687`). `executeActiveKernel` holds `opMu` across startup, and `admitNATControlTunnel` uses `TryRLock`. | Add a readiness check that observes the release of the startup `opMu`. |
-| Engine, test gap from `b95ec634` | The revoked-head branch of `dispatchChain` for a drained chain has no dedicated test. It cancels the chain and sends its follow-ups to `laneCont`. A test needs `Ring.Release` to close the ring while a drained chain is submitted. | Add a test that closes the ring between identity capture and the drain check. |
-| Engine | `Shutdown` joins the SQPOLL poller and `Ring.inflightWG` without a `blocker` (Section 15.2). | An optional `blocker` parameter for `stopSQPoll` is not implemented. |
-| Engine | A partner whose `releaseParked` insert fails on a closed ring stays off `Ring.inflight`, so `Release` and exit sweeps do not find it. It finishes when its last target publishes. | Recheck against event-driven `Release` (Section 3.8). |
-| Engine, from `5e90c35c` (P2) | `registerSyncCancel` latches `waitsRunning` once and never recomputes it. A running target can leave `Ring.inflight` while a won futex target stays. The timeout then still applies, so `IORING_REGISTER_SYNC_CANCEL` returns `-ETIME` or `-EINTR` instead of the count. No CQE is lost. | Track won and running targets apart, and apply the deadline only while a running target remains. |
-| liburing gate | `poll-many` and `poll-mshot-update` take 35 to 82 seconds under host load, against the 60-second cap. Both time out on `27620687` as well. | Add both tests to `liburingTimeoutOverrides` with a longer cap. |
+| SQPOLL identity (P1) | A queued `OPENAT` bound before an `execve` can survive a checkpoint because `execGen` is `nosave`. | Invariant LC-10 covers the live cases. Follow-up must revoke exec-stale requests in `QuiesceForSave`. |
+| SQPOLL identity (P2) | A valid off-task SQPOLL `OPENAT` after creator `unshare(CLONE_FILES)` into a shared table fails with `EBADF`. | Fix in follow-up alongside the checkpoint case. |
+| SDK close (P2) | After an extension `Close` timeout detaches the control server, `ShutdownControl` returns nil while the retained drain is still open. | Fix in a separate PR. |
+| SDK close (P3) | `TestControlNetDialPolicyGatesLoopbackFallback` can return `BUSY` when startup still holds `opMu`. | Add a readiness check for startup `opMu` release. |
+| Engine | `dispatchChain` revoked-head branch for a drained chain has no dedicated test. | Add a test closing the ring between identity capture and drain check. |
+| Engine | `Shutdown` joins the SQPOLL poller and `Ring.inflightWG` without a `blocker` (Section 15.2). | Optional `blocker` parameter for `stopSQPoll` is unimplemented. |
+| Engine | A partner whose `releaseParked` insert fails on a closed ring stays off `Ring.inflight` until its last target publishes. | Recheck against event-driven `Release` (Section 3.8). |
+| Engine (P2) | `registerSyncCancel` latches `waitsRunning` once, so its timeout can apply after running targets finish while a won futex target stays. | Track won and running targets apart. |

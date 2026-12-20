@@ -664,9 +664,10 @@ func (reg *Registry) workerCount() int {
 	return reg.workers.activeCount()
 }
 
-// LimitsOf returns the active Limits for k, or DefaultLimits if k is nil.
+// LimitsOf returns the active Limits for k, or DefaultLimits if k is nil or
+// has no initialized Registry.
 func LimitsOf(k *kernel.Kernel) Limits {
-	reg := registryFor(k)
+	reg := existingRegistryFor(k)
 	if reg == nil {
 		return DefaultLimits()
 	}
@@ -1273,7 +1274,7 @@ type Stats struct {
 
 // SandboxStats returns the current live io_uring counts for k.
 func SandboxStats(k *kernel.Kernel) Stats {
-	reg := registryFor(k)
+	reg := existingRegistryFor(k)
 	if reg == nil {
 		return Stats{}
 	}

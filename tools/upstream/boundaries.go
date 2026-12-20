@@ -1205,7 +1205,6 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/pipefs", "io_uring syscall tests poll pipes created by pipefs"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/kernel/auth", "io_uring syscall tests build task credentials for personalities"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/mm", "io_uring syscall tests remap ring regions in the task MemoryManager"},
-	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/inet", "io_uring syscall tests boot a kernel with a root network namespace"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/socket/netstack/packetmmap", "pkg/tcpip/network/arp", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
 	{[]string{"pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/waiter", "socket and stack tests register readiness waiters"},

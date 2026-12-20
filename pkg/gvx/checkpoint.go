@@ -120,7 +120,7 @@ type AddrHoleEntry struct {
 }
 
 // ManifestVolumeLimit records the persistent ext4lite byte cap of a mount in a
-// version 3 checkpoint manifest.
+// version 3 or newer checkpoint manifest.
 type ManifestVolumeLimit struct {
 	MaxBytes int64 `json:"max_bytes"`
 }
@@ -173,7 +173,7 @@ type CheckpointManifest struct {
 }
 
 // MarshalJSON writes nat_policy_required explicitly for version 3 and newer
-// manifests while omitting it in version 1 and version 2 manifests.
+// manifests and omits io_uring for versions below 4.
 func (m CheckpointManifest) MarshalJSON() ([]byte, error) {
 	if m.Version < checkpointManifestVolumeLimitVersion {
 		type legacyManifest CheckpointManifest
@@ -181,6 +181,9 @@ func (m CheckpointManifest) MarshalJSON() ([]byte, error) {
 		cp.NATPolicyRequired = false
 		cp.IOUring = false
 		return json.Marshal(cp)
+	}
+	if m.Version < checkpointManifestIOUringVersion {
+		m.IOUring = false
 	}
 	type modernManifest struct {
 		Version           int                    `json:"version"`
@@ -942,8 +945,11 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 			s.userPauseIOUring = false
 			s.mu.Unlock()
 			alreadyPaused = false
-			// Resume io_uring that Pause quiesced before the killed
-			// kernel unpauses.
+			// Resume io_uring and network backends that Pause quiesced before
+			// the killed kernel unpauses.
+			if alreadyQuiesced {
+				quiescedHere = true
+			}
 			if ioUringPaused {
 				ioUringQuiescedHere = true
 			}
@@ -1318,8 +1324,11 @@ func (s *Sandbox) checkpointStreamRun(
 			s.userPauseIOUring = false
 			s.mu.Unlock()
 			alreadyPaused = false
-			// Resume io_uring that Pause quiesced before the killed
-			// kernel unpauses.
+			// Resume io_uring and network backends that Pause quiesced before
+			// the killed kernel unpauses.
+			if alreadyQuiesced {
+				quiescedHere = true
+			}
 			if ioUringPaused {
 				ioUringQuiescedHere = true
 			}

@@ -217,7 +217,7 @@ func parseIOUringExtArg(t *kernel.Task, ring *iouring.Ring, argp hostarch.Addr, 
 			return linuxerr.EINVAL
 		}
 		waitSpec.HasDeadline = true
-		waitSpec.Deadline = ring.Clock().Now().Add(ts.ToDuration())
+		waitSpec.Deadline = ring.Clock().Now().Add(iouring.SafeTimespecDuration(ts))
 	}
 	if extArg.Sigmask != 0 {
 		if err := setIOUringTempSignalSet(t, hostarch.Addr(extArg.Sigmask), uint(extArg.SigmaskSz), waitSpec); err != nil {

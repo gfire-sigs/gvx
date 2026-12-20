@@ -402,7 +402,7 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 			return 0, linuxerr.EINVAL
 		}
 		// BlockWithDeadline always uses the kernel monotonic clock.
-		deadline = t.Kernel().MonotonicClock().Now().Add(safeTimespecDuration(reg.Timeout))
+		deadline = t.Kernel().MonotonicClock().Now().Add(SafeTimespecDuration(reg.Timeout))
 	}
 
 	file, node, err := resolveCancelFile(r, t, nil, reg.Flags, reg.Fd)

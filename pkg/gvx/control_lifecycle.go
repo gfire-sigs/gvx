@@ -76,8 +76,6 @@ func (s *Sandbox) Pause(ctx context.Context, quiesceNet bool) error {
 
 	// Quiesce in the checkpoint order (C-8): io_uring phase 1 before
 	// Kernel.Pause, io_uring phase 2 after it, then the network backends.
-	// ResumeAfterSave creates a Registry, so a sandbox without io_uring
-	// skips both phases.
 	ioUring := k.IOUringEnabled
 	if ioUring {
 		if err := iouring.PreQuiesceForSave(ctx, k, 5*time.Second); err != nil {
