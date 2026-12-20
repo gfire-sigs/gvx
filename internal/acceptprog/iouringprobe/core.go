@@ -253,15 +253,20 @@ func testProbeExact() error {
 		if int(op.Op) != i {
 			return fmt.Errorf("ops[%d].Op = %d, want %d", i, op.Op, i)
 		}
-		// Only the opcodes that pkg/sentry/iouring registers itself are
-		// supported until the opcode groups of pkg/sentry/syscalls/linux land.
+		// The engine opcodes and the opcode groups of
+		// pkg/sentry/syscalls/linux that have landed are supported.
 		wantSupported := i == ioRingOpNOP ||
+			i == ioRingOpReadv ||
+			i == ioRingOpWritev ||
+			i == ioRingOpFsync ||
 			i == ioRingOpPollAdd ||
 			i == ioRingOpPollRemove ||
 			i == ioRingOpTimeout ||
 			i == ioRingOpTimeoutRemove ||
 			i == ioRingOpAsyncCancel ||
-			i == ioRingOpLinkTimeout
+			i == ioRingOpLinkTimeout ||
+			i == ioRingOpRead ||
+			i == ioRingOpWrite
 		gotSupported := op.Flags&ioUringOpSupported != 0
 		if gotSupported != wantSupported {
 			return fmt.Errorf("ops[%d].Flags = %#x, want supported=%v", i, op.Flags, wantSupported)
