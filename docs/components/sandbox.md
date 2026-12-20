@@ -59,7 +59,7 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 `Sandbox.Close` in `pkg/gvx/sandbox.go` releases the resource groups below in dependency order. The platform closes before the memory files and the mounts, because a live platform still references their pages.
 
 1. The checkpoint files, the control server, the `rpcfs` mounts, the Unix forwards, and the control listeners.
-2. The NAT policy, the bandwidth shaper, the port forwarder, and the NAT forwarder.
+2. The NAT policy, the bandwidth shaper, the port forwarder, any extra packet-link NICs, and the NAT forwarder.
 3. The WireGuard endpoint, the packet link, and the Netstack.
 4. The execution platform. If closing the platform fails, `Close` flushes dirty `hostfs` metadata, retains memory and mounts, and returns the error.
 5. The shared-memory importer, the extension helpers, the workspaces, the volumes, and the EROFS layer handles.
@@ -73,7 +73,7 @@ The SDK leaves four tasks to its caller. `rungvx run` performs all of them in `p
 
 - **Call `Close`**: Call `Sandbox.Close` after `Run` returns. `New` and `Restore` call `Close` themselves when they fail.
 - **Serve the control socket**: `Run` never serves `Config.ControlListener`. Start `ServeControl` in a goroutine and call `ShutdownControl` at exit; see [`control-protocol.md`](../control-protocol.md).
-- **Pass owned listeners**: `New` and `Restore` take ownership of `Config.ControlListener`, `Config.CheckpointListener`, and `Config.LinkConn` on every call.
+- **Pass owned listeners**: `New` and `Restore` take ownership of `Config.ControlListener`, `Config.CheckpointListener`, `Config.LinkConn`, and every `Config.ExtraLinks[i].Conn` on every call.
 - **Run once**: `Run` executes once per `Sandbox`, and `Wait` is an alias for `Run`.
 
 ### 2.5 Restore Path

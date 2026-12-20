@@ -163,6 +163,9 @@ type CheckpointManifest struct {
 	// in NAT and link modes. A restore applies them again. The field is absent
 	// in other network modes and in bundles of older runtimes.
 	Eth0 *netbackend.Eth0Config `json:"eth0,omitempty"`
+	// ExtraLinks records the addresses, MTU, and routes of extra packet-link
+	// NICs keyed by interface name in NAT mode.
+	ExtraLinks map[string]netbackend.Eth0Config `json:"extra_links,omitempty"`
 	// MemoryLimitBytes is the memory limit that the guard of the saving
 	// sandbox enforced: the configured limit, or the RAM of the host without
 	// one. A restore sizes the cap of the memory file from the larger of this
@@ -186,21 +189,22 @@ func (m CheckpointManifest) MarshalJSON() ([]byte, error) {
 		m.IOUring = false
 	}
 	type modernManifest struct {
-		Version           int                    `json:"version"`
-		GOOS              string                 `json:"goos"`
-		GOARCH            string                 `json:"goarch"`
-		Platform          string                 `json:"platform"`
-		Arch              string                 `json:"arch"`
-		UserAddressHoles  []AddrHoleEntry        `json:"user_address_holes,omitempty"`
-		LayerDigests      []string               `json:"layer_digests,omitempty"`
-		RootVolume        bool                   `json:"root_volume,omitempty"`
-		Mounts            []ManifestMount        `json:"mounts,omitempty"`
-		NetMode           NetMode                `json:"net_mode"`
-		NATPolicyRequired bool                   `json:"nat_policy_required"`
-		IOUring           bool                   `json:"io_uring,omitempty"`
-		Eth0              *netbackend.Eth0Config `json:"eth0,omitempty"`
-		MemoryLimitBytes  uint64                 `json:"memory_limit_bytes,omitempty"`
-		CreatedAt         time.Time              `json:"created_at"`
+		Version           int                              `json:"version"`
+		GOOS              string                           `json:"goos"`
+		GOARCH            string                           `json:"goarch"`
+		Platform          string                           `json:"platform"`
+		Arch              string                           `json:"arch"`
+		UserAddressHoles  []AddrHoleEntry                  `json:"user_address_holes,omitempty"`
+		LayerDigests      []string                         `json:"layer_digests,omitempty"`
+		RootVolume        bool                             `json:"root_volume,omitempty"`
+		Mounts            []ManifestMount                  `json:"mounts,omitempty"`
+		NetMode           NetMode                          `json:"net_mode"`
+		NATPolicyRequired bool                             `json:"nat_policy_required"`
+		IOUring           bool                             `json:"io_uring,omitempty"`
+		Eth0              *netbackend.Eth0Config           `json:"eth0,omitempty"`
+		ExtraLinks        map[string]netbackend.Eth0Config `json:"extra_links,omitempty"`
+		MemoryLimitBytes  uint64                           `json:"memory_limit_bytes,omitempty"`
+		CreatedAt         time.Time                        `json:"created_at"`
 	}
 	return json.Marshal(modernManifest(m))
 }
@@ -766,6 +770,9 @@ func (s *Sandbox) saveQuiescersLocked() []saveQuiescer {
 	if s.packetLink != nil {
 		out = append(out, s.packetLink)
 	}
+	for _, pl := range s.extraLinks {
+		out = append(out, pl)
+	}
 	return out
 }
 
@@ -795,6 +802,31 @@ func (s *Sandbox) snapshotEth0() *netbackend.Eth0Config {
 		return nil
 	}
 	return &cfg
+}
+
+// snapshotExtraLinks returns the saved settings of every extra packet-link NIC
+// keyed by interface name in NAT mode. The guest must be paused.
+func (s *Sandbox) snapshotExtraLinks() map[string]netbackend.Eth0Config {
+	if s.cfg.NetworkMode != NetModeNAT {
+		return nil
+	}
+	s.mu.Lock()
+	st := s.netStack
+	extra := slices.Clone(s.extraLinks)
+	s.mu.Unlock()
+	if st == nil || len(extra) == 0 {
+		return nil
+	}
+	out := make(map[string]netbackend.Eth0Config, len(extra))
+	for _, pl := range extra {
+		if cfg, ok := netbackend.SnapshotNICConfig(st, pl.NICID()); ok {
+			out[pl.NICName()] = cfg
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // hasOpenPublishedUDPSessions reports whether any published UDP port still
@@ -1029,6 +1061,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		return err
 	}
 	eth0 := s.snapshotEth0()
+	extraLinks := s.snapshotExtraLinks()
 
 	var stateSink io.Writer = files.state
 	if files.stateWriterOverride != nil {
@@ -1056,6 +1089,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 	manifest := s.buildCheckpointManifest()
 	manifest.Eth0 = eth0
+	manifest.ExtraLinks = extraLinks
 	hostRAM, _ := hostMemory()
 	s.mu.Lock()
 	curTune := s.cfg.Tuning
@@ -1410,6 +1444,7 @@ func (s *Sandbox) checkpointStreamRun(
 	}
 	guestTCPDrained = true
 	eth0 := s.snapshotEth0()
+	extraLinks := s.snapshotExtraLinks()
 
 	// Each file has one writer, and every writer has ended when
 	// saveKernelWithStdioQuiesce returns, so streamFn reads the files without a lock.
@@ -1431,6 +1466,7 @@ func (s *Sandbox) checkpointStreamRun(
 
 	manifest := s.buildCheckpointManifest()
 	manifest.Eth0 = eth0
+	manifest.ExtraLinks = extraLinks
 	hostRAM, _ := hostMemory()
 	s.mu.Lock()
 	curTune := s.cfg.Tuning

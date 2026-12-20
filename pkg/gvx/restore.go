@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -44,6 +46,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
 // RestoreOptions configures a Restore call.
@@ -69,6 +72,8 @@ type restoreNetworkArgs struct {
 	// eth0 holds the eth0 settings that the checkpoint recorded in NAT or link
 	// mode. It is nil when the manifest has none.
 	eth0 *netbackend.Eth0Config
+	// extraLinks holds saved extra packet-link NIC settings keyed by name.
+	extraLinks map[string]netbackend.Eth0Config
 }
 
 func (r restoreNetworkArgs) ConfigureNetwork(st inet.Stack) error {
@@ -79,21 +84,8 @@ func (r restoreNetworkArgs) ConfigureNetwork(st inet.Stack) error {
 	restored := nsStack.Stack
 	switch r.sb.cfg.NetworkMode {
 	case NetModeNAT:
-		if r.sb.natForwarder == nil {
-			return errors.New("gvx: NAT forwarder is nil during restore")
-		}
-		if err := r.sb.natForwarder.AttachRestoredStackWithConfig(restored, r.eth0); err != nil {
-			return fmt.Errorf("gvx: attach restored NAT stack: %w", err)
-		}
-		if r.sb.portForwarder != nil {
-			if err := r.sb.portForwarder.RebindRestore(restored); err != nil {
-				return fmt.Errorf("gvx: rebind port forwarder to restored stack: %w", err)
-			}
-		}
-		// The guest stack of New is dead now: the forwarder moved to the
-		// restored stack. Close it, or its timers and goroutines leak.
-		if r.sb.netStack != nil && r.sb.netStack != restored {
-			r.sb.netStack.Close()
+		if err := r.configureNATRestore(restored); err != nil {
+			return err
 		}
 	case NetModeWireGuard:
 		if r.sb.wgEndpoint == nil {
@@ -366,6 +358,100 @@ func prepareRestoreConfigMounts(cfg *Config, m CheckpointManifest) (map[string]b
 	return restoreBackingRO, nil
 }
 
+func (r restoreNetworkArgs) configureNATRestore(restored *stack.Stack) error {
+	if r.sb.natForwarder == nil {
+		return errors.New("gvx: NAT forwarder is nil during restore")
+	}
+	if err := r.sb.natForwarder.AttachRestoredStackWithHook(restored, r.eth0, r.attachRestoredExtraLinks); err != nil {
+		return fmt.Errorf("gvx: attach restored NAT stack: %w", err)
+	}
+	r.warnOmittedExtraLinks()
+	if r.sb.portForwarder != nil {
+		if err := r.sb.portForwarder.RebindRestore(restored); err != nil {
+			return fmt.Errorf("gvx: rebind port forwarder to restored stack: %w", err)
+		}
+	}
+	for _, pl := range r.sb.extraLinks {
+		if err := pl.StartLoops(); err != nil {
+			return fmt.Errorf("gvx: start restored extra link %q: %w", pl.NICName(), err)
+		}
+	}
+	// The guest stack of New is dead now: the forwarder moved to the
+	// restored stack. Close it, or its timers and goroutines leak.
+	if r.sb.netStack != nil && r.sb.netStack != restored {
+		r.sb.netStack.Close()
+	}
+	return nil
+}
+
+func (r restoreNetworkArgs) attachRestoredExtraLinks(s *stack.Stack, log *slog.Logger) error {
+	var maxSavedID uint32
+	for _, cfg := range r.extraLinks {
+		maxSavedID = max(maxSavedID, cfg.NICID)
+	}
+	netbackend.AdvanceNICIDPast(s, maxSavedID)
+	for _, pl := range r.sb.extraLinks {
+		var saved *netbackend.Eth0Config
+		if cfg, ok := r.extraLinks[pl.NICName()]; ok {
+			cp := cfg
+			saved = &cp
+		}
+		if _, err := pl.AttachExtraNIC(s, saved, log); err != nil {
+			return fmt.Errorf("gvx: attach restored extra link %q: %w", pl.NICName(), err)
+		}
+	}
+	return nil
+}
+
+func (r restoreNetworkArgs) warnOmittedExtraLinks() {
+	if r.sb.cfg.Warnings == nil || len(r.extraLinks) == 0 {
+		return
+	}
+	attached := make(map[string]struct{}, len(r.sb.extraLinks))
+	for _, pl := range r.sb.extraLinks {
+		attached[pl.NICName()] = struct{}{}
+	}
+	var omitted []string
+	for name := range r.extraLinks {
+		if _, ok := attached[name]; !ok {
+			omitted = append(omitted, name)
+		}
+	}
+	slices.Sort(omitted)
+	for _, name := range omitted {
+		_, _ = fmt.Fprintf(r.sb.cfg.Warnings, "gvx: warning: checkpointed extra link %q was not supplied on restore\n", name)
+	}
+}
+
+func validateManifestExtraLinksPreflight(m CheckpointManifest) error {
+	if len(m.ExtraLinks) == 0 {
+		return nil
+	}
+	if m.NetMode != "" && m.NetMode != NetModeNAT {
+		return fmt.Errorf("%w: manifest lists extra links for non-NAT network mode %q", ErrCheckpointManifest, m.NetMode)
+	}
+	if len(m.ExtraLinks) > netbackend.MaxExtraLinks {
+		return fmt.Errorf("%w: manifest lists %d extra links, above limit %d", ErrCheckpointManifest, len(m.ExtraLinks), netbackend.MaxExtraLinks)
+	}
+	seenIDs := make(map[uint32]string, len(m.ExtraLinks))
+	for name, cfg := range m.ExtraLinks {
+		if err := netbackend.ValidateExtraLinkName(name); err != nil {
+			return fmt.Errorf("%w: invalid manifest extra link name %q: %w", ErrCheckpointManifest, name, err)
+		}
+		if cfg.NICID == 0 {
+			continue
+		}
+		if cfg.NICID <= uint32(netbackend.Eth0NICID) || cfg.NICID > netbackend.MaxManifestExtraNICID {
+			return fmt.Errorf("%w: manifest extra link %q has invalid NIC ID %d", ErrCheckpointManifest, name, cfg.NICID)
+		}
+		if prev, dup := seenIDs[cfg.NICID]; dup {
+			return fmt.Errorf("%w: manifest extra links %q and %q share NIC ID %d", ErrCheckpointManifest, prev, name, cfg.NICID)
+		}
+		seenIDs[cfg.NICID] = name
+	}
+	return nil
+}
+
 func (s *Sandbox) validateCheckpointManifest(m CheckpointManifest) error {
 	if err := validateManifestNATPolicy(m, s.cfg.NetworkPolicy != nil); err != nil {
 		return err
@@ -409,7 +495,10 @@ func (s *Sandbox) validateCheckpointManifest(m CheckpointManifest) error {
 	if m.NetMode != "" && m.NetMode != s.cfg.NetworkMode {
 		return fmt.Errorf("%w: network mode mismatch: bundle has %q, config has %q", ErrCheckpointManifest, m.NetMode, s.cfg.NetworkMode)
 	}
-	return nil
+	if len(m.ExtraLinks) > 0 && s.cfg.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: manifest lists extra links for non-NAT network mode %q", ErrCheckpointManifest, s.cfg.NetworkMode)
+	}
+	return validateManifestExtraLinksPreflight(m)
 }
 
 type manifestMountKey struct {
@@ -603,15 +692,54 @@ func restorePlatform(goos string, requested PlatformType, manifestPlatform strin
 	return fromBundle, nil
 }
 
+// closeExtraLinkConns closes untransferred ExtraLinks connections once each.
+// normalize rejects non-comparable and duplicate connections before transfer
+// starts, so indices below transferred never alias later entries.
+func closeExtraLinkConns(conns []net.Conn, transferred int, linkConn net.Conn) {
+	seen := make(map[any]struct{}, len(conns)+1)
+	if linkConn != nil && isConnComparable(linkConn) {
+		seen[linkConn] = struct{}{}
+	}
+	for i := transferred; i < len(conns); i++ {
+		c := conns[i]
+		if c == nil {
+			continue
+		}
+		if isConnComparable(c) {
+			if _, dup := seen[c]; dup {
+				continue
+			}
+			seen[c] = struct{}{}
+		}
+		_ = c.Close()
+	}
+}
+
 // Restore loads a checkpoint bundle from opts.Dir into a new Sandbox. Restore
 // opens all host handles, validates manifest.json, and applies hostlockdown
 // before loading untrusted checkpoint pages and kernel state.
 //
 // Restore takes ownership of Config.CheckpointListener, Config.ControlListener,
-// and Config.LinkConn on every call. When Restore fails, it closes them.
+// Config.LinkConn, and every Config.ExtraLinks[i].Conn on every call. When
+// Restore fails, it closes them.
 func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, retErr error) {
 	initRuntimeGlobals()
 	var sb *Sandbox
+	if len(cfg.ExtraLinks) > 0 {
+		extraConns := make([]net.Conn, len(cfg.ExtraLinks))
+		for i, ln := range cfg.ExtraLinks {
+			extraConns[i] = ln.Conn
+		}
+		defer func() {
+			if retErr != nil {
+				transferred := 0
+				if sb != nil {
+					transferred = sb.extraLinkConnsTransferred
+				}
+				closeExtraLinkConns(extraConns, transferred, cfg.LinkConn)
+			}
+		}()
+	}
 	if linkConn := cfg.LinkConn; linkConn != nil {
 		defer func() {
 			if retErr != nil && (sb == nil || !sb.linkConnTransferred) {
@@ -660,6 +788,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		return nil, err
 	}
 	if err := validateManifestMountsPreflight(manifest); err != nil {
+		return nil, err
+	}
+	if err := validateManifestExtraLinksPreflight(manifest); err != nil {
 		return nil, err
 	}
 	if err := validateManifestIOUring(manifest, cfg.IOUring.Enabled); err != nil {
@@ -960,7 +1091,7 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 		stateReader,
 		asyncMFLoader,
 		nil,
-		restoreNetworkArgs{sb: sb, eth0: manifest.Eth0},
+		restoreNetworkArgs{sb: sb, eth0: manifest.Eth0, extraLinks: manifest.ExtraLinks},
 		clocks,
 		vfsOpts,
 		nil,
