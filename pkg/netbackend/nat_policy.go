@@ -432,27 +432,48 @@ func (c *CompiledNATPolicy) allows(flow *NATPolicyFlow) bool {
 	}
 }
 
+func (r *natPolicyRule) matches(flow *NATPolicyFlow, guest, remote netip.Addr, guestKnown, remoteKnown, protocolKnown, noServicePort bool) (allow, matched bool) {
+	if r.mismatches(flow, guest, remote, guestKnown, remoteKnown, protocolKnown, noServicePort) {
+		return false, false
+	}
+	// An unknown selector can change the decision only after all known selectors match.
+	if r.lacksSelector(flow, guestKnown, remoteKnown, protocolKnown) {
+		return false, true
+	}
+	return r.allow, true
+}
+
+func (r *natPolicyRule) mismatches(flow *NATPolicyFlow, guest, remote netip.Addr, guestKnown, remoteKnown, protocolKnown, noServicePort bool) bool {
+	if r.remote.IsValid() && remoteKnown && !r.remote.Contains(remote) {
+		return true
+	}
+	if r.guest.IsValid() && guestKnown && !r.guest.Contains(guest) {
+		return true
+	}
+	if r.protocol != 0 && protocolKnown && r.protocol != flow.Protocol {
+		return true
+	}
+	if r.minPort == 0 {
+		return false
+	}
+	return noServicePort || (flow.PortKnown && (flow.Port < r.minPort || flow.Port > r.maxPort))
+}
+
+func (r *natPolicyRule) lacksSelector(flow *NATPolicyFlow, guestKnown, remoteKnown, protocolKnown bool) bool {
+	return (r.remote.IsValid() && !remoteKnown) ||
+		(r.guest.IsValid() && !guestKnown) ||
+		(r.protocol != 0 && !protocolKnown) ||
+		(r.minPort != 0 && (!protocolKnown || !flow.PortKnown))
+}
+
 func (d *natPolicyDirection) match(flow *NATPolicyFlow, guest, remote netip.Addr) (allow, matched bool) {
 	remoteKnown, guestKnown := remote.IsValid(), guest.IsValid()
 	protocolKnown := flow.Protocol != 0
 	noServicePort := protocolKnown && !natPolicyPortProtocol(flow.Protocol)
 	for i := range d.rules {
-		r := &d.rules[i]
-		remoteRequired, guestRequired := r.remote.IsValid(), r.guest.IsValid()
-		protocolRequired, portRequired := r.protocol != 0, r.minPort != 0
-		if (remoteRequired && remoteKnown && !r.remote.Contains(remote)) ||
-			(guestRequired && guestKnown && !r.guest.Contains(guest)) ||
-			(protocolRequired && protocolKnown && r.protocol != flow.Protocol) ||
-			(portRequired && noServicePort) ||
-			(portRequired && flow.PortKnown && (flow.Port < r.minPort || flow.Port > r.maxPort)) {
-			continue
+		if allow, matched = d.rules[i].matches(flow, guest, remote, guestKnown, remoteKnown, protocolKnown, noServicePort); matched {
+			return allow, true
 		}
-		// An unknown selector can change the decision only after all known selectors match.
-		if (remoteRequired && !remoteKnown) || (guestRequired && !guestKnown) ||
-			(protocolRequired && !protocolKnown) || (portRequired && (!protocolKnown || !flow.PortKnown)) {
-			return false, true
-		}
-		return r.allow, true
 	}
 	return d.defaultAllow, false
 }

@@ -76,6 +76,48 @@ func ParseDNSStubAddrs(raw []string) ([]netip.AddrPort, error) {
 	return ValidateDNSStubAddrs(parsed)
 }
 
+func validateDNSStubAddr(ap netip.AddrPort) (netip.AddrPort, error) {
+	if !ap.IsValid() || ap.Addr().Zone() != "" {
+		return netip.AddrPort{}, fmt.Errorf("%w: invalid address %q", ErrInvalidDNSStub, ap)
+	}
+	if ap.Port() == 0 {
+		return netip.AddrPort{}, fmt.Errorf("%w: port 0 is invalid in %q", ErrInvalidDNSStub, ap)
+	}
+	addr := ap.Addr().Unmap()
+	if !addr.Is4() {
+		return netip.AddrPort{}, fmt.Errorf("%w: IPv6 address %s is not supported", ErrInvalidDNSStub, addr)
+	}
+	if err := rejectDisallowedDNSStubIP(addr); err != nil {
+		return netip.AddrPort{}, err
+	}
+	return netip.AddrPortFrom(addr, ap.Port()), nil
+}
+
+func rejectDisallowedDNSStubIP(addr netip.Addr) error {
+	switch {
+	case addr.IsUnspecified():
+		return fmt.Errorf("%w: unspecified address %s is not allowed", ErrInvalidDNSStub, addr)
+	case addr.IsMulticast():
+		return fmt.Errorf("%w: multicast address %s is not allowed", ErrInvalidDNSStub, addr)
+	case addr.IsLinkLocalUnicast():
+		return fmt.Errorf("%w: link-local address %s is not allowed", ErrInvalidDNSStub, addr)
+	case isIPv4LimitedBroadcast(addr):
+		return fmt.Errorf("%w: broadcast address %s is not allowed", ErrInvalidDNSStub, addr)
+	case isIPv4ThisNetwork(addr):
+		return fmt.Errorf("%w: network address %s is not allowed", ErrInvalidDNSStub, addr)
+	case addr == ipv4LoopbackBase || addr == ipv4LoopbackBcast:
+		return fmt.Errorf("%w: loopback boundary address %s is not allowed", ErrInvalidDNSStub, addr)
+	case addr == natSubnetBase || addr == natSubnetBroadcast:
+		return fmt.Errorf("%w: subnet boundary address %s is not allowed", ErrInvalidDNSStub, addr)
+	case addr == dnsGuestAddr:
+		return fmt.Errorf("%w: guest address %s is not allowed", ErrInvalidDNSStub, addr)
+	case addr == dnsGatewayAddr:
+		return fmt.Errorf("%w: host gateway address %s is not allowed", ErrInvalidDNSStub, addr)
+	default:
+		return nil
+	}
+}
+
 // ValidateDNSStubAddrs validates, unmaps, and deduplicates stub DNS endpoints
 // while preserving order. It skips redundant 10.0.2.3:53 entries and enforces
 // maxDNSStubAddrs after deduplication.
@@ -83,44 +125,14 @@ func ValidateDNSStubAddrs(addrs []netip.AddrPort) ([]netip.AddrPort, error) {
 	if len(addrs) == 0 {
 		return nil, nil
 	}
-	capHint := len(addrs)
-	if capHint > maxDNSStubAddrs {
-		capHint = maxDNSStubAddrs
-	}
+	capHint := min(len(addrs), maxDNSStubAddrs)
 	seen := make(map[netip.AddrPort]struct{}, capHint)
 	out := make([]netip.AddrPort, 0, capHint)
 	for _, ap := range addrs {
-		if !ap.IsValid() || ap.Addr().Zone() != "" {
-			return nil, fmt.Errorf("%w: invalid address %q", ErrInvalidDNSStub, ap)
+		norm, err := validateDNSStubAddr(ap)
+		if err != nil {
+			return nil, err
 		}
-		if ap.Port() == 0 {
-			return nil, fmt.Errorf("%w: port 0 is invalid in %q", ErrInvalidDNSStub, ap)
-		}
-		addr := ap.Addr().Unmap()
-		if !addr.Is4() {
-			return nil, fmt.Errorf("%w: IPv6 address %s is not supported", ErrInvalidDNSStub, addr)
-		}
-		switch {
-		case addr.IsUnspecified():
-			return nil, fmt.Errorf("%w: unspecified address %s is not allowed", ErrInvalidDNSStub, addr)
-		case addr.IsMulticast():
-			return nil, fmt.Errorf("%w: multicast address %s is not allowed", ErrInvalidDNSStub, addr)
-		case addr.IsLinkLocalUnicast():
-			return nil, fmt.Errorf("%w: link-local address %s is not allowed", ErrInvalidDNSStub, addr)
-		case isIPv4LimitedBroadcast(addr):
-			return nil, fmt.Errorf("%w: broadcast address %s is not allowed", ErrInvalidDNSStub, addr)
-		case isIPv4ThisNetwork(addr):
-			return nil, fmt.Errorf("%w: network address %s is not allowed", ErrInvalidDNSStub, addr)
-		case addr == ipv4LoopbackBase || addr == ipv4LoopbackBcast:
-			return nil, fmt.Errorf("%w: loopback boundary address %s is not allowed", ErrInvalidDNSStub, addr)
-		case addr == natSubnetBase || addr == natSubnetBroadcast:
-			return nil, fmt.Errorf("%w: subnet boundary address %s is not allowed", ErrInvalidDNSStub, addr)
-		case addr == dnsGuestAddr:
-			return nil, fmt.Errorf("%w: guest address %s is not allowed", ErrInvalidDNSStub, addr)
-		case addr == dnsGatewayAddr:
-			return nil, fmt.Errorf("%w: host gateway address %s is not allowed", ErrInvalidDNSStub, addr)
-		}
-		norm := netip.AddrPortFrom(addr, ap.Port())
 		if norm.Addr() == natVirtualDNSIP && norm.Port() == DefaultDNSPort {
 			continue
 		}
@@ -167,8 +179,9 @@ func matchesDNSStub(stubs map[netip.AddrPort]struct{}, addr netip.Addr, port uin
 // Re-entrant writes drop rather than deadlocking under writer preference.
 type gatedPausableLink struct {
 	stack.LinkEndpoint
-	paused *atomic.Bool
-	gate   sync.RWMutex
+	paused     *atomic.Bool
+	gate       sync.RWMutex
+	drainCount uint64
 }
 
 func (l *gatedPausableLink) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
@@ -184,6 +197,7 @@ func (l *gatedPausableLink) WritePackets(pkts stack.PacketBufferList) (int, tcpi
 
 func (l *gatedPausableLink) drain() {
 	l.gate.Lock()
+	l.drainCount++
 	l.gate.Unlock()
 }
 
@@ -329,14 +343,13 @@ func (e *dnsStubLoopbackEndpoint) isStubPacket(pkt *stack.PacketBuffer, paused b
 	return true
 }
 
-func (e *dnsStubLoopbackEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
-	var basePkts, stubPkts stack.PacketBufferList
-	paused := e.paused != nil && e.paused.Load()
-	dropped := 0
-	for i, pkt := range pkts.AsSlice() {
+func (e *dnsStubLoopbackEndpoint) partitionPackets(pkts stack.PacketBufferList, paused bool) (basePkts, stubPkts stack.PacketBufferList, dropped int, split bool) {
+	slice := pkts.AsSlice()
+	for i, pkt := range slice {
 		if e.isStubPacket(pkt, paused) {
-			if basePkts.Len() == 0 && stubPkts.Len() == 0 && dropped == 0 {
-				for _, prior := range pkts.AsSlice()[:i] {
+			if !split {
+				split = true
+				for _, prior := range slice[:i] {
 					basePkts.PushBack(prior)
 				}
 			}
@@ -347,11 +360,17 @@ func (e *dnsStubLoopbackEndpoint) WritePackets(pkts stack.PacketBufferList) (int
 			}
 			continue
 		}
-		if stubPkts.Len() != 0 || dropped != 0 {
+		if split {
 			basePkts.PushBack(pkt)
 		}
 	}
-	if stubPkts.Len() == 0 && dropped == 0 {
+	return basePkts, stubPkts, dropped, split
+}
+
+func (e *dnsStubLoopbackEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	paused := e.paused != nil && e.paused.Load()
+	basePkts, stubPkts, dropped, split := e.partitionPackets(pkts, paused)
+	if !split {
 		return e.LinkEndpoint.WritePackets(pkts)
 	}
 	written := dropped
@@ -359,9 +378,7 @@ func (e *dnsStubLoopbackEndpoint) WritePackets(pkts stack.PacketBufferList) (int
 	if basePkts.Len() != 0 {
 		n, err := e.LinkEndpoint.WritePackets(basePkts)
 		written += n
-		if err != nil {
-			lastErr = err
-		}
+		lastErr = err
 	}
 	if stubPkts.Len() != 0 {
 		n, err := e.stub.WritePackets(stubPkts)

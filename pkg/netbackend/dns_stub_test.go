@@ -389,6 +389,43 @@ func TestDNSStubForwardsUpstreamAndObeysPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDNSStubLivePolicyReplace(t *testing.T) {
+	wantIP := netip.MustParseAddr("203.0.113.7")
+	upstream := startFakeDNSServer(t, func(req []byte, _ bool) []byte {
+		var p dnsmessage.Parser
+		hdr, err := p.Start(req)
+		if err != nil {
+			return nil
+		}
+		q, err := p.Question()
+		if err != nil {
+			return nil
+		}
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: hdr.ID, Response: true, RecursionAvailable: true})
+		_ = b.StartQuestions()
+		_ = b.Question(q)
+		_ = b.StartAnswers()
+		_ = b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: wantIP.As4()})
+		wire, _ := b.Finish()
+		return wire
+	})
+	upAP := netip.MustParseAddrPort(upstream.addr)
+	policy := NewNATPolicy(nil, netip.AddrPort{})
+	defer policy.Close()
+	guestStack, nf, err := NewNATStack(NATConfig{
+		DNSServers:   []string{upstream.addr},
+		DNSStubAddrs: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.11:53")},
+		Policy:       policy,
+	})
+	if err != nil {
+		t.Fatalf("NewNATStack: %v", err)
+	}
+	defer func() {
+		_ = nf.Close()
+		guestStack.Destroy()
+	}()
 
 	// Live replace: explicit allow on 127.0.0.11:53 succeeds on UDP, TCP, local,
 	// and upstream even while 10.0.2.3:53 is denied.
@@ -629,8 +666,8 @@ func TestDNSStubBandwidthAndFragmentRouting(t *testing.T) {
 			FragmentOffset: fragOff,
 			TTL:            64,
 			Protocol:       uint8(header.UDPProtocolNumber),
-			SrcAddr:        tcpip.AddrFrom4([4]byte{127, 0, 0, 1}),
-			DstAddr:        tcpip.AddrFrom4([4]byte{127, 0, 0, 11}),
+			SrcAddr:        netip.AddrFrom4([4]byte{127, 0, 0, 1}),
+			DstAddr:        netip.AddrFrom4([4]byte{127, 0, 0, 11}),
 		})
 		copy(hdr[header.IPv4MinimumSize:], payload)
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(hdr)})
@@ -690,8 +727,8 @@ func TestDNSStubBandwidthAndFragmentRouting(t *testing.T) {
 			TotalLength: uint16(len(raw)),
 			TTL:         64,
 			Protocol:    uint8(header.TCPProtocolNumber),
-			SrcAddr:     tcpip.AddrFrom4([4]byte{127, 0, 0, 1}),
-			DstAddr:     tcpip.AddrFrom4(dst),
+			SrcAddr:     netip.AddrFrom4([4]byte{127, 0, 0, 1}),
+			DstAddr:     netip.AddrFrom4(dst),
 		})
 		th := header.TCP(raw[header.IPv4MinimumSize:])
 		th.Encode(&header.TCPFields{
